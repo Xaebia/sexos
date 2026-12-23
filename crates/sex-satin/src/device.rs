@@ -14,7 +14,8 @@
 //! descriptor sets + push constants = the arguments of [`Commands::dispatch`],
 //! `vkCmdPipelineBarrier` = [`Commands::barrier`] (dispatches recorded back to back are
 //! also separated by one, so a later dispatch always sees an earlier one's writes),
-//! `vkQueueSubmit` + `vkWaitForFences` = [`Device::submit`].
+//! `vkQueueSubmit` + `vkWaitForFences` = [`Device::submit`], or [`Device::start`] and
+//! [`Device::finish`] apart.
 
 use alloc::vec::Vec;
 
@@ -33,6 +34,16 @@ pub trait Queue {
     /// Runs `words` push-buffer words found at `va` and returns once the GPU has
     /// finished them (all earlier work on this queue included).
     fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str>;
+    /// Starts `words` push-buffer words found at `va` and returns a ticket for
+    /// [`Queue::wait`] without waiting for the GPU. Work runs in the order it was
+    /// started. A queue that can't do that runs them here, as `execute` does.
+    fn start(&mut self, va: u64, words: u32) -> Result<u64, &'static str> {
+        self.execute(va, words).map(|()| 0)
+    }
+    /// Returns once the GPU has finished the work `start` gave this ticket for.
+    fn wait(&mut self, _ticket: u64) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 impl<T: Queue + ?Sized> Queue for &mut T {
@@ -44,6 +55,12 @@ impl<T: Queue + ?Sized> Queue for &mut T {
     }
     fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
         (**self).execute(va, words)
+    }
+    fn start(&mut self, va: u64, words: u32) -> Result<u64, &'static str> {
+        (**self).start(va, words)
+    }
+    fn wait(&mut self, ticket: u64) -> Result<(), &'static str> {
+        (**self).wait(ticket)
     }
 }
 
@@ -105,6 +122,16 @@ pub struct Commands {
     words: Vec<u32>,
     transient: Vec<(u64, u64)>,
     dispatches: u32,
+}
+
+/// Work the GPU has been given and may still be doing ([`Device::start`]): hand it back
+/// to [`Device::finish`], which also frees the memory it uses. Dropped instead, that
+/// memory stays taken, since the GPU may still read it.
+#[must_use]
+pub struct Flight {
+    ticket: u64,
+    fence: u32,
+    transient: Vec<(u64, u64)>,
 }
 
 /// Root tables and QMDs are 256-byte aligned (`QMD_ADDRESS_SHIFTED8`, constant buffers).
@@ -209,14 +236,47 @@ impl<Q: Queue> Device<Q> {
     /// its fence word arrived. The command buffer's transient memory is freed whatever
     /// the outcome.
     pub fn submit(&mut self, c: Commands) -> Result<(), Error> {
-        let r = self.run(&c);
-        for &(va, bytes) in &c.transient {
-            let _ = self.heap.free(va, bytes);
-        }
-        r
+        let flight = self.start(c)?;
+        self.finish(flight)
     }
 
-    fn run(&mut self, c: &Commands) -> Result<(), Error> {
+    /// `vkQueueSubmit`: gives `c` to the GPU and returns. Several may be out at once;
+    /// they run in the order they were started, each after the one before it is done.
+    pub fn start(&mut self, mut c: Commands) -> Result<Flight, Error> {
+        match self.launch(&mut c) {
+            Ok((ticket, fence)) => Ok(Flight { ticket, fence, transient: c.transient }),
+            Err(e) => {
+                self.release(&c.transient);
+                Err(e)
+            }
+        }
+    }
+
+    /// `vkWaitForFences`: returns once the GPU has finished `flight` and its fence word
+    /// arrived, and frees its transient memory whatever the outcome.
+    pub fn finish(&mut self, flight: Flight) -> Result<(), Error> {
+        let r = self.queue.wait(flight.ticket);
+        self.release(&flight.transient);
+        if r.is_err() {
+            self.set_up = false;
+        }
+        r.map_err(Error::Queue)?;
+        let mut got = [0u32];
+        self.queue.read(self.fence, &mut got);
+        // Work started later may have moved the fence on already.
+        if got[0].wrapping_sub(flight.fence) >= 1 << 31 {
+            return Err(Error::Fence { want: flight.fence, got: got[0] });
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, transient: &[(u64, u64)]) {
+        for &(va, bytes) in transient {
+            let _ = self.heap.free(va, bytes);
+        }
+    }
+
+    fn launch(&mut self, c: &mut Commands) -> Result<(u64, u32), Error> {
         self.point = self.point.wrapping_add(1);
         let want = FENCE_BASE.wrapping_add(self.point);
         let mut head = [0u32; 32];
@@ -239,17 +299,11 @@ impl<Q: Queue> Device<Q> {
         }
         let bytes = seg.len() as u64 * 4;
         let at = self.heap.alloc(bytes, SLOT_ALIGN)?;
+        c.transient.push((at, bytes));
         self.queue.write(at, &seg);
-        let r = self.queue.execute(at, seg.len() as u32);
-        let _ = self.heap.free(at, bytes);
-        r.map_err(Error::Queue)?;
+        let ticket = self.queue.start(at, seg.len() as u32).map_err(Error::Queue)?;
         self.set_up = true;
-        let mut got = [0u32];
-        self.queue.read(self.fence, &mut got);
-        if got[0] != want {
-            return Err(Error::Fence { want, got: got[0] });
-        }
-        Ok(())
+        Ok((ticket, want))
     }
 }
 
