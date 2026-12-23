@@ -46,6 +46,25 @@ const LOANS: usize = 24;
 /// Steps of one app page loan (SELF_STEP each): pages up to 48 MiB.
 const LOAN_STEPS: usize = 3;
 
+/// Where programs' own GPU images (Vulkan swapchain images) are mapped through the
+/// service's share call: one IMAGE_VA_STEP window per slot, clear of the loans above.
+const IMAGE_VA: u64 = 0x3_0000_0000;
+const IMAGE_VA_STEP: u64 = 64 << 20;
+const IMAGES: usize = 8;
+
+/// A program's image shared into the lane (`SourceKind::ClientImage`).
+#[derive(Clone, Copy)]
+struct Image {
+    program: u32,
+    object: u64,
+    offset: u64,
+    bytes: u64,
+    /// The service's share id (`LiveNvkV3::is_shared`).
+    id: u64,
+    /// Frame count when last drawn, for making room.
+    used: u64,
+}
+
 /// An app page Display offered, lent to the device and bound at `va`.
 #[derive(Clone, Copy)]
 struct Loan {
@@ -80,6 +99,7 @@ pub(super) struct Organza {
     frames: Option<Frames>,
     scene: u64,
     loans: [Option<Loan>; LOANS],
+    images: [Option<Image>; IMAGES],
     frame_count: u64,
     frame_cycles: u64,
     /// The lane was rebuilt under Organza (Xid 13 recovery): its contexts are gone.
@@ -140,7 +160,7 @@ impl Organza {
             return None;
         }
         let mut o = Organza { lane, draw, bind: bind_ctx, dma, e: TwoD::new(), frames: None, scene: 0,
-            loans: [None; LOANS], frame_count: 0, frame_cycles: 0, dead: false };
+            loans: [None; LOANS], images: [None; IMAGES], frame_count: 0, frame_cycles: 0, dead: false };
         o.selftest(session, bar0, clock);
         o.frames = o.attach_frames(session, bar0, clock);
         if o.frames.is_some() { o.read_check(session, bar0, clock); }
@@ -331,7 +351,73 @@ impl Organza {
             let _ = sex_pdx::pdx_reply(m.caller_pd, if m.type_id == wire::OP_FRAME { wire::GPU_LOST } else { 0 });
             return true;
         }
+        if m.caller_pd == sex_pdx::display_ready::DISPLAY_PD_ID {
+            match m.type_id {
+                wire::OP_FRAME => self.share_images(rt, session, bar0),
+                _ => self.end_images(rt, session, bar0, Some(m.arg0 as u32)),
+            }
+        }
         self.handle(session, bar0, &mut rt.clock, m)
+    }
+
+    /// Before a frame: every program image the scene page names is shared into the
+    /// lane (or already is). Shares the owner took back are dropped; an image that
+    /// cannot be shared is left out, and the frame then answers UNKNOWN_SOURCE.
+    fn share_images(&mut self, rt: &mut super::program_channel::LiveNvkV3<'static>, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
+        for slot in self.images.iter_mut() {
+            if slot.is_some_and(|i| !rt.is_shared(i.id)) { *slot = None; }
+        }
+        let Some(view) = self.scene_view() else { return };
+        // SAFETY: the view is SCENE_BYTES long; Display does not write it while it waits for OP_FRAME.
+        let page = unsafe { core::slice::from_raw_parts(view, wire::PAGE_BYTES) };
+        let Some((w, h)) = wire::Page::frame_size(page) else { return };
+        let mut sources = [None; wire::MAX_SOURCES];
+        let mut items = [None; wire::MAX_ITEMS];
+        if wire::Page::decode(page, w, h, &mut sources, &mut items).is_none() { return; }
+        for s in sources.iter().flatten().filter(|s| s.kind == wire::SourceKind::ClientImage) {
+            let (object, offset) = (s.va, s.offset as u64);
+            if offset % PAGE != 0 || s.pitch % 64 != 0 { continue; }
+            let bytes = (s.pitch as u64 * s.height as u64).div_ceil(PAGE) * PAGE;
+            if bytes > IMAGE_VA_STEP { continue; }
+            if let Some(i) = self.images.iter_mut().flatten()
+                .find(|i| i.program == s.program && i.object == object && i.offset == offset && i.bytes >= bytes) {
+                i.used = self.frame_count;
+                continue;
+            }
+            // A free slot, or the one drawn longest ago.
+            let k = match self.images.iter().position(Option::is_none) {
+                Some(k) => k,
+                None => {
+                    let k = (0..IMAGES).min_by_key(|&k| self.images[k].map_or(0, |i| i.used)).unwrap_or(0);
+                    if let Some(old) = self.images[k].take() { rt.end_share(session, bar0, old.id); }
+                    k
+                }
+            };
+            match rt.share(bar0, s.program, object, offset, bytes, IMAGE_VA + k as u64 * IMAGE_VA_STEP, 0) {
+                Ok(id) => {
+                    self.images[k] = Some(Image { program: s.program, object, offset, bytes, id, used: self.frame_count });
+                    log!("{} image shared program={} object={:#x} offset={:#x} bytes={} slot={}", LABEL, s.program, object, offset, bytes, k);
+                }
+                Err(why) => log!("{} image refused program={} object={:#x} reason={}", LABEL, s.program, object, why),
+            }
+        }
+    }
+
+    /// Ends the shares of `program` (its window is gone), or all of them.
+    fn end_images(&mut self, rt: &mut super::program_channel::LiveNvkV3<'static>, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+        program: Option<u32>) {
+        for slot in self.images.iter_mut() {
+            if let Some(i) = slot.filter(|i| program.is_none_or(|p| p == i.program)) {
+                rt.end_share(session, bar0, i.id);
+                *slot = None;
+            }
+        }
+    }
+
+    /// The lane address of a shared program image, if it is (still) shared.
+    fn image_va(&self, s: &wire::Source) -> Option<u64> {
+        self.images.iter().position(|i| i.is_some_and(|i| i.program == s.program && i.object == s.va && i.offset == s.offset as u64))
+            .map(|k| IMAGE_VA + k as u64 * IMAGE_VA_STEP)
     }
 
     /// The lane stopped under Organza: its address space went with its channel, so the
@@ -356,7 +442,10 @@ impl Organza {
     /// Before the GPU is given back (see [`Self::close`]), checking the lane first.
     pub(super) fn close_rt(&mut self, rt: &mut super::program_channel::LiveNvkV3<'static>, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
         self.check_lane(rt);
-        if !self.dead { self.close(session, bar0, &mut rt.clock); }
+        if !self.dead {
+            self.end_images(rt, session, bar0, None);
+            self.close(session, bar0, &mut rt.clock);
+        }
     }
 
     pub(super) fn handle(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock, m: &PdxMessage) -> bool {
@@ -412,6 +501,9 @@ impl Organza {
         let mut at = [0u64; wire::MAX_SOURCES];
         for (i, s) in sources.iter().enumerate() {
             let Some(s) = s else { continue };
+            if s.kind == wire::SourceKind::ClientImage {
+                match self.image_va(s) { Some(va) => { at[i] = va; continue } None => return wire::UNKNOWN_SOURCE }
+            }
             if s.kind != wire::SourceKind::AppPage || s.pitch % 64 != 0 { return wire::UNKNOWN_SOURCE; }
             let bytes = (s.pitch as u64 * s.height as u64).div_ceil(PAGE) * PAGE;
             match self.loan(session, bar0, clock, s.program, s.va, bytes) {
@@ -451,6 +543,7 @@ impl Organza {
         if self.frame_count % 600 == 1 {
             log!("{} frame ok=1 frames={} items={} sources={} avg_kcyc={} loans={}", LABEL, self.frame_count, n,
                 header.sources, self.frame_cycles / self.frame_count / 1000, self.loans.iter().flatten().count());
+            log!("{} frame images={}", LABEL, self.images.iter().flatten().count());
         }
         sequence
     }
