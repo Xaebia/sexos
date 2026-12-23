@@ -3,9 +3,9 @@
 //! two pools the channel is told about once ([`crate::push::texture_pools`]), and the
 //! handles that index them.
 //!
-//! Images here are linear (`VK_IMAGE_TILING_LINEAR`): rows of texels at a fixed pitch in
+//! [`Image2d`] is linear (`VK_IMAGE_TILING_LINEAR`): rows of texels at a fixed pitch in
 //! an ordinary buffer, which the CPU and any kernel can also read. The hardware takes
-//! such images as plain 2D without mip levels only. Fields and values are clc797tex.h's
+//! such images as plain 2D without mip levels only; [`crate::tiled`] has the rest. Fields and values are clc797tex.h's
 //! (checked in tests/classes.rs); the choices follow Mesa's NIL and NVK (MIT).
 
 use alloc::vec;
@@ -26,6 +26,7 @@ macro_rules! fields {
         pub const $all: &[Field] = &[$($name),*];
     };
 }
+pub(crate) use fields;
 
 fields! { HEADER_FIELDS:
     COMPONENTS = 6:0;
@@ -161,6 +162,23 @@ impl Format {
         !self.srgb && !self.bgra
     }
 
+    /// The header words' format fields, the same in every kind of header.
+    pub(crate) fn describe(self, h: &mut [u32; 8]) {
+        let f = self;
+        let mut set = |(name, hi, lo): Field, v: u32| put(h, name, hi, lo, v);
+        set(COMPONENTS, f.components());
+        for t in [R_DATA_TYPE, G_DATA_TYPE, B_DATA_TYPE, A_DATA_TYPE] {
+            set(t, f.num as u32);
+        }
+        // Channels the format lacks read 0, 0, 1.
+        let one = if matches!(f.num, Num::Sint | Num::Uint) { IN_ONE_INT } else { IN_ONE_FLOAT };
+        for (c, s) in [X_SOURCE, Y_SOURCE, Z_SOURCE, W_SOURCE].into_iter().enumerate() {
+            let c = c as u32;
+            let from = if f.bgra && c < 3 { 2 - c } else { c };
+            set(s, if c < f.channels { IN_R + from } else if c == 3 { one } else { IN_ZERO });
+        }
+    }
+
     fn components(self) -> u32 {
         match (self.channels, self.bits) {
             (4, 32) => RGBA32,
@@ -185,6 +203,10 @@ pub enum Error {
     Root(root::Error),
     /// A slot the kernel reads has no image or no sampler.
     Unbound(u32),
+    /// The view is not a part of the image, or shows it as something it is not.
+    View,
+    /// The image bound to this slot has another shape than the shader reads.
+    Dim(u32),
 }
 
 /// A linear 2D image in memory.
@@ -220,18 +242,8 @@ impl Image2d {
         }
         let f = self.format;
         let mut h = [0u32; 8];
+        f.describe(&mut h);
         let mut set = |(name, hi, lo): Field, v: u32| put(&mut h, name, hi, lo, v);
-        set(COMPONENTS, f.components());
-        for t in [R_DATA_TYPE, G_DATA_TYPE, B_DATA_TYPE, A_DATA_TYPE] {
-            set(t, f.num as u32);
-        }
-        // Channels the format lacks read 0, 0, 1.
-        let one = if matches!(f.num, Num::Sint | Num::Uint) { IN_ONE_INT } else { IN_ONE_FLOAT };
-        for (c, s) in [X_SOURCE, Y_SOURCE, Z_SOURCE, W_SOURCE].into_iter().enumerate() {
-            let c = c as u32;
-            let from = if f.bgra && c < 3 { 2 - c } else { c };
-            set(s, if c < f.channels { IN_R + from } else if c == 3 { one } else { IN_ZERO });
-        }
         set(ADDRESS_BITS31TO5, (self.va as u32) >> 5);
         set(ADDRESS_BITS48TO32, (self.va >> 32) as u32);
         set(HEADER_VERSION, SELECT_PITCH);
@@ -252,7 +264,7 @@ impl Image2d {
 }
 
 /// Writes a field of at most 32 bits that may cross a word boundary.
-fn put(h: &mut [u32; 8], name: &str, hi: u32, lo: u32, v: u32) {
+pub(crate) fn put(h: &mut [u32; 8], name: &str, hi: u32, lo: u32, v: u32) {
     let bits = hi - lo + 1;
     debug_assert!(bits == 32 || v < 1 << bits, "{name} = {v:#x}");
     let _ = (name, bits);
@@ -283,7 +295,12 @@ impl Address {
 pub struct Sampler {
     /// Linear filtering (else nearest).
     pub linear: bool,
-    pub address: [Address; 2],
+    /// Linear filtering between mip levels (else the nearest).
+    pub mip_linear: bool,
+    /// Across, down and back.
+    pub address: [Address; 3],
+    /// The least and the greatest mip level used, counted from the view's first.
+    pub levels: [f32; 2],
     /// Border colour bits (float or integer, as the image's format).
     pub border: [u32; 4],
     /// Coordinates count texels instead of running from 0 to 1.
@@ -299,7 +316,10 @@ pub const SAMPLER_FIELDS: &[(usize, Field)] = &[
     (1, ("MAG_FILTER", 2, 0)),
     (1, ("MIN_FILTER", 5, 4)),
     (1, ("MIP_FILTER", 7, 6)),
+    (1, ("CUBEMAP_INTERFACE_FILTERING", 9, 8)),
     (1, ("FLOAT_COORD_NORMALIZATION", 25, 25)),
+    (2, ("MIN_LOD_CLAMP", 11, 0)),
+    (2, ("MAX_LOD_CLAMP", 23, 12)),
     (4, ("BORDER_COLOR_R", 31, 0)),
     (5, ("BORDER_COLOR_G", 31, 0)),
     (6, ("BORDER_COLOR_B", 31, 0)),
@@ -316,25 +336,32 @@ pub const SAMPLER_VALUES: &[(&str, u32)] = &[
     ("TEXSAMP1_MIN_FILTER_MIN_POINT", POINT),
     ("TEXSAMP1_MIN_FILTER_MIN_LINEAR", LINEAR),
     ("TEXSAMP1_MIP_FILTER_MIP_POINT", MIP_POINT),
+    ("TEXSAMP1_MIP_FILTER_MIP_LINEAR", MIP_LINEAR),
+    ("TEXSAMP1_CUBEMAP_INTERFACE_FILTERING_AUTO_SPAN_SEAM", AUTO_SPAN_SEAM),
     ("TEXSAMP1_FLOAT_COORD_NORMALIZATION_FORCE_UNNORMALIZED_COORDS", 1),
 ];
 const POINT: u32 = 1;
 const LINEAR: u32 = 2;
 const MIP_POINT: u32 = 2;
+const MIP_LINEAR: u32 = 3;
+/// Filters reach across a cube's edges.
+const AUTO_SPAN_SEAM: u32 = 2;
 
 impl Sampler {
-    pub const NEAREST: Sampler = Sampler { linear: false, address: [Address::ClampToEdge; 2], border: [0; 4], unnormalized: false };
+    pub const NEAREST: Sampler = Sampler { linear: false, mip_linear: false, address: [Address::ClampToEdge; 3], levels: [0.0, 16.0], border: [0; 4], unnormalized: false };
 
-    /// The 32-byte sampler (TSC entry). Linear images have one level, so the level
-    /// clamps stay 0.
+    /// The 32-byte sampler (TSC entry).
     pub fn entry(&self) -> [u32; 8] {
-        let [u, v] = self.address.map(|a| a as u32);
+        let [u, v, w] = self.address.map(|a| a as u32);
         let f = if self.linear { LINEAR } else { POINT };
+        let mip = if self.mip_linear { MIP_LINEAR } else { MIP_POINT };
+        // Four bits of level, eight of fraction.
+        let [least, most] = self.levels.map(|l| (l * 256.0).clamp(0.0, 4095.0) as u32);
         let [r, g, b, a] = self.border;
         [
-            u | v << 3 | (Address::ClampToEdge as u32) << 6 | 1 << 13,
-            f | f << 4 | MIP_POINT << 6 | (self.unnormalized as u32) << 25,
-            0,
+            u | v << 3 | w << 6 | 1 << 13,
+            f | f << 4 | mip << 6 | AUTO_SPAN_SEAM << 8 | (self.unnormalized as u32) << 25,
+            least | most << 12,
             0,
             r,
             g,
@@ -379,8 +406,9 @@ pub fn case_pools(c: &Case, k: &Kernel, root: &mut Root, texels: impl Fn(usize) 
         headers.extend(Image2d { va: texels(i.texels), width: i.width, height: i.height, pitch: i.pitch, format }.header()?);
     }
     for s in &c.samplers {
-        let address = [Address::from_vk(s.address[0]).ok_or(Error::Size)?, Address::from_vk(s.address[1]).ok_or(Error::Size)?];
-        samplers.extend(Sampler { linear: s.linear, address, border: s.border, unnormalized: false }.entry());
+        let mode = |n: usize| Address::from_vk(s.address[n]).ok_or(Error::Size);
+        let address = [mode(0)?, mode(1)?, Address::ClampToEdge];
+        samplers.extend(Sampler { linear: s.linear, address, border: s.border, ..Sampler::NEAREST }.entry());
     }
     let entry = |n: Option<usize>| n.map(|n| n as u32 + 1);
     bind(k, root, |slot| entry(c.images.iter().position(|i| i.slot == slot)), |slot| entry(c.samplers.iter().position(|s| s.slot == slot)))?;

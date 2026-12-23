@@ -13,6 +13,7 @@
 //! `vkCreateComputePipelines` = [`Device::create_pipeline`] (SPIR-V compiled by Bobbin),
 //! descriptor sets + push constants = the arguments of [`Commands::dispatch`],
 //! `vkCreateImage` + `vkCreateImageView` = [`Device::create_image`] (linear 2D images),
+//! [`Device::create_texture`] and [`Device::create_view`] (tiled ones of every shape),
 //! `vkCreateSampler` = [`Device::create_sampler`], both used through
 //! [`Commands::dispatch_bound`]; `vkCmdPipelineBarrier` = [`Commands::barrier`] (dispatches recorded back to back are
 //! also separated by one, so a later dispatch always sees an earlier one's writes),
@@ -25,6 +26,8 @@ use crate::heap::{self, Heap, Kind};
 use crate::image::{self, Format, Image2d, Sampler};
 use crate::push::{self, ComputeSetup, Push};
 use crate::root::{self, Root};
+use crate::tiled::{self, Shape, Tiled, View};
+use sex_bobbin::sm86::TexDim;
 use sex_bobbin::{ImageKind, Kernel};
 
 /// The platform half: CPU access to the device's memory range and one GPU queue.
@@ -97,12 +100,32 @@ impl From<image::Error> for Error {
     }
 }
 
-/// A linear 2D image: its texels are `buffer`'s bytes, `desc.pitch` from row to row.
+/// How an image's texels lie in its buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Linear(Image2d),
+    Tiled(Tiled),
+}
+
+/// An image, or a view of one, as shaders see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Image {
     pub buffer: Buffer,
-    pub desc: Image2d,
+    pub layout: Layout,
+    /// The shape a shader must declare it as.
+    pub dim: TexDim,
     header: u32,
+    /// Made by [`Device::create_view`]: the memory is another image's.
+    view: bool,
+}
+
+impl Image {
+    pub fn format(&self) -> Format {
+        match self.layout {
+            Layout::Linear(i) => i.format,
+            Layout::Tiled(t) => t.shape.format,
+        }
+    }
 }
 
 /// A sampler made by [`Device::create_sampler`].
@@ -198,8 +221,12 @@ impl<Q: Queue> Device<Q> {
 
     /// `vkCreateBuffer` + memory: zero-filled.
     pub fn create_buffer(&mut self, bytes: u64) -> Result<Buffer, Error> {
+        self.zeroed(bytes, SLOT_ALIGN)
+    }
+
+    fn zeroed(&mut self, bytes: u64, align: u64) -> Result<Buffer, Error> {
         let bytes = (bytes + 3) & !3;
-        let va = self.heap.alloc(bytes.max(4), SLOT_ALIGN)?;
+        let va = self.heap.alloc(bytes.max(4), align)?;
         let zero = [0u32; 256];
         let mut at = 0;
         while at < bytes {
@@ -233,16 +260,39 @@ impl<Q: Queue> Device<Q> {
         let pitch = Image2d::pitch_for(width, format);
         let buffer = self.create_buffer(u64::from(pitch) * u64::from(height))?;
         let desc = Image2d { va: buffer.va, width, height, pitch, format };
-        let made = desc.header().map_err(Error::from).and_then(|words| {
-            let p = self.pools()?;
-            let header = take(&mut p.headers)?;
-            Ok((p.at + 32 * u64::from(header), words, header))
-        });
-        match made {
-            Ok((at, words, header)) => {
-                self.queue.write(at, &words);
-                Ok(Image { buffer, desc, header })
-            }
+        self.image(buffer, desc.header(), Layout::Linear(desc), TexDim::D2)
+    }
+
+    /// `vkCreateImage` with optimal tiling, its memory (zero-filled) and the view of all
+    /// of it. The device's memory must be mapped with [`tiled::PTE_KIND`].
+    pub fn create_texture(&mut self, shape: Shape) -> Result<Image, Error> {
+        shape.check()?;
+        let buffer = self.zeroed(shape.bytes(), tiled::ALIGN)?;
+        let t = Tiled { va: buffer.va, shape };
+        self.image(buffer, t.header(&shape.whole()), Layout::Tiled(t), shape.dim)
+    }
+
+    /// `vkCreateImageView`: some levels and layers of a texture, as `view.dim`. A shader
+    /// sees a storage cube as a [`TexDim::D2Array`] of faces. Destroy it before the
+    /// texture.
+    pub fn create_view(&mut self, of: &Image, view: &View) -> Result<Image, Error> {
+        let Layout::Tiled(t) = of.layout else { return Err(image::Error::View.into()) };
+        let header = self.header(&t.header(view)?)?;
+        Ok(Image { header, dim: view.dim, view: true, ..*of })
+    }
+
+    /// Writes a texture header into the pool: its index.
+    fn header(&mut self, words: &[u32; 8]) -> Result<u32, Error> {
+        let p = self.pools()?;
+        let (i, at) = (take(&mut p.headers)?, p.at);
+        self.queue.write(at + 32 * u64::from(i), words);
+        Ok(i)
+    }
+
+    /// An image over a buffer made for it, which goes if there is no header.
+    fn image(&mut self, buffer: Buffer, words: Result<[u32; 8], image::Error>, layout: Layout, dim: TexDim) -> Result<Image, Error> {
+        match words.map_err(Error::from).and_then(|w| self.header(&w)) {
+            Ok(header) => Ok(Image { buffer, layout, dim, header, view: false }),
             Err(e) => {
                 self.destroy_buffer(buffer)?;
                 Err(e)
@@ -254,7 +304,40 @@ impl<Q: Queue> Device<Q> {
         if let Some(p) = self.pools.as_mut() {
             p.headers[i.header as usize] = false;
         }
-        self.destroy_buffer(i.buffer)
+        if i.view { Ok(()) } else { self.destroy_buffer(i.buffer) }
+    }
+
+    /// Writes one level of one layer of a texture from the CPU: `texels` packed row
+    /// after row, slice after slice.
+    pub fn write_level(&mut self, i: &Image, level: u32, layer: u32, texels: &[u8]) -> Result<(), Error> {
+        let (at, l, row) = level_of(i, level, layer, texels.len())?;
+        for (n, bytes) in texels.chunks(row).enumerate() {
+            let (y, z) = (n as u32 % l.height, n as u32 / l.height);
+            for (x, part) in bytes.chunks(16).enumerate() {
+                // Past a row's end is padding, or nothing.
+                let mut b = [0u8; 16];
+                b[..part.len()].copy_from_slice(part);
+                let words: [u32; 4] = core::array::from_fn(|w| u32::from_le_bytes([b[4 * w], b[4 * w + 1], b[4 * w + 2], b[4 * w + 3]]));
+                self.queue.write(at + l.at(16 * x as u32, y, z), &words);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one level of one layer, packed as [`Device::write_level`] takes it.
+    pub fn read_level(&mut self, i: &Image, level: u32, layer: u32, texels: &mut [u8]) -> Result<(), Error> {
+        let (at, l, row) = level_of(i, level, layer, texels.len())?;
+        for (n, bytes) in texels.chunks_mut(row).enumerate() {
+            let (y, z) = (n as u32 % l.height, n as u32 / l.height);
+            for (x, part) in bytes.chunks_mut(16).enumerate() {
+                let mut words = [0u32; 4];
+                self.queue.read(at + l.at(16 * x as u32, y, z), &mut words);
+                for (b, w) in part.iter_mut().zip(words.iter().flat_map(|w| w.to_le_bytes())) {
+                    *b = w;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `vkCreateSampler`.
@@ -377,6 +460,21 @@ impl<Q: Queue> Device<Q> {
     }
 }
 
+/// Where a level of a layer starts, its layout, and the bytes in a row; `bytes` must be
+/// its exact size.
+fn level_of(i: &Image, level: u32, layer: u32, bytes: usize) -> Result<(u64, tiled::Level, usize), Error> {
+    let Layout::Tiled(t) = i.layout else { return Err(image::Error::View.into()) };
+    if level >= t.shape.levels || layer >= t.shape.layers {
+        return Err(image::Error::View.into());
+    }
+    let l = t.shape.level(level);
+    let row = l.width as usize * t.shape.format.texel_bytes() as usize;
+    if bytes != row * l.height as usize * l.depth as usize {
+        return Err(image::Error::Size.into());
+    }
+    Ok((t.va + u64::from(layer) * t.shape.layer_bytes() + l.offset, l, row))
+}
+
 impl Commands {
     /// `vkCmdBindPipeline` + `vkCmdBindDescriptorSets` + `vkCmdPushConstants` +
     /// `vkCmdDispatch`: binding `i` is `buffers[i]`, push constants from byte 0.
@@ -448,9 +546,15 @@ impl Commands {
         }
         let bound = |slot: u32| p.kernel.images.iter().find(|i| i.slot == slot).and_then(|i| at(i.set, i.binding));
         if p.kernel.images.iter().any(|i| {
-            i.kind == ImageKind::Storage && matches!(at(i.set, i.binding), Some(Bound::Image(im)) if !im.desc.format.storage())
+            i.kind == ImageKind::Storage && matches!(at(i.set, i.binding), Some(Bound::Image(im)) if !im.format().storage())
         }) {
             return Err(Error::Bindings);
+        }
+        // A header of another shape than the shader's instructions name faults the GPU.
+        for i in p.kernel.images.iter().filter(|i| i.kind != ImageKind::Sampler) {
+            if matches!(at(i.set, i.binding), Some(Bound::Image(im) | Bound::Combined(im, _)) if im.dim != i.dim) {
+                return Err(image::Error::Dim(i.slot).into());
+            }
         }
         image::bind(
             &p.kernel,

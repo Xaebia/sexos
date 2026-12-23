@@ -72,8 +72,8 @@ enum Val {
     /// a dynamic byte offset (VRZ for none). Every element takes 4 bytes per component.
     LocalPtr { ty: u32, off: u32, dynamic: VReg },
     /// An image or sampler variable, and one loaded from it: its root-table slot.
-    ImgPtr { slot: u32 },
-    Img { slot: u32 },
+    ImgPtr { slot: u32, dim: sm86::TexDim },
+    Img { slot: u32, dim: sm86::TexDim },
 }
 
 const ALL: u32 = u32::MAX;
@@ -1428,8 +1428,10 @@ pub fn compile_with(words: &[u32], opts: &Options) -> Result<Kernel, Error> {
                 if images.iter().any(|i| i.slot == slot) {
                     return Err(Error::Shape("two images share one descriptor binding"));
                 }
-                images.push(ImageSlot { set, binding, slot, kind: images::kind_of(&l, pointee)? });
-                l.vals.insert(id, Val::ImgPtr { slot });
+                let (kind, dim) = images::kind_of(&l, pointee)?;
+                let seen = if kind == ImageKind::Storage && dim.cube() { sm86::TexDim::D2Array } else { dim };
+                images.push(ImageSlot { set, binding, slot, kind, dim: seen });
+                l.vals.insert(id, Val::ImgPtr { slot, dim });
             }
             storage::PUSH_CONSTANT => {
                 l.vals.insert(id, Val::PushPtr { offset: 0 });
@@ -2211,6 +2213,11 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     }
                     _ => return Err(Error::Shape("load")),
                 };
+                let v = if matches!(l.tys.get(&ty), Some(Ty::Bool)) && !matches!(v, Val::P(..)) {
+                    compare(l, op::I_NOT_EQUAL, v, Val::K(0))?
+                } else {
+                    v
+                };
                 l.vals.insert(id, v);
             }
             op::STORE => {
@@ -2230,6 +2237,7 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                     }
                     Val::VarPtr { var, comp } => {
                         let v = l.get(obj)?;
+                        let v = word_of(l, v)?;
                         l.store_var(var, comp, v)?;
                     }
                     Val::LocalPtr { ty, off, dynamic } => {
@@ -2247,7 +2255,10 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                         } else {
                             let regs = match l.get(obj)? {
                                 Val::Vec { n, r } => r[..n as usize].to_vec(),
-                                v => alloc::vec![l.reg(v)?],
+                                v => {
+                                    let v = word_of(l, v)?;
+                                    alloc::vec![l.reg(v)?]
+                                }
                             };
                             for (k, data) in regs.into_iter().enumerate() {
                                 l.emit(OpR::Stl { addr: dynamic, data, off: (off + 4 * k as u32) as i32 });
@@ -2800,7 +2811,8 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 }
                 let n = match l.tys.get(&pointee) {
                     Some(Ty::Vector { n }) => *n,
-                    Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) => 1,
+                    // A condition is kept as 0 or 1.
+                    Some(Ty::Int { width: 8 | 16 | 32, .. }) | Some(Ty::Float { width: 16 | 32 }) | Some(Ty::Bool) => 1,
                     Some(Ty::Int { width: 64, .. }) => 2,
                     _ => return Err(Error::Shape("local variable of this type (stage V2)")),
                 };
@@ -3739,6 +3751,8 @@ fn glsl_v4(f: u32) -> bool {
     matches!(
         f,
         glsl::TRUNC
+            | glsl::ROUND
+            | glsl::ROUND_EVEN
             | glsl::FIND_I_LSB
             | glsl::FIND_S_MSB
             | glsl::FIND_U_MSB
@@ -3845,8 +3859,9 @@ fn ext_v4(l: &mut Lower, f: u32, xs: &[Val]) -> Result<Val, Error> {
                 Val::R(neg_where(l, r, s))
             }
         },
-        glsl::FLOOR | glsl::CEIL | glsl::TRUNC => {
+        glsl::FLOOR | glsl::CEIL | glsl::TRUNC | glsl::ROUND | glsl::ROUND_EVEN => {
             let mode = match f {
+                glsl::ROUND | glsl::ROUND_EVEN => Round::Even,
                 glsl::FLOOR => Round::Floor,
                 glsl::CEIL => Round::Ceil,
                 _ => Round::Trunc,
@@ -3969,6 +3984,15 @@ fn put(l: &mut Lower, v: Val, index: VReg, x: Val) -> Result<Val, Error> {
 }
 
 /// `c ? x : y` for one component.
+/// A condition as the word memory and variables keep it in, 1 or 0; other values as they
+/// are.
+fn word_of(l: &mut Lower, v: Val) -> Result<Val, Error> {
+    match v {
+        Val::P(p, n) => select(l, (p, n), Val::K(1), Val::K(0)),
+        v => Ok(v),
+    }
+}
+
 fn select(l: &mut Lower, c: Cond, x: Val, y: Val) -> Result<Val, Error> {
     if c.0 == VPT {
         return Ok(if c.1 { y } else { x });

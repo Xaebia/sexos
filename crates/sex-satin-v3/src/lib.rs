@@ -157,8 +157,8 @@ impl Gpu {
         self.pieces
     }
 
-    fn bind(&mut self, va: u64, object: u64, bytes: u64) -> Result<(), &'static str> {
-        let r = ring::Record { op: ring::OP_BIND, flags: 0, w: [va, object, 0, bytes, 0, 0, 0] };
+    fn bind(&mut self, va: u64, object: u64, bytes: u64, kind: u64) -> Result<(), &'static str> {
+        let r = ring::Record { op: ring::OP_BIND, flags: 0, w: [va, object, 0, bytes, kind, 0, 0] };
         self.bind.run(&[r])
     }
 
@@ -180,7 +180,7 @@ impl Gpu {
             let n = (pages - done).min(PIECE_PAGES);
             let object = call(v3::Call::MemPin { epoch: self.epoch, address: cpu + done * PAGE, pages: n })?;
             self.pieces += 1;
-            self.bind(va + done * PAGE, object, n * PAGE)?;
+            self.bind(va + done * PAGE, object, n * PAGE, sex_satin::tiled::PTE_KIND)?;
             done += n;
         }
         self.next_va = (va + bytes + 0xffff) & !0xffff;
@@ -198,7 +198,7 @@ impl Gpu {
             let n = (pages - done).min(PIECE_PAGES);
             let object = call(v3::Call::VramAlloc { epoch: self.epoch, pages: n })?;
             self.pieces += 1;
-            self.bind(va + done * PAGE, object, n * PAGE)?;
+            self.bind(va + done * PAGE, object, n * PAGE, 0)?;
             done += n;
         }
         self.next_va = (va + bytes + 0xffff) & !0xffff;

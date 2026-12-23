@@ -1,0 +1,43 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Storage images of every shape. Pass 0 stores a number made from each texel's place,
+// pass 1 loads them back.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { uvec4 o[]; };
+layout(binding = 1, rgba8ui) uniform uimage3D solid;         // level 1 of 20 x 12 x 9
+layout(binding = 2, r32ui) uniform uimage2DArray planes;     // 37 x 21, 5 layers
+layout(binding = 3, r16ui) uniform uimage1D line;            // 300
+layout(binding = 4, rg32ui) uniform uimage1DArray lines;     // 24, 3 layers
+layout(binding = 5, rgba16ui) uniform uimageCube cube;       // 8
+layout(binding = 6, r32ui) uniform uimageCubeArray cubes;    // level 1 of 8, 2 cubes
+layout(push_constant) uniform Push { uint pass; };
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    ivec3 s = imageSize(solid);
+    ivec3 at3 = ivec3(i % s.x, i / s.x % s.y, i / (s.x * s.y) % s.z);
+    ivec3 p = imageSize(planes);
+    ivec3 at2 = ivec3(i % p.x, i / p.x % p.y, i / (p.x * p.y) % p.z);
+    int at1 = i % imageSize(line);
+    ivec2 q = imageSize(lines);
+    ivec2 row = ivec2(i % q.x, i / q.x % q.y);
+    int side = imageSize(cube).x;
+    ivec3 on = ivec3(i % side, i / side % side, i / (side * side) % 6);
+    ivec3 k = imageSize(cubes);
+    ivec3 of = ivec3(i % k.x, i / k.x % k.y, i / (k.x * k.y) % (6 * k.z));
+    if (pass == 0u) {
+        imageStore(solid, at3, uvec4(at3, 200));
+        imageStore(planes, at2, uvec4(at2.x + 1000 * at2.y + 1000000 * at2.z));
+        imageStore(line, at1, uvec4(at1 * 3 + 7));
+        imageStore(lines, row, uvec4(row, 0, 0));
+        imageStore(cube, on, uvec4(on, 40000));
+        imageStore(cubes, of, uvec4(of.x + 16 * of.y + 256 * of.z));
+    } else {
+        o[i * 6 + 0] = imageLoad(solid, at3);
+        o[i * 6 + 1] = uvec4(imageLoad(planes, at2).x, imageLoad(line, at1).x, imageLoad(lines, row).xy);
+        o[i * 6 + 2] = imageLoad(cube, on);
+        o[i * 6 + 3] = uvec4(imageLoad(cubes, of).x, k);
+        o[i * 6 + 4] = uvec4(s, side);
+        o[i * 6 + 5] = uvec4(p, q.y);
+    }
+}

@@ -1146,6 +1146,10 @@ built! {
     image_separate,
     /// Storage image loads and stores in four formats.
     image_store,
+    /// Sampled textures of every shape, with mip levels.
+    texture_shapes,
+    /// Storage images of every shape.
+    texture_store,
 }
 
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,

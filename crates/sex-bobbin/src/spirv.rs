@@ -190,6 +190,7 @@ pub mod op {
     pub const IMAGE: u16 = 100;
     pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
     pub const IMAGE_QUERY_SIZE: u16 = 104;
+    pub const IMAGE_QUERY_LEVELS: u16 = 106;
 }
 
 pub mod storage {
@@ -240,6 +241,8 @@ pub const GLSL_FMA: u32 = 50;
 pub const GLSL_UNPACK_HALF_2X16: u32 = 62;
 /// More GLSL.std.450 instructions (stage V4).
 pub mod glsl {
+    pub const ROUND: u32 = 1;
+    pub const ROUND_EVEN: u32 = 2;
     pub const TRUNC: u32 = 3;
     pub const F_ABS: u32 = 4;
     pub const S_ABS: u32 = 5;

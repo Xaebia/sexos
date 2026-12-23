@@ -13,6 +13,7 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
+use sex_satin::tiled::PTE_KIND;
 use sex_satin::push::{self, Push};
 use sex_satin::qmd;
 use sex_satin::root::Root;
@@ -506,7 +507,7 @@ pub extern "C" fn _start() -> ! {
     };
     let seal = |point: u64| ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
     let exec = |at: u64, n: usize| ring::Record { op: ring::OP_EXEC, flags: 0, w: [gpu(at), (n * 4) as u64, 0, 0, 0, 0, 0] };
-    let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, BYTES, 0, 0, 0] };
+    let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [BIND_VA, object, 0, BYTES, PTE_KIND, 0, 0] };
     if let Err(e) = run(1, &[bind, seal(1)], 1) { stop("bind", e); }
     // The local-memory area: a second loan, pinned and bound at LOCAL_AREA_VA. If any
     // step is refused the suite still runs, and local-memory kernels are skipped.
@@ -524,7 +525,7 @@ pub extern "C" fn _start() -> ! {
         let at = m.end() - LOCAL_AREA_BYTES;
         sex_pdx::dma_lend::offer_to(GPU_PD, at, LOCAL_AREA_BYTES, access).map_err(|_| "offer")?;
         let obj = call(v3::Call::MemPin { epoch, address: at, pages: LOCAL_AREA_PAGES })?;
-        let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [LOCAL_AREA_VA, obj, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
+        let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [LOCAL_AREA_VA, obj, 0, LOCAL_AREA_BYTES, PTE_KIND, 0, 0] };
         run(1, &[bind, seal(2)], 2).map(|_| at)
     })();
     match local_area {
@@ -720,12 +721,14 @@ pub extern "C" fn _start() -> ! {
         let t0 = sex_pdx::get_ticks();
         let r = local_area.and_then(|base| {
             let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run, point };
-            sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
+            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
                 .and_then(|mut dev| sex_satin::image_check::run(&mut dev))
                 .map_err(|e| {
                     sex_pdx::serial_record!("[bobbinsuite] case=satin_images error={:?}", e);
                     "device"
-                })
+                });
+            point = q.point;
+            r
         });
         let (ok, wrong, why) = match r {
             Ok(wrong) => (wrong == 0, wrong, "none"),
@@ -736,7 +739,32 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if images_ok { passed += 1; }
-    let total = cases.len() + 2 - skipped;
+    // Textures of every shape, with mip levels, in the same place.
+    let textures_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let r = local_area.and_then(|base| {
+            let mut q = V3Queue { base, va: LOCAL_AREA_VA, run: &run, point };
+            let r = sex_satin::device::Device::new(&mut q, LOCAL_AREA_VA, LOCAL_AREA_BYTES, setup)
+                .and_then(|mut dev| sex_satin::texture_check::run(&mut dev))
+                .map_err(|e| {
+                    sex_pdx::serial_record!("[bobbinsuite] case=satin_textures error={:?}", e);
+                    "device"
+                });
+            point = q.point;
+            r
+        });
+        let (wrong, why) = match r {
+            Ok(wrong) => (wrong, "none"),
+            Err(why) => (Default::default(), why),
+        };
+        let ok = r.is_ok() && wrong.none();
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_textures result={} sampled={} vectors={:#x} loaded={} stored={} error={} ms={}",
+            if ok { "pass" } else { "fail" }, wrong.sampled, wrong.sampled_mask, wrong.loaded, wrong.stored, why,
+            sex_pdx::get_ticks().saturating_sub(t0));
+        ok
+    };
+    if textures_ok { passed += 1; }
+    let total = cases.len() + 3 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

@@ -162,13 +162,21 @@ fn copy_packet_matches_nvidia() {
 
 #[test]
 fn texture_headers_and_samplers_match_nvidia() {
-    use sex_satin::image;
-    for &(name, hi, lo) in image::HEADER_FIELDS {
-        let d = define(TEXTURE_H, &format!("NVC797_TEXHEAD_PITCH_{name}")).unwrap_or_else(|| panic!("{name} not in clc797tex.h"));
-        assert_eq!(mw(d), (hi, lo), "{name}");
-    }
-    for &(name, v) in image::HEADER_VALUES {
-        assert_eq!(num(define(TEXTURE_H, &format!("NVC797_TEXHEAD_PITCH_{name}")).unwrap_or_else(|| panic!("{name}"))), v as u64, "{name}");
+    use sex_satin::{image, tiled};
+    for (kind, fields, values) in [
+        ("PITCH", image::HEADER_FIELDS, image::HEADER_VALUES),
+        ("BL", tiled::HEADER_FIELDS, tiled::HEADER_VALUES),
+        // Both kinds of header take the format fields from one place.
+        ("BL", &image::HEADER_FIELDS[..9], &image::HEADER_VALUES[5..]),
+    ] {
+        for &(name, hi, lo) in fields {
+            let d = define(TEXTURE_H, &format!("NVC797_TEXHEAD_{kind}_{name}")).unwrap_or_else(|| panic!("{name} not in clc797tex.h"));
+            assert_eq!(mw(d), (hi, lo), "{kind} {name}");
+        }
+        for &(name, v) in values {
+            let d = define(TEXTURE_H, &format!("NVC797_TEXHEAD_{kind}_{name}")).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(num(d), v as u64, "{kind} {name}");
+        }
     }
     for &(word, (name, hi, lo)) in image::SAMPLER_FIELDS {
         let d = define(TEXTURE_H, &format!("NVC797_TEXSAMP{word}_{name}")).unwrap_or_else(|| panic!("{name}"));

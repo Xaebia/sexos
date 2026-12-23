@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-//! The simulated GPU's texture unit: linear 2D images, read from the 32-byte headers and
-//! samplers in memory. It decodes them from clc797tex.h's bit positions on its own, so a
+//! The simulated GPU's texture unit: linear 2D images and block-linear ones of every
+//! shape, read from the 32-byte headers and samplers in memory. It decodes them from clc797tex.h's bit positions on its own, so a
 //! field Satin puts in the wrong place shows up as a wrong texel here.
 use super::Gpu;
 
@@ -10,12 +10,28 @@ fn field(h: &[u32; 8], hi: u32, lo: u32) -> u32 {
     ((v >> (lo % 32)) & ((1u64 << (hi - lo + 1)) - 1)) as u32
 }
 
+/// Shapes, as TEXTURE_TYPE and instructions number them (a cube array is 8 in one and 7
+/// in the other).
+const D1: u32 = 0;
+const D3: u32 = 2;
+const CUBE: u32 = 3;
+const D1_ARRAY: u32 = 4;
+const CUBE_ARRAY: u32 = 7;
+
+/// A texel's place: x, y, z and the layer (a cube's faces are layers).
+pub type At = ([i64; 3], i64);
+
 pub struct Image {
     h: [u32; 8],
     va: u64,
+    /// 0 for a block-linear image.
     pitch: u64,
-    pub width: i64,
-    pub height: i64,
+    dim: u32,
+    size: [i64; 3],
+    layers: i64,
+    /// The levels in memory, and the first and last the view shows.
+    levels: u32,
+    view: (u32, u32),
     /// Channels and bits per channel in memory.
     channels: usize,
     bits: usize,
@@ -33,8 +49,14 @@ impl Image {
         let i = handle & 0xf_ffff;
         assert!(pool != 0 && i != 0 && i <= max, "texture header {i} (pool {pool:#x}, last {max})");
         let h: [u32; 8] = core::array::from_fn(|w| gpu.r32(pool + 32 * i as u64 + 4 * w as u64));
-        assert_eq!(field(&h, 87, 85), 2, "HEADER_VERSION is SELECT_PITCH");
-        assert_eq!(field(&h, 154, 151), 7, "TEXTURE_TYPE is TWO_D_NO_MIPMAP");
+        let tiled = match field(&h, 87, 85) {
+            2 => {
+                assert_eq!(field(&h, 154, 151), 7, "TEXTURE_TYPE is TWO_D_NO_MIPMAP");
+                false
+            }
+            3 => true,
+            v => panic!("HEADER_VERSION {v}"),
+        };
         assert_eq!(field(&h, 191, 191), 1, "NORMALIZED_COORDS");
         let (channels, bits) = match field(&h, 6, 0) {
             0x01 => (4, 32),
@@ -50,11 +72,28 @@ impl Image {
         };
         let num = field(&h, 9, 7);
         assert!([field(&h, 12, 10), field(&h, 15, 13), field(&h, 18, 16)] == [num; 3], "one data type");
+        let dim = match field(&h, 154, 151) {
+            7 => 1,
+            8 => CUBE_ARRAY,
+            t @ 0..=5 => t,
+            t => panic!("TEXTURE_TYPE {t}"),
+        };
+        let depth = if tiled { field(&h, 189, 176) as i64 + 1 } else { 1 };
+        let high = (field(&h, 80, 64) as u64) << 32;
+        let (width, height) = (field(&h, 144, 128) as i64 + 1, field(&h, 175, 160) as i64 + 1);
+        assert!(dim & 3 != D1 || height == 1, "a 1D image has one row");
         Image {
-            va: (field(&h, 63, 37) as u64) << 5 | (field(&h, 80, 64) as u64) << 32,
-            pitch: (field(&h, 111, 96) as u64) << 5,
-            width: field(&h, 144, 128) as i64 + 1,
-            height: field(&h, 175, 160) as i64 + 1,
+            va: high | if tiled { (field(&h, 63, 41) as u64) << 9 } else { (field(&h, 63, 37) as u64) << 5 },
+            pitch: if tiled { 0 } else { (field(&h, 111, 96) as u64) << 5 },
+            dim,
+            size: [width, height, if dim == D3 { depth } else { 1 }],
+            layers: match dim {
+                D3 => 1,
+                CUBE | CUBE_ARRAY => 6 * depth,
+                _ => depth,
+            },
+            levels: if tiled { field(&h, 127, 124) + 1 } else { 1 },
+            view: if tiled { (field(&h, 227, 224), field(&h, 231, 228)) } else { (0, 0) },
             h,
             channels,
             bits,
@@ -62,23 +101,85 @@ impl Image {
         }
     }
 
-    fn inside(&self, x: i64, y: i64) -> bool {
-        (0..self.width).contains(&x) && (0..self.height).contains(&y)
+    /// The shape an instruction must name to read this image.
+    pub fn dim(&self) -> u32 {
+        self.dim
     }
 
-    fn at(&self, x: i64, y: i64, c: usize) -> u64 {
-        self.va + y as u64 * self.pitch + (x as usize * self.channels + c) as u64 * self.bits as u64 / 8
+    /// TXQ of TEX_HEADER_DIMENSION: the sides, then the layers; the levels last.
+    pub fn query(&self, level: u32, comp: usize) -> u32 {
+        if comp == 3 {
+            return self.view.1 - self.view.0 + 1;
+        }
+        let n = self.size_at(level);
+        let mut v = match self.dim & 3 {
+            D1 => vec![n[0]],
+            D3 => n.to_vec(),
+            _ => n[..2].to_vec(),
+        };
+        if self.dim >= D1_ARRAY {
+            v.push(if self.dim == CUBE_ARRAY { self.layers / 6 } else { self.layers });
+        }
+        v.get(comp).copied().unwrap_or(1) as u32
+    }
+
+    /// The size of a level of the view.
+    fn size_at(&self, level: u32) -> [i64; 3] {
+        self.size.map(|n| (n >> (level + self.view.0)).max(1))
+    }
+
+    fn inside(&self, level: u32, (p, layer): At) -> bool {
+        let n = self.size_at(level);
+        level + self.view.0 <= self.view.1 && (0..self.layers).contains(&layer) && (0..3).all(|k| (0..n[k]).contains(&p[k]))
+    }
+
+    /// Bytes of a level of the image in memory, and the logarithms of its blocks' GOBs
+    /// down and back.
+    fn blocks(&self, level: u32) -> ([u64; 3], u32, u32) {
+        let n = self.size.map(|n| (n >> level).max(1) as u64);
+        let (mut y, mut z) = (field(&self.h, 101, 99), field(&self.h, 104, 102));
+        // No block is more than twice as large as the level needs.
+        while y > 0 && 8u64 << (y - 1) >= n[1] {
+            y -= 1;
+        }
+        while z > 0 && 1u64 << (z - 1) >= n[2] {
+            z -= 1;
+        }
+        let row = n[0] * (self.channels * self.bits / 8) as u64;
+        ([row.next_multiple_of(64), n[1].next_multiple_of(8 << y), n[2].next_multiple_of(1 << z)], y, z)
+    }
+
+    fn at(&self, level: u32, ([x, y, z], layer): At, c: usize) -> u64 {
+        let x = (x as usize * self.channels + c) as u64 * self.bits as u64 / 8;
+        let (y, z) = (y as u64, z as u64);
+        if self.pitch != 0 {
+            return self.va + y * self.pitch + x;
+        }
+        assert_eq!((field(&self.h, 98, 96), field(&self.h, 108, 106), field(&self.h, 235, 232)), (0, 0, 0), "plain blocks, one sample");
+        let bytes = |l: u32| self.blocks(l).0.iter().product::<u64>();
+        let (_, y0, z0) = self.blocks(0);
+        let stride = (0..self.levels).map(bytes).sum::<u64>().next_multiple_of(512 << (y0 + z0));
+        let level = level + self.view.0;
+        let start = self.va + layer as u64 * stride + (0..level).map(bytes).sum::<u64>();
+        let ([w, h, _], ylog, zlog) = self.blocks(level);
+        // Slabs of blocks, rows of blocks, blocks, slices of a block, GOBs of a slice.
+        let (deep, tall) = (1u64 << zlog, 8u64 << ylog);
+        let gobs = z / deep * deep * w * h + y / tall * tall * w * deep + x / 64 * 64 * tall * deep + (z % deep) * 64 * tall + (y % tall) / 8 * 512;
+        // TuringColor2D: sixteen-byte pieces, two across and four down, then the same
+        // below them, then the right half.
+        let piece = [[0u64, 0x10, 0x20, 0x30, 0x80, 0x90, 0xa0, 0xb0], [0x40, 0x50, 0x60, 0x70, 0xc0, 0xd0, 0xe0, 0xf0]];
+        start + gobs + x % 64 / 32 * 256 + piece[(x % 32 / 16) as usize][(y % 8) as usize] + x % 16
     }
 
     /// One texel's four channels as 32-bit shader values (0 outside the image).
-    pub fn texel(&self, gpu: &Gpu, x: i64, y: i64) -> [u32; 4] {
-        if !self.inside(x, y) {
+    pub fn texel(&self, gpu: &Gpu, level: u32, at: At) -> [u32; 4] {
+        if !self.inside(level, at) {
             return [0; 4];
         }
         let max = (1u64 << self.bits.min(31)) as f32;
         let raw: Vec<u32> = (0..self.channels)
             .map(|c| {
-                let va = self.at(x, y, c);
+                let va = self.at(level, at, c);
                 let v = gpu.r32(va & !3) >> (8 * (va & 3));
                 if self.bits == 32 { v } else { v & ((1 << self.bits) - 1) }
             })
@@ -103,8 +204,8 @@ impl Image {
     }
 
     /// SUST.P: converts and writes the channels the format has; nothing outside.
-    pub fn store(&self, gpu: &mut Gpu, x: i64, y: i64, v: [u32; 4]) {
-        if !self.inside(x, y) {
+    pub fn store(&self, gpu: &mut Gpu, at: At, v: [u32; 4]) {
+        if !self.inside(0, at) {
             return;
         }
         let max = (1u64 << self.bits.min(31)) as f32 - 1.0;
@@ -116,7 +217,7 @@ impl Image {
                 (7, 16) => sex_bobbin::tensor::f32_to_f16(f) as u32,
                 _ => v,
             };
-            let va = self.at(x, y, c);
+            let va = self.at(0, at, c);
             let mask = if self.bits == 32 { u32::MAX } else { (1 << self.bits) - 1 };
             let s = 8 * (va & 3);
             let old = gpu.r32(va & !3);
@@ -135,8 +236,9 @@ impl Sampler {
         Sampler(core::array::from_fn(|w| gpu.r32(pool + 32 * i as u64 + 4 * w as u64)))
     }
 
-    /// Texel (x, y) under the address modes, or the border colour.
-    fn fetch(&self, gpu: &Gpu, m: &Image, x: i64, y: i64) -> [u32; 4] {
+    /// The texel at `p` under the address modes, or the border colour. Past a cube face's
+    /// edge the hardware goes on to the next face, which is not simulated.
+    fn fetch(&self, gpu: &Gpu, m: &Image, level: u32, (p, layer): At) -> [u32; 4] {
         let wrap = |mode: u32, i: i64, n: i64| match mode {
             0 => Some(i.rem_euclid(n)),
             1 => Some((n - 1) - (i.rem_euclid(2 * n) - (n - 1)).abs() + (i.rem_euclid(2 * n) >= n) as i64),
@@ -144,41 +246,197 @@ impl Sampler {
             3 => (0..n).contains(&i).then_some(i),
             _ => panic!("address mode {mode}"),
         };
-        match (wrap(self.0[0] & 7, x, m.width), wrap(self.0[0] >> 3 & 7, y, m.height)) {
-            (Some(x), Some(y)) => m.texel(gpu, x, y),
+        let n = m.size_at(level);
+        if m.dim & 3 == CUBE {
+            assert!(m.inside(level, (p, layer)), "filter across a cube's edge");
+        }
+        let q: Vec<i64> = (0..3).filter_map(|k| if k < sides(m.dim) { wrap(self.0[0] >> (3 * k) & 7, p[k], n[k]) } else { Some(0) }).collect();
+        match q[..] {
+            [x, y, z] => m.texel(gpu, level, ([x, y, z], layer.clamp(0, m.layers - 1))),
             _ => [self.0[4], self.0[5], self.0[6], self.0[7]],
         }
     }
 
     /// The texel position in 1/256ths, as the filter sees it.
-    fn position(&self, m: &Image, u: f32, v: f32) -> (i64, i64) {
-        let scale = |c: f32, n: i64| {
-            let t = if self.0[1] >> 25 & 1 == 1 { c } else { c * n as f32 };
-            (t * 256.0).floor() as i64
-        };
-        (scale(u, m.width), scale(v, m.height))
+    fn position(&self, m: &Image, level: u32, u: [f32; 3]) -> [i64; 3] {
+        let n = m.size_at(level);
+        let raw = self.0[1] >> 25 & 1 == 1;
+        assert!(!raw || m.levels == 1, "unnormalized coordinates work without mip levels only");
+        core::array::from_fn(|k| if k < sides(m.dim) { ((if raw { u[k] } else { u[k] * n[k] as f32 }) * 256.0).floor() as i64 } else { 0 })
     }
 
-    pub fn sample(&self, gpu: &Gpu, m: &Image, u: f32, v: f32) -> [u32; 4] {
-        let (x, y) = self.position(m, u, v);
-        // One level: MAG and MIN must agree for the choice not to matter.
-        let filter = self.0[1] & 7;
-        assert_eq!(filter, self.0[1] >> 4 & 3, "MAG and MIN filters");
-        if filter == 1 {
-            return self.fetch(gpu, m, x >> 8, y >> 8);
+    /// Filtered sample at `lod`.
+    pub fn sample(&self, gpu: &Gpu, m: &Image, u: [f32; 3], layer: i64, lod: f32) -> [u32; 4] {
+        let clamp = |shift: u32| (self.0[2] >> shift & 0xfff) as i64;
+        let lod = ((lod * 256.0).floor() as i64).clamp(clamp(0), clamp(12).max(clamp(0)));
+        // MAG_FILTER up to level 0, MIN_FILTER beyond.
+        let filter = if lod <= 0 { self.0[1] & 7 } else { self.0[1] >> 4 & 3 };
+        let last = (m.view.1 - m.view.0) as i64;
+        let at = |l: i64| self.one_level(gpu, m, l.clamp(0, last) as u32, u, layer, filter);
+        match self.0[1] >> 6 & 3 {
+            1 => at(0),
+            2 => at((lod + 127) >> 8),
+            3 => {
+                let (l, part) = (lod.clamp(0, last * 256) >> 8, (lod.clamp(0, last * 256) & 255) as f32 / 256.0);
+                if part == 0.0 { at(l) } else { mix(at(l), at(l + 1), part) }
+            }
+            f => panic!("MIP_FILTER {f}"),
         }
-        let (x, y) = (x - 128, y - 128);
-        let (a, b) = ((x & 255) as f32 / 256.0, (y & 255) as f32 / 256.0);
-        let t: Vec<[u32; 4]> = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|&(i, j)| self.fetch(gpu, m, (x >> 8) + i, (y >> 8) + j)).collect();
-        core::array::from_fn(|c| {
-            let [p, q, r, s] = core::array::from_fn(|k| f32::from_bits(t[k][c]));
-            ((p + (q - p) * a) * (1.0 - b) + (r + (s - r) * a) * b).to_bits()
-        })
     }
 
-    pub fn gather(&self, gpu: &Gpu, m: &Image, u: f32, v: f32, c: usize) -> [u32; 4] {
-        let (x, y) = self.position(m, u, v);
+    fn one_level(&self, gpu: &Gpu, m: &Image, level: u32, u: [f32; 3], layer: i64, filter: u32) -> [u32; 4] {
+        let p = self.position(m, level, u);
+        if filter == 1 {
+            return self.fetch(gpu, m, level, (p.map(|v| v >> 8), layer));
+        }
+        assert_eq!(filter, 2, "filter");
+        let n = sides(m.dim);
+        let t: [i64; 3] = core::array::from_fn(|k| if k < n { p[k] - 128 } else { 0 });
+        let mut row: Vec<[u32; 4]> = (0..1i64 << n)
+            .map(|c| self.fetch(gpu, m, level, (core::array::from_fn(|k| (t[k] >> 8) + (c >> k & 1)), layer)))
+            .collect();
+        for v in &t[..n] {
+            row = row.chunks(2).map(|c| mix(c[0], c[1], (v & 255) as f32 / 256.0)).collect();
+        }
+        row[0]
+    }
+
+    pub fn gather(&self, gpu: &Gpu, m: &Image, u: [f32; 3], layer: i64, c: usize) -> [u32; 4] {
+        let [x, y, _] = self.position(m, 0, u);
         let (i, j) = ((x - 128) >> 8, (y - 128) >> 8);
-        [(i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j)].map(|(x, y)| self.fetch(gpu, m, x, y)[c])
+        [(i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j)].map(|(x, y)| self.fetch(gpu, m, 0, ([x, y, 0], layer))[c])
+    }
+}
+
+/// `p + (q - p) * t` of four float channels, kept apart when a neighbour has no weight.
+fn mix(p: [u32; 4], q: [u32; 4], t: f32) -> [u32; 4] {
+    core::array::from_fn(|c| {
+        let (p, q) = (f32::from_bits(p[c]), f32::from_bits(q[c]));
+        (p * (1.0 - t) + q * t).to_bits()
+    })
+}
+
+/// Coordinates a filter runs over.
+fn sides(dim: u32) -> usize {
+    match dim & 3 {
+        D1 => 1,
+        D3 => 3,
+        _ => 2,
+    }
+}
+
+/// One TEX, TLD, TLD4 or TXD: `opc`, its instruction fields `f(low, bits)`, and the
+/// registers.
+pub fn unit(gpu: &Gpu, opc: u32, handle: u32, f: &dyn Fn(u32, u32) -> u32, reg: &dyn Fn(u32) -> u32) -> [u32; 4] {
+    let m = Image::load(gpu, handle);
+    let (dim, scalar, offsets) = (f(61, 3), f(60, 1) == 1, f(76, 1) == 1);
+    assert_eq!(dim, m.dim, "the instruction's shape and the header's");
+    let (fetch, grad, gather) = (opc == 0xb66, opc == 0xb6c, opc == 0xb63);
+    let coords = if dim & 3 == D1 { 1 } else if dim & 3 >= D3 { 3 } else { 2 };
+    let array = dim >= D1_ARRAY;
+    // LZ (1) or LL (3); TLD4 has its component there.
+    let mode = f(87, 2);
+    assert!(gather || mode == if grad { 0 } else { mode & 1 | 2 & mode } && (grad || mode & 1 == 1), "level mode");
+    let level = !gather && !grad && mode == 3;
+    assert_eq!(f(77, 1) == 1, fetch && (level || array), ".CL");
+    let place = coords + array as usize;
+    let extra = level as usize + offsets as usize;
+    let (na, nb) = if grad {
+        assert!(!scalar && !offsets && coords < 3);
+        (place, 2 * coords)
+    } else {
+        assert_eq!(scalar, place + extra <= 4, ".SCR");
+        if scalar { ((place + extra).div_ceil(2), (place + extra) / 2) } else { (place, extra) }
+    };
+    let run = |first: u32, n: usize| -> Vec<u32> {
+        assert!(n > 0 || first == 255, "an unused operand is RZ");
+        assert!(n == 0 || first % n.next_power_of_two() as u32 == 0 && first != 255, "register run of {n} at R{first}");
+        (0..n as u32).map(|k| reg(first + k)).collect()
+    };
+    let (a, b) = (run(f(24, 8), na), run(f(32, 8), nb));
+    let v: Vec<u32> = if grad { a.clone() } else { a.iter().chain(&b).copied().collect() };
+    // TXD has the layer after the coordinates, the others before them.
+    let (layer, at) = match (array, grad) {
+        (false, _) => (0, &v[..coords]),
+        (true, true) => (v[coords], &v[..coords]),
+        (true, false) => (v[0], &v[1..place]),
+    };
+    let mut layer = layer as i64;
+    let lod = if level { v[place] } else { 0 };
+    // Signed 4-bit offsets, or 6-bit ones in bytes for a gather.
+    let shift: [i64; 3] = core::array::from_fn(|k| {
+        let bits = if gather { 6 } else { 4 };
+        let raw = if offsets && k < coords { v[place + extra - 1] >> (k as u32 * if gather { 8 } else { 4 }) } else { 0 };
+        (((raw << (32 - bits)) as i32) >> (32 - bits)) as i64
+    });
+    if fetch {
+        assert!(dim & 3 != CUBE, "TLD of a cube");
+        let p = core::array::from_fn(|k| at.get(k).map_or(0, |&c| c as i32 as i64) + shift[k]);
+        // .CL clamps the layer and level.
+        let lod = (lod as i32).clamp(0, (m.view.1 - m.view.0) as i32) as u32;
+        return m.texel(gpu, lod, (p, layer.min(m.layers - 1)));
+    }
+    let mut u: [f32; 3] = core::array::from_fn(|k| at.get(k).map_or(0.0, |&c| f32::from_bits(c)));
+    if dim & 3 == CUBE {
+        let (face, s, t) = face(u);
+        layer = layer * 6 + face;
+        u = [s, t, 0.0];
+    }
+    let s = Sampler::load(gpu, handle);
+    let n = m.size_at(0);
+    let u: [f32; 3] = core::array::from_fn(|k| if shift[k] == 0 { u[k] } else {
+        // In texels of the level sampled.
+        let l = if level { f32::from_bits(lod) as u32 } else { 0 };
+        u[k] + shift[k] as f32 / m.size_at(l)[k] as f32
+    });
+    if gather {
+        return s.gather(gpu, &m, u, layer, mode as usize);
+    }
+    let lod = if grad {
+        // The longer of the two derivatives, in texels.
+        let long = |d: usize| (0..coords).map(|k| (f32::from_bits(b[2 * k + d]) * n[k] as f32).powi(2)).sum::<f32>().sqrt();
+        long(0).max(long(1)).log2()
+    } else {
+        f32::from_bits(lod)
+    };
+    s.sample(gpu, &m, u, layer, lod)
+}
+
+/// The face a direction meets and where, from 0 to 1 (Vulkan's cube map face table).
+fn face([x, y, z]: [f32; 3]) -> (i64, f32, f32) {
+    let long = x.abs().max(y.abs()).max(z.abs());
+    assert_eq!(long, 1.0, "a direction scaled to its longest side");
+    let (face, s, t) = if z.abs() == long {
+        if z > 0.0 { (4, x, -y) } else { (5, -x, -y) }
+    } else if y.abs() == long {
+        if y > 0.0 { (2, x, z) } else { (3, x, -z) }
+    } else if x > 0.0 {
+        (0, -z, -y)
+    } else {
+        (1, z, -y)
+    };
+    (face, (s + 1.0) * 0.5, (t + 1.0) * 0.5)
+}
+
+/// The texel a SULD or SUST names: its shape field, the image and the address registers.
+pub fn surface(m: &Image, shape: u32, first: u32, reg: &dyn Fn(u32) -> u32) -> At {
+    // 1D, 1D_ARRAY, 2D, 2D_ARRAY, 3D.
+    let (dim, words) = match shape {
+        0 => (D1, 1),
+        2 => (D1_ARRAY, 2),
+        3 => (1, 2),
+        4 => (5, 3u32),
+        5 => (D3, 3),
+        s => panic!("surface shape {s}"),
+    };
+    assert_eq!(dim, m.dim(), "the instruction's shape and the header's");
+    assert!(first % words.next_power_of_two() == 0 && first != 255, "register run");
+    let v: Vec<i64> = (0..words).map(|k| reg(first + k) as i32 as i64).collect();
+    match shape {
+        0 => ([v[0], 0, 0], 0),
+        2 => ([v[0], 0, 0], v[1]),
+        3 => ([v[0], v[1], 0], 0),
+        4 => ([v[0], v[1], 0], v[2]),
+        _ => ([v[0], v[1], v[2]], 0),
     }
 }

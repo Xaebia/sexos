@@ -430,52 +430,42 @@ impl Gpu {
                     out!(Ev::Hmma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
                 }
                 // Texture unit (bound handles, 2D): TEX, TLD, TLD4, TXQ, SULD.P, SUST.P.
-                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6f | 0xb97 | 0xb9b) => {
+                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6c | 0xb6f | 0xb97 | 0xb9b) => {
                     assert!(self.textures_fresh, "texture caches not invalidated before this launch");
                     let off = f(40, 14) as u32 * 4;
                     assert_eq!(f(54, 5), 0, "handle in c[0x0]");
                     assert!(off + 4 <= cb0_size);
                     let handle = self.r32(cb0 + off as u64);
-                    let m = texture::Image::load(self, handle);
+                    let field = |lo: u32, n: u32| f(lo, n) as u32;
                     let (an, bn) = (f(24, 8), f(32, 8));
-                    let next = |r: &[u32; 256]| {
-                        assert_eq!(an % 2, 0, "register pair");
-                        reg(r, an + 1)
-                    };
                     let texel = match opc {
                         0xb6f => {
                             assert_eq!((f(61, 3), f(64, 8)), (0, 255), "TXQ of TEX_HEADER_DIMENSION");
-                            let v = match f(72, 4) { 1 => m.width, 2 => m.height, x => panic!("TXQ mask {x}") };
-                            set(&mut r, d, v as u32);
+                            let mask = f(72, 4) as u32;
+                            assert!(mask.is_power_of_two(), "TXQ mask {mask}");
+                            set(&mut r, d, texture::Image::load(self, handle).query(a, mask.trailing_zeros() as usize));
                             continue;
                         }
                         0xb97 | 0xb9b => {
-                            // SU*.P.2D.STRONG.SM.IGN, all four channels.
-                            assert_eq!((f(60, 4), f(72, 8), bit(84)), (6, 0xaf, true), "surface modifiers");
-                            let (x, y) = (a as i32 as i64, next(&r) as i32 as i64);
+                            // SU*.P.STRONG.SM.IGN, all four channels.
+                            assert_eq!((f(60, 1), f(72, 8), bit(84)), (0, 0xaf, true), "surface modifiers");
+                            let m = texture::Image::load(self, handle);
+                            let at = texture::surface(&m, field(61, 3), an as u32, &|n| reg(&r, n as _));
                             if opc == 0xb9b {
                                 assert_eq!(bn % 4, 0, "register quad");
-                                m.store(self, x, y, [0, 1, 2, 3].map(|k| reg(&r, bn + k)));
+                                m.store(self, at, [0, 1, 2, 3].map(|k| reg(&r, bn + k)));
                                 continue;
                             }
                             assert_eq!(d % 4, 0, "register quad");
-                            let v = m.texel(self, x, y);
+                            let v = m.texel(self, 0, at);
                             for k in 0..4 {
                                 set(&mut r, d + k, v[k as usize]);
                             }
                             continue;
                         }
                         _ => {
-                            assert_eq!((f(60, 4), f(72, 4), f(81, 4)), (3, 0xf, 0xf), "texture modifiers");
-                            // LL (3) puts x and y in operand a and the level in b.
-                            let b = reg(&r, bn);
-                            let (x, y) = if opc != 0xb63 && f(87, 2) == 3 { (a, next(&r)) } else { (a, b) };
-                            let s = |gpu: &Gpu| texture::Sampler::load(gpu, handle);
-                            match opc {
-                                0xb66 => m.texel(self, x as i32 as i64, y as i32 as i64),
-                                0xb63 => s(self).gather(self, &m, fl(x), fl(y), f(87, 2) as usize),
-                                _ => s(self).sample(self, &m, fl(x), fl(y)),
-                            }
+                            assert_eq!((f(72, 4), f(81, 4)), (0xf, 0xf), "texture modifiers");
+                            texture::unit(self, opc as u32, handle, &field, &|n| reg(&r, n as _))
                         }
                     };
                     let d2 = f(64, 8);
@@ -781,13 +771,13 @@ impl Gpu {
                     set(&mut r, d, v);
                 }
                 (_, 0x307) => {
-                    // FRND.FLOOR / .CEIL / .TRUNC.
+                    // FRND (ties to even) / .FLOOR / .CEIL / .TRUNC.
                     let x = fl(reg(&r, f(32, 8)));
                     let v = match f(78, 2) {
                         1 => x.floor(),
                         2 => x.ceil(),
                         3 => x.trunc(),
-                        _ => panic!("FRND mode"),
+                        _ => x.round_ties_even(),
                     };
                     set(&mut r, d, v.to_bits());
                 }
@@ -1657,6 +1647,21 @@ fn the_compute_api_stores_and_samples_images() {
     let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
     assert_eq!(sex_satin::image_check::run(&mut dev), Ok(0));
     assert_eq!(dev.queue.0.launches, 6);
+}
+
+/// Every texture shape through the compute API: filtering, levels, layers and faces, and
+/// stores the CPU then finds where the layout says.
+#[test]
+fn the_compute_api_reads_and_writes_tiled_textures() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    let before = dev.used();
+    let wrong = sex_satin::texture_check::run(&mut dev).unwrap();
+    assert!(wrong.none(), "{wrong:?}");
+    assert_eq!(dev.queue.0.launches, 3);
+    // Only the pools stay.
+    assert_eq!(dev.used() - before, 40 << 10);
 }
 
 /// std's float math for the stage V4 references.

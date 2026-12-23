@@ -146,12 +146,74 @@ impl AtomOp {
 /// FRND rounding modes (bits 78..79).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Round {
+    /// To nearest, ties to even.
+    Even = 0,
     Floor = 1,
     Ceil = 2,
     Trunc = 3,
 }
 
-/// What the texture unit does with a bound 2D texture ([`OpR::Tex`]).
+/// What a texture or image instruction is told about the shape of its image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexDim {
+    D1 = 0,
+    D2 = 1,
+    D3 = 2,
+    Cube = 3,
+    D1Array = 4,
+    D2Array = 5,
+    CubeArray = 7,
+}
+
+impl TexDim {
+    pub fn arrayed(self) -> bool {
+        matches!(self, TexDim::D1Array | TexDim::D2Array | TexDim::CubeArray)
+    }
+    pub fn cube(self) -> bool {
+        matches!(self, TexDim::Cube | TexDim::CubeArray)
+    }
+    /// Coordinates without the layer.
+    pub fn coords(self) -> u8 {
+        match self {
+            TexDim::D1 | TexDim::D1Array => 1,
+            TexDim::D2 | TexDim::D2Array => 2,
+            _ => 3,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            TexDim::D1 => "1D",
+            TexDim::D2 => "2D",
+            TexDim::D3 => "3D",
+            TexDim::Cube => "CUBE",
+            TexDim::D1Array => "ARRAY_1D",
+            TexDim::D2Array => "ARRAY_2D",
+            TexDim::CubeArray => "ARRAY_CUBE",
+        }
+    }
+    /// SULD and SUST number the shapes differently, and see a cube as an array of its
+    /// faces: (field value, name).
+    fn surface(self) -> (u64, &'static str) {
+        match self {
+            TexDim::D1 => (0, "1D"),
+            TexDim::D1Array => (2, "1D_ARRAY"),
+            TexDim::D2 => (3, "2D"),
+            TexDim::D3 => (5, "3D"),
+            _ => (4, "2D_ARRAY"),
+        }
+    }
+    /// Registers in a SULD or SUST address: the coordinates, then the layer. A quad has
+    /// a spare fourth.
+    pub fn address_words(self) -> u8 {
+        match self {
+            TexDim::D1 => 1,
+            TexDim::D2 | TexDim::D1Array => 2,
+            _ => 4,
+        }
+    }
+}
+
+/// What the texture unit does with a bound texture ([`OpR::Tex`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexOp {
     /// `TEX.SCR.LZ`: filtered sample at level 0, float coordinates.
@@ -164,13 +226,37 @@ pub enum TexOp {
     FetchLod,
     /// `TLD4.SCR.<R|G|B|A>`: one component of the four texels a linear filter would use.
     Gather(u8),
+    /// `TXD`: filtered sample at the level the gradients in `b` ask for.
+    Grad,
 }
 
 impl TexOp {
-    /// Registers in operand `a`: with a level, x and y share it and `b` is the level;
-    /// without one, `a` is x and `b` is y.
-    pub fn a_words(self) -> u8 {
-        if matches!(self, TexOp::SampleLod | TexOp::FetchLod) { 2 } else { 1 }
+    /// `.CL`, which ptxas gives every fetch that has a level or a layer to clamp.
+    fn clamps(self, dim: TexDim) -> bool {
+        self == TexOp::FetchLod || (self == TexOp::Fetch && dim.arrayed())
+    }
+    fn has_level(self) -> bool {
+        matches!(self, TexOp::SampleLod | TexOp::FetchLod)
+    }
+    /// How many values the instruction takes: layer, coordinates, level, packed offsets.
+    /// Up to four go in two scalar operands (`.SCR`), the first half in `a`; five do not
+    /// fit, and `a` holds the layer and coordinates alone.
+    pub fn scalar(self, dim: TexDim, offset: bool) -> bool {
+        self != TexOp::Grad && dim.arrayed() as u8 + dim.coords() + self.has_level() as u8 + offset as u8 <= 4
+    }
+    /// Registers in operands `a` and `b` (0 = RZ). Three values take a quad.
+    pub fn words(self, dim: TexDim, offset: bool) -> (u8, u8) {
+        let quad = |n: u8| if n == 3 { 4 } else { n };
+        let place = dim.arrayed() as u8 + dim.coords();
+        if self == TexOp::Grad {
+            return (quad(place), 2 * dim.coords());
+        }
+        let extra = self.has_level() as u8 + offset as u8;
+        if !self.scalar(dim, offset) {
+            return (quad(place), extra);
+        }
+        let n = place + extra;
+        (n.div_ceil(2), n / 2)
     }
 }
 
@@ -304,17 +390,18 @@ pub enum OpR<R> {
     /// Funnel shifts of `{hi:lo}` by `s` (0..63): SHF.L.U64.HI (mode 0, the high word),
     /// SHF.R.U64 (1) and SHF.R.S64 (2) (the low word).
     Shf64 { d: R, lo: R, s: SrcR<R>, hi: R, mode: u8 },
-    /// 2D texture access; bits read off ptxas 13.5 (`tex.2d`, `tex.level.2d`,
-    /// `tld4.r.2d`). Red and green land in `d:d+1`, blue and alpha in `d2:d2+1`. The
+    /// Texture access; bits read off ptxas 13.5 (`tex.2d`, `tex.level.3d`, `tld4.r.2d`,
+    /// `tex.grad.a2d`...). `offset`: the last value is a packed texel offset. Red and green land in `d:d+1`, blue and alpha in `d2:d2+1`. The
     /// handle (texture header index | sampler index << 20) is read from `c[0x0][cb]`.
-    Tex { d: R, d2: R, a: R, b: R, cb: u16, op: TexOp },
-    /// `TXQ` of a 2D image's size at level `lod`: width (`comp` 0) or height (1).
+    Tex { d: R, d2: R, a: R, b: R, cb: u16, op: TexOp, dim: TexDim, offset: bool },
+    /// `TXQ` of an image's size at level `lod`: width (`comp` 0), height (1), depth or
+    /// layers (2; a cube's layers are its faces / 6), or the number of levels (3).
     Txq { d: R, lod: R, cb: u16, comp: u8 },
     /// Formatted load from a 2D storage image: `d:d+3 = image[addr, addr+1]`. ptxas has
     /// no such instruction; the bits are SUST.P's with NAK's opcode (MIT, `OpSuLd`).
-    Suld { d: R, addr: R, cb: u16 },
+    Suld { d: R, addr: R, cb: u16, dim: TexDim },
     /// Formatted store to a 2D storage image (`sust.p.2d.v4.b32`).
-    Sust { addr: R, data: R, cb: u16 },
+    Sust { addr: R, data: R, cb: u16, dim: TexDim },
     /// Memory fence (`fence.acq_rel.cta` / `.gpu`): `MEMBAR.ALL.CTA` or `.GPU`. ptxas
     /// follows the GPU-wide one with ERRBAR and CCTL.IVALL, which drops this SM's
     /// cached global memory so later loads see what other SMs wrote.
@@ -586,9 +673,12 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, 1);
                 f(*data, false, 1)
             }
-            OpR::Tex { d, d2, a, b, op, .. } => {
-                f(*a, false, op.a_words());
-                f(*b, false, 1);
+            OpR::Tex { d, d2, a, b, op, dim, offset, .. } => {
+                let (na, nb) = op.words(*dim, *offset);
+                f(*a, false, na);
+                if nb > 0 {
+                    f(*b, false, nb);
+                }
                 f(*d, true, 2);
                 f(*d2, true, 2)
             }
@@ -596,12 +686,12 @@ impl<R: Copy> OpR<R> {
                 f(*lod, false, 1);
                 f(*d, true, 1)
             }
-            OpR::Suld { d, addr, .. } => {
-                f(*addr, false, 2);
+            OpR::Suld { d, addr, dim, .. } => {
+                f(*addr, false, dim.address_words());
                 f(*d, true, 4)
             }
-            OpR::Sust { addr, data, .. } => {
-                f(*addr, false, 2);
+            OpR::Sust { addr, data, dim, .. } => {
+                f(*addr, false, dim.address_words());
                 f(*data, false, 4)
             }
         }
@@ -675,10 +765,10 @@ impl<R: Copy> OpR<R> {
             OpR::AtomsCas { d, addr, off, cmp, new } => OpR::AtomsCas { addr: f(addr), cmp: f(cmp), new: f(new), d: f(d), off },
             OpR::Ldl { d, addr, off } => OpR::Ldl { addr: f(addr), d: f(d), off },
             OpR::Stl { addr, data, off } => OpR::Stl { addr: f(addr), data: f(data), off },
-            OpR::Tex { d, d2, a, b, cb, op } => OpR::Tex { a: f(a), b: f(b), d: f(d), d2: f(d2), cb, op },
+            OpR::Tex { d, d2, a, b, cb, op, dim, offset } => OpR::Tex { a: f(a), b: f(b), d: f(d), d2: f(d2), cb, op, dim, offset },
             OpR::Txq { d, lod, cb, comp } => OpR::Txq { lod: f(lod), d: f(d), cb, comp },
-            OpR::Suld { d, addr, cb } => OpR::Suld { addr: f(addr), d: f(d), cb },
-            OpR::Sust { addr, data, cb } => OpR::Sust { addr: f(addr), data: f(data), cb },
+            OpR::Suld { d, addr, cb, dim } => OpR::Suld { addr: f(addr), d: f(d), cb, dim },
+            OpR::Sust { addr, data, cb, dim } => OpR::Sust { addr: f(addr), data: f(data), cb, dim },
         }
     }
 }
@@ -766,10 +856,10 @@ fn tex_handle(w: &mut W, cb: u16) {
     debug_assert!(cb % 4 == 0);
     w.set(40, 14, cb as u64 / 4);
 }
-/// SULD.P and SUST.P: 2D, all four components, `.STRONG.SM.IGN`.
-fn image_2d(w: &mut W, cb: u16) {
+/// SULD.P and SUST.P: all four components, `.STRONG.SM.IGN`.
+fn surface(w: &mut W, cb: u16, dim: TexDim) {
     tex_handle(w, cb);
-    w.set(61, 3, 3);
+    w.set(61, 3, dim.surface().0);
     w.set(72, 4, 0xf);
     w.bit(77, true);
     w.bit(79, true);
@@ -1383,28 +1473,31 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(73, 3, Mem::B32 as u64);
             w.bit(84, true);
         }
-        Op::Tex { d, d2, a, b, cb, op } => {
+        Op::Tex { d, d2, a, b, cb, op, dim, offset } => {
             base = match op {
                 TexOp::Sample | TexOp::SampleLod => 0x160,
                 TexOp::Fetch | TexOp::FetchLod => 0x166,
                 TexOp::Gather(_) => 0x163,
+                TexOp::Grad => 0x16c,
             };
             form = 5;
             w.set(16, 8, d as u64);
             w.set(24, 8, a as u64);
             w.set(32, 8, b as u64);
             tex_handle(&mut w, cb);
-            w.bit(60, true); // .SCR: scalar operands
-            w.set(61, 3, 1); // 2D
+            w.bit(60, op.scalar(dim, offset)); // .SCR: scalar operands
+            w.set(61, 3, dim as u64);
             w.set(64, 8, d2 as u64);
             w.set(72, 4, 0xf);
-            w.bit(77, op == TexOp::FetchLod); // .CL
+            w.bit(76, offset); // .AOFFI
+            w.bit(77, op.clamps(dim)); // .CL
             w.set(81, 3, PT as u64);
             w.bit(84, true);
             w.set(87, 2, match op {
                 TexOp::Sample | TexOp::Fetch => 1,
                 TexOp::SampleLod | TexOp::FetchLod => 3,
                 TexOp::Gather(c) => c as u64,
+                TexOp::Grad => 0,
             });
         }
         Op::Txq { d, lod, cb, comp } => {
@@ -1416,20 +1509,20 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(64, 8, RZ as u64);
             w.set(72, 4, 1 << comp);
         }
-        Op::Suld { d, addr, cb } => {
+        Op::Suld { d, addr, cb, dim } => {
             base = 0x197;
             form = 5;
             w.set(16, 8, d as u64);
             w.set(24, 8, addr as u64);
-            image_2d(&mut w, cb);
+            surface(&mut w, cb, dim);
             w.set(81, 3, PT as u64);
         }
-        Op::Sust { addr, data, cb } => {
+        Op::Sust { addr, data, cb, dim } => {
             base = 0x19b;
             form = 5;
             w.set(24, 8, addr as u64);
             w.set(32, 8, data as u64);
-            image_2d(&mut w, cb);
+            surface(&mut w, cb, dim);
         }
     }
     w.set(0, 12, (form << 9) | base);
@@ -1591,7 +1684,11 @@ pub fn text(i: &Instr, pc: u64) -> String {
                 if signed { "" } else { ".U32" },
                 reg(d),
                 reg(a),
-                src(b),
+                match b {
+                    // A signed multiply's constant prints with its sign.
+                    SrcR::Imm(k) if signed && k > i32::MAX as u32 => alloc::format!("-{:#x}", k.wrapping_neg()),
+                    b => src(b),
+                },
                 reg(c)
             )
         }
@@ -1728,11 +1825,12 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::F2iS32 { d, s } => alloc::format!("F2I.TRUNC.NTZ {}, {}", reg(d), reg(s)),
         Op::Frnd { d, s, mode } => {
             let m = match mode {
-                Round::Floor => "FLOOR",
-                Round::Ceil => "CEIL",
-                Round::Trunc => "TRUNC",
+                Round::Even => "",
+                Round::Floor => ".FLOOR",
+                Round::Ceil => ".CEIL",
+                Round::Trunc => ".TRUNC",
             };
-            alloc::format!("FRND.{m} {}, {}", reg(d), reg(s))
+            alloc::format!("FRND{m} {}, {}", reg(d), reg(s))
         }
         Op::Atomg { d, addr: a, off, data, op, signed } => alloc::format!(
             "ATOMG.E.{}{}.STRONG.GPU PT, {}, {}, {}",
@@ -1756,21 +1854,31 @@ pub fn text(i: &Instr, pc: u64) -> String {
         }
         Op::Ldl { d, addr: a, off } => alloc::format!("LDL {}, {}", reg(d), laddr(a, off)),
         Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", laddr(a, off), reg(data)),
-        Op::Tex { d, d2, a, b, cb, op } => {
+        Op::Tex { d, d2, a, b, cb, op, dim, offset } => {
             let name = match op {
-                TexOp::Sample => "TEX.SCR.LZ",
-                TexOp::SampleLod => "TEX.SCR.LL",
-                TexOp::Fetch => "TLD.SCR.LZ",
-                TexOp::FetchLod => "TLD.SCR.LL.CL",
-                TexOp::Gather(c) => ["TLD4.SCR.R", "TLD4.SCR.G", "TLD4.SCR.B", "TLD4.SCR.A"][c as usize & 3],
+                TexOp::Sample | TexOp::SampleLod => "TEX",
+                TexOp::Fetch | TexOp::FetchLod => "TLD",
+                TexOp::Gather(_) => "TLD4",
+                TexOp::Grad => "TXD",
             };
-            alloc::format!("{name} {}, {}, {}, {}, 0x0, {:#x}, 2D", reg(d2), reg(d), reg(a), reg(b), cb / 4)
+            let mode = match op {
+                TexOp::Sample | TexOp::Fetch => ".LZ",
+                TexOp::SampleLod | TexOp::FetchLod => ".LL",
+                TexOp::Gather(c) => [".R", ".G", ".B", ".A"][c as usize & 3],
+                TexOp::Grad => "",
+            };
+            let scr = if op.scalar(dim, offset) { ".SCR" } else { "" };
+            let off = if offset { ".AOFFI" } else { "" };
+            let cl = if op.clamps(dim) { ".CL" } else { "" };
+            // An operand that is not there is not printed.
+            let b = if b == RZ { String::new() } else { alloc::format!(", {}", reg(b)) };
+            alloc::format!("{name}{scr}{mode}{off}{cl} {}, {}, {}{b}, 0x0, {:#x}, {}", reg(d2), reg(d), reg(a), cb / 4, dim.name())
         }
         Op::Txq { d, lod, cb, comp } => {
             alloc::format!("TXQ RZ, {}, {}, TEX_HEADER_DIMENSION, 0x0, {:#x}, {:#x}", reg(d), reg(lod), cb / 4, 1u32 << comp)
         }
-        Op::Suld { d, addr: a, cb } => alloc::format!("SULD.P.2D.STRONG.SM.IGN {}, [{}], 0x0, {:#x}", reg(d), reg(a), cb / 4),
-        Op::Sust { addr: a, data, cb } => alloc::format!("SUST.P.2D.STRONG.SM.IGN [{}], {}, 0x0, {:#x}", reg(a), reg(data), cb / 4),
+        Op::Suld { d, addr: a, cb, dim } => alloc::format!("SULD.P.{}.STRONG.SM.IGN {}, [{}], 0x0, {:#x}", dim.surface().1, reg(d), reg(a), cb / 4),
+        Op::Sust { addr: a, data, cb, dim } => alloc::format!("SUST.P.{}.STRONG.SM.IGN [{}], {}, 0x0, {:#x}", dim.surface().1, reg(a), reg(data), cb / 4),
     };
     s.push_str(&body);
     s
