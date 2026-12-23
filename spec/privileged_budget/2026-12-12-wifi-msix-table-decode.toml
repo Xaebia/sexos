@@ -1,0 +1,2 @@
+change = 16
+reason = "PR 1324: device_irq programs a BAR-resident MSI-X table with PCI Memory Space briefly on (the x17's Killer AX1675x boots with it off, so table writes were dropped) and repairs a cleared table entry when re-aiming. MSI-X table programming is the kernel's device-interrupt lease; it cannot move to a server."

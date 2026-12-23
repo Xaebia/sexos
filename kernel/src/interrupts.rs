@@ -729,6 +729,8 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
         crate::console::stop(format_args!("page fault in the kernel touching {:#x} at {:#x} (error {:#x})",
             fault_addr, fault_rip, error_code));
     }
+    // A forked program record's first write to a page: it gets its own copy.
+    if crate::world_snapshot::handle_cow(cur_pd, fault_addr, error_code) { return; }
     // A service's stack grows on touch: a not-present user read or write in its stack
     // reserve gets a zeroed page and runs again (`service_stack`).
     if error_code & 0b1_0101 == 0b0_0100 {
