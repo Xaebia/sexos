@@ -125,6 +125,16 @@ struct Context {
     base: u32,
 }
 
+/// A WAIT_POINT whose reply is owed: the serve loop answers it, so one program's
+/// wait never keeps the others' calls waiting.
+#[derive(Clone, Copy)]
+struct Waiter {
+    caller: u32,
+    token: u64,
+    point: u64,
+    since: u64,
+}
+
 #[derive(Clone, Copy)]
 struct Ce2ClearWindow {
     phys_base: u64,
@@ -139,6 +149,12 @@ pub(super) struct Service<'a> {
     epoch: u64,
     clients: [Option<ClientSession>; MAX_CLIENTS],
     contexts: [Option<Context>; MAX_CONTEXTS],
+    /// At most one owed WAIT_POINT reply per client.
+    waiters: [Option<Waiter>; MAX_CLIENTS],
+    /// The serve loop keeps status pages current (ring::STATUS_LIVE).
+    live: bool,
+    /// The last sleep ran out without a completion interrupt.
+    slept_out: bool,
     pins: alloc::boxed::Box<PinTable>,
     vas: alloc::boxed::Box<DynamicVas>,
     /// Engines the channel's objects serve (v3::ENGINE_* bits).
@@ -559,6 +575,9 @@ impl<'a> Service<'a> {
             time_queue_ms: 0,
             time_room_ms: 0,
             time_kicks: 0,
+            waiters: [None; MAX_CLIENTS],
+            live: false,
+            slept_out: false,
             time_wait_ms: 0,
             time_waits: 0,
             time_late_wakes: 0,
@@ -665,6 +684,91 @@ impl<'a> Service<'a> {
                 !c.is_bind && self.completed(k) < self.queues.sealed(c.slot).unwrap_or(0)
             })
         })
+    }
+
+    /// Called once by a serve loop that runs [`Self::finish_waits`] and
+    /// [`Self::idle`] on every pass: contexts made from here on tell their
+    /// program it may watch the status page instead of calling WAIT_POINT.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn set_live(&mut self) {
+        self.live = true;
+    }
+
+    /// Takes a WAIT_POINT that must wait; `finish_waits` replies to it. False:
+    /// not such a call, or it can be answered now, so [`Self::handle`] takes it.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn defer_wait(&mut self, m: &PdxMessage) -> bool {
+        let Ok(call) = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] }) else {
+            return false;
+        };
+        let v3::Call::WaitPoint { context, point } = call else { return false };
+        if !self.live || !v3::pd_may(&call, m.caller_pd) {
+            return false;
+        }
+        let Some((k, c)) = self.context_for(m, context) else { return false };
+        if self.queues.lost(c.slot).unwrap_or(1) != 0
+            || point > self.queues.sealed(c.slot).unwrap_or(0)
+            || self.completed(k) >= point
+            || self.waiters.iter().flatten().any(|w| w.caller == m.caller_pd)
+        {
+            return false;
+        }
+        let Some(free) = self.waiters.iter_mut().find(|w| w.is_none()) else { return false };
+        *free = Some(Waiter { caller: m.caller_pd, token: context, point, since: sex_pdx::get_ticks() });
+        true
+    }
+
+    /// Answers every owed WAIT_POINT that is done, lost or past its bound.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn finish_waits(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+    ) {
+        if self.waiters.iter().all(Option::is_none) {
+            return;
+        }
+        let faulted = check_events(session, bar0, clock).err();
+        if let Some(error) = &faulted {
+            log!("{} phase=wait_events reason={:?}", LABEL, error);
+        }
+        self.publish_status();
+        for i in 0..MAX_CLIENTS {
+            let Some(w) = self.waiters[i] else { continue };
+            let waited = sex_pdx::get_ticks().wrapping_sub(w.since);
+            let at = (0..MAX_CONTEXTS)
+                .find_map(|k| self.contexts[k].filter(|c| c.token == w.token).map(|c| (k, c.slot)));
+            let answer = match at {
+                None => v3::STALE,
+                Some(_) if faulted.is_some() => v3::LOST,
+                Some((_, slot)) if self.queues.lost(slot).unwrap_or(1) != 0 => v3::LOST,
+                Some((k, _)) if self.completed(k) >= w.point => {
+                    self.time_late_wakes += u64::from(self.slept_out);
+                    v3::WAIT_DONE
+                }
+                Some(_) if waited >= WAIT_BOUND_MS => v3::WAIT_AGAIN,
+                Some(_) => continue,
+            };
+            self.waiters[i] = None;
+            self.time_wait_ms += waited;
+            self.time_waits += 1;
+            let _ = sex_pdx::pdx_reply(w.caller, answer);
+        }
+    }
+
+    /// The serve loop's sleep while the GPU owes work: up to 1 ms, ended early by
+    /// a message or the completion interrupt. False: nothing in flight, so the
+    /// loop takes its ordinary long sleep.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn idle(&mut self, bar0: &mut Bar0, clock: &mut GuardClock) -> bool {
+        if !self.refresh_status() && self.waiters.iter().all(Option::is_none) {
+            self.slept_out = false;
+            return false;
+        }
+        let step = self.wait_step(bar0, clock, 1);
+        self.slept_out = step == Some(true);
+        step.is_some()
     }
 
     fn client_idx(&self, caller: u32) -> Option<usize> {
@@ -920,6 +1024,7 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
             addr_of_mut!((*s).epoch).write_volatile(self.epoch);
             addr_of_mut!((*s).context).write_volatile(token);
+            addr_of_mut!((*s).flags).write_volatile(if self.live { ring::STATUS_LIVE } else { 0 });
             addr_of_mut!((*s).release_va).write_volatile(release_va);
         }
         use sex_pdx::app_lifecycle as life;
@@ -1541,6 +1646,11 @@ impl<'a> Service<'a> {
         caller: u32,
         why: &str,
     ) {
+        for w in &mut self.waiters {
+            if w.is_some_and(|w| w.caller == caller) {
+                *w = None;
+            }
+        }
         let started = sex_pdx::get_ticks();
         let mut all_drained = true;
         for k in 0..MAX_CONTEXTS {

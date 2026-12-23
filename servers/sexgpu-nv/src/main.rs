@@ -1446,6 +1446,10 @@ fn serve_until_release(
     let mut diagnostics = IdleDiagnostics::new(session);
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     let mut last_clients = 0u8;
+    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+    if let Some(rt) = nvk_rt.as_deref_mut() {
+        rt.service.set_live();
+    }
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
@@ -1465,6 +1469,13 @@ fn serve_until_release(
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
+                    // A wait that must wait is answered below, on a later pass, so
+                    // other programs' calls go on meanwhile. (The fault lab resets
+                    // the lane inside its own held wait.)
+                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
+                    if rt.service.defer_wait(&m) {
+                        continue;
+                    }
                     #[cfg(feature = "lab-nvk-fault-reset")]
                     let value = rt.handle_with_lab_fault_reset(session, bar0, m);
                     #[cfg(not(feature = "lab-nvk-fault-reset"))]
@@ -1521,6 +1532,7 @@ fn serve_until_release(
         #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
         if let Some(rt) = nvk_rt.as_deref_mut() {
             rt.service.take_irq(bar0, taken);
+            rt.service.finish_waits(session, bar0, &mut rt.clock);
         }
         let _ = taken;
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
@@ -1530,14 +1542,13 @@ fn serve_until_release(
             park()
         }
         diagnostics.tick(session, bar0, hotplug, true);
-        // A client that only polls its status page sees work finish without kicking
-        // again: republish here, and look again in 1 ms while work is in flight.
+        // While work is in flight the status pages stay current for programs that
+        // only watch them, and the completion interrupt ends the short sleep.
         #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
-        let in_flight = nvk_rt.as_deref().is_some_and(|rt| rt.service.refresh_status());
-        #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
-        let in_flight = false;
-        let ticks = if in_flight { 1 } else { sex_pdx::SELF_WAIT_MAX_TICKS };
-        if sex_pdx::sys_wait_self_ticks(ticks).is_err() { park() }
+        if nvk_rt.as_deref_mut().is_some_and(|rt| rt.service.idle(bar0, &mut rt.clock)) {
+            continue;
+        }
+        if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { park() }
     }
 }
 
