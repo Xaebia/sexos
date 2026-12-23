@@ -311,6 +311,7 @@ fn main() {
             ));
             // the renderer's split, on its own line (long lines get cut in the log)
             log(&format!("[fpkit.time] n={n} {}", session.timing()));
+            log(&format!("[fpkit.gpu] n={n} {}", session.gpu_times()));
         }
         let ta = Instant::now();
         if let Some(s) = sound.as_mut() {
