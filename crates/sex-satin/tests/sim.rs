@@ -430,12 +430,17 @@ impl Gpu {
                     out!(Ev::Hmma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
                 }
                 // Texture unit (bound handles, 2D): TEX, TLD, TLD4, TXQ, SULD.P, SUST.P.
-                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6c | 0xb6f | 0xb97 | 0xb9b | 0x593 | 0x595) => {
+                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6c | 0xb6f | 0xb97 | 0xb9b | 0x394 | 0x396) => {
                     assert!(self.textures_fresh, "texture caches not invalidated before this launch");
-                    let off = f(40, 14) as u32 * 4;
-                    assert_eq!(f(54, 5), 0, "handle in c[0x0]");
-                    assert!(off + 4 <= cb0_size);
-                    let handle = self.r32(cb0 + off as u64);
+                    let handle = if matches!(opc, 0x394 | 0x396) {
+                        assert_eq!(f(40, 20), 0, "handle in a register");
+                        reg(&r, f(64, 8))
+                    } else {
+                        let off = f(40, 14) as u32 * 4;
+                        assert_eq!(f(54, 5), 0, "handle in c[0x0]");
+                        assert!(off + 4 <= cb0_size);
+                        self.r32(cb0 + off as u64)
+                    };
                     let field = |lo: u32, n: u32| f(lo, n) as u32;
                     let (an, bn) = (f(24, 8), f(32, 8));
                     let texel = match opc {
@@ -446,13 +451,13 @@ impl Gpu {
                             set(&mut r, d, texture::Image::load(self, handle).query(a, mask.trailing_zeros() as usize));
                             continue;
                         }
-                        0x593 | 0x595 => {
+                        0x394 | 0x396 => {
                             // SUATOM.D.<op>.STRONG.GPU.IGN / SUATOM.D.CAS, no predicate out.
-                            assert_eq!((f(60, 1), f(64, 9), f(74, 10), bit(84)), (0, 0, 0x3b8, true), "surface atomic modifiers");
+                            assert_eq!((f(60, 1), f(72, 1), f(74, 10), bit(84)), (0, 0, 0x3b8, true), "surface atomic modifiers");
                             let m = texture::Image::load(self, handle);
                             let at = texture::surface(&m, field(61, 3), an as u32, &|n| reg(&r, n as _));
                             let x = reg(&r, bn);
-                            let old = if opc == 0x595 {
+                            let old = if opc == 0x396 {
                                 assert_eq!((bn % 2, f(85, 6)), (0, 0), "CAS takes a register pair");
                                 let new = reg(&r, bn + 1);
                                 m.atomic(self, at, |old| if old == x { new } else { old })

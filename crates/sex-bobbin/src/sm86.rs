@@ -414,8 +414,10 @@ pub enum OpR<R> {
     Sust { addr: R, data: R, cb: u16, dim: TexDim },
     /// Atomic on a 32-bit texel of a storage image; `d` is the old value. `cas`: compare
     /// and swap, `data` the texel to expect and `data+1` the new one. NAK's `OpSuAtom`
-    /// (MIT) with a bound handle; ptxas only has the form without a result (`sured.b`).
-    Suatom { d: R, addr: R, data: R, cb: u16, dim: TexDim, op: AtomOp, signed: bool, cas: bool },
+    /// (MIT): the image's `handle` comes in a register. The RTX refuses the form that
+    /// names it in a constant buffer (illegal instruction encoding, x17 v621), though
+    /// nvdisasm prints it; ptxas only has the form without a result (`sured.b`).
+    Suatom { d: R, addr: R, data: R, handle: R, dim: TexDim, op: AtomOp, signed: bool, cas: bool },
     /// Memory fence (`fence.acq_rel.cta` / `.gpu`): `MEMBAR.ALL.CTA` or `.GPU`. ptxas
     /// follows the GPU-wide one with ERRBAR and CCTL.IVALL, which drops this SM's
     /// cached global memory so later loads see what other SMs wrote.
@@ -710,7 +712,8 @@ impl<R: Copy> OpR<R> {
                 f(*addr, false, dim.address_words());
                 f(*data, false, 4)
             }
-            OpR::Suatom { d, addr, data, dim, cas, .. } => {
+            OpR::Suatom { d, addr, data, handle, dim, cas, .. } => {
+                f(*handle, false, 1);
                 f(*addr, false, dim.address_words());
                 f(*data, false, 1 + *cas as u8);
                 f(*d, true, 1)
@@ -791,7 +794,7 @@ impl<R: Copy> OpR<R> {
             OpR::Txq { d, lod, cb, comp } => OpR::Txq { lod: f(lod), d: f(d), cb, comp },
             OpR::Suld { d, addr, cb, dim } => OpR::Suld { addr: f(addr), d: f(d), cb, dim },
             OpR::Sust { addr, data, cb, dim } => OpR::Sust { addr: f(addr), data: f(data), cb, dim },
-            OpR::Suatom { d, addr, data, cb, dim, op, signed, cas } => OpR::Suatom { addr: f(addr), data: f(data), d: f(d), cb, dim, op, signed, cas },
+            OpR::Suatom { d, addr, data, handle, dim, op, signed, cas } => OpR::Suatom { addr: f(addr), data: f(data), handle: f(handle), d: f(d), dim, op, signed, cas },
         }
     }
 }
@@ -1554,13 +1557,13 @@ pub fn encode(i: &Instr) -> u128 {
             surface(&mut w, cb, dim);
         }
         // SUATOM.D.<shape>.<op>.STRONG.GPU.IGN, memory order at 77..79 as in ATOMG.
-        Op::Suatom { d, addr, data, cb, dim, op, signed, cas } => {
-            base = if cas { 0x195 } else { 0x193 };
-            form = 2;
+        Op::Suatom { d, addr, data, handle, dim, op, signed, cas } => {
+            base = if cas { 0x196 } else { 0x194 };
+            form = 1;
             w.set(16, 8, d as u64);
             w.set(24, 8, addr as u64);
             w.set(32, 8, data as u64);
-            tex_handle(&mut w, cb);
+            w.set(64, 8, handle as u64);
             w.set(61, 3, dim.surface().0);
             w.set(77, 3, 7);
             w.set(81, 3, PT as u64);
@@ -1922,15 +1925,15 @@ pub fn text(i: &Instr, pc: u64) -> String {
         }
         Op::Suld { d, addr: a, cb, dim } => alloc::format!("SULD.P.{}.STRONG.SM.IGN {}, [{}], 0x0, {:#x}", dim.surface().1, reg(d), reg(a), cb / 4),
         Op::Sust { addr: a, data, cb, dim } => alloc::format!("SUST.P.{}.STRONG.SM.IGN [{}], {}, 0x0, {:#x}", dim.surface().1, reg(a), reg(data), cb / 4),
-        Op::Suatom { d, addr: a, data, cb, dim, op, signed, cas } => alloc::format!(
-            "SUATOM.D.{}.{}{}.STRONG.GPU.IGN {}, [{}], {}, 0x0, {:#x}",
+        Op::Suatom { d, addr: a, data, handle, dim, op, signed, cas } => alloc::format!(
+            "SUATOM.D.{}.{}{}.STRONG.GPU.IGN {}, [{}], {}, {}",
             dim.surface().1,
             if cas { "CAS" } else { op.name() },
             if signed && !cas { ".S32" } else { "" },
             reg(d),
             reg(a),
             reg(data),
-            cb / 4
+            reg(handle)
         ),
     };
     s.push_str(&body);

@@ -71,9 +71,9 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     let mut wrong = Wrong::default();
     sample(dev, &mut wrong)?;
     store(dev, &mut wrong)?;
-    atomics(dev, &mut wrong)?;
     gradients(dev, &mut wrong)?;
     formats(dev, &mut wrong)?;
+    atomics(dev, &mut wrong)?;
     Ok(wrong)
 }
 
