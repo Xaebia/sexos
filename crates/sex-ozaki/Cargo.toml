@@ -1,0 +1,8 @@
+[package]
+name = "sex-ozaki"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Ozaki scheme II: FP64-accurate GEMM from INT8 residue products (pure no_std math)"
+
+[dependencies]

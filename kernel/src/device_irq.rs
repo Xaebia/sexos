@@ -218,6 +218,11 @@ pub fn record(pd: u32, slot: u64, dev: &crate::hal::pci::PciDevice, want: u8) {
                     }
                 } else { None };
                 // Function-masked while the table is written; enabled first so INTx stays off.
+                // BAR-resident MSI-X tables drop MMIO writes while PCI Memory Space (bit 1) is
+                // off (UEFI leaves it off on the x17 R1's Killer AX1675x); enable it while
+                // programming the table, then restore the original decode bits with INTx off.
+                let orig_cmd = dev.read_u32(0x04) & 0xffff;
+                if orig_cmd & 0x2 == 0 { dev.write_u32(0x04, orig_cmd | 0x2); }
                 dev.write_u32(cap, dev.read_u32(cap) | 0xC000 << 16);
                 let table_pa = physical + offset;
                 let page = table_pa & !0xfff;
@@ -239,7 +244,7 @@ pub fn record(pd: u32, slot: u64, dev: &crate::hal::pci::PciDevice, want: u8) {
                     }
                 }
                 dev.write_u32(cap, (dev.read_u32(cap) | 0x8000 << 16) & !(0x4000 << 16));
-                dev.write_u32(0x04, (dev.read_u32(0x04) & 0xffff) | INTX_DISABLE);
+                dev.write_u32(0x04, orig_cmd | INTX_DISABLE);
                 record.table = table; record.msix = cap; record.vector = vector;
                 lease.mode = Mode::MsiX; lease.vectors = n as u8; lease.first_bit = bit;
                 crate::serial_println!("[device.irq.msix] pd={} slot={} {:02x}:{:02x}.{} table_size={} vectors={} first_vector={:#x} first_bit={} apic={} masked=1 vmd_vector={}",
@@ -302,11 +307,18 @@ fn aim(record: &Record, index: u64, apic: u32) -> bool {
     match record.lease.mode {
         Mode::MsiX => unsafe {
             let entry = (record.table + index * 16) as *mut u32;
-            if entry.add(2).read_volatile() != ours { return false; }
+            let data = entry.add(2).read_volatile();
+            if data != ours && record.ecam != 0 { return false; }
             let masked = entry.add(3).read_volatile();
-            // Masked while the address changes, so no message goes out half-written.
+            // Masked while the entry changes, so no message goes out half-written.
+            // For direct (non-VMD) devices, also repair msg_addr_hi/data if a chip
+            // reset or earlier disabled BAR cleared the MSI-X table entry.
             entry.add(3).write_volatile(masked | 1);
             entry.write_volatile(address(apic));
+            if data != ours {
+                entry.add(1).write_volatile(0);
+                entry.add(2).write_volatile(ours);
+            }
             entry.add(3).write_volatile(masked);
         },
         Mode::Msi => {
@@ -412,6 +424,8 @@ fn rearm_one(r: &Record) {
         }
         match r.lease.mode {
             Mode::MsiX => {
+                let orig_cmd = dev.read_u32(0x04) & 0xffff;
+                if orig_cmd & 0x2 == 0 { dev.write_u32(0x04, orig_cmd | 0x2); }
                 let control = dev.read_u32(r.msix);
                 dev.write_u32(r.msix, control | 0xC000 << 16);
                 for i in 0..r.lease.vectors as u64 {
@@ -424,6 +438,7 @@ fn rearm_one(r: &Record) {
                     }
                 }
                 dev.write_u32(r.msix, (dev.read_u32(r.msix) | 0x8000 << 16) & !(0x4000 << 16));
+                if orig_cmd & 0x2 == 0 { dev.write_u32(0x04, orig_cmd); }
             }
             Mode::Msi => {
                 let data_at = if r.msi_wide { dev.write_u32(r.msi + 8, 0); r.msi + 12 } else { r.msi + 8 };

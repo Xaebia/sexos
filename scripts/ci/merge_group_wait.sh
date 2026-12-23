@@ -20,12 +20,17 @@
 #       the run cancels itself;
 #     - it becomes one of the two deepest, counting a deeper entry whose `build` already
 #       failed as gone: it runs every gate at once.
+#   * the entry at queue position MQ_ANCHOR (default 4, 0 = off) also runs every gate:
+#     when it passes, the entries ahead of it and itself merge while the deeper ones are
+#     still testing, so one bad PR deep in the line no longer holds back the front
+#     (2026-12-22: nothing landed for 15 hours while the two deepest groups failed in turn).
 #
 # Env: GH_TOKEN (checks: read, actions: write), REPO, RUN_ID, REF (the group branch),
 # POLL (seconds, default 60). Writes MQ_MIRROR=1 to $GITHUB_ENV when a deeper entry passed.
 set -euo pipefail
 POLL="${POLL:-60}"
 MQ_RUNNERS="${MQ_RUNNERS:-2}"
+MQ_ANCHOR="${MQ_ANCHOR:-4}"
 me="refs/heads/$REF"
 cancel() {
   echo "[merge-group] $1: cancelling this run"
@@ -34,14 +39,20 @@ cancel() {
 }
 first=1
 while :; do
-  refs="$(git ls-remote origin 'refs/heads/gh-readonly-queue/*')"
+  # A network blip (GitHub 503s, 2026-12-18 ~19:55-21:30Z) must not fail the wait: exit
+  # 128 from ls-remote killed 1542's waiter after an hour. Try again next poll.
+  if ! refs="$(git ls-remote origin 'refs/heads/gh-readonly-queue/*')"; then
+    echo "[merge-group] git ls-remote failed; trying again in ${POLL}s"
+    sleep "$POLL"; continue
+  fi
   mysha="$(awk -v r="$me" '$2 == r {print $1}' <<<"$refs")"
   [ -n "$mysha" ] || cancel "group $REF no longer exists"
   git fetch -q --depth=60 origin "$mysha" 2>/dev/null || true
-  deeper="";ndeeper=0;alive=0;failed=""
+  deeper="";ndeeper=0;nahead=0;alive=0;failed=""
   while read -r sha ref; do
     [ -n "$sha" ] && [ "$ref" != "$me" ] || continue
     git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q --depth=60 origin "$sha" 2>/dev/null || continue
+    if git merge-base --is-ancestor "$sha" "$mysha" 2>/dev/null; then nahead=$((nahead+1)); continue; fi
     git merge-base --is-ancestor "$mysha" "$sha" 2>/dev/null || continue
     deeper="$ref";ndeeper=$((ndeeper+1))
     verdict="$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=build&per_page=20" \
@@ -53,6 +64,10 @@ while :; do
     fi
     if [ "$verdict" = failure ]; then failed="$ref"; else alive=$((alive+1)); fi
   done <<<"$refs"
+  if [ "$MQ_ANCHOR" -gt 0 ] && [ $((nahead+1)) -eq "$MQ_ANCHOR" ]; then
+    echo "[merge-group] $REF is queue entry $MQ_ANCHOR (the anchor): running every gate so the front can land"
+    exit 0
+  fi
   if [ "$ndeeper" -lt "$MQ_RUNNERS" ]; then
     echo "[merge-group] $REF is among the $MQ_RUNNERS deepest entries ($ndeeper deeper): running every gate"
     exit 0

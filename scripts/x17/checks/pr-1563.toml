@@ -19,7 +19,6 @@ send = "sleep soak 100 s0ix"
 wait = 360
 expect = [
   '\[sleep\.soak\.summary\] completed=100 target_cycles=100 aborted=0 failures=0 max_wake_ms=[0-9]+ lost=0',
-  '\[spindle\.tether\.up\]|\[spindle\.tether\.wake\]',
 ]
 forbid = [
   '(?i)panic',
@@ -27,6 +26,23 @@ forbid = [
   'lost=[1-9]',
   'wake=0',
   'failures=[1-9]',
+]
+
+[[step]]
+send = "hw spindle.tether"
+wait = 5
+expect = ['\[spindle\.tether\.(up|wake)\]']
+
+[[step]]
+send = "hw sleep"
+wait = 5
+expect = [
+  '\[sleep\.soak\.summary\] completed=100 target_cycles=100 aborted=0 failures=0',
+  'max_wake_ms=[0-9]+ lost=0',
+]
+forbid = [
+  '(?i)panic',
+  'KERNEL PAGE FAULT',
   '\[sexacpi\.suspend\.refused\]',
   '\[sexdrive\.nvme\.reprovision\.err\]',
   '\[sexdrive\.sleep\] .* ok=0',
@@ -50,4 +66,5 @@ expect = ['sleep: sleeping=0']
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.|earlier start']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

@@ -175,7 +175,8 @@ use sex_pdx::pci_command as c;
 use sex_pdx::serial_record as log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const HEAP_BYTES: usize = 2 * 1024 * 1024;
+// 4 MiB: each NVK lane boxes a PinTable with 4096 mappings (~180 KiB).
+const HEAP_BYTES: usize = 4 * 1024 * 1024;
 #[repr(align(4096))]
 #[allow(dead_code)]
 struct HeapBytes([u8; HEAP_BYTES]);
@@ -732,6 +733,11 @@ impl boot::Log for BootLog {
     }
 }
 
+/// Set when this run found the card powered off and waited for the power broker's
+/// WAKE (the dormant/hybrid entry). Only then can the broker power-cycle a card this
+/// service leaves dirty, so a forced reset (NVK v3 RESET) is refused otherwise.
+pub(crate) static BROKER_MANAGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     unsafe { ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP) as *mut u8, HEAP_BYTES); }
@@ -745,13 +751,27 @@ pub extern "C" fn _start() -> ! {
     // call at all) until the power broker reports it powered with WAKE.
     let state = c::lease(n::SLOT);
     let state = match state {
-        Ok(s) if !s.held && !s.powered => Ok(await_wake()),
+        Ok(s) if !s.held && !s.powered => {
+            BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
+            Ok(await_wake())
+        }
         other => other,
     };
     match state {
         Ok(state) if !state.held => match c::lease_claim(n::SLOT, state.generation, false) {
             Ok(generation) => log!("[nvidia.lease] claimed=1 generation={} powered={} dirty={}",
                 generation, state.powered as u8, state.dirty as u8),
+            Err((status, generation)) if state.dirty => {
+                // A run before this one died holding the GPU (a forced reset, a hang
+                // the service ended): the lease stays refused until the power broker
+                // cuts the power. Wait dormant for its WAKE at the new generation;
+                // its RELEASE ask meanwhile is answered "not held", so it may cut.
+                log!("[nvidia.reset] phase=restarted dirty=1 status={} generation={} powered={} wanted={} next=await_power_cycle",
+                    status, generation, state.powered as u8, state.wanted as u8);
+                let woke = await_wake();
+                BROKER_MANAGED.store(true, core::sync::atomic::Ordering::Relaxed);
+                log!("[nvidia.reset] phase=power_cycled generation={}", woke.generation);
+            }
             Err((status, generation)) => {
                 log!("[nvidia.lease] claimed=0 status={} generation={} powered={} dirty={} wanted={}",
                     status, generation, state.powered as u8, state.dirty as u8, state.wanted as u8);
@@ -1483,6 +1503,9 @@ fn serve_until_release(
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
+                    #[cfg(feature = "lab-nvk-fault-reset")]
+                    let value = rt.handle_with_lab_fault_reset(session, bar0, m);
+                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
                     let value = rt.service.handle(session, bar0, &mut rt.clock, m);
                     let count = rt.service.active_client_count().min(31) as u8;
                     if count != last_clients {
@@ -1558,7 +1581,9 @@ fn clean_release(
     log!("[nvidia.release] begin caller={} generation={}", request.caller_pd, request.arg1);
     RELEASE_CALLER.store(request.caller_pd, core::sync::atomic::Ordering::Relaxed);
     if let Err(error) = reload::unload(session, bar0, chip, baseline, bios, unload) {
-        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained", error);
+        let (function, client, object, cmd) = sex_gpu_nv::rm::last_timeout();
+        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained rpc_timeout function={} client={:#x} object={:#x} cmd={:#x}",
+            error, function, client, object, cmd);
         park()
     }
     match c::lease_release(n::SLOT) {

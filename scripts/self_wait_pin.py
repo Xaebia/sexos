@@ -6,14 +6,13 @@
       list every pinned source whose current text has no pin, each with the
       exact `add` command to run after reviewing the change (exit 1 if any)
   python3 scripts/self_wait_pin.py add KIND PATH "why it is safe"
-      compute the fingerprint of PATH as check_self_wait.py does and insert one
-      line `(KIND, PATH, digest),  # why, DATE` at the top of PINS in
-      scripts/self_wait_pins.py. KIND is timed, observer or acpi (acpi pins
+      compute the fingerprint of PATH as check_self_wait.py does and write one
+      pin file scripts/self_wait_pins.d/KIND-HASH.py holding `# why, DATE` and
+      `PIN = (KIND, PATH, digest)`. KIND is timed, observer or acpi (acpi pins
       servers/sexacpi/src/main.rs and crates/sex-pdx/src/power.rs together;
       PATH is ignored, pass -). Re-running with the same digest does nothing.
 
-self_wait_pins.py merges with merge=union, so two branches that each add a line
-never conflict. A pin is a review receipt: run `add` only after reading the
+Each pin is its own file, so two branches that each add a pin never conflict. A pin is a review receipt: run `add` only after reading the
 change and confirming the wait shape is unchanged.
 """
 import datetime
@@ -27,7 +26,9 @@ sys.path.insert(0, str(HERE))
 import check_self_wait as gate  # noqa: E402
 import shell_source  # noqa: E402
 
-PINS = HERE / 'self_wait_pins.py'
+import self_wait_pins  # noqa: E402
+
+PIN_DIR = self_wait_pins.DIR
 ACPI = gate.ACPI_AUX_SOURCES
 
 
@@ -62,14 +63,14 @@ def stale(root=ROOT):
     return out
 
 
-def line(kind, name, value, why):
-    if kind == 'acpi':
-        a, b = value
-        tup = f"('acpi', '{a}', '{b}')"
-    else:
-        tup = f"('{kind}', '{name}', '{value}')"
-    why = ' '.join(why.split()).replace('\n', ' ')
-    return f"    {tup},  # {why}, {datetime.date.today().isoformat()}"
+def pin_file(kind, name, value, why):
+    """(file name, text) of one pin file."""
+    tup = ('acpi', *value) if kind == 'acpi' else (kind, name, value)
+    why = ' '.join(why.split())
+    key = hashlib.sha256(repr(tup).encode()).hexdigest()[:16]
+    text = (f"# SPDX-License-Identifier: GPL-3.0-only\n# {why}, {datetime.date.today().isoformat()}\n"
+            f"PIN = {tup!r}\n")
+    return f'{kind}-{key}.py', text
 
 
 def add(kind, name, why):
@@ -82,11 +83,10 @@ def add(kind, name, why):
     if key in set(rows()):
         print('already pinned:', key)
         return
-    text = PINS.read_text()
-    head = 'PINS = (\n'
-    assert head in text, 'self_wait_pins.py lost its PINS = ( line'
-    PINS.write_text(text.replace(head, head + line(kind, name, value, why) + '\n\n', 1))
-    print('pinned:', key)
+    fname, text = pin_file(kind, name, value, why)
+    PIN_DIR.mkdir(exist_ok=True)
+    (PIN_DIR / fname).write_text(text)
+    print('pinned:', key, '->', PIN_DIR.relative_to(ROOT) / fname)
 
 
 def main(argv):

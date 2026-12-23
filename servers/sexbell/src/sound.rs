@@ -286,11 +286,24 @@ impl Card {
             Card::Usb { link, .. } => link.card().is_some() && link.room() >= PERIOD_FRAMES as u64,
         }
     }
-    /// The HD Audio stream runs from the start; a virtio stream starts once fed.
+    /// Starts the playback stream once fed: virtio starts its PCM stream and HDA
+    /// enables `SD_CTL_RUN` DMA.
     fn start(&mut self) -> bool {
         match self {
             Card::Virtio { card, stream, .. } => card.pcm_start(*stream).is_ok(),
-            Card::Hda(_) | Card::Acp(_) | Card::Pair(_) | Card::Usb { .. } => true,
+            Card::Hda(h) => h.set_running(true),
+            Card::Acp(_) | Card::Pair(_) | Card::Usb { .. } => true,
+        }
+    }
+    /// Stops idle HDA output DMA (`SD_CTL_RUN = 0`) so silent audio does not
+    /// continuously fetch BDL periods and block deep package C-states. Returns
+    /// true when `Player::started` should be cleared so the next playback calls
+    /// `Card::start()`.
+    fn stop_idle(&mut self) -> bool {
+        match self {
+            Card::Hda(h) => { let _ = h.set_running(false); true }
+            Card::Pair(p) => { let _ = p.monitors.set_running(false); false }
+            _ => false,
         }
     }
     fn stream(&self) -> u32 { match self { Card::Virtio { stream, .. } => *stream, _ => 0 } }
@@ -441,7 +454,8 @@ struct Player {
     mic_dsp: bool,
     /// The `mixer::inputs` word: which microphones there are and which records.
     inputs: u64,
-    /// True while primary HDA controller/codecs are parked in D3 for system sleep.
+    /// True while the primary HDA controller and codec AFG are parked in D3hot
+    /// (idle `quiet()` or system sleep).
     hda_asleep: bool,
 }
 /// The period being mixed, kept off the service's small stack.
@@ -720,7 +734,19 @@ impl Player {
         self.first = 0;
     }
 
+    /// Wakes the primary HDA controller and codec AFG from D3hot back to D0 before
+    /// touching HDA MMIO. Returns the number of codec function groups restored.
+    fn wake_hda(&mut self) -> u32 {
+        if !self.hda_asleep || !matches!(self.card, Card::Hda(_)) { return 0; }
+        let ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D0).is_ok();
+        let groups = if let Card::Hda(h) = &mut self.card { h.power(false) } else { 0 };
+        self.hda_asleep = false;
+        sex_pdx::serial_record!("[bell.hda.d3hot] asleep=0 ok={}", ok as u8);
+        groups
+    }
+
     fn pump(&mut self) {
+        self.wake_hda();
         if self.card.follow_jack() { self.forget_flying(); }
         self.listen_pump();
         // Reap finished periods in order; the device returns them as it plays.
@@ -970,7 +996,9 @@ impl crate::pair::Monitors for crate::hda::Hda {
     fn pick(&mut self, k: usize) -> bool { self.select(1 << k) }
     fn room(&mut self) -> bool { crate::hda::Hda::room(self) }
     fn submit(&mut self, period: &[u8]) -> Option<u16> {
-        crate::hda::Hda::submit(self, period.try_into().ok()?)
+        let token = crate::hda::Hda::submit(self, period.try_into().ok()?)?;
+        let _ = self.set_running(true);
+        Some(token)
     }
     fn done(&mut self, token: u16) -> bool { crate::hda::Hda::done(self, token) }
 }
@@ -1107,8 +1135,9 @@ fn usb_check() {
                     // The old card's microphone stops before it waits; Bell starts the
                     // right one again on its next turn.
                     if p.hearing && !p.mic_usb { p.card.input_run(false); p.hearing = false; p.asked = 0; }
-                    let old = core::mem::replace(&mut p.card, card);
-                    if !matches!(old, Card::Usb { .. }) { *parked = Some((old, p.started)); }
+                    let mut old = core::mem::replace(&mut p.card, card);
+                    let stopped = old.stop_idle();
+                    if !matches!(old, Card::Usb { .. }) { *parked = Some((old, p.started && !stopped)); }
                     // Periods still with the old card play out there; counting starts again.
                     p.forget_flying(); p.started = false;
                 }
@@ -1141,6 +1170,7 @@ pub fn device_sleep(asleep: bool) -> (u32, bool) {
             p.hda_asleep = true;
             p.started = false;
             let groups = h.sleep_enter();
+            p.forget_flying();
             let d3_ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D3HOT).is_ok();
             (groups, d3_ok)
         }
@@ -1148,7 +1178,8 @@ pub fn device_sleep(asleep: bool) -> (u32, bool) {
             let d0_ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D0).is_ok();
             let (groups, reset) = h.sleep_resume();
             p.hda_asleep = false;
-            if reset { p.forget_flying(); p.started = false; }
+            p.started = false;
+            if reset { p.forget_flying(); }
             let ok = d0_ok && groups > 0;
             if !ok {
                 sex_pdx::serial_record!("[bell.hda.resume.fail] d0={} groups={}", d0_ok as u8, groups);
@@ -1269,7 +1300,7 @@ pub fn retire(pd: u32) -> bool {
         settings().mic[k] = false;
     }
     let Some(p) = player() else { return false };
-    p.listen_pump();
+    if !(p.hda_asleep && matches!(p.card, Card::Hda(_))) { p.listen_pump(); }
     // What the microphone put in the ring is the program's alone: wipe it before the
     // row runs another program.
     if let Some(k) = row {
@@ -1350,14 +1381,30 @@ pub fn wait_ticks() -> u64 {
     if moved { 1 } else { w.doorbell_waits += 1; sex_pdx::SELF_WAIT_MAX_TICKS }
 }
 
-/// Before Bell blocks for a message with nothing playing: the card stops
-/// interrupting, so an idle Bell is never woken by the silent stream.
+/// Before Bell blocks for a message with nothing playing: disarm interrupts, halt
+/// the HDA output DMA (`SD_CTL_RUN = 0`) and park an Intel HDA controller with its
+/// codec AFG in D3hot, so an idle Bell neither wakes nor blocks deep package
+/// C-states. The next sound calls `Card::start` again: a stream left marked as
+/// started does not run after D3hot, and its periods would never finish.
 pub fn quiet() {
     let Some(p) = player() else { return };
-    if !p.card.irq() { return; }
-    p.card.arm(false);
-    let _ = sex_pdx::device::irq_take();
-    p.card.ack();
+    if p.hda_asleep && matches!(p.card, Card::Hda(_)) { return; }
+    if p.card.irq() { p.card.arm(false); }
+    if p.card.stop_idle() { p.started = false; }
+    if p.card.irq() {
+        let _ = sex_pdx::device::irq_take();
+        p.card.ack();
+    }
+    if let Card::Hda(h) = &mut p.card {
+        let _ = h.power(true);
+        let ok = sex_pdx::device::set_power(v::SLOT_SOUND, sex_pdx::device::D3HOT).is_ok();
+        if ok {
+            p.hda_asleep = true;
+        } else {
+            let _ = h.power(false);
+        }
+        sex_pdx::serial_record!("[bell.hda.d3hot] asleep=1 ok={}", ok as u8);
+    }
 }
 
 /// Carries out a mixer request (`sound_mixer`) from a caller Bell has already let ask.
@@ -1403,6 +1450,7 @@ pub fn mixer_request(action: u64, a: u64, b: u64, write: bool) -> u64 {
         }
         mixer::SET_OUTPUTS => {
             let Some(p) = player() else { return mixer::REFUSED };
+            p.wake_hda();
             let (ok, moved) = p.card.select(a);
             if !ok { return mixer::REFUSED; }
             if moved { p.forget_flying(); }

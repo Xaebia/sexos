@@ -11,12 +11,15 @@ const CHANNELS_PER_USERD: u16 = 8;
 const USERD_PAGE_KEYS: usize = 1 << 9; // R535 fixed page field is bits 20:12.
 const MAX_FIXED_CHANNELS: u16 = USERD_PAGE_KEYS as u16 * CHANNELS_PER_USERD;
 
-/// Host-side reservations for one exclusive GPU epoch. A key remains reserved
-/// after its token is dropped. R535 independently accepts or rejects the fixed
-/// allocation, including collisions with objects outside this host allocator.
-/// Nouveau v6.13 r535_chan_id_get_locked shares its reserved USERD page keys
-/// across the GPU; NVIDIA R535 kfifoChidMgrAllocChid determines availability
-/// when allocating the fixed page/index against its own FIFO heap.
+/// Host-side reservations for one exclusive GPU epoch. Dropping a token does
+/// not release its key. `release_after_teardown` returns one exact key only
+/// after the caller has verified RM stopped and freed that channel; otherwise
+/// a later generation could allocate the same CHID while old work is live.
+/// R535 independently accepts or rejects the fixed allocation, including
+/// collisions with objects outside this host allocator. Nouveau v6.13
+/// r535_chan_id_get_locked shares its reserved USERD page keys across the GPU;
+/// NVIDIA R535 kfifoChidMgrAllocChid determines availability when allocating
+/// the fixed page/index against its own FIFO heap.
 pub struct HostCopyChannels {
     reserved_pages: [u64; USERD_PAGE_KEYS / 64],
 }
@@ -65,6 +68,27 @@ impl HostCopyChannels {
         let mut reservation = self.reserve_for_engine(geometry.channels, id, 1 + route.index)?;
         reservation.gr_route = Some(*route);
         Ok(reservation)
+    }
+
+    /// Return the exact USERD page key of a channel after an independently
+    /// verified teardown. A C56F FREE receipt alone is not proof that DMA and
+    /// all GPU users are quiescent; the caller must have stopped the channel
+    /// and drained its engine before calling this. No other key is released.
+    pub fn release_after_teardown(&mut self, reservation: &HostChannelReservation)
+        -> Result<(), Error>
+    {
+        let id = reservation.id;
+        if id >= MAX_FIXED_CHANNELS {
+            return Err(Error::Gsp("invalid GA104 host channel reservation"));
+        }
+        let key = usize::from(id / CHANNELS_PER_USERD);
+        let word = &mut self.reserved_pages[key / 64];
+        let bit = 1u64 << (key % 64);
+        if *word & bit == 0 {
+            return Err(Error::Gsp("GA104 host USERD page key is not reserved"));
+        }
+        *word &= !bit;
+        Ok(())
     }
 
     fn reserve_for_engine(
@@ -209,6 +233,21 @@ mod tests {
             }
         }
         fn write(&mut self, _: u32, _: u32) { panic!("read-only geometry"); }
+    }
+
+    #[test]
+    fn release_after_teardown_returns_exactly_one_userd_page_key() {
+        let chip = Chip::decode(0xb74000a1).unwrap();
+        let mut mmio = Registers;
+        let mut host = unsafe { HostCopyChannels::new() };
+        let gr = GrRoute { index: 0, descriptor: 0x70, runlist: 0, runlist_base: 0x904000 };
+        let first = host.reserve_gr(&mut mmio, chip, &gr, 0).unwrap();
+        // Every CHID on that page shares its key: id 4 must be refused, not
+        // handed a second USERD slice believing it owns a separate page.
+        assert!(host.reserve_gr(&mut mmio, chip, &gr, 4).is_err());
+        host.release_after_teardown(&first).unwrap();
+        assert!(host.release_after_teardown(&first).is_err());
+        assert!(host.reserve_gr(&mut mmio, chip, &gr, 0).is_ok());
     }
 
     #[test]

@@ -416,6 +416,56 @@ const struct nvkmd_va_ops nvkmd_sexos_va_ops = {
  * Memory
  */
 
+static void
+sexos_vram_free(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem)
+{
+   for (uint32_t i = 0; i < mem->vram_count; i++)
+      dev->service->vram_free(dev->service->user, mem->vram_chunk[i].handle);
+   FREE(mem->vram_chunk);
+   FREE(mem->vram_chunks);
+   mem->vram_chunk = NULL;
+   mem->vram_chunks = NULL;
+   mem->vram_count = 0;
+   mem->is_vram = false;
+}
+
+/* Backs `size_B` with VRAM pieces of at most SEXOS_NVK_CHUNK_BYTES, laid out
+ * like a large heap object (piece i at i * SEXOS_NVK_CHUNK_BYTES). All or
+ * nothing: on any refusal the pieces taken so far go back. */
+static enum sexos_nvk_status
+sexos_vram_alloc(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem, uint64_t size_B)
+{
+   const uint64_t count = (size_B + SEXOS_NVK_CHUNK_BYTES - 1) / SEXOS_NVK_CHUNK_BYTES;
+   if (count == 0 || count > UINT32_MAX)
+      return SEXOS_NVK_INVALID;
+   mem->vram_chunk = CALLOC(count, sizeof(*mem->vram_chunk));
+   mem->vram_chunks = CALLOC(count, sizeof(*mem->vram_chunks));
+   if (mem->vram_chunk == NULL || mem->vram_chunks == NULL) {
+      sexos_vram_free(dev, mem);
+      return SEXOS_NVK_NO_MEMORY;
+   }
+   for (uint64_t i = 0; i < count; i++) {
+      const uint64_t bytes = i + 1 < count ? SEXOS_NVK_CHUNK_BYTES : size_B - i * SEXOS_NVK_CHUNK_BYTES;
+      uint64_t handle = 0;
+      enum sexos_nvk_status s = dev->service->vram_alloc(dev->service->user, bytes, &handle);
+      if (s != SEXOS_NVK_OK) {
+         sexos_vram_free(dev, mem);
+         return s;
+      }
+      mem->vram_chunk[i].bytes = bytes;
+      mem->vram_chunk[i].handle = handle;
+      mem->vram_chunks[i] = &mem->vram_chunk[i];
+      mem->vram_count = (uint32_t)(i + 1);
+   }
+   mem->is_vram = true;
+   mem->mem.map = NULL;
+   mem->mem.size = size_B;
+   mem->mem.chunks = mem->vram_chunks;
+   mem->mem.count = (uint32_t)count;
+   mem->mem.offset = 0;
+   return SEXOS_NVK_OK;
+}
+
 static VkResult
 nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
                       uint64_t size_B, uint64_t align_B, enum nvkmd_mem_flags flags,
@@ -440,29 +490,18 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    assert(util_is_power_of_two_or_zero64(align_B));
    const uint64_t va_align_B = MAX2(mem_align_B, align_B);
 
+   /* Device-local memory nobody maps comes from VRAM, in 16 MiB pieces (the
+    * service's limit per allocation), so large heaps such as wgpu's 64-256 MiB
+    * blocks stay on the GPU too. Short of VRAM, it is system memory. */
    const bool want_vram =
       (flags & (NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM)) != 0 &&
       (flags & NVKMD_MEM_CAN_MAP) == 0 &&
       dev->service->vram_alloc != NULL &&
-      dev->service->vram_free != NULL &&
-      size_B <= SEXOS_NVK_CHUNK_BYTES;
+      dev->service->vram_free != NULL;
 
    enum sexos_nvk_status s = SEXOS_NVK_INVALID;
-   if (want_vram) {
-      uint64_t vram_handle = 0;
-      s = dev->service->vram_alloc(dev->service->user, size_B, &vram_handle);
-      if (s == SEXOS_NVK_OK) {
-         mem->is_vram = true;
-         mem->vram_chunk.bytes = size_B;
-         mem->vram_chunk.handle = vram_handle;
-         mem->vram_chunks[0] = &mem->vram_chunk;
-         mem->mem.map = NULL;
-         mem->mem.size = size_B;
-         mem->mem.chunks = mem->vram_chunks;
-         mem->mem.count = 1;
-         mem->mem.offset = 0;
-      }
-   }
+   if (want_vram && sexos_vram_alloc(dev, mem, size_B) == SEXOS_NVK_OK)
+      s = SEXOS_NVK_OK;
 
    if (!mem->is_vram) {
       simple_mtx_lock(&dev->mem_mutex);
@@ -486,7 +525,7 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    }
    if (result != VK_SUCCESS) {
       if (mem->is_vram) {
-         dev->service->vram_free(dev->service->user, mem->vram_chunk.handle);
+         sexos_vram_free(dev, mem);
       } else {
          simple_mtx_lock(&dev->mem_mutex);
          sexos_nvk_mem_free(&dev->mem_heap, &mem->mem);
@@ -528,7 +567,7 @@ nvkmd_sexos_mem_free(struct nvkmd_mem *_mem)
    nvkmd_va_free(mem->base.va);
 
    if (mem->is_vram) {
-      dev->service->vram_free(dev->service->user, mem->vram_chunk.handle);
+      sexos_vram_free(dev, mem);
    } else {
       simple_mtx_lock(&dev->mem_mutex);
       sexos_nvk_mem_free(&dev->mem_heap, &mem->mem);

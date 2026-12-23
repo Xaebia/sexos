@@ -95,9 +95,25 @@ pub(super) fn check_events(
     session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
 ) -> Result<(), Error> {
     if session.poll_events(bar0, clock, EVENT_BUDGET)? == EVENT_BUDGET || session.first_fault().is_some() {
+        report_first_fault(session);
         return Err(Error::Gsp("RM fault or event backlog during GPU diagnostic"));
     }
     clock.check()
+}
+
+/// Once per boot: what GSP-RM said about the first fault (the robust-channel notice
+/// and its Xid text, e.g. which SM exception a shader raised).
+fn report_first_fault(session: &Session<'_, '_>) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    log!("[nvidia.rm.fault] first={:?}", session.first_fault());
+    if let Some(e) = session.first_error_log() {
+        let text = core::str::from_utf8(&e.text[..e.text_len as usize]).unwrap_or("?");
+        log!("[nvidia.rm.xid] exception={} runlist={} chid={} text={}", e.exception, e.runlist, e.chid, text);
+    }
 }
 
 pub(super) fn establish_baseline(session: &mut Session<'_, '_>, bar0: &mut Bar0, label: &str) -> Result<VtdFaultCounts, Error> {

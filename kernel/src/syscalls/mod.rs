@@ -399,7 +399,10 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         81 => { // SYS_PROGRAM_MEMORY: self-only, pages from the caller's own row window.
             let pd=crate::core_local::CoreLocal::get().current_pd_ref();
             // A BOOT service with an arena grows there; a program row in its window.
-            let reply=crate::service_memory::grow(pd.id,rdi).unwrap_or_else(||crate::app_resources::grow(pd,rdi));
+            // The top byte names a call other than GROW: RESERVE, DECOMMIT (program rows only).
+            let (op,pages)=(rdi>>56,if rdi>>56==1{rdi<<8>>8}else{rdx});
+            let lazy=||crate::app_resources::lazy(pd,op,rsi,pages).map_or_else(|e|[e,0,0],|base|[0,base,0]);
+            let reply=if op!=0{lazy()}else{crate::service_memory::grow(pd.id,rdi).unwrap_or_else(||crate::app_resources::grow(pd,rdi))};
             regs.rsi=reply[1];regs.rdx=reply[2];
             // Every caller learns the machine's memory pressure, whatever the status.
             regs.r10=crate::program_frames::pressure();reply[0]
@@ -574,6 +577,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         104 => crate::scheduler::sched_syscall(rdi, rsi), // SYS_SCHED: the caller's own deadline class.
         105 => unsafe { crate::ipc_v2::syscall::endpoint_syscall(regs) }, // SYS_ENDPOINT: IPC v2 endpoints.
         106 => unsafe { crate::ipc_v2::syscall::notify_syscall(regs) }, // SYS_NOTIFY: IPC v2 notifications.
+        112 => unsafe { crate::world_snapshot::syscall(regs) }, // SYS_WORLD: L0 snapshot/restore of one program record.
 
         53 => { // PDX_WAIT_SELF: only this domain's own inbox/reply events.
             if rdi != 0 {

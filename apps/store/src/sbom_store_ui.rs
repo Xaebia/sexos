@@ -14,7 +14,6 @@
 //!   capability revocation), and `hotswap` (atomic upgrade).
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 extern crate alloc;
 

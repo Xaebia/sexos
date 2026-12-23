@@ -27,8 +27,12 @@ unsafe fn title_at(x: i32, y: i32) -> Option<(u32, u64, TitleHit)> {
         crate::HitTarget::FrameChrome { frame_id, kind } if kind == crate::FRAME_CHROME_RIM || kind == crate::FRAME_CHROME_TAB_STRIP => frame_id,
         _ => return None,
     };
-    if !crate::frame_has_top_bar(frame) { return None; }
     let sid = crate::active_surface_for_frame(frame)?;
+    // A Compact (borderless) window has no title bar: its thin top drag strip
+    // stands in for one (double click maximises, right click opens the menu).
+    if !crate::frame_has_top_bar(frame) {
+        return crate::compact_top_strip_at(x, y, sid).then_some((frame, sid, TitleHit::Title));
+    }
     let (sx, sy, sw, sh) = crate::get_surface_bounds(sid)?;
     match decorations::title_hit(crate::chrome_metrics(), sw, sh, x - sx, y - sy) {
         TitleHit::Outside => None,

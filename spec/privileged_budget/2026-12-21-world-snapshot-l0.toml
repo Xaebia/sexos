@@ -1,0 +1,2 @@
+change = 330
+reason = "Raised. Moonshot #4 L0 (sequential snapshot/restore of one pure Program record): the leaf-PTE edit, TaskContext/frame restore, FPU save/restore and error-7 COW fault path run before the user fault is classified and resume the task in ring 3. None of this can move to a server."

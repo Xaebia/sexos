@@ -2,11 +2,14 @@
 //! Moan's editable project and Weft window, shared by guest and host UI tests.
 #![no_std]
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 pub mod ariel_ui;
 pub mod arpeggiator;
 pub mod audio_graph;
 pub mod automation_fx;
 pub mod conv_reverb;
+pub mod dsp_simd;
 pub mod europarack_ui;
 pub mod lv2_catalog;
 pub mod mastering_chain;

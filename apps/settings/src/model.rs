@@ -885,19 +885,21 @@ mod tests {
         let n = render(&m, &mut buf);
         assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("No grafted program asks for anything."));
         m.set_extra(b"chello  network  allowed\nchello  microphone  not asked yet\n", 2);
-        // Two settings (first-run answers), then two program rows.
+        // Three settings (first-run answers + telemetry opt-in), then two program rows.
         assert_eq!(m.selected().unwrap().id, id::FIRST_RUN_NETWORK);
         for _ in 0..5 { m.move_row(true); }
-        assert_eq!((m.row, m.extra_row(), m.selected().is_none()), (3, Some(1), true));
+        assert_eq!((m.row, m.extra_row(), m.selected().is_none()), (4, Some(1), true));
         assert!(matches!(m.step(true, false), Change::None));
         m.move_row(false);
         let n = render(&m, &mut buf);
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         assert!(text.contains("[Privacy and grants]"), "{text}");
         assert!(text.contains("> chello  network  allowed <>"), "{text}");
-        // Fewer rows later: the choice stays on the page.
+        // Fewer rows later: the choice stays on the page (last setting is telemetry_opt_in, default OFF).
         m.set_extra(b"", 0);
-        assert_eq!((m.row, m.extra_row()), (1, None));
+        assert_eq!((m.row, m.extra_row()), (2, None));
+        assert_eq!(m.selected().unwrap().id, id::TELEMETRY_OPT_IN);
+        assert_eq!(m.values.value(id::TELEMETRY_OPT_IN), 0);
         // Search hides program rows.
         m.type_char(b'z');
         assert!(!m.on_privacy());

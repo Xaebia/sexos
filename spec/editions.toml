@@ -12,6 +12,9 @@
 # `firmware` = firmware/*. "*" means every file the build made.
 # Budgets are MiB of the composed iso_root without boot.img (which repeats the boot
 # services); compose fails when an edition outgrows its budget.
+# Note: an edition may name genuinely optional boot services in `optional_boot_services`;
+# compose_cfg then drops those MODULE_PATHs from menu entries that mention them instead
+# of rejecting a bootable edition.  It is not a way to omit required desktop services.
 # Plan: docs/EDITIONS.md.
 
 [edition.flagship]
@@ -47,7 +50,39 @@ menu_drop = ["SexOS with NVIDIA GPU"]
 # 42a3ab1d0 and 130.0 with the rollup. Most of the +4.1 is #1387's shared font pool,
 # which ships in firmware/fonts.pack for every edition (flagship firmware 47.2 -> 49.9),
 # plus +0.4 boot services. One build serves every edition.
-budget_mib = 132
+# 132 -> 136 (2026-12-19, merge queue): the eight-PR queue group 1564, 1529, 1324, 1525, 1595,
+# 1586, 1599 (+1581) measured 133.4 MiB (133.6 with 1581) while master passed at <= 132. No
+# single entry stands out (several add a little to boot services and shared programs), so the
+# headroom goes back to ~2.5 MiB. compose_edition.py now lists the largest files when over.
+budget_mib = 136
+
+[edition.lean]
+name = "NVK Lean"
+summary = "The Lite desktop with NVIDIA NVK; the four optional legacy driver stacks are left out"
+channel = "lean"
+bootable = true
+# 79 PDs -> 75: denim, cufflinks, sexuvc and saddle are optional hardware stacks that
+# the kernel does not need. boot_services removes their files; optional_boot_services
+# lets compose_cfg erase their MODULE_PATH lines from the menu entries that name them
+# instead of refusing a bootable edition. Proved on x17 2026-12-21: 75 PDs, 15
+# handoffs, NVIDIA GPU up, nvk_sexos_rayquery_check 136/152/152 and complete.
+boot_services = ["*", "-denim", "-cufflinks", "-sexuvc", "-saddle"]
+optional_boot_services = ["denim", "cufflinks", "sexuvc", "saddle"]
+# Same everyday app set as Lite: a usable small desktop, not a test-only image.
+# The Mesa CI nvk_sexos_rayquery_check stays a test overlay (scripts/lean_image.py),
+# not a shipped program: the build does not make it.
+programs = [
+  # Everyday desktop
+  "loom", "jot", "quil", "spindle", "tatami", "sexshop", "kaleidoscope", "qupid",
+  "gaze", "vellum", "abacus", "date", "mesh", "chastity", "aftercare", "tether",
+  # Boot and system helpers the desktop relies on
+  "moanplug",
+]
+firmware = ["*"]
+menu_drop = []
+# Measured 2026-12-21 on the a20866 build: ~166.8 MiB (Lite's 85.4 MiB app set in
+# place of the full 521.5 MiB store, + NVGSP). 200 leaves room for the boot modules.
+budget_mib = 200
 
 [edition.server]
 name = "Server Desktop"

@@ -14,8 +14,8 @@ EXPECTED_BOOT_MAIN_CAPACITY=128
 # Any new causal source requires explicit review. 2026-11-15 master reconcile:
 # Denim (syscall 88), Cufflinks/Bluetooth, touchpad route and SYS_VM (110) add no
 # deadline reference; USB quiet only narrows (also requires no Bluetooth HID traffic).
-# Reviewed causal implementations, one pin per line in self_wait_pins.py (merged
-# with merge=union so parallel re-pins do not conflict).
+# Reviewed causal implementations, one pin file each in scripts/self_wait_pins.d/
+# (loaded by self_wait_pins.py), so parallel re-pins never conflict.
 def _pin_rows():
     try:
         import self_wait_pins as module  # a plain import, so source freezers see it
@@ -45,7 +45,7 @@ DEADLINE_REFERENCE_OWNERS=frozenset((
     'kernel/src/program_workers.rs','kernel/src/program_records.rs','kernel/src/syscalls/mod.rs'))
 # Reviewed whole-tree digests, kept as review receipts; deadline_source_closure no
 # longer requires the current tree to be one of them.
-APPROVED_KERNEL_RUST_TREES=_pins('tree').get('',())  # review receipts, one per line in self_wait_pins.py
+APPROVED_KERNEL_RUST_TREES=_pins('tree').get('',())  # review receipts, one file per pin in scripts/self_wait_pins.d
 DEADLINE_REFERENCE=re.compile(r'\b(?:wait_deadline|poll_self_wait_deadlines|take_due|wait_for_message_ticks|wake_record_if_due)\b|\bself_wait\s*::\s*Deadline\b')
 
 
@@ -221,7 +221,7 @@ def source_contract(root):
 
 # Optional auxiliary role profile; it never establishes the Net timer join.
 ACPI_AUX_SOURCES=('servers/sexacpi/src/main.rs','crates/sex-pdx/src/power.rs')
-ACPI_AUX_COHORTS=frozenset((a,b)for kind,a,b in _pin_rows()if kind=='acpi')  # one per line in self_wait_pins.py
+ACPI_AUX_COHORTS=frozenset((a,b)for kind,a,b in _pin_rows()if kind=='acpi')  # one file per pin in scripts/self_wait_pins.d
 
 def _acpi_wait_profile(text,root,source,seals):
     result=dict(ok=False,task=50,ticks=64,source_sha256={},scope='optional sampled ACPI wait-role admission; no inferred park or user-return proof')
@@ -396,7 +396,7 @@ def _task_ordinals_ok(records):
 # The optional passive diagnostic observer never grants authority or causes a wake.
 # Only this actual reviewed Shell/API/kernel cohort is admitted; future merge
 # combinations need independent review and an exact new fingerprint.
-PASSIVE_OBSERVER_SOURCES=_pins('observer')  # one per line in self_wait_pins.py
+PASSIVE_OBSERVER_SOURCES=_pins('observer')  # one file per pin in scripts/self_wait_pins.d
 
 
 def passive_observer_source(root,core):

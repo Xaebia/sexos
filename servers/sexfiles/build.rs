@@ -121,4 +121,15 @@ fn release_key() {
     if std::env::var("SEXOS_ALLOW_UNSIGNED_UPDATES").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=sexos_allow_unsigned_updates");
     }
+    // Optional M-of-N OTA signature threshold (default 1 for single/delegated compatibility),
+    // optional subscribed channel, and optional comma-separated revoked key IDs.
+    println!("cargo:rerun-if-env-changed=SEXOS_OTA_THRESHOLD");
+    let thresh = std::env::var("SEXOS_OTA_THRESHOLD").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(1);
+    println!("cargo:rustc-env=SEXOS_OTA_THRESHOLD={thresh}");
+    println!("cargo:rerun-if-env-changed=SEXOS_OTA_CHANNEL");
+    let ch = std::env::var("SEXOS_OTA_CHANNEL").unwrap_or_default();
+    println!("cargo:rustc-env=SEXOS_OTA_CHANNEL={}", ch.trim());
+    println!("cargo:rerun-if-env-changed=SEXOS_OTA_REVOKED_KEYS");
+    let rev = std::env::var("SEXOS_OTA_REVOKED_KEYS").unwrap_or_default();
+    println!("cargo:rustc-env=SEXOS_OTA_REVOKED_KEYS={}", rev.trim());
 }

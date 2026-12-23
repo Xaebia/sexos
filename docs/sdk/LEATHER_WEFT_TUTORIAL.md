@@ -109,3 +109,6 @@ autoload on a second run.
 
 Actual development-image QEMU pass and exact input hashes are recorded in
 [the 2026-11-14 runtime proof](../handoff/LEATHER_VELVET_RUNTIME_2026_11_14.md). Full candidate CI remains required.
+
+To package and publish an out-of-tree app as a signed `.sexpkg` in a third-party
+catalogue, see [APP_SDK_PACKAGING.md](APP_SDK_PACKAGING.md).
