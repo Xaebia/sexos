@@ -69,6 +69,9 @@ pub trait Rings {
 
 /// The hardware side. Any error loses the context with LOST_FAULT.
 pub trait Gpu {
+    /// Is there room on the channel for one more entry (plus the service's own release)?
+    /// False parks the batch where it is; the service drains the context again later.
+    fn has_room(&mut self) -> bool { true }
     fn exec(&mut self, slot: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()>;
     /// GPU semaphore acquire: `slot` waits until `waited` has released `point`.
     fn acquire(&mut self, slot: usize, waited: usize, point: u64) -> Result<(), ()>;
@@ -107,7 +110,8 @@ struct Context {
 pub enum Drain {
     /// Records consumed by this call (whole batches only).
     Consumed(u32),
-    /// A bind context waits for another context's point.
+    /// A bind context waits for another context's point, or a hardware context for
+    /// room on the channel. Drain it again later.
     Parked,
     Lost(u32),
 }
@@ -116,11 +120,14 @@ pub struct Queues {
     slots: [Option<Context>; MAX_CONTEXTS],
     ranges: Ranges,
     extra_range: (u64, u64),
+    /// The hardware context whose batch is partly on the channel. The channel's state
+    /// is its own until the batch ends, so no other hardware context may add work.
+    midway: Option<usize>,
 }
 
 impl Queues {
     pub const fn new(ranges: Ranges) -> Self {
-        Self { slots: [None; MAX_CONTEXTS], ranges, extra_range: (0, 0) }
+        Self { slots: [None; MAX_CONTEXTS], ranges, extra_range: (0, 0), midway: None }
     }
 
     /// Admit one additional VA range (for example, the legacy `nvkpin` bind
@@ -159,6 +166,24 @@ impl Queues {
         if let Some(entry) = self.slots.get_mut(slot) {
             *entry = None;
         }
+        if self.midway == Some(slot) {
+            self.midway = None;
+        }
+    }
+
+    /// The hardware context parked in the middle of a batch, if any.
+    pub fn midway(&self) -> Option<usize> { self.midway }
+
+    /// Has the context copied records that have not run yet?
+    pub fn is_parked(&self, slot: usize) -> bool {
+        self.ctx(slot).is_some_and(|c| c.lost == 0 && c.parked_at < c.parked_len)
+    }
+
+    /// The channel made no progress: give up on a context's parked work.
+    pub fn give_up(&mut self, slot: usize) {
+        if self.ctx(slot).is_some() {
+            self.lose(slot, LOST_FAULT);
+        }
     }
 
     pub fn find(&self, id: u64) -> Option<usize> {
@@ -179,6 +204,9 @@ impl Queues {
             c.parked_len = 0;
             c.draining = false;
         }
+        if self.midway == Some(slot) {
+            self.midway = None;
+        }
         Drain::Lost(why)
     }
 
@@ -187,6 +215,9 @@ impl Queues {
         let Some(c) = self.ctx(slot).copied() else { return Drain::Lost(LOST_RECORD) };
         if c.lost != 0 { return Drain::Lost(c.lost); }
         if c.draining { return self.lose(slot, LOST_RECORD); } // a WAIT cycle
+        if c.engines != ENGINE_BIND && self.midway.is_some_and(|other| other != slot) {
+            return Drain::Parked;
+        }
         if let Some(c) = self.slots[slot].as_mut() { c.draining = true; }
         let result = self.drain_inner(slot, rings, gpu);
         if let Some(c) = self.slots[slot].as_mut() { c.draining = false; }
@@ -255,11 +286,18 @@ impl Queues {
     /// Ok(false): a bind context must wait; the record runs again later.
     fn run(&mut self, slot: usize, c: Context, op: Op, rings: &impl Rings, gpu: &mut impl Gpu) -> Result<bool, u32> {
         let binder = c.engines == ENGINE_BIND;
+        if !binder && matches!(op, Op::Exec { .. } | Op::Wait { .. } | Op::Seal { .. }) {
+            if !gpu.has_room() {
+                self.midway = Some(slot);
+                return Ok(false);
+            }
+        }
         let fault = |r: Result<(), ()>| r.map_err(|()| LOST_FAULT);
         match op {
             Op::Exec { va, bytes, no_prefetch } => {
                 if binder || !self.holds_range(va, u64::from(bytes)) { return Err(LOST_RECORD); }
                 fault(gpu.exec(slot, va, bytes, no_prefetch))?;
+                self.midway = Some(slot);
             }
             Op::Bind { va, object, offset, bytes, kind } => {
                 let fits = gpu.object_bytes(object)
@@ -278,8 +316,11 @@ impl Queues {
             Op::Wait { context, point } => {
                 let waited = self.find(context).filter(|&w| w != slot).ok_or(LOST_RECORD)?;
                 if self.ctx(waited).is_some_and(|w| w.sealed < point) {
-                    if let Drain::Lost(_) = self.drain(waited, rings, gpu) {
-                        return Err(LOST_RECORD);
+                    match self.drain(waited, rings, gpu) {
+                        Drain::Lost(_) => return Err(LOST_RECORD),
+                        // Its batch is waiting for room or for a point: so must this one.
+                        Drain::Parked => return Ok(false),
+                        Drain::Consumed(_) => {}
                     }
                     if self.ctx(waited).is_none_or(|w| w.sealed < point) {
                         return Err(LOST_RECORD);
@@ -295,6 +336,7 @@ impl Queues {
                 if Some(point) != c.sealed.checked_add(1) { return Err(LOST_RECORD); }
                 fault(if binder { gpu.release_now(slot, point) } else { gpu.release(slot, point) })?;
                 if let Some(cx) = self.slots[slot].as_mut() { cx.sealed = point; }
+                if self.midway == Some(slot) { self.midway = None; }
             }
         }
         Ok(true)
@@ -385,8 +427,15 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeGpu { log: Vec<(usize, &'static str, u64)>, done: [u64; MAX_CONTEXTS], fail_exec: bool }
+    struct FakeGpu { log: Vec<(usize, &'static str, u64)>, done: [u64; MAX_CONTEXTS], fail_exec: bool, room: Option<usize> }
     impl Gpu for FakeGpu {
+        fn has_room(&mut self) -> bool {
+            match &mut self.room {
+                None => true,
+                Some(0) => false,
+                Some(left) => { *left -= 1; true }
+            }
+        }
         fn exec(&mut self, s: usize, va: u64, _: u32, _: bool) -> Result<(), ()> {
             if self.fail_exec { return Err(()); }
             self.log.push((s, "exec", va)); Ok(())
@@ -435,6 +484,49 @@ mod tests {
         assert_eq!(g.log.len(), RECORDS + 2);
         assert_eq!(g.log[RECORDS + 1], (a, "release", 1));
         assert_eq!(q.sealed(a), Some(1));
+    }
+
+    #[test]
+    fn a_full_channel_parks_the_batch_and_nobody_gets_in_between() {
+        let (mut q, mut r) = (Queues::new(RANGES), FakeRings::default());
+        let mut g = FakeGpu { room: Some(2), ..Default::default() };
+        let (a, b, bind) = (q.create(11, 0x15).unwrap(), q.create(12, 1).unwrap(), q.create(13, ENGINE_BIND).unwrap());
+        for _ in 0..3 { r.push(a, exec()); }
+        r.push(a, Op::Seal { point: 1 });
+        r.push(b, exec());
+        r.push(b, Op::Seal { point: 1 });
+        r.push(bind, Op::Bind { va: VA, object: 7, offset: 0, bytes: 0x1000, kind: 0 });
+        r.push(bind, Op::Seal { point: 1 });
+        assert_eq!(q.drain(a, &r, &mut g), Drain::Parked);
+        assert_eq!((q.midway(), q.is_parked(a), q.sealed(a)), (Some(a), true, Some(0)));
+        // b's work stays in its ring; page-table work goes on.
+        g.room = None;
+        assert_eq!(q.drain(b, &r, &mut g), Drain::Parked);
+        assert_eq!(q.head(b), Some(0));
+        assert_eq!(q.drain(bind, &r, &mut g), Drain::Consumed(2));
+        assert_eq!(q.drain(a, &r, &mut g), Drain::Consumed(0));
+        assert_eq!((q.midway(), q.sealed(a)), (None, Some(1)));
+        assert_eq!(q.drain(b, &r, &mut g), Drain::Consumed(2));
+        let ran: Vec<_> = g.log.iter().filter(|e| e.0 != bind && e.0 != 9).map(|e| (e.0, e.1)).collect();
+        assert_eq!(ran, [(a, "exec"), (a, "exec"), (a, "exec"), (a, "release"), (b, "exec"), (b, "release")]);
+    }
+
+    #[test]
+    fn a_wait_on_a_parked_batch_parks_and_giving_up_frees_the_channel() {
+        let (mut q, mut r) = (Queues::new(RANGES), FakeRings::default());
+        let mut g = FakeGpu { room: Some(1), ..Default::default() };
+        let (a, b) = (q.create(11, 0x15).unwrap(), q.create(12, 1).unwrap());
+        r.push(b, exec());
+        r.push(b, exec());
+        r.push(b, Op::Seal { point: 1 });
+        r.push(a, Op::Wait { context: 12, point: 1 });
+        r.push(a, Op::Seal { point: 1 });
+        assert_eq!(q.drain(b, &r, &mut g), Drain::Parked);
+        assert_eq!(q.drain(a, &r, &mut g), Drain::Parked);
+        assert_eq!((q.lost(a), q.lost(b)), (Some(0), Some(0)));
+        q.give_up(b);
+        assert_eq!((q.lost(b), q.midway()), (Some(LOST_FAULT), None));
+        q.destroy(b);
     }
 
     #[test]

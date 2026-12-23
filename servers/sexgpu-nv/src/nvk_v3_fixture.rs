@@ -67,7 +67,7 @@ pub const BIND_PAGES: u64 = (LEGACY_BIND_END - LEGACY_BIND_START) / PAGE;
 /// be lent to a program): 2 pages (ring + status) per context × MAX_CONTEXTS.
 static PAGES: AtomicU64 = AtomicU64::new(0);
 /// Service lanes (one program channel + VAS each) sharing this arena.
-pub(super) const MAX_LANES: usize = 4;
+pub(super) const MAX_LANES: usize = 7;
 const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
 
 /// Client sessions on all lanes holding the GSP performance boost: the clocks
@@ -165,6 +165,11 @@ pub(super) struct Service<'a> {
     live: bool,
     /// The last sleep ran out without a completion interrupt.
     slept_out: bool,
+    /// Some context has work that could not go to the GPU yet; `resume_parked` retries.
+    behind: bool,
+    /// Fetch index last seen while work was parked, and since when it stands still.
+    park_get: u32,
+    park_since: u64,
     pins: alloc::boxed::Box<PinTable>,
     vas: alloc::boxed::Box<DynamicVas>,
     /// Engines the channel's objects serve (v3::ENGINE_* bits).
@@ -257,6 +262,8 @@ struct ServiceGpu<'s, 'a, 'x, 'y> {
     published: [bool; MAX_CONTEXTS],
     /// Milliseconds this kick spent waiting in room() for the GPU to fetch.
     room_ms: u64,
+    /// The serve loop resumes parked batches (`resume_parked`).
+    may_park: bool,
 }
 
 impl ServiceGpu<'_, '_, '_, '_> {
@@ -355,6 +362,17 @@ const PROBE_MS: u64 = 1_000;
 const WAIT_SLEEP_MS: u64 = 2;
 
 impl Gpu for ServiceGpu<'_, '_, '_, '_> {
+    /// One entry and the batch's release fit. If not, what is staged goes to the GPU so
+    /// that it makes room, and the batch goes on when the serve loop comes round again:
+    /// the other programs' calls are not kept waiting for this one's full ring.
+    fn has_room(&mut self) -> bool {
+        if !self.may_park || !matches!(self.channel.has_room(self.bar0, 2), Ok(false)) {
+            return true; // room, or an error that room() reports
+        }
+        // SAFETY: as in `room`.
+        unsafe { self.channel.publish(self.bar0) }.is_err()
+    }
+
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
         self.room()?;
@@ -595,6 +613,9 @@ impl<'a> Service<'a> {
             waiters: [None; MAX_CLIENTS],
             live: false,
             slept_out: false,
+            behind: false,
+            park_get: u32::MAX,
+            park_since: 0,
             time_wait_ms: 0,
             time_waits: 0,
             time_late_wakes: 0,
@@ -727,7 +748,7 @@ impl<'a> Service<'a> {
         }
         let Some((k, c)) = self.context_for(m, context) else { return false };
         if self.queues.lost(c.slot).unwrap_or(1) != 0
-            || point > self.queues.sealed(c.slot).unwrap_or(0)
+            || (point > self.queues.sealed(c.slot).unwrap_or(0) && !self.behind)
             || self.completed(k) >= point
             || self.waiters.iter().flatten().any(|w| w.caller == m.caller_pd)
         {
@@ -736,6 +757,50 @@ impl<'a> Service<'a> {
         let Some(free) = self.waiters.iter_mut().find(|w| w.is_none()) else { return false };
         *free = Some(Waiter { caller: m.caller_pd, token: context, point, since: sex_pdx::get_ticks() });
         true
+    }
+
+    /// Goes on with batches that stopped at a full ring, then with contexts that had to
+    /// stand behind them. Returns whether some work is still parked.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn resume_parked(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+    ) -> bool {
+        if self.dead || !self.behind {
+            return false;
+        }
+        let now = sex_pdx::get_ticks();
+        // The deadline restarts whenever the GPU fetches: a slow frame is not a hang.
+        if let Ok((get, put, _)) = self.channel.fifo_state(bar0) {
+            if get == put || get != self.park_get {
+                self.park_get = get;
+                self.park_since = now;
+            }
+        }
+        let first = self.queues.midway();
+        if now.wrapping_sub(self.park_since) > ROOM_MS {
+            if let Some(slot) = first {
+                log!("{} phase=ring_full parked=1 slot={} unmoved_ms={}", LABEL, slot, now.wrapping_sub(self.park_since));
+                self.queues.give_up(slot);
+            }
+            self.park_since = now;
+        }
+        let mut order = [None; MAX_CONTEXTS + 1];
+        order[0] = first;
+        for (at, c) in order[1..].iter_mut().zip(&self.contexts) {
+            *at = c.map(|c| c.slot).filter(|slot| Some(*slot) != first);
+        }
+        self.behind = false;
+        for slot in order.into_iter().flatten() {
+            let Some(c) = self.contexts.iter().flatten().find(|c| c.slot == slot).copied() else { continue };
+            if self.queues.lost(slot).unwrap_or(1) == 0 {
+                self.drain_slot(session, bar0, clock, c.owner_pd, slot);
+            }
+        }
+        self.publish_status();
+        self.behind
     }
 
     /// Answers every owed WAIT_POINT that is done, lost or past its bound.
@@ -789,6 +854,17 @@ impl<'a> Service<'a> {
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
     pub(super) fn mark_stopped(&mut self) {
         self.stopped = true;
+    }
+
+    /// Program memory still lent to the GPU through this lane.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn loans(&self) -> usize {
+        self.pins.pin_count()
+    }
+
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn is_behind(&self) -> bool {
+        self.behind && !self.dead
     }
 
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
@@ -1479,6 +1555,38 @@ impl<'a> Service<'a> {
                 return v3::LOST;
             }
         }
+        let (drained, any_published) = self.drain_slot(session, bar0, clock, caller_pd, slot);
+        self.kick_count = self.kick_count.wrapping_add(1);
+        if self.kick_count <= 4 || self.kick_count % 65_536 == 0 || matches!(drained, Drain::Lost(_)) {
+            log!(
+                "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={} n={}",
+                LABEL,
+                slot,
+                drained,
+                self.queues.head(slot),
+                self.queues.sealed(slot),
+                self.channel.put(),
+                any_published as u8,
+                self.kick_count
+            );
+        }
+        self.publish_status();
+        match drained {
+            Drain::Lost(_) => v3::LOST,
+            _ => 0,
+        }
+    }
+
+    /// Hands one context's sealed batches to the GPU, then the caller's bind contexts
+    /// that waited for them. Returns the drain's result and whether work was published.
+    fn drain_slot(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        caller_pd: u32,
+        slot: usize,
+    ) -> (Drain, bool) {
         let mut sealed = [0u64; MAX_CONTEXTS];
         for k in 0..MAX_CONTEXTS {
             if let Some(c) = self.contexts[k] {
@@ -1498,6 +1606,7 @@ impl<'a> Service<'a> {
             sealed,
             published: [false; MAX_CONTEXTS],
             room_ms: 0,
+            may_park: self.live,
         };
         let started = sex_pdx::get_ticks();
         let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
@@ -1525,25 +1634,9 @@ impl<'a> Service<'a> {
                 let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
             }
         }
-        self.kick_count = self.kick_count.wrapping_add(1);
-        if self.kick_count <= 4 || self.kick_count % 65_536 == 0 || matches!(drained, Drain::Lost(_)) {
-            log!(
-                "{} phase=kick slot={} drained={:?} head={:?} sealed={:?} put={} published={} n={}",
-                LABEL,
-                slot,
-                drained,
-                self.queues.head(slot),
-                self.queues.sealed(slot),
-                self.channel.put(),
-                any_published as u8,
-                self.kick_count
-            );
-        }
-        self.publish_status();
-        match drained {
-            Drain::Lost(_) => v3::LOST,
-            _ => 0,
-        }
+        self.behind |= matches!(drained, Drain::Parked)
+            || self.contexts.iter().flatten().any(|c| self.queues.is_parked(c.slot));
+        (drained, any_published)
     }
 
     /// Sleep briefly for GPU completion: uses the armed Graphics non-stall MSI

@@ -145,9 +145,8 @@ pub(super) fn lane_events(
 ) -> Result<(), Error> {
     use sex_gpu_nv::rc_fault::{route, FaultRoute};
     let Some(slot) = slot else { return check_events(session, bar0, clock) };
-    if session.poll_events(bar0, clock, EVENT_BUDGET)? == EVENT_BUDGET {
-        return Err(Error::Gsp("RM event backlog while serving programs"));
-    }
+    // A longer backlog (a fault brings a burst of log messages) goes on at the next call.
+    session.poll_events(bar0, clock, EVENT_BUDGET)?;
     match session.first_fault().map(|notice| route(&notice)) {
         Some(FaultRoute::Lane(named)) if named == slot => Err(Error::Gsp("this lane's channel faulted")),
         Some(FaultRoute::Global) => {

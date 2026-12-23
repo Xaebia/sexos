@@ -48,6 +48,7 @@ crates = [
   "apps/nvkpin/Cargo.toml",
   "apps/organza-check/Cargo.toml",
   "apps/bobbinrun/Cargo.toml",
+  "apps/gpufault/Cargo.toml",
   "apps/ozakirun/Cargo.toml",
   "apps/bobbinsuite/Cargo.toml",
   "apps/hello/Cargo.toml",
@@ -354,6 +355,15 @@ target = "x86_64-sex-app.json"
 manifest = "apps/bobbinrun/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/bobbinrun"
 dest_artifact = "iso_root/programs/bobbinrun"
+
+# gpufault: faults the RTX on purpose, to show that a fault stays its own program's (`run gpufault`, RTX entry only).
+[[stage]]
+id = "build_gpufault"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/gpufault/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/gpufault"
+dest_artifact = "iso_root/programs/gpufault"
 
 # ozakirun: FP64-accurate GEMM from integer residue products (Ozaki II) on the RTX (`run ozakirun`, RTX entry only).
 [[stage]]

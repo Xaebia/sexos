@@ -147,14 +147,29 @@ impl FreshChannelVas {
 impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
     pub fn reserve(golden: &'golden GoldenContext<'epoch>,
         requirements: ContextRequirements, start_va: u64) -> Result<Self, Error> {
+        let private = Self::reserve_private(golden, requirements)?;
+        Self::with_private(golden, requirements, start_va, private)
+    }
+
+    /// The MAIN and PATCH VRAM one channel context needs.
+    pub fn reserve_private(golden: &GoldenContext<'epoch>, requirements: ContextRequirements)
+        -> Result<[GrVramReservation; PRIVATE], Error> {
+        let layout = GoldenPlan::from_kgr(requirements)?;
+        let buffer = |index: usize| golden.reserve_child_buffer(
+            layout.slots[index].reserve_bytes, layout.slots[index].alignment);
+        Ok([buffer(MAIN_INDEX)?, buffer(PATCH_INDEX)?])
+    }
+
+    /// Give the MAIN and PATCH VRAM to the next context of the same lane. Call
+    /// only after a verified teardown of this one.
+    pub fn into_private(self) -> [GrVramReservation; PRIVATE] { self._private }
+
+    /// `reserve` on MAIN and PATCH VRAM the caller already holds.
+    pub fn with_private(golden: &'golden GoldenContext<'epoch>, requirements: ContextRequirements,
+        start_va: u64, [main, patch]: [GrVramReservation; PRIVATE]) -> Result<Self, Error> {
         if golden.plan().requirements != requirements {
             return Err(Error::Gsp("child GR context does not match golden KGR receipt"));
         }
-        let layout = GoldenPlan::from_kgr(requirements)?;
-        let main = golden.reserve_child_buffer(layout.slots[MAIN_INDEX].reserve_bytes,
-            layout.slots[MAIN_INDEX].alignment)?;
-        let patch = golden.reserve_child_buffer(layout.slots[PATCH_INDEX].reserve_bytes,
-            layout.slots[PATCH_INDEX].alignment)?;
         let lease = golden.lease().ok_or(Error::Gsp("golden GR context not initialized"))?;
         let mut extents = [layout::Range::default(); CHANNEL_CONTEXTS];
         extents[MAIN_INDEX] = main.extent();

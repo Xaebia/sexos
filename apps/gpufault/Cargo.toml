@@ -1,0 +1,14 @@
+[package]
+name = "gpufault"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "gpufault"
+path = "src/main.rs"
+
+[dependencies]
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-satin-v3 = { path = "../../crates/sex-satin-v3" }
+talc = { version = "5.1.1", default-features = false }

@@ -41,10 +41,6 @@ pub const RM_ENGINE_TYPE_GR0: u32 = 1;
 /// `NV906F_CTRL_CMD_RESET_CHANNEL`, aliased as `NVC56F_CTRL_CMD_RESET_CHANNEL`
 /// (535.113.01 `ctrlc36f.h` / `ctrlc56f.h`). A channel-class control.
 pub const CTRL_CHANNEL_RESET: u32 = 0xc36f_0102;
-/// `NV2080_CTRL_CMD_FIFO_CHANNEL_PREEMPTIVE_REMOVAL` (535.113.01
-/// `ctrl2080fifo.h`): remove one channel from its runlist, then initiate RC
-/// recovery after preempting it. A subdevice control taking one `hChannel`.
-pub const CTRL_FIFO_CHANNEL_PREEMPTIVE_REMOVAL: u32 = 0x2080_110a;
 /// `NV2080_CTRL_CMD_FIFO_CLEAR_FAULTED_BIT` (535.113.01 `ctrl2080fifo.h`):
 /// clear ENGINE/PBDMA FAULTED and reschedule the faulted channel.
 pub const CTRL_FIFO_CLEAR_FAULTED_BIT: u32 = 0x2080_1113;
@@ -82,60 +78,6 @@ pub fn route(notice: &FaultNotice) -> FaultRoute {
     }
 }
 
-/// Experiment B's retry gate: the notice must route to exactly `lane`, and the
-/// v3 call that returned `LOST` must have been a `WaitPoint` (re-issuing a
-/// WaitPoint is read-only at the protocol level; re-issuing a Kick would not be).
-pub fn lab_retry_eligible(notice: &FaultNotice, lane: ProgramSlot, waitpoint: bool) -> bool {
-    let gr = matches!(notice, FaultNotice::Recovery { engine, exception, .. }
-        if *engine == RM_ENGINE_TYPE_GR0 && *exception == XID_GR_EXCEPTION);
-    waitpoint && gr && route(notice) == FaultRoute::Lane(lane)
-}
-
-/// Per-lane quarantine bookkeeping. This is a model of the routing state a
-/// production service would hold, not a GPU recovery mechanism.
-pub struct LaneQuarantine {
-    quarantined: [bool; COUNT as usize],
-}
-
-impl LaneQuarantine {
-    pub const fn new() -> Self {
-        Self { quarantined: [false; COUNT as usize] }
-    }
-
-    pub fn is_quarantined(&self, slot: ProgramSlot) -> bool {
-        self.quarantined[slot.index() as usize]
-    }
-
-    /// Bits of the lanes still allowed to run. Slot 1 is bit 2.
-    pub fn live_mask(&self) -> u8 {
-        let mut mask = 0u8;
-        for index in 0..COUNT {
-            if ProgramSlot::new(index).is_some_and(|slot| !self.is_quarantined(slot)) {
-                mask |= 1 << index;
-            }
-        }
-        mask
-    }
-
-    /// Apply the routing decision. Returns the quarantined slot for a lane
-    /// notice, or `None` for the global path (no lane state is changed).
-    pub fn note(&mut self, notice: &FaultNotice) -> Option<ProgramSlot> {
-        match route(notice) {
-            FaultRoute::Lane(slot) => {
-                self.quarantined[slot.index() as usize] = true;
-                Some(slot)
-            }
-            FaultRoute::Pending | FaultRoute::Global => None,
-        }
-    }
-
-    /// Call only after a verified lane teardown and rebuild: the bitmap alone
-    /// is not evidence that the channel, RM tree or VRAM are usable again.
-    pub fn clear_after_rebuild(&mut self, slot: ProgramSlot) {
-        self.quarantined[slot.index() as usize] = false;
-    }
-}
-
 /// `NV906F_CTRL_CMD_RESET_CHANNEL`'s three NvU32 parameters, little-endian:
 /// `engineID`, `subdeviceInstance`, `resetReason` (0 = DEFAULT). The control
 /// is sent on the channel object itself (535.113.01 `kernel_channel.c`
@@ -146,11 +88,6 @@ pub fn channel_reset_params(engine_id: u32, subdevice_instance: u32, reset_reaso
     out[4..8].copy_from_slice(&subdevice_instance.to_le_bytes());
     out[8..12].copy_from_slice(&reset_reason.to_le_bytes());
     out
-}
-
-/// `NV2080_CTRL_FIFO_CHANNEL_PREEMPTIVE_REMOVAL_PARAMS`: one `NvHandle hChannel`.
-pub fn channel_preemptive_removal_params(channel: u32) -> [u8; 4] {
-    channel.to_le_bytes()
 }
 
 /// `NV2080_CTRL_CMD_FIFO_CLEAR_FAULTED_BIT_PARAMS`: `engineType`, `vChid`,
@@ -183,16 +120,6 @@ mod tests {
         assert_eq!(route(&OBSERVED_XID13), FaultRoute::Lane(slot));
         assert_eq!(ProgramSlot::from_chid(48), Some(slot));
 
-        let mut quarantine = LaneQuarantine::new();
-        assert_eq!(quarantine.live_mask(), 0xff);
-        assert_eq!(quarantine.note(&OBSERVED_XID13), Some(slot));
-        assert!(quarantine.is_quarantined(slot));
-        assert!(!quarantine.is_quarantined(ProgramSlot::new(0).unwrap()));
-        assert_eq!(quarantine.live_mask(), 0xfd);
-        // A second copy of the same notice changes nothing and touches no
-        // other slot.
-        assert_eq!(quarantine.note(&OBSERVED_XID13), Some(slot));
-        assert_eq!(quarantine.live_mask(), 0xfd);
     }
 
     #[test]
@@ -202,9 +129,6 @@ mod tests {
                 engine: 1, chid, exception: 13, scope: 1, partition: 233,
             };
             assert_eq!(route(&notice), FaultRoute::Global, "chid {chid}");
-            let mut quarantine = LaneQuarantine::new();
-            assert_eq!(quarantine.note(&notice), None, "chid {chid}");
-            assert_eq!(quarantine.live_mask(), 0xff, "chid {chid}");
         }
     }
 
@@ -240,41 +164,13 @@ mod tests {
     }
 
     #[test]
-    fn lab_retry_gate_is_one_lane_and_waitpoint_only() {
-        let slot1 = ProgramSlot::new(1).unwrap();
-        assert!(lab_retry_eligible(&OBSERVED_XID13, slot1, true));
-        // A WaitPoint that returned LOST without this lane's Xid 13 is not
-        // reset-eligible, and a Kick on the right lane is never re-issued.
-        assert!(!lab_retry_eligible(&OBSERVED_XID13, ProgramSlot::new(0).unwrap(), true));
-        assert!(!lab_retry_eligible(&OBSERVED_XID13, slot1, false));
-        let global = FaultNotice::Recovery {
-            engine: 1, chid: 48, exception: 31, scope: 1, partition: 233,
-        };
-        assert!(!lab_retry_eligible(&global, slot1, true));
-        assert!(!lab_retry_eligible(&FaultNotice::MmuFaultQueued, slot1, true));
-    }
-
-    #[test]
-    fn quarantine_only_clears_after_an_explicit_rebuild() {
-        let mut quarantine = LaneQuarantine::new();
-        let slot = ProgramSlot::new(1).unwrap();
-        assert_eq!(quarantine.note(&OBSERVED_XID13), Some(slot));
-        quarantine.clear_after_rebuild(slot);
-        assert!(!quarantine.is_quarantined(slot));
-        assert_eq!(quarantine.live_mask(), 0xff);
-    }
-
-    #[test]
     fn control_numbers_and_parameter_wire_order_match_535() {
         assert_eq!(CTRL_CHANNEL_RESET, 0xc36f_0102);
-        assert_eq!(CTRL_FIFO_CHANNEL_PREEMPTIVE_REMOVAL, 0x2080_110a);
         assert_eq!(CTRL_FIFO_CLEAR_FAULTED_BIT, 0x2080_1113);
         assert_eq!(FIFO_FAULT_TYPE_ENGINE, 1);
 
         let reset = channel_reset_params(1, 0, 0);
         assert_eq!(reset, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let removal = channel_preemptive_removal_params(0xf1f0_0030);
-        assert_eq!(removal, 0xf1f0_0030u32.to_le_bytes());
         let clear = clear_faulted_bit_params(1, 48, FIFO_FAULT_TYPE_ENGINE);
         assert_eq!(clear[0..4], 1u32.to_le_bytes());
         assert_eq!(clear[4..8], 48u32.to_le_bytes());

@@ -1470,15 +1470,10 @@ fn serve_until_release(
             if m.type_id == n::v3::OP {
                 if let Some(rt) = nvk_rt.as_deref_mut() {
                     // A wait that must wait is answered below, on a later pass, so
-                    // other programs' calls go on meanwhile. (The fault lab resets
-                    // the lane inside its own held wait.)
-                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
+                    // other programs' calls go on meanwhile.
                     if rt.defer_wait(&m) {
                         continue;
                     }
-                    #[cfg(feature = "lab-nvk-fault-reset")]
-                    let value = rt.handle_with_lab_fault_reset(session, bar0, m);
-                    #[cfg(not(feature = "lab-nvk-fault-reset"))]
                     let value = rt.handle(session, bar0, m);
                     let count = rt.active_client_count().min(31) as u8;
                     if count != last_clients {
