@@ -1285,7 +1285,7 @@ impl LiveNvkV3<'static> {
             washer.service.mark_dead();
             washer.state = LaneState::Stopped;
             session.settle_slot(slot, true);
-            let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0);
+            let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0, Teardown::Faulted);
             log!("{} phase=wash_stopped reason=fault notice={:?} xid={:?} freed={:?}", LABEL, notice, text, freed);
             return;
         }
