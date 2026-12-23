@@ -63,6 +63,12 @@ pub struct Late {
     early: Vec<u64>,
     late: Vec<u64>,
     newer: u32,
+    /// Age of the newest sample the CPU could see when the picture was shown.
+    feed: Vec<u64>,
+    /// Pictures whose sample was taken before we waited for them, and pictures shown
+    /// when the GPU was already through the next frame too.
+    early_taken: u32,
+    next_done: u32,
     since: Instant,
     since_tsc: u64,
 }
@@ -116,6 +122,9 @@ impl Late {
             early: Vec::new(),
             late: Vec::new(),
             newer: 0,
+            feed: Vec::new(),
+            early_taken: 0,
+            next_done: 0,
             since: Instant::now(),
             since_tsc: tsc(),
         }
@@ -149,9 +158,10 @@ impl Late {
         self.began[self.frame as usize % 8] = Began { frame: self.frame, seq: s.seq, tsc: s.tsc };
     }
 
-    /// After a picture went to Display; `taken` is what the GPU put in it. Every 5 s of
+    /// After a picture went to Display; Every 5 s of
     /// moving pictures gives a line. `behind`: how many frames the picture lags the last begun.
-    pub fn shown(&mut self, behind: u32, taken: Option<Taken>) -> Option<String> {
+    pub fn shown(&mut self, session: &HostSession) -> Option<String> {
+        let (behind, taken) = (session.frames_behind(), session.late_taken());
         let now = tsc();
         let shown = self.frame.saturating_sub(behind);
         let b = self.began[shown as usize % 8];
@@ -161,6 +171,9 @@ impl Late {
             let t = taken.filter(|t| t.seq != 0).map_or(b.tsc, |t| t.tsc);
             self.newer += (t > b.tsc) as u32;
             self.late.push(now.saturating_sub(t));
+            self.feed.push(self.newest().map_or(0, |s| now.saturating_sub(s.tsc)));
+            self.early_taken += session.late_early() as u32;
+            self.next_done += (behind > 0 && session.late_record(0).is_some()) as u32;
         }
         if self.since.elapsed() < Duration::from_secs(5) || self.early.len() < 30 {
             return None;
@@ -174,12 +187,12 @@ impl Late {
             line
         };
         let n = self.early.len();
-        let (early, late) = (stat(&mut self.early), stat(&mut self.late));
+        let (early, late, feed) = (stat(&mut self.early), stat(&mut self.late), stat(&mut self.feed));
         let line = format!(
-            "[fpkit.late] source={} pictures={n} newer={} begin_age_ms {early} shown_age_ms {late}",
-            if self.test { "swing" } else { "shell" }, self.newer,
+            "[fpkit.late] source={} pictures={n} newer={} begin_age_ms {early} shown_age_ms {late} feed_age_ms {feed} early={} next_done={}",
+            if self.test { "swing" } else { "shell" }, self.newer, self.early_taken, self.next_done,
         );
-        self.newer = 0;
+        (self.newer, self.early_taken, self.next_done) = (0, 0, 0);
         self.since = Instant::now();
         self.since_tsc = tsc();
         Some(line)

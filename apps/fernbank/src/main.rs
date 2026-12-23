@@ -306,8 +306,6 @@ fn main() {
         let t0 = Instant::now();
         let t_before = session.time();
         session.frame(fixed_dt.unwrap_or(dt));
-        #[cfg(feature = "nvk")]
-        let (late_taken, late_behind) = (session.late_taken(), session.frames_behind());
         let img = session.image();
         let t1 = Instant::now();
         let page = window.frame(fw as usize, fh as usize);
@@ -316,7 +314,7 @@ fn main() {
         window.show_frame(fw as usize, fh as usize);
         let t3 = Instant::now();
         #[cfg(feature = "nvk")]
-        if let Some(line) = late.shown(late_behind, late_taken) {
+        if let Some(line) = late.shown(&session) {
             log(&line);
         }
         n += 1;
