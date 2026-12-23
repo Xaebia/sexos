@@ -832,7 +832,7 @@ impl Service {
         }
     }
     /// Moves encrypted bytes between the flows and their sessions, each turn of the service.
-    pub fn pump(&mut self, engine: &mut Engine<'static>) {
+    pub fn pump(&mut self, engine: &mut Engine<'static>, now: u64) {
         for (i, slot) in self.slots.iter_mut().enumerate() { slot.pump(i, engine); }
         self.pump_secure_resolve(engine);
         self.pump_mdns_resolves(engine);
@@ -1008,7 +1008,7 @@ impl Service {
         sex_pdx::serial_record!("[net.keychain.grant] target={} flow={}", g.owner_pd, g.flow);
         self.grants.push(g);
     }
-    pub fn handle(&mut self, who: Identity, a: u64, value: u64, engine: Option<&mut Engine<'static>>) -> u64 {
+    pub fn handle(&mut self, who: Identity, a: u64, value: u64, engine: Option<&mut Engine<'static>>, now: u64) -> u64 {
         let seq = (a & 0xFF_FFFF) as u32;
         let kind = (a >> 32) as u8;
         let number = w::flow_of(a);
@@ -1021,6 +1021,8 @@ impl Service {
             .or_else(|| sex_pdx::browser_sources::PLANS.iter().position(|p| p.target() == who.pd).map(|i| spindles.len() + i))
             .or_else(|| program.map(|k| w::PROGRAM_INDEX_BASE + k));
         let Some(index) = index else { return w::reply(seq, w::DENIED, 0) };
+        // A fresh view every call: program indexes are reused by the next program, so a
+        // cached address can point at a region that no longer belongs to this caller.
         let Ok(view) = sex_pdx::memory_region_view(w::provider_slot(index), 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(seq, w::FAILED, 0) };
         let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
         if number >= w::CLIENT_FLOWS { return w::reply(seq, w::INVALID, 0); }
@@ -1134,7 +1136,6 @@ impl Service {
             _ => match mine { Some(i) => Some(i), None => return w::reply(seq, w::FAILED, 0) },
         };
         let i = flow.unwrap_or(0);
-        let now = sex_pdx::get_ticks();
         match kind {
             w::UP => {
                 if let Some(l) = engine.open_lease().filter(|_| !self.announced) {
@@ -1547,7 +1548,6 @@ impl Service {
             }
             w::SEND_SECRET => {
                 let len = value as usize;
-                let now = sex_pdx::get_ticks();
                 self.grants.retain(|g| g.until > now);
                 let Some(k) = self.grants.iter().position(|g| g.owner_pd == who.pd && g.owner_task == who.task && g.flow == number) else {
                     // Files' grant may still be on its way.

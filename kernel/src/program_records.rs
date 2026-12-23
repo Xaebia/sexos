@@ -59,25 +59,20 @@ static NEXT_TASK:AtomicU32=AtomicU32::new(0x8000_0000);
 static WHEEL:[[AtomicU64;WHEEL_WORDS];WHEEL_SLOTS]=[const{[const{AtomicU64::new(0)};WHEEL_WORDS]};WHEEL_SLOTS];
 
 static LOCKED:AtomicBool=AtomicBool::new(false);
-struct Held;
+pub struct Held;
 impl Drop for Held{fn drop(&mut self){LOCKED.store(false,Ordering::Release);}}
 /// Interrupts must be off. Shell on core 0 and the guest core meet here. The holder may
 /// be waiting for this core to answer a shootdown (`start` copies the program file).
-fn lock()->Held{while LOCKED.swap(true,Ordering::Acquire){crate::smp::tlb::service();core::hint::spin_loop();}Held}
+pub fn lock()->Held{while LOCKED.swap(true,Ordering::Acquire){crate::smp::tlb::service();core::hint::spin_loop();}Held}
 fn try_lock()->Option<Held>{if LOCKED.swap(true,Ordering::Acquire){None}else{Some(Held)}}
 pub fn count()->u32{COUNT.load(Ordering::Relaxed) as u32}
 pub fn is_record(pd:u64)->bool{pd>=BASE as u64&&pd<BASE as u64+COUNT.load(Ordering::Relaxed) as u64}
-/// The leaf table and virtual base of a live record's 2 MiB window, for the L0
-/// snapshot module. Records own their leaf page table outright; other domains have
-/// no such handle. None for a non-record or a record not currently present.
-pub fn world_tenant(pd:u64)->bool{is_record(pd)&&TENANT.load(Ordering::Relaxed)==(pd-BASE as u64) as usize+1}
+/// The window base and leaf table of `pd`, if it is the record whose pages are present.
 pub fn world_window(pd:u64)->Option<(u64,*mut u64)>{
-    if !is_record(pd){return None}
-    let index=(pd-BASE as u64) as usize;
-    let rec=record(index);
-    if rec.state!=State::Live||TENANT.load(Ordering::Relaxed)!=index+1{return None}
-    Some((virtual_page(index,0),rec.leaves))
+    let index=TENANT.load(Ordering::Relaxed).checked_sub(1)?;
+    (pd==BASE as u64+index as u64&&record(index).state==State::Live).then(||(virtual_page(index,0),record(index).leaves))
 }
+pub fn pool_free()->usize{POOL_FREE.load(Ordering::Relaxed)}
 fn record(index:usize)->&'static mut Record{unsafe{&mut *RECORDS.add(index)}}
 fn leaf(rec:&Record,page:usize)->*mut u64{unsafe{rec.leaves.add(page)}}
 fn virtual_page(index:usize,page:usize)->u64{ARENA+index as u64*SLICE+page as u64*PAGE}
@@ -121,13 +116,13 @@ pub fn init(shell:u32){
     crate::serial_println!("[boot.records] capacity={} pool_bytes={} blocks={} free_bytes={} kstack={} key={}",count,pool_bytes,blocks,free,KSTACK_BYTES,RECORD_KEY);
 }
 
-fn pool_take()->Option<u64>{
+pub fn pool_take()->Option<u64>{
     let free=POOL_FREE.load(Ordering::Relaxed);
     if free==0{return None}
     POOL_FREE.store(free-1,Ordering::Relaxed);
     Some(unsafe{*POOL.add(free-1)} as u64*PAGE)
 }
-fn pool_give(frame:u64){
+pub fn pool_give(frame:u64){
     let free=POOL_FREE.load(Ordering::Relaxed);
     assert!(free<POOL_TOTAL.load(Ordering::Relaxed),"RECORD_POOL_DOUBLE_FREE");
     unsafe{*POOL.add(free)=(frame/PAGE) as u32;}
@@ -168,7 +163,7 @@ fn evict(){
 }
 /// Copy into a record's frames by its page table, as pages need not be contiguous.
 fn free_pages(rec:&mut Record){
-    unsafe { crate::world_snapshot::record_releasing((*rec.pd).id,rec.leaves); }
+    crate::world_snapshot::release(unsafe{(*rec.pd).id},rec.leaves);
     for_each_page(rec,|_,entry|unsafe{
         let value=core::ptr::read_volatile(entry);
         if value!=0{pool_give(value&PTE_FRAME);core::ptr::write_volatile(entry,0);}

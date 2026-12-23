@@ -157,6 +157,7 @@ extern "C" fn limine_ap_entry(info: &MpInfo) -> ! {
             x86_64::instructions::interrupts::disable();
         }
     }
+    tlb::forget_all();
     crate::scheduler::idle_core()
 }
 
@@ -208,8 +209,18 @@ pub mod tlb {
         if count > BATCH { request(EVERYTHING); } else { for va in pages { request(va & !0xFFF); } }
     }
 
+    /// A core that waited through BOOT forgets every translation, global ones included.
+    pub fn forget_all() {
+        use x86_64::registers::control::{Cr4, Cr4Flags};
+        let cr4 = Cr4::read();
+        unsafe { Cr4::write(cr4 - Cr4Flags::PAGE_GLOBAL); Cr4::write(cr4); }
+    }
     fn request(va: u64) {
         invalidate(va);
+        // Until BOOT hands over, the other cores wait in `limine_ap_entry` and have used
+        // no translation BOOT changes; each forgets all it holds when it leaves that wait.
+        let running = crate::ipc::BootPhase::SchedulerRunning as u8;
+        if crate::ipc::BOOT_PHASE.load(Ordering::Acquire) < running { return; }
         let others = COVERED.load(Ordering::Acquire).saturating_sub(1);
         if others == 0 { return; }
         x86_64::instructions::interrupts::without_interrupts(|| {
