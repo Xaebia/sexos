@@ -7,7 +7,7 @@ The host packs each program with scripts/patchwork_pack.py (sex-packages/patchwo
 signed with the gates' test key) and serves the signed catalog over HTTP. Everything else
 is typed into Spindle, as a person would:
 
-* `pkg trust KEY`, `pkg refresh URL` (5 packages), then `pkg get NAME` for each program:
+* `pkg trust KEY`, `pkg refresh URL` (6 packages), then `pkg get NAME` for each program:
   each grafts on its own into /bin;
 * jaq: `--version`; `-c map(.*2)` over a file Spindle wrote; `-nc` object addition;
 * eza: `--version`; a folder of two files and a folder lists one name per line with `-1`; `-1D`
@@ -16,6 +16,9 @@ is typed into Spindle, as a person would:
 * tokei: `--version`; a one-line Rust file counts as 1 line of Rust code;
 * hyperfine: `--version`; `-r 2 -w 0 --style basic "jaq --version"` starts jaq twice
   (std::process::Command, no shell) and prints its benchmark.
+* delta: `--version`; `delta a.txt b.txt` over two files Spindle wrote shows the changed
+  line (no `diff` program on SexOS: delta makes the unified diff itself) and exits 1, as
+  `diff` does for different files.
 
 Output must reach the serial record as `[std.out]` lines; each run must exit with the
 right status and close."""
@@ -28,8 +31,8 @@ from quil_autosave_gate import boot
 from lua_gate import qcodes,SURFACE
 from patchwork_pack import pack,sexpkg
 ROOT=Path(__file__).resolve().parents[1]
-TOOLS=['jaq','eza','dust','tokei','hyperfine']
-VERSIONS={'jaq':'3.2.0','eza':'0.23.5','dust':'1.2.8','tokei':'15.0.0','hyperfine':'2.0.0'}
+TOOLS=['jaq','eza','dust','tokei','hyperfine','delta']
+VERSIONS={'jaq':'3.2.0','eza':'0.23.5','dust':'1.2.8','tokei':'15.0.0','hyperfine':'2.0.0','delta':'0.23.0'}
 
 # fs.rs request kinds, as `[spindle.fs.result]` names them.
 MKDIR,WRITE=3,8
@@ -130,6 +133,12 @@ def main():
   assert any(line.startswith('Benchmark 1: jaq --version') for line in out),f'hyperfine: {out!r}'
   # hyperfine 2 names each metric's row: `Wall Time  145.5 ms ± 94.0 ms` (style basic).
   assert any('Time (mean' in line or 'Time (abs' in line or line.lstrip().startswith('Wall Time') for line in out),f'hyperfine printed no time: {out!r}'
+  # delta: two files Spindle wrote, diffed by delta itself; status 1 = they differ.
+  version('delta')
+  for rest in ['/data/delta/a.txt hello world','/data/delta/b.txt hullo world']:shell('write',rest)
+  out,err=run('delta','--paging never a.txt b.txt',status=1);same(err,[],'delta stderr')
+  plain=[re.sub(r'\x1b\[[0-9;]*[A-Za-z]','',line) for line in out]
+  assert any('hullo world' in line for line in plain) and any('hello world' in line for line in plain),f'delta: {plain!r}'
   text=t();assert 'KERNEL PANIC' not in text and '[std.abort]' not in text and 'KERNEL PAGE FAULT' not in text
   print({'ok':True,'grafted':TOOLS})
  finally:
