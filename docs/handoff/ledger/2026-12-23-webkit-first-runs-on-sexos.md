@@ -65,3 +65,11 @@ of pointers into sealed code, concurrent JIT, Prism inside Kaleidoscope, the x17
 512 KiB pieces at once. For a file shorter than one piece the second ask is answered 416
 with `Content-Range: bytes */N`; that answer now tells the length for any stream, not
 only a live one (it used to end playback with "Media server returned HTTP 416").
+
+## Tabs in Prism
+
+Each tab is an engine view of its own (`apps/prism/src/view.rs`, at most 24); the toolbar
+page grew a tab strip (`bar.html`, `setTabs`, words `new`, `tab N`, `close N`). Keys:
+Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1 to 9. A page asking for a new window gets
+a new tab. The window closes with its last tab. Records: `[prism.tab] opened|closed`.
+Tabs behind the front one keep running; nothing throttles them yet.

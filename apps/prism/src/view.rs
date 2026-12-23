@@ -12,7 +12,9 @@ use std::time::Instant;
 const START_PAGE: &str = include_str!("start.html");
 const BAR_PAGE: &str = include_str!("bar.html");
 /// The toolbar's height, in pixels.
-const BAR: usize = 44;
+const BAR: usize = 78;
+/// More tabs than this and a new one is not opened: every tab is a live page.
+const MOST_TABS: usize = 24;
 /// `run prism about:check`: a page whose script answers a typed key in the title, for the
 /// gate (scripts/prism_gate.py) and for a first look on new hardware.
 const CHECK_PAGE: &str = "<!doctype html><meta charset=utf-8><title>check</title><style>body{font:20px sans-serif;margin:40px}input{font:inherit;padding:8px;width:20em}#sq{width:60px;height:60px;background:#f0f;margin-top:20px}</style><p>Type here: the title follows.</p><input id=i autofocus><div id=sq></div><script>var i=document.getElementById('i');i.focus();i.addEventListener('input',function(){document.title='typed '+i.value});document.addEventListener('keydown',function(e){if(e.key==='F2')document.title='key '+e.code+' '+e.keyCode});document.title='check '+(6*7)+' '+document.querySelectorAll('input').length</script>";
@@ -114,8 +116,17 @@ fn modifiers(shift: bool, control: bool, alt: bool) -> c_int {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part { Bar, Page }
 
-/// One of the window's two views and what it told the loop.
-struct Side { view: *mut e::sexos_web_view, told: Box<Told> }
+/// One of the window's views (the toolbar, or a tab's page) and what it told the loop.
+struct Side {
+    view: *mut e::sexos_web_view,
+    told: Box<Told>,
+    /// A tab's own state: what its strip entry shows, and what the toolbar shows while
+    /// the tab is the one in front.
+    title: String,
+    address: String,
+    loading: (bool, i32),
+    was_loading: bool,
+}
 
 impl Side {
     fn new(width: usize, height: usize, toolbar: bool) -> Side {
@@ -136,7 +147,7 @@ impl Side {
         }
         unsafe { e::sexos_web_view_set_host(view, &host) };
         told.dirty = true;
-        Side { view, told }
+        Side { view, told, title: String::new(), address: String::new(), loading: (false, 0), was_loading: false }
     }
     fn load_html(&self, html: &str, base: &str) { unsafe { e::sexos_web_view_load_html(self.view, html.as_ptr() as *const c_char, html.len(), c(base).as_ptr()) } }
     fn load_url(&self, url: &str) { unsafe { e::sexos_web_view_load_url(self.view, c(url).as_ptr()) } }
@@ -186,10 +197,13 @@ pub fn run(start: Option<String>) {
     let mut cookies_checked = Instant::now();
 
     let mut bar = Side::new(width, BAR, true);
-    let mut page = Side::new(width, height.saturating_sub(BAR), false);
+    // The tabs: each a page of its own. `cur` is the one in front.
+    let mut tabs = vec![Side::new(width, height.saturating_sub(BAR), false)];
+    let mut cur = 0usize;
+    let mut strip_stale = true;
     bar.load_html(BAR_PAGE, "about:prism-bar");
     let mut focus = Part::Page;
-    page.focus(true);
+    tabs[cur].focus(true);
     sex_std::record(&format!("[prism.ready] target={target} task={task} fonts={faces} size={width}x{height}"));
 
     let visit = |page: &Side, typed: &str| match typed.trim() {
@@ -197,18 +211,62 @@ pub fn run(start: Option<String>) {
         "" | "about:start" => page.load_html(START_PAGE, "about:start"),
         other => page.load_url(&address_for(other)),
     };
-    visit(&page, start.as_deref().unwrap_or(""));
+    visit(&tabs[cur], start.as_deref().unwrap_or(""));
 
     let mut frames = 0u64;
     let mut titles = 0u32;
-    let mut was_loading = false;
     let mut bar_ready = false;
     let (mut shown_address, mut shown_loading) = (String::new(), (false, 0));
+    // The tab the toolbar's address and progress were last sent for.
+    let mut shown_for = usize::MAX;
     let (mut last_click, mut clicks, mut click_at) = (Instant::now(), 0, (0i32, 0i32));
     let mut pointer = (0i32, 0i32);
     // The view a held button belongs to: a drag that began in the page stays the page's.
     let mut held: Option<Part> = None;
     let mut net_busy = false;
+    // The last tab was closed: the window goes with it.
+    let mut quit = false;
+    // Bring tab `$to` to the front: the old one loses the keys, the toolbar is told anew.
+    macro_rules! front { ($to:expr) => {{
+        let to: usize = $to;
+        if to < tabs.len() {
+            unsafe { e::sexos_web_view_mouse_move(tabs[cur].view, -1, -1, e::BUTTON_NONE, 0) };
+            tabs[cur].focus(false);
+            cur = to;
+            tabs[cur].focus(focus == Part::Page);
+            tabs[cur].told.dirty = true;
+            held = None;
+            shown_address.clear(); shown_loading = (false, -1); shown_for = usize::MAX;
+            strip_stale = true;
+            let t = &tabs[cur].title;
+            let shown = if t.is_empty() { "Prism".to_string() } else { format!("{t} - Prism") };
+            window!().title(shown.as_bytes());
+        }
+    }} }
+    // A new tab behind the last one, in front at once.
+    macro_rules! new_tab { ($typed:expr) => {{
+        if tabs.len() < MOST_TABS {
+            tabs.push(Side::new(width, height.saturating_sub(BAR), false));
+            let at = tabs.len() - 1;
+            visit(&tabs[at], $typed);
+            sex_std::record(&format!("[prism.tab] opened n={} of={}", at + 1, tabs.len()));
+            front!(at);
+        }
+    }} }
+    // Close tab `$at`; the window goes with its last tab.
+    macro_rules! close_tab { ($at:expr) => {{
+        let at: usize = $at;
+        if at < tabs.len() {
+            if tabs.len() == 1 { quit = true; } else {
+            let gone = tabs.remove(at);
+            unsafe { e::sexos_web_view_destroy(gone.view) };
+            sex_std::record(&format!("[prism.tab] closed n={} left={}", at + 1, tabs.len()));
+            let next = if at < cur { cur - 1 } else { cur.min(tabs.len() - 1) };
+            cur = next.min(tabs.len() - 1);
+            front!(next);
+            }
+        }
+    }} }
     'run: loop {
         // Up to 8 ms for the first event, then whatever else is already waiting: a burst
         // of pointer moves is handled before one paint, not one paint each. While replies
@@ -222,29 +280,37 @@ pub fn run(start: Option<String>) {
                     (width, height) = (w, h);
                     unsafe {
                         e::sexos_web_view_resize(bar.view, w.max(1) as c_int, BAR as c_int);
-                        e::sexos_web_view_resize(page.view, w.max(1) as c_int, h.saturating_sub(BAR).max(1) as c_int);
+                        for tab in &tabs { e::sexos_web_view_resize(tab.view, w.max(1) as c_int, h.saturating_sub(BAR).max(1) as c_int); }
                     }
-                    (bar.told.dirty, page.told.dirty) = (true, true);
+                    (bar.told.dirty, tabs[cur].told.dirty) = (true, true);
                 }
                 Event::Key(k) | Event::KeyUp(k) => {
                     let down = matches!(ev, Event::Key(_));
                     let (vk, code, named) = keys::names(k.code);
                     let m = modifiers(k.shift, k.control, k.alt);
                     // The window's own keys.
-                    let own = down && match (vk, k.control, k.alt) {
-                        (0x25, false, true) => { page.go(-1); true }
-                        (0x27, false, true) => { page.go(1); true }
-                        (0x52, true, false) | (0x74, false, false) => { unsafe { e::sexos_web_view_reload(page.view) }; true }
+                    let tab_key = down && k.control && !k.alt && match vk {
+                        0x54 => { new_tab!(""); focus = Part::Bar; tabs[cur].focus(false); bar.focus(true); bar.run("focusAddress()"); true }
+                        0x57 => { close_tab!(cur); true }
+                        0x09 => { let n = tabs.len(); front!(if k.shift { (cur + n - 1) % n } else { (cur + 1) % n }); true }
+                        0x31..=0x38 => { front!((vk - 0x31) as usize); true }
+                        0x39 => { front!(tabs.len() - 1); true }
+                        _ => false,
+                    };
+                    let own = tab_key || down && match (vk, k.control, k.alt) {
+                        (0x25, false, true) => { tabs[cur].go(-1); true }
+                        (0x27, false, true) => { tabs[cur].go(1); true }
+                        (0x52, true, false) | (0x74, false, false) => { unsafe { e::sexos_web_view_reload(tabs[cur].view) }; true }
                         (0x4c, true, false) | (0x75, false, false) => {
-                            focus = Part::Bar; page.focus(false); bar.focus(true); bar.run("focusAddress()"); true
+                            focus = Part::Bar; tabs[cur].focus(false); bar.focus(true); bar.run("focusAddress()"); true
                         }
-                        (0x1b, false, false) if was_loading && focus == Part::Page => { unsafe { e::sexos_web_view_stop(page.view) }; true }
+                        (0x1b, false, false) if tabs[cur].was_loading && focus == Part::Page => { unsafe { e::sexos_web_view_stop(tabs[cur].view) }; true }
                         _ => false,
                     };
                     if !own {
                         let typed = if down && named.is_empty() { k.char().map(String::from).unwrap_or_default() } else { String::new() };
                         let key = if named.is_empty() { k.char().map(String::from).unwrap_or_else(|| "Unidentified".into()) } else { named.to_string() };
-                        let to = if focus == Part::Bar { bar.view } else { page.view };
+                        let to = if focus == Part::Bar { bar.view } else { tabs[cur].view };
                         unsafe { e::sexos_web_view_key(to, down as c_int, vk, c(&key).as_ptr(), c(code).as_ptr(), c(&typed).as_ptr(), m, 0) };
                     }
                 }
@@ -253,14 +319,14 @@ pub fn run(start: Option<String>) {
                     let m = mods as c_int; // SHIFT 1, CONTROL 2, ALT 4 on both sides
                     let over = if (y as usize) < BAR && y >= 0 { Part::Bar } else { Part::Page };
                     let part = held.unwrap_or(over);
-                    let (to, py) = if part == Part::Bar { (bar.view, y) } else { (page.view, y - BAR as i32) };
+                    let (to, py) = if part == Part::Bar { (bar.view, y) } else { (tabs[cur].view, y - BAR as i32) };
                     match kind {
                         Kind::Move => {
                             pointer = (x, y);
                             let button = if buttons & 1 != 0 { 0 } else if buttons & 4 != 0 { 1 } else if buttons & 2 != 0 { 2 } else { e::BUTTON_NONE };
                             // The view the pointer just left hears that it left.
                             if held.is_none() {
-                                let other = if part == Part::Bar { page.view } else { bar.view };
+                                let other = if part == Part::Bar { tabs[cur].view } else { bar.view };
                                 unsafe { e::sexos_web_view_mouse_move(other, -1, -1, e::BUTTON_NONE, m) };
                             }
                             unsafe { e::sexos_web_view_mouse_move(to, x, py, button, m) };
@@ -270,7 +336,7 @@ pub fn run(start: Option<String>) {
                             if focus != part {
                                 focus = part;
                                 bar.focus(part == Part::Bar);
-                                page.focus(part == Part::Page);
+                                tabs[cur].focus(part == Part::Page);
                                 if part == Part::Page { bar.run("leaveAddress()"); }
                             }
                             // Presses close in time and place count up: double and triple clicks.
@@ -285,19 +351,19 @@ pub fn run(start: Option<String>) {
                         }
                         // One step of the wheel is three lines of text.
                         Kind::Wheel { steps } => {
-                            let (to, py) = if over == Part::Bar { (bar.view, pointer.1) } else { (page.view, pointer.1 - BAR as i32) };
+                            let (to, py) = if over == Part::Bar { (bar.view, pointer.1) } else { (tabs[cur].view, pointer.1 - BAR as i32) };
                             unsafe { e::sexos_web_view_wheel(to, pointer.0, py, 0.0, steps as f32 * 57.0, m) };
                         }
                         Kind::Leave => unsafe {
                             e::sexos_web_view_mouse_move(bar.view, -1, -1, e::BUTTON_NONE, m);
-                            e::sexos_web_view_mouse_move(page.view, -1, -1, e::BUTTON_NONE, m);
+                            e::sexos_web_view_mouse_move(tabs[cur].view, -1, -1, e::BUTTON_NONE, m);
                         },
                     }
                 }
-                Event::Hidden(_) => { bar.focus(false); page.focus(false); }
+                Event::Hidden(_) => { bar.focus(false); tabs[cur].focus(false); }
                 Event::Shown => {
-                    bar.focus(focus == Part::Bar); page.focus(focus == Part::Page);
-                    (bar.told.dirty, page.told.dirty) = (true, true);
+                    bar.focus(focus == Part::Bar); tabs[cur].focus(focus == Part::Page);
+                    (bar.told.dirty, tabs[cur].told.dirty) = (true, true);
                 }
                 _ => {}
             }
@@ -322,64 +388,85 @@ pub fn run(start: Option<String>) {
 
         // What the toolbar asked for.
         for word in core::mem::take(&mut bar.told.said) {
-            let to_page = |focus: &mut Part| { *focus = Part::Page; bar.focus(false); page.focus(true); };
+            macro_rules! to_page { () => {{ focus = Part::Page; bar.focus(false); tabs[cur].focus(true); }} }
             match word.split_once(' ').unwrap_or((&word, "")) {
-                ("ready", _) => { bar_ready = true; shown_address.clear(); shown_loading = (false, -1); }
-                ("go", typed) => { to_page(&mut focus); visit(&page, typed); }
-                ("back", _) => page.go(-1),
-                ("forward", _) => page.go(1),
-                ("reload", _) => unsafe { e::sexos_web_view_reload(page.view) },
-                ("stop", _) => unsafe { e::sexos_web_view_stop(page.view) },
-                ("page", _) => to_page(&mut focus),
+                ("ready", _) => { bar_ready = true; shown_address.clear(); shown_loading = (false, -1); shown_for = usize::MAX; strip_stale = true; }
+                ("go", typed) => { to_page!(); visit(&tabs[cur], typed); }
+                ("new", _) => { new_tab!(""); focus = Part::Bar; tabs[cur].focus(false); bar.focus(true); bar.run("focusAddress()"); }
+                ("tab", n) => { if let Ok(n) = n.parse::<usize>() { front!(n); to_page!(); } }
+                ("close", n) => { if let Ok(n) = n.parse::<usize>() { close_tab!(n); } }
+                ("back", _) => tabs[cur].go(-1),
+                ("forward", _) => tabs[cur].go(1),
+                ("reload", _) => unsafe { e::sexos_web_view_reload(tabs[cur].view) },
+                ("stop", _) => unsafe { e::sexos_web_view_stop(tabs[cur].view) },
+                ("page", _) => to_page!(),
                 _ => {}
             }
         }
 
-        if let Some(t) = page.told.title.take() {
-            titles += 1;
-            if titles <= 50 { sex_std::record(&format!("[prism.title] {t}")); }
-            let shown = if t.is_empty() { "Prism".to_string() } else { format!("{t} - Prism") };
-            window!().title(shown.as_bytes());
-        }
-        if let Some((url, code, message)) = page.told.failed.take() {
-            sex_std::record(&format!("[prism.failed] code={code} url={url} message={message}"));
-            page.load_html(&failure_page(&url, code, &message), &url);
-        }
-        // A page asking for a new window gets its address in this one, for now.
-        if let Some(url) = page.told.open.pop() { page.told.open.clear(); page.load_url(&url); }
-        let mut now_address = page.told.address.take();
-        if let Some((on, percent)) = page.told.loading.take() {
-            let began = core::mem::take(&mut page.told.began);
-            if (was_loading || began) && !on {
-                let mut title = [0u8; 256];
-                let mut url = [0u8; 1024];
-                unsafe {
-                    e::sexos_web_view_title(page.view, title.as_mut_ptr() as *mut c_char, title.len());
-                    e::sexos_web_view_url(page.view, url.as_mut_ptr() as *mut c_char, url.len());
+        if quit { break 'run; }
+        // What each tab's page told the window; only the one in front moves the toolbar.
+        let mut wanted: Vec<String> = Vec::new();
+        for at in 0..tabs.len() {
+            let page = &mut tabs[at];
+            if let Some(t) = page.told.title.take() {
+                titles += 1;
+                if titles <= 50 { sex_std::record(&format!("[prism.title] {t}")); }
+                if at == cur {
+                    let shown = if t.is_empty() { "Prism".to_string() } else { format!("{t} - Prism") };
+                    window!().title(shown.as_bytes());
                 }
-                let (asked, failed) = net.counts();
-                let url = text(url.as_ptr() as *const c_char);
-                sex_std::record(&format!("[prism.loaded] title={:?} url={url} requests={asked} failed={failed}", text(title.as_ptr() as *const c_char)));
-                now_address.get_or_insert(url);
-                page.told.dirty = true;
+                page.title = t;
+                strip_stale = true;
             }
-            was_loading = on;
-            if bar_ready && shown_loading != (on, percent) {
-                shown_loading = (on, percent);
-                bar.run(&format!("setLoading({on},{percent});setNav({},{})", page.can_go(-1), page.can_go(1)));
+            if let Some((url, code, message)) = page.told.failed.take() {
+                sex_std::record(&format!("[prism.failed] code={code} url={url} message={message}"));
+                page.load_html(&failure_page(&url, code, &message), &url);
+            }
+            // A page asking for a new window gets a new tab.
+            wanted.append(&mut page.told.open);
+            if let Some(a) = page.told.address.take() { page.address = a; }
+            if let Some((on, percent)) = page.told.loading.take() {
+                let began = core::mem::take(&mut page.told.began);
+                if (page.was_loading || began) && !on {
+                    let mut title = [0u8; 256];
+                    let mut url = [0u8; 1024];
+                    unsafe {
+                        e::sexos_web_view_title(page.view, title.as_mut_ptr() as *mut c_char, title.len());
+                        e::sexos_web_view_url(page.view, url.as_mut_ptr() as *mut c_char, url.len());
+                    }
+                    let (asked, failed) = net.counts();
+                    let url = text(url.as_ptr() as *const c_char);
+                    sex_std::record(&format!("[prism.loaded] title={:?} url={url} requests={asked} failed={failed}", text(title.as_ptr() as *const c_char)));
+                    page.address = url;
+                    page.told.dirty = true;
+                }
+                page.was_loading = on;
+                page.loading = (on, percent);
+                strip_stale |= at != cur;
             }
         }
-        // The toolbar shows where the page is; Prism's own pages show an empty field.
-        if let Some(a) = now_address {
-            let a = if a.starts_with("about:") { String::new() } else { a };
-            if bar_ready && a != shown_address {
-                bar.run(&format!("setAddress({});setNav({},{})", quoted(&a), page.can_go(-1), page.can_go(1)));
-                shown_address = a;
+        for url in wanted.into_iter().take(4) { new_tab!(&url); }
+        if bar_ready {
+            let page = &tabs[cur];
+            // The toolbar shows where the page is; Prism's own pages show an empty field.
+            let a = if page.address.starts_with("about:") { "" } else { page.address.as_str() };
+            if shown_for != cur || shown_loading != page.loading || a != shown_address {
+                bar.run(&format!("setAddress({});setLoading({},{});setNav({},{})", quoted(a), page.loading.0, page.loading.1, page.can_go(-1), page.can_go(1)));
+                (shown_for, shown_loading, shown_address) = (cur, page.loading, a.to_string());
+            }
+            if strip_stale {
+                strip_stale = false;
+                let list: Vec<String> = tabs.iter().map(|t| {
+                    let name = if !t.title.is_empty() { t.title.as_str() } else if t.address.is_empty() || t.address.starts_with("about:") { "New tab" } else { t.address.as_str() };
+                    format!("[{},{}]", quoted(&name.chars().take(60).collect::<String>()), t.loading.0)
+                }).collect();
+                bar.run(&format!("setTabs([{}],{cur})", list.join(",")));
             }
         }
 
-        if (bar.told.dirty || page.told.dirty) && width > 0 && height > BAR {
-            (bar.told.dirty, page.told.dirty) = (false, false);
+        if (bar.told.dirty || tabs[cur].told.dirty) && width > 0 && height > BAR {
+            (bar.told.dirty, tabs[cur].told.dirty) = (false, false);
             let began = Instant::now();
             let pixels = window!().frame(width, height);
             if pixels.len() >= width * height {
@@ -389,7 +476,7 @@ pub fn run(start: Option<String>) {
                 let stride = (width * 4) as c_int;
                 let painted = unsafe {
                     e::sexos_web_view_paint(bar.view, top.as_mut_ptr() as *mut u8, width as c_int, BAR as c_int, stride)
-                        & e::sexos_web_view_paint(page.view, rest.as_mut_ptr() as *mut u8, width as c_int, (height - BAR) as c_int, stride)
+                        & e::sexos_web_view_paint(tabs[cur].view, rest.as_mut_ptr() as *mut u8, width as c_int, (height - BAR) as c_int, stride)
                 };
                 if painted != 0 {
                     frames += 1;
@@ -399,14 +486,14 @@ pub fn run(start: Option<String>) {
                     }
                     window!().show_pixels(width, height);
                 } else {
-                    (bar.told.dirty, page.told.dirty) = (true, true);
+                    (bar.told.dirty, tabs[cur].told.dirty) = (true, true);
                 }
             }
         }
     }
     if let Some(text) = net.cookies_to_save() { keep.save_cookies(&text); }
     net.close(window!());
-    unsafe { e::sexos_web_view_destroy(page.view); e::sexos_web_view_destroy(bar.view); }
+    unsafe { for tab in &tabs { e::sexos_web_view_destroy(tab.view); } e::sexos_web_view_destroy(bar.view); }
     let (hits, renewed, cached) = net.cache_counts();
     sex_std::record(&format!("[prism.closed] kept={} cache=hits:{hits},renewed:{renewed},kept:{cached}", keep.writes));
 }

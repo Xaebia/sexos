@@ -4,7 +4,15 @@
 <meta charset="utf-8">
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #17121f; color: #efe9f7; font: 14px sans-serif; -webkit-user-select: none; }
-  #bar { display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 8px; box-sizing: border-box; border-bottom: 1px solid #2c2340; }
+  #tabs { display: flex; align-items: flex-end; gap: 2px; height: 34px; padding: 0 8px; box-sizing: border-box; background: #100c17; }
+  .tab { display: flex; align-items: center; gap: 6px; min-width: 60px; max-width: 220px; flex: 1 1 0; height: 28px; padding: 0 6px 0 10px; box-sizing: border-box; border-radius: 8px 8px 0 0; color: #a99bc4; font-size: 13px; }
+  .tab:hover { background: #1c1629; }
+  .tab.on { background: #17121f; color: #efe9f7; box-shadow: inset 0 2px 0 #ff4fa3; }
+  .tab span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tab.busy span { font-style: italic; }
+  .tab button { width: 18px; height: 18px; font-size: 12px; border-radius: 5px; flex: none; }
+  #new { width: 26px; height: 26px; margin-bottom: 1px; flex: none; }
+  #bar { display: flex; align-items: center; gap: 6px; height: 44px; padding: 0 8px; box-sizing: border-box; border-bottom: 1px solid #2c2340; }
   button { width: 30px; height: 28px; border: 0; border-radius: 7px; background: transparent; color: #cfc3e6; font: 18px sans-serif; padding: 0; }
   button:hover { background: #2a2140; }
   button:disabled { color: #564a6e; background: transparent; }
@@ -15,6 +23,7 @@
 </style>
 </head>
 <body>
+<div id="tabs"><button id="new" title="New tab">+</button></div>
 <div id="bar">
   <button id="back" title="Back" disabled>&#x2039;</button>
   <button id="forward" title="Forward" disabled>&#x203a;</button>
@@ -34,6 +43,22 @@
     prog.style.width = on ? 'calc(' + Math.max(8, percent) + '% - 16px)' : '0';
   }
   function setNav(back, forward) { document.getElementById('back').disabled = !back; document.getElementById('forward').disabled = !forward; }
+  // The tab strip is rebuilt from what the window says: [[title, loading], ...] and which is in front.
+  function setTabs(list, current) {
+    var strip = document.getElementById('tabs'), plus = document.getElementById('new');
+    while (strip.firstChild !== plus) strip.removeChild(strip.firstChild);
+    list.forEach(function (t, n) {
+      var tab = document.createElement('div'), name = document.createElement('span'), x = document.createElement('button');
+      tab.className = 'tab' + (n === current ? ' on' : '') + (t[1] ? ' busy' : '');
+      name.textContent = t[0]; tab.title = t[0];
+      x.textContent = '\u2715'; x.title = 'Close tab';
+      x.addEventListener('click', function (e) { e.stopPropagation(); say('close ' + n); });
+      tab.addEventListener('mousedown', function (e) { if (e.button === 1) { e.preventDefault(); say('close ' + n); } else if (e.target !== x && n !== current) say('tab ' + n); });
+      tab.appendChild(name); tab.appendChild(x);
+      strip.insertBefore(tab, plus);
+    });
+  }
+  document.getElementById('new').addEventListener('click', function () { say('new'); });
   function focusAddress() { addr.focus(); addr.select(); }
   function leaveAddress() { addr.value = shown; addr.blur(); }
   document.getElementById('back').addEventListener('click', function () { say('back'); });

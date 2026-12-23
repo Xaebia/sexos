@@ -151,6 +151,13 @@ def main():
    typed(q,'about:start',.08)
    q.key('ret');g['wait'](r'\[prism\.title\] Prism 42\n',k,120)
    time.sleep(1);shot('prism-start')
+   # Tabs: Ctrl+T opens one with the keys in the address field, Ctrl+W closes it again.
+   chord=lambda key:q.cmd('send-key',{'keys':[{'type':'qcode','data':'ctrl'},{'type':'qcode','data':key}],'hold-time':40})
+   k=len(t());chord('t');g['wait'](r'\[prism\.tab\] opened n=2 of=2\n',k,60);time.sleep(.6)
+   typed(q,'about:check',.08)
+   q.key('ret');g['wait'](r'\[prism\.title\] check',k,120)
+   time.sleep(1);shot('prism-tabs')
+   chord('w');g['wait'](r'\[prism\.tab\] closed n=2 left=1\n',k,60)
    # The network.
    n=len(t());g['focus'](153);time.sleep(.5)
    typed(q,f'run +net prism http://10.0.2.2:{PORT}/net/')
