@@ -28,10 +28,12 @@ pub const SWEEP_OP: u64 = 0x4e56_5301;
 /// none; the other arguments are zero. Sent when it changes. There is no reply. That
 /// program's GPU queue gets turns between those of all the others.
 pub const FRONT_OP: u64 = 0x4e56_4601;
+/// The Shell's BOOT domain (`shell_ready::SHELL_PD_ID`), the only sender of [`FRONT_OP`].
+pub const SHELL_PD: u32 = 3;
 /// The domain [`FRONT_OP`] names, or None when the message is not a valid one. Only the
 /// Shell may send it: a program must not be able to put itself in front.
 pub fn front_program(op: u64, args: [u64; 3], caller_pd: u32) -> Option<u32> {
-    (op == FRONT_OP && caller_pd == crate::shell_ready::SHELL_PD_ID && args[1] == 0 && args[2] == 0)
+    (op == FRONT_OP && caller_pd == SHELL_PD && args[1] == 0 && args[2] == 0)
         .then(|| u32::try_from(args[0]).ok()).flatten()
 }
 /// Version-one observed PCI/BOOT0 identity query. Arguments are (1, 0, 0).
