@@ -16,7 +16,8 @@
  *           texture upload and sampling),
  *   cover   some pixels outside the plate show cubes (the grid was drawn).
  *
- * Output: "[nvk.scene] frames= ms= fps= draws= tris= pixel_ok=" then
+ * Output: "[nvk.scene] early_ms .. steady_fps=" (steady: the frames after the first
+ * 200), "[nvk.scene] frames= ms= fps= draws= tris= pixel_ok=" then
  * "[nvk.scene] complete". Exit: 0 pass, 10 no GPU offered, other values name
  * the failing step.
  *
@@ -876,6 +877,8 @@ int main(void)
     /* When each hundredth frame was done: a slow start (clocks, page tables)
      * looks different from slow frames. */
     uint32_t hundreds[SCENE_FRAMES / 100u];
+    uint32_t early[7] = { 0 }; /* after frames 1, 2, 4 .. 64 */
+    uint32_t last_ms = 0, worst_ms = 0, worst_frame = 0;
     const uint64_t t0 = now_ms();
     for (uint32_t f = 0; f < SCENE_FRAMES; f++) {
         r = vkBeginCommandBuffer(cmd, &begin);
@@ -904,8 +907,17 @@ int main(void)
             printf("[nvk.scene] stopped step=frame frame=%u result=%d\n", f, (int)r);
             return 26;
         }
+        const uint32_t done_ms = (uint32_t)(now_ms() - t0);
+        if (done_ms - last_ms > worst_ms) {
+            worst_ms = done_ms - last_ms;
+            worst_frame = f + 1u;
+        }
+        last_ms = done_ms;
+        for (uint32_t e = 0; e < 7u; e++)
+            if (f + 1u == 1u << e)
+                early[e] = done_ms;
         if ((f + 1u) % 100u == 0)
-            hundreds[f / 100u] = (uint32_t)(now_ms() - t0);
+            hundreds[f / 100u] = done_ms;
     }
     const uint64_t ms_total = now_ms() - t0;
 
@@ -957,7 +969,12 @@ int main(void)
     printf("[nvk.scene] done_ms");
     for (uint32_t h = 0; h < SCENE_FRAMES / 100u; h++)
         printf(" %u=%" PRIu32, (h + 1u) * 100u, hundreds[h]);
-    printf("\n");
+    printf("\n[nvk.scene] early_ms");
+    for (uint32_t e = 0; e < 7u; e++)
+        printf(" %u=%" PRIu32, 1u << e, early[e]);
+    const uint32_t steady_ms = hundreds[SCENE_FRAMES / 100u - 1u] - hundreds[1];
+    printf(" worst_frame=%" PRIu32 " worst_ms=%" PRIu32 " steady_fps=%" PRIu32 "\n", worst_frame, worst_ms,
+           steady_ms ? (SCENE_FRAMES - 200u) * 1000u / steady_ms : 0);
 
     /* Where a frame's time goes: the GPU's own time and the whole round trip,
      * for only the clears, one cube, and all of them; then all of them with the

@@ -2875,10 +2875,10 @@ index 00b1f30fc412e5ed8619543349858064aa133754..b8cea52943d3d66cc4ead23ed87edb11
        /* The descriptor is just the handle.  NIR also needs an offset. */
 diff --git a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..47a33c60a1f03d2369a4ef5fe429e7a0b402f716
+index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda705dbdd58
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,671 @@
 +/*
 + * Copyright © 2023 Valve Corporation
 + * SPDX-License-Identifier: MIT
@@ -3539,6 +3539,7 @@ index 0000000000000000000000000000000000000000..47a33c60a1f03d2369a4ef5fe429e7a0
 +   ralloc_free(query_ht);
 +
 +   if (progress) {
++      NIR_PASS(_, shader, nir_lower_continue_constructs);
 +      NIR_PASS(_, shader, nir_lower_global_vars_to_local);
 +      NIR_PASS(_, shader, nir_lower_vars_to_ssa);
 +
@@ -3708,10 +3709,10 @@ index 0000000000000000000000000000000000000000..4f9c7830094e5d589f378be3e90a8d17
 +}
 diff --git a/src/nouveau/vulkan/nvk_nir_ray_tracing.c b/src/nouveau/vulkan/nvk_nir_ray_tracing.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..20ff76a207aebb8cf67ae66cda636e76496f91c2
+index 0000000000000000000000000000000000000000..80b9c2d87523770abfd0c3edb34f0d59676ccd19
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_nir_ray_tracing.c
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,521 @@
 +/*
 + * Copyright © 2021 Google
 + * Copyright © 2023 Valve Corporation
@@ -4120,7 +4121,8 @@ index 0000000000000000000000000000000000000000..20ff76a207aebb8cf67ae66cda636e76
 +      .no_skip_aabbs = nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
 +   };
 +
-+   nir_push_loop(b);
++   nir_loop *loop = nir_push_loop(b);
++   nir_loop_add_continue_construct(loop);
 +   {
 +      nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), NVK_BVH_INVALID_NODE));
 +      {
@@ -4677,10 +4679,10 @@ index 3169dea15f8433543da1219519580db7ef04a816..3c01b7e7ff945c9be8744e276db6d644
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab360ceadba3edba7d1e1aba5bb8d32c3f9eb5e4
+index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e839a5918eb
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.c
-@@ -0,0 +1,1665 @@
+@@ -0,0 +1,1666 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + *
@@ -5966,6 +5968,7 @@ index 0000000000000000000000000000000000000000..ab360ceadba3edba7d1e1aba5bb8d32c
 +      MIN2(2 + recursion + NVK_RT_CALLABLE_LEVELS, NVK_RT_MAX_LEVELS);
 +   nvk_rt_lower_levels(b->shader, &compiler, max_levels);
 +
++   NIR_PASS(_, b->shader, nir_lower_continue_constructs);
 +   NIR_PASS(_, b->shader, nir_lower_returns);
 +   NIR_PASS(_, b->shader, nir_inline_functions);
 +   NIR_PASS(_, b->shader, nir_opt_deref);
