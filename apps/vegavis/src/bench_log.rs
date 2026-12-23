@@ -86,32 +86,38 @@ pub struct InferenceMetrics {
 
 impl InferenceMetrics {
     /// Formats a structured single-line `[vegavis.zebra]` serial/log telemetry record.
+    /// Token fields are sanitized and bounded so the whole line stays well within
+    /// SexOS's 256-byte `serial_record_buffer::CAPACITY`.
     pub fn format_telemetry_line(&self) -> String {
         format!(
             "[vegavis.zebra] backend={} model={} quant={} arch={} prompt_tok={} gen_tok={} cached_tok={} ttft_ms={:.1} prefill_tps={:.1} decode_tps={:.1} total_ms={:.1} hw_verified={}",
             self.backend.as_str(),
-            sanitize_log_token(&self.model_id),
-            sanitize_log_token(&self.quant),
-            sanitize_log_token(&self.architecture),
+            sanitize_log_token_bounded(&self.model_id, 32),
+            sanitize_log_token_bounded(&self.quant, 12),
+            sanitize_log_token_bounded(&self.architecture, 16),
             self.prompt_tokens,
             self.completion_tokens,
             self.cached_tokens,
-            self.ttft_ms,
-            self.prefill_tok_s,
-            self.decode_tok_s,
-            self.total_ms,
+            clamp_nonneg_finite(self.ttft_ms),
+            clamp_nonneg_finite(self.prefill_tok_s),
+            clamp_nonneg_finite(self.decode_tok_s),
+            clamp_nonneg_finite(self.total_ms),
             self.hardware_verified,
         )
     }
 
     /// Formats a concise one-line status string for the Vegavis footer bar.
     pub fn format_footer_line(&self) -> String {
-        let q = if self.quant.is_empty() { "GGUF" } else { self.quant.as_str() };
+        let q = if self.quant.is_empty() {
+            "GGUF".to_string()
+        } else {
+            sanitize_log_token_bounded(&self.quant, 16)
+        };
         format!(
             "prefill {:.1} tok/s · decode {:.1} tok/s · TTFT {:.0} ms · {} tok · {} · {}",
-            self.prefill_tok_s,
-            self.decode_tok_s,
-            self.ttft_ms,
+            clamp_nonneg_finite(self.prefill_tok_s),
+            clamp_nonneg_finite(self.decode_tok_s),
+            clamp_nonneg_finite(self.ttft_ms),
             self.completion_tokens,
             q,
             self.backend.as_str()
@@ -133,12 +139,12 @@ impl InferenceMetrics {
             ("prompt_tokens", self.prompt_tokens.into()),
             ("completion_tokens", self.completion_tokens.into()),
             ("cached_tokens", self.cached_tokens.into()),
-            ("ttft_ms", self.ttft_ms.into()),
-            ("prefill_ms", self.prefill_ms.into()),
-            ("decode_ms", self.decode_ms.into()),
-            ("total_ms", self.total_ms.into()),
-            ("prefill_tok_s", self.prefill_tok_s.into()),
-            ("decode_tok_s", self.decode_tok_s.into()),
+            ("ttft_ms", clamp_nonneg_finite(self.ttft_ms).into()),
+            ("prefill_ms", clamp_nonneg_finite(self.prefill_ms).into()),
+            ("decode_ms", clamp_nonneg_finite(self.decode_ms).into()),
+            ("total_ms", clamp_nonneg_finite(self.total_ms).into()),
+            ("prefill_tok_s", clamp_nonneg_finite(self.prefill_tok_s).into()),
+            ("decode_tok_s", clamp_nonneg_finite(self.decode_tok_s).into()),
             ("vram_est_bytes", self.vram_est_bytes.into()),
         ])
     }
@@ -150,23 +156,26 @@ impl InferenceMetrics {
         }
         let backend = BackendTag::from_str(v.str_of("backend"));
         let raw_hw = v.get("hardware_verified").and_then(Value::as_bool).unwrap_or(false);
+        let finite = |k: &str| {
+            clamp_nonneg_finite(v.get(k).and_then(Value::as_f64).unwrap_or(0.0))
+        };
         Some(Self {
             timestamp_unix_s: v.get("ts").and_then(Value::as_u64).unwrap_or(0),
             model_id,
             quant: v.str_of("quant").to_string(),
             architecture: v.str_of("architecture").to_string(),
             backend,
-            // Never allow deserialized mock runs to claim hardware verification.
+            // Never allow deserialized non-RTX runs to claim hardware verification.
             hardware_verified: raw_hw && backend.is_hardware_rtx(),
             prompt_tokens: v.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
             completion_tokens: v.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
             cached_tokens: v.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0),
-            ttft_ms: v.get("ttft_ms").and_then(Value::as_f64).unwrap_or(0.0),
-            prefill_ms: v.get("prefill_ms").and_then(Value::as_f64).unwrap_or(0.0),
-            decode_ms: v.get("decode_ms").and_then(Value::as_f64).unwrap_or(0.0),
-            total_ms: v.get("total_ms").and_then(Value::as_f64).unwrap_or(0.0),
-            prefill_tok_s: v.get("prefill_tok_s").and_then(Value::as_f64).unwrap_or(0.0),
-            decode_tok_s: v.get("decode_tok_s").and_then(Value::as_f64).unwrap_or(0.0),
+            ttft_ms: finite("ttft_ms"),
+            prefill_ms: finite("prefill_ms"),
+            decode_ms: finite("decode_ms"),
+            total_ms: finite("total_ms"),
+            prefill_tok_s: finite("prefill_tok_s"),
+            decode_tok_s: finite("decode_tok_s"),
             vram_est_bytes: v.get("vram_est_bytes").and_then(Value::as_u64).unwrap_or(0),
         })
     }
@@ -323,13 +332,18 @@ impl BenchLog {
         }
         let n = self.entries.len() as f64;
         let hw_verified_runs = self.entries.iter().filter(|m| m.hardware_verified).count();
-        let avg_ttft_ms = self.entries.iter().map(|m| m.ttft_ms).sum::<f64>() / n;
-        let avg_prefill_tok_s = self.entries.iter().map(|m| m.prefill_tok_s).sum::<f64>() / n;
-        let avg_decode_tok_s = self.entries.iter().map(|m| m.decode_tok_s).sum::<f64>() / n;
-        let best = self
-            .entries
-            .iter()
-            .max_by(|a, b| a.decode_tok_s.total_cmp(&b.decode_tok_s));
+        let avg_ttft_ms = clamp_nonneg_finite(
+            self.entries.iter().map(|m| clamp_nonneg_finite(m.ttft_ms)).sum::<f64>() / n,
+        );
+        let avg_prefill_tok_s = clamp_nonneg_finite(
+            self.entries.iter().map(|m| clamp_nonneg_finite(m.prefill_tok_s)).sum::<f64>() / n,
+        );
+        let avg_decode_tok_s = clamp_nonneg_finite(
+            self.entries.iter().map(|m| clamp_nonneg_finite(m.decode_tok_s)).sum::<f64>() / n,
+        );
+        let best = self.entries.iter().max_by(|a, b| {
+            clamp_nonneg_finite(a.decode_tok_s).total_cmp(&clamp_nonneg_finite(b.decode_tok_s))
+        });
         let last = self.entries.last();
         BenchSummary {
             total_runs: self.entries.len(),
@@ -337,7 +351,7 @@ impl BenchLog {
             avg_ttft_ms,
             avg_prefill_tok_s,
             avg_decode_tok_s,
-            best_decode_tok_s: best.map_or(0.0, |m| m.decode_tok_s),
+            best_decode_tok_s: best.map_or(0.0, |m| clamp_nonneg_finite(m.decode_tok_s)),
             best_decode_model: best.map_or_else(String::new, |m| m.model_id.clone()),
             last_quant: last.map_or_else(String::new, |m| m.quant.clone()),
             last_backend: last.map_or_else(String::new, |m| m.backend.as_str().to_string()),
@@ -362,11 +376,33 @@ impl BenchLog {
     }
 }
 
-fn sanitize_log_token(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| if c.is_ascii_whitespace() { '_' } else { c })
-        .collect();
+fn clamp_nonneg_finite(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Sanitizes an untrusted token for single-line structured `[vegavis.zebra]` logs:
+/// replaces whitespace, control chars, quotes, and backslashes with `_` and caps at 48 bytes.
+pub(crate) fn sanitize_log_token(s: &str) -> String {
+    sanitize_log_token_bounded(s, 48)
+}
+
+fn sanitize_log_token_bounded(s: &str, max_bytes: usize) -> String {
+    let mut cleaned = String::new();
+    for c in s.chars() {
+        let mapped = if c.is_whitespace() || c.is_control() || c == '"' || c == '\\' {
+            '_'
+        } else {
+            c
+        };
+        if cleaned.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(mapped);
+    }
     if cleaned.is_empty() {
         "unknown".into()
     } else {
@@ -494,5 +530,78 @@ mod tests {
         assert!(fs::read_to_string(&summary).unwrap().contains("\"hw_verified_runs\":1"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_sanitizes_control_quotes_bounds_length_and_clamps_nonfinite_floats() {
+        // 0 tokens & immediate finish must yield finite 0.0 rates without NaN/inf.
+        let zero = LatencyTimer::start().finish(
+            "empty-run",
+            "Q4_K",
+            "qwen3",
+            BackendTag::ZebraHttp,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(zero.prefill_tok_s, 0.0);
+        assert_eq!(zero.decode_tok_s, 0.0);
+        assert!(zero.ttft_ms.is_finite() && zero.ttft_ms >= 0.0);
+
+        // Log injection (newline, CR, NUL, quotes, backslash) + adversarial 200-char fields.
+        let evil_model = format!("evil\n[vegavis.zebra]\r\"\\{}\0", "A".repeat(200));
+        let evil_quant = format!("Q4_K\n{}", "Q".repeat(120));
+        let evil_arch = format!("qwen3\t\"\\{}", "X".repeat(120));
+        let bad = InferenceMetrics {
+            timestamp_unix_s: 1,
+            model_id: evil_model,
+            quant: evil_quant,
+            architecture: evil_arch,
+            backend: BackendTag::ZebraRtx,
+            hardware_verified: true,
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            cached_tokens: 0,
+            ttft_ms: f64::NAN,
+            prefill_ms: f64::INFINITY,
+            decode_ms: f64::NEG_INFINITY,
+            total_ms: -42.0,
+            prefill_tok_s: f64::INFINITY,
+            decode_tok_s: f64::NAN,
+            vram_est_bytes: 0,
+        };
+        let line = bad.format_telemetry_line();
+        assert!(line.len() < 256, "telemetry line ({}B) exceeded 256B serial_record_buffer::CAPACITY: {line}", line.len());
+        assert!(!line.contains('\n') && !line.contains('\r') && !line.contains('\0'));
+        assert!(!line.contains('"') && !line.contains('\\'));
+        assert!(!line.contains("NaN") && !line.contains("inf"));
+        assert!(line.ends_with("hw_verified=true"));
+        assert!(sanitize_log_token(&"Z".repeat(120)).len() <= 48);
+
+        let footer = bad.format_footer_line();
+        assert!(!footer.contains("NaN") && !footer.contains("inf") && !footer.contains('\n'));
+
+        // JSON 1e309 (overflows f64 to inf) + negative values clamp cleanly to 0.0.
+        let raw_json = r#"{"model_id":"m","backend":"zebra-http","hardware_verified":true,"ttft_ms":1e309,"prefill_ms":-10.0,"decode_ms":1e309,"total_ms":1e309,"prefill_tok_s":1e309,"decode_tok_s":-5.0}"#;
+        let parsed = InferenceMetrics::from_json_value(&json::parse(raw_json).unwrap()).unwrap();
+        assert!(!parsed.hardware_verified);
+        assert_eq!(parsed.ttft_ms, 0.0);
+        assert_eq!(parsed.prefill_ms, 0.0);
+        assert_eq!(parsed.decode_ms, 0.0);
+        assert_eq!(parsed.total_ms, 0.0);
+        assert_eq!(parsed.prefill_tok_s, 0.0);
+        assert_eq!(parsed.decode_tok_s, 0.0);
+
+        let log = BenchLog {
+            jsonl_path: PathBuf::new(),
+            summary_path: PathBuf::new(),
+            entries: vec![bad, parsed],
+        };
+        let s = log.summary();
+        assert!(s.avg_ttft_ms.is_finite() && s.avg_ttft_ms == 0.0);
+        assert!(s.avg_prefill_tok_s.is_finite() && s.avg_prefill_tok_s == 0.0);
+        assert!(s.avg_decode_tok_s.is_finite() && s.avg_decode_tok_s == 0.0);
+        assert!(s.best_decode_tok_s.is_finite() && s.best_decode_tok_s == 0.0);
     }
 }

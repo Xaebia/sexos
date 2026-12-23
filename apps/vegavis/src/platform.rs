@@ -252,23 +252,61 @@ pub(crate) fn decode_nvk_epoch_live(reply: u64) -> bool {
 }
 
 /// Probes SexOS's `sexgpu-nv` (PD53) service over the existing `NVK_CAPABILITY_OP`
-/// contract to check whether the NVIDIA RTX GPU is live. On non-SexOS hosts, returns
-/// `false` so host runs never falsely claim SexOS RTX hardware verification.
+/// contract using synchronous `pdx_call_recv` + `sex_app::mailbox` (re-queuing any
+/// unrelated inbox messages for their owners). On non-SexOS hosts, returns `false`
+/// so host runs never falsely claim SexOS RTX hardware verification.
 pub fn probe_rtx_ready() -> bool {
     #[cfg(target_os = "hermit")]
     {
+        use sex_std::sex_app::mailbox;
+        use sex_std::sex_pdx::ipc_recv::{is_peer_restarted, pdx_call_recv};
         use sex_std::sex_pdx::nvidia_gpu::{
-            NVK_CAPABILITY_OP, NVK_CAPABILITY_VERSION, NVK_CAP_SERVICE_EPOCH, SWEEP_SLOT,
+            GPU_PD, NVK_CAPABILITY_OP, NVK_CAPABILITY_VERSION, NVK_CAP_SERVICE_EPOCH, SWEEP_SLOT,
         };
-        sex_std::sex_pdx::pdx_call_checked(
-            SWEEP_SLOT,
-            NVK_CAPABILITY_OP,
-            NVK_CAPABILITY_VERSION,
-            NVK_CAP_SERVICE_EPOCH,
-            0,
-        )
-        .ok()
-        .is_some_and(decode_nvk_epoch_live)
+        let mine = |m: &sex_std::sex_pdx::PdxMessage| m.type_id == 1 && m.caller_pd == GPU_PD;
+        let deadline = sex_std::sex_pdx::get_ticks().saturating_add(250);
+        let mut cur = loop {
+            match pdx_call_recv(
+                SWEEP_SLOT,
+                NVK_CAPABILITY_OP,
+                NVK_CAPABILITY_VERSION,
+                NVK_CAP_SERVICE_EPOCH,
+                0,
+            ) {
+                Ok(m) => break m,
+                Err(sex_std::sex_pdx::ERR_SERVICE_NOT_READY)
+                    if sex_std::sex_pdx::get_ticks() <= deadline =>
+                {
+                    sex_std::sex_pdx::sys_yield();
+                }
+                Err(_) => return false,
+            }
+        };
+        loop {
+            if let Some(m) = cur.take() {
+                if mine(&m) {
+                    if is_peer_restarted(&m, GPU_PD) {
+                        return false;
+                    }
+                    return decode_nvk_epoch_live(m.arg0);
+                }
+                // Re-queue unrelated inbox events (Shell input, Files/Net answers) for their owners.
+                mailbox::put(m);
+            }
+            if let Some(m) = mailbox::take(mine) {
+                if is_peer_restarted(&m, GPU_PD) {
+                    return false;
+                }
+                return decode_nvk_epoch_live(m.arg0);
+            }
+            if sex_std::sex_pdx::get_ticks() > deadline {
+                return false;
+            }
+            cur = sex_std::sex_pdx::pdx_try_listen_raw(0);
+            if cur.is_none() {
+                sex_std::sex_pdx::sys_yield();
+            }
+        }
     }
     #[cfg(not(target_os = "hermit"))]
     {
@@ -290,14 +328,19 @@ pub fn zebra_rtx_backend_pref() -> i32 {
     }
 }
 
-/// Whether a model on this computer runs on its processor. On SexOS, this clears once
-/// `sexgpu-nv` reports a live RTX GPU service and `zebra.rtx_backend` is not forced to CPU.
-pub fn models_on_cpu() -> bool {
+/// Whether a model on this computer runs on its processor given the cached RTX probe
+/// state and user's `zebra_rtx` preference.
+pub fn is_local_cpu(rtx_ready: bool, prefer_rtx: bool) -> bool {
+    if !prefer_rtx {
+        return true;
+    }
     #[cfg(target_os = "hermit")]
     {
-        zebra_rtx_backend_pref() == 2 || !probe_rtx_ready()
+        !rtx_ready
     }
-    // A PC test can say otherwise: VEGAVIS_CPU=1.
     #[cfg(not(target_os = "hermit"))]
-    std::env::var_os("VEGAVIS_CPU").is_some()
+    {
+        let _ = rtx_ready;
+        std::env::var_os("VEGAVIS_CPU").is_some()
+    }
 }

@@ -17,12 +17,16 @@ use vegavis_core::json::{self, Value};
 
 /// Maximum GGUF or safetensors header bytes read into memory (16 MiB).
 pub const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum sibling `config.json` size read alongside a safetensors model (1 MiB).
+pub const MAX_CONFIG_JSON_BYTES: u64 = 1024 * 1024;
 /// Maximum metadata KV pairs accepted from an untrusted GGUF file.
 pub const MAX_KV_COUNT: u64 = 8192;
 /// Maximum tensor descriptors accepted from an untrusted GGUF file.
 pub const MAX_TENSOR_COUNT: u64 = 32_768;
 /// Maximum single string length in GGUF metadata.
 pub const MAX_STRING_BYTES: u64 = 65_536;
+/// Maximum cumulative GGUF array elements visited across one header (guards nested-array DoS).
+pub const MAX_ARRAY_ELEMENTS_TOTAL: u64 = 1_000_000;
 /// Maximum directory depth when scanning SOMA model roots.
 const MAX_SCAN_DEPTH: usize = 3;
 /// Maximum files inspected per scan root.
@@ -293,7 +297,11 @@ pub fn discover_soma_models(explicit_roots: &[PathBuf]) -> Vec<SomaModel> {
         if !root.is_dir() {
             continue;
         }
-        scan_dir(&root, &root, 0, &mut 0usize, &mut seen_paths, &mut models);
+        let mut seen_dirs = Vec::new();
+        if let Ok(canon_root) = fs::canonicalize(&root) {
+            seen_dirs.push(canon_root);
+        }
+        scan_dir(&root, &root, 0, &mut 0usize, &mut seen_dirs, &mut seen_paths, &mut models);
     }
     models.sort_by(|a, b| {
         a.display_name
@@ -309,6 +317,7 @@ fn scan_dir(
     dir: &Path,
     depth: usize,
     budget: &mut usize,
+    seen_dirs: &mut Vec<PathBuf>,
     seen: &mut Vec<PathBuf>,
     out: &mut Vec<SomaModel>,
 ) {
@@ -316,6 +325,7 @@ fn scan_dir(
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
+    let canon_root = fs::canonicalize(root).ok();
     for entry in rd.flatten() {
         if *budget >= MAX_SCAN_ENTRIES {
             break;
@@ -325,20 +335,35 @@ fn scan_dir(
         if validate_safe_path(&path).is_err() {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if meta.file_type().is_symlink() {
-            // Fail closed on symlinks escaping the scan root.
-            let Ok(canon_root) = fs::canonicalize(root) else { continue };
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else { continue };
+        let is_symlink = sym_meta.file_type().is_symlink();
+        let target_meta = if is_symlink {
+            // Fail closed on symlinks escaping the scan root or pointing to nonexistent targets.
+            let Some(ref cr) = canon_root else { continue };
             let Ok(canon_path) = fs::canonicalize(&path) else { continue };
-            if !canon_path.starts_with(&canon_root) {
+            if !canon_path.starts_with(cr) {
                 continue;
             }
-        }
-        if meta.is_dir() {
-            scan_dir(root, &path, depth + 1, budget, seen, out);
+            let Ok(m) = fs::metadata(&canon_path) else { continue };
+            // Reject symlinked directories entirely to prevent directory traversal cycles.
+            if m.is_dir() {
+                continue;
+            }
+            m
+        } else {
+            sym_meta
+        };
+        if target_meta.is_dir() {
+            if let Ok(cd) = fs::canonicalize(&path) {
+                if seen_dirs.contains(&cd) {
+                    continue;
+                }
+                seen_dirs.push(cd);
+            }
+            scan_dir(root, &path, depth + 1, budget, seen_dirs, seen, out);
             continue;
         }
-        if !meta.is_file() || meta.len() == 0 {
+        if !target_meta.is_file() || target_meta.len() == 0 {
             continue;
         }
         let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -465,19 +490,22 @@ pub fn parse_gguf_header(path: &Path) -> Result<SomaModel, ModelParseError> {
         return Err(ModelParseError::HeaderTooLarge(tensor_count));
     }
 
+    let header_limit = file_bytes.min(MAX_HEADER_BYTES);
+    let mut array_budget = MAX_ARRAY_ELEMENTS_TOTAL;
     let mut kv = BTreeMap::<String, GgufVal>::new();
     for _ in 0..kv_count {
-        ensure_header_pos(&mut r)?;
-        let key = read_gguf_string(&mut r)?;
+        ensure_header_pos(&mut r, header_limit)?;
+        let key = read_gguf_string(&mut r, header_limit)?;
         let ty = read_u32(&mut r)?;
-        let val = read_gguf_value(&mut r, ty, 0)?;
+        let val = read_gguf_value(&mut r, ty, 0, header_limit, &mut array_budget)?;
         kv.insert(key, val);
     }
+    ensure_header_pos(&mut r, header_limit)?;
 
     let mut type_counts = BTreeMap::<u32, u64>::new();
     for _ in 0..tensor_count {
-        ensure_header_pos(&mut r)?;
-        let _name = read_gguf_string(&mut r)?;
+        ensure_header_pos(&mut r, header_limit)?;
+        let _name = read_gguf_string(&mut r, header_limit)?;
         let n_dims = read_u32(&mut r)?;
         if n_dims == 0 || n_dims > 8 {
             return Err(ModelParseError::MalformedMetadata(format!(
@@ -491,8 +519,10 @@ pub fn parse_gguf_header(path: &Path) -> Result<SomaModel, ModelParseError> {
         }
         let ggml_ty = read_u32(&mut r)?;
         let _offset = read_u64(&mut r)?;
-        *type_counts.entry(ggml_ty).or_default() += elems.max(1);
+        let slot = type_counts.entry(ggml_ty).or_default();
+        *slot = slot.saturating_add(elems.max(1));
     }
+    ensure_header_pos(&mut r, header_limit)?;
 
     let header_end = r.stream_position().map_err(|e| ModelParseError::Io(e.to_string()))?;
     let arch = kv
@@ -543,10 +573,13 @@ pub fn parse_gguf_header(path: &Path) -> Result<SomaModel, ModelParseError> {
     })
 }
 
-fn ensure_header_pos(r: &mut BufReader<File>) -> Result<(), ModelParseError> {
+fn ensure_header_pos(r: &mut BufReader<File>, header_limit: u64) -> Result<(), ModelParseError> {
     let pos = r.stream_position().map_err(|e| ModelParseError::Io(e.to_string()))?;
     if pos > MAX_HEADER_BYTES {
         return Err(ModelParseError::HeaderTooLarge(pos));
+    }
+    if pos > header_limit {
+        return Err(ModelParseError::MalformedMetadata("truncated GGUF metadata".into()));
     }
     Ok(())
 }
@@ -575,18 +608,38 @@ fn read_u64(r: &mut impl Read) -> Result<u64, ModelParseError> {
     Ok(u64::from_le_bytes(b))
 }
 
-fn skip_bytes(r: &mut (impl Read + Seek), n: u64) -> Result<(), ModelParseError> {
-    r.seek(SeekFrom::Current(
-        i64::try_from(n).map_err(|_| ModelParseError::HeaderTooLarge(n))?,
-    ))
-    .map_err(|e| ModelParseError::Io(e.to_string()))?;
+fn skip_bytes(r: &mut (impl Read + Seek), n: u64, limit: u64) -> Result<(), ModelParseError> {
+    let pos = r.stream_position().map_err(|e| ModelParseError::Io(e.to_string()))?;
+    let target = pos
+        .checked_add(n)
+        .ok_or(ModelParseError::HeaderTooLarge(u64::MAX))?;
+    if target > limit {
+        return Err(if target > MAX_HEADER_BYTES {
+            ModelParseError::HeaderTooLarge(target)
+        } else {
+            ModelParseError::MalformedMetadata("truncated GGUF metadata".into())
+        });
+    }
+    r.seek(SeekFrom::Start(target))
+        .map_err(|e| ModelParseError::Io(e.to_string()))?;
     Ok(())
 }
 
-fn read_gguf_string(r: &mut impl Read) -> Result<String, ModelParseError> {
+fn read_gguf_string(r: &mut (impl Read + Seek), limit: u64) -> Result<String, ModelParseError> {
     let len = read_u64(r)?;
     if len > MAX_STRING_BYTES {
         return Err(ModelParseError::HeaderTooLarge(len));
+    }
+    let pos = r.stream_position().map_err(|e| ModelParseError::Io(e.to_string()))?;
+    let end = pos
+        .checked_add(len)
+        .ok_or(ModelParseError::HeaderTooLarge(u64::MAX))?;
+    if end > limit {
+        return Err(if end > MAX_HEADER_BYTES {
+            ModelParseError::HeaderTooLarge(end)
+        } else {
+            ModelParseError::MalformedMetadata("truncated GGUF string".into())
+        });
     }
     let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf).map_err(|e| ModelParseError::Io(e.to_string()))?;
@@ -597,44 +650,65 @@ fn read_gguf_value(
     r: &mut (impl Read + Seek),
     ty: u32,
     depth: usize,
+    limit: u64,
+    budget: &mut u64,
 ) -> Result<GgufVal, ModelParseError> {
     if depth > 8 {
         return Err(ModelParseError::MalformedMetadata("GGUF array nesting > 8".into()));
     }
+    if *budget == 0 {
+        return Err(ModelParseError::HeaderTooLarge(MAX_ARRAY_ELEMENTS_TOTAL));
+    }
+    *budget -= 1;
     match ty {
         0 | 1 | 7 => {
             let _ = read_u8(r)?;
             Ok(GgufVal::Other)
         }
         2 | 3 => {
-            skip_bytes(r, 2)?;
+            skip_bytes(r, 2, limit)?;
             Ok(GgufVal::Other)
         }
         4 => Ok(GgufVal::U32(read_u32(r)?)),
         5 => Ok(GgufVal::I32(read_i32(r)?)),
         6 => {
-            skip_bytes(r, 4)?;
+            skip_bytes(r, 4, limit)?;
             Ok(GgufVal::Other)
         }
-        8 => Ok(GgufVal::Str(read_gguf_string(r)?)),
+        8 => Ok(GgufVal::Str(read_gguf_string(r, limit)?)),
         9 => {
             let elem_ty = read_u32(r)?;
             let count = read_u64(r)?;
-            if count > 1_000_000 {
+            if count > *budget {
                 return Err(ModelParseError::HeaderTooLarge(count));
             }
             if let Some(fixed) = fixed_gguf_type_bytes(elem_ty) {
-                skip_bytes(r, count.saturating_mul(fixed))?;
+                *budget -= count;
+                let total = count
+                    .checked_mul(fixed)
+                    .ok_or(ModelParseError::HeaderTooLarge(u64::MAX))?;
+                skip_bytes(r, total, limit)?;
+            } else if elem_ty == 8 {
+                // Skip string elements (e.g. BPE vocab token arrays) without heap allocation
+                // or UTF-8 rejection on raw byte-fallback tokens.
+                *budget -= count;
+                for _ in 0..count {
+                    let len = read_u64(r)?;
+                    if len > MAX_STRING_BYTES {
+                        return Err(ModelParseError::HeaderTooLarge(len));
+                    }
+                    skip_bytes(r, len, limit)?;
+                }
             } else {
                 for _ in 0..count {
-                    let _ = read_gguf_value(r, elem_ty, depth + 1)?;
+                    let _ = read_gguf_value(r, elem_ty, depth + 1, limit, budget)?;
                 }
             }
             Ok(GgufVal::Other)
         }
         10 => Ok(GgufVal::U64(read_u64(r)?)),
         11 | 12 => {
-            skip_bytes(r, 8)?;
+            skip_bytes(r, 8, limit)?;
             Ok(GgufVal::Other)
         }
         other => Err(ModelParseError::MalformedMetadata(format!(
@@ -780,25 +854,23 @@ pub fn parse_safetensors_header(path: &Path) -> Result<SomaModel, ModelParseErro
             *dtype_counts.entry(dtype.to_string()).or_default() += 1;
         }
         if let Some(layer_idx) = extract_layer_index(k) {
-            max_layer = max_layer.max(layer_idx + 1);
+            max_layer = max_layer.max(layer_idx.saturating_add(1));
         }
     }
 
-    // Optional sibling config.json enrichment (never leaving parent directory).
+    // Optional sibling config.json enrichment (bounded <= 1 MiB, confined to parent directory).
     if let Some(parent) = path.parent() {
         let cfg_path = parent.join("config.json");
-        if validate_safe_path(&cfg_path).is_ok() {
-            if let Ok(cfg_text) = fs::read_to_string(&cfg_path) {
-                if let Ok(cfg) = json::parse(&cfg_text) {
-                    if let Some(a) = cfg.get("model_type").and_then(Value::as_str) {
-                        if !a.is_empty() { arch = a.into(); }
-                    }
-                    if let Some(l) = cfg.get("num_hidden_layers").and_then(Value::as_u64) {
-                        max_layer = l.min(u32::MAX as u64) as u32;
-                    }
-                    if let Some(c) = cfg.get("max_position_embeddings").and_then(Value::as_u64) {
-                        context_length = c.min(u32::MAX as u64) as u32;
-                    }
+        if let Some(cfg_text) = read_confined_sibling_text(parent, &cfg_path, MAX_CONFIG_JSON_BYTES) {
+            if let Ok(cfg) = json::parse(&cfg_text) {
+                if let Some(a) = cfg.get("model_type").and_then(Value::as_str) {
+                    if !a.is_empty() { arch = a.into(); }
+                }
+                if let Some(l) = cfg.get("num_hidden_layers").and_then(Value::as_u64) {
+                    max_layer = l.min(u32::MAX as u64) as u32;
+                }
+                if let Some(c) = cfg.get("max_position_embeddings").and_then(Value::as_u64) {
+                    context_length = c.min(u32::MAX as u64) as u32;
                 }
             }
         }
@@ -844,11 +916,8 @@ pub fn parse_safetensors_header(path: &Path) -> Result<SomaModel, ModelParseErro
 /// Parses a Zebra weight manifest (`.zebra.json` / `.zebra.toml` / `zebra-manifest.json`).
 pub fn parse_zebra_manifest(path: &Path) -> Result<SomaModel, ModelParseError> {
     validate_safe_path(path)?;
-    let file_len = fs::metadata(path).map_err(|e| ModelParseError::Io(e.to_string()))?.len();
-    if file_len > MAX_HEADER_BYTES {
-        return Err(ModelParseError::HeaderTooLarge(file_len));
-    }
-    let text = fs::read_to_string(path).map_err(|e| ModelParseError::Io(e.to_string()))?;
+    let text = read_bounded_utf8(path, MAX_HEADER_BYTES)?;
+    let file_len = text.len() as u64;
     let trimmed = text.trim();
     if trimmed.starts_with('{') {
         let v = json::parse(trimmed)
@@ -863,8 +932,16 @@ pub fn parse_zebra_manifest(path: &Path) -> Result<SomaModel, ModelParseError> {
                 .and_then(Value::as_u64)
                 .unwrap_or(file_len),
         );
-        let ctx = v.get("context_length").and_then(Value::as_u64).unwrap_or(DEFAULT_EST_CONTEXT as u64) as u32;
-        let layers = v.get("layers").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let ctx = v
+            .get("context_length")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_EST_CONTEXT as u64)
+            .min(u32::MAX as u64) as u32;
+        let layers = v
+            .get("layers")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
         let kv_cache_est_bytes = estimate_kv_cache_bytes(layers, 8, 128, ctx.min(8192));
         let vram_est_bytes = v
             .get("vram_bytes")
@@ -934,6 +1011,38 @@ pub fn parse_zebra_manifest(path: &Path) -> Result<SomaModel, ModelParseError> {
     })
 }
 
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, ModelParseError> {
+    let file = File::open(path).map_err(|e| ModelParseError::Io(e.to_string()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| ModelParseError::Io(e.to_string()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(ModelParseError::HeaderTooLarge(buf.len() as u64));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| ModelParseError::MalformedMetadata("file is not valid UTF-8".into()))
+}
+
+fn read_confined_sibling_text(parent: &Path, target: &Path, max_bytes: u64) -> Option<String> {
+    validate_safe_path(target).ok()?;
+    let meta = fs::symlink_metadata(target).ok()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    let canon_target = fs::canonicalize(target).ok()?;
+    if !canon_target.starts_with(&canon_parent) {
+        return None;
+    }
+    if meta.file_type().is_symlink() {
+        let target_meta = fs::metadata(&canon_target).ok()?;
+        if !target_meta.is_file() {
+            return None;
+        }
+    } else if !meta.is_file() {
+        return None;
+    }
+    read_bounded_utf8(&canon_target, max_bytes).ok()
+}
+
 fn resolve_manifest_weights(manifest_path: &Path, rel: &str) -> Result<PathBuf, ModelParseError> {
     if rel.trim().is_empty() {
         return Ok(manifest_path.to_path_buf());
@@ -946,7 +1055,21 @@ fn resolve_manifest_weights(manifest_path: &Path, rel: &str) -> Result<PathBuf, 
         )));
     }
     let base = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    Ok(base.join(p))
+    let joined = base.join(p);
+    // Fail closed if the target (or any symlink component) escapes the manifest's directory.
+    if fs::symlink_metadata(&joined).is_ok() {
+        let canon_base = fs::canonicalize(base).map_err(|e| ModelParseError::Io(e.to_string()))?;
+        let canon_target = fs::canonicalize(&joined).map_err(|_| {
+            ModelParseError::InvalidPath(format!("broken or unreadable manifest weight link: {rel}"))
+        })?;
+        if !canon_target.starts_with(&canon_base) {
+            return Err(ModelParseError::InvalidPath(format!(
+                "manifest weights symlink escapes manifest directory: {rel}"
+            )));
+        }
+        return Ok(canon_target);
+    }
+    Ok(joined)
 }
 
 fn extract_layer_index(tensor_name: &str) -> Option<u32> {
@@ -1192,6 +1315,166 @@ mod tests {
         let discovered = discover_soma_models(std::slice::from_ref(&dir));
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].display_name, "Tiny-Q4_0");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gguf_and_safetensors_hardening_overflows_truncation_dos_utf8_and_symlinks() {
+        let dir = make_temp_dir("hardening");
+
+        // 1. Two tensors with u64::MAX elements must saturate without panicking in debug mode.
+        let mut max_elems = Vec::new();
+        max_elems.extend_from_slice(b"GGUF");
+        max_elems.extend_from_slice(&3u32.to_le_bytes());
+        max_elems.extend_from_slice(&2u64.to_le_bytes()); // 2 tensors
+        max_elems.extend_from_slice(&0u64.to_le_bytes()); // 0 kv
+        for i in 0..2 {
+            push_gguf_str(&mut max_elems, &format!("blk.{i}.w"));
+            max_elems.extend_from_slice(&1u32.to_le_bytes());
+            max_elems.extend_from_slice(&u64::MAX.to_le_bytes());
+            max_elems.extend_from_slice(&12u32.to_le_bytes()); // Q4_K
+            max_elems.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let max_path = dir.join("max-elems.gguf");
+        fs::write(&max_path, &max_elems).unwrap();
+        let parsed_max = parse_gguf_header(&max_path).unwrap();
+        assert_eq!(parsed_max.quant, QuantKind::Q4_K);
+
+        // 2. Truncated GGUF where a fixed-size array skips past EOF must fail closed.
+        let mut trunc_arr = Vec::new();
+        trunc_arr.extend_from_slice(b"GGUF");
+        trunc_arr.extend_from_slice(&3u32.to_le_bytes());
+        trunc_arr.extend_from_slice(&0u64.to_le_bytes());
+        trunc_arr.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
+        push_gguf_str(&mut trunc_arr, "tok.scores");
+        trunc_arr.extend_from_slice(&9u32.to_le_bytes()); // array
+        trunc_arr.extend_from_slice(&6u32.to_le_bytes()); // f32 (4 bytes)
+        trunc_arr.extend_from_slice(&10_000u64.to_le_bytes()); // claims 40KB, file has 0B left
+        let trunc_arr_path = dir.join("trunc-arr.gguf");
+        fs::write(&trunc_arr_path, &trunc_arr).unwrap();
+        assert!(matches!(
+            parse_gguf_header(&trunc_arr_path),
+            Err(ModelParseError::MalformedMetadata(_))
+        ));
+
+        // 3. String array with raw non-UTF-8 byte-fallback tokens must skip cleanly without failing.
+        let mut byte_tok = Vec::new();
+        byte_tok.extend_from_slice(b"GGUF");
+        byte_tok.extend_from_slice(&3u32.to_le_bytes());
+        byte_tok.extend_from_slice(&0u64.to_le_bytes());
+        byte_tok.extend_from_slice(&2u64.to_le_bytes()); // 2 kvs
+        push_gguf_str(&mut byte_tok, "tokenizer.ggml.tokens");
+        byte_tok.extend_from_slice(&9u32.to_le_bytes()); // array
+        byte_tok.extend_from_slice(&8u32.to_le_bytes()); // string elements
+        byte_tok.extend_from_slice(&2u64.to_le_bytes()); // 2 tokens
+        byte_tok.extend_from_slice(&2u64.to_le_bytes());
+        byte_tok.extend_from_slice(&[0xFF, 0xFE]); // raw non-UTF-8 byte token
+        push_gguf_str(&mut byte_tok, "hello");
+        push_gguf_str(&mut byte_tok, "general.architecture");
+        byte_tok.extend_from_slice(&8u32.to_le_bytes());
+        push_gguf_str(&mut byte_tok, "qwen3");
+        let byte_tok_path = dir.join("byte-tok-Q4_K.gguf");
+        fs::write(&byte_tok_path, &byte_tok).unwrap();
+        let parsed_bt = parse_gguf_header(&byte_tok_path).unwrap();
+        assert_eq!(parsed_bt.architecture, "qwen3");
+
+        // 4. Malformed non-UTF-8 scalar GGUF string fails closed.
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(b"GGUF");
+        bad_utf8.extend_from_slice(&3u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&0u64.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u64.to_le_bytes());
+        push_gguf_str(&mut bad_utf8, "general.name");
+        bad_utf8.extend_from_slice(&8u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&3u64.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+        let bad_utf8_path = dir.join("bad-utf8.gguf");
+        fs::write(&bad_utf8_path, &bad_utf8).unwrap();
+        assert!(matches!(
+            parse_gguf_header(&bad_utf8_path),
+            Err(ModelParseError::MalformedMetadata(_))
+        ));
+
+        // 5. Nested array DoS (outer array of arrays exceeding MAX_ARRAY_ELEMENTS_TOTAL) fails closed.
+        let mut dos_arr = Vec::new();
+        dos_arr.extend_from_slice(b"GGUF");
+        dos_arr.extend_from_slice(&3u32.to_le_bytes());
+        dos_arr.extend_from_slice(&0u64.to_le_bytes());
+        dos_arr.extend_from_slice(&1u64.to_le_bytes());
+        push_gguf_str(&mut dos_arr, "evil.nested");
+        dos_arr.extend_from_slice(&9u32.to_le_bytes()); // outer array
+        dos_arr.extend_from_slice(&9u32.to_le_bytes()); // elem_ty = array
+        dos_arr.extend_from_slice(&2u64.to_le_bytes()); // 2 sub-arrays
+        // First sub-array claims 600_000 u8s (within budget, but hits file/budget limit on 2nd)
+        dos_arr.extend_from_slice(&0u32.to_le_bytes()); // u8
+        dos_arr.extend_from_slice(&(MAX_ARRAY_ELEMENTS_TOTAL + 5).to_le_bytes());
+        let dos_path = dir.join("dos-arr.gguf");
+        fs::write(&dos_path, &dos_arr).unwrap();
+        assert!(matches!(
+            parse_gguf_header(&dos_path),
+            Err(ModelParseError::HeaderTooLarge(_))
+        ));
+
+        // 6. Safetensors layer index u32::MAX (4294967295) + huge config.json (> 1 MiB) must not panic or OOM.
+        let st_dir = dir.join("st_sub");
+        fs::create_dir_all(&st_dir).unwrap();
+        let st_path = st_dir.join("edge.safetensors");
+        let st_hdr = br#"{"model.layers.4294967295.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}"#;
+        let mut f = File::create(&st_path).unwrap();
+        f.write_all(&(st_hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(st_hdr).unwrap();
+        f.write_all(&[0u8; 8]).unwrap();
+        // Write > 1 MiB config.json; parser must ignore it cleanly instead of reading unbounded bytes.
+        let mut huge_cfg = String::from("{\"model_type\":\"evil_huge\",\"pad\":\"");
+        huge_cfg.push_str(&"x".repeat((MAX_CONFIG_JSON_BYTES as usize) + 64));
+        huge_cfg.push_str("\"}");
+        fs::write(st_dir.join("config.json"), huge_cfg).unwrap();
+        let parsed_st = parse_safetensors_header(&st_path).unwrap();
+        assert_eq!(parsed_st.layer_count, u32::MAX);
+        assert_eq!(parsed_st.architecture, "transformer"); // huge config.json was rejected
+
+        // 7. Symlink escape tests (Unix): escaping symlink in scan_dir, config.json, and manifest weights.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = make_temp_dir("outside-secret");
+            let secret_gguf = outside.join("secret.gguf");
+            fs::write(&secret_gguf, build_gguf_v3("qwen3", "Secret-Outside", 4096, 4, 12, 64)).unwrap();
+            let secret_cfg = outside.join("secret_config.json");
+            fs::write(&secret_cfg, r#"{"model_type":"escaped_secret"}"#).unwrap();
+
+            let scan_root = dir.join("confined_root");
+            fs::create_dir_all(&scan_root).unwrap();
+            symlink(&secret_gguf, scan_root.join("escape.gguf")).unwrap();
+            // Symlink directory cycle back to root must not loop or break scanning.
+            symlink(&scan_root, scan_root.join("loop_dir")).unwrap();
+            let found = discover_soma_models(std::slice::from_ref(&scan_root));
+            assert!(found.is_empty(), "escaping symlink or loop_dir must not yield models");
+
+            // Escaping manifest weights symlink must fail closed.
+            let man_path = scan_root.join("escape.zebra.json");
+            fs::write(&man_path, r#"{"name":"Esc","weights":"escape.gguf","quant":"Q4_K"}"#).unwrap();
+            assert!(matches!(
+                parse_zebra_manifest(&man_path),
+                Err(ModelParseError::InvalidPath(_))
+            ));
+
+            // Escaping config.json symlink must be ignored cleanly.
+            let st_sym_dir = dir.join("st_sym");
+            fs::create_dir_all(&st_sym_dir).unwrap();
+            let st_sym = st_sym_dir.join("m.safetensors");
+            let mut sf = File::create(&st_sym).unwrap();
+            let hdr = br#"{"model.layers.0.weight":{"dtype":"F16","shape":[2,2],"data_offsets":[0,8]}}"#;
+            sf.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            sf.write_all(hdr).unwrap();
+            sf.write_all(&[0u8; 8]).unwrap();
+            symlink(&secret_cfg, st_sym_dir.join("config.json")).unwrap();
+            let st_res = parse_safetensors_header(&st_sym).unwrap();
+            assert_eq!(st_res.architecture, "transformer");
+
+            let _ = fs::remove_dir_all(&outside);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

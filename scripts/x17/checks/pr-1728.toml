@@ -1,7 +1,7 @@
 # PR 1728: Vegavis SOMA model discovery, VRAM fit, and Zebra RTX telemetry on #1601 (MW6 P11).
 # Reuses #1601's `zebra serve` RTX flow on 127.0.0.1:8080/v1 (zero llama.cpp, zero duplicate IPC),
 # grants `@/models` to Vegavis via `--soma-dir @/models`, and checks both #1601's `[vegavis.answer]`
-# line and the additive `[vegavis.zebra]` discovery + prefill/decode/TTFT telemetry lines.
+# line and the additive `[vegavis.zebra]` discovery + RTX prefill/decode/TTFT telemetry lines.
 # Needs the NVIDIA entry (`boot once nvidia`) and /models/qwen3-1.7b-fnords.gguf.
 name = "pr-1728"
 about = "Vegavis discovers SOMA GGUF models and logs Zebra RTX prefill/decode/TTFT telemetry on #1601"
@@ -15,6 +15,8 @@ expect = ['driver_held|rm\.ready']
 [[step]]
 send = "run +net zebra serve @/models/qwen3-1.7b-fnords.gguf"
 wait = 6
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic']
 
 [[step]]
 sleep = 90
@@ -28,6 +30,8 @@ forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
 [[step]]
 send = "run +net vegavis --server=http://127.0.0.1:8080/v1 --soma-dir @/models --rtx \"--ask=In one sentence: what is the capital of France?\""
 wait = 6
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic']
 
 [[step]]
 sleep = 240
@@ -35,12 +39,23 @@ sleep = 240
 [[step]]
 send = "hw vegavis"
 wait = 6
-expect = ['\[vegavis\.ask\] server=http://127\.0\.0\.1:8080', '\[vegavis\.answer\] .*tokens=[1-9][0-9]* .*tok_s=[0-9.]+ ok=1']
+expect = [
+    '\[vegavis\.ask\] server=http://127\.0\.0\.1:8080',
+    '(?s)\[vegavis\.answer\] server=http://127\.0\.0\.1:8080[^\[]*tokens=[1-9][0-9]*[^\[]*tok_s=[0-9.]+[^\[]*ok=1',
+]
+forbid = ['(?i)panic']
 
 [[step]]
 send = "hw vegavis.zebra"
 wait = 6
-expect = ['\[vegavis\.zebra\] soma_discovered count=[1-9]', '\[vegavis\.zebra\] backend=', 'prefill_tps=[0-9.]+', 'decode_tps=[0-9.]+', 'ttft_ms=[0-9.]+']
+expect = [
+    '\[vegavis\.zebra\] soma_discovered count=[1-9]',
+    '\[vegavis\.zebra\] backend=zebra-rtx',
+    'prefill_tps=[0-9.]+',
+    'decode_tps=[0-9.]+',
+    'ttft_ms=[0-9.]+',
+    'hw_verified=true',
+]
 forbid = ['(?i)panic']
 
 [[step]]
@@ -52,4 +67,5 @@ forbid = ['\[zebra\.gpu\] fail', '(?i)panic']
 [[step]]
 send = "crashes"
 wait = 6
+expect = ['Nothing has crashed\.|earlier start']
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

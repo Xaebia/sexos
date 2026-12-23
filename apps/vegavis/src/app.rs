@@ -46,6 +46,8 @@ struct Live {
     first_token: Option<f64>,
     /// When the question went out (`time`), for the wait counter; 0 until the next frame.
     sent: f64,
+    /// True when the request targets a server running on this computer (`127.0.0.1` / `localhost`).
+    local_host: bool,
     /// The model runs on this computer's processor: answers start slowly.
     local_cpu: bool,
     /// Wall-clock timer for `[vegavis.zebra]` TTFT, prefill tok/s & decode tok/s measurement.
@@ -201,7 +203,7 @@ impl App {
             vector_arena, vector_journal,
             soma_models: Vec::new(),
             selected_soma_model: None,
-            rtx_ready: platform::probe_rtx_ready(),
+            rtx_ready: false,
             last_zebra_metrics: None,
             bench_log: crate::bench_log::BenchLog::default(),
         };
@@ -237,8 +239,8 @@ impl App {
             platform::log(&format!(
                 "[vegavis.zebra] soma_discovered count={} selected={} quant={} vram_mib={}",
                 self.soma_models.len(),
-                m.display_name,
-                m.quant.as_str(),
+                crate::bench_log::sanitize_log_token(&m.display_name),
+                crate::bench_log::sanitize_log_token(m.quant.as_str()),
                 m.vram_est_bytes >> 20
             ));
         }
@@ -291,9 +293,9 @@ impl App {
         let _ = self.settings.save();
         platform::log(&format!(
             "[vegavis.zebra] select_model name={} quant={} arch={} rtx={}",
-            model.display_name,
-            model.quant.as_str(),
-            model.architecture,
+            crate::bench_log::sanitize_log_token(&model.display_name),
+            crate::bench_log::sanitize_log_token(model.quant.as_str()),
+            crate::bench_log::sanitize_log_token(&model.architecture),
             self.settings.zebra_rtx
         ));
         if self.models.is_empty() {
@@ -309,10 +311,13 @@ impl App {
     }
 
     /// Records wall-clock `[vegavis.zebra]` telemetry and updates `last_zebra_metrics` + `bench_log`
-    /// for a completed local Zebra turn.
+    /// for a completed Zebra turn. Only local-host endpoints with live `sexgpu-nv` RTX and
+    /// `zebra_rtx` enabled are tagged `ZebraRtx` (`hardware_verified = true`); remote hosts
+    /// always record `ZebraHttp` (`hardware_verified = false`).
     fn record_zebra_metrics(
         &mut self,
         chat_id: u64,
+        local_host: bool,
         local_cpu: bool,
         prompt_tokens: u64,
         completion_tokens: u64,
@@ -341,9 +346,9 @@ impl App {
             .unwrap_or_else(|| crate::soma_models::QuantKind::from_tag(&served).as_str().to_string());
         let arch = soma_meta.map_or_else(|| "llama".into(), |m| m.architecture.clone());
         let vram_est = soma_meta.map_or(0, |m| m.vram_est_bytes);
-        let backend = if self.rtx_ready && self.settings.zebra_rtx {
+        let backend = if local_host && self.rtx_ready && self.settings.zebra_rtx {
             crate::bench_log::BackendTag::ZebraRtx
-        } else if local_cpu {
+        } else if local_host && local_cpu {
             crate::bench_log::BackendTag::ZebraCpu
         } else {
             crate::bench_log::BackendTag::ZebraHttp
@@ -553,6 +558,7 @@ impl App {
     /// computers Vegavis knows nearby (the Tether's Mac), so Zebra on the Mac answers
     /// without any setup. The first that answers is used; the settings stay as they are.
     pub fn refresh_models(&mut self) {
+        self.rtx_ready = platform::probe_rtx_ready();
         let mut order = vec![store::DEFAULT_ENDPOINT.to_string(), self.settings.endpoint.clone()];
         order.extend(platform::nearby_servers());
         let mut seen = Vec::new();
@@ -900,7 +906,7 @@ impl App {
     /// so the first question's answer starts as quickly as the later ones. Once per server.
     fn warm_up(&mut self) {
         let Some(endpoint) = self.endpoint() else { return };
-        if !platform::models_on_cpu() || !is_this_computer(&endpoint.host) || self.live.is_some() || self.warmed == self.server { return; }
+        if !platform::is_local_cpu(self.rtx_ready, self.settings.zebra_rtx) || !is_this_computer(&endpoint.host) || self.live.is_some() || self.warmed == self.server { return; }
         let mut chat = Chat::new();
         chat.model = if self.settings.model.is_empty() { self.models.first().map(|m| m.id.clone()).unwrap_or_default() } else { self.settings.model.clone() };
         chat.system = self.settings.system.clone();
@@ -922,7 +928,8 @@ impl App {
         let Some(e) = self.entries.iter().find(|e| e.id == id) else { return };
         let (endpoint, key, kind) = match self.target(&e.chat) { Ok(t) => t, Err(err) => { self.status = err; return } };
         let local_zebra = e.chat.provider.is_empty();
-        let local_cpu = (!self.settings.zebra_rtx || platform::models_on_cpu()) && local_zebra && is_this_computer(&endpoint.host);
+        let local_host = is_this_computer(&endpoint.host);
+        let local_cpu = local_zebra && local_host && platform::is_local_cpu(self.rtx_ready, self.settings.zebra_rtx);
         let body = match self.request_body(&e.chat, kind) { Ok(b) => b, Err(err) => { self.status = err; return } };
         platform::log(&format!("[vegavis.ask] provider={} kind={} model={} bytes={} local_cpu={local_cpu}", if e.chat.provider.is_empty() { "found" } else { &e.chat.provider }, kind.name(), e.chat.model, body.len()));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -934,7 +941,7 @@ impl App {
             None => { self.status = "This window has no network.".into(); return; }
         }
         let wall_timer = local_zebra.then(crate::bench_log::LatencyTimer::start);
-        self.live = Some(Live { id: job, chat: id, asm: Assembler::new(), cancel, started: 0.0, first_token: None, sent: 0.0, local_cpu, wall_timer, cached_tokens: 0 });
+        self.live = Some(Live { id: job, chat: id, asm: Assembler::new(), cancel, started: 0.0, first_token: None, sent: 0.0, local_host, local_cpu, wall_timer, cached_tokens: 0 });
     }
 
     /// Esc or Stop: the answer ends now with what has arrived, even if the server is
@@ -1117,6 +1124,7 @@ impl App {
         if let Err(e) = result { if l.asm.error.is_none() { l.asm.error = Some(e); } }
         let usage = l.asm.usage;
         let cached_tokens = l.cached_tokens;
+        let local_host = l.local_host;
         let local_cpu = l.local_cpu;
         let wall_timer = l.wall_timer.take();
         let now = platform::now();
@@ -1142,7 +1150,7 @@ impl App {
         platform::log(&format!("[vegavis.answer] server={} prompt_tokens={p} tokens={c} ttft_ms={ttft_ms} decode_ms={} tok_s={per_s:.1} ok={}",
             self.server, (decode_s * 1000.0) as u64, u8::from(next_ok(&next))));
         if let Some(timer) = wall_timer.filter(|_| next_ok(&next)) {
-            self.record_zebra_metrics(chat_id, local_cpu, p, c, cached_tokens, timer);
+            self.record_zebra_metrics(chat_id, local_host, local_cpu, p, c, cached_tokens, timer);
         }
         match next {
             Next::Done => if self.spoken == Some(chat_id) {
@@ -3015,7 +3023,7 @@ mod tests {
         let cached = crate::bench_log::extract_cached_tokens(sse2).unwrap_or(0);
         assert_eq!(cached, 12);
 
-        app.record_zebra_metrics(chat_id, false, usage.prompt, usage.completion, cached, timer);
+        app.record_zebra_metrics(chat_id, true, false, usage.prompt, usage.completion, cached, timer);
 
         let m = app.last_zebra_metrics.as_ref().expect("recorded Zebra telemetry");
         assert_eq!(m.model_id, "Qwen3-1.7B");
@@ -3027,12 +3035,33 @@ mod tests {
         assert!(m.prefill_tok_s > 0.0);
         assert!(m.decode_tok_s > 0.0);
         assert!(m.ttft_ms > 0.0);
-        assert!(!m.hardware_verified); // host test is never allowed to claim RTX HW verified
+        assert!(!m.hardware_verified); // host test (rtx_ready=false) never claims RTX HW verified
         assert_eq!(app.bench_log.entries.len(), 1);
         let (line, tip, frac) = app.usage_line().expect("footer usage line");
         assert!(line.contains("prefill ") && line.contains("decode ") && line.contains("TTFT ") && line.contains("Q4_K"));
         assert!(tip.contains("[vegavis.zebra]") && tip.contains("cached_tok=12"));
         assert!(frac >= 0.0);
+
+        // Regression test: remote endpoint (local_host=false) MUST NOT claim ZebraRtx / hw_verified=true
+        // even when local SexOS `rtx_ready == true` and `settings.zebra_rtx == true`.
+        app.rtx_ready = true;
+        app.settings.zebra_rtx = true;
+        let mut remote_timer = crate::bench_log::LatencyTimer::start();
+        remote_timer.mark_first_token();
+        app.record_zebra_metrics(chat_id, false, false, 16, 4, 0, remote_timer);
+        let remote_m = app.last_zebra_metrics.as_ref().expect("remote metrics");
+        assert_eq!(remote_m.backend, crate::bench_log::BackendTag::ZebraHttp);
+        assert!(!remote_m.hardware_verified);
+        assert!(remote_m.format_telemetry_line().contains("backend=zebra-http"));
+        assert!(remote_m.format_telemetry_line().contains("hw_verified=false"));
+
+        // Local host with rtx_ready=true and zebra_rtx=true -> ZebraRtx + hardware_verified=true.
+        let mut local_rtx_timer = crate::bench_log::LatencyTimer::start();
+        local_rtx_timer.mark_first_token();
+        app.record_zebra_metrics(chat_id, true, false, 16, 4, 0, local_rtx_timer);
+        let rtx_m = app.last_zebra_metrics.as_ref().expect("local rtx metrics");
+        assert_eq!(rtx_m.backend, crate::bench_log::BackendTag::ZebraRtx);
+        assert!(rtx_m.hardware_verified);
 
         let _ = fs::remove_dir_all(&dir);
     }

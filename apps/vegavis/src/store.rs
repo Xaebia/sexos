@@ -113,12 +113,12 @@ impl Settings {
         }).collect()).unwrap_or_default();
         Settings {
             providers, mcp, endpoint: s("endpoint", &d.endpoint), key: s("key", ""), model: s("model", ""), system: s("system", &d.system),
-            temperature: v.get("temperature").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(d.temperature),
+            temperature: v.get("temperature").and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| (x as f32).clamp(0.0, 2.0)).unwrap_or(d.temperature),
             max_tokens: v.get("max_tokens").and_then(Value::as_u64).map(|x| x as u32).unwrap_or(d.max_tokens),
-            text_size: v.get("text_size").and_then(Value::as_f64).map(|x| (x as f32).clamp(10.0, 24.0)).unwrap_or(d.text_size),
-            utc_offset: v.get("utc_offset").and_then(Value::as_f64).map(|x| (x as i32).clamp(-14 * 60, 14 * 60)),
-            vram_gb: v.get("vram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| *x > 0.0),
-            ram_gb: v.get("ram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| *x > 0.0),
+            text_size: v.get("text_size").and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| (x as f32).clamp(10.0, 24.0)).unwrap_or(d.text_size),
+            utc_offset: v.get("utc_offset").and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| (x as i32).clamp(-14 * 60, 14 * 60)),
+            vram_gb: v.get("vram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0),
+            ram_gb: v.get("ram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0),
             context: v.get("context").and_then(Value::as_u64).map(|x| (x as u32).clamp(2048, 262_144)).unwrap_or(d.context),
             voice_provider: s("voice_provider", ""), stt_model: s("stt_model", ""), tts_model: s("tts_model", ""), voice: s("voice", ""), voice_language: s("voice_language", ""),
             voice_send: v.get("voice_send").and_then(Value::as_bool).unwrap_or(d.voice_send),
