@@ -255,10 +255,9 @@ pub struct Queue(pub Gpu);
 impl sex_satin::device::Queue for Queue {
     fn write(&mut self, va: u64, words: &[u32]) {
         let at = self.0.cpu(va, words.len() as u64 * 4).expect("write outside sysmem");
-        // SAFETY: inside one of this session's zeroed, pinned host regions.
-        for (i, w) in words.iter().enumerate() {
-            unsafe { at.add(i).write_volatile(*w) };
-        }
+        // SAFETY: inside one of this session's zeroed, pinned host regions, which `words`
+        // is no part of. `exec` and `start` fence before the GPU is told to look.
+        unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), at, words.len()) };
     }
     fn read(&mut self, va: u64, out: &mut [u32]) {
         let at = self.0.cpu(va, out.len() as u64 * 4).expect("read outside sysmem");
