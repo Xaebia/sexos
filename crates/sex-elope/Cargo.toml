@@ -1,0 +1,22 @@
+[package]
+name = "sex-elope"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Files that run off to the GPU without the CPU: the drive writes into memory the GPU can reach, and the GPU copies the bytes into video memory and checks their checksums itself"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# The two real ends: files through sex-app, the RTX through sex-satin-v3.
+sexos = ["dep:sex-app", "dep:sex-satin-v3"]
+
+[dependencies]
+sex-satin = { path = "../sex-satin" }
+sex-app = { path = "../sex-app", optional = true }
+sex-satin-v3 = { path = "../sex-satin-v3", optional = true }
+
+[dev-dependencies]
+sex-pdx = { path = "../sex-pdx" }
+sex-bobbin = { path = "../sex-bobbin" }

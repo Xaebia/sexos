@@ -1,0 +1,13 @@
+[package]
+name = "organza-check"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "organza_check"
+path = "src/main.rs"
+
+[dependencies]
+sex-pdx = { path = "../../crates/sex-pdx" }
+organza = { path = "../../crates/organza" }

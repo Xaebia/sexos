@@ -121,9 +121,16 @@ ARCHITECTURE.md  canonical system invariants
 
 ## Docs and media
 
+- [User Guide](docs/USER.md) — quick start, USB writing, desktop controls, and privacy defaults
+- [Using SexOS](docs/USING_SEXOS.md) — command and keyboard reference
+- [Hardware Compatibility List](docs/HARDWARE.md) — generated from `crates/sex-hwdb` and `hw-reports/`
+- [Build from Source](docs/BUILD_FROM_SOURCE.md) — sealed `make full` build, QEMU flags, and host gates
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — recovery, Tether, dual-boot, Wi-Fi, and GPU switching
+- [1.0 Beta Release Checklist](docs/RELEASE_CHECKLIST_1_0_BETA.md)
 - [Architecture](ARCHITECTURE.md)
 - [Manual](docs/handoff_html/index.html)
-- [Website source](website/index.html) — live at https://sexos.dev
+- [Website source](website/index.html) — GitHub Pages: https://xaebia.github.io/sexos/
+- [Releases & downloads](https://github.com/Xaebia/sexos/releases) — latest: `v1.0.0-bedrock`
 - [YouTube playlist](https://youtube.com/playlist?list=PLtv6PF9o7eC59PC5cn49Wia-8ogZ6AxUn)
 - [Handoff notes](docs/handoff/) — implementation history and open lanes
 - [Reliability roadmap and execution report](docs/handoff/SEXOS_RELIABILITY_ROADMAP_2026_10_28.md) — current evidence, fixes, and next steps

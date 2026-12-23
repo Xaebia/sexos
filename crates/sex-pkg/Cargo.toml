@@ -5,6 +5,12 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "SexOS packages: signed archives of a program, its data and the grants it asks for"
 
+[features]
+default = []
+# Enables dual-mandatory Ed25519 + ML-DSA-87 (FIPS 204) PQ hybrid catalogue signatures.
+pq = ["dep:sex-crypt"]
+
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
 ed25519-compact = { version = "2.6", default-features = false }
+sex-crypt = { path = "../sex-crypt", features = ["hybrid"], optional = true }

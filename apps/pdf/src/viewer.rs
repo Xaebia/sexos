@@ -1740,9 +1740,20 @@ impl Viewer {
 
     fn start_form(&mut self, pdf: &Pdf) {
         let Some(editor) = self.editor() else { return };
-        match editor.signed_edit_restricted() {
-            Ok(true) => {
-                self.status = Some("This signed PDF needs permission review before forms can change".into());
+        // "Enabled for Adobe Reader" forms carry usage rights that any change breaks;
+        // Acrobat would then refuse the form. Vellum removes them, as other editors do.
+        let dropped = match editor.drop_usage_rights() {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = Some(format!("Cannot check form permissions: {e}"));
+                sex_std::record("[pdf.form.refused] reason=permissions_unreadable");
+                return;
+            }
+        };
+        if dropped { sex_std::record("[pdf.form] usage_rights=removed"); }
+        match editor.edit_rights() {
+            Ok(vellum_edit::EditRights::Locked) => {
+                self.status = Some("This signed PDF does not allow its form to change".into());
                 sex_std::record("[pdf.form.refused] reason=signed_revision");
                 return;
             }
@@ -1751,7 +1762,7 @@ impl Viewer {
                 sex_std::record("[pdf.form.refused] reason=permissions_unreadable");
                 return;
             }
-            Ok(false) => {}
+            Ok(_) => {}
         }
         let fields = marks::fillable(&editor.fields().unwrap_or_default());
         if fields.is_empty() {
@@ -2401,6 +2412,20 @@ pub fn main() {
         let status = match request.map_err(String::from).and_then(|r| make_thumb(&r)) {
             Ok(_) => 0,
             Err(why) => { sex_std::record(&format!("[pdf.thumb] status=1 {why}")); 1 }
+        };
+        std::process::exit(status);
+    }
+    // x17 check (megawave 6 P10): a Reader-extended form filled, signed and read back.
+    if words.first().map(String::as_str) == Some("--forms-selftest") {
+        let status = match vellum_edit::selftest::forms_selftest() {
+            Ok(r) => {
+                sex_std::record(&format!(
+                    "[vellum.forms.selftest] ok={} fields={} filled={} usage_rights_removed={} original_kept={} signed={} verifies={} bytes={}",
+                    u8::from(r.filled == 2 && r.usage_rights_removed && r.original_kept && r.signed && r.signature_verifies),
+                    r.fields, r.filled, u8::from(r.usage_rights_removed), u8::from(r.original_kept), u8::from(r.signed), u8::from(r.signature_verifies), r.bytes));
+                0
+            }
+            Err(e) => { sex_std::record(&format!("[vellum.forms.selftest] ok=0 error={e}")); 1 }
         };
         std::process::exit(status);
     }

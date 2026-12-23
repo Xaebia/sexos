@@ -1,0 +1,27 @@
+# P17 (Category D, required): Desktop finish.
+# Full #1557 proof still requires a 1-hour usability script run by Andreas with
+# no dead ends (notifications, screenshots, clipboard, night light, scaling, menus).
+name = "p17-desktop-finish"
+about = "Desktop finish: native refresh-rate pacing logged, display service live, screenshot, no crashes"
+proof = "P3"
+
+[[step]]
+send = "hw display.frame.meter"
+wait = 6
+expect = ['\[display\.frame\.meter\] frames=\d+ hz=\d+ last_ms=\d+ p50=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "service-state display"
+wait = 6
+expect = ['display: Live, generation \d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "p17-desktop-finish.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexdisplay', 'silkbar', 'silk-shell']

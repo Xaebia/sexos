@@ -61,6 +61,10 @@ sex-collar = { path = "../crates/sex-collar" }
 sex-js = { path = "../crates/sex-js" }
 sex-arch-aarch64 = { path = "../crates/sex-arch-aarch64" }
 patchwork = { path = "../servers/patchwork" }
+sex-disk = { path = "../crates/sex-disk", features = ["hybrid-ota"] }
+sex-crypt = { path = "../crates/sex-crypt", features = ["hybrid"] }
+ed25519-compact = { version = "2.6", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 sex-tls = { path = "../crates/sex-tls", features = ["open-web"] }
 sex-dtls = { path = "../crates/sex-dtls" }
 sex-srtp = { path = "../crates/sex-srtp" }

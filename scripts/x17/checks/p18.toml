@@ -1,0 +1,64 @@
+# P18 (Category D, required): Speed and size scoreboard.
+# Full #1557 proof requires kernel at half size, boot < 3 s, app launch < 100 ms,
+# and scoreboard rows at or better than Linux. Note: `score power` requires
+# battery _BST samples (unplug AC for ~1 min); AC-only runs fail loudly.
+name = "p18-speed-and-size"
+about = "Speed and size scoreboard: boot, mem, idle, launch, frame, spaced syscalls, and power all report"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 6
+expect = ['score boot firmware_ms=\d+ kernel_to_desktop_ms=\d+ desktop_ms=\d+ tsc_mhz=\d+']
+forbid = ['unknown', '(?i)panic']
+
+[[step]]
+send = "score mem"
+wait = 6
+expect = ['score mem free_mib=\d+ kernel_heap_kib=\d+ programs_mib=\d+ programs_peak_mib=\d+']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "score idle"
+wait = 8
+expect = ['score idle pct_x10=\d+ cores=\d+ over_ms=2000']
+forbid = ['unknown', '(?i)panic']
+
+[[step]]
+send = "score launch jot [jot.ready]"
+wait = 20
+expect = ['score launch name=jot us=\d+ ms=\d+']
+forbid = ['failed=', 'timeout_ms=', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score frame"
+wait = 8
+expect = ['score frame frames=\d+ hz=\d+ p50_ms=\d+ p95_ms=\d+ p99_ms=\d+ max_ms=\d+ slow=\d+']
+forbid = ['unknown', '(?i)panic', 'fault']
+
+[[step]]
+send = "score syscalls"
+wait = 6
+expect = ['score syscalls domains=\d+ dt_ms=\d+ syscalls_per_s=\d+ total_syscalls=\d+ top5=']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 10
+
+[[step]]
+send = "score syscalls"
+wait = 6
+expect = ['dt_ms=(9\d{3}|1\d{4})', 'syscalls_per_s=\d+', 'top5=(pd\d+:\d+|none)']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "score power"
+wait = 6
+expect = ['score power mw=\d+ samples=[1-9]\d* remaining_mwh=\d+ on_battery=[01]']
+forbid = ['unknown', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'spindle']

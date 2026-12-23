@@ -1,0 +1,2 @@
+change = 20
+reason = "Raised. Trial watchdog (PR 1593, megawave 6 round 0): power op TRIAL_WATCH lets Files arm a restart deadline when an updated system starts its trial, checked in acpi::poll on the timer. It cannot be a server: a hung desktop or Files is exactly what it must survive, so only the kernel's own timer can restart the machine into the previous system."

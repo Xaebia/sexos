@@ -32,7 +32,7 @@ use quil_core::buffer::{Buffer, MemSource};
 use quil_core::editor::{After, Editor, Motion, Sel};
 use quil_core::fuzzy;
 use quil_core::highlight::{self, Lang};
-use quil_core::{git, lsp};
+use quil_core::{git, index, lsp};
 use quil_core::keymap::{self, Command, Keymap, Keys, Lookup, Named, Press, K};
 use quil_core::project::{self, Query, Tree};
 use quil_core::vim::{self, VKey, Vim};
@@ -117,6 +117,10 @@ pub enum Go {
     At(usize),
     /// Open this file.
     Open(Vec<u8>),
+    /// Open this file and place the cursor at 0-based (line, col in `col_unit`).
+    OpenAt { path: Vec<u8>, line: u32, col: u32, col_unit: lsp::ColUnit },
+    /// Apply a quickfix edit cleanly in the active document (undoable).
+    ApplyFix(lsp::QuickFix),
     /// Replace bytes `start..cursor` of the current document with this text.
     Insert { start: usize, text: String },
 }
@@ -144,7 +148,7 @@ pub enum Tool { Sidebar, New, Open, Save, Undo, Redo, Find, Replace, Palette, Me
 pub enum BarBtn { Prev, Next, Replace, ReplaceAll, Go, Close, Fold }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusItem { Position, Keys, Lang, Zoom, Indent }
+pub enum StatusItem { Position, Keys, Lang, Zoom, Indent, Diagnostics }
 
 /// What is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +199,9 @@ impl Mono {
     }
 }
 
+/// Largest file Quil indexes and lints (it holds a whole copy to do so).
+const INDEX_MAX_BYTES: usize = 4 << 20;
+
 pub struct App {
     pub tabs: Tabs,
     pub tree: Tree,
@@ -236,6 +243,9 @@ pub struct App {
     pub(crate) follow: bool,
     pub lay: Layout,
     pub pal: CandyPalette,
+    pub sym_index: index::WorkspaceIndex,
+    pub diags: index::DiagnosticsStore,
+    diag_seen: Option<(u64, u64)>,
     ink: Option<Ink>,
     mono: Option<Mono>,
 }
@@ -249,7 +259,9 @@ impl App {
             keys: Keys::default(), vim: Vim::new(), overlay: Overlay::None, unicode: unicode_input::Input::new(), bar: None, menu: None, native_menus: false, native_wanted: None, native_open: None, caret_at: None, dialog: None, clipboard: (Vec::new(), false),
             status: String::new(), numbers: true, find: Vec::new(), mark: false, zoom: ZOOM_DEFAULT, sidebar_w: SIDEBAR_W, tree_scroll: 0,
             drag: Drag::None, drag_granularity: 0, drag_anchor: None, last_click: (0, -100, -100), click_streak: 0,
-            hover: Hit::None, pressed: Hit::None, follow: true, lay: Layout::default(), pal: CandyPalette::noir(), ink: Some(Ink::new()), mono: Some(Mono::new()),
+            hover: Hit::None, pressed: Hit::None, follow: true, lay: Layout::default(), pal: CandyPalette::noir(),
+            sym_index: index::WorkspaceIndex::new(), diags: index::DiagnosticsStore::new(), diag_seen: None,
+            ink: Some(Ink::new()), mono: Some(Mono::new()),
         }
     }
 
@@ -350,6 +362,7 @@ impl App {
                         t.lang = highlight::Lang::from_path(&path);
                         t.ed.mark_saved();
                         t.edited = None;
+                        self.update_file_index_and_syntax(&path, &text);
                         h.log(&format!("[quil.code.saved] path={} bytes={} hash={:016x} version=1", lossy(&path), text.len(), fnv(&text)));
                         self.status = format!("Saved {}", lossy(self.tab().name()));
                         true
@@ -375,6 +388,12 @@ impl App {
                 t.path = path.clone();
                 t.lang = highlight::Lang::from_path(&path);
                 t.ed.mark_saved();
+                // Index and lint only files small enough to hold twice: a lazy 100 MB file
+                // copied whole here asked for 200 MB and panicked Quil (merge queue 12-19).
+                if n as usize <= INDEX_MAX_BYTES {
+                    let saved_text = t.ed.text();
+                    self.update_file_index_and_syntax(&path, &saved_text);
+                }
                 h.log(&format!("[quil.code.saved] path={} bytes={} hash={:016x}", lossy(&path), n, hash));
                 self.status = format!("Saved {}", lossy(self.tab().name()));
                 true
@@ -386,7 +405,11 @@ impl App {
     pub fn set_root(&mut self, root: &[u8], h: &mut dyn Host) {
         self.root = root.to_vec();
         self.tree = Tree::new(root);
-        self.tree.refresh(&mut HostFs(h));
+        let mut fs = HostFs(h);
+        self.tree.refresh(&mut fs);
+        let indexed = self.sym_index.index_workspace(&mut fs, root, 10_000);
+        let syms = self.sym_index.symbol_count();
+        h.log(&format!("[quil.code.index] files={indexed} symbols={syms}"));
         self.tree_scroll = 0;
         self.show_tree = true;
     }
@@ -519,6 +542,18 @@ impl App {
             }
             Command::ToggleNumbers => self.numbers = !self.numbers,
             Command::GotoSymbol | Command::GotoDefinition | Command::Complete | Command::CheckBrackets => self.code_list(c, h),
+            Command::WorkspaceSymbol => self.workspace_symbol_list(h),
+            Command::Problems => self.problems_list(h),
+            Command::QuickFix => self.quickfix_list(h),
+            Command::NextDiagnostic => self.step_diagnostic(true, h),
+            Command::PrevDiagnostic => self.step_diagnostic(false, h),
+            Command::RefreshIndex => {
+                let root = self.root.clone();
+                let indexed = self.sym_index.index_workspace(&mut HostFs(h), &root, 10_000);
+                let syms = self.sym_index.symbol_count();
+                self.status = format!("Indexed {syms} symbols in {indexed} files");
+                h.log(&format!("[quil.code.index] files={indexed} symbols={syms}"));
+            }
             Command::GitChanges => self.git_changes(h),
             Command::AddCursorAbove => self.tabs.list[i].ed.add_cursor(false),
             Command::AddCursorBelow => self.tabs.list[i].ed.add_cursor(true),
@@ -908,7 +943,31 @@ impl App {
             Command::GotoDefinition => {
                 match lsp::definition(&text, lang, cursor) {
                     Some(s) => { let to = at(s.line, s.character); self.list_go(Go::At(to), h); h.log(&format!("[quil.code.definition] name={} line={}", s.name, s.line + 1)); }
-                    None => self.status = String::from(if lang.is_empty() { "Go to Definition knows Rust, Python and JavaScript" } else { "No single declaration of that name in this file" }),
+                    None => {
+                        let Some(ident) = lsp::identifier_at(&text, cursor) else {
+                            self.status = String::from(if lang.is_empty() { "Go to Definition knows Rust, Python and JavaScript" } else { "No identifier under cursor" });
+                            return;
+                        };
+                        let rel = self.rel_path(&self.tabs.list[self.tabs.active].path);
+                        let hits = self.sym_index.resolve_definition(ident, &rel);
+                        match hits.as_slice() {
+                            [] => self.status = String::from("No declaration found in file or workspace index"),
+                            [only] => {
+                                let full = project::join(&self.root, &only.path);
+                                self.list_go(Go::OpenAt { path: full, line: only.line, col: only.character, col_unit: lsp::ColUnit::Utf16 }, h);
+                                h.log(&format!("[quil.code.definition.ws] name={} path={} line={}", only.name, lossy(&only.path), only.line + 1));
+                            }
+                            many => {
+                                let items = many.iter().map(|s| ListItem {
+                                    label: format!("{}{}", s.kind_prefix(), s.name),
+                                    detail: format!("{}:{}", lossy(&s.path), s.line + 1),
+                                    icon: "list",
+                                    go: Go::OpenAt { path: project::join(&self.root, &s.path), line: s.line, col: s.character, col_unit: lsp::ColUnit::Utf16 },
+                                }).collect();
+                                self.overlay = Overlay::List { title: "Go to definition", query: String::new(), sel: 0, items };
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -979,11 +1038,173 @@ impl App {
         self.overlay = Overlay::List { title: if branch.is_empty() { "Changed files" } else { "Changed files on this branch" }, query: String::new(), sel: 0, items };
     }
 
+    fn rel_path(&self, full: &[u8]) -> Vec<u8> {
+        if self.root.is_empty() {
+            return full.to_vec();
+        }
+        let mut p = self.root.clone();
+        if !p.ends_with(b"/") { p.push(b'/'); }
+        full.strip_prefix(p.as_slice()).unwrap_or(full).to_vec()
+    }
+
+    fn update_file_index_and_syntax(&mut self, path: &[u8], bytes: &[u8]) {
+        if bytes.len() > INDEX_MAX_BYTES { return; }
+        let Ok(text) = core::str::from_utf8(bytes) else { return };
+        let rel = self.rel_path(path);
+        self.sym_index.update_file(&rel, text);
+        let lang = index::language_for_path(&rel);
+        let diags = if lang.is_empty() { Vec::new() } else { lsp::diagnose(text, lang) };
+        self.diags.replace_source(&rel, "quil-syntax", diags);
+    }
+
+    /// Refreshes syntax diagnostics for the active tab if its version changed,
+    /// and drains any non-blocking diagnostics queued on `Host`.
+    pub fn poll_diagnostics(&mut self, h: &mut dyn Host) -> bool {
+        let mut changed = false;
+        if let Some(batch) = h.poll_diagnostics() {
+            for (raw_path, source, diags) in batch {
+                let rel = self.rel_path(&raw_path);
+                let count = diags.len();
+                self.diags.replace_source(&rel, &source, diags);
+                h.log(&format!("[quil.code.diag] path={} source={} count={}", lossy(&rel), source, count));
+                changed = true;
+            }
+        }
+        let i = self.tabs.active;
+        if let Some(t) = self.tabs.list.get(i) {
+            let key = (t.id, t.ed.version());
+            if self.diag_seen != Some(key) && t.ed.buf.len() <= (1 << 20) {
+                self.diag_seen = Some(key);
+                let lang = match t.lang { Lang::Rust => "rust", Lang::Python => "python", Lang::Js => "javascript", _ => "" };
+                let rel = self.rel_path(&t.path);
+                if !lang.is_empty() {
+                    let bytes = t.ed.text();
+                    if let Ok(text) = core::str::from_utf8(&bytes) {
+                        let diags = lsp::diagnose(text, lang);
+                        self.diags.replace_source(&rel, "quil-syntax", diags);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn workspace_symbol_list(&mut self, h: &mut dyn Host) {
+        let items: Vec<ListItem> = self.sym_index.query("", 200).into_iter().map(|s| ListItem {
+            label: format!("{}{}", s.kind_prefix(), s.name),
+            detail: format!("{}:{}", lossy(&s.path), s.line + 1),
+            icon: "list",
+            go: Go::OpenAt { path: project::join(&self.root, &s.path), line: s.line, col: s.character, col_unit: lsp::ColUnit::Utf16 },
+        }).collect();
+        if items.is_empty() {
+            self.status = String::from("No workspace symbols indexed; open a folder first");
+            return;
+        }
+        h.log(&format!("[quil.code.ws_symbols] items={}", items.len()));
+        self.overlay = Overlay::List { title: "Workspace symbols", query: String::new(), sel: 0, items };
+    }
+
+    fn problems_list(&mut self, h: &mut dyn Host) {
+        let all = self.diags.all();
+        if all.is_empty() {
+            self.status = String::from("No problems detected");
+            return;
+        }
+        let items: Vec<ListItem> = all.into_iter().map(|(path, d)| {
+            let sev = match d.severity { lsp::Severity::Error => "E", lsp::Severity::Warning => "W", lsp::Severity::Info => "I" };
+            ListItem {
+                label: format!("[{sev}] {}", d.message),
+                detail: format!("{}:{}", lossy(&path), d.line + 1),
+                icon: "warning",
+                go: Go::OpenAt { path: project::join(&self.root, &path), line: d.line, col: d.character, col_unit: d.col_unit },
+            }
+        }).collect();
+        h.log(&format!("[quil.code.problems] count={}", items.len()));
+        self.overlay = Overlay::List { title: "Problems", query: String::new(), sel: 0, items };
+    }
+
+    fn quickfix_list(&mut self, h: &mut dyn Host) {
+        self.tab();
+        let i = self.tabs.active;
+        let path = self.tabs.list[i].path.clone();
+        let cur_line = self.tabs.list[i].ed.buf.line_of(self.tabs.list[i].ed.cursor()).unwrap_or(0) as u32;
+        let rel = self.rel_path(&path);
+        let mut items = Vec::new();
+        for d in self.diags.for_file(&rel) {
+            if d.line == cur_line {
+                for fix in &d.quickfixes {
+                    items.push(ListItem {
+                        label: fix.title.clone(),
+                        detail: d.code.clone().unwrap_or_else(|| d.source.clone()),
+                        icon: "edit",
+                        go: Go::ApplyFix(fix.clone()),
+                    });
+                }
+            }
+        }
+        if items.is_empty() {
+            self.status = String::from("No quick fixes on this line");
+            return;
+        }
+        h.log(&format!("[quil.code.quickfix] line={} fixes={}", cur_line + 1, items.len()));
+        self.overlay = Overlay::List { title: "Quick fix", query: String::new(), sel: 0, items };
+    }
+
+    fn step_diagnostic(&mut self, forward: bool, h: &mut dyn Host) {
+        self.tab();
+        let i = self.tabs.active;
+        let cur_path = self.tabs.list[i].path.clone();
+        let cur_pos = self.tabs.list[i].ed.cursor();
+        let cur_line = self.tabs.list[i].ed.buf.line_of(cur_pos).unwrap_or(0) as u32;
+        let cur_ls = self.tabs.list[i].ed.buf.line_start(cur_pos);
+        let cur_char = cur_pos.saturating_sub(cur_ls) as u32;
+        let rel = self.rel_path(&cur_path);
+        let Some((path, d)) = self.diags.step(&rel, cur_line, cur_char, forward) else {
+            self.status = String::from("No problems detected");
+            return;
+        };
+        let full = project::join(&self.root, &path);
+        self.list_go(Go::OpenAt { path: full, line: d.line, col: d.character, col_unit: d.col_unit }, h);
+        self.status = format!("{} ({}:{})", d.message, lossy(&path), d.line + 1);
+    }
+
     fn list_go(&mut self, go: Go, h: &mut dyn Host) {
         match go {
             Go::At(usize::MAX) => self.status = String::from("That file was deleted"),
             Go::At(at) => { self.tab().ed.set_cursor(at); self.focus = Focus::Editor; }
             Go::Open(path) => self.open(&path, h),
+            Go::OpenAt { path, line, col, col_unit } => {
+                if !path.is_empty() {
+                    self.open(&path, h);
+                }
+                let ed = &mut self.tab().ed;
+                let base = ed.buf.offset_of_line(line as usize).unwrap_or_else(|| {
+                    while !ed.buf.index_step(256) {}
+                    ed.buf.offset_of_line(line as usize).unwrap_or(ed.buf.len())
+                });
+                let le = ed.buf.line_end(base);
+                let line_bytes = ed.buf.slice(base..le);
+                let byte_col = match core::str::from_utf8(&line_bytes) {
+                    Ok(line_str) => lsp::resolve_col_byte(line_str, col, col_unit),
+                    Err(_) => (col as usize).min(line_bytes.len()),
+                };
+                ed.set_cursor((base + byte_col).min(le));
+                self.focus = Focus::Editor;
+            }
+            Go::ApplyFix(fix) => {
+                let bytes = self.tab().ed.text();
+                if let Ok(text) = core::str::from_utf8(&bytes) {
+                    if let Some((start, end, replacement)) = lsp::apply_quickfix(text, &fix) {
+                        let ed = &mut self.tab().ed;
+                        ed.edit(|_, _| (start..end, replacement.as_bytes().to_vec(), After::End));
+                        self.diag_seen = None;
+                        self.status = format!("Applied: {}", fix.title);
+                        h.log(&format!("[quil.code.quickfix.applied] title={}", fix.title));
+                    }
+                }
+                self.focus = Focus::Editor;
+            }
             Go::Insert { start, text } => {
                 let ed = &mut self.tab().ed;
                 let cursor = ed.cursor();
@@ -1035,7 +1256,9 @@ impl App {
             self.row("Undo", "undo", Command::Undo), self.row("Redo", "redo", Command::Redo), sep(),
             self.row("Find…", "search", Command::Find), self.row("Replace…", "edit", Command::Replace), self.row("Find in Folder…", "", Command::ProjectSearch),
             self.row("Go to Line…", "", Command::GotoLine), self.row("Go to File…", "file-text", Command::QuickOpen),
-            self.row("Go to Symbol…", "list", Command::GotoSymbol), self.row("Go to Definition", "", Command::GotoDefinition),
+            self.row("Go to Symbol…", "list", Command::GotoSymbol), self.row("Workspace Symbol…", "list", Command::WorkspaceSymbol),
+            self.row("Go to Definition", "", Command::GotoDefinition),
+            self.row("Problems…", "warning", Command::Problems), self.row("Quick Fix…", "edit", Command::QuickFix),
             self.row("Changed Files (Git)…", "", Command::GitChanges), sep(),
             sidebar, numbers, self.row("Zoom In", "plus", Command::ZoomIn), self.row("Zoom Out", "minus", Command::ZoomOut), sep(),
             self.row("Command Palette…", "command", Command::Palette), self.row("Quit", "power", Command::Quit),
@@ -1047,7 +1270,7 @@ impl App {
         vec![
             self.row("Cut", "cut", Command::Cut), self.row("Copy", "copy", Command::Copy), self.row("Paste", "paste", Command::Paste), sep(),
             self.row("Select All", "", Command::SelectAll), sep(),
-            self.row("Complete Word", "", Command::Complete), self.row("Toggle Comment", "", Command::ToggleComment), self.row("Duplicate Line", "", Command::DuplicateLine), self.row("Find Selection", "search", Command::Find),
+            self.row("Complete Word", "", Command::Complete), self.row("Quick Fix…", "edit", Command::QuickFix), self.row("Toggle Comment", "", Command::ToggleComment), self.row("Duplicate Line", "", Command::DuplicateLine), self.row("Find Selection", "search", Command::Find),
         ]
     }
 

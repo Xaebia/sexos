@@ -1,0 +1,6 @@
+name=hello-sdk
+version=1.0
+program=hello-sdk
+summary=Copyable out-of-tree SexOS package template
+license=GPL-3.0-only
+grant=network

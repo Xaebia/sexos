@@ -173,13 +173,13 @@ fn create(entry: u64, export: u64) -> Result<u64, u64> {
     let mut st = STATE.lock();
     sweep(&mut st);
     if export != 0 && st.gates.iter().any(|g| g.callee == pd.id && g.export == export) {
-        OBJECTS.destroy(cap.object);
+        OBJECTS.destroy(cap.object, pd.id);
         return Err(sex_pdx::endpoint::E_BUSY);
     }
     st.gates.push(Gate { object: cap.object, generation: cap.generation, callee: pd.id, entry, export });
     match table(pd).install(CapabilityData::Gate(cap)) {
         Ok(slot) => Ok(slot as u64),
-        Err(_) => { OBJECTS.destroy(cap.object); st.gates.pop(); Err(E_FULL) }
+        Err(_) => { OBJECTS.destroy(cap.object, pd.id); st.gates.pop(); Err(E_FULL) }
     }
 }
 
@@ -188,8 +188,7 @@ fn destroy(slot: u32) -> Result<u64, u64> {
     let pd = me();
     let Some(CapabilityData::Gate(cap)) = table(pd).find(slot).map(|c| c.data) else { return Err(sex_pdx::ERR_CAP_INVALID) };
     if !OBJECTS.live(&cap) { return Err(E_CLOSED); }
-    if OBJECTS.owner(cap.object) != Some(pd.id) { return Err(E_RIGHTS); }
-    OBJECTS.destroy(cap.object);
+    if OBJECTS.owner(cap.object) != Some(pd.id) || !OBJECTS.destroy(cap.object, pd.id) { return Err(E_RIGHTS); }
     table(pd).revoke(slot);
     sweep(&mut STATE.lock());
     Ok(0)

@@ -1,0 +1,11 @@
+# PR 1589: megawave 6 P5. A train must not cut itself, so this only checks the command is
+# there and refuses without "yes". The proof is scripts/x17/powercut_loop.py --cycles 100.
+name = "pr-1589"
+about = "Spindle powercut is present and asks for yes; the 100-cut proof runs separately"
+proof = "P3"
+
+[[step]]
+send = "powercut"
+wait = 6
+expect = ['powercut yes: cuts the power now']
+forbid = ['(?i)panic', 'unknown command']

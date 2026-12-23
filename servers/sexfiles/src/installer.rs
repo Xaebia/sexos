@@ -78,6 +78,8 @@ pub(crate) fn why(e: Error) -> &'static str {
         Error::BadSignature => "The update is not signed by this system's release key, or its image is not the one the signature covers.",
         Error::Older => "The update is not newer than the running system.",
         Error::Pending => "An update already waits for a reboot. Reboot to try it, then update again.",
+        Error::DeltaBaseMismatch => "The running slot differs from the delta base image; falling back to the full image.",
+        Error::BundleInconsistent => "The staged update bundle is missing required firmware or /programs files.",
     }
 }
 
@@ -224,6 +226,12 @@ pub fn run(fs: Option<&mut Fs<'static, crate::fs_service::Disk>>, image: &[u8], 
         sex_pdx::serial_record!("[files.install.list] raw={} bytes={}", raw as u8, text.len());
         return finish(text, out);
     }
+    let repair = flags & w::INSTALL_REPAIR != 0;
+    if repair {
+        let go = flags & w::INSTALL_GO != 0;
+        let text = run_repair(fs, &mut disk, image, go)?;
+        return finish(text, out);
+    }
     let replace = flags & w::INSTALL_REPLACE != 0;
     let go = flags & w::INSTALL_GO != 0;
     let mut text = String::new();
@@ -307,6 +315,117 @@ pub fn run(fs: Option<&mut Fs<'static, crate::fs_service::Disk>>, image: &[u8], 
     }
     text.push_str("The running system stops writing to this disk until it restarts.\n");
     finish(text, out)
+}
+
+fn run_repair(
+    fs: Option<&mut Fs<'static, crate::fs_service::Disk>>,
+    disk: &mut RawDisk,
+    image: &[u8],
+    go: bool,
+) -> Result<String, sexfs::Error> {
+    let mut text = String::new();
+    let mut plan = match install::repair_plan(disk) {
+        Ok(p) => p,
+        Err(e) => {
+            sex_pdx::serial_record!("[files.install.repair_refused] error={:?}", e);
+            text.push_str("Not repaired. ");
+            match e {
+                Error::NotFound => text.push_str("No complete SexOS GPT layout (ESP + Slot A + Slot B + Store) was found on this disk."),
+                Error::Corrupt => text.push_str("Both primary and backup GPT tables are damaged. Nothing was written."),
+                _ => text.push_str(why(e)),
+            }
+            text.push('\n');
+            return Ok(text);
+        }
+    };
+    for line in install::describe_repair(&plan) {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    if DiskFs::diskfs_block_call(sex_pdx::BLOCK_LAYOUT, 0, 0, 0) & 0xFF == sex_pdx::BLOCK_LAYOUT_STORE {
+        if let Ok(view) = sex_pdx::memory_region_view(w::BOOT_FACTS_SLOT, 0, 4096, QUERY_VIEW | READ) {
+            let facts = unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, 96) };
+            plan.booted_slot = plan.booted_slot_from_facts(facts);
+        }
+    }
+    sex_pdx::serial_record!(
+        "[files.install.repair_plan] gpt={:?} esp_ok={} a={:?} b={:?} booted={:?} needs={}",
+        plan.gpt_health,
+        !plan.esp_health.needs_repair(),
+        plan.slot_a_health,
+        plan.slot_b_health,
+        plan.booted_slot,
+        plan.needs_repair() as u8
+    );
+    if !plan.needs_repair() {
+        return Ok(text);
+    }
+    if let Some(active) = plan.would_overwrite_booted_slot() {
+        sex_pdx::serial_record!("[files.install.repair_refused] reason=active_booted_slot slot={:?}", active);
+        text.push_str(&format!(
+            "Repair refused: cannot overwrite currently booted active slot {:?}; boot from live media or the sibling slot to repair it.\n",
+            active
+        ));
+        return Ok(text);
+    }
+    if !go {
+        text.push_str("Nothing written yet. To repair (preserving /store untouched): graft repair go\n");
+        return Ok(text);
+    }
+    let mut progress = |step: &str| sex_pdx::serial_record!("[files.install.repair_step] {}", step);
+    let done = if !image.is_empty() {
+        let fs = fs.ok_or(sexfs::Error::NotFound)?;
+        let st = fs.open(image)?;
+        if st.kind == Kind::Dir {
+            return Err(sexfs::Error::IsDir);
+        }
+        install::repair_apply(
+            disk,
+            &mut plan,
+            Some(&mut FileDev { fs, id: st.id, sectors: st.size / SECTOR as u64 }),
+            &mut progress,
+        )
+    } else if let Ok(info) = sex_pdx::memory_region_info(w::BOOT_IMAGE_SLOT) {
+        if let Ok(view) = sex_pdx::memory_region_view(w::BOOT_IMAGE_SLOT, 0, info.length, QUERY_VIEW | READ) {
+            let bytes = unsafe { core::slice::from_raw_parts(view.virtual_address as *const u8, view.length as usize) };
+            let bytes = &bytes[..bytes.len() & !(SECTOR - 1)];
+            install::repair_apply(disk, &mut plan, Some(&mut RoDev(bytes)), &mut progress)
+        } else {
+            install::repair_apply(disk, &mut plan, None::<&mut RoDev<'_>>, &mut progress)
+        }
+    } else {
+        install::repair_apply(disk, &mut plan, None::<&mut RoDev<'_>>, &mut progress)
+    };
+    let done = done.and_then(|d| if DiskFs::diskfs_block_sync() == 0 { Ok(d) } else { Err(Error::Io) });
+    match done {
+        Ok(d) => {
+            sex_pdx::serial_record!(
+                "[files.install.repair_done] gpt={} esp={} slot_a={} slot_b={}",
+                d.repaired_gpt as u8,
+                d.repaired_esp as u8,
+                d.repaired_slot_a as u8,
+                d.repaired_slot_b as u8
+            );
+            text.push_str(&format!(
+                "Repaired (gpt={}, esp={}, slot_a={}, slot_b={}). Store (/store) was preserved untouched.\n",
+                d.repaired_gpt as u8, d.repaired_esp as u8, d.repaired_slot_a as u8, d.repaired_slot_b as u8
+            ));
+            if DiskFs::diskfs_block_call(sex_pdx::BLOCK_LAYOUT, 0, 0, 0) & 0xFF == sex_pdx::BLOCK_LAYOUT_LOCKED {
+                text.push_str("The running system stops writing to this disk until it restarts.\n");
+            }
+        }
+        Err(Error::NotFound) => {
+            sex_pdx::serial_record!("[files.install.repair_failed] error=NotFound");
+            text.push_str("Repair stopped: no live boot image or healthy sibling slot is available to repair from (boot from live USB or pass an image file).\n");
+        }
+        Err(e) => {
+            sex_pdx::serial_record!("[files.install.repair_failed] error={:?}", e);
+            text.push_str("Repair stopped. ");
+            text.push_str(why(e));
+            text.push('\n');
+        }
+    }
+    Ok(text)
 }
 
 struct StoreSliceDev<'a> {

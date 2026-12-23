@@ -1,0 +1,8 @@
+[package]
+name = "hello-sdk"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Copyable out-of-tree SexOS app & .sexpkg packaging template"
+
+[workspace]

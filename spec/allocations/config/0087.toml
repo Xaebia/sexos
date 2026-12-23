@@ -1,0 +1,2 @@
+name = "TELEMETRY_OPT_IN"
+note = "Opt-in privacy-bounded crash telemetry export/upload consent (0 = strictly OFF by default)"

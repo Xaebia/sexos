@@ -8,6 +8,8 @@ use crate::highlight::{self, Lang, State};
 use alloc::vec::Vec;
 
 pub struct Tab {
+    /// Monotonic unique tab identifier (never reused when tabs are closed/reopened).
+    pub id: u64,
     pub ed: Editor,
     /// Empty for a new file never saved.
     pub path: Vec<u8>,
@@ -32,7 +34,7 @@ pub enum SyntaxAt { Ready(State), Pending, Unavailable }
 pub const SYNTAX_LINE_MAX: usize = 1 << 20;
 
 impl Tab {
-    pub fn new(path: &[u8], ed: Editor) -> Tab { Tab { lang: Lang::from_path(path), ed, path: path.to_vec(), untitled_slot: None, top: 0, left: 0, edited: None, syntax_version: 0, syntax_checkpoints: alloc::vec![(0, State::Normal)], syntax_pending: false } }
+    pub fn new(path: &[u8], ed: Editor) -> Tab { Tab { id: 0, lang: Lang::from_path(path), ed, path: path.to_vec(), untitled_slot: None, top: 0, left: 0, edited: None, syntax_version: 0, syntax_checkpoints: alloc::vec![(0, State::Normal)], syntax_pending: false } }
     /// Find a line boundary without walking an arbitrarily large lazy file line.
     pub fn syntax_line_end(&self, at: usize) -> Option<usize> {
         let mut pos = at;
@@ -109,7 +111,7 @@ impl Tab {
 }
 
 #[derive(Default)]
-pub struct Tabs { pub list: Vec<Tab>, pub active: usize }
+pub struct Tabs { pub list: Vec<Tab>, pub active: usize, next_id: u64 }
 
 impl Tabs {
     pub fn is_empty(&self) -> bool { self.list.is_empty() }
@@ -117,7 +119,9 @@ impl Tabs {
     pub fn current(&mut self) -> Option<&mut Tab> { self.list.get_mut(self.active) }
     pub fn find(&self, path: &[u8]) -> Option<usize> { if path.is_empty() { None } else { self.list.iter().position(|t| t.path == path) } }
     /// Adds a tab after the active one and switches to it.
-    pub fn add(&mut self, tab: Tab) -> usize {
+    pub fn add(&mut self, mut tab: Tab) -> usize {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        tab.id = self.next_id;
         let at = if self.list.is_empty() { 0 } else { self.active + 1 };
         self.list.insert(at, tab);
         self.active = at;

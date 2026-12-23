@@ -1,0 +1,2 @@
+change = 12
+reason = "BOOT gives the GPU service its own view of Display's frame spans and a scene region Display writes and it reads (boot_memory::init_gpu_frames), only where that service runs, so the RTX can draw the desktop (Organza). No run-time grant and no new call: the device reaches the frames through the existing OP_LEND."

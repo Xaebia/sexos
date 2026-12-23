@@ -152,6 +152,23 @@ pub struct Launch {
     pub release: Option<(u64, u32)>,
 }
 
+/// Local memory per thread (register spills), 16-byte granules as NVK sets it. The
+/// push buffer's local-memory area must cover it on every TPC (see
+/// [`local_per_tpc`]).
+pub fn set_local_bytes(q: &mut Qmd, bytes: u32) -> Result<(), Error> {
+    q.set(SHADER_LOCAL_MEMORY_LOW_SIZE, u64::from((bytes + 15) & !15))?;
+    q.set(SHADER_LOCAL_MEMORY_HIGH_SIZE, 0)
+}
+
+/// NVK's `nvk_slm_area_ensure` sizing (Mesa 25.0): bytes per lane times 32, aligned to
+/// 0x200 per warp, times 48 warps per SM and 2 SMs per TPC, aligned to 0x8000. The
+/// whole area is this times the TPC count.
+pub fn local_per_tpc(bytes_per_lane: u32) -> u64 {
+    let lane = u64::from((bytes_per_lane + 15) & !15);
+    let warp = (lane * 32 + 0x1ff) & !0x1ff;
+    (warp * 48 * 2 + 0x7fff) & !0x7fff
+}
+
 /// `gv100_sm_config_smem_size`: the SM's L1/shared split, in the QMD's encoding.
 pub fn sm_config_smem(bytes: u32) -> u32 {
     let kb = if bytes > 64 * 1024 {

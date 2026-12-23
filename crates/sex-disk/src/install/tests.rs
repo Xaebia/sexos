@@ -460,4 +460,216 @@ fn superblock_probe_detects_filesystems_labels_and_uuids() {
     assert_eq!(parts[8].fs_type, Some("exfat"));
 }
 
+fn write_fake_sexfs_store(buf: &mut [u8], store_first: u64, version: u32, generation: u64) -> Vec<u8> {
+    let sb_off = (store_first + STORE_BASE_LBA) as usize * SECTOR;
+    let mut sb = [0u8; 64];
+    sb[0..8].copy_from_slice(&SEXFS_MAGIC_SB.to_le_bytes());
+    sb[8..16].copy_from_slice(&(version as u64).to_le_bytes());
+    sb[16..24].copy_from_slice(&generation.to_le_bytes());
+    sb[24..32].copy_from_slice(&2u64.to_le_bytes());
+    sb[32..40].copy_from_slice(&10u64.to_le_bytes());
+    sb[40..48].copy_from_slice(&65536u64.to_le_bytes());
+    let sum = sexfs_checksum(&sb[..56]);
+    sb[56..64].copy_from_slice(&sum.to_le_bytes());
+    buf[sb_off..sb_off + 64].copy_from_slice(&sb);
+    // User payload bytes inside /store after the superblocks.
+    let user_off = sb_off + 64 * SECTOR;
+    for i in 0..4096usize {
+        buf[user_off + i] = ((i * 37) ^ 0xA5) as u8;
+    }
+    buf[store_first as usize * SECTOR..(store_first as usize + 4096 + STORE_BASE_LBA as usize) * SECTOR].to_vec()
+}
+
+fn installed_test_disk() -> (MemDev<Vec<u8>>, Plan, Vec<u8>, Vec<u8>) {
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = plan(&mut d, Mode::WholeDisk, &seeds(77)).unwrap();
+    let img = pure_boot_image();
+    apply(&mut d, &mut p, &mut MemDev(img.clone()), &mut |_| {}).unwrap();
+    let store_snap = write_fake_sexfs_store(&mut d.0, p.store.first, 2, 42);
+    (d, p, img, store_snap)
+}
+
+#[test]
+fn repair_detects_and_fixes_broken_esp_and_corrupt_limine_cfg_preserving_store() {
+    let (mut d, p, _img, store_snap) = installed_test_disk();
+    let store_range = p.store.first as usize * SECTOR..p.store.first as usize * SECTOR + store_snap.len();
+
+    // Healthy disk needs no repair.
+    let healthy = repair_plan(&mut d).unwrap();
+    assert!(!healthy.needs_repair(), "{healthy:?}");
+    assert_eq!(healthy.store_health, StoreHealth::Healthy { version: 2, generation: 42 });
+
+    // 1. Corrupt LIMINE.CFG (bad # sexos-state + truncated) and delete /EFI/SEXOS/BOOTX64.EFI.
+    {
+        let mut esp = Window::new(&mut d, p.esp.first, p.esp.sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        f.write_file(&mut esp, MENU_PATH, b"# broken menu\nGARBAGE\n").unwrap();
+        f.write_file(&mut esp, LOADER_PATH, &[0u8; 512]).unwrap();
+    }
+    let mut plan1 = repair_plan(&mut d).unwrap();
+    assert!(plan1.needs_repair());
+    assert!(!plan1.esp_health.fat_corrupt);
+    assert!(!plan1.esp_health.menu_ok);
+    assert!(!plan1.esp_health.loader_ok);
+    assert!(!plan1.repair_slot_a && !plan1.repair_slot_b);
+
+    let done1 = repair_apply(&mut d, &mut plan1, None::<&mut MemDev<Vec<u8>>>, &mut |_| {}).unwrap();
+    assert!(done1.repaired_esp);
+    assert!(!done1.repaired_gpt && !done1.repaired_slot_a && !done1.repaired_slot_b);
+    assert!(d.0[store_range.clone()] == store_snap[..], "/store modified during ESP/menu repair!");
+    assert!(!repair_plan(&mut d).unwrap().needs_repair());
+
+    // 2. Wipe the entire ESP FAT32 boot sector (corrupt ESP filesystem) and repair from Slot A.
+    let esp_off = p.esp.first as usize * SECTOR;
+    d.0[esp_off..esp_off + 2048].fill(0xDE);
+    let mut plan2 = repair_plan(&mut d).unwrap();
+    assert!(plan2.esp_health.fat_corrupt);
+    assert!(plan2.needs_repair());
+    let done2 = repair_apply(&mut d, &mut plan2, None::<&mut MemDev<Vec<u8>>>, &mut |_| {}).unwrap();
+    assert!(done2.repaired_esp);
+    assert!(d.0[store_range] == store_snap[..], "/store modified during ESP reformat repair!");
+    let post = repair_plan(&mut d).unwrap();
+    assert!(!post.needs_repair());
+    assert_eq!(post.store_health, StoreHealth::Healthy { version: 2, generation: 42 });
+}
+
+#[test]
+fn repair_restores_broken_slot_a_from_healthy_slot_b_and_fixes_gpt_backup() {
+    let (mut d, p, img, store_snap) = installed_test_disk();
+    let store_range = p.store.first as usize * SECTOR..p.store.first as usize * SECTOR + store_snap.len();
+
+    // Populate Slot B with a valid image (as after an OTA update) and point menu to Slot A with prev=2.
+    {
+        let mut slot_b_win = Window::new(&mut d, p.slot_b.first, p.slot_b.sectors).unwrap();
+        let mut src = MemDev(img.clone());
+        let mut buf = vec![0u8; 64 * SECTOR];
+        let mut done = 0u64;
+        while done < src.sectors() {
+            let n = (src.sectors() - done).min(64) as usize;
+            src.read(done, &mut buf[..n * SECTOR]).unwrap();
+            slot_b_win.write(done, &buf[..n * SECTOR]).unwrap();
+            done += n as u64;
+        }
+    }
+    // Now corrupt Slot A's boot sector + kernel, and corrupt GPT backup header.
+    let slot_a_off = p.slot_a.first as usize * SECTOR;
+    d.0[slot_a_off..slot_a_off + 4096].fill(0x33);
+    let last_lba_off = (d.sectors() as usize - 1) * SECTOR;
+    d.0[last_lba_off + 24] ^= 0xFF;
+
+    let mut rp = repair_plan(&mut d).unwrap();
+    assert_eq!(rp.gpt_health, GptHealth::BackupCorrupt);
+    assert!(matches!(rp.slot_a_health, SlotHealth::Corrupt(_)));
+    assert_eq!(rp.slot_b_health, SlotHealth::Healthy);
+    assert!(rp.repair_slot_a);
+    assert!(!rp.repair_slot_b);
+
+    let done = repair_apply(&mut d, &mut rp, None::<&mut MemDev<Vec<u8>>>, &mut |_| {}).unwrap();
+    assert!(done.repaired_gpt);
+    assert!(done.repaired_slot_a);
+    assert!(!done.repaired_slot_b);
+
+    // Slot A now matches the healthy Slot B image; GPT backup matches primary; /store untouched!
+    assert_eq!(probe_slot(&mut d, p.slot_a).unwrap(), SlotHealth::Healthy);
+    assert!(d.0[slot_a_off..slot_a_off + img.len()] == img[..]);
+    assert!(d.0[store_range] == store_snap[..], "/store modified during Slot A + GPT repair!");
+    let post = repair_plan(&mut d).unwrap();
+    assert_eq!(post.gpt_health, GptHealth::Ok);
+    assert!(!post.needs_repair());
+}
+
+#[test]
+fn repair_restores_broken_slot_a_from_live_image_when_slot_b_empty() {
+    let (mut d, p, img, store_snap) = installed_test_disk();
+    let store_range = p.store.first as usize * SECTOR..p.store.first as usize * SECTOR + store_snap.len();
+
+    // Corrupt Slot A + corrupt primary GPT + corrupt LIMINE.CFG.
+    let slot_a_off = p.slot_a.first as usize * SECTOR;
+    d.0[slot_a_off..slot_a_off + 4096].fill(0xAA);
+    d.0[512 + 24] ^= 0xFF;
+    {
+        let mut esp = Window::new(&mut d, p.esp.first, p.esp.sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        f.write_file(&mut esp, MENU_PATH, b"bad").unwrap();
+    }
+
+    let mut rp = repair_plan(&mut d).unwrap();
+    assert_eq!(rp.gpt_health, GptHealth::PrimaryCorrupt);
+    assert!(rp.repair_slot_a);
+    assert!(!rp.repair_slot_b);
+
+    // Without live image or healthy sibling, repair_apply refuses cleanly without touching /store.
+    assert_eq!(repair_apply(&mut d, &mut rp, None::<&mut MemDev<Vec<u8>>>, &mut |_| {}).unwrap_err(), Error::NotFound);
+    assert!(d.0[store_range.clone()] == store_snap[..]);
+
+    // With live image, repair_apply restores Slot A, ESP menu, and primary GPT while leaving /store untouched.
+    let mut live_img = MemDev(img.clone());
+    let done = repair_apply(&mut d, &mut rp, Some(&mut live_img), &mut |_| {}).unwrap();
+    assert!(done.repaired_gpt && done.repaired_esp && done.repaired_slot_a);
+    assert!(d.0[store_range] == store_snap[..], "/store modified during live-image repair!");
+    assert!(!repair_plan(&mut d).unwrap().needs_repair());
+}
+
+#[test]
+fn repair_from_backup_gpt_preserves_entire_store_extent_byte_for_byte() {
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = plan(&mut d, Mode::WholeDisk, &seeds(88)).unwrap();
+    let img = pure_boot_image();
+    apply(&mut d, &mut p, &mut MemDev(img.clone()), &mut |_| {}).unwrap();
+
+    // Fill the ENTIRE /store extent with a valid sexfs superblock + non-zero payload pattern.
+    let store_start = p.store.first as usize * SECTOR;
+    let store_len = p.store.sectors as usize * SECTOR;
+    for (i, b) in d.0[store_start..store_start + store_len].iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(131)) ^ (i >> 9) ^ 0x5C) as u8;
+    }
+    let _ = write_fake_sexfs_store(&mut d.0, p.store.first, 2, 99);
+    let full_store_before = d.0[store_start..store_start + store_len].to_vec();
+
+    // Destroy primary GPT header AND primary GPT entry array (LBA 1..34), plus corrupt ESP LIMINE.CFG.
+    d.0[SECTOR..34 * SECTOR].fill(0xAA);
+    {
+        let mut esp = Window::new(&mut d, p.esp.first, p.esp.sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        f.write_file(&mut esp, MENU_PATH, b"corrupt").unwrap();
+    }
+
+    let mut rp = repair_plan(&mut d).unwrap();
+    assert_eq!(rp.gpt_health, GptHealth::PrimaryCorrupt);
+    assert!(rp.esp_health.needs_repair());
+    assert_eq!(rp.store_health, StoreHealth::Healthy { version: 2, generation: 99 });
+
+    let done = repair_apply(&mut d, &mut rp, None::<&mut MemDev<Vec<u8>>>, &mut |_| {}).unwrap();
+    assert!(done.repaired_gpt && done.repaired_esp);
+
+    // Primary and backup GPT both valid again, and EVERY BYTE of /store extent is untouched.
+    let after_gpt = Gpt::read(&mut d).unwrap();
+    assert!(!after_gpt.from_backup);
+    assert!(after_gpt.verify_backup(&mut d).unwrap());
+    assert!(
+        d.0[store_start..store_start + store_len] == full_store_before[..],
+        "entire /store extent must be preserved byte-for-byte!"
+    );
+}
+
+#[test]
+fn repair_refuses_to_overwrite_currently_booted_active_slot() {
+    let (mut d, p, img, store_snap) = installed_test_disk();
+    let store_range = p.store.first as usize * SECTOR..p.store.first as usize * SECTOR + store_snap.len();
+
+    // Corrupt Slot A while pretending the running kernel booted from Slot A.
+    let slot_a_off = p.slot_a.first as usize * SECTOR;
+    d.0[slot_a_off..slot_a_off + 4096].fill(0x22);
+    let mut rp = repair_plan_for(&mut d, Some(crate::update::Slot::A)).unwrap();
+    assert!(rp.repair_slot_a);
+    assert_eq!(rp.would_overwrite_booted_slot(), Some(crate::update::Slot::A));
+
+    let before_refuse = d.0.clone();
+    let mut live_img = MemDev(img);
+    assert_eq!(repair_apply(&mut d, &mut rp, Some(&mut live_img), &mut |_| {}).unwrap_err(), Error::Invalid);
+    assert!(d.0 == before_refuse, "refused active-slot repair must not modify disk");
+    assert!(d.0[store_range] == store_snap[..]);
+}
+
+
 

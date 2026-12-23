@@ -11,7 +11,7 @@ use crate::posix::{FILE, fgetc};
 use crate::stdio::{c_str, Va};
 use crate::{c_char, c_int, c_long, c_void, set_errno, EINVAL, ENOSYS};
 use alloc::vec::Vec;
-use core::ffi::VaList;
+use crate::va::VaList;
 use core::ptr::null_mut;
 
 const PAGE: usize = 4096;
@@ -352,10 +352,10 @@ pub unsafe extern "C" fn getline(line: *mut *mut c_char, cap: *mut usize, f: *mu
     unsafe { getdelim(line, cap, b'\n' as c_int, f) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn asprintf(out: *mut *mut c_char, fmt: *const c_char, args: ...) -> c_int {
+variadic! { 2; all();
+pub unsafe extern "C" fn asprintf(out: *mut *mut c_char, fmt: *const c_char; args) -> c_int {
     unsafe { crate::stdio::vasprintf(out, fmt, args) }
-}
+} }
 
 /// `err`/`warn` family (BSD): "message: error text" on standard error.
 unsafe fn warn_line(fmt: *const c_char, ap: Option<VaList>, with_errno: bool) {
@@ -374,12 +374,16 @@ unsafe fn warn_line(fmt: *const c_char, ap: Option<VaList>, with_errno: bool) {
 }
 #[no_mangle] pub unsafe extern "C" fn vwarn(fmt: *const c_char, ap: VaList) { unsafe { warn_line(fmt, Some(ap), true) } }
 #[no_mangle] pub unsafe extern "C" fn vwarnx(fmt: *const c_char, ap: VaList) { unsafe { warn_line(fmt, Some(ap), false) } }
-#[no_mangle] pub unsafe extern "C" fn warn(fmt: *const c_char, args: ...) { unsafe { warn_line(fmt, Some(args), true) } }
-#[no_mangle] pub unsafe extern "C" fn warnx(fmt: *const c_char, args: ...) { unsafe { warn_line(fmt, Some(args), false) } }
+variadic! { 1; all();
+pub unsafe extern "C" fn warn(fmt: *const c_char; args) { unsafe { warn_line(fmt, Some(args), true) } } }
+variadic! { 1; all();
+pub unsafe extern "C" fn warnx(fmt: *const c_char; args) { unsafe { warn_line(fmt, Some(args), false) } } }
 #[no_mangle] pub unsafe extern "C" fn verr(code: c_int, fmt: *const c_char, ap: VaList) -> ! { unsafe { warn_line(fmt, Some(ap), true); crate::posix::exit(code) } }
 #[no_mangle] pub unsafe extern "C" fn verrx(code: c_int, fmt: *const c_char, ap: VaList) -> ! { unsafe { warn_line(fmt, Some(ap), false); crate::posix::exit(code) } }
-#[no_mangle] pub unsafe extern "C" fn err(code: c_int, fmt: *const c_char, args: ...) -> ! { unsafe { warn_line(fmt, Some(args), true); crate::posix::exit(code) } }
-#[no_mangle] pub unsafe extern "C" fn errx(code: c_int, fmt: *const c_char, args: ...) -> ! { unsafe { warn_line(fmt, Some(args), false); crate::posix::exit(code) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn err(code: c_int, fmt: *const c_char; args) -> ! { unsafe { warn_line(fmt, Some(args), true); crate::posix::exit(code) } } }
+variadic! { 2; all();
+pub unsafe extern "C" fn errx(code: c_int, fmt: *const c_char; args) -> ! { unsafe { warn_line(fmt, Some(args), false); crate::posix::exit(code) } } }
 
 // ── temporary folders ────────────────────────────────────────────────────────
 
@@ -461,3 +465,61 @@ pub unsafe extern "C" fn scandir(path: *const c_char, out: *mut *mut *mut c_void
 #[no_mangle] pub unsafe extern "C" fn readlink(_p: *const c_char, _b: *mut c_char, _n: usize) -> isize { set_errno(EINVAL); -1 }
 #[no_mangle] pub unsafe extern "C" fn symlink(_a: *const c_char, _b: *const c_char) -> c_int { set_errno(ENOSYS); -1 }
 #[no_mangle] pub unsafe extern "C" fn link(_a: *const c_char, _b: *const c_char) -> c_int { set_errno(ENOSYS); -1 }
+
+// ── file system space ────────────────────────────────────────────────────────
+
+/// musl's `struct statvfs`.
+#[repr(C)]
+pub struct statvfs {
+    pub f_bsize: u64,
+    pub f_frsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_favail: u64,
+    pub f_fsid: u64,
+    pub f_flag: u64,
+    pub f_namemax: u64,
+    reserved: [c_int; 6],
+}
+
+extern "C" {
+    fn sys_sexos_statfs(name: *const c_char, total: *mut u64, free: *mut u64) -> i32;
+}
+
+unsafe fn fill_statvfs(name: *const c_char, out: *mut statvfs) -> c_int {
+    let (mut total, mut free) = (0u64, 0u64);
+    let r = unsafe { sys_sexos_statfs(name, &mut total, &mut free) };
+    if r < 0 { set_errno(-r); return -1; }
+    let blocks = total / 4096;
+    let avail = free / 4096;
+    unsafe {
+        *out = statvfs {
+            f_bsize: 4096,
+            f_frsize: 4096,
+            f_blocks: blocks,
+            f_bfree: avail,
+            f_bavail: avail,
+            // No inode table: as many files as blocks.
+            f_files: blocks,
+            f_ffree: avail,
+            f_favail: avail,
+            f_fsid: 0,
+            f_flag: 0,
+            f_namemax: 255,
+            reserved: [0; 6],
+        };
+    }
+    0
+}
+
+/// Size and free space of the disk holding `path` (whole 4 KiB blocks; the person's
+/// one sexfs volume for every path a program can name).
+#[no_mangle]
+pub unsafe extern "C" fn statvfs(path: *const c_char, out: *mut statvfs) -> c_int { unsafe { fill_statvfs(path, out) } }
+/// As `statvfs`, for the disk of an open file: the program's folder's disk (every file a
+/// program opens lives on the one volume).
+#[no_mangle]
+pub unsafe extern "C" fn fstatvfs(_fd: c_int, out: *mut statvfs) -> c_int { unsafe { fill_statvfs(c".".as_ptr(), out) } }

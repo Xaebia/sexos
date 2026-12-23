@@ -168,12 +168,20 @@ pub unsafe extern "C" fn pthread_timedjoin_np(th: pthread_t, result: *mut *mut c
 }
 
 /// GNU: the attributes of a running thread, including its stack (JavaScriptCore's
-/// garbage collector scans it). The main task's stack is not known to the library:
-/// the call fails with ENOSYS there, and callers fall back to their own bounds.
+/// garbage collector scans it). Workers answer from their record; the main task from
+/// sex-std (`main_stack`: the entry page and the program's PT_GNU_STACK size). Programs
+/// without sex-std (`target_os = "none"`) get ENOSYS for the main task.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn pthread_getattr_np(th: pthread_t, a: *mut pthread_attr_t) -> c_int {
     if th.is_null() { return crate::EINVAL; }
-    let (low, bytes) = unsafe { (*th).stack };
+    #[allow(unused_mut)]
+    let (mut low, mut bytes) = unsafe { (*th).stack };
+    // The main task: its stack as sex-std saw it at the program's entry.
+    #[cfg(target_os = "hermit")]
+    if bytes == 0 && th == core::ptr::addr_of_mut!(MAIN) {
+        extern "C" { fn sys_sexos_main_stack(low: *mut usize, bytes: *mut usize) -> i32; }
+        if unsafe { sys_sexos_main_stack(&mut low, &mut bytes) } != 0 { bytes = 0; }
+    }
     if bytes == 0 { return crate::ENOSYS; }
     unsafe {
         (*a).words = [0; 7];

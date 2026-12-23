@@ -1,0 +1,2 @@
+change = 12
+reason = "Boot cost line: device setup (206 ms of the x17 kernel boot, image v538) split into dgpu, devmgr, network and the display hand-over, a tsc on each device lease line, and hal::acpi::stall_us waits by the TSC where CPUID gives its rate (the POST-port loop made each 10 ms PCI power stall about 68 ms on the x17, image v540). Megawave 6 lane P18."
