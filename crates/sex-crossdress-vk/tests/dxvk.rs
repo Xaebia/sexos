@@ -35,6 +35,9 @@ impl sex_crossdress::process::Host for Program {
     fn now_ms(&mut self) -> u64 { self.t0.elapsed().as_millis() as u64 }
     fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
     fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take().or_else(|| core::mem::take(&mut self.again).then_some(1)) }
+    fn long_wait(&mut self, w: sex_crossdress::threads::LongWait) {
+        if self.live && std::env::var_os("CROSSDRESS_TEST_WAITS").is_some() { println!("[vk.wait] thread={:#x} kind={} object={} asked={:?} ms={} status={:#x} presents={} at {} ms", w.thread, w.kind, w.object, w.asked, w.ms, w.status, self.presents, self.t0.elapsed().as_millis()); }
+    }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n == WINDOW_CALLBACK {
             if args[0] == 4 {

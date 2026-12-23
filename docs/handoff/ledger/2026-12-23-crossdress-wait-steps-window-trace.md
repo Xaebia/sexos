@@ -33,3 +33,12 @@ work did, while 1 ms asks came back at once.
   the old size for the first 12 asks (4 swap chains, 114 presents in 150 s).
 - Still open: the Vulkan surface keeps the size it was made with, so a host window
   resized after that is followed by the windows but not by the surface.
+
+## Long waits of a cell's threads
+
+x17 with the window fix: DevilutionX makes 2 swap chains and no more, but still shows
+1.5 frames a second with almost no Vulkan time: it waits. `threads.rs` now tells the
+host each wait of a thread that took 100 ms or longer (`Host::long_wait`, `LongWait`:
+thread, kind, first object, time limit asked, time taken, status). crossdress-vk logs
+the first 48 and then one a second as `[crossdress.vk.wait]`; the game test prints
+them with `CROSSDRESS_TEST_WAITS=1`.

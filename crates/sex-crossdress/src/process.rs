@@ -135,6 +135,8 @@ pub trait Host {
     /// `callback` returned is dropped). For a host call that would wait for something
     /// another thread of the cell does.
     fn callback_again(&mut self) -> Option<u32> { None }
+    /// A thread's wait took `threads::LONG_WAIT_MS` or longer (for the host's log).
+    fn long_wait(&mut self, _wait: crate::threads::LongWait) {}
 }
 
 /// The machine's own CPUID answer.

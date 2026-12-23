@@ -313,7 +313,7 @@ impl Platform for Nvk {
     }
 }
 
-struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, swap: (u64, u64, u64), lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
+struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, swap: (u64, u64, u64), waits: (u64, u64), lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
 
 impl Program {
     fn finish_line(&mut self) {
@@ -399,6 +399,14 @@ impl Host for Program {
     fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
     // A Vulkan wait that is not over: the cell's other threads run, then it is asked again.
     fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
+    // The first long waits of the cell's threads, and one a second after those.
+    fn long_wait(&mut self, w: sex_crossdress::threads::LongWait) {
+        let now = sex_std::sex_pdx::get_ticks().saturating_sub(self.t0);
+        self.waits.0 += 1;
+        if self.waits.0 > 48 && now < self.waits.1 + 1000 { return; }
+        self.waits.1 = now;
+        log(&format!("[crossdress.vk.wait] n={} thread={:#x} kind={} object={} asked={} ms={} status={:#x} at_ms={}", self.waits.0, w.thread, ["delay", "alert", "objects"][w.kind.min(2) as usize], w.object, w.asked.map_or(-1, |a| a as i64), w.ms, w.status, now));
+    }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n == WINDOW_CALLBACK {
             let window = unsafe { &mut *self.nvk.window };
@@ -630,7 +638,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;
