@@ -1156,6 +1156,8 @@ built! {
     texture_store,
     /// Atomics on storage images.
     texture_atomics,
+    /// One image atomic on one texel.
+    atomic_probe,
     /// Gradients of 3D and cube textures, offsets chosen at run time.
     texture_gradients,
     /// Packed and compressed formats.

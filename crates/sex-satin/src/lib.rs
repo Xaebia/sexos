@@ -28,6 +28,7 @@ pub mod ring;
 pub mod root;
 pub mod shared_check;
 pub mod submission;
+pub mod atomic_probe;
 pub mod texture_check;
 pub mod texels;
 pub mod tiled;

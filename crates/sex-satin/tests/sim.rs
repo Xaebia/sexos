@@ -2047,3 +2047,26 @@ fn tuning_keeps_the_fastest_kernel_that_agrees() {
     }
     assert_eq!(dev.used(), before);
 }
+
+#[test]
+fn atomic_probe_forms_the_simulator_knows() {
+    use sex_satin::{atomic_probe, device::Device};
+    for v in &atomic_probe::VARIANTS {
+        if matches!(v.op, 0x3a0 | 0x59f) || v.order != 7 {
+            continue;
+        }
+        let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+        let mut dev = Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+        let got = atomic_probe::run(&mut dev, v).unwrap();
+        println!("{} {got:?}", v.name);
+        assert!(v.right(got), "{} {got:?}", v.name);
+    }
+}
+#[test]
+fn atomic_probe_words() {
+    let mut out = Vec::new();
+    for v in &sex_satin::atomic_probe::VARIANTS {
+        out.extend(sex_satin::atomic_probe::word(v).to_le_bytes());
+    }
+    std::fs::write("/tmp/su/probe.bin", out).unwrap();
+}

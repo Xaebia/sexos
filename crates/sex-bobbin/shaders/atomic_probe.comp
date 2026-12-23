@@ -1,0 +1,10 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// One image atomic on one texel, for atomic_probe.rs to change bit by bit.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Out { uint o[]; };
+layout(binding = 1, r32ui) uniform uimage2DArray t;
+void main() {
+    o[0] = imageAtomicCompSwap(t, ivec3(0), 5u, 9u);
+    o[1] = 77u;
+}
