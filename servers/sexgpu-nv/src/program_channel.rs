@@ -835,6 +835,12 @@ const LANE_QUIET_MS: u64 = 5;
 /// `NVA06F_CTRL_CMD_STOP_CHANNEL` (535.113.01 `ctrla06fgpfifo.h`).
 #[cfg(feature = "nvk-program-service")]
 const STOP_CHANNEL: u32 = 0xa06f_0112;
+/// `NV906F_CTRL_CMD_RESET_CHANNEL` (535.113.01 `ctrl906f.h`): engine, subdevice, reason.
+#[cfg(feature = "nvk-program-service")]
+const RESET_CHANNEL: u32 = 0x906f_0102;
+/// `NV2080_ENGINE_TYPE_GRAPHICS`.
+#[cfg(feature = "nvk-program-service")]
+const ENGINE_GRAPHICS: u32 = 1;
 
 #[cfg(feature = "nvk-program-service")]
 fn lane_quiet(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
@@ -849,6 +855,40 @@ fn lane_quiet(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardC
         }
         clock.pause_for(1)?;
     }
+}
+
+/// Lets the GPU take this channel off the engine between two thread groups of a compute
+/// dispatch (CTA) instead of only when the whole dispatch is done, the default. On x17 v627
+/// and v628 GSP-RM's recovery from another channel's fault left the engine stuck on Fernbank,
+/// whose ray tracing dispatches take tens of ms, while Doom's short ones went on 5 of 5
+/// times. GUESS: the recovery does not get a long dispatch off the engine in time. A refusal
+/// costs only that.
+#[cfg(feature = "nvk-program-service")]
+fn preempt_between_groups(session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+    client: u32, channel: u32, slot: ProgramSlot) {
+    /// `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` (535.113.01 `ctrl2080gr.h`).
+    const SET_PREEMPTION_MODE: u32 = 0x2080_1210;
+    /// Only the compute mode is given (bit 0); graphics keeps its own.
+    const COMPUTE_ONLY: u32 = 1;
+    const COMPUTE_CTA: u32 = 1;
+    // flags, hChannel, gfxpPreemptMode, cilpPreemptMode, then 16 bytes of route: none.
+    let mut params = [0u8; 32];
+    params[0..4].copy_from_slice(&COMPUTE_ONLY.to_le_bytes());
+    params[4..8].copy_from_slice(&channel.to_le_bytes());
+    params[12..16].copy_from_slice(&COMPUTE_CTA.to_le_bytes());
+    let set = session.control(bar0, clock, client, rm_tree::FRESH_SUBDEVICE, SET_PREEMPTION_MODE, &params).map(|_| ());
+    log!("{} phase=preempt_mode slot={} compute=cta result={:?}", LABEL, slot.index(), set);
+}
+
+/// What the graphics engine's context switcher is doing, for a lane that stands still.
+/// Offsets: Linux 6.13 nouveau `gf100.c` and `ctxgf100.c` (PGRAPH and FECS), reads only.
+#[cfg(feature = "nvk-program-service")]
+fn log_engine(bar0: &mut Bar0, at: &str) {
+    let engine = [0x40_0100u32, 0x40_0108, 0x40_0700].map(|register| bar0.read(register));
+    let switcher = [0x40_9b00u32, 0x40_9b04, 0x40_9c18].map(|register| bar0.read(register));
+    let mailboxes: [u32; 8] = core::array::from_fn(|k| bar0.read(0x40_9800 + k as u32 * 4));
+    log!("{} phase=engine at={} intr_trap_status={:x?} fecs_now_next_intr={:x?} fecs_mailboxes={:x?}",
+        LABEL, at, engine, switcher, mailboxes);
 }
 
 /// Waits until GSP-RM has finished its own recovery from a fault: the runlist is switched
@@ -886,8 +926,10 @@ fn wait_recovered(schedule: Option<(u32, u32)>, session: &mut Session<'_, '_>, b
 enum Teardown {
     /// GSP-RM reported its fault and is taking the channel off the engine.
     Faulted,
-    /// It runs, or stands still without a fault: it must be stopped first.
+    /// It runs: it must be stopped first.
     Running,
+    /// It stands still without a fault: the engine is reset with it.
+    Stuck,
 }
 
 #[cfg(feature = "nvk-program-service")]
@@ -1059,6 +1101,15 @@ impl<'a> Lane<'a> {
             // on x17 v627 a STOP_CHANNEL sent then left the other program's channel stuck in
             // a context switch.
             wait_recovered(host.schedule, session, bar0, clock, lane)?;
+        } else if why == Teardown::Stuck {
+            // On x17 v627 and v628 GSP-RM never came back from a STOP_CHANNEL on an engine
+            // that stood still, and the whole GPU was gone with it.
+            let mut params = [0u8; 12];
+            params[0..4].copy_from_slice(&ENGINE_GRAPHICS.to_le_bytes());
+            let reset = session.control(bar0, clock, client, self.channel, RESET_CHANNEL, &params).map(|_| ());
+            log!("{} phase=lane_reset slot={} result={:?}", LABEL, self.slot.index(), reset);
+            log_engine(bar0, "reset");
+            wait_recovered(host.schedule, session, bar0, clock, lane)?;
         } else {
             match session.control(bar0, clock, client, self.channel, STOP_CHANNEL, &[0]).map(|_| ()) {
                 Ok(()) => {}
@@ -1106,6 +1157,16 @@ impl<'a> Lane<'a> {
         );
         Ok(())
     }
+}
+
+/// One of Display's frames in a program's address space.
+#[cfg(feature = "organza-service")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameLoan {
+    slot: ProgramSlot,
+    generation: u64,
+    object: u64,
 }
 
 #[cfg(feature = "nvk-program-service")]
@@ -1191,6 +1252,57 @@ impl LiveNvkV3<'static> {
         let desktop = self.desktop.as_mut().filter(|lane| lane.state == LaneState::Live).ok_or("no_desktop")?;
         desktop.service.map_shared(bar0, clock, va, memory, pin.is_vram, kind)?;
         Ok(self.shares.add(share))
+    }
+
+    /// Lets a program draw straight into `memory`, a loan PD53 holds (Display's frame spans),
+    /// at `va`, an address in the program's own GPU range that it left free. One frame costs
+    /// no copy then. Take it back with [`Self::frame_back`] when [`Self::rendered`] says the
+    /// program is done with it.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)] // Display's full-screen frames use it next.
+    pub(super) fn lend_frame(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, pd: u32, va: u64,
+        memory: core::ops::Range<u64>) -> Result<FrameLoan, &'static str> {
+        let clock = &mut self.clock;
+        let index = self.lanes.iter().position(|lane| lane.state == LaneState::Live && lane.service.serves(pd))
+            .ok_or("no_program")?;
+        let lane = &mut self.lanes[index];
+        let lent = lane.service.lend_frame(bar0, clock, pd, va, memory);
+        let (slot, generation) = (lane.slot, lane.generation);
+        if lent == Err(super::nvk_v3_fixture::FRAME_STUCK) {
+            self.quarantine(session, bar0, index, Teardown::Running);
+        }
+        lent.map(|object| FrameLoan { slot, generation, object })
+    }
+
+    /// Ok: the program can't reach the frame any more, whatever became of it. Err: it still
+    /// may, so its lane is taken down; ask [`Self::frame_lent`] before the memory is reused.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn frame_back(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, loan: FrameLoan)
+        -> Result<(), &'static str> {
+        if !self.frame_lent(loan) {
+            return Ok(());
+        }
+        let clock = &mut self.clock;
+        let Some(index) = self.lanes.iter().position(|lane| lane.slot == loan.slot) else { return Ok(()) };
+        if self.lanes[index].state != LaneState::Live {
+            return Err("lane_lost");
+        }
+        let back = self.lanes[index].service.frame_back(bar0, clock, loan.object);
+        if let Err(error) = back {
+            log!("{} phase=frame_stuck slot={} object={} reason={}", LABEL, loan.slot.index(), loan.object, error);
+            self.quarantine(session, bar0, index, Teardown::Running);
+        }
+        back
+    }
+
+    /// Whether a program's GPU work may still reach this frame. A lane taken down for good
+    /// or opened again has lost its old address space, so its frames are free.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn frame_lent(&self, loan: FrameLoan) -> bool {
+        self.lanes.iter().any(|lane| lane.slot == loan.slot && lane.generation == loan.generation
+            && lane.state != LaneState::Stopped && lane.service.frame_lent(loan.object))
     }
 
     /// Whether the GPU has finished `point` of this program's own context. None: the context
@@ -1398,10 +1510,11 @@ impl LiveNvkV3<'static> {
                 log!("{} phase=lane_stalled slot={} ms={} fifo={:?} rung={:?}", LABEL, lane.slot.index(), ms,
                     lane.service.fifo(bar0), rung);
                 log_schedule(self.host.schedule, bar0, "stalled");
+                log_engine(bar0, "stalled");
             } else if ms >= LOST_MS {
                 log!("{} phase=lane_lost slot={} ms={}", LABEL, lane.slot.index(), ms);
                 log_schedule(self.host.schedule, bar0, "lost");
-                self.quarantine(session, bar0, index, Teardown::Running);
+                self.quarantine(session, bar0, index, Teardown::Stuck);
             }
         }
     }
@@ -1869,6 +1982,8 @@ fn open_lane_generation(
     let object = unsafe {
         session.alloc_compute_object(bar0, clock, scheduled, promoted, COMPUTE_OBJECT)?
     };
+    lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
+    preempt_between_groups(session, bar0, clock, object.client(), object.channel(), slot_b);
     lane_quiet(session, bar0, clock, Some(slot_b), quiet_ms)?;
 
     log_schedule(schedule, bar0, "objects");

@@ -13,3 +13,7 @@ and to its GPU work, and data with pointers in it needs no translation.
 
 RM opens our address spaces with the full 49 bits (535.113.01 `gpu_vaspace.c`, limit 0). That
 is read from the source; the first run on the x17 has to confirm it.
+
+x17 v627: such a bind lost its context, because the queue's own range check knew only Mesa's
+ranges. It now lets binds and unbinds there through to the rule above. Commands still cannot
+lie there: a GPFIFO entry holds 40 address bits.

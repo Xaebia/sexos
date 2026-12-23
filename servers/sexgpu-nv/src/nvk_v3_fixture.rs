@@ -39,7 +39,7 @@ use sex_gpu_nv::{
     rm::Session,
     vas_map::{
         DynamicVas, PageTablePool, PinTable, UnpinError, LEGACY_BIND_END, LEGACY_BIND_START,
-        MAX_PIN_PAGES, PAGE, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
+        MAX_PIN_PAGES, PAGE, VA_OWN_END, VA_OWN_START, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
     },
 };
 use sex_pdx::{
@@ -72,6 +72,9 @@ pub(super) const MAX_LANES: usize = 7;
 /// program is given. Its ring and status pages stay in PD53.
 #[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
 pub(super) const INTERNAL: u32 = n::GPU_PD;
+/// A frame that was not lent but may be partly in reach: the lane has to go.
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+pub(super) const FRAME_STUCK: &str = "frame_stuck";
 const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
 
 /// Client sessions on all lanes holding the GSP performance boost: the clocks
@@ -380,6 +383,12 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     }
 
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
+        // The GPU would fault fetching it, and GSP-RM's recovery from that has taken a long
+        // job of another program with it (Fernbank, x17 v627 to v631).
+        if self.vas.has_dynamic_pool() && !self.pins.covers(self.caller_pd, va, u64::from(bytes)) {
+            log!("{} phase=exec_refused caller={} va={:#x} bytes={:#x} why=not_bound", LABEL, self.caller_pd, va, bytes);
+            return Err(());
+        }
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
         self.room()?;
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
@@ -561,6 +570,7 @@ impl<'a> Service<'a> {
             Queues::new(Ranges {
                 usable: (VA_USABLE_START, VA_USABLE_END),
                 replay: (VA_REPLAY_START, VA_REPLAY_END),
+                own: (VA_OWN_START, VA_OWN_END),
             })
             .with_extra_range((LEGACY_BIND_START, LEGACY_BIND_END))
         } else {
@@ -568,6 +578,7 @@ impl<'a> Service<'a> {
             Queues::new(Ranges {
                 usable: (start, end),
                 replay: (LEGACY_BIND_START, LEGACY_BIND_END),
+                own: (0, 0),
             })
         };
         // Advertise ENGINE_BIND in NVK_DEVICE_INFO so Mesa NVK admits the device.
@@ -1127,6 +1138,20 @@ impl<'a> Service<'a> {
                 }
                 self.vram.as_ref().map_or(0, |(pool, _)| pool.borrow().used_bytes())
             }
+            v3::Call::Reset { .. } => {
+                // The forced-reset test: end as a service that died holding the GPU
+                // (the kernel parks the lease dirty and restarts this service, which
+                // waits for the broker's power cycle). Answer first, so Spindle knows.
+                // A driver_held GPU (NVIDIA entry, no broker) would stay dirty until the
+                // next boot, so refuse there and change nothing.
+                if !crate::BROKER_MANAGED.load(Ordering::Relaxed) {
+                    log!("[nvidia.reset] phase=refused by={} reason=driver_held", m.caller_pd);
+                    return v3::UNSUPPORTED;
+                }
+                log!("[nvidia.reset] phase=forced by={} lanes_open={}", m.caller_pd, (self.epoch != 0) as u8);
+                let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
+                sex_pdx::task_finish(9)
+            }
             v3::Call::Telemetry { epoch } => {
                 if epoch != 0 && epoch != self.epoch {
                     return v3::STALE;
@@ -1191,8 +1216,10 @@ impl<'a> Service<'a> {
                 return Ok((task, ring_page(page) as u64, status_page(page) as u64));
             }
             let ring_va = life::lend(caller, ring_page(page) as u64, true).map_err(|e| ("lend_ring", e))?;
-            let status_va =
-                life::lend(caller, status_page(page) as u64, false).map_err(|e| ("lend_status", e))?;
+            let status_va = life::lend(caller, status_page(page) as u64, false).map_err(|e| {
+                take_page_back(caller, ring_va);
+                ("lend_status", e)
+            })?;
             Ok((task, ring_va, status_va))
         });
         match lent {
@@ -1262,6 +1289,7 @@ impl<'a> Service<'a> {
         self.publish_status();
         self.queues.destroy(c.slot);
         self.contexts[k] = None;
+        take_context_back(&c);
         if let Some(idx) = self.client_idx(c.owner_pd) {
             if let Some(client) = self.clients[idx].as_mut() {
                 client.active_contexts = client.active_contexts.saturating_sub(1);
@@ -1812,6 +1840,10 @@ impl<'a> Service<'a> {
         );
 
         let mut unmap_ok = all_drained;
+        #[cfg(feature = "organza-service")]
+        if all_drained {
+            unmap_ok = self.end_frames(bar0, clock);
+        }
         if all_drained {
             while let Some((start, end)) = self.pins.pop_caller_sparse(caller) {
                 let pins = &self.pins;
@@ -1855,9 +1887,12 @@ impl<'a> Service<'a> {
         }
 
         if unmap_ok {
-            // SAFETY: the program's work has drained and all its mappings are gone.
-            if let Err(error) = unsafe { self.vas.forget_own(bar0, clock) } {
-                log!("{} phase=own_addresses_kept caller={} reason={}", LABEL, caller, error);
+            // The caller still counts. Its work has drained and its mappings are gone.
+            if self.active_client_count() <= 1 {
+                // SAFETY: as above, and nobody else has anything mapped here.
+                if let Err(error) = unsafe { self.vas.forget_all(bar0, clock) } {
+                    log!("{} phase=tables_kept caller={} reason={}", LABEL, caller, error);
+                }
             }
             let mut objects = [0u64; sex_gpu_nv::vas_map::MAX_PINS];
             let mut count = 0;
@@ -1901,6 +1936,7 @@ impl<'a> Service<'a> {
             if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
                 if let Some(c) = self.contexts[k].take() {
                     self.queues.destroy(c.slot);
+                    take_context_back(&c);
                 }
             }
         }
@@ -1944,6 +1980,26 @@ impl<'a> Service<'a> {
         }
         self.close_session(session, bar0, clock, target, "owner_exit");
     }
+}
+
+/// Ends the loans of a context's ring and status page. A program has only
+/// `app_lifecycle::LOANS` of them, and the lane's next program gets the same two pages.
+/// After the program's exit the kernel has ended them already; its refusal is fine.
+fn take_context_back(c: &Context) {
+    take_page_back(c.owner_pd, c.ring_va);
+    take_page_back(c.owner_pd, c.status_va);
+}
+
+fn take_page_back(caller: u32, va: u64) {
+    use sex_pdx::app_lifecycle as life;
+    for _ in 0..64 {
+        // RETRY: the kernel's table was in use.
+        if life::take_back(caller, va) != Err(life::RETRY) {
+            return;
+        }
+        sex_pdx::sys_yield();
+    }
+    log!("{} phase=loan_kept caller={} va={:#x}", LABEL, caller, va);
 }
 
 /// Which lane takes a v3 call: the caller's own lane; an Open goes to the
@@ -2165,6 +2221,64 @@ impl Service<'_> {
             return None;
         }
         Some(self.completed(k) >= point)
+    }
+
+    /// Lets this lane's program draw into `memory`, a loan PD53 holds (Display's frame
+    /// spans), at `va`, an address the program left free. The answer names it for
+    /// [`Self::frame_back`]; PD53 keeps the loan until [`Self::frame_lent`] is false.
+    pub(super) fn lend_frame(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, pd: u32, va: u64,
+        memory: core::ops::Range<u64>) -> Result<u64, &'static str> {
+        if self.dead || !self.serves(pd) {
+            return Err("no_program");
+        }
+        let bytes = memory.end.checked_sub(memory.start).ok_or("range")?;
+        self.pins.free_for_frame(va, bytes)?;
+        let object = self.pins.insert(INTERNAL, va, memory.start, bytes / PAGE).ok_or("full")?;
+        if self.pins.record_bind(va, bytes, object).is_err() {
+            let _ = self.pins.remove_if_unbound(object);
+            return Err("full");
+        }
+        // SAFETY: the serve loop owns PRAMIN; the loan stays until the frame is back.
+        let mapped = unsafe { self.vas.map_coherent(bar0, clock, va, bytes / PAGE, memory.start, memory, 0) };
+        if let Err(error) = mapped {
+            // Part of it may be mapped. If that can't be undone, the frame stays lent.
+            let undone = self.frame_back(bar0, clock, object);
+            log!("{} phase=frame_refused pd={} va={:#x} reason={} undone={:?}", LABEL, pd, va, error, undone);
+            return Err(if undone.is_ok() { error } else { FRAME_STUCK });
+        }
+        Ok(object)
+    }
+
+    /// Takes a frame out of the program's address space. Only once the program's work on
+    /// it is done ([`Self::rendered`]): a later write faults this lane, and only this one.
+    pub(super) fn frame_back(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, object: u64)
+        -> Result<(), &'static str> {
+        let Some(pin) = self.lent_frame(object) else { return Ok(()) };
+        let bytes = pin.pages * PAGE;
+        let pins = &self.pins;
+        // SAFETY: the serve loop owns PRAMIN; the invalidate ends before the loan does.
+        unsafe { self.vas.unmap_range(bar0, clock, pin.address, pin.pages, |page| pins.is_sparse(page)) }?;
+        self.pins.record_unbind_for(INTERNAL, pin.address, bytes).map_err(|()| "table")?;
+        self.pins.remove_if_unbound(object).map(|_| ()).map_err(|_| "bound")
+    }
+
+    pub(super) fn frame_lent(&self, object: u64) -> bool {
+        self.lent_frame(object).is_some()
+    }
+
+    fn lent_frame(&self, object: u64) -> Option<sex_gpu_nv::vas_map::Pin> {
+        self.pin_of(INTERNAL, object).filter(|pin| pin.address != 0)
+    }
+
+    /// The program is leaving and its work has drained: every frame comes back.
+    fn end_frames(&mut self, bar0: &mut Bar0, clock: &mut GuardClock) -> bool {
+        loop {
+            let Some(pin) = self.pins.caller_pins(INTERNAL).find(|pin| pin.address != 0) else { return true };
+            if let Err(error) = self.frame_back(bar0, clock, pin.object) {
+                log!("{} phase=frame_kept object={} va={:#x} reason={}", LABEL, pin.object, pin.address, error);
+                return false;
+            }
+        }
     }
 
     /// Maps memory another lane's program owns, read only. The caller keeps the list and

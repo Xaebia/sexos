@@ -20,7 +20,7 @@ wait = 15
 [[step]]
 send = "hw gpufault"
 wait = 6
-expect = ['\[gpufault\] complete first=.* pass=1']
+expect = ['\[gpufault\] complete pass=1']
 
 [[step]]
 send = "hw phase=lane_"
@@ -35,7 +35,7 @@ wait = 15
 [[step]]
 send = "hw phase=lane_"
 wait = 6
-expect = ['phase=lane_reopened .*generation=3 loans_kept=0']
+expect = ['phase=lane_reopened .*generation=4 loans_kept=0']
 forbid = ['phase=lane_retired', 'phase=lane_gone']
 
 [[step]]

@@ -50,6 +50,9 @@ pub enum Op {
 pub struct Ranges {
     pub usable: (u64, u64),
     pub replay: (u64, u64),
+    /// A program's own CPU addresses: only bound and unbound. Commands cannot lie there
+    /// (a GPFIFO entry holds 40 address bits); `Gpu::bind` checks whose memory it is.
+    pub own: (u64, u64),
 }
 
 impl Ranges {
@@ -144,6 +147,12 @@ impl Queues {
         let (start, limit) = self.extra_range;
         start < limit
             && va.checked_add(bytes).is_some_and(|end| start <= va && end <= limit)
+    }
+
+    fn holds_bind(&self, va: u64, bytes: u64) -> bool {
+        let (start, limit) = self.ranges.own;
+        self.holds_range(va, bytes)
+            || va.checked_add(bytes).is_some_and(|end| start <= va && end <= limit)
     }
 
     /// A context with Mesa's engine mask: either hardware engines or BIND alone.
@@ -302,11 +311,11 @@ impl Queues {
             Op::Bind { va, object, offset, bytes, kind } => {
                 let fits = gpu.object_bytes(object)
                     .is_some_and(|size| offset.checked_add(bytes).is_some_and(|end| end <= size));
-                if !binder || !fits || !self.holds_range(va, bytes) { return Err(LOST_RECORD); }
+                if !binder || !fits || !self.holds_bind(va, bytes) { return Err(LOST_RECORD); }
                 fault(gpu.bind(va, object, offset, bytes, kind))?;
             }
             Op::Unbind { va, bytes } => {
-                if !binder || !self.holds_range(va, bytes) { return Err(LOST_RECORD); }
+                if !binder || !self.holds_bind(va, bytes) { return Err(LOST_RECORD); }
                 fault(gpu.unbind(va, bytes))?;
             }
             Op::Sparse { va, bytes, on } => {
@@ -412,7 +421,7 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
-    const RANGES: Ranges = Ranges { usable: (0x1_2000_0000, 1 << 38), replay: (1 << 38, 1 << 39) };
+    const RANGES: Ranges = Ranges { usable: (0x1_2000_0000, 1 << 38), replay: (1 << 38, 1 << 39), own: (1 << 46, 1 << 47) };
     const VA: u64 = 0x1_2000_0000;
 
     #[derive(Default)]
@@ -527,6 +536,26 @@ mod tests {
         q.give_up(b);
         assert_eq!((q.lost(b), q.midway()), (Some(LOST_FAULT), None));
         q.destroy(b);
+    }
+
+    #[test]
+    fn own_addresses_are_bound_but_never_run() {
+        let own = 0x4053_b33b_e000;
+        let bind = |va| Op::Bind { va, object: 7, offset: 0, bytes: 0x1000, kind: 0 };
+        for (op, engines, ok) in [
+            (bind(own), ENGINE_BIND, true),
+            (Op::Unbind { va: own, bytes: 0x1000 }, ENGINE_BIND, true),
+            (bind((1 << 46) - 0x1000), ENGINE_BIND, false),
+            (Op::Bind { va: (1 << 47) - 0x1000, object: 7, offset: 0, bytes: 0x2000, kind: 0 }, ENGINE_BIND, false),
+            (Op::Sparse { va: own, bytes: 0x1000, on: true }, ENGINE_BIND, false),
+            (Op::Exec { va: own, bytes: 64, no_prefetch: false }, 1, false),
+        ] {
+            let (mut q, mut r, mut g) = (Queues::new(RANGES), FakeRings::default(), FakeGpu::default());
+            let a = q.create(11, engines).unwrap();
+            r.push(a, op);
+            r.push(a, Op::Seal { point: 1 });
+            assert_eq!(q.drain(a, &r, &mut g), if ok { Drain::Consumed(2) } else { Drain::Lost(LOST_RECORD) });
+        }
     }
 
     #[test]

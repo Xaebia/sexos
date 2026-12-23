@@ -21,3 +21,9 @@ program medium, other programs and the memory washer low.
 
 Nothing calls `share` yet: Display and Mesa's window system come from the game-frames thread.
 Contains PR 1674. Host tested; not run on the x17.
+
+`lend_frame` puts one of Display's frames (a loan the GPU service holds) into a program's own
+GPU addresses, so a full-screen game can draw into it without any copy. `frame_back` takes it
+out again once `rendered` says the program is done. The program picks a free address and can't
+unbind the frame in the table; when it exits, or its lane is taken down, the frame comes back
+too. If taking it back fails, only that program's lane is taken down. Not used yet.

@@ -27,6 +27,9 @@ struct App {
     /// Arena pages the run's image spans (none for the BOOT image, which lives in its
     /// own slot), and pages it was given past them since it started.
     image_pages:usize,grown:usize,stack_pages:usize,
+    /// Pages under the stack's guard page that the run reserved (`reserve`): each gets a
+    /// zeroed frame on first touch, kept in `stack`, and may give it back (`decommit`).
+    lazy:usize,
     /// Heap pages Denim holds compressed (their leaves are its marker).
     out:usize,
     /// Stack pages committed on the run's first touch, below the `STACK_COMMIT` it
@@ -51,7 +54,7 @@ struct Watch{holder:u32,task:u32,last:u64,tries:u8,sent:bool}
 impl Watch{const NONE:Self=Self{holder:0,task:0,last:0,tries:0,sent:false};}
 impl App {const fn new()->Self{Self{target:0,task:0,main:0,trampoline:0,pkey:0,surface:0,
     pages:alloc::vec::Vec::new(),count:0,captured:false,ready:false,pool:0,
-    coordinator:0,pager:0,services:[0;5],acked:0,identity:Incarnation::EMPTY,predecessor:0,activated:false,retired:false,reusable:false,boot_task:0,generation:0,rebirthing:false,pristine:0,entry:0,forced:false,stack_top:0,boot_pages:[PrivatePage::EMPTY;64],boot_count:0,arena:0,arena_pages:0,image_pages:0,grown:0,stack_pages:0,out:0,stack:alloc::vec::Vec::new(),last_hint:[0;6],hinted:0,kicked:false,waits:0,tries:[0;6],watch:[Watch::NONE;2],loans:[Lent::NONE;LOANS]}}}
+    coordinator:0,pager:0,services:[0;5],acked:0,identity:Incarnation::EMPTY,predecessor:0,activated:false,retired:false,reusable:false,lazy:0,boot_task:0,generation:0,rebirthing:false,pristine:0,entry:0,forced:false,stack_top:0,boot_pages:[PrivatePage::EMPTY;64],boot_count:0,arena:0,arena_pages:0,image_pages:0,grown:0,stack_pages:0,out:0,stack:alloc::vec::Vec::new(),last_hint:[0;6],hinted:0,kicked:false,waits:0,tries:[0;6],watch:[Watch::NONE;2],loans:[Lent::NONE;LOANS]}}}
 impl App {
     /// Sets manifest entry `i`, growing the manifest by one when `i` is its end.
     fn put(&mut self,i:usize,page:PrivatePage){
@@ -451,7 +454,7 @@ fn load_program(app:&mut App,elf:&[u8],task:u32)->Result<(),u64>{
         app.put(count,PrivatePage{va,leaf,expected:frame|7|((app.pkey as u64)<<59)|(1<<63)});count+=1;
     }
     let rsp=app.arena+(app.arena_pages*4096) as u64-16+(app.stack_top&15);
-    app.count=count;app.image_pages=image_pages;app.grown=0;app.out=0;app.stack_pages=stack_pages;
+    app.count=count;app.image_pages=image_pages;app.grown=0;app.out=0;app.stack_pages=stack_pages;app.lazy=0;
     let entry=app.arena+parsed.entry;
     let target=crate::ipc::DOMAIN_REGISTRY.get(app.target).ok_or(DENIED)?;
     let main=target.main_task.load(Ordering::Acquire);
@@ -479,7 +482,7 @@ pub fn grow(pd:&ProtectionDomain,want:u64)->[u64;3]{
         let (first,want)=(app.image_pages+app.grown,want as usize);
         if want==0{return Ok([0,base,app.grown as u64])}
         // The guard page and the stack above it stay out of reach.
-        if first+want+1+app.stack_pages>app.arena_pages{return Err(m::FULL)}
+        if first+want+1+app.stack_pages+app.lazy>app.arena_pages{return Err(m::FULL)}
         let mut leaves=[0u64;m::MAX_PAGES_PER_CALL as usize];
         for (i,index) in (first..first+want).enumerate(){
             let leaf=crate::boot_memory::arena_leaf(app.arena+(index*4096) as u64,app.pkey).ok_or(m::FULL)?;
@@ -544,6 +547,10 @@ pub fn heap_frames<R>(pd:&ProtectionDomain,shown:u32,va:u64,pages:usize,writable
     }
     then(out)
 }
+fn room(app:&App)->crate::lazy_state::Room{
+    let (top,used)=(app.arena+(app.arena_pages*4096) as u64,app.image_pages+app.grown);
+    crate::lazy_state::Room::of(top,app.arena_pages,used,app.stack_pages,app.lazy)
+}
 /// A touch of the calling run's stack below what is committed: a zeroed page there, as
 /// `grow` gives the heap (Some(true)). The guard page under the stack stays unmapped: a
 /// touch there is an overflow (Some(false)), and the run ends as for any bad fault.
@@ -552,10 +559,8 @@ pub fn stack_fault(pd:&ProtectionDomain,va:u64)->Option<bool>{
     let mut apps=apps_lock!()?;
     let app=apps.iter_mut().find(|a|a.ready&&a.target==pd.id)?;
     live(app,pd).ok()?;
-    let (va,top)=(va&!0xFFF,app.arena+(app.arena_pages*4096) as u64);
-    let low=top-(app.stack_pages*4096) as u64;
-    if va==low-4096{return Some(false)}
-    if va<low||va>=top{return None}
+    let va=va&!0xFFF;
+    if !room(app).touch(va)?{return Some(false)}
     let leaf=crate::boot_memory::arena_leaf(va,app.pkey)?;
     if unsafe{core::ptr::read_volatile(leaf as *const u64)}!=0||app.stack.try_reserve(1).is_err(){return None}
     let frame=crate::program_frames::take()?;
@@ -565,6 +570,24 @@ pub fn stack_fault(pd:&ProtectionDomain,va:u64)->Option<bool>{
     crate::program_tenancy::grant(app.target,page);
     x86_64::instructions::tlb::flush(VirtAddr::new(va));
     Some(true)
+}
+/// `sex_pdx::program_memory` RESERVE and DECOMMIT for the caller's live run. RESERVE adds
+/// `pages` of first-touch address space under what it has (no table, no frame yet).
+/// DECOMMIT gives back the frames of touched pages in `[va, va+pages)`; they read as
+/// zero when touched again. The range rules are `sex_program_rules::lazy`.
+pub fn lazy(pd:&ProtectionDomain,op:u64,va:u64,pages:u64)->Result<u64,u64>{
+    let mut apps=apps_lock!().ok_or(RETRY)?;
+    let app=apps.iter_mut().find(|a|a.ready&&a.target==pd.id).ok_or(DENIED)?;
+    live(app,pd)?;
+    let room=room(app);
+    if op==crate::lazy_state::RESERVE{app.lazy=room.reserve(pages)?;return Ok(room.base(app.lazy))}
+    // Any other call number is refused as an empty range.
+    let span=room.span(va,if op==crate::lazy_state::DECOMMIT{pages}else{0})?;
+    let clear=|leaf|unsafe{core::ptr::write_volatile(leaf as *mut u64,0)};
+    // One shootdown of everything before any frame is reused.
+    let flush=||crate::smp::tlb::flush_pages(usize::MAX,core::iter::empty());
+    crate::lazy_state::decommit(&mut app.stack,span,clear,flush,|e|crate::program_frames::give(e&PHYSICAL_MASK));
+    Ok(span.0)
 }
 pub fn live_run(pd:&ProtectionDomain)->Result<u32,u64>{
     let apps=apps_lock!().ok_or(RETRY)?;
@@ -864,9 +887,12 @@ pub fn retire(pd:&ProtectionDomain,slot:u64)->[u64;4]{
         let app=&mut apps[index];g.authorize(pd.id,app.target,app.boot_task,RETIRE)?;
         if app.retired{return Ok([0,app.pool,app.count as u64*4096,app.task as u64])}
         // What the release waits for, said once each: 1 a holder's ack, 2 the pager's own
-        // cleanup, 3 a task of the run still on a core (or the run alive).
+        // cleanup, 3 a task of the run still on a core (or the run alive), 4 a watcher.
+        // 4: a watcher still clearing the run (the GPU service unbinding its pins, so no
+        // device reads a retired page); given up after its fourth notice (about 0.25 s; the scan runs that long anyway).
         let waits=match dead(app){Err(e)=>Some((3,e)),Ok(())=>if app.acked!=REQUIRED{Some((1,RETRY))}
-            else if !crate::paging::target_cleanup_complete(app.target)?{Some((2,RETRY))}else{None}};
+            else if !crate::paging::target_cleanup_complete(app.target)?{Some((2,RETRY))}
+            else if app.watch.iter().any(|w|w.holder!=0&&w.tries<4&&ended(app,w.task)){Some((4,RETRY))}else{None}};
         if let Some((why,status))=waits{
             if app.waits!=why{app.waits=why;crate::serial_println!("[app.retire.waits] target={} task={} why={} status={} acked={} required={}",app.target,app.task,why,status,app.acked,REQUIRED);}
             return Err(status);
