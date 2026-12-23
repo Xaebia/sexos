@@ -628,21 +628,19 @@ pub extern "C" fn _start() -> ! {
         Err(why) => sex_pdx::serial_record!("[bobbinsuite] local_area refused step={}", why),
     }
     // Test only: the trials instead of the cases.
-    let group: usize = option_env!("TRIALS").and_then(|g| g.parse().ok()).unwrap_or(0);
-    let triangle_groups = sex_satin::trials::TRIANGLES.len().div_ceil(4);
-    for t in sex_satin::trials::TRIANGLES.iter().skip(group * 4).take(4) {
+    for t in sex_satin::trials::TRIANGLES.iter().take(10) {
         let (n, why) = on_device(&mut gpu, t.name, LOCAL_AREA_BYTES, |dev| sex_satin::trials::triangle(dev, t));
         sex_pdx::serial_record!("[bobbinsuite] trial=triangle_{} result={} pixels={}", t.name, if why == "none" { "ran" } else { "REFUSED" }, n);
     }
     let count = sex_satin::trials::atomics().unwrap_or(0);
     let all = [(None, 32), (None, 1), (Some(count), 32)];
-    for (only, groups) in all.into_iter().chain((0..count).map(|n| (Some(n), 32))).skip(group.wrapping_sub(triangle_groups).saturating_mul(4)).take(4) {
+    for (only, groups) in all.into_iter().chain((0..count).map(|n| (Some(n), 32))) {
         let a = sex_satin::trials::Atomics { only, groups };
         let (_, why) = on_device(&mut gpu, "atomic", LOCAL_AREA_BYTES, |dev| sex_satin::trials::atomic(dev, a));
         sex_pdx::serial_record!("[bobbinsuite] trial=atomic only={:?} of={} groups={} result={}", only, count, groups, if why == "none" { "ran" } else { "REFUSED" });
     }
     if count > 0 {
-        sex_pdx::serial_record!("[bobbinsuite] complete trials group={} ms={}", group, sex_pdx::get_ticks().saturating_sub(started));
+        sex_pdx::serial_record!("[bobbinsuite] complete trials ms={}", sex_pdx::get_ticks().saturating_sub(started));
         sex_pdx::task_finish(0);
     }
     let exec = |at: u64, n: usize| ring::Record { op: ring::OP_EXEC, flags: 0, w: [gpu_at(at), (n * 4) as u64, 0, 0, 0, 0, 0] };
