@@ -628,15 +628,21 @@ impl<'a> Service<'a> {
                         let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
                         if !already_boosted {
                             let ok = if self.boost_clients == 0 {
-                                // GSP-RM keeps a laptop's clocks on its battery policy
-                                // until told the power source (NVIDIA's driver does this
-                                // at init). Guess, to be proven on the x17: AC always;
-                                // follow sexacpi's AC state once it reaches this service.
-                                let src = session.set_power_source(bar0, clock, true);
-                                log!(
-                                    "{} phase=power_source ac=1 caller={} result={:?}",
-                                    LABEL, m.caller_pd, src
-                                );
+                                // NVIDIA's driver tells GSP-RM AC or battery at init on
+                                // laptops; GSP picks its clock and power policy from it.
+                                // The ACPI service reports it (POWER_SOURCE_OP). Not told
+                                // yet: leave GSP's own default.
+                                let source = crate::POWER_SOURCE.load(core::sync::atomic::Ordering::Relaxed);
+                                if source != crate::POWER_UNKNOWN {
+                                    let on_ac = source == crate::POWER_AC;
+                                    let src = session.set_power_source(bar0, clock, on_ac);
+                                    log!(
+                                        "{} phase=power_source ac={} caller={} result={:?}",
+                                        LABEL, on_ac as u8, m.caller_pd, src
+                                    );
+                                } else {
+                                    log!("{} phase=power_source unknown caller={}", LABEL, m.caller_pd);
+                                }
                                 let res = session.set_perf_boost(
                                     bar0,
                                     clock,
