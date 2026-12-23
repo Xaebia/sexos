@@ -14,13 +14,17 @@
 //! `hw fernbank` finds them): `[fpkit.start]`, `[fpkit.nvk]`, `[fpkit.stage]`,
 //! `[fpkit.ready]` (with `ray_query=` and `water_rt=`), `[fpkit.frame]` (first four, then every 30th),
 //! `[fpkit.closed] frames=N`; `[fpkit.alive]` every 5 s from a watch thread
-//! (stage, frames, heap asked for); on failure `[fpkit.panic]`, `[fpkit.oom]`,
+//! (stage, frames, heap asked for); `[fpkit.late]` compares the age of the mouse sample
+//! a frame began with and of the one the GPU took last (`--late-test`: without a mouse,
+//! `--env FP_LATE_LOOK=0`: late look off); on failure `[fpkit.panic]`, `[fpkit.oom]`,
 //! `[fpkit.novulkan]` or `[fpkit.error]`.
 /// The six calls Mesa NVK's archive makes into the program (GPU service
 /// ring, yield, windows), shared with every Mesa program on SexOS.
 #[cfg(feature = "nvk")]
 #[path = "../../../ports/mesa/service/nvk_platform.rs"]
 mod nvk_platform;
+#[cfg(feature = "nvk")]
+mod late;
 
 use foreplay_showcase::play::host::{HostSession, Key, Mouse};
 use sex_libc as _;
@@ -148,11 +152,15 @@ fn main() {
     let mut fixed_dt: Option<f64> = None;
     let mut no_copy = false;
     let mut fullscreen = false;
+    let mut late_test = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--fullscreen" => fullscreen = true,
             "--windowed" => fullscreen = false,
+            // The camera swings by itself from samples made every millisecond, to measure
+            // input age (`[fpkit.late]`) with nobody at the mouse.
+            "--late-test" => late_test = true,
             // Plain (screen-space) water even where the GPU has ray queries.
             // SAFETY: still single-threaded here; the engine reads FP_RT later.
             "--no-rt" => unsafe { std::env::set_var("FP_RT", "0") },
@@ -246,6 +254,11 @@ fn main() {
     let mut held = (false, false);
     let mut last = Instant::now();
     let mut n: u64 = 0;
+    // The GPU turns each frame to the newest mouse sample (ports/mesa/winsys/sexos_nvk_late.h).
+    #[cfg(feature = "nvk")]
+    let mut late = late::Late::start(&mut session, late_test);
+    #[cfg(not(feature = "nvk"))]
+    let _ = late_test;
     // time outside session/blit/show, from the previous frame: window events, audio mix
     let (mut events_ms, mut audio_ms) = (0.0f64, 0.0f64);
     'run: loop {
@@ -281,6 +294,8 @@ fn main() {
                 _ => {}
             }
         }
+        #[cfg(feature = "nvk")]
+        late.begin(&mut session, last_pointer);
         let now = Instant::now();
         events_ms = (now - te).as_secs_f64() * 1000.0;
         let dt = now.duration_since(last).as_secs_f64();
@@ -290,13 +305,20 @@ fn main() {
         // into the window page (blit), hand the page to the compositor (show).
         let t0 = Instant::now();
         let t_before = session.time();
-        let img = session.frame(fixed_dt.unwrap_or(dt));
+        session.frame(fixed_dt.unwrap_or(dt));
+        #[cfg(feature = "nvk")]
+        let (late_taken, late_behind) = (session.late_taken(), session.frames_behind());
+        let img = session.image();
         let t1 = Instant::now();
         let page = window.frame(fw as usize, fh as usize);
         blit(img.as_raw(), page);
         let t2 = Instant::now();
         window.show_frame(fw as usize, fh as usize);
         let t3 = Instant::now();
+        #[cfg(feature = "nvk")]
+        if let Some(line) = late.shown(late_behind, late_taken) {
+            log(&line);
+        }
         n += 1;
         FRAMES.store(n, Relaxed);
         if n <= 4 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
