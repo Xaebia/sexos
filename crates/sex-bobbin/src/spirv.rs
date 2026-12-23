@@ -214,7 +214,12 @@ pub mod op {
     pub const TYPE_SAMPLER: u16 = 26;
     pub const TYPE_SAMPLED_IMAGE: u16 = 27;
     pub const SAMPLED_IMAGE: u16 = 86;
+    pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const DPDX: u16 = 207;
+    pub const DPDY: u16 = 208;
+    pub const FWIDTH: u16 = 209;
+    pub const FWIDTH_COARSE: u16 = 215;
     pub const IMAGE_FETCH: u16 = 95;
     pub const IMAGE_GATHER: u16 = 96;
     pub const IMAGE_READ: u16 = 98;

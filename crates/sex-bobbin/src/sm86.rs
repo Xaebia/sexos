@@ -228,6 +228,11 @@ pub enum TexOp {
     Sample,
     /// `TEX.SCR.LL`: filtered sample at the level in `b`.
     SampleLod,
+    /// `TEX.SCR`: filtered sample at the level the neighbouring pixels' places ask for
+    /// (fragment shaders).
+    SampleAuto,
+    /// `TEX.SCR.LB`: that level plus the one in `b`.
+    SampleBias,
     /// `TLD.SCR.LZ`: one texel of level 0, integer coordinates.
     Fetch,
     /// `TLD.SCR.LL.CL`: one texel of the level in `b`.
@@ -244,7 +249,7 @@ impl TexOp {
         self == TexOp::FetchLod || (self == TexOp::Fetch && dim.arrayed())
     }
     fn has_level(self) -> bool {
-        matches!(self, TexOp::SampleLod | TexOp::FetchLod)
+        matches!(self, TexOp::SampleLod | TexOp::SampleBias | TexOp::FetchLod)
     }
     /// How many values the instruction takes: layer, coordinates, level, packed offsets.
     /// Up to four go in two scalar operands (`.SCR`), the first half in `a`; five do not
@@ -418,6 +423,9 @@ pub enum OpR<R> {
     /// names it in a constant buffer (illegal instruction encoding, x17 v621), though
     /// nvdisasm prints it; ptxas only has the form without a result (`sured.b`).
     Suatom { d: R, addr: R, data: R, handle: R, dim: TexDim, op: AtomOp, signed: bool, cas: bool },
+    /// `FSWZADD`: in lane k of a quad, a + b, a - b (1), b - a (2) or a (3), as the k-th pair
+    /// of bits of `ops` from the top says.
+    Fswzadd { d: R, a: R, b: R, ops: u8 },
     /// `ALD`: one word of a vertex shader's input. `AST`: 1 to 4 words of its output, from
     /// consecutive registers. `IPA`: one word of a fragment shader's input, spread over the
     /// triangle as the header says, or the provoking vertex's. As NAK encodes them (MIT).
@@ -682,6 +690,11 @@ impl<R: Copy> OpR<R> {
                 f(*data, false, mem.words())
             }
             OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::Bra { .. } | OpR::Nop | OpR::Plop3 { .. } => {}
+            OpR::Fswzadd { d, a, b, .. } => {
+                f(*a, false, 1);
+                f(*b, false, 1);
+                f(*d, true, 1);
+            }
             OpR::Ald { d, .. } | OpR::Ipa { d, .. } => f(*d, true, 1),
             OpR::Ast { data, words, .. } => f(*data, false, *words),
             OpR::MovOut { s, .. } => f(*s, false, 1),
@@ -811,6 +824,7 @@ impl<R: Copy> OpR<R> {
             OpR::Exit => OpR::Exit,
             OpR::ExitWith { results } => OpR::ExitWith { results },
             OpR::Kil => OpR::Kil,
+            OpR::Fswzadd { d, a, b, ops } => OpR::Fswzadd { a: f(a), b: f(b), d: f(d), ops },
             OpR::Ald { d, addr } => OpR::Ald { d: f(d), addr },
             OpR::Ast { data, addr, words } => OpR::Ast { data: f(data), addr, words },
             OpR::Ipa { d, addr, constant } => OpR::Ipa { d: f(d), addr, constant },
@@ -1393,6 +1407,14 @@ pub fn encode(i: &Instr) -> u128 {
             w.bit(76, true);
             w.bit(84, true);
         }
+        Op::Fswzadd { d, a, b, ops } => {
+            base = 0x022;
+            form = 4;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            w.set(32, 8, ops as u64);
+            w.set(64, 8, b as u64);
+        }
         Op::Ald { d, addr } => {
             base = 0x121;
             form = 1;
@@ -1579,7 +1601,7 @@ pub fn encode(i: &Instr) -> u128 {
         }
         Op::Tex { d, d2, a, b, cb, op, dim, offset } => {
             base = match op {
-                TexOp::Sample | TexOp::SampleLod => 0x160,
+                TexOp::Sample | TexOp::SampleLod | TexOp::SampleAuto | TexOp::SampleBias => 0x160,
                 TexOp::Fetch | TexOp::FetchLod => 0x166,
                 TexOp::Gather(_) => 0x163,
                 TexOp::Grad => 0x16c,
@@ -1600,8 +1622,9 @@ pub fn encode(i: &Instr) -> u128 {
             w.set(87, 2, match op {
                 TexOp::Sample | TexOp::Fetch => 1,
                 TexOp::SampleLod | TexOp::FetchLod => 3,
+                TexOp::SampleBias => 2,
                 TexOp::Gather(c) => c as u64,
-                TexOp::Grad => 0,
+                TexOp::SampleAuto | TexOp::Grad => 0,
             });
         }
         Op::Txq { d, lod, cb, comp } => {
@@ -1925,10 +1948,15 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Ldg { d, addr: a, off, mem } => alloc::format!("LDG.E{} {}, {}", mem_suffix(mem), reg(d), addr(a, off)),
         Op::Stg { addr: a, data, off, mem } => alloc::format!("STG.E{} {}, {}", mem_suffix(mem), addr(a, off), reg(data)),
         Op::Exit | Op::ExitWith { .. } => "EXIT".into(),
+        Op::Fswzadd { d, a, b, ops } => {
+            // P is +, N is -, for each operand of each lane.
+            let sign: String = (0..4).map(|k| ["PP", "PN", "NP", "ZP"][ops as usize >> (6 - 2 * k) & 3]).collect();
+            alloc::format!("FSWZADD {}, {}, {}, {sign}", reg(d), reg(a), reg(b))
+        }
         Op::Ald { d, addr } => alloc::format!("ALD {}, a[{:#x}]", reg(d), addr),
-        Op::Ast { data, addr, words } => alloc::format!("AST a[{:#x}], {}, {}", addr, reg(data), words),
-        Op::Ipa { d, addr, constant } => alloc::format!("IPA{} {}, a[{:#x}]", if constant { ".CONSTANT" } else { "" }, reg(d), addr),
-        Op::Kil => "KIL".into(),
+        Op::Ast { data, addr, words } => alloc::format!("AST{} a[{:#x}], {}", ["", ".64", ".96", ".128"][words as usize - 1 & 3], addr, reg(data)),
+        Op::Ipa { d, addr, constant } => alloc::format!("IPA{} {}, a[{:#x}]", if constant { ".CONSTANT" } else { ".PASS" }, reg(d), addr),
+        Op::Kil => "KILL".into(),
         Op::MovOut { slot, s } => alloc::format!("MOV R{slot}, {}", reg(s)),
         Op::Bra { rel } => alloc::format!("BRA {:#x}", (pc as i64 + 16 + rel) as u64),
         Op::Nop => "NOP".into(),
@@ -1979,7 +2007,7 @@ pub fn text(i: &Instr, pc: u64) -> String {
         Op::Stl { addr: a, data, off } => alloc::format!("STL {}, {}", saddr(a, off), reg(data)),
         Op::Tex { d, d2, a, b, cb, op, dim, offset } => {
             let name = match op {
-                TexOp::Sample | TexOp::SampleLod => "TEX",
+                TexOp::Sample | TexOp::SampleLod | TexOp::SampleAuto | TexOp::SampleBias => "TEX",
                 TexOp::Fetch | TexOp::FetchLod => "TLD",
                 TexOp::Gather(_) => "TLD4",
                 TexOp::Grad => "TXD",
@@ -1988,7 +2016,8 @@ pub fn text(i: &Instr, pc: u64) -> String {
                 TexOp::Sample | TexOp::Fetch => ".LZ",
                 TexOp::SampleLod | TexOp::FetchLod => ".LL",
                 TexOp::Gather(c) => [".R", ".G", ".B", ".A"][c as usize & 3],
-                TexOp::Grad => "",
+                TexOp::SampleBias => ".LB",
+                TexOp::SampleAuto | TexOp::Grad => "",
             };
             let scr = if op.scalar(dim, offset) { ".SCR" } else { "" };
             let off = if offset { ".AOFFI" } else { "" };

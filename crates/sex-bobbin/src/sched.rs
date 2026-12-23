@@ -55,7 +55,7 @@ enum Writer {
 
 fn writer(op: &Op) -> Writer {
     match op {
-        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } => Writer::Fp32,
+        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fswzadd { .. } => Writer::Fp32,
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => Writer::Mma,
         _ => Writer::Other,
     }
@@ -488,7 +488,7 @@ fn expected_latency<R: Copy>(op: &OpR<R>, load: u32) -> u32 {
         OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         o if o.variable_latency() => 20,
-        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } => 4,
+        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fswzadd { .. } => 4,
         // HADD2.F32 / F2FP.F16.F32: ptxas leaves 6 cycles before the first use.
         OpR::ImadWide { .. }
         | OpR::ImadWideCb { .. }

@@ -45,3 +45,14 @@ fn compute_shaders_stay_out() {
     assert!(compile_graphics(&samples::vector_add(), &Options::default()).is_err());
     assert!(sex_bobbin::compile(&samples::scene_vert()).is_err());
 }
+
+#[test]
+fn a_fragment_shader_takes_levels_and_slopes_from_its_neighbours() {
+    let k = compile_graphics(&samples::textured_frag(), &Options::default()).unwrap();
+    keep("textured_frag", &k);
+    assert!(k.io.color && k.io.depth);
+    assert_eq!(k.io.inputs.iter().find(|i| i.0 == 0x90).map(|i| i.1), Some(Spread::Screen));
+    let count = |f: &dyn Fn(&sm86::Op) -> bool| k.code.iter().filter(|i| f(&i.op)).count();
+    assert_eq!(count(&|o| matches!(o, sm86::Op::Fswzadd { .. })), 6);
+    assert_eq!(count(&|o| matches!(o, sm86::Op::Tex { op: sm86::TexOp::SampleBias, .. })), 1);
+}

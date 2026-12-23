@@ -3028,6 +3028,36 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 })?;
                 l.vals.insert(arg(1)?, v);
             }
+            // The difference to the neighbour across (or down); every kind of derivative
+            // is taken as finely as this.
+            op::DPDX..=op::FWIDTH_COARSE => {
+                if l.stage != Stage::Fragment {
+                    return Err(Error::Shape("derivative outside a fragment shader"));
+                }
+                let v = l.get(arg(2)?)?;
+                let v = l.lanes(v, v, |l, x, _| {
+                    let b = l.reg(x)?;
+                    let mut slope = |lane: u8, ops: u8| {
+                        let (a, d) = ((l.val(1), 0), (l.val(1), 0));
+                        l.emit(OpR::ShflBfly { d: a, a: b, lane });
+                        l.emit(OpR::Fswzadd { d, a, b, ops });
+                        d
+                    };
+                    Ok(Val::R(match (opc - op::DPDX) % 3 {
+                        0 => slope(1, 0b01_10_01_10),
+                        1 => slope(2, 0b01_01_10_10),
+                        _ => {
+                            let (x, y) = (slope(1, 0b01_10_01_10), slope(2, 0b01_01_10_10));
+                            let size = |l: &mut Lower, s: VReg| unary(l, Val::R(s), |d, s| OpR::Lop3 { d, a: s, b: SrcR::Imm(0x7fff_ffff), c: VRZ, lut: 0xc0 });
+                            let (x, y) = (size(l, x)?, size(l, y)?);
+                            let d = (l.val(1), 0);
+                            l.emit(OpR::Fadd { d, a: x, b: SrcR::Reg(y), neg_b: false });
+                            d
+                        }
+                    }))
+                })?;
+                l.vals.insert(arg(1)?, v);
+            }
             op::IS_NAN | op::IS_INF => {
                 let x = l.get(arg(2)?)?;
                 let r = l.reg(x)?;
@@ -3549,6 +3579,7 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::S2r { .. }
                 | OpR::Ald { .. }
                 | OpR::Ipa { .. }
+                | OpR::Fswzadd { .. }
                 | OpR::Ldg { .. }
                 | OpR::Lds { .. }
                 | OpR::Isetp { .. }

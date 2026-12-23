@@ -69,6 +69,7 @@ pub(super) fn kind_of(l: &Lower, ty: u32) -> Result<(ImageKind, TexDim), Error> 
 }
 
 /// Image operand bits (SPIR-V 3.14).
+const BIAS: u32 = 1;
 const LOD: u32 = 2;
 const GRAD: u32 = 4;
 const CONST_OFFSET: u32 = 8;
@@ -125,6 +126,19 @@ pub(super) fn lower(l: &mut Lower, opc: u16, a: &[u32]) -> Result<bool, Error> {
                 let offset = o.packed(l, 4)?;
                 texture(l, a, slot, dim, p, lod, offset, op)?;
             }
+        }
+        op::IMAGE_SAMPLE_IMPLICIT_LOD => {
+            let (slot, dim) = image_of(l, arg(2)?)?;
+            let p = Place::sampled(l, arg(3)?, dim)?;
+            let o = Operands::parse(l, a.get(4..).unwrap_or(&[]))?;
+            let offset = o.packed(l, 4)?;
+            // Only fragment shaders have neighbours to choose a level by.
+            let (op, bias) = match (l.stage, o.bias) {
+                (Stage::Fragment, None) => (TexOp::SampleAuto, None),
+                (Stage::Fragment, bias) => (TexOp::SampleBias, bias),
+                _ => (TexOp::Sample, None),
+            };
+            texture(l, a, slot, dim, p, bias, offset, op)?;
         }
         op::IMAGE_FETCH => {
             let (slot, dim) = image_of(l, arg(2)?)?;
@@ -454,6 +468,7 @@ fn result(l: &mut Lower, a: &[u32], r: [VReg; 4]) -> Result<(), Error> {
 
 #[derive(Default)]
 struct Operands {
+    bias: Option<Val>,
     lod: Option<Val>,
     /// Ids of the derivatives across and down.
     grad: Option<(u32, u32)>,
@@ -467,14 +482,17 @@ impl Operands {
     fn parse(l: &Lower, a: &[u32]) -> Result<Operands, Error> {
         let mut o = Operands::default();
         let Some((&mask, mut rest)) = a.split_first() else { return Ok(o) };
-        if mask & !(LOD | GRAD | CONST_OFFSET | OFFSET | CONST_OFFSETS | FLAGS | SCOPED) != 0 {
-            return Err(Error::Shape("image operand (bias, sample or least level)"));
+        if mask & !(BIAS | LOD | GRAD | CONST_OFFSET | OFFSET | CONST_OFFSETS | FLAGS | SCOPED) != 0 {
+            return Err(Error::Shape("image operand (sample or least level)"));
         }
         let mut next = || {
             let (&id, r) = rest.split_first().ok_or(Error::Truncated)?;
             rest = r;
             Ok::<u32, Error>(id)
         };
+        if mask & BIAS != 0 {
+            o.bias = Some(l.get(next()?)?);
+        }
         if mask & LOD != 0 {
             o.lod = Some(l.get(next()?)?);
         }

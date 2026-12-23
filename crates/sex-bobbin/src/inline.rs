@@ -50,7 +50,7 @@ pub fn names_id(o: u16, a: &[u32], k: usize) -> bool {
         op::COMPOSITE_INSERT | op::VECTOR_SHUFFLE => k < 4,
         op::EXT_INST => k != 3,
         // The image operands' mask.
-        op::IMAGE_SAMPLE_EXPLICIT_LOD | op::IMAGE_FETCH | op::IMAGE_READ => k != 4,
+        op::IMAGE_SAMPLE_IMPLICIT_LOD | op::IMAGE_SAMPLE_EXPLICIT_LOD | op::IMAGE_FETCH | op::IMAGE_READ => k != 4,
         op::IMAGE_GATHER => k != 5,
         op::IMAGE_WRITE => k != 3,
         // The group operation.
