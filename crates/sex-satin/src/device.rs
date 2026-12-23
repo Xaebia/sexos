@@ -287,6 +287,34 @@ impl Commands {
         Ok(())
     }
 
+    /// [`Commands::dispatch`] with descriptor sets: `sets[s][b]` is binding `b` of set
+    /// `s`, placed in the root-table slot the kernel gave it ([`Kernel::slot`]).
+    /// Bindings the kernel does not read are ignored.
+    pub fn dispatch_sets<Q: Queue>(
+        &mut self,
+        dev: &mut Device<Q>,
+        p: &Pipeline,
+        sets: &[&[&Buffer]],
+        push_words: &[u32],
+        groups: [u32; 3],
+    ) -> Result<(), Error> {
+        let mut slots: Vec<Option<&Buffer>> = Vec::new();
+        for &(set, binding, slot) in &p.kernel.sets {
+            let b = *sets.get(set as usize).and_then(|s| s.get(binding as usize)).ok_or(Error::Bindings)?;
+            if slots.len() <= slot as usize {
+                slots.resize(slot as usize + 1, None);
+            }
+            slots[slot as usize] = Some(b);
+        }
+        // Slots the kernel never reads still need a valid (aligned) entry.
+        let fill = slots.iter().flatten().next().copied();
+        let mut flat: Vec<&Buffer> = Vec::with_capacity(slots.len());
+        for s in &slots {
+            flat.push(s.or(fill).ok_or(Error::Bindings)?);
+        }
+        self.dispatch(dev, p, &flat, push_words, groups)
+    }
+
     /// `vkCmdPipelineBarrier` (compute to compute): later work starts only after
     /// everything before has finished and its writes are visible.
     pub fn barrier(&mut self) -> Result<(), Error> {

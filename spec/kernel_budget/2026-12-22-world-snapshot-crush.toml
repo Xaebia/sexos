@@ -1,0 +1,2 @@
+change = -346
+reason = "Lowered. SYS_WORLD rewritten (issue 1668): the frame ledger, the TaskContext copy and the switch_to path are gone. Sharing is read from the two leaf tables, and a world is entered by writing the syscall's own saved registers back. FORK and SWITCH are included."

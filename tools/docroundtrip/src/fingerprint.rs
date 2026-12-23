@@ -16,6 +16,7 @@ const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const S: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
 pub struct Package { files: BTreeMap<String, Vec<u8>> }
 
@@ -73,6 +74,34 @@ fn child<'a>(n: &roxmltree::Node<'a, 'a>, ns: &str, name: &str) -> Option<roxmlt
 fn snip(s: &str) -> String { s.chars().take(24).collect::<String>().trim().to_string() }
 fn norm_space(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
 fn push(f: &mut Facts, k: &'static str, v: String) { f.entry(k).or_default().push(v); }
+
+/// A chart part's content: the kind of each plot, its series names, categories and
+/// numbers (the cached values Office shows before it opens the workbook).
+fn chart_facts(pkg: &Package, part: &str, owner: &str, f: &mut Facts) {
+    push(f, "charts", format!("{owner} chart"));
+    let Some(x) = pkg.text(part) else { return };
+    let Some(d) = parse(&x) else { return };
+    let Some(plot) = d.descendants().find(|n| is(n, C, "plotArea")) else { return };
+    for (pi, kind) in plot.children().filter(|n| n.is_element() && n.tag_name().namespace() == Some(C) && n.tag_name().name().ends_with("Chart")).enumerate() {
+        let k = kind.tag_name().name();
+        let dir = kind.children().find(|n| is(n, C, "barDir")).and_then(|n| n.attribute("val")).unwrap_or("");
+        push(f, "chart data", format!("{owner} plot {pi} {k} {dir}"));
+        for (si, ser) in kind.children().filter(|n| is(n, C, "ser")).enumerate() {
+            let pts = |name: &str| -> Vec<String> {
+                ser.children().find(|n| is(n, C, name)).map(|n| n.descendants().filter(|p| is(p, C, "pt")).map(|p| {
+                    let v = p.children().find(|v| is(v, C, "v")).and_then(|v| v.text()).unwrap_or("").trim().to_string();
+                    let v = v.parse::<f64>().map(|x| format!("{x:.6}")).unwrap_or(v);
+                    format!("{}={v}", p.attribute("idx").unwrap_or("?"))
+                }).collect()).unwrap_or_default()
+            };
+            let tx = ser.children().find(|n| is(n, C, "tx")).map(|t| t.descendants().filter(|v| is(v, C, "v")).filter_map(|v| v.text()).collect::<String>()).unwrap_or_default();
+            push(f, "chart data", format!("{owner} plot {pi} series {si} name {}", snip(&tx)));
+            for v in pts("val").into_iter().chain(pts("yVal")) { push(f, "chart data", format!("{owner} plot {pi} series {si} value {v}")); }
+            for v in pts("xVal") { push(f, "chart data", format!("{owner} plot {pi} series {si} x {v}")); }
+            if si == 0 { for v in pts("cat") { push(f, "chart data", format!("{owner} plot {pi} category {v}")); } }
+        }
+    }
+}
 /// "On" unless val is 0/false/off.
 fn on(n: &roxmltree::Node) -> bool { !matches!(wattr(n, W, "val"), Some("0" | "false" | "off" | "none")) }
 
@@ -241,7 +270,7 @@ pub fn xlsx(pkg: &Package) -> Result<Facts, String> {
                 if let Some(t) = pkg.text(rel).and_then(|x| parse(&x).map(|d| (d.root_element().attribute("displayName").unwrap_or("?").to_string(), d.root_element().attribute("ref").unwrap_or("?").to_string()))) { push(&mut f, "tables", format!("{name} table {} {}", t.0, t.1)); }
             }
             if rel.contains("/drawings/") {
-                for dr in pkg.rels(rel).values() { if dr.contains("/charts/") { push(&mut f, "charts", format!("{name} chart")); } else if dr.contains("/media/") { push(&mut f, "images", format!("{name} picture")); } }
+                for dr in pkg.rels(rel).values() { if dr.contains("/charts/") { chart_facts(pkg, dr, &name, &mut f); } else if dr.contains("/media/") { push(&mut f, "images", format!("{name} picture")); } }
             }
         }
     }
@@ -323,7 +352,7 @@ pub fn pptx(pkg: &Package) -> Result<Facts, String> {
             }
         }
         for rel in pkg.rels(part).values() {
-            if rel.contains("/charts/") { push(&mut f, "charts", format!("{n} chart")); }
+            if rel.contains("/charts/") { chart_facts(pkg, rel, &format!("slide {n}"), &mut f); }
             if rel.contains("notesSlide") {
                 if let Some(nd) = pkg.text(rel) {
                     if let Some(nd) = parse(&nd) {

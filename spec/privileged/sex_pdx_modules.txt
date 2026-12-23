@@ -60,3 +60,4 @@ usb_uvc
 virtio
 vm
 web
+world_snapshot
