@@ -234,13 +234,69 @@ mod tests {
         assert_eq!(ago(1_795_945_995, 1_795_945_995 + 86_400), "Yesterday");
         assert_eq!(ago(1_700_000_000, 1_795_945_995), "14.11.2023");
     }
+    #[test]
+    fn nvk_capability_epoch_decode() {
+        assert!(decode_nvk_epoch_live(0x4b10_0000_0000_0001));
+        assert!(!decode_nvk_epoch_live(0x4b10_0000_0000_0000));
+        assert!(!decode_nvk_epoch_live(0));
+        assert!(!decode_nvk_epoch_live(u64::MAX));
+    }
 }
 
-/// Whether a model on this computer runs on its processor. On SexOS it does until
-/// Zebra drives the graphics card; a PC's Zebra may use its GPU.
+/// Tag placed in the upper 16 bits of a valid `NVK_CAPABILITY_OP` reply for `NVK_CAP_SERVICE_EPOCH`.
+const NVK_CAP_EPOCH_TAG: u64 = 0x4b10_0000_0000_0000;
+const NVK_CAP_VALUE_MASK: u64 = 0x0000_ffff_ffff_ffff;
+
+pub(crate) fn decode_nvk_epoch_live(reply: u64) -> bool {
+    (reply & !NVK_CAP_VALUE_MASK) == NVK_CAP_EPOCH_TAG && (reply & NVK_CAP_VALUE_MASK) != 0
+}
+
+/// Probes SexOS's `sexgpu-nv` (PD53) service over the existing `NVK_CAPABILITY_OP`
+/// contract to check whether the NVIDIA RTX GPU is live. On non-SexOS hosts, returns
+/// `false` so host runs never falsely claim SexOS RTX hardware verification.
+pub fn probe_rtx_ready() -> bool {
+    #[cfg(target_os = "hermit")]
+    {
+        use sex_std::sex_pdx::nvidia_gpu::{
+            NVK_CAPABILITY_OP, NVK_CAPABILITY_VERSION, NVK_CAP_SERVICE_EPOCH, SWEEP_SLOT,
+        };
+        sex_std::sex_pdx::pdx_call_checked(
+            SWEEP_SLOT,
+            NVK_CAPABILITY_OP,
+            NVK_CAPABILITY_VERSION,
+            NVK_CAP_SERVICE_EPOCH,
+            0,
+        )
+        .ok()
+        .is_some_and(decode_nvk_epoch_live)
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        false
+    }
+}
+
+/// Reads the system-wide `zebra.rtx_backend` preference (`sex_config::id::ZEBRA_RTX_BACKEND`):
+/// `0 = auto`, `1 = rtx`, `2 = cpu`.
+pub fn zebra_rtx_backend_pref() -> i32 {
+    #[cfg(target_os = "hermit")]
+    {
+        sex_std::sex_app::settings::get(sex_std::sex_app::settings::id::ZEBRA_RTX_BACKEND)
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        if std::env::var_os("VEGAVIS_CPU").is_some() { 2 } else { 0 }
+    }
+}
+
+/// Whether a model on this computer runs on its processor. On SexOS, this clears once
+/// `sexgpu-nv` reports a live RTX GPU service and `zebra.rtx_backend` is not forced to CPU.
 pub fn models_on_cpu() -> bool {
     #[cfg(target_os = "hermit")]
-    return true;
+    {
+        zebra_rtx_backend_pref() == 2 || !probe_rtx_ready()
+    }
     // A PC test can say otherwise: VEGAVIS_CPU=1.
     #[cfg(not(target_os = "hermit"))]
     std::env::var_os("VEGAVIS_CPU").is_some()

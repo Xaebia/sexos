@@ -8,6 +8,7 @@
 //! `run +net vegavis` on SexOS. On a host, `cargo run -p vegavis -- shot.png` paints a
 //! sample chat into a PNG (the same drawing the program does).
 mod app;
+pub(crate) mod bench_log;
 pub(crate) mod context_budget;
 pub(crate) mod gguf_loader;
 mod hub;
@@ -19,6 +20,7 @@ mod qlue;
 pub(crate) mod quant_matmul;
 pub(crate) mod skills;
 mod soma;
+pub(crate) mod soma_models;
 pub(crate) mod store;
 pub(crate) mod tool_planner;
 
@@ -48,12 +50,25 @@ fn main() {
             None => {
                 let started = std::time::Instant::now();
                 let mut a = app::App::new(true);
-                // `vegavis --server=http://HOST:PORT/v1 [--model=ID] [CHAT.vegavis]`: the OTA
-                // test and Spindle can point it at a server without opening Settings.
+                // `vegavis --server=http://HOST:PORT/v1 [--model=ID] [--soma-dir=DIR] [--quant=Q] [--rtx|--cpu] [--ask=Q] [CHAT.vegavis]`:
+                // the x17 check and Spindle can point it at a server or SOMA model folder without opening Settings.
+                let mut soma_dir_changed = false;
+                let mut quant_pref: Option<String> = None;
                 for arg in std::env::args().skip(1) {
                     if let Some(url) = arg.strip_prefix("--server=") { a.set_server(url); }
+                    else if let Some(dir) = arg.strip_prefix("--soma-dir=") { a.settings.soma_dir = dir.into(); soma_dir_changed = true; }
+                    else if let Some(q) = arg.strip_prefix("--quant=") { quant_pref = Some(q.into()); }
+                    else if arg == "--rtx" || arg == "--backend=rtx" { a.settings.zebra_rtx = true; }
+                    else if arg == "--cpu" || arg == "--backend=cpu" { a.settings.zebra_rtx = false; }
                     else if let Some(m) = arg.strip_prefix("--model=") { a.settings.model = m.into(); let _ = a.settings.save(); }
                     else if !arg.starts_with("--") { a.open_path(&arg); }
+                }
+                if soma_dir_changed { a.refresh_soma_models(); }
+                if let Some(q) = quant_pref {
+                    let vram = a.settings.vram_gb.map(|g| (f64::from(g) * (1u64 << 30) as f64) as u64).unwrap_or(soma_models::DEFAULT_RTX_VRAM_BYTES);
+                    if let Some(idx) = soma_models::pick_best_model(&a.soma_models, vram, Some(&q)) {
+                        a.select_soma_model(idx);
+                    }
                 }
                 platform::log(&format!("[vegavis.ready] ms={}", started.elapsed().as_millis()));
                 ui.ctx().request_repaint();
