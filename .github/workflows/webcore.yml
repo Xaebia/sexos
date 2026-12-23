@@ -64,8 +64,9 @@ jobs:
         set -o pipefail
         WEBCORE_KEEP_GOING=1 bash ports/webkit/build_webcore.sh "$RUNNER_TEMP/webkit" 2>&1 | tee "$RUNNER_TEMP/webcore-build.log" | tail -n 400
     - name: FFmpeg for programs (what the system's CI built; Prism's video and sound)
-      # Restored only: without it Prism still builds and tells pages no stream can play.
-      uses: actions/cache/restore@v4
+      # Built by the next step when the cache has none.
+      id: ffmpeg
+      uses: actions/cache@v4
       with:
         path: |
           target/ffmpeg/lib
@@ -78,6 +79,14 @@ jobs:
           target/ffmpeg/source-pin
           target/ffmpeg/sexos-build-scripts
         key: ffmpeg-false-${{ hashFiles('scripts/build_ffmpeg.sh', 'scripts/build_dav1d.sh', 'scripts/build_shine.sh', 'scripts/build_libvpx.sh', 'scripts/build_libaom.sh', 'scripts/build_x264.sh') }}
+    - name: Build FFmpeg when the cache had none
+      if: steps.ffmpeg.outputs.cache-hit != 'true'
+      # Without it Prism still builds and tells pages no stream can play.
+      continue-on-error: true
+      run: |
+        bash scripts/ci/apt_install.sh nasm yasm
+        FFMPEG_RECORDING=0 bash scripts/build_ffmpeg.sh
+        cat scripts/build_ffmpeg.sh scripts/build_dav1d.sh scripts/build_shine.sh scripts/build_libvpx.sh scripts/build_libaom.sh scripts/build_x264.sh | sha256sum | cut -d' ' -f1 > target/ffmpeg/sexos-build-scripts
     - name: Build Prism (the Rust window around the engine)
       run: |
         if [ -f target/ffmpeg/lib/libavcodec.a ]; then echo "[prism.build] with FFmpeg"; export SEXOS_FFMPEG_PROFILE=0; else echo "[prism.build] no FFmpeg restored: media is refused in this build"; fi
