@@ -183,6 +183,7 @@ mod spotlight{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){} pu
 // Frosted panels (S6b): no popup shows in this fixture, so no body is repainted under one.
 fn glass_body(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:Plan){}
 mod program_tray{pub fn draw(_:*mut u32,_:usize,_:usize,_:usize,_:u32,_:usize){}}
+mod organza_out{pub fn begin(_:*mut u32,_:usize,_:usize){}pub fn finish(_:Option<u8>){}}
 /// Host double: no exclusive full-screen program in these cases.
 fn paint_fullscreen(_:*mut u32,_:usize,_:usize,_:&scene::SceneSnapshot,_:bool)->bool{false}
 fn motion_place(_:&mut scene::SceneSnapshot){}

@@ -35,6 +35,7 @@ members = [
     "crates/organza",
     "apps/organza-check",
     "apps/bobbinrun",
+    "apps/gpufault",
     "apps/ozakirun",
     "apps/bobbinsuite",
     "apps/jot",

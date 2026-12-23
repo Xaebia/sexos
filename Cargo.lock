@@ -5817,6 +5817,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpufault"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
+]
+
+[[package]]
 name = "grep"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12977,6 +12987,7 @@ name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
  "harness",
+ "organza",
  "sex-font",
  "sex-gpu-amd",
  "sex-gpu-intel",
@@ -13055,6 +13066,7 @@ name = "sexgpu-nv"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
+ "organza",
  "sex-gpu-nv",
  "sex-pdx",
  "sha2 0.10.9",

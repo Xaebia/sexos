@@ -178,7 +178,7 @@ jobs:
     - name: Ruffle, the shared context menu (wire, layout, keyboard and pointer navigation) on the host
       run: cargo test --locked -p sex-pdx --test ruffle
     - name: GPU service sender rule (Spindle reaches only telemetry) on the host
-      run: cargo test --locked -p sex-pdx --test nvk_sender
+      run: cargo test --locked -p sex-pdx --test nvk_sender --test front_program
     - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
       run: bash scripts/driver_sdk_host_gate.sh
     - name: USB isochronous endpoints and UVC camera detection on the host

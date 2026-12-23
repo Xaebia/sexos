@@ -244,7 +244,7 @@ fn lend(caps: &Backend, pd: &crate::capability::ProtectionDomain, vm: u64, va: u
     frames.try_reserve(pages as usize).map_err(|_| abi::EXHAUSTED)?;
     // The program table first, then the VMs (the order `denim_out`, `code` and `retire`
     // take them in), and both held until the loans are recorded.
-    crate::app_resources::heap_frames(pd, va, pages as usize, access & abi::WRITE != 0, &mut frames, |frames| {
+    crate::app_resources::heap_frames(pd, 0, va, pages as usize, access & abi::WRITE != 0, &mut frames, |frames| {
         let mut m = VMS.lock();
         let vm = find(&mut m, pd.id, vm)?;
         for (n, &frame) in frames.iter().enumerate() {
