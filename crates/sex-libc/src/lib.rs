@@ -85,7 +85,11 @@ pub fn set_log(sink: fn(&[u8])) {
 }
 
 /// Sets the log only if the program set none: for a library that links C code.
+/// Does nothing in a sex-std program: its log already goes to standard error.
 pub fn set_log_default(sink: fn(&[u8])) {
+    #[cfg(target_os = "hermit")]
+    { let _ = sink; }
+    #[cfg(not(target_os = "hermit"))]
     unsafe { if (*core::ptr::addr_of!(LOG)).is_none() { LOG = Some(sink) } };
 }
 
@@ -107,7 +111,11 @@ pub fn set_exit(exit: fn(c_int) -> !) {
 }
 
 /// Sets the exit only if the program set none.
+/// Does nothing in a sex-std program: its exit and abort are std's.
 pub fn set_exit_default(exit: fn(c_int) -> !) {
+    #[cfg(target_os = "hermit")]
+    { let _ = exit; }
+    #[cfg(not(target_os = "hermit"))]
     unsafe { if (*core::ptr::addr_of!(EXIT)).is_none() { EXIT = Some(exit) } };
 }
 
