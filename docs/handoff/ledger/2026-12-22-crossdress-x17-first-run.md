@@ -39,3 +39,10 @@ bare driver lacks (the bridge answers: no layers). Both games then stopped in
 multiple of NVK's 16-byte buffer alignment, and the CPU-image path passes a size
 alignment of 1. On SexOS it is now whole pages (ports/mesa patch). Every earlier
 check used 624x358, whose size happens to divide.
+
+VKD3D found no physical device on the x17: SDL's Direct3D 12 renderer holds a DXGI
+(DXVK) Vulkan instance while VKD3D makes its own, and the NVK client allowed one GPU
+session per program, so the second instance saw no GPU. The session is now shared by
+a program's instances (counted opens, ports/mesa/winsys/sexos_nvk_pdx.c). Still a
+limit: two Vulkan devices alive at once in one program would both hand out the same
+address range.

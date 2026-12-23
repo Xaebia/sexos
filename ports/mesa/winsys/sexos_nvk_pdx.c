@@ -24,6 +24,7 @@ struct context_row {
 
 struct client {
    uint64_t epoch;
+   uint32_t opens; /* Vulkan instances that hold the session */
    struct context_row contexts[MAX_CONTEXTS];
 };
 
@@ -113,8 +114,14 @@ static enum sexos_nvk_status
 pdx_open(void *user, struct sexos_nvk_device_facts *facts)
 {
    struct client *c = user;
-   if (c->epoch)
-      return SEXOS_NVK_BUSY; /* one session per program */
+   /* One session per program, shared by all its Vulkan instances: a program
+    * with Direct3D layers has one for DXGI and one for the device at once. */
+   if (c->epoch) {
+      if (!read_facts(c->epoch, facts))
+         return SEXOS_NVK_INVALID;
+      c->opens++;
+      return SEXOS_NVK_OK;
+   }
    uint64_t epoch;
    enum sexos_nvk_status s = call(SEXOS_NVK3_OPEN, 0, 0, CALL_TIMEOUT_MS, &epoch);
    if (s != SEXOS_NVK_OK)
@@ -124,6 +131,7 @@ pdx_open(void *user, struct sexos_nvk_device_facts *facts)
       return SEXOS_NVK_INVALID;
    }
    c->epoch = epoch;
+   c->opens = 1;
    return SEXOS_NVK_OK;
 }
 
@@ -131,6 +139,12 @@ static void
 pdx_close(void *user)
 {
    struct client *c = user;
+   /* Each holder destroys its own contexts before it closes. */
+   if (c->opens > 1) {
+      c->opens--;
+      return;
+   }
+   c->opens = 0;
    if (c->epoch)
       call(SEXOS_NVK3_CLOSE, c->epoch, 0, CALL_TIMEOUT_MS, NULL);
    c->epoch = 0;
