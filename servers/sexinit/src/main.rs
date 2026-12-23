@@ -21,8 +21,8 @@ extern crate alloc;
 
 use core::panic::PanicInfo;
 use sex_init::{
-    default_sexos_table, plan_boot_waves, Doctor, ServiceState, ServiceTable, Supervisor,
-    SupervisorAction,
+    audit_table, capability_for, default_sexos_table, non_restartable_drivers, plan_boot_waves,
+    restartable_drivers, Doctor, ServiceState, ServiceTable, Supervisor, SupervisorAction,
 };
 use sex_pdx::{
     display_boot, get_ticks, pdx_reply, pdx_try_listen_raw, serial_println, sys_set_state,
@@ -173,6 +173,15 @@ fn handle_message(
             if !table.contains(name) {
                 return 0;
             }
+            if let Some(cap) = capability_for(name) {
+                if !cap.hot_restartable {
+                    serial_println!(
+                        "[sexinit.restart.unsupported] service={} pd={} reason={}",
+                        name, pd_id, cap.notes
+                    );
+                    return 0;
+                }
+            }
             let _ = sup.request_restart(name);
             serial_println!("[sexinit.restart] service={} pd={}", name, pd_id);
             1
@@ -225,6 +234,20 @@ pub extern "C" fn _start() -> ! {
         Err(errs) => {
             serial_println!("[sexinit.boot.plan.err] count={}", errs.len());
         }
+    }
+
+    let matrix_gaps = audit_table(&table);
+    serial_println!(
+        "[sexinit.matrix] restartable={} non_restartable={} gaps={}",
+        restartable_drivers().count(),
+        non_restartable_drivers().count(),
+        matrix_gaps.len()
+    );
+    for gap in matrix_gaps {
+        serial_println!(
+            "[sexinit.matrix.gap] service={} reason={}",
+            gap.service, gap.reason
+        );
     }
 
     // Seed initial running state for core Stage-0 domains already active at handoff.

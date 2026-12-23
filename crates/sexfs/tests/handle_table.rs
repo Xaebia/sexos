@@ -3,7 +3,7 @@
 extern crate alloc;
 #[path = "../../../servers/sexfiles/src/handle_table.rs"]
 mod handle_table;
-use handle_table::{Table, MAX};
+use handle_table::{epoch_seed, Table, MAX};
 
 #[test]
 fn a_closed_number_names_nothing_even_when_its_slot_is_reused() {
@@ -50,4 +50,20 @@ fn revoking_closes_what_is_named_and_keeps_the_rest() {
     assert_ne!(again, usb);
     assert_eq!(t.clear(), 2);
     assert_eq!((t.get(own), t.get(again), t.open()), (None, None, 0));
+}
+
+#[test]
+fn consecutive_restarts_at_same_tick_reject_all_prior_handles() {
+    let mut prior_handles = Vec::new();
+    for restart in 0u64..16 {
+        // Even if restart happens at the exact same tick (0) or 16384 ticks later,
+        // epoch_seed shifts the 14-bit generation space so prior handles remain dead.
+        let mut t = Table::new(epoch_seed(restart, 0));
+        let h = t.insert(restart).unwrap();
+        for &old in &prior_handles {
+            assert_ne!(h, old, "restart {restart} collided with prior handle {old:#x}");
+            assert_eq!(t.get(old), None, "stale handle {old:#x} accepted at restart {restart}");
+        }
+        prior_handles.push(h);
+    }
 }

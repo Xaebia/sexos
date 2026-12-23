@@ -11,6 +11,12 @@ const INDEX_BITS: u32 = 10;
 const GEN_MASK: u32 = (1 << (24 - INDEX_BITS)) - 1;
 pub const MAX: usize = (1 << INDEX_BITS) - 1;
 
+/// Mixes service restart count with ticks so consecutive restarts (even within the
+/// same millisecond or 16384 ticks apart) shift the 14-bit generation space (`gcd(257, 16384) = 1`).
+pub const fn epoch_seed(restarts: u64, ticks: u32) -> u32 {
+    (restarts as u32).wrapping_mul(257).wrapping_add(ticks)
+}
+
 struct Slot<N> { gen: u32, node: Option<N> }
 pub struct Table<N> { slots: Vec<Slot<N>>, open: usize, seed: u32 }
 

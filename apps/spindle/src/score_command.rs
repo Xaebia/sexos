@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `score [boot|mem|idle|power|frame|syscalls|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
+//! `score [boot|mem|idle|power|frame|syscalls|soak|launch NAME TAG|all]`: the x17 scoreboard's numbers, one
 //! machine-readable `score KIND key=value ...` line each, for `tools/bench/x17/run_sexos.py`
 //! (which drives this over the tether) and for the person reading along.
 //!
@@ -288,6 +288,84 @@ fn launch(args: &[u8], khz: u64, sb: &mut Scrollback) {
     say!(sb, "score launch name={} timeout_ms=15000 (no {} in the log)", core::str::from_utf8(name).unwrap_or("?"), core::str::from_utf8(tag).unwrap_or("?"));
 }
 
+fn soak_domain_totals() -> (u32, u64, u64) {
+    let mut domains = 0u32;
+    let mut pd_mem_pages = 0u64;
+    let mut handles = 0u64;
+    let mut cur = 0u32;
+    for _ in 0..256 {
+        let Some(pd) = system_stats::next(cur) else { break };
+        domains += 1;
+        if let Some(d) = system_stats::domain(pd) {
+            if d.pages != system_stats::UNKNOWN {
+                pd_mem_pages = pd_mem_pages.saturating_add(d.pages);
+            }
+        }
+        if let Some(org) = mesh_stats::organ(pd) {
+            handles = handles.saturating_add(org.capabilities);
+        }
+        cur = pd;
+    }
+    (domains, pd_mem_pages, handles)
+}
+
+fn service_restart_total() -> u64 {
+    let slots = [
+        sex_pdx::SLOT_DISPLAY,
+        sex_pdx::SLOT_STORAGE,
+        sex_pdx::SLOT_SHELL,
+        sex_pdx::SLOT_NET,
+        sex_pdx::SLOT_BELL,
+        sex_pdx::SLOT_LINEN,
+    ];
+    let mut total = 0u64;
+    for slot in slots {
+        if let Ok(state) = log::peer_state(slot) {
+            total = total.saturating_add(state.epoch.saturating_sub(1));
+        }
+    }
+    total
+}
+
+fn soak(sb: &mut Scrollback) {
+    let kern = system_stats::kernel().unwrap_or_default();
+    let ov = system_stats::overview().unwrap_or_default();
+    let pool = mesh_stats::memory().unwrap_or_default();
+    let (packed_pages, store_pages) = system_stats::packed(0).unwrap_or((0, 0));
+    let (domains, pd_mem_pages, handles) = soak_domain_totals();
+    let restarts = service_restart_total();
+    let open_fds = sex_pdx::pdx_call_checked(
+        sex_pdx::SLOT_STORAGE,
+        sex_pdx::fs::OP_OPEN_FD_COUNT,
+        0,
+        0,
+        0,
+    );
+    say!(
+        sb,
+        "score soak free_frames={} free_pages={} heap_kib={} heap_blocks={} lent_pages={} packed_pages={} store_pages={}",
+        kern.free_frames,
+        ov.free_pages,
+        kern.heap_used >> 10,
+        kern.heap_blocks,
+        pool.lent_pages,
+        packed_pages,
+        store_pages
+    );
+    match open_fds {
+        Ok(fds) => say!(
+            sb,
+            "score soak.domains domains={} pd_mem_pages={} handles={} open_fds={} restarts={}",
+            domains, pd_mem_pages, handles, fds, restarts
+        ),
+        Err(_) => say!(
+            sb,
+            "score soak.domains domains={} pd_mem_pages={} handles={} open_fds=na restarts={}",
+            domains, pd_mem_pages, handles, restarts
+        ),
+    }
+}
+
 pub fn command(args: &[u8], sb: &mut Scrollback) {
     let (kind, rest) = match args.iter().position(|b| *b == b' ') {
         Some(i) => (&args[..i], &args[i + 1..]),
@@ -300,6 +378,7 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
         b"power" => power(sb),
         b"frame" => frame(sb),
         b"syscalls" => syscalls(sb),
+        b"soak" | b"leak" => soak(sb),
         b"launch" => launch(rest, crate::sweep_command::calibrate_khz(), sb),
         b"" | b"all" => {
             let khz = crate::sweep_command::calibrate_khz();
@@ -309,9 +388,10 @@ pub fn command(args: &[u8], sb: &mut Scrollback) {
             power(sb);
             frame(sb);
             syscalls(sb);
+            soak(sb);
         }
         _ => {
-            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|syscalls|launch NAME TAG]");
+            sb.push(b"Usage: score [all|boot|mem|idle|power|frame|syscalls|soak|launch NAME TAG]");
             sb.push(b"  the x17 scoreboard's numbers (tools/bench/x17), one 'score ...' line each");
         }
     }

@@ -23,6 +23,8 @@ pub mod cli;
 pub mod config;
 pub mod dag;
 pub mod doctor;
+pub mod restart_matrix;
+pub mod soak_gate;
 pub mod supervisor;
 
 /// Canonical path of the declarative runit-style service & startup manifest.
@@ -63,6 +65,13 @@ pub use config::{
 };
 pub use dag::{plan_boot_waves, validate_table, BootPlan, BootWave, ValidationError};
 pub use doctor::{Diagnostic, Doctor, DoctorReport, IssueKind, RepairAction, Severity};
+pub use restart_matrix::{
+    audit_table, capability_for, format_matrix_report, non_restartable_drivers,
+    restartable_drivers, MatrixGap, RestartCapability, DRIVER_RESTART_MATRIX,
+};
+pub use soak_gate::{
+    LeakGate, LeakMetric, LeakReport, LeakSample, LeakThresholds, LeakViolation, MetricTrend,
+};
 pub use supervisor::{
     RuntimeRecord, ServiceState, Supervisor, SupervisorAction, DEFAULT_BACKOFF_MS,
     HEALTHY_UPTIME_RESET_MS, MAX_BACKOFF_MS,
