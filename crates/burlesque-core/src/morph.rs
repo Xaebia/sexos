@@ -462,7 +462,7 @@ fn element_fill_and_stroke(elem: &SlideElement) -> (Option<Color>, Option<Stroke
             }),
             0.0,
         ),
-        SlideElement::Image(_) => (None, None, 0.0),
+        SlideElement::Image(_) | SlideElement::Chart(_) => (None, None, 0.0),
     }
 }
 

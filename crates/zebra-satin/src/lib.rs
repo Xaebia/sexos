@@ -1,0 +1,705 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Zebra's passes on an NVIDIA Ampere GPU: Satin (driver core) runs the Vulkan compute
+//! kernels of xirtus/zebra `kernels/vulkan`, compiled here by Bobbin. The [`Platform`]
+//! gives the queue and memory: on the x17's RTX 3070 an NVK v3 session of `sexgpu-nv`
+//! (`apps/zebra`), in the tests Satin's simulated GA104.
+//!
+//! Layout. Weights, norms, activations and the f16 KV cache live in VRAM; the CPU
+//! reaches only two small host regions: the device's own (code, root tables, QMDs,
+//! push words, `x` in and logits out) and a 16 MiB staging area for uploads and KV
+//! read-backs, both moved by `copy.comp`.
+//!
+//! One token per pass: rms_norm, Q/K/V matvecs (+bias), Q/K norm, RoPE, KV store,
+//! attention, output matvec + residual, rms_norm, gate/up matvecs, SiLU*up, down
+//! matvec + residual; then the final norm and the output layer when logits are wanted.
+//! The matvecs dequantise in f32 (Q4_K, Q6_K), so the CPU's `--exact` mode is the
+//! reference. Dense llama/qwen2/qwen3 models with Q4_K/Q6_K matrices or `zebra import`'s MLX layouts (A4_64, Affine); anything else
+//! stays on the CPU.
+use std::sync::{Arc, Mutex};
+
+use sex_satin::device::{Buffer, Commands, Device, Pipeline};
+use sex_satin::device::Queue;
+use zebra::model::{Accel, Ffn, Model};
+use zebra::ops::{Mat, RopeKind};
+use zebra::quant::GgmlType;
+use zebra_cli::GpuBackend;
+
+const PAGE: u64 = 4096;
+/// Most positions a sequence holds (the KV cache is sized once, at load; 1024 keeps
+/// Llama 3.2 3B's 1.8 GB of weights and its KV cache inside lane 0's 2 GiB).
+const MAX_CTX: usize = 1024;
+/// Most tokens one `run` takes (they still go one pass each).
+const BATCH: usize = 64;
+const MAX_SM_COUNT: u32 = 40;
+
+macro_rules! spv {
+    ($n:literal) => {
+        include_bytes!(concat!("../../../crates/sex-satin/tests/zebra/", $n, ".spv"))
+    };
+}
+
+/// GPU memory: `va..va + bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub va: u64,
+    pub bytes: u64,
+}
+
+/// What a GPU gives the back end: one queue (CPU reads and writes reach its host
+/// memory) plus memory, all at fixed GPU addresses.
+pub trait Platform: Queue + Send + 'static {
+    /// `pages` of zeroed host memory the GPU reads and writes (and `Queue` reaches).
+    fn sysmem(&mut self, pages: u64) -> Result<Region, String>;
+    /// `pages` of device memory (only the GPU reaches it).
+    fn vram(&mut self, pages: u64) -> Result<Region, String>;
+    /// Pages of host memory for the device's own use (code, root tables, push words,
+    /// `x` in, logits out) and for staging uploads.
+    fn sizes(&self) -> (u64, u64) {
+        (2 * 4096, 4096)
+    }
+    /// A line for the log (the x17 records it).
+    fn log(&self, line: &str) {
+        eprintln!("{line}");
+    }
+    /// Milliseconds, for the load time.
+    fn now_ms(&self) -> u64 {
+        0
+    }
+    /// Memory pieces held (pins, VRAM allocations), for the log.
+    fn pieces(&self) -> usize {
+        0
+    }
+}
+
+struct Pipes {
+    rms_norm: Pipeline,
+    q4k: Pipeline,
+    q6k: Pipeline,
+    a4: Pipeline,
+    affine: Pipeline,
+    rope: Pipeline,
+    kv_store: Pipeline,
+    attention: Pipeline,
+    silu_mul: Pipeline,
+    add: Pipeline,
+    copy: Pipeline,
+}
+
+#[derive(Clone, Copy)]
+struct Wt {
+    buf: Buffer,
+    ty: GgmlType,
+    cols: u32,
+    rows: u32,
+}
+
+struct LayerW {
+    attn_norm: Buffer,
+    wq: Wt,
+    wk: Wt,
+    wv: Wt,
+    wo: Wt,
+    bq: Option<Buffer>,
+    bk: Option<Buffer>,
+    bv: Option<Buffer>,
+    q_norm: Option<Buffer>,
+    k_norm: Option<Buffer>,
+    ffn_norm: Buffer,
+    gate: Wt,
+    up: Wt,
+    down: Wt,
+}
+
+struct Acts {
+    x: Buffer,
+    xb: Buffer,
+    xb2: Buffer,
+    q: Buffer,
+    k: Buffer,
+    v: Buffer,
+    att: Buffer,
+    hb: Buffer,
+    hb2: Buffer,
+    sc: Buffer,
+    logits: Buffer,
+    kc: Buffer,
+    vc: Buffer,
+    /// Host side: one token's embedding in, logits out.
+    x_in: Buffer,
+    logits_out: Buffer,
+}
+
+struct Shape {
+    dim: usize,
+    layers: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    ff: usize,
+    vocab: usize,
+    rope_dim: usize,
+    rope_mode: u32,
+    eps: f32,
+    scale: f32,
+}
+
+impl Shape {
+    fn kvd(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+}
+
+/// Everything but the device, so a recording can borrow both.
+struct St {
+    pipes: Pipes,
+    staging: Region,
+    layers: Vec<LayerW>,
+    out_norm: Buffer,
+    output: Wt,
+    freqs: Buffer,
+    acts: Acts,
+    shape: Shape,
+}
+
+struct Inner<P: Platform> {
+    dev: Device<P>,
+    st: St,
+    /// A sequence holds the KV cache.
+    busy: bool,
+}
+
+// SAFETY: the raw pointers inside (ring and status pages of this program's own GPU
+// session) are only used under the backend's mutex.
+unsafe impl<P: Platform> Send for Inner<P> {}
+
+/// A bump allocator over one VRAM region.
+struct Vram {
+    region: Region,
+    used: u64,
+}
+
+impl Vram {
+    fn take(&mut self, bytes: usize) -> Result<Buffer, String> {
+        let bytes = (bytes as u64).max(4);
+        let at = (self.used + 255) & !255;
+        let end = at + bytes;
+        if end > self.region.bytes {
+            return Err(format!("VRAM plan short: {} of {} bytes", end, self.region.bytes));
+        }
+        self.used = end;
+        Ok(Buffer { va: self.region.va + at, bytes })
+    }
+}
+
+fn e<T: core::fmt::Debug>(what: &str) -> impl FnOnce(T) -> String + '_ {
+    move |x| format!("{what}: {x:?}")
+}
+
+fn groups(n: usize, per: usize) -> [u32; 3] {
+    [n.div_ceil(per) as u32, 1, 1]
+}
+
+
+
+impl St {
+    fn copy<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, dst: Buffer, src: Buffer, words: usize) -> Result<(), String> {
+        c.dispatch(dev, &self.pipes.copy, &[&dst, &src], &[words as u32], groups(words, 256)).map_err(e("copy"))
+    }
+
+    fn matvec<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, w: &Wt, x: &Buffer, y: &Buffer) -> Result<(), String> {
+        let p = match w.ty {
+            GgmlType::Q4_K => &self.pipes.q4k,
+            GgmlType::Q6_K => &self.pipes.q6k,
+            GgmlType::A4_64 => &self.pipes.a4,
+            GgmlType::Affine(a) => {
+                let push = [w.cols, w.rows, a.bits as u32, a.group as u32, a.head as u32];
+                return c.dispatch(dev, &self.pipes.affine, &[&w.buf, x, y], &push, groups(w.rows as usize, 4)).map_err(e("matvec"));
+            }
+            t => return Err(format!("matvec {t:?}")),
+        };
+        c.dispatch(dev, p, &[&w.buf, x, y], &[w.cols, w.rows], groups(w.rows as usize, 4)).map_err(e("matvec"))
+    }
+
+    fn norm<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, x: &Buffer, w: &Buffer, y: &Buffer, n: usize, vectors: usize) -> Result<(), String> {
+        let push = [n as u32, self.shape.eps.to_bits()];
+        c.dispatch(dev, &self.pipes.rms_norm, &[x, w, y], &push, [vectors as u32, 1, 1]).map_err(e("rms_norm"))
+    }
+
+    fn add<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, y: &Buffer, x: &Buffer, n: usize) -> Result<(), String> {
+        c.dispatch(dev, &self.pipes.add, &[y, x], &[n as u32], groups(n, 256)).map_err(e("add"))
+    }
+
+    /// Records one token's pass at `pos` (embedding already in `x_in`); with `logits`
+    /// the output layer too, its result copied to `logits_out`.
+    fn record<P: Platform>(&self, dev: &mut Device<P>, pos: usize, ctx: usize, logits: bool) -> Result<Commands, String> {
+        let s = &self.shape;
+        let a = &self.acts;
+        let (hd, kvd) = (s.head_dim, s.kvd());
+        let mut c = dev.commands();
+        self.copy(&mut c, dev, a.x, a.x_in, s.dim)?;
+        for (li, l) in self.layers.iter().enumerate() {
+            self.norm(&mut c, dev, &a.x, &l.attn_norm, &a.xb, s.dim, 1)?;
+            self.matvec(&mut c, dev, &l.wq, &a.xb, &a.q)?;
+            self.matvec(&mut c, dev, &l.wk, &a.xb, &a.k)?;
+            self.matvec(&mut c, dev, &l.wv, &a.xb, &a.v)?;
+            if let Some(b) = &l.bq {
+                self.add(&mut c, dev, &a.q, b, s.heads * hd)?;
+            }
+            if let Some(b) = &l.bk {
+                self.add(&mut c, dev, &a.k, b, kvd)?;
+            }
+            if let Some(b) = &l.bv {
+                self.add(&mut c, dev, &a.v, b, kvd)?;
+            }
+            if let Some(w) = &l.q_norm {
+                self.norm(&mut c, dev, &a.q, w, &a.q, hd, s.heads)?;
+            }
+            if let Some(w) = &l.k_norm {
+                self.norm(&mut c, dev, &a.k, w, &a.k, hd, s.kv_heads)?;
+            }
+            for (buf, heads) in [(&a.q, s.heads), (&a.k, s.kv_heads)] {
+                let push = [heads as u32, hd as u32, s.rope_dim as u32, pos as u32, s.rope_mode];
+                c.dispatch(dev, &self.pipes.rope, &[buf, &self.freqs], &push, groups(heads * s.rope_dim / 2, 64))
+                    .map_err(e("rope"))?;
+            }
+            let base = (li * ctx * kvd) as u32;
+            let push = [kvd as u32, base + (pos * kvd) as u32];
+            c.dispatch(dev, &self.pipes.kv_store, &[&a.k, &a.v, &a.kc, &a.vc], &push, groups(kvd, 64)).map_err(e("kv_store"))?;
+            let push = [hd as u32, (s.heads / s.kv_heads) as u32, kvd as u32, (pos + 1) as u32, ctx as u32, s.scale.to_bits(), base];
+            c.dispatch(dev, &self.pipes.attention, &[&a.q, &a.kc, &a.vc, &a.sc, &a.att], &push, [s.heads as u32, 1, 1])
+                .map_err(e("attention"))?;
+            self.matvec(&mut c, dev, &l.wo, &a.att, &a.xb2)?;
+            self.add(&mut c, dev, &a.x, &a.xb2, s.dim)?;
+            self.norm(&mut c, dev, &a.x, &l.ffn_norm, &a.xb, s.dim, 1)?;
+            self.matvec(&mut c, dev, &l.gate, &a.xb, &a.hb)?;
+            self.matvec(&mut c, dev, &l.up, &a.xb, &a.hb2)?;
+            c.dispatch(dev, &self.pipes.silu_mul, &[&a.hb, &a.hb2], &[s.ff as u32], groups(s.ff, 256)).map_err(e("silu_mul"))?;
+            self.matvec(&mut c, dev, &l.down, &a.hb, &a.xb2)?;
+            self.add(&mut c, dev, &a.x, &a.xb2, s.dim)?;
+        }
+        if logits {
+            self.norm(&mut c, dev, &a.x, &self.out_norm, &a.xb, s.dim, 1)?;
+            self.matvec(&mut c, dev, &self.output, &a.xb, &a.logits)?;
+            self.copy(&mut c, dev, a.logits_out, a.logits, s.vocab)?;
+        }
+        Ok(c)
+    }
+}
+
+impl<P: Platform> Inner<P> {
+    fn pass(&mut self, pos: usize, ctx: usize, x: &[f32], out: Option<&mut [f32]>) -> Result<(), String> {
+        let bits: Vec<u32> = x.iter().map(|v| v.to_bits()).collect();
+        let Inner { dev, st, .. } = self;
+        dev.write(&st.acts.x_in, 0, &bits).map_err(e("x_in"))?;
+        let c = st.record(dev, pos, ctx, out.is_some())?;
+        dev.submit(c).map_err(e("submit"))?;
+        if let Some(out) = out {
+            let mut w = vec![0u32; st.shape.vocab];
+            dev.read(&st.acts.logits_out, 0, &mut w).map_err(e("logits"))?;
+            for (o, w) in out.iter_mut().zip(w) {
+                *o = f32::from_bits(w);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_one(&mut self, dst: Buffer, src: Buffer, words: usize) -> Result<(), String> {
+        let Inner { dev, st, .. } = self;
+        let mut c = dev.commands();
+        st.copy(&mut c, dev, dst, src, words)?;
+        dev.submit(c).map_err(e("copy submit"))
+    }
+
+    /// Halves `[first, first + n)` of a cache (`kc` or `vc`) into `out`, through staging.
+    fn read_halves(&mut self, cache: Buffer, first: usize, n: usize, out: &mut Vec<u16>) -> Result<(), String> {
+        let staging = self.st.staging;
+        let mut done = 0;
+        while done < n {
+            // Whole words: `first` and the cache rows are even (kv_dim is).
+            let take = (n - done).min(staging.bytes as usize / 2);
+            let src = Buffer { va: cache.va + ((first + done) * 2) as u64, bytes: (take * 2) as u64 };
+            let dst = Buffer { va: staging.va, bytes: (take * 2) as u64 };
+            self.copy_one(dst, src, take.div_ceil(2))?;
+            let mut w = vec![0u32; take.div_ceil(2)];
+            self.dev.queue.read(staging.va, &mut w);
+            out.extend(w.iter().flat_map(|w| [*w as u16, (*w >> 16) as u16]).take(take));
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn write_halves(&mut self, cache: Buffer, first: usize, h: &[u16]) -> Result<(), String> {
+        let staging = self.st.staging;
+        let mut done = 0;
+        while done < h.len() {
+            let take = (h.len() - done).min(staging.bytes as usize / 2);
+            let part = &h[done..done + take];
+            let w: Vec<u32> = part.chunks(2).map(|c| c[0] as u32 | (c.get(1).copied().unwrap_or(0) as u32) << 16).collect();
+            self.dev.queue.write(staging.va, &w);
+            let dst = Buffer { va: cache.va + ((first + done) * 2) as u64, bytes: (take * 2) as u64 };
+            let src = Buffer { va: staging.va, bytes: (take * 2) as u64 };
+            self.copy_one(dst, src, take.div_ceil(2))?;
+            done += take;
+        }
+        Ok(())
+    }
+}
+
+/// Uploads through the staging region: host bytes copied in, then one copy dispatch
+/// per piece, submitted when staging is full.
+struct Loader<'p> {
+    pipes: &'p Pipes,
+    vram: Vram,
+    staging: Region,
+    pending: Vec<(Buffer, Buffer, usize)>,
+    staged: u64,
+    placed: Vec<(*const u8, Buffer)>,
+    weight_bytes: usize,
+}
+
+impl Loader<'_> {
+    fn flush<P: Platform>(&mut self, dev: &mut Device<P>) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut c = dev.commands();
+        for &(d, s, n) in &self.pending {
+            c.dispatch(dev, &self.pipes.copy, &[&d, &s], &[n as u32], groups(n, 256)).map_err(e("upload"))?;
+        }
+        dev.submit(c).map_err(e("upload submit"))?;
+        self.pending.clear();
+        self.staged = 0;
+        Ok(())
+    }
+
+    fn upload<P: Platform>(&mut self, dev: &mut Device<P>, dst: Buffer, bytes: &[u8]) -> Result<(), String> {
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let room = (self.staging.bytes - self.staged) as usize;
+            if room < 4096 {
+                self.flush(dev)?;
+                continue;
+            }
+            let take = (bytes.len() - done).min(room & !3);
+            let words = take.div_ceil(4);
+            let w: Vec<u32> = bytes[done..done + take]
+                .chunks(4)
+                .map(|c| {
+                    let mut b = [0u8; 4];
+                    b[..c.len()].copy_from_slice(c);
+                    u32::from_le_bytes(b)
+                })
+                .collect();
+            dev.queue.write(self.staging.va + self.staged, &w);
+            let s = Buffer { va: self.staging.va + self.staged, bytes: (words * 4) as u64 };
+            let d = Buffer { va: dst.va + done as u64, bytes: (words * 4) as u64 };
+            self.pending.push((d, s, words));
+            self.staged = (self.staged + (words * 4) as u64 + 255) & !255;
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn wt<P: Platform>(&mut self, dev: &mut Device<P>, w: &Mat<'_>) -> Result<Wt, String> {
+        let buf = match self.placed.iter().find(|(p, _)| *p == w.data.as_ptr()) {
+            Some(&(_, b)) => b,
+            None => {
+                let b = self.vram.take(w.data.len())?;
+                self.upload(dev, b, w.data)?;
+                self.placed.push((w.data.as_ptr(), b));
+                self.weight_bytes += w.data.len();
+                b
+            }
+        };
+        Ok(Wt { buf, ty: w.ty, cols: w.cols as u32, rows: w.rows as u32 })
+    }
+
+    fn vec<P: Platform>(&mut self, dev: &mut Device<P>, v: &[f32]) -> Result<Buffer, String> {
+        let b = self.vram.take(v.len() * 4)?;
+        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        self.upload(dev, b, &bytes)?;
+        Ok(b)
+    }
+
+    fn opt<P: Platform>(&mut self, dev: &mut Device<P>, v: &Option<Vec<f32>>) -> Result<Option<Buffer>, String> {
+        v.as_deref().map(|v| self.vec(dev, v)).transpose()
+    }
+}
+
+/// The model on the RTX.
+pub struct SatinModel<P: Platform> {
+    inner: Arc<Mutex<Inner<P>>>,
+    weight_bytes: usize,
+    ctx: usize,
+}
+
+fn kind(m: &Mat<'_>) -> Result<(), String> {
+    match m.ty {
+        GgmlType::Q4_K | GgmlType::Q6_K if m.cols % 256 == 0 => Ok(()),
+        GgmlType::A4_64 if m.cols % 64 == 0 => Ok(()),
+        GgmlType::Affine(a) if m.cols % a.group as usize == 0 => Ok(()),
+        t => Err(format!("{t:?} {}x{} matrices are not on the GPU yet", m.rows, m.cols)),
+    }
+}
+
+impl<P: Platform> SatinModel<P> {
+    /// Puts `m` on the GPU `platform` reaches: compiles the kernels, uploads the
+    /// weights, and sizes the KV cache for up to `MAX_CTX` positions.
+    pub fn new(m: &Model<'_>, mut platform: P) -> Result<Arc<dyn GpuBackend>, String> {
+        let c = &m.cfg;
+        if c.residual_scale != 1.0 || c.logit_scale != 1.0 {
+            return Err("scaled residuals or logits are not on the GPU yet".into());
+        }
+        let mut mats = vec![&m.output];
+        for l in &m.layers {
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => mats.extend([&l.wq, &l.wk, &l.wv, &l.wo, gate, up, down]),
+                Ffn::Moe { .. } => return Err("mixture-of-experts layers are not on the GPU yet".into()),
+            }
+        }
+        for w in &mats {
+            kind(w)?;
+        }
+        let shape = Shape {
+            dim: c.dim,
+            layers: c.layers,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            ff: c.ff,
+            vocab: c.vocab,
+            rope_dim: c.rope_dim,
+            rope_mode: if matches!(c.rope, RopeKind::Normal) { 0 } else { 1 },
+            eps: c.eps,
+            scale: c.attn_scale,
+        };
+        let ctx = c.ctx_train.clamp(16, MAX_CTX);
+        let t0 = platform.now_ms();
+        let (device_pages, staging_pages) = platform.sizes();
+        let device = platform.sysmem(device_pages).map_err(e("device memory"))?;
+        let staging = platform.sysmem(staging_pages).map_err(e("staging"))?;
+        // The VRAM plan: weights (deduplicated: a tied output is the embedding), norms,
+        // activations, the KV cache.
+        let wbytes: u64 = {
+            let mut seen: Vec<*const u8> = Vec::new();
+            let mut n = 0u64;
+            for w in &mats {
+                if !seen.contains(&w.data.as_ptr()) {
+                    seen.push(w.data.as_ptr());
+                    n += (w.data.len() as u64 + 255) & !255;
+                }
+            }
+            n
+        };
+        let kvd = shape.kvd();
+        let floats = |n: usize| ((n * 4) as u64 + 255) & !255;
+        let small = (floats(c.dim) * 4 + floats(shape.heads * c.head_dim) * 2 + floats(kvd) * 2 + floats(c.ff) * 2
+            + floats(shape.heads * ctx) + floats(c.vocab))
+            + c.layers as u64 * (floats(c.dim) * 2 + floats(kvd) * 2 + floats(shape.heads * c.head_dim) + floats(c.head_dim) * 2)
+            + floats(c.dim) + floats(c.rope_dim / 2 + 1);
+        let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
+        let total = wbytes + small + kv + (1 << 20);
+        let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
+        let vram = Vram { region, used: 0 };
+        let setup = sex_satin::push::ComputeSetup {
+            local_memory: device.va + device.bytes - 0x10000,
+            local_memory_bytes: 0x10000,
+            local_per_tpc: 0,
+            max_sm_count: MAX_SM_COUNT,
+        };
+        let mut dev = Device::new(platform, device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
+        let pipe = |dev: &mut Device<P>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
+            let w = sex_bobbin::spirv::words_from_bytes(b).ok_or_else(|| format!("{name}: SPIR-V"))?;
+            dev.create_pipeline(&w).map_err(|x| format!("{name}: {x:?}"))
+        };
+        let pipes = Pipes {
+            rms_norm: pipe(&mut dev, "rms_norm", spv!("rms_norm"))?,
+            q4k: pipe(&mut dev, "matvec_q4k", spv!("matvec_q4k"))?,
+            q6k: pipe(&mut dev, "matvec_q6k", spv!("matvec_q6k"))?,
+            a4: pipe(&mut dev, "matvec_a4", spv!("matvec_a4"))?,
+            affine: pipe(&mut dev, "matvec_affine", spv!("matvec_affine"))?,
+            rope: pipe(&mut dev, "rope", spv!("rope"))?,
+            kv_store: pipe(&mut dev, "kv_store", spv!("kv_store"))?,
+            attention: pipe(&mut dev, "attention", spv!("attention"))?,
+            silu_mul: pipe(&mut dev, "silu_mul", spv!("silu_mul"))?,
+            add: pipe(&mut dev, "add", spv!("add"))?,
+            copy: pipe(&mut dev, "copy", spv!("copy"))?,
+        };
+        let x_in = dev.create_buffer((c.dim * 4) as u64).map_err(e("x_in"))?;
+        let logits_out = dev.create_buffer((c.vocab * 4) as u64).map_err(e("logits_out"))?;
+        let mut ld = Loader { pipes: &pipes, vram, staging, pending: Vec::new(), staged: 0, placed: Vec::new(), weight_bytes: 0 };
+        let mut layers = Vec::new();
+        for l in &m.layers {
+            let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!() };
+            layers.push(LayerW {
+                attn_norm: ld.vec(&mut dev, &l.attn_norm)?,
+                wq: ld.wt(&mut dev, &l.wq)?,
+                wk: ld.wt(&mut dev, &l.wk)?,
+                wv: ld.wt(&mut dev, &l.wv)?,
+                wo: ld.wt(&mut dev, &l.wo)?,
+                bq: ld.opt(&mut dev, &l.bq)?,
+                bk: ld.opt(&mut dev, &l.bk)?,
+                bv: ld.opt(&mut dev, &l.bv)?,
+                q_norm: ld.opt(&mut dev, &l.q_norm)?,
+                k_norm: ld.opt(&mut dev, &l.k_norm)?,
+                ffn_norm: ld.vec(&mut dev, &l.ffn_norm)?,
+                gate: ld.wt(&mut dev, gate)?,
+                up: ld.wt(&mut dev, up)?,
+                down: ld.wt(&mut dev, down)?,
+            });
+        }
+        let out_norm = ld.vec(&mut dev, &m.out_norm)?;
+        let output = ld.wt(&mut dev, &m.output)?;
+        let freqs = ld.vec(&mut dev, &m.freqs)?;
+        ld.flush(&mut dev)?;
+        let v = &mut ld.vram;
+        let acts = Acts {
+            x: v.take(c.dim * 4)?,
+            xb: v.take(c.dim * 4)?,
+            xb2: v.take(c.dim * 4)?,
+            q: v.take(shape.heads * c.head_dim * 4)?,
+            k: v.take(kvd * 4)?,
+            v: v.take(kvd * 4)?,
+            att: v.take(shape.heads * c.head_dim * 4)?,
+            hb: v.take(c.ff * 4)?,
+            hb2: v.take(c.ff * 4)?,
+            sc: v.take(shape.heads * ctx * 4)?,
+            logits: v.take(c.vocab * 4)?,
+            kc: v.take(c.layers * ctx * kvd * 2)?,
+            vc: v.take(c.layers * ctx * kvd * 2)?,
+            x_in,
+            logits_out,
+        };
+        let (weight_bytes, vram_used) = (ld.weight_bytes, ld.vram.used);
+        drop(ld);
+        let line = format!(
+            "[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} ms={}",
+            c.layers, weight_bytes >> 20, vram_used >> 20, dev.queue.pieces(), ctx, dev.queue.now_ms().saturating_sub(t0)
+        );
+        dev.queue.log(&line);
+        let st = St { pipes, staging, layers, out_norm, output, freqs, acts, shape };
+        let inner = Inner { dev, st, busy: false };
+        Ok(Arc::new(SatinModel { weight_bytes, inner: Arc::new(Mutex::new(inner)), ctx }))
+    }
+}
+
+impl<P: Platform> GpuBackend for SatinModel<P> {
+    fn device(&self) -> String {
+        "RTX 3070 (Satin, Bobbin)".into()
+    }
+    fn weight_bytes(&self) -> usize {
+        self.weight_bytes
+    }
+    fn seq(&self, ctx: usize) -> Result<Box<dyn Accel>, String> {
+        if ctx > self.ctx {
+            return Err(format!("context {ctx} is past the GPU cache's {}", self.ctx));
+        }
+        let mut g = self.inner.lock().map_err(|_| "GPU lock poisoned".to_string())?;
+        if g.busy {
+            return Err("the GPU's one sequence is in use".into());
+        }
+        g.busy = true;
+        Ok(Box::new(SatinSeq::<P> { inner: self.inner.clone(), ctx: self.ctx }))
+    }
+}
+
+/// A sequence on the RTX: the one KV cache (sized for the load's context).
+pub struct SatinSeq<P: Platform> {
+    inner: Arc<Mutex<Inner<P>>>,
+    /// Positions per layer in the cache (its row pitch).
+    ctx: usize,
+}
+
+impl<P: Platform> Drop for SatinSeq<P> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.busy = false;
+        }
+    }
+}
+
+fn fatal<P: Platform>(g: &Inner<P>, what: &str, why: String) -> ! {
+    g.dev.queue.log(&format!("[zebra.gpu] fail step={what} why={why}"));
+    std::process::exit(3)
+}
+
+impl<P: Platform> Accel for SatinSeq<P> {
+    fn run(&mut self, pos: usize, x: &[f32], mut all: Option<&mut [f32]>, mut last: Option<&mut [f32]>) {
+        let mut g = self.inner.lock().unwrap();
+        let (dim, vocab) = (g.st.shape.dim, g.st.shape.vocab);
+        let n = x.len() / dim;
+        for i in 0..n {
+            let out: Option<&mut [f32]> = if let Some(a) = all.as_deref_mut() {
+                Some(&mut a[i * vocab..(i + 1) * vocab])
+            } else if i + 1 == n {
+                last.as_deref_mut()
+            } else {
+                None
+            };
+            let wants = out.is_some();
+            let mut tmp = Vec::new();
+            let r = if wants {
+                tmp.resize(vocab, 0f32);
+                g.pass(pos + i, self.ctx, &x[i * dim..(i + 1) * dim], Some(&mut tmp))
+            } else {
+                g.pass(pos + i, self.ctx, &x[i * dim..(i + 1) * dim], None)
+            };
+            if let Err(why) = r {
+                fatal(&g, "pass", why);
+            }
+            if let Some(o) = out {
+                o.copy_from_slice(&tmp);
+            }
+        }
+        if let (Some(a), Some(l)) = (all, last) {
+            l.copy_from_slice(&a[(n - 1) * vocab..n * vocab]);
+        }
+    }
+
+    fn batch(&self) -> usize {
+        BATCH
+    }
+
+    fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
+        let layers = self.inner.lock().unwrap().st.shape.layers;
+        for l in 0..layers {
+            self.kv_save_layer(l, n, k, v);
+        }
+    }
+
+    fn kv_restore(&mut self, saved_n: usize, n: usize, k: &[u16], v: &[u16]) {
+        let (layers, kvd) = {
+            let g = self.inner.lock().unwrap();
+            (g.st.shape.layers, g.st.shape.kvd())
+        };
+        for l in 0..layers {
+            let at = l * saved_n * kvd;
+            self.kv_restore_layer(l, n, &k[at..at + n * kvd], &v[at..at + n * kvd]);
+        }
+    }
+
+    fn kv_shape(&self) -> (usize, usize) {
+        let g = self.inner.lock().unwrap();
+        (g.st.shape.layers, g.st.shape.kvd())
+    }
+
+    fn kv_save_layer(&self, l: usize, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {
+        let mut g = self.inner.lock().unwrap();
+        let kvd = g.st.shape.kvd();
+        let (kc, vc) = (g.st.acts.kc, g.st.acts.vc);
+        let first = l * self.ctx * kvd;
+        if let Err(why) = g.read_halves(kc, first, n * kvd, k).and_then(|_| g.read_halves(vc, first, n * kvd, v)) {
+            fatal(&g, "kv_save", why);
+        }
+    }
+
+    fn kv_restore_layer(&mut self, l: usize, n: usize, k: &[u16], v: &[u16]) {
+        let mut g = self.inner.lock().unwrap();
+        let kvd = g.st.shape.kvd();
+        let (kc, vc) = (g.st.acts.kc, g.st.acts.vc);
+        let first = l * self.ctx * kvd;
+        if let Err(why) = g.write_halves(kc, first, &k[..n * kvd]).and_then(|_| g.write_halves(vc, first, &v[..n * kvd])) {
+            fatal(&g, "kv_restore", why);
+        }
+    }
+}
