@@ -1,0 +1,12 @@
+[package]
+name = "sex-sdhci"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Realtek RTS522A/RTS525A PCIe card reader and SDHCI controller driver built on Harness"
+
+[dependencies]
+harness = { path = "../harness" }
+
+[dev-dependencies]
+harness = { path = "../harness", features = ["mock", "replay"] }
