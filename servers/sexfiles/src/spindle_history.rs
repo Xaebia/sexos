@@ -94,6 +94,7 @@ pub fn live(caller:u32)->bool{
 pub fn page(caller:u32)->Option<&'static mut Page>{
  use sex_pdx::{fs,memory_region::{QUERY_VIEW,READ as LOAD,WRITE as STORE}};
  let view=sex_pdx::memory_region_view(fs::provider_slot(Service::index(caller)?),0,fs::REGION_BYTES as u64,QUERY_VIEW|LOAD|STORE).ok()?;
+ const{assert!(fs::HISTORY_BYTES==MAX)}
  // One Spindle's page, in a region only it and Files hold; `handle` copies before it checks.
  Some(unsafe{&mut *((view.virtual_address as usize+fs::HISTORY_AT) as *mut Page)})
 }

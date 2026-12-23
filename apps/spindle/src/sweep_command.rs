@@ -454,7 +454,7 @@ fn bench_read_chunk_step(
         let op_t0 = rdtsc();
         let mut sub_done = 0u64;
         while sub_done < want {
-            let step = ((want - sub_done) as usize).min(w::IO_MAX).min(step_max);
+            let step = ((want - sub_done) as usize).min(w::SPINDLE_IO_MAX).min(step_max);
             let Some(region) = fs_region() else {
                 return 0;
             };
@@ -525,7 +525,7 @@ fn read_io(seq: &mut u32, sb: &mut Scrollback) -> Option<w::ReadIoStats> {
     w::ReadIoStats::decode(&fs_region()?[w::PATH_BYTES..w::PATH_BYTES + w::ReadIoStats::BYTES])
 }
 
-/// `sweep disk PATH`: the whole file in Files' largest requests (w::IO_MAX), timed, and
+/// `sweep disk PATH`: the whole file in Files' largest requests (w::SPINDLE_IO_MAX), timed, and
 /// how many bytes the drive moved for it. On a file much bigger than Files' caches
 /// (a model, an image) this is a cold read: "from drive" near 100% says so.
 fn run_disk(path: &[u8], khz: u64, sb: &mut Scrollback) {
@@ -545,7 +545,7 @@ fn run_disk(path: &[u8], khz: u64, sb: &mut Scrollback) {
     if size == 0 { sb.push(b"sweep disk: give a non-empty file."); return; }
     say!(sb, "sweep disk: {} ({} MiB, whole file, read-only):", core::str::from_utf8(path).unwrap_or("?"), size >> 20);
     let before = read_io(&mut seq, sb);
-    let kib_s = bench_read_chunk_step(path, size, 4 << 20, u64::MAX, w::IO_MAX, khz, &mut seq, sb, "whole");
+    let kib_s = bench_read_chunk_step(path, size, 4 << 20, u64::MAX, w::SPINDLE_IO_MAX, khz, &mut seq, sb, "whole");
     let drive = before.zip(read_io(&mut seq, sb)).and_then(|(b, a)| a.since(b));
     if let Some(d) = drive {
         say!(sb, "  from drive: {} MiB in {} device calls ({}% of the file)", d.device_bytes >> 20, d.device_calls,

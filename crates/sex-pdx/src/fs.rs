@@ -11,13 +11,24 @@ pub const PATH_BYTES: usize = 1024;
 /// The region's last 4 KiB hold Files' answers to earlier STATs (`stat_cache`).
 pub const CACHE_BYTES: usize = 4096;
 pub const CACHE_AT: usize = REGION_BYTES - CACHE_BYTES;
-/// The 4 KiB before it carry a Spindle's saved history (`spindle_history`), apart from the
-/// data area, so a save never touches the bytes of a file command already on its way.
-pub const HISTORY_AT: usize = CACHE_AT - crate::spindle_history::MAX;
-pub const DATA_MAX: usize = HISTORY_AT - PATH_BYTES;
+pub const DATA_MAX: usize = CACHE_AT - PATH_BYTES;
 /// The most a READ or WRITE should carry: whole 4 KiB blocks, so a long transfer never
 /// ends a request in the middle of a block (which would cost Files a read-modify-write).
 pub const IO_MAX: usize = DATA_MAX & !4095;
+// Programs built earlier carry these numbers: Files must keep taking requests this large
+// (a shorter READ looks like the end of the file to them, a longer WRITE is refused).
+const _: () = assert!(DATA_MAX == 251 * 1024 && IO_MAX == 248 * 1024);
+/// In a Spindle's own window only, the 4 KiB before the cache carry its saved history
+/// (`spindle_history`), so a save never touches the bytes of a file command already on its
+/// way. Spindles are built with Files, so their requests can be smaller.
+pub const HISTORY_BYTES: usize = 4096;
+pub const HISTORY_AT: usize = CACHE_AT - HISTORY_BYTES;
+pub const SPINDLE_DATA_MAX: usize = HISTORY_AT - PATH_BYTES;
+pub const SPINDLE_IO_MAX: usize = SPINDLE_DATA_MAX & !4095;
+/// Where the data area of client `index` ends.
+pub const fn data_end(index: usize) -> usize {
+    if index < SERVICE_INDEX_BASE { HISTORY_AT } else { CACHE_AT }
+}
 /// Program rows follow the Spindles in the provider slots and regions.
 /// Services with a file region, after the Spindle rows and before the program rows
 /// (ABI: adding the GPU service moved every program index up by one).
