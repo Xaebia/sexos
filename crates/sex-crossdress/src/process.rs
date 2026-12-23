@@ -59,6 +59,12 @@ pub const CALLBACKS: u32 = 32;
 /// The callback the guest vulkan-1.dll calls (crates/sex-crossdress-vk): RCX = command
 /// number, RDX = address of the argument slots. Its address is part of that DLL.
 pub const VULKAN_CALLBACK: u32 = 31;
+/// The callback the cell's own USER32.dll calls (crates/sex-crossdress-vk/guest/win):
+/// RCX = 1: the next input message of the host's window into the 24 bytes at RDX
+/// (message u32, pad u32, wParam u64, lParam u64), 1 when there was one; RCX = 3: the
+/// display as width << 32 | height << 16 | hertz (0: unknown). Its address is part of
+/// that DLL.
+pub const WINDOW_CALLBACK: u32 = 30;
 const FIRST_IMPORT: u64 = FIRST_CALLBACK + CALLBACKS as u64;
 /// The shim: loads XMM0-XMM3 from [R11] and jumps to R10, so a host call can pass
 /// `double` and `float` arguments (Windows x64 passes them by position in XMM0-XMM3).
@@ -104,6 +110,8 @@ pub enum Stop {
     Unexpected { reason: u32, rip: u64 },
     /// SYS_VM refused a call (status).
     Hypervisor(u64),
+    /// Every thread waits for something only another thread could do.
+    Deadlock,
     /// The host asked to stop (window closed).
     Host,
     /// A function the host called (`WinProcess::call`) returned this RAX. Only `call`
@@ -122,10 +130,30 @@ pub trait Host {
     /// The guest called host callback `n` (`callback_va(n)`) with the Windows x64
     /// integer arguments `args`; the result goes to RAX.
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 { let _ = (n, args, cell); 0 }
+    /// Asked after each `callback` of a process with threads: Some(ms) lets the cell's
+    /// other threads run for that long, then the guest makes the same call again (what
+    /// `callback` returned is dropped). For a host call that would wait for something
+    /// another thread of the cell does.
+    fn callback_again(&mut self) -> Option<u32> { None }
+    /// The time `now_ms` counts, in 100 ns units, as fine as the host can tell it.
+    fn now_100ns(&mut self) -> u64 { self.now_ms() * 10_000 }
+    /// A thread's wait took `threads::LONG_WAIT_MS` or longer (for the host's log).
+    fn long_wait(&mut self, _wait: crate::threads::LongWait) {}
+}
+
+/// The machine's own CPUID answer.
+fn host_cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = (leaf, subleaf); [0; 4] }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Counters { pub exits: u64, pub calls: u64, pub exceptions: u64, pub handled: u64, pub callbacks: u64, pub syscalls: u64, pub unix_calls: u64, pub spurious: u64 }
+pub struct Counters { pub exits: u64, pub calls: u64, pub exceptions: u64, pub handled: u64, pub callbacks: u64, pub syscalls: u64, pub unix_calls: u64, pub spurious: u64, pub switches: u64 }
 
 /// A hardware exception as the cell's stub reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +184,10 @@ pub struct WinProcess {
     pub last_fault: Option<Fault>,
     dispatch: Vec<Dispatch>,
     initial: State,
+    /// The process's threads (`threads`); `current` runs on the vCPU.
+    pub threads: Vec<crate::threads::Thread>,
+    pub current: usize,
+    pub(crate) next_thread_id: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,8 +300,10 @@ impl WinProcess {
         let entry = if image.entry_rva == 0 { 0 } else { base + image.entry_rva as u64 };
         let mut initial = cell.user_state(entry, rsp, TEB_VA);
         initial.regs.rcx = PEB_VA;
+        let mut nt = crate::nt::NtState::default();
+        let threads = alloc::vec![crate::threads::main_thread(&mut nt)];
         Ok(WinProcess {
-            cell, image, base, entry, imports, exports, syscall_names, nt: crate::nt::NtState::default(), heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
+            cell, image, base, entry, imports, exports, syscall_names, nt, threads, current: 0, next_thread_id: THREAD_ID + 4, heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
             counters: Counters::default(), last_fault: None, dispatch: Vec::new(), initial,
         })
     }
@@ -277,6 +311,29 @@ impl WinProcess {
     /// Maps another PE image (a DLL or Wine's main executable) at `base`, relocated
     /// there, with per-section rights, without binding its imports (Wine's loader does
     /// that). Returns the parsed image.
+    /// Puts an image that is still mapped at `base` back to what its file says (contents
+    /// and page rights): it was unloaded and is loaded again, and must not keep the data
+    /// of its first life.
+    pub fn refresh_image(&mut self, file: &[u8], base: u64) -> Result<(), LoadError> {
+        let image = Image::parse(file)?;
+        let mem = image.lay_out(file, base)?;
+        let header_pages = pages(image.size_of_headers as u64).max(1);
+        self.cell.write(base, &mem[..(header_pages * PAGE).min(mem.len() as u64) as usize]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+        self.cell.protect(base, header_pages, Access::USER_RO)?;
+        for s in &image.sections {
+            let size = s.virtual_size.max(s.raw_size) as u64;
+            if size == 0 { continue; }
+            let va = base + s.rva as u64;
+            let end = ((s.rva as u64 + pages(size) * PAGE) as usize).min(mem.len());
+            // Zeros past the file's bytes too (the section's last page, its .bss).
+            let mut fresh = alloc::vec![0u8; (pages(size) * PAGE) as usize];
+            fresh[..end - s.rva as usize].copy_from_slice(&mem[s.rva as usize..end]);
+            self.cell.write(va, &fresh).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+            self.cell.protect(va, pages(size), Access { write: s.writable(), execute: s.executable(), user: true })?;
+        }
+        Ok(())
+    }
+
     pub fn map_image(&mut self, file: &[u8], base: u64) -> Result<Image, LoadError> {
         let image = Image::parse(file)?;
         let mem = image.lay_out(file, base)?;
@@ -328,7 +385,7 @@ impl WinProcess {
         for (i, a) in args.iter().enumerate().skip(4) {
             self.cell.write_user(at_call + 0x20 + 8 * (i as u64 - 4), &a.to_le_bytes()).ok_or(fault.clone())?;
         }
-        let mut st = self.cell.user_state(function, rsp, TEB_VA);
+        let mut st = self.cell.user_state(function, rsp, self.teb());
         let mut a = [0u64; 4];
         for (i, v) in args.iter().take(4).enumerate() { a[i] = *v; }
         // The guest's Windows x64 argument registers (a guest register file, not SexOS IPC).
@@ -367,9 +424,14 @@ impl WinProcess {
             if let Err(s) = cpu.run(&mut e, load) { return Stop::Hypervisor(s); }
             self.counters.exits += 1;
             load = false;
+            // A Wine process reads the time from shared memory: keep it fresh.
+            if !self.syscall_names.is_empty() { crate::nt::update_clock(self, host.now_ms()); }
             match e.reason {
                 exit::EXTERNAL_INTERRUPT | exit::PREEMPTED | exit::EXCEPTION_NMI => {
                     if !host.keep_going() { return Stop::Host; }
+                    if e.reason != exit::EXCEPTION_NMI {
+                        match self.time_slice(cpu, host, &mut e.regs) { Ok(switched) => load = switched, Err(s) => return s }
+                    }
                 }
                 exit::IO if e.port == cell::HYPERCALL_PORT as u16 && e.io_flags == 0 && e.io_size == 4 => {
                     let code = e.regs.rax as u32;
@@ -384,6 +446,12 @@ impl WinProcess {
                                 win32::Outcome::Return(v) => { e.regs.rax = v; e.regs.rip = next; load = true; }
                                 win32::Outcome::Stop(s) => return s,
                                 win32::Outcome::Jump(r) => { e.regs = r; load = true; }
+                                win32::Outcome::Switch(v) => {
+                                    e.regs.rax = v;
+                                    e.regs.rip = next;
+                                    if let Err(s) = self.schedule(cpu, host, &mut e.regs) { return s; }
+                                    load = true;
+                                }
                             }
                         }
                         cell::EXCEPTION => {
@@ -404,6 +472,12 @@ impl WinProcess {
                                 win32::Outcome::Return(v) => { e.regs.rax = v; e.regs.rip = next; load = true; }
                                 win32::Outcome::Stop(s) => return s,
                                 win32::Outcome::Jump(r) => { e.regs = r; load = true; }
+                                win32::Outcome::Switch(v) => {
+                                    e.regs.rax = v;
+                                    e.regs.rip = next;
+                                    if let Err(s) = self.schedule(cpu, host, &mut e.regs) { return s; }
+                                    load = true;
+                                }
                             }
                         }
                         _ if code == cell::UNIX_CALL => {
@@ -412,6 +486,12 @@ impl WinProcess {
                                 win32::Outcome::Return(v) => { e.regs.rax = v; e.regs.rip = next; load = true; }
                                 win32::Outcome::Stop(s) => return s,
                                 win32::Outcome::Jump(r) => { e.regs = r; load = true; }
+                                win32::Outcome::Switch(v) => {
+                                    e.regs.rax = v;
+                                    e.regs.rip = next;
+                                    if let Err(s) = self.schedule(cpu, host, &mut e.regs) { return s; }
+                                    load = true;
+                                }
                             }
                         }
                         cell::CALLBACK => {
@@ -420,12 +500,27 @@ impl WinProcess {
                             self.counters.callbacks += 1;
                             let g = &e.regs;
                             let args = [g.rcx, g.rdx, g.r8, g.r9];
-                            e.regs.rax = host.callback(n, args, &mut self.cell);
-                            e.regs.rip = next;
+                            let r = host.callback(n, args, &mut self.cell);
+                            match if self.threads.is_empty() { None } else { host.callback_again() } {
+                                // Back to the thunk's first instruction (`mov eax, code`, five bytes
+                                // before the `out`): the thread calls again when its turn comes, and
+                                // the end of its pause has put a status in RAX by then.
+                                Some(ms) => { e.regs.rip -= 5; if let Err(s) = self.pause(ms, cpu, host, &mut e.regs) { return s; } }
+                                None => { e.regs.rax = r; e.regs.rip = next; }
+                            }
                             load = true;
                         }
                         _ => return Stop::Unexpected { reason: e.reason, rip: e.regs.rip },
                     }
+                }
+                // CPUID always leaves a VT-x guest. The cell gets Drag's answer: what the
+                // hardware has, less what a cell cannot use (AVX and all of XSAVE, since
+                // only FXSAVE state is switched between its threads).
+                exit::CPUID => {
+                    let [a, b, c, d] = drag_vmm::policy::cpuid(e.regs.rax as u32, e.regs.rcx as u32, host_cpuid);
+                    (e.regs.rax, e.regs.rbx, e.regs.rcx, e.regs.rdx) = (a as u64, b as u64, c as u64, d as u64);
+                    e.regs.rip += e.instruction_len as u64;
+                    load = true;
                 }
                 exit::TRIPLE_FAULT => return Stop::TripleFault { rip: e.regs.rip },
                 r => return Stop::Unexpected { reason: r, rip: e.regs.rip },
@@ -444,7 +539,7 @@ impl WinProcess {
             if let Some(a) = self.cell.access_at(frame.cr2) {
                 if a.user && (!write || a.write) && (!fetch || a.execute) {
                     self.counters.spurious += 1;
-                    let mut st = self.cell.user_state(frame.rip, frame.rsp, TEB_VA);
+                    let mut st = self.cell.user_state(frame.rip, frame.rsp, self.teb());
                     st.regs = *regs;
                     st.regs.rax = frame.rax;
                     st.regs.rip = frame.rip;
@@ -470,7 +565,7 @@ impl WinProcess {
         // Back to ring 3 whatever happens next.
         // The whole ring-3 state, descriptor tables included, so nothing depends on how
         // the hypervisor reports the ring-0 state it stopped in.
-        let mut st = self.cell.user_state(ctx.rip, ctx.rsp, TEB_VA);
+        let mut st = self.cell.user_state(ctx.rip, ctx.rsp, self.teb());
         st.regs = ctx;
         cpu.set_state(&st).map_err(Stop::Hypervisor)?;
         *regs = ctx;

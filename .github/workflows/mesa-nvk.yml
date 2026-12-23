@@ -78,7 +78,7 @@ jobs:
         path: ${{ runner.temp }}/mesa
     - name: Host tools
       run: |
-        bash scripts/ci/apt_install.sh clang lld llvm libvulkan-dev mesa-vulkan-drivers
+        bash scripts/ci/apt_install.sh clang lld llvm libvulkan-dev mesa-vulkan-drivers mingw-w64-common
         rustup show
     - name: Generated tables are fresh; structure layouts hold for Linux and Windows x64
       run: |
@@ -89,6 +89,7 @@ jobs:
       run: |
         set -o pipefail
         export CROSSDRESS_WINE_DIR="$(bash scripts/fetch_wine_pe.sh)"
+        export CROSSDRESS_DXVK_DIR="$(bash scripts/fetch_dxvk.sh)"
         CROSSDRESS_VK_REQUIRE=1 CROSSDRESS_VK_INCLUDE="$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}/include" \
           cargo test --locked -p sex-crossdress-vk -- --nocapture --test-threads=1 2>&1 | grep -E '^\[vk\.|^SKIP|^test |^test result|FAILED|panicked|^error'
   pilot:
@@ -105,7 +106,7 @@ jobs:
         path: ${{ runner.temp }}/mesa
     - name: Host tools
       run: |
-        bash scripts/ci/apt_install.sh ninja-build clang lld llvm clang-20 lld-20 llvm-20 libclang-dev pkg-config musl-dev cmake glslang-tools
+        bash scripts/ci/apt_install.sh ninja-build clang lld llvm clang-20 lld-20 llvm-20 libclang-dev pkg-config musl-dev cmake glslang-tools mingw-w64-common
         pipx install meson==1.12.1
         pipx inject meson Mako==1.3.10 packaging==25.0 PyYAML==6.0.3
         pip install --user --break-system-packages Mako==1.3.10 packaging==25.0 PyYAML==6.0.3
@@ -134,6 +135,8 @@ jobs:
       run: |
         mkdir -p "$RUNNER_TEMP/mesa-headers" && tar -xf "$RUNNER_TEMP/mesa/mesa.tar.xz" -C "$RUNNER_TEMP/mesa-headers" --strip-components=1 "mesa-${MESA_VERSION}/include/vulkan" "mesa-${MESA_VERSION}/include/vk_video"
         bash apps/crossdress-vk/build.sh "$RUNNER_TEMP/nvk-pilot" "$RUNNER_TEMP/mesa-headers/include" "$RUNNER_TEMP/nvk-pilot/crossdress-vk"
+        # The Windows side for `crossdress-vk --wine`: Wine's DLLs, DXVK, vulkan-1.dll, test programs.
+        bash apps/crossdress-vk/bundle_win.sh "$RUNNER_TEMP/nvk-pilot/crossdress-win" "$RUNNER_TEMP/mesa-headers/include"
     # Port threads compile-check their Mesa-side files in containers that cannot run
     # this build: keep the generated headers on a reference branch of the fork.
     - name: Push generated headers to vendor/mesa-${{ env.MESA_VERSION }}-gen
@@ -165,7 +168,9 @@ jobs:
         # The programs alone also stay on a branch named after their source commit,
         # which later runs never overwrite.
         if ls bin/nvk_sexos_*_check >/dev/null 2>&1; then
-          mkdir ../progs && cp bin/* ../progs/ && cd ../progs
+          mkdir ../progs && cp bin/* ../progs/
+          [ -d ../crossdress-win ] && cp -r ../crossdress-win ../progs/crossdress-win
+          cd ../progs
           git init -q -b "vendor/nvk-programs-${GITHUB_SHA::9}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
