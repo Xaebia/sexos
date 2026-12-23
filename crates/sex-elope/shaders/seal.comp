@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Checks file blocks where they now lie, in video memory: each invocation takes one
+// 4 KiB block, works out sexfs's block checksum (sex_pdx::fs::block_sum) and writes
+// `stamp` for a block that matches, 0 for one that does not. A fresh stamp per pass
+// means a pass that never ran can't look like a good one.
+// Build: glslangValidator -V --target-env vulkan1.3 -o seal.spv seal.comp
+#version 460
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P { uint blocks; uint stamp; } p;
+layout(binding = 0) readonly buffer D { uint d[]; };
+layout(binding = 1) readonly buffer S { uint s[]; };
+layout(binding = 2) writeonly buffer R { uint r[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.blocks) return;
+    // 0xcbf29ce484222325 ^ 4096
+    uint lo = 0x84223325u, hi = 0xcbf29ce4u;
+    for (uint w = i * 1024u, end = w + 1024u; w < end; w += 2u) {
+        lo ^= d[w];
+        hi ^= d[w + 1u];
+        // * 0x100000001b3, with 1b3 = 435 done in 16-bit halves
+        uint a = (lo & 0xffffu) * 435u;
+        uint b = (lo >> 16) * 435u + (a >> 16);
+        uint h = hi * 435u + (b >> 16) + (lo << 8);
+        uint l = (b << 16) | (a & 0xffffu);
+        // rotate left 29
+        lo = (l << 29) | (h >> 3);
+        hi = (h << 29) | (l >> 3);
+    }
+    // h ^ (h >> 31)
+    uint fl = lo ^ ((hi << 1) | (lo >> 31));
+    uint fh = hi ^ (hi >> 31);
+    r[i] = (fl == s[2u * i] && fh == s[2u * i + 1u]) ? p.stamp : 0u;
+}

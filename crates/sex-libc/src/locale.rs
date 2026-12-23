@@ -116,12 +116,11 @@ pub unsafe extern "C" fn strtof_l(s: *const c_char, end: *mut *mut c_char, _l: l
 pub unsafe extern "C" fn strtold_l(_s: *const c_char, _end: *mut *mut c_char, _l: locale_t) {
     core::arch::naked_asm!(
         "sub rsp, 24",
-        "call {strtod}",
+        "call strtod",
         "movsd qword ptr [rsp], xmm0",
         "fld qword ptr [rsp]",
         "add rsp, 24",
         "ret",
-        strtod = sym crate::stdlib::strtod,
     );
 }
 
@@ -414,10 +413,10 @@ pub unsafe extern "C" fn __assert_fail(expr: *const c_char, file: *const c_char,
     unsafe { crate::abort() }
 }
 
+variadic! { 1; any(target_os = "none", target_os = "hermit");
 /// `syscall()`: only the futex calls C++'s atomics make, as program-thread waits.
 /// Everything else is refused: C code reaches SexOS through its program, not here.
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub unsafe extern "C" fn syscall(n: c_long, mut args: ...) -> c_long {
+pub unsafe extern "C" fn syscall(n: c_long; mut args) -> c_long {
     const SYS_FUTEX: c_long = 202;
     if n != SYS_FUTEX { crate::set_errno(crate::ENOSYS); return -1; }
     let (addr, op, val) = unsafe { (args.next_arg::<*const u32>(), args.next_arg::<c_int>(), args.next_arg::<u32>()) };
@@ -426,7 +425,7 @@ pub unsafe extern "C" fn syscall(n: c_long, mut args: ...) -> c_long {
         1 => sex_pdx::program_threads::wake(addr, val as u64) as c_long,
         _ => { crate::set_errno(crate::ENOSYS); -1 }
     }
-}
+} }
 
 #[cfg(test)]
 mod tests {

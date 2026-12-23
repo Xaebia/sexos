@@ -31,9 +31,15 @@ fn main() {
     // a prompt on every core) shows "Starting…" instead of a blank window.
     let mut app: Option<app::App> = None;
     let mut painted = false;
+    // `--ask=QUESTION`: the x17 check's question, asked once a server lists its models.
+    let mut ask = std::env::args().skip(1).find_map(|a| a.strip_prefix("--ask=").map(String::from));
     sex_egui::run_ui(options, move |ui| {
         match app.as_mut() {
-            Some(a) => a.ui(ui),
+            Some(a) => {
+                if ask.as_deref().is_some_and(|q| a.ask_when_ready(q)) { ask = None; }
+                if ask.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)); }
+                a.ui(ui)
+            }
             None if !painted => {
                 painted = true;
                 ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Starting Vegavis\u{2026}").size(16.0)));
