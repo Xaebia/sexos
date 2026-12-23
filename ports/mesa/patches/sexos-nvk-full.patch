@@ -2602,10 +2602,20 @@ index 108b90326d2b1ae608ab795efd4c955d07dafa0e..4700fcc57f341e3e76b817136a9ec2ef
        *stride = 1; /* Array size is bytes */
        *alignment = nvk_min_cbuf_alignment(&pdev->info);
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
-index 417ceeffac66014ce9830cb9b42ec99ce28a4649..024b8bda3ece974b29d4c0605ff5478bb13ff443 100644
+index 417ceeffac66014ce9830cb9b42ec99ce28a4649..2fcebff0a3d78cede744dd4cb452e2572a9515c7 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
-@@ -397,6 +397,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -261,7 +261,9 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+       dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
+ 
+       dev->vk.get_timestamp = nvk_device_get_timestamp;
++#ifndef __sexos__ /* no DRM: the runtime submits to the queue instead */
+       dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++#endif
+ 
+       result = nvk_upload_queue_init(dev, &dev->upload);
+       if (result != VK_SUCCESS)
+@@ -397,6 +399,8 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
           goto fail_mem_cache;
     }
  
@@ -2614,7 +2624,7 @@ index 417ceeffac66014ce9830cb9b42ec99ce28a4649..024b8bda3ece974b29d4c0605ff5478b
     *pDevice = nvk_device_to_handle(dev);
  
     return VK_SUCCESS;
-@@ -453,6 +455,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -453,6 +457,7 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     if (dev->copy_queries)
        vk_shader_destroy(&dev->vk, &dev->copy_queries->vk, &dev->vk.alloc);
  
