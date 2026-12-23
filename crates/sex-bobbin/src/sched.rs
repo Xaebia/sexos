@@ -19,11 +19,11 @@ use alloc::vec::Vec;
 
 use crate::sm86::{Ctl, Instr, Op, OpR, PT, RZ};
 
-/// Cycles until a fixed-latency result may be read (ptxas 13.5 on sm_86: FP32 4,
-/// integer and moves 5 to be safe where ptxas uses 4 or 5, IMAD.WIDE 6).
+/// Cycles until a fixed-latency result may be read by most instructions: the slowest
+/// pair in NVIDIA's Ampere table, as Mesa publishes it (NAK sm80_instr_latencies.rs,
+/// MIT). [`allowance`] holds the pairs that differ.
 pub fn latency(op: &Op) -> u8 {
     match op {
-        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fmnmx { .. } => 4,
         // HADD2.F32 / F2FP.F16.F32: ptxas leaves 6 cycles before the first use.
         OpR::ImadWide { .. }
         | OpR::ImadWideCb { .. }
@@ -35,6 +35,51 @@ pub fn latency(op: &Op) -> u8 {
         // instruction's stall (15): [`schedule`] stretches the instructions before it.
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         _ => 5,
+    }
+}
+
+/// Cycles HMMA and IMMA need beyond [`latency`] for a source a shorter op wrote (7 after
+/// FADD, MOV, IADD3 and the like).
+const MMA_EXTRA: u8 = 2;
+
+/// Who wrote a register, as far as its readers' wait depends on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    /// FP32 add, multiply or fused: one cycle sooner for another of them, and only
+    /// for them. An x17 run read FMUL's old destination with SEL four cycles after it.
+    Fp32,
+    /// HMMA / IMMA.
+    Mma,
+    Other,
+}
+
+fn writer(op: &Op) -> Writer {
+    match op {
+        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } => Writer::Fp32,
+        OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => Writer::Mma,
+        _ => Writer::Other,
+    }
+}
+
+/// How many cycles before `latency + MMA_EXTRA` `reader` may issue.
+fn allowance(from: Writer, reader: &Op) -> u8 {
+    match (from, writer(reader)) {
+        (Writer::Fp32, Writer::Fp32) => MMA_EXTRA + 1,
+        (Writer::Mma, _) => MMA_EXTRA,
+        (_, Writer::Mma) => 0,
+        _ => MMA_EXTRA,
+    }
+}
+
+/// Cycles before a register's `latency` that `i` may overwrite it, landing after it.
+fn overwrite_allowance(i: &Instr) -> u8 {
+    if i.op.variable_latency() {
+        0
+    } else if matches!(i.op, OpR::ImadWide { .. } | OpR::ImadWideCb { .. }) {
+        // The low half lands early: 3 cycles after a predicated MOV or IADD3.
+        2
+    } else {
+        latency(&i.op) - 1
     }
 }
 
@@ -178,6 +223,7 @@ pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
     // Which instruction last wrote each register / predicate (for long-latency spreads).
     let mut prod = [usize::MAX; 256];
     let mut pprod = [usize::MAX; 8];
+    let mma = code.iter().any(|i| writer(&i.op) == Writer::Mma);
     let mut t = 0u32;
     for j in 0..n {
         let u = uses(&code[j]);
@@ -185,7 +231,7 @@ pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
         let var = code[j].op.variable_latency();
         let mut need = if j == 0 { 0 } else { t + min_stall(&code[j - 1].op) as u32 };
         let mut wait = 0u8;
-        let max_ready = ready.iter().chain(pready.iter()).copied().max().unwrap_or(0);
+        let max_ready = ready.iter().chain(pready.iter()).copied().max().unwrap_or(0) + if mma { MMA_EXTRA as u32 } else { 0 };
         if targets.contains(&j) {
             // Arrivals from a branch: every result is ready and every scoreboard clear.
             need = need.max(max_ready);
@@ -200,13 +246,15 @@ pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
             need = need.max(max_ready);
         }
         for &r in &u.reads {
-            need = need.max(ready[r as usize]);
-            wait |= pend_w[r as usize];
+            let r = r as usize;
+            let from = if prod[r] == usize::MAX { Writer::Mma } else { writer(&code[prod[r]].op) };
+            need = need.max((ready[r] + MMA_EXTRA as u32).saturating_sub(allowance(from, &code[j].op) as u32));
+            wait |= pend_w[r];
         }
         for &r in &u.writes {
             let r = r as usize;
             // A later write must land after the earlier one.
-            need = need.max(if var { ready[r] } else { (ready[r] + 1).saturating_sub(lat) });
+            need = need.max(ready[r].saturating_sub(overwrite_allowance(&code[j]) as u32));
             wait |= pend_w[r] | pend_r[r];
         }
         for &p in &u.pred_reads {
@@ -293,8 +341,9 @@ pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
 /// What is outstanding on one path into an instruction.
 #[derive(Clone, PartialEq, Eq)]
 struct State {
-    /// Cycles until each register / predicate is ready.
+    /// Cycles until each register / predicate is ready (registers: for any reader).
     rem: Vec<u8>,
+    from: Vec<Writer>,
     prem: [u8; 8],
     pend_w: Vec<u8>,
     pend_r: Vec<u8>,
@@ -305,6 +354,9 @@ impl State {
         let before = self.clone();
         for k in 0..256 {
             self.rem[k] = self.rem[k].max(o.rem[k]);
+            if self.from[k] != o.from[k] {
+                self.from[k] = Writer::Other;
+            }
             self.pend_w[k] |= o.pend_w[k];
             self.pend_r[k] |= o.pend_r[k];
         }
@@ -320,7 +372,7 @@ impl State {
 /// clobber a source a late op has yet to read. Code after the final EXIT is padding.
 pub fn verify(code: &[Instr]) -> Result<(), String> {
     let n = code.len();
-    let empty = State { rem: vec![0; 256], prem: [0; 8], pend_w: vec![0; 256], pend_r: vec![0; 256] };
+    let empty = State { rem: vec![0; 256], from: vec![Writer::Other; 256], prem: [0; 8], pend_w: vec![0; 256], pend_r: vec![0; 256] };
     let mut into: Vec<Option<State>> = vec![None; n];
     into[0] = Some(empty);
     let mut work: Vec<usize> = vec![0];
@@ -334,8 +386,9 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
             *m &= !c.wait;
         }
         for &r in &u.reads {
-            if s.rem[r as usize] > 0 {
-                return Err(at(&format!("reads R{r} {} cycles early", s.rem[r as usize])));
+            let early = s.rem[r as usize].saturating_sub(allowance(s.from[r as usize], &i.op));
+            if early > 0 {
+                return Err(at(&format!("reads R{r} {early} cycles early")));
             }
             if s.pend_w[r as usize] != 0 {
                 return Err(at(&format!("reads R{r} without waiting on its scoreboard")));
@@ -353,7 +406,7 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
             if s.pend_w[r] != 0 || s.pend_r[r] != 0 {
                 return Err(at(&format!("overwrites R{r} while a late op still owns it")));
             }
-            if (var && s.rem[r] > 0) || (!var && s.rem[r] >= lat) {
+            if s.rem[r] > MMA_EXTRA + overwrite_allowance(i) {
                 return Err(at(&format!("write to R{r} could land before the earlier one")));
             }
         }
@@ -367,6 +420,7 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
             for &r in &u.writes {
                 s.pend_w[r as usize] |= 1 << c.wr;
                 s.rem[r as usize] = 0;
+                s.from[r as usize] = Writer::Other;
             }
             if c.rd != 7 {
                 for &r in &u.reads {
@@ -375,7 +429,8 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
             }
         } else {
             for &r in &u.writes {
-                s.rem[r as usize] = lat;
+                s.rem[r as usize] = lat + MMA_EXTRA;
+                s.from[r as usize] = writer(&i.op);
             }
         }
         for &p in &u.pred_writes {
@@ -425,7 +480,7 @@ fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
         OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         o if o.variable_latency() => 20,
-        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fmnmx { .. } => 4,
+        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } => 4,
         // HADD2.F32 / F2FP.F16.F32: ptxas leaves 6 cycles before the first use.
         OpR::ImadWide { .. }
         | OpR::ImadWideCb { .. }

@@ -165,6 +165,35 @@ fn the_schedule_checker_catches_short_stalls_and_missing_waits() {
     assert!(sex_bobbin::sched::verify(&bad).is_err());
 }
 
+/// The shortest wait each pair needs on Ampere (Mesa NAK sm80_instr_latencies.rs): the
+/// checker takes exactly that many cycles and refuses one fewer, and the scheduler
+/// gives them. FMUL then SEL is the pair an x17 run caught at 4 cycles.
+#[test]
+fn waits_match_the_ampere_latency_table() {
+    use sm86::{Ctl, Instr, Op, Src};
+    let fmul = Op::Fmul { d: 4, a: 5, b: Src::Reg(5) };
+    let mov = Op::Mov { d: 4, s: Src::Imm(1) };
+    let sel = Op::Sel { d: 6, a: 4, b: Src::Reg(5), p: sm86::PT, not: false };
+    let ffma = Op::Ffma { d: 6, a: 5, b: Src::Reg(5), c: 4 };
+    let store = Op::Stg { addr: 8, data: 4, off: 0, mem: sm86::Mem::B32 };
+    let max = Op::Fmnmx { d: 4, a: 5, b: Src::Reg(5), max: true };
+    let mma = Op::Imma16832 { d: 16, a: 4, b: 12, c: 20 };
+    for (first, second, cycles) in [
+        (fmul, ffma, 4u8), (fmul, sel, 5), (fmul, store, 5), (fmul, mma, 7),
+        (max, ffma, 5), (max, sel, 5), (mov, ffma, 5), (mov, store, 5), (mov, mma, 7),
+    ] {
+        let code = |stall| {
+            let ctl = |stall| Ctl { stall, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 };
+            [Instr { ctl: ctl(stall), ..Instr::new(first) }, Instr { ctl: ctl(2), ..Instr::new(second) }, Instr { ctl: ctl(5), ..Instr::new(Op::Exit) }]
+        };
+        let name = format!("{} then {}", sm86::text(&code(1)[0], 0), sm86::text(&code(1)[1], 0));
+        assert_eq!(sex_bobbin::sched::verify(&code(cycles)), Ok(()), "{name}");
+        assert!(sex_bobbin::sched::verify(&code(cycles - 1)).is_err(), "{name}");
+        let out = sex_bobbin::sched::schedule(code(1).to_vec());
+        assert_eq!(out[0].ctl.stall, cycles, "{name}");
+    }
+}
+
 #[test]
 fn rejects_what_bobbin_cannot_run() {
     // No compute entry point.
