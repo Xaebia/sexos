@@ -1162,7 +1162,7 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
             addr_of_mut!((*s).epoch).write_volatile(self.epoch);
             addr_of_mut!((*s).context).write_volatile(token);
-            addr_of_mut!((*s).flags).write_volatile(if self.live { ring::STATUS_LIVE } else { 0 });
+            addr_of_mut!((*s).reserved).write_volatile(if self.live { ring::STATUS_LIVE } else { 0 });
             addr_of_mut!((*s).release_va).write_volatile(release_va);
         }
         use sex_pdx::app_lifecycle as life;

@@ -50,7 +50,7 @@ pub struct Ring {
     pub records: [Record; RECORDS],
 }
 
-/// `Status::flags`: the service keeps `completed` current by itself while work
+/// `Status::reserved`, bit 0: the service keeps `completed` current by itself while work
 /// is in flight, so a program may watch the page instead of calling WAIT_POINT.
 /// A program that sees no progress for long still calls it: only that call
 /// reports a GPU fault.
@@ -73,8 +73,8 @@ pub struct Status {
     pub completed: u64,
     /// Nonzero: the context is dead (LOST_*).
     pub lost: u32,
-    /// STATUS_* bits.
-    pub flags: u32,
+    /// STATUS_* bits. Keeps its frozen v1 name (`scripts/check_abi_freeze.py`).
+    pub reserved: u32,
     /// GPU address of this context's release word, a service page mapped
     /// read-only in the program's GPU address space below the usable range.
     pub release_va: u64,
