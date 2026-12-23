@@ -72,6 +72,24 @@ fn report(app: &App, sample: &Sample, kind: Kind) {
     let (w, h) = app.ui.size();
     sex_pdx::serial_record!("[leather.layout] app={} w={} h={}", kind.name(), w, h);
 }
+/// The click that greeted, as this program's late-input page has it: a game's frames read
+/// the same page after they were queued.
+fn late_input() {
+    let page = sex_pdx::late_input::client();
+    // SAFETY: the kernel gave this program row the page for good.
+    let sample = page.ok().and_then(|page| unsafe { sex_pdx::late_input::newest(page) });
+    let status = page.err().unwrap_or(0);
+    let s = sample.unwrap_or_default();
+    sex_pdx::serial_record!(
+        "[leather.late] status={:#x} seq={} x={} y={} buttons={} tsc={}",
+        status,
+        s.seq,
+        s.at as u16 as i16,
+        (s.at >> 16) as u16 as i16,
+        s.buttons,
+        s.tsc
+    );
+}
 pub fn run(kind: Kind) -> ! {
     let mut app = App::open(kind.title(), Theme::light(), Strings::new("en"));
     let mut sample = Sample::build(&mut app.ui, kind);
@@ -145,6 +163,7 @@ pub fn run(kind: Kind) -> ! {
                 }
                 if response == Response::Clicked(sample.primary) && kind == Kind::Hello {
                     sex_pdx::serial_record!("[leather.greet] ok=1");
+                    late_input();
                 }
                 continue;
             };

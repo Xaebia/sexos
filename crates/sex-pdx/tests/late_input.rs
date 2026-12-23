@@ -43,3 +43,15 @@ fn a_new_run_reads_nothing_of_the_last_one() {
     assert!(p.samples.iter().all(|s| *s == Sample::default()));
     assert_eq!(p.run, 8);
 }
+#[test]
+fn shell_writes_each_row_in_the_page_that_row_reads() {
+    let mut rows = [page(), page(), page()];
+    let base = rows.as_mut_ptr();
+    unsafe {
+        own(base.add(2), 9);
+        write(base.add(2), (1, 1, 0), 0, 0, 5);
+        // the program's view starts at its row's page (kernel `init_late_input`)
+        assert!(newest(base.cast::<u8>().add(2 * PAGE as usize).cast::<Page>()).is_some());
+        assert_eq!(newest(base.cast::<u8>().add(PAGE as usize).cast::<Page>()), None);
+    }
+}

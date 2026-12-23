@@ -390,7 +390,7 @@
     },
     "late_input::Page": {
       "file": "crates/sex-pdx/src/late_input.rs",
-      "repr": "repr(C)",
+      "repr": "repr(C, align(4096))",
       "fields": [
         [
           "magic",
@@ -421,7 +421,7 @@
           "[Sample; SAMPLES]"
         ]
       ],
-      "signature_hash": "abe839504cf60c1c051be3d055f90ce1f69ca40d4137b65ae746a567b14cd1b2"
+      "signature_hash": "c34f8eeeab3e4865586148cd345f98e4f2aa0809d6b06498642f91c950106193"
     },
     "late_input::Sample": {
       "file": "crates/sex-pdx/src/late_input.rs",
