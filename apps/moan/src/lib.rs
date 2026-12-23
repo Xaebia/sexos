@@ -11,6 +11,7 @@ pub mod automation_fx;
 pub mod conv_reverb;
 pub mod dsp_simd;
 pub mod europarack_ui;
+pub mod low_latency;
 pub mod lv2_catalog;
 pub mod mastering_chain;
 pub mod meter_history;

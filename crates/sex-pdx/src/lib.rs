@@ -1294,6 +1294,7 @@ pub mod fonts;
 pub mod sound_ring;
 pub mod sound_mixer;
 pub mod wifi_status;
+pub mod vpn;
 pub mod network_time;
 pub mod notify;
 pub mod desktop_look;
