@@ -1,601 +1,136 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Moonshot #4, L0: a sequential snapshot/restore of one pure program record.
+//! Two worlds for one program record (SYS_WORLD, `sex_pdx::world_snapshot`).
 //!
-//! This is deliberately small and closed-world. A program record owns one 2 MiB
-//! window whose leaf page table (`program_records::Record.leaves`) is its own; its
-//! capability table is the shared empty sealed table and it has no device, IPC or
-//! timer authority. `snapshot` copies that leaf table (4 KiB), the saved user
-//! context (`TaskContext`, 0xD8 bytes, and the 168-byte syscall-entry frame the
-//! context switch restores from) and FPU state, clears W in the live leaf and pins
-//! the original frames in a small reference ledger. A write then takes a page fault
-//! with error 7 (present+write+user); `handle_cow` copies the 4 KiB page into a
-//! fresh frame, updates only this leaf and flushes the VA. `restore` reinstalls the
-//! leaf and context and jumps back to the instruction after the snapshot syscall.
-//! `drop` commits the live branch: the original read-only bits are put back on
-//! pages that were not copied, snapshot-only frames are returned, and the ledger is
-//! cleared.
+//! A record owns its 2 MiB window, holds no routes and has one task, so its whole state is
+//! its pages, its registers and its FPU. SNAPSHOT and FORK park a second world: a copy of
+//! the leaf entries, the syscall's saved registers and the FPU. Written pages are copied on
+//! first touch into frames from the record pool. RESTORE throws the live world away and
+//! starts the parked one again, SWITCH trades the two, DROP keeps the live one.
 //!
-//! No protection domain, view, capability, process object or device state is
-//! cloned. One snapshot exists at a time; the syscall is available only to the
-//! currently present program record (never a BOOT service, app row or driver).
-//! The record's task is the only task allowed to restore/drop it. This is the
-//! smallest falsifiable shape from RESULT.md §4.2; it is not a concurrent fork.
-
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+//! The registers are the ones `syscall_entry` pushed, so entering a world is writing them
+//! back and returning from the syscall: no context switch, TSS or task state is touched.
+//! One record at a time may have a second world. Records run on one core only, and the
+//! record lock covers their pages.
+use crate::{fpu::{self, FpuState}, interrupts::SyscallRegs, program_records as records};
+use core::sync::atomic::{AtomicU32, Ordering};
+use sex_kernel_rules::world_leaf::{arm, orphan, own, shared, COW, FRAME};
+use sex_pdx::world_snapshot as w;
 use spin::Mutex;
 
-use crate::fpu::FpuState;
-use crate::interrupts::SyscallRegs;
-use crate::scheduler::{Task, TaskContext};
-
-/// The program ABI (`sex-pdx::world_snapshot`) uses the same values.
-pub const SYS_WORLD: u64 = 112;
-pub const OP_SNAPSHOT: u64 = 0;
-pub const OP_RESTORE: u64 = 1;
-pub const OP_DROP: u64 = 2;
-/// Errors set bit 63, so a restored tag (`0`, `1`, ...) can never be mistaken for one.
-pub const ERR_BIT: u64 = 1 << 63;
-pub const ERR_INVALID: u64 = ERR_BIT | 1;
-pub const ERR_DENIED: u64 = ERR_BIT | 2;
-pub const ERR_STATE: u64 = ERR_BIT | 3;
-pub const ERR_BUSY: u64 = ERR_BIT | 4;
-pub const ERR_NOMEM: u64 = ERR_BIT | 5;
-
-const PAGE: u64 = 4096;
-const SPAN_BYTES: u64 = PAGE * LEAF_ENTRIES as u64; // 2 MiB
-/// One leaf page table holds 512 x 8-byte PTEs.
-pub const LEAF_ENTRIES: usize = 512;
-/// A 2 MiB record window has at most WINDOW_PAGES image pages + 4 stack pages.
-/// One snapshot pins those frames (2 refs) and branch writes can add one each.
-const MAX_TRACKED: usize = 768;
-const FRAME_MASK: u64 = 0x000f_ffff_ffff_f000;
-const PRESENT: u64 = 1;
-const WRITE: u64 = 2;
-const USER: u64 = 4;
-/// The only PTE bits the processor may change behind our back (accessed/dirty).
-const CPU_OWNED: u64 = 0x60;
-
-const _: () = assert!(core::mem::size_of::<TaskContext>() == 0xd8);
-const _: () = assert!(core::mem::size_of::<TaskContext>() == 27 * 8);
-const _: () = assert!(core::mem::size_of::<FpuState>() >= 512);
-
-#[derive(Clone, Copy)]
-struct Tracked {
-    frame: u64,
-    refs: u32,
+const PAGES: usize = 512;
+/// `SyscallRegs` (9 words), then what `syscall_entry` pushed: r15 up to the user RSP.
+const SAVED: usize = 9 + 17;
+struct Worlds {
+    parked: [u64; PAGES],
+    regs: [[u64; SAVED]; 2],
+    fpu: [FpuState; 2],
+    live: usize,
+    forked: bool,
+    copies: u64,
 }
-
-struct WorldSnapshot {
-    active: bool,
-    owner_pd: u32,
-    owner_task: u32,
-    leaf_va: u64,
-    /// Address of the 168-byte restore frame (Task.kstack_top - 168).
-    ksp_base: u64,
-    /// Original leaf: every PTE exactly as it was before W was cleared.
-    leaf: [u64; LEAF_ENTRIES],
-    /// 15 GPRs + dummy + RIP,CS,RFLAGS,RSP,SS, laid out as switch_to expects.
-    frame: [u64; 21],
-    /// A copy of the task's TaskContext (27 u64) at the snapshot boundary.
-    ctx: [u64; 27],
-    fpu: FpuState,
-    /// Frame reference ledger for the active snapshot only.
-    tracked: [Tracked; MAX_TRACKED],
-    tracked_len: usize,
-    snapshots: u64,
-    restores: u64,
-    commits: u64,
-    cow_faults: u64,
-}
-
-static STATE: Mutex<WorldSnapshot> = Mutex::new(WorldSnapshot {
-    active: false,
-    owner_pd: 0,
-    owner_task: 0,
-    leaf_va: 0,
-    ksp_base: 0,
-    leaf: [0; LEAF_ENTRIES],
-    frame: [0; 21],
-    ctx: [0; 27],
-    fpu: FpuState::INIT,
-    tracked: [Tracked { frame: 0, refs: 0 }; MAX_TRACKED],
-    tracked_len: 0,
-    snapshots: 0,
-    restores: 0,
-    commits: 0,
-    cow_faults: 0,
+static WORLDS: Mutex<Worlds> = Mutex::new(Worlds {
+    parked: [0; PAGES], regs: [[0; SAVED]; 2], fpu: [const { FpuState::INIT }; 2], live: 0, forked: false, copies: 0,
 });
-
-/// Fast path for the page-fault vector: most faults are not ours.
-static ENABLED: AtomicBool = AtomicBool::new(false);
+/// The record with a second world, 0 for none: all that other page faults read.
 static OWNER: AtomicU32 = AtomicU32::new(0);
 
-/// The leaf PTE a snapshot leaves armed: present+writable becomes present only.
-fn armed(orig: u64) -> u64 {
-    if orig & (PRESENT | WRITE) == PRESENT | WRITE {
-        orig & !WRITE
-    } else {
-        orig
-    }
-}
+unsafe fn leaf(leaves: *mut u64, page: usize) -> u64 { leaves.add(page).read_volatile() }
 
-fn snapshot_has(leaf: &[u64; LEAF_ENTRIES], frame: u64) -> bool {
-    leaf.iter()
-        .any(|&p| p & PRESENT != 0 && p & FRAME_MASK == frame)
-}
-
-fn tracked_find(s: &WorldSnapshot, frame: u64) -> Option<usize> {
-    s.tracked[..s.tracked_len]
-        .iter()
-        .position(|t| t.frame == frame)
-}
-
-fn tracked_add(s: &mut WorldSnapshot, frame: u64, refs: u32) -> bool {
-    if let Some(i) = tracked_find(s, frame) {
-        s.tracked[i].refs = s.tracked[i].refs.saturating_add(refs);
-        return true;
-    }
-    if s.tracked_len == MAX_TRACKED {
-        return false;
-    }
-    s.tracked[s.tracked_len] = Tracked { frame, refs };
-    s.tracked_len += 1;
-    true
-}
-
-/// Drop one reference. Returns the frame when it was the last one.
-fn tracked_release(s: &mut WorldSnapshot, frame: u64) -> Option<u64> {
-    let i = tracked_find(s, frame)?;
-    let refs = s.tracked[i].refs.checked_sub(1)?;
-    if refs != 0 {
-        s.tracked[i].refs = refs;
-        return None;
-    }
-    s.tracked_len -= 1;
-    s.tracked[i] = s.tracked[s.tracked_len];
-    Some(frame)
-}
-
-/// Read the syscall-entry frame's user registers. `regs_ptr + 72` is the original
-/// rbp slot: the same layout `scheduler::yield_and_switch` saves from (push order:
-/// r15..rbp, PKRU, r9..rax, RIP, RFLAGS; then user RSP).
-unsafe fn capture_context(
-    s: &mut WorldSnapshot,
-    regs: &SyscallRegs,
-    task: *mut Task,
-    ksp_base: u64,
-) {
-    let base = regs as *const SyscallRegs as u64 + 72;
-    let w = |i: u64| core::ptr::read_volatile((base + i * 8) as *const u64);
-    let (r15, r14, r13, r12) = (w(0), w(1), w(2), w(3));
-    let (rbx, rbp, pkru) = (w(4), w(5), w(6));
-    let (r9, r8, r10, rdx, rsi, rdi) = (w(7), w(8), w(9), w(10), w(11), w(12));
-    let (rip, rflags, rsp) = (w(14), w(15), w(16));
-
-    let f = &mut s.frame;
-    f[0] = 0; // rax when a RESTORE resumes this frame; each restore writes its tag here
-    f[1] = rbx;
-    f[2] = rip; // rcx slot (SYSCALL clobbered rcx with the return RIP)
-    f[3] = rdx;
-    f[4] = rbp;
-    f[5] = rsi;
-    f[6] = rdi;
-    f[7] = r8;
-    f[8] = r9;
-    f[9] = r10;
-    f[10] = rflags; // r11 slot
-    f[11] = r12;
-    f[12] = r13;
-    f[13] = r14;
-    f[14] = r15;
-    f[15] = 0; // dummy error code
-    f[16] = rip;
-    f[17] = 0x2b; // user CS
-    f[18] = rflags;
-    f[19] = rsp;
-    f[20] = 0x23; // user SS
-
-    // The whole TaskContext (0xD8 bytes) is part of the snapshot. Fill it from the
-    // live one for pd_ptr/pd_id/fs_base/gate_aux, and from the entry frame for the
-    // registers and return state (exactly what yield_and_switch records).
-    core::ptr::copy_nonoverlapping(
-        &(*task).context as *const TaskContext as *const u64,
-        s.ctx.as_mut_ptr(),
-        27,
-    );
-    let c = &mut *(s.ctx.as_mut_ptr() as *mut TaskContext);
-    c.r15 = r15;
-    c.r14 = r14;
-    c.r13 = r13;
-    c.r12 = r12;
-    c.r11 = rflags;
-    c.r10 = r10;
-    c.r9 = r9;
-    c.r8 = r8;
-    c.rdi = rdi;
-    c.rsi = rsi;
-    c.rbp = rbp;
-    c.rdx = rdx;
-    c.rcx = rip;
-    c.rbx = rbx;
-    c.rax = 0;
-    c.dummy_error_code = 0;
-    c.pkru = pkru;
-    c.rip = rip;
-    c.cs = 0x2b;
-    c.rflags = rflags;
-    c.rsp = rsp;
-    c.ss = 0x23;
-    c.kstack_top = ksp_base;
-}
-
-unsafe fn snapshot(regs: &mut SyscallRegs) -> u64 {
-    let pd = crate::core_local::CoreLocal::get().current_pd();
-    if !crate::program_records::is_record(pd as u64) {
-        return ERR_DENIED;
-    }
-    if !crate::program_records::world_tenant(pd as u64) {
-        return ERR_STATE;
-    }
-    let Some((leaf_va, leaves)) = crate::program_records::world_window(pd as u64) else {
-        return ERR_STATE;
-    };
-    let core = crate::core_local::CoreLocal::get().core_id as usize;
-    let task = crate::scheduler::SCHEDULERS[core]
-        .current_task
-        .load(Ordering::Acquire);
-    if task.is_null() {
-        return ERR_STATE;
-    }
-
-    let mut s = STATE.lock();
-    if s.active {
-        return ERR_BUSY;
-    }
-
-    let mut present = 0usize;
-    let mut armed_count = 0usize;
-    for i in 0..LEAF_ENTRIES {
-        let v = core::ptr::read_volatile(leaves.add(i));
-        if v & PRESENT == 0 {
-            continue;
-        }
-        if v & USER == 0 {
-            return ERR_STATE;
-        }
-        present += 1;
-        if v & WRITE != 0 {
-            armed_count += 1;
-        }
-    }
-    if present == 0 || present > MAX_TRACKED / 2 {
-        return ERR_STATE;
-    }
-
-    // Build the ledger first, unchanged if anything below cannot proceed. Frames
-    // in one record window are distinct; a duplicate would break this 1:1 pin.
-    s.tracked_len = 0;
-    for i in 0..LEAF_ENTRIES {
-        let v = core::ptr::read_volatile(leaves.add(i));
-        if v & PRESENT == 0 {
-            continue;
-        }
-        let frame = v & FRAME_MASK;
-        if tracked_find(&s, frame).is_some() {
-            s.tracked_len = 0;
-            return ERR_STATE;
-        }
-        let at = s.tracked_len;
-        s.tracked[at] = Tracked { frame, refs: 2 }; // live leaf + snapshot leaf
-        s.tracked_len = at + 1;
-    }
-
-    core::ptr::copy_nonoverlapping(leaves as *const u64, s.leaf.as_mut_ptr(), LEAF_ENTRIES);
-    s.owner_pd = pd;
-    s.owner_task = (*task).id;
-    s.leaf_va = leaf_va;
-    let ksp_base = (*task).kstack_top.wrapping_sub(168);
-    s.ksp_base = ksp_base;
-    capture_context(&mut s, regs, task, ksp_base);
-    crate::fpu::save(&mut s.fpu);
-
-    // Arm every originally-writable leaf: clear W only. The canonical leaf table is
-    // this record's own (reserve_table), so no view/twin-view machinery is involved.
-    for i in 0..LEAF_ENTRIES {
-        let orig = s.leaf[i];
-        if orig & (PRESENT | WRITE) == PRESENT | WRITE {
-            core::ptr::write_volatile(leaves.add(i), orig & !WRITE);
-        }
-    }
-    if armed_count != 0 {
-        let base = leaf_va;
-        let leaf = &s.leaf;
-        crate::smp::tlb::flush_pages(
-            armed_count,
-            (0..LEAF_ENTRIES)
-                .filter(|&i| leaf[i] & (PRESENT | WRITE) == PRESENT | WRITE)
-                .map(move |i| base + i as u64 * PAGE),
-        );
-    }
-
-    s.active = true;
-    s.snapshots += 1;
-    ENABLED.store(true, Ordering::Release);
-    OWNER.store(pd, Ordering::Release);
-    crate::serial_println!(
-        "[worldsnapshot.snapshot] pd={} task={} leaf={:#x} present={} armed={} tracked={} snapshot_total={}",
-        pd, (*task).id, leaf_va, present, armed_count, s.tracked_len, s.snapshots);
-    0
-}
-
-/// A present+write user fault on an armed snapshot page: give the branch its own
-/// 4 KiB frame and update only this record's leaf. True means "retry the access".
+/// A record's first write to a page since its fork: true means run the write again.
 pub fn handle_cow(pd: u32, addr: u64, error: u64) -> bool {
-    if error != PRESENT | WRITE | USER {
-        return false;
+    if error != 7 || OWNER.load(Ordering::Acquire) != pd { return false; }
+    let _held = records::lock();
+    let Some((base, leaves)) = records::world_window(pd as u64) else { return false };
+    let page = (addr.wrapping_sub(base) >> 12) as usize;
+    if page >= PAGES { return false; }
+    let mut worlds = WORLDS.lock();
+    let entry = unsafe { leaf(leaves, page) };
+    if entry & COW == 0 { return false; }
+    let mut frame = entry & FRAME;
+    if shared(entry, worlds.parked[page]) {
+        let Some(copy) = records::pool_take() else { return false };
+        crate::boot_memory::copy_frame(frame, copy);
+        frame = copy;
+        worlds.copies += 1;
     }
-    if !ENABLED.load(Ordering::Acquire) || OWNER.load(Ordering::Acquire) != pd {
-        return false;
-    }
-    let mut s = STATE.lock();
-    if !s.active || s.owner_pd != pd {
-        return false;
-    }
-    if addr < s.leaf_va || addr >= s.leaf_va + SPAN_BYTES {
-        return false;
-    }
-    let idx = ((addr - s.leaf_va) / PAGE) as usize;
-    if idx >= LEAF_ENTRIES {
-        return false;
-    }
-    let orig = s.leaf[idx];
-    // Only a page that was writable before the snapshot is COW. A write to code or
-    // read-only data stays a real protection fault and ends the record as before.
-    if orig & (PRESENT | WRITE) != PRESENT | WRITE {
-        return false;
-    }
-    let Some((_, leaves)) = crate::program_records::world_window(pd as u64) else {
-        return false;
-    };
-    let live = unsafe { core::ptr::read_volatile(leaves.add(idx)) };
-    // The processor may have set Accessed (and, before arming, Dirty) in this entry.
-    // Everything except those two bits must be our armed PTE.
-    if live & !CPU_OWNED != armed(orig) & !CPU_OWNED {
-        return false;
-    } // not our armed PTE (stale or not a snapshot page)
-    let Some(new_frame) = crate::program_frames::take() else {
-        return false;
-    };
-    let old_frame = orig & FRAME_MASK;
-    crate::boot_memory::copy_frame(old_frame, new_frame);
-    if !tracked_add(&mut s, new_frame, 1) {
-        crate::program_frames::give(new_frame);
-        return false;
-    }
-    let new_pte = (orig & !FRAME_MASK) | new_frame | WRITE;
-    unsafe {
-        core::ptr::write_volatile(leaves.add(idx), new_pte);
-    }
-    // The snapshot's reference keeps the old frame. (It stays >= 1 by construction.)
-    let _ = tracked_release(&mut s, old_frame);
-    crate::smp::tlb::flush(addr);
-    s.cow_faults += 1;
-    if s.cow_faults <= 16 || s.cow_faults.is_power_of_two() {
-        crate::serial_println!(
-            "[worldsnapshot.cow] pd={} idx={} old={:#x} new={:#x} faults={} copied=4096",
-            pd,
-            idx,
-            old_frame,
-            new_frame,
-            s.cow_faults
-        );
-    }
+    unsafe { leaves.add(page).write_volatile(own(entry, frame)); }
+    crate::views::invalidate(addr & !0xFFF);
     true
 }
 
-/// Reinstall the snapshot leaf (read-only armed) after a RESTORE. Called with the
-/// lock held. All old leaves are gone before old branch-only frames are returned.
-fn restore_leaf(s: &mut WorldSnapshot, leaves: *mut u64) {
-    for i in 0..LEAF_ENTRIES {
-        unsafe {
-            core::ptr::write_volatile(leaves.add(i), armed(s.leaf[i]));
-        }
+/// Ends the parked world: frames only it names go back, and the live pages are writable
+/// again. The caller holds the record lock.
+pub fn release(pd: u32, leaves: *mut u64) {
+    if OWNER.load(Ordering::Acquire) != pd { return; }
+    let worlds = WORLDS.lock();
+    for (page, &parked) in worlds.parked.iter().enumerate() {
+        let entry = unsafe { leaf(leaves, page) };
+        orphan(parked, entry).map(records::pool_give);
+        unsafe { leaves.add(page).write_volatile(own(entry, entry)); }
     }
-    // Every PTE in the window changed (or may have): one full flush is the safe,
-    // tiny version; it also covers stale translations of replaced branch frames.
-    crate::smp::tlb::flush_pages(usize::MAX, core::iter::empty());
-    // Frames the branch allocated are not part of the snapshot leaf: they have no
-    // reference left and can go back to the frame pool after the flush.
-    for i in 0..s.tracked_len {
-        let frame = s.tracked[i].frame;
-        if !snapshot_has(&s.leaf, frame) {
-            crate::program_frames::give(frame);
-        }
-    }
-    // Rebuild exactly: every snapshot leaf frame has the snapshot reference plus
-    // this live-leaf reference.
-    s.tracked_len = 0;
-    for i in 0..LEAF_ENTRIES {
-        let orig = s.leaf[i];
-        if orig & PRESENT != 0 {
-            let _ = tracked_add(s, orig & FRAME_MASK, 2);
-        }
-    }
-}
-
-unsafe fn restore(_regs: &mut SyscallRegs, tag: u64) -> u64 {
-    if tag & ERR_BIT != 0 {
-        return ERR_INVALID;
-    }
-    let pd = crate::core_local::CoreLocal::get().current_pd();
-    if !crate::program_records::is_record(pd as u64) {
-        return ERR_DENIED;
-    }
-    let core = crate::core_local::CoreLocal::get().core_id as usize;
-    let task = crate::scheduler::SCHEDULERS[core]
-        .current_task
-        .load(Ordering::Acquire);
-    if task.is_null() {
-        return ERR_STATE;
-    }
-    let mut s = STATE.lock();
-    if !s.active || s.owner_pd != pd || s.owner_task != (*task).id {
-        return ERR_STATE;
-    }
-    let Some((leaf_va, leaves)) = crate::program_records::world_window(pd as u64) else {
-        return ERR_STATE;
-    };
-    if leaf_va != s.leaf_va {
-        return ERR_STATE;
-    }
-
-    restore_leaf(&mut s, leaves);
-
-    let mut frame = s.frame;
-    frame[0] = tag; // the restored syscall's return value
-    let ksp_base = s.ksp_base;
-    let mut ctx = s.ctx;
-    // The saved context belongs to this same task; only kstack_top is ours.
-    let c = &mut *(ctx.as_mut_ptr() as *mut TaskContext);
-    c.kstack_top = ksp_base;
-    core::ptr::copy_nonoverlapping(frame.as_ptr(), ksp_base as *mut u64, frame.len());
-    core::ptr::copy_nonoverlapping(
-        ctx.as_ptr(),
-        &mut (*task).context as *mut TaskContext as *mut u64,
-        27,
-    );
-    crate::gdt::update_tss_rsp0(x86_64::VirtAddr::new(ksp_base + 168));
-    crate::fpu::restore(&s.fpu);
-    s.restores += 1;
-    crate::serial_println!(
-        "[worldsnapshot.restore] pd={} task={} tag={} restores={} leaf={:#x}",
-        pd,
-        (*task).id,
-        tag,
-        s.restores,
-        leaf_va
-    );
-    drop(s);
-    // Same path a switch takes into this task, but we already built its frame:
-    // finish_switch sees no outgoing task and the current FPU owner, then switch_to
-    // loads FS base/gate aux/PKRU, pops all 15 GPRs and iretq-returns to user mode.
-    crate::scheduler::Scheduler::switch_to(core::ptr::null_mut(), &(*task).context);
-    // switch_to never returns: the old kernel-stack frames above are abandoned.
-    // (The compiler still needs a value; this is unreachable.)
-    #[allow(unreachable_code)]
-    {
-        ERR_STATE
-    }
-}
-
-unsafe fn drop_snapshot(regs: &mut SyscallRegs) -> u64 {
-    let _ = regs;
-    let pd = crate::core_local::CoreLocal::get().current_pd();
-    if !crate::program_records::is_record(pd as u64) {
-        return ERR_DENIED;
-    }
-    let core = crate::core_local::CoreLocal::get().core_id as usize;
-    let task = crate::scheduler::SCHEDULERS[core]
-        .current_task
-        .load(Ordering::Acquire);
-    if task.is_null() {
-        return ERR_STATE;
-    }
-    let mut s = STATE.lock();
-    if !s.active || s.owner_pd != pd || s.owner_task != (*task).id {
-        return ERR_STATE;
-    }
-    let Some((leaf_va, leaves)) = crate::program_records::world_window(pd as u64) else {
-        return ERR_STATE;
-    };
-    if leaf_va != s.leaf_va {
-        return ERR_STATE;
-    }
-
-    // Commit the live branch. Pages never copied still point at the snapshot's
-    // frame with W clear: put their original W back. Pages that were COW-copied are
-    // already writable and stay as the branch left them.
-    for i in 0..LEAF_ENTRIES {
-        let live = core::ptr::read_volatile(leaves.add(i));
-        if live & !CPU_OWNED == armed(s.leaf[i]) & !CPU_OWNED {
-            core::ptr::write_volatile(leaves.add(i), s.leaf[i]);
-        }
-    }
-    crate::smp::tlb::flush_pages(usize::MAX, core::iter::empty());
-    // Any frame of the snapshot no branch leaf uses any more is snapshot-only now.
-    for i in 0..LEAF_ENTRIES {
-        let orig = s.leaf[i];
-        if orig & PRESENT == 0 {
-            continue;
-        }
-        let frame = orig & FRAME_MASK;
-        let mut live = false;
-        for j in 0..LEAF_ENTRIES {
-            if core::ptr::read_volatile(leaves.add(j)) & FRAME_MASK == frame {
-                live = true;
-                break;
-            }
-        }
-        if !live {
-            crate::program_frames::give(frame);
-        }
-    }
-    s.tracked_len = 0;
-    s.active = false;
-    s.commits += 1;
-    ENABLED.store(false, Ordering::Release);
-    OWNER.store(0, Ordering::Release);
-    crate::serial_println!(
-        "[worldsnapshot.drop] pd={} commits={} snapshots={} restores={} cow_faults={} cow_bytes={}",
-        pd,
-        s.commits,
-        s.snapshots,
-        s.restores,
-        s.cow_faults,
-        s.cow_faults * PAGE
-    );
-    0
-}
-
-/// A record's pages are being returned (`program_records::free_pages`). Drop any
-/// active snapshot of it first: snapshot-only frames go back now; frames the live
-/// leaf still names are left for free_pages, which is about to return every one.
-pub fn record_releasing(pd: u32, leaves: *mut u64) {
-    if !ENABLED.load(Ordering::Acquire) {
-        return;
-    }
-    let mut s = STATE.lock();
-    if !s.active || s.owner_pd != pd {
-        return;
-    }
-    for i in 0..LEAF_ENTRIES {
-        let orig = s.leaf[i];
-        if orig & PRESENT == 0 {
-            continue;
-        }
-        let frame = orig & FRAME_MASK;
-        let mut live = false;
-        for j in 0..LEAF_ENTRIES {
-            if unsafe { core::ptr::read_volatile(leaves.add(j)) } & FRAME_MASK == frame {
-                live = true;
-                break;
-            }
-        }
-        if !live {
-            crate::program_frames::give(frame);
-        }
-    }
-    s.tracked_len = 0;
-    s.active = false;
-    ENABLED.store(false, Ordering::Release);
+    crate::views::invalidate(u64::MAX);
     OWNER.store(0, Ordering::Release);
 }
 
 pub unsafe fn syscall(regs: &mut SyscallRegs) -> u64 {
-    match regs.rdi {
-        OP_SNAPSHOT => snapshot(regs),
-        OP_RESTORE => restore(regs, regs.rsi),
-        OP_DROP => drop_snapshot(regs),
-        _ => ERR_INVALID,
+    let pd = crate::core_local::CoreLocal::get().current_pd();
+    let (op, arg) = (regs.rdi, regs.rsi);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _held = records::lock();
+        let Some((_, leaves)) = records::world_window(pd as u64) else { return w::ERR_DENIED };
+        let saved = core::slice::from_raw_parts_mut(regs as *mut SyscallRegs as *mut u64, SAVED);
+        let status = run(pd, leaves, saved, op, arg);
+        let copies = WORLDS.lock().copies;
+        crate::serial_println!("[world] pd={} op={} arg={} status={:#x} copies={} pool_free={}",
+            pd, op, arg, status, copies, records::pool_free());
+        status
+    })
+}
+
+unsafe fn run(pd: u32, leaves: *mut u64, saved: &mut [u64], op: u64, arg: u64) -> u64 {
+    let owner = OWNER.load(Ordering::Acquire);
+    let mut guard = WORLDS.lock();
+    let worlds = &mut *guard;
+    let (live, other) = (worlds.live, 1 - worlds.live);
+    match op {
+        w::OP_SNAPSHOT | w::OP_FORK if owner != 0 => return w::ERR_BUSY,
+        w::OP_SNAPSHOT | w::OP_FORK => {
+            for (page, parked) in worlds.parked.iter_mut().enumerate() {
+                *parked = arm(leaf(leaves, page));
+                leaves.add(page).write_volatile(*parked);
+            }
+            worlds.regs[1].copy_from_slice(saved);
+            worlds.regs[1][0] = 1; // what the parked world's own call returns
+            fpu::save(&mut worlds.fpu[1]);
+            (worlds.live, worlds.forked, worlds.copies) = (0, op == w::OP_FORK, 0);
+            OWNER.store(pd, Ordering::Release);
+        }
+        _ if owner != pd => return w::ERR_STATE,
+        w::OP_DROP => { drop(guard); release(pd, leaves); return 0; }
+        w::OP_RESTORE if !worlds.forked && arg & w::ERR_BIT == 0 => {
+            for (page, &parked) in worlds.parked.iter().enumerate() {
+                orphan(leaf(leaves, page), parked).map(records::pool_give);
+                leaves.add(page).write_volatile(parked);
+            }
+            saved.copy_from_slice(&worlds.regs[1]);
+            saved[0] = arg;
+            fpu::restore(&worlds.fpu[1]);
+        }
+        w::OP_SWITCH if worlds.forked && arg == other as u64 => {
+            for (page, parked) in worlds.parked.iter_mut().enumerate() {
+                let entry = leaf(leaves, page);
+                leaves.add(page).write_volatile(*parked);
+                *parked = entry;
+            }
+            worlds.regs[live].copy_from_slice(saved);
+            worlds.regs[live][0] = 0;
+            fpu::save(&mut worlds.fpu[live]);
+            saved.copy_from_slice(&worlds.regs[other]);
+            fpu::restore(&worlds.fpu[other]);
+            worlds.live = other;
+        }
+        _ => return w::ERR_INVALID,
     }
+    crate::views::invalidate(u64::MAX);
+    if matches!(op, w::OP_RESTORE | w::OP_SWITCH) { saved[0] } else { 0 }
 }

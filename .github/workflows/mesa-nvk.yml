@@ -5,9 +5,9 @@ name: Mesa NVK
 on:
   push:
     branches: [ 'claude/project-thread-dpzlwv', 'claude/rtx-mesa-complete' ]
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', '.github/workflows/mesa-nvk.yml' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', '.github/workflows/mesa-nvk.yml' ]
   pull_request:
-    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', '.github/workflows/mesa-nvk.yml' ]
+    paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', '.github/workflows/mesa-nvk.yml' ]
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,6 +63,34 @@ jobs:
         git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" "vendor/mesa-${MESA_VERSION}"
   # Stage N0: Codex's pilot on a Linux runner. Builds the SexOS C/C++ runtime, then
   # cross-builds Mesa's Vulkan runtime, the NAK compiler and the NVK discovery probe.
+  # The Windows-to-host Vulkan bridge (crates/sex-crossdress-vk): its generated tables
+  # against this Mesa's vk.xml and headers, then a Windows Vulkan triangle in a
+  # Crossdress cell on Mesa's software driver.
+  bridge:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: mesa-source
+        path: ${{ runner.temp }}/mesa
+    - name: Host tools
+      run: |
+        bash scripts/ci/apt_install.sh clang lld llvm libvulkan-dev mesa-vulkan-drivers
+        rustup show
+    - name: Generated tables are fresh; structure layouts hold for Linux and Windows x64
+      run: |
+        cd "$RUNNER_TEMP/mesa"
+        tar -xf mesa.tar.xz "mesa-${MESA_VERSION}/src/vulkan/registry/vk.xml" "mesa-${MESA_VERSION}/include/vulkan" "mesa-${MESA_VERSION}/include/vk_video"
+        bash "$GITHUB_WORKSPACE/crates/sex-crossdress-vk/gen/check.sh" "$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}"
+    - name: A Windows Vulkan triangle through the bridge (host process, a Crossdress cell, vulkan-1.dll under Wine's loader)
+      run: |
+        set -o pipefail
+        export CROSSDRESS_WINE_DIR="$(bash scripts/fetch_wine_pe.sh)"
+        CROSSDRESS_VK_REQUIRE=1 CROSSDRESS_VK_INCLUDE="$RUNNER_TEMP/mesa/mesa-${MESA_VERSION}/include" \
+          cargo test --locked -p sex-crossdress-vk -- --nocapture --test-threads=1 2>&1 | grep -E '^\[vk\.|^SKIP|^test |^test result|FAILED|panicked|^error'
   pilot:
     needs: source
     runs-on: ubuntu-24.04
@@ -102,6 +130,10 @@ jobs:
       run: NVK_LINK_REQUIRED=1 bash ports/mesa/build_nvk.sh "$RUNNER_TEMP/nvk-pilot"
     - name: One archive of the driver for Rust programs (libvulkan_nouveau.a)
       run: bash ports/mesa/bundle_nvk.sh "$RUNNER_TEMP/nvk-pilot" "$RUNNER_TEMP/sdk"
+    - name: Crossdress with Vulkan (a Windows triangle program in a cell, on this driver)
+      run: |
+        mkdir -p "$RUNNER_TEMP/mesa-headers" && tar -xf "$RUNNER_TEMP/mesa/mesa.tar.xz" -C "$RUNNER_TEMP/mesa-headers" --strip-components=1 "mesa-${MESA_VERSION}/include/vulkan" "mesa-${MESA_VERSION}/include/vk_video"
+        bash apps/crossdress-vk/build.sh "$RUNNER_TEMP/nvk-pilot" "$RUNNER_TEMP/mesa-headers/include" "$RUNNER_TEMP/nvk-pilot/crossdress-vk"
     # Port threads compile-check their Mesa-side files in containers that cannot run
     # this build: keep the generated headers on a reference branch of the fork.
     - name: Push generated headers to vendor/mesa-${{ env.MESA_VERSION }}-gen
@@ -116,12 +148,13 @@ jobs:
         cp sexos.ini *.log gen/
         # Linked programs ride along too (artifact storage is not reachable from port containers).
         mkdir gen/bin && cp mesa-build/src/nouveau/vulkan/nvk_sexos_*_check gen/bin/ 2>/dev/null || true
+        cp crossdress-vk gen/bin/ 2>/dev/null || true
         # Stripped copies are what goes on an x17 test image (iso_root/programs/).
-        for f in gen/bin/nvk_sexos_*_check; do
+        for f in gen/bin/nvk_sexos_*_check gen/bin/crossdress-vk; do
           [ -f "$f" ] || continue
           (llvm-strip-20 -o "$f.stripped" "$f" || strip -o "$f.stripped" "$f") && mv "$f.stripped" "$f"
         done
-        (cd gen/bin && sha256sum nvk_sexos_*_check > SHA256SUMS 2>/dev/null) || true
+        (cd gen/bin && sha256sum $(ls nvk_sexos_*_check crossdress-vk 2>/dev/null) > SHA256SUMS 2>/dev/null) || true
         cd gen
         git init -q -b "vendor/mesa-${MESA_VERSION}-gen"
         git config user.name "github-actions[bot]"

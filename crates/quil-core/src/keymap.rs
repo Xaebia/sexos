@@ -96,9 +96,15 @@ commands! {
     DeleteForward => "Edit: Delete Forward",
     SetMark => "Selection: Set Mark",
     GotoSymbol => "Go: Go to Symbol",
+    WorkspaceSymbol => "Go: Go to Workspace Symbol",
     GotoDefinition => "Go: Go to Definition",
     Complete => "Edit: Complete Word",
     CheckBrackets => "Code: Check Brackets",
+    Problems => "Code: Problems / Diagnostics",
+    QuickFix => "Code: Quick Fix",
+    NextDiagnostic => "Code: Next Problem",
+    PrevDiagnostic => "Code: Previous Problem",
+    RefreshIndex => "Code: Rebuild Symbol Index",
     GitChanges => "Git: Changed Files",
 }
 
@@ -143,7 +149,10 @@ const KDE: &[(Press, Command)] = &[
     (Press::ctrl('='), Command::ZoomIn), (Press::ctrl_shift('='), Command::ZoomIn), (Press::ctrl('+'), Command::ZoomIn),
     (Press::ctrl('-'), Command::ZoomOut), (Press::ctrl('0'), Command::ZoomReset),
     (Press::ctrl(' '), Command::Complete), (n(Named::F(12), false, false, false), Command::GotoDefinition),
-    (Press::ctrl_alt('m'), Command::GotoSymbol), (Press::ctrl_alt('g'), Command::GitChanges),
+    (Press::ctrl_alt('m'), Command::GotoSymbol), (Press::ctrl_shift('t'), Command::WorkspaceSymbol),
+    (Press::ctrl_shift('m'), Command::Problems), (Press::ctrl('.'), Command::QuickFix),
+    (n(Named::F(8), false, false, false), Command::NextDiagnostic), (n(Named::F(8), false, true, false), Command::PrevDiagnostic),
+    (Press::ctrl_alt('g'), Command::GitChanges),
 ];
 
 /// VS Code's default keys (Alt chords as Ctrl+Shift).
@@ -172,7 +181,9 @@ const VSCODE: &[(Press, Command)] = &[
     (Press { k: K::Named(Named::Home), ctrl: true, shift: false, alt: false }, Command::DocStart),
     (Press { k: K::Named(Named::End), ctrl: true, shift: false, alt: false }, Command::DocEnd),
     (Press::ctrl(' '), Command::Complete), (Press { k: K::Named(Named::F(12)), ctrl: false, shift: false, alt: false }, Command::GotoDefinition),
-    (Press::ctrl_shift('m'), Command::CheckBrackets),
+    (Press::ctrl_shift('t'), Command::WorkspaceSymbol), (Press::ctrl('.'), Command::QuickFix),
+    (n(Named::F(8), false, false, false), Command::NextDiagnostic), (n(Named::F(8), false, true, false), Command::PrevDiagnostic),
+    (Press::ctrl_shift('m'), Command::Problems),
 ];
 
 /// Emacs keys; `M-x` is Escape then `x`.
