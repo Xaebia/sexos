@@ -158,6 +158,12 @@ def main():
    q.key('ret');g['wait'](r'\[prism\.title\] check',k,120)
    time.sleep(1);shot('prism-tabs')
    chord('w');g['wait'](r'\[prism\.tab\] closed n=2 left=1\n',k,60)
+   # Each Prism is closed before the next starts (Ctrl+W on its last tab): the desktop
+   # tiles its windows, and four of them leave a page a few rows high.
+   def shut():
+    newest=int(re.findall(r'\[shell.program.launch\] target=\d+ task=\d+ surface=(\d+)',t())[-1])
+    g['focus'](newest);time.sleep(.5);k=len(t());chord('w');g['wait'](r'\[prism\.closed\] ',k,60);time.sleep(1)
+   shut()
    # The network.
    n=len(t());g['focus'](153);time.sleep(.5)
    typed(q,f'run +net prism http://10.0.2.2:{PORT}/net/')
@@ -166,6 +172,7 @@ def main():
     g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
    finally:
     print(f'[prism.gate] the site was asked for: {asked}',flush=True);time.sleep(1);shot('prism-net')
+   shut()
    # The cache, kept in Files: a second Prism shows the same page without asking for the
    # script again (fresh for ten minutes) and is told the style sheet did not change.
    time.sleep(6);n=len(t());g['focus'](153);time.sleep(.5)
@@ -175,6 +182,7 @@ def main():
     g['wait'](r'\[prism\.title\] net ok css=7px img=3 cookie=seen=1 sync=42 fetch=42\n',n,300)
    finally:
     print(f'[prism.gate] after the second visit the site was asked for: {asked}; not changed: {again}',flush=True)
+   shut()
    assert asked.count('/net/site/code.js')==1,'the kept script was asked for again'
    assert again==['style.css'],'the kept style sheet was not asked about with its tag'
    # A real clip in a page: the engine's <video> on Prism's own player and decoders.
