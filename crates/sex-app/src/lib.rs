@@ -49,7 +49,7 @@ const MAILBOX_LOOK_TICKS: u64 = 4;
 
 /// Display's `shown` answer counts too: a task waiting for Files may take it, and the
 /// next [`Window::pixels`] waits for it (see `pages::settle`).
-fn is_answer(m: &sex_pdx::PdxMessage) -> bool { m.type_id == 1 && (m.caller_pd == FILES || m.caller_pd == NET) || launch::is_event(m) || restricted_status::is_event(m) || pages::is_shown(m) }
+fn is_answer(m: &sex_pdx::PdxMessage) -> bool { m.type_id == 1 && (m.caller_pd == FILES || m.caller_pd == NET || m.caller_pd == sex_pdx::nvidia_gpu::GPU_PD) || launch::is_event(m) || restricted_status::is_event(m) || pages::is_shown(m) }
 /// Display's answer to a window text paint (`sex_pdx::text_batch::Applied`).
 fn text_applied_of(m: &sex_pdx::PdxMessage) -> Option<sex_pdx::text_batch::Applied> {
     if m.type_id != 1 { return None; }

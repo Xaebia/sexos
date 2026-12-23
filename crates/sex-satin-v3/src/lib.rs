@@ -64,16 +64,49 @@ pub struct Gpu {
     pieces: usize,
 }
 
+/// A program's shared inbox, for programs whose other tasks also wait on it (a
+/// network server: `sex_app::mailbox`). `take` hands back a kept message `wanted`
+/// accepts; `put` keeps one that belongs to another task.
+#[derive(Clone, Copy)]
+pub struct Inbox {
+    pub take: fn(fn(&sex_pdx::PdxMessage) -> bool) -> Option<sex_pdx::PdxMessage>,
+    pub put: fn(sex_pdx::PdxMessage),
+}
+
+static mut INBOX: Option<Inbox> = None;
+
+/// Shares the inbox: the GPU's replies are looked for in the mailbox too, and what
+/// else arrives while this program waits on the GPU goes there instead of being
+/// dropped. Call once, before [`Gpu::open`] and before other tasks start.
+pub fn share_inbox(inbox: Inbox) {
+    // SAFETY: set once at start, before any other task reads it.
+    unsafe { *core::ptr::addr_of_mut!(INBOX) = Some(inbox) }
+}
+
+fn inbox() -> Option<Inbox> {
+    // SAFETY: only written by `share_inbox`, before other tasks start.
+    unsafe { *core::ptr::addr_of!(INBOX) }
+}
+
+fn from_gpu(m: &sex_pdx::PdxMessage) -> bool {
+    m.type_id == 1 && m.caller_pd == GPU_PD
+}
+
 /// One request and the service's one-word reply. Other inbox traffic that arrives
-/// meanwhile is dropped, so a program should open the GPU before its own services.
+/// meanwhile goes to the shared inbox ([`share_inbox`]), or is dropped when there is
+/// none, so a program without one should open the GPU before its own services.
 fn call(c: v3::Call) -> Result<u64, &'static str> {
     let w = c.wire();
     let deadline = sex_pdx::get_ticks().saturating_add(CALL_MS);
+    let shared = inbox();
     let mut cur = sex_pdx::ipc_recv::pdx_call_recv(SWEEP_SLOT, w.opcode, w.args[0], w.args[1], w.args[2])
         .map_err(|_| "no_route")?;
     loop {
+        if cur.is_none() {
+            cur = shared.and_then(|b| (b.take)(from_gpu));
+        }
         if let Some(m) = cur {
-            if m.type_id == 1 && m.caller_pd == GPU_PD {
+            if from_gpu(&m) {
                 return match m.arg0 {
                     v if !v3::is_error(v) => Ok(v),
                     v3::BUSY => Err("busy"),
@@ -83,6 +116,9 @@ fn call(c: v3::Call) -> Result<u64, &'static str> {
                     v3::UNSUPPORTED => Err("unsupported"),
                     _ => Err("invalid"),
                 };
+            }
+            if let Some(b) = shared {
+                (b.put)(m);
             }
         }
         if sex_pdx::get_ticks() > deadline {
