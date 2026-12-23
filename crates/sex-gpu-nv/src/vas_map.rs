@@ -120,6 +120,8 @@ pub struct PinTable {
     mappings: [Option<Mapping>; MAX_MAPPINGS],
     sparse: [Option<SparseRange>; MAX_SPARSE],
     next_object: u64,
+    /// Where [`PinTable::covers`] found its last answer; push buffers share a few objects.
+    last_hit: usize,
 }
 
 impl PinTable {
@@ -129,6 +131,7 @@ impl PinTable {
             mappings: [None; MAX_MAPPINGS],
             sparse: [None; MAX_SPARSE],
             next_object: 1,
+            last_hit: 0,
         }
     }
 
@@ -160,6 +163,7 @@ impl PinTable {
             let sparse = core::ptr::addr_of_mut!((*dst).sparse) as *mut Option<SparseRange>;
             for i in 0..MAX_SPARSE { sparse.add(i).write(None); }
             core::ptr::addr_of_mut!((*dst).next_object).write(1);
+            core::ptr::addr_of_mut!((*dst).last_hit).write(0);
         }
     }
 
@@ -269,6 +273,21 @@ impl PinTable {
             .iter()
             .flatten()
             .any(|m| page >= m.start && page < m.end)
+    }
+
+    /// Whether `caller` has something bound at every page of `[va, va + bytes)`.
+    pub fn covers(&mut self, caller: u32, va: u64, bytes: u64) -> bool {
+        let Some(end) = va.checked_add(bytes) else { return false };
+        let mut at = va;
+        while at < end {
+            let holds = |m: &Option<Mapping>| m.is_some_and(|m| m.caller == caller && m.start <= at && at < m.end);
+            if !holds(&self.mappings[self.last_hit]) {
+                let Some(hit) = self.mappings.iter().position(holds) else { return false };
+                self.last_hit = hit;
+            }
+            at = self.mappings[self.last_hit].map_or(end, |m| m.end);
+        }
+        true
     }
 
     fn adjust_bound(&mut self, object: u64, delta: i64) {
@@ -732,49 +751,36 @@ impl DynamicVas {
     unsafe fn table_page(&mut self, mmio: &mut impl Mmio) -> Result<u64, &'static str> {
         let pool = self.pool.as_mut().ok_or("no_table_pool")?;
         let Some(page) = self.spare.pop() else {
-            return unsafe { pool.alloc_zero_page(mmio) }.map_err(|_| "vram_exhausted");
+            return unsafe { pool.alloc_zero_page(mmio) }.map_err(|_| "page_tables_full");
         };
         unsafe { pramin::write_entries_batch(mmio, pool.pool_extent(), page, &[0; PAGES_PER_WINDOW as usize]) }
             .map_err(|_| "pramin")?;
         Ok(page)
     }
 
-    /// The program whose own addresses were mapped is gone: takes their directories out, so
-    /// the next program's (elsewhere) find room, and keeps the table pages for reuse.
+    /// The last program here is gone: takes every directory made for programs out and keeps
+    /// the table pages for reuse. Each program uses other addresses, so without this the
+    /// tables run out after a few of them (x17 v631: Zebra, after Fernbank and three more).
     ///
     /// # Safety
-    /// Exclusive PRAMIN selector; nothing in that range is mapped or used by GPU work.
-    pub unsafe fn forget_own(&mut self, mmio: &mut impl Mmio, clock: &mut impl Clock) -> Result<(), &'static str> {
-        let own = |pd2_idx: u16| u64::from(pd2_idx) << 38 >= VA_OWN_START;
-        if !self.pd1s.iter().flatten().any(|&(index, _)| own(index)) {
+    /// Exclusive PRAMIN selector; nothing but the fixed tables' range is mapped or used by
+    /// GPU work.
+    pub unsafe fn forget_all(&mut self, mmio: &mut impl Mmio, clock: &mut impl Clock) -> Result<(), &'static str> {
+        if self.pd0s.iter().all(Option::is_none) && self.pd1s.iter().all(Option::is_none) {
             return Ok(());
         }
-        for &(index, _) in self.pd1s.iter().flatten().filter(|(index, _)| own(*index)) {
-            let at = self.pd2_addr() + u64::from(index) * 8;
-            unsafe { pramin::write_entries_batch(mmio, self.local.clone(), at, &[0]) }.map_err(|_| "pramin_pd2")?;
+        let below_fixed_pd1 = self.pd0s.iter().flatten().filter(|entry| entry.pd2_idx == 0)
+            .map(|entry| self.pd1_addr() + u64::from(entry.pd1_idx) * 8);
+        let below_pd2 = self.pd1s.iter().flatten().map(|&(index, _)| self.pd2_addr() + u64::from(index) * 8);
+        for at in below_fixed_pd1.chain(below_pd2) {
+            unsafe { pramin::write_entries_batch(mmio, self.local.clone(), at, &[0]) }.map_err(|_| "pramin_directory")?;
         }
         // The pages are free only once the GPU holds no directory entry that names them.
         unsafe { tlb::invalidate_new(mmio, clock, self.root, tlb::Aperture::LocalVram) }.map_err(|_| "tlb")?;
-        for slot in &mut self.pd1s {
-            if let Some((_, page)) = slot.take_if(|(index, _)| own(*index)) {
-                self.spare.push(page);
-            }
-        }
-        for slot in &mut self.pd0s {
-            if let Some(entry) = slot.take_if(|entry| own(entry.pd2_idx)) {
-                self.spare.push(entry.phys);
-            }
-        }
-        let mut at = 0;
-        while at < self.leaves_len {
-            if self.leaves[at].va_2m >= VA_OWN_START {
-                self.spare.push(self.leaves[at].phys);
-                self.leaves_len -= 1;
-                self.leaves[at] = self.leaves[self.leaves_len];
-            } else {
-                at += 1;
-            }
-        }
+        self.spare.extend(self.pd1s.iter_mut().filter_map(Option::take).map(|(_, page)| page));
+        self.spare.extend(self.pd0s.iter_mut().filter_map(Option::take).map(|entry| entry.phys));
+        self.spare.extend(self.leaves[..self.leaves_len].iter().map(|leaf| leaf.phys));
+        self.leaves_len = 0;
         Ok(())
     }
 
@@ -1343,6 +1349,20 @@ mod tests {
     }
 
     #[test]
+    fn a_push_buffer_must_be_bound_from_end_to_end() {
+        let mut t = PinTable::boxed();
+        let at = VA_USABLE_START;
+        let (a, b) = (t.insert(41, 0, 0x1000, 4).unwrap(), t.insert(41, 0, 0x9000, 4).unwrap());
+        t.record_bind(at, 4 * PAGE, a).unwrap();
+        t.record_bind(at + 4 * PAGE, 4 * PAGE, b).unwrap();
+        assert!(t.covers(41, at + 3 * PAGE + 8, 2 * PAGE));
+        assert!(t.covers(41, at, 8 * PAGE) && !t.covers(41, at, 8 * PAGE + 4));
+        assert!(!t.covers(42, at, 64) && !t.covers(41, at - 4, 8) && !t.covers(41, u64::MAX, 8));
+        t.record_unbind_for(41, at + PAGE, PAGE).unwrap();
+        assert!(t.covers(41, at, PAGE) && !t.covers(41, at, PAGE + 4) && !t.covers(41, at + PAGE, 4));
+    }
+
+    #[test]
     fn program_addresses_are_forgotten_and_their_tables_used_again() {
         let local_base = 0x1000_0000u64;
         let local = local_base..local_base + gr_vm::TABLE_PAGES as u64 * PAGE;
@@ -1353,8 +1373,8 @@ mod tests {
         let iova = 0x1_0000_0000..0x1_0001_0000;
         let pd2 = |index: u64| local_base + gr_vm::PD2_INDEX as u64 * PAGE + index * 8;
         let down = |word: u64| (word & !0xf) << 4;
-        unsafe { vas.map_coherent(&mut mmio, &mut clock, VA_REPLAY_START, 1, iova.start, iova.clone(), 0) }.unwrap();
-        let replay = mmio.read64(pd2(1));
+        let pd1_fixed = |va: u64| local_base + gr_vm::PD1_INDEX as u64 * PAGE + (va >> 29) * 8;
+        let kept = (0..512).map(|i| mmio.read64(pd1_fixed(i << 29))).collect::<alloc::vec::Vec<_>>();
         let mut spare = None;
         // More programs, each elsewhere, than there are PD1 slots.
         for program in 0..40u64 {
@@ -1367,12 +1387,19 @@ mod tests {
             let leaf = down(mmio.read64(pd0 + ((va >> 21) & 0xff) * 16 + 8));
             assert_eq!(mmio.read64(leaf + ((va >> 12) & 0x1ff) * 8),
                 pte::program_leaf(Aperture::CoherentSystem, iova.clone(), iova.start, Access::ReadWrite, 0).unwrap());
+            // Mesa's ranges too, below the fixed PD1 and in the replay range.
+            let usable = VA_USABLE_START + program * (1 << 30);
+            for va in [usable, VA_REPLAY_START + (program << 21)] {
+                unsafe { vas.map_coherent(&mut mmio, &mut clock, va, 1, iova.start, iova.clone(), 0) }.unwrap();
+                unsafe { vas.unmap_range(&mut mmio, &mut clock, va, 1, |_| false) }.unwrap();
+            }
+            assert_ne!(mmio.read64(pd1_fixed(usable)), 0);
             unsafe { vas.unmap_range(&mut mmio, &mut clock, va, 2, |_| false) }.unwrap();
-            unsafe { vas.forget_own(&mut mmio, &mut clock) }.unwrap();
-            assert_eq!(mmio.read64(pd2(index)), 0);
+            unsafe { vas.forget_all(&mut mmio, &mut clock) }.unwrap();
+            assert_eq!((mmio.read64(pd2(index)), mmio.read64(pd2(1))), (0, 0));
+            assert!((0..512).all(|i| mmio.read64(pd1_fixed(i << 29)) == kept[i as usize]));
             assert_eq!(*spare.get_or_insert(vas.spare.len()), vas.spare.len());
         }
-        assert_eq!(mmio.read64(pd2(1)), replay);
     }
 
     #[test]

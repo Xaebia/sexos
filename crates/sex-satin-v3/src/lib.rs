@@ -152,6 +152,11 @@ impl Gpu {
         Ok(Gpu { epoch, compute, bind, next_va: VA_START, sysmem: Vec::new(), pieces: 0 })
     }
 
+    /// Ends the session: the service takes everything back, a lost queue's lane too.
+    pub fn close(self) -> Result<(), &'static str> {
+        call(v3::Call::Close { epoch: self.epoch }).map(|_| ())
+    }
+
     /// 16 MiB pieces (pins and VRAM allocations) the session holds.
     pub fn pieces(&self) -> usize {
         self.pieces
