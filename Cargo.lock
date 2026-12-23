@@ -2635,8 +2635,12 @@ version = "0.1.0"
 dependencies = [
  "burlesque-core",
  "gridcraft-engine",
+ "hayro",
+ "lopdf",
+ "p256",
  "roxmltree 0.21.2",
  "serde_json",
+ "vellum-edit",
  "wordcraft-engine",
  "zip 3.0.0",
 ]
@@ -15089,8 +15093,10 @@ dependencies = [
 name = "vellum-edit"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
  "hayro",
  "lopdf",
+ "md-5 0.10.6",
  "miniz_oxide 0.9.1",
  "p256",
  "sha2 0.10.9",

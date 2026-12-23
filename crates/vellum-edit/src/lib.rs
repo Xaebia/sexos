@@ -8,15 +8,19 @@
 //! filesystem, no clock: dates are passed in as [`PdfDate`].
 //!
 //! Coordinates are PDF user space of the page (points, origin bottom-left, before `/Rotate`).
-//! Encrypted files are refused ([`Error::Encrypted`]).
+//! Files encrypted with the standard security handler open when the user password is
+//! empty (RC4, AES-128, AES-256); edits are encrypted the same way. Files that need a
+//! password are refused ([`Error::Encrypted`]).
 
 mod annot;
 pub mod cos;
 pub mod cms;
+mod crypt;
 mod doc;
 mod filters;
 mod form;
 mod parse;
+pub mod selftest;
 mod text;
 mod write;
 
@@ -25,7 +29,7 @@ use std::collections::{BTreeMap, HashSet};
 pub use annot::{AnnotInfo, AnnotKind, AnnotStyle, NewAnnot, NoteIcon, RemovedAnnot};
 pub use cos::{Dict, ObjId, Object, Stream};
 pub use doc::XrefStyle;
-pub use form::{ContentIntegrity, FieldInfo, FieldKind, FieldValue, SignatureInfo};
+pub use form::{ContentIntegrity, EditRights, FieldInfo, FieldKind, FieldValue, SignatureInfo};
 pub use text::PdfDate;
 
 /// What went wrong.
