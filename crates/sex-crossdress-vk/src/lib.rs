@@ -83,6 +83,10 @@ pub trait Platform {
     fn surface_extension(&self) -> Option<&'static CStr>;
     /// Makes a host surface for the Windows window `hwnd`: Ok(VkSurfaceKHR) or Err(VkResult).
     fn create_surface(&mut self, instance: u64, hinstance: u64, hwnd: u64) -> Result<u64, i32>;
+    /// The size of the window behind the surfaces, for a host whose surfaces have none of
+    /// their own (a headless one reports "any size", which a Windows surface never does
+    /// and VKD3D takes for "no window yet"). None: the host's surfaces say their size.
+    fn surface_extent(&mut self) -> Option<(u32, u32)> { None }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,6 +193,18 @@ pub struct Bridge {
     mapped: BTreeMap<u64, u64>,
     /// VkDescriptorUpdateTemplate -> bytes of pData one update reads.
     templates: BTreeMap<u64, u64>,
+    /// Set by a host whose cell has more than one thread: a command that waits
+    /// (`vkWaitForFences`, `vkWaitSemaphores`, `vkAcquireNextImageKHR`) only looks, and
+    /// when the wait is not over `retry_ms` asks the host to let the cell's other
+    /// threads run and make the same call again. One vCPU serves all the cell's threads,
+    /// so a wait inside the host would stop the thread that ends it.
+    pub poll_waits: bool,
+    /// The host's clock, set before a call (for the waits' timeouts).
+    pub now_ms: u64,
+    /// After a call: make this call again in so many milliseconds (its result is not one).
+    pub retry_ms: Option<u32>,
+    /// Waits that go on: the call's slots address -> when it began.
+    waits: BTreeMap<u64, u64>,
     pub counters: Counters,
 }
 
@@ -241,12 +257,45 @@ impl Bridge {
         for (i, s) in slots.iter_mut().enumerate().take(n) { *s = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()); }
         self.arena.reset();
         self.backs.clear();
+        // The slot of a waiting command's timeout (nanoseconds).
+        let wait_slot = match c.name {
+            "vkWaitForFences\0" => Some(4),
+            "vkWaitSemaphores\0" | "vkWaitSemaphoresKHR\0" | "vkAcquireNextImageKHR\0" => Some(2),
+            _ => None,
+        };
+        let waited = match wait_slot { Some(w) if self.poll_waits && slots[w] != 0 => Some(core::mem::take(&mut slots[w])), _ => None };
+        self.retry_ms = None;
         let r = match c.mode {
             Mode::Plain => self.plain(mem, plat, index, &slots),
             Mode::Special => self.special(mem, plat, index, &slots),
             Mode::Unsupported | Mode::Guest => None,
         };
         self.backs.clear();
+        // A Windows surface always has a size: fill it in where the host's has none.
+        let caps = match c.name { "vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0" => Some(slots[2]), "vkGetPhysicalDeviceSurfaceCapabilities2KHR\0" => Some(slots[2] + 16), _ => None };
+        if let (Some(caps), Some(0)) = (caps, r) {
+            let mut cur = [0u8; 4];
+            if mem.read(caps + 8, &mut cur) && cur == [0xFF; 4] {
+                if let Some((w, h)) = plat.surface_extent() {
+                    let mut e = [0u8; 8];
+                    e[..4].copy_from_slice(&w.to_le_bytes());
+                    e[4..].copy_from_slice(&h.to_le_bytes());
+                    // currentExtent, minImageExtent, maxImageExtent.
+                    for at in [8, 16, 24] { let _ = mem.write(caps + at, &e); }
+                }
+            }
+        }
+        if let Some(timeout_ns) = waited {
+            const VK_NOT_READY: u64 = 1;
+            const VK_TIMEOUT: u64 = 2;
+            let began = *self.waits.entry(slots_va).or_insert(self.now_ms);
+            if matches!(r, Some(VK_NOT_READY | VK_TIMEOUT)) {
+                if self.now_ms.saturating_sub(began).saturating_mul(1_000_000) < timeout_ns { self.retry_ms = Some(1); return VK_TIMEOUT; }
+                self.waits.remove(&slots_va);
+                return VK_TIMEOUT;
+            }
+            self.waits.remove(&slots_va);
+        }
         match r {
             Some(v) => v,
             None => { self.counters.refused += 1; result(VK_ERROR_UNKNOWN) }

@@ -13,6 +13,8 @@ pub struct Host { pub get: GetProc, pub surface: Option<&'static CStr>, pub surf
 impl Platform for Host {
     fn proc_addr(&mut self, instance: u64, name: &CStr) -> usize { unsafe { (self.get)(instance, name.as_ptr()) } }
     fn surface_extension(&self) -> Option<&'static CStr> { self.surface }
+    // The headless surface has no size: the size of the test's display.
+    fn surface_extent(&mut self) -> Option<(u32, u32)> { Some((1280, 720)) }
     fn create_surface(&mut self, instance: u64, hinstance: u64, hwnd: u64) -> Result<u64, i32> {
         self.window = (hinstance, hwnd);
         // VkHeadlessSurfaceCreateInfoEXT { sType = 1000256000, pNext, flags }.

@@ -187,11 +187,23 @@ pub fn syscall(p: &mut WinProcess, number: u32, regs: &Regs, host: &mut impl Hos
         "NtQueryInformationProcess" => query_process(p, a[0], a[1] as u32, a[2], a[3], a[4]),
         "NtQuerySystemInformation" => query_system(p, a[0] as u32, a[1], a[2], a[3]),
         // No registry, no object directories and no named sections another process made.
-        "NtOpenKeyEx" | "NtOpenKey" | "NtCreateKey" | "NtOpenSymbolicLinkObject" | "NtOpenDirectoryObject" | "NtOpenSection" => STATUS_OBJECT_NAME_NOT_FOUND,
+        // The registry is the few values the host set (`NtState::registry`); nothing else is there.
+        "NtOpenKeyEx" | "NtOpenKey" => open_key(p, a[0], a[2]),
+        "NtQueryValueKey" => query_value_key(p, a[0], a[1], a[2] as u32, a[3], a[4] as u32, a[5]),
+        "NtCreateKey" | "NtOpenSymbolicLinkObject" | "NtOpenDirectoryObject" | "NtOpenSection" => STATUS_OBJECT_NAME_NOT_FOUND,
         // Keep the display on: nothing here turns it off. The state before was "continuous".
         "NtSetThreadExecutionState" => { let _ = put32(p, a[1], 0x8000_0000); STATUS_SUCCESS }
         // No completion ports yet (overlapped file and socket I/O): refused, by name.
         "NtCreateIoCompletion" => 0xC000_00BB, // STATUS_NOT_SUPPORTED
+        // The clock's step in 100 ns units: least, greatest, current. One millisecond here.
+        "NtQueryTimerResolution" => { for v in [a[0], a[1], a[2]] { let _ = put32(p, v, 10_000); } STATUS_SUCCESS }
+        "NtSetTimerResolution" => { let _ = put32(p, a[2], 10_000); STATUS_SUCCESS }
+        // Two addresses are of the same file when they lie in one mapped image
+        // (Wine's loader asks before it takes a second view for a loaded DLL).
+        "NtAreMappedFilesTheSame" => {
+            let of = |va: u64| p.nt.modules.iter().position(|&(base, size)| va >= base && va < base + size);
+            match (of(a[0]), of(a[1])) { (Some(x), Some(y)) if x == y => STATUS_SUCCESS, _ => 0xC000_00D4 } // STATUS_NOT_SAME_DEVICE
+        }
         "NtQueryDefaultLocale" => if put32(p, a[1], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtQueryDefaultUILanguage" | "NtQueryInstallUILanguage" => if put16(p, a[0], 0x409).is_some() { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION },
         "NtInitializeNlsFiles" => init_nls(p, a[0], a[1], a[2]),
@@ -238,6 +250,8 @@ pub enum Object {
     File { file: usize, pos: u64 }, Directory(String), Section { file: usize, image: bool },
     /// An event, semaphore, mutant or thread: an index into `NtState::sync`.
     Sync(usize),
+    /// A registry key by its path (`hkcu\software\wine`).
+    Key(String),
 }
 
 /// The NT side of a Wine process: its virtual files, handles and loaded images.
@@ -249,6 +263,11 @@ pub struct NtState {
     next_handle: u64,
     /// Events, semaphores, mutants and threads (`threads`); handles name them by index.
     pub sync: Vec<crate::threads::Sync>,
+    /// The registry: (key path in lower case, as `hkcu\\software\\wine`; value name in lower case; text).
+    /// Wine reads `Version` (`win7`, `win10`...) of `hkcu\\software\\wine` for the Windows version it reports.
+    pub registry: Vec<(String, String, String)>,
+    /// The waitable timers among `sync`.
+    pub timers: Vec<usize>,
     /// Folders a program made (the others exist as the prefixes of `files`).
     pub dirs: Vec<String>,
     /// Files (indices into `files`) the program created or wrote: what to keep.
@@ -316,6 +335,51 @@ pub(crate) fn unicode_string(p: &WinProcess, va: u64) -> Option<String> {
     p.cell.read_user(buf, &mut b)?;
     let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     Some(String::from_utf16_lossy(&units))
+}
+
+/// NtOpenKey: a key is there when the host set a value in it or below it.
+fn open_key(p: &mut WinProcess, handle_ptr: u64, oa: u64) -> u64 {
+    let (Some(root), Some(name_va)) = (get(p, oa + 8), get(p, oa + 16)) else { return STATUS_ACCESS_VIOLATION };
+    let Some(name) = unicode_string(p, name_va) else { return STATUS_ACCESS_VIOLATION };
+    let name = name.to_lowercase();
+    let path = match p.nt.handles.get(&root) {
+        Some(Object::Key(k)) => alloc::format!("{k}\\{}", name.trim_matches('\\')),
+        // `\Registry\User\<sid>` is the current user's tree, `\Registry\Machine` the machine's.
+        _ => match name.strip_prefix("\\registry\\user\\") {
+            Some(rest) => alloc::format!("hkcu{}", rest.find('\\').map_or("", |i| &rest[i..])),
+            None => match name.strip_prefix("\\registry\\machine") {
+                Some(rest) => alloc::format!("hklm{rest}"),
+                // No root and no full path: Wine could not open the user's key (the cell has
+                // no user tokens) and asks relative to it all the same.
+                None if !name.starts_with('\\') => alloc::format!("hkcu\\{name}"),
+                None => return STATUS_OBJECT_NAME_NOT_FOUND,
+            },
+        },
+    };
+    let path = String::from(path.trim_end_matches('\\'));
+    let there = p.nt.registry.iter().any(|(k, _, _)| k == &path || (k.starts_with(path.as_str()) && k.as_bytes().get(path.len()) == Some(&b'\\')));
+    if !there { return STATUS_OBJECT_NAME_NOT_FOUND; }
+    let h = p.nt.handle(Object::Key(path));
+    if put(p, handle_ptr, h).is_none() { return STATUS_ACCESS_VIOLATION; }
+    STATUS_SUCCESS
+}
+
+/// NtQueryValueKey, class KeyValuePartialInformation (2): a text value (REG_SZ).
+fn query_value_key(p: &mut WinProcess, key: u64, name_va: u64, class: u32, out: u64, len: u32, result_len: u64) -> u64 {
+    let Some(Object::Key(path)) = p.nt.handles.get(&key).cloned() else { return STATUS_INVALID_HANDLE };
+    let Some(name) = unicode_string(p, name_va) else { return STATUS_ACCESS_VIOLATION };
+    let name = name.to_lowercase();
+    let Some(text) = p.nt.registry.iter().find(|(k, v, _)| k == &path && v == &name).map(|e| e.2.clone()) else { return STATUS_OBJECT_NAME_NOT_FOUND };
+    if class != 2 { return STATUS_INVALID_PARAMETER; }
+    // TitleIndex, Type (REG_SZ = 1), DataLength, then the text with its end mark.
+    let data: Vec<u8> = text.encode_utf16().chain(Some(0)).flat_map(|u| u.to_le_bytes()).collect();
+    let mut b = Vec::with_capacity(12 + data.len());
+    b.extend_from_slice(&0u32.to_le_bytes()); b.extend_from_slice(&1u32.to_le_bytes()); b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    b.extend_from_slice(&data);
+    if result_len != 0 { let _ = put32(p, result_len, b.len() as u32); }
+    if (len as usize) < b.len() { return 0x8000_0005; } // STATUS_BUFFER_OVERFLOW
+    if p.cell.write_user(out, &b).is_none() { return STATUS_ACCESS_VIOLATION; }
+    STATUS_SUCCESS
 }
 
 /// The normalized path an OBJECT_ATTRIBUTES names (RootDirectory joined).

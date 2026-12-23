@@ -653,6 +653,12 @@ DWORD WINAPI MsgWaitForMultipleObjects(DWORD n, const HANDLE *handles, BOOL all,
     }
 }
 
+DWORD WINAPI MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *handles, DWORD ms, DWORD mask, DWORD flags)
+{
+    (void)flags;
+    return MsgWaitForMultipleObjects(n, handles, 0, ms, mask);
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)inst; (void)reserved;

@@ -38,6 +38,9 @@ C_SIZES = {
 }
 
 # Commands the host serves with code of its own (src/lib.rs), whatever their arguments.
+# Commands that wait for the device with a timeout the program gives.
+WAITS = {"vkWaitForFences", "vkWaitSemaphores", "vkWaitSemaphoresKHR", "vkAcquireNextImageKHR"}
+
 SPECIAL = {
     "vkCreateInstance", "vkDestroyInstance", "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
     "vkCreateWin32SurfaceKHR", "vkGetPhysicalDeviceWin32PresentationSupportKHR",
@@ -763,7 +766,9 @@ def main():
                 body += "crossdress_vk_defer(%d, s, %d, %s, %d);" % (i, len(stores), "c" if copies else "0", len(copies))
                 w.append("CROSSDRESS_VK_EXPORT %s CROSSDRESS_VK_CALL %s(%s) { %s }" % (ret, c["name"], ", ".join(args) or "void", body))
                 continue
-            call = "crossdress_vk_call(%d, s)" % i
+            # A command that waits is called without the list's lock (the host may let
+            # other threads of the cell run while it waits, see Bridge::retry_ms).
+            call = "%s(%d, s)" % ("crossdress_vk_wait" if c["name"] in WAITS else "crossdress_vk_call", i)
             body += ("%s;" % call) if c["ret"] == 0 else ("return (%s)%s;" % (ret, call))
             w.append("CROSSDRESS_VK_EXPORT %s CROSSDRESS_VK_CALL %s(%s) { %s }" % (ret, c["name"], ", ".join(args) or "void", body))
         w.append("")

@@ -22,7 +22,7 @@ use support::skip;
 
 /// `input`: (after how many asks, message, wParam, lParam), what the person at the host's
 /// window does; `asks` counts the cell's USER32 asking for input.
-struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize }
+struct Program { text: Vec<u8>, bridge: Bridge, vulkan: support::Host, t0: std::time::Instant, input: std::collections::VecDeque<(u32, u32, u64, u64)>, asks: u32, stubs: Vec<String>, live: bool, deadline: Option<std::time::Instant>, presents: u32, last: usize, counts: std::collections::BTreeMap<usize, u32>, recent: std::collections::VecDeque<usize> }
 
 impl sex_crossdress::process::Host for Program {
     fn output(&mut self, _: u32, b: &[u8]) {
@@ -34,6 +34,7 @@ impl sex_crossdress::process::Host for Program {
     // DXVK's threads sleep and wait with timeouts: the real clock.
     fn now_ms(&mut self) -> u64 { self.t0.elapsed().as_millis() as u64 }
     fn sleep(&mut self, ms: u32) { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+    fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n == WINDOW_CALLBACK {
             if args[0] == 4 {
@@ -58,10 +59,14 @@ impl sex_crossdress::process::Host for Program {
         }
         if n != VULKAN_CALLBACK { return 0; }
         self.last = args[0] as usize;
+        *self.counts.entry(self.last).or_default() += 1;
+        if self.recent.len() == 40 { self.recent.pop_front(); }
+        self.recent.push_back(self.last);
         if sex_crossdress_vk::tables::COMMANDS.get(self.last).is_some_and(|c| c.name == "vkQueuePresentKHR\0") {
             self.presents += 1;
             if self.live && self.presents % 10 == 1 { println!("[vk.game] present {} at {} ms, {} Vulkan calls", self.presents, self.t0.elapsed().as_millis(), self.bridge.counters.calls); }
         }
+        self.bridge.now_ms = self.t0.elapsed().as_millis() as u64;
         self.bridge.call_batched(&mut CellMem(cell), &mut self.vulkan, args[0], args[1], args[2], args[3])
     }
 }
@@ -136,10 +141,22 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
         let bytes = std::fs::read(dxvk.join(name)).unwrap_or_else(|e| panic!("{name} in CROSSDRESS_DXVK_DIR: {e}"));
         p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes);
     }
+    // The Windows version the game is told (Wine's names: win7, win81, win10; default win10).
+    if let (Ok(v), true) = (std::env::var("CROSSDRESS_GAME_WINVER"), game.is_some()) { p.nt.registry.push(("hkcu\\software\\wine".into(), "version".into(), v)); }
+    // Direct3D 12 for a game run: VKD3D-Proton's DLLs (CROSSDRESS_VKD3D_DIR), unmodified.
+    if let (Some(dir), true) = (std::env::var_os("CROSSDRESS_VKD3D_DIR"), game.is_some()) {
+        for name in ["d3d12.dll", "d3d12core.dll"] {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(name)).unwrap_or_else(|e| panic!("{name} in CROSSDRESS_VKD3D_DIR: {e}"));
+            p.nt.add_file(&sex_crossdress::nt::normalize(&format!("C:\\windows\\system32\\{name}")), bytes);
+        }
+    }
     let Some(mut cpu) = Native::new(&mut p.cell) else { skip(tag, "the guest addresses are taken in this process"); return None; };
     // A game spins and waits between system calls: it needs time slices to be stopped.
     if game.is_some() { cpu.time_slices(50); }
-    let mut program = Program { text: Vec::new(), bridge: Bridge::new(), vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0 };
+    let mut bridge = Bridge::new();
+    // Wine processes have threads: Vulkan waits must let them run.
+    bridge.poll_waits = true;
+    let mut program = Program { text: Vec::new(), bridge, vulkan, t0: std::time::Instant::now(), input: input.iter().copied().collect(), asks: 0, stubs: Vec::new(), live: game.is_some(), deadline: None, presents: 0, last: 0, counts: Default::default(), recent: Default::default() };
     if game.is_some() {
         let seconds = std::env::var("CROSSDRESS_GAME_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
         program.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
@@ -192,6 +209,14 @@ fn run(exe_name: &str, tag: &str, input: &[(u32, u32, u64, u64)], game: Option<G
             println!("[vk.{tag}] wrote {name} ({} bytes)", data.len());
             if name.ends_with(".log") || name.ends_with(".txt") { for line in String::from_utf8_lossy(&data[..data.len().min(6000)]).lines() { println!("[vk.{tag}.file] {line}"); } }
         }
+    }
+    if game.is_some() {
+        // Which Vulkan commands the game made (direct ones), and the last forty in order.
+        let name = |i: &usize| sex_crossdress_vk::tables::COMMANDS.get(*i).map_or("?", |c| c.name.trim_end_matches('\0'));
+        let mut by: Vec<_> = program.counts.iter().collect();
+        by.sort_by(|a, b| b.1.cmp(a.1));
+        println!("[vk.{tag}] commands: {}", by.iter().map(|(i, n)| format!("{}={n}", name(i))).collect::<Vec<_>>().join(" "));
+        println!("[vk.{tag}] recent: {}", program.recent.iter().map(name).collect::<Vec<_>>().join(" "));
     }
     if game.is_some() { println!("[vk.{tag}] presents={} last_command={}", program.presents, sex_crossdress_vk::tables::COMMANDS.get(program.last).map_or("?", |c| c.name.trim_end_matches('\0'))); }
     if stop != Stop::Exited(0) { for (base, size) in &p.nt.modules { println!("[vk.{tag}] module {base:#x}+{size:#x}"); } }

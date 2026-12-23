@@ -11,6 +11,10 @@ uint64_t crossdress_vk_call(uint64_t index, const uint64_t *slots)
 {
     return crossdress_vk_host(index, slots);
 }
+uint64_t crossdress_vk_wait(uint64_t index, const uint64_t *slots)
+{
+    return crossdress_vk_host(index, slots);
+}
 void crossdress_vk_defer(uint32_t index, uint64_t *slots, uint32_t n, const struct crossdress_vk_copy *c, uint32_t nc)
 {
     (void)n; (void)c; (void)nc;
@@ -45,6 +49,17 @@ uint64_t crossdress_vk_call(uint64_t index, const uint64_t *slots)
     uint64_t r = ((host_call)CROSSDRESS_VK_THUNK)(index, slots, batch, used);
     unlock();
     return r;
+}
+
+uint64_t crossdress_vk_wait(uint64_t index, const uint64_t *slots)
+{
+    lock();
+    if (batch_used) {
+        ((host_call)CROSSDRESS_VK_THUNK)(CROSSDRESS_VK_FLUSH, 0, batch, batch_used);
+        batch_used = 0;
+    }
+    unlock();
+    return ((host_call)CROSSDRESS_VK_THUNK)(index, slots, 0, 0);
 }
 
 void *memcpy(void *d, const void *s, uint64_t n);

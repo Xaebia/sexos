@@ -84,7 +84,8 @@ def gen(list_path, here, out):
         by.setdefault(dll, []).append(fn)
     returns = {}
     for line in open(os.path.join(here, "stub_returns.txt")):
-        words = line.split("#")[0].split()
+        # A comment starts at " #" or at the line's start (`dll!#7` is an import by number).
+        words = (" " + line).split(" #")[0].split()
         if words: returns[words[0]] = words[1]
     for dll in sorted(by):
         hand = []

@@ -72,6 +72,8 @@ pub struct Thread {
 pub enum Sync {
     Event { manual: bool, signaled: bool },
     Semaphore { count: u32, max: u32 },
+    /// A waitable timer: signaled from `due` (host milliseconds) on; `period` in ms repeats it.
+    Timer { manual: bool, signaled: bool, due: Option<u64>, period: u32 },
     Mutant { owner: Option<u32>, depth: u32, abandoned: bool },
     Thread { id: u32, done: bool },
 }
@@ -143,6 +145,7 @@ impl WinProcess {
         match &self.nt.sync[object] {
             Sync::Event { signaled, .. } => *signaled,
             Sync::Semaphore { count, .. } => *count > 0,
+            Sync::Timer { signaled, .. } => *signaled,
             Sync::Mutant { owner, .. } => owner.is_none() || *owner == Some(tid),
             Sync::Thread { done, .. } => *done,
         }
@@ -152,9 +155,23 @@ impl WinProcess {
         match &mut self.nt.sync[object] {
             Sync::Event { manual, signaled } => { if !*manual { *signaled = false; } false }
             Sync::Semaphore { count, .. } => { *count -= 1; false }
+            Sync::Timer { manual, signaled, .. } => { if !*manual { *signaled = false; } false }
             Sync::Mutant { owner, depth, abandoned } => { *owner = Some(tid); *depth += 1; core::mem::take(abandoned) }
             Sync::Thread { .. } => false,
         }
+    }
+
+    /// Signals the timers that are due at `now`; a periodic one is set again.
+    fn fire_timers(&mut self, now: u64) {
+        for i in 0..self.nt.timers.len() {
+            if let Sync::Timer { signaled, due, period, .. } = &mut self.nt.sync[self.nt.timers[i]] {
+                if let Some(d) = *due { if now >= d { *signaled = true; *due = (*period > 0).then(|| d.max(now.saturating_sub(*period as u64)) + *period as u64); } }
+            }
+        }
+    }
+    /// The soonest time a set timer is due.
+    fn next_timer(&self) -> Option<u64> {
+        self.nt.timers.iter().filter_map(|&i| match &self.nt.sync[i] { Sync::Timer { due, .. } => *due, _ => None }).min()
     }
 
     /// The status thread `t`'s wait ends with at time `now`, if it ends.
@@ -215,6 +232,7 @@ impl WinProcess {
         let n = self.threads.len();
         let next = loop {
             let now = host.now_ms();
+            self.fire_timers(now);
             for t in 0..n {
                 if self.threads[t].suspended == 0 {
                     if let Some(status) = self.poll(t, now) { self.threads[t].regs.rax = status; self.threads[t].run = Run::Ready; }
@@ -228,7 +246,7 @@ impl WinProcess {
                 Run::Waiting(Wait::Delay { deadline }) => Some(*deadline),
                 Run::Waiting(Wait::Alert { deadline }) | Run::Waiting(Wait::Objects { deadline, .. }) => *deadline,
                 _ => None,
-            }).min();
+            }).chain(self.next_timer()).min();
             let Some(soonest) = soonest else { return Err(Stop::Deadlock) };
             host.sleep(soonest.saturating_sub(now).clamp(1, 50) as u32);
             if !host.keep_going() { return Err(Stop::Host); }
@@ -248,6 +266,14 @@ impl WinProcess {
         cpu.set_state(&st).map_err(Stop::Hypervisor)?;
         *regs = st.regs;
         Ok(())
+    }
+
+    /// The running thread sleeps `ms` and the others run (its registers stay as they are,
+    /// but for RAX).
+    pub(crate) fn pause(&mut self, ms: u32, cpu: &mut impl Vcpu, host: &mut impl Host, regs: &mut Regs) -> Result<(), Stop> {
+        let t = self.current;
+        self.threads[t].run = Run::Waiting(Wait::Delay { deadline: host.now_ms() + ms as u64 });
+        self.schedule(cpu, host, regs)
     }
 
     /// The vCPU's time slice ended: another thread that can run gets the next one.
@@ -368,6 +394,35 @@ impl WinProcess {
             "NtCreateEvent" => Outcome::Return(self.new_sync(a[0], Sync::Event { manual: a[3] as u32 == 0, signaled: a[4] as u8 != 0 })),
             "NtCreateSemaphore" => Outcome::Return(if a[4] as u32 == 0 || a[3] as u32 > a[4] as u32 { STATUS_INVALID_PARAMETER } else { self.new_sync(a[0], Sync::Semaphore { count: a[3] as u32, max: a[4] as u32 }) }),
             "NtCreateMutant" => { let me = self.thread().id; Outcome::Return(self.new_sync(a[0], if a[3] as u8 != 0 { Sync::Mutant { owner: Some(me), depth: 1, abandoned: false } } else { Sync::Mutant { owner: None, depth: 0, abandoned: false } })) }
+            // Waitable timers (SDL's precise sleep). Type 0 stays signaled until it is set again.
+            "NtCreateTimer" => {
+                let r = self.new_sync(a[0], Sync::Timer { manual: a[3] as u32 == 0, signaled: false, due: None, period: 0 });
+                if r == STATUS_SUCCESS { let i = self.nt.sync.len() - 1; self.nt.timers.push(i); }
+                Outcome::Return(r)
+            }
+            "NtSetTimer" => Outcome::Return(match (self.sync_of(a[0]), deadline(self, a[1], now)) {
+                (Err(e), _) | (_, Err(e)) => e,
+                (Ok(s), Ok(d)) => {
+                    let period = a[5] as u32;
+                    let state = a[6];
+                    match &mut self.nt.sync[s] {
+                        Sync::Timer { signaled, due, period: p, .. } => {
+                            let was = *signaled;
+                            (*signaled, *due, *p) = (false, d, period);
+                            if state != 0 { let _ = self.cell.write_user(state, &[was as u8]); }
+                            STATUS_SUCCESS
+                        }
+                        _ => STATUS_OBJECT_TYPE_MISMATCH,
+                    }
+                }
+            }),
+            "NtCancelTimer" => Outcome::Return(match self.sync_of(a[0]) {
+                Err(e) => e,
+                Ok(s) => match &mut self.nt.sync[s] {
+                    Sync::Timer { signaled, due, .. } => { let was = *signaled; *due = None; if a[1] != 0 { let _ = self.cell.write_user(a[1], &[was as u8]); } STATUS_SUCCESS }
+                    _ => STATUS_OBJECT_TYPE_MISMATCH,
+                },
+            }),
             "NtSetEvent" | "NtResetEvent" | "NtClearEvent" | "NtPulseEvent" => status(self.sync_of(a[0]).and_then(|s| match &mut self.nt.sync[s] {
                 Sync::Event { signaled, .. } => {
                     let before = *signaled;

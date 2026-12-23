@@ -130,6 +130,11 @@ pub trait Host {
     /// The guest called host callback `n` (`callback_va(n)`) with the Windows x64
     /// integer arguments `args`; the result goes to RAX.
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 { let _ = (n, args, cell); 0 }
+    /// Asked after each `callback` of a process with threads: Some(ms) lets the cell's
+    /// other threads run for that long, then the guest makes the same call again (what
+    /// `callback` returned is dropped). For a host call that would wait for something
+    /// another thread of the cell does.
+    fn callback_again(&mut self) -> Option<u32> { None }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -480,8 +485,12 @@ impl WinProcess {
                             self.counters.callbacks += 1;
                             let g = &e.regs;
                             let args = [g.rcx, g.rdx, g.r8, g.r9];
-                            e.regs.rax = host.callback(n, args, &mut self.cell);
-                            e.regs.rip = next;
+                            let r = host.callback(n, args, &mut self.cell);
+                            match if self.threads.is_empty() { None } else { host.callback_again() } {
+                                // RIP stays on the thunk: the thread calls again when its turn comes.
+                                Some(ms) => { if let Err(s) = self.pause(ms, cpu, host, &mut e.regs) { return s; } }
+                                None => { e.regs.rax = r; e.regs.rip = next; }
+                            }
                             load = true;
                         }
                         _ => return Stop::Unexpected { reason: e.reason, rip: e.regs.rip },

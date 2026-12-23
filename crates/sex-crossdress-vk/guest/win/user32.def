@@ -85,6 +85,7 @@ MonitorFromRect
 MonitorFromWindow
 MoveWindow
 MsgWaitForMultipleObjects
+MsgWaitForMultipleObjectsEx
 OffsetRect
 OpenClipboard
 PeekMessageA

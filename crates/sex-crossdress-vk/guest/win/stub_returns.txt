@@ -41,3 +41,18 @@ ws2_32!WSAAddressToStringA 0xFFFFFFFF      # SOCKET_ERROR
 iphlpapi!GetAdaptersAddresses 232          # ERROR_NO_DATA
 iphlpapi!GetIpAddrTable 232                # ERROR_NO_DATA
 iphlpapi!GetBestRoute 50                   # ERROR_NOT_SUPPORTED
+dsound!#1 0x88780078                       # DirectSoundCreate: DSERR_NODRIVER
+dsound!#3 0x88780078                       # DirectSoundEnumerateW: DSERR_NODRIVER
+winmm!midiOutOpen 6                        # MMSYSERR_NODRIVER
+winmm!midiInOpen 6                         # MMSYSERR_NODRIVER
+winmm!midiOutGetDevCapsW 2                 # MMSYSERR_BADDEVICEID
+winmm!midiInGetDevCapsW 2                  # MMSYSERR_BADDEVICEID
+ws2_32!#18 0xFFFFFFFF                      # select: SOCKET_ERROR
+ws2_32!#19 0xFFFFFFFF                      # send: SOCKET_ERROR
+ws2_32!#7 0xFFFFFFFF                       # getsockopt: SOCKET_ERROR
+ws2_32!WSAEventSelect 0xFFFFFFFF           # SOCKET_ERROR
+ws2_32!WSAEnumNetworkEvents 0xFFFFFFFF     # SOCKET_ERROR
+ws2_32!WSADuplicateSocketW 0xFFFFFFFF      # SOCKET_ERROR
+ole32!StringFromCLSID 0x8007000E           # E_OUTOFMEMORY
+advapi32!RegOpenKeyA 2                     # ERROR_FILE_NOT_FOUND
+shell32!ShellExecuteA 2                    # file not found

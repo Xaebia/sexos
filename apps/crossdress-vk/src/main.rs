@@ -339,6 +339,8 @@ impl Host for Program {
     fn now_ms(&mut self) -> u64 { sex_std::sex_pdx::get_ticks().saturating_sub(self.t0) }
     fn sleep(&mut self, ms: u32) { let _ = sex_std::sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64)); }
     fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
+    // A Vulkan wait that is not over: the cell's other threads run, then it is asked again.
+    fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n == WINDOW_CALLBACK {
             let window = unsafe { &mut *self.nvk.window };
@@ -372,6 +374,7 @@ impl Host for Program {
         VK_LAST.store(args[0], Relaxed);
         let loud = n < LOGGED_CALLS || n % 1000 == 0;
         if loud { log(&format!("[crossdress.vk.call] n={n} {} slots={:#x}", command_name(args[0]), args[1])); }
+        self.bridge.now_ms = sex_std::sex_pdx::get_ticks().saturating_sub(self.t0);
         let r = self.bridge.call_batched(&mut CellMem(cell), &mut self.nvk, args[0], args[1], args[2], args[3]);
         self.give(cell);
         VK_DONE.fetch_add(1, Relaxed);
@@ -485,7 +488,7 @@ fn save_game(game: &Game, nt: &sex_crossdress::nt::NtState) {
 }
 
 /// `args`: the program's command line after its name; `env`: more environment variables.
-fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>, args: &str, env: &[(&str, &str)], cell_mib: usize, window: *mut Window) -> Result<bool, String> {
+fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>, args: &str, env: &[(&str, &str)], winver: Option<&str>, cell_mib: usize, window: *mut Window) -> Result<bool, String> {
     stage(1);
     let ram = Ram::new(cell_mib << 20).ok_or("no memory for the cell")?;
     let mut proc = match wine {
@@ -498,6 +501,9 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
             sex_crossdress::wine::load(ram, &setup).map_err(|e| format!("Wine's loader setup failed: {e:?}"))?
         }
     };
+    // The Windows version the program is told (Wine's names: win7, win81, win10; Wine's
+    // own default is win10). It is Wine's setting `HKCU\\Software\\Wine`, `Version`.
+    if let Some(v) = winver { proc.nt.registry.push(("hkcu\\software\\wine".into(), "version".into(), v.into())); }
     if let Some(g) = game {
         for (rel, data) in &g.files { proc.nt.add_file(&format!("{}\\{rel}", g.windows), data.clone()); }
     }
@@ -509,7 +515,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: Bridge::new(), nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: Vec::new(), lend_error: None, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: Vec::new(), lend_error: None, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;
@@ -547,6 +553,7 @@ fn main() {
     let mut wine_dir: Option<String> = None;
     let mut game_dir: Option<String> = None;
     let (mut env_list, mut args): (Vec<String>, String) = (Vec::new(), String::new());
+    let mut winver: Option<String> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -557,6 +564,7 @@ fn main() {
             "--game" => game_dir = it.next(),
             // An environment variable for the Windows program: --env NAME=value.
             "--env" => if let Some(v) = it.next() { env_list.push(v); },
+            "--winver" => winver = it.next(),
             // The first plain word is the program, the rest are its own arguments.
             _ if path.is_some() => { if !args.is_empty() { args.push(' '); } args.push_str(&a); }
             _ => path = Some(a),
@@ -617,7 +625,7 @@ fn main() {
     };
     let window: *mut Window = sex_std::window();
     let env: Vec<(&str, &str)> = env_list.iter().filter_map(|v| v.split_once('=')).collect();
-    match run(exe, &exe_name, wine.as_ref(), game.as_ref(), &args, &env, cell_mib, window) {
+    match run(exe, &exe_name, wine.as_ref(), game.as_ref(), &args, &env, winver.as_deref(), cell_mib, window) {
         Ok(true) => std::process::exit(0),
         Ok(false) => std::process::exit(1),
         Err(e) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }

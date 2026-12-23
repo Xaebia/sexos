@@ -29,6 +29,9 @@ extern const uint32_t crossdress_vk_name_count;
 // One call to the host: command `index`, its arguments in 8-byte slots. The commands
 // recorded since the last call go with it and run first.
 uint64_t crossdress_vk_call(uint64_t index, const uint64_t *slots);
+// A command that waits: the recorded list is sent first, then the command goes without
+// the list and without its lock (the host may call it again after other threads ran).
+uint64_t crossdress_vk_wait(uint64_t index, const uint64_t *slots);
 
 // A pointer argument of a recorded command: its slot and how many bytes it names.
 struct crossdress_vk_copy { uint32_t slot; uint64_t bytes; };
