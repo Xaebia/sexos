@@ -909,6 +909,51 @@ int main(void)
     }
     const uint64_t ms_total = now_ms() - t0;
 
+#ifdef SEXOS_NVK_SCENE_HOST
+    /* SCENE_LOOP_S=20 [SCENE_DRAWS=40]: draws for that long, each frame the scene
+     * SCENE_DRAWS times in one pass, and says when a frame took far longer than
+     * usual. For watching what another program's fault does to this one. */
+    if (getenv("SCENE_LOOP_S")) {
+        const uint64_t loop_ms = strtoull(getenv("SCENE_LOOP_S"), NULL, 10) * 1000u;
+        const uint32_t loop_draws = getenv("SCENE_DRAWS") ? (uint32_t)atoi(getenv("SCENE_DRAWS")) : 1u;
+        const uint64_t start = now_ms();
+        uint64_t last = start, second = start, worst = 0;
+        uint32_t in_second = 0;
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        while (last - start < loop_ms) {
+            r = vkBeginCommandBuffer(cmd, &begin);
+            vkCmdBeginRenderPass(cmd, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, NULL);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &zero);
+            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            for (uint32_t d = 0; d < loop_draws; d++)
+                vkCmdDraw(cmd, 36, SCENE_INSTANCES, 0, 0);
+            vkCmdEndRenderPass(cmd);
+            if (r == VK_SUCCESS)
+                r = vkEndCommandBuffer(cmd);
+            if (r == VK_SUCCESS)
+                r = run(device, queue, cmd, fence);
+            const uint64_t now = now_ms();
+            if (now - last > worst)
+                worst = now - last;
+            in_second++;
+            if (r != VK_SUCCESS || now - second >= 1000u) {
+                printf("[nvk.scene] loop mono_ms=%" PRIu64 " frames=%u ms=%" PRIu64 " worst_ms=%" PRIu64 " result=%d\n",
+                       now, in_second, now - second, worst, (int)r);
+                second = now;
+                in_second = 0;
+                worst = 0;
+            }
+            last = now;
+            if (r != VK_SUCCESS)
+                return 30;
+        }
+        printf("[nvk.scene] loop done\n");
+        return 0;
+    }
+#endif
+
     printf("[nvk.scene] done_ms");
     for (uint32_t h = 0; h < SCENE_FRAMES / 100u; h++)
         printf(" %u=%" PRIu32, (h + 1u) * 100u, hundreds[h]);
