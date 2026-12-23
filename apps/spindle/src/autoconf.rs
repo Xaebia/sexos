@@ -619,7 +619,7 @@ mod runtime {
             if path.len() > w::PATH_BYTES { return false; }
             reg[..path.len()].copy_from_slice(path);
             if let Some(bytes) = data {
-                if bytes.len() > w::DATA_MAX { return false; }
+                if bytes.len() > w::SPINDLE_DATA_MAX { return false; }
                 reg[w::PATH_BYTES..w::PATH_BYTES + bytes.len()].copy_from_slice(bytes);
             }
             self.seq = (self.seq + 1) & 0xFFFF;
@@ -762,7 +762,7 @@ mod runtime {
                     self.known_loaded = true;
                     if status == w::OK && value > 0 {
                         if let Some(reg) = region() {
-                            let n = (value as usize).min(KNOWN_CONF_MAX).min(w::DATA_MAX);
+                            let n = (value as usize).min(KNOWN_CONF_MAX).min(w::SPINDLE_DATA_MAX);
                             let mut copy = [0u8; KNOWN_CONF_MAX];
                             copy[..n].copy_from_slice(&reg[w::PATH_BYTES..w::PATH_BYTES + n]);
                             let known = KnownNetworks::parse(&copy[..n]);
@@ -786,7 +786,7 @@ mod runtime {
                     self.known_loaded = true;
                     if status == w::OK && value > 0 {
                         if let Some(reg) = region() {
-                            let n = (value as usize).min(KNOWN_CONF_MAX).min(w::DATA_MAX);
+                            let n = (value as usize).min(KNOWN_CONF_MAX).min(w::SPINDLE_DATA_MAX);
                             let mut copy = [0u8; KNOWN_CONF_MAX];
                             copy[..n].copy_from_slice(&reg[w::PATH_BYTES..w::PATH_BYTES + n]);
                             self.known = KnownNetworks::parse(&copy[..n]);
@@ -820,7 +820,7 @@ mod runtime {
                     let mut started_tether = false;
                     if status == w::OK && value > 0 {
                         if let Some(reg) = region() {
-                            let n = (value as usize).min(256).min(w::DATA_MAX);
+                            let n = (value as usize).min(256).min(w::SPINDLE_DATA_MAX);
                             let mut copy = [0u8; 256];
                             copy[..n].copy_from_slice(&reg[w::PATH_BYTES..w::PATH_BYTES + n]);
                             if let Some(target) = parse_tether_conf(&copy[..n]).filter(|_| !self.no_tether) {
