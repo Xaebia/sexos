@@ -137,7 +137,7 @@ impl Media {
                     continue;
                 }
                 Update::Frame => { st.frame += 1; st.ready = 3; st.ended = 0; }
-                Update::Ended => { if st.ended == 0 { sex_std::record(&format!("[prism.media] stream={id} ended")); } st.ended = 1; }
+                Update::Ended => { if st.ended == 0 { sex_std::record(&format!("[prism.media] stream={id} ended frames={} at_ms={}", st.frame, s.playback.position_ms())); } st.ended = 1; }
                 // Short of bytes: what is shown stays, playing on waits.
                 Update::Buffering => { if st.ready > 2 { st.ready = 2; } }
                 Update::Waiting | Update::Paused => {}
@@ -155,7 +155,8 @@ impl Media {
             // that is open and not short of bytes has enough.
             if st.ready >= 1 && !s.wants_play && !short && st.ready < 3 { st.ready = 3; }
             st.duration = duration as f64 / 1000.0;
-            st.time = s.playback.position_ms() as f64 / 1000.0;
+            // A stream that ended is at its end, wherever the last picture's clock stood.
+            st.time = if st.ended != 0 && duration > 0 { duration as f64 / 1000.0 } else { s.playback.position_ms() as f64 / 1000.0 };
             // The player does not say how far its pieces reach: no further than is played.
             st.buffered = if st.ended != 0 { st.duration } else { st.time };
             if let Some((_, w, h)) = s.playback.picture() {

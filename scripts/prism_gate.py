@@ -47,6 +47,7 @@ VIDEO=b"""<!doctype html><meta charset=utf-8><title>video waiting</title><body s
 v.onerror=function(){document.title='video failed '+(v.error&&v.error.code)};
 v.onloadedmetadata=function(){size=v.videoWidth+'x'+v.videoHeight;document.title='video meta '+size};
 v.ontimeupdate=function(){if(v.currentTime>0.2&&!v.paused&&v.videoWidth)document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' moving'};
+v.onplaying=function(){console.log('video playing t='+v.currentTime)};v.onended=function(){document.title='video ok '+v.videoWidth+'x'+v.videoHeight+' ended t='+v.currentTime.toFixed(2)};
 v.play().catch(function(e){document.title='video refused '+e.name})</script>"""
 asked=[]
 again=[]
@@ -190,7 +191,10 @@ def main():
    typed(q,f'run +net prism http://10.0.2.2:{PORT}/media/page')
    q.key('ret')
    try:
-    g['wait'](r'\[prism\.title\] video ok \d+x\d+ moving\n',n,240)
+    g['wait'](r'\[prism\.title\] video ok 320x240 (moving|ended t=2\.00)\n',n,240)
+    # Pictures were shown, not only counted past: the player says how many when it ends.
+    shown=int(g['wait'](r'\[prism\.media\] stream=1 ended frames=(\d+) at_ms=\d+\n',n,60)[1])
+    assert shown>=5,f'the clip ended after {shown} pictures'
    finally:
     print(f'[prism.gate] the clip was asked for with: {ranges[:12]} ({len(ranges)} asks)',flush=True);time.sleep(1);shot('prism-video')
    text=t()[s:];assert '[std.abort]' not in text and 'KERNEL PANIC' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked' not in text,'a fault after the checks passed'
