@@ -341,6 +341,10 @@ pub(crate) fn video_engines() -> (bool, bool, bool) {
 // 8-15 SM number, 16-23 SMs per TPC, 24-31 max warps per SM.
 static NVK_GR_FACTS: AtomicU64 = AtomicU64::new(0);
 
+/// How the card divides its ZCULL memory (zeros: not known), read (before `NVK_GR_FACTS` is set).
+static NVK_ZCULL: [core::sync::atomic::AtomicU32; rm::ZcullInfo::WORDS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; rm::ZcullInfo::WORDS];
+
 fn record_nvk_gr_facts(s: &mut Session, bar0: &mut Bar0, clock: &mut impl Clock,
                        info: &rm::StaticInfo, classes: bool) {
     // Config dword 0x08 (revision, class) through BAR0's PCI config mirror.
@@ -365,11 +369,18 @@ fn record_nvk_gr_facts(s: &mut Session, bar0: &mut Bar0, clock: &mut impl Clock,
         | u64::from(sm) << 8
         | u64::from(gr.sm_per_tpc) << 16
         | u64::from(gr.max_warps_per_sm) << 24;
-    let _ = NVK_GR_FACTS.compare_exchange(0, packed, Ordering::Relaxed, Ordering::Relaxed);
+    match s.zcull_static_info(bar0, clock, info) {
+        Ok(words) => {
+            log!("[nvidia.nvk.facts] {:?}", rm::ZcullInfo::from_words(words));
+            for (slot, word) in NVK_ZCULL.iter().zip(words) { slot.store(word, Ordering::Relaxed); }
+        }
+        Err(e) => log!("[nvidia.nvk.facts] unavailable step=zcull_info reason={:?}", e),
+    }
+    let _ = NVK_GR_FACTS.compare_exchange(0, packed, Ordering::Release, Ordering::Relaxed);
 }
 
 fn nvk_hardware(bars: &n::Bars, info: &rm::StaticInfo) -> Option<nvk_device_info::Hardware> {
-    let packed = NVK_GR_FACTS.load(Ordering::Relaxed);
+    let packed = NVK_GR_FACTS.load(Ordering::Acquire);
     if packed >> 63 == 0 { return None; }
     Some(nvk_device_info::Hardware {
         bus: bars.bus,
@@ -381,6 +392,7 @@ fn nvk_hardware(bars: &n::Bars, info: &rm::StaticInfo) -> Option<nvk_device_info
         tpcs: info.tpcs,
         sm_per_tpc: u32::from((packed >> 16) as u8),
         max_warps_per_sm: u32::from((packed >> 24) as u8),
+        zcull: rm::ZcullInfo::from_words(core::array::from_fn(|i| NVK_ZCULL[i].load(Ordering::Relaxed))),
     })
 }
 

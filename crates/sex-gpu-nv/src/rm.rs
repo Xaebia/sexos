@@ -1234,6 +1234,63 @@ impl<'m, 'a> Session<'m, 'a> {
             _ => Err(Error::Gsp("invalid GR info reply length")),
         }
     }
+
+    /// How GR engine 0 divides its ZCULL memory, which lets it drop hidden pixels a block
+    /// at a time. nouveau asks for it with the public control 0x20801206; in 535 that one
+    /// is answered by the driver on the CPU, from this same internal control.
+    pub fn zcull_static_info(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
+                             s: &StaticInfo) -> Result<[u32; ZcullInfo::WORDS], Error> {
+        let reply = self.control(m, c, s.internal_client, s.internal_subdevice,
+                                 CTRL_INTERNAL_STATIC_KGR_GET_ZCULL_INFO, &[0; GR_INFO_ENGINES * ZCULL_INFO_BYTES])?;
+        zcull_words(reply)
+    }
+}
+
+/// NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ZCULL_INFO (535.113.01 ctrl2080internal.h):
+/// one NV2080_CTRL_INTERNAL_STATIC_GR_ZCULL_INFO of ten words for each GR engine.
+const CTRL_INTERNAL_STATIC_KGR_GET_ZCULL_INFO: u32 = 0x2080_0a2c;
+const ZCULL_INFO_BYTES: usize = 40;
+
+/// NV2080_CTRL_INTERNAL_STATIC_GR_ZCULL_INFO, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZcullInfo {
+    pub width_align: u32,
+    pub height_align: u32,
+    pub pixel_squares_by_aliquots: u32,
+    pub aliquot_total: u32,
+    pub region_byte_multiplier: u32,
+    pub region_header_size: u32,
+    pub subregion_header_size: u32,
+    pub subregion_count: u32,
+    pub subregion_width_align: u32,
+    pub subregion_height_align: u32,
+}
+
+impl ZcullInfo {
+    pub const WORDS: usize = ZCULL_INFO_BYTES / 4;
+
+    pub const fn from_words(w: [u32; Self::WORDS]) -> Self {
+        Self {
+            width_align: w[0],
+            height_align: w[1],
+            pixel_squares_by_aliquots: w[2],
+            aliquot_total: w[3],
+            region_byte_multiplier: w[4],
+            region_header_size: w[5],
+            subregion_header_size: w[6],
+            subregion_count: w[7],
+            subregion_width_align: w[8],
+            subregion_height_align: w[9],
+        }
+    }
+}
+
+fn zcull_words(params: &[u8]) -> Result<[u32; ZcullInfo::WORDS], Error> {
+    let mut words = [0; ZcullInfo::WORDS];
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = rd32(params, index * 4).ok_or(Error::Gsp("short ZCULL info"))?;
+    }
+    Ok(words)
 }
 
 /// NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO (535.113.01 ctrl2080internal.h).
@@ -1284,6 +1341,18 @@ impl GrInfo {
 #[cfg(test)]
 mod gr_info_tests {
     use super::*;
+
+    #[test]
+    fn reads_engine_zeros_zcull_words_in_order() {
+        let mut params = [0u8; GR_INFO_ENGINES * ZCULL_INFO_BYTES];
+        for index in 0..20 { wr32(&mut params, index * 4, index as u32 + 1); }
+        assert_eq!(ZcullInfo::from_words(zcull_words(&params).unwrap()), ZcullInfo {
+            width_align: 1, height_align: 2, pixel_squares_by_aliquots: 3, aliquot_total: 4,
+            region_byte_multiplier: 5, region_header_size: 6, subregion_header_size: 7,
+            subregion_count: 8, subregion_width_align: 9, subregion_height_align: 10,
+        });
+        assert!(zcull_words(&params[..39]).is_err());
+    }
 
     #[test]
     fn reads_engine_zero_by_position_and_names_the_sm() {
