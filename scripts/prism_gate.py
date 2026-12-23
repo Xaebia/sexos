@@ -151,7 +151,7 @@ def main():
    assert again==['style.css'],'the kept style sheet was not asked about with its tag'
    text=t()[s:];assert '[std.abort]' not in text and 'KERNEL PANIC' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked' not in text,'a fault after the checks passed'
   except Exception as e:
-   time.sleep(2);shot('prism-failed');said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-8000:]
+   time.sleep(2);shot('prism-failed');said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l) and '[app.program.code]' not in l and 'eligible=1' not in l)[-8000:]
    print(f'[prism.gate] FAILED: {type(e).__name__}: {str(e)[:300]}\n--- what the system said ---\n{said}',flush=True)
    print('--- the last lines, whatever they are ---\n'+'\n'.join(l[:240] for l in t()[s:].split('\n')[-60:]),flush=True)
    named(t()[s:]);sys.exit('[prism.gate] failed')

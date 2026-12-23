@@ -55,7 +55,7 @@ def main():
   try:
    for pattern in wanted:until(t,pattern,s,600)
   except Exception as e:
-   time.sleep(2);said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l))[-8000:]
+   time.sleep(2);said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l) and '[app.program.code]' not in l and 'eligible=1' not in l)[-8000:]
    print(f'[webshot.gate] FAILED: {type(e).__name__}: {str(e)[:300]}\n--- what the system said ---\n{said}',flush=True)
    print('--- the last lines, whatever they are ---\n'+'\n'.join(l[:240] for l in t()[s:].split('\n')[-60:]),flush=True)
    named(t()[s:]);sys.exit('[webshot.gate] failed')

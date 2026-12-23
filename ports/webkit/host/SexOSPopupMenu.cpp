@@ -44,7 +44,9 @@ void PopupMenuSexOS::show(const IntRect& rect, LocalFrameView& frameView, int se
     if (m_view->popup && m_view->popup != this)
         m_view->popup->close(true);
 
-    auto& font = m_client->menuStyle().font();
+    // The style is a value: its font lives only as long as this copy.
+    PopupMenuStyle menuStyle = m_client->menuStyle();
+    auto& font = menuStyle.font();
     m_rowHeight = std::max(22, static_cast<int>(font.metricsOfPrimaryFont().height() * 1.5f));
     float widest = rect.width();
     for (int i = 0; i < rows(); ++i)

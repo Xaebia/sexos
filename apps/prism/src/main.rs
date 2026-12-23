@@ -60,6 +60,9 @@ mod view;
 
 #[cfg(webkit)]
 fn main() {
+    // C and C++ parts of the engine set themselves up in constructors (pixman picks its
+    // drawing routines in one); a Rust program runs them itself, before any engine call.
+    unsafe { sex_libc::cxx::run_constructors() };
     view::run(std::env::args().nth(1));
     std::process::exit(0);
 }

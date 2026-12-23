@@ -25,6 +25,9 @@ struct Told {
     title: Option<String>,
     address: Option<String>,
     loading: Option<(bool, i32)>,
+    /// A load began since the window last looked: a page given as text starts and ends
+    /// inside one turn of the engine, and only the end would be seen.
+    began: bool,
     failed: Option<(String, i32, String)>,
     open: Vec<String>,
     console: u32,
@@ -38,7 +41,7 @@ fn text(p: *const c_char) -> String { if p.is_null() { String::new() } else { un
 extern "C" fn needs_paint(c: *mut c_void, _x: c_int, _y: c_int, _w: c_int, _h: c_int) { told(c).dirty = true; }
 extern "C" fn title(c: *mut c_void, t: *const c_char) { told(c).title = Some(text(t)); }
 extern "C" fn address(c: *mut c_void, u: *const c_char) { told(c).address = Some(text(u)); }
-extern "C" fn loading(c: *mut c_void, on: c_int, percent: c_int) { told(c).loading = Some((on != 0, percent)); }
+extern "C" fn loading(c: *mut c_void, on: c_int, percent: c_int) { let t = told(c); t.began |= on != 0; t.loading = Some((on != 0, percent)); }
 extern "C" fn failed(c: *mut c_void, u: *const c_char, code: c_int, m: *const c_char) { told(c).failed = Some((text(u), code, text(m))); }
 extern "C" fn open(c: *mut c_void, u: *const c_char) { told(c).open.push(text(u)); }
 extern "C" fn console(c: *mut c_void, level: c_int, m: *const c_char, source: *const c_char, line: c_int) {
@@ -346,7 +349,8 @@ pub fn run(start: Option<String>) {
         if let Some(url) = page.told.open.pop() { page.told.open.clear(); page.load_url(&url); }
         let mut now_address = page.told.address.take();
         if let Some((on, percent)) = page.told.loading.take() {
-            if was_loading && !on {
+            let began = core::mem::take(&mut page.told.began);
+            if (was_loading || began) && !on {
                 let mut title = [0u8; 256];
                 let mut url = [0u8; 1024];
                 unsafe {
