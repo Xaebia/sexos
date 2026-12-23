@@ -45,3 +45,13 @@ The shared variable name is the opt-in. A normal shader never uses it.
 ## Regenerate data
 `python3 gen_ttu_check_data.py` (needs glslangValidator) rewrites
 `sexos_nvk_ttu_check_data.h`.
+
+## Probe v2 sweeps (R2b, 2026-12-23)
+After the four base cases pass, the program runs about 60 variants of the
+AABB and triangle scenes. Each changes one field (node header bytes, child
+box bytes, primitive words, TLAS node, instance transforms) and sweeps 32
+rays along x, y or z in 0.125 steps from -1. Each prints one line:
+`v=NAME ax=A mask=HEX errs=N first=LANE s30=... s31=... s38=...`. A mask bit
+set means that lane hit (lane i sits at -1 + 0.125 i). Variants that may make
+the TTU reject or fault run last. Findings from v621:
+`/mnt/project-files/gpu/ray-query/r2/x17-v621-ttu-findings.md`.

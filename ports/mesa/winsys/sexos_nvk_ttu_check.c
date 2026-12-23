@@ -286,6 +286,213 @@ static void report(const char *name, const struct lane *lanes, int (*inside)(uin
     }
 }
 
+
+/* Records and runs one 32-lane dispatch of pipe; 0 or a step code. */
+static int dispatch_once(VkDevice device, VkQueue queue, VkCommandBuffer cmd, VkFence fence,
+                         VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet set)
+{
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS)
+        return 20;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    vkCmdDispatch(cmd, 1, 1, 1);
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                         1, &mb, 0, NULL, 0, NULL);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
+        return 20;
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+    };
+    if (vkResetFences(device, 1, &fence) != VK_SUCCESS ||
+        vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS ||
+        vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull) != VK_SUCCESS)
+        return 21;
+    return 0;
+}
+
+/* Probe v2: one known-good scene (AABB BLAS or triangle BLAS behind the
+ * TLAS), one field changed, 32 rays swept along one axis at 0.125 steps.
+ * The hit mask per variant shows how the change moved or broke the box. */
+enum { SCENE_AABB = 1, SCENE_TRI = 0 };
+struct patch { uint16_t off; uint8_t width; uint32_t value; };
+struct variant {
+    const char *name;
+    uint8_t scene;
+    uint8_t axes; /* bit 0 x sweep, bit 1 y sweep, bit 2 z sweep */
+    uint8_t npatch;
+    struct patch p[2];
+};
+
+static const struct variant variants[] = {
+    { "base", SCENE_AABB, 7, 0, { { 0 } } },
+    { "base", SCENE_TRI, 3, 0, { { 0 } } },
+    /* AABB BLAS root node (0x400) header bytes, each +1. */
+    { "aabb.n00+1", SCENE_AABB, 7, 1, { { 0x400, 1, 0x01 } } },
+    { "aabb.n01+1", SCENE_AABB, 7, 1, { { 0x401, 1, 0x80 } } },
+    { "aabb.n02+1", SCENE_AABB, 7, 1, { { 0x402, 1, 0x80 } } },
+    { "aabb.n03+1", SCENE_AABB, 7, 1, { { 0x403, 1, 0x80 } } },
+    { "aabb.n01-1", SCENE_AABB, 7, 1, { { 0x401, 1, 0x7e } } },
+    { "aabb.n02-1", SCENE_AABB, 7, 1, { { 0x402, 1, 0x7e } } },
+    { "aabb.n03-1", SCENE_AABB, 7, 1, { { 0x403, 1, 0x7e } } },
+    /* AABB root node words 0x404..0x40c (origin?) = 0.5f, 0x418/0x41c. */
+    { "aabb.n04=.5", SCENE_AABB, 7, 1, { { 0x404, 4, 0x3f000000 } } },
+    { "aabb.n08=.5", SCENE_AABB, 7, 1, { { 0x408, 4, 0x3f000000 } } },
+    { "aabb.n0c=.5", SCENE_AABB, 7, 1, { { 0x40c, 4, 0x3f000000 } } },
+    { "aabb.n18=1", SCENE_AABB, 7, 1, { { 0x418, 4, 0x00000001 } } },
+    /* Child 0 quantized bytes (0x420: 00 ff 00 ff 00 ff 00 41). */
+    { "aabb.c0=40", SCENE_AABB, 7, 1, { { 0x420, 1, 0x40 } } },
+    { "aabb.c1=80", SCENE_AABB, 7, 1, { { 0x421, 1, 0x80 } } },
+    { "aabb.c2=40", SCENE_AABB, 7, 1, { { 0x422, 1, 0x40 } } },
+    { "aabb.c3=80", SCENE_AABB, 7, 1, { { 0x423, 1, 0x80 } } },
+    { "aabb.c4=40", SCENE_AABB, 7, 1, { { 0x424, 1, 0x40 } } },
+    { "aabb.c5=80", SCENE_AABB, 7, 1, { { 0x425, 1, 0x80 } } },
+    { "aabb.c6=ff", SCENE_AABB, 7, 1, { { 0x426, 1, 0xff } } },
+    /* Second child slot (0x428) copied from the first: two children. */
+    { "aabb.child1", SCENE_AABB, 7, 2, { { 0x428, 4, 0xff00ff00 }, { 0x42c, 4, 0x4100ff00 } } },
+    /* AABB primitive block (0x200..0x21c) words. */
+    { "aabb.p08=0", SCENE_AABB, 7, 1, { { 0x208, 4, 0x00000000 } } },
+    { "aabb.p08=2", SCENE_AABB, 7, 1, { { 0x208, 4, 0x40000000 } } },
+    { "aabb.p0c=0", SCENE_AABB, 7, 1, { { 0x20c, 4, 0x00000000 } } },
+    { "aabb.p0c=-2", SCENE_AABB, 7, 1, { { 0x20c, 4, 0xc0000000 } } },
+    { "aabb.p10=2", SCENE_AABB, 7, 1, { { 0x210, 4, 0x40000000 } } },
+    { "aabb.p18=2", SCENE_AABB, 7, 1, { { 0x218, 4, 0x40000000 } } },
+    /* TLAS root node (0x1700: a0 80 80 00) and its child (0x1720). */
+    { "tlas.n00+1", SCENE_AABB, 7, 1, { { 0x1700, 1, 0xa1 } } },
+    { "tlas.n01+1", SCENE_AABB, 7, 1, { { 0x1701, 1, 0x81 } } },
+    { "tlas.n02+1", SCENE_AABB, 7, 1, { { 0x1702, 1, 0x81 } } },
+    { "tlas.n03=7f", SCENE_AABB, 7, 1, { { 0x1703, 1, 0x7f } } },
+    { "tlas.c1=3f", SCENE_AABB, 7, 1, { { 0x1721, 1, 0x3f } } },
+    { "tlas.c3=3f", SCENE_AABB, 7, 1, { { 0x1723, 1, 0x3f } } },
+    { "tlas.c5=7f", SCENE_AABB, 7, 1, { { 0x1725, 1, 0x7f } } },
+    { "tlas.c0=40", SCENE_AABB, 7, 1, { { 0x1720, 1, 0x40 } } },
+    /* Instance transforms: leaf (0x1600 + 0x10) and page (0x1180 + 0x100)
+     * x translation = 0.5. */
+    { "tlas.leafT.x=.5", SCENE_AABB, 7, 1, { { 0x161c, 4, 0x3f000000 } } },
+    { "tlas.pageT.x=.5", SCENE_AABB, 7, 1, { { 0x128c, 4, 0x3f000000 } } },
+    { "tlas.leafT.sx=2", SCENE_AABB, 7, 1, { { 0x1610, 4, 0x40000000 } } },
+    { "tlas.pageT.sx=2", SCENE_AABB, 7, 1, { { 0x1280, 4, 0x40000000 } } },
+    /* Instance leaf flags/mask byte (0x160f = top byte of root word). */
+    /* Triangle block (0x180: 5, then 4b3fffff bf800003 x2, 4b3fffff b4c00000). */
+    { "tri.p08+1", SCENE_TRI, 3, 1, { { 0x188, 4, 0x4b400000 } } },
+    { "tri.p0c=-.5", SCENE_TRI, 3, 1, { { 0x18c, 4, 0xbf000003 } } },
+    { "tri.p0c=-2", SCENE_TRI, 3, 1, { { 0x18c, 4, 0xc0000003 } } },
+    { "tri.p10+1", SCENE_TRI, 3, 1, { { 0x190, 4, 0x4b400000 } } },
+    { "tri.p14=-2", SCENE_TRI, 3, 1, { { 0x194, 4, 0xc0000003 } } },
+    { "tri.p18+1", SCENE_TRI, 3, 1, { { 0x198, 4, 0x4b400000 } } },
+    { "tri.p1c=-.5", SCENE_TRI, 3, 1, { { 0x19c, 4, 0xbf000000 } } },
+    { "tri.p1c=0", SCENE_TRI, 3, 1, { { 0x19c, 4, 0x00000000 } } },
+    /* Triangle BLAS root node (0x380: 60 7f 7f 00) and child (0x3a0). */
+    { "tri.n00=61", SCENE_TRI, 3, 1, { { 0x380, 1, 0x61 } } },
+    { "tri.n01=80", SCENE_TRI, 3, 1, { { 0x381, 1, 0x80 } } },
+    { "tri.c1=80", SCENE_TRI, 3, 1, { { 0x3a1, 1, 0x80 } } },
+    { "tri.c3=80", SCENE_TRI, 3, 1, { { 0x3a3, 1, 0x80 } } },
+    { "tri.c6=00", SCENE_TRI, 3, 1, { { 0x3a6, 1, 0x00 } } },
+    /* Last: changes that may make the TTU reject or fault. */
+    { "aabb.n1c=0", SCENE_AABB, 7, 1, { { 0x41c, 4, 0x00000000 } } },
+    { "aabb.n1c=3", SCENE_AABB, 7, 1, { { 0x41c, 4, 0x00000003 } } },
+    { "aabb.p00=4", SCENE_AABB, 7, 1, { { 0x200, 4, 0x00000004 } } },
+    { "tlas.leaf04=0", SCENE_AABB, 7, 1, { { 0x1604, 4, 0x00000000 } } },
+    { "tri.p00=4", SCENE_TRI, 3, 1, { { 0x180, 4, 0x00000004 } } },
+    { "tri.p00=1", SCENE_TRI, 3, 1, { { 0x180, 4, 0x00000001 } } },
+    { "tri.c7=02", SCENE_TRI, 3, 1, { { 0x3a7, 1, 0x02 } } },
+};
+
+static void sweep_lane(struct lane *l, uint32_t i, uint64_t root, int axis, int tri)
+{
+    float s = -1.0f + 0.125f * (float)i;
+    float o[3] = { 0.5f, 0.5f, -1.0f }, d[3] = { 0.0f, 0.0f, 1.0f };
+    if (tri)
+        o[0] = o[1] = 0.25f;
+    if (axis == 0) {
+        o[0] = s;
+    } else if (axis == 1) {
+        o[1] = s;
+    } else {
+        o[0] = -5.0f;
+        o[2] = s;
+        d[0] = 1.0f;
+        d[2] = 0.0f;
+    }
+    uint32_t s00[4], s08[4];
+    control_words(s00, s08);
+    uint32_t s04[4] = { fbits(o[0]), fbits(o[1]), fbits(o[2]), fbits(0.0f) };
+    uint32_t s05[4] = { fbits(d[0]), fbits(d[1]), fbits(d[2]), fbits(20.0f) };
+    uint32_t s20[4] = { (uint32_t)root, (uint32_t)(root >> 32) | 0x10000000u, 0, 0 };
+    memcpy(l->in[0], s00, 16);
+    memcpy(l->in[1], s04, 16);
+    memcpy(l->in[2], s05, 16);
+    memcpy(l->in[3], s08, 16);
+    memcpy(l->in[4], s20, 16);
+}
+
+static int run_variants(VkDevice device, VkQueue queue, VkCommandBuffer cmd, VkFence fence,
+                        VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet set,
+                        struct buffer *bvh, struct lane *lanes)
+{
+    static const char axis_name[3] = { 'x', 'y', 'z' };
+    for (size_t v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
+        const struct variant *var = &variants[v];
+        for (int axis = 0; axis < 3; axis++) {
+            if (!(var->axes & (1u << axis)))
+                continue;
+            write_bvh(bvh->map, bvh->address, var->scene == SCENE_AABB);
+            uint8_t *bytes = bvh->map;
+            for (int k = 0; k < var->npatch; k++) {
+                const struct patch *p = &var->p[k];
+                if (p->width == 1)
+                    bytes[p->off] = (uint8_t)p->value;
+                else
+                    memcpy(bytes + p->off, &p->value, 4);
+            }
+            uint64_t root =
+                bvh->address + TLAS_OFFSET + ((uint32_t *)bvh->map)[TLAS_OFFSET / 4 + 8];
+            memset(lanes, 0, sizeof(struct lane) * LANES);
+            for (uint32_t i = 0; i < LANES; i++)
+                sweep_lane(&lanes[i], i, root, axis, var->scene == SCENE_TRI);
+            printf("[nvk.ttu] submit v=%s ax=%c\n", var->name, axis_name[axis]);
+            fflush(stdout);
+            int r = dispatch_once(device, queue, cmd, fence, pipe, layout, set);
+            if (r)
+                return r;
+            uint32_t mask = 0, first = LANES, errs = 0;
+            for (uint32_t i = 0; i < LANES; i++) {
+                const uint32_t *o = lanes[i].out[0];
+                int miss = o[0] == UINT32_MAX && o[1] == UINT32_MAX && o[2] == UINT32_MAX &&
+                           o[3] == UINT32_MAX;
+                errs += (o[3] & 0xf0000000u) == 0xe0000000u;
+                if (!miss) {
+                    mask |= 1u << i;
+                    if (first == LANES)
+                        first = i;
+                }
+            }
+            /* Lane i is at -1 + 0.125 i along the axis. */
+            printf("[nvk.ttu] v=%s ax=%c mask=%08x errs=%u", var->name, axis_name[axis], mask,
+                   errs);
+            if (first < LANES) {
+                const struct lane *l = &lanes[first];
+                printf(" first=%u s30=%08x,%08x,%08x,%08x s31=%08x,%08x s38=%08x,%08x", first,
+                       l->out[0][0], l->out[0][1], l->out[0][2], l->out[0][3], l->out[1][0],
+                       l->out[1][3], l->out[3][0], l->out[3][1]);
+            }
+            printf("\n");
+            fflush(stdout);
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     VkApplicationInfo app = {
@@ -528,6 +735,15 @@ int main(void)
             report(cases[c], lanes, c == 3 ? inside_box : inside_triangle);
         }
         fflush(stdout);
+    }
+
+    /* Probe v2 sweeps (R2b): only if the TTU answered the base cases. */
+    if (exit_code == 0) {
+        int r = run_variants(device, queue, cmd, fence, pipes[1], layout, set, &bvh, lanes);
+        if (r) {
+            printf("[nvk.ttu] stopped step=variants result=%d\n", r);
+            exit_code = r;
+        }
     }
 
     printf("[nvk.ttu] complete exit=%d\n", exit_code);
