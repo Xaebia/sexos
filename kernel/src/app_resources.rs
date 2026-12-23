@@ -864,9 +864,12 @@ pub fn retire(pd:&ProtectionDomain,slot:u64)->[u64;4]{
         let app=&mut apps[index];g.authorize(pd.id,app.target,app.boot_task,RETIRE)?;
         if app.retired{return Ok([0,app.pool,app.count as u64*4096,app.task as u64])}
         // What the release waits for, said once each: 1 a holder's ack, 2 the pager's own
-        // cleanup, 3 a task of the run still on a core (or the run alive).
+        // cleanup, 3 a task of the run still on a core (or the run alive), 4 a watcher.
+        // 4: a watcher still clearing the run (the GPU service unbinding its pins, so no
+        // device reads a retired page); given up after its fourth notice (about 0.25 s; the scan runs that long anyway).
         let waits=match dead(app){Err(e)=>Some((3,e)),Ok(())=>if app.acked!=REQUIRED{Some((1,RETRY))}
-            else if !crate::paging::target_cleanup_complete(app.target)?{Some((2,RETRY))}else{None}};
+            else if !crate::paging::target_cleanup_complete(app.target)?{Some((2,RETRY))}
+            else if app.watch.iter().any(|w|w.holder!=0&&w.tries<4&&ended(app,w.task)){Some((4,RETRY))}else{None}};
         if let Some((why,status))=waits{
             if app.waits!=why{app.waits=why;crate::serial_println!("[app.retire.waits] target={} task={} why={} status={} acked={} required={}",app.target,app.task,why,status,app.acked,REQUIRED);}
             return Err(status);

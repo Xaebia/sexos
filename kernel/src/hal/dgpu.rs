@@ -24,42 +24,16 @@
 //! service the GPU stays in D3hot, which every PCI device must accept.
 
 use super::acpi::stall_us;
-use crate::hal::pci::{pci_config_read, pci_config_write};
+use crate::pci_power::Hw;
 use crate::serial_println;
 use alloc::string::String;
 use alloc::vec::Vec;
+pub use sex_pcipm::Bdf;
+use sex_pcipm::{pm, Config};
 use sex_pdx::power as w;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Bdf { pub bus: u8, pub dev: u8, pub func: u8 }
-impl core::fmt::Display for Bdf {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{:02x}:{:02x}.{}", self.bus, self.dev, self.func) }
-}
-fn rd(b: Bdf, at: u8) -> u32 { unsafe { pci_config_read(b.bus, b.dev, b.func, at & 0xFC) } }
-fn wr(b: Bdf, at: u8, v: u32) { unsafe { pci_config_write(b.bus, b.dev, b.func, at & 0xFC, v) } }
-fn exists(b: Bdf) -> bool { rd(b, 0) & 0xFFFF != 0xFFFF }
-
-/// The PCI power management capability's offset.
-fn pm_cap(b: Bdf) -> Option<u8> {
-    if (rd(b, 0x04) >> 16) & 0x10 == 0 { return None; }
-    let mut at = (rd(b, 0x34) & 0xFC) as u8;
-    for _ in 0..48 {
-        if at < 0x40 { return None; }
-        let v = rd(b, at);
-        if v & 0xFF == 0x01 { return Some(at); }
-        at = ((v >> 8) & 0xFC) as u8;
-    }
-    None
-}
-/// Sets D0 (0) or D3hot (3); returns the state it was in. PME status (bit 15) is
-/// write-one-to-clear, so it is never written back.
-fn set_pm_state(b: Bdf, state: u32) -> Option<u32> {
-    let cap = pm_cap(b)?;
-    let csr = rd(b, cap + 4);
-    wr(b, cap + 4, (csr & 0x7FFC) | state);
-    Some(csr & 3)
-}
-fn pm_state(b: Bdf) -> Option<u32> { pm_cap(b).map(|c| rd(b, c + 4) & 3) }
+fn rd(b: Bdf, at: u16) -> u32 { Hw.read(b, at) }
+fn exists(b: Bdf) -> bool { sex_pcipm::exists(&mut Hw, b) }
 
 fn is_bridge(b: Bdf) -> bool { (rd(b, 0x0C) >> 16) & 0x7F == 1 }
 fn secondary_bus(b: Bdf) -> u8 { (rd(b, 0x18) >> 8) as u8 }
@@ -103,6 +77,7 @@ fn nvidia_chip(gpu: Bdf, hhdm: u64) -> Option<(u32, &'static str)> {
     };
     Some((chip, label))
 }
+
 // ── State kept for `power_on` ─────────────────────────────────────────────
 
 struct Off {
@@ -116,20 +91,12 @@ struct Off {
     port_alone: bool,
     port_d3: bool,
     /// Each function's configuration header (0x04..0x40), restored after power returns.
-    saved: Vec<(Bdf, [u32; 16])>,
-    port_saved: Option<[u32; 16]>,
+    saved: Vec<(Bdf, pm::Saved)>,
+    port_saved: Option<pm::Saved>,
     cold: bool,
     on: bool,
 }
 static OFF: spin::Mutex<Vec<Off>> = spin::Mutex::new(Vec::new());
-
-fn save(b: Bdf) -> [u32; 16] { let mut h = [0u32; 16]; for i in 1..16 { h[i] = rd(b, (i * 4) as u8); } h }
-fn restore(b: Bdf, h: &[u32; 16]) {
-    // BARs and the rest first, the command register (with its W1C status half cleared) last.
-    for i in 2..16 { if i != 3 { wr(b, (i * 4) as u8, h[i]); } }
-    wr(b, 0x0C, h[3] & 0x0000_FFFF);
-    wr(b, 0x04, h[1] & 0xFFFF);
-}
 
 struct Found { at: Bdf, vendor: u16, device: u16, class: u16 }
 /// Config space, read only: the HAL's enumeration also runs boot NIC diagnostics.
@@ -190,10 +157,11 @@ pub fn init(nvidia_driven: bool) {
 /// Saves every function's header (and the root port's) and puts the functions in D3hot.
 fn prepare(o: &mut Off) {
     let funcs = functions(o.gpu.bus, o.gpu.dev);
-    o.saved = funcs.iter().map(|f| (*f, save(*f))).collect();
-    o.port_saved = o.port_alone.then(|| save(o.port));
-    for f in &funcs { set_pm_state(*f, 3); }
-    stall_us(10_000); // D0 -> D3hot needs 10 ms before the next access.
+    o.saved = funcs.iter().map(|f| (*f, pm::save(&mut Hw, *f))).collect();
+    o.port_saved = o.port_alone.then(|| pm::save(&mut Hw, o.port));
+    for f in &funcs {
+        let _ = pm::set_state(&mut Hw, *f, pm::D3HOT, &mut None);
+    }
     o.port_d3 = false;
     o.cold = false;
     o.on = false;
@@ -203,7 +171,10 @@ fn prepare(o: &mut Off) {
 /// power resources back on. False if it does not come back.
 fn power_on(o: &mut Off) -> bool {
     if o.port_d3 {
-        if let Some(h) = o.port_saved.as_ref() { set_pm_state(o.port, 0); stall_us(10_000); restore(o.port, h); }
+        if let Some(h) = o.port_saved.as_ref() {
+            let _ = pm::set_state(&mut Hw, o.port, pm::D0, &mut None);
+            pm::restore(&mut Hw, o.port, h);
+        }
         o.port_d3 = false;
     }
     // After D3cold the link retrains: up to a second before the device answers.
@@ -211,9 +182,8 @@ fn power_on(o: &mut Off) -> bool {
     while !exists(o.gpu) && waited < 1_000 { stall_us(1_000); waited += 1; }
     if !exists(o.gpu) { serial_println!("[gpu.power] at={} action=on ok=0 reason=no_answer", o.gpu); return false; }
     for (f, h) in &o.saved {
-        set_pm_state(*f, 0);
-        stall_us(10_000);
-        restore(*f, h);
+        let _ = pm::set_state(&mut Hw, *f, pm::D0, &mut None);
+        pm::restore(&mut Hw, *f, h);
     }
     o.on = true;
     serial_println!("[gpu.power] at={} action=on ok=1 cold={} waited_ms={}", o.gpu, o.cold as u8, waited);
@@ -242,8 +212,7 @@ pub fn firmware_op(arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
              words[0], words[1], o.device as u64]
         }
         w::DGPU_PORT_D3 if o.port_alone && !o.on => {
-            set_pm_state(o.port, 3);
-            stall_us(10_000);
+            let _ = pm::set_state(&mut Hw, o.port, pm::D3HOT, &mut None);
             o.port_d3 = true;
             [w::OK, 0, 0, 0, 0]
         }
@@ -251,8 +220,9 @@ pub fn firmware_op(arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
         w::DGPU_RESTORE if !o.on => {
             let on = power_on(o);
             let generation = if on { crate::lease_handover::power_restored(index as u8) } else { 0 };
-            let back = on && o.saved.iter().all(|(f, _)| pm_state(*f).map_or(true, |s| s == 0))
-                && o.saved.first().map_or(false, |(f, h)| rd(*f, 0x10) == h[4]);
+            let back = on
+                && o.saved.iter().all(|(f, _)| pm::state(&mut Hw, *f).map_or(true, |s| s == pm::D0))
+                && o.saved.first().map_or(false, |(f, h)| rd(*f, 0x10) == h.header[4]);
             [w::OK, on as u64, back as u64, generation as u64, 0]
         }
         // Admission for a power cut: refused while a driver holds a lease behind it.

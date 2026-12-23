@@ -368,8 +368,10 @@ impl Web {
                 let host_is_numeric = parse(copy.get()).is_some_and(|p| numeric(p.host).is_some());
                 self.phase = if host_is_numeric { Phase::Connect } else { Phase::ResolveAsk };
             }
-            Phase::ResolveAsk => { self.phase = Phase::ResolveWait; self.next_at = now + POLL; }
-            Phase::ResolveWait => {
+            // A cached name is answered at once (OK with the address) and leaves no question open
+            // to ask about, so only a WAIT goes on to ask for the answer.
+            Phase::ResolveAsk if status == w::WAIT => { self.phase = Phase::ResolveWait; self.next_at = now + POLL; }
+            Phase::ResolveAsk | Phase::ResolveWait => {
                 if status == w::WAIT { self.next_at = now + POLL; return true; }
                 self.address.copy_from_slice(&region[..4]);
                 self.phase = Phase::Connect;
