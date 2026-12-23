@@ -160,7 +160,7 @@ e017913b26234026d5f4113e01e2b1e890a985979befd4afc314e2c4b9c51e87  kernel/src/boo
 
 cd71bd9c948d16a798c409490f9240553f9bb6392311796ef5c6c7fbcb4cd79b  kernel/src/capability_table.rs
 
-ddda6ecb6219bb1cdad31c61a5401719eaecee79c8e3e218b44034ca45a2cc8f  kernel/src/clock_source.rs
+b262ac3c791a968375c34cc4a38b3dcb513a447fe8bf08ab3700c66bfd6d3392  kernel/src/clock_source.rs
 
 67b6675b3f60e0092dce27ca40648716efb8d0da63dd0cc075729328d6ccb97b  kernel/src/crash_log.rs
 
