@@ -41,9 +41,7 @@ pub mod pair;
 pub use pair::wake_answer;
 // Main-task addresses are registered once by BOOT, never from a syscall.
 static SELF_WAIT_TASKS:self_wait::BootInventory<Task,{self_wait::BOOT_MAIN_CAPACITY}>=self_wait::BootInventory::new();
-const WAKE_BUCKET_COUNT: usize = self_wait::MAX_TICKS as usize + 1;
-static WAKE_BUCKETS: [AtomicU64; WAKE_BUCKET_COUNT] = [const { AtomicU64::new(0) }; WAKE_BUCKET_COUNT];
-static LAST_WAKE_POLL: AtomicU64 = AtomicU64::new(0);
+static WAKE_NEXT: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
 static TIMED_PARKS:AtomicU64=AtomicU64::new(0);
 static TIMER_WAKES:AtomicU64=AtomicU64::new(0);
 // Per-task sampling: each BOOT task (id < 64) logs its first SELF_WAIT_TASK_FIRST
@@ -85,6 +83,7 @@ pub struct Task {
     pub(crate) ext_init: Option<InitArg>,
     resume_observation_pending: AtomicBool,
     pub(crate) wait_deadline: self_wait::Deadline,
+    pub(crate) wake_hint: AtomicU64,
     /// x87/SSE registers while the task is off-core (see crate::fpu). Its own heap
     /// block, so a Task stays small wherever it is built or copied (#427).
     fpu: &'static mut crate::fpu::FpuState,
@@ -170,6 +169,7 @@ impl Task {
             id, context, state: TaskOwnership::new(), fault: fault_transaction::FaultSlot::new(),
             kstack_top: kstack_alloc_top, kstack_bytes: kstack_bytes as u64, ext_init: None,
             resume_observation_pending: AtomicBool::new(false), wait_deadline: self_wait::Deadline::new(),
+            wake_hint: AtomicU64::new(0),
             fpu, home: AtomicU32::new(u32::MAX), woken_at: AtomicU64::new(0), deliver: AtomicBool::new(false),
             ipc_v2: crate::ipc_v2::syscall::TaskIpc::new(),
             deadline_us: AtomicU64::new(deadline::default_period_us(pd.id as u64)),
@@ -958,12 +958,13 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
     // a command outstanding; the untimed inbox wait (53) ignores them, so a bit nobody
     // takes can never turn an idle service into a spin.
     if pd.inbox.waiting()!=0||crate::device_irq::pending(pd.id){return true;}
-    let now=crate::interrupts::TICKS.load(Ordering::Relaxed);
+    let now=crate::tsc_deadline::sync_ticks();
     // A waker on another core may have cancelled just before this task armed its last
     // wait, then woken it. That deadline can only be stale: its owner is running here.
     (*task).wait_deadline.cancel();
     let Some(deadline)=(*task).wait_deadline.arm(now,ticks)else{return false;};
-    WAKE_BUCKETS[(deadline as usize) % WAKE_BUCKET_COUNT].fetch_max(deadline, L);
+    (*task).wake_hint.store(deadline, L);
+    record_wake_tick(deadline, record);
     if record{crate::program_records::armed((*task).context.pd_id,deadline);}
     match (*task).state.park(core.core_id){
         ParkResult::WakeConsumed=>{(*task).wait_deadline.cancel();true},
@@ -982,38 +983,51 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
 /// Called for both user and kernel timer frames. BOOT inventory reads and
 /// atomic wake/admission only: no domain registry lock or context-frame edit.
 pub fn poll_self_wait_deadlines(now:u64){
+    WAKE_NEXT[0].swap(u64::MAX, AR);
     SELF_WAIT_TASKS.visit(|task|unsafe{
         if let Some(deadline)=(*task).wait_deadline.take_due(now){
+            (*task).wake_hint.store(0, L);
             let n=TIMER_WAKES.fetch_add(1,Ordering::Relaxed)+1;
             let (log,own)=self_wait_sample(n,&TASK_WAKES,(*task).id);
             if log{serial_println!("[scheduler.self_wait.expired] task={} deadline={} now={} count={} task_count={}",(*task).id,deadline,now,n,own);}
             // take_due already retired this deadline. Do not cancel a later
             // arm if another lane has meanwhile resumed and waited again.
             wake_owned_thread(task);
+        } else {
+            let h = (*task).wake_hint.load(A);
+            if h > now { WAKE_NEXT[0].fetch_min(h, AR); }
         }
     });
-    LAST_WAKE_POLL.fetch_max(now, L);
 }
 
-/// Read-only, lock-free lower bound on the earliest pending timed wake tick,
-/// or `None` when no unpolled timer is armed. Safe under `IF=0` before idle.
-pub fn next_wake_tick() -> Option<u64> {
-    let polled = LAST_WAKE_POLL.load(A);
-    let mut earliest: Option<u64> = None;
-    for slot in &WAKE_BUCKETS {
-        let d = slot.load(A);
-        if d > polled {
-            earliest = Some(earliest.map_or(d, |e| e.min(d)));
-        }
+/// Publishes an armed timed-wait deadline into the polling core's minimum and
+/// sends a wake IPI if that core may be sleeping ticklessly past `deadline`.
+pub fn record_wake_tick(deadline: u64, is_record: bool) {
+    let dst = if is_record { crate::smp::guest_core() } else { 0 };
+    if deadline < WAKE_NEXT[is_record as usize].fetch_min(deadline, AR)
+        && crate::tsc_deadline::available()
+        && dst != crate::core_local::CoreLocal::get().core_id
+    {
+        crate::apic::send_to_core(dst, crate::smp::WAKE_VECTOR);
     }
-    earliest
+}
+
+/// Lock-free earliest pending wake tick for `core` (Core 0: main + worker timers;
+/// `guest_core()`: record timers; other APs: `None`). Safe under `IF=0` before idle.
+pub fn next_wake_tick(core: usize) -> Option<u64> {
+    let mut b = if core == 0 { WAKE_NEXT[0].load(A) } else { u64::MAX };
+    if core as u32 == crate::smp::guest_core() {
+        let r = WAKE_NEXT[1].load(A);
+        if r <= crate::interrupts::TICKS.load(R) { let _ = WAKE_NEXT[1].compare_exchange(r, u64::MAX, AR, A); }
+        b = b.min(r);
+    }
+    (b != u64::MAX).then_some(b)
 }
 
 /// Lock-free check for whether `core` has an immediately runnable or pending task.
 pub fn core_has_runnable(core: usize) -> bool {
-    let Some(sched) = SCHEDULERS.get(core) else { return false };
-    let cur = sched.current_task.load(A);
-    (!cur.is_null() && unsafe { (*cur).state.snapshot().pending }) || sched.has_queued()
+    let (s, c) = (&SCHEDULERS[core], SCHEDULERS[core].current_task.load(A));
+    (!c.is_null() && unsafe { (*c).state.snapshot().pending }) || s.has_queued()
 }
 
 /// A record's sleep ended or it was stopped. Waking a task that is not parked is
@@ -1044,6 +1058,7 @@ pub fn unpark_for_call(task_ptr: *mut Task) {
 pub static DONATIONS: AtomicU64 = AtomicU64::new(0);
 pub fn unpark_thread(task_ptr: *mut Task) {
     if task_ptr.is_null() { return; }
+    unsafe { (*task_ptr).wake_hint.store(0, L); }
     unsafe { (*task_ptr).wait_deadline.cancel(); }
     wake_owned_thread(task_ptr);
 }

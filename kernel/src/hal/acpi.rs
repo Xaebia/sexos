@@ -525,30 +525,13 @@ fn set_profile(p: u8) -> [u64; 5] {
     [w::OK, (msr != 0) as u64, 0, 0, 0]
 }
 
-const MAX_IDLE_TICKS: u64 = 64;
-
 /// Computes a bounded future `IA32_TSC_DEADLINE` value for tickless idle entry.
-/// Never sleeps long on a past/zero deadline, bounds `None` to `MAX_IDLE_TICKS`,
-/// and keeps all TSC arithmetic overflow-safe and strictly below `DISARM_DEADLINE`.
 pub(crate) fn plan_idle_deadline(now_tsc: u64, now_ticks: u64, tsc_hz: u64, next_wake: Option<u64>) -> u64 {
-    let floor = crate::tsc_deadline::MIN_ARM_CYCLES;
-    let max_arm = crate::tsc_deadline::DISARM_DEADLINE - 1;
-    let cycles_per_tick = tsc_hz / 1_000;
-    if cycles_per_tick == 0 {
-        return now_tsc.saturating_add(floor).clamp(1, max_arm);
-    }
-    let max_horizon = MAX_IDLE_TICKS.checked_mul(cycles_per_tick).unwrap_or(u64::MAX).max(floor);
-    let delta_cycles = match next_wake {
-        Some(wake) if wake <= now_ticks => floor,
-        Some(wake) => wake
-            .saturating_sub(now_ticks)
-            .min(MAX_IDLE_TICKS)
-            .checked_mul(cycles_per_tick)
-            .unwrap_or(max_horizon)
-            .clamp(floor, max_horizon),
-        None => max_horizon,
-    };
-    now_tsc.saturating_add(delta_cycles).clamp(1, max_arm)
+    let (floor, cpt) = (crate::tsc_deadline::MIN_ARM_CYCLES, tsc_hz / 1_000);
+    let max_h = 64u64.checked_mul(cpt).unwrap_or(u64::MAX).max(floor);
+    let ticks = next_wake.map_or(64, |w| w.saturating_sub(now_ticks).min(64));
+    let d = if cpt == 0 || ticks == 0 { floor } else { ticks.checked_mul(cpt).unwrap_or(max_h).clamp(floor, max_h) };
+    now_tsc.saturating_add(d).clamp(1, u64::MAX - 1)
 }
 
 /// The scheduler's idle: MWAIT into the C-state `sex_idle` picks for the time to the next
@@ -556,7 +539,6 @@ pub(crate) fn plan_idle_deadline(now_tsc: u64, now_ticks: u64, tsc_hz: u64, next
 pub fn idle() {
     profile_apply_local();
     let core = (this_core() as usize) % 64;
-    if crate::scheduler::core_has_runnable(core) { return; }
     let n = IDLE_COUNT.load(Ordering::Acquire);
     let mut t = sex_idle::Table::new();
     for p in IDLE_PACKED.iter().take(n) {
@@ -564,15 +546,10 @@ pub fn idle() {
         t.add(sex_idle::State { hint: v as u32 & 0xFF, latency_us: (v >> 8) as u32, kind: (v >> 40) as u8 });
     }
     if crate::tsc_deadline::available() {
-        let now_tsc = crate::tsc_deadline::rdtsc_ordered();
-        let now_ticks = crate::tsc_deadline::ticks_now(now_tsc);
-        let tsc_hz = crate::tsc_deadline::STATE.ro.0[3].load(Ordering::Acquire);
-        let deadline = plan_idle_deadline(now_tsc, now_ticks, tsc_hz, crate::scheduler::next_wake_tick());
-        crate::tsc_deadline::arm_before_idle(deadline);
-        if crate::scheduler::core_has_runnable(core) {
-            crate::tsc_deadline::arm_next_tick();
-            return;
-        }
+        use crate::tsc_deadline as td;
+        let (tsc, hz) = (td::rdtsc_ordered(), td::STATE.ro.0[3].load(Ordering::Acquire));
+        td::arm_before_idle(plan_idle_deadline(tsc, td::ticks_now(tsc), hz, crate::scheduler::next_wake_tick(core)));
+        if crate::scheduler::core_has_runnable(core) { return td::arm_next_tick(); }
     }
     let before = crate::apic::until_tick_us();
     let limit = PROFILE_IDLE_LIMIT_US[PROFILE.load(Ordering::Relaxed) as usize % 3];
@@ -589,11 +566,7 @@ pub fn idle() {
         }
     }
     let after = crate::apic::until_tick_us();
-    if crate::tsc_deadline::available() && after > crate::apic::TICK_US {
-        crate::tsc_deadline::arm_next_tick();
-    } else {
-        crate::tsc_deadline::ensure_tick_armed();
-    }
+    crate::tsc_deadline::wake_from_idle(after, crate::apic::TICK_US);
     let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
     IDLE_HISTORY[core].lock().record(slept);
     if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }

@@ -31,6 +31,14 @@ pub fn ticks_now(now_tsc: u64) -> u64 {
     STATE.ticks_now(now_tsc, crate::interrupts::TICKS.load(O::Relaxed))
 }
 
+/// Advances global `TICKS` from monotonic TSC when `IA32_TSC_DEADLINE` is active,
+/// preventing waking cores from observing a stale pre-sleep `TICKS` value.
+pub fn sync_ticks() -> u64 {
+    let cur = crate::interrupts::TICKS.load(O::Relaxed);
+    let t = available().then(|| ticks_now(rdtsc_ordered())).unwrap_or(cur);
+    if t > cur { crate::interrupts::TICKS.fetch_max(t, O::Relaxed).max(t) } else { cur }
+}
+
 pub fn arm_before_idle(next: u64) {
     if !available() { STATE.rw.0[4].fetch_add(1, O::Relaxed); return; }
     without_interrupts(|| write_msr(STATE.plan_arm(rdtsc_ordered(), next).unwrap_or(0)));
@@ -46,6 +54,8 @@ fn arm_tick(force: bool) {
 pub fn arm_next_tick() { arm_tick(true); }
 /// Re-arms a disarmed core's preemption tick on IPI wake (zero-cost when already armed).
 pub fn ensure_tick_armed() { arm_tick(false); }
+/// Restores 1 ms preemption tick after tickless idle wake and advances global `TICKS`.
+pub fn wake_from_idle(after_us: u32, tick_us: u32) -> u64 { arm_tick(after_us > tick_us); sync_ticks() }
 
 pub fn until_deadline_us(now_tsc: u64) -> u32 {
     STATE.until_deadline_us(now_tsc, ARMED[core_idx()].load(O::Relaxed))

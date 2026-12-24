@@ -196,14 +196,18 @@ fn wake_at(table: &mut Table, target: u32, at: u64, most: u64) -> u64 {
 /// Core 0's timer, every tick: timed waits whose deadline has passed wake up. Skipped
 /// if the table is busy; the next tick looks again.
 pub fn poll(now: u64) {
-    let Some(mut table) = TABLE.try_lock() else { return };
+    let Some(mut table) = TABLE.try_lock() else { return crate::scheduler::record_wake_tick(now.saturating_add(1), false) };
     let mut i = 0;
     while i < table.waiters.len() {
         let task = table.waiters[i].task;
         if unsafe { (*task).wait_deadline.take_due(now) }.is_some() {
             table.waiters.swap_remove(i);
             crate::scheduler::unpark_thread(task);
-        } else { i += 1; }
+        } else {
+            let h = unsafe { (*task).wake_hint.load(Ordering::Acquire) };
+            if h > now { crate::scheduler::record_wake_tick(h, false); }
+            i += 1;
+        }
     }
 }
 
@@ -253,8 +257,11 @@ pub fn call(regs: &mut crate::interrupts::SyscallRegs, op: u64, a: u64, b: u64, 
                 unsafe {
                     (*current).wait_deadline.cancel();
                     if c != 0 {
-                        let ticks = c.min(crate::scheduler::self_wait::MAX_TICKS);
-                        (*current).wait_deadline.arm(crate::interrupts::TICKS.load(Ordering::Relaxed), ticks);
+                        let now = crate::tsc_deadline::sync_ticks();
+                        if let Some(d) = (*current).wait_deadline.arm(now, c.min(crate::scheduler::self_wait::MAX_TICKS)) {
+                            (*current).wake_hint.store(d, Ordering::Release);
+                            crate::scheduler::record_wake_tick(d, false);
+                        }
                     }
                 }
             }
