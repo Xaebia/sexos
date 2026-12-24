@@ -1325,7 +1325,7 @@ index f7a4b50..4c7aad7 100644
 +  # rayquery traces the Rays House scene with VK_KHR_ray_query, rtpipe runs
 +  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores.
 +  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery',
-+                   'rtpipe', 'ttu']
++                   'rtpipe', 'ttu', 'speed']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
