@@ -2,10 +2,14 @@
 /* Persistent VkPipelineCache envelope for Mesa NVK on SexOS. */
 #include "sexos_nvk_cache.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+static _Atomic uint32_t g_tmp_seq = 0;
 
 /* Precomputed IEEE 802.3 CRC-32 slicing-by-8 tables (poly 0xEDB88320).
  * Static const keeps CRC-32 thread-safe with zero runtime initialization. */
@@ -411,12 +415,12 @@ sexos_nvk_cache_load(const char *path,
 }
 
 static bool
-write_envelope(const char *target,
-               const struct sexos_nvk_cache_header *hdr,
-               const void *data,
-               size_t size)
+write_envelope_excl(const char *target,
+                    const struct sexos_nvk_cache_header *hdr,
+                    const void *data,
+                    size_t size)
 {
-   FILE *f = fopen(target, "wb");
+   FILE *f = fopen(target, "wbx");
    if (!f)
       return false;
    bool ok = fwrite(hdr, sizeof(*hdr), 1, f) == 1 &&
@@ -425,6 +429,8 @@ write_envelope(const char *target,
       ok = false;
    if (fclose(f) != 0)
       ok = false;
+   if (!ok)
+      (void)remove(target);
    return ok;
 }
 
@@ -451,20 +457,41 @@ sexos_nvk_cache_save(const char *path,
    memcpy(hdr.uuid, id->pipeline_cache_uuid, SEXOS_NVK_CACHE_UUID_SIZE);
 
    size_t plen = strlen(path);
-   char tmp[512];
-   if (plen < sizeof(tmp) - 5u) {
-      memcpy(tmp, path, plen);
-      memcpy(tmp + plen, ".tmp", 5u);
-      if (write_envelope(tmp, &hdr, data, size)) {
-         if (rename(tmp, path) == 0)
-            return true;
+   char tmp_stack[512];
+   char *tmp = NULL;
+   size_t tmp_cap = 0;
+   /* Reserve space for ".<pid>.<seq>.tmp\0" so sibling temp names do not collide. */
+   if (plen <= SIZE_MAX - 32u) {
+      size_t need = plen + 32u;
+      if (need <= sizeof(tmp_stack)) {
+         tmp = tmp_stack;
+         tmp_cap = sizeof(tmp_stack);
+      } else {
+         tmp = malloc(need);
+         if (tmp)
+            tmp_cap = need;
       }
-      (void)remove(tmp);
    }
-
-   /* Fallback for filesystems where rename-over-existing is unsupported. */
-   if (write_envelope(path, &hdr, data, size))
+   bool ok = false;
+   if (tmp) {
+      uint32_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1u, memory_order_relaxed);
+      int n = snprintf(tmp, tmp_cap, "%s.%lu.%u.tmp", path, (unsigned long)getpid(), seq);
+      if (n > 0 && (size_t)n < tmp_cap) {
+         if (write_envelope_excl(tmp, &hdr, data, size)) {
+            if (rename(tmp, path) == 0)
+               ok = true;
+            else
+               (void)remove(tmp);
+         }
+      }
+      if (tmp != tmp_stack)
+         free(tmp);
+   }
+   if (ok)
       return true;
-   (void)remove(path);
-   return false;
+
+   /* Non-destructive create-only fallback: if temp creation or rename fails,
+    * only populate `path` when no cache file already exists (never truncate or
+    * remove a pre-existing valid cache). */
+   return write_envelope_excl(path, &hdr, data, size);
 }

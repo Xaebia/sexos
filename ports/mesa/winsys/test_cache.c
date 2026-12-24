@@ -3,9 +3,27 @@
 #include "sexos_nvk_cache.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool has_tmp_file(const char *dir)
+{
+   DIR *d = opendir(dir);
+   assert(d != NULL);
+   bool found = false;
+   struct dirent *ent;
+   while ((ent = readdir(d)) != NULL) {
+      size_t n = strlen(ent->d_name);
+      if (n >= 4u && strcmp(ent->d_name + n - 4u, ".tmp") == 0)
+         found = true;
+   }
+   closedir(d);
+   return found;
+}
 
 static uint32_t crc32_ref(const void *data, size_t len)
 {
@@ -23,10 +41,10 @@ static uint32_t crc32_ref(const void *data, size_t len)
 
 int main(void)
 {
+   const char *dir = "/tmp/sexos-nvk-cache-test/sub";
    const char *path = "/tmp/sexos-nvk-cache-test/sub/nvk_pipeline.bin";
-   const char *tmp_path = "/tmp/sexos-nvk-cache-test/sub/nvk_pipeline.bin.tmp";
+   (void)chmod(dir, 0755);
    (void)remove(path);
-   (void)remove(tmp_path);
 
    struct sexos_nvk_cache_identity rtx3070 = {
       .vendor_id = 0x10deu,
@@ -69,8 +87,7 @@ int main(void)
    for (size_t i = 0; i < sizeof(blob); i++)
       blob[i] = (uint8_t)(i * 3u + 7u);
    assert(sexos_nvk_cache_save(path, &rtx3070, blob, sizeof(blob)));
-   FILE *tmpf = fopen(tmp_path, "rb");
-   assert(tmpf == NULL);
+   assert(!has_tmp_file(dir));
 
    assert(sexos_nvk_cache_load(path, &rtx3070, &loaded, &loaded_len));
    assert(loaded != NULL && loaded_len == sizeof(blob));
@@ -168,6 +185,46 @@ int main(void)
    assert(snprintf(bad_child_tmp, sizeof(bad_child_tmp), "%s.tmp", bad_child) < (int)sizeof(bad_child_tmp));
    assert(fopen(bad_child_tmp, "rb") == NULL);
 
+   /* Failed save must preserve the existing valid cache intact (no destructive
+    * overwrite or remove fallback) and leave no .tmp files behind. */
+   assert(sexos_nvk_cache_save(path, &rtx3070, blob, sizeof(blob)));
+   if (geteuid() != 0) {
+      assert(chmod(dir, 0555) == 0);
+      assert(!sexos_nvk_cache_save(path, &rtx3070, blob2, sizeof(blob2)));
+      assert(chmod(dir, 0755) == 0);
+      assert(!has_tmp_file(dir));
+      assert(sexos_nvk_cache_load(path, &rtx3070, &loaded, &loaded_len));
+      assert(loaded_len == sizeof(blob) && memcmp(loaded, blob, sizeof(blob)) == 0);
+      free(loaded);
+   }
+
+   /* Long path (>= 512 bytes, each component <= 220 bytes for NAME_MAX) still
+    * uses atomic temp + rename and replaces cleanly without clobbering. */
+   char seg_a[221], seg_b[221], seg_c[61];
+   memset(seg_a, 'a', 220); seg_a[220] = '\0';
+   memset(seg_b, 'b', 220); seg_b[220] = '\0';
+   memset(seg_c, 'c', 60);  seg_c[60] = '\0';
+   char d1[280], d2[520], d3[600], long_name[640];
+   assert(snprintf(d1, sizeof(d1), "/tmp/sexos-nvk-cache-test/%s", seg_a) < (int)sizeof(d1));
+   assert(snprintf(d2, sizeof(d2), "%s/%s", d1, seg_b) < (int)sizeof(d2));
+   assert(snprintf(d3, sizeof(d3), "%s/%s", d2, seg_c) < (int)sizeof(d3));
+   assert(snprintf(long_name, sizeof(long_name), "%s/nvk_long.bin", d3) < (int)sizeof(long_name));
+   assert(strlen(long_name) >= 512u);
+   (void)mkdir(d1, 0755);
+   (void)mkdir(d2, 0755);
+   (void)mkdir(d3, 0755);
+   (void)remove(long_name);
+   assert(sexos_nvk_cache_save(long_name, &rtx3070, blob, sizeof(blob)));
+   assert(sexos_nvk_cache_save(long_name, &rtx3070, blob2, sizeof(blob2)));
+   assert(!has_tmp_file(d3));
+   assert(sexos_nvk_cache_load(long_name, &rtx3070, &loaded, &loaded_len));
+   assert(loaded_len == sizeof(blob2) && memcmp(loaded, blob2, sizeof(blob2)) == 0);
+   free(loaded);
+   (void)remove(long_name);
+   (void)rmdir(d3);
+   (void)rmdir(d2);
+   (void)rmdir(d1);
+
    /* Verify exact 16 MiB max-size boundary round-trips cleanly. */
    uint8_t *big = calloc(1, SEXOS_NVK_CACHE_MAX_BYTES);
    assert(big != NULL);
@@ -180,7 +237,7 @@ int main(void)
    free(big);
 
    (void)remove(path);
-   (void)remove(tmp_path);
+   assert(!has_tmp_file(dir));
    puts("cache ok");
    return 0;
 }
