@@ -1,0 +1,36 @@
+# Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up. Reads one big file
+# and writes nothing to the disk.
+name = "pr-elope"
+about = "A file goes from the drive into the RTX's memory without the CPU touching its bytes: every way loads the same 512 MiB, the GPU checks the checksums itself, and one flipped bit is seen and read again. Compare ms= of way=today with way=elope."
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run elopetest @/models/qwen3-1.7b-fnords.gguf"
+wait = 90
+
+[[step]]
+send = "hw elopetest"
+wait = 6
+expect = ['\[elopetest\] way=elope slot_mib=32 slots=2 .*result=pass', '\[elopetest\] way=seal .*again=1 same=1 result=pass', '\[elopetest\] complete passed=8 failed=0']
+forbid = ['elopetest\.fatal', '\[elopetest\] stopped', 'result=fail']
+
+# Raw reads really went straight from the drive into pinned memory.
+[[step]]
+send = "hw app.direct.off"
+wait = 6
+forbid = ['\[app\.direct\.off\]']
+
+[[step]]
+send = "hw sexdrive.nvme.batch"
+wait = 6
+forbid = ['reason=status_fail', 'batch\.stopped']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

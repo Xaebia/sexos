@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copies `words` words from pinned host memory (binding 1) to video memory (binding 0).
+// Build: glslangValidator -V --target-env vulkan1.3 -o haul.spv haul.comp
+#version 460
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint words; } p;
+layout(binding = 0) writeonly buffer D { uint d[]; };
+layout(binding = 1) readonly buffer S { uint s[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.words) d[i] = s[i];
+}

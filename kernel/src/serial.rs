@@ -64,6 +64,7 @@ pub fn _print(args: fmt::Arguments) {
     use x86_64::instructions::interrupts;
 
     if crate::console::stopping() { return; }
+    let t = crate::boot_cost::now();
     interrupts::without_interrupts(|| {
         let guard = SERIAL1.lock();
         // With no serial port the log and the screen still get every line.
@@ -72,6 +73,7 @@ pub fn _print(args: fmt::Arguments) {
         tee.flush();
         drop(guard);
     });
+    crate::boot_cost::add(crate::boot_cost::Bucket::Log, t, 1);
 }
 
 /// Writes to the serial port only, unless another path holds it (a fault taken

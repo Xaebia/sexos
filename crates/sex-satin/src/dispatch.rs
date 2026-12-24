@@ -55,6 +55,9 @@ pub fn record(p: &mut Push, k: &Kernel, root: &mut Root, s: Slots, groups: [u32;
     }
     push::upload_inline(p, s.root, &root.0)?;
     push::upload_inline(p, s.qmd, &q.0)?;
+    if !k.images.is_empty() {
+        push::invalidate_textures(p)?;
+    }
     push::dispatch(p, s.qmd)?;
     Ok(q)
 }

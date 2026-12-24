@@ -1,0 +1,39 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// The rest of GLSL's math (lang_math): geometry, trigonometry, bit fields, wide products,
+// packing.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer I { vec4 a[]; };
+layout(std430, binding = 1) buffer O { vec4 o[]; };
+layout(std430, binding = 2) buffer U { uvec4 u[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, n = i * 12u;
+    vec4 v = a[i], w = a[63u - i];
+    o[n + 0] = vec4(length(v.xyz), distance(v, w), dot(normalize(v.xyz), vec3(1, 2, 4)), sign(v.x));
+    o[n + 1] = vec4(cross(v.xyz, w.yzw), step(v.y, w.y));
+    o[n + 2] = vec4(reflect(v.xyz, normalize(w.xyz)), smoothstep(-2.0, 5.0, v.z));
+    o[n + 3] = vec4(refract(normalize(v.xy), normalize(w.xy), 0.7), faceforward(v.xy, w.xy, v.zw));
+    o[n + 4] = vec4(atan(v.x), atan(v.y, v.z), atan(v.xy, w.zw));
+    vec2 c = v.xy / 9.0;
+    o[n + 5] = vec4(asin(c), acos(c));
+    o[n + 6] = vec4(tan(c.x), sinh(c.y), cosh(c.x), asinh(v.w));
+    o[n + 7] = vec4(acosh(1.0 + abs(v.x)), atanh(c.x * 0.9), radians(v.z), degrees(v.w));
+    vec2 whole;
+    vec2 part = modf(v.zw * 1.25, whole);
+    o[n + 8] = vec4(part, whole);
+    o[n + 9] = vec4(mod(v.xy, vec2(3.0)), ldexp(v.zw, ivec2(int(i) - 30, 5)));
+    o[n + 10] = unpackSnorm4x8(packSnorm4x8(v / 8.0)) + unpackUnorm4x8(packUnorm4x8(w / 8.0));
+    o[n + 11] = vec4(unpackSnorm2x16(packSnorm2x16(v.xy / 8.0)), unpackUnorm2x16(packUnorm2x16(abs(v.zw / 8.0))));
+    uint x = i * 2654435769u, y = x ^ 0xf0f0f0f0u, at = i % 29u, bits = i % (33u - at);
+    uint low, high, carry;
+    int slow, shigh;
+    umulExtended(x, y, high, low);
+    imulExtended(int(x), int(y), shigh, slow);
+    u[i * 4 + 0] = uvec4(high, low, uint(shigh), uint(slow));
+    uint sum = uaddCarry(x, y, carry);
+    uint borrow, left = usubBorrow(x, y, borrow);
+    u[i * 4 + 1] = uvec4(sum, carry, left, borrow);
+    u[i * 4 + 2] = uvec4(bitfieldExtract(x, int(at), int(bits)), uint(bitfieldExtract(int(x), int(at), int(bits))),
+                         bitfieldInsert(x, y, int(at), int(bits)), packSnorm4x8(v / 8.0));
+    u[i * 4 + 3] = bitfieldExtract(uvec4(x, y, sum, left), 3, 11);
+}

@@ -165,6 +165,35 @@ fn the_schedule_checker_catches_short_stalls_and_missing_waits() {
     assert!(sex_bobbin::sched::verify(&bad).is_err());
 }
 
+/// The shortest wait each pair needs on Ampere (Mesa NAK sm80_instr_latencies.rs): the
+/// checker takes exactly that many cycles and refuses one fewer, and the scheduler
+/// gives them. FMUL then SEL is the pair an x17 run caught at 4 cycles.
+#[test]
+fn waits_match_the_ampere_latency_table() {
+    use sm86::{Ctl, Instr, Op, Src};
+    let fmul = Op::Fmul { d: 4, a: 5, b: Src::Reg(5) };
+    let mov = Op::Mov { d: 4, s: Src::Imm(1) };
+    let sel = Op::Sel { d: 6, a: 4, b: Src::Reg(5), p: sm86::PT, not: false };
+    let ffma = Op::Ffma { d: 6, a: 5, b: Src::Reg(5), c: 4 };
+    let store = Op::Stg { addr: 8, data: 4, off: 0, mem: sm86::Mem::B32 };
+    let max = Op::Fmnmx { d: 4, a: 5, b: Src::Reg(5), max: true };
+    let mma = Op::Imma16832 { d: 16, a: 4, b: 12, c: 20 };
+    for (first, second, cycles) in [
+        (fmul, ffma, 4u8), (fmul, sel, 5), (fmul, store, 5), (fmul, mma, 7),
+        (max, ffma, 5), (max, sel, 5), (mov, ffma, 5), (mov, store, 5), (mov, mma, 7),
+    ] {
+        let code = |stall| {
+            let ctl = |stall| Ctl { stall, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 };
+            [Instr { ctl: ctl(stall), ..Instr::new(first) }, Instr { ctl: ctl(2), ..Instr::new(second) }, Instr { ctl: ctl(5), ..Instr::new(Op::Exit) }]
+        };
+        let name = format!("{} then {}", sm86::text(&code(1)[0], 0), sm86::text(&code(1)[1], 0));
+        assert_eq!(sex_bobbin::sched::verify(&code(cycles)), Ok(()), "{name}");
+        assert!(sex_bobbin::sched::verify(&code(cycles - 1)).is_err(), "{name}");
+        let out = sex_bobbin::sched::schedule(code(1).to_vec());
+        assert_eq!(out[0].ctl.stall, cycles, "{name}");
+    }
+}
+
 #[test]
 fn rejects_what_bobbin_cannot_run() {
     // No compute entry point.
@@ -327,6 +356,24 @@ fn shader_language_kernels_compile() {
         ("lang_subgroups", s::subgroups()),
         ("lang_local_arrays", s::local_arrays()),
         ("lang_switches", s::switches()),
+        ("lang_int64", s::int64_math()),
+        ("lang_descriptor_sets", s::descriptor_sets()),
+        ("lang_buffer_addresses", s::buffer_addresses()),
+        ("lang_vector_index", s::vector_index()),
+        ("lang_function_branches", s::function_branches()),
+        ("lang_buffer_vectors", s::buffer_vectors()),
+        ("lang_buffer_atomics", s::buffer_atomics()),
+        ("lang_pointer_steps", s::pointer_steps()),
+        ("image_sample", s::image_sample()),
+        ("image_separate", s::image_separate()),
+        ("image_store", s::image_store()),
+        ("texture_shapes", s::texture_shapes()),
+        ("texture_store", s::texture_store()),
+        ("texture_atomics", s::texture_atomics()),
+        ("texture_gradients", s::texture_gradients()),
+        ("ray_queries", s::ray_queries()),
+        ("ray_picture", s::ray_picture()),
+        ("texture_formats", s::texture_formats()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -341,6 +388,7 @@ fn shader_language_kernels_compile() {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::F2iS32 { .. })), "FToS is F2I.S32");
             }
             "lang_float_math" => assert!(has(&k, &|o| matches!(o, sm86::Op::Frnd { .. })), "floor/ceil is FRND"),
+            "lang_function_branches" => assert!(has(&k, &|o| matches!(o, sm86::Op::Break { .. })), "a return out of a loop leaves its barrier"),
             "lang_control_flow" => assert!(k.code.iter().filter(|i| matches!(i.op, sm86::Op::Bssy { .. })).count() >= 1),
             "lang_atomics" => {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Atoms { .. })), "shared atomics are ATOMS");
@@ -357,6 +405,25 @@ fn shader_language_kernels_compile() {
                 assert_eq!(k.local_bytes, 4 * (8 + 12 + 5), "t, h and lut in local memory");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Ldl { addr, .. } if *addr != sm86::RZ)), "dynamic LDL");
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Stl { addr, .. } if *addr != sm86::RZ)), "dynamic STL");
+            }
+            "lang_buffer_vectors" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::B128, .. })), "an aligned vec4 is one load");
+            }
+            "lang_buffer_addresses" => {
+                assert_eq!(k.push_bytes, 16, "two addresses");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::B64, .. })), "a pointer loaded from memory");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { off: 4, .. })), "q.v[1] as a displacement");
+            }
+            "lang_descriptor_sets" => {
+                assert_eq!(k.sets, vec![(0, 0, 0), (1, 0, 1), (1, 2, 2), (2, 1, 3)]);
+                assert_eq!(k.bindings, vec![0, 1, 2, 3]);
+                assert_eq!(k.slot(2, 1), Some(3));
+            }
+            "lang_int64" => {
+                assert!(has(&k, &|o| matches!(o, sm86::Op::ImadX { .. })), "IMAD.X carries");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::IsetpEx { .. })), "ISETP.EX compares");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Shf64 { .. })), "64-bit funnel shifts");
+                assert!(has(&k, &|o| matches!(o, sm86::Op::Ldg { mem: sm86::Mem::B64, .. })), "LDG.E.64");
             }
             "lang_narrow_ints" => {
                 for m in [sm86::Mem::U8, sm86::Mem::S8, sm86::Mem::U16] {
@@ -436,7 +503,7 @@ fn half_math_compiles_and_goes_to_the_oracle() {
 /// QMD size covers every slot, and the code goes to the nvdisasm oracle.
 #[test]
 fn spills_go_to_local_memory() {
-    let opts = sex_bobbin::Options { max_regs: 16 };
+    let opts = sex_bobbin::Options { max_regs: 16, ..Default::default() };
     let k = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
     save("lang_float_math_spilled", &k);
     assert_eq!(k.regs, 16);
@@ -452,4 +519,139 @@ fn spills_go_to_local_memory() {
     assert_eq!(k.local_bytes, top as u32, "local memory covers every slot");
     // The default limit never spills these kernels.
     assert_eq!(compile(&sex_bobbin::samples::float_math()).unwrap().local_bytes, 0);
+}
+
+/// 64-bit integer pieces: each must give ptxas 13.5's own bits (from `add.s64`,
+/// `sub.s64`, `neg.s64`, `setp.*.{u64,s64}`, `shl.b64`, `shr.{u64,s64}`), control bits
+/// aside, and nvdisasm's text through the oracle.
+#[test]
+fn int64_encodings_match_ptxas() {
+    use sm86::{Cmp, Instr, Op, Src};
+    let cases: Vec<(Op, u64)> = vec![
+        // IADD3 R8, P3, R4, R16, RZ
+        (Op::Iadd3Co { d: 8, co: 3, a: 4, b: Src::Reg(16), neg_b: false }, 0x0000001004087210),
+        // IADD3 R6, P4, R4, -R16, RZ
+        (Op::Iadd3Co { d: 6, co: 4, a: 4, b: Src::Reg(16), neg_b: true }, 0x8000001004067210),
+        // IADD3 R32, P1, RZ, -R4, RZ
+        (Op::Iadd3Co { d: 32, co: 1, a: 255, b: Src::Reg(4), neg_b: true }, 0x80000004ff207210),
+        // IMAD.X R9, R5, 0x1, R17, P3
+        (Op::ImadX { d: 9, a: 5, b: Src::Imm(1), c: 17, not_c: false, ci: 3 }, 0x0000000105097824),
+        // IMAD.X R7, R5, 0x1, ~R17, P4
+        (Op::ImadX { d: 7, a: 5, b: Src::Imm(1), c: 17, not_c: true, ci: 4 }, 0x0000000105077824),
+        // IMAD.X R33, RZ, RZ, ~R5, P1
+        (Op::ImadX { d: 33, a: 255, b: Src::Reg(255), c: 5, not_c: true, ci: 1 }, 0x000000ffff217224),
+        // ISETP.LT.U32.AND.EX P0, PT, R5, R17, PT, P0
+        (Op::IsetpEx { p: 0, a: 5, b: Src::Reg(17), cmp: Cmp::Lt, signed: false, ci: 0 }, 0x000000110500720c),
+        // ISETP.GT.AND.EX P1, PT, R5, R17, PT, P1
+        (Op::IsetpEx { p: 1, a: 5, b: Src::Reg(17), cmp: Cmp::Gt, signed: true, ci: 1 }, 0x000000110500720c),
+        // SHF.L.U64.HI R19, R4, c[0x0][0x170], R5
+        (Op::Shf64 { d: 19, lo: 4, s: Src::Cbuf { idx: 0, off: 0x170 }, hi: 5, mode: 0 }, 0x00005c0004137a19),
+        // SHF.R.U64 R20, R4, c[0x0][0x170], R5
+        (Op::Shf64 { d: 20, lo: 4, s: Src::Cbuf { idx: 0, off: 0x170 }, hi: 5, mode: 1 }, 0x00005c0004147a19),
+        // SHF.R.S64 R28, R4, 0x7, R5
+        (Op::Shf64 { d: 28, lo: 4, s: Src::Imm(7), hi: 5, mode: 2 }, 0x00000007041c7819),
+        // SHF.L.U64.HI R25, R4, 0xd, R5
+        (Op::Shf64 { d: 25, lo: 4, s: Src::Imm(13), hi: 5, mode: 0 }, 0x0000000d04197819),
+    ];
+    // The high words, control bits (41..63 of the high word) masked off.
+    let hi: [u64; 12] = [
+        0x0007f7e0ff, 0x0007f9e0ff, 0x0007f3e0ff, 0x00018e0611, 0x00020e0e11, 0x00008e0e05,
+        0x0003f01100, 0x0003f24310, 0x0000010205, 0x0000001205, 0x0000001005, 0x0000010205,
+    ];
+    let mut code = Vec::new();
+    for ((op, lo), h) in cases.into_iter().zip(hi) {
+        let i = Instr { ctl: sm86::Ctl { stall: 2, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 }, ..Instr::new(op) };
+        let w = sm86::encode(&i);
+        assert_eq!(w as u64, lo, "{}: low word", sm86::text(&i, 0));
+        assert_eq!((w >> 64) as u64 & ((1u64 << 41) - 1), h, "{}: high word", sm86::text(&i, 0));
+        code.push(i);
+    }
+    code.push(Instr { ctl: sm86::Ctl { stall: 2, yield_: false, wr: 7, rd: 7, wait: 0, reuse: 0 }, ..Instr::new(Op::Exit) });
+    if let Ok(dir) = std::env::var("BOBBIN_OUT") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/int64_encodings.bin"), sm86::assemble(&code)).unwrap();
+        std::fs::write(format!("{dir}/int64_encodings.sass"), sm86::listing(&code)).unwrap();
+    }
+}
+
+/// Texture, image and fence instructions: ptxas 13.5's own bits (from `tld4`, `tex.level`,
+/// `txq`, `sust.p`, `suld.p` and `fence.acq_rel`), control bits aside.
+#[test]
+fn image_encodings_match_ptxas() {
+    use sm86::{AtomOp, Fence, Instr, Op, TexDim, TexOp};
+    let tex = |d, d2, a, b, op| Op::Tex { d, d2, a, b, cb: 0x168, op, dim: TexDim::D2, offset: false };
+    let shaped = |a, b, op, dim, offset| Op::Tex { d: 4, d2: 6, a, b, cb: 0x168, op, dim, offset };
+    // (instruction, low word, high word without control bits)
+    let cases = [
+        // TEX.SCR.LL R6, R4, R4, R6, 0x0, 0x5a, 2D
+        (tex(4, 6, 4, 6, TexOp::SampleLod), 0x30005a0604047b60, 0x019e0f06),
+        // TLD.SCR.LZ R6, R4, R5, R4, 0x0, 0x5a, 2D
+        (tex(4, 6, 5, 4, TexOp::Fetch), 0x30005a0405047b66, 0x009e0f06),
+        // TLD.SCR.LL.CL R6, R4, R5, R4, 0x0, 0x5a, 2D
+        (tex(4, 6, 5, 4, TexOp::FetchLod), 0x30005a0405047b66, 0x019e2f06),
+        // TLD4.SCR.R / .G / .A R6, R4, R4, R5, 0x0, 0x5a, 2D
+        (tex(4, 6, 4, 5, TexOp::Gather(0)), 0x30005a0504047b63, 0x001e0f06),
+        (tex(4, 6, 4, 5, TexOp::Gather(1)), 0x30005a0504047b63, 0x009e0f06),
+        (tex(4, 6, 4, 5, TexOp::Gather(3)), 0x30005a0504047b63, 0x019e0f06),
+        // TXQ RZ, R5, R5, TEX_HEADER_DIMENSION, 0x0, 0x5a, 0x1
+        (Op::Txq { d: 5, lod: 5, cb: 0x168, comp: 0 }, 0x00005a0005057b6f, 0x000001ff),
+        // SUST.P.2D.RGBA.IGN [R4], R4, 0x0, 0x5e
+        (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D2 }, 0x60005e0404007b9b, 0x0010af00),
+        // SULD.P.2D.RGBA.IGN R4, [R4], 0x0, 0x5e
+        (Op::Suld { d: 4, addr: 4, cb: 0x178, dim: TexDim::D2 }, 0x60005e0004047b97, 0x001eaf00),
+        // SUST.P of the other shapes
+        (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D1 }, 0x00005e0404007b9b, 0x0010af00),
+        (Op::Sust { addr: 8, data: 4, cb: 0x178, dim: TexDim::D1Array }, 0x40005e0408007b9b, 0x0010af00),
+        (Op::Sust { addr: 8, data: 4, cb: 0x178, dim: TexDim::D2Array }, 0x80005e0408007b9b, 0x0010af00),
+        (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D3 }, 0xa0005e0404007b9b, 0x0010af00),
+        // SUATOM (texels as numbers, .STRONG.GPU, .IGN). ptxas has only the form without a
+        // result; nvdisasm reads these as SUATOM.D.2D.ADD.STRONG.GPU.IGN R4, [R2], R0...
+        (Op::Suatom { d: 4, addr: 2, data: 0, handle: 6, dim: TexDim::D2, op: AtomOp::Add, signed: false, cas: false }, 0x6000000002047394, 0x001ee006),
+        (Op::Suatom { d: 4, addr: 4, data: 0, handle: 6, dim: TexDim::D3, op: AtomOp::Min, signed: true, cas: false }, 0xa000000004047394, 0x009ee206),
+        (Op::Suatom { d: 4, addr: 2, data: 8, handle: 6, dim: TexDim::D1, op: AtomOp::Exch, signed: false, cas: false }, 0x0000000802047394, 0x041ee006),
+        (Op::Suatom { d: 4, addr: 2, data: 8, handle: 6, dim: TexDim::D2, op: AtomOp::Exch, signed: false, cas: true }, 0x6000000802047396, 0x001ee006),
+        // TEX.SCR.LL R6, R4, R4, R6 of 3D, ARRAY_1D, ARRAY_2D, CUBE; .LZ of ARRAY_CUBE
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D3, false), 0x50005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D1Array, false), 0x90005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D2Array, false), 0xb0005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::Cube, false), 0x70005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::Sample, TexDim::CubeArray, false), 0xf0005a0604047b60, 0x009e0f06),
+        // Five values: TEX.LL ARRAY_CUBE, TEX.LL.AOFFI 3D and ARRAY_2D
+        (shaped(4, 8, TexOp::SampleLod, TexDim::CubeArray, false), 0xe0005a0804047b60, 0x019e0f06),
+        (shaped(4, 8, TexOp::SampleLod, TexDim::D3, true), 0x40005a0804047b60, 0x019e1f06),
+        (shaped(4, 8, TexOp::SampleLod, TexDim::D2Array, true), 0xa0005a0804047b60, 0x019e1f06),
+        // TEX.SCR.LZ.AOFFI 2D, TEX.SCR.LL.AOFFI 2D
+        (shaped(4, 6, TexOp::Sample, TexDim::D2, true), 0x30005a0604047b60, 0x009e1f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D2, true), 0x30005a0604047b60, 0x019e1f06),
+        // TLD.SCR.LZ 1D (no second operand) and 3D, TLD.SCR.LZ.CL ARRAY_1D and ARRAY_2D
+        (shaped(4, sm86::RZ, TexOp::Fetch, TexDim::D1, false), 0x10005aff04047b66, 0x009e0f06),
+        (shaped(4, 6, TexOp::Fetch, TexDim::D3, false), 0x50005a0604047b66, 0x009e0f06),
+        (shaped(4, 5, TexOp::Fetch, TexDim::D1Array, false), 0x90005a0504047b66, 0x009e2f06),
+        (shaped(4, 6, TexOp::Fetch, TexDim::D2Array, false), 0xb0005a0604047b66, 0x009e2f06),
+        // TLD.SCR.LL.CL 1D and 3D
+        (shaped(4, 5, TexOp::FetchLod, TexDim::D1, false), 0x10005a0504047b66, 0x019e2f06),
+        (shaped(4, 6, TexOp::FetchLod, TexDim::D3, false), 0x50005a0604047b66, 0x019e2f06),
+        // TLD4.SCR.G CUBE, TLD4.SCR.B.AOFFI 2D, TLD4.SCR.B ARRAY_CUBE
+        (shaped(4, 6, TexOp::Gather(1), TexDim::Cube, false), 0x70005a0604047b63, 0x009e0f06),
+        (shaped(4, 6, TexOp::Gather(2), TexDim::D2, true), 0x30005a0604047b63, 0x011e1f06),
+        (shaped(4, 6, TexOp::Gather(2), TexDim::CubeArray, false), 0xf0005a0604047b63, 0x011e0f06),
+        // TXD 2D, ARRAY_2D, ARRAY_1D
+        (shaped(4, 8, TexOp::Grad, TexDim::D2, false), 0x20005a0804047b6c, 0x001e0f06),
+        (shaped(4, 8, TexOp::Grad, TexDim::D2Array, false), 0xa0005a0804047b6c, 0x001e0f06),
+        (shaped(4, 6, TexOp::Grad, TexDim::D1Array, false), 0x80005a0604047b6c, 0x001e0f06),
+        // MEMBAR.ALL.CTA, MEMBAR.ALL.GPU
+        (Op::Membar { scope: Fence::Workgroup }, 0x0000000000007992, 0x00008000),
+        (Op::Membar { scope: Fence::Gpu }, 0x0000000000007992, 0x0000a000),
+        (Op::Membar { scope: Fence::System }, 0x0000000000007992, 0x0000b000),
+        // CCTL.IVALL
+        (Op::CctlIvall, 0x00000000ff00798f, 0x02000000),
+    ];
+    for (op, lo, hi) in cases {
+        let i = Instr::new(op);
+        let w = sm86::encode(&i);
+        assert_eq!(w as u64, lo, "{}: low word {:#018x}", sm86::text(&i, 0), w as u64);
+        let got = (w >> 64) as u64 & ((1u64 << 41) - 1);
+        assert_eq!(got, hi, "{}: high word {got:#012x}", sm86::text(&i, 0));
+    }
+    assert_eq!(sm86::encode(&Instr::new(Op::Errbar)) as u64, 0x79ab);
 }

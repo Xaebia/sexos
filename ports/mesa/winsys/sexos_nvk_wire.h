@@ -29,6 +29,9 @@
 #define SEXOS_NVK3_VRAM_FREE   12u
 #define SEXOS_NVK3_VRAM_USED   13u
 #define SEXOS_NVK3_TELEMETRY   14u
+#define SEXOS_NVK3_RESET       15u
+/* RESET's one argument ("RESETF"), so no stray word ends the service. */
+#define SEXOS_NVK3_RESET_FORCED UINT64_C(0x524553455446)
 
 #define SEXOS_NVK3_PAGE_RING   UINT64_C(0)
 #define SEXOS_NVK3_PAGE_STATUS UINT64_C(1)

@@ -1,0 +1,2 @@
+change = 86
+reason = "Organza kernel half 2 (PR 1535): 86 kernel-mode lines. A service that shows a program's pixels offers those pages to the GPU driver's IOMMU domain (OP_OFFER_SHOWN), and a large-window driver may place a device loan in that window (DEVICE_LARGE). Mapping program frames into a device's IOMMU tables is kernel work; the checks (who may offer what, to whom, how much) are in sex-iommu offer.rs with host tests."

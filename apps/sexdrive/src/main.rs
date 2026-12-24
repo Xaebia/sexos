@@ -40,11 +40,15 @@ static mut DMA_VIEW: Option<RegionView> = None;
 static mut READ_LEASE: Option<DmaLease> = None;
 static mut WRITE_LEASE: Option<DmaLease> = None;
 /// One small PRP list per command slot of a batch (ioq::MAX_IN_FLIGHT of them,
-/// PRP_SLOT_BYTES each, carved from two pool pages): with the block buffer on
+/// PRP_SLOT_BYTES each, carved from the pool): with the block buffer on
 /// loan, these are the only pool memory a command in flight needs.
 static mut PRP_LEASES: [Option<DmaLease>; ioq::MAX_IN_FLIGHT] = [const { None }; ioq::MAX_IN_FLIGHT];
-/// 31 entries cover one BLOCK_CMD_RUN command; a slot never crosses a page.
-const PRP_SLOT_BYTES: u64 = 256;
+/// 255 entries and the command's own first page cover LOAN_BATCH_RUN; a slot never
+/// crosses a page.
+const PRP_SLOT_BYTES: u64 = 2048;
+/// The most one command of a batch into lent memory moves. A 32 MiB direct read is then
+/// 32 commands, all of them out at once, where 128 KiB commands needed 256.
+const LOAN_BATCH_RUN: u64 = 1 << 20;
 /// Bounce leases beyond the read and write leases, from what the pool still has
 /// once every controller is up: without an IOMMU loan they bound how many bytes
 /// a batch has in flight.
@@ -662,6 +666,14 @@ fn nvme_read_into_bounce(offset: u64, size: u64) -> u64 {
     0u64
 }
 
+/// Whether a read goes straight into a program's lent memory: `device_read` and
+/// `device_read_runs` know that memory by its device address alone, so they pass it for
+/// both. Such a read may fail for a reason that says nothing about the drive (the target
+/// refused the write), and Files then reads the same blocks through its own buffer. So
+/// its error ends the request and leaves the queue running, once every command of it has
+/// completed; an ordinary read or a write that fails still stops the queue.
+fn into_program(va: u64, loan: u64) -> bool { loan != 0 && va == loan }
+
 // Called only with the peer-checked BOOT view from typed command admission.
 // The public block contract permits one page, not only the early 512-byte demo.
 /// Files' direct read (BLOCK_READ_DEVICE): the drive writes straight to `address`, memory
@@ -984,15 +996,17 @@ fn nvme_read_into_mapped_va(offset: u64, size: u64, dst_va: u64, loan: u64) -> u
     let sf = (dw3 >> 17) & 0x7FFF;
     let sc = sf & 0xFF;
     let sct = (sf >> 8) & 0x7;
-    if sc != 0 || sct != 0 {
-        unsafe { NVME_IO_STATE.ready = false; } // CQ error completed DMA; stop stale queue state.
+    let failed = sc != 0 || sct != 0;
+    if failed {
+        // CQ error completed DMA; stop stale queue state.
+        if !into_program(dst_va, loan) { unsafe { NVME_IO_STATE.ready = false; } }
         let sqhd = dw2 & 0xFFFF;
         let sqid = (dw2 >> 16) & 0xFFFF;
         serial_println!(
             "[sexdrive.block.read.handoff.err] reason=status_fail cid={} sc={} sct={} sqhd={} sqid={} dw3={:#x}",
             cid as u64, sc as u64, sct as u64, sqhd as u64, sqid as u64, dw3 as u64
         );
-        return BLOCK_ERR_NO_DEVICE;
+        if !into_program(dst_va, loan) { return BLOCK_ERR_NO_DEVICE; }
     }
 
     cq_head = (cq_head + 1) % io_qdepth();
@@ -1006,6 +1020,7 @@ fn nvme_read_into_mapped_va(offset: u64, size: u64, dst_va: u64, loan: u64) -> u
         NVME_IO_STATE.cq_phase = cq_phase;
     }
 
+    if failed { return BLOCK_ERR_NO_DEVICE; }
     // The CQE was observed (acquire) above, so the device's data is complete.
     if zero_copy {
         unsafe { if !ZERO_COPY_SEEN { ZERO_COPY_SEEN = true;
@@ -1038,7 +1053,7 @@ fn nvme_batch(write: bool, offset: u64, size: u64, va: u64, loan: u64) -> u64 {
 /// filled into memory one after another: Files' direct read of a file lying in pieces
 /// on the disk keeps the queue full across all of them. Runs are checked by the caller.
 fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64), size: u64, va: u64, loan: u64) -> u64 {
-    let run = cmd_run();
+    let run = if loan != 0 && !write { loan_cmd_run().min(LOAN_BATCH_RUN) } else { cmd_run() };
     // A direct read into lent program memory (loan != 0) may be one whole Files request.
     let max = if loan != 0 && !write { DEVICE_RUN } else { BLOCK_MAX_RUN };
     if size == 0 || size > max || run == 0 || run % NVME_LBA_BYTES != 0
@@ -1133,8 +1148,9 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
         }
     }
     if let Some((cid, sf)) = batch.first_error() {
-        unsafe { NVME_IO_STATE.ready = false; } // as for one command: stop on a CQ error.
-        serial_println!("[sexdrive.nvme.batch.stopped] errors={} first_cid={} first_status={:#x} ready=0", batch.errors(), cid, sf);
+        let ready = into_program(va, loan);
+        if !ready { unsafe { NVME_IO_STATE.ready = false; } } // as for one command.
+        serial_println!("[sexdrive.nvme.batch.stopped] errors={} first_cid={} first_status={:#x} ready={}", batch.errors(), cid, sf, ready as u32);
         return BLOCK_ERR_NO_DEVICE;
     }
     if status != 0 || !batch.succeeded() { return if status != 0 { status } else { BLOCK_ERR_NO_DEVICE }; }

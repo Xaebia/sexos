@@ -254,6 +254,32 @@ pub fn mac_power_awake(out: &mut [u8; MAC_POWER_BYTES], t: &Target) {
     out[6..8].copy_from_slice(&(keep as u16).to_le_bytes());
 }
 
+/// REPLY_BEACON_FILTERING_CMD (`iwl_beacon_filter_cmd`, API v4) bytes.
+pub const BEACON_FILTER_BYTES: usize = 15 * 4;
+
+/// Beacon filtering on, with Linux's defaults (`iwl_mvm_enable_beacon_filter`,
+/// `IWL_BF_CMD_CONFIG_DEFAULTS`): the firmware keeps watching the AP's beacons
+/// (missed-beacon notices still come) but passes one up only when its signal moves
+/// by 5 dB or more, or the TIM/DTIM content changes, instead of ~10 a second. Each
+/// passed beacon is an interrupt and a service turn on an idle link.
+/// `ba_enable_beacon_abort` stays 0: it only matters with power save, which we keep
+/// off (`mac_power_awake`). Linux sends this only for a station whose DTIM period
+/// is known; the caller checks that.
+pub fn beacon_filter_on(out: &mut [u8; BEACON_FILTER_BYTES]) {
+    out.fill(0);
+    put32(out, 0, 5); // bf_energy_delta
+    put32(out, 4, 1); // bf_roaming_energy_delta
+    put32(out, 8, 72); // bf_roaming_state
+    put32(out, 12, 112); // bf_temp_threshold
+    put32(out, 16, 1); // bf_temp_fast_filter
+    put32(out, 20, 5); // bf_temp_slow_filter
+    put32(out, 24, 1); // bf_enable_beacon_filter
+    put32(out, 28, 0); // bf_debug_flag
+    put32(out, 32, 0); // bf_escape_timer
+    put32(out, 36, 6); // ba_escape_timer (IWL_BA_ESCAPE_TIMER_DEFAULT)
+    // ba_enable_beacon_abort = 0; absolute thresholds 0 (unused by Linux defaults).
+}
+
 /// BINDING_CONTEXT_CMD v2: our MAC context on PHY context 0, on the same LMAC.
 pub fn binding(out: &mut [u8; BINDING_BYTES], action: u32, channel: u8, cdb: bool) {
     out.fill(0);
