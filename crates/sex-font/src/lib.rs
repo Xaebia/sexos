@@ -387,9 +387,9 @@ impl VMap {
             xh_to,
             cap,
             cap_to,
-            xh_div: FastDiv::new(xh.max(1) as u64),
-            cap_xh_div: FastDiv::new((cap - xh).max(1) as u64),
-            cap_div: FastDiv::new(cap.max(1) as u64),
+            xh_div: FastDiv::new((xh as i64).max(1) as u64),
+            cap_xh_div: FastDiv::new((cap as i64 - xh as i64).max(1) as u64),
+            cap_div: FastDiv::new((cap as i64).max(1) as u64),
         }
     }
 
@@ -401,13 +401,13 @@ impl VMap {
             self.xh_to
                 + self
                     .cap_xh_div
-                    .div_i64((y - self.xh) as i64 * (self.cap_to - self.xh_to) as i64)
+                    .div_i64((y as i64 - self.xh as i64) * (self.cap_to as i64 - self.xh_to as i64))
                     as i32
         } else {
             self.cap_to
                 + self
                     .cap_div
-                    .div_i64((y - self.cap) as i64 * self.cap_to as i64) as i32
+                    .div_i64((y as i64 - self.cap as i64) * self.cap_to as i64) as i32
         }
     }
 }

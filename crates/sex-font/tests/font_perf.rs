@@ -363,8 +363,8 @@ fn bench_paired_raster_and_stem_darken_before_vs_after() {
 
     let mut acc = vec![0i32; scratch_len(w, h)];
     let mut out = vec![0u8; w * h];
-    let rounds = 9;
-    let iters = 200usize;
+    let rounds = if cfg!(debug_assertions) { 1 } else { 9 };
+    let iters = if cfg!(debug_assertions) { 2usize } else { 200usize };
 
     let before_raster = bench_min_secs(rounds, || {
         let mut sum = 0u64;
@@ -409,7 +409,7 @@ fn bench_paired_raster_and_stem_darken_before_vs_after() {
         };
     }
     let mut copy = vec![0u8; 32 * 32];
-    let sd_iters = 5_000usize;
+    let sd_iters = if cfg!(debug_assertions) { 10usize } else { 5_000usize };
     let before_sd = bench_min_secs(rounds, || {
         let mut sum = 0u64;
         for _ in 0..sd_iters {
@@ -445,9 +445,12 @@ fn bench_font_raster_and_stem_darken() {
     let mono = Font::new(GEIST_MONO).unwrap();
     let jb = Font::new(JETBRAINS_MONO).unwrap();
     let ascii: Vec<char> = (0x20u8..=0x7Eu8).map(|b| b as char).collect();
-    let rounds = 7;
+    let rounds = if cfg!(debug_assertions) { 1 } else { 7 };
 
-    for &(px, iters) in &[(16u32, 40usize), (32u32, 20usize)] {
+    for &(px, iters) in &[
+        (16u32, if cfg!(debug_assertions) { 1usize } else { 40usize }),
+        (32u32, if cfg!(debug_assertions) { 1usize } else { 20usize }),
+    ] {
         let (w, h) = (px as usize * 2, px as usize * 2);
         let mut acc = vec![0i32; scratch_len(w, h)];
         let mut out = vec![0u8; w * h];
@@ -531,8 +534,8 @@ fn bench_shaper_fast_and_glyph_atlas() {
                 In systems typography, shaping and line-wrapping throughput determines frame pacing \
                 for editors, terminals, and web pages alike. -> => != == <= >= :: 0123456789.";
 
-    let rounds = 9;
-    let shape_iters = 2_000usize;
+    let rounds = if cfg!(debug_assertions) { 1 } else { 9 };
+    let shape_iters = if cfg!(debug_assertions) { 5usize } else { 2_000usize };
     let dt_shape = bench_min_secs(rounds, || {
         let mut sink = 0u64;
         for _ in 0..shape_iters {
@@ -542,7 +545,7 @@ fn bench_shaper_fast_and_glyph_atlas() {
         sink
     });
 
-    let wrap_iters = 2_000usize;
+    let wrap_iters = if cfg!(debug_assertions) { 5usize } else { 2_000usize };
     let dt_wrap = bench_min_secs(rounds, || {
         let mut sink = 0u64;
         for _ in 0..wrap_iters {
@@ -570,7 +573,7 @@ fn bench_shaper_fast_and_glyph_atlas() {
             .unwrap();
     }
 
-    let lookup_iters = 1_000usize;
+    let lookup_iters = if cfg!(debug_assertions) { 2usize } else { 1_000usize };
     let dt_hit = bench_min_secs(rounds, || {
         let mut hit_sum = 0u64;
         for _ in 0..lookup_iters {
@@ -585,7 +588,7 @@ fn bench_shaper_fast_and_glyph_atlas() {
 
     // Miss + rasterize benchmark (evicting small atlas)
     let mut small = GlyphAtlas::new(256, 256);
-    let miss_iters = 2_000usize;
+    let miss_iters = if cfg!(debug_assertions) { 50usize } else { 2_000usize };
     let dt_miss = bench_min_secs(rounds, || {
         let mut miss_sum = 0u64;
         for i in 0..miss_iters {
@@ -862,4 +865,128 @@ fn glyph_atlas_hash_eviction_and_zero_alloc_miss_integrity() {
     assert!(stats.shelf_evictions > 0);
     assert!(stats.evictions > 0);
     assert!(stats.entry_count > 0);
+}
+
+#[test]
+fn extreme_coord_line_and_curves_no_overflow() {
+    // Regression for P1-1: i32 subtraction overflow in Raster::line() & clipped_span()
+    // when |y1 - y0| or |x1 - x0| exceeds i32::MAX (must neither panic in debug nor wrap in release).
+    let (w, h) = (8usize, 4usize);
+    let mut acc = vec![0i32; scratch_len(w, h)];
+    let mut out = vec![0u8; w * h];
+    {
+        let mut r = Raster::new(w, h, &mut acc).unwrap();
+        r.line(0, -1_500_000_000, 2048, 1_500_000_000);
+        r.finish(&mut out);
+    }
+    // At y = 0..4*256, x = 1024 = 4 px exactly: columns 0..4 uncovered, columns 4..8 covered.
+    for row in 0..h {
+        assert_eq!(
+            &out[row * w..(row + 1) * w],
+            &[0, 0, 0, 0, 255, 255, 255, 255],
+            "row {row} mismatch for extreme positive-slope vertical crossing"
+        );
+    }
+
+    // Single-row fast path 2 with extreme coordinates (h = 1).
+    let mut acc1 = vec![0i32; scratch_len(8, 1)];
+    let mut out1 = vec![0u8; 8];
+    {
+        let mut r = Raster::new(8, 1, &mut acc1).unwrap();
+        r.line(0, -1_500_000_000, 2048, 1_500_000_000);
+        r.finish(&mut out1);
+    }
+    assert_eq!(out1, [0, 0, 0, 0, 255, 255, 255, 255]);
+
+    // Negative slope extreme crossing: at y=0, x = 2048 - 1024 = 1024 = 4 px.
+    let mut acc_neg = vec![0i32; scratch_len(w, h)];
+    let mut out_neg = vec![0u8; w * h];
+    {
+        let mut r = Raster::new(w, h, &mut acc_neg).unwrap();
+        r.line(2048, -1_500_000_000, 0, 1_500_000_000);
+        r.finish(&mut out_neg);
+    }
+    for row in 0..h {
+        assert_eq!(
+            &out_neg[row * w..(row + 1) * w],
+            &[0, 0, 0, 0, 255, 255, 255, 255],
+            "row {row} mismatch for extreme negative-slope crossing"
+        );
+    }
+
+    // Extreme horizontal crossing exercising clipped_span (|xb - from| > i32::MAX) + extreme quad/cubic.
+    let mut acc_clip = vec![0i32; scratch_len(8, 4)];
+    let mut out_clip = vec![0u8; 32];
+    {
+        let mut r = Raster::new(8, 4, &mut acc_clip).unwrap();
+        r.line(-1_500_000_000, 0, 1_500_000_000, 256);
+        r.quad((-1_500_000_000, 0), (1_500_000_000, 512), (-1_500_000_000, 1024));
+        r.cubic(
+            (-1_500_000_000, 0),
+            (1_500_000_000, 256),
+            (-1_500_000_000, 768),
+            (1_500_000_000, 1024),
+        );
+        r.finish(&mut out_clip);
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn shaper_fast_alpha_and_non_ascii_ligatures() {
+    use sex_font::{LigatureRule, ShaperFast, WrapMode};
+
+    let cell = 10 * FX;
+    let mut shaper = ShaperFast::monospace(cell, 20 * FX).with_ligatures(true);
+    shaper.add_ligature(LigatureRule {
+        sequence: "fi",
+        glyph_id: 0xF201,
+        advance_fx: None,
+    });
+    shaper.add_ligature(LigatureRule {
+        sequence: "fl",
+        glyph_id: 0xF202,
+        advance_fx: None,
+    });
+    shaper.add_ligature(LigatureRule {
+        sequence: "→>",
+        glyph_id: 0xF203,
+        advance_fx: None,
+    });
+
+    // Alphabetic ASCII ligatures ("fi", "fl").
+    let shaped = shaper.shape("office waffle");
+    let ligs: Vec<(u16, u32, u8, i32)> = shaped
+        .iter()
+        .filter(|g| g.is_ligature)
+        .map(|g| (g.glyph_id, g.cluster, g.cluster_len, g.x_advance))
+        .collect();
+    assert_eq!(
+        ligs,
+        vec![(0xF201, 2, 2, 2 * cell), (0xF202, 10, 2, 2 * cell)]
+    );
+    assert_eq!(shaper.measure_width("office waffle"), 13 * cell);
+
+    // Non-ASCII ligature ("→>" = 3-byte '→' + 1-byte '>' = 4 UTF-8 bytes, 2 chars).
+    let non_ascii = shaper.shape("a →> b");
+    let na_ligs: Vec<(u16, u32, u8, i32)> = non_ascii
+        .iter()
+        .filter(|g| g.is_ligature)
+        .map(|g| (g.glyph_id, g.cluster, g.cluster_len, g.x_advance))
+        .collect();
+    assert_eq!(na_ligs, vec![(0xF203, 2, 4, 2 * cell)]);
+    assert_eq!(shaper.measure_width("a →> b"), 6 * cell);
+
+    // Space-prefixed custom ligature must not be misclassified as a word-wrap break opportunity.
+    shaper.add_ligature(LigatureRule {
+        sequence: " ->",
+        glyph_id: 0xF204,
+        advance_fx: None,
+    });
+    let wrapped = shaper.wrap("abc ->def", 6 * cell, WrapMode::WordBoundary);
+    let has_sp_lig = wrapped
+        .glyphs
+        .iter()
+        .any(|g| g.is_ligature && g.glyph_id == 0xF204);
+    assert!(has_sp_lig, "space-prefixed ligature should remain intact");
 }

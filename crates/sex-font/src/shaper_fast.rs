@@ -418,8 +418,10 @@ pub struct ShaperFast {
     kern: KernTable,
     /// Whether programming ligatures are substituted during shaping.
     ligatures_enabled: bool,
-    /// 128-bit mask of ASCII punctuation bytes that start at least one ligature rule.
+    /// 128-bit mask of ASCII bytes (`0..128`) that start at least one ligature rule.
     ligature_first_mask: u128,
+    /// `true` if any registered ligature rule starts with a non-ASCII UTF-8 byte (`>= 128`).
+    has_non_ascii_ligature: bool,
     /// Registered ligature rules (kept sorted longest-sequence-first).
     ligatures: Vec<CompiledLigature>,
 }
@@ -432,11 +434,11 @@ impl ShaperFast {
     ) -> CompiledLigature {
         let resolved_advance_fx = rule.advance_fx.unwrap_or_else(|| {
             rule.sequence
-                .as_bytes()
-                .iter()
-                .map(|&ch| {
-                    if (ch as usize) < 128 {
-                        ascii[ch as usize].x_advance
+                .chars()
+                .map(|ch| {
+                    let cp = ch as u32;
+                    if cp < 128 {
+                        ascii[cp as usize].x_advance
                     } else {
                         fallback_advance_fx
                     }
@@ -452,18 +454,21 @@ impl ShaperFast {
     fn build_default_ligatures(
         ascii: &[AsciiGlyphMetric; 128],
         fallback_advance_fx: i32,
-    ) -> (Vec<CompiledLigature>, u128) {
+    ) -> (Vec<CompiledLigature>, u128, bool) {
         let mut ligatures = Vec::with_capacity(DEFAULT_PROGRAMMING_LIGATURES.len());
         let mut mask = 0u128;
+        let mut has_non_ascii = false;
         for rule in DEFAULT_PROGRAMMING_LIGATURES {
             if let Some(&b0) = rule.sequence.as_bytes().first() {
-                if b0.is_ascii_punctuation() {
+                if b0 < 128 {
                     mask |= 1u128 << b0;
+                } else {
+                    has_non_ascii = true;
                 }
             }
             ligatures.push(Self::compile_rule(ascii, fallback_advance_fx, rule));
         }
-        (ligatures, mask)
+        (ligatures, mask, has_non_ascii)
     }
 
     /// Creates a monospace shaper with constant `cell_advance_fx` and `line_height_fx`
@@ -481,7 +486,7 @@ impl ShaperFast {
             glyph_id: b' ' as u16,
             x_advance: cell_advance_fx.saturating_mul(4),
         };
-        let (ligatures, ligature_first_mask) =
+        let (ligatures, ligature_first_mask, has_non_ascii_ligature) =
             Self::build_default_ligatures(&ascii, cell_advance_fx);
         Self {
             ascii,
@@ -490,6 +495,7 @@ impl ShaperFast {
             kern: KernTable::new(),
             ligatures_enabled: false,
             ligature_first_mask,
+            has_non_ascii_ligature,
             ligatures,
         }
     }
@@ -521,7 +527,7 @@ impl ShaperFast {
             x_advance: scale(280) * 4,
         };
         let fallback_advance_fx = scale(600);
-        let (ligatures, ligature_first_mask) =
+        let (ligatures, ligature_first_mask, has_non_ascii_ligature) =
             Self::build_default_ligatures(&ascii, fallback_advance_fx);
 
         Self {
@@ -531,6 +537,7 @@ impl ShaperFast {
             kern: KernTable::default_latin(px_size.max(1)),
             ligatures_enabled: false,
             ligature_first_mask,
+            has_non_ascii_ligature,
             ligatures,
         }
     }
@@ -555,7 +562,7 @@ impl ShaperFast {
         let desc = font.descender(size_q6);
         let line_height_fx = (asc - desc).max((size_q6 as i32 * 4).max(FX));
         let fallback_advance_fx = ascii[b'M' as usize].x_advance.max(space_adv);
-        let (ligatures, ligature_first_mask) =
+        let (ligatures, ligature_first_mask, has_non_ascii_ligature) =
             Self::build_default_ligatures(&ascii, fallback_advance_fx);
 
         Self {
@@ -565,6 +572,7 @@ impl ShaperFast {
             kern: KernTable::from_font_ascii(font, size_q6),
             ligatures_enabled: false,
             ligature_first_mask,
+            has_non_ascii_ligature,
             ligatures,
         }
     }
@@ -611,8 +619,10 @@ impl ShaperFast {
         }
         let compiled = Self::compile_rule(&self.ascii, self.fallback_advance_fx, rule);
         if let Some(&b0) = rule.sequence.as_bytes().first() {
-            if b0.is_ascii_punctuation() {
+            if b0 < 128 {
                 self.ligature_first_mask |= 1u128 << b0;
+            } else {
+                self.has_non_ascii_ligature = true;
             }
         }
         if let Some(existing) = self
@@ -812,7 +822,7 @@ impl ShaperFast {
                 if next_x > limit && cursor > line_start {
                     match mode {
                         WrapMode::WordBoundary => {
-                            if b == b' ' || b == b'\t' {
+                            if !is_ligature && (b == b' ' || b == b'\t') {
                                 // Overflow occurred on whitespace: keep everything before
                                 // the whitespace run and skip the entire run.
                                 let (seg_end, g_end, width_fx, raw_adv) =
@@ -905,7 +915,7 @@ impl ShaperFast {
 
                 // Track whitespace break opportunity BEFORE mutating previous glyph with kern.
                 if mode == WrapMode::WordBoundary {
-                    if b == b' ' || b == b'\t' {
+                    if !is_ligature && (b == b' ' || b == b'\t') {
                         let run =
                             *ws_run.get_or_insert((cursor, glyphs.len(), pen_x, prev_raw_adv));
                         if run.0 > line_start {
@@ -1068,8 +1078,14 @@ impl ShaperFast {
     fn next_token(&self, text: &str, pos: usize) -> (u16, i32, usize, bool) {
         let b = text.as_bytes()[pos];
 
-        // 1. Optional programming-ligature longest-prefix check (128-bit first-byte filter).
-        if self.ligatures_enabled && b < 128 && ((self.ligature_first_mask >> b) & 1) != 0 {
+        // 1. Optional ligature longest-prefix check (128-bit ASCII mask + non-ASCII flag).
+        let may_ligature = self.ligatures_enabled
+            && if b < 128 {
+                ((self.ligature_first_mask >> b) & 1) != 0
+            } else {
+                self.has_non_ascii_ligature
+            };
+        if may_ligature {
             let rest = &text[pos..];
             for compiled in &self.ligatures {
                 if rest.starts_with(compiled.rule.sequence) {

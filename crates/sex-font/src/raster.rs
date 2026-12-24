@@ -26,6 +26,7 @@ pub(crate) struct FastDiv {
 impl FastDiv {
     #[inline]
     pub(crate) const fn new(d: u64) -> Self {
+        debug_assert!(d >= 1 && d <= u32::MAX as u64);
         let k = 63 - d.leading_zeros();
         if d.is_power_of_two() {
             Self {
@@ -168,45 +169,46 @@ impl<'a> Raster<'a> {
 
         // Fast path 2: edge wholly within a single pixel row (0 divisions when unclipped).
         if first_row == last_row {
-            let dy_tot = (y1 - y0) as i64;
-            let dx_tot = (x1 - x0) as i64;
+            let dy_tot = y1 as i64 - y0 as i64;
+            let dx_tot = x1 as i64 - x0 as i64;
             let xa = if top == y0 {
                 x0
             } else {
-                x0 + (dx_tot * (top - y0) as i64 / dy_tot) as i32
+                (x0 as i64 + dx_tot * (top as i64 - y0 as i64) / dy_tot) as i32
             };
             let xb = if bottom == y1 {
                 x1
             } else {
-                x0 + (dx_tot * (bottom - y0) as i64 / dy_tot) as i32
+                (x0 as i64 + dx_tot * (bottom as i64 - y0 as i64) / dy_tot) as i32
             };
             self.clipped_span(first_row as usize, xa, xb, bottom - top, dir);
             return;
         }
 
         // Multi-row exact integer quotient+remainder DDA:
-        // Provably bit-identical to `x0 + ((x1 - x0) as i64 * (y - y0) as i64 / (y1 - y0) as i64) as i32`
-        // at every scanline boundary `y = row * FX`, with at most 2 divisions for the whole edge.
-        let dy_tot = (y1 - y0) as i64;
-        let dx_tot = (x1 - x0) as i64;
+        // Provably bit-identical to `(x0 as i64 + (x1 as i64 - x0 as i64) * (y as i64 - y0 as i64) / (y1 as i64 - y0 as i64)) as i32`
+        // at every scanline boundary `y = row * FX`, overflow-free for all `i32::MIN..=i32::MAX`,
+        // with at most 2 divisions for the whole edge.
+        let dy_tot = y1 as i64 - y0 as i64;
+        let dx_tot = x1 as i64 - x0 as i64;
         let adx = dx_tot.unsigned_abs();
         let udy = dy_tot as u64;
         let neg = dx_tot < 0;
         let x_from_q = |q: u64| -> i32 {
             if neg {
-                x0.wrapping_sub(q as i32)
+                (x0 as i64 - q as i64) as i32
             } else {
-                x0.wrapping_add(q as i32)
+                (x0 as i64 + q as i64) as i32
             }
         };
 
         let mut xa = if top == y0 {
             x0
         } else {
-            x_from_q(adx * (top - y0) as u64 / udy)
+            x_from_q(adx * (top as i64 - y0 as i64) as u64 / udy)
         };
         let y_first_end = (first_row + 1) << 8;
-        let num1 = adx * (y_first_end - y0) as u64;
+        let num1 = adx * (y_first_end as i64 - y0 as i64) as u64;
         let mut q = num1 / udy;
         let mut rem = num1 % udy;
         let mut xb = x_from_q(q);
@@ -234,7 +236,7 @@ impl<'a> Raster<'a> {
         xb = if bottom == y1 {
             x1
         } else {
-            x_from_q(adx * (bottom - y0) as u64 / udy)
+            x_from_q(adx * (bottom as i64 - y0 as i64) as u64 / udy)
         };
         self.clipped_span(last_row as usize, xa, xb, bottom - y_last_start, dir);
     }
@@ -255,7 +257,7 @@ impl<'a> Raster<'a> {
         for side in sides {
             if (from < side && side < xb) || (xb < side && side < from) {
                 // The height from `from` to where the piece meets `side`.
-                let h = (left as i64 * (side - from) as i64 / (xb - from) as i64) as i32;
+                let h = (left as i64 * (side as i64 - from as i64) / (xb as i64 - from as i64)) as i32;
                 self.span(row, from, side, h, dir);
                 (from, left) = (side, left - h);
             }
@@ -333,8 +335,11 @@ impl<'a> Raster<'a> {
 
     /// A quadratic Bézier, flattened into enough lines to stay within a fraction of a pixel.
     pub fn quad(&mut self, p0: (i32, i32), p1: (i32, i32), p2: (i32, i32)) {
-        let dd = ((p0.0 - 2 * p1.0 + p2.0) as i64, (p0.1 - 2 * p1.1 + p2.1) as i64);
-        let n = segments(dd.0 * dd.0 + dd.1 * dd.1);
+        let dd = (
+            p0.0 as i64 - 2 * p1.0 as i64 + p2.0 as i64,
+            p0.1 as i64 - 2 * p1.1 as i64 + p2.1 as i64,
+        );
+        let n = segments(dd.0.saturating_mul(dd.0).saturating_add(dd.1.saturating_mul(dd.1)));
         if n == 1 {
             self.line(p0.0, p0.1, p2.0, p2.1);
             return;
@@ -365,11 +370,12 @@ impl<'a> Raster<'a> {
     /// A cubic Bézier (CFF and variable outlines), flattened likewise.
     pub fn cubic(&mut self, p0: (i32, i32), p1: (i32, i32), p2: (i32, i32), p3: (i32, i32)) {
         let d = |a: (i32, i32), b: (i32, i32), c: (i32, i32)| {
-            let (x, y) = ((a.0 - 2 * b.0 + c.0) as i64, (a.1 - 2 * b.1 + c.1) as i64);
-            x * x + y * y
+            let x = a.0 as i64 - 2 * b.0 as i64 + c.0 as i64;
+            let y = a.1 as i64 - 2 * b.1 as i64 + c.1 as i64;
+            x.saturating_mul(x).saturating_add(y.saturating_mul(y))
         };
         // A cubic bends up to 3/2 as far as its control polygon's second differences.
-        let n = segments((d(p0, p1, p2).max(d(p1, p2, p3)) * 9) >> 2);
+        let n = segments((d(p0, p1, p2).max(d(p1, p2, p3)).saturating_mul(9)) >> 2);
         if n == 1 {
             self.line(p0.0, p0.1, p3.0, p3.1);
             return;
