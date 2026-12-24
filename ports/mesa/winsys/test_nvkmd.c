@@ -97,6 +97,10 @@ static void unmap_range(uint64_t va, uint64_t bytes)
    memcpy(maps, out, n * sizeof(out[0]));
    map_count = n;
 }
+/* Model VRAM: 16 MiB per allocation at most, a budget the test sets. */
+#define VRAMS 64
+static struct { bool live; uint64_t bytes; } vrams[VRAMS];
+static uint64_t vram_budget = 0, vram_taken = 0;
 static void serve(struct model_ctx *m);
 static void serve_all(void) { for (int i = 0; i < CTXS; i++) if (ctxs[i].live) serve(&ctxs[i]); }
 
@@ -118,7 +122,9 @@ static void serve(struct model_ctx *m)
       }
       case SEXOS_NVK3_BIND: {
          unsigned i = (unsigned)r.w[1] - 100;
-         if (i >= PINS || !pins[i].live || r.w[2] + r.w[3] > pins[i].bytes || map_count == 256) {
+         const bool vram = r.w[1] >= 500 && r.w[1] < 500 + VRAMS && vrams[r.w[1] - 500].live;
+         const uint64_t size = vram ? vrams[r.w[1] - 500].bytes : i < PINS && pins[i].live ? pins[i].bytes : 0;
+         if (size == 0 || r.w[2] + r.w[3] > size || map_count == 256) {
             m->status->lost = SEXOS_NVK3_LOST_RECORD; return;
          }
          unmap_range(r.w[0], r.w[3]);
@@ -239,9 +245,33 @@ static enum sexos_nvk_status svc_unpin(void *u, uint64_t handle)
    pins[handle - 100].live = false;
    return SEXOS_NVK_OK;
 }
+static enum sexos_nvk_status svc_vram_alloc(void *u, uint64_t bytes, uint64_t *handle)
+{
+   (void)u;
+   assert(bytes && bytes <= (16ull << 20) && bytes % 4096 == 0);
+   if (vram_taken + bytes > vram_budget) return SEXOS_NVK_NO_QUOTA;
+   for (unsigned i = 0; i < VRAMS; i++)
+      if (!vrams[i].live) {
+         vrams[i].live = true; vrams[i].bytes = bytes; vram_taken += bytes;
+         *handle = 500 + i;
+         return SEXOS_NVK_OK;
+      }
+   return SEXOS_NVK_NO_QUOTA;
+}
+static enum sexos_nvk_status svc_vram_free(void *u, uint64_t handle)
+{
+   (void)u;
+   assert(handle >= 500 && handle < 500 + VRAMS && vrams[handle - 500].live);
+   if (handle_bound(handle)) return SEXOS_NVK_BUSY;
+   vrams[handle - 500].live = false; vram_taken -= vrams[handle - 500].bytes;
+   return SEXOS_NVK_OK;
+}
+static uint64_t svc_vram_used(void *u) { (void)u; return vram_taken; }
+static unsigned live_vrams(void) { unsigned n = 0; for (unsigned i = 0; i < VRAMS; i++) n += vrams[i].live; return n; }
 static const struct sexos_nvk_service model = {
    svc_open, svc_close, svc_ctx_create, svc_ctx_destroy, svc_wait_point, svc_kick, svc_yield,
    svc_timestamp, { svc_pages_alloc, svc_pages_free, svc_pin, svc_unpin, NULL }, NULL,
+   svc_vram_alloc, svc_vram_free, svc_vram_used,
 };
 static bool have_service = false;
 const struct sexos_nvk_service *sexos_nvk_service_get(void) { return have_service ? &model : NULL; }
@@ -375,6 +405,38 @@ int main(void)
    nvkmd_mem_unref(big);
    assert(live_pins() == 1 && map_count == 6);
 
+   /* A freed object comes back for an allocation of the same size and kind,
+    * zeroed, at the same GPU address, without a call to the service. */
+   struct nvkmd_mem *again;
+   assert(nvkmd_dev_alloc_mem(dev, NULL, 1u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &again) == VK_SUCCESS);
+   void *again_map;
+   assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
+   memset(again_map, 0x5a, 1u << 20);
+   const uint64_t again_addr = again->va->addr;
+   const unsigned maps_with = map_count;
+   nvkmd_mem_unref(again);
+   assert(map_count == maps_with);
+   assert(nvkmd_dev_alloc_mem(dev, NULL, 1u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &again) == VK_SUCCESS);
+   assert(again->va->addr == again_addr && map_count == maps_with);
+   assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
+   assert(((const uint8_t *)again_map)[0] == 0 && ((const uint8_t *)again_map)[(1u << 20) - 1] == 0);
+   nvkmd_mem_unref(again);
+
+   /* Large device-local memory nobody maps lives in VRAM, 16 MiB a piece;
+    * short of VRAM it falls back to system memory, giving every piece back. */
+   vram_budget = 64ull << 20;
+   struct nvkmd_mem *vbig;
+   assert(nvkmd_dev_alloc_mem(dev, NULL, 40u << 20, 0, NVKMD_MEM_LOCAL, &vbig) == VK_SUCCESS);
+   assert(live_vrams() == 3 && vram_taken == (40ull << 20) && live_pins() == 1);
+   assert(handle_bound(500) && handle_bound(502));
+   struct nvkmd_mem *vtoo;
+   assert(nvkmd_dev_alloc_mem(dev, NULL, 40u << 20, 0, NVKMD_MEM_LOCAL, &vtoo) == VK_SUCCESS);
+   assert(live_vrams() == 3 && live_pins() == 4);
+   nvkmd_mem_unref(vtoo);
+   nvkmd_mem_unref(vbig);
+   assert(live_vrams() == 0 && vram_taken == 0 && live_pins() == 1);
+   vram_budget = 0;
+
    /* A push outside mapped addresses loses that context only, and every
     * later use reports it. */
    const struct nvkmd_ctx_exec wild = { .addr = 0x130000000ull, .size_B = 64 };
@@ -390,9 +452,10 @@ int main(void)
    free_sync(dead); free_sync(after); free_sync(fence); free_sync(timeline);
    nvkmd_ctx_destroy(bind); nvkmd_ctx_destroy(queue); nvkmd_ctx_destroy(upload);
    for (int i = 0; i < 6; i++) nvkmd_mem_unref(mem[i]);
-   assert(map_count == 0);
+   /* Freed objects may wait, still bound, for an allocation like them; the
+    * device lets them go. */
    nvkmd_dev_destroy(dev);
-   assert(live_pins() == 0);
+   assert(map_count == 0 && live_pins() == 0);
    for (int i = 0; i < CTXS; i++) assert(!ctxs[i].live);
    nvkmd_pdev_destroy(pdev);
    assert(opens == 0 && device_lost == 0);

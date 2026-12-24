@@ -51,7 +51,10 @@ impl Service {
         source = (ROOT / 'servers/sexnet/src/main.rs').read_text()
         self.assertLess(source.index('restriction.initialize('), source.index('    command_probe();'))
         owner = function(source, 'fn network_owner(')
-        self.assertLess(owner.index('restricted::denied(caller)'), owner.index('for slot'))
+        # The denial check comes before any app lifecycle slot lookup (a slot loop or
+        # the catalog lookup by target).
+        lookup = owner.index('for slot') if 'for slot' in owner else owner.index('by_target(caller)')
+        self.assertLess(owner.index('restricted::denied(caller)'), lookup)
         intake = source.index('        if restriction.message(')
         self.assertLess(intake, source.index('app_custody.reborn', intake))
         self.assertLess(intake, source.index('web.handle(', intake))

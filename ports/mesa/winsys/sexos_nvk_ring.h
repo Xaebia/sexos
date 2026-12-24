@@ -49,6 +49,19 @@ enum sexos_nvk3_op {
 
 #define SEXOS_NVK3_EXEC_NO_PREFETCH UINT32_C(1)
 #define SEXOS_NVK3_SPARSE_ON        UINT32_C(1)
+/* BIND, beside the PTE kind: the GPU's L2 cache may keep this CPU memory. CPU
+ * and GPU then see each other's writes only from batch to batch, so never for
+ * command buffers (fetched ahead) or words both watch during a batch. Only
+ * with STATUS_CACHED_BINDS. */
+#define SEXOS_NVK3_BIND_CACHED      UINT32_C(0x100)
+/* Status page flag: the service knows BIND_CACHED; an older one loses the context over it. */
+#define SEXOS_NVK3_STATUS_CACHED_BINDS UINT32_C(2)
+
+/* status flags: the service keeps `completed` current by itself while work is
+ * in flight, so a program may watch the page instead of calling WAIT_POINT.
+ * After a long time without progress it still calls: only that call reports a
+ * GPU fault. */
+#define SEXOS_NVK3_STATUS_LIVE      UINT32_C(1)
 
 struct sexos_nvk3_record {
    uint32_t op;
@@ -73,7 +86,7 @@ struct sexos_nvk3_status {
    uint32_t awake;       /* nonzero: the service will look at the ring unasked */
    uint64_t completed;   /* last point the GPU has passed */
    uint32_t lost;        /* nonzero: context is dead (enum sexos_nvk3_lost) */
-   uint32_t reserved;
+   uint32_t flags;       /* SEXOS_NVK3_STATUS_* */
    /* GPU address of this context's release word: a service page mapped
     * read-only in the program's GPU address space, below the usable range.
     * The service's own semaphore release writes the point here; another

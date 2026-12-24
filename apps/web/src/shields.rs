@@ -29,7 +29,48 @@ pub const BLOCKED: &[u8] = b"Shields blocked this request.";
 
 fn list_path(name: &str) -> String { alloc::format!("Web/shields-{}", name) }
 
-fn host_of(url: &str) -> Option<String> { sex_fetch::Url::parse(url).ok().map(|u| u.host.to_ascii_lowercase()) }
+fn strip_prefix_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
+    (s.len() >= p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())).then(|| &s[p.len()..])
+}
+
+/// Zero-allocation host extractor matching [`sex_fetch::Url::parse`] semantics.
+fn host_slice(url: &str) -> Option<&str> {
+    let rest = strip_prefix_ci(url, "https://").or_else(|| strip_prefix_ci(url, "http://"))?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..end].rsplit('@').next().unwrap_or("");
+    let host = match authority.rfind(':') {
+        Some(i) if !authority.ends_with(']') => {
+            let p = &authority[i + 1..];
+            if !p.is_empty() && p.parse::<u16>().ok()? == 0 {
+                return None;
+            }
+            &authority[..i]
+        }
+        _ => authority,
+    };
+    let literal6 = host.len() > 2
+        && host.starts_with('[')
+        && host.ends_with(']')
+        && host[1..host.len() - 1].bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+    if host.is_empty()
+        || host.len() > 253
+        || (!literal6 && !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn parse_off_list(text: &str) -> Vec<String> {
+    let mut off = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let host = trimmed.to_ascii_lowercase();
+        if !off.contains(&host) { off.push(host); }
+    }
+    off
+}
 
 pub struct Shields {
     engine: Box<Engine>,
@@ -58,14 +99,17 @@ impl Shields {
                 s.lists.push((name, text.len()));
             }
         }
-        if let Some(text) = state_file::read(window, OFF, OFF_MAX) { s.off = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(); }
+        if let Some(text) = state_file::read(window, OFF, OFF_MAX) { s.off = parse_off_list(&text); }
         let c = s.engine.counts();
         web_record!("[web.shields.loaded] lists={} network={} cosmetic={} skipped={} off={} ticks={}", s.lists.len() + 1, c.network, c.cosmetic, c.skipped, s.off.len(), sex_pdx::get_ticks() - begun);
         s
     }
 
     /// Whether Shields are up for pages of `page`'s site.
-    pub fn up(&self, page: &str) -> bool { host_of(page).is_none_or(|h| !self.off.contains(&h)) }
+    pub fn up(&self, page: &str) -> bool {
+        if self.off.is_empty() { return true; }
+        host_slice(page).is_none_or(|h| !self.off.iter().any(|o| o.eq_ignore_ascii_case(h)))
+    }
 
     /// Whether [`Shields::blocks`] would stop the request, without logging or counting
     /// it (a look ahead; the request itself is judged when it goes out).
@@ -92,7 +136,9 @@ impl Shields {
     /// The hiding style sheet for `page`, from the classes and ids in `dom`.
     pub fn css(&self, page: &str, dom: &sex_html::dom::Dom) -> Option<String> {
         if !page.starts_with("http") || !self.up(page) { return None; }
-        let (mut classes, mut ids): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+        let n = dom.nodes.len();
+        let mut classes: Vec<&str> = Vec::with_capacity((n / 2).min(4096));
+        let mut ids: Vec<&str> = Vec::with_capacity((n / 8).min(1024));
         for node in &dom.nodes {
             let sex_html::dom::Kind::Element { attrs, .. } = &node.kind else { continue };
             for (k, v) in attrs {
@@ -110,9 +156,10 @@ impl Shields {
 
     /// Turns Shields off for `page`'s site, or on again. Returns whether they are up.
     pub fn toggle(&mut self, window: &mut Window, page: &str) -> bool {
-        let Some(host) = host_of(page) else { return true };
+        let Some(host) = host_slice(page) else { return true };
+        let host = host.to_ascii_lowercase();
         let before = self.off.clone();
-        let up = match self.off.iter().position(|h| *h == host) {
+        let up = match self.off.iter().position(|h| h.eq_ignore_ascii_case(&host)) {
             Some(i) => { self.off.remove(i); true }
             None => { self.off.push(host.clone()); false }
         };
@@ -193,5 +240,63 @@ impl Browser {
              <h2>Blocked lately</h2><table><tr><th>Kind</th><th>Address</th><th>Filter</th></tr>{}</table>",
             s.total, note, c.network, c.cosmetic, c.skipped, lists, off, recent
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_slice_matches_url_parse_edge_cases() {
+        let cases = [
+            "https://example.com/path?q=1#frag",
+            "http://EXAMPLE.COM:8080/a/b",
+            "HTTPS://Sub.Domain_1-a.org:443?x=1",
+            "http://user:pass@Example.com:80/x",
+            "http://a@b@host.example/y",
+            "http://example.com:/empty-port",
+            "http://example.com:0/zero-port",
+            "http://example.com:99999/overflow-port",
+            "http://example.com:abc/bad-port",
+            "http://example.com:80:90/double-port",
+            "http://[::1]/",
+            "https://[2001:db8::1]:8443/path#h",
+            "http://[::ffff:192.0.2.1]:/",
+            "http://[::1]:0/",
+            "http://[not-ipv6]/",
+            "http://[]/",
+            "http:///empty-host",
+            "https://user@/empty-after-at",
+            "http://bad host.com/",
+            "ftp://example.com/",
+            "about:shields",
+            "example.com/no-scheme",
+            "",
+        ];
+        for url in cases {
+            let expected = sex_fetch::Url::parse(url).ok().map(|u| u.host);
+            let actual = host_slice(url).map(str::to_ascii_lowercase);
+            assert_eq!(actual, expected, "mismatch for {url:?}");
+        }
+        let long_ok = alloc::format!("https://{}/", "a".repeat(253));
+        let long_bad = alloc::format!("https://{}/", "a".repeat(254));
+        assert_eq!(host_slice(&long_ok).map(str::to_ascii_lowercase), sex_fetch::Url::parse(&long_ok).ok().map(|u| u.host));
+        assert_eq!(host_slice(&long_bad).map(str::to_ascii_lowercase), sex_fetch::Url::parse(&long_bad).ok().map(|u| u.host));
+    }
+
+    #[test]
+    fn off_list_normalizes_and_up_matches_case_insensitively() {
+        let mut s = Shields::empty();
+        assert!(s.up("https://example.com/"));
+        assert!(s.up("about:shields"));
+        s.off = parse_off_list("  Example.COM \n\nexample.com\n[::1]\n[2001:DB8::1]\n");
+        assert_eq!(s.off, alloc::vec![String::from("example.com"), String::from("[::1]"), String::from("[2001:db8::1]")]);
+        assert!(!s.up("https://EXAMPLE.com:443/page"));
+        assert!(!s.up("http://user:pw@example.com/page"));
+        assert!(!s.up("http://[::1]:8080/"));
+        assert!(!s.up("https://[2001:db8::1]/"));
+        assert!(s.up("https://other.example.com/"));
+        assert!(s.up("about:shields"));
     }
 }

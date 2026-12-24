@@ -10,9 +10,12 @@ pub trait Frames {
     /// A zeroed 4 KiB frame, or None when the table budget is spent.
     fn alloc(&mut self) -> Option<u64>;
     fn read(&self, table: u64, index: usize) -> u64;
-    /// Must make the write visible to the IOMMU's page walker (clflush when
-    /// the unit does not snoop CPU caches).
+    /// Only stores. The IOMMU's page walker may not see it before `sync`.
     fn write(&mut self, table: u64, index: usize, value: u64);
+    /// Entries `first..=last` of `table` are visible to the page walker when this
+    /// returns (a cache flush when the unit does not snoop CPU caches). `Table`
+    /// calls it once per table it changed, so its callers never have to.
+    fn sync(&mut self, table: u64, first: usize, last: usize);
 }
 
 pub const READ: u8 = 1;
@@ -78,6 +81,7 @@ impl Table {
                 if !grow { return Err(MapError::NoTable); }
                 let next = frames.alloc().ok_or(MapError::NoFrames)?;
                 frames.write(table, i, self.format.table(next, level - 1));
+                frames.sync(table, i, i);
                 next
             };
         }
@@ -89,55 +93,71 @@ impl Table {
         match iova.checked_add(length) { Some(end) if end <= self.limit() => Ok(()), _ => Err(MapError::Range) }
     }
 
-    /// Build every table a later `map` of [iova, iova+length) needs, so that
+    /// [iova, iova+length) leaf table by leaf table: where each piece starts, and its entries.
+    fn pieces(iova: u64, length: u64) -> impl Iterator<Item = (u64, core::ops::Range<usize>)> {
+        let mut at = iova;
+        core::iter::from_fn(move || {
+            let (start, first) = (at, Self::index(at, 1));
+            let pages = ((iova + length - at) / PAGE).min(512 - first as u64);
+            at += pages * PAGE;
+            (pages > 0).then_some((start, first..first + pages as usize))
+        })
+    }
+
+    /// Build every table a later `map_pages` of [iova, iova+length) needs, so that
     /// runtime mapping never allocates.
     pub fn prepare(&self, frames: &mut impl Frames, iova: u64, length: u64) -> Result<(), MapError> {
         self.check(iova, length)?;
-        let mut at = iova;
-        while at < iova + length {
-            self.leaf_table(frames, at, true)?;
-            at = (at | (PAGE * 512 - 1)) + 1;
-        }
+        for (at, _) in Self::pieces(iova, length) { self.leaf_table(frames, at, true)?; }
         Ok(())
     }
 
-    /// Map one page. Never replaces a present entry: a device address names
-    /// one frame until it is unmapped and the IOTLB flushed.
-    pub fn map(&self, frames: &mut impl Frames, iova: u64, frame: u64, rights: u8, grow: bool) -> Result<(), MapError> {
-        self.check(iova, PAGE)?;
-        if frame % PAGE != 0 || frame & !ADDRESS != 0 { return Err(MapError::Unaligned); }
-        if rights == 0 || rights & !(READ | WRITE) != 0 { return Err(MapError::Rights); }
-        let table = self.leaf_table(frames, iova, grow)?;
-        let i = Self::index(iova, 1);
-        if self.format.present(frames.read(table, i)) { return Err(MapError::Present); }
-        frames.write(table, i, self.format.leaf(frame, rights));
-        Ok(())
-    }
-
-    /// Map a run of pages at consecutive device addresses (identity or not).
-    pub fn map_range(&self, frames: &mut impl Frames, iova: u64, frame: u64, length: u64, rights: u8) -> Result<(), MapError> {
+    /// Map [iova, iova+length), page `n` to `frame_of(n)`: all of it, or no entry is
+    /// written. Never replaces a present entry: a device address names one frame until
+    /// it is unmapped and the IOTLB flushed (`redirect` is the one exception).
+    pub fn map_pages(&self, frames: &mut impl Frames, iova: u64, length: u64, rights: u8, grow: bool, frame_of: impl Fn(u64) -> u64) -> Result<(), MapError> {
         self.check(iova, length)?;
-        let mut done = 0;
-        while done < length {
-            if let Err(e) = self.map(frames, iova + done, frame + done, rights, true) {
-                let mut undo = 0;
-                while undo < done { self.unmap(frames, iova + undo); undo += PAGE; }
-                return Err(e);
+        if rights == 0 || rights & !(READ | WRITE) != 0 { return Err(MapError::Rights); }
+        // Everything that can fail comes before the first write, so no unit can have
+        // cached a page of a mapping that was refused.
+        for (at, entries) in Self::pieces(iova, length) {
+            let table = self.leaf_table(frames, at, grow)?;
+            for (n, i) in entries.enumerate() {
+                if frame_of((at - iova) / PAGE + n as u64) & !ADDRESS != 0 { return Err(MapError::Unaligned); }
+                if self.format.present(frames.read(table, i)) { return Err(MapError::Present); }
             }
-            done += PAGE;
+        }
+        for (at, entries) in Self::pieces(iova, length) {
+            let table = self.leaf_table(frames, at, false)?;
+            for (n, i) in entries.clone().enumerate() { frames.write(table, i, self.format.leaf(frame_of((at - iova) / PAGE + n as u64), rights)); }
+            frames.sync(table, entries.start, entries.end - 1);
         }
         Ok(())
     }
 
-    /// Clear one page; returns the frame it held. Caller flushes the IOTLB.
-    pub fn unmap(&self, frames: &mut impl Frames, iova: u64) -> Option<u64> {
-        self.check(iova, PAGE).ok()?;
-        let table = self.leaf_table(frames, iova, false).ok()?;
-        let i = Self::index(iova, 1);
-        let entry = frames.read(table, i);
-        if !self.format.present(entry) { return None; }
-        frames.write(table, i, 0);
-        Some(entry & ADDRESS)
+    /// Clear [iova, iova+length); returns how many pages were mapped. Caller flushes the IOTLB.
+    pub fn unmap(&self, frames: &mut impl Frames, iova: u64, length: u64) -> u64 { self.replace(frames, iova, length, 0) }
+
+    /// Every page mapped in [iova, iova+length) now reaches `frame` instead. It writes over
+    /// present entries, because a device may be using them at this moment and must not
+    /// find the address empty. Caller flushes the IOTLB before the old frames are reused.
+    pub fn redirect(&self, frames: &mut impl Frames, iova: u64, length: u64, frame: u64, rights: u8) -> u64 {
+        self.replace(frames, iova, length, self.format.leaf(frame & ADDRESS, rights))
+    }
+
+    /// Put `entry` in place of every present leaf entry of the range.
+    fn replace(&self, frames: &mut impl Frames, iova: u64, length: u64, entry: u64) -> u64 {
+        if self.check(iova, length).is_err() { return 0; }
+        let mut changed = 0;
+        for (at, entries) in Self::pieces(iova, length) {
+            let Ok(table) = self.leaf_table(frames, at, false) else { continue };
+            let before = changed;
+            for i in entries.clone() {
+                if self.format.present(frames.read(table, i)) { frames.write(table, i, entry); changed += 1; }
+            }
+            if changed > before { frames.sync(table, entries.start, entries.end - 1); }
+        }
+        changed
     }
 
     /// What the device reaches at `iova`: frame and rights.

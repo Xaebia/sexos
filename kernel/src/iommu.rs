@@ -21,6 +21,7 @@ use sex_iommu::vtd::{self, Cap, Ecap};
 use sex_iommu::Fault;
 use sex_iommu::window::{self, Window};
 use sex_iommu::{Bdf, PAGE};
+use sex_pdx::memory_region::RegionGrant;
 use sex_pdx::dma_lend as abi;
 use spin::Mutex;
 
@@ -86,6 +87,9 @@ struct Domain {
 
 impl Domain {
     fn full(&self) -> bool { self.loans.len() >= if self.large.is_some() { abi::LARGE_LOANS } else { abi::MAX_LOANS } }
+    fn take(&mut self, large: bool, pages: u64) -> Option<u64> {
+        if large { self.large.as_mut()?.take(pages) } else { self.window.take(pages) }
+    }
     fn give(&mut self, address: u64, pages: u64) {
         match &mut self.large { Some(w) if w.contains(address) => w.give(address, pages), _ => self.window.give(address, pages) };
     }
@@ -118,7 +122,10 @@ impl Frames for KernelFrames {
         if crate::ipc::BOOT_PHASE.load(Ordering::Acquire) != crate::ipc::BootPhase::RegistryBuild as u8 { return None; }
         if self.next >= self.count { return None; }
         self.next += 1;
-        Some(self.base + (self.next - 1) * PAGE)
+        let table = self.base + (self.next - 1) * PAGE;
+        // Its zeroes too: a walker that does not snoop must not read what was there before.
+        self.sync(table, 0, 511);
+        Some(table)
     }
     fn read(&self, table: u64, index: usize) -> u64 {
         unsafe { core::ptr::read_volatile((self.hhdm + table + index as u64 * 8) as *const u64) }
@@ -126,12 +133,13 @@ impl Frames for KernelFrames {
     fn write(&mut self, table: u64, index: usize, value: u64) {
         let p = (self.hhdm + table + index as u64 * 8) as *mut u64;
         unsafe { core::ptr::write_volatile(p, value); }
-        if !self.coherent { flush(p as *const u8); }
     }
-}
-
-fn flush(p: *const u8) {
-    unsafe { core::arch::x86_64::_mm_clflush(p); core::arch::x86_64::_mm_mfence(); }
+    /// Each 64-byte line of the range once (8 entries), then one fence.
+    fn sync(&mut self, table: u64, first: usize, last: usize) {
+        if self.coherent { return; }
+        for line in first / 8..=last / 8 { unsafe { core::arch::asm!("clflush [{p}]", p = in(reg) self.hhdm + table + line as u64 * 64, options(nostack, preserves_flags)); } }
+        unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)); }
+    }
 }
 
 impl Unit {
@@ -224,6 +232,7 @@ impl Unit {
                     let Some(table) = frames.alloc() else { return false };
                     contexts[bus] = table;
                     frames.write(*root, bus * 2, vtd::root_entry(table));
+                    frames.sync(*root, bus * 2, bus * 2);
                 }
                 let at = bdf.devfn() as usize * 2;
                 let aw = if levels == 4 { 2 } else { 1 };
@@ -231,8 +240,11 @@ impl Unit {
                 // Clear present first, fill the high word, then publish the low word.
                 let table = contexts[bus];
                 frames.write(table, at, 0);
+                frames.sync(table, at, at);
                 frames.write(table, at + 1, hi);
+                frames.sync(table, at + 1, at + 1);
                 frames.write(table, at, lo);
+                frames.sync(table, at, at);
                 !self.enabled || (self.invalidate_context() && self.invalidate_iotlb(None))
             }
             Hw::Amd { devices, blocked, .. } => {
@@ -624,13 +636,13 @@ pub fn init_boot() {
             let table = Table::new(&mut state.frames, levels, format).expect("IOMMU_DOMAIN_TABLE");
             let mut busy: Vec<(u64, u64)> = Vec::new();
             for &(owner, base, length) in pools.iter().filter(|p| p.0 == pd) {
-                table.map_range(&mut state.frames, base, base, length, READ | WRITE).expect("IOMMU_POOL_MAP");
+                table.map_pages(&mut state.frames, base, length, READ | WRITE, true, |n| base + n * PAGE).expect("IOMMU_POOL_MAP");
                 busy.push((base, base + length));
                 serial_println!("[iommu.domain.pool] pd={} did={} base={:#x} bytes={} identity=1", owner, did, base, length);
             }
             for r in &reserved {
                 if !leased.iter().any(|&(lb, lp)| lp == pd && covers(r, lb)) || busy.iter().any(|&(s, e)| s < r.end && r.start < e) { continue; }
-                if table.map_range(&mut state.frames, r.start, r.start, r.end - r.start, r.rights).is_ok() {
+                if table.map_pages(&mut state.frames, r.start, r.end - r.start, r.rights, true, |n| r.start + n * PAGE).is_ok() {
                     busy.push((r.start, r.end));
                     serial_println!("[iommu.domain.reserved] pd={} did={} base={:#x} bytes={}", pd, did, r.start, r.end - r.start);
                 }
@@ -689,7 +701,7 @@ pub fn init_boot() {
                 firmware_domains.push((target, did, Table::new(&mut state.frames, levels, format).expect("IOMMU_FIRMWARE_TABLE")));
             }
             let (_, did, table) = firmware_domains.iter().find(|f| f.0 == target).unwrap();
-            let _ = table.map_range(&mut state.frames, r.start, r.start, r.end - r.start, r.rights);
+            let _ = table.map_pages(&mut state.frames, r.start, r.end - r.start, r.rights, true, |n| r.start + n * PAGE);
             state.units[unit].attach(&mut state.frames, target, Some((table.root, *did)), levels);
             if !state.devices.iter().any(|d| d.bdf == target) { state.devices.push(Device { bdf: target, pd: 0, unit }); }
             let (b, d, fu) = fmt(target);
@@ -753,7 +765,14 @@ fn drain_faults(state: &mut State) -> usize {
 /// Syscall 90: lend memory a service holds to its own devices, or end a loan.
 pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c: u64, d: u64) -> [u64; 5] {
     let deny = [abi::DENIED, 0, 0, 0, 0];
-    if op == abi::OP_OFFER { return offer(pd, a, b, c as u32, d); }
+    use sex_iommu::offer::Offer;
+    if op == abi::OP_OFFER { return offer(Offer::own(pd.id, a, b, c as u32, d)); }
+    if op == abi::OP_OFFER_SHOWN {
+        // The caller's read-only view of a program's pixels, for the driver's devices to read.
+        let view = region(pd, a).map(|v| (v.virtual_base, v.length, v.peer_pd));
+        let made = view.and_then(|v| Offer::shown(pd.id, v, b, c, d as u32, abi::DEVICE_READ));
+        return made.map_or(deny, offer);
+    }
     if op == abi::OP_LEND_SELF { return lend_client(pd, None, a as u32, b, c, d); }
     if op == abi::OP_LEND_CLIENT { return lend_client(pd, Some(a), b as u32, c, d, 0); }
     let mut guard = STATE.lock();
@@ -816,6 +835,9 @@ pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c
 fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot: u64, offset: u64, length: u64, access: u64) -> [u64; 5] {
     use sex_pdx::memory_region as m;
     let deny = [abi::DENIED, 0, 0, 0, 0];
+    // DEVICE_LARGE: a large-window service puts the loan in that window (its own choice).
+    let large = access & abi::DEVICE_LARGE != 0;
+    let access = access & !abi::DEVICE_LARGE;
     if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 { return deny; }
     if offset % PAGE != 0 || length % PAGE != 0 || length == 0 || length > abi::WINDOW_BYTES { return deny; }
     let Some(slot) = crate::capability_slot::decode_capability_slot(slot) else { return deny };
@@ -835,14 +857,11 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
         frames.push(pte & 0x000f_ffff_ffff_f000);
     }
     let dom = &mut s.domains[i];
-    let Some(address) = dom.window.take(pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
+    let Some(address) = dom.take(large, pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
     let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
-    for (n, frame) in frames.iter().enumerate() {
-        if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
-            for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-            dom.window.give(address, pages);
-            return deny;
-        }
+    if dom.table.map_pages(&mut s.frames, address, length, r, false, |n| frames[n as usize]).is_err() {
+        dom.give(address, pages);
+        return deny;
     }
     dom.loans.push(Loan { address, pages, lender: 0, client: 0, frames: Vec::new() });
     // Units that cache not-present entries must forget them.
@@ -858,7 +877,7 @@ fn end_loan(s: &mut State, i: usize, address: u64) -> Option<Result<u64, u64>> {
     let dom = &mut s.domains[i];
     let at = dom.loans.iter().position(|l| l.address == address)?;
     let loan = dom.loans.swap_remove(at);
-    for n in 0..loan.pages { dom.table.unmap(&mut s.frames, loan.address + n * PAGE); }
+    dom.table.unmap(&mut s.frames, loan.address, loan.pages * PAGE);
     let did = dom.did;
     let mut flushed = true;
     for u in s.units.iter_mut().filter(|u| u.enabled) { flushed &= u.invalidate_domain(did); }
@@ -876,19 +895,23 @@ fn end_loan(s: &mut State, i: usize, address: u64) -> Option<Result<u64, u64>> {
 /// may use with `access` (replacing its earlier offer to that lender; 0 bytes withdraws
 /// it). `lender` 0 is Files, for the next direct read: device-write, used up by one loan.
 /// A named lender takes its offer from the front, a step at a time.
-fn offer(pd: &crate::capability::ProtectionDomain, va: u64, bytes: u64, lender: u32, access: u64) -> [u64; 5] {
+fn offer(offer: sex_iommu::offer::Offer) -> [u64; 5] {
+    let (lender, access) = (offer.lender, offer.access);
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return [abi::NO_IOMMU, 0, 0, 0, 0] };
     let (most, access) = if lender == 0 { (abi::WINDOW_BYTES, if access == 0 { abi::DEVICE_WRITE } else { 0 }) } else { (abi::LARGE_WINDOW_BYTES, access) };
     let allowed = if lender == 0 || abi::LARGE_PDS.contains(&lender) { abi::DEVICE_READ | abi::DEVICE_WRITE } else { 0 };
-    let offer = sex_iommu::offer::Offer { client: pd.id, va, bytes, lender, access };
-    if s.offers.put(offer, most, allowed) { [0, 0, 0, 0, 0] } else { [abi::DENIED, 0, 0, 0, 0] }
+    let offer = sex_iommu::offer::Offer { access, ..offer };
+    let done = s.offers.put(offer, most, allowed);
+    [if done { 0 } else { abi::DENIED }, offer.va, offer.client as u64, 0, 0]
 }
 
 /// The driver behind region `slot` of the caller (Files' block buffer: SexDrive).
-fn driver_of(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<u32> {
+fn driver_of(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<u32> { region(pd, slot)?.peer_pd }
+/// Region `slot` of the caller.
+fn region(pd: &crate::capability::ProtectionDomain, slot: u64) -> Option<RegionGrant> {
     let slot = crate::capability_slot::decode_capability_slot(slot)?;
-    match pd.find_capability(slot)?.data { CapabilityData::Region(grant) => grant.peer_pd, _ => None }
+    match pd.find_capability(slot)?.data { CapabilityData::Region(grant) => Some(grant), _ => None }
 }
 
 /// OP_LEND_CLIENT (`slot`): the caller (Files) lends `bytes` of `client`'s heap at `va`
@@ -904,20 +927,25 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
     let (driver, lender, access) = match slot {
         Some(slot) => { let Some(driver) = driver_of(pd, slot) else { return deny }; (driver, 0, abi::DEVICE_WRITE) }
         None => {
-            if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 || !crate::app_resources::watches(pd.id, client) { return deny; }
+            if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 { return deny; }
             (pd.id, pd.id, access)
         }
     };
+    // An offer the service showing the client's pixels made names that service's view
+    // and ends with the run; the client's own offer needs the lender's watch on the run.
+    let by = STATE.lock().as_ref().map_or(0, |s| s.offers.by(client, lender, va, bytes, access));
+    if slot.is_none() && by == 0 && !crate::app_resources::watches(pd.id, client) { return deny; }
     let Some(owner) = crate::ipc::DOMAIN_REGISTRY.get(client) else { return deny };
     let pages = bytes / PAGE;
     let mut frames = Vec::new();
     if frames.try_reserve(pages as usize).is_err() { return [abi::EXHAUSTED, 0, 0, 0, 0]; }
     // The program table stays held until the loan is recorded (`client_lent`, `end_client`).
-    let lent = crate::app_resources::heap_frames(owner, va, pages as usize, access & abi::DEVICE_WRITE != 0, &mut frames, |frames| {
+    let lent = crate::app_resources::heap_frames(owner, by, va, pages as usize, access & abi::DEVICE_WRITE != 0, &mut frames, |frames| {
         let mut guard = STATE.lock();
         let s = guard.as_mut().ok_or(abi::NO_IOMMU)?;
         let i = s.domains.iter().position(|x| x.pd == driver && x.active).ok_or(abi::NO_IOMMU)?;
         let offer = s.offers.find(client, lender, va, bytes, access).ok_or(abi::DENIED)?;
+        if s.offers.by(client, lender, va, bytes, access) != by { return Err(abi::DENIED); }
         let dom = &mut s.domains[i];
         if dom.full() { return Err(abi::EXHAUSTED); }
         let address = if slot.is_some() { dom.window.take(pages) } else {
@@ -926,12 +954,9 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
             dom.large.as_mut().ok_or(abi::DENIED)?.take(pages)
         }.ok_or(abi::EXHAUSTED)?;
         let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
-        for (n, frame) in frames.iter().enumerate() {
-            if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
-                for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-                dom.give(address, pages);
-                return Err(abi::DENIED);
-            }
+        if dom.table.map_pages(&mut s.frames, address, bytes, r, false, |n| frames[n as usize]).is_err() {
+            dom.give(address, pages);
+            return Err(abi::DENIED);
         }
         dom.loans.push(Loan { address, pages, lender: pd.id, client, frames: frames.to_vec() });
         s.offers.take(offer, bytes);
@@ -968,10 +993,7 @@ pub fn end_client(pd: u32) {
             if s.domains[i].loans[n].client != pd || pd == 0 { continue; }
             let (address, pages, sink) = (s.domains[i].loans[n].address, s.domains[i].loans[n].pages, s.sink);
             let dom = &mut s.domains[i];
-            for k in 0..pages {
-                dom.table.unmap(&mut s.frames, address + k * PAGE);
-                let _ = dom.table.map(&mut s.frames, address + k * PAGE, sink, WRITE, false);
-            }
+            dom.table.redirect(&mut s.frames, address, pages * PAGE, sink, WRITE);
             (dom.loans[n].client, dom.loans[n].frames) = (0, Vec::new());
             moved = true;
         }
@@ -1022,7 +1044,7 @@ pub(crate) struct TestAccess<'a> { state: &'a mut State, unit: usize, did: u16 }
 
 impl TestAccess<'_> {
     pub fn table(&mut self) -> Option<Table> { Table::new(&mut self.state.frames, self.state.levels, self.state.vendor.format()) }
-    pub fn map(&mut self, t: &Table, iova: u64, frame: u64, rights: u8) -> bool { t.map(&mut self.state.frames, iova, frame, rights, true).is_ok() }
+    pub fn map(&mut self, t: &Table, iova: u64, frame: u64, rights: u8) -> bool { t.map_pages(&mut self.state.frames, iova, PAGE, rights, true, |_| frame).is_ok() }
     pub fn attach(&mut self, bdf: Bdf, t: Option<&Table>) -> bool {
         let levels = self.state.levels;
         let entry = t.map(|t| (t.root, self.did));

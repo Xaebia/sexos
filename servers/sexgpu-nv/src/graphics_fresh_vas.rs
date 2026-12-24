@@ -277,6 +277,10 @@ pub(super) fn probe(
     }
 }
 
+#[allow(dead_code)]
+/// RM handle of the golden GR channel under `rm_tree::FRESH_CLIENT`.
+pub(super) const GOLDEN_CHANNEL: u32 = 0xf1f0_0000;
+
 #[cfg(any(
     feature = "diagnostic-gr-golden-fresh-c56f",
     feature = "diagnostic-gr-golden-fresh-promotion",
@@ -296,7 +300,7 @@ pub(super) fn allocate_fresh(
     log!("{} phase=golden_vas admitted=1 client={:#x} vas={:#x} retained=1",
         LABEL, rm_tree::FRESH_CLIENT, r535_vas::VAS_HANDLE);
 
-    let channel = 0xf1f0_0000;
+    let channel = GOLDEN_CHANNEL;
     let mut allocation = None;
     let allocated = unsafe { golden.allocate_channel_fresh(tree, session, bar0,
         clock, channel, reservation, &mut allocation) };

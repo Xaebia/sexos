@@ -911,6 +911,16 @@ impl App {
         }
     }
 
+    /// The x17 check's question (`vegavis --ask=QUESTION`): asked once a model server
+    /// has listed its models. True once asked.
+    pub fn ask_when_ready(&mut self, question: &str) -> bool {
+        if self.models.is_empty() || self.busy() { return false; }
+        platform::log(&format!("[vegavis.ask] server={} model={} chars={}", self.server, self.models.first().map_or("", |m| m.id.as_str()), question.len()));
+        self.composer = question.to_string();
+        self.send();
+        true
+    }
+
     /// The answer is complete (or stopped): keep it, and run the tools it called unless
     /// the person stopped it.
     fn finish(&mut self, mut l: Live, result: Result<(), String>, time: f64, stopped: bool) {
@@ -929,6 +939,15 @@ impl App {
         };
         self.turn = turn;
         if let (Some(u), Some(t0)) = (usage, l.first_token) { self.last_usage = Some((u, (time - t0).max(0.001))); }
+        // One line per answer for the x17 record: how long to the first token and the
+        // rate after it (`completion` counts the first token, so the rest are timed).
+        let asked_at = if l.sent > 0.0 { l.sent } else { l.started };
+        let ttft_ms = l.first_token.map_or(-1, |t| ((t - asked_at).max(0.0) * 1000.0) as i64);
+        let decode_s = l.first_token.map_or(0.0, |t| (time - t).max(0.0));
+        let (p, c) = usage.map_or((0, 0), |u| (u.prompt, u.completion));
+        let per_s = if decode_s > 0.0 && c > 1 { (c - 1) as f64 / decode_s } else { 0.0 };
+        platform::log(&format!("[vegavis.answer] server={} prompt_tokens={p} tokens={c} ttft_ms={ttft_ms} decode_ms={} tok_s={per_s:.1} ok={}",
+            self.server, (decode_s * 1000.0) as u64, u8::from(next_ok(&next))));
         match next {
             Next::Done => if self.spoken == Some(chat_id) {
                 self.spoken = None;
@@ -2667,3 +2686,6 @@ mod tests {
         assert_eq!(stats.blobs_retained, 1);
     }
 }
+
+/// The answer ended in words (not an error, a cut-off or a round limit).
+fn next_ok(n: &Next) -> bool { matches!(n, Next::Done | Next::Tools(_)) }

@@ -1,0 +1,47 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Shaders asking the program for things. Pass 0: every thread asks for its own piece of a
+// file, some also log a line, and some take a place and leave it empty, as a thread that
+// died would. Pass 1: every thread uses what arrived. Pass 2: one thread asks and waits
+// for the answer inside the same dispatch.
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+#extension GL_KHR_memory_scope_semantics : enable
+layout(local_size_x = 64) in;
+#define REQUESTS_BINDING 0
+#include "requests.glsl"
+layout(std430, binding = 1) buffer Answers { uvec4 answer[]; }; // status, three words
+layout(std430, binding = 2) buffer Out { uint o[]; };
+layout(push_constant) uniform Push { uint64_t answers; uint pass; uint spins; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint64_t here = answers + uint64_t(i) * 16ul;
+    if (pass == 0u) {
+        if (i % 16u == 5u) {
+            atomicAdd(requests.head, 1u);
+        }
+        bool sent = request(REQUEST_READ, 0u, uvec4(7u, i * 12u, 0u, 12u), uvec2(0u), here);
+        if (i % 8u == 3u) {
+            request(REQUEST_LOG, 1u, uvec4(i, i * i, 0u, 0u), uvec2(0u), 0ul);
+        }
+        o[i] = sent ? 1u : 0u;
+    } else if (pass == 1u) {
+        uvec4 r = answer[i];
+        o[i] = r.x == REQUEST_DONE ? r.y + 3u * r.z + 5u * r.w : ~0u;
+    } else if (i == 0u) {
+        answer[0] = uvec4(0u);
+        request(REQUEST_READ, 0u, uvec4(7u, 1200u, 0u, 12u), uvec2(0u), here);
+        uint n = 0u;
+        uint status = 0u;
+        while (n < spins && status == 0u) {
+            request_fence();
+            status = answer[0].x;
+            n++;
+        }
+        request_fence();
+        o[0] = status;
+        o[1] = n;
+        o[2] = answer[0].w;
+    }
+}

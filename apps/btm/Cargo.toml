@@ -1,0 +1,152 @@
+# bottom 0.15.0 from crates.io, vendored in vendor/bottom-0.15.0 (only `src`, licences, build script and
+# data); every SexOS change there is marked `SexOS:`. Dependencies are upstream's list.
+bin = [
+    { name = "btm", path = "../../vendor/bottom-0.15.0/src/bin/main.rs", doc = false },
+]
+
+[package]
+name = "bottom"
+version = "0.15.0"
+edition = "2024"
+license = "MIT"
+description = "bottom 0.15.0 (vendor/bottom-0.15.0) as a SexOS program"
+build = "build.rs"
+
+[lib]
+name = "bottom"
+path = "../../vendor/bottom-0.15.0/src/lib.rs"
+test = true
+doctest = true
+doc = true
+
+[features]
+battery = []
+default = []
+deploy = [
+    "battery",
+    "nvidia",
+    "zfs",
+]
+generate_schema = []
+gpu = []
+logging = []
+nvidia = [
+    "gpu",
+]
+zfs = []
+
+[dependencies.anyhow]
+version = "1.0.104"
+
+[dependencies.clap]
+version = "4.6.6"
+features = [
+    "default",
+    "cargo",
+    "wrap_help",
+    "derive",
+]
+
+[dependencies.concat-string]
+version = "1.0.1"
+
+[dependencies.crossterm]
+version = "0.29.0"
+
+[dependencies.ctrlc]
+version = "3.5.2"
+features = [
+    "termination",
+]
+
+[dependencies.dirs]
+version = "7.0.0"
+
+[dependencies.humantime]
+version = "2.3.0"
+
+[dependencies.indexmap]
+version = "2.14.0"
+
+[dependencies.indoc]
+version = "2.0.7"
+
+[dependencies.itertools]
+version = "0.15.0"
+
+[dependencies.ratatui]
+version = "0.30.2"
+features = [
+    "unstable-rendered-line-info",
+    "layout-cache",
+    "std",
+]
+default-features = false
+
+[dependencies.ratatui-core]
+version = "0.1.2"
+
+[dependencies.ratatui-crossterm]
+version = "0.1.2"
+features = [
+    "crossterm_0_29",
+]
+default-features = false
+
+[dependencies.regex]
+version = "1.13.1"
+
+[dependencies.rustc-hash]
+version = "2.1.3"
+
+[dependencies.serde]
+version = "1.0.228"
+features = [
+    "derive",
+]
+
+[dependencies.sysinfo]
+version = "=0.39.6"
+
+[dependencies.timeless]
+version = "0.1.0"
+
+[dependencies.toml_edit]
+version = "0.25.12"
+features = [
+    "serde",
+]
+
+[dependencies.unicode-ellipsis]
+version = "0.6.0"
+
+[dependencies.unicode-segmentation]
+version = "1.13.3"
+
+[dependencies.unicode-width]
+version = "0.2.2"
+
+[target."cfg(target_os = \"freebsd\")".dependencies.serde_json]
+version = "1.0.151"
+
+[target."cfg(target_os = \"freebsd\")".dependencies.sysctl]
+version = "0.7.1"
+
+[target."cfg(target_os = \"linux\")".dependencies.rustix]
+version = "1.1.4"
+features = [
+    "fs",
+    "param",
+]
+
+[target."cfg(target_os = \"macos\")".dependencies.core-foundation]
+version = "0.10.1"
+
+[target."cfg(target_os = \"macos\")".dependencies.mach2]
+version = "0.7.0"
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2.189"
+
+[target."cfg(target_os = \"hermit\")".dependencies.sex-std]
+path = "../../crates/sex-std"

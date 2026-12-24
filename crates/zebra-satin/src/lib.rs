@@ -25,9 +25,11 @@ use zebra::quant::GgmlType;
 use zebra_cli::GpuBackend;
 
 const PAGE: u64 = 4096;
-/// Most positions a sequence holds (the KV cache is sized once, at load; 1024 keeps
-/// Llama 3.2 3B's 1.8 GB of weights and its KV cache inside lane 0's 2 GiB).
-const MAX_CTX: usize = 1024;
+/// Most positions a sequence holds. The KV cache is sized once, at load: the longest
+/// power of two up to this (and the model's own) that fits next to the weights in
+/// the platform's VRAM (`Platform::vram_bytes`), at least `MIN_CTX`.
+const MAX_CTX: usize = 8192;
+const MIN_CTX: usize = 512;
 /// Most tokens one `run` takes (they still go one pass each).
 const BATCH: usize = 64;
 const MAX_SM_COUNT: u32 = 40;
@@ -68,6 +70,10 @@ pub trait Platform: Queue + Send + 'static {
     /// Memory pieces held (pins, VRAM allocations), for the log.
     fn pieces(&self) -> usize {
         0
+    }
+    /// Device memory this program may take in all (weights, activations, KV cache).
+    fn vram_bytes(&self) -> u64 {
+        2 << 30
     }
 }
 
@@ -166,6 +172,28 @@ struct Inner<P: Platform> {
     st: St,
     /// A sequence holds the KV cache.
     busy: bool,
+    /// Positions run and milliseconds spent since the last rate line.
+    rate: (usize, u64),
+}
+
+/// Positions between `[zebra.gpu] rate` lines.
+const RATE_EVERY: usize = 16;
+
+impl<P: Platform> Inner<P> {
+    fn count(&mut self, positions: usize, ms: u64) {
+        self.rate.0 += positions;
+        self.rate.1 += ms;
+        if self.rate.0 >= RATE_EVERY {
+            self.flush_rate();
+        }
+    }
+    fn flush_rate(&mut self) {
+        let (n, ms) = core::mem::take(&mut self.rate);
+        if n > 0 {
+            let per_s = n as u64 * 1000 / ms.max(1);
+            self.dev.queue.log(&format!("[zebra.gpu] rate positions={n} ms={ms} per_s={per_s}"));
+        }
+    }
 }
 
 // SAFETY: the raw pointers inside (ring and status pages of this program's own GPU
@@ -355,6 +383,9 @@ struct Loader<'p> {
     staged: u64,
     placed: Vec<(*const u8, Buffer)>,
     weight_bytes: usize,
+    /// Milliseconds spent putting bytes into staging and waiting for the GPU's copies.
+    staging_ms: u64,
+    gpu_ms: u64,
 }
 
 impl Loader<'_> {
@@ -362,11 +393,13 @@ impl Loader<'_> {
         if self.pending.is_empty() {
             return Ok(());
         }
+        let t = dev.queue.now_ms();
         let mut c = dev.commands();
         for &(d, s, n) in &self.pending {
             c.dispatch(dev, &self.pipes.copy, &[&d, &s], &[n as u32], groups(n, 256)).map_err(e("upload"))?;
         }
         dev.submit(c).map_err(e("upload submit"))?;
+        self.gpu_ms += dev.queue.now_ms().saturating_sub(t);
         self.pending.clear();
         self.staged = 0;
         Ok(())
@@ -382,15 +415,28 @@ impl Loader<'_> {
             }
             let take = (bytes.len() - done).min(room & !3);
             let words = take.div_ceil(4);
-            let w: Vec<u32> = bytes[done..done + take]
-                .chunks(4)
-                .map(|c| {
-                    let mut b = [0u8; 4];
-                    b[..c.len()].copy_from_slice(c);
-                    u32::from_le_bytes(b)
-                })
-                .collect();
-            dev.queue.write(self.staging.va + self.staged, &w);
+            let t = dev.queue.now_ms();
+            let at = self.staging.va + self.staged;
+            let piece = &bytes[done..done + take];
+            // SAFETY: any four bytes are a u32. Weights lie aligned in the file and go
+            // straight into staging; anything else takes a small detour.
+            match unsafe { piece.align_to::<u32>() } {
+                ([], words, []) => dev.queue.write(at, words),
+                _ => {
+                    for (i, part) in piece.chunks(4 << 10).enumerate() {
+                        let w: Vec<u32> = part
+                            .chunks(4)
+                            .map(|c| {
+                                let mut b = [0u8; 4];
+                                b[..c.len()].copy_from_slice(c);
+                                u32::from_le_bytes(b)
+                            })
+                            .collect();
+                        dev.queue.write(at + (i << 12) as u64, &w);
+                    }
+                }
+            }
+            self.staging_ms += dev.queue.now_ms().saturating_sub(t);
             let s = Buffer { va: self.staging.va + self.staged, bytes: (words * 4) as u64 };
             let d = Buffer { va: dst.va + done as u64, bytes: (words * 4) as u64 };
             self.pending.push((d, s, words));
@@ -444,7 +490,7 @@ fn kind(m: &Mat<'_>) -> Result<(), String> {
 
 impl<P: Platform> SatinModel<P> {
     /// Puts `m` on the GPU `platform` reaches: compiles the kernels, uploads the
-    /// weights, and sizes the KV cache for up to `MAX_CTX` positions.
+    /// weights, and sizes the KV cache for the longest context that fits (see `MAX_CTX`).
     pub fn new(m: &Model<'_>, mut platform: P) -> Result<Arc<dyn GpuBackend>, String> {
         let c = &m.cfg;
         if c.residual_scale != 1.0 || c.logit_scale != 1.0 {
@@ -473,7 +519,6 @@ impl<P: Platform> SatinModel<P> {
             eps: c.eps,
             scale: c.attn_scale,
         };
-        let ctx = c.ctx_train.clamp(16, MAX_CTX);
         let t0 = platform.now_ms();
         let (device_pages, staging_pages) = platform.sizes();
         let device = platform.sysmem(device_pages).map_err(e("device memory"))?;
@@ -493,13 +538,26 @@ impl<P: Platform> SatinModel<P> {
         };
         let kvd = shape.kvd();
         let floats = |n: usize| ((n * 4) as u64 + 255) & !255;
-        let small = (floats(c.dim) * 4 + floats(shape.heads * c.head_dim) * 2 + floats(kvd) * 2 + floats(c.ff) * 2
-            + floats(shape.heads * ctx) + floats(c.vocab))
-            + c.layers as u64 * (floats(c.dim) * 2 + floats(kvd) * 2 + floats(shape.heads * c.head_dim) + floats(c.head_dim) * 2)
-            + floats(c.dim) + floats(c.rope_dim / 2 + 1);
-        let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
-        let total = wbytes + small + kv + (1 << 20);
+        let need = |ctx: usize| {
+            let small = (floats(c.dim) * 4 + floats(shape.heads * c.head_dim) * 2 + floats(kvd) * 2 + floats(c.ff) * 2
+                + floats(shape.heads * ctx) + floats(c.vocab))
+                + c.layers as u64 * (floats(c.dim) * 2 + floats(kvd) * 2 + floats(shape.heads * c.head_dim) + floats(c.head_dim) * 2)
+                + floats(c.dim) + floats(c.rope_dim / 2 + 1);
+            let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
+            wbytes + small + kv + (1 << 20)
+        };
+        // The longest power-of-two context that fits (VRAM pieces are 16 MiB: keep one spare).
+        let room = platform.vram_bytes().saturating_sub(16 << 20);
+        let top = c.ctx_train.clamp(16, MAX_CTX);
+        let mut ctx = if top.is_power_of_two() { top } else { top.next_power_of_two() / 2 };
+        while ctx > MIN_CTX.min(top) && need(ctx) > room {
+            ctx /= 2;
+        }
+        let total = need(ctx);
+        let sysmem_ms = platform.now_ms().saturating_sub(t0);
+        let t = platform.now_ms();
         let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
+        let vram_ms = platform.now_ms().saturating_sub(t);
         let vram = Vram { region, used: 0 };
         let setup = sex_satin::push::ComputeSetup {
             local_memory: device.va + device.bytes - 0x10000,
@@ -508,6 +566,7 @@ impl<P: Platform> SatinModel<P> {
             max_sm_count: MAX_SM_COUNT,
         };
         let mut dev = Device::new(platform, device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
+        let t = dev.queue.now_ms();
         let pipe = |dev: &mut Device<P>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
             let w = sex_bobbin::spirv::words_from_bytes(b).ok_or_else(|| format!("{name}: SPIR-V"))?;
             dev.create_pipeline(&w).map_err(|x| format!("{name}: {x:?}"))
@@ -525,9 +584,10 @@ impl<P: Platform> SatinModel<P> {
             add: pipe(&mut dev, "add", spv!("add"))?,
             copy: pipe(&mut dev, "copy", spv!("copy"))?,
         };
+        let compile_ms = dev.queue.now_ms().saturating_sub(t);
         let x_in = dev.create_buffer((c.dim * 4) as u64).map_err(e("x_in"))?;
         let logits_out = dev.create_buffer((c.vocab * 4) as u64).map_err(e("logits_out"))?;
-        let mut ld = Loader { pipes: &pipes, vram, staging, pending: Vec::new(), staged: 0, placed: Vec::new(), weight_bytes: 0 };
+        let mut ld = Loader { pipes: &pipes, vram, staging, pending: Vec::new(), staged: 0, placed: Vec::new(), weight_bytes: 0, staging_ms: 0, gpu_ms: 0 };
         let mut layers = Vec::new();
         for l in &m.layers {
             let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!() };
@@ -571,6 +631,10 @@ impl<P: Platform> SatinModel<P> {
             logits_out,
         };
         let (weight_bytes, vram_used) = (ld.weight_bytes, ld.vram.used);
+        dev.queue.log(&format!(
+            "[zebra.gpu] load parts_ms: sysmem={} vram={} compile={} staging={} gpu_copy={}",
+            sysmem_ms, vram_ms, compile_ms, ld.staging_ms, ld.gpu_ms
+        ));
         drop(ld);
         let line = format!(
             "[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} ms={}",
@@ -578,7 +642,7 @@ impl<P: Platform> SatinModel<P> {
         );
         dev.queue.log(&line);
         let st = St { pipes, staging, layers, out_norm, output, freqs, acts, shape };
-        let inner = Inner { dev, st, busy: false };
+        let inner = Inner { dev, st, busy: false, rate: (0, 0) };
         Ok(Arc::new(SatinModel { weight_bytes, inner: Arc::new(Mutex::new(inner)), ctx }))
     }
 }
@@ -589,6 +653,9 @@ impl<P: Platform> GpuBackend for SatinModel<P> {
     }
     fn weight_bytes(&self) -> usize {
         self.weight_bytes
+    }
+    fn max_ctx(&self) -> usize {
+        self.ctx
     }
     fn seq(&self, ctx: usize) -> Result<Box<dyn Accel>, String> {
         if ctx > self.ctx {
@@ -613,6 +680,7 @@ pub struct SatinSeq<P: Platform> {
 impl<P: Platform> Drop for SatinSeq<P> {
     fn drop(&mut self) {
         if let Ok(mut g) = self.inner.lock() {
+            g.flush_rate();
             g.busy = false;
         }
     }
@@ -626,6 +694,7 @@ fn fatal<P: Platform>(g: &Inner<P>, what: &str, why: String) -> ! {
 impl<P: Platform> Accel for SatinSeq<P> {
     fn run(&mut self, pos: usize, x: &[f32], mut all: Option<&mut [f32]>, mut last: Option<&mut [f32]>) {
         let mut g = self.inner.lock().unwrap();
+        let began = g.dev.queue.now_ms();
         let (dim, vocab) = (g.st.shape.dim, g.st.shape.vocab);
         let n = x.len() / dim;
         for i in 0..n {
@@ -654,6 +723,8 @@ impl<P: Platform> Accel for SatinSeq<P> {
         if let (Some(a), Some(l)) = (all, last) {
             l.copy_from_slice(&a[(n - 1) * vocab..n * vocab]);
         }
+        let ms = g.dev.queue.now_ms().saturating_sub(began);
+        g.count(n, ms);
     }
 
     fn batch(&self) -> usize {

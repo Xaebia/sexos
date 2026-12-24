@@ -138,6 +138,7 @@ const MAX_RECTS: usize = 8;
 /// while active. Content belongs to that PD. The immutable catalog coordinator
 /// may manage geometry and hide its associated app/frame surfaces.
 mod surface_lifecycle;
+mod organza_out;
 /// The BOOT incarnation catalog, at crate root for display modules.
 use sex_pdx::app_catalog;
 mod text_transaction;
@@ -732,6 +733,8 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
 /// The ink and selection of `surface_text_fg_at` for one row run.
 fn text_run(row:*mut u32,x0:usize,x1:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_style::chrome::Metrics){
     if let Some((src,from,to))=program_pixel_row_for(y,x0,x1,surf,metrics){
+        // With Organza the GPU copies it after the body pass.
+        if organza_out::record_program_row(row,y,from,to,src,surf.owner_pd){return;}
         // Straight from the program's own region: one span copy per row.
         let out=unsafe{core::slice::from_raw_parts_mut(row.add(from),to-from)};
         for(i,o)in out.iter_mut().enumerate(){*o=unsafe{core::ptr::read_volatile(src.add(i))}&0x00FF_FFFF;}
@@ -3056,10 +3059,14 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     if !plan.is_full(){restore_cursor_under(fb,w,h,total,scene.metrics);}
     let fullscreen = paint_fullscreen(fb,w,total,scene,plan.cursor_only());
     if !fullscreen {
+        organza_out::begin(fb,w,h);
         let body=match plan.content{
             Content::Full=>raster_full(target,scene),Content::Area=>raster_area(target,scene),
             Content::Damage(rect)=>raster_damage(target,rect,scene),Content::None|Content::Settle|Content::Cursor=>true};
+        // A refused body is never published: the next begin drops what it deferred.
         if !body||plan.strip&&!raster_strip(target,scene){return false;}
+        // Deferred window content lands before glass and overlays read or cover it.
+        organza_out::finish(target.span());
         if !plan.cursor_only(){
             glass_body(fb,w,h,scene,plan);
             if plan.is_full()||matches!(plan.content,Content::Area)||plan.strip{
@@ -4877,6 +4884,8 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                 }
                 BITMAP_STORES.retire(info.target_pd,info.task_id);
                 (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
+                // The GPU gives back the window's pages before the exit is acked.
+                organza_out::forget(info.target_pd);
                 for (index,stage) in TEXT_STAGES.iter_mut().enumerate() {
                     stage.retire(info.target_pd,info.task_id);
                     if !SURFACES[index].active { stage.reset(); }
@@ -5518,7 +5527,8 @@ pub extern "C" fn _start() -> ! {
         let mut full_cause: (u64, u32) = (0, 0);
         let mut prev_msg: (u64, u32) = (0, 0);
         for _drain_i in 0..DRAIN_MAX {
-            let Some(msg) = sex_pdx::pdx_try_listen_raw(0) else {
+            // Messages set aside while a frame waited for the GPU come first.
+            let Some(msg) = organza_out::stashed().or_else(|| sex_pdx::pdx_try_listen_raw(0)) else {
                 break;
             };
             drained += 1;
@@ -5681,7 +5691,7 @@ pub extern "C" fn _start() -> ! {
                     if msg.caller_pd == 3 && look::set_look(msg.arg0, msg.arg1, theme) {
                         settings_current |= theme != 0 && msg.arg2 & look::SETTINGS_CURRENT != 0;
                         needs_full_redraw = true;
-                        sex_pdx::serial_record!("[display.look] wallpaper={} night={}", msg.arg0, msg.arg1);
+                        sex_pdx::serial_record!("[display.look] wallpaper={} night={} scheduled={} now={}", msg.arg0, msg.arg1 & !look::NIGHT_SCHEDULED, (msg.arg1 & look::NIGHT_SCHEDULED != 0) as u8, look::night_level());
                         // A new theme: bar, chrome, menus and cards all repaint in it.
                         if desk_theme::refresh() { apply_desk_theme(); desktop_widgets::restyle(); }
                     }
@@ -5973,6 +5983,16 @@ pub extern "C" fn _start() -> ! {
                         match handle_civil_clock_update(&mut bar,msg.caller_pd,msg.caller_task,[msg.arg0,msg.arg1,msg.arg2],raw_ticks){
                             Ok((silkbar_model::civil_clock::Applied::New,changed))=>{
                                 needs_top_strip_redraw|=changed;
+                                // Night light on the evening schedule follows the bar clock's local time.
+                                if bar.civil_clock.state()==silkbar_model::civil_clock::State::Snapshot{
+                                    let seconds=bar.civil_clock.seconds() as i64;
+                                    let (offset,_)=sex_time::zone::zone(sex_pdx::clock_zone::zone()).offset_at(seconds);
+                                    let minute=((seconds+offset as i64).rem_euclid(86_400)/60) as u16;
+                                    if sex_pdx::desktop_look::at_local_minute(minute){
+                                        needs_full_redraw=true;
+                                        sex_pdx::serial_record!("[display.night.schedule] minute={} level={}",minute,sex_pdx::desktop_look::night_level());
+                                    }
+                                }
                                 let source_known=matches!(bar.civil_clock.state(),silkbar_model::civil_clock::State::Snapshot|silkbar_model::civil_clock::State::Unavailable|silkbar_model::civil_clock::State::Rollback);
                                 sex_pdx::serial_record!("[sexdisplay.clock.civil.applied] pd={} task={} sequence={} state={:?} seconds={} high_water={} stale=0 source_known={} source={} precision={} snapshot_only=1 pixels=unconfirmed repaint={}",msg.caller_pd,msg.caller_task,bar.civil_clock.sequence(),bar.civil_clock.state(),bar.civil_clock.seconds(),bar.civil_clock.high_water(),source_known as u8,if source_known{"q35_cmos_utc"}else{"unknown"},source_known as u8,changed as u8);
                             },

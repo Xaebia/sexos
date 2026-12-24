@@ -1020,15 +1020,21 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
     }
     let bytes = sm86::assemble(&code);
     Kernel {
+        stage: Default::default(),
+        io: Default::default(),
+        header: Default::default(),
         code,
         bytes,
         regs: 24,
         local_size: [plan.threads_per_cta, 1, 1],
         bindings: vec![0, 1, 2],
+        images: Vec::new(),
+        pairs: Vec::new(),
         push_bytes: 0,
         shared_bytes: plan.smem_bytes,
         barriers: 1,
         local_bytes: 0,
+        sets: vec![(0, 0, 0), (0, 1, 1), (0, 2, 2)],
     }
 }
 
