@@ -2,8 +2,9 @@
 //! Pure PCIe Access Control Services (ACS, Extended Capability `0x000D`) P2P probe.
 //!
 //! Walks a 4 KiB PCIe configuration space snapshot (`0x100..=0xFFC`) with zero `unsafe`
-//! and strict loop/bounds guards to classify whether direct BAR1 peer-to-peer DMA
-//! between two root ports is safe or must fall back to a dual-domain `PinPair` slab.
+//! and strict fail-closed loop/bounds/version guards to classify whether direct BAR1
+//! peer-to-peer DMA between two root ports is safe or must fall back to a dual-domain
+//! `PinPair` slab.
 
 /// Start offset of PCIe extended capability space.
 pub const PCIE_EXT_CAP_START: usize = 0x100;
@@ -11,6 +12,8 @@ pub const PCIE_EXT_CAP_START: usize = 0x100;
 pub const PCIE_CFG_SPACE_LEN: usize = 4096;
 /// PCIe Extended Capability ID for Access Control Services (ACS).
 pub const PCIE_EXT_CAP_ID_ACS: u16 = 0x000D;
+/// PCIe Base Spec §7.7.8.1 ACS Extended Capability Version.
+pub const PCIE_ACS_VERSION: u8 = 1;
 /// Maximum extended capability dwords in `0x100..0x1000`.
 const MAX_EXT_CAPS: usize = (PCIE_CFG_SPACE_LEN - PCIE_EXT_CAP_START) / 4;
 
@@ -69,7 +72,7 @@ impl AcsBits {
 pub struct AcsCap {
     /// Byte offset in extended config space (`0x100..=0xFF8`).
     pub offset: u16,
-    /// Capability version (bits 19:16 of the extended capability header).
+    /// Capability version (bits 19:16 of the extended capability header; always `1`).
     pub version: u8,
     /// ACS Capability Register (offset + 4, low 7 bits).
     pub cap: AcsBits,
@@ -79,13 +82,17 @@ pub struct AcsCap {
     pub ctl: AcsBits,
 }
 
-/// Failure while walking a PCIe extended capability list.
+/// Failure while walking a PCIe extended capability list (always fails closed to dual-pin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcsError {
-    /// Config snapshot is too short to hold the extended cap header or ACS registers.
+    /// Config snapshot is too short to hold the extended cap header or ACS registers within 4 KiB.
     TruncatedConfig,
-    /// Extended capability chain contains a cycle, unaligned pointer, or out-of-range offset.
+    /// Extended capability chain contains a cycle, unaligned pointer, dangling zero, or out-of-range offset.
     MalformedCapList,
+    /// Config read returned all-ones (`0xFFFF_FFFF` / cap ID `0xFFFF`): Master Abort or surprise-removed function.
+    DeviceUnresponsive,
+    /// ACS Extended Capability header reported an unsupported version (spec §7.7.8.1 requires version 1).
+    UnsupportedVersion(u8),
 }
 
 /// Why a root-port pair cannot use direct BAR1 P2P and must use `PinPair` dual-domain staging.
@@ -122,17 +129,21 @@ fn read_u32_le(cfg: &[u8], off: usize) -> Result<u32, AcsError> {
 
 /// Walks PCIe extended config space (`0x100..=0xFFC`) to locate ACS (`0x000D`).
 ///
-/// Guarantees termination via a 1024-bit visited dword bitmap and hard step bound.
+/// Enforces the 4 KiB PCIe config space ceiling up front, fails closed on Master Abort
+/// (`0xFFFF_FFFF` / cap ID `0xFFFF`), dangling `header == 0` past `0x100`, non-v1 ACS
+/// headers, cycles, and unaligned/out-of-range next pointers.
 pub fn find_acs_cap(cfg: &[u8]) -> Result<Option<AcsCap>, AcsError> {
     if cfg.len() < PCIE_EXT_CAP_START + 4 {
         return Err(AcsError::TruncatedConfig);
     }
-    let limit = cfg.len().min(PCIE_CFG_SPACE_LEN);
+    // Clamp to the 4 KiB PCIe extended configuration space boundary so register reads
+    // at `off + 4..off + 8` can never spill past 0x1000 even if given an oversized buffer.
+    let cfg = &cfg[..cfg.len().min(PCIE_CFG_SPACE_LEN)];
     let mut visited = [0u64; 16];
     let mut off = PCIE_EXT_CAP_START;
 
     for _ in 0..MAX_EXT_CAPS {
-        if off < PCIE_EXT_CAP_START || off % 4 != 0 || off + 4 > limit {
+        if off < PCIE_EXT_CAP_START || off % 4 != 0 || off + 4 > cfg.len() {
             return Err(AcsError::MalformedCapList);
         }
         let dword_idx = off / 4;
@@ -144,16 +155,31 @@ pub fn find_acs_cap(cfg: &[u8]) -> Result<Option<AcsCap>, AcsError> {
         visited[word] |= bit;
 
         let header = read_u32_le(cfg, off)?;
-        // 0x0000_0000 = no extended capabilities; 0xFFFF_FFFF = master-abort / absent function.
-        if header == 0 || header == u32::MAX {
-            return Ok(None);
+        let cap_id = (header & 0xFFFF) as u16;
+        // All-ones indicates Master Abort / surprise-removed function: fail closed!
+        if header == u32::MAX || cap_id == 0xFFFF {
+            return Err(AcsError::DeviceUnresponsive);
+        }
+        // Per PCIe Base Spec §7.9.3, header == 0 at 0x100 means "no extended capabilities".
+        // Landing on a zero header via a non-zero next pointer (> 0x100) is a dangling chain.
+        if header == 0 {
+            return if off == PCIE_EXT_CAP_START {
+                Ok(None)
+            } else {
+                Err(AcsError::MalformedCapList)
+            };
         }
 
-        let cap_id = (header & 0xFFFF) as u16;
         let version = ((header >> 16) & 0xF) as u8;
+        // PCIe Base Spec §7.9.3: bits 31:20 hold the 12-bit Next Capability Offset;
+        // bits 21:20 (bottom 2 bits of the offset) are reserved and must be 00b (dword-aligned).
+        // We fail closed if the reserved low bits are set instead of silently masking them.
         let next = ((header >> 20) & 0xFFF) as usize;
 
         if cap_id == PCIE_EXT_CAP_ID_ACS {
+            if version != PCIE_ACS_VERSION {
+                return Err(AcsError::UnsupportedVersion(version));
+            }
             let cap_raw = read_u16_le(cfg, off + 4)?;
             let ctl_raw = read_u16_le(cfg, off + 6)?;
             return Ok(Some(AcsCap {
@@ -168,7 +194,7 @@ pub fn find_acs_cap(cfg: &[u8]) -> Result<Option<AcsCap>, AcsError> {
         if next == 0 {
             return Ok(None);
         }
-        if next < PCIE_EXT_CAP_START || next % 4 != 0 || next + 4 > limit {
+        if next < PCIE_EXT_CAP_START || (next & 3) != 0 || next + 4 > cfg.len() {
             return Err(AcsError::MalformedCapList);
         }
         off = next;
@@ -237,7 +263,7 @@ mod tests {
         if off > PCIE_EXT_CAP_START {
             write_ext_cap(&mut cfg, PCIE_EXT_CAP_START, 0x0001, 1, off);
         }
-        write_ext_cap(&mut cfg, off, PCIE_EXT_CAP_ID_ACS, 1, 0);
+        write_ext_cap(&mut cfg, off, PCIE_EXT_CAP_ID_ACS, PCIE_ACS_VERSION, 0);
         let cap_word = (cap_bits & 0x7F) | ((egress_size as u16) << 8);
         cfg[off + 4..off + 6].copy_from_slice(&cap_word.to_le_bytes());
         cfg[off + 6..off + 8].copy_from_slice(&(ctl_bits & 0x7F).to_le_bytes());
@@ -287,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_cap_cycles_and_bad_pointers_are_rejected() {
+    fn malformed_cap_cycles_dangling_zeros_and_bad_pointers_fail_closed() {
         // Self-loop at 0x100.
         let mut self_loop = vec![0u8; PCIE_CFG_SPACE_LEN];
         write_ext_cap(&mut self_loop, 0x100, 0x0001, 1, 0x100);
@@ -303,7 +329,7 @@ mod tests {
             P2pVerdict::FallbackToDualPin(FallbackReason::AcsProbeError(AcsError::MalformedCapList))
         );
 
-        // Unaligned next pointer (0x142).
+        // Unaligned next pointer (reserved low bits set: 0x142).
         let mut unaligned = vec![0u8; PCIE_CFG_SPACE_LEN];
         write_ext_cap(&mut unaligned, 0x100, 0x0001, 1, 0x142);
         assert_eq!(find_acs_cap(&unaligned), Err(AcsError::MalformedCapList));
@@ -312,27 +338,58 @@ mod tests {
         let mut below = vec![0u8; PCIE_CFG_SPACE_LEN];
         write_ext_cap(&mut below, 0x100, 0x0001, 1, 0x080);
         assert_eq!(find_acs_cap(&below), Err(AcsError::MalformedCapList));
+
+        // Dangling header == 0 at off > 0x100 MUST fail closed.
+        let mut dangling = vec![0u8; PCIE_CFG_SPACE_LEN];
+        write_ext_cap(&mut dangling, 0x100, 0x0001, 1, 0x180);
+        assert_eq!(find_acs_cap(&dangling), Err(AcsError::MalformedCapList));
+        assert_eq!(
+            classify_root_port_pair(&dangling, &dangling, true),
+            P2pVerdict::FallbackToDualPin(FallbackReason::AcsProbeError(AcsError::MalformedCapList))
+        );
     }
 
     #[test]
-    fn truncated_config_space_is_rejected() {
+    fn master_abort_bad_version_and_oversized_4k_boundary_fail_closed() {
+        // Master Abort / surprise-removed all-ones MUST fail closed (never DirectBar1Safe!).
+        let master_abort = vec![0xFFu8; PCIE_CFG_SPACE_LEN];
+        assert_eq!(find_acs_cap(&master_abort), Err(AcsError::DeviceUnresponsive));
+        assert_eq!(
+            classify_root_port_pair(&master_abort, &master_abort, true),
+            P2pVerdict::FallbackToDualPin(FallbackReason::AcsProbeError(AcsError::DeviceUnresponsive))
+        );
+
+        // Cap ID 0xFFFF in middle of chain also fails closed.
+        let mut bad_id = vec![0u8; PCIE_CFG_SPACE_LEN];
+        write_ext_cap(&mut bad_id, 0x100, 0x0001, 1, 0x140);
+        write_ext_cap(&mut bad_id, 0x140, 0xFFFF, 1, 0);
+        assert_eq!(find_acs_cap(&bad_id), Err(AcsError::DeviceUnresponsive));
+
+        // ACS version != 1 (0 or 2) fails closed.
+        for bad_ver in [0u8, 2, 15] {
+            let mut cfg = vec![0u8; PCIE_CFG_SPACE_LEN];
+            write_ext_cap(&mut cfg, 0x100, PCIE_EXT_CAP_ID_ACS, bad_ver, 0);
+            assert_eq!(find_acs_cap(&cfg), Err(AcsError::UnsupportedVersion(bad_ver)));
+            assert_eq!(
+                classify_root_port_pair(&cfg, &cfg, true),
+                P2pVerdict::FallbackToDualPin(FallbackReason::AcsProbeError(AcsError::UnsupportedVersion(bad_ver)))
+            );
+        }
+
+        // Truncated config space (< 0x104) and ACS at 0xFFC even inside >4 KiB buffer!
         let short = vec![0u8; 0x100];
         assert_eq!(find_acs_cap(&short), Err(AcsError::TruncatedConfig));
 
-        // ACS header at 0xFFC leaves no room for cap/ctl registers at 0x1000..0x1004.
-        let mut tail = vec![0u8; PCIE_CFG_SPACE_LEN];
-        write_ext_cap(&mut tail, 0x100, 0x0001, 1, 0xFFC);
-        write_ext_cap(&mut tail, 0xFFC, PCIE_EXT_CAP_ID_ACS, 1, 0);
-        assert_eq!(find_acs_cap(&tail), Err(AcsError::TruncatedConfig));
+        let mut oversized = vec![0u8; PCIE_CFG_SPACE_LEN + 64];
+        write_ext_cap(&mut oversized, 0x100, 0x0001, 1, 0xFFC);
+        write_ext_cap(&mut oversized, 0xFFC, PCIE_EXT_CAP_ID_ACS, PCIE_ACS_VERSION, 0);
+        assert_eq!(find_acs_cap(&oversized), Err(AcsError::TruncatedConfig));
     }
 
     #[test]
-    fn missing_acs_cap_returns_none() {
+    fn missing_acs_cap_returns_none_only_when_chain_is_valid() {
         let zeroed = vec![0u8; PCIE_CFG_SPACE_LEN];
         assert_eq!(find_acs_cap(&zeroed), Ok(None));
-
-        let master_abort = vec![0xFFu8; PCIE_CFG_SPACE_LEN];
-        assert_eq!(find_acs_cap(&master_abort), Ok(None));
 
         let mut no_acs = vec![0u8; PCIE_CFG_SPACE_LEN];
         write_ext_cap(&mut no_acs, 0x100, 0x0001, 2, 0x160);

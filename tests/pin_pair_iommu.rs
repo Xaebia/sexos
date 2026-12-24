@@ -1,20 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Standalone host falsification test & micro-bench for persistent dual-domain
-//! IOMMU `PinPair` slabs, DMA-after-exit `sink` redirection, 2 MiB superpage
-//! eligibility, and PCIe ACS (`0x000D`) BAR1 P2P probing.
+//! IOMMU `PinPair` slabs, DMA-after-exit `sink` redirection, `revoke` cross-domain
+//! safety, 2 MiB superpage eligibility, and PCIe ACS (`0x000D`) BAR1 P2P probing.
 //!
 //! Run:
 //!   rustc --edition=2021 --test tests/pin_pair_iommu.rs -o /tmp/mw8-b/pin_pair_iommu && /tmp/mw8-b/pin_pair_iommu
 //! Release micro-bench:
-//!   rustc -O --edition=2021 --test tests/pin_pair_iommu.rs -o /tmp/mw8-b/pin_pair_iommu && /tmp/mw8-b/pin_pair_iommu -- --nocapture
+//!   rustc -O --edition=2021 --test tests/pin_pair_iommu.rs -o /tmp/mw8-b/pin_pair_iommu && /tmp/mw8-b/pin_pair_iommu --nocapture
 
 #![allow(dead_code)]
 
 extern crate alloc;
+extern crate self as sex_satin;
+
+pub mod device {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Buffer {
+        pub va: u64,
+        pub bytes: u64,
+    }
+}
 
 pub const PAGE: u64 = 4096;
-const SUPERPAGE_BYTES: u64 = 2 * 1024 * 1024;
-const SUPERPAGE_PAGES: usize = (SUPERPAGE_BYTES / PAGE) as usize;
+pub const BLOCK: u64 = 4096;
+pub const SLOT_MAX: u64 = 32 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Layout,
+}
+
 const CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 const CHUNK_PAGES: usize = (CHUNK_BYTES / PAGE) as usize; // 8,192 pages per 32 MiB chunk
 const STREAM_CHUNKS: usize = 16; // 16 * 32 MiB = 512 MiB
@@ -37,6 +52,8 @@ mod window;
 mod offer;
 #[path = "../crates/sex-elope/src/acs.rs"]
 mod acs;
+#[path = "../crates/sex-elope/src/pin_pair.rs"]
+mod pin_pair;
 
 use std::time::Instant;
 use table::{Format, Frames, Table, READ, WRITE};
@@ -94,9 +111,11 @@ impl Domain {
         self.loans.len() >= MAX_LOANS
     }
 
+    /// Overflow-checked BEFORE touching any window bitmap bit (mirrors `kernel/src/iommu.rs`).
     fn take(&mut self, pages: u64) -> Option<u64> {
-        let bytes = pages.checked_mul(PAGE)?;
-        self.window.take(pages).filter(|a| a.checked_add(bytes).is_some())
+        pages.checked_mul(PAGE)?;
+        self.window.base.checked_add(self.window.bytes())?;
+        self.window.take(pages)
     }
 
     fn give(&mut self, address: u64, pages: u64) {
@@ -128,7 +147,7 @@ struct Metrics {
 }
 
 /// Host model mirroring `kernel/src/iommu.rs` (`State`, `offer`, `lend_client`,
-/// `end_loan`, `pin_pair`, `unpin_pair`, `end_client`, `client_lent`, `sink`).
+/// `end_loan`, `sink_loan`, `pin_pair`, `unpin_pair`, `end_client`, `revoke`, `client_lent`).
 struct IommuHarness {
     frames: CountingFrames,
     domains: Vec<Domain>,
@@ -138,6 +157,7 @@ struct IommuHarness {
     sink: u64,
     flush_after_map: bool,
     fail_next_flush: bool,
+    fail_map_domain: Option<u32>,
     state_locks: u64,
     iotlb_flushes: u64,
     frame_clone_bytes: u64,
@@ -162,7 +182,6 @@ impl IommuHarness {
                 stuck: 0,
             });
         }
-        // Reset setup PTE writes so metrics measure runtime operations only.
         frames.pte_writes = 0;
         Self {
             frames,
@@ -173,6 +192,7 @@ impl IommuHarness {
             sink,
             flush_after_map,
             fail_next_flush: false,
+            fail_map_domain: None,
             state_locks: 0,
             iotlb_flushes: 0,
             frame_clone_bytes: 0,
@@ -222,6 +242,11 @@ impl IommuHarness {
         kept: Vec<u64>,
     ) -> bool {
         let pages = frames.len() as u64;
+        if self.fail_map_domain == Some(self.domains[i].pd) {
+            self.fail_map_domain = None;
+            self.domains[i].give(address, pages);
+            return false;
+        }
         for (n, &frame) in frames.iter().enumerate() {
             if self.domains[i]
                 .table
@@ -256,17 +281,29 @@ impl IommuHarness {
         Some(Ok(loan.pages))
     }
 
+    fn sink_loan(&mut self, i: usize, n: usize, flush: bool) {
+        let (addr, pages, sink) = (self.domains[i].loans[n].address, self.domains[i].loans[n].pages, self.sink);
+        for k in 0..pages {
+            self.domains[i].table.unmap(&mut self.frames, addr + k * PAGE);
+            let _ = self.domains[i].table.map(&mut self.frames, addr + k * PAGE, sink, WRITE, false);
+        }
+        self.domains[i].loans[n].client = 0;
+        self.domains[i].loans[n].frames.clear();
+        let did = self.domains[i].did;
+        if flush {
+            self.flush_domain(did, false);
+        }
+    }
+
     /// Baseline per-chunk path: OP_OFFER -> OP_LEND_CLIENT -> OP_RETURN_CLIENT (3 locks/chunk).
     fn baseline_chunk(&mut self, lender: u32, client: u32, driver_pd: u32, va: u64, frames: &[u64]) {
         let bytes = frames.len() as u64 * PAGE;
-        // Lock 1: OP_OFFER
         self.state_locks += 1;
         assert!(self.offers.put(
             offer::Offer { client, va, bytes, lender: 0, access: DEVICE_WRITE },
             WINDOW_BYTES,
             DEVICE_READ | DEVICE_WRITE,
         ));
-        // Lock 2: OP_LEND_CLIENT (maps all 8,192 PTEs + clones 64 KiB Vec<u64>)
         self.state_locks += 1;
         let i = self.domains.iter().position(|d| d.pd == driver_pd && d.active).unwrap();
         let off = self.offers.find(client, 0, va, bytes, DEVICE_WRITE).unwrap();
@@ -274,7 +311,6 @@ impl IommuHarness {
         self.frame_clone_bytes += (frames.len() * std::mem::size_of::<u64>()) as u64;
         assert!(self.map_loan(i, address, frames, WRITE, lender, client, frames.to_vec()));
         self.offers.take(off, bytes);
-        // Lock 3: OP_RETURN_CLIENT (unmaps all 8,192 PTEs + 1 IOTLB flush)
         self.state_locks += 1;
         assert_eq!(self.end_loan(i, address), Some(Ok(frames.len() as u64)));
     }
@@ -293,7 +329,7 @@ impl IommuHarness {
         if owner == 0
             || ends[0].0 == ends[1].0
             || pages.checked_mul(PAGE).is_none_or(|b| b == 0 || b > WINDOW_BYTES)
-            || frames.iter().any(|&f| f % PAGE != 0 || f & !0x000f_ffff_ffff_f000 != 0)
+            || frames.iter().any(|&f| f == 0 || f % PAGE != 0 || f & !0x000f_ffff_ffff_f000 != 0)
         {
             return Err(DENIED);
         }
@@ -303,7 +339,6 @@ impl IommuHarness {
             tracked.extend_from_slice(frames);
             self.frame_clone_bytes += (frames.len() * std::mem::size_of::<u64>()) as u64;
         }
-        // Single STATE.lock() for the entire dual-domain pin!
         self.state_locks += 1;
         let ia = self.domains.iter().position(|d| d.pd == ends[0].0 && d.active).ok_or(NO_IOMMU)?;
         let ib = self.domains.iter().position(|d| d.pd == ends[1].0 && d.active).ok_or(NO_IOMMU)?;
@@ -322,8 +357,10 @@ impl IommuHarness {
             return Err(DENIED);
         }
         if !self.map_loan(ib, iova_b, frames, rb, 0, client, Vec::new()) {
-            let _ = self.end_loan(ia, iova_a);
-            return Err(DENIED);
+            return Err(match self.end_loan(ia, iova_a) {
+                Some(Err(_)) => UNCERTAIN,
+                _ => DENIED,
+            });
         }
         self.pin_pairs.push(PinPair { id, owner, pages, ends: [(ends[0].0, iova_a), (ends[1].0, iova_b)] });
         self.next_pair_id = next;
@@ -350,12 +387,18 @@ impl IommuHarness {
         let at = self
             .pin_pairs
             .iter()
-            .position(|p| handle_id != 0 && p.id == handle_id && p.owner == caller_pd)
+            .position(|p| {
+                caller_pd != 0
+                    && handle_id != 0
+                    && p.id == handle_id
+                    && (p.owner == caller_pd
+                        || (p.ends.iter().any(|e| e.0 == 0) && p.ends.iter().any(|e| e.0 == caller_pd)))
+            })
             .ok_or(DENIED)?;
         let p = self.pin_pairs.swap_remove(at);
         let mut uncertain = false;
         for (pd, addr) in p.ends {
-            if let Some(i) = self.domains.iter().position(|d| d.pd == pd) {
+            if let Some(i) = self.domains.iter().position(|d| pd != 0 && d.pd == pd) {
                 uncertain |= matches!(self.end_loan(i, addr), Some(Err(_)));
             }
         }
@@ -369,32 +412,34 @@ impl IommuHarness {
             .any(|d| d.loans.iter().any(|l| l.client == pd && l.frames.contains(&frame)))
     }
 
-    /// Mirrors `kernel/src/iommu.rs::end_client`: redirects live client PTEs in
-    /// BOTH domains of a `PinPair` to `self.sink` before frames are freed.
+    /// Mirrors `kernel/src/iommu.rs::end_client`.
     fn end_client(&mut self, pd: u32) {
         self.state_locks += 1;
         self.offers.end(pd);
         if pd == 0 {
             return;
         }
-        let sink = self.sink;
+        while let Some(at) = self.pin_pairs.iter().position(|p| p.owner == pd) {
+            for (ep, addr) in self.pin_pairs.swap_remove(at).ends {
+                let Some(i) = self.domains.iter().position(|d| ep != 0 && d.pd == ep) else {
+                    continue;
+                };
+                if let Some(n) = self.domains[i].loans.iter().position(|l| l.address == addr) {
+                    self.sink_loan(i, n, true);
+                }
+                let _ = self.end_loan(i, addr);
+            }
+        }
         for i in 0..self.domains.len() {
             while let Some(a) = self.domains[i].loans.iter().find(|l| l.lender == pd).map(|l| l.address) {
                 let _ = self.end_loan(i, a);
             }
             let mut moved = false;
             for n in 0..self.domains[i].loans.len() {
-                if self.domains[i].loans[n].client != pd {
-                    continue;
+                if self.domains[i].loans[n].client == pd {
+                    self.sink_loan(i, n, false);
+                    moved = true;
                 }
-                let (addr, pages) = (self.domains[i].loans[n].address, self.domains[i].loans[n].pages);
-                for k in 0..pages {
-                    self.domains[i].table.unmap(&mut self.frames, addr + k * PAGE);
-                    let _ = self.domains[i].table.map(&mut self.frames, addr + k * PAGE, sink, WRITE, false);
-                }
-                self.domains[i].loans[n].client = 0;
-                self.domains[i].loans[n].frames.clear();
-                moved = true;
             }
             let did = self.domains[i].did;
             if moved {
@@ -403,34 +448,54 @@ impl IommuHarness {
         }
     }
 
+    /// Mirrors `kernel/src/iommu.rs::revoke`: unmaps ONLY the quiesced `pd_id` end,
+    /// redirects the surviving peer end to `sink` without freeing its IOVA, and returns pages ended.
+    fn revoke(&mut self, pd_id: u32) -> u64 {
+        self.end_client(pd_id);
+        self.state_locks += 1;
+        let Some(i) = self.domains.iter().position(|d| d.pd == pd_id) else {
+            return 0;
+        };
+        let (mut ended, mut idx) = (0u64, 0usize);
+        while idx < self.pin_pairs.len() {
+            let Some(k) = self.pin_pairs[idx].ends.iter().position(|e| e.0 == pd_id) else {
+                idx += 1;
+                continue;
+            };
+            let (_, addr) = core::mem::replace(&mut self.pin_pairs[idx].ends[k], (0, 0));
+            let (peer, peer_addr) = self.pin_pairs[idx].ends[1 - k];
+            ended = ended
+                .checked_add(match self.end_loan(i, addr) {
+                    Some(Ok(p)) | Some(Err(p)) => p,
+                    None => 0,
+                })
+                .expect("revoke page accounting must never overflow");
+            if let Some(pi) = self.domains.iter().position(|d| peer != 0 && d.pd == peer) {
+                if let Some(n) = self.domains[pi].loans.iter().position(|l| l.address == peer_addr) {
+                    self.sink_loan(pi, n, true);
+                }
+            }
+            if peer == 0 {
+                self.pin_pairs.swap_remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        while let Some(address) = self.domains[i].loans.first().map(|l| l.address) {
+            ended = ended
+                .checked_add(match self.end_loan(i, address) {
+                    Some(Ok(p)) | Some(Err(p)) => p,
+                    None => 0,
+                })
+                .expect("revoke page accounting must never overflow");
+        }
+        ended
+    }
+
     fn translate(&mut self, pd: u32, iova: u64) -> Option<(u64, u8)> {
         let i = self.domains.iter().position(|d| d.pd == pd)?;
         self.domains[i].table.translate(&mut self.frames, iova)
     }
-}
-
-/// Pure 2 MiB superpage planner matching `crates/sex-elope/src/pin_pair.rs`.
-fn count_2m_superpage_ptes(iova: u64, frames: &[u64]) -> (usize, usize) {
-    let (mut sp, mut p4k, mut idx) = (0usize, 0usize, 0usize);
-    while idx < frames.len() {
-        let cur_iova = iova + idx as u64 * PAGE;
-        let base = frames[idx];
-        let eligible = cur_iova % SUPERPAGE_BYTES == 0
-            && base % SUPERPAGE_BYTES == 0
-            && frames.len() - idx >= SUPERPAGE_PAGES
-            && frames[idx..idx + SUPERPAGE_PAGES]
-                .iter()
-                .enumerate()
-                .all(|(k, &f)| base.checked_add(k as u64 * PAGE) == Some(f));
-        if eligible {
-            sp += 1;
-            idx += SUPERPAGE_PAGES;
-        } else {
-            p4k += 1;
-            idx += 1;
-        }
-    }
-    (sp, p4k)
 }
 
 fn contiguous_slab(base_pa: u64, pages: usize) -> Vec<u64> {
@@ -451,7 +516,6 @@ fn bench_512_mib_baseline_vs_pin_pair() {
     let bm = base.metrics();
 
     assert_eq!(bm.state_locks, (STREAM_CHUNKS as u64) * 3, "baseline: 3 STATE.lock() per chunk = 48");
-    // 8,192 map PTE writes + 8,192 unmap PTE clears per chunk = 16,384 leaf writes/chunk.
     assert_eq!(bm.pte_writes, (STREAM_CHUNKS as u64) * (CHUNK_PAGES as u64) * 2);
     assert_eq!(bm.iotlb_flushes, STREAM_CHUNKS as u64, "baseline: 1 IOTLB flush per chunk = 16");
     assert_eq!(bm.frame_clone_bytes, (STREAM_CHUNKS as u64) * (CHUNK_PAGES as u64) * 8);
@@ -474,7 +538,6 @@ fn bench_512_mib_baseline_vs_pin_pair() {
     for chunk in 0..STREAM_CHUNKS {
         let drive_iova = handle.iova_a;
         let gpu_iova = handle.iova_b;
-        // Spot-check first & last page translations remain live across every chunk.
         let last_off = (CHUNK_PAGES as u64 - 1) * PAGE;
         assert_eq!(pair.translate(3, drive_iova), Some((frames[0], WRITE)));
         assert_eq!(pair.translate(9, gpu_iova + last_off), Some((frames[CHUNK_PAGES - 1], READ)));
@@ -490,13 +553,13 @@ fn bench_512_mib_baseline_vs_pin_pair() {
     assert_eq!(sm.iotlb_flushes, 0, "ZERO IOTLB flushes per steady-state chunk");
     assert_eq!(sm.frame_clone_bytes, 0, "ZERO Vec clones per steady-state chunk");
 
-    // Teardown cleanly unmaps both domains and frees both windows.
     assert_eq!(pair.unpin_pair(5, handle.id), Ok(CHUNK_PAGES as u64));
     assert_eq!(pair.domains[0].window.pages_used(), 0);
     assert_eq!(pair.domains[1].window.pages_used(), 0);
 
-    let (sp_2m, p_4k) = count_2m_superpage_ptes(handle.iova_a, &frames);
-    assert_eq!((sp_2m, p_4k), (16, 0), "32 MiB aligned contiguous slab = 16x 2 MiB superpages");
+    let sp_plan = pin_pair::plan_superpages(handle.iova_a, &frames).expect("real pin_pair::plan_superpages");
+    assert_eq!((sp_plan.superpages_2m, sp_plan.pages_4k), (16, 0));
+    assert!(pin_pair::is_2m_superpage_eligible(handle.iova_a, &frames));
 
     eprintln!(
         "[bench.pin_pair 512 MiB] baseline: locks={} pte_writes={} flushes={} clone_kib={} time_us={:.1} | \
@@ -512,7 +575,7 @@ fn bench_512_mib_baseline_vs_pin_pair() {
         sm.pte_writes,
         sm.iotlb_flushes,
         steady_ns as f64 / 1_000.0,
-        sp_2m,
+        sp_plan.superpages_2m,
         CHUNK_PAGES,
     );
 }
@@ -526,23 +589,20 @@ fn exit_mid_stream_redirects_both_domains_to_sink_and_prevents_uaf() {
             .pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames)
             .expect("pin_pair");
 
-        // While live, client frames are pinned and both domains translate to real frames.
         for &f in &frames {
             assert!(h.client_lent(42, f));
         }
         assert_eq!(h.translate(3, handle.iova_a), Some((frames[0], WRITE)));
         assert_eq!(h.translate(9, handle.iova_b), Some((frames[0], READ)));
 
-        // Client 42 exits mid-stream while drive & GPU may still have DMA in flight!
+        // Client 42 (not owner) exits mid-stream: both domains redirect to sink & flush!
         h.reset_metrics();
         h.end_client(42);
-
-        // Both domains' IOTLBs were flushed and ALL pages now point at `h.sink` (WRITE-only).
         assert_eq!(h.iotlb_flushes, 2, "both domains must flush IOTLB after sink redirect");
         for k in 0..frames.len() as u64 {
             assert_eq!(h.translate(3, handle.iova_a + k * PAGE), Some((h.sink, WRITE)));
             assert_eq!(h.translate(9, handle.iova_b + k * PAGE), Some((h.sink, WRITE)));
-            assert!(!h.client_lent(42, frames[k as usize]), "client frames safely released after sink redirect");
+            assert!(!h.client_lent(42, frames[k as usize]));
         }
 
         // Surviving owner later calls unpin_pair: cleanly unmaps sink PTEs & frees both windows.
@@ -555,29 +615,104 @@ fn exit_mid_stream_redirects_both_domains_to_sink_and_prevents_uaf() {
 }
 
 #[test]
+fn end_client_owner_exits_cleans_up_without_leaking_windows() {
+    // Subcase 1: owner == client (42 owns its own PinPair) exits -> sink-redirect + flush + detach + free both windows.
+    let mut h1 = IommuHarness::new(Format::Vtd, false);
+    let frames = contiguous_slab(0x2_4000_0000, CHUNK_PAGES); // Full 32 MiB slab!
+    let p1 = h1.pin_pair(42, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
+    assert_eq!(h1.domains[0].window.pages_used(), CHUNK_PAGES as u64);
+    assert_eq!(h1.domains[1].window.pages_used(), CHUNK_PAGES as u64);
+
+    h1.reset_metrics();
+    h1.end_client(42);
+    assert!(h1.iotlb_flushes >= 4, "sink flush + unmap flush on both domains");
+    assert!(h1.pin_pairs.is_empty(), "dead PinPair must be removed, never orphaned");
+    assert_eq!(h1.domains[0].window.pages_used(), 0, "domain A 32 MiB window freed");
+    assert_eq!(h1.domains[1].window.pages_used(), 0, "domain B 32 MiB window freed");
+    assert!(!h1.client_lent(42, frames[0]));
+    assert_eq!(h1.translate(3, p1.iova_a), None);
+    assert_eq!(h1.translate(9, p1.iova_b), None);
+
+    // Subcase 2: owner != client (lender 5 owns PinPair for client 42) exits -> client 42's frames safe + windows freed!
+    let mut h2 = IommuHarness::new(Format::AmdVi, false);
+    let p2 = h2.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
+    h2.end_client(5);
+    assert!(h2.pin_pairs.is_empty(), "dead owner PinPair must be removed");
+    assert_eq!(h2.domains[0].window.pages_used(), 0);
+    assert_eq!(h2.domains[1].window.pages_used(), 0);
+    assert!(!h2.client_lent(42, frames[0]), "client frames detached when owner exits");
+    assert_eq!(h2.unpin_pair(5, p2.id), Err(DENIED));
+}
+
+#[test]
+fn revoke_quiesced_peer_keeps_surviving_peer_on_sink_without_overflow_or_uaf() {
+    // Part A: revoke(pd_a) with IOTLB flush timeout does NOT overflow page count,
+    // keeps surviving pd_b mapped to sink (no premature IOVA reuse), then surviving owner unpins cleanly.
+    let mut h = IommuHarness::new(Format::Vtd, false);
+    let frames = contiguous_slab(0x3_0000_0000, 16);
+    let p = h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
+
+    h.fail_next_flush = true; // Simulate IOTLB flush timeout on revoked pd_a (3)!
+    let ended = h.revoke(3);
+    assert_eq!(ended, 16, "revoke must report exact pages even on IOTLB timeout (no u64 overflow!)");
+    assert_eq!(h.domains[0].stuck, 16, "timed-out pd_a pages stay stuck");
+    assert_eq!(h.translate(3, p.iova_a), None, "quiesced pd_a unmapped");
+
+    // Surviving pd_b (9) MUST still hold iova_b pointing at sink (never prematurely freed/reused!).
+    assert_eq!(h.domains[1].window.pages_used(), 16, "surviving pd_b IOVA must NOT be freed prematurely");
+    for k in 0..16u64 {
+        assert_eq!(h.translate(9, p.iova_b + k * PAGE), Some((h.sink, WRITE)));
+        assert!(!h.client_lent(42, frames[k as usize]), "client frames safe to free after pd_b sink redirect");
+    }
+    // Unrelated domain, revoked pd_a (3), and caller 0 MUST still be rejected on degraded pair!
+    for bad in [0u32, 3, 42, 99] {
+        assert_eq!(h.unpin_pair(bad, p.id), Err(DENIED), "caller {bad} must be denied on degraded pair");
+    }
+    // Surviving owner (5) cleans up surviving pd_b cleanly with zero double-unmap!
+    assert_eq!(h.unpin_pair(5, p.id), Ok(16));
+    assert_eq!(h.domains[1].window.pages_used(), 0);
+    assert_eq!(h.translate(9, p.iova_b), None);
+
+    // Part B: revoke(pd_a), then surviving pd_b itself calls unpin_pair(9, id) cleanly!
+    let mut h2 = IommuHarness::new(Format::Vtd, false);
+    let p2 = h2.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
+    assert_eq!(h2.revoke(3), 16);
+    assert_eq!(h2.domains[0].window.pages_used(), 0);
+    assert_eq!(h2.domains[1].window.pages_used(), 16);
+    assert_eq!(h2.unpin_pair(9, p2.id), Ok(16));
+    assert_eq!(h2.domains[1].window.pages_used(), 0);
+    assert!(h2.pin_pairs.is_empty());
+
+    // Part C: revoke(pd_a), then revoke(pd_b) cleans up the pair with zero double-unmap/double-free!
+    let mut h3 = IommuHarness::new(Format::AmdVi, false);
+    let _p3 = h3.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
+    assert_eq!(h3.revoke(3), 16);
+    assert_eq!(h3.pin_pairs.len(), 1);
+    assert_eq!(h3.revoke(9), 16);
+    assert!(h3.pin_pairs.is_empty());
+    assert_eq!(h3.domains[0].window.pages_used(), 0);
+    assert_eq!(h3.domains[1].window.pages_used(), 0);
+}
+
+#[test]
 fn double_unpin_and_cross_domain_unauthorized_unpin_rejected() {
     let mut h = IommuHarness::new(Format::Vtd, false);
-    let frames = contiguous_slab(0x3_0000_0000, 8);
+    let frames = contiguous_slab(0x3_4000_0000, 8);
     let h1 = h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
     assert_eq!(h1.id, 1);
 
-    // Cross-domain unauthorized callers (unrelated domain 99, peer A = 3, peer B = 9, pd 0) MUST fail.
     for bad_caller in [0u32, 3, 9, 42, 99] {
         assert_eq!(h.unpin_pair(bad_caller, h1.id), Err(DENIED), "caller {bad_caller} must be denied");
     }
-    // Single-domain OP_RETURN must NOT half-unmap a live PinPair.
     assert_eq!(h.op_return(3, h1.iova_a), Err(DENIED));
     assert_eq!(h.op_return(9, h1.iova_b), Err(DENIED));
-    // Both domains remain mapped and intact after rejected unpins.
     assert_eq!(h.translate(3, h1.iova_a), Some((frames[0], WRITE)));
     assert_eq!(h.translate(9, h1.iova_b), Some((frames[0], READ)));
 
-    // Authorized owner unpins cleanly once; second unpin is rejected!
     assert_eq!(h.unpin_pair(5, h1.id), Ok(8));
     assert_eq!(h.unpin_pair(5, h1.id), Err(DENIED), "double-unpin must be rejected");
     assert_eq!(h.unpin_pair(5, 0), Err(DENIED), "handle 0 must be rejected");
 
-    // Monotonic generation handle never recycles old IDs.
     let h2 = h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
     assert_eq!(h2.id, 2);
     assert_eq!(h.unpin_pair(5, h1.id), Err(DENIED), "stale generation handle must stay rejected");
@@ -585,69 +720,143 @@ fn double_unpin_and_cross_domain_unauthorized_unpin_rejected() {
 }
 
 #[test]
-fn bounds_alignment_overflow_and_flush_timeout_safety() {
+fn bounds_frame_zero_overflow_and_rollback_uncertain_safety() {
     let mut h = IommuHarness::new(Format::Vtd, false);
     let good = contiguous_slab(0x4_0000_0000, 4);
 
-    // Same domain A == B rejected.
     assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (3, DEVICE_READ)], &good), Err(DENIED));
-    // Owner 0 or empty frames rejected.
     assert_eq!(h.pin_pair(0, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &good), Err(DENIED));
     assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &[]), Err(DENIED));
-    // Bad access flags rejected.
     assert_eq!(h.pin_pair(5, 42, [(3, 0), (9, DEVICE_READ)], &good), Err(DENIED));
     assert_eq!(h.pin_pair(5, 42, [(3, 4), (9, DEVICE_READ)], &good), Err(DENIED));
-    // Unaligned physical frame and >52-bit physical frame rejected.
+    // Physical frame 0, unaligned frame, and >52-bit frame rejected.
+    assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &[0]), Err(DENIED));
     assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &[0x1001]), Err(DENIED));
     assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &[1u64 << 52]), Err(DENIED));
-    // Inactive / unknown domain rejected with NO_IOMMU.
     assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (77, DEVICE_READ)], &good), Err(NO_IOMMU));
-    // Generation counter overflow rejected cleanly.
     h.next_pair_id = u64::MAX;
     assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &good), Err(EXHAUSTED));
     h.next_pair_id = 1;
 
-    // IOTLB flush timeout on domain A still unmaps & flushes domain B and returns UNCERTAIN.
+    // Rollback on domain B failure when domain A rollback IOTLB flush times out MUST return UNCERTAIN!
+    h.fail_map_domain = Some(9);
+    h.fail_next_flush = true;
+    assert_eq!(h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &good), Err(UNCERTAIN));
+    assert_eq!(h.domains[0].stuck, 4, "domain A timed-out rollback pages kept stuck");
+    assert_eq!(h.domains[1].window.pages_used(), 0, "domain B window cleanly returned");
+
+    // IOTLB flush timeout on domain A during unpin_pair still unmaps & flushes domain B and returns UNCERTAIN.
     let pair = h.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &good).unwrap();
     h.fail_next_flush = true;
     assert_eq!(h.unpin_pair(5, pair.id), Err(UNCERTAIN));
-    assert_eq!(h.domains[0].stuck, 4, "domain A timed-out pages kept stuck");
-    assert_eq!(h.domains[1].stuck, 0, "domain B still unmapped & flushed cleanly");
-    assert_eq!(h.domains[1].window.pages_used(), 0, "domain B window freed even when domain A timed out");
+    assert_eq!(h.domains[0].stuck, 8);
+    assert_eq!(h.domains[1].stuck, 0);
+    assert_eq!(h.domains[1].window.pages_used(), 0);
 }
 
 #[test]
-fn superpage_2m_eligibility_and_acs_probe_verified() {
-    // 2 MiB superpage eligibility on 32 MiB slab vs fragmented slab.
-    let aligned = contiguous_slab(0x1_0000_0000, CHUNK_PAGES);
-    assert_eq!(count_2m_superpage_ptes(0x4000_0000, &aligned), (16, 0));
+fn real_pin_pair_crate_superpage_and_descriptor_edge_cases() {
+    let base_pa = 0x1_0000_0000u64;
+    let base_iova = 0x4000_0000u64;
 
-    let mut fragmented = contiguous_slab(0x1_0000_0000, SUPERPAGE_PAGES * 2);
-    fragmented[3] += 0x20_0000;
-    assert_eq!(count_2m_superpage_ptes(0x4000_0000, &fragmented), (1, SUPERPAGE_PAGES));
+    // 32 MiB aligned contiguous slab -> 16 x 2 MiB superpages.
+    let aligned = contiguous_slab(base_pa, CHUNK_PAGES);
+    assert_eq!(
+        pin_pair::plan_superpages(base_iova, &aligned),
+        Some(pin_pair::SuperpagePlan { superpages_2m: 16, pages_4k: 0, total_ptes: 16 })
+    );
+    assert!(pin_pair::is_2m_superpage_eligible(base_iova, &aligned));
 
-    // Real PCIe ACS Extended Cap (0x000D) probe from crates/sex-elope/src/acs.rs.
+    // Phys-aligned, IOVA-misaligned -> 0 superpages.
+    let f512 = contiguous_slab(base_pa, 512);
+    assert_eq!(
+        pin_pair::plan_superpages(base_iova + PAGE, &f512),
+        Some(pin_pair::SuperpagePlan { superpages_2m: 0, pages_4k: 512, total_ptes: 512 })
+    );
+    assert!(!pin_pair::is_2m_superpage_eligible(base_iova + PAGE, &f512));
+
+    // IOVA-aligned, phys-misaligned -> 0 superpages.
+    let f_phys_bad = contiguous_slab(base_pa + PAGE, 512);
+    assert_eq!(
+        pin_pair::plan_superpages(base_iova, &f_phys_bad),
+        Some(pin_pair::SuperpagePlan { superpages_2m: 0, pages_4k: 512, total_ptes: 512 })
+    );
+
+    // 511 frames -> (0, 511); 513 frames -> (1, 1).
+    let f511 = contiguous_slab(base_pa, 511);
+    assert_eq!(
+        pin_pair::plan_superpages(base_iova, &f511),
+        Some(pin_pair::SuperpagePlan { superpages_2m: 0, pages_4k: 511, total_ptes: 511 })
+    );
+    let f513 = contiguous_slab(base_pa, 513);
+    assert_eq!(
+        pin_pair::plan_superpages(base_iova, &f513),
+        Some(pin_pair::SuperpagePlan { superpages_2m: 1, pages_4k: 1, total_ptes: 2 })
+    );
+
+    // Descriptor rejects domain_a_pd == 0 or domain_b_pd == 0.
+    let desc = pin_pair::PinPairDescriptor {
+        handle_id: 1,
+        owner_pd: 5,
+        client_pd: 42,
+        domain_a_pd: 3,
+        iova_a: base_iova,
+        domain_b_pd: 9,
+        iova_b: 0x8000_0000,
+        bytes: CHUNK_BYTES,
+    };
+    assert_eq!(desc.validate(), Ok(()));
+    assert_eq!(pin_pair::PinPairDescriptor { domain_a_pd: 0, ..desc }.validate(), Err(Error::Layout));
+    assert_eq!(pin_pair::PinPairDescriptor { domain_b_pd: 0, ..desc }.validate(), Err(Error::Layout));
+}
+
+#[test]
+fn real_acs_probe_fail_closed_security_cases() {
     let mut p2p_clean = vec![0u8; acs::PCIE_CFG_SPACE_LEN];
-    let hdr = (acs::PCIE_EXT_CAP_ID_ACS as u32) | (1u32 << 16);
+    let hdr = (acs::PCIE_EXT_CAP_ID_ACS as u32) | ((acs::PCIE_ACS_VERSION as u32) << 16);
     p2p_clean[0x100..0x104].copy_from_slice(&hdr.to_le_bytes());
     let cap = acs::AcsBits::SV | acs::AcsBits::RR | acs::AcsBits::CR | acs::AcsBits::UF | acs::AcsBits::DT;
     p2p_clean[0x104..0x106].copy_from_slice(&cap.to_le_bytes());
     p2p_clean[0x106..0x108].copy_from_slice(&(acs::AcsBits::SV | acs::AcsBits::DT).to_le_bytes());
 
-    assert_eq!(
-        acs::classify_root_port_pair(&p2p_clean, &p2p_clean, true),
-        acs::P2pVerdict::DirectBar1Safe
-    );
+    assert_eq!(acs::classify_root_port_pair(&p2p_clean, &p2p_clean, true), acs::P2pVerdict::DirectBar1Safe);
     assert_eq!(
         acs::classify_root_port_pair(&p2p_clean, &p2p_clean, false),
         acs::P2pVerdict::FallbackToDualPin(acs::FallbackReason::UnverifiedHostBridge)
     );
 
-    // Enable RR bit -> must fall back to dual-pin.
-    let mut p2p_redir = p2p_clean.clone();
-    p2p_redir[0x106..0x108].copy_from_slice(&(acs::AcsBits::SV | acs::AcsBits::RR).to_le_bytes());
+    // Master Abort (0xFFFF_FFFF) MUST fail closed!
+    let master_abort = vec![0xFFu8; acs::PCIE_CFG_SPACE_LEN];
     assert_eq!(
-        acs::classify_root_port_pair(&p2p_clean, &p2p_redir, true),
-        acs::P2pVerdict::FallbackToDualPin(acs::FallbackReason::AcsRequestRedirect)
+        acs::classify_root_port_pair(&p2p_clean, &master_abort, true),
+        acs::P2pVerdict::FallbackToDualPin(acs::FallbackReason::AcsProbeError(acs::AcsError::DeviceUnresponsive))
+    );
+
+    // ACS version != 1 MUST fail closed!
+    let mut bad_ver = p2p_clean.clone();
+    let hdr_v2 = (acs::PCIE_EXT_CAP_ID_ACS as u32) | (2u32 << 16);
+    bad_ver[0x100..0x104].copy_from_slice(&hdr_v2.to_le_bytes());
+    assert_eq!(
+        acs::classify_root_port_pair(&p2p_clean, &bad_ver, true),
+        acs::P2pVerdict::FallbackToDualPin(acs::FallbackReason::AcsProbeError(acs::AcsError::UnsupportedVersion(2)))
+    );
+
+    // Dangling header == 0 at off > 0x100 MUST fail closed!
+    let mut dangling = vec![0u8; acs::PCIE_CFG_SPACE_LEN];
+    let aer_next = 0x0001u32 | (1u32 << 16) | (0x140u32 << 20);
+    dangling[0x100..0x104].copy_from_slice(&aer_next.to_le_bytes());
+    assert_eq!(
+        acs::classify_root_port_pair(&p2p_clean, &dangling, true),
+        acs::P2pVerdict::FallbackToDualPin(acs::FallbackReason::AcsProbeError(acs::AcsError::MalformedCapList))
+    );
+
+    // Oversized buffer (> 4 KiB) with ACS cap at 0xFFC MUST still fail closed at 4 KiB boundary!
+    let mut oversized = vec![0u8; acs::PCIE_CFG_SPACE_LEN + 128];
+    let chain_to_ffc = 0x0001u32 | (1u32 << 16) | (0xFFCu32 << 20);
+    oversized[0x100..0x104].copy_from_slice(&chain_to_ffc.to_le_bytes());
+    oversized[0xFFC..0x1000].copy_from_slice(&hdr.to_le_bytes());
+    assert_eq!(
+        acs::classify_root_port_pair(&p2p_clean, &oversized, true),
+        acs::P2pVerdict::FallbackToDualPin(acs::FallbackReason::AcsProbeError(acs::AcsError::TruncatedConfig))
     );
 }

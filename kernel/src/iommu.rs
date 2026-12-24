@@ -63,9 +63,8 @@ enum Hw {
     /// completion-wait semaphore page.
     Amd { features: u64, devices: u64, blocked: u64, commands: u64, tail: u64, events: u64 },
 }
-/// `client` != 0: a program's heap pages, lent by `lender`: Files for one read, or a
-/// large-window service to its own devices (OP_LEND_SELF).
-struct Loan { address: u64, pages: u64, lender: u32, client: u32, frames: Vec<u64> }
+/// `(address, pages, lender, client, frames)`; `client != 0`: a program's heap pages.
+struct Loan(u64, u64, u32, u32, Vec<u64>);
 
 /// Handle returned by [`pin_pair`]: one buffer persistently mapped in two IOMMU domains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,13 +93,10 @@ struct Domain {
 impl Domain {
     fn full(&self) -> bool { self.loans.len() >= if self.large.is_some() { abi::LARGE_LOANS } else { abi::MAX_LOANS } }
     fn take(&mut self, large: Option<bool>, pages: u64) -> Option<u64> {
-        let bytes = pages.checked_mul(PAGE)?;
-        let a = match large {
-            Some(true) => self.large.as_mut()?.take(pages),
-            Some(false) => self.window.take(pages),
-            None => self.large.as_mut().and_then(|w| w.take(pages)).or_else(|| self.window.take(pages)),
-        }?;
-        a.checked_add(bytes).map(|_| a)
+        pages.checked_mul(PAGE)?;
+        let big = self.large.as_mut().filter(|_| large != Some(false))
+            .and_then(|w| w.base.checked_add(w.bytes()).and_then(|_| w.take(pages)));
+        big.or_else(|| (large != Some(true)).then(|| self.window.base.checked_add(self.window.bytes()).and_then(|_| self.window.take(pages)))?)
     }
     fn give(&mut self, address: u64, pages: u64) {
         match &mut self.large { Some(w) if w.contains(address) => w.give(address, pages), _ => self.window.give(address, pages) };
@@ -259,10 +255,7 @@ impl Unit {
                 let words = amdvi::dte(Some(table), levels, did);
                 let dte = (self.hhdm + *devices + bdf.sid() as u64 * 32) as *mut u64;
                 // The valid word last, so the IOMMU never sees half an entry.
-                unsafe {
-                    for w in (1..4).rev() { core::ptr::write_volatile(dte.add(w), words[w]); }
-                    core::ptr::write_volatile(dte, words[0]);
-                }
+                unsafe { for w in (0..4).rev() { core::ptr::write_volatile(dte.add(w), words[w]); } }
                 core::sync::atomic::fence(Ordering::SeqCst);
                 !self.enabled || (self.submit(amdvi::invalidate_device(bdf.sid())) && self.submit(amdvi::invalidate_domain(did)) && self.sync())
             }
@@ -792,7 +785,7 @@ pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c
         abi::OP_RETURN_CLIENT if b != 0 && c | d == 0 => {
             let (Some(s), Some(driver)) = (state, driver_of(pd, a)) else { return deny };
             let Some(i) = s.domains.iter().position(|x| x.pd == driver) else { return deny };
-            if !s.domains[i].loans.iter().any(|l| l.address == b && l.lender == pd.id) { return deny; }
+            if !s.domains[i].loans.iter().any(|l| l.0 == b && l.2 == pd.id) { return deny; }
             ret(end_loan(s, i, b))
         }
         abi::OP_RETURN if b | c | d == 0 => {
@@ -821,7 +814,7 @@ fn map_loan(s: &mut State, i: usize, address: u64, frames: &[u64], r: u8, who: (
             return false;
         }
     }
-    dom.loans.push(Loan { address, pages, lender: who.0, client: who.1, frames: kept });
+    dom.loans.push(Loan(address, pages, who.0, who.1, kept));
     let did = dom.did;
     flush_did(&mut s.units, did, true);
     true
@@ -857,28 +850,37 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
 /// its device addresses are never reused and the caller must not trust the memory.
 fn end_loan(s: &mut State, i: usize, address: u64) -> Option<Result<u64, u64>> {
     let dom = &mut s.domains[i];
-    let at = dom.loans.iter().position(|l| l.address == address)?;
-    let loan = dom.loans.swap_remove(at);
-    for n in 0..loan.pages { dom.table.unmap(&mut s.frames, loan.address + n * PAGE); }
+    let at = dom.loans.iter().position(|l| l.0 == address)?;
+    let Loan(addr, pages, ..) = dom.loans.swap_remove(at);
+    for n in 0..pages { dom.table.unmap(&mut s.frames, addr + n * PAGE); }
     let did = dom.did;
     if !flush_did(&mut s.units, did, false) {
-        s.domains[i].stuck += loan.pages;
-        serial_println!("[iommu.loan.uncertain] pd={} did={did} device_address={:#x} pages={} reason=iotlb_flush_timeout window_kept=1",
-            s.domains[i].pd, loan.address, loan.pages);
-        return Some(Err(loan.pages));
+        s.domains[i].stuck += pages;
+        serial_println!("[iommu.loan.uncertain] pd={} did={did} device_address={addr:#x} pages={pages} reason=iotlb_flush_timeout window_kept=1", s.domains[i].pd);
+        return Some(Err(pages));
     }
-    s.domains[i].give(loan.address, loan.pages);
-    Some(Ok(loan.pages))
+    s.domains[i].give(addr, pages);
+    Some(Ok(pages))
+}
+
+fn sink_loan(s: &mut State, i: usize, n: usize, flush: bool) {
+    let (addr, pages, sink) = (s.domains[i].loans[n].0, s.domains[i].loans[n].1, s.sink);
+    for k in 0..pages {
+        s.domains[i].table.unmap(&mut s.frames, addr + k * PAGE);
+        let _ = s.domains[i].table.map(&mut s.frames, addr + k * PAGE, sink, WRITE, false);
+    }
+    (s.domains[i].loans[n].3, s.domains[i].loans[n].4) = (0, Vec::new());
+    let did = s.domains[i].did;
+    if flush { flush_did(&mut s.units, did, false); }
 }
 
 /// Persistently maps one frame list into two active IOMMU domains (`ends`: `[(pd_a, access_a), (pd_b, access_b)]`)
 /// under a single `STATE.lock()` so streaming chunks incur zero locks, PTE rewrites, or flushes.
 pub fn pin_pair(owner: u32, client: u32, ends: [(u32, u64); 2], frames: &[u64]) -> Result<PinPairHandle, u64> {
-    let ra = access_rights(ends[0].1).ok_or(abi::DENIED)?;
-    let rb = access_rights(ends[1].1).ok_or(abi::DENIED)?;
+    let (ra, rb) = (access_rights(ends[0].1).ok_or(abi::DENIED)?, access_rights(ends[1].1).ok_or(abi::DENIED)?);
     let pages = frames.len() as u64;
     if owner == 0 || ends[0].0 == ends[1].0 || pages.checked_mul(PAGE).is_none_or(|b| b == 0 || b > abi::WINDOW_BYTES)
-        || frames.iter().any(|&f| f % PAGE != 0 || f & !0x000f_ffff_ffff_f000 != 0)
+        || frames.iter().any(|&f| f == 0 || f % PAGE != 0 || f & !0x000f_ffff_ffff_f000 != 0)
     {
         return Err(abi::DENIED);
     }
@@ -893,24 +895,22 @@ pub fn pin_pair(owner: u32, client: u32, ends: [(u32, u64); 2], frames: &[u64]) 
     let iova_a = s.domains[ia].take(None, pages).ok_or(abi::EXHAUSTED)?;
     let Some(iova_b) = s.domains[ib].take(None, pages) else { s.domains[ia].give(iova_a, pages); return Err(abi::EXHAUSTED); };
     if !map_loan(s, ia, iova_a, frames, ra, (0, client), tracked) { s.domains[ib].give(iova_b, pages); return Err(abi::DENIED); }
-    if !map_loan(s, ib, iova_b, frames, rb, (0, client), Vec::new()) { let _ = end_loan(s, ia, iova_a); return Err(abi::DENIED); }
+    if !map_loan(s, ib, iova_b, frames, rb, (0, client), Vec::new()) {
+        return Err(match end_loan(s, ia, iova_a) { Some(Err(_)) => abi::UNCERTAIN, _ => abi::DENIED });
+    }
     s.pin_pairs.push(PinPair(id, owner, pages, [(ends[0].0, iova_a), (ends[1].0, iova_b)]));
     s.next_pair_id = next;
     Ok(PinPairHandle { id, iova_a, iova_b, pages })
-}
-
-fn unpin_at(s: &mut State, at: usize) -> Result<u64, u64> {
-    let PinPair(_, _, pages, ends) = s.pin_pairs.swap_remove(at);
-    let bad = ends.into_iter().fold(false, |u, (pd, a)| u | s.domains.iter().position(|d| d.pd == pd).is_some_and(|i| matches!(end_loan(s, i, a), Some(Err(_)))));
-    if bad { Err(abi::UNCERTAIN) } else { Ok(pages) }
 }
 
 /// Unpins a persistent dual-domain slab; rejects double-unpin and unauthorized callers.
 pub fn unpin_pair(caller_pd: u32, handle_id: u64) -> Result<u64, u64> {
     let mut guard = STATE.lock();
     let s = guard.as_mut().ok_or(abi::NO_IOMMU)?;
-    let at = s.pin_pairs.iter().position(|p| handle_id != 0 && p.0 == handle_id && p.1 == caller_pd).ok_or(abi::DENIED)?;
-    unpin_at(s, at)
+    let at = s.pin_pairs.iter().position(|p| caller_pd != 0 && handle_id != 0 && p.0 == handle_id && (p.1 == caller_pd || (p.3.iter().any(|e| e.0 == 0) && p.3.iter().any(|e| e.0 == caller_pd)))).ok_or(abi::DENIED)?;
+    let PinPair(_, _, pages, ends) = s.pin_pairs.swap_remove(at);
+    let bad = ends.into_iter().fold(false, |u, (pd, a)| u | s.domains.iter().position(|d| pd != 0 && d.pd == pd).is_some_and(|i| matches!(end_loan(s, i, a), Some(Err(_)))));
+    if bad { Err(abi::UNCERTAIN) } else { Ok(pages) }
 }
 
 /// OP_OFFER: any program, for its own memory: `bytes` at `va` that `lender`'s devices
@@ -971,7 +971,7 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
         let dom = &mut s.domains[i];
         if dom.full() { return Err(abi::EXHAUSTED); }
         let address = if slot.is_some() { dom.window.take(pages) } else {
-            let held: u64 = dom.loans.iter().filter(|l| l.client == client).map(|l| l.pages).sum();
+            let held: u64 = dom.loans.iter().filter(|l| l.3 == client).map(|l| l.1).sum();
             if (held + pages) * PAGE > abi::CLIENT_BYTES { return Err(abi::EXHAUSTED); }
             dom.large.as_mut().ok_or(abi::DENIED)?.take(pages)
         }.ok_or(abi::EXHAUSTED)?;
@@ -990,7 +990,7 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
 /// A frame of `pd`'s is lent to a device for a read (its pages must stay where they are).
 pub fn client_lent(pd: u32, frame: u64) -> bool {
     let guard = STATE.lock();
-    guard.as_ref().is_some_and(|s| s.domains.iter().any(|d| d.loans.iter().any(|l| l.client == pd && l.frames.contains(&frame))))
+    guard.as_ref().is_some_and(|s| s.domains.iter().any(|d| d.loans.iter().any(|l| l.3 == pd && l.4.contains(&frame))))
 }
 
 /// `pd`'s run ended: a read into its memory may still be in flight, so the device
@@ -1001,18 +1001,19 @@ pub fn end_client(pd: u32) {
     let Some(s) = guard.as_mut() else { return };
     s.offers.end(pd);
     if pd == 0 { return; }
+    // Dead PinPair owner: redirect live PTEs to sink + flush, then detach & free windows.
+    while let Some(at) = s.pin_pairs.iter().position(|p| p.1 == pd) {
+        for (ep, addr) in s.pin_pairs.swap_remove(at).3 {
+            let Some(i) = s.domains.iter().position(|d| ep != 0 && d.pd == ep) else { continue };
+            if let Some(n) = s.domains[i].loans.iter().position(|l| l.0 == addr) { sink_loan(s, i, n, true); }
+            let _ = end_loan(s, i, addr);
+        }
+    }
     for i in 0..s.domains.len() {
-        while let Some(a) = s.domains[i].loans.iter().find(|l| l.lender == pd).map(|l| l.address) { let _ = end_loan(s, i, a); }
+        while let Some(a) = s.domains[i].loans.iter().find(|l| l.2 == pd).map(|l| l.0) { let _ = end_loan(s, i, a); }
         let mut moved = false;
-        let sink = s.sink;
         for n in 0..s.domains[i].loans.len() {
-            if s.domains[i].loans[n].client != pd { continue; }
-            let (addr, pages) = (s.domains[i].loans[n].address, s.domains[i].loans[n].pages);
-            for k in 0..pages {
-                s.domains[i].table.unmap(&mut s.frames, addr + k * PAGE);
-                let _ = s.domains[i].table.map(&mut s.frames, addr + k * PAGE, sink, WRITE, false);
-            }
-            (s.domains[i].loans[n].client, s.domains[i].loans[n].frames, moved) = (0, Vec::new(), true);
+            if s.domains[i].loans[n].3 == pd { sink_loan(s, i, n, false); moved = true; }
         }
         let did = s.domains[i].did;
         if moved { flush_did(&mut s.units, did, false); }
@@ -1034,50 +1035,53 @@ pub fn requester(pd: u32, at: (u8, u8, u8), attached: bool) -> bool {
 
 /// A restarted service's old loans end with its old run (after its devices are quiesced).
 pub fn revoke(pd_id: u32) {
-    // Loans it made for its clients (Files restarting) end too.
     end_client(pd_id);
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return };
-    let mut ended = 0;
-    while let Some(at) = s.pin_pairs.iter().position(|p| p.1 == pd_id || p.3.iter().any(|e| e.0 == pd_id)) {
-        ended += match unpin_at(s, at) { Ok(p) | Err(p) => p };
-    }
     let Some(i) = s.domains.iter().position(|d| d.pd == pd_id) else { return };
-    while let Some(address) = s.domains[i].loans.first().map(|l| l.address) {
+    let (mut ended, mut idx) = (0, 0);
+    while idx < s.pin_pairs.len() {
+        let Some(k) = s.pin_pairs[idx].3.iter().position(|e| e.0 == pd_id) else { idx += 1; continue };
+        let (_, addr) = core::mem::replace(&mut s.pin_pairs[idx].3[k], (0, 0));
+        let (peer, peer_addr) = s.pin_pairs[idx].3[1 - k];
+        ended += match end_loan(s, i, addr) { Some(Ok(p)) | Some(Err(p)) => p, None => 0 };
+        if let Some(pi) = s.domains.iter().position(|d| peer != 0 && d.pd == peer) {
+            if let Some(n) = s.domains[pi].loans.iter().position(|l| l.0 == peer_addr) { sink_loan(s, pi, n, true); }
+        }
+        if peer == 0 { s.pin_pairs.swap_remove(idx); } else { idx += 1; }
+    }
+    while let Some(address) = s.domains[i].loans.first().map(|l| l.0) {
         ended += match end_loan(s, i, address) { Some(Ok(p)) | Some(Err(p)) => p, None => 0 };
     }
-    serial_println!("[iommu.loans.revoked] pd={} pages={}", pd_id, ended);
+    serial_println!("[iommu.loans.revoked] pd={pd_id} pages={ended}");
 }
 
 /// For the self-test: run `f` with the unit translating `bdf`, its frames and a fresh domain id.
 pub(crate) fn with_unit<R>(bdf: Bdf, f: impl FnOnce(&mut TestAccess) -> R) -> Option<R> {
     let mut guard = STATE.lock();
     let s = guard.as_mut()?;
-    let firmware = Firmware::find().ok()?;
-    let unit = unit_index(&s.units, &firmware, bdf).filter(|&u| s.units[u].enabled)?;
+    let unit = unit_index(&s.units, &Firmware::find().ok()?, bdf).filter(|&u| s.units[u].enabled)?;
     let did = s.next_did;
-    let mut access = TestAccess { state: s, unit, did };
-    Some(f(&mut access))
+    Some(f(&mut TestAccess(s, unit, did)))
 }
 
-pub(crate) struct TestAccess<'a> { state: &'a mut State, unit: usize, did: u16 }
+pub(crate) struct TestAccess<'a>(&'a mut State, usize, u16);
 
 impl TestAccess<'_> {
-    pub fn table(&mut self) -> Option<Table> { Table::new(&mut self.state.frames, self.state.levels, self.state.vendor.format()) }
-    pub fn map(&mut self, t: &Table, iova: u64, frame: u64, rights: u8) -> bool { t.map(&mut self.state.frames, iova, frame, rights, true).is_ok() }
+    pub fn table(&mut self) -> Option<Table> { Table::new(&mut self.0.frames, self.0.levels, self.0.vendor.format()) }
+    pub fn map(&mut self, t: &Table, iova: u64, frame: u64, rights: u8) -> bool { t.map(&mut self.0.frames, iova, frame, rights, true).is_ok() }
     pub fn attach(&mut self, bdf: Bdf, t: Option<&Table>) -> bool {
-        let levels = self.state.levels;
-        let entry = t.map(|t| (t.root, self.did));
-        let u = &mut self.state.units[self.unit];
-        u.attach(&mut self.state.frames, bdf, entry, levels) && (entry.is_none() || u.invalidate_domain(self.did))
+        let (levels, entry) = (self.0.levels, t.map(|t| (t.root, self.2)));
+        let u = &mut self.0.units[self.1];
+        u.attach(&mut self.0.frames, bdf, entry, levels) && (entry.is_none() || u.invalidate_domain(self.2))
     }
     /// Does this unit log every blocked DMA? QEMU's AMD-Vi model blocks
     /// without logging (empty entries, read-only pages), so there only the
     /// data proves isolation; real AMD hardware logs IO_PAGE_FAULT events.
-    pub fn logs_every_fault(&self) -> bool { self.state.vendor == Vendor::Intel }
+    pub fn logs_every_fault(&self) -> bool { self.0.vendor == Vendor::Intel }
     pub fn faults_from(&mut self, bdf: Bdf) -> Vec<Fault> {
         let mut all = Vec::new();
-        self.state.units[self.unit].take_faults(&mut all);
+        self.0.units[self.1].take_faults(&mut all);
         for f in &all {
             let (b, d, fu) = fmt(f.source);
             serial_println!("[iommu.fault] device={b:02x}:{d:02x}.{fu} owner_pd=selftest address={:#x} access={} reason={:#x} {} blocked=1",

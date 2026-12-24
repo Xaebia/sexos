@@ -34,8 +34,8 @@ impl SuperpagePlan {
 
 /// Plans 2 MiB superpage vs 4 KiB leaf mapping for a slice of physical 4 KiB frames.
 ///
-/// Returns `None` if `frames` is empty, `iova` or any frame is not 4 KiB-aligned, or
-/// any address arithmetic overflows `u64`.
+/// Returns `None` if `frames` is empty, `iova` or any frame is not 4 KiB-aligned, any
+/// physical frame is 0, or any address arithmetic overflows `u64`.
 pub fn plan_superpages(iova: u64, frames: &[u64]) -> Option<SuperpagePlan> {
     if frames.is_empty() || iova % BLOCK != 0 {
         return None;
@@ -43,7 +43,7 @@ pub fn plan_superpages(iova: u64, frames: &[u64]) -> Option<SuperpagePlan> {
     let total_bytes = (frames.len() as u64).checked_mul(BLOCK)?;
     let _ = iova.checked_add(total_bytes)?;
     for &f in frames {
-        if f % BLOCK != 0 || f.checked_add(BLOCK).is_none() {
+        if f == 0 || f % BLOCK != 0 || f.checked_add(BLOCK).is_none() {
             return None;
         }
     }
@@ -92,11 +92,11 @@ pub struct PinPairDescriptor {
     pub owner_pd: u32,
     /// Client program whose pages back the slab (0 for service-owned memory).
     pub client_pd: u32,
-    /// Producer domain (e.g. `sexdrive`, device write).
+    /// Producer domain (e.g. `sexdrive`, device write; must be non-zero).
     pub domain_a_pd: u32,
     /// Persistent IOVA mapped in `domain_a_pd`.
     pub iova_a: u64,
-    /// Consumer domain (e.g. `sexgpu-nv`, device read).
+    /// Consumer domain (e.g. `sexgpu-nv`, device read; must be non-zero).
     pub domain_b_pd: u32,
     /// Persistent IOVA mapped in `domain_b_pd`.
     pub iova_b: u64,
@@ -105,10 +105,12 @@ pub struct PinPairDescriptor {
 }
 
 impl PinPairDescriptor {
-    /// Validates basic invariants (non-zero generation, distinct domains, aligned bounds).
+    /// Validates basic invariants (non-zero generation/owner/domains, distinct domains, aligned bounds).
     pub fn validate(&self) -> Result<(), Error> {
         if self.handle_id == 0
             || self.owner_pd == 0
+            || self.domain_a_pd == 0
+            || self.domain_b_pd == 0
             || self.domain_a_pd == self.domain_b_pd
             || self.bytes == 0
             || self.bytes > SLOT_MAX
@@ -141,14 +143,11 @@ impl PinPairDescriptor {
     }
 }
 
-/// Steady-state streaming accounting for a persistent `PinPair` slot across N chunks.
+/// Real streaming counters recorded by [`PinPairSlot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamAccounting {
     pub chunks_streamed: u64,
     pub bytes_streamed: u64,
-    pub steady_state_locks: u64,
-    pub steady_state_pte_writes: u64,
-    pub steady_state_iotlb_flushes: u64,
 }
 
 /// A validated `PinPair` slot ready for zero-repin Elope streaming.
@@ -169,7 +168,7 @@ impl PinPairSlot {
         self.desc
     }
 
-    /// Records one steady-state chunk transfer without touching the IOMMU.
+    /// Records one steady-state chunk transfer reusing the persistent IOVA pair.
     pub fn stream_chunk(&mut self, offset: u64, len: u64) -> Option<(u64, u64)> {
         let iovas = self.desc.chunk_iovas(offset, len)?;
         self.chunks_streamed = self.chunks_streamed.checked_add(1)?;
@@ -181,9 +180,6 @@ impl PinPairSlot {
         StreamAccounting {
             chunks_streamed: self.chunks_streamed,
             bytes_streamed: self.bytes_streamed,
-            steady_state_locks: 0,
-            steady_state_pte_writes: 0,
-            steady_state_iotlb_flushes: 0,
         }
     }
 }
@@ -209,24 +205,51 @@ mod tests {
     }
 
     #[test]
-    fn superpage_plan_falls_back_cleanly_on_discontiguous_frame() {
-        let pages = SUPERPAGE_PAGES * 2; // 4 MiB = 1024 pages
+    fn superpage_plan_handles_alignment_and_length_edge_cases() {
         let base_pa = 0x2000_0000u64;
         let base_iova = 0x4000_0000u64;
-        let mut frames: Vec<u64> = (0..pages).map(|i| base_pa + (i as u64) * BLOCK).collect();
-        // Break contiguity in the first 2 MiB block only; the second 2 MiB block stays eligible.
-        frames[10] += 0x10_0000;
 
-        let plan = plan_superpages(base_iova, &frames).expect("valid mixed slab");
+        // 511 frames (1 page shy of 2 MiB): 0 superpages.
+        let f511: Vec<u64> = (0..511).map(|i| base_pa + (i as u64) * BLOCK).collect();
+        assert_eq!(
+            plan_superpages(base_iova, &f511),
+            Some(SuperpagePlan { superpages_2m: 0, pages_4k: 511, total_ptes: 511 })
+        );
+
+        // 513 frames (2 MiB + 1 page): 1 superpage + 1 4K page.
+        let f513: Vec<u64> = (0..513).map(|i| base_pa + (i as u64) * BLOCK).collect();
+        assert_eq!(
+            plan_superpages(base_iova, &f513),
+            Some(SuperpagePlan { superpages_2m: 1, pages_4k: 1, total_ptes: 2 })
+        );
+
+        // Phys-aligned, IOVA-misaligned: 0 superpages.
+        let f512: Vec<u64> = (0..512).map(|i| base_pa + (i as u64) * BLOCK).collect();
+        assert_eq!(
+            plan_superpages(base_iova + BLOCK, &f512),
+            Some(SuperpagePlan { superpages_2m: 0, pages_4k: 512, total_ptes: 512 })
+        );
+
+        // IOVA-aligned, phys-misaligned: 0 superpages.
+        let f_phys_unaligned: Vec<u64> = (0..512).map(|i| base_pa + BLOCK + (i as u64) * BLOCK).collect();
+        assert_eq!(
+            plan_superpages(base_iova, &f_phys_unaligned),
+            Some(SuperpagePlan { superpages_2m: 0, pages_4k: 512, total_ptes: 512 })
+        );
+
+        // Break contiguity in first 2 MiB block only; second 2 MiB block stays eligible.
+        let mut mixed: Vec<u64> = (0..SUPERPAGE_PAGES * 2).map(|i| base_pa + (i as u64) * BLOCK).collect();
+        mixed[10] += 0x10_0000;
+        let plan = plan_superpages(base_iova, &mixed).expect("valid mixed slab");
         assert_eq!(plan.superpages_2m, 1);
         assert_eq!(plan.pages_4k, SUPERPAGE_PAGES);
-        assert_eq!(plan.total_ptes, 1 + SUPERPAGE_PAGES);
         assert!(!plan.fully_superpaged());
     }
 
     #[test]
-    fn superpage_plan_rejects_overflow_and_misalignment() {
+    fn superpage_plan_rejects_zero_frame_overflow_and_misalignment() {
         assert_eq!(plan_superpages(0x4000_0000, &[]), None);
+        assert_eq!(plan_superpages(0x4000_0000, &[0]), None);
         assert_eq!(plan_superpages(0x4000_0001, &[0x1000]), None);
         assert_eq!(plan_superpages(0x4000_0000, &[0x1001]), None);
         assert_eq!(plan_superpages(u64::MAX - 0xFFF, &[0x1000, 0x2000]), None);
@@ -234,8 +257,8 @@ mod tests {
     }
 
     #[test]
-    fn pin_pair_slot_streams_16_chunks_with_zero_steady_state_overhead() {
-        let desc = PinPairDescriptor {
+    fn pin_pair_descriptor_rejects_zero_domains_and_streams_16_chunks() {
+        let base = PinPairDescriptor {
             handle_id: 1,
             owner_pd: 7,
             client_pd: 42,
@@ -245,7 +268,13 @@ mod tests {
             iova_b: 0x1_0000_0000,
             bytes: SLOT_MAX,
         };
-        let mut slot = PinPairSlot::new(desc).expect("valid descriptor");
+        assert_eq!(PinPairDescriptor { domain_a_pd: 0, ..base }.validate(), Err(Error::Layout));
+        assert_eq!(PinPairDescriptor { domain_b_pd: 0, ..base }.validate(), Err(Error::Layout));
+        assert_eq!(PinPairDescriptor { domain_b_pd: 3, ..base }.validate(), Err(Error::Layout));
+        assert_eq!(PinPairDescriptor { owner_pd: 0, ..base }.validate(), Err(Error::Layout));
+        assert_eq!(PinPairDescriptor { handle_id: 0, ..base }.validate(), Err(Error::Layout));
+
+        let mut slot = PinPairSlot::new(base).expect("valid descriptor");
         for _ in 0..16 {
             let (ia, ib) = slot.stream_chunk(0, SLOT_MAX).expect("valid chunk");
             assert_eq!(ia, 0x4000_0000);
@@ -254,13 +283,9 @@ mod tests {
         let acc = slot.accounting();
         assert_eq!(acc.chunks_streamed, 16);
         assert_eq!(acc.bytes_streamed, 16 * SLOT_MAX);
-        assert_eq!(acc.steady_state_locks, 0);
-        assert_eq!(acc.steady_state_pte_writes, 0);
-        assert_eq!(acc.steady_state_iotlb_flushes, 0);
 
-        // Overflow / out-of-bounds checks.
-        assert_eq!(desc.chunk_iovas(SLOT_MAX, BLOCK), None);
-        assert_eq!(desc.chunk_iovas(u64::MAX - BLOCK + 1, BLOCK), None);
-        assert_eq!(desc.chunk_iovas(0, 0), None);
+        assert_eq!(base.chunk_iovas(SLOT_MAX, BLOCK), None);
+        assert_eq!(base.chunk_iovas(u64::MAX - BLOCK + 1, BLOCK), None);
+        assert_eq!(base.chunk_iovas(0, 0), None);
     }
 }
