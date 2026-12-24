@@ -24,10 +24,11 @@ void sexos_nvk_ctx_finish(struct sexos_nvk_ctx *ctx);
 enum sexos_nvk_status sexos_nvk_ctx_exec(struct sexos_nvk_ctx *ctx, uint64_t gpu_va,
                                          uint32_t bytes, bool no_prefetch);
 /* Maps `bytes` of `mem` from `mem_offset` at `gpu_va`; split into one record
- * per pinned chunk. All three are multiples of the page size. */
+ * per pinned chunk. `cached`: the GPU may keep it in its L2 cache
+ * (SEXOS_NVK3_BIND_CACHED), where the service can do that. All three are multiples of the page size. */
 enum sexos_nvk_status sexos_nvk_ctx_bind(struct sexos_nvk_ctx *ctx, uint64_t gpu_va,
                                          const struct sexos_nvk_mem *mem, uint64_t mem_offset,
-                                         uint64_t bytes, uint32_t pte_kind);
+                                         uint64_t bytes, uint32_t pte_kind, bool cached);
 enum sexos_nvk_status sexos_nvk_ctx_unbind(struct sexos_nvk_ctx *ctx, uint64_t gpu_va, uint64_t bytes);
 enum sexos_nvk_status sexos_nvk_ctx_sparse(struct sexos_nvk_ctx *ctx, uint64_t gpu_va,
                                            uint64_t bytes, bool on);

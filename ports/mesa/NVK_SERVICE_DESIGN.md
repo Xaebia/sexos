@@ -1,8 +1,8 @@
 # NVK on SexOS: what Mesa needs from the GPU service (proposal v3)
 
 Status: proposal by the Mesa port thread (lane L07) for the RTX driver thread, 2026-12-05.
-Nothing here is built. Source facts are from the pinned Mesa 25.0.3 release
-(sha256 5ff426ed…711b, reference tree: branch `vendor/mesa-25.0.3` of xirtus/sexos-surculus);
+Nothing here is built. Source facts are from the pinned Mesa 26.3.3 release
+(sha256 5ff426ed…711b, reference tree: branch `vendor/mesa-26.3.3` of xirtus/sexos-surculus);
 paths below are under `src/nouveau/`. Service facts are from `crates/sex-pdx/NVK_RESOURCE_V2.md`,
 `NVK_SUBMIT_V2.md` and `docs/handoff/NVK_V2_OWNER_EXIT_WATCH_CONTRACT_2026_12_04.md`.
 Split: the RTX thread owns PD 53 and its wire; this thread owns everything inside Mesa.
