@@ -67,6 +67,25 @@ impl FakeGuestMem {
     }
 }
 
+fn call_with_outcome(
+    cache: &mut BindCache,
+    mem: &FakeGuestMem,
+    name: &str,
+    slots_va: u64,
+    is_batched: bool,
+    vk_result: u64,
+    refused: bool,
+) -> (bool, u64) {
+    let mut reader = |va: u64, out: &mut [u8]| mem.read(va, out);
+    match cache.inspect_call(name, slots_va, is_batched, &mut reader) {
+        Decision::HitReturnZero => (true, 0),
+        Decision::Dispatch(pending) => {
+            cache.commit(pending, vk_result, refused);
+            (false, vk_result)
+        }
+    }
+}
+
 fn call_with_result(
     cache: &mut BindCache,
     mem: &FakeGuestMem,
@@ -75,14 +94,7 @@ fn call_with_result(
     is_batched: bool,
     vk_result: u64,
 ) -> (bool, u64) {
-    let mut reader = |va: u64, out: &mut [u8]| mem.read(va, out);
-    match cache.inspect_call(name, slots_va, is_batched, &mut reader) {
-        Decision::HitReturnZero => (true, 0),
-        Decision::Dispatch(pending) => {
-            cache.commit(pending, vk_result);
-            (false, vk_result)
-        }
-    }
+    call_with_outcome(cache, mem, name, slots_va, is_batched, vk_result, false)
 }
 
 #[test]
@@ -400,7 +412,7 @@ fn dirty_batch_coalescing_and_cancel_back_to_committed() {
     let mut flushed = Vec::new();
     let n = cache.flush_dirty_with(|op| {
         flushed.push(op.commit);
-        0
+        (0x7f00_1234_5678, false)
     });
     assert_eq!(n, 2);
     assert_eq!(
@@ -733,4 +745,218 @@ fn thread_table_bounds_and_teb_resolution() {
     let single = SmpScheduler::new(SmpConfig::single());
     single.provision_vcpus(|| Ok(0)).unwrap();
     assert_eq!(single.resolve_teb_vcpu(0x7FF6_1234_0000, 0x7FF7_FFFE_0000), 0);
+}
+
+#[test]
+fn void_cmd_bind_ignores_scratch_rax_but_rejects_refused_and_mem_error() {
+    const GARBAGE_RAX: u64 = 0x7f00_1234_5678;
+    let mut cache = BindCache::new(true);
+    let mut mem = FakeGuestMem::new(4096);
+
+    let s_pipe = mem.write_u64s(0, &[0xC1, 0, 0x101]);
+    let s_ib = mem.write_u64s(64, &[0xC1, 0xB1, 0, 0]);
+    let bva = mem.write_u64s(128, &[0xB2]);
+    let ova = mem.write_u64s(144, &[16]);
+    let s_vb = mem.write_u64s(160, &[0xC1, 0, 1, bva, ova]);
+    let sva = mem.write_u64s(224, &[0x5E70]);
+    let s_ds = mem.write_u64s(256, &[0xC1, 0, 0xAA01, 0, 1, sva, 0, 0]);
+    let s_mem = mem.write_u64s(320, &[0xD1, 0xB3, 0x5000, 0]);
+
+    // 1. Void vkCmdBind* with garbage scratch RAX and refused=false MUST cache & hit!
+    for (name, va) in [
+        ("vkCmdBindPipeline\0", s_pipe),
+        ("vkCmdBindIndexBuffer\0", s_ib),
+        ("vkCmdBindVertexBuffers\0", s_vb),
+        ("vkCmdBindDescriptorSets\0", s_ds),
+    ] {
+        assert!(!call_with_outcome(&mut cache, &mem, name, va, true, GARBAGE_RAX, false).0);
+        assert!(
+            call_with_outcome(&mut cache, &mem, name, va, true, GARBAGE_RAX, false).0,
+            "{name} must hit even after scratch garbage RAX"
+        );
+    }
+
+    // 2. Refused vkCmdBind* MUST NOT cache!
+    let s_pipe2 = mem.write_u64s(384, &[0xC2, 0, 0x202]);
+    assert!(!call_with_outcome(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe2, true, 0, true).0);
+    assert!(!call_with_outcome(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe2, true, GARBAGE_RAX, false).0);
+    assert!(call_with_outcome(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe2, true, GARBAGE_RAX, false).0);
+
+    // 3. Non-zero VkResult on vkBindBufferMemory MUST reject (never cache), refused MUST reject.
+    assert!(!call_with_outcome(&mut cache, &mem, "vkBindBufferMemory\0", s_mem, false, GARBAGE_RAX, false).0);
+    assert!(!call_with_outcome(&mut cache, &mem, "vkBindBufferMemory\0", s_mem, false, 0, true).0);
+    assert!(!call_with_outcome(&mut cache, &mem, "vkBindBufferMemory\0", s_mem, false, 0, false).0);
+    assert!(call_with_outcome(&mut cache, &mem, "vkBindBufferMemory\0", s_mem, false, 999, false).0);
+
+    // 4. Dirty flush with refused=true MUST NOT commit.
+    let s_pipe3 = mem.write_u64s(448, &[0xC3, 0, 0x303]);
+    let mut reader = |va: u64, out: &mut [u8]| mem.read(va, out);
+    let Decision::Dispatch(Some(c3)) = cache.inspect_call("vkCmdBindPipeline\0", s_pipe3, true, &mut reader) else {
+        panic!("expected dispatch");
+    };
+    assert!(cache.stage_dirty(DirtyBindOp {
+        key: BindCache::dirty_key_of(c3).unwrap(),
+        cmd_index: 1,
+        slots_va: s_pipe3,
+        commit: c3,
+    }));
+    assert_eq!(cache.flush_dirty_with(|_| (0, true)), 1);
+    assert!(!call_with_outcome(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe3, true, GARBAGE_RAX, false).0);
+}
+
+#[test]
+fn push_constants_same_layout_hits_different_layout_and_dgc_invalidates() {
+    let mut cache = BindCache::new(true);
+    let mut mem = FakeGuestMem::new(4096);
+
+    let sva = mem.write_u64s(0, &[0x5E70]);
+    let s_ds = mem.write_u64s(64, &[0xC1, 0, 0xAA01, 0, 1, sva, 0, 0]);
+    let s_pc_same = mem.write_u64s(128, &[0xC1, 0xAA01, 1, 0, 16, 0]);
+    let s_pc_diff = mem.write_u64s(192, &[0xC1, 0xBB02, 1, 0, 16, 0]);
+    let s_pipe = mem.write_u64s(256, &[0xC1, 0, 0x101]);
+    let s_cmd = mem.write_u64s(320, &[0xC1, 0]);
+
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindDescriptorSets\0", s_ds, true, 0).0);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe, true, 0).0);
+
+    // Same layout vkCmdPushConstants -> zero penalty, descriptors STILL HIT!
+    call_with_result(&mut cache, &mem, "vkCmdPushConstants\0", s_pc_same, true, 0);
+    assert!(call_with_result(&mut cache, &mem, "vkCmdBindDescriptorSets\0", s_ds, true, 0).0);
+
+    // Different layout vkCmdPushConstants -> descriptors MUST MISS (pipeline stays cached)!
+    call_with_result(&mut cache, &mem, "vkCmdPushConstants\0", s_pc_diff, true, 0);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindDescriptorSets\0", s_ds, true, 0).0);
+    assert!(call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe, true, 0).0);
+
+    // Extended push / embedded sampler / shader group / DGC commands invalidate cmd.
+    for cmd_name in [
+        "vkCmdPushConstants2KHR\0",
+        "vkCmdPushDescriptorSet2KHR\0",
+        "vkCmdPushDescriptorSetWithTemplate2KHR\0",
+        "vkCmdBindDescriptorBufferEmbeddedSamplersEXT\0",
+        "vkCmdBindPipelineShaderGroupNV\0",
+        "vkCmdExecuteGeneratedCommandsEXT\0",
+    ] {
+        call_with_result(&mut cache, &mem, cmd_name, s_cmd, true, 0);
+        assert!(
+            !call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe, true, 0).0,
+            "{cmd_name} must invalidate cmd"
+        );
+        assert!(call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe, true, 0).0);
+    }
+}
+
+#[test]
+fn null_handle_unbind_clears_committed_and_dirty_state() {
+    let mut cache = BindCache::new(true);
+    let mut mem = FakeGuestMem::new(4096);
+
+    let s_ib_a = mem.write_u64s(0, &[0xC1, 0xB1, 0, 0]);
+    let s_ib_null = mem.write_u64s(64, &[0xC1, 0, 0, 0]);
+    let s_pipe_a = mem.write_u64s(128, &[0xC1, 0, 0x101]);
+    let s_pipe_null = mem.write_u64s(192, &[0xC1, 0, 0]);
+
+    // Committed index buffer -> unbind (VK_NULL_HANDLE) -> re-bind bufA MUST dispatch!
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindIndexBuffer\0", s_ib_a, true, 0).0);
+    assert!(call_with_result(&mut cache, &mem, "vkCmdBindIndexBuffer\0", s_ib_a, true, 0).0);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindIndexBuffer\0", s_ib_null, true, 0).0);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindIndexBuffer\0", s_ib_a, true, 0).0);
+
+    // Dirty staged index buffer -> unbind (0) clears dirty entry -> re-bind MUST dispatch!
+    let s_ib_b = mem.write_u64s(256, &[0xC1, 0xB2, 0, 0]);
+    let mut reader = |va: u64, out: &mut [u8]| mem.read(va, out);
+    let Decision::Dispatch(Some(c_ib)) = cache.inspect_call("vkCmdBindIndexBuffer\0", s_ib_b, true, &mut reader) else {
+        panic!("expected dispatch");
+    };
+    assert!(cache.stage_dirty(DirtyBindOp {
+        key: BindCache::dirty_key_of(c_ib).unwrap(),
+        cmd_index: 2,
+        slots_va: s_ib_b,
+        commit: c_ib,
+    }));
+    assert_eq!(cache.pending_dirty_len(), 1);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindIndexBuffer\0", s_ib_null, true, 0).0);
+    assert_eq!(cache.pending_dirty_len(), 0);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindIndexBuffer\0", s_ib_b, true, 0).0);
+
+    // Same for vkCmdBindPipeline with VK_NULL_HANDLE.
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe_a, true, 0).0);
+    assert!(call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe_a, true, 0).0);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe_null, true, 0).0);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindPipeline\0", s_pipe_a, true, 0).0);
+}
+
+#[test]
+fn u32_count_masking_device_dirty_invalidation_and_swapchain_destroy() {
+    let mut cache = BindCache::new(true);
+    let mut mem = FakeGuestMem::new(4096);
+
+    // Upper 32 bits garbage on u32 counts (firstBinding, bindingCount) MUST mask cleanly!
+    let bva = mem.write_u64s(0, &[0xB1]);
+    let ova = mem.write_u64s(16, &[0]);
+    let s_vb_hi = mem.write_u64s(32, &[0xC1, 0xDEAD_BEEF_0000_0000, 0xCAFE_BABE_0000_0001, bva, ova]);
+    assert!(!call_with_result(&mut cache, &mem, "vkCmdBindVertexBuffers\0", s_vb_hi, true, 0).0);
+    assert!(call_with_result(&mut cache, &mem, "vkCmdBindVertexBuffers\0", s_vb_hi, true, 0).0);
+
+    // vkDestroyDevice removes pending dirty memory binds for that device only.
+    let s_m1 = mem.write_u64s(96, &[0xD1, 0xB1, 0x5000, 0]);
+    let s_m2 = mem.write_u64s(160, &[0xD2, 0xB2, 0x6000, 0]);
+    {
+        let mut reader = |va: u64, out: &mut [u8]| mem.read(va, out);
+        let Decision::Dispatch(Some(c1)) = cache.inspect_call("vkBindBufferMemory\0", s_m1, false, &mut reader) else {
+            panic!("expected dispatch");
+        };
+        let Decision::Dispatch(Some(c2)) = cache.inspect_call("vkBindBufferMemory\0", s_m2, false, &mut reader) else {
+            panic!("expected dispatch");
+        };
+        assert!(cache.stage_dirty(DirtyBindOp { key: BindCache::dirty_key_of(c1).unwrap(), cmd_index: 1, slots_va: s_m1, commit: c1 }));
+        assert!(cache.stage_dirty(DirtyBindOp { key: BindCache::dirty_key_of(c2).unwrap(), cmd_index: 1, slots_va: s_m2, commit: c2 }));
+    }
+    assert_eq!(cache.pending_dirty_len(), 2);
+    let s_dd1 = mem.write_u64s(224, &[0xD1, 0]);
+    call_with_result(&mut cache, &mem, "vkDestroyDevice\0", s_dd1, false, 0);
+    assert_eq!(cache.pending_dirty_len(), 1);
+
+    // Flush D2's memory bind, verify hit, then vkDestroySwapchainKHR invalidates memory generation.
+    assert_eq!(cache.flush_dirty_with(|_| (0, false)), 1);
+    assert!(call_with_result(&mut cache, &mem, "vkBindBufferMemory\0", s_m2, false, 0).0);
+    call_with_result(&mut cache, &mem, "vkDestroySwapchainKHR\0", s_dd1, false, 0);
+    assert!(!call_with_result(&mut cache, &mem, "vkBindBufferMemory\0", s_m2, false, 0).0);
+}
+
+#[test]
+fn pin_thread_running_atomic_and_rebalance_scans_past_pin_only_vcpu() {
+    let sched = SmpScheduler::new(SmpConfig::from_kv(Some("1"), Some("4")));
+    let mut id = 0u64;
+    sched.provision_vcpus(|| { let v = id; id += 1; Ok(v) }).unwrap();
+
+    // Put 4 pinned threads on vCPU 0 -> load [4, 0, 0, 0].
+    sched.register_thread(10, 0x1000, PinKind::MainUi).unwrap();
+    for i in 1..4u32 {
+        sched.register_thread(10 + i, 0x1000 + i as u64 * 0x100, PinKind::Explicit(0)).unwrap();
+    }
+    // Put 3 Free threads explicitly started on vCPU 1 (by registering then migrating).
+    let mut workers = Vec::new();
+    for i in 0..3u32 {
+        let tid = 100 + i;
+        sched.register_thread(tid, 0x2000 + i as u64 * 0x100, PinKind::Free).unwrap();
+        let _ = sched.migrate_thread(tid, 1);
+        workers.push(tid);
+    }
+    assert_eq!(sched.stats().per_vcpu_loads, vec![4, 3, 0, 0]);
+
+    // Attempting to relocate a Running thread via pin_thread MUST return ThreadRunning
+    // WITHOUT mutating entry.pin!
+    let w0 = workers[0];
+    sched.set_thread_state(w0, ThreadExecState::Running).unwrap();
+    assert_eq!(sched.pin_thread(w0, PinKind::Explicit(2)), Err(SchedError::ThreadRunning));
+    assert_eq!(sched.thread_entry(w0).unwrap().pin, PinKind::Free);
+    assert_eq!(sched.thread_entry(w0).unwrap().vcpu_idx, 1);
+    sched.set_thread_state(w0, ThreadExecState::Ready).unwrap();
+
+    // Rebalance MUST scan past pin-only vCPU 0 (load 4) and shed load from vCPU 1 (load 3)
+    // onto vCPUs 2 & 3 -> [4, 1, 1, 1]!
+    let moved = sched.rebalance();
+    assert_eq!(moved, 2);
+    assert_eq!(sched.stats().per_vcpu_loads, vec![4, 1, 1, 1]);
 }

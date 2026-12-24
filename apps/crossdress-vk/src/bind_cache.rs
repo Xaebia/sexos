@@ -492,8 +492,32 @@ impl BindCache {
 
     fn invalidate_device(&mut self, device: u64) {
         self.mem_binds.retain(|e| e.key.device != device);
+        self.dirty
+            .retain(|op| !matches!(op.key, DirtyKey::Memory { device: d, .. } if d == device));
         self.bump_cmd_generation();
         self.bump_descriptor_generation();
+    }
+
+    fn invalidate_push_constants_incompatible(&mut self, cmd: u64, layout: u64) {
+        if cmd == 0 {
+            return;
+        }
+        if let Some(pos) = self.find_cmd(cmd) {
+            let mut cleared = false;
+            for bp in 0..MAX_PIPELINE_BIND_POINTS {
+                let static_incompat =
+                    self.cmds[pos].desc_layout[bp] != 0 && self.cmds[pos].desc_layout[bp] != layout;
+                let dyn_incompat = self.cmds[pos].desc_dyn[bp]
+                    .is_some_and(|d| d.layout != layout);
+                if static_incompat || dyn_incompat {
+                    self.cmds[pos].clear_descriptors(bp);
+                    cleared = true;
+                }
+            }
+            if cleared {
+                self.stats.invalidations = self.stats.invalidations.saturating_add(1);
+            }
+        }
     }
 
     fn lookup_memory(&mut self, key: MemoryBindKey, memory: u64, offset: u64) -> bool {
@@ -591,17 +615,36 @@ impl BindCache {
             "vkCmdBindIndexBuffer" => self.inspect_index_buffer(slots_va, is_batched, read_guest),
             "vkCmdBindVertexBuffers" => self.inspect_vertex_buffers(slots_va, is_batched, read_guest),
             "vkCmdBindDescriptorSets" => self.inspect_descriptor_sets(slots_va, is_batched, read_guest),
-            // Extended / push bind commands disturb bound state: conservatively invalidate cmd.
+            "vkCmdPushConstants" => {
+                if let Some(s) = Self::read_slots(slots_va, 2, read_guest) {
+                    self.invalidate_push_constants_incompatible(s[0], s[1]);
+                } else {
+                    self.bump_descriptor_generation();
+                }
+                Decision::Dispatch(None)
+            }
+            // Extended / push bind & DGC commands disturb bound state: conservatively invalidate cmd.
             "vkCmdBindDescriptorSets2"
             | "vkCmdBindDescriptorSets2KHR"
             | "vkCmdBindVertexBuffers2"
             | "vkCmdBindVertexBuffers2EXT"
             | "vkCmdBindIndexBuffer2"
             | "vkCmdBindIndexBuffer2KHR"
+            | "vkCmdPushConstants2"
+            | "vkCmdPushConstants2KHR"
             | "vkCmdPushDescriptorSet"
             | "vkCmdPushDescriptorSetKHR"
+            | "vkCmdPushDescriptorSet2"
+            | "vkCmdPushDescriptorSet2KHR"
             | "vkCmdPushDescriptorSetWithTemplate"
             | "vkCmdPushDescriptorSetWithTemplateKHR"
+            | "vkCmdPushDescriptorSetWithTemplate2"
+            | "vkCmdPushDescriptorSetWithTemplate2KHR"
+            | "vkCmdBindDescriptorBufferEmbeddedSamplersEXT"
+            | "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT"
+            | "vkCmdBindPipelineShaderGroupNV"
+            | "vkCmdExecuteGeneratedCommandsNV"
+            | "vkCmdExecuteGeneratedCommandsEXT"
             | "vkCmdBindShadersEXT"
             | "vkCmdBindDescriptorBuffersEXT"
             | "vkCmdExecuteCommands"
@@ -617,7 +660,7 @@ impl BindCache {
             }
             "vkFreeCommandBuffers" => {
                 if let Some(s) = Self::read_slots(slots_va, 4, read_guest) {
-                    let count = s[2] as usize;
+                    let count = s[2] as u32 as usize;
                     if count == 0 || count > MAX_CMD_BUFFERS || s[3] == 0 {
                         self.bump_cmd_generation();
                     } else {
@@ -695,6 +738,10 @@ impl BindCache {
             | "vkUpdateDescriptorSetWithTemplate"
             | "vkUpdateDescriptorSetWithTemplateKHR" => {
                 self.bump_descriptor_generation();
+                Decision::Dispatch(None)
+            }
+            "vkDestroySwapchainKHR" => {
+                self.bump_mem_generation();
                 Decision::Dispatch(None)
             }
             "vkDestroyDevice" => {
@@ -778,10 +825,26 @@ impl BindCache {
             }
             return Decision::Dispatch(None);
         };
-        if cmd == 0 || pipeline == 0 {
+        if cmd == 0 {
             return Decision::Dispatch(None);
         }
         let dirty_key = DirtyKey::Pipeline { cmd, bind_point };
+        if pipeline == 0 {
+            let mut cleared = false;
+            if let Some(pos) = self.find_cmd(cmd) {
+                if self.cmds[pos].pipelines[bind_point.idx()].take().is_some() {
+                    cleared = true;
+                }
+            }
+            if let Some(dpos) = self.dirty.iter().position(|d| d.key == dirty_key) {
+                self.dirty.remove(dpos);
+                cleared = true;
+            }
+            if cleared {
+                self.stats.invalidations = self.stats.invalidations.saturating_add(1);
+            }
+            return Decision::Dispatch(None);
+        }
         self.stats.lookups = self.stats.lookups.saturating_add(1);
         let committed_matches = self
             .find_cmd(cmd)
@@ -842,11 +905,27 @@ impl BindCache {
             return Decision::Dispatch(None);
         };
         let (cmd, buffer, offset, index_type) = (s[0], s[1], s[2], s[3] as u32);
-        if cmd == 0 || buffer == 0 {
+        if cmd == 0 {
+            return Decision::Dispatch(None);
+        }
+        let dirty_key = DirtyKey::IndexBuffer { cmd };
+        if buffer == 0 {
+            let mut cleared = false;
+            if let Some(pos) = self.find_cmd(cmd) {
+                if self.cmds[pos].index.take().is_some() {
+                    cleared = true;
+                }
+            }
+            if let Some(dpos) = self.dirty.iter().position(|d| d.key == dirty_key) {
+                self.dirty.remove(dpos);
+                cleared = true;
+            }
+            if cleared {
+                self.stats.invalidations = self.stats.invalidations.saturating_add(1);
+            }
             return Decision::Dispatch(None);
         }
         let bind = IndexBind { buffer, offset, index_type };
-        let dirty_key = DirtyKey::IndexBuffer { cmd };
         self.stats.lookups = self.stats.lookups.saturating_add(1);
         let committed_matches = self
             .find_cmd(cmd)
@@ -898,8 +977,13 @@ impl BindCache {
         let Some(s) = Self::read_slots(slots_va, 5, read_guest) else {
             return Decision::Dispatch(None);
         };
-        let (cmd, first, count, bufs_va, offs_va) =
-            (s[0], s[1] as usize, s[2] as usize, s[3], s[4]);
+        let (cmd, first, count, bufs_va, offs_va) = (
+            s[0],
+            s[1] as u32 as usize,
+            s[2] as u32 as usize,
+            s[3],
+            s[4],
+        );
         if cmd == 0 || count == 0 || bufs_va == 0 || offs_va == 0 {
             return Decision::Dispatch(None);
         }
@@ -965,10 +1049,10 @@ impl BindCache {
             s[0],
             s[1] as u32,
             s[2],
-            s[3] as usize,
-            s[4] as usize,
+            s[3] as u32 as usize,
+            s[4] as u32 as usize,
             s[5],
-            s[6] as usize,
+            s[6] as u32 as usize,
             s[7],
         );
         let Some(bind_point) = BindPoint::from_vk(bp_raw) else {
@@ -1071,14 +1155,19 @@ impl BindCache {
         }
     }
 
-    /// Commits a pending binding update after the host driver succeeded (`vk_result == 0`).
-    pub fn commit(&mut self, pending: Option<PendingCommit>, vk_result: u64) {
-        if !self.enabled {
+    /// Commits a pending binding update after the host driver returns.
+    ///
+    /// - If `refused` is `true`, the bridge never executed the command (do not cache).
+    /// - For `VkResult`-returning calls (`PendingCommit::Memory`), caches only when
+    ///   `(vk_result as u32 as i32) == 0` (`VK_SUCCESS`).
+    /// - For `void`-returning `vkCmdBind*` calls, `Bridge::plain()` returns uninitialized
+    ///   scratch `RAX`, so `vk_result` MUST NOT be inspected; commit whenever `!refused`.
+    pub fn commit(&mut self, pending: Option<PendingCommit>, vk_result: u64, refused: bool) {
+        if !self.enabled || refused {
             return;
         }
         let Some(p) = pending else { return };
-        // Never cache failed Vulkan calls (for void commands vk_result is always 0).
-        if (vk_result as u32 as i32) != 0 {
+        if matches!(p, PendingCommit::Memory { .. }) && (vk_result as u32 as i32) != 0 {
             return;
         }
         match p {
@@ -1180,10 +1269,10 @@ impl BindCache {
     }
 
     /// Flushes all staged dirty bindings in deterministic submission order, invoking
-    /// `exec(op)` for each op and committing it only when `exec` returns `0` (`VK_SUCCESS`).
+    /// `exec(op)` for each op and committing based on `(vk_result, refused)`.
     pub fn flush_dirty_with<F>(&mut self, mut exec: F) -> usize
     where
-        F: FnMut(DirtyBindOp) -> u64,
+        F: FnMut(DirtyBindOp) -> (u64, bool),
     {
         if self.dirty.is_empty() {
             return 0;
@@ -1191,8 +1280,8 @@ impl BindCache {
         let ops = core::mem::take(&mut self.dirty);
         let n = ops.len();
         for op in ops {
-            let r = exec(op);
-            self.commit(Some(op.commit), r);
+            let (r, refused) = exec(op);
+            self.commit(Some(op.commit), r, refused);
         }
         self.stats.dirty_flushes = self.stats.dirty_flushes.saturating_add(1);
         n

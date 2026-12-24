@@ -36,7 +36,7 @@ use sex_libc as _;
 use sex_std::sex_app::{Event, Window};
 use sex_std::sex_pdx::vm::{self, Exit, State};
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 const DEFAULT_CELL_MIB: usize = 64;
 /// Wine's DLLs, DXVK and its heaps want more.
@@ -102,6 +102,11 @@ impl Vcpu for KernelVcpu {
     fn fx_state(&mut self) -> Option<&mut [u8; 512]> { Some(&mut self.guest_fx.0) }
 }
 
+/// Currently executing guest thread ID and pending TLS/UI pin request observed by
+/// `WINDOW_CALLBACK` op 1 (message loop), so only that specific thread is pinned.
+static ACTIVE_GUEST_TID: AtomicU32 = AtomicU32::new(0);
+static PENDING_TLS_PIN_TID: AtomicU32 = AtomicU32::new(0);
+
 /// Routes guest threads across one or more provisioned `KernelVcpu` handles using
 /// `smp_sched::SmpScheduler`. In default single-vCPU mode (`vcpus.len() == 1`), every
 /// call forwards directly to `vcpus[0]` with zero switching overhead.
@@ -116,6 +121,8 @@ struct SmpVcpuRouter {
 
 impl SmpVcpuRouter {
     fn new(vcpus: Vec<KernelVcpu>, sched: smp_sched::SmpScheduler, initial_idx: usize, main_tid: u32, main_teb: u64) -> Self {
+        ACTIVE_GUEST_TID.store(main_tid, Relaxed);
+        PENDING_TLS_PIN_TID.store(0, Relaxed);
         Self { vcpus, sched, active_idx: initial_idx, active_tid: main_tid, main_teb, switches: 0 }
     }
 
@@ -146,24 +153,33 @@ impl Vcpu for SmpVcpuRouter {
 
     fn set_state(&mut self, st: &State) -> Result<(), u64> {
         if self.vcpus.len() > 1 {
+            // Pin only the specific thread observed calling WINDOW_CALLBACK op 1 (never
+            // unrelated PinKind::Free workers placed on vCPU 0).
+            let pin_tid = PENDING_TLS_PIN_TID.swap(0, Relaxed);
+            if pin_tid != 0 {
+                if let Some(entry) = self.sched.thread_entry(pin_tid) {
+                    if entry.pin == smp_sched::PinKind::Free {
+                        let _ = self.sched.pin_thread(pin_tid, smp_sched::PinKind::TlsBound);
+                    }
+                }
+            }
+            // Mark outgoing thread parked and run any periodic rebalance BEFORE resolving
+            // the incoming TEB's target vCPU so `active_idx` always matches post-rebalance affinity.
+            let _ = self.sched.set_thread_state(self.active_tid, smp_sched::ThreadExecState::Parked);
+            self.switches = self.switches.wrapping_add(1);
+            if self.switches % 4096 == 0 {
+                let _ = self.sched.rebalance();
+            }
             // Segment 5 is GS; in Windows x64 / Crossdress cells, GS.base holds the thread's TEB.
             let teb = st.segments[5].base;
             let target = self.sched.resolve_teb_vcpu(teb, self.main_teb);
             let next_tid = self.sched.tid_for_teb(teb).unwrap_or(self.active_tid);
-            if HAS_MESSAGE_LOOP.load(Relaxed) != 0 && target == 0 {
-                if let Some(entry) = self.sched.thread_entry(next_tid) {
-                    if entry.pin == smp_sched::PinKind::Free {
-                        let _ = self.sched.pin_thread(next_tid, smp_sched::PinKind::TlsBound);
-                    }
-                }
-            }
             if target != self.active_idx {
                 // `threads::schedule` swaps FXSAVE into `fx_state()` right before `set_state`;
                 // mirror that buffer onto the destination vCPU so FP/SSE state stays exact.
                 let fx_copy = self.vcpus[self.active_idx].guest_fx.0;
                 self.vcpus[target].guest_fx.0 = fx_copy;
                 let prev_idx = self.active_idx;
-                let _ = self.sched.set_thread_state(self.active_tid, smp_sched::ThreadExecState::Parked);
                 if let Some(token) = self.sched.park(prev_idx) {
                     if self.sched.wake_epoch(prev_idx) != token {
                         let _ = self.sched.wake(prev_idx);
@@ -173,12 +189,9 @@ impl Vcpu for SmpVcpuRouter {
                     let _ = self.sched.wake(target);
                 }
                 self.active_idx = target;
-                self.switches = self.switches.wrapping_add(1);
-                if self.switches % 4096 == 0 {
-                    let _ = self.sched.rebalance();
-                }
             }
             self.active_tid = next_tid;
+            ACTIVE_GUEST_TID.store(next_tid, Relaxed);
         }
         self.vcpus[self.active_idx].set_state(st)
     }
@@ -434,7 +447,9 @@ impl Program {
         let nvk = &mut self.nvk;
         self.bind_cache.flush_dirty_with(|op| {
             bridge.counters.batched += 1;
-            bridge.call(&mut CellMem(cell), nvk, op.cmd_index, op.slots_va)
+            let refused_before = bridge.counters.refused;
+            let r = bridge.call(&mut CellMem(cell), nvk, op.cmd_index, op.slots_va);
+            (r, bridge.counters.refused != refused_before)
         });
     }
 
@@ -451,7 +466,7 @@ impl Program {
             }
             let first = u64::from_le_bytes(head[..8].try_into().unwrap());
             let len = u64::from_le_bytes(head[8..].try_into().unwrap());
-            if len < 2 + (first >> 32) || at + len > words {
+            if len < 2 + (first >> 32) || at.checked_add(len).is_none_or(|end| end > words) {
                 self.bridge.counters.refused += 1;
                 break;
             }
@@ -466,6 +481,7 @@ impl Program {
             });
             match decision {
                 bind_cache::Decision::HitReturnZero => {
+                    self.bridge.counters.calls += 1;
                     self.bridge.counters.batched += 1;
                 }
                 bind_cache::Decision::Dispatch(Some(commit)) => {
@@ -478,8 +494,9 @@ impl Program {
                     } else {
                         self.flush_dirty_binds(cell);
                         self.bridge.counters.batched += 1;
+                        let refused_before = self.bridge.counters.refused;
                         let r = self.bridge.call(&mut CellMem(cell), &mut self.nvk, entry_idx, entry_slots_va);
-                        self.bind_cache.commit(Some(commit), r);
+                        self.bind_cache.commit(Some(commit), r, self.bridge.counters.refused != refused_before);
                     }
                 }
                 bind_cache::Decision::Dispatch(None) => {
@@ -498,10 +515,14 @@ impl Program {
         match self.bind_cache.inspect_call(name, slots_va, false, &mut |va, dst| {
             cell.read_user(va, dst).is_some()
         }) {
-            bind_cache::Decision::HitReturnZero => 0,
+            bind_cache::Decision::HitReturnZero => {
+                self.bridge.counters.calls += 1;
+                0
+            }
             bind_cache::Decision::Dispatch(pending) => {
+                let refused_before = self.bridge.counters.refused;
                 let r = self.bridge.call(&mut CellMem(cell), &mut self.nvk, index, slots_va);
-                self.bind_cache.commit(pending, r);
+                self.bind_cache.commit(pending, r, self.bridge.counters.refused != refused_before);
                 r
             }
         }
@@ -653,6 +674,8 @@ impl Host for Program {
                 // The next input message.
                 1 => {
                     HAS_MESSAGE_LOOP.store(1, Relaxed);
+                    let cur_tid = ACTIVE_GUEST_TID.load(Relaxed);
+                    if cur_tid != 0 { PENDING_TLS_PIN_TID.store(cur_tid, Relaxed); }
                     take_window_events(window);
                     let Some((message, wparam, lparam)) = INPUT.lock().ok().and_then(|mut q| q.pop_front()) else { return 0 };
                     let mut m = [0u8; 24];

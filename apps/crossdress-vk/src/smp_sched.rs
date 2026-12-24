@@ -49,9 +49,9 @@ impl SmpConfig {
             .and_then(|v| v.trim().parse::<u8>().ok())
             .filter(|&idx| (idx as usize) < MAX_VCPUS);
         let mut cfg = Self::from_kv(smp.as_deref(), vcpus.as_deref());
-        if cfg.enabled {
-            cfg.main_vcpu = main_vcpu;
-        }
+        // Preserve `main_vcpu` even when SMP is later enabled via CLI (`--smp`/`--vcpus`);
+        // `main_pin()` gates it on `self.enabled`.
+        cfg.main_vcpu = main_vcpu;
         cfg
     }
 
@@ -503,6 +503,8 @@ impl SmpScheduler {
 
     /// Rebalances eligible (`PinKind::Free`, non-`Running`) threads from overloaded vCPUs
     /// to underloaded vCPUs until load skew is `<= 1` or no movable thread remains.
+    ///
+    /// Scans past pin-only overloaded vCPUs so other overloaded vCPUs still shed load.
     pub fn rebalance(&self) -> usize {
         let active = self.active_vcpus();
         if active <= 1 {
@@ -511,33 +513,35 @@ impl SmpScheduler {
         let mut moved = 0usize;
         for _ in 0..MAX_THREADS {
             let mut min_v = 0usize;
-            let mut max_v = 0usize;
             let mut min_load = u32::MAX;
-            let mut max_load = 0u32;
+            let mut loads = [0u32; MAX_VCPUS];
             for i in 0..active {
                 let l = self.slots[i].load();
+                loads[i] = l;
                 if l < min_load {
                     min_load = l;
                     min_v = i;
                 }
-                if l > max_load {
-                    max_load = l;
-                    max_v = i;
-                }
             }
-            if max_load <= min_load.saturating_add(1) {
-                break;
-            }
+            let threshold = min_load.saturating_add(1);
             let candidate_tid = {
                 let tbl = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-                tbl.entries
-                    .iter()
-                    .find(|e| {
-                        e.vcpu_idx as usize == max_v
-                            && e.pin == PinKind::Free
-                            && matches!(e.state, ThreadExecState::Ready | ThreadExecState::Parked)
-                    })
-                    .map(|e| e.tid)
+                // Pick a movable thread from the highest-loaded overloaded vCPU that actually
+                // has one, scanning past any pin-only overloaded vCPUs.
+                let mut best: Option<(u32, u32)> = None; // (src_load, tid)
+                for e in &tbl.entries {
+                    let src = e.vcpu_idx as usize;
+                    if src < active
+                        && loads[src] > threshold
+                        && e.pin == PinKind::Free
+                        && matches!(e.state, ThreadExecState::Ready | ThreadExecState::Parked)
+                    {
+                        if best.is_none_or(|(bl, _)| loads[src] > bl) {
+                            best = Some((loads[src], e.tid));
+                        }
+                    }
+                }
+                best.map(|(_, tid)| tid)
             };
             let Some(tid) = candidate_tid else { break };
             if self.migrate_thread(tid, min_v).is_err() {
@@ -550,6 +554,9 @@ impl SmpScheduler {
 
     /// Upgrades a tracked thread's pin policy to `PinKind::TlsBound` (or `Explicit`) once
     /// host-side TLS/UI affinity is observed, preventing future cross-vCPU migration.
+    ///
+    /// Returns `Err(SchedError::ThreadRunning)` without mutating `entry.pin` if changing
+    /// the pin requires relocating a currently-`Running` thread.
     pub fn pin_thread(&self, tid: u32, pin: PinKind) -> Result<usize, SchedError> {
         let active = self.active_vcpus();
         if active == 0 {
@@ -567,8 +574,11 @@ impl SmpScheduler {
             PinKind::Explicit(v) => (v as usize) % active,
             PinKind::TlsBound | PinKind::Free => old,
         };
+        if target != old && entry.state == ThreadExecState::Running {
+            return Err(SchedError::ThreadRunning);
+        }
         entry.pin = pin;
-        if target != old && entry.state != ThreadExecState::Running {
+        if target != old {
             entry.vcpu_idx = target as u8;
             drop(tbl);
             self.slots[old].dec_assigned();
@@ -653,20 +663,21 @@ impl SmpScheduler {
 
     /// Parks an idle vCPU (`Idle -> Parked`) and returns the pre-park wake epoch.
     ///
-    /// Callers can check `wake_epoch(vcpu_idx) != token` to avoid lost wakeups.
+    /// Uses `SeqCst` ordering on both `wake_epoch` and `state` so concurrent `park()` and
+    /// `wake()` cannot reorder store-load on weakly-ordered architectures (e.g. ARM64/A14).
     pub fn park(&self, vcpu_idx: usize) -> Option<u64> {
         if vcpu_idx >= self.active_vcpus() {
             return None;
         }
         let slot = &self.slots[vcpu_idx];
-        let epoch = slot.wake_epoch.load(Ordering::Acquire);
+        let epoch = slot.wake_epoch.load(Ordering::SeqCst);
         if slot
             .state
             .compare_exchange(
                 VcpuRunState::Idle as u8,
                 VcpuRunState::Parked as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             )
             .is_ok()
         {
@@ -683,14 +694,14 @@ impl SmpScheduler {
             return false;
         }
         let slot = &self.slots[vcpu_idx];
-        slot.wake_epoch.fetch_add(1, Ordering::Release);
+        slot.wake_epoch.fetch_add(1, Ordering::SeqCst);
         if slot
             .state
             .compare_exchange(
                 VcpuRunState::Parked as u8,
                 VcpuRunState::Idle as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             )
             .is_ok()
         {
@@ -705,14 +716,14 @@ impl SmpScheduler {
         if vcpu_idx >= MAX_VCPUS {
             return VcpuRunState::Offline;
         }
-        VcpuRunState::from_u8(self.slots[vcpu_idx].state.load(Ordering::Acquire))
+        VcpuRunState::from_u8(self.slots[vcpu_idx].state.load(Ordering::SeqCst))
     }
 
     pub fn wake_epoch(&self, vcpu_idx: usize) -> u64 {
         if vcpu_idx >= MAX_VCPUS {
             return 0;
         }
-        self.slots[vcpu_idx].wake_epoch.load(Ordering::Acquire)
+        self.slots[vcpu_idx].wake_epoch.load(Ordering::SeqCst)
     }
 
     pub fn stats(&self) -> SmpStats {

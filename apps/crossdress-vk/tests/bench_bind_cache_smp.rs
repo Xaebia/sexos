@@ -98,7 +98,7 @@ fn bench_woof_bind_trace() {
                     Decision::HitReturnZero => {}
                     Decision::Dispatch(pending) => {
                         dispatched += 1;
-                        cache.commit(pending, 0);
+                        cache.commit(pending, 0, false);
                     }
                 }
             }
