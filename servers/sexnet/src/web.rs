@@ -25,7 +25,6 @@ pub mod loopback;
 #[allow(dead_code)]
 #[path = "tcp_autotune.rs"]
 pub mod tcp_autotune;
-#[allow(dead_code)]
 #[path = "portal.rs"]
 pub mod portal;
 #[allow(dead_code)]
@@ -57,6 +56,21 @@ const PROGRAM_ROWS: usize = sex_pdx::app_catalog::count(sex_pdx::app_catalog::Ap
 const RESOLVE_HOLD_TICKS: u64 = 5_000;
 /// Internal identity owning a flow used for DoT/DoH secure DNS resolution.
 const SECURE_DNS_OWNER: Identity = Identity { pd: u32::MAX, task: 0xD15 };
+/// Internal identity owning a flow used for non-blocking captive-portal HTTP 204 probes.
+const PORTAL_OWNER: Identity = Identity { pd: u32::MAX, task: 0xC47 };
+const PORTAL_PROBE_HOST: &[u8] = b"connectivitycheck.gstatic.com";
+const PORTAL_PROBE_REQ: &[u8] = b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nUser-Agent: SexOS-PortalProbe/1\r\nConnection: close\r\n\r\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PortalPhase { Resolving, Connecting, Reading }
+
+struct PortalProbe {
+    flow: usize,
+    phase: PortalPhase,
+    req_sent: usize,
+    rx: Vec<u8>,
+    started_at: u64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SecurePhase { Connecting, Handshake, Exchange, Done }
@@ -134,6 +148,10 @@ pub struct Service {
     announced6: bool,
     tls_used: bool,
     pub time: crate::clock_sync::Sync,
+    pub portal: portal::PortalDetector,
+    pub arbiter: portal::LinkArbiter,
+    portal_probe: Option<PortalProbe>,
+    portal_auto_probed: bool,
     /// Leeloo keychain grants from Files: each fills one request on one flow.
     grants: Vec<kc::Grant>,
     grant_stage: kc::GrantStage,
@@ -200,8 +218,144 @@ impl Service {
             announced6: false,
             tls_used: false,
             time: crate::clock_sync::Sync::new(),
+            portal: portal::PortalDetector::new_204(),
+            arbiter: portal::LinkArbiter::new(),
+            portal_probe: None,
+            portal_auto_probed: false,
             grants: Vec::new(),
             grant_stage: kc::GrantStage::new(),
+        }
+    }
+
+    pub fn ensure_attached(&mut self, engine: &mut Engine<'static>) -> bool {
+        if !self.attached {
+            let b = unsafe { OpenBuffers {
+                dns_rx_meta: &mut *core::ptr::addr_of_mut!(DNS_RX_META), dns_rx: &mut *core::ptr::addr_of_mut!(DNS_RX),
+                dns_tx_meta: &mut *core::ptr::addr_of_mut!(DNS_TX_META), dns_tx: &mut *core::ptr::addr_of_mut!(DNS_TX) } };
+            if engine.open_attach(b).is_err() { return false; }
+            self.attached = true;
+        }
+        true
+    }
+
+    /// Starts a non-blocking HTTP 204 captive-portal probe if none is in flight.
+    pub fn start_portal_probe(&mut self, engine: Option<&mut Engine<'static>>, now: u64) -> bool {
+        let Some(engine) = engine else {
+            self.portal.analyze_probe(&portal::ProbeResponse { status: 0, location: None, body: &[] }, now);
+            return false;
+        };
+        if self.portal_probe.is_some() { return true; }
+        if !self.ensure_attached(engine) || !engine.open_ready() {
+            return false;
+        }
+        if self.resolving.is_some() { return false; }
+        let Some(flow) = self.free_slot(engine, None) else { return false };
+        if engine.open_resolve(PORTAL_PROBE_HOST).is_err() {
+            return false;
+        }
+        self.resolving = Some((PORTAL_OWNER, now));
+        self.slots[flow].owner = Some((PORTAL_OWNER, 0));
+        self.slots[flow].listening = 0;
+        self.portal_probe = Some(PortalProbe {
+            flow,
+            phase: PortalPhase::Resolving,
+            req_sent: 0,
+            rx: Vec::new(),
+            started_at: now,
+        });
+        true
+    }
+
+    pub fn portal_state_word(&self) -> u64 {
+        use sex_pdx::wifi_status as ws;
+        let (code, url_len) = match self.portal.state() {
+            portal::PortalState::Offline => (ws::PORTAL_OFFLINE, 0),
+            portal::PortalState::Online => (ws::PORTAL_ONLINE, 0),
+            portal::PortalState::CaptivePortal { login_url } => (ws::PORTAL_CAPTIVE, login_url.as_str().len().min(256)),
+        };
+        ws::TAG | (code as u64) | ((url_len as u64) << 8)
+    }
+
+    pub fn portal_url_part(&self, part: u64) -> u64 {
+        use sex_pdx::wifi_status as ws;
+        let portal::PortalState::CaptivePortal { login_url } = self.portal.state() else {
+            return ws::MISSING;
+        };
+        let bytes = login_url.as_str().as_bytes();
+        let from = (part as usize).saturating_mul(7);
+        if part >= ws::PORTAL_URL_PARTS || from >= bytes.len() {
+            return ws::MISSING;
+        }
+        ws::bytes_word(&bytes[from..])
+    }
+
+    fn pump_portal_probe(&mut self, engine: &mut Engine<'static>, now: u64) {
+        let Some(mut probe) = self.portal_probe.take() else { return };
+        let flow = probe.flow;
+        if now.saturating_sub(probe.started_at) > 5_000 {
+            if probe.phase == PortalPhase::Resolving && self.resolving.is_some_and(|(o, _)| o == PORTAL_OWNER) {
+                self.resolving = None;
+            }
+            self.slots[flow].free(flow, Some(engine));
+            let st = self.portal.analyze_probe(&portal::ProbeResponse { status: 0, location: None, body: &[] }, now);
+            sex_pdx::serial_record!("[sexnet.portal] state={:?} reason=timeout", st);
+            return;
+        }
+        match probe.phase {
+            PortalPhase::Resolving => {
+                match engine.open_resolved() {
+                    Ok(Some(ip)) => {
+                        if self.resolving.is_some_and(|(o, _)| o == PORTAL_OWNER) { self.resolving = None; }
+                        if engine.open_connect(flow, Address::V4(ip), 80).is_ok() {
+                            probe.phase = PortalPhase::Connecting;
+                            self.portal_probe = Some(probe);
+                        } else {
+                            self.slots[flow].free(flow, Some(engine));
+                            self.portal.analyze_probe(&portal::ProbeResponse { status: 0, location: None, body: &[] }, now);
+                        }
+                    }
+                    Ok(None) => { self.portal_probe = Some(probe); }
+                    Err(_) => {
+                        if self.resolving.is_some_and(|(o, _)| o == PORTAL_OWNER) { self.resolving = None; }
+                        self.slots[flow].free(flow, Some(engine));
+                        self.portal.analyze_probe(&portal::ProbeResponse { status: 0, location: None, body: &[] }, now);
+                    }
+                }
+            }
+            PortalPhase::Connecting => match engine.open_state(flow) {
+                OpenState::Open => { probe.phase = PortalPhase::Reading; self.portal_probe = Some(probe); }
+                OpenState::Opening => { self.portal_probe = Some(probe); }
+                OpenState::PeerClosed | OpenState::Closed => {
+                    self.slots[flow].free(flow, Some(engine));
+                    self.portal.analyze_probe(&portal::ProbeResponse { status: 0, location: None, body: &[] }, now);
+                }
+            },
+            PortalPhase::Reading => {
+                if probe.req_sent < PORTAL_PROBE_REQ.len() {
+                    if let Ok(n) = engine.open_send(flow, &PORTAL_PROBE_REQ[probe.req_sent..]) {
+                        probe.req_sent += n;
+                    }
+                }
+                let mut chunk = [0u8; 512];
+                if let Ok(n) = engine.open_receive(flow, &mut chunk) {
+                    if n > 0 && probe.rx.len() < 2048 {
+                        let take = (2048 - probe.rx.len()).min(n);
+                        probe.rx.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                let closed = matches!(engine.open_state(flow), OpenState::PeerClosed | OpenState::Closed);
+                if closed || probe.rx.len() >= 2048 {
+                    self.slots[flow].free(flow, Some(engine));
+                    let st = self.portal.analyze_raw_http(&probe.rx, now);
+                    match st {
+                        portal::PortalState::Online => sex_pdx::serial_record!("[sexnet.portal] state=online"),
+                        portal::PortalState::CaptivePortal { login_url } => sex_pdx::serial_record!("[sexnet.portal] state=captive url=\"{}\"", login_url.as_str()),
+                        portal::PortalState::Offline => sex_pdx::serial_record!("[sexnet.portal] state=offline"),
+                    }
+                } else {
+                    self.portal_probe = Some(probe);
+                }
+            }
         }
     }
     fn tls_cache(&mut self) -> &ClientCache {
@@ -251,7 +405,7 @@ impl Service {
         self.time = time;
         self.tls_cache = tls_cache;
     }
-    pub fn busy(&self) -> bool { self.slots.iter().any(|s| s.tls.is_some()) || self.secure_resolve.is_some() }
+    pub fn busy(&self) -> bool { self.slots.iter().any(|s| s.tls.is_some()) || self.secure_resolve.is_some() || self.portal_probe.is_some() }
     fn pump_secure_resolve(&mut self, engine: &mut Engine<'static>) {
         let Some(mut sr) = self.secure_resolve.take() else { return };
         let flow = sr.flow;
@@ -342,7 +496,13 @@ impl Service {
     pub fn pump(&mut self, engine: &mut Engine<'static>, now: u64) {
         for (i, slot) in self.slots.iter_mut().enumerate() { slot.pump(i, engine); }
         self.pump_secure_resolve(engine);
+        self.pump_portal_probe(engine, now);
         if self.attached {
+            if !self.portal_auto_probed && engine.open_lease().is_some() {
+                if self.start_portal_probe(Some(engine), now) {
+                    self.portal_auto_probed = true;
+                }
+            }
             let sockets = &mut self.sockets;
             let mut take = |e: &mut Engine<'static>| -> Option<usize> {
                 let k = match sockets.iter().position(|s| s.is_none()) { Some(k) => k, None => {

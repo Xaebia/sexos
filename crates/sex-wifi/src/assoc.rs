@@ -68,8 +68,11 @@ const TOKEN_BYTES: usize = 64;
 /// Room for one authentication or association frame.
 pub const FRAME_BYTES: usize = 512;
 
+/// Maximum SAE anti-clogging token challenges accepted per association attempt.
+pub const MAX_ANTI_CLOGGING_RETRIES: u8 = 3;
+
 /// Our side of SAE while it runs.
-struct SaeRun { sae: Sae, h2e: bool, token: [u8; TOKEN_BYTES], token_len: usize }
+struct SaeRun { sae: Sae, h2e: bool, token: [u8; TOKEN_BYTES], token_len: usize, token_retries: u8 }
 
 /// A frame from the AP that matters here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +105,7 @@ impl Assoc {
     /// After a finished join to `bss` (`target` is the join's).
     pub fn new(bss: Bss, target: Target, me: [u8; 6], family: Family, now: u64) -> Self {
         let step = match bss.security {
-            Security::Open | Security::Wpa2Personal | Security::Wpa3Transition => Step::Auth,
+            Security::Open | Security::Wpa2Personal | Security::Wpa3Transition | Security::Wpa2Enterprise | Security::Wpa3Enterprise => Step::Auth,
             Security::Wpa3Personal => Step::Failed(Failure::Unsupported("wpa3_sae")),
             Security::Unsupported => Step::Failed(Failure::Unsupported("security")),
         };
@@ -119,7 +122,7 @@ impl Assoc {
         let mut a = Self::new(bss, target, me, family, now);
         a.step = Step::SaeCommit;
         a.bss.h2e = h2e;
-        a.sae = Some(SaeRun { sae, h2e, token: [0; TOKEN_BYTES], token_len: 0 });
+        a.sae = Some(SaeRun { sae, h2e, token: [0; TOKEN_BYTES], token_len: 0, token_retries: 0 });
         a
     }
     /// The PMK SAE agreed on, once confirmed.
@@ -162,7 +165,16 @@ impl Assoc {
             }
             _ => {
                 let mut rsn = [0u8; 32];
-                let n = if self.bss.security == Security::Open { 0 } else { w::own_rsn(self.sae.is_some(), &mut rsn) };
+                let n = match self.bss.security {
+                    Security::Open => 0,
+                    Security::Wpa2Enterprise => w::own_rsn_akm(
+                        if self.bss.rsn.eap_sha256 { w::OwnAkm::EapSha256 } else { w::OwnAkm::Eap },
+                        self.bss.rsn.mfpr,
+                        &mut rsn,
+                    ),
+                    Security::Wpa3Enterprise => w::own_rsn_akm(w::OwnAkm::EapSha256, true, &mut rsn),
+                    _ => w::own_rsn(self.sae.is_some(), &mut rsn),
+                };
                 let mut bss = self.bss;
                 bss.h2e &= self.sae.as_ref().is_some_and(|s| s.h2e); // RSNXE only with SAE
                 let mut caps = [0u8; 128];
@@ -240,9 +252,17 @@ impl Assoc {
             (Step::SaeCommit, Some(Heard::Auth { status, transaction: 1, algorithm: AUTH_SAE })) => {
                 let s = self.sae.as_mut().unwrap();
                 if status == STATUS_ANTI_CLOGGING_TOKEN {
-                    // Group, then the token (with H2E inside its container element).
-                    let token = body.get(2..).map(|t| if s.h2e && t.len() >= 3 && t[0] == 255 && t[2] == 93 { &t[3..] } else { t }).unwrap_or(&[]);
-                    if token.is_empty() || token.len() > TOKEN_BYTES { self.refuse(Refusal::Status { frame: name, status }); return; }
+                    // Validate anti-clogging group/token and enforce retry ceiling.
+                    if body.len() < 2 || u16::from_le_bytes([body[0], body[1]]) != sae::GROUP {
+                        self.refuse(Refusal::Sae(sae::Error::BadCommit));
+                        return;
+                    }
+                    let token = parse_anti_clogging_token(body, s.h2e).unwrap_or(&[]);
+                    if token.is_empty() || token.len() > TOKEN_BYTES || s.token_retries >= MAX_ANTI_CLOGGING_RETRIES {
+                        self.refuse(Refusal::Status { frame: name, status });
+                        return;
+                    }
+                    s.token_retries += 1;
                     s.token[..token.len()].copy_from_slice(token);
                     s.token_len = token.len();
                     self.sent = false; // again at once, with the token
@@ -378,5 +398,54 @@ impl Assoc {
             cmdq.abandon();
             self.step = Step::Failed(Failure::Timeout { group: s.group, opcode: s.opcode });
         }
+    }
+}
+
+fn parse_anti_clogging_token(body: &[u8], h2e: bool) -> Option<&[u8]> {
+    let t = body.get(2..)?;
+    if h2e && t.len() >= 3 && t[0] == 255 && t[2] == 93 {
+        let ie_len = t[1] as usize;
+        if ie_len >= 1 {
+            t.get(3..2 + ie_len)
+        } else {
+            None
+        }
+    } else {
+        Some(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h2e_anti_clogging_token_container_respects_ie_length_and_trailing_ies() {
+        // group(19) + H2E container (id=255, len=5, ext=93, 4-byte token) + trailing IE
+        let body = [
+            19, 0,
+            255, 5, 93, 0xaa, 0xbb, 0xcc, 0xdd,
+            255, 3, 33, 1, 2,
+        ];
+        assert_eq!(parse_anti_clogging_token(&body, true), Some(&[0xaa, 0xbb, 0xcc, 0xdd][..]));
+
+        // ie_len == 0 must not underflow/slice garbage
+        let bad_zero = [19, 0, 255, 0, 93, 0x11];
+        assert_eq!(parse_anti_clogging_token(&bad_zero, true), None);
+
+        // truncated IE length exceeding frame must return None
+        let bad_trunc = [19, 0, 255, 10, 93, 0x11, 0x22];
+        assert_eq!(parse_anti_clogging_token(&bad_trunc, true), None);
+    }
+
+    #[test]
+    fn sae_commit_with_trailing_ies_preserves_scalar_and_element() {
+        let pwe = sae::pwe_hunt_and_peck(&[2; 6], &[3; 6], b"correct-horse").unwrap();
+        let mut sta = Sae::new(pwe, &[0x11; 32], &[0x22; 32]).unwrap();
+        let ap = Sae::new(pwe, &[0x33; 32], &[0x44; 32]).unwrap();
+        let mut commit_with_ies = ap.commit().to_vec();
+        // Append trailing Password Identifier / Rejected Groups extension IEs after COMMIT_LEN (98).
+        commit_with_ies.extend_from_slice(&[255, 6, 33, b'i', b'd', b'-', b'1', b'2']);
+        assert_eq!(sta.process_commit(&commit_with_ies), Ok(()));
     }
 }

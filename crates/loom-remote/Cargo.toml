@@ -12,5 +12,6 @@ path = "src/lib.rs"
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 sex-ssh = { path = "../sex-ssh" }
 sex-http = { path = "../sex-http" }
+sex-share = { path = "../sex-share" }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 hmac = { version = "=0.12.1", default-features = false }

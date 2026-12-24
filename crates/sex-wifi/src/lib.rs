@@ -22,6 +22,7 @@ pub mod context;
 pub mod crypto;
 pub mod csr;
 pub mod devices;
+pub mod eap;
 pub mod eapol;
 pub mod fast_roam_80211r;
 pub mod hcmd;

@@ -600,9 +600,12 @@ pub extern "C" fn _start() -> ! {
             let (hardware,mac)=device.take().unwrap().into_quiescent().expect("NIC_PREPARATION_CUSTODY");
             ethernet=Some(link::Link::Pci(ethernet::Driver::new(hardware,mac,sex_pdx::get_ticks())));
         }
-        // The USB adapter was pulled out: forget it and its connections; a new one starts afresh.
+        // The USB adapter was pulled out: forget it and its connections; a new one starts afresh
+        // without disturbing an active internal Wi-Fi link.
         if ethernet.as_ref().is_some_and(|l|matches!(l,link::Link::Usb(_))&&!l.active()){
-            ethernet=None;transport=None;pending_packet=None;web.reset_link();
+            ethernet=None;
+            web.arbiter.remove_interface(3);
+            if !wifi_transport { transport=None;pending_packet=None;web.reset_link(); }
             sex_pdx::serial_record!("[sexnet.usb.link.gone]");
         }
         // A USB network adapter, when there is no card of our own: looked for every 100 ticks.
@@ -611,6 +614,8 @@ pub extern "C" fn _start() -> ! {
             if let Some(usb)=link::Usb::open(){
                 let m=usb.mac;
                 sex_pdx::serial_record!("[sexnet.usb.link] mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",m[0],m[1],m[2],m[3],m[4],m[5]);
+                web.arbiter.upsert_interface(web::portal::InterfaceCandidate::tether(3, true, web.portal.state()));
+                let _ = web.arbiter.evaluate(sex_pdx::get_ticks());
                 ethernet=Some(link::Link::Usb(usb));
             }
         }
@@ -767,6 +772,12 @@ pub extern "C" fn _start() -> ! {
                         let mut packet=sex_net::Frame{length:60,bytes:[0;sex_net::MAX_FRAME]};
                         packet.bytes[..60].copy_from_slice(&arp::request_configured(driver.mac(),&network_config.expect("BOOT_NETWORK_CONFIG")).expect("BOOT_ARP_CONFIG"));pending_packet=Some(packet);
                         transport=Some(new_engine(network_config.expect("BOOT_NETWORK_CONFIG"),driver.mac(),0x7365786f735f3736));
+                        if matches!(driver.model(), link::Kind::Usb) {
+                            if let Some(engine) = transport.as_mut() {
+                                let _ = web.ensure_attached(engine);
+                            }
+                            sex_pdx::serial_record!("[sexnet.usb.dhcp.start]");
+                        }
                         let gateway=network_config.expect("BOOT_NETWORK_CONFIG").gateway;
                         sex_pdx::serial_record!("[sexnet.route.ready] gateway={}.{}.{}.{} default=1 routes=1 route_capacity={} neighbors={} discovery_ms=1000 expiry_ms=60000 heap=0 authority=held_boot_nic",gateway[0],gateway[1],gateway[2],gateway[3],sex_net::ROUTE_CAPACITY,sex_net::NEIGHBOR_CAPACITY);
                         sex_pdx::serial_record!("[sexnet.transport.ready] implementation=smoltcp0.14.0 flows=1 rx=4096 tx=4096 turn=256 port=46076 no_std=1 heap=0 diagnostic_listener=1 predictable_seed=1 app_network=0 dns=0 http=0 tls=0");
@@ -961,8 +972,31 @@ pub extern "C" fn _start() -> ! {
         if req.type_id==sex_pdx::config::schema::keychain::NET_OP{if req.caller_pd as u32==sex_pdx::config::schema::keychain::FILES_PD{web.keychain_grant(req.arg0,req.arg1,req.arg2);}continue}
         if app_custody.is_retired(req.caller_pd) {continue}
         if req.type_id==sex_pdx::wifi_status::OP{
-            // The desktop's view of Wi-Fi (Spindle's `wifi`): one word, answered at once.
-            pdx_reply(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
+            use sex_pdx::wifi_status as ws;
+            let caller = req.caller_pd as u32;
+            let desktop = caller == 3 || caller == 6 || sex_pdx::app_catalog::SPINDLE_TARGETS.contains(&caller);
+            let reply = if desktop {
+                match req.arg0 {
+                    ws::PORTAL_STATE => web.portal_state_word(),
+                    ws::PORTAL_URL => web.portal_url_part(req.arg1),
+                    ws::PORTAL_PROBE if caller != 6 => {
+                        let _ = web.start_portal_probe(transport.as_mut(), sex_pdx::get_ticks());
+                        web.portal_state_word()
+                    }
+                    ws::LINK_INFO => {
+                        let usb_up = ethernet.as_ref().is_some_and(|l| matches!(l, link::Link::Usb(_)) && l.active());
+                        let eth_up = ethernet.as_ref().is_some_and(|l| !matches!(l, link::Link::Usb(_)) && l.active());
+                        let active = if wifi_transport { ws::LINK_WIFI }
+                            else if usb_up { ws::LINK_USB_TETHER }
+                            else if eth_up { ws::LINK_ETHERNET }
+                            else { ws::LINK_NONE };
+                        let flags = ((usb_up as u64) << 8) | ((wifi_up as u64) << 9) | ((eth_up as u64) << 10);
+                        ws::TAG | (active as u64) | flags
+                    }
+                    _ => wifi::request(wifi.as_mut(), caller, req.arg0, req.arg1, req.arg2, sex_pdx::get_ticks()),
+                }
+            } else { ws::REFUSED };
+            pdx_reply(req.caller_pd, reply);
             continue;
         }
         if req.type_id==sex_pdx::network_time::OP{

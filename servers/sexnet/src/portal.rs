@@ -54,16 +54,25 @@ impl LoginUrl {
     };
 
     /// Copies up to [`MAX_URL_LEN`] bytes from `s` into an inline [`LoginUrl`].
+    /// Only accepts `http://` or `https://` URLs with no control chars or script delimiters.
     pub fn from_str_trunc(s: &str) -> Self {
         let trimmed = s.trim();
-        let raw = trimmed.as_bytes();
-        let n = if raw.len() > MAX_URL_LEN {
+        let bytes = trimmed.as_bytes();
+        let is_http = bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://");
+        let is_https = bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://");
+        if !(is_http || is_https) {
+            return Self::EMPTY;
+        }
+        if bytes.iter().any(|&b| b < 0x21 || b >= 0x7f || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`')) {
+            return Self::EMPTY;
+        }
+        let n = if bytes.len() > MAX_URL_LEN {
             MAX_URL_LEN
         } else {
-            raw.len()
+            bytes.len()
         };
         let mut out = Self::EMPTY;
-        out.bytes[..n].copy_from_slice(&raw[..n]);
+        out.bytes[..n].copy_from_slice(&bytes[..n]);
         out.len = n as u16;
         out
     }
@@ -184,8 +193,30 @@ impl PortalDetector {
         next
     }
 
+    /// Evaluates an RFC 8952 Captive Portal API (`application/captive+json`) payload.
+    /// Does not execute scripts or bypass TLS; extracts only `captive` bool and sanitized `user-portal-url`.
+    pub fn analyze_captive_api_json(&mut self, json: &[u8], now_ms: u64) -> PortalState {
+        let next = match parse_captive_api_json(json) {
+            Some((true, url)) => PortalState::CaptivePortal { login_url: url },
+            Some((false, _)) => PortalState::Online,
+            None => PortalState::Offline,
+        };
+        self.probes_run = self.probes_run.saturating_add(1);
+        self.last_probe_ms = now_ms;
+        if next == PortalState::Offline {
+            self.consecutive_offline = self.consecutive_offline.saturating_add(1);
+        } else {
+            self.consecutive_offline = 0;
+        }
+        if next != self.state {
+            self.state = next;
+            self.last_transition_ms = now_ms;
+        }
+        next
+    }
+
     /// Parses a raw HTTP/1.x response buffer (`"HTTP/1.1 302 Found\r\n..."`)
-    /// and classifies it.
+    /// and classifies it. Supports RFC 8952 `application/captive+json` bodies as well.
     pub fn analyze_raw_http(&mut self, raw: &[u8], now_ms: u64) -> PortalState {
         let Some((status, location, body)) = parse_http_response(raw) else {
             return self.analyze_probe(
@@ -197,6 +228,9 @@ impl PortalDetector {
                 now_ms,
             );
         };
+        if status == 200 && parse_captive_api_json(body).is_some() {
+            return self.analyze_captive_api_json(body, now_ms);
+        }
         self.analyze_probe(
             &ProbeResponse {
                 status,
@@ -365,6 +399,68 @@ fn parse_http_response(raw: &[u8]) -> Option<(u16, Option<&str>, &[u8])> {
         }
     }
     Some((status, location, body))
+}
+
+/// RFC 8952 Captive Portal API (`application/captive+json`) zero-heap parser.
+/// Returns `Some((captive, sanitized_user_portal_url))`.
+pub fn parse_captive_api_json(json: &[u8]) -> Option<(bool, LoginUrl)> {
+    let captive_idx = find_subslice(json, b"\"captive\"")?;
+    let after_key = trim_ascii_bytes(&json[captive_idx + 9..]);
+    let after_colon = trim_ascii_bytes(after_key.strip_prefix(b":")?);
+    let captive = if after_colon.starts_with(b"true") {
+        true
+    } else if after_colon.starts_with(b"false") {
+        false
+    } else {
+        return None;
+    };
+    let url = if let Some(u_idx) = find_subslice(json, b"\"user-portal-url\"") {
+        let rest = trim_ascii_bytes(&json[u_idx + 17..]);
+        let rest = trim_ascii_bytes(rest.strip_prefix(b":")?);
+        if let Some(quoted) = rest.strip_prefix(b"\"") {
+            if let Some(end) = quoted.iter().position(|&b| b == b'"') {
+                core::str::from_utf8(&quoted[..end])
+                    .map(LoginUrl::from_str_trunc)
+                    .unwrap_or(LoginUrl::EMPTY)
+            } else {
+                LoginUrl::EMPTY
+            }
+        } else {
+            LoginUrl::EMPTY
+        }
+    } else {
+        LoginUrl::EMPTY
+    };
+    Some((captive, url))
+}
+
+/// RFC 8910 DHCPv4 Option 114 (Captive-Portal URI) parser from raw DHCP options bytes.
+/// Returns `Some(None)` for `urn:ietf:params:capport:unrestricted` (open internet),
+/// `Some(Some(url))` for a sanitized captive portal URL, or `None` if absent.
+pub fn parse_dhcp_opt114(options: &[u8]) -> Option<Option<LoginUrl>> {
+    let mut at = 0usize;
+    while at < options.len() {
+        let code = options[at];
+        if code == 0 {
+            at += 1;
+            continue;
+        }
+        if code == 255 {
+            break;
+        }
+        let len = *options.get(at + 1)? as usize;
+        let val = options.get(at + 2..at + 2 + len)?;
+        if code == 114 {
+            let uri = core::str::from_utf8(val).ok()?.trim();
+            if uri.eq_ignore_ascii_case("urn:ietf:params:capport:unrestricted") {
+                return Some(None);
+            }
+            let sanitized = LoginUrl::from_str_trunc(uri);
+            return if sanitized.is_empty() { None } else { Some(Some(sanitized)) };
+        }
+        at += 2 + len;
+    }
+    None
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1036,5 +1132,50 @@ mod tests {
         assert!(arb.forget_ssid("SSID-a"));
         assert!(!arb.is_trusted_ssid("SSID-a"));
         assert_eq!(arb.trusted_ssid_count(), MAX_TRUSTED_SSIDS - 1);
+    }
+
+    #[test]
+    fn rfc8952_captive_api_and_url_sanitization_and_dhcp_opt114() {
+        let mut det = PortalDetector::new_204();
+        let api_captive = br#"HTTP/1.1 200 OK
+Content-Type: application/captive+json
+
+{"captive": true, "user-portal-url": "https://portal.airport.example/login", "seconds-remaining": 1800}"#;
+        assert_eq!(
+            det.analyze_raw_http(api_captive, 100),
+            PortalState::CaptivePortal {
+                login_url: LoginUrl::from_str_trunc("https://portal.airport.example/login")
+            }
+        );
+
+        let api_open = br#"{"captive": false, "venue-info-url": "https://airport.example/"}"#;
+        assert_eq!(det.analyze_captive_api_json(api_open, 200), PortalState::Online);
+
+        // Dangerous script/file schemes must be stripped to EMPTY while still flagging CaptivePortal.
+        let xss = b"HTTP/1.1 302 Found\r\nLocation: javascript:alert(1)\r\n\r\n";
+        assert_eq!(
+            det.analyze_raw_http(xss, 300),
+            PortalState::CaptivePortal { login_url: LoginUrl::EMPTY }
+        );
+
+        // RFC 8910 DHCP Option 114
+        let uri = b"https://wifi.cafe.example/auth";
+        let mut opts = [0u8; 64];
+        opts[0] = 114;
+        opts[1] = uri.len() as u8;
+        opts[2..2 + uri.len()].copy_from_slice(uri);
+        opts[2 + uri.len()] = 255;
+        assert_eq!(
+            parse_dhcp_opt114(&opts),
+            Some(Some(LoginUrl::from_str_trunc("https://wifi.cafe.example/auth")))
+        );
+
+        let unres = b"urn:ietf:params:capport:unrestricted";
+        let mut opts2 = [0u8; 64];
+        opts2[0] = 114;
+        opts2[1] = unres.len() as u8;
+        opts2[2..2 + unres.len()].copy_from_slice(unres);
+        opts2[2 + unres.len()] = 255;
+        assert_eq!(parse_dhcp_opt114(&opts2), Some(None));
     }
 }

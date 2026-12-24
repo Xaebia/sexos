@@ -29,16 +29,39 @@ pub const STATUS_SAE_HASH_TO_ELEMENT: u16 = 126;
 const SUITE_CCMP: [u8; 4] = [0x00, 0x0f, 0xac, 4];
 const SUITE_TKIP: [u8; 4] = [0x00, 0x0f, 0xac, 2];
 const SUITE_BIP_CMAC: [u8; 4] = [0x00, 0x0f, 0xac, 6];
+const AKM_8021X: [u8; 4] = [0x00, 0x0f, 0xac, 1];
 const AKM_PSK: [u8; 4] = [0x00, 0x0f, 0xac, 2];
+const AKM_FT_8021X: [u8; 4] = [0x00, 0x0f, 0xac, 3];
+const AKM_8021X_SHA256: [u8; 4] = [0x00, 0x0f, 0xac, 5];
+const AKM_PSK_SHA256: [u8; 4] = [0x00, 0x0f, 0xac, 6];
 const AKM_SAE: [u8; 4] = [0x00, 0x0f, 0xac, 8];
+const AKM_FT_SAE: [u8; 4] = [0x00, 0x0f, 0xac, 9];
+const AKM_8021X_SUITE_B: [u8; 4] = [0x00, 0x0f, 0xac, 11];
+const AKM_8021X_SUITE_B_192: [u8; 4] = [0x00, 0x0f, 0xac, 12];
+const AKM_SAE_EXT_KEY: [u8; 4] = [0x00, 0x0f, 0xac, 24];
+const WFA_OUI: [u8; 3] = [0x50, 0x6f, 0x9a];
+const WFA_TYPE_TRANSITION_DISABLE: u8 = 0x20;
 const RSN_MFPR: u16 = 1 << 6;
 const RSN_MFPC: u16 = 1 << 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Security { Open, Wpa2Personal, Wpa3Personal, Wpa3Transition, Unsupported }
+pub enum Security { Open, Wpa2Personal, Wpa3Personal, Wpa3Transition, Wpa2Enterprise, Wpa3Enterprise, Unsupported }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Rsn { pub group_ccmp: bool, pub pairwise_ccmp: bool, pub psk: bool, pub sae: bool, pub mfpc: bool, pub mfpr: bool }
+pub struct Rsn {
+    pub group_ccmp: bool,
+    pub pairwise_ccmp: bool,
+    pub psk: bool,
+    pub psk_sha256: bool,
+    pub sae: bool,
+    pub ft_sae: bool,
+    pub sae_ext_key: bool,
+    pub eap: bool,
+    pub eap_sha256: bool,
+    pub eap_suite_b: bool,
+    pub mfpc: bool,
+    pub mfpr: bool,
+}
 
 pub fn parse_rsn(body: &[u8]) -> Option<Rsn> {
     if body.len() < 2 || u16::from_le_bytes([body[0], body[1]]) != 1 { return None; }
@@ -60,7 +83,13 @@ pub fn parse_rsn(body: &[u8]) -> Option<Rsn> {
     for _ in 0..count {
         let suite = body.get(at..at + 4)?;
         if suite == AKM_PSK { r.psk = true; }
+        if suite == AKM_PSK_SHA256 { r.psk_sha256 = true; }
         if suite == AKM_SAE { r.sae = true; }
+        if suite == AKM_FT_SAE { r.ft_sae = true; }
+        if suite == AKM_SAE_EXT_KEY { r.sae_ext_key = true; }
+        if suite == AKM_8021X || suite == AKM_FT_8021X { r.eap = true; }
+        if suite == AKM_8021X_SHA256 { r.eap_sha256 = true; }
+        if suite == AKM_8021X_SUITE_B || suite == AKM_8021X_SUITE_B_192 { r.eap_suite_b = true; }
         at += 4;
     }
     if let Some(caps) = body.get(at..at + 2) {
@@ -72,9 +101,15 @@ pub fn parse_rsn(body: &[u8]) -> Option<Rsn> {
 }
 
 impl Rsn {
+    pub fn any_sae(&self) -> bool { self.sae || self.ft_sae || self.sae_ext_key }
+    pub fn any_psk(&self) -> bool { self.psk || self.psk_sha256 }
+    pub fn any_eap(&self) -> bool { self.eap || self.eap_sha256 || self.eap_suite_b }
     pub fn security(&self) -> Security {
         if !self.pairwise_ccmp { return Security::Unsupported; }
-        match (self.psk, self.sae) {
+        if self.any_eap() && !self.any_psk() && !self.any_sae() {
+            return if self.eap_suite_b || (self.eap_sha256 && self.mfpr) { Security::Wpa3Enterprise } else { Security::Wpa2Enterprise };
+        }
+        match (self.any_psk(), self.any_sae()) {
             (true, true) => Security::Wpa3Transition,
             (false, true) => Security::Wpa3Personal,
             (true, false) => Security::Wpa2Personal,
@@ -83,6 +118,10 @@ impl Rsn {
     }
 }
 
+/// Selected RSN AKM for our own association request and EAPOL message 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnAkm { Psk, PskSha256, Sae, FtSae, SaeExtKey, Eap, EapSha256 }
+
 /// The RSN element we put in the association request and EAPOL message 2.
 /// WPA3 always asks for protected management frames (MFPR). WPA2 leaves them off, as
 /// wpa_supplicant does by default (`pmf=0`): offered on the x17's WPA2/WPA3 router,
@@ -90,6 +129,10 @@ impl Rsn {
 /// and our plain ADDBA response was dropped. The router then sent A-MPDUs that the
 /// firmware never block-acked, and unicast to the x17 stopped after ~19 frames.
 pub fn own_rsn(sae: bool, out: &mut [u8; 32]) -> usize {
+    own_rsn_akm(if sae { OwnAkm::Sae } else { OwnAkm::Psk }, sae, out)
+}
+
+pub fn own_rsn_akm(akm: OwnAkm, mfp: bool, out: &mut [u8; 32]) -> usize {
     let mut n = 0;
     let mut put = |bytes: &[u8]| { out[n..n + bytes.len()].copy_from_slice(bytes); n += bytes.len(); };
     put(&[48, 0]);
@@ -98,10 +141,19 @@ pub fn own_rsn(sae: bool, out: &mut [u8; 32]) -> usize {
     put(&1u16.to_le_bytes());
     put(&SUITE_CCMP);
     put(&1u16.to_le_bytes());
-    put(if sae { &AKM_SAE } else { &AKM_PSK });
-    let caps = if sae { RSN_MFPC | RSN_MFPR } else { 0 };
+    let suite = match akm {
+        OwnAkm::Psk => &AKM_PSK,
+        OwnAkm::PskSha256 => &AKM_PSK_SHA256,
+        OwnAkm::Sae => &AKM_SAE,
+        OwnAkm::FtSae => &AKM_FT_SAE,
+        OwnAkm::SaeExtKey => &AKM_SAE_EXT_KEY,
+        OwnAkm::Eap => &AKM_8021X,
+        OwnAkm::EapSha256 => &AKM_8021X_SHA256,
+    };
+    put(suite);
+    let caps = if mfp { RSN_MFPC | RSN_MFPR } else { 0 };
     put(&caps.to_le_bytes());
-    if sae {
+    if mfp {
         put(&0u16.to_le_bytes()); // no PMKIDs
         put(&SUITE_BIP_CMAC);
     }
@@ -137,6 +189,8 @@ pub struct Bss {
     pub beacon_interval: u16,
     pub capability: u16,
     pub h2e: bool,
+    /// WFA WPA3 Transition Disable indication observed in Beacon/ProbeResp.
+    pub transition_disabled: bool,
     /// Basic (required) rates the AP named, as rate-index bits: CCK 1, 2, 5.5, 11
     /// Mb/s in bits 0..4, OFDM 6..54 Mb/s in bits 0..8 (`join::ack_rates` reads them).
     pub basic_cck: u8,
@@ -155,6 +209,19 @@ pub const OFDM_RATES: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
 impl Bss {
     pub fn ssid(&self) -> &[u8] { &self.ssid[..self.ssid_len as usize] }
     pub fn rsn_element(&self) -> &[u8] { &self.rsn_element[..self.rsn_element_len as usize] }
+
+    /// Extracts offered AKMs from this BSS for `wpa3_sae::negotiate_akm`.
+    pub fn offered_akms<'a>(&self, buf: &'a mut [crate::wpa3_sae::OfferedAkm; 8]) -> &'a [crate::wpa3_sae::OfferedAkm] {
+        use crate::wpa3_sae::OfferedAkm;
+        let mut n = 0;
+        if self.rsn.ft_sae { buf[n] = OfferedAkm::FtSae; n += 1; }
+        if self.rsn.sae_ext_key { buf[n] = OfferedAkm::SaeExtKey; n += 1; }
+        if self.rsn.sae { buf[n] = OfferedAkm::Sae; n += 1; }
+        if self.rsn.psk_sha256 { buf[n] = OfferedAkm::Wpa2PskSha256; n += 1; }
+        if self.rsn.psk { buf[n] = OfferedAkm::Wpa2Psk; n += 1; }
+        if self.security == Security::Open { buf[n] = OfferedAkm::Open; n += 1; }
+        &buf[..n]
+    }
 }
 
 /// Reads a beacon or probe response (full frame including the 24-byte header).
@@ -165,7 +232,7 @@ pub fn parse_bss(frame: &[u8]) -> Option<Bss> {
     let mut bss = Bss { bssid: frame[16..22].try_into().unwrap(), ssid: [0; 32], ssid_len: 0, channel: 0,
         security: Security::Open, rsn: Rsn::default(), rsn_element: [0; 64], rsn_element_len: 0,
         beacon_interval: u16::from_le_bytes([frame[32], frame[33]]),
-        capability: u16::from_le_bytes([frame[34], frame[35]]), h2e: false,
+        capability: u16::from_le_bytes([frame[34], frame[35]]), h2e: false, transition_disabled: false,
         basic_cck: 0, basic_ofdm: 0, rates: 0, dtim_period: 0, peer: crate::ax::Peer::default() };
     let privacy = bss.capability & 0x0010 != 0;
     let mut has_rsn = false;
@@ -194,6 +261,9 @@ pub fn parse_bss(frame: &[u8]) -> Option<Bss> {
                 bss.rsn = parse_rsn(body).unwrap_or_default();
             }
             244 => bss.h2e = body.first().is_some_and(|b| b & (1 << 5) != 0), // RSNXE: SAE hash-to-element
+            221 if body.len() >= 5 && body[..3] == WFA_OUI && body[3] == WFA_TYPE_TRANSITION_DISABLE => {
+                if body[4] & 1 != 0 { bss.transition_disabled = true; }
+            }
             _ => {}
         }
     }

@@ -266,6 +266,7 @@ members = [
     "crates/vellum-edit",
     "crates/loom-core",
     "crates/loom-remote",
+    "crates/sex-share",
     "crates/aftercare-core",
     "apps/corset",
     "crates/moan-core",

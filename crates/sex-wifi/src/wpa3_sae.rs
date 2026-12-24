@@ -619,6 +619,64 @@ pub fn negotiate_akm(
     }
 }
 
+/// Fixed-capacity FIFO cache of SSIDs pinned to WPA3-only after observing a
+/// WPA3-only BSS or a WFA Transition Disable indication.
+pub struct Wpa3PinCache {
+    ssids: [[u8; 32]; 16],
+    lens: [u8; 16],
+    count: usize,
+    next_slot: usize,
+}
+
+impl Wpa3PinCache {
+    pub const fn new() -> Self {
+        Self { ssids: [[0; 32]; 16], lens: [0; 16], count: 0, next_slot: 0 }
+    }
+
+    pub fn is_pinned(&self, ssid: &[u8]) -> bool {
+        (0..self.count).any(|k| &self.ssids[k][..self.lens[k] as usize] == ssid)
+    }
+
+    pub fn pin(&mut self, ssid: &[u8]) {
+        if ssid.is_empty() || ssid.len() > 32 || self.is_pinned(ssid) {
+            return;
+        }
+        let slot = self.next_slot % self.ssids.len();
+        self.ssids[slot][..ssid.len()].copy_from_slice(ssid);
+        self.lens[slot] = ssid.len() as u8;
+        self.next_slot = (self.next_slot + 1) % self.ssids.len();
+        if self.count < self.ssids.len() {
+            self.count += 1;
+        }
+    }
+
+    /// Evaluates a scanned BSS against this pin cache and WPA3 downgrade rules.
+    /// Returns `Ok(true)` to use SAE, `Ok(false)` for unpinned legacy Open/WPA2,
+    /// or `Err(SaeError)` when a downgrade or missing MFP policy is violated.
+    pub fn evaluate_bss(&self, bss: &crate::ieee80211::Bss) -> Result<bool, SaeError> {
+        let pinned = self.is_pinned(bss.ssid());
+        if pinned && matches!(bss.security, crate::ieee80211::Security::Open | crate::ieee80211::Security::Wpa2Personal) {
+            return Err(SaeError::DowngradeRejected);
+        }
+        let mut akm_buf = [OfferedAkm::Open; 8];
+        let offered = bss.offered_akms(&mut akm_buf);
+        let offer = ApSecurityOffer {
+            offered_akms: offered,
+            mfp_capable: bss.rsn.mfpc,
+            mfp_required: bss.rsn.mfpr,
+            transition_disabled: bss.transition_disabled || pinned,
+        };
+        let policy = if bss.security == crate::ieee80211::Security::Wpa3Personal || bss.transition_disabled || pinned {
+            SecurityPolicy::Wpa3Only
+        } else if bss.security == crate::ieee80211::Security::Wpa3Transition {
+            SecurityPolicy::Wpa3Transition
+        } else {
+            return Ok(false);
+        };
+        negotiate_akm(policy, &offer).map(|akm| akm.is_wpa3_sae())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

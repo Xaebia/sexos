@@ -574,6 +574,9 @@ impl Usb {
     fn set(&mut self, i: usize, rt: u8, req: u8, value: u16, index: u16) -> Result<u32, Failure> {
         self.get(i, rt, req, value, index, 0, 0)
     }
+    fn control_out(&mut self, i: usize, rt: u8, req: u8, value: u16, index: u16, phys: u64, len: u16) -> Result<u32, Failure> {
+        self.get(i, rt, req, value, index, phys, len)
+    }
 
     /// Clear the input context and set its add flags; fill the slot context.
     fn input_context(&self, i: usize, add: u32, entries: u32) {
