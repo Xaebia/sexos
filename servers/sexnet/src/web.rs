@@ -76,28 +76,48 @@ struct SecureResolve {
 /// One flow of the service: who holds it (and under which of their own numbers) and,
 /// when encrypted, its TLS session and the wire bytes still to send. `listening` is the
 /// port a listening flow listens on.
-struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, out: [u8; 1400], out_at: usize, out_len: usize }
+struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, last_active_at: Option<u64>, tls_started_at: Option<u64>, out: [u8; 1400], out_at: usize, out_len: usize }
 impl Slot {
     /// A slot for a new flow. Its TLS session, when it has one, sizes its own queues.
-    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, out: [0; 1400], out_at: 0, out_len: 0 }) }
+    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, last_active_at: None, tls_started_at: None, out: [0; 1400], out_at: 0, out_len: 0 }) }
     /// Moves encrypted bytes between flow `i` and its session.
-    fn pump(&mut self, i: usize, engine: &mut Engine<'static>) {
+    fn pump(&mut self, i: usize, engine: &mut Engine<'static>, now: u64) {
         let Some(tls) = self.tls.as_mut() else { return };
+        let mut moved = false;
         for _ in 0..4 {
             let mut chunk = [0u8; 1400];
             let room = tls.wire_room().min(chunk.len());
             let mut drained = false;
             if room > 0 {
-                match engine.open_receive(i, &mut chunk[..room]) { Ok(0) | Err(_) => drained = true, Ok(n) => tls.offer_wire(&chunk[..n]) }
+                match engine.open_receive(i, &mut chunk[..room]) {
+                    Ok(0) | Err(_) => drained = true,
+                    Ok(n) => { tls.offer_wire(&chunk[..n]); moved = true; }
+                }
             }
             // Closed only once the flow holds nothing more for the session.
             if drained && matches!(engine.open_state(i), OpenState::PeerClosed | OpenState::Closed) { tls.peer_closed(); }
             tls.poll();
-            if self.out_at == self.out_len { self.out_len = tls.take_wire(&mut self.out); self.out_at = 0; }
+            if self.out_at == self.out_len {
+                self.out_len = tls.take_wire(&mut self.out);
+                self.out_at = 0;
+                if self.out_len > 0 { moved = true; }
+            }
             if self.out_at < self.out_len {
-                if let Ok(n) = engine.open_send(i, &self.out[self.out_at..self.out_len]) { self.out_at += n; }
+                match engine.open_send(i, &self.out[self.out_at..self.out_len]) {
+                    Ok(n) => {
+                        self.out_at += n;
+                        if n > 0 { moved = true; }
+                    }
+                    Err(_) => {
+                        // Peer closed/reset while encrypted bytes remained staged: drop them
+                        // so neither pump nor active() retains a dead flow forever.
+                        self.out_at = 0;
+                        self.out_len = 0;
+                    }
+                }
             }
         }
+        if moved { self.last_active_at = Some(now); }
         // What the site agreed to, once per session: the version, suite and key exchange.
         if !self.told && tls.stage() == Stage::Ready {
             self.told = true;
@@ -114,6 +134,8 @@ impl Slot {
         self.told_closed = false;
         self.tls = None;
         self.host.clear();
+        self.last_active_at = None;
+        self.tls_started_at = None;
         self.out_at = 0; self.out_len = 0;
         if let Some(e) = engine { e.open_close(i); }
     }
@@ -252,7 +274,28 @@ impl Service {
         self.tls_cache = tls_cache;
     }
     pub fn busy(&self) -> bool { self.slots.iter().any(|s| s.tls.is_some()) || self.secure_resolve.is_some() }
-    fn pump_secure_resolve(&mut self, engine: &mut Engine<'static>) {
+    /// Whether any open-internet flow (plain HTTP or TLS) or lookup needs prompt
+    /// servicing. Idle listeners, quiet keep-alive flows, and flows, handshakes,
+    /// or lookups stalled past `RESOLVE_HOLD_TICKS` return `false` so Wi-Fi still
+    /// enters `WIFI_IDLE_TICKS`.
+    pub fn active(&self, engine: &Engine<'_>, now: u64) -> bool {
+        let resolving_fresh = self.resolving.is_some_and(|(_, at)| now.saturating_sub(at) < RESOLVE_HOLD_TICKS);
+        if resolving_fresh
+            && self.secure_resolve.as_ref().is_none_or(|sr| sr.phase != SecurePhase::Done)
+        {
+            return true;
+        }
+        self.slots.iter().enumerate().any(|(i, s)| {
+            if s.owner.is_none() { return false; }
+            let recent = s.last_active_at.is_some_and(|at| now.saturating_sub(at) < RESOLVE_HOLD_TICKS);
+            let tls_handshake = s.tls.as_ref().is_some_and(|t| t.stage() == Stage::Handshake)
+                && s.tls_started_at.is_some_and(|at| now.saturating_sub(at) < RESOLVE_HOLD_TICKS);
+            let tls_pending = s.out_at < s.out_len
+                && matches!(engine.open_state(i), OpenState::Opening | OpenState::Open);
+            tls_handshake || (recent && (tls_pending || engine.open_flow_active(i)))
+        })
+    }
+    fn pump_secure_resolve(&mut self, engine: &mut Engine<'static>, now: u64) {
         let Some(mut sr) = self.secure_resolve.take() else { return };
         let flow = sr.flow;
         match sr.phase {
@@ -270,6 +313,8 @@ impl Service {
                     if let Some(session) = started {
                         let slot = &mut self.slots[flow];
                         slot.tls = Some(session);
+                        slot.tls_started_at = Some(now);
+                        slot.last_active_at = Some(now);
                         slot.told = false;
                         self.tls_used = true;
                         sr.phase = SecurePhase::Handshake;
@@ -340,8 +385,8 @@ impl Service {
     }
     /// Moves encrypted bytes between the flows and their sessions, each turn of the service.
     pub fn pump(&mut self, engine: &mut Engine<'static>, now: u64) {
-        for (i, slot) in self.slots.iter_mut().enumerate() { slot.pump(i, engine); }
-        self.pump_secure_resolve(engine);
+        for (i, slot) in self.slots.iter_mut().enumerate() { slot.pump(i, engine, now); }
+        self.pump_secure_resolve(engine, now);
         if self.attached {
             let sockets = &mut self.sockets;
             let mut take = |e: &mut Engine<'static>| -> Option<usize> {
@@ -696,9 +741,10 @@ impl Service {
                 };
                 let slot = &mut self.slots[i];
                 slot.tls = None; slot.host.clear();
+                slot.tls_started_at = None;
                 slot.out_at = 0; slot.out_len = 0;
                 match started {
-                    Ok(session) => { slot.tls = Some(session); slot.host = host.as_bytes().to_ascii_lowercase(); slot.told = false; self.tls_used = true; w::reply(seq, w::OK, 0) }
+                    Ok(session) => { slot.tls = Some(session); slot.host = host.as_bytes().to_ascii_lowercase(); slot.tls_started_at = Some(now); slot.last_active_at = Some(now); slot.told = false; self.tls_used = true; w::reply(seq, w::OK, 0) }
                     Err(_) => w::reply(seq, w::FAILED, 0),
                 }
             }
@@ -733,10 +779,12 @@ impl Service {
                 let port = if kind == w::CONNECT { value as u16 } else { u16::try_from(value).unwrap_or(0) };
                 let slot = &mut self.slots[i];
                 slot.tls = None; slot.host.clear();
+                slot.tls_started_at = None;
                 slot.out_at = 0; slot.out_len = 0;
                 let Some(to) = to.filter(|_| port != 0) else { slot.free(i, Some(engine)); return w::reply(seq, w::INVALID, 0) };
                 match engine.open_connect(i, to, port) { Ok(()) => {
                     self.slots[i].connect_at = sex_pdx::get_ticks().max(1);
+                    self.slots[i].last_active_at = Some(now);
                     // Spindle's flows (the tether) may idle for minutes between commands.
                     if index < spindles.len() { engine.open_keep_alive(i, true); }
                     w::reply(seq, w::OK, 0)
@@ -745,6 +793,7 @@ impl Service {
             w::LISTEN => {
                 let slot = &mut self.slots[i];
                 slot.tls = None; slot.host.clear();
+                slot.tls_started_at = None;
                 slot.out_at = 0; slot.out_len = 0;
                 let port = u16::try_from(value).unwrap_or(0);
                 match engine.open_listen(i, port) {
@@ -763,6 +812,7 @@ impl Service {
                 if engine.open_listen(j, port).is_err() { return w::reply(seq, w::FAILED, 0); }
                 self.slots[j].owner = Some((who, number)); self.slots[j].listening = port;
                 self.slots[i].owner = Some((who, new)); self.slots[i].listening = 0;
+                self.slots[i].last_active_at = Some(now);
                 if let Some((a, p)) = engine.open_peer(i) { put(region, a); region[17..19].copy_from_slice(&p.to_be_bytes()); }
                 // A server may think for minutes before it answers (Zebra writing a reply),
                 // and its client sends nothing meanwhile: keep-alives keep the 30 s
@@ -770,7 +820,7 @@ impl Service {
                 engine.open_keep_alive(i, true);
                 w::reply(seq, w::OK, 0)
             }
-            w::SHUTDOWN => { engine.open_shutdown(i); w::reply(seq, w::OK, 0) }
+            w::SHUTDOWN => { self.slots[i].last_active_at = Some(now); engine.open_shutdown(i); w::reply(seq, w::OK, 0) }
             w::STATE if self.slots[i].tls.is_some() => {
                 let drained = self.slots[i].tls.as_ref().is_some_and(|t| t.drained());
                 w::reply(seq, w::OK, if drained { w::STATE_PEER_CLOSED } else { w::STATE_OPEN })
@@ -819,6 +869,7 @@ impl Service {
                 // All of it or nothing, so the caller never resends half a key.
                 if tls.send_room() < filled.len() { leeloo_keychain::wipe(&mut filled); return w::reply(seq, w::WAIT, 0); }
                 let sent = tls.send(&filled);
+                if sent > 0 { slot.last_active_at = Some(now); }
                 leeloo_keychain::wipe(&mut filled);
                 self.grants.swap_remove(k);
                 sex_pdx::serial_record!("[net.keychain.filled] target={} flow={} sent={}", who.pd, number, sent);
@@ -832,14 +883,20 @@ impl Service {
                     // A session whose task has ended takes nothing more (a kept connection
                     // the site closed): fail, so the caller starts over on a new one.
                     if !matches!(tls.stage(), Stage::Handshake | Stage::Ready) { return w::reply(seq, w::FAILED, 0); }
-                    return w::reply(seq, w::OK, tls.send(&region[..take]) as u32);
+                    let n = tls.send(&region[..take]);
+                    if n > 0 { self.slots[i].last_active_at = Some(now); }
+                    return w::reply(seq, w::OK, n as u32);
                 }
-                match engine.open_send(i, &region[..take]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => { self.note_closed(i, engine); w::reply(seq, w::FAILED, 0) } }
+                match engine.open_send(i, &region[..take]) { Ok(n) => { if n > 0 { self.slots[i].last_active_at = Some(now); } w::reply(seq, w::OK, n as u32) }, Err(_) => { self.note_closed(i, engine); w::reply(seq, w::FAILED, 0) } }
             }
             w::RECEIVE => {
                 let len = (value as usize).min(w::REGION_BYTES);
-                if let Some(tls) = self.slots[i].tls.as_mut() { return w::reply(seq, w::OK, tls.receive(&mut region[..len]) as u32); }
-                match engine.open_receive(i, &mut region[..len]) { Ok(n) => w::reply(seq, w::OK, n as u32), Err(_) => w::reply(seq, w::FAILED, 0) }
+                if let Some(tls) = self.slots[i].tls.as_mut() {
+                    let n = tls.receive(&mut region[..len]);
+                    if n > 0 { self.slots[i].last_active_at = Some(now); }
+                    return w::reply(seq, w::OK, n as u32);
+                }
+                match engine.open_receive(i, &mut region[..len]) { Ok(n) => { if n > 0 { self.slots[i].last_active_at = Some(now); } w::reply(seq, w::OK, n as u32) }, Err(_) => w::reply(seq, w::FAILED, 0) }
             }
             w::CLOSE => { self.slots[i].free(i, Some(engine)); w::reply(seq, w::OK, 0) }
             _ => w::reply(seq, w::INVALID, 0),

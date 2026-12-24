@@ -48,6 +48,7 @@ crates = [
   "apps/nvkpin/Cargo.toml",
   "apps/organza-check/Cargo.toml",
   "apps/bobbinrun/Cargo.toml",
+  "apps/gpufault/Cargo.toml",
   "apps/ozakirun/Cargo.toml",
   "apps/bobbinsuite/Cargo.toml",
   "apps/hello/Cargo.toml",
@@ -359,6 +360,15 @@ manifest = "apps/bobbinrun/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/bobbinrun"
 dest_artifact = "iso_root/programs/bobbinrun"
 
+# gpufault: faults the RTX on purpose, to show that a fault stays its own program's (`run gpufault`, RTX entry only).
+[[stage]]
+id = "build_gpufault"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/gpufault/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/gpufault"
+dest_artifact = "iso_root/programs/gpufault"
+
 # ozakirun: FP64-accurate GEMM from integer residue products (Ozaki II) on the RTX (`run ozakirun`, RTX entry only).
 [[stage]]
 id = "build_ozakirun"
@@ -556,6 +566,7 @@ target = "x86_64-sex-app.json"
 manifest = "apps/web/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/web"
 dest_artifact = "iso_root/programs/kaleidoscope"
+also_scan = "target/x86_64-sex-app/release/solitaire target/x86_64-sex-app/release/chess target/x86_64-sex-app/release/maze target/x86_64-sex-app/release/chess3d target/x86_64-sex-app/release/pinball"
 
 # Video and sound (sex-media). Without a built FFmpeg (scripts/build_ffmpeg.sh) it
 # builds but refuses every file.

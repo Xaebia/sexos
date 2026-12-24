@@ -5681,7 +5681,7 @@ pub extern "C" fn _start() -> ! {
                     if msg.caller_pd == 3 && look::set_look(msg.arg0, msg.arg1, theme) {
                         settings_current |= theme != 0 && msg.arg2 & look::SETTINGS_CURRENT != 0;
                         needs_full_redraw = true;
-                        sex_pdx::serial_record!("[display.look] wallpaper={} night={}", msg.arg0, msg.arg1);
+                        sex_pdx::serial_record!("[display.look] wallpaper={} night={} scheduled={} now={}", msg.arg0, msg.arg1 & !look::NIGHT_SCHEDULED, (msg.arg1 & look::NIGHT_SCHEDULED != 0) as u8, look::night_level());
                         // A new theme: bar, chrome, menus and cards all repaint in it.
                         if desk_theme::refresh() { apply_desk_theme(); desktop_widgets::restyle(); }
                     }
@@ -5973,6 +5973,16 @@ pub extern "C" fn _start() -> ! {
                         match handle_civil_clock_update(&mut bar,msg.caller_pd,msg.caller_task,[msg.arg0,msg.arg1,msg.arg2],raw_ticks){
                             Ok((silkbar_model::civil_clock::Applied::New,changed))=>{
                                 needs_top_strip_redraw|=changed;
+                                // Night light on the evening schedule follows the bar clock's local time.
+                                if bar.civil_clock.state()==silkbar_model::civil_clock::State::Snapshot{
+                                    let seconds=bar.civil_clock.seconds() as i64;
+                                    let (offset,_)=sex_time::zone::zone(sex_pdx::clock_zone::zone()).offset_at(seconds);
+                                    let minute=((seconds+offset as i64).rem_euclid(86_400)/60) as u16;
+                                    if sex_pdx::desktop_look::at_local_minute(minute){
+                                        needs_full_redraw=true;
+                                        sex_pdx::serial_record!("[display.night.schedule] minute={} level={}",minute,sex_pdx::desktop_look::night_level());
+                                    }
+                                }
                                 let source_known=matches!(bar.civil_clock.state(),silkbar_model::civil_clock::State::Snapshot|silkbar_model::civil_clock::State::Unavailable|silkbar_model::civil_clock::State::Rollback);
                                 sex_pdx::serial_record!("[sexdisplay.clock.civil.applied] pd={} task={} sequence={} state={:?} seconds={} high_water={} stale=0 source_known={} source={} precision={} snapshot_only=1 pixels=unconfirmed repaint={}",msg.caller_pd,msg.caller_task,bar.civil_clock.sequence(),bar.civil_clock.state(),bar.civil_clock.seconds(),bar.civil_clock.high_water(),source_known as u8,if source_known{"q35_cmos_utc"}else{"unknown"},source_known as u8,changed as u8);
                             },

@@ -2,6 +2,8 @@
 // Host unit tests for `servers/sexfiles/src/program_cache.rs`.
 extern crate alloc;
 
+#[path = "../servers/sexfiles/src/elastic_cache.rs"]
+mod elastic_cache;
 #[path = "../servers/sexfiles/src/program_cache.rs"]
 mod program_cache;
 

@@ -512,10 +512,12 @@ pub fn init() {
     }
     // NVK: program rows and Spindle call the GPU service, which checks the sender per op.
     if sexgpu_id!=0 {
-        for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)) {
-            let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_GPU_ROUTE_SUBJECT");
-            assert!(pd.find_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT as u32).is_none(),"BOOT_PROGRAM_GPU_COLLISION");
-            pd.grant_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));
+        // Shell names the front program there (nvidia_gpu::FRONT_OP), through a slot of its own.
+        let callers=sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)).map(|i|(i.target,sex_pdx::nvidia_gpu::SWEEP_SLOT));
+        for (target,slot) in callers.chain((silkshell_id!=0).then_some((silkshell_id,sex_pdx::nvidia_gpu::SHELL_FRONT_SLOT))) {
+            let pd=crate::ipc::DOMAIN_REGISTRY.get(target).expect("BOOT_GPU_ROUTE_SUBJECT");
+            assert!(pd.find_capability(slot as u32).is_none(),"BOOT_PROGRAM_GPU_COLLISION");
+            pd.grant_capability(slot,crate::capability::CapabilityData::Domain(sexgpu_id));
         }
     }
     // Shell's route to the network service for program runs, and Files' routes to the

@@ -60,6 +60,7 @@ pub mod display_dma;
 pub mod display_notifier;
 pub mod display_ramht;
 pub mod display_vram;
+pub mod doorbell;
 pub mod elf;
 pub mod external_vas;
 pub mod falcon;
