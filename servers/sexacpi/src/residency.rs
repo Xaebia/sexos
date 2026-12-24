@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Ring-3 C-State Residency, Idle-Length History, and Sensor Telemetry Tracker.
+//! Ring-3 C-State Residency, Idle-Length History, and Sensor History Helpers.
 //!
-//! Evicted from `kernel/src/hal/acpi.rs` (Kintsugi Seam 4 Slice 1) so the kernel
-//! keeps only minimal ring-0 hardware mechanism (MWAIT entry, privileged RDMSR
-//! readout, fixed FADT power/reset/SCI), while SMT physical-core deduplication,
-//! multi-window residency deltas, per-core C7 delta banks, idle-length outlier
-//! history, and rolling sensor history live and run in ring-3 `sexacpi`.
+//! Pure-math, zero-heap, `#![no_std]`-compatible ring-3 aggregation, delta,
+//! outlier-filtered idle-interval prediction, and rolling sensor history module.
+//! Prepared for a future additive `FW_RESIDENCY` ABI op so ring-0 `hal/acpi.rs`
+//! can eventually hand raw MSR snapshots to ring-3 `sexacpi` without fabricating
+//! residency from wall-clock polls.
 //!
-//! Zero-heap, `#![no_std]`-compatible, and standalone host-testable:
+//! Standalone host-testable:
 //! `rustc --edition=2021 --test -C overflow-checks=on servers/sexacpi/src/residency.rs`.
 
 /// Maximum logical cores tracked for per-core residency & C7 delta banks.
@@ -18,8 +18,6 @@ pub const MAX_CSTATES: usize = 6;
 pub const IDLE_HISTORY_SAMPLES: usize = 8;
 /// Ring buffer depth for timestamped sensor history.
 pub const SENSOR_HISTORY_CAP: usize = 32;
-/// Minimum interval (ticks / ms) between periodic residency summary emissions.
-pub const SUMMARY_INTERVAL_MS: u64 = 30_000;
 
 /// One logical CPU's core-scoped C-state residency MSR reading (0x3FC/0x3FD/0x3FE).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,21 +114,29 @@ impl Default for ResidencySnapshot {
 
 impl ResidencySnapshot {
     /// Builds a snapshot from raw per-core samples plus package residency counters.
+    /// Indexes `per_core_c7` by `s.core_id as usize` (guarded `< MAX_CORES`), so
+    /// sparse or out-of-order core sample slices map to their true logical core slot.
     pub fn from_samples(
         tick_ms: u64,
         samples: &[CoreResidencySample],
         pkg: [u64; 5],
     ) -> Self {
         let agg = aggregate_physical_cores(samples);
-        let online = samples.len().min(MAX_CORES);
         let mut per_core_c7 = [0u64; MAX_CORES];
-        for (i, s) in samples.iter().take(online).enumerate() {
-            per_core_c7[i] = s.c7;
+        let mut online_cores = 0usize;
+        for s in samples {
+            let id = s.core_id as usize;
+            if id < MAX_CORES {
+                per_core_c7[id] = s.c7;
+                if id + 1 > online_cores {
+                    online_cores = id + 1;
+                }
+            }
         }
         Self {
             tick_ms,
             cores: agg.active_phys_cores,
-            online_cores: online,
+            online_cores,
             core_c3: agg.core_c3,
             core_c6: agg.core_c6,
             core_c7: agg.core_c7,
@@ -191,7 +197,7 @@ impl ResidencyDelta {
     }
 }
 
-/// Stateful ring-3 residency delta tracker (evicted from kernel `PREV_RESIDENCY` / `PREV_CORE_C7`).
+/// Stateful residency delta tracker for genuine hardware MSR snapshots.
 pub struct ResidencyTracker {
     prev: Option<ResidencySnapshot>,
     samples_recorded: u64,
@@ -209,7 +215,7 @@ impl ResidencyTracker {
         self.samples_recorded = self.samples_recorded.saturating_add(1);
         let prev = self.prev.replace(cur)?;
         let mut d_per_core_c7 = [0u64; MAX_CORES];
-        let online = cur.online_cores.min(MAX_CORES);
+        let online = cur.online_cores.max(prev.online_cores).min(MAX_CORES);
         for i in 0..online {
             d_per_core_c7[i] = cur.per_core_c7[i].saturating_sub(prev.per_core_c7[i]);
         }
@@ -233,8 +239,8 @@ impl ResidencyTracker {
     }
 }
 
-/// Recent idle-interval length history with outlier-dropping variance filter
-/// (evicted from kernel 64-core `IDLE_HISTORY`).
+/// Recent idle-interval length history with overflow-safe (`u128`) outlier-dropping
+/// variance filter.
 #[derive(Clone, Copy, Debug)]
 pub struct IdleHistory {
     us: [u32; IDLE_HISTORY_SAMPLES],
@@ -260,37 +266,35 @@ impl IdleHistory {
     }
 
     /// Typical recent interval in microseconds when samples cluster tightly;
-    /// drops up to 3 longest outliers (menu-governor style).
+    /// drops up to 3 longest outliers (menu-governor style). Uses `u128` variance
+    /// arithmetic so extreme `u32::MAX` samples never overflow.
     pub fn typical_us(&self) -> Option<u32> {
         if self.filled < IDLE_HISTORY_SAMPLES {
             return None;
         }
         let mut limit = u32::MAX;
         for _ in 0..3 {
-            let (mut n, mut sum, mut max) = (0u64, 0u64, 0u32);
+            let (mut n, mut sum, mut max) = (0u128, 0u128, 0u32);
             for &v in self.us.iter().filter(|v| **v <= limit) {
                 n += 1;
-                sum += v as u64;
+                sum += v as u128;
                 if v > max {
                     max = v;
                 }
             }
-            if n < (IDLE_HISTORY_SAMPLES as u64 * 3) / 4 {
+            if n < (IDLE_HISTORY_SAMPLES as u128 * 3) / 4 {
                 return None;
             }
             let avg = sum / n;
-            let var = self
-                .us
-                .iter()
-                .filter(|v| **v <= limit)
-                .map(|&v| {
-                    let d = v as i64 - avg as i64;
-                    (d * d) as u64
-                })
-                .sum::<u64>()
-                / n;
-            if var <= 400 || avg.saturating_mul(avg) > 36u64.saturating_mul(var) {
-                return Some(avg as u32);
+            let avg_u32 = avg as u32;
+            let mut var_sum = 0u128;
+            for &v in self.us.iter().filter(|v| **v <= limit) {
+                let d = v.abs_diff(avg_u32) as u128;
+                var_sum += d * d;
+            }
+            let var = var_sum / n;
+            if var <= 400 || avg * avg > 36 * var {
+                return Some(avg_u32);
             }
             limit = max.saturating_sub(1);
         }
@@ -312,7 +316,7 @@ impl CStateDesc {
     }
 }
 
-/// Ordered inventory of MWAIT C-states that `sexacpi` registered with the kernel.
+/// Ordered inventory of MWAIT C-states discovered by `sexacpi`.
 #[derive(Clone, Copy, Debug)]
 pub struct CStateInventory {
     states: [CStateDesc; MAX_CSTATES],
@@ -366,11 +370,9 @@ impl CStateInventory {
         latency_limit_us: u32,
     ) -> Option<usize> {
         let predicted = history.typical_us().map_or(until_us, |t| t.min(until_us));
-        self.states[..self.len]
-            .iter()
-            .rposition(|s| {
-                s.target_residency_us() <= predicted && (s.latency_us as u32) <= latency_limit_us
-            })
+        self.states[..self.len].iter().rposition(|s| {
+            s.target_residency_us() <= predicted && (s.latency_us as u32) <= latency_limit_us
+        })
     }
 }
 
@@ -516,7 +518,10 @@ impl SensorHistory {
         }
 
         let headroom_dk = match (latest.critical_dk, latest.hottest_dk) {
-            (Some(c), Some(h)) => Some(c as i32 - h as i32),
+            (Some(c), Some(h)) => {
+                let diff = c as i64 - h as i64;
+                Some(diff.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+            }
             _ => None,
         };
         let battery_delta_pct = match (first_bat, last_bat) {
@@ -540,126 +545,6 @@ impl SensorHistory {
     }
 }
 
-/// Combined ring-3 telemetry engine wired into `servers/sexacpi/src/main.rs`.
-pub struct TelemetryEngine {
-    pub cstates: CStateInventory,
-    pub idle_history: IdleHistory,
-    pub residency: ResidencyTracker,
-    pub sensors: SensorHistory,
-    last_tick_ms: u64,
-    last_emit_ms: u64,
-    cumulative_idle_us: u64,
-}
-
-/// Snapshot returned when [`TelemetryEngine::observe`] decides a summary should be logged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TelemetryReport {
-    pub cstate_count: usize,
-    pub deepest_kind: u8,
-    pub deepest_latency_us: u16,
-    pub recommended_idx: Option<usize>,
-    pub typical_interval_us: Option<u32>,
-    pub deepest_pkg_state: u8,
-    pub c7_bank0_sum: u64,
-    pub summary: SensorSummary,
-}
-
-impl TelemetryEngine {
-    pub const fn new() -> Self {
-        Self {
-            cstates: CStateInventory::new(),
-            idle_history: IdleHistory::new(),
-            residency: ResidencyTracker::new(),
-            sensors: SensorHistory::new(),
-            last_tick_ms: 0,
-            last_emit_ms: 0,
-            cumulative_idle_us: 0,
-        }
-    }
-
-    pub fn register_cstate(&mut self, kind: u8, latency_us: u16, hint: u32) -> bool {
-        self.cstates.add(CStateDesc {
-            kind,
-            latency_us,
-            hint,
-        })
-    }
-
-    /// Feeds one periodic ring-3 sensor & poll-interval observation. Returns a
-    /// [`TelemetryReport`] on AC/lid transitions or every [`SUMMARY_INTERVAL_MS`].
-    pub fn observe(
-        &mut self,
-        now_ms: u64,
-        rec: SensorRecord,
-        latency_limit_us: u32,
-    ) -> Option<TelemetryReport> {
-        let dt_ms = if self.last_tick_ms == 0 {
-            0
-        } else {
-            now_ms.saturating_sub(self.last_tick_ms)
-        };
-        self.last_tick_ms = now_ms;
-
-        if dt_ms > 0 {
-            let dt_us = dt_ms.saturating_mul(1000).min(u32::MAX as u64) as u32;
-            self.idle_history.record(dt_us);
-            self.cumulative_idle_us = self.cumulative_idle_us.saturating_add(dt_us as u64);
-        }
-
-        let sample = [CoreResidencySample {
-            core_id: 0,
-            phys_core_id: 0,
-            c3: 0,
-            c6: self.cumulative_idle_us,
-            c7: self.cumulative_idle_us,
-        }];
-        let snap = ResidencySnapshot::from_samples(
-            now_ms,
-            &sample,
-            [0, 0, self.cumulative_idle_us, 0, 0],
-        );
-        let delta = self.residency.record(snap);
-        let summary = self.sensors.record(rec);
-
-        let due = summary.ac_changed
-            || summary.lid_changed
-            || self.last_emit_ms == 0
-            || now_ms.saturating_sub(self.last_emit_ms) >= SUMMARY_INTERVAL_MS;
-        if !due {
-            return None;
-        }
-        self.last_emit_ms = now_ms;
-
-        let deepest = self.cstates.deepest();
-        let recommended_idx = self.cstates.recommend(
-            &self.idle_history,
-            dt_ms.saturating_mul(1000).min(u32::MAX as u64) as u32,
-            latency_limit_us,
-        );
-        let (deepest_pkg_state, c7_bank0_sum) = match delta {
-            Some(d) => (
-                d.deepest_pkg_state(),
-                d.c7_bank(0).iter().copied().fold(0u64, u64::saturating_add),
-            ),
-            None => (0, 0),
-        };
-
-        Some(TelemetryReport {
-            cstate_count: self.cstates.len(),
-            deepest_kind: deepest.map_or(1, |s| s.kind),
-            deepest_latency_us: deepest.map_or(1, |s| s.latency_us),
-            recommended_idx,
-            typical_interval_us: self.idle_history.typical_us(),
-            deepest_pkg_state,
-            c7_bank0_sum,
-            summary: SensorSummary {
-                samples: self.residency.samples_recorded(),
-                ..summary
-            },
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,13 +552,10 @@ mod tests {
     #[test]
     fn smt_dedup_takes_max_per_physical_core_and_skips_zero_rows() {
         let samples = [
-            // Physical core 0: two SMT siblings with slightly different timestamps.
             CoreResidencySample { core_id: 0, phys_core_id: 0, c3: 100, c6: 500, c7: 900 },
             CoreResidencySample { core_id: 1, phys_core_id: 0, c3: 120, c6: 480, c7: 950 },
-            // Physical core 1: one active, one zero (never idled yet).
             CoreResidencySample { core_id: 2, phys_core_id: 1, c3: 50, c6: 300, c7: 400 },
             CoreResidencySample { core_id: 3, phys_core_id: 1, c3: 0, c6: 0, c7: 0 },
-            // Unknown phys_core_id falls back to core_id.
             CoreResidencySample { core_id: 4, phys_core_id: u32::MAX, c3: 10, c6: 20, c7: 30 },
         ];
         let agg = aggregate_physical_cores(&samples);
@@ -725,6 +607,31 @@ mod tests {
     }
 
     #[test]
+    fn from_samples_indexes_sparse_and_out_of_order_core_ids() {
+        let mut tracker = ResidencyTracker::new();
+        let s1 = [
+            CoreResidencySample { core_id: 11, phys_core_id: 5, c3: 0, c6: 10, c7: 100 },
+            CoreResidencySample { core_id: 2, phys_core_id: 1, c3: 0, c6: 10, c7: 200 },
+            // Out-of-bounds core_id (>= MAX_CORES) must be ignored without panicking.
+            CoreResidencySample { core_id: 99, phys_core_id: 99, c3: 0, c6: 10, c7: 999 },
+        ];
+        let s2 = [
+            CoreResidencySample { core_id: 2, phys_core_id: 1, c3: 0, c6: 20, c7: 260 },
+            CoreResidencySample { core_id: 11, phys_core_id: 5, c3: 0, c6: 20, c7: 145 },
+        ];
+        let snap1 = ResidencySnapshot::from_samples(100, &s1, [0; 5]);
+        assert_eq!(snap1.online_cores, 12);
+        assert_eq!(snap1.per_core_c7[2], 200);
+        assert_eq!(snap1.per_core_c7[11], 100);
+        assert!(tracker.record(snap1).is_none());
+
+        let snap2 = ResidencySnapshot::from_samples(600, &s2, [0; 5]);
+        let d = tracker.record(snap2).unwrap();
+        assert_eq!(d.c7_bank(0), [0, 0, 60, 0, 0, 0, 0, 0]);
+        assert_eq!(d.c7_bank(1), [0, 0, 0, 45, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn residency_tracker_saturates_on_counter_reset() {
         let mut tracker = ResidencyTracker::new();
         let a = ResidencySnapshot {
@@ -759,20 +666,41 @@ mod tests {
         assert_eq!(inv.deepest().unwrap().hint, 0x60);
 
         let mut h = IdleHistory::new();
-        // Seven short ~100 us idles + one long outlier -> typical ~100 us -> HLT (None).
         for v in [100, 102, 98, 101, 950, 99, 100, 103] {
             h.record(v);
         }
         assert_eq!(h.typical_us(), Some(100));
         assert_eq!(inv.recommend(&h, 1000, u32::MAX), None);
 
-        // Steady ~420 us idles -> C8 (latency 200, residency 400) fits; C10 (460) does not.
         for v in [420, 418, 422, 419, 421, 420, 423, 417] {
             h.record(v);
         }
         assert_eq!(inv.recommend(&h, 1000, 500), Some(1));
-        // Performance latency cap (100 us) limits recommendation to C6 (index 0).
         assert_eq!(inv.recommend(&h, 1000, 100), Some(0));
+    }
+
+    #[test]
+    fn idle_history_handles_u32_max_outliers_without_overflow() {
+        // Two u32::MAX outliers dropped -> remaining six zeros cluster at 0.
+        let mut h1 = IdleHistory::new();
+        for v in [0, 0, 0, 0, 0, 0, u32::MAX, u32::MAX] {
+            h1.record(v);
+        }
+        assert_eq!(h1.typical_us(), Some(0));
+
+        // Four zeros and four u32::MAX -> cannot converge after dropping outliers.
+        let mut h2 = IdleHistory::new();
+        for v in [0, 0, 0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX] {
+            h2.record(v);
+        }
+        assert_eq!(h2.typical_us(), None);
+
+        // All u32::MAX -> zero variance, converges cleanly to u32::MAX.
+        let mut h3 = IdleHistory::new();
+        for _ in 0..IDLE_HISTORY_SAMPLES {
+            h3.record(u32::MAX);
+        }
+        assert_eq!(h3.typical_us(), Some(u32::MAX));
     }
 
     #[test]
@@ -815,45 +743,14 @@ mod tests {
         assert!(s2.lid_changed);
         assert_eq!(s2.ac_transitions, 1);
         assert_eq!(s2.lid_transitions, 1);
-    }
 
-    #[test]
-    fn telemetry_engine_rate_limits_and_fires_on_transitions() {
-        let mut eng = TelemetryEngine::new();
-        assert!(eng.register_cstate(2, 85, 0x20));
-        assert!(eng.register_cstate(3, 230, 0x60));
-
-        let base = SensorRecord {
-            tick_ms: 1000,
-            battery_percent: Some(50),
-            on_ac: Some(false),
-            lid_open: Some(true),
-            hottest_dk: Some(3182),
+        // Extreme hottest_dk > i32::MAX must clamp headroom cleanly without wrapping.
+        let s3 = hist.record(SensorRecord {
+            tick_ms: 3000,
+            hottest_dk: Some(u32::MAX),
             critical_dk: Some(3732),
             ..Default::default()
-        };
-        // First observation always emits.
-        let r0 = eng.observe(1000, base, 1500).expect("initial report");
-        assert_eq!(r0.cstate_count, 2);
-        assert_eq!(r0.deepest_kind, 3);
-
-        // Next observation 1s later without transition is rate-limited.
-        let mut steady = base;
-        steady.tick_ms = 2000;
-        assert!(eng.observe(2000, steady, 1500).is_none());
-
-        // AC transition emits immediately even inside SUMMARY_INTERVAL_MS.
-        let mut plugged = steady;
-        plugged.tick_ms = 3000;
-        plugged.on_ac = Some(true);
-        let r1 = eng.observe(3000, plugged, 1500).expect("ac transition report");
-        assert!(r1.summary.ac_changed);
-        assert_eq!(r1.deepest_pkg_state, 6);
-        assert!(r1.c7_bank0_sum > 0);
-
-        // Periodic emission after SUMMARY_INTERVAL_MS.
-        let mut later = plugged;
-        later.tick_ms = 33_000;
-        assert!(eng.observe(33_000, later, 1500).is_some());
+        });
+        assert_eq!(s3.headroom_dk, Some(i32::MIN));
     }
 }

@@ -41,28 +41,23 @@ fn pci_ecam(address: PciAddress, offset: u16) -> Option<usize> {
     let r = regions.iter().find(|r| r.segment == address.segment() && (r.bus_start..=r.bus_end).contains(&address.bus()))?;
     Some(r.phys_addr + (((address.bus() - r.bus_start) as usize) << 20 | (address.device() as usize) << 15 | (address.function() as usize) << 12) + offset as usize)
 }
+fn pci_mask(bytes: u8) -> u32 {
+    match bytes { 0 => 0, 1 => 0xFF, 2 => 0xFFFF, _ => u32::MAX }
+}
 fn pci_read(address: PciAddress, offset: u16, bytes: u8) -> u32 {
-    if let Some(at) = pci_ecam(address, offset) {
-        return unsafe { mmio_read(at, bytes) as u32 };
-    }
-    if address.segment() != 0 || offset >= 256 {
-        return u32::MAX;
-    }
+    if bytes == 0 { return 0; }
+    if let Some(at) = pci_ecam(address, offset) { return unsafe { mmio_read(at, bytes) as u32 }; }
+    if address.segment() != 0 || offset >= 256 { return u32::MAX; }
     // Legacy config ports only through the HAL's locked accessor.
     let word = unsafe { crate::hal::pci::pci_config_read(address.bus(), address.device(), address.function(), (offset & 0xFC) as u8) };
-    (word >> ((offset & 3) * 8)) & (u32::MAX >> (32 - bytes.min(4) as u32 * 8))
+    (word >> ((offset & 3) * 8)) & pci_mask(bytes)
 }
 fn pci_write(address: PciAddress, offset: u16, bytes: u8, value: u32) {
-    if let Some(at) = pci_ecam(address, offset) {
-        unsafe { mmio_write(at, bytes, value as u64) };
-        return;
-    }
-    if address.segment() != 0 || offset >= 256 {
-        return;
-    }
+    if bytes == 0 { return; }
+    if let Some(at) = pci_ecam(address, offset) { unsafe { mmio_write(at, bytes, value as u64) }; return; }
+    if address.segment() != 0 || offset >= 256 { return; }
     let (b, d, f, at) = (address.bus(), address.device(), address.function(), (offset & 0xFC) as u8);
-    let shift = (offset & 3) * 8;
-    let mask = u32::MAX >> (32 - bytes.min(4) as u32 * 8);
+    let (shift, mask) = ((offset & 3) * 8, pci_mask(bytes));
     unsafe {
         let old = if bytes == 4 { 0 } else { crate::hal::pci::pci_config_read(b, d, f, at) };
         crate::hal::pci::pci_config_write(b, d, f, at, (old & !(mask << shift)) | ((value & mask) << shift));
@@ -398,13 +393,12 @@ fn this_core() -> u32 {
 
 /// MWAIT states by exit latency (`sex_idle::Table`), written once at boot by `fw_idle`;
 /// packed for the lock-free idle path (`hint | latency_us << 8 | kind << 40`).
-/// Per-core idle-length history, SMT deduplication, and delta telemetry live in
-/// `servers/sexacpi/src/residency.rs`.
 static IDLE_STATES: spin::Mutex<sex_idle::Table> = spin::Mutex::new(sex_idle::Table::new());
 static IDLE_PACKED: [AtomicU64; sex_idle::MAX] = [const { AtomicU64::new(0) }; sex_idle::MAX];
 static IDLE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// Idle entries per state since boot (0 = HLT, then the table's latency order).
-static IDLE_USAGE: [AtomicU64; sex_idle::MAX + 1] = [const { AtomicU64::new(0) }; sex_idle::MAX + 1];
+/// Per core: recent idle lengths, and entries per state (0 = HLT, then the table's order).
+static IDLE_HISTORY: [spin::Mutex<sex_idle::History>; 64] = [const { spin::Mutex::new(sex_idle::History::new()) }; 64];
+static IDLE_USAGE: [[AtomicU64; sex_idle::MAX + 1]; 64] = [const { [const { AtomicU64::new(0) }; sex_idle::MAX + 1] }; 64];
 /// Longest exit latency each profile accepts (performance, balanced, saver), microseconds.
 const PROFILE_IDLE_LIMIT_US: [u32; 3] = [100, 1500, u32::MAX];
 #[repr(align(64))]
@@ -423,10 +417,16 @@ pub fn highest_perf(core: u32) -> u8 { HIGHEST_PERF.get(core as usize).map_or(0,
 fn note_highest(core: usize, highest: u64) {
     if let Some(p) = HIGHEST_PERF.get(core) { p.store(highest as u8, Ordering::Release); }
 }
+fn record_phys_core(core: usize) {
+    if core >= 64 { return; }
+    let phys = if max_leaf() >= 0xB { let l = cpuid(0xB, 0); if l.ebx != 0 { l.edx >> (l.eax & 0x1F) } else { core as u32 } } else { core as u32 };
+    PHYS_CORE_OF[core].store(phys, Ordering::Release);
+}
 
 /// Hands frequency choice to the CPU: Intel HWP or AMD CPPC, balanced bias. Per core.
 pub fn cpu_init_local() -> u64 {
     let core = crate::core_local::CoreLocal::get().core_id as usize;
+    record_phys_core(core);
     let mut flags = 0;
     if max_leaf() >= 6 {
         let eax = cpuid(6, 0).eax;
@@ -500,29 +500,39 @@ fn set_profile(p: u8) -> [u64; 5] {
     [w::OK, (msr != 0) as u64, 0, 0, 0]
 }
 
-/// The scheduler's idle: MWAIT into the deepest `_CST` state whose target residency
-/// (`2 * latency_us`) fits the time until the next timer event and profile latency cap,
-/// or HLT (C1). Interrupts wake it.
+/// The scheduler's idle: MWAIT into the C-state `sex_idle` picks for the time to the next
+/// tick and this core's recent idle lengths, or HLT (C1). Interrupts wake it.
 pub fn idle() {
     profile_apply_local();
     let core = (this_core() as usize) % 64;
     let n = IDLE_COUNT.load(Ordering::Acquire);
-    let until_us = crate::apic::until_tick_us();
+    let mut t = sex_idle::Table::new();
+    for p in IDLE_PACKED.iter().take(n) {
+        let v = p.load(Ordering::Relaxed);
+        t.add(sex_idle::State { hint: v as u32 & 0xFF, latency_us: (v >> 8) as u32, kind: (v >> 40) as u8 });
+    }
+    let before = crate::apic::until_tick_us();
     let limit = PROFILE_IDLE_LIMIT_US[PROFILE.load(Ordering::Relaxed) as usize % 3];
-    let pick = (0..n).rev().find_map(|i| {
-        let v = IDLE_PACKED[i].load(Ordering::Relaxed);
-        let lat = (v >> 8) as u32;
-        (lat.saturating_mul(2) <= until_us && lat <= limit).then_some((i, (v & 0xFF) as u32))
-    });
-    IDLE_USAGE[pick.map_or(0, |(i, _)| i + 1)].fetch_add(1, Ordering::Relaxed);
+    let pick = (!t.is_empty()).then(|| sex_idle::choose(&t, &IDLE_HISTORY[core].lock(), before, limit)).flatten();
+    IDLE_USAGE[core][pick.map_or(0, |i| i + 1)].fetch_add(1, Ordering::Relaxed);
+    // Phase 3 hook point: `tsc_deadline::arm_before_idle(...)` plugs in cleanly before entry.
     match pick {
         None => x86_64::instructions::interrupts::enable_and_hlt(),
-        Some((_, hint)) => {
+        Some(i) => {
             let line = &MONITOR_LINES[core].0[0] as *const AtomicU64;
             unsafe {
                 core::arch::asm!("monitor", in("rax") line, in("ecx") 0, in("edx") 0, options(nostack));
-                core::arch::asm!("sti", "mwait", in("eax") hint, in("ecx") 1, options(nostack));
+                core::arch::asm!("sti", "mwait", in("eax") t.states()[i].hint, in("ecx") 1, options(nostack));
             }
+        }
+    }
+    let after = crate::apic::until_tick_us();
+    let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
+    IDLE_HISTORY[core].lock().record(slept);
+    if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }
+    if is_intel_tigerlake() {
+        for (slot, msr) in CORE_RESIDENCY[core].iter().zip([0x3FCu32, 0x3FD, 0x3FE]) {
+            slot.store(unsafe { rdmsr(msr) }, Ordering::Relaxed);
         }
     }
 }
@@ -530,11 +540,15 @@ pub fn idle() {
 /// Idle entries per state over all cores since boot: `[hlt, table order...]`, and how many states.
 pub fn idle_usage() -> ([u64; sex_idle::MAX + 1], usize) {
     let mut sum = [0u64; sex_idle::MAX + 1];
-    for (i, c) in IDLE_USAGE.iter().enumerate() { sum[i] = c.load(Ordering::Relaxed); }
+    for core in IDLE_USAGE.iter() { for (i, c) in core.iter().enumerate() { sum[i] += c.load(Ordering::Relaxed); } }
     (sum, IDLE_COUNT.load(Ordering::Acquire))
 }
 
 static IS_TGL: AtomicU8 = AtomicU8::new(0);
+static PHYS_CORE_OF: [AtomicU32; 64] = [const { AtomicU32::new(u32::MAX) }; 64];
+static CORE_RESIDENCY: [[AtomicU64; 3]; 64] = [const { [const { AtomicU64::new(0) }; 3] }; 64];
+static PREV_RESIDENCY: spin::Mutex<Option<(u64, [u64; 8])>> = spin::Mutex::new(None);
+static PREV_CORE_C7: spin::Mutex<Option<[u64; 64]>> = spin::Mutex::new(None);
 static LAST_RESIDENCY_TICK: AtomicU64 = AtomicU64::new(0);
 fn is_intel_tigerlake() -> bool {
     match IS_TGL.load(Ordering::Relaxed) {
@@ -551,8 +565,7 @@ fn is_intel_tigerlake() -> bool {
     IS_TGL.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
     ok
 }
-/// Rate-limited ring-0 RDMSR readout of core (0x3FC..0x3FE) and package (PC2..PC10) residency.
-/// Multi-window deltas, SMT aggregation, and per-core history live in `servers/sexacpi/src/residency.rs`.
+/// Logs per-core (0x3FC/0x3FD/0x3FE) and package (PC2..PC10) residency MSRs plus deltas.
 fn log_idle_residency() {
     let n = IDLE_COUNT.load(Ordering::Acquire);
     let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
@@ -560,12 +573,38 @@ fn log_idle_residency() {
     if now.saturating_sub(prev) < 500 || LAST_RESIDENCY_TICK.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
     let (usage, _) = idle_usage();
     if is_intel_tigerlake() {
-        let cores = crate::smp::ONLINE.load(Ordering::Acquire).min(64);
-        let (c3, c6, c7, p2, p3, p6, p8, p10) = unsafe {
-            (rdmsr(0x3FC), rdmsr(0x3FD), rdmsr(0x3FE), rdmsr(0x60D), rdmsr(0x3F8), rdmsr(0x3F9), rdmsr(0x630), rdmsr(0x632))
-        };
+        let online = crate::smp::ONLINE.load(Ordering::Acquire).min(64) as usize;
+        let (mut phys_ids, mut phys_val, mut n_phys, mut cur_c7) = ([u32::MAX; 64], [[0u64; 3]; 64], 0usize, [0u64; 64]);
+        for c in 0..online {
+            let r = CORE_RESIDENCY[c].each_ref().map(|a| a.load(Ordering::Relaxed));
+            cur_c7[c] = r[2];
+            if (r[0] | r[1] | r[2]) == 0 { continue; }
+            let p = match PHYS_CORE_OF[c].load(Ordering::Acquire) { u32::MAX => c as u32, v => v };
+            if let Some(i) = phys_ids[..n_phys].iter().position(|&id| id == p) {
+                for k in 0..3 { phys_val[i][k] = phys_val[i][k].max(r[k]); }
+            } else {
+                phys_ids[n_phys] = p; phys_val[n_phys] = r; n_phys += 1;
+            }
+        }
+        let [c3, c6, c7] = phys_val[..n_phys].iter().fold([0u64; 3], |a, v| [a[0].saturating_add(v[0]), a[1].saturating_add(v[1]), a[2].saturating_add(v[2])]);
+        let [p2, p3, p6, p8, p10] = [0x60D, 0x3F8, 0x3F9, 0x630, 0x632].map(|m| unsafe { rdmsr(m) });
+        let cur = [c3, c6, c7, p2, p3, p6, p8, p10];
         serial_println!("[acpi.idle.residency] cores={} core_c3={} core_c6={} core_c7={} pkg_c2={} pkg_c3={} pkg_c6={} pkg_c8={} pkg_c10={} states={} entries={:?}",
-            cores, c3, c6, c7, p2, p3, p6, p8, p10, n, &usage[..=n]);
+            n_phys, c3, c6, c7, p2, p3, p6, p8, p10, n, &usage[..=n]);
+        if let Some((pt, pv)) = PREV_RESIDENCY.lock().replace((now, cur)) {
+            let d = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| cur[i].saturating_sub(pv[i]));
+            serial_println!("[acpi.idle.residency.delta] dt_ms={} d_core_c3={} d_core_c6={} d_core_c7={} d_pkg_c2={} d_pkg_c3={} d_pkg_c6={} d_pkg_c8={} d_pkg_c10={}",
+                now.saturating_sub(pt), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+        }
+        if let Some(pc7) = PREV_CORE_C7.lock().replace(cur_c7) {
+            let d = |c: usize| cur_c7[c].saturating_sub(pc7[c]);
+            serial_println!("[acpi.idle.residency.c7_0] c0={} c1={} c2={} c3={} c4={} c5={} c6={} c7={}",
+                d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
+            if online > 8 {
+                serial_println!("[acpi.idle.residency.c7_1] c8={} c9={} c10={} c11={} c12={} c13={} c14={} c15={}",
+                    d(8), d(9), d(10), d(11), d(12), d(13), d(14), d(15));
+            }
+        }
     } else if n > 0 {
         serial_println!("[acpi.idle.residency] states={} entries={:?}", n, &usage[..=n]);
     }
