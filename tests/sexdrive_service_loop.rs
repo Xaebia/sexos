@@ -6,7 +6,7 @@ use std::sync::{Mutex,mpsc};
 macro_rules! serial_println{($($t:tt)*)=>{}}
 include!(env!("SEXDRIVE_SERVICE_ABI_SOURCE"));
 pub mod power{pub const OP_DEVICE_SLEEP:u64=0x50F3;}
-pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;pub const BLOCK_SECOND:u64=11;pub const BLOCK_SECOND_READ:u64=12;}
+pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;pub const BLOCK_SECOND:u64=11;pub const BLOCK_SECOND_READ:u64=12;pub const BLOCK_SECOND_READ_RUNS:u64=13;}
 const SLOT_NVME_HOST:u64=0;const NVME_LBA_BYTES:u64=BLOCK_SECTOR_SIZE;const WRITE_PROOF_LBA:u64=2047;
 #[derive(Clone,Copy)]struct RegionView{virtual_address:u64}
 const READ:u8=1;const WRITE:u8=2;
@@ -25,6 +25,7 @@ type PdxMessage=Message;
 mod raid{
  use super::{fs,EFFECTS};
  pub fn second_drive(bring_up:bool)->u64{if bring_up{4096}else{1}}
+ pub fn second_drive_read_runs(_:usize,_:&dyn Fn(usize)->(u64,u64),_:u64,_:u64)->u64{0}
  pub fn second_drive_read(offset:u64,size:u64,va:u64)->u64{assert_eq!(va,0x400000);EFFECTS.lock().unwrap().device.push((fs::BLOCK_SECOND_READ,offset,size));0}
  pub fn second_asleep(){}
 }
@@ -42,6 +43,7 @@ const PAGE_SIZE:u64=4096;
 fn device_read(offset:u64,size:u64,address:u64)->u64{EFFECTS.lock().unwrap().device.push((BLOCK_READ_DEVICE,offset,size));0}
 // A direct read of a file in pieces: the run count and total bytes; the list is in the block buffer.
 fn device_read_runs(caller:u32,runs:u64,size:u64,address:u64)->u64{EFFECTS.lock().unwrap().device.push((fs::BLOCK_READ_DEVICE_RUNS,runs,size));0}
+fn with_runs(_:u32,_:u64,_:u64,_:u64,_:impl FnOnce(usize,&dyn Fn(usize)->(u64,u64))->u64)->u64{panic!("no run lists in these tests")}
 fn write_guard_allows(offset:u64,size:u64,slot:u64)->bool{slot==17&&size==512&&offset==400*512}
 fn nvme_write_one_block(offset:u64,size:u64,_src:u64)->u64{EFFECTS.lock().unwrap().device.push((BLOCK_WRITE,offset,size));0}
 fn nvme_write_readback_proof(_:u64,_:u64,_:u64)->u64{panic!("not a proof request")}

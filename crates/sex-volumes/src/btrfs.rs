@@ -425,6 +425,21 @@ fn zstd(packed: &[u8], ram: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+impl Btrfs {
+    /// A file's extent items that reach into `offset..end`, with where each starts in the file.
+    fn extent_items(&mut self, disk: &mut dyn Disk, p: Place, offset: u64, end: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        let t = self.tree(disk, p.tree)?;
+        let mut items = Vec::new();
+        self.walk(disk, t, (p.ino, EXTENT_DATA, offset), &mut |k, d| {
+            if k.0 < p.ino || (k.0 == p.ino && k.1 < EXTENT_DATA) { return Ok(true); }
+            if k.0 != p.ino || k.1 != EXTENT_DATA || k.2 >= end { return Ok(false); }
+            items.push((k.2, d.to_vec()));
+            Ok(true)
+        })?;
+        Ok(items)
+    }
+}
+
 impl Volume for Btrfs {
     fn format(&self) -> Format { Format::Btrfs }
     fn label(&self) -> String { self.label.clone() }
@@ -464,6 +479,31 @@ impl Volume for Btrfs {
         }
         Ok(out)
     }
+    fn extents(&mut self, disk: &mut dyn Disk, path: &[u8], offset: u64, len: u64) -> Result<Vec<(u64, u64)>> {
+        let p = self.lookup(disk, path)?;
+        let i = self.inode(disk, p)?;
+        if p.ino == EMPTY || i.mode & S_IFMT != S_IFREG { return Err(Error::Unsupported); }
+        let end = offset.saturating_add(len).min(i.size);
+        let (mut at, mut runs) = (offset, Vec::<(u64, u64)>::new());
+        for (file_at, d) in self.extent_items(disk, p, offset, end)? {
+            let h = get(&d, 0, 21)?;
+            if h[20] == 0 { break; }
+            let r = get(&d, 21, 32)?;
+            let (bytenr, ext_off, stop) = (le64(r, 0), le64(r, 16), file_at.saturating_add(le64(r, 24)).min(end));
+            if stop <= at { continue; }
+            // Only a regular piece, neither compressed nor encrypted, is on the disk as it is.
+            if h[20] != 1 || h[16] != 0 || h[17] != 0 || le16(h, 18) != 0 || bytenr == 0 || file_at > at { break; }
+            while at < stop {
+                let from = bytenr.checked_add(ext_off + (at - file_at)).ok_or(Error::Corrupt)?;
+                let (disk_at, room) = self.map(from)?;
+                let n = room.min(stop - at);
+                if n == 0 { return Err(Error::Corrupt); }
+                match runs.last_mut() { Some(last) if last.0 + last.1 == disk_at => last.1 += n, _ => runs.push((disk_at, n)) }
+                at += n;
+            }
+        }
+        Ok(runs)
+    }
     fn read(&mut self, disk: &mut dyn Disk, path: &[u8], offset: u64, buf: &mut [u8]) -> Result<usize> {
         let p = self.lookup(disk, path)?;
         let i = self.inode(disk, p)?;
@@ -474,15 +514,7 @@ impl Volume for Btrfs {
         let buf = &mut buf[..n];
         buf.fill(0);
         let end = offset + n as u64;
-        let t = self.tree(disk, p.tree)?;
-        let mut extents = Vec::new();
-        self.walk(disk, t, (p.ino, EXTENT_DATA, offset), &mut |k, d| {
-            if k.0 < p.ino || (k.0 == p.ino && k.1 < EXTENT_DATA) { return Ok(true); }
-            if k.0 != p.ino || k.1 != EXTENT_DATA || k.2 >= end { return Ok(false); }
-            extents.push((k.2, d.to_vec()));
-            Ok(true)
-        })?;
-        for (file_at, d) in extents {
+        for (file_at, d) in self.extent_items(disk, p, offset, end)? {
             let h = get(&d, 0, 21)?;
             let (ram, comp, enc, kind) = (le64(h, 8), h[16], h[17], h[20]);
             if enc != 0 || le16(h, 18) != 0 { return Err(Error::Unsupported); }

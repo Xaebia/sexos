@@ -77,6 +77,11 @@ pub const READ: u8 = 7;
 /// the reply value is the block count. Otherwise the answer is an ordinary READ's.
 pub const READ_DIRECT: u8 = 52;
 pub const DIRECT_DONE: u64 = 0x5345_5844_4952_4543;
+/// As the word after the address in a READ_DIRECT: this caller also takes files of
+/// other systems' volumes, which have no `block_sum`s. The answer then starts with this
+/// word instead of DIRECT_DONE, then the bytes read, and no sums: like an ordinary READ
+/// of such a volume, nothing but the drive's own error correction has checked them.
+pub const DIRECT_PLAIN: u64 = 0x5345_5850_4C41_494E;
 /// Most bytes one direct read moves.
 pub const DIRECT_MAX: u64 = 32 << 20;
 /// Largest single direct read Files sends SexDrive (`BLOCK_READ_DEVICE`): a whole
@@ -96,6 +101,8 @@ pub const BLOCK_READ_DEVICE_RUNS: u64 = 10;
 pub const BLOCK_SECOND: u64 = 11;
 /// BLOCK_READ, of the second drive.
 pub const BLOCK_SECOND_READ: u64 = 12;
+/// BLOCK_READ_DEVICE_RUNS, of the second drive (one run is fine too).
+pub const BLOCK_SECOND_READ_RUNS: u64 = 13;
 /// Most runs one BLOCK_READ_DEVICE_RUNS names: one per block of a DEVICE_RUN read.
 pub const DEVICE_RUNS_MAX: u64 = DEVICE_RUN / 4096;
 #[inline]

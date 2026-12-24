@@ -630,23 +630,11 @@ pub(crate) mod direct {
         let n = fs.block_map_with_scratch(id, offset / block, &mut map, scratch).ok()?;
         if n == 0 || fs.device().direct_offset(0).is_none() { return None; }
         let t1 = tsc();
-        let loan = match sex_pdx::dma_lend::lend_client(SLOT_BLOCK_BUFFER, client, va, n as u64 * block) {
-            Ok(loan) => loan,
-            // No IOMMU: never possible here. A refusal is about this buffer (not heap
-            // pages, a system service's memory): read it through the region.
-            Err(sex_pdx::dma_lend::NO_IOMMU) => { unsafe { FAILED = u32::MAX; } return None; }
-            Err(e) => {
-                unsafe {
-                    REFUSED = REFUSED.saturating_add(1);
-                    if REFUSED.is_power_of_two() { sex_pdx::serial_record!("[files.direct.refused] status={:#x} client={} times={}", e, client, REFUSED); }
-                }
-                return None;
-            }
-        };
+        let device_address = lend(client, va, n as u64 * block)?;
         let t2 = tsc();
         // The file's blocks as runs of side-by-side blocks on the disk.
         let runs = runs_of(&map[..n], |b| fs.device().direct_offset(b));
-        let mut status = runs.as_deref().map_or(u64::MAX, |r| read_runs(r, n as u64 * block, loan.device_address));
+        let mut status = runs.as_deref().map_or(u64::MAX, |r| read_runs(r, n as u64 * block, device_address));
         if status == u64::MAX {
             // One call per run: a SexDrive without run lists, or a list too long to send.
             let run_max = (sex_pdx::fs::DEVICE_RUN / block) as usize;
@@ -657,14 +645,12 @@ pub(crate) mod direct {
                 while end < n && end - k < run_max && map[end].0 == map[end - 1].0 + 1 { end += 1; }
                 let at = fs.device().direct_offset(map[k].0).unwrap_or(u64::MAX);
                 status = DiskFs::diskfs_block_call(sex_pdx::BLOCK_READ_DEVICE, at,
-                    (end - k) as u64 * block, loan.device_address + k as u64 * block);
+                    (end - k) as u64 * block, device_address + k as u64 * block);
                 k = end;
             }
         }
         let t3 = tsc();
-        if let Err(e) = sex_pdx::dma_lend::give_back_client(SLOT_BLOCK_BUFFER, loan.device_address) {
-            sex_pdx::serial_record!("[files.direct.return.err] status={:#x} device_address={:#x}", e, loan.device_address);
-        }
+        give_back(device_address);
         let t4 = tsc();
         unsafe {
             let s = &mut *core::ptr::addr_of_mut!(SPENT);
@@ -684,6 +670,86 @@ pub(crate) mod direct {
             }
         }
         Some(n as u32)
+    }
+    /// Lends a waiting program's buffer to SexDrive's devices; its device address.
+    fn lend(client: u32, va: u64, bytes: u64) -> Option<u64> {
+        match sex_pdx::dma_lend::lend_client(SLOT_BLOCK_BUFFER, client, va, bytes) {
+            Ok(loan) => Some(loan.device_address),
+            // No IOMMU: never possible here. A refusal is about this buffer (not heap
+            // pages, a system service's memory): read it through the region.
+            Err(sex_pdx::dma_lend::NO_IOMMU) => { unsafe { FAILED = u32::MAX; } None }
+            Err(e) => {
+                unsafe {
+                    REFUSED = REFUSED.saturating_add(1);
+                    if REFUSED.is_power_of_two() { sex_pdx::serial_record!("[files.direct.refused] status={:#x} client={} times={}", e, client, REFUSED); }
+                }
+                None
+            }
+        }
+    }
+    fn give_back(device_address: u64) {
+        if let Err(e) = sex_pdx::dma_lend::give_back_client(SLOT_BLOCK_BUFFER, device_address) {
+            sex_pdx::serial_record!("[files.direct.return.err] status={:#x} device_address={:#x}", e, device_address);
+        }
+    }
+    /// The direct read asked for also takes bytes without block sums (`w::DIRECT_PLAIN`).
+    static mut PLAIN: bool = false;
+    /// Takes that word out of the request: the region outlives the program that wrote it.
+    pub fn note_plain(data: &mut [u8]) {
+        let asked = unsafe { (*core::ptr::addr_of!(ASKED)).is_some() };
+        let Some(word) = data.get_mut(8..16).filter(|_| asked) else { return };
+        unsafe { PLAIN = word == w::DIRECT_PLAIN.to_le_bytes(); }
+        word.fill(0);
+    }
+    /// A direct read from a volume on the second drive: `extents(bytes)` says where at most
+    /// that many bytes lie on it. As `read`, but the volume has no block sums to hand over.
+    pub fn read_volume(client: u32, offset: u64, length: u64, data: &mut [u8], extents: impl FnOnce(u64) -> Option<Vec<(u64, u64)>>) -> Option<u32> {
+        if unsafe { !PLAIN || FAILED == u32::MAX || VOLUME_FAILED >= 4 } { return None; }
+        let va = u64::from_le_bytes(data[..8].try_into().ok()?);
+        let block = BLOCK as u64;
+        let want = length.min(w::DIRECT_MAX) / block * block;
+        if va == 0 || va % block != 0 || offset % block != 0 || want == 0 { return None; }
+        let mut runs = extents(want)?;
+        let bytes = whole_blocks(&mut runs);
+        if bytes == 0 { return None; }
+        let device_address = lend(client, va, bytes)?;
+        let status = send_runs(w::BLOCK_SECOND_READ_RUNS, &runs, bytes, device_address);
+        give_back(device_address);
+        // The ordinary read tries again and says so if the drive really fails.
+        if status != 0 {
+            unsafe { VOLUME_FAILED += 1; }
+            sex_pdx::serial_record!("[files.direct.volume.fallback] status={:#x} failures={}", status, unsafe { VOLUME_FAILED });
+            return None;
+        }
+        data[..8].copy_from_slice(&w::DIRECT_PLAIN.to_le_bytes());
+        data[8..16].copy_from_slice(&bytes.to_le_bytes());
+        unsafe {
+            VOLUME_READS += 1;
+            if VOLUME_READS.is_power_of_two() { sex_pdx::serial_record!("[files.direct.volume] reads={} bytes={} runs={} client={}", VOLUME_READS, bytes, runs.len(), client); }
+        }
+        Some((bytes / block) as u32)
+    }
+    static mut VOLUME_READS: u64 = 0;
+    /// Failures of the second drive, apart from the first one's.
+    static mut VOLUME_FAILED: u32 = 0;
+    /// Cuts `runs` to as many whole blocks as they hold in one run list, every run whole
+    /// sectors; the bytes left.
+    pub fn whole_blocks(runs: &mut Vec<(u64, u64)>) -> u64 {
+        let mut good = 0;
+        for r in runs.iter().take(w::DEVICE_RUNS_MAX as usize) {
+            if r.0 % 512 != 0 { break; }
+            good += 1;
+            if r.1 % 512 != 0 { break; }
+        }
+        runs.truncate(good);
+        let mut over = runs.iter().map(|r| r.1).sum::<u64>() % BLOCK as u64;
+        while over != 0 {
+            let Some(last) = runs.last_mut() else { break };
+            let cut = over.min(last.1);
+            (last.1, over) = (last.1 - cut, over - cut);
+            if last.1 == 0 { runs.pop(); }
+        }
+        runs.iter().map(|r| r.1).sum()
     }
     /// Runs (device byte offset, bytes) seen in direct reads, and reads sent as one list.
     static mut RUNS: u64 = 0;
@@ -706,16 +772,19 @@ pub(crate) mod direct {
     /// of the block buffer. u64::MAX: not sent, read run by run instead.
     fn read_runs(runs: &[(u64, u64)], bytes: u64, device_address: u64) -> u64 {
         if runs.len() < 2 || unsafe { NO_LISTS } || runs.len() as u64 > w::DEVICE_RUNS_MAX { return u64::MAX; }
+        let status = send_runs(w::BLOCK_READ_DEVICE_RUNS, runs, bytes, device_address);
+        if status == sex_pdx::BLOCK_ERR_BAD_CMD { unsafe { NO_LISTS = true; } return u64::MAX; }
+        if status != u64::MAX { unsafe { LISTED += 1; } }
+        status
+    }
+    fn send_runs(op: u64, runs: &[(u64, u64)], bytes: u64, device_address: u64) -> u64 {
         let Ok(buf) = super::Disk::buffer() else { return u64::MAX };
         let Some(list) = buf.get_mut(..runs.len() * 16) else { return u64::MAX };
         for (slot, (at, len)) in list.chunks_exact_mut(16).zip(runs) {
             slot[..8].copy_from_slice(&at.to_le_bytes());
             slot[8..].copy_from_slice(&len.to_le_bytes());
         }
-        let status = DiskFs::diskfs_block_call(w::BLOCK_READ_DEVICE_RUNS, runs.len() as u64, bytes, device_address);
-        if status == sex_pdx::BLOCK_ERR_BAD_CMD { unsafe { NO_LISTS = true; } return u64::MAX; }
-        unsafe { LISTED += 1; }
-        status
+        DiskFs::diskfs_block_call(op, runs.len() as u64, bytes, device_address)
     }
     fn note_failure(what: &str, status: u64) {
         unsafe {
@@ -2128,6 +2197,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     spelled[..spelled_len].copy_from_slice(&region[..spelled_len]);
     let (head, cache) = region.split_at_mut(w::CACHE_AT);
     let data = &mut head[w::PATH_BYTES..w::data_end(index)];
+    direct::note_plain(data);
     let Some(fs) = fs else {
         // No SexOS filesystem on this disk: only its own volumes under /media, read only,
         // plus read-only PREPARE for `/bin/<name>` served from `/media/<vol>/programs/<name>`.
