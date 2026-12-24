@@ -38,6 +38,7 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -61,7 +62,9 @@ _GITHUB_URL_RE = re.compile(
     r"^(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)"
     r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"
 )
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_SLUG_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/(?!\.{1,2}$)[A-Za-z0-9_.-]+$"
+)
 _HEX_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _C_ESCAPE_MAP = {
     "a": "\a",
@@ -138,11 +141,24 @@ def _require_int_not_bool(value: Any, field: str, *, min_value: int | None = Non
     return value
 
 
-def _require_finite_float(value: Any, field: str, *, min_value: float = 0.0) -> float:
+def _require_finite_float(
+    value: Any,
+    field: str,
+    *,
+    min_value: float = 0.0,
+    strictly_positive: bool = False,
+) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RadarError(f"invalid {field}: expected number, got {type(value).__name__}")
     num = float(value)
-    if not math.isfinite(num) or num < min_value:
+    if not math.isfinite(num):
+        raise RadarError(f"invalid {field}: {value!r}")
+    if num == 0.0:
+        num = 0.0
+    if strictly_positive:
+        if num <= 0.0:
+            raise RadarError(f"invalid {field}: must be > 0, got {value!r}")
+    elif num < min_value:
         raise RadarError(f"invalid {field}: {value!r}")
     return num
 
@@ -151,9 +167,20 @@ def _reject_nan_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant not allowed: {token}")
 
 
+def _parse_finite_json_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float overflow: {raw!r}")
+    return val
+
+
 def _json_loads_strict(text: str, source: str) -> Any:
     try:
-        return json.loads(text, parse_constant=_reject_nan_constant)
+        return json.loads(
+            text,
+            parse_constant=_reject_nan_constant,
+            parse_float=_parse_finite_json_float,
+        )
     except (json.JSONDecodeError, ValueError) as exc:
         raise RadarError(f"malformed JSON from {source}: {exc}") from exc
 
@@ -164,7 +191,10 @@ def _json_dumps_strict(data: Any) -> str:
 
 def _decode_json_pages(raw_text: str, source: str) -> list[Any]:
     """Decode either one JSON array or concatenated paginated JSON arrays."""
-    decoder = json.JSONDecoder(parse_constant=_reject_nan_constant)
+    decoder = json.JSONDecoder(
+        parse_constant=_reject_nan_constant,
+        parse_float=_parse_finite_json_float,
+    )
     idx = 0
     length = len(raw_text)
     items: list[Any] = []
@@ -210,31 +240,56 @@ def _tail(text: str, limit: int = 3) -> str:
     return " | ".join(lines[-limit:]) if lines else ""
 
 
+def _run_proc_bytes(
+    cmd: list[str],
+    cwd: Path,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    env: dict[str, str] | None = None,
+) -> tuple[int, bytes, bytes]:
+    """Run subprocess in a new session with shell=False and process-group timeout cleanup."""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            shell=False,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise RadarError(f"failed to execute {cmd[0]}: {exc}") from exc
+
+    try:
+        stdout_b, stderr_b = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout_b, stderr_b
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        try:
+            proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        raise RadarError(f"command timed out after {timeout:g}s: {' '.join(cmd)}") from exc
+
+
 def _run(
     cmd: list[str],
     cwd: Path,
     timeout: float = DEFAULT_TIMEOUT_S,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
-    """Run subprocess with shell=False and strict timeout; raise RadarError on OS/timeout failure."""
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            env=env,
-            shell=False,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        raise RadarError(f"command timed out after {timeout:g}s: {' '.join(cmd)}") from exc
-    except OSError as exc:
-        raise RadarError(f"failed to execute {cmd[0]}: {exc}") from exc
+    """Run subprocess safely returning decoded UTF-8 strings."""
+    rc, out_b, err_b = _run_proc_bytes(cmd, cwd, timeout=timeout, env=env)
+    return (
+        rc,
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
 
 
 def _run_bytes(
@@ -243,37 +298,39 @@ def _run_bytes(
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> tuple[int, bytes, str]:
     """Run subprocess returning raw stdout bytes for NUL-delimited parsing."""
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            capture_output=True,
-            timeout=timeout,
-            shell=False,
-            check=False,
-        )
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        return proc.returncode, proc.stdout, stderr
-    except subprocess.TimeoutExpired as exc:
-        raise RadarError(f"command timed out after {timeout:g}s: {' '.join(cmd)}") from exc
-    except OSError as exc:
-        raise RadarError(f"failed to execute {cmd[0]}: {exc}") from exc
+    rc, out_b, err_b = _run_proc_bytes(cmd, cwd, timeout=timeout)
+    return rc, out_b, err_b.decode("utf-8", errors="replace")
 
 
 def _read_regular_text_file(path: Path, label: str) -> str:
-    """Safely read a regular file (avoiding directories, FIFOs, and huge payloads)."""
+    """Safely open regular file with O_NOFOLLOW + fstat S_ISREG (rejecting symlinks/FIFOs)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        st = path.stat()
+        fd = os.open(path, flags)
     except OSError as exc:
         raise RadarError(f"cannot access {label} {path}: {exc}") from exc
-    if not stat.S_ISREG(st.st_mode):
-        raise RadarError(f"{label} is not a regular file: {path}")
-    if st.st_size > MAX_INPUT_BYTES:
-        raise RadarError(f"{label} exceeds max size ({st.st_size} > {MAX_INPUT_BYTES} bytes): {path}")
+
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RadarError(f"{label} is not a regular file: {path}")
+        if st.st_size > MAX_INPUT_BYTES:
+            raise RadarError(f"{label} exceeds max size ({st.st_size} > {MAX_INPUT_BYTES} bytes): {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1  # owned by fh now
+            raw_bytes = fh.read(MAX_INPUT_BYTES + 1)
+    except OSError as exc:
         raise RadarError(f"cannot read {label} {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw_bytes) > MAX_INPUT_BYTES:
+        raise RadarError(f"{label} exceeds max size ({len(raw_bytes)} > {MAX_INPUT_BYTES} bytes): {path}")
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RadarError(f"cannot decode {label} {path} as UTF-8: {exc}") from exc
 
 
 def _resolve_repo_root(repo_root_arg: Path | None) -> Path:
@@ -327,7 +384,10 @@ def resolve_github_repo(repo_root: Path, repo_arg: str | None, timeout: float) -
 
 def _ensure_no_symlink_escape(repo_root: Path, rel_segments: tuple[str, ...]) -> None:
     """Verify existing prefixes and target under `repo_root` do not escape via symlink."""
-    repo_real = repo_root.resolve()
+    try:
+        repo_real = repo_root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise RadarError(f"cannot resolve repository root {repo_root}: {exc}") from exc
     cur = repo_root
     for seg in rel_segments:
         cur = cur / seg
@@ -338,7 +398,10 @@ def _ensure_no_symlink_escape(repo_root: Path, rel_segments: tuple[str, ...]) ->
         except OSError as exc:
             raise RadarError(f"cannot inspect path {cur}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
-            resolved = cur.resolve()
+            try:
+                resolved = cur.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise RadarError(f"cannot resolve symlink {cur}: {exc}") from exc
             if not resolved.is_relative_to(repo_real):
                 raise RadarError(f"symlink escapes repository root: {cur} -> {resolved}")
 
@@ -351,8 +414,9 @@ def normalize_repo_path(
 ) -> NormalizedPath:
     """Normalize a repo-relative (or contained absolute) path safely.
 
-    Avoids the `.lstrip('./')` dotfile bug, detects `..` traversal escapes,
-    checks symlinks when `check_disk=True`, and tracks directory boundary state.
+    Avoids the `.lstrip('./')` dotfile bug, rejects Windows drive/UNC prefixes,
+    normalizes `\\` -> `/`, detects `..` traversal escapes, checks symlinks when
+    `check_disk=True`, and tracks directory boundary state.
     """
     if not isinstance(raw, str):
         raise RadarError(f"invalid path type: expected str, got {type(raw).__name__}")
@@ -360,30 +424,47 @@ def normalize_repo_path(
         raise RadarError("empty path is not allowed")
     if "\x00" in raw or "\n" in raw or "\r" in raw:
         raise RadarError(f"control character in path: {raw!r}")
+    if raw.startswith("\\\\"):
+        raise RadarError(f"UNC network path is not allowed: {raw!r}")
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        raise RadarError(f"Windows drive path is not allowed: {raw!r}")
 
-    had_trailing_slash = raw.endswith("/")
-    work = raw
+    work = raw.replace("\\", "/")
+    had_trailing_slash = work.endswith("/")
+    raw_parts = [p for p in work.split("/") if p != ""]
+    ends_with_dot_dir = bool(raw_parts and raw_parts[-1] in {".", ".."})
 
     if work.startswith("/"):
         if repo_root is None:
             raise RadarError(f"absolute path requires --repo-root: {raw!r}")
-        repo_real = repo_root.resolve()
-        # Lexical normalization of absolute path before resolving symlinks on disk.
-        lex_abs = posixpath.normpath(work)
+        try:
+            repo_real = repo_root.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise RadarError(f"cannot resolve repository root {repo_root}: {exc}") from exc
+        # Collapse leading multiple slashes before posixpath.normpath (POSIX `//` quirk).
+        collapsed = "/" + work.lstrip("/")
+        lex_abs = posixpath.normpath(collapsed)
         cand = Path(lex_abs)
         if check_disk:
             try:
                 cand_real = cand.resolve()
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 raise RadarError(f"cannot resolve path {raw!r}: {exc}") from exc
             if not cand_real.is_relative_to(repo_real):
                 raise RadarError(f"path escapes repository root {repo_real}: {raw!r}")
             rel_posix = cand_real.relative_to(repo_real).as_posix()
         else:
-            try:
-                rel_posix = Path(lex_abs).relative_to(repo_real).as_posix()
-            except ValueError as exc:
-                raise RadarError(f"path is outside repository root {repo_real}: {raw!r}") from exc
+            repo_lex = Path(posixpath.normpath(str(repo_root)))
+            rel_posix_opt: str | None = None
+            for root_cand in (repo_lex, repo_real):
+                try:
+                    rel_posix_opt = Path(lex_abs).relative_to(root_cand).as_posix()
+                    break
+                except ValueError:
+                    continue
+            if rel_posix_opt is None:
+                raise RadarError(f"path is outside repository root {repo_real}: {raw!r}")
+            rel_posix = rel_posix_opt
     else:
         while work.startswith("./"):
             work = work[2:]
@@ -400,7 +481,7 @@ def normalize_repo_path(
         rel_posix = "/".join(segments_out) if segments_out else "."
 
     segs = () if rel_posix == "." else tuple(rel_posix.split("/"))
-    is_dir = had_trailing_slash or rel_posix == "."
+    is_dir = had_trailing_slash or ends_with_dot_dir or rel_posix == "."
 
     if check_disk and repo_root is not None:
         _ensure_no_symlink_escape(repo_root, segs)
@@ -414,8 +495,12 @@ def normalize_repo_path(
                 raise RadarError(f"cannot inspect path {disk_path}: {exc}") from exc
             if st is not None:
                 if stat.S_ISLNK(st.st_mode):
-                    resolved = disk_path.resolve()
-                    if not resolved.is_relative_to(repo_root.resolve()):
+                    try:
+                        resolved = disk_path.resolve()
+                        repo_real = repo_root.resolve()
+                    except (OSError, RuntimeError) as exc:
+                        raise RadarError(f"cannot resolve symlink {disk_path}: {exc}") from exc
+                    if not resolved.is_relative_to(repo_real):
                         raise RadarError(f"symlink escapes repository root: {disk_path} -> {resolved}")
                 elif stat.S_ISDIR(st.st_mode):
                     is_dir = True
@@ -785,7 +870,9 @@ def run_check_paths(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute `check-paths` analysis and return schema-versioned report."""
-    stale_hours = _require_finite_float(stale_hours, "--stale-hours", min_value=0.0)
+    stale_hours = _require_finite_float(
+        stale_hours, "--stale-hours", strictly_positive=True
+    )
     limit = _require_int_not_bool(limit, "--limit", min_value=1)
     timeout = _require_finite_float(timeout, "--timeout", min_value=0.1)
     excluded = exclude_prs or set()
@@ -1010,13 +1097,16 @@ def _unquote_git_cstr(value: str) -> str:
 
 
 def parse_worktree_porcelain(stdout: str) -> list[WorktreeRecord]:
-    """Parse `git worktree list --porcelain` (supports spaces, locked, detached, bare, prunable)."""
-    if "\x00" in stdout:
+    """Parse `git worktree list --porcelain` (supports -z, spaces, locked, detached, bare, prunable)."""
+    use_z = "\x00" in stdout
+    if use_z:
         raw_blocks = [b for b in stdout.split("\x00\x00") if b.strip("\x00\r\n ")]
         split_lines = lambda blk: [ln for ln in blk.split("\x00") if ln != ""]
     else:
         raw_blocks = [b for b in re.split(r"\r?\n\r?\n", stdout.strip("\r\n")) if b.strip("\r\n")]
         split_lines = lambda blk: [ln for ln in blk.splitlines() if ln != ""]
+
+    unquote = (lambda s: s) if use_z else _unquote_git_cstr
 
     records: list[WorktreeRecord] = []
     for idx, block in enumerate(raw_blocks):
@@ -1036,7 +1126,7 @@ def parse_worktree_porcelain(stdout: str) -> list[WorktreeRecord]:
         for line in lines:
             if line.startswith("worktree "):
                 raw_p = line[len("worktree ") :]
-                path = _unquote_git_cstr(raw_p)
+                path = unquote(raw_p)
             elif line.startswith("HEAD "):
                 head = line[len("HEAD ") :].strip()
             elif line.startswith("branch "):
@@ -1050,13 +1140,13 @@ def parse_worktree_porcelain(stdout: str) -> list[WorktreeRecord]:
                 lock_reason = None
             elif line.startswith("locked "):
                 locked = True
-                lock_reason = _unquote_git_cstr(line[len("locked ") :])
+                lock_reason = unquote(line[len("locked ") :])
             elif line == "prunable":
                 prunable = True
                 prunable_reason = None
             elif line.startswith("prunable "):
                 prunable = True
-                prunable_reason = _unquote_git_cstr(line[len("prunable ") :])
+                prunable_reason = unquote(line[len("prunable ") :])
 
         if path is None:
             raise RadarError(f"malformed git worktree porcelain block #{idx}: missing 'worktree ' line")
@@ -1093,8 +1183,8 @@ def _is_protected_worktree(
             ffmpeg_real = Path(ffmpeg_env).resolve()
             if ffmpeg_real.is_relative_to(wt_resolved):
                 return "protected worktree (SEXOS_FFMPEG)"
-        except OSError:
-            pass
+        except (OSError, RuntimeError) as exc:
+            return f"protected check failed safely (SEXOS_FFMPEG): {exc}"
 
     for rule in extra_protected:
         if wt_path.name == rule or str(wt_path) == rule or str(wt_resolved) == rule:
@@ -1102,9 +1192,20 @@ def _is_protected_worktree(
         try:
             if Path(rule).resolve() == wt_resolved:
                 return f"protected worktree ({rule})"
-        except OSError:
-            pass
+        except (OSError, RuntimeError) as exc:
+            return f"protected check failed safely ({rule}): {exc}"
     return None
+
+
+_GIT_IN_PROGRESS_MARKERS = (
+    "BISECT_LOG",
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+)
 
 
 def _worktree_newest_mtime(
@@ -1207,9 +1308,18 @@ def _audit_single_worktree(
     if not stat.S_ISDIR(wt_lstat.st_mode):
         return make_entry("KEEP", "worktree path is not a directory")
 
-    # Clean check (`git -C <wt> status --porcelain`).
+    # Clean check (`git -C <wt> status --porcelain`), overriding status.showUntrackedFiles=no.
     rc, status_out, status_err = _run(
-        ["git", "-c", "core.quotepath=false", "status", "--porcelain"],
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "status.showUntrackedFiles=normal",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+        ],
         wt_path,
         timeout=timeout,
     )
@@ -1222,6 +1332,26 @@ def _audit_single_worktree(
             f"dirty working tree ({len(dirty_lines)} change(s))",
             clean=False,
         )
+
+    # Check gitdir for active multi-step operations (bisect/merge/rebase/cherry-pick/revert).
+    rc_gd, gd_out, gd_err = _run(["git", "rev-parse", "--git-dir"], wt_path, timeout=timeout)
+    if rc_gd != 0 or not gd_out.strip():
+        return make_entry(
+            "KEEP",
+            f"git-dir check failed: {_tail(gd_err) or f'exit {rc_gd}'}",
+            clean=True,
+        )
+    gd_cand = Path(gd_out.strip())
+    gd_path = gd_cand if gd_cand.is_absolute() else (wt_path / gd_cand)
+    for marker in _GIT_IN_PROGRESS_MARKERS:
+        marker_path = gd_path / marker
+        try:
+            os.lstat(marker_path)
+            return make_entry("KEEP", f"git operation in progress ({marker})", clean=True)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return make_entry("KEEP", f"git-dir marker check error ({marker}): {exc}", clean=True)
 
     # Verify HEAD resolves and is reachable from a real remote branch ref.
     rc, head_out, head_err = _run(
@@ -1334,13 +1464,14 @@ def run_worktrees(
     except OSError:
         cwd_resolved = None
 
-    rc, wt_out, wt_err = _run(
-        ["git", "-c", "core.quotepath=false", "worktree", "list", "--porcelain"],
+    rc, wt_raw, wt_err = _run_bytes(
+        ["git", "-c", "core.quotepath=false", "worktree", "list", "--porcelain", "-z"],
         repo_top_resolved,
         timeout=timeout,
     )
     if rc != 0:
         raise RadarError(f"git worktree list failed: {_tail(wt_err) or f'exit {rc}'}")
+    wt_out = wt_raw.decode("utf-8", errors="surrogateescape")
 
     records = parse_worktree_porcelain(wt_out)
     extra_protected = {p for p in (protect or []) if p.strip()}
@@ -1375,7 +1506,15 @@ def run_worktrees(
                 removal_failures.append({"path": entry["path"], "error": "refused invariant guard"})
                 continue
             rc, rm_out, rm_err = _run(
-                ["git", "worktree", "remove", entry["path"]],
+                [
+                    "git",
+                    "-c",
+                    "status.showUntrackedFiles=normal",
+                    "worktree",
+                    "remove",
+                    "--",
+                    entry["path"],
+                ],
                 repo_top_resolved,
                 timeout=timeout,
             )
@@ -1468,7 +1607,7 @@ def _non_negative_float(raw: str) -> float:
         raise argparse.ArgumentTypeError(f"expected number, got {raw!r}") from exc
     if not math.isfinite(val) or val < 0.0:
         raise argparse.ArgumentTypeError(f"expected finite non-negative number, got {raw!r}")
-    return val
+    return 0.0 if val == 0.0 else val
 
 
 def _positive_float(raw: str) -> float:
@@ -1530,9 +1669,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument(
         "--stale-hours",
-        type=_non_negative_float,
+        type=_positive_float,
         default=DEFAULT_STALE_HOURS,
-        help=f"Hours since updatedAt before a PR is marked stale (default: {DEFAULT_STALE_HOURS:g}).",
+        help=f"Hours since updatedAt before a PR is marked stale (> 0; default: {DEFAULT_STALE_HOURS:g}).",
     )
     p_check.add_argument(
         "--allow-stale",
