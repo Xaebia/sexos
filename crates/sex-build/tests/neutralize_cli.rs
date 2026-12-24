@@ -247,3 +247,38 @@ fn json_schema_errors_and_in_place_atomic_preservation() {
     assert!(s_op.contains("\"classification\":\"operand_payload\""), "stdout: {s_op}");
     assert!(s_op.contains("\"section_align_shift\":"), "stdout: {s_op}");
 }
+
+#[cfg(unix)]
+#[test]
+fn in_place_preserves_executable_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("perms");
+    let elf_path = dir.file("exec_pad.elf");
+
+    let mut code = vec![0x90u8; 24];
+    code[0] = 0xC3;
+    code[8..11].copy_from_slice(&[0x0F, 0x01, 0xEF]);
+    fs::write(&elf_path, make_exec_elf(0x401000, &code)).unwrap();
+
+    let mut perms = fs::metadata(&elf_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&elf_path, perms).unwrap();
+
+    let apply = run_cli(&[
+        "apply",
+        elf_path.to_str().unwrap(),
+        "--in-place",
+        "--padding",
+        "0x104..0x118:nop",
+    ]);
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+
+    let mode = fs::metadata(&elf_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "expected 0o755, got {mode:#o}");
+}

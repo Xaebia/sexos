@@ -436,7 +436,7 @@ fn cmd_apply(args: &[String], json: bool) -> u8 {
                 return EXIT_FORBIDDEN;
             }
 
-            if let Err(e) = write_atomic(&out_path, &out.bytes) {
+            if let Err(e) = write_atomic(&out_path, &out.bytes, Some(&in_path)) {
                 emit_error(
                     json,
                     &format!("failed to write `{}`: {e}", out_path.display()),
@@ -474,7 +474,8 @@ fn cmd_apply(args: &[String], json: bool) -> u8 {
         Err(NeutralizeError::RequiresLinkerShift(shift)) => {
             let mut emitted_path: Option<&Path> = None;
             if let Some(ref ld_path) = emit_ld {
-                if let Err(e) = write_atomic(ld_path, shift.linker_script_fragment.as_bytes()) {
+                if let Err(e) = write_atomic(ld_path, shift.linker_script_fragment.as_bytes(), None)
+                {
                     emit_error(
                         json,
                         &format!("failed to write linker script `{}`: {e}", ld_path.display()),
@@ -544,7 +545,11 @@ fn cmd_apply(args: &[String], json: bool) -> u8 {
     }
 }
 
-fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_atomic(
+    dest: &Path,
+    bytes: &[u8],
+    preserve_perms_from: Option<&Path>,
+) -> std::io::Result<()> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -557,12 +562,17 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or("output");
     let tmp_path = parent.join(format!(".{file_name}.sex-neutralize.{pid}.{seq}.tmp"));
 
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+
     let res = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
         file.write_all(bytes)?;
+        if let Some(src) = preserve_perms_from {
+            let perms = fs::metadata(src)?.permissions();
+            file.set_permissions(perms)?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, dest)?;
