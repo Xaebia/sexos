@@ -381,6 +381,9 @@ pub fn run(fs: Option<&mut Fs<'static, FsDisk>>, r: w::Request, path: &[u8], dat
             pack(&entries, r.offset, data)
         }),
         w::READ => {
+            if let Some(client) = crate::fs_service::direct::take() {
+                if let Some(blocks) = read_direct(m, client, inner, &r, data) { return Ok(blocks); }
+            }
             let want = (r.length as usize).min(data.len()).min(w::IO_MAX);
             let mut own = vec![0u8; want];
             with(fs, m, |v, d| v.read(d, inner, r.offset, &mut own)).map(|n| { data[..n].copy_from_slice(&own[..n]); n as u32 })
@@ -402,6 +405,20 @@ pub fn run(fs: Option<&mut Fs<'static, FsDisk>>, r: w::Request, path: &[u8], dat
         _ => return Err(w::INVALID),
     };
     result.map_err(status)
+}
+/// A long read from the second drive goes straight into the asking program's memory,
+/// where the volume says its bytes lie on the disk as they are.
+fn read_direct(m: &mut Mount, client: u32, inner: &[u8], r: &w::Request, data: &mut [u8]) -> Option<u32> {
+    if !matches!(m.source, Source::Device { op: sex_pdx::fs::BLOCK_SECOND_READ, .. }) || m.shadow.as_ref().is_some_and(|s| s.sectors() != 0) { return None; }
+    let (start, len) = (m.start * sv::SECTOR as u64, m.len * sv::SECTOR as u64);
+    crate::fs_service::direct::read_volume(client, r.offset, r.length, data, |want| {
+        let mut runs = with(None, m, |v, d| v.extents(d, inner, r.offset, want)).ok()?;
+        for run in &mut runs {
+            if run.0.checked_add(run.1).is_none_or(|end| end > len) { return None; }
+            run.0 += start;
+        }
+        Some(runs)
+    })
 }
 /// A rename with both halves under `/media`: only within one volume.
 pub fn rename(fs: Option<&mut Fs<'static, FsDisk>>, from: &[u8], to: &[u8]) -> Result<u32, u8> {

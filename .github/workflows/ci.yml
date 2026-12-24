@@ -1120,6 +1120,8 @@ jobs:
       run: python3 scripts/raid_gate.py --out "$RUNNER_TEMP/sexos-raid"
     - name: A second NVMe drive under /media, read only (its bytes unchanged)
       run: python3 scripts/second_drive_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-usb.img" --out "$RUNNER_TEMP/sexos-second-drive"
+    - name: A second NVMe drive writes straight into a program's memory (btrfs, behind the IOMMU)
+      run: python3 scripts/second_drive_direct_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-usb.img" --out "$RUNNER_TEMP/sexos-second-direct"
     - name: NVMe drives as real laptops have them (64 KiB per command; 4 KiB sectors refused)
       run: python3 scripts/nvme_real_drive_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-usb.img" --out "$RUNNER_TEMP/sexos-nvme-real"
     - name: Power off and restart through ACPI

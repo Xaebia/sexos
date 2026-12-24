@@ -1711,8 +1711,14 @@ pub mod files {
                 }
                 return None;
             }
-            let answer = ask_files(hold, at, w::READ_DIRECT, path, offset, want, |d| d[..8].copy_from_slice(&va.to_le_bytes()), |n, d| {
+            let answer = ask_files(hold, at, w::READ_DIRECT, path, offset, want, |d| { d[..8].copy_from_slice(&va.to_le_bytes()); d[8..16].copy_from_slice(&w::DIRECT_PLAIN.to_le_bytes()); }, |n, d| {
                 let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap_or([0; 8]));
+                // Straight from another system's volume: checked like its ordinary reads.
+                if word(0) == w::DIRECT_PLAIN {
+                    let bytes = word(8) as usize;
+                    spent(1, t1);
+                    return (bytes <= want as usize && bytes == n as usize * 4096).then_some(Read::Checked(bytes));
+                }
                 if word(0) != w::DIRECT_DONE {
                     // Answered as an ordinary READ: the bytes are in the region.
                     let n = (n as usize).min(out.len()).min(d.len());

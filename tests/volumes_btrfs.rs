@@ -73,6 +73,45 @@ fn btrfs_root_and_metadata() {
     assert_eq!(v.stat(&mut d, b"plain").unwrap().kind, Kind::Dir);
 }
 
+/// The bytes `Volume::extents` points at, read from the bare disk.
+fn read_extents(v: &mut dyn Volume, d: &mut dyn Disk, path: &str, offset: u64, len: u64) -> (usize, Vec<u8>) {
+    let runs = v.extents(d, path.as_bytes(), offset, len).unwrap();
+    let mut out = Vec::new();
+    for (at, n) in &runs {
+        let start = out.len();
+        out.resize(start + *n as usize, 0);
+        sv::read_bytes(d, *at, &mut out[start..]).unwrap();
+    }
+    assert!(out.len() as u64 <= len);
+    (runs.len(), out)
+}
+
+#[test]
+fn btrfs_extents_are_where_the_bytes_are() {
+    let (mut d, mut v) = mount("btrfs");
+    let (mut d, v) = (&mut d, &mut *v);
+    for (path, whole) in [("plain/big.bin", true), ("plain/frag.bin", true), ("games/game.exe", true), ("snap/game.exe", true),
+        ("plain/holey.bin", false), ("plain/prealloc.bin", false), ("zstd/mixed.bin", false), ("zlib/text.txt", false), ("lzo/small.txt", false), ("hello.txt", false)] {
+        let want = read_all(v, d, path);
+        for offset in (0..want.len() as u64).step_by(4096) {
+            for len in [4096, 65536, 1 << 25] {
+                let (_, got) = read_extents(v, &mut *d, path, offset, len);
+                same(&got, &want[offset as usize..][..got.len()], path);
+                if whole { assert_eq!(got.len() as u64, len.min(want.len() as u64 - offset), "{path} at {offset}"); }
+            }
+        }
+        assert!(v.extents(d, path.as_bytes(), want.len() as u64, 4096).unwrap().is_empty());
+    }
+    assert!(read_extents(v, &mut *d, "plain/frag.bin", 0, 1 << 25).0 > 1, "in pieces on the disk");
+    assert_eq!(read_extents(v, &mut *d, "plain/holey.bin", 0, 1 << 25).1.len(), 8192, "up to the hole");
+    // Nothing of a compressed or inline file, or of reserved space, is on the disk as it is.
+    for path in ["zlib/text.txt", "lzo/text.txt", "zstd/text.txt", "hello.txt", "plain/prealloc.bin"] {
+        assert_eq!(v.extents(d, path.as_bytes(), 0, 1 << 20).unwrap(), [], "{path}");
+    }
+    assert_eq!(v.extents(d, b"plain", 0, 4096), Err(Error::Unsupported));
+    assert_eq!(v.extents(d, b"link", 0, 4096), Err(Error::Unsupported));
+}
+
 #[test]
 fn btrfs_plain_files() {
     let (mut d, mut v) = mount("btrfs");
