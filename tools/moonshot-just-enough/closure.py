@@ -522,7 +522,7 @@ def nvk_rayquery_workload() -> Workload:
             Seed("sexstore", "Shell settings/key-value calls at startup (dynamic, not statically provable)", Evidence("kernel/src/init.rs", "sexstore_id")),
             Seed("sexdrive", "devmgr::init is only called when drive+display are nonzero; that is where the GPU PCI lease is made", Evidence(KERNEL_INIT, "if sexdrive_id != 0 && sexdisp_id != 0 {")),
             Seed("sexgpu-nv", "the NVK GPU service; the check's SWEEP_SLOT route points at it", Evidence("kernel/src/init.rs", "let sexgpu_id = spawn_opt(sex_pdx::nvidia_gpu::SERVICE_MODULE")),
-            Seed("sexacpi", "power broker: WAKE_OP reaches the GPU service from caller 50 (v524 log). Without it the service stays dormant on x17", Evidence("servers/sexacpi/src/main.rs", "pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, 0)")),
+            Seed("sexacpi", "power broker: WAKE_OP reaches the GPU service from caller 50 (v524 log). Without it the service stays dormant on x17", Evidence("servers/sexacpi/src/main.rs", "pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, a2)")),
         ),
         needs=(
             Need("program#0", "nvidia_gpu::SWEEP_SLOT (265)", "sexgpu-nv", "NVK's platform call does pdx_call_recv(SWEEP_SLOT, ...)", Evidence("kernel/src/init.rs", "map(|i|(i.target,sex_pdx::nvidia_gpu::SWEEP_SLOT))")),
