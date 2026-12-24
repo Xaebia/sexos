@@ -15,6 +15,10 @@ Path(sys.argv[1],'diskfs_constant.rs').write_text(line+'\n')
 PY
 rustc --edition=2021 --test tests/service_custody.rs -o "$TEST_DIR/custody"
 "$TEST_DIR/custody"
+# The pager drops a repeated exit hint read after the row began its next run.
+rustc --edition=2021 --test tests/sext_retire_hint.rs -o "$TEST_DIR/sext-retire-hint"
+"$TEST_DIR/sext-retire-hint"
+grep -q 'retire_hint::verdict(n.task_id,answer.map(|pool|(pool.task_id,pool.length)))' servers/sext/src/main.rs
 APP_RESOURCE_TEST_DIR="$TEST_DIR" rustc --edition=2021 --test tests/ramfs_retirement.rs -o "$TEST_DIR/ramfs"
 "$TEST_DIR/ramfs"
 python3 - "$TEST_DIR/history.rs" <<'PY'
