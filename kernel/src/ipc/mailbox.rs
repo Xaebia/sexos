@@ -1,85 +1,91 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Calls, answers and kernel events over each domain's inbox (`ipc_v2::inbox`),
-//! guarded by a bounded one-shot incarnation-bound reply slot table.
-#[cfg(target_os = "none")]
-use crate::capability_table::OBJECTS;
+//! guarded by bounded one-shot incarnation-bound reply slots (`call_recv`) and
+//! lock-free per-domain async caller stamps (`call`, never exhausting slots).
 use crate::capability::{CapabilityData, ProtectionDomain};
-use crate::{app_resources, core_local::CoreLocal, ipc::DOMAIN_REGISTRY, scheduler};
-use crate::{serial_println, service_restart::down};
+use crate::{app_resources, ipc::DOMAIN_REGISTRY, scheduler, service_restart::down};
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::{Acquire as A, Relaxed as R, Release as S};
 
 pub const REPLY_SLOTS: usize = 512;
-// Slot: [callee<<32|caller, task<<32|gen, seq<<4|flags] (0=empty; &6: 2=Pend 4=Fly 6=Que; &1=Rev).
+// Sync slot: [callee<<32|caller, task<<32|gen, seq<<4|flags] (&6: 4=Arm 2=Pend 6=Que; &8=Wk; &1=Rev).
 static mut SLOTS: [[u64; 3]; REPLY_SLOTS] = [[0; 3]; REPLY_SLOTS];
+static ASYNC_TAG: [AtomicU64; 8192] = [const { AtomicU64::new(0) }; 8192];
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]; // 0=seq, 1=denied, 2=lock
 pub static STALE_REJECTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_os = "none"))]
 pub static HOST_INC: [AtomicU64; 64] = [const { AtomicU64::new(1) }; 64];
 
 fn with_slots<T>(f: impl FnOnce(&mut [[u64; 3]; REPLY_SLOTS]) -> T) -> T {
-    while COUNTS[2].swap(1, A) != 0 { core::hint::spin_loop(); }
+    while COUNTS[2].swap(1, A) != 0 {
+        #[cfg(target_os = "none")] crate::smp::tlb::service();
+        core::hint::spin_loop();
+    }
     let r = f(unsafe { &mut *core::ptr::addr_of_mut!(SLOTS) });
     COUNTS[2].store(0, S);
     r
 }
+fn set_phase(i: usize, q: u64, f: u64, ok: bool) {
+    let g = |w: u64| [w, (ok as u64) * ((w & !6) | 2)][(w >> 4 == q && w & 6 == f) as usize];
+    with_slots(|s| s[i][2] = g(s[i][2]));
+}
 #[cfg(target_os = "none")]
 fn live(pd: &ProtectionDomain, id: u64) -> bool {
     let t = (id >> 32) as u32;
-    let p = [pd.main_task.load(A), pd.trampoline_task.load(A)];
-    let g = OBJECTS.incarnation(pd.id).max(1) == id as u32;
-    g && p.iter().any(|&q| !q.is_null() && unsafe { (*q).id == t && !(*q).state.snapshot().exited })
+    let a = [pd.main_task.load(A), pd.trampoline_task.load(A)];
+    let ok = a.map(|q| !q.is_null() && unsafe { (*q).id == t && !(*q).state.snapshot().exited });
+    crate::capability_table::OBJECTS.incarnation(pd.id).max(1) == id as u32 && (ok[0] || ok[1])
 }
 #[cfg(not(target_os = "none"))]
 fn live(pd: &ProtectionDomain, id: u64) -> bool {
     let w = HOST_INC[pd.id as usize & 63].load(A);
     w as u32 == id as u32 && (w >> 32 == 0 || w >> 32 == id >> 32)
 }
+fn alloc(d: &ProtectionDomain, p: u64, cid: u64, sync: u8, nr: u64) -> Result<(usize, u64), u64> {
+    with_slots(|s| {
+        let clr = !d.inbox.owes(p as u32);
+        s.iter_mut().for_each(|x| x[2] *= !(clr && x[0] == p && x[2] & 6 == 2) as u64);
+        let i = s.iter().position(|x| x[2] == 0 || orphan(x)).ok_or(nr)?;
+        let q = COUNTS[0].fetch_add(1, R).wrapping_add(1);
+        s[i] = [p, cid, (q << 4) | 4 | (sync & 8) as u64];
+        Ok((i, q))
+    })
+}
 
-/// A call through the Domain capability in the caller's slot `cap_id`.
+/// Legacy / fire-and-forget call through Domain capability `cap_id` (never bricks SLOTS).
 pub fn call(cap_id: u32, opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u32, u64> {
-    let caller = CoreLocal::get().current_pd_ref();
+    send(cap_id, opcode, [arg0, arg1, arg2], 0)
+}
+pub(crate) fn send(cap_id: u32, opcode: u64, a: [u64; 3], sync: u8) -> Result<u32, u64> {
+    let caller = crate::core_local::CoreLocal::get().current_pd_ref();
+    let nr = sex_pdx::ERR_SERVICE_NOT_READY;
     let Some(CapabilityData::Domain(id)) = (unsafe { (*caller.cap_table).find(cap_id) }).map(|c| c.data)
         else { return Err(sex_pdx::ERR_CAP_INVALID) };
-    let a = app_resources::accepts_ipc(id);
-    a.then_some(0).ok_or(sex_pdx::ERR_SERVICE_NOT_READY)?;
+    app_resources::accepts_ipc(id).then_some(0).ok_or(nr)?;
     let callee = DOMAIN_REGISTRY.get(id).ok_or(sex_pdx::ERR_CAP_INVALID)?;
     let task = crate::ipc::sender::current_task(caller.id).ok_or(sex_pdx::ERR_CAP_INVALID)?;
-    #[cfg(target_os = "none")] let gen = OBJECTS.incarnation(caller.id).max(1) as u64;
-    #[cfg(not(target_os = "none"))] let gen = HOST_INC[caller.id as usize & 63].load(A) as u32 as u64;
-    let pair = (id as u64) << 32 | caller.id as u64;
-    let (cid, clr) = ((task as u64) << 32 | gen, !callee.inbox.owes(caller.id));
-    let seq = with_slots(|s| {
-        s.iter_mut().for_each(|x| x[2] *= !(clr && x[0] == pair && x[2] & 6 == 2) as u64);
-        let p = s.iter().position(|x| x[2] == 0);
-        let i = p.or_else(|| s.iter().position(orphan))?;
-        let w = ((COUNTS[0].fetch_add(1, R) + 1) << 4) | 2;
-        s[i] = [pair, cid, w];
-        Some(w)
-    }).ok_or(sex_pdx::ERR_SERVICE_NOT_READY)?;
+    #[cfg(target_os = "none")] let gen = crate::capability_table::OBJECTS.incarnation(caller.id);
+    #[cfg(not(target_os = "none"))] let gen = HOST_INC[caller.id as usize & 63].load(A) as u32;
+    let cid = (task as u64) << 32 | gen.max(1) as u64;
+    let f = (sync == 0).then(|| ASYNC_TAG[caller.id as usize & 8191].store(cid, S));
+    let p = (id as u64) << 32 | caller.id as u64;
+    let (i, q) = f.map_or_else(|| alloc(callee, p, cid, sync, nr), |_| Ok((REPLY_SLOTS, 0)))?;
+    let [arg0, arg1, arg2] = a;
     let event = [opcode, caller.id as u64, arg0, arg1, arg2, task as u64];
-    if !callee.inbox.post(event, caller.id, || !down(id)) {
-        with_slots(|s| s.iter_mut().for_each(|x| x[2] *= (x[2] != seq) as u64));
-        return Err(sex_pdx::ERR_SERVICE_NOT_READY);
-    }
-    scheduler::unpark_for_call(callee.main_task.load(A));
-    Ok(id)
+    let ok = callee.inbox.post(event, caller.id, || !down(id));
+    (i < REPLY_SLOTS).then(|| set_phase(i, q, 4, ok));
+    ok.then(|| scheduler::unpark_for_call(callee.main_task.load(A)));
+    ok.then_some(id).ok_or(nr)
 }
 
 /// Answers one live, unrevoked call the current domain took from `target`, once.
 pub fn reply(target: u32, value: u64) -> bool {
-    let me = CoreLocal::get().current_pd_ref();
-    let a = app_resources::accepts_ipc(target);
-    let pd = a.then(|| DOMAIN_REGISTRY.get(target)).flatten();
-    let Some((pd, task)) = pd.zip(crate::ipc::sender::current_task(me.id)) else { return false };
-    if !me.inbox.settle(target) {
-        let m = me.id;
-        if COUNTS[1].fetch_add(1, R) < 16 { serial_println!("[pdx.reply.denied] sender={m} target={target} reason=no_obligation"); }
-        return false;
-    }
-    let Some(slot) = consume(me.id, pd, 2) else { me.inbox.sent(target); return false; };
+    let me = crate::core_local::CoreLocal::get().current_pd_ref();
+    let pd = app_resources::accepts_ipc(target).then(|| DOMAIN_REGISTRY.get(target));
+    let Some((Some(pd), task)) = pd.zip(crate::ipc::sender::current_task(me.id)) else { return false };
+    let Some((i, q)) = consume(Some(me), me.id, pd) else { return false };
     let ok = pd.inbox.answer([1, me.id as u64, value, 0, 0, task as u64]);
-    with_slots(|s| s[slot][2] = (s[slot][2] - 2) + 4 * ok as u64);
+    (!ok && i < REPLY_SLOTS).then(|| set_phase(i, q, 6, true));
     if !ok { me.inbox.refund(target); return false; }
     me.inbox.sent(target);
     let m = pd.main_task.load(A);
@@ -94,32 +100,43 @@ pub fn notify(pd: &ProtectionDomain, kind: u64, a: [u64; 3]) -> bool {
     s
 }
 
-pub fn revoke(c: u32, t: u32, keep: bool) {
-    let m = |x: &[u64; 3]| x[2] != 0 && x[0] as u32 == t && (c == 0 || (x[0] >> 32) as u32 == c);
+pub fn revoke(c: u32, t: u32, tid: u32, keep: bool) {
+    let p = |x: &[u64; 3]| x[2] != 0 && x[0] as u32 == t && (c == 0 || (x[0] >> 32) as u32 == c);
+    let m = |x: &[u64; 3]| p(x) && (tid == 0 || ((x[1] >> 32) as u32 == tid && x[2] & 8 == 0));
     with_slots(|s| {
-        let k = [u64::MAX, s.iter().fold(0, |a, x| a.max(m(x) as u64 * x[2]))][keep as usize];
+        let k = [u64::MAX, s.iter().fold(0, |v, x| v.max(m(x) as u64 * x[2]))][keep as usize];
         s.iter_mut().for_each(|e| e[2] |= (m(e) && e[2] < k) as u64);
     });
+    (!keep && c == 0 && tid == 0).then(|| ASYNC_TAG[t as usize & 8191].store(0, S));
 }
 
-pub fn consume(callee: u32, pd: &ProtectionDomain, ph: u64) -> Option<usize> {
-    let pair = (callee as u64) << 32 | pd.id as u64;
-    let dq = ph == 2 && pd.inbox.waiting() == pd.inbox.queued();
-    with_slots(|s| {
+pub fn consume(m: Option<&ProtectionDomain>, c: u32, p: &ProtectionDomain) -> Option<(usize, u64)> {
+    let (t, rep) = (p.id, m.is_some());
+    let (pair, empty) = ((c as u64) << 32 | t as u64, rep && p.inbox.waiting() == 0);
+    let r = with_slots(|s| {
+        m.map_or(true, |x| x.inbox.settle(t)).then_some(())?;
         let (mut b, mut bw) = (usize::MAX, u64::MAX);
         for (i, x) in s.iter_mut().enumerate() {
-            x[2] *= !(dq && x[0] as u32 == pd.id && x[2] & 6 == 6 && !live(pd, x[1])) as u64;
-            (b, bw) = [(b, bw), (i, x[2])][(x[0] == pair && x[2] & 6 == ph && x[2] < bw) as usize];
+            x[2] *= !(empty && x[0] as u32 == t && x[2] & 6 == 6 && !live(p, x[1])) as u64;
+            let hit = x[0] == pair && x[2] != 0 && ((x[2] & 6 == 6) != rep);
+            (b, bw) = [(b, bw), (i, x[2])][(hit && x[2] < bw) as usize];
         }
-        let ok = b != usize::MAX && bw & 1 == 0 && live(pd, s[b][1]);
-        s.get_mut(b).map(|x| x[2] = ((ok && ph == 2) as u64) * (bw + 2));
+        let tag = ASYNC_TAG[t as usize & 8191].load(A);
+        let id = s.get(b).map_or(tag, |x| x[1]);
+        let ok = id != 0 && (b >= REPLY_SLOTS || bw & 1 == 0) && live(p, id);
+        (b < REPLY_SLOTS).then(|| s[b][2] = ((ok && rep) as u64) * ((bw & !6) | 6));
         STALE_REJECTED.fetch_add(!ok as u64, R);
-        ok.then_some(b)
-    })
+        Some(ok.then_some((b.min(REPLY_SLOTS), bw >> 4)))
+    });
+    if r.is_none() && COUNTS[1].fetch_add(1, R) < 16 {
+        crate::serial_println!("[pdx.reply.denied] sender={c} target={t} reason=no_obligation");
+    }
+    (r == Some(None)).then(|| m.map(|x| x.inbox.sent(t)));
+    r.flatten()
 }
 
 fn orphan(x: &[u64; 3]) -> bool {
-    let (p, g) = (x[2] & 6, |id| DOMAIN_REGISTRY.get(id));
-    (p == 2 && g((x[0] >> 32) as u32).is_none_or(|d| !d.inbox.owes(x[0] as u32)))
-        || (p == 6 && g(x[0] as u32).is_none_or(|d| d.inbox.waiting() <= d.inbox.queued()))
+    let (c, t, r) = ((x[0] >> 32) as u32, x[0] as u32, &DOMAIN_REGISTRY);
+    let dead = r.get(t).is_none_or(|d| !live(d, x[1]));
+    x[2] & 6 != 4 && (dead || (x[2] & 6 == 2 && r.get(c).is_none_or(|d| !d.inbox.owes(t))))
 }
