@@ -48,6 +48,7 @@ crates = [
   "apps/nvkpin/Cargo.toml",
   "apps/organza-check/Cargo.toml",
   "apps/bobbinrun/Cargo.toml",
+  "apps/gpufault/Cargo.toml",
   "apps/ozakirun/Cargo.toml",
   "apps/bobbinsuite/Cargo.toml",
   "apps/hello/Cargo.toml",
@@ -66,6 +67,7 @@ crates = [
   "apps/shuttle/Cargo.toml",
   "apps/talk/Cargo.toml",
   "apps/view/Cargo.toml",
+  "apps/elopetest/Cargo.toml",
   "apps/heaptest/Cargo.toml",
   "apps/worldprobe/Cargo.toml",
   "apps/bench/Cargo.toml",
@@ -119,6 +121,9 @@ crates = [
   "apps/tokei/Cargo.toml",
   "apps/hyperfine/Cargo.toml",
   "apps/git/Cargo.toml",
+  "apps/btm/Cargo.toml",
+  "apps/yazi/Cargo.toml",
+  "apps/delta/Cargo.toml",
   "apps/coreutils/Cargo.toml",
   "apps/chastity/Cargo.toml",
   "apps/python/Cargo.toml",
@@ -355,6 +360,15 @@ manifest = "apps/bobbinrun/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/bobbinrun"
 dest_artifact = "iso_root/programs/bobbinrun"
 
+# gpufault: faults the RTX on purpose, to show that a fault stays its own program's (`run gpufault`, RTX entry only).
+[[stage]]
+id = "build_gpufault"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/gpufault/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/gpufault"
+dest_artifact = "iso_root/programs/gpufault"
+
 # ozakirun: FP64-accurate GEMM from integer residue products (Ozaki II) on the RTX (`run ozakirun`, RTX entry only).
 [[stage]]
 id = "build_ozakirun"
@@ -455,6 +469,15 @@ target = "x86_64-sex-app.json"
 manifest = "apps/settings/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/settings"
 dest_artifact = "iso_root/programs/tatami"
+
+# elopetest: loads a file into the RTX's memory with and without sex-elope (`run elopetest @/file`, reads only, RTX entry only).
+[[stage]]
+id = "build_elopetest"
+action = "cargo_manifest"
+target = "x86_64-sex-app.json"
+manifest = "apps/elopetest/Cargo.toml"
+source_artifact = "target/x86_64-sex-app/release/elopetest"
+dest_artifact = "iso_root/programs/elopetest"
 
 [[stage]]
 id = "build_heaptest"
@@ -881,6 +904,16 @@ build_std = "std,panic_abort"
 manifest = "apps/hyperfine/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/hyperfine"
 dest_artifact = "iso_root/programs/hyperfine"
+# delta 0.23.0 (vendor/git-delta-0.23.0): the git pager, with git config read by gitoxide's
+# parser (apps/delta/git2-gix) and fancy-regex instead of Oniguruma; diffs two files itself.
+[[stage]]
+id = "build_delta"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/delta/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/delta"
+dest_artifact = "iso_root/programs/delta"
 # git on gitoxide (apps/git): init, clone, fetch, status, add, commit, log; smart HTTP(S)
 # through vendor/gix-transport-0.63.0's std-socket back end (TLS by SexOS's network service).
 [[stage]]
@@ -891,6 +924,26 @@ build_std = "std,panic_abort"
 manifest = "apps/git/Cargo.toml"
 source_artifact = "target/x86_64-sex-std/release/git"
 dest_artifact = "iso_root/programs/git"
+# bottom 0.15.0 (vendor/bottom-0.15.0), a terminal system monitor: crossterm and sysinfo
+# with SexOS backends (vendor/crossterm-0.29.0, vendor/sysinfo-0.39.6).
+[[stage]]
+id = "build_btm"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/btm/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/btm"
+dest_artifact = "iso_root/programs/btm"
+# yazi 26.5.6 (vendor/yazi-fm-26.5.6 and the yazi crates it needed changed), a terminal
+# file manager: Lua 5.5 through mlua (cc crate, sdk/cc), tokio::process for openers.
+[[stage]]
+id = "build_yazi"
+action = "cargo_manifest"
+target = "x86_64-sex-std.json"
+build_std = "std,panic_abort"
+manifest = "apps/yazi/Cargo.toml"
+source_artifact = "target/x86_64-sex-std/release/yazi"
+dest_artifact = "iso_root/programs/yazi"
 # uutils coreutils 0.13.0 as one program (apps/coreutils): cp, head, tail, sort, wc and
 # 39 more; Spindle runs it for those names (`coreutils --sexos-shell @/ @. cp ...`).
 [[stage]]

@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Unit tests for scripts/pre_mq_gate.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parent.parent / "pre_mq_gate.py"
+sys.path.insert(0, str(SCRIPT.parent))
+import pre_mq_gate as gate  # noqa: E402
+
+
+def _write_exec(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(root: Path, remote_url: str | None = None) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-b", "master")
+    _git(root, "config", "user.name", "Test Bot")
+    _git(root, "config", "user.email", "test@example.invalid")
+    (root / "shared.rs").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    (root / "other.rs").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    (root / "src").mkdir()
+    (root / "src" / "with space.rs").write_text("one\ntwo\n", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "base")
+    if remote_url:
+        _git(root, "remote", "add", "origin", remote_url)
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _commit_file(repo: Path, branch: str, start_ref: str, files: dict[str, str], msg: str) -> str:
+    _git(repo, "checkout", "-B", branch, start_ref)
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _checks_by_name(report: dict) -> dict[str, dict]:
+    return {c["name"]: c for c in report["checks"]}
+
+
+class PreMqGateTests(unittest.TestCase):
+    def test_kernel_size_pass_warn_fail_and_unparseable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "scripts" / "kernel_size.py"
+
+            # Slack >= 10 -> PASS
+            _write_exec(
+                script,
+                "print('kernel/src            28910  budget 28929')\n"
+                "print('  sex-pdx                 484')\n"
+                "print('kernel-mode code      39300  ceiling 39344')\n"
+                "print('sex-pdx modules named    62')\n",
+            )
+            res = gate.check_kernel_size(root, slack_warn=10)
+            self.assertEqual(res["status"], "PASS")
+            self.assertEqual(res["details"]["kernel_src_slack"], 19)
+            self.assertEqual(res["details"]["kernel_mode_slack"], 44)
+            self.assertEqual(res["details"]["sex_pdx_modules"], 62)
+            self.assertEqual(res["warnings"], [])
+
+            # Low slack (< 10, >= 0) -> WARN with explicit message
+            _write_exec(
+                script,
+                "print('kernel/src            28925  budget 28929')\n"
+                "print('kernel-mode code      39340  ceiling 39344')\n"
+                "print('sex-pdx modules named    62')\n",
+            )
+            res = gate.check_kernel_size(root, slack_warn=10)
+            self.assertEqual(res["status"], "WARN")
+            self.assertEqual(res["details"]["kernel_src_slack"], 4)
+            self.assertEqual(res["details"]["kernel_mode_slack"], 4)
+            self.assertEqual(len(res["warnings"]), 2)
+
+            # Over budget -> FAIL
+            _write_exec(
+                script,
+                "print('kernel/src            28930  budget 28929')\n"
+                "print('kernel-mode code      39344  ceiling 39344')\n",
+            )
+            res = gate.check_kernel_size(root, slack_warn=10)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("over budget by 1", res["summary"])
+
+            # Unparseable output -> FAIL
+            _write_exec(script, "print('unexpected output')\n")
+            res = gate.check_kernel_size(root, slack_warn=10)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("could not parse", res["summary"])
+
+    def test_x17_pr_toml_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(gate.check_x17_pr_toml(root, None)["status"], "SKIPPED")
+            self.assertEqual(gate.check_x17_pr_toml(root, 0)["status"], "FAIL")
+            self.assertEqual(gate.check_x17_pr_toml(root, 9999)["status"], "FAIL")
+
+            checks_dir = root / "scripts" / "x17" / "checks"
+            checks_dir.mkdir(parents=True)
+            (checks_dir / "pr-42.toml").write_text(
+                'name = "pr-42"\nproof = "P3"\n[[step]]\nsend = "net"\nwait = 5\n',
+                encoding="utf-8",
+            )
+            ok = gate.check_x17_pr_toml(root, 42)
+            self.assertEqual(ok["status"], "PASS")
+            self.assertEqual(ok["details"]["steps"], 1)
+            self.assertEqual(ok["details"]["proof"], "P3")
+
+            (checks_dir / "pr-43.toml").write_text('name = "unterminated\n', encoding="utf-8")
+            bad = gate.check_x17_pr_toml(root, 43)
+            self.assertEqual(bad["status"], "FAIL")
+            self.assertIn("invalid TOML", bad["summary"])
+
+            (checks_dir / "pr-44.toml").write_text("", encoding="utf-8")
+            empty = gate.check_x17_pr_toml(root, 44)
+            self.assertEqual(empty["status"], "FAIL")
+            self.assertIn("empty TOML", empty["summary"])
+
+    def test_missing_scripts_skip_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            report = gate.run_gates(repo, base_ref="master", head_ref="master")
+            by_name = _checks_by_name(report)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["status"], "PASS")
+            for name in ("kernel_size", "abi_freeze", "self_wait_pin", "mesa_check_wire", "x17_pr_check", "merge_queue"):
+                self.assertEqual(by_name[name]["status"], "SKIPPED", name)
+            self.assertEqual(by_name["merge_base"]["status"], "PASS")
+
+    def test_abi_self_wait_and_wire_pass_and_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            abi = root / "scripts" / "check_abi_freeze.py"
+            snap = root / "docs" / "abi" / "SYSCALL_ABI_V1_SNAPSHOT.json"
+            _write_exec(abi, "import sys; print('{\"ok\": true}')\n")
+            # Missing snapshot -> SKIPPED
+            self.assertEqual(gate.check_abi_freeze(root)["status"], "SKIPPED")
+
+            snap.parent.mkdir(parents=True)
+            snap.write_text("{}", encoding="utf-8")
+            _write_exec(
+                abi,
+                "import json\n"
+                "print(json.dumps({'ok': True, 'summary': {'syscalls': 58, 'pdx_opcodes': 26, 'repr_c_structs': 27, 'additions': 1}, 'violations': [], 'additions': [{}]}))\n",
+            )
+            res = gate.check_abi_freeze(root)
+            self.assertEqual(res["status"], "PASS")
+            self.assertIn("+1 additive", res["summary"])
+
+            _write_exec(
+                abi,
+                "import json, sys\n"
+                "print(json.dumps({'ok': False, 'violations': [{'message': 'syscall 5 removed'}]}))\n"
+                "sys.exit(1)\n",
+            )
+            res = gate.check_abi_freeze(root)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("syscall 5 removed", res["summary"])
+
+            swp = root / "scripts" / "self_wait_pin.py"
+            _write_exec(swp, "print('every self-wait pin matches the tree')\n")
+            self.assertEqual(gate.check_self_wait_pin(root)["status"], "PASS")
+            _write_exec(swp, "import sys\nprint('stale timed pin: kernel/src/sched.rs')\nsys.exit(1)\n")
+            res = gate.check_self_wait_pin(root)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("kernel/src/sched.rs", res["summary"])
+
+            wire = root / "ports" / "mesa" / "check_wire.py"
+            _write_exec(wire, "print('nvk_ring.rs == sexos_nvk_ring.h: 16 constants')\n")
+            self.assertEqual(gate.check_mesa_wire(root)["status"], "PASS")
+            _write_exec(wire, "import sys\nprint('nvk_ring.rs OP_EXEC mismatch')\nsys.exit(1)\n")
+            res = gate.check_mesa_wire(root)
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("OP_EXEC mismatch", res["summary"])
+
+    def test_merge_base_clean_conflict_and_missing_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            _commit_file(repo, "clean", base, {"clean.rs": "ok\n"}, "clean change")
+            ok_res, _, _ = gate.check_merge_base(repo, "master", "clean")
+            self.assertEqual(ok_res["status"], "PASS")
+
+            # Change master on shared.rs and a path containing a space.
+            _commit_file(
+                repo,
+                "master",
+                base,
+                {"shared.rs": "master-line\nline2\nline3\n", "src/with space.rs": "master\ntwo\n"},
+                "master edit",
+            )
+            _commit_file(
+                repo,
+                "conflict",
+                base,
+                {"shared.rs": "branch-line\nline2\nline3\n", "src/with space.rs": "branch\ntwo\n"},
+                "branch edit",
+            )
+            bad_res, _, _ = gate.check_merge_base(repo, "master", "conflict")
+            self.assertEqual(bad_res["status"], "CONFLICT")
+            self.assertEqual(bad_res["details"]["files"], ["shared.rs", "src/with space.rs"])
+
+            # Missing base ref -> FAIL
+            miss_res, _, _ = gate.check_merge_base(repo, "refs/heads/does-not-exist", "conflict")
+            self.assertEqual(miss_res["status"], "FAIL")
+            self.assertIn("cannot resolve base", miss_res["summary"])
+
+    def test_parse_github_slug_and_branch(self) -> None:
+        self.assertEqual(gate.parse_github_slug("git@github.com:Xaebia/sexos.git"), ("Xaebia", "sexos"))
+        self.assertEqual(gate.parse_github_slug("ssh://git@github.com/Xaebia/sexos"), ("Xaebia", "sexos"))
+        self.assertEqual(gate.parse_github_slug("https://github.com/Xaebia/sexos.git"), ("Xaebia", "sexos"))
+        self.assertIsNone(gate.parse_github_slug("root@zima:/srv/media/radicle/repos/sexos"))
+        self.assertEqual(gate.branch_from_base_ref("origin/master"), "master")
+        self.assertEqual(gate.branch_from_base_ref("refs/heads/main"), "main")
+        self.assertEqual(gate.branch_from_base_ref("refs/remotes/origin/dev"), "dev")
+
+    def test_mq_missing_gh_offline_empty_and_null(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head = _init_repo(repo, remote_url="git@github.com:acme/demo.git")
+
+            # Missing gh -> SKIPPED
+            with mock.patch.object(gate.shutil, "which", side_effect=lambda name: None if name == "gh" else "/usr/bin/git"):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+            self.assertEqual(res["status"], "SKIPPED")
+            self.assertIn("gh CLI not found", res["summary"])
+
+            fake_bin = Path(tmp) / "bin"
+            fake_gh = fake_bin / "gh"
+            env_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            # Offline / failing gh -> SKIPPED
+            _write_exec(fake_gh, "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('error connecting to api.github.com\\n')\nsys.exit(1)\n")
+            with mock.patch.dict(os.environ, {"PATH": env_path}):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+            self.assertEqual(res["status"], "SKIPPED")
+            self.assertIn("api.github.com", res["summary"])
+
+            # mergeQueue: null -> PASS
+            _write_exec(
+                fake_gh,
+                "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'data': {'repository': {'mergeQueue': None}}}))\n",
+            )
+            with mock.patch.dict(os.environ, {"PATH": env_path}):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+            self.assertEqual(res["status"], "PASS")
+            self.assertIn("no active merge queue", res["summary"])
+
+            # Empty mergeQueue -> PASS
+            _write_exec(
+                fake_gh,
+                "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'data': {'repository': {'mergeQueue': {'id': 'Q', 'entries': {'nodes': []}}}}}))\n",
+            )
+            with mock.patch.dict(os.environ, {"PATH": env_path}):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+            self.assertEqual(res["status"], "PASS")
+            self.assertIn("empty", res["summary"])
+
+    def test_mq_conflict_simulation_reports_exact_pr_files_and_self_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo, remote_url="https://github.com/acme/demo.git")
+            # MQ entry 1 (PR #101) modifies shared.rs.
+            mq1 = _commit_file(repo, "mq1", base, {"shared.rs": "mq1-line\nline2\nline3\n"}, "pr 101")
+            # MQ entry 2 (PR #102) builds cumulatively on mq1 and also modifies other.rs.
+            mq2 = _commit_file(repo, "mq2", mq1, {"other.rs": "mq2-alpha\nbeta\ngamma\n"}, "pr 102")
+            # MQ entry 3 (PR #103) touches an unrelated file (clean).
+            mq3 = _commit_file(repo, "mq3", base, {"unrelated.rs": "hi\n"}, "pr 103")
+            # Our HEAD edits both shared.rs and other.rs.
+            head = _commit_file(
+                repo,
+                "feature",
+                base,
+                {"shared.rs": "head-line\nline2\nline3\n", "other.rs": "head-alpha\nbeta\ngamma\n"},
+                "feature",
+            )
+
+            payload = {
+                "data": {
+                    "repository": {
+                        "mergeQueue": {
+                            "id": "MQ_1",
+                            "entries": {
+                                "nodes": [
+                                    {
+                                        "position": 1,
+                                        "state": "AWAITING_CHECKS",
+                                        "headCommit": {"oid": mq1},
+                                        "pullRequest": {"number": 101, "title": "Edit shared", "headRefOid": mq1},
+                                    },
+                                    {
+                                        "position": 2,
+                                        "state": "AWAITING_CHECKS",
+                                        "headCommit": {"oid": mq2},
+                                        "pullRequest": {"number": 102, "title": "Edit other", "headRefOid": mq2},
+                                    },
+                                    {
+                                        "position": 3,
+                                        "state": "AWAITING_CHECKS",
+                                        "headCommit": {"oid": mq3},
+                                        "pullRequest": {"number": 103, "title": "Unrelated", "headRefOid": mq3},
+                                    },
+                                    {
+                                        "position": 4,
+                                        "state": "QUEUED",
+                                        "headCommit": {"oid": head},
+                                        "pullRequest": {"number": 200, "title": "Self PR", "headRefOid": head},
+                                    },
+                                ]
+                            },
+                        }
+                    }
+                }
+            }
+            fake_bin = Path(tmp) / "bin"
+            _write_exec(
+                fake_bin / "gh",
+                f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({payload!r}))\n",
+            )
+            env_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+            with mock.patch.dict(os.environ, {"PATH": env_path}):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=200)
+
+            self.assertEqual(res["status"], "CONFLICT")
+            self.assertEqual(res["details"]["conflicting_prs"], [101, 102])
+            self.assertEqual(res["details"]["conflicting_files"], ["other.rs", "shared.rs"])
+            entries = {e["pr"]: e for e in res["details"]["entries"]}
+            self.assertEqual(entries[101]["introduced_files"], ["shared.rs"])
+            self.assertEqual(entries[102]["files"], ["other.rs", "shared.rs"])
+            self.assertEqual(entries[102]["introduced_files"], ["other.rs"])
+            self.assertEqual(entries[103]["status"], "PASS")
+            self.assertEqual(entries[200]["ref_source"], "self")
+            self.assertEqual(entries[200]["status"], "SKIPPED")
+
+    def test_mq_unfetchable_commit_skips_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head = _init_repo(repo, remote_url="https://github.com/acme/demo.git")
+            bogus = "deadbeef" * 5
+            payload = {
+                "data": {
+                    "repository": {
+                        "mergeQueue": {
+                            "id": "MQ_1",
+                            "entries": {
+                                "nodes": [
+                                    {
+                                        "position": 1,
+                                        "state": "QUEUED",
+                                        "headCommit": {"oid": bogus},
+                                        "pullRequest": {"number": 555, "title": "Remote", "headRefOid": bogus},
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                }
+            }
+            fake_bin = Path(tmp) / "bin"
+            _write_exec(
+                fake_bin / "gh",
+                f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({payload!r}))\n",
+            )
+            env_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+            with (
+                mock.patch.dict(os.environ, {"PATH": env_path}),
+                mock.patch.object(gate, "_fetch_missing_commits"),
+                mock.patch.object(gate, "_fetch_pr_head", return_value=None),
+            ):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+            self.assertEqual(res["status"], "SKIPPED")
+            self.assertTrue(res["warnings"])
+
+    def test_p1_fetch_oid_injection_and_separator_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head = _init_repo(repo, remote_url="https://github.com/acme/demo.git")
+            valid_oid = "a" * 40
+            valid_sha256 = "b" * 64
+            malicious = "--upload-pack=/bin/echo_pwn_probe"
+
+            with mock.patch.object(gate, "_run", return_value=(0, "", "", None)) as run_mock:
+                # Only malicious/invalid OIDs -> git fetch is never even invoked.
+                gate._fetch_missing_commits(repo, [malicious, "not-a-sha", "abc123", f"{valid_oid}\n"])
+                run_mock.assert_not_called()
+
+                # Valid OIDs alongside malicious input -> filtered + `--` separator inserted.
+                gate._fetch_missing_commits(repo, [malicious, valid_oid, valid_sha256])
+                run_mock.assert_called_once()
+                cmd = run_mock.call_args.args[0]
+                self.assertIn("--", cmd)
+                sep = cmd.index("--")
+                self.assertEqual(cmd[sep + 1 :], [valid_oid, valid_sha256])
+
+                # _fetch_pr_head rejects bool/non-positive PRs and uses `--`.
+                run_mock.reset_mock()
+                self.assertIsNone(gate._fetch_pr_head(repo, True))  # type: ignore[arg-type]
+                self.assertIsNone(gate._fetch_pr_head(repo, -1))
+                run_mock.assert_not_called()
+
+            # End-to-end via GraphQL MQ JSON: malicious headCommit.oid never reaches git fetch.
+            payload = {
+                "data": {
+                    "repository": {
+                        "mergeQueue": {
+                            "id": "MQ_1",
+                            "entries": {
+                                "nodes": [
+                                    {
+                                        "position": 1,
+                                        "state": "QUEUED",
+                                        "headCommit": {"oid": malicious},
+                                        "pullRequest": {"number": 77, "title": "Bad", "headRefOid": malicious},
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                }
+            }
+            fake_bin = Path(tmp) / "bin"
+            _write_exec(
+                fake_bin / "gh",
+                f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({payload!r}))\n",
+            )
+            env_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+            with (
+                mock.patch.dict(os.environ, {"PATH": env_path}),
+                mock.patch.object(gate, "_fetch_pr_head", return_value=None),
+            ):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+            self.assertEqual(res["status"], "SKIPPED")
+            self.assertIn("invalid or missing commit OID", res["details"]["entries"][0]["reason"])
+
+    def test_p1_abi_freeze_malformed_json_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            abi = root / "scripts" / "check_abi_freeze.py"
+            snap = root / "docs" / "abi" / "SYSCALL_ABI_V1_SNAPSHOT.json"
+            snap.parent.mkdir(parents=True)
+            snap.write_text("{}", encoding="utf-8")
+
+            cases = [
+                (0, {"summary": "oops"}, "FAIL", "summary must be an object"),
+                (1, {"violations": 42}, "FAIL", "exit 1"),
+                (1, {"violations": ["boom"]}, "FAIL", "boom"),
+                (1, {"violations": [None]}, "FAIL", "None"),
+            ]
+            for rc, payload, expected_status, expected_substr in cases:
+                _write_exec(
+                    abi,
+                    f"import json, sys\nprint(json.dumps({payload!r}))\nsys.exit({rc})\n",
+                )
+                res = gate.check_abi_freeze(root)
+                self.assertEqual(res["status"], expected_status, payload)
+                self.assertIn(expected_substr, res["summary"], payload)
+
+    def test_p1_mq_malformed_graphql_json_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head = _init_repo(repo, remote_url="https://github.com/acme/demo.git")
+            fake_bin = Path(tmp) / "bin"
+            env_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            cases = [
+                ({"errors": ["boom"]}, "SKIPPED", "boom"),
+                (["not", "a", "dict"], "SKIPPED", "expected object"),
+                ({"data": {"repository": {"mergeQueue": "bad"}}}, "SKIPPED", "mergeQueue must be an object"),
+                ({"data": {"repository": {"mergeQueue": {"entries": {"nodes": "bad"}}}}}, "SKIPPED", "entries.nodes must be a list"),
+                ({"data": {"repository": {"mergeQueue": {"entries": {"nodes": [None]}}}}}, "SKIPPED", "malformed mergeQueue entries"),
+                ({"data": {"repository": {"mergeQueue": {"entries": {"nodes": [{"position": True, "headCommit": "bad", "pullRequest": "bad"}]}}}}}, "SKIPPED", "invalid or missing commit OID"),
+            ]
+            for payload, expected_status, expected_substr in cases:
+                _write_exec(
+                    fake_bin / "gh",
+                    f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({payload!r}))\n",
+                )
+                with mock.patch.dict(os.environ, {"PATH": env_path}):
+                    res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+                self.assertEqual(res["status"], expected_status, payload)
+                self.assertIn(expected_substr, res["summary"] if "entries" not in res["details"] or not res["details"]["entries"] else res["details"]["entries"][0].get("reason") or res["summary"], payload)
+
+    def test_cli_json_human_and_no_hardcoded_paths(self) -> None:
+        src = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("/Users/", src)
+        self.assertNotIn("/home/", src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            _write_exec(
+                repo / "scripts" / "kernel_size.py",
+                "print('kernel/src            28925  budget 28929')\n"
+                "print('kernel-mode code      39272  ceiling 39344')\n",
+            )
+            # Clean run with --json -> exit 0, WARN due to low slack
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--repo-root", str(repo), "--base", "master", "--head", base, "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["status"], "WARN")
+            self.assertIn("LOW SLACK", data["warnings"][0])
+
+            # Conflict run with human table -> exit 1
+            _commit_file(repo, "master", base, {"shared.rs": "a\nline2\nline3\n"}, "m")
+            _commit_file(repo, "other", base, {"shared.rs": "b\nline2\nline3\n"}, "o")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--repo-root", str(repo), "--base", "master", "--head", "other"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("CONFLICT", proc.stdout)
+            self.assertIn("shared.rs", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

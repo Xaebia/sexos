@@ -30,14 +30,20 @@ pub const CE2_MIN_CLEAR_BYTES: u64 = 256 * 1024;
 const CE2_VA_LIMIT: u64 = 1 << 49;
 const OWNER_BYTES: usize = MAX_CHUNKS / 2;
 const PAGE: u64 = 4096;
+/// Free and known to be zero.
 const FREE: u8 = 0;
+/// Free, handed to the copy engine for clearing, its fence not seen yet.
+const WASHING: u8 = 14;
+/// Free, contents unknown: a former owner's data, or whatever the boot left.
+const DIRTY: u8 = 15;
 
 pub struct ProgramVram {
     base: u64,
     chunks: usize,
-    /// 4-bit nibble per chunk: 0 = free, otherwise `slot.index() + 1` (1..=8).
+    /// 4-bit nibble per chunk: `FREE`, `WASHING`, `DIRTY`, or `slot.index() + 1` (1..=8).
     /// Packing two chunks per byte tracks up to 4 GiB in 32 KiB with no heap.
     owner: [u8; OWNER_BYTES],
+    dirty: usize,
 }
 
 /// Chunks taken for a program, not yet cleared: cannot be mapped.
@@ -91,7 +97,8 @@ impl ProgramVram {
         unsafe {
             core::ptr::addr_of_mut!((*dst).base).write(pool.start);
             core::ptr::addr_of_mut!((*dst).chunks).write((bytes / CHUNK) as usize);
-            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).owner) as *mut u8, FREE, OWNER_BYTES);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).owner) as *mut u8, DIRTY << 4 | DIRTY, OWNER_BYTES);
+            core::ptr::addr_of_mut!((*dst).dirty).write((bytes / CHUNK) as usize);
         }
         Ok(())
     }
@@ -105,6 +112,8 @@ impl ProgramVram {
     #[inline]
     fn set_owner(&mut self, index: usize, tag: u8) {
         debug_assert!(tag <= 0x0f);
+        self.dirty -= (self.owner_at(index) == DIRTY) as usize;
+        self.dirty += (tag == DIRTY) as usize;
         let byte = &mut self.owner[index >> 1];
         if index & 1 == 0 {
             *byte = (*byte & 0xf0) | (tag & 0x0f);
@@ -116,7 +125,7 @@ impl ProgramVram {
     pub fn pool(&self) -> Range<u64> { self.base..self.base + self.chunks as u64 * CHUNK }
 
     pub fn free_chunks(&self) -> usize {
-        (0..self.chunks).filter(|&i| self.owner_at(i) == FREE).count()
+        (0..self.chunks).filter(|&i| matches!(self.owner_at(i), FREE | WASHING | DIRTY)).count()
     }
 
     pub fn total_bytes(&self) -> u64 { self.chunks as u64 * CHUNK }
@@ -136,29 +145,75 @@ impl ProgramVram {
         let mut freed = 0;
         for index in first..end {
             if self.owner_at(index) == tag {
-                self.set_owner(index, FREE);
+                self.set_owner(index, DIRTY);
                 freed += 1;
             }
         }
         freed
     }
 
+    /// Free chunks nobody has cleared yet.
+    pub fn dirty_chunks(&self) -> usize { self.dirty }
+
+    /// Hands the first run of dirty chunks, at most `max_bytes`, to the caller for
+    /// clearing. Nobody can allocate them until [`Self::washed`].
+    pub fn take_dirty(&mut self, max_bytes: u64) -> Option<Range<u64>> {
+        if self.dirty == 0 || max_bytes < CHUNK {
+            return None;
+        }
+        let first = (0..self.chunks).find(|&i| self.owner_at(i) == DIRTY)?;
+        let most = (first + (max_bytes / CHUNK) as usize).min(self.chunks);
+        let end = (first..most).find(|&i| self.owner_at(i) != DIRTY).unwrap_or(most);
+        for index in first..end {
+            self.set_owner(index, WASHING);
+        }
+        Some(self.base + first as u64 * CHUNK..self.base + end as u64 * CHUNK)
+    }
+
+    /// The clear of a range from [`Self::take_dirty`] is finished, its fence seen.
+    pub fn washed(&mut self, range: Range<u64>) {
+        for index in ((range.start - self.base) / CHUNK) as usize..((range.end - self.base) / CHUNK) as usize {
+            if self.owner_at(index) == WASHING {
+                self.set_owner(index, FREE);
+            }
+        }
+    }
+
+    /// First fit among chunks that are already zero: nothing left to clear.
+    pub fn alloc_clean(&mut self, slot: ProgramSlot, bytes: u64) -> Option<VramAlloc> {
+        let Range { start, end } = self.take_run(slot, bytes, |owner| owner == FREE).ok()?;
+        Some(VramAlloc { addr: start, bytes: end - start, slot })
+    }
+
+    /// Whether [`Self::alloc_clean`] would find room.
+    pub fn has_clean(&self, bytes: u64) -> bool {
+        self.find_run(bytes, |owner| owner == FREE).is_ok()
+    }
+
     /// First fit, contiguous, rounded up to whole chunks.
     pub fn alloc(&mut self, slot: ProgramSlot, bytes: u64) -> Result<Dirty, Error> {
+        let Range { start, end } = self.take_run(slot, bytes, |owner| matches!(owner, FREE | DIRTY))?;
+        Ok(Dirty { addr: start, bytes: end - start, slot })
+    }
+
+    fn take_run(&mut self, slot: ProgramSlot, bytes: u64, usable: impl Fn(u8) -> bool) -> Result<Range<u64>, Error> {
+        let run = self.find_run(bytes, usable)?;
+        for index in run.clone() {
+            self.set_owner(index, slot.index() + 1);
+        }
+        Ok(self.base + run.start as u64 * CHUNK..self.base + run.end as u64 * CHUNK)
+    }
+
+    fn find_run(&self, bytes: u64, usable: impl Fn(u8) -> bool) -> Result<Range<usize>, Error> {
         if bytes == 0 || bytes > self.chunks as u64 * CHUNK {
             return Err(Error::Gsp("invalid program VRAM size"));
         }
         let need = bytes.div_ceil(CHUNK) as usize;
         let mut run = 0;
         for index in 0..self.chunks {
-            run = if self.owner_at(index) == FREE { run + 1 } else { 0 };
+            run = if usable(self.owner_at(index)) { run + 1 } else { 0 };
             if run == need {
-                let first = index + 1 - need;
-                let tag = slot.index() + 1;
-                for i in first..=index {
-                    self.set_owner(i, tag);
-                }
-                return Ok(Dirty { addr: self.base + first as u64 * CHUNK, bytes: need as u64 * CHUNK, slot });
+                return Ok(index + 1 - need..index + 1);
             }
         }
         Err(Error::Gsp("program VRAM pool exhausted"))
@@ -171,7 +226,7 @@ impl ProgramVram {
         let mut freed = 0;
         for index in 0..self.chunks {
             if self.owner_at(index) == tag {
-                self.set_owner(index, FREE);
+                self.set_owner(index, DIRTY);
                 freed += 1;
             }
         }
@@ -415,6 +470,29 @@ mod tests {
         assert_eq!(vram.free_program(slot(0)), 1);
         assert_eq!(vram.free_chunks(), 6);
         drop((a, b));
+    }
+
+    #[test]
+    fn freed_memory_is_washed_before_it_counts_as_clean() {
+        let mut vram = ProgramVram::new(0x100_0000..0x100_0000 + 8 * CHUNK).unwrap();
+        // What the boot left behind is not clean.
+        assert_eq!((vram.dirty_chunks(), vram.has_clean(1)), (8, false));
+        assert!(vram.alloc_clean(slot(1), CHUNK).is_none());
+        let first = vram.take_dirty(6 * CHUNK).unwrap();
+        assert_eq!(first, 0x100_0000..0x106_0000);
+        // In the wash nobody can have it, clean or not; the rest is still there.
+        assert_eq!(vram.alloc(slot(1), 2 * CHUNK).unwrap().extent().start, 0x106_0000);
+        assert!(vram.alloc(slot(1), CHUNK).is_err());
+        assert_eq!((vram.dirty_chunks(), vram.used_bytes()), (0, 2 * CHUNK));
+        vram.washed(first);
+        let clean = vram.alloc_clean(slot(2), 3 * CHUNK).unwrap();
+        assert_eq!((clean.extent().start, clean.pages()), (0x100_0000, 48));
+        // Freed: dirty again, and the next wash stops at the neighbour still in use.
+        assert_eq!(vram.free_extent(slot(2), 0x100_0000, 2 * CHUNK), 2);
+        assert_eq!(vram.dirty_chunks(), 2);
+        assert_eq!(vram.alloc_clean(slot(3), CHUNK).unwrap().extent().start, 0x103_0000);
+        assert_eq!(vram.take_dirty(u64::MAX), Some(0x100_0000..0x102_0000));
+        assert_eq!(vram.take_dirty(u64::MAX), None);
     }
 
     #[test]
