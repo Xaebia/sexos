@@ -13,6 +13,10 @@
 //!   relying on a single volatile span in the shared DMA buffer.
 
 use alloc::vec::Vec;
+use crate::elastic_cache::{
+    exceeds_shrink_hysteresis, page_cache_ceiling, page_cache_ceiling_with_self, probe_system_ram,
+    ElasticTelemetry, RamSnapshot, MIB, PAGE_CACHE_INITIAL_ELASTIC_BLOCKS,
+};
 
 /// Filesystem block size (4 KiB, matching `sexfs::BLOCK`).
 pub const BLOCK_SIZE: usize = 4096;
@@ -126,6 +130,7 @@ struct CacheEntry {
     valid: bool,
     referenced: bool,
     prefetched: bool,
+    dirty: bool,
 }
 
 impl CacheEntry {
@@ -134,10 +139,25 @@ impl CacheEntry {
         valid: false,
         referenced: false,
         prefetched: false,
+        dirty: false,
     };
 }
 
-/// Fixed-budget file data page cache indexed by block LBA.
+#[derive(Clone, Copy, Default)]
+struct CompactElastic {
+    shrinks: u32,
+    grows: u32,
+    oom_fallbacks: u32,
+    dirty_retained_on_shrink: u32,
+    last_failed_ceiling: u32,
+    last_oom_free_mib: u32,
+    peak_capacity: usize,
+    peak_used: usize,
+    last_pressure: u8,
+    ops_since_refresh: u8,
+}
+
+/// Elastic-budget file data page cache indexed by block LBA.
 pub struct PageCache {
     data: Vec<[u8; BLOCK_SIZE]>,
     entries: Vec<CacheEntry>,
@@ -146,7 +166,11 @@ pub struct PageCache {
     cap: usize,
     used: usize,
     clock_hand: usize,
+    ceiling: usize,
+    elastic: bool,
+    oom_capped: bool,
     stats: CacheStats,
+    telemetry: CompactElastic,
 }
 
 impl PageCache {
@@ -160,6 +184,9 @@ impl PageCache {
             cap: 0,
             used: 0,
             clock_hand: 0,
+            ceiling: 0,
+            elastic: false,
+            oom_capped: false,
             stats: CacheStats {
                 hits: 0,
                 misses: 0,
@@ -170,7 +197,28 @@ impl PageCache {
                 capacity: 0,
                 used: 0,
             },
+            telemetry: CompactElastic {
+                shrinks: 0,
+                grows: 0,
+                oom_fallbacks: 0,
+                dirty_retained_on_shrink: 0,
+                last_failed_ceiling: 0,
+                last_oom_free_mib: 0,
+                peak_capacity: 0,
+                peak_used: 0,
+                last_pressure: 0,
+                ops_since_refresh: 0,
+            },
         }
+    }
+
+    /// Creates an empty elastic cache (`elastic = true`) that can warm up later
+    /// when transient startup memory pressure clears.
+    #[allow(dead_code)]
+    pub const fn empty_elastic() -> Self {
+        let mut c = Self::empty();
+        c.elastic = true;
+        c
     }
 
     /// Fallibly allocates a page cache holding `capacity` blocks.
@@ -202,11 +250,37 @@ impl PageCache {
             cap: capacity,
             used: 0,
             clock_hand: 0,
+            ceiling: capacity,
+            elastic: false,
+            oom_capped: false,
             stats: CacheStats {
                 capacity,
                 ..CacheStats::default()
             },
+            telemetry: CompactElastic {
+                peak_capacity: capacity,
+                ..CompactElastic::default()
+            },
         })
+    }
+
+    /// Creates an elastic page cache capped at `ceiling` blocks.
+    /// Starts at a small initial step (`min(ceiling, PAGE_CACHE_INITIAL_ELASTIC_BLOCKS)`)
+    /// and grows on demand via `try_reserve_exact` up to `ceiling`.
+    #[allow(dead_code)]
+    pub fn new_elastic(ceiling: usize) -> Self {
+        let initial = ceiling.min(PAGE_CACHE_INITIAL_ELASTIC_BLOCKS);
+        let mut cache = if initial == 0 {
+            Self::empty()
+        } else if let Some(c) = Self::try_new(initial) {
+            c
+        } else {
+            Self::new_with_fallback(initial)
+        };
+        cache.elastic = true;
+        cache.ceiling = ceiling;
+        cache.telemetry.peak_capacity = cache.cap;
+        cache
     }
 
     /// Allocates `preferred` blocks, falling back to smaller budgets on tight memory.
@@ -227,12 +301,27 @@ impl PageCache {
 
     /// Allocates a page cache sized safely to `budget`.
     ///
-    /// Never exceeds `budget_for_heap(budget)` and never falls back to a mid-sized tier
-    /// (such as 16 blocks = 64 KiB) that would consume half of `sexfiles`'s 128 KiB fixed heap.
+    /// Never exceeds `budget_for_heap(budget)` on an ungrown 128 KiB fixed heap, and
+    /// scales elastically from live system RAM when the service arena grew.
+    /// Even if transient startup pressure clamps initial capacity to `0`, keeps
+    /// `elastic = true` so the cache warms cleanly once pressure clears.
     pub fn new_for_budget(budget: HeapBudget) -> Self {
+        if budget.arena_grown && budget.heap_total_bytes > FIXED_HEAP_BYTES {
+            if let Some(ram) = probe_system_ram(budget.heap_total_bytes as u64) {
+                let effective_pressure = (budget.pressure.min(u8::MAX as u64) as u8).max(ram.pressure);
+                let ceiling = page_cache_ceiling(ram.total_ram_bytes, ram.free_ram_bytes, effective_pressure);
+                let mut cache = Self::new_elastic(ceiling);
+                cache.telemetry.last_pressure = effective_pressure;
+                return cache;
+            }
+        }
         let target = budget_for_heap(budget);
         if target == 0 {
-            return Self::empty();
+            return if budget.arena_grown && budget.heap_total_bytes > FIXED_HEAP_BYTES {
+                Self::empty_elastic()
+            } else {
+                Self::empty()
+            };
         }
         if let Some(cache) = Self::try_new(target) {
             return cache;
@@ -251,6 +340,308 @@ impl PageCache {
             }
         }
         Self::empty()
+    }
+
+    /// Returns real elastic cache telemetry (ceilings, shrinks, grows, OOM fallbacks, peaks).
+    #[inline]
+    pub fn elastic_stats(&self) -> ElasticTelemetry {
+        ElasticTelemetry {
+            current_ceiling: self.ceiling,
+            current_slots_ceiling: self.ceiling,
+            active_capacity: self.cap,
+            active_used: self.used,
+            shrinks: self.telemetry.shrinks as u64,
+            grows: self.telemetry.grows as u64,
+            oom_fallbacks: self.telemetry.oom_fallbacks as u64,
+            dirty_retained_on_shrink: self.telemetry.dirty_retained_on_shrink as u64,
+            peak_capacity: self.telemetry.peak_capacity,
+            peak_used: self.telemetry.peak_used,
+            last_pressure: self.telemetry.last_pressure,
+        }
+    }
+
+    /// Number of dirty (unflushed) blocks currently resident.
+    #[inline]
+    pub fn dirty_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.valid && e.dirty).count()
+    }
+
+    /// Applies an updated system RAM snapshot, accounting for `self`'s own cache
+    /// footprint and hysteresis so `pressure == 0` never causes self-eviction thrash.
+    pub fn apply_ram_snapshot(&mut self, ram: RamSnapshot) {
+        self.telemetry.last_pressure = ram.pressure;
+        let self_bytes = (self.cap as u64).saturating_mul(BLOCK_SIZE as u64);
+        let target = page_cache_ceiling_with_self(
+            ram.total_ram_bytes,
+            ram.free_ram_bytes,
+            self_bytes,
+            ram.pressure,
+        );
+        if self.oom_capped
+            && ram.pressure == 0
+            && (target > self.telemetry.last_failed_ceiling as usize
+                || (ram.free_ram_bytes / MIB)
+                    >= (self.telemetry.last_oom_free_mib as u64).saturating_add(64))
+        {
+            self.oom_capped = false;
+        }
+        self.apply_ceiling_with_pressure(target, ram.pressure);
+    }
+
+    /// Queries live system RAM/pressure on SexOS and adjusts the ceiling accordingly.
+    pub fn refresh_from_system(&mut self) {
+        if !self.elastic {
+            return;
+        }
+        #[cfg(target_os = "none")]
+        let heap_total = sex_rt::heap_usage().total as u64;
+        #[cfg(not(target_os = "none"))]
+        let heap_total = 0u64;
+        if let Some(ram) = probe_system_ram(heap_total) {
+            if self.oom_capped && self.telemetry.last_oom_free_mib == 0 {
+                self.telemetry.last_oom_free_mib = (ram.free_ram_bytes / MIB).min(u32::MAX as u64) as u32;
+            }
+            self.apply_ram_snapshot(ram);
+        }
+    }
+
+    /// Polls live pressure (rate-limited by caller/idle loop) without touching hot hits.
+    #[allow(dead_code)]
+    pub fn poll_pressure(&mut self) {
+        if !self.elastic {
+            return;
+        }
+        #[cfg(target_os = "none")]
+        {
+            let p = sex_pdx::program_memory::pressure().min(u8::MAX as u64) as u8;
+            if p != self.telemetry.last_pressure || (p == 0 && self.cap == 0 && self.ceiling == 0) {
+                self.refresh_from_system();
+            }
+        }
+    }
+
+    fn note_elastic_io(&mut self) {
+        if !self.elastic {
+            return;
+        }
+        if self.cap == 0 && self.ceiling == 0 {
+            self.telemetry.ops_since_refresh = self.telemetry.ops_since_refresh.wrapping_add(1);
+            if self.telemetry.ops_since_refresh >= 16 {
+                self.telemetry.ops_since_refresh = 0;
+                self.refresh_from_system();
+            }
+            return;
+        }
+        self.telemetry.ops_since_refresh = self.telemetry.ops_since_refresh.saturating_add(1);
+        if self.telemetry.ops_since_refresh >= 64 {
+            self.telemetry.ops_since_refresh = 0;
+            self.refresh_from_system();
+        }
+    }
+
+    fn apply_ceiling_with_pressure(&mut self, new_ceiling: usize, pressure: u8) {
+        self.elastic = true;
+        self.ceiling = new_ceiling;
+        if new_ceiling < self.cap && exceeds_shrink_hysteresis(self.cap, new_ceiling, pressure) {
+            let _ = self.shrink_to(new_ceiling);
+        }
+    }
+
+    /// Updates the elastic block ceiling; shrinks if `new_ceiling` drops below hysteresis
+    /// (or immediately when `new_ceiling == 0`).
+    #[allow(dead_code)]
+    pub fn apply_ceiling(&mut self, new_ceiling: usize) {
+        if self.oom_capped && new_ceiling > self.telemetry.last_failed_ceiling as usize {
+            self.oom_capped = false;
+        }
+        self.apply_ceiling_with_pressure(new_ceiling, if new_ceiling == 0 { 2 } else { 0 });
+    }
+
+    /// Fallibly expands cache capacity to `new_cap` using `try_reserve_exact`.
+    /// On OOM, leaves existing cache capacity and entries completely intact.
+    ///
+    /// SAFETY (PR #1734 rebase contract): When rebasing over #1734 (`AtomicPtr<PageCache>` +
+    /// `UnsafeCell<WriterMeta>`), `grow_capacity` mutates `data`, `entries`, and `table`
+    /// backing allocations and MUST NOT run in-place while lockless readers dereference
+    /// `data`. Under #1734, construct/resize a fresh `PageCache` and publish via
+    /// `AtomicPtr::store(..., Release)` after quiescent reclamation.
+    pub fn grow_capacity(&mut self, new_cap: usize) -> bool {
+        if new_cap <= self.cap {
+            return true;
+        }
+        let Some(new_table_len) = new_cap.checked_mul(2).and_then(|n| n.checked_next_power_of_two()) else {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+            return false;
+        };
+        let add = new_cap - self.cap;
+
+        let mut new_table: Vec<u32> = Vec::new();
+        if new_table.try_reserve_exact(new_table_len).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+            return false;
+        }
+        if self.data.try_reserve_exact(add).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+            return false;
+        }
+        if self.entries.try_reserve_exact(add).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+            return false;
+        }
+
+        self.data.resize(new_cap, [0u8; BLOCK_SIZE]);
+        self.entries.resize(new_cap, CacheEntry::EMPTY);
+        new_table.resize(new_table_len, EMPTY_SLOT);
+
+        let old_cap = self.cap;
+        self.table = new_table;
+        self.table_mask = new_table_len - 1;
+        self.cap = new_cap;
+        self.clock_hand = old_cap;
+        for slot in 0..new_cap {
+            if self.entries[slot].valid {
+                self.table_insert(self.entries[slot].block, slot as u32);
+            }
+        }
+        self.telemetry.grows = self.telemetry.grows.saturating_add(1);
+        self.telemetry.peak_capacity = self.telemetry.peak_capacity.max(self.cap);
+        true
+    }
+
+    /// Fallibly repacks `data`, `entries`, and `table` into smaller allocations using
+    /// `try_reserve_exact`. Never calls `Vec::shrink_to_fit()` (which could abort on
+    /// allocators without `realloc`). If any `try_reserve_exact` fails, keeps existing
+    /// truncated storage 100% intact.
+    fn try_repack_smaller(&mut self) {
+        if self.cap == 0 || self.data.capacity() <= self.cap.saturating_mul(2) {
+            return;
+        }
+        let new_table_len = self.table.len();
+        let mut new_data: Vec<[u8; BLOCK_SIZE]> = Vec::new();
+        if new_data.try_reserve_exact(self.cap).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            return;
+        }
+        let mut new_entries: Vec<CacheEntry> = Vec::new();
+        if new_entries.try_reserve_exact(self.cap).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            return;
+        }
+        let mut new_table: Vec<u32> = Vec::new();
+        if new_table.try_reserve_exact(new_table_len).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            return;
+        }
+
+        new_data.extend_from_slice(&self.data[..self.cap]);
+        new_entries.extend_from_slice(&self.entries[..self.cap]);
+        new_table.extend_from_slice(&self.table[..new_table_len]);
+
+        self.data = new_data;
+        self.entries = new_entries;
+        self.table = new_table;
+    }
+
+    /// Shrinks cache capacity to `target_cap`, evicting clean blocks first and never
+    /// dropping dirty/in-flight blocks. Logically truncates/compacts first with zero
+    /// allocations and never calls `Vec::shrink_to_fit()`; when backing capacity is >2x
+    /// oversized, attempts fallible `try_reserve_exact` repack and keeps existing
+    /// buffers intact on OOM.
+    ///
+    /// SAFETY (PR #1734 rebase contract): Must not mutate buffers in-place while lockless
+    /// readers exist; under #1734 publish a shrunk clone via `AtomicPtr` swap.
+    pub fn shrink_to(&mut self, target_cap: usize) -> usize {
+        if target_cap >= self.cap {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        if self.used > target_cap {
+            let max_steps = self.cap.saturating_mul(2).max(1);
+            let mut steps = 0usize;
+            while self.used > target_cap && steps < max_steps {
+                let slot = self.clock_hand;
+                self.clock_hand = (slot + 1) % self.cap;
+                steps += 1;
+                if !self.entries[slot].valid || self.entries[slot].dirty {
+                    continue;
+                }
+                if self.entries[slot].referenced {
+                    self.entries[slot].referenced = false;
+                } else {
+                    let old_block = self.entries[slot].block;
+                    self.table_remove(old_block);
+                    self.entries[slot] = CacheEntry::EMPTY;
+                    self.used -= 1;
+                    self.stats.evictions = self.stats.evictions.saturating_add(1);
+                    evicted += 1;
+                }
+            }
+        }
+
+        let dirty_remaining = self.dirty_count();
+        let effective_target = target_cap.max(dirty_remaining);
+        if dirty_remaining > target_cap {
+            self.telemetry.dirty_retained_on_shrink = self
+                .telemetry
+                .dirty_retained_on_shrink
+                .saturating_add(dirty_remaining.min(u32::MAX as usize) as u32);
+        }
+        if effective_target >= self.cap {
+            self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
+            return evicted;
+        }
+
+        if effective_target == 0 {
+            self.data = Vec::new();
+            self.entries = Vec::new();
+            self.table = Vec::new();
+            self.table_mask = 0;
+            self.cap = 0;
+            self.used = 0;
+            self.clock_hand = 0;
+            self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
+            return evicted;
+        }
+
+        // Compact surviving entries from [effective_target..self.cap) into [0..effective_target).
+        let mut dst = 0usize;
+        for src in effective_target..self.cap {
+            if !self.entries[src].valid {
+                continue;
+            }
+            while dst < effective_target && self.entries[dst].valid {
+                dst += 1;
+            }
+            if dst < effective_target {
+                self.data.swap(dst, src);
+                self.entries.swap(dst, src);
+                dst += 1;
+            }
+        }
+
+        let new_table_len = (effective_target * 2).next_power_of_two().min(self.table.len());
+        for slot in &mut self.table[..new_table_len] {
+            *slot = EMPTY_SLOT;
+        }
+        self.table_mask = new_table_len - 1;
+        for slot in 0..effective_target {
+            if self.entries[slot].valid {
+                self.table_insert(self.entries[slot].block, slot as u32);
+            }
+        }
+
+        self.data.truncate(effective_target);
+        self.entries.truncate(effective_target);
+        self.table.truncate(new_table_len);
+        self.cap = effective_target;
+        self.clock_hand %= effective_target;
+        self.try_repack_smaller();
+        self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
+        evicted
     }
 
     /// Approximate heap bytes currently owned by this cache (`0` for `PageCache::empty()`).
@@ -383,12 +774,28 @@ impl PageCache {
         Some(was_prefetched)
     }
 
-    fn alloc_slot(&mut self) -> usize {
-        loop {
+    fn alloc_slot(&mut self) -> Option<usize> {
+        if self.cap == 0 {
+            return None;
+        }
+        if self.used < self.cap {
+            for _ in 0..self.cap {
+                let slot = self.clock_hand;
+                self.clock_hand = (slot + 1) % self.cap;
+                if !self.entries[slot].valid {
+                    return Some(slot);
+                }
+            }
+        }
+        let max_steps = self.cap.saturating_mul(2).max(1);
+        for _ in 0..max_steps {
             let slot = self.clock_hand;
             self.clock_hand = (slot + 1) % self.cap;
             if !self.entries[slot].valid {
-                return slot;
+                return Some(slot);
+            }
+            if self.entries[slot].dirty {
+                continue;
             }
             if self.entries[slot].referenced {
                 self.entries[slot].referenced = false;
@@ -398,9 +805,58 @@ impl PageCache {
                 self.entries[slot] = CacheEntry::EMPTY;
                 self.used -= 1;
                 self.stats.evictions = self.stats.evictions.saturating_add(1);
-                return slot;
+                return Some(slot);
             }
         }
+        None
+    }
+
+    fn insert_inner(&mut self, block: u64, src: &[u8; BLOCK_SIZE], prefetched: bool, dirty: bool) -> bool {
+        if self.cap == 0 {
+            if self.elastic && self.ceiling > 0 && !self.oom_capped {
+                let init = self.ceiling.min(PAGE_CACHE_INITIAL_ELASTIC_BLOCKS).max(1);
+                if !self.grow_capacity(init) {
+                    self.oom_capped = true;
+                    self.telemetry.last_failed_ceiling = self.ceiling.min(u32::MAX as usize) as u32;
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if let Some(slot) = self.find_slot(block) {
+            if !prefetched || dirty {
+                self.data[slot].copy_from_slice(src);
+                self.entries[slot].referenced = true;
+                self.entries[slot].prefetched = false;
+                if dirty {
+                    self.entries[slot].dirty = true;
+                }
+            }
+            return true;
+        }
+        if self.used == self.cap && self.elastic && self.cap < self.ceiling && !self.oom_capped {
+            let next_cap = self.cap.saturating_mul(2).max(1).min(self.ceiling);
+            if !self.grow_capacity(next_cap) {
+                self.oom_capped = true;
+                self.telemetry.last_failed_ceiling = self.ceiling.min(u32::MAX as usize) as u32;
+            }
+        }
+        let Some(slot) = self.alloc_slot() else {
+            return false;
+        };
+        self.data[slot].copy_from_slice(src);
+        self.entries[slot] = CacheEntry {
+            block,
+            valid: true,
+            referenced: !prefetched,
+            prefetched,
+            dirty,
+        };
+        self.table_insert(block, slot as u32);
+        self.used += 1;
+        self.telemetry.peak_used = self.telemetry.peak_used.max(self.used);
+        true
     }
 
     /// Inserts `block` into the cache.
@@ -408,27 +864,25 @@ impl PageCache {
     /// When `prefetched == true`, an already-cached block is left untouched so
     /// speculative read-ahead never demotes hot pages or resets their state.
     pub fn insert(&mut self, block: u64, src: &[u8; BLOCK_SIZE], prefetched: bool) {
-        if self.cap == 0 {
-            return;
-        }
-        if let Some(slot) = self.find_slot(block) {
-            if !prefetched {
-                self.data[slot].copy_from_slice(src);
-                self.entries[slot].referenced = true;
-                self.entries[slot].prefetched = false;
-            }
-            return;
-        }
-        let slot = self.alloc_slot();
-        self.data[slot].copy_from_slice(src);
-        self.entries[slot] = CacheEntry {
-            block,
-            valid: true,
-            referenced: !prefetched,
-            prefetched,
+        let _ = self.insert_inner(block, src, prefetched, false);
+    }
+
+    /// Inserts a dirty (unflushed) block that must never be evicted by shrink or CLOCK.
+    /// Returns `true` if stored/updated, `false` if the cache is disabled or full of
+    /// dirty blocks and could not accept it.
+    #[allow(dead_code)]
+    pub fn insert_dirty(&mut self, block: u64, src: &[u8; BLOCK_SIZE]) -> bool {
+        self.insert_inner(block, src, false, true)
+    }
+
+    /// Marks an already-resident block clean once flushed to disk.
+    #[allow(dead_code)]
+    pub fn mark_clean(&mut self, block: u64) -> bool {
+        let Some(slot) = self.find_slot(block) else {
+            return false;
         };
-        self.table_insert(block, slot as u32);
-        self.used += 1;
+        self.entries[slot].dirty = false;
+        true
     }
 
     /// Write-through update: updates cached blocks (and populates the cache)
@@ -752,8 +1206,12 @@ where
         i = end;
     }
 
-    if outcome.device_calls == 0 && enable_readahead {
-        tracker.observe_hit(first, count as u64);
+    if outcome.device_calls == 0 {
+        if enable_readahead {
+            tracker.observe_hit(first, count as u64);
+        }
+    } else {
+        cache.note_elastic_io();
     }
 
     Ok(outcome)

@@ -303,9 +303,11 @@ pub(crate) mod ahead {
                 };
                 let cache = PageCache::new_for_budget(budget);
                 let cap = cache.capacity();
+                let es = cache.elastic_stats();
                 sex_pdx::serial_record!(
-                    "[files.page_cache.init] capacity_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    "[files.page_cache.init] capacity_blocks={} ceiling_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
                     cap,
+                    es.current_ceiling,
                     cap * BLOCK_SIZE,
                     arena_grown as u8,
                     usage.total,
@@ -315,6 +317,15 @@ pub(crate) mod ahead {
                 *slot = Some(cache);
             }
             slot.as_mut().unwrap()
+        }
+    }
+
+    /// Polls memory pressure on an already-initialized page cache (never triggers lazy alloc).
+    pub fn poll_pressure() {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PAGE_CACHE)).as_mut() {
+                cache.poll_pressure();
+            }
         }
     }
 
@@ -416,7 +427,7 @@ pub(crate) mod ahead {
 /// disk program store). Sized from `sexfiles`'s grown service arena so it never
 /// allocates on the 128 KiB fixed ELF heap or under memory pressure.
 pub(crate) mod image_cache {
-    use crate::program_cache::{budget_for_heap, ProgramCache};
+    use crate::program_cache::{budget_for_heap_elastic, ProgramCache, FIXED_HEAP_BYTES};
 
     static mut PROGRAM_CACHE: Option<ProgramCache> = None;
 
@@ -427,11 +438,19 @@ pub(crate) mod image_cache {
                 let usage = sex_rt::heap_usage();
                 let arena_grown = super::HEAP_GROWN;
                 let pressure = sex_pdx::program_memory::pressure();
-                let max_bytes = budget_for_heap(usage.total, usage.free, arena_grown, pressure);
-                let cache = ProgramCache::new(max_bytes);
+                let (max_slots, max_bytes) =
+                    budget_for_heap_elastic(usage.total, usage.free, arena_grown, pressure);
+                let cache = if arena_grown && usage.total > FIXED_HEAP_BYTES {
+                    ProgramCache::new_elastic(max_slots, max_bytes)
+                } else {
+                    ProgramCache::new(max_bytes)
+                };
+                let es = cache.elastic_stats();
                 sex_pdx::serial_record!(
-                    "[files.program_cache.init] max_bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    "[files.program_cache.init] max_slots={} max_bytes={} ceiling_bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    max_slots,
                     max_bytes,
+                    es.current_ceiling,
                     arena_grown as u8,
                     usage.total,
                     usage.free,
@@ -443,16 +462,29 @@ pub(crate) mod image_cache {
         }
     }
 
+    pub fn poll_pressure() {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PROGRAM_CACHE)).as_mut() {
+                cache.poll_pressure();
+            }
+        }
+    }
+
     pub fn get_path(path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
         ensure_cache().get_path(path, out)
     }
 
     pub fn put_path(path: &[u8], data: &[u8]) {
-        if sex_pdx::program_memory::pressure() > 0 {
+        let p = sex_pdx::program_memory::pressure();
+        if p >= sex_pdx::program_memory::PRESSURE_CRITICAL {
             clear();
             return;
         }
-        let _ = ensure_cache().put_path(path, data);
+        let cache = ensure_cache();
+        if p > 0 {
+            cache.poll_pressure();
+        }
+        let _ = cache.put_path(path, data);
     }
 
     pub fn get_store(
@@ -465,11 +497,16 @@ pub(crate) mod image_cache {
     }
 
     pub fn put_store(name: [u64; 2], hash: u64, data: &[u8]) {
-        if sex_pdx::program_memory::pressure() > 0 {
+        let p = sex_pdx::program_memory::pressure();
+        if p >= sex_pdx::program_memory::PRESSURE_CRITICAL {
             clear();
             return;
         }
-        let _ = ensure_cache().put_store(name, hash, data);
+        let cache = ensure_cache();
+        if p > 0 {
+            cache.poll_pressure();
+        }
+        let _ = cache.put_store(name, hash, data);
     }
 
     /// Invalidates any cached VFS program image at `path` (or nested under `path/`).
@@ -491,6 +528,12 @@ pub(crate) mod image_cache {
             }
         }
     }
+}
+
+/// Polls memory pressure on already-initialized page/program caches (never allocates lazily).
+pub fn poll_cache_pressure() {
+    ahead::poll_pressure();
+    image_cache::poll_pressure();
 }
 /// File data a sequential reader keeps in the block buffer: one long device read (up to
 /// the whole 4 MiB buffer, SexDrive's full batch of commands in flight) serves the
