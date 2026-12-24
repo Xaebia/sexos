@@ -9,8 +9,9 @@ use sex_vault::s3::{MemoryStorage, ObjectStorage};
 use sex_vault::smb3::{
     build_close_req, build_create_req, build_negotiate_req, build_query_dir_req, build_read_req,
     build_session_setup_req, build_tree_connect_req, build_write_req, decode_netbios_frame,
-    mint_shibari_token, NtStatus, ShareTable, Smb2Header, Smb3Server, SmbCommand, SmbDialect,
-    SmbFrame, SMB2_FLAGS_SERVER_TO_REDIR, SMB2_FLAGS_SIGNED, SMB2_HEADER_LEN,
+    mint_shibari_token, try_encode_netbios_frame, NtStatus, ShareTable, Smb2Header, Smb3Server,
+    SmbCommand, SmbDialect, SmbFrame, SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_SERVER_TO_REDIR,
+    SMB2_FLAGS_SIGNED, SMB2_HEADER_LEN,
 };
 use sha2::Sha256;
 
@@ -106,6 +107,19 @@ fn create_handle(
     fid
 }
 
+fn assert_unsigned_rejection(resp: &SmbFrame, expected: NtStatus) {
+    assert_eq!(resp.header.status, expected as u32);
+    assert_eq!(
+        resp.header.flags & SMB2_FLAGS_SIGNED,
+        0,
+        "auth rejection must never be signed"
+    );
+    assert_eq!(
+        resp.header.signature, [0u8; 16],
+        "auth rejection must carry zero signature"
+    );
+}
+
 fn build_tree_disconnect_req(message_id: u64, session_id: u64, tree_id: u32) -> SmbFrame {
     SmbFrame {
         header: Smb2Header::new_request(SmbCommand::TreeDisconnect, message_id, session_id, tree_id),
@@ -171,22 +185,31 @@ fn preauth_negotiate_session_setup_and_anon_echo_allow_unsigned() {
         NtStatus::AccessDenied as u32
     );
 
-    // Reflected SERVER_TO_REDIR frame is rejected even when properly signed.
+    // Reflected SERVER_TO_REDIR frame is rejected (unsigned!) even when properly signed.
     let mut reflected = build_echo_req(6, sid);
     reflected.header.flags |= SMB2_FLAGS_SERVER_TO_REDIR;
     sign(&mut reflected, &key);
-    assert_eq!(
-        srv.handle_frame(&reflected, &mut store, 105).header.status,
-        NtStatus::AccessDenied as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&reflected, &mut store, 105),
+        NtStatus::AccessDenied,
     );
 
-    // Compound frames (next_command != 0) are explicitly rejected.
+    // Compound frames (next_command != 0) are explicitly rejected (unsigned!).
     let mut compound = build_echo_req(7, sid);
     compound.header.next_command = 64;
     sign(&mut compound, &key);
-    assert_eq!(
-        srv.handle_frame(&compound, &mut store, 106).header.status,
-        NtStatus::NotSupported as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&compound, &mut store, 106),
+        NtStatus::NotSupported,
+    );
+
+    // Async frames (SMB2_FLAGS_ASYNC_COMMAND) are explicitly rejected (unsigned!).
+    let mut async_req = build_echo_req(8, sid);
+    async_req.header.flags |= SMB2_FLAGS_ASYNC_COMMAND;
+    sign(&mut async_req, &key);
+    assert_unsigned_rejection(
+        &srv.handle_frame(&async_req, &mut store, 107),
+        NtStatus::NotSupported,
     );
 }
 
@@ -196,51 +219,63 @@ fn post_session_requests_require_valid_signature() {
     let mut store = MemoryStorage::new();
     let (sid, key) = open_session(&mut srv, &mut store, "alice");
 
-    // Signature-stripping downgrade (unsigned TreeConnect) must fail.
+    // Signature-stripping downgrade (unsigned TreeConnect) must fail without signing oracle.
     let unsigned_tc = build_tree_connect_req(2, sid, r"\\zima\photos");
-    assert_eq!(
-        srv.handle_frame(&unsigned_tc, &mut store, 200).header.status,
-        NtStatus::AccessDenied as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&unsigned_tc, &mut store, 200),
+        NtStatus::AccessDenied,
     );
     assert_eq!(srv.active_tree_count(), 0);
 
-    // Tampered signature (1-bit flip) must fail.
+    // Tampered signature (1-bit flip) must fail without signing oracle.
     let mut bad_sig_tc = build_tree_connect_req(3, sid, r"\\zima\photos");
     sign(&mut bad_sig_tc, &key);
     bad_sig_tc.header.signature[15] ^= 0x01;
-    assert_eq!(
-        srv.handle_frame(&bad_sig_tc, &mut store, 201).header.status,
-        NtStatus::AccessDenied as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&bad_sig_tc, &mut store, 201),
+        NtStatus::AccessDenied,
     );
     assert_eq!(srv.active_tree_count(), 0);
 
     // Valid signed TreeConnect succeeds.
     let tid = connect_tree(&mut srv, &mut store, sid, &key, r"\\zima\photos");
 
-    // Tampered payload after signing must fail.
+    // Tampered payload after signing must fail without signing oracle.
     let mut tampered_create = build_create_req(4, sid, tid, "ok.txt", true, false);
     sign(&mut tampered_create, &key);
     tampered_create.payload[1] = b'x';
-    assert_eq!(
-        srv.handle_frame(&tampered_create, &mut store, 202).header.status,
-        NtStatus::AccessDenied as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&tampered_create, &mut store, 202),
+        NtStatus::AccessDenied,
     );
     assert_eq!(srv.open_handle_count(), 0);
 
-    // Unsigned Logoff must fail and leave the session alive.
+    // Tampered reserved header bytes (32..36) after signing must fail without signing oracle.
+    let mut reserved_req = build_echo_req(13, sid);
+    reserved_req.header.reserved = 0x1122_3344;
+    let roundtrip = Smb2Header::parse(&reserved_req.header.serialize()).expect("header roundtrip");
+    assert_eq!(roundtrip.reserved, 0x1122_3344);
+    sign(&mut reserved_req, &key);
+    reserved_req.header.reserved = 0x1122_3345;
+    assert_unsigned_rejection(
+        &srv.handle_frame(&reserved_req, &mut store, 202),
+        NtStatus::AccessDenied,
+    );
+
+    // Unsigned Logoff must fail without signing oracle and leave the session alive.
     let unsigned_logoff = build_logoff_req(5, sid);
-    assert_eq!(
-        srv.handle_frame(&unsigned_logoff, &mut store, 203).header.status,
-        NtStatus::AccessDenied as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&unsigned_logoff, &mut store, 203),
+        NtStatus::AccessDenied,
     );
     assert_eq!(srv.active_session_count(), 1);
 
-    // Signed Echo with wrong key fails; with valid key succeeds.
+    // Signed Echo with wrong key fails without signing oracle; with valid key succeeds.
     let mut bad_echo = build_echo_req(6, sid);
     sign(&mut bad_echo, &[0x55u8; 32]);
-    assert_eq!(
-        srv.handle_frame(&bad_echo, &mut store, 204).header.status,
-        NtStatus::AccessDenied as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&bad_echo, &mut store, 204),
+        NtStatus::AccessDenied,
     );
     let mut good_echo = build_echo_req(7, sid);
     sign(&mut good_echo, &key);
@@ -251,41 +286,42 @@ fn post_session_requests_require_valid_signature() {
     // Unknown session_id on post-session commands fails with UserSessionDeleted.
     let mut ghost_tc = build_tree_connect_req(8, sid + 999, r"\\zima\photos");
     sign(&mut ghost_tc, &key);
-    assert_eq!(
-        srv.handle_frame(&ghost_tc, &mut store, 206).header.status,
-        NtStatus::UserSessionDeleted as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&ghost_tc, &mut store, 206),
+        NtStatus::UserSessionDeleted,
     );
 
     // Valid unsigned/signed SessionSetup with bogus non-zero session_id rejected.
     let tok = mint_shibari_token(TEST_SECRET, "alice");
     let mut stale_setup = build_session_setup_req(9, &tok);
     stale_setup.header.session_id = sid + 999;
-    assert_eq!(
-        srv.handle_frame(&stale_setup, &mut store, 207).header.status,
-        NtStatus::UserSessionDeleted as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&stale_setup, &mut store, 207),
+        NtStatus::UserSessionDeleted,
     );
 
-    // Unsigned SessionSetup claiming an active session_id is rejected.
+    // Unsigned SessionSetup claiming an active session_id is rejected without signing oracle.
     let mut hijack_setup = build_session_setup_req(10, &tok);
     hijack_setup.header.session_id = sid;
-    assert_eq!(
-        srv.handle_frame(&hijack_setup, &mut store, 208).header.status,
-        NtStatus::AccessDenied as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&hijack_setup, &mut store, 208),
+        NtStatus::AccessDenied,
     );
 
-    // Signed Logoff succeeds and invalidates subsequent signed frames.
+    // Signed Logoff succeeds, returns a signed reply, and invalidates subsequent frames.
     let mut good_logoff = build_logoff_req(11, sid);
     sign(&mut good_logoff, &key);
     let lo_resp = srv.handle_frame(&good_logoff, &mut store, 209);
     assert_eq!(lo_resp.header.status, NtStatus::Success as u32);
+    verify_resp_sig(&lo_resp, &key);
     assert_eq!(srv.active_session_count(), 0);
     assert_eq!(srv.active_tree_count(), 0);
 
     let mut post_logoff = build_echo_req(12, sid);
     sign(&mut post_logoff, &key);
-    assert_eq!(
-        srv.handle_frame(&post_logoff, &mut store, 210).header.status,
-        NtStatus::UserSessionDeleted as u32
+    assert_unsigned_rejection(
+        &srv.handle_frame(&post_logoff, &mut store, 210),
+        NtStatus::UserSessionDeleted,
     );
 }
 
@@ -401,6 +437,10 @@ fn create_and_tree_connect_reject_traversal_and_malformed_paths() {
         "\\\\zima\\photos\0",
         r"\\zima\.",
         r"\\zima\..",
+        r"\\.. \photos",
+        r"\\zima.\photos",
+        r" \\zima\photos",
+        r"\\zima\photos ",
     ] {
         let mut req = build_tree_connect_req(2, sid, bad_unc);
         sign(&mut req, &key);
@@ -439,6 +479,13 @@ fn create_and_tree_connect_reject_traversal_and_malformed_paths() {
         r"2026/sub\file.txt",
         "a//b.txt",
         r"a\\b.txt",
+        "a/.. /b",
+        "a/foo /b",
+        "file.txt.",
+        "...",
+        "   ",
+        " foo.txt",
+        "foo.txt ",
     ];
     for path in bad_paths {
         for (create_if_missing, is_dir) in [(true, false), (false, false), (false, true)] {
@@ -659,4 +706,19 @@ fn malformed_negotiate_and_netbios_frames_rejected() {
     let mut short = vec![0x00, 0x00, 0x00, 10];
     short.extend_from_slice(&[0u8; SMB2_HEADER_LEN]);
     assert!(decode_netbios_frame(&short).is_none());
+
+    // Oversized NetBIOS frame (> 24-bit limit) rejected without silent truncation.
+    let huge = SmbFrame {
+        header: Smb2Header::new_request(SmbCommand::Write, 3, 0, 0),
+        payload: vec![0u8; 0x0100_0000],
+    };
+    assert!(try_encode_netbios_frame(&huge).is_none());
+
+    // Negotiated dialect cannot be downgraded after initial negotiation.
+    let neg_hi = srv.handle_frame(&build_negotiate_req(4, &[SmbDialect::Smb311]), &mut store, 802);
+    assert_eq!(neg_hi.header.status, NtStatus::Success as u32);
+    assert_eq!(srv.negotiated_dialect(), SmbDialect::Smb311);
+    let neg_lo = srv.handle_frame(&build_negotiate_req(5, &[SmbDialect::Smb202]), &mut store, 803);
+    assert_eq!(neg_lo.header.status, NtStatus::NotSupported as u32);
+    assert_eq!(srv.negotiated_dialect(), SmbDialect::Smb311);
 }
