@@ -178,6 +178,74 @@ const WALK_GAP_MAX: u64 = 64;
 const WALK_SPAN_MAX: usize = 256;
 /// Upper bound on children in one internal B+tree node: `(BLOCK - OFF_SLOTS) / (REC_HEAD + 8 + 2) == 140`.
 const WALK_CHILDREN_MAX: usize = 160;
+/// Maximum contiguous dirty tree blocks coalesced into one `write_run` during `commit_inner` (128 KiB).
+const COMMIT_RUN_MAX: usize = 32;
+/// Maximum dirty slots collected per pass in `commit_inner` (stack-bounded for `no_std`).
+const COMMIT_COLLECT_MAX: usize = 256;
+/// Stack fallback staging capacity (16 KiB) when every cache slot is simultaneously dirty.
+const COMMIT_STACK_STAGE: usize = 4;
+/// Maximum simultaneously active in-RAM CoW `WorldEpoch` snapshots.
+pub const MAX_EPOCHS: usize = 16;
+/// Coalesced block-run log capacity for post-fork allocations and retained blocks.
+const EPOCH_ALLOC_CAP: usize = 512;
+const EPOCH_RETAIN_CAP: usize = 512;
+
+/// Handle returned by [`Fs::fork_epoch`] identifying an active ephemeral CoW snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochHandle {
+    pub name: u64,
+    pub root: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct EpochEntry {
+    name: u64,
+    root: u64,
+    generation: u64,
+    committed_gen: u64,
+    next_id: u64,
+    seq: u32,
+    changed: bool,
+    shared: bool,
+    map_full: bool,
+    suspect: bool,
+}
+impl EpochEntry {
+    const EMPTY: Self = Self {
+        name: 0,
+        root: 0,
+        generation: 0,
+        committed_gen: 0,
+        next_id: 0,
+        seq: 0,
+        changed: false,
+        shared: false,
+        map_full: false,
+        suspect: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct AllocRun {
+    start: u64,
+    len: u32,
+    tag: u32,
+}
+impl AllocRun {
+    const EMPTY: Self = Self { start: 0, len: 0, tag: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct RetainRun {
+    start: u64,
+    len: u32,
+    freed_seq: u32,
+    born_gen: u64,
+}
+impl RetainRun {
+    const EMPTY: Self = Self { start: 0, len: 0, freed_seq: 0, born_gen: 0 };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { File, Dir }
@@ -453,6 +521,18 @@ pub struct Fs<'a, D: Device> {
     /// read since mount (a walked mount read them all).
     scrub_from: Option<Key>,
     scrubbed: bool,
+    /// Active ephemeral in-RAM CoW `WorldEpoch` snapshots, kept sorted by ascending `seq`.
+    epochs: [EpochEntry; MAX_EPOCHS],
+    pub(crate) epoch_count: usize,
+    epoch_seq: u32,
+    /// Smallest generation among active epochs (`u64::MAX` when none are active).
+    min_pinned_gen: u64,
+    /// Coalesced blocks allocated after the oldest active epoch (freed on `rollback_epoch`).
+    alloc_log: [AllocRun; EPOCH_ALLOC_CAP],
+    alloc_len: usize,
+    /// Coalesced pre-fork tree/data blocks retained while pinned by an active epoch.
+    retain_log: [RetainRun; EPOCH_RETAIN_CAP],
+    retain_len: usize,
 }
 const MEMO: usize = 512;
 fn memo_at(block: u64) -> usize { ((block ^ (block >> 9) ^ (block >> 18)) as usize) & (MEMO - 1) }
@@ -504,7 +584,10 @@ impl<'a, D: Device> Fs<'a, D> {
         Fs { dev, mem, total, root: 0, next_id: 0, generation: 0, tx: 0, free: 0, pending_count: 0, pending_span: (usize::MAX, 0), cursor: SB_SLOTS, meta_cursor: total.saturating_sub(1), clock: 0,
             changed: false, edits: 0, poisoned: false, value: [0; VALUE_MAX], value_len: 0, sequential: (0, 0), misplaced: 0, heal_from: None,
             memo: [const { core::cell::Cell::new(u32::MAX) }; MEMO], fresh_tail: None, fresh_block: u64::MAX, no_stretch: u64::MAX,
-            v2: true, map_full: false, suspect: false, shared: false, dirty: [u32::MAX; DIRTY], dirty_n: 0, last_touch: u32::MAX, ext_end: core::cell::Cell::new(0), scrub_from: None, scrubbed: false }
+            v2: true, map_full: false, suspect: false, shared: false, dirty: [u32::MAX; DIRTY], dirty_n: 0, last_touch: u32::MAX, ext_end: core::cell::Cell::new(0), scrub_from: None, scrubbed: false,
+            epochs: [EpochEntry::EMPTY; MAX_EPOCHS], epoch_count: 0, epoch_seq: 0, min_pinned_gen: u64::MAX,
+            alloc_log: [AllocRun::EMPTY; EPOCH_ALLOC_CAP], alloc_len: 0,
+            retain_log: [RetainRun::EMPTY; EPOCH_RETAIN_CAP], retain_len: 0 }
     }
 
     fn reset_maps(&mut self) {
@@ -555,6 +638,7 @@ impl<'a, D: Device> Fs<'a, D> {
         self.next_id = next;
         self.tx = generation + 1;
         self.changed = false;
+        self.clear_epochs();
         self.reset_maps();
         self.misplaced = 0;
         self.heal_from = None;
@@ -806,6 +890,15 @@ impl<'a, D: Device> Fs<'a, D> {
     fn unpin(&mut self, i: usize) { self.mem.slots[i].pins -= 1; }
     fn unpin_all(&mut self) { for s in self.mem.slots.iter_mut() { s.pins = 0; } }
 
+    fn mark_alloc(&mut self, block: u64) -> Result<()> {
+        if self.epoch_count > 0 {
+            self.record_epoch_alloc(block)?;
+        }
+        set_bit(self.mem.used, block, true);
+        self.touched(block);
+        self.free -= 1;
+        Ok(())
+    }
     fn alloc(&mut self) -> Result<u64> {
         if self.free == 0 { return Err(Error::NoSpace); }
         for _ in 0..2 {
@@ -814,9 +907,7 @@ impl<'a, D: Device> Fs<'a, D> {
                 let word = self.mem.used[(at / 64) as usize];
                 if word == u64::MAX { at = (at / 64 + 1) * 64; continue; }
                 if !bit(self.mem.used, at) {
-                    set_bit(self.mem.used, at, true);
-                    self.touched(at);
-                    self.free -= 1;
+                    self.mark_alloc(at)?;
                     self.cursor = at + 1;
                     return Ok(at);
                 }
@@ -840,9 +931,7 @@ impl<'a, D: Device> Fs<'a, D> {
                 let word = self.mem.used[(at / 64) as usize];
                 if word == u64::MAX { at = (at / 64 * 64).wrapping_sub(1); if at == u64::MAX { break; } continue; }
                 if !bit(self.mem.used, at) {
-                    set_bit(self.mem.used, at, true);
-                    self.touched(at);
-                    self.free -= 1;
+                    self.mark_alloc(at)?;
                     self.meta_cursor = at.saturating_sub(1).max(SB_SLOTS);
                     return Ok(at);
                 }
@@ -860,9 +949,7 @@ impl<'a, D: Device> Fs<'a, D> {
             let end = hint.saturating_add(NEAR).min(self.total);
             for at in hint..end {
                 if !bit(self.mem.used, at) {
-                    set_bit(self.mem.used, at, true);
-                    self.touched(at);
-                    self.free -= 1;
+                    self.mark_alloc(at)?;
                     self.cursor = at + 1;
                     return Ok(at);
                 }
@@ -873,9 +960,7 @@ impl<'a, D: Device> Fs<'a, D> {
         // fit from the cursor would drop a streaming file into the one-block holes an
         // old scattered file left, a few blocks apart all the way along.
         if let Some(at) = self.free_stretch() {
-            set_bit(self.mem.used, at, true);
-            self.touched(at);
-            self.free -= 1;
+            self.mark_alloc(at)?;
             self.cursor = at + 1;
             return Ok(at);
         }
@@ -907,9 +992,7 @@ impl<'a, D: Device> Fs<'a, D> {
     /// Takes exactly `block` if it is free, to grow a run of file data.
     fn take(&mut self, block: u64) -> bool {
         if block >= self.total || self.free <= RESERVED || bit(self.mem.used, block) { return false; }
-        set_bit(self.mem.used, block, true);
-        self.touched(block);
-        self.free -= 1;
+        if self.mark_alloc(block).is_err() { return false; }
         self.cursor = block + 1;
         true
     }
@@ -936,24 +1019,69 @@ impl<'a, D: Device> Fs<'a, D> {
     /// transaction's, otherwise a copy at a new block.
     fn writable(&mut self, block: u64) -> Result<(u64, usize)> {
         let i = self.fetch(block)?;
-        if gen_of(&self.mem.cache[i]) == self.tx { self.mem.slots[i].dirty = true; return Ok((block, i)); }
+        let node_gen = gen_of(&self.mem.cache[i]);
+        if node_gen == self.tx { self.mem.slots[i].dirty = true; return Ok((block, i)); }
+        let pinned_by_epoch = self.epoch_count > 0 && node_gen <= self.max_pinned_gen();
         self.pin(i);
         let copy = self.alloc_meta();
-        self.unpin(i);
-        let copy = copy?;
-        self.release(block);
+        if let Err(e) = copy { self.unpin(i); return Err(e); }
+        let copy = copy.unwrap();
+        if pinned_by_epoch {
+            if let Err(e) = self.retain_blocks(block, 1, node_gen) {
+                self.unpin(i);
+                return Err(e);
+            }
+            if self.mem.slots[i].dirty {
+                // Pre-fork dirty node is not yet on disk: keep slot `i` untouched and copy into a new slot.
+                let j = match self.victim() {
+                    Ok(j) => j,
+                    Err(e) => { self.unpin(i); return Err(e); }
+                };
+                self.unpin(i);
+                let (dst, src) = two_mut(self.mem.cache, j, i);
+                dst.copy_from_slice(src);
+                let tx = self.tx;
+                put_u64(dst, OFF_GEN, tx);
+                put_u64(dst, OFF_OWNER, copy);
+                self.mem.slots[j] = Slot { block: copy, dirty: true, stamp: 0, pins: 0 };
+                self.memo[memo_at(copy)].set(j as u32);
+                self.touch(j);
+                return Ok((copy, j));
+            }
+            self.unpin(i);
+        } else {
+            self.unpin(i);
+            self.release(block);
+        }
         let tx = self.tx;
         let n = &mut self.mem.cache[i];
         put_u64(n, OFF_GEN, tx);
         put_u64(n, OFF_OWNER, copy);
         self.mem.slots[i].block = copy;
         self.mem.slots[i].dirty = true;
+        self.memo[memo_at(copy)].set(i as u32);
         Ok((copy, i))
     }
-    fn drop_node(&mut self, block: u64, i: usize) {
-        let mine = gen_of(&self.mem.cache[i]) == self.tx;
+    fn drop_node(&mut self, block: u64, i: usize) -> Result<()> {
+        let node_gen = gen_of(&self.mem.cache[i]);
+        let mine = node_gen == self.tx;
+        if mine {
+            self.mem.slots[i] = Slot::EMPTY;
+            set_bit(self.mem.used, block, false);
+            self.touched(block);
+            self.free += 1;
+            return Ok(());
+        }
+        if self.epoch_count > 0 && node_gen <= self.max_pinned_gen() {
+            self.retain_blocks(block, 1, node_gen)?;
+            if !self.mem.slots[i].dirty {
+                self.mem.slots[i] = Slot::EMPTY;
+            }
+            return Ok(());
+        }
         self.mem.slots[i] = Slot::EMPTY;
-        if mine { set_bit(self.mem.used, block, false); self.touched(block); self.free += 1; } else { self.release(block); }
+        self.release(block);
+        Ok(())
     }
 
     // ---- tree ----
@@ -1046,7 +1174,7 @@ impl<'a, D: Device> Fs<'a, D> {
             let n = &self.mem.cache[i];
             if level(n) == 0 || count(n) != 1 { break; }
             let child = child_at(n, 0);
-            self.drop_node(new_root, i);
+            self.drop_node(new_root, i)?;
             new_root = child;
         }
         self.root = new_root;
@@ -1062,7 +1190,7 @@ impl<'a, D: Device> Fs<'a, D> {
             if at >= count(n) || key_at(n, at) != k { return Err(Error::NotFound); }
             remove_at(n, at);
             self.unpin(i);
-            if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i); return Ok((new_block, true)); }
+            if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i)?; return Ok((new_block, true)); }
             return Ok((new_block, false));
         }
         let at = child_index(&self.mem.cache[i], k);
@@ -1083,7 +1211,7 @@ impl<'a, D: Device> Fs<'a, D> {
             }
         } else { set_child(&mut self.mem.cache[i], at, new_child); }
         self.unpin(i);
-        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i); return Ok((new_block, true)); }
+        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i)?; return Ok((new_block, true)); }
         Ok((new_block, false))
     }
     /// The first record at or after `k`, with its value in `self.value`.
@@ -1413,7 +1541,7 @@ impl<'a, D: Device> Fs<'a, D> {
     /// Format 1: one record per block.
     fn map_block(&mut self, id: u64, index: u64, block: u64, sum: u64) -> Result<()> {
         let k = Key { id, kind: K_BLOCK, off: index };
-        if self.get(k)? { let old = get_u64(&self.value, 0); self.release(old); }
+        if self.get(k)? { let old = get_u64(&self.value, 0); self.release_data(old, 1)?; }
         let mut v = [0u8; 16];
         put_u64(&mut v, 0, block);
         put_u64(&mut v, 8, sum);
@@ -1739,12 +1867,106 @@ impl<'a, D: Device> Fs<'a, D> {
         if result.is_err() { self.poisoned = true; }
         result
     }
+    /// Flushes all dirty cache slots by sorting by disk block number and coalescing
+    /// contiguous runs (up to `COMMIT_RUN_MAX` / `dev.run_blocks()`) into `write_run`
+    /// commands. Falls back to `write_slot` for single isolated blocks or devices with
+    /// `run_blocks() < 2`. Slots are marked clean only after their write succeeds.
+    fn flush_dirty_slots(&mut self) -> Result<()> {
+        let dev_run_max = self.dev.run_blocks().min(COMMIT_RUN_MAX);
+        if dev_run_max < 2 {
+            for i in 0..self.mem.slots.len() {
+                if self.mem.slots[i].dirty { self.write_slot(i)?; }
+            }
+            return Ok(());
+        }
+        let mut dirty = [(0u64, 0u32); COMMIT_COLLECT_MAX];
+        loop {
+            let mut n = 0usize;
+            for (i, s) in self.mem.slots.iter().enumerate() {
+                if s.dirty {
+                    dirty[n] = (s.block, i as u32);
+                    n += 1;
+                    if n == COMMIT_COLLECT_MAX { break; }
+                }
+            }
+            if n == 0 { return Ok(()); }
+            dirty[..n].sort_unstable_by_key(|&(block, _)| block);
+            let mut idx = 0usize;
+            while idx < n {
+                let mut end = idx + 1;
+                while end < n && dirty[end].0 == dirty[end - 1].0 + 1 {
+                    end += 1;
+                }
+                let mut cur = idx;
+                while cur < end {
+                    let max_chunk = (end - cur).min(dev_run_max);
+                    if max_chunk == 1 {
+                        self.write_slot(dirty[cur].1 as usize)?;
+                        cur += 1;
+                        continue;
+                    }
+                    let chunk_len = self.write_dirty_run(dirty[cur].0, &dirty[cur..cur + max_chunk])?;
+                    for &(_, slot_u32) in &dirty[cur..cur + chunk_len] {
+                        self.mem.slots[slot_u32 as usize].dirty = false;
+                    }
+                    cur += chunk_len;
+                }
+                idx = end;
+            }
+        }
+    }
+
+    /// Writes a contiguous run (`run.len() >= 2`) of dirty tree blocks starting at
+    /// `first` via a single `dev.write_run`, returning how many blocks were written.
+    fn write_dirty_run(&mut self, first: u64, run: &[(u64, u32)]) -> Result<usize> {
+        let s0 = run[0].1 as usize;
+        if run.iter().enumerate().all(|(k, &(_, s))| s as usize == s0 + k) {
+            for k in 0..run.len() {
+                let sum = node_sum(&self.mem.cache[s0 + k]);
+                put_u64(&mut self.mem.cache[s0 + k], OFF_SUM, sum);
+            }
+            self.dev.write_run(first, self.mem.cache[s0..s0 + run.len()].as_flattened()).map_err(|_| Error::Io)?;
+            return Ok(run.len());
+        }
+        // Prefer empty cache slots for staging (zero warm-slot eviction); fall back to
+        // any clean unpinned cache slots if empty slots cannot hold the run.
+        let (eb, ee) = self.staging_range(|_, s| s.block == u64::MAX);
+        let (stage_base, stage_len) = if ee - eb >= run.len() {
+            (eb, ee - eb)
+        } else {
+            let (cb, ce) = self.staging_range(|_, _| true);
+            if ce - cb > ee - eb { (cb, ce - cb) } else { (eb, ee - eb) }
+        };
+        if stage_len >= 2 {
+            let take = run.len().min(stage_len);
+            for k in 0..take {
+                let src = run[k].1 as usize;
+                let sum = node_sum(&self.mem.cache[src]);
+                put_u64(&mut self.mem.cache[src], OFF_SUM, sum);
+                self.mem.slots[stage_base + k] = Slot::EMPTY;
+                let (dst_blk, src_blk) = two_mut(self.mem.cache, stage_base + k, src);
+                dst_blk.copy_from_slice(src_blk);
+            }
+            self.dev.write_run(first, self.mem.cache[stage_base..stage_base + take].as_flattened()).map_err(|_| Error::Io)?;
+            return Ok(take);
+        }
+        // Every cache slot is simultaneously dirty: use a small stack buffer (16 KiB).
+        let take = run.len().min(COMMIT_STACK_STAGE);
+        let mut buf = [[0u8; BLOCK]; COMMIT_STACK_STAGE];
+        for k in 0..take {
+            let src = run[k].1 as usize;
+            let sum = node_sum(&self.mem.cache[src]);
+            put_u64(&mut self.mem.cache[src], OFF_SUM, sum);
+            buf[k].copy_from_slice(&self.mem.cache[src]);
+        }
+        self.dev.write_run(first, buf[..take].as_flattened()).map_err(|_| Error::Io)?;
+        Ok(take)
+    }
+
     fn commit_inner(&mut self) -> Result<()> {
         // The map goes into the same tree, so it is exactly as whole as the commit.
         if self.v2 { self.save_map()?; }
-        for i in 0..self.mem.slots.len() {
-            if self.mem.slots[i].dirty { self.write_slot(i)?; }
-        }
+        self.flush_dirty_slots()?;
         self.dev.flush().map_err(|_| Error::Io)?;
         let generation = self.generation + 1;
         let b = &mut *self.mem.scratch;
@@ -1764,7 +1986,7 @@ impl<'a, D: Device> Fs<'a, D> {
         self.dev.write(generation % SB_SLOTS, self.mem.scratch).map_err(|_| Error::Io)?;
         self.dev.flush().map_err(|_| Error::Io)?;
         self.generation = generation;
-        self.tx = generation + 1;
+        self.tx = self.tx.max(generation) + 1;
         self.changed = false;
         // Only now can what the old commit used be reused.
         let (lo, hi) = core::mem::replace(&mut self.pending_span, (usize::MAX, 0));
@@ -1777,6 +1999,241 @@ impl<'a, D: Device> Fs<'a, D> {
         }
         self.free += self.pending_count;
         self.pending_count = 0;
+        Ok(())
+    }
+
+    // ---- O(1) ephemeral root-pointer CoW WorldEpoch snapshots ----
+    fn clear_epochs(&mut self) {
+        self.epoch_count = 0;
+        self.min_pinned_gen = u64::MAX;
+        self.alloc_len = 0;
+        self.retain_len = 0;
+    }
+    fn max_pinned_gen(&self) -> u64 {
+        if self.epoch_count == 0 { 0 } else { self.epochs[self.epoch_count - 1].generation }
+    }
+    fn cur_epoch_seq(&self) -> u32 {
+        if self.epoch_count == 0 { 0 } else { self.epochs[self.epoch_count - 1].seq }
+    }
+    fn recompute_min_pinned(&mut self) {
+        self.min_pinned_gen = if self.epoch_count == 0 { u64::MAX } else { self.epochs[0].generation };
+    }
+    fn record_epoch_alloc(&mut self, block: u64) -> Result<()> {
+        let tag = self.cur_epoch_seq();
+        let scan_start = self.alloc_len.saturating_sub(4);
+        for r in &mut self.alloc_log[scan_start..self.alloc_len] {
+            if r.tag == tag && r.len < u32::MAX {
+                if r.start + r.len as u64 == block {
+                    r.len += 1;
+                    return Ok(());
+                }
+                if block + 1 == r.start {
+                    r.start = block;
+                    r.len += 1;
+                    return Ok(());
+                }
+            }
+        }
+        if self.alloc_len >= EPOCH_ALLOC_CAP { return Err(Error::NoSpace); }
+        self.alloc_log[self.alloc_len] = AllocRun { start: block, len: 1, tag };
+        self.alloc_len += 1;
+        Ok(())
+    }
+    pub(crate) fn retain_blocks(&mut self, mut start: u64, mut len: u64, born_gen: u64) -> Result<()> {
+        let freed_seq = self.cur_epoch_seq();
+        while len > 0 {
+            let chunk = len.min(u32::MAX as u64) as u32;
+            let mut merged = false;
+            let scan_start = self.retain_len.saturating_sub(4);
+            for r in &mut self.retain_log[scan_start..self.retain_len] {
+                if r.freed_seq == freed_seq && r.born_gen == born_gen {
+                    if let Some(new_len) = r.len.checked_add(chunk) {
+                        if r.start + r.len as u64 == start {
+                            r.len = new_len;
+                            merged = true;
+                            break;
+                        }
+                        if start + chunk as u64 == r.start {
+                            r.start = start;
+                            r.len = new_len;
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !merged {
+                if self.retain_len >= EPOCH_RETAIN_CAP { return Err(Error::NoSpace); }
+                self.retain_log[self.retain_len] = RetainRun { start, len: chunk, freed_seq, born_gen };
+                self.retain_len += 1;
+            }
+            start += chunk as u64;
+            len -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    /// Number of currently active ephemeral `WorldEpoch` snapshots.
+    pub fn active_epochs(&self) -> usize { self.epoch_count }
+
+    /// Captures an O(1) ephemeral in-RAM CoW snapshot of the current tree root with zero
+    /// disk writes. Subsequent mutations CoW-copy any tree node with `OFF_GEN < self.tx`
+    /// and retain pre-fork blocks until the epoch is either rolled back or dropped.
+    ///
+    /// Rejects `name == 0` (`Error::Name`), duplicate active names (`Error::Exists`), or a
+    /// full table (`MAX_EPOCHS`, `Error::NoSpace`).
+    pub fn fork_epoch(&mut self, name: u64) -> Result<EpochHandle> {
+        self.check()?;
+        if name == 0 { return Err(Error::Name); }
+        if self.epoch_count >= MAX_EPOCHS { return Err(Error::NoSpace); }
+        for e in &self.epochs[..self.epoch_count] {
+            if e.name == name { return Err(Error::Exists); }
+        }
+        let gen = self.tx;
+        self.tx = self.tx.checked_add(1).ok_or(Error::TooBig)?;
+        self.epoch_seq = self.epoch_seq.checked_add(1).ok_or(Error::TooBig)?;
+        let entry = EpochEntry {
+            name,
+            root: self.root,
+            generation: gen,
+            committed_gen: self.generation,
+            next_id: self.next_id,
+            seq: self.epoch_seq,
+            changed: self.changed,
+            shared: self.shared,
+            map_full: self.map_full,
+            suspect: self.suspect,
+        };
+        self.epochs[self.epoch_count] = entry;
+        self.epoch_count += 1;
+        self.recompute_min_pinned();
+        self.fresh_tail = None;
+        self.fresh_block = u64::MAX;
+        Ok(EpochHandle { name, root: entry.root, generation: entry.generation })
+    }
+
+    /// Rolls the live filesystem state back to the named `WorldEpoch` snapshot in RAM.
+    ///
+    /// Nested epochs stacked on top of `name` are unwound deterministically along with
+    /// `name`: newly allocated post-fork blocks are freed, cache slots with
+    /// `OFF_GEN > epoch.generation` are invalidated, deferred frees since the fork are
+    /// discarded, and `(root, next_id)` are restored.
+    pub fn rollback_epoch(&mut self, name: u64) -> Result<()> {
+        self.check()?;
+        if name == 0 { return Err(Error::Name); }
+        let Some(idx) = self.epochs[..self.epoch_count].iter().position(|e| e.name == name) else {
+            return Err(Error::NotFound);
+        };
+        let target = self.epochs[idx];
+        // Unwind `target` and any newer nested epochs stacked on top of it.
+        self.epoch_count = idx;
+        self.recompute_min_pinned();
+
+        // Discard deferred releases that happened after `target` was forked (they are live again).
+        let mut r_keep = 0usize;
+        for i in 0..self.retain_len {
+            if self.retain_log[i].freed_seq < target.seq {
+                self.retain_log[r_keep] = self.retain_log[i];
+                r_keep += 1;
+            }
+        }
+        self.retain_len = r_keep;
+
+        // Free blocks allocated after `target` was forked.
+        let committed_since = self.generation != target.committed_gen;
+        let mut a_keep = 0usize;
+        for i in 0..self.alloc_len {
+            let run = self.alloc_log[i];
+            if run.tag < target.seq {
+                self.alloc_log[a_keep] = run;
+                a_keep += 1;
+                continue;
+            }
+            for k in 0..run.len as u64 {
+                let b = run.start + k;
+                if !bit(self.mem.used, b) { continue; }
+                if committed_since {
+                    self.release(b);
+                } else {
+                    if bit(self.mem.pending, b) {
+                        set_bit(self.mem.pending, b, false);
+                        self.pending_count -= 1;
+                    }
+                    set_bit(self.mem.used, b, false);
+                    self.touched(b);
+                    self.free += 1;
+                }
+            }
+        }
+        self.alloc_len = a_keep;
+
+        // Invalidate cache slots created after `target.generation`.
+        for i in 0..self.mem.slots.len() {
+            if self.mem.slots[i].block != u64::MAX && gen_of(&self.mem.cache[i]) > target.generation {
+                self.mem.slots[i] = Slot::EMPTY;
+            }
+        }
+
+        self.root = target.root;
+        self.next_id = target.next_id;
+        self.changed = target.changed || committed_since;
+        self.shared = target.shared;
+        self.map_full = target.map_full;
+        self.suspect = target.suspect;
+        self.fresh_tail = None;
+        self.fresh_block = u64::MAX;
+        self.sequential = (0, 0);
+        self.no_stretch = u64::MAX;
+        self.tx = self.tx.max(target.generation) + 1;
+        Ok(())
+    }
+
+    /// Drops (commits forward) a named `WorldEpoch` snapshot, releasing all retained
+    /// pre-fork blocks that are no longer pinned by any remaining active epoch.
+    pub fn drop_epoch(&mut self, name: u64) -> Result<()> {
+        self.check()?;
+        if name == 0 { return Err(Error::Name); }
+        let Some(idx) = self.epochs[..self.epoch_count].iter().position(|e| e.name == name) else {
+            return Err(Error::NotFound);
+        };
+        for i in idx + 1..self.epoch_count {
+            self.epochs[i - 1] = self.epochs[i];
+        }
+        self.epoch_count -= 1;
+        self.recompute_min_pinned();
+
+        // Release any retained blocks no longer pinned by any remaining active epoch.
+        let mut r_keep = 0usize;
+        for i in 0..self.retain_len {
+            let run = self.retain_log[i];
+            let still_pinned = self.epochs[..self.epoch_count]
+                .iter()
+                .any(|e| e.seq <= run.freed_seq && e.generation >= run.born_gen);
+            if still_pinned {
+                self.retain_log[r_keep] = run;
+                r_keep += 1;
+            } else {
+                for k in 0..run.len as u64 {
+                    self.release(run.start + k);
+                }
+            }
+        }
+        self.retain_len = r_keep;
+
+        // Prune allocation records older than the oldest remaining epoch.
+        if self.epoch_count == 0 {
+            self.alloc_len = 0;
+        } else {
+            let min_seq = self.epochs[0].seq;
+            let mut a_keep = 0usize;
+            for i in 0..self.alloc_len {
+                if self.alloc_log[i].tag >= min_seq {
+                    self.alloc_log[a_keep] = self.alloc_log[i];
+                    a_keep += 1;
+                }
+            }
+            self.alloc_len = a_keep;
+        }
         Ok(())
     }
     /// Forget everything since the last commit, including after an error.
@@ -1844,7 +2301,7 @@ impl<'a, D: Device> Fs<'a, D> {
                     let n = &f.mem.cache[i];
                     if level(n) == 0 || count(n) != 1 { break; }
                     let child = child_at(n, 0);
-                    f.drop_node(new_root, i);
+                    f.drop_node(new_root, i)?;
                     new_root = child;
                 }
                 f.root = new_root;
@@ -1897,7 +2354,7 @@ impl<'a, D: Device> Fs<'a, D> {
         let Some((&at, rest)) = path.split_first() else {
             // The leaf itself: its records are kept by the caller; the block goes.
             let i = self.fetch(block)?;
-            self.drop_node(block, i);
+            self.drop_node(block, i)?;
             return Ok((block, true));
         };
         let (new_block, i) = self.writable(block)?;
@@ -1916,7 +2373,7 @@ impl<'a, D: Device> Fs<'a, D> {
         } else { set_child(&mut self.mem.cache[i], at, new_child); }
         self.mem.slots[i].dirty = true;
         self.unpin(i);
-        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i); return Ok((new_block, true)); }
+        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i)?; return Ok((new_block, true)); }
         Ok((new_block, false))
     }
     /// Every invariant, for tests and for a repair command later. Returns (nodes, data blocks).
