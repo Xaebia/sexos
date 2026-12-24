@@ -34,6 +34,7 @@ patch -d "$src" -p1 < "$here/sexos-process-name.patch"
 patch -d "$src" -p1 < "$here/nak-compiler-bindings.patch"
 patch -d "$src" -p1 < "$here/sexos-fourcc.patch"
 patch -d "$src" -p1 < "$here/sexos-instance.patch"
+patch -d "$src" -p1 < "$here/sexos-nak-env.patch"
 cp "$here"/nvkmd_sexos.{c,h} "$here"/sexos-{enumerate.c,enumerate.h,probe-main.c,build-id.ld} "$src/src/nouveau/vulkan/"
 # The whole driver: NVK with the SexOS GPU service back end (ports/mesa/winsys)
 # in place of the Nouveau one. Built by ports/mesa/build_nvk.sh after this script.
@@ -154,8 +155,8 @@ def args(values):
     return '[' + ', '.join(q(s) for s in values) + ']'
 cc = program('clang')
 triple = '--target=x86_64-unknown-none-elf'
-common = [triple, '--sysroot=' + str(sdk), '-isystem', sdk/'include-c', '-mno-red-zone', '-fPIC', '-D_POSIX_C_SOURCE=200809L', '-D_BSD_SOURCE=1', '-D__sexos__=1']
-cxx = ['-nostdinc++', '-D_GNU_SOURCE=1', '-isystem', sdk/'libcxx/include/c++/v1']
+common = [triple, '--sysroot=' + str(sdk), '-isystem', sdk/'include-c', '-mno-red-zone', '-fPIC', '-D_POSIX_C_SOURCE=200809L', '-D_BSD_SOURCE=1', '-D_GNU_SOURCE=1', '-D__sexos__=1']
+cxx = ['-nostdinc++', '-isystem', sdk/'libcxx/include/c++/v1']
 target_deps = out/'rust-build/x86_64-sex-std/release/deps'
 host_deps = out/'rust-build/release/deps'
 runtime, = target_deps.glob('libsex_std-*.rlib')

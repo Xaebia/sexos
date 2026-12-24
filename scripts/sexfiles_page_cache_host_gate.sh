@@ -46,7 +46,7 @@ pathlib.Path(sys.argv[2]).write_text(out)
 PY
 
 echo "[sexfiles-page-cache-gate] Compiling and running host unit tests..."
-SEXFILES_IPC_V2_HOST_SRC="$TEST_DIR/ipc_v2_host.rs" rustc --edition=2021 --test \
+SEXFILES_IPC_V2_HOST_SRC="$TEST_DIR/ipc_v2_host.rs" rustc --edition=2021 --test -O -C overflow-checks=on \
   "$ROOT_DIR/tests/sexfiles_page_cache.rs" -o "$TEST_DIR/page-cache-tests"
 "$TEST_DIR/page-cache-tests" --nocapture
 

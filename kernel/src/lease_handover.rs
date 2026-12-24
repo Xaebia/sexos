@@ -83,6 +83,12 @@ pub fn power_cut(group: u8) -> bool { table(|t| t.0.power_cut(group)).unwrap_or(
 /// The group's power is back and its functions answer.
 /// Power is back on the group: its generation, for the driver the broker wakes.
 pub fn power_restored(group: u8) -> u32 { table(|t| t.0.power_restored(group)).unwrap_or(0) }
+/// Restart path, interrupts off: Some(a lease is held), None when none is enrolled or the
+/// table is busy (it never waits).
+pub fn any_held_now() -> Option<bool> {
+    if ENROLLED.load(Ordering::Acquire) == 0 { return None; }
+    TABLE.try_lock().map(|t| t.0.any_held())
+}
 /// (leases enrolled in the group, one of them held), for the broker's record.
 pub fn group_state(group: u8) -> (bool, bool) { table(|t| t.0.group_state(group)).unwrap_or((false, false)) }
 

@@ -61,10 +61,12 @@ fn rtx(m: &zebra::model::Model<'_>) -> Result<Arc<dyn GpuBackend>, String> {
 
 fn main() {
     sex_std::name_window(b"Zebra");
-    // `zebra run` on the RTX 3070 through Satin when the GPU service has a lane free
-    // (--cpu keeps the CPU). Not `serve` yet: the GPU calls wait on this program's one
-    // inbox and would drop the network's messages meanwhile.
-    if std::env::args().nth(1).as_deref() == Some("run") {
+    // The GPU's replies and the network's share this program's one inbox: whichever
+    // task takes the other's message keeps it in the mailbox for its owner.
+    sex_satin_v3::share_inbox(sex_satin_v3::Inbox { take: |f| sex_app::mailbox::take(f), put: sex_app::mailbox::put });
+    // `run` and `serve` on the RTX 3070 through Satin when the GPU service has a lane
+    // free (--cpu keeps the CPU).
+    if matches!(std::env::args().nth(1).as_deref(), Some("run" | "serve")) {
         zebra_cli::set_gpu_factory(rtx);
     }
     zebra_cli::main()

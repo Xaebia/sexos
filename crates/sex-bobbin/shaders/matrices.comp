@@ -1,0 +1,47 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Matrices, structs passed around whole, vectors of conditions (lang_matrices).
+layout(local_size_x = 64) in;
+struct Bone { mat4 m; mat3 n; };
+struct Pair { vec2 at; mat2 turn; uint tag[2]; };
+layout(std430, binding = 0) readonly buffer B { Bone bones[]; };
+layout(std430, binding = 1) buffer O { vec4 o[]; };
+layout(std430, binding = 2) buffer P { Pair pairs[]; };
+const mat2 QUARTER = mat2(0, 1, -1, 0);
+vec4 scratch = vec4(1, 2, 3, 4);
+
+Pair turned(Pair p, mat2 by) {
+    Pair r = p;
+    r.at = by * p.at;
+    r.turn = by * p.turn;
+    r.tag[1] = p.tag[0] + 5u;
+    if (p.tag[0] == 3u) { return p; }
+    return r;
+}
+
+mat3 stretch(float k) { return mat3(k); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    Bone b = bones[i];
+    vec4 v = vec4(1, 2, 3, i);
+    uint n = i * 8u;
+    o[n + 0] = b.m * v;
+    o[n + 1] = v * b.m;
+    mat4 square = b.m * transpose(b.m);
+    o[n + 2] = square[i & 3u];
+    o[n + 3] = vec4(stretch(2.0) * b.n * v.xyz, determinant(mat3(b.m)));
+    mat2 outer = outerProduct(v.wy, vec2(5, 7)) * 2.0;
+    outer[1].x = 9.0;
+    scratch.zw += outer[1];
+    o[n + 4] = vec4(outer[0], scratch.zw);
+    mat3 a = b.n;
+    a[0][0] += 40.0; a[1][1] += 40.0; a[2][2] += 40.0;
+    o[n + 5] = vec4(inverse(a)[i % 3u], 0);
+    bvec4 less = lessThan(o[n + 0], vec4(i));
+    o[n + 6] = mix(v, -v, less);
+    bvec4 odd = notEqual(uvec4(i, i >> 1, i >> 2, i >> 3) & 1u, uvec4(0));
+    o[n + 7] = vec4(any(odd), all(odd.xyz), odd.yxw == bvec3(true, false, true), not(odd).z ? 3.0 : 4.0);
+    Pair p = pairs[i];
+    pairs[i] = turned(p, QUARTER);
+}

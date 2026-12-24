@@ -56,6 +56,8 @@ pub use sex_program_rules::app_resource_state;
 #[cfg(target_arch = "x86_64")]
 pub use sex_program_rules::app_catalog_state;
 #[cfg(target_arch = "x86_64")]
+pub use sex_program_rules::lazy as lazy_state;
+#[cfg(target_arch = "x86_64")]
 pub mod app_resources;
 pub use sex_pdx::program_image;
 pub mod program_records;
@@ -94,6 +96,8 @@ pub mod interrupts;
 pub mod core_local;
 #[cfg(target_arch = "x86_64")]
 pub mod apic;
+#[cfg(target_arch = "x86_64")]
+pub mod tsc_deadline;
 #[cfg(target_arch = "x86_64")]
 pub mod smp;
 #[cfg(target_arch = "x86_64")]
