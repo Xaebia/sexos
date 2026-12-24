@@ -64,7 +64,9 @@ impl awcc::Firmware for Wmax<'_> {
 }
 
 /// The Alienware fan controller, when the machine has one.
-pub struct Awcc { dev: AmlName, method: [u8; 4], pub inventory: awcc::Inventory, pub last: awcc::Reading, reads: u32 }
+pub struct Awcc { dev: AmlName, method: [u8; 4], pub inventory: awcc::Inventory, pub last: awcc::Reading, reads: u32,
+    /// The boost each fan has now (written by [`Awcc::steer`]).
+    boost: [u8; awcc::MAX_RESOURCES] }
 
 impl Awcc {
     pub fn find(aml: &Aml, devices: &[Device]) -> Option<Self> {
@@ -89,7 +91,7 @@ impl Awcc {
         for p in inventory.profiles() {
             serial_println!("[sexacpi.awcc.profile] id={:#04x} kind={}", p, awcc::kind(*p).map_or("unknown", awcc::kind_name));
         }
-        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0 })
+        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES] })
     }
 
     fn fw<'a>(&'a self, aml: &'a Aml) -> Wmax<'a> { Wmax { aml, dev: &self.dev, method: self.method } }
@@ -105,10 +107,28 @@ impl Awcc {
             for (i, s) in self.inventory.sensors().iter().enumerate() {
                 temps.push_str(&alloc::format!("{}:{} ", awcc::sensor_name(*s), r.celsius[i].map_or(-1, |c| c as i32)));
             }
-            serial_println!("[sexacpi.awcc.reading] rpm={} celsius={} profile={}", fans.trim_end(), temps.trim_end(),
-                r.profile.and_then(awcc::kind).map_or("unknown", awcc::kind_name));
+            serial_println!("[sexacpi.awcc.reading] rpm={} celsius={} profile={} boost={:?}", fans.trim_end(), temps.trim_end(),
+                r.profile.and_then(awcc::kind).map_or("unknown", awcc::kind_name), &self.boost[..self.inventory.fan_count]);
         }
         self.last = r;
+        self.steer(aml);
+    }
+
+    /// Speeds the fans up earlier than the balanced firmware curve does (`awcc::steer`):
+    /// a boost on top of that curve, so the firmware's own protection stays in charge.
+    fn steer(&mut self, aml: &Aml) {
+        let want = awcc::steer(&self.inventory, &self.last, &self.boost);
+        let inv = self.inventory;
+        for (i, f) in inv.fans().iter().enumerate() {
+            if want[i] == self.boost[i] { continue; }
+            let ok = awcc::set_boost(&mut self.fw(aml), &inv, f.id, want[i]);
+            let celsius = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|k| self.last.celsius[k]).map_or(-1, |c| c as i32);
+            serial_println!("[sexacpi.awcc.boost] fan={} from={} to={} cpu={} gpu={} rpm={} profile={} ok={}", awcc::fan_name(f.id), self.boost[i], want[i],
+                celsius(0x01), celsius(0x06), self.last.rpm[i].map_or(-1, |v| v as i32),
+                self.last.profile.and_then(awcc::kind).map_or("unknown", awcc::kind_name), ok as u8);
+            // A refused write is tried again on the next reading.
+            if ok { self.boost[i] = want[i]; }
+        }
     }
 
     /// Follows the desktop's power profile with the matching firmware thermal profile.

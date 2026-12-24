@@ -178,6 +178,14 @@ pub fn report() -> bool {
     t.meta_hex("lit", lit as u64);
     if let Some(p) = edp { t.meta_hex("edp", p as u64); }
     crate::hw_trace::finish();
+    // Why the package may stay in PC2 (megawave 6, x17 v644): a GT that never enters RC6
+    // and a display that never enters DC5/DC6 both keep it out of the deeper states.
+    // Read only: RC_CONTROL (0xA090, bit 18 = RC6 on), RC_STATE (0x138104), the RC6
+    // residency counter (0x138108, read twice a tick apart) and DC_STATE_EN (0x45504).
+    let rc6_a = bar.read(0x138108);
+    delay_us(100_000);
+    sex_pdx::serial_record!("[display.intel.rc6] rc_control={:#x} rc6_on={} rc_state={:#x} residency={} residency_100ms={} dc_state_en={:#x}",
+        bar.read(0xA090), (bar.read(0xA090) >> 18) & 1, bar.read(0x138104), rc6_a, bar.read(0x138108).wrapping_sub(rc6_a), bar.read(0x45504));
     sex_pdx::serial_record!("[display.intel] device={:04x} pipes_lit={} edp={} registers={} writes=aux_only",
         id.product, lit, edp.is_some() as u8, view.length);
     true
