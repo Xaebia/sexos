@@ -41,7 +41,6 @@ from xml.sax.saxutils import escape as xml_escape
 
 SCHEMA_VERSION = 1
 DEFAULT_BASELINE_NAME = "test/x17-581-v637"
-DEFAULT_BASELINE_WHEN = "2026-12-24 06:00 UTC"
 DEFAULT_BASELINE_REF = "docs/perf/x17/history.jsonl:2"
 MAX_HTTP_BYTES = 16 * 1024 * 1024  # 16 MiB cap on live HTTP fetch
 MAX_TIMEOUT_SECS = 3600.0
@@ -282,7 +281,7 @@ def strict_json_loads(text: str, *, origin: str) -> Any:
         return json.loads(text, parse_constant=_reject_json_constant)
     except ValidationError:
         raise
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         raise ValidationError(f"Invalid JSON in {origin}: {exc}") from exc
 
 
@@ -350,7 +349,7 @@ def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
 
 def _classify_site(raw_val: str) -> str | None:
     s = raw_val.strip().lower()
-    if not s:
+    if not s or "\\" in s:
         return None
     if s in ("youtube", "youtu"):
         return "youtube"
@@ -494,9 +493,10 @@ def parse_log_text(raw: str) -> dict[str, Any]:
         if not stripped:
             continue
 
-        # Only update site context on command/kaleidoscope or explicit site= lines (never [web.fetch], etc.).
+        # Only update site context on command lines running kaleidoscope or explicit site= lines.
         low_line = stripped.lower()
-        if "kaleidoscope" in low_line or "site=" in low_line:
+        is_kaleidoscope_cmd = "kaleidoscope" in low_line and ("run " in low_line or low_line.startswith("remote>"))
+        if is_kaleidoscope_cmd or "site=" in low_line:
             matched_hints = list(SITE_HINT_RE.finditer(stripped))
             if matched_hints:
                 classified_any: str | None = None
@@ -593,11 +593,21 @@ def parse_log_text(raw: str) -> dict[str, Any]:
 
         m = NVK_ERR_RE.search(stripped)
         if m:
+            if pending_rtpipe_ms:
+                warnings.append(
+                    f"line {line_no}: unclassified nvk.rtpipe pipeline= ms samples ({len(pending_rtpipe_ms)}) cleared on error"
+                )
+                pending_rtpipe_ms.clear()
             correctness_failures.append(f"line {line_no}: nvk.rtpipe {m.group('msg')}")
             continue
 
         m = NVK_FINAL_RE.search(stripped)
         if m:
+            if pending_rtpipe_ms:
+                warnings.append(
+                    f"line {line_no}: unclassified nvk.rtpipe pipeline= ms samples ({len(pending_rtpipe_ms)}) cleared on run end"
+                )
+                pending_rtpipe_ms.clear()
             verdict = m.group("verdict")
             details["nvk_rtpipe_verdicts"].append(verdict)
             if verdict != "complete":
