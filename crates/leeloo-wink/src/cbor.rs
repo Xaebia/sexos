@@ -115,7 +115,7 @@ fn head(out: &mut Vec<u8>, major: u8, v: u64) {
 }
 
 const LINEAR_DUP_LIMIT: usize = 16;
-const MAX_HASH_PROBES: usize = 64;
+const MAX_HASH_PROBES: usize = 128;
 
 #[inline]
 fn mix64(mut x: u64) -> u64 {
@@ -127,7 +127,8 @@ fn mix64(mut x: u64) -> u64 {
 }
 
 fn hash_bytes(h: &mut u64, tag: u8, bytes: &[u8]) {
-    *h = mix64(*h ^ tag as u64 ^ (bytes.len() as u64).rotate_left(17));
+    *h = mix64(*h ^ tag as u64);
+    *h = mix64(*h ^ (bytes.len() as u64));
     let mut chunks = bytes.chunks_exact(8);
     for c in &mut chunks {
         *h = mix64(*h ^ u64::from_le_bytes(c.try_into().unwrap()));
@@ -142,24 +143,35 @@ fn hash_bytes(h: &mut u64, tag: u8, bytes: &[u8]) {
 
 fn hash_into(v: &Value, h: &mut u64) {
     match v {
-        Value::Uint(x) => *h = mix64(*h ^ 0x11 ^ *x),
-        Value::Neg(x) => *h = mix64(*h ^ 0x22 ^ *x),
+        Value::Uint(x) => {
+            *h = mix64(*h ^ 0x11);
+            *h = mix64(*h ^ *x);
+        }
+        Value::Neg(x) => {
+            *h = mix64(*h ^ 0x22);
+            *h = mix64(*h ^ *x);
+        }
         Value::Bytes(b) => hash_bytes(h, 0x33, b),
         Value::Text(s) => hash_bytes(h, 0x44, s.as_bytes()),
         Value::Array(a) => {
-            *h = mix64(*h ^ 0x55 ^ (a.len() as u64));
+            *h = mix64(*h ^ 0x55);
+            *h = mix64(*h ^ (a.len() as u64));
             for x in a {
                 hash_into(x, h);
             }
         }
         Value::Map(m) => {
-            *h = mix64(*h ^ 0x66 ^ (m.len() as u64));
+            *h = mix64(*h ^ 0x66);
+            *h = mix64(*h ^ (m.len() as u64));
             for (k, val) in m {
                 hash_into(k, h);
                 hash_into(val, h);
             }
         }
-        Value::Bool(b) => *h = mix64(*h ^ 0x77 ^ (*b as u64)),
+        Value::Bool(b) => {
+            *h = mix64(*h ^ 0x77);
+            *h = mix64(*h ^ (*b as u64));
+        }
         Value::Null => *h = mix64(*h ^ 0x88),
     }
 }
@@ -325,7 +337,7 @@ impl MapDupGuard {
                     self.upgrade_to_tree(m);
                     return;
                 }
-                if (hashes.len() + 1) * 10 >= slots.len() * 7 {
+                if (hashes.len() + 1) * 2 >= slots.len() {
                     let mut new_slots = vec![u32::MAX; slots.len() * 2];
                     for (i, &kh) in hashes.iter().enumerate() {
                         let pos = probe_empty(&new_slots, kh);
@@ -448,5 +460,68 @@ mod tests {
         assert!(Value::decode(&[0xa2, 0x01, 0x02, 0x01, 0x03]).is_err());
         assert!(Value::decode(&[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
         assert!(Value::decode(&[0x01, 0x01]).is_err());
+    }
+
+    #[test]
+    fn variant_tag_separation_and_tree_fallback_reject_duplicates() {
+        // Variant tag must be mixed independently of payload so Uint(0x00) != Neg(0x33) for all seeds.
+        for seed in [0u64, 1, 0x9e37_79b9_7f4a_7c15, u64::MAX] {
+            assert_ne!(hash_value(&Value::Uint(0x00), seed), hash_value(&Value::Neg(0x33), seed));
+            assert_ne!(hash_value(&Value::Bool(false), seed), hash_value(&Value::Uint(0x77 ^ 0x11), seed));
+        }
+
+        // Exercise MapDupGuard::Hashed -> Tree fallback when probes exceed MAX_HASH_PROBES.
+        let mut m: Vec<(Value, Value)> = (0..130u64).map(|i| (Value::Uint(i), Value::Null)).collect();
+        let seed = 0x1234_5678u64;
+        let k_new = Value::Uint(999);
+        let h_target = hash_value(&k_new, seed);
+        let mask = 255usize;
+        let start = (h_target as usize) & mask;
+        let mut slots = vec![u32::MAX; 256];
+        let mut hashes = vec![0u64; 130];
+        // Pack 130 consecutive slots starting at `k_new`'s bucket with distinct hashes to force >128 probes.
+        for offset in 0..130usize {
+            let pos = (start + offset) & mask;
+            slots[pos] = offset as u32;
+            hashes[offset] = h_target.wrapping_add(offset as u64 + 1);
+        }
+        let mut guard = MapDupGuard::Hashed { seed, slots, hashes };
+
+        // New key exceeds MAX_HASH_PROBES, triggers upgrade to MapDupGuard::Tree, and is accepted.
+        let h = guard.check_unique(&m, &k_new).unwrap();
+        assert!(matches!(guard, MapDupGuard::Tree(_)));
+        let idx = m.len();
+        m.push((k_new.clone(), Value::Null));
+        guard.record(idx, &m, h);
+
+        // Once in Tree mode, both earlier keys and the newly inserted key are rejected as duplicates.
+        assert_eq!(guard.check_unique(&m, &Value::Uint(0)), Err(Error::Malformed));
+        assert_eq!(guard.check_unique(&m, &k_new), Err(Error::Malformed));
+        let k_other = Value::Array(vec![Value::Uint(1), Value::Text(String::from("x"))]);
+        assert!(guard.check_unique(&m, &k_other).is_ok());
+
+        // Verify OrdValue total order matches Value::PartialEq across all variants.
+        let all = [
+            Value::Uint(0),
+            Value::Uint(1),
+            Value::Neg(0),
+            Value::Neg(1),
+            Value::Bytes(vec![]),
+            Value::Bytes(vec![1]),
+            Value::text(""),
+            Value::text("a"),
+            Value::Array(vec![]),
+            Value::Array(vec![Value::Uint(1)]),
+            Value::Map(vec![]),
+            Value::Map(vec![(Value::Uint(1), Value::Null)]),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Null,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(OrdValue(a.clone()).cmp(&OrdValue(b.clone())), i.cmp(&j));
+            }
+        }
     }
 }
