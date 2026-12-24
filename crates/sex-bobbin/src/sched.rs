@@ -11,7 +11,7 @@
 //!
 //! Instructions are not reordered yet (V3 step 2).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -592,12 +592,30 @@ impl Node {
     }
 }
 
-/// The issue order for one basic block (a permutation of `0..g.len()`).
-pub fn order(g: &[Node]) -> Vec<usize> {
-    let n = g.len();
-    if n < 2 {
-        return (0..n).collect();
+/// Ampere QMD register count for `high` registers (`R0..R(high-1)` used). Like ptxas
+/// (its "Used N registers" is highest `Rn + 3` on sm_70+: `-maxrregcount 48` gives
+/// `R45` at most), the count names two registers past the last one used; Ampere
+/// allocates in steps of 8, between 16 and 255.
+pub(crate) fn reg_count_for_high(high: usize) -> u32 {
+    (((high as u32).max(1) + 2 + 7) & !7).clamp(16, 255)
+}
+
+/// Computes the Ampere QMD register count directly from emitted instructions so no
+/// emitter can drift out of sync with the hardware `+2` padding invariant.
+pub fn reg_count(code: &[Instr]) -> u32 {
+    let mut high = 0usize;
+    for i in code {
+        i.op.regs(&mut |r, _, w| {
+            if r != RZ {
+                high = high.max(r as usize + w as usize);
+            }
+        });
     }
+    reg_count_for_high(high)
+}
+
+fn build_dag(g: &[Node]) -> (Vec<Vec<(usize, u32)>>, Vec<usize>, Vec<u32>) {
+    let n = g.len();
     // succ[i]: (j, cycles j must wait after i issues).
     let mut succ: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
     let mut preds = vec![0usize; n];
@@ -633,6 +651,16 @@ pub fn order(g: &[Node]) -> Vec<usize> {
     for i in (0..n).rev() {
         height[i] = succ[i].iter().map(|&(j, l)| l + height[j]).max().unwrap_or(0) + 1;
     }
+    (succ, preds, height)
+}
+
+/// The issue order for one basic block (a permutation of `0..g.len()`).
+pub fn order(g: &[Node]) -> Vec<usize> {
+    let n = g.len();
+    if n < 2 {
+        return (0..n).collect();
+    }
+    let (succ, mut preds, height) = build_dag(g);
     let mut earliest = vec![0u32; n];
     let mut done = vec![false; n];
     let mut out = Vec::with_capacity(n);
@@ -649,6 +677,155 @@ pub fn order(g: &[Node]) -> Vec<usize> {
         t = t.max(earliest[pick]) + 1;
         done[pick] = true;
         out.push(pick);
+        for &(j, l) in &succ[pick] {
+            preds[j] -= 1;
+            earliest[j] = earliest[j].max(t - 1 + l);
+        }
+    }
+    out
+}
+
+/// Pressure-aware issue order for one basic block before register/predicate allocation.
+/// Uses the same dependence DAG and latency heights as [`order`], but tracks live
+/// registers and predicates (including values live-out of or live-through the block):
+/// avoids pushing live predicates past `pred_limit` (preventing `demote_pred` bloat)
+/// and, once live registers reach `reg_limit`, prefers pressure-neutral/reducing work
+/// in source order instead of pulling unrelated ops forward across load waits.
+pub fn order_pressured(
+    g: &[Node],
+    reg_limit: usize,
+    pred_limit: usize,
+    live_through_r: usize,
+    live_through_p: usize,
+    live_out_r: &[u64],
+    live_out_p: &[u64],
+) -> Vec<usize> {
+    let n = g.len();
+    if n < 2 {
+        return (0..n).collect();
+    }
+    let (succ, mut preds, height) = build_dag(g);
+    let mut rem_r: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut rem_p: BTreeMap<u64, usize> = BTreeMap::new();
+    for &r in live_out_r {
+        *rem_r.entry(r).or_insert(0) += 1;
+    }
+    for &p in live_out_p {
+        *rem_p.entry(p).or_insert(0) += 1;
+    }
+    for nd in g {
+        for &r in &nd.reads {
+            *rem_r.entry(r).or_insert(0) += 1;
+        }
+        for &p in &nd.pred_reads {
+            *rem_p.entry(p).or_insert(0) += 1;
+        }
+    }
+    // Live entering the block: read here (or live-out) before being written here.
+    let (mut written_r, mut written_p) = (BTreeSet::new(), BTreeSet::new());
+    let (mut cur_r, mut cur_p) = (BTreeSet::new(), BTreeSet::new());
+    for nd in g {
+        for &r in &nd.reads {
+            if !written_r.contains(&r) {
+                cur_r.insert(r);
+            }
+        }
+        for &p in &nd.pred_reads {
+            if !written_p.contains(&p) {
+                cur_p.insert(p);
+            }
+        }
+        for &r in &nd.writes {
+            written_r.insert(r);
+        }
+        for &p in &nd.pred_writes {
+            written_p.insert(p);
+        }
+    }
+    for &r in live_out_r {
+        if !written_r.contains(&r) {
+            cur_r.insert(r);
+        }
+    }
+    for &p in live_out_p {
+        if !written_p.contains(&p) {
+            cur_p.insert(p);
+        }
+    }
+    let delta = |i: usize, cur_r: &BTreeSet<u64>, cur_p: &BTreeSet<u64>, rem_r: &BTreeMap<u64, usize>, rem_p: &BTreeMap<u64, usize>| -> (i32, i32) {
+        let nd = &g[i];
+        let step = |reads: &[u64], writes: &[u64], cur: &BTreeSet<u64>, rem: &BTreeMap<u64, usize>| -> i32 {
+            let mut kill = BTreeSet::new();
+            for &x in reads {
+                let cnt = reads.iter().filter(|&&y| y == x).count();
+                if rem.get(&x).copied().unwrap_or(0) == cnt && cur.contains(&x) {
+                    kill.insert(x);
+                }
+            }
+            let mut add = BTreeSet::new();
+            for &x in writes {
+                if (!cur.contains(&x) || kill.contains(&x)) && rem.get(&x).copied().unwrap_or(0) > 0 {
+                    add.insert(x);
+                }
+            }
+            add.len() as i32 - kill.len() as i32
+        };
+        (
+            step(&nd.reads, &nd.writes, cur_r, rem_r),
+            step(&nd.pred_reads, &nd.pred_writes, cur_p, rem_p),
+        )
+    };
+    let mut earliest = vec![0u32; n];
+    let mut done = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    let mut t = 0u32;
+    while out.len() < n {
+        let tot_r = cur_r.len() + live_through_r;
+        let tot_p = cur_p.len() + live_through_p;
+        let pick = (0..n)
+            .filter(|&i| !done[i] && preds[i] == 0)
+            .min_by_key(|&i| {
+                let (dr, dp) = delta(i, &cur_r, &cur_p, &rem_r, &rem_p);
+                let p_over = dp > 0 && tot_p as i32 + dp > pred_limit as i32;
+                let r_over = dr > 0 && tot_r as i32 + dr > reg_limit as i32;
+                let wait = earliest[i] > t;
+                if tot_r >= reg_limit || r_over || p_over {
+                    (p_over, r_over, dr.max(0), dr, dp, wait, core::cmp::Reverse(0u32), i as u32, i)
+                } else {
+                    (false, false, 0, 0, 0, wait, core::cmp::Reverse(height[i]), earliest[i], i)
+                }
+            })
+            .unwrap();
+        t = t.max(earliest[pick]) + 1;
+        done[pick] = true;
+        out.push(pick);
+        let nd = &g[pick];
+        for &r in &nd.reads {
+            if let Some(c) = rem_r.get_mut(&r) {
+                *c -= 1;
+                if *c == 0 {
+                    cur_r.remove(&r);
+                }
+            }
+        }
+        for &p in &nd.pred_reads {
+            if let Some(c) = rem_p.get_mut(&p) {
+                *c -= 1;
+                if *c == 0 {
+                    cur_p.remove(&p);
+                }
+            }
+        }
+        for &r in &nd.writes {
+            if rem_r.get(&r).copied().unwrap_or(0) > 0 {
+                cur_r.insert(r);
+            }
+        }
+        for &p in &nd.pred_writes {
+            if rem_p.get(&p).copied().unwrap_or(0) > 0 {
+                cur_p.insert(p);
+            }
+        }
         for &(j, l) in &succ[pick] {
             preds[j] -= 1;
             earliest[j] = earliest[j].max(t - 1 + l);
