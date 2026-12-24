@@ -716,7 +716,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         }
-        let mut burst=0u32;let mut burst_full=false;let mut wifi_active=false;
+        let mut burst=0u32;let mut burst_full=false;let mut wifi_active=false;let mut wifi_soon_timer=false;
         loop {
             let mut progressed=false;
             if wifi_transport { if let (Some(w),Some(engine))=(wifi.as_mut(),transport.as_mut()) {
@@ -753,7 +753,17 @@ pub extern "C" fn _start() -> ! {
                     if w.link_send(&packet.bytes[..packet.length]){progressed=true;}else{pending_packet=Some(packet);link_tx_full+=1;break;}
                 }
                 wifi::note_turn(wifi::tsc().wrapping_sub(turn_began));
-                wifi_active=progressed||pending_packet.is_some()||w.has_rx_queued()||engine.has_frame()||outbound.owner().is_some()||dns.owner().is_some();
+                wifi_soon_timer=engine.poll_within_ms(now,irq_wait::QUIET_TICKS);
+                wifi_active=irq_wait::wifi_is_active(
+                    progressed,
+                    pending_packet.is_some(),
+                    w.has_rx_queued(),
+                    engine.has_frame(),
+                    outbound.owner().is_some(),
+                    dns.owner().is_some(),
+                    web.active(engine,now),
+                    wifi_soon_timer,
+                );
                 polling|=wifi_active;
             }}
             if let Some(driver)=ethernet.as_mut().filter(|_|!wifi_transport) {
@@ -887,13 +897,7 @@ pub extern "C" fn _start() -> ! {
                     // or IPC, and safe slow fallback if wakes == 0 or IRQ is silent); sleep 10 ticks
                     // when active with IRQ armed. Never 2-tick poll an idle Wi-Fi link.
                     if wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy(){
-                        let sleep_ticks = if !wifi_active {
-                            Some(irq_wait::WIFI_IDLE_TICKS)
-                        } else if wifi_irq.armed {
-                            Some(irq_wait::QUIET_TICKS)
-                        } else {
-                            None
-                        };
+                        let sleep_ticks = irq_wait::wifi_sleep_ticks(wifi_active, wifi_irq.armed, wifi_soon_timer);
                         if let Some(ticks) = sleep_ticks {
                             sex_pdx::sys_wait_self_ticks(ticks).expect("BOOT_SELF_WAIT_AUTHORITY");
                             if wifi_irq.armed || net_irq.armed {

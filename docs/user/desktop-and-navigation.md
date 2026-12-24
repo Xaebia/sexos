@@ -96,7 +96,7 @@ Silk captures the **Super** key (Windows/Command key) exclusively for desktop ma
 |---|---|---|
 | `Super+Escape` | **Lock Screen** | Immediately engage the session lock screen. |
 | `Super+N` | **Bell Drawer** | Open the notification center history pane. |
-| `Super+Shift+N` | **Night Light** | Cycle screen color temperature (Off → Low → Medium → High). |
+| `Super+Shift+N` | **Night Light** | Cycle screen color temperature (Off → Low → Medium → High). With *Settings > Display > Night Light > When: Evenings* the level applies from 7 PM (warming over an hour) to 7 AM (cooling over the last hour), by the clock's time zone. |
 | `Super+B` | **Wallpaper** | Cycle through built-in high-definition desktop wallpapers. |
 | `Super+Shift+B` | **Bluetooth** | Open the Bluetooth panel: scan, pair (Enter), forget (Delete), and confirm a pairing number (Y/N). |
 | `Super+Ctrl+Space` | **Keyboard Layout** | Switch active keymap layout (US, Dvorak, Colemak, Neo). |

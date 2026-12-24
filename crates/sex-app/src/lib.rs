@@ -1815,7 +1815,10 @@ pub mod files {
                 })?;
                 spent(3, t);
                 done += got;
-                if got < want { break; }
+                // Less than asked is the file's end, unless Files was built with a smaller
+                // data area than this program (`IO_MAX` then gets less): so ask once more
+                // after a long answer.
+                if got == 0 || got < want.min(128 << 10) { break; }
             }
             Ok(done)
         }

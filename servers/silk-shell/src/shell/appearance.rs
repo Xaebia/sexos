@@ -492,10 +492,13 @@ pub(crate) unsafe fn desktop_look_apply(wallpaper: u8, night: u8) -> bool {
     let next = (wallpaper % look::WALLPAPERS.len() as u8, night % look::NIGHT_LEVELS);
     let theme = theme_glue::word();
     let word = if config_watch::current() { theme | look::SETTINGS_CURRENT } else { theme };
-    let ok = pdx_call(SLOT_DISPLAY, look::OP_DESKTOP_LOOK, next.0 as u64, next.1 as u64, word).0 == 0;
+    // Night light on the evening schedule: Display applies the level by its clock's local time.
+    let scheduled = config_watch::value(sex_pdx::config::schema::id::NIGHT_SCHEDULE) != 0;
+    let night = next.1 as u64 | if scheduled { look::NIGHT_SCHEDULED } else { 0 };
+    let ok = pdx_call(SLOT_DISPLAY, look::OP_DESKTOP_LOOK, next.0 as u64, night, word).0 == 0;
     if ok { DESKTOP_LOOK = next; meta_hub_glue::mark_dirty(); }
     theme_glue::sent(theme, ok);
-    sex_pdx::serial_record!("[shell.look] wallpaper={} name={} night={} ok={}", next.0, look::WALLPAPERS[next.0 as usize].0, next.1, ok as u8);
+    sex_pdx::serial_record!("[shell.look] wallpaper={} name={} night={} ok={} scheduled={}", next.0, look::WALLPAPERS[next.0 as usize].0, next.1, ok as u8, scheduled as u8);
     ok
 }
 const FRAME_TINT_SHIFT: u32 = 24;

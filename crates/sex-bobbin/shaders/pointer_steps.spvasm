@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+; lang_pointer_steps: o[i] = *(src + i) + (src + 2)[i] * 3, through OpPtrAccessChain.
+; Push constants: the address of slot 0. Slot 1 is o.
+OpCapability Shader
+OpCapability PhysicalStorageBufferAddresses
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint GLCompute %main "main" %gid %pc %o
+OpExecutionMode %main LocalSize 64 1 1
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %pp ArrayStride 8
+OpDecorate %rta ArrayStride 4
+OpDecorate %ob Block
+OpMemberDecorate %ob 0 Offset 0
+OpDecorate %o DescriptorSet 0
+OpDecorate %o Binding 1
+OpDecorate %pcs Block
+OpMemberDecorate %pcs 0 Offset 0
+OpMemberDecorate %pair 0 Offset 0
+OpMemberDecorate %pair 1 Offset 4
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%v3 = OpTypeVector %uint 3
+%pin3 = OpTypePointer Input %v3
+%pin = OpTypePointer Input %uint
+%gid = OpVariable %pin3 Input
+%pair = OpTypeStruct %uint %uint
+%pp = OpTypePointer PhysicalStorageBuffer %pair
+%pu = OpTypePointer PhysicalStorageBuffer %uint
+%pcs = OpTypeStruct %pp
+%ppcs = OpTypePointer PushConstant %pcs
+%ppp = OpTypePointer PushConstant %pp
+%pc = OpVariable %ppcs PushConstant
+%rta = OpTypeRuntimeArray %uint
+%ob = OpTypeStruct %rta
+%pob = OpTypePointer StorageBuffer %ob
+%pou = OpTypePointer StorageBuffer %uint
+%o = OpVariable %pob StorageBuffer
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u3 = OpConstant %uint 3
+%i2 = OpConstant %int 2
+%im1 = OpConstant %int -1
+%main = OpFunction %void None %fn
+%l = OpLabel
+%ga = OpAccessChain %pin %gid %u0
+%i = OpLoad %uint %ga
+%m = OpAccessChain %ppp %pc %u0
+%src = OpLoad %pp %m
+%a = OpPtrAccessChain %pu %src %i %u1
+%x = OpLoad %uint %a Aligned 4
+%two = OpPtrAccessChain %pp %src %i2
+%b = OpPtrAccessChain %pp %two %i
+%back = OpPtrAccessChain %pp %b %im1
+%c = OpAccessChain %pu %back %u0
+%y = OpLoad %uint %c Aligned 4
+%t = OpIMul %uint %y %u3
+%s = OpIAdd %uint %x %t
+%oa = OpAccessChain %pou %o %u0 %i
+OpStore %oa %s
+OpReturn
+OpFunctionEnd

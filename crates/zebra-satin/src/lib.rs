@@ -383,6 +383,9 @@ struct Loader<'p> {
     staged: u64,
     placed: Vec<(*const u8, Buffer)>,
     weight_bytes: usize,
+    /// Milliseconds spent putting bytes into staging and waiting for the GPU's copies.
+    staging_ms: u64,
+    gpu_ms: u64,
 }
 
 impl Loader<'_> {
@@ -390,11 +393,13 @@ impl Loader<'_> {
         if self.pending.is_empty() {
             return Ok(());
         }
+        let t = dev.queue.now_ms();
         let mut c = dev.commands();
         for &(d, s, n) in &self.pending {
             c.dispatch(dev, &self.pipes.copy, &[&d, &s], &[n as u32], groups(n, 256)).map_err(e("upload"))?;
         }
         dev.submit(c).map_err(e("upload submit"))?;
+        self.gpu_ms += dev.queue.now_ms().saturating_sub(t);
         self.pending.clear();
         self.staged = 0;
         Ok(())
@@ -410,15 +415,28 @@ impl Loader<'_> {
             }
             let take = (bytes.len() - done).min(room & !3);
             let words = take.div_ceil(4);
-            let w: Vec<u32> = bytes[done..done + take]
-                .chunks(4)
-                .map(|c| {
-                    let mut b = [0u8; 4];
-                    b[..c.len()].copy_from_slice(c);
-                    u32::from_le_bytes(b)
-                })
-                .collect();
-            dev.queue.write(self.staging.va + self.staged, &w);
+            let t = dev.queue.now_ms();
+            let at = self.staging.va + self.staged;
+            let piece = &bytes[done..done + take];
+            // SAFETY: any four bytes are a u32. Weights lie aligned in the file and go
+            // straight into staging; anything else takes a small detour.
+            match unsafe { piece.align_to::<u32>() } {
+                ([], words, []) => dev.queue.write(at, words),
+                _ => {
+                    for (i, part) in piece.chunks(4 << 10).enumerate() {
+                        let w: Vec<u32> = part
+                            .chunks(4)
+                            .map(|c| {
+                                let mut b = [0u8; 4];
+                                b[..c.len()].copy_from_slice(c);
+                                u32::from_le_bytes(b)
+                            })
+                            .collect();
+                        dev.queue.write(at + (i << 12) as u64, &w);
+                    }
+                }
+            }
+            self.staging_ms += dev.queue.now_ms().saturating_sub(t);
             let s = Buffer { va: self.staging.va + self.staged, bytes: (words * 4) as u64 };
             let d = Buffer { va: dst.va + done as u64, bytes: (words * 4) as u64 };
             self.pending.push((d, s, words));
@@ -536,7 +554,10 @@ impl<P: Platform> SatinModel<P> {
             ctx /= 2;
         }
         let total = need(ctx);
+        let sysmem_ms = platform.now_ms().saturating_sub(t0);
+        let t = platform.now_ms();
         let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
+        let vram_ms = platform.now_ms().saturating_sub(t);
         let vram = Vram { region, used: 0 };
         let setup = sex_satin::push::ComputeSetup {
             local_memory: device.va + device.bytes - 0x10000,
@@ -545,6 +566,7 @@ impl<P: Platform> SatinModel<P> {
             max_sm_count: MAX_SM_COUNT,
         };
         let mut dev = Device::new(platform, device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
+        let t = dev.queue.now_ms();
         let pipe = |dev: &mut Device<P>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
             let w = sex_bobbin::spirv::words_from_bytes(b).ok_or_else(|| format!("{name}: SPIR-V"))?;
             dev.create_pipeline(&w).map_err(|x| format!("{name}: {x:?}"))
@@ -562,9 +584,10 @@ impl<P: Platform> SatinModel<P> {
             add: pipe(&mut dev, "add", spv!("add"))?,
             copy: pipe(&mut dev, "copy", spv!("copy"))?,
         };
+        let compile_ms = dev.queue.now_ms().saturating_sub(t);
         let x_in = dev.create_buffer((c.dim * 4) as u64).map_err(e("x_in"))?;
         let logits_out = dev.create_buffer((c.vocab * 4) as u64).map_err(e("logits_out"))?;
-        let mut ld = Loader { pipes: &pipes, vram, staging, pending: Vec::new(), staged: 0, placed: Vec::new(), weight_bytes: 0 };
+        let mut ld = Loader { pipes: &pipes, vram, staging, pending: Vec::new(), staged: 0, placed: Vec::new(), weight_bytes: 0, staging_ms: 0, gpu_ms: 0 };
         let mut layers = Vec::new();
         for l in &m.layers {
             let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!() };
@@ -608,6 +631,10 @@ impl<P: Platform> SatinModel<P> {
             logits_out,
         };
         let (weight_bytes, vram_used) = (ld.weight_bytes, ld.vram.used);
+        dev.queue.log(&format!(
+            "[zebra.gpu] load parts_ms: sysmem={} vram={} compile={} staging={} gpu_copy={}",
+            sysmem_ms, vram_ms, compile_ms, ld.staging_ms, ld.gpu_ms
+        ));
         drop(ld);
         let line = format!(
             "[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} ms={}",

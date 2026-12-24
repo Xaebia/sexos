@@ -12,7 +12,9 @@
 //! Mapping to Vulkan: `vkAllocateMemory` + `vkCreateBuffer` = [`Device::create_buffer`],
 //! `vkCreateComputePipelines` = [`Device::create_pipeline`] (SPIR-V compiled by Bobbin),
 //! descriptor sets + push constants = the arguments of [`Commands::dispatch`],
-//! `vkCmdPipelineBarrier` = [`Commands::barrier`] (dispatches recorded back to back are
+//! `vkCreateImage` + `vkCreateImageView` = [`Device::create_image`] (linear 2D images),
+//! `vkCreateSampler` = [`Device::create_sampler`], both used through
+//! [`Commands::dispatch_bound`]; `vkCmdPipelineBarrier` = [`Commands::barrier`] (dispatches recorded back to back are
 //! also separated by one, so a later dispatch always sees an earlier one's writes),
 //! `vkQueueSubmit` + `vkWaitForFences` = [`Device::submit`], or [`Device::start`] and
 //! [`Device::finish`] apart.
@@ -21,9 +23,10 @@ use alloc::vec::Vec;
 
 use crate::dispatch::{self, Slots};
 use crate::heap::{self, Heap, Kind};
+use crate::image::{self, Format, Image2d, Sampler};
 use crate::push::{self, ComputeSetup, Push};
 use crate::root::{self, Root};
-use sex_bobbin::Kernel;
+use sex_bobbin::{ImageKind, Kernel};
 
 /// The platform half: CPU access to the device's memory range and one GPU queue.
 pub trait Queue {
@@ -77,6 +80,9 @@ pub enum Error {
     Queue(&'static str),
     /// The GPU finished but the fence word is not the one this submit released.
     Fence { want: u32, got: u32 },
+    Image(image::Error),
+    /// Every texture header or sampler slot is taken.
+    TooManyImages,
     /// More buffers than the root table has bindings, or a wrong push size.
     Bindings,
 }
@@ -100,6 +106,52 @@ impl From<root::Error> for Error {
     fn from(e: root::Error) -> Self {
         Error::Root(e)
     }
+}
+
+impl From<image::Error> for Error {
+    fn from(e: image::Error) -> Self {
+        Error::Image(e)
+    }
+}
+
+/// A linear 2D image: its texels are `buffer`'s bytes, `desc.pitch` from row to row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub buffer: Buffer,
+    pub desc: Image2d,
+    header: u32,
+}
+
+/// A sampler made by [`Device::create_sampler`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplerSlot(u32);
+
+/// What one descriptor binding holds.
+#[derive(Clone, Copy, Debug)]
+pub enum Bound<'a> {
+    Buffer(&'a Buffer),
+    /// A storage image, or a sampled image without its sampler.
+    Image(&'a Image),
+    Combined(&'a Image, &'a SamplerSlot),
+    Sampler(&'a SamplerSlot),
+}
+
+/// The texture header and sampler pools. Entry 0 of each stays empty (all zero), so a
+/// forgotten handle names no image.
+struct Pools {
+    at: u64,
+    headers: Vec<bool>,
+    samplers: Vec<bool>,
+}
+
+const HEADERS: usize = 1024;
+const SAMPLERS: usize = 256;
+const POOL_BYTES: u64 = ((HEADERS + SAMPLERS) * 32) as u64;
+
+fn take(used: &mut [bool]) -> Result<u32, Error> {
+    let i = used.iter().position(|u| !u).ok_or(Error::TooManyImages)?;
+    used[i] = true;
+    Ok(i as u32)
 }
 
 /// A storage buffer: `bytes` of GPU memory at `va`.
@@ -149,6 +201,8 @@ pub struct Device<Q: Queue> {
     heap: Heap,
     setup: ComputeSetup,
     set_up: bool,
+    pools: Option<Pools>,
+    pools_bound: bool,
     fence: u64,
     point: u32,
 }
@@ -160,7 +214,7 @@ impl<Q: Queue> Device<Q> {
     pub fn new(queue: Q, base: u64, bytes: u64, setup: ComputeSetup) -> Result<Self, Error> {
         let mut heap = Heap::new(Kind::Sysmem, base, bytes);
         let fence = heap.alloc(16, 16)?;
-        let mut d = Device { queue, heap, setup, set_up: false, fence, point: 0 };
+        let mut d = Device { queue, heap, setup, set_up: false, pools: None, pools_bound: false, fence, point: 0 };
         d.queue.write(fence, &[0]);
         Ok(d)
     }
@@ -185,6 +239,64 @@ impl<Q: Queue> Device<Q> {
 
     pub fn destroy_buffer(&mut self, b: Buffer) -> Result<(), Error> {
         Ok(self.heap.free(b.va, b.bytes.max(4))?)
+    }
+
+    fn pools(&mut self) -> Result<&mut Pools, Error> {
+        if self.pools.is_none() {
+            let b = self.create_buffer(POOL_BYTES)?;
+            let (mut headers, mut samplers) = (alloc::vec![false; HEADERS], alloc::vec![false; SAMPLERS]);
+            headers[0] = true;
+            samplers[0] = true;
+            self.pools = Some(Pools { at: b.va, headers, samplers });
+        }
+        self.pools.as_mut().ok_or(Error::TooManyImages)
+    }
+
+    /// `vkCreateImage` with linear tiling, its memory (zero-filled) and its view.
+    pub fn create_image(&mut self, width: u32, height: u32, format: Format) -> Result<Image, Error> {
+        if width == 0 || height == 0 || width > image::MAX_SIDE || height > image::MAX_SIDE {
+            return Err(image::Error::Size.into());
+        }
+        let pitch = Image2d::pitch_for(width, format);
+        let buffer = self.create_buffer(u64::from(pitch) * u64::from(height))?;
+        let desc = Image2d { va: buffer.va, width, height, pitch, format };
+        let made = desc.header().map_err(Error::from).and_then(|words| {
+            let p = self.pools()?;
+            let header = take(&mut p.headers)?;
+            Ok((p.at + 32 * u64::from(header), words, header))
+        });
+        match made {
+            Ok((at, words, header)) => {
+                self.queue.write(at, &words);
+                Ok(Image { buffer, desc, header })
+            }
+            Err(e) => {
+                self.destroy_buffer(buffer)?;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn destroy_image(&mut self, i: Image) -> Result<(), Error> {
+        if let Some(p) = self.pools.as_mut() {
+            p.headers[i.header as usize] = false;
+        }
+        self.destroy_buffer(i.buffer)
+    }
+
+    /// `vkCreateSampler`.
+    pub fn create_sampler(&mut self, s: &Sampler) -> Result<SamplerSlot, Error> {
+        let p = self.pools()?;
+        let i = take(&mut p.samplers)?;
+        let at = p.at + 32 * (HEADERS as u64 + u64::from(i));
+        self.queue.write(at, &s.entry());
+        Ok(SamplerSlot(i))
+    }
+
+    pub fn destroy_sampler(&mut self, s: SamplerSlot) {
+        if let Some(p) = self.pools.as_mut() {
+            p.samplers[s.0 as usize] = false;
+        }
     }
 
     /// Writes `words` into `b` from word `first` on (a mapped `vkMapMemory` write).
@@ -259,6 +371,7 @@ impl<Q: Queue> Device<Q> {
         self.release(&flight.transient);
         if r.is_err() {
             self.set_up = false;
+            self.pools_bound = false;
         }
         r.map_err(Error::Queue)?;
         let mut got = [0u32];
@@ -284,6 +397,17 @@ impl<Q: Queue> Device<Q> {
         if !self.set_up {
             push::compute_setup(&mut p, &self.setup)?;
         }
+        if let (Some(pools), false) = (&self.pools, self.pools_bound) {
+            push::texture_pools(
+                &mut p,
+                &push::TexturePools {
+                    header_pool: pools.at,
+                    headers: HEADERS as u32,
+                    sampler_pool: pools.at + 32 * HEADERS as u64,
+                    samplers: SAMPLERS as u32,
+                },
+            )?;
+        }
         let head_len = p.len();
         let mut tail = [0u32; 32];
         let mut t = Push::new(&mut tail);
@@ -303,6 +427,7 @@ impl<Q: Queue> Device<Q> {
         self.queue.write(at, &seg);
         let ticket = self.queue.start(at, seg.len() as u32).map_err(Error::Queue)?;
         self.set_up = true;
+        self.pools_bound = self.pools.is_some();
         Ok((ticket, want))
     }
 }
@@ -324,6 +449,10 @@ impl Commands {
             root.set_buffer(i as u32, b.va, bytes)?;
         }
         root.set_push(0, push_words)?;
+        self.launch(dev, p, &mut root, groups)
+    }
+
+    fn launch<Q: Queue>(&mut self, dev: &mut Device<Q>, p: &Pipeline, root: &mut Root, groups: [u32; 3]) -> Result<(), Error> {
         let root_va = dev.heap.alloc(sex_bobbin::abi::ROOT_SIZE as u64, SLOT_ALIGN)?;
         self.transient.push((root_va, sex_bobbin::abi::ROOT_SIZE as u64));
         let qmd_va = dev.heap.alloc(QMD_BYTES, SLOT_ALIGN)?;
@@ -334,7 +463,7 @@ impl Commands {
         // Root table + QMD (+ setup) words fit in 512; grow the buffer as needed.
         let mut buf = [0u32; 512];
         let mut pb = Push::new(&mut buf);
-        dispatch::record(&mut pb, &p.kernel, &mut root, Slots { program: p.program, root: root_va, qmd: qmd_va }, groups, None)?;
+        dispatch::record(&mut pb, &p.kernel, root, Slots { program: p.program, root: root_va, qmd: qmd_va }, groups, None)?;
         let n = pb.len();
         self.words.extend_from_slice(&buf[..n]);
         self.dispatches += 1;
@@ -352,21 +481,46 @@ impl Commands {
         push_words: &[u32],
         groups: [u32; 3],
     ) -> Result<(), Error> {
-        let mut slots: Vec<Option<&Buffer>> = Vec::new();
+        let sets: Vec<Vec<Bound>> = sets.iter().map(|s| s.iter().map(|b| Bound::Buffer(b)).collect()).collect();
+        let sets: Vec<&[Bound]> = sets.iter().map(|s| s.as_slice()).collect();
+        self.dispatch_bound(dev, p, &sets, push_words, groups)
+    }
+
+    /// [`Commands::dispatch_sets`] with images and samplers among the bindings.
+    pub fn dispatch_bound<Q: Queue>(
+        &mut self,
+        dev: &mut Device<Q>,
+        p: &Pipeline,
+        sets: &[&[Bound]],
+        push_words: &[u32],
+        groups: [u32; 3],
+    ) -> Result<(), Error> {
+        let at = |set: u32, binding: u32| sets.get(set as usize).and_then(|s| s.get(binding as usize)).copied();
+        let mut root = Root::default();
         for &(set, binding, slot) in &p.kernel.sets {
-            let b = *sets.get(set as usize).and_then(|s| s.get(binding as usize)).ok_or(Error::Bindings)?;
-            if slots.len() <= slot as usize {
-                slots.resize(slot as usize + 1, None);
-            }
-            slots[slot as usize] = Some(b);
+            let Some(Bound::Buffer(b)) = at(set, binding) else { return Err(Error::Bindings) };
+            root.set_buffer(slot, b.va, u32::try_from(b.bytes).map_err(|_| Error::Bindings)?)?;
         }
-        // Slots the kernel never reads still need a valid (aligned) entry.
-        let fill = slots.iter().flatten().next().copied();
-        let mut flat: Vec<&Buffer> = Vec::with_capacity(slots.len());
-        for s in &slots {
-            flat.push(s.or(fill).ok_or(Error::Bindings)?);
+        let bound = |slot: u32| p.kernel.images.iter().find(|i| i.slot == slot).and_then(|i| at(i.set, i.binding));
+        if p.kernel.images.iter().any(|i| {
+            i.kind == ImageKind::Storage && matches!(at(i.set, i.binding), Some(Bound::Image(im)) if !im.desc.format.storage())
+        }) {
+            return Err(Error::Bindings);
         }
-        self.dispatch(dev, p, &flat, push_words, groups)
+        image::bind(
+            &p.kernel,
+            &mut root,
+            |slot| match bound(slot) {
+                Some(Bound::Image(i) | Bound::Combined(i, _)) => Some(i.header),
+                _ => None,
+            },
+            |slot| match bound(slot) {
+                Some(Bound::Sampler(s) | Bound::Combined(_, s)) => Some(s.0),
+                _ => None,
+            },
+        )?;
+        root.set_push(0, push_words)?;
+        self.launch(dev, p, &mut root, groups)
     }
 
     /// `vkCmdPipelineBarrier` (compute to compute): later work starts only after
