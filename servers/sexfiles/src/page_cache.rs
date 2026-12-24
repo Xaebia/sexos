@@ -1093,14 +1093,14 @@ impl PageCache {
             return;
         }
         let blocks = data.len() / BLOCK_SIZE;
-        let meta = unsafe { &mut *inner.meta.get() };
         for i in 0..blocks {
             let chunk: &[u8; BLOCK_SIZE] = data[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]
                 .try_into()
                 .expect("chunk is BLOCK_SIZE");
             self.insert(first + i as u64, chunk, false);
-            meta.stats.writes_updated = meta.stats.writes_updated.saturating_add(1);
         }
+        let meta = unsafe { &mut *self.inner().meta.get() };
+        meta.stats.writes_updated = meta.stats.writes_updated.saturating_add(blocks as u64);
     }
 
     /// Invalidates a single block if present. Returns `true` if it was evicted.
