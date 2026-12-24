@@ -516,6 +516,100 @@ fn parity_restyle_hover_all_modes_and_soundness() {
         let (ref2, _) = styles_at(&dom, &[], 800, 600, 32, &mut Timeline::default());
         assert_styles_bit_identical(&dom, &st, &ref2, "attr-catchall-hover");
     }
+
+    // 9. P1-1 regression: inline `style="background: inherit"` under `.host:hover { background: #ddeeff }`
+    {
+        let html = r#"<html><head><style>
+            .host { background: #ffffff; }
+            .host:hover { background: #ddeeff; }
+        </style></head><body>
+            <div id="h" class="host"><span id="s" style="background: inherit">InlineInh</span></div>
+        </body></html>"#;
+        let mut dom = parse::parse(html);
+        let h = by_id(&dom, "h");
+        let s = by_id(&dom, "s");
+        let mut tl = Timeline::default();
+        let (mut st, _) = styles_at(&dom, &[], 800, 600, 0, &mut tl);
+        let mut inv = LayoutInvalidation::new();
+        inv.commit_layout((800, 600));
+        inv.commit_paint();
+        assert_eq!(st[s].as_ref().unwrap().background, 0xFFFF_FFFF);
+
+        dom.hover = Some(h);
+        let (k, _) = tl.restyle_hover(&dom, &[], 800, 600, 16, None, &mut st, &mut inv);
+        assert_eq!(k, InvalidationKind::PaintOnly);
+        assert_eq!(st[s].as_ref().unwrap().background, 0xFFDD_EEFF);
+        assert!(inv.dirty_paint_nodes().contains(&s));
+        let (ref_st, _) = styles_at(&dom, &[], 800, 600, 16, &mut Timeline::default());
+        assert_styles_bit_identical(&dom, &st, &ref_st, "inline-background-inherit-hover");
+    }
+
+    // 10. P1-2 regression: same-length middle-byte in-place stylesheet mutation (`color: red` -> `color: tan`)
+    {
+        let html = "<html><head><style id=\"st\">.box { padding: 4px; color: red; margin: 2px }</style></head><body><div id=\"b\" class=\"box\">B</div></body></html>";
+        let mut dom = parse::parse(html);
+        let st_el = by_id(&dom, "st");
+        let b = by_id(&dom, "b");
+        let mut tl = Timeline::default();
+        let (mut st, _) = styles_at(&dom, &[], 800, 600, 0, &mut tl);
+        let mut inv = LayoutInvalidation::new();
+        inv.commit_layout((800, 600));
+        inv.commit_paint();
+        assert_eq!(st[b].as_ref().unwrap().color, 0xFFFF_0000);
+
+        // Mutate the existing Text String buffer IN PLACE with the exact same ptr, len, head8, and tail8!
+        let text_child = dom.nodes[st_el].children[0];
+        if let Kind::Text(ref mut s) = dom.nodes[text_child].kind {
+            let old_ptr = s.as_ptr();
+            let old_len = s.len();
+            // SAFETY: replacing ASCII "red" with ASCII "tan" keeps UTF-8 and byte length identical.
+            let bytes = unsafe { s.as_bytes_mut() };
+            let pos = bytes.windows(3).position(|w| w == b"red").unwrap();
+            bytes[pos..pos + 3].copy_from_slice(b"tan");
+            assert_eq!(s.as_ptr(), old_ptr);
+            assert_eq!(s.len(), old_len);
+        }
+
+        // Also mutate an adoptedStyleSheet in place with the same length/ptr/head/tail.
+        dom.hover = Some(b);
+        let (k, _) = tl.restyle_hover(&dom, &[], 800, 600, 16, None, &mut st, &mut inv);
+        assert_eq!(k, InvalidationKind::PaintOnly);
+        assert_eq!(st[b].as_ref().unwrap().color, 0xFFD2_B48C); // tan
+        let (ref_st, _) = styles_at(&dom, &[], 800, 600, 16, &mut Timeline::default());
+        assert_styles_bit_identical(&dom, &st, &ref_st, "in-place-middle-byte-style-edit");
+    }
+
+    // 11. P1-2 regression: `<style media="...">` toggle invalidates cache (both print->screen and screen->print)
+    {
+        let html = "<html><head><style id=\"ms\" media=\"print\">.box { color: #00aa55 }</style></head><body><div id=\"b\" class=\"box\">B</div></body></html>";
+        let mut dom = parse::parse(html);
+        let ms = by_id(&dom, "ms");
+        let b = by_id(&dom, "b");
+        let mut tl = Timeline::default();
+        let (mut st, _) = styles_at(&dom, &[], 800, 600, 0, &mut tl);
+        let mut inv = LayoutInvalidation::new();
+        inv.commit_layout((800, 600));
+        inv.commit_paint();
+        assert_ne!(st[b].as_ref().unwrap().color, 0xFF00_AA55);
+
+        // Toggle media="print" -> media="screen": previously inactive `<style>` now matches!
+        dom.set_attr(ms, "media", "screen");
+        dom.hover = Some(b);
+        let (k1, _) = tl.restyle_hover(&dom, &[], 800, 600, 16, None, &mut st, &mut inv);
+        assert_eq!(k1, InvalidationKind::PaintOnly);
+        assert_eq!(st[b].as_ref().unwrap().color, 0xFF00_AA55);
+        let (ref1, _) = styles_at(&dom, &[], 800, 600, 16, &mut Timeline::default());
+        assert_styles_bit_identical(&dom, &st, &ref1, "style-media-print-to-screen");
+
+        // Toggle media="screen" -> media="print": previously active `<style>` now stops matching!
+        dom.set_attr(ms, "media", "print");
+        dom.hover = None;
+        let (k2, _) = tl.restyle_hover(&dom, &[], 800, 600, 32, Some(b), &mut st, &mut inv);
+        assert_eq!(k2, InvalidationKind::PaintOnly);
+        assert_ne!(st[b].as_ref().unwrap().color, 0xFF00_AA55);
+        let (ref2, _) = styles_at(&dom, &[], 800, 600, 32, &mut Timeline::default());
+        assert_styles_bit_identical(&dom, &st, &ref2, "style-media-screen-to-print");
+    }
 }
 
 /// Tests `:focus` and `:focus-within` incremental `restyle_focus`, including
