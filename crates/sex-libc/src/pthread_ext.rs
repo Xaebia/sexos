@@ -414,12 +414,12 @@ pub unsafe extern "C" fn sem_post(s: *mut sem_t) -> c_int {
 pub unsafe extern "C" fn sem_getvalue(s: *mut sem_t, out: *mut c_int) -> c_int {
     unsafe { *out = atom(&(*s).words[0]).load(Ordering::Relaxed) as c_int }; 0
 }
+variadic! { 2; any(target_os = "none", target_os = "hermit");
 /// Named semaphores would be shared between programs: not offered.
-#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub unsafe extern "C" fn sem_open(_name: *const c_char, _flags: c_int, _: ...) -> *mut sem_t {
+pub unsafe extern "C" fn sem_open(_name: *const c_char, _flags: c_int; _) -> *mut sem_t {
     crate::set_errno(ENOSYS);
     core::ptr::null_mut()
-}
+} }
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn sem_close(_s: *mut sem_t) -> c_int { sem_fail(ENOSYS) }
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
