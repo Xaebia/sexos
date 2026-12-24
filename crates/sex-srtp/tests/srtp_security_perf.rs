@@ -169,11 +169,16 @@ fn roc_max_overflow_rejected() {
         );
         assert_eq!(rx.roc(99), Some(u32::MAX));
 
-        // Boundary: s_l = 32768 -> seq = 0 does not increment ROC; s_l = 32769 -> seq = 0 overflows.
+        // Boundary: s_l = 32768 -> seq = 0 does not increment ROC (rejected as stale TX replay);
+        // s_l = 32769 -> seq = 0 overflows ROC u32::MAX (IndexExhausted).
         let mut tx_b = make_ctx(p);
         tx_b.set_roc(100, u32::MAX);
         assert!(tx_b.protect_rtp(&make_rtp(32_768, 100, 16)).is_ok());
-        assert!(tx_b.protect_rtp(&make_rtp(0, 100, 16)).is_ok());
+        assert_eq!(
+            tx_b.protect_rtp(&make_rtp(0, 100, 16)),
+            Err(Error::Replay),
+            "{p:?} TX boundary 32768->0 must not reuse stale index"
+        );
         assert_eq!(tx_b.roc(100), Some(u32::MAX));
 
         let mut tx_b2 = make_ctx(p);
@@ -239,6 +244,77 @@ fn stream_limit_bounds_authenticated_ssrcs() {
         // Existing tracked SSRCs keep flowing normally.
         let next = tx.protect_rtp(&make_rtp(2, 0, 16)).unwrap();
         assert_eq!(rx.unprotect_rtp(&next).unwrap(), make_rtp(2, 0, 16));
+    }
+}
+
+#[test]
+fn protect_rtp_rejects_nonce_reuse_and_backward_jump() {
+    for p in PROFILES {
+        let mut tx = make_ctx(p);
+        let pkt10 = make_rtp(10, 0xaaaa, 16);
+        assert!(tx.protect_rtp(&pkt10).is_ok());
+        assert_eq!(tx.protect_rtp(&pkt10), Err(Error::Replay), "{p:?} duplicate (ssrc, seq)");
+
+        // Unsent seq within the 64-packet window is allowed once, then rejected.
+        let pkt9 = make_rtp(9, 0xaaaa, 16);
+        assert!(tx.protect_rtp(&pkt9).is_ok());
+        assert_eq!(tx.protect_rtp(&pkt9), Err(Error::Replay), "{p:?} reordered duplicate");
+
+        // Backward jump >= 64 packets behind top must be rejected so no nonce can ever repeat.
+        assert!(tx.protect_rtp(&make_rtp(100, 0xaaaa, 16)).is_ok());
+        assert_eq!(
+            tx.protect_rtp(&make_rtp(36, 0xaaaa, 16)),
+            Err(Error::Replay),
+            "{p:?} backward jump >= 64"
+        );
+
+        // Terminal 48-bit index (u32::MAX, 65535) may only be sent once.
+        let mut tx_end = make_ctx(p);
+        tx_end.set_roc(0xbbbb, u32::MAX);
+        let last = make_rtp(65_535, 0xbbbb, 16);
+        assert!(tx_end.protect_rtp(&last).is_ok());
+        assert_eq!(
+            tx_end.protect_rtp(&last),
+            Err(Error::Replay),
+            "{p:?} repeat at (u32::MAX, 65535)"
+        );
+    }
+}
+
+#[test]
+fn cm_payload_limit_prevents_counter_carry() {
+    const MAX_CM_PAYLOAD: usize = 1 << 20;
+    for p in [Profile::Aes128CmHmacSha1_80, Profile::Aes128CmHmacSha1_32] {
+        let mut tx = make_ctx(p);
+        let mut rx = make_ctx(p);
+
+        // Exact 1 MiB payload fits in the 16-bit AES-CM block counter (0..=0xffff).
+        let ok_rtp = make_rtp(1, 0x5555, MAX_CM_PAYLOAD);
+        let srtp = tx.protect_rtp(&ok_rtp).unwrap();
+        assert_eq!(rx.unprotect_rtp(&srtp).unwrap(), ok_rtp);
+
+        let over_rtp = make_rtp(2, 0x5555, MAX_CM_PAYLOAD + 1);
+        assert_eq!(tx.protect_rtp(&over_rtp), Err(Error::Malformed), "{p:?} protect_rtp > 1MiB");
+        let mut fake_srtp = over_rtp.clone();
+        fake_srtp.resize(fake_srtp.len() + p.rtp_overhead(), 0);
+        assert_eq!(rx.unprotect_rtp(&fake_srtp), Err(Error::Malformed), "{p:?} unprotect_rtp > 1MiB");
+
+        // Exact 1 MiB encrypted RTCP payload succeeds; +1 fails without advancing index.
+        let ok_rtcp = make_rtcp(0x5555, MAX_CM_PAYLOAD);
+        let srtcp = tx.protect_rtcp(&ok_rtcp).unwrap();
+        assert_eq!(rx.unprotect_rtcp(&srtcp).unwrap(), ok_rtcp);
+
+        let over_rtcp = make_rtcp(0x5555, MAX_CM_PAYLOAD + 1);
+        assert_eq!(tx.protect_rtcp(&over_rtcp), Err(Error::Malformed), "{p:?} protect_rtcp > 1MiB");
+        let mut fake_srtcp = over_rtcp;
+        // RFC 3711 CM SRTCP trailer: 4-byte E|index word followed by 10-byte auth tag.
+        fake_srtcp.extend_from_slice(&0x8000_0001u32.to_be_bytes());
+        fake_srtcp.extend_from_slice(&[0u8; 10]);
+        assert_eq!(
+            rx.unprotect_rtcp(&fake_srtcp),
+            Err(Error::Malformed),
+            "{p:?} unprotect_rtcp > 1MiB"
+        );
     }
 }
 
