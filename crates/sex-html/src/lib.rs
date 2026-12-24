@@ -101,25 +101,20 @@ pub fn styles(dom: &Dom, extra_css: &[&str], width: i32, height: i32) -> Vec<Opt
 }
 
 type SheetKey = ((u64, u64), usize, i32, Option<dom::NodeId>);
-type SheetSig = (usize, usize, u64, u64);
+type SheetSig = ((u64, u64), usize);
 
 #[inline]
 fn sheet_sig(text: &str) -> SheetSig {
-    let b = text.as_bytes();
-    let len = b.len();
-    let head = if len >= 8 {
-        u64::from_le_bytes(b[..8].try_into().unwrap())
-    } else {
-        let mut buf = [0u8; 8];
-        buf[..len].copy_from_slice(b);
-        u64::from_le_bytes(buf)
-    };
-    let tail = if len >= 8 {
-        u64::from_le_bytes(b[len - 8..].try_into().unwrap())
-    } else {
-        head
-    };
-    (b.as_ptr() as usize, len, head, tail)
+    (sheet_hash(text), text.len())
+}
+
+#[derive(Clone, Copy)]
+struct StyleNodeMeta {
+    id: dom::NodeId,
+    media_ok: bool,
+    media_sig: Option<SheetSig>,
+    content_sig: Option<SheetSig>,
+    multi_child: bool,
 }
 
 #[inline]
@@ -159,9 +154,10 @@ pub struct Timeline {
     last_web_fonts_gen: u64,
     last_node_count: usize,
     last_root_font: i32,
+    last_has_inline_non_inherited_inherit: bool,
     last_extra_sigs: Vec<SheetSig>,
     last_adopted_sigs: Vec<(dom::NodeId, SheetSig)>,
-    last_style_nodes: Vec<(dom::NodeId, Option<SheetSig>)>,
+    last_style_nodes: Vec<StyleNodeMeta>,
     /// Reusable scratch buffers to keep warm `styles_at` and incremental `restyle_*` zero-alloc.
     scratch_core: style::StyleScratchCore,
     restyle_old_chain: Vec<dom::NodeId>,
@@ -182,32 +178,47 @@ struct RestyleFrame {
 
 fn sheet_hash(text: &str) -> (u64, u64) {
     let b = text.as_bytes();
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut chunks = b.chunks_exact(8);
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325 ^ (b.len() as u64);
+    let mut h1: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h3: u64 = 0x94d0_49bb_1331_11eb;
+    let mut wide = b.chunks_exact(32);
+    for c in &mut wide {
+        let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        h0 = (h0 ^ w0).wrapping_mul(0x100_0000_01b3).rotate_left(29);
+        h1 = (h1 ^ w1).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(31);
+        h2 = (h2 ^ w2).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(27);
+        h3 = (h3 ^ w3).wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left(33);
+    }
+    let mut chunks = wide.remainder().chunks_exact(8);
     for c in &mut chunks {
         let w = u64::from_le_bytes(c.try_into().unwrap());
-        h1 = (h1 ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29);
-        h2 = (h2 ^ w.wrapping_mul(0xbf58_476d_1ce4_e5b9)).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(31);
+        h0 = (h0 ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29);
+        h1 = (h1 ^ w.wrapping_mul(0xbf58_476d_1ce4_e5b9)).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(31);
     }
     for &x in chunks.remainder() {
-        h1 = (h1 ^ x as u64).wrapping_mul(0x100_0000_01b3);
-        h2 = (h2 ^ ((x as u64) << 7 | 1)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h0 = (h0 ^ x as u64).wrapping_mul(0x100_0000_01b3);
+        h1 = (h1 ^ ((x as u64) << 7 | 1)).wrapping_mul(0x94d0_49bb_1331_11eb);
     }
-    (h1, h2)
+    let a = (h0 ^ h2.rotate_left(17)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b = (h1 ^ h3.rotate_left(23)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (a ^ (a >> 30), b ^ (b >> 31))
 }
 
 impl Timeline {
     /// `text` parsed (with optional `scope`), reusing the cached `Rc<css::Sheet>` from the
     /// last styling when unchanged.
-    fn sheet(
+    fn sheet_with_hash(
         &self,
         text: &str,
+        h: (u64, u64),
         width: i32,
         scope: Option<dom::NodeId>,
         kept: &mut Vec<(SheetKey, alloc::rc::Rc<css::Sheet>)>,
     ) -> alloc::rc::Rc<css::Sheet> {
-        let h = sheet_hash(text);
         let key: SheetKey = (h, text.len(), width, scope);
         if let Some((_, sh)) = kept.iter().chain(self.parsed.iter()).find(|e| e.0 == key) {
             let sheet = alloc::rc::Rc::clone(sh);
@@ -231,6 +242,16 @@ impl Timeline {
         kept.push((key, alloc::rc::Rc::clone(&sheet)));
         sheet
     }
+
+    fn sheet(
+        &self,
+        text: &str,
+        width: i32,
+        scope: Option<dom::NodeId>,
+        kept: &mut Vec<(SheetKey, alloc::rc::Rc<css::Sheet>)>,
+    ) -> alloc::rc::Rc<css::Sheet> {
+        self.sheet_with_hash(text, sheet_hash(text), width, scope, kept)
+    }
 }
 
 impl Timeline {
@@ -244,6 +265,7 @@ impl Timeline {
         width: i32,
         height: i32,
         zoom_pct: u32,
+        web_fonts_gen: u64,
         styles_len: usize,
     ) -> bool {
         if self.cached_index.is_none()
@@ -251,7 +273,7 @@ impl Timeline {
             || self.last_node_count != dom.nodes.len()
             || self.last_viewport != (width, height)
             || self.last_zoom != zoom_pct
-            || self.last_web_fonts_gen != style::web_fonts_gen()
+            || self.last_web_fonts_gen != web_fonts_gen
             || self.last_extra_sigs.len() != extra_css.len()
             || self.last_adopted_sigs.len() != dom.adopted_styles.len()
         {
@@ -267,27 +289,39 @@ impl Timeline {
                 return false;
             }
         }
-        for &(id, expected_sig) in &self.last_style_nodes {
-            let Some(node) = dom.nodes.get(id) else { return false };
+        for &meta in &self.last_style_nodes {
+            let Some(node) = dom.nodes.get(meta.id) else { return false };
             if !matches!(&node.kind, Kind::Element { tag, .. } if tag == "style") {
                 return false;
             }
-            match expected_sig {
-                Some(sig) => {
-                    if node.children.len() != 1 {
-                        return false;
-                    }
-                    let Some(Kind::Text(s)) = dom.nodes.get(node.children[0]).map(|n| &n.kind) else {
-                        return false;
-                    };
-                    if sheet_sig(s) != sig {
-                        return false;
-                    }
+            if dom.attr(meta.id, "media").map(sheet_sig) != meta.media_sig {
+                return false;
+            }
+            if !meta.media_ok {
+                continue;
+            }
+            if meta.multi_child {
+                let text = dom.text_content(meta.id);
+                if Some(sheet_sig(&text)) != meta.content_sig {
+                    return false;
                 }
-                None => {
-                    // Empty or multi-child `<style>`: fall back unless still empty.
-                    if !node.children.is_empty() {
-                        return false;
+            } else {
+                match meta.content_sig {
+                    Some(sig) => {
+                        if node.children.len() != 1 {
+                            return false;
+                        }
+                        let Some(Kind::Text(s)) = dom.nodes.get(node.children[0]).map(|n| &n.kind) else {
+                            return false;
+                        };
+                        if sheet_sig(s) != sig {
+                            return false;
+                        }
+                    }
+                    None => {
+                        if !node.children.is_empty() {
+                            return false;
+                        }
                     }
                 }
             }
@@ -344,7 +378,8 @@ impl Timeline {
         invalidation: &mut invalidation::LayoutInvalidation,
     ) -> (invalidation::InvalidationKind, bool) {
         let zoom_pct = style::zoom();
-        if !self.cache_valid_for(dom, extra_css, width, height, zoom_pct, styles.len()) {
+        let web_fonts_gen = style::web_fonts_gen();
+        if !self.cache_valid_for(dom, extra_css, width, height, zoom_pct, web_fonts_gen, styles.len()) {
             return self.full_restyle(dom, extra_css, width, height, now_ms, styles, invalidation, false);
         }
 
@@ -448,6 +483,8 @@ impl Timeline {
 
         let root_font = self.last_root_font;
         let start_default = self.begun.take().unwrap_or(now_ms);
+        let prev_inline_non_inh = self.last_has_inline_non_inherited_inherit;
+        self.scratch_core.saw_inline_non_inherited_inherit = false;
 
         enum IncrementalOutcome {
             Done {
@@ -573,12 +610,15 @@ impl Timeline {
                     let old_s = styles[id].as_ref();
                     let disp_toggled = old_s
                         .is_some_and(|o| (o.display == style::Display::None) != (new_s.display == style::Display::None));
+                    let has_non_inh = idx.has_non_inherited_inherit
+                        || prev_inline_non_inh
+                        || scratch.saw_inline_non_inherited_inherit();
                     let inh_changed = if force_subtree || disp_toggled {
                         true
                     } else {
                         old_s.is_none_or(|o| {
                             invalidation::inherited_style_changed(o, &new_s)
-                                || (idx.has_non_inherited_inherit
+                                || (has_non_inh
                                     && (o.background != new_s.background
                                         || o.width != new_s.width
                                         || o.display != new_s.display))
@@ -645,6 +685,9 @@ impl Timeline {
 
         match outcome {
             IncrementalOutcome::Done { worst, animating, seen } => {
+                if self.scratch_core.saw_inline_non_inherited_inherit {
+                    self.last_has_inline_non_inherited_inherit = true;
+                }
                 if !seen.is_empty() {
                     self.starts = seen;
                 }
@@ -720,14 +763,16 @@ impl Timeline {
 /// animation is still running (style again soon).
 pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms: u64, timeline: &mut Timeline) -> (Vec<Option<Style>>, bool) {
     let zoom_pct = style::zoom();
+    let web_fonts_gen = style::web_fonts_gen();
     let mut kept = Vec::with_capacity(1 + extra_css.len() + dom.adopted_styles.len() + 4);
     let mut all_rcs: Vec<alloc::rc::Rc<css::Sheet>> = Vec::with_capacity(1 + extra_css.len() + dom.adopted_styles.len() + 4);
     all_rcs.push(timeline.sheet(style::USER_AGENT_CSS, width, None, &mut kept));
     timeline.last_extra_sigs.clear();
     timeline.last_extra_sigs.reserve(extra_css.len());
     for c in extra_css {
-        timeline.last_extra_sigs.push(sheet_sig(c));
-        all_rcs.push(timeline.sheet(c, width, None, &mut kept));
+        let h = sheet_hash(c);
+        timeline.last_extra_sigs.push((h, c.len()));
+        all_rcs.push(timeline.sheet_with_hash(c, h, width, None, &mut kept));
     }
     // Collect `<style>` elements via a compact stack walk (no full-DOM `descendants` Vec).
     timeline.last_style_nodes.clear();
@@ -736,19 +781,54 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     while let Some(id) = style_stack.pop() {
         if let Kind::Element { tag, .. } = &dom.nodes[id].kind {
             if tag == "style" {
-                let media_ok = dom.attr(id, "media").map_or(true, |m| css::media_matches(m, width));
+                let media_attr = dom.attr(id, "media");
+                let media_sig = media_attr.map(sheet_sig);
+                let media_ok = media_attr.map_or(true, |m| css::media_matches(m, width));
                 if media_ok {
                     let children = &dom.nodes[id].children;
                     if children.len() == 1 {
                         if let Kind::Text(s) = &dom.nodes[children[0]].kind {
-                            timeline.last_style_nodes.push((id, Some(sheet_sig(s))));
-                            all_rcs.push(timeline.sheet(s, width, None, &mut kept));
+                            let h = sheet_hash(s);
+                            timeline.last_style_nodes.push(StyleNodeMeta {
+                                id,
+                                media_ok: true,
+                                media_sig,
+                                content_sig: Some((h, s.len())),
+                                multi_child: false,
+                            });
+                            all_rcs.push(timeline.sheet_with_hash(s, h, width, None, &mut kept));
                             continue;
                         }
                     }
-                    timeline.last_style_nodes.push((id, None));
-                    let text = dom.text_content(id);
-                    all_rcs.push(timeline.sheet(&text, width, None, &mut kept));
+                    if children.is_empty() {
+                        timeline.last_style_nodes.push(StyleNodeMeta {
+                            id,
+                            media_ok: true,
+                            media_sig,
+                            content_sig: None,
+                            multi_child: false,
+                        });
+                        all_rcs.push(timeline.sheet("", width, None, &mut kept));
+                    } else {
+                        let text = dom.text_content(id);
+                        let h = sheet_hash(&text);
+                        timeline.last_style_nodes.push(StyleNodeMeta {
+                            id,
+                            media_ok: true,
+                            media_sig,
+                            content_sig: Some((h, text.len())),
+                            multi_child: true,
+                        });
+                        all_rcs.push(timeline.sheet_with_hash(&text, h, width, None, &mut kept));
+                    }
+                } else {
+                    timeline.last_style_nodes.push(StyleNodeMeta {
+                        id,
+                        media_ok: false,
+                        media_sig,
+                        content_sig: None,
+                        multi_child: false,
+                    });
                 }
                 continue;
             }
@@ -763,8 +843,9 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     timeline.last_adopted_sigs.clear();
     timeline.last_adopted_sigs.reserve(dom.adopted_styles.len());
     for (&root, text) in &dom.adopted_styles {
-        timeline.last_adopted_sigs.push((root, sheet_sig(text)));
-        all_rcs.push(timeline.sheet(text, width, Some(root), &mut kept));
+        let h = sheet_hash(text);
+        timeline.last_adopted_sigs.push((root, (h, text.len())));
+        all_rcs.push(timeline.sheet_with_hash(text, h, width, Some(root), &mut kept));
     }
     timeline.parsed = kept;
 
@@ -793,6 +874,7 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     let mut out: Vec<Option<Style>> = alloc::vec![None; dom.nodes.len()];
     let root_style = Style::initial();
     let mut root_font = 16;
+    timeline.scratch_core.saw_inline_non_inherited_inherit = false;
     let mut scratch = style::StyleScratch::new(&mut timeline.scratch_core);
     let has_transitions = cascade.has_transitions;
 
@@ -877,9 +959,10 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
 
     timeline.last_viewport = (width, height);
     timeline.last_zoom = zoom_pct;
-    timeline.last_web_fonts_gen = style::web_fonts_gen();
+    timeline.last_web_fonts_gen = web_fonts_gen;
     timeline.last_node_count = dom.nodes.len();
     timeline.last_root_font = root_font;
+    timeline.last_has_inline_non_inherited_inherit = timeline.scratch_core.saw_inline_non_inherited_inherit;
     timeline.starts = cascade.seen.take();
     timeline.transitions = cascade.transitions_after.take();
     (out, cascade.animating.get())
