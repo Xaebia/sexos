@@ -71,11 +71,32 @@ fn extreme_u64_max_and_zero_clocks_never_panic_or_overflow() {
     let d2 = gov.select(&zero_table, dense_max).unwrap();
     assert_eq!(d2.work_us, u64::MAX.div_ceil(2));
 
-    // Shrinking the table below `gov.current` must not panic; zero-clock point saturates to u64::MAX.
+    // Shrinking the table below `gov.current` must not panic; zero-clock point saturates to u64::MAX
+    // and must NOT claim `met_deadline: true` even when `deadline_us == u64::MAX`.
     let d3 = gov.select(&zero_table[..1], dense_max).unwrap();
     assert_eq!(d3.index, 0);
     assert_eq!(d3.work_us, u64::MAX);
+    assert!(!d3.met_deadline);
     assert_eq!(gov.current, Some(0));
+}
+
+#[test]
+fn dead_zero_mhz_point_never_beats_live_point_at_u64_max_deadline() {
+    let table = [
+        OpPoint { cpu_mhz: 0, gpu_mhz: 0, mem_mhz: 0, power_mw: 1 }, // dead 0-MHz ultra-low power
+        OpPoint { cpu_mhz: 1000, gpu_mhz: 500, mem_mhz: 1600, power_mw: 10_000 }, // live point
+    ];
+    let mut gov = JointGovernor::new(100, 0, 0);
+    let w = Workload {
+        compute_ops: 1_000_000,
+        mem_bytes: 500_000,
+        sparsity_pct: 0,
+        deadline_us: u64::MAX,
+        transition_uj: 0,
+    };
+    let d = gov.select(&table, w).unwrap();
+    assert_eq!(d.index, 1, "live point must beat dead 0-MHz point even at deadline_us == u64::MAX");
+    assert!(d.met_deadline);
 }
 
 #[test]

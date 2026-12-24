@@ -69,7 +69,7 @@ impl JointGovernor {
                 index,
                 work_us,
                 energy_nj,
-                met_deadline: work_us <= w.deadline_us,
+                met_deadline: c.max(m) <= w.deadline_us as u128,
             }
         };
         let mut b = (0..table.len()).map(eval).min_by_key(|d| {
