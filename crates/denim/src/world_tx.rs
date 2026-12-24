@@ -62,8 +62,8 @@ impl fmt::Display for DomainError {
 
 /// Participant interface for each SexOS state domain.
 pub trait EpochParticipant {
-    /// Forks a new epoch snapshot/branch for `epoch_id`.
-    fn fork(&mut self, epoch_id: EpochId) -> Result<(), DomainError>;
+    /// Branches a new epoch snapshot for `epoch_id`.
+    fn branch_epoch(&mut self, epoch_id: EpochId) -> Result<(), DomainError>;
     /// Phase 1 of 2PC: validates and durably stages `epoch_id` for commit.
     fn prepare(&mut self, epoch_id: EpochId) -> Result<(), DomainError>;
     /// Phase 2 of 2PC: atomically publishes/commits `epoch_id`.
@@ -377,11 +377,11 @@ impl<R: EpochParticipant, D: EpochParticipant, G: EpochParticipant> WorldTxCoord
         RollbackReport { gpu, ram, disk }
     }
 
-    /// Atomically forks a new `WorldEpoch` across `RAM`, `Disk`, and `GPU`.
+    /// Atomically branches a new `WorldEpoch` across `RAM`, `Disk`, and `GPU`.
     ///
-    /// If `Disk` or `GPU` fails to fork, every already-forked domain is automatically
+    /// If `Disk` or `GPU` fails to branch, every already-branched domain is automatically
     /// rolled back in reverse order so zero leaked epochs remain.
-    pub fn fork(&mut self) -> Result<EpochId, TxError> {
+    pub fn branch_epoch(&mut self) -> Result<EpochId, TxError> {
         if self.last_outcome == TxState::Faulted {
             return Err(TxError::CoordinatorFaulted);
         }
@@ -391,7 +391,7 @@ impl<R: EpochParticipant, D: EpochParticipant, G: EpochParticipant> WorldTxCoord
         let epoch_id = self.next_epoch_id;
         let next = epoch_id.checked_add(1).ok_or(TxError::EpochOverflow)?;
 
-        if let Err(error) = self.ram.fork(epoch_id) {
+        if let Err(error) = self.ram.branch_epoch(epoch_id) {
             return Err(TxError::ForkFailed {
                 epoch_id,
                 failed_domain: Domain::Ram,
@@ -404,7 +404,7 @@ impl<R: EpochParticipant, D: EpochParticipant, G: EpochParticipant> WorldTxCoord
             });
         }
 
-        if let Err(error) = self.disk.fork(epoch_id) {
+        if let Err(error) = self.disk.branch_epoch(epoch_id) {
             let ram_rb = self.ram.rollback(epoch_id);
             let rollback_report = RollbackReport {
                 gpu: None,
@@ -426,7 +426,7 @@ impl<R: EpochParticipant, D: EpochParticipant, G: EpochParticipant> WorldTxCoord
             });
         }
 
-        if let Err(error) = self.gpu.fork(epoch_id) {
+        if let Err(error) = self.gpu.branch_epoch(epoch_id) {
             let disk_rb = self.disk.rollback(epoch_id);
             let ram_rb = self.ram.rollback(epoch_id);
             let rollback_report = RollbackReport {

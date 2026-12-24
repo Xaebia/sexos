@@ -71,7 +71,7 @@ impl MockDomain {
 }
 
 impl EpochParticipant for MockDomain {
-    fn fork(&mut self, epoch_id: EpochId) -> Result<(), DomainError> {
+    fn branch_epoch(&mut self, epoch_id: EpochId) -> Result<(), DomainError> {
         self.log.push(self.domain, Op::Fork, epoch_id);
         if let Some(err) = self.fail_fork {
             return Err(err);
@@ -133,7 +133,7 @@ fn happy_path_two_phase_commit_and_deterministic_order() {
     assert_eq!(coord.depth(), 0);
     assert_eq!(coord.active_epoch(), None);
 
-    let e1 = coord.fork().expect("fork e1");
+    let e1 = coord.branch_epoch().expect("fork e1");
     assert_eq!(e1, 1);
     assert_eq!(coord.state(), TxState::Forked);
     assert_eq!(coord.depth(), 1);
@@ -182,7 +182,7 @@ fn fork_failure_on_any_domain_leaves_zero_leaked_forks() {
         let err_val = DomainError::new(101, "ram oom");
         coord.ram_mut().fail_fork = Some(err_val);
 
-        let err = coord.fork().unwrap_err();
+        let err = coord.branch_epoch().unwrap_err();
         assert_eq!(
             err,
             TxError::ForkFailed {
@@ -211,7 +211,7 @@ fn fork_failure_on_any_domain_leaves_zero_leaked_forks() {
         let err_val = DomainError::new(202, "sexfs full");
         coord.disk_mut().fail_fork = Some(err_val);
 
-        let err = coord.fork().unwrap_err();
+        let err = coord.branch_epoch().unwrap_err();
         assert_eq!(
             err,
             TxError::ForkFailed {
@@ -239,7 +239,7 @@ fn fork_failure_on_any_domain_leaves_zero_leaked_forks() {
         let err_val = DomainError::new(303, "sexgpu-nv busy");
         coord.gpu_mut().fail_fork = Some(err_val);
 
-        let err = coord.fork().unwrap_err();
+        let err = coord.branch_epoch().unwrap_err();
         assert_eq!(
             err,
             TxError::ForkFailed {
@@ -284,7 +284,7 @@ fn prepare_failure_on_any_domain_rolls_back_all_three_to_pre_fork_state() {
             Domain::Gpu => coord.gpu_mut().fail_prepare = Some(err_val),
         }
 
-        let e1 = coord.fork().expect("fork succeeds");
+        let e1 = coord.branch_epoch().expect("fork succeeds");
         let err = coord.prepare(e1).unwrap_err();
         assert_eq!(
             err,
@@ -319,7 +319,7 @@ fn commit_failure_surfaces_exact_telemetry_and_enters_faulted() {
         let err_val = DomainError::new(502, "ram page fault");
         coord.ram_mut().fail_commit = Some(err_val);
 
-        let e1 = coord.fork().unwrap();
+        let e1 = coord.branch_epoch().unwrap();
         coord.prepare(e1).unwrap();
         let err = coord.commit(e1).unwrap_err();
         match err {
@@ -335,7 +335,7 @@ fn commit_failure_surfaces_exact_telemetry_and_enters_faulted() {
         }
         assert_eq!(coord.state(), TxState::Faulted);
         assert!(matches!(coord.last_fault(), Some(FaultTelemetry::Commit(_))));
-        assert_eq!(coord.fork().unwrap_err(), TxError::CoordinatorFaulted);
+        assert_eq!(coord.branch_epoch().unwrap_err(), TxError::CoordinatorFaulted);
 
         coord.clear_fault();
         assert_eq!(coord.state(), TxState::Idle);
@@ -348,7 +348,7 @@ fn commit_failure_surfaces_exact_telemetry_and_enters_faulted() {
         let err_val = DomainError::new(503, "gpu fence timeout");
         coord.gpu_mut().fail_commit = Some(err_val);
 
-        let e1 = coord.fork().unwrap();
+        let e1 = coord.branch_epoch().unwrap();
         let err = coord.two_phase_commit(e1).unwrap_err();
         match err {
             TxError::CommitFailed(t) => {
@@ -370,7 +370,7 @@ fn rollback_failure_on_first_domain_still_rolls_back_remaining_domains() {
     let gpu_err = DomainError::new(601, "gpu reset stuck");
     coord.gpu_mut().fail_rollback = Some(gpu_err);
 
-    let e1 = coord.fork().unwrap();
+    let e1 = coord.branch_epoch().unwrap();
     let err = coord.rollback(e1).unwrap_err();
     match err {
         TxError::RollbackPartialFailure { epoch_id, report } => {
@@ -410,13 +410,13 @@ fn nested_lifo_enforcement_and_max_depth_cap() {
 
     let mut epochs = Vec::new();
     for i in 0..MAX_DEPTH {
-        let id = coord.fork().expect("nested fork within MAX_DEPTH");
+        let id = coord.branch_epoch().expect("nested fork within MAX_DEPTH");
         assert_eq!(id, (i + 1) as u64);
         epochs.push(id);
     }
     assert_eq!(coord.depth(), MAX_DEPTH);
     assert_eq!(
-        coord.fork().unwrap_err(),
+        coord.branch_epoch().unwrap_err(),
         TxError::MaxDepthExceeded { max: MAX_DEPTH }
     );
 
@@ -460,7 +460,7 @@ fn state_machine_guards() {
     assert_eq!(coord.commit(1).unwrap_err(), TxError::NoActiveTransaction);
     assert_eq!(coord.rollback(1).unwrap_err(), TxError::NoActiveTransaction);
 
-    let e1 = coord.fork().unwrap();
+    let e1 = coord.branch_epoch().unwrap();
     assert_eq!(
         coord.commit(e1).unwrap_err(),
         TxError::InvalidState {
@@ -483,7 +483,7 @@ fn state_machine_guards() {
 struct NoopDomain;
 impl EpochParticipant for NoopDomain {
     #[inline(always)]
-    fn fork(&mut self, _epoch_id: EpochId) -> Result<(), DomainError> {
+    fn branch_epoch(&mut self, _epoch_id: EpochId) -> Result<(), DomainError> {
         Ok(())
     }
     #[inline(always)]
@@ -507,13 +507,13 @@ fn bench_world_tx_coordinator_overhead() {
 
     // Warmup
     for _ in 0..1_000 {
-        let id = coord.fork().unwrap();
+        let id = coord.branch_epoch().unwrap();
         coord.two_phase_commit(id).unwrap();
     }
 
     let start = Instant::now();
     for _ in 0..ITERS {
-        let id = coord.fork().unwrap();
+        let id = coord.branch_epoch().unwrap();
         coord.two_phase_commit(id).unwrap();
     }
     let elapsed = start.elapsed();
