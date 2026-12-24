@@ -10,6 +10,7 @@
 //! entry is clear in the canonical tables and in every other view, and set in the
 //! row's own view, so 512 pages open or close by one entry, and leaves never change for
 //! a switch. A switch is one CR3 write with no flush.
+use crate::views;
 use crate::app_resource_state::PrivatePage;
 use alloc::vec::Vec;
 use sex_pdx::app_catalog::{App, INCARNATIONS};
@@ -22,8 +23,8 @@ const fn is_shared(i: usize) -> bool {
     row.app as u8 == App::Program as u8 && sex_pdx::organs::program_key(row.ordinal) == sex_pdx::organs::SHARED_PROGRAM_KEY
 }
 const fn shared_rows() -> usize {
-    let mut n = 0; let mut i = 0;
-    while i < INCARNATIONS.len() { if is_shared(i) { n += 1; } i += 1; }
+    let (mut n, mut i) = (0, 0);
+    while i < INCARNATIONS.len() { n += is_shared(i) as usize; i += 1; }
     n
 }
 /// `spans`: every span the row has used, sorted; tables are never taken back, so a span
@@ -51,7 +52,7 @@ pub fn read(_target: u32, leaf: u64) -> u64 { unsafe { core::ptr::read_volatile(
 /// What a restore writes.
 pub fn restored(_target: u32, _leaf: u64, value: u64) -> u64 { value }
 /// The span over `va` joins the row's view. True when cores must flush
-/// (`views::flush_everywhere`) once the pool is unlocked.
+/// (`views::flush_open`) once the pool is unlocked.
 fn note(row: &mut Row, view: usize, va: u64) -> bool {
     assert!(row.owned.iter().any(|&(base, end)| va >= base && va < end), "PROGRAM_POOL_SPAN_NOT_OWNED");
     let span = va & !(SPAN - 1);
@@ -60,11 +61,11 @@ fn note(row: &mut Row, view: usize, va: u64) -> bool {
         Err(i) => { row.spans.insert(i, span); crate::views::open(view, span) }
     }
 }
-/// `f` on the row's pool entry; a span it opened reaches every core after the unlock.
+/// `f` on the row's pool entry; a span it opened reaches cores via lazy view epoch.
 fn with_row(target: u32, f: impl FnOnce(&mut Row, usize) -> bool) {
     let Some(view) = view_of(target) else { return };
     let flush = f(&mut POOL.lock()[view - 1], view);
-    if flush { crate::views::flush_everywhere(); }
+    if flush { crate::views::flush_open(view); }
 }
 /// At BOOT: the row's arena, which no one else maps into.
 pub fn arena(target: u32, base: u64, bytes: u64) {
@@ -77,19 +78,20 @@ pub fn boot_pages(target: u32, pages: &[PrivatePage]) {
     let Some(view) = view_of(target) else { return };
     let mut pool = POOL.lock();
     pool[view - 1].boot.extend_from_slice(pages);
-    if crate::views::ready() && claim_boot(&mut pool, view) != 0 { drop(pool); crate::views::flush_everywhere(); }
+    if crate::views::ready() && claim_boot(&mut pool, view) != 0 { drop(pool); crate::views::flush_open(view); }
 }
 /// The spans of the row's BOOT pages not yet its own become its own: closed everywhere
 /// but in its view. Returns how many.
 fn claim_boot(pool: &mut [Row; ROWS], view: usize) -> usize {
     let mut boot: Vec<u64> = pool[view - 1].boot.iter().map(|p| p.va & !(SPAN - 1)).collect();
-    boot.sort_unstable(); boot.dedup();
-    boot.retain(|&span| !pool[view - 1].owned.iter().any(|&(b, e)| span >= b && span < e));
+    boot.sort_unstable();
+    boot.dedup();
+    boot.retain(|&s| !pool[view - 1].owned.iter().any(|&(b, e)| s >= b && s < e));
     for &span in &boot {
         assert!(boot_span_alone(&*pool, view - 1, span), "PROGRAM_POOL_BOOT_SPAN_SHARED");
         let row = &mut pool[view - 1];
         row.owned.push((span, span + SPAN));
-        crate::views::close(view, span);
+        views::close(view, span);
         let _ = note(row, view, span);
     }
     boot.len()
@@ -98,38 +100,35 @@ fn claim_boot(pool: &mut [Row; ROWS], view: usize) -> usize {
 /// shared key, and no other row's BOOT page lies in it.
 fn boot_span_alone(pool: &[Row], me: usize, span: u64) -> bool {
     let Some(leaf) = crate::boot_memory::existing_leaf_address(span) else { return false };
-    let table = leaf & !0xFFF;
-    let others = |va: u64| pool.iter().enumerate().any(|(i, r)| i != me && r.boot.iter().any(|p| p.va & !(SPAN - 1) == va));
-    (0..512u64).all(|i| {
-        let v = unsafe { core::ptr::read_volatile((table + i * 8) as *const u64) };
-        v == 0 || (v >> 59) & 15 == sex_pdx::organs::SHARED_PROGRAM_KEY as u64
-    }) && !others(span)
+    let (table, key) = (leaf & !0xFFF, sex_pdx::organs::SHARED_PROGRAM_KEY as u64);
+    let shared = pool.iter().enumerate().any(|(i, r)| i != me && r.boot.iter().any(|p| p.va & !(SPAN - 1) == span));
+    !shared && (0..512u64).all(|i| { let v = unsafe { core::ptr::read_volatile((table + i * 8) as *const u64) }; v == 0 || (v >> 59) & 15 == key })
 }
 /// At BOOT, before anything runs: views exist, and every span a shared row holds is
 /// closed everywhere but in its own view.
 pub fn claim_regions() {
-    crate::views::init();
+    views::init();
     let mut pool = POOL.lock();
     for (target, view) in INCARNATIONS.iter().filter_map(|r| view_of(r.target).map(|v| (r.target, v))) {
         let pd = crate::ipc::DOMAIN_REGISTRY.get(target).expect("PROGRAM_POOL_DOMAIN");
-        let mut pages = 0;
-        let mut owned = Vec::new();
+        let (mut pages, mut owned) = (0, Vec::new());
         for slot in 0..1024u32 {
-            let Some(crate::capability::CapabilityData::Region(region)) = pd.find_capability(slot).map(|c| c.data) else { continue };
-            assert!(region.virtual_base % SPAN == 0, "PROGRAM_POOL_REGION_SPAN");
-            owned.push((region.virtual_base, region.virtual_base + region.length.next_multiple_of(SPAN)));
-            pages += region.length / 4096;
+            let Some(crate::capability::CapabilityData::Region(r)) = pd.find_capability(slot).map(|c| c.data) else { continue };
+            assert!(r.virtual_base % SPAN == 0, "PROGRAM_POOL_REGION_SPAN");
+            owned.push((r.virtual_base, r.virtual_base + r.length.next_multiple_of(SPAN)));
+            pages += r.length / 4096;
         }
         let boot = claim_boot(&mut pool, view);
         let row = &mut pool[view - 1];
         row.owned.extend_from_slice(&owned);
         for &(base, end) in &owned {
-            for va in (base..end).step_by(SPAN as usize) { crate::views::close(view, va); let _ = note(row, view, va); }
+            for va in (base..end).step_by(SPAN as usize) { views::close(view, va); let _ = note(row, view, va); }
         }
-        crate::serial_println!("[boot.program.pool.regions] target={} pages={} spans={} view={} boot_spans={}", target, pages, row.spans.len(), view, boot);
+        let spans = row.spans.len();
+        crate::serial_println!("[boot.program.pool.regions] target={} pages={} spans={} view={} boot_spans={}", target, pages, spans, view, boot);
     }
-    crate::views::resync();
-    crate::views::flush_everywhere();
+    views::resync();
+    views::flush_everywhere();
 }
 /// The row's pages, from the restore that just wrote them. A run starts here, so views
 /// also take any table the canonical root gained outside `boot_memory::arena_leaf`.
