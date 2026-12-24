@@ -37,7 +37,7 @@ impl Fingerprint {
         let mut out = [0u8; 32];
         let mut n = 0;
         for part in hex.split(':') {
-            if n == 32 || part.len() != 2 {
+            if n == 32 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             out[n] = u8::from_str_radix(part, 16).ok()?;
@@ -134,58 +134,215 @@ impl Certificate {
     }
 }
 
-/// One DER element: (tag, body, rest).
+const MAX_DER_DEPTH: usize = 16;
+
+/// One canonical DER element: (tag, body, rest).
 fn next(d: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, d) = d.split_first()?;
+    // Reject high-tag-number form (multi-byte tags are unused in X.509 certificate structure).
+    if (tag & 0x1f) == 0x1f {
+        return None;
+    }
     let (&l0, mut d) = d.split_first()?;
     let len = if l0 < 0x80 {
         l0 as usize
     } else {
         let k = (l0 & 0x7f) as usize;
+        // Reject indefinite length (k == 0), lengths > 3 octets, and truncated length octets.
         if k == 0 || k > 3 || d.len() < k {
+            return None;
+        }
+        // X.690 10.1: definite long-form length must use the minimum number of octets
+        // (no leading 0x00) and must encode a length >= 0x80.
+        if d[0] == 0 {
             return None;
         }
         let mut n = 0usize;
         for &b in &d[..k] {
-            n = n << 8 | b as usize;
+            n = (n << 8) | b as usize;
+        }
+        if n < 0x80 {
+            return None;
         }
         d = &d[k..];
         n
     };
-    (d.len() >= len).then(|| (tag, &d[..len], &d[len..]))
+    if d.len() < len {
+        return None;
+    }
+    let (body, rest) = d.split_at(len);
+    Some((tag, body, rest))
 }
 
-/// The P-256 public key of a certificate. Other key types are refused.
-pub fn public_key(der: &[u8]) -> Option<VerifyingKey> {
-    let (t, cert, _) = next(der)?;
-    if t != 0x30 {
+/// X.690 8.3.2: DER INTEGER is non-empty with minimal two's-complement sign extension.
+fn valid_der_int(b: &[u8]) -> bool {
+    if b.is_empty() {
+        return false;
+    }
+    if b.len() >= 2 {
+        if b[0] == 0x00 && (b[1] & 0x80) == 0 {
+            return false;
+        }
+        if b[0] == 0xff && (b[1] & 0x80) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// X.690 8.6 / 11.2.2: DER BIT STRING starts with unused-bit count 0..=7 (0 if empty),
+/// and any unused trailing bits in the last octet must be zero.
+fn valid_der_bit_string(b: &[u8]) -> bool {
+    let Some((&unused, rest)) = b.split_first() else {
+        return false;
+    };
+    if unused > 7 {
+        return false;
+    }
+    if rest.is_empty() {
+        return unused == 0;
+    }
+    if unused > 0 && (rest[rest.len() - 1] & ((1u8 << unused) - 1)) != 0 {
+        return false;
+    }
+    true
+}
+
+/// X.690 8.19: DER OBJECT IDENTIFIER is non-empty, each base-128 subidentifier is minimal
+/// (never starts with 0x80), and the last byte terminates a subidentifier (MSB == 0).
+fn valid_der_oid(b: &[u8]) -> bool {
+    if b.is_empty() || (b[b.len() - 1] & 0x80) != 0 {
+        return false;
+    }
+    let mut at_start = true;
+    for &byte in b {
+        if at_start && byte == 0x80 {
+            return false;
+        }
+        at_start = (byte & 0x80) == 0;
+    }
+    true
+}
+
+/// Validate canonical DER structure recursively with a strict nesting bound.
+fn validate_der(mut d: &[u8], depth: usize) -> Option<()> {
+    if depth == 0 {
         return None;
     }
-    let (t, tbs, _) = next(cert)?;
-    if t != 0x30 {
-        return None;
-    }
-    let mut d = tbs;
-    let (t, _, rest) = next(d)?;
-    if t == 0xa0 {
+    while !d.is_empty() {
+        let (tag, body, rest) = next(d)?;
+        if (tag & 0x20) != 0 {
+            validate_der(body, depth - 1)?;
+        } else {
+            match tag {
+                0x01 => {
+                    if body.len() != 1 || (body[0] != 0x00 && body[0] != 0xff) {
+                        return None;
+                    }
+                }
+                0x02 => {
+                    if !valid_der_int(body) {
+                        return None;
+                    }
+                }
+                0x03 => {
+                    if !valid_der_bit_string(body) {
+                        return None;
+                    }
+                }
+                0x05 => {
+                    if !body.is_empty() {
+                        return None;
+                    }
+                }
+                0x06 => {
+                    if !valid_der_oid(body) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
         d = rest;
     }
-    // serial, signature, issuer, validity, subject, then the key.
-    for _ in 0..5 {
-        d = next(d)?.2;
-    }
-    let (t, spki, _) = next(d)?;
-    if t != 0x30 {
+    Some(())
+}
+
+/// The P-256 public key of a certificate. Other key types and non-canonical DER are refused.
+pub fn public_key(der: &[u8]) -> Option<VerifyingKey> {
+    let (t, cert, trailing) = next(der)?;
+    if t != 0x30 || !trailing.is_empty() {
         return None;
     }
-    let (_, alg, rest) = next(spki)?;
-    let (_, oid, alg_rest) = next(alg)?;
-    let (_, curve, _) = next(alg_rest)?;
+    validate_der(cert, MAX_DER_DEPTH)?;
+
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (t_tbs, tbs, cert_rest) = next(cert)?;
+    let (t_sig_alg, _, cert_rest) = next(cert_rest)?;
+    let (t_sig_val, _, cert_tail) = next(cert_rest)?;
+    if t_tbs != 0x30 || t_sig_alg != 0x30 || t_sig_val != 0x03 || !cert_tail.is_empty() {
+        return None;
+    }
+
+    let mut d = tbs;
+    let (t, body, rest) = next(d)?;
+    if t == 0xa0 {
+        // [0] EXPLICIT Version: v2 (1) or v3 (2); v1 (0) is DEFAULT and omitted in DER.
+        let (vt, vbody, vtail) = next(body)?;
+        if vt != 0x02 || !vtail.is_empty() || !matches!(vbody, [1] | [2]) {
+            return None;
+        }
+        d = rest;
+    }
+    // serialNumber (INTEGER)
+    let (t_serial, _, rest) = next(d)?;
+    if t_serial != 0x02 {
+        return None;
+    }
+    d = rest;
+    // signature, issuer, validity, subject (all SEQUENCE)
+    for _ in 0..4 {
+        let (ft, _, rest) = next(d)?;
+        if ft != 0x30 {
+            return None;
+        }
+        d = rest;
+    }
+    // subjectPublicKeyInfo (SEQUENCE), followed only by optional [1], [2], [3] in order.
+    let (t_spki, spki, mut tbs_tail) = next(d)?;
+    if t_spki != 0x30 {
+        return None;
+    }
+    let mut last_opt = 0u8;
+    while !tbs_tail.is_empty() {
+        let (ot, _, next_tail) = next(tbs_tail)?;
+        let order = match ot {
+            0x81 => 1,
+            0x82 => 2,
+            0xa3 => 3,
+            _ => return None,
+        };
+        if order <= last_opt {
+            return None;
+        }
+        last_opt = order;
+        tbs_tail = next_tail;
+    }
+
+    let (t_alg, alg, spki_rest) = next(spki)?;
+    if t_alg != 0x30 {
+        return None;
+    }
+    let (t_oid, oid, alg_rest) = next(alg)?;
+    let (t_curve, curve, alg_tail) = next(alg_rest)?;
+    if t_oid != 0x06 || t_curve != 0x06 || !alg_tail.is_empty() {
+        return None;
+    }
     if oid != OID_EC_PUBLIC_KEY || curve != OID_P256 {
         return None;
     }
-    let (t, bits, _) = next(rest)?;
-    if t != 0x03 || bits.first() != Some(&0) {
+    let (t_bits, bits, spki_tail) = next(spki_rest)?;
+    if t_bits != 0x03 || !spki_tail.is_empty() || bits.first() != Some(&0) {
         return None;
     }
     VerifyingKey::from_sec1_bytes(&bits[1..]).ok()
