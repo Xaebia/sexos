@@ -435,20 +435,22 @@ impl IdentityProfile {
             shield_level,
         ));
 
-        headers.push((
-            "Sec-Fetch-Site".to_string(),
-            sec_fetch_site(doc_origin, req_origin).to_string(),
-        ));
-        headers.push((
-            "Sec-Fetch-Mode".to_string(),
-            nav_mode.as_header_value().to_string(),
-        ));
-        headers.push((
-            "Sec-Fetch-Dest".to_string(),
-            dest.as_header_value().to_string(),
-        ));
-        if user_activated && nav_mode == FetchMode::Navigate {
-            headers.push(("Sec-Fetch-User".to_string(), "?1".to_string()));
+        if req_origin.is_trustworthy() {
+            headers.push((
+                "Sec-Fetch-Site".to_string(),
+                sec_fetch_site(doc_origin, req_origin).to_string(),
+            ));
+            headers.push((
+                "Sec-Fetch-Mode".to_string(),
+                nav_mode.as_header_value().to_string(),
+            ));
+            headers.push((
+                "Sec-Fetch-Dest".to_string(),
+                dest.as_header_value().to_string(),
+            ));
+            if user_activated && nav_mode == FetchMode::Navigate {
+                headers.push(("Sec-Fetch-User".to_string(), "?1".to_string()));
+            }
         }
         if send_gpc {
             headers.push(("Sec-GPC".to_string(), "1".to_string()));
@@ -471,7 +473,7 @@ impl IdentityProfile {
         );
         let oscpu_js = match self.navigator_oscpu() {
             Some(v) => format!("def('oscpu',{});", js_quote(v)),
-            None => "def('oscpu',undefined);".to_string(),
+            None => "try{delete n.oscpu;}catch(_){}".to_string(),
         };
         let uad_js = match self.user_agent_hints() {
             Some(hints) => {
@@ -514,12 +516,12 @@ impl IdentityProfile {
                     full_ver = js_quote(&hints.full_version),
                 )
             }
-            None => "def('userAgentData',undefined);".to_string(),
+            None => "try{delete n.userAgentData;}catch(_){}".to_string(),
         };
 
         format!(
             "(function(){{var n=globalThis.navigator;if(!n)return;\
-             function def(k,v){{try{{Object.defineProperty(n,k,{{value:v,configurable:true,enumerable:v!==undefined,writable:false}});}}catch(_){{}}}}\
+             function def(k,v){{try{{Object.defineProperty(n,k,{{value:v,configurable:true,enumerable:true,writable:false}});}}catch(_){{}}}}\
              def('userAgent',{ua});\
              def('appVersion',{av});\
              def('platform',{plat});\
@@ -623,6 +625,13 @@ pub struct IdentityOverrides {
     wildcards: BTreeMap<String, IdentityProfile>,
 }
 
+/// Maximum total bytes processed by [`IdentityOverrides::parse_tsv`].
+pub const MAX_OVERRIDE_TSV_BYTES: usize = 256 * 1024;
+/// Maximum byte length allowed for a single line in [`IdentityOverrides::parse_tsv`].
+pub const MAX_OVERRIDE_LINE_BYTES: usize = 1024;
+/// Maximum number of override rules accepted by [`IdentityOverrides::parse_tsv`].
+pub const MAX_OVERRIDE_RULES: usize = 1024;
+
 impl IdentityOverrides {
     /// Create an empty override table.
     pub fn new() -> Self {
@@ -640,10 +649,32 @@ impl IdentityOverrides {
         table
     }
 
-    /// Parse a `Web/identity-overrides.tsv` file, safely skipping blanks, comments, and invalid lines.
+    /// Parse a `Web/identity-overrides.tsv` file, enforcing byte/line/rule bounds and safely
+    /// skipping blanks, comments, and invalid lines.
     pub fn parse_tsv(tsv: &str) -> Self {
         let mut table = Self::new();
-        for raw_line in tsv.lines() {
+        let bounded = if tsv.len() > MAX_OVERRIDE_TSV_BYTES {
+            let mut end = MAX_OVERRIDE_TSV_BYTES;
+            while end > 0 && !tsv.is_char_boundary(end) {
+                end -= 1;
+            }
+            let slice = &tsv[..end];
+            if tsv.as_bytes().get(end) == Some(&b'\n') {
+                slice
+            } else {
+                // Drop truncated final line at the byte cap.
+                slice.rfind('\n').map_or("", |i| &slice[..i])
+            }
+        } else {
+            tsv
+        };
+        for raw_line in bounded.lines() {
+            if table.len() >= MAX_OVERRIDE_RULES {
+                break;
+            }
+            if raw_line.len() > MAX_OVERRIDE_LINE_BYTES {
+                continue;
+            }
             let line = raw_line.trim_end_matches('\r').trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -668,7 +699,11 @@ impl IdentityOverrides {
     /// Returns `false` if `raw_target` is empty or malformed.
     pub fn set_rule(&mut self, raw_target: &str, profile: IdentityProfile) -> bool {
         let target = raw_target.trim();
-        if target.is_empty() || target.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        if target.is_empty()
+            || target
+                .bytes()
+                .any(|b| b <= b' ' || b == 0x7f || b == b'\\')
+        {
             return false;
         }
 
@@ -676,7 +711,9 @@ impl IdentityOverrides {
             let Some(origin) = Origin::parse(target) else {
                 return false;
             };
-            let host = normalize_host_pattern(&origin.host);
+            let Some(host) = normalize_host_pattern(&origin.host) else {
+                return false;
+            };
             if !is_valid_host_key(&host) {
                 return false;
             }
@@ -690,15 +727,19 @@ impl IdentityOverrides {
         }
 
         if let Some(rest) = target.strip_prefix("*.") {
-            let host = normalize_host_pattern(rest);
-            if !is_valid_host_key(&host) {
+            let Some(host) = normalize_host_pattern(rest) else {
+                return false;
+            };
+            if !is_valid_host_key(&host) || is_ip_literal(&host) {
                 return false;
             }
             self.wildcards.insert(host, profile);
             return true;
         }
 
-        let host = normalize_host_pattern(target);
+        let Some(host) = normalize_host_pattern(target) else {
+            return false;
+        };
         if !is_valid_host_key(&host) {
             return false;
         }
@@ -709,19 +750,23 @@ impl IdentityOverrides {
     /// Look up the most-specific override matching `raw_origin` (full URL, origin, or bare host).
     pub fn lookup(&self, raw_origin: &str) -> Option<IdentityProfile> {
         let trimmed = raw_origin.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| b <= b' ' || b == 0x7f || b == b'\\')
+        {
             return None;
         }
         if trimmed.contains("://") {
             let origin = Origin::parse(trimmed)?;
             return self.lookup_origin(&origin);
         }
-        // Strip accidental path/query/port on bare host input? Only allow clean host[:port]
-        // without path/whitespace; if path present, reject as malformed.
+        // Only allow clean host[:port] without path/query/fragment.
         if trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#') {
             return None;
         }
-        let host = normalize_host_pattern(strip_port_if_host(trimmed));
+        let host_part = strip_port_if_host(trimmed)?;
+        let host = normalize_host_pattern(host_part)?;
         if !is_valid_host_key(&host) {
             return None;
         }
@@ -730,7 +775,7 @@ impl IdentityOverrides {
 
     /// Look up the most-specific override matching a parsed [`Origin`].
     pub fn lookup_origin(&self, origin: &Origin) -> Option<IdentityProfile> {
-        let norm_host = normalize_host_pattern(&origin.host);
+        let norm_host = normalize_host_pattern(&origin.host)?;
         let norm_origin = Origin {
             scheme: origin.scheme.to_ascii_lowercase(),
             host: norm_host.clone(),
@@ -746,6 +791,10 @@ impl IdentityOverrides {
         // Exact host rule beats all parent/wildcard rules.
         if let Some(&profile) = self.hosts.get(host) {
             return Some(profile);
+        }
+        // Never walk numeric labels of IPv4 / IPv6 literals as DNS parent domains.
+        if is_ip_literal(host) {
+            return None;
         }
         // Walk dot-boundary parents from most-specific subdomain upward.
         let mut cursor = host;
@@ -801,26 +850,48 @@ impl IdentityOverrides {
     }
 }
 
-fn normalize_host_pattern(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+fn normalize_host_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return None;
+    }
+    // Permit at most one trailing DNS root dot; reject leading dots and `..`.
+    let without_root = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if without_root.is_empty() || without_root.ends_with('.') || without_root.contains("..") {
+        return None;
+    }
+    Some(without_root.to_ascii_lowercase())
 }
 
-fn strip_port_if_host(raw: &str) -> &str {
+fn strip_port_if_host(raw: &str) -> Option<&str> {
     if raw.starts_with('[') {
-        if let Some(close) = raw.find(']') {
-            return &raw[..=close];
+        let close = raw.find(']')?;
+        let host = &raw[..=close];
+        let tail = &raw[close + 1..];
+        if tail.is_empty() {
+            return Some(host);
         }
-        return raw;
+        let port_str = tail.strip_prefix(':')?;
+        let _ = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some(host);
     }
     match raw.rfind(':') {
-        Some(idx) if raw[idx + 1..].bytes().all(|b| b.is_ascii_digit()) && idx + 1 < raw.len() => {
-            &raw[..idx]
+        Some(idx) => {
+            let port_str = &raw[idx + 1..];
+            let _ = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+            Some(&raw[..idx])
         }
-        _ => raw,
+        None => Some(raw),
     }
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    host.starts_with('[')
+        || (host.split('.').count() == 4
+            && host
+                .split('.')
+                .all(|oct| !oct.is_empty() && oct.len() <= 3 && oct.parse::<u8>().is_ok()))
+        || host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 fn is_valid_host_key(host: &str) -> bool {
@@ -960,10 +1031,160 @@ mod tests {
             );
             let js = p.navigator_bootstrap_js("en-US", true);
             assert!(
-                js.contains("def('userAgentData',undefined);"),
-                "{p:?} must leave userAgentData undefined"
+                !js.contains("def('userAgentData',undefined)")
+                    && js.contains("delete n.userAgentData"),
+                "{p:?} must delete userAgentData instead of defining undefined: {js}"
             );
+            if p != IdentityProfile::LinuxFirefox {
+                assert!(
+                    !js.contains("def('oscpu',undefined)") && js.contains("delete n.oscpu"),
+                    "{p:?} must delete oscpu instead of defining undefined: {js}"
+                );
+            }
         }
+        // LinuxCompat must also delete oscpu rather than defining undefined.
+        let compat_js = IdentityProfile::LinuxCompat.navigator_bootstrap_js("en-US", true);
+        assert!(
+            !compat_js.contains("def('oscpu',undefined)") && compat_js.contains("delete n.oscpu"),
+            "LinuxCompat must delete oscpu: {compat_js}"
+        );
+        // LinuxFirefox must define oscpu.
+        let ff_js = IdentityProfile::LinuxFirefox.navigator_bootstrap_js("en-US", true);
+        assert!(ff_js.contains("def('oscpu',\"Linux x86_64\")"));
+    }
+
+    #[test]
+    fn insecure_remote_http_omits_client_hints_and_fetch_metadata_while_trustworthy_emits() {
+        let mut store = AcceptChStore::default();
+        let remote_http = Origin::parse("http://insecure.example.com").unwrap();
+        let remote_https = Origin::parse("https://secure.example.com").unwrap();
+        let localhost = Origin::parse("http://localhost:3000").unwrap();
+        let loopback4 = Origin::parse("http://127.0.0.1:8080").unwrap();
+        let loopback6 = Origin::parse("http://[::1]:8080").unwrap();
+        let sub_local = Origin::parse("http://dev.localhost:5173").unwrap();
+
+        assert!(!remote_http.is_trustworthy());
+        assert!(remote_https.is_trustworthy());
+        assert!(localhost.is_trustworthy());
+        assert!(loopback4.is_trustworthy());
+        assert!(loopback6.is_trustworthy());
+        assert!(sub_local.is_trustworthy());
+
+        assert!(store.record_accept_ch(&remote_https, "Sec-CH-UA-Arch"));
+
+        let plain = IdentityProfile::LinuxCompat.request_headers(
+            None,
+            &remote_http,
+            FetchDest::Document,
+            FetchMode::Navigate,
+            true,
+            "en-US",
+            true,
+            &store,
+            None,
+            ShieldLevel::Standard,
+        );
+        assert!(
+            !plain
+                .iter()
+                .any(|(k, _)| {
+                    let kl = k.to_ascii_lowercase();
+                    kl.starts_with("sec-ch-ua") || kl.starts_with("sec-fetch-")
+                }),
+            "plain remote http:// leaked Sec-CH-UA* or Sec-Fetch-*: {plain:?}"
+        );
+        assert!(find_header(&plain, "User-Agent").is_some());
+        assert_eq!(find_header(&plain, "Sec-GPC"), Some("1"));
+
+        for origin in [&localhost, &loopback4, &loopback6, &sub_local] {
+            let hdrs = IdentityProfile::LinuxCompat.request_headers(
+                None,
+                origin,
+                FetchDest::Document,
+                FetchMode::Navigate,
+                true,
+                "en-US",
+                true,
+                &store,
+                None,
+                ShieldLevel::Standard,
+            );
+            assert!(find_header(&hdrs, "Sec-CH-UA").is_some(), "{origin:?}");
+            assert!(find_header(&hdrs, "Sec-Fetch-Site").is_some(), "{origin:?}");
+            assert!(find_header(&hdrs, "Sec-CH-UA-Arch").is_none(), "{origin:?}");
+        }
+
+        let sec = IdentityProfile::LinuxCompat.request_headers(
+            None,
+            &remote_https,
+            FetchDest::Document,
+            FetchMode::Navigate,
+            true,
+            "en-US",
+            true,
+            &store,
+            None,
+            ShieldLevel::Standard,
+        );
+        assert!(find_header(&sec, "Sec-CH-UA").is_some());
+        assert_eq!(find_header(&sec, "Sec-CH-UA-Arch"), Some("\"x86\""));
+        assert_eq!(find_header(&sec, "Sec-Fetch-Site"), Some("none"));
+        assert_eq!(find_header(&sec, "Sec-Fetch-User"), Some("?1"));
+    }
+
+    #[test]
+    fn overrides_reject_backslash_ipv6_garbage_leading_dots_ipv4_parent_walk_and_oversize_tsv() {
+        // Backslash authority bypass rejected in Origin::parse and IdentityOverrides.
+        assert!(Origin::parse("https://evil.com\\@sexos.org").is_none());
+        assert!(Origin::parse("https://sexos.org:0/").is_none());
+        assert!(Origin::parse("https://.sexos.org/").is_none());
+        assert!(Origin::parse("https://sexos.org../").is_none());
+        assert_eq!(
+            Origin::parse("https://sexos.org./").unwrap(),
+            Origin::parse("https://sexos.org/").unwrap()
+        );
+
+        let seed = IdentityOverrides::default_seed();
+        assert_eq!(seed.lookup("https://evil.com\\@sexos.org"), None);
+        assert_eq!(seed.lookup("[::1]evil.com"), None);
+        assert_eq!(seed.lookup("example.com:99999"), None);
+        assert_eq!(seed.lookup("example.com:0"), None);
+        assert_eq!(seed.lookup(".sexos.org"), None);
+        assert_eq!(seed.lookup("...sexos.org..."), None);
+        assert_eq!(seed.lookup("[::1]:8080"), Some(IdentityProfile::NativeSexos));
+
+        // Leading dots and wildcards over IPs rejected; IPv4 parent labels never walk.
+        let mut t = IdentityOverrides::new();
+        assert!(!t.set_rule(".youtube.com", IdentityProfile::NativeSexos));
+        assert!(!t.set_rule("...sexos.org...", IdentityProfile::NativeSexos));
+        assert!(!t.set_rule("https://evil.com\\@sexos.org", IdentityProfile::NativeSexos));
+        assert!(!t.set_rule("*.1", IdentityProfile::NativeSexos));
+        assert!(!t.set_rule("*.127.0.0.1", IdentityProfile::NativeSexos));
+        assert!(t.set_rule("1", IdentityProfile::NativeSexos));
+        assert_eq!(t.lookup("127.0.0.1"), None);
+        assert_eq!(t.lookup("192.168.1.1"), None);
+        assert_eq!(t.lookup("http://127.0.0.1:8080/"), None);
+
+        // Oversized single line skipped; rule count capped at MAX_OVERRIDE_RULES.
+        let long_line = format!("https://a.example/{}\tlinux-webkit\n", "x".repeat(MAX_OVERRIDE_LINE_BYTES + 32));
+        let mut many = String::new();
+        many.push_str(&long_line);
+        for i in 0..(MAX_OVERRIDE_RULES + 50) {
+            many.push_str(&format!("h{i}.example\tlinux-webkit\n"));
+        }
+        let parsed = IdentityOverrides::parse_tsv(&many);
+        assert_eq!(parsed.len(), MAX_OVERRIDE_RULES);
+        assert_eq!(parsed.lookup("https://a.example/"), None);
+
+        // Byte cap stops scanning past MAX_OVERRIDE_TSV_BYTES.
+        let mut huge = String::with_capacity(MAX_OVERRIDE_TSV_BYTES + 2048);
+        let pad = "# ".to_string() + &"a".repeat(200) + "\n";
+        while huge.len() <= MAX_OVERRIDE_TSV_BYTES {
+            huge.push_str(&pad);
+        }
+        huge.push_str("tail.example\tlinux-firefox\n");
+        let capped = IdentityOverrides::parse_tsv(&huge);
+        assert_eq!(capped.len(), 0);
     }
 
     #[test]

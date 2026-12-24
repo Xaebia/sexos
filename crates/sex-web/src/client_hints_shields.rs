@@ -107,7 +107,11 @@ impl Origin {
             .find(['/', '?', '#'])
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
-        if authority.is_empty() {
+        if authority.is_empty()
+            || authority
+                .bytes()
+                .any(|b| b == b'\\' || b <= b' ' || b == 0x7f)
+        {
             return None;
         }
         // Strip optional userinfo (`user:pass@`).
@@ -122,11 +126,19 @@ impl Origin {
         let (host_raw, port_opt) = if hostport.starts_with('[') {
             let close = hostport.find(']')?;
             let host_part = &hostport[..=close];
+            let inner = &host_part[1..host_part.len() - 1];
+            if inner.is_empty()
+                || !inner
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            {
+                return None;
+            }
             let tail = &hostport[close + 1..];
             if tail.is_empty() {
                 (host_part, None)
             } else if let Some(port_str) = tail.strip_prefix(':') {
-                let p = port_str.parse::<u16>().ok()?;
+                let p = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
                 (host_part, Some(p))
             } else {
                 return None;
@@ -134,15 +146,31 @@ impl Origin {
         } else if let Some(colon) = hostport.rfind(':') {
             let host_part = &hostport[..colon];
             let port_str = &hostport[colon + 1..];
-            let p = port_str.parse::<u16>().ok()?;
+            let p = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
             (host_part, Some(p))
         } else {
             (hostport, None)
         };
 
-        if host_raw.is_empty() || host_raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        if host_raw.is_empty()
+            || host_raw.starts_with('.')
+            || host_raw.contains("..")
+            || (!host_raw.starts_with('[')
+                && host_raw
+                    .bytes()
+                    .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')))
+        {
             return None;
         }
+        // Allow at most one trailing DNS root dot and canonicalize it away.
+        let host_canon = if let Some(stripped) = host_raw.strip_suffix('.') {
+            if stripped.is_empty() || stripped.ends_with('.') {
+                return None;
+            }
+            stripped
+        } else {
+            host_raw
+        };
 
         let default_port = match scheme.as_str() {
             "https" | "wss" => 443,
@@ -150,13 +178,13 @@ impl Origin {
             _ => 0,
         };
         let port = port_opt.unwrap_or(default_port);
-        if port == 0 && port_opt.is_none() {
+        if port == 0 {
             return None;
         }
 
         Some(Self {
             scheme,
-            host: host_raw.to_ascii_lowercase(),
+            host: host_canon.to_ascii_lowercase(),
             port,
         })
     }
@@ -164,6 +192,22 @@ impl Origin {
     /// Returns `true` if this origin uses the `https` scheme.
     pub fn is_https(&self) -> bool {
         self.scheme == "https"
+    }
+
+    /// Returns `true` if this origin is potentially trustworthy (W3C Secure Contexts):
+    /// `https://`, or `http://` targeting `localhost`, `*.localhost`, `127.0.0.1`, or `[::1]`.
+    pub fn is_trustworthy(&self) -> bool {
+        if self.is_https() {
+            return true;
+        }
+        if self.scheme != "http" {
+            return false;
+        }
+        let host = self.host.strip_suffix('.').unwrap_or(&self.host);
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "127.0.0.1"
+            || host == "[::1]"
     }
 
     /// Returns `true` if `self` and `other` share the exact same `(scheme, host, port)`.
@@ -626,7 +670,11 @@ impl UserAgentHints {
         document_policy: Option<&PermissionsPolicy>,
         shield_level: ShieldLevel,
     ) -> Vec<(String, String)> {
-        let mut headers = Vec::with_capacity(8);
+        let mut headers = Vec::with_capacity(10);
+
+        if !request_origin.is_trustworthy() {
+            return headers;
+        }
 
         for hint in ClientHint::LOW_ENTROPY {
             headers.push((hint.header_name().to_string(), self.format_hint_value(hint)));
@@ -1479,9 +1527,15 @@ mod tests {
             .unwrap()
             .contains(&format!("\"Google Chrome\";v=\"{}\"", crate::identity::CHROME_FULL)));
 
-        // Non-HTTPS requests never receive high-entropy hints.
+        // Plain remote HTTP requests never receive Client Hints.
         let insecure = hints.build_request_headers(&http_origin, &http_origin, &store, None);
-        assert_eq!(insecure.len(), 3);
+        assert!(insecure.is_empty());
+
+        // Potentially trustworthy loopback HTTP receives low-entropy hints only.
+        let loopback = Origin::parse("http://localhost:3000").unwrap();
+        let loopback_headers = hints.build_request_headers(&loopback, &loopback, &store, None);
+        assert_eq!(loopback_headers.len(), 3);
+        assert!(find_header(&loopback_headers, "Sec-CH-UA-Arch").is_none());
     }
 
     #[test]
