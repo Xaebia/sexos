@@ -184,6 +184,73 @@ class ResearchCorpusTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("at least one license", proc.stderr)
 
+    def test_from_json_without_validate_rejects_null_and_missing_fields(self) -> None:
+        for payload, expected_msg in (
+            ([None], "expected object, got NoneType"),
+            ([{"id": "incomplete"}], "missing required field"),
+        ):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                json.dump(payload, tf)
+                path = Path(tf.name)
+            try:
+                proc = run_cli("--from-json", str(path), "--markdown")
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(expected_msg, proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+            finally:
+                path.unlink(missing_ok=True)
+
+    def test_from_json_non_utf8_exits_1_without_traceback(self) -> None:
+        with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tf:
+            tf.write(b"\xff\xfe\x00\x01")
+            path = Path(tf.name)
+        try:
+            proc = run_cli("--from-json", str(path), "--validate")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("failed to load corpus", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_markdown_escapes_pipes_newlines_and_backticks(self) -> None:
+        entry = valid_entry(
+            id="bad|id`1\nline2",
+            title="Title|with\r\nnewline",
+            url="https://example.org/a|b",
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump([entry], tf)
+            path = Path(tf.name)
+        try:
+            proc = run_cli("--from-json", str(path), "--markdown")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(r"`bad\|id\`1 line2`", proc.stdout)
+            self.assertIn(r"Title\|with newline", proc.stdout)
+            self.assertIn(r"https://example.org/a\|b", proc.stdout)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_from_json_rejects_hostless_malformed_and_control_char_urls(self) -> None:
+        bad_urls = (
+            "https://:80",
+            "https://@",
+            "https://[::1",
+            "https://example.org/ok\x00evil",
+            "https://example.org/ok\x7fevil",
+            "https://example.org:99999/",
+        )
+        for bad_url in bad_urls:
+            with self.subTest(url=bad_url):
+                with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                    json.dump([valid_entry(url=bad_url)], tf)
+                    path = Path(tf.name)
+                try:
+                    proc = run_cli("--from-json", str(path), "--validate")
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn("https://", proc.stderr)
+                finally:
+                    path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

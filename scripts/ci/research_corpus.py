@@ -324,15 +324,22 @@ def _parse_allowlist(raw: str) -> tuple[str, ...]:
 
 
 def _is_valid_https_url(value: str) -> bool:
-    if any(ch.isspace() for ch in value):
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         return False
-    parsed = urlparse(value)
-    return parsed.scheme == "https" and bool(parsed.netloc)
+    try:
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and bool(hostname)
 
 
 def validate_corpus(
     entries: Any,
     license_allowlist: tuple[str, ...] = DEFAULT_LICENSE_ALLOWLIST,
+    *,
+    enforce_allowlist: bool = True,
 ) -> list[str]:
     """Validate corpus entries and return a list of human-readable error strings."""
     errors: list[str] = []
@@ -386,7 +393,7 @@ def validate_corpus(
         lic = entry.get("license")
         if not isinstance(lic, str) or not lic.strip():
             errors.append(f"{prefix}: 'license' must be a non-empty string")
-        elif lic not in allow:
+        elif enforce_allowlist and lic not in allow:
             errors.append(
                 f"{prefix}: license {lic!r} is not in allowlist ({', '.join(sorted(allow))})"
             )
@@ -443,6 +450,15 @@ def load_corpus(from_json: str | None) -> Any:
     return json.loads(text)
 
 
+def _md_escape(value: object) -> str:
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|")
+
+
+def _md_code(value: object) -> str:
+    return _md_escape(value).replace("`", "\\`")
+
+
 def render_markdown(entries: list[dict[str, Any]]) -> str:
     """Render corpus entries as a stable Markdown table."""
     lines = [
@@ -454,10 +470,10 @@ def render_markdown(entries: list[dict[str, Any]]) -> str:
         "| --- | ---: | --- | --- | --- | --- | --- |",
     ]
     for e in entries:
-        title = str(e["title"]).replace("|", "\\|")
         lines.append(
-            f"| `{e['id']}` | {e['year']} | `{e['pillar']}` | `{e['kind']}` "
-            f"| `{e['license']}` | {title} | {e['url']} |"
+            f"| `{_md_code(e['id'])}` | {_md_escape(e['year'])} | `{_md_code(e['pillar'])}` "
+            f"| `{_md_code(e['kind'])}` | `{_md_code(e['license'])}` "
+            f"| {_md_escape(e['title'])} | {_md_escape(e['url'])} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -528,12 +544,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         raw_entries = load_corpus(args.from_json)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"error: failed to load corpus: {exc}", file=sys.stderr)
         return 1
 
-    if args.validate:
-        errors = validate_corpus(raw_entries, license_allowlist=allowlist)
+    if args.validate or args.from_json is not None:
+        errors = validate_corpus(
+            raw_entries,
+            license_allowlist=allowlist,
+            enforce_allowlist=args.validate,
+        )
         if errors:
             if args.json:
                 print(
