@@ -130,9 +130,9 @@ impl Inbox {
         true
     }
 
-    /// Whether an accepted call from `caller` still waits for its answer.
+    /// Whether an accepted call from `caller` still waits for (or is sending) its answer.
     pub fn owes(&self, caller: u32) -> bool {
-        self.lock().state().owed.iter().any(|entry| entry.0 == caller && entry.1 != 0)
+        self.lock().state().owed.iter().any(|entry| entry.0 == caller && (entry.1 != 0 || entry.2 != 0))
     }
 
     /// Spends one answer owed to `caller`, before it is sent. False: none is owed.

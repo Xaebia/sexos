@@ -44,8 +44,7 @@ unsafe fn run_recv(regs: &mut crate::interrupts::SyscallRegs, rep: bool) -> u64 
             let q = (*task).state.snapshot().pending;
             park = !(q || pd.inbox.waiting() != 0);
             let _ = (!park && q).then(|| (*task).state.park(core.core_id));
-            park.then(crate::smp::tlb::service);
-            core::hint::spin_loop();
+            park.then(|| (crate::smp::tlb::service(), core::hint::spin_loop()));
         }
         park.then(|| (*task).deliver.store(true, R));
         park.then(|| crate::scheduler::wait_for_message(regs as *const _));

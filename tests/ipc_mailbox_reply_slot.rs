@@ -39,8 +39,8 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 static SERIAL: Mutex<()> = Mutex::new(());
-static DOMAINS: [AtomicPtr<capability::ProtectionDomain>; 32] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; 32];
+static DOMAINS: [AtomicPtr<capability::ProtectionDomain>; 64] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; 64];
 
 thread_local! {
     static CURRENT: Cell<*const capability::ProtectionDomain> = const { Cell::new(core::ptr::null()) };
@@ -56,7 +56,7 @@ mod capability {
     pub struct Table;
     impl Table {
         pub fn find(&self, slot: u32) -> Option<Capability> {
-            (1..=29).contains(&slot).then_some(Capability { data: CapabilityData::Domain(slot) })
+            (1..=60).contains(&slot).then_some(Capability { data: CapabilityData::Domain(slot) })
         }
     }
     pub struct ProtectionDomain {
@@ -142,7 +142,7 @@ fn set_inc(pd: u32, gen: u32, task: u32) {
 }
 
 fn setup() -> [&'static capability::ProtectionDomain; 4] {
-    for id in 0..32u32 {
+    for id in 0..64u32 {
         DOMAINS[id as usize].store(core::ptr::null_mut(), Ordering::Release);
         mailbox::revoke(0, id, 0, false);
         mailbox::HOST_INC[id as usize & 63].store(0, Ordering::Release);
@@ -729,5 +729,70 @@ fn mixed_live_async_and_revoked_sync_never_inverts_or_steals() {
     t_sync.join().unwrap();
     t_srv.join().unwrap();
     assert_eq!(got, 2 * N);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn colliding_async_pairs_linear_probe_both_reply_and_take_event() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let [client10, server15, _, _] = setup();
+    let server14 = domain(14);
+    let client39 = domain(39);
+    let server2 = domain(2);
+    let client36 = domain(36);
+    let server3 = domain(3);
+    let client1 = domain(1);
+
+    // Confirm both pairs collide on the primary hash bucket.
+    assert_eq!((15u32 * 37 ^ 10) % 1024, (14u32 * 37 ^ 39) % 1024);
+    assert_eq!((2u32 * 37 ^ 36) % 1024, (3u32 * 37 ^ 1) % 1024);
+
+    for &(pd, tid) in &[(10, 301), (39, 302), (36, 303), (1, 304)] {
+        set_inc(pd, 1, tid);
+    }
+
+    // Pair 1: (15, 10) and (14, 39) both live concurrently on colliding bucket 545.
+    running(client10, 301);
+    assert_eq!(mailbox::call(server15.id, 0x7101, 0, 0, 0), Ok(server15.id));
+    running(client39, 302);
+    assert_eq!(mailbox::call(server14.id, 0x7102, 0, 0, 0), Ok(server14.id));
+
+    // Reply-after-collision: BOTH servers reply cleanly (neither evicted!).
+    running(server15, 715);
+    assert!(mailbox::reply(client10.id, 0x600D_1510));
+    running(server14, 714);
+    assert!(mailbox::reply(client39.id, 0x600D_1439));
+
+    // Take_event-after-collision: BOTH clients receive their replies cleanly!
+    assert_eq!(recv_take_event(client10), [1, 15, 0x600D_1510, 0, 0, 715]);
+    assert_eq!(recv_take_event(client39), [1, 14, 0x600D_1439, 0, 0, 714]);
+
+    // Interleaved collision: server15 replies (queued in client10.inbox, cnt==0, answers==1),
+    // then client39 issues another colliding call BEFORE client10 calls take_event -> MUST NOT evict!
+    running(client10, 301);
+    assert_eq!(mailbox::call(server15.id, 0x7103, 0, 0, 0), Ok(server15.id));
+    running(server15, 715);
+    assert!(mailbox::reply(client10.id, 0x600D_1511));
+    running(client39, 302);
+    assert_eq!(mailbox::call(server14.id, 0x7104, 0, 0, 0), Ok(server14.id));
+    assert_eq!(recv_take_event(client10), [1, 15, 0x600D_1511, 0, 0, 715]);
+    running(server14, 714);
+    assert!(mailbox::reply(client39.id, 0x600D_1440));
+    assert_eq!(recv_take_event(client39), [1, 14, 0x600D_1440, 0, 0, 714]);
+
+    // Pair 2: (2, 36) and (3, 1) colliding on bucket 110; revoking (2, 36) clears bucket 110,
+    // and (3, 1) at bucket 111 STILL resolves cleanly on both reply() and take_event()!
+    running(client36, 303);
+    assert_eq!(mailbox::call(server2.id, 0x7201, 0, 0, 0), Ok(server2.id));
+    running(client1, 304);
+    assert_eq!(mailbox::call(server3.id, 0x7202, 0, 0, 0), Ok(server3.id));
+    running(server2, 702);
+    assert!(mailbox::reply(client36.id, 0x600D_0236));
+    assert_eq!(recv_take_event(client36), [1, 2, 0x600D_0236, 0, 0, 702]);
+    mailbox::revoke(server2.id, client36.id, 0, false);
+
+    running(server3, 703);
+    assert!(mailbox::reply(client1.id, 0x600D_0301));
+    assert_eq!(recv_take_event(client1), [1, 3, 0x600D_0301, 0, 0, 703]);
     assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
 }
