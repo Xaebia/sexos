@@ -38,8 +38,8 @@ pub fn init(mut devices: Vec<PciDevice>, mut pw: Vec<pm::Entry>,
     // Monitor-only HD Audio last, so a chipset controller with analog sound always
     // takes the sound slot first (the order is otherwise PCI order).
     devices.sort_by_key(|d| d.class_id == 0x04 && d.subclass_id == 0x03 && crate::device_lease::display_audio(d));
-    // Plan leases once, then run one shared 2-wave parallel power barrier across dGPU D3hot and all wakeable leases.
-    let mut planned = Vec::new();
+    // Plan eligible leases (enforcing max_devices and free slots) before waking anything.
+    let (mut planned, mut queued) = (Vec::new(), [0u8; sex_hwdb::manifest::ALL.len()]);
     for &dev in &devices {
         // A service this boot did not start passes its devices on (the NVIDIA GPU to
         // Display) instead of leaving them unleased.
@@ -65,30 +65,19 @@ pub fn init(mut devices: Vec<PciDevice>, mut pw: Vec<pm::Entry>,
             serial_println!("[kernel.cap.class.skip] kind=Hda reason=display_audio vendor={:04x} device={:04x}", dev.vendor_id, dev.device_id);
             continue;
         }
-        if dev.ecam == 0 && match entry.lease {
-            Lease::Xhci | Lease::Wifi | Lease::SerialIo | Lease::Acp | Lease::Hda => true,
-            Lease::NvidiaGpu => crate::hal::dgpu::group(dev.bus).is_none_or(|(_, on)| on),
-            _ => false,
-        } {
-            pw.push(pm::Entry::new(Bdf::new(dev.bus, dev.dev, dev.func), pm::D0));
-            for b in crate::hal::dgpu::bridges(&devices, dev.bus) { pw.push(pm::Entry::new(b, pm::D0)); }
-        }
-        planned.push((dev, manifest, entry, index, pd));
-    }
-    crate::pci_power::apply_barrier(&mut pw);
-    for (dev, manifest, entry, index, pd) in planned {
-        if manifest.max_devices != 0 && held[index] >= manifest.max_devices {
+        if manifest.max_devices != 0 && queued[index] >= manifest.max_devices {
             serial_println!("[devmgr.lease.skip] {:02x}:{:02x}.{} {:04x}:{:04x} service={} reason=manifest_limit max={}",
                 dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name(), manifest.max_devices);
             continue;
         }
         // The first device keeps the slot its driver always read; later ones of the same
         // service take the next free extra slot, so none ever replaces another.
+        let taken = |s: u64| pd.find_capability(s as u32).is_some() || planned.iter().any(|&(_, _, _, _, p, sl): &(_, _, _, _, &ProtectionDomain, u64)| p.id == pd.id && sl == s);
         let slot = if entry.slot == 0 { 0 }
-            else if pd.find_capability(entry.slot as u32).is_none() { entry.slot }
+            else if !taken(entry.slot) { entry.slot }
             else {
                 let base = sex_pdx::device::EXTRA_SLOT_BASE;
-                match (base..base + sex_pdx::device::EXTRA_SLOTS).find(|s| pd.find_capability(*s as u32).is_none()) {
+                match (base..base + sex_pdx::device::EXTRA_SLOTS).find(|&s| !taken(s)) {
                     Some(s) => s,
                     None => {
                         serial_println!("[devmgr.lease.skip] {:02x}:{:02x}.{} service={} reason=no_free_slot", dev.bus, dev.dev, dev.func, manifest.service.name());
@@ -96,6 +85,17 @@ pub fn init(mut devices: Vec<PciDevice>, mut pw: Vec<pm::Entry>,
                     }
                 }
             };
+        queued[index] += 1;
+        if dev.ecam == 0 && crate::hal::dgpu::group(dev.bus).is_none_or(|(_, on)| on)
+            && matches!(entry.lease, Lease::Xhci | Lease::Wifi | Lease::SerialIo | Lease::Acp | Lease::Hda | Lease::NvidiaGpu)
+        {
+            pw.push(pm::Entry::new(Bdf::new(dev.bus, dev.dev, dev.func), pm::D0));
+            for b in crate::hal::dgpu::bridges(&devices, dev.bus) { pw.push(pm::Entry::new(b, pm::D0)); }
+        }
+        planned.push((dev, manifest, entry, index, pd, slot));
+    }
+    crate::pci_power::apply_barrier(&mut pw);
+    for (dev, manifest, entry, index, pd, slot) in planned {
         let first = slot == entry.slot;
         let woke = dev.ecam == 0 && pw.iter().any(|e| e.bdf == Bdf::new(dev.bus, dev.dev, dev.func) && e.to == pm::D0 && e.changed());
         use crate::device_lease::Kind as K;

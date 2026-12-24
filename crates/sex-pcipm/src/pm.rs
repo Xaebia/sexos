@@ -166,41 +166,97 @@ impl Entry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BarrierReport { pub endpoints: usize, pub bridges: usize, pub waits: usize }
 
-/// Topological 2-wave parallel power barrier: Wave 1 transitions endpoints (header type 0)
-/// back-to-back with one shared 10 ms wait; Wave 2 transitions bridges / root ports
-/// (header type 1) back-to-back with one shared 10 ms wait (never powering a bridge off
-/// before its child).
-pub fn apply_barrier<C: Config + ?Sized>(c: &mut C, entries: &mut [Entry]) -> BarrierReport {
-    let (mut counts, mut waits, mask) = ([0; 2], 0, !(PMCSR_STATE | PMCSR_PME_STATUS));
-    for hdr_type in 0..2u8 {
+fn valid_to(to: u8) -> bool { to == D0 || to == D3HOT }
+
+fn is_dup(entries: &[Entry], i: usize) -> bool {
+    entries[..i].iter().any(|e| e.bdf == entries[i].bdf && valid_to(e.to))
+}
+
+fn is_hdr<C: Config + ?Sized>(c: &mut C, bdf: Bdf, hdr_type: u8) -> bool {
+    c.read(bdf, 0) as u16 != u16::MAX && (c.read(bdf, reg::HEADER) >> 16) & 0x7F == hdr_type as u32
+}
+
+fn bridge_range<C: Config + ?Sized>(c: &mut C, bdf: Bdf) -> Option<(u8, u8)> {
+    let buses = c.read(bdf, reg::SECONDARY_BUS);
+    let (sec, sub) = ((buses >> 8) as u8, (buses >> 16) as u8);
+    (buses != u32::MAX && sec != 0 && sec <= sub).then_some((sec, sub))
+}
+
+fn bridge_pending<C: Config + ?Sized>(c: &mut C, entries: &[Entry], j: usize, to: u8) -> bool {
+    let e = entries[j];
+    if e.to != to || is_dup(entries, j) { return false; }
+    if e.cap != 0 || matches!(e.outcome, Outcome::Stuck(_)) { return true; }
+    if e.outcome != Outcome::Skipped || !is_hdr(c, e.bdf, 1) { return false; }
+    find_cap(c, e.bdf, reg::CAP_PM).is_some_and(|at| {
+        let csr = c.read(e.bdf, at + PMCSR);
+        csr != u32::MAX && (csr & PMCSR_STATE) as u8 != to
+    })
+}
+
+fn try_write<C: Config + ?Sized>(c: &mut C, e: &mut Entry) -> bool {
+    let Some(at) = find_cap(c, e.bdf, reg::CAP_PM) else { return false };
+    match c.read(e.bdf, at + PMCSR) {
+        u32::MAX => false,
+        csr if (csr & PMCSR_STATE) as u8 == e.to => { e.outcome = Outcome::Unchanged; false }
+        csr => {
+            c.write(e.bdf, at + PMCSR, (csr & !(PMCSR_STATE | PMCSR_PME_STATUS)) | e.to as u32);
+            (e.outcome, e.cap) = (Outcome::Changed((csr & PMCSR_STATE) as u8), at);
+            true
+        }
+    }
+}
+
+fn finish_wave<C: Config + ?Sized>(c: &mut C, entries: &mut [Entry], count: &mut usize, waits: &mut usize) {
+    *waits += 1;
+    c.delay_us(D3HOT_DELAY_US);
+    for e in entries.iter_mut().filter(|e| e.cap != 0) {
+        let raw = c.read(e.bdf, e.cap + PMCSR);
+        e.cap = 0;
+        if raw != u32::MAX && (raw & PMCSR_STATE) as u8 == e.to {
+            *count += 1;
+        } else {
+            e.outcome = Outcome::Stuck(if raw == u32::MAX { 0xFF } else { (raw & PMCSR_STATE) as u8 });
+        }
+    }
+}
+
+fn run_bridges<C: Config + ?Sized>(c: &mut C, entries: &mut [Entry], want_to: u8, count: &mut usize, waits: &mut usize) {
+    for _ in 0..8 {
         let mut written = 0usize;
         for i in 0..entries.len() {
             let (bdf, to) = (entries[i].bdf, entries[i].to);
-            if hdr_type == 0 { entries[i] = Entry::new(bdf, to); }
-            let ok = (to == D0 || to == D3HOT) && !entries[..i].iter().any(|e| e.bdf == bdf);
-            if !ok || c.read(bdf, 0) as u16 == u16::MAX || (c.read(bdf, reg::HEADER) >> 16) & 0x7F != hdr_type as u32 { continue; }
-            let Some(at) = find_cap(c, bdf, reg::CAP_PM) else { continue };
-            let e = &mut entries[i];
-            match c.read(bdf, at + PMCSR) {
-                u32::MAX => {}
-                csr if (csr & PMCSR_STATE) as u8 == to => e.outcome = Outcome::Unchanged,
-                csr => {
-                    c.write(bdf, at + PMCSR, (csr & mask) | to as u32);
-                    (e.outcome, e.cap) = (Outcome::Changed((csr & PMCSR_STATE) as u8), at);
-                    written += 1;
+            if to != want_to || entries[i].outcome != Outcome::Skipped || is_dup(entries, i) || !is_hdr(c, bdf, 1) { continue; }
+            let range = bridge_range(c, bdf);
+            let blocked = (0..entries.len()).any(|j| {
+                j != i && bridge_pending(c, entries, j, want_to) && if want_to == D0 {
+                    is_hdr(c, entries[j].bdf, 1) && bridge_range(c, entries[j].bdf).is_some_and(|(s, u)| (s..=u).contains(&bdf.bus))
+                } else {
+                    range.is_some_and(|(s, u)| (s..=u).contains(&entries[j].bdf.bus))
                 }
-            }
+            });
+            if !blocked && try_write(c, &mut entries[i]) { written += 1; }
         }
-        if written > 0 {
-            waits += 1;
-            c.delay_us(D3HOT_DELAY_US);
-            for e in entries.iter_mut().filter(|e| e.cap != 0) {
-                let now = (c.read(e.bdf, e.cap + PMCSR) & PMCSR_STATE) as u8;
-                e.cap = 0;
-                if now == e.to { counts[hdr_type as usize] += 1; } else { e.outcome = Outcome::Stuck(now); }
-            }
-        }
+        if written == 0 { break; }
+        finish_wave(c, entries, count, waits);
     }
-    let [endpoints, bridges] = counts;
+}
+
+/// Direction-aware, depth-ordered parallel power barrier:
+/// 1. `D0` bridges (header type 1) top-down in bounded passes (1 shared 10 ms wait/pass).
+/// 2. All endpoints (header type 0, both `D0` and `D3HOT`) back-to-back + 1 shared 10 ms wait.
+/// 3. `D3HOT` bridges (header type 1) bottom-up in bounded passes (never cutting a parent
+///    bridge before its children).
+pub fn apply_barrier<C: Config + ?Sized>(c: &mut C, entries: &mut [Entry]) -> BarrierReport {
+    for e in entries.iter_mut() { *e = Entry::new(e.bdf, e.to); }
+    let (mut endpoints, mut bridges, mut waits) = (0, 0, 0);
+    run_bridges(c, entries, D0, &mut bridges, &mut waits);
+    let mut written = 0usize;
+    for i in 0..entries.len() {
+        let (bdf, to) = (entries[i].bdf, entries[i].to);
+        if valid_to(to) && entries[i].outcome == Outcome::Skipped && !is_dup(entries, i) && is_hdr(c, bdf, 0)
+            && try_write(c, &mut entries[i]) { written += 1; }
+    }
+    if written > 0 { finish_wave(c, entries, &mut endpoints, &mut waits); }
+    run_bridges(c, entries, D3HOT, &mut bridges, &mut waits);
     BarrierReport { endpoints, bridges, waits }
 }
