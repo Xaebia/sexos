@@ -25,6 +25,9 @@ sexos_nvk_platform_call(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2,
  * Replaces this program's earlier offer to it. Nonzero: refused. */
 uint64_t sexos_nvk_platform_offer(void *pages, uint64_t bytes);
 
+/* This program's late-input page (sexos_nvk_late.h), read-only, or NULL. */
+const void *sexos_nvk_platform_late_page(void);
+
 void sexos_nvk_platform_yield(void);
 uint64_t sexos_nvk_platform_now_ms(void);
 
@@ -33,5 +36,10 @@ uint64_t sexos_nvk_platform_now_ms(void);
 bool sexos_nvk_window_open(const char *title, uint32_t *out_w, uint32_t *out_h);
 bool sexos_nvk_window_present_bgra(const uint32_t *bgra, uint32_t w, uint32_t h);
 void sexos_nvk_window_close(void);
+/* The same picture without the 16 ms pace: shows it at once if Display has taken the
+ * last one. 1 shown, 0 Display is still busy (nothing copied), -1 the window closed. */
+int32_t sexos_nvk_window_show_bgra(const uint32_t *bgra, uint32_t w, uint32_t h);
+/* True once Display draws the picture shown last. */
+bool sexos_nvk_window_shown(void);
 
 #endif
