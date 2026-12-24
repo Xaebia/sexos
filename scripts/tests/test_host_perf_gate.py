@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools' / 'bench' / 'x17'))
@@ -45,6 +47,21 @@ class ScoresBootMenuDwellTests(unittest.TestCase):
         self.assertIn('boot_os_ms', keys)
         os_alert = next(r for r in found if r['key'] == 'boot_os_ms')
         self.assertGreater(os_alert['worse_pct'], 10.0)
+
+    def test_past_boot_menu_dwell_entries_excluded_from_boot_ms_history_median(self) -> None:
+        # Three prior runs: two dwell runs (240,191 ms) must NOT inflate the boot_ms median
+        # and mask a real future non-dwell boot_ms regression (25,000 ms vs 17,000 ms).
+        history = [
+            {'metrics': {'boot_ms': 17000, 'boot_os_ms': 5200}, 'extra': {'firmware_ms': 11800}},
+            {'metrics': {'boot_ms': 240191, 'boot_os_ms': 5200}, 'extra': {'firmware_ms': 234991, 'boot_menu_dwell': True}},
+            {'metrics': {'boot_ms': 239296, 'boot_os_ms': 5200}, 'extra': {'firmware_ms': 234096}},
+        ]
+        current = {'boot_ms': 25000, 'boot_os_ms': 5200}
+        found = scores.regressions(current, history, extra={'firmware_ms': 12000})
+        keys = [r['key'] for r in found]
+        self.assertIn('boot_ms', keys)
+        alert = next(r for r in found if r['key'] == 'boot_ms')
+        self.assertEqual(alert['base'], 17000)
 
     def test_normal_firmware_ms_does_not_set_boot_menu_dwell(self) -> None:
         log = 'score boot firmware_ms=4100 kernel_to_desktop_ms=1900 desktop_ms=6000 tsc_mhz=2304\n'
@@ -122,6 +139,52 @@ class HostPerfGateTests(unittest.TestCase):
         fail_report = hpg.evaluate({'sexfs.seq_read_mib_s': 749.0}, floors, 25.0)
         self.assertEqual(fail_report['status'], 'fail')
         self.assertEqual(fail_report['results'][0]['regression_pct'], 25.1)
+
+    def test_evaluate_fails_closed_when_zero_metrics_match_floors(self) -> None:
+        floors = {
+            'sexfs.cargo_test_ms': {
+                'suite': 'sexfs',
+                'direction': 'lower',
+                'baseline': 1000.0,
+                'unit': 'ms',
+            }
+        }
+        with self.assertRaises(hpg.GateError) as ctx:
+            hpg.evaluate({'unrelated.metric': 42.0}, floors, 25.0)
+        self.assertIn('No measured metrics matched any active floor', str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            m = Path(tmp) / 'm.json'
+            m.write_text(json.dumps({'unrelated.metric': 42.0}))
+            rc, _, err = self._run_cli(['--from-json', str(m)])
+            self.assertEqual(rc, 1)
+            self.assertIn('No measured metrics matched', err)
+
+    def test_argparse_usage_errors_exit_1_not_2(self) -> None:
+        rc, _, err = self._run_cli(['--unknown-flag-xyz'])
+        self.assertEqual(rc, 1)
+        self.assertIn('unrecognized arguments', err)
+
+    def test_suite_validated_and_filtered_with_from_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            metrics = d / 'm.json'
+            metrics.write_text(json.dumps({
+                'sexfs.cargo_test_ms': 1000.0,
+                'sex-tls.cargo_test_ms': 100000.0,  # would regress if not filtered out
+            }))
+            rc, _, err = self._run_cli(['--from-json', str(metrics), '--suite', 'bogus'])
+            self.assertEqual(rc, 1)
+            self.assertIn('Unknown suite', err)
+
+            rc, out, err = self._run_cli([
+                '--from-json', str(metrics), '--suite', 'sexfs', '--json'
+            ])
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            self.assertEqual(data['suites'], ['sexfs'])
+            self.assertEqual(data['summary']['total'], 1)
+            self.assertEqual(data['results'][0]['metric'], 'sexfs.cargo_test_ms')
 
     def test_cli_from_json_exit_codes_and_output_formats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -220,25 +283,53 @@ class HostPerfGateTests(unittest.TestCase):
             hpg.run_command_bounded([sys.executable, '-c', 'import time; time.sleep(5)'], timeout=0.05)
         self.assertIn('timed out', str(ctx.exception))
 
-    def test_dry_run_json_and_markdown(self) -> None:
+    def test_suite_runner_invokes_real_cargo_command_and_propagates_failure(self) -> None:
+        ok_proc = subprocess.CompletedProcess(
+            args=['cargo', 'test', '-p', 'sexfs', '--release'],
+            returncode=0,
+            stdout='test result: ok',
+            stderr='',
+        )
+        with mock.patch.object(hpg, 'run_command_bounded', return_value=ok_proc) as mocked:
+            res = hpg.run_suite_cargo('sexfs', 30.0, target_dir=Path('/tmp/sexos-mw11e-test'))
+        mocked.assert_called_once()
+        called_cmd = mocked.call_args.args[0]
+        self.assertEqual(called_cmd, ['cargo', 'test', '-p', 'sexfs', '--release'])
+        self.assertEqual(mocked.call_args.kwargs['timeout'], 30.0)
+        self.assertEqual(mocked.call_args.kwargs['env']['CARGO_TARGET_DIR'], '/tmp/sexos-mw11e-test')
+        self.assertIn('sexfs.cargo_test_ms', res)
+        self.assertGreaterEqual(res['sexfs.cargo_test_ms'], 0.0)
+
+        fail_proc = subprocess.CompletedProcess(
+            args=['cargo', 'test', '-p', 'sex-tls', '--release'],
+            returncode=101,
+            stdout='',
+            stderr='error: test failed',
+        )
+        with mock.patch.object(hpg, 'run_command_bounded', return_value=fail_proc):
+            with self.assertRaises(hpg.GateError) as ctx:
+                hpg.run_suite_cargo('sex-tls', 30.0)
+        self.assertIn('exit 101', str(ctx.exception))
+
+    def test_dry_run_json_and_markdown_include_exact_cargo_commands(self) -> None:
         rc, out, err = self._run_cli(['--suite', 'sexfs,sex-tls', '--dry-run', '--json'])
         self.assertEqual(rc, 0, err)
         data = json.loads(out)
         self.assertEqual(data['status'], 'dry_run')
         self.assertEqual(data['suites'], ['sexfs', 'sex-tls'])
-        self.assertTrue(all(r['suite'] in {'sexfs', 'sex-tls'} for r in data['results']))
+        self.assertEqual(
+            data['results'][0]['command'],
+            ['cargo', 'test', '-p', 'sexfs', '--release'],
+        )
+        self.assertEqual(
+            data['results'][1]['command'],
+            ['cargo', 'test', '-p', 'sex-tls', '--release'],
+        )
 
         rc, md, err = self._run_cli(['--suite', 'sex-build', '--dry-run', '--markdown'])
         self.assertEqual(rc, 0, err)
         self.assertIn('DRY_RUN', md)
-        self.assertIn('sex-build.hash_scan_us', md)
-
-    def test_live_benchmark_smoke_passes(self) -> None:
-        rc, out, err = self._run_cli(['--suite', 'sexfs,sex-build,sex-tls', '--json'])
-        self.assertEqual(rc, 0, err)
-        data = json.loads(out)
-        self.assertEqual(data['status'], 'pass')
-        self.assertEqual(data['summary']['total'], 7)
+        self.assertIn('cargo test -p sex-build --release', md)
 
 
 if __name__ == '__main__':

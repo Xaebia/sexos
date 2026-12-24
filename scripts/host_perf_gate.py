@@ -2,101 +2,83 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Fast, deterministic host perf-regression gate (stdlib only).
 
-Runs built-in host micro-benchmarks (`--suite sexfs,sex-build,sex-tls`) or
-evaluates pre-recorded metrics (`--from-json <path>`) against a JSON floor spec
-(`--floors <path>` or conservative built-in defaults) with a configurable
-regression threshold (`--max-regression-pct 25`).
+Runs real Cargo test suites (`--suite sexfs,sex-build,sex-tls`) via
+`subprocess.run(..., shell=False, timeout=...)` or evaluates pre-recorded
+metrics (`--from-json <path>`) against a JSON floor spec (`--floors <path>`
+or conservative built-in defaults) with a configurable regression threshold
+(`--max-regression-pct 25`).
 
 Exit codes:
   0  all evaluated metrics passed (or --dry-run succeeded)
-  1  usage, schema, input, or subprocess timeout error
+  1  usage, schema, input, zero-matched-metrics, or subprocess error/timeout
   2  one or more metrics breached their regression floor
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
-import hmac
 import json
 import math
 import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 EXIT_PASS = 0
 EXIT_ERROR = 1
 EXIT_REGRESSION = 2
 
 DEFAULT_MAX_REGRESSION_PCT = 25.0
-DEFAULT_TIMEOUT_SEC = 30.0
+DEFAULT_TIMEOUT_SEC = 120.0
 BOUNDARY_EPS = 1e-12
 
 VALID_SUITES: tuple[str, ...] = ('sexfs', 'sex-build', 'sex-tls')
 VALID_DIRECTIONS: tuple[str, ...] = ('lower', 'higher')
 METRIC_NAME_RE = re.compile(r'^[a-z][a-z0-9_.-]{0,127}$')
 
-# Conservative built-in floors so clean developer/CI hosts pass while severe
-# regressions are caught immediately.
+SUITE_COMMANDS: dict[str, list[str]] = {
+    'sexfs': ['cargo', 'test', '-p', 'sexfs', '--release'],
+    'sex-build': ['cargo', 'test', '-p', 'sex-build', '--release'],
+    'sex-tls': ['cargo', 'test', '-p', 'sex-tls', '--release'],
+}
+
+# Conservative built-in floors for real Cargo suite wall-clock times.
 DEFAULT_FLOORS: dict[str, dict[str, Any]] = {
-    'sexfs.seq_write_mib_s': {
-        'suite': 'sexfs',
-        'direction': 'higher',
-        'baseline': 50.0,
-        'unit': 'mib_s',
-        'description': 'Sequential temp-file write throughput',
-    },
-    'sexfs.seq_read_mib_s': {
-        'suite': 'sexfs',
-        'direction': 'higher',
-        'baseline': 100.0,
-        'unit': 'mib_s',
-        'description': 'Sequential temp-file read throughput',
-    },
-    'sexfs.small_save_us': {
+    'sexfs.cargo_test_ms': {
         'suite': 'sexfs',
         'direction': 'lower',
-        'baseline': 25000.0,
-        'unit': 'us',
-        'description': 'Small file create, write, fsync, and rename latency',
+        'baseline': 60000.0,
+        'unit': 'ms',
+        'description': 'Wall-clock duration of cargo test -p sexfs --release',
     },
-    'sex-build.hash_scan_us': {
+    'sex-build.cargo_test_ms': {
         'suite': 'sex-build',
         'direction': 'lower',
-        'baseline': 50000.0,
-        'unit': 'us',
-        'description': 'Deterministic SHA-256 manifest digest latency',
+        'baseline': 60000.0,
+        'unit': 'ms',
+        'description': 'Wall-clock duration of cargo test -p sex-build --release',
     },
-    'sex-build.json_plan_us': {
-        'suite': 'sex-build',
-        'direction': 'lower',
-        'baseline': 50000.0,
-        'unit': 'us',
-        'description': 'Build-graph JSON parse and topological sort latency',
-    },
-    'sex-tls.cert_der_parse_us': {
+    'sex-tls.cargo_test_ms': {
         'suite': 'sex-tls',
         'direction': 'lower',
-        'baseline': 50000.0,
-        'unit': 'us',
-        'description': 'Deterministic DER length-value frame encode/decode latency',
-    },
-    'sex-tls.hmac_sha256_mib_s': {
-        'suite': 'sex-tls',
-        'direction': 'higher',
-        'baseline': 20.0,
-        'unit': 'mib_s',
-        'description': 'HMAC-SHA256 record authentication throughput',
+        'baseline': 60000.0,
+        'unit': 'ms',
+        'description': 'Wall-clock duration of cargo test -p sex-tls --release',
     },
 }
 
 
 class GateError(ValueError):
     """Raised on invalid CLI arguments, malformed JSON/schema, or timeout."""
+
+
+class _GateArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises GateError (exit 1) instead of SystemExit(2)."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise GateError(message)
 
 
 def _validate_finite_number(
@@ -242,6 +224,8 @@ def load_measurements(path: Path) -> dict[str, float]:
 def run_command_bounded(
     cmd: Sequence[str],
     timeout: float,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a command with shell=False and a strict positive timeout."""
     timeout_val = _validate_finite_number(timeout, 'timeout', allow_zero=False, allow_negative=False)
@@ -256,6 +240,7 @@ def run_command_bounded(
             capture_output=True,
             text=True,
             timeout=timeout_val,
+            env=dict(env) if env is not None else None,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -264,157 +249,39 @@ def run_command_bounded(
         raise GateError(f'Failed to execute command {cmd[0]!r}: {exc}') from exc
 
 
-def _bench_sexfs(timeout: float) -> dict[str, float]:
-    deadline = time.monotonic() + timeout
-
-    def _check_deadline() -> None:
-        if time.monotonic() > deadline:
-            raise GateError(f'Suite "sexfs" timed out after {timeout:g}s')
-
-    payload = b'X' * (64 * 1024)
-    chunks = 64  # 4 MiB total
-    total_bytes = len(payload) * chunks
-    with tempfile.TemporaryDirectory(prefix='sexos-host-perf-') as tmp:
-        big = Path(tmp) / 'seq.bin'
-        t0 = time.perf_counter_ns()
-        with big.open('wb') as f:
-            for _ in range(chunks):
-                f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        write_s = max((time.perf_counter_ns() - t0) / 1e9, 1e-9)
-        _check_deadline()
-
-        t1 = time.perf_counter_ns()
-        with big.open('rb') as f:
-            while f.read(64 * 1024):
-                pass
-        read_s = max((time.perf_counter_ns() - t1) / 1e9, 1e-9)
-        _check_deadline()
-
-        small_tmp = Path(tmp) / 'small.tmp'
-        small_dst = Path(tmp) / 'small.dst'
-        rounds = 8
-        t2 = time.perf_counter_ns()
-        small_buf = b'S' * 4096
-        for _ in range(rounds):
-            with small_tmp.open('wb') as f:
-                f.write(small_buf)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(small_tmp, small_dst)
-            _check_deadline()
-        small_us = ((time.perf_counter_ns() - t2) / 1000.0) / rounds
-
-    return {
-        'sexfs.seq_write_mib_s': round((total_bytes / (1 << 20)) / write_s, 2),
-        'sexfs.seq_read_mib_s': round((total_bytes / (1 << 20)) / read_s, 2),
-        'sexfs.small_save_us': round(small_us, 2),
-    }
-
-
-def _bench_sex_build(timeout: float) -> dict[str, float]:
-    deadline = time.monotonic() + timeout
-    blocks = [bytes([i & 0xFF]) * 4096 for i in range(64)]
-
+def run_suite_cargo(
+    suite: str,
+    timeout: float,
+    *,
+    target_dir: Path | None = None,
+) -> dict[str, float]:
+    """Execute a real Cargo suite via run_command_bounded and return wall-clock ms."""
+    if suite not in SUITE_COMMANDS:
+        raise GateError(f'Unknown suite {suite!r}; valid suites: {", ".join(VALID_SUITES)}')
+    cmd = list(SUITE_COMMANDS[suite])
+    env: dict[str, str] | None = None
+    if target_dir is not None:
+        env = dict(os.environ)
+        env['CARGO_TARGET_DIR'] = str(target_dir)
     t0 = time.perf_counter_ns()
-    h = hashlib.sha256()
-    for blk in blocks:
-        h.update(blk)
-    _ = h.digest()
-    hash_us = (time.perf_counter_ns() - t0) / 1000.0
-    if time.monotonic() > deadline:
-        raise GateError(f'Suite "sex-build" timed out after {timeout:g}s')
-
-    graph = {
-        'nodes': [
-            {'id': f'pkg-{i}', 'deps': [f'pkg-{i - 1}'] if i > 0 else []}
-            for i in range(256)
-        ]
-    }
-    encoded = json.dumps(graph)
-    t1 = time.perf_counter_ns()
-    parsed = json.loads(encoded)
-    deps_map = {n['id']: n['deps'] for n in parsed['nodes']}
-    visited: set[str] = set()
-    order: list[str] = []
-    for node_id in deps_map:
-        stack = [(node_id, False)]
-        while stack:
-            cur, done = stack.pop()
-            if done:
-                order.append(cur)
-                continue
-            if cur in visited:
-                continue
-            visited.add(cur)
-            stack.append((cur, True))
-            for dep in deps_map[cur]:
-                if dep not in visited:
-                    stack.append((dep, False))
-    plan_us = (time.perf_counter_ns() - t1) / 1000.0
-    if time.monotonic() > deadline:
-        raise GateError(f'Suite "sex-build" timed out after {timeout:g}s')
-
-    return {
-        'sex-build.hash_scan_us': round(hash_us, 2),
-        'sex-build.json_plan_us': round(plan_us, 2),
-    }
+    proc = run_command_bounded(cmd, timeout=timeout, env=env)
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or '').strip().splitlines()
+        tail = detail[-1] if detail else 'no output'
+        raise GateError(
+            f'Suite {suite!r} command failed (exit {proc.returncode}): {tail}'
+        )
+    return {f'{suite}.cargo_test_ms': round(elapsed_ms, 2)}
 
 
-def _bench_sex_tls(timeout: float) -> dict[str, float]:
-    deadline = time.monotonic() + timeout
-
-    # Deterministic DER-style TLV encode/decode round-trip loop.
-    def encode_tlv(tag: int, body: bytes) -> bytes:
-        n = len(body)
-        if n < 128:
-            return bytes((tag, n)) + body
-        ln_bytes = n.to_bytes((n.bit_length() + 7) // 8, 'big')
-        return bytes((tag, 0x80 | len(ln_bytes))) + ln_bytes + body
-
-    inner = b''.join(encode_tlv(0x04, bytes((i & 0xFF,)) * 32) for i in range(16))
-    cert = encode_tlv(0x30, inner)
-    t0 = time.perf_counter_ns()
-    for _ in range(128):
-        pos = 0
-        tag, ln = cert[pos], cert[pos + 1]
-        pos += 2
-        if ln & 0x80:
-            cnt = ln & 0x7F
-            ln = int.from_bytes(cert[pos:pos + cnt], 'big')
-            pos += cnt
-        end = pos + ln
-        _ = (tag, end)
-        while pos < end:
-            sub_ln = cert[pos + 1]
-            pos += 2 + sub_ln
-    der_us = (time.perf_counter_ns() - t0) / 1000.0
-    if time.monotonic() > deadline:
-        raise GateError(f'Suite "sex-tls" timed out after {timeout:g}s')
-
-    key = b'sexos-host-perf-gate-hmac-key-01'
-    record = b'R' * 16384
-    rounds = 64  # 1 MiB total
-    t1 = time.perf_counter_ns()
-    for _ in range(rounds):
-        _ = hmac.new(key, record, hashlib.sha256).digest()
-    elapsed_s = max((time.perf_counter_ns() - t1) / 1e9, 1e-9)
-    if time.monotonic() > deadline:
-        raise GateError(f'Suite "sex-tls" timed out after {timeout:g}s')
-
-    mib = (len(record) * rounds) / (1 << 20)
-    return {
-        'sex-tls.cert_der_parse_us': round(der_us, 2),
-        'sex-tls.hmac_sha256_mib_s': round(mib / elapsed_s, 2),
-    }
+def _make_suite_runner(suite: str):
+    def _runner(timeout: float, *, target_dir: Path | None = None) -> dict[str, float]:
+        return run_suite_cargo(suite, timeout, target_dir=target_dir)
+    return _runner
 
 
-SUITE_RUNNERS = {
-    'sexfs': _bench_sexfs,
-    'sex-build': _bench_sex_build,
-    'sex-tls': _bench_sex_tls,
-}
+SUITE_RUNNERS = {suite: _make_suite_runner(suite) for suite in VALID_SUITES}
 
 
 def evaluate(
@@ -480,6 +347,9 @@ def evaluate(
             'status': 'pass' if is_pass else 'fail',
         })
 
+    if not results:
+        raise GateError('No measured metrics matched any active floor')
+
     status = 'fail' if regressed > 0 else 'pass'
     return {
         'status': status,
@@ -506,12 +376,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         '',
     ]
     if report['status'] == 'dry_run':
-        lines.append('| Metric | Suite | Direction | Baseline | Limit |')
-        lines.append('|---|---|---|---:|---:|')
+        lines.append('| Metric | Suite | Direction | Baseline | Limit | Command |')
+        lines.append('|---|---|---|---:|---:|---|')
         for r in report['results']:
+            cmd = ' '.join(r.get('command', ()))
+            cmd_cell = f'`{cmd}`' if cmd else '—'
             lines.append(
                 f'| `{r["metric"]}` | `{r["suite"]}` | {r["direction"]} | '
-                f'{r["baseline"]:g} {r["unit"]} | {r["limit"]:g} {r["unit"]} |'
+                f'{r["baseline"]:g} {r["unit"]} | {r["limit"]:g} {r["unit"]} | {cmd_cell} |'
             )
         return '\n'.join(lines) + '\n'
 
@@ -524,8 +396,6 @@ def render_markdown(report: dict[str, Any]) -> str:
             f'| `{r["metric"]}` | `{r["suite"]}` | {r["measured"]:g} {r["unit"]} | '
             f'{r["baseline"]:g} {r["unit"]} | {r["limit"]:g} {r["unit"]} | {delta} | **{badge}** |'
         )
-    if not report['results']:
-        lines.append('| *(no metrics evaluated)* | — | — | — | — | — | — |')
     return '\n'.join(lines) + '\n'
 
 
@@ -537,9 +407,12 @@ def render_text(report: dict[str, Any]) -> str:
             f'max_regression_pct={report["max_regression_pct"]:g}%)'
         ]
         for r in report['results']:
+            cmd = ' '.join(r.get('command', ()))
+            cmd_suffix = f' cmd="{cmd}"' if cmd else ''
             lines.append(
                 f'  PLAN {r["metric"]} [{r["suite"]}] {r["direction"]} '
                 f'baseline={r["baseline"]:g}{r["unit"]} limit={r["limit"]:g}{r["unit"]}'
+                f'{cmd_suffix}'
             )
         return '\n'.join(lines) + '\n'
 
@@ -558,24 +431,29 @@ def render_text(report: dict[str, Any]) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+def build_parser() -> _GateArgumentParser:
+    p = _GateArgumentParser(
         description='Fast deterministic host perf-regression gate (stdlib only).'
     )
     p.add_argument(
         '--suite',
-        default=','.join(VALID_SUITES),
-        help='Comma-separated suites to run (default: sexfs,sex-build,sex-tls).',
+        default=None,
+        help='Comma-separated suites to run/filter (default: sexfs,sex-build,sex-tls for live runs).',
     )
     p.add_argument(
         '--from-json',
         default=None,
-        help='Read measured metrics from a JSON file instead of running benchmarks.',
+        help='Read measured metrics from a JSON file instead of running Cargo suites.',
     )
     p.add_argument(
         '--floors',
         default=None,
         help='Path to JSON floor specification (default: built-in conservative floors).',
+    )
+    p.add_argument(
+        '--target-dir',
+        default=None,
+        help='Optional CARGO_TARGET_DIR for isolated Cargo builds.',
     )
     p.add_argument(
         '--max-regression-pct',
@@ -590,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         '--dry-run',
         action='store_true',
-        help='Validate arguments and floor spec and print planned checks without running.',
+        help='Validate arguments and floor spec and print planned commands without running.',
     )
     fmt = p.add_mutually_exclusive_group()
     fmt.add_argument('--json', action='store_true', help='Emit JSON report on stdout.')
@@ -630,7 +508,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.from_json is not None
             else None
         )
-        suites = parse_suites(args.suite) if from_json_path is None else None
+        target_dir = (
+            _validate_safe_path(args.target_dir, '--target-dir')
+            if args.target_dir is not None
+            else None
+        )
+
+        # Always validate --suite when explicitly provided (including with --from-json).
+        if args.suite is not None:
+            suites: list[str] | None = parse_suites(args.suite)
+        elif from_json_path is None:
+            suites = list(VALID_SUITES)
+        else:
+            suites = None
 
         if args.dry_run:
             selected_suites = set(suites) if suites is not None else None
@@ -644,7 +534,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if spec['direction'] == 'lower'
                     else spec['baseline'] * (1.0 - tol / 100.0)
                 )
-                planned.append({
+                entry: dict[str, Any] = {
                     'metric': name,
                     'suite': spec['suite'],
                     'direction': spec['direction'],
@@ -652,7 +542,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     'baseline': round(spec['baseline'], 4),
                     'limit': round(limit, 4),
                     'max_regression_pct': round(tol, 4),
-                })
+                }
+                if spec['suite'] in SUITE_COMMANDS:
+                    entry['command'] = list(SUITE_COMMANDS[spec['suite']])
+                planned.append(entry)
             report: dict[str, Any] = {
                 'status': 'dry_run',
                 'max_regression_pct': max_reg,
@@ -674,7 +567,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             measured = {}
             for suite_name in suites or ():
-                measured.update(SUITE_RUNNERS[suite_name](timeout))
+                measured.update(
+                    SUITE_RUNNERS[suite_name](timeout, target_dir=target_dir)
+                )
 
         report = evaluate(measured, floors, max_reg, suites=suites)
         report['timeout_sec'] = timeout

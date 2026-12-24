@@ -203,7 +203,12 @@ def regressions(current, history, window=4, extra=None):
         if key == 'boot_ms' and skip_boot_ms:
             continue
         now = current.get(key)
-        past = [h['metrics'][key] for h in history[-window:] if h.get('metrics', {}).get(key) is not None]
+        past = [
+            h['metrics'][key]
+            for h in history[-window:]
+            if h.get('metrics', {}).get(key) is not None
+            and not (key == 'boot_ms' and _is_boot_menu_dwell(h.get('extra')))
+        ]
         if now is None or not past:
             continue
         base = statistics.median(past)
