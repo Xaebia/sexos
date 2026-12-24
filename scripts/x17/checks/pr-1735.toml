@@ -2,7 +2,7 @@
 # Verifies on the x17 that boot runs one PCI walk, collapses serial N x 10 ms D3<->D0 stalls
 # across dgpu and devmgr into one 2-wave parallel barrier (waits <= 2), preserves discrete GPU
 # power policy, reports [boot.kernel.cost], and finishes with zero crashes.
-name = "pr-kintsugi-s3a"
+name = "pr-1735"
 about = "Single PCI census and 2-wave parallel PCI power barrier across dgpu and devmgr on x17"
 proof = "P18"
 
