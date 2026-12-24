@@ -3,7 +3,9 @@
 //! - `tlb_spin_lock` pumps `tlb::service()` while contended (kills AB-BA TLB shootdown deadlock)
 //! - CAS single-winner prevents double-free across 2 racing threads (plus failing non-CAS mutant)
 //! - `app_resources::lent()` blocks freeing lent/unconfirmed frames in `hole`, `hole_range`, and `empty`
+//! - `DRAINING` sentinel blocks concurrent refill during `lent()` check AND during `flush_pages()`
 //! - `hole_range(512)` fires 1 batched `flush_pages` outside `ARENAS.lock()` (never 512 IPIs)
+//! - Multi-chunk 2048-page `hole_range` and `empty()` do ZERO heap allocations and strictly order every `give(frame)` after its chunk's `flush_pages`
 //! - Out-of-arena, cross-PD, misaligned, zero-length, and arithmetic-overflow ranges are rejected
 #![allow(dead_code)]
 extern crate alloc;
@@ -11,10 +13,27 @@ extern crate self as spin;
 extern crate self as x86_64;
 extern crate self as sex_pdx;
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Once};
+
+struct CountingAlloc;
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { System.dealloc(ptr, layout) }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        System.realloc(ptr, layout, new_size)
+    }
+}
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
 
 thread_local! {
     static ARENAS_HELD: Cell<bool> = const { Cell::new(false) };
@@ -107,11 +126,16 @@ mod smp {
     }
     pub mod tlb {
         use core::sync::atomic::Ordering;
+        use std::sync::Mutex;
         pub const BATCH: usize = 8;
+        pub static FLUSH_HOOK: Mutex<Option<Box<dyn FnMut() + Send>>> = Mutex::new(None);
         pub fn service() { crate::TLB_SERVICE_PUMPS.fetch_add(1, Ordering::Relaxed); }
         pub fn flush_pages(count: usize, pages: impl Iterator<Item = u64>) {
             // Invariant: NEVER hold ARENAS lock while issuing a TLB shootdown!
             assert!(!crate::ARENAS_HELD.with(|h| h.get()), "FLUSH_WHILE_ARENAS_HELD");
+            // Take hook out while invoking so concurrent threads never block on FLUSH_HOOK.
+            let hook = FLUSH_HOOK.lock().unwrap().take();
+            if let Some(mut f) = hook { f(); }
             crate::FLUSH_CALLS.fetch_add(1, Ordering::SeqCst);
             crate::FLUSH_LAST_COUNT.store(count, Ordering::SeqCst);
             let mut vas = crate::FLUSH_LAST_VAS.lock().unwrap();
@@ -135,9 +159,17 @@ mod app_resources {
     use std::sync::Mutex;
     pub static LENT_SET: Mutex<BTreeSet<(u32, u64)>> = Mutex::new(BTreeSet::new());
     pub static BUSY_SET: Mutex<BTreeSet<(u32, u64)>> = Mutex::new(BTreeSet::new());
+    pub static LENT_HOOK: Mutex<Option<Box<dyn FnMut(u32, u64) -> Option<bool> + Send>>> = Mutex::new(None);
     pub fn lent(pd: u32, frame: u64) -> Option<bool> {
         // Invariant: NEVER hold ARENAS lock while taking APPS lock inside `lent()`!
         assert!(!crate::ARENAS_HELD.with(|h| h.get()), "LENT_WHILE_ARENAS_HELD");
+        let hook = LENT_HOOK.lock().unwrap().take();
+        if let Some(mut hook) = hook {
+            let res = hook(pd, frame);
+            let mut slot = LENT_HOOK.lock().unwrap();
+            if slot.is_none() { *slot = Some(hook); }
+            return res;
+        }
         if BUSY_SET.lock().unwrap().contains(&(pd, frame)) { return None; }
         Some(LENT_SET.lock().unwrap().contains(&(pd, frame)))
     }
@@ -228,6 +260,8 @@ fn reset_counters() {
     FLUSH_IPIS.store(0, Ordering::SeqCst);
     FLUSH_LAST_COUNT.store(0, Ordering::SeqCst);
     FLUSH_LAST_VAS.lock().unwrap().clear();
+    *smp::tlb::FLUSH_HOOK.lock().unwrap() = None;
+    *app_resources::LENT_HOOK.lock().unwrap() = None;
     program_frames::FREED_LOG.lock().unwrap().clear();
     program_frames::DOUBLE_FREES.lock().unwrap().clear();
     app_resources::LENT_SET.lock().unwrap().clear();
@@ -261,7 +295,6 @@ fn cas_single_winner_prevents_double_free_across_two_threads() {
     let _serial = TEST_LOCK.lock().unwrap();
     let (base, _) = init_arenas();
     ensure_grown(11, 256);
-    // Refill any existing holes in 0..256 so every page is present.
     assert_eq!(service_memory::hole_range(11, base, 256, true), program_memory::OK);
     reset_counters();
 
@@ -342,7 +375,7 @@ fn lent_blocks_freeing_in_hole_hole_range_and_empty() {
     app_resources::LENT_SET.lock().unwrap().insert((51, frame_lent));
     app_resources::BUSY_SET.lock().unwrap().insert((51, frame_busy));
 
-    // Single-page `hole` refuses both lent (`Some(true)`) and busy (`None`), restores leaf, frees nothing.
+    // Single-page `hole` refuses both lent (`Some(true)`) and busy (`None`), leaves leaf intact, frees nothing.
     assert_eq!(service_memory::hole(51, va_lent, false), program_memory::DENIED);
     assert_eq!(service_memory::hole(51, va_busy, false), program_memory::DENIED);
     assert_eq!(service_memory::frame(51, va_lent), Some(frame_lent));
@@ -380,6 +413,107 @@ fn lent_blocks_freeing_in_hole_hole_range_and_empty() {
 }
 
 #[test]
+fn lent_concurrent_refill_race_blocked_by_draining_sentinel() {
+    // Barrier inside post-CAS `app_resources::lent()` while thread 2 attempts `hole(pd, va_lent, true)`:
+    // `DRAINING` (non-present, non-zero) MUST block thread 2 so `f_lent` is restored exclusively with 0 leaks.
+    let _serial = TEST_LOCK.lock().unwrap();
+    let (_, denim_base) = init_arenas();
+    ensure_grown(51, 8);
+    assert_eq!(service_memory::hole_range(51, denim_base, 8, true), program_memory::OK);
+    reset_counters();
+
+    let va_lent = denim_base + 2 * 4096;
+    let f_lent = service_memory::frame(51, va_lent).unwrap();
+    let present_before = service_memory::present(51);
+    let live_before = program_frames::LIVE_FRAMES.lock().unwrap().len();
+
+    let in_post_cas_lent = Arc::new(Barrier::new(2));
+    let refill_done = Arc::new(Barrier::new(2));
+    let b_enter = Arc::clone(&in_post_cas_lent);
+    let b_done = Arc::clone(&refill_done);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
+
+    *app_resources::LENT_HOOK.lock().unwrap() = Some(Box::new(move |_pd, _f| {
+        let n = calls_hook.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Pre-check sees not-yet-lent so drain proceeds to CAS `old -> DRAINING`.
+            Some(false)
+        } else {
+            // Post-CAS check: pause while leaf holds `DRAINING` so thread 2 races `fill=true`.
+            b_enter.wait();
+            b_done.wait();
+            Some(true)
+        }
+    }));
+
+    let t1 = std::thread::spawn(move || service_memory::hole(51, va_lent, false));
+    in_post_cas_lent.wait();
+    // Leaf is `DRAINING` right now: concurrent refill MUST be denied and leak 0 frames!
+    let r2 = service_memory::hole(51, va_lent, true);
+    refill_done.wait();
+    let r1 = t1.join().unwrap();
+    *app_resources::LENT_HOOK.lock().unwrap() = None;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "must exercise both pre-check and post-CAS lent()");
+    assert_eq!(r1, program_memory::DENIED, "drain must refuse lent frame");
+    assert_eq!(r2, program_memory::DENIED, "refill during DRAINING must be denied");
+    assert_eq!(service_memory::frame(51, va_lent), Some(f_lent), "f_lent must remain mapped");
+    assert_eq!(service_memory::present(51), present_before, "present() must stay unchanged");
+    assert_eq!(program_frames::LIVE_FRAMES.lock().unwrap().len(), live_before, "0 leaked frames");
+    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 0);
+    assert!(program_frames::DOUBLE_FREES.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pre_flush_concurrent_refill_blocked_until_shootdown_completes() {
+    // Barrier inside `smp::tlb::flush_pages()` while thread 2 attempts `hole(pd, va, true)`:
+    // `DRAINING` MUST stay in the leaf until `flush_pages` finishes so no core sees stale TLB + `f_new`.
+    let _serial = TEST_LOCK.lock().unwrap();
+    let (base, _) = init_arenas();
+    ensure_grown(11, 8);
+    assert_eq!(service_memory::hole_range(11, base, 8, true), program_memory::OK);
+    reset_counters();
+
+    let va = base + 4096;
+    let f_old = service_memory::frame(11, va).unwrap();
+    let present_before = service_memory::present(11);
+    let live_before = program_frames::LIVE_FRAMES.lock().unwrap().len();
+
+    let in_flush = Arc::new(Barrier::new(2));
+    let refill_done = Arc::new(Barrier::new(2));
+    let b_enter = Arc::clone(&in_flush);
+    let b_done = Arc::clone(&refill_done);
+
+    *smp::tlb::FLUSH_HOOK.lock().unwrap() = Some(Box::new(move || {
+        b_enter.wait();
+        b_done.wait();
+    }));
+
+    let t1 = std::thread::spawn(move || service_memory::hole(11, va, false));
+    in_flush.wait();
+    // Inside `flush_pages` (shootdown NOT yet complete): refill MUST NOT map `f_new`!
+    let r2_during = service_memory::hole(11, va, true);
+    assert_eq!(r2_during, program_memory::DENIED, "refill must be blocked before flush_pages completes");
+    assert!(service_memory::frame(11, va).is_none(), "leaf must not be present while draining");
+    refill_done.wait();
+    let r1 = t1.join().unwrap();
+
+    assert_eq!(r1, program_memory::OK);
+    assert_eq!(service_memory::present(11), present_before - 1);
+    assert_eq!(program_frames::LIVE_FRAMES.lock().unwrap().len(), live_before - 1);
+    assert!(program_frames::FREED_LOG.lock().unwrap().iter().any(|&(f, _)| f == f_old));
+
+    // Now that `flush_pages` completed and released `DRAINING -> 0`, refill succeeds cleanly.
+    assert_eq!(service_memory::hole(11, va, true), program_memory::OK);
+    let f_new = service_memory::frame(11, va).unwrap();
+    assert_ne!(f_new, f_old);
+    assert_eq!(service_memory::present(11), present_before);
+    assert_eq!(program_frames::LIVE_FRAMES.lock().unwrap().len(), live_before);
+    assert!(program_frames::DOUBLE_FREES.lock().unwrap().is_empty());
+}
+
+#[test]
 fn hole_range_512_fires_one_batched_flush_outside_arenas_lock() {
     let _serial = TEST_LOCK.lock().unwrap();
     let (base, _) = init_arenas();
@@ -413,6 +547,63 @@ fn hole_range_512_fires_one_batched_flush_outside_arenas_lock() {
         *FLUSH_LAST_VAS.lock().unwrap(),
         vec![base, base + 4096, base + 8192, base + 12288]
     );
+}
+
+#[test]
+fn multi_chunk_2048_pages_zero_heap_allocs_and_strict_flush_order() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    let (base, _) = init_arenas();
+    ensure_grown(11, 2048);
+    assert_eq!(service_memory::hole_range(11, base, 2048, true), program_memory::OK);
+    reset_counters();
+    // Pre-reserve test harness's FREED_LOG so any heap allocation observed comes strictly from `service_memory`.
+    program_frames::FREED_LOG.lock().unwrap().reserve(4096);
+
+    // 1. `hole_range(2048)` across 4 stack chunks of 512 pages: 0 heap allocs, 4 EVERYTHING IPIs.
+    let e0 = FLUSH_EPOCH.load(Ordering::SeqCst);
+    let allocs_before = ALLOC_CALLS.load(Ordering::SeqCst);
+    assert_eq!(service_memory::hole_range(11, base, 2048, false), program_memory::OK);
+    let allocs_after = ALLOC_CALLS.load(Ordering::SeqCst);
+
+    assert_eq!(allocs_after, allocs_before, "drain_range must perform ZERO heap allocations");
+    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 4, "2048 pages / CHUNK(512) = 4 batched flushes");
+    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 4, "4 chunks collapse to 4 EVERYTHING IPIs");
+    assert_eq!(service_memory::present(11), 0);
+    {
+        let log = program_frames::FREED_LOG.lock().unwrap();
+        assert_eq!(log.len(), 2048);
+        for chunk in 0..4usize {
+            let expected_epoch = e0 + chunk + 1;
+            for &(_, ep) in &log[chunk * 512..(chunk + 1) * 512] {
+                assert_eq!(ep, expected_epoch, "every frame in chunk {chunk} must be freed strictly after its chunk's flush_pages");
+            }
+        }
+    }
+    assert!(program_frames::DOUBLE_FREES.lock().unwrap().is_empty());
+
+    // 2. Refill all 2048 pages and verify `empty(11)` also does 0 heap allocs and reclaims all 2048.
+    assert_eq!(service_memory::hole_range(11, base, 2048, true), program_memory::OK);
+    reset_counters();
+    let e1 = FLUSH_EPOCH.load(Ordering::SeqCst);
+    let allocs_before = ALLOC_CALLS.load(Ordering::SeqCst);
+    assert_eq!(service_memory::empty(11), 2048);
+    let allocs_after = ALLOC_CALLS.load(Ordering::SeqCst);
+
+    assert_eq!(allocs_after, allocs_before, "empty() must perform ZERO heap allocations");
+    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 4);
+    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 4);
+    assert_eq!(service_memory::present(11), 0);
+    {
+        let log = program_frames::FREED_LOG.lock().unwrap();
+        assert_eq!(log.len(), 2048);
+        for chunk in 0..4usize {
+            let expected_epoch = e1 + chunk + 1;
+            for &(_, ep) in &log[chunk * 512..(chunk + 1) * 512] {
+                assert_eq!(ep, expected_epoch);
+            }
+        }
+    }
+    assert!(program_frames::DOUBLE_FREES.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -493,7 +684,7 @@ fn failing_mutant_non_atomic_hole_demonstrates_double_free() {
     let run_cas = |leaf: Arc<AtomicU64>, frees: Arc<std::sync::Mutex<Vec<u64>>>, b: Arc<Barrier>| {
         let old = leaf.load(Ordering::Acquire);
         b.wait();
-        if old & 1 != 0 && leaf.compare_exchange(old, 0, Ordering::SeqCst, Ordering::Acquire).is_ok() {
+        if old & 1 != 0 && leaf.compare_exchange(old, 1 << 9, Ordering::SeqCst, Ordering::Acquire).is_ok() {
             frees.lock().unwrap().push(old & app_resource_state::PHYSICAL_MASK);
         }
     };
