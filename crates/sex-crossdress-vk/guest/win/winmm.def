@@ -1,0 +1,20 @@
+LIBRARY WINMM.dll
+EXPORTS
+timeBeginPeriod
+timeEndPeriod
+timeGetTime
+waveOutGetNumDevs
+waveInGetNumDevs
+joyGetNumDevs
+waveOutGetDevCapsW
+waveOutOpen
+waveOutPrepareHeader
+waveOutUnprepareHeader
+waveOutWrite
+waveOutReset
+waveOutPause
+waveOutRestart
+waveOutClose
+waveOutGetID
+waveOutSetVolume
+waveOutGetVolume
