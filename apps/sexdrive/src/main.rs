@@ -392,11 +392,16 @@ const IRQ_SILENT_WAITS:u64=64;
 /// The BOOT main-task inventory already sanctions this self-only timed wait.
 /// No inbox receive or new I/O submission occurs while submitted DMA is held.
 fn nvme_wait_completion(cq_va:u64,head:u32,cid:u16,phase:u32)->completion_wait::Report{
+    let report=nvme_wait(cq_va,head,cid,phase,NVME_IRQ.load(Ordering::Relaxed));
+    give_up_if_stuck(&report);
+    report
+}
+/// `irq`: whether this queue's interrupts reach us (the second drive's don't).
+fn nvme_wait(cq_va:u64,head:u32,cid:u16,phase:u32,irq:bool)->completion_wait::Report{
     const QUICK_TURNS:u32=256;
     let mut quick=0u32;
     let mut inbox_busy=false;
     let cqe=(cq_va as *const u8).wrapping_add(head as usize*16)as *const u32;
-    let irq=NVME_IRQ.load(Ordering::Relaxed);
     let report=completion_wait::wait(cid,phase,||unsafe{
         // Observe the device's phase/status publication before dependent data.
         let dw3=core::ptr::read_volatile(cqe.add(3));compiler_fence(Ordering::Acquire);
@@ -452,7 +457,6 @@ fn nvme_wait_completion(cq_va:u64,head:u32,cid:u16,phase:u32)->completion_wait::
     if report.turns>QUICK_TURNS||report.result.is_err(){
         sex_pdx::serial_record!("[sexdrive.nvme.wait] cid={} head={} phase={} polls={} turns={} elapsed_ticks={} result={:?}",cid,head,phase,report.polls,report.turns,report.elapsed,report.result.map(|_|()));
     }
-    give_up_if_stuck(&report);
     report
 }
 
@@ -3870,6 +3874,7 @@ static NVME_RTD3E_US: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 /// complete, so the drive saves its mapping tables and does not count an unsafe
 /// shutdown. AHCI disks are flushed only. Every later read or write is refused.
 fn block_shutdown() -> u64 {
+    raid::second_shutdown();
     let status = nvme_flush();
     DISK_POWERED_DOWN.store(true, Ordering::Release);
     if serving_ahci() || serving_virtio() || !unsafe { NVME_IO_STATE.ready } {
@@ -3895,6 +3900,7 @@ fn block_shutdown() -> u64 {
 /// runs out while asleep loses nothing. The idle SSD then sinks into its deepest
 /// APST state with the link in L1.2; waking needs nothing from the drive.
 fn device_sleep(asleep: bool) {
+    raid::second_asleep();
     let flush = if asleep && !powered_down() && (serving_ahci() || serving_virtio() || unsafe { NVME_IO_STATE.ready }) { nvme_flush() } else { 0 };
     sex_pdx::serial_record!("[sexdrive.sleep] asleep={} flush={:#x}", asleep as u8, flush);
 }
@@ -3934,10 +3940,10 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
 
     // The numeric selector is local to this domain. Its paired peer
     // must match authenticated provenance before any shared byte access.
-    let io = matches!(cmd, BLOCK_READ | BLOCK_WRITE | BLOCK_RAW_READ | BLOCK_RAW_WRITE);
+    let io = matches!(cmd, BLOCK_READ | BLOCK_WRITE | BLOCK_RAW_READ | BLOCK_RAW_WRITE | sex_pdx::fs::BLOCK_SECOND_READ);
     let block_view = if io {
         block_buffer_view(msg.caller_pd, _buf_cap, size,
-            if cmd == BLOCK_READ || cmd == BLOCK_RAW_READ { WRITE } else { READ })
+            if matches!(cmd, BLOCK_READ | BLOCK_RAW_READ | sex_pdx::fs::BLOCK_SECOND_READ) { WRITE } else { READ })
     } else { None };
     // [sexblock.abi.request.decode] — dispatch on typed command
     let reply_val: u64 = if io
@@ -4022,6 +4028,8 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         }
         BLOCK_CAPACITY => device_sectors(),
         BLOCK_SHUTDOWN => block_shutdown(),
+        sex_pdx::fs::BLOCK_SECOND => raid::second_drive(offset == 1),
+        sex_pdx::fs::BLOCK_SECOND_READ => block_view.map_or(BLOCK_ERR_NO_DEVICE, |view| raid::second_drive_read(offset, size, view.virtual_address)),
         // Only the block buffer's peer (Files) lends program memory to this driver.
         BLOCK_READ_DEVICE if block_buffer_view(msg.caller_pd, SLOT_BLOCK_BUFFER, PAGE_SIZE, READ).is_some() =>
             device_read(offset, size, _buf_cap),
@@ -4048,8 +4056,6 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         "[sexblock.abi.reply.encode] caller={} status={}",
         msg.caller_pd, reply_val
     ); }
-    // Answering and sleeping for the next request in one entry would sleep past the look.
-    if raid::look_due() { pdx_reply(msg.caller_pd, reply_val); return; }
     match sex_pdx::ipc_recv::pdx_reply_recv(msg.caller_pd, reply_val) {
         Ok(m) => *next = m,
         Err(()) => { pdx_reply(msg.caller_pd, reply_val); }
@@ -4142,5 +4148,5 @@ pub extern "C" fn _start() -> ! {
     sex_pdx::serial_record!("[sexdrive.boot.serving]");
     SERVING.store(true, Ordering::Relaxed);
     let mut next: Option<sex_pdx::PdxMessage> = None;
-    loop { raid::look_at_second(&mut next); service_next_request(&mut next); }
+    loop { service_next_request(&mut next); }
 }
