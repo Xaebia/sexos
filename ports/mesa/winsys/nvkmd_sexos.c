@@ -541,7 +541,7 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    const uint32_t mem_align_B = _dev->pdev->bind_align_B;
    size_B = align64(size_B, mem_align_B);
    assert(util_is_power_of_two_or_zero64(align_B));
-   const uint64_t va_align_B = MAX2(mem_align_B, align_B);
+   uint64_t va_align_B = MAX2(mem_align_B, align_B);
 
    /* Every map is the program's own memory, and the GPU snoops the CPU's
     * caches: NVK must not flush cache lines around it. */
@@ -607,6 +607,13 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    }
 
    nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_sexos_mem_ops, flags, size_B, mem_align_B);
+
+   /* The service's VRAM pieces start at a 64 KiB page, and from 2 MiB on at a
+    * 2 MiB one where it can. The GPU uses those page sizes only if the address
+    * is aligned like the memory. System memory stays in 4 KiB pages. */
+   if (mem->is_vram && size_B >= SEXOS_NVK_BIG_PAGE)
+      va_align_B = MAX2(va_align_B, size_B >= SEXOS_NVK_HUGE_PAGE ? SEXOS_NVK_HUGE_PAGE
+                                                                  : SEXOS_NVK_BIG_PAGE);
 
    VkResult result = nvkmd_dev_alloc_va(&dev->base, log_obj, NVKMD_VA_GART, 0 /* pte_kind */,
                                         size_B, va_align_B, 0 /* fixed_addr */, &mem->base.va);

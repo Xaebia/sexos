@@ -2896,6 +2896,92 @@ index c035c4712694b436dd4c74b6338ce2ea3310b5c3..62e97bab2d33b79cc86cefdd27d2ebae
     } else if (pte_kind != 0 || tile_mode != 0) {
        result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
                                           aligned_size, alignment,
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index 0ba9c29ab4ff3abfb788516f1a3838633502d491..520df444f928b0a042b3852da024fea28fa9828e 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1212,7 +1212,8 @@ nvk_image_init(struct nvk_device *dev,
+ static VkResult
+ nvk_image_plane_alloc_va(struct nvk_device *dev,
+                          const struct nvk_image *image,
+-                         struct nvk_image_plane *plane)
++                         struct nvk_image_plane *plane,
++                         uint64_t mem_addr)
+ {
+    assert(plane->va == NULL);
+    VkResult result;
+@@ -1224,12 +1225,23 @@ nvk_image_plane_alloc_va(struct nvk_device *dev,
+    assert(sparse_bound || !sparse_resident);
+ 
+    if (sparse_bound || plane->nil.pte_kind) {
++      assert(!sparse_bound || mem_addr == 0);
+       enum nvkmd_va_flags va_flags = 0;
+       if (sparse_resident)
+          va_flags |= NVKMD_VA_SPARSE;
+ 
+-      const uint64_t va_align_B = plane->plane_align_B;
+-      const uint64_t va_size_B = align64(plane->nil.size_B, va_align_B);
++      const uint64_t plane_size_B =
++         align64(plane->nil.size_B, plane->plane_align_B);
++
++      /* SexOS: the GPU can only use 64 KiB and 2 MiB pages where the address
++       * and the memory sit alike in them, so start as far into a page as the
++       * memory does.
++       */
++      const uint64_t page_B = plane_size_B >= (1ull << 21) ? 1ull << 21 :
++                              plane_size_B >= (1ull << 16) ? 1ull << 16 : 1;
++      const uint64_t va_align_B = MAX2(plane->plane_align_B, page_B);
++      const uint64_t va_offset_B = mem_addr & (page_B - 1);
++      const uint64_t va_size_B = va_offset_B + plane_size_B;
+ 
+       result = nvkmd_dev_alloc_va(dev->nvkmd, &dev->vk.base,
+                                   va_flags, plane->nil.pte_kind,
+@@ -1238,7 +1250,7 @@ nvk_image_plane_alloc_va(struct nvk_device *dev,
+       if (result != VK_SUCCESS)
+          return result;
+ 
+-      plane->addr = plane->va->addr;
++      plane->addr = plane->va->addr + va_offset_B;
+    }
+ 
+    return VK_SUCCESS;
+@@ -1310,13 +1322,14 @@ nvk_CreateImage(VkDevice _device,
+    if (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
+       for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+-         result = nvk_image_plane_alloc_va(dev, image, &image->planes[plane]);
++         result = nvk_image_plane_alloc_va(dev, image, &image->planes[plane], 0);
+          if (result != VK_SUCCESS)
+             goto fail;
+       }
+ 
+       if (image->stencil_copy_temp.nil.size_B > 0) {
+-         result = nvk_image_plane_alloc_va(dev, image, &image->stencil_copy_temp);
++         result = nvk_image_plane_alloc_va(dev, image,
++                                           &image->stencil_copy_temp, 0);
+          if (result != VK_SUCCESS)
+             goto fail;
+       }
+@@ -1657,13 +1670,16 @@ nvk_image_plane_bind(struct nvk_device *dev,
+          image->is_compressed = true;
+          plane->addr = mem->mem->va->addr + offset_B;
+       } else {
+-         VkResult result = nvk_image_plane_alloc_va(dev, image, plane);
++         VkResult result =
++            nvk_image_plane_alloc_va(dev, image, plane,
++                                     mem->mem->va->addr + offset_B);
+          if (result != VK_SUCCESS)
+             return result;
+ 
+-         result = nvkmd_va_bind_mem(plane->va, &image->vk.base, 0,
++         const uint64_t va_offset_B = plane->addr - plane->va->addr;
++         result = nvkmd_va_bind_mem(plane->va, &image->vk.base, va_offset_B,
+                                     mem->mem, offset_B,
+-                                    plane->va->size_B);
++                                    plane->va->size_B - va_offset_B);
+          if (result != VK_SUCCESS)
+             return result;
+       }
 diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
 index ce217ce2a2f578e8b458a83650bb91904b2036a9..b77135db03d389e614b35df8120224223a7a7a8a 100644
 --- a/src/nouveau/vulkan/nvk_instance.c

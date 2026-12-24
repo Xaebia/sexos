@@ -18,6 +18,8 @@
 #include <stdint.h>
 
 #define SEXOS_NVK_PAGE        UINT64_C(4096)
+#define SEXOS_NVK_BIG_PAGE    UINT64_C(0x10000)
+#define SEXOS_NVK_HUGE_PAGE   UINT64_C(0x200000)
 #define SEXOS_NVK_CHUNK_BYTES (UINT64_C(16) << 20) /* kernel limit per loan */
 #define SEXOS_NVK_CHUNK_PAGES (SEXOS_NVK_CHUNK_BYTES / SEXOS_NVK_PAGE)
 /* Objects up to this size share slabs; larger ones own their chunks. */

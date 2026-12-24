@@ -507,6 +507,14 @@ int main(void)
    assert(nvkmd_dev_alloc_mem(dev, NULL, 40u << 20, 0, NVKMD_MEM_LOCAL, &vbig) == VK_SUCCESS);
    assert(live_vrams() == 3 && vram_taken == (40ull << 20) && live_pins() == 1);
    assert(handle_bound(500) && handle_bound(502));
+   assert(vbig->va->addr % SEXOS_NVK_HUGE_PAGE == 0);
+   struct nvkmd_mem *vsmall[2];
+   for (unsigned i = 0; i < 2; i++) {
+      assert(nvkmd_dev_alloc_mem(dev, NULL, 0x11000, 0, NVKMD_MEM_LOCAL, &vsmall[i]) == VK_SUCCESS);
+      assert(vsmall[i]->va->addr % SEXOS_NVK_BIG_PAGE == 0);
+   }
+   nvkmd_mem_unref(vsmall[0]);
+   nvkmd_mem_unref(vsmall[1]);
    struct nvkmd_mem *vtoo;
    assert(nvkmd_dev_alloc_mem(dev, NULL, 40u << 20, 0, NVKMD_MEM_LOCAL, &vtoo) == VK_SUCCESS);
    assert(live_vrams() == 3 && live_pins() == 4);
