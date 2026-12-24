@@ -30,6 +30,7 @@ import argparse
 import datetime
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -84,20 +85,103 @@ GH_PR_FIELDS = (
 
 DIFF_CHANGE_RE = re.compile(r'^\+\s*(?:change|budget)\s*=\s*([+-]?[0-9_]+)\s*(?:#.*)?$')
 BUDGET_FILE_RE = re.compile(r'^spec/(kernel_budget|privileged_budget)/[^/]+\.toml$')
+REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$')
 
 
 def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def normalize_path(raw: str) -> str:
+    """Normalize repo-relative path: replace \\ with /, collapse //, strip leading ./."""
+    if not isinstance(raw, str):
+        return ''
+    text = raw.strip().replace('\\', '/')
+    if not text:
+        return ''
+    text = re.sub(r'/+', '/', text)
+    norm = posixpath.normpath(text)
+    if norm == '.':
+        return ''
+    while norm.startswith('./'):
+        norm = norm[2:]
+    return norm
+
+
+def validate_repo(repo: str) -> str:
+    if not isinstance(repo, str) or not REPO_RE.match(repo):
+        raise ValueError(f'invalid --repo {repo!r}: expected OWNER/REPO')
+    return repo
+
+
+def validate_timeout(timeout: int) -> int:
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise ValueError(f'invalid --timeout {timeout!r}: must be a positive integer')
+    return timeout
+
+
 def is_soft_overlap_path(path: str) -> bool:
     """Return True for mechanical auto-regen or additive conflict-free files."""
     if not isinstance(path, str):
         return False
-    norm = path.strip()
+    norm = normalize_path(path)
+    if not norm:
+        return False
     if norm in SOFT_OVERLAP_EXACT:
         return True
     return any(norm.startswith(prefix) for prefix in SOFT_OVERLAP_PREFIXES)
+
+
+def load_privileged_crate_rules(repo_root: Path = ROOT) -> dict[str, str | frozenset[str]]:
+    """Parse spec/privileged/crates.toml into {crate_name: 'all' | frozenset(modules)}."""
+    crates_toml = Path(repo_root) / 'spec' / 'privileged' / 'crates.toml'
+    if not crates_toml.is_file():
+        return {}
+    try:
+        data = tomllib.loads(crates_toml.read_text(encoding='utf-8'))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    rules: dict[str, str | frozenset[str]] = {}
+    for crate, cfg in data.items():
+        if not isinstance(crate, str) or not isinstance(cfg, dict):
+            continue
+        count = cfg.get('count')
+        if count == 'all':
+            rules[crate] = 'all'
+        elif isinstance(count, list):
+            mods = frozenset(str(m) for m in count if isinstance(m, str) and m)
+            if mods:
+                rules[crate] = mods
+    return rules
+
+
+def is_kernel_source_path(path: str) -> bool:
+    norm = normalize_path(path)
+    return norm.startswith('kernel/src/') and norm.endswith('.rs')
+
+
+def is_privileged_crate_source_path(
+    path: str,
+    rules: dict[str, str | frozenset[str]],
+) -> bool:
+    if not rules:
+        return False
+    norm = normalize_path(path)
+    if not norm.startswith('crates/') or not norm.endswith('.rs'):
+        return False
+    parts = norm.split('/')
+    # Expected shape: crates/<crate>/src/<file_or_module>.rs
+    if len(parts) < 4 or parts[2] != 'src':
+        return False
+    crate = parts[1]
+    rule = rules.get(crate)
+    if rule is None:
+        return False
+    if rule == 'all':
+        return True
+    rel_src = parts[3:]
+    top = rel_src[0][:-3] if len(rel_src) == 1 and rel_src[0].endswith('.rs') else rel_src[0]
+    return top in rule
 
 
 def _sum_budget_dir(folder: Path) -> int:
@@ -168,21 +252,65 @@ def _coerce_int(value: Any, default: int = 0) -> int:
     return default
 
 
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _extract_files(raw_files: Any) -> list[str]:
     if not isinstance(raw_files, list):
         return []
     out: list[str] = []
     seen: set[str] = set()
     for item in raw_files:
-        path = None
+        raw_path = None
         if isinstance(item, str):
-            path = item.strip()
+            raw_path = item
         elif isinstance(item, dict) and isinstance(item.get('path'), str):
-            path = item['path'].strip()
+            raw_path = item['path']
+        path = normalize_path(raw_path) if raw_path is not None else ''
         if path and path not in seen:
             seen.add(path)
             out.append(path)
     return sorted(out)
+
+
+def _extract_loc_deltas_from_files(
+    raw_files: Any,
+    privileged_rules: dict[str, str | frozenset[str]] | None = None,
+) -> tuple[int, int, bool]:
+    """Sum (additions - deletions) from raw['files'] for kernel/src & privileged crates.
+
+    Returns (kernel_delta, privileged_delta, saw_file_stats).
+    """
+    if not isinstance(raw_files, list):
+        return 0, 0, False
+    rules = privileged_rules or {}
+    k_delta = 0
+    p_delta = 0
+    saw_stats = False
+    for item in raw_files:
+        if not isinstance(item, dict):
+            continue
+        raw_path = item.get('path')
+        if not isinstance(raw_path, str):
+            continue
+        path = normalize_path(raw_path)
+        if not path:
+            continue
+        add = _strict_int(item.get('additions'))
+        dele = _strict_int(item.get('deletions'))
+        if add is None and dele is None:
+            continue
+        saw_stats = True
+        net = (add or 0) - (dele or 0)
+        if is_kernel_source_path(path):
+            k_delta += net
+            p_delta += net
+        elif is_privileged_crate_source_path(path, rules):
+            p_delta += net
+    return k_delta, p_delta, saw_stats
 
 
 def _extract_budget_deltas_from_diff(diff_text: str) -> tuple[int, int]:
@@ -215,8 +343,11 @@ def _extract_budget_deltas_from_diff(diff_text: str) -> tuple[int, int]:
     return kernel_delta, privileged_delta
 
 
-def _extract_budget_deltas_from_dict(raw: dict[str, Any]) -> tuple[int, int]:
-    """Extract (kernel_delta, privileged_delta) from JSON fields or embedded diff/files."""
+def _extract_budget_deltas_from_dict(
+    raw: dict[str, Any],
+    privileged_rules: dict[str, str | frozenset[str]] | None = None,
+) -> tuple[int, int]:
+    """Extract (kernel_delta, privileged_delta) from JSON fields, file stats, or diff."""
     k_keys = ('kernel_budget_delta', 'kernel_loc_delta', 'kernel_delta')
     p_keys = ('privileged_budget_delta', 'privileged_loc_delta', 'privileged_delta')
 
@@ -233,27 +364,33 @@ def _extract_budget_deltas_from_dict(raw: dict[str, Any]) -> tuple[int, int]:
             break
 
     if k_delta is None or p_delta is None:
+        fk, fp, saw_stats = _extract_loc_deltas_from_files(
+            raw.get('files'), privileged_rules=privileged_rules
+        )
         dk = dp = 0
-        diff_text = raw.get('diff')
-        if isinstance(diff_text, str) and diff_text:
-            dk, dp = _extract_budget_deltas_from_diff(diff_text)
-        budget_files = raw.get('budget_files')
-        if isinstance(budget_files, dict):
-            for fpath, content in budget_files.items():
-                if not isinstance(fpath, str) or not isinstance(content, str):
-                    continue
-                m = BUDGET_FILE_RE.match(fpath.strip())
-                if not m:
-                    continue
-                try:
-                    data = tomllib.loads(content)
-                except tomllib.TOMLDecodeError:
-                    continue
-                val = _coerce_int(data.get('change', 0), 0)
-                if m.group(1) == 'kernel_budget':
-                    dk += val
-                else:
-                    dp += val
+        if not saw_stats:
+            diff_text = raw.get('diff')
+            if isinstance(diff_text, str) and diff_text:
+                dk, dp = _extract_budget_deltas_from_diff(diff_text)
+            budget_files = raw.get('budget_files')
+            if isinstance(budget_files, dict):
+                for fpath, content in budget_files.items():
+                    if not isinstance(fpath, str) or not isinstance(content, str):
+                        continue
+                    m = BUDGET_FILE_RE.match(normalize_path(fpath))
+                    if not m:
+                        continue
+                    try:
+                        data = tomllib.loads(content)
+                    except tomllib.TOMLDecodeError:
+                        continue
+                    val = _coerce_int(data.get('change', 0), 0)
+                    if m.group(1) == 'kernel_budget':
+                        dk += val
+                    else:
+                        dp += val
+        else:
+            dk, dp = fk, fp
         if k_delta is None:
             k_delta = dk
         if p_delta is None:
@@ -293,7 +430,12 @@ def evaluate_checks(rollup: Any) -> dict[str, Any]:
     return {'failing': failing, 'pending': pending, 'passing': passing}
 
 
-def normalize_pr(raw: Any, repo_root: Path = ROOT) -> dict[str, Any]:
+def normalize_pr(
+    raw: Any,
+    repo_root: Path = ROOT,
+    *,
+    privileged_rules: dict[str, str | frozenset[str]] | None = None,
+) -> dict[str, Any]:
     """Validate and normalize a single PR JSON record."""
     if not isinstance(raw, dict):
         raise ValueError(f'PR entry must be a JSON object, got {type(raw).__name__}')
@@ -301,11 +443,16 @@ def normalize_pr(raw: Any, repo_root: Path = ROOT) -> dict[str, Any]:
     if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         raise ValueError(f'PR entry missing valid positive integer number: {number!r}')
 
+    if privileged_rules is None:
+        privileged_rules = load_privileged_crate_rules(repo_root)
+
     files = _extract_files(raw.get('files'))
     soft_files = [f for f in files if is_soft_overlap_path(f)]
     hard_files = [f for f in files if not is_soft_overlap_path(f)]
     ci = evaluate_checks(raw.get('statusCheckRollup'))
-    k_delta, p_delta = _extract_budget_deltas_from_dict(raw)
+    k_delta, p_delta = _extract_budget_deltas_from_dict(
+        raw, privileged_rules=privileged_rules
+    )
 
     raw_check = raw.get('check_file')
     if isinstance(raw_check, str) and raw_check.strip():
@@ -373,13 +520,18 @@ def _collect_overlaps(prs: list[dict[str, Any]], key: str) -> dict[str, list[int
 
 
 def format_micro_train_cmd(pr: dict[str, Any], *, dry_run: bool = True) -> str:
-    """Emit exact ready-to-run `python3 scripts/x17/micro_train.py run ...` command."""
-    parts = ['python3', 'scripts/x17/micro_train.py', 'run', '--pr', str(pr['number'])]
-    if pr['files']:
-        parts.append('--files')
-        parts.extend(pr['files'])
-    if pr.get('check_file'):
-        parts.extend(['--check', pr['check_file']])
+    """Emit exact ready-to-run `python3 scripts/x17/micro_train.py run ...` command.
+
+    Always passes `--files` (even if empty) and skips leading-`-` paths or check
+    files to prevent argparse option injection.
+    """
+    parts = ['python3', 'scripts/x17/micro_train.py', 'run', '--pr', str(pr['number']), '--files']
+    for path in pr.get('files') or ():
+        if isinstance(path, str) and path and not path.startswith('-'):
+            parts.append(path)
+    check_file = pr.get('check_file')
+    if isinstance(check_file, str) and check_file and not check_file.startswith('-'):
+        parts.extend(['--check', check_file])
     if dry_run:
         parts.append('--dry-run')
     return ' '.join(shlex.quote(p) for p in parts)
@@ -532,11 +684,16 @@ def build_plan(
                 budgets['privileged_code_budget'], resolved_budgets['privileged_code_budget']
             )
 
+    privileged_rules = load_privileged_crate_rules(repo_root)
     ready_prs: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
+    seen_numbers: set[int] = set()
 
     for entry in raw_prs:
-        pr = normalize_pr(entry, repo_root=repo_root)
+        pr = normalize_pr(entry, repo_root=repo_root, privileged_rules=privileged_rules)
+        if pr['number'] in seen_numbers:
+            raise ValueError(f"duplicate PR number: {pr['number']}")
+        seen_numbers.add(pr['number'])
         eligible, reasons = classify_readiness(
             pr,
             allow_pending=allow_pending,
@@ -591,6 +748,7 @@ def build_plan(
 
 def _run_gh(args: list[str], *, timeout: int = SUBPROCESS_TIMEOUT) -> str:
     """Run `gh` with strict timeout and clear error reporting."""
+    validate_timeout(timeout)
     try:
         proc = subprocess.run(
             ['gh', *args],
@@ -615,6 +773,8 @@ def fetch_open_pr_numbers(
     repo: str = DEFAULT_REPO,
     timeout: int = SUBPROCESS_TIMEOUT,
 ) -> list[int]:
+    validate_repo(repo)
+    validate_timeout(timeout)
     if limit <= 0:
         raise ValueError(f'--limit must be positive, got {limit}')
     if limit > MAX_PR_COUNT:
@@ -631,8 +791,11 @@ def fetch_open_pr_numbers(
         raise ValueError('expected JSON array from gh pr list')
     nums: list[int] = []
     for item in data:
-        if isinstance(item, dict) and isinstance(item.get('number'), int):
-            nums.append(item['number'])
+        if not isinstance(item, dict):
+            continue
+        num = item.get('number')
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            nums.append(num)
     return nums
 
 
@@ -642,6 +805,8 @@ def fetch_prs_from_github(
     repo: str = DEFAULT_REPO,
     timeout: int = SUBPROCESS_TIMEOUT,
 ) -> list[dict[str, Any]]:
+    validate_repo(repo)
+    validate_timeout(timeout)
     if len(pr_numbers) > MAX_PR_COUNT:
         raise ValueError(f'PR count {len(pr_numbers)} exceeds MAX_PR_COUNT ({MAX_PR_COUNT})')
     records: list[dict[str, Any]] = []
@@ -816,6 +981,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        validate_repo(args.repo)
+        validate_timeout(args.timeout)
         budgets: dict[str, int] | None = None
         if args.from_json is not None:
             raw_prs, budgets = load_from_json_file(args.from_json)

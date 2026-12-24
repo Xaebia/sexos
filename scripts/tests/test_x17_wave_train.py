@@ -324,6 +324,130 @@ new file mode 100644
         self.assertIn('## Blocked PRs', text)
         self.assertIn('mergeable:CONFLICTING', text)
 
+    def test_kernel_and_privileged_loc_deltas_from_file_stats(self):
+        # Set up a temporary spec/privileged/crates.toml
+        priv_dir = self.tmp_path / 'spec/privileged'
+        priv_dir.mkdir(parents=True)
+        (priv_dir / 'crates.toml').write_text(
+            '[sex-iommu]\ncount = "all"\n[sex-pdx]\ncount = ["program_image"]\n',
+            encoding='utf-8',
+        )
+        prs = [
+            {
+                'number': 501,
+                'title': 'Shrink kernel',
+                'state': 'OPEN',
+                'mergeable': 'MERGEABLE',
+                'statusCheckRollup': [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
+                'files': [
+                    {'path': 'kernel/src/console.rs', 'additions': 10, 'deletions': 60},
+                    {'path': 'crates/sex-iommu/src/lib.rs', 'additions': 5, 'deletions': 0},
+                    # Unlisted module in sex-pdx should NOT count
+                    {'path': 'crates/sex-pdx/src/other.rs', 'additions': 100, 'deletions': 0},
+                    # Bool additions/deletions must be rejected
+                    {'path': 'kernel/src/bad.rs', 'additions': True, 'deletions': False},
+                ],
+            },
+            {
+                'number': 502,
+                'title': 'Grow kernel',
+                'state': 'OPEN',
+                'mergeable': 'MERGEABLE',
+                'statusCheckRollup': [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}],
+                'files': [
+                    {'path': 'kernel/src/smp.rs', 'additions': 80, 'deletions': 10},
+                ],
+            },
+        ]
+        fixture = self.tmp_path / 'loc.json'
+        fixture.write_text(json.dumps(prs), encoding='utf-8')
+        plan = self.w.build_plan(prs, repo_root=self.tmp_path, kernel_headroom=10)
+        # Shrinking PR 501 (-50 kernel, -45 privileged) must be ordered before growing PR 502 (+70 kernel, +70 privileged).
+        self.assertEqual(plan['waves'][0]['prs'], [501, 502])
+        traj = plan['waves'][0]['budget_trajectory']
+        self.assertEqual(traj[0]['kernel_delta'], -50)
+        self.assertEqual(traj[0]['privileged_delta'], -45)
+        self.assertEqual(traj[1]['kernel_delta'], 70)
+        self.assertEqual(traj[1]['cumulative_kernel_delta'], 20)
+        self.assertTrue(plan['summary']['over_budget'])
+
+        # Confirm --strict-budget exits 2 with real file-stat deltas.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.w.main(['--from-json', str(fixture), '--kernel-headroom', '10', '--strict-budget', '--json'])
+        self.assertEqual(rc, 2)
+
+    def test_format_micro_train_cmd_always_emits_files_and_blocks_option_injection(self):
+        empty_pr = make_pr(600, [])
+        cmd_empty = self.w.format_micro_train_cmd(empty_pr)
+        self.assertEqual(
+            cmd_empty,
+            'python3 scripts/x17/micro_train.py run --pr 600 --files --dry-run',
+        )
+
+        evil_pr = self.w.normalize_pr(
+            make_pr(601, ['--json', '-rf', 'servers/sexbell/src/main.rs']),
+            repo_root=self.tmp_path,
+        )
+        evil_pr['check_file'] = '--evil-flag'
+        cmd_evil = self.w.format_micro_train_cmd(evil_pr)
+        self.assertNotIn('--json', cmd_evil)
+        self.assertNotIn(' -rf', cmd_evil)
+        self.assertNotIn('--evil-flag', cmd_evil)
+        self.assertNotIn('--check', cmd_evil)
+        self.assertIn('servers/sexbell/src/main.rs', cmd_evil)
+
+    def test_validate_repo_and_timeout_guards(self):
+        self.assertEqual(self.w.validate_repo('Xaebia/sexos'), 'Xaebia/sexos')
+        for bad_repo in ('--evil/repo', 'no-slash', 'a/b/c', 'a b/c'):
+            with self.assertRaises(ValueError):
+                self.w.validate_repo(bad_repo)
+        for bad_timeout in (0, -5, True):
+            with self.assertRaises(ValueError):
+                self.w.validate_timeout(bad_timeout)
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = self.w.main(['--prs', '1', '--repo=--flag/bad'])
+        self.assertEqual(rc, 1)
+
+        err2 = io.StringIO()
+        with redirect_stderr(err2):
+            rc2 = self.w.main(['--prs', '1', '--timeout', '0'])
+        self.assertEqual(rc2, 1)
+
+    def test_path_normalization_conflicts_and_soft_overlaps(self):
+        self.assertTrue(self.w.is_soft_overlap_path('./Cargo.lock'))
+        self.assertTrue(self.w.is_soft_overlap_path(r'spec\kernel_budget\a.toml'))
+        self.assertEqual(self.w.normalize_path(r'.//servers\\a.rs'), 'servers/a.rs')
+        prs = [
+            make_pr(701, ['./servers//a.rs', './Cargo.lock']),
+            make_pr(702, ['servers/a.rs', 'Cargo.lock']),
+        ]
+        plan = self.w.build_plan(prs, repo_root=self.tmp_path)
+        # ./servers//a.rs and servers/a.rs MUST conflict -> 2 waves.
+        self.assertEqual(plan['summary']['wave_count'], 2)
+
+    def test_duplicate_pr_numbers_rejected(self):
+        prs = [make_pr(800, ['a.rs']), make_pr(800, ['b.rs'])]
+        with self.assertRaises(ValueError) as ctx:
+            self.w.build_plan(prs, repo_root=self.tmp_path)
+        self.assertIn('duplicate PR number: 800', str(ctx.exception))
+
+    def test_fetch_open_pr_numbers_rejects_bool_and_non_positive(self):
+        fake = json.dumps([
+            {'number': 42},
+            {'number': True},
+            {'number': False},
+            {'number': 0},
+            {'number': -3},
+            {'number': '99'},
+            'bad',
+        ])
+        with mock.patch.object(self.w, '_run_gh', return_value=fake):
+            nums = self.w.fetch_open_pr_numbers(10)
+        self.assertEqual(nums, [42])
+
 
 if __name__ == '__main__':
     unittest.main()
