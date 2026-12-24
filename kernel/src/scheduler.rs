@@ -41,6 +41,9 @@ pub mod pair;
 pub use pair::wake_answer;
 // Main-task addresses are registered once by BOOT, never from a syscall.
 static SELF_WAIT_TASKS:self_wait::BootInventory<Task,{self_wait::BOOT_MAIN_CAPACITY}>=self_wait::BootInventory::new();
+const WAKE_BUCKET_COUNT: usize = self_wait::MAX_TICKS as usize + 1;
+static WAKE_BUCKETS: [AtomicU64; WAKE_BUCKET_COUNT] = [const { AtomicU64::new(0) }; WAKE_BUCKET_COUNT];
+static LAST_WAKE_POLL: AtomicU64 = AtomicU64::new(0);
 static TIMED_PARKS:AtomicU64=AtomicU64::new(0);
 static TIMER_WAKES:AtomicU64=AtomicU64::new(0);
 // Per-task sampling: each BOOT task (id < 64) logs its first SELF_WAIT_TASK_FIRST
@@ -960,6 +963,7 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
     // wait, then woken it. That deadline can only be stale: its owner is running here.
     (*task).wait_deadline.cancel();
     let Some(deadline)=(*task).wait_deadline.arm(now,ticks)else{return false;};
+    WAKE_BUCKETS[(deadline as usize) % WAKE_BUCKET_COUNT].fetch_max(deadline, L);
     if record{crate::program_records::armed((*task).context.pd_id,deadline);}
     match (*task).state.park(core.core_id){
         ParkResult::WakeConsumed=>{(*task).wait_deadline.cancel();true},
@@ -988,6 +992,28 @@ pub fn poll_self_wait_deadlines(now:u64){
             wake_owned_thread(task);
         }
     });
+    LAST_WAKE_POLL.fetch_max(now, L);
+}
+
+/// Read-only, lock-free lower bound on the earliest pending timed wake tick,
+/// or `None` when no unpolled timer is armed. Safe under `IF=0` before idle.
+pub fn next_wake_tick() -> Option<u64> {
+    let polled = LAST_WAKE_POLL.load(A);
+    let mut earliest: Option<u64> = None;
+    for slot in &WAKE_BUCKETS {
+        let d = slot.load(A);
+        if d > polled {
+            earliest = Some(earliest.map_or(d, |e| e.min(d)));
+        }
+    }
+    earliest
+}
+
+/// Lock-free check for whether `core` has an immediately runnable or pending task.
+pub fn core_has_runnable(core: usize) -> bool {
+    let Some(sched) = SCHEDULERS.get(core) else { return false };
+    let cur = sched.current_task.load(A);
+    (!cur.is_null() && unsafe { (*cur).state.snapshot().pending }) || sched.has_queued()
 }
 
 /// A record's sleep ended or it was stopped. Waking a task that is not parked is
