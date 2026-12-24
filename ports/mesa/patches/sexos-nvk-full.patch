@@ -2874,10 +2874,20 @@ index 5359e663adbe217c4efb37f6d40520fb279d96ee..1b5c8db0713850b861249d260a275be1
 +
  #endif
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
-index c035c4712694b436dd4c74b6338ce2ea3310b5c3..62e97bab2d33b79cc86cefdd27d2ebaeb235fdb8 100644
+index c035c4712694b436dd4c74b6338ce2ea3310b5c3..272e564ed7b57d78e8bc19edd82e4432b4b213b0 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
-@@ -204,7 +204,8 @@ nvk_AllocateMemory(VkDevice device,
+@@ -181,7 +181,8 @@ nvk_AllocateMemory(VkDevice device,
+          alignment = MAX2(alignment, image->planes[0].nil.align_B);
+          pte_kind = image->planes[0].nil.pte_kind;
+          tile_mode = image->planes[0].nil.tile_mode;
+-      } else if (image->can_compress && not_shared) {
++      } else if (image->can_compress && not_shared &&
++                 pdev->nvkmd->kmd_info.has_alloc_tiled) {
+          /* If it's a dedicated alloc and it's not modifiers or shared, then
+           * it's marked for compression and larger pages, so we set the pinned
+           * bit and up the alignment.
+@@ -204,7 +205,8 @@ nvk_AllocateMemory(VkDevice device,
     }
  
     const enum nvkmd_mem_flags flags =
@@ -2887,7 +2897,7 @@ index c035c4712694b436dd4c74b6338ce2ea3310b5c3..62e97bab2d33b79cc86cefdd27d2ebae
  
     const uint64_t aligned_size =
        align64(pAllocateInfo->allocationSize, alignment);
-@@ -224,7 +225,7 @@ nvk_AllocateMemory(VkDevice device,
+@@ -224,7 +226,7 @@ nvk_AllocateMemory(VkDevice device,
        /* We can't really assert anything for dma-bufs because they could come
         * in from some other device.
         */
@@ -2897,10 +2907,44 @@ index c035c4712694b436dd4c74b6338ce2ea3310b5c3..62e97bab2d33b79cc86cefdd27d2ebae
        result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
                                           aligned_size, alignment,
 diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
-index 0ba9c29ab4ff3abfb788516f1a3838633502d491..520df444f928b0a042b3852da024fea28fa9828e 100644
+index 0ba9c29ab4ff3abfb788516f1a3838633502d491..899bcbe7ec8d0cd38df82c1db8c21bd51716585a 100644
 --- a/src/nouveau/vulkan/nvk_image.c
 +++ b/src/nouveau/vulkan/nvk_image.c
-@@ -1212,7 +1212,8 @@ nvk_image_init(struct nvk_device *dev,
+@@ -807,6 +807,14 @@ nvk_image_can_compress(const struct nvk_physical_device *pdev,
+    if (!pdev->nvkmd->kmd_info.has_compression)
+       return false;
+ 
++   /* SexOS: any image in video memory can be compressed, not only one with
++    * memory of its own, because the kind belongs to the image's own address.
++    * Another image on the same memory would read it with another kind.
++    */
++   if (!pdev->nvkmd->kmd_info.has_alloc_tiled &&
++       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
++      return false;
++
+    /* Our host copy code does not understand compression */
+    if (image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
+       return false;
+@@ -1163,6 +1171,9 @@ nvk_image_init(struct nvk_device *dev,
+       uint32_t plane_align_B = image->planes[plane].nil.align_B;
+       if (sparse_bound || image->planes[plane].nil.pte_kind)
+          plane_align_B = MAX2(plane_align_B, pdev->nvkmd->bind_align_B);
++      /* Compression needs whole 64 KiB pages. */
++      if (image->can_compress)
++         plane_align_B = MAX2(plane_align_B, 1u << 16);
+       image->planes[plane].plane_align_B = plane_align_B;
+       image->image_align_B = MAX2(plane_align_B, image->image_align_B);
+ 
+@@ -1181,6 +1192,8 @@ nvk_image_init(struct nvk_device *dev,
+          plane_offset_B = align64(plane_offset_B, plane_align_B);
+          image->planes[plane].plane_offset_B = plane_offset_B;
+          plane_offset_B += image->planes[plane].nil.size_B;
++         if (image->can_compress)
++            plane_offset_B = align64(plane_offset_B, plane_align_B);
+          image->image_size_B = plane_offset_B;
+       }
+    }
+@@ -1212,7 +1225,8 @@ nvk_image_init(struct nvk_device *dev,
  static VkResult
  nvk_image_plane_alloc_va(struct nvk_device *dev,
                           const struct nvk_image *image,
@@ -2910,7 +2954,7 @@ index 0ba9c29ab4ff3abfb788516f1a3838633502d491..520df444f928b0a042b3852da024fea2
  {
     assert(plane->va == NULL);
     VkResult result;
-@@ -1224,12 +1225,23 @@ nvk_image_plane_alloc_va(struct nvk_device *dev,
+@@ -1224,21 +1238,36 @@ nvk_image_plane_alloc_va(struct nvk_device *dev,
     assert(sparse_bound || !sparse_resident);
  
     if (sparse_bound || plane->nil.pte_kind) {
@@ -2935,8 +2979,14 @@ index 0ba9c29ab4ff3abfb788516f1a3838633502d491..520df444f928b0a042b3852da024fea2
 +      const uint64_t va_size_B = va_offset_B + plane_size_B;
  
        result = nvkmd_dev_alloc_va(dev->nvkmd, &dev->vk.base,
-                                   va_flags, plane->nil.pte_kind,
-@@ -1238,7 +1250,7 @@ nvk_image_plane_alloc_va(struct nvk_device *dev,
+-                                  va_flags, plane->nil.pte_kind,
++                                  va_flags,
++                                  image->is_compressed &&
++                                  plane != &image->stencil_copy_temp
++                                     ? plane->nil.compressed_pte_kind
++                                     : plane->nil.pte_kind,
+                                   va_size_B, va_align_B,
+                                   0 /* fixed_addr */, &plane->va);
        if (result != VK_SUCCESS)
           return result;
  
@@ -2945,7 +2995,7 @@ index 0ba9c29ab4ff3abfb788516f1a3838633502d491..520df444f928b0a042b3852da024fea2
     }
  
     return VK_SUCCESS;
-@@ -1310,13 +1322,14 @@ nvk_CreateImage(VkDevice _device,
+@@ -1310,13 +1339,14 @@ nvk_CreateImage(VkDevice _device,
     if (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
        for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -2962,11 +3012,33 @@ index 0ba9c29ab4ff3abfb788516f1a3838633502d491..520df444f928b0a042b3852da024fea2
           if (result != VK_SUCCESS)
              goto fail;
        }
-@@ -1657,13 +1670,16 @@ nvk_image_plane_bind(struct nvk_device *dev,
+@@ -1404,7 +1434,8 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
+              image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR) {
+             dedicated->prefersDedicatedAllocation = true;
+             dedicated->requiresDedicatedAllocation = true;
+-         } else if (image->can_compress) {
++         } else if (image->can_compress &&
++                    pdev->nvkmd->kmd_info.has_alloc_tiled) {
+             /* We need dedicated allocations as compressed images have to be
+              * pinned to VRAM due to nouveau, and we can't have a separate
+              * memory type that's pinned and non evictable due to the Vulkan API
+@@ -1653,17 +1684,27 @@ nvk_image_plane_bind(struct nvk_device *dev,
+    const bool not_shared = !(mem->mem->flags & NVKMD_MEM_SHARED);
+ 
+    if (plane->nil.pte_kind != 0) {
+-      if (mem->dedicated_image == image && image->can_compress && not_shared) {
++      const bool has_alloc_tiled =
++         nvk_device_physical(dev)->nvkmd->kmd_info.has_alloc_tiled;
++      if (mem->dedicated_image == image && image->can_compress && not_shared &&
++          has_alloc_tiled) {
           image->is_compressed = true;
           plane->addr = mem->mem->va->addr + offset_B;
        } else {
 -         VkResult result = nvk_image_plane_alloc_va(dev, image, plane);
++         if (!has_alloc_tiled)
++            image->is_compressed = image->can_compress && not_shared &&
++                                   (mem->mem->flags & NVKMD_MEM_VRAM);
++
 +         VkResult result =
 +            nvk_image_plane_alloc_va(dev, image, plane,
 +                                     mem->mem->va->addr + offset_B);

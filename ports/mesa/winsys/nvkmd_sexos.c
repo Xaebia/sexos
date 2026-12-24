@@ -595,6 +595,12 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    if (want_vram && sexos_vram_alloc(dev, mem, size_B) == SEXOS_NVK_OK)
       s = SEXOS_NVK_OK;
 
+   /* Tells NVK that this is certainly VRAM: only that can be compressed. */
+   if (mem->is_vram)
+      flags = (flags & ~NVKMD_MEM_PLACEMENT_FLAGS) | NVKMD_MEM_VRAM;
+   else
+      flags = (flags & ~NVKMD_MEM_PLACEMENT_FLAGS) | (flags & NVKMD_MEM_GART ? NVKMD_MEM_GART : NVKMD_MEM_LOCAL);
+
    if (!mem->is_vram) {
       simple_mtx_lock(&dev->mem_mutex);
       sexos_nvk_heap_collect(&dev->mem_heap);
@@ -955,7 +961,7 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
       .has_map_fixed = false,
       .has_overmap = false,
       /* Needs compressible page kinds on 64 KiB pages from the service. */
-      .has_compression = false,
+      .has_compression = true,
    };
    pdev->base.bind_align_B = SEXOS_NVK_PAGE;
 
