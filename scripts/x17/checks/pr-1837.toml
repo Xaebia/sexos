@@ -15,5 +15,5 @@ forbid = ['(?i)panic', 'app\.permissions\.timeout']
 [[step]]
 send = "hw files.fs.reply"
 wait = 6
-expect = []
+expect = ['lines from']
 forbid = ['(?i)panic', 'files\.fs\.reply\.lost', 'pdx\.reply\.denied.*reason=no_obligation']
