@@ -200,6 +200,19 @@ def main():
     assert shown>=5,f'the clip ended after {shown} pictures'
    finally:
     print(f'[prism.gate] the clip was asked for with: {ranges[:12]} ({len(ranges)} asks)',flush=True);time.sleep(1);shot('prism-video')
+   # A real site over HTTP/2, told only (the open web is not this gate's to pass or fail):
+   # Wikipedia answers a browser that speaks only HTTP/1.1 with "we suspect this request is automated".
+   n=len(t())
+   try:
+    shut();n=len(t());g['focus'](153);time.sleep(.5)
+    typed(q,'run +net prism https://en.wikipedia.org/wiki/Microkernel')
+    q.key('ret')
+    title=g['wait'](r'\[prism\.title\] ([^\n]*)\n',n,150)[1];time.sleep(8);shot('prism-wikipedia')
+    print(f'[prism.gate] the open web: Wikipedia gave the title "{title}"',flush=True)
+   except Exception as e:
+    print(f'[prism.gate] the open web: no title from Wikipedia ({type(e).__name__}); not counted',flush=True)
+   seen=[l[:200] for l in t()[n:].split('\n') if '[net.tls.agreed]' in l or '[prism.loaded]' in l or '[prism.failed]' in l or 'automated' in l]
+   print('[prism.gate] the open web said:\n'+'\n'.join(seen[:14]),flush=True)
    text=t()[s:];assert '[std.abort]' not in text and 'KERNEL PANIC' not in text and 'KERNEL PAGE FAULT' not in text and 'panicked' not in text,'a fault after the checks passed'
   except Exception as e:
    time.sleep(2);shot('prism-failed');said=''.join(l+'\n' for l in t()[s:].split('\n') if keep.search(l) and '[app.program.code]' not in l and 'eligible=1' not in l)[-8000:]

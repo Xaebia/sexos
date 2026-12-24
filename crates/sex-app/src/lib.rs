@@ -3261,6 +3261,35 @@ pub mod net {
         /// Files has authorized this flow for it.
         secret: Option<(alloc::string::String, bool)>,
         timing: ExchangeTiming,
+        /// HTTP/2 is offered when the connection is encrypted (`prefer_h2`).
+        h2_want: bool,
+        /// The HTTP/2 connection, once the site chose it: its one stream, whether the
+        /// reply is handed on in chunks, and what is still to be sent (acknowledgements,
+        /// window updates).
+        h2: Option<H2>,
+    }
+    /// An exchange's HTTP/2 side. The reply is handed on in HTTP/1.1's shape (a head,
+    /// then a body by length or in chunks), so everything that reads replies stays as is.
+    struct H2 { client: sex_http::h2::Client, stream: u32, chunked: bool, bodiless: bool, ended: bool, out: alloc::vec::Vec<u8> }
+    /// `request` (HTTP/1.1 bytes as `sex_fetch::encode` writes them) as an HTTP/2 request on `client`.
+    fn h2_request(client: &mut sex_http::h2::Client, request: &[u8], tls: bool) -> Option<u32> {
+        let head_end = find(request, b"\r\n\r\n")?;
+        let head = core::str::from_utf8(&request[..head_end]).ok()?;
+        let body = &request[head_end + 4..];
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next()?.split(' ');
+        let (method, path) = (first.next()?, first.next()?);
+        let mut authority = "";
+        let mut headers: alloc::vec::Vec<(alloc::string::String, &str)> = alloc::vec::Vec::new();
+        for line in lines {
+            let (name, value) = line.split_once(':')?;
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("host") { authority = value; continue; }
+            headers.push((name.to_ascii_lowercase(), value));
+        }
+        let list: alloc::vec::Vec<(&[u8], &[u8])> = headers.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+        let scheme: &[u8] = if tls { b"https" } else { b"http" };
+        client.request(method.as_bytes(), scheme, authority.as_bytes(), path.as_bytes(), &list, if body.is_empty() { None } else { Some(body) }).ok()
     }
     #[path = "net_exchange_timing.rs"]
     mod exchange_timing;
@@ -3340,6 +3369,51 @@ pub mod net {
         }
         /// Kept for callers written before setup became stepwise; the same as `start`.
         pub fn start_patiently(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Exchange, Error> { Self::start(window, req, cookie, max) }
+        /// Offers HTTP/2 when this exchange makes a new encrypted connection, and speaks
+        /// it if the site chooses it (sites such as Wikipedia turn away a browser that
+        /// only speaks HTTP/1.1). The reply reads the same either way. One request per
+        /// connection for now: an HTTP/2 connection is closed when its reply ends.
+        pub fn prefer_h2(mut self) -> Exchange { self.h2_want = self.tls && self.secret.is_none(); self }
+        /// True once the site chose HTTP/2 for this exchange.
+        pub fn is_h2(&self) -> bool { self.h2.is_some() }
+        /// Takes what the HTTP/2 connection made of the bytes that came: the head and the
+        /// body go to `raw` in HTTP/1.1's shape. An error when the stream or connection broke.
+        fn h2_take(&mut self, bytes: &[u8]) -> Result<(), Error> {
+            use sex_http::h2::Event;
+            let Some(h) = self.h2.as_mut() else { return Ok(()) };
+            h.client.receive(bytes).map_err(|_| Error::Failed)?;
+            while let Some(event) = h.client.event() {
+                match event {
+                    Event::Headers { stream, status, headers, trailers: false } if stream == h.stream && status >= 200 => {
+                        h.bodiless = self.get_head || status == 204 || status == 304;
+                        let length = headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(b"content-length"));
+                        h.chunked = !length && !h.bodiless;
+                        self.raw.extend_from_slice(alloc::format!("HTTP/1.1 {} OK\r\n", status).as_bytes());
+                        for (n, v) in &headers {
+                            if n.first() == Some(&b':') || n.eq_ignore_ascii_case(b"transfer-encoding") || n.eq_ignore_ascii_case(b"connection") { continue; }
+                            self.raw.extend_from_slice(n); self.raw.extend_from_slice(b": "); self.raw.extend_from_slice(v); self.raw.extend_from_slice(b"\r\n");
+                        }
+                        if h.chunked { self.raw.extend_from_slice(b"transfer-encoding: chunked\r\n"); }
+                        self.raw.extend_from_slice(b"\r\n");
+                    }
+                    Event::Data { stream, bytes } if stream == h.stream && !h.bodiless => {
+                        if h.chunked { if bytes.is_empty() { continue; } self.raw.extend_from_slice(alloc::format!("{:x}\r\n", bytes.len()).as_bytes()); }
+                        self.raw.extend_from_slice(&bytes);
+                        if h.chunked { self.raw.extend_from_slice(b"\r\n"); }
+                    }
+                    Event::End { stream } if stream == h.stream => {
+                        if h.chunked { self.raw.extend_from_slice(b"0\r\n\r\n"); }
+                        h.ended = true;
+                    }
+                    Event::Reset { stream, .. } if stream == h.stream => return Err(Error::Failed),
+                    Event::GoAway { last, .. } if last < h.stream => return Err(Error::Failed),
+                    _ => {}
+                }
+            }
+            let more = h.client.output();
+            h.out.extend_from_slice(&more);
+            Ok(())
+        }
         fn raw(window: &mut Window, host: &str, port: u16, tls: bool, out: alloc::vec::Vec<u8>, get_head: bool, cap: usize, max: usize) -> Result<Exchange, Error> {
             if host.is_empty() || host.len() > 253 { return Err(Error::Address); }
             forget_stale(window);
@@ -3353,7 +3427,7 @@ pub mod net {
                 head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup, host: alloc::string::String::from(host), port, tls, out, addresses: [None; 2], trying: 0, connect_at: 0,
                 reused: kept.is_some(), body_end: None, drained: 0, secret: None,
-                timing: ExchangeTiming::new(exchange_phase(setup), now) })
+                timing: ExchangeTiming::new(exchange_phase(setup), now), h2_want: false, h2: None })
         }
         /// A kept connection that failed before any reply byte: the site had closed it.
         /// Start over on a new one (as browsers do), once.
@@ -3438,11 +3512,20 @@ pub mod net {
                 }
                 Setup::Tls { asked: false } => {
                     region()?[..self.host.len()].copy_from_slice(self.host.as_bytes());
-                    ok(call_on(window, flow, w::TLS_START, self.host.len() as u64)?)?;
+                    let offer = if self.h2_want && self.secret.is_none() { w::TLS_ALPN_H2_FLAG } else { 0 };
+                    ok(call_on(window, flow, w::TLS_START, self.host.len() as u64 | offer)?)?;
                     self.setup = Setup::Tls { asked: true };
                 }
                 Setup::Tls { asked: true } => match ok(call_on(window, flow, w::TLS_STAGE, 0)?)? {
-                    w::TLS_READY => self.setup = Setup::Send { at: 0 },
+                    w::TLS_READY => {
+                        if self.h2_want && self.secret.is_none() && ok(call_on(window, flow, w::TLS_ALPN, 0)?)? & 0xff == w::ALPN_H2 {
+                            let mut client = sex_http::h2::Client::new();
+                            let stream = h2_request(&mut client, &self.out, true).ok_or(Error::Address)?;
+                            self.out = client.output();
+                            self.h2 = Some(H2 { client, stream, chunked: false, bodiless: false, ended: false, out: alloc::vec::Vec::new() });
+                        }
+                        self.setup = Setup::Send { at: 0 }
+                    }
                     w::TLS_HANDSHAKE => moved = false,
                     w::TLS_FAILED_CERTIFICATE => return Err(Error::Certificate),
                     _ => return Err(Error::Secure),
@@ -3548,6 +3631,15 @@ pub mod net {
             }
             let room = self.cap.saturating_sub(self.raw.len() + self.drained).min(32 * 1024).max(1) as u64;
             let turn = Turn::take();
+            // What HTTP/2 owes the site (acknowledgements, window updates) goes first.
+            if let Some(h) = self.h2.as_mut().filter(|h| !h.out.is_empty()) {
+                let sent = region().and_then(|region| {
+                    let n = h.out.len().min(region.len());
+                    region[..n].copy_from_slice(&h.out[..n]);
+                    call_on(window, self.flow, w::SEND, n as u64).and_then(ok)
+                });
+                match sent { Ok(took) => { h.out.drain(..(took as usize).min(h.out.len())); } Err(e) => { drop(turn); self.cancel(window); return Err(e); } }
+            }
             let k = match call_on(window, self.flow, w::RECEIVE, room).and_then(ok) {
                 Ok(k) => k as usize,
                 Err(_) if self.reused && self.raw.is_empty() => { self.fresh(window)?; return Ok(false); }
@@ -3558,11 +3650,18 @@ pub mod net {
                 self.timing.first_byte(sex_pdx::get_ticks());
                 let take = k.min(self.cap.saturating_sub(self.raw.len() + self.drained));
                 let region = region().map_err(|e| { self.cancel(window); e })?;
-                self.raw.extend_from_slice(&region[..take]);
-                drop(turn);
+                if self.h2.is_some() {
+                    let came = region[..k].to_vec();
+                    drop(turn);
+                    if let Err(e) = self.h2_take(&came) { self.cancel(window); return Err(e); }
+                } else {
+                    self.raw.extend_from_slice(&region[..take]);
+                    drop(turn);
+                }
                 self.began = sex_pdx::get_ticks();
                 self.idle = 0;
-                if self.raw.len() + self.drained >= self.cap || self.enough() { self.end(window); }
+                let ended = self.h2.as_ref().is_some_and(|h| h.ended);
+                if self.raw.len() + self.drained >= self.cap || (!self.raw.is_empty() && self.enough()) || ended { self.end(window); }
                 return Ok(self.whole);
             }
             self.empty += 1;
@@ -3585,7 +3684,7 @@ pub mod net {
             self.whole = true;
             // Keep the connection when the reply ended exactly where its framing said and
             // the site keeps it open; otherwise let it go.
-            let keep = !self.peer_done && self.head_end.is_some_and(|h| self.body_end.is_some_and(|b| h + b == self.raw.len() + self.drained))
+            let keep = self.h2.is_none() && !self.peer_done && self.head_end.is_some_and(|h| self.body_end.is_some_and(|b| h + b == self.raw.len() + self.drained))
                 && sex_fetch::parse_head(&self.raw).ok().flatten().is_some_and(|(head, _)| head.keeps_connection(self.raw.starts_with(b"HTTP/1.0")));
             if keep {
                 let idle = idle_flows();
@@ -3664,7 +3763,7 @@ pub mod net {
                 head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup: Setup::Up, host: alloc::string::String::from(host), port, tls, out: first, addresses: [None; 2], trying: 0, connect_at: 0,
                 reused: false, body_end: None, drained: 0, secret: None,
-                timing: ExchangeTiming::new(ExchangePhase::Up, now) };
+                timing: ExchangeTiming::new(ExchangePhase::Up, now), h2_want: false, h2: None };
             Ok(Duplex { ex, sent_first: false })
         }
         /// True once connected and the first bytes are sent.

@@ -203,7 +203,8 @@ impl Net {
             let request = Request { method: &ask.method, url: &ask.url, headers: &headers, body: &ask.body, trusted_origin: true, referrer: referrer.as_deref() };
             self.started += 1;
             self.moved = true;
-            match Exchange::start(window, &request, cookie.as_deref(), MAX_BODY) {
+            // HTTP/2 where the site has it: some sites turn away a browser that only speaks HTTP/1.1.
+            match Exchange::start(window, &request, cookie.as_deref(), MAX_BODY).map(Exchange::prefer_h2) {
                 Ok(ex) => self.going.push(Going { load: ask.load, url, ex, told_head: false, streamed: false, seen: 0, key: fits.then(|| ask.url.clone()), asking_again: !again.is_empty(), served: false, keep: None, total: None }),
                 Err(e) => self.fail(ask.load, e),
             }
