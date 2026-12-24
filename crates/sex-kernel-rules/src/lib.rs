@@ -20,6 +20,7 @@ pub mod scheduler_deadline;
 pub mod scheduler_queue;
 pub mod self_wait;
 pub mod task_ownership;
+pub mod tsc_deadline_rules;
 pub mod va_allocator;
 pub mod views_rules;
 pub mod world_leaf;
