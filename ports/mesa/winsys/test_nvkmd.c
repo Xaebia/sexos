@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* nvkmd.c prints command buffers under NVK_DEBUG=push only. */
 void
@@ -29,6 +30,14 @@ __vk_errorf(const void *obj, VkResult error, const char *file, int line, const c
    (void)obj; (void)file; (void)line; (void)format;
    return error;
 }
+/* What Mesa's job queue wants from the parts of util this test leaves out. */
+#include "util/u_cpu_detect.h"
+#include "util/u_process.h"
+struct _util_cpu_caps_state_t _util_cpu_caps_state = { .detect_done = 1 };
+void _util_cpu_detect_once(void);
+void _util_cpu_detect_once(void) {}
+const char *util_get_process_name(void) { return "test"; }
+
 static unsigned device_lost;
 VkResult
 _vk_device_set_lost(struct vk_device *device, const char *file, int line, const char *msg, ...)
@@ -432,6 +441,27 @@ int main(void)
    assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
    assert(((const uint8_t *)again_map)[0] == 0 && ((const uint8_t *)again_map)[(1u << 20) - 1] == 0);
    nvkmd_mem_unref(again);
+
+   /* The same every frame, as a Direct3D layer does it, with the washer at any
+    * stage: not begun, busy, done. The memory is always zero. */
+   for (unsigned round = 0; round < 200; round++) {
+      struct nvkmd_mem *m[2];
+      const uint64_t bytes = round % 3 == 2 ? 512u << 10 : 4u << 20;
+      for (unsigned k = 0; k < 2; k++) {
+         assert(nvkmd_dev_alloc_mem(dev, NULL, bytes, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &m[k]) == VK_SUCCESS);
+         void *map;
+         assert(nvkmd_mem_map(m[k], NULL, NVKMD_MEM_MAP_RDWR, NULL, &map) == VK_SUCCESS);
+         const uint64_t *w = map;
+         uint64_t any = 0;
+         for (uint64_t i = 0; i < bytes / 8; i++) any |= w[i];
+         assert(any == 0);
+         memset(map, 0x5a, bytes);
+      }
+      nvkmd_mem_unref(m[0]);
+      nvkmd_mem_unref(m[1]);
+      if (round % 4)
+         usleep(round % 4 * 200);
+   }
 
    /* Large device-local memory nobody maps lives in VRAM, 16 MiB a piece;
     * short of VRAM it falls back to system memory, giving every piece back. */

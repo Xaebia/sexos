@@ -37,7 +37,7 @@ MESA_DEF = -std=gnu11 -DHAVE_ENDIAN_H -D_GNU_SOURCE -DHAVE_SECURE_GETENV -DHAVE_
 MESA_UTIL = nouveau/vulkan/nvkmd/nvkmd.c util/vma.c util/os_time.c vulkan/runtime/vk_sync.c \
   util/simple_mtx.c util/u_call_once.c c11/impl/threads_posix.c c11/impl/time.c util/rb_tree.c util/futex.c \
   util/cache_ops_null.c vulkan/runtime/vk_sync_dummy.c vulkan/runtime/vk_sync_binary.c \
-  vulkan/runtime/vk_sync_timeline.c util/cnd_monotonic.c
+  vulkan/runtime/vk_sync_timeline.c util/cnd_monotonic.c util/u_queue.c util/u_thread.c
 check-mesa:
 	mkdir -p $(OUT)
 	$(CC) $(MESA_DEF) -g -O1 -Wall -Werror -Wno-unused-parameter -Wno-unused-function $(SANITIZE) $(MESA_INC) \
