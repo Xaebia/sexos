@@ -252,6 +252,23 @@ impl Service {
         self.tls_cache = tls_cache;
     }
     pub fn busy(&self) -> bool { self.slots.iter().any(|s| s.tls.is_some()) || self.secure_resolve.is_some() }
+    /// Whether any open-internet flow (plain HTTP or TLS) or lookup needs prompt
+    /// servicing. Idle listeners and quiet keep-alive flows return `false` so an
+    /// idle Wi-Fi link still enters `WIFI_IDLE_TICKS`.
+    pub fn active(&self, engine: &Engine<'_>, now: u64) -> bool {
+        if self.secure_resolve.is_some()
+            || self.resolving.is_some_and(|(_, at)| now.saturating_sub(at) < RESOLVE_HOLD_TICKS)
+        {
+            return true;
+        }
+        self.slots.iter().enumerate().any(|(i, s)| {
+            s.owner.is_some() && (
+                s.out_at < s.out_len
+                    || s.tls.as_ref().is_some_and(|t| t.stage() == Stage::Handshake)
+                    || engine.open_flow_active(i)
+            )
+        })
+    }
     fn pump_secure_resolve(&mut self, engine: &mut Engine<'static>) {
         let Some(mut sr) = self.secure_resolve.take() else { return };
         let flow = sr.flow;
