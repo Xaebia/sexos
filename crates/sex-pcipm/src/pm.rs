@@ -146,3 +146,61 @@ pub fn set_state<C: Config + ?Sized>(c: &mut C, f: Bdf, to: u8, saved: &mut Opti
     }
     Ok(t)
 }
+
+/// Outcome of one function in [`apply_barrier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome { Unchanged, Changed(u8), Skipped, Stuck(u8) }
+
+/// One function's requested D-state transition in [`apply_barrier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry { pub bdf: Bdf, pub to: u8, pub outcome: Outcome, cap: u16 }
+impl Entry {
+    pub const fn new(bdf: Bdf, to: u8) -> Self {
+        let (outcome, cap) = (Outcome::Skipped, 0);
+        Self { bdf, to, outcome, cap }
+    }
+    pub const fn changed(self) -> bool { matches!(self.outcome, Outcome::Changed(_)) }
+}
+
+/// Summary of a 2-wave parallel power barrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarrierReport { pub endpoints: usize, pub bridges: usize, pub waits: usize }
+
+/// Topological 2-wave parallel power barrier: Wave 1 transitions endpoints (header type 0)
+/// back-to-back with one shared 10 ms wait; Wave 2 transitions bridges / root ports
+/// (header type 1) back-to-back with one shared 10 ms wait (never powering a bridge off
+/// before its child).
+pub fn apply_barrier<C: Config + ?Sized>(c: &mut C, entries: &mut [Entry]) -> BarrierReport {
+    let (mut counts, mut waits, mask) = ([0; 2], 0, !(PMCSR_STATE | PMCSR_PME_STATUS));
+    for hdr_type in 0..2u8 {
+        let mut written = 0usize;
+        for i in 0..entries.len() {
+            let (bdf, to) = (entries[i].bdf, entries[i].to);
+            if hdr_type == 0 { entries[i] = Entry::new(bdf, to); }
+            let ok = (to == D0 || to == D3HOT) && !entries[..i].iter().any(|e| e.bdf == bdf);
+            if !ok || c.read(bdf, 0) as u16 == u16::MAX || (c.read(bdf, reg::HEADER) >> 16) & 0x7F != hdr_type as u32 { continue; }
+            let Some(at) = find_cap(c, bdf, reg::CAP_PM) else { continue };
+            let e = &mut entries[i];
+            match c.read(bdf, at + PMCSR) {
+                u32::MAX => {}
+                csr if (csr & PMCSR_STATE) as u8 == to => e.outcome = Outcome::Unchanged,
+                csr => {
+                    c.write(bdf, at + PMCSR, (csr & mask) | to as u32);
+                    (e.outcome, e.cap) = (Outcome::Changed((csr & PMCSR_STATE) as u8), at);
+                    written += 1;
+                }
+            }
+        }
+        if written > 0 {
+            waits += 1;
+            c.delay_us(D3HOT_DELAY_US);
+            for e in entries.iter_mut().filter(|e| e.cap != 0) {
+                let now = (c.read(e.bdf, e.cap + PMCSR) & PMCSR_STATE) as u8;
+                e.cap = 0;
+                if now == e.to { counts[hdr_type as usize] += 1; } else { e.outcome = Outcome::Stuck(now); }
+            }
+        }
+    }
+    let [endpoints, bridges] = counts;
+    BarrierReport { endpoints, bridges, waits }
+}
