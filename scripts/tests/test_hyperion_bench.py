@@ -118,11 +118,28 @@ class HyperionBenchSchemaAndValidationTests(unittest.TestCase):
         with self.assertRaises(bench.BenchError):
             bench.load_report(self.tmp_path / "missing.json")
 
-        # Wrong schema_version
-        bad_ver = _sample_report()
-        bad_ver["schema_version"] = 999
+        # Wrong schema_version (including boolean True == 1)
+        for bad_sv in (999, True, False, "1", None):
+            with self.subTest(bad_sv=bad_sv):
+                bad_ver = _sample_report()
+                bad_ver["schema_version"] = bad_sv
+                with self.assertRaises(bench.BenchError):
+                    bench.validate_report(bad_ver)
+
+        # Non-object optional metadata sections (repo / environment / corpus)
+        for section in ("repo", "environment", "corpus"):
+            for bad_obj in (None, [], "bad", 42):
+                with self.subTest(section=section, bad_obj=bad_obj):
+                    bad_sec = _sample_report()
+                    bad_sec[section] = bad_obj
+                    with self.assertRaises(bench.BenchError):
+                        bench.validate_report(bad_sec)
+
+        # Out-of-order quantiles (min > p50 or p50 > p99)
+        bad_order = _sample_report()
+        bad_order["metrics"]["html_parse_us"]["min"] = 9999.0
         with self.assertRaises(bench.BenchError):
-            bench.validate_report(bad_ver)
+            bench.validate_report(bad_order)
 
         # Missing required metric
         missing_metric = _sample_report()
@@ -190,14 +207,16 @@ class HyperionBenchComparisonTests(unittest.TestCase):
         base = _sample_report()
         # +15.0% exact boundary -> PASS (exit 0)
         at_limit = copy.deepcopy(base)
-        at_limit["metrics"]["layout_in_us"]["p50"] = round(
-            base["metrics"]["layout_in_us"]["p50"] * 1.15, 3
-        )
+        for stat in ("min", "mean", "p50", "p99"):
+            at_limit["metrics"]["layout_in_us"][stat] = round(
+                base["metrics"]["layout_in_us"][stat] * 1.15, 3
+            )
         # +15.1% -> FAIL (exit 1)
         over_limit = copy.deepcopy(base)
-        over_limit["metrics"]["layout_in_us"]["p50"] = round(
-            base["metrics"]["layout_in_us"]["p50"] * 1.151, 3
-        )
+        for stat in ("min", "mean", "p50", "p99"):
+            over_limit["metrics"]["layout_in_us"][stat] = round(
+                base["metrics"]["layout_in_us"][stat] * 1.151, 3
+            )
 
         base_path = self.tmp_path / "base.json"
         ok_path = self.tmp_path / "ok.json"
@@ -238,13 +257,45 @@ class HyperionBenchComparisonTests(unittest.TestCase):
         self.assertIn("layout_in_us", out_buf2.getvalue())
 
         # Malformed baseline via CLI returns exit code 2 (fail-closed)
-        broken = self.tmp_path / "broken.json"
-        broken.write_text("[]", encoding="utf-8")
-        err_buf = io.StringIO()
-        with contextlib.redirect_stderr(err_buf):
-            rc_err = bench.main(["--from-json", str(ok_path), "--compare", str(broken)])
-        self.assertEqual(rc_err, 2)
-        self.assertIn("Malformed baseline", err_buf.getvalue())
+        for name, payload_str in (
+            ("broken.json", "[]"),
+            ("bool_sv.json", json.dumps({**_sample_report(), "schema_version": True})),
+            ("null_repo.json", json.dumps({**_sample_report(), "repo": None})),
+        ):
+            with self.subTest(case=name):
+                broken = self.tmp_path / name
+                broken.write_text(payload_str, encoding="utf-8")
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_err = bench.main(["--from-json", str(ok_path), "--compare", str(broken)])
+                self.assertEqual(rc_err, 2)
+                self.assertIn("Malformed baseline", err_buf.getvalue())
+
+    def test_catastrophic_3000x_regression_no_value_error_and_exits_1(self) -> None:
+        base = _sample_report()
+        catastrophic = copy.deepcopy(base)
+        for stat in ("min", "mean", "p50", "p99"):
+            catastrophic["metrics"]["layout_in_us"][stat] = round(
+                base["metrics"]["layout_in_us"][stat] * 3500.0, 3
+            )
+
+        comp = bench.compare_reports(base, catastrophic, max_regression_pct=15.0)
+        self.assertFalse(comp["passed"])
+        self.assertEqual(comp["regressed_metrics"], ["layout_in_us"])
+        self.assertGreater(comp["geomean_speedup"], 0.0)
+        self.assertLess(comp["geomean_speedup"], 1.0)
+
+        base_path = self.tmp_path / "base3k.json"
+        cat_path = self.tmp_path / "cat3k.json"
+        base_path.write_text(json.dumps(base), encoding="utf-8")
+        cat_path.write_text(json.dumps(catastrophic), encoding="utf-8")
+
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = bench.main(["--from-json", str(cat_path), "--compare", str(base_path)])
+        self.assertEqual(rc, 1)
+        self.assertIn("REGRESSION", out_buf.getvalue())
+        self.assertIn("layout_in_us", out_buf.getvalue())
 
 
 class HyperionBenchSvgTests(unittest.TestCase):
@@ -278,6 +329,23 @@ class HyperionBenchSvgTests(unittest.TestCase):
         full_text_s = "".join(root_s.itertext())
         for key in bench.METRIC_KEYS:
             self.assertIn(key, full_text_s)
+
+    def test_svg_short_bar_places_label_outside_in_light_ink_on_10x_speedup(self) -> None:
+        base = _sample_report({"css_styles_warm_us": 40000.0})
+        fast = _sample_report({"css_styles_warm_us": 4000.0})  # 10x speedup -> short bar (~43px)
+        svg_cmp = bench.render_svg(current=fast, baseline=base)
+        root = ET.fromstring(svg_cmp)
+
+        target_label = "4,000.0 us (4.00 ms)"
+        matched = [
+            el for el in root.iter()
+            if el.tag.endswith("text") and (el.text or "") == target_label
+        ]
+        self.assertEqual(len(matched), 1)
+        el = matched[0]
+        # Bar starts at x=300, width=43.0 -> label must sit to the right (x >= 343) in light ink
+        self.assertGreaterEqual(float(el.attrib["x"]), 343.0)
+        self.assertEqual(el.attrib["fill"], "#e6edf3")
 
 
 class HyperionBenchEndToEndSmokeTests(unittest.TestCase):
