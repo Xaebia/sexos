@@ -38,6 +38,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        ref: master
         fetch-depth: 0
     - name: Classify PR and write dry-run receipt
       env:
@@ -49,11 +50,18 @@ jobs:
           echo "invalid PR number: $PR_NUM" >&2
           exit 1
         fi
-        git fetch -q origin "refs/pull/${PR_NUM}/head:refs/remotes/origin/pr-${PR_NUM}"
+        if ! [[ "$BASE_REF" =~ ^[A-Za-z0-9._/@+\-]+$ ]] || [[ "$BASE_REF" == -* ]] || [[ "$BASE_REF" == *..* ]]; then
+          echo "invalid BASE_REF: $BASE_REF" >&2
+          exit 1
+        fi
+        git fetch -q origin -- "refs/pull/${PR_NUM}/head:refs/remotes/origin/pr-${PR_NUM}"
         base="$BASE_REF"
         if ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
-          git fetch -q origin "$base" || true
-          base="origin/master"
+          if git fetch -q origin -- "$base" 2>/dev/null && git rev-parse --verify "FETCH_HEAD^{commit}" >/dev/null 2>&1; then
+            base="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          else
+            base="origin/master"
+          fi
         fi
         check_args=()
         if git cat-file -e "refs/remotes/origin/pr-${PR_NUM}:scripts/x17/checks/pr-${PR_NUM}.toml" 2>/dev/null; then

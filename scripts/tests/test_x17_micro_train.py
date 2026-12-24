@@ -71,13 +71,18 @@ class KernelTruthCrossCheckTest(unittest.TestCase):
         if 'SADDLE_PD' in init_src:
             captured_pds.add(54)
 
-        configured_pds = {pd for _name, pd in m.HOT_SWAPPABLE_SERVERS.values()}
+        all_kernel_servers = dict(m.HOT_SWAPPABLE_SERVERS)
+        all_kernel_servers.update(m.TETHER_TRANSPORT_SERVERS)
+        configured_pds = {pd for _name, pd in all_kernel_servers.values()}
         self.assertEqual(configured_pds, captured_pds)
-        self.assertEqual(len(m.HOT_SWAPPABLE_SERVERS), 13)
+        self.assertEqual(len(all_kernel_servers), 13)
+        self.assertEqual(len(m.HOT_SWAPPABLE_SERVERS), 12)
+        self.assertIn('servers/sexnet', m.TETHER_TRANSPORT_SERVERS)
+        self.assertNotIn('servers/sexnet', m.HOT_SWAPPABLE_SERVERS)
 
         # Every configured server name must be accepted by sex_pdx::crash_log::server_pd_by_name.
         fn_body = crash_src.split('pub fn server_pd_by_name', 1)[1].split('\n}', 1)[0]
-        for server_name, pd in m.HOT_SWAPPABLE_SERVERS.values():
+        for server_name, pd in all_kernel_servers.values():
             self.assertRegex(
                 fn_body,
                 rf'"{re.escape(server_name)}"[^=]*=>\s*Some\({pd}\)',
@@ -88,13 +93,15 @@ class KernelTruthCrossCheckTest(unittest.TestCase):
         self.assertIn('servers/sexuvc', m.NON_HOT_RESTARTABLE_SERVERS)
         self.assertNotIn('servers/sexuvc', m.HOT_SWAPPABLE_SERVERS)
 
-    def test_workflow_is_read_only_and_opt_in(self):
+    def test_workflow_is_read_only_opt_in_and_pinned_to_master(self):
         wf = (REPO / '.github/workflows/x17-micro-train.yml').read_text(encoding='utf-8')
         self.assertIn('workflow_dispatch:', wf)
         self.assertIn('types: [labeled]', wf)
         self.assertIn("github.event.label.name == 'x17-micro-train'", wf)
         self.assertIn('contents: read', wf)
         self.assertNotIn('contents: write', wf)
+        self.assertIn('ref: master', wf)
+        self.assertIn('git fetch -q origin -- "$base"', wf)
         self.assertIn('--dry-run', wf)
         self.assertNotIn('x17-train.yml', wf)
         self.assertNotIn('merge_group', wf)
@@ -144,7 +151,7 @@ class ClassifierTest(unittest.TestCase):
         self.assertTrue(bc['elf_path'].endswith('/x86_64-sex-std/release/pdf'))
 
     def test_server_preserves_sexos_build_spec_rustflags(self):
-        res = self.classify(['servers/sexfiles/src/main.rs'])
+        res = self.classify(['servers/cufflinks/src/main.rs'])
         self.assertEqual(res['classification'], 'MICRO_TRAIN')
         bc = self.m.build_command_for_target(res['targets'][0], Path('/tmp/t'), repo_root=REPO)
         self.assertIn('build-std=core,compiler_builtins,alloc', ' '.join(bc['argv']))
@@ -153,11 +160,11 @@ class ClassifierTest(unittest.TestCase):
         self.assertFalse(bc['needs_std_src'])
 
     def test_multiple_targets_sorted_servers_by_pd_then_programs(self):
-        res = self.classify(['apps/pdf/src/main.rs', 'servers/sexnet/src/main.rs', 'servers/sexbell/src/main.rs'])
+        res = self.classify(['apps/pdf/src/main.rs', 'servers/sexacpi/src/main.rs', 'servers/sexbell/src/main.rs'])
         self.assertEqual(res['classification'], 'MICRO_TRAIN')
         self.assertEqual([(t['kind'], t['name']) for t in res['targets']], [
             ('server', 'sexbell'),
-            ('server', 'sexnet'),
+            ('server', 'sexacpi'),
             ('program', 'vellum'),
         ])
 
@@ -175,7 +182,7 @@ class ClassifierTest(unittest.TestCase):
             (['tools/sexbuild/src/main.rs'], 'boot_or_firmware'),
             (['Cargo.lock'], 'toolchain_or_manifest'),
             (['Cargo.toml'], 'toolchain_or_manifest'),
-            (['servers/sexbell/Cargo.lock'], 'cargo_lock'),
+            (['servers/sexbell/Cargo.lock'], 'manifest_or_toolchain:Cargo.lock'),
             (['sexos_build_spec.toml'], 'toolchain_or_manifest'),
             (['x86_64-sex.json'], 'toolchain_or_manifest'),
             (['.github/workflows/ci.yml'], 'ci_workflow'),
@@ -188,7 +195,18 @@ class ClassifierTest(unittest.TestCase):
             (['vendor/foo/src/lib.rs'], 'vendor_change'),
             (['scripts/foo.py'], 'scripts_change'),
             (['mystery/file.rs'], 'unknown_path'),
-            (['apps/pdf/build.rs'], 'build_script:apps/pdf'),
+            (['apps/pdf/build.rs'], 'manifest_or_toolchain:build.rs'),
+            (['servers/sexbell/Cargo.toml'], 'manifest_or_toolchain:Cargo.toml'),
+            (['servers/sexbell/.cargo/config.toml'], 'cargo_config'),
+            (['servers/sexbell/build/helper_pin.rs'], 'build_script_dir:servers/sexbell'),
+            (['rust-toolchain'], 'toolchain_or_manifest'),
+            (['rust-toolchain.toml'], 'toolchain_or_manifest'),
+            (['servers/sexnet/src/main.rs'], 'tether_transport:sexnet'),
+            (['servers/sexfiles/src/main.rs'], 'consumed_inputs_coupled:build_sexfiles'),
+            (['apps/moanplug/src/main.rs'], 'sha_pinned_input:build_moanplug'),
+            (['apps/hum/src/main.rs'], 'multi_binary_crate:apps/hum'),
+            (['apps/leather-samples/src/main.rs'], 'multi_binary_crate:apps/leather-samples'),
+            (['apps/web/src/main.rs'], 'multi_binary_crate:apps/web'),
         ]
         for files, expected in cases:
             with self.subTest(files=files):
@@ -244,6 +262,14 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(res_other['classification'], 'FULL_TRAIN')
         self.assertTrue(any('other_pr_check' in r for r in res_other['promote_reasons']))
 
+        # When --pr is omitted with explicit --check, unrelated pr-*.toml must fail closed.
+        res_no_pr = self.m.classify_diff(
+            ['servers/sexbell/src/main.rs', 'scripts/x17/checks/pr-1234.toml'],
+            repo_root=REPO, pr_number=None, check_path=self.valid_check, build_targets=self.targets,
+        )
+        self.assertEqual(res_no_pr['classification'], 'FULL_TRAIN')
+        self.assertTrue(any('other_pr_check:scripts/x17/checks/pr-1234.toml' in r for r in res_no_pr['promote_reasons']))
+
         # Real repo check manifest pr-1684.toml works without explicit --check.
         res_real = self.m.classify_diff(
             ['apps/pdf/src/main.rs', 'scripts/x17/checks/pr-1684.toml'],
@@ -251,6 +277,50 @@ class ClassifierTest(unittest.TestCase):
         )
         self.assertEqual(res_real['classification'], 'MICRO_TRAIN')
         self.assertEqual(res_real['check_file'], 'scripts/x17/checks/pr-1684.toml')
+
+    def test_git_raw_z_catches_symlinks_submodules_and_flag_injection(self):
+        # Symlink mode (120000) and submodule/gitlink mode (160000) fail closed.
+        raw_sym = b':100644 120000 0000000 1111111 M\x00servers/sexbell/src/link.rs\x00'
+        paths, reasons = self.m._parse_git_raw_z(raw_sym)
+        self.assertEqual(paths, ['servers/sexbell/src/link.rs'])
+        self.assertIn('symlink_mode:servers/sexbell/src/link.rs', reasons)
+
+        raw_sub = b':000000 160000 0000000 2222222 A\x00servers/sexbell/sub\x00'
+        paths2, reasons2 = self.m._parse_git_raw_z(raw_sub)
+        self.assertEqual(paths2, ['servers/sexbell/sub'])
+        self.assertIn('submodule_mode:servers/sexbell/sub', reasons2)
+
+        # Rename records include BOTH old and new paths.
+        raw_ren = b':100644 100644 1111111 1111111 R100\x00kernel/src/foo.rs\x00servers/sexbell/src/foo.rs\x00'
+        paths3, _ = self.m._parse_git_raw_z(raw_ren)
+        self.assertEqual(paths3, ['kernel/src/foo.rs', 'servers/sexbell/src/foo.rs'])
+
+        # Git ref flag/range injection fails closed before spawning git.
+        for bad_ref in ('--output=/tmp/pwn', '-n', 'a..b', 'bad ref', 'ref\nname'):
+            with self.subTest(bad_ref=bad_ref):
+                _c, err = self.m.validate_git_ref(bad_ref)
+                self.assertIsNotNone(err)
+                args = make_args(self.m, files=None, git_diff=[bad_ref, 'HEAD'])
+                _paths, freasons = self.m._resolve_changed_files_and_reasons(args, REPO)
+                self.assertTrue(any('invalid_git_ref:' in r for r in freasons))
+
+    def test_copy_file_coupled_crate_is_blocked(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'apps/game').mkdir(parents=True)
+            (root / 'apps/game/Cargo.toml').write_text('[package]\nname = "game"\n[[bin]]\nname = "game"\n')
+            (root / 'sexos_build_spec.toml').write_text(
+                '[[stage]]\nid = "build_game"\naction = "cargo_manifest"\n'
+                'target = "x86_64-sex-app.json"\nmanifest = "apps/game/Cargo.toml"\n'
+                'source_artifact = "target/x86_64-sex-app/release/other"\n'
+                'dest_artifact = "iso_root/programs/other"\n'
+                '[[stage]]\nid = "stage_game"\naction = "copy_file"\n'
+                'src = "target/x86_64-sex-app/release/game"\n'
+                'dst = "iso_root/programs/game"\n'
+            )
+            spec = self.m.load_build_spec(root)
+            self.assertNotIn('apps/game', spec['targets'])
+            self.assertEqual(spec['blocked']['apps/game'], 'copy_file_coupled:apps/game')
 
     def test_path_traversal_and_weird_filenames_fail_closed(self):
         weird = [
@@ -293,14 +363,19 @@ class RunnerTest(unittest.TestCase):
         self.out_dir = self.root / 'out'
         self.check_file = str(REPO / 'scripts/x17/checks/pr-1684.toml')
 
-        # Seed fake built ELFs for sexbell, sexnet, and vellum (pdf).
+        # Seed fake built ELFs for sexbell, sexacpi, and vellum (pdf).
         write_fake_elf(self.target_dir / 'x86_64-sex/release/sexbell', 1024)
-        write_fake_elf(self.target_dir / 'x86_64-sex/release/sexnet', 1024)
+        write_fake_elf(self.target_dir / 'x86_64-sex/release/sexacpi', 1024)
         write_fake_elf(self.target_dir / 'x86_64-sex-std/release/pdf', 2048)
 
         # Seed fake x17-proven baseline ELFs.
         write_fake_elf(self.baseline_dir / 'iso_root/servers/sexbell', 1000)
         write_fake_elf(self.baseline_dir / 'iso_root/programs/vellum', 2000)
+
+        # Seed an initial connected Tether session state.json.
+        (self.tether_dir / 'state.json').write_text(
+            json.dumps({'connected': True, 'session': 'session-old.log', 'started': 100.0})
+        )
 
     def _args(self, **kw):
         defaults = {
@@ -349,13 +424,16 @@ class RunnerTest(unittest.TestCase):
         })
         events = []
 
+        seen_build_env = {}
+
         def fake_runner(argv, env=None, timeout=600, cwd=None):
             if argv[0] == 'cargo':
                 events.append(('build', argv))
+                seen_build_env.update(env or {})
                 return 0, 'ok\n'
             if 'push-server' in argv:
                 events.append(('push-server', argv))
-                return 0, 'hotswap: ok sexbell pd=10\n'
+                return 0, 'hotswap: ok\n'
             if 'push-file' in argv:
                 events.append(('push-file', argv))
                 return 0, 'push-file: ok /bin/vellum\n'
@@ -365,7 +443,7 @@ class RunnerTest(unittest.TestCase):
             raise AssertionError(f'unexpected cmd: {argv}')
 
         rc, rec = self.m.run_micro_train(
-            self._args(files=['servers/sexnet/src/main.rs']),
+            self._args(files=['servers/sexacpi/src/main.rs']),
             repo_root=REPO, runner=fake_runner, waiter=lambda _d, _s: True,
         )
         self.assertEqual(rc, 0)
@@ -373,20 +451,24 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(rec['passed'])
 
         kinds = [e[0] for e in events]
-        # Build -> restore dirty server -> restore dirty program -> push new server -> check
+        # Build -> restore dirty server (+1 swap) -> restore dirty program -> push new server (+1 swap) -> check
         self.assertEqual(kinds, ['build', 'push-server', 'push-file', 'push-server', 'check'])
         self.assertIn(str(self.baseline_dir / 'iso_root/servers/sexbell'), events[1][1])
         self.assertIn(str(self.baseline_dir / 'iso_root/programs/vellum'), events[2][1])
-        self.assertIn('sexnet', events[3][1])
+        self.assertIn('sexacpi', events[3][1])
+        # Non-std builds explicitly unset __CARGO_TESTS_ONLY_SRC_ROOT.
+        self.assertIn('__CARGO_TESTS_ONLY_SRC_ROOT', seen_build_env)
+        self.assertIsNone(seen_build_env['__CARGO_TESTS_ONLY_SRC_ROOT'])
+        # Baseline server restore counted toward swap counter: 2 + 1 (sexbell restore) + 1 (sexacpi push) = 4.
         self.assertEqual(rec['swaps_before'], 2)
-        self.assertEqual(rec['swaps_after'], 3)
+        self.assertEqual(rec['swaps_after'], 4)
 
         saved = self.m.load_state(self.state_file)
-        self.assertEqual(saved['dirty_servers'], ['sexnet'])
+        self.assertEqual(saved['dirty_servers'], ['sexacpi'])
         self.assertEqual(saved['dirty_programs'], [])
 
     def test_ten_swap_warm_reboot_guard_and_program_restore(self):
-        # At 10 swaps: warm reboot runs (`send restart`), clears dirty_servers, STILL restores dirty_programs!
+        # At 10 swaps: warm reboot runs (`send restart`), verifies Restarting... + new session, clears dirty_servers, STILL restores dirty_programs!
         self.m.save_state(self.state_file, {
             'schema': self.m.STATE_SCHEMA,
             'swaps_since_reboot': 10,
@@ -400,18 +482,27 @@ class RunnerTest(unittest.TestCase):
         def fake_runner(argv, env=None, timeout=600, cwd=None):
             if argv[0] == 'cargo':
                 events.append('build')
+                return 0, 'ok\n'
             elif 'send' in argv and 'restart' in argv:
                 events.append('restart')
+                # Simulate new Tether session after reboot.
+                (self.tether_dir / 'state.json').write_text(
+                    json.dumps({'connected': True, 'session': 'session-new.log', 'started': 200.0})
+                )
+                return 0, 'remote> restart\nRestarting...\n'
             elif 'push-file' in argv:
                 events.append('restore-vellum')
+                return 0, 'push-file: ok /bin/vellum\n'
             elif 'push-server' in argv:
-                events.append('push-sexnet')
+                events.append('push-sexacpi')
+                return 0, 'hotswap: ok sexacpi pd=50\n'
             elif 'run_checks.py' in str(argv[1]):
                 events.append('check')
+                return 0, 'ok\n'
             return 0, 'ok\n'
 
         rc, rec = self.m.run_micro_train(
-            self._args(files=['servers/sexnet/src/main.rs']),
+            self._args(files=['servers/sexacpi/src/main.rs']),
             repo_root=REPO, runner=fake_runner, waiter=lambda _d, _s: True,
         )
         self.assertEqual(rc, 0)
@@ -419,8 +510,89 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(rec['warm_reboot_executed'])
         self.assertIn('swap_limit_reached:10>=10', rec['warm_reboot_reason'])
         # No redundant server baseline restore after reboot, but program baseline restore still ran!
-        self.assertEqual(events, ['build', 'restart', 'restore-vellum', 'push-sexnet', 'check'])
+        self.assertEqual(events, ['build', 'restart', 'restore-vellum', 'push-sexacpi', 'check'])
         self.assertEqual(rec['swaps_after'], 1)
+
+    def test_baseline_server_restore_counts_toward_warm_reboot_budget(self):
+        # 9 swaps + 1 dirty server restore + 1 new server = 11 > 10 -> triggers warm reboot!
+        self.m.save_state(self.state_file, {
+            'schema': self.m.STATE_SCHEMA,
+            'swaps_since_reboot': 9,
+            'dirty_servers': ['sexbell'],
+            'dirty_programs': [],
+            'last_reboot_at': None,
+            'history': [],
+        })
+        events = []
+
+        def fake_runner(argv, env=None, timeout=600, cwd=None):
+            if argv[0] == 'cargo':
+                events.append('build')
+                return 0, 'ok\n'
+            if 'send' in argv and 'restart' in argv:
+                events.append('restart')
+                (self.tether_dir / 'state.json').write_text(
+                    json.dumps({'connected': True, 'session': 'session-reboot.log', 'started': 300.0})
+                )
+                return 0, 'Restarting...\n'
+            if 'push-server' in argv:
+                events.append('push-sexacpi')
+                return 0, 'hotswap: ok sexacpi pd=50\n'
+            if 'run_checks.py' in str(argv[1]):
+                events.append('check')
+                return 0, 'ok\n'
+            return 0, 'ok\n'
+
+        rc, rec = self.m.run_micro_train(
+            self._args(files=['servers/sexacpi/src/main.rs']),
+            repo_root=REPO, runner=fake_runner, waiter=lambda _d, _s: True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(rec['warm_reboot_required'])
+        self.assertTrue(rec['warm_reboot_executed'])
+        self.assertIn('swap_batch_exceeds_limit:9+2>10', rec['warm_reboot_reason'])
+        self.assertEqual(events, ['build', 'restart', 'push-sexacpi', 'check'])
+        self.assertEqual(rec['swaps_after'], 1)
+
+    def test_warm_reboot_rejects_refusal_and_stale_session(self):
+        self.m.save_state(self.state_file, {
+            'schema': self.m.STATE_SCHEMA,
+            'swaps_since_reboot': 10,
+            'dirty_servers': [],
+            'dirty_programs': [],
+            'last_reboot_at': None,
+            'history': [],
+        })
+        # Case 1: Spindle refuses restart even with rc=0.
+        def refuse_runner(argv, env=None, timeout=600, cwd=None):
+            if argv[0] == 'cargo':
+                return 0, 'ok\n'
+            return 0, 'remote> restart\nrestart: not allowed or busy\n'
+
+        rc1, rec1 = self.m.run_micro_train(
+            self._args(files=['servers/sexacpi/src/main.rs']),
+            repo_root=REPO, runner=refuse_runner, waiter=lambda _d, _s: True,
+        )
+        self.assertEqual(rc1, 2)
+        self.assertEqual(rec1['decision'], 'PROMOTE_TO_FULL_TRAIN')
+        self.assertFalse(rec1['warm_reboot_executed'])
+        self.assertEqual(rec1['swaps_after'], 10)
+
+        # Case 2: Restart printed Restarting..., but state.json stayed stuck on old session.
+        def stale_runner(argv, env=None, timeout=600, cwd=None):
+            if argv[0] == 'cargo':
+                return 0, 'ok\n'
+            if 'send' in argv and 'restart' in argv:
+                return 0, 'Restarting...\n'
+            raise AssertionError('must not proceed when reboot session never changed')
+
+        rc2, rec2 = self.m.run_micro_train(
+            self._args(files=['servers/sexacpi/src/main.rs'], wait_tether=0),
+            repo_root=REPO, runner=stale_runner, waiter=lambda _d, _s: True,
+        )
+        self.assertEqual(rc2, 2)
+        self.assertEqual(rec2['decision'], 'PROMOTE_TO_FULL_TRAIN')
+        self.assertTrue(any('tether_reboot_session_timeout' in r for r in rec2['promote_reasons']))
 
     def test_batch_exceeding_ten_swaps_triggers_reboot(self):
         self.m.save_state(self.state_file, {
@@ -473,8 +645,14 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(rec['decision'], 'PROMOTE_TO_FULL_TRAIN')
         self.assertFalse(rec['passed'])
+        # Dirty target was persisted BEFORE push, and swaps_since_reboot forced to MAX to trigger warm reboot next run.
+        saved_err = self.m.load_state(self.state_file)
+        self.assertIn('sexbell', saved_err['dirty_servers'])
+        self.assertEqual(saved_err['swaps_since_reboot'], self.m.MAX_SWAPS_BEFORE_REBOOT)
+        self.assertEqual(rec['swaps_after'], self.m.MAX_SWAPS_BEFORE_REBOOT)
 
         # Case 2: tether fails to re-attach after push-server.
+        self.state_file.unlink()
         def ok_runner(argv, env=None, timeout=600, cwd=None):
             if argv[0] == 'cargo':
                 return 0, 'ok\n'
@@ -486,8 +664,10 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(rc2, 2)
         self.assertEqual(rec2['decision'], 'PROMOTE_TO_FULL_TRAIN')
         self.assertTrue(any('tether_reattach_timeout' in r for r in rec2['promote_reasons']))
+        self.assertEqual(rec2['swaps_after'], self.m.MAX_SWAPS_BEFORE_REBOOT)
 
         # Case 3: run_checks.py returns exit 2 (tether down during check).
+        self.state_file.unlink()
         def drop_on_check(argv, env=None, timeout=600, cwd=None):
             if 'run_checks.py' in str(argv[1]):
                 return 2, 'tether down\n'
@@ -497,6 +677,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(rc3, 2)
         self.assertEqual(rec3['decision'], 'PROMOTE_TO_FULL_TRAIN')
         self.assertTrue(any('tether_down_during_check' in r for r in rec3['promote_reasons']))
+        self.assertEqual(rec3['swaps_after'], 1)
 
     def test_oversized_elf_promotes_to_full_train(self):
         # Over 8 MiB server limit.
@@ -551,6 +732,36 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(events[2][0], 'push-file')
         self.assertIn('/bin/vellum', events[2][1])
         self.assertEqual(events[3], 'check')
+
+    def test_run_cmd_unsets_none_env_and_save_state_atomic(self):
+        old = os.environ.get('__CARGO_TESTS_ONLY_SRC_ROOT')
+        os.environ['__CARGO_TESTS_ONLY_SRC_ROOT'] = '/should/not/leak'
+        try:
+            rc, out = self.m._run_cmd(
+                [__import__('sys').executable, '-c', 'import os; print("__CARGO_TESTS_ONLY_SRC_ROOT" in os.environ)'],
+                env={'__CARGO_TESTS_ONLY_SRC_ROOT': None},
+                timeout=10,
+                cwd=REPO,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.strip(), 'False')
+        finally:
+            if old is None:
+                os.environ.pop('__CARGO_TESTS_ONLY_SRC_ROOT', None)
+            else:
+                os.environ['__CARGO_TESTS_ONLY_SRC_ROOT'] = old
+
+        self.m.save_state(self.state_file, {
+            'schema': self.m.STATE_SCHEMA,
+            'swaps_since_reboot': 3,
+            'dirty_servers': ['sexbell'],
+            'dirty_programs': [],
+            'last_reboot_at': None,
+            'history': [],
+        })
+        self.assertEqual(self.m.load_state(self.state_file)['swaps_since_reboot'], 3)
+        leftovers = list(self.state_file.parent.glob(f'.{self.state_file.name}.*.tmp'))
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == '__main__':

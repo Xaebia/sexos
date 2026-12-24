@@ -90,17 +90,28 @@ For P1/P2 changes that do not need a 25-minute ISO rebuild, `scripts/x17/micro_t
 classifies the PR diff strictly fail-closed and runs a targeted build + Tether push +
 check over the live link:
 
-- **Eligible (`MICRO_TRAIN`)**: changes limited to the 13 restartable servers captured
-  in `kernel/src/init.rs` (`sexdisplay`, `sexdrive`, `silk-shell`, `sexinput`, `sexusb`,
-  `sexbell`, `sexfiles`, `sexnet`, `sexacpi`, `denim`, `cufflinks`, `sexgpu-nv`,
-  `saddle`) and/or standalone program ELFs installed to `iso_root/programs/*` (pushed
-  to `/bin/*`), plus markdown docs under `docs/` and `scripts/x17/checks/pr-<N>.toml`.
+- **Eligible (`MICRO_TRAIN`)**: changes limited to the 11 currently uncoupled Tether-safe
+  restartable servers captured in `kernel/src/init.rs` (`sexdisplay`, `sexdrive`,
+  `silk-shell`, `sexinput`, `sexusb`, `sexbell`, `sexacpi`, `denim`, `cufflinks`,
+  `sexgpu-nv`, `saddle` — 13 are kernel-restartable total; `sexnet` is excluded because
+  swapping it drops the active Tether TCP link, and `sexfiles` is currently promoted due
+  to its `consumed_inputs` SHA pin on `apps/moanplug`) and/or single-binary, uncoupled
+  standalone program ELFs installed to `iso_root/programs/*` (pushed to `/bin/*`),
+  plus markdown docs under `docs/` and `scripts/x17/checks/pr-<N>.toml`.
+  Note: standalone program pushes overwrite `/bin/<name>` directly (rather than a
+  separate `/bin/override/<name>` shadow path), so dirty `/bin/<name>` files persist
+  across warm reboots and are always restored from `--baseline-dir` before the next
+  PR's check.
 - **Auto-promoted to `FULL_TRAIN` (P3)**: any touch to `kernel/`, `kernel-arm64/`,
   `limine`, `spec/abi_inputs.sha256`, `crates/sex-pdx/`, `crates/organza/`, bootloader,
-  firmware, `Cargo.lock`, root `Cargo.toml`, `sexos_build_spec.toml`, non-hot-restartable
-  servers (`silkbar`, `sexuvc`, `linen`, `quil`, `sexstore`, `sext`, ...), boot-embedded
-  non-restartable apps (`spindle`, `kaleidoscope`, `purple-scanout`, `hello`), shared
-  crates, unknown or traversal paths, or a missing/invalid `pr-<N>.toml`.
+  firmware, any `Cargo.lock`/`Cargo.toml`/`rust-toolchain*`/`build.rs`/`.cargo/`/`build/`
+  dir, `sexos_build_spec.toml`, `servers/sexnet`, non-hot-restartable servers
+  (`silkbar`, `sexuvc`, `linen`, `quil`, `sexstore`, `sext`, ...), boot-embedded
+  non-restartable apps (`spindle`, `kaleidoscope`, `purple-scanout`, `hello`),
+  multi-binary or `copy_file`-coupled crates (`apps/hum`, `apps/leather-samples`,
+  `apps/web`), `consumed_inputs`/SHA-pinned pairs (`servers/sexfiles` / `apps/moanplug`),
+  shared crates, unknown/traversal/symlink/submodule paths, or a missing/invalid
+  `pr-<N>.toml`.
 - **10-swap warm-reboot guard**: tracks consecutive swaps in
   `<tether-dir>/micro_train_state.json`. Before exceeding 10 swaps since boot (or if
   the state file is corrupt), it sends Spindle's `restart` command, waits for tether
