@@ -3,10 +3,9 @@
 //!
 //! Where the CPU can write the slots, it puts both there itself ([`build`]) and the push
 //! buffer carries only the launch ([`launch`]), as NVK does. [`record`] sends them inline
-//! in the push buffer for slots the CPU can't reach. Nothing there waits until the inline
-//! copy has landed before the launch reads the slots: on the x17 (v640) 2 of 114 small
-//! dispatches recorded that way silently did nothing, both the first to touch a 64 KiB
-//! stretch of slots.
+//! in the push buffer for slots the CPU can't reach. On the x17 (v640) 2 of 114 small
+//! dispatches recorded that way did nothing, without a fault, the same two in every run;
+//! why is not known.
 
 use crate::push::{self, Push};
 use crate::qmd::{self, Launch};
