@@ -13,4 +13,4 @@
 - x17 v631, `--late-test`: steering in the shown picture 1.7 ms old (p95 2.1), 47.6 without late look.
   47 ms a frame both ways with the swinging camera. With a still camera and the queued frame,
   35.5 ms a frame, the same as Fernbank without this change; still camera without the queued frame: not measured.
-- Needs `sex_pdx::late_input` from master (#1702 landed 2026-12-24), so this branch builds once master is merged into it.
+- Needs `sex_pdx::late_input` from master (#1702 landed 2026-12-24), and has been merged with it.
