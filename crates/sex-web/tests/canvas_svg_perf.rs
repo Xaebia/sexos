@@ -312,6 +312,35 @@ fn svg_zero_clone_rendering_preserves_exact_semantics() {
 }
 
 #[test]
+fn svg_decode_handles_deep_untrusted_nesting_on_small_stack() {
+    let handle = std::thread::Builder::new()
+        .name("svg-deep-stack".into())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut html = String::with_capacity(8_000 * 5 + 128);
+            for _ in 0..8_000 {
+                html.push_str("<div>");
+            }
+            html.push_str("<svg width='8' height='8'><rect width='8' height='8' fill='#00ff00'/></svg>");
+            let img = sex_web::svg::decode(&html, 64, 64);
+            // Must never stack-overflow; if the parser caps depth or retains the svg, both are safe.
+            if let Some(img) = img {
+                assert_eq!((img.width, img.height), (8, 8));
+                assert_eq!(img.pixels[0], 0xFF00_FF00);
+            }
+
+            // Also verify no-svg 8,000-deep wrapper terminates cleanly returning None.
+            let mut no_svg = String::with_capacity(8_000 * 5);
+            for _ in 0..8_000 {
+                no_svg.push_str("<div>");
+            }
+            assert!(sex_web::svg::decode(&no_svg, 64, 64).is_none());
+        })
+        .expect("spawn 256 KiB stack test thread");
+    handle.join().expect("deep SVG decode must not overflow 256 KiB stack");
+}
+
+#[test]
 fn paired_before_after_micro_benchmarks() {
     // 1. Paired 1080p unpremultiply: BEFORE (hardware division) vs AFTER (RECIP_ALPHA LUT + Surface::image)
     let surface = make_1080p_surface();
