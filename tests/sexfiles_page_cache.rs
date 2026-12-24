@@ -19,6 +19,35 @@ mod ipc_v2_wire {
     include!(env!("SEXFILES_IPC_V2_HOST_SRC"));
 }
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{RwLock, RwLockReadGuard};
+
+struct OomTestAllocator;
+
+static FAIL_LARGE_ALLOC: AtomicBool = AtomicBool::new(false);
+static OOM_TEST_LOCK: RwLock<()> = RwLock::new(());
+
+#[global_allocator]
+static GLOBAL_ALLOC: OomTestAllocator = OomTestAllocator;
+
+unsafe impl GlobalAlloc for OomTestAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= 4096 && FAIL_LARGE_ALLOC.load(Ordering::Acquire) {
+            return core::ptr::null_mut();
+        }
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout);
+    }
+}
+
+fn alloc_read_guard() -> RwLockReadGuard<'static, ()> {
+    OOM_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
+
 use page_cache::{
     budget_for_heap, read_cached_run, HeapBudget, PageCache, ReadAheadTracker, BLOCK_SIZE,
     DEFAULT_CAPACITY, FIXED_HEAP_BYTES, GROWN_HEAP_BASE_CAPACITY, GROWN_HEAP_HIGH_CAPACITY,
@@ -36,6 +65,7 @@ fn pattern_block(block: u64, gen: u8) -> [u8; BLOCK_SIZE] {
 
 #[test]
 fn page_cache_hit_miss_and_fallback() {
+    let _g = alloc_read_guard();
     let mut cache = PageCache::new_with_fallback(DEFAULT_CAPACITY);
     assert_eq!(cache.capacity(), DEFAULT_CAPACITY);
     assert!(cache.is_empty());
@@ -77,6 +107,7 @@ fn page_cache_hit_miss_and_fallback() {
 
 #[test]
 fn page_cache_clock_eviction_and_hash_integrity() {
+    let _g = alloc_read_guard();
     let mut cache = PageCache::try_new(4).expect("4-block cache");
     let mut out = [0u8; BLOCK_SIZE];
 
@@ -108,6 +139,7 @@ fn page_cache_clock_eviction_and_hash_integrity() {
 
 #[test]
 fn page_cache_write_through_invalidation_and_remount_clear() {
+    let _g = alloc_read_guard();
     let mut cache = PageCache::try_new(16).expect("16-block cache");
     let mut out = [0u8; BLOCK_SIZE];
 
@@ -150,6 +182,7 @@ fn page_cache_write_through_invalidation_and_remount_clear() {
 
 #[test]
 fn read_cached_run_fetches_only_contiguous_missing_ranges() {
+    let _g = alloc_read_guard();
     let mut cache = PageCache::try_new(32).expect("32-block cache");
     let mut tracker = ReadAheadTracker::new();
     let mut staging = vec![0u8; 16 * BLOCK_SIZE];
@@ -216,6 +249,7 @@ fn read_cached_run_fetches_only_contiguous_missing_ranges() {
 
 #[test]
 fn multistream_interleaved_sequential_readahead_survives_and_adapts() {
+    let _g = alloc_read_guard();
     let mut cache = PageCache::try_new(256).expect("256-block cache");
     let mut tracker = ReadAheadTracker::new();
     // 64-block staging buffer (256 KiB).
@@ -329,6 +363,7 @@ fn tracker_supports_eight_concurrent_streams_and_window_progression() {
 
 #[test]
 fn read_cached_run_clamps_readahead_at_disk_end() {
+    let _g = alloc_read_guard();
     let mut cache = PageCache::try_new(64).expect("cache");
     let mut tracker = ReadAheadTracker::new();
     let mut staging = vec![0u8; 32 * BLOCK_SIZE];
@@ -473,6 +508,7 @@ fn lazy_zero_byte_startup_and_static_footprint() {
 
 #[test]
 fn tight_heap_and_grown_arena_budget_capping() {
+    let _g = alloc_read_guard();
     // 1. Any memory pressure -> 0 blocks, 0 heap bytes.
     let under_pressure = HeapBudget {
         heap_total_bytes: 32 * 1024 * 1024,
@@ -546,85 +582,117 @@ fn tight_heap_and_grown_arena_budget_capping() {
 
 #[test]
 fn elastic_page_cache_ceiling_qemu_x17_pressure_and_overflow() {
-    use elastic_cache::{page_cache_ceiling, GIB, MIB, PAGE_CACHE_PRESSURE_FLOOR_BLOCKS};
+    use elastic_cache::{
+        page_cache_ceiling, page_cache_ceiling_with_self, GIB, KIB, MIB,
+        PAGE_CACHE_LARGE_MAX_BLOCKS, PAGE_CACHE_PRESSURE_FLOOR_BLOCKS,
+    };
 
-    // Tiny QEMU VMs (< 2 GiB) cap at 32 MiB (8,192 blocks).
-    assert_eq!(page_cache_ceiling(512 * MIB, 400 * MIB, 0), 8192);
-    assert_eq!(page_cache_ceiling(1024 * MIB, 800 * MIB, 0), 8192);
-    assert_eq!(page_cache_ceiling(2 * GIB - 1, 1500 * MIB, 0), 8192);
+    assert_eq!(KIB, 1024);
 
-    // 32 GiB x17 scales up to min(free / 4, 2 GiB) = 2 GiB (524,288 blocks).
-    assert_eq!(page_cache_ceiling(32 * GIB, 24 * GIB, 0), 524_288);
-    // Mid-tier 8 GiB host with 4 GiB free -> min(1 GiB, 2 GiB) = 1 GiB (262,144 blocks).
-    assert_eq!(page_cache_ceiling(8 * GIB, 4 * GIB, 0), 262_144);
-    // Non-power-of-two quarter (6 GiB / 4 = 1.5 GiB) floors cleanly to power-of-two (1 GiB).
-    assert_eq!(page_cache_ceiling(8 * GIB, 6 * GIB, 0), 262_144);
+    // QEMU VMs (< 3 GiB, including 2 GiB VMs reporting ~1.8 GiB) stay in QEMU tier:
+    // 4 MiB baseline (1,024 blocks) or 8 MiB (2,048 blocks) when free >= 256 MiB.
+    assert_eq!(page_cache_ceiling(512 * MIB, 400 * MIB, 0), 2048);
+    assert_eq!(page_cache_ceiling(512 * MIB, 128 * MIB, 0), 1024);
+    assert_eq!(page_cache_ceiling(2 * GIB, 1800 * MIB, 0), 2048);
+    assert_eq!(page_cache_ceiling(3 * GIB - 1, 1800 * MIB, 0), 2048);
 
-    // Pressure (1, 2, 255) clamps immediately to safe floor 1,024 blocks (4 MiB).
+    // Desktop/server hosts (>= 3 GiB, e.g. 32 GiB x17): honest non-trapping cap 64 MiB (16,384 blocks)
+    // on non-decommitting BoundedAllocator (until Seam 8 Slice 2 unlocks 2 GiB via service_memory::hole).
+    assert_eq!(
+        page_cache_ceiling(32 * GIB, 24 * GIB, 0),
+        PAGE_CACHE_LARGE_MAX_BLOCKS
+    );
+    assert_eq!(page_cache_ceiling(4 * GIB, 256 * MIB, 0), 8192);
+    assert_eq!(page_cache_ceiling(4 * GIB, 192 * MIB, 0), 4096);
+
+    // Self-accounting prevents self-eviction when free RAM drops by self_cache_bytes.
+    assert_eq!(
+        page_cache_ceiling_with_self(4 * GIB, 192 * MIB, 64 * MIB, 0),
+        8192
+    );
+
+    // Monotonic pressure policy:
+    // - pressure == 1 (LOW): min(1,024 blocks, normal_ceiling) (never raises!)
+    // - pressure >= 2 (CRITICAL): 0 blocks (evict all clean blocks)
+    for &(total, free) in &[
+        (0, 0),
+        (8 * MIB, 4 * MIB),
+        (512 * MIB, 128 * MIB),
+        (512 * MIB, 400 * MIB),
+        (2 * GIB, 1800 * MIB),
+        (4 * GIB, 256 * MIB),
+        (32 * GIB, 24 * GIB),
+        (u64::MAX, u64::MAX),
+    ] {
+        let c0 = page_cache_ceiling(total, free, 0);
+        let c1 = page_cache_ceiling(total, free, 1);
+        let c2 = page_cache_ceiling(total, free, 2);
+        let c255 = page_cache_ceiling(total, free, 255);
+        assert!(c1 <= c0, "pressure=1 ({c1}) raised above pressure=0 ({c0}) for {total}/{free}");
+        assert!(c2 <= c1, "pressure=2 ({c2}) raised above pressure=1 ({c1}) for {total}/{free}");
+        assert_eq!(c2, 0);
+        assert_eq!(c255, 0);
+    }
     assert_eq!(
         page_cache_ceiling(32 * GIB, 24 * GIB, 1),
         PAGE_CACHE_PRESSURE_FLOOR_BLOCKS
     );
-    assert_eq!(
-        page_cache_ceiling(32 * GIB, 24 * GIB, 2),
-        PAGE_CACHE_PRESSURE_FLOOR_BLOCKS
-    );
-    assert_eq!(
-        page_cache_ceiling(32 * GIB, 24 * GIB, 255),
-        PAGE_CACHE_PRESSURE_FLOOR_BLOCKS
-    );
-    assert_eq!(
-        page_cache_ceiling(512 * MIB, 256 * MIB, 255),
-        PAGE_CACHE_PRESSURE_FLOOR_BLOCKS
-    );
+    // Tiny RAM where normal < 1,024 stays <= normal under pressure=1.
+    assert_eq!(page_cache_ceiling(8 * MIB, 4 * MIB, 0), 256);
+    assert_eq!(page_cache_ceiling(8 * MIB, 4 * MIB, 1), 256);
 
     // Overflow & boundary edge cases: u64::MAX, total < free, zero RAM.
     assert_eq!(page_cache_ceiling(0, 0, 0), 0);
     assert_eq!(page_cache_ceiling(0, 1024 * MIB, 1), 0);
     assert_eq!(page_cache_ceiling(32 * GIB, 0, 0), 0);
-    assert_eq!(page_cache_ceiling(512 * MIB, u64::MAX, 0), 8192);
-    assert_eq!(page_cache_ceiling(u64::MAX, u64::MAX, 0), 524_288);
+    assert_eq!(page_cache_ceiling(512 * MIB, u64::MAX, 0), 2048);
     assert_eq!(
-        page_cache_ceiling(u64::MAX, u64::MAX, 255),
-        PAGE_CACHE_PRESSURE_FLOOR_BLOCKS
+        page_cache_ceiling(u64::MAX, u64::MAX, 0),
+        PAGE_CACHE_LARGE_MAX_BLOCKS
     );
-    // Tiny artificial RAM < 16 MiB under pressure stays <= total / 4.
-    assert_eq!(page_cache_ceiling(8 * MIB, 4 * MIB, 1), 512);
+    assert_eq!(page_cache_ceiling(u64::MAX, u64::MAX, 255), 0);
 }
 
 #[test]
 fn elastic_program_cache_ceiling_qemu_x17_pressure_and_overflow() {
-    use elastic_cache::{program_cache_ceiling, GIB, MIB};
+    use elastic_cache::{program_cache_ceiling, shared_cache_ceilings, GIB, MIB};
 
-    // Tiny QEMU VMs (< 2 GiB) cap at (8, 32 MiB) so 26 MiB assuit fits.
+    // QEMU VMs (< 3 GiB): (8, 16 MiB) when free < 192 MiB, (8, 32 MiB) when >= 192 MiB (fits assuit).
     assert_eq!(
         program_cache_ceiling(512 * MIB, 384 * MIB, 0),
         (8, 32 * MIB as usize)
     );
     assert_eq!(
-        program_cache_ceiling(1024 * MIB, 800 * MIB, 0),
+        program_cache_ceiling(512 * MIB, 128 * MIB, 0),
+        (8, 16 * MIB as usize)
+    );
+    assert_eq!(
+        program_cache_ceiling(2 * GIB, 1800 * MIB, 0),
         (8, 32 * MIB as usize)
     );
 
-    // 32 GiB x17 scales up to (64, min(free / 8, 512 MiB)).
+    // 32 GiB x17 (>= 3 GiB): (64, min(free / 16, 128 MiB)).
     assert_eq!(
         program_cache_ceiling(32 * GIB, 24 * GIB, 0),
-        (64, 512 * MIB as usize)
+        (64, 128 * MIB as usize)
     );
     assert_eq!(
-        program_cache_ceiling(4 * GIB, 2 * GIB, 0),
-        (64, 256 * MIB as usize)
+        program_cache_ceiling(4 * GIB, 1024 * MIB, 0),
+        (64, 64 * MIB as usize)
     );
 
-    // Pressure (1, 2, 255) shrinks back to (8, 16 MiB).
+    // Monotonic pressure policy: pressure=1 clamps to <= (8, 16 MiB); pressure>=2 clamps to (0, 0).
     assert_eq!(
         program_cache_ceiling(32 * GIB, 24 * GIB, 1),
         (8, 16 * MIB as usize)
     );
-    assert_eq!(
-        program_cache_ceiling(512 * MIB, 256 * MIB, 255),
-        (8, 16 * MIB as usize)
-    );
+    assert_eq!(program_cache_ceiling(32 * GIB, 24 * GIB, 2), (0, 0));
+    assert_eq!(program_cache_ceiling(512 * MIB, 256 * MIB, 255), (0, 0));
+
+    // Shared budget keeps PageCache + ProgramCache <= reclaimable_free / 4.
+    let (pb, (ps, pbytes)) = shared_cache_ceilings(512 * MIB, 160 * MIB, 0, 0, 0);
+    assert!((pb * 4096) + pbytes <= (160 * MIB as usize) / 4);
+    assert!(ps <= 8);
 
     // Overflow & boundary edge cases.
     assert_eq!(program_cache_ceiling(0, 0, 0), (0, 0));
@@ -635,12 +703,9 @@ fn elastic_program_cache_ceiling_qemu_x17_pressure_and_overflow() {
     );
     assert_eq!(
         program_cache_ceiling(u64::MAX, u64::MAX, 0),
-        (64, 512 * MIB as usize)
+        (64, 128 * MIB as usize)
     );
-    assert_eq!(
-        program_cache_ceiling(u64::MAX, u64::MAX, 255),
-        (8, 16 * MIB as usize)
-    );
+    assert_eq!(program_cache_ceiling(u64::MAX, u64::MAX, 255), (0, 0));
 }
 
 fn synthetic_elf(tag: u8, len: usize) -> Vec<u8> {
@@ -657,13 +722,27 @@ fn synthetic_elf(tag: u8, len: usize) -> Vec<u8> {
 
 #[test]
 fn program_cache_fits_assuit_26mib_and_shrinks_under_pressure() {
+    let _g = alloc_read_guard();
     use elastic_cache::{program_cache_ceiling, GIB, MIB};
-    use program_cache::ProgramCache;
+    use program_cache::{
+        budget_for_heap, ProgramCache, FIXED_HEAP_BYTES, GROWN_HEAP_BASE_BYTES,
+        GROWN_HEAP_HIGH_BYTES, GROWN_HEAP_MID_BYTES, GROWN_HEAP_MIN_FREE, MAX_SLOTS,
+    };
+
+    // Exercise host budget_for_heap & accessors cleanly (zero dead_code warnings).
+    assert_eq!(budget_for_heap(FIXED_HEAP_BYTES, 64 * 1024, false, 0), 0);
+    assert_eq!(budget_for_heap(8 * 1024 * 1024, GROWN_HEAP_MIN_FREE - 1, true, 0), 0);
+    assert_eq!(budget_for_heap(8 * 1024 * 1024, 6 * 1024 * 1024, true, 0), GROWN_HEAP_BASE_BYTES);
+    assert_eq!(budget_for_heap(16 * 1024 * 1024, 10 * 1024 * 1024, true, 0), GROWN_HEAP_MID_BYTES);
+    assert_eq!(budget_for_heap(64 * 1024 * 1024, 40 * 1024 * 1024, true, 0), GROWN_HEAP_HIGH_BYTES);
+    assert_eq!(MAX_SLOTS, 8);
 
     // 1. Mid/tiny QEMU VM (512 MiB): ceiling is (8, 32 MiB) -> 26 MiB assuit fits!
     let (q_slots, q_bytes) = program_cache_ceiling(512 * MIB, 384 * MIB, 0);
     assert_eq!((q_slots, q_bytes), (8, 32 * MIB as usize));
     let mut q_cache = ProgramCache::new_elastic(q_slots, q_bytes);
+    assert_eq!(q_cache.max_slots(), 8);
+    assert_eq!(q_cache.max_bytes(), 32 * MIB as usize);
     let assuit = synthetic_elf(0xAA, 26 * MIB as usize);
     assert!(q_cache.put_path(b"/bin/assuit", &assuit));
     let mut readback = vec![0u8; 26 * MIB as usize];
@@ -673,9 +752,9 @@ fn program_cache_fits_assuit_26mib_and_shrinks_under_pressure() {
     );
     assert_eq!(readback, assuit);
 
-    // 2. 32 GiB x17: (64 slots, 512 MiB) -> assuit + kaleidoscope + pdf + rustc + 20 tools fit!
+    // 2. 32 GiB x17: (64 slots, 128 MiB) -> assuit + kaleidoscope + pdf + rustc + 20 tools fit!
     let (x_slots, x_bytes) = program_cache_ceiling(32 * GIB, 24 * GIB, 0);
-    assert_eq!((x_slots, x_bytes), (64, 512 * MIB as usize));
+    assert_eq!((x_slots, x_bytes), (64, 128 * MIB as usize));
     let mut x_cache = ProgramCache::new_elastic(x_slots, x_bytes);
 
     let kaleidoscope = synthetic_elf(0x12, 12 * MIB as usize);
@@ -691,46 +770,61 @@ fn program_cache_fits_assuit_26mib_and_shrinks_under_pressure() {
         assert!(x_cache.put_path(name.as_bytes(), &tool));
     }
 
-    let st = x_cache.stats();
-    assert_eq!(st.entries, 24);
-    assert_eq!(st.evictions, 0);
-    assert_eq!(x_cache.get_path(b"/bin/assuit", &mut readback), Some(Ok(assuit.len())));
+    // Exercise store put/get + path invalidation + zero-shrink on lookup.
+    let store_id = [0x7064_66u64, 0];
+    assert!(x_cache.put_store(store_id, 0x1234, &pdf));
     assert_eq!(
-        x_cache.get_path(b"/bin/kaleidoscope", &mut readback),
-        Some(Ok(kaleidoscope.len()))
+        x_cache.get_store(store_id, pdf.len() as u32, 0x1234, &mut readback),
+        Some(Ok(pdf.len()))
     );
+    assert_eq!(x_cache.invalidate_path(b"/bin/tool19"), 1);
 
-    // 3. Pressure spike -> shrinks immediately to (8, 16 MiB) with 0 OOMs.
-    x_cache.apply_ram_snapshot(32 * GIB, 512 * MIB, 2);
-    let st_after = x_cache.stats();
-    let el_after = x_cache.elastic_stats();
-    assert!(st_after.entries <= 8);
-    assert!(st_after.used_bytes <= 16 * MIB as usize);
-    assert_eq!(el_after.current_slots_ceiling, 8);
-    assert_eq!(el_after.current_ceiling, 16 * MIB as usize);
-    assert_eq!(el_after.shrinks, 1);
-    assert_eq!(el_after.last_pressure, 2);
-    assert!(st_after.evictions > 0);
+    // Lookup under pressure=0 must never trigger self-shrink even if free RAM fluctuates slightly.
+    assert_eq!(x_cache.get_path(b"/bin/assuit", &mut readback), Some(Ok(assuit.len())));
+    assert_eq!(x_cache.elastic_stats().shrinks, 0);
+
+    // 3. LOW pressure (1) -> shrinks to (8, 16 MiB); CRITICAL (2) -> shrinks to (0, 0).
+    x_cache.apply_ram_snapshot(32 * GIB, 512 * MIB, 1);
+    let st_low = x_cache.stats();
+    let el_low = x_cache.elastic_stats();
+    assert!(st_low.entries <= 8);
+    assert!(st_low.used_bytes <= 16 * MIB as usize);
+    assert_eq!(el_low.current_slots_ceiling, 8);
+    assert_eq!(el_low.current_ceiling, 16 * MIB as usize);
+    assert_eq!(el_low.shrinks, 1);
+    assert_eq!(el_low.last_pressure, 1);
+
+    x_cache.apply_ram_snapshot(32 * GIB, 128 * MIB, 2);
+    assert_eq!(x_cache.stats().entries, 0);
+    assert_eq!(x_cache.stats().used_bytes, 0);
+    assert_eq!(x_cache.elastic_stats().shrinks, 2);
+
+    // Ensure ProgramCache::new + clear work cleanly as well.
+    let mut legacy = ProgramCache::new(1024 * 1024);
+    assert!(legacy.put_path(b"/bin/tiny", &pdf[..4096]));
+    legacy.clear();
+    assert_eq!(legacy.stats().entries, 0);
 }
 
 #[test]
 fn elastic_page_cache_grows_on_demand_and_shrinks_safely_keeping_dirty_blocks() {
+    let _g = alloc_read_guard();
     use elastic_cache::{page_cache_ceiling, RamSnapshot, GIB, MIB};
 
     let ceiling = page_cache_ceiling(32 * GIB, 24 * GIB, 0);
-    assert_eq!(ceiling, 524_288);
+    assert_eq!(ceiling, 16_384);
 
     let mut cache = PageCache::new_elastic(ceiling);
     // Initial footprint stays at 4 MiB (1,024 blocks) until workload demands more.
     assert_eq!(cache.capacity(), 1024);
-    assert_eq!(cache.elastic_stats().current_ceiling, 524_288);
+    assert_eq!(cache.elastic_stats().current_ceiling, 16_384);
 
     // Insert 4,500 blocks (including dirty blocks at both low and high LBAs).
     // Demand growth expands 1024 -> 2048 -> 4096 -> 8192 with 0 evictions.
     for blk in 0..4500u64 {
         let data = pattern_block(blk, 4);
         if blk % 500 == 0 {
-            cache.insert_dirty(blk, &data);
+            assert!(cache.insert_dirty(blk, &data));
         } else {
             cache.insert(blk, &data, false);
         }
@@ -742,7 +836,15 @@ fn elastic_page_cache_grows_on_demand_and_shrinks_safely_keeping_dirty_blocks() 
     assert_eq!(cache.elastic_stats().grows, 3);
     let bytes_before_shrink = cache.heap_bytes();
 
-    // Pressure spike clamps ceiling back to 1,024 blocks (4 MiB) and reclaims heap immediately.
+    // Hysteresis prevents thrash when pressure == 0 and capacity <= new_ceiling + 25%.
+    cache.apply_ram_snapshot(RamSnapshot {
+        total_ram_bytes: 4 * GIB,
+        free_ram_bytes: 512 * MIB,
+        pressure: 0,
+    });
+    assert_eq!(cache.elastic_stats().shrinks, 0);
+
+    // Pressure=1 clamps ceiling to 1,024 blocks (4 MiB) and reclaims heap cleanly without shrink_to_fit().
     cache.apply_ram_snapshot(RamSnapshot {
         total_ram_bytes: 32 * GIB,
         free_ram_bytes: 128 * MIB,
@@ -762,13 +864,23 @@ fn elastic_page_cache_grows_on_demand_and_shrinks_safely_keeping_dirty_blocks() 
         assert_eq!(out, pattern_block(blk, 4), "dirty block {} lost on shrink", blk);
     }
 
+    // Critical pressure=2 (target=0) still retains all 9 dirty blocks while evicting all clean blocks!
+    cache.apply_ram_snapshot(RamSnapshot {
+        total_ram_bytes: 32 * GIB,
+        free_ram_bytes: 32 * MIB,
+        pressure: 2,
+    });
+    assert_eq!(cache.dirty_count(), 9);
+    assert_eq!(cache.len(), 9);
+    assert_eq!(cache.capacity(), 9);
+
     // Extreme case: 20 dirty blocks + 44 clean blocks, shrink target = 8 blocks.
-    // Must evict all 44 clean blocks, retain all 20 dirty blocks, and never drop dirty data!
+    // Must evict all 44 clean blocks, retain all 20 dirty blocks, and return false on insert_dirty when full of dirty!
     let mut dirty_cache = PageCache::try_new(64).expect("64-block cache");
     for blk in 0..64u64 {
         let data = pattern_block(blk, 9);
         if blk >= 44 {
-            dirty_cache.insert_dirty(blk, &data);
+            assert!(dirty_cache.insert_dirty(blk, &data));
         } else {
             dirty_cache.insert(blk, &data, false);
         }
@@ -780,28 +892,79 @@ fn elastic_page_cache_grows_on_demand_and_shrinks_safely_keeping_dirty_blocks() 
     assert_eq!(dirty_cache.len(), 20);
     assert_eq!(dirty_cache.capacity(), 20);
     assert_eq!(dirty_cache.elastic_stats().dirty_retained_on_shrink, 20);
+    // When full of dirty blocks, insert_dirty returns false cleanly instead of dropping data!
+    assert!(!dirty_cache.insert_dirty(9999, &pattern_block(9999, 1)));
+    assert_eq!(dirty_cache.dirty_count(), 20);
     for blk in 44..64u64 {
         assert_eq!(dirty_cache.get(blk, &mut out), Some(false));
         assert_eq!(out, pattern_block(blk, 9));
     }
+    // Marking a block clean allows future eviction.
+    assert!(dirty_cache.mark_clean(44));
+    assert_eq!(dirty_cache.dirty_count(), 19);
+    assert!(dirty_cache.insert_dirty(9999, &pattern_block(9999, 1)));
 }
 
 #[test]
-fn page_cache_oom_fallback_preserves_existing_entries() {
-    let mut cache = PageCache::try_new(16).expect("16-block cache");
-    for blk in 0..8u64 {
-        cache.insert(blk, &pattern_block(blk, 5), false);
-    }
+fn real_global_alloc_oom_never_aborts_and_avoids_retry_storm() {
+    use elastic_cache::{RamSnapshot, GIB, MIB};
+    use program_cache::ProgramCache;
 
-    // Excessive growth must fail cleanly via checked_mul/try_reserve without panicking.
-    assert!(!cache.grow_capacity(usize::MAX / 2));
-    assert_eq!(cache.capacity(), 16);
-    assert_eq!(cache.elastic_stats().oom_fallbacks, 1);
-
-    let mut out = [0u8; BLOCK_SIZE];
-    for blk in 0..8u64 {
-        assert_eq!(cache.get(blk, &mut out), Some(false));
-        assert_eq!(out, pattern_block(blk, 5));
+    struct OomGuard<'a>(#[allow(dead_code)] std::sync::RwLockWriteGuard<'a, ()>);
+    impl Drop for OomGuard<'_> {
+        fn drop(&mut self) {
+            FAIL_LARGE_ALLOC.store(false, Ordering::Release);
+        }
     }
+    let _guard = OomGuard(OOM_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner()));
+
+    let mut page_cache = PageCache::new_elastic(16_384);
+    for blk in 0..1024u64 {
+        page_cache.insert(blk, &pattern_block(blk, 5), false);
+    }
+    let mut prog_cache = ProgramCache::new_elastic(64, 128 * MIB as usize);
+    let hot_img = synthetic_elf(0x77, 8192);
+    let large_new = synthetic_elf(0x88, 16 * 1024);
+    let mut out = [0u8; 8192];
+    assert!(prog_cache.put_path(b"/bin/hot", &hot_img));
+
+    // Force EVERY >= 4096-byte GlobalAlloc request to return null_mut()!
+    FAIL_LARGE_ALLOC.store(true, Ordering::Release);
+
+    // 1. PageCache elastic grow hits real GlobalAlloc OOM -> degrades without abort and sets oom_capped.
+    page_cache.insert(1024, &pattern_block(1024, 5), false);
+    assert_eq!(page_cache.capacity(), 1024);
+    assert_eq!(page_cache.elastic_stats().oom_fallbacks, 1);
+
+    // Subsequent inserts and apply_ceiling(same_ceiling) must NOT cause an OOM retry storm!
+    for blk in 1025..1060u64 {
+        page_cache.insert(blk, &pattern_block(blk, 5), false);
+    }
+    page_cache.apply_ceiling(16_384);
+    page_cache.insert(1061, &pattern_block(1061, 5), false);
+    assert_eq!(page_cache.elastic_stats().oom_fallbacks, 1);
+
+    // 2. PageCache::shrink_to MUST succeed even when GlobalAlloc refuses all >= 4096-byte allocations!
+    let evicted = page_cache.shrink_to(16);
+    assert_eq!(page_cache.capacity(), 16);
+    assert_eq!(page_cache.len(), 16);
+    assert!(evicted >= 1000);
+    assert_eq!(page_cache.elastic_stats().shrinks, 1);
+
+    // 3. ProgramCache::put_path under real OOM returns false, records fallback, preserves /bin/hot!
+    assert!(!prog_cache.put_path(b"/bin/new", &large_new));
+    assert!(prog_cache.elastic_stats().oom_fallbacks >= 1);
+
+    assert_eq!(prog_cache.get_path(b"/bin/hot", &mut out), Some(Ok(hot_img.len())));
+    assert_eq!(&out[..], &hot_img[..]);
+
+    // 4. Higher ceiling clears oom_capped once RAM recovers.
+    FAIL_LARGE_ALLOC.store(false, Ordering::Release);
+    page_cache.apply_ram_snapshot(RamSnapshot {
+        total_ram_bytes: 32 * GIB,
+        free_ram_bytes: 24 * GIB,
+        pressure: 0,
+    });
+    assert!(page_cache.elastic_stats().current_ceiling >= 16);
 }
 

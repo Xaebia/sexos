@@ -12,13 +12,10 @@
 //!   rename, remove, package install/prune/rollback, remount, or OTA update.
 
 use alloc::vec::Vec;
-
-#[path = "elastic_cache.rs"]
-#[allow(dead_code)]
-mod elastic_cache;
-
-#[allow(unused_imports)]
-pub use elastic_cache::{ElasticTelemetry, RamSnapshot};
+use crate::elastic_cache::{
+    exceeds_shrink_hysteresis, probe_system_ram, program_cache_ceiling_with_self,
+    ElasticTelemetry,
+};
 
 /// Maximum number of cached program images in the fixed slot table.
 pub const MAX_SLOTS: usize = 8;
@@ -41,38 +38,50 @@ pub const GROWN_HEAP_MID_BYTES: usize = 4 * 1024 * 1024;
 /// High byte budget when grown heap is at least 64 MiB (16 MiB).
 pub const GROWN_HEAP_HIGH_BYTES: usize = 16 * 1024 * 1024;
 
-/// Computes a safe program-image cache byte budget for `sexfiles`'s heap state.
+/// Computes a safe program-image cache `(max_slots, max_bytes)` budget for `sexfiles`.
 ///
-/// Never allocates under memory pressure or on the ungrown 128 KiB fixed ELF heap.
-/// On SexOS (`target_os = "none"`), scales elastically from live machine RAM when
-/// the service arena has grown.
+/// Never allocates on the ungrown 128 KiB fixed ELF heap. On SexOS (`target_os = "none"`),
+/// scales elastically from live machine RAM when the service arena has grown.
+pub fn budget_for_heap_elastic(
+    heap_total_bytes: usize,
+    heap_free_bytes: usize,
+    arena_grown: bool,
+    pressure: u64,
+) -> (usize, usize) {
+    if !arena_grown || heap_total_bytes <= FIXED_HEAP_BYTES {
+        return (0, 0);
+    }
+    if let Some(ram) = probe_system_ram(heap_total_bytes as u64) {
+        let effective_pressure = (pressure.min(u8::MAX as u64) as u8).max(ram.pressure);
+        return program_cache_ceiling_with_self(
+            ram.total_ram_bytes,
+            ram.free_ram_bytes,
+            0,
+            effective_pressure,
+        );
+    }
+    if pressure > 0 || heap_free_bytes < GROWN_HEAP_MIN_FREE {
+        return (0, 0);
+    }
+    let bytes = if heap_total_bytes >= 64 * 1024 * 1024 {
+        GROWN_HEAP_HIGH_BYTES
+    } else if heap_total_bytes >= 16 * 1024 * 1024 {
+        GROWN_HEAP_MID_BYTES
+    } else {
+        GROWN_HEAP_BASE_BYTES
+    };
+    (MAX_SLOTS, bytes)
+}
+
+/// Computes a safe program-image cache byte budget for `sexfiles`'s heap state.
+#[allow(dead_code)]
 pub fn budget_for_heap(
     heap_total_bytes: usize,
     heap_free_bytes: usize,
     arena_grown: bool,
     pressure: u64,
 ) -> usize {
-    if pressure > 0 || !arena_grown || heap_total_bytes <= FIXED_HEAP_BYTES {
-        return 0;
-    }
-    if let Some(ram) = elastic_cache::probe_system_ram(heap_total_bytes as u64) {
-        let (_slots, bytes) = elastic_cache::program_cache_ceiling(
-            ram.total_ram_bytes,
-            ram.free_ram_bytes,
-            pressure.min(u8::MAX as u64) as u8,
-        );
-        return bytes;
-    }
-    if heap_free_bytes < GROWN_HEAP_MIN_FREE {
-        return 0;
-    }
-    if heap_total_bytes >= 64 * 1024 * 1024 {
-        GROWN_HEAP_HIGH_BYTES
-    } else if heap_total_bytes >= 16 * 1024 * 1024 {
-        GROWN_HEAP_MID_BYTES
-    } else {
-        GROWN_HEAP_BASE_BYTES
-    }
+    budget_for_heap_elastic(heap_total_bytes, heap_free_bytes, arena_grown, pressure).1
 }
 
 /// Cache key distinguishing VFS program paths from disk-store entries.
@@ -142,6 +151,7 @@ pub struct ProgramCache {
     max_bytes: usize,
     max_slots: usize,
     elastic: bool,
+    puts_since_refresh: u8,
     clock: u64,
     hits: u64,
     misses: u64,
@@ -160,6 +170,7 @@ impl ProgramCache {
             max_bytes,
             max_slots: MAX_SLOTS,
             elastic: max_bytes > 0,
+            puts_since_refresh: 0,
             clock: 0,
             hits: 0,
             misses: 0,
@@ -183,7 +194,8 @@ impl ProgramCache {
     }
 
     /// Creates an elastic program cache with explicit `(max_slots, max_bytes)` ceilings.
-    #[allow(dead_code)]
+    /// When `elastic == true`, even a transient `(0, 0)` startup ceiling can warm up once
+    /// memory pressure clears.
     pub const fn new_elastic(max_slots: usize, max_bytes: usize) -> Self {
         Self {
             slots: Vec::new(),
@@ -191,6 +203,7 @@ impl ProgramCache {
             max_bytes,
             max_slots,
             elastic: true,
+            puts_since_refresh: 0,
             clock: 0,
             hits: 0,
             misses: 0,
@@ -241,7 +254,6 @@ impl ProgramCache {
     }
 
     /// Returns real elastic cache telemetry (ceilings, shrinks, grows, OOM fallbacks, peaks).
-    #[allow(dead_code)]
     pub fn elastic_stats(&self) -> ElasticTelemetry {
         ElasticTelemetry {
             active_capacity: self.max_bytes,
@@ -250,40 +262,77 @@ impl ProgramCache {
         }
     }
 
-    /// Applies an updated `(max_slots, max_bytes)` ceiling, evicting LRU entries immediately
-    /// when shrinking below current usage.
-    #[allow(dead_code)]
-    pub fn apply_ceiling(&mut self, max_slots: usize, max_bytes: usize) {
+    /// Fallibly compacts `slots` vector capacity using `try_reserve_exact` (never calls
+    /// `Vec::shrink_to_fit()`); leaves existing `slots` intact on OOM.
+    fn try_compact_slots_vec(&mut self) {
+        if self.max_slots == 0 && self.slots.is_empty() {
+            self.slots = Vec::new();
+            return;
+        }
+        if self.slots.capacity() <= self.max_slots.saturating_mul(2) {
+            return;
+        }
+        let target_cap = self.slots.len().max(self.max_slots);
+        let mut compacted = Vec::new();
+        if compacted.try_reserve_exact(target_cap).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            return;
+        }
+        compacted.extend(self.slots.drain(..));
+        self.slots = compacted;
+    }
+
+    fn apply_ceiling_with_pressure(&mut self, max_slots: usize, max_bytes: usize, pressure: u8) {
         self.elastic = true;
-        let shrank = max_bytes < self.max_bytes || max_slots < self.max_slots;
         let grew = max_bytes > self.max_bytes || max_slots > self.max_slots;
-        self.max_slots = max_slots;
-        self.max_bytes = max_bytes;
-        self.telemetry.current_ceiling = max_bytes;
-        self.telemetry.current_slots_ceiling = max_slots;
-        self.telemetry.peak_capacity = self.telemetry.peak_capacity.max(max_bytes);
+        let over_bytes = exceeds_shrink_hysteresis(self.used_bytes, max_bytes, pressure);
+        let over_slots = if pressure > 0 {
+            self.slots.len() > max_slots
+        } else {
+            self.slots.len() > max_slots.saturating_add(max_slots / 4)
+        };
+        let shrank_ceiling = max_bytes < self.max_bytes || max_slots < self.max_slots;
+
+        if pressure > 0 || !shrank_ceiling || over_bytes || over_slots {
+            self.max_slots = max_slots;
+            self.max_bytes = max_bytes;
+            self.telemetry.current_ceiling = max_bytes;
+            self.telemetry.current_slots_ceiling = max_slots;
+            self.telemetry.peak_capacity = self.telemetry.peak_capacity.max(max_bytes);
+        }
         if grew {
             self.telemetry.grows = self.telemetry.grows.saturating_add(1);
         }
-        if shrank {
+        if shrank_ceiling && (over_bytes || over_slots || pressure > 0) {
             while self.used_bytes > self.max_bytes || self.slots.len() > self.max_slots {
                 if !self.evict_lru() {
                     break;
                 }
             }
-            self.slots.shrink_to_fit();
+            self.try_compact_slots_vec();
             self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
         }
     }
 
-    /// Applies a system RAM snapshot `(total_ram_bytes, free_ram_bytes, pressure)`,
-    /// shrinking immediately if `pressure > 0`.
+    /// Applies an updated `(max_slots, max_bytes)` ceiling, evicting LRU entries immediately
+    /// when shrinking below current usage.
     #[allow(dead_code)]
+    pub fn apply_ceiling(&mut self, max_slots: usize, max_bytes: usize) {
+        let p = if max_bytes == 0 || max_slots == 0 { 2 } else { 0 };
+        self.apply_ceiling_with_pressure(max_slots, max_bytes, p);
+    }
+
+    /// Applies a system RAM snapshot `(total_ram_bytes, free_ram_bytes, pressure)`,
+    /// counting `used_bytes` as reclaimable free RAM and applying shrink hysteresis.
     pub fn apply_ram_snapshot(&mut self, total_ram_bytes: u64, free_ram_bytes: u64, pressure: u8) {
         self.telemetry.last_pressure = pressure;
-        let (slots, bytes) =
-            elastic_cache::program_cache_ceiling(total_ram_bytes, free_ram_bytes, pressure);
-        self.apply_ceiling(slots, bytes);
+        let (slots, bytes) = program_cache_ceiling_with_self(
+            total_ram_bytes,
+            free_ram_bytes,
+            self.used_bytes as u64,
+            pressure,
+        );
+        self.apply_ceiling_with_pressure(slots, bytes, pressure);
     }
 
     fn refresh_from_system(&mut self) {
@@ -294,18 +343,40 @@ impl ProgramCache {
         let heap_total = sex_rt::heap_usage().total as u64;
         #[cfg(not(target_os = "none"))]
         let heap_total = 0u64;
-        if let Some(ram) = elastic_cache::probe_system_ram(heap_total) {
+        if let Some(ram) = probe_system_ram(heap_total) {
             self.apply_ram_snapshot(ram.total_ram_bytes, ram.free_ram_bytes, ram.pressure);
         }
     }
 
+    /// Polls live pressure from idle loop or pressure-aware callers without touching hot hits.
+    #[allow(dead_code)]
+    pub fn poll_pressure(&mut self) {
+        if !self.elastic {
+            return;
+        }
+        #[cfg(target_os = "none")]
+        {
+            let p = sex_pdx::program_memory::pressure().min(u8::MAX as u64) as u8;
+            if p != self.telemetry.last_pressure || (p == 0 && self.max_bytes == 0) {
+                self.refresh_from_system();
+            }
+        }
+    }
+
+    fn note_put_refresh(&mut self) {
+        if !self.elastic {
+            return;
+        }
+        self.puts_since_refresh = self.puts_since_refresh.saturating_add(1);
+        if self.puts_since_refresh >= 8 || (self.max_bytes == 0 && self.puts_since_refresh >= 2) {
+            self.puts_since_refresh = 0;
+            self.refresh_from_system();
+        }
+    }
+
     /// Looks up a cached VFS program image (e.g. `/bin/<name>`) and copies it into `out`.
-    ///
-    /// - `None`: cache miss.
-    /// - `Some(Ok(len))`: cache hit, `len` bytes copied into `out[..len]`.
-    /// - `Some(Err(()))`: cache hit, but `out` is too small for the cached image (`TOO_LARGE`).
+    /// Zero syscalls / zero shrink on hot lookup!
     pub fn get_path(&mut self, path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
-        self.refresh_from_system();
         if self.max_bytes == 0 || self.max_slots == 0 {
             return None;
         }
@@ -318,7 +389,7 @@ impl ProgramCache {
 
     /// Inserts or replaces a VFS program image in the cache. Returns `true` if cached.
     pub fn put_path(&mut self, path: &[u8], data: &[u8]) -> bool {
-        self.refresh_from_system();
+        self.note_put_refresh();
         if self.max_bytes == 0 || self.max_slots == 0 {
             return false;
         }
@@ -329,7 +400,7 @@ impl ProgramCache {
     }
 
     /// Looks up a cached disk-store program image matching `(name, expected_len, expected_hash)`
-    /// and copies it into `out`.
+    /// and copies it into `out`. Zero syscalls / zero shrink on hot lookup!
     pub fn get_store(
         &mut self,
         name: [u64; 2],
@@ -337,7 +408,6 @@ impl ProgramCache {
         expected_hash: u64,
         out: &mut [u8],
     ) -> Option<Result<usize, ()>> {
-        self.refresh_from_system();
         if self.max_bytes == 0 || self.max_slots == 0 {
             return None;
         }
@@ -346,7 +416,7 @@ impl ProgramCache {
 
     /// Inserts or replaces a verified disk-store program image in the cache.
     pub fn put_store(&mut self, name: [u64; 2], hash: u64, data: &[u8]) -> bool {
-        self.refresh_from_system();
+        self.note_put_refresh();
         if self.max_bytes == 0 || self.max_slots == 0 {
             return false;
         }
@@ -393,8 +463,7 @@ impl ProgramCache {
     /// Drops all cached program images and releases their backing buffers (e.g. on OTA or remount).
     pub fn clear(&mut self) {
         let count = self.slots.len() as u64;
-        self.slots.clear();
-        self.slots.shrink_to_fit();
+        self.slots = Vec::new();
         self.used_bytes = 0;
         self.invalidations = self.invalidations.saturating_add(count);
     }

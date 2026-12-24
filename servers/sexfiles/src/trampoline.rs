@@ -204,6 +204,13 @@ pub extern "C" fn trampoline_main() {
         let bindings_pending = crate::fs_service::poll_binding_recovery();
         crate::restricted_io::poll();
         history.poll(pdx_reply);probes.poll(pdx_reply);documents.poll(pdx_reply);crate::fs_service::poll_replies();
+        static mut CACHE_PRESSURE_POLL_TICK: u8 = 0;
+        unsafe {
+            CACHE_PRESSURE_POLL_TICK = CACHE_PRESSURE_POLL_TICK.wrapping_add(1);
+            if CACHE_PRESSURE_POLL_TICK & 0x3F == 0 {
+                crate::fs_service::poll_cache_pressure();
+            }
+        }
         static mut SEXFILES_TRAMP_LISTEN_BUDGET: u32 = 8;
         unsafe {
             if SEXFILES_TRAMP_LISTEN_BUDGET > 0 {
