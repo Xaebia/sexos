@@ -22,7 +22,7 @@ ar=$(command -v llvm-ar-20 || command -v llvm-ar)
 nm=$(command -v llvm-nm-20 || command -v llvm-nm)
 lld=$(command -v ld.lld-20 || command -v ld.lld)
 
-KEEP="vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr vk_icdNegotiateLoaderICDInterfaceVersion sexos_nvk_wsi_set_ops sexos_nvk_wsi_bind_surface"
+KEEP="vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr vk_icdNegotiateLoaderICDInterfaceVersion sexos_nvk_wsi_set_ops sexos_nvk_wsi_bind_surface sexos_nvk_late_attach sexos_nvk_late_attach_from sexos_nvk_late_newest sexos_nvk_late_put sexos_nvk_late_pump"
 
 # The archives the device check links are exactly what the driver needs.
 ninja -C "$build" -t commands src/nouveau/vulkan/nvk_sexos_device_check | tail -1 > "$work/link-command.txt"

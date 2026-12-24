@@ -303,9 +303,11 @@ pub(crate) mod ahead {
                 };
                 let cache = PageCache::new_for_budget(budget);
                 let cap = cache.capacity();
+                let es = cache.elastic_stats();
                 sex_pdx::serial_record!(
-                    "[files.page_cache.init] capacity_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    "[files.page_cache.init] capacity_blocks={} ceiling_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
                     cap,
+                    es.current_ceiling,
                     cap * BLOCK_SIZE,
                     arena_grown as u8,
                     usage.total,
@@ -315,6 +317,15 @@ pub(crate) mod ahead {
                 *slot = Some(cache);
             }
             slot.as_mut().unwrap()
+        }
+    }
+
+    /// Polls memory pressure on an already-initialized page cache (never triggers lazy alloc).
+    pub fn poll_pressure() {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PAGE_CACHE)).as_mut() {
+                cache.poll_pressure();
+            }
         }
     }
 
@@ -416,7 +427,7 @@ pub(crate) mod ahead {
 /// disk program store). Sized from `sexfiles`'s grown service arena so it never
 /// allocates on the 128 KiB fixed ELF heap or under memory pressure.
 pub(crate) mod image_cache {
-    use crate::program_cache::{budget_for_heap, ProgramCache};
+    use crate::program_cache::{budget_for_heap_elastic, ProgramCache, FIXED_HEAP_BYTES};
 
     static mut PROGRAM_CACHE: Option<ProgramCache> = None;
 
@@ -427,11 +438,19 @@ pub(crate) mod image_cache {
                 let usage = sex_rt::heap_usage();
                 let arena_grown = super::HEAP_GROWN;
                 let pressure = sex_pdx::program_memory::pressure();
-                let max_bytes = budget_for_heap(usage.total, usage.free, arena_grown, pressure);
-                let cache = ProgramCache::new(max_bytes);
+                let (max_slots, max_bytes) =
+                    budget_for_heap_elastic(usage.total, usage.free, arena_grown, pressure);
+                let cache = if arena_grown && usage.total > FIXED_HEAP_BYTES {
+                    ProgramCache::new_elastic(max_slots, max_bytes)
+                } else {
+                    ProgramCache::new(max_bytes)
+                };
+                let es = cache.elastic_stats();
                 sex_pdx::serial_record!(
-                    "[files.program_cache.init] max_bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    "[files.program_cache.init] max_slots={} max_bytes={} ceiling_bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    max_slots,
                     max_bytes,
+                    es.current_ceiling,
                     arena_grown as u8,
                     usage.total,
                     usage.free,
@@ -443,16 +462,29 @@ pub(crate) mod image_cache {
         }
     }
 
+    pub fn poll_pressure() {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PROGRAM_CACHE)).as_mut() {
+                cache.poll_pressure();
+            }
+        }
+    }
+
     pub fn get_path(path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
         ensure_cache().get_path(path, out)
     }
 
     pub fn put_path(path: &[u8], data: &[u8]) {
-        if sex_pdx::program_memory::pressure() > 0 {
+        let p = sex_pdx::program_memory::pressure();
+        if p >= sex_pdx::program_memory::PRESSURE_CRITICAL {
             clear();
             return;
         }
-        let _ = ensure_cache().put_path(path, data);
+        let cache = ensure_cache();
+        if p > 0 {
+            cache.poll_pressure();
+        }
+        let _ = cache.put_path(path, data);
     }
 
     pub fn get_store(
@@ -465,11 +497,16 @@ pub(crate) mod image_cache {
     }
 
     pub fn put_store(name: [u64; 2], hash: u64, data: &[u8]) {
-        if sex_pdx::program_memory::pressure() > 0 {
+        let p = sex_pdx::program_memory::pressure();
+        if p >= sex_pdx::program_memory::PRESSURE_CRITICAL {
             clear();
             return;
         }
-        let _ = ensure_cache().put_store(name, hash, data);
+        let cache = ensure_cache();
+        if p > 0 {
+            cache.poll_pressure();
+        }
+        let _ = cache.put_store(name, hash, data);
     }
 
     /// Invalidates any cached VFS program image at `path` (or nested under `path/`).
@@ -491,6 +528,12 @@ pub(crate) mod image_cache {
             }
         }
     }
+}
+
+/// Polls memory pressure on already-initialized page/program caches (never allocates lazily).
+pub fn poll_cache_pressure() {
+    ahead::poll_pressure();
+    image_cache::poll_pressure();
 }
 /// File data a sequential reader keeps in the block buffer: one long device read (up to
 /// the whole 4 MiB buffer, SexDrive's full batch of commands in flight) serves the
@@ -1843,12 +1886,12 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
     if r.kind == w::READ_IO_STATS {
         if r.path_len != 0 || r.offset != 0 || r.length != 0 { return w::reply(r.seq, w::INVALID, 0); }
-        unsafe { READ_IO[index] }.encode(&mut region[w::PATH_BYTES..]).unwrap();
+        unsafe { READ_IO[index] }.encode(&mut region[w::PATH_BYTES..w::data_end(index)]).unwrap();
         return w::reply(r.seq, w::OK, w::ReadIoStats::BYTES as u32);
     }
     if r.kind == w::RUNS {
         if r.path_len != 0 || r.offset != 0 || r.length != 0 { return w::reply(r.seq, w::INVALID, 0); }
-        let n = runs_view(program, &mut region[w::PATH_BYTES..w::CACHE_AT]);
+        let n = runs_view(program, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, w::OK, n as u32);
     }
     // A client found now may have been absent when Files last looked: keep it, so its
@@ -1860,11 +1903,15 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         // A restarted Files may have lost writes its clients' caches still describe.
         if matches!(state, State::Ready(_)) { forget_stats(None); }
     }
-    // Tatami's Updates, Storage and About pages: read only, the system's `tatami` alone.
+    // Tatami's Updates, Storage and About pages: read only, the system's `tatami` alone,
+    // and the desktop's terminal (Spindle, which may already `update`) for `update status`
+    // (Updates and About only).
     if r.kind == sex_pdx::facts::KIND {
-        if program.is_none() || !program_is(caller, sex_pdx::facts::PROGRAM) { return w::reply(r.seq, w::DENIED, 0); }
+        let terminal = program.is_none() && sex_pdx::app_catalog::SPINDLE_TARGETS.contains(&caller)
+            && matches!(r.offset, sex_pdx::facts::UPDATES | sex_pdx::facts::ABOUT);
+        if !terminal && (program.is_none() || !program_is(caller, sex_pdx::facts::PROGRAM)) { return w::reply(r.seq, w::DENIED, 0); }
         let fs = match state { State::Ready(fs) => Some(fs), _ => None };
-        let (st, n) = crate::facts::answer(fs, r.offset, &mut region[w::PATH_BYTES..w::CACHE_AT]);
+        let (st, n) = crate::facts::answer(fs, r.offset, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, st, n);
     }
     if r.kind == w::INSTALL {
@@ -1876,7 +1923,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let go = (flags & w::INSTALL_GO != 0) && (flags & w::INSTALL_LIST == 0);
         if go && writes_pending() { if let State::Ready(fs) = state { commit_writes(fs); } }
         let fs = match state { State::Ready(fs) => Some(fs), _ => None };
-        let result = crate::installer::run(fs, &path[..path_len], r.offset, flags, &mut region[w::PATH_BYTES..]);
+        let result = crate::installer::run(fs, &path[..path_len], r.offset, flags, &mut region[w::PATH_BYTES..w::data_end(index)]);
         // Once the installer has written raw, the driver stops this system's writes and the
         // layout under the mounted filesystem may have changed: drop it until restart.
         if go && DiskFs::diskfs_block_call(sex_pdx::BLOCK_LAYOUT, 0, 0, 0) & 0xFF == sex_pdx::BLOCK_LAYOUT_LOCKED { *state = State::Absent; crate::organize::unmounted(); }
@@ -1931,7 +1978,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
             _ if is_rollback || is_once => None,
             _ => return w::reply(r.seq, w::UNAVAILABLE, 0),
         };
-        let result = crate::updater::run(fs, run_paths, &mut region[w::PATH_BYTES..]);
+        let result = crate::updater::run(fs, run_paths, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return match result { Ok((st, n)) => w::reply(r.seq, st, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == sex_pdx::package::KIND {
@@ -1950,7 +1997,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
             Some(b) => match program_package(b, r, &path[..path_len], &mut own) { Some(n) => &own[..n], None => return w::reply(r.seq, w::DENIED, 0) },
         };
         let folder = binding.as_ref().map(|b| &b.root[..b.len]);
-        let (st, n) = crate::packages::handle(fs, r.offset, arg, r.length, &mut region[w::PATH_BYTES..w::CACHE_AT], folder);
+        let (st, n) = crate::packages::handle(fs, r.offset, arg, r.length, &mut region[w::PATH_BYTES..w::data_end(index)], folder);
         return w::reply(r.seq, st, n);
     }
     let fs = match state { State::Ready(fs) => Some(fs), _ => None };
@@ -1966,11 +2013,11 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     if r.kind == w::OFFER {
         let Some(k) = program else { return w::reply(r.seq, w::DENIED, 0) };
         let binding = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] }.unwrap();
-        let (status, value) = offer(k, &binding, &path[..path_len], &mut region[w::PATH_BYTES..]);
+        let (status, value) = offer(k, &binding, &path[..path_len], &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, status, value);
     }
     if matches!(r.kind, w::PICK | w::PICKED | w::PICKS | w::ANSWER) {
-        let (status, value) = picker(program, r, &path[..path_len], &mut region[w::PATH_BYTES..]);
+        let (status, value) = picker(program, r, &path[..path_len], &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, status, value);
     }
     if (sex_pdx::disks::DISKS..=sex_pdx::disks::DISK_ANSWER).contains(&r.kind) {
@@ -1979,7 +2026,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let run = program.and_then(|k| bindings[k].map(|b| (k, program_target(k), b.task)));
         let whole = program.is_none_or(|k| bindings[k].is_some_and(|b| b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/")));
         let name = |k: usize| bindings.get(k).copied().flatten().map_or(alloc::vec::Vec::new(), |b| b.root[sex_pdx::program_store::DATA.len().min(b.len)..b.len].to_vec());
-        let (status, value) = crate::fs_disks::handle(fs, run, whole, &name, r, &mut region[w::PATH_BYTES..w::CACHE_AT]);
+        let (status, value) = crate::fs_disks::handle(fs, run, whole, &name, r, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, status, value);
     }
     if matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::UNLOCK | sex_pdx::home_lock::LOCK | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE) {
@@ -2090,7 +2137,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     let spelled_len = (r.path_len as usize).min(w::PATH_BYTES);
     spelled[..spelled_len].copy_from_slice(&region[..spelled_len]);
     let (head, cache) = region.split_at_mut(w::CACHE_AT);
-    let data = &mut head[w::PATH_BYTES..];
+    let data = &mut head[w::PATH_BYTES..w::data_end(index)];
     let Some(fs) = fs else {
         // No SexOS filesystem on this disk: only its own volumes under /media, read only,
         // plus read-only PREPARE for `/bin/<name>` served from `/media/<vol>/programs/<name>`.

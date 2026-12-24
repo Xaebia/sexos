@@ -198,6 +198,12 @@ pub mod id {
     pub const STARTUP_CUSTOMIZED: u16 = 67;
     /// Auto-hide SilkBar (0 = always visible, 1 = collapse & reveal on top-edge hover for 2.5s).
     pub const SILKBAR_AUTOHIDE: u16 = 68;
+    /// Night light on a schedule (0 = whenever its level is on, 1 = evenings only: warms
+    /// up over 19:00-20:00 local time, full until 06:00, cools down by 07:00).
+    pub const NIGHT_SCHEDULE: u16 = 69;
+    /// Consent to export anonymized crash bundles (0 = OFF, the default; 1 = allowed).
+    /// Gates `sex_pdx::crash_log::format_telemetry_bundle`; nothing sends a bundle yet.
+    pub const TELEMETRY_OPT_IN: u16 = 87;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -330,6 +336,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::WINDOW_TITLE_BARS, name: "desktop.window_title_bars", label: "Window title bars (Classic or Compact)", kind: Kind::Bool, default: 1 },
     Key { id: id::WINDOWS_FLOAT_FREELY, name: "desktop.windows_float_freely", label: "Float windows freely (off for auto-tiling)", kind: Kind::Bool, default: 0 },
     Key { id: id::SILKBAR_AUTOHIDE, name: "desktop.silkbar_autohide", label: "Auto-hide SilkBar", kind: Kind::Bool, default: 0 },
+    Key { id: id::NIGHT_SCHEDULE, name: "desktop.night_schedule", label: "Night light only in the evening (7 PM to 7 AM)", kind: Kind::Bool, default: 0 },
     Key { id: id::SCALE, name: "display.scale", label: "Scale (0 automatic)", kind: int(0, 3), default: 0 },
     Key { id: id::LAYOUT, name: "keyboard.layout", label: "Keyboard layout", kind: Kind::Choice(LAYOUTS), default: 0 },
     Key { id: id::REPEAT_DELAY, name: "keyboard.repeat_delay_ms", label: "Repeat delay (ms)", kind: int(150, 1000), default: 400 },
@@ -382,6 +389,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::NOTIFY_HIDDEN, name: "notifications.hidden", label: "Hide notifications", kind: Kind::Set(PROGRAMS), default: 0 },
     Key { id: id::FIRST_RUN_NETWORK, name: "privacy.network_first_run", label: "New programs asking for the network", kind: Kind::Choice(FIRST_RUN), default: 0 },
     Key { id: id::FIRST_RUN_MICROPHONE, name: "privacy.microphone_first_run", label: "New programs asking for the microphone", kind: Kind::Choice(FIRST_RUN), default: 0 },
+    Key { id: id::TELEMETRY_OPT_IN, name: "privacy.telemetry_opt_in", label: "Opt-in anonymized crash reports", kind: Kind::Bool, default: 0 },
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
@@ -830,6 +838,32 @@ mod tests {
         assert_eq!(d.value(id::WINDOW_TITLE_BARS), 0);
         assert_eq!(d.value(id::WINDOWS_FLOAT_FREELY), 1);
         assert_eq!(d.value(id::SILKBAR_AUTOHIDE), 1);
+    }
+
+    #[test]
+    fn telemetry_opt_in_defaults_off_and_round_trips() {
+        let mut c = Config::new();
+        assert_eq!(id::TELEMETRY_OPT_IN, 87);
+        assert_eq!(c.value(id::TELEMETRY_OPT_IN), 0);
+        // Legacy files that omit the key must stay strictly OFF.
+        assert_eq!(c.read(b"[privacy]\nnetwork_first_run = \"ask\"\n").invalid, 0);
+        assert_eq!(c.value(id::TELEMETRY_OPT_IN), 0);
+        // Out-of-range integers are refused rather than silently enabling telemetry.
+        assert_eq!(c.set(id::TELEMETRY_OPT_IN, -1), Err(SetError::OutOfRange));
+        assert_eq!(c.set(id::TELEMETRY_OPT_IN, 2), Err(SetError::OutOfRange));
+        assert_eq!(c.value(id::TELEMETRY_OPT_IN), 0);
+        // Explicit opt-in round-trips via TOML as boolean.
+        c.set(id::TELEMETRY_OPT_IN, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("[privacy]\n"), "{text}");
+        assert!(text.contains("telemetry_opt_in = true\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::TELEMETRY_OPT_IN), 1);
+        d.set(id::TELEMETRY_OPT_IN, 0).unwrap();
+        assert_eq!(d.value(id::TELEMETRY_OPT_IN), 0);
     }
 
     #[test]

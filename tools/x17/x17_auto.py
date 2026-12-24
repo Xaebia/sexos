@@ -13,6 +13,9 @@ Every 20 s:
      "x17-selfbuild-kit" (rustc, cargo, clang, wild, sexbuild, stage.tar) and writes it to
      the x17 through the Tether app's bridge (`tether-bridge call fs_write`, as
      tools/x17_release.py does for large programs), to the fixed paths in KIT_FILES.
+     A soak request {"run": RUN, "version": V, "soak": true, "count": 10} runs
+     tools/x17/update_soak.py: that build signed as V..V+count-1, installed one after
+     another, then `update rollback` (megawave 6 P14 proof); report in soak-V.json.
      An update loop {"ota_loop": 20, "run": RUN, "version": V} (megawave 6 round 0, PR 1593)
      waits for that run, then installs its image 20 times as versions V, V+1, ...: even
      cycles start it and wait for it to be accepted, odd cycles stage it, turn it down
@@ -21,6 +24,14 @@ Every 20 s:
      stranded x17 needs Andreas at the machine). Table in done/NAME/results.md.
      A models request {"models": true} writes every *.gguf in ~/Projects/Sex/models to the
      x17's /models/ the same way (for Zebra's GPU checks).
+     A stage request NAME.json = {"stage": true} writes every file under
+     sexwork/x17-auto/stage/NAME/{bin,data,models}/ to the same path on the x17, also through
+     the bridge. For test programs over tether push-file's 16 MiB limit. Links are skipped, so
+     only files really placed in that folder leave the Mac.
+     A power-cut request {"powercut": 100, "seed": 5} runs merged master's
+     scripts/x17/powercut_loop.py for that many cycles (megawave 6 P5): the x17 is cut
+     cold mid-write that many times and every committed file must read back. Its
+     results.md and powercut.json go to done/NAME/ and the table to done/NAME.log.
 Only numbers and booleans are read from a request; nothing in it is run as a command.
 
 Updates: the helper runs from ~/Projects/Sex/sexwork/x17-auto/x17_auto.py. Every 10 minutes it
@@ -41,7 +52,10 @@ BRIDGE_PORT = '7278'  # the port in the x17's /data/tether/tether.cfg since 12-1
 BRIDGE_PIN = '482910'  # the pairing PIN the x17's Tether app already knows (Andreas: run the bridge yourself)
 STATUS = AUTO / 'status.json'
 RELEASE = AUTO / 'x17_release.py'  # merged master's copy, see update_from_master
+SOAK = AUTO / 'update_soak.py'  # the same, for soak requests
 MODELS = SEX / 'models'  # GGUF files copied to the x17's /models/ by a models request
+STAGE = AUTO / 'stage'  # files a stage request copies to the x17
+STAGE_ROOTS = ('bin', 'data', 'models')  # top folders on the x17 a stage request may write
 KIT_ARTIFACT = 'x17-selfbuild-kit'
 # artifact file (inside its work folders) -> path on the x17 (Self-build thread, 12-18)
 KIT_FILES = {
@@ -93,6 +107,12 @@ def update_from_master():
         RELEASE.with_suffix('.new').write_bytes(rel.stdout)
         RELEASE.with_suffix('.new').replace(RELEASE)
         log('x17_release.py updated from master')
+    soak = subprocess.run(['git', '-C', str(SEX), 'show', 'origin/master:tools/x17/update_soak.py'], capture_output=True, timeout=30)
+    if soak.returncode == 0 and soak.stdout and (not SOAK.exists() or soak.stdout != SOAK.read_bytes()):
+        compile(soak.stdout, 'tools/x17/update_soak.py', 'exec')
+        SOAK.with_suffix('.new').write_bytes(soak.stdout)
+        SOAK.with_suffix('.new').replace(SOAK)
+        log('update_soak.py updated from master')
     new = subprocess.run(['git', '-C', str(SEX), 'show', f'origin/master:{UPSTREAM}'], capture_output=True, timeout=30)
     if new.returncode != 0 or not new.stdout or new.stdout == me.read_bytes():
         return
@@ -206,6 +226,44 @@ def handle_kit(req: Path, name: str, run: int):
     log(f'{name}: exit {rc}')
 
 
+POWERCUT_FILES = ('scripts/x17/powercut_loop.py', 'scripts/x17/run_checks.py')
+
+
+def handle_powercut(req: Path, name: str, cycles: int, seed: int):
+    """Runs merged master's power-cut loop; keeps tether serve up while it runs (hours)."""
+    write_status(state='powercut', request=name, cycles=cycles)
+    log(f'{name}: power-cut loop, {cycles} cycles')
+    tools, out_dir = AUTO / 'powercut-tools', DONE / name
+    tools.mkdir(parents=True, exist_ok=True)
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        for rel in POWERCUT_FILES:
+            got = subprocess.run(['git', '-C', str(SEX), 'show', f'origin/master:{rel}'], capture_output=True, timeout=30)
+            if got.returncode != 0 or not got.stdout:
+                out.write(f'[powercut] {rel} is not on merged master yet\n'); rc = 1
+                break
+            compile(got.stdout, rel, 'exec')
+            (tools / Path(rel).name).write_bytes(got.stdout)
+        if rc == 0:
+            cmd = [sys.executable, str(tools / 'powercut_loop.py'), '--cycles', str(cycles), '--seed', str(seed),
+                   '--out', str(out_dir), '--host', str(TETHER / 'tether_host.py'), '--dir', str(TETHER / 'logs')]
+            out.write(f'[auto] {" ".join(cmd)}\n'); out.flush()
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(TETHER))
+            while proc.poll() is None:
+                ensure_tether()
+                try:
+                    done = json.loads((out_dir / 'powercut.json').read_text()).get('done')
+                except (OSError, ValueError):
+                    done = None
+                write_status(state='powercut', request=name, cycles=cycles, done=done)
+                time.sleep(20)
+            rc = proc.returncode
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle_ota_loop(req: Path, name: str, cycles: int, run: int, version: int):
     write_status(state='ota_loop', request=name, run=run, cycles=cycles)
     log(f'{name}: update loop, {cycles} cycles from run {run}, versions {version}..{version + cycles - 1}')
@@ -262,17 +320,63 @@ def handle_models(req: Path, name: str):
     log(f'{name}: exit {rc}')
 
 
+def stage_files(root: Path):
+    """(local, x17 path) for each plain file under root's allowed top folders; links skipped."""
+    found = []
+    if root.is_symlink():
+        return found
+    for top in STAGE_ROOTS:
+        for folder, dirs, files in os.walk(root / top, followlinks=False):
+            folder = Path(folder)
+            if folder.is_symlink():
+                dirs[:] = []
+                continue
+            dirs.sort()
+            for f in sorted(files):
+                local = folder / f
+                if local.is_file() and not local.is_symlink() and not f.startswith('._') and f != '.DS_Store':
+                    found.append((local, '/' + local.relative_to(root).as_posix()))
+    return found
+
+
+def handle_stage(req: Path, name: str):
+    write_status(state='stage', request=name)
+    log(f'{name}: stage')
+    rc = 0
+    with open(DONE / f'{name}.log', 'w') as out:
+        files = stage_files(STAGE / name)
+        if not files:
+            out.write(f'[stage] nothing in {STAGE / name}\n')
+            rc = 1
+        end = time.time() + 900
+        while files and time.time() < end and not bridge_connected():
+            ensure_bridge(); time.sleep(10)
+        for local, remote in files:
+            ok, reply = bridge_write(local, remote)
+            out.write(f'[stage] {remote} {local.stat().st_size} bytes: {"ok" if ok else reply}\n'); out.flush()
+            rc = rc or (0 if ok else 1)
+        out.write(f'[auto] exit {rc}\n')
+    req.rename(DONE / req.name)
+    write_status(state='idle', last=name, last_rc=rc)
+    log(f'{name}: exit {rc}')
+
+
 def handle(req: Path):
     name = req.stem
     try:
         d = json.loads(req.read_text())
+        if 'powercut' in d:
+            return handle_powercut(req, name, max(1, min(int(d['powercut']), 1000)), int(d.get('seed', 5)))
         if 'ota_loop' in d:
             return handle_ota_loop(req, name, max(1, min(int(d['ota_loop']), 100)), int(d['run']), int(d['version']))
         if d.get('kit') is True:
             return handle_kit(req, name, int(d['run']))
         if d.get('models') is True:
             return handle_models(req, name)
+        if d.get('stage') is True:
+            return handle_stage(req, name)
         run, version = int(d['run']), int(d['version'])
+        soak = int(d['count']) if d.get('soak') is True else 0
         nvidia, no_programs = bool(d.get('nvidia', False)), bool(d.get('no_programs', False))
         skip_update = bool(d.get('skip_update', False))
     except Exception as e:  # malformed: park it with the reason
@@ -281,6 +385,10 @@ def handle(req: Path):
         return
     cmd = [sys.executable, str(RELEASE if RELEASE.exists() else SEX / 'tools/x17_release.py'), '--run', str(run), '--version', str(version),
            '--host', mac_ip()] + (['--nvidia'] if nvidia else []) + (['--no-programs'] if no_programs else []) + (['--skip-update'] if skip_update else [])
+    if soak:
+        # P14 proof: `count` signed updates of one build in a row, then a rollback.
+        cmd = [sys.executable, str(SOAK if SOAK.exists() else SEX / 'tools/x17/update_soak.py'), '--run', str(run),
+               '--first-version', str(version), '--count', str(soak), '--host', mac_ip()] + (['--no-rollback'] if d.get('no_rollback') else [])
     write_status(state='installing', request=name, run=run, version=version)
     log(f'{name}: waiting for run {run}')
     with open(DONE / f'{name}.log', 'w') as out:
@@ -292,7 +400,7 @@ def handle(req: Path):
         else:
             out.write(f'[auto] {" ".join(cmd)}\n'); out.flush()
             rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=str(SEX), env={**os.environ, 'SEXOS_ROOT': str(SEX)}).returncode
-            if rc != 0 and 'programs not written' in (DONE / f'{name}.log').read_text(errors='replace'):
+            if rc != 0 and not soak and 'programs not written' in (DONE / f'{name}.log').read_text(errors='replace'):
                 # Large programs need the Tether app's bridge: wait for it (Tether autostarts
                 # on the x17 since PR 1173), then write the programs again without an update.
                 out.write('[auto] waiting up to 15 min for the x17 Tether app on the bridge\n'); out.flush()

@@ -13,6 +13,7 @@ use sex_satin::qmd::{self, Qmd};
 use sex_satin::ring::{self, Channel, Ring, Timeline};
 use sex_satin::root::Root;
 mod differential;
+mod texture;
 
 pub(crate) const VA: u64 = 0x1_0000_0000;
 pub(crate) const SIZE: usize = 8 << 20;
@@ -27,11 +28,18 @@ pub(crate) struct Gpu {
     sem: [u32; 3],
     pub launches: u32,
     pub instrs: u64,
+    /// Texture header and sampler pools: address and last index.
+    header_pool: (u64, u32),
+    sampler_pool: (u64, u32),
+    /// Texture cache invalidations since the last launch (header, sampler, texels), and
+    /// whether the running launch had all three.
+    invalidated: u32,
+    textures_fresh: bool,
 }
 
 impl Gpu {
     pub(crate) fn new() -> Gpu {
-        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0 }
+        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false }
     }
     fn at(&self, va: u64) -> usize {
         assert!(va >= VA && va < VA + SIZE as u64, "GPU fault at {va:#x}");
@@ -92,6 +100,15 @@ impl Gpu {
                 self.inline_left -= 4;
             }
             SEND_PCAS_A => self.launch((v as u64) << 8),
+            SET_TEX_HEADER_POOL_A => self.header_pool.0 = (v as u64) << 32,
+            m if m == SET_TEX_HEADER_POOL_A + 4 => self.header_pool.0 |= v as u64,
+            m if m == SET_TEX_HEADER_POOL_A + 8 => self.header_pool.1 = v,
+            SET_TEX_SAMPLER_POOL_A => self.sampler_pool.0 = (v as u64) << 32,
+            m if m == SET_TEX_SAMPLER_POOL_A + 4 => self.sampler_pool.0 |= v as u64,
+            m if m == SET_TEX_SAMPLER_POOL_A + 8 => self.sampler_pool.1 = v,
+            INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI => self.invalidated |= 1,
+            INVALIDATE_SAMPLER_CACHE_NO_WFI => self.invalidated |= 2,
+            INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI => self.invalidated |= 4,
             SET_REPORT_SEMAPHORE_A => self.sem[0] = v,
             SET_REPORT_SEMAPHORE_B => self.sem[1] = v,
             SET_REPORT_SEMAPHORE_C => self.sem[2] = v,
@@ -107,6 +124,8 @@ impl Gpu {
 
     fn launch(&mut self, qmd_va: u64) {
         self.launches += 1;
+        self.textures_fresh = self.invalidated == 7;
+        self.invalidated = 0;
         let mut q = Qmd::default();
         for w in 0..qmd::QMD_WORDS {
             q.0[w] = self.r32(qmd_va + 4 * w as u64);
@@ -357,7 +376,7 @@ impl Gpu {
             let opc = f(0, 12) as u32;
             let base = opc & 0x1ff;
             let form = opc >> 9;
-            let reg = |r: &[u32; 256], n: u64| if n == 255 { 0 } else { r[n as usize] };
+            let reg = |r: &[u32; 256], n: u64| if n >= 255 { 0 } else { r[n as usize] };
             let cbuf = |gpu: &Gpu| -> u32 {
                 let off = f(38, 16) as u32;
                 assert_eq!(f(54, 5), 0, "only c[0x0]");
@@ -410,6 +429,61 @@ impl Gpu {
                     assert!(d + 3 < regs as u64, "HMMA D beyond REGISTER_COUNT_V");
                     out!(Ev::Hmma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
                 }
+                // Texture unit (bound handles, 2D): TEX, TLD, TLD4, TXQ, SULD.P, SUST.P.
+                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6f | 0xb97 | 0xb9b) => {
+                    assert!(self.textures_fresh, "texture caches not invalidated before this launch");
+                    let off = f(40, 14) as u32 * 4;
+                    assert_eq!(f(54, 5), 0, "handle in c[0x0]");
+                    assert!(off + 4 <= cb0_size);
+                    let handle = self.r32(cb0 + off as u64);
+                    let m = texture::Image::load(self, handle);
+                    let (an, bn) = (f(24, 8), f(32, 8));
+                    let next = |r: &[u32; 256]| {
+                        assert_eq!(an % 2, 0, "register pair");
+                        reg(r, an + 1)
+                    };
+                    let texel = match opc {
+                        0xb6f => {
+                            assert_eq!((f(61, 3), f(64, 8)), (0, 255), "TXQ of TEX_HEADER_DIMENSION");
+                            let v = match f(72, 4) { 1 => m.width, 2 => m.height, x => panic!("TXQ mask {x}") };
+                            set(&mut r, d, v as u32);
+                            continue;
+                        }
+                        0xb97 | 0xb9b => {
+                            // SU*.P.2D.STRONG.SM.IGN, all four channels.
+                            assert_eq!((f(60, 4), f(72, 8), bit(84)), (6, 0xaf, true), "surface modifiers");
+                            let (x, y) = (a as i32 as i64, next(&r) as i32 as i64);
+                            if opc == 0xb9b {
+                                assert_eq!(bn % 4, 0, "register quad");
+                                m.store(self, x, y, [0, 1, 2, 3].map(|k| reg(&r, bn + k)));
+                                continue;
+                            }
+                            assert_eq!(d % 4, 0, "register quad");
+                            let v = m.texel(self, x, y);
+                            for k in 0..4 {
+                                set(&mut r, d + k, v[k as usize]);
+                            }
+                            continue;
+                        }
+                        _ => {
+                            assert_eq!((f(60, 4), f(72, 4), f(81, 4)), (3, 0xf, 0xf), "texture modifiers");
+                            // LL (3) puts x and y in operand a and the level in b.
+                            let b = reg(&r, bn);
+                            let (x, y) = if opc != 0xb63 && f(87, 2) == 3 { (a, next(&r)) } else { (a, b) };
+                            let s = |gpu: &Gpu| texture::Sampler::load(gpu, handle);
+                            match opc {
+                                0xb66 => m.texel(self, x as i32 as i64, y as i32 as i64),
+                                0xb63 => s(self).gather(self, &m, fl(x), fl(y), f(87, 2) as usize),
+                                _ => s(self).sample(self, &m, fl(x), fl(y)),
+                            }
+                        }
+                    };
+                    let d2 = f(64, 8);
+                    assert_eq!((d % 2, d2 % 2), (0, 0), "register pairs");
+                    for (n, v) in [d, d + 1, d2, d2 + 1].into_iter().zip(texel) {
+                        set(&mut r, n, v);
+                    }
+                }
                 (_, 0x226) => {
                     // IDP.4A.S8.S8: c + the dot product of a and b as four signed bytes.
                     assert_eq!(f(72, 8), 0x06, "IDP modifiers");
@@ -418,7 +492,8 @@ impl Gpu {
                     let dot = (0..4).map(|j| sb(a, j) * sb(bv, j)).sum::<i32>();
                     set(&mut r, d, c.wrapping_add(dot as u32));
                 }
-                (_, 0x918) => {}
+                // NOP, MEMBAR, ERRBAR, CCTL.IVALL: this memory has no caches to order.
+                (_, 0x918 | 0x992 | 0x9ab | 0x98f) => {}
                 (_, 0x947) => {
                     let rel = ((f(34, 48) as i64) << 16 >> 16) * 4;
                     assert!(rel != -16, "ran into the trailing self-branch");
@@ -492,7 +567,14 @@ impl Gpu {
                     set(&mut r, d, v);
                 }
                 (0x024, _) => {
-                    let v = a.wrapping_mul(src_b(&r, self)).wrapping_add(c);
+                    let v = if bit(74) {
+                        // IMAD.X: c (or ~c) plus the carry in bits 87..89.
+                        let c = if bit(75) { !c } else { c };
+                        let ci = p[f(87, 3) as usize] as u32;
+                        a.wrapping_mul(src_b(&r, self)).wrapping_add(c).wrapping_add(ci)
+                    } else {
+                        a.wrapping_mul(src_b(&r, self)).wrapping_add(c)
+                    };
                     set(&mut r, d, v);
                 }
                 (_, 0x625) => {
@@ -517,11 +599,15 @@ impl Gpu {
                     set(&mut r, d + 1, (v >> 32) as u32);
                 }
                 (0x010, _) => {
-                    let mut b = src_b(&r, self);
-                    if form != 4 && bit(63) {
-                        b = b.wrapping_neg();
+                    let b = src_b(&r, self);
+                    // A negated b is ~b + 1 in 33 bits, so a - b carries when a >= b.
+                    let b = if form != 4 && bit(63) { (!b) as u64 + 1 } else { b as u64 };
+                    let sum = a as u64 + b + c as u64;
+                    set(&mut r, d, sum as u32);
+                    let co = f(81, 3) as usize;
+                    if co != 7 {
+                        p[co] = sum >> 32 != 0;
                     }
-                    set(&mut r, d, a.wrapping_add(b).wrapping_add(c));
                 }
                 (0x012, _) => {
                     let b = src_b(&r, self);
@@ -534,15 +620,17 @@ impl Gpu {
                     set(&mut r, d, v);
                 }
                 (0x019, _) => {
-                    let s = src_b(&r, self) & 31;
+                    // A funnel shift of {c:a}, the amount clamped (no .W): to 32 for the
+                    // 32-bit types (S32 2, U32 3), to 64 for S64 (0) and U64 (1).
                     let ty = f(73, 3);
-                    let v = if bit(76) {
-                        assert!(bit(80), ".HI");
-                        if ty == 2 { ((c as i32) >> s) as u32 } else { c >> s }
+                    let s = src_b(&r, self).min(if ty < 2 { 64 } else { 32 });
+                    let x = (c as u64) << 32 | a as u64;
+                    let v: u64 = if bit(76) {
+                        if ty == 0 || ty == 2 { ((x as i64 as i128) >> s) as u64 } else { ((x as u128) >> s) as u64 }
                     } else {
-                        a << s
+                        ((x as u128) << s) as u64
                     };
-                    set(&mut r, d, v);
+                    set(&mut r, d, if bit(80) { (v >> 32) as u32 } else { v as u32 });
                 }
                 (0x021, _) => {
                     let mut b = fl(src_b(&r, self));
@@ -572,7 +660,17 @@ impl Gpu {
                         Some(a.cmp(&b))
                     };
                     use core::cmp::Ordering::*;
+                    // .EX: the high word of a 64-bit compare; bits 68..70 carry the low
+                    // word's (unsigned) result, which decides when the high words tie.
+                    let ex = !float && bit(72);
+                    let ci = p[f(68, 3) as usize];
                     let v = match (cmp, ord) {
+                        (2, Some(o)) if ex => o == Equal && ci,
+                        (5, Some(o)) if ex => o != Equal || ci,
+                        (1, Some(o)) if ex => o == Less || (o == Equal && ci),
+                        (3, Some(o)) if ex => o == Less || (o == Equal && ci),
+                        (4, Some(o)) if ex => o == Greater || (o == Equal && ci),
+                        (6, Some(o)) if ex => o == Greater || (o == Equal && ci),
                         (7, o) => o.is_some(),
                         (8, o) => o.is_none(),
                         (9..=14, None) => true,
@@ -799,6 +897,7 @@ impl Gpu {
                     let half = size < 4;
                     let words = match size {
                         0..=4 => 1,
+                        5 => 2,
                         6 if opc == 0x381 => 4,
                         m => panic!("memory size {m}"),
                     };
@@ -831,8 +930,11 @@ impl Gpu {
                             set(&mut r, d + k, v);
                         }
                     } else {
-                        let v = reg(&r, f(32, 8));
-                        self.w32(va, v);
+                        assert!(va % (4 * words) == 0, "STG at {va:#x} not aligned to its size");
+                        for k in 0..words {
+                            let v = reg(&r, f(32, 8) + k);
+                            self.w32(va + 4 * k, v);
+                        }
                     }
                 }
                 _ => panic!("unknown instruction {opc:#x} at {:#x}", pc - 16),
@@ -934,6 +1036,7 @@ struct Ctx {
     ring: Ring,
     vram: Heap,
     fence: Timeline,
+    pools: Option<push::TexturePools>,
 }
 
 impl Ctx {
@@ -945,6 +1048,7 @@ impl Ctx {
             ring: Ring::new(64, 0x77).unwrap(),
             vram,
             fence: Timeline::new(fence_va),
+            pools: None,
         }
     }
     fn buffer_f32(&mut self, data: &[f32]) -> u64 {
@@ -973,6 +1077,9 @@ impl Ctx {
         let mut words = vec![0u32; 16384];
         let mut p = Push::new(&mut words);
         push::compute_setup(&mut p, &push::ComputeSetup { local_memory: scratch, local_memory_bytes: 1 << 16, local_per_tpc: 0, max_sm_count: 46 }).unwrap();
+        if let Some(t) = &self.pools {
+            push::texture_pools(&mut p, t).unwrap();
+        }
         dispatch::upload_program(&mut p, program, k).unwrap();
         let point = self.fence.advance();
         dispatch::record(&mut p, k, root, Slots { program, root: root_va, qmd: qmd_va }, groups, None).unwrap();
@@ -1514,6 +1621,44 @@ fn the_compute_api_runs_dependent_dispatches_and_frees_its_memory() {
     assert_eq!(dev.queue.0.launches, 6);
 }
 
+/// Descriptor sets through the compute API: each buffer goes to the slot the kernel
+/// gave its (set, binding).
+#[test]
+fn the_compute_api_binds_descriptor_sets() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    let p = dev.create_pipeline(&samples::descriptor_sets()).unwrap();
+    let a: Vec<u32> = (0..64u32).map(|i| i * 11 + 3).collect();
+    let b: Vec<u32> = (0..64u32).map(|i| 1000 - i).collect();
+    let bufs: Vec<_> = (0..5).map(|_| dev.create_buffer(256).unwrap()).collect();
+    dev.write(&bufs[0], 0, &a).unwrap();
+    dev.write(&bufs[1], 0, &b).unwrap();
+    let mut c = dev.commands();
+    // set 1 binding 1 is unused by the kernel; any buffer may sit there.
+    let sets: [&[&sex_satin::device::Buffer]; 3] = [&[&bufs[0]], &[&bufs[1], &bufs[4], &bufs[2]], &[&bufs[4], &bufs[3]]];
+    c.dispatch_sets(&mut dev, &p, &sets, &[], [1, 1, 1]).unwrap();
+    dev.submit(c).unwrap();
+    let (mut o, mut q) = (vec![0u32; 64], vec![0u32; 64]);
+    dev.read(&bufs[2], 0, &mut o).unwrap();
+    dev.read(&bufs[3], 0, &mut q).unwrap();
+    for i in 0..64 {
+        assert_eq!(o[i], a[i] * 3 + b[i], "o[{i}]");
+        assert_eq!(q[i], a[i] ^ b[i], "p[{i}]");
+    }
+}
+
+/// Images through the compute API: one dispatch's stores reach the next dispatch's
+/// loads and texture fetches, twice over.
+#[test]
+fn the_compute_api_stores_and_samples_images() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    assert_eq!(sex_satin::image_check::run(&mut dev), Ok(0));
+    assert_eq!(dev.queue.0.launches, 6);
+}
+
 /// std's float math for the stage V4 references.
 struct StdMath;
 impl sex_bobbin::samples::lang::FloatMath for StdMath {
@@ -1559,6 +1704,17 @@ fn run_lang(opts: &sex_bobbin::Options) -> usize {
         let vas: Vec<u64> = case.buffers.iter().map(|b| cx.buffer_u32(b)).collect();
         for (n, (va, b)) in vas.iter().zip(&case.buffers).enumerate() {
             root.set_buffer(n as u32, *va, (b.len() * 4) as u32).unwrap();
+        }
+        let push: Vec<u32> = case.addresses.iter().flat_map(|&s| [vas[s] as u32, (vas[s] >> 32) as u32]).collect();
+        root.set_push(0, &push).unwrap();
+        if !case.images.is_empty() {
+            let (headers, samplers) = sex_satin::image::case_pools(&case, &k, &mut root, |n| vas[n]).unwrap_or_else(|e| panic!("{}: {e:?}", case.name));
+            cx.pools = Some(push::TexturePools {
+                header_pool: cx.buffer_u32(&headers),
+                headers: headers.len() as u32 / 8,
+                sampler_pool: cx.buffer_u32(&samplers),
+                samplers: samplers.len() as u32 / 8,
+            });
         }
         cx.run(&k, &mut root, [1, 1, 1]);
         for (binding, want, tol) in &case.checks {

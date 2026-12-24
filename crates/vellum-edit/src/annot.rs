@@ -123,7 +123,7 @@ impl Editor {
     /// Annotation permissions in signed revisions require DocMDP/FieldMDP evaluation.
     /// Until that policy is implemented, do not silently invalidate a signature.
     fn require_unsigned_annotations(&self) -> Result<(), Error> {
-        if self.signed_edit_restricted()? {
+        if !matches!(self.edit_rights()?, crate::EditRights::Free | crate::EditRights::FillAndSign { annotations: true }) {
             return Err(Error::BadValue("cannot edit annotations in a signed PDF".into()));
         }
         Ok(())

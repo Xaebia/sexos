@@ -16,6 +16,7 @@ extern crate std;
 pub mod animation;
 pub mod arena;
 pub mod builds;
+pub mod chart;
 pub mod command;
 pub mod cow_journal;
 pub mod deck;
