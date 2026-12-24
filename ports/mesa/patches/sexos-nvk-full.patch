@@ -1199,7 +1199,7 @@ index f7a4b50..4c7aad7 100644
    'nvk_physical_device.c',
    'nvk_physical_device.h',
    'nvk_private.h',
-@@ -65,16 +71,38 @@ nvk_files = files(
+@@ -65,16 +71,40 @@ nvk_files = files(
    'nvk_upload_queue.h',
    'nvk_wsi.c',
    'nvk_wsi.h',
@@ -1221,6 +1221,8 @@ index f7a4b50..4c7aad7 100644
 +    'nvkmd/sexos/sexos_nvk_cache.c',
 +    'nvkmd/sexos/sexos_nvk_cache.h',
 +    'nvkmd/sexos/sexos_nvk_ctx.c',
++    'nvkmd/sexos/sexos_nvk_late.c',
++    'nvkmd/sexos/sexos_nvk_late.h',
 +    'nvkmd/sexos/sexos_nvk_mem.c',
 +    'nvkmd/sexos/sexos_nvk_pdx.c',
 +    'nvkmd/sexos/device_info_v2.c',
@@ -1244,7 +1246,7 @@ index f7a4b50..4c7aad7 100644
  nvk_entrypoints = custom_target(
    'nvk_entrypoints',
    input : [vk_entrypoints_gen, vk_api_xml],
-@@ -98,7 +126,6 @@ if host_machine.system() == 'sexos'
+@@ -98,7 +128,6 @@ if host_machine.system() == 'sexos'
                   '-Wl,--build-id=sha1', '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
      link_depends : [files('sexos-build-id.ld'), meson.get_external_property('sexos_discovery_archive')],
    )
@@ -1252,7 +1254,7 @@ index f7a4b50..4c7aad7 100644
  endif
  
  nvk_deps = [
-@@ -118,18 +145,30 @@ nvk_deps = [
+@@ -118,18 +147,30 @@ nvk_deps = [
  
  nvk_flags = []
  
@@ -1283,7 +1285,7 @@ index f7a4b50..4c7aad7 100644
      sha1_h,
    ],
    include_directories : [
-@@ -137,6 +176,7 @@ libnvk = static_library(
+@@ -137,6 +178,7 @@ libnvk = static_library(
      inc_gallium_aux,
      inc_include,
      inc_src,
@@ -1291,7 +1293,7 @@ index f7a4b50..4c7aad7 100644
    ],
    link_with : [libnouveau_codegen],
    dependencies : [nvk_deps, idep_nouveau_codegen],
-@@ -144,6 +184,53 @@ libnvk = static_library(
+@@ -144,6 +186,54 @@ libnvk = static_library(
    gnu_symbol_visibility : 'hidden',
  )
  
@@ -1323,9 +1325,10 @@ index f7a4b50..4c7aad7 100644
 +  # draw is Stage N3 (3D C797 triangle), window is Stage N4 (live Silk Shell),
 +  # scene is a heavier 3D run, swapchain draws through VkSurfaceKHR/VkSwapchainKHR,
 +  # rayquery traces the Rays House scene with VK_KHR_ray_query, rtpipe runs
-+  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores.
++  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores,
++  # late steers queued frames.
 +  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery',
-+                   'rtpipe', 'ttu']
++                   'rtpipe', 'ttu', 'late']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
