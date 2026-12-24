@@ -821,10 +821,13 @@ fn log_schedule(schedule: Option<(u32, u32)>, bar0: &mut Bar0, at: &str) {
 }
 
 /// Program lanes opened by default: slots 1..=LANES, one channel and address space
-/// each (slot 0 stays free). Every program gets one of its own; a seventh is told BUSY.
-/// The slot after them is the service's own lane, which clears free video memory.
+/// each (slot 0 stays free). Every program gets one of its own; one more is told BUSY.
+/// The last slot is the service's own lane, which clears free video memory. With the
+/// desktop compositor (`organza-service`) the slot before it is the desktop's.
 #[cfg(feature = "nvk-program-service")]
-const LANES: usize = super::nvk_v3_fixture::MAX_LANES - 1;
+const LANES: usize = super::nvk_v3_fixture::MAX_LANES - 1 - cfg!(feature = "organza-service") as usize;
+#[cfg(feature = "nvk-program-service")]
+const WASHER: usize = super::nvk_v3_fixture::MAX_LANES - 1;
 /// Events are watched this long after each step of opening or freeing one lane. The
 /// first lane keeps the full QUIET_MS; the others repeat steps it has just proven.
 #[cfg(feature = "nvk-program-service")]
@@ -917,6 +920,36 @@ fn wait_recovered(schedule: Option<(u32, u32)>, session: &mut Session<'_, '_>, b
     }
 }
 
+/// The GPU's L2 cache writes back what batches wrote to CPU memory, then forgets that memory.
+/// Afterwards the pages can go to another program, or to a mapping that must not be cached.
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` and `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE`
+/// (535.113.01 `kmemsysDoCacheOp_GM107`, `kmemsysWriteL2SysmemInvalidateReg_TU102`); bits 0
+/// and 1 stay set until each is done.
+#[cfg(feature = "nvk-program-service")]
+pub(super) fn empty_l2(bar0: &mut Bar0, clock: &mut GuardClock) -> Result<(), Error> {
+    const FLUSH_DIRTY: u32 = 0x07_0010;
+    const SYSMEM_INVALIDATE: u32 = 0xb8_0f00;
+    const LIMIT_MS: u64 = 100;
+    /// Reads before the first pause: it is usually done within microseconds.
+    const QUICK_READS: u32 = 256;
+    for register in [FLUSH_DIRTY, SYSMEM_INVALIDATE] {
+        bar0.write(register, 1);
+        let started = sex_pdx::get_ticks();
+        let mut reads = 0u32;
+        while bar0.read(register) & 3 != 0 {
+            reads += 1;
+            if reads < QUICK_READS {
+                continue;
+            }
+            if sex_pdx::get_ticks().wrapping_sub(started) > LIMIT_MS {
+                return Err(Error::Gsp("the L2 cache did not empty"));
+            }
+            clock.pause_for(1)?;
+        }
+    }
+    Ok(())
+}
+
 /// Why a lane's channel is taken down.
 #[cfg(feature = "nvk-program-service")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -997,6 +1030,11 @@ pub(super) struct LiveNvkV3<'a> {
     lanes: alloc::vec::Vec<Lane<'a>>,
     /// Clears free video memory. None: allocations are cleared through PRAMIN.
     washer: Option<Lane<'a>>,
+    /// The desktop compositor's own lane.
+    #[cfg(feature = "organza-service")]
+    desktop: Option<Lane<'a>>,
+    #[cfg(feature = "organza-service")]
+    shares: sex_gpu_nv::desktop_share::Shares,
     pub clock: GuardClock,
     host: V3LaneHost,
     /// A page fault was announced at this tick; the notice naming its lane is due.
@@ -1120,6 +1158,7 @@ impl<'a> Lane<'a> {
         free_lane_object(session, bar0, clock, client, self.channel, "channel")?;
         lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
         log_schedule(schedule, bar0, "channel_freed");
+        empty_l2(bar0, clock)?;
         if self.vas_attached {
             free_lane_object(session, bar0, clock, client, r535_vas::VAS_HANDLE, "vas")?;
         }
@@ -1151,8 +1190,35 @@ impl<'a> Lane<'a> {
     }
 }
 
+/// One of Display's frames in a program's address space.
+#[cfg(feature = "organza-service")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameLoan {
+    slot: ProgramSlot,
+    generation: u64,
+    object: u64,
+}
+
 #[cfg(feature = "nvk-program-service")]
 impl LiveNvkV3<'static> {
+    /// `bytes` (page multiple) from the END of the DMA tail, for PD53's own work
+    /// (Organza). The front stays for lane rebuilds. None when the tail is short.
+    #[cfg(feature = "organza-service")]
+    pub(super) fn take_dma(&mut self, bytes: usize) -> Option<Dma<'static>> {
+        const KEEP: usize = 4 << 20;
+        let tail = self.host.dma_tail.take()?;
+        if bytes % PAGE != 0 || tail.cpu.len() < bytes + KEEP {
+            self.host.dma_tail = Some(tail);
+            return None;
+        }
+        let Dma { cpu, bus } = tail;
+        let cut = cpu.len() - bytes;
+        let (rest, mine) = cpu.split_at_mut(cut);
+        self.host.dma_tail = Some(Dma::new(rest, bus));
+        Some(Dma::new(mine, bus + cut as u64))
+    }
+
     pub(super) fn set_live(&mut self) {
         for lane in &mut self.lanes {
             lane.service.set_live();
@@ -1168,6 +1234,150 @@ impl LiveNvkV3<'static> {
 
     pub(super) fn active_client_count(&self) -> usize {
         self.lanes.iter().map(|lane| lane.service.active_client_count()).sum()
+    }
+
+    /// The desktop's lane while it works. The service stays at this address until then.
+    #[cfg(feature = "organza-service")]
+    pub(super) fn desktop(&mut self) -> Option<&mut super::nvk_v3_fixture::Service<'static>> {
+        self.desktop.as_mut().filter(|lane| lane.state == LaneState::Live).map(|lane| &mut *lane.service)
+    }
+
+    /// Whether the desktop's channel is proven gone, so that memory lent to it can go back.
+    #[cfg(feature = "organza-service")]
+    pub(super) fn desktop_freed(&self) -> bool {
+        self.desktop.as_ref().is_none_or(|lane| lane.state == LaneState::Stopped)
+    }
+
+    /// Takes the desktop's lane down. It is not opened again: Display draws with the CPU.
+    #[cfg(feature = "organza-service")]
+    fn stop_desktop(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, why: &str) {
+        let Self { desktop, host, clock, shares, .. } = self;
+        let Some(lane) = desktop.as_mut().filter(|lane| lane.state == LaneState::Live) else { return };
+        shares.clear();
+        lane.service.mark_dead();
+        lane.state = LaneState::Stopped;
+        session.settle_slot(lane.slot, true);
+        let how = if why == "fault" { Teardown::Faulted } else { Teardown::Running };
+        let freed = lane.teardown(host, clock, session, bar0, how);
+        if freed.is_err() {
+            lane.state = LaneState::Retired;
+        }
+        log!("{} phase=desktop_stopped why={} freed={:?}", LABEL, why, freed);
+    }
+
+    /// Lets the desktop's lane read `bytes` of a program's memory at `va`: the object is the
+    /// program's own answer from MEM_PIN or VRAM_ALLOC, so it can be system or video memory,
+    /// `kind` its page kind (0 for linear). It ends before the program can take the memory
+    /// back or is gone; [`Self::is_shared`] tells. Nothing may run on the desktop's lane now.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)] // Display's frames use it next.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn share(&mut self, bar0: &mut Bar0, pd: u32, object: u64, offset: u64, bytes: u64,
+        va: u64, kind: u8) -> Result<u64, &'static str> {
+        let owner = self.lanes.iter().find(|lane| lane.state == LaneState::Live && lane.service.serves(pd)).ok_or("no_program")?;
+        let pin = owner.service.pin_of(pd, object).ok_or("not_its_object")?;
+        let share = sex_gpu_nv::desktop_share::Share { pd, object, va, bytes };
+        let memory = sex_gpu_nv::desktop_share::part_of(&pin, offset, bytes).ok_or("range")?;
+        self.shares.room_for(&share)?;
+        let clock = &mut self.clock;
+        let desktop = self.desktop.as_mut().filter(|lane| lane.state == LaneState::Live).ok_or("no_desktop")?;
+        desktop.service.map_shared(bar0, clock, va, memory, pin.is_vram, kind)?;
+        Ok(self.shares.add(share))
+    }
+
+    /// Lets a program draw straight into `memory`, a loan PD53 holds (Display's frame spans),
+    /// at `va`, an address in the program's own GPU range that it left free. One frame costs
+    /// no copy then. Take it back with [`Self::frame_back`] when [`Self::rendered`] says the
+    /// program is done with it.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)] // Display's full-screen frames use it next.
+    pub(super) fn lend_frame(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, pd: u32, va: u64,
+        memory: core::ops::Range<u64>) -> Result<FrameLoan, &'static str> {
+        let clock = &mut self.clock;
+        let index = self.lanes.iter().position(|lane| lane.state == LaneState::Live && lane.service.serves(pd))
+            .ok_or("no_program")?;
+        let lane = &mut self.lanes[index];
+        let lent = lane.service.lend_frame(bar0, clock, pd, va, memory);
+        let (slot, generation) = (lane.slot, lane.generation);
+        if lent == Err(super::nvk_v3_fixture::FRAME_STUCK) {
+            self.quarantine(session, bar0, index, Teardown::Running);
+        }
+        lent.map(|object| FrameLoan { slot, generation, object })
+    }
+
+    /// Ok: the program can't reach the frame any more, whatever became of it. Err: it still
+    /// may, so its lane is taken down; ask [`Self::frame_lent`] before the memory is reused.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn frame_back(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, loan: FrameLoan)
+        -> Result<(), &'static str> {
+        if !self.frame_lent(loan) {
+            return Ok(());
+        }
+        let clock = &mut self.clock;
+        let Some(index) = self.lanes.iter().position(|lane| lane.slot == loan.slot) else { return Ok(()) };
+        if self.lanes[index].state != LaneState::Live {
+            return Err("lane_lost");
+        }
+        let back = self.lanes[index].service.frame_back(bar0, clock, loan.object);
+        if let Err(error) = back {
+            log!("{} phase=frame_stuck slot={} object={} reason={}", LABEL, loan.slot.index(), loan.object, error);
+            self.quarantine(session, bar0, index, Teardown::Running);
+        }
+        back
+    }
+
+    /// Whether a program's GPU work may still reach this frame. A lane taken down for good
+    /// or opened again has lost its old address space, so its frames are free.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn frame_lent(&self, loan: FrameLoan) -> bool {
+        self.lanes.iter().any(|lane| lane.slot == loan.slot && lane.generation == loan.generation
+            && lane.state != LaneState::Stopped && lane.service.frame_lent(loan.object))
+    }
+
+    /// Whether the GPU has finished `point` of this program's own context. None: the context
+    /// is gone or lost, so the point may never come. A memory read, cheap on every pass: the
+    /// serve loop is woken by the completion interrupt, so the desktop can draw a frame the
+    /// moment it is ready without the program or Display being asked.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)] // Display's frames use it next.
+    pub(super) fn rendered(&self, pd: u32, token: u64, point: u64) -> Option<bool> {
+        self.lanes.iter().find(|lane| lane.state == LaneState::Live && lane.service.serves(pd))?
+            .service.rendered(pd, token, point)
+    }
+
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn is_shared(&self, id: u64) -> bool {
+        self.shares.has(id)
+    }
+
+    /// The desktop is done with a share.
+    #[cfg(feature = "organza-service")]
+    #[allow(dead_code)]
+    pub(super) fn end_share(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, id: u64) {
+        if let Some(share) = self.shares.take(id) {
+            self.unmap_share(session, bar0, share);
+        }
+    }
+
+    #[cfg(feature = "organza-service")]
+    fn unshare(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, pd: u32, object: Option<u64>) {
+        while let Some(share) = self.shares.take_of(pd, object) {
+            self.unmap_share(session, bar0, share);
+        }
+    }
+
+    #[cfg(feature = "organza-service")]
+    fn unmap_share(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, share: sex_gpu_nv::desktop_share::Share) {
+        let clock = &mut self.clock;
+        let Some(lane) = self.desktop.as_mut().filter(|lane| lane.state == LaneState::Live) else { return };
+        if let Err(error) = lane.service.unmap_shared(bar0, clock, share.va, share.bytes) {
+            // The desktop must not keep a view of memory that goes to someone else.
+            log!("{} phase=unshare_failed pd={} object={} reason={}", LABEL, share.pd, share.object, error);
+            self.stop_desktop(session, bar0, "unshare");
+        }
     }
 
     /// The caller's own lane; a new program's; or lane 0, which refuses strangers and
@@ -1203,6 +1413,14 @@ impl LiveNvkV3<'static> {
         if let (Ok(v3::Call::VramAlloc { pages, .. }), Some(washer)) = (call, self.washer.as_mut()) {
             washer.service.wash_for(bar0, &mut self.clock, pages.saturating_mul(PAGE as u64));
         }
+        // Memory the desktop reads leaves its address space before its owner takes it back.
+        #[cfg(feature = "organza-service")]
+        match call {
+            Ok(v3::Call::MemUnpin { object, .. } | v3::Call::VramFree { object, .. }) =>
+                self.unshare(session, bar0, m.caller_pd, Some(object)),
+            Ok(v3::Call::Close { .. }) => self.unshare(session, bar0, m.caller_pd, None),
+            _ => {}
+        }
         let was = self.lanes[index].service.active_client_count();
         let value = self.lanes[index].service.handle(session, bar0, &mut self.clock, m);
         let now = self.lanes[index].service.active_client_count();
@@ -1215,6 +1433,8 @@ impl LiveNvkV3<'static> {
 
     pub(super) fn owner_exit(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
         target: u32, task: u32) {
+        #[cfg(feature = "organza-service")]
+        self.unshare(session, bar0, target, None);
         let index = self.lanes.iter().position(|lane| lane.service.serves(target)).unwrap_or(0);
         let Some(lane) = self.lanes.get_mut(index) else { return };
         lane.service.owner_exit(session, bar0, &mut self.clock, target, task);
@@ -1266,12 +1486,23 @@ impl LiveNvkV3<'static> {
             return;
         }
         let front = super::FRONT_PROGRAM.load(super::Ordering::Relaxed);
+        let (front_level, other_level) = (rm::INTERLEAVE_HIGH, rm::INTERLEAVE_MEDIUM);
+        // The desktop's lane is above every program, so that a busy game cannot delay it.
+        #[cfg(feature = "organza-service")]
+        let (front_level, other_level) = if self.desktop.as_ref().is_some_and(|lane| lane.state == LaneState::Live) {
+            (rm::INTERLEAVE_MEDIUM, rm::INTERLEAVE_LOW)
+        } else {
+            (front_level, other_level)
+        };
         let mut changed = false;
         let programs = self.lanes.iter_mut().map(|lane| {
-            let level = if front != 0 && lane.service.serves(front) { rm::INTERLEAVE_HIGH } else { rm::INTERLEAVE_MEDIUM };
+            let level = if front != 0 && lane.service.serves(front) { front_level } else { other_level };
             (lane, level)
         });
         let washer = self.washer.iter_mut().map(|lane| (lane, rm::INTERLEAVE_LOW));
+        // The desktop's work is short and every window waits for it.
+        #[cfg(feature = "organza-service")]
+        let washer = washer.chain(self.desktop.iter_mut().map(|lane| (lane, rm::INTERLEAVE_HIGH)));
         for (lane, level) in programs.chain(washer) {
             if lane.state != LaneState::Live || level == lane.level {
                 continue;
@@ -1361,6 +1592,11 @@ impl LiveNvkV3<'static> {
                         lane.service.mark_dead();
                         lane.state = LaneState::Retired;
                     }
+                    #[cfg(feature = "organza-service")]
+                    if let Some(lane) = &mut self.desktop {
+                        lane.service.mark_dead();
+                        lane.state = LaneState::Retired;
+                    }
                 }
                 return;
             }
@@ -1375,6 +1611,12 @@ impl LiveNvkV3<'static> {
             session.settle_slot(slot, true);
             let freed = washer.teardown(&mut self.host, &mut self.clock, session, bar0, Teardown::Faulted);
             log!("{} phase=wash_stopped reason=fault notice={:?} xid={:?} freed={:?}", LABEL, notice, text, freed);
+            return;
+        }
+        #[cfg(feature = "organza-service")]
+        if self.desktop.as_ref().is_some_and(|lane| lane.slot == slot && lane.state == LaneState::Live) {
+            log!("{} phase=desktop_fault notice={:?} xid={:?}", LABEL, notice, text);
+            self.stop_desktop(session, bar0, "fault");
             return;
         }
         let Some(index) = self.lanes.iter().position(|lane| lane.slot == slot) else {
@@ -1459,8 +1701,12 @@ impl LiveNvkV3<'static> {
     #[inline(never)]
     pub(super) fn close_for_release(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
         self.set_irq_masked(bar0, true);
+        #[cfg(feature = "organza-service")]
+        let desktop = self.desktop.as_mut();
+        #[cfg(not(feature = "organza-service"))]
+        let desktop = None;
         let Self { lanes, washer, host, clock, .. } = self;
-        for lane in lanes.iter_mut().chain(washer.as_mut()).filter(|lane| lane.state == LaneState::Live) {
+        for lane in lanes.iter_mut().chain(washer.as_mut()).chain(desktop).filter(|lane| lane.state == LaneState::Live) {
             let slot = lane.slot.index();
             match lane.teardown(host, clock, session, bar0, Teardown::Running) {
                 Ok(()) => log!("{} phase=release_teardown slot={} returned=1", LABEL, slot),
@@ -1599,23 +1845,42 @@ pub(super) fn try_open_v3_service(
         log!("{} phase=wash_skipped reason={:?}", LABEL, error);
     }
     let washer = washer.ok();
+    #[cfg(feature = "organza-service")]
+    let desktop = open_desktop(&mut host, session, bar0, &mut clock)
+        .inspect_err(|error| log!("{} phase=desktop_skipped reason={:?}", LABEL, error)).ok();
     log_bar_sizes(bar0);
     vtd_guard::serve_programs();
     log!("{} phase=lanes count={}", LABEL, lanes.len());
-    Ok(Box::new(LiveNvkV3 { lanes, washer, clock, host, fault_due: None, global_said: false }))
+    Ok(Box::new(LiveNvkV3 { lanes, washer,
+        #[cfg(feature = "organza-service")]
+        desktop,
+        #[cfg(feature = "organza-service")]
+        shares: sex_gpu_nv::desktop_share::Shares::new(),
+        clock, host, fault_due: None, global_said: false }))
 }
 
 #[cfg(feature = "nvk-program-service")]
 #[inline(never)]
 fn open_washer(host: &mut V3LaneHost, session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut GuardClock) -> Result<Lane<'static>, Error> {
-    let slot = ProgramSlot::new(1 + LANES as u8).ok_or(Error::Gsp("no program slot for the washing lane"))?;
+    let slot = ProgramSlot::new(1 + WASHER as u8).ok_or(Error::Gsp("no program slot for the washing lane"))?;
     // Page tables for all of a 4 GiB pool: 2048 leaves of 4 KiB and their directories.
     let mut memory = LaneMemory::reserve(host, 136, session, bar0, clock)?;
-    let opened = open_lane_generation(host, session, bar0, clock, slot, 1, LANES, &mut memory, LANE_QUIET_MS)?;
+    let opened = open_lane_generation(host, session, bar0, clock, slot, 1, WASHER, &mut memory, LANE_QUIET_MS)?;
     let mut lane = Lane::new(opened, memory, slot, 1);
     lane.service.start_washing(bar0)?;
     Ok(lane)
+}
+
+/// The lane the desktop compositor draws on. No program is ever given it.
+#[cfg(feature = "organza-service")]
+#[inline(never)]
+fn open_desktop(host: &mut V3LaneHost, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+    clock: &mut GuardClock) -> Result<Lane<'static>, Error> {
+    let slot = ProgramSlot::new(1 + LANES as u8).ok_or(Error::Gsp("no program slot for the desktop lane"))?;
+    let mut memory = LaneMemory::reserve(host, 128, session, bar0, clock)?;
+    let opened = open_lane_generation(host, session, bar0, clock, slot, 1, LANES, &mut memory, LANE_QUIET_MS)?;
+    Ok(Lane::new(opened, memory, slot, 1))
 }
 
 /// The BAR sizes in force, from the Resizable BAR capability (PCIe id 0x15) in the

@@ -1020,6 +1020,9 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
     }
     let bytes = sm86::assemble(&code);
     Kernel {
+        stage: Default::default(),
+        io: Default::default(),
+        header: Default::default(),
         code,
         bytes,
         regs: 24,

@@ -36,6 +36,7 @@ pub mod fetch_streams;
 pub mod find_in_page;
 pub mod frame_scheduler;
 pub mod history_clipboard;
+pub mod identity;
 pub mod media_session;
 pub mod memory_compactor;
 pub mod mv3_extensions;
@@ -231,6 +232,16 @@ pub use accessibility_ime::{
     LiveRegionConfig, LiveRegionId, LiveRegionStats, NodeId, PopupPlacement, PopupSize,
     ViewportSize, DEFAULT_DEDUP_WINDOW_MS, DEFAULT_IME_PAGE_SIZE, DEFAULT_IME_POPUP_GAP_PX,
     DEFAULT_IME_VIEWPORT_MARGIN_PX, DEFAULT_MAX_ANNOUNCEMENT_QUEUE,
+};
+pub use client_hints_shields::{
+    AcceptChStore, Allowlist, BrandVersion, ClientHint, FingerprintShield, FramePolicyContext,
+    Origin, PermissionsPolicy, PolicyFeature, UserAgentHints,
+};
+pub use identity::{
+    EngineKind, FetchDest, FetchMode, IdentityOverrides, IdentityProfile, CHROME_FULL,
+    CHROME_MAJOR, CHROME_USER_AGENT, FIREFOX_ESR_MAJOR, FIREFOX_MAJOR, FIREFOX_USER_AGENT,
+    HONEST_ACCEPT_ENCODING, NATIVE_SEXOS_USER_AGENT, SAFARI_COMPAT_VER, SEXOS_PLATFORM_VER,
+    WEBKIT_ENGINE_VER, WEBKIT_USER_AGENT,
 };
 pub use sex_image::Image;
 
