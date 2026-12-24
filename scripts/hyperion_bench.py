@@ -142,14 +142,14 @@ use sex_html::style::Display;
 use sex_html::{styles_at, Timeline};
 use sex_shields::{Engine, Kind as ReqKind, Request};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), target_pointer_width = "64"))]
 #[repr(C)]
 struct Timespec {
     tv_sec: i64,
     tv_nsec: i64,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), target_pointer_width = "64"))]
 extern "C" {
     fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
     #[cfg(target_os = "macos")]
@@ -157,7 +157,7 @@ extern "C" {
 }
 
 fn pin_high_qos() {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
     unsafe {
         // QOS_CLASS_USER_INTERACTIVE (0x21) keeps timing on Performance cores even under load.
         let _ = pthread_set_qos_class_self_np(0x21, 0);
@@ -165,11 +165,11 @@ fn pin_high_qos() {
 }
 
 fn thread_cpu_ns() -> Option<u64> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
     const CLK: i32 = 16; // CLOCK_THREAD_CPUTIME_ID
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     const CLK: i32 = 3; // CLOCK_THREAD_CPUTIME_ID
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(any(target_os = "macos", target_os = "linux"), target_pointer_width = "64"))]
     unsafe {
         let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
         if clock_gettime(CLK, &mut ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
@@ -928,7 +928,7 @@ def _semver_key(name: str, prefix: str) -> tuple[int, ...]:
 
 
 def _find_cargo_crate(crate_prefix: str) -> Path | None:
-    cargo_home = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
+    cargo_home = Path(os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo"))
     reg_src = cargo_home / "registry" / "src"
     if not reg_src.is_dir():
         return None
@@ -1172,11 +1172,17 @@ def _is_valid_positive_number(val: Any) -> bool:
 def validate_report(payload: Any, label: str = "report") -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise BenchError(f"Malformed {label}: top-level JSON value must be an object")
-    if payload.get("schema_version") != SCHEMA_VERSION:
+    sv = payload.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv != SCHEMA_VERSION:
         raise BenchError(
             f"Malformed {label}: unsupported or missing schema_version "
-            f"(expected {SCHEMA_VERSION}, got {payload.get('schema_version')!r})"
+            f"(expected {SCHEMA_VERSION}, got {sv!r})"
         )
+    for section in ("repo", "environment", "corpus"):
+        if section in payload and not isinstance(payload[section], dict):
+            raise BenchError(
+                f"Malformed {label}: '{section}' must be an object, got {type(payload[section]).__name__}"
+            )
     metrics = payload.get("metrics")
     if not isinstance(metrics, dict):
         raise BenchError(f"Malformed {label}: missing 'metrics' object")
@@ -1191,6 +1197,12 @@ def validate_report(payload: Any, label: str = "report") -> dict[str, Any]:
                     f"Malformed {label}: metric '{key}.{stat}' must be a finite positive number, "
                     f"got {m.get(stat)!r}"
                 )
+        v_min, v_p50, v_p99 = float(m["min"]), float(m["p50"]), float(m["p99"])
+        if v_min > v_p50 or v_p50 > v_p99:
+            raise BenchError(
+                f"Malformed {label}: metric '{key}' violates min <= p50 <= p99 "
+                f"({v_min} / {v_p50} / {v_p99})"
+            )
         iters = m.get("iters")
         if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
             raise BenchError(
@@ -1226,6 +1238,7 @@ def compare_reports(
 
     rows: list[dict[str, Any]] = []
     regressed: list[str] = []
+    raw_speedups: list[float] = []
 
     for spec in METRIC_SPECS:
         key = spec["key"]
@@ -1241,6 +1254,7 @@ def compare_reports(
         # All Hyperion metrics are lower_is_better latency values.
         delta_pct = ((after_p50 - before_p50) / before_p50) * 100.0
         speedup = before_p50 / after_p50
+        raw_speedups.append(speedup)
 
         if delta_pct > max_regression_pct:
             status = "REGRESSION"
@@ -1268,7 +1282,7 @@ def compare_reports(
         )
 
     geomean_speedup = math.exp(
-        sum(math.log(r["speedup"]) for r in rows) / float(len(rows))
+        sum(math.log(s) for s in raw_speedups) / float(len(raw_speedups))
     )
 
     return {
@@ -1456,6 +1470,20 @@ def render_svg(
             u = row["unit"]
             sign = "+" if row["delta_pct"] > 0 else ""
             delta_txt = f"{row['speedup']:.2f}x ({sign}{row['delta_pct']:.1f}%)"
+            before_txt = _fmt_val(before, u)
+            after_txt = _fmt_val(after, u)
+
+            # Place bar value labels outside to the right in light ink when the bar
+            # is too narrow to hold the text cleanly (e.g. >3x speedup or regression).
+            before_needed_w = max(140.0, len(before_txt) * 6.5 + 14.0)
+            after_needed_w = max(140.0, len(after_txt) * 6.5 + 14.0)
+            before_lbl_x = bar_x + bw + 6.0 if bw < before_needed_w else bar_x + 6.0
+            if aw < after_needed_w:
+                after_lbl_x = bar_x + aw + 6.0
+                after_lbl_fill = "#e6edf3"
+            else:
+                after_lbl_x = bar_x + 6.0
+                after_lbl_fill = "#0d1117"
 
             parts.extend(
                 [
@@ -1464,10 +1492,10 @@ def render_svg(
                     f'  <text x="{label_x + 4}" y="{y + 44}" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11">{_xe(row["label"])}</text>',
                     # Baseline bar
                     f'  <rect x="{bar_x}" y="{y + 13}" width="{bw:.1f}" height="15" rx="3" fill="#484f58"/>',
-                    f'  <text x="{bar_x + 6}" y="{y + 24}" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">{_xe(_fmt_val(before, u))}</text>',
+                    f'  <text x="{before_lbl_x:.1f}" y="{y + 24}" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">{_xe(before_txt)}</text>',
                     # Current bar
                     f'  <rect x="{bar_x}" y="{y + 34}" width="{aw:.1f}" height="17" rx="3" fill="{bar_color}"/>',
-                    f'  <text x="{bar_x + 6}" y="{y + 46}" fill="#0d1117" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700">{_xe(_fmt_val(after, u))}</text>',
+                    f'  <text x="{after_lbl_x:.1f}" y="{y + 46}" fill="{after_lbl_fill}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10" font-weight="700">{_xe(after_txt)}</text>',
                     # Delta badge
                     f'  <rect x="{right_col_x}" y="{y + 16}" width="184" height="30" rx="6" fill="{badge_bg}" stroke="{bar_color}" stroke-width="1"/>',
                     f'  <text x="{right_col_x + 92}" y="{y + 35}" text-anchor="middle" fill="{badge_fg}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="700">{_xe(delta_txt)}</text>',
@@ -1481,8 +1509,8 @@ def render_svg(
             y = header_h + idx * row_h
             # Normalize bar against p99 so min/p50/p99 spread is visible cleanly.
             denom = max(float(m["p99"]), float(m["p50"]), 1e-9)
-            p50_w = max(8.0, (float(m["p50"]) / denom) * bar_max_w)
-            min_x = bar_x + max(2.0, (float(m["min"]) / denom) * bar_max_w)
+            p50_w = max(8.0, min(float(bar_max_w), (float(m["p50"]) / denom) * bar_max_w))
+            min_x = bar_x + max(2.0, min(float(bar_max_w), (float(m["min"]) / denom) * bar_max_w))
 
             parts.extend(
                 [
