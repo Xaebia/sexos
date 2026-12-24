@@ -21,8 +21,6 @@ pub mod handover;
 pub mod nhi;
 pub mod pm;
 pub mod revive;
-#[cfg(test)]
-mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Bdf { pub bus: u8, pub dev: u8, pub func: u8 }

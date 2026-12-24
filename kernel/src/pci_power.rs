@@ -72,6 +72,7 @@ pub fn revived(d: &PciDevice) -> bool { d.ecam == 0 && REVIVED.lock().contains(&
 /// BOOT, before the first bus walk: root ports whose link never came up
 /// (`sex_pcipm::revive`). Firmware gave such a device no addresses, so it gets them here.
 pub fn revive_links() {
+    let t = crate::boot_cost::now();
     let claimed = |base: u64, size: u64| crate::MEMMAP_REQUEST.response().is_none_or(|m| m.entries().iter().any(|e| base < e.base + e.length && e.base < base + size));
     for i in 0..=255u8 {
         let port = Bdf::new(0, i >> 3, i & 7);
@@ -83,6 +84,7 @@ pub fn revive_links() {
             port, r.child, id, r.gen, r.width, r.failed_gen, window.map_or(0, |w| w.base), placed as u8);
         REVIVED.lock().push(r.child);
     }
+    crate::boot_cost::add(crate::boot_cost::Bucket::Revive, t, REVIVED.lock().len() as u64);
 }
 
 /// BOOT, before any lease: link power states for every PCIe link in segment 0

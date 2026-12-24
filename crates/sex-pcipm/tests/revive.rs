@@ -105,7 +105,7 @@ fn a_dead_link_stays_as_it_was() {
     let mut m = X17::new(0, SEEN);
     assert_eq!(revive(&mut m, PORT), None);
     assert_eq!(m.get(PORT, 0x70), 4, "target speed put back");
-    assert!(m.waited_us < 5_000_000);
+    assert!(m.waited_us <= 700_000);
 }
 
 #[test]

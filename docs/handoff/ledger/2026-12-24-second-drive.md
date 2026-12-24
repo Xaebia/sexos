@@ -9,10 +9,14 @@
   1 MiB below the lowest bridge window, clear of the firmware's memory map.
   `[pci.link.revived] port= device= id= gen= width= failed_gen= window= placed=`.
 - A device that can't get addresses is let go again (its link is turned off). A port that is up,
-  empty or without a bus number is only read. A dead link costs about 3 s once per start.
+  empty or without a bus number is only read. A link that
+  stays dead costs up to 0.6 s of each start; `revive_cycles=` in `[boot.kernel.cost.more]` has the time.
+- The address window is a guess: the host bridge's own range (`_CRS`) needs the ACPI service,
+  which runs later. A wrong pick shows as `window=` in the line above.
 - A revived drive never takes the first drive's slot, so SexDrive can't write to it even when it
-  is the only one. It also stays out of link power saving.
+  is the only one. SexDrive then has no first drive, as before this change. It also stays out of link power saving.
 - SexDrive looks at a second, non-RAID NVMe drive once, 20 s after start: identify, partition
   table, 32 MiB of reads (`[sexdrive.nvme2.*]`). That driver has no write command.
 - Not yet: Files showing the drive's volumes; fast reads from it.
+- The crate's tests moved from `src/tests.rs`, which counted as kernel code, to `tests/power.rs`.
 - Tests: `crates/sex-pcipm/tests/revive.rs` (a made-up port and drive with the x17's registers).
