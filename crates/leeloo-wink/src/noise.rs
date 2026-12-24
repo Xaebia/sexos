@@ -70,9 +70,7 @@ impl Drop for Noise {
     fn drop(&mut self) {
         self.ck.zeroize();
         self.k.zeroize();
-        if let Some(c) = &mut self.cipher {
-            zeroize_cipher(c);
-        }
+        self.clear_cipher();
     }
 }
 
@@ -81,6 +79,12 @@ impl Noise {
         let mut ck = [0u8; 32];
         ck[..p.name().len()].copy_from_slice(p.name());
         Noise { ck, h: ck, k: [0; 32], n: 0, cipher: None }
+    }
+    fn clear_cipher(&mut self) {
+        if let Some(c) = &mut self.cipher {
+            zeroize_cipher(c);
+        }
+        self.cipher = None;
     }
     fn mix_hash(&mut self, data: &[u8]) {
         let mut s = Sha256::new();
@@ -94,7 +98,7 @@ impl Noise {
         self.ck.copy_from_slice(&out[..32]);
         self.k.copy_from_slice(&out[32..]);
         self.n = 0;
-        self.cipher = None;
+        self.clear_cipher();
         out.zeroize();
     }
     fn mix_key_and_hash(&mut self, ikm: &[u8]) {
@@ -105,36 +109,37 @@ impl Noise {
         self.mix_hash(&th);
         self.k.copy_from_slice(&out[64..]);
         self.n = 0;
-        self.cipher = None;
+        self.clear_cipher();
         out.zeroize();
     }
-    fn nonce(&mut self) -> Result<[u8; 12]> {
+    fn peek_nonce(&self) -> Result<([u8; 12], u32)> {
         // Chromium's Noise puts the counter in the FIRST four bytes, big-endian.
         let next_n = self.n.checked_add(1).ok_or(Error::TooLarge)?;
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&self.n.to_be_bytes());
-        self.n = next_n;
-        Ok(nonce)
+        Ok((nonce, next_n))
     }
     fn cipher(&mut self) -> &Aes256Gcm {
         let k = &self.k;
         self.cipher.get_or_insert_with(|| Aes256Gcm::new(k.into()))
     }
     fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = self.nonce()?;
+        let (nonce, next_n) = self.peek_nonce()?;
         let aad = self.h;
         let c = self.cipher()
             .encrypt((&nonce).into(), Payload { msg: plaintext, aad: &aad })
             .map_err(|_| Error::Crypto)?;
+        self.n = next_n;
         self.mix_hash(&c);
         Ok(c)
     }
     fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = self.nonce()?;
+        let (nonce, next_n) = self.peek_nonce()?;
         let aad = self.h;
         let p = self.cipher()
             .decrypt((&nonce).into(), Payload { msg: ciphertext, aad: &aad })
             .map_err(|_| Error::Crypto)?;
+        self.n = next_n;
         self.mix_hash(ciphertext);
         Ok(p)
     }
@@ -242,13 +247,16 @@ fn frame_nonce(n: u32) -> Result<[u8; 12]> {
 }
 
 impl Crypter {
-    pub fn new(read: [u8; 32], write: [u8; 32]) -> Crypter {
-        Crypter {
+    pub fn new(mut read: [u8; 32], mut write: [u8; 32]) -> Crypter {
+        let c = Crypter {
             read: Aes256Gcm::new((&read).into()),
             write: Aes256Gcm::new((&write).into()),
             read_n: 0,
             write_n: 0,
-        }
+        };
+        read.zeroize();
+        write.zeroize();
+        c
     }
 
     pub fn encrypt(&mut self, message: &[u8]) -> Result<Vec<u8>> {
@@ -347,10 +355,22 @@ mod tests {
         assert_eq!(a.encrypt(b"overflow"), Err(Error::TooLarge));
         assert_eq!(b.decrypt(&ct), Err(Error::TooLarge));
 
-        let mut noise = Noise::new(Pattern::KNpsk0);
-        noise.n = u32::MAX - 1;
-        assert!(noise.nonce().is_ok());
-        assert_eq!(noise.nonce(), Err(Error::TooLarge));
-        assert_eq!(noise.n, u32::MAX);
+        let mut sender = Noise::new(Pattern::KNpsk0);
+        sender.mix_key(&[9u8; 32]);
+        let mut receiver = Noise::new(Pattern::KNpsk0);
+        receiver.mix_key(&[9u8; 32]);
+        let ct = sender.encrypt_and_hash(b"ok").unwrap();
+        let mut bad = ct.clone();
+        bad[0] ^= 1;
+        assert_eq!(receiver.decrypt_and_hash(&bad), Err(Error::Crypto));
+        assert_eq!(receiver.n, 0, "failed decrypt must not advance nonce");
+        assert_eq!(receiver.decrypt_and_hash(&ct).unwrap(), b"ok");
+        assert_eq!(receiver.n, 1);
+
+        sender.n = u32::MAX - 1;
+        assert!(sender.encrypt_and_hash(b"last").is_ok());
+        assert_eq!(sender.n, u32::MAX);
+        assert_eq!(sender.encrypt_and_hash(b"overflow"), Err(Error::TooLarge));
+        assert_eq!(sender.n, u32::MAX);
     }
 }
