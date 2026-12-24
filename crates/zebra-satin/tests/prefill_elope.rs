@@ -302,10 +302,13 @@ fn build_tiny_llama(alignment: usize, ff: usize) -> Vec<u8> {
 }
 
 fn build_tiny_llama_layers(alignment: usize, ff: usize, layers: usize) -> Vec<u8> {
+    build_tiny_llama_with_vocab(alignment, ff, layers, 320)
+}
+
+fn build_tiny_llama_with_vocab(alignment: usize, ff: usize, layers: usize, vocab: usize) -> Vec<u8> {
     const DIM: usize = 256;
     const HEADS: usize = 4;
     const KV_HEADS: usize = 2;
-    const VOCAB: usize = 320;
     let hd = DIM / HEADS;
     let mut b = GgufBuilder {
         kv: Vec::new(),
@@ -325,7 +328,7 @@ fn build_tiny_llama_layers(alignment: usize, ff: usize, layers: usize) -> Vec<u8
     b.f32_kv("llama.attention.layer_norm_rms_epsilon", 1e-5);
     b.f32_kv("llama.rope.freq_base", 10000.0);
 
-    b.add_mat("token_embd.weight".into(), 14, VOCAB, DIM);
+    b.add_mat("token_embd.weight".into(), 14, vocab, DIM);
     b.add_norm("output_norm.weight".into(), DIM);
     for l in 0..layers {
         let n = |x: &str| format!("blk.{l}.{x}");
@@ -877,6 +880,15 @@ fn elope_weight_loader_fallback_telemetry_when_unsupported_hw() {
     let out_bytes: Vec<u8> = out_words.iter().flat_map(|w| w.to_le_bytes()).collect();
     assert_eq!(out_bytes, payload);
     loader.close(&mut dev).unwrap();
+
+    // End-to-end SatinModel::build with odd-block Q6_K embedding/output (319 * 210 = 66,990 B)
+    let odd_gguf_bytes = build_tiny_llama_with_vocab(32, 512, 1, 319);
+    let odd_gguf = Gguf::parse(&odd_gguf_bytes).expect("odd gguf");
+    let odd_model = Model::load(&odd_gguf).expect("odd model");
+    assert_eq!(odd_model.output.data.len(), 66_990);
+    let odd_satin = SatinModel::build(&odd_model, CountingSim::new(false))
+        .expect("SatinModel::build must handle 66,990-byte Q6_K tensor via Vram::take");
+    assert!(odd_satin.elope_stats().fallback_bytes >= 66_990);
 }
 
 #[test]
@@ -1218,8 +1230,6 @@ fn elope_edge_cases_partial_fallback_and_32_aligned_gguf() {
     assert_eq!(st2.checksum_fallbacks, 1);
 
     // ElopeError::Gpu must propagate as Err and NOT run fallback_copy
-    let mut broken_slot = slots;
-    broken_slot[0].va = sim::VA + (15 << 20); // out of sim::SIZE -> Queue fault during device/Elope write? Wait: pass invalid dst in ElopeError::Gpu
     // Trigger Queue error via failing Queue wrapper
     struct FailQueue;
     impl Queue for FailQueue {
@@ -1249,8 +1259,55 @@ fn elope_edge_cases_partial_fallback_and_32_aligned_gguf() {
     );
     assert!(gpu_res.is_err(), "expected ElopeError::Gpu propagation");
     drop(fail_loader);
+
+    // Odd-block Q6_K tensor regression (210 B and 319 * 210 = 66,990 B, where len % 4 == 2):
+    // Vram::take rounds allocation to 4-byte multiple (212 B / 66,992 B), so stream_tensor succeeds.
+    for &q6k_len in &[210usize, 66_990usize] {
+        let odd_q6k: Vec<u8> = (0..q6k_len).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        let alloc_bytes = (q6k_len as u64).max(4).next_multiple_of(4);
+        let odd_dst = Buffer {
+            va: dst_va,
+            bytes: alloc_bytes,
+        };
+        let mut wrote_len = 0usize;
+        loader
+            .stream_tensor(
+                &mut dev,
+                None::<&mut GpuDrive>,
+                Some(32),
+                odd_dst,
+                &odd_q6k,
+                |d, seg_dst, seg_bytes| {
+                    wrote_len = seg_bytes.len();
+                    let words: Vec<u32> = seg_bytes
+                        .chunks(4)
+                        .map(|c| {
+                            let mut b = [0u8; 4];
+                            b[..c.len()].copy_from_slice(c);
+                            u32::from_le_bytes(b)
+                        })
+                        .collect();
+                    d.queue.write(seg_dst.va, &words);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(wrote_len, q6k_len);
+        let mut out_w = vec![0u32; q6k_len.div_ceil(4)];
+        gpu.lock().unwrap().sim.read(dst_va, &mut out_w);
+        let out_b: Vec<u8> = out_w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(&out_b[..q6k_len], &odd_q6k[..]);
+    }
     loader.close(&mut dev).unwrap();
-    let _ = broken_slot;
+
+    // End-to-end SatinModel::build with odd-block Q6_K embedding/output (319 * 210 = 66,990 B)
+    let odd_gguf_bytes = build_tiny_llama_with_vocab(32, 512, 1, 319);
+    let odd_gguf = Gguf::parse(&odd_gguf_bytes).expect("odd gguf");
+    let odd_model = Model::load(&odd_gguf).expect("odd model");
+    assert_eq!(odd_model.output.data.len(), 66_990);
+    let odd_satin = SatinModel::build(&odd_model, CountingSim::new(false))
+        .expect("SatinModel::build must handle 66,990-byte Q6_K tensor via Vram::take");
+    assert!(odd_satin.elope_stats().fallback_bytes >= 66_990);
 
     // 3. End-to-end SatinModel::build_with_elope on a 32-byte-aligned GGUF
     zebra::cpu::set_exact(true);

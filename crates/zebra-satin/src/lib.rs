@@ -226,7 +226,7 @@ struct Vram {
 
 impl Vram {
     fn take(&mut self, bytes: usize) -> Result<Buffer, String> {
-        let bytes = (bytes as u64).next_multiple_of(4).max(4);
+        let bytes = (bytes as u64).max(4).next_multiple_of(4);
         let at = (self.used + 255) & !255;
         let end = at + bytes;
         if end > self.region.bytes {
