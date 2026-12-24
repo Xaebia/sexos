@@ -17,6 +17,12 @@
 //! stays on the CPU.
 use std::sync::{Arc, Mutex};
 
+pub mod elope_loader;
+pub mod prefill;
+
+use elope_loader::{ElopeChunkSize, ElopeLoadStats, ElopeWeightLoader};
+use prefill::{DispatchStats, PrefillConfig, PrefillPlanner};
+use sex_elope::{Elope, Source};
 use sex_satin::device::{Buffer, Commands, Device, Pipeline};
 use sex_satin::device::Queue;
 use zebra::model::{Accel, Ffn, Model};
@@ -75,6 +81,10 @@ pub trait Platform: Queue + Send + 'static {
     fn vram_bytes(&self) -> u64 {
         2 << 30
     }
+    /// Whether this platform supports `sex-elope` direct drive-to-GPU transfers.
+    fn supports_elope(&self) -> bool {
+        false
+    }
 }
 
 struct Pipes {
@@ -130,9 +140,13 @@ struct Acts {
     logits: Buffer,
     kc: Buffer,
     vc: Buffer,
-    /// Host side: one token's embedding in, logits out.
+    /// Host side: batched token embeddings in (`x_in_cap` slots), logits out (`logits_cap` slots).
     x_in: Buffer,
+    x_in_stride: usize,
+    x_in_cap: usize,
     logits_out: Buffer,
+    logits_stride: usize,
+    logits_cap: usize,
 }
 
 struct Shape {
@@ -165,6 +179,8 @@ struct St {
     freqs: Buffer,
     acts: Acts,
     shape: Shape,
+    prefill_heap_budget: u64,
+    dispatches_per_tok: usize,
 }
 
 struct Inner<P: Platform> {
@@ -174,6 +190,8 @@ struct Inner<P: Platform> {
     busy: bool,
     /// Positions run and milliseconds spent since the last rate line.
     rate: (usize, u64),
+    dispatch_stats: DispatchStats,
+    elope_stats: ElopeLoadStats,
 }
 
 /// Positions between `[zebra.gpu] rate` lines.
@@ -257,33 +275,44 @@ impl St {
         c.dispatch(dev, &self.pipes.add, &[y, x], &[n as u32], groups(n, 256)).map_err(e("add"))
     }
 
-    /// Records one token's pass at `pos` (embedding already in `x_in`); with `logits`
-    /// the output layer too, its result copied to `logits_out`.
-    fn record<P: Platform>(&self, dev: &mut Device<P>, pos: usize, ctx: usize, logits: bool) -> Result<Commands, String> {
+    /// Records one token's pass at `pos` into `c`, reading from `x_in` slot `x_slot`
+    /// and optionally writing logits to `logits_out` slot `logits_slot`.
+    fn record_token_into<P: Platform>(
+        &self,
+        c: &mut Commands,
+        dev: &mut Device<P>,
+        pos: usize,
+        ctx: usize,
+        x_slot: usize,
+        logits_slot: Option<usize>,
+    ) -> Result<(), String> {
         let s = &self.shape;
         let a = &self.acts;
         let (hd, kvd) = (s.head_dim, s.kvd());
-        let mut c = dev.commands();
-        self.copy(&mut c, dev, a.x, a.x_in, s.dim)?;
+        let x_src = Buffer {
+            va: a.x_in.va + (x_slot * a.x_in_stride) as u64,
+            bytes: (s.dim * 4) as u64,
+        };
+        self.copy(c, dev, a.x, x_src, s.dim)?;
         for (li, l) in self.layers.iter().enumerate() {
-            self.norm(&mut c, dev, &a.x, &l.attn_norm, &a.xb, s.dim, 1)?;
-            self.matvec(&mut c, dev, &l.wq, &a.xb, &a.q)?;
-            self.matvec(&mut c, dev, &l.wk, &a.xb, &a.k)?;
-            self.matvec(&mut c, dev, &l.wv, &a.xb, &a.v)?;
+            self.norm(c, dev, &a.x, &l.attn_norm, &a.xb, s.dim, 1)?;
+            self.matvec(c, dev, &l.wq, &a.xb, &a.q)?;
+            self.matvec(c, dev, &l.wk, &a.xb, &a.k)?;
+            self.matvec(c, dev, &l.wv, &a.xb, &a.v)?;
             if let Some(b) = &l.bq {
-                self.add(&mut c, dev, &a.q, b, s.heads * hd)?;
+                self.add(c, dev, &a.q, b, s.heads * hd)?;
             }
             if let Some(b) = &l.bk {
-                self.add(&mut c, dev, &a.k, b, kvd)?;
+                self.add(c, dev, &a.k, b, kvd)?;
             }
             if let Some(b) = &l.bv {
-                self.add(&mut c, dev, &a.v, b, kvd)?;
+                self.add(c, dev, &a.v, b, kvd)?;
             }
             if let Some(w) = &l.q_norm {
-                self.norm(&mut c, dev, &a.q, w, &a.q, hd, s.heads)?;
+                self.norm(c, dev, &a.q, w, &a.q, hd, s.heads)?;
             }
             if let Some(w) = &l.k_norm {
-                self.norm(&mut c, dev, &a.k, w, &a.k, hd, s.kv_heads)?;
+                self.norm(c, dev, &a.k, w, &a.k, hd, s.kv_heads)?;
             }
             for (buf, heads) in [(&a.q, s.heads), (&a.k, s.kv_heads)] {
                 let push = [heads as u32, hd as u32, s.rope_dim as u32, pos as u32, s.rope_mode];
@@ -296,20 +325,32 @@ impl St {
             let push = [hd as u32, (s.heads / s.kv_heads) as u32, kvd as u32, (pos + 1) as u32, ctx as u32, s.scale.to_bits(), base];
             c.dispatch(dev, &self.pipes.attention, &[&a.q, &a.kc, &a.vc, &a.sc, &a.att], &push, [s.heads as u32, 1, 1])
                 .map_err(e("attention"))?;
-            self.matvec(&mut c, dev, &l.wo, &a.att, &a.xb2)?;
-            self.add(&mut c, dev, &a.x, &a.xb2, s.dim)?;
-            self.norm(&mut c, dev, &a.x, &l.ffn_norm, &a.xb, s.dim, 1)?;
-            self.matvec(&mut c, dev, &l.gate, &a.xb, &a.hb)?;
-            self.matvec(&mut c, dev, &l.up, &a.xb, &a.hb2)?;
+            self.matvec(c, dev, &l.wo, &a.att, &a.xb2)?;
+            self.add(c, dev, &a.x, &a.xb2, s.dim)?;
+            self.norm(c, dev, &a.x, &l.ffn_norm, &a.xb, s.dim, 1)?;
+            self.matvec(c, dev, &l.gate, &a.xb, &a.hb)?;
+            self.matvec(c, dev, &l.up, &a.xb, &a.hb2)?;
             c.dispatch(dev, &self.pipes.silu_mul, &[&a.hb, &a.hb2], &[s.ff as u32], groups(s.ff, 256)).map_err(e("silu_mul"))?;
-            self.matvec(&mut c, dev, &l.down, &a.hb, &a.xb2)?;
-            self.add(&mut c, dev, &a.x, &a.xb2, s.dim)?;
+            self.matvec(c, dev, &l.down, &a.hb, &a.xb2)?;
+            self.add(c, dev, &a.x, &a.xb2, s.dim)?;
         }
-        if logits {
-            self.norm(&mut c, dev, &a.x, &self.out_norm, &a.xb, s.dim, 1)?;
-            self.matvec(&mut c, dev, &self.output, &a.xb, &a.logits)?;
-            self.copy(&mut c, dev, a.logits_out, a.logits, s.vocab)?;
+        if let Some(l_slot) = logits_slot {
+            self.norm(c, dev, &a.x, &self.out_norm, &a.xb, s.dim, 1)?;
+            self.matvec(c, dev, &self.output, &a.xb, &a.logits)?;
+            let l_dst = Buffer {
+                va: a.logits_out.va + (l_slot * a.logits_stride) as u64,
+                bytes: (s.vocab * 4) as u64,
+            };
+            self.copy(c, dev, l_dst, a.logits, s.vocab)?;
         }
+        Ok(())
+    }
+
+    /// Records one token's pass at `pos` (embedding already in `x_in`); with `logits`
+    /// the output layer too, its result copied to `logits_out`.
+    fn record<P: Platform>(&self, dev: &mut Device<P>, pos: usize, ctx: usize, logits: bool) -> Result<Commands, String> {
+        let mut c = dev.commands();
+        self.record_token_into(&mut c, dev, pos, ctx, 0, if logits { Some(0) } else { None })?;
         Ok(c)
     }
 }
@@ -328,6 +369,95 @@ impl<P: Platform> Inner<P> {
                 *o = f32::from_bits(w);
             }
         }
+        self.dispatch_stats.record(1, 1, true);
+        Ok(())
+    }
+
+    fn pass_batched(
+        &mut self,
+        pos: usize,
+        ctx: usize,
+        x: &[f32],
+        mut all: Option<&mut [f32]>,
+        mut last: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        let Inner { dev, st, dispatch_stats, .. } = self;
+        let (dim, vocab) = (st.shape.dim, st.shape.vocab);
+        let n = x.len() / dim;
+        let x_stride_words = st.acts.x_in_stride / 4;
+        let l_stride_words = st.acts.logits_stride / 4;
+        let batch_cap = if all.is_some() {
+            st.acts.x_in_cap.min(st.acts.logits_cap)
+        } else {
+            st.acts.x_in_cap
+        };
+        let bytes_per_tok = (st.dispatches_per_tok as u64).saturating_mul(1408).max(1408);
+        let cfg = PrefillConfig {
+            max_batch_tokens: batch_cap.max(1) as u32,
+            tile_align: if batch_cap >= 16 { 16 } else { 1 },
+            kv_page_tokens: 16,
+            vram_budget: st.prefill_heap_budget.max(bytes_per_tok),
+            scratch_bytes_per_token: bytes_per_tok,
+            min_tile_bytes: bytes_per_tok,
+            max_ctx: ctx as u64,
+            align_kv_pages: true,
+        };
+        let plan = PrefillPlanner::plan(&cfg, pos as u64, n as u64).map_err(|err| format!("prefill plan: {err}"))?;
+
+        let total_chunks = plan.chunks.len();
+        for (chunk_idx, chunk) in plan.chunks.iter().enumerate() {
+            let cnt = chunk.token_count as usize;
+            let off = chunk.token_offset;
+            let write_words = (cnt - 1) * x_stride_words + dim;
+            let mut bits = vec![0u32; write_words];
+            for t in 0..cnt {
+                let src = &x[(off + t) * dim..(off + t + 1) * dim];
+                let dst = &mut bits[t * x_stride_words..t * x_stride_words + dim];
+                for (d, v) in dst.iter_mut().zip(src) {
+                    *d = v.to_bits();
+                }
+            }
+            dev.write(&st.acts.x_in, 0, &bits).map_err(e("x_in batch"))?;
+
+            let mut c = dev.commands();
+            for t in 0..cnt {
+                let is_last_overall = off + t + 1 == n;
+                let l_slot = if all.is_some() {
+                    Some(t)
+                } else if is_last_overall && last.is_some() {
+                    Some(0)
+                } else {
+                    None
+                };
+                st.record_token_into(&mut c, dev, (chunk.start_pos as usize) + t, ctx, t, l_slot)?;
+            }
+            dev.submit(c).map_err(e("batch submit"))?;
+
+            if let Some(a) = all.as_deref_mut() {
+                let read_words = (cnt - 1) * l_stride_words + vocab;
+                let mut raw = vec![0u32; read_words];
+                dev.read(&st.acts.logits_out, 0, &mut raw).map_err(e("logits batch"))?;
+                for t in 0..cnt {
+                    let src = &raw[t * l_stride_words..t * l_stride_words + vocab];
+                    let dst = &mut a[(off + t) * vocab..(off + t + 1) * vocab];
+                    for (o, &w) in dst.iter_mut().zip(src) {
+                        *o = f32::from_bits(w);
+                    }
+                }
+            } else if chunk_idx + 1 == total_chunks {
+                if let Some(l) = last.as_deref_mut() {
+                    let mut raw = vec![0u32; vocab];
+                    dev.read(&st.acts.logits_out, 0, &mut raw).map_err(e("logits last"))?;
+                    for (o, w) in l.iter_mut().zip(raw) {
+                        *o = f32::from_bits(w);
+                    }
+                }
+            }
+        }
+        if let (Some(a), Some(l)) = (all, last) {
+            l.copy_from_slice(&a[(n - 1) * vocab..n * vocab]);
+        }
+        dispatch_stats.record(n as u64, plan.batched_submits(), false);
         Ok(())
     }
 
@@ -373,22 +503,17 @@ impl<P: Platform> Inner<P> {
     }
 }
 
-/// Uploads through the staging region: host bytes copied in, then one copy dispatch
-/// per piece, submitted when staging is full.
-struct Loader<'p> {
+struct StagedCopy<'p> {
     pipes: &'p Pipes,
-    vram: Vram,
     staging: Region,
     pending: Vec<(Buffer, Buffer, usize)>,
     staged: u64,
-    placed: Vec<(*const u8, Buffer)>,
-    weight_bytes: usize,
     /// Milliseconds spent putting bytes into staging and waiting for the GPU's copies.
     staging_ms: u64,
     gpu_ms: u64,
 }
 
-impl Loader<'_> {
+impl StagedCopy<'_> {
     fn flush<P: Platform>(&mut self, dev: &mut Device<P>) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
@@ -445,13 +570,47 @@ impl Loader<'_> {
         }
         Ok(())
     }
+}
+
+/// Uploads through `ElopeWeightLoader` (16/32 MiB direct chunks when available,
+/// falling back cleanly to `copy.comp` staging on unaligned/unsupported/corrupt chunks).
+struct Loader<'p, 's, S: Source> {
+    copy: StagedCopy<'p>,
+    elope: ElopeWeightLoader,
+    source: Option<&'s mut S>,
+    gguf_range: Option<(usize, usize)>,
+    vram: Vram,
+    placed: Vec<(*const u8, Buffer)>,
+    weight_bytes: usize,
+}
+
+impl<S: Source> Loader<'_, '_, S> {
+    fn file_offset(&self, data: &[u8]) -> Option<u64> {
+        let (base, len) = self.gguf_range?;
+        let ptr = data.as_ptr() as usize;
+        let end = ptr.checked_add(data.len())?;
+        if ptr >= base && end <= base.saturating_add(len) {
+            Some((ptr - base) as u64)
+        } else {
+            None
+        }
+    }
+
+    fn flush<P: Platform>(&mut self, dev: &mut Device<P>) -> Result<(), String> {
+        self.copy.flush(dev)
+    }
 
     fn wt<P: Platform>(&mut self, dev: &mut Device<P>, w: &Mat<'_>) -> Result<Wt, String> {
         let buf = match self.placed.iter().find(|(p, _)| *p == w.data.as_ptr()) {
             Some(&(_, b)) => b,
             None => {
                 let b = self.vram.take(w.data.len())?;
-                self.upload(dev, b, w.data)?;
+                let f_off = self.file_offset(w.data);
+                let Loader { copy, elope, source, .. } = self;
+                elope.stream_tensor(dev, source.as_deref_mut(), f_off, b, w.data, |d, seg_dst, seg_bytes| {
+                    copy.upload(d, seg_dst, seg_bytes)
+                })?;
+                copy.flush(dev)?;
                 self.placed.push((w.data.as_ptr(), b));
                 self.weight_bytes += w.data.len();
                 b
@@ -463,12 +622,28 @@ impl Loader<'_> {
     fn vec<P: Platform>(&mut self, dev: &mut Device<P>, v: &[f32]) -> Result<Buffer, String> {
         let b = self.vram.take(v.len() * 4)?;
         let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-        self.upload(dev, b, &bytes)?;
+        self.copy.upload(dev, b, &bytes)?;
         Ok(b)
     }
 
     fn opt<P: Platform>(&mut self, dev: &mut Device<P>, v: &Option<Vec<f32>>) -> Result<Option<Buffer>, String> {
         v.as_deref().map(|v| self.vec(dev, v)).transpose()
+    }
+}
+
+/// Optional `sex-elope` direct weight-loading inputs for [`SatinModel::build_with_elope`].
+pub struct ElopeOptions<'a, S: Source> {
+    pub source: &'a mut S,
+    pub slots: &'a [Buffer],
+    pub gguf_bytes: &'a [u8],
+    pub chunk_size: ElopeChunkSize,
+}
+
+/// Dummy [`Source`] used when `Elope` is not supplied (`SatinModel::new`).
+struct NoSource;
+impl Source for NoSource {
+    fn read(&mut self, _offset: u64, _slot: usize, _bytes: u64, _raw: bool, _sums: &mut [u8]) -> Result<sex_elope::Got, u64> {
+        Err(0)
     }
 }
 
@@ -491,7 +666,24 @@ fn kind(m: &Mat<'_>) -> Result<(), String> {
 impl<P: Platform> SatinModel<P> {
     /// Puts `m` on the GPU `platform` reaches: compiles the kernels, uploads the
     /// weights, and sizes the KV cache for the longest context that fits (see `MAX_CTX`).
-    pub fn new(m: &Model<'_>, mut platform: P) -> Result<Arc<dyn GpuBackend>, String> {
+    pub fn new(m: &Model<'_>, platform: P) -> Result<Arc<dyn GpuBackend>, String> {
+        Self::build(m, platform).map(|model| model as Arc<dyn GpuBackend>)
+    }
+
+    /// Concrete constructor returning [`Arc<SatinModel<P>>`] so callers can inspect
+    /// [`SatinModel::dispatch_stats`] and [`SatinModel::elope_stats`].
+    pub fn build(m: &Model<'_>, platform: P) -> Result<Arc<SatinModel<P>>, String> {
+        Self::build_with_elope::<NoSource>(m, platform, None)
+    }
+
+    /// Like [`SatinModel::build`], streaming GGUF tensor byte ranges through `sex-elope`
+    /// when `opts` is provided and `platform.supports_elope()` is true, with clean
+    /// `copy.comp` staging fallback on unaligned/unsupported/corrupt chunks.
+    pub fn build_with_elope<S: Source>(
+        m: &Model<'_>,
+        mut platform: P,
+        opts: Option<ElopeOptions<'_, S>>,
+    ) -> Result<Arc<SatinModel<P>>, String> {
         let c = &m.cfg;
         if c.residual_scale != 1.0 || c.logit_scale != 1.0 {
             return Err("scaled residuals or logits are not on the GPU yet".into());
@@ -559,13 +751,15 @@ impl<P: Platform> SatinModel<P> {
         let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
         let vram_ms = platform.now_ms().saturating_sub(t);
         let vram = Vram { region, used: 0 };
+        let device_usable = device.bytes - 0x10000;
         let setup = sex_satin::push::ComputeSetup {
-            local_memory: device.va + device.bytes - 0x10000,
+            local_memory: device.va + device_usable,
             local_memory_bytes: 0x10000,
             local_per_tpc: 0,
             max_sm_count: MAX_SM_COUNT,
         };
-        let mut dev = Device::new(platform, device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
+        let hw_elope = platform.supports_elope();
+        let mut dev = Device::new(platform, device.va, device_usable, setup).map_err(e("device"))?;
         let t = dev.queue.now_ms();
         let pipe = |dev: &mut Device<P>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
             let w = sex_bobbin::spirv::words_from_bytes(b).ok_or_else(|| format!("{name}: SPIR-V"))?;
@@ -585,9 +779,44 @@ impl<P: Platform> SatinModel<P> {
             copy: pipe(&mut dev, "copy", spv!("copy"))?,
         };
         let compile_ms = dev.queue.now_ms().saturating_sub(t);
-        let x_in = dev.create_buffer((c.dim * 4) as u64).map_err(e("x_in"))?;
-        let logits_out = dev.create_buffer((c.vocab * 4) as u64).map_err(e("logits_out"))?;
-        let mut ld = Loader { pipes: &pipes, vram, staging, pending: Vec::new(), staged: 0, placed: Vec::new(), weight_bytes: 0, staging_ms: 0, gpu_ms: 0 };
+        let x_in_stride = (c.dim * 4).next_multiple_of(256);
+        let logits_stride = (c.vocab * 4).next_multiple_of(256);
+        let io_budget = (device_usable / 4).max((x_in_stride + logits_stride) as u64);
+        let x_in_cap = ((io_budget / 2) / x_in_stride as u64).clamp(1, BATCH as u64) as usize;
+        let logits_cap = ((io_budget / 2) / logits_stride as u64).clamp(1, BATCH as u64) as usize;
+        let x_in = dev.create_buffer((x_in_cap * x_in_stride) as u64).map_err(e("x_in"))?;
+        let logits_out = dev.create_buffer((logits_cap * logits_stride) as u64).map_err(e("logits_out"))?;
+
+        let (elope_inst, source, gguf_range, chunk_size) = match opts {
+            Some(o) if hw_elope => {
+                let elope = Elope::new(&mut dev, o.slots).ok();
+                (
+                    elope,
+                    Some(o.source),
+                    Some((o.gguf_bytes.as_ptr() as usize, o.gguf_bytes.len())),
+                    o.chunk_size,
+                )
+            }
+            Some(o) => (None, Some(o.source), None, o.chunk_size),
+            None => (None, None, None, ElopeChunkSize::MiB16),
+        };
+
+        let mut ld = Loader {
+            copy: StagedCopy {
+                pipes: &pipes,
+                staging,
+                pending: Vec::new(),
+                staged: 0,
+                staging_ms: 0,
+                gpu_ms: 0,
+            },
+            elope: ElopeWeightLoader::new(elope_inst, chunk_size, staging.bytes),
+            source,
+            gguf_range,
+            vram,
+            placed: Vec::new(),
+            weight_bytes: 0,
+        };
         let mut layers = Vec::new();
         for l in &m.layers {
             let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!() };
@@ -628,22 +857,73 @@ impl<P: Platform> SatinModel<P> {
             kc: v.take(c.layers * ctx * kvd * 2)?,
             vc: v.take(c.layers * ctx * kvd * 2)?,
             x_in,
+            x_in_stride,
+            x_in_cap,
             logits_out,
+            logits_stride,
+            logits_cap,
         };
         let (weight_bytes, vram_used) = (ld.weight_bytes, ld.vram.used);
         dev.queue.log(&format!(
             "[zebra.gpu] load parts_ms: sysmem={} vram={} compile={} staging={} gpu_copy={}",
-            sysmem_ms, vram_ms, compile_ms, ld.staging_ms, ld.gpu_ms
+            sysmem_ms, vram_ms, compile_ms, ld.copy.staging_ms, ld.copy.gpu_ms
         ));
-        drop(ld);
+        let elope_stats = ld.elope.stats();
+        let elope_inst = ld.elope;
+        drop(ld.placed);
+        drop(ld.copy);
+        elope_inst.close(&mut dev)?;
+
+        let dispatches_per_tok = 4 + m.layers.iter().map(|l| {
+            13 + usize::from(l.bq.is_some()) + usize::from(l.bk.is_some()) + usize::from(l.bv.is_some())
+                + usize::from(l.q_norm.is_some()) + usize::from(l.k_norm.is_some())
+        }).sum::<usize>();
+        // Reserve 1/3 heap headroom and stay under GPFIFO MAX_SEGMENT_WORDS (~8 MiB).
+        let prefill_heap_budget = (device_usable.saturating_sub(dev.used()) * 2 / 3).min(8 << 20);
         let line = format!(
-            "[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} ms={}",
-            c.layers, weight_bytes >> 20, vram_used >> 20, dev.queue.pieces(), ctx, dev.queue.now_ms().saturating_sub(t0)
+            "[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} elope_chunks={} elope_mib={} fallback_mib={} ms={}",
+            c.layers,
+            weight_bytes >> 20,
+            vram_used >> 20,
+            dev.queue.pieces(),
+            ctx,
+            elope_stats.elope_chunks,
+            elope_stats.elope_bytes >> 20,
+            elope_stats.fallback_bytes >> 20,
+            dev.queue.now_ms().saturating_sub(t0)
         );
         dev.queue.log(&line);
-        let st = St { pipes, staging, layers, out_norm, output, freqs, acts, shape };
-        let inner = Inner { dev, st, busy: false, rate: (0, 0) };
+        let st = St {
+            pipes,
+            staging,
+            layers,
+            out_norm,
+            output,
+            freqs,
+            acts,
+            shape,
+            prefill_heap_budget,
+            dispatches_per_tok,
+        };
+        let inner = Inner {
+            dev,
+            st,
+            busy: false,
+            rate: (0, 0),
+            dispatch_stats: DispatchStats::default(),
+            elope_stats,
+        };
         Ok(Arc::new(SatinModel { weight_bytes, inner: Arc::new(Mutex::new(inner)), ctx }))
+    }
+
+    /// Cumulative sequential vs batched GPU submit statistics across runs on this model.
+    pub fn dispatch_stats(&self) -> DispatchStats {
+        self.inner.lock().map(|g| g.dispatch_stats).unwrap_or_default()
+    }
+
+    /// Exact `sex-elope` direct load vs `copy.comp` fallback statistics for this model.
+    pub fn elope_stats(&self) -> ElopeLoadStats {
+        self.inner.lock().map(|g| g.elope_stats).unwrap_or_default()
     }
 }
 
@@ -697,31 +977,30 @@ impl<P: Platform> Accel for SatinSeq<P> {
         let began = g.dev.queue.now_ms();
         let (dim, vocab) = (g.st.shape.dim, g.st.shape.vocab);
         let n = x.len() / dim;
-        for i in 0..n {
-            let out: Option<&mut [f32]> = if let Some(a) = all.as_deref_mut() {
-                Some(&mut a[i * vocab..(i + 1) * vocab])
-            } else if i + 1 == n {
-                last.as_deref_mut()
-            } else {
-                None
-            };
-            let wants = out.is_some();
+        if n == 0 {
+            return;
+        }
+        // Keep the single-token decode path 100% intact.
+        if n == 1 {
+            let wants = all.is_some() || last.is_some();
             let mut tmp = Vec::new();
             let r = if wants {
                 tmp.resize(vocab, 0f32);
-                g.pass(pos + i, self.ctx, &x[i * dim..(i + 1) * dim], Some(&mut tmp))
+                g.pass(pos, self.ctx, x, Some(&mut tmp))
             } else {
-                g.pass(pos + i, self.ctx, &x[i * dim..(i + 1) * dim], None)
+                g.pass(pos, self.ctx, x, None)
             };
             if let Err(why) = r {
                 fatal(&g, "pass", why);
             }
-            if let Some(o) = out {
-                o.copy_from_slice(&tmp);
+            if let Some(a) = all.as_deref_mut() {
+                a[..vocab].copy_from_slice(&tmp);
             }
-        }
-        if let (Some(a), Some(l)) = (all, last) {
-            l.copy_from_slice(&a[(n - 1) * vocab..n * vocab]);
+            if let Some(l) = last.as_deref_mut() {
+                l[..vocab].copy_from_slice(&tmp);
+            }
+        } else if let Err(why) = g.pass_batched(pos, self.ctx, x, all, last) {
+            fatal(&g, "prefill_batch", why);
         }
         let ms = g.dev.queue.now_ms().saturating_sub(began);
         g.count(n, ms);

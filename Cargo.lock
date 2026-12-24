@@ -19288,6 +19288,7 @@ name = "zebra-satin"
 version = "0.1.0"
 dependencies = [
  "sex-bobbin",
+ "sex-elope",
  "sex-satin",
  "zebra",
  "zebra-cli",
