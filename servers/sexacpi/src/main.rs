@@ -38,6 +38,7 @@ use sex_laptop::dgpu_policy::{Action, Mode, Policy};
 use sex_pdx::serial_println;
 
 mod amd;
+mod amd_s0ix;
 mod fadt_check;
 #[allow(dead_code)]
 mod fan_curve;
@@ -1093,6 +1094,8 @@ fn dump_power_aml(aml: &Aml, p: &Parked, page: usize) {
 
 // ── Bring-up ───────────────────────────────────────────────────────────────
 
+static FADT_LOW_POWER_S0_IDLE: AtomicBool = AtomicBool::new(false);
+
 fn load() -> Option<&'static Aml> {
     let (sig, fadt_bytes) = table(0)?;
     if sig != u32::from_le_bytes(*b"FACP") { return None; }
@@ -1103,6 +1106,9 @@ fn load() -> Option<&'static Aml> {
     if let Some(block) = fadt_check::pm1_not_io(&fadt) {
         serial_println!("[sexacpi.fadt.refused] block={} reason=not_io_space", block);
         return None;
+    }
+    if let Ok(info) = amd_s0ix::FadtS0ixInfo::parse(&fadt_bytes) {
+        FADT_LOW_POWER_S0_IDLE.store(info.low_power_s0_idle_capable, Ordering::Relaxed);
     }
     if let Ok(Some(g)) = fadt.gpe0_block() {
         if g.address_space == acpi::address::AddressSpace::SystemIo && g.address <= 0xffff {
@@ -1238,6 +1244,10 @@ pub extern "C" fn _start() -> ! {
         charge.is_some() as u8, asus.is_some() as u8, smbios_table.as_ref().map_or(0, |t| t.len()));
     // AMD: LPS0 _DSMs and the S0i3 hint around sleep, and the PMF power slider.
     let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
+    if amd.is_some() {
+        let low_power_s0 = FADT_LOW_POWER_S0_IDLE.load(Ordering::Relaxed);
+        serial_println!("[acpi.amd.s0ix] fadt_low_power_s0={} active=1", low_power_s0 as u8);
+    }
 
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
