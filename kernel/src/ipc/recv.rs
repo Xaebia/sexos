@@ -5,10 +5,10 @@ use super::{mailbox as mb, DOMAIN_REGISTRY as REG};
 use core::sync::atomic::Ordering::{Acquire as A, Relaxed as R};
 
 pub fn take_event(pd: &crate::capability::ProtectionDomain) -> [u64; 6] {
-    let ok = |e: &[u64; 6]| e[0] != 1 || e[5] == 0 || mb::consume(None, e[1] as u32, pd).is_some();
-    let e = Option::unwrap_or(core::iter::from_fn(|| pd.inbox.take()).find(ok), [0; 6]);
-    crate::service_restart::inbox(pd.id, e[0] != 0);
-    e
+    let mut it = core::iter::from_fn(|| pd.inbox.take_kind());
+    let e = it.find(|&(e, a)| !a || e[5] == 0 || mb::consume(None, e[1] as u32, pd).is_some());
+    crate::service_restart::inbox(pd.id, e.is_some());
+    e.map_or([0; 6], |x| x.0)
 }
 
 pub unsafe fn deliver(task: *mut crate::scheduler::Task) {

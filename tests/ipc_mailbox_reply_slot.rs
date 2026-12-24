@@ -110,9 +110,9 @@ mod scheduler {
 
 /// Mirrors `kernel/src/ipc/recv.rs::take_event` receive-side reply filtering.
 fn recv_take_event(pd: &capability::ProtectionDomain) -> [u64; 6] {
-    core::iter::from_fn(|| pd.inbox.take())
-        .find(|e| e[0] != 1 || e[5] == 0 || mailbox::consume(None, e[1] as u32, pd).is_some())
-        .unwrap_or([0; 6])
+    core::iter::from_fn(|| pd.inbox.take_kind())
+        .find(|&(e, ans)| !ans || e[5] == 0 || mailbox::consume(None, e[1] as u32, pd).is_some())
+        .map_or([0; 6], |(e, _)| e)
 }
 
 /// Mirrors `kernel/src/ipc/recv.rs::call_recv` sync call path (`sync = 1` main, `sync = 9` worker).
@@ -795,4 +795,33 @@ fn colliding_async_pairs_linear_probe_both_reply_and_take_event() {
     assert!(mailbox::reply(client1.id, 0x600D_0301));
     assert_eq!(recv_take_event(client1), [1, 3, 0x600D_0301, 0, 0, 703]);
     assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn request_with_opcode_1_is_never_filtered_as_reply() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let [_, _, _, _] = setup();
+    let sexdrive = domain(2);
+    let sexfiles = domain(11);
+    set_inc(sexdrive.id, 1, 2);
+    set_inc(sexfiles.id, 1, 11);
+
+    // sexfiles sends BLOCK_READ (opcode == 1, which numerically equals reply kind 1)
+    // to sexdrive via call_recv (sync=9 worker/trampoline). sexdrive has NO ReplySlot
+    // for sexfiles, yet take_event MUST deliver the request from the messages ring.
+    running(sexfiles, 11);
+    assert_eq!(mailbox::send(sexdrive.id, 1, [0x8000, 512, 0x11], 9), Ok(sexdrive.id));
+    assert_eq!(recv_take_event(sexdrive), [1, 11, 0x8000, 512, 0x11, 11]);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
+
+    // An unsolicited/spoofed reply in sexdrive's replies ring (ans == true) with e[0] == 1
+    // and e[5] != 0 MUST still be rejected and counted as STALE_REJECTED.
+    assert!(sexdrive.inbox.answer([1, 11, 0xBAD, 0, 0, 11]));
+    assert_eq!(recv_take_event(sexdrive), [0; 6]);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 1);
+
+    // sexdrive can still reply cleanly to sexfiles's BLOCK_READ.
+    running(sexdrive, 2);
+    assert!(mailbox::reply(sexfiles.id, 0));
+    assert_eq!(recv_take_event(sexfiles), [1, 2, 0, 0, 0, 2]);
 }

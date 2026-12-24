@@ -171,23 +171,26 @@ impl Inbox {
     /// `answer` from a timer path: `None` when another core holds the lock.
     pub fn try_answer(&self, event: Event) -> Option<bool> { self.try_lock().map(|guard| Self::answer_in(&guard, event)) }
 
-    fn pop(&self, replies: bool) -> Option<Event> {
+    fn pop(&self, replies: bool) -> Option<(Event, bool)> {
         let guard = self.lock();
         let state = guard.state();
         if let Some(event) = if replies { state.replies.pop() } else { None } {
             self.answers.fetch_sub(1, Ordering::Release);
-            return Some(event);
+            return Some((event, true));
         }
         let event = state.messages.pop()?;
         self.requests.fetch_sub(1, Ordering::Release);
-        Some(event)
+        Some((event, false))
     }
 
     /// The owner's next event: an answer ahead of any request.
-    pub fn take(&self) -> Option<Event> { self.pop(true) }
+    pub fn take(&self) -> Option<Event> { self.pop(true).map(|(e, _)| e) }
+
+    /// The owner's next event and whether it came from the answers ring (not a request).
+    pub fn take_kind(&self) -> Option<(Event, bool)> { self.pop(true) }
 
     /// The owner's next request, leaving answers where they are.
-    pub fn take_message(&self) -> Option<Event> { self.pop(false) }
+    pub fn take_message(&self) -> Option<Event> { self.pop(false).map(|(e, _)| e) }
 
     /// Events waiting now. A post or answer made before this read is counted.
     pub fn waiting(&self) -> usize { self.queued() + self.answers() }
