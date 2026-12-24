@@ -15,6 +15,97 @@ use sex_canvas::tiny_skia::{
 };
 use sex_html::layout::{FontKey, Host};
 
+const fn build_recip_alpha() -> [u32; 256] {
+    let mut lut = [0u32; 256];
+    let mut a = 1u32;
+    while a < 256 {
+        lut[a as usize] = ((255u32 << 16) + a - 1) / a;
+        a += 1;
+    }
+    lut
+}
+
+/// Exact CEIL fixed-point reciprocal table for unpremultiplying 8-bit channels:
+/// `RECIP_ALPHA[0] = 0`, `RECIP_ALPHA[a] = ((255 << 16) + a - 1) / a`.
+pub const RECIP_ALPHA: [u32; 256] = build_recip_alpha();
+
+/// Exact division-free rounding division by 255 for all `x <= 65025`:
+/// bit-identical to `(x + 127) / 255`.
+#[inline]
+pub(crate) fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Exact division-free premultiply `(c * a + 127) / 255` across all 65,536 `(c, a)` pairs.
+#[inline]
+pub fn premul_channel(c: u8, a: u8) -> u8 {
+    div255_round(u32::from(c) * u32::from(a)) as u8
+}
+
+/// Exact division-free unpremultiply via CEIL [`RECIP_ALPHA`]:
+/// bit-identical to `((c * 255 + a / 2) / a).min(255)` across all 65,536 `(c, a)` pairs.
+#[inline]
+pub fn unpremul_channel(c: u8, a: u8) -> u8 {
+    match a {
+        0 => 0,
+        255 => c,
+        _ => ((u32::from(c) * RECIP_ALPHA[a as usize] + 0x8000) >> 16).min(255) as u8,
+    }
+}
+
+/// Unpremultiplies a premultiplied `0xAARRGGBB` pixel into straight alpha using [`RECIP_ALPHA`].
+#[inline]
+pub fn unpremul_pixel(p: u32) -> u32 {
+    let a = p >> 24;
+    match a {
+        255 => p,
+        0 => 0,
+        _ => {
+            let inv = RECIP_ALPHA[a as usize];
+            let r = ((((p >> 16) & 0xFF) * inv + 0x8000) >> 16).min(255);
+            let g = ((((p >> 8) & 0xFF) * inv + 0x8000) >> 16).min(255);
+            let b = (((p & 0xFF) * inv + 0x8000) >> 16).min(255);
+            (a << 24) | (r << 16) | (g << 8) | b
+        }
+    }
+}
+
+/// Stack-formatted `"canvas:<node>"` key for zero-allocation image-table lookups.
+pub(crate) struct CanvasKey {
+    buf: [u8; 27],
+    len: usize,
+}
+
+impl CanvasKey {
+    #[inline]
+    pub(crate) fn new(node: usize) -> Self {
+        let mut buf = [0u8; 27];
+        buf[..7].copy_from_slice(b"canvas:");
+        let mut digits = [0u8; 20];
+        let mut n = node;
+        let mut i = digits.len();
+        if n == 0 {
+            i -= 1;
+            digits[i] = b'0';
+        } else {
+            while n > 0 {
+                i -= 1;
+                digits[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        let dlen = digits.len() - i;
+        buf[7..7 + dlen].copy_from_slice(&digits[i..]);
+        Self { buf, len: 7 + dlen }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
 /// Largest canvas side and area this browser draws.
 pub const MAX_SIDE: u32 = 4096;
 pub const MAX_PIXELS: u32 = 8 << 20;
@@ -211,13 +302,13 @@ impl Surface {
 
     fn fill(&mut self, rule: FillRule) {
         let Some(path) = self.path.clone().finish() else { return };
-        let paint = self.paint(&self.state.fill.clone());
+        let paint = self.paint(&self.state.fill);
         if let Some(mut pm) = self.pixmap() { pm.fill_path(&path, &paint, rule, Transform::identity(), None); }
     }
 
     fn stroke(&mut self) {
         let Some(path) = self.path.clone().finish() else { return };
-        let paint = self.paint(&self.state.stroke.clone());
+        let paint = self.paint(&self.state.stroke);
         let stroke = Stroke { width: self.state.line_width * self.scale(), line_cap: self.state.cap, line_join: self.state.join, ..Stroke::default() };
         if let Some(mut pm) = self.pixmap() { pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None); }
     }
@@ -318,13 +409,15 @@ impl Surface {
                         255 => p,
                         _ if img.premul => {
                             // Premultiplied: d = s + d * (1 - a).
-                            let mix = |s: u32| ((((p >> s) & 0xFF) * 255 + ((*d >> s) & 0xFF) * (255 - a) + 127) / 255).min(255) << s;
+                            let inv_a = 255 - a;
+                            let mix = |s: u32| (((p >> s) & 0xFF) + div255_round(((*d >> s) & 0xFF) * inv_a)).min(255) << s;
                             mix(24) | mix(16) | mix(8) | mix(0)
                         }
                         _ => {
                             // Source over, premultiplied: d = s * a + d * (1 - a).
-                            let mix = |s: u32| { let sv = ((p >> s) & 0xFF) * a; let dv = ((*d >> s) & 0xFF) * (255 - a); ((sv + dv + 127) / 255).min(255) << s };
-                            let da = (*d >> 24) * (255 - a) / 255 + a;
+                            let inv_a = 255 - a;
+                            let mix = |s: u32| { let sv = ((p >> s) & 0xFF) * a; let dv = ((*d >> s) & 0xFF) * inv_a; div255_round(sv + dv).min(255) << s };
+                            let da = (*d >> 24) * inv_a / 255 + a;
                             da.min(255) << 24 | mix(16) | mix(8) | mix(0)
                         }
                     };
@@ -341,7 +434,7 @@ impl Surface {
                     0 => 0,
                     255 => p,
                     _ if img.premul => p,
-                    _ => { let m = |s: u32| (((p >> s) & 0xFF) * a + 127) / 255; a << 24 | m(16) << 16 | m(8) << 8 | m(0) }
+                    _ => { let m = |s: u32| div255_round(((p >> s) & 0xFF) * a); a << 24 | m(16) << 16 | m(8) << 8 | m(0) }
                 };
             }
         }
@@ -434,9 +527,9 @@ impl Surface {
             "fr" | "sr" | "cr" => {
                 let path = self.rect_path(f(a, 0)?, f(a, 1)?, f(a, 2)?, f(a, 3)?)?;
                 match name {
-                    "fr" => { let p = self.paint(&self.state.fill.clone()); self.pixmap()?.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None); }
+                    "fr" => { let p = self.paint(&self.state.fill); self.pixmap()?.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None); }
                     "sr" => {
-                        let p = self.paint(&self.state.stroke.clone());
+                        let p = self.paint(&self.state.stroke);
                         let st = Stroke { width: self.state.line_width * self.scale(), line_join: self.state.join, ..Stroke::default() };
                         self.pixmap()?.stroke_path(&path, &p, &st, Transform::identity(), None);
                     }
@@ -474,16 +567,9 @@ impl Surface {
         img
     }
 
+    #[inline]
     fn straight(p: u32) -> u32 {
-        let a = p >> 24;
-        match a {
-            255 => p,
-            0 => 0,
-            _ => {
-                let un = |s: u32| ((((p >> s) & 255) * 255 + a/2) / a).min(255);
-                a << 24 | un(16) << 16 | un(8) << 8 | un(0)
-            }
-        }
+        unpremul_pixel(p)
     }
 
     /// Writes the part `x0, y0, x1, y1` of the surface into `img` (the same size), straight alpha.
@@ -550,8 +636,9 @@ impl Canvases {
     /// last shown is converted, into the same picture when nothing else holds it.
     fn publish(&mut self, fonts: &mut Fonts, node: usize) {
         let Some((_, surface)) = self.surfaces.iter_mut().find(|(n, _)| *n == node) else { return };
-        let name = alloc::format!("canvas:{node}");
-        let slot = fonts.images.iter_mut().find(|(s, _)| *s == name);
+        let key = CanvasKey::new(node);
+        let name = key.as_str();
+        let slot = fonts.images.iter_mut().find(|(s, _)| s == name);
         let Some(dirty) = surface.dirty.take() else { if slot.is_some() { return } else { surface.touch_all(); return self.publish(fonts, node) } };
         match slot {
             Some((_, img)) if img.width == surface.width as usize && img.height == surface.height as usize => match alloc::rc::Rc::get_mut(img) {
@@ -559,7 +646,7 @@ impl Canvases {
                 None => *img = alloc::rc::Rc::new(surface.image()),
             },
             Some((_, img)) => *img = alloc::rc::Rc::new(surface.image()),
-            None => fonts.images.push((name, alloc::rc::Rc::new(surface.image()))),
+            None => fonts.images.push((String::from(name), alloc::rc::Rc::new(surface.image()))),
         }
     }
 
@@ -596,10 +683,11 @@ pub fn present_gl_nodes(fonts: &mut Fonts, gl: &mut sex_js::webgl::GlCanvases) -
         // The canvas's size, not that of a framebuffer the script left bound.
         let (width, height) = canvas.ctx.canvas_size();
         let image = Image { width: width as usize, height: height as usize, pixels: canvas.ctx.present(canvas.alpha) };
-        let name = alloc::format!("canvas:{node}");
-        match fonts.images.iter_mut().find(|(s, _)| *s == name) {
+        let key = CanvasKey::new(*node);
+        let name = key.as_str();
+        match fonts.images.iter_mut().find(|(s, _)| s == name) {
             Some(slot) => slot.1 = alloc::rc::Rc::new(image),
-            None => fonts.images.push((name, alloc::rc::Rc::new(image))),
+            None => fonts.images.push((String::from(name), alloc::rc::Rc::new(image))),
         }
         shown.push(*node);
     }
