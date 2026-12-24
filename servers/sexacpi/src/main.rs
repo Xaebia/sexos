@@ -825,9 +825,6 @@ fn next_message() -> Option<sex_pdx::PdxMessage> {
     let stashed = { let mut s = STASH.0.borrow_mut(); if s.is_empty() { None } else { Some(s.remove(0)) } };
     stashed.or_else(|| sex_pdx::pdx_try_listen_raw(0))
 }
-/// Send one request to the GPU driver (PD 53) and wait up to `wait_ms` for its answer,
-/// which comes back as its own message (type 1 from PD 53), not as the call's status.
-/// Err: not delivered (no route, driver down). Ok(None): no answer in time.
 /// Tells the NVIDIA GPU service whether the laptop runs on AC or battery, so GSP-RM
 /// uses the matching clock and power policy (NVIDIA's driver does the same at init and
 /// on every change). Sent on each change and again every minute, because the GPU
@@ -851,6 +848,9 @@ impl GpuPowerSource {
     }
 }
 
+/// Send one request to the GPU driver (PD 53) and wait up to `wait_ms` for its answer,
+/// which comes back as its own message (type 1 from PD 53), not as the call's status.
+/// Err: not delivered (no route, driver down). Ok(None): no answer in time.
 fn call_gpu_driver(op: u64, a0: u64, a1: u64, wait_ms: u64) -> Result<Option<u64>, u64> {
     use sex_pdx::nvidia_gpu as nv;
     let deadline = sex_pdx::get_ticks().saturating_add(wait_ms);
