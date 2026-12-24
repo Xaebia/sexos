@@ -63,9 +63,14 @@ enum Hw {
     /// completion-wait semaphore page.
     Amd { features: u64, devices: u64, blocked: u64, commands: u64, tail: u64, events: u64 },
 }
-/// `client` != 0: a program's heap pages, lent by `lender`: Files for one read, or a
-/// large-window service to its own devices (OP_LEND_SELF).
-struct Loan { address: u64, pages: u64, lender: u32, client: u32, frames: Vec<u64> }
+/// `(address, pages, lender, client, frames)`; `client != 0`: a program's heap pages.
+struct Loan(u64, u64, u32, u32, Vec<u64>);
+
+/// Handle returned by [`pin_pair`]: one buffer persistently mapped in two IOMMU domains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinPairHandle { pub id: u64, pub iova_a: u64, pub iova_b: u64, pub pages: u64 }
+
+struct PinPair(u64, u32, u64, [(u32, u64); 2]);
 
 struct Domain {
     pd: u32,
@@ -87,14 +92,17 @@ struct Domain {
 
 impl Domain {
     fn full(&self) -> bool { self.loans.len() >= if self.large.is_some() { abi::LARGE_LOANS } else { abi::MAX_LOANS } }
-    fn take(&mut self, large: bool, pages: u64) -> Option<u64> {
-        if large { self.large.as_mut()?.take(pages) } else { self.window.take(pages) }
+    fn take(&mut self, large: Option<bool>, pages: u64) -> Option<u64> {
+        pages.checked_mul(PAGE)?;
+        let big = self.large.as_mut().filter(|_| large != Some(false))
+            .and_then(|w| w.base.checked_add(w.bytes()).and_then(|_| w.take(pages)));
+        big.or_else(|| (large != Some(true)).then_some(()).and_then(|_| self.window.base.checked_add(self.window.bytes())).and_then(|_| self.window.take(pages)))
     }
     fn give(&mut self, address: u64, pages: u64) {
         match &mut self.large { Some(w) if w.contains(address) => w.give(address, pages), _ => self.window.give(address, pages) };
     }
 }
-struct Device { bdf: Bdf, pd: u32, unit: usize }
+struct Device(Bdf, u32, usize);
 
 struct State {
     vendor: Vendor,
@@ -109,6 +117,9 @@ struct State {
     sink: u64,
     /// What programs offered and no lender has taken yet (OP_OFFER).
     offers: sex_iommu::offer::Offers<256>,
+    /// Persistent dual-domain slabs (`pin_pair` / `unpin_pair`).
+    pin_pairs: Vec<PinPair>,
+    next_pair_id: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -244,10 +255,7 @@ impl Unit {
                 let words = amdvi::dte(Some(table), levels, did);
                 let dte = (self.hhdm + *devices + bdf.sid() as u64 * 32) as *mut u64;
                 // The valid word last, so the IOMMU never sees half an entry.
-                unsafe {
-                    for w in (1..4).rev() { core::ptr::write_volatile(dte.add(w), words[w]); }
-                    core::ptr::write_volatile(dte, words[0]);
-                }
+                unsafe { for w in (0..4).rev() { core::ptr::write_volatile(dte.add(w), words[w]); } }
                 core::sync::atomic::fence(Ordering::SeqCst);
                 !self.enabled || (self.submit(amdvi::invalidate_device(bdf.sid())) && self.submit(amdvi::invalidate_domain(did)) && self.sync())
             }
@@ -361,26 +369,18 @@ impl Unit {
 }
 
 pub(crate) fn find_table(signature: &[u8; 4]) -> Option<&'static [u8]> {
-    let rsdp = RSDP.load(Ordering::Acquire);
+    let (rsdp, hhdm) = (RSDP.load(Ordering::Acquire), crate::HHDM_REQUEST.response()?.offset);
     if rsdp == 0 { return None; }
-    let hhdm = crate::HHDM_REQUEST.response()?.offset;
-    let at = |pa: u64| (hhdm + pa) as *const u8;
-    let read = |pa: u64, len: usize| unsafe { core::slice::from_raw_parts(at(pa), len) };
+    let read = |pa: u64, len: usize| unsafe { core::slice::from_raw_parts((hhdm + pa) as *const u8, len) };
     let r = read(rsdp, 36);
-    let (sdt, wide) = if r[15] >= 2 && u64::from_le_bytes(r[24..32].try_into().ok()?) != 0 {
-        (u64::from_le_bytes(r[24..32].try_into().ok()?), true)
-    } else {
-        (u32::from_le_bytes(r[16..20].try_into().ok()?) as u64, false)
-    };
+    let xsdt = u64::from_le_bytes(r[24..32].try_into().ok()?);
+    let (sdt, wide) = if r[15] >= 2 && xsdt != 0 { (xsdt, true) } else { (u32::from_le_bytes(r[16..20].try_into().ok()?) as u64, false) };
     let len = u32::from_le_bytes(read(sdt, 8)[4..8].try_into().ok()?) as usize;
-    let entries = read(sdt, len.max(36));
-    let step = if wide { 8 } else { 4 };
-    for e in entries[36..].chunks_exact(step) {
+    for e in read(sdt, len.max(36))[36..].chunks_exact(if wide { 8 } else { 4 }) {
         let pa = if wide { u64::from_le_bytes(e.try_into().ok()?) } else { u32::from_le_bytes(e.try_into().ok()?) as u64 };
         let head = read(pa, 8);
         if &head[0..4] == signature {
-            let n = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
-            let table = read(pa, n);
+            let table = read(pa, u32::from_le_bytes(head[4..8].try_into().ok()?) as usize);
             return sex_iommu::checksum_ok(table).then_some(table);
         }
     }
@@ -416,9 +416,7 @@ fn leases() -> (Vec<(Bdf, u32)>, Vec<(u32, u64, u64)>) {
             match pd.find_capability(slot).map(|c| c.data) {
                 Some(CapabilityData::Pci(d)) if d.bar0_view.is_some() =>
                     devices.push((Bdf::new(d.bus, d.dev, d.func), id)),
-                Some(CapabilityData::Region(g)) => if let Some(base) = g.dma_base {
-                    pools.push((id, base, g.length));
-                },
+                Some(CapabilityData::Region(g)) if g.dma_base.is_some() => pools.push((id, g.dma_base.unwrap(), g.length)),
                 _ => {}
             }
         }
@@ -426,8 +424,8 @@ fn leases() -> (Vec<(Bdf, u32)>, Vec<(u32, u64, u64)>) {
     (devices, pools)
 }
 
-/// Memory firmware keeps using for DMA by requester ids first..=last.
-struct Reserved { start: u64, end: u64, first: u16, last: u16, rights: u8 }
+/// Memory firmware keeps using for DMA by requester ids first..=last: `(start, end, first, last, rights)`.
+struct Reserved(u64, u64, u16, u16, u8);
 
 /// What the firmware tables say: units, which unit translates a device, reserved memory.
 enum Firmware { Intel(Dmar<'static>), Amd(Ivrs<'static>) }
@@ -463,14 +461,12 @@ impl Firmware {
         let mut out = Vec::new();
         match self {
             Firmware::Intel(d) => for r in d.reserved() {
-                let Some((start, end)) = r.span() else { continue };
-                for t in r.scopes().filter_map(|s| s.resolve(&secondary_bus)) {
-                    out.push(Reserved { start, end, first: t.sid(), last: t.sid(), rights: READ | WRITE });
-                }
+                let Some((s, e)) = r.span() else { continue };
+                out.extend(r.scopes().filter_map(|x| x.resolve(&secondary_bus)).map(|t| Reserved(s, e, t.sid(), t.sid(), READ | WRITE)));
             },
             Firmware::Amd(i) => for r in i.reserved() {
                 let rights = if r.read { READ } else { 0 } | if r.write { WRITE } else { 0 };
-                if rights != 0 { out.push(Reserved { start: r.start, end: r.end, first: r.first, last: r.last, rights }); }
+                if rights != 0 { out.push(Reserved(r.start, r.end, r.first, r.last, rights)); }
             },
         }
         out
@@ -485,51 +481,43 @@ fn unit_index(units: &[Unit], firmware: &Firmware, bdf: Bdf) -> Option<usize> {
 /// Read and map every unit the firmware lists; None (after logging) when none is usable.
 fn find_units(firmware: &Firmware, hhdm: u64) -> Option<(Vec<Unit>, u8, u32, bool)> {
     let mut units = Vec::new();
+    let rd64 = |va: u64, off: usize| unsafe { core::ptr::read_volatile((va + off as u64) as *const u64) };
     match firmware {
         Firmware::Intel(dmar) => {
             for d in dmar.units() {
                 if d.segment != 0 { serial_println!("[iommu.unit.skip] base={:#x} segment={} reason=segment", d.register_base, d.segment); continue; }
                 let va = map_registers(d.register_base, d.register_bytes.max(PAGE));
-                let mut u = Unit { phys: d.register_base, va, hhdm, enabled: false, vtd_fault_overflows: 0,
-                    hw: Hw::Vtd { cap: Cap(0), ecap: Ecap(0), root: 0, contexts: [0; 256] } };
-                let (cap, ecap) = (Cap(u.r64(vtd::CAP)), Ecap(u.r64(vtd::ECAP)));
-                u.hw = Hw::Vtd { cap, ecap, root: 0, contexts: [0; 256] };
+                let (cap, ecap) = (Cap(rd64(va, vtd::CAP)), Ecap(rd64(va, vtd::ECAP)));
+                let u = Unit { phys: d.register_base, va, hhdm, enabled: false, vtd_fault_overflows: 0, hw: Hw::Vtd { cap, ecap, root: 0, contexts: [0; 256] } };
                 serial_println!("[iommu.unit] index={} vendor=intel base={:#x} version={:#x} include_all={} sagaw={:#x} mgaw={} domains={} coherent={} pass_through={} queued_invalidation={} interrupt_remap={} caching_mode={} firmware_te={}",
                     units.len(), u.phys, u.r32(vtd::VER), d.include_all as u8, cap.sagaw(), cap.mgaw(), cap.domains(),
                     ecap.coherent() as u8, ecap.pass_through() as u8, ecap.queued_invalidation() as u8,
                     ecap.interrupt_remapping() as u8, cap.caching_mode() as u8, (u.r32(vtd::GSTS) & vtd::TE != 0) as u8);
                 units.push(u);
             }
-            let levels = if units.iter().all(|u| u.cap().sagaw() & 4 != 0) { 4 }
-                else if units.iter().all(|u| u.cap().sagaw() & 2 != 0) { 3 } else { 0 };
-            let dids = units.iter().map(|u| u.cap().domains()).min().unwrap_or(16);
-            let coherent = units.iter().all(|u| u.ecap().coherent());
-            if units.is_empty() || levels == 0 {
-                serial_println!("[iommu.absent] vendor=intel reason=no_usable_unit units={} translation=off dma=boot_pools", units.len());
-                return None;
-            }
-            Some((units, levels, dids, coherent))
+            let sagaw = units.iter().fold(0xFFu8, |m, u| m & u.cap().sagaw());
+            let levels = if sagaw & 4 != 0 { 4 } else if sagaw & 2 != 0 { 3 } else { 0 };
+            if units.is_empty() || levels == 0 { serial_println!("[iommu.absent] vendor=intel reason=no_usable_unit units={} translation=off dma=boot_pools", units.len()); return None; }
+            let (dids, coh) = (units.iter().map(|u| u.cap().domains()).min().unwrap_or(16), units.iter().all(|u| u.ecap().coherent()));
+            Some((units, levels, dids, coh))
         }
         Firmware::Amd(ivrs) => {
             for d in ivrs.units() {
                 if d.segment != 0 { serial_println!("[iommu.unit.skip] base={:#x} segment={} reason=segment", d.register_base, d.segment); continue; }
                 let va = map_registers(d.register_base, 0x4000);
-                let mut u = Unit { phys: d.register_base, va, hhdm, enabled: false, vtd_fault_overflows: 0,
-                    hw: Hw::Amd { features: 0, devices: 0, blocked: 0, commands: 0, tail: 0, events: 0 } };
-                let features = u.r64(amdvi::EXTENDED_FEATURES);
-                if let Hw::Amd { features: f, .. } = &mut u.hw { *f = features; }
+                let features = rd64(va, amdvi::EXTENDED_FEATURES);
+                let u = Unit { phys: d.register_base, va, hhdm, enabled: false, vtd_fault_overflows: 0, hw: Hw::Amd { features, devices: 0, blocked: 0, commands: 0, tail: 0, events: 0 } };
                 serial_println!("[iommu.unit] index={} vendor=amd base={:#x} ivhd={:#x} device={:04x} features={:#x} invalidate_all={} va_bits={} firmware_on={}",
                     units.len(), u.phys, d.kind, d.device_id, features, (features & amdvi::FEATURE_INVALIDATE_ALL != 0) as u8,
                     ivrs.virtual_address_bits(), (u.r64(amdvi::CONTROL) & amdvi::CONTROL_IOMMU) as u8);
                 units.push(u);
             }
-            // Host page tables: 4 levels (48-bit device addresses) unless the table says fewer bits.
-            let levels = match ivrs.virtual_address_bits() { 1..=47 => 3, _ => 4 };
             if units.is_empty() {
                 serial_println!("[iommu.absent] vendor=amd reason=no_usable_unit translation=off dma=boot_pools");
                 return None;
             }
-            Some((units, levels, 65536, true))
+            // Host page tables: 4 levels (48-bit device addresses) unless the table says fewer bits.
+            Some((units, if (1..=47).contains(&ivrs.virtual_address_bits()) { 3 } else { 4 }, 65536, true))
         }
     }
 }
@@ -540,31 +528,23 @@ pub fn init_boot() {
     // "without DMA protection" boot entry. Drivers then keep their pools.
     let cmdline = boot_cmdline();
     if !cmdline.is_empty() { serial_println!("[iommu.boot_options] cmdline=\"{}\"", cmdline); }
-    if boot_option("iommu=off") {
-        serial_println!("[iommu.absent] reason=boot_option_iommu_off translation=off dma=boot_pools");
-        return;
-    }
-    if crate::safe_start() {
-        serial_println!("[iommu.absent] reason=safe_start translation=off dma=boot_pools");
+    if let Some(reason) = if boot_option("iommu=off") { Some("boot_option_iommu_off") } else if crate::safe_start() { Some("safe_start") } else { None } {
+        serial_println!("[iommu.absent] reason={reason} translation=off dma=boot_pools");
         return;
     }
     let firmware = match Firmware::find() {
         Ok(f) => f,
-        Err(reason) => { serial_println!("[iommu.absent] reason={} translation=off dma=boot_pools", reason); return; }
+        Err(reason) => { serial_println!("[iommu.absent] reason={reason} translation=off dma=boot_pools"); return; }
     };
     let vendor = match firmware { Firmware::Intel(_) => Vendor::Intel, Firmware::Amd(_) => Vendor::Amd };
     let hhdm = crate::HHDM_REQUEST.response().expect("IOMMU_HHDM").offset;
     let Some((mut units, levels, max_did, coherent)) = find_units(&firmware, hhdm) else { return };
     let format = vendor.format();
-    let (leased, pools) = leases();
-    let reserved = firmware.reserved();
-    let pci = crate::hal::pci::enumerate_bus();
+    let ((leased, pools), reserved, pci) = (leases(), firmware.reserved(), crate::hal::pci::enumerate_bus());
     let present: Vec<Bdf> = pci.iter().map(|d| Bdf::new(d.bus, d.dev, d.func)).collect();
     let max_bus = present.iter().map(|b| b.bus).max().unwrap_or(0);
-    let vmd: Vec<Bdf> = pci.iter()
-        .filter(|d| sex_hwdb::is_vmd(crate::devmgr::id(d)))
-        .map(|d| Bdf::new(d.bus, d.dev, d.func)).collect();
-    let covers = |r: &Reserved, b: Bdf| r.first <= b.sid() && b.sid() <= r.last;
+    let vmd = pci.iter().find(|d| sex_hwdb::is_vmd(crate::devmgr::id(d))).map(|d| Bdf::new(d.bus, d.dev, d.func));
+    let covers = |r: &Reserved, b: Bdf| r.2 <= b.sid() && b.sid() <= r.3;
     // Upper bound on 4 KiB page-table frames for units, leased services, firmware RMRRs, and self-test.
     let range_tables = |start: u64, len: u64| -> u64 {
         if len == 0 { return 0; }
@@ -578,78 +558,76 @@ pub fn init_boot() {
     for &pd in &service_pds {
         if abi::LARGE_PDS.contains(&pd) { need += range_tables(0, abi::LARGE_WINDOW_BYTES) + 3; }
         need += 1 + window_frames + pools.iter().filter(|p| p.0 == pd).map(|&(_, b, l)| range_tables(b, l)).sum::<u64>()
-            + reserved.iter().filter(|r| leased.iter().any(|&(lb, lp)| lp == pd && covers(r, lb))).map(|r| range_tables(r.start, r.end.saturating_sub(r.start))).sum::<u64>();
+            + reserved.iter().filter(|r| leased.iter().any(|&(lb, lp)| lp == pd && covers(r, lb))).map(|r| range_tables(r.0, r.1.saturating_sub(r.0))).sum::<u64>();
     }
     for r in &reserved {
-        let targets = if r.first == r.last { 1 } else { present.iter().filter(|b| covers(r, **b)).count() as u64 };
-        need += targets * (2 + range_tables(r.start, r.end.saturating_sub(r.start)));
+        let targets = if r.2 == r.3 { 1 } else { present.iter().filter(|b| covers(r, **b)).count() as u64 };
+        need += targets * (2 + range_tables(r.0, r.1.saturating_sub(r.0)));
     }
     let count = need.next_power_of_two();
     let base = crate::boot_memory::backing(count * PAGE);
     let mut frames = KernelFrames { hhdm, coherent, base, next: 0, count };
     if vendor == Vendor::Amd {
         // One device table for the segment, every entry blocked until a lease says otherwise.
-        let devices = crate::boot_memory::backing(amdvi::DEVICE_TABLE_BYTES);
-        let blocked = frames.alloc().expect("IOMMU_BLOCKED_TABLE");
+        let (devices, blocked) = (crate::boot_memory::backing(amdvi::DEVICE_TABLE_BYTES), frames.alloc().expect("IOMMU_BLOCKED_TABLE"));
         let entry = amdvi::dte(Some(blocked), levels, 0);
         for sid in 0..amdvi::DEVICE_TABLE_BYTES / 32 {
             let dte = (hhdm + devices + sid * 32) as *mut u64;
             for (w, v) in entry.iter().enumerate() { unsafe { core::ptr::write_volatile(dte.add(w), *v); } }
         }
-        for u in units.iter_mut() {
-            let commands = crate::boot_memory::backing(2 * PAGE);
-            let events = crate::boot_memory::backing(PAGE);
-            if let Hw::Amd { devices: d, blocked: b, commands: c, events: e, .. } = &mut u.hw { (*d, *b, *c, *e) = (devices, blocked, commands, events); }
+        for u in &mut units {
+            if let Hw::Amd { devices: d, blocked: b, commands: c, events: e, .. } = &mut u.hw {
+                (*d, *b, *c, *e) = (devices, blocked, crate::boot_memory::backing(2 * PAGE), crate::boot_memory::backing(PAGE));
+            }
         }
     } else {
-        for u in units.iter_mut() {
-            let table = frames.alloc().expect("IOMMU_ROOT");
-            if let Hw::Vtd { root, .. } = &mut u.hw { *root = table; }
+        for u in &mut units {
+            if let Hw::Vtd { root, .. } = &mut u.hw { *root = frames.alloc().expect("IOMMU_ROOT"); }
         }
     }
     // The spare page ended runs' loans point at: table frames exist only at BOOT.
     let sink = frames.alloc().expect("IOMMU_SINK");
     unsafe { core::ptr::write_bytes((hhdm + sink) as *mut u8, 0, PAGE as usize); }
-    let mut state = State { vendor, units, domains: Vec::new(), devices: Vec::new(), levels, frames, next_did: 1, sink, offers: sex_iommu::offer::Offers::new() };
+    let mut state = State { vendor, units, domains: Vec::new(), devices: Vec::new(), levels, frames, next_did: 1, sink, offers: sex_iommu::offer::Offers::new(), pin_pairs: Vec::new(), next_pair_id: 1 };
 
     // One domain per service with at least one translated device.
     for &(bdf, pd) in &leased {
-        let (b, d, f) = fmt(bdf);
         // A drive behind Intel VMD ("RAID On") is not on the real bus: its DMA
         // arrives with the VMD endpoint's requester id, so that id joins the domain.
-        let behind_vmd = (!present.contains(&bdf)).then(|| vmd.first().copied()).flatten();
+        let behind_vmd = (!present.contains(&bdf)).then_some(vmd).flatten();
         let Some(unit) = unit_index(&state.units, &firmware, bdf).or_else(|| unit_index(&state.units, &firmware, behind_vmd?)) else {
-            serial_println!("[iommu.device] {:02x}:{:02x}.{} pd={} unit=none translation=off", b, d, f, pd);
+            let (b, d, f) = fmt(bdf);
+            serial_println!("[iommu.device] {b:02x}:{d:02x}.{f} pd={pd} unit=none translation=off");
             continue;
         };
         if state.domains.iter().all(|x| x.pd != pd) {
             let did = state.next_did;
-            if did as u32 >= max_did { serial_println!("[iommu.domain.skip] pd={} reason=domain_ids", pd); continue; }
+            if did as u32 >= max_did { serial_println!("[iommu.domain.skip] pd={pd} reason=domain_ids"); continue; }
             let table = Table::new(&mut state.frames, levels, format).expect("IOMMU_DOMAIN_TABLE");
             let mut busy: Vec<(u64, u64)> = Vec::new();
             for &(owner, base, length) in pools.iter().filter(|p| p.0 == pd) {
                 table.map_range(&mut state.frames, base, base, length, READ | WRITE).expect("IOMMU_POOL_MAP");
                 busy.push((base, base + length));
-                serial_println!("[iommu.domain.pool] pd={} did={} base={:#x} bytes={} identity=1", owner, did, base, length);
+                serial_println!("[iommu.domain.pool] pd={owner} did={did} base={base:#x} bytes={length} identity=1");
             }
             for r in &reserved {
-                if !leased.iter().any(|&(lb, lp)| lp == pd && covers(r, lb)) || busy.iter().any(|&(s, e)| s < r.end && r.start < e) { continue; }
-                if table.map_range(&mut state.frames, r.start, r.start, r.end - r.start, r.rights).is_ok() {
-                    busy.push((r.start, r.end));
-                    serial_println!("[iommu.domain.reserved] pd={} did={} base={:#x} bytes={}", pd, did, r.start, r.end - r.start);
+                if !leased.iter().any(|&(lb, lp)| lp == pd && covers(r, lb)) || busy.iter().any(|&(s, e)| s < r.1 && r.0 < e) { continue; }
+                let len = r.1 - r.0;
+                if table.map_range(&mut state.frames, r.0, r.0, len, r.4).is_ok() {
+                    busy.push((r.0, r.1));
+                    serial_println!("[iommu.domain.reserved] pd={pd} did={did} base={:#x} bytes={len}", r.0);
                 }
             }
             let limit = table.limit();
             let base = window::place(&busy, abi::WINDOW_BYTES, 1 << 30, 1 << 30, limit.min(1 << 32))
-                .or_else(|| window::place(&busy, abi::WINDOW_BYTES, 1 << 30, 1 << 32, limit))
-                .expect("IOMMU_WINDOW_PLACE");
+                .or_else(|| window::place(&busy, abi::WINDOW_BYTES, 1 << 30, 1 << 32, limit)).expect("IOMMU_WINDOW_PLACE");
             table.prepare(&mut state.frames, base, abi::WINDOW_BYTES).expect("IOMMU_WINDOW_TABLES");
-            serial_println!("[iommu.domain] pd={} did={} levels={} lend_window={:#x} lend_bytes={}", pd, did, levels, base, abi::WINDOW_BYTES);
+            serial_println!("[iommu.domain] pd={pd} did={did} levels={levels} lend_window={base:#x} lend_bytes={}", abi::WINDOW_BYTES);
             let large = abi::LARGE_PDS.contains(&pd).then(|| {
                 busy.push((base, base + abi::WINDOW_BYTES));
                 let at = window::place(&busy, abi::LARGE_WINDOW_BYTES, 1 << 30, 1 << 32, limit).expect("IOMMU_LARGE_WINDOW_PLACE");
                 table.prepare(&mut state.frames, at, abi::LARGE_WINDOW_BYTES).expect("IOMMU_LARGE_WINDOW_TABLES");
-                serial_println!("[iommu.domain.large] pd={} did={} lend_window={:#x} lend_bytes={}", pd, did, at, abi::LARGE_WINDOW_BYTES);
+                serial_println!("[iommu.domain.large] pd={pd} did={did} lend_window={at:#x} lend_bytes={}", abi::LARGE_WINDOW_BYTES);
                 // Zeroed where it will live: the map is too big for a stack.
                 unsafe {
                     let w = alloc::alloc::alloc_zeroed(core::alloc::Layout::new::<Window<LARGE_WORDS>>()) as *mut Window<LARGE_WORDS>;
@@ -665,15 +643,15 @@ pub fn init_boot() {
         let (root, did) = (dom.table.root, dom.did);
         for (source, how) in [(Some(bdf), ""), (firmware.alias(bdf), " alias=1"), (behind_vmd, " vmd_endpoint=1")] {
             let Some(source) = source else { continue };
-            if let Some(other) = state.devices.iter().find(|d| d.bdf == source) {
-                if other.pd != pd { let (b, d, f) = fmt(source); serial_println!("[iommu.device.shared] {:02x}:{:02x}.{} pd={} kept_pd={} reason=one_requester_id_one_domain", b, d, f, pd, other.pd); }
+            let (b, d, f) = fmt(source);
+            if let Some(other) = state.devices.iter().find(|d| d.0 == source) {
+                if other.1 != pd { serial_println!("[iommu.device.shared] {b:02x}:{d:02x}.{f} pd={pd} kept_pd={} reason=one_requester_id_one_domain", other.1); }
                 continue;
             }
             let unit = unit_index(&state.units, &firmware, source).unwrap_or(unit);
             assert!(state.units[unit].attach(&mut state.frames, source, Some((root, did)), levels), "IOMMU_CONTEXT");
-            state.devices.push(Device { bdf: source, pd, unit });
-            let (b, d, f) = fmt(source);
-            serial_println!("[iommu.device] {:02x}:{:02x}.{} pd={} did={} unit={} translation=domain{}", b, d, f, pd, did, unit, how);
+            state.devices.push(Device(source, pd, unit));
+            serial_println!("[iommu.device] {b:02x}:{d:02x}.{f} pd={pd} did={did} unit={unit} translation=domain{how}");
         }
     }
 
@@ -681,23 +659,24 @@ pub fn init_boot() {
     // each such device gets its own domain holding only its own reserved memory.
     let mut firmware_domains: Vec<(Bdf, u16, Table)> = Vec::new();
     for r in &reserved {
-        let targets: Vec<Bdf> = if r.first == r.last { alloc::vec![Bdf::from_sid(r.first)] }
+        let targets: Vec<Bdf> = if r.2 == r.3 { alloc::vec![Bdf::from_sid(r.2)] }
             else { present.iter().copied().filter(|b| covers(r, *b)).collect() };
         for target in targets {
-            if leased.iter().any(|&(b, _)| b == target) || state.devices.iter().any(|d| d.bdf == target && d.pd != 0) { continue; }
+            if leased.iter().any(|&(b, _)| b == target) || state.devices.iter().any(|d| d.0 == target && d.1 != 0) { continue; }
             let Some(unit) = unit_index(&state.units, &firmware, target) else { continue };
             if !firmware_domains.iter().any(|f| f.0 == target) {
+                if state.next_did as u32 >= max_did { serial_println!("[iommu.domain.skip] firmware_device reason=domain_ids"); continue; }
                 let did = state.next_did;
-                if did as u32 >= max_did { serial_println!("[iommu.domain.skip] firmware_device reason=domain_ids"); continue; }
                 state.next_did += 1;
                 firmware_domains.push((target, did, Table::new(&mut state.frames, levels, format).expect("IOMMU_FIRMWARE_TABLE")));
             }
             let (_, did, table) = firmware_domains.iter().find(|f| f.0 == target).unwrap();
-            let _ = table.map_range(&mut state.frames, r.start, r.start, r.end - r.start, r.rights);
+            let len = r.1 - r.0;
+            let _ = table.map_range(&mut state.frames, r.0, r.0, len, r.4);
             state.units[unit].attach(&mut state.frames, target, Some((table.root, *did)), levels);
-            if !state.devices.iter().any(|d| d.bdf == target) { state.devices.push(Device { bdf: target, pd: 0, unit }); }
+            if !state.devices.iter().any(|d| d.0 == target) { state.devices.push(Device(target, 0, unit)); }
             let (b, d, fu) = fmt(target);
-            serial_println!("[iommu.device] {:02x}:{:02x}.{} pd=0 did={} translation=firmware_reserved base={:#x} bytes={}", b, d, fu, did, r.start, r.end - r.start);
+            serial_println!("[iommu.device] {b:02x}:{d:02x}.{fu} pd=0 did={did} translation=firmware_reserved base={:#x} bytes={len}", r.0);
         }
     }
 
@@ -706,22 +685,21 @@ pub fn init_boot() {
     let dids = state.next_did;
     for i in 0..state.units.len() {
         let u = &mut state.units[i];
-        if !state.devices.iter().any(|d| d.unit == i) {
-            serial_println!("[iommu.unit.idle] index={} base={:#x} translation=off reason=no_leased_devices", i, u.phys);
+        if !state.devices.iter().any(|d| d.2 == i) {
+            serial_println!("[iommu.unit.idle] index={i} base={:#x} translation=off reason=no_leased_devices", u.phys);
             continue;
         }
         let (ok, stale) = u.enable(max_bus, dids);
-        if ok { enabled += 1; }
-        serial_println!("[iommu.unit.enable] index={} base={:#x} translation={} stale_faults={}", i, u.phys, if ok { "on" } else { "failed" }, stale);
+        enabled += usize::from(ok);
+        serial_println!("[iommu.unit.enable] index={i} base={:#x} translation={} stale_faults={stale}", u.phys, if ok { "on" } else { "failed" });
     }
     for dom in state.domains.iter_mut() {
         let pd = dom.pd;
-        dom.active = state.devices.iter().filter(|d| d.pd == pd).all(|d| state.units[d.unit].enabled);
-        if !dom.active { serial_println!("[iommu.domain.inactive] pd={} did={} lending=refused reason=unit_not_enabled", pd, dom.did); }
+        dom.active = state.devices.iter().filter(|d| d.1 == pd).all(|d| state.units[d.2].enabled);
+        if !dom.active { serial_println!("[iommu.domain.inactive] pd={pd} did={} lending=refused reason=unit_not_enabled", dom.did); }
     }
-    serial_println!("[iommu.enabled] vendor={} units={} enabled={} domains={} devices={} levels={} coherent={} table_frames={}/{} unleased=blocked lend_syscall={}",
-        vendor.name(), state.units.len(), enabled, state.domains.len(), state.devices.len(), state.levels, state.frames.coherent as u8,
-        state.frames.next, state.frames.count, abi::SYS_DMA);
+    serial_println!("[iommu.enabled] vendor={} units={} enabled={enabled} domains={} devices={} levels={} coherent={} table_frames={}/{} unleased=blocked lend_syscall={}",
+        vendor.name(), state.units.len(), state.domains.len(), state.devices.len(), state.levels, state.frames.coherent as u8, state.frames.next, state.frames.count, abi::SYS_DMA);
     *STATE.lock() = Some(state);
     if enabled > 0 { crate::iommu_selftest::run(); }
 }
@@ -740,15 +718,15 @@ fn drain_faults(state: &mut State) -> usize {
     let mut faults = Vec::new();
     for u in state.units.iter_mut().filter(|u| u.enabled) { u.take_faults(&mut faults); }
     for f in &faults {
-        let owner = state.devices.iter().find(|d| d.bdf == f.source).map(|d| d.pd).unwrap_or(0);
+        let owner = state.devices.iter().find(|d| d.0 == f.source).map(|d| d.1).unwrap_or(0);
         if let Some(dom) = state.domains.iter_mut().find(|d| d.pd == owner && owner != 0) {
             dom.faults += 1;
-            if state.vendor == Vendor::Intel && vtd::is_page_zero_read(*f) { dom.page_zero_reads += 1; }
+            dom.page_zero_reads += u64::from(state.vendor == Vendor::Intel && vtd::is_page_zero_read(*f));
         }
         if FAULTS_LOGGED.fetch_add(1, Ordering::Relaxed) < FAULT_LOG_LIMIT {
             let (b, d, fu) = fmt(f.source);
-            serial_println!("[iommu.fault] device={:02x}:{:02x}.{} owner_pd={} address={:#x} access={} reason={:#x} {} blocked=1",
-                b, d, fu, owner, f.address, if f.write { "write" } else { "read" }, f.reason, f.reason_text());
+            serial_println!("[iommu.fault] device={b:02x}:{d:02x}.{fu} owner_pd={owner} address={:#x} access={} reason={:#x} {} blocked=1",
+                f.address, if f.write { "write" } else { "read" }, f.reason, f.reason_text());
         }
     }
     faults.len()
@@ -770,6 +748,7 @@ pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c
     let mut guard = STATE.lock();
     let state = guard.as_mut();
     let domain = state.as_ref().and_then(|s| s.domains.iter().position(|x| x.pd == pd.id));
+    let ret = |r: Option<Result<u64, u64>>| match r { Some(Ok(p)) => [0, p, 0, 0, 0], Some(Err(_)) => [abi::UNCERTAIN, 0, 0, 0, 0], None => deny };
     match op {
         abi::OP_VTD_FAULT_COUNTS => {
             if a > abi::VTD_DRAIN_AND_CHECK || b | c | d != 0 { return deny; }
@@ -780,11 +759,9 @@ pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c
                 if s.domains[i].window.pages_used() != 0 { return [abi::VTD_ACTIVE_LOANS, 0, 0, 0, 0]; }
                 drain_faults(s);
             }
-            // Overflow belongs to a unit, not a requester: each unit translating the
-            // caller's devices counts once, a still-pending overflow included.
             let (mut epoch, mut has_unit) = (1u64, false);
             for (index, unit) in s.units.iter().enumerate() {
-                if !s.devices.iter().any(|x| x.pd == pd.id && x.unit == index) { continue; }
+                if !s.devices.iter().any(|x| x.1 == pd.id && x.2 == index) { continue; }
                 has_unit = true;
                 if drained && !unit.enabled { return [abi::NO_IOMMU, 0, 0, 0, 0]; }
                 let status = unit.r32(vtd::FSTS);
@@ -794,34 +771,53 @@ pub fn call(pd: &crate::capability::ProtectionDomain, op: u64, a: u64, b: u64, c
             let x = &s.domains[i];
             [0, x.did as u64, x.faults, x.page_zero_reads, if has_unit { epoch } else { 0 }]
         }
-        abi::OP_INFO => {
-            if a | b | c | d != 0 { return deny; }
-            match (state, domain) {
-                (Some(s), Some(i)) if s.domains[i].active => {
-                    let x = &s.domains[i];
-                    [0, 1, x.did as u64, x.faults, x.window.pages_used() + x.large.as_ref().map_or(0, |w| w.pages_used())]
-                }
-                _ => [0, 0, 0, 0, 0],
+        abi::OP_INFO if a | b | c | d == 0 => match (state, domain) {
+            (Some(s), Some(i)) if s.domains[i].active => {
+                let x = &s.domains[i];
+                [0, 1, x.did as u64, x.faults, x.window.pages_used() + x.large.as_ref().map_or(0, |w| w.pages_used())]
             }
-        }
-        abi::OP_LEND => {
-            let (Some(s), Some(i)) = (state, domain) else { return [abi::NO_IOMMU, 0, 0, 0, 0] };
-            if !s.domains[i].active { return [abi::NO_IOMMU, 0, 0, 0, 0]; }
-            lend(s, i, pd, a, b, c, d)
-        }
-        abi::OP_RETURN_CLIENT => {
+            _ => [0; 5],
+        },
+        abi::OP_LEND => match (state, domain) {
+            (Some(s), Some(i)) if s.domains[i].active => lend(s, i, pd, a, b, c, d),
+            _ => [abi::NO_IOMMU, 0, 0, 0, 0],
+        },
+        abi::OP_RETURN_CLIENT if b != 0 && c | d == 0 => {
             let (Some(s), Some(driver)) = (state, driver_of(pd, a)) else { return deny };
             let Some(i) = s.domains.iter().position(|x| x.pd == driver) else { return deny };
-            if b == 0 || c | d != 0 || !s.domains[i].loans.iter().any(|l| l.address == b && l.lender == pd.id) { return deny; }
-            match end_loan(s, i, b) { Some(Ok(pages)) => [0, pages, 0, 0, 0], Some(Err(_)) => [abi::UNCERTAIN, 0, 0, 0, 0], None => deny }
+            if !s.domains[i].loans.iter().any(|l| l.0 == b && l.2 == pd.id) { return deny; }
+            ret(end_loan(s, i, b))
         }
-        abi::OP_RETURN => {
+        abi::OP_RETURN if b | c | d == 0 => {
             let (Some(s), Some(i)) = (state, domain) else { return [abi::NO_IOMMU, 0, 0, 0, 0] };
-            if b | c | d != 0 { return deny; }
-            match end_loan(s, i, a) { Some(Ok(pages)) => [0, pages, 0, 0, 0], Some(Err(_)) => [abi::UNCERTAIN, 0, 0, 0, 0], None => deny }
+            if s.pin_pairs.iter().any(|p| p.3.contains(&(pd.id, a))) { return deny; }
+            ret(end_loan(s, i, a))
         }
         _ => deny,
     }
+}
+
+fn access_rights(access: u64) -> Option<u8> {
+    (access != 0 && access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) == 0).then_some(access as u8)
+}
+
+fn flush_did(units: &mut [Unit], did: u16, map_only: bool) -> bool {
+    units.iter_mut().filter(|u| u.enabled && (!map_only || u.flush_after_map())).fold(true, |ok, u| ok & u.invalidate_domain(did))
+}
+
+fn map_loan(s: &mut State, i: usize, address: u64, frames: &[u64], r: u8, who: (u32, u32), kept: Vec<u64>) -> bool {
+    let (dom, pages) = (&mut s.domains[i], frames.len() as u64);
+    for (n, &frame) in frames.iter().enumerate() {
+        if dom.table.map(&mut s.frames, address + n as u64 * PAGE, frame, r, false).is_err() {
+            for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
+            dom.give(address, pages);
+            return false;
+        }
+    }
+    dom.loans.push(Loan(address, pages, who.0, who.1, kept));
+    let did = dom.did;
+    flush_did(&mut s.units, did, true);
+    true
 }
 
 fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot: u64, offset: u64, length: u64, access: u64) -> [u64; 5] {
@@ -830,38 +826,22 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
     // DEVICE_LARGE: a large-window service puts the loan in that window (its own choice).
     let large = access & abi::DEVICE_LARGE != 0;
     let access = access & !abi::DEVICE_LARGE;
-    if access == 0 || access & !(abi::DEVICE_READ | abi::DEVICE_WRITE) != 0 { return deny; }
+    let Some(r) = access_rights(access) else { return deny };
     if offset % PAGE != 0 || length % PAGE != 0 || length == 0 || length > abi::WINDOW_BYTES { return deny; }
-    let Some(slot) = crate::capability_slot::decode_capability_slot(slot) else { return deny };
-    let Some(CapabilityData::Region(grant)) = pd.find_capability(slot).map(|c| c.data) else { return deny };
-    // The device gets no more than the service: reading needs READ, writing WRITE.
+    let Some(CapabilityData::Region(grant)) = crate::capability_slot::decode_capability_slot(slot).and_then(|s| pd.find_capability(s)).map(|c| c.data) else { return deny };
     let rights = m::QUERY_VIEW | m::READ | if access & abi::DEVICE_WRITE != 0 { m::WRITE } else { 0 };
     let Ok(view) = m::resolve_view(Some(&grant), m::ViewRequest { offset, length, rights }) else { return deny };
     if s.domains[i].full() { return [abi::EXHAUSTED, 0, 0, 0, 0]; }
     let pages = length / PAGE;
-    // Every page must be mapped for this service now; collect the frames first.
     let mut frames = Vec::with_capacity(pages as usize);
     for n in 0..pages {
         let Some(leaf) = crate::boot_memory::existing_leaf_address(view.virtual_address + n * PAGE) else { return deny };
         let pte = unsafe { core::ptr::read_volatile(leaf as *const u64) };
-        let writable = pte & 2 != 0;
-        if pte & 5 != 5 || ((pte >> 59) & 15) as u8 != pd.pku_key || (access & abi::DEVICE_WRITE != 0 && !writable) { return deny; }
+        if pte & 5 != 5 || ((pte >> 59) & 15) as u8 != pd.pku_key || (access & abi::DEVICE_WRITE != 0 && pte & 2 == 0) { return deny; }
         frames.push(pte & 0x000f_ffff_ffff_f000);
     }
-    let dom = &mut s.domains[i];
-    let Some(address) = dom.take(large, pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
-    let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
-    for (n, frame) in frames.iter().enumerate() {
-        if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
-            for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-            dom.give(address, pages);
-            return deny;
-        }
-    }
-    dom.loans.push(Loan { address, pages, lender: 0, client: 0, frames: Vec::new() });
-    // Units that cache not-present entries must forget them.
-    let did = dom.did;
-    for u in s.units.iter_mut().filter(|u| u.enabled && u.flush_after_map()) { u.invalidate_domain(did); }
+    let Some(address) = s.domains[i].take(Some(large), pages) else { return [abi::EXHAUSTED, 0, 0, 0, 0] };
+    if !map_loan(s, i, address, &frames, r, (0, 0), Vec::new()) { return deny; }
     [0, address, pages, 0, 0]
 }
 
@@ -870,20 +850,67 @@ fn lend(s: &mut State, i: usize, pd: &crate::capability::ProtectionDomain, slot:
 /// its device addresses are never reused and the caller must not trust the memory.
 fn end_loan(s: &mut State, i: usize, address: u64) -> Option<Result<u64, u64>> {
     let dom = &mut s.domains[i];
-    let at = dom.loans.iter().position(|l| l.address == address)?;
-    let loan = dom.loans.swap_remove(at);
-    for n in 0..loan.pages { dom.table.unmap(&mut s.frames, loan.address + n * PAGE); }
+    let at = dom.loans.iter().position(|l| l.0 == address)?;
+    let Loan(addr, pages, ..) = dom.loans.swap_remove(at);
+    for n in 0..pages { dom.table.unmap(&mut s.frames, addr + n * PAGE); }
     let did = dom.did;
-    let mut flushed = true;
-    for u in s.units.iter_mut().filter(|u| u.enabled) { flushed &= u.invalidate_domain(did); }
-    if !flushed {
-        s.domains[i].stuck += loan.pages;
-        serial_println!("[iommu.loan.uncertain] pd={} did={} device_address={:#x} pages={} reason=iotlb_flush_timeout window_kept=1",
-            s.domains[i].pd, did, loan.address, loan.pages);
-        return Some(Err(loan.pages));
+    if !flush_did(&mut s.units, did, false) {
+        s.domains[i].stuck += pages;
+        serial_println!("[iommu.loan.uncertain] pd={} did={did} device_address={addr:#x} pages={pages} reason=iotlb_flush_timeout window_kept=1", s.domains[i].pd);
+        return Some(Err(pages));
     }
-    s.domains[i].give(loan.address, loan.pages);
-    Some(Ok(loan.pages))
+    s.domains[i].give(addr, pages);
+    Some(Ok(pages))
+}
+
+fn sink_loan(s: &mut State, i: usize, n: usize, flush: bool) {
+    let (addr, pages, sink) = (s.domains[i].loans[n].0, s.domains[i].loans[n].1, s.sink);
+    for k in 0..pages {
+        s.domains[i].table.unmap(&mut s.frames, addr + k * PAGE);
+        let _ = s.domains[i].table.map(&mut s.frames, addr + k * PAGE, sink, WRITE, false);
+    }
+    (s.domains[i].loans[n].3, s.domains[i].loans[n].4) = (0, Vec::new());
+    let did = s.domains[i].did;
+    if flush { flush_did(&mut s.units, did, false); }
+}
+
+/// Persistently maps one frame list into two active IOMMU domains (`ends`: `[(pd_a, access_a), (pd_b, access_b)]`)
+/// under a single `STATE.lock()` so streaming chunks incur zero locks, PTE rewrites, or flushes.
+pub fn pin_pair(owner: u32, client: u32, ends: [(u32, u64); 2], frames: &[u64]) -> Result<PinPairHandle, u64> {
+    let (ra, rb) = (access_rights(ends[0].1).ok_or(abi::DENIED)?, access_rights(ends[1].1).ok_or(abi::DENIED)?);
+    let pages = frames.len() as u64;
+    if owner == 0 || ends[0].0 == ends[1].0 || pages.checked_mul(PAGE).is_none_or(|b| b == 0 || b > abi::WINDOW_BYTES)
+        || frames.iter().any(|&f| f == 0 || f % PAGE != 0 || f & !0x000f_ffff_ffff_f000 != 0)
+    {
+        return Err(abi::DENIED);
+    }
+    let mut tracked = Vec::new();
+    if client != 0 { tracked.try_reserve_exact(frames.len()).map_err(|_| abi::EXHAUSTED)?; tracked.extend_from_slice(frames); }
+    let mut guard = STATE.lock();
+    let s = guard.as_mut().ok_or(abi::NO_IOMMU)?;
+    let ia = s.domains.iter().position(|d| d.pd == ends[0].0 && d.active).ok_or(abi::NO_IOMMU)?;
+    let ib = s.domains.iter().position(|d| d.pd == ends[1].0 && d.active).ok_or(abi::NO_IOMMU)?;
+    let (id, next) = (s.next_pair_id, s.next_pair_id.checked_add(1).ok_or(abi::EXHAUSTED)?);
+    if s.pin_pairs.len() >= abi::MAX_LOANS || s.domains[ia].full() || s.domains[ib].full() { return Err(abi::EXHAUSTED); }
+    let iova_a = s.domains[ia].take(None, pages).ok_or(abi::EXHAUSTED)?;
+    let Some(iova_b) = s.domains[ib].take(None, pages) else { s.domains[ia].give(iova_a, pages); return Err(abi::EXHAUSTED); };
+    if !map_loan(s, ia, iova_a, frames, ra, (0, client), tracked) { s.domains[ib].give(iova_b, pages); return Err(abi::DENIED); }
+    if !map_loan(s, ib, iova_b, frames, rb, (0, client), Vec::new()) {
+        return Err(match end_loan(s, ia, iova_a) { Some(Err(_)) => abi::UNCERTAIN, _ => abi::DENIED });
+    }
+    s.pin_pairs.push(PinPair(id, owner, pages, [(ends[0].0, iova_a), (ends[1].0, iova_b)]));
+    s.next_pair_id = next;
+    Ok(PinPairHandle { id, iova_a, iova_b, pages })
+}
+
+/// Unpins a persistent dual-domain slab; rejects double-unpin and unauthorized callers.
+pub fn unpin_pair(caller_pd: u32, handle_id: u64) -> Result<u64, u64> {
+    let mut guard = STATE.lock();
+    let s = guard.as_mut().ok_or(abi::NO_IOMMU)?;
+    let at = s.pin_pairs.iter().position(|p| caller_pd != 0 && handle_id != 0 && p.0 == handle_id && (p.1 == caller_pd || (p.3.iter().any(|e| e.0 == 0) && p.3.iter().any(|e| e.0 == caller_pd)))).ok_or(abi::DENIED)?;
+    let PinPair(_, _, pages, ends) = s.pin_pairs.swap_remove(at);
+    let bad = ends.into_iter().fold(false, |u, (pd, a)| u | s.domains.iter().position(|d| pd != 0 && d.pd == pd).is_some_and(|i| matches!(end_loan(s, i, a), Some(Err(_)))));
+    if bad { Err(abi::UNCERTAIN) } else { Ok(pages) }
 }
 
 /// OP_OFFER: any program, for its own memory: `bytes` at `va` that `lender`'s devices
@@ -944,22 +971,13 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
         let dom = &mut s.domains[i];
         if dom.full() { return Err(abi::EXHAUSTED); }
         let address = if slot.is_some() { dom.window.take(pages) } else {
-            let held: u64 = dom.loans.iter().filter(|l| l.client == client).map(|l| l.pages).sum();
+            let held: u64 = dom.loans.iter().filter(|l| l.3 == client).map(|l| l.1).sum();
             if (held + pages) * PAGE > abi::CLIENT_BYTES { return Err(abi::EXHAUSTED); }
             dom.large.as_mut().ok_or(abi::DENIED)?.take(pages)
         }.ok_or(abi::EXHAUSTED)?;
-        let r = (if access & abi::DEVICE_READ != 0 { READ } else { 0 }) | (if access & abi::DEVICE_WRITE != 0 { WRITE } else { 0 });
-        for (n, frame) in frames.iter().enumerate() {
-            if dom.table.map(&mut s.frames, address + n as u64 * PAGE, *frame, r, false).is_err() {
-                for undo in 0..n as u64 { dom.table.unmap(&mut s.frames, address + undo * PAGE); }
-                dom.give(address, pages);
-                return Err(abi::DENIED);
-            }
-        }
-        dom.loans.push(Loan { address, pages, lender: pd.id, client, frames: frames.to_vec() });
+        let r = access_rights(access).ok_or(abi::DENIED)?;
+        if !map_loan(s, i, address, frames, r, (pd.id, client), frames.to_vec()) { return Err(abi::DENIED); }
         s.offers.take(offer, bytes);
-        let did = s.domains[i].did;
-        for u in s.units.iter_mut().filter(|u| u.enabled && u.flush_after_map()) { u.invalidate_domain(did); }
         Ok(address)
     });
     match lent {
@@ -972,7 +990,7 @@ fn lend_client(pd: &crate::capability::ProtectionDomain, slot: Option<u64>, clie
 /// A frame of `pd`'s is lent to a device for a read (its pages must stay where they are).
 pub fn client_lent(pd: u32, frame: u64) -> bool {
     let guard = STATE.lock();
-    guard.as_ref().is_some_and(|s| s.domains.iter().any(|d| d.loans.iter().any(|l| l.client == pd && l.frames.contains(&frame))))
+    guard.as_ref().is_some_and(|s| s.domains.iter().any(|d| d.loans.iter().any(|l| l.3 == pd && l.4.contains(&frame))))
 }
 
 /// `pd`'s run ended: a read into its memory may still be in flight, so the device
@@ -982,24 +1000,23 @@ pub fn end_client(pd: u32) {
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return };
     s.offers.end(pd);
-    for i in 0..s.domains.len() {
-        while let Some(address) = s.domains[i].loans.iter().find(|l| l.lender == pd && pd != 0).map(|l| l.address) {
-            let _ = end_loan(s, i, address);
+    if pd == 0 { return; }
+    // Dead PinPair owner: redirect live PTEs to sink + flush, then detach PinPair so surviving
+    // drivers can safely reclaim their own IOVAs via OP_RETURN once drained (or revoke).
+    while let Some(at) = s.pin_pairs.iter().position(|p| p.1 == pd) {
+        for (ep, addr) in s.pin_pairs.swap_remove(at).3 {
+            let Some(i) = s.domains.iter().position(|d| ep != 0 && d.pd == ep) else { continue };
+            if let Some(n) = s.domains[i].loans.iter().position(|l| l.0 == addr) { sink_loan(s, i, n, true); }
         }
+    }
+    for i in 0..s.domains.len() {
+        while let Some(a) = s.domains[i].loans.iter().find(|l| l.2 == pd).map(|l| l.0) { let _ = end_loan(s, i, a); }
         let mut moved = false;
         for n in 0..s.domains[i].loans.len() {
-            if s.domains[i].loans[n].client != pd || pd == 0 { continue; }
-            let (address, pages, sink) = (s.domains[i].loans[n].address, s.domains[i].loans[n].pages, s.sink);
-            let dom = &mut s.domains[i];
-            for k in 0..pages {
-                dom.table.unmap(&mut s.frames, address + k * PAGE);
-                let _ = dom.table.map(&mut s.frames, address + k * PAGE, sink, WRITE, false);
-            }
-            (dom.loans[n].client, dom.loans[n].frames) = (0, Vec::new());
-            moved = true;
+            if s.domains[i].loans[n].3 == pd { sink_loan(s, i, n, false); moved = true; }
         }
         let did = s.domains[i].did;
-        if moved { for u in s.units.iter_mut().filter(|u| u.enabled) { u.invalidate_domain(did); } }
+        if moved { flush_did(&mut s.units, did, false); }
     }
 }
 
@@ -1009,7 +1026,7 @@ pub fn requester(pd: u32, at: (u8, u8, u8), attached: bool) -> bool {
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return true };
     let bdf = Bdf::new(at.0, at.1, at.2);
-    let Some(unit) = s.devices.iter().find(|d| d.bdf == bdf && d.pd == pd).map(|d| d.unit) else { return true };
+    let Some(unit) = s.devices.iter().find(|d| d.0 == bdf && d.1 == pd).map(|d| d.2) else { return true };
     let entry = s.domains.iter().find(|d| d.pd == pd).map(|d| (d.table.root, d.did)).filter(|_| attached);
     if attached && entry.is_none() { return false; }
     let levels = s.levels;
@@ -1018,51 +1035,57 @@ pub fn requester(pd: u32, at: (u8, u8, u8), attached: bool) -> bool {
 
 /// A restarted service's old loans end with its old run (after its devices are quiesced).
 pub fn revoke(pd_id: u32) {
-    // Loans it made for its clients (Files restarting) end too.
     end_client(pd_id);
     let mut guard = STATE.lock();
     let Some(s) = guard.as_mut() else { return };
     let Some(i) = s.domains.iter().position(|d| d.pd == pd_id) else { return };
-    let mut ended = 0;
-    while let Some(address) = s.domains[i].loans.first().map(|l| l.address) {
+    let (mut ended, mut idx) = (0, 0);
+    while idx < s.pin_pairs.len() {
+        let Some(k) = s.pin_pairs[idx].3.iter().position(|e| e.0 == pd_id) else { idx += 1; continue };
+        let (_, addr) = core::mem::replace(&mut s.pin_pairs[idx].3[k], (0, 0));
+        let (peer, peer_addr) = s.pin_pairs[idx].3[1 - k];
+        ended += match end_loan(s, i, addr) { Some(Ok(p)) | Some(Err(p)) => p, None => 0 };
+        if let Some(pi) = s.domains.iter().position(|d| peer != 0 && d.pd == peer) {
+            if let Some(n) = s.domains[pi].loans.iter().position(|l| l.0 == peer_addr) { sink_loan(s, pi, n, true); }
+        }
+        if peer == 0 { s.pin_pairs.swap_remove(idx); } else { idx += 1; }
+    }
+    while let Some(address) = s.domains[i].loans.first().map(|l| l.0) {
         ended += match end_loan(s, i, address) { Some(Ok(p)) | Some(Err(p)) => p, None => 0 };
     }
-    serial_println!("[iommu.loans.revoked] pd={} pages={}", pd_id, ended);
+    serial_println!("[iommu.loans.revoked] pd={pd_id} pages={ended}");
 }
 
 /// For the self-test: run `f` with the unit translating `bdf`, its frames and a fresh domain id.
 pub(crate) fn with_unit<R>(bdf: Bdf, f: impl FnOnce(&mut TestAccess) -> R) -> Option<R> {
     let mut guard = STATE.lock();
     let s = guard.as_mut()?;
-    let firmware = Firmware::find().ok()?;
-    let unit = unit_index(&s.units, &firmware, bdf).filter(|&u| s.units[u].enabled)?;
+    let unit = unit_index(&s.units, &Firmware::find().ok()?, bdf).filter(|&u| s.units[u].enabled)?;
     let did = s.next_did;
-    let mut access = TestAccess { state: s, unit, did };
-    Some(f(&mut access))
+    Some(f(&mut TestAccess(s, unit, did)))
 }
 
-pub(crate) struct TestAccess<'a> { state: &'a mut State, unit: usize, did: u16 }
+pub(crate) struct TestAccess<'a>(&'a mut State, usize, u16);
 
 impl TestAccess<'_> {
-    pub fn table(&mut self) -> Option<Table> { Table::new(&mut self.state.frames, self.state.levels, self.state.vendor.format()) }
-    pub fn map(&mut self, t: &Table, iova: u64, frame: u64, rights: u8) -> bool { t.map(&mut self.state.frames, iova, frame, rights, true).is_ok() }
+    pub fn table(&mut self) -> Option<Table> { Table::new(&mut self.0.frames, self.0.levels, self.0.vendor.format()) }
+    pub fn map(&mut self, t: &Table, iova: u64, frame: u64, rights: u8) -> bool { t.map(&mut self.0.frames, iova, frame, rights, true).is_ok() }
     pub fn attach(&mut self, bdf: Bdf, t: Option<&Table>) -> bool {
-        let levels = self.state.levels;
-        let entry = t.map(|t| (t.root, self.did));
-        let u = &mut self.state.units[self.unit];
-        u.attach(&mut self.state.frames, bdf, entry, levels) && (entry.is_none() || u.invalidate_domain(self.did))
+        let (levels, entry) = (self.0.levels, t.map(|t| (t.root, self.2)));
+        let u = &mut self.0.units[self.1];
+        u.attach(&mut self.0.frames, bdf, entry, levels) && (entry.is_none() || u.invalidate_domain(self.2))
     }
     /// Does this unit log every blocked DMA? QEMU's AMD-Vi model blocks
     /// without logging (empty entries, read-only pages), so there only the
     /// data proves isolation; real AMD hardware logs IO_PAGE_FAULT events.
-    pub fn logs_every_fault(&self) -> bool { self.state.vendor == Vendor::Intel }
+    pub fn logs_every_fault(&self) -> bool { self.0.vendor == Vendor::Intel }
     pub fn faults_from(&mut self, bdf: Bdf) -> Vec<Fault> {
         let mut all = Vec::new();
-        self.state.units[self.unit].take_faults(&mut all);
+        self.0.units[self.1].take_faults(&mut all);
         for f in &all {
             let (b, d, fu) = fmt(f.source);
-            serial_println!("[iommu.fault] device={:02x}:{:02x}.{} owner_pd=selftest address={:#x} access={} reason={:#x} {} blocked=1",
-                b, d, fu, f.address, if f.write { "write" } else { "read" }, f.reason, f.reason_text());
+            serial_println!("[iommu.fault] device={b:02x}:{d:02x}.{fu} owner_pd=selftest address={:#x} access={} reason={:#x} {} blocked=1",
+                f.address, if f.write { "write" } else { "read" }, f.reason, f.reason_text());
         }
         all.into_iter().filter(|f| f.source == bdf).collect()
     }
