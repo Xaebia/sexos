@@ -70,20 +70,27 @@ pub const CMD_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
 /// `NV2080_CTRL_PERF_POWER_SOURCE_AC` / `_BATTERY`.
 pub const POWER_SOURCE_AC: u32 = 0;
 pub const POWER_SOURCE_BATTERY: u32 = 1;
-/// `NV2080_CTRL_CMD_PERF_RATED_TDP_GET_CONTROL` (public, 8 B: `client`, `input`):
-/// one RATED_TDP arbitration client's requested action. Read only.
-pub const CMD_PERF_RATED_TDP_GET_CONTROL: u32 = 0x2080_206e;
-/// RATED_TDP status, `NV2080_CTRL_PERF_RATED_TDP_STATUS_PARAMS` (message id 0x6d in
-/// ctrl2080perf.h, 535.113.01). The header names no command for it; 0x2080206d is
-/// the finn rule `(0x20 << 8) | 0x6d` (GUESS: GSP may refuse it). 32 B:
-/// `rm.clientActiveMask` u32, `rm.bRegkeyLimitRatedTdp` u8 + pad, `output` u32,
-/// `inputs[5]` u32. NVIDIA: when no power controller is active
-/// (`clientActiveMask == 0`) the RM client asks FORCE_LIMIT, which holds the clocks
-/// at the RATED_TDP point (about base clock). Read only. x17 v628: GSP answers
-/// 0x56 (not supported); use the per-client reads.
-pub const CMD_PERF_RATED_TDP_GET_STATUS: u32 = 0x2080_206d;
-pub const RATED_TDP_CLIENTS: u32 = 5;
-pub const RATED_TDP_STATUS_BYTES: usize = 32;
+
+// The next four are not in NVIDIA's public headers. They are what nvidia-smi sends to
+// this same firmware (535.113.01) on the x17; layouts were read off that trace by
+// matching the answers with nvidia-smi's own output. All are reads.
+/// P-state now, one word: bit n is Pn (0x1 P0 under load, 0x100 P8 idle).
+pub const CMD_PERF_PSTATE_NOW: u32 = 0x2080_a068;
+/// One clock domain: word 1 = 1, word 3 = domain; answers in kHz in words 4, 5 and 7.
+pub const CMD_CLK_DOMAIN_NOW: u32 = 0x2080_9004;
+pub const CLK_DOMAIN_BYTES: usize = 1544;
+pub const CLK_DOMAIN_GRAPHICS: u32 = 0x1;
+pub const CLK_DOMAIN_MEMORY: u32 = 0x10;
+/// One thermal sensor: GPU temperature in degrees C in word 10.
+pub const CMD_THERMAL_NOW: u32 = 0x2080_8513;
+pub const THERMAL_BYTES: usize = 1432;
+/// Time spent in each performance limit since start (counters in ns, layout only partly known).
+pub const CMD_PERF_LIMIT_TIMES: u32 = 0x2080_a081;
+pub const LIMIT_TIMES_BYTES: usize = 1872;
+
+/// What the firmware says about one clock domain, in kHz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockNow { pub target: u32, pub effective: u32, pub measured: u32 }
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` on the application's RM device.
 pub const CTRL_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
@@ -1224,30 +1231,42 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(())
     }
 
-    /// One RATED_TDP client's requested action (0 default, 1 force exceed,
-    /// 2 force limit, 3 force lock, 4 force floor). Read only.
-    pub fn rated_tdp_control(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32) -> Result<u32, Error> {
-        let mut p = [0u8; 8];
-        p[..4].copy_from_slice(&client.to_le_bytes());
-        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_CONTROL, &p)?;
-        rd32(r, 4).ok_or(Error::Gsp("RATED_TDP reply too short"))
+    /// The P-state mask now (`CMD_PERF_PSTATE_NOW`). Read only.
+    pub fn pstate_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<u32, Error> {
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_PSTATE_NOW, &[0u8; 4])?;
+        rd32(r, 0).ok_or(Error::Gsp("P-state reply too short"))
     }
 
-    /// RATED_TDP status: (`clientActiveMask`, `bRegkeyLimitRatedTdp`, `output`,
-    /// `inputs`). Read only; see [`CMD_PERF_RATED_TDP_GET_STATUS`].
-    pub fn rated_tdp_status(&mut self, m: &mut impl Mmio, c: &mut impl Clock)
-        -> Result<(u32, u8, u32, [u32; RATED_TDP_CLIENTS as usize]), Error>
-    {
-        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_STATUS, &[0u8; RATED_TDP_STATUS_BYTES])?;
-        let short = Error::Gsp("RATED_TDP status too short");
-        let mask = rd32(r, 0).ok_or(short)?;
-        let regkey = *r.get(4).ok_or(Error::Gsp("RATED_TDP status too short"))?;
-        let output = rd32(r, 8).ok_or(Error::Gsp("RATED_TDP status too short"))?;
-        let mut inputs = [0u32; RATED_TDP_CLIENTS as usize];
-        for (i, v) in inputs.iter_mut().enumerate() {
-            *v = rd32(r, 12 + 4 * i).ok_or(Error::Gsp("RATED_TDP status too short"))?;
+    /// One clock domain's clocks now (`CLK_DOMAIN_*`). Read only.
+    pub fn clock_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock, domain: u32) -> Result<ClockNow, Error> {
+        let mut p = [0u8; CLK_DOMAIN_BYTES];
+        wr32(&mut p, 4, 1);
+        wr32(&mut p, 12, domain);
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_CLK_DOMAIN_NOW, &p)?;
+        let word = |i: usize| rd32(r, 4 * i).ok_or(Error::Gsp("clock reply too short"));
+        Ok(ClockNow { target: word(4)?, effective: word(5)?, measured: word(7)? })
+    }
+
+    /// GPU temperature in degrees C. Read only.
+    pub fn temperature_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<u32, Error> {
+        let mut p = [0u8; THERMAL_BYTES];
+        for (word, value) in [(0, 1), (2, 0x2c), (3, 3), (5, 1), (8, 0x1500)] {
+            wr32(&mut p, 4 * word, value);
         }
-        Ok((mask, regkey, output, inputs))
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_THERMAL_NOW, &p)?;
+        rd32(r, 40).ok_or(Error::Gsp("temperature reply too short"))
+    }
+
+    /// The first `N` words of the per-limit time counters. Read only.
+    pub fn limit_times<const N: usize>(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<[u32; N], Error> {
+        let mut p = [0u8; LIMIT_TIMES_BYTES];
+        wr32(&mut p, 12, 0x3f);
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_LIMIT_TIMES, &p)?;
+        let mut out = [0u32; N];
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = rd32(r, 4 * i).ok_or(Error::Gsp("limit times reply too short"))?;
+        }
+        Ok(out)
     }
 
     pub fn fifo_devices(&mut self, m: &mut impl Mmio, c: &mut impl Clock,

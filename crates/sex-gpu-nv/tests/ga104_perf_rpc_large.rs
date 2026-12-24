@@ -6,10 +6,10 @@
 use sex_gpu_nv::boot::{Memory, Sizes};
 use sex_gpu_nv::msgq::{self, Queues, ELEM_HDR, MAX_MSG, MAX_RPC_PAYLOAD, PAGE, RPC_HDR, RPC_HEADER_VERSION, RPC_SIGNATURE};
 use sex_gpu_nv::regs::{self, falcon as F};
-use sex_gpu_nv::rm::{CMD_PERF_RATED_TDP_GET_CONTROL, CMD_PERF_RATED_TDP_GET_STATUS, RATED_TDP_STATUS_BYTES, 
+use sex_gpu_nv::rm::{
     self, Session, CLIENT, CMD_INTERNAL_PERF_BOOST_SET_2X, CONTROL_HDR, FN_GSP_RM_CONTROL,
     PERF_BOOST_DURATION_INFINITE, PERF_BOOST_DURATION_MAX, PERF_BOOST_FLAG_BOOST,
-    PERF_BOOST_FLAG_CLEAR, PERF_BOOST_SET_2X_SIZE, SUBDEVICE, CMD_PERF_SET_POWERSTATE,
+    PERF_BOOST_FLAG_CLEAR, CLK_DOMAIN_MEMORY, ClockNow, PERF_BOOST_SET_2X_SIZE, SUBDEVICE, CMD_PERF_SET_POWERSTATE,
 };
 use sex_gpu_nv::rpc::{
     self, LargeReply, LargeRpcErr, LargeRpcIo, FN_CONTINUATION_RECORD, RPC_LARGE_MAX_RECORDS,
@@ -236,7 +236,7 @@ fn session_set_power_source_sends_ac_or_battery() {
 }
 
 #[test]
-fn session_reads_rated_tdp_without_changing_it() {
+fn session_reads_clocks_as_nvidia_smi_does() {
     let l = msgq::shared_layout();
     let sizes = Sizes {
         booter: PAGE,
@@ -263,17 +263,20 @@ fn session_reads_rated_tdp_without_changing_it() {
     let mut s = Session::new(&mut mem, 0, 0);
     s.polls = 10;
 
-    assert_eq!(s.rated_tdp_control(&mut sim, &mut clk, 2), Ok(0));
-    assert_eq!(s.rated_tdp_status(&mut sim, &mut clk), Ok((0, 0, 0, [0; 5])));
-    assert_eq!(sim.seen_controls[0], (CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_CONTROL, vec![2, 0, 0, 0, 0, 0, 0, 0]));
-    assert_eq!(sim.seen_controls[1], (CLIENT, SUBDEVICE, CMD_PERF_RATED_TDP_GET_STATUS, vec![0; RATED_TDP_STATUS_BYTES]));
-    sim.reply_status = 0x22; // NV_ERR_NOT_SUPPORTED
-    assert_eq!(
-        s.rated_tdp_status(&mut sim, &mut clk),
-        Err(Error::Rm { what: CMD_PERF_RATED_TDP_GET_STATUS, status: 0x22 })
-    );
-    // Only reads: no SET control was sent.
-    assert!(sim.seen_controls.iter().all(|c| c.2 != 0x2080_206f));
+    // The simulator echoes the request, so words the request leaves zero read back zero.
+    assert_eq!(s.pstate_now(&mut sim, &mut clk), Ok(0));
+    assert_eq!(s.clock_now(&mut sim, &mut clk, CLK_DOMAIN_MEMORY), Ok(ClockNow::default()));
+    assert_eq!(s.temperature_now(&mut sim, &mut clk), Ok(0));
+    assert_eq!(s.limit_times::<4>(&mut sim, &mut clk), Ok([0, 0, 0, 0x3f]));
+    let word = |c: &[u8], i: usize| u32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap());
+    let sent: Vec<_> = sim.seen_controls.iter().map(|c| (c.2, c.3.len(),
+        (0..c.3.len() / 4).filter(|&i| word(&c.3, i) != 0).map(|i| (i, word(&c.3, i))).collect::<Vec<_>>())).collect();
+    assert_eq!(sent, [
+        (0x2080_a068, 4, vec![]),
+        (0x2080_9004, 1544, vec![(1, 1), (3, 0x10)]),
+        (0x2080_8513, 1432, vec![(0, 1), (2, 0x2c), (3, 3), (5, 1), (8, 0x1500)]),
+        (0x2080_a081, 1872, vec![(3, 0x3f)]),
+    ]);
 }
 
 // ---------------------------------------------------------------------------

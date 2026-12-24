@@ -144,6 +144,8 @@ mod nvk_v2_r535;
 mod nvk_v2_startup_batch;
 #[cfg(feature = "nvk-submit-service")]
 mod nvk_submit;
+#[cfg(all(feature = "gpu-clean-release", feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+mod clock_readout;
 #[cfg(any(feature = "nvk-v3-fixture", feature = "nvk-program-service"))]
 mod nvk_v3_fixture;
 #[cfg(any(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
@@ -1512,6 +1514,8 @@ fn serve_until_release(
     if let Some(rt) = nvk_rt.as_deref_mut() {
         rt.set_live();
     }
+    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+    let mut clocks = clock_readout::Readout::new();
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
@@ -1551,6 +1555,7 @@ fn serve_until_release(
                         reset::report_client_holds(count);
                     }
                     let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                    clocks.tick(session, bar0, &mut Tsc);
                 } else {
                     reply_or_reject(m);
                 }
