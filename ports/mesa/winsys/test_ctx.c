@@ -103,6 +103,50 @@ int main(void)
    assert(sexos_nvk_ctx_bind(&a, 0x120000000, &big, 0, 4096, 6, false) == SEXOS_NVK_OK);
    assert(sexos_nvk_ctx_seal(&a, &point) == SEXOS_NVK_OK && A.bind_flags == 6);
 
+   /* The done word: each batch gets one more push, whose words write the point.
+    * No slot is used again before the GPU has passed its last batch. */
+   {
+      static struct model C;
+      static uint32_t page[SEXOS_NVK_DONE_BYTES / 4];
+      struct sexos_nvk_ctx c;
+      const struct sexos_nvk3_port pc = { kick, yield, &C };
+      C.status = B.status;
+      C.status.context = 3;
+      C.status.awake = 1; /* nobody serves it */
+      assert(sexos_nvk_ctx_init(&c, &C.ring, &C.status, &pc));
+      sexos_nvk_ctx_use_done(&c, page, 0x3456789000);
+      assert(sexos_nvk_ctx_exec(&c, 0x120000000, 64, false) == SEXOS_NVK_OK);
+      assert(sexos_nvk_ctx_seal(&c, &point) == SEXOS_NVK_OK && point == 1);
+      struct sexos_nvk3_record r = C.ring.records[1];
+      assert(r.op == SEXOS_NVK3_EXEC && r.w[0] == 0x3456789000 + 2 * 64 && r.w[1] == 24);
+      const uint32_t words[6] = { 0x20050017, 0x56789000, 0x34, 1, 0, 0x01100001 };
+      assert(memcmp(page + 32, words, sizeof(words)) == 0);
+      /* With cached memory the caches are written back first. */
+      C.status.flags = SEXOS_NVK3_STATUS_CACHED_BINDS;
+      assert(sexos_nvk_ctx_exec(&c, 0x120000000, 64, false) == SEXOS_NVK_OK);
+      assert(sexos_nvk_ctx_seal(&c, &point) == SEXOS_NVK_OK && point == 2);
+      r = C.ring.records[4];
+      const uint32_t back[8] = { 0x2001001e, 1, 0x2004000a, 0, 0, 0, 0x80000000, 0x20050017 };
+      assert(r.w[1] == 52 && memcmp(page + 48, back, sizeof(back)) == 0);
+      /* The word counts at once, and a word that lags never takes away. */
+      C.status.completed = 0;
+      *(uint64_t *)page = 2;
+      assert(sexos_nvk_progress_completed(c.progress) == 2);
+      C.status.completed = 5;
+      assert(sexos_nvk_progress_completed(c.progress) == 5);
+      C.status.completed = 0;
+      /* 255 slots, points 1 and 2 passed: 257 is the last one with a push. */
+      const uint32_t before = c.writer.tail;
+      for (uint32_t i = 3; i <= 259; i++) {
+         assert(sexos_nvk_ctx_exec(&c, 0x120000000, 64, false) == SEXOS_NVK_OK);
+         C.status.head = c.writer.tail;
+         assert(sexos_nvk_ctx_seal(&c, &point) == SEXOS_NVK_OK && point == i);
+         C.status.completed = 0;
+      }
+      assert(c.writer.tail - before == 255 * 3 + 2 * 2);
+      sexos_nvk_ctx_finish(&c);
+   }
+
    /* B waits for work on A that the GPU has not finished: B's batch is
     * held behind it and completes only after A does. */
    b_runs = false; /* B's service is asleep while we build */

@@ -88,7 +88,7 @@ ctx_wait_point(struct nvkmd_sexos_ctx *ctx, struct vk_object_base *log_obj, uint
 {
    const struct nvkmd_sexos_dev *dev = nvkmd_sexos_dev(ctx->base.dev);
    const uint64_t context = ctx->status->context;
-   while (!sexos_nvk3_passed(&ctx->ctx.writer, point)) {
+   while (sexos_nvk_progress_completed(ctx->ctx.progress) < point) {
       if (sexos_nvk3_lost(&ctx->ctx.writer))
          return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST, "GPU context lost");
       if (dev->service->wait_point(dev->service->user, context, point, NVKMD_SEXOS_WAIT_STEP_NS) ==
@@ -111,7 +111,11 @@ nvkmd_sexos_ctx_destroy(struct nvkmd_ctx *_ctx)
       (void)ctx_wait_point(ctx, NULL, point);
 
    const struct sexos_nvk3_status *status = ctx->status;
+   if (ctx->done && dev->service->ctx_done)
+      dev->service->ctx_done(dev->service->user, status, NULL);
    sexos_nvk_ctx_finish(&ctx->ctx);
+   if (ctx->done)
+      nvkmd_mem_unref(ctx->done);
    dev->service->ctx_destroy(dev->service->user, status);
    simple_mtx_destroy(&ctx->mutex);
    FREE(ctx);
@@ -265,9 +269,22 @@ nvkmd_sexos_create_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
 
    struct nvkmd_sexos_ctx *ctx;
    VkResult result = create_ctx(dev, log_obj, engines, &ctx);
-   if (result == VK_SUCCESS)
-      *ctx_out = &ctx->base;
-   return result;
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Without this memory waits go by the service's status page alone. */
+   if (!ctx->is_bind &&
+       nvkmd_dev_alloc_mapped_mem(_dev, log_obj, SEXOS_NVK_DONE_BYTES, 0,
+                                  NVKMD_MEM_GART | NVKMD_MEM_COHERENT, NVKMD_MEM_MAP_RDWR,
+                                  &ctx->done) == VK_SUCCESS) {
+      void *map = ctx->done->map;
+      memset(map, 0, SEXOS_NVK_DONE_BYTES);
+      sexos_nvk_ctx_use_done(&ctx->ctx, map, ctx->done->va->addr);
+      if (dev->service->ctx_done)
+         dev->service->ctx_done(dev->service->user, ctx->status, map);
+   }
+   *ctx_out = &ctx->base;
+   return VK_SUCCESS;
 }
 
 /*

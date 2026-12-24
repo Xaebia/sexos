@@ -29,6 +29,7 @@
 
 struct context_row {
    const struct sexos_nvk3_status *status;
+   const uint64_t *done; /* the program's own done word, or NULL */
    uint64_t token, id;
 };
 
@@ -244,6 +245,21 @@ pdx_ctx_destroy(void *user, const struct sexos_nvk3_status *status)
 }
 
 static void
+pdx_ctx_done(void *user, const struct sexos_nvk3_status *status, const uint64_t *done)
+{
+   struct context_row *row = row_of_status(user, status);
+   if (row)
+      row->done = done;
+}
+
+static bool
+passed(const struct context_row *row, uint64_t point)
+{
+   return sexos_nvk3_load64(&row->status->completed) >= point ||
+          (row->done && sexos_nvk3_load64(row->done) >= point);
+}
+
+static void
 pdx_kick(void *user, const struct sexos_nvk3_status *status)
 {
    struct context_row *row = row_of_status(user, status);
@@ -264,7 +280,7 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
       return SEXOS_NVK_WAIT_LOST;
    if (sexos_nvk3_load32(&row->status->lost))
       return SEXOS_NVK_WAIT_LOST;
-   if (sexos_nvk3_load64(&row->status->completed) >= point)
+   if (passed(row, point))
       return SEXOS_NVK_WAIT_DONE;
    if (timeout_ns == 0)
       return SEXOS_NVK_WAIT_TIMEOUT;
@@ -276,7 +292,7 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
       uint32_t rounds = 0;
       while ((waited = sexos_nvk_platform_now_ms() - start) < WATCH_MS) {
          for (unsigned i = 0; i < 64; i++) {
-            if (sexos_nvk3_load64(&row->status->completed) >= point)
+            if (passed(row, point))
                return SEXOS_NVK_WAIT_DONE;
             if (sexos_nvk3_load32(&row->status->lost))
                return SEXOS_NVK_WAIT_LOST;
@@ -286,9 +302,9 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
             return SEXOS_NVK_WAIT_TIMEOUT;
          sexos_nvk_late_pump();
          rounds++;
-         if (rounds >= WATCH_ROUNDS && !sexos_nvk_late_attached())
+         if (!row->done && rounds >= WATCH_ROUNDS && !sexos_nvk_late_attached())
             break;
-         if (rounds > KEEP_CORE_ROUNDS)
+         if (rounds > (row->done ? WATCH_ROUNDS : KEEP_CORE_ROUNDS))
             sexos_nvk_platform_yield();
       }
    }
@@ -401,6 +417,7 @@ static const struct sexos_nvk_service pdx_service = {
    .wait_point = pdx_wait_point,
    .kick = pdx_kick,
    .yield = pdx_yield,
+   .ctx_done = pdx_ctx_done,
    .gpu_timestamp = pdx_gpu_timestamp,
    .vram_alloc = pdx_vram_alloc,
    .vram_free = pdx_vram_free,

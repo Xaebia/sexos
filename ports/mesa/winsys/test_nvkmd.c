@@ -71,10 +71,12 @@ struct model_ctx {
    struct sexos_nvk3_status *status;
    uint64_t sealed, blocked_ctx, blocked_point;
    bool hold;             /* the "GPU" does not finish this context's work */
+   bool silent;           /* the service does not notice that it finished */
+   uint64_t *done, done_value;
 };
 static struct model_ctx ctxs[CTXS];
 static uint64_t next_ctx = 1;
-static unsigned opens, execs, kicks;
+static unsigned opens, execs, kicks, dones;
 
 struct map { uint64_t va, bytes, handle, offset; };
 static struct map maps[256];
@@ -121,6 +123,16 @@ static uint64_t vram_budget = 0, vram_taken = 0;
 static void serve(struct model_ctx *m);
 static void serve_all(void) { for (int i = 0; i < CTXS; i++) if (ctxs[i].live) serve(&ctxs[i]); }
 
+/* The program memory behind a GPU address, or NULL. */
+static void *gpu_ptr(uint64_t va)
+{
+   for (unsigned i = 0; i < map_count; i++)
+      if (va >= maps[i].va && va < maps[i].va + maps[i].bytes && maps[i].handle >= 100 &&
+          maps[i].handle < 100 + PINS)
+         return (char *)pins[maps[i].handle - 100].pages + maps[i].offset + (va - maps[i].va);
+   return NULL;
+}
+
 static void serve(struct model_ctx *m)
 {
    uint32_t tail = __atomic_load_n(&m->ring->tail, __ATOMIC_SEQ_CST);
@@ -134,6 +146,13 @@ static void serve(struct model_ctx *m)
          for (unsigned i = 0; i < map_count; i++)
             mapped |= r.w[0] >= maps[i].va && r.w[0] + r.w[1] <= maps[i].va + maps[i].bytes;
          if (!mapped || (m->engines & 32)) { m->status->lost = SEXOS_NVK3_LOST_RECORD; return; }
+         const uint32_t *words = gpu_ptr(r.w[0]);
+         if (words && r.w[1] == 24 && words[0] == 0x20050017) {
+            assert(words[5] == 0x01100001);
+            m->done = gpu_ptr(words[1] | (uint64_t)words[2] << 32);
+            m->done_value = words[3] | (uint64_t)words[4] << 32;
+            break;
+         }
          execs++;
          break;
       }
@@ -173,7 +192,13 @@ static void serve(struct model_ctx *m)
          if (m->hold) return;
          struct model_ctx *o = m->blocked_ctx ? ctx_by_id(m->blocked_ctx) : NULL;
          if (o && o->status->completed < m->blocked_point) return;
-         m->status->completed = r.w[0];
+         if (m->done) {
+            assert(m->done_value == r.w[0]);
+            __atomic_store_n(m->done, m->done_value, __ATOMIC_RELEASE);
+            m->done = NULL;
+            dones++;
+         }
+         if (!m->silent) m->status->completed = r.w[0];
          m->blocked_ctx = 0;
          break;
       }
@@ -361,6 +386,18 @@ int main(void)
    assert(nvkmd_ctx_exec(queue, NULL, 1, &init) == VK_SUCCESS);
    assert(nvkmd_ctx_sync(queue, NULL) == VK_SUCCESS && execs == 2);
 
+   /* Each batch wrote its point into the program's own memory, and a wait goes
+    * by that even when the service has not noticed yet. */
+   struct model_ctx *mq = ctx_by_id(((struct nvkmd_sexos_ctx *)queue)->status->context);
+   assert(dones == 2);
+   const uint64_t seen = mq->status->completed;
+   mq->silent = true;
+   assert(nvkmd_ctx_exec(queue, NULL, 1, &init) == VK_SUCCESS);
+   assert(nvkmd_ctx_sync(queue, NULL) == VK_SUCCESS && mq->status->completed == seen);
+   mq->silent = false;
+   assert(nvkmd_ctx_exec(queue, NULL, 1, &init) == VK_SUCCESS);
+   assert(nvkmd_ctx_sync(queue, NULL) == VK_SUCCESS && mq->status->completed == seen + 2);
+
    /* A fence on work the GPU has not finished: pending, not complete; a
     * timed wait gives up; a second context waiting on it is held behind it. */
    struct model_ctx *mu = ctx_by_id(((struct nvkmd_sexos_ctx *)upload)->status->context);
@@ -405,10 +442,10 @@ int main(void)
    assert(vk_sync_reset(NULL, after) == VK_SUCCESS);
    assert(nvkmd_ctx_signal(bind, NULL, 1, &sig) == VK_SUCCESS);
    assert(vk_sync_wait(NULL, after, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) == VK_SUCCESS);
-   assert(map_count == 7 && maps[6].va == va->addr + 12288 && maps[6].bytes == 4096 &&
-          maps[6].offset == nvkmd_sexos_mem(mem[2])->mem.offset + 8192);
+   assert(map_count == 9 && maps[8].va == va->addr + 12288 && maps[8].bytes == 4096 &&
+          maps[8].offset == nvkmd_sexos_mem(mem[2])->mem.offset + 8192);
    nvkmd_va_free(va);
-   assert(sparse_count == 0 && map_count == 6);
+   assert(sparse_count == 0 && map_count == 8);
 
    /* A capture/replay address is honoured or refused, never moved. */
    assert(nvkmd_dev_alloc_va(dev, NULL, NVKMD_VA_REPLAY | NVKMD_VA_ALLOC_FIXED, 0, 65536, 4096,
@@ -421,9 +458,9 @@ int main(void)
    /* A large object: several loans, one pointer, bound whole. */
    struct nvkmd_mem *big;
    assert(nvkmd_dev_alloc_mem(dev, NULL, 40u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &big) == VK_SUCCESS);
-   assert(live_pins() == 4 && map_count == 9);
+   assert(live_pins() == 4 && map_count == 11);
    nvkmd_mem_unref(big);
-   assert(live_pins() == 1 && map_count == 6);
+   assert(live_pins() == 1 && map_count == 8);
 
    /* A freed object comes back for an allocation of the same size and kind,
     * zeroed, at the same GPU address, without a call to the service. */

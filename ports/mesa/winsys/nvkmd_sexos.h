@@ -24,6 +24,7 @@ struct nvkmd_sexos_ctx {
    simple_mtx_t mutex;
    struct sexos_nvk_ctx ctx;
    const struct sexos_nvk3_status *status;
+   struct nvkmd_mem *done; /* the done word and its pushes, may be NULL */
    bool is_bind;
 };
 

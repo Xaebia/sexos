@@ -23,6 +23,16 @@ sexos_nvk_ctx_finish(struct sexos_nvk_ctx *ctx)
    *ctx = (struct sexos_nvk_ctx){0};
 }
 
+void
+sexos_nvk_ctx_use_done(struct sexos_nvk_ctx *ctx, void *map, uint64_t gpu_va)
+{
+   /* The first slot's place holds the word itself. */
+   ctx->done_slots = (uint32_t *)map + SEXOS_NVK_DONE_SLOT_DW;
+   ctx->done_va = gpu_va;
+   ctx->done_count = SEXOS_NVK_DONE_BYTES / (4 * SEXOS_NVK_DONE_SLOT_DW) - 1;
+   ctx->progress->done = map;
+}
+
 static enum sexos_nvk_status
 put(struct sexos_nvk_ctx *ctx, const struct sexos_nvk3_record *r)
 {
@@ -112,6 +122,44 @@ sexos_nvk_ctx_wait(struct sexos_nvk_ctx *ctx, struct sexos_nvk_sync *sync, uint6
    return put(ctx, &r);
 }
 
+/* Host methods (clc56f.h), incrementing, subchannel 0. */
+#define HOST_INC(method, count) (UINT32_C(1) << 29 | (count) << 16 | (method) >> 2)
+
+/* Ends the open batch with a write of its point to the done word. */
+static enum sexos_nvk_status
+put_done(struct sexos_nvk_ctx *ctx)
+{
+   const uint64_t point = ctx->writer.point + 1;
+   if (!ctx->done_slots)
+      return SEXOS_NVK_OK;
+   /* The GPU may not have read the slot's last push yet: write nothing then. */
+   if (point > ctx->done_count &&
+       sexos_nvk_progress_completed(ctx->progress) < point - ctx->done_count)
+      return SEXOS_NVK_OK;
+
+   const uint32_t slot = (uint32_t)(point % ctx->done_count);
+   uint32_t *const push = ctx->done_slots + slot * SEXOS_NVK_DONE_SLOT_DW, *p = push;
+   if (sexos_nvk3_load32(&ctx->writer.status->flags) & SEXOS_NVK3_STATUS_CACHED_BINDS) {
+      /* What the batch wrote to cached system memory has to be out before the
+       * word says so: WFI everything, then L2_FLUSH_DIRTY. */
+      *p++ = HOST_INC(0x78, 1);
+      *p++ = 1;
+      *p++ = HOST_INC(0x28, 4);
+      *p++ = 0;
+      *p++ = 0;
+      *p++ = 0;
+      *p++ = UINT32_C(0x10) << 27;
+   }
+   *p++ = HOST_INC(0x5c, 5); /* SEM_ADDR_LO..SEM_EXECUTE */
+   *p++ = (uint32_t)ctx->done_va;
+   *p++ = (uint32_t)(ctx->done_va >> 32);
+   *p++ = (uint32_t)point;
+   *p++ = (uint32_t)(point >> 32);
+   *p++ = 1 | 1 << 20 | 1 << 24; /* RELEASE, WFI, 64-bit payload */
+   return sexos_nvk_ctx_exec(ctx, ctx->done_va + 4 * (uint64_t)((slot + 1) * SEXOS_NVK_DONE_SLOT_DW),
+                             (uint32_t)(p - push) * 4, false);
+}
+
 enum sexos_nvk_status
 sexos_nvk_ctx_seal(struct sexos_nvk_ctx *ctx, uint64_t *point)
 {
@@ -119,6 +167,8 @@ sexos_nvk_ctx_seal(struct sexos_nvk_ctx *ctx, uint64_t *point)
       *point = ctx->writer.point;
       return sexos_nvk3_lost(&ctx->writer) ? SEXOS_NVK_LOST : SEXOS_NVK_OK;
    }
+   if (put_done(ctx) != SEXOS_NVK_OK)
+      return SEXOS_NVK_LOST;
    *point = sexos_nvk3_seal(&ctx->writer);
    if (*point == 0)
       return SEXOS_NVK_LOST;

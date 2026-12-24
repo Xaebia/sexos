@@ -65,6 +65,9 @@ struct sexos_nvk_service {
    enum sexos_nvk_status (*vram_alloc)(void *user, uint64_t bytes, uint64_t *handle);
    enum sexos_nvk_status (*vram_free)(void *user, uint64_t handle);
    uint64_t (*vram_used)(void *user);
+   /* Optional: `done` is the context's done word (sexos_nvk_ctx_use_done), so
+    * wait_point can read it. NULL takes it back. */
+   void (*ctx_done)(void *user, const struct sexos_nvk3_status *status, const uint64_t *done);
 };
 
 /* The platform's service, or NULL when this system has no NVK service. */
