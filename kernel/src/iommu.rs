@@ -1001,12 +1001,12 @@ pub fn end_client(pd: u32) {
     let Some(s) = guard.as_mut() else { return };
     s.offers.end(pd);
     if pd == 0 { return; }
-    // Dead PinPair owner: redirect live PTEs to sink + flush, then detach & free windows.
+    // Dead PinPair owner: redirect live PTEs to sink + flush, then detach PinPair so surviving
+    // drivers can safely reclaim their own IOVAs via OP_RETURN once drained (or revoke).
     while let Some(at) = s.pin_pairs.iter().position(|p| p.1 == pd) {
         for (ep, addr) in s.pin_pairs.swap_remove(at).3 {
             let Some(i) = s.domains.iter().position(|d| ep != 0 && d.pd == ep) else { continue };
             if let Some(n) = s.domains[i].loans.iter().position(|l| l.0 == addr) { sink_loan(s, i, n, true); }
-            let _ = end_loan(s, i, addr);
         }
     }
     for i in 0..s.domains.len() {

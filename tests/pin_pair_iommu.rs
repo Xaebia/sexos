@@ -427,7 +427,6 @@ impl IommuHarness {
                 if let Some(n) = self.domains[i].loans.iter().position(|l| l.address == addr) {
                     self.sink_loan(i, n, true);
                 }
-                let _ = self.end_loan(i, addr);
             }
         }
         for i in 0..self.domains.len() {
@@ -616,7 +615,8 @@ fn exit_mid_stream_redirects_both_domains_to_sink_and_prevents_uaf() {
 
 #[test]
 fn end_client_owner_exits_cleans_up_without_leaking_windows() {
-    // Subcase 1: owner == client (42 owns its own PinPair) exits -> sink-redirect + flush + detach + free both windows.
+    // Subcase 1: owner == client (42 owns its own PinPair) exits -> sink-redirect + flush + detach
+    // PinPair (keeping IOVAs safely on sink until each surviving driver drains & calls op_return).
     let mut h1 = IommuHarness::new(Format::Vtd, false);
     let frames = contiguous_slab(0x2_4000_0000, CHUNK_PAGES); // Full 32 MiB slab!
     let p1 = h1.pin_pair(42, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
@@ -625,23 +625,58 @@ fn end_client_owner_exits_cleans_up_without_leaking_windows() {
 
     h1.reset_metrics();
     h1.end_client(42);
-    assert!(h1.iotlb_flushes >= 4, "sink flush + unmap flush on both domains");
-    assert!(h1.pin_pairs.is_empty(), "dead PinPair must be removed, never orphaned");
-    assert_eq!(h1.domains[0].window.pages_used(), 0, "domain A 32 MiB window freed");
-    assert_eq!(h1.domains[1].window.pages_used(), 0, "domain B 32 MiB window freed");
-    assert!(!h1.client_lent(42, frames[0]));
-    assert_eq!(h1.translate(3, p1.iova_a), None);
-    assert_eq!(h1.translate(9, p1.iova_b), None);
+    assert_eq!(h1.iotlb_flushes, 2, "sink redirect must flush both domains");
+    assert!(h1.pin_pairs.is_empty(), "dead PinPair must be detached so OP_RETURN is unblocked");
+    assert_eq!(h1.domains[0].window.pages_used(), CHUNK_PAGES as u64, "domain A stays on sink until drained");
+    assert_eq!(h1.domains[1].window.pages_used(), CHUNK_PAGES as u64, "domain B stays on sink until drained");
+    assert!(!h1.client_lent(42, frames[0]), "client frames safely released after sink redirect");
+    assert_eq!(h1.translate(3, p1.iova_a), Some((h1.sink, WRITE)));
+    assert_eq!(h1.translate(9, p1.iova_b), Some((h1.sink, WRITE)));
+    // Once drained, each surviving driver independently reclaims its 32 MiB window via OP_RETURN!
+    assert_eq!(h1.op_return(3, p1.iova_a), Ok(CHUNK_PAGES as u64));
+    assert_eq!(h1.op_return(9, p1.iova_b), Ok(CHUNK_PAGES as u64));
+    assert_eq!(h1.domains[0].window.pages_used(), 0);
+    assert_eq!(h1.domains[1].window.pages_used(), 0);
 
-    // Subcase 2: owner != client (lender 5 owns PinPair for client 42) exits -> client 42's frames safe + windows freed!
+    // Subcase 2: owner != client (lender 5 owns PinPair for client 42) exits -> both domains safely
+    // redirected to sink & detached, client frames released, surviving drivers reclaim via OP_RETURN!
     let mut h2 = IommuHarness::new(Format::AmdVi, false);
     let p2 = h2.pin_pair(5, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
     h2.end_client(5);
-    assert!(h2.pin_pairs.is_empty(), "dead owner PinPair must be removed");
+    assert!(h2.pin_pairs.is_empty(), "dead owner PinPair must be detached");
+    assert_eq!(h2.domains[0].window.pages_used(), CHUNK_PAGES as u64);
+    assert_eq!(h2.domains[1].window.pages_used(), CHUNK_PAGES as u64);
+    assert!(!h2.client_lent(42, frames[0]), "client frames detached when owner exits");
+    assert_eq!(h2.translate(3, p2.iova_a), Some((h2.sink, WRITE)));
+    assert_eq!(h2.translate(9, p2.iova_b), Some((h2.sink, WRITE)));
+    assert_eq!(h2.unpin_pair(5, p2.id), Err(DENIED));
+    assert_eq!(h2.op_return(3, p2.iova_a), Ok(CHUNK_PAGES as u64));
+    assert_eq!(h2.op_return(9, p2.iova_b), Ok(CHUNK_PAGES as u64));
     assert_eq!(h2.domains[0].window.pages_used(), 0);
     assert_eq!(h2.domains[1].window.pages_used(), 0);
-    assert!(!h2.client_lent(42, frames[0]), "client frames detached when owner exits");
-    assert_eq!(h2.unpin_pair(5, p2.id), Err(DENIED));
+}
+
+#[test]
+fn revoke_when_owner_is_pd_a_frees_only_pd_a_and_keeps_pd_b_on_sink() {
+    let mut h = IommuHarness::new(Format::Vtd, false);
+    let frames = contiguous_slab(0x2_8000_0000, 16);
+    let p = h.pin_pair(3, 42, [(3, DEVICE_WRITE), (9, DEVICE_READ)], &frames).unwrap();
+
+    // pd_a (3) is also the PinPair owner: revoke(3) must free ONLY quiesced pd_a (3),
+    // leaving surviving pd_b (9) safely on sink with its IOVA still reserved until drained!
+    assert_eq!(h.revoke(3), 16);
+    assert!(h.pin_pairs.is_empty());
+    assert_eq!(h.domains[0].window.pages_used(), 0, "quiesced pd_a freed");
+    assert_eq!(h.translate(3, p.iova_a), None);
+    assert_eq!(h.domains[1].window.pages_used(), 16, "surviving pd_b IOVA must NOT be freed prematurely");
+    for k in 0..16u64 {
+        assert_eq!(h.translate(9, p.iova_b + k * PAGE), Some((h.sink, WRITE)));
+        assert!(!h.client_lent(42, frames[k as usize]), "client frames safe to free");
+    }
+    // Surviving pd_b reclaims its own window once drained via OP_RETURN!
+    assert_eq!(h.op_return(9, p.iova_b), Ok(16));
+    assert_eq!(h.domains[1].window.pages_used(), 0);
+    assert_eq!(h.translate(9, p.iova_b), None);
 }
 
 #[test]
