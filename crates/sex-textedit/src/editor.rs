@@ -740,11 +740,18 @@ impl RichEditor {
     fn current_spell_cache_key(&self) -> SpellCacheKey {
         let learned_len = self.spell.learned.len();
         let ignored_len = self.spell.ignored.len();
-        // Only hash ring-buffer contents if a ring is full (64 entries) so external wrap-around
-        // mutations are detected without touching the rings in the common case.
-        let spell_full_sig = if learned_len == 64 || ignored_len == 64 {
+        // Hash ring-buffer contents whenever non-empty so direct clear+reinsert or wrap-around
+        // mutations on `ed.spell.learned`/`ignored` always invalidate the cache (0 ns when empty).
+        let spell_full_sig = if learned_len > 0 || ignored_len > 0 {
             let mut h = 0xcbf29ce484222325u64;
-            for w in self.spell.learned.iter().chain(self.spell.ignored.iter()) {
+            for w in self.spell.learned.iter() {
+                for &b in w.as_bytes() {
+                    h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+                }
+                h = (h ^ 0xff).wrapping_mul(0x100000001b3);
+            }
+            h = (h ^ 0xfe).wrapping_mul(0x100000001b3);
+            for w in self.spell.ignored.iter() {
                 for &b in w.as_bytes() {
                     h = (h ^ b as u64).wrapping_mul(0x100000001b3);
                 }
