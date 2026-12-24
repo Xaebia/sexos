@@ -78,8 +78,20 @@ pub mod alert {
 const RECORD_HEADER: usize = 13;
 const HS_HEADER: usize = 12;
 const GCM_OVERHEAD: usize = 8 + 16;
-const MAX_MESSAGE: usize = 1 << 16;
+const MAX_RECORD_PLAIN: usize = 16384;
+const MAX_RECORD_CIPHER: usize = MAX_RECORD_PLAIN + GCM_OVERHEAD;
+const MAX_MESSAGE: usize = 16384;
+const MAX_PARTIAL_WINDOW: u16 = 6;
+const MAX_PARTIAL_MSGS: usize = 6;
+const MAX_PARTIAL_BYTES: usize = 32 * 1024;
+const MAX_PARTIAL_INTERVALS: usize = 64;
+const MAX_PARTIAL_FRAGS: usize = 256;
+const MAX_FUTURE_RECORDS: usize = 16;
+const MAX_FUTURE_BYTES: usize = 32 * 1024;
 const MAX_RETRANSMITS: u32 = 8;
+const MAX_FLIGHT_RESENDS: u32 = 32;
+const MAX_HVR_COUNT: u8 = 2;
+const MAX_RSEQ: u64 = (1u64 << 48) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -230,7 +242,7 @@ impl Cipher {
         out
     }
     fn open(&self, seq: u64, ct: u8, payload: &[u8]) -> Option<Vec<u8>> {
-        if payload.len() < GCM_OVERHEAD {
+        if payload.len() < GCM_OVERHEAD || payload.len() > MAX_RECORD_CIPHER {
             return None;
         }
         let mut nonce = [0u8; 12];
@@ -280,24 +292,93 @@ struct Partial {
     ty: u8,
     body: Vec<u8>,
     have: Vec<(usize, usize)>,
+    frags: usize,
+}
+
+fn push_interval(merged: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    match merged.last_mut() {
+        Some(l) if a <= l.1 => l.1 = l.1.max(b),
+        _ => merged.push((a, b)),
+    }
 }
 
 impl Partial {
-    fn add(&mut self, off: usize, data: &[u8]) {
-        self.body[off..off + data.len()].copy_from_slice(data);
-        self.have.push((off, off + data.len()));
-        self.have.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
+    fn add(&mut self, off: usize, data: &[u8]) -> bool {
+        let Some(end) = off.checked_add(data.len()) else {
+            return false;
+        };
+        if end > self.body.len() {
+            return false;
+        }
+        if data.is_empty() {
+            return self.body.is_empty() && off == 0;
+        }
+        // Ignore already-covered duplicate fragments without burning fragment budget.
+        if self.have.iter().any(|&(a, b)| a <= off && end <= b) {
+            return false;
+        }
+        // Reject conflicting bytes on overlapping fragments.
         for &(a, b) in &self.have {
-            match merged.last_mut() {
-                Some(l) if a <= l.1 => l.1 = l.1.max(b),
-                _ => merged.push((a, b)),
+            let lo = off.max(a);
+            let hi = end.min(b);
+            if lo < hi && self.body[lo..hi] != data[lo - off..hi - off] {
+                return false;
             }
         }
+        if self.frags >= MAX_PARTIAL_FRAGS {
+            return false;
+        }
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.have.len() + 1);
+        let mut inserted = false;
+        for &(a, b) in &self.have {
+            if !inserted && off < a {
+                push_interval(&mut merged, off, end);
+                inserted = true;
+            }
+            push_interval(&mut merged, a, b);
+        }
+        if !inserted {
+            push_interval(&mut merged, off, end);
+        }
+        if merged.len() > MAX_PARTIAL_INTERVALS {
+            return false;
+        }
+        self.body[off..end].copy_from_slice(data);
         self.have = merged;
+        self.frags += 1;
+        true
     }
     fn done(&self) -> bool {
         self.body.is_empty() || self.have == [(0, self.body.len())]
+    }
+}
+
+fn max_hs_len(ty: u8) -> Option<usize> {
+    match ty {
+        HT_CLIENT_HELLO | HT_SERVER_HELLO => Some(4096),
+        HT_HELLO_VERIFY => Some(512),
+        HT_CERTIFICATE => Some(MAX_MESSAGE),
+        HT_SERVER_KEY_EXCHANGE => Some(1024),
+        HT_CERTIFICATE_REQUEST => Some(4096),
+        HT_SERVER_HELLO_DONE => Some(0),
+        HT_CERTIFICATE_VERIFY => Some(512),
+        HT_CLIENT_KEY_EXCHANGE => Some(512),
+        HT_FINISHED => Some(12),
+        _ => None,
+    }
+}
+
+enum RecordBody<'a> {
+    Plain(&'a [u8]),
+    Decrypted(Vec<u8>),
+}
+
+impl<'a> RecordBody<'a> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            RecordBody::Plain(s) => s,
+            RecordBody::Decrypted(v) => v,
+        }
     }
 }
 
@@ -349,15 +430,20 @@ pub struct Dtls {
     recv_seq: u16,
     peer_flight_start: u16,
     partial: BTreeMap<u16, Partial>,
+    partial_bytes: usize,
     write_epoch: u16,
     read_epoch: u16,
     write_rseq: [u64; 2],
     write_cipher: Option<Cipher>,
     read_cipher: Option<Cipher>,
     next_read_cipher: Option<Cipher>,
-    replay: [Window; 2],
+    replay: Window,
     future: Vec<Vec<u8>>,
+    future_bytes: usize,
     flight: Vec<Out>,
+    flight_resends: u32,
+    peer_finished: [u8; 12],
+    hvr_count: u8,
     timer: Option<u64>,
     rto: u64,
     retries: u32,
@@ -419,12 +505,15 @@ fn ext(v: &mut Vec<u8>, ty: u16, body: &[u8]) {
     v.extend_from_slice(body);
 }
 
-/// Extensions of a hello: (type, body) pairs.
+/// Extensions of a hello: (type, body) pairs; duplicate extension types are refused (RFC 5246 7.4.1.4).
 fn parse_exts(d: &[u8]) -> Result<Vec<(u16, &[u8])>, Error> {
     let mut r = Reader(d);
-    let mut v = Vec::new();
+    let mut v: Vec<(u16, &[u8])> = Vec::new();
     while !r.0.is_empty() {
         let t = r.u16()?;
+        if v.iter().any(|&(et, _)| et == t) {
+            return Err(Error::Decode);
+        }
         v.push((t, r.v16()?));
     }
     Ok(v)
@@ -437,10 +526,23 @@ fn find<'a>(exts: &[(u16, &'a [u8])], t: u16) -> Option<&'a [u8]> {
 fn u16_list(d: &[u8]) -> Result<Vec<u16>, Error> {
     let mut r = Reader(d);
     let l = r.v16()?;
-    if l.len() % 2 != 0 {
+    if l.len() % 2 != 0 || !r.0.is_empty() {
         return Err(Error::Decode);
     }
-    Ok(l.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+    Ok(l.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+}
+
+fn parse_use_srtp(d: &[u8]) -> Result<(Vec<u16>, &[u8]), Error> {
+    let mut r = Reader(d);
+    let l = r.v16()?;
+    if l.is_empty() || l.len() % 2 != 0 {
+        return Err(Error::Decode);
+    }
+    let mki = r.v8()?;
+    if !r.0.is_empty() {
+        return Err(Error::Decode);
+    }
+    Ok((l.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect(), mki))
 }
 
 /// use_srtp body: profile list and an empty MKI.
@@ -485,15 +587,20 @@ impl Dtls {
             recv_seq: 0,
             peer_flight_start: 0,
             partial: BTreeMap::new(),
+            partial_bytes: 0,
             write_epoch: 0,
             read_epoch: 0,
             write_rseq: [0; 2],
             write_cipher: None,
             read_cipher: None,
             next_read_cipher: None,
-            replay: [Window::default(); 2],
+            replay: Window::default(),
             future: Vec::new(),
+            future_bytes: 0,
             flight: Vec::new(),
+            flight_resends: 0,
+            peer_finished: [0; 12],
+            hvr_count: 0,
             timer: None,
             rto,
             retries: 0,
@@ -547,10 +654,11 @@ impl Dtls {
         if self.retries > MAX_RETRANSMITS {
             self.timer = None;
             self.st = St::Failed;
+            self.clear_handshake_buffers();
             return Err(Error::Timeout);
         }
-        self.rto = (self.rto * 2).min(self.cfg.max_rto_ms);
-        self.timer = Some(now_ms + self.rto);
+        self.rto = self.rto.saturating_mul(2).min(self.cfg.max_rto_ms);
+        self.timer = Some(now_ms.saturating_add(self.rto));
         self.transmit_flight();
         Ok(())
     }
@@ -560,10 +668,16 @@ impl Dtls {
         if self.st != St::Connected {
             return Err(Error::NotConnected);
         }
-        if data.len() > 16384 {
+        if data.len() > MAX_RECORD_PLAIN {
             return Err(Error::TooLarge);
         }
-        let r = self.record(CT_APP, 1, data);
+        // Keep the final 48-bit sequence number (MAX_RSEQ) free for close_notify and never wrap.
+        if self.write_rseq[1] >= MAX_RSEQ {
+            return Err(Error::NotConnected);
+        }
+        let Some(r) = self.record(CT_APP, 1, data) else {
+            return Err(Error::NotConnected);
+        };
         self.out.push_back(r);
         Ok(())
     }
@@ -574,6 +688,7 @@ impl Dtls {
             self.alert(1, alert::CLOSE_NOTIFY);
             self.st = St::Closed;
             self.timer = None;
+            self.clear_handshake_buffers();
         }
     }
 
@@ -612,23 +727,47 @@ impl Dtls {
 
     // ---- records ----
 
-    fn record(&mut self, ct: u8, epoch: u16, body: &[u8]) -> Vec<u8> {
+    fn clear_partial(&mut self) {
+        self.partial.clear();
+        self.partial_bytes = 0;
+    }
+
+    fn clear_handshake_buffers(&mut self) {
+        self.clear_partial();
+        self.future.clear();
+        self.future_bytes = 0;
+        self.flight.clear();
+        self.transcript.clear();
+    }
+
+    fn record(&mut self, ct: u8, epoch: u16, body: &[u8]) -> Option<Vec<u8>> {
         let e = epoch as usize;
+        if e >= self.write_rseq.len() || self.write_rseq[e] > MAX_RSEQ {
+            return None;
+        }
         let seq = (epoch as u64) << 48 | self.write_rseq[e];
         self.write_rseq[e] += 1;
-        let payload = if epoch == 0 { Vec::from(body) } else { self.write_cipher.as_ref().unwrap().seal(seq, ct, body) };
+        let payload = if epoch == 0 {
+            Vec::from(body)
+        } else {
+            self.write_cipher.as_ref()?.seal(seq, ct, body)
+        };
+        if payload.len() > u16::MAX as usize {
+            return None;
+        }
         let mut r = Vec::with_capacity(RECORD_HEADER + payload.len());
         r.push(ct);
         put16(&mut r, DTLS12);
         r.extend_from_slice(&seq.to_be_bytes());
         put16(&mut r, payload.len() as u16);
         r.extend_from_slice(&payload);
-        r
+        Some(r)
     }
 
     fn alert(&mut self, level: u8, desc: u8) {
-        let r = self.record(CT_ALERT, self.write_epoch, &[level, desc]);
-        self.out.push_back(r);
+        if let Some(r) = self.record(CT_ALERT, self.write_epoch, &[level, desc]) {
+            self.out.push_back(r);
+        }
     }
 
     fn fail(&mut self, e: Error) -> Error {
@@ -646,16 +785,17 @@ impl Dtls {
         }
         self.st = St::Failed;
         self.timer = None;
+        self.clear_handshake_buffers();
         e
     }
 
     /// Put the current flight on the wire: fragments packed into datagrams up to the MTU.
     fn transmit_flight(&mut self) {
-        let mtu = self.cfg.mtu.max(256);
+        let mtu = self.cfg.mtu.clamp(256, MAX_RECORD_PLAIN);
         let mut dgram: Vec<u8> = Vec::new();
         for m in self.flight.clone() {
             let recs: Vec<Vec<u8>> = match m {
-                Out::Ccs => alloc::vec![self.record(CT_CCS, 0, &[1])],
+                Out::Ccs => self.record(CT_CCS, 0, &[1]).into_iter().collect(),
                 Out::Hs { epoch, ty, seq, body } => {
                     let room = mtu - RECORD_HEADER - HS_HEADER - if epoch > 0 { GCM_OVERHEAD } else { 0 };
                     let mut v = Vec::new();
@@ -669,7 +809,9 @@ impl Dtls {
                         put24(&mut f, off);
                         put24(&mut f, n);
                         f.extend_from_slice(&body[off..off + n]);
-                        v.push(self.record(CT_HANDSHAKE, epoch, &f));
+                        if let Some(rec) = self.record(CT_HANDSHAKE, epoch, &f) {
+                            v.push(rec);
+                        }
                         off += n;
                         if off >= body.len() {
                             break;
@@ -693,17 +835,18 @@ impl Dtls {
     /// Start a new flight: it is sent now and again on the timer until answered.
     fn send_flight(&mut self, msgs: Vec<Out>, now_ms: u64, timed: bool) {
         self.flight = msgs;
+        self.flight_resends = 0;
         self.peer_flight_start = self.recv_seq;
         self.retries = 0;
         self.rto = self.cfg.initial_rto_ms;
-        self.timer = timed.then(|| now_ms + self.rto);
+        self.timer = timed.then(|| now_ms.saturating_add(self.rto));
         self.transmit_flight();
     }
 
     /// A handshake message of ours: numbered, and added to the transcript.
     fn hs(&mut self, ty: u8, body: Vec<u8>, epoch: u16) -> Out {
         let seq = self.send_seq;
-        self.send_seq += 1;
+        self.send_seq = self.send_seq.saturating_add(1);
         self.add_transcript(ty, seq, &body);
         Out::Hs { epoch, ty, seq, body }
     }
@@ -721,20 +864,24 @@ impl Dtls {
         Sha256::digest(&self.transcript).into()
     }
 
-    fn finished(&self, label: &[u8]) -> [u8; 12] {
+    fn finished(&self, label: &[u8]) -> Result<[u8; 12], Error> {
+        let master = self.master.as_ref().ok_or(Error::Unexpected)?;
         let mut v = [0u8; 12];
-        prf(self.master.as_ref().unwrap(), label, &self.transcript_hash(), &mut v);
-        v
+        prf(master, label, &self.transcript_hash(), &mut v);
+        Ok(v)
     }
 
     /// Feed one received datagram.
     pub fn handle_datagram(&mut self, now_ms: u64, data: &[u8]) -> Result<(), Error> {
-        if matches!(self.st, St::Failed | St::Closed) {
+        if matches!(self.st, St::Idle | St::Failed | St::Closed) {
             return Ok(());
         }
         self.resend = false;
         let mut d = data;
         while d.len() >= RECORD_HEADER {
+            if matches!(self.st, St::Failed | St::Closed) {
+                break;
+            }
             let len = u16::from_be_bytes([d[11], d[12]]) as usize;
             if d.len() < RECORD_HEADER + len {
                 break;
@@ -743,8 +890,12 @@ impl Dtls {
             d = rest;
             self.handle_record(now_ms, rec)?;
         }
-        if self.resend && !self.flight.is_empty() {
-            self.transmit_flight();
+        if self.resend && !self.flight.is_empty() && !matches!(self.st, St::Failed | St::Closed) {
+            let limit = if self.st == St::Connected { MAX_RETRANSMITS } else { MAX_FLIGHT_RESENDS };
+            if self.flight_resends < limit {
+                self.flight_resends += 1;
+                self.transmit_flight();
+            }
         }
         Ok(())
     }
@@ -761,27 +912,46 @@ impl Dtls {
         let rseq = u64::from_be_bytes(sb);
         let payload = &rec[RECORD_HEADER..];
         let body = match epoch {
-            0 => {
-                if ct == CT_APP {
+            // Once read_epoch == 1 (after peer's CCS), reject all unauthenticated epoch 0 records.
+            0 if self.read_epoch == 0 => {
+                if ct == CT_APP || payload.len() > MAX_RECORD_PLAIN {
                     return Ok(());
                 }
-                Vec::from(payload)
+                RecordBody::Plain(payload)
             }
+            0 => return Ok(()),
             1 if self.read_epoch == 1 => {
-                if !self.replay[1].check(rseq) {
+                if payload.len() < GCM_OVERHEAD || payload.len() > MAX_RECORD_CIPHER {
                     return Ok(());
                 }
-                match self.read_cipher.as_ref().unwrap().open(1 << 48 | rseq, ct, payload) {
+                if !self.replay.check(rseq) {
+                    return Ok(());
+                }
+                let Some(cipher) = self.read_cipher.as_ref() else {
+                    return Ok(());
+                };
+                match cipher.open(1 << 48 | rseq, ct, payload) {
                     Some(b) => {
-                        self.replay[1].accept(rseq);
-                        b
+                        self.replay.accept(rseq);
+                        RecordBody::Decrypted(b)
                     }
                     None => return Ok(()),
                 }
             }
             1 => {
-                // Ahead of the peer's ChangeCipherSpec: keep a few for later.
-                if self.future.len() < 16 {
+                // Ahead of the peer's ChangeCipherSpec: buffer only when the peer could
+                // legitimately have sent epoch 1 records, under strict count & byte caps.
+                let may_buffer = matches!(
+                    self.st,
+                    St::CCcs | St::SCert | St::SKeyExchange | St::SVerify | St::SCcs
+                );
+                if may_buffer
+                    && payload.len() >= GCM_OVERHEAD
+                    && payload.len() <= MAX_RECORD_CIPHER
+                    && self.future.len() < MAX_FUTURE_RECORDS
+                    && self.future_bytes.saturating_add(rec.len()) <= MAX_FUTURE_BYTES
+                {
+                    self.future_bytes += rec.len();
                     self.future.push(Vec::from(rec));
                 }
                 return Ok(());
@@ -789,44 +959,60 @@ impl Dtls {
             _ => return Ok(()),
         };
         match ct {
-            CT_HANDSHAKE => self.handle_handshake(now_ms, epoch, &body),
+            CT_HANDSHAKE => self.handle_handshake(now_ms, epoch, body.as_slice()),
             CT_CCS => {
-                if body != [1] {
+                if epoch != 0 || body.as_slice() != [1] {
                     return Ok(());
                 }
                 if matches!(self.st, St::CCcs | St::SCcs) {
-                    self.read_cipher = self.next_read_cipher.take();
+                    let Some(cipher) = self.next_read_cipher.take() else {
+                        return Ok(());
+                    };
+                    self.read_cipher = Some(cipher);
                     self.read_epoch = 1;
+                    self.clear_partial();
                     self.st = if self.st == St::CCcs { St::CFinished } else { St::SFinished };
+                    self.future_bytes = 0;
                     for r in core::mem::take(&mut self.future) {
+                        if matches!(self.st, St::Failed | St::Closed) {
+                            break;
+                        }
                         self.handle_record(now_ms, &r)?;
                     }
                 }
                 Ok(())
             }
             CT_ALERT => {
-                if body.len() < 2 {
+                let b = body.as_slice();
+                if b.len() != 2 || !matches!(b[0], 1 | 2) {
                     return Ok(());
                 }
-                if body[1] == alert::CLOSE_NOTIFY {
+                if b[1] == alert::CLOSE_NOTIFY {
                     if self.st != St::Closed {
                         self.alert(1, alert::CLOSE_NOTIFY);
                     }
                     self.st = St::Closed;
                     self.timer = None;
+                    self.clear_handshake_buffers();
                     self.events.push_back(Event::Closed);
                     Ok(())
-                } else if body[0] == 2 {
+                } else if b[0] == 2 {
                     self.st = St::Failed;
                     self.timer = None;
-                    Err(Error::Alert(body[1]))
+                    self.clear_handshake_buffers();
+                    Err(Error::Alert(b[1]))
                 } else {
                     Ok(())
                 }
             }
             CT_APP => {
                 if self.st == St::Connected && epoch == 1 {
-                    self.events.push_back(Event::Data(body));
+                    if self.cfg.role == Role::Server {
+                        self.flight.clear();
+                    }
+                    if let RecordBody::Decrypted(v) = body {
+                        self.events.push_back(Event::Data(v));
+                    }
                 }
                 Ok(())
             }
@@ -837,6 +1023,9 @@ impl Dtls {
     fn handle_handshake(&mut self, now_ms: u64, epoch: u16, body: &[u8]) -> Result<(), Error> {
         let mut r = Reader(body);
         while r.0.len() >= HS_HEADER {
+            if matches!(self.st, St::Failed | St::Closed) {
+                break;
+            }
             let ty = r.u8()?;
             let len = r.u24()?;
             let seq = r.u16()?;
@@ -846,36 +1035,93 @@ impl Dtls {
                 Ok(f) => f,
                 Err(_) => return Ok(()),
             };
-            if len > MAX_MESSAGE || off + flen > len {
+            let Some(max_len) = max_hs_len(ty) else {
+                return Ok(());
+            };
+            let Some(end) = off.checked_add(flen) else {
+                return Ok(());
+            };
+            if len > max_len || end > len {
                 return Ok(());
             }
-            if seq < self.recv_seq {
-                // The peer sent an earlier flight again: ours was lost.
-                if seq < self.peer_flight_start && !(self.st == St::Connected && self.cfg.role == Role::Client) {
+            if len > 0 && flen == 0 {
+                return Ok(());
+            }
+            // A Finished must come under epoch 1 (exact 12 bytes), everything else under epoch 0.
+            if (ty == HT_FINISHED) != (epoch == 1) || (ty == HT_FINISHED && len != 12) {
+                return Ok(());
+            }
+            // While Connected, never advance recv_seq or allocate partials.
+            // A connected server only resends its final flight upon receiving an authenticated
+            // epoch-1 retransmit of the client's Finished (seq == recv_seq - 1).
+            if self.st == St::Connected {
+                if self.cfg.role == Role::Server
+                    && epoch == 1
+                    && ty == HT_FINISHED
+                    && !self.flight.is_empty()
+                    && seq.checked_add(1) == Some(self.recv_seq)
+                    && off == 0
+                    && flen == 12
+                    && bool::from(self.peer_finished.ct_eq(frag))
+                {
                     self.resend = true;
                 }
                 continue;
             }
-            if seq > self.recv_seq.saturating_add(16) {
+            if seq < self.recv_seq {
+                // The peer sent an earlier flight again: ours was lost.
+                if epoch == 0 && seq < self.peer_flight_start {
+                    self.resend = true;
+                }
                 continue;
             }
-            // A Finished must come under epoch 1, everything else under epoch 0.
-            if (ty == HT_FINISHED) != (epoch == 1) {
+            let max_window = match self.st {
+                St::SHello | St::CFinished | St::SFinished => 1,
+                _ => MAX_PARTIAL_WINDOW,
+            };
+            let Some(delta) = seq.checked_sub(self.recv_seq) else {
+                continue;
+            };
+            if delta >= max_window {
                 continue;
             }
-            let p = self.partial.entry(seq).or_insert_with(|| Partial { ty, body: alloc::vec![0; len], have: Vec::new() });
-            if p.ty != ty || p.body.len() != len {
+            if self.st == St::SHello && ty != HT_CLIENT_HELLO {
                 continue;
             }
-            p.add(off, frag);
+            if let Some(p) = self.partial.get_mut(&seq) {
+                if p.ty != ty || p.body.len() != len {
+                    continue;
+                }
+                if !p.add(off, frag) {
+                    continue;
+                }
+            } else {
+                if self.partial.len() >= MAX_PARTIAL_MSGS
+                    || self.partial_bytes.saturating_add(len) > MAX_PARTIAL_BYTES
+                {
+                    continue;
+                }
+                let mut p = Partial { ty, body: alloc::vec![0; len], have: Vec::new(), frags: 0 };
+                if !p.add(off, frag) {
+                    continue;
+                }
+                self.partial_bytes += len;
+                self.partial.insert(seq, p);
+            }
             while self.partial.get(&self.recv_seq).map_or(false, |p| p.done()) {
-                let p = self.partial.remove(&self.recv_seq).unwrap();
+                let Some(p) = self.partial.remove(&self.recv_seq) else {
+                    break;
+                };
+                self.partial_bytes = self.partial_bytes.saturating_sub(p.body.len());
                 let s = self.recv_seq;
-                self.recv_seq += 1;
+                let Some(next_seq) = self.recv_seq.checked_add(1) else {
+                    return Err(self.fail(Error::Unexpected));
+                };
+                self.recv_seq = next_seq;
                 if let Err(e) = self.handle_message(now_ms, p.ty, s, &p.body) {
                     return Err(self.fail(e));
                 }
-                if matches!(self.st, St::Failed | St::Closed) {
+                if matches!(self.st, St::Connected | St::Failed | St::Closed) {
                     return Ok(());
                 }
             }
@@ -888,9 +1134,19 @@ impl Dtls {
         self.timer = None;
         match (self.st, ty) {
             (St::CHello, HT_HELLO_VERIFY) => {
+                if self.hvr_count >= MAX_HVR_COUNT {
+                    return Err(Error::Unexpected);
+                }
                 let mut r = Reader(body);
-                r.u16()?;
+                let ver = r.u16()?;
+                if ver != DTLS12 && ver != DTLS10 {
+                    return Err(Error::Negotiation);
+                }
                 self.cookie = r.v8()?.into();
+                if !r.0.is_empty() {
+                    return Err(Error::Decode);
+                }
+                self.hvr_count += 1;
                 self.transcript.clear();
                 self.send_client_hello(now_ms);
                 Ok(())
@@ -914,7 +1170,14 @@ impl Dtls {
                 let mut r = Reader(body);
                 let types = r.v8()?;
                 let algs = r.v16()?;
-                if !types.contains(&64) || !algs.chunks(2).any(|c| c == ECDSA_SHA256.to_be_bytes()) {
+                if algs.len() % 2 != 0 {
+                    return Err(Error::Decode);
+                }
+                let _cas = r.v16()?;
+                if !r.0.is_empty() {
+                    return Err(Error::Decode);
+                }
+                if !types.contains(&64) || !algs.chunks_exact(2).any(|c| c == ECDSA_SHA256.to_be_bytes()) {
                     return Err(Error::Negotiation);
                 }
                 self.cert_requested = true;
@@ -926,12 +1189,12 @@ impl Dtls {
                 self.send_client_flight(now_ms)
             }
             (St::CFinished, HT_FINISHED) => {
-                let want = self.finished(b"server finished");
+                let want = self.finished(b"server finished")?;
                 if !bool::from(want.ct_eq(body)) {
                     return Err(Error::Verify);
                 }
                 self.add_transcript(ty, seq, body);
-                self.flight.clear();
+                self.clear_handshake_buffers();
                 self.st = St::Connected;
                 self.events.push_back(Event::Connected);
                 Ok(())
@@ -946,8 +1209,12 @@ impl Dtls {
             (St::SKeyExchange, HT_CLIENT_KEY_EXCHANGE) => {
                 self.add_transcript(ty, seq, body);
                 let mut r = Reader(body);
-                self.peer_ecdh = Some(PublicKey::from_sec1_bytes(r.v8()?).map_err(|_| Error::Decode)?);
-                self.derive_keys();
+                let point = r.v8()?;
+                if !r.0.is_empty() {
+                    return Err(Error::Decode);
+                }
+                self.peer_ecdh = Some(PublicKey::from_sec1_bytes(point).map_err(|_| Error::Decode)?);
+                self.derive_keys()?;
                 self.st = St::SVerify;
                 Ok(())
             }
@@ -958,20 +1225,24 @@ impl Dtls {
                 Ok(())
             }
             (St::SFinished, HT_FINISHED) => {
-                let want = self.finished(b"client finished");
+                let want = self.finished(b"client finished")?;
                 if !bool::from(want.ct_eq(body)) {
                     return Err(Error::Verify);
                 }
+                self.peer_finished = want;
                 self.add_transcript(ty, seq, body);
-                let fin = self.finished(b"server finished");
+                let fin = self.finished(b"server finished")?;
                 self.write_epoch = 1;
                 let f = self.hs(HT_FINISHED, fin.into(), 1);
+                self.clear_partial();
+                self.future.clear();
+                self.future_bytes = 0;
+                self.transcript.clear();
                 self.send_flight(alloc::vec![Out::Ccs, f], now_ms, false);
                 self.st = St::Connected;
                 self.events.push_back(Event::Connected);
                 Ok(())
             }
-            (St::Connected, _) => Ok(()),
             _ => Err(Error::Unexpected),
         }
     }
@@ -1012,13 +1283,29 @@ impl Dtls {
         if r.u16()? != TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 || r.u8()? != 0 {
             return Err(Error::Negotiation);
         }
-        let exts = if r.0.is_empty() { Vec::new() } else { parse_exts(r.v16()?)? };
-        if find(&exts, EXT_EMS).is_none() {
+        let exts = if r.0.is_empty() {
+            Vec::new()
+        } else {
+            let e = parse_exts(r.v16()?)?;
+            if !r.0.is_empty() {
+                return Err(Error::Decode);
+            }
+            e
+        };
+        if find(&exts, EXT_EMS) != Some(&[][..]) {
             return Err(Error::Negotiation);
+        }
+        if let Some(ri) = find(&exts, EXT_RENEGOTIATION_INFO) {
+            if ri != [0] {
+                return Err(Error::Negotiation);
+            }
         }
         if !self.cfg.srtp_profiles.is_empty() {
             let b = find(&exts, EXT_USE_SRTP).ok_or(Error::NoSrtpProfile)?;
-            let ids = u16_list(b)?;
+            let (ids, mki) = parse_use_srtp(b)?;
+            if !mki.is_empty() {
+                return Err(Error::NoSrtpProfile);
+            }
             let p = match ids.as_slice() {
                 [id] => SrtpProfile::from_id(*id).filter(|p| self.cfg.srtp_profiles.contains(p)),
                 _ => None,
@@ -1032,6 +1319,9 @@ impl Dtls {
     fn on_certificate(&mut self, body: &[u8]) -> Result<(), Error> {
         let mut r = Reader(body);
         let mut list = Reader(r.v24()?);
+        if !r.0.is_empty() {
+            return Err(Error::Decode);
+        }
         let der = list.v24().map_err(|_| Error::Fingerprint)?;
         if !Fingerprint::of(der).ct_eq(&self.cfg.remote_fingerprint) {
             return Err(Error::Fingerprint);
@@ -1046,6 +1336,9 @@ impl Dtls {
             return Err(Error::Negotiation);
         }
         let sig = Signature::from_der(r.v16()?).map_err(|_| Error::Verify)?;
+        if !r.0.is_empty() {
+            return Err(Error::Decode);
+        }
         self.peer_key.as_ref().ok_or(Error::Unexpected)?.verify(signed, &sig).map_err(|_| Error::Verify)
     }
 
@@ -1100,8 +1393,10 @@ impl Dtls {
 
     /// Master secret (extended, RFC 7627: over the transcript through ClientKeyExchange)
     /// and the epoch 1 record keys.
-    fn derive_keys(&mut self) {
-        let shared = self.ecdh.take().unwrap().diffie_hellman(self.peer_ecdh.as_ref().unwrap());
+    fn derive_keys(&mut self) -> Result<(), Error> {
+        let ecdh = self.ecdh.take().ok_or(Error::Unexpected)?;
+        let peer_ecdh = self.peer_ecdh.as_ref().ok_or(Error::Unexpected)?;
+        let shared = ecdh.diffie_hellman(peer_ecdh);
         let mut master = [0u8; 48];
         prf(shared.raw_secret_bytes(), b"extended master secret", &self.transcript_hash(), &mut master);
         let mut seed = [0u8; 64];
@@ -1118,6 +1413,7 @@ impl Dtls {
         self.write_cipher = Some(w);
         self.next_read_cipher = Some(r);
         self.master = Some(master);
+        Ok(())
     }
 
     fn send_client_flight(&mut self, now_ms: u64) -> Result<(), Error> {
@@ -1130,14 +1426,14 @@ impl Dtls {
         let mut cke = Vec::from([point.len() as u8]);
         cke.extend_from_slice(&point);
         msgs.push(self.hs(HT_CLIENT_KEY_EXCHANGE, cke, 0));
-        self.derive_keys();
+        self.derive_keys()?;
         if self.cert_requested {
             let sig = self.sign(&self.transcript.clone());
             msgs.push(self.hs(HT_CERTIFICATE_VERIFY, sig, 0));
         }
         msgs.push(Out::Ccs);
         self.write_epoch = 1;
-        let fin = self.finished(b"client finished");
+        let fin = self.finished(b"client finished")?;
         msgs.push(self.hs(HT_FINISHED, fin.into(), 1));
         self.st = St::CCcs;
         self.send_flight(msgs, now_ms, true);
@@ -1152,16 +1448,36 @@ impl Dtls {
 
     fn on_client_hello(&mut self, now_ms: u64, seq: u16, body: &[u8]) -> Result<(), Error> {
         let mut r = Reader(body);
-        r.u16()?;
+        let ver = r.u16()?;
+        if ver > DTLS12 {
+            return Err(Error::Negotiation);
+        }
         let random = r.take(32)?;
         r.v8()?;
         let cookie = r.v8()?;
         let suites = r.v16()?;
-        r.v8()?;
-        let exts = if r.0.is_empty() { Vec::new() } else { parse_exts(r.v16()?)? };
+        if suites.is_empty() || suites.len() % 2 != 0 {
+            return Err(Error::Decode);
+        }
+        let comp = r.v8()?;
+        let exts = if r.0.is_empty() {
+            Vec::new()
+        } else {
+            let e = parse_exts(r.v16()?)?;
+            if !r.0.is_empty() {
+                return Err(Error::Decode);
+            }
+            e
+        };
         if self.cfg.hello_verify {
             let want = self.cookie_for(random);
             if !bool::from(cookie.ct_eq(&want)) {
+                if seq > 0 {
+                    // Already issued HelloVerifyRequest for seq 0: keep recv_seq pinned at 1
+                    // so bad-cookie floods cannot wrap recv_seq or lock out the real client.
+                    self.recv_seq = seq;
+                    return Ok(());
+                }
                 // Stateless: no transcript, first message of our side is number 0.
                 let mut b = Vec::new();
                 put16(&mut b, DTLS12);
@@ -1176,11 +1492,19 @@ impl Dtls {
         self.client_random.copy_from_slice(random);
         self.send_seq = seq;
         self.add_transcript(HT_CLIENT_HELLO, seq, body);
-        if !suites.chunks(2).any(|c| c == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.to_be_bytes()) {
+        if !comp.contains(&0) {
             return Err(Error::Negotiation);
         }
-        if find(&exts, EXT_EMS).is_none() {
+        if !suites.chunks_exact(2).any(|c| c == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.to_be_bytes()) {
             return Err(Error::Negotiation);
+        }
+        if find(&exts, EXT_EMS) != Some(&[][..]) {
+            return Err(Error::Negotiation);
+        }
+        if let Some(ri) = find(&exts, EXT_RENEGOTIATION_INFO) {
+            if ri != [0] {
+                return Err(Error::Negotiation);
+            }
         }
         if let Some(g) = find(&exts, EXT_SUPPORTED_GROUPS) {
             if !u16_list(g)?.contains(&SECP256R1) {
@@ -1192,11 +1516,12 @@ impl Dtls {
                 return Err(Error::Negotiation);
             }
         }
-        self.peer_reneg = find(&exts, EXT_RENEGOTIATION_INFO).is_some() || suites.chunks(2).any(|c| c == [0, 0xff]);
+        self.peer_reneg = find(&exts, EXT_RENEGOTIATION_INFO).is_some()
+            || suites.chunks_exact(2).any(|c| c == [0, 0xff]);
         self.peer_point_formats = find(&exts, EXT_POINT_FORMATS).is_some();
         if !self.cfg.srtp_profiles.is_empty() {
             let offered = match find(&exts, EXT_USE_SRTP) {
-                Some(b) => u16_list(b)?,
+                Some(b) => parse_use_srtp(b)?.0,
                 None => return Err(Error::NoSrtpProfile),
             };
             let p = self.cfg.srtp_profiles.iter().copied().find(|p| offered.contains(&p.id()));
@@ -1243,5 +1568,198 @@ impl Dtls {
         msgs.push(self.hs(HT_SERVER_HELLO_DONE, Vec::new(), 0));
         self.st = St::SCert;
         self.send_flight(msgs, now_ms, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_pair() -> (Dtls, Dtls) {
+        let cc = Certificate::generate(&mut ChaCha20Rng::from_seed([11; 32]));
+        let sc = Certificate::generate(&mut ChaCha20Rng::from_seed([12; 32]));
+        let c = Config::new(Role::Client, cc.clone(), sc.fingerprint());
+        let s = Config::new(Role::Server, sc, cc.fingerprint());
+        (Dtls::new(c, [13; 32]), Dtls::new(s, [14; 32]))
+    }
+
+    fn mk_connected() -> (Dtls, Dtls) {
+        let (mut c, mut s) = mk_pair();
+        c.start(0);
+        for _ in 0..16 {
+            while let Some(d) = c.poll_transmit() {
+                s.handle_datagram(0, &d).unwrap();
+            }
+            while let Some(d) = s.poll_transmit() {
+                c.handle_datagram(0, &d).unwrap();
+            }
+            if c.is_connected() && s.is_connected() {
+                break;
+            }
+        }
+        assert!(c.is_connected() && s.is_connected());
+        (c, s)
+    }
+
+    fn mk_record(ct: u8, epoch: u16, rseq: u64, payload: &[u8]) -> Vec<u8> {
+        let mut r = Vec::with_capacity(RECORD_HEADER + payload.len());
+        r.push(ct);
+        put16(&mut r, DTLS12);
+        put16(&mut r, epoch);
+        r.extend_from_slice(&rseq.to_be_bytes()[2..]);
+        put16(&mut r, payload.len() as u16);
+        r.extend_from_slice(payload);
+        r
+    }
+
+    fn mk_hs(epoch: u16, rseq: u64, ty: u8, len: usize, seq: u16, off: usize, frag: &[u8]) -> Vec<u8> {
+        let mut h = Vec::with_capacity(HS_HEADER + frag.len());
+        h.push(ty);
+        put24(&mut h, len);
+        put16(&mut h, seq);
+        put24(&mut h, off);
+        put24(&mut h, frag.len());
+        h.extend_from_slice(frag);
+        mk_record(CT_HANDSHAKE, epoch, rseq, &h)
+    }
+
+    #[test]
+    fn partial_memory_and_intervals_strictly_bounded_during_handshake() {
+        let (mut c, mut s) = mk_pair();
+        c.start(0);
+        while let Some(d) = c.poll_transmit() {
+            s.handle_datagram(0, &d).unwrap();
+        }
+        assert_eq!(s.st, St::SCert);
+        let base_seq = s.recv_seq;
+
+        // 1. Flood 17 oversized 64 KiB messages and 17 max-size 16 KiB Certificate messages.
+        for i in 0..17u16 {
+            let huge64k = mk_hs(0, i as u64, HT_CERTIFICATE, 65536, base_seq + i, 0, &[0xaa]);
+            s.handle_datagram(1, &huge64k).unwrap();
+            let cert16k = mk_hs(0, 100 + i as u64, HT_CERTIFICATE, MAX_MESSAGE, base_seq + i, 0, &[0xbb]);
+            s.handle_datagram(1, &cert16k).unwrap();
+        }
+        assert!(s.partial.len() <= MAX_PARTIAL_MSGS);
+        assert!(s.partial_bytes <= MAX_PARTIAL_BYTES);
+        let actual_bytes: usize = s.partial.values().map(|p| p.body.len()).sum();
+        assert_eq!(actual_bytes, s.partial_bytes);
+        assert!(actual_bytes <= MAX_PARTIAL_BYTES);
+
+        // 2. Fragment-splitting DoS: 500 disjoint 1-byte fragments at even offsets.
+        for k in 0..500usize {
+            let off = k * 2 + 2;
+            let f = mk_hs(0, 1000 + k as u64, HT_CERTIFICATE, MAX_MESSAGE, base_seq, off, &[0xcc]);
+            s.handle_datagram(2, &f).unwrap();
+        }
+        let p = s.partial.get(&base_seq).unwrap();
+        assert!(p.have.len() <= MAX_PARTIAL_INTERVALS);
+        assert!(p.frags <= MAX_PARTIAL_FRAGS);
+
+        // 3. Conflicting overlapping fragment and duplicate fragment are both rejected cleanly.
+        let before_frags = p.frags;
+        let dup = mk_hs(0, 2000, HT_CERTIFICATE, MAX_MESSAGE, base_seq, 0, &[0xbb]);
+        let conflict = mk_hs(0, 2001, HT_CERTIFICATE, MAX_MESSAGE, base_seq, 0, &[0xdd, 0xee]);
+        s.handle_datagram(3, &dup).unwrap();
+        s.handle_datagram(3, &conflict).unwrap();
+        let p = s.partial.get(&base_seq).unwrap();
+        assert_eq!(p.frags, before_frags);
+        assert_eq!(p.body[0], 0xbb);
+    }
+
+    #[test]
+    fn partial_stays_empty_and_recv_seq_frozen_while_connected() {
+        let (_c, mut s) = mk_connected();
+        let frozen_seq = s.recv_seq;
+        assert!(s.partial.is_empty());
+        assert_eq!(s.partial_bytes, 0);
+
+        for i in 0..32u16 {
+            let rec = mk_hs(0, i as u64, HT_CERTIFICATE, MAX_MESSAGE, frozen_seq + i, 0, &[1]);
+            s.handle_datagram(1, &rec).unwrap();
+            let zero = mk_hs(0, 100 + i as u64, HT_SERVER_HELLO_DONE, 0, frozen_seq + i, 0, &[]);
+            s.handle_datagram(1, &zero).unwrap();
+        }
+        assert_eq!(s.recv_seq, frozen_seq);
+        assert!(s.partial.is_empty());
+        assert_eq!(s.partial_bytes, 0);
+    }
+
+    #[test]
+    fn future_buffer_disabled_in_shello_and_bounded_during_flight5() {
+        let (mut c, mut s) = mk_pair();
+        assert_eq!(s.st, St::SHello);
+        // Flood epoch-1 records in St::SHello -> must NOT buffer anything.
+        for i in 0..32u64 {
+            let rec = mk_record(CT_HANDSHAKE, 1, i, &[0u8; 2048]);
+            s.handle_datagram(0, &rec).unwrap();
+        }
+        assert!(s.future.is_empty());
+        assert_eq!(s.future_bytes, 0);
+
+        // Advance server to St::SCert and flood huge epoch-1 records -> strictly capped.
+        c.start(0);
+        while let Some(d) = c.poll_transmit() {
+            s.handle_datagram(1, &d).unwrap();
+        }
+        assert_eq!(s.st, St::SCert);
+        for i in 0..32u64 {
+            let rec = mk_record(CT_HANDSHAKE, 1, i, &[0u8; 4096]);
+            s.handle_datagram(2, &rec).unwrap();
+        }
+        assert!(s.future.len() <= MAX_FUTURE_RECORDS);
+        assert!(s.future_bytes <= MAX_FUTURE_BYTES);
+    }
+
+    #[test]
+    fn write_rseq_48bit_exhaustion_cannot_overflow_into_epoch() {
+        let (mut c, _s) = mk_connected();
+        c.write_rseq[1] = MAX_RSEQ;
+
+        // Application data must refuse to wrap or steal the final sequence slot.
+        assert_eq!(c.send(b"no wrap"), Err(Error::NotConnected));
+        assert!(c.poll_transmit().is_none());
+
+        // close() can still use the final 48-bit sequence number MAX_RSEQ under epoch 1.
+        c.close();
+        let rec = c.poll_transmit().unwrap();
+        assert_eq!(rec[0], CT_ALERT);
+        assert_eq!(u16::from_be_bytes([rec[3], rec[4]]), 1);
+        assert_eq!(&rec[5..11], &[0xff; 6]);
+        // Further alerts cannot overflow into epoch 2.
+        c.alert(2, alert::UNEXPECTED_MESSAGE);
+        assert!(c.poll_transmit().is_none());
+    }
+
+    #[test]
+    fn window_64_record_exact_boundaries() {
+        let mut w = Window::default();
+        assert!(w.check(0));
+        w.accept(0);
+        assert!(!w.check(0));
+        assert!(w.check(63));
+        w.accept(63);
+        assert!(!w.check(0));
+        assert!(w.check(1));
+        w.accept(64);
+        assert!(!w.check(0)); // distance 64 -> outside window
+        assert!(w.check(1));  // distance 63 -> inside window
+        w.accept(1);
+        assert!(!w.check(1));
+        w.accept(MAX_RSEQ);
+        assert!(!w.check(MAX_RSEQ));
+        assert!(w.check(MAX_RSEQ - 63));
+        assert!(!w.check(MAX_RSEQ - 64));
+    }
+
+    #[test]
+    fn timeout_arithmetic_saturates_without_overflow() {
+        let (mut c, _s) = mk_pair();
+        c.cfg.initial_rto_ms = u64::MAX / 2 + 10;
+        c.cfg.max_rto_ms = u64::MAX;
+        c.start(u64::MAX - 5);
+        assert_eq!(c.poll_timeout(), Some(u64::MAX));
+        assert_eq!(c.handle_timeout(u64::MAX), Ok(()));
+        assert_eq!(c.poll_timeout(), Some(u64::MAX));
     }
 }
