@@ -255,7 +255,7 @@ fn take(w: &mut Watch, key: u16, value: i32) {
     if before == value { return; }
     match key {
         // The theme, and Reduce transparency / High contrast, ride with the look (`theme_glue`).
-        id::WALLPAPER | id::NIGHT_LIGHT | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY | id::HIGH_CONTRAST => {
+        id::WALLPAPER | id::NIGHT_LIGHT | id::NIGHT_SCHEDULE | id::THEME | id::ACCENT | id::REDUCE_TRANSPARENCY | id::HIGH_CONTRAST => {
             if key == id::HIGH_CONTRAST {
                 unsafe { crate::access_glue::setting(key, value); }
             }

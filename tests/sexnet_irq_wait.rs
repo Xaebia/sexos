@@ -29,3 +29,19 @@ use irq_wait::{NetIrq,Verdict,SILENT_LIMIT};
  for _ in 1..SILENT_LIMIT{wifi.slept(0b0001);assert_eq!(wifi.received(),Verdict::Keep);}
  wifi.slept(0b1000);assert_eq!(wifi.received(),Verdict::Keep);assert!(wifi.armed);
 }
+#[test]fn active_web_flow_keeps_wifi_active_and_short_timer_avoids_10ms_or_64ms_sleep(){
+ use irq_wait::{QUIET_TICKS,WIFI_IDLE_TICKS,wifi_is_active,wifi_sleep_ticks};
+ // Genuinely idle link sleeps 64 ms whether or not IRQ is armed.
+ assert!(!wifi_is_active(false,false,false,false,false,false,false,false));
+ assert_eq!(wifi_sleep_ticks(false,true,false),Some(WIFI_IDLE_TICKS));
+ assert_eq!(wifi_sleep_ticks(false,false,false),Some(WIFI_IDLE_TICKS));
+ // Active plain-HTTP or TLS web flow keeps wifi_active true (never drops to 64 ms).
+ assert!(wifi_is_active(false,false,false,false,false,false,true,false));
+ assert_eq!(wifi_sleep_ticks(true,true,false),Some(QUIET_TICKS));
+ assert_eq!(wifi_sleep_ticks(true,false,false),None);
+ // Short protocol timer (e.g. 4 ms TCP delayed ACK on an active download) keeps
+ // wifi_active true and falls through to the 2-tick poll even when IRQ is armed.
+ assert!(wifi_is_active(false,false,false,false,false,false,false,true));
+ assert_eq!(wifi_sleep_ticks(true,true,true),None);
+ assert_eq!(wifi_sleep_ticks(true,false,true),None);
+}
