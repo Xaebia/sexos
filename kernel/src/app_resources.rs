@@ -384,11 +384,6 @@ const STACK_DEFAULT:u64=1<<20;
 const STACK_MAX:u64=256<<20;
 /// Stack pages a run starts with (64 KiB); the rest of its stack is committed on touch.
 const STACK_COMMIT:usize=16;
-/// Bounded 16-entry LRU Content-Addressed Verified Code Cache (CAVCC).
-static CAVCC:Mutex<sex_pdx::program_store::Cavcc>=Mutex::new(sex_pdx::program_store::Cavcc::new());
-/// Drops all CAVCC entries (for tests/invalidation).
-#[cfg(test)]
-pub fn cavcc_clear(){CAVCC.lock().clear();}
 pub(crate) fn checked_program_image(len:usize,source:Option<ImageSource>)->Result<crate::boot_memory::ImageCopy,u64>{
     let copy=crate::boot_memory::program_image(len).ok_or(INVALID)?;
     if source.is_some_and(|approved|!approved.matches(&copy)){return Err(DENIED)}
@@ -441,14 +436,9 @@ fn load_program(app:&mut App,elf:&[u8],task:u32)->Result<(),u64>{
     // makes later is checked the same way when sealed (`code`).
     let hhdm=crate::HHDM_REQUEST.response().ok_or(DENIED)?.offset;
     let code=|page:u64|frame(page).filter(|_|parsed.executable(page)).map(|f|unsafe{core::slice::from_raw_parts((f+hhdm) as *const u8,4096)});
-    let digest=sex_pdx::program_store::cavcc_digest(image_pages as u64,code);
-    let cached=CAVCC.lock().lookup(&digest);
-    if !cached{
-        if let Some((index,at))=sex_pdx::program_code::scan_pages(image_pages as u64,code){
-            crate::serial_println!("[app.program.rejected] target={} bytes={} reason=key_instruction page={} offset={:#x}",app.target,len,index,at);
-            fail(app,count,"key_instruction");return Err(DENIED);
-        }
-        CAVCC.lock().insert(digest);
+    if let Some((index,at))=sex_pdx::program_code::scan_pages(image_pages as u64,code){
+        crate::serial_println!("[app.program.rejected] target={} bytes={} reason=key_instruction page={} offset={:#x}",app.target,len,index,at);
+        fail(app,count,"key_instruction");return Err(DENIED);
     }
     // The stack: at the arena's top, sized by the file (`-z stack-size`) or 1 MiB, with
     // an unmapped guard page below it, so an overflow faults instead of reaching the heap.
@@ -469,7 +459,7 @@ fn load_program(app:&mut App,elf:&[u8],task:u32)->Result<(),u64>{
     let target=crate::ipc::DOMAIN_REGISTRY.get(app.target).ok_or(DENIED)?;
     let main=target.main_task.load(Ordering::Acquire);
     unsafe{(*main).rearm(task,entry,rsp,target);}
-    crate::serial_println!("[app.program.loaded] target={} task={} bytes={} pages={} entry={:#x} stack_pages={} stack_committed={} cavcc={}",app.target,task,len,count,entry,stack_pages,stack_pages.min(STACK_COMMIT),cached as u8);
+    crate::serial_println!("[app.program.loaded] target={} task={} bytes={} pages={} entry={:#x} stack_pages={} stack_committed={}",app.target,task,len,count,entry,stack_pages,stack_pages.min(STACK_COMMIT));
     Ok(())
 }
 /// More memory for the calling program's current run: the arena's next pages after its

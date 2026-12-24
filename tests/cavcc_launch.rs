@@ -456,7 +456,10 @@ fn bench_26mib_launch_wall() {
     let cold_fnv_us = t0.elapsed().as_micros();
     assert_ne!(fnv_hash, 0);
 
-    // 2. Cold CAVCC miss (Blake2b-256 digest + scan_pages) vs Warm CAVCC hit (Blake2b-256 digest + lookup).
+    // 2. Compare SWAR scan_pages vs scalar Blake2b-256 CAVCC lookup over 16 MiB .text.
+    //    For unpinned loads where executable pages are re-copied every spawn, SWAR
+    //    scan_pages (~4-5 ms) beats scalar Blake2b-256 (~21 ms), so load_program runs
+    //    scan_pages directly while Blake2b256/Cavcc stays ready for pinned-frame caching.
     let mut cavcc = program_store::Cavcc::new();
     let page_fn = |p: u64| {
         let off = (p as usize) * 4096;
@@ -480,7 +483,7 @@ fn bench_26mib_launch_wall() {
     let scan_only_us = t3.elapsed().as_micros();
 
     eprintln!(
-        "[mw9-c.bench.26mib] fnv_26mib={}us scan_16mib={}us cavcc_cold={}us cavcc_warm={}us",
-        cold_fnv_us, scan_only_us, cold_cavcc_us, warm_cavcc_us
+        "[mw9-c.bench.26mib] fnv_26mib_saved={}us scan_16mib_swar={}us blake2b_16mib_warm={}us blake2b_16mib_cold={}us",
+        cold_fnv_us, scan_only_us, warm_cavcc_us, cold_cavcc_us
     );
 }
