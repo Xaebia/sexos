@@ -109,27 +109,20 @@ pub fn flush_everywhere() { crate::smp::tlb::flush_pages(usize::MAX, core::iter:
 /// Lazy epoch flush for permission upgrades (`open`, !USER -> USER) only: bumps `VIEW_EPOCH`
 /// and shoots down remotely only if another core is currently active in `view`; idle cores
 /// flush lazily on their next `enter(view)`. Never used for closes/unmaps.
+fn core_id() -> usize { crate::apic::local_id() as usize % CORES }
 pub fn flush_open(view: usize) {
     assert!(view != 0 && view < COUNT, "VIEWS_INDEX");
-    let ep = VIEW_EPOCH[view].fetch_add(1, SC).wrapping_add(1);
-    let me = crate::apic::local_id() as usize % CORES;
-    let remote = (0..ACTIVE_WORDS).any(|w| {
-        let mask = if w == me / 64 { !(1u64 << (me & 63)) } else { !0 };
-        VIEW_ACTIVE_CORES[view][w].load(SC) & mask != 0
-    });
-    if remote { flush_everywhere(); return; }
+    let (ep, me) = (VIEW_EPOCH[view].fetch_add(1, SC).wrapping_add(1), core_id());
+    let mask = |w: usize| if w == me / 64 { !(1u64 << (me & 63)) } else { !0 };
+    if (0..ACTIVE_WORDS).any(|w| VIEW_ACTIVE_CORES[view][w].load(SC) & mask(w) != 0) { flush_everywhere(); return; }
     x86_64::instructions::interrupts::without_interrupts(|| {
-        if ACTIVE_VIEW[me].load(R) as usize == view {
-            unsafe { set_cr3(cr3() & !rules::NOFLUSH); }
-            LOCAL_EPOCH[me][view].store(ep, R);
-        }
+        if ACTIVE_VIEW[me].load(R) as usize == view { unsafe { set_cr3(cr3() & !rules::NOFLUSH); } LOCAL_EPOCH[me][view].store(ep, R); }
     });
 }
 
 /// The protection view currently active on this core (0 for canonical / before views).
 pub fn active_view() -> u32 {
-    if ROOT[0].load(R) == 0 { return 0; }
-    let v = ACTIVE_VIEW[crate::apic::local_id() as usize % CORES].load(R) as usize;
+    let v = if ROOT[0].load(R) == 0 { COUNT } else { ACTIVE_VIEW[core_id()].load(R) as usize };
     if v < COUNT { v as u32 } else { 0 }
 }
 
@@ -191,7 +184,7 @@ pub fn enter(view: usize) {
     let root = ROOT[view].load(A);
     if root == 0 { return; }
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let core = crate::apic::local_id() as usize % CORES;
+        let core = core_id();
         let cur = ACTIVE_VIEW[core].load(R) as usize;
         if cur != view {
             let bit = 1u64 << (core & 63);
@@ -199,7 +192,7 @@ pub fn enter(view: usize) {
             VIEW_ACTIVE_CORES[view][core / 64].fetch_or(bit, SC);
             ACTIVE_VIEW[core].store(view as u8, R);
         }
-        let ep = VIEW_EPOCH[view].load(A);
+        let ep = VIEW_EPOCH[view].load(SC);
         let epoch_stale = LOCAL_EPOCH[core][view].load(R) != ep;
         let (now, pcid) = (cr3(), PCID.load(R));
         if now == rules::cr3(root, view, pcid, true) && !epoch_stale { return; }
@@ -240,7 +233,7 @@ pub fn invalidate(va: u64) {
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
     }
     if !tags { return; }
-    let (current, core) = ((cr3() & 0xFFF) as usize, crate::apic::local_id() as usize % CORES);
+    let (current, core) = ((cr3() & 0xFFF) as usize, core_id());
     if precise {
         let mut others = rules::invpcid_views(ENTERED[core].load(A), current);
         while others != 0 {

@@ -283,6 +283,10 @@ const URGENT_STREAK: u32 = 16;
 const SLICED_KEEP: u32 = 4;
 pub type UrgentQueue = scheduler_queue::BoundedQueue<Task, 64>;
 pub type StealQueue = scheduler_queue::BoundedQueue<Task, 64>;
+fn qdepth(b: &core::sync::atomic::AtomicUsize, t: &core::sync::atomic::AtomicUsize) -> usize {
+    let top = t.load(A);
+    (b.load(A).wrapping_sub(top) as isize).max(0) as usize
+}
 fn take_budget(b: &AtomicU64) -> bool { b.load(R) != 0 && b.fetch_update(AR, A, |v| v.checked_sub(1)).is_ok() }
 fn stealable_pd(pd: u64, period: u64, core: u32) -> bool {
     let prog = u32::try_from(pd).ok().and_then(sex_pdx::app_catalog::app_of) == Some(sex_pdx::app_catalog::App::Program);
@@ -405,7 +409,7 @@ impl Scheduler {
         self.lean.store(lean, R);
         if !lean { poll_paging_exit_notifications(); }
         if take_budget(&SCHED_TICK_ENTER_LOG_BUDGET) {
-            let d = self.runqueue.bottom.load(A).wrapping_sub(self.runqueue.top.load(A));
+            let d = qdepth(&self.runqueue.bottom, &self.runqueue.top);
             let phase = unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 };
             serial_println!("scheduler.tick.enter core={} phase={} rq_depth={}", self.core_id, phase, d);
         }
@@ -577,9 +581,8 @@ impl Scheduler {
     }
     /// Tasks running or waiting to run here, for pair affinity's load check.
     fn load(&self) -> usize {
-        let d = |b: &core::sync::atomic::AtomicUsize, t: &core::sync::atomic::AtomicUsize| b.load(A).wrapping_sub(t.load(A));
-        d(&self.runqueue.bottom, &self.runqueue.top) + d(&self.urgent.bottom, &self.urgent.top)
-            + d(&self.stealable.bottom, &self.stealable.top)
+        qdepth(&self.runqueue.bottom, &self.runqueue.top) + qdepth(&self.urgent.bottom, &self.urgent.top)
+            + qdepth(&self.stealable.bottom, &self.stealable.top)
             + !self.handoff.load(R).is_null() as usize + !self.current_task.load(R).is_null() as usize
     }
     fn running_normal(&self) -> bool {
@@ -615,17 +618,22 @@ impl Scheduler {
     }
 
     /// View-aware bounded work stealing strictly for `App::Program` tasks across program
-    /// cores `2..2+spare`, preserving cache affinity (`depth >= 2`) and pinned services.
+    /// cores `2..2+spare`, preserving cache affinity (`depth >= 2`), pinned services, and
+    /// avoiding priority inversion when this core runs an interactive or deadline task.
     fn attempt_steal(&self) -> *mut Task {
         let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
         if spare < 2 || self.core_id < 2 || self.core_id >= 2 + spare { return ptr::null_mut(); }
+        let cur = self.current_task.load(A);
+        if !cur.is_null() {
+            let (st, pd, dl) = unsafe { ((*cur).state.snapshot(), (*cur).context.pd_id, (*cur).deadline_us.load(R)) };
+            if !st.blocked && !st.exited && (class_of(pd) != CLASS_NORMAL || dl != 0) { return ptr::null_mut(); }
+        }
         let (my_view, start) = (crate::views::active_view(), self.steal_cursor.fetch_add(1, R) % spare);
         let mut best: Option<(usize, usize)> = None;
         for i in 0..spare.min(8) {
             let c = (2 + (start + i) % spare) as usize;
-            if c == self.core_id as usize { continue; }
             let v = &SCHEDULERS[c];
-            let d = v.stealable.bottom.load(A).wrapping_sub(v.stealable.top.load(A));
+            let d = if c == self.core_id as usize { 0 } else { qdepth(&v.stealable.bottom, &v.stealable.top) };
             if d < 2 { continue; }
             if v.steal_view.load(R) == my_view {
                 let t = v.stealable.steal();
@@ -813,6 +821,7 @@ unsafe fn leave_dead_task(sched: &Scheduler, current: *mut Task) -> ! {
 /// A core with no task: on its own stack, waiting for work.
 pub extern "C" fn idle_core() -> ! {
     scheduler_finish_switch();
+    crate::views::enter(0);
     let core = crate::core_local::CoreLocal::get().core_id as usize;
     unsafe {
         let next = wait_for_local_resume_or_switch(&SCHEDULERS[core]);
@@ -968,13 +977,16 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
 
 /// Called for both user and kernel timer frames. BOOT inventory reads and
 /// atomic wake/admission only: no domain registry lock or context-frame edit.
-pub fn poll_self_wait_deadlines(now: u64) {
-    SELF_WAIT_TASKS.visit(|task| unsafe {
-        let Some(deadline) = (*task).wait_deadline.take_due(now) else { return };
-        let n = TIMER_WAKES.fetch_add(1, R) + 1;
-        let (log, own) = self_wait_sample(n, &TASK_WAKES, (*task).id);
-        if log { serial_println!("[scheduler.self_wait.expired] task={} deadline={} now={} count={} task_count={}", (*task).id, deadline, now, n, own); }
-        wake_owned_thread(task);
+pub fn poll_self_wait_deadlines(now:u64){
+    SELF_WAIT_TASKS.visit(|task|unsafe{
+        if let Some(deadline)=(*task).wait_deadline.take_due(now){
+            let n=TIMER_WAKES.fetch_add(1,Ordering::Relaxed)+1;
+            let (log,own)=self_wait_sample(n,&TASK_WAKES,(*task).id);
+            if log{serial_println!("[scheduler.self_wait.expired] task={} deadline={} now={} count={} task_count={}",(*task).id,deadline,now,n,own);}
+            // take_due already retired this deadline. Do not cancel a later
+            // arm if another lane has meanwhile resumed and waited again.
+            wake_owned_thread(task);
+        }
     });
 }
 
@@ -1009,7 +1021,7 @@ pub fn unpark_thread(task_ptr: *mut Task) {
     unsafe { (*task_ptr).wait_deadline.cancel(); }
     wake_owned_thread(task_ptr);
 }
-fn wake_owned_thread(task_ptr: *mut Task) {
+fn wake_owned_thread(task_ptr:*mut Task){
     let woke = unsafe { (*task_ptr).state.wake() };
     let here = crate::core_local::CoreLocal::get().core_id;
     if woke == WakeResult::Recorded {
@@ -1018,8 +1030,10 @@ fn wake_owned_thread(task_ptr: *mut Task) {
             if owner != here { kick(owner, crate::smp::WAKE_VECTOR); REMOTE_RESUMES.fetch_add(1, R); }
         }
     }
-    if woke == WakeResult::NeedsAdmission && SCHEDULERS[here as usize].admit_task(task_ptr) == Admission::Published {
-        log_wake_event("detached_wake", task_ptr);
+    if woke == WakeResult::NeedsAdmission {
+        if SCHEDULERS[here as usize].admit_task(task_ptr) == Admission::Published {
+            log_wake_event("detached_wake", task_ptr);
+        }
     }
 }
 
@@ -1036,18 +1050,18 @@ pub unsafe fn resume_resolved_fault(task: *mut Task) -> bool {
 
 /// Called once from the actual BOOT capability-construction path, including
 /// reserved/dormant main tasks. No runtime registration or lookup from callers.
-pub fn seal_self_wait_inventory() {
-    assert_eq!(crate::ipc::BOOT_PHASE.load(A), crate::ipc::BootPhase::RegistryBuild as u8, "SELF_WAIT_REGISTRATION_AFTER_BOOT");
-    let mut n = 0;
-    for id in 1..crate::program_records::BASE {
-        let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(id) else { continue };
-        let task = pd.main_task.load(A);
-        if task.is_null() { continue; }
-        assert!(SELF_WAIT_TASKS.register(n, task), "BOOT_SELF_WAIT_INVENTORY");
-        n += 1;
+pub fn seal_self_wait_inventory(){
+    assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),crate::ipc::BootPhase::RegistryBuild as u8,"SELF_WAIT_REGISTRATION_AFTER_BOOT");
+    let mut count=0;
+    for id in 1..crate::ipc::MAX_DOMAINS as u32{
+        if let Some(pd)=crate::ipc::DOMAIN_REGISTRY.get(id){
+            if id>=crate::program_records::BASE{continue;}
+            let task=pd.main_task.load(Ordering::Acquire);if task.is_null(){continue;}
+            assert!(SELF_WAIT_TASKS.register(count,task),"BOOT_SELF_WAIT_INVENTORY");count+=1;
+        }
     }
-    assert!(SELF_WAIT_TASKS.seal(), "BOOT_SELF_WAIT_SEAL");
-    serial_println!("[boot.self_wait.sealed] tasks={} capacity={} max_ticks={} runtime_registration=0", n, self_wait::BOOT_MAIN_CAPACITY, self_wait::MAX_TICKS);
+    assert!(SELF_WAIT_TASKS.seal(),"BOOT_SELF_WAIT_SEAL");
+    serial_println!("[boot.self_wait.sealed] tasks={} capacity={} max_ticks={} runtime_registration=0",count,self_wait::BOOT_MAIN_CAPACITY,self_wait::MAX_TICKS);
 }
 
 pub fn bootstrap_enqueue_all_domains() -> usize {

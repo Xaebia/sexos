@@ -82,7 +82,7 @@ impl ViewEpochModel {
                 .fetch_or(1u64 << (core & 63), Ordering::SeqCst);
             self.active_view[core].store(view as u8, Ordering::Relaxed);
         }
-        let ep = self.view_epoch[view].load(Ordering::Acquire);
+        let ep = self.view_epoch[view].load(Ordering::SeqCst);
         let epoch_stale = self.local_epoch[core][view].load(Ordering::Relaxed) != ep;
         let now = self.cr3_val[core].load(Ordering::Relaxed);
         let root = self.roots[view];
@@ -218,10 +218,13 @@ fn kernel_source_preserves_sync_close_lazy_open_mag_and_steal_guards() {
     assert!(close_body.contains("flush_everywhere()"), "views::close MUST keep synchronous flush_everywhere()");
     assert!(views.contains("ACTIVE_WORDS: usize = CORES / 64"), "VIEW_ACTIVE_CORES must handle >64 cores");
     assert!(views.contains("pub fn flush_open("), "views::flush_open must exist");
+    assert!(views.contains("VIEW_EPOCH[view].load(SC)"), "Dekker enter must load VIEW_EPOCH with SeqCst");
     assert!(tenancy.contains("views::flush_open(view)"), "program_tenancy upgrade path must call views::flush_open");
     assert!(frames.contains("LOW_WATER: u64 = FLOOR * 2"), "magazine low-mem threshold must be FLOOR * 2");
-    assert!(frames.contains("PROGRAM_FRAME_DOUBLE_FREE"), "magazine must enforce double-free guard");
+    assert!(frames.contains("CACHED_STATE: u8 = 2"), "magazine must track global PageMetadata::state");
+    assert!(frames.contains("PROGRAM_FRAME_DOUBLE_FREE"), "magazine must enforce global double-free guard");
     assert!(sched.contains("App::Program") && sched.contains("if d < 2"), "steal must restrict to App::Program and depth >= 2");
+    assert!(sched.contains("crate::views::enter(0);"), "idle_core should clear active view bit via views::enter(0)");
 }
 
 #[test]
@@ -300,29 +303,48 @@ const LOW_WATER: u64 = FLOOR * 2;
 const MAG_CAP: usize = 64;
 const MAG_BATCH: usize = 32;
 
+const CACHED_STATE: u8 = 2;
+
 struct FakeBuddy {
     free: Mutex<Vec<u64>>,
     free_count: AtomicU64,
+    meta_state: Vec<AtomicU8>, // 0 = in-use, 1 = buddy FREE, 2 = CACHED in magazine
 }
 
 impl FakeBuddy {
     fn new(total_frames: usize) -> Self {
         let mut v = Vec::with_capacity(total_frames);
+        let mut meta = Vec::with_capacity(total_frames + 1);
+        meta.push(AtomicU8::new(0));
         for i in 1..=total_frames {
             v.push((i as u64) * 4096);
+            meta.push(AtomicU8::new(1));
         }
-        Self { free: Mutex::new(v), free_count: AtomicU64::new(total_frames as u64) }
+        Self { free: Mutex::new(v), free_count: AtomicU64::new(total_frames as u64), meta_state: meta }
     }
     fn free_frames(&self) -> u64 { self.free_count.load(Ordering::Relaxed) }
+    fn set_cached(&self, frame: u64, on: bool) {
+        let idx = (frame / 4096) as usize;
+        let st = &self.meta_state[idx];
+        let ok = if on {
+            st.compare_exchange(0, CACHED_STATE, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        } else {
+            st.swap(0, Ordering::AcqRel) == CACHED_STATE
+        };
+        assert!(ok, "PROGRAM_FRAME_DOUBLE_FREE");
+    }
     fn alloc(&self) -> Option<u64> {
         let mut g = self.free.lock().unwrap();
         let f = g.pop()?;
+        let idx = (f / 4096) as usize;
+        assert_eq!(self.meta_state[idx].swap(0, Ordering::AcqRel), 1, "BUDDY_ALLOC_NOT_FREE");
         self.free_count.fetch_sub(1, Ordering::Relaxed);
         Some(f)
     }
     fn free(&self, frame: u64) {
         let mut g = self.free.lock().unwrap();
-        assert!(!g.contains(&frame), "BUDDY_DOUBLE_FREE");
+        let idx = (frame / 4096) as usize;
+        assert_eq!(self.meta_state[idx].swap(1, Ordering::AcqRel), 0, "BUDDY_DOUBLE_FREE");
         g.push(frame);
         self.free_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -336,13 +358,7 @@ impl Mag {
     const fn new() -> Self {
         Self { len: AtomicUsize::new(0), slots: [const { AtomicU64::new(0) }; MAG_CAP] }
     }
-    fn assert_absent(&self, frame: u64) {
-        let n = self.len.load(Ordering::Relaxed).min(MAG_CAP);
-        for s in &self.slots[..n] {
-            assert!(s.load(Ordering::Relaxed) != frame, "PROGRAM_FRAME_DOUBLE_FREE");
-        }
-    }
-    fn try_pop(&self, cached: &AtomicU64) -> Option<u64> {
+    fn try_pop(&self, buddy: &FakeBuddy, cached: &AtomicU64) -> Option<u64> {
         let mut n = self.len.load(Ordering::Relaxed).min(MAG_CAP);
         while n > 0 {
             n -= 1;
@@ -350,6 +366,7 @@ impl Mag {
             if f != 0 {
                 self.len.store(n, Ordering::Relaxed);
                 cached.fetch_sub(1, Ordering::Relaxed);
+                buddy.set_cached(f, false);
                 return Some(f);
             }
         }
@@ -368,27 +385,20 @@ impl Mag {
             false
         }
     }
-    fn drain_local(&self, max_free: usize, buddy: &FakeBuddy, cached: &AtomicU64) {
-        let (mut n, mut freed) = (self.len.load(Ordering::Relaxed).min(MAG_CAP), 0);
+    fn drain(&self, max_free: usize, own: bool, buddy: &FakeBuddy, cached: &AtomicU64) {
+        let mut n = if own { self.len.load(Ordering::Relaxed).min(MAG_CAP) } else { MAG_CAP };
+        let mut freed = 0;
         while n > 0 && freed < max_free {
             n -= 1;
             let f = self.slots[n].swap(0, Ordering::AcqRel);
             if f != 0 {
                 cached.fetch_sub(1, Ordering::Relaxed);
+                buddy.set_cached(f, false);
                 buddy.free(f);
                 freed += 1;
             }
         }
-        self.len.store(n, Ordering::Relaxed);
-    }
-    fn reclaim(&self, buddy: &FakeBuddy, cached: &AtomicU64) {
-        for s in &self.slots {
-            let f = s.swap(0, Ordering::AcqRel);
-            if f != 0 {
-                cached.fetch_sub(1, Ordering::Relaxed);
-                buddy.free(f);
-            }
-        }
+        if own { self.len.store(n, Ordering::Relaxed); }
     }
 }
 
@@ -408,26 +418,34 @@ impl FramePool {
         }
     }
     fn available(&self) -> u64 {
-        self.buddy.free_frames().saturating_add(self.cached.load(Ordering::Relaxed)).saturating_sub(FLOOR)
+        (self.buddy.free_frames() + self.cached.load(Ordering::Relaxed)).saturating_sub(FLOOR)
+    }
+    fn low_mem(&self) -> bool {
+        self.available() < LOW_WATER || self.buddy.free_frames() < LOW_WATER
     }
     fn take(&self, core: usize, floor: u64) -> Option<u64> {
         let mag = &self.mags[core];
-        let frame = if self.available() < LOW_WATER {
-            mag.drain_local(MAG_CAP, &self.buddy, &self.cached);
-            if self.buddy.free_frames() <= floor {
-                for m in &self.mags { m.reclaim(&self.buddy, &self.cached); }
-            }
-            if self.buddy.free_frames() <= floor { return None; }
-            self.buddy.alloc()?
-        } else if let Some(f) = mag.try_pop(&self.cached) {
+        let hot = (!self.low_mem()).then_some(mag);
+        let frame = if let Some(f) = hot.and_then(|m| m.try_pop(&self.buddy, &self.cached)) {
             f
         } else {
-            if self.buddy.free_frames() <= floor { return None; }
+            if hot.is_none() { mag.drain(MAG_CAP, true, &self.buddy, &self.cached); }
+            if self.buddy.free_frames() <= floor {
+                for m in &self.mags { m.drain(MAG_CAP, false, &self.buddy, &self.cached); }
+                if self.buddy.free_frames() <= floor { return None; }
+            }
             let first = self.buddy.alloc()?;
-            for _ in 1..MAG_BATCH {
-                if self.available() < LOW_WATER || self.buddy.free_frames() <= FLOOR { break; }
-                let Some(f) = self.buddy.alloc() else { break };
-                if !mag.try_push(f, &self.cached) { self.buddy.free(f); break; }
+            if !self.low_mem() {
+                for _ in 1..MAG_BATCH {
+                    if self.low_mem() { break; }
+                    let Some(f) = self.buddy.alloc() else { break };
+                    self.buddy.set_cached(f, true);
+                    if !mag.try_push(f, &self.cached) {
+                        self.buddy.set_cached(f, false);
+                        self.buddy.free(f);
+                        break;
+                    }
+                }
             }
             first
         };
@@ -437,18 +455,20 @@ impl FramePool {
     fn give(&self, core: usize, frame: u64) {
         assert!(frame != 0 && frame & 0xFFF == 0, "PROGRAM_FRAME_BAD_ADDR");
         self.lent.fetch_sub(1, Ordering::Relaxed);
+        self.buddy.set_cached(frame, true);
         let mag = &self.mags[core];
-        mag.assert_absent(frame);
-        if self.available() < LOW_WATER {
-            mag.drain_local(MAG_CAP, &self.buddy, &self.cached);
-            self.buddy.free(frame);
+        let stored = if self.low_mem() {
+            mag.drain(MAG_CAP, true, &self.buddy, &self.cached);
+            false
         } else {
             if mag.len.load(Ordering::Relaxed) >= MAG_CAP {
-                mag.drain_local(MAG_BATCH, &self.buddy, &self.cached);
+                mag.drain(MAG_BATCH, true, &self.buddy, &self.cached);
             }
-            if !mag.try_push(frame, &self.cached) {
-                self.buddy.free(frame);
-            }
+            mag.try_push(frame, &self.cached)
+        };
+        if !stored {
+            self.buddy.set_cached(frame, false);
+            self.buddy.free(frame);
         }
     }
 }
@@ -537,8 +557,79 @@ fn magazine_double_free_guard_catches_duplicate_even_at_capacity_boundary() {
     let target = held[MAG_CAP - 1];
     for f in held { pool.give(0, f); }
     assert_eq!(pool.mags[0].len.load(Ordering::Relaxed), MAG_CAP);
-    // Double-freeing a frame in the upper half [32..64] MUST panic BEFORE drain_local runs!
+    // Double-freeing a frame in the upper half [32..64] MUST panic BEFORE drain runs!
     pool.give(0, target);
+}
+
+#[test]
+#[should_panic(expected = "PROGRAM_FRAME_DOUBLE_FREE")]
+fn cross_core_double_free_panics_via_global_page_metadata_state() {
+    let pool = FramePool::new(512);
+    let f = pool.take(0, FLOOR).unwrap();
+    // Core 0 returns `f` into core 0's magazine (state transitions 0 -> CACHED_STATE).
+    pool.give(0, f);
+    // Core 1 attempts to double-free the SAME frame `f` -> MUST panic O(1) across cores!
+    pool.give(1, f);
+}
+
+#[test]
+fn remote_reclaim_runs_even_when_available_high_and_buddy_at_floor() {
+    // P0-3 & P1-3 regression: remote magazines hold frames while direct buddy allocations
+    // drain buddy down to FLOOR; total available() is STILL >= LOW_WATER, local mag empty.
+    let pool = FramePool::new(400);
+    // Fill cores 1, 2, 3 magazines with cached frames (3 * 50 = 150 cached frames).
+    let mut remote_held = Vec::new();
+    for c in 1..=3 {
+        for _ in 0..50 { remote_held.push((c, pool.take(c, FLOOR).unwrap())); }
+    }
+    for (c, f) in remote_held { pool.give(c, f); }
+    assert!(pool.cached.load(Ordering::Relaxed) >= 128);
+    // Simulate direct GLOBAL_ALLOCATOR.alloc() callers draining buddy right down to FLOOR!
+    let mut direct = Vec::new();
+    while pool.buddy.free_frames() > FLOOR {
+        direct.push(pool.buddy.alloc().unwrap());
+    }
+    assert_eq!(pool.buddy.free_frames(), FLOOR);
+    assert!(pool.available() >= LOW_WATER, "total available() still above LOW_WATER");
+    assert_eq!(pool.mags[0].len.load(Ordering::Relaxed), 0, "local mag 0 is empty");
+
+    // Core 0 takes a frame: MUST reclaim remote magazines and succeed!
+    let f = pool.take(0, FLOOR).expect("remote reclaim must run before returning None");
+    assert!(pool.buddy.free_frames() > FLOOR);
+
+    // P1-3: if buddy.free_frames() < LOW_WATER, give() drains local magazine AND bypasses to buddy!
+    while pool.buddy.free_frames() >= LOW_WATER {
+        direct.push(pool.buddy.alloc().unwrap());
+    }
+    let before = pool.buddy.free_frames();
+    let local_cached = pool.mags[0].len.load(Ordering::Relaxed) as u64;
+    assert!(local_cached > 0, "core 0 refilled its magazine after remote reclaim");
+    pool.give(0, f);
+    assert_eq!(pool.mags[0].len.load(Ordering::Relaxed), 0, "give() must drain local magazine when buddy < LOW_WATER");
+    assert_eq!(pool.buddy.free_frames(), before + local_cached + 1, "give() must return drained + given frames to buddy");
+
+    for d in direct { pool.buddy.free(d); }
+    assert_eq!(pool.buddy.free_frames() + pool.cached.load(Ordering::Relaxed), 400);
+}
+
+#[test]
+fn qdepth_clamps_transient_wraparound_and_priority_inversion_blocks_steal() {
+    let qdepth = |bottom: usize, top: usize| (bottom.wrapping_sub(top) as isize).max(0) as usize;
+    assert_eq!(qdepth(10, 10), 0);
+    assert_eq!(qdepth(10, 11), 0, "top transiently ahead of bottom must never wrap to usize::MAX");
+    assert_eq!(qdepth(0, usize::MAX), 1, "normal wraparound of bottom past usize::MAX works");
+    assert_eq!(qdepth(12, 10), 2);
+
+    // P1-2 priority-inversion predicate: only steal if current is null, blocked, exited, or normal non-deadline.
+    let allow_steal = |has_cur: bool, blocked: bool, exited: bool, is_normal: bool, deadline_us: u64| -> bool {
+        !has_cur || blocked || exited || (is_normal && deadline_us == 0)
+    };
+    assert!(allow_steal(false, false, false, false, 0));
+    assert!(allow_steal(true, true, false, false, 100));
+    assert!(allow_steal(true, false, true, false, 100));
+    assert!(allow_steal(true, false, false, true, 0));
+    assert!(!allow_steal(true, false, false, false, 0), "running interactive task must not be preempted by steal");
+    assert!(!allow_steal(true, false, false, true, 500), "running deadline task must not be preempted by steal");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
