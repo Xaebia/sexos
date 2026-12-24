@@ -1139,19 +1139,20 @@ pub fn status(e: Error) -> u8 {
 }
 /// A client's reply slot may hold another service's answer, so ours waits its turn.
 /// Each client has one request in flight, so one entry per caller is all it takes.
-static mut REPLIES: [(u32, u64); 64] = [(0, 0); 64];
-/// Queues a reply. Several may be owed to one caller at once (Shell's settings poll and a
-/// program load both answer as tagged replies), so a new one never replaces an older one:
-/// that lost the program load's answer and left a spawn waiting forever.
+static mut REPLIES: crate::reply_queue::Replies = crate::reply_queue::Replies::new();
+/// Queues a reply, behind any other owed to the same caller.
 pub fn reply_later(caller: u32, word: u64) {
-    let replies = unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) };
-    // Kept packed in arrival order: the first empty slot is after every queued reply.
-    match replies.iter_mut().find(|r| r.0 == 0) {
-        Some(entry) => *entry = (caller, word),
-        None => sex_pdx::serial_record!("[files.fs.reply.lost] caller={}", caller),
+    if !unsafe { (*core::ptr::addr_of_mut!(REPLIES)).push(caller, word) } {
+        sex_pdx::serial_record!("[files.fs.reply.lost] caller={}", caller);
     }
 }
-pub fn replies_pending() -> bool { (unsafe { (*core::ptr::addr_of!(REPLIES)).iter().any(|r| r.0 != 0) }) || crate::recording_runtime::pending() }
+/// `caller`'s run ended: the row's next run must not be handed what this one was owed.
+/// Called before Files acknowledges the exit, which is before the row can run again.
+pub fn forget_replies(caller: u32) {
+    let gone = unsafe { (*core::ptr::addr_of_mut!(REPLIES)).forget(caller) };
+    if gone != 0 { sex_pdx::serial_record!("[files.fs.reply.forgotten] target={} replies={}", caller, gone); }
+}
+pub fn replies_pending() -> bool { (unsafe { !(*core::ptr::addr_of!(REPLIES)).is_empty() }) || crate::recording_runtime::pending() }
 /// Said when the server has polled for half a minute with no request arriving, and then
 /// every minute: what it still owes, so a wait that never ends names its cause.
 pub fn spin_note(heard: bool) {
@@ -1161,33 +1162,21 @@ pub fn spin_note(heard: bool) {
     unsafe {
         if heard || SINCE == 0 { SINCE = now; return; }
         if now.saturating_sub(SINCE) < 30_000 || now.saturating_sub(SAID) < 60_000 { return; }
-        let replies = &*core::ptr::addr_of!(REPLIES);
-        let owed = replies.iter().filter(|r| r.0 != 0).count();
+        let (owed, first, second) = (*core::ptr::addr_of!(REPLIES)).owed();
         if owed == 0 && UNCOMMITTED == 0 { return; }
         SAID = now;
         sex_pdx::serial_record!("[files.spin] for_ms={} replies_owed={} first_to={} second_to={} writes={} deferred_empty={}",
-            now - SINCE, owed, replies[0].0, replies[1].0, UNCOMMITTED, crate::pdx::defer_empty());
+            now - SINCE, owed, first, second, UNCOMMITTED, crate::pdx::defer_empty());
     }
 }
 pub fn poll_replies() {
-    let replies = unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) };
-    // A caller's replies go in the order they were queued: once one waits, its later ones wait too.
-    let mut waiting = [0u32; 8];
-    let mut waits = 0;
-    for entry in replies.iter_mut().filter(|r| r.0 != 0) {
-        if sex_pdx::desktop_recording::ENABLED&&entry.0==sex_pdx::desktop_recording::TARGET{
-            sex_pdx::serial_record!("[record.reply.unscoped.drop] target={}",entry.0);*entry=(0,0);continue;
+    unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) }.poll(|to, word| {
+        if sex_pdx::desktop_recording::ENABLED && to == sex_pdx::desktop_recording::TARGET {
+            sex_pdx::serial_record!("[record.reply.unscoped.drop] target={}", to);
+            return true;
         }
-        if waiting[..waits].contains(&entry.0) { continue; }
-        if sex_pdx::pdx_reply(entry.0, entry.1) == 0 { *entry = (0, 0); }
-        else if waits < waiting.len() { waiting[waits] = entry.0; waits += 1; }
-        else { break; }
-    }
-    // Close the gaps, keeping the order.
-    let mut kept = 0;
-    for i in 0..replies.len() {
-        if replies[i].0 != 0 { replies[kept] = replies[i]; if kept != i { replies[i] = (0, 0); } kept += 1; }
-    }
+        sex_pdx::pdx_reply(to, word) == 0
+    });
     crate::recording_runtime::poll();
 }
 /// Each program row's current run and the folder it may use. A run Shell never bound,
@@ -2872,7 +2861,7 @@ pub fn quarantine_program(target:u32)->bool {
         let offers=&mut *core::ptr::addr_of_mut!(OFFERS);
         if let Some((_,data,n))=offers[index].as_mut(){wipe_restricted_bytes(data);*n=0;}
         offers[index]=None;
-        for entry in (&mut *core::ptr::addr_of_mut!(REPLIES)).iter_mut(){if entry.0==target{*entry=(0,0);}}
+        (*core::ptr::addr_of_mut!(REPLIES)).forget(target);
         if PREPARED_OWNER.is_some_and(|owner|owner.target==target)||PREPARED_LAUNCHER.1==Some(index){
             let prepared=&mut *core::ptr::addr_of_mut!(PREPARED);
             wipe_restricted_bytes(&mut prepared.0);prepared.1=0;
