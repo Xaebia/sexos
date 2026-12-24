@@ -365,11 +365,16 @@ pub extern "C" fn trampoline_main() {
             continue;
         }
         if msg.type_id==sex_pdx::program_store::OP{
-            if caller==3{let word=if crate::recording_runtime::image_busy(){sex_pdx::program_store::failed(sex_pdx::program_store::IMAGE_BUSY)}else{crate::program_store::load([msg.arg0,msg.arg1],msg.arg2 as u32)};reply_fast_queued!(caller,word);}
+            // Every call is answered: one left unanswered stays owed and parks its caller.
+            let word=if caller!=3{sex_pdx::program_store::failed(sex_pdx::program_store::NOT_ALLOWED)}else if crate::recording_runtime::image_busy(){sex_pdx::program_store::failed(sex_pdx::program_store::IMAGE_BUSY)}else{crate::program_store::load([msg.arg0,msg.arg1],msg.arg2 as u32)};
+            reply_fast_queued!(caller,word);
             continue;
         }
         if msg.type_id==sex_pdx::app_permissions::OP{
-            if caller==3{let word=crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2);reply_fast_queued!(caller,word);}
+            // Any program may read an entry; only Shell changes one. A refusal is still an
+            // answer: before x17 v644, other callers got none and waited forever.
+            let word=if caller==3||msg.arg2==sex_pdx::app_permissions::VERB_GET{crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2)}else{sex_pdx::app_permissions::encode_reply(false,false,false,false)};
+            reply_fast_queued!(caller,word);
             continue;
         }
         if msg.type_id==sex_pdx::document::OP{
