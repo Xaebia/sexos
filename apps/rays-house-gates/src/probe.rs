@@ -6,7 +6,8 @@
 //!   words. Run in the same compute pass, in two passes, and in two submits. A wrong word
 //!   means a missing or weak barrier/cache flush between dispatches.
 //! - `halo`: the U-Net's shared-memory pattern (10x10 tile, `workgroupBarrier`, neighbour reads).
-//! - `math`: `unpack2x16float`, `pack4x8unorm` and the signed int8 unpack the U-Net uses.
+//! - `math`: `unpack2x16float`, `pack4x8unorm`, the signed int8 unpack the U-Net uses, and
+//!   `pack2x16float` with one constant half (NAK 25.0.3 swapped the halves: blue = 1.0).
 //! - `denoiser`: the A/B 4 scene from the gate, frame by frame (mean and RMSE vs the clean
 //!   value), so the RTX numbers can be put next to lavapipe's.
 //!
@@ -69,6 +70,7 @@ const MATH: &str = r#"
 @group(0) @binding(0) var<storage, read> w: array<u32>;
 @group(0) @binding(1) var<storage, read_write> o: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> p: array<u32>;
+@group(0) @binding(3) var<storage, read_write> hc: array<u32>;
 fn i8lane(word: u32, lane: u32) -> f32 { return f32((i32((word >> (lane * 8u)) & 0xFFu) << 24) >> 24); }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {
@@ -79,6 +81,10 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     o[i * 2u + 1u] = vec4<f32>(i8lane(w[i], 1u), i8lane(w[i], 2u), 0.0, 0.0);
     let f = vec4<f32>(f32(i & 255u) / 255.0, f32((i >> 3u) & 255u) / 255.0, 0.5, -0.25);
     p[i] = pack4x8unorm(f);
+    // The denoiser's last line: one half a constant (NAK 25.0.3 swapped the halves here).
+    let x = f32(i) * 0.125;
+    hc[i * 2u] = pack2x16float(vec2<f32>(x, 1.0));
+    hc[i * 2u + 1u] = pack2x16float(vec2<f32>(-2.0, x));
 }
 "#;
 
@@ -262,8 +268,9 @@ fn math(dev: &wgpu::Device, q: &wgpu::Queue) -> bool {
     });
     let ob = storage(dev, (words.len() * 32) as u64);
     let pb = storage(dev, (words.len() * 4) as u64);
+    let hb = storage(dev, (words.len() * 8) as u64);
     let p = pipe(dev, MATH);
-    let bg = bind(dev, &p, &[&wb, &ob, &pb]);
+    let bg = bind(dev, &p, &[&wb, &ob, &pb, &hb]);
     let mut e = dev.create_command_encoder(&Default::default());
     {
         let mut c = e.begin_compute_pass(&Default::default());
@@ -274,7 +281,8 @@ fn math(dev: &wgpu::Device, q: &wgpu::Queue) -> bool {
     q.submit([e.finish()]);
     let o: Vec<[f32; 4]> = bytemuck::cast_slice(&read_back(dev, q, &ob)).to_vec();
     let pk: Vec<u32> = bytemuck::cast_slice(&read_back(dev, q, &pb)).to_vec();
-    let (mut bad_h, mut bad_i8, mut bad_pack) = (0, 0, 0);
+    let hc: Vec<u32> = bytemuck::cast_slice(&read_back(dev, q, &hb)).to_vec();
+    let (mut bad_h, mut bad_i8, mut bad_pack, mut bad_hc) = (0, 0, 0, 0);
     let mut first = None;
     for (i, &w) in words.iter().enumerate() {
         let lo = f16_to_f32((w & 0xffff) as u16);
@@ -299,9 +307,20 @@ fn math(dev: &wgpu::Device, q: &wgpu::Queue) -> bool {
             bad_pack += 1;
             first.get_or_insert(("pack4x8unorm", i, pk[i], 0.0, exp as f32));
         }
+        let x = i as f32 * 0.125;
+        let lo0 = f16_to_f32((hc[i * 2] & 0xffff) as u16);
+        let hi0 = f16_to_f32((hc[i * 2] >> 16) as u16);
+        let lo1 = f16_to_f32((hc[i * 2 + 1] & 0xffff) as u16);
+        let hi1 = f16_to_f32((hc[i * 2 + 1] >> 16) as u16);
+        // x is exact in f16 below 2048 with 1/8 steps up to 256; compare with f16 tolerance.
+        let near = |g: f32, e: f32| (g - e).abs() <= e.abs() * 1e-3 + 1e-3;
+        if !near(lo0, x) || hi0 != 1.0 || lo1 != -2.0 || !near(hi1, x) {
+            bad_hc += 1;
+            first.get_or_insert(("pack2x16float_const", i, hc[i * 2], lo0, x));
+        }
     }
-    println!("[rayshouse.probe] math words=4096 unpack2x16float_wrong={bad_h} i8_wrong={bad_i8} pack4x8unorm_wrong={bad_pack} first={first:?}");
-    bad_h + bad_i8 + bad_pack == 0
+    println!("[rayshouse.probe] math words=4096 unpack2x16float_wrong={bad_h} i8_wrong={bad_i8} pack4x8unorm_wrong={bad_pack} pack2x16float_const_wrong={bad_hc} first={first:?}");
+    bad_h + bad_i8 + bad_pack + bad_hc == 0
 }
 
 fn denoiser(rd: &WgpuRenderDevice) {
