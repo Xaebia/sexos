@@ -387,7 +387,7 @@ const STACK_COMMIT:usize=16;
 /// Bounded 16-entry LRU Content-Addressed Verified Code Cache (CAVCC).
 static CAVCC:Mutex<sex_pdx::program_store::Cavcc>=Mutex::new(sex_pdx::program_store::Cavcc::new());
 /// Drops all CAVCC entries (for tests/invalidation).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn cavcc_clear(){CAVCC.lock().clear();}
 pub(crate) fn checked_program_image(len:usize,source:Option<ImageSource>)->Result<crate::boot_memory::ImageCopy,u64>{
     let copy=crate::boot_memory::program_image(len).ok_or(INVALID)?;
@@ -441,15 +441,7 @@ fn load_program(app:&mut App,elf:&[u8],task:u32)->Result<(),u64>{
     // makes later is checked the same way when sealed (`code`).
     let hhdm=crate::HHDM_REQUEST.response().ok_or(DENIED)?.offset;
     let code=|page:u64|frame(page).filter(|_|parsed.executable(page)).map(|f|unsafe{core::slice::from_raw_parts((f+hhdm) as *const u8,4096)});
-    let key=CAVCC.lock().key(||{
-        let mut s=[0u8;32];
-        #[cfg(target_arch="x86_64")]let tsc=unsafe{core::arch::x86_64::_rdtsc()};
-        #[cfg(not(target_arch="x86_64"))]let tsc=0x9e37_79b9_7f4a_7c15u64;
-        s[..8].copy_from_slice(&tsc.to_le_bytes());s[8..16].copy_from_slice(&app.arena.to_le_bytes());
-        s[16..24].copy_from_slice(&(core::ptr::addr_of!(CAVCC) as u64).to_le_bytes());
-        s[24..32].copy_from_slice(&crate::interrupts::TICKS.load(Ordering::Relaxed).to_le_bytes());s
-    });
-    let digest=sex_pdx::program_store::cavcc_digest(&key,image_pages as u64,code);
+    let digest=sex_pdx::program_store::cavcc_digest(image_pages as u64,code);
     let cached=CAVCC.lock().lookup(&digest);
     if !cached{
         if let Some((index,at))=sex_pdx::program_code::scan_pages(image_pages as u64,code){

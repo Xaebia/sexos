@@ -237,7 +237,6 @@ fn cavcc_digest_rejects_tamper_and_boundary_merge() {
     p0[4095] = 0x01;
     p1[0] = 0xEF;
 
-    let key = program_store::CavccKey::from_seed([0x42; 32]);
     // Layout A: p0 (exec), gap (non-exec), p1 (exec) -> SAFE!
     let pages_a = |i: u64| match i {
         0 => Some(p0.as_slice()),
@@ -245,7 +244,7 @@ fn cavcc_digest_rejects_tamper_and_boundary_merge() {
         _ => None,
     };
     assert!(program_code::scan_pages(3, pages_a).is_none());
-    let digest_a = program_store::cavcc_digest(&key, 3, pages_a);
+    let digest_a = program_store::cavcc_digest(3, pages_a);
 
     // Layout B: p0 (exec), p1 (exec) adjacent -> UNSAFE (WRPKRU across boundary)!
     let pages_b = |i: u64| match i {
@@ -254,7 +253,7 @@ fn cavcc_digest_rejects_tamper_and_boundary_merge() {
         _ => None,
     };
     assert!(program_code::scan_pages(2, pages_b).is_some());
-    let digest_b = program_store::cavcc_digest(&key, 2, pages_b);
+    let digest_b = program_store::cavcc_digest(2, pages_b);
     assert_ne!(digest_a, digest_b, "run-boundary change MUST change CAVCC digest");
 
     // Single-bit tamper inside a clean executable page must miss CAVCC and be caught.
@@ -269,9 +268,40 @@ fn cavcc_digest_rejects_tamper_and_boundary_merge() {
         2 => Some(p1.as_slice()),
         _ => None,
     };
-    let digest_t = program_store::cavcc_digest(&key, 3, pages_tampered);
+    let digest_t = program_store::cavcc_digest(3, pages_tampered);
     assert!(!cache.lookup(&digest_t), "tampered page must miss CAVCC");
     assert!(program_code::scan_pages(3, pages_tampered).is_some(), "tampered page must be rejected");
+}
+
+#[test]
+fn cavcc_digest_rejects_64b_chunk_swap_wrpkru() {
+    // Regression: swapping two 64-byte chunks inside a single executable page so that
+    // WRPKRU (0F 01 EF) is assembled across the 64-byte boundary MUST change the digest
+    // and miss CAVCC (catches any commutative chunk-order bug).
+    let mut clean = vec![0x90u8; 4096];
+    // Chunk 0 (0..64): starts with 0xEF (harmless alone)
+    clean[0] = 0xEF;
+    // Chunk 1 (64..128): ends with 0x0F, 0x01 (harmless before 0x90 at byte 128)
+    clean[126] = 0x0F;
+    clean[127] = 0x01;
+    assert!(program_code::scan_pages(1, |_| Some(clean.as_slice())).is_none());
+
+    let mut cache = program_store::Cavcc::new();
+    let d_clean = program_store::cavcc_digest(1, |_| Some(clean.as_slice()));
+    cache.insert(d_clean);
+
+    // Swap chunk 0 and chunk 1 -> bytes 62..65 become [0x0F, 0x01, 0xEF] = WRPKRU!
+    let mut swapped = clean.clone();
+    let (c0, rest) = swapped.split_at_mut(64);
+    c0.swap_with_slice(&mut rest[..64]);
+    let d_swapped = program_store::cavcc_digest(1, |_| Some(swapped.as_slice()));
+
+    assert_ne!(d_clean, d_swapped, "64-byte chunk swap must change CAVCC digest");
+    assert!(!cache.lookup(&d_swapped), "swapped page must miss CAVCC");
+    assert!(
+        program_code::scan_pages(1, |_| Some(swapped.as_slice())).is_some(),
+        "swapped page must be rejected for WRPKRU across chunk boundary"
+    );
 }
 
 #[test]
@@ -304,14 +334,19 @@ fn program_store_directory_cache_invalidation_and_warm_zero_rehash() {
         w.read_bytes = 0;
     }
 
-    // 2. Warm relaunch: ONLY 1 sector-0 probe (512 bytes), 0 extra dir reads, 0 program reads, 0 re-hash!
+    // 2. Warm relaunch: 1 single DMA read covering all 4 cached directory sectors (2048 B),
+    //    0 program reads, and 0 re-hash!
     let r2 = production_store::load_unbound(name);
     assert_eq!(program_store::decode_reply(r2), Some(Ok(blob.len() as u32)));
     {
         let mut w = WORLD.lock().unwrap();
         let w = w.as_mut().unwrap();
-        assert_eq!(w.reads, 1, "warm relaunch must only probe sector 0");
-        assert_eq!(w.read_bytes, program_store::SECTOR, "warm relaunch must only read 512 bytes");
+        assert_eq!(w.reads, 1, "warm relaunch must verify full directory in 1 single DMA read");
+        assert_eq!(
+            w.read_bytes,
+            4 * program_store::SECTOR,
+            "warm relaunch must read only the 4-sector directory, zero program bytes"
+        );
         w.reads = 0;
         w.read_bytes = 0;
     }
@@ -355,6 +390,47 @@ fn program_store_directory_cache_invalidation_and_warm_zero_rehash() {
 }
 
 #[test]
+fn program_store_sector1_mutation_invalidates_directory_and_last_image() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    production_store::invalidate_directory();
+
+    // Place "assuit" in directory sector 1 (slot 15 = first entry of sector 1), leaving sector 0 untouched.
+    let blob: Vec<u8> = (0..16_384usize).map(|i| (i.wrapping_mul(29) ^ 0x3C) as u8).collect();
+    let disk = build_multi_sector_disk(2, b"assuit", program_store::MAX_ENTRIES, &blob, false);
+    *WORLD.lock().unwrap() = Some(HostWorld {
+        image: vec![0u8; 64 * 1024],
+        bridge: vec![0u8; 128 * 1024],
+        disk,
+        reads: 0,
+        read_bytes: 0,
+    });
+    let name = program_store::pack_name(b"assuit").unwrap();
+
+    // Cold load populates DIRECTORY_HELD = 2 and LAST_IMAGE.
+    assert_eq!(
+        program_store::decode_reply(production_store::load_unbound(name)),
+        Some(Ok(blob.len() as u32))
+    );
+
+    // Mutate ONLY sector 1 (flip entry hash bit); sector 0 stays byte-for-byte identical.
+    {
+        let mut w = WORLD.lock().unwrap();
+        let w = w.as_mut().unwrap();
+        let dir0 = (program_store::DIRECTORY_LBA as usize) * program_store::SECTOR;
+        let sec0_before = w.disk[dir0..dir0 + program_store::SECTOR].to_vec();
+        let sec1_hash_off = (program_store::DIRECTORY_LBA as usize + 1) * program_store::SECTOR + 16 + 24;
+        w.disk[sec1_hash_off] ^= 1;
+        assert_eq!(&w.disk[dir0..dir0 + program_store::SECTOR], sec0_before.as_slice());
+        w.reads = 0;
+    }
+
+    // Must detect sector 1 mutation, invalidate LAST_IMAGE, re-read program, and report CORRUPT!
+    let r = production_store::load_unbound(name);
+    assert_eq!(program_store::decode_reply(r), Some(Err(program_store::CORRUPT)));
+    assert_eq!(WORLD.lock().unwrap().as_ref().unwrap().reads, 2);
+}
+
+#[test]
 fn bench_26mib_launch_wall() {
     let _guard = TEST_LOCK.lock().unwrap();
     const TOTAL_MIB: usize = 26;
@@ -380,23 +456,22 @@ fn bench_26mib_launch_wall() {
     let cold_fnv_us = t0.elapsed().as_micros();
     assert_ne!(fnv_hash, 0);
 
-    // 2. Cold CAVCC miss (digest + scan_pages) vs Warm CAVCC hit (digest + lookup).
+    // 2. Cold CAVCC miss (Blake2b-256 digest + scan_pages) vs Warm CAVCC hit (Blake2b-256 digest + lookup).
     let mut cavcc = program_store::Cavcc::new();
-    let key = cavcc.key(|| [0xA5; 32]);
     let page_fn = |p: u64| {
         let off = (p as usize) * 4096;
         Some(&image[off..off + 4096])
     };
 
     let t1 = Instant::now();
-    let d1 = program_store::cavcc_digest(&key, EXEC_PAGES, page_fn);
+    let d1 = program_store::cavcc_digest(EXEC_PAGES, page_fn);
     assert!(!cavcc.lookup(&d1));
     assert!(program_code::scan_pages(EXEC_PAGES, page_fn).is_none());
     cavcc.insert(d1);
     let cold_cavcc_us = t1.elapsed().as_micros();
 
     let t2 = Instant::now();
-    let d2 = program_store::cavcc_digest(&key, EXEC_PAGES, page_fn);
+    let d2 = program_store::cavcc_digest(EXEC_PAGES, page_fn);
     assert!(cavcc.lookup(&d2));
     let warm_cavcc_us = t2.elapsed().as_micros();
 

@@ -244,36 +244,72 @@ pub(crate) fn held_directory() -> Option<&'static [u8]> {
     let sectors = unsafe { DIRECTORY_HELD };
     (sectors != 0).then(|| unsafe { &(&*core::ptr::addr_of!(DIRECTORY))[..sectors * store::SECTOR] })
 }
-/// Drops the cached disk store directory and warm image hint (e.g. on store update).
-#[allow(dead_code)]
+/// Drops the cached disk store directory and warm image hint (for tests/invalidation).
+#[cfg(test)]
 pub(crate) fn invalidate_directory() {
     unsafe {
         DIRECTORY_HELD = 0;
         LAST_IMAGE = None;
     }
 }
-/// The disk store's directory, cached across launches: sector 0 is probed once to detect
-/// any store replacement, and sectors `1..sectors` are read only on cold load or change.
+/// The disk store's directory, verified in one DMA read when warm: reads all
+/// `DIRECTORY_HELD` sectors in a single `diskfs_block_read` IPC (fitting in the
+/// shared bridge buffer) and clears `*last` if any byte in `0..sectors * SECTOR` changed.
 fn read_directory(last: &mut Option<LastImage>) -> Result<&'static [u8], u32> {
     let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
-    let mut first = [0u8; store::SECTOR];
-    read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut first, buf_va)?;
-    let sectors = store::directory_sectors(&first).ok_or(store::NOT_FOUND)?;
-    let directory = unsafe { &mut *core::ptr::addr_of_mut!(DIRECTORY) };
-    if unsafe { DIRECTORY_HELD } == sectors && directory[..store::SECTOR] == first {
-        return Ok(&directory[..sectors * store::SECTOR]);
-    }
-    unsafe { DIRECTORY_HELD = 0; }
-    *last = None;
-    directory[..store::SECTOR].copy_from_slice(&first);
     let run = (crate::vfs::diskfs_bridge_buf_len() as usize & !(store::SECTOR - 1)).max(BLOCK_BYTES);
-    let mut have = 1;
+    let directory = unsafe { &mut *core::ptr::addr_of_mut!(DIRECTORY) };
+    let held = unsafe { DIRECTORY_HELD };
+    let (sectors, mut have) = if held > 0 && held * store::SECTOR <= run {
+        let bytes = held * store::SECTOR;
+        if DiskFs::diskfs_block_read(store::DIRECTORY_LBA * store::SECTOR as u64, bytes as u64, sex_pdx::SLOT_BUF_LEND) != 0 {
+            unsafe { DIRECTORY_HELD = 0; }
+            *last = None;
+            return Err(store::IO);
+        }
+        let view = unsafe { core::slice::from_raw_parts(buf_va as *const u8, bytes) };
+        let Some(sectors) = store::directory_sectors(view) else {
+            unsafe { DIRECTORY_HELD = 0; }
+            *last = None;
+            return Err(store::NOT_FOUND);
+        };
+        if sectors == held && view == &directory[..bytes] {
+            return Ok(&directory[..bytes]);
+        }
+        *last = None;
+        unsafe { DIRECTORY_HELD = 0; }
+        let take = sectors.min(held);
+        directory[..take * store::SECTOR].copy_from_slice(&view[..take * store::SECTOR]);
+        (sectors, take)
+    } else {
+        let mut first = [0u8; store::SECTOR];
+        read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut first, buf_va)?;
+        let Some(sectors) = store::directory_sectors(&first) else {
+            unsafe { DIRECTORY_HELD = 0; }
+            *last = None;
+            return Err(store::NOT_FOUND);
+        };
+        if sectors != held || directory[..store::SECTOR] != first {
+            *last = None;
+            directory[..store::SECTOR].copy_from_slice(&first);
+        }
+        unsafe { DIRECTORY_HELD = 0; }
+        (sectors, 1)
+    };
     while have < sectors {
         let take = (sectors - have).min(run / store::SECTOR);
         let at = have * store::SECTOR;
         let bytes = take * store::SECTOR;
-        read(store::DIRECTORY_LBA + have as u64, bytes as u64, &mut directory[at..at + bytes], buf_va)?;
+        if DiskFs::diskfs_block_read((store::DIRECTORY_LBA + have as u64) * store::SECTOR as u64, bytes as u64, sex_pdx::SLOT_BUF_LEND) != 0 {
+            *last = None;
+            return Err(store::IO);
+        }
+        let view = unsafe { core::slice::from_raw_parts(buf_va as *const u8, bytes) };
+        if view != &directory[at..at + bytes] {
+            *last = None;
+            directory[at..at + bytes].copy_from_slice(view);
+        }
         have += take;
     }
     unsafe { DIRECTORY_HELD = sectors; }

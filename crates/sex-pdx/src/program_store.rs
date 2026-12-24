@@ -272,122 +272,45 @@ pub fn blake2b256(bytes: &[u8]) -> [u8; 32] {
     h.update(bytes);
     h.finalize()
 }
-/// Per-boot secret key material for NH-256 Carter-Wegman universal hashing (RFC 4418
-/// style 2-lane 128-bit NH + odd polynomial page folding + BLAKE2b-256 finalizer).
-/// Collision probability for any two distinct executable layouts is <= 2^-128 while
-/// running at >10 GB/s (3x-5x faster than SWAR WRPKRU byte scanning).
-#[derive(Clone, Copy)]
-pub struct CavccKey {
-    nh: [u64; 16],
-    poly: [u128; 2],
-}
-impl CavccKey {
-    pub fn from_seed(seed: [u8; 32]) -> Self {
-        let block = |tag: u8| {
-            let mut h = Blake2b256::new();
-            h.update(b"SEXOS-CAVCC-KEY\0");
-            h.update(&[tag]);
-            h.update(&seed);
-            h.finalize()
-        };
-        let mut nh = [0u64; 16];
-        for b in 0..4 {
-            let d = block(b as u8);
-            for j in 0..4 {
-                nh[b * 4 + j] = u64::from_le_bytes(d[j * 8..j * 8 + 8].try_into().unwrap());
-            }
-        }
-        let dp = block(4);
-        let p0 = u128::from_le_bytes(dp[0..16].try_into().unwrap()) | 1;
-        let p1 = u128::from_le_bytes(dp[16..32].try_into().unwrap()) | 1;
-        Self { nh, poly: [p0, p1] }
-    }
-    #[inline]
-    fn hash_page(&self, bytes: &[u8]) -> (u128, u128) {
-        let k = &self.nh;
-        let (mut a0, mut a1) = (0u128, 0u128);
-        let mut chunks = bytes.chunks_exact(64);
-        for c in &mut chunks {
-            let w = |i: usize| u64::from_le_bytes([
-                c[i], c[i + 1], c[i + 2], c[i + 3], c[i + 4], c[i + 5], c[i + 6], c[i + 7],
-            ]);
-            let (w0, w1, w2, w3) = (w(0), w(8), w(16), w(24));
-            let (w4, w5, w6, w7) = (w(32), w(40), w(48), w(56));
-            a0 = a0
-                .wrapping_add((w0.wrapping_add(k[0]) as u128).wrapping_mul(w1.wrapping_add(k[1]) as u128))
-                .wrapping_add((w2.wrapping_add(k[2]) as u128).wrapping_mul(w3.wrapping_add(k[3]) as u128))
-                .wrapping_add((w4.wrapping_add(k[4]) as u128).wrapping_mul(w5.wrapping_add(k[5]) as u128))
-                .wrapping_add((w6.wrapping_add(k[6]) as u128).wrapping_mul(w7.wrapping_add(k[7]) as u128));
-            a1 = a1
-                .wrapping_add((w0.wrapping_add(k[8]) as u128).wrapping_mul(w1.wrapping_add(k[9]) as u128))
-                .wrapping_add((w2.wrapping_add(k[10]) as u128).wrapping_mul(w3.wrapping_add(k[11]) as u128))
-                .wrapping_add((w4.wrapping_add(k[12]) as u128).wrapping_mul(w5.wrapping_add(k[13]) as u128))
-                .wrapping_add((w6.wrapping_add(k[14]) as u128).wrapping_mul(w7.wrapping_add(k[15]) as u128));
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            let mut pad = [0u8; 64];
-            pad[..rem.len()].copy_from_slice(rem);
-            let (r0, r1) = self.hash_page(&pad);
-            a0 = a0.wrapping_mul(self.poly[0]).wrapping_add(r0);
-            a1 = a1.wrapping_mul(self.poly[1]).wrapping_add(r1);
-        }
-        (a0, a1)
-    }
-}
-
-/// Keyed 256-bit CAVCC digest over a program's final executable pages and their
-/// contiguous run boundaries (so separating or merging adjacent code pages always
-/// changes the digest).
-pub fn cavcc_digest<'a>(key: &CavccKey, pages: u64, mut page: impl FnMut(u64) -> Option<&'a [u8]>) -> [u8; 32] {
-    let (mut p0, mut p1) = (key.poly[0], key.poly[1]);
+/// Cryptographic 256-bit RFC 7693 BLAKE2b digest over a program's final executable
+/// pages and their contiguous run boundaries (so reordering, chunk-swapping, or
+/// separating/merging adjacent code pages always changes the digest).
+pub fn cavcc_digest<'a>(pages: u64, mut page: impl FnMut(u64) -> Option<&'a [u8]>) -> [u8; 32] {
+    let mut h = Blake2b256::new();
+    h.update(b"SEXOS-CAVCC-V1\0\0");
+    h.update(&pages.to_le_bytes());
     let mut in_run = false;
     let mut exec_pages = 0u64;
-    let mut runs = 0u64;
     for index in 0..pages {
         match page(index) {
             Some(bytes) => {
                 if !in_run {
-                    let tag = (index as u128) | ((bytes.len() as u128) << 64) | (1u128 << 127);
-                    p0 = p0.wrapping_mul(key.poly[0]).wrapping_add(tag);
-                    p1 = p1.wrapping_mul(key.poly[1]).wrapping_add(tag ^ key.poly[0]);
+                    h.update(&[0x52]);
+                    h.update(&index.to_le_bytes());
                     in_run = true;
-                    runs += 1;
                 }
-                let (a0, a1) = key.hash_page(bytes);
-                let idx_mix = ((index.wrapping_add(1)) as u128) ^ ((bytes.len() as u128) << 64);
-                p0 = p0.wrapping_mul(key.poly[0]).wrapping_add(a0 ^ idx_mix);
-                p1 = p1.wrapping_mul(key.poly[1]).wrapping_add(a1 ^ idx_mix.rotate_left(33));
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
                 exec_pages += 1;
             }
             None => { in_run = false; }
         }
     }
-    let mut h = Blake2b256::new();
-    h.update(b"SEXOS-CAVCC-V2\0\0");
-    h.update(&pages.to_le_bytes());
     h.update(&exec_pages.to_le_bytes());
-    h.update(&runs.to_le_bytes());
-    h.update(&p0.to_le_bytes());
-    h.update(&p1.to_le_bytes());
     h.finalize()
 }
 
 /// Bounded 16-entry LRU Content-Addressed Verified Code Cache (CAVCC).
-/// Keyed by per-boot secret NH-256 + BLAKE2b-256 digest of final executable pages + run
-/// boundaries; skips redundant WRPKRU/XRSTOR scans on repeated spawns with zero security loss.
+/// Keyed by unkeyed 256-bit BLAKE2b digest of final executable pages + run boundaries;
+/// skips redundant WRPKRU/XRSTOR scans on repeated spawns with 128-bit collision security.
 pub const CAVCC_SLOTS: usize = 16;
 pub struct Cavcc {
-    key: Option<CavccKey>,
     entries: [([u8; 32], u64); CAVCC_SLOTS],
     clock: u64,
 }
 impl Cavcc {
     pub const fn new() -> Self {
-        Self { key: None, entries: [([0; 32], 0); CAVCC_SLOTS], clock: 0 }
-    }
-    pub fn key(&mut self, seed: impl FnOnce() -> [u8; 32]) -> CavccKey {
-        *self.key.get_or_insert_with(|| CavccKey::from_seed(seed()))
+        Self { entries: [([0; 32], 0); CAVCC_SLOTS], clock: 0 }
     }
     pub fn lookup(&mut self, digest: &[u8; 32]) -> bool {
         let Some(slot) = self.entries.iter_mut().find(|(d, s)| *s != 0 && d == digest) else {
