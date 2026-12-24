@@ -370,6 +370,13 @@ fn the_weights_come_from_the_drive_without_the_cpu() {
 }
 
 #[test]
+fn an_imported_qwen3_comes_from_the_drive_too() {
+    use zebra::quant::{Affine, Head};
+    let a4 = Affine::new(4, 64, Head::BF16).unwrap().id();
+    assert_eq!(from_drive(tiny("qwen3", [a4; 8]), usize::MAX), 0);
+}
+
+#[test]
 fn a_drive_that_fails_midway_leaves_the_usual_way() {
     let types = [Q6_K, Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K];
     assert_eq!(from_drive(tiny_llama(types), 3), 1);
