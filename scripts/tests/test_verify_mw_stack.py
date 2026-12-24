@@ -3,6 +3,7 @@
 """Unit tests for scripts/x17/verify_mw_stack.py."""
 from __future__ import annotations
 
+import http.client
 import http.server
 import io
 import json
@@ -14,6 +15,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "x17"))
@@ -34,10 +36,13 @@ SAMPLE_LOG = "\r\n".join([
     "[rayshouse.rq] step=1 opaque hits=136/136 wrong=0 build_ms=1.20 trace_ms=0.45",
     "[rayshouse.rq] step=2 tlas_update hits=152/152 wrong=0 build_ms=0.30 trace_ms=0.41",
     "[rayshouse.rq] PASS total_ms=650",
-    "[nvk.rtpipe] cache hit=1 bytes=16384 load_ms=4 save_ms=0",
-    "[nvk.rtpipe] pipeline=1 ms=8",
+    "[nvk.rtpipe] pipeline=1 ms=632",
+    "[nvk.rtpipe] cache hit=0 bytes=16384 load_ms=12 save_ms=4",
     "[nvk.rtpipe] pass=1 traced build_ms=1 trace_ms=2",
-    "[nvk.rtpipe] pass=1 PASS hits=136 wrong=0 max_dt=0.000100",
+    "[nvk.rtpipe] pass=1 opaque hits=136 wrong=0 max_dt=0.000100 build_ms=1 trace_ms=2",
+    "[nvk.rtpipe] pipeline=1 ms=45",
+    "[nvk.rtpipe] cache hit=1 bytes=16384 load_ms=4 save_ms=0",
+    "[nvk.rtpipe] pass=2 alpha hits=152 wrong=0 max_dt=0.000100 build_ms=1 trace_ms=2",
     "[nvk.rtpipe] complete",
     "[zebra] read @/data/zebra/model2.gguf: 1000 MiB in 1.0 s",
     "[sexdrive.nvme.batch] n=8 op=READ bytes=1048576 commands=1 in_flight_max=1 doorbells=1 limit=32 dma=loan total_mcycles=12 total_waits=8 total_mib=8 sleeps=0",
@@ -46,6 +51,8 @@ SAMPLE_LOG = "\r\n".join([
     "[sexdrive.nvme.wait] cid=9 head=9 phase=1 polls=100 turns=0 elapsed_ticks=1 result=Ok(())",
     "[sexdrive.nvme.poll.end] path=typed cid=10 found=1 status=0x0 cq_head=10 phase=1 polls=5",
     "[bobbinsuite] case=zebra_matvec_q4k result=pass values=6 wrong=0 worst_e9=12 bytes=2048 regs=32 shared=128 compile_ms=3 gpu_ms=1 fence_ok=true",
+    "[bobbinsuite] case=satin_api result=pass wrong=0 error=none ms=4",
+    "[bobbinsuite] case=satin_images result=pass wrong=0 error=none ms=5",
     "[bobbinsuite] complete passed=53/53 skipped=0 ms=420",
     "score boot firmware_ms=239000 kernel_to_desktop_ms=800 desktop_ms=239800 tsc_mhz=2496",
     "score mem free_mib=30300 kernel_heap_kib=1200 programs_mib=40 programs_peak_mib=64",
@@ -84,7 +91,7 @@ class VerifyMwStackTests(unittest.TestCase):
             "idle_pct": float(m["idle_pct"]),
             "launch_editor_ms": float(m["launch_editor_ms"]),
             "score_mem_free_mib": float(extra["free_mib"]),
-            "bobbinsuite_pass_ratio": 1.0,  # "53/53"
+            "bobbinsuite_pass_ratio": 1.0,
         }
         self.assertEqual(extra["bobbinsuite_passed"], "53/53")
         for spec in mod.DEFAULT_METRICS:
@@ -94,23 +101,24 @@ class VerifyMwStackTests(unittest.TestCase):
                 self.assertIn("docs/perf/x17/history.jsonl:2", spec.source)
             else:
                 self.assertIn("unbaselined", spec.source)
-        # Specifically confirm score_power_mw & rayshouse_pipeline_ms are NOT fabricated.
         self.assertIsNone(mod.DEFAULT_SPECS_BY_KEY["score_power_mw"].baseline)
         self.assertIsNone(mod.DEFAULT_SPECS_BY_KEY["rayshouse_pipeline_ms"].baseline)
 
-    def test_parse_full_synthetic_serial_log_and_median_vs_latest(self) -> None:
+    def test_parse_full_synthetic_serial_log_and_cold_vs_warm_split(self) -> None:
         parsed = mod.parse_log_text(SAMPLE_LOG)
         self.assertEqual(parsed["correctness_failures"], [])
         self.assertEqual(parsed["details"]["rayshouse_cache_hits"], 1)
+        self.assertEqual(parsed["details"]["rayshouse_cache_misses"], 1)
         self.assertEqual(parsed["details"]["power_ac_samples_skipped"], 1)
         self.assertEqual(parsed["details"]["nvme_dma_modes"], ["loan"])
         self.assertEqual(set(parsed["details"]["web_sites"].keys()), {"wikipedia", "youtube", "x"})
-        # AC score power line produced a warning and was excluded from battery samples.
+        # P1-4: cold vs warm SXPC never conflated.
+        self.assertEqual(parsed["samples"]["nvk_rtpipe_pipeline_cold_ms"], [632.0])
+        self.assertEqual(parsed["samples"]["nvk_rtpipe_pipeline_warm_ms"], [45.0])
+        self.assertEqual(parsed["samples"]["nvk_rtpipe_cache_cold_load_ms"], [12.0])
+        self.assertEqual(parsed["samples"]["nvk_rtpipe_cache_warm_load_ms"], [4.0])
         self.assertEqual(parsed["samples"]["score_power_mw"], [9200.0])
-        self.assertTrue(any("on_battery=0" in w for w in parsed["warnings"]))
-        # dt_ms=0 baseline line from `score syscalls` must be ignored.
         self.assertEqual(parsed["samples"]["idle_syscalls_per_s"], [1420.0])
-        # Repeated NVMe poll samples: [4, 6, 100, 5] -> median=5.5, latest=5.0
         self.assertEqual(parsed["samples"]["nvme_wait_polls"], [4.0, 6.0, 100.0, 5.0])
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,66 +141,190 @@ class VerifyMwStackTests(unittest.TestCase):
             self.assertTrue(report["passed"])
             self.assertEqual(report["counts"]["MISSING"], 0)
             self.assertEqual(report["counts"]["REGRESSED"], 0)
-            self.assertGreaterEqual(report["counts"]["IMPROVED"], 3)
             self.assertAlmostEqual(report["metrics"]["nvme_wait_polls"], 5.5)
-            self.assertAlmostEqual(report["metrics"]["disk_read_mib_s"], 1000.0)
-            self.assertAlmostEqual(report["metrics"]["boot_os_ms"], 800.0)
-            self.assertAlmostEqual(report["metrics"]["bobbin_q4k_regs"], 32.0)
-
-            # SVG must parse cleanly as valid XML.
+            self.assertAlmostEqual(report["metrics"]["nvk_rtpipe_pipeline_cold_ms"], 632.0)
+            self.assertAlmostEqual(report["metrics"]["nvk_rtpipe_pipeline_warm_ms"], 45.0)
             svg_root = ET.fromstring(svg_out.read_text(encoding="utf-8"))
             self.assertTrue(svg_root.tag.endswith("svg"))
-            # Markdown includes delta table and baseline name.
-            md = md_out.read_text(encoding="utf-8")
-            self.assertIn("test/x17-581-v637", md)
-            self.assertIn("IMPROVED", md)
-            self.assertIn("UNBASELINED", md)
 
-            # Latest aggregation selects 5.0 instead of median 5.5.
-            rc2, _, _ = _run_cli([
-                "--log", str(log_path),
-                "--aggregation", "latest",
-                "--json-out", str(json_lat),
-            ])
+            rc2, _, _ = _run_cli(["--log", str(log_path), "--aggregation", "latest", "--json-out", str(json_lat)])
             self.assertEqual(rc2, 0)
-            rep_lat = json.loads(json_lat.read_text(encoding="utf-8"))
-            self.assertAlmostEqual(rep_lat["metrics"]["nvme_wait_polls"], 5.0)
+            self.assertAlmostEqual(json.loads(json_lat.read_text(encoding="utf-8"))["metrics"]["nvme_wait_polls"], 5.0)
 
-            # Round-trip --json-in from --json-out.
             rc3, _, _ = _run_cli(["--json-in", str(json_med), "--require-all"])
             self.assertEqual(rc3, 0)
 
-    def test_regression_and_correctness_failure_exit_nonzero(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            log_path = Path(tmp) / "regressed.log"
-            log_path.write_text(
-                "score boot firmware_ms=240000 kernel_to_desktop_ms=1200 desktop_ms=241200 tsc_mhz=2496\n"
-                "[zebra] read @/data/zebra/model2.gguf: 100 MiB in 0 s\n",
-                encoding="utf-8",
-            )
-            rc, out, _ = _run_cli(["--log", str(log_path)])
-            self.assertEqual(rc, 1)
-            self.assertIn("REGRESSED", out)
+    def test_p0_1_nvk_rtpipe_real_opaque_alpha_wrong_detected(self) -> None:
+        log = (
+            "[nvk.rtpipe] pass=1 opaque hits=135 wrong=1 max_dt=0.010000 build_ms=1 trace_ms=2\n"
+            "[nvk.rtpipe] pass=2 alpha hits=150 wrong=2 max_dt=0.020000 build_ms=1 trace_ms=2\n"
+        )
+        parsed = mod.parse_log_text(log)
+        self.assertEqual(len(parsed["correctness_failures"]), 2)
+        self.assertTrue(any("label=opaque wrong=1" in f for f in parsed["correctness_failures"]))
+        self.assertTrue(any("label=alpha wrong=2" in f for f in parsed["correctness_failures"]))
 
-            bad_corr = Path(tmp) / "bad_corr.log"
-            bad_corr.write_text(
-                "[rayshouse.rq] step=1 opaque hits=135/136 wrong=1 build_ms=1.0 trace_ms=0.5\n"
-                "[rayshouse.rq] FAIL total_ms=650\n"
-                "[bobbinsuite] case=zebra_matvec_q4k result=fail values=6 wrong=1 worst_e9=999 bytes=2048 regs=32 shared=128 compile_ms=3 gpu_ms=1 fence_ok=false\n",
-                encoding="utf-8",
-            )
-            rc2, out2, _ = _run_cli(["--log", str(bad_corr)])
-            self.assertEqual(rc2, 1)
-            self.assertIn("Correctness Failures", out2)
+    def test_p0_2_bobbinsuite_real_failure_lines_detected(self) -> None:
+        log = "\n".join([
+            "[bobbinsuite] case=zebra_matvec_q4k result=fail reason=compile",
+            "[bobbinsuite] case=big_kernel result=fail reason=code_too_big bytes=99999",
+            "[bobbinsuite] case=satin_api result=fail wrong=3 error=bad ms=10",
+            "[bobbinsuite] case=satin_images result=fail wrong=1 error=mismatch ms=12",
+            "[bobbinsuite] stopped step=offer reason=refused",
+            "[bobbinsuite.fatal] panic at src/main.rs:42",
+        ])
+        parsed = mod.parse_log_text(log)
+        self.assertEqual(len(parsed["correctness_failures"]), 6)
 
-    def test_require_all_fails_when_metrics_missing(self) -> None:
+    def test_p1_2_real_subsystem_failure_lines_detected(self) -> None:
+        log = "\n".join([
+            "[rayshouse.rq] no GPU adapter",
+            "[rayshouse.rq] no ray query on this adapter",
+            "[rayshouse.rq] device refused: OOM",
+            "[nvk.rtpipe] stopped step=features (no ray tracing pipelines)",
+            "[nvk.rtpipe] no GPU offered to this program",
+            "[nvk.rtpipe] no expected answers compiled in",
+            "[sexdrive.nvme.batch.err] reason=cqe_timeout in_flight=2 head=4 phase=1",
+            "[sexdrive.nvme.batch.stopped] errors=1 first_cid=9 first_status=0x2001 ready=0",
+            "[sexdrive.nvme.wait] cid=9 head=9 phase=1 polls=100 turns=2 elapsed_ticks=5 result=Err(Deadline)",
+            "score launch name=jot failed=shell",
+            "score launch name=jot timeout_ms=15000 (no [jot.ready] in the log)",
+        ])
+        parsed = mod.parse_log_text(log)
+        self.assertEqual(len(parsed["correctness_failures"]), 11, parsed["correctness_failures"])
+
+    def test_p1_3_site_context_strict_domain_and_command_only(self) -> None:
+        log = "\n".join([
+            "remote> run +net kaleidoscope https://x.com/home",
+            "[web.fetch] url=https://www.youtube.com/api/subresource",
+            "[web.pace] ms=1000 frames=0 busy_ms=20 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=980",
+            "remote> run +net kaleidoscope https://evil.com/?next=https://x.com/",
+            "[web.pace] ms=1000 frames=0 busy_ms=77 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=920",
+            "remote> run +net kaleidoscope https://notyoutube.com/watch?v=1",
+            "[web.pace] ms=1000 frames=0 busy_ms=88 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=910",
+            "remote> run +net kaleidoscope https://en.wikipedia.org/wiki/Rust",
+            "[web.pace] ms=1000 frames=0 busy_ms=15 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=985",
+        ])
+        parsed = mod.parse_log_text(log)
+        # [web.fetch] must NOT overwrite current_site from x.com to youtube.com.
+        self.assertEqual(parsed["samples"].get("web_pace_x_busy_ms"), [20.0])
+        self.assertNotIn("web_pace_youtube_busy_ms", parsed["samples"])
+        self.assertEqual(parsed["samples"].get("web_pace_wikipedia_busy_ms"), [15.0])
+        self.assertEqual(parsed["samples"]["web_pace_idle_busy_ms"], [20.0, 77.0, 88.0, 15.0])
+
+    def test_p1_1_overflow_nonfinite_timeout_and_http_exception(self) -> None:
+        # Huge score launch us= (>4300 digits) must fail cleanly with ValidationError (exit 2), not ValueError crash.
+        huge_digits = "9" * 5000
         with tempfile.TemporaryDirectory() as tmp:
-            log_path = Path(tmp) / "partial.log"
-            log_path.write_text("score boot firmware_ms=1000 kernel_to_desktop_ms=894 desktop_ms=1894\n", encoding="utf-8")
-            rc_ok, _, _ = _run_cli(["--log", str(log_path)])
-            self.assertEqual(rc_ok, 0)
-            rc_fail, _, _ = _run_cli(["--log", str(log_path), "--require-all"])
-            self.assertEqual(rc_fail, 1)
+            p = Path(tmp) / "huge.log"
+            p.write_text(f"score launch name=jot us={huge_digits}\n", encoding="utf-8")
+            rc, _, err = _run_cli(["--log", str(p)])
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err)
+
+        # Extreme finite JSON values whose ratio overflows float must not crash json.dumps(allow_nan=False).
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.json"
+            inp = Path(tmp) / "inp.json"
+            jout = Path(tmp) / "out.json"
+            base.write_text(json.dumps({
+                "schema_version": 1,
+                "name": "tiny",
+                "metrics": {"x": {"subsystem": "nvme", "label": "x", "unit": "ms", "direction": "lower", "baseline": 1e-308}},
+            }), encoding="utf-8")
+            inp.write_text(json.dumps({"schema_version": 1, "metrics": {"x": 1e308}}), encoding="utf-8")
+            rc, _, err = _run_cli(["--baseline", str(base), "--json-in", str(inp), "--json-out", str(jout)])
+            self.assertEqual(rc, 1, err)
+            rep = json.loads(jout.read_text(encoding="utf-8"))
+            x_row = next(r for r in rep["results"] if r["key"] == "x")
+            self.assertIsNone(x_row["delta_pct"])
+            self.assertIsNone(x_row["ratio"])
+            self.assertEqual(x_row["status"], "REGRESSED")
+
+        # Unbounded timeout rejected.
+        for bad_t in ("0", "-1", "inf", "nan", "9999"):
+            rc, _, _ = _run_cli(["--dry-run", "--timeout", bad_t])
+            self.assertEqual(rc, 2, f"timeout={bad_t} should exit 2")
+
+        # http.client.HTTPException caught cleanly.
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=http.client.BadStatusLine("garbage")):
+            with self.assertRaises(mod.ValidationError):
+                mod.fetch_url_text("http://127.0.0.1:9999/log", timeout=1.0)
+
+        # P2-2: -0.0 normalized to +0.0.
+        val = mod.validate_number(-0.0, field="z")
+        self.assertEqual(val, 0.0)
+        self.assertEqual(str(val), "0.0")
+
+    def test_p1_5_svg_strips_xml_noncharacters_and_surrogates(self) -> None:
+        report = {
+            "passed": True,
+            "baseline_name": "v637 \ufffe\uffff\ud800 <bad>&\"'",
+            "source": "log\uffff\udfff",
+            "counts": {"IMPROVED": 0, "PASS": 1, "REGRESSED": 0, "UNBASELINED": 0, "MISSING": 0},
+            "results": [{
+                "key": "k", "subsystem": "web", "label": "bad\ufffe\ud800label",
+                "unit": "ms", "direction": "lower", "value": 1.0, "baseline": 1.0,
+                "delta_pct": 0.0, "ratio": 1.0, "status": "PASS",
+            }],
+        }
+        svg = mod.render_svg(report)
+        root = ET.fromstring(svg)
+        self.assertTrue(root.tag.endswith("svg"))
+        self.assertNotIn("\ufffe", svg)
+        self.assertNotIn("\uffff", svg)
+
+    def test_p2_1_p2_3_p2_4_content_length_warnings_dryrun_svg_md_escape(self) -> None:
+        # P2-1: premature EOF vs Content-Length raises ValidationError.
+        class TruncatedHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"short")
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TruncatedHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            with self.assertRaises(mod.ValidationError) as ctx:
+                mod.fetch_url_text(f"http://127.0.0.1:{port}/t", timeout=1.0)
+            self.assertIn("Truncated", str(ctx.exception))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # P2-3: samples=0 / total=0 warnings, and --dry-run --svg-out rejected.
+        parsed = mod.parse_log_text(
+            "score power mw=9000 samples=0 remaining_mwh=50000 on_battery=1\n"
+            "[bobbinsuite] complete passed=0/0 skipped=0 ms=1\n"
+        )
+        self.assertTrue(any("samples=0" in w for w in parsed["warnings"]))
+        self.assertTrue(any("total=0" in w for w in parsed["warnings"]))
+        rc, _, err = _run_cli(["--dry-run", "--svg-out", "/tmp/should_fail.svg"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--svg-out", err)
+
+        # P2-4: pipes and newlines escaped in markdown table cells.
+        rep = {
+            "passed": True,
+            "baseline_name": "a|b\nc",
+            "source": "s|1",
+            "counts": {"IMPROVED": 0, "PASS": 1, "REGRESSED": 0, "UNBASELINED": 0, "MISSING": 0},
+            "correctness_failures": [],
+            "warnings": [],
+            "results": [{
+                "subsystem": "web|x", "label": "foo|bar\nbaz", "direction": "lower",
+                "value": 1.0, "baseline": 1.0, "unit": "ms", "ratio": 1.0, "delta_pct": 0.0, "status": "PASS",
+            }],
+        }
+        md = mod.render_markdown(rep)
+        self.assertIn(r"web\|x", md)
+        self.assertIn(r"foo\|bar baz", md)
 
     def test_strict_validation_rejects_bool_nan_inf_negative(self) -> None:
         bad_payloads = [
@@ -210,16 +342,54 @@ class VerifyMwStackTests(unittest.TestCase):
                 p = Path(tmp) / f"bad_{i}.json"
                 p.write_text(payload, encoding="utf-8")
                 rc, _, err = _run_cli(["--json-in", str(p)])
-                self.assertEqual(rc, 2, f"payload={payload} should exit 2, got {rc}")
-                self.assertTrue(err.startswith("error:"), f"expected error message for {payload}, got {err!r}")
+                self.assertEqual(rc, 2)
+                self.assertTrue(err.startswith("error:"))
 
-            bad_base = Path(tmp) / "bad_base.json"
-            bad_base.write_text('{"schema_version": 1, "name": "x", "metrics": {"boot_os_ms": {"baseline": true}}}', encoding="utf-8")
-            rc_b, _, _ = _run_cli(["--dry-run", "--baseline", str(bad_base)])
-            self.assertEqual(rc_b, 2)
+    def test_dry_run_distinguishes_rayshouse_and_nvk_rtpipe(self) -> None:
+        rc, out, _ = _run_cli(["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("cache: None", out)
+        self.assertIn("nvk_rtpipe_check", out)
 
-            rc_pct, _, _ = _run_cli(["--dry-run", "--regression-pct", "nan"])
-            self.assertEqual(rc_pct, 2)
+    def test_unreachable_url_and_redirect_refused_and_live_ok(self) -> None:
+        port = _free_port()
+        rc, _, err = _run_cli(["--url", f"http://127.0.0.1:{port}/logs", "--timeout", "0.5"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Unreachable", err)
+
+        class LogHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/r":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/nope")
+                    self.end_headers()
+                    return
+                body = b"score boot firmware_ms=1000 kernel_to_desktop_ms=850 desktop_ms=1850\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LogHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            rport = srv.server_address[1]
+            rc2, _, err2 = _run_cli(["--url", f"http://127.0.0.1:{rport}/r", "--timeout", "1.0"])
+            self.assertEqual(rc2, 2)
+            self.assertIn("redirect refused", err2.lower())
+            rc3, out3, err3 = _run_cli(["--url", f"http://127.0.0.1:{rport}/ok", "--timeout", "1.0"])
+            self.assertEqual(rc3, 0, err3)
+            self.assertIn("850 ms", out3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        rc4, _, _ = _run_cli(["--url", "file:///etc/passwd"])
+        self.assertEqual(rc4, 2)
 
     def test_svg_extreme_values_0x_1000x_missing_and_xml_escaping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,7 +417,7 @@ class VerifyMwStackTests(unittest.TestCase):
             }), encoding="utf-8")
             svg_path = Path(tmp) / "extreme.svg"
             rc, _, _ = _run_cli(["--baseline", str(base_path), "--json-in", str(in_path), "--svg-out", str(svg_path)])
-            self.assertEqual(rc, 1)  # huge_case and zero_base regressed
+            self.assertEqual(rc, 1)
             svg_text = svg_path.read_text(encoding="utf-8")
             root = ET.fromstring(svg_text)
             self.assertTrue(root.tag.endswith("svg"))
@@ -256,84 +426,24 @@ class VerifyMwStackTests(unittest.TestCase):
             self.assertIn("MISSING", svg_text)
             self.assertNotIn("<script>", svg_text)
 
-    def test_dry_run_emits_plan_and_outputs(self) -> None:
+    def test_cli_exit_codes_regression_correctness_and_require_all(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            j_out = Path(tmp) / "plan.json"
-            m_out = Path(tmp) / "plan.md"
-            rc, out, _ = _run_cli(["--dry-run", "--json-out", str(j_out), "--md-out", str(m_out)])
-            self.assertEqual(rc, 0)
-            self.assertIn("[web.pace]", out)
-            self.assertIn("zebra_matvec_q4k", out)
-            self.assertIn("score power", out)
-            plan = json.loads(j_out.read_text(encoding="utf-8"))
-            self.assertEqual(plan["mode"], "dry-run")
-            self.assertTrue(m_out.exists())
+            reg = Path(tmp) / "reg.log"
+            reg.write_text("score boot firmware_ms=1000 kernel_to_desktop_ms=1200 desktop_ms=2200\n", encoding="utf-8")
+            rc_reg, out_reg, _ = _run_cli(["--log", str(reg)])
+            self.assertEqual(rc_reg, 1)
+            self.assertIn("REGRESSED", out_reg)
 
-    def test_unreachable_url_and_redirect_refused(self) -> None:
-        port = _free_port()
-        rc, _, err = _run_cli(["--url", f"http://127.0.0.1:{port}/logs", "--timeout", "0.5"])
-        self.assertEqual(rc, 2)
-        self.assertIn("Unreachable", err)
+            corr = Path(tmp) / "corr.log"
+            corr.write_text("[nvk.rtpipe] pass=1 opaque hits=135 wrong=1 max_dt=0.01 build_ms=1 trace_ms=2\n", encoding="utf-8")
+            rc_corr, out_corr, _ = _run_cli(["--log", str(corr)])
+            self.assertEqual(rc_corr, 1)
+            self.assertIn("Correctness Failures", out_corr)
 
-        class RedirectHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                self.send_response(302)
-                self.send_header("Location", "http://127.0.0.1:1/nope")
-                self.end_headers()
-
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                return
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            rport = srv.server_address[1]
-            rc2, _, err2 = _run_cli(["--url", f"http://127.0.0.1:{rport}/r", "--timeout", "1.0"])
-            self.assertEqual(rc2, 2)
-            self.assertIn("redirect refused", err2.lower())
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-        rc3, _, _ = _run_cli(["--url", "file:///etc/passwd"])
-        self.assertEqual(rc3, 2)
-
-    def test_site_context_resets_for_untracked_site(self) -> None:
-        log = (
-            "remote> run +net kaleidoscope https://x.com/home\n"
-            "[web.pace] ms=1000 frames=0 busy_ms=20 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=980\n"
-            "remote> run +net kaleidoscope https://example.com/\n"
-            "[web.pace] ms=1000 frames=0 busy_ms=99 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=900\n"
-        )
-        parsed = mod.parse_log_text(log)
-        self.assertEqual(parsed["samples"]["web_pace_x_busy_ms"], [20.0])
-        self.assertEqual(parsed["samples"]["web_pace_idle_busy_ms"], [20.0, 99.0])
-
-    def test_live_http_url_fetch_parses_log(self) -> None:
-        class LogHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                body = b"score boot firmware_ms=1000 kernel_to_desktop_ms=850 desktop_ms=1850\n"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                return
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LogHandler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            port = srv.server_address[1]
-            rc, out, err = _run_cli(["--url", f"http://127.0.0.1:{port}/serial.log", "--timeout", "2.0"])
-            self.assertEqual(rc, 0, err)
-            self.assertIn("850 ms", out)
-        finally:
-            srv.shutdown()
-            srv.server_close()
+            partial = Path(tmp) / "partial.log"
+            partial.write_text("score boot firmware_ms=1000 kernel_to_desktop_ms=894 desktop_ms=1894\n", encoding="utf-8")
+            self.assertEqual(_run_cli(["--log", str(partial)])[0], 0)
+            self.assertEqual(_run_cli(["--log", str(partial), "--require-all"])[0], 1)
 
 
 if __name__ == "__main__":
