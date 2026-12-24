@@ -13,6 +13,13 @@
 
 use alloc::vec::Vec;
 
+#[path = "elastic_cache.rs"]
+#[allow(dead_code)]
+mod elastic_cache;
+
+#[allow(unused_imports)]
+pub use elastic_cache::{ElasticTelemetry, RamSnapshot};
+
 /// Maximum number of cached program images in the fixed slot table.
 pub const MAX_SLOTS: usize = 8;
 
@@ -37,7 +44,9 @@ pub const GROWN_HEAP_HIGH_BYTES: usize = 16 * 1024 * 1024;
 /// Computes a safe program-image cache byte budget for `sexfiles`'s heap state.
 ///
 /// Never allocates under memory pressure or on the ungrown 128 KiB fixed ELF heap.
-pub const fn budget_for_heap(
+/// On SexOS (`target_os = "none"`), scales elastically from live machine RAM when
+/// the service arena has grown.
+pub fn budget_for_heap(
     heap_total_bytes: usize,
     heap_free_bytes: usize,
     arena_grown: bool,
@@ -45,6 +54,14 @@ pub const fn budget_for_heap(
 ) -> usize {
     if pressure > 0 || !arena_grown || heap_total_bytes <= FIXED_HEAP_BYTES {
         return 0;
+    }
+    if let Some(ram) = elastic_cache::probe_system_ram(heap_total_bytes as u64) {
+        let (_slots, bytes) = elastic_cache::program_cache_ceiling(
+            ram.total_ram_bytes,
+            ram.free_ram_bytes,
+            pressure.min(u8::MAX as u64) as u8,
+        );
+        return bytes;
     }
     if heap_free_bytes < GROWN_HEAP_MIN_FREE {
         return 0;
@@ -118,32 +135,81 @@ pub struct CacheStats {
     pub entries: usize,
 }
 
-/// Bounded in-RAM LRU cache of ELF program images.
+/// Elastic in-RAM LRU cache of ELF program images.
 pub struct ProgramCache {
-    slots: [Option<Slot>; MAX_SLOTS],
+    slots: Vec<Slot>,
     used_bytes: usize,
     max_bytes: usize,
+    max_slots: usize,
+    elastic: bool,
     clock: u64,
     hits: u64,
     misses: u64,
     inserts: u64,
     evictions: u64,
     invalidations: u64,
+    telemetry: ElasticTelemetry,
 }
 
 impl ProgramCache {
     /// Creates a new cache with the given hard byte budget (`0` = disabled pass-through).
     pub const fn new(max_bytes: usize) -> Self {
         Self {
-            slots: [const { None }; MAX_SLOTS],
+            slots: Vec::new(),
             used_bytes: 0,
             max_bytes,
+            max_slots: MAX_SLOTS,
+            elastic: max_bytes > 0,
             clock: 0,
             hits: 0,
             misses: 0,
             inserts: 0,
             evictions: 0,
             invalidations: 0,
+            telemetry: ElasticTelemetry {
+                current_ceiling: max_bytes,
+                current_slots_ceiling: MAX_SLOTS,
+                active_capacity: max_bytes,
+                active_used: 0,
+                shrinks: 0,
+                grows: 0,
+                oom_fallbacks: 0,
+                dirty_retained_on_shrink: 0,
+                peak_capacity: max_bytes,
+                peak_used: 0,
+                last_pressure: 0,
+            },
+        }
+    }
+
+    /// Creates an elastic program cache with explicit `(max_slots, max_bytes)` ceilings.
+    #[allow(dead_code)]
+    pub const fn new_elastic(max_slots: usize, max_bytes: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            used_bytes: 0,
+            max_bytes,
+            max_slots,
+            elastic: true,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            evictions: 0,
+            invalidations: 0,
+            telemetry: ElasticTelemetry {
+                current_ceiling: max_bytes,
+                current_slots_ceiling: max_slots,
+                active_capacity: max_bytes,
+                active_used: 0,
+                shrinks: 0,
+                grows: 0,
+                oom_fallbacks: 0,
+                dirty_retained_on_shrink: 0,
+                peak_capacity: max_bytes,
+                peak_used: 0,
+                last_pressure: 0,
+            },
         }
     }
 
@@ -153,10 +219,15 @@ impl ProgramCache {
         self.max_bytes
     }
 
+    /// Returns the configured slot ceiling.
+    #[allow(dead_code)]
+    pub const fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
     /// Returns current cache counters and occupancy.
     #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats {
-        let entries = self.slots.iter().filter(|s| s.is_some()).count();
         CacheStats {
             hits: self.hits,
             misses: self.misses,
@@ -165,7 +236,66 @@ impl ProgramCache {
             invalidations: self.invalidations,
             used_bytes: self.used_bytes,
             max_bytes: self.max_bytes,
-            entries,
+            entries: self.slots.len(),
+        }
+    }
+
+    /// Returns real elastic cache telemetry (ceilings, shrinks, grows, OOM fallbacks, peaks).
+    #[allow(dead_code)]
+    pub fn elastic_stats(&self) -> ElasticTelemetry {
+        ElasticTelemetry {
+            active_capacity: self.max_bytes,
+            active_used: self.used_bytes,
+            ..self.telemetry
+        }
+    }
+
+    /// Applies an updated `(max_slots, max_bytes)` ceiling, evicting LRU entries immediately
+    /// when shrinking below current usage.
+    #[allow(dead_code)]
+    pub fn apply_ceiling(&mut self, max_slots: usize, max_bytes: usize) {
+        self.elastic = true;
+        let shrank = max_bytes < self.max_bytes || max_slots < self.max_slots;
+        let grew = max_bytes > self.max_bytes || max_slots > self.max_slots;
+        self.max_slots = max_slots;
+        self.max_bytes = max_bytes;
+        self.telemetry.current_ceiling = max_bytes;
+        self.telemetry.current_slots_ceiling = max_slots;
+        self.telemetry.peak_capacity = self.telemetry.peak_capacity.max(max_bytes);
+        if grew {
+            self.telemetry.grows = self.telemetry.grows.saturating_add(1);
+        }
+        if shrank {
+            while self.used_bytes > self.max_bytes || self.slots.len() > self.max_slots {
+                if !self.evict_lru() {
+                    break;
+                }
+            }
+            self.slots.shrink_to_fit();
+            self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
+        }
+    }
+
+    /// Applies a system RAM snapshot `(total_ram_bytes, free_ram_bytes, pressure)`,
+    /// shrinking immediately if `pressure > 0`.
+    #[allow(dead_code)]
+    pub fn apply_ram_snapshot(&mut self, total_ram_bytes: u64, free_ram_bytes: u64, pressure: u8) {
+        self.telemetry.last_pressure = pressure;
+        let (slots, bytes) =
+            elastic_cache::program_cache_ceiling(total_ram_bytes, free_ram_bytes, pressure);
+        self.apply_ceiling(slots, bytes);
+    }
+
+    fn refresh_from_system(&mut self) {
+        if !self.elastic {
+            return;
+        }
+        #[cfg(target_os = "none")]
+        let heap_total = sex_rt::heap_usage().total as u64;
+        #[cfg(not(target_os = "none"))]
+        let heap_total = 0u64;
+        if let Some(ram) = elastic_cache::probe_system_ram(heap_total) {
+            self.apply_ram_snapshot(ram.total_ram_bytes, ram.free_ram_bytes, ram.pressure);
         }
     }
 
@@ -175,7 +305,8 @@ impl ProgramCache {
     /// - `Some(Ok(len))`: cache hit, `len` bytes copied into `out[..len]`.
     /// - `Some(Err(()))`: cache hit, but `out` is too small for the cached image (`TOO_LARGE`).
     pub fn get_path(&mut self, path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
-        if self.max_bytes == 0 {
+        self.refresh_from_system();
+        if self.max_bytes == 0 || self.max_slots == 0 {
             return None;
         }
         let Some(key) = CacheKey::from_path(path) else {
@@ -187,7 +318,8 @@ impl ProgramCache {
 
     /// Inserts or replaces a VFS program image in the cache. Returns `true` if cached.
     pub fn put_path(&mut self, path: &[u8], data: &[u8]) -> bool {
-        if self.max_bytes == 0 {
+        self.refresh_from_system();
+        if self.max_bytes == 0 || self.max_slots == 0 {
             return false;
         }
         let Some(key) = CacheKey::from_path(path) else {
@@ -205,7 +337,8 @@ impl ProgramCache {
         expected_hash: u64,
         out: &mut [u8],
     ) -> Option<Result<usize, ()>> {
-        if self.max_bytes == 0 {
+        self.refresh_from_system();
+        if self.max_bytes == 0 || self.max_slots == 0 {
             return None;
         }
         self.get_key(CacheKey::Store(name), Some((expected_len as usize, expected_hash)), out)
@@ -213,7 +346,8 @@ impl ProgramCache {
 
     /// Inserts or replaces a verified disk-store program image in the cache.
     pub fn put_store(&mut self, name: [u64; 2], hash: u64, data: &[u8]) -> bool {
-        if self.max_bytes == 0 {
+        self.refresh_from_system();
+        if self.max_bytes == 0 || self.max_slots == 0 {
             return false;
         }
         self.put_key(CacheKey::Store(name), hash, data)
@@ -226,14 +360,15 @@ impl ProgramCache {
             return 0;
         }
         let mut removed = 0usize;
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.as_ref() {
-                if entry.key.matches_path_or_prefix(path) {
-                    self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
-                    *slot = None;
-                    self.invalidations += 1;
-                    removed += 1;
-                }
+        let mut i = 0usize;
+        while i < self.slots.len() {
+            if self.slots[i].key.matches_path_or_prefix(path) {
+                let entry = self.slots.swap_remove(i);
+                self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
+                self.invalidations += 1;
+                removed += 1;
+            } else {
+                i += 1;
             }
         }
         removed
@@ -246,28 +381,22 @@ impl ProgramCache {
             return false;
         }
         let key = CacheKey::Store(name);
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.as_ref() {
-                if entry.key == key {
-                    self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
-                    *slot = None;
-                    self.invalidations += 1;
-                    return true;
-                }
-            }
+        if let Some(i) = self.slots.iter().position(|entry| entry.key == key) {
+            let entry = self.slots.swap_remove(i);
+            self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
+            self.invalidations += 1;
+            return true;
         }
         false
     }
 
     /// Drops all cached program images and releases their backing buffers (e.g. on OTA or remount).
     pub fn clear(&mut self) {
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.take() {
-                self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
-                self.invalidations += 1;
-            }
-        }
+        let count = self.slots.len() as u64;
+        self.slots.clear();
+        self.slots.shrink_to_fit();
         self.used_bytes = 0;
+        self.invalidations = self.invalidations.saturating_add(count);
     }
 
     fn tick(&mut self) -> u64 {
@@ -283,25 +412,22 @@ impl ProgramCache {
     ) -> Option<Result<usize, ()>> {
         let mut stale_idx = None;
         let mut hit_idx = None;
-        for (i, slot) in self.slots.iter().enumerate() {
-            if let Some(entry) = slot.as_ref() {
-                if entry.key == key {
-                    if let Some((expected_len, expected_hash)) = verify {
-                        if entry.data.len() != expected_len || entry.hash != expected_hash {
-                            stale_idx = Some(i);
-                            break;
-                        }
+        for (i, entry) in self.slots.iter().enumerate() {
+            if entry.key == key {
+                if let Some((expected_len, expected_hash)) = verify {
+                    if entry.data.len() != expected_len || entry.hash != expected_hash {
+                        stale_idx = Some(i);
+                        break;
                     }
-                    hit_idx = Some(i);
-                    break;
                 }
+                hit_idx = Some(i);
+                break;
             }
         }
         if let Some(i) = stale_idx {
-            if let Some(entry) = self.slots[i].take() {
-                self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
-                self.invalidations += 1;
-            }
+            let entry = self.slots.swap_remove(i);
+            self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
+            self.invalidations += 1;
             self.misses += 1;
             return None;
         }
@@ -310,7 +436,7 @@ impl ProgramCache {
             return None;
         };
         let now = self.tick();
-        let entry = self.slots[i].as_mut().unwrap();
+        let entry = &mut self.slots[i];
         entry.last_used = now;
         self.hits += 1;
         let len = entry.data.len();
@@ -323,23 +449,20 @@ impl ProgramCache {
 
     fn put_key(&mut self, key: CacheKey, hash: u64, data: &[u8]) -> bool {
         let len = data.len();
-        if len == 0 || len > self.max_bytes {
+        if len == 0 || len > self.max_bytes || self.max_slots == 0 {
             return false;
         }
 
         // Remove any existing entry for the same key first so its bytes are freed before budgeting.
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.as_ref() {
-                if entry.key == key {
-                    self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
-                    *slot = None;
-                    break;
-                }
-            }
+        if let Some(i) = self.slots.iter().position(|entry| entry.key == key) {
+            let entry = self.slots.swap_remove(i);
+            self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
         }
 
         // Evict least-recently-used entries until we have both byte room and a free slot.
-        while self.used_bytes + len > self.max_bytes || !self.slots.iter().any(|s| s.is_none()) {
+        while self.used_bytes.saturating_add(len) > self.max_bytes
+            || self.slots.len() >= self.max_slots
+        {
             if !self.evict_lru() {
                 return false;
             }
@@ -348,35 +471,36 @@ impl ProgramCache {
         // Allocate fallibly so OOM / fragmentation never panics sexfiles.
         let mut buf = Vec::new();
         if buf.try_reserve_exact(len).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
             return false;
         }
         buf.extend_from_slice(data);
+        if self.slots.try_reserve(1).is_err() {
+            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            return false;
+        }
 
         let now = self.tick();
-        let target = self.slots.iter_mut().find(|s| s.is_none()).unwrap();
-        *target = Some(Slot { key, hash, last_used: now, data: buf });
-        self.used_bytes += len;
+        self.slots.push(Slot { key, hash, last_used: now, data: buf });
+        self.used_bytes = self.used_bytes.saturating_add(len);
         self.inserts += 1;
+        self.telemetry.peak_used = self.telemetry.peak_used.max(self.used_bytes);
         true
     }
 
     fn evict_lru(&mut self) -> bool {
         let mut victim: Option<(usize, u64)> = None;
-        for (i, slot) in self.slots.iter().enumerate() {
-            if let Some(entry) = slot.as_ref() {
-                if victim.is_none_or(|(_, best_ts)| entry.last_used < best_ts) {
-                    victim = Some((i, entry.last_used));
-                }
+        for (i, entry) in self.slots.iter().enumerate() {
+            if victim.is_none_or(|(_, best_ts)| entry.last_used < best_ts) {
+                victim = Some((i, entry.last_used));
             }
         }
         let Some((idx, _)) = victim else {
             return false;
         };
-        if let Some(entry) = self.slots[idx].take() {
-            self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
-            self.evictions += 1;
-            return true;
-        }
-        false
+        let entry = self.slots.swap_remove(idx);
+        self.used_bytes = self.used_bytes.saturating_sub(entry.data.len());
+        self.evictions += 1;
+        true
     }
 }
