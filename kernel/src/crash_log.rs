@@ -63,9 +63,9 @@ unsafe fn pstore_page(virt: u64) -> &'static mut [u8] {
 pub fn init(hhdm: u64, pstore: bool) {
     let (mut id, mut r) = (unsafe { core::arch::x86_64::_rdtsc() }, 0u64);
     // RDRAND only where CPUID says it exists (leaf 1, ECX bit 30); otherwise the TSC alone.
-    if unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 30) != 0
-        && unsafe { core::arch::x86_64::_rdrand64_step(&mut r) } == 1
-    {
+    // As asm (Cranelift has no intrinsic); with carry clear the CPU leaves zero, so nothing is mixed in.
+    if unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 30) != 0 {
+        unsafe { core::arch::asm!("rdrand {}", out(reg) r, options(nomem, nostack)) };
         id ^= r;
     }
     BOOT_ID.store(id | 1, Ordering::Relaxed);

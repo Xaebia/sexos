@@ -317,25 +317,28 @@ pub fn init(fb: &limine::framebuffer::Framebuffer) {
 
 /// Pins a note under the title bar, above the scrolling log: what stopped last time.
 pub fn pin_note(lines: &[&[u8]]) {
-    with_screen(|s, fb| {
-        let start = s.top;
-        let n = lines.len().min(s.rows.saturating_sub(start + 4));
-        for (i, line) in lines[..n].iter().enumerate() {
-            fb.fill(
-                0,
-                4 + (start + i) as u32 * s.cell_h(),
-                fb.width,
-                s.cell_h(),
-                NOTE_BG,
-            );
-            s.write_row(fb, start + i, 1, line, BAR_FG, NOTE_BG);
-        }
-        s.top = start + n;
-        if s.row < s.top {
-            s.row = s.top;
-            s.col = 0;
-        }
-    });
+    if !SHOWING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut s = SCREEN.lock();
+    let Some(fb) = s.fb else { return };
+    let start = s.top;
+    let n = lines.len().min(s.rows.saturating_sub(start + 4));
+    for (i, line) in lines[..n].iter().enumerate() {
+        fb.fill(
+            0,
+            4 + (start + i) as u32 * s.cell_h(),
+            fb.width,
+            s.cell_h(),
+            NOTE_BG,
+        );
+        s.write_row(&fb, start + i, 1, line, BAR_FG, NOTE_BG);
+    }
+    s.top = start + n;
+    if s.row < s.top {
+        s.row = s.top;
+        s.col = 0;
+    }
 }
 
 /// Display has the framebuffer from here on; the log keeps going to memory only.
@@ -544,7 +547,7 @@ fn draw_stop(message: &[u8], core: u32, pd: u32, restart_in: u32) {
     row += 1;
     line(&mut s, &mut row, b"Last lines of the log:", STOP_DIM);
     let room = rows.saturating_sub(row + 2);
-    let mut tail = [0u8; crate::crash_log::TAIL_BYTES];
+    let mut tail = [0u8; 8192];
     let n = copy_tail(&LOG.lock(), &mut tail);
     let tail = &tail[..n];
     let lines = tail.split(|&b| b == b'\n').count();
@@ -608,17 +611,22 @@ fn rdtsc() -> u64 {
 fn wait_10ms() {
     let mut per = TSC_PER_10MS.load(Ordering::Relaxed);
     if per == 0 {
-        per = if let Some(hz) = crate::apic::cpu_clocks().tsc_hz {
-            (hz / 100).max(1)
+        if let Some(hz) = crate::apic::cpu_clocks().tsc_hz {
+            per = (hz / 100).max(1);
+            TSC_PER_10MS.store(per, Ordering::Relaxed);
         } else {
             let start = rdtsc();
-            if pit_10ms() {
+            let ok = pit_10ms();
+            per = if ok {
                 rdtsc().wrapping_sub(start).max(1)
             } else {
                 20_000_000
+            };
+            TSC_PER_10MS.store(per, Ordering::Relaxed);
+            if ok {
+                return;
             }
-        };
-        TSC_PER_10MS.store(per, Ordering::Relaxed);
+        }
     }
     let start = rdtsc();
     while rdtsc().wrapping_sub(start) < per {
