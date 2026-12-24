@@ -4140,5 +4140,5 @@ pub extern "C" fn _start() -> ! {
     sex_pdx::serial_record!("[sexdrive.boot.serving]");
     SERVING.store(true, Ordering::Relaxed);
     let mut next: Option<sex_pdx::PdxMessage> = None;
-    loop { service_next_request(&mut next); }
+    loop { service_next_request(&mut next); raid::look_at_second(); }
 }
