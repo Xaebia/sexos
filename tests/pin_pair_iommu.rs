@@ -300,7 +300,7 @@ impl IommuHarness {
         let bytes = frames.len() as u64 * PAGE;
         self.state_locks += 1;
         assert!(self.offers.put(
-            offer::Offer { client, va, bytes, lender: 0, access: DEVICE_WRITE },
+            offer::Offer::own(client, va, bytes, 0, DEVICE_WRITE),
             WINDOW_BYTES,
             DEVICE_READ | DEVICE_WRITE,
         ));

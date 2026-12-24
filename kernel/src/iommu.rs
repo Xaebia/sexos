@@ -96,7 +96,7 @@ impl Domain {
         pages.checked_mul(PAGE)?;
         let big = self.large.as_mut().filter(|_| large != Some(false))
             .and_then(|w| w.base.checked_add(w.bytes()).and_then(|_| w.take(pages)));
-        big.or_else(|| (large != Some(true)).then(|| self.window.base.checked_add(self.window.bytes()).and_then(|_| self.window.take(pages)))?)
+        big.or_else(|| (large != Some(true)).then_some(()).and_then(|_| self.window.base.checked_add(self.window.bytes())).and_then(|_| self.window.take(pages)))
     }
     fn give(&mut self, address: u64, pages: u64) {
         match &mut self.large { Some(w) if w.contains(address) => w.give(address, pages), _ => self.window.give(address, pages) };
