@@ -163,3 +163,10 @@ pub fn add(name: &str, kind: &str, hosts: &str, programs: &str, note: &str, valu
 }
 /// Settings' Keychain page: prunes an entry.
 pub fn prune(name: &str) -> Result<(), Error> { ok(call(name.as_bytes(), k::PRUNE, 0, name.len() as u64)?).map(|_| ()) }
+
+/// Settings' Keychain page: computes `(6-digit code, seconds remaining)` for a stored
+/// Base32 TOTP entry inside `sex_config::keychain` without exposing the secret.
+pub fn totp(name: &str) -> Result<(u32, u64), Error> {
+    let v = ok(call(name.as_bytes(), k::TOTP, 0, name.len() as u64)?)?;
+    Ok(((v & 0xFF_FFFF) as u32, v >> 24))
+}

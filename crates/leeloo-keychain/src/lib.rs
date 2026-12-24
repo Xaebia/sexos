@@ -438,5 +438,8 @@ impl Opener {
     }
 }
 
+#[cfg(feature = "kdbx")]
+pub mod kdbx4;
+
 #[cfg(test)]
 mod tests;

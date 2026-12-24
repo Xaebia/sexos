@@ -12,10 +12,12 @@ extern crate alloc;
 
 pub mod b64;
 pub mod compose;
+pub mod contacts;
 pub mod date;
 pub mod fixture;
 pub mod imap;
 pub mod message;
+pub mod oauth;
 pub mod outbox;
 pub mod search;
 pub mod smtp;
@@ -43,6 +45,15 @@ pub trait Conn {
     fn write_all(&mut self, data: &[u8]) -> Result<()>;
     /// Read at least one byte, blocking until some arrive. Returns 0 at end of stream.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+    /// Non-blocking read for event loops (IMAP IDLE): returns `Ok(None)` when no bytes
+    /// are ready yet, `Ok(Some(0))` at end of stream, or `Ok(Some(n))` with bytes read.
+    fn read_nonblocking(&mut self, _buf: &mut [u8]) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Upgrade a plaintext TCP connection to TLS in place (STARTTLS on IMAP 143 / SMTP 587).
+    fn start_tls(&mut self) -> Result<()> {
+        Err(Error::Refused("STARTTLS is not supported on this connection".into()))
+    }
     /// Send `data`, in which `{{secret NAME ...}}` stands for a Leeloo keychain value,
     /// with the value filled in by whoever holds it (on SexOS the network service, on
     /// the flow's checked TLS host only). The program never sees the value.
@@ -65,6 +76,19 @@ impl<C: Conn> Lines<C> {
         Ok(())
     }
 
+    /// Non-blocking fill for IDLE polling. Returns `true` if any bytes arrived.
+    pub fn try_fill(&mut self) -> Result<bool> {
+        let mut tmp = [0u8; 4096];
+        match self.conn.read_nonblocking(&mut tmp)? {
+            None => Ok(false),
+            Some(0) => Err(Error::Io),
+            Some(n) => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                Ok(true)
+            }
+        }
+    }
+
     /// One line without its CRLF.
     pub fn line(&mut self) -> Result<Vec<u8>> {
         loop {
@@ -76,6 +100,27 @@ impl<C: Conn> Lines<C> {
             if self.buf.len() > 1 << 20 { return Err(Error::Protocol("line too long".into())); }
             self.fill()?;
         }
+    }
+
+    /// Non-blocking line read: returns `Ok(None)` if no complete CRLF line is buffered yet.
+    pub fn try_line(&mut self) -> Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(i) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                let line = self.buf[..i].to_vec();
+                self.buf.drain(..i + 2);
+                return Ok(Some(line));
+            }
+            if self.buf.len() > 1 << 20 { return Err(Error::Protocol("line too long".into())); }
+            if !self.try_fill()? { return Ok(None); }
+        }
+    }
+
+    /// Reject trailing pipelined plaintext bytes before starting TLS (CVE-2021-33503 / STARTTLS buffering).
+    pub fn ensure_clean_starttls(&self) -> Result<()> {
+        if !self.buf.is_empty() {
+            return Err(Error::Protocol("unexpected pipelined data before STARTTLS".into()));
+        }
+        Ok(())
     }
 
     /// Exactly `n` bytes (an IMAP literal).
