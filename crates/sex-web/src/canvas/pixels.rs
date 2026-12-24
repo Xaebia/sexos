@@ -1,8 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{canvas_size, Canvases, Fonts, Surface, MAX_PIXELS, MAX_SIDE};
-use alloc::{boxed::Box, format, rc::Rc, vec, vec::Vec};
+use super::{canvas_size, premul_channel, CanvasKey, Canvases, Fonts, Surface, MAX_PIXELS, MAX_SIDE};
+use crate::Image;
+use alloc::{boxed::Box, rc::Rc, string::String, vec, vec::Vec};
 use core::cell::RefCell;
 use sex_js::Document;
+
+fn sync_canvas_slot(table: &mut Vec<(String, Rc<Image>)>, node: usize, image: &Rc<Image>) {
+    let key = CanvasKey::new(node);
+    let key_str = key.as_str();
+    match table.iter_mut().find(|(name, _)| name == key_str) {
+        Some((_, slot)) => {
+            if !Rc::ptr_eq(slot, image) {
+                *slot = Rc::clone(image);
+            }
+        }
+        None => table.push((String::from(key_str), Rc::clone(image))),
+    }
+}
 
 /// Synchronous script access and end-of-turn painting share the same page surfaces.
 #[derive(Default)]
@@ -57,23 +71,76 @@ impl PageCanvases {
     pub fn present(&self, fonts: &mut Fonts, doc: &mut Document) -> Vec<usize> {
         let mut canvases = self.surfaces.borrow_mut();
         let mut changed = core::mem::take(&mut *self.pending.borrow_mut());
-        for node in &changed {
-            let key = format!("canvas:{node}");
-            if let Some((_, image)) = doc.pictures.iter().find(|(name, _)| *name == key) {
-                match fonts.images.iter_mut().find(|(name, _)| *name == key) {
-                    Some(slot) => slot.1 = image.clone(),
-                    None => fonts.images.push((key, image.clone())),
+        for &node in &changed {
+            let key = CanvasKey::new(node);
+            let key_str = key.as_str();
+            if let Some((_, image)) = doc.pictures.iter().find(|(name, _)| name == key_str) {
+                sync_canvas_slot(&mut fonts.images, node, image);
+            }
+        }
+        let queue = core::mem::take(&mut doc.canvas_queue);
+        if !queue.is_empty() {
+            // Temporarily detach `doc.pictures`'s shared `Rc` handles for queued canvases
+            // that currently alias `fonts.images`, so `Canvases::publish` can succeed with
+            // `Rc::get_mut` and unpremultiply only the dirty rectangle in place (unless an
+            // external holder also retains the image).
+            let mut detached: Vec<(usize, usize)> = Vec::new();
+            let mut placeholder: Option<Rc<Image>> = None;
+            for &(node, _) in &queue {
+                if detached.iter().any(|&(_, n)| n == node) {
+                    continue;
+                }
+                let key = CanvasKey::new(node);
+                let key_str = key.as_str();
+                if let Some((_, font_img)) = fonts.images.iter().find(|(name, _)| name == key_str) {
+                    if let Some(doc_idx) = doc
+                        .pictures
+                        .iter()
+                        .position(|(name, img)| name == key_str && Rc::ptr_eq(img, font_img))
+                    {
+                        let empty = placeholder.get_or_insert_with(|| {
+                            Rc::new(Image {
+                                width: 0,
+                                height: 0,
+                                pixels: Vec::new(),
+                            })
+                        });
+                        doc.pictures[doc_idx].1 = Rc::clone(empty);
+                        detached.push((doc_idx, node));
+                    }
                 }
             }
-        }
-        canvases.run_queue(fonts, &doc.dom, core::mem::take(&mut doc.canvas_queue));
-        for &node in &canvases.drew {
-            if !changed.contains(&node) {
-                changed.push(node);
+
+            canvases.run_queue(fonts, &doc.dom, queue);
+
+            // Sync ONLY the changed `canvas:<node>` entries from `fonts.images` into
+            // `doc.pictures`, leaving all unrelated page images completely untouched.
+            for &node in &canvases.drew {
+                if !changed.contains(&node) {
+                    changed.push(node);
+                }
+                let key = CanvasKey::new(node);
+                let key_str = key.as_str();
+                if let Some((_, image)) = fonts.images.iter().find(|(name, _)| name == key_str) {
+                    if let Some(&(doc_idx, _)) = detached.iter().find(|&&(_, n)| n == node) {
+                        doc.pictures[doc_idx].1 = Rc::clone(image);
+                    } else {
+                        sync_canvas_slot(&mut doc.pictures, node, image);
+                    }
+                }
             }
-        }
-        if !canvases.drew.is_empty() {
-            doc.pictures = fonts.images.clone();
+            for (doc_idx, node) in detached {
+                if !canvases.drew.contains(&node) {
+                    let key = CanvasKey::new(node);
+                    let key_str = key.as_str();
+                    if let Some((_, image)) = fonts.images.iter().find(|(name, _)| name == key_str)
+                    {
+                        doc.pictures[doc_idx].1 = Rc::clone(image);
+                    }
+                }
+            }
+        } else {
+            canvases.drew.clear();
         }
         changed
     }
@@ -117,9 +184,11 @@ impl Canvases {
                         .iter_mut()
                         .zip(bytes[j * stride..j * stride + row].chunks_exact(4))
                     {
-                        let a = u32::from(rgba[3]);
-                        let pm = |c: u8| (u32::from(c) * a + 127) / 255;
-                        *dst = a << 24 | pm(rgba[0]) << 16 | pm(rgba[1]) << 8 | pm(rgba[2]);
+                        let a = rgba[3];
+                        *dst = u32::from(a) << 24
+                            | u32::from(premul_channel(rgba[0], a)) << 16
+                            | u32::from(premul_channel(rgba[1], a)) << 8
+                            | u32::from(premul_channel(rgba[2], a));
                     }
                 }
                 surface.touch(x as u32, y as u32, (x + w) as u32, (y + h) as u32);
