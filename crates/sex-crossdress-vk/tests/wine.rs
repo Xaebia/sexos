@@ -26,7 +26,7 @@ impl sex_crossdress::process::Host for Program {
     fn sleep(&mut self, _: u32) {}
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
         if n != VULKAN_CALLBACK { return 0; }
-        self.bridge.call(&mut CellMem(cell), &mut self.vulkan, args[0], args[1])
+        self.bridge.call_batched(&mut CellMem(cell), &mut self.vulkan, args[0], args[1], args[2], args[3])
     }
 }
 
@@ -66,4 +66,5 @@ fn wines_loader_loads_vulkan_1_dll_and_the_triangle_runs() {
     assert_eq!(stop, Stop::Exited(0), "the Windows program's checks passed");
     assert!(text.contains(if headless { "[vk.triangle] PASS triangle=1 swapchain=1" } else { "[vk.triangle] PASS triangle=1 swapchain=0" }));
     assert_eq!(c.refused, 0);
+    if headless { assert_eq!(program.vulkan.window, (0x1_4000_0000, 0x10042), "the Windows handles reach the host as given"); }
 }
