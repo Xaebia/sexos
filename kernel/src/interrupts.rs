@@ -847,7 +847,6 @@ pub extern "C" fn general_protection_fault_handler(
 /// Only ends a halt: the idle loop looks at its queue when this returns, and a
 /// running task reaches its queue at the next tick.
 extern "x86-interrupt" fn wake_handler(_frame: InterruptStackFrame) {
-    crate::tsc_deadline::ensure_tick_armed();
     unsafe { send_eoi(); }
 }
 

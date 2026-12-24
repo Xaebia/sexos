@@ -535,6 +535,7 @@ pub fn idle() {
     }
     // The timer is periodic: a later reading above the earlier one means the tick came.
     let after = crate::apic::until_tick_us();
+    crate::tsc_deadline::ensure_tick_armed();
     let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
     IDLE_HISTORY[core].lock().record(slept);
     if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }
