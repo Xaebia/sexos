@@ -13,3 +13,5 @@ Same day: this PR's own image build (run 51401689885) found no cache at all:
 target-image, ffmpeg-false and libcxx all missed, and the build step hit its
 105 minute stop. The image job is now 210 minutes, with the build step stopping
 at 195, so a fully cold build finishes and saves the master cache again.
+
+12-24: queue group run 51517171431 (1535) lost "Host kernel-model regressions (2/3)" at its 30 minute limit after 18 minutes of setup; GitHub runners now get 50.
