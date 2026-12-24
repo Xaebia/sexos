@@ -206,8 +206,13 @@ sexos_nvk_mem_free(struct sexos_nvk_heap *heap, struct sexos_nvk_mem *mem)
    if (c0->slab) {
       run_mark(c0, (uint32_t)(mem->offset / SEXOS_NVK_PAGE),
                (uint32_t)(mem->size / SEXOS_NVK_PAGE), false);
-      /* Give an empty slab back unless it is the only one. */
-      if (c0->used_pages == 0 && (heap->slabs != c0 || c0->next)) {
+      /* Give an empty slab back only when another empty one is kept: a program
+       * that allocates and frees at the edge of a full slab (a Direct3D layer
+       * does, every frame) must not pin and unpin 16 MiB each time. */
+      bool spare = false;
+      for (struct sexos_nvk_chunk *c = heap->slabs; c; c = c->next)
+         spare |= c != c0 && c->used_pages == 0;
+      if (c0->used_pages == 0 && spare) {
          struct sexos_nvk_chunk **link = &heap->slabs;
          while (*link != c0) link = &(*link)->next;
          *link = c0->next;

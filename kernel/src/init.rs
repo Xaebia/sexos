@@ -441,6 +441,11 @@ pub fn init() {
             grant_fresh(pd,sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id),"BOOT_PROGRAM_GPU_COLLISION");
         }
     }
+    // Shell names the front program to the GPU service (nvidia_gpu::FRONT_OP), through a slot of its own.
+    if sexgpu_id!=0 && silkshell_id!=0 {
+        let pd=crate::ipc::DOMAIN_REGISTRY.get(silkshell_id).expect("BOOT_GPU_ROUTE_SUBJECT");
+        grant_fresh(pd,sex_pdx::nvidia_gpu::SHELL_FRONT_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id),"BOOT_PROGRAM_GPU_COLLISION");
+    }
     // Shell's route to the network service for program runs, and Files' routes to the
     // Shell (recordings) and to the network service (keychain values).
     grant_routes(&sex_pdx::boot_routes::SEALED, &service_ids);

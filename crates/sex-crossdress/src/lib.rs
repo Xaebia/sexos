@@ -37,6 +37,8 @@ pub mod nt;
 pub mod pe;
 pub mod process;
 pub mod wayland;
+pub mod threads;
+pub mod files;
 pub mod win32;
 pub mod window;
 pub mod wine;
@@ -74,3 +76,12 @@ pub const CRT_PASS: &str = "crossdress: crt checks passed";
 pub static WINE_MSVC_EXE: &[u8] = include_bytes!("../test/wine_msvc.exe");
 /// What the MSVC-style program prints when its checks pass.
 pub const MSVC_PASS: &str = "crossdress: msvc checks passed";
+
+/// The threads test program (`test/wine_threads.c`): threads, critical sections, events,
+/// semaphores, mutexes, SRW locks, condition variables and waits on Wine's kernel32.
+pub static WINE_THREADS_EXE: &[u8] = include_bytes!("../test/wine_threads.exe");
+/// The line it prints when every check passed.
+pub const THREADS_PASS: &str = "crossdress: thread checks passed";
+/// The file access test program (test/wine_files.c) and the line it ends with.
+pub const WINE_FILES_EXE: &[u8] = include_bytes!("../test/wine_files.exe");
+pub const FILES_PASS: &str = "crossdress: file checks passed";

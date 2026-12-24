@@ -140,12 +140,23 @@ fn share<D: Device>(fs: &mut Fs<'static, D>, doc: &[u8], kept: &[u8]) -> R<()> {
     let (new, old) = (fs.open(doc)?.id, fs.open(kept)?.id);
     let mut buf = alloc::vec![0u8; 2 * sexfs::BLOCK];
     let shared = fs.share_unchanged(new, old, &mut buf)?;
-    unsafe { SHARED = shared };
+    set_shared(shared);
     Ok(())
 }
+#[cfg(not(test))]
 static mut SHARED: u64 = 0;
+#[cfg(not(test))]
+fn set_shared(blocks: u64) { unsafe { SHARED = blocks } }
 /// Blocks the last kept version shares with the file that replaced it (for the log).
+#[cfg(not(test))]
 pub fn last_shared() -> u64 { unsafe { SHARED } }
+// Tests run side by side, so each thread has its own count there.
+#[cfg(test)]
+std::thread_local! { static SHARED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) }; }
+#[cfg(test)]
+fn set_shared(blocks: u64) { SHARED.set(blocks) }
+#[cfg(test)]
+pub fn last_shared() -> u64 { SHARED.get() }
 
 /// VERSIONS: a page of `path`'s versions, newest first, from index `cursor`. The reply
 /// holds the next cursor (0: no more) then entries of `w::versions::ENTRY_HEAD` bytes

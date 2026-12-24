@@ -87,6 +87,7 @@ impl Vcpu for KernelVcpu {
     fn inject(&mut self, vector: u8, kind: u32, error: Option<u32>) -> Result<(), u64> { vm::inject(self.vm, self.cpu, vector, kind, error) }
     fn get_msrs(&mut self, m: &mut SyscallMsrs) -> Result<(), u64> { vm::get_msrs(self.vm, self.cpu, m) }
     fn set_msrs(&mut self, m: &SyscallMsrs) -> Result<(), u64> { vm::set_msrs(self.vm, self.cpu, m) }
+    fn fx_state(&mut self) -> Option<&mut [u8; 512]> { Some(&mut self.guest_fx.0) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -519,6 +520,7 @@ fn stop_line(stop: &Stop) -> (&'static str, u64) {
         Stop::Unexpected { reason, .. } => ("unexpected_exit", *reason as u64),
         Stop::Hypervisor(s) => ("hypervisor", *s),
         Stop::Host => ("host", 0),
+        Stop::Deadlock => ("deadlock", 0),
         Stop::Returned(v) => ("returned", *v),
     }
 }
