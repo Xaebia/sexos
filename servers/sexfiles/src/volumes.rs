@@ -6,11 +6,12 @@
 //!
 //! When the disk itself holds no SexOS filesystem (an Intel RAID volume sexdrive serves
 //! read only, usually Windows), its own partitions are mounted here instead, read only:
-//! [`attach_device`].
+//! [`attach_device`]. The machine's second drive is mounted the same way.
 //!
 //! The image file's writes are ordinary filesystem writes, batched like any other and
 //! committed together, so the copy-on-write filesystem underneath keeps a whole image at
 //! every commit. Nothing here holds the filesystem: each request lends it.
+use crate::backends::diskfs::DiskFs;
 use crate::fs_service::Disk as FsDisk;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -30,8 +31,10 @@ enum Source {
     Image { id: u64, sectors: u64 },
     /// A USB stick or disk, by SexUSB's disk number.
     Usb { disk: u64, sectors: u64 },
-    /// The block device sexdrive serves, when it holds no SexOS filesystem. Read only.
-    Device { sectors: u64 },
+    /// A whole drive sexdrive serves, by the command that reads it: the one SexOS runs
+    /// from (BLOCK_READ), when it holds no SexOS filesystem, or the second one
+    /// (BLOCK_SECOND_READ). Read only.
+    Device { sectors: u64, op: u64 },
 }
 /// `shadow`: Some for a locked volume on a removable disk (see `usb_locked`), mounted and
 /// used only through `sv::Shadowed`, so nothing Files does can change it.
@@ -79,11 +82,10 @@ impl sv::Disk for ImageDisk<'_> {
 
 /// The block device itself, by absolute sector, through Files' shared block buffer.
 /// Nothing is ever written through it.
-struct DeviceDisk { sectors: u64 }
+struct DeviceDisk { sectors: u64, op: u64 }
 impl sv::Disk for DeviceDisk {
     fn sectors(&self) -> u64 { self.sectors }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> sv::Result<()> {
-        use crate::backends::diskfs::DiskFs;
         let va = crate::vfs::diskfs_bridge_get_buf_va();
         let room = crate::vfs::diskfs_bridge_buf_len() as usize / sv::SECTOR * sv::SECTOR;
         if va == 0 || va == u64::MAX || room == 0 { return Err(sv::Error::Io); }
@@ -91,7 +93,7 @@ impl sv::Disk for DeviceDisk {
         let mut done = 0;
         while done < buf.len() {
             let n = (buf.len() - done).min(room);
-            if DiskFs::diskfs_block_read(lba * sv::SECTOR as u64 + done as u64, n as u64, sex_pdx::SLOT_BUF_LEND) != 0 { return Err(sv::Error::Io); }
+            if DiskFs::diskfs_block_call(self.op, lba * sv::SECTOR as u64 + done as u64, n as u64, sex_pdx::SLOT_BUF_LEND) != 0 { return Err(sv::Error::Io); }
             let shared = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
             buf[done..done + n].copy_from_slice(shared);
             done += n;
@@ -117,9 +119,10 @@ fn with<T>(fs: Option<&mut Fs<'static, FsDisk>>, m: &mut Mount, op: impl FnOnce(
             if let Some(shadow) = m.shadow.as_mut() { return op(m.volume.as_mut(), &mut sv::Shadowed::new(&mut slice, shadow)); }
             op(m.volume.as_mut(), &mut slice)
         }
-        Source::Device { sectors } => {
-            let mut device = DeviceDisk { sectors };
+        Source::Device { sectors, op: read } => {
+            let mut device = DeviceDisk { sectors, op: read };
             let mut slice = sv::Slice { disk: &mut device, start: m.start, len: m.len };
+            if let Some(shadow) = m.shadow.as_mut() { return op(m.volume.as_mut(), &mut sv::Shadowed::new(&mut slice, shadow)); }
             op(m.volume.as_mut(), &mut slice)
         }
     }
@@ -226,6 +229,7 @@ pub(crate) fn usb_flush_on_demand() {
 
 /// SexUSB said its disks changed: mount the new ones under `/media`, forget the gone ones.
 fn usb_scan_now(allow_seed: bool) {
+    attach_second_drive();
     let Some(answer) = usb_call(ud::OP_DISKS, 0, 0, 0) else { sex_pdx::serial_record!("[files.media.usb.unanswered]"); return };
     sex_pdx::serial_record!("[files.media.usb.disks] generation={} mask={:#x}", answer >> 8, answer & 0xff);
     let present = answer & 0xff;
@@ -525,16 +529,33 @@ pub fn sync_all(fs: &mut Fs<'static, FsDisk>) {
     }
 }
 
+/// Asks for a look at the second drive, if there is one, once the desktop is up: bringing
+/// it up and reading its partitions takes longer than Files may keep the start waiting.
+pub fn want_second_drive() {
+    if DiskFs::diskfs_block_call(sex_pdx::fs::BLOCK_SECOND, 0, 0, 0) != 1 { return; }
+    unsafe { SECOND_WANTED = true; (*core::ptr::addr_of_mut!(USB_GATE)).notify(sex_pdx::get_ticks()); }
+}
+static mut SECOND_WANTED: bool = false;
+fn attach_second_drive() {
+    if !unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(SECOND_WANTED)) } { return; }
+    let sectors = DiskFs::diskfs_block_call(sex_pdx::fs::BLOCK_SECOND, 1, 0, 0);
+    if sectors != 0 { attach_device(sectors, sex_pdx::fs::BLOCK_SECOND_READ); }
+}
+
 /// The disk holds no SexOS filesystem: mounts every volume on it, read only, under
 /// `/media` (the partitions of a Windows RAID volume, say). Named by label, else "disk".
-pub fn attach_device(sectors: u64) {
-    if mounts().iter().any(|m| m.read_only()) { return; }
-    let mut device = DeviceDisk { sectors };
-    let found = match sv::scan(&mut device) {
+pub fn attach_device(sectors: u64, op: u64) {
+    if mounts().iter().any(|m| matches!(m.source, Source::Device { op: o, .. } if o == op)) { return; }
+    let mut device = DeviceDisk { sectors, op };
+    // Locked: a journal Linux left is replayed in memory, never on the drive.
+    let found = match sv::scan_guarded(&mut device, |_| true) {
         Ok(found) => found,
         Err(e) => { sex_pdx::serial_record!("[files.media.device.none] sectors={} error={:?}", sectors, e); return; }
     };
     sex_pdx::serial_record!("[files.media.device] sectors={} volumes={}", sectors, found.len());
+    if found.is_empty() {
+        for line in sv::diagnose::describe(&mut sv::NoWrite(&mut device)) { sex_pdx::serial_record!("[files.media.device.probe] {}", line); }
+    }
     // Windows device encryption: say so, or the missing volume looks like a bug.
     for (start, len) in sv::bitlocker(&mut device).unwrap_or_default() {
         sex_pdx::serial_record!("[files.media.bitlocker] start={} sectors={} readable=0 reason=encrypted", start, len);
@@ -543,7 +564,7 @@ pub fn attach_device(sectors: u64) {
         if mounts().len() >= MOUNTS_MAX { break; }
         let name = mount_name(&f.volume.label(), b"disk", part);
         sex_pdx::serial_record!("[files.media.mounted] name={} format={} sectors={} start={} read_only=1", name, f.volume.format().name(), f.len, f.start);
-        mounts().push(Mount { name, source: Source::Device { sectors }, start: f.start, len: f.len, volume: f.volume, shadow: f.shadow });
+        mounts().push(Mount { name, source: Source::Device { sectors, op }, start: f.start, len: f.len, volume: f.volume, shadow: f.shadow });
     }
 }
 
