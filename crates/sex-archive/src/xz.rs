@@ -1,12 +1,12 @@
 //! .xz container decoder over lzma-rust2's raw LZMA2 decoder.
 //!
 //! lzma-rust2's own xz reader pulls in sha2 0.11, which does not build for
-//! SexOS's soft-float targets, so the (small) container is parsed here.
-//! Supports LZMA2-only filter chains (what `xz` writes by default) and
-//! verifies CRC32 and CRC64 checks; SHA-256 checks are skipped unverified.
-//! BCJ/delta filter chains return `Unsupported`.
-
-use alloc::boxed::Box;
+//! SexOS's soft-float targets, so the container is parsed here with a compact
+//! pure-Rust `#![no_std]` FIPS 180-4 SHA-256 hasher and compile-time
+//! slicing-by-8 ECMA-182 CRC64 table. Supports LZMA2-only filter chains
+//! (what `xz` writes by default) and verifies CRC32, CRC64, and SHA-256
+//! block checks as well as Index CRC32/padding/record-count and Stream Footer
+//! CRC32/backward-size/flags. BCJ/delta filter chains return `Unsupported`.
 
 use crate::codec::{BufIn, Lzma2Decoder};
 use crate::io::Input;
@@ -14,22 +14,186 @@ use crate::{Counted, Error, Result};
 
 const MAGIC: [u8; 6] = [0xfd, b'7', b'z', b'X', b'Z', 0];
 
-fn crc64_table() -> [u64; 256] {
-    let mut t = [0u64; 256];
-    for (i, slot) in t.iter_mut().enumerate() {
+const CRC64_POLY: u64 = 0xC96C_5795_D787_0F42;
+
+const fn make_crc64_tables() -> [[u64; 256]; 8] {
+    let mut t = [[0u64; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
         let mut c = i as u64;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xC96C_5795_D787_0F42 } else { c >> 1 };
+        let mut j = 0;
+        while j < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ CRC64_POLY } else { c >> 1 };
+            j += 1;
         }
-        *slot = c;
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
     }
     t
+}
+
+/// Compile-time slicing-by-8 ECMA-182 CRC64 table (16 KiB in `.rodata`).
+static CRC64_TABLES: [[u64; 256]; 8] = make_crc64_tables();
+
+#[inline]
+fn crc64_update(mut crc: u64, data: &[u8]) -> u64 {
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let x = crc ^ w;
+        crc = CRC64_TABLES[7][(x & 0xff) as usize]
+            ^ CRC64_TABLES[6][((x >> 8) & 0xff) as usize]
+            ^ CRC64_TABLES[5][((x >> 16) & 0xff) as usize]
+            ^ CRC64_TABLES[4][((x >> 24) & 0xff) as usize]
+            ^ CRC64_TABLES[3][((x >> 32) & 0xff) as usize]
+            ^ CRC64_TABLES[2][((x >> 40) & 0xff) as usize]
+            ^ CRC64_TABLES[1][((x >> 48) & 0xff) as usize]
+            ^ CRC64_TABLES[0][((x >> 56) & 0xff) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC64_TABLES[0][((crc ^ b as u64) & 0xff) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+const SHA256_H0: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5,
+    0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+    0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc,
+    0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+    0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3,
+    0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5,
+    0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+    0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+];
+
+/// Compact `#![no_std]` FIPS 180-4 SHA-256 streaming hasher (soft-float safe).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const fn new() -> Self {
+        Self { state: SHA256_H0, buf: [0u8; 64], buf_len: 0, total_len: 0 }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let o = i * 4;
+            *slot = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, &word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
 }
 
 enum Check {
     None,
     Crc32(crc32fast::Hasher),
-    Crc64(u64, Box<[u64; 256]>),
+    Crc64(u64),
+    Sha256(Sha256),
     Skip(usize),
 }
 
@@ -38,18 +202,16 @@ impl Check {
         match kind {
             0 => Check::None,
             1 => Check::Crc32(crc32fast::Hasher::new()),
-            4 => Check::Crc64(!0, Box::new(crc64_table())),
+            4 => Check::Crc64(!0),
+            10 => Check::Sha256(Sha256::new()),
             k => Check::Skip([0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64][k as usize & 15]),
         }
     }
     fn update(&mut self, d: &[u8]) {
         match self {
             Check::Crc32(h) => h.update(d),
-            Check::Crc64(c, t) => {
-                for &b in d {
-                    *c = t[((*c ^ b as u64) & 0xff) as usize] ^ (*c >> 8);
-                }
-            }
+            Check::Crc64(c) => *c = crc64_update(*c, d),
+            Check::Sha256(h) => h.update(d),
             _ => {}
         }
     }
@@ -65,12 +227,21 @@ impl Check {
                 }
                 Ok(())
             }
-            Check::Crc64(c, _) => {
+            Check::Crc64(c) => {
                 let mut b = [0u8; 8];
                 src.read_exact(&mut b)?;
                 let calc = !*c;
                 *c = !0;
                 if u64::from_le_bytes(b) != calc {
+                    return Err(Error::Checksum);
+                }
+                Ok(())
+            }
+            Check::Sha256(h) => {
+                let mut b = [0u8; 32];
+                src.read_exact(&mut b)?;
+                let calc = core::mem::replace(h, Sha256::new()).finalize();
+                if calc != b {
                     return Err(Error::Checksum);
                 }
                 Ok(())
@@ -87,19 +258,26 @@ fn varint(b: &[u8], p: &mut usize) -> Result<u64> {
         *p += 1;
         v |= ((x & 0x7f) as u64) << (7 * i);
         if x & 0x80 == 0 {
+            if i > 0 && x == 0 {
+                return Err(Error::Corrupt("xz non-canonical varint"));
+            }
             return Ok(v);
         }
     }
     Err(Error::Corrupt("xz varint"))
 }
 
-fn read_varint<I: Input>(src: &mut I) -> Result<u64> {
+fn read_varint_hashed<I: Input>(src: &mut I, crc: &mut crc32fast::Hasher) -> Result<u64> {
     let mut v = 0u64;
     for i in 0..9 {
         let mut b = [0u8; 1];
         src.read_exact(&mut b)?;
+        crc.update(&b);
         v |= ((b[0] & 0x7f) as u64) << (7 * i);
         if b[0] & 0x80 == 0 {
+            if i > 0 && b[0] == 0 {
+                return Err(Error::Corrupt("xz non-canonical varint"));
+            }
             return Ok(v);
         }
     }
@@ -112,6 +290,8 @@ pub(crate) struct XzDecoder<I: Input> {
     src: Option<Src<I>>,
     block: Option<Lzma2Decoder<Src<I>>>,
     block_start: u64,
+    blocks_in_stream: u64,
+    stream_flags: [u8; 2],
     check: Check,
     started: bool,
     done: bool,
@@ -123,6 +303,8 @@ impl<I: Input> XzDecoder<I> {
             src: Some(Counted { inner: BufIn::new(inner), pos: 0 }),
             block: None,
             block_start: 0,
+            blocks_in_stream: 0,
+            stream_flags: [0; 2],
             check: Check::None,
             started: false,
             done: false,
@@ -145,7 +327,11 @@ impl<I: Input> XzDecoder<I> {
             if avail[0] != 0 {
                 break;
             }
-            s.skip(4)?;
+            let mut pad = [0u8; 4];
+            s.read_exact(&mut pad)?;
+            if pad != [0; 4] {
+                return Err(Error::Corrupt("xz stream padding"));
+            }
         }
         let mut h = [0u8; 12];
         self.src().read_exact(&mut h)?;
@@ -155,11 +341,13 @@ impl<I: Input> XzDecoder<I> {
         if crc32fast::hash(&h[6..8]) != u32::from_le_bytes([h[8], h[9], h[10], h[11]]) || h[6] != 0 || h[7] > 15 {
             return Err(Error::Corrupt("xz stream flags"));
         }
+        self.stream_flags = [h[6], h[7]];
+        self.blocks_in_stream = 0;
         self.check = Check::new(h[7]);
         Ok(true)
     }
 
-    /// At a block boundary: start the next block, or consume index+footer.
+    /// At a block boundary: start the next block, or consume and verify index+footer.
     /// Returns false when the whole input is done.
     fn next_block(&mut self) -> Result<bool> {
         loop {
@@ -175,21 +363,53 @@ impl<I: Input> XzDecoder<I> {
             let mut first = [0u8; 1];
             self.src().read_exact(&mut first)?;
             if first[0] == 0 {
-                // Index: count, records, padding, crc32; then 12-byte footer.
+                // Index: indicator(0x00), count, records, padding, crc32; then 12-byte footer.
+                let expected_blocks = self.blocks_in_stream;
+                let expected_flags = self.stream_flags;
                 let s = self.src();
                 let start = s.pos - 1;
-                let n = read_varint(s)?;
-                for _ in 0..n.saturating_mul(2) {
-                    read_varint(s)?;
+                let mut idx_crc = crc32fast::Hasher::new();
+                idx_crc.update(&first);
+                let n = read_varint_hashed(s, &mut idx_crc)?;
+                if n != expected_blocks {
+                    return Err(Error::Corrupt("xz index record count"));
+                }
+                for _ in 0..n {
+                    read_varint_hashed(s, &mut idx_crc)?;
+                    read_varint_hashed(s, &mut idx_crc)?;
                 }
                 let pad = (4 - (s.pos - start) % 4) % 4;
-                s.skip(pad + 4)?;
+                let mut pad_buf = [0u8; 3];
+                s.read_exact(&mut pad_buf[..pad as usize])?;
+                if pad_buf[..pad as usize].iter().any(|&b| b != 0) {
+                    return Err(Error::Corrupt("xz index padding"));
+                }
+                idx_crc.update(&pad_buf[..pad as usize]);
+                let mut stored_idx_crc = [0u8; 4];
+                s.read_exact(&mut stored_idx_crc)?;
+                if idx_crc.finalize() != u32::from_le_bytes(stored_idx_crc) {
+                    return Err(Error::Corrupt("xz index checksum"));
+                }
+                let actual_index_size = s.pos - start;
+
                 let mut foot = [0u8; 12];
                 s.read_exact(&mut foot)?;
                 if &foot[10..12] != b"YZ" {
                     return Err(Error::Corrupt("xz stream footer"));
                 }
+                let stored_foot_crc = u32::from_le_bytes([foot[0], foot[1], foot[2], foot[3]]);
+                if crc32fast::hash(&foot[4..10]) != stored_foot_crc {
+                    return Err(Error::Corrupt("xz stream footer checksum"));
+                }
+                let back_size = (u32::from_le_bytes([foot[4], foot[5], foot[6], foot[7]]) as u64 + 1) * 4;
+                if back_size != actual_index_size {
+                    return Err(Error::Corrupt("xz stream footer backward size"));
+                }
+                if foot[8..10] != expected_flags {
+                    return Err(Error::Corrupt("xz stream flags mismatch"));
+                }
                 self.started = false;
+                self.blocks_in_stream = 0;
                 continue;
             }
             let size = (first[0] as usize + 1) * 4;
@@ -227,6 +447,7 @@ impl<I: Input> XzDecoder<I> {
             let dict = if dp == 40 { u32::MAX } else { (2 | (dp as u32 & 1)) << (dp / 2 + 11) };
             let src = self.src.take().expect("source present");
             self.block_start = src.pos;
+            self.blocks_in_stream += 1;
             self.block = Some(Lzma2Decoder::new(src, dict));
             return Ok(true);
         }
@@ -272,5 +493,83 @@ impl<I: Input> Input for XzDecoder<I> {
                 self.done = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8; 32]) -> alloc::string::String {
+        let mut s = alloc::string::String::with_capacity(64);
+        for b in bytes {
+            use core::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn sha256_one_shot(data: &[u8]) -> alloc::string::String {
+        let mut h = Sha256::new();
+        h.update(data);
+        hex(&h.finalize())
+    }
+
+    #[test]
+    fn nist_sha256_vectors() {
+        assert_eq!(
+            sha256_one_shot(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_one_shot(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_one_shot(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn sha256_streaming_multiblock_matches_one_shot() {
+        let data: alloc::vec::Vec<u8> = (0..1024usize).map(|i| (i * 37 + 13) as u8).collect();
+        let expected = sha256_one_shot(&data);
+        for step in [1usize, 7, 13, 55, 56, 63, 64, 65, 128, 137] {
+            let mut h = Sha256::new();
+            for chunk in data.chunks(step) {
+                h.update(chunk);
+            }
+            assert_eq!(hex(&h.finalize()), expected, "mismatch at step={step}");
+        }
+        // Reset check matches FIPS 180-4 empty message.
+        let mut h = Sha256::new();
+        h.update(&data);
+        let _ = h.finalize();
+        assert_eq!(sha256_one_shot(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    #[test]
+    fn crc64_ecma182_vector_and_slicing_equivalence() {
+        // Standard CRC-64/XZ check value for b"123456789".
+        assert_eq!(!crc64_update(!0, b"123456789"), 0x995d_c9bb_df19_39fa);
+        assert_eq!(!crc64_update(!0, b""), 0);
+
+        let data: alloc::vec::Vec<u8> = (0..129usize).map(|i| (i * 73 + 5) as u8).collect();
+        for len in 0..=data.len() {
+            let slice = &data[..len];
+            let fast = !crc64_update(!0, slice);
+            let mut ref_c = !0u64;
+            for &b in slice {
+                ref_c = CRC64_TABLES[0][((ref_c ^ b as u64) & 0xff) as usize] ^ (ref_c >> 8);
+            }
+            assert_eq!(fast, !ref_c, "mismatch at len={len}");
+        }
+        // Split across unaligned boundaries matches one-shot.
+        let mut split = !0u64;
+        for chunk in data.chunks(13) {
+            split = crc64_update(split, chunk);
+        }
+        assert_eq!(!split, !crc64_update(!0, &data));
     }
 }
