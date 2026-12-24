@@ -13,7 +13,11 @@ const BLOCK: u64 = 512;
 const MAX_META: u64 = 1 << 20;
 
 fn checksum_ok(h: &[u8]) -> bool {
-    let stored = match parse_octal(&h[148..156]) {
+    let field = &h[148..156];
+    if !field.iter().any(|&b| matches!(b, b'0'..=b'7')) {
+        return false;
+    }
+    let stored = match parse_octal(field) {
         Some(v) => v,
         None => return false,
     };
@@ -24,7 +28,7 @@ fn checksum_ok(h: &[u8]) -> bool {
         unsigned += b as u64;
         signed += b as i8 as i64;
     }
-    stored == unsigned || stored as i64 == signed
+    stored == unsigned || (signed >= 0 && stored == signed as u64)
 }
 
 /// A plausible tar header block.
@@ -63,8 +67,8 @@ fn parse_octal(f: &[u8]) -> Option<u64> {
 /// Octal, or GNU base-256 when the high bit of the first byte is set.
 fn parse_num(f: &[u8]) -> Option<u64> {
     if f[0] & 0x80 != 0 {
-        if f[0] == 0xff {
-            return None; // negative
+        if f[0] & 0x40 != 0 {
+            return None; // negative two's complement
         }
         let mut v: u64 = (f[0] & 0x7f) as u64;
         for &b in &f[1..] {
@@ -103,7 +107,11 @@ fn parse_pax(data: &[u8], pax: &mut Pax) -> Result<()> {
             break;
         }
         let sp = rest.iter().position(|&b| b == b' ').ok_or(Error::Corrupt("bad pax record"))?;
-        let len: usize = core::str::from_utf8(&rest[..sp])
+        let len_bytes = &rest[..sp];
+        if len_bytes.is_empty() || !len_bytes.iter().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Corrupt("bad pax record length"));
+        }
+        let len: usize = core::str::from_utf8(len_bytes)
             .ok()
             .and_then(|s| s.parse().ok())
             .ok_or(Error::Corrupt("bad pax record length"))?;
@@ -118,6 +126,9 @@ fn parse_pax(data: &[u8], pax: &mut Pax) -> Result<()> {
                 b"path" => pax.path = Some(text(v)),
                 b"linkpath" => pax.linkpath = Some(text(v)),
                 b"size" => {
+                    if v.is_empty() || !v.iter().all(|b| b.is_ascii_digit()) {
+                        return Err(Error::Corrupt("bad pax size"));
+                    }
                     pax.size = core::str::from_utf8(v).ok().and_then(|s| s.parse().ok());
                     if pax.size.is_none() {
                         return Err(Error::Corrupt("bad pax size"));
@@ -137,13 +148,25 @@ fn parse_pax(data: &[u8], pax: &mut Pax) -> Result<()> {
     Ok(())
 }
 
-fn read_meta(input: &mut dyn Input, size: u64) -> Result<Vec<u8>> {
+fn checked_skip(r: &mut Counted<&mut dyn Input>, size: u64) -> Result<()> {
+    let skip_len = size.checked_add(pad(size)).ok_or(Error::Corrupt("tar size overflow"))?;
+    if r.pos.checked_add(skip_len).is_none() {
+        return Err(Error::Corrupt("tar size overflow"));
+    }
+    r.skip(skip_len)
+}
+
+fn read_meta(input: &mut Counted<&mut dyn Input>, size: u64) -> Result<Vec<u8>> {
     if size > MAX_META {
         return Err(Error::TooLarge);
     }
     let mut v = vec![0u8; size as usize];
     input.read_exact(&mut v)?;
-    input.skip(pad(size))?;
+    let p = pad(size);
+    if input.pos.checked_add(p).is_none() {
+        return Err(Error::Corrupt("tar size overflow"));
+    }
+    input.skip(p)?;
     Ok(v)
 }
 
@@ -191,15 +214,15 @@ pub(crate) fn scan(input: &mut dyn Input) -> Result<Vec<Entry>> {
             }
             b'g' => {
                 // Global pax header: nothing in it changes our listing.
-                r.skip(hsize + pad(hsize))?;
+                checked_skip(&mut r, hsize)?;
                 continue;
             }
             _ => {}
         }
         let ustar = &h[257..262] == b"ustar";
-        let name = if let Some(p) = pax.path.take() {
-            p
-        } else if let Some(p) = long_name.take() {
+        let pax_path = pax.path.take();
+        let gnu_name = long_name.take();
+        let name = if let Some(p) = pax_path.or(gnu_name) {
             p
         } else {
             let base = cstr(&h[0..100]);
@@ -210,9 +233,11 @@ pub(crate) fn scan(input: &mut dyn Input) -> Result<Vec<Entry>> {
                 format!("{}/{}", text(prefix), text(base))
             }
         };
-        let link = pax.linkpath.take().or(long_link.take()).unwrap_or_else(|| text(cstr(&h[157..257])));
+        let pax_link = pax.linkpath.take();
+        let gnu_link = long_link.take();
+        let link = pax_link.or(gnu_link).unwrap_or_else(|| text(cstr(&h[157..257])));
         let size = pax.size.take().unwrap_or(hsize);
-        let mtime = pax.mtime.take().or_else(|| parse_num(&h[136..148]).map(|v| v as i64));
+        let mtime = pax.mtime.take().or_else(|| parse_num(&h[136..148]).and_then(|v| i64::try_from(v).ok()));
         let mode = parse_num(&h[100..108]).map(|m| (m & 0o7777) as u32);
         let mut kind = match typeflag {
             b'0' | 0 | b'7' => EntryKind::File,
@@ -224,30 +249,33 @@ pub(crate) fn scan(input: &mut dyn Input) -> Result<Vec<Entry>> {
         if kind == EntryKind::File && name.ends_with('/') {
             kind = EntryKind::Dir; // old tars mark folders by a slash
         }
-        // Links and folders carry no data even if size is set (except
-        // hardlinks in some pax writers; skip whatever is declared).
-        let data_size = match kind {
-            EntryKind::Dir | EntryKind::Symlink | EntryKind::Hardlink => {
-                if typeflag == b'1' || typeflag == b'2' {
-                    0
-                } else {
-                    size
-                }
-            }
+        // Links and POSIX special entries (char/block/FIFO) carry no data.
+        let data_size = match typeflag {
+            b'1' | b'2' | b'3' | b'4' | b'6' => 0,
             _ => size,
         };
         let offset = r.pos;
+        if offset.checked_add(size).is_none() {
+            return Err(Error::Corrupt("tar size overflow"));
+        }
         let mut e = Entry::new(name, kind, if matches!(kind, EntryKind::File) { size } else { 0 }, Loc::Tar { offset });
+        // Catch Windows backslash traversal, UNC paths, and mixed separators.
+        let (p, safe) = crate::path::normalize(&e.raw_path.replace('\\', "/"));
+        e.path = p;
+        e.safe = safe;
         e.mtime = mtime;
         e.mode = mode;
         e.compressed_size = None;
         if matches!(kind, EntryKind::Symlink | EntryKind::Hardlink) {
+            if e.safe && crate::tar_ustar_pax::validate_safe_symlink_target(&e.path, &link).is_err() {
+                e.safe = false;
+            }
             e.link_target = Some(link);
         }
         if !(e.path.is_empty() && kind == EntryKind::Dir) {
             entries.push(e);
         }
-        r.skip(data_size + pad(data_size))?;
+        checked_skip(&mut r, data_size)?;
     }
     Ok(entries)
 }

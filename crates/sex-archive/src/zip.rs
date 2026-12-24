@@ -112,7 +112,7 @@ fn find_eocd<S: ByteSource + ?Sized>(src: &S) -> Result<Eocd> {
     for i in (0..=tail.len() - 22).rev() {
         if u32le(&tail, i) == EOCD_SIG {
             let clen = u16le(&tail, i + 20) as usize;
-            if i + 22 + clen <= tail.len() {
+            if i + 22 + clen == tail.len() {
                 pos = Some(i);
                 break;
             }
@@ -134,7 +134,7 @@ fn find_eocd<S: ByteSource + ?Sized>(src: &S) -> Result<Eocd> {
             let mut rec = [0u8; 56];
             // The record may also be displaced by a prefix; try both.
             let guess = eocd_abs.checked_sub(20 + 56);
-            let at = if z64_off.checked_add(56).map_or(false, |end| end <= len) && {
+            let at = if z64_off < eocd_abs && z64_off.checked_add(56).map_or(false, |end| end <= len) && {
                 read_exact_at(src, z64_off, &mut rec)?;
                 u32le(&rec, 0) == Z64_EOCD_SIG
             } {
@@ -148,6 +148,9 @@ fn find_eocd<S: ByteSource + ?Sized>(src: &S) -> Result<Eocd> {
             } else {
                 return Err(Error::Corrupt("zip64 end record missing"));
             };
+            if u64le(&rec, 4) < 44 {
+                return Err(Error::Corrupt("zip64 end record size"));
+            }
             count = u64le(&rec, 32);
             cd_size = u64le(&rec, 40);
             cd_offset = u64le(&rec, 48);
@@ -162,6 +165,9 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<Vec<Entry>> {
     let eocd = find_eocd(src)?;
     // Bytes prepended to the archive (self-extractors) shift all offsets.
     let shift = eocd.cd_start as i128 - eocd.cd_offset as i128;
+    if shift < 0 {
+        return Err(Error::Corrupt("central directory offset"));
+    }
     let cd_end = eocd.cd_start.checked_add(eocd.cd_size).ok_or(Error::Corrupt("central directory size"))?;
     let mut r = SrcReader::new(src, eocd.cd_start, cd_end);
     let mut entries = Vec::with_capacity(eocd.count.min(1 << 16) as usize);
@@ -193,19 +199,26 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<Vec<Entry>> {
         while x + 4 <= extra.len() {
             let id = u16le(&extra, x);
             let sz = u16le(&extra, x + 2) as usize;
-            let d = &extra[x + 4..(x + 4 + sz).min(extra.len())];
+            let Some(end) = (x + 4).checked_add(sz).filter(|&end| end <= extra.len()) else {
+                break;
+            };
+            let d = &extra[x + 4..end];
             match id {
                 0x0001 => {
                     let mut o = 0;
-                    let mut take = |v: &mut u64| {
-                        if *v == 0xFFFF_FFFF && o + 8 <= d.len() {
+                    let mut take = |v: &mut u64| -> Result<()> {
+                        if *v == 0xFFFF_FFFF {
+                            if o + 8 > d.len() {
+                                return Err(Error::Corrupt("truncated zip64 extra field"));
+                            }
                             *v = u64le(d, o);
                             o += 8;
                         }
+                        Ok(())
                     };
-                    take(&mut usize_);
-                    take(&mut csize);
-                    take(&mut local);
+                    take(&mut usize_)?;
+                    take(&mut csize)?;
+                    take(&mut local)?;
                 }
                 0x5455 if !d.is_empty() && d[0] & 1 != 0 && d.len() >= 5 => {
                     mtime = Some(u32le(d, 1) as i32 as i64);
@@ -220,7 +233,10 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<Vec<Entry>> {
                 }
                 _ => {}
             }
-            x += 4 + sz;
+            x = end;
+        }
+        if usize_ == 0xFFFF_FFFF || csize == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
+            return Err(Error::Corrupt("missing zip64 extra field"));
         }
         let raw = unicode_name.unwrap_or_else(|| decode_name(&name, flags & 0x800 != 0));
         let unix_mode = if made_by_os == 3 { Some(ext_attr >> 16) } else { None };
@@ -236,7 +252,11 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<Vec<Entry>> {
         } else {
             EntryKind::File
         };
-        let local = (local as i128 + shift).max(0) as u64;
+        let local_i = local as i128 + shift;
+        if local_i < 0 || local_i as u128 >= src.len() as u128 {
+            return Err(Error::Corrupt("local header offset out of range"));
+        }
+        let local = local_i as u64;
         let mut e = Entry::new(raw, kind, if is_dir { 0 } else { usize_ }, Loc::Zip { local_offset: local, method, csize, crc });
         // Windows tools sometimes use backslashes.
         let (p, safe) = normalize(&e.raw_path.replace('\\', "/"));
@@ -266,6 +286,25 @@ pub(crate) fn extract<S: ByteSource + ?Sized>(
     read_exact_at(src, local_offset, &mut lh)?;
     if u32le(&lh, 0) != LFH_SIG {
         return Err(Error::Corrupt("local file header"));
+    }
+    let lh_flags = u16le(&lh, 6);
+    if lh_flags & 1 != 0 {
+        return Err(Error::Encrypted);
+    }
+    let lh_method = u16le(&lh, 8);
+    if lh_method != method {
+        return Err(Error::Corrupt("local header method mismatch"));
+    }
+    if lh_flags & 0x08 == 0 {
+        let lh_crc = u32le(&lh, 14);
+        let lh_csize = u32le(&lh, 18) as u64;
+        let lh_usize = u32le(&lh, 22) as u64;
+        if lh_crc != crc
+            || (lh_csize != 0xFFFF_FFFF && lh_csize != csize)
+            || (lh_usize != 0xFFFF_FFFF && lh_usize != e.size)
+        {
+            return Err(Error::Corrupt("local header metadata mismatch"));
+        }
     }
     let header_len = 30u64
         .checked_add(u16le(&lh, 26) as u64)
@@ -303,6 +342,10 @@ pub(crate) fn extract<S: ByteSource + ?Sized>(
         _ => return Err(Error::Unsupported("zip compression method")),
     };
     pump(&mut Take { inner: &mut input, left: e.size }, e.size, out, done, total, progress, Some(&mut hasher))?;
+    let mut extra = [0u8; 1];
+    if input.read(&mut extra)? != 0 {
+        return Err(Error::Corrupt("member has trailing uncompressed data"));
+    }
     if hasher.finalize() != crc {
         return Err(Error::Checksum);
     }
