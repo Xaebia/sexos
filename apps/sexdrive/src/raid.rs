@@ -173,18 +173,26 @@ fn second_read(offset: u64, size: u64, dst_va: u64) -> u64 {
     unsafe { (*core::ptr::addr_of_mut!(SECOND)).read(offset, size, dst_va) }
 }
 
+static mut LOOKED: bool = false;
+/// Whether [`look_at_second`] still has to run.
+pub fn look_due() -> bool { unsafe { !LOOKED } }
 /// Once, some time after boot: a second drive that is no part of a RAID volume. It is
 /// identified and its partition table read, for the log. [`Controller`] has no write
 /// command, so nothing can change what is on it.
-pub fn look_at_second() {
+pub fn look_at_second(next: &mut Option<sex_pdx::PdxMessage>) {
     const AFTER_MS: u64 = 20_000;
-    static mut LOOKED: bool = false;
     unsafe {
-        if LOOKED || sex_pdx::get_ticks() < AFTER_MS { return; }
-        LOOKED = true;
-        if STATE != State::Plain { return; }
+        if LOOKED { return; }
+        if STATE != State::Plain || sex_pdx::memory_region_info(sex_pdx::SLOT_NVME_HOST_2).is_err() { LOOKED = true; return; }
     }
-    if sex_pdx::memory_region_info(sex_pdx::SLOT_NVME_HOST_2).is_err() { return; }
+    // The service sleeps until a request comes, and an idle desktop sends none: until
+    // the look is done, sleep in bounded steps. Requests always go first.
+    while sex_pdx::get_ticks() < AFTER_MS {
+        if next.is_none() { *next = sex_pdx::pdx_try_listen_raw(0); }
+        if next.is_some() { return; }
+        if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { return; }
+    }
+    unsafe { LOOKED = true; }
     let second = unsafe { &mut *core::ptr::addr_of_mut!(SECOND) };
     let start = sex_pdx::get_ticks();
     if !second.init(sex_pdx::SLOT_NVME_HOST_2) { return; }

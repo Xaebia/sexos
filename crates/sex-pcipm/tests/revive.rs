@@ -91,7 +91,7 @@ impl Config for X17 {
 
 #[test]
 fn a_link_that_failed_comes_up_as_fast_as_it_can() {
-    for (works, gen, failed, tried) in [(4, 4, 0, &[1, 3, 4][..]), (3, 3, 4, &[1, 3, 4, 3]), (2, 1, 3, &[1, 3, 1]), (1, 1, 3, &[1, 3, 1])] {
+    for (works, gen, failed, tried) in [(4, 3, 0, &[1, 3][..]), (3, 3, 0, &[1, 3]), (2, 1, 3, &[1, 3, 1]), (1, 1, 3, &[1, 3, 1])] {
         let mut m = X17::new(works, SEEN | 3 << 16);
         let r = revive(&mut m, PORT).unwrap();
         assert_eq!((r.child, r.gen, r.width, r.failed_gen), (DRIVE, gen, 4, failed), "works up to {works}");

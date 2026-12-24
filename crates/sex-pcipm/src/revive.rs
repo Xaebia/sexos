@@ -29,8 +29,9 @@ const BUSY_MS: u32 = 50;
 const ANSWER_MS: u32 = 1000;
 /// PCIe 6.6.1: no config request in the first 100 ms after the link came up.
 const SETTLE_US: u32 = 100_000;
-/// Fastest speed tried again (16 GT/s).
-const FASTEST: u32 = 4;
+/// Fastest speed tried again. The x17's drive comes back at 8 GT/s; 16 GT/s fails again
+/// after 200 ms, and BOOT waits for it.
+const FASTEST: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Revived {
