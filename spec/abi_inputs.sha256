@@ -62,7 +62,7 @@ e1a8e5b73c48cfd4cc079510a2c51eacd7f371f00dffabb5968962ca9f462e30  crates/sex-pdx
 
 3f377a4a91b79e25d50737cd939c37ec76f0a9d6ee7d2cd282901a014c7c05f4  crates/sex-pdx/src/entropy_source.rs
 
-ceaf0448d48679df2d14aff1aed3063591900887486777f80f9df382d2839735  crates/sex-pdx/src/fs.rs
+5073a076812834fc1bcba14296ce05459674ca4b430fc348e21f0ee4e8328ffa  crates/sex-pdx/src/fs.rs
 
 a0f555cd3af59954d4dce9ae913d16ac90089c8fa1dd61ecfda1a25a85de899d  crates/sex-pdx/src/history_recovery.rs
 
@@ -108,7 +108,7 @@ a85e05125e915a7610427b185ee00972ec8a4ff3b888b442119147f550760c9b  crates/sex-pdx
 
 37a4f1a194dc43b8d1cfeddf8fa9b1d340704e5aab974f7167c43aa6d028b2dc  crates/sex-pdx/src/spindle_view.rs
 
-39d1e741621519693e69033db0ba32955b241cc53478e23a04b5cba8333bf339  crates/sex-pdx/src/text_batch.rs
+668e4d0d3ebcb49b62d6c2116f2cbe559d766a5a3ab07ec675059586b2233565  crates/sex-pdx/src/text_batch.rs
 
 89e66abfe30c397ba4dd6d86b39d22a211363144e717d03bd17cfadced250ecb  crates/sex-pdx/src/text_encoding.rs
 

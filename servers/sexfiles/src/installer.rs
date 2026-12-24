@@ -532,7 +532,7 @@ fn seed_store_programs(disk: &mut RawDisk, store_first: u64, store_sectors: u64)
             }
             fs.commit().is_ok()
         });
-        if !wrote { let _ = fs.rollback(); }
+        if !wrote { let _ = crate::fs_service::rollback_fs(&mut fs); }
         sex_pdx::serial_record!("[files.install.settings] carried={} language={}", wrote as u8, crate::config_store::value(id::LANGUAGE));
     }
 
@@ -552,7 +552,7 @@ fn seed_store_programs(disk: &mut RawDisk, store_first: u64, store_sectors: u64)
         path[prefix.len()..prefix.len() + p.name.len()].copy_from_slice(p.name.as_bytes());
         let full_path = &path[..prefix.len() + p.name.len()];
         let Ok(id) = fs.create(full_path, now) else {
-            let _ = fs.rollback();
+            let _ = crate::fs_service::rollback_fs(&mut fs);
             continue;
         };
         let wrote = crate::volumes::stream_usb_program(p.mount_idx, p.name.as_bytes(), &mut chunk, |off, bytes| {
@@ -567,11 +567,12 @@ fn seed_store_programs(disk: &mut RawDisk, store_first: u64, store_sectors: u64)
         });
         match wrote {
             Ok(bytes) if fs.commit().is_ok() => {
+                crate::fs_service::image_cache::invalidate_path(full_path);
                 seeded_count += 1;
                 seeded_bytes += bytes;
             }
             _ => {
-                let _ = fs.rollback();
+                let _ = crate::fs_service::rollback_fs(&mut fs);
             }
         }
     }

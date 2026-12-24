@@ -12,16 +12,112 @@ const _: () = {
 };
 
 static DISPLAY_TEXT_GATE: sex_pdx::gate::GateCache =
-    sex_pdx::gate::GateCache::new(SLOT_DISPLAY, sex_pdx::gate::EXPORT_DISPLAY_TEXT);
+    sex_pdx::gate::GateCache::new_granted();
+static DISPLAY_GATE_BIND_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static SHELL_GATE_PENDING_WAKE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static SHELL_DRAW_GATE_STATS: [core::sync::atomic::AtomicU64; 4] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+static SHELL_FILES_GATE_SLOTS: [core::sync::atomic::AtomicU32; sex_pdx::app_catalog::SPINDLE_TARGETS.len()] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; sex_pdx::app_catalog::SPINDLE_TARGETS.len()];
+static PENDING_SPINDLE_PEEK_MASK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 fn display_text_gate_push(a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
-    DISPLAY_TEXT_GATE.call(a0, a1, a2, a3)
+    use core::sync::atomic::Ordering;
+    if DISPLAY_TEXT_GATE.granted_slot() == 0
+        && !DISPLAY_TEXT_GATE.is_unavailable()
+        && !DISPLAY_GATE_BIND_PENDING.swap(true, Ordering::AcqRel)
+    {
+        let _ = raw_pdx_call(SLOT_DISPLAY, sex_pdx::text_batch::GATE_BIND_REQ, 0, 0, 0);
+    }
+    DISPLAY_TEXT_GATE.call_granted(a0, a1, a2, a3)
 }
 
 fn display_text_gate_wake() {
+    SHELL_GATE_PENDING_WAKE.store(false, core::sync::atomic::Ordering::Release);
     let _ = raw_pdx_call(SLOT_DISPLAY, sex_pdx::text_batch::GATE_WAKE, 0, 0, 0);
+}
+
+pub(crate) unsafe fn display_text_gate_slot_granted(msg: &sex_pdx::PdxMessage) -> bool {
+    if msg.type_id != sex_pdx::text_batch::GATE_SLOT_GRANTED
+        || msg.caller_pd != sex_pdx::uiir::DISPLAY_PD
+    {
+        return false;
+    }
+    DISPLAY_GATE_BIND_PENDING.store(false, core::sync::atomic::Ordering::Release);
+    DISPLAY_TEXT_GATE.set_granted_slot(msg.arg0 as u32);
+    true
+}
+
+fn forward_spindle_peek_gate(idx: usize, shell_slot: u32, route_slot: u64) -> bool {
+    if shell_slot == 0 {
+        return false;
+    }
+    match sex_pdx::endpoint::grant(shell_slot, route_slot as u32, sex_pdx::endpoint::RIGHT_CALL, 0) {
+        Ok(spindle_slot) => {
+            PENDING_SPINDLE_PEEK_MASK.fetch_and(!(1u64 << idx), core::sync::atomic::Ordering::AcqRel);
+            let _ = raw_pdx_call(
+                route_slot,
+                sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT,
+                spindle_slot as u64,
+                0,
+                0,
+            );
+            true
+        }
+        Err(_) => {
+            SHELL_FILES_GATE_SLOTS[idx].store(0, core::sync::atomic::Ordering::Release);
+            false
+        }
+    }
+}
+
+pub(crate) unsafe fn files_peek_gate_msg(msg: &sex_pdx::PdxMessage) -> bool {
+    use core::sync::atomic::Ordering;
+    if msg.type_id != sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT {
+        return false;
+    }
+    if msg.caller_pd == sex_pdx::fs::FILES_PD {
+        let idx = msg.arg0 as usize;
+        let shell_slot = msg.arg1 as u32;
+        if let Some(slot_ref) = SHELL_FILES_GATE_SLOTS.get(idx) {
+            if shell_slot != 0 {
+                slot_ref.store(shell_slot, Ordering::Release);
+                if (PENDING_SPINDLE_PEEK_MASK.load(Ordering::Acquire) & (1u64 << idx)) != 0 {
+                    if let Some(row) = app_catalog::spindle_views().nth(idx) {
+                        let _ = forward_spindle_peek_gate(idx, shell_slot, row.route_slot);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if let Some((idx, row)) = app_catalog::spindle_views()
+        .enumerate()
+        .find(|(_, r)| r.target == msg.caller_pd)
+    {
+        let force_refresh = msg.arg0 != 0;
+        let held = if force_refresh {
+            SHELL_FILES_GATE_SLOTS[idx].swap(0, Ordering::AcqRel);
+            0
+        } else {
+            SHELL_FILES_GATE_SLOTS[idx].load(Ordering::Acquire)
+        };
+        if held == 0 || !forward_spindle_peek_gate(idx, held, row.route_slot) {
+            PENDING_SPINDLE_PEEK_MASK.fetch_or(1u64 << idx, Ordering::AcqRel);
+            let _ = raw_pdx_call(
+                sex_pdx::program_store::SHELL_ROUTE_SLOT,
+                sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT,
+                idx as u64,
+                force_refresh as u64,
+                0,
+            );
+        }
+        return true;
+    }
+    true
 }
 
 pub(crate) unsafe fn attach_display_text_gates() {
@@ -57,6 +153,35 @@ pub(crate) unsafe fn log_display_gate_stats() {
     }
 }
 
+/// Clears surface text through the bulk PKU gate when bound (`GatePacket::LegacyClear`),
+/// preserving FIFO ordering across clear + draw and falling back to IPC `OP_TEXT_CLEAR`.
+pub(crate) fn shell_clear_text(sid: u64) {
+    use core::sync::atomic::Ordering;
+    if let Some(sid16) = u16::try_from(sid).ok().filter(|&s| s != 0) {
+        let (a0, a1, a2, a3) = sex_pdx::text_batch::GatePacket::LegacyClear { sid: sid16 }.encode();
+        match display_text_gate_push(a0, a1, a2, a3) {
+            Some(status) if sex_pdx::gate::is_ok(status) => {
+                SHELL_DRAW_GATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                if sex_pdx::gate::needs_wake(status) {
+                    display_text_gate_wake();
+                    SHELL_DRAW_GATE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    SHELL_GATE_PENDING_WAKE.store(true, Ordering::Release);
+                }
+                return;
+            }
+            _ => {
+                SHELL_DRAW_GATE_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if SHELL_GATE_PENDING_WAKE.swap(false, Ordering::AcqRel) {
+        display_text_gate_wake();
+        SHELL_DRAW_GATE_STATS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    pdx_call(SLOT_DISPLAY, sex_pdx::OP_TEXT_CLEAR, sid, 0, 0);
+}
+
 /// Shell text drawing helper using bulk PKU gate when bound (`EXPORT_DISPLAY_TEXT`),
 /// transparently falling back to `pdx_call(SLOT_DISPLAY, 0xFB, sid, packed, arg2)`.
 /// No font duplication — sexdisplay renders glyphs from the 5x7 ASCII font.
@@ -68,6 +193,7 @@ pub(crate) fn shell_draw_text(sid: u64, text: &[u8], color: u64) -> (usize, bool
     let max_bytes = text.len().min(512);
     let mut offset: usize = 0;
     let mut need_wake = false;
+    let mut fell_back = false;
     if let Some(sid16) = u16::try_from(sid).ok().filter(|&s| s != 0) {
         while offset < max_bytes {
             let chunk = (max_bytes - offset).min(sex_pdx::text_batch::GATE_CHUNK_MAX);
@@ -87,16 +213,20 @@ pub(crate) fn shell_draw_text(sid: u64, text: &[u8], color: u64) -> (usize, bool
                     SHELL_DRAW_GATE_STATS[1].fetch_add(chunk as u64, Ordering::Relaxed);
                     if sex_pdx::gate::needs_wake(status) {
                         need_wake = true;
+                        SHELL_GATE_PENDING_WAKE.store(false, Ordering::Release);
+                    } else {
+                        SHELL_GATE_PENDING_WAKE.store(true, Ordering::Release);
                     }
                     offset += chunk;
                 }
                 _ => {
                     SHELL_DRAW_GATE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    fell_back = true;
                     break;
                 }
             }
         }
-        if need_wake {
+        if need_wake || (fell_back && SHELL_GATE_PENDING_WAKE.swap(false, Ordering::AcqRel)) {
             display_text_gate_wake();
             SHELL_DRAW_GATE_STATS[3].fetch_add(1, Ordering::Relaxed);
         }
@@ -354,6 +484,8 @@ pub(crate) unsafe fn adopt_running_apps() {
 pub(crate) unsafe fn display_came_back() {
     fullscreen::display_restarted();
     DISPLAY_TEXT_GATE.invalidate();
+    DISPLAY_GATE_BIND_PENDING.store(true, core::sync::atomic::Ordering::Release);
+    let _ = raw_pdx_call(SLOT_DISPLAY, sex_pdx::text_batch::GATE_BIND_REQ, 1, 0, 0);
     attach_display_text_gates();
     DISPLAY_SCALE.cancel();
     if let Ok(physical)=sex_pdx::display_boot::physical(){sex_pdx::desktop_style::set_ui_scale(sex_pdx::desktop_style::chrome::fit_scale(desktop_width()as u32,physical.scale,silkbar_model::MIN_CHROME_WIDTH));}

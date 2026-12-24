@@ -25,12 +25,32 @@ pub mod spindle_history {
 }
 
 pub mod fs_service {
-    pub fn peek_region_slice(_: usize) -> Option<&'static mut [u8]> {
-        None
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+    pub static MOCK_REGION_PTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    pub static MOCK_REGION_LEN: AtomicUsize = AtomicUsize::new(0);
+    pub fn peek_region_raw(index: usize) -> Option<(*mut u8, usize)> {
+        if index != 0 {
+            return None;
+        }
+        let ptr = MOCK_REGION_PTR.load(Ordering::Acquire);
+        let len = MOCK_REGION_LEN.load(Ordering::Acquire);
+        if ptr.is_null() || len == 0 {
+            None
+        } else {
+            Some((ptr, len))
+        }
     }
     pub mod ahead {
+        use core::sync::atomic::{AtomicPtr, Ordering};
+        pub static MOCK_CACHE: AtomicPtr<crate::page_cache::PageCache> =
+            AtomicPtr::new(core::ptr::null_mut());
         pub fn peek_cache_ref() -> Option<&'static crate::page_cache::PageCache> {
-            None
+            let p = MOCK_CACHE.load(Ordering::Acquire);
+            if p.is_null() {
+                None
+            } else {
+                Some(unsafe { &*p })
+            }
         }
     }
 }
@@ -42,6 +62,7 @@ pub mod endpoint {
 
 pub mod fs {
     pub const PATH_BYTES: usize = 1024;
+    pub const REGION_BYTES: usize = 256 * 1024;
     pub const TETHER_HOST: &[u8] = b"/system/tether.host";
 }
 
@@ -452,7 +473,7 @@ fn outbox_partial_gate_e_busy_fallback_recovers_cleanly_via_ipc() {
 #[test]
 fn files_peek_security_custody_bounds_and_seqlock_fault_cases() {
     let index = PeekIndex::new();
-    let mut cache = PageCache::try_new(8).expect("cache");
+    let cache = PageCache::try_new(8).expect("cache");
     let block_data = pattern_block(500);
     cache.insert(500, &block_data, false);
 
@@ -611,7 +632,7 @@ fn concurrent_seqlock_peek_never_observes_torn_block() {
     let index = Arc::new(PeekIndex::new());
     let done = Arc::new(AtomicBool::new(false));
     let reader_hits = Arc::new(AtomicUsize::new(0));
-    let mut cache = PageCache::try_new(16).expect("cache");
+    let cache = PageCache::try_new(16).expect("cache");
     let b1 = pattern_block(100);
     cache.insert(100, &b1, false);
     index.record(b"/system/tether.host", 0, 100, 4096);
@@ -705,9 +726,199 @@ fn concurrent_text_gate_ring_contention_returns_e_busy_without_spinning_and_pres
     assert!(ok1 > 0);
     assert!(drained >= ok1);
 
-    // Also exercise gate_peek::entry invalid/unauthorized paths directly.
-    assert_eq!(gate_peek::entry(1u64 << 40, 0, 16, 0), E_INVALID);
-    assert_eq!(gate_peek::entry(0, 0, 16, 99), E_INVALID);
-    assert_eq!(gate_peek::entry(999, 0, 16, 0), E_MISS);
-    assert_eq!(gate_peek::entry(0 | (10 << 16), 0, 16, 0), E_MISS);
+    // Regression tests for entry_for_spindle::<IDX> and AtomicU64 liveness mask (no syscalls!).
+    gate_peek::set_spindle_live_mask(0);
+    gate_peek::invalidate_all();
+    assert_eq!(gate_peek::entry_for_spindle::<0>(1u64 << 40, 0, 16, 0), E_INVALID);
+    assert_eq!(gate_peek::entry_for_spindle::<0>(10, 0, 16, 99), E_INVALID);
+    // Default SPINDLE_LIVE_MASK = 0 -> fail closed even if valid args.
+    assert_eq!(gate_peek::entry_for_spindle::<0>(10, 0, 16, 0), E_MISS);
+    assert_eq!(gate_peek::entry_for_spindle::<1>(10, 0, 16, 0), E_MISS);
+    // Grant live bit ONLY to idx 0 -> idx 0 hits warm cache, idx 1 stays denied.
+    let cache = Box::leak(Box::new(PageCache::try_new(8).expect("cache")));
+    let blk = pattern_block(777);
+    cache.insert(777, &blk, false);
+    gate_peek::record(b"/system/tether.host", 0, 777, 1024);
+    let mut region = vec![0u8; fs::REGION_BYTES];
+    let p = b"/system/tether.host";
+    region[..p.len()].copy_from_slice(p);
+    fs_service::MOCK_REGION_PTR.store(region.as_mut_ptr(), Ordering::Release);
+    fs_service::MOCK_REGION_LEN.store(region.len(), Ordering::Release);
+    fs_service::ahead::MOCK_CACHE.store(cache as *mut PageCache, Ordering::Release);
+    gate_peek::set_spindle_live(0, true);
+    assert_eq!(gate_peek::entry_for_spindle::<1>(p.len() as u64, 0, 32, 0), E_MISS);
+    assert_eq!(gate_peek::entry_for_spindle::<0>(p.len() as u64, 16, 32, 0), OK);
+    assert_eq!(&region[fs::PATH_BYTES..fs::PATH_BYTES + 32], &blk[16..48]);
+    // Rollback/global invalidation clears PEEK_INDEX -> E_MISS.
+    gate_peek::invalidate_all();
+    assert_eq!(gate_peek::entry_for_spindle::<0>(p.len() as u64, 16, 32, 0), E_MISS);
+    gate_peek::set_spindle_live_mask(0);
+    fs_service::MOCK_REGION_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    fs_service::ahead::MOCK_CACHE.store(core::ptr::null_mut(), Ordering::Release);
+}
+
+#[test]
+fn gate_cache_granted_slot_binds_via_op_bind_and_clears_on_invalidate() {
+    extern "C" fn stub(a: u64, _: u64, _: u64, _: u64) -> u64 {
+        if a == 99 { PEER_DIED } else { OK }
+    }
+    let cache = GateCache::new_granted();
+    assert_eq!(cache.granted_slot(), 0);
+    assert_eq!(cache.call_granted(1, 0, 0, 0), None);
+    cache.set_granted_slot(7);
+    assert_eq!(cache.granted_slot(), 7);
+    let binds = AtomicUsize::new(0);
+    let res = cache.call_with(|_, _| {
+        binds.fetch_add(1, Ordering::Relaxed);
+        Ok(stub)
+    }, 1, 0, 0, 0);
+    assert_eq!(res, Some(OK));
+    assert!(cache.is_bound());
+    assert_eq!(binds.load(Ordering::Relaxed), 1);
+    // PEER_DIED clears both bound fn_ptr AND granted_slot so caller re-requests fresh grant.
+    assert_eq!(cache.call_with(|_, _| Ok(stub), 99, 0, 0, 0), Some(PEER_DIED));
+    assert!(!cache.is_bound());
+    assert_eq!(cache.granted_slot(), 0);
+}
+
+#[test]
+fn dekker_lost_wake_ordering_and_legacy_clear_fifo() {
+    // 1. Consumer sets consumer_sleeping=true BEFORE push -> push MUST return OK_WAKE even if ring already had items.
+    let ring = TextGateRing::new();
+    let (ca, cb, cc, cd) = GatePacket::LegacyClear { sid: 200 }.encode();
+    let (da, db, dc, dd) = GatePacket::LegacyDraw24 {
+        sid: 200,
+        offset: 0,
+        count: 5,
+        color: 0x00FF_FFFF,
+        bytes: {
+            let mut b = [0u8; GATE_CHUNK_MAX];
+            b[..5].copy_from_slice(b"HELLO");
+            b
+        },
+    }
+    .encode();
+    assert_eq!(ring.push_raw(ca, cb, cc, cd), OK_WAKE);
+    ring.set_sleeping_for_test(true);
+    assert_eq!(ring.push_raw(da, db, dc, dd), OK_WAKE);
+    assert!(ring.begin_sleep_check(), "must detect queued work and abort sleep");
+
+    // 2. Pop strictly in FIFO order: LegacyClear before LegacyDraw24.
+    let mut utf8 = [0u8; GATE_CHUNK_MAX];
+    let first = ring.pop(&mut utf8).expect("LegacyClear");
+    assert_eq!(first.kind, text_gate::CMD_LEGACY_CLEAR);
+    assert_eq!(first.sid, 200);
+    let second = ring.pop(&mut utf8).expect("LegacyDraw24");
+    assert_eq!(second.kind, text_gate::CMD_LEGACY_DRAW24);
+    assert_eq!(second.len, 5);
+    assert_eq!(&utf8[..5], b"HELLO");
+    assert!(!ring.begin_sleep_check(), "empty ring permits sleep");
+    ring.end_sleep();
+
+    // 3. Multi-threaded Dekker handshake: producer + consumer with wake event, zero lost wakes.
+    use std::sync::{Condvar, Mutex};
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let ring2 = Arc::new(TextGateRing::new());
+    let total = 2000usize;
+
+    let p_ring = Arc::clone(&ring2);
+    let p_pair = Arc::clone(&pair);
+    let producer = thread::spawn(move || {
+        for i in 0..total {
+            loop {
+                let (a0, a1, a2, a3) = GatePacket::LegacyClear { sid: ((i % 200) + 1) as u16 }.encode();
+                let st = p_ring.push_raw(a0, a1, a2, a3);
+                if is_ok(st) {
+                    if needs_wake(st) {
+                        let (lock, cvar) = &*p_pair;
+                        let mut woken = lock.lock().unwrap();
+                        *woken = true;
+                        cvar.notify_one();
+                    }
+                    break;
+                }
+                thread::yield_now();
+            }
+        }
+    });
+
+    let mut consumed = 0usize;
+    let mut buf = [0u8; GATE_CHUNK_MAX];
+    while consumed < total {
+        while ring2.pop(&mut buf).is_some() {
+            consumed += 1;
+        }
+        if consumed >= total {
+            break;
+        }
+        if ring2.begin_sleep_check() {
+            continue;
+        }
+        let (lock, cvar) = &*pair;
+        let mut woken = lock.lock().unwrap();
+        while !*woken && ring2.is_empty() {
+            let (g, _) = cvar.wait_timeout(woken, std::time::Duration::from_millis(50)).unwrap();
+            woken = g;
+        }
+        *woken = false;
+        ring2.end_sleep();
+    }
+    producer.join().unwrap();
+    assert_eq!(consumed, total);
+}
+
+#[test]
+fn outbox_reply_retry_timeout_switches_via_ipc_true() {
+    use linen_text_delivery::{Admission, GateTransport, Metadata, Outbox, Poll};
+    use std::cell::Cell;
+
+    thread_local! {
+        static GATE_CALLS: Cell<usize> = Cell::new(0);
+    }
+    fn gate_ok(_: u64, _: u64, _: u64, _: u64) -> Option<u64> {
+        GATE_CALLS.with(|c| c.set(c.get() + 1));
+        Some(OK_WAKE)
+    }
+    fn wake_noop() {}
+
+    GATE_CALLS.with(|c| c.set(0));
+    let mut outbox = Outbox::atomic(200);
+    outbox.attach_gate(GateTransport {
+        push: gate_ok,
+        wake: wake_noop,
+    });
+    assert!(outbox.queue(
+        b"hello dekker",
+        0x00FF_FFFF,
+        Metadata {
+            count: 1,
+            first: 0,
+            rows: 1,
+            selected: 0,
+        }
+    ));
+
+    // Initial poll uses gate and waits for Commit reply (`b.awaiting = true`).
+    assert!(matches!(outbox.poll(4, |_| Admission::Accepted), Poll::Pending));
+    let initial_gate_calls = GATE_CALLS.with(|c| c.get());
+    assert!(initial_gate_calls > 0);
+
+    // Exhaust REPLY_RETRY polls without a reply from Display -> must set `via_ipc = true`
+    // and resend via IPC rather than looping back into `try_gate_batch`.
+    let mut ipc_ops = 0usize;
+    for _ in 0..4100 {
+        let _ = outbox.poll(4, |_| {
+            ipc_ops += 1;
+            Admission::Accepted
+        });
+        if ipc_ops > 0 {
+            break;
+        }
+    }
+    assert!(ipc_ops > 0, "REPLY_RETRY timeout must resend via IPC");
+    assert_eq!(
+        GATE_CALLS.with(|c| c.get()),
+        initial_gate_calls,
+        "after REPLY_RETRY timeout via_ipc=true must bypass gate"
+    );
 }

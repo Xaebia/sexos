@@ -143,13 +143,59 @@ use sex_pdx::app_catalog;
 mod text_transaction;
 mod text_gate;
 static TEXT_GATE_RING: text_gate::TextGateRing = text_gate::TextGateRing::new();
+static DISPLAY_GATE_CAP_SLOT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static SHELL_GRANTED_GATE_SLOT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static SHELL_CALLER_TASK: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 extern "C" fn export_display_text(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     TEXT_GATE_RING.push_raw(a0, a1, a2, a3)
 }
+
+fn grant_display_gate_to_shell(force_regrant: bool) -> Result<u32, u64> {
+    use core::sync::atomic::Ordering;
+    let cap_slot = DISPLAY_GATE_CAP_SLOT.load(Ordering::Acquire);
+    if cap_slot == 0 {
+        return Err(sex_pdx::gate::UNAVAILABLE);
+    }
+    let existing = SHELL_GRANTED_GATE_SLOT.load(Ordering::Acquire);
+    if existing != 0 && !force_regrant {
+        let _ = sex_pdx::pdx_call(
+            sex_pdx::SLOT_SHELL,
+            sex_pdx::text_batch::GATE_SLOT_GRANTED,
+            existing as u64,
+            0,
+            0,
+        );
+        return Ok(existing);
+    }
+    let remote = sex_pdx::endpoint::grant(
+        cap_slot,
+        sex_pdx::SLOT_SHELL as u32,
+        sex_pdx::endpoint::RIGHT_CALL,
+        0,
+    )?;
+    SHELL_GRANTED_GATE_SLOT.store(remote, Ordering::Release);
+    let _ = sex_pdx::pdx_call(
+        sex_pdx::SLOT_SHELL,
+        sex_pdx::text_batch::GATE_SLOT_GRANTED,
+        remote as u64,
+        0,
+        0,
+    );
+    Ok(remote)
+}
+
 fn drain_text_gate(lifecycle: &surface_lifecycle::Lifecycle, text_damage: &mut damage::Damage) -> bool {
     let shell_pd = sex_pdx::uiir::SHELL_PD;
     if !lifecycle.caller_live(shell_pd) || restricted::denied(shell_pd) {
         return false;
+    }
+    let shell_task = SHELL_CALLER_TASK.load(core::sync::atomic::Ordering::Acquire);
+    if shell_task == 0 {
+        return !TEXT_GATE_RING.is_empty();
     }
     let mut utf8 = [0u8; sex_pdx::text_batch::GATE_CHUNK_MAX];
     let mut count = 0usize;
@@ -170,7 +216,7 @@ fn drain_text_gate(lifecycle: &surface_lifecycle::Lifecycle, text_damage: &mut d
                             len: cmd.len as usize,
                             color: cmd.extra as u32,
                         };
-                        let _ = TEXT_STAGES[index].receive(shell_pd, shell_pd, sid, req);
+                        let _ = TEXT_STAGES[index].receive(shell_pd, shell_task, sid, req);
                     }
                     text_gate::CMD_DATA24 => {
                         let (_, _, stage_seq, _, _, _, _) = TEXT_STAGES[index].diagnostic();
@@ -188,7 +234,7 @@ fn drain_text_gate(lifecycle: &surface_lifecycle::Lifecycle, text_damage: &mut d
                                     count: c,
                                     bytes,
                                 };
-                                let _ = TEXT_STAGES[index].receive(shell_pd, shell_pd, sid, req);
+                                let _ = TEXT_STAGES[index].receive(shell_pd, shell_task, sid, req);
                                 pos += c;
                             }
                         }
@@ -199,14 +245,14 @@ fn drain_text_gate(lifecycle: &surface_lifecycle::Lifecycle, text_damage: &mut d
                             start: cmd.len as usize,
                             end: cmd.aux as usize,
                         };
-                        let _ = TEXT_STAGES[index].receive(shell_pd, shell_pd, sid, req);
+                        let _ = TEXT_STAGES[index].receive(shell_pd, shell_task, sid, req);
                     }
                     text_gate::CMD_COMMIT => {
                         let req = sex_pdx::text_batch::Request::Commit {
                             sequence: cmd.seq,
                             hash: cmd.extra,
                         };
-                        if TEXT_STAGES[index].receive(shell_pd, shell_pd, sid, req).is_some() {
+                        if TEXT_STAGES[index].receive(shell_pd, shell_task, sid, req).is_some() {
                             let pending = TEXT_STAGES[index].pending().expect("sealed gate text candidate");
                             let context = pending.context();
                             sex_pdx::serial_record!("[display.text.prepared] target={} task={} surface={} paint={} bytes={} pixels=unconfirmed",
@@ -5285,7 +5331,13 @@ pub extern "C" fn _start() -> ! {
     serial_println!("[silk.de.frame_lights.current_tier.pass] visual=1 keyboard=1 pointer_destructive=0 deferred=1");
 
     serial_println!("[sexdisplay.ready]");
-    let gate_res = sex_pdx::gate::create(export_display_text, sex_pdx::gate::EXPORT_DISPLAY_TEXT);
+    let gate_res = match sex_pdx::gate::create(export_display_text, 0) {
+        Ok(cap_slot) => {
+            DISPLAY_GATE_CAP_SLOT.store(cap_slot as u32, core::sync::atomic::Ordering::Release);
+            grant_display_gate_to_shell(true)
+        }
+        Err(e) => Err(e),
+    };
     sex_pdx::serial_record!("[display.gate.export] ok={} status={:#x}", gate_res.is_ok() as u8, gate_res.err().unwrap_or(0));
     let mut ready_publisher = sex_pdx::display_ready::ReadyPublisher::new();
     unsafe{for index in 0..sex_pdx::app_catalog::COUNT{TEXT_REGIONS[index]=sex_pdx::text_region_display(index).unwrap_or(0);}}
@@ -5748,6 +5800,9 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 continue;
+            }
+            if msg.caller_pd == sex_pdx::uiir::SHELL_PD && msg.caller_task != 0 {
+                SHELL_CALLER_TASK.store(msg.caller_task, core::sync::atomic::Ordering::Release);
             }
             if msg.type_id == silkbar_model::OP_SILKBAR_UPDATE
                 && msg.arg0 as u32 == UpdateKind::SetActiveApp as u32
@@ -7027,7 +7082,14 @@ pub extern "C" fn _start() -> ! {
                 // key and focus change: Display places windows from surface messages, so it is
                 // dropped without the unknown-opcode line that used to log once per key.
                 0x15 if msg.caller_pd == sex_pdx::uiir::SHELL_PD => continue,
-                sex_pdx::text_batch::GATE_WAKE if msg.caller_pd == sex_pdx::uiir::SHELL_PD => continue,
+                sex_pdx::text_batch::GATE_BIND_REQ if msg.caller_pd == sex_pdx::uiir::SHELL_PD => {
+                    let _ = grant_display_gate_to_shell(msg.arg0 != 0);
+                    continue;
+                }
+                sex_pdx::text_batch::GATE_WAKE if msg.caller_pd == sex_pdx::uiir::SHELL_PD => {
+                    let _ = drain_text_gate(&lifecycle, &mut text_damage);
+                    continue;
+                }
                 _ => {
                     serial_println!("[pdx.opcode.unknown] display type_id={:#x} caller={}", msg.type_id, msg.caller_pd);
                     // Ignore unrelated messages and continue draining.
@@ -7324,10 +7386,14 @@ pub extern "C" fn _start() -> ! {
             {
                 want_wake(64);
             }
+            if TEXT_GATE_RING.begin_sleep_check() {
+                continue;
+            }
             match next_wake {
                 Some(ticks) => { let _ = sex_pdx::sys_wait_self_ticks(ticks); }
                 None => sex_pdx::sys_wait_self(),
             }
+            TEXT_GATE_RING.end_sleep();
         }
     }
 }

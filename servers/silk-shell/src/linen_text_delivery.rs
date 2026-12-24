@@ -101,6 +101,7 @@ impl Outbox {
         let surface = match u16::try_from(self.surface) { Ok(s) if s != 0 => s, _ => return false };
         let b = self.active.as_mut().unwrap();
         let mut need_wake = false;
+        let mut pushed_any = false;
         for _ in 0..512 {
             let (pkt, data_len) = if !b.cleared {
                 (GatePacket::Begin { sid: surface, sequence: b.sequence, len: b.len, color: b.color }, 0)
@@ -122,6 +123,7 @@ impl Outbox {
             let (a0, a1, a2, a3) = pkt.encode();
             match (transport.push)(a0, a1, a2, a3) {
                 Some(status @ (GATE_OK | GATE_OK_WAKE)) => {
+                    pushed_any = true;
                     self.gate_stats.calls = self.gate_stats.calls.saturating_add(1);
                     self.gate_stats.pushed_bytes = self.gate_stats.pushed_bytes.saturating_add(data_len as u64);
                     if status == GATE_OK_WAKE { need_wake = true; }
@@ -152,7 +154,7 @@ impl Outbox {
                         (b.cleared, b.offset, b.selection_sent) = (false, 0, false);
                     }
                     b.via_ipc = true;
-                    if need_wake {
+                    if need_wake || pushed_any {
                         (transport.wake)();
                         self.gate_stats.wakes = self.gate_stats.wakes.saturating_add(1);
                     }
@@ -181,8 +183,9 @@ impl Outbox {
             if b.awaiting {
                 b.waits+=1;
                 if b.waits<REPLY_RETRY {return Poll::Pending;}
-                // No reply: the surface was scrubbed or Display refused the batch.
-                (b.cleared,b.offset,b.selection_sent,b.awaiting,b.waits,b.resent,b.via_ipc)=(false,0,false,false,0,true,false);
+                // No reply: the surface was scrubbed or Display refused the batch;
+                // resend cleanly via IPC to guarantee recovery.
+                (b.cleared,b.offset,b.selection_sent,b.awaiting,b.waits,b.resent,b.via_ipc)=(false,0,false,false,0,true,true);
             }
             let chunk = (b.len - b.offset).min(8);
             let operation = if self.atomic {

@@ -150,6 +150,12 @@ impl Applied {
 /// IPC wake opcode sent to `SLOT_DISPLAY` ONLY when pushing into an empty bulk-text
 /// gate ring (`empty -> non-empty` transition).
 pub const GATE_WAKE: u64 = 0x28d;
+/// Non-exported gate capability grant handshake between `silk-shell` (`SLOT_DISPLAY`)
+/// and `sexdisplay` (`SLOT_SHELL`).
+pub const GATE_BIND_REQ: u64 = 0x28e;
+/// Delivered from `sexdisplay` (`DISPLAY_PD`) to `silk-shell` (`SLOT_SHELL`) with
+/// `arg0 = remote_slot` after `sexdisplay` grants its non-exported Gate capability to `SHELL_PD`.
+pub const GATE_SLOT_GRANTED: u64 = 0x28f;
 /// Maximum UTF-8 payload bytes carried per register-only `EXPORT_DISPLAY_TEXT` gate call.
 pub const GATE_CHUNK_MAX: usize = 24;
 /// Low 27 bits of transaction sequence carried in `Data24` packets.

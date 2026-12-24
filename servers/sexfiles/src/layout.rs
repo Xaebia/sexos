@@ -66,7 +66,7 @@ pub fn step<D: Device>(fs: &mut Fs<'_, D>, handle: Option<&[u8]>, now: u64) {
             *state() = State::Done(h, n);
         }
         Err(e) => {
-            let _ = fs.rollback();
+            let _ = crate::fs_service::rollback_fs(fs);
             sex_pdx::serial_record!("[files.layout.failed] error={:?}", e);
             *state() = State::Failed;
         }

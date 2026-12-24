@@ -115,11 +115,17 @@ const STATE_BOUND: u8 = 1;
 const STATE_UNAVAILABLE: u8 = 2;
 const RETRY_COOLDOWN: u8 = 16;
 
-/// Lock-free cached route binding for zero-trap PKU gate calls with transparent
+/// Lock-free single-task cached binding for zero-trap PKU gate calls with transparent
 /// `None` / IPC fallback on non-PKU/RDPID CPUs, pre-export peers, or peer restarts.
+///
+/// **Single-task-only contract:** kernel gate stubs are bound into the calling kernel
+/// task's per-task gate area (`OP_BIND` / `OP_BIND_ROUTE`). A `GateCache` instance MUST
+/// only be called from a single kernel task (standard single-task PD model) and must
+/// never be shared across distinct tasks.
 pub struct GateCache {
     slot: u64,
     export: u64,
+    granted_slot: core::sync::atomic::AtomicU32,
     state: AtomicU8,
     cooldown: AtomicU8,
     fn_ptr: AtomicUsize,
@@ -130,10 +136,32 @@ impl GateCache {
         Self {
             slot,
             export,
+            granted_slot: core::sync::atomic::AtomicU32::new(0),
             state: AtomicU8::new(STATE_UNBOUND),
             cooldown: AtomicU8::new(0),
             fn_ptr: AtomicUsize::new(0),
         }
+    }
+
+    /// Creates a `GateCache` that binds ONLY a non-exported capability slot received
+    /// via `endpoint::OP_GRANT` + `OP_BIND` (never `OP_BIND_ROUTE`).
+    pub const fn new_granted() -> Self {
+        Self::new(0, 0)
+    }
+
+    /// Records a capability slot granted via `endpoint::OP_GRANT` so subsequent calls bind
+    /// it with `OP_BIND`.
+    #[inline]
+    pub fn set_granted_slot(&self, slot: u32) {
+        if slot != 0 {
+            self.granted_slot.store(slot, Ordering::Release);
+            self.cooldown.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn granted_slot(&self) -> u32 {
+        self.granted_slot.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -150,6 +178,7 @@ impl GateCache {
     #[inline]
     pub fn invalidate(&self) {
         self.fn_ptr.store(0, Ordering::Release);
+        self.granted_slot.store(0, Ordering::Release);
         if self.state.load(Ordering::Acquire) == STATE_BOUND {
             self.cooldown.store(RETRY_COOLDOWN, Ordering::Release);
             let _ = self.state.compare_exchange(
@@ -202,9 +231,33 @@ impl GateCache {
         }
     }
 
+    /// Binds a previously granted non-exported gate capability slot (`OP_BIND`) if recorded,
+    /// returning `None` cleanly until `set_granted_slot` populates a valid slot.
+    #[inline]
+    pub fn get_or_bind_granted(&self) -> Option<GateFn> {
+        let slot = self.granted_slot.load(Ordering::Acquire);
+        if slot == 0 {
+            return None;
+        }
+        self.get_or_bind_with(|_, _| bind(slot as u64))
+    }
+
+    #[inline]
+    pub fn call_granted(&self, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        let slot = self.granted_slot.load(Ordering::Acquire);
+        if slot == 0 {
+            return None;
+        }
+        self.call_with(|_, _| bind(slot as u64), a0, a1, a2, a3)
+    }
+
     #[inline]
     pub fn get_or_bind(&self) -> Option<GateFn> {
-        self.get_or_bind_with(bind_route)
+        if self.slot != 0 && self.export != 0 {
+            self.get_or_bind_with(bind_route)
+        } else {
+            self.get_or_bind_granted()
+        }
     }
 
     #[inline]
@@ -222,7 +275,11 @@ impl GateCache {
 
     #[inline]
     pub fn call(&self, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
-        self.call_with(bind_route, a0, a1, a2, a3)
+        if self.slot != 0 && self.export != 0 {
+            self.call_with(bind_route, a0, a1, a2, a3)
+        } else {
+            self.call_granted(a0, a1, a2, a3)
+        }
     }
 
     /// Attempts `fast` via the bound gate stub; on `None` or any gate failure

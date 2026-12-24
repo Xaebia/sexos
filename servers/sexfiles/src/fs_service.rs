@@ -101,8 +101,13 @@ pub(crate) fn grouped_done(fs: &mut Fs<'static, Disk>, kind: u8) -> bool {
 pub(crate) fn grouped_failed(fs: &mut Fs<'static, Disk>, kind: u8, e: Error) {
     let lost = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(UNCOMMITTED), 0) };
     if lost != 0 { sex_pdx::serial_record!("[files.fs.group.lost] kind={} waiting={} error={:?}", kind, lost, e); }
-    let _ = fs.rollback();
+    let _ = rollback_fs(fs);
+}
+pub(crate) fn rollback_fs<D: sexfs::Device>(fs: &mut Fs<'_, D>) -> Result<(), Error> {
+    crate::gate_peek::invalidate_all();
+    let res = fs.rollback();
     forget_stats(None);
+    res
 }
 /// Uncommitted writes are waiting: the server polls rather than blocks until they commit.
 pub fn writes_pending() -> bool { unsafe { UNCOMMITTED != 0 } }
@@ -172,8 +177,7 @@ pub fn heal_idle() {
         }
         Err(e) => {
             heal.2 = true;
-            let _ = fs.rollback();
-            forget_stats(None);
+            let _ = rollback_fs(fs);
             sex_pdx::serial_record!("[files.fs.heal.failed] steps={} moved={} error={:?}", heal.0, heal.1, e);
         }
     }
@@ -205,7 +209,8 @@ pub fn organize_idle() {
 }
 pub(crate) fn forget_all_stats() { forget_stats(None) }
 /// Clients' regions, found once: (address, 0 until looked up, u64::MAX if absent).
-static mut REGIONS: [u64; 64] = [0; 64];
+static REGIONS: [core::sync::atomic::AtomicU64; 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 64];
 // Files serves requests serially. Device counters are sampled only around an
 // authenticated client's READ, never exposed as other clients' global activity.
 static mut DEVICE_READ_CALLS: u64 = 0;
@@ -213,20 +218,22 @@ static mut DEVICE_READ_BYTES: u64 = 0;
 static mut READ_IO: [w::ReadIoStats; 64] = [w::ReadIoStats::ZERO; 64];
 const _: () = assert!(w::PROGRAM_INDEX_BASE + PROGRAM_ROWS <= 64);
 fn client_cache(index: usize) -> Option<&'static [u8]> {
+    use core::sync::atomic::Ordering;
     if let Some(k)=index.checked_sub(w::PROGRAM_INDEX_BASE) {
         if let Some(row)=sex_pdx::app_catalog::INCARNATIONS.iter().filter(|r|r.app==sex_pdx::app_catalog::App::Program).nth(k) {
             if crate::restricted_runtime::denied(row.target){return None;}
         }
     }
 
-    let regions = unsafe { &mut *core::ptr::addr_of_mut!(REGIONS) };
-    let slot = regions.get_mut(index)?;
-    if *slot == 0 {
-        *slot = sex_pdx::memory_region_view(w::provider_slot(index), 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE)
+    let slot = REGIONS.get(index)?;
+    let mut addr = slot.load(Ordering::Acquire);
+    if addr == 0 {
+        addr = sex_pdx::memory_region_view(w::provider_slot(index), 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE)
             .map(|v| v.virtual_address).unwrap_or(u64::MAX);
+        slot.store(addr, Ordering::Release);
     }
-    if *slot == u64::MAX { return None; }
-    Some(unsafe { core::slice::from_raw_parts((*slot as usize + w::CACHE_AT) as *const u8, w::CACHE_BYTES) })
+    if addr == u64::MAX { return None; }
+    Some(unsafe { core::slice::from_raw_parts((addr as usize + w::CACHE_AT) as *const u8, w::CACHE_BYTES) })
 }
 /// Pre-resolves Spindle clients' shared `fs` region views in normal ring-3 context
 /// so `EXPORT_FILES_PEEK` never issues a syscall inside a PKU gate.
@@ -235,20 +242,22 @@ pub(crate) fn warm_spindle_regions() {
         let _ = client_cache(index);
     }
 }
-/// Returns the already-resolved shared `fs` region slice for `index`, or `None`
-/// without issuing syscalls (safe inside `EXPORT_FILES_PEEK`).
-pub(crate) fn peek_region_slice(index: usize) -> Option<&'static mut [u8]> {
-    let regions = unsafe { &*core::ptr::addr_of!(REGIONS) };
-    let addr = *regions.get(index)?;
+/// Returns the already-resolved shared `fs` region base pointer + byte length for
+/// `index`, or `None` without issuing syscalls or forming `&mut [u8]` references.
+pub(crate) fn peek_region_raw(index: usize) -> Option<(*mut u8, usize)> {
+    let addr = REGIONS.get(index)?.load(core::sync::atomic::Ordering::Acquire);
     if addr == 0 || addr == u64::MAX {
         return None;
     }
-    Some(unsafe { core::slice::from_raw_parts_mut(addr as usize as *mut u8, w::REGION_BYTES) })
+    Some((addr as usize as *mut u8, w::REGION_BYTES))
 }
 /// Clears what clients were told about `file` (a file id), or about
 /// everything, before the change can be seen. Only Files' own answers are touched,
 /// never a client's data.
 fn forget_stats(file: Option<u64>) {
+    if file.is_none() {
+        crate::gate_peek::invalidate_all();
+    }
     static mut CLEARED: u64 = 0;
     for index in 0..w::PROGRAM_INDEX_BASE + PROGRAM_ROWS {
         if let Some(cache) = client_cache(index) {
@@ -299,60 +308,59 @@ pub(crate) mod ahead {
         read_cached_run, CacheStats, HeapBudget, PageCache, ReadAheadTracker, ReadOutcome,
         BLOCK_SIZE,
     };
+    use core::sync::atomic::{AtomicPtr, Ordering};
     use sex_pdx::fs as w;
 
-    static mut PAGE_CACHE: Option<PageCache> = None;
+    static PAGE_CACHE: AtomicPtr<PageCache> = AtomicPtr::new(core::ptr::null_mut());
     static mut TRACKER: ReadAheadTracker = ReadAheadTracker::new();
     static mut SERVED: u64 = 0;
 
-    fn ensure_cache() -> &'static mut PageCache {
-        unsafe {
-            let slot = &mut *core::ptr::addr_of_mut!(PAGE_CACHE);
-            if slot.is_none() {
-                let usage = sex_rt::heap_usage();
-                let arena_grown = super::HEAP_GROWN;
-                let pressure = sex_pdx::program_memory::pressure();
-                let budget = HeapBudget {
-                    heap_total_bytes: usage.total,
-                    heap_free_bytes: usage.free,
-                    arena_grown,
-                    pressure,
-                };
-                let cache = PageCache::new_for_budget(budget);
-                let cap = cache.capacity();
-                let es = cache.elastic_stats();
-                sex_pdx::serial_record!(
-                    "[files.page_cache.init] capacity_blocks={} ceiling_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
-                    cap,
-                    es.current_ceiling,
-                    cap * BLOCK_SIZE,
-                    arena_grown as u8,
-                    usage.total,
-                    usage.free,
-                    pressure
-                );
-                *slot = Some(cache);
-            }
-            slot.as_mut().unwrap()
+    fn ensure_cache() -> &'static PageCache {
+        let p = PAGE_CACHE.load(Ordering::Acquire);
+        if !p.is_null() {
+            return unsafe { &*p };
         }
+        let usage = sex_rt::heap_usage();
+        let arena_grown = unsafe { super::HEAP_GROWN };
+        let pressure = sex_pdx::program_memory::pressure();
+        let budget = HeapBudget {
+            heap_total_bytes: usage.total,
+            heap_free_bytes: usage.free,
+            arena_grown,
+            pressure,
+        };
+        let cache = PageCache::new_for_budget(budget);
+        let cap = cache.capacity();
+        let es = cache.elastic_stats();
+        sex_pdx::serial_record!(
+            "[files.page_cache.init] capacity_blocks={} ceiling_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+            cap,
+            es.current_ceiling,
+            cap * BLOCK_SIZE,
+            arena_grown as u8,
+            usage.total,
+            usage.free,
+            pressure
+        );
+        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(cache));
+        PAGE_CACHE.store(boxed, Ordering::Release);
+        unsafe { &*boxed }
     }
 
     /// Polls memory pressure on an already-initialized page cache (never triggers lazy alloc).
     pub fn poll_pressure() {
-        unsafe {
-            if let Some(cache) = (*core::ptr::addr_of_mut!(PAGE_CACHE)).as_mut() {
-                cache.poll_pressure();
-            }
+        if let Some(cache) = peek_cache_ref() {
+            cache.poll_pressure();
         }
     }
 
     /// Drops all cached data blocks and stream trackers (e.g. on remount).
     /// Never triggers lazy allocation if the cache has not been initialized yet.
     pub fn forget() {
+        if let Some(cache) = peek_cache_ref() {
+            cache.clear();
+        }
         unsafe {
-            if let Some(cache) = (*core::ptr::addr_of_mut!(PAGE_CACHE)).as_mut() {
-                cache.clear();
-            }
             (*core::ptr::addr_of_mut!(TRACKER)).reset();
         }
         crate::gate_peek::invalidate_all();
@@ -375,27 +383,28 @@ pub(crate) mod ahead {
         let first_block = rel_start / BLOCK_SIZE as u64;
         let last_block = rel_end.div_ceil(BLOCK_SIZE as u64);
         let count = last_block.saturating_sub(first_block);
-        unsafe {
-            if let Some(cache) = (*core::ptr::addr_of_mut!(PAGE_CACHE)).as_mut() {
-                cache.invalidate_range(first_block, count);
-            }
+        if let Some(cache) = peek_cache_ref() {
+            cache.invalidate_range(first_block, count);
         }
         crate::gate_peek::invalidate_all();
     }
 
     /// Read-only seqlock reference to the page cache if initialized; never allocates.
     pub fn peek_cache_ref() -> Option<&'static PageCache> {
-        unsafe { (*core::ptr::addr_of!(PAGE_CACHE)).as_ref() }
+        let p = PAGE_CACHE.load(Ordering::Acquire);
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { &*p })
+        }
     }
 
     /// Current page cache diagnostic counters.
     #[allow(dead_code)]
     pub fn stats() -> CacheStats {
-        unsafe {
-            match (*core::ptr::addr_of!(PAGE_CACHE)).as_ref() {
-                Some(cache) => cache.stats(),
-                None => CacheStats::default(),
-            }
+        match peek_cache_ref() {
+            Some(cache) => cache.stats(),
+            None => CacheStats::default(),
         }
     }
 
@@ -536,6 +545,7 @@ pub(crate) mod image_cache {
     /// Invalidates any cached VFS program image at `path` (or nested under `path/`).
     /// Never triggers lazy initialization.
     pub fn invalidate_path(path: &[u8]) {
+        crate::gate_peek::invalidate_path(path);
         unsafe {
             if let Some(cache) = (*core::ptr::addr_of_mut!(PROGRAM_CACHE)).as_mut() {
                 let _ = cache.invalidate_path(path);
@@ -546,6 +556,7 @@ pub(crate) mod image_cache {
     /// Drops all cached program images (e.g. on OTA, remount, or memory pressure).
     /// Never triggers lazy initialization.
     pub fn clear() {
+        crate::gate_peek::invalidate_all();
         unsafe {
             if let Some(cache) = (*core::ptr::addr_of_mut!(PROGRAM_CACHE)).as_mut() {
                 cache.clear();
@@ -1041,7 +1052,7 @@ fn settle_format(fs: &mut Fs<'static, Disk>) {
                 fs.statfs().free
             ),
             Err(e) => {
-                let _ = fs.rollback();
+                let _ = rollback_fs(fs);
                 sex_pdx::serial_record!("[files.fs.upgrade.failed] error={:?}", e);
             }
         }
@@ -1083,7 +1094,7 @@ fn seed_bin_from_media(fs: &mut Fs<'static, Disk>) -> usize {
         Ok(_) => return 0,
         Err(Error::NotFound) => {
             if fs.mkdir(b"/bin", now).and_then(|_| fs.commit()).is_err() {
-                let _ = fs.rollback();
+                let _ = rollback_fs(fs);
                 return 0;
             }
         }
@@ -1112,7 +1123,7 @@ fn seed_bin_from_media(fs: &mut Fs<'static, Disk>) -> usize {
             continue;
         }
         let Ok(id) = fs.create(full_path, now) else {
-            let _ = fs.rollback();
+            let _ = rollback_fs(fs);
             continue;
         };
         let wrote = crate::volumes::stream_usb_program(p.mount_idx, p.name.as_bytes(), &mut chunk, |off, bytes| {
@@ -1132,7 +1143,7 @@ fn seed_bin_from_media(fs: &mut Fs<'static, Disk>) -> usize {
                 seeded_bytes += bytes;
             }
             _ => {
-                let _ = fs.rollback();
+                let _ = rollback_fs(fs);
             }
         }
     }
@@ -1243,7 +1254,7 @@ pub(super) fn prepare_recording_root()->sex_pdx::desktop_recording::BindStatus {
         Ok(stat)=>if stat.kind==Kind::Dir{Status::Ok}else{Status::Denied},
         Err(Error::NotFound)=>{
             if fs.mkdir(ROOT,0).and_then(|_|fs.commit()).is_ok(){forget_stats(None);Status::Ok}
-            else{let _=fs.rollback();Status::Io}
+            else{let _=rollback_fs(fs);Status::Io}
         },
         Err(_)=>Status::Io,
     }
@@ -1420,7 +1431,7 @@ pub fn bind(target: u32, task: u32) {
         if writes_pending() { commit_writes(fs); }
         for end in [data.len() - 1, len] {
             if fs.has_changes() { break; }
-            if fs.open(&root[..end]).is_err() && fs.mkdir(&root[..end], 0).and_then(|_| fs.commit()).is_err() { let _ = fs.rollback(); }
+            if fs.open(&root[..end]).is_err() && fs.mkdir(&root[..end], 0).and_then(|_| fs.commit()).is_err() { let _ = rollback_fs(fs); }
         }
     }
     let args = unsafe { &mut *core::ptr::addr_of_mut!(LOADED_ARGS) };
@@ -1920,7 +1931,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     }
     // A client found now may have been absent when Files last looked: keep it, so its
     // cache is cleared with the others.
-    if let Some(slot) = unsafe { (*core::ptr::addr_of_mut!(REGIONS)).get_mut(index) } { *slot = view.virtual_address; }
+    if let Some(slot) = REGIONS.get(index) { slot.store(view.virtual_address, core::sync::atomic::Ordering::Release); }
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if matches!(state, State::Untried) {
         *state = bring_up();
@@ -1948,6 +1959,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         if go && writes_pending() { if let State::Ready(fs) = state { commit_writes(fs); } }
         let fs = match state { State::Ready(fs) => Some(fs), _ => None };
         let result = crate::installer::run(fs, &path[..path_len], r.offset, flags, &mut region[w::PATH_BYTES..w::data_end(index)]);
+        if go { crate::gate_peek::invalidate_all(); }
         // Once the installer has written raw, the driver stops this system's writes and the
         // layout under the mounted filesystem may have changed: drop it until restart.
         if go && DiskFs::diskfs_block_call(sex_pdx::BLOCK_LAYOUT, 0, 0, 0) & 0xFF == sex_pdx::BLOCK_LAYOUT_LOCKED { *state = State::Absent; crate::organize::unmounted(); }
@@ -2022,6 +2034,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         };
         let folder = binding.as_ref().map(|b| &b.root[..b.len]);
         let (st, n) = crate::packages::handle(fs, r.offset, arg, r.length, &mut region[w::PATH_BYTES..w::data_end(index)], folder);
+        crate::gate_peek::invalidate_all();
         return w::reply(r.seq, st, n);
     }
     let fs = match state { State::Ready(fs) => Some(fs), _ => None };
@@ -2295,8 +2308,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
             if !read_only && r.kind != w::WRITE && fs.edits() != edits && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) {
                 let lost = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(UNCOMMITTED), 0) };
                 if lost != 0 { sex_pdx::serial_record!("[files.fs.group.lost] kind={} waiting={} error={:?}", r.kind, lost, e); }
-                let _ = fs.rollback();
-                forget_stats(None);
+                let _ = rollback_fs(fs);
             }
             w::reply(r.seq, status(e), 0)
         }
@@ -2503,8 +2515,8 @@ pub fn clear_bin_overrides() -> usize {
         if fs.remove_path(&full[..at + nlen]).is_ok() { removed += 1; }
     }
     if removed > 0 {
-        if fs.commit().is_err() { let _ = fs.rollback(); removed = 0; }
-        forget_stats(None);
+        if fs.commit().is_err() { let _ = rollback_fs(fs); removed = 0; }
+        else { forget_stats(None); }
         sex_pdx::serial_record!("[files.program.override.cleared] removed={}", removed);
     }
     removed
@@ -2615,9 +2627,15 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
                 Ok(_) if flags & (w::open::CREATE | w::open::EXCL) == w::open::CREATE | w::open::EXCL => return Err(Error::Exists),
                 Ok(st) if dir && st.kind != Kind::Dir => return Err(Error::NotDir),
                 Ok(st) if st.kind == Kind::Dir && flags & (w::open::FILE | w::open::TRUNC) != 0 => return Err(Error::IsDir),
-                Ok(st) if flags & w::open::TRUNC != 0 && st.size != 0 => { fs.truncate(st.id, 0, now)?; settle(fs)?; fs.stat(st.id)? }
+                Ok(st) if flags & w::open::TRUNC != 0 && st.size != 0 => {
+                    if base == sexfs::ROOT { image_cache::invalidate_path(path); } else { crate::gate_peek::invalidate_all(); }
+                    fs.truncate(st.id, 0, now)?;
+                    settle(fs)?;
+                    fs.stat(st.id)?
+                }
                 Ok(st) => st,
                 Err(Error::NotFound) if flags & w::open::CREATE != 0 => {
+                    if base == sexfs::ROOT { image_cache::invalidate_path(path); } else { crate::gate_peek::invalidate_all(); }
                     let id = if dir { fs.mkdir_in(base, path, now)? } else { fs.create_in(base, path, now)? };
                     settle(fs)?;
                     fs.stat(id)?
@@ -2647,7 +2665,7 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             Ok(used as u32)
         }
         w::MKDIR => { fs.mkdir_in(base, path, now)?; settle(fs)?; Ok(0) }
-        w::CREATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::gate_peek::invalidate_path(path); } fs.create_in(base, path, now)?; settle(fs)?; Ok(0) }
+        w::CREATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } else { crate::gate_peek::invalidate_all(); } fs.create_in(base, path, now)?; settle(fs)?; Ok(0) }
         // A document's history (`.versions`) is kept by path: it follows removes and
         // renames by path; one through a handle leaves it where it was.
         w::REMOVE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::gate_peek::invalidate_path(path); crate::versions::follow_remove(fs, path)?; } else { crate::gate_peek::invalidate_all(); } fs.unlink_in(base, path)?; settle(fs)?; Ok(0) }
@@ -2836,7 +2854,7 @@ pub fn replace_own(path: &[u8], data: &[u8]) -> bool {
         while at < data.len() { at += fs.write(id, at as u64, &data[at..], 0)?; }
         fs.commit()
     })();
-    if let Err(e) = done { let _ = fs.rollback(); forget_stats(None); sex_pdx::serial_record!("[files.own.write.failed] error={:?}", e); }
+    if let Err(e) = done { let _ = rollback_fs(fs); sex_pdx::serial_record!("[files.own.write.failed] error={:?}", e); }
     done.is_ok()
 }
 
@@ -2869,7 +2887,7 @@ pub fn write_own_at(path: &[u8], at: u64, data: &[u8]) -> bool {
         while k < data.len() { k += fs.write(st.id, at + k as u64, &data[k..], 0)?; }
         fs.commit()
     })();
-    if done.is_err() { let _ = fs.rollback(); forget_stats(None); }
+    if done.is_err() { let _ = rollback_fs(fs); }
     done.is_ok()
 }
 /// Removes Files' own file `path`, if there.
@@ -2877,8 +2895,8 @@ pub fn remove_own(path: &[u8]) {
     let State::Ready(fs) = (unsafe { &mut *core::ptr::addr_of_mut!(STATE) }) else { return };
     if writes_pending() { commit_writes(fs); }
     image_cache::invalidate_path(path);
-    if fs.remove_path(path).and_then(|_| fs.commit()).is_err() { let _ = fs.rollback(); }
-    forget_stats(None);
+    if fs.remove_path(path).and_then(|_| fs.commit()).is_err() { let _ = rollback_fs(fs); }
+    else { forget_stats(None); }
 }
 
 /// Descriptive identity from Files' exact current run binding, never request text.

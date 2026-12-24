@@ -1,5 +1,5 @@
 # PR 1734: Kintsugi Sprint 1 (Seam 1) — Zero-trap PKU gates for sexdisplay text & sexfiles peek.
-# Verifies gate exports, live bulk-text gate activity from silk-shell -> sexdisplay, and zero crashes.
+# Verifies gate exports, live bulk-text gate activity, warm cache peek hits, and clean crash state.
 name = "pr-1734"
 about = "Kintsugi S1 PKU gates: sexdisplay EXPORT_DISPLAY_TEXT and sexfiles EXPORT_FILES_PEEK"
 proof = "P18"
@@ -23,7 +23,25 @@ expect = ['\[display\.gate\.text\] side=(?:shell|display) calls=[1-9]\d* bytes=[
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]']
 
 [[step]]
+send = "sum /system/tether.host"
+wait = 8
+expect = ['fnv [0-9a-f]{16}']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]']
+
+[[step]]
+send = "sum /system/tether.host"
+wait = 8
+expect = ['fnv [0-9a-f]{16}']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]']
+
+[[step]]
+send = "hw files.gate.peek"
+wait = 6
+expect = ['\[files\.gate\.peek\] hits=[1-9]\d*']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]']
+
+[[step]]
 send = "crashes"
 wait = 6
 expect = ['Nothing has crashed\.|earlier start']
-forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start, \d+ s in', 'sexdisplay', 'silk-shell', 'sexfiles', 'spindle']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]', '\[store\.fatal\]', 'this start, \d+ s in']

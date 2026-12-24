@@ -2912,6 +2912,7 @@ pub extern "C" fn _start() -> ! {
     let mut registration_pending=incarnation.ordinal!=0;
     let mut presentation_pending=false;let mut presentation_sent=false;
     let mut storage_owner=0u8;
+    fs_commands::request_files_peek_gate();
     loop {
         let now = sex_pdx::get_ticks();
         unsafe{NETWORK_PROBE.advance(now);}
@@ -3052,6 +3053,10 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if unsafe{(*core::ptr::addr_of_mut!(silk_command::SILK)).receive(&msg,sb)} {unsafe{content_render(&line,sb);}continue;}
+        if msg.type_id==sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT && msg.caller_pd==sex_pdx::uiir::SHELL_PD {
+            fs_commands::record_files_peek_gate_slot(msg.arg0 as u32);
+            continue;
+        }
         if msg.type_id==1 && unsafe{(*core::ptr::addr_of_mut!(volume_command::VOLUME)).receive(msg.caller_pd,msg.arg0,sb)} {unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1 && unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).receive(msg.caller_pd,msg.arg0,sb)} {unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1 && msg.caller_pd==13 {

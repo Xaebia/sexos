@@ -314,13 +314,57 @@ pub fn invalidate_all() {
     PEEK_INDEX.invalidate_all();
 }
 
-/// Pure seqlock peek over caller-validated region bytes.
+/// Lock-free liveness bitmask of Spindle clients (`SPINDLE_TARGETS[idx]`),
+/// updated ONLY from `sexfiles`'s normal ring-3 loop (default `0`, fail-closed).
+/// Gate entrypoints check only this `AtomicU64` and never issue syscalls.
+pub static SPINDLE_LIVE_MASK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn set_spindle_live_mask(mask: u64) {
+    SPINDLE_LIVE_MASK.store(mask, Ordering::Release);
+}
+
+#[inline]
+pub fn set_spindle_live(client_idx: usize, live: bool) {
+    if client_idx >= 64 {
+        return;
+    }
+    let bit = 1u64 << client_idx;
+    if live {
+        SPINDLE_LIVE_MASK.fetch_or(bit, Ordering::Release);
+    } else {
+        SPINDLE_LIVE_MASK.fetch_and(!bit, Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn is_spindle_live(client_idx: usize) -> bool {
+    client_idx < 64 && (SPINDLE_LIVE_MASK.load(Ordering::Acquire) & (1u64 << client_idx)) != 0
+}
+
+#[cfg(target_os = "none")]
+pub fn refresh_spindle_liveness() {
+    let mut mask = 0u64;
+    for (idx, &target_pd) in sex_pdx::app_catalog::SPINDLE_TARGETS.iter().enumerate() {
+        if idx < 64 && crate::spindle_history::live(target_pd) {
+            mask |= 1u64 << idx;
+        }
+    }
+    set_spindle_live_mask(mask);
+}
+
+/// Pure seqlock peek over caller-validated region bytes using atomic loads/stores
+/// (zero `&mut [u8]` reference aliasing UB against `sexfiles` IPC handlers).
 /// Returns `OK` on hit, `E_MISS` on miss / odd or changed generation / auth failure,
 /// `E_INVALID` on out-of-bounds buffer/length arguments.
-pub fn peek_in_region(
+///
+/// # Safety
+/// `region_base` must point to at least `region_len` readable/writable bytes.
+pub unsafe fn peek_in_region_raw(
     index: &PeekIndex,
     cache: &PageCache,
-    region: &mut [u8],
+    region_base: *mut u8,
+    region_len: usize,
     path_len: usize,
     offset: u64,
     req_len: usize,
@@ -329,11 +373,12 @@ pub fn peek_in_region(
 ) -> u64 {
     let t0 = cycles_now();
     if a3 != 0
+        || region_base.is_null()
         || path_len == 0
         || path_len > w::PATH_BYTES
         || req_len == 0
         || req_len > PEEK_MAX_BYTES
-        || region.len() < w::PATH_BYTES + req_len
+        || region_len < w::PATH_BYTES + req_len
     {
         PEEK_STATS.invalid.fetch_add(1, Ordering::Relaxed);
         return E_INVALID;
@@ -346,9 +391,13 @@ pub fn peek_in_region(
         PEEK_STATS.denied.fetch_add(1, Ordering::Relaxed);
         return E_MISS;
     }
-    // Snapshot path onto callee stack before validating to prevent TOCTOU.
+    // Snapshot path via atomic byte loads onto callee stack before validating to avoid TOCTOU
+    // and avoid forming `&[u8]` / `&mut [u8]` aliases into the shared IPC region.
+    let path_atoms = unsafe { core::slice::from_raw_parts(region_base as *const AtomicU8, path_len) };
     let mut path_buf = [0u8; PEEK_PATH_MAX];
-    path_buf[..path_len].copy_from_slice(&region[..path_len]);
+    for (dst, src) in path_buf[..path_len].iter_mut().zip(path_atoms.iter()) {
+        *dst = src.load(Ordering::Relaxed);
+    }
     let path = &path_buf[..path_len];
     if !is_public_peek_path(path) {
         PEEK_STATS.denied.fetch_add(1, Ordering::Relaxed);
@@ -373,8 +422,10 @@ pub fn peek_in_region(
         return E_MISS;
     }
 
-    let out = &mut region[w::PATH_BYTES..w::PATH_BYTES + req_len];
-    let res = match cache.peek_seqlock(disk_block, in_block, out) {
+    let out_atoms = unsafe {
+        core::slice::from_raw_parts(region_base.add(w::PATH_BYTES) as *const AtomicU8, req_len)
+    };
+    let res = match cache.peek_seqlock_atomic(disk_block, in_block, out_atoms) {
         PeekResult::Hit => {
             PEEK_STATS.hits.fetch_add(1, Ordering::Relaxed);
             OK
@@ -394,29 +445,56 @@ pub fn peek_in_region(
     res
 }
 
-/// Gate entrypoint exported by `sexfiles` under `EXPORT_FILES_PEEK`.
-/// `a0 = client_idx(16) | (path_len(16) << 16)`, `a1 = offset`, `a2 = req_len`, `a3 = 0`.
-pub extern "C" fn entry(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
-    if (a0 >> 32) != 0 || a3 != 0 {
+/// Pure seqlock peek over caller-validated region bytes.
+pub fn peek_in_region(
+    index: &PeekIndex,
+    cache: &PageCache,
+    region: &mut [u8],
+    path_len: usize,
+    offset: u64,
+    req_len: usize,
+    a3: u64,
+    caller_authorized: bool,
+) -> u64 {
+    unsafe {
+        peek_in_region_raw(
+            index,
+            cache,
+            region.as_mut_ptr(),
+            region.len(),
+            path_len,
+            offset,
+            req_len,
+            a3,
+            caller_authorized,
+        )
+    }
+}
+
+/// Per-client non-exported gate entrypoint for Spindle target `IDX`.
+/// `IDX` is monomorphized into the function pointer and granted exclusively to
+/// `SPINDLE_TARGETS[IDX]` via `OP_GRANT` — never read from caller registers!
+/// `a0 = path_len`, `a1 = offset`, `a2 = req_len`, `a3 = 0`.
+pub extern "C" fn entry_for_spindle<const IDX: usize>(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 {
+    if a0 > w::PATH_BYTES as u64 || a3 != 0 {
         PEEK_STATS.invalid.fetch_add(1, Ordering::Relaxed);
         return E_INVALID;
     }
-    let client_idx = (a0 & 0xFFFF) as usize;
-    let path_len = ((a0 >> 16) & 0xFFFF) as usize;
+    let path_len = a0 as usize;
     let Ok(req_len) = usize::try_from(a2) else {
         PEEK_STATS.invalid.fetch_add(1, Ordering::Relaxed);
         return E_INVALID;
     };
-    let Some(&target_pd) = sex_pdx::app_catalog::SPINDLE_TARGETS.get(client_idx) else {
-        PEEK_STATS.denied.fetch_add(1, Ordering::Relaxed);
-        return E_MISS;
-    };
-    let authorized = crate::spindle_history::live(target_pd);
-    if !authorized {
+    if IDX >= sex_pdx::app_catalog::SPINDLE_TARGETS.len() || !is_spindle_live(IDX) {
         PEEK_STATS.denied.fetch_add(1, Ordering::Relaxed);
         return E_MISS;
     }
-    let Some(region) = crate::fs_service::peek_region_slice(client_idx) else {
+    let Some((region_base, region_len)) = crate::fs_service::peek_region_raw(IDX) else {
         PEEK_STATS.misses.fetch_add(1, Ordering::Relaxed);
         return E_MISS;
     };
@@ -424,5 +502,18 @@ pub extern "C" fn entry(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
         PEEK_STATS.misses.fetch_add(1, Ordering::Relaxed);
         return E_MISS;
     };
-    peek_in_region(&PEEK_INDEX, cache, region, path_len, a1, req_len, a3, true)
+    unsafe { peek_in_region_raw(&PEEK_INDEX, cache, region_base, region_len, path_len, a1, req_len, a3, true) }
 }
+
+const _: () = assert!(sex_pdx::app_catalog::SPINDLE_TARGETS.len() == 9);
+pub const ENTRY_TABLE: [sex_pdx::gate::GateFn; sex_pdx::app_catalog::SPINDLE_TARGETS.len()] = [
+    entry_for_spindle::<0>,
+    entry_for_spindle::<1>,
+    entry_for_spindle::<2>,
+    entry_for_spindle::<3>,
+    entry_for_spindle::<4>,
+    entry_for_spindle::<5>,
+    entry_for_spindle::<6>,
+    entry_for_spindle::<7>,
+    entry_for_spindle::<8>,
+];

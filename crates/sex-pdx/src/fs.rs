@@ -3,6 +3,10 @@
 //! Files alone; holding that region and a route to Files is the whole right to use it.
 
 pub const OP: u64 = 0x54;
+/// Non-exported `sexfiles` warm-peek Gate grant handshake (`Spindle <-> silk-shell <-> sexfiles`).
+pub const OP_FILES_PEEK_GATE_GRANT: u64 = 0x290;
+/// `sexfiles` protection domain id (`FILES`).
+pub const FILES_PD: u32 = 11;
 pub const CLIENT_SLOT: u64 = 258;
 pub const PROVIDER_SLOT_BASE: u64 = 300;
 pub const REGION_ID_BASE: u32 = 0x5000;

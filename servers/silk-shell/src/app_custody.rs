@@ -114,6 +114,7 @@ impl Entry {
             0x274 | 0x279 => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|i.app!=crate::app_catalog::App::Spindle) && args == [self.target as u64,self.task as u64,0],
             // Existing Spindle launcher route selects a fixed shell action.
             0x15 => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|i.app==crate::app_catalog::App::Spindle) && args[0] <= 7 && args[1] == 0 && args[2] == 0,
+            0x290 /* sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT */ => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|i.app==crate::app_catalog::App::Spindle) && args[0] <= 1 && args[1] == 0 && args[2] == 0,
             0 => crate::app_catalog::by_surface(self.target,self.surface).is_some_and(|i|i.app==crate::app_catalog::App::Spindle) && args == [0;3], // no-effect endpoint probe
             _ => false,
         }

@@ -109,6 +109,7 @@ fn cycles_now() -> u64 {
 
 pub struct TextGateRing {
     writer_busy: AtomicBool,
+    consumer_sleeping: AtomicBool,
     cmd_head: AtomicUsize,
     cmd_tail: AtomicUsize,
     byte_head: AtomicUsize,
@@ -128,6 +129,7 @@ impl TextGateRing {
     pub const fn new() -> Self {
         Self {
             writer_busy: AtomicBool::new(false),
+            consumer_sleeping: AtomicBool::new(false),
             cmd_head: AtomicUsize::new(0),
             cmd_tail: AtomicUsize::new(0),
             byte_head: AtomicUsize::new(0),
@@ -140,6 +142,33 @@ impl TextGateRing {
 
     pub fn is_empty(&self) -> bool {
         self.cmd_head.load(Ordering::Acquire) == self.cmd_tail.load(Ordering::Relaxed)
+    }
+
+    /// Dekker consumer-side half before entering `sys_wait_self*`:
+    /// stores `consumer_sleeping = true` (`SeqCst`), then re-checks the ring.
+    /// Returns `true` (and clears `consumer_sleeping`) if items arrived in the
+    /// window so the consumer MUST drain instead of sleeping.
+    #[inline]
+    pub fn begin_sleep_check(&self) -> bool {
+        self.consumer_sleeping.store(true, Ordering::SeqCst);
+        let has_work =
+            self.cmd_head.load(Ordering::SeqCst) != self.cmd_tail.load(Ordering::Relaxed);
+        if has_work {
+            self.consumer_sleeping.store(false, Ordering::Release);
+        }
+        has_work
+    }
+
+    /// Clears `consumer_sleeping` after returning from sleep.
+    #[inline]
+    pub fn end_sleep(&self) {
+        self.consumer_sleeping.store(false, Ordering::Release);
+    }
+
+    /// Expose `consumer_sleeping` state for host Dekker unit tests.
+    #[cfg(test)]
+    pub fn set_sleeping_for_test(&self, sleeping: bool) {
+        self.consumer_sleeping.store(sleeping, Ordering::SeqCst);
     }
 
     /// Force contention flag for host tests simulating a concurrent preempted writer.
@@ -280,12 +309,11 @@ impl TextGateRing {
             return E_BUSY;
         }
 
-        let was_empty = used_cmds == 0;
         if payload_len > 0 {
             let mask = UTF8_RING_BYTES - 1;
             let utf8 = unsafe { &mut *self.utf8.get() };
             for (i, &b) in payload.iter().enumerate() {
-                utf8[(b_head + i) & mask] = b;
+                utf8[b_head.wrapping_add(i) & mask] = b;
             }
             self.byte_head
                 .store(b_head.wrapping_add(payload_len), Ordering::Release);
@@ -295,6 +323,9 @@ impl TextGateRing {
             (*self.cmds.get())[head & (CMD_RING_SLOTS - 1)] = slot;
         }
         self.cmd_head.store(head.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let need_wake = self.consumer_sleeping.load(Ordering::SeqCst)
+            || self.cmd_tail.load(Ordering::Relaxed) == head;
 
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         if payload_len > 0 {
@@ -302,14 +333,14 @@ impl TextGateRing {
                 .pushed_bytes
                 .fetch_add(payload_len as u64, Ordering::Relaxed);
         }
-        if was_empty {
+        if need_wake {
             self.stats.wakes.fetch_add(1, Ordering::Relaxed);
         }
         self.stats
             .cycles
             .fetch_add(cycles_now().wrapping_sub(t0), Ordering::Relaxed);
 
-        if was_empty {
+        if need_wake {
             OK_WAKE
         } else {
             OK
@@ -330,7 +361,7 @@ impl TextGateRing {
             let mask = UTF8_RING_BYTES - 1;
             let utf8 = unsafe { &*self.utf8.get() };
             for (i, out) in utf8_out[..n].iter_mut().enumerate() {
-                *out = utf8[(b_tail + i) & mask];
+                *out = utf8[b_tail.wrapping_add(i) & mask];
             }
             self.byte_tail
                 .store(b_tail.wrapping_add(n), Ordering::Release);
