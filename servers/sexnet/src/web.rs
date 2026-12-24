@@ -73,46 +73,62 @@ struct SecureResolve {
     result: Option<Result<Answers, ()>>,
 }
 
+/// TLS wire transfer chunk (16 KiB): matches a full TLS record without consuming stack.
+const TLS_PUMP_CHUNK: usize = 16 * 1024;
+/// Scratch buffer for draining encrypted RX bytes from smoltcp into TLS (sexnet is single-threaded).
+static mut TLS_RX_CHUNK: [u8; TLS_PUMP_CHUNK] = [0; TLS_PUMP_CHUNK];
+
 /// One flow of the service: who holds it (and under which of their own numbers) and,
 /// when encrypted, its TLS session and the wire bytes still to send. `listening` is the
 /// port a listening flow listens on.
-struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, last_active_at: Option<u64>, tls_started_at: Option<u64>, out: [u8; 1400], out_at: usize, out_len: usize }
+struct Slot { owner: Option<(Identity, u8)>, listening: u16, tls: Option<Session>, host: Vec<u8>, told: bool, told_closed: bool, connect_at: u64, last_active_at: Option<u64>, tls_started_at: Option<u64>, out: Vec<u8>, out_at: usize, out_len: usize }
 impl Slot {
     /// A slot for a new flow. Its TLS session, when it has one, sizes its own queues.
-    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, last_active_at: None, tls_started_at: None, out: [0; 1400], out_at: 0, out_len: 0 }) }
+    fn new() -> Option<Slot> { Some(Slot { owner: None, listening: 0, tls: None, host: Vec::new(), told: false, told_closed: false, connect_at: 0, last_active_at: None, tls_started_at: None, out: Vec::new(), out_at: 0, out_len: 0 }) }
     /// Moves encrypted bytes between flow `i` and its session.
     fn pump(&mut self, i: usize, engine: &mut Engine<'static>, now: u64) {
         let Some(tls) = self.tls.as_mut() else { return };
         let mut moved = false;
-        for _ in 0..4 {
-            let mut chunk = [0u8; 1400];
+        // Drain encrypted RX from smoltcp up to `tls.wire_room()` in 16 KiB chunks,
+        // then run `tls.poll()` once for the entire batch.
+        // SAFETY: sexnet runs a single thread; `TLS_RX_CHUNK` does not escape `pump`.
+        let chunk = unsafe { &mut *core::ptr::addr_of_mut!(TLS_RX_CHUNK) };
+        let mut drained = false;
+        loop {
             let room = tls.wire_room().min(chunk.len());
-            let mut drained = false;
-            if room > 0 {
-                match engine.open_receive(i, &mut chunk[..room]) {
-                    Ok(0) | Err(_) => drained = true,
-                    Ok(n) => { tls.offer_wire(&chunk[..n]); moved = true; }
-                }
+            if room == 0 { break; }
+            match engine.open_receive(i, &mut chunk[..room]) {
+                Ok(0) | Err(_) => { drained = true; break; }
+                Ok(n) => { tls.offer_wire(&chunk[..n]); moved = true; }
             }
-            // Closed only once the flow holds nothing more for the session.
-            if drained && matches!(engine.open_state(i), OpenState::PeerClosed | OpenState::Closed) { tls.peer_closed(); }
-            tls.poll();
+        }
+        // Closed only once the flow holds nothing more for the session.
+        if drained && matches!(engine.open_state(i), OpenState::PeerClosed | OpenState::Closed) { tls.peer_closed(); }
+        tls.poll();
+        for _ in 0..4 {
             if self.out_at == self.out_len {
+                if tls.wire_waiting() == 0 { break; }
+                if self.out.len() < TLS_PUMP_CHUNK {
+                    if self.out.try_reserve_exact(TLS_PUMP_CHUNK - self.out.len()).is_err() { break; }
+                    self.out.resize(TLS_PUMP_CHUNK, 0);
+                }
                 self.out_len = tls.take_wire(&mut self.out);
                 self.out_at = 0;
-                if self.out_len > 0 { moved = true; }
+                if self.out_len > 0 { moved = true; } else { break; }
             }
             if self.out_at < self.out_len {
                 match engine.open_send(i, &self.out[self.out_at..self.out_len]) {
+                    Ok(0) => break,
                     Ok(n) => {
                         self.out_at += n;
-                        if n > 0 { moved = true; }
+                        moved = true;
                     }
                     Err(_) => {
                         // Peer closed/reset while encrypted bytes remained staged: drop them
                         // so neither pump nor active() retains a dead flow forever.
                         self.out_at = 0;
                         self.out_len = 0;
+                        break;
                     }
                 }
             }
@@ -136,6 +152,7 @@ impl Slot {
         self.host.clear();
         self.last_active_at = None;
         self.tls_started_at = None;
+        self.out = Vec::new();
         self.out_at = 0; self.out_len = 0;
         if let Some(e) = engine { e.open_close(i); }
     }
