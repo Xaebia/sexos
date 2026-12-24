@@ -1078,6 +1078,749 @@ fn resample_rms(env: &LevelEnvelope, step_us: Micros) -> Vec<u16> {
     out
 }
 
+/// Strict total ordering matching the ascending-lag brute-force tie-breaker:
+/// higher `score` wins; exact ties prefer smaller `|lag|`, then smaller (negative) `lag`.
+#[inline]
+fn is_better_lag(score: i128, lag: isize, best_score: i128, best_lag: isize) -> bool {
+    score > best_score
+        || (score == best_score
+            && (lag.abs() < best_lag.abs()
+                || (lag.abs() == best_lag.abs() && lag < best_lag)))
+}
+
+/// Exact integer dot product of two centered slices (`|v| <= 262_140`), chunked into
+/// overflow-free `i64` accumulators (`65_536 * 262_140^2 < 4.51e15 << i64::MAX`) before
+/// folding into `i128` for auto-vectorization with zero precision loss.
+#[inline]
+fn exact_dot_i128(r: &[i32], t: &[i32]) -> i128 {
+    debug_assert_eq!(r.len(), t.len());
+    const CHUNK: usize = 65_536;
+    let mut dot: i128 = 0;
+    for (rc, tc) in r.chunks(CHUNK).zip(t.chunks(CHUNK)) {
+        let mut acc: i64 = 0;
+        for (&rv, &tv) in rc.iter().zip(tc.iter()) {
+            acc += rv as i64 * tv as i64;
+        }
+        dot += acc as i128;
+    }
+    dot
+}
+
+/// Exact normalized fixed-point correlation score (`[-1e9, +1e9]` ppb) at `lag`, using
+/// `O(1)` prefix squared-energy norms and chunked exact `i128` dot product.
+#[inline]
+fn exact_score_for_lag(
+    ref_centered: &[i32],
+    tgt_centered: &[i32],
+    prefix_r: &[u128],
+    prefix_t: &[u128],
+    lag: isize,
+) -> Option<i128> {
+    let i_start = lag.max(0) as usize;
+    let j_start = (-lag).max(0) as usize;
+    let overlap = (ref_centered.len() - i_start).min(tgt_centered.len() - j_start);
+    let norm_r = prefix_r[i_start + overlap] - prefix_r[i_start];
+    let norm_t = prefix_t[j_start + overlap] - prefix_t[j_start];
+    let denom = (norm_r * norm_t).isqrt();
+    if denom == 0 {
+        return None;
+    }
+    let dot = exact_dot_i128(
+        &ref_centered[i_start..i_start + overlap],
+        &tgt_centered[j_start..j_start + overlap],
+    );
+    Some((dot * 1_000_000_000i128) / denom as i128)
+}
+
+/// Pure `#![no_std]` IEEE-754 inverse square root (`1 / sqrt(x)`) with zero divisions:
+/// bit-halved initial approximation followed by 5 Newton-Raphson FMA iterations
+/// (quadratically converges past full 53-bit `f64` precision).
+#[inline]
+fn inv_sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let half_x = 0.5 * x;
+    let mut y = f64::from_bits(0x5fe6_eb50_c7b5_37a9u64 - (x.to_bits() >> 1));
+    for _ in 0..5 {
+        y *= 1.5 - half_x * y * y;
+    }
+    y
+}
+
+/// Pure `#![no_std]` round-to-nearest integer conversion for finite `f64` dot estimates.
+#[inline]
+fn round_f64_to_i128(v: f64) -> i128 {
+    if v >= 0.0 {
+        (v + 0.5) as i128
+    } else {
+        (v - 0.5) as i128
+    }
+}
+
+/// Builds quarter-wave cosine table `cos_q[k] = cos(2*pi*k / n)` for `k = 0..=n/4` using
+/// pure `#![no_std]` recursive unit-vector half-angle bisection (no libm / `std` trig).
+fn build_quarter_cos(n: usize) -> Vec<f64> {
+    debug_assert!(n >= 4 && n.is_power_of_two());
+    let q = n / 4;
+    let mut cos_q = vec![0.0f64; q + 1];
+    cos_q[0] = 1.0;
+    cos_q[q] = 0.0;
+    if q >= 2 {
+        cos_q[q / 2] = core::f64::consts::FRAC_1_SQRT_2;
+        let half_q = q / 2;
+        let mut step = half_q;
+        while step >= 2 {
+            let half = step / 2;
+            let mut i0 = 0;
+            while i0 < half_q {
+                let i1 = i0 + step;
+                let mid = i0 + half;
+                let cx = cos_q[i0] + cos_q[i1];
+                let sx = cos_q[q - i0] + cos_q[q - i1];
+                let inv_len = inv_sqrt_f64(cx * cx + sx * sx);
+                cos_q[mid] = cx * inv_len;
+                cos_q[q - mid] = sx * inv_len;
+                i0 += step;
+            }
+            step = half;
+        }
+    }
+    cos_q
+}
+
+/// Zero-bit-reversal Stockham auto-sort DIF Radix-4/2 forward complex FFT
+/// (`e^{-i 2*pi*k*n / N}`) over split `re`/`im` buffers of power-of-two length `n >= 4`.
+///
+/// Twiddle factors are hoisted constant across every inner `j in 0..s` unit-stride SIMD loop,
+/// eliminating bit-reversal permutations, branch mispredicts, and auxiliary twiddle tables.
+/// Returns `true` if the natural-order spectrum resides in `buf_*`, or `false` in `tmp_*`.
+fn fft_forward_stockham(
+    buf_re: &mut [f64],
+    buf_im: &mut [f64],
+    tmp_re: &mut [f64],
+    tmp_im: &mut [f64],
+    cos_q: &[f64],
+    table_n: usize,
+) -> bool {
+    let n = buf_re.len();
+    debug_assert_eq!(buf_im.len(), n);
+    debug_assert_eq!(tmp_re.len(), n);
+    debug_assert_eq!(tmp_im.len(), n);
+    debug_assert!(n >= 4 && n.is_power_of_two());
+    let q_tbl = table_n / 4;
+    assert!(cos_q.len() > q_tbl);
+
+    let mut src_re: &mut [f64] = buf_re;
+    let mut src_im: &mut [f64] = buf_im;
+    let mut dst_re: &mut [f64] = tmp_re;
+    let mut dst_im: &mut [f64] = tmp_im;
+    let mut in_buf = true;
+
+    // Stage 0 (`s = 1`, `m = n / 4`): linear sweep across the 4 quarters with `w` advancing
+    // monotonically through `cos_q`.
+    {
+        let m = n / 4;
+        let tw_step = table_n / n;
+        let (x0r, rest) = src_re.split_at(m);
+        let (x1r, rest) = rest.split_at(m);
+        let (x2r, x3r) = rest.split_at(m);
+        let (x0i, rest) = src_im.split_at(m);
+        let (x1i, rest) = rest.split_at(m);
+        let (x2i, x3i) = rest.split_at(m);
+
+        let mut k1 = 0usize;
+        for (k, (yr, yi)) in dst_re
+            .chunks_exact_mut(4)
+            .zip(dst_im.chunks_exact_mut(4))
+            .enumerate()
+        {
+            let a0r = x0r[k] + x2r[k];
+            let a0i = x0i[k] + x2i[k];
+            let a1r = x0r[k] - x2r[k];
+            let a1i = x0i[k] - x2i[k];
+            let a2r = x1r[k] + x3r[k];
+            let a2i = x1i[k] + x3i[k];
+            let a3r = x1r[k] - x3r[k];
+            let a3i = x1i[k] - x3i[k];
+
+            let w1r = cos_q[k1];
+            let w1i = -cos_q[q_tbl - k1];
+            k1 += tw_step;
+            let w2r = w1r * w1r - w1i * w1i;
+            let w2i = 2.0 * w1r * w1i;
+            let w3r = w1r * w2r - w1i * w2i;
+            let w3i = w1r * w2i + w1i * w2r;
+
+            yr[0] = a0r + a2r;
+            yi[0] = a0i + a2i;
+
+            let t1r = a1r + a3i;
+            let t1i = a1i - a3r;
+            yr[1] = w1r * t1r - w1i * t1i;
+            yi[1] = w1r * t1i + w1i * t1r;
+
+            let t2r = a0r - a2r;
+            let t2i = a0i - a2i;
+            yr[2] = w2r * t2r - w2i * t2i;
+            yi[2] = w2r * t2i + w2i * t2r;
+
+            let t3r = a1r - a3i;
+            let t3i = a1i + a3r;
+            yr[3] = w3r * t3r - w3i * t3i;
+            yi[3] = w3r * t3i + w3i * t3r;
+        }
+        core::mem::swap(&mut src_re, &mut dst_re);
+        core::mem::swap(&mut src_im, &mut dst_im);
+        in_buf = !in_buf;
+    }
+
+    // Subsequent Radix-4 stages (`s = 4, 16, 64, ...`, `m = n / (4 * s)`):
+    // One `(w1, w2, w3)` tuple is hoisted in registers across all `s` contiguous elements.
+    let mut s = 4usize;
+    while s * 4 <= n {
+        let m = n / (s * 4);
+        let q_stride = n / 4;
+        let (q0r, rest) = src_re.split_at(q_stride);
+        let (q1r, rest) = rest.split_at(q_stride);
+        let (q2r, q3r) = rest.split_at(q_stride);
+        let (q0i, rest) = src_im.split_at(q_stride);
+        let (q1i, rest) = rest.split_at(q_stride);
+        let (q2i, q3i) = rest.split_at(q_stride);
+
+        if m == 1 {
+            // Final Radix-4 stage (`k = 0` only): `w1 = w2 = w3 = 1` -> zero multiplies.
+            let (y0r, rest) = dst_re.split_at_mut(s);
+            let (y1r, rest) = rest.split_at_mut(s);
+            let (y2r, y3r) = rest.split_at_mut(s);
+            let (y0i, rest) = dst_im.split_at_mut(s);
+            let (y1i, rest) = rest.split_at_mut(s);
+            let (y2i, y3i) = rest.split_at_mut(s);
+            for j in 0..s {
+                let a0r = q0r[j] + q2r[j];
+                let a0i = q0i[j] + q2i[j];
+                let a1r = q0r[j] - q2r[j];
+                let a1i = q0i[j] - q2i[j];
+                let a2r = q1r[j] + q3r[j];
+                let a2i = q1i[j] + q3i[j];
+                let a3r = q1r[j] - q3r[j];
+                let a3i = q1i[j] - q3i[j];
+                y0r[j] = a0r + a2r;
+                y0i[j] = a0i + a2i;
+                y1r[j] = a1r + a3i;
+                y1i[j] = a1i - a3r;
+                y2r[j] = a0r - a2r;
+                y2i[j] = a0i - a2i;
+                y3r[j] = a1r - a3i;
+                y3i[j] = a1i + a3r;
+            }
+        } else {
+            let tw_step = table_n / (m * 4);
+            let mut k1 = 0usize;
+            for (k, (out_r, out_i)) in dst_re
+                .chunks_exact_mut(4 * s)
+                .zip(dst_im.chunks_exact_mut(4 * s))
+                .enumerate()
+            {
+                let off = k * s;
+                let x0r = &q0r[off..off + s];
+                let x1r = &q1r[off..off + s];
+                let x2r = &q2r[off..off + s];
+                let x3r = &q3r[off..off + s];
+                let x0i = &q0i[off..off + s];
+                let x1i = &q1i[off..off + s];
+                let x2i = &q2i[off..off + s];
+                let x3i = &q3i[off..off + s];
+
+                let (y0r, rest) = out_r.split_at_mut(s);
+                let (y1r, rest) = rest.split_at_mut(s);
+                let (y2r, y3r) = rest.split_at_mut(s);
+                let (y0i, rest) = out_i.split_at_mut(s);
+                let (y1i, rest) = rest.split_at_mut(s);
+                let (y2i, y3i) = rest.split_at_mut(s);
+
+                let w1r = cos_q[k1];
+                let w1i = -cos_q[q_tbl - k1];
+                k1 += tw_step;
+                let w2r = w1r * w1r - w1i * w1i;
+                let w2i = 2.0 * w1r * w1i;
+                let w3r = w1r * w2r - w1i * w2i;
+                let w3i = w1r * w2i + w1i * w2r;
+
+                for j in 0..s {
+                    let a0r = x0r[j] + x2r[j];
+                    let a0i = x0i[j] + x2i[j];
+                    let a1r = x0r[j] - x2r[j];
+                    let a1i = x0i[j] - x2i[j];
+                    let a2r = x1r[j] + x3r[j];
+                    let a2i = x1i[j] + x3i[j];
+                    let a3r = x1r[j] - x3r[j];
+                    let a3i = x1i[j] - x3i[j];
+
+                    y0r[j] = a0r + a2r;
+                    y0i[j] = a0i + a2i;
+
+                    let t1r = a1r + a3i;
+                    let t1i = a1i - a3r;
+                    y1r[j] = w1r * t1r - w1i * t1i;
+                    y1i[j] = w1r * t1i + w1i * t1r;
+
+                    let t2r = a0r - a2r;
+                    let t2i = a0i - a2i;
+                    y2r[j] = w2r * t2r - w2i * t2i;
+                    y2i[j] = w2r * t2i + w2i * t2r;
+
+                    let t3r = a1r - a3i;
+                    let t3i = a1i + a3r;
+                    y3r[j] = w3r * t3r - w3i * t3i;
+                    y3i[j] = w3r * t3i + w3i * t3r;
+                }
+            }
+        }
+        core::mem::swap(&mut src_re, &mut dst_re);
+        core::mem::swap(&mut src_im, &mut dst_im);
+        in_buf = !in_buf;
+        s *= 4;
+    }
+
+    // Odd log2(n): final multiplier-free Radix-2 stage (`s = n / 2, m = 1, w = 1`).
+    if s < n {
+        debug_assert_eq!(s * 2, n);
+        let (x0r, x1r) = src_re.split_at(s);
+        let (x0i, x1i) = src_im.split_at(s);
+        let (y0r, y1r) = dst_re.split_at_mut(s);
+        let (y0i, y1i) = dst_im.split_at_mut(s);
+        for j in 0..s {
+            y0r[j] = x0r[j] + x1r[j];
+            y0i[j] = x0i[j] + x1i[j];
+            y1r[j] = x0r[j] - x1r[j];
+            y1i[j] = x0i[j] - x1i[j];
+        }
+        in_buf = !in_buf;
+    }
+
+    in_buf
+}
+
+/// Selects a cache-friendly power-of-two FFT block size `B > span` for overlap-accumulate
+/// cross-correlation (`16384..=65536` sweet spot while keeping block advance `B - span > B/2`
+/// and never exceeding the single-block power-of-two size `(t_eff + span).next_power_of_two()`).
+#[inline]
+fn choose_fft_block_size(t_eff: usize, span: usize) -> usize {
+    let min_efficient_b = (span.saturating_mul(2).saturating_add(1))
+        .max(8)
+        .next_power_of_two();
+    let preferred_b = span
+        .saturating_mul(4)
+        .clamp(16_384, 65_536)
+        .next_power_of_two();
+    let single_b = t_eff.saturating_add(span).max(8).next_power_of_two();
+    preferred_b.max(min_efficient_b).min(single_b)
+}
+
+/// Direct exact `i128` cross-correlation search over `lag_lo..=lag_hi` (used for tiny
+/// inputs where FFT setup overhead outweighs direct evaluation).
+fn sync_offset_direct(
+    ref_centered: &[i32],
+    tgt_centered: &[i32],
+    prefix_r: &[u128],
+    prefix_t: &[u128],
+    lag_lo: isize,
+    lag_hi: isize,
+) -> isize {
+    let mut best_lag: isize = 0;
+    let mut best_score: i128 = i128::MIN;
+    for lag in lag_lo..=lag_hi {
+        if let Some(score) =
+            exact_score_for_lag(ref_centered, tgt_centered, prefix_r, prefix_t, lag)
+        {
+            if is_better_lag(score, lag, best_score, best_lag) {
+                best_score = score;
+                best_lag = lag;
+            }
+        }
+    }
+    best_lag
+}
+
+/// Block overlap-accumulate 2-for-1 real-input FFT cross-correlation with interval-certified
+/// Pass 1 scoring and exact `i128` branch-and-bound Pass 2 verification on any contenders.
+#[allow(clippy::too_many_arguments)]
+fn sync_offset_fft_blocked(
+    ref_centered: &[i32],
+    tgt_centered: &[i32],
+    prefix_r: &[u128],
+    prefix_t: &[u128],
+    acc_r: u128,
+    acc_t: u128,
+    lag_lo: isize,
+    lag_hi: isize,
+    block_b: usize,
+) -> isize {
+    let r_eff = ref_centered.len();
+    let t_eff = tgt_centered.len();
+    let span = (lag_hi - lag_lo) as usize;
+    debug_assert!(block_b >= 8 && block_b.is_power_of_two() && block_b > span);
+
+    let step = block_b - span;
+    let half_b = block_b / 2;
+    let q = block_b / 4;
+
+    // Exact IEEE-754 power-of-two balancing (`scale_b = 2^shift`) brings `||tgt||_2` within
+    // ~2x of `||ref||_2` inside the 2-for-1 forward FFT without introducing mantissa rounding.
+    let shift: i32 = (acc_r.ilog2() as i32 - acc_t.ilog2() as i32) / 2;
+    let scale_b = f64::from_bits(((1023 + shift) as u64) << 52);
+    let inv_scale = f64::from_bits(((1023 - shift) as u64) << 52);
+
+    let cos_q = build_quarter_cos(block_b);
+    let mut buf_re = vec![0.0f64; block_b];
+    let mut buf_im = vec![0.0f64; block_b];
+    let mut tmp_re = vec![0.0f64; block_b];
+    let mut tmp_im = vec![0.0f64; block_b];
+    let mut acc_re = vec![0.0f64; half_b + 1];
+    let mut acc_im = vec![0.0f64; half_b + 1];
+
+    let mut num_blocks: usize = 0;
+    let mut p: usize = 0;
+    while p < t_eff {
+        // Load `a[n] = r[p + lag_lo + n]` for `0 <= n < block_b` (0 outside `0..r_eff`).
+        let r_origin = p as isize + lag_lo;
+        if r_origin >= r_eff as isize {
+            // Every remaining block has `r_origin >= r_eff` -> `a` is identically zero.
+            break;
+        }
+        num_blocks += 1;
+        if r_origin >= 0 {
+            let r_start = r_origin as usize;
+            let copy_len = (r_eff - r_start).min(block_b);
+            for (dst, &src) in buf_re[..copy_len]
+                .iter_mut()
+                .zip(&ref_centered[r_start..r_start + copy_len])
+            {
+                *dst = src as f64;
+            }
+            buf_re[copy_len..].fill(0.0);
+        } else {
+            let n_zero = (-r_origin) as usize;
+            if n_zero < block_b {
+                buf_re[..n_zero].fill(0.0);
+                let copy_len = r_eff.min(block_b - n_zero);
+                for (dst, &src) in buf_re[n_zero..n_zero + copy_len]
+                    .iter_mut()
+                    .zip(&ref_centered[..copy_len])
+                {
+                    *dst = src as f64;
+                }
+                buf_re[n_zero + copy_len..].fill(0.0);
+            } else {
+                buf_re.fill(0.0);
+            }
+        }
+
+        // Load `b[m] = t[p + m] * scale_b` for `0 <= m < min(step, t_eff - p)`, zero-padded.
+        let t_copy = (t_eff - p).min(step);
+        for (dst, &src) in buf_im[..t_copy]
+            .iter_mut()
+            .zip(&tgt_centered[p..p + t_copy])
+        {
+            *dst = src as f64 * scale_b;
+        }
+        buf_im[t_copy..].fill(0.0);
+
+        // Single 2-for-1 real-input forward FFT of `a + i*b`.
+        let res_in_buf = fft_forward_stockham(
+            &mut buf_re,
+            &mut buf_im,
+            &mut tmp_re,
+            &mut tmp_im,
+            &cos_q,
+            block_b,
+        );
+        let (z_re, z_im): (&[f64], &[f64]) = if res_in_buf {
+            (&buf_re, &buf_im)
+        } else {
+            (&tmp_re, &tmp_im)
+        };
+
+        // Unpack `4 * A[k] * conj(B[k])` for `k = 0..=half_b` and accumulate across blocks.
+        acc_re[0] += 4.0 * z_re[0] * z_im[0];
+        acc_re[half_b] += 4.0 * z_re[half_b] * z_im[half_b];
+        let z_lo_re = &z_re[1..half_b];
+        let z_lo_im = &z_im[1..half_b];
+        let z_hi_re = &z_re[half_b + 1..block_b];
+        let z_hi_im = &z_im[half_b + 1..block_b];
+        for ((((&r1, &x1), (&r2, &x2)), ar_dst), ai_dst) in z_lo_re
+            .iter()
+            .zip(z_lo_im.iter())
+            .zip(z_hi_re.iter().rev().zip(z_hi_im.iter().rev()))
+            .zip(acc_re[1..half_b].iter_mut())
+            .zip(acc_im[1..half_b].iter_mut())
+        {
+            let ar2 = r1 + r2;
+            let ai2 = x1 - x2;
+            let br2 = x1 + x2;
+            let bi2 = r2 - r1;
+            *ar_dst += ar2 * br2 + ai2 * bi2;
+            *ai_dst += ai2 * br2 - ar2 * bi2;
+        }
+
+        p += step;
+    }
+
+    // Single half-size (`B / 2`) real inverse FFT via forward `DFT_{B/2}` on `2 * conj(Y)`.
+    for k in 0..=q {
+        let mk = half_b - k;
+        let er = acc_re[k] + acc_re[mk];
+        let ei = acc_im[k] - acc_im[mk];
+        let or = acc_re[k] - acc_re[mk];
+        let oi = acc_im[k] + acc_im[mk];
+        let c = cos_q[k];
+        let s = cos_q[q - k];
+        buf_re[k] = er - s * or - c * oi;
+        buf_im[k] = -(ei + c * or - s * oi);
+    }
+    for k in (q + 1)..half_b {
+        let mk = half_b - k;
+        let er = acc_re[k] + acc_re[mk];
+        let ei = acc_im[k] - acc_im[mk];
+        let or = acc_re[k] - acc_re[mk];
+        let oi = acc_im[k] + acc_im[mk];
+        let c = -cos_q[mk];
+        let s = cos_q[k - q];
+        buf_re[k] = er - s * or - c * oi;
+        buf_im[k] = -(ei + c * or - s * oi);
+    }
+    let out_in_buf = fft_forward_stockham(
+        &mut buf_re[..half_b],
+        &mut buf_im[..half_b],
+        &mut tmp_re[..half_b],
+        &mut tmp_im[..half_b],
+        &cos_q,
+        block_b,
+    );
+    let (out_re, out_im): (&[f64], &[f64]) = if out_in_buf {
+        (&buf_re[..half_b], &buf_im[..half_b])
+    } else {
+        (&tmp_re[..half_b], &tmp_im[..half_b])
+    };
+
+    // Undo `scale_b` (`inv_scale`), unpacked `4x`, and `2 * (B/2) = B` inverse DFT scaling.
+    let out_scale = inv_scale / (4.0 * block_b as f64);
+
+    // Conservative rigorous dot-product error bound covering IEEE-754 FFT rounding across all
+    // blocks (`~500x` above worst-case f64 error) + integer rounding margin.
+    let energy_geom = (acc_r.isqrt() + 1).saturating_mul(acc_t.isqrt() + 1);
+    let block_mult = (1 + num_blocks / 64) as u128;
+    let dot_err_bound: u128 = (energy_geom / 100_000_000_000u128)
+        .saturating_mul(block_mult)
+        .saturating_add(16);
+    let dot_err_scaled: u128 = dot_err_bound.saturating_mul(1_000_000_000u128);
+    let dot_err_f64: f64 = (dot_err_bound as f64) * (1.0 + 1e-12) + 2.0;
+
+    let dot_at = |s: usize| -> f64 {
+        if (s & 1) == 0 {
+            out_re[s >> 1] * out_scale
+        } else {
+            -out_im[s >> 1] * out_scale
+        }
+    };
+
+    let norms_at = |lag: isize| -> (u128, u128) {
+        let i_start = lag.max(0) as usize;
+        let j_start = (-lag).max(0) as usize;
+        let overlap = (r_eff - i_start).min(t_eff - j_start);
+        let norm_r = prefix_r[i_start + overlap] - prefix_r[i_start];
+        let norm_t = prefix_t[j_start + overlap] - prefix_t[j_start];
+        (norm_r, norm_t)
+    };
+
+    // Exact `u128::isqrt()` + `i128` interval `[score_lo, score_hi]` for lag `s`.
+    let score_interval = |s: usize, norm_r: u128, norm_t: u128| -> Option<(i128, i128)> {
+        let denom = (norm_r * norm_t).isqrt();
+        if denom == 0 {
+            return None;
+        }
+        let dot_approx = round_f64_to_i128(dot_at(s));
+        let score_mid = (dot_approx * 1_000_000_000i128) / denom as i128;
+        let err_ppb = if dot_err_scaled < denom {
+            1i128
+        } else {
+            (dot_err_scaled / denom + 1) as i128
+        };
+        let lo = (score_mid - err_ppb).max(-1_000_000_000);
+        let hi = (score_mid + err_ppb).min(1_000_000_000);
+        Some((lo, hi))
+    };
+
+    // Pass 1a: pure-`f64` branchless scout (zero `isqrt`, zero `i128` div) to locate the
+    // peak candidate `s_scout` immediately so Pass 1b starts with a tight `best_lo` floor.
+    let mut scout_best_r2: f64 = -2.0;
+    let mut scout_s: Option<usize> = None;
+    for s in 0..=span {
+        let lag = lag_lo + s as isize;
+        let (norm_r, norm_t) = norms_at(lag);
+        if norm_r == 0 || norm_t == 0 {
+            continue;
+        }
+        let d = dot_at(s);
+        let signed_d2 = if d >= 0.0 { d * d } else { -(d * d) };
+        let r2 = signed_d2 / ((norm_r as f64) * (norm_t as f64));
+        if r2 > scout_best_r2 {
+            scout_best_r2 = r2;
+            scout_s = Some(s);
+        }
+    }
+
+    let Some(s_init) = scout_s else {
+        return 0;
+    };
+
+    // Pass 1b: seed `(best_lo, best_lag)` from `s_init`, then sweep all other lags using a
+    // mathematically sound `f64` rejection filter that proves `score_hi(s) < best_lo`
+    // without calling `u128::isqrt()` or `i128` division on clear losers.
+    let init_lag = lag_lo + s_init as isize;
+    let (init_nr, init_nt) = norms_at(init_lag);
+    let Some((mut best_lo, init_hi)) = score_interval(s_init, init_nr, init_nt) else {
+        return 0;
+    };
+    let mut best_lag: isize = init_lag;
+    let mut top1_hi: i128 = init_hi;
+    let mut top1_hi_lag: isize = init_lag;
+    let mut top2_hi: i128 = i128::MIN;
+
+    let safe_thresh_sq = |floor_ppb: i128| -> f64 {
+        let t = (floor_ppb - 4) as f64 * 1e-9 * 0.999_999;
+        t * t
+    };
+    let mut thresh_sq_safe = if best_lo > 4 {
+        safe_thresh_sq(best_lo)
+    } else {
+        0.0
+    };
+
+    for s in 0..=span {
+        if s == s_init {
+            continue;
+        }
+        let lag = lag_lo + s as isize;
+        let (norm_r, norm_t) = norms_at(lag);
+        if norm_r == 0 || norm_t == 0 {
+            continue;
+        }
+        if best_lo > 4 {
+            let dot_up = dot_at(s) + dot_err_f64;
+            if dot_up <= 0.0 {
+                continue;
+            }
+            let prod = (norm_r as f64) * (norm_t as f64);
+            if prod >= 1e14 && prod.is_finite() && dot_up * dot_up < thresh_sq_safe * prod {
+                continue;
+            }
+        }
+        let Some((lo, hi)) = score_interval(s, norm_r, norm_t) else {
+            continue;
+        };
+        if is_better_lag(lo, lag, best_lo, best_lag) {
+            best_lo = lo;
+            best_lag = lag;
+            if best_lo > 4 {
+                thresh_sq_safe = safe_thresh_sq(best_lo);
+            }
+        }
+        if hi > top1_hi {
+            top2_hi = top1_hi;
+            top1_hi = hi;
+            top1_hi_lag = lag;
+        } else if hi > top2_hi {
+            top2_hi = hi;
+        }
+    }
+
+    let max_other_hi = if best_lag == top1_hi_lag {
+        top2_hi
+    } else {
+        top1_hi
+    };
+
+    // Certified fast exit: `best_lag`'s exact score strictly exceeds every other lag's
+    // upper bound -> mathematically guaranteed global winner with 0 exact dot products!
+    if best_lo > max_other_hi {
+        return best_lag;
+    }
+
+    // Pass 2a: compute exact `i128` score of `best_lag` first to tighten the lower floor.
+    let mut exact_best_score = exact_score_for_lag(
+        ref_centered,
+        tgt_centered,
+        prefix_r,
+        prefix_t,
+        best_lag,
+    )
+    .unwrap_or(i128::MIN);
+    let mut exact_best_lag = best_lag;
+
+    if exact_best_score >= best_lo && exact_best_score > max_other_hi {
+        return exact_best_lag;
+    }
+
+    // Pass 2b: collect every remaining lag whose `score_hi` can still beat or tie-win over
+    // `(exact_best_score, exact_best_lag)`, sort in exact best-first order, and branch-and-bound.
+    let exact_thresh_sq = if exact_best_score > 4 {
+        safe_thresh_sq(exact_best_score)
+    } else {
+        0.0
+    };
+    let mut contenders: Vec<(i128, isize)> = Vec::new();
+    for s in 0..=span {
+        let lag = lag_lo + s as isize;
+        if lag == exact_best_lag {
+            continue;
+        }
+        let (norm_r, norm_t) = norms_at(lag);
+        if norm_r == 0 || norm_t == 0 {
+            continue;
+        }
+        if exact_best_score > 4 {
+            let dot_up = dot_at(s) + dot_err_f64;
+            if dot_up <= 0.0 {
+                continue;
+            }
+            let prod = (norm_r as f64) * (norm_t as f64);
+            if prod >= 1e14 && prod.is_finite() && dot_up * dot_up < exact_thresh_sq * prod {
+                continue;
+            }
+        }
+        let Some((_, hi)) = score_interval(s, norm_r, norm_t) else {
+            continue;
+        };
+        if is_better_lag(hi, lag, exact_best_score, exact_best_lag) {
+            contenders.push((hi, lag));
+        }
+    }
+
+    contenders.sort_unstable_by(|&(ha, la), &(hb, lb)| {
+        hb.cmp(&ha)
+            .then_with(|| la.abs().cmp(&lb.abs()))
+            .then_with(|| la.cmp(&lb))
+    });
+
+    for (hi, lag) in contenders {
+        if !is_better_lag(hi, lag, exact_best_score, exact_best_lag) {
+            break;
+        }
+        if let Some(score) =
+            exact_score_for_lag(ref_centered, tgt_centered, prefix_r, prefix_t, lag)
+        {
+            if is_better_lag(score, lag, exact_best_score, exact_best_lag) {
+                exact_best_score = score;
+                exact_best_lag = lag;
+            }
+        }
+    }
+
+    exact_best_lag
+}
+
 /// Finds the lag in `[-max_lag_us, +max_lag_us]` maximizing normalized integer
 /// cross-correlation between mean-centered `reference` and `target` RMS envelopes.
 ///
@@ -1118,59 +1861,84 @@ pub fn sync_offset_by_envelope(
         return 0;
     }
 
+    let min_overlap = (ref_rms.len().min(tgt_rms.len()) / 4).max(2);
+    let max_lag_steps = ((max_lag_us.max(0) / step_us) as u64)
+        .min(ref_rms.len().max(tgt_rms.len()) as u64) as isize;
+    let lag_lo = -(max_lag_steps.min((tgt_rms.len() - min_overlap) as isize));
+    let lag_hi = max_lag_steps.min((ref_rms.len() - min_overlap) as isize);
+    if lag_lo > lag_hi {
+        return 0;
+    }
+
     // Scale by 4 before integer mean subtraction to preserve quarter-LSB mean precision.
-    let ref_sum: i64 = ref_rms.iter().map(|&v| (v as i64) * 4).sum();
-    let tgt_sum: i64 = tgt_rms.iter().map(|&v| (v as i64) * 4).sum();
+    let ref_sum: i64 = (ref_rms.iter().map(|&v| v as u64).sum::<u64>() * 4) as i64;
+    let tgt_sum: i64 = (tgt_rms.iter().map(|&v| v as u64).sum::<u64>() * 4) as i64;
     let ref_mean = ref_sum / ref_rms.len() as i64;
     let tgt_mean = tgt_sum / tgt_rms.len() as i64;
 
-    let ref_centered: Vec<i64> = ref_rms.iter().map(|&v| (v as i64) * 4 - ref_mean).collect();
-    let tgt_centered: Vec<i64> = tgt_rms.iter().map(|&v| (v as i64) * 4 - tgt_mean).collect();
+    // Only indices `< r_eff` and `< t_eff` can participate in any lag in `[lag_lo, lag_hi]`.
+    let r_eff = ref_rms.len().min((tgt_rms.len() as isize + lag_hi) as usize);
+    let t_eff = tgt_rms.len().min((ref_rms.len() as isize - lag_lo) as usize);
 
-    let max_lag_steps = (max_lag_us.max(0) / step_us) as isize;
-    let ref_len = ref_centered.len() as isize;
-    let tgt_len = tgt_centered.len() as isize;
-    let min_overlap = (ref_centered.len().min(tgt_centered.len()) / 4).max(2);
+    let ref_mean_i32 = ref_mean as i32;
+    let ref_centered: Vec<i32> = ref_rms[..r_eff]
+        .iter()
+        .map(|&v| ((v as i32) << 2) - ref_mean_i32)
+        .collect();
+    let mut prefix_r = Vec::with_capacity(r_eff + 1);
+    prefix_r.push(0u128);
+    let mut acc_r: u128 = 0;
+    prefix_r.extend(ref_centered.iter().map(|&c| {
+        let c64 = c as i64;
+        acc_r += (c64 * c64) as u128;
+        acc_r
+    }));
 
-    let mut best_lag: isize = 0;
-    let mut best_score: i128 = i128::MIN;
+    let tgt_mean_i32 = tgt_mean as i32;
+    let tgt_centered: Vec<i32> = tgt_rms[..t_eff]
+        .iter()
+        .map(|&v| ((v as i32) << 2) - tgt_mean_i32)
+        .collect();
+    let mut prefix_t = Vec::with_capacity(t_eff + 1);
+    prefix_t.push(0u128);
+    let mut acc_t: u128 = 0;
+    prefix_t.extend(tgt_centered.iter().map(|&c| {
+        let c64 = c as i64;
+        acc_t += (c64 * c64) as u128;
+        acc_t
+    }));
 
-    for lag in -max_lag_steps..=max_lag_steps {
-        // `i_ref = i_tgt + lag`
-        let j_start = (-lag).max(0) as usize;
-        let j_end = (ref_len - lag).min(tgt_len).max(0) as usize;
-        if j_end <= j_start || (j_end - j_start) < min_overlap {
-            continue;
-        }
-
-        let i_start = (j_start as isize + lag) as usize;
-        let overlap = j_end - j_start;
-        let r_slice = &ref_centered[i_start..i_start + overlap];
-        let t_slice = &tgt_centered[j_start..j_end];
-
-        let mut dot: i128 = 0;
-        let mut norm_r: u128 = 0;
-        let mut norm_t: u128 = 0;
-        for k in 0..overlap {
-            let rv = r_slice[k];
-            let tv = t_slice[k];
-            dot += rv as i128 * tv as i128;
-            norm_r += (rv * rv) as u128;
-            norm_t += (tv * tv) as u128;
-        }
-
-        let denom = (norm_r * norm_t).isqrt();
-        if denom == 0 {
-            continue;
-        }
-
-        // Fixed-point correlation score in parts-per-billion (`[-1e9, +1e9]`).
-        let score = (dot * 1_000_000_000i128) / denom as i128;
-        if score > best_score || (score == best_score && lag.abs() < best_lag.abs()) {
-            best_score = score;
-            best_lag = lag;
-        }
+    if acc_r == 0 || acc_t == 0 {
+        return 0;
     }
+
+    let span = (lag_hi - lag_lo) as usize;
+    let num_lags = span + 1;
+    let k_eff = r_eff.max(t_eff);
+
+    let best_lag = if num_lags <= 4 || (num_lags as u128) * (k_eff as u128) <= 16_384 {
+        sync_offset_direct(
+            &ref_centered,
+            &tgt_centered,
+            &prefix_r,
+            &prefix_t,
+            lag_lo,
+            lag_hi,
+        )
+    } else {
+        let block_b = choose_fft_block_size(t_eff, span);
+        sync_offset_fft_blocked(
+            &ref_centered,
+            &tgt_centered,
+            &prefix_r,
+            &prefix_t,
+            acc_r,
+            acc_t,
+            lag_lo,
+            lag_hi,
+            block_b,
+        )
+    };
 
     best_lag as Micros * step_us
 }
@@ -1746,5 +2514,137 @@ mod tests {
         let env_ext_20ms = LevelEnvelope::from_stereo_i16(&ext_stereo, sr, 20_000);
         let offset_mixed = sync_offset_by_envelope(&env_cam, &env_ext_20ms, 600_000);
         assert!((offset_mixed - 230_000).abs() <= 10_000, "got {offset_mixed}");
+    }
+
+    #[test]
+    fn no_std_inv_sqrt_and_quarter_wave_twiddles_match_f64_precision() {
+        assert_eq!(inv_sqrt_f64(0.0), 0.0);
+        for &x in &[
+            1e-12_f64, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 17.5, 1e6, 1e12,
+        ] {
+            let got = inv_sqrt_f64(x);
+            let want = 1.0 / x.sqrt();
+            let tol = want.abs() * 1e-15 + 1e-30;
+            assert!(
+                (got - want).abs() <= tol,
+                "inv_sqrt_f64({x}): got={got}, want={want}"
+            );
+        }
+
+        for &n in &[4usize, 8, 16, 64, 256, 4096, 16384, 65536] {
+            let cos_q = build_quarter_cos(n);
+            let q = n / 4;
+            assert_eq!(cos_q.len(), q + 1);
+            let mut max_err = 0.0_f64;
+            for (k, &got) in cos_q.iter().enumerate() {
+                let theta = core::f64::consts::TAU * (k as f64) / (n as f64);
+                let err = (got - theta.cos()).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+            }
+            assert!(max_err < 1e-14, "n={n}: max_err={max_err:e}");
+        }
+    }
+
+    #[test]
+    fn fft_forward_stockham_matches_naive_dft_even_and_odd_log2() {
+        for &n in &[4usize, 8, 16, 32, 64, 128] {
+            let mut seed = 0x5EED_0001u32 ^ (n as u32);
+            let mut next_f64 = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                ((seed as i32) as f64) / 1_000_000.0
+            };
+
+            let in_re: Vec<f64> = (0..n).map(|_| next_f64()).collect();
+            let in_im: Vec<f64> = (0..n).map(|_| next_f64()).collect();
+
+            // Test both `table_n = n` and half-size `table_n = 2 * n`.
+            for &table_n in &[n, n * 2] {
+                let cos_q = build_quarter_cos(table_n);
+                let mut re = in_re.clone();
+                let mut im = in_im.clone();
+                let mut tre = vec![0.0f64; n];
+                let mut tim = vec![0.0f64; n];
+                let in_buf = fft_forward_stockham(&mut re, &mut im, &mut tre, &mut tim, &cos_q, table_n);
+                let (out_re, out_im) = if in_buf { (&re, &im) } else { (&tre, &tim) };
+
+                let mut max_err = 0.0_f64;
+                let mut scale = 0.0_f64;
+                for k in 0..n {
+                    let mut sr = 0.0_f64;
+                    let mut si = 0.0_f64;
+                    for j in 0..n {
+                        let ang = -core::f64::consts::TAU * ((k * j) as f64) / (n as f64);
+                        let (s, c) = ang.sin_cos();
+                        sr += in_re[j] * c - in_im[j] * s;
+                        si += in_re[j] * s + in_im[j] * c;
+                    }
+                    scale = scale.max(sr.abs()).max(si.abs());
+                    max_err = max_err
+                        .max((out_re[k] - sr).abs())
+                        .max((out_im[k] - si).abs());
+                }
+                assert!(
+                    max_err <= scale * 1e-12 + 1e-9,
+                    "n={n}, table_n={table_n}: max_err={max_err:e}, scale={scale:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forced_tiny_multiblock_fft_matches_direct_exact() {
+        let mut seed = 0xCAFE_1234u32;
+        let mut gen = |len: usize| -> Vec<i32> {
+            (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    ((seed % 200_000) as i32) - 100_000
+                })
+                .collect()
+        };
+
+        for &(r_len, t_len, lag_lo, lag_hi, block_b) in &[
+            (200usize, 200usize, -10isize, 10isize, 32usize),
+            (180, 230, -25, 15, 64),
+            (250, 190, -12, 18, 64),
+            (150, 150, -3, 3, 8),
+        ] {
+            let r = gen(r_len);
+            let mut t = gen(t_len);
+            // Plant a strong shifted copy at lag = 7 (or -2) so there is a clear winner.
+            let planted = if lag_hi >= 7 { 7isize } else { -2isize };
+            for j in 0..t_len {
+                let i = j as isize + planted;
+                if i >= 0 && (i as usize) < r_len {
+                    t[j] = r[i as usize] / 2 + (t[j] / 16);
+                }
+            }
+            let mut prefix_r = Vec::with_capacity(r_len + 1);
+            let mut acc_r = 0u128;
+            prefix_r.push(0);
+            for &v in &r {
+                acc_r += (v as i64 * v as i64) as u128;
+                prefix_r.push(acc_r);
+            }
+            let mut prefix_t = Vec::with_capacity(t_len + 1);
+            let mut acc_t = 0u128;
+            prefix_t.push(0);
+            for &v in &t {
+                acc_t += (v as i64 * v as i64) as u128;
+                prefix_t.push(acc_t);
+            }
+
+            let direct = sync_offset_direct(&r, &t, &prefix_r, &prefix_t, lag_lo, lag_hi);
+            let fft = sync_offset_fft_blocked(
+                &r, &t, &prefix_r, &prefix_t, acc_r, acc_t, lag_lo, lag_hi, block_b,
+            );
+            assert_eq!(fft, direct, "block_b={block_b}, planted={planted}");
+        }
     }
 }
