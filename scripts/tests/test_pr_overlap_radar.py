@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 import shutil
 import stat
@@ -687,7 +688,7 @@ class CliHelpAndHygieneTests(unittest.TestCase):
             orig_run = radar._run
 
             def spy_run(cmd: list[str], cwd: Path, timeout: float = 30.0, env=None):
-                if len(cmd) >= 3 and cmd[:3] == ["git", "worktree", "remove"]:
+                if "worktree" in cmd and "remove" in cmd:
                     seen_remove_cmds.append(list(cmd))
                     return 1, "", "error: simulated concurrent dirty failure"
                 return orig_run(cmd, cwd, timeout=timeout, env=env)
@@ -695,11 +696,207 @@ class CliHelpAndHygieneTests(unittest.TestCase):
             with mock.patch.object(radar, "_run", side_effect=spy_run):
                 res = radar.run_worktrees(repo_root=main_repo, min_age_min=30.0, apply=True)
             self.assertEqual(len(seen_remove_cmds), 1)
+            self.assertIn("--", seen_remove_cmds[0])
+            self.assertIn("status.showUntrackedFiles=normal", seen_remove_cmds[0])
             self.assertNotIn("-f", seen_remove_cmds[0])
             self.assertNotIn("--force", seen_remove_cmds[0])
             self.assertEqual(res["exit_code"], 1)
             self.assertEqual(res["summary"]["removal_failures"], 1)
             self.assertTrue(wt.exists())
+
+
+class GapAuditorRegressionTests(unittest.TestCase):
+    def test_p0_untracked_file_survives_when_show_untracked_files_no(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote = tmp_path / "remote.git"
+            main_repo = tmp_path / "main"
+            _git(tmp_path, "init", "--bare", str(remote))
+            _git(tmp_path, "clone", str(remote), str(main_repo))
+            _git(main_repo, "config", "user.name", "Test")
+            _git(main_repo, "config", "user.email", "test@example.invalid")
+            _git(main_repo, "checkout", "-B", "master")
+            (main_repo / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(main_repo, "add", ".")
+            _git(main_repo, "commit", "-m", "init")
+            _git(main_repo, "push", "-u", "origin", "master")
+            oid = _git(main_repo, "rev-parse", "HEAD")
+
+            # Disable untracked file reporting in repo config (simulates global user gitconfig!)
+            _git(main_repo, "config", "status.showUntrackedFiles", "no")
+
+            wt_untracked = tmp_path / "wt-untracked"
+            _git(main_repo, "worktree", "add", "--detach", str(wt_untracked), oid)
+            precious = wt_untracked / "precious_untracked.rs"
+            precious.write_text("fn precious() {}\n", encoding="utf-8")
+            _set_tree_mtime(wt_untracked, time.time() - (90 * 60))
+
+            proc = _run_cli(
+                ["worktrees", "--repo-root", str(main_repo), "--apply", "--json"],
+                cwd=tmp_path,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = _strict_json_loads(proc.stdout)
+            by_name = {Path(w["path"]).name: w for w in data["worktrees"]}
+            self.assertEqual(by_name["wt-untracked"]["status"], "KEEP")
+            self.assertIn("dirty", by_name["wt-untracked"]["reason"])
+            self.assertEqual(data["summary"]["removed"], 0)
+            self.assertTrue(precious.is_file())
+            self.assertEqual(precious.read_text(encoding="utf-8"), "fn precious() {}\n")
+
+    def test_p1_stale_hours_positive_and_min_age_negative_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prs_file = root / "prs.json"
+            prs_file.write_text("[]", encoding="utf-8")
+
+            for bad in ("0", "-0.0", "-5", "nan", "inf"):
+                proc = _run_cli(
+                    ["check-paths", "--repo-root", str(root), "--prs-json", str(prs_file), "--stale-hours", bad, "a.rs"]
+                )
+                self.assertEqual(proc.returncode, 2, f"stale-hours={bad!r}")
+
+            for bad_val in (0.0, -0.0, -1.0, float("nan"), float("inf")):
+                with self.assertRaises(radar.RadarError):
+                    radar.run_check_paths(
+                        repo_root=root,
+                        raw_paths=["a.rs"],
+                        prs_json=prs_file,
+                        stale_hours=bad_val,
+                    )
+
+            self.assertEqual(radar._non_negative_float("-0.0"), 0.0)
+            self.assertFalse(math.copysign(1.0, radar._non_negative_float("-0.0")) < 0)
+
+    def test_p1_path_backslashes_drive_dot_dirs_and_lexical_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "crates" / "sex-image" / "src").mkdir(parents=True)
+            (root / "crates" / "sex-image" / "src" / "lib.rs").write_text("", encoding="utf-8")
+            (root / "crates" / "sex-image-foo" / "src").mkdir(parents=True)
+
+            # Backslashes normalized to POSIX
+            bs = radar.normalize_repo_path(r"crates\sex-image\src\lib.rs", check_disk=False)
+            self.assertEqual(bs.posix, "crates/sex-image/src/lib.rs")
+
+            # Windows drive / UNC prefixes rejected
+            for bad in (r"C:\foo\bar.rs", "C:/foo/bar.rs", r"\\server\share\file"):
+                with self.assertRaises(radar.RadarError, msg=bad):
+                    radar.normalize_repo_path(bad, repo_root=root, check_disk=False)
+
+            # Final raw segment `.` or `..` marks is_dir=True even without check_disk
+            dot_end = radar.normalize_repo_path("crates/sex-image/.", check_disk=False)
+            dotdot_end = radar.normalize_repo_path("crates/sex-image/sub/..", check_disk=False)
+            self.assertEqual(dot_end.posix, "crates/sex-image")
+            self.assertTrue(dot_end.is_dir)
+            self.assertEqual(dotdot_end.posix, "crates/sex-image")
+            self.assertTrue(dotdot_end.is_dir)
+            self.assertEqual(
+                radar.paths_overlap(
+                    dotdot_end,
+                    radar.normalize_repo_path("crates/sex-image/src/lib.rs", check_disk=False),
+                ),
+                "query_dir_prefix",
+            )
+            self.assertIsNone(
+                radar.paths_overlap(
+                    dotdot_end,
+                    radar.normalize_repo_path("crates/sex-image-foo/src/lib.rs", check_disk=False),
+                )
+            )
+
+            # Lexical check_disk=False accepts symlinked repo_root alias (e.g. /tmp vs /private/tmp)
+            alias = Path(tmp) / "repo_alias"
+            alias.symlink_to(root)
+            abs_via_real = str(root.resolve() / "crates" / "sex-image" / "src" / "lib.rs")
+            abs_via_alias = str(alias / "crates" / "sex-image" / "src" / "lib.rs")
+            self.assertEqual(
+                radar.normalize_repo_path(abs_via_real, repo_root=alias, check_disk=False).posix,
+                "crates/sex-image/src/lib.rs",
+            )
+            self.assertEqual(
+                radar.normalize_repo_path(abs_via_alias, repo_root=alias, check_disk=False).posix,
+                "crates/sex-image/src/lib.rs",
+            )
+
+            # OSError during Path.resolve() becomes RadarError (never unhandled traceback)
+            with mock.patch.object(Path, "resolve", side_effect=OSError("eloop")):
+                with self.assertRaises(radar.RadarError):
+                    radar.normalize_repo_path("crates/sex-image/src/lib.rs", repo_root=root, check_disk=True)
+
+    def test_p1_repo_slug_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for good in ("Xaebia/sexos", "Xaebia/.github", "a/b", "my-org/repo_1.rs"):
+                self.assertEqual(radar.resolve_github_repo(root, good, timeout=5.0), good)
+            for bad in ("-owner/repo", "owner-/repo", "owner/.", "owner/..", "./repo", "../repo", "bad", "a/b/c"):
+                with self.assertRaises(radar.RadarError, msg=bad):
+                    radar.resolve_github_repo(root, bad, timeout=5.0)
+
+    def test_p2_in_progress_git_ops_symlink_input_overflow_float_and_timeout_killpg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Symlink rejected for --prs-json and --paths-file (O_NOFOLLOW)
+            real_json = tmp_path / "real.json"
+            real_json.write_text("[]", encoding="utf-8")
+            link_json = tmp_path / "link.json"
+            link_json.symlink_to(real_json)
+            proc_sym = _run_cli(["check-paths", "--repo-root", str(tmp_path), "--prs-json", str(link_json), "--json", "a.rs"])
+            self.assertEqual(proc_sym.returncode, 2)
+
+            # 2. JSON float overflow 1e99999 rejected
+            overflow_json = tmp_path / "overflow.json"
+            overflow_json.write_text('[{"number": 1, "title": "x", "score": 1e99999, "files": []}]', encoding="utf-8")
+            proc_ov = _run_cli(["check-paths", "--repo-root", str(tmp_path), "--prs-json", str(overflow_json), "--json", "a.rs"])
+            self.assertEqual(proc_ov.returncode, 2)
+
+            # 3. Timeout kills whole process group via os.killpg
+            with mock.patch("pr_overlap_radar.os.killpg", wraps=os.killpg) as killpg_spy:
+                with self.assertRaises(radar.RadarError):
+                    radar._run([sys.executable, "-c", "import time; time.sleep(10)"], tmp_path, timeout=0.2)
+                self.assertTrue(killpg_spy.called)
+
+            # 4. -z porcelain parser preserves literal quotes and spaces
+            z_payload = (
+                "worktree /tmp/wt \"quoted\" path\x00"
+                "HEAD " + ("d" * 40) + "\x00"
+                "branch refs/heads/main\x00\x00"
+            )
+            parsed_z = radar.parse_worktree_porcelain(z_payload)
+            self.assertEqual(parsed_z[0].path, '/tmp/wt "quoted" path')
+
+            # 5. _is_protected_worktree fails closed on OSError
+            with mock.patch.object(Path, "resolve", side_effect=OSError("bad resolve")):
+                reason = radar._is_protected_worktree(tmp_path / "wt", tmp_path / "wt", {"extra"})
+                self.assertIsNotNone(reason)
+                self.assertIn("failed safely", reason)
+
+            # 6. Clean pushed old worktree with BISECT_LOG / MERGE_HEAD / rebase-merge -> KEEP
+            remote = tmp_path / "remote.git"
+            main_repo = tmp_path / "main"
+            _git(tmp_path, "init", "--bare", str(remote))
+            _git(tmp_path, "clone", str(remote), str(main_repo))
+            _git(main_repo, "config", "user.name", "Test")
+            _git(main_repo, "config", "user.email", "test@example.invalid")
+            _git(main_repo, "checkout", "-B", "master")
+            (main_repo / "f.txt").write_text("1\n", encoding="utf-8")
+            _git(main_repo, "add", ".")
+            _git(main_repo, "commit", "-m", "init")
+            _git(main_repo, "push", "-u", "origin", "master")
+            oid = _git(main_repo, "rev-parse", "HEAD")
+
+            wt_op = tmp_path / "wt-bisect"
+            _git(main_repo, "worktree", "add", "--detach", str(wt_op), oid)
+            _set_tree_mtime(wt_op, time.time() - (90 * 60))
+            git_dir = Path(_git(wt_op, "rev-parse", "--git-dir"))
+            (git_dir / "BISECT_LOG").write_text("git bisect start\n", encoding="utf-8")
+
+            res_op = radar.run_worktrees(repo_root=main_repo, min_age_min=30.0, apply=False)
+            by_name = {Path(w["path"]).name: w for w in res_op["worktrees"]}
+            self.assertEqual(by_name["wt-bisect"]["status"], "KEEP")
+            self.assertIn("BISECT_LOG", by_name["wt-bisect"]["reason"])
 
 
 if __name__ == "__main__":
