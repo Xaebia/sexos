@@ -1,5 +1,6 @@
 # RTX: tell GSP-RM the laptop is on AC power
 
+- (The MHz figures below came from a faulty clock reading; see 2026-12-23-nvk-speed-check.md.)
 - x17 v621 speed-run2 (nvk_sexos_speed_check with VK_KHR_shader_clock): SM clock 1121 MHz flat
   under full FP32 load, 1060 MHz in an 18 s soak; RTX 3070 Laptop boost is 1290-1620 MHz. VRAM
   407 GB/s (fine). Exactly flat clocks look like a policy cap, not heat.
