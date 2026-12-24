@@ -589,17 +589,28 @@ impl RefCache {
             }
         }
         let refreshed = CachedResponse::from_response(e.response.status, merged, e.response.body.clone(), now);
-        if refreshed.cache_control.no_store {
+        if refreshed.cache_control.no_store || refreshed.vary_headers.iter().any(|v| v == "*") {
             if let Some(old) = self.entries.remove(&k) {
                 self.current_bytes = self.current_bytes.saturating_sub(old.byte_size);
             }
             return None;
         }
-        let new_bytes = refreshed.byte_size() + k.0.len() + k.1.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>();
-        self.current_bytes = self.current_bytes.saturating_sub(e.byte_size) + new_bytes;
-        e.byte_size = new_bytes;
-        e.response = refreshed.clone();
-        e.last_used_tick = tick;
+        let new_vp = Self::extract_vary(&refreshed.vary_headers, req);
+        let new_key = (url.to_string(), new_vp.clone());
+        let new_bytes = refreshed.byte_size() + new_key.0.len() + new_key.1.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>();
+        let mut old_entry = self.entries.remove(&k)?;
+        self.current_bytes = self.current_bytes.saturating_sub(old_entry.byte_size);
+        if new_key != k {
+            if let Some(dup) = self.entries.remove(&new_key) {
+                self.current_bytes = self.current_bytes.saturating_sub(dup.byte_size);
+            }
+        }
+        old_entry.vary_pairs = new_vp;
+        old_entry.byte_size = new_bytes;
+        old_entry.response = refreshed.clone();
+        old_entry.last_used_tick = tick;
+        self.current_bytes += new_bytes;
+        self.entries.insert(new_key, old_entry);
         if self.current_bytes > self.max_bytes {
             self.evict(0);
         }
@@ -652,10 +663,11 @@ fn http_cache_exact_parity_against_reference_model() {
                 assert_eq!(cache.lookup(&url, &req_headers, now), ref_cache.lookup(&url, &req_headers, now));
             }
             _ => {
-                let upd = if rng.next_usize(5) == 0 {
-                    vec![("Cache-Control".to_string(), "max-age=120".to_string()), ("X-Pad".to_string(), "z".repeat(400))]
-                } else {
-                    vec![("Cache-Control".to_string(), "max-age=120".to_string())]
+                let upd = match rng.next_usize(6) {
+                    0 => vec![("Cache-Control".to_string(), "max-age=120".to_string()), ("X-Pad".to_string(), "z".repeat(400))],
+                    1 => vec![("Cache-Control".to_string(), "max-age=120".to_string()), ("Vary".to_string(), "Accept-Encoding, Accept-Language".to_string())],
+                    2 => vec![("Cache-Control".to_string(), "max-age=120".to_string()), ("Vary".to_string(), "*".to_string())],
+                    _ => vec![("Cache-Control".to_string(), "max-age=120".to_string())],
                 };
                 assert_eq!(
                     cache.revalidate_304(&url, &req_headers, &upd, now),
@@ -667,6 +679,111 @@ fn http_cache_exact_parity_against_reference_model() {
         assert_eq!(cache.current_bytes(), ref_cache.current_bytes, "bytes mismatch at step {step}");
         assert_eq!(cache.evictions(), ref_cache.evictions, "evictions mismatch at step {step}");
     }
+}
+
+#[test]
+fn http_cache_revalidate_304_vary_expansion_and_star_eviction() {
+    let url = "https://example.com/profile";
+    let alice_req = vec![
+        ("Accept-Encoding".to_string(), "gzip".to_string()),
+        ("Cookie".to_string(), "sid=alice".to_string()),
+    ];
+    let bob_req = vec![
+        ("Accept-Encoding".to_string(), "gzip".to_string()),
+        ("Cookie".to_string(), "sid=bob".to_string()),
+    ];
+    let anon_req = vec![("Accept-Encoding".to_string(), "gzip".to_string())];
+
+    // 1. Expanding Vary on 304 isolates Alice's response from Bob and anonymous requests.
+    let mut cache = HttpCache::new(16 * 1024);
+    let resp = CachedResponse::from_response(
+        200,
+        vec![
+            ("Cache-Control".to_string(), "max-age=10".to_string()),
+            ("ETag".to_string(), "\"p1\"".to_string()),
+            ("Vary".to_string(), "Accept-Encoding".to_string()),
+        ],
+        b"alice-secret-profile".to_vec(),
+        100,
+    );
+    assert!(cache.store(url, &alice_req, resp, 100));
+    let refreshed = cache
+        .revalidate_304(
+            url,
+            &alice_req,
+            &[
+                ("Cache-Control".to_string(), "max-age=300".to_string()),
+                ("Vary".to_string(), "Accept-Encoding, Cookie".to_string()),
+            ],
+            120,
+        )
+        .unwrap();
+    assert_eq!(refreshed.body, b"alice-secret-profile");
+    assert!(matches!(cache.lookup(url, &alice_req, 130), CacheLookup::Fresh { response, .. } if response.body == b"alice-secret-profile"));
+    assert_eq!(cache.lookup(url, &bob_req, 130), CacheLookup::Miss, "must not leak Alice's response to Bob");
+    assert_eq!(cache.lookup(url, &anon_req, 130), CacheLookup::Miss, "must not leak Alice's response when Cookie is absent");
+
+    // 2. Colliding pre-existing (url, new_vary_pairs) slot is deduplicated cleanly.
+    let mut dup_cache = HttpCache::new(16 * 1024);
+    let old_alice_cookie = CachedResponse::from_response(
+        200,
+        vec![
+            ("Cache-Control".to_string(), "max-age=10".to_string()),
+            ("ETag".to_string(), "\"old\"".to_string()),
+            ("Vary".to_string(), "Accept-Encoding, Cookie".to_string()),
+        ],
+        b"stale-cookie-variant".to_vec(),
+        90,
+    );
+    let newer_enc_only = CachedResponse::from_response(
+        200,
+        vec![
+            ("Cache-Control".to_string(), "max-age=10".to_string()),
+            ("ETag".to_string(), "\"new\"".to_string()),
+            ("Vary".to_string(), "Accept-Encoding".to_string()),
+        ],
+        b"newer-enc-variant".to_vec(),
+        100,
+    );
+    assert!(dup_cache.store(url, &alice_req, old_alice_cookie, 90));
+    assert!(dup_cache.store(url, &alice_req, newer_enc_only, 100));
+    assert_eq!(dup_cache.len(), 2);
+    let merged = dup_cache
+        .revalidate_304(
+            url,
+            &alice_req,
+            &[
+                ("Cache-Control".to_string(), "max-age=300".to_string()),
+                ("Vary".to_string(), "Accept-Encoding, Cookie".to_string()),
+            ],
+            120,
+        )
+        .unwrap();
+    assert_eq!(dup_cache.len(), 1);
+    let expected_bytes = merged.byte_size()
+        + url.len()
+        + "accept-encoding".len() + "gzip".len()
+        + "cookie".len() + "sid=alice".len();
+    assert_eq!(dup_cache.current_bytes(), expected_bytes);
+    assert_eq!(dup_cache.lookup(url, &bob_req, 130), CacheLookup::Miss);
+
+    // 3. 304 returning Vary: * evicts the slot completely (no zombie len()/current_bytes()).
+    let mut star_cache = HttpCache::new(16 * 1024);
+    let star_seed = CachedResponse::from_response(
+        200,
+        vec![
+            ("Cache-Control".to_string(), "max-age=10".to_string()),
+            ("ETag".to_string(), "\"s1\"".to_string()),
+        ],
+        b"evict-me".to_vec(),
+        100,
+    );
+    assert!(star_cache.store(url, &alice_req, star_seed, 100));
+    assert_eq!(star_cache.len(), 1);
+    assert!(star_cache.revalidate_304(url, &alice_req, &[("Vary".to_string(), "*".to_string())], 120).is_none());
+    assert_eq!(star_cache.len(), 0);
+    assert_eq!(star_cache.current_bytes(), 0);
+    assert_eq!(star_cache.lookup(url, &alice_req, 121), CacheLookup::Miss);
 }
 
 #[test]

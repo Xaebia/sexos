@@ -2074,6 +2074,7 @@ impl HttpCache {
             if slot.url_hash == url_hash
                 && slot.url == url
                 && !slot.response.vary_headers.iter().any(|v| v == "*")
+                && slot.vary_pairs.len() == slot.response.vary_headers.len()
                 && vary_pairs_match(&slot.vary_pairs, req_headers)
             {
                 let rank = (slot.response.stored_at_secs, slot.stored_tick);
@@ -2142,7 +2143,7 @@ impl HttpCache {
     ) -> Option<CachedResponse> {
         let idx = self.find_matching_slot(url, req_headers)?;
         self.next_tick();
-        let (merged, status, body, old_bytes, key_bytes) = {
+        let (merged, status, body, old_bytes, url_hash, vary_changed) = {
             let slot = self.slots[idx].as_ref()?;
             let mut merged = slot.response.headers.clone();
             for (nk, nv) in response_headers {
@@ -2152,21 +2153,52 @@ impl HttpCache {
                     merged.push((nk.clone(), nv.clone()));
                 }
             }
-            (merged, slot.response.status, slot.response.body.clone(), slot.byte_size, slot.key_byte_size())
+            (
+                merged,
+                slot.response.status,
+                slot.response.body.clone(),
+                slot.byte_size,
+                slot.url_hash,
+                response_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("vary")),
+            )
         };
 
         let refreshed = CachedResponse::from_response(status, merged, body, now_secs);
         let shared_forbidden = self.is_shared
             && (refreshed.cache_control.private
                 || (Self::has_authorization(req_headers) && !Self::shared_auth_ok(&refreshed.cache_control)));
-        if refreshed.cache_control.no_store || shared_forbidden {
+        if refreshed.cache_control.no_store
+            || shared_forbidden
+            || refreshed.vary_headers.iter().any(|v| v == "*")
+        {
             self.remove_slot(idx);
             return None;
+        }
+
+        let (new_vary_pairs, key_bytes) = if vary_changed {
+            let new_vp = Self::extract_vary_pairs(&refreshed.vary_headers, req_headers);
+            let kb = url.len() + new_vp.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+            (Some(new_vp), kb)
+        } else {
+            let kb = self.slots[idx].as_ref()?.key_byte_size();
+            (None, kb)
+        };
+
+        if let Some(ref new_vp) = new_vary_pairs {
+            if let Some(dup_idx) = self.find_exact_slot(url, url_hash, new_vp) {
+                if dup_idx != idx {
+                    // Slot indices are stable across remove_slot; keep `(url, vary_pairs)` unique.
+                    self.remove_slot(dup_idx);
+                }
+            }
         }
 
         let new_bytes = refreshed.byte_size() + key_bytes;
         self.current_bytes = self.current_bytes.saturating_sub(old_bytes) + new_bytes;
         if let Some(slot) = self.slots[idx].as_mut() {
+            if let Some(new_vp) = new_vary_pairs {
+                slot.vary_pairs = new_vp;
+            }
             slot.byte_size = new_bytes;
             slot.response = refreshed.clone();
         }
