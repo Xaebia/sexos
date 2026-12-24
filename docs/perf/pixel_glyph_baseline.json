@@ -1,0 +1,153 @@
+{
+  "schema_version": 1,
+  "tool": "pixel_glyph_bench",
+  "generated_utc": "2026-12-24T18:01:28Z",
+  "repo": {
+    "path": "/Users/xmacbookm5/Projects/Sex/.worktrees/mw13-factory",
+    "git_commit": "0a7af9c0eeee",
+    "git_branch": "feat/mw13-pixel-glyph-bench",
+    "git_dirty": false
+  },
+  "environment": {
+    "arch": "arm64",
+    "os": "Darwin",
+    "host_caveat": "host-arm64, not bare-metal x17",
+    "clock_source": "thread_cputime_ns",
+    "rustc_version": "rustc 1.99.0-nightly (0e29c21d9 2026-07-21)"
+  },
+  "corpus": {
+    "image_src": "2048x1536",
+    "image_fit": "512x384",
+    "image_src_pixels": 3145728,
+    "image_out_pixels": 196608,
+    "alpha_src_transparent_pixels": 604924,
+    "alpha_out_zero_pixels": 15122,
+    "font_glyphs": 95,
+    "font_glyph_size": "24x24",
+    "font_coverage_checksum": 5160,
+    "find_next_bytes": 2097152,
+    "find_next_queries": 8,
+    "find_next_hits": 8,
+    "find_all_bytes": 524288,
+    "find_all_queries": 4,
+    "find_all_hits": 758,
+    "highlight_lines": 2000,
+    "highlight_spans": 22750
+  },
+  "metrics": {
+    "image_fit_opaque_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 3438.0,
+      "mean": 5132.816,
+      "p50": 4747.709,
+      "p99": 7331.625,
+      "samples": [
+        7331.625,
+        4747.709,
+        5187.75,
+        3438.0,
+        4742.5,
+        3868.834,
+        6613.292
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "image_fit_alpha_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 3558.583,
+      "mean": 5230.922,
+      "p50": 5445.458,
+      "p99": 6928.958,
+      "samples": [
+        3558.583,
+        4681.083,
+        3852.041,
+        6620.0,
+        6928.958,
+        5445.458,
+        5530.334
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "font_raster_ascii_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 227.005,
+      "mean": 269.932,
+      "p50": 267.13,
+      "p99": 325.417,
+      "samples": [
+        238.677,
+        295.057,
+        289.115,
+        247.125,
+        267.13,
+        325.417,
+        227.005
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "textedit_find_next_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 9779.375,
+      "mean": 11001.304,
+      "p50": 11171.709,
+      "p99": 12537.625,
+      "samples": [
+        11213.417,
+        9887.0,
+        9937.75,
+        9779.375,
+        12482.25,
+        12537.625,
+        11171.709
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "textedit_find_all_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 1074.792,
+      "mean": 1560.036,
+      "p50": 1575.292,
+      "p99": 1897.75,
+      "samples": [
+        1492.75,
+        1575.292,
+        1897.75,
+        1404.208,
+        1687.042,
+        1788.416,
+        1074.792
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "textedit_highlight_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 896.375,
+      "mean": 1145.226,
+      "p50": 1084.167,
+      "p99": 1446.917,
+      "samples": [
+        896.375,
+        970.333,
+        1013.0,
+        1446.917,
+        1242.834,
+        1084.167,
+        1362.959
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    }
+  }
+}
