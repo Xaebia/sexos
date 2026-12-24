@@ -8,8 +8,6 @@
 //! - Real `sex_amd_pm::lps0` + `sex_amd_pm::pmc` entry/check/exit state
 //!   transitions and telemetry (no fabricated residency numbers).
 
-#![allow(dead_code)]
-
 use sex_amd_pm::lps0::{self, Masks, Ran, Step, Uuid};
 use sex_amd_pm::mailbox::{Error as MailboxError, Regs};
 use sex_amd_pm::pmc::{self, Checked, Dram, Info, Metrics, Pmc, Prepared, Restored, Skip, Soc, Unsupported};
@@ -25,6 +23,7 @@ pub const FADT_FLAG_LOW_POWER_S0_IDLE_CAPABLE: u32 = 1 << 21;
 /// AMD PCI vendor ID for the root complex (00:00.0).
 pub const AMD_PCI_VENDOR_ID: u16 = 0x1022;
 /// CPUID model ID for AMD Strix Halo (Family 1Ah Model 70h).
+#[allow(dead_code)]
 pub const STRIX_HALO_MODEL: u8 = 0x70;
 
 /// Errors returned when parsing raw FADT bytes for S0ix capability.
@@ -204,6 +203,7 @@ pub struct ExitOutcome {
     pub ran: Ran,
     pub checked: Option<Checked>,
     pub restored: Option<Restored>,
+    #[allow(dead_code)]
     pub metrics: Option<Metrics>,
     pub fch_residency_us: Option<u64>,
     pub phase: S0ixPhase,
@@ -288,6 +288,7 @@ impl AmdS0ixController {
     }
 
     /// Runs `Pmc::check` after a wake event and updates `last_idle_mask`.
+    #[allow(dead_code)]
     pub fn check_wake<R, S>(&mut self, regs: &mut R, smn: &mut S) -> Checked
     where
         R: Regs,
