@@ -61,6 +61,7 @@ pub struct ElopeLoadStats {
     pub fallback_bytes: u64,
     pub extra_cpu_copies_avoided: u64,
     pub checksum_fallbacks: u64,
+    pub read_fallbacks: u64,
     pub alignment_fallbacks: u64,
     pub unsupported_hw_fallbacks: u64,
 }
@@ -74,6 +75,29 @@ pub fn plan_tensor_transfer(
     chunk_size: ElopeChunkSize,
     hardware_supported: bool,
 ) -> Result<Vec<TransferSegment>, String> {
+    plan_tensor_transfer_bytes(
+        file_offset,
+        byte_len,
+        vram_va,
+        chunk_size.bytes(),
+        hardware_supported,
+    )
+}
+
+/// Like [`plan_tensor_transfer`], taking an explicit `BLOCK`-aligned `max_chunk_bytes`
+/// (`BLOCK..=SLOT_MAX`).
+pub fn plan_tensor_transfer_bytes(
+    file_offset: u64,
+    byte_len: u64,
+    vram_va: u64,
+    max_chunk_bytes: u64,
+    hardware_supported: bool,
+) -> Result<Vec<TransferSegment>, String> {
+    if max_chunk_bytes == 0 || max_chunk_bytes > SLOT_MAX || max_chunk_bytes % BLOCK != 0 {
+        return Err(format!(
+            "invalid Elope max_chunk_bytes={max_chunk_bytes} (expected multiple of {BLOCK} in 1..={SLOT_MAX})"
+        ));
+    }
     if byte_len == 0 {
         return Ok(Vec::new());
     }
@@ -138,10 +162,9 @@ pub fn plan_tensor_transfer(
     }
 
     let whole_body = body_total & !(BLOCK - 1);
-    let max_chunk = chunk_size.bytes();
     let mut done = 0u64;
     while done < whole_body {
-        let take = (whole_body - done).min(max_chunk);
+        let take = (whole_body - done).min(max_chunk_bytes);
         segments.push(TransferSegment {
             file_offset: file_offset + head_len + done,
             vram_offset: head_len + done,
@@ -168,6 +191,7 @@ pub fn plan_tensor_transfer(
 pub struct ElopeWeightLoader {
     elope: Option<Elope>,
     chunk_size: ElopeChunkSize,
+    max_chunk_bytes: u64,
     staging_bytes: u64,
     stats: ElopeLoadStats,
 }
@@ -179,9 +203,34 @@ impl ElopeWeightLoader {
         Self {
             elope,
             chunk_size,
+            max_chunk_bytes: chunk_size.bytes(),
             staging_bytes: staging_bytes.max(BLOCK),
             stats: ElopeLoadStats::default(),
         }
+    }
+
+    /// Creates an adapter with an explicit `BLOCK`-aligned chunk ceiling (`BLOCK..=SLOT_MAX`).
+    pub fn with_chunk_bytes(
+        elope: Option<Elope>,
+        max_chunk_bytes: u64,
+        staging_bytes: u64,
+    ) -> Result<Self, String> {
+        if max_chunk_bytes == 0 || max_chunk_bytes > SLOT_MAX || max_chunk_bytes % BLOCK != 0 {
+            return Err(format!(
+                "invalid Elope max_chunk_bytes={max_chunk_bytes} (expected multiple of {BLOCK} in 1..={SLOT_MAX})"
+            ));
+        }
+        Ok(Self {
+            elope,
+            chunk_size: if max_chunk_bytes <= ElopeChunkSize::MiB16.bytes() {
+                ElopeChunkSize::MiB16
+            } else {
+                ElopeChunkSize::MiB32
+            },
+            max_chunk_bytes,
+            staging_bytes: staging_bytes.max(BLOCK),
+            stats: ElopeLoadStats::default(),
+        })
     }
 
     pub fn stats(&self) -> ElopeLoadStats {
@@ -190,6 +239,10 @@ impl ElopeWeightLoader {
 
     pub fn chunk_size(&self) -> ElopeChunkSize {
         self.chunk_size
+    }
+
+    pub fn max_chunk_bytes(&self) -> u64 {
+        self.max_chunk_bytes
     }
 
     pub fn close<Q: Queue>(self, dev: &mut Device<Q>) -> Result<(), String> {
@@ -201,9 +254,10 @@ impl ElopeWeightLoader {
 
     /// Streams a tensor at `file_offset` (or host fallback `bytes`) into VRAM `dst`.
     ///
-    /// Uses `Elope` for aligned 16/32 MiB chunks when `elope` + `source` are available;
-    /// routes unaligned regions, unsupported hardware, or `Elope` checksum/read errors
-    /// through `fallback_copy` (`copy.comp` staging) while keeping exact telemetry.
+    /// Uses `Elope` for aligned chunks when `elope` + `source` are available; routes
+    /// unaligned regions, unsupported hardware, or `Elope` checksum/read errors through
+    /// `fallback_copy` (`copy.comp` staging) while keeping exact telemetry. GPU hardware
+    /// faults (`ElopeError::Gpu`) are propagated immediately without fallback writes.
     pub fn stream_tensor<Q: Queue, S: Source, F>(
         &mut self,
         dev: &mut Device<Q>,
@@ -220,17 +274,41 @@ impl ElopeWeightLoader {
         if byte_len == 0 {
             return Ok(());
         }
+        let padded_len = byte_len
+            .checked_next_multiple_of(4)
+            .ok_or_else(|| "tensor byte_len u64 overflow".to_string())?;
+        if byte_len > dst.bytes || padded_len > dst.bytes {
+            return Err(format!(
+                "undersized VRAM destination buffer: need {padded_len} bytes (for {byte_len}-byte tensor), got {}",
+                dst.bytes
+            ));
+        }
 
         let hw_ok = self.elope.is_some() && source.is_some() && file_offset.is_some();
         let f_off = file_offset.unwrap_or(0);
-        let plan = plan_tensor_transfer(f_off, byte_len, dst.va, self.chunk_size, hw_ok)?;
+        let plan =
+            plan_tensor_transfer_bytes(f_off, byte_len, dst.va, self.max_chunk_bytes, hw_ok)?;
 
         for seg in plan {
+            let seg_padded = seg
+                .len
+                .checked_next_multiple_of(4)
+                .ok_or_else(|| "segment length u64 overflow".to_string())?;
+            let seg_end = seg
+                .vram_offset
+                .checked_add(seg_padded)
+                .ok_or_else(|| "segment VRAM offset overflow".to_string())?;
+            if seg_end > dst.bytes {
+                return Err(format!(
+                    "segment exceeds VRAM destination buffer: end {seg_end} > dst.bytes {}",
+                    dst.bytes
+                ));
+            }
             let start = seg.vram_offset as usize;
             let end = start + seg.len as usize;
             let seg_dst = Buffer {
                 va: dst.va + seg.vram_offset,
-                bytes: seg.len.next_multiple_of(4),
+                bytes: seg_padded,
             };
             let seg_bytes = &bytes[start..end];
 
@@ -250,18 +328,21 @@ impl ElopeWeightLoader {
                                 seg.len.div_ceil(self.staging_bytes);
                         }
                         Err(err) => {
-                            // Preserve #1704 integrity: route mismatched/failed chunk via `copy.comp` staging.
+                            // Propagate GPU faults immediately; do not attempt fallback on a broken GPU.
                             match err {
-                                ElopeError::Corrupt { .. }
-                                | ElopeError::Read { .. }
-                                | ElopeError::Short { .. } => {
+                                ElopeError::Gpu(gpu_err) => {
+                                    return Err(format!(
+                                        "GPU fault during Elope transfer: {gpu_err:?}"
+                                    ));
+                                }
+                                ElopeError::Corrupt { .. } => {
                                     self.stats.checksum_fallbacks += 1;
+                                }
+                                ElopeError::Read { .. } | ElopeError::Short { .. } => {
+                                    self.stats.read_fallbacks += 1;
                                 }
                                 ElopeError::Layout => {
                                     self.stats.alignment_fallbacks += 1;
-                                }
-                                ElopeError::Gpu(_) => {
-                                    self.stats.unsupported_hw_fallbacks += 1;
                                 }
                             }
                             fallback_copy(dev, seg_dst, seg_bytes)?;

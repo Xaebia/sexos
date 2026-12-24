@@ -226,7 +226,7 @@ struct Vram {
 
 impl Vram {
     fn take(&mut self, bytes: usize) -> Result<Buffer, String> {
-        let bytes = (bytes as u64).max(4);
+        let bytes = (bytes as u64).next_multiple_of(4).max(4);
         let at = (self.used + 255) & !255;
         let end = at + bytes;
         if end > self.region.bytes {
@@ -386,12 +386,18 @@ impl<P: Platform> Inner<P> {
         let n = x.len() / dim;
         let x_stride_words = st.acts.x_in_stride / 4;
         let l_stride_words = st.acts.logits_stride / 4;
+        const HEAP_BYTES_PER_DISPATCH: u64 = 2048; // 768 root + 256 QMD + 992 push words (+ align slack)
+        const MAX_WORDS_PER_DISPATCH: u64 = 256;
+        const GPFIFO_MAX_SEGMENT_WORDS: u64 = (1 << 21) - 1;
+        let dispatches = (st.dispatches_per_tok as u64).max(1);
+        let max_by_segment = ((GPFIFO_MAX_SEGMENT_WORDS - 64) / (dispatches * MAX_WORDS_PER_DISPATCH)).max(1) as usize;
         let batch_cap = if all.is_some() {
             st.acts.x_in_cap.min(st.acts.logits_cap)
         } else {
             st.acts.x_in_cap
-        };
-        let bytes_per_tok = (st.dispatches_per_tok as u64).saturating_mul(1408).max(1408);
+        }
+        .min(max_by_segment);
+        let bytes_per_tok = dispatches.saturating_mul(HEAP_BYTES_PER_DISPATCH).max(HEAP_BYTES_PER_DISPATCH);
         let cfg = PrefillConfig {
             max_batch_tokens: batch_cap.max(1) as u32,
             tile_align: if batch_cap >= 16 { 16 } else { 1 },
@@ -875,11 +881,11 @@ impl<P: Platform> SatinModel<P> {
         elope_inst.close(&mut dev)?;
 
         let dispatches_per_tok = 4 + m.layers.iter().map(|l| {
-            13 + usize::from(l.bq.is_some()) + usize::from(l.bk.is_some()) + usize::from(l.bv.is_some())
+            16 + usize::from(l.bq.is_some()) + usize::from(l.bk.is_some()) + usize::from(l.bv.is_some())
                 + usize::from(l.q_norm.is_some()) + usize::from(l.k_norm.is_some())
         }).sum::<usize>();
-        // Reserve 1/3 heap headroom and stay under GPFIFO MAX_SEGMENT_WORDS (~8 MiB).
-        let prefill_heap_budget = (device_usable.saturating_sub(dev.used()) * 2 / 3).min(8 << 20);
+        // Reserve 1/4 heap headroom plus segment header/tail slack; segment word ceiling is enforced in `pass_batched`.
+        let prefill_heap_budget = device_usable.saturating_sub(dev.used()).saturating_sub(4096) * 3 / 4;
         let line = format!(
             "[zebra.gpu] loaded layers={} weights_mib={} vram_mib={} pieces={} ctx={} elope_chunks={} elope_mib={} fallback_mib={} ms={}",
             c.layers,
@@ -986,9 +992,9 @@ impl<P: Platform> Accel for SatinSeq<P> {
             let mut tmp = Vec::new();
             let r = if wants {
                 tmp.resize(vocab, 0f32);
-                g.pass(pos, self.ctx, x, Some(&mut tmp))
+                g.pass(pos, self.ctx, &x[..dim], Some(&mut tmp))
             } else {
-                g.pass(pos, self.ctx, x, None)
+                g.pass(pos, self.ctx, &x[..dim], None)
             };
             if let Err(why) = r {
                 fatal(&g, "pass", why);

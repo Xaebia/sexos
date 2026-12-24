@@ -30,6 +30,7 @@ pub enum PrefillError {
     InsufficientVram { vram_budget: u64, min_tile_bytes: u64 },
     ContextOverflow { start_pos: u64, prompt_len: u64, max_ctx: u64 },
     ArithmeticOverflow,
+    AllocationFailed,
 }
 
 impl fmt::Display for PrefillError {
@@ -47,6 +48,7 @@ impl fmt::Display for PrefillError {
                 write!(f, "context overflow: start_pos={start_pos} + prompt_len={prompt_len} > max_ctx={max_ctx}")
             }
             Self::ArithmeticOverflow => write!(f, "u64 arithmetic overflow in prefill planner"),
+            Self::AllocationFailed => write!(f, "failed to reserve prefill chunk vector"),
         }
     }
 }
@@ -195,6 +197,7 @@ impl PrefillPlanner {
         if prompt_len == 0 {
             return Err(PrefillError::ZeroPromptLen);
         }
+        usize::try_from(prompt_len).map_err(|_| PrefillError::ArithmeticOverflow)?;
         let end_pos = start_pos.checked_add(prompt_len).ok_or(PrefillError::ArithmeticOverflow)?;
         if end_pos > cfg.max_ctx {
             return Err(PrefillError::ContextOverflow {
@@ -209,26 +212,33 @@ impl PrefillPlanner {
         // Keep single-token decode path 100% intact.
         if prompt_len == 1 {
             let page = start_pos / cfg.kv_page_tokens as u64;
+            let mut chunks = Vec::new();
+            chunks.try_reserve_exact(1).map_err(|_| PrefillError::AllocationFailed)?;
+            chunks.push(PrefillChunk {
+                token_offset: 0,
+                start_pos,
+                token_count: 1,
+                padded_tokens: 1,
+                kv_page_start: page,
+                kv_page_end: page,
+                scratch_bytes: cfg.scratch_bytes_per_token,
+                is_decode: true,
+            });
             return Ok(PrefillPlan {
                 start_pos,
                 prompt_len,
                 effective_batch_tokens,
-                chunks: vec![PrefillChunk {
-                    token_offset: 0,
-                    start_pos,
-                    token_count: 1,
-                    padded_tokens: 1,
-                    kv_page_start: page,
-                    kv_page_end: page,
-                    scratch_bytes: cfg.scratch_bytes_per_token,
-                    is_decode: true,
-                }],
+                chunks,
             });
         }
 
         let cap = effective_batch_tokens as u64;
         let page_tokens = cfg.kv_page_tokens as u64;
-        let mut chunks = Vec::with_capacity((prompt_len.div_ceil(cap) as usize).saturating_add(2));
+        let est_chunks = usize::try_from(prompt_len.div_ceil(cap))
+            .map_err(|_| PrefillError::ArithmeticOverflow)?
+            .saturating_add(2);
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(est_chunks).map_err(|_| PrefillError::AllocationFailed)?;
         let mut cursor = start_pos;
         let mut offset = 0usize;
 

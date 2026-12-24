@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use sex_elope::{Got, Source, BLOCK, SLOT_MAX};
+use sex_elope::{Elope, Got, Source, BLOCK, SLOT_MAX};
 use sex_satin::device::{Buffer, Device, Queue};
 use sex_satin::push::ComputeSetup;
 use zebra::gguf::Gguf;
@@ -298,10 +298,13 @@ impl GgufBuilder {
 }
 
 fn build_tiny_llama(alignment: usize, ff: usize) -> Vec<u8> {
+    build_tiny_llama_layers(alignment, ff, 2)
+}
+
+fn build_tiny_llama_layers(alignment: usize, ff: usize, layers: usize) -> Vec<u8> {
     const DIM: usize = 256;
     const HEADS: usize = 4;
     const KV_HEADS: usize = 2;
-    const LAYERS: usize = 2;
     const VOCAB: usize = 320;
     let hd = DIM / HEADS;
     let mut b = GgufBuilder {
@@ -315,7 +318,7 @@ fn build_tiny_llama(alignment: usize, ff: usize) -> Vec<u8> {
     b.u32_kv("general.alignment", alignment as u32);
     b.u32_kv("llama.context_length", 128);
     b.u32_kv("llama.embedding_length", DIM as u32);
-    b.u32_kv("llama.block_count", LAYERS as u32);
+    b.u32_kv("llama.block_count", layers as u32);
     b.u32_kv("llama.feed_forward_length", ff as u32);
     b.u32_kv("llama.attention.head_count", HEADS as u32);
     b.u32_kv("llama.attention.head_count_kv", KV_HEADS as u32);
@@ -324,7 +327,7 @@ fn build_tiny_llama(alignment: usize, ff: usize) -> Vec<u8> {
 
     b.add_mat("token_embd.weight".into(), 14, VOCAB, DIM);
     b.add_norm("output_norm.weight".into(), DIM);
-    for l in 0..LAYERS {
+    for l in 0..layers {
         let n = |x: &str| format!("blk.{l}.{x}");
         b.add_norm(n("attn_norm.weight"), DIM);
         b.add_mat(n("attn_q.weight"), 12, HEADS * hd, DIM);
@@ -957,4 +960,335 @@ fn bench_batched_prefill_dispatch_reduction_and_throughput() {
         stats.batched_submits,
         stats.submit_reduction_ratio()
     );
+}
+
+#[test]
+fn satin_gpu_multi_chunk_kv_page_boundary_preserves_logits_and_kv_cache() {
+    zebra::cpu::set_exact(true);
+    let bytes = build_tiny_llama_layers(32, 512, 2);
+    let gguf = Gguf::parse(&bytes).expect("gguf");
+    let model = Model::load(&gguf).expect("model");
+    let ctx = 64;
+    let prime: Vec<u32> = (0..12).map(|i| ((i * 11 + 5) % 300) as u32).collect();
+    let tail: Vec<u32> = (0..10).map(|i| ((i * 23 + 9) % 300) as u32).collect();
+
+    let sim_seq = CountingSim::new(false);
+    let gpu_seq = SatinModel::build(&model, sim_seq).expect("gpu_seq");
+    let mut state_seq = State::with_accel(&model, ctx, gpu_seq.seq(ctx).expect("seq1"));
+    for &t in &prime {
+        model.forward(&Serial, &mut state_seq, t);
+    }
+    let mut want_logits = Vec::with_capacity(tail.len() * model.cfg.vocab);
+    for &t in &tail {
+        want_logits.extend_from_slice(model.forward(&Serial, &mut state_seq, t));
+    }
+
+    let sim_bat = CountingSim::new(false);
+    let exec_bat = sim_bat.executes.clone();
+    let gpu_bat = SatinModel::build(&model, sim_bat).expect("gpu_bat");
+    let mut state_bat = State::with_accel(&model, ctx, gpu_bat.seq(ctx).expect("seq2"));
+    for &t in &prime {
+        model.forward(&Serial, &mut state_bat, t);
+    }
+    let before_exec = exec_bat.load(Ordering::Relaxed);
+    let before_submits = gpu_bat.dispatch_stats().batched_submits;
+    // pos = 12, n = 10 with kv_page_tokens = 16 -> splits at page boundary into [12..16) + [16..22) = 2 submits!
+    let got_logits = model.verify(&Serial, &mut state_bat, &tail);
+    let exec_delta = exec_bat.load(Ordering::Relaxed) - before_exec;
+    let submit_delta = gpu_bat.dispatch_stats().batched_submits - before_submits;
+    assert_eq!(exec_delta, 2, "expected 2 submits for [12..16) + [16..22)");
+    assert_eq!(submit_delta, 2);
+
+    let max_err = want_logits
+        .iter()
+        .zip(&got_logits)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(max_err <= 1e-4, "KV-page split logits err = {max_err}");
+
+    let (layers, _) = state_seq.kv_shape();
+    let total_pos = prime.len() + tail.len();
+    let (mut k_seq, mut v_seq, mut k_bat, mut v_bat) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for l in 0..layers {
+        state_seq.save_layer(l, total_pos, &mut k_seq, &mut v_seq);
+        state_bat.save_layer(l, total_pos, &mut k_bat, &mut v_bat);
+    }
+    assert_eq!(k_seq, k_bat, "KV key cache mismatch across KV-page split");
+    assert_eq!(v_seq, v_bat, "KV value cache mismatch across KV-page split");
+}
+
+#[test]
+fn satin_gpu_prefill_and_all_plus_last_match_sequential_forward() {
+    zebra::cpu::set_exact(true);
+    let bytes = build_tiny_llama_layers(32, 512, 2);
+    let gguf = Gguf::parse(&bytes).expect("gguf");
+    let model = Model::load(&gguf).expect("model");
+    let ctx = 64;
+    let prompt: Vec<u32> = [3u32, 77, 15, 240, 19, 101].to_vec();
+
+    // Sequential reference
+    let gpu_seq = SatinModel::build(&model, CountingSim::new(false)).expect("gpu_seq");
+    let mut state_seq = State::with_accel(&model, ctx, gpu_seq.seq(ctx).expect("seq1"));
+    let mut want_all = Vec::with_capacity(prompt.len() * model.cfg.vocab);
+    for &t in &prompt {
+        want_all.extend_from_slice(model.forward(&Serial, &mut state_seq, t));
+    }
+    let want_last = &want_all[(prompt.len() - 1) * model.cfg.vocab..];
+
+    // 1. model.prefill (`all = None, last = Some`)
+    let gpu_pre = SatinModel::build(&model, CountingSim::new(false)).expect("gpu_pre");
+    let mut state_pre = State::with_accel(&model, ctx, gpu_pre.seq(ctx).expect("seq2"));
+    let got_last = model.prefill(&Serial, &mut state_pre, &prompt);
+    let pre_err = want_last
+        .iter()
+        .zip(got_last)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(pre_err <= 1e-4, "model.prefill last-logit err = {pre_err}");
+    assert_eq!(gpu_pre.dispatch_stats().batched_submits, 1);
+
+    // 2. Direct Accel::run(`all = Some, last = Some`)
+    let gpu_both = SatinModel::build(&model, CountingSim::new(false)).expect("gpu_both");
+    let mut accel = gpu_both.seq(ctx).expect("seq3");
+    let dim = model.cfg.dim;
+    let vocab = model.cfg.vocab;
+    let mut x = vec![0.0f32; prompt.len() * dim];
+    for (i, &tok) in prompt.iter().enumerate() {
+        model.embed.row_f32(tok as usize, &mut x[i * dim..(i + 1) * dim]);
+    }
+    let mut got_all = vec![0.0f32; prompt.len() * vocab];
+    let mut got_last_both = vec![0.0f32; vocab];
+    accel.run(0, &x, Some(&mut got_all), Some(&mut got_last_both));
+    let all_err = want_all
+        .iter()
+        .zip(&got_all)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(all_err <= 1e-4, "Accel::run(all=Some, last=Some) all err = {all_err}");
+    assert_eq!(got_last_both, got_all[(prompt.len() - 1) * vocab..]);
+}
+
+#[test]
+fn satin_gpu_4_layer_tight_heap_prefill_does_not_oom() {
+    zebra::cpu::set_exact(true);
+    // 4 layers => 68 dispatches/token * 2048 B = 139,264 B/token.
+    // On Sim's 2 MiB device heap, old 13 * 1408 underestimated by 1.76x and hit OutOfMemory;
+    // exact accounting bounds chunks to fit cleanly without OOM.
+    let bytes = build_tiny_llama_layers(32, 512, 4);
+    let gguf = Gguf::parse(&bytes).expect("gguf");
+    let model = Model::load(&gguf).expect("model");
+    let ctx = 64;
+    let prompt: Vec<u32> = (0..12).map(|i| ((i * 29 + 7) % 300) as u32).collect();
+
+    let gpu_seq = SatinModel::build(&model, CountingSim::new(false)).expect("gpu_seq");
+    let mut state_seq = State::with_accel(&model, ctx, gpu_seq.seq(ctx).expect("seq1"));
+    let mut want_last = Vec::new();
+    for &t in &prompt {
+        want_last = model.forward(&Serial, &mut state_seq, t).to_vec();
+    }
+
+    let gpu_bat = SatinModel::build(&model, CountingSim::new(false)).expect("gpu_bat");
+    let mut state_bat = State::with_accel(&model, ctx, gpu_bat.seq(ctx).expect("seq2"));
+    let got_last = model.prefill(&Serial, &mut state_bat, &prompt);
+    let err = want_last
+        .iter()
+        .zip(got_last)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(err <= 1e-4, "4-layer tight-heap prefill err = {err}");
+    let stats = gpu_bat.dispatch_stats();
+    assert!(stats.batched_submits >= 2 && stats.batched_submits < prompt.len() as u64);
+}
+
+#[test]
+fn elope_edge_cases_partial_fallback_and_32_aligned_gguf() {
+    // 1. Overflow & zero-byte planning checks
+    assert!(plan_tensor_transfer(0, 8192, u64::MAX - 4096, ElopeChunkSize::MiB16, true).is_err());
+    assert!(plan_tensor_transfer(0, 0, 0x1000_0000, ElopeChunkSize::MiB16, true)
+        .unwrap()
+        .is_empty());
+
+    // 2. Undersized dst, zero-byte stream_tensor, ElopeError::Read, ElopeError::Gpu, and multi-chunk partial fallback
+    let (mut plat, gpu) = SharedPlatform::new(true);
+    let slot_bytes = 4 * BLOCK;
+    let slot_reg = plat.take((2 * slot_bytes).div_ceil(4096)).expect("slots");
+    let slots = [
+        Buffer { va: slot_reg.va, bytes: slot_bytes },
+        Buffer { va: slot_reg.va + slot_bytes, bytes: slot_bytes },
+    ];
+    let compute = ComputeSetup {
+        local_memory: sim::VA + (6 << 20),
+        local_memory_bytes: 1 << 20,
+        local_per_tpc: 0,
+        max_sm_count: 40,
+    };
+    let sysmem_reg = plat.take(128).expect("dev_sysmem");
+    let mut dev = Device::new(plat, sysmem_reg.va, sysmem_reg.bytes, compute).unwrap();
+
+    // 16 * BLOCK payload split into 2 chunks of 8 * BLOCK each
+    let payload: Vec<u8> = (0..(16 * BLOCK as usize))
+        .map(|i| ((i.wrapping_mul(37) + 11) & 0xff) as u8)
+        .collect();
+    let dst_va = sim::VA + (4 << 20);
+    let dst = Buffer {
+        va: dst_va,
+        bytes: payload.len() as u64,
+    };
+
+    // Multi-chunk partial fallback: chunk 0 [0..8*BLOCK) succeeds via Elope, chunk 1 [8*BLOCK..16*BLOCK) corrupt!
+    let elope = Elope::new(&mut dev, &slots).unwrap();
+    let mut loader = ElopeWeightLoader::with_chunk_bytes(Some(elope), 8 * BLOCK, 4 * BLOCK).unwrap();
+    let mut drive = GpuDrive {
+        gpu: gpu.clone(),
+        slots: slots.to_vec(),
+        file: payload.clone(),
+        corrupt_at: vec![9 * BLOCK + 17],
+        transient_flips: Vec::new(),
+    };
+
+    // Zero-byte tensor is a clean no-op
+    loader
+        .stream_tensor(&mut dev, Some(&mut drive), Some(0), dst, &[], |_, _, _| {
+            panic!("zero-byte tensor must not copy")
+        })
+        .unwrap();
+
+    // Undersized dst is cleanly rejected before any GPU write
+    assert!(loader
+        .stream_tensor(
+            &mut dev,
+            Some(&mut drive),
+            Some(0),
+            Buffer { va: dst_va, bytes: 4096 },
+            &payload[..8192],
+            |_, _, _| panic!("undersized dst must not copy")
+        )
+        .is_err());
+
+    let mut fallback_calls = 0u64;
+    let mut fallback_ranges = Vec::new();
+    loader
+        .stream_tensor(&mut dev, Some(&mut drive), Some(0), dst, &payload, |d, seg_dst, seg_bytes| {
+            fallback_calls += 1;
+            fallback_ranges.push((seg_dst.va - dst_va, seg_bytes.len() as u64));
+            let words: Vec<u32> = seg_bytes
+                .chunks(4)
+                .map(|c| {
+                    let mut b = [0u8; 4];
+                    b[..c.len()].copy_from_slice(c);
+                    u32::from_le_bytes(b)
+                })
+                .collect();
+            d.queue.write(seg_dst.va, &words);
+            Ok(())
+        })
+        .unwrap();
+
+    let st = loader.stats();
+    assert_eq!(st.elope_chunks, 1, "chunk 0 must succeed via Elope");
+    assert_eq!(st.elope_bytes, 8 * BLOCK);
+    assert_eq!(st.checksum_fallbacks, 1, "chunk 1 must trigger 1 checksum fallback");
+    assert_eq!(st.read_fallbacks, 0);
+    assert_eq!(st.fallback_bytes, 8 * BLOCK);
+    assert_eq!(fallback_calls, 1, "chunk 0 must NOT be double-copied");
+    assert_eq!(fallback_ranges, vec![(8 * BLOCK, 8 * BLOCK)]);
+
+    let mut vram_words = vec![0u32; payload.len() / 4];
+    gpu.lock().unwrap().sim.read(dst_va, &mut vram_words);
+    let vram_bytes: Vec<u8> = vram_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(vram_bytes, payload, "VRAM must match payload 100% after partial fallback");
+
+    // ElopeError::Read increments read_fallbacks (NOT checksum_fallbacks)
+    struct ReadErrSrc;
+    impl Source for ReadErrSrc {
+        fn read(&mut self, _: u64, _: usize, _: u64, _: bool, _: &mut [u8]) -> Result<Got, u64> {
+            Err(5)
+        }
+    }
+    let mut read_err_src = ReadErrSrc;
+    loader
+        .stream_tensor(
+            &mut dev,
+            Some(&mut read_err_src),
+            Some(0),
+            Buffer { va: dst_va, bytes: 8 * BLOCK },
+            &payload[..8 * BLOCK as usize],
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+    let st2 = loader.stats();
+    assert_eq!(st2.read_fallbacks, 1);
+    assert_eq!(st2.checksum_fallbacks, 1);
+
+    // ElopeError::Gpu must propagate as Err and NOT run fallback_copy
+    let mut broken_slot = slots;
+    broken_slot[0].va = sim::VA + (15 << 20); // out of sim::SIZE -> Queue fault during device/Elope write? Wait: pass invalid dst in ElopeError::Gpu
+    // Trigger Queue error via failing Queue wrapper
+    struct FailQueue;
+    impl Queue for FailQueue {
+        fn write(&mut self, _: u64, _: &[u32]) {}
+        fn read(&mut self, _: u64, _: &mut [u32]) {}
+        fn execute(&mut self, _: u64, _: u32) -> Result<(), &'static str> {
+            Err("simulated GPU reset")
+        }
+    }
+    let mut fail_dev = Device::new(FailQueue, sim::VA, 1 << 20, compute).unwrap();
+    let fail_elope = Elope::new(&mut fail_dev, &slots).unwrap();
+    let mut fail_loader = ElopeWeightLoader::with_chunk_bytes(Some(fail_elope), 8 * BLOCK, 4 * BLOCK).unwrap();
+    let mut dummy_ok = GpuDrive {
+        gpu: gpu.clone(),
+        slots: slots.to_vec(),
+        file: payload.clone(),
+        corrupt_at: Vec::new(),
+        transient_flips: Vec::new(),
+    };
+    let gpu_res = fail_loader.stream_tensor(
+        &mut fail_dev,
+        Some(&mut dummy_ok),
+        Some(0),
+        Buffer { va: dst_va, bytes: 8 * BLOCK },
+        &payload[..8 * BLOCK as usize],
+        |_, _, _| panic!("ElopeError::Gpu must propagate without calling fallback_copy"),
+    );
+    assert!(gpu_res.is_err(), "expected ElopeError::Gpu propagation");
+    drop(fail_loader);
+    loader.close(&mut dev).unwrap();
+    let _ = broken_slot;
+
+    // 3. End-to-end SatinModel::build_with_elope on a 32-byte-aligned GGUF
+    zebra::cpu::set_exact(true);
+    let gguf_32 = build_tiny_llama_layers(32, 1024, 2);
+    let g32 = Gguf::parse(&gguf_32).expect("gguf32");
+    let m32 = Model::load(&g32).expect("model32");
+    let (mut plat32, gpu32) = SharedPlatform::new(true);
+    let s32_bytes = 16 * BLOCK;
+    let s32_reg = plat32.take((2 * s32_bytes).div_ceil(4096)).expect("slots32");
+    let slots32 = [
+        Buffer { va: s32_reg.va, bytes: s32_bytes },
+        Buffer { va: s32_reg.va + s32_bytes, bytes: s32_bytes },
+    ];
+    let mut drv32 = GpuDrive {
+        gpu: gpu32,
+        slots: slots32.to_vec(),
+        file: gguf_32.clone(),
+        corrupt_at: Vec::new(),
+        transient_flips: Vec::new(),
+    };
+    let satin32 = SatinModel::build_with_elope(
+        &m32,
+        plat32,
+        Some(ElopeOptions {
+            source: &mut drv32,
+            slots: &slots32,
+            gguf_bytes: &gguf_32,
+            chunk_size: ElopeChunkSize::MiB16,
+        }),
+    )
+    .expect("build_with_elope 32-aligned GGUF");
+    let st32 = satin32.elope_stats();
+    assert!(st32.alignment_fallbacks > 0, "expected GGUF unaligned head/tail fallbacks, got {st32:?}");
+    assert!(st32.elope_chunks > 0, "expected Elope chunks on BLOCK-aligned tensor bodies, got {st32:?}");
+    let mut cpu32 = State::new(&m32, 32);
+    let mut gpu32_st = State::with_accel(&m32, 32, satin32.seq(32).expect("seq32"));
+    let want32 = m32.forward(&Serial, &mut cpu32, 42).to_vec();
+    let got32 = m32.forward(&Serial, &mut gpu32_st, 42).to_vec();
+    let err32 = want32.iter().zip(&got32).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(err32 <= 2e-3, "32-byte aligned GGUF Elope err = {err32}");
 }
