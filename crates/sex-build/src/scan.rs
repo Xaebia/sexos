@@ -253,23 +253,30 @@ fn cstr_from_table(table: &[u8], offset: usize) -> String {
         .to_string()
 }
 
-/// Scans an ELF64 binary (executable, PIE, kernel, or `.o` relocatable object)
-/// or falls back to scanning a raw binary buffer if the `\x7fELF` magic is absent.
-pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
-    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
-        return Ok(scan_raw_bytes(data));
-    }
-    if data[4] != 2 || data[5] != 1 {
+/// Metadata for one executable region inside an ELF64 container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecRegion {
+    pub segment_idx: usize,
+    pub name: String,
+    pub file_offset: usize,
+    pub size: usize,
+    pub virtual_address: u64,
+}
+
+/// Enumerates executable regions in an ELF64 binary (`PT_LOAD` + `PF_X` for
+/// `ET_EXEC`/`ET_DYN`, or `SHT_PROGBITS` + `SHF_EXECINSTR` for `ET_REL`).
+///
+/// Callers must pass a buffer starting with `\x7fELF` and at least 64 bytes long.
+pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
         return Err(ScanError::UnsupportedElfClass);
     }
 
     let e_type = le16(data, 16);
-    let mut findings = Vec::new();
-    let mut bytes_scanned = 0u64;
-    let mut regions_scanned = 0usize;
+    let mut regions = Vec::new();
 
     if e_type == 1 {
-        // ET_REL: scan SHT_PROGBITS (1) sections with SHF_EXECINSTR (0x4).
+        // ET_REL: SHT_PROGBITS (1) sections with SHF_EXECINSTR (0x4).
         let e_shoff = le64(data, 40) as usize;
         let e_shentsize = le16(data, 58) as usize;
         let e_shnum = le16(data, 60) as usize;
@@ -278,7 +285,10 @@ pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
         let table_bytes = e_shentsize
             .checked_mul(e_shnum)
             .ok_or(ScanError::TruncatedSectionHeaders)?;
-        if e_shentsize < 64 || e_shoff.saturating_add(table_bytes) > data.len() {
+        let table_end = e_shoff
+            .checked_add(table_bytes)
+            .ok_or(ScanError::TruncatedSectionHeaders)?;
+        if e_shentsize < 64 || table_end > data.len() {
             return Err(ScanError::TruncatedSectionHeaders);
         }
 
@@ -286,7 +296,10 @@ pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
             let s = &data[e_shoff + e_shstrndx * e_shentsize..][..e_shentsize];
             let off = le64(s, 24) as usize;
             let sz = le64(s, 32) as usize;
-            data.get(off..off.saturating_add(sz)).unwrap_or(&[])
+            match off.checked_add(sz) {
+                Some(end) => data.get(off..end).unwrap_or(&[]),
+                None => &[],
+            }
         } else {
             &[]
         };
@@ -309,28 +322,17 @@ pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
                 if end > data.len() {
                     return Err(ScanError::SegmentOutOfBounds);
                 }
-                let sec_slice = &data[sh_offset..end];
-                let name = cstr_from_table(shstrtab, sh_name_off);
-                regions_scanned += 1;
-                bytes_scanned = bytes_scanned.saturating_add(sec_slice.len() as u64);
-
-                for (rel_off, instruction) in scan_slice_swar(sec_slice) {
-                    findings.push(ScanFinding {
-                        region: name.clone(),
-                        file_offset: (sh_offset + rel_off) as u64,
-                        virtual_address: sh_addr.saturating_add(rel_off as u64),
-                        instruction,
-                        bytes: [
-                            sec_slice[rel_off],
-                            sec_slice[rel_off + 1],
-                            sec_slice[rel_off + 2],
-                        ],
-                    });
-                }
+                regions.push(ExecRegion {
+                    segment_idx: idx,
+                    name: cstr_from_table(shstrtab, sh_name_off),
+                    file_offset: sh_offset,
+                    size: sh_size,
+                    virtual_address: sh_addr,
+                });
             }
         }
     } else {
-        // ET_EXEC / ET_DYN: scan PT_LOAD (1) segments with PF_X (0x1).
+        // ET_EXEC / ET_DYN: PT_LOAD (1) segments with PF_X (0x1).
         let e_phoff = le64(data, 32) as usize;
         let e_phentsize = le16(data, 54) as usize;
         let e_phnum = le16(data, 56) as usize;
@@ -338,7 +340,10 @@ pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
         let table_bytes = e_phentsize
             .checked_mul(e_phnum)
             .ok_or(ScanError::TruncatedProgramHeaders)?;
-        if e_phentsize < 56 || e_phoff.saturating_add(table_bytes) > data.len() {
+        let table_end = e_phoff
+            .checked_add(table_bytes)
+            .ok_or(ScanError::TruncatedProgramHeaders)?;
+        if e_phentsize < 56 || table_end > data.len() {
             return Err(ScanError::TruncatedProgramHeaders);
         }
 
@@ -359,24 +364,44 @@ pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
                 if end > data.len() {
                     return Err(ScanError::SegmentOutOfBounds);
                 }
-                let seg_slice = &data[p_offset..end];
-                regions_scanned += 1;
-                bytes_scanned = bytes_scanned.saturating_add(seg_slice.len() as u64);
-
-                for (rel_off, instruction) in scan_slice_swar(seg_slice) {
-                    findings.push(ScanFinding {
-                        region: "LOAD".to_string(),
-                        file_offset: (p_offset + rel_off) as u64,
-                        virtual_address: p_vaddr.saturating_add(rel_off as u64),
-                        instruction,
-                        bytes: [
-                            seg_slice[rel_off],
-                            seg_slice[rel_off + 1],
-                            seg_slice[rel_off + 2],
-                        ],
-                    });
-                }
+                regions.push(ExecRegion {
+                    segment_idx: idx,
+                    name: "LOAD".to_string(),
+                    file_offset: p_offset,
+                    size: p_filesz,
+                    virtual_address: p_vaddr,
+                });
             }
+        }
+    }
+
+    Ok(regions)
+}
+
+/// Scans an ELF64 binary (executable, PIE, kernel, or `.o` relocatable object)
+/// or falls back to scanning a raw binary buffer if the `\x7fELF` magic is absent.
+pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
+        return Ok(scan_raw_bytes(data));
+    }
+
+    let regions = list_exec_regions(data)?;
+    let mut findings = Vec::new();
+    let mut bytes_scanned = 0u64;
+    let regions_scanned = regions.len();
+
+    for region in regions {
+        let slice = &data[region.file_offset..region.file_offset + region.size];
+        bytes_scanned = bytes_scanned.saturating_add(slice.len() as u64);
+
+        for (rel_off, instruction) in scan_slice_swar(slice) {
+            findings.push(ScanFinding {
+                region: region.name.clone(),
+                file_offset: (region.file_offset + rel_off) as u64,
+                virtual_address: region.virtual_address.saturating_add(rel_off as u64),
+                instruction,
+                bytes: [slice[rel_off], slice[rel_off + 1], slice[rel_off + 2]],
+            });
         }
     }
 
