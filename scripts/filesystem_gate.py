@@ -49,6 +49,7 @@ def main():
   s=len(t());run('rm work',r'\[spindle.fs.line\] directory not empty')
   run('cat missing.txt',r'\[spindle.fs.line\] not found')
   run('cd ..');time.sleep(1);run('rm notes/work/b.txt',OK)
+  time.sleep(8) # Files commits small changes together once they have rested.
   assert 'KERNEL PANIC'not in t()
  finally:g['stop']()
  # Second boot: all there, found by mounting, not formatting.
