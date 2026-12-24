@@ -61,7 +61,7 @@ fn finish_tar(mut out: Vec<u8>) -> Vec<u8> {
     out
 }
 
-fn build_stored_zip(entries: &[(&str, &[u8], u16, u32, u32, u32)]) -> Vec<u8> {
+fn build_stored_zip(entries: &[(&str, &[u8], u16, u16, u32, u32)]) -> Vec<u8> {
     // (name, data, method, flags, attr, extra_local_offset_delta)
     let mut buf = Vec::new();
     let mut cd = Vec::new();
@@ -657,4 +657,170 @@ fn tar_pax_plus_prefix_and_sevenz_duplicate_unpack_rejected() {
     h.push(0x00);
     h.push(0x00);
     assert!(Archive::open(build_7z(&[], &h)).is_err());
+}
+
+#[test]
+fn sevenz_all_are_defined_invalid_flag_and_oversized_n_rejected() {
+    // Helper: minimal 7z Header -> FilesInfo with n files and a single property block.
+    let make_files_hdr = |n: u64, prop_id: u8, prop_data: &[u8]| -> Vec<u8> {
+        let mut h = Vec::new();
+        h.push(0x01); // Header
+        h.push(0x05); // FilesInfo
+        sevenz_varint(n, &mut h);
+        h.push(prop_id);
+        sevenz_varint(prop_data.len() as u64, &mut h);
+        h.extend_from_slice(prop_data);
+        h.push(0x00); // end FilesInfo
+        h.push(0x00); // end Header
+        h
+    };
+
+    // 1. AllAreDefined == 0x02 must be rejected in 0x14 (mtime) and 0x15 (attr).
+    let h_mtime = make_files_hdr(1, 0x14, &[0x02, 0x00]);
+    assert!(Archive::open(build_7z(&[], &h_mtime)).is_err(), "0x14 AllAreDefined=2 must fail");
+    let h_attr = make_files_hdr(1, 0x15, &[0x02, 0x00]);
+    assert!(Archive::open(build_7z(&[], &h_attr)).is_err(), "0x15 AllAreDefined=2 must fail");
+
+    // 2. Oversized n in 0x14 / 0x15 with AllAreDefined=1 or 0 must fail cleanly without OOM.
+    let h_big_all = make_files_hdr(100, 0x14, &[0x01, 0x00]);
+    assert!(Archive::open(build_7z(&[], &h_big_all)).is_err(), "0x14 oversized AllAreDefined=1 must fail");
+
+    // AllAreDefined=0 with valid packed bitset (100 bits = 13 bytes, all 0) and no streams -> rejected cleanly.
+    let mut sparse_bits = vec![0x00]; // AllAreDefined = 0
+    sparse_bits.resize(1 + 13, 0x00);
+    sparse_bits.push(0x00); // internal
+    let h_big_sparse = make_files_hdr(100, 0x14, &sparse_bits);
+    assert!(Archive::open(build_7z(&[], &h_big_sparse)).is_err(), "0x14 oversized sparse n without streams must fail");
+
+    // AllAreDefined=2 in 0x06 PackInfo digests must be rejected.
+    let mut h_pack = Vec::new();
+    h_pack.push(0x01);
+    h_pack.push(0x04);
+    h_pack.push(0x06);
+    sevenz_varint(0, &mut h_pack);
+    sevenz_varint(1, &mut h_pack);
+    h_pack.push(0x0A); // digests
+    h_pack.push(0x02); // invalid AllAreDefined
+    h_pack.push(0x00);
+    h_pack.push(0x00);
+    h_pack.push(0x00);
+    assert!(Archive::open(build_7z(&[], &h_pack)).is_err(), "0x06 AllAreDefined=2 must fail");
+}
+
+#[test]
+fn zip_lfh_cd_filename_spoof_rejected_and_match_allowed() {
+    // 1. Spoofed LFH filename ("evil.txt") vs CD ("good.txt"), same length.
+    let mut z = build_stored_zip(&[("good.txt", b"hello", 0, 0, 0, 0)]);
+    z[30..38].copy_from_slice(b"evil.txt");
+    let a = Archive::open(z).unwrap();
+    assert!(
+        matches!(a.extract(0, &mut Vec::new(), &mut no_progress), Err(Error::Corrupt("local header filename mismatch"))),
+        "zip.rs must reject LFH vs CD filename spoof"
+    );
+
+    // 2. Spoofed LFH traversal filename ("../../x") vs CD ("good123").
+    let mut z2 = build_stored_zip(&[("good123", b"hello", 0, 0, 0, 0)]);
+    z2[30..37].copy_from_slice(b"../../x");
+    let a2 = Archive::open(z2).unwrap();
+    assert!(
+        matches!(a2.extract(0, &mut Vec::new(), &mut no_progress), Err(Error::Corrupt("local header filename mismatch"))),
+        "zip.rs must reject LFH traversal spoof"
+    );
+
+    // 3. Matching entry extracts cleanly.
+    let z3 = build_stored_zip(&[("good.txt", b"hello", 0, 0, 0, 0)]);
+    let a3 = Archive::open(z3).unwrap();
+    let mut out = Vec::new();
+    a3.extract(0, &mut out, &mut no_progress).unwrap();
+    assert_eq!(out, b"hello");
+}
+
+#[test]
+fn zip64_eocd_overlap_rejected_and_literal_sentinel_handled() {
+    // 1. Zip64 EOCD overlapping its locator must be rejected.
+    let mut z = vec![0u8; 40];
+    // Put a Z64 EOCD sig at offset 10 (ends at 66, overlapping locator at 20..40).
+    z[10..14].copy_from_slice(&0x0606_4b50u32.to_le_bytes());
+    z[14..22].copy_from_slice(&44u64.to_le_bytes());
+    // Wait: locator sits at eocd_abs - 20 = 20..40. Put Z64 locator at 20..40 pointing to 10.
+    z[20..24].copy_from_slice(&0x0706_4b50u32.to_le_bytes());
+    z[28..36].copy_from_slice(&10u64.to_le_bytes());
+    z[36..40].copy_from_slice(&1u32.to_le_bytes());
+    // EOCD at 40..62.
+    z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    z.extend_from_slice(&0u32.to_le_bytes());
+    z.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    z.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    z.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    z.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    z.extend_from_slice(&0u16.to_le_bytes());
+    assert!(Archive::open(z).is_err(), "overlapping zip64 EOCD/locator must fail");
+
+    // 2. Zip64 entry whose real 64-bit uncompressed_size == 0xFFFF_FFFF is accepted by open()
+    //    (not rejected with "missing zip64 extra field").
+    let name = b"big.bin";
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&0x0001u16.to_le_bytes()); // zip64 extra id
+    extra.extend_from_slice(&8u16.to_le_bytes()); // 1 u64 field
+    extra.extend_from_slice(&0xFFFF_FFFFu64.to_le_bytes()); // literal 4 GiB - 1
+
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    cd.extend_from_slice(&((3u16 << 8) | 63).to_le_bytes());
+    cd.extend_from_slice(&45u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&8u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes()); // csize = 0
+    cd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // usize sentinel
+    cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes()); // local offset = 0
+    cd.extend_from_slice(name);
+    cd.extend_from_slice(&extra);
+
+    let mut buf = Vec::new();
+    // Dummy LFH at 0.
+    buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&[0u8; 22]);
+    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(name);
+    let cd_off = buf.len() as u32;
+    buf.extend_from_slice(&cd);
+    let cd_size = cd.len() as u32;
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_off.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    let a = Archive::open(buf).expect("literal 0xFFFF_FFFF in zip64 extra field must be accepted by open()");
+    assert_eq!(a.entries()[0].size, 0xFFFF_FFFF);
+}
+
+#[test]
+fn zip_safe_bit3_data_descriptor_flag_mismatch_rejected() {
+    let mut w = ZipWriter::new();
+    w.add_file("ok.txt", b"hello", ZipCompression::Stored).unwrap();
+    let mut bad = w.finish();
+    // Set bit 3 (0x08) on LFH while CD has bit 3 clear.
+    bad[6] |= 0x08;
+    let r = ZipReader::open(&bad).unwrap();
+    assert!(
+        matches!(r.extract(0), Err(ZipError::InvalidArchive(_))),
+        "zip_safe must reject LFH bit-3 set when CD bit-3 is clear"
+    );
+
+    // Matching bit-3 set on both LFH and CD succeeds.
+    let both = build_stored_zip(&[("ok.txt", b"hello", 0, 0x0808, 0, 0)]);
+    let r2 = ZipReader::open(&both).unwrap();
+    assert_eq!(r2.extract(0).unwrap(), b"hello");
 }

@@ -69,31 +69,76 @@ impl<'a> Cur<'a> {
         }
         Ok(n as usize)
     }
-    fn bits(&mut self, n: usize) -> Result<Vec<bool>> {
+    fn bits(&mut self, n: usize) -> Result<BitSet<'a>> {
         let need = n.div_ceil(8);
-        if need > self.b.len().saturating_sub(self.p) {
+        let bytes = self.bytes(need as u64)?;
+        Ok(BitSet { bytes, len: n, all_true: false })
+    }
+    fn defined(&mut self, n: usize) -> Result<BitSet<'a>> {
+        match self.u8()? {
+            0 => self.bits(n),
+            1 => Ok(BitSet { bytes: &[], len: n, all_true: true }),
+            _ => Err(Error::Corrupt("7z invalid AllAreDefined flag")),
+        }
+    }
+    fn check_defined_payload(&self, def: &BitSet<'_>, elem_size: usize) -> Result<usize> {
+        let ones = def.count_ones();
+        let rem = self.b.len().saturating_sub(self.p);
+        if ones.checked_mul(elem_size).map_or(true, |need| need > rem) {
             return Err(TRUNC);
         }
-        let mut v = Vec::with_capacity(n);
-        let mut byte = 0u8;
-        for i in 0..n {
-            if i % 8 == 0 {
-                byte = self.u8()?;
-            }
-            v.push(byte & (0x80 >> (i % 8)) != 0);
-        }
-        Ok(v)
+        Ok(ones)
     }
-    fn defined(&mut self, n: usize) -> Result<Vec<bool>> {
-        if self.u8()? != 0 {
-            Ok(vec![true; n])
-        } else {
-            self.bits(n)
-        }
+    fn skip_digests(&mut self, n: usize) -> Result<()> {
+        let def = self.defined(n)?;
+        let ones = self.check_defined_payload(&def, 4)?;
+        self.bytes((ones * 4) as u64)?;
+        Ok(())
     }
     fn digests(&mut self, n: usize) -> Result<Vec<Option<u32>>> {
-        let d = self.defined(n)?;
-        d.into_iter().map(|x| if x { self.u32().map(Some) } else { Ok(None) }).collect()
+        let def = self.defined(n)?;
+        let _ = self.check_defined_payload(&def, 4)?;
+        let mut out = Vec::with_capacity(n.min(self.b.len().saturating_sub(self.p).saturating_add(64)));
+        for i in 0..n {
+            if def.get(i) {
+                out.push(Some(self.u32()?));
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct BitSet<'a> {
+    bytes: &'a [u8],
+    len: usize,
+    all_true: bool,
+}
+
+impl<'a> BitSet<'a> {
+    fn get(&self, i: usize) -> bool {
+        if i >= self.len {
+            return false;
+        }
+        if self.all_true {
+            return true;
+        }
+        self.bytes[i / 8] & (0x80 >> (i % 8)) != 0
+    }
+
+    fn count_ones(&self) -> usize {
+        if self.all_true {
+            return self.len;
+        }
+        let full = self.len / 8;
+        let rem = self.len % 8;
+        let mut c: usize = self.bytes[..full].iter().map(|b| b.count_ones() as usize).sum();
+        if rem != 0 {
+            let mask = 0xffu8 << (8 - rem);
+            c += (self.bytes[full] & mask).count_ones() as usize;
+        }
+        c
     }
 }
 
@@ -221,7 +266,7 @@ fn parse_streams(c: &mut Cur<'_>) -> Result<Info> {
                                 return Err(Error::Corrupt("duplicate 7z pack digests"));
                             }
                             seen_digests = true;
-                            c.digests(n)?;
+                            c.skip_digests(n)?;
                         }
                         _ => {
                             let sz = c.num()?;
@@ -496,11 +541,11 @@ fn parse_header(c: &mut Cur<'_>) -> Result<(Vec<Entry>, Info)> {
 
 fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
     let n = c.count()?;
-    let mut empty_stream: Option<Vec<bool>> = None;
-    let mut empty_file: Vec<bool> = Vec::new();
+    let mut empty_stream: Option<BitSet<'_>> = None;
+    let mut empty_file: Option<BitSet<'_>> = None;
     let mut names: Vec<String> = Vec::new();
-    let mut mtimes: Option<Vec<Option<i64>>> = None;
-    let mut attrs: Option<Vec<Option<u32>>> = None;
+    let mut mtimes: Vec<(usize, i64)> = Vec::new();
+    let mut attrs: Vec<(usize, u32)> = Vec::new();
     loop {
         let t = c.num()?;
         if t == 0 {
@@ -512,11 +557,8 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
         match t {
             0x0E => empty_stream = Some(d.bits(n)?),
             0x0F => {
-                let empty_cnt = empty_stream
-                    .as_ref()
-                    .map(|es| es.iter().filter(|&&x| x).count())
-                    .unwrap_or(0);
-                empty_file = d.bits(empty_cnt)?;
+                let empty_cnt = empty_stream.as_ref().map(|es| es.count_ones()).unwrap_or(0);
+                empty_file = Some(d.bits(empty_cnt)?);
             }
             0x11 => {
                 if d.u8()? != 0 {
@@ -531,58 +573,62 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
                 }
             }
             0x14 => {
-                if d.b.get(d.p) == Some(&1) {
-                    let rem = d.b.len().saturating_sub(d.p + 2);
-                    if n.checked_mul(8).map_or(true, |need| need > rem) {
-                        return Err(TRUNC);
-                    }
-                }
                 let def = d.defined(n)?;
                 if d.u8()? != 0 {
                     return Err(Error::Unsupported("7z external times"));
                 }
-                let mut v = vec![None; n];
-                for (i, x) in def.into_iter().enumerate() {
-                    if x {
-                        v[i] = Some(filetime_to_unix(d.u64()?));
+                let ones = d.check_defined_payload(&def, 8)?;
+                mtimes = Vec::with_capacity(ones);
+                for i in 0..n {
+                    if def.get(i) {
+                        mtimes.push((i, filetime_to_unix(d.u64()?)));
                     }
                 }
-                mtimes = Some(v);
             }
             0x15 => {
-                if d.b.get(d.p) == Some(&1) {
-                    let rem = d.b.len().saturating_sub(d.p + 2);
-                    if n.checked_mul(4).map_or(true, |need| need > rem) {
-                        return Err(TRUNC);
-                    }
-                }
                 let def = d.defined(n)?;
                 if d.u8()? != 0 {
                     return Err(Error::Unsupported("7z external attributes"));
                 }
-                let mut v = vec![None; n];
-                for (i, x) in def.into_iter().enumerate() {
-                    if x {
-                        v[i] = Some(d.u32()?);
+                let ones = d.check_defined_payload(&def, 4)?;
+                attrs = Vec::with_capacity(ones);
+                for i in 0..n {
+                    if def.get(i) {
+                        attrs.push((i, d.u32()?));
                     }
                 }
-                attrs = Some(v);
             }
             _ => {}
         }
     }
-    if empty_stream.is_none() && n > info.streams.len() {
+    let empty_cnt = empty_stream.as_ref().map(|es| es.count_ones()).unwrap_or(0);
+    if n.saturating_sub(empty_cnt) > info.streams.len() {
         return Err(Error::Corrupt("7z file without stream"));
     }
     let mut entries = Vec::with_capacity(n.min(4096));
     let mut stream = 0usize;
     let mut folder_off: Vec<u64> = vec![0; info.folders.len()];
     let mut empty_idx = 0usize;
+    let mut mtime_pos = 0usize;
+    let mut attr_pos = 0usize;
     for i in 0..n {
         let name = names.get(i).cloned().unwrap_or_default();
-        let attr = attrs.as_ref().and_then(|v| v.get(i).copied().flatten());
+        let attr = match attrs.get(attr_pos) {
+            Some(&(idx, v)) if idx == i => {
+                attr_pos += 1;
+                Some(v)
+            }
+            _ => None,
+        };
+        let mtime = match mtimes.get(mtime_pos) {
+            Some(&(idx, v)) if idx == i => {
+                mtime_pos += 1;
+                Some(v)
+            }
+            _ => None,
+        };
         let unix = attr.filter(|a| a & 0x8000 != 0).map(|a| a >> 16);
-        let is_empty = empty_stream.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(false);
+        let is_empty = empty_stream.as_ref().is_some_and(|v| v.get(i));
         let e = if !is_empty {
             let &(folder, size, crc) = info.streams.get(stream).ok_or(Error::Corrupt("7z file without stream"))?;
             stream += 1;
@@ -596,7 +642,7 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
             e.encrypted = info.folders[folder].coders.iter().any(|c| c.id == [6, 0xf1, 7, 1]);
             e
         } else {
-            let is_file = empty_file.get(empty_idx).copied().unwrap_or(false);
+            let is_file = empty_file.as_ref().is_some_and(|v| v.get(empty_idx));
             empty_idx += 1;
             let is_dir = !is_file;
             Entry::new(name, if is_dir { EntryKind::Dir } else { EntryKind::File }, 0, Loc::None)
@@ -606,7 +652,7 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
         let (p, safe) = crate::path::normalize(&e.raw_path.replace('\\', "/"));
         e.path = p;
         e.safe = safe;
-        e.mtime = mtimes.as_ref().and_then(|v| v.get(i).copied().flatten());
+        e.mtime = mtime;
         e.mode = unix.map(|m| m & 0o7777);
         if !(e.path.is_empty() && e.kind == EntryKind::Dir) {
             entries.push(e);

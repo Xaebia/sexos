@@ -134,7 +134,7 @@ fn find_eocd<S: ByteSource + ?Sized>(src: &S) -> Result<Eocd> {
             let mut rec = [0u8; 56];
             // The record may also be displaced by a prefix; try both.
             let guess = eocd_abs.checked_sub(20 + 56);
-            let at = if z64_off < eocd_abs && z64_off.checked_add(56).map_or(false, |end| end <= len) && {
+            let at = if z64_off.checked_add(56).is_some_and(|end| end <= loc_off) && {
                 read_exact_at(src, z64_off, &mut rec)?;
                 u32le(&rec, 0) == Z64_EOCD_SIG
             } {
@@ -195,6 +195,9 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<Vec<Entry>> {
 
         let mut mtime = dos_to_unix(time, date);
         let mut unicode_name: Option<String> = None;
+        let mut need_u = usize_ == 0xFFFF_FFFF;
+        let mut need_c = csize == 0xFFFF_FFFF;
+        let mut need_l = local == 0xFFFF_FFFF;
         let mut x = 0;
         while x + 4 <= extra.len() {
             let id = u16le(&extra, x);
@@ -206,19 +209,20 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<Vec<Entry>> {
             match id {
                 0x0001 => {
                     let mut o = 0;
-                    let mut take = |v: &mut u64| -> Result<()> {
-                        if *v == 0xFFFF_FFFF {
+                    let mut take = |v: &mut u64, need: &mut bool| -> Result<()> {
+                        if *need {
                             if o + 8 > d.len() {
                                 return Err(Error::Corrupt("truncated zip64 extra field"));
                             }
                             *v = u64le(d, o);
+                            *need = false;
                             o += 8;
                         }
                         Ok(())
                     };
-                    take(&mut usize_)?;
-                    take(&mut csize)?;
-                    take(&mut local)?;
+                    take(&mut usize_, &mut need_u)?;
+                    take(&mut csize, &mut need_c)?;
+                    take(&mut local, &mut need_l)?;
                 }
                 0x5455 if !d.is_empty() && d[0] & 1 != 0 && d.len() >= 5 => {
                     mtime = Some(u32le(d, 1) as i32 as i64);
@@ -235,7 +239,7 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<Vec<Entry>> {
             }
             x = end;
         }
-        if usize_ == 0xFFFF_FFFF || csize == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
+        if need_u || need_c || need_l {
             return Err(Error::Corrupt("missing zip64 extra field"));
         }
         let raw = unicode_name.unwrap_or_else(|| decode_name(&name, flags & 0x800 != 0));
@@ -306,12 +310,24 @@ pub(crate) fn extract<S: ByteSource + ?Sized>(
             return Err(Error::Corrupt("local header metadata mismatch"));
         }
     }
+    let lh_name_len = u16le(&lh, 26) as usize;
     let header_len = 30u64
-        .checked_add(u16le(&lh, 26) as u64)
+        .checked_add(lh_name_len as u64)
         .and_then(|h| h.checked_add(u16le(&lh, 28) as u64))
         .ok_or(Error::Corrupt("local header length"))?;
     let start = local_offset.checked_add(header_len).ok_or(Error::Corrupt("member start out of range"))?;
     let end = start.checked_add(csize).filter(|&x| x <= src.len()).ok_or(Error::Corrupt("member data out of range"))?;
+    // Verify LFH filename matches the CD entry path (blocks CD/LFH spoofing).
+    // Note: `cd_flags` (bit 3) is not stored in `Loc::Zip` (frozen in `lib.rs`);
+    // LFH method, encryption bit, CRC/sizes (when bit 3 clear), trailing data,
+    // and full CRC32 are all verified here.
+    let mut lh_name = vec![0u8; lh_name_len];
+    read_exact_at(src, local_offset + 30, &mut lh_name)?;
+    let lh_raw = decode_name(&lh_name, lh_flags & 0x800 != 0);
+    let (lh_path, lh_safe) = normalize(&lh_raw.replace('\\', "/"));
+    if !lh_safe || lh_path != e.path {
+        return Err(Error::Corrupt("local header filename mismatch"));
+    }
     let raw = SrcReader::new(src, start, end);
     let mut hasher = crc32fast::Hasher::new();
     let mut input: alloc::boxed::Box<dyn Input + '_> = match method {

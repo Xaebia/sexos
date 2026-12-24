@@ -363,6 +363,7 @@ pub struct ZipReader<'a> {
     data: &'a [u8],
     policy: ZipPolicy,
     entries: Vec<ZipEntry>,
+    cd_flags: Vec<u16>,
 }
 
 impl<'a> ZipReader<'a> {
@@ -395,6 +396,7 @@ impl<'a> ZipReader<'a> {
         }
 
         let mut entries = Vec::with_capacity(entry_count.min(1024));
+        let mut cd_flags = Vec::with_capacity(entry_count.min(1024));
         let mut pos = cd_offset;
         let mut total_uncompressed: u64 = 0;
 
@@ -494,6 +496,7 @@ impl<'a> ZipReader<'a> {
                 external_attrs,
                 local_header_offset,
             });
+            cd_flags.push(flags);
 
             pos = next_pos;
         }
@@ -502,6 +505,7 @@ impl<'a> ZipReader<'a> {
             data,
             policy,
             entries,
+            cd_flags,
         })
     }
 
@@ -531,6 +535,10 @@ impl<'a> ZipReader<'a> {
         let local_flags = read_u16(self.data, lfh + 6)?;
         if local_flags & 1 != 0 {
             return Err(ZipError::InvalidArchive("encrypted zip entry not supported"));
+        }
+        let cd_flag = self.cd_flags.get(index).copied().unwrap_or(0);
+        if (local_flags & 0x08 != 0) && (cd_flag & 0x08 == 0) {
+            return Err(ZipError::InvalidArchive("local header data-descriptor flag mismatch"));
         }
         let local_method = read_u16(self.data, lfh + 8)?;
         if local_method != entry.compression.method_id() {
