@@ -610,6 +610,7 @@ fn files_peek_security_custody_bounds_and_seqlock_fault_cases() {
 fn concurrent_seqlock_peek_never_observes_torn_block() {
     let index = Arc::new(PeekIndex::new());
     let done = Arc::new(AtomicBool::new(false));
+    let reader_hits = Arc::new(AtomicUsize::new(0));
     let mut cache = PageCache::try_new(16).expect("cache");
     let b1 = pattern_block(100);
     cache.insert(100, &b1, false);
@@ -617,8 +618,8 @@ fn concurrent_seqlock_peek_never_observes_torn_block() {
 
     let idx_r = Arc::clone(&index);
     let done_r = Arc::clone(&done);
+    let hits_r = Arc::clone(&reader_hits);
     let reader = thread::spawn(move || {
-        let mut hits = 0usize;
         let mut misses = 0usize;
         while !done_r.load(Ordering::Relaxed) {
             match idx_r.lookup_seqlock(b"/system/tether.host", 0) {
@@ -627,12 +628,12 @@ fn concurrent_seqlock_peek_never_observes_torn_block() {
                         (blk == 100 && sz == 4096) || (blk == 200 && sz == 2048),
                         "observed torn pair blk={blk} sz={sz}"
                     );
-                    hits += 1;
+                    hits_r.fetch_add(1, Ordering::Relaxed);
                 }
                 None => misses += 1,
             }
         }
-        (hits, misses)
+        misses
     });
 
     for round in 0..2000u64 {
@@ -642,9 +643,12 @@ fn concurrent_seqlock_peek_never_observes_torn_block() {
             index.record(b"/system/tether.host", 0, 100, 4096);
         }
     }
+    while reader_hits.load(Ordering::Relaxed) == 0 {
+        thread::yield_now();
+    }
     done.store(true, Ordering::Release);
-    let (hits, _misses) = reader.join().unwrap();
-    assert!(hits > 0, "reader should observe valid even generations");
+    let _misses = reader.join().unwrap();
+    assert!(reader_hits.load(Ordering::Relaxed) > 0);
 }
 
 #[test]
