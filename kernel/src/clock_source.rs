@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Exact typed BOOT clock mechanics for the named trusted q35 CMOS-UTC
-//! profile. Only the index port is written; time/control/IRQ registers are
-//! never written and interrupt-clear registerC is never read. This profile
+//! profile. Time/control/IRQ registers are never written (only the three
+//! alarm bytes hold [`mark`]'s breadcrumb) and interrupt-clear registerC is never read. This profile
 //! selects NMI-enabled indexes, not an inferred/read-back mask (q35 reads
 //! index port0x70 as0xff). It does not qualify physical RTC/NMI/clock integrity.
 use core::sync::atomic::{AtomicU64,Ordering};
@@ -25,6 +25,43 @@ unsafe fn snapshot()->w::Raw{
     if register(0x00)!=sec||register(0x0a)!=a{raw.status_a=0x80;}
     if register(0x0b)!=b{raw.status_b=0x80;}
     raw
+}
+
+/// Restart breadcrumb in the RTC alarm bytes (0x01 sec, 0x03 min, 0x05 hour): battery-backed,
+/// outside the BIOS checksum, unused while the alarm interrupt (register B bit 5) is off, so
+/// it survives a warm reset and the power button. Values stay valid BCD. Never waits long:
+/// the restart path calls it with interrupts off while other cores run.
+const MARK_TAG:u8=0x57;
+/// On since 5 x17 boots (v620, v621, normal and NVIDIA entry) showed the firmware leaves these
+/// bytes alone across restarts (sec 0x51 min 0x47 hour 0x17, reg B 0x02).
+const MARK_WRITES:bool=true;
+pub fn mark(stage:u8,flags:u8)->bool{
+    if !MARK_WRITES{return false;}
+    for _ in 0..10_000{
+        if let Some(_g)=CMOS.try_lock(){
+            unsafe{
+                if register(0x0b)&0x20!=0{return false;}
+                for(i,v)in[(0x01u8,MARK_TAG),(0x03,stage),(0x05,flags)]{
+                    core::arch::asm!("out dx, al",in("dx")0x70u16,in("al")i,options(nomem,nostack,preserves_flags));
+                    core::arch::asm!("out dx, al",in("dx")0x71u16,in("al")v,options(nomem,nostack,preserves_flags));
+                }
+            }
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+/// The breadcrumb the last start left: Some((stage, flags)), None when the alarm bytes hold
+/// something else (never written, or firmware rewrote them).
+pub fn last_mark()->Option<(u8,u8)>{
+    let b=alarm_bytes();
+    (b[0]==MARK_TAG).then(||(b[1],b[2]))
+}
+/// [alarm sec, alarm min, alarm hour, register B], read only.
+pub fn alarm_bytes()->[u8;4]{
+    let _g=CMOS.lock();
+    unsafe{[register(0x01),register(0x03),register(0x05),register(0x0b)]}
 }
 
 pub fn invoke(pd:&ProtectionDomain,slot:u64,kind:u64,a:u64,b:u64,c:u64)->[u64;5]{

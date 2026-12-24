@@ -127,6 +127,7 @@ pub enum ScanError {
     TruncatedProgramHeaders,
     TruncatedSectionHeaders,
     SegmentOutOfBounds,
+    OverlappingSegments,
 }
 
 impl fmt::Display for ScanError {
@@ -138,6 +139,9 @@ impl fmt::Display for ScanError {
             Self::TruncatedProgramHeaders => write!(f, "truncated ELF64 program header table"),
             Self::TruncatedSectionHeaders => write!(f, "truncated ELF64 section header table"),
             Self::SegmentOutOfBounds => write!(f, "ELF64 executable segment extends past EOF"),
+            Self::OverlappingSegments => {
+                write!(f, "ELF64 executable segments overlap in file or virtual memory")
+            }
         }
     }
 }
@@ -253,130 +257,198 @@ fn cstr_from_table(table: &[u8], offset: usize) -> String {
         .to_string()
 }
 
+/// Metadata for one executable region inside an ELF64 container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecRegion {
+    pub segment_idx: usize,
+    pub name: String,
+    pub file_offset: usize,
+    pub size: usize,
+    pub virtual_address: u64,
+}
+
+/// Enumerates executable regions in an ELF64 binary (`PT_LOAD` + `PF_X` for
+/// `ET_EXEC`/`ET_DYN`, or `SHT_PROGBITS` + `SHF_EXECINSTR` for `ET_REL`).
+///
+/// Callers must pass a buffer starting with `\x7fELF` and at least 64 bytes long.
+pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+        return Err(ScanError::UnsupportedElfClass);
+    }
+
+    let e_type = le16(data, 16);
+    let mut regions = Vec::new();
+    let mut file_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut va_ranges: Vec<(u64, u64)> = Vec::new();
+
+    match e_type {
+        1 => {
+            // ET_REL: SHT_PROGBITS (1) sections with SHF_EXECINSTR (0x4).
+            let e_shoff = le64(data, 40) as usize;
+            let e_shentsize = le16(data, 58) as usize;
+            let e_shnum = le16(data, 60) as usize;
+            let e_shstrndx = le16(data, 62) as usize;
+
+            let table_bytes = e_shentsize
+                .checked_mul(e_shnum)
+                .ok_or(ScanError::TruncatedSectionHeaders)?;
+            let table_end = e_shoff
+                .checked_add(table_bytes)
+                .ok_or(ScanError::TruncatedSectionHeaders)?;
+            if e_shentsize < 64 || table_end > data.len() {
+                return Err(ScanError::TruncatedSectionHeaders);
+            }
+
+            let shstrtab: &[u8] = if e_shstrndx < e_shnum {
+                let s = &data[e_shoff + e_shstrndx * e_shentsize..][..e_shentsize];
+                let off = le64(s, 24) as usize;
+                let sz = le64(s, 32) as usize;
+                match off.checked_add(sz) {
+                    Some(end) => data.get(off..end).unwrap_or(&[]),
+                    None => &[],
+                }
+            } else {
+                &[]
+            };
+
+            for idx in 0..e_shnum {
+                let sh = &data[e_shoff + idx * e_shentsize..][..e_shentsize];
+                let sh_name_off = le32(sh, 0) as usize;
+                let sh_type = le32(sh, 4);
+                let sh_flags = le64(sh, 8);
+                let sh_addr = le64(sh, 16);
+                let sh_offset = le64(sh, 24) as usize;
+                let sh_size = le64(sh, 32) as usize;
+
+                const SHT_PROGBITS: u32 = 1;
+                const SHF_EXECINSTR: u64 = 0x4;
+                if sh_type == SHT_PROGBITS && (sh_flags & SHF_EXECINSTR) != 0 {
+                    let end = sh_offset
+                        .checked_add(sh_size)
+                        .ok_or(ScanError::SegmentOutOfBounds)?;
+                    if end > data.len() {
+                        return Err(ScanError::SegmentOutOfBounds);
+                    }
+                    let va_end = sh_addr
+                        .checked_add(sh_size as u64)
+                        .ok_or(ScanError::SegmentOutOfBounds)?;
+                    if sh_size > 0 {
+                        file_ranges.push((sh_offset as u64, end as u64));
+                        if sh_addr != 0 {
+                            va_ranges.push((sh_addr, va_end));
+                        }
+                    }
+                    regions.push(ExecRegion {
+                        segment_idx: idx,
+                        name: cstr_from_table(shstrtab, sh_name_off),
+                        file_offset: sh_offset,
+                        size: sh_size,
+                        virtual_address: sh_addr,
+                    });
+                }
+            }
+        }
+        2 | 3 => {
+            // ET_EXEC (2) / ET_DYN (3): PT_LOAD (1) segments with PF_X (0x1).
+            let e_phoff = le64(data, 32) as usize;
+            let e_phentsize = le16(data, 54) as usize;
+            let e_phnum = le16(data, 56) as usize;
+
+            let table_bytes = e_phentsize
+                .checked_mul(e_phnum)
+                .ok_or(ScanError::TruncatedProgramHeaders)?;
+            let table_end = e_phoff
+                .checked_add(table_bytes)
+                .ok_or(ScanError::TruncatedProgramHeaders)?;
+            if e_phentsize < 56 || table_end > data.len() {
+                return Err(ScanError::TruncatedProgramHeaders);
+            }
+
+            for idx in 0..e_phnum {
+                let ph = &data[e_phoff + idx * e_phentsize..][..e_phentsize];
+                let p_type = le32(ph, 0);
+                let p_flags = le32(ph, 4);
+                let p_offset = le64(ph, 8) as usize;
+                let p_vaddr = le64(ph, 16);
+                let p_filesz = le64(ph, 32) as usize;
+                let p_memsz = le64(ph, 40);
+
+                const PT_LOAD: u32 = 1;
+                const PF_X: u32 = 0x1;
+                if p_type == PT_LOAD && (p_flags & PF_X) != 0 {
+                    if (p_filesz as u64) > p_memsz {
+                        return Err(ScanError::SegmentOutOfBounds);
+                    }
+                    let end = p_offset
+                        .checked_add(p_filesz)
+                        .ok_or(ScanError::SegmentOutOfBounds)?;
+                    if end > data.len() {
+                        return Err(ScanError::SegmentOutOfBounds);
+                    }
+                    let va_end = p_vaddr
+                        .checked_add(p_memsz)
+                        .ok_or(ScanError::SegmentOutOfBounds)?;
+                    if p_filesz > 0 {
+                        file_ranges.push((p_offset as u64, end as u64));
+                    }
+                    if p_memsz > 0 {
+                        va_ranges.push((p_vaddr, va_end));
+                    }
+                    regions.push(ExecRegion {
+                        segment_idx: idx,
+                        name: "LOAD".to_string(),
+                        file_offset: p_offset,
+                        size: p_filesz,
+                        virtual_address: p_vaddr,
+                    });
+                }
+            }
+        }
+        _ => return Err(ScanError::UnsupportedElfClass),
+    }
+
+    // Reject overlapping executable file or virtual-address ranges so seams
+    // cannot be missed and hits cannot be double-counted or ambiguously aliased.
+    file_ranges.sort_by_key(|&(start, _)| start);
+    for pair in file_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(ScanError::OverlappingSegments);
+        }
+    }
+    va_ranges.sort_by_key(|&(start, _)| start);
+    for pair in va_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(ScanError::OverlappingSegments);
+        }
+    }
+
+    Ok(regions)
+}
+
 /// Scans an ELF64 binary (executable, PIE, kernel, or `.o` relocatable object)
 /// or falls back to scanning a raw binary buffer if the `\x7fELF` magic is absent.
 pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
     if data.len() < 64 || &data[0..4] != b"\x7fELF" {
         return Ok(scan_raw_bytes(data));
     }
-    if data[4] != 2 || data[5] != 1 {
-        return Err(ScanError::UnsupportedElfClass);
-    }
 
-    let e_type = le16(data, 16);
+    let regions = list_exec_regions(data)?;
     let mut findings = Vec::new();
     let mut bytes_scanned = 0u64;
-    let mut regions_scanned = 0usize;
+    let regions_scanned = regions.len();
 
-    if e_type == 1 {
-        // ET_REL: scan SHT_PROGBITS (1) sections with SHF_EXECINSTR (0x4).
-        let e_shoff = le64(data, 40) as usize;
-        let e_shentsize = le16(data, 58) as usize;
-        let e_shnum = le16(data, 60) as usize;
-        let e_shstrndx = le16(data, 62) as usize;
+    for region in regions {
+        let slice = &data[region.file_offset..region.file_offset + region.size];
+        bytes_scanned = bytes_scanned.saturating_add(slice.len() as u64);
 
-        let table_bytes = e_shentsize
-            .checked_mul(e_shnum)
-            .ok_or(ScanError::TruncatedSectionHeaders)?;
-        if e_shentsize < 64 || e_shoff.saturating_add(table_bytes) > data.len() {
-            return Err(ScanError::TruncatedSectionHeaders);
-        }
-
-        let shstrtab: &[u8] = if e_shstrndx < e_shnum {
-            let s = &data[e_shoff + e_shstrndx * e_shentsize..][..e_shentsize];
-            let off = le64(s, 24) as usize;
-            let sz = le64(s, 32) as usize;
-            data.get(off..off.saturating_add(sz)).unwrap_or(&[])
-        } else {
-            &[]
-        };
-
-        for idx in 0..e_shnum {
-            let sh = &data[e_shoff + idx * e_shentsize..][..e_shentsize];
-            let sh_name_off = le32(sh, 0) as usize;
-            let sh_type = le32(sh, 4);
-            let sh_flags = le64(sh, 8);
-            let sh_addr = le64(sh, 16);
-            let sh_offset = le64(sh, 24) as usize;
-            let sh_size = le64(sh, 32) as usize;
-
-            const SHT_PROGBITS: u32 = 1;
-            const SHF_EXECINSTR: u64 = 0x4;
-            if sh_type == SHT_PROGBITS && (sh_flags & SHF_EXECINSTR) != 0 {
-                let end = sh_offset
-                    .checked_add(sh_size)
-                    .ok_or(ScanError::SegmentOutOfBounds)?;
-                if end > data.len() {
-                    return Err(ScanError::SegmentOutOfBounds);
-                }
-                let sec_slice = &data[sh_offset..end];
-                let name = cstr_from_table(shstrtab, sh_name_off);
-                regions_scanned += 1;
-                bytes_scanned = bytes_scanned.saturating_add(sec_slice.len() as u64);
-
-                for (rel_off, instruction) in scan_slice_swar(sec_slice) {
-                    findings.push(ScanFinding {
-                        region: name.clone(),
-                        file_offset: (sh_offset + rel_off) as u64,
-                        virtual_address: sh_addr.saturating_add(rel_off as u64),
-                        instruction,
-                        bytes: [
-                            sec_slice[rel_off],
-                            sec_slice[rel_off + 1],
-                            sec_slice[rel_off + 2],
-                        ],
-                    });
-                }
-            }
-        }
-    } else {
-        // ET_EXEC / ET_DYN: scan PT_LOAD (1) segments with PF_X (0x1).
-        let e_phoff = le64(data, 32) as usize;
-        let e_phentsize = le16(data, 54) as usize;
-        let e_phnum = le16(data, 56) as usize;
-
-        let table_bytes = e_phentsize
-            .checked_mul(e_phnum)
-            .ok_or(ScanError::TruncatedProgramHeaders)?;
-        if e_phentsize < 56 || e_phoff.saturating_add(table_bytes) > data.len() {
-            return Err(ScanError::TruncatedProgramHeaders);
-        }
-
-        for idx in 0..e_phnum {
-            let ph = &data[e_phoff + idx * e_phentsize..][..e_phentsize];
-            let p_type = le32(ph, 0);
-            let p_flags = le32(ph, 4);
-            let p_offset = le64(ph, 8) as usize;
-            let p_vaddr = le64(ph, 16);
-            let p_filesz = le64(ph, 32) as usize;
-
-            const PT_LOAD: u32 = 1;
-            const PF_X: u32 = 0x1;
-            if p_type == PT_LOAD && (p_flags & PF_X) != 0 {
-                let end = p_offset
-                    .checked_add(p_filesz)
-                    .ok_or(ScanError::SegmentOutOfBounds)?;
-                if end > data.len() {
-                    return Err(ScanError::SegmentOutOfBounds);
-                }
-                let seg_slice = &data[p_offset..end];
-                regions_scanned += 1;
-                bytes_scanned = bytes_scanned.saturating_add(seg_slice.len() as u64);
-
-                for (rel_off, instruction) in scan_slice_swar(seg_slice) {
-                    findings.push(ScanFinding {
-                        region: "LOAD".to_string(),
-                        file_offset: (p_offset + rel_off) as u64,
-                        virtual_address: p_vaddr.saturating_add(rel_off as u64),
-                        instruction,
-                        bytes: [
-                            seg_slice[rel_off],
-                            seg_slice[rel_off + 1],
-                            seg_slice[rel_off + 2],
-                        ],
-                    });
-                }
-            }
+        for (rel_off, instruction) in scan_slice_swar(slice) {
+            findings.push(ScanFinding {
+                region: region.name.clone(),
+                file_offset: (region.file_offset + rel_off) as u64,
+                virtual_address: region.virtual_address.saturating_add(rel_off as u64),
+                instruction,
+                bytes: [slice[rel_off], slice[rel_off + 1], slice[rel_off + 2]],
+            });
         }
     }
 
@@ -457,21 +529,23 @@ mod tests {
         elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
         elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
 
-        // Program header 0: PT_LOAD, PF_R|PF_X (5), off=0x100, vaddr=0x401000, filesz=0x20
+        // Program header 0: PT_LOAD, PF_R|PF_X (5), off=0x100, vaddr=0x401000, filesz=0x20, memsz=0x20
         let ph0 = 64;
         elf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes());
         elf[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes());
         elf[ph0 + 8..ph0 + 16].copy_from_slice(&0x100u64.to_le_bytes());
         elf[ph0 + 16..ph0 + 24].copy_from_slice(&0x401000u64.to_le_bytes());
         elf[ph0 + 32..ph0 + 40].copy_from_slice(&0x20u64.to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&0x20u64.to_le_bytes());
 
-        // Program header 1: PT_LOAD, PF_R (4), off=0x120, vaddr=0x402000, filesz=0x20
+        // Program header 1: PT_LOAD, PF_R (4), off=0x120, vaddr=0x402000, filesz=0x20, memsz=0x20
         let ph1 = 64 + 56;
         elf[ph1..ph1 + 4].copy_from_slice(&1u32.to_le_bytes());
         elf[ph1 + 4..ph1 + 8].copy_from_slice(&4u32.to_le_bytes());
         elf[ph1 + 8..ph1 + 16].copy_from_slice(&0x120u64.to_le_bytes());
         elf[ph1 + 16..ph1 + 24].copy_from_slice(&0x402000u64.to_le_bytes());
         elf[ph1 + 32..ph1 + 40].copy_from_slice(&0x20u64.to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&0x20u64.to_le_bytes());
 
         // Put WRPKRU in Seg 0 at +7 (crosses 8-byte SWAR boundary!)
         elf[0x100 + 7..0x100 + 10].copy_from_slice(&[0x0F, 0x01, 0xEF]);
