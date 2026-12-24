@@ -8,6 +8,8 @@
 //! block checks as well as Index CRC32/padding/record-count and Stream Footer
 //! CRC32/backward-size/flags. BCJ/delta filter chains return `Unsupported`.
 
+use alloc::vec::Vec;
+
 use crate::codec::{BufIn, Lzma2Decoder};
 use crate::io::Input;
 use crate::{Counted, Error, Result};
@@ -53,14 +55,11 @@ fn crc64_update(mut crc: u64, data: &[u8]) -> u64 {
             chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
         ]);
         let x = crc ^ w;
-        crc = CRC64_TABLES[7][(x & 0xff) as usize]
-            ^ CRC64_TABLES[6][((x >> 8) & 0xff) as usize]
-            ^ CRC64_TABLES[5][((x >> 16) & 0xff) as usize]
-            ^ CRC64_TABLES[4][((x >> 24) & 0xff) as usize]
-            ^ CRC64_TABLES[3][((x >> 32) & 0xff) as usize]
-            ^ CRC64_TABLES[2][((x >> 40) & 0xff) as usize]
-            ^ CRC64_TABLES[1][((x >> 48) & 0xff) as usize]
-            ^ CRC64_TABLES[0][((x >> 56) & 0xff) as usize];
+        let a = CRC64_TABLES[7][(x & 0xff) as usize] ^ CRC64_TABLES[6][((x >> 8) & 0xff) as usize];
+        let b = CRC64_TABLES[5][((x >> 16) & 0xff) as usize] ^ CRC64_TABLES[4][((x >> 24) & 0xff) as usize];
+        let c = CRC64_TABLES[3][((x >> 32) & 0xff) as usize] ^ CRC64_TABLES[2][((x >> 40) & 0xff) as usize];
+        let d = CRC64_TABLES[1][((x >> 48) & 0xff) as usize] ^ CRC64_TABLES[0][((x >> 56) & 0xff) as usize];
+        crc = (a ^ b) ^ (c ^ d);
     }
     for &b in chunks.remainder() {
         crc = CRC64_TABLES[0][((crc ^ b as u64) & 0xff) as usize] ^ (crc >> 8);
@@ -194,17 +193,24 @@ enum Check {
     Crc32(crc32fast::Hasher),
     Crc64(u64),
     Sha256(Sha256),
-    Skip(usize),
 }
 
 impl Check {
-    fn new(kind: u8) -> Self {
+    fn new(kind: u8) -> Result<Self> {
         match kind {
-            0 => Check::None,
-            1 => Check::Crc32(crc32fast::Hasher::new()),
-            4 => Check::Crc64(!0),
-            10 => Check::Sha256(Sha256::new()),
-            k => Check::Skip([0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64][k as usize & 15]),
+            0 => Ok(Check::None),
+            1 => Ok(Check::Crc32(crc32fast::Hasher::new())),
+            4 => Ok(Check::Crc64(!0)),
+            10 => Ok(Check::Sha256(Sha256::new())),
+            _ => Err(Error::Unsupported("xz check type")),
+        }
+    }
+    fn byte_len(&self) -> usize {
+        match self {
+            Check::None => 0,
+            Check::Crc32(_) => 4,
+            Check::Crc64(_) => 8,
+            Check::Sha256(_) => 32,
         }
     }
     fn update(&mut self, d: &[u8]) {
@@ -212,7 +218,7 @@ impl Check {
             Check::Crc32(h) => h.update(d),
             Check::Crc64(c) => *c = crc64_update(*c, d),
             Check::Sha256(h) => h.update(d),
-            _ => {}
+            Check::None => {}
         }
     }
     fn verify<I: Input>(&mut self, src: &mut I) -> Result<()> {
@@ -246,7 +252,6 @@ impl Check {
                 }
                 Ok(())
             }
-            Check::Skip(n) => src.skip(*n as u64),
         }
     }
 }
@@ -286,11 +291,19 @@ fn read_varint_hashed<I: Input>(src: &mut I, crc: &mut crc32fast::Hasher) -> Res
 
 type Src<I> = Counted<BufIn<I>>;
 
+struct BlockMeta {
+    header_size: u64,
+    data_start: u64,
+    expected_compressed: Option<u64>,
+    expected_uncompressed: Option<u64>,
+    uncompressed_seen: u64,
+}
+
 pub(crate) struct XzDecoder<I: Input> {
     src: Option<Src<I>>,
     block: Option<Lzma2Decoder<Src<I>>>,
-    block_start: u64,
-    blocks_in_stream: u64,
+    cur_block: BlockMeta,
+    blocks: Vec<(u64, u64)>,
     stream_flags: [u8; 2],
     check: Check,
     started: bool,
@@ -302,8 +315,14 @@ impl<I: Input> XzDecoder<I> {
         Self {
             src: Some(Counted { inner: BufIn::new(inner), pos: 0 }),
             block: None,
-            block_start: 0,
-            blocks_in_stream: 0,
+            cur_block: BlockMeta {
+                header_size: 0,
+                data_start: 0,
+                expected_compressed: None,
+                expected_uncompressed: None,
+                uncompressed_seen: 0,
+            },
+            blocks: Vec::new(),
             stream_flags: [0; 2],
             check: Check::None,
             started: false,
@@ -317,14 +336,14 @@ impl<I: Input> XzDecoder<I> {
 
     /// Read a stream header; false at clean end of input.
     fn stream_header(&mut self) -> Result<bool> {
-        // Skip stream padding (multiples of four zero bytes).
+        // Skip inter-stream padding (multiples of four zero bytes); never skip leading zeros.
         loop {
             let s = self.src();
             let avail = s.inner.fill()?;
             if avail.is_empty() {
                 return Ok(false);
             }
-            if avail[0] != 0 {
+            if s.pos == 0 || avail[0] != 0 {
                 break;
             }
             let mut pad = [0u8; 4];
@@ -342,8 +361,8 @@ impl<I: Input> XzDecoder<I> {
             return Err(Error::Corrupt("xz stream flags"));
         }
         self.stream_flags = [h[6], h[7]];
-        self.blocks_in_stream = 0;
-        self.check = Check::new(h[7]);
+        self.blocks.clear();
+        self.check = Check::new(h[7])?;
         Ok(true)
     }
 
@@ -364,19 +383,21 @@ impl<I: Input> XzDecoder<I> {
             self.src().read_exact(&mut first)?;
             if first[0] == 0 {
                 // Index: indicator(0x00), count, records, padding, crc32; then 12-byte footer.
-                let expected_blocks = self.blocks_in_stream;
                 let expected_flags = self.stream_flags;
-                let s = self.src();
+                let s = self.src.as_mut().expect("xz source present between blocks");
                 let start = s.pos - 1;
                 let mut idx_crc = crc32fast::Hasher::new();
                 idx_crc.update(&first);
                 let n = read_varint_hashed(s, &mut idx_crc)?;
-                if n != expected_blocks {
+                if n != self.blocks.len() as u64 {
                     return Err(Error::Corrupt("xz index record count"));
                 }
-                for _ in 0..n {
-                    read_varint_hashed(s, &mut idx_crc)?;
-                    read_varint_hashed(s, &mut idx_crc)?;
+                for &(exp_unpadded, exp_uncomp) in &self.blocks {
+                    let unpadded = read_varint_hashed(s, &mut idx_crc)?;
+                    let uncomp = read_varint_hashed(s, &mut idx_crc)?;
+                    if unpadded == 0 || unpadded != exp_unpadded || uncomp != exp_uncomp {
+                        return Err(Error::Corrupt("xz index record mismatch"));
+                    }
                 }
                 let pad = (4 - (s.pos - start) % 4) % 4;
                 let mut pad_buf = [0u8; 3];
@@ -409,7 +430,7 @@ impl<I: Input> XzDecoder<I> {
                     return Err(Error::Corrupt("xz stream flags mismatch"));
                 }
                 self.started = false;
-                self.blocks_in_stream = 0;
+                self.blocks.clear();
                 continue;
             }
             let size = (first[0] as usize + 1) * 4;
@@ -417,37 +438,55 @@ impl<I: Input> XzDecoder<I> {
             hb[0] = first[0];
             self.src().read_exact(&mut hb[1..size])?;
             let h = &hb[..size];
-            if crc32fast::hash(&h[..size - 4]) != u32::from_le_bytes([h[size - 4], h[size - 3], h[size - 2], h[size - 1]]) {
+            let body = &h[..size - 4];
+            if crc32fast::hash(body) != u32::from_le_bytes([h[size - 4], h[size - 3], h[size - 2], h[size - 1]]) {
                 return Err(Error::Corrupt("xz block header checksum"));
             }
-            let flags = h[1];
+            let flags = body[1];
             if flags & 0x3c != 0 {
                 return Err(Error::Unsupported("xz block flags"));
             }
             let mut p = 2;
-            if flags & 0x40 != 0 {
-                varint(h, &mut p)?;
-            }
-            if flags & 0x80 != 0 {
-                varint(h, &mut p)?;
-            }
+            let expected_compressed = if flags & 0x40 != 0 {
+                let c = varint(body, &mut p)?;
+                if c == 0 {
+                    return Err(Error::Corrupt("xz block compressed size"));
+                }
+                Some(c)
+            } else {
+                None
+            };
+            let expected_uncompressed = if flags & 0x80 != 0 {
+                Some(varint(body, &mut p)?)
+            } else {
+                None
+            };
             let nfilters = (flags & 3) + 1;
             if nfilters != 1 {
                 return Err(Error::Unsupported("xz filter chain (BCJ/delta)"));
             }
-            let id = varint(h, &mut p)?;
-            let psize = varint(h, &mut p)?;
+            let id = varint(body, &mut p)?;
+            let psize = varint(body, &mut p)?;
             if id != 0x21 || psize != 1 {
                 return Err(Error::Unsupported("xz filter"));
             }
-            let dp = *h.get(p).ok_or(Error::Corrupt("xz block header"))?;
+            let dp = *body.get(p).ok_or(Error::Corrupt("xz block header"))?;
+            p += 1;
             if dp > 40 {
                 return Err(Error::Corrupt("xz dictionary size"));
             }
+            if body[p..].iter().any(|&b| b != 0) {
+                return Err(Error::Corrupt("xz block header padding"));
+            }
             let dict = if dp == 40 { u32::MAX } else { (2 | (dp as u32 & 1)) << (dp / 2 + 11) };
             let src = self.src.take().expect("source present");
-            self.block_start = src.pos;
-            self.blocks_in_stream += 1;
+            self.cur_block = BlockMeta {
+                header_size: size as u64,
+                data_start: src.pos,
+                expected_compressed,
+                expected_uncompressed,
+                uncompressed_seen: 0,
+            };
             self.block = Some(Lzma2Decoder::new(src, dict));
             return Ok(true);
         }
@@ -456,18 +495,37 @@ impl<I: Input> XzDecoder<I> {
     fn finish_block(&mut self) -> Result<()> {
         let block = self.block.take().expect("block present");
         let src = block.into_inner();
-        let used = src.pos - self.block_start;
+        let used = src.pos - self.cur_block.data_start;
         self.src = Some(src);
+        if let Some(exp_c) = self.cur_block.expected_compressed {
+            if used != exp_c {
+                return Err(Error::Corrupt("xz block compressed size mismatch"));
+            }
+        }
+        if let Some(exp_u) = self.cur_block.expected_uncompressed {
+            if self.cur_block.uncompressed_seen != exp_u {
+                return Err(Error::Corrupt("xz block uncompressed size mismatch"));
+            }
+        }
         let pad = (4 - used % 4) % 4;
         let mut z = [0u8; 3];
         self.src().read_exact(&mut z[..pad as usize])?;
         if z.iter().any(|&b| b != 0) {
             return Err(Error::Corrupt("xz block padding"));
         }
+        let check_len = self.check.byte_len() as u64;
         let mut check = core::mem::replace(&mut self.check, Check::None);
         let r = check.verify(self.src());
         self.check = check;
-        r
+        r?;
+        let unpadded = self
+            .cur_block
+            .header_size
+            .checked_add(used)
+            .and_then(|v| v.checked_add(check_len))
+            .ok_or(Error::TooLarge)?;
+        self.blocks.push((unpadded, self.cur_block.uncompressed_seen));
+        Ok(())
     }
 }
 
@@ -483,6 +541,8 @@ impl<I: Input> Input for XzDecoder<I> {
             if let Some(b) = self.block.as_mut() {
                 let n = b.read(out)?;
                 if n > 0 {
+                    self.cur_block.uncompressed_seen =
+                        self.cur_block.uncompressed_seen.checked_add(n as u64).ok_or(Error::TooLarge)?;
                     self.check.update(&out[..n]);
                     return Ok(n);
                 }
@@ -529,6 +589,32 @@ mod tests {
             sha256_one_shot(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        // Padding-boundary lengths (55/56/63/64/65/119/120 bytes of b'a').
+        let cases: &[(usize, &str)] = &[
+            (55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+            (56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"),
+            (63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+            (64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+            (65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"),
+            (119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"),
+            (120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"),
+        ];
+        for &(len, expected) in cases {
+            let input = alloc::vec![b'a'; len];
+            assert_eq!(sha256_one_shot(&input), expected, "SHA-256 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn varint_rejects_overlong_and_non_canonical() {
+        let mut p = 0;
+        assert!(varint(&[0x80, 0x00], &mut p).is_err());
+        let mut p = 0;
+        assert!(varint(&[0x81, 0x00], &mut p).is_err());
+        let mut p = 0;
+        assert!(varint(&[0x81; 9], &mut p).is_err());
+        let mut p = 0;
+        assert_eq!(varint(&[0x81, 0x01], &mut p).unwrap(), 129);
     }
 
     #[test]
