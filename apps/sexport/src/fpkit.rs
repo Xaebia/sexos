@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use sex_fpkit::input::ControllerBinding;
 use sex_fpkit::launcher::{
     build_launch_args_with_spawn, discover_foreplay_bundles, is_confined_bundle_dir,
-    validate_project_path, ForeplayGameEntry, LauncherDirEntry, LauncherDisk,
+    validate_project_path, ForeplayGameEntry, LauncherDirEntry, LauncherDisk, FERNBANK_PROGRAM,
 };
 use sex_fpkit::manifest::{validate_bundle_id, validate_confined_path, FpProject};
 use sexport_ui::disk::Disk;
@@ -187,7 +187,13 @@ pub fn resolve_launch_target(
     let exec_path = if entry.is_some() {
         let full = format!("{bundle_dir}/{program_rel}");
         validate_project_path(&full)?;
-        full
+        // The game's folder may hold only its settings: Fernbank ships with the system.
+        // No other name falls back to /bin, or a game's manifest could pick any program there.
+        if program_rel == FERNBANK_PROGRAM && disk.size(&full).is_none() {
+            FERNBANK_PROGRAM.to_string()
+        } else {
+            full
+        }
     } else {
         fallback_path.to_string()
     };
@@ -215,7 +221,25 @@ pub fn resolve_launch_target(
         Some(&binding.profile),
         &game.prefs.args,
     )?;
-    Ok((true, exec_path, args))
+    Ok((true, exec_path, hand_over(&args, &project_path)))
+}
+
+/// The argument line with the project file spelled as a grant (`@/…`): Files lets the game
+/// open that one file outside its own folder. A plain `/data/…` would name one inside it.
+fn hand_over(args: &str, project_path: &str) -> String {
+    if !project_path.starts_with('/') {
+        return args.to_string();
+    }
+    let mut after_flag = false;
+    let words: Vec<String> = args
+        .split(' ')
+        .map(|w| {
+            let grant = after_flag && w == project_path;
+            after_flag = w == "--project";
+            if grant { format!("@{w}") } else { w.to_string() }
+        })
+        .collect();
+    words.join(" ")
 }
 
 #[cfg(any(test, not(feature = "sexos")))]
@@ -341,11 +365,39 @@ mod tests {
             let (is_fp, exec_path, args) =
                 resolve_launch_target(&mut disk, &reg, game, "fernbank").expect("resolve target");
             assert!(is_fp);
-            assert_eq!(exec_path, format!("{root}/fernbank/fernbank"));
+            assert_eq!(exec_path, "fernbank", "no program in the folder: the system's own");
             assert!(args.contains("--play --windowed"));
             assert!(args.contains("--spawn harbor"));
-            assert!(args.contains(&format!("--project {root}/fernbank/Game.fpproject")));
+            assert!(args.contains(&format!("--project @{root}/fernbank/Game.fpproject")));
+            assert_eq!(args.matches('@').count(), 1, "one file is handed over: {args}");
             assert!(args.contains("--controller-profile x17-pad"));
+
+            disk.files.insert(format!("{root}/fernbank/fernbank"), b"program".to_vec());
+            let (_, exec_path, _) =
+                resolve_launch_target(&mut disk, &reg, game, "fernbank").expect("resolve target");
+            assert_eq!(exec_path, format!("{root}/fernbank/fernbank"));
+        }
+    }
+
+    #[test]
+    fn only_fernbank_falls_back_to_the_systems_programs() {
+        for (program, expect) in [("fernbank", "fernbank"), ("spindle", "/data/sexport/games/isle/spindle")] {
+            let root = "/data/sexport/games";
+            let mut disk = MemDisk::default();
+            disk.dirs.insert(root.to_string(), alloc::vec![Item { name: "isle".to_string(), dir: true, size: 0 }]);
+            disk.files.insert(
+                format!("{root}/isle/Game.fpproject"),
+                br#"{"name":"Isle","launch":{"level":"fernbank-island"}}"#.to_vec(),
+            );
+            disk.files.insert(
+                format!("{root}/isle/sexshop.manifest"),
+                format!("name=isle\nversion=0.1.0\nprogram={program}\n").into_bytes(),
+            );
+            let (mut lib, mut reg) = (Library::default(), ForeplayRegistry::default());
+            sync_foreplay_library(&mut disk, &mut lib, &mut reg);
+            let game = lib.get("isle").expect("found");
+            let (_, exec_path, _) = resolve_launch_target(&mut disk, &reg, game, program).unwrap();
+            assert_eq!(exec_path, expect);
         }
     }
 
