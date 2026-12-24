@@ -5000,8 +5000,15 @@ impl Browser {
                 self.open_context_menu(wx, wy);
             }
             Kind::Up { button: 0 } if y >= 0 => {
+                // After hover/JS relayout, keep the release target only while it stays
+                // connected and in `page.links`; resolve press/release pairs through
+                // their shared interactive ancestor instead of dropping on NodeId drift.
                 let i = if !kept {
-                    match (link, pressed) { (Some(n), Some(m)) if n == m => self.page.links.iter().position(|l| l.node == n), _ => None }
+                    let up_link = self.doc.get().resolve_release_link(link, px, py, &self.page.links);
+                    match (pressed, up_link) {
+                        (Some(down), Some(up)) => self.doc.get().resolve_click_link(down, up, &self.page.links),
+                        _ => None,
+                    }
                 } else { None };
                 if let Some(i) = i {
                     self.focus = Some(i);
