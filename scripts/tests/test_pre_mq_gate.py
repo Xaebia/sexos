@@ -577,24 +577,29 @@ class PreMqGateTests(unittest.TestCase):
             self.assertEqual(gate.matches_bench_paths([shared], hyperion), [shared])
             self.assertEqual(gate.matches_bench_paths([shared], pixel_glyph), [shared])
 
-        # Real repo crate coverage (no phantom crates).
+        # Real repo crate coverage (no phantom crates), including apps/web/ and baseline paths.
         self.assertEqual(
             gate.matches_bench_paths(
                 [
+                    "apps/web/index.html",
                     "crates/sex-html/src/layout.rs",
                     "crates/sex-js/src/fast_vm.rs",
                     "crates/sex-shields/src/lib.rs",
+                    "docs/perf/hyperion_baseline.json",
                     "scripts/hyperion_bench.py",
                 ],
                 hyperion,
             ),
             [
+                "apps/web/index.html",
                 "crates/sex-html/src/layout.rs",
                 "crates/sex-js/src/fast_vm.rs",
                 "crates/sex-shields/src/lib.rs",
+                "docs/perf/hyperion_baseline.json",
                 "scripts/hyperion_bench.py",
             ],
         )
+        self.assertEqual(gate.matches_bench_paths(["apps/web/index.html"], pixel_glyph), [])
         self.assertEqual(
             gate.matches_bench_paths(
                 [
@@ -602,6 +607,7 @@ class PreMqGateTests(unittest.TestCase):
                     "crates/sex-shape/src/bidi.rs",
                     "crates/sex-textedit/src/editor.rs",
                     "crates/sex-canvas/src/svg_raster.rs",
+                    "docs/perf/pixel_glyph_baseline.json",
                     "scripts/pixel_glyph_bench.py",
                 ],
                 pixel_glyph,
@@ -611,6 +617,7 @@ class PreMqGateTests(unittest.TestCase):
                 "crates/sex-font/src/raster.rs",
                 "crates/sex-shape/src/bidi.rs",
                 "crates/sex-textedit/src/editor.rs",
+                "docs/perf/pixel_glyph_baseline.json",
                 "scripts/pixel_glyph_bench.py",
             ],
         )
@@ -721,12 +728,65 @@ class PreMqGateTests(unittest.TestCase):
             )
             hyperion = repo / "scripts" / "hyperion_bench.py"
             pixel = repo / "scripts" / "pixel_glyph_bench.py"
+            hyperion_base = repo / "docs" / "perf" / "hyperion_baseline.json"
+            hyperion_base.parent.mkdir(parents=True, exist_ok=True)
+            hyperion_base.write_text('{"schema_version": 1, "metrics": {}}\n', encoding="utf-8")
 
-            # Passing plain-text + passing JSON (string summary) + --bench-json-out.
-            _write_exec(hyperion, "print('hyperion 142 fps ok')\n")
+            # Verify #1770/#1796 CLI invocation: hyperion gets --json --compare <baseline>;
+            # pixel_glyph (missing baseline) gets --json only and emits WARN with baseline_missing.
+            hyperion_report = {
+                "schema_version": 1,
+                "tool": "hyperion_bench",
+                "metrics": {
+                    "html_parse_us": {
+                        "unit": "us",
+                        "direction": "lower_is_better",
+                        "host_caveat": "host-arm64",
+                        "iters": 7,
+                        "min": 924.9,
+                        "mean": 1169.4,
+                        "p50": 1113.5,
+                        "p99": 1410.2,
+                        "samples": [1398.0, 1113.5],
+                    }
+                },
+                "comparison": {
+                    "passed": True,
+                    "max_regression_pct": 10.0,
+                    "regressed_metrics": [],
+                    "geomean_speedup": 1.12,
+                    "rows": [
+                        {
+                            "metric": "html_parse_us",
+                            "label": "HTML parse",
+                            "unit": "us",
+                            "before_p50": 1247.0,
+                            "after_p50": 1113.5,
+                            "delta_pct": -10.7,
+                            "speedup": 1.12,
+                            "status": "FASTER",
+                        }
+                    ],
+                },
+            }
+            args_log = Path(tmp) / "args.json"
+            _write_exec(
+                hyperion,
+                f"import json, pathlib, sys\n"
+                f"p = pathlib.Path({str(args_log)!r})\n"
+                f"data = json.loads(p.read_text()) if p.exists() else {{}}\n"
+                f"data['hyperion'] = sys.argv[1:]\n"
+                f"p.write_text(json.dumps(data))\n"
+                f"print(json.dumps({hyperion_report!r}))\n",
+            )
             _write_exec(
                 pixel,
-                "import json\nprint(json.dumps({'ok': True, 'regression': False, 'summary': 'glyph p50 1.2ms', 'metrics': {'p50_ms': 1.2}}))\n",
+                f"import json, pathlib, sys\n"
+                f"p = pathlib.Path({str(args_log)!r})\n"
+                f"data = json.loads(p.read_text()) if p.exists() else {{}}\n"
+                f"data['pixel_glyph'] = sys.argv[1:]\n"
+                f"p.write_text(json.dumps(data))\n"
+                f"print(json.dumps({{'ok': True, 'regression': False, 'summary': 'glyph p50 1.2ms', 'metrics': {{'p50_ms': 1.2}}}}))\n",
             )
             bench_out = Path(tmp) / "out" / "benches.json"
             proc = subprocess.run(
@@ -749,9 +809,16 @@ class PreMqGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            recorded_args = json.loads(args_log.read_text(encoding="utf-8"))
+            self.assertEqual(recorded_args["hyperion"], ["--json", "--compare", str(hyperion_base.resolve())])
+            self.assertEqual(recorded_args["pixel_glyph"], ["--json"])
             by_name = _checks_by_name(json.loads(proc.stdout))
             self.assertEqual(by_name["bench_hyperion"]["status"], "PASS")
-            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "PASS")
+            self.assertTrue(by_name["bench_hyperion"]["details"]["baseline_used"])
+            self.assertFalse(by_name["bench_hyperion"]["details"]["baseline_missing"])
+            self.assertIn("geomean 1.12x", by_name["bench_hyperion"]["summary"])
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "WARN")
+            self.assertTrue(by_name["bench_pixel_glyph"]["details"]["baseline_missing"])
             self.assertEqual(by_name["bench_pixel_glyph"]["summary"], "glyph p50 1.2ms")
             self.assertTrue(bench_out.is_file())
             out_data = json.loads(bench_out.read_text(encoding="utf-8"))
@@ -776,11 +843,22 @@ class PreMqGateTests(unittest.TestCase):
             self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL")
             self.assertIn("regression -18%", by_name["bench_pixel_glyph"]["summary"])
 
-            # Exit 0 but JSON signals regression / ok=false / status=REGRESSION -> fail-closed.
+            # Exit 0 but JSON signals regression / failure (#1770/#1796 comparison.passed + top-level verdicts).
             for payload, expected in (
                 ("{'ok': False}", "ok=false"),
+                ("{'passed': False}", "passed=false"),
+                ("{'pass': False}", "pass=false"),
+                ("{'error': 'harness boom'}", "harness boom"),
                 ("{'regression': True}", "regression=true"),
                 ("{'status': 'REGRESSION'}", "status=REGRESSION"),
+                (
+                    "{'comparison': {'passed': False, 'regressed_metrics': ['html_parse_us', 'query_us']}}",
+                    "html_parse_us, query_us",
+                ),
+                (
+                    "{'comparison': {'passed': True, 'regressed_metrics': ['html_parse_us']}}",
+                    "contradiction",
+                ),
             ):
                 _write_exec(pixel, f"import json\nprint(json.dumps({payload}))\n")
                 report = gate.run_gates(repo, base_ref="master", head_ref="feat", run_benches=True)
@@ -789,8 +867,15 @@ class PreMqGateTests(unittest.TestCase):
                 self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL", payload)
                 self.assertIn(expected, by_name["bench_pixel_glyph"]["summary"], payload)
 
-            # Timeout -> fail-closed.
-            _write_exec(pixel, "import time\ntime.sleep(5)\n")
+            # Timeout -> fail-closed AND kills orphan grandchildren in the process group (POSIX).
+            grandchild_pid_file = Path(tmp) / "grandchild.pid"
+            _write_exec(
+                pixel,
+                f"import pathlib, subprocess, sys, time\n"
+                f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid))\n"
+                f"time.sleep(30)\n",
+            )
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -803,7 +888,7 @@ class PreMqGateTests(unittest.TestCase):
                     "feat",
                     "--run-benches",
                     "--bench-timeout",
-                    "0.2",
+                    "0.4",
                     "--json",
                 ],
                 capture_output=True,
@@ -814,6 +899,17 @@ class PreMqGateTests(unittest.TestCase):
             by_name = _checks_by_name(json.loads(proc.stdout))
             self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL")
             self.assertIn("timed out", by_name["bench_pixel_glyph"]["summary"])
+            if os.name == "posix" and grandchild_pid_file.is_file():
+                gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+                dead = False
+                for _ in range(20):
+                    try:
+                        os.kill(gc_pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(dead, f"orphan grandchild PID {gc_pid} survived timeout")
 
     def test_benches_reject_malformed_json_nan_and_bool_as_int(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -823,13 +919,25 @@ class PreMqGateTests(unittest.TestCase):
             pixel = repo / "scripts" / "pixel_glyph_bench.py"
 
             bad_outputs = [
+                "",
+                "compiling harness...\n{\"passed\": true}",
+                "plain text instead of json",
                 '{"ok": true,',
                 '{"metrics": {"p50_ms": NaN}}',
                 '{"p50_ms": Infinity}',
                 '{"metrics": {"frame_ms": true}}',
+                '{"metrics": {"frame_ms": null}}',
+                '{"metrics": {"html_parse_us": {"p50": null}}}',
+                '{"metrics": {"html_parse_us": {"samples": [1.0, null]}}}',
                 '{"frame_ms": false}',
                 '{"ok": 1}',
+                '{"passed": 1}',
+                '{"pass": 1}',
                 '{"regression": 0}',
+                '{"comparison": "bad"}',
+                '{"comparison": {"passed": 1}}',
+                '{"comparison": {"geomean_speedup": true}}',
+                '{"comparison": {"passed": true, "rows": [{"delta_pct": null}]}}',
                 '{"ok": true, "summary": 123}',
                 '[1, 2, 3]',
                 'true',
@@ -838,10 +946,59 @@ class PreMqGateTests(unittest.TestCase):
             for raw in bad_outputs:
                 _write_exec(pixel, f"print({raw!r})\n")
                 report = gate.run_gates(repo, base_ref="master", head_ref="feat", run_benches=True)
-                self.assertFalse(report["ok"], raw)
+                self.assertFalse(report["ok"], repr(raw))
                 by_name = _checks_by_name(report)
-                self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL", raw)
-                self.assertIn("malformed bench JSON", by_name["bench_pixel_glyph"]["summary"], raw)
+                self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL", repr(raw))
+                self.assertIn("malformed bench JSON", by_name["bench_pixel_glyph"]["summary"], repr(raw))
+
+    def test_benches_rename_out_and_broken_symlinks_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            _commit_file(
+                repo,
+                "master",
+                base,
+                {"crates/sex-image/src/old.rs": "pub fn f() -> u32 { 1 }\n"},
+                "add image file",
+            )
+            master = _git(repo, "rev-parse", "master")
+            _git(repo, "checkout", "-B", "move_out", master)
+            _git(repo, "mv", "crates/sex-image/src/old.rs", "moved_out.rs")
+            _git(repo, "commit", "-m", "move file out of sex-image")
+
+            # Verify --no-renames triggers pixel_glyph on the removed old path.
+            _write_exec(
+                repo / "scripts" / "pixel_glyph_bench.py",
+                "import json\nprint(json.dumps({'passed': True}))\n",
+            )
+            report = gate.run_gates(repo, base_ref="master", head_ref="move_out", run_benches=True)
+            by_name = _checks_by_name(report)
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "WARN")
+            self.assertIn("crates/sex-image/src/old.rs", by_name["bench_pixel_glyph"]["details"]["matched_paths"])
+
+            # Broken bench script symlink must FAIL closed (not silently SKIP).
+            _commit_file(repo, "feat_web", master, {"apps/web/app.js": "// app\n"}, "touch apps/web")
+            broken_script = repo / "scripts" / "hyperion_bench.py"
+            broken_script.parent.mkdir(parents=True, exist_ok=True)
+            broken_script.symlink_to(repo / "scripts" / "does_not_exist.py")
+            report = gate.run_gates(repo, base_ref="master", head_ref="feat_web", run_benches=True)
+            self.assertFalse(report["ok"])
+            by_name = _checks_by_name(report)
+            self.assertEqual(by_name["bench_hyperion"]["status"], "FAIL")
+            self.assertIn("broken bench script symlink", by_name["bench_hyperion"]["summary"])
+
+            # Valid script + broken baseline symlink must also FAIL closed.
+            broken_script.unlink()
+            _write_exec(broken_script, "import json\nprint(json.dumps({'passed': True}))\n")
+            broken_base = repo / "docs" / "perf" / "hyperion_baseline.json"
+            broken_base.parent.mkdir(parents=True, exist_ok=True)
+            broken_base.symlink_to(repo / "docs" / "perf" / "missing_baseline.json")
+            report = gate.run_gates(repo, base_ref="master", head_ref="feat_web", run_benches=True)
+            self.assertFalse(report["ok"])
+            by_name = _checks_by_name(report)
+            self.assertEqual(by_name["bench_hyperion"]["status"], "FAIL")
+            self.assertIn("broken baseline symlink", by_name["bench_hyperion"]["summary"])
 
     def test_benches_cli_arg_validation_and_unrelated_history_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

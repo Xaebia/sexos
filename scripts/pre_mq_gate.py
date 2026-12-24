@@ -29,6 +29,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -48,17 +49,21 @@ BENCH_HOOKS: tuple[dict[str, Any], ...] = (
     {
         "name": "hyperion",
         "script": "scripts/hyperion_bench.py",
+        "baseline": "docs/perf/hyperion_baseline.json",
         "paths": (
             "crates/sex-web/",
             "crates/sex-html/",
             "crates/sex-js/",
             "crates/sex-shields/",
+            "apps/web/",
             "scripts/hyperion_bench.py",
+            "docs/perf/hyperion_baseline.json",
         ),
     },
     {
         "name": "pixel_glyph",
         "script": "scripts/pixel_glyph_bench.py",
+        "baseline": "docs/perf/pixel_glyph_baseline.json",
         "paths": (
             "crates/sex-image/",
             "crates/sex-font/",
@@ -69,11 +74,27 @@ BENCH_HOOKS: tuple[dict[str, Any], ...] = (
             "crates/sex-web/src/canvas.rs",
             "crates/sex-web/src/svg.rs",
             "scripts/pixel_glyph_bench.py",
+            "docs/perf/pixel_glyph_baseline.json",
         ),
     },
 )
 
 _BENCH_JSON_METRIC_CONTAINERS = frozenset({"metrics", "results", "deltas", "timings"})
+_METRIC_STR_META_KEYS = frozenset({"unit", "direction", "label", "host_caveat"})
+_COMPARISON_NUMERIC_KEYS = frozenset(
+    {
+        "max_regression_pct",
+        "geomean_speedup",
+        "before_p50",
+        "after_p50",
+        "before_min",
+        "after_min",
+        "before_p99",
+        "after_p99",
+        "delta_pct",
+        "speedup",
+    }
+)
 _BENCH_NUMERIC_SUFFIXES = (
     "_ms",
     "_ns",
@@ -159,15 +180,58 @@ def _tail(text: str, limit: int = 3) -> str:
     return " | ".join(lines[-limit:]) if lines else ""
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Force-kill the entire POSIX session/process group spawned for a subprocess."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _run(
     cmd: list[str],
     cwd: Path,
     timeout: float = SUBPROCESS_TIMEOUT_S,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, str | None]:
-    """Run subprocess safely, returning (returncode, stdout, stderr, error)."""
+    """Run subprocess safely, killing its process group on timeout."""
     try:
-        proc = subprocess.run(
+        if os.name == "posix":
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc)
+                return -1, "", "", f"timed out after {timeout}s"
+            return proc.returncode, out, err, None
+        proc_res = subprocess.run(
             cmd,
             cwd=str(cwd),
             capture_output=True,
@@ -179,7 +243,7 @@ def _run(
             env=env,
             check=False,
         )
-        return proc.returncode, proc.stdout, proc.stderr, None
+        return proc_res.returncode, proc_res.stdout, proc_res.stderr, None
     except subprocess.TimeoutExpired:
         return -1, "", "", f"timed out after {timeout}s"
     except (OSError, ValueError) as exc:
@@ -1013,6 +1077,7 @@ def _list_changed_files(
             "core.quotepath=false",
             "diff",
             "--name-only",
+            "--no-renames",
             "-z",
             f"{base_oid}...{head_oid}",
         ],
@@ -1030,24 +1095,76 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant not allowed: {token}")
 
 
-def _validate_numeric_tree(obj: Any, path: str) -> str | None:
-    """Reject bool-as-int and non-finite floats inside numeric metric containers."""
+def _validate_numeric_tree(obj: Any, path: str, allow_meta_strings: bool = False) -> str | None:
+    """Reject bool-as-int, null, and non-finite floats inside numeric metric containers."""
+    if obj is None:
+        return f"invalid null value at {path} (expected number)"
     if isinstance(obj, bool):
         return f"invalid bool value at {path} (expected number)"
     if isinstance(obj, (int, float)):
         if not math.isfinite(obj):
             return f"non-finite number at {path}"
         return None
+    if isinstance(obj, str):
+        if allow_meta_strings:
+            return None
+        return f"invalid string value at {path} (expected number)"
     if isinstance(obj, dict):
         for key, val in obj.items():
-            err = _validate_numeric_tree(val, f"{path}.{key}")
+            meta_ok = allow_meta_strings and key in _METRIC_STR_META_KEYS
+            if meta_ok:
+                if not isinstance(val, str):
+                    return f"invalid metadata value at {path}.{key} (expected string)"
+                continue
+            err = _validate_numeric_tree(val, f"{path}.{key}", allow_meta_strings=allow_meta_strings)
             if err is not None:
                 return err
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            err = _validate_numeric_tree(item, f"{path}[{idx}]")
+            err = _validate_numeric_tree(item, f"{path}[{idx}]", allow_meta_strings=False)
             if err is not None:
                 return err
+    return None
+
+
+def _validate_comparison(comp: Any) -> str | None:
+    """Validate #1770/#1796 `comparison` object; return error message or None."""
+    if not isinstance(comp, dict):
+        return "malformed bench JSON output: 'comparison' must be an object"
+    if "passed" not in comp or not isinstance(comp["passed"], bool):
+        return "malformed bench JSON output: 'comparison.passed' must be a boolean"
+
+    regressed = comp.get("regressed_metrics")
+    if regressed is not None:
+        if not isinstance(regressed, list) or not all(isinstance(x, str) for x in regressed):
+            return "malformed bench JSON output: 'comparison.regressed_metrics' must be a list of strings"
+
+    for num_key in ("max_regression_pct", "geomean_speedup"):
+        if num_key in comp:
+            val = comp[num_key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                return f"malformed bench JSON output: 'comparison.{num_key}' must be a finite number"
+
+    rows = comp.get("rows")
+    if rows is not None:
+        if not isinstance(rows, list):
+            return "malformed bench JSON output: 'comparison.rows' must be a list"
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                return f"malformed bench JSON output: 'comparison.rows[{idx}]' must be an object"
+            for rkey, rval in row.items():
+                if rkey in _COMPARISON_NUMERIC_KEYS:
+                    if isinstance(rval, bool) or not isinstance(rval, (int, float)) or not math.isfinite(rval):
+                        return f"malformed bench JSON output: 'comparison.rows[{idx}].{rkey}' must be a finite number"
+
+    if comp["passed"] is False:
+        if isinstance(regressed, list) and regressed:
+            return f"bench regression: {', '.join(regressed)}"
+        return "bench reported comparison.passed=false"
+
+    if isinstance(regressed, list) and regressed:
+        return f"bench contradiction: comparison.passed=true with regressed_metrics={', '.join(regressed)}"
+
     return None
 
 
@@ -1062,16 +1179,23 @@ def _looks_like_json(text: str) -> bool:
     return False
 
 
-def validate_bench_json(stdout: str) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Validate optional JSON emitted by a bench script.
+def validate_bench_json(
+    stdout: str,
+    require_json: bool = False,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Validate JSON emitted by a bench script.
 
-    Returns `(report, error, status_override)`. If stdout is empty or non-JSON
-    plain text, returns `(None, None, None)`. If stdout looks like JSON, it is
-    parsed strictly (rejecting NaN/Infinity, non-object roots, bool-as-int
-    metrics, and invalid status/ok/regression fields).
+    When `require_json=True`, stdout must be a single valid JSON object (no
+    leading/trailing log lines). Always rejects NaN/Infinity, bool-as-int, null
+    metric leaves, and failing verdict fields (`ok`, `passed`, `pass`,
+    `regression`, `regressed`, `error`, `status`, `comparison.passed`).
     """
     stripped = stdout.strip()
-    if not stripped or not _looks_like_json(stripped):
+    if not stripped:
+        if require_json:
+            return None, "malformed bench JSON output: empty stdout (expected JSON object)", None
+        return None, None, None
+    if not require_json and not _looks_like_json(stripped):
         return None, None, None
 
     try:
@@ -1082,11 +1206,12 @@ def validate_bench_json(stdout: str) -> tuple[dict[str, Any] | None, str | None,
     if not isinstance(loaded, dict):
         return None, "malformed bench JSON output: root must be an object", None
 
-    if "ok" in loaded:
-        if not isinstance(loaded["ok"], bool):
-            return loaded, "malformed bench JSON output: 'ok' must be a boolean", None
-        if loaded["ok"] is False:
-            return loaded, "bench reported ok=false", None
+    for bool_key in ("ok", "passed", "pass"):
+        if bool_key in loaded:
+            if not isinstance(loaded[bool_key], bool):
+                return loaded, f"malformed bench JSON output: '{bool_key}' must be a boolean", None
+            if loaded[bool_key] is False:
+                return loaded, f"bench reported {bool_key}=false", None
 
     for reg_key in ("regression", "regressed"):
         if reg_key in loaded:
@@ -1094,6 +1219,9 @@ def validate_bench_json(stdout: str) -> tuple[dict[str, Any] | None, str | None,
                 return loaded, f"malformed bench JSON output: '{reg_key}' must be a boolean", None
             if loaded[reg_key] is True:
                 return loaded, f"bench reported {reg_key}=true", None
+
+    if "error" in loaded and loaded["error"] not in (None, ""):
+        return loaded, f"bench reported error: {loaded['error']}", None
 
     status_override: str | None = None
     if "status" in loaded:
@@ -1108,11 +1236,16 @@ def validate_bench_json(stdout: str) -> tuple[dict[str, Any] | None, str | None,
         elif norm_status not in {"PASS", "PASSED", "OK"}:
             return loaded, f"malformed bench JSON output: unknown status={raw_status!r}", None
 
+    if "comparison" in loaded:
+        comp_err = _validate_comparison(loaded["comparison"])
+        if comp_err is not None:
+            return loaded, comp_err, None
+
     for key, val in loaded.items():
         if key in _BENCH_JSON_METRIC_CONTAINERS:
             if not isinstance(val, dict):
                 return loaded, f"malformed bench JSON output: '{key}' must be an object", None
-            err = _validate_numeric_tree(val, key)
+            err = _validate_numeric_tree(val, key, allow_meta_strings=(key == "metrics"))
             if err is not None:
                 return loaded, f"malformed bench JSON output: {err}", None
         elif key == "summary":
@@ -1219,6 +1352,22 @@ def check_bench_hooks(
             continue
 
         script_path = repo_root / script_rel
+        if script_path.is_symlink() and not script_path.is_file():
+            results.append(
+                _result(
+                    check_name,
+                    "FAIL",
+                    start,
+                    f"broken bench script symlink: {script_rel}",
+                    {
+                        "bench": name,
+                        "script": script_rel,
+                        "reason": "broken symlink",
+                        "matched_paths": matched,
+                    },
+                )
+            )
+            continue
         if not script_path.is_file():
             results.append(
                 _result(
@@ -1236,11 +1385,32 @@ def check_bench_hooks(
             )
             continue
 
-        rc, out, err, run_err = _run(
-            [sys.executable, str(script_path)],
-            repo_root,
-            timeout=timeout,
-        )
+        baseline_rel = hook.get("baseline")
+        baseline_path = repo_root / baseline_rel if isinstance(baseline_rel, str) and baseline_rel else None
+        if baseline_path is not None and baseline_path.is_symlink() and not baseline_path.is_file():
+            results.append(
+                _result(
+                    check_name,
+                    "FAIL",
+                    start,
+                    f"broken baseline symlink: {baseline_rel}",
+                    {
+                        "bench": name,
+                        "script": script_rel,
+                        "baseline": baseline_rel,
+                        "reason": "broken baseline symlink",
+                        "matched_paths": matched,
+                    },
+                )
+            )
+            continue
+
+        baseline_used = baseline_path is not None and baseline_path.is_file()
+        cmd = [sys.executable, str(script_path), "--json"]
+        if baseline_used and baseline_path is not None:
+            cmd.extend(["--compare", str(baseline_path)])
+
+        rc, out, err, run_err = _run(cmd, repo_root, timeout=timeout)
         if run_err is not None:
             results.append(
                 _result(
@@ -1251,6 +1421,9 @@ def check_bench_hooks(
                     {
                         "bench": name,
                         "script": script_rel,
+                        "baseline": baseline_rel,
+                        "baseline_used": baseline_used,
+                        "baseline_missing": baseline_rel is not None and not baseline_used,
                         "reason": "exec error",
                         "error": run_err,
                         "matched_paths": matched,
@@ -1259,10 +1432,13 @@ def check_bench_hooks(
             )
             continue
 
-        parsed, json_err, status_override = validate_bench_json(out)
+        parsed, json_err, status_override = validate_bench_json(out, require_json=True)
         details: dict[str, Any] = {
             "bench": name,
             "script": script_rel,
+            "baseline": baseline_rel,
+            "baseline_used": baseline_used,
+            "baseline_missing": baseline_rel is not None and not baseline_used,
             "returncode": rc,
             "matched_paths": matched,
         }
@@ -1270,11 +1446,8 @@ def check_bench_hooks(
             details["report"] = parsed
 
         if rc != 0:
-            if json_err is not None:
-                summary = f"exit {rc}: {json_err}"
-            else:
-                detail = _tail(err) or _tail(out) or f"exit {rc}"
-                summary = f"exit {rc}: {detail}"
+            detail = _tail(err) or (json_err if out.strip() else None) or _tail(out) or f"exit {rc}"
+            summary = f"exit {rc}: {detail}"
             details["reason"] = "bench failed"
             results.append(_result(check_name, "FAIL", start, summary, details))
             continue
@@ -1284,14 +1457,26 @@ def check_bench_hooks(
             results.append(_result(check_name, "FAIL", start, json_err, details))
             continue
 
+        warnings: list[str] = []
         status = status_override or "PASS"
+        if details["baseline_missing"]:
+            warnings.append(f"baseline missing: {baseline_rel} (ran --json without --compare)")
+            if status == "PASS":
+                status = "WARN"
+
         if parsed is not None and isinstance(parsed.get("summary"), str):
             summary = parsed["summary"]
+        elif parsed is not None and isinstance(parsed.get("comparison"), dict):
+            geomean = parsed["comparison"].get("geomean_speedup")
+            suffix = f" (geomean {geomean}x)" if isinstance(geomean, (int, float)) and not isinstance(geomean, bool) else ""
+            summary = f"{len(matched)} matched file(s), comparison passed{suffix}"
+        elif details["baseline_missing"]:
+            summary = f"{len(matched)} matched file(s), bench passed (baseline missing: {baseline_rel})"
         else:
             summary = f"{len(matched)} matched file(s), bench passed"
             if status == "WARN":
                 summary = f"{len(matched)} matched file(s), bench warned"
-        results.append(_result(check_name, status, start, summary, details))
+        results.append(_result(check_name, status, start, summary, details, warnings))
 
     return results
 
