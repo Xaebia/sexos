@@ -683,10 +683,11 @@ fn concurrent_text_gate_ring_contention_returns_e_busy_without_spinning_and_pres
     let s1 = Arc::clone(&stop);
     let producer1 = thread::spawn(move || {
         let mut ok_count = 0usize;
-        for seq in 1..=200u32 {
+        let mut busy_count = 0usize;
+        for iter in 0..10_000u32 {
             let (a0, a1, a2, a3) = GatePacket::Begin {
                 sid: 200,
-                sequence: seq,
+                sequence: iter + 1,
                 len: 12,
                 color: 0x00FF_FFFF,
             }
@@ -695,6 +696,12 @@ fn concurrent_text_gate_ring_contention_returns_e_busy_without_spinning_and_pres
             assert!(st == OK || st == OK_WAKE || st == E_BUSY);
             if is_ok(st) {
                 ok_count += 1;
+            } else {
+                busy_count += 1;
+                thread::yield_now();
+            }
+            if ok_count >= 16 && busy_count > 0 {
+                break;
             }
         }
         s1.store(true, Ordering::Release);
@@ -710,6 +717,7 @@ fn concurrent_text_gate_ring_contention_returns_e_busy_without_spinning_and_pres
             let st = r2.push_raw(a0, a1, a2, a3);
             assert!(st == OK || st == OK_WAKE || st == E_BUSY);
             calls += 1;
+            thread::yield_now();
         }
         calls
     });

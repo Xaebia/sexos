@@ -1013,3 +1013,39 @@ fn seqlock_peek_hit_miss_odd_gen_torn_read_and_bounds() {
     assert_eq!(cache.peek_seqlock(7, 0, &mut out), PeekResult::Miss);
 }
 
+#[test]
+fn published_page_cache_never_reallocates_backing_buffers_across_grow_or_shrink() {
+    let cache = PageCache::try_new(16).expect("16-block cache");
+    for blk in 0..12u64 {
+        let data = pattern_block(blk, 11);
+        if blk < 2 {
+            assert!(cache.insert_dirty(blk, &data));
+        } else {
+            cache.insert(blk, &data, false);
+        }
+    }
+    cache.mark_published();
+    let ptrs_before = cache.backing_ptrs();
+
+    // grow_capacity must refuse to reallocate once published.
+    assert!(!cache.grow_capacity(64));
+    assert_eq!(cache.capacity(), 16);
+    assert_eq!(cache.backing_ptrs(), ptrs_before);
+
+    // shrink_to evicts clean entries under seqlock without freeing/reallocating Vec buffers.
+    let evicted = cache.shrink_to(4);
+    assert_eq!(evicted, 8);
+    assert_eq!(cache.capacity(), 16);
+    assert_eq!(cache.len(), 4);
+    assert_eq!(cache.dirty_count(), 2);
+    assert_eq!(cache.backing_ptrs(), ptrs_before);
+
+    // Seqlock peek still sees retained dirty blocks with zero UAF.
+    let mut out = [0u8; 64];
+    assert_eq!(
+        cache.peek_seqlock(0, 0, &mut out),
+        page_cache::PeekResult::Hit
+    );
+    assert_eq!(&out[..], &pattern_block(0, 11)[..64]);
+}
+

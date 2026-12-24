@@ -14,7 +14,7 @@
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::elastic_cache::{
     exceeds_shrink_hysteresis, page_cache_ceiling, page_cache_ceiling_with_self, probe_system_ram,
     ElasticTelemetry, RamSnapshot, MIB, PAGE_CACHE_INITIAL_ELASTIC_BLOCKS,
@@ -227,6 +227,7 @@ struct PageCacheInner {
 
 pub struct PageCache {
     seqlock: AtomicU64,
+    published: AtomicBool,
     inner: UnsafeCell<PageCacheInner>,
 }
 
@@ -248,10 +249,32 @@ impl PageCache {
         unsafe { &mut *self.inner.get() }
     }
 
+    /// Marks this `PageCache` as published to lockless PKU gate readers (`AtomicPtr<PageCache>`).
+    /// Once published, `data`, `entries`, and `table` backing buffers are frozen in place
+    /// and never reallocated or freed by `grow_capacity` or `shrink_to`.
+    #[inline]
+    pub fn mark_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    /// Returns raw backing buffer pointers `(data_ptr, entries_ptr, table_ptr)` for host tests
+    /// verifying zero-reallocation invariants on published caches.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn backing_ptrs(&self) -> (usize, usize, usize) {
+        let inner = self.inner();
+        (
+            inner.data.as_ptr() as usize,
+            inner.entries.as_ptr() as usize,
+            inner.table.as_ptr() as usize,
+        )
+    }
+
     /// Creates an empty pass-through cache (capacity 0, no heap allocation).
     pub const fn empty() -> Self {
         Self {
             seqlock: AtomicU64::new(0),
+            published: AtomicBool::new(false),
             inner: UnsafeCell::new(PageCacheInner {
                 data: Vec::new(),
                 entries: Vec::new(),
@@ -326,6 +349,7 @@ impl PageCache {
 
         Some(Self {
             seqlock: AtomicU64::new(0),
+            published: AtomicBool::new(false),
             inner: UnsafeCell::new(PageCacheInner {
                 data,
                 entries,
@@ -465,31 +489,37 @@ impl PageCache {
     /// Applies an updated system RAM snapshot, accounting for `self`'s own cache
     /// footprint and hysteresis so `pressure == 0` never causes self-eviction thrash.
     pub fn apply_ram_snapshot(&self, ram: RamSnapshot) {
-        let inner = self.inner();
-        let meta = unsafe { &mut *inner.meta.get() };
-        meta.telemetry.last_pressure = ram.pressure;
-        let self_bytes = (inner.cap as u64).saturating_mul(BLOCK_SIZE as u64);
-        let target = page_cache_ceiling_with_self(
-            ram.total_ram_bytes,
-            ram.free_ram_bytes,
-            self_bytes,
-            ram.pressure,
-        );
-        if meta.oom_capped
-            && ram.pressure == 0
-            && (target > meta.telemetry.last_failed_ceiling as usize
-                || (ram.free_ram_bytes / MIB)
-                    >= (meta.telemetry.last_oom_free_mib as u64).saturating_add(64))
-        {
-            meta.oom_capped = false;
-        }
+        let target = {
+            let inner = self.inner();
+            let meta = unsafe { &mut *inner.meta.get() };
+            meta.telemetry.last_pressure = ram.pressure;
+            let self_bytes = (inner.cap as u64).saturating_mul(BLOCK_SIZE as u64);
+            let target = page_cache_ceiling_with_self(
+                ram.total_ram_bytes,
+                ram.free_ram_bytes,
+                self_bytes,
+                ram.pressure,
+            );
+            if meta.oom_capped
+                && ram.pressure == 0
+                && (target > meta.telemetry.last_failed_ceiling as usize
+                    || (ram.free_ram_bytes / MIB)
+                        >= (meta.telemetry.last_oom_free_mib as u64).saturating_add(64))
+            {
+                meta.oom_capped = false;
+            }
+            target
+        };
         self.apply_ceiling_with_pressure(target, ram.pressure);
     }
 
     /// Queries live system RAM/pressure on SexOS and adjusts the ceiling accordingly.
     pub fn refresh_from_system(&self) {
-        let meta = unsafe { &mut *self.inner().meta.get() };
-        if !meta.elastic {
+        let elastic = {
+            let meta = unsafe { &*self.inner().meta.get() };
+            meta.elastic
+        };
+        if !elastic {
             return;
         }
         #[cfg(target_os = "none")]
@@ -497,9 +527,12 @@ impl PageCache {
         #[cfg(not(target_os = "none"))]
         let heap_total = 0u64;
         if let Some(ram) = probe_system_ram(heap_total) {
-            if meta.oom_capped && meta.telemetry.last_oom_free_mib == 0 {
-                meta.telemetry.last_oom_free_mib =
-                    (ram.free_ram_bytes / MIB).min(u32::MAX as u64) as u32;
+            {
+                let meta = unsafe { &mut *self.inner().meta.get() };
+                if meta.oom_capped && meta.telemetry.last_oom_free_mib == 0 {
+                    meta.telemetry.last_oom_free_mib =
+                        (ram.free_ram_bytes / MIB).min(u32::MAX as u64) as u32;
+                }
             }
             self.apply_ram_snapshot(ram);
         }
@@ -508,49 +541,70 @@ impl PageCache {
     /// Polls live pressure (rate-limited by caller/idle loop) without touching hot hits.
     #[allow(dead_code)]
     pub fn poll_pressure(&self) {
-        let inner = self.inner();
-        let meta = unsafe { &*inner.meta.get() };
-        if !meta.elastic {
-            return;
-        }
-        #[cfg(target_os = "none")]
-        {
-            let p = sex_pdx::program_memory::pressure().min(u8::MAX as u64) as u8;
-            if p != meta.telemetry.last_pressure
-                || (p == 0 && inner.cap == 0 && meta.ceiling == 0)
-            {
-                self.refresh_from_system();
+        let should_refresh = {
+            let inner = self.inner();
+            let meta = unsafe { &*inner.meta.get() };
+            if !meta.elastic {
+                false
+            } else {
+                #[cfg(target_os = "none")]
+                {
+                    let p = sex_pdx::program_memory::pressure().min(u8::MAX as u64) as u8;
+                    p != meta.telemetry.last_pressure
+                        || (p == 0 && inner.cap == 0 && meta.ceiling == 0)
+                }
+                #[cfg(not(target_os = "none"))]
+                {
+                    false
+                }
             }
+        };
+        if should_refresh {
+            self.refresh_from_system();
         }
     }
 
     fn note_elastic_io(&self) {
-        let inner = self.inner();
-        let meta = unsafe { &mut *inner.meta.get() };
-        if !meta.elastic {
-            return;
-        }
-        if inner.cap == 0 && meta.ceiling == 0 {
-            meta.telemetry.ops_since_refresh = meta.telemetry.ops_since_refresh.wrapping_add(1);
-            if meta.telemetry.ops_since_refresh >= 16 {
-                meta.telemetry.ops_since_refresh = 0;
-                self.refresh_from_system();
+        let should_refresh = {
+            let inner = self.inner();
+            let meta = unsafe { &mut *inner.meta.get() };
+            if !meta.elastic {
+                false
+            } else if inner.cap == 0 && meta.ceiling == 0 {
+                meta.telemetry.ops_since_refresh =
+                    meta.telemetry.ops_since_refresh.wrapping_add(1);
+                if meta.telemetry.ops_since_refresh >= 16 {
+                    meta.telemetry.ops_since_refresh = 0;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                meta.telemetry.ops_since_refresh =
+                    meta.telemetry.ops_since_refresh.saturating_add(1);
+                if meta.telemetry.ops_since_refresh >= 64 {
+                    meta.telemetry.ops_since_refresh = 0;
+                    true
+                } else {
+                    false
+                }
             }
-            return;
-        }
-        meta.telemetry.ops_since_refresh = meta.telemetry.ops_since_refresh.saturating_add(1);
-        if meta.telemetry.ops_since_refresh >= 64 {
-            meta.telemetry.ops_since_refresh = 0;
+        };
+        if should_refresh {
             self.refresh_from_system();
         }
     }
 
     fn apply_ceiling_with_pressure(&self, new_ceiling: usize, pressure: u8) {
-        let inner = self.inner();
-        let meta = unsafe { &mut *inner.meta.get() };
-        meta.elastic = true;
-        meta.ceiling = new_ceiling;
-        if new_ceiling < inner.cap && exceeds_shrink_hysteresis(inner.cap, new_ceiling, pressure) {
+        let should_shrink = {
+            let inner = self.inner();
+            let meta = unsafe { &mut *inner.meta.get() };
+            meta.elastic = true;
+            meta.ceiling = new_ceiling;
+            new_ceiling < inner.cap
+                && exceeds_shrink_hysteresis(inner.cap, new_ceiling, pressure)
+        };
+        if should_shrink {
             let _ = self.shrink_to(new_ceiling);
         }
     }
@@ -559,22 +613,22 @@ impl PageCache {
     /// (or immediately when `new_ceiling == 0`).
     #[allow(dead_code)]
     pub fn apply_ceiling(&self, new_ceiling: usize) {
-        let meta = unsafe { &mut *self.inner().meta.get() };
-        if meta.oom_capped && new_ceiling > meta.telemetry.last_failed_ceiling as usize {
-            meta.oom_capped = false;
+        {
+            let meta = unsafe { &mut *self.inner().meta.get() };
+            if meta.oom_capped && new_ceiling > meta.telemetry.last_failed_ceiling as usize {
+                meta.oom_capped = false;
+            }
         }
         self.apply_ceiling_with_pressure(new_ceiling, if new_ceiling == 0 { 2 } else { 0 });
     }
 
     /// Fallibly expands cache capacity to `new_cap` using `try_reserve_exact`.
-    /// On OOM, leaves existing cache capacity and entries completely intact.
-    ///
-    /// SAFETY (PR #1734 rebase contract): When rebasing over #1734 (`AtomicPtr<PageCache>` +
-    /// `UnsafeCell<WriterMeta>`), `grow_capacity` mutates `data`, `entries`, and `table`
-    /// backing allocations and MUST NOT run in-place while lockless readers dereference
-    /// `data`. Under #1734, construct/resize a fresh `PageCache` and publish via
-    /// `AtomicPtr::store(..., Release)` after quiescent reclamation.
+    /// On OOM (or when already published to lockless PKU gate readers), leaves existing
+    /// cache capacity and entries completely intact and returns `false`.
     pub fn grow_capacity(&self, new_cap: usize) -> bool {
+        if self.published.load(Ordering::Acquire) {
+            return false;
+        }
         let inner = self.inner_mut();
         let meta = unsafe { &mut *inner.meta.get() };
         if new_cap <= inner.cap {
@@ -725,7 +779,12 @@ impl PageCache {
             }
         }
 
-        let dirty_remaining = self.dirty_count();
+        let dirty_remaining = inner
+            .entries
+            .iter()
+            .zip(meta.flags.iter())
+            .filter(|(e, f)| e.valid.load(Ordering::Relaxed) != 0 && f.dirty)
+            .count();
         let effective_target = target_cap.max(dirty_remaining);
         if dirty_remaining > target_cap {
             meta.telemetry.dirty_retained_on_shrink = meta
@@ -733,7 +792,7 @@ impl PageCache {
                 .dirty_retained_on_shrink
                 .saturating_add(dirty_remaining.min(u32::MAX as usize) as u32);
         }
-        if effective_target >= inner.cap {
+        if self.published.load(Ordering::Acquire) || effective_target >= inner.cap {
             meta.telemetry.shrinks = meta.telemetry.shrinks.saturating_add(1);
             return evicted;
         }
@@ -1021,44 +1080,56 @@ impl PageCache {
         prefetched: bool,
         dirty: bool,
     ) -> bool {
-        {
+        let grow_init = {
             let inner = self.inner();
-            let meta = unsafe { &mut *inner.meta.get() };
+            let meta = unsafe { &*inner.meta.get() };
             if inner.cap == 0 {
                 if meta.elastic && meta.ceiling > 0 && !meta.oom_capped {
-                    let init = meta.ceiling.min(PAGE_CACHE_INITIAL_ELASTIC_BLOCKS).max(1);
-                    if !self.grow_capacity(init) {
-                        meta.oom_capped = true;
-                        meta.telemetry.last_failed_ceiling =
-                            meta.ceiling.min(u32::MAX as usize) as u32;
-                        return false;
-                    }
+                    Some(meta.ceiling.min(PAGE_CACHE_INITIAL_ELASTIC_BLOCKS).max(1))
                 } else {
                     return false;
                 }
+            } else {
+                None
+            }
+        };
+        if let Some(init) = grow_init {
+            if !self.grow_capacity(init) {
+                let meta = unsafe { &mut *self.inner().meta.get() };
+                meta.oom_capped = true;
+                meta.telemetry.last_failed_ceiling =
+                    meta.ceiling.min(u32::MAX as usize) as u32;
+                return false;
             }
         }
-        let inner = self.inner();
-        let meta = unsafe { &mut *inner.meta.get() };
-        if let Some(slot) = inner.find_slot(block) {
-            if !prefetched || dirty {
-                let _guard = Self::seq_begin(&self.seqlock);
-                inner.write_slot_data(slot, src);
-                meta.flags[slot].referenced = true;
-                meta.flags[slot].prefetched = false;
-                if dirty {
-                    meta.flags[slot].dirty = true;
+        let grow_next = {
+            let inner = self.inner();
+            let meta = unsafe { &mut *inner.meta.get() };
+            if let Some(slot) = inner.find_slot(block) {
+                if !prefetched || dirty {
+                    let _guard = Self::seq_begin(&self.seqlock);
+                    inner.write_slot_data(slot, src);
+                    meta.flags[slot].referenced = true;
+                    meta.flags[slot].prefetched = false;
+                    if dirty {
+                        meta.flags[slot].dirty = true;
+                    }
                 }
+                return true;
             }
-            return true;
-        }
-        if meta.used == inner.cap
-            && meta.elastic
-            && inner.cap < meta.ceiling
-            && !meta.oom_capped
-        {
-            let next_cap = inner.cap.saturating_mul(2).max(1).min(meta.ceiling);
+            if meta.used == inner.cap
+                && meta.elastic
+                && inner.cap < meta.ceiling
+                && !meta.oom_capped
+            {
+                Some(inner.cap.saturating_mul(2).max(1).min(meta.ceiling))
+            } else {
+                None
+            }
+        };
+        if let Some(next_cap) = grow_next {
             if !self.grow_capacity(next_cap) {
+                let meta = unsafe { &mut *self.inner().meta.get() };
                 meta.oom_capped = true;
                 meta.telemetry.last_failed_ceiling = meta.ceiling.min(u32::MAX as usize) as u32;
             }

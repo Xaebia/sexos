@@ -342,6 +342,7 @@ pub(crate) mod ahead {
             usage.free,
             pressure
         );
+        cache.mark_published();
         let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(cache));
         PAGE_CACHE.store(boxed, Ordering::Release);
         unsafe { &*boxed }
