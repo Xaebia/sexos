@@ -14,4 +14,4 @@
 - The Windows RAID volume served as the only disk is now mounted locked as well.
 - Test: `scripts/second_drive_gate.py` (ext4 with an unfinished journal on a GPT partition: read, five
   kinds of write refused, image byte for byte unchanged), run in CI after the RAID gate.
-- Not yet: writing to it, and reads from it straight into video memory.
+- Not yet: writing to it.

@@ -398,11 +398,15 @@ fn nvme_wait_completion(cq_va:u64,head:u32,cid:u16,phase:u32)->completion_wait::
 }
 /// `irq`: whether this queue's interrupts reach us (the second drive's don't).
 fn nvme_wait(cq_va:u64,head:u32,cid:u16,phase:u32,irq:bool)->completion_wait::Report{
+    nvme_wait_any(cq_va,head,cid,|seen|seen==cid,phase,irq)
+}
+/// For a CQ slot that may hold any of several commands; `cid` is only for the log line.
+fn nvme_wait_any(cq_va:u64,head:u32,cid:u16,accept:impl Fn(u16)->bool,phase:u32,irq:bool)->completion_wait::Report{
     const QUICK_TURNS:u32=256;
     let mut quick=0u32;
     let mut inbox_busy=false;
     let cqe=(cq_va as *const u8).wrapping_add(head as usize*16)as *const u32;
-    let report=completion_wait::wait(cid,phase,||unsafe{
+    let report=completion_wait::wait_for(accept,phase,||unsafe{
         // Observe the device's phase/status publication before dependent data.
         let dw3=core::ptr::read_volatile(cqe.add(3));compiler_fence(Ordering::Acquire);
         (core::ptr::read_volatile(cqe.add(2)),dw3)
@@ -696,9 +700,16 @@ fn device_read(offset: u64, size: u64, address: u64) -> u64 {
 /// offset, bytes) pairs at the start of the block buffer, read one after another into
 /// lent memory at `address`, `size` bytes in all, as one batch.
 fn device_read_runs(caller: u32, runs: u64, size: u64, address: u64) -> u64 {
+    if (raid::serving() && !raid::raw()) || serving_ahci() || serving_virtio() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
+    with_runs(caller, runs, size, address, |runs, place| {
+        note_mdts_split(false, size, cmd_run());
+        nvme_batch_runs(false, runs, place, size, address, address)
+    })
+}
+/// Checks a run list (`BLOCK_READ_DEVICE_RUNS`) and hands it to `read`.
+fn with_runs(caller: u32, runs: u64, size: u64, address: u64, read: impl FnOnce(usize, &dyn Fn(usize) -> (u64, u64)) -> u64) -> u64 {
     if runs == 0 || runs > sex_pdx::fs::DEVICE_RUNS_MAX || address == 0 || address % PAGE_SIZE != 0
         || size == 0 || size > DEVICE_RUN || size % NVME_LBA_BYTES != 0 { return BLOCK_ERR_BAD_LEN; }
-    if (raid::serving() && !raid::raw()) || serving_ahci() || serving_virtio() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
     let Some(view) = block_buffer_view(caller, SLOT_BLOCK_BUFFER, (runs * 16).next_multiple_of(PAGE_SIZE), READ) else { return BLOCK_ERR_NO_DEVICE };
     if view.virtual_address == 0 || view.virtual_address == u64::MAX || view.length < runs * 16 { return BLOCK_ERR_NO_DEVICE; }
     let list = view.virtual_address as *const u64;
@@ -711,8 +722,7 @@ fn device_read_runs(caller: u32, runs: u64, size: u64, address: u64) -> u64 {
         total = total.saturating_add(bytes);
     }
     if total != size { return BLOCK_ERR_BAD_LEN; }
-    note_mdts_split(false, size, cmd_run());
-    nvme_batch_runs(false, runs as usize, place, size, address, address)
+    read(runs as usize, &place)
 }
 
 static mut READ_AHEAD: readahead::ReadAheadCache = readahead::ReadAheadCache::new();
@@ -4034,6 +4044,7 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         BLOCK_READ_DEVICE if block_buffer_view(msg.caller_pd, SLOT_BLOCK_BUFFER, PAGE_SIZE, READ).is_some() =>
             device_read(offset, size, _buf_cap),
         sex_pdx::fs::BLOCK_READ_DEVICE_RUNS => device_read_runs(msg.caller_pd, offset, size, _buf_cap),
+        sex_pdx::fs::BLOCK_SECOND_READ_RUNS => with_runs(msg.caller_pd, offset, size, _buf_cap, |runs, place| raid::second_drive_read_runs(runs, place, size, _buf_cap)),
         BLOCK_SYNC => {
             let status=nvme_flush();
             if status!=0{
