@@ -97,10 +97,16 @@ fn boot_init_defers_page_tables_to_first_start() {
     let init = source.split("pub fn init(").nth(1).expect("init entry");
     let init = &init[..init.find("\npub fn pool_take(").expect("init end")];
     assert!(!init.contains("reserve_table"), "init must not eagerly call reserve_table");
-    assert!(init.contains("leaves:core::ptr::null_mut()"), "init must start with null leaf table");
+    assert!(init.contains("(index%512==0).then(||crate::boot_memory::arena_leaf(virtual_page(index,0),RECORD_KEY)"), "init makes only the tables above the leaves");
+    assert!(init.contains("let tables=count as u64*PAGE;") && init.contains("crate::boot_memory::try_backing(tables)"), "init sets one leaf frame per record aside");
     let start_one = source.split("fn start_one(").nth(1).expect("start_one entry");
     let start_one = &start_one[..start_one.find("\nfn start(").expect("start_one end")];
-    assert!(start_one.contains("crate::boot_memory::arena_leaf(base,RECORD_KEY)"), "start_one must allocate leaves lazily via arena_leaf");
+    assert!(start_one.contains("crate::boot_memory::arena_leaf_from(base,RECORD_KEY,table_take)"), "start_one links a leaf from the frames set aside at boot");
+    assert!(!start_one.contains("GLOBAL_ALLOCATOR") && !start_one.contains("arena_leaf(base"), "a first start must not take a free frame");
+    let memory = include_str!("../kernel/src/boot_memory.rs");
+    let from = memory.split("pub fn arena_leaf_from(").nth(1).expect("arena_leaf_from entry");
+    let from = &from[..from.find("\npub(crate) fn write_frames(").expect("arena_leaf_from end")];
+    assert!(from.contains("let frame = frame()?;") && !from.contains("GLOBAL_ALLOCATOR"), "tables come only from the caller's frames");
     let free_pages = source.split("fn free_pages(").nth(1).expect("free_pages entry");
     let free_pages = &free_pages[..free_pages.find("\nfn start_one(").expect("free_pages end")];
     assert!(free_pages.contains("if rec.leaves.is_null(){return}"), "free_pages must guard null leaves");
@@ -138,6 +144,9 @@ static mut RECORDS: *mut Record = std::ptr::null_mut();
 static mut POOL: *mut u32 = std::ptr::null_mut();
 static POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 static POOL_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static TABLE_NEXT: AtomicU64 = AtomicU64::new(0);
+static TABLE_END: AtomicU64 = AtomicU64::new(0);
+const TABLE_FIRST: u64 = 0x10_0000;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static STARTED: AtomicU64 = AtomicU64::new(0);
 static NEXT_TASK: AtomicU32 = AtomicU32::new(0x8000_0000);
@@ -189,7 +198,7 @@ mod sex_pdx {
     }
 }
 mod boot_memory {
-    pub fn arena_leaf(va: u64, pkey: u8) -> Option<u64> {
+    pub fn arena_leaf_from(va: u64, pkey: u8, mut frame: impl FnMut() -> Option<u64>) -> Option<u64> {
         assert_eq!(va % super::SLICE, 0, "table base must be 2 MiB-aligned: {va:#x}");
         assert_eq!(pkey, super::RECORD_KEY);
         super::STATE.with(|s| {
@@ -202,6 +211,7 @@ mod boot_memory {
                 return None;
             }
             st.table_budget -= 1;
+            st.table_frames.push(frame()?);
             let raw = Box::into_raw(Box::new([0u64; 512]));
             let ptr = raw as *mut u64 as u64;
             st.backing_pts.push(raw);
@@ -231,6 +241,7 @@ struct FixtureState {
     tables: BTreeMap<u64, u64>,
     backing_pts: Vec<*mut [u64; 512]>,
     arena_calls: usize,
+    table_frames: Vec<u64>,
     table_budget: usize,
     fail_fill: bool,
     fail_scan: bool,
@@ -242,6 +253,7 @@ thread_local! {
         tables: BTreeMap::new(),
         backing_pts: Vec::new(),
         arena_calls: 0,
+        table_frames: Vec::new(),
         table_budget: 0,
         fail_fill: false,
         fail_scan: false,
@@ -271,6 +283,8 @@ fn with_fixture(table_budget: usize, pool_pages: usize, f: impl FnOnce()) {
     }
     POOL_FREE.store(pool_pages, Ordering::Relaxed);
     POOL_TOTAL.store(pool_pages, Ordering::Relaxed);
+    TABLE_NEXT.store(TABLE_FIRST, Ordering::Relaxed);
+    TABLE_END.store(TABLE_FIRST + CAPACITY as u64 * PAGE, Ordering::Relaxed);
     LIVE.store(0, Ordering::Relaxed);
     STARTED.store(0, Ordering::Relaxed);
     STATE.with(|s| {
@@ -279,6 +293,7 @@ fn with_fixture(table_budget: usize, pool_pages: usize, f: impl FnOnce()) {
             tables: BTreeMap::new(),
             backing_pts: Vec::new(),
             arena_calls: 0,
+            table_frames: Vec::new(),
             table_budget,
             fail_fill: false,
             fail_scan: false,
@@ -318,6 +333,8 @@ fn lazy_tables_handle_bounds_oom_rollback_and_reuse() {
         assert_eq!(start_one(CAPACITY - 1, b"ok", &valid_image(1)), Ok(()));
         assert_eq!(STATE.with(|s| (s.borrow().tables.len(), s.borrow().arena_calls)), (2, 2));
         assert_eq!(POOL_FREE.load(Ordering::Relaxed), 6); // 16 - 2 * (1 + 4)
+        // Each new table took one frame set aside for tables, in order, and none of the pool's.
+        assert_eq!(STATE.with(|s| s.borrow().table_frames.clone()), [TABLE_FIRST, TABLE_FIRST + PAGE]);
         for &idx in &[0, CAPACITY - 1] {
             let pte = unsafe { std::ptr::read_volatile(record(idx).leaves) };
             assert_eq!(pte & 1, 0, "new record page must stay non-present until dispatch");
