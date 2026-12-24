@@ -16,3 +16,10 @@
   whose drive stops answering after three reads.
 - Not covered: mixture-of-experts models load the old way, and a model file that is not on
   sexfs is untested.
+
+x17 v640: the first build crashed at the first `std::thread::spawn`, before the drive or the RTX
+was used. `sex-elope` took `sex-app` with its default features, which switched on the SDK's own
+heap beside sex-std's. Both claimed the run's window from its start, so std's `Thread` record
+landed on the main task's thread-local block. `sex-elope` now takes `sex-app` without its heap, and
+sex-std refuses to compile where both are on. Repeated and checked in QEMU with four cores on the
+v640 image: `zebra run` with two threads crashed before and finishes twice now.
