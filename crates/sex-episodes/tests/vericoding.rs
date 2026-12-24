@@ -118,6 +118,51 @@ fn rejects_all_secret_and_pii_patterns_across_fields() {
 }
 
 #[test]
+fn rejects_algorithm_qualified_pem_private_keys_across_fields() {
+    let pem_headers = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "noise BEGIN something then -----BEGIN RSA PRIVATE KEY-----",
+    ];
+
+    for header in pem_headers {
+        let payload = format!("line1\n{header}\nline3");
+
+        let mut ep_task = valid_episode();
+        ep_task.task = &payload;
+        assert_eq!(
+            validate_for_training(&ep_task),
+            Err(RejectReason::SecretOrPiiDetected("BEGIN PRIVATE KEY")),
+            "failed to detect PEM header {header} in task"
+        );
+
+        let mut ep_reasoning = valid_episode();
+        ep_reasoning.reasoning_summary = &payload;
+        assert_eq!(
+            validate_for_training(&ep_reasoning),
+            Err(RejectReason::SecretOrPiiDetected("BEGIN PRIVATE KEY")),
+            "failed to detect PEM header {header} in reasoning_summary"
+        );
+
+        let mut ep_cmd = valid_episode();
+        ep_cmd.verifier_cmd = &payload;
+        assert_eq!(
+            validate_for_training(&ep_cmd),
+            Err(RejectReason::SecretOrPiiDetected("BEGIN PRIVATE KEY")),
+            "failed to detect PEM header {header} in verifier_cmd"
+        );
+    }
+
+    // Separate lines ("BEGIN " on line 1, "PRIVATE KEY" on line 2) should not false-positive.
+    let mut benign = valid_episode();
+    benign.reasoning_summary = "BEGIN section\nPRIVATE KEY discussion in docs";
+    assert!(validate_for_training(&benign).is_ok());
+}
+
+#[test]
 fn enforces_score_ordering_and_bounds() {
     let basic_pass = valid_episode();
 

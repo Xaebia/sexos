@@ -147,10 +147,32 @@ pub fn content_fingerprint(episode: &VericodingEpisode<'_>) -> u64 {
 }
 
 fn detect_secret_or_pii(text: &str) -> Option<&'static str> {
-    SECRET_PII_PATTERNS
+    if let Some(pattern) = SECRET_PII_PATTERNS
         .iter()
         .copied()
         .find(|&pattern| text.contains(pattern))
+    {
+        return Some(pattern);
+    }
+
+    if detect_pem_private_key(text) {
+        return Some("BEGIN PRIVATE KEY");
+    }
+
+    None
+}
+
+fn detect_pem_private_key(text: &str) -> bool {
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some((_, after_begin)) = rest.split_once("BEGIN ") {
+            if after_begin.contains("PRIVATE KEY") {
+                return true;
+            }
+            rest = after_begin;
+        }
+    }
+    false
 }
 
 fn compute_quality_score(episode: &VericodingEpisode<'_>) -> QualityScore {
