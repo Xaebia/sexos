@@ -687,6 +687,43 @@ fn world_epoch_commit_while_retained_omits_flag_map_so_remount_has_zero_leaks() 
 }
 
 #[test]
+fn world_epoch_drop_after_commit_marks_changed_reclaims_pending_and_restores_flag_map() {
+    // Regression test for R2 P1: fork -> remove_path -> commit -> drop_epoch -> commit
+    // must NOT early-return as a no-op; it must reclaim pending blocks and restore FLAG_MAP.
+    const NBLOCKS: usize = 4096;
+    let mut backing = Backing::new(NBLOCKS, 64);
+    let mut fs = Fs::format(CountingDisk::new(NBLOCKS, 32), backing.mem()).unwrap();
+    let free_empty = fs.statfs().free;
+
+    let id = fs.create(b"/ephemeral", 1).unwrap();
+    fs.write(id, 0, &pattern(88, 8 * BLOCK), 1).unwrap();
+    fs.commit().unwrap();
+    assert!(fs.statfs().free < free_empty);
+
+    fs.fork_epoch(1).unwrap();
+    fs.remove_path(b"/ephemeral").unwrap();
+    // Commit while epoch 1 still pins /ephemeral's blocks (clears `changed`, omits FLAG_MAP).
+    fs.commit().unwrap();
+    let gen_before_drop = fs.statfs().generation;
+
+    // Dropping epoch 1 releases retained blocks into pending and marks `changed = true`.
+    fs.drop_epoch(1).unwrap();
+    assert!(fs.has_changes(), "drop_epoch releasing retained blocks must set has_changes()");
+    fs.commit().unwrap();
+    assert_eq!(fs.statfs().generation, gen_before_drop + 1, "commit after drop_epoch must advance generation");
+    assert_eq!(fs.statfs().free, free_empty, "all blocks from /ephemeral must be reclaimed");
+    assert_audit_clean(&mut fs, NBLOCKS);
+
+    // Remount: FLAG_MAP is restored, so mount loads from saved map (scrubbed() == false) with 0 leaks.
+    let (disk, _) = fs.into_parts();
+    let mut backing2 = Backing::new(NBLOCKS, 64);
+    let mut fs2 = Fs::mount(disk, backing2.mem()).unwrap();
+    assert!(!fs2.scrubbed(), "FLAG_MAP should be restored on disk so mount uses saved map");
+    assert_eq!(fs2.statfs().free, free_empty);
+    assert_audit_clean(&mut fs2, NBLOCKS);
+}
+
+#[test]
 fn world_epoch_seq_resets_and_fs_size_is_compact() {
     // Regression test for P2 #4: repeated fork/drop cycles reset epoch_seq cleanly,
     // and size_of::<Fs>() stays compact for small no_std stacks.

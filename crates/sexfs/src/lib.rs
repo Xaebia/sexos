@@ -2215,6 +2215,9 @@ impl<'a, D: Device> Fs<'a, D> {
                 self.retain_log[r_keep] = run;
                 r_keep += 1;
             } else {
+                if run.len > 0 {
+                    self.changed = true;
+                }
                 for k in 0..run.len as u64 {
                     let b = run.start + k;
                     if run.born_gen != 0 {
