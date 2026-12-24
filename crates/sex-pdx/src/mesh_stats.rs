@@ -16,6 +16,10 @@ pub const OP_ORGAN: u64 = 8;
 /// so they are counted by OP_ORGAN but not linked. Numbers only, never the capability.
 pub const OP_LINK: u64 = 9;
 // 10 is `system_stats::OP_PACKED` (Denim's packed pages).
+/// rsi = total idle entries (HLT + MWAIT) across all cores since boot, rdx = TSC now.
+/// Numbers only. The counter sum and TSC are sampled without a global lock, so a
+/// concurrent idle entry can skew a single reading slightly (for delta telemetry).
+pub const OP_IDLE_WAKEUPS: u64 = 11;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Core { pub idle_cycles: u64, pub running: u32, pub tsc: u64 }
@@ -53,4 +57,62 @@ pub fn organ(pd: u32) -> Option<Organ> {
 pub fn link(pd: u32, after: u32) -> Option<u32> {
     let (s, r) = call(OP_LINK, pd as u64, after as u64);
     (s == OK).then_some(r[0] as u32)
+}
+/// Total HLT/MWAIT idle entries across all cores since boot and the sampled TSC;
+/// `None` while the kernel does not answer `OP_IDLE_WAKEUPS`.
+pub fn idle_wakeups() -> Option<(u64, u64)> {
+    let (s, r) = call(OP_IDLE_WAKEUPS, 0, 0);
+    (s == OK).then_some((r[0], r[1]))
+}
+/// Idle wakeups per second scaled by 100 (`4250` = `42.50 wakeups/s`).
+/// Guards `elapsed_ms == 0` and handles counter wrap/regression with `saturating_sub`.
+pub fn wakeups_per_s_x100(before: u64, after: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    let delta = after.saturating_sub(before);
+    ((delta as u128 * 100_000) / elapsed_ms as u128).min(u64::MAX as u128) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_idle_wakeups_is_distinct_from_existing_sys_stats_ops() {
+        let existing = [
+            crate::system_stats::OP_OVERVIEW,
+            crate::system_stats::OP_DOMAIN,
+            crate::system_stats::OP_NAME,
+            crate::system_stats::OP_NEXT,
+            crate::system_stats::OP_SET_NAME,
+            crate::system_stats::OP_KERNEL,
+            crate::system_stats::OP_PACKED,
+            OP_CORE,
+            OP_MEMORY,
+            OP_ORGAN,
+            OP_LINK,
+        ];
+        assert!(!existing.contains(&OP_IDLE_WAKEUPS));
+        assert_eq!(OP_IDLE_WAKEUPS, 11);
+    }
+
+    #[test]
+    fn wakeups_rate_handles_normal_zero_wrap_and_overflow() {
+        assert_eq!(wakeups_per_s_x100(100, 185, 2_000), 4_250);
+        assert_eq!(wakeups_per_s_x100(100, 185, 0), 0);
+        assert_eq!(wakeups_per_s_x100(500, 100, 2_000), 0);
+        assert_eq!(wakeups_per_s_x100(0, 1, 1), 100_000);
+        assert_eq!(wakeups_per_s_x100(0, u64::MAX, 2_000), u64::MAX);
+        // Does not prematurely clamp numerator before dividing over a long window.
+        let large_delta = u64::MAX / 50_000;
+        let expected = ((large_delta as u128 * 100_000) / 10_000) as u64;
+        assert_eq!(wakeups_per_s_x100(0, large_delta, 10_000), expected);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn idle_wakeups_returns_none_on_non_x86_64() {
+        assert_eq!(idle_wakeups(), None);
+    }
 }
