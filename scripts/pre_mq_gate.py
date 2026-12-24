@@ -69,6 +69,17 @@ _GITHUB_URL_RE = re.compile(
     r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"
 )
 _CONFLICT_MSG_RE = re.compile(r"^CONFLICT\s*\(([^)]+)\):\s*(.+)$")
+_HEX_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+def _valid_oid(value: Any) -> str:
+    """Return `value` only if it is a strict 40- or 64-char hex commit OID."""
+    return value if isinstance(value, str) and _HEX_OID_RE.fullmatch(value) else ""
+
+
+def _valid_pr_number(value: Any) -> int | None:
+    """Return `value` only if it is a positive int (excluding bool)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def _now_ms() -> int:
@@ -248,24 +259,35 @@ def check_abi_freeze(repo_root: Path) -> dict[str, Any]:
             report = {}
 
     if rc == 0:
-        s = report.get("summary") or {}
-        if s:
-            summary = (
-                f"{s.get('syscalls', '?')} syscalls, "
-                f"{s.get('pdx_opcodes', '?')} opcodes, "
-                f"{s.get('repr_c_structs', '?')} repr(C) structs"
+        raw_summary = report.get("summary")
+        if raw_summary is not None and not isinstance(raw_summary, dict):
+            return _result(
+                "abi_freeze",
+                "FAIL",
+                start,
+                "malformed abi_freeze JSON: summary must be an object",
+                report,
             )
-            additions = s.get("additions", 0)
-            if additions:
+        if isinstance(raw_summary, dict) and raw_summary:
+            summary = (
+                f"{raw_summary.get('syscalls', '?')} syscalls, "
+                f"{raw_summary.get('pdx_opcodes', '?')} opcodes, "
+                f"{raw_summary.get('repr_c_structs', '?')} repr(C) structs"
+            )
+            additions = raw_summary.get("additions", 0)
+            if isinstance(additions, int) and not isinstance(additions, bool) and additions > 0:
                 summary += f" (+{additions} additive)"
         else:
             summary = _tail(out, 1) or "ABI freeze check passed"
         return _result("abi_freeze", "PASS", start, summary, report)
 
-    violations = report.get("violations") or []
-    if violations:
-        msgs = [str(v.get("message", v)) for v in violations[:3]]
-        summary = f"{len(violations)} violation(s): " + "; ".join(msgs)
+    raw_violations = report.get("violations")
+    if isinstance(raw_violations, list) and raw_violations:
+        msgs = [
+            str(v.get("message", v)) if isinstance(v, dict) else str(v)
+            for v in raw_violations[:3]
+        ]
+        summary = f"{len(raw_violations)} violation(s): " + "; ".join(msgs)
     else:
         summary = f"exit {rc}: {_tail(err) or _tail(out) or 'ABI freeze failed'}"
     return _result("abi_freeze", "FAIL", start, summary, report)
@@ -414,7 +436,7 @@ def _resolve_commit(repo_root: Path, ref: str) -> tuple[str | None, str]:
 
 
 def _commit_exists_locally(repo_root: Path, oid: str) -> bool:
-    if not oid:
+    if not _valid_oid(oid):
         return False
     rc, _, _, run_err = _run(["git", "cat-file", "-e", f"{oid}^{{commit}}"], repo_root)
     return run_err is None and rc == 0
@@ -550,17 +572,26 @@ def check_merge_base(repo_root: Path, base_ref: str, head_ref: str) -> tuple[dic
 
 
 def _fetch_missing_commits(repo_root: Path, oids: list[str]) -> None:
-    if not oids:
+    safe_oids = [oid for oid in oids if _valid_oid(oid)]
+    if not safe_oids:
         return
     # Best-effort batch fetch without interactive prompts; callers re-check availability.
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    _run(["git", "fetch", "--no-tags", "--quiet", "origin", *oids], repo_root, timeout=FETCH_TIMEOUT_S, env=env)
+    _run(
+        ["git", "fetch", "--no-tags", "--quiet", "origin", "--", *safe_oids],
+        repo_root,
+        timeout=FETCH_TIMEOUT_S,
+        env=env,
+    )
 
 
 def _fetch_pr_head(repo_root: Path, pr_number: int) -> str | None:
+    valid_pr = _valid_pr_number(pr_number)
+    if valid_pr is None:
+        return None
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     rc, _, _, run_err = _run(
-        ["git", "fetch", "--no-tags", "--quiet", "origin", f"refs/pull/{pr_number}/head"],
+        ["git", "fetch", "--no-tags", "--quiet", "origin", "--", f"refs/pull/{valid_pr}/head"],
         repo_root,
         timeout=FETCH_TIMEOUT_S,
         env=env,
@@ -633,10 +664,18 @@ def check_merge_queue(
     except json.JSONDecodeError as exc:
         return _result("merge_queue", "SKIPPED", start, f"invalid gh GraphQL JSON: {exc}")
 
-    repo_data = ((payload.get("data") or {}).get("repository")) if isinstance(payload, dict) else None
-    if repo_data is None:
-        errors = payload.get("errors") if isinstance(payload, dict) else None
-        msg = errors[0].get("message", "unknown error") if isinstance(errors, list) and errors else "repository null"
+    if not isinstance(payload, dict):
+        return _result("merge_queue", "SKIPPED", start, "invalid gh GraphQL JSON: expected object")
+
+    data = payload.get("data")
+    repo_data = data.get("repository") if isinstance(data, dict) else None
+    if not isinstance(repo_data, dict):
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            first = errors[0]
+            msg = str(first.get("message", "unknown error")) if isinstance(first, dict) else str(first)
+        else:
+            msg = "repository null"
         return _result("merge_queue", "SKIPPED", start, f"gh GraphQL unavailable: {msg}")
 
     mq = repo_data.get("mergeQueue")
@@ -648,10 +687,41 @@ def check_merge_queue(
             f"no active merge queue on {owner}/{repo_name}:{branch}",
             {"repo": f"{owner}/{repo_name}", "branch": branch, "entries": []},
         )
+    if not isinstance(mq, dict):
+        return _result(
+            "merge_queue",
+            "SKIPPED",
+            start,
+            "invalid gh GraphQL JSON: mergeQueue must be an object",
+        )
 
-    raw_nodes = ((mq.get("entries") or {}).get("nodes")) or []
-    entries = sorted(raw_nodes, key=lambda n: n.get("position") if isinstance(n.get("position"), int) else 0)
-    if not entries:
+    entries_conn = mq.get("entries")
+    raw_nodes = entries_conn.get("nodes") if isinstance(entries_conn, dict) else None
+    if raw_nodes is None:
+        raw_nodes = []
+    if not isinstance(raw_nodes, list):
+        return _result(
+            "merge_queue",
+            "SKIPPED",
+            start,
+            "invalid gh GraphQL JSON: entries.nodes must be a list",
+        )
+
+    warnings: list[str] = []
+    valid_nodes = [n for n in raw_nodes if isinstance(n, dict)]
+    dropped_nodes = len(raw_nodes) - len(valid_nodes)
+    if dropped_nodes:
+        warnings.append(f"ignored {dropped_nodes} malformed mergeQueue entry/entries")
+    if not valid_nodes:
+        if dropped_nodes:
+            return _result(
+                "merge_queue",
+                "SKIPPED",
+                start,
+                f"malformed mergeQueue entries ({dropped_nodes} invalid)",
+                {"repo": f"{owner}/{repo_name}", "branch": branch, "entries": []},
+                warnings,
+            )
         return _result(
             "merge_queue",
             "PASS",
@@ -660,22 +730,28 @@ def check_merge_queue(
             {"repo": f"{owner}/{repo_name}", "branch": branch, "entries": []},
         )
 
+    entries = sorted(valid_nodes, key=lambda n: n.get("position") if isinstance(n.get("position"), int) and not isinstance(n.get("position"), bool) else 0)
+
     # Batch-fetch missing MQ headCommits in one call.
     missing_oids: list[str] = []
     for node in entries:
-        pr_node = node.get("pullRequest") or {}
-        entry_pr = pr_node.get("number")
-        entry_oid = (node.get("headCommit") or {}).get("oid") or pr_node.get("headRefOid") or ""
+        raw_pr = node.get("pullRequest")
+        pr_node = raw_pr if isinstance(raw_pr, dict) else {}
+        raw_hc = node.get("headCommit")
+        hc_node = raw_hc if isinstance(raw_hc, dict) else {}
+        entry_pr = _valid_pr_number(pr_node.get("number"))
+        mq_oid = _valid_oid(hc_node.get("oid"))
+        pr_head_oid = _valid_oid(pr_node.get("headRefOid"))
+        entry_oid = mq_oid or pr_head_oid
         if pr is not None and entry_pr == pr:
             continue
-        if entry_oid == head_oid or pr_node.get("headRefOid") == head_oid:
+        if entry_oid == head_oid or pr_head_oid == head_oid:
             continue
         if entry_oid and not _commit_exists_locally(repo_root, entry_oid):
             missing_oids.append(entry_oid)
     _fetch_missing_commits(repo_root, sorted(set(missing_oids)))
 
     results: list[dict[str, Any]] = []
-    warnings: list[str] = []
     seen_conflict_files: set[str] = set()
     has_conflict = False
     has_fail = False
@@ -685,13 +761,17 @@ def check_merge_queue(
     for node in entries:
         pos = node.get("position")
         state = node.get("state")
-        pr_node = node.get("pullRequest") or {}
-        entry_pr = pr_node.get("number")
-        entry_title = pr_node.get("title") or ""
-        mq_oid = (node.get("headCommit") or {}).get("oid") or ""
-        pr_head_oid = pr_node.get("headRefOid") or ""
+        raw_pr = node.get("pullRequest")
+        pr_node = raw_pr if isinstance(raw_pr, dict) else {}
+        raw_hc = node.get("headCommit")
+        hc_node = raw_hc if isinstance(raw_hc, dict) else {}
+        entry_pr = _valid_pr_number(pr_node.get("number"))
+        raw_title = pr_node.get("title")
+        entry_title = raw_title if isinstance(raw_title, str) else ""
+        mq_oid = _valid_oid(hc_node.get("oid"))
+        pr_head_oid = _valid_oid(pr_node.get("headRefOid"))
 
-        if (pr is not None and entry_pr == pr) or mq_oid == head_oid or pr_head_oid == head_oid:
+        if (pr is not None and entry_pr == pr) or (mq_oid and mq_oid == head_oid) or (pr_head_oid and pr_head_oid == head_oid):
             results.append({
                 "position": pos,
                 "pr": entry_pr,
@@ -717,7 +797,7 @@ def check_merge_queue(
                 warnings.append(
                     f"MQ PR #{entry_pr}: headCommit {mq_oid[:9]} unavailable; simulated against PR head {pr_head_oid[:9]}"
                 )
-            elif isinstance(entry_pr, int):
+            elif entry_pr is not None:
                 fetched = _fetch_pr_head(repo_root, entry_pr)
                 if fetched:
                     target_oid = fetched
@@ -732,7 +812,11 @@ def check_merge_queue(
 
         if not target_oid or not _commit_exists_locally(repo_root, target_oid):
             skipped_count += 1
-            reason = f"commit {(mq_oid or pr_head_oid)[:9] or 'unknown'} unavailable locally and fetch failed"
+            reason = (
+                f"commit {(mq_oid or pr_head_oid)[:9]} unavailable locally and fetch failed"
+                if (mq_oid or pr_head_oid)
+                else "invalid or missing commit OID"
+            )
             warnings.append(f"MQ PR #{entry_pr}: {reason}")
             results.append({
                 "position": pos,

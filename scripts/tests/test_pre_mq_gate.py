@@ -401,6 +401,115 @@ class PreMqGateTests(unittest.TestCase):
             self.assertEqual(res["status"], "SKIPPED")
             self.assertTrue(res["warnings"])
 
+    def test_p1_fetch_oid_injection_and_separator_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head = _init_repo(repo, remote_url="https://github.com/acme/demo.git")
+            valid_oid = "a" * 40
+            valid_sha256 = "b" * 64
+            malicious = "--upload-pack=/bin/echo_pwn_probe"
+
+            with mock.patch.object(gate, "_run", return_value=(0, "", "", None)) as run_mock:
+                # Only malicious/invalid OIDs -> git fetch is never even invoked.
+                gate._fetch_missing_commits(repo, [malicious, "not-a-sha", "abc123", f"{valid_oid}\n"])
+                run_mock.assert_not_called()
+
+                # Valid OIDs alongside malicious input -> filtered + `--` separator inserted.
+                gate._fetch_missing_commits(repo, [malicious, valid_oid, valid_sha256])
+                run_mock.assert_called_once()
+                cmd = run_mock.call_args.args[0]
+                self.assertIn("--", cmd)
+                sep = cmd.index("--")
+                self.assertEqual(cmd[sep + 1 :], [valid_oid, valid_sha256])
+
+                # _fetch_pr_head rejects bool/non-positive PRs and uses `--`.
+                run_mock.reset_mock()
+                self.assertIsNone(gate._fetch_pr_head(repo, True))  # type: ignore[arg-type]
+                self.assertIsNone(gate._fetch_pr_head(repo, -1))
+                run_mock.assert_not_called()
+
+            # End-to-end via GraphQL MQ JSON: malicious headCommit.oid never reaches git fetch.
+            payload = {
+                "data": {
+                    "repository": {
+                        "mergeQueue": {
+                            "id": "MQ_1",
+                            "entries": {
+                                "nodes": [
+                                    {
+                                        "position": 1,
+                                        "state": "QUEUED",
+                                        "headCommit": {"oid": malicious},
+                                        "pullRequest": {"number": 77, "title": "Bad", "headRefOid": malicious},
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                }
+            }
+            fake_bin = Path(tmp) / "bin"
+            _write_exec(
+                fake_bin / "gh",
+                f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({payload!r}))\n",
+            )
+            env_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+            with (
+                mock.patch.dict(os.environ, {"PATH": env_path}),
+                mock.patch.object(gate, "_fetch_pr_head", return_value=None),
+            ):
+                res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+            self.assertEqual(res["status"], "SKIPPED")
+            self.assertIn("invalid or missing commit OID", res["details"]["entries"][0]["reason"])
+
+    def test_p1_abi_freeze_malformed_json_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            abi = root / "scripts" / "check_abi_freeze.py"
+            snap = root / "docs" / "abi" / "SYSCALL_ABI_V1_SNAPSHOT.json"
+            snap.parent.mkdir(parents=True)
+            snap.write_text("{}", encoding="utf-8")
+
+            cases = [
+                (0, {"summary": "oops"}, "FAIL", "summary must be an object"),
+                (1, {"violations": 42}, "FAIL", "exit 1"),
+                (1, {"violations": ["boom"]}, "FAIL", "boom"),
+                (1, {"violations": [None]}, "FAIL", "None"),
+            ]
+            for rc, payload, expected_status, expected_substr in cases:
+                _write_exec(
+                    abi,
+                    f"import json, sys\nprint(json.dumps({payload!r}))\nsys.exit({rc})\n",
+                )
+                res = gate.check_abi_freeze(root)
+                self.assertEqual(res["status"], expected_status, payload)
+                self.assertIn(expected_substr, res["summary"], payload)
+
+    def test_p1_mq_malformed_graphql_json_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head = _init_repo(repo, remote_url="https://github.com/acme/demo.git")
+            fake_bin = Path(tmp) / "bin"
+            env_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            cases = [
+                ({"errors": ["boom"]}, "SKIPPED", "boom"),
+                (["not", "a", "dict"], "SKIPPED", "expected object"),
+                ({"data": {"repository": {"mergeQueue": "bad"}}}, "SKIPPED", "mergeQueue must be an object"),
+                ({"data": {"repository": {"mergeQueue": {"entries": {"nodes": "bad"}}}}}, "SKIPPED", "entries.nodes must be a list"),
+                ({"data": {"repository": {"mergeQueue": {"entries": {"nodes": [None]}}}}}, "SKIPPED", "malformed mergeQueue entries"),
+                ({"data": {"repository": {"mergeQueue": {"entries": {"nodes": [{"position": True, "headCommit": "bad", "pullRequest": "bad"}]}}}}}, "SKIPPED", "invalid or missing commit OID"),
+            ]
+            for payload, expected_status, expected_substr in cases:
+                _write_exec(
+                    fake_bin / "gh",
+                    f"#!/usr/bin/env python3\nimport json\nprint(json.dumps({payload!r}))\n",
+                )
+                with mock.patch.dict(os.environ, {"PATH": env_path}):
+                    res = gate.check_merge_queue(repo, "origin/master", head, enabled=True, pr=None)
+                self.assertEqual(res["status"], expected_status, payload)
+                self.assertIn(expected_substr, res["summary"] if "entries" not in res["details"] or not res["details"]["entries"] else res["details"]["entries"][0].get("reason") or res["summary"], payload)
+
     def test_cli_json_human_and_no_hardcoded_paths(self) -> None:
         src = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("/Users/", src)
