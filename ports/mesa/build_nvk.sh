@@ -31,7 +31,7 @@ if ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/nvk_sexos_
     src/nouveau/vulkan/nvk_sexos_draw_check src/nouveau/vulkan/nvk_sexos_window_check \
     src/nouveau/vulkan/nvk_sexos_scene_check src/nouveau/vulkan/nvk_sexos_swapchain_check \
     src/nouveau/vulkan/nvk_sexos_rayquery_check src/nouveau/vulkan/nvk_sexos_rtpipe_check \
-    src/nouveau/vulkan/nvk_sexos_ttu_check > "$out/nvk-link.log" 2>&1; then
+    src/nouveau/vulkan/nvk_sexos_ttu_check src/nouveau/vulkan/nvk_sexos_late_check > "$out/nvk-link.log" 2>&1; then
     echo "NVK for SexOS links into programs:"
     ls -l "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_link_check" \
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_device_check" \
@@ -42,7 +42,8 @@ if ninja -C "$out/mesa-build" -k 0 -j "${JOBS:-4}" src/nouveau/vulkan/nvk_sexos_
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_swapchain_check" \
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_rayquery_check" \
           "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_rtpipe_check" \
-          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_ttu_check"
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_ttu_check" \
+          "$out/mesa-build/src/nouveau/vulkan/nvk_sexos_late_check"
     # The program loader refuses code holding WRPKRU/XRSTOR bytes
     # (scripts/key_bytes.py). A call displacement can make them by chance, so
     # relink any program that has them with lld's section shuffle until clean.
