@@ -305,7 +305,7 @@ pub fn reserve_arena(pkey: u8) -> (u64, usize) {
 pub fn arena_leaf(va: u64, pkey: u8) -> Option<u64> {
     static MAKE: spin::Mutex<()> = spin::Mutex::new(());
     if let Some(leaf) = existing_leaf_address(va) { return Some(leaf); }
-    let _held = MAKE.lock();
+    let _held = crate::smp::tlb_spin_lock(&MAKE);
     let hhdm = crate::HHDM_REQUEST.response()?.offset;
     // Present, writable, user: the leaf alone decides access and carries the key.
     // A row on the shared key is kept apart by its spans' user bit, set only in its own
