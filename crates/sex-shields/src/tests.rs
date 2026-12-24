@@ -552,3 +552,93 @@ fn check_zero_alloc_on_mixed_case_long_urls_and_exceptions() {
     });
     assert_eq!(allocs, 0, "Engine::check allocated {} times on mixed-case/long/exception cases", allocs);
 }
+
+#[test]
+fn repeated_token_dos_is_linear_and_zero_alloc() {
+    // P1-1 regression: 20 KiB URLs repeating matching tokens must run in <5ms with 0 heap allocs.
+    let e_glob = engine("/banner/*/img^");
+    let mut banner_url = String::from("https://x.com");
+    for _ in 0..2500 { banner_url.push_str("/banner/"); }
+    assert!(banner_url.len() >= 20_000);
+
+    let e_starter = engine(STARTER_LIST);
+    let mut ads_url = String::from("https://x.com");
+    for _ in 0..4000 { ads_url.push_str("/ads/"); }
+    assert!(ads_url.len() >= 20_000);
+
+    let page = "https://news.example/";
+    let ((v1, v2, elapsed), allocs) = count_allocs(|| {
+        let t0 = std::time::Instant::now();
+        let v1 = e_glob.check(&Request { url: &banner_url, page, kind: Kind::Image });
+        let v2 = e_starter.check(&Request { url: &ads_url, page, kind: Kind::Script });
+        (v1, v2, t0.elapsed())
+    });
+    assert_eq!(v1, Verdict::Pass);
+    assert_eq!(v2, Verdict::Pass);
+    assert_eq!(allocs, 0, "20 KiB repeated-token checks must allocate 0 times");
+    assert!(
+        elapsed < std::time::Duration::from_millis(5),
+        "20 KiB repeated-token DoS checks took {:?} (must be <5ms)",
+        elapsed
+    );
+
+    // Ensure unanchored `*` and end-anchored `|` still match accurately with Kraus glob.
+    let mut banner_hit = banner_url.clone();
+    banner_hit.push_str("img?ok=1");
+    assert!(blocked(&e_glob, &banner_hit, page, Kind::Image));
+    let e_end = engine("swf|");
+    assert!(blocked(&e_end, "https://x.com/swf.swf", page, Kind::Object));
+    assert!(!blocked(&e_end, "https://x.com/swf.swf?q=1", page, Kind::Object));
+}
+
+#[test]
+fn duplicate_badfilter_across_lists_does_not_underflow() {
+    // P1-2 regression: repeated $badfilter across add_list calls must not double-decrement counts.network.
+    let mut e = Engine::new();
+    e.add_list("||ads.net^$script\n||ads.net^$script,badfilter");
+    assert_eq!(e.counts().network, 0);
+    e.add_list("||ads.net^$script,badfilter");
+    assert_eq!(e.counts().network, 0);
+    assert!(!blocked(&e, "https://ads.net/a.js", "https://site.org/", Kind::Script));
+
+    e.add_list("||tracker.example^\n||other.example^");
+    assert_eq!(e.counts().network, 2);
+    e.add_list("||tracker.example^$badfilter");
+    assert_eq!(e.counts().network, 1);
+    e.add_list("||tracker.example^$badfilter");
+    assert_eq!(e.counts().network, 1);
+    assert!(!blocked(&e, "https://tracker.example/x", "https://site.org/", Kind::Script));
+    assert!(blocked(&e, "https://other.example/x", "https://site.org/", Kind::Script));
+}
+
+#[test]
+fn trailing_dot_fqdn_and_audit_p2_edge_cases() {
+    // P2-1: trailing-dot FQDN must not bypass ||domain.tld^ pure-domain blocking.
+    let e = engine(STARTER_LIST);
+    let page = "https://news.example/";
+    assert!(blocked(&e, "https://doubleclick.net./ad.js", page, Kind::Script));
+    assert!(blocked(&e, "https://googleads.g.doubleclick.net./pagead/id", page, Kind::Xhr));
+    assert!(!blocked(&e, "https://notdoubleclick.net./ad.js", page, Kind::Script));
+
+    // P2-2: leading `*` after `||` or `|` anchor must be preserved.
+    let e_wild = engine("||*ads.example.com^\n|*evil.com/");
+    assert!(blocked(&e_wild, "https://myads.example.com/x", page, Kind::Script));
+    assert!(blocked(&e_wild, "https://evil.com/x", page, Kind::Script));
+
+    // P2-3: combined $document,elemhide preserves both $document and $elemhide effects.
+    let e_doc = engine("||ads.net^\n@@||site.com^$document,elemhide\n@@||other.com^$document,generichide");
+    assert_eq!(e_doc.page_exceptions("https://site.com/"), (true, true, false));
+    assert_eq!(e_doc.page_exceptions("https://other.com/"), (true, true, true));
+    assert!(!blocked(&e_doc, "https://ads.net/x.js", "https://site.com/", Kind::Script));
+
+    // P2-4: comma-separated generic cosmetic selectors must not key solely on the first selector.
+    assert_eq!(selector_key(".ad, .banner"), None);
+    let e_cos = engine("##.ad, .banner");
+    let h = e_cos.hidden("https://news.example/", &|c| c == "banner", &|_| false);
+    assert_eq!(h, vec![".ad, .banner"]);
+
+    // P3-1: $all blocking rule never blocks Kind::Document.
+    let e_all = engine("||bad.example^$all");
+    assert!(!blocked(&e_all, "https://bad.example/", page, Kind::Document));
+    assert!(blocked(&e_all, "https://bad.example/a.js", page, Kind::Script));
+}
