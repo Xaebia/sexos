@@ -1,0 +1,31 @@
+# Needs the NVIDIA entry (`boot once nvidia`), the GPU service up, and Mesa's
+# nvk_sexos_late_check in the image as the program nvk_late. Runs about 35 s; move the
+# mouse over its window during the last 15 s for the source=shell line.
+name = "pr-late-steering"
+about = "Late steering: queued frames take mouse samples made after their submit, the picture matches, and the shown sample is younger than without the latch."
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run nvk_late"
+wait = 60
+
+[[step]]
+send = "hw nvk.late"
+wait = 6
+expect = ['\[nvk\.late\] complete ok=1 page=1']
+forbid = ['stopped step=']
+
+[[step]]
+send = "hw shell.late_input"
+wait = 6
+expect = ['\[shell\.late_input\] rows=33 status=0x0']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

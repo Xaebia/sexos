@@ -65,17 +65,11 @@ pub const STRICT_SYSTEM_FONTS: &[&str] = &[
     "serif",
 ];
 
-/// GREASE brand templates rotated deterministically by major browser version.
-const GREASE_BRANDS: &[&str] = &[
-    "Not(A:Brand",
-    "Not/A)Brand",
-    "Not;A=Brand",
-    "Not_A Brand",
-    "Not?A_Brand",
-];
+/// Chromium GREASE delimiter characters rotated deterministically by major browser version.
+const GREASE_CHARS: &[char] = &[' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
 
-/// GREASE version strings rotated deterministically by major browser version.
-const GREASE_VERSIONS: &[&str] = &["99", "24", "8"];
+/// Chromium GREASE version strings rotated deterministically by major browser version.
+const GREASE_VERSIONS: &[&str] = &["8", "99", "24"];
 
 // ===========================================================================
 // 0. Origin & Structured-Field Helpers
@@ -113,7 +107,11 @@ impl Origin {
             .find(['/', '?', '#'])
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
-        if authority.is_empty() {
+        if authority.is_empty()
+            || authority
+                .bytes()
+                .any(|b| b == b'\\' || b <= b' ' || b == 0x7f)
+        {
             return None;
         }
         // Strip optional userinfo (`user:pass@`).
@@ -128,11 +126,19 @@ impl Origin {
         let (host_raw, port_opt) = if hostport.starts_with('[') {
             let close = hostport.find(']')?;
             let host_part = &hostport[..=close];
+            let inner = &host_part[1..host_part.len() - 1];
+            if inner.is_empty()
+                || !inner
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            {
+                return None;
+            }
             let tail = &hostport[close + 1..];
             if tail.is_empty() {
                 (host_part, None)
             } else if let Some(port_str) = tail.strip_prefix(':') {
-                let p = port_str.parse::<u16>().ok()?;
+                let p = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
                 (host_part, Some(p))
             } else {
                 return None;
@@ -140,15 +146,31 @@ impl Origin {
         } else if let Some(colon) = hostport.rfind(':') {
             let host_part = &hostport[..colon];
             let port_str = &hostport[colon + 1..];
-            let p = port_str.parse::<u16>().ok()?;
+            let p = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
             (host_part, Some(p))
         } else {
             (hostport, None)
         };
 
-        if host_raw.is_empty() || host_raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        if host_raw.is_empty()
+            || host_raw.starts_with('.')
+            || host_raw.contains("..")
+            || (!host_raw.starts_with('[')
+                && host_raw
+                    .bytes()
+                    .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')))
+        {
             return None;
         }
+        // Allow at most one trailing DNS root dot and canonicalize it away.
+        let host_canon = if let Some(stripped) = host_raw.strip_suffix('.') {
+            if stripped.is_empty() || stripped.ends_with('.') {
+                return None;
+            }
+            stripped
+        } else {
+            host_raw
+        };
 
         let default_port = match scheme.as_str() {
             "https" | "wss" => 443,
@@ -156,13 +178,13 @@ impl Origin {
             _ => 0,
         };
         let port = port_opt.unwrap_or(default_port);
-        if port == 0 && port_opt.is_none() {
+        if port == 0 {
             return None;
         }
 
         Some(Self {
             scheme,
-            host: host_raw.to_ascii_lowercase(),
+            host: host_canon.to_ascii_lowercase(),
             port,
         })
     }
@@ -170,6 +192,22 @@ impl Origin {
     /// Returns `true` if this origin uses the `https` scheme.
     pub fn is_https(&self) -> bool {
         self.scheme == "https"
+    }
+
+    /// Returns `true` if this origin is potentially trustworthy (W3C Secure Contexts):
+    /// `https://`, or `http://` targeting `localhost`, `*.localhost`, `127.0.0.1`, or `[::1]`.
+    pub fn is_trustworthy(&self) -> bool {
+        if self.is_https() {
+            return true;
+        }
+        if self.scheme != "http" {
+            return false;
+        }
+        let host = self.host.strip_suffix('.').unwrap_or(&self.host);
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "127.0.0.1"
+            || host == "[::1]"
     }
 
     /// Returns `true` if `self` and `other` share the exact same `(scheme, host, port)`.
@@ -210,9 +248,9 @@ fn sf_quote(value: &str) -> String {
 /// A brand/version pair formatted in `Sec-CH-UA` and `Sec-CH-UA-Full-Version-List`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrandVersion {
-    /// Brand display name (e.g. `"Chromium"`, `"Kaleidoscope"`, or GREASE `"Not(A:Brand"`).
+    /// Brand display name (e.g. `"Chromium"`, `"Google Chrome"`, or GREASE `"Not/A)Brand"`).
     pub brand: String,
-    /// Significant (major) or full version string (e.g. `"130"` or `"130.0.6723.0"`).
+    /// Significant (major) or full version string (e.g. `"159"` or `"159.0.8154.112"`).
     pub version: String,
 }
 
@@ -250,6 +288,10 @@ pub enum ClientHint {
     SecChUaModel,
     /// High-entropy: OS platform version (`Sec-CH-UA-Platform-Version`).
     SecChUaPlatformVersion,
+    /// High-entropy: 32-bit emulation on 64-bit OS (`Sec-CH-UA-WoW64`).
+    SecChUaWow64,
+    /// High-entropy: device form factors (`Sec-CH-UA-Form-Factors`).
+    SecChUaFormFactors,
 }
 
 impl ClientHint {
@@ -261,12 +303,14 @@ impl ClientHint {
     ];
 
     /// All high-entropy hints requiring HTTPS + `Accept-CH` opt-in.
-    pub const HIGH_ENTROPY: [ClientHint; 5] = [
+    pub const HIGH_ENTROPY: [ClientHint; 7] = [
         ClientHint::SecChUaFullVersionList,
         ClientHint::SecChUaArch,
         ClientHint::SecChUaBitness,
         ClientHint::SecChUaModel,
         ClientHint::SecChUaPlatformVersion,
+        ClientHint::SecChUaWow64,
+        ClientHint::SecChUaFormFactors,
     ];
 
     /// Canonical HTTP header name for this hint.
@@ -280,6 +324,8 @@ impl ClientHint {
             Self::SecChUaBitness => "Sec-CH-UA-Bitness",
             Self::SecChUaModel => "Sec-CH-UA-Model",
             Self::SecChUaPlatformVersion => "Sec-CH-UA-Platform-Version",
+            Self::SecChUaWow64 => "Sec-CH-UA-WoW64",
+            Self::SecChUaFormFactors => "Sec-CH-UA-Form-Factors",
         }
     }
 
@@ -295,6 +341,8 @@ impl ClientHint {
             "sec-ch-ua-bitness" => Some(Self::SecChUaBitness),
             "sec-ch-ua-model" => Some(Self::SecChUaModel),
             "sec-ch-ua-platform-version" => Some(Self::SecChUaPlatformVersion),
+            "sec-ch-ua-wow64" => Some(Self::SecChUaWow64),
+            "sec-ch-ua-form-factors" => Some(Self::SecChUaFormFactors),
             _ => None,
         }
     }
@@ -321,6 +369,8 @@ impl ClientHint {
             Self::SecChUaBitness => Some(PolicyFeature::ChUaBitness),
             Self::SecChUaModel => Some(PolicyFeature::ChUaModel),
             Self::SecChUaPlatformVersion => Some(PolicyFeature::ChUaPlatformVersion),
+            Self::SecChUaWow64 => Some(PolicyFeature::ChUaWow64),
+            Self::SecChUaFormFactors => Some(PolicyFeature::ChUaFormFactors),
             Self::SecChUa | Self::SecChUaMobile | Self::SecChUaPlatform => None,
         }
     }
@@ -423,58 +473,80 @@ impl AcceptChStore {
     }
 }
 
-/// User-Agent Client Hints generator with GREASE brand rotation and privacy gating.
+/// User-Agent Client Hints generator with Chromium GREASE brand rotation and privacy gating.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserAgentHints {
-    /// Primary browser brand name (e.g. `"Kaleidoscope"`).
+    /// Primary browser brand name (e.g. `"Google Chrome"`).
     pub brand: String,
-    /// Browser major version (e.g. `130`).
+    /// Browser major version (e.g. [`crate::identity::CHROME_MAJOR`]).
     pub major_version: u32,
-    /// Full browser version string (e.g. `"130.0.6723.0"`).
+    /// Full browser version string (e.g. [`crate::identity::CHROME_FULL`]).
     pub full_version: String,
     /// Compatibility engine brand (e.g. `"Chromium"`).
     pub engine_brand: String,
     /// Whether the device is mobile (`?1` vs `?0`).
     pub mobile: bool,
-    /// Operating system platform (`"SexOS"`, `"macOS"`, `"Linux"`, etc.).
+    /// Operating system platform (`"Linux"` for Linux-compat profiles).
     pub platform: String,
-    /// Operating system platform version (`"1.0.0"`).
+    /// Operating system platform version (`""` on Linux desktop per Chromium spec).
     pub platform_version: String,
-    /// CPU architecture (`"arm"` or `"x86"`).
+    /// CPU architecture (`"x86"` on `x86_64`).
     pub arch: String,
     /// CPU bitness (`"64"` or `"32"`).
     pub bitness: String,
     /// Device model (`""` on desktop).
     pub model: String,
-    /// Rotation index controlling deterministic GREASE brand & version selection.
+    /// Rotation seed controlling deterministic Chromium GREASE brand & permutation order.
     pub grease_seed: u32,
+    /// Whether running 32-bit emulation on 64-bit OS (`?0` on Linux desktop).
+    pub wow64: bool,
+    /// Device form factors (e.g. `["Desktop"]`).
+    pub form_factors: Vec<String>,
 }
 
 impl Default for UserAgentHints {
     fn default() -> Self {
-        Self {
-            brand: "Kaleidoscope".to_string(),
-            major_version: 130,
-            full_version: "130.0.6723.0".to_string(),
-            engine_brand: "Chromium".to_string(),
-            mobile: false,
-            platform: "SexOS".to_string(),
-            platform_version: "1.0.0".to_string(),
-            arch: "arm".to_string(),
-            bitness: "64".to_string(),
-            model: String::new(),
-            grease_seed: 0,
-        }
+        crate::identity::IdentityProfile::LinuxCompat
+            .user_agent_hints()
+            .expect("LinuxCompat always provides coherent Client Hints")
     }
 }
 
 impl UserAgentHints {
-    /// Compute the deterministic GREASE brand/version pair for this configuration.
-    ///
-    /// When `grease_seed == 0`, yields `"Not(A:Brand";v="99"`.
+    /// Coherent reduced Linux x86 64-bit defaults derived from [`crate::identity`] constants.
+    pub(crate) fn linux_compat_defaults() -> Self {
+        Self {
+            brand: "Google Chrome".to_string(),
+            major_version: crate::identity::CHROME_MAJOR,
+            full_version: crate::identity::CHROME_FULL.to_string(),
+            engine_brand: "Chromium".to_string(),
+            mobile: false,
+            platform: "Linux".to_string(),
+            platform_version: String::new(),
+            arch: "x86".to_string(),
+            bitness: "64".to_string(),
+            model: String::new(),
+            grease_seed: crate::identity::CHROME_MAJOR,
+            wow64: false,
+            form_factors: alloc::vec!["Desktop".to_string()],
+        }
+    }
+
+    /// Emit only the 3 low-entropy Client Hint headers (`Sec-CH-UA`, `-Mobile`, `-Platform`).
+    pub fn low_entropy_headers(&self) -> Vec<(String, String)> {
+        ClientHint::LOW_ENTROPY
+            .iter()
+            .copied()
+            .map(|hint| (hint.header_name().to_string(), self.format_hint_value(hint)))
+            .collect()
+    }
+
+    /// Compute the deterministic Chromium GREASE brand/version pair for this configuration.
     pub fn grease_brand(&self) -> BrandVersion {
         let idx = self.grease_seed as usize;
-        let brand = GREASE_BRANDS[idx % GREASE_BRANDS.len()];
+        let c1 = GREASE_CHARS[idx % GREASE_CHARS.len()];
+        let c2 = GREASE_CHARS[(idx + 1) % GREASE_CHARS.len()];
+        let brand = format!("Not{}A{}Brand", c1, c2);
         let version = GREASE_VERSIONS[idx % GREASE_VERSIONS.len()];
         BrandVersion::new(brand, version)
     }
@@ -496,19 +568,20 @@ impl UserAgentHints {
         Self::permute_brands(self.grease_seed, grease, engine, primary)
     }
 
+    /// Chromium's deterministic 3-brand permutation order (`seed % 6`).
     fn permute_brands(
         seed: u32,
-        a: BrandVersion,
-        b: BrandVersion,
-        c: BrandVersion,
+        grease: BrandVersion,
+        engine: BrandVersion,
+        primary: BrandVersion,
     ) -> Vec<BrandVersion> {
         match seed % 6 {
-            0 => alloc::vec![a, b, c],
-            1 => alloc::vec![b, a, c],
-            2 => alloc::vec![b, c, a],
-            3 => alloc::vec![c, a, b],
-            4 => alloc::vec![a, c, b],
-            _ => alloc::vec![c, b, a],
+            0 => alloc::vec![grease, engine, primary],
+            1 => alloc::vec![grease, primary, engine],
+            2 => alloc::vec![engine, grease, primary],
+            3 => alloc::vec![engine, primary, grease],
+            4 => alloc::vec![primary, grease, engine],
+            _ => alloc::vec![primary, engine, grease],
         }
     }
 
@@ -539,6 +612,19 @@ impl UserAgentHints {
             ClientHint::SecChUaBitness => sf_quote(&self.bitness),
             ClientHint::SecChUaModel => sf_quote(&self.model),
             ClientHint::SecChUaPlatformVersion => sf_quote(&self.platform_version),
+            ClientHint::SecChUaWow64 => {
+                if self.wow64 {
+                    "?1".to_string()
+                } else {
+                    "?0".to_string()
+                }
+            }
+            ClientHint::SecChUaFormFactors => self
+                .form_factors
+                .iter()
+                .map(|f| sf_quote(f))
+                .collect::<Vec<_>>()
+                .join(", "),
         }
     }
 
@@ -584,7 +670,11 @@ impl UserAgentHints {
         document_policy: Option<&PermissionsPolicy>,
         shield_level: ShieldLevel,
     ) -> Vec<(String, String)> {
-        let mut headers = Vec::with_capacity(8);
+        let mut headers = Vec::with_capacity(10);
+
+        if !request_origin.is_trustworthy() {
+            return headers;
+        }
 
         for hint in ClientHint::LOW_ENTROPY {
             headers.push((hint.header_name().to_string(), self.format_hint_value(hint)));
@@ -655,6 +745,10 @@ pub enum PolicyFeature {
     ChUaModel,
     /// `ch-ua-platform-version`
     ChUaPlatformVersion,
+    /// `ch-ua-wow64`
+    ChUaWow64,
+    /// `ch-ua-form-factors`
+    ChUaFormFactors,
 }
 
 impl PolicyFeature {
@@ -675,6 +769,8 @@ impl PolicyFeature {
             Self::ChUaBitness => "ch-ua-bitness",
             Self::ChUaModel => "ch-ua-model",
             Self::ChUaPlatformVersion => "ch-ua-platform-version",
+            Self::ChUaWow64 => "ch-ua-wow64",
+            Self::ChUaFormFactors => "ch-ua-form-factors",
         }
     }
 
@@ -696,6 +792,8 @@ impl PolicyFeature {
             "ch-ua-bitness" => Some(Self::ChUaBitness),
             "ch-ua-model" => Some(Self::ChUaModel),
             "ch-ua-platform-version" => Some(Self::ChUaPlatformVersion),
+            "ch-ua-wow64" => Some(Self::ChUaWow64),
+            "ch-ua-form-factors" => Some(Self::ChUaFormFactors),
             _ => None,
         }
     }
@@ -1360,26 +1458,31 @@ mod tests {
     #[test]
     fn grease_sec_ch_ua_formatting_and_rotation() {
         let mut hints = UserAgentHints::default();
-        assert_eq!(hints.grease_brand(), BrandVersion::new("Not(A:Brand", "99"));
+        // Default delegates to IdentityProfile::LinuxCompat (CHROME_MAJOR = 159).
+        assert_eq!(hints.grease_brand(), BrandVersion::new("Not/A)Brand", "8"));
 
         let sec_ch_ua = hints.format_hint_value(ClientHint::SecChUa);
         assert_eq!(
             sec_ch_ua,
-            "\"Not(A:Brand\";v=\"99\", \"Chromium\";v=\"130\", \"Kaleidoscope\";v=\"130\""
+            "\"Chromium\";v=\"159\", \"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\""
         );
         assert_eq!(hints.format_hint_value(ClientHint::SecChUaMobile), "?0");
         assert_eq!(
             hints.format_hint_value(ClientHint::SecChUaPlatform),
-            "\"SexOS\""
+            "\"Linux\""
+        );
+        assert_eq!(
+            hints.format_hint_value(ClientHint::SecChUaPlatformVersion),
+            "\"\""
         );
 
         // Rotating grease_seed changes both GREASE brand/version and permutation order.
-        hints.grease_seed = 1;
-        assert_eq!(hints.grease_brand(), BrandVersion::new("Not/A)Brand", "24"));
+        hints.grease_seed = 160;
+        assert_eq!(hints.grease_brand(), BrandVersion::new("Not)A;Brand", "99"));
         let rotated = hints.format_hint_value(ClientHint::SecChUa);
         assert_eq!(
             rotated,
-            "\"Chromium\";v=\"130\", \"Not/A)Brand\";v=\"24\", \"Kaleidoscope\";v=\"130\""
+            "\"Google Chrome\";v=\"159\", \"Not)A;Brand\";v=\"99\", \"Chromium\";v=\"159\""
         );
     }
 
@@ -1409,19 +1512,30 @@ mod tests {
         // After HTTPS Accept-CH opt-in, requested high-entropy hints are included.
         assert!(store.record_accept_ch(
             &https_origin,
-            "Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Model"
+            "Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Model, Sec-CH-UA-WoW64, Sec-CH-UA-Form-Factors"
         ));
         let opted = hints.build_request_headers(&https_origin, &https_origin, &store, None);
-        assert_eq!(find_header(&opted, "Sec-CH-UA-Arch"), Some("\"arm\""));
+        assert_eq!(find_header(&opted, "Sec-CH-UA-Arch"), Some("\"x86\""));
         assert_eq!(find_header(&opted, "Sec-CH-UA-Bitness"), Some("\"64\""));
         assert_eq!(find_header(&opted, "Sec-CH-UA-Model"), Some("\"\""));
+        assert_eq!(find_header(&opted, "Sec-CH-UA-WoW64"), Some("?0"));
+        assert_eq!(
+            find_header(&opted, "Sec-CH-UA-Form-Factors"),
+            Some("\"Desktop\"")
+        );
         assert!(find_header(&opted, "Sec-CH-UA-Full-Version-List")
             .unwrap()
-            .contains("\"Kaleidoscope\";v=\"130.0.6723.0\""));
+            .contains(&format!("\"Google Chrome\";v=\"{}\"", crate::identity::CHROME_FULL)));
 
-        // Non-HTTPS requests never receive high-entropy hints.
+        // Plain remote HTTP requests never receive Client Hints.
         let insecure = hints.build_request_headers(&http_origin, &http_origin, &store, None);
-        assert_eq!(insecure.len(), 3);
+        assert!(insecure.is_empty());
+
+        // Potentially trustworthy loopback HTTP receives low-entropy hints only.
+        let loopback = Origin::parse("http://localhost:3000").unwrap();
+        let loopback_headers = hints.build_request_headers(&loopback, &loopback, &store, None);
+        assert_eq!(loopback_headers.len(), 3);
+        assert!(find_header(&loopback_headers, "Sec-CH-UA-Arch").is_none());
     }
 
     #[test]
@@ -1449,7 +1563,7 @@ mod tests {
             "ch-ua-arch=(self \"https://cdn.thirdparty.net\"), ch-ua-bitness=(self)",
         );
         let cdn_headers = hints.build_request_headers(&doc, &cdn, &store, Some(&policy));
-        assert_eq!(find_header(&cdn_headers, "Sec-CH-UA-Arch"), Some("\"arm\""));
+        assert_eq!(find_header(&cdn_headers, "Sec-CH-UA-Arch"), Some("\"x86\""));
         assert!(find_header(&cdn_headers, "Sec-CH-UA-Bitness").is_none());
 
         let tracker_headers = hints.build_request_headers(&doc, &tracker, &store, Some(&policy));
