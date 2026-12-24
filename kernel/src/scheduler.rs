@@ -983,10 +983,10 @@ pub unsafe fn wait_for_message_ticks(regs_ptr:*const crate::interrupts::SyscallR
 /// Called for both user and kernel timer frames. BOOT inventory reads and
 /// atomic wake/admission only: no domain registry lock or context-frame edit.
 pub fn poll_self_wait_deadlines(now:u64){
-    WAKE_NEXT[0].swap(u64::MAX, AR);
+    WAKE_NEXT[0].swap(u64::MAX, Ordering::AcqRel);
     SELF_WAIT_TASKS.visit(|task|unsafe{
         if let Some(deadline)=(*task).wait_deadline.take_due(now){
-            (*task).wake_hint.store(0, L);
+            (*task).wake_hint.store(0, Ordering::Release);
             let n=TIMER_WAKES.fetch_add(1,Ordering::Relaxed)+1;
             let (log,own)=self_wait_sample(n,&TASK_WAKES,(*task).id);
             if log{serial_println!("[scheduler.self_wait.expired] task={} deadline={} now={} count={} task_count={}",(*task).id,deadline,now,n,own);}
@@ -994,8 +994,8 @@ pub fn poll_self_wait_deadlines(now:u64){
             // arm if another lane has meanwhile resumed and waited again.
             wake_owned_thread(task);
         } else {
-            let h = (*task).wake_hint.load(A);
-            if h > now { WAKE_NEXT[0].fetch_min(h, AR); }
+            let h = (*task).wake_hint.load(Ordering::Acquire);
+            if h > now { WAKE_NEXT[0].fetch_min(h, Ordering::AcqRel); }
         }
     });
 }
@@ -1058,7 +1058,7 @@ pub fn unpark_for_call(task_ptr: *mut Task) {
 pub static DONATIONS: AtomicU64 = AtomicU64::new(0);
 pub fn unpark_thread(task_ptr: *mut Task) {
     if task_ptr.is_null() { return; }
-    unsafe { (*task_ptr).wake_hint.store(0, L); }
+    unsafe { (*task_ptr).wake_hint.store(0, Ordering::Release); }
     unsafe { (*task_ptr).wait_deadline.cancel(); }
     wake_owned_thread(task_ptr);
 }

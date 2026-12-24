@@ -20,6 +20,7 @@ macro_rules! serial_println {
 pub struct Task {
     state: TaskOwnership,
     wait_deadline: self_wait::Deadline,
+    wake_hint: AtomicU64,
 }
 impl Task {
     fn attached() -> Box<Self> {
@@ -30,6 +31,7 @@ impl Task {
         Box::new(Self {
             state,
             wait_deadline: self_wait::Deadline::new(),
+            wake_hint: AtomicU64::new(0),
         })
     }
 }
@@ -135,6 +137,12 @@ mod interrupts {
         pub rax: u64,
     }
 }
+mod tsc_deadline {
+    use super::*;
+    pub fn sync_ticks() -> u64 {
+        interrupts::TICKS.load(Ordering::Relaxed)
+    }
+}
 mod syscalls {
     use super::*;
     pub static MAPPED: AtomicU64 = AtomicU64::new(0);
@@ -159,9 +167,11 @@ mod scheduler {
     pub(super) use crate::self_wait;
     pub(super) fn unpark_thread(task: *mut Task) {
         unsafe {
+            (*task).wake_hint.store(0, Ordering::Release);
             (*task).state.wake();
         }
     }
+    pub(super) fn record_wake_tick(_: u64, _: bool) {}
     pub(super) fn purge_handoff_for_task(_: *mut Task) {}
     #[derive(Debug, PartialEq)]
     pub enum Switch {

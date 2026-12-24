@@ -121,6 +121,7 @@ mod scheduler {
     pub struct Task {
         pub id: u64,
         pub wait_deadline: self_wait::Deadline,
+        pub wake_hint: AtomicU64,
     }
 
     impl Task {
@@ -128,11 +129,13 @@ mod scheduler {
             Self {
                 id,
                 wait_deadline: self_wait::Deadline::new(),
+                wake_hint: AtomicU64::new(0),
             }
         }
     }
 
     pub static SELF_WAIT_TASKS: self_wait::BootInventory<Task, 2> = self_wait::BootInventory::new();
+    static WAKE_NEXT: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
     static TIMER_WAKES: AtomicU64 = AtomicU64::new(0);
     static TASK_WAKES: () = ();
 
