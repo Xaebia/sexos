@@ -185,6 +185,8 @@ class TetherHost(unittest.TestCase):
                         continue
                     while b'\n' in buf:
                         line, buf = buf.split(b'\n', 1)
+                        if line.startswith(b'tether id '):
+                            continue  # the host tells every new connection its id first
                         got.append(line)
                         kind = line.split()[1]
                         answer = {b'key': b'ok key', b'type': b'ok type', b'click': b'error button the screen is locked'}[kind]
