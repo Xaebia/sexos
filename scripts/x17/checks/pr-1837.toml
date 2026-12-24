@@ -1,0 +1,19 @@
+# PR 1837: Files answers every app-permissions call (x17 v644: Kaleidoscope's second ask hung).
+# Run with PR 1587 (calls) in the same image: its capture asks Files for Kaleidoscope's entry.
+name = "pr-1837"
+about = "app-permissions asks from any program are answered; no ask hangs"
+proof = "P3"
+
+# the capture path asked and got its answer
+[[step]]
+send = "hw web.capture.perm"
+wait = 6
+expect = ['\[web\.capture\.perm\] cam=\d mic=\d']
+forbid = ['(?i)panic', 'app\.permissions\.timeout']
+
+# Files refused nothing it owed and lost no answer
+[[step]]
+send = "hw files.fs.reply"
+wait = 6
+expect = []
+forbid = ['(?i)panic', 'files\.fs\.reply\.lost', 'pdx\.reply\.denied.*reason=no_obligation']
