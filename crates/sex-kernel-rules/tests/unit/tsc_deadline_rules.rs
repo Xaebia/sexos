@@ -3,7 +3,14 @@
 use super::*;
 use core::sync::atomic::Ordering;
 
-fn is_avail(s: &TscDeadlineState) -> bool { s.0[3].load(Ordering::Acquire) != 0 }
+fn is_avail(s: &TscDeadlineState) -> bool { s.ro.0[3].load(Ordering::Acquire) != 0 }
+
+#[test]
+fn cache_line_separation_eliminates_ro_rw_false_sharing() {
+    assert_eq!(core::mem::align_of::<Line<4>>(), 64);
+    assert_eq!(core::mem::align_of::<Line<5>>(), 64);
+    assert!(core::mem::offset_of!(TscDeadlineState, rw) >= 64);
+}
 
 #[test]
 fn capability_gate_requires_all_three_invariants() {
@@ -24,7 +31,7 @@ fn capability_gate_requires_all_three_invariants() {
 
     s.init_caps(true, true, 1_000, 2_304_000_000);
     assert!(is_avail(&s));
-    assert_eq!(s.0[3].load(Ordering::Acquire) / 1_000, 2_304_000);
+    assert_eq!(s.ro.0[3].load(Ordering::Acquire) / 1_000, 2_304_000);
 }
 
 #[test]
@@ -32,7 +39,7 @@ fn fallback_path_returns_atomic_ticks_and_counts() {
     let s = TscDeadlineState::new();
     assert_eq!(s.ticks_now(9_999_999, 42), 42);
     assert_eq!(s.ticks_now(10_000_000, 43), 43);
-    assert_eq!(s.0[8].load(Ordering::Relaxed), 2);
+    assert_eq!(s.rw.0[4].load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -53,7 +60,7 @@ fn ticks_now_is_monotonic_and_accurate_across_huge_uptime() {
     let high = s.ticks_now(boot + hundred_days_cycles, 0);
     assert_eq!(s.ticks_now(boot + hundred_days_cycles - 10_000_000, 0), high);
     assert_eq!(s.ticks_now(0, 0), high);
-    assert_eq!(s.0[8].load(Ordering::Relaxed), 0);
+    assert_eq!(s.rw.0[4].load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -93,7 +100,7 @@ fn plan_arm_never_loses_wake_and_handles_disarm_past_and_wrap() {
 
     // u64::MAX disarms cleanly (returns None -> write 0 to MSR 0x6E0).
     assert_eq!(s.plan_arm(1_000_000, DISARM_DEADLINE), None);
-    assert_eq!(s.0[6].load(Ordering::Relaxed), 1);
+    assert_eq!(s.rw.0[2].load(Ordering::Relaxed), 1);
 
     // Past deadline (deadline <= now) clamps to now + MIN_ARM_CYCLES, never 0.
     assert_eq!(s.plan_arm(1_000_000, 500_000), Some(1_000_000 + MIN_ARM_CYCLES));
@@ -107,10 +114,42 @@ fn plan_arm_never_loses_wake_and_handles_disarm_past_and_wrap() {
     // Far-future deadline passes through untouched.
     assert_eq!(s.plan_arm(1_000_000, 5_000_000), Some(5_000_000));
 
-    // Near u64::MAX wrap: saturates to u64::MAX (non-zero, never wraps to 0!).
-    let target = s.plan_arm(u64::MAX - 10, u64::MAX - 5).unwrap();
-    assert!(target >= u64::MAX - 5 && target != 0);
-    assert_eq!(s.0[5].load(Ordering::Relaxed), 7);
+    // Near u64::MAX wrap: strictly clamped to 1..=DISARM_DEADLINE - 1 (never 0, never u64::MAX!).
+    for &(now, next) in &[(u64::MAX - 10, u64::MAX - 5), (u64::MAX, u64::MAX - 1), (u64::MAX, 0)] {
+        let target = s.plan_arm(now, next).unwrap();
+        assert!(target != 0 && target != DISARM_DEADLINE, "now={now} next={next} target={target}");
+        assert_eq!(target, DISARM_DEADLINE - 1);
+    }
+    assert_eq!(s.rw.0[1].load(Ordering::Relaxed), 9);
+}
+
+#[test]
+fn disarm_then_ipi_wake_ensure_armed_restores_preemption_tick() {
+    let s = TscDeadlineState::new();
+    let armed_slot = AtomicU64::new(0);
+
+    // Unavailable state: ensure_armed (force=false) and arm_next_tick (force=true) are no-ops.
+    assert_eq!(s.arm_tick(&armed_slot, 1_000_000, false), None);
+    assert_eq!(s.arm_tick(&armed_slot, 1_000_000, true), None);
+
+    let hz = 2_000_000_000u64; // 2_000_000 cycles/ms
+    s.init_caps(true, true, 0, hz);
+
+    // Disarm core before deep idle (ARMED slot becomes 0).
+    assert_eq!(s.plan_arm(1_000_000, DISARM_DEADLINE), None);
+    armed_slot.store(0, Ordering::Relaxed);
+
+    // IPI wakes disarmed core at t = 5_000_000 -> ensure_armed MUST re-arm next 1 ms tick!
+    let rearmed = s.arm_tick(&armed_slot, 5_000_000, false).expect("disarmed core must re-arm on IPI wake");
+    assert_eq!(rearmed, 5_000_000 + 2_000_000);
+    assert!(rearmed != 0 && rearmed != DISARM_DEADLINE);
+    armed_slot.store(rearmed, Ordering::Relaxed);
+
+    // Subsequent IPI on already-armed core is a zero-MSR-write no-op; forced tick re-arms.
+    assert_eq!(s.arm_tick(&armed_slot, 5_100_000, false), None);
+    assert_eq!(s.arm_tick(&armed_slot, 5_100_000, true), Some(5_100_000 + 2_000_000));
+    assert_eq!(s.rw.0[1].load(Ordering::Relaxed), 2);
+    assert_eq!(s.rw.0[2].load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -135,7 +174,7 @@ fn coalesce_deadline_snaps_sleepers_onto_shared_beat() {
 
     // Telemetry counts only actual coalesced shifts (the 3 snapped sleepers above).
     assert_eq!(s.coalesce(20_000_000, 1_000_000, beat), 20_000_000); // already on beat
-    assert_eq!(s.0[7].load(Ordering::Relaxed), 3);
+    assert_eq!(s.rw.0[3].load(Ordering::Relaxed), 3);
 }
 
 #[test]

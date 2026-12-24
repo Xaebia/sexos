@@ -34,7 +34,8 @@ pub fn init_apic(rsdp_addr: u64, physical_memory_offset: VirtAddr) {
     if let Some(mcfg) = platform.tables.find_table::<Mcfg>() {
         let mut regs = PCI_REGIONS.lock();
         for r in mcfg.entries() {
-            let (s, bs, be, ba) = (r.pci_segment_group, r.bus_number_start, r.bus_number_end, r.base_address);
+            let (s, bs) = (r.pci_segment_group, r.bus_number_start);
+            let (be, ba) = (r.bus_number_end, r.base_address);
             serial_println!("APIC: Found PCI Region (Segment {s}, Bus {bs}-{be}, Phys {ba:#x})");
             regs.push(SexPciRegion { segment: s, bus_start: bs, bus_end: be, phys_addr: ba as usize });
         }
@@ -51,14 +52,16 @@ pub fn init_apic(rsdp_addr: u64, physical_memory_offset: VirtAddr) {
     let mut io_apics = IO_APICS.lock();
     for io in info.io_apics.iter() {
         serial_println!("APIC: Found I/O APIC {} at {:#x}", io.id, io.address);
-        io_apics.push(IoApicInfo { id: io.id, address: io.address, global_system_interrupt_base: io.global_system_interrupt_base });
+        let (id, address, base) = (io.id, io.address, io.global_system_interrupt_base);
+        io_apics.push(IoApicInfo { id, address, global_system_interrupt_base: base });
     }
 
     let mut iso_map = ISO_OVERRIDES.lock();
     for i in info.interrupt_source_overrides.iter() {
         let gsi = i.global_system_interrupt;
         if (gsi as usize) < 256 {
-            let (src, al, lv) = (i.isa_source, matches!(i.polarity, Polarity::ActiveLow), matches!(i.trigger_mode, TriggerMode::Level));
+            let (src, al) = (i.isa_source, matches!(i.polarity, Polarity::ActiveLow));
+            let lv = matches!(i.trigger_mode, TriggerMode::Level);
             iso_map[gsi as usize] = Some(IsoOverride { isa_source: src, gsi, active_low: al, level_triggered: lv });
             serial_println!("APIC: ISO GSI {gsi} <- ISA {src} (active_low={al}, level={lv})");
         }
@@ -70,15 +73,13 @@ pub unsafe fn map_irq(irq: u8, vector: u8, dest_lapic_id: u8, physical_memory_of
     let (io_apics, iso_map) = (IO_APICS.lock(), ISO_OVERRIDES.lock());
     let gsi = (irq < 16).then(|| iso_map.iter().flatten().find(|o| o.isa_source == irq))
         .flatten().map_or(irq as u32, |o| o.gsi);
-    let io = io_apics.iter()
-        .find(|io| (io.global_system_interrupt_base..io.global_system_interrupt_base + 24).contains(&gsi))
-        .or_else(|| io_apics.first())
-        .expect("APIC: No suitable I/O APIC found");
+    let io = io_apics.iter().find(|io| { let b = io.global_system_interrupt_base; gsi >= b && gsi < b + 24 })
+        .or_else(|| io_apics.first()).expect("APIC: No suitable I/O APIC found");
 
     let sel = (physical_memory_offset + io.address as u64).as_u64() as *mut u32;
     let idx = 0x10 + (gsi - io.global_system_interrupt_base) * 2;
-    let low = vector as u32 | iso_map.get(gsi as usize).and_then(|o| *o)
-        .map_or(0, |o| ((o.active_low as u32) << 13) | ((o.level_triggered as u32) << 15));
+    let bits = iso_map.get(gsi as usize).and_then(|o| *o).map_or(0, |o| ((o.active_low as u32) << 13) | ((o.level_triggered as u32) << 15));
+    let low = vector as u32 | bits;
     for (reg, val) in [(idx, low), (idx + 1, (dest_lapic_id as u32) << 24)] {
         sel.write_volatile(reg);
         sel.offset(4).write_volatile(val);
@@ -88,11 +89,12 @@ pub unsafe fn map_irq(irq: u8, vector: u8, dest_lapic_id: u8, physical_memory_of
 
 /// Switches this core's Local APIC timer LVT (`0x320`) into TSC-Deadline mode (`0b10 << 17`)
 /// for `vector`, ordered with `MFENCE` before any `WRMSR(0x6E0)` per Intel SDM Vol. 3A.
+/// Checks local `CPUID 0x01.ECX[24]` on each core to avoid `#GP` on mismatched APs.
 pub fn enable_tsc_deadline_mode(vector: u8) -> bool {
     let p = lapic();
-    if p.is_null() || !td::available() { return false; }
-    unsafe { wr(p, 0x320, LVT_MODE_TSC_DEADLINE | vector as u32); core::arch::x86_64::_mm_mfence(); }
-    true
+    let ok = !p.is_null() && td::available() && core::arch::x86_64::__cpuid(1).ecx & (1 << 24) != 0;
+    if ok { unsafe { wr(p, 0x320, LVT_MODE_TSC_DEADLINE | vector as u32); core::arch::x86_64::_mm_mfence(); } }
+    ok
 }
 
 /// Initializes the LAPIC timer (Vector 0x20): uses `IA32_TSC_DEADLINE` when supported
@@ -143,22 +145,23 @@ pub struct CpuClocks {
 pub fn cpu_clocks() -> CpuClocks {
     use core::arch::x86_64::__cpuid;
     let (v, l1) = (__cpuid(0), __cpuid(1));
+    let inv = __cpuid(0x8000_0000).eax >= 0x8000_0007 && (__cpuid(0x8000_0007).edx & (1 << 8) != 0);
     let mut out = CpuClocks {
-        crystal_hz: None, tsc_hz: None,
-        hypervisor: l1.ecx & (1 << 31) != 0,
-        tsc_deadline: l1.ecx & (1 << 24) != 0,
-        invariant_tsc: __cpuid(0x8000_0000).eax >= 0x8000_0007 && (__cpuid(0x8000_0007).edx & (1 << 8) != 0),
+        crystal_hz: None, tsc_hz: None, hypervisor: l1.ecx & (1 << 31) != 0,
+        tsc_deadline: l1.ecx & (1 << 24) != 0, invariant_tsc: inv,
     };
     if (v.ebx, v.edx, v.ecx) != (0x756e_6547, 0x4965_6e69, 0x6c65_746e) || v.eax < 0x15 { return out; }
     let l15 = __cpuid(0x15);
     let (den, num) = (l15.eax as u64, l15.ebx as u64);
-    let base_hz = (v.eax >= 0x16).then(|| (__cpuid(0x16).eax & 0xFFFF) as u64 * 1_000_000).unwrap_or(0);
+    let base = (v.eax >= 0x16).then(|| (__cpuid(0x16).eax & 0xFFFF) as u64 * 1_000_000).unwrap_or(0);
     let mdl = ((l1.eax >> 4) & 0xF) | ((l1.eax >> 12) & 0xF0);
-    out.crystal_hz = if l15.ecx != 0 { Some(l15.ecx as u64) }
-        else if den != 0 && num != 0 && base_hz != 0 { Some(base_hz * den / num) }
-        else if (l1.eax >> 8) & 0xF == 6 && matches!(mdl, 0x4E | 0x5E | 0x8E | 0x9E) { Some(24_000_000) }
-        else { None };
-    out.tsc_hz = match out.crystal_hz { Some(c) if den != 0 && num != 0 => Some(c * num / den), _ => (base_hz != 0).then_some(base_hz) };
+    out.crystal_hz = match l15.ecx {
+        c if c != 0 => Some(c as u64),
+        _ if den != 0 && num != 0 && base != 0 => Some(base * den / num),
+        _ if (l1.eax >> 8) & 0xF == 6 && matches!(mdl, 0x4E | 0x5E | 0x8E | 0x9E) => Some(24_000_000),
+        _ => None,
+    };
+    out.tsc_hz = out.crystal_hz.filter(|_| den != 0 && num != 0).map(|c| c * num / den).or((base != 0).then_some(base));
     out
 }
 
