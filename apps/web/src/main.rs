@@ -137,6 +137,7 @@ struct TickState {
     js_due: Option<u64>,
     poll_seen: u64,
     poll_same: u32,
+    js_dirty: bool,
 }
 
 /// How soon to look at downloads again. Every 2 ms while bytes are coming; once nothing
@@ -420,7 +421,6 @@ struct Browser {
     timer: Option<u64>,
     /// Per-document JS timer deadline and download-poll backoff (independent of `tabs.rs`).
     tick_states: Vec<TickState>,
-    js_dirty: bool,
     last_poll_same: u32,
     /// When each CSS animation on the page started.
     timeline: sex_html::Timeline,
@@ -962,6 +962,7 @@ impl Browser {
             if let Some(script) = self.doc.script() { let _ = script.dispatch(&alloc::format!("frameload\t{node}")); }
             // Its handler may have sent the page elsewhere, taking its frames.
             if self.after_script(true) && self.url != base { return; }
+            self.timers_changed();
         }
     }
 
@@ -982,6 +983,7 @@ impl Browser {
                 self.enter(i);
                 if let Some(script) = self.doc.script() { let _ = script.dispatch(&alloc::format!("message\tparent\t{top_origin}\t{data}")); }
                 self.after_script(true);
+                self.timers_changed();
                 self.leave(i);
                 web_record!("[web.message] down node={} bytes={}", to, data.len());
                 any = true;
@@ -998,6 +1000,7 @@ impl Browser {
                     any = true;
                     // The page may have gone elsewhere, taking its frames.
                     if self.after_script(true) && self.url != top_url { return; }
+                    self.timers_changed();
                 }
             }
             if !any { break; }
@@ -1111,6 +1114,7 @@ impl Browser {
             self.relayout();
             if let Some(script) = self.doc.script() { let _ = script.dispatch("resize"); }
             self.after_script(false);
+            self.timers_changed();
         }
         self.draw();
     }
@@ -2405,7 +2409,11 @@ impl Browser {
     /// when it changed the page. Returns true if it drew.
     #[inline(never)]
     fn after_script(&mut self, draw: bool) -> bool {
-        self.js_dirty = true;
+        self.after_script_inner(draw, true)
+    }
+
+    fn after_script_inner(&mut self, draw: bool, mark_dirty: bool) -> bool {
+        if mark_dirty { self.mark_js_dirty(); }
         self.media_requests();
         self.capture_requests();
         let doc = self.doc.get();
@@ -2504,6 +2512,8 @@ impl Browser {
             || doc.dom.descendants(sex_html::dom::Dom::ROOT).into_iter().any(|i| doc.dom.tag(i) == Some("style") && doc.dom.text_content(i).contains(":hover"));
         self.page = sex_html::layout::layout_in(&doc.dom, &styles, self.view.0, self.view.1, &self.fonts);
         sex_web::svg::draw_inline(&self.page, &doc.dom, &styles, &mut self.fonts);
+        let boxes_changed = doc.rects.len() != self.page.boxes.len()
+            || doc.rects.iter().zip(self.page.boxes.iter()).any(|(a, b)| *a != b.map(|r| (r[0], r[1], r[2], r[3])));
         doc.set_boxes(&self.page.boxes);
         doc.set_layers(&self.page.layers);
         doc.set_pointer_styles(&styles);
@@ -2517,6 +2527,13 @@ impl Browser {
             self.timer = Some(sex_pdx::get_ticks());
         }
         self.next_frame();
+        if boxes_changed {
+            if let Some(script) = self.doc.script() {
+                if script.dispatch("layout").unwrap_or(0) != 0 {
+                    self.timers_changed();
+                }
+            }
+        }
     }
 
     // Transport can wake the browser every two milliseconds. Sample CSS at its own
@@ -2554,6 +2571,20 @@ impl Browser {
         self.tick_states.push(state);
     }
 
+    fn mark_js_dirty(&mut self) {
+        let owner = self.doc.get_ref().owner();
+        let mut s = self.tick_state(owner).unwrap_or(TickState { owner, ..Default::default() });
+        s.js_dirty = true;
+        self.save_tick_state(s);
+    }
+
+    fn clear_js_dirty(&mut self, owner: u64) {
+        if let Some(mut s) = self.tick_state(owner) {
+            s.js_dirty = false;
+            self.save_tick_state(s);
+        }
+    }
+
     fn poll_snapshot(&self) -> (bool, bool, bool, u32, u64) {
         let asked = self.media_asked;
         let waiting = self.media.iter().any(|m| m.state == media::State::Waiting);
@@ -2570,7 +2601,11 @@ impl Browser {
             let seed = (why as u64).wrapping_mul(1_000_003).wrapping_add(self.pictures.waiting.len() as u64);
             self.fetch_going.iter().map(|(_, ex)| mark(ex))
                 .chain(self.pictures.going.iter().map(|g| mark(&g.3)))
-                .chain(self.media_loads.iter().map(|l| mark(&l.ex)))
+                .chain(self.media_loads.iter().map(|l| {
+                    mark(&l.ex)
+                        .wrapping_mul(31)
+                        .wrapping_add(l.body.borrow().bytes.len() as u64)
+                }))
                 .fold(seed, |a, m| a.wrapping_mul(1_000_003).wrapping_add(m))
         } else { 0 };
         (loading, waiting, asked, why, seen)
@@ -2583,9 +2618,12 @@ impl Browser {
         let entry_asks = {
             let d = self.doc.get_ref();
             !d.fetches.is_empty() || !d.modules_wanted.is_empty() || !d.classic_scripts.is_empty()
-                || !d.media.is_empty() || !d.media_bytes.is_empty() || !d.ws_asks.is_empty()
+                || !d.picture_asks.is_empty() || !d.media.is_empty() || !d.media_bytes.is_empty()
+                || !d.ws_asks.is_empty()
         };
-        let entry_js_dirty = core::mem::take(&mut self.js_dirty);
+        let entry_owner = self.doc.get_ref().owner();
+        let entry_js_dirty = self.tick_state(entry_owner).is_some_and(|s| s.js_dirty);
+        if entry_js_dirty { self.clear_js_dirty(entry_owner); }
         self.ws_asks();
         self.serve_imports();
         self.serve_fetches();
@@ -2617,8 +2655,9 @@ impl Browser {
         let prev = self.tick_state(owner);
         let (prev_timer, prev_js_due, prev_seen) = prev.map_or((None, None, None), |s| (s.timer, s.js_due, Some(s.poll_seen)));
         let (mut poll_seen, mut poll_same) = prev.map_or((0, 0), |s| (s.poll_seen, s.poll_same));
-        let post_js_dirty = core::mem::take(&mut self.js_dirty);
-        let (pre_loading, pre_waiting, pre_asked, pre_why, pre_seen) = self.poll_snapshot();
+        let post_js_dirty = prev.is_some_and(|s| s.js_dirty);
+        if post_js_dirty { self.clear_js_dirty(owner); }
+        let (_, _, pre_asked, _, pre_seen) = self.poll_snapshot();
         let now = sex_pdx::get_ticks();
         let js_due;
         if self.doc.script().is_some() {
@@ -2626,7 +2665,7 @@ impl Browser {
             let seen_changed = prev_seen.is_none_or(|p| p != pre_seen);
             let run_js = prev_js_due.is_some_and(|d| d <= now)
                 || external_timer || entry_dirty || entry_owed || entry_asks
-                || entry_js_dirty || post_js_dirty || scrolled || moved || anim_ran
+                || (owner == entry_owner && entry_js_dirty) || post_js_dirty || scrolled || moved || anim_ran
                 || pre_asked || self.doc.get_ref().dirty || self.layout_pacing.owed || seen_changed;
             if run_js {
                 // The page's timers run with the window still served (`serve_bar`). Both the
@@ -2648,8 +2687,7 @@ impl Browser {
                 self.timer = js_due;
                 self.next_frame();
                 if let Err(sex_js::Error::Trapped(why)) = next { web_record!("[web.script] trapped={}", why); self.doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", self.view, clock)); }
-                self.after_script(true);
-                self.js_dirty = false;
+                self.after_script_inner(true, false);
                 if self.doc.get_ref().owner() != owner { return; }
             } else {
                 js_due = prev_js_due;
@@ -2670,12 +2708,11 @@ impl Browser {
         let gap = if loading || waiting {
             poll_gap(seen, &mut poll_seen, &mut poll_same)
         } else {
-            let _ = (pre_loading, pre_waiting, pre_why);
             poll_seen = 0;
             poll_same = 0;
             2
         };
-        self.last_poll_same = poll_same;
+        if self.in_frame.is_none() && !self.visiting { self.last_poll_same = poll_same; }
         let wait_ms = if asked {
             Some(0)
         } else if loading || waiting {
@@ -2689,7 +2726,8 @@ impl Browser {
         }
         // Animated GIF and WebP pictures.
         if let Some(due) = pictures_next { self.timer = Some(self.timer.map_or(due, |t| t.min(due))); }
-        self.save_tick_state(TickState { owner, timer: self.timer, js_due, poll_seen, poll_same });
+        let js_dirty = self.tick_state(owner).is_some_and(|s| s.js_dirty);
+        self.save_tick_state(TickState { owner, timer: self.timer, js_due, poll_seen, poll_same, js_dirty });
     }
 
     /// Takes the page's `getUserMedia` calls and which devices its tracks still use.
@@ -3133,6 +3171,7 @@ impl Browser {
                 self.doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", self.view, clock));
                 return;
             }
+            self.mark_js_dirty();
         }
     }
 
@@ -3225,6 +3264,7 @@ impl Browser {
             head.get("content-type").unwrap_or(""), sex_pdx::get_ticks() - p.since);
         self.fetch_going[index].0.stream = Some(FetchStream { chunks: Default::default(), bytes: 0 });
         if let Err(sex_js::Error::Trapped(why)) = result { sex_pdx::serial_record!("[web.script] trapped={}", why); }
+        self.mark_js_dirty();
     }
 
     /// True when the transport has completed or failed and can be removed.
@@ -3249,14 +3289,17 @@ impl Browser {
         if end < 0 { exchange.cancel(&mut self.window); bytes.clear(); }
         if end != 0 || !bytes.is_empty() {
             let n = bytes.len();
+            let mut dispatched = false;
             if let Doc::Scripted(script) = &mut self.doc {
                 if n != 0 { script.page_mut().keep_body(p.id, 200, bytes); }
                 let _ = script.dispatch(&alloc::format!("fetchchunk\t{}\t{}\t{}", p.id, end, n));
+                dispatched = true;
             }
             if end != 0 || stream.bytes == n {
                 sex_pdx::serial_record!("[web.fetch.stream] id={} stage=body bytes={} end={} ticks={}",
                     p.id, stream.bytes, end, sex_pdx::get_ticks() - p.since);
             }
+            if dispatched { self.mark_js_dirty(); }
         }
         end != 0
     }
@@ -3658,6 +3701,7 @@ impl Browser {
             let msg = alloc::format!("pictures\n{}", told.join("\n"));
             if let Some(script) = self.doc.script() {
                 if let Err(sex_js::Error::Trapped(why)) = script.dispatch(&msg) { sex_pdx::serial_record!("[web.script] trapped={}", why); }
+                self.mark_js_dirty();
             }
         }
     }
@@ -3701,6 +3745,7 @@ impl Browser {
             self.doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", self.view, clock));
             return false;
         }
+        self.mark_js_dirty();
         true
     }
 
@@ -3742,7 +3787,10 @@ impl Browser {
     /// A handler may have set a timer without changing the page: ask for a tick now,
     /// which reports when the next one is due.
     fn timers_changed(&mut self) {
-        if matches!(self.doc, Doc::Scripted(_)) { self.timer = Some(sex_pdx::get_ticks()); }
+        if matches!(self.doc, Doc::Scripted(_)) {
+            self.timer = Some(sex_pdx::get_ticks());
+            self.mark_js_dirty();
+        }
     }
 
     #[inline(never)]
@@ -3797,7 +3845,7 @@ impl Browser {
 
     fn scroll_by(&mut self, dy: i32) {
         let next = (self.scroll + dy).clamp(0, self.max_scroll());
-        if next != self.scroll { self.scroll = next; self.draw(); }
+        if next != self.scroll { self.scroll = next; self.timers_changed(); self.draw(); }
     }
 
     /// Moves link focus forwards or back, scrolling it into view.
@@ -4297,7 +4345,7 @@ pub extern "C" fn _start() -> ! {
     let page = sex_html::render("", view.0, view.1, &fonts as &dyn Host);
     let doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", view, clock));
     let mut b = Browser { fullscreen_video: None, fullscreen_pending: None, fullscreen_gesture: false, fullscreen_active: false,
-        fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, tick_states: Vec::new(), js_dirty: false, last_poll_same: 0, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
+        fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, tick_states: Vec::new(), last_poll_same: 0, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_status: None, web_fonts: Vec::new(),
         shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new() };

@@ -2993,6 +2993,7 @@
       for (const sheet of list) sheetState.get(sheet).roots.delete(root);
       list.splice(0, list.length, ...next);
       for (const sheet of list) sheetState.get(sheet).roots.add(root);
+      ioDirty();
     }
     const methods = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin']);
     let proxy;
@@ -6262,14 +6263,22 @@
   // Watched elements are checked against the viewport on observe, scroll, resize,
   // DOM mutation, and picture arrival (not on a permanent 100 ms loop). Only elements
   // still awaiting their first layout retry up to 1 s before firing.
-  var ioAll = new Set(), ioSince = new WeakMap(), ioTimer = null;
+  var ioAll = new Set(), ioSince = new WeakMap(), ioTimer = null, ioTimerAt = Infinity;
   function ioMargin(m, w, h) {
     const p = String(m || '0px').trim().split(/\s+/).map((v, i) => { const n = parseFloat(v) || 0; return /%$/.test(v) ? n / 100 * (i % 2 ? w : h) : n; });
     const [t, r = t, b = t, l = r] = p;
     return { t, r, b, l };
   }
+  function ioSchedule(ms) {
+    const due = performance.now() + ms;
+    if (ioTimer !== null && ioTimerAt <= due) return;
+    if (ioTimer !== null) timers.delete(ioTimer);
+    ioTimerAt = due;
+    ioTimer = addTimer(ioSweep, ms, [], false);
+  }
   function ioSweep() {
     ioTimer = null;
+    ioTimerAt = Infinity;
     if (!ioAll.size) return;
     const vw = view(), W = +vw[0] || 0, Hh = +vw[1] || 0;
     // Before any layout (or without one, as in tests) entries go out at once.
@@ -6302,7 +6311,7 @@
       }
       if (out.length) { try { io._cb(out, io); } catch (e) { log(2, [e]); } }
     }
-    if (pending && !ioTimer) ioTimer = setTimeout(ioSweep, pendingWait);
+    if (pending) ioSchedule(pendingWait);
   }
   // Pages test 'isIntersecting' in IntersectionObserverEntry.prototype; without it
   // YouTube loads a polyfill that measures with documentElement.clientHeight and
@@ -6318,9 +6327,9 @@
     get time() { return this._i.time; }
     get isVisible() { return !!this._i.isVisible; }
   }
-  function ioSoon() { if (!ioTimer) ioTimer = setTimeout(ioSweep, 0); }
-  function ioDirty() { if (ioAll && ioAll.size) ioSoon(); }
-  function ioCancelIfEmpty() { if (!ioAll.size && ioTimer) { timers.delete(ioTimer); ioTimer = null; } }
+  function ioSoon() { ioSchedule(0); }
+  function ioDirty() { if (ioAll && ioAll.size) { ioSoon(); return true; } return false; }
+  function ioCancelIfEmpty() { if (!ioAll.size && ioTimer !== null) { timers.delete(ioTimer); ioTimer = null; ioTimerAt = Infinity; } }
   class IntersectionObserver {
     constructor(cb, opts) { this._cb = cb; this._els = new Map(); this.root = (opts && opts.root) || null; this.rootMargin = (opts && opts.rootMargin) || '0px'; this.thresholds = [].concat((opts && opts.threshold) || 0); }
     observe(el) {
@@ -6696,6 +6705,7 @@
       case 'flush': return 0;
       case 'tick': return runTimers(performance.now());
       case 'next-timer': return nextTimer();
+      case 'layout': return ioDirty() ? 1 : 0;
       case 'script-error': report(detail); return 0;
       case 'script-error-muted': log(2, ['Script error.']); notifyError(null, 'Script error.'); return 0;
       case 'fetchstart': fetchStart(+f[1], +f[2]); return 0;

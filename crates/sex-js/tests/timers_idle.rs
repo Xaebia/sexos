@@ -198,3 +198,133 @@ fn raf_does_not_fire_twice_within_16ms() {
     assert_eq!(js.dispatch("tick").unwrap(), 16);
     assert_eq!(eval_str(&mut js, "frames"), "2");
 }
+
+#[test]
+fn set_timeout_0_runs_while_raf_waits_remaining_ms() {
+    let mut js = make_doc("<html><body></body></html>", (800, 600));
+    js.eval(
+        "globalThis.raf = 0; globalThis.to = 0; \
+         requestAnimationFrame(() => { raf++; requestAnimationFrame(() => { raf++; }); });",
+        "mix.js",
+    )
+    .unwrap();
+
+    // First frame runs at t=0; next frame waits 16 ms.
+    assert_eq!(js.dispatch("tick").unwrap(), 16);
+    assert_eq!(eval_str(&mut js, "raf"), "1");
+
+    // At t=4 ms, schedule setTimeout(0). nextTimer must be 0, timer runs, rAF waits 12 ms.
+    set_now_ms(4);
+    js.eval("setTimeout(() => { to++; }, 0);", "t0.js").unwrap();
+    assert_eq!(next_timer(&mut js), 0);
+    assert_eq!(js.dispatch("tick").unwrap(), 12);
+    assert_eq!(eval_str(&mut js, "to + ',' + raf"), "1,1");
+}
+
+#[test]
+fn cancel_animation_frame_returns_minus_one() {
+    let mut js = make_doc("<html><body></body></html>", (800, 600));
+    js.eval("const id = requestAnimationFrame(() => {}); cancelAnimationFrame(id);", "c.js")
+        .unwrap();
+    assert_eq!(next_timer(&mut js), -1);
+    assert_eq!(js.dispatch("tick").unwrap(), -1);
+}
+
+#[test]
+fn io_dirty_preempts_pending_100ms_wait_timer_and_survives_wrapped_set_timeout() {
+    let mut js = make_doc(
+        "<html><body><div id='a'></div><div id='b'></div></body></html>",
+        (800, 600),
+    );
+    set_box(&mut js, "html", (0, 0, 800, 1200));
+    set_id_box(&mut js, "a", (0, 0, 0, 0));
+    set_id_box(&mut js, "b", (0, 10, 100, 50));
+
+    js.eval(
+        "window.setTimeout = () => 999999; \
+         globalThis.hits = []; \
+         globalThis.io = new IntersectionObserver(es => { for (const e of es) hits.push(e.target.id); }); \
+         io.observe(document.getElementById('a'));",
+        "preempt.js",
+    )
+    .unwrap();
+
+    // First sweep leaves a 100 ms pending retry for 0x0 #a.
+    assert_eq!(js.dispatch("tick").unwrap(), 100);
+    assert_eq!(eval_str(&mut js, "hits.join(',')"), "");
+
+    // Observing #b (or any ioDirty) must pull the pending 100 ms timer forward to 0 ms.
+    set_now_ms(10);
+    js.eval("io.observe(document.getElementById('b'));", "b.js").unwrap();
+    assert_eq!(next_timer(&mut js), 0);
+    assert_eq!(js.dispatch("tick").unwrap(), 100);
+    assert_eq!(eval_str(&mut js, "hits.join(',')"), "b");
+
+    // disconnect() cancels the private timer even though window.setTimeout was wrapped.
+    js.eval("io.disconnect();", "disc.js").unwrap();
+    assert_eq!(next_timer(&mut js), -1);
+}
+
+#[test]
+fn io_adopted_stylesheets_triggers_sweep() {
+    let mut js = make_doc("<html><body><div id='t'></div></body></html>", (800, 600));
+    set_box(&mut js, "html", (0, 0, 800, 1600));
+    set_id_box(&mut js, "t", (0, 900, 100, 50));
+
+    js.eval(
+        "globalThis.hits = []; \
+         const io = new IntersectionObserver(es => { for (const e of es) hits.push(e.isIntersecting ? 1 : 0); }); \
+         io.observe(document.getElementById('t'));",
+        "adopted.js",
+    )
+    .unwrap();
+    assert_eq!(js.dispatch("tick").unwrap(), -1);
+    assert_eq!(eval_str(&mut js, "hits.join(',')"), "0");
+
+    // Adopting a constructed sheet and replacing its rule both mark IO dirty.
+    set_id_box(&mut js, "t", (0, 50, 100, 50));
+    js.eval(
+        "globalThis.sheet = new CSSStyleSheet(); \
+         sheet.replaceSync('#t { top: 50px; }'); \
+         document.adoptedStyleSheets = [sheet];",
+        "adopt.js",
+    )
+    .unwrap();
+    assert_eq!(next_timer(&mut js), 0);
+    assert_eq!(js.dispatch("tick").unwrap(), -1);
+    assert_eq!(eval_str(&mut js, "hits.join(',')"), "0,1");
+
+    set_id_box(&mut js, "t", (0, 900, 100, 50));
+    js.eval("sheet.replaceSync('#t { top: 900px; }');", "replace.js").unwrap();
+    assert_eq!(next_timer(&mut js), 0);
+    assert_eq!(js.dispatch("tick").unwrap(), -1);
+    assert_eq!(eval_str(&mut js, "hits.join(',')"), "0,1,0");
+}
+
+#[test]
+fn layout_dispatch_returns_1_only_when_observing_and_schedules_sweep() {
+    let mut js = make_doc("<html><body><div id='t'></div></body></html>", (800, 600));
+    set_box(&mut js, "html", (0, 0, 800, 1600));
+    set_id_box(&mut js, "t", (0, 900, 100, 50));
+
+    // Without any IntersectionObserver, layout returns 0 and schedules nothing.
+    assert_eq!(js.dispatch("layout").unwrap(), 0);
+    assert_eq!(next_timer(&mut js), -1);
+
+    js.eval(
+        "globalThis.hits = []; \
+         const io = new IntersectionObserver(es => { for (const e of es) hits.push(e.isIntersecting ? 1 : 0); }); \
+         io.observe(document.getElementById('t'));",
+        "obs.js",
+    )
+    .unwrap();
+    assert_eq!(js.dispatch("tick").unwrap(), -1);
+    assert_eq!(eval_str(&mut js, "hits.join(',')"), "0");
+
+    // Host relayout updates boxes without JS mutation and dispatches "layout".
+    set_id_box(&mut js, "t", (0, 20, 100, 50));
+    assert_eq!(js.dispatch("layout").unwrap(), 1);
+    assert_eq!(next_timer(&mut js), 0);
+    assert_eq!(js.dispatch("tick").unwrap(), -1);
+    assert_eq!(eval_str(&mut js, "hits.join(',')"), "0,1");
+}
