@@ -80,6 +80,7 @@ compile_error!("NVK execution preflight requires a standalone diagnostic without
 
 extern crate alloc;
 mod reset;
+mod compositor;
 mod hdmi_probe;
 mod firmware_files;
 #[cfg(feature = "diagnostic-hdmi-scdc-readback")]
@@ -405,6 +406,16 @@ fn reply_or_reject(message: sex_pdx::PdxMessage) {
         } else {
             u64::MAX
         };
+        let _ = sex_pdx::pdx_reply(message.caller_pd, reply);
+        return;
+    }
+    if message.type_id == compositor::COMPOSITOR_OFFER_OP {
+        let reply = compositor::handle_offer(message);
+        let _ = sex_pdx::pdx_reply(message.caller_pd, reply);
+        return;
+    }
+    if message.type_id == compositor::COMPOSITOR_STATUS_OP {
+        let reply = compositor::status(message);
         let _ = sex_pdx::pdx_reply(message.caller_pd, reply);
         return;
     }
@@ -1524,6 +1535,7 @@ fn serve_until_release(
                 && m.arg1 != 0
                 && m.arg1 <= u64::from(u32::MAX)
             {
+                compositor::on_client_exit(m.arg0 as u32);
                 if let Some(rt) = nvk_rt.as_deref_mut() {
                     rt.owner_exit(session, bar0, m.arg0 as u32, m.arg1 as u32);
                     let count = rt.active_client_count().min(31) as u8;
