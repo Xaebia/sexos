@@ -185,7 +185,7 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     if os.name == "posix":
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     else:
         try:
@@ -1095,8 +1095,13 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant not allowed: {token}")
 
 
-def _validate_numeric_tree(obj: Any, path: str, allow_meta_strings: bool = False) -> str | None:
-    """Reject bool-as-int, null, and non-finite floats inside numeric metric containers."""
+def _validate_numeric_tree(
+    obj: Any,
+    path: str,
+    allow_meta_strings: bool = False,
+    depth: int = 0,
+) -> str | None:
+    """Reject bool-as-int, null, strings (except nested metric metadata keys), and non-finite floats."""
     if obj is None:
         return f"invalid null value at {path} (expected number)"
     if isinstance(obj, bool):
@@ -1106,22 +1111,30 @@ def _validate_numeric_tree(obj: Any, path: str, allow_meta_strings: bool = False
             return f"non-finite number at {path}"
         return None
     if isinstance(obj, str):
-        if allow_meta_strings:
-            return None
         return f"invalid string value at {path} (expected number)"
     if isinstance(obj, dict):
         for key, val in obj.items():
-            meta_ok = allow_meta_strings and key in _METRIC_STR_META_KEYS
+            meta_ok = allow_meta_strings and depth == 1 and key in _METRIC_STR_META_KEYS
             if meta_ok:
                 if not isinstance(val, str):
                     return f"invalid metadata value at {path}.{key} (expected string)"
                 continue
-            err = _validate_numeric_tree(val, f"{path}.{key}", allow_meta_strings=allow_meta_strings)
+            err = _validate_numeric_tree(
+                val,
+                f"{path}.{key}",
+                allow_meta_strings=allow_meta_strings,
+                depth=depth + 1,
+            )
             if err is not None:
                 return err
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            err = _validate_numeric_tree(item, f"{path}[{idx}]", allow_meta_strings=False)
+            err = _validate_numeric_tree(
+                item,
+                f"{path}[{idx}]",
+                allow_meta_strings=False,
+                depth=depth + 1,
+            )
             if err is not None:
                 return err
     return None
@@ -1145,6 +1158,7 @@ def _validate_comparison(comp: Any) -> str | None:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                 return f"malformed bench JSON output: 'comparison.{num_key}' must be a finite number"
 
+    failing_rows: list[str] = []
     rows = comp.get("rows")
     if rows is not None:
         if not isinstance(rows, list):
@@ -1152,6 +1166,15 @@ def _validate_comparison(comp: Any) -> str | None:
         for idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 return f"malformed bench JSON output: 'comparison.rows[{idx}]' must be an object"
+            rstatus = row.get("status")
+            if isinstance(rstatus, str) and rstatus.strip().upper() in {
+                "REGRESSION",
+                "REGRESSED",
+                "FAIL",
+                "FAILED",
+                "ERROR",
+            }:
+                failing_rows.append(str(row.get("metric") or f"rows[{idx}]"))
             for rkey, rval in row.items():
                 if rkey in _COMPARISON_NUMERIC_KEYS:
                     if isinstance(rval, bool) or not isinstance(rval, (int, float)) or not math.isfinite(rval):
@@ -1160,10 +1183,14 @@ def _validate_comparison(comp: Any) -> str | None:
     if comp["passed"] is False:
         if isinstance(regressed, list) and regressed:
             return f"bench regression: {', '.join(regressed)}"
+        if failing_rows:
+            return f"bench regression: {', '.join(failing_rows)}"
         return "bench reported comparison.passed=false"
 
     if isinstance(regressed, list) and regressed:
         return f"bench contradiction: comparison.passed=true with regressed_metrics={', '.join(regressed)}"
+    if failing_rows:
+        return f"bench contradiction: comparison.passed=true with failing row(s): {', '.join(failing_rows)}"
 
     return None
 

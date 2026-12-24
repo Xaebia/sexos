@@ -859,6 +859,18 @@ class PreMqGateTests(unittest.TestCase):
                     "{'comparison': {'passed': True, 'regressed_metrics': ['html_parse_us']}}",
                     "contradiction",
                 ),
+                (
+                    "{'comparison': {'passed': True, 'rows': [{'metric': 'query_us', 'status': 'REGRESSED'}]}}",
+                    "contradiction",
+                ),
+                (
+                    "{'comparison': {'passed': True, 'rows': [{'metric': 'layout_us', 'status': 'FAIL'}]}}",
+                    "layout_us",
+                ),
+                (
+                    "{'comparison': {'passed': True, 'rows': [{'metric': 'style_us', 'status': 'REGRESSION'}]}}",
+                    "style_us",
+                ),
             ):
                 _write_exec(pixel, f"import json\nprint(json.dumps({payload}))\n")
                 report = gate.run_gates(repo, base_ref="master", head_ref="feat", run_benches=True)
@@ -928,6 +940,11 @@ class PreMqGateTests(unittest.TestCase):
                 '{"metrics": {"frame_ms": true}}',
                 '{"metrics": {"frame_ms": null}}',
                 '{"metrics": {"html_parse_us": {"p50": null}}}',
+                '{"metrics": {"html_parse_us": {"p50": "slow"}}}',
+                '{"metrics": {"html_parse_us": {"extra_str": "bad"}}}',
+                '{"metrics": {"frame_ms": "oops"}}',
+                '{"metrics": {"frame_ms": "NaN"}}',
+                '{"metrics": {"unit": "us"}}',
                 '{"metrics": {"html_parse_us": {"samples": [1.0, null]}}}',
                 '{"frame_ms": false}',
                 '{"ok": 1}',
