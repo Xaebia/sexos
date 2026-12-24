@@ -42,14 +42,13 @@ pub fn natural_size(dom: &Dom, svg: NodeId) -> Option<(i32, i32)> {
     }
 }
 
-fn find_svg_root(dom: &Dom, node: NodeId) -> Option<NodeId> {
-    for &c in &dom.nodes[node].children {
-        if dom.tag(c) == Some("svg") {
-            return Some(c);
+fn find_svg_root(dom: &Dom, root: NodeId) -> Option<NodeId> {
+    let mut stack = alloc::vec![root];
+    while let Some(node) = stack.pop() {
+        if dom.tag(node) == Some("svg") {
+            return Some(node);
         }
-        if let Some(found) = find_svg_root(dom, c) {
-            return Some(found);
-        }
+        stack.extend(dom.nodes[node].children.iter().rev().copied());
     }
     None
 }
