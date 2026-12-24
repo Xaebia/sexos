@@ -26,6 +26,7 @@ extern crate self as sex_pdx;
 use std::sync::atomic::{{AtomicU64, AtomicUsize, Ordering}};
 
 pub mod system_stats {{
+    pub const SYS_STATS: u64 = 87;
     pub const OK: u64 = 0;
     pub const INVALID: u64 = 1;
     pub const NONE: u64 = 2;
