@@ -457,7 +457,8 @@ impl Highlighter {
             }
         }
         let mut st = self.starts[first];
-        let mut out = Vec::with_capacity(count);
+        let max_remaining_lines = text.len().saturating_sub(scanner.pos).saturating_add(1);
+        let mut out = Vec::with_capacity(count.min(max_remaining_lines));
         for offset in 0..count {
             let Some(l) = scanner.next_line() else { break; };
             let k = first + offset;
