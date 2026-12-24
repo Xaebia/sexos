@@ -77,7 +77,7 @@ fn record(index:usize)->&'static mut Record{unsafe{&mut *RECORDS.add(index)}}
 fn leaf(rec:&Record,page:usize)->*mut u64{unsafe{rec.leaves.add(page)}}
 fn virtual_page(index:usize,page:usize)->u64{ARENA+index as u64*SLICE+page as u64*PAGE}
 
-/// BOOT only: every domain, task and page table a record will ever use.
+/// BOOT only: every domain and task a record will ever use; page tables wait for first start.
 pub fn init(shell:u32){
     assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),crate::ipc::BootPhase::RegistryBuild as u8,"RECORDS_AFTER_BOOT");
     let free=crate::memory::allocator::debug_global_free_frames()*PAGE;
@@ -86,12 +86,11 @@ pub fn init(shell:u32){
     // no 512 MiB block left whole. Take the largest blocks there are, each a BOOT region.
     let frames=(pool_bytes/PAGE) as usize;
     let mut pool=alloc::vec::Vec::<u32>::with_capacity(frames);
-    let (mut chunk,mut physical,mut blocks)=(pool_bytes,0,0);
+    let (mut chunk,mut blocks)=(pool_bytes,0);
     while pool.len()<frames{
         let want=chunk.min((frames-pool.len()) as u64*PAGE);
         let Some(p)=crate::boot_memory::try_backing(want) else{
             assert!(chunk>2*1024*1024,"RECORDS_POOL_NO_FRAMES");chunk/=2;continue};
-        if physical==0{physical=p;}
         blocks+=1;
         for i in 0..want/PAGE{pool.push(((p+i*PAGE)/PAGE) as u32);}
     }
@@ -106,8 +105,7 @@ pub fn init(shell:u32){
         let task=Box::into_raw(Box::new(Task::with_kernel_stack(id,0,0,unsafe{&*pd},true,KSTACK_BYTES)));
         unsafe{(*pd).main_task.store(task,Ordering::Release);}
         crate::ipc::DOMAIN_REGISTRY.insert(id,pd);
-        let leaves=crate::boot_memory::reserve_table(virtual_page(index,0),RECORD_KEY,physical);
-        records.push(Record{pd,task,leaves,image_pages:0,state:State::Free,killed:false});
+        records.push(Record{pd,task,leaves:core::ptr::null_mut(),image_pages:0,state:State::Free,killed:false});
     }
     unsafe{RECORDS=records.leak().as_mut_ptr();}
     COUNT.store(count,Ordering::Release);
@@ -163,6 +161,7 @@ fn evict(){
 }
 /// Copy into a record's frames by its page table, as pages need not be contiguous.
 fn free_pages(rec:&mut Record){
+    if rec.leaves.is_null(){return}
     crate::world_snapshot::release(unsafe{(*rec.pd).id},rec.leaves);
     for_each_page(rec,|_,entry|unsafe{
         let value=core::ptr::read_volatile(entry);
@@ -178,6 +177,7 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
     let needed=image.segments[..image.count].iter().map(|s|(s.window+s.memory).div_ceil(PAGE)-s.window/PAGE).sum::<u64>() as usize+STACK_PAGES;
     if POOL_FREE.load(Ordering::Relaxed)<needed{return Err(2)}
     let base=virtual_page(index,0);
+    if rec.leaves.is_null(){rec.leaves=crate::boot_memory::arena_leaf(base,RECORD_KEY).ok_or(2u64)? as *mut u64;}
     rec.image_pages=last as u32;
     let key=(RECORD_KEY as u64)<<59;
     for segment in &image.segments[..image.count]{
