@@ -150,6 +150,17 @@ pub fn shootdown_covers_all() -> bool {
     crate::core_local::INITIALIZED_CORES.load(Ordering::Acquire) == tlb::COVERED.load(Ordering::Acquire).max(1)
 }
 
+/// Acquires `m` while answering TLB shootdowns, preventing AB-BA deadlocks when
+/// interrupts are off and another core waits for this core to answer an IPI.
+/// Precondition: caller runs with interrupts disabled (`IF=0`, e.g. syscall/fault/BOOT).
+pub(crate) fn tlb_spin_lock<T>(m: &'static spin::Mutex<T>) -> spin::MutexGuard<'static, T> {
+    loop {
+        if let Some(guard) = m.try_lock() { return guard; }
+        tlb::service();
+        core::hint::spin_loop();
+    }
+}
+
 pub mod tlb {
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     pub const VECTOR: u8 = 0xF0;
