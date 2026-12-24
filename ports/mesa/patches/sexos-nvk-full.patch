@@ -7365,6 +7365,22 @@ index d1cf0858c618d5cbbf9e507bbfbf58372c3bfa84..280185ab06769da3686eca3b690f98aa
     cpu_set_t cpuset;
  
     if (old_mask) {
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime/vk_acceleration_structure.c
+index 31d013d7845345a4df11f6b9b2582b6a47d133a6..42b3bba34e30a555c47407d92b2920342d4789a8 100644
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -310,6 +310,11 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
+    /* Make sure encode scratch space does not overlap the BVH. */
+    offset = MAX2(offset, encode_scratch_end);
+ 
++   /* vk_ir_instance_node holds a 64-bit address and its shaders load it as
++    * one: the hardware may fault when it is not 8-byte aligned.
++    */
++   offset = align(offset, 8);
++
+    state->scratch.ir_offset = offset;
+    offset += ir_leaf_size * leaf_count;
+ 
 diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
 index 474cd4149e85b1ca6df49b071ed7fb97848f7b50..d4068e0d07fe56c3d5ef280facf3fa9623f41585 100644
 --- a/src/vulkan/runtime/vk_image.c
