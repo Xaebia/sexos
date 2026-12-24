@@ -596,10 +596,19 @@ fn handle_smb_stream(mut stream: TcpStream, engine: Arc<Mutex<VaultEngine<DiskOb
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum ResolvedSmbSecret {
     Configured(Vec<u8>),
     Generated(Vec<u8>),
+}
+
+impl std::fmt::Debug for ResolvedSmbSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configured(b) => write!(f, "Configured(<redacted:{} bytes>)", b.len()),
+            Self::Generated(b) => write!(f, "Generated(<redacted:{} bytes>)", b.len()),
+        }
+    }
 }
 
 impl ResolvedSmbSecret {
@@ -629,7 +638,7 @@ where
 {
     match cli_secret.or(env_secret) {
         Some(secret) => {
-            if secret.is_empty() || secret.iter().all(|b| b.is_ascii_whitespace()) {
+            if secret.is_empty() || std::str::from_utf8(&secret).is_ok_and(|s| s.trim().is_empty()) {
                 return Err(String::from("SMB3 secret must not be empty"));
             }
             Ok(ResolvedSmbSecret::Configured(secret))
@@ -693,48 +702,59 @@ fn run() -> Result<(), String> {
     let mut secret_key =
         std::env::var("SEX_VAULT_S3_SECRET_KEY").unwrap_or_else(|_| String::from("sexvault-secret"));
     let mut smb_bind: Option<String> = std::env::var("SEX_VAULT_SMB_BIND").ok();
-    let env_smb_secret = read_env_smb_secret()?;
     let mut cli_smb_secret: Option<Vec<u8>> = None;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        if let Some(rest) = arg.strip_prefix("--smb-secret=") {
-            cli_smb_secret = Some(rest.as_bytes().to_vec());
+        let bytes = arg.as_encoded_bytes();
+        if let Some(rest) = bytes.strip_prefix(b"--smb-secret=") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| String::from("--smb-secret must be valid UTF-8"))?;
+            cli_smb_secret = Some(s.as_bytes().to_vec());
             continue;
         }
-        match arg.as_str() {
-            "--bind" => {
-                if let Some(v) = args.next() {
+        match bytes {
+            b"--bind" => {
+                if let Some(v) = args.next().and_then(|v| v.into_string().ok()) {
                     bind_addr = v;
                 }
             }
-            "--data-dir" => {
+            b"--data-dir" => {
                 if let Some(v) = args.next() {
                     data_dir = PathBuf::from(v);
                 }
             }
-            "--s3-access-key" => {
-                if let Some(v) = args.next() {
+            b"--s3-access-key" => {
+                if let Some(v) = args.next().and_then(|v| v.into_string().ok()) {
                     access_key = v;
                 }
             }
-            "--s3-secret-key" => {
-                if let Some(v) = args.next() {
+            b"--s3-secret-key" => {
+                if let Some(v) = args.next().and_then(|v| v.into_string().ok()) {
                     secret_key = v;
                 }
             }
-            "--smb-bind" => {
-                smb_bind = args.next();
+            b"--smb-bind" => {
+                smb_bind = args.next().and_then(|v| v.into_string().ok());
             }
-            "--smb-secret" => {
+            b"--smb-secret" => {
                 let v = args
                     .next()
                     .ok_or_else(|| String::from("--smb-secret requires a value"))?;
-                cli_smb_secret = Some(v.into_bytes());
+                let s = v
+                    .into_string()
+                    .map_err(|_| String::from("--smb-secret must be valid UTF-8"))?;
+                cli_smb_secret = Some(s.into_bytes());
             }
             _ => {}
         }
     }
+
+    let env_smb_secret = if cli_smb_secret.is_none() {
+        read_env_smb_secret()?
+    } else {
+        None
+    };
 
     let smb_secret = resolve_smb_secret_with(cli_smb_secret, env_smb_secret, generate_smb_secret)?;
     if matches!(smb_secret, ResolvedSmbSecret::Generated(_)) {
@@ -924,7 +944,19 @@ mod tests {
 
         assert!(resolve_smb_secret_with(Some(Vec::new()), None, || Ok([1u8; 32])).is_err());
         assert!(resolve_smb_secret_with(Some(b"   \t\n".to_vec()), None, || Ok([1u8; 32])).is_err());
+        assert!(resolve_smb_secret_with(
+            Some("\u{00a0}\u{3000}".as_bytes().to_vec()),
+            None,
+            || Ok([1u8; 32]),
+        )
+        .is_err());
         assert!(resolve_smb_secret_with(None, Some(Vec::new()), || Ok([1u8; 32])).is_err());
+        assert!(resolve_smb_secret_with(
+            None,
+            Some("\u{00a0}\u{3000}".as_bytes().to_vec()),
+            || Ok([1u8; 32]),
+        )
+        .is_err());
         assert!(
             resolve_smb_secret_with(Some(Vec::new()), Some(b"valid-env".to_vec()), || Ok([1u8; 32]))
                 .is_err()
@@ -938,6 +970,22 @@ mod tests {
             .expect("CLI secret overrides empty env"),
             ResolvedSmbSecret::Configured(b"cli-secret".to_vec())
         );
+    }
+
+    #[test]
+    fn resolve_smb_secret_fails_closed_when_csprng_errors() {
+        let err = resolve_smb_secret_with(None, None, || Err(String::from("entropy unavailable")))
+            .expect_err("must fail closed when CSPRNG fails");
+        assert!(err.contains("entropy unavailable"));
+    }
+
+    #[test]
+    fn resolved_smb_secret_debug_is_redacted() {
+        let needle = "super-secret-value-99";
+        let cfg_dbg = format!("{:?}", ResolvedSmbSecret::Configured(needle.as_bytes().to_vec()));
+        let gen_dbg = format!("{:?}", ResolvedSmbSecret::Generated(needle.as_bytes().to_vec()));
+        assert!(cfg_dbg.contains("redacted") && !cfg_dbg.contains(needle));
+        assert!(gen_dbg.contains("redacted") && !gen_dbg.contains(needle));
     }
 
     #[test]
