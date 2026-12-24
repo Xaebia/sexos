@@ -1001,7 +1001,7 @@ pub fn compute_log_mel(pcm: &[f32], filterbank: &MelFilterbank) -> LogMelSpectro
             let local = frame % TILE_FRAMES;
             let row = &mut tile[local * n_mels..(local + 1) * n_mels];
             for (dst, &energy) in row.iter_mut().zip(mel_frame.iter()) {
-                let lg = if energy <= LOG_MEL_FLOOR {
+                let lg = if !(energy > LOG_MEL_FLOOR) {
                     log10_floor
                 } else {
                     log10_f32(energy)
@@ -1024,7 +1024,7 @@ pub fn compute_log_mel(pcm: &[f32], filterbank: &MelFilterbank) -> LogMelSpectro
         } else {
             for m in 0..n_mels {
                 let energy = mel_frame[m];
-                let lg = if energy <= LOG_MEL_FLOOR {
+                let lg = if !(energy > LOG_MEL_FLOOR) {
                     log10_floor
                 } else {
                     log10_f32(energy)
@@ -1307,5 +1307,27 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 1.0e-2, "i16 vs f32 log-mel diff too large: {max_diff}");
+    }
+
+    #[test]
+    fn nan_energy_clamps_to_finite_floor() {
+        let fb = MelFilterbank::whisper_default();
+        // Single-sample NaN (untiled path: 1 frame).
+        let spec = compute_log_mel(&[f32::NAN], &fb);
+        assert_eq!(spec.n_frames, 1);
+        assert!((spec.peak_log10 - (-10.0)).abs() < 1.0e-5, "peak {}", spec.peak_log10);
+        assert!(
+            spec.data.iter().all(|&v| v.is_finite() && (v - (-1.5)).abs() < 1.0e-5),
+            "expected finite -1.5 floor for NaN input"
+        );
+
+        // Long NaN buffer (tiled path: >= 64 frames).
+        let long_nan = vec![f32::NAN; 160 * 64];
+        let spec_tiled = compute_log_mel(&long_nan, &fb);
+        assert_eq!(spec_tiled.n_frames, 64);
+        assert!(
+            spec_tiled.data.iter().all(|&v| v.is_finite() && (v - (-1.5)).abs() < 1.0e-5),
+            "expected finite -1.5 floor for tiled NaN input"
+        );
     }
 }

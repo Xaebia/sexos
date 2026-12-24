@@ -606,9 +606,7 @@ impl BeamDecoder {
                         for &cand in chunk.iter() {
                             if accepted.len() == beam_size {
                                 let kth = accepted[beam_size - 1];
-                                if cand.lp < kth.adj_lp
-                                    || (cand.lp == kth.adj_lp && cand.orig_idx > kth.orig_idx)
-                                {
+                                if cand.lp < kth.adj_lp {
                                     break 'scan;
                                 }
                             }

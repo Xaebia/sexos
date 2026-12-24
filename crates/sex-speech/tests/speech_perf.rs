@@ -577,6 +577,45 @@ fn beam_decoder_exact_parity_greedy_beam_and_ngram() {
     let sparse_sorted = SliceVocab(&[(10, "x"), (20, "y")]);
     assert_eq!(sparse_sorted.token_text_sorted(20), Some("y"));
     assert_eq!(sparse_sorted.token_text_direct(10), None);
+
+    // P2 regression: distinct raw f32 logits rounding to equal f32 log-probs across a chunk
+    // boundary (window = (beam_size * 4).max(16) = 16).
+    let base_l = 0.0_f32;
+    let hi_l = f32::from_bits(base_l.to_bits() + 0); // +0.0
+    let mut logits_chunk_tie: Vec<(u32, f32)> = Vec::with_capacity(20);
+    // Token 100 at orig_idx 0 has slightly LOWER raw logit than tokens 101..=116, yet after
+    // subtracting log_z (around ln(20) ~= 2.996) all near-zero f32 logits round to the exact same
+    // f32 log-prob. Token 100 must beat higher orig_idx tokens when log-probs tie!
+    logits_chunk_tie.push((100, hi_l - 1.0e-8));
+    for i in 1..=16u32 {
+        logits_chunk_tie.push((100 + i, hi_l + (i as f32) * 1.0e-9));
+    }
+    logits_chunk_tie.push((200, -10.0));
+    logits_chunk_tie.push((201, -11.0));
+    logits_chunk_tie.push((202, -12.0));
+    // Verify the test actually produces equal rounded f32 log-probs across the boundary.
+    let max_l = logits_chunk_tie.iter().map(|&(_, l)| l).fold(f32::NEG_INFINITY, f32::max);
+    let log_z = max_l as f64
+        + logits_chunk_tie
+            .iter()
+            .map(|&(_, l)| ((l - max_l) as f64).exp())
+            .sum::<f64>()
+            .ln();
+    let lp0 = (logits_chunk_tie[0].1 as f64 - log_z) as f32;
+    let lp1 = (logits_chunk_tie[1].1 as f64 - log_z) as f32;
+    assert_eq!(lp0, lp1, "setup must round distinct raw logits to equal f32 lp");
+
+    let cfg_tie = BeamDecoderConfig {
+        beam_size: 2,
+        max_tokens: 1,
+        suppress_repetition_loops: false,
+        ..BeamDecoderConfig::default()
+    };
+    let got_tie = BeamDecoder::new(cfg_tie.clone()).decode(&prompt, &vocab, |_| logits_chunk_tie.clone());
+    let exp_tie = ref_beam_decode(&cfg_tie, &prompt, &vocab, |_| logits_chunk_tie.clone());
+    assert_eq!(got_tie.tokens, exp_tie.tokens, "cross-chunk rounded-lp tie must match reference");
+    // Top-2 beams are [100] (orig_idx 0) and [101] (orig_idx 1); max_by picks the last tied beam.
+    assert_eq!(got_tie.tokens, vec![101], "second tied top-2 beam [101] must match reference");
 }
 
 #[test]
