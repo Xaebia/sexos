@@ -131,13 +131,15 @@ struct Net {
     match_case: bool,
     exception: bool,
     important: bool,
+    dead: bool,
     kinds: u16,
     /// `Some(true)`: third-party requests only; `Some(false)`: first-party only.
     third: Option<bool>,
     domains: Domains,
     /// `$to=`: the request's own host must be (or not be) one of these.
     to: Domains,
-    /// Exceptions only: `$elemhide`, `$generichide`.
+    /// Exceptions only: `$document`, `$elemhide`, `$generichide`.
+    document: bool,
     elemhide: bool,
     generichide: bool,
     /// Where the filter text is kept, for [`Engine::filter_text`].
@@ -396,9 +398,9 @@ impl Engine {
         if pattern.len() > 1 && pattern.starts_with('/') && pattern.ends_with('/') { return false; }
         let mut f = Net {
             pattern: Vec::new(), mode: MatchMode::Glob, host_anchor: false, start_anchor: false,
-            end_anchor: false, match_case: false, exception, important: false, kinds: 0, third: None,
-            domains: Domains::default(), to: Domains::default(),
-            elemhide: false, generichide: false, text: 0,
+            end_anchor: false, match_case: false, exception, important: false, dead: false,
+            kinds: 0, third: None, domains: Domains::default(), to: Domains::default(),
+            document: false, elemhide: false, generichide: false, text: 0,
         };
         let (mut on, mut off) = (0u16, 0u16);
         let mut badfilter = false;
@@ -453,13 +455,17 @@ impl Engine {
             return true;
         }
         f.kinds = if on != 0 { on & !off } else if off != 0 { (ALL_BUT_DOCUMENT | Kind::Document as u16) & !off & !(Kind::Document as u16) } else { ALL_BUT_DOCUMENT };
+        if !exception { f.kinds &= !(Kind::Document as u16); }
         // A blocking filter for whole pages only: tabs are never blocked.
-        if f.kinds == 0 || (!exception && f.kinds == Kind::Document as u16) { return false; }
-        if f.elemhide || f.generichide { f.kinds = Kind::Document as u16; }
+        if f.kinds == 0 { return false; }
+        f.document = exception && (on & Kind::Document as u16) != 0 && (off & Kind::Document as u16) == 0;
+        if f.elemhide || f.generichide {
+            if on == 0 && off == 0 { f.kinds = Kind::Document as u16; } else { f.kinds |= Kind::Document as u16; }
+        }
         if let Some(p) = pattern.strip_prefix("||") { f.host_anchor = true; pattern = p; }
         else if let Some(p) = pattern.strip_prefix('|') { f.start_anchor = true; pattern = p; }
         if let Some(p) = pattern.strip_suffix('|') { f.end_anchor = true; pattern = p; }
-        let pattern = pattern.trim_start_matches('*');
+        let pattern = if f.host_anchor || f.start_anchor { pattern } else { pattern.trim_start_matches('*') };
         let pattern = if f.end_anchor { pattern } else { pattern.trim_end_matches('*') };
         if pattern.is_empty() && f.domains.is_empty() && f.to.is_empty() && f.third.is_none() && !(f.elemhide || f.generichide) { return false; }
         f.pattern = if f.match_case { Vec::from(pattern.as_bytes()) } else { pattern.as_bytes().to_ascii_lowercase() };
@@ -502,8 +508,11 @@ impl Engine {
     fn apply_badfilters(&mut self) {
         if self.badfilters.is_empty() { return; }
         let bad = core::mem::take(&mut self.badfilters);
-        let dead: Vec<u32> = (0..self.nets.len() as u32).filter(|&i| bad.iter().any(|b| b == self.filter_text(i))).collect();
+        let dead: Vec<u32> = (0..self.nets.len() as u32)
+            .filter(|&i| !self.nets[i as usize].dead && bad.iter().any(|b| b == self.filter_text(i)))
+            .collect();
         if dead.is_empty() { return; }
+        for &id in &dead { self.nets[id as usize].dead = true; }
         self.index.retain_ids(&dead);
         self.untokened.retain(|i| !dead.contains(i));
         self.doc_index.retain_ids(&dead);
@@ -582,11 +591,17 @@ impl Engine {
         };
 
         let mut done = false;
+        let mut seen: Option<[u32; 64]> = None;
         for_each_token_hash_no_frag(url.full.as_bytes(), |t| {
             let ids = self.index.get(t);
-            if !ids.is_empty() && eval(ids) {
-                done = true;
-                return false;
+            if !ids.is_empty() {
+                if !seen_token_insert(&mut seen, t) {
+                    return true;
+                }
+                if eval(ids) {
+                    done = true;
+                    return false;
+                }
             }
             true
         });
@@ -619,17 +634,25 @@ impl Engine {
                     let host = HostBuf::from_raw(url.raw_host());
                     if !f.domains.applies(host.as_str()) { continue; }
                 }
-                if f.elemhide { elem = true } else if f.generichide { generic = true } else { all = true; elem = true }
+                if f.document { all = true; elem = true; }
+                if f.elemhide { elem = true; }
+                if f.generichide { generic = true; }
                 if all && elem && generic { return true; }
             }
             false
         };
         let mut done = false;
+        let mut seen: Option<[u32; 64]> = None;
         for_each_token_hash_no_frag(url.full.as_bytes(), |t| {
             let ids = self.doc_index.get(t);
-            if !ids.is_empty() && eval(ids) {
-                done = true;
-                return false;
+            if !ids.is_empty() {
+                if !seen_token_insert(&mut seen, t) {
+                    return true;
+                }
+                if eval(ids) {
+                    done = true;
+                    return false;
+                }
             }
             true
         });
@@ -748,13 +771,15 @@ fn plain_selector(s: &str) -> bool {
 fn selector_key(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let (mut depth, mut i) = (0i32, 0);
+    let mut key: Option<String> = None;
     while i < b.len() {
         match b[i] {
             b'[' | b'(' => depth += 1,
             b']' | b')' => depth -= 1,
             b'\\' => i += 1,
             b'"' | b'\'' => { let q = b[i]; i += 1; while i < b.len() && b[i] != q { i += 1; } }
-            c @ (b'.' | b'#') if depth == 0 => {
+            b',' if depth == 0 => return None,
+            c @ (b'.' | b'#') if depth == 0 && key.is_none() => {
                 let start = i + 1;
                 let mut e = start;
                 while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'-' || b[e] == b'_' || b[e] >= 0x80) { e += 1; }
@@ -763,7 +788,9 @@ fn selector_key(s: &str) -> Option<String> {
                     let mut k = String::with_capacity(1 + (e - start));
                     k.push(c as char);
                     k.push_str(&s[start..e]);
-                    return Some(k);
+                    key = Some(k);
+                    i = e;
+                    continue;
                 }
                 return None;
             }
@@ -771,7 +798,7 @@ fn selector_key(s: &str) -> Option<String> {
         }
         i += 1;
     }
-    None
+    key
 }
 
 /// Zero-copy parsed URL slice + host byte range; scans only through the authority.
@@ -920,7 +947,9 @@ impl<'a> MatchCtx<'a> {
 
 #[inline(always)]
 fn matches_pure_domain(host: &[u8], dom: &[u8]) -> bool {
-    let hl = host.len();
+    let mut hl = host.len();
+    while hl > 0 && host[hl - 1] == b'.' { hl -= 1; }
+    let host = &host[..hl];
     let dl = dom.len();
     if hl < dl { return false; }
     if hl > dl && host[hl - dl - 1] != b'.' { return false; }
@@ -971,10 +1000,10 @@ impl Net {
     fn matches_glob<const MATCH_CASE: bool>(&self, t: &ParsedUrl) -> bool {
         let s = t.no_frag_bytes();
         let p = &self.pattern[..];
-        if self.start_anchor { return glob::<MATCH_CASE>(p, s, 0, self.end_anchor); }
+        if self.start_anchor { return glob::<MATCH_CASE>(p, s, 0, self.end_anchor, false); }
         if self.host_anchor {
             let h = t.host.clone();
-            if glob::<MATCH_CASE>(p, s, h.start, self.end_anchor) { return true; }
+            if glob::<MATCH_CASE>(p, s, h.start, self.end_anchor, false) { return true; }
             let first = p.first().copied();
             let mut i = h.start + 1;
             while i < h.end {
@@ -985,19 +1014,14 @@ impl Net {
                             continue;
                         }
                     }
-                    if glob::<MATCH_CASE>(p, s, i, self.end_anchor) { return true; }
+                    if glob::<MATCH_CASE>(p, s, i, self.end_anchor, false) { return true; }
                 }
                 i += 1;
             }
             return false;
         }
-        match p.first() {
-            None => true,
-            Some(&c) if c != b'^' && c != b'*' => {
-                (0..s.len()).any(|i| eq_byte::<MATCH_CASE>(s[i], c) && glob::<MATCH_CASE>(p, s, i, self.end_anchor))
-            }
-            _ => (0..=s.len()).any(|i| glob::<MATCH_CASE>(p, s, i, self.end_anchor)),
-        }
+        if p.is_empty() { return true; }
+        glob::<MATCH_CASE>(p, s, 0, self.end_anchor, true)
     }
 }
 
@@ -1006,16 +1030,18 @@ impl Net {
 fn separator(c: u8) -> bool { !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%')) }
 
 /// Whether pattern `p` matches `s` starting at `at` (to the end when `end`).
-fn glob<const MATCH_CASE: bool>(p: &[u8], s: &[u8], at: usize, end: bool) -> bool {
+/// When `unanchored` is true, behaves as if preceded by an implicit `*`, guaranteeing
+/// single-pass O(|p| * |s|) matching without outer-loop re-scanning.
+fn glob<const MATCH_CASE: bool>(p: &[u8], s: &[u8], at: usize, end: bool, unanchored: bool) -> bool {
     let (mut pi, mut si) = (0, at);
-    // The last `*` seen and where in `s` it was, to back up to.
-    let mut star: Option<(usize, usize)> = None;
+    // `(resume_pi, resume_si)` for the last `*` (or implicit leading `*` when `unanchored`).
+    let mut star: Option<(usize, usize)> = if unanchored { Some((0, at)) } else { None };
     loop {
         if pi == p.len() {
             if !end || si == s.len() { return true; }
         } else {
             match p[pi] {
-                b'*' => { star = Some((pi, si)); pi += 1; continue; }
+                b'*' => { pi += 1; star = Some((pi, si)); continue; }
                 b'^' if si == s.len() => { pi += 1; continue; }
                 b'^' if separator(s[si]) => { pi += 1; si += 1; continue; }
                 c if si < s.len() && eq_byte::<MATCH_CASE>(s[si], c) => { pi += 1; si += 1; continue; }
@@ -1023,10 +1049,34 @@ fn glob<const MATCH_CASE: bool>(p: &[u8], s: &[u8], at: usize, end: bool) -> boo
             }
         }
         match star {
-            Some((sp, ss)) if ss < s.len() => { star = Some((sp, ss + 1)); pi = sp + 1; si = ss + 1; }
+            Some((sp, ss)) if ss < s.len() => {
+                let next_ss = ss + 1;
+                star = Some((sp, next_ss));
+                pi = sp;
+                si = next_ss;
+            }
             _ => return false,
         }
     }
+}
+
+/// Lazy stack-resident 2-way set-associative cache of non-zero token hashes seen in a
+/// single URL, preventing repeated-token DoS without heap allocations.
+/// Returns `true` if `t` was not yet seen and was inserted.
+#[inline]
+fn seen_token_insert(cache: &mut Option<[u32; 64]>, t: u32) -> bool {
+    let slots = cache.get_or_insert([0u32; 64]);
+    let base = ((t as usize) & 31) * 2;
+    if slots[base] == t || slots[base + 1] == t {
+        return false;
+    }
+    if slots[base] == 0 {
+        slots[base] = t;
+    } else {
+        slots[base + 1] = slots[base];
+        slots[base] = t;
+    }
+    true
 }
 
 /// LUT mapping each byte to its lower-case ASCII token byte, or `0` if not a token byte.
