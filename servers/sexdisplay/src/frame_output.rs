@@ -128,7 +128,7 @@ impl Preparation<'_>{
     /// Raw drawing requires the caller's unsafe writes to remain within len and
     /// this borrow. No independently constructible target or ambient backing.
     pub fn target(&mut self)->Target<'_>{
-        Target{pointer:self.store.pointer(self.candidate),layout:self.store.layout(),_borrow:PhantomData}
+        Target{pointer:self.store.pointer(self.candidate),layout:self.store.layout(),span:self.candidate as u8,_borrow:PhantomData}
     }
     /// The raster wrote only inside `rows`; a partial commit compares just those.
     pub fn limit_rows(&mut self,rows:Rows){if !self.full{self.within=Some(rows);}}
@@ -156,10 +156,12 @@ impl Drop for Preparation<'_>{
 }
 
 /// Non-Copy, non-Clone borrowed drawing target; not a capability or new region.
-pub struct Target<'a>{pointer:*mut u32,layout:Layout,_borrow:PhantomData<&'a mut [u32]>}
+pub struct Target<'a>{pointer:*mut u32,layout:Layout,span:u8,_borrow:PhantomData<&'a mut [u32]>}
 impl Target<'_>{
     pub fn pointer(&self)->*mut u32{self.pointer}
     pub fn width(&self)->usize{self.layout.width()}
     pub fn height(&self)->usize{self.layout.height()}
     pub fn len(&self)->usize{self.layout.frame_bytes() as usize/4}
+    /// Which of the two held spans this is (what the GPU service names it by).
+    pub fn span(&self)->Option<u8>{Some(self.span)}
 }

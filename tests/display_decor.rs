@@ -25,6 +25,10 @@ mod damage {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Rect { pub x: usize, pub y: usize, pub right: usize, pub bottom: usize }
 }
+mod organza_out {
+    pub fn active() -> bool { false }
+    pub fn take(_: usize, _: usize, _: usize) {}
+}
 mod wallpaper_mark {
     pub fn span(_: usize, _: usize, _: usize) -> Option<(usize, usize)> { None }
     pub fn pixel(_: usize, _: usize, _: usize, _: usize, back: u32) -> u32 { back }
