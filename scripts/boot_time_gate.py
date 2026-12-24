@@ -81,7 +81,8 @@ def main():
    top=sorted(tags.items(),key=lambda kv:-kv[1][0])[:10]
    print(f'[boot.kernel_tags] boot={n} '+' '.join(f'{k}={v[0]}ms/{v[1]}' for k,v in top),flush=True)
    # The kernel's own cycle counts for the same window ([boot.kernel.cost]), in host ms.
-   cost=next((l for _,l in window if '[boot.kernel.cost]' in l),None)
+   # The line and its continuations ([boot.kernel.cost.more]), as one set of fields.
+   cost=' '.join(l for _,l in window if '[boot.kernel.cost' in l) or None
    if cost and seen.get('services_handed_over') is not None:
     fields=dict(kv.split('=',1) for kv in cost.split()[1:] if '=' in kv)
     total=int(fields.get('window_cycles','0')) or 1;span=seen['services_handed_over']-seen['cores_online']

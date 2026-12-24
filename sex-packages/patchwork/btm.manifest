@@ -1,0 +1,5 @@
+name=btm
+program=btm
+version=0.15.0
+summary=bottom: a terminal system monitor (CPU per core, memory, program runs)
+license=MIT

@@ -271,6 +271,16 @@ pub enum OpR<R> {
     Brev { d: R, s: R },
     /// `FLO.U32`: index of the highest set bit (0xffffffff for 0); `.SH`: 31 - that.
     Flo { d: R, s: R, sh: bool },
+    /// 64-bit integer pieces, bits read off ptxas 13.5 (`add.s64`, `setp.lt.u64`,
+    /// `shl.b64`...). IADD3 with a carry out: `d = a + b` (b negated), carry into `co`.
+    Iadd3Co { d: R, co: u8, a: R, b: SrcR<R>, neg_b: bool },
+    /// IMAD.X: `d = a * b + c` (`~c` when `not_c`) plus the carry in `ci`.
+    ImadX { d: R, a: R, b: SrcR<R>, c: R, not_c: bool, ci: u8 },
+    /// The high word of a 64-bit compare, chained on the low word's unsigned result `ci`.
+    IsetpEx { p: u8, a: R, b: SrcR<R>, cmp: Cmp, signed: bool, ci: u8 },
+    /// Funnel shifts of `{hi:lo}` by `s` (0..63): SHF.L.U64.HI (mode 0, the high word),
+    /// SHF.R.U64 (1) and SHF.R.S64 (2) (the low word).
+    Shf64 { d: R, lo: R, s: SrcR<R>, hi: R, mode: u8 },
 }
 
 pub type Op = OpR<u8>;
@@ -314,6 +324,12 @@ impl<R: Copy> OpR<R> {
             }
             OpR::Fsetp { p, .. } => f(p, true),
             OpR::Sel { p, .. } => f(p, false),
+            OpR::Iadd3Co { co, .. } => f(co, true),
+            OpR::ImadX { ci, .. } => f(ci, false),
+            OpR::IsetpEx { p, ci, .. } => {
+                f(ci, false);
+                f(p, true)
+            }
             OpR::Vote { p, src, .. } => {
                 f(src.0, false);
                 f(p, true)
@@ -333,6 +349,9 @@ impl<R: Copy> OpR<R> {
             OpR::Isetp { p, a, b, cmp, signed, acc } => OpR::Isetp { p: m(p), a, b, cmp, signed, acc: m(acc) },
             OpR::Fsetp { p, a, b, cmp } => OpR::Fsetp { p: m(p), a, b, cmp },
             OpR::Sel { d, a, b, p, not } => OpR::Sel { d, a, b, p: m(p), not },
+            OpR::Iadd3Co { d, co, a, b, neg_b } => OpR::Iadd3Co { d, co: m(co), a, b, neg_b },
+            OpR::ImadX { d, a, b, c, not_c, ci } => OpR::ImadX { d, a, b, c, not_c, ci: m(ci) },
+            OpR::IsetpEx { p, a, b, cmp, signed, ci } => OpR::IsetpEx { p: m(p), a, b, cmp, signed, ci: m(ci) },
             OpR::Vote { d, p, src, mode } => OpR::Vote { d, p: m(p), src: (m(src.0), src.1), mode },
             OpR::Plop3 { p, a, b, c, lut } => OpR::Plop3 { p: m(p), a: (m(a.0), a.1), b: (m(b.0), b.1), c: (m(c.0), c.1), lut },
             other => other,
@@ -350,6 +369,7 @@ impl<R: Copy> OpR<R> {
                 | OpR::Bra { .. }
                 | OpR::Nop
                 | OpR::Isetp { .. }
+                | OpR::IsetpEx { .. }
                 | OpR::Fsetp { .. }
                 | OpR::Plop3 { .. }
                 | OpR::Red { .. }
@@ -370,7 +390,12 @@ impl<R: Copy> OpR<R> {
                 f(*d, true, 1)
             }
             OpR::S2r { d, .. } => f(*d, true, 1),
-            OpR::Imad { d, a, b: x, c, .. } | OpR::Iadd3 { d, a, b: x, c, .. } | OpR::Lop3 { d, a, b: x, c, .. } | OpR::Ffma { d, a, b: x, c } => {
+            OpR::Imad { d, a, b: x, c, .. }
+            | OpR::Iadd3 { d, a, b: x, c, .. }
+            | OpR::Lop3 { d, a, b: x, c, .. }
+            | OpR::Ffma { d, a, b: x, c }
+            | OpR::ImadX { d, a, b: x, c, .. }
+            | OpR::Shf64 { d, lo: a, s: x, hi: c, .. } => {
                 f(*a, false, 1);
                 b(x, f);
                 f(*c, false, 1);
@@ -397,7 +422,12 @@ impl<R: Copy> OpR<R> {
                 b(x, f);
                 f(*d, true, 1)
             }
-            OpR::Isetp { a, b: x, .. } | OpR::Fsetp { a, b: x, .. } => {
+            OpR::Iadd3Co { d, a, b: x, .. } => {
+                f(*a, false, 1);
+                b(x, f);
+                f(*d, true, 1)
+            }
+            OpR::Isetp { a, b: x, .. } | OpR::Fsetp { a, b: x, .. } | OpR::IsetpEx { a, b: x, .. } => {
                 f(*a, false, 1);
                 b(x, f)
             }
@@ -549,6 +579,10 @@ impl<R: Copy> OpR<R> {
             OpR::Popc { d, s } => OpR::Popc { s: f(s), d: f(d) },
             OpR::Brev { d, s } => OpR::Brev { s: f(s), d: f(d) },
             OpR::Flo { d, s, sh } => OpR::Flo { s: f(s), d: f(d), sh },
+            OpR::Iadd3Co { d, co, a, b, neg_b } => OpR::Iadd3Co { a: f(a), b: m(b, &mut f), d: f(d), co, neg_b },
+            OpR::ImadX { d, a, b, c, not_c, ci } => OpR::ImadX { a: f(a), b: m(b, &mut f), c: f(c), d: f(d), not_c, ci },
+            OpR::IsetpEx { p, a, b, cmp, signed, ci } => OpR::IsetpEx { p, a: f(a), b: m(b, &mut f), cmp, signed, ci },
+            OpR::Shf64 { d, lo, s, hi, mode } => OpR::Shf64 { lo: f(lo), s: m(s, &mut f), hi: f(hi), d: f(d), mode },
             OpR::Lds { d, addr, off } => OpR::Lds { addr: f(addr), d: f(d), off },
             OpR::Sts { addr, data, off } => OpR::Sts { addr: f(addr), data: f(data), off },
             OpR::BarSync => OpR::BarSync,
@@ -712,6 +746,57 @@ pub fn encode(i: &Instr) -> u128 {
             pt_dst(&mut w);
             w.set(84, 3, PT as u64);
             not_pt_src(&mut w, 87);
+        }
+        Op::Iadd3Co { d, co, a, b, neg_b } => {
+            base = 0x010;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            if !matches!(b, SrcR::Imm(_)) {
+                w.bit(63, neg_b);
+            } else {
+                debug_assert!(!neg_b, "negate immediates before encoding");
+            }
+            w.set(64, 8, RZ as u64);
+            not_pt_src(&mut w, 77);
+            w.set(81, 3, co as u64);
+            w.set(84, 3, PT as u64);
+            not_pt_src(&mut w, 87);
+        }
+        Op::ImadX { d, a, b, c, not_c, ci } => {
+            base = 0x024;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            w.set(64, 8, c as u64);
+            w.bit(73, true);
+            w.bit(74, true);
+            w.bit(75, not_c);
+            pt_dst(&mut w);
+            w.set(87, 3, ci as u64);
+        }
+        Op::IsetpEx { p, a, b, cmp, signed, ci } => {
+            base = 0x00c;
+            w.set(24, 8, a as u64);
+            form = src_b(&mut w, b);
+            w.set(68, 3, ci as u64);
+            w.bit(72, true);
+            w.bit(73, signed);
+            w.set(76, 3, cmp as u64);
+            w.set(81, 3, p as u64);
+            w.set(84, 3, PT as u64);
+            w.set(87, 3, PT as u64);
+        }
+        Op::Shf64 { d, lo, s, hi, mode } => {
+            base = 0x019;
+            w.set(16, 8, d as u64);
+            w.set(24, 8, lo as u64);
+            form = src_b(&mut w, s);
+            w.set(64, 8, hi as u64);
+            // Type at 73..75: S64 0, U64 1; right at 76; the high word (.HI) at 80.
+            w.set(73, 3, if mode == 2 { 0 } else { 1 });
+            w.bit(76, mode != 0);
+            w.bit(80, mode == 0);
         }
         Op::Lop3 { d, a, b, c, lut } => {
             base = 0x012;
@@ -1442,6 +1527,25 @@ pub fn text(i: &Instr, pc: u64) -> String {
         }
         Op::Popc { d, s } => alloc::format!("POPC {}, {}", reg(d), reg(s)),
         Op::Brev { d, s } => alloc::format!("BREV {}, {}", reg(d), reg(s)),
+        Op::Iadd3Co { d, co, a, b, neg_b } => {
+            alloc::format!("IADD3 {}, {}, {}, {}{}, RZ", reg(d), pred(co), reg(a), if neg_b { "-" } else { "" }, ssrc(b))
+        }
+        Op::ImadX { d, a, b, c, not_c, ci } => {
+            alloc::format!("IMAD.X {}, {}, {}, {}{}, {}", reg(d), reg(a), src(b), if not_c { "~" } else { "" }, reg(c), pred(ci))
+        }
+        Op::IsetpEx { p, a, b, cmp, signed, ci } => alloc::format!(
+            "ISETP.{}{}.AND.EX {}, PT, {}, {}, PT, {}",
+            cmp.name(),
+            if signed { "" } else { ".U32" },
+            pred(p),
+            reg(a),
+            ssrc(b),
+            pred(ci)
+        ),
+        Op::Shf64 { d, lo, s, hi, mode } => {
+            let name = ["SHF.L.U64.HI", "SHF.R.U64", "SHF.R.S64"][mode as usize];
+            alloc::format!("{name} {}, {}, {}, {}", reg(d), reg(lo), src(s), reg(hi))
+        }
         Op::Flo { d, s, sh } => alloc::format!("FLO.U32{} {}, {}", if sh { ".SH" } else { "" }, reg(d), reg(s)),
         Op::Lds { d, addr: a, off } => alloc::format!("LDS {}, {}", reg(d), saddr(a, off)),
         Op::Sts { addr: a, data, off } => alloc::format!("STS {}, {}", saddr(a, off), reg(data)),

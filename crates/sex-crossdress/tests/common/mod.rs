@@ -3,6 +3,9 @@
 #![allow(dead_code)]
 use drag_vmm::vmm::Vcpu;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod native;
+
 /// A host with no console of interest.
 pub struct Quiet;
 impl sex_crossdress::process::Host for Quiet {
@@ -109,8 +112,15 @@ pub fn wine_process(exe: &[u8], path: &str) -> Option<sex_crossdress::process::W
     let system32: Vec<(&str, &[u8])> = dlls.iter().map(|(n, d)| (*n, d.as_slice())).collect();
     let nls_ref: Vec<(&str, &[u8])> = nls.iter().map(|(n, d)| (*n, d.as_slice())).collect();
     let apiset = wine_dll("apisetschema.dll");
-    let setup = sex_crossdress::wine::WineSetup { ntdll: &ntdll, exe, exe_path: path, system32: &system32, nls: &nls_ref, apiset: apiset.as_deref() };
-    let mut p = sex_crossdress::wine::load(drag_vmm::memory::Ram::new(256 << 20).unwrap(), &setup).unwrap();
+    // For a game run: CROSSDRESS_GAME_ARGS (command line after the name) and
+    // CROSSDRESS_GAME_ENV (`NAME=value;NAME=value`).
+    let args = std::env::var("CROSSDRESS_GAME_ARGS").unwrap_or_default();
+    let env_text = std::env::var("CROSSDRESS_GAME_ENV").unwrap_or_default();
+    let env: Vec<(&str, &str)> = env_text.split(';').filter_map(|v| v.split_once('=')).collect();
+    // The cell's memory in MiB (a game run sets more).
+    let mib: usize = std::env::var("CROSSDRESS_CELL_MIB").ok().and_then(|m| m.parse().ok()).unwrap_or(256);
+    let setup = sex_crossdress::wine::WineSetup { ntdll: &ntdll, exe, exe_path: path, system32: &system32, nls: &nls_ref, apiset: apiset.as_deref(), args: &args, env: &env };
+    let mut p = sex_crossdress::wine::load(drag_vmm::memory::Ram::new(mib << 20).unwrap(), &setup).unwrap();
     p.nt.trace = std::env::var_os("CROSSDRESS_NT_TRACE").is_some();
     Some(p)
 }

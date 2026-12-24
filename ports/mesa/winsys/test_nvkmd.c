@@ -416,6 +416,23 @@ int main(void)
    nvkmd_mem_unref(big);
    assert(live_pins() == 1 && map_count == 6);
 
+   /* A freed object comes back for an allocation of the same size and kind,
+    * zeroed, at the same GPU address, without a call to the service. */
+   struct nvkmd_mem *again;
+   assert(nvkmd_dev_alloc_mem(dev, NULL, 1u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &again) == VK_SUCCESS);
+   void *again_map;
+   assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
+   memset(again_map, 0x5a, 1u << 20);
+   const uint64_t again_addr = again->va->addr;
+   const unsigned maps_with = map_count;
+   nvkmd_mem_unref(again);
+   assert(map_count == maps_with);
+   assert(nvkmd_dev_alloc_mem(dev, NULL, 1u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &again) == VK_SUCCESS);
+   assert(again->va->addr == again_addr && map_count == maps_with);
+   assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
+   assert(((const uint8_t *)again_map)[0] == 0 && ((const uint8_t *)again_map)[(1u << 20) - 1] == 0);
+   nvkmd_mem_unref(again);
+
    /* Large device-local memory nobody maps lives in VRAM, 16 MiB a piece;
     * short of VRAM it falls back to system memory, giving every piece back. */
    vram_budget = 64ull << 20;
@@ -446,9 +463,10 @@ int main(void)
    free_sync(dead); free_sync(after); free_sync(fence); free_sync(timeline);
    nvkmd_ctx_destroy(bind); nvkmd_ctx_destroy(queue); nvkmd_ctx_destroy(upload);
    for (int i = 0; i < 6; i++) nvkmd_mem_unref(mem[i]);
-   assert(map_count == 0);
+   /* Freed objects may wait, still bound, for an allocation like them; the
+    * device lets them go. */
    nvkmd_dev_destroy(dev);
-   assert(live_pins() == 0);
+   assert(map_count == 0 && live_pins() == 0);
    for (int i = 0; i < CTXS; i++) assert(!ctxs[i].live);
    nvkmd_pdev_destroy(pdev);
    assert(opens == 0 && device_lost == 0);
