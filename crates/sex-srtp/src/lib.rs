@@ -96,6 +96,9 @@ pub enum Error {
 const MAX_STREAMS: usize = 1024;
 /// Highest legal 31-bit SRTCP packet index (RFC 3711 §3.4).
 const MAX_SRTCP_INDEX: u32 = 0x7fff_ffff;
+/// Max encrypted payload bytes under AES-CM so the 16-bit block counter in `iv[14..16]`
+/// (`2^16 * 16 = 1 MiB`) never carries into `iv[13]` (RFC 3711 §4.1.1).
+const MAX_CM_PAYLOAD: usize = 1 << 20;
 
 /// A 64-packet sliding window over a stream's packet index.
 #[derive(Clone, Copy, Debug, Default)]
@@ -326,7 +329,10 @@ impl Context {
         self.streams.get(&ssrc).map(|s| s.roc)
     }
 
-    /// Start a stream at a known ROC (from signalling, or to resume).
+    /// Start a stream at a known ROC (for trusted local signalling or session resume).
+    ///
+    /// Bypasses `MAX_STREAMS` because it is driven by local signalling rather than untrusted
+    /// packets; preserves `self.first_srtcp_index` when creating a new stream entry.
     pub fn set_roc(&mut self, ssrc: u32, roc: u32) {
         let first = self.first_srtcp_index;
         let s = self
@@ -371,13 +377,21 @@ impl Context {
         iv
     }
 
-    /// Protect one RTP packet.
+    /// Protect one RTP packet. Rejects duplicate or >63-packet-stale `(ssrc, roc, seq)` indices
+    /// with `Err(Error::Replay)` to prevent AES-CM keystream / AES-GCM nonce reuse.
     pub fn protect_rtp(&mut self, pkt: &[u8]) -> Result<Vec<u8>, Error> {
         let hl = rtp_header_len(pkt)?;
         let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
         let ssrc = be32(&pkt[8..12]);
         let mut s = self.lookup_stream(ssrc)?;
         let roc = s.guess(seq).ok_or(Error::IndexExhausted)?;
+        let index = ((roc as u64) << 16) | seq as u64;
+        if !s.replay.check(index) {
+            return Err(Error::Replay);
+        }
+        if matches!(self.rtp.mode, Mode::Cm { .. }) && pkt.len() - hl > MAX_CM_PAYLOAD {
+            return Err(Error::Malformed);
+        }
         let mut out = Vec::with_capacity(pkt.len() + self.profile.rtp_overhead());
         out.extend_from_slice(pkt);
         match &self.rtp.mode {
@@ -390,12 +404,12 @@ impl Context {
                 out.extend_from_slice(&tag);
             }
             Mode::Cm { aes, auth } => {
-                let index = ((roc as u64) << 16) | seq as u64;
                 aes_cm(aes, Self::cm_iv(&self.rtp, ssrc, index), &mut out[hl..]);
                 let tag = mac_rtp(auth, &out, roc);
                 out.extend_from_slice(&tag[..self.profile.rtp_overhead()]);
             }
         }
+        s.replay.accept(index);
         s.update(roc, seq);
         self.streams.insert(ssrc, s);
         Ok(out)
@@ -432,6 +446,9 @@ impl Context {
                 out
             }
             Mode::Cm { aes, auth } => {
+                if body_end - hl > MAX_CM_PAYLOAD {
+                    return Err(Error::Malformed);
+                }
                 // Authenticate directly over the input slice before allocating output.
                 let tag = mac_rtp(auth, &pkt[..body_end], roc);
                 if !bool::from(tag[..tl].ct_eq(&pkt[body_end..])) {
@@ -457,6 +474,9 @@ impl Context {
         let mut s = self.lookup_stream(ssrc)?;
         if s.rtcp_next > MAX_SRTCP_INDEX {
             return Err(Error::IndexExhausted);
+        }
+        if matches!(self.rtcp.mode, Mode::Cm { .. }) && pkt.len() - 8 > MAX_CM_PAYLOAD {
+            return Err(Error::Malformed);
         }
         let index = s.rtcp_next;
         let word = (0x8000_0000 | index).to_be_bytes();
@@ -535,6 +555,9 @@ impl Context {
                 }
             }
             Mode::Cm { aes, auth } => {
+                if encrypted && word_at - 8 > MAX_CM_PAYLOAD {
+                    return Err(Error::Malformed);
+                }
                 let tag = mac_rtcp(auth, &pkt[..word_at + 4]);
                 if !bool::from(tag[..10].ct_eq(&pkt[word_at + 4..])) {
                     return Err(Error::Auth);
@@ -620,25 +643,28 @@ mod tests {
     fn aes_cm_batched_matches_single_block() {
         let key = hex("2B7E151628AED2A6ABF7158809CF4F3C");
         let aes = Aes128::new(key.as_slice().into());
-        let mut iv = [0u8; 16];
-        iv[..14].copy_from_slice(&hex("F0F1F2F3F4F5F6F7F8F9FAFBFCFD"));
-        // Force a 128-bit counter wrap across batch boundaries.
-        iv[14] = 0xff;
-        iv[15] = 0xfe;
-        for len in [0usize, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 127, 128, 129, 200] {
-            let mut batched: Vec<u8> = (0..len).map(|i| i as u8).collect();
-            let mut naive = batched.clone();
-            aes_cm(&aes, iv, &mut batched);
-            let mut ctr = u128::from_be_bytes(iv);
-            for chunk in naive.chunks_mut(16) {
-                let mut b = Block::from(ctr.to_be_bytes());
-                aes.encrypt_block(&mut b);
-                for (d, k) in chunk.iter_mut().zip(b.iter()) {
-                    *d ^= k;
+        let mut iv16 = [0u8; 16];
+        iv16[..14].copy_from_slice(&hex("F0F1F2F3F4F5F6F7F8F9FAFBFCFD"));
+        iv16[14..16].copy_from_slice(&[0xff, 0xfe]);
+        let mut iv32 = iv16;
+        iv32[12..16].copy_from_slice(&[0xff, 0xff, 0xff, 0xfe]);
+        let iv_max = [0xff; 16];
+        for iv in [iv16, iv32, iv_max] {
+            for len in [0usize, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 127, 128, 129, 200] {
+                let mut batched: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let mut naive = batched.clone();
+                aes_cm(&aes, iv, &mut batched);
+                let mut ctr = u128::from_be_bytes(iv);
+                for chunk in naive.chunks_mut(16) {
+                    let mut b = Block::from(ctr.to_be_bytes());
+                    aes.encrypt_block(&mut b);
+                    for (d, k) in chunk.iter_mut().zip(b.iter()) {
+                        *d ^= k;
+                    }
+                    ctr = ctr.wrapping_add(1);
                 }
-                ctr = ctr.wrapping_add(1);
+                assert_eq!(batched, naive, "mismatch for iv={iv:02x?} len={len}");
             }
-            assert_eq!(batched, naive, "mismatch at len={len}");
         }
     }
 
