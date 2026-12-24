@@ -2,16 +2,105 @@
 //! Display delivery: desktop state, text, document views and scale.
 use crate::*;
 
-/// Shell text drawing helper using sexdisplay OP_TEXT_DRAW (0xFB).
-/// Follows Quil's draw_text_lines() pattern: packs bytes into 8-byte chunks,
-/// sends via pdx_call(SLOT_DISPLAY, 0xFB, sid, packed, arg2).
+const _: () = {
+    assert!(linen_text_delivery::GATE_OK == sex_pdx::gate::OK);
+    assert!(linen_text_delivery::GATE_OK_WAKE == sex_pdx::gate::OK_WAKE);
+    assert!(linen_text_delivery::GATE_E_BUSY == sex_pdx::gate::E_BUSY);
+    assert!(linen_text_delivery::GATE_E_INVALID == sex_pdx::gate::E_INVALID);
+    assert!(linen_text_delivery::GATE_PEER_DIED == sex_pdx::gate::PEER_DIED);
+    assert!(linen_text_delivery::GATE_DENIED == sex_pdx::gate::DENIED);
+};
+
+static DISPLAY_TEXT_GATE: sex_pdx::gate::GateCache =
+    sex_pdx::gate::GateCache::new(SLOT_DISPLAY, sex_pdx::gate::EXPORT_DISPLAY_TEXT);
+static SHELL_DRAW_GATE_STATS: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn display_text_gate_push(a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+    DISPLAY_TEXT_GATE.call(a0, a1, a2, a3)
+}
+
+fn display_text_gate_wake() {
+    let _ = raw_pdx_call(SLOT_DISPLAY, sex_pdx::text_batch::GATE_WAKE, 0, 0, 0);
+}
+
+pub(crate) unsafe fn attach_display_text_gates() {
+    let transport = linen_text_delivery::GateTransport {
+        push: display_text_gate_push,
+        wake: display_text_gate_wake,
+    };
+    LINEN_TEXT.attach_gate(transport);
+    PALETTE_TEXT.attach_gate(transport);
+}
+
+pub(crate) unsafe fn log_display_gate_stats() {
+    use core::sync::atomic::Ordering;
+    let l = LINEN_TEXT.gate_stats();
+    let p = PALETTE_TEXT.gate_stats();
+    let d_calls = SHELL_DRAW_GATE_STATS[0].load(Ordering::Relaxed);
+    let d_bytes = SHELL_DRAW_GATE_STATS[1].load(Ordering::Relaxed);
+    let d_fb = SHELL_DRAW_GATE_STATS[2].load(Ordering::Relaxed);
+    let d_wakes = SHELL_DRAW_GATE_STATS[3].load(Ordering::Relaxed);
+    let calls = l.calls.saturating_add(p.calls).saturating_add(d_calls);
+    let bytes = l.pushed_bytes.saturating_add(p.pushed_bytes).saturating_add(d_bytes);
+    let fallbacks = l.fallbacks.saturating_add(p.fallbacks).saturating_add(d_fb);
+    let wakes = l.wakes.saturating_add(p.wakes).saturating_add(d_wakes);
+    let cycles = l.cycles.saturating_add(p.cycles);
+    static mut LAST_LOGGED: u64 = 0;
+    let total = calls.saturating_add(fallbacks);
+    if total > LAST_LOGGED && (total.is_power_of_two() || LAST_LOGGED == 0) {
+        LAST_LOGGED = total;
+        sex_pdx::serial_record!(
+            "[display.gate.text] side=shell calls={} bytes={} fallbacks={} wakes={} cycles={}",
+            calls, bytes, fallbacks, wakes, cycles
+        );
+    }
+}
+
+/// Shell text drawing helper using bulk PKU gate when bound (`EXPORT_DISPLAY_TEXT`),
+/// transparently falling back to `pdx_call(SLOT_DISPLAY, 0xFB, sid, packed, arg2)`.
 /// No font duplication — sexdisplay renders glyphs from the 5x7 ASCII font.
 pub(crate) fn shell_draw_text(sid: u64, text: &[u8], color: u64) -> (usize, bool) {
+    use core::sync::atomic::Ordering;
     const MAX_CHUNK: usize = 8;
     // TEXT_MODEL_V2: display text_buf is 512 bytes; offsets past 255 ride
     // in arg2 bits 12-15 (legacy senders leave them zero).
     let max_bytes = text.len().min(512);
     let mut offset: usize = 0;
+    let mut need_wake = false;
+    if let Some(sid16) = u16::try_from(sid).ok().filter(|&s| s != 0) {
+        while offset < max_bytes {
+            let chunk = (max_bytes - offset).min(sex_pdx::text_batch::GATE_CHUNK_MAX);
+            let mut bytes = [0u8; sex_pdx::text_batch::GATE_CHUNK_MAX];
+            bytes[..chunk].copy_from_slice(&text[offset..offset + chunk]);
+            let (a0, a1, a2, a3) = sex_pdx::text_batch::GatePacket::LegacyDraw24 {
+                sid: sid16,
+                offset,
+                count: chunk,
+                color: color as u32,
+                bytes,
+            }
+            .encode();
+            match display_text_gate_push(a0, a1, a2, a3) {
+                Some(status) if sex_pdx::gate::is_ok(status) => {
+                    SHELL_DRAW_GATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    SHELL_DRAW_GATE_STATS[1].fetch_add(chunk as u64, Ordering::Relaxed);
+                    if sex_pdx::gate::needs_wake(status) {
+                        need_wake = true;
+                    }
+                    offset += chunk;
+                }
+                _ => {
+                    SHELL_DRAW_GATE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        if need_wake {
+            display_text_gate_wake();
+            SHELL_DRAW_GATE_STATS[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     while offset < max_bytes {
         let chunk = (max_bytes - offset).min(MAX_CHUNK);
         let mut packed: u64 = 0;
@@ -25,6 +114,7 @@ pub(crate) fn shell_draw_text(sid: u64, text: &[u8], color: u64) -> (usize, bool
         pdx_call(SLOT_DISPLAY, 0xFB, sid, packed, arg2);
         offset += chunk;
     }
+    unsafe { log_display_gate_stats(); }
     (offset, offset > 0)
 }
 
@@ -263,6 +353,8 @@ pub(crate) unsafe fn adopt_running_apps() {
 /// windows back, and send every view's content and the focus again.
 pub(crate) unsafe fn display_came_back() {
     fullscreen::display_restarted();
+    DISPLAY_TEXT_GATE.invalidate();
+    attach_display_text_gates();
     DISPLAY_SCALE.cancel();
     if let Ok(physical)=sex_pdx::display_boot::physical(){sex_pdx::desktop_style::set_ui_scale(sex_pdx::desktop_style::chrome::fit_scale(desktop_width()as u32,physical.scale,silkbar_model::MIN_CHROME_WIDTH));}
     static mut COMEBACKS: u32 = 0;
@@ -355,6 +447,7 @@ pub(crate) unsafe fn palette_text_poll() {
     if let linen_text_delivery::Poll::Complete(_) = PALETTE_TEXT.poll(4,display_admit) {
         sex_pdx::serial_record!("[launcher.text.admitted] complete=1");
     }
+    log_display_gate_stats();
 }
 pub(crate) unsafe fn palette_visibility_poll() {
     match PALETTE_VISIBILITY.poll(display_admit) {

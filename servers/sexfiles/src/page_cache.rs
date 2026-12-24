@@ -13,6 +13,7 @@
 //!   relying on a single volatile span in the shared DMA buffer.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::elastic_cache::{
     exceeds_shrink_hysteresis, page_cache_ceiling, page_cache_ceiling_with_self, probe_system_ram,
     ElasticTelemetry, RamSnapshot, MIB, PAGE_CACHE_INITIAL_ELASTIC_BLOCKS,
@@ -124,23 +125,51 @@ pub struct CacheStats {
     pub used: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeekResult {
+    Hit,
+    Miss,
+    Invalid,
+}
+
+const WORDS_PER_BLOCK: usize = BLOCK_SIZE / 8;
+
 struct CacheEntry {
-    block: u64,
-    valid: bool,
+    block: AtomicU64,
+    valid: AtomicU8,
     referenced: bool,
     prefetched: bool,
     dirty: bool,
 }
 
 impl CacheEntry {
-    const EMPTY: Self = Self {
-        block: 0,
-        valid: false,
-        referenced: false,
-        prefetched: false,
-        dirty: false,
-    };
+    fn empty() -> Self {
+        Self {
+            block: AtomicU64::new(0),
+            valid: AtomicU8::new(0),
+            referenced: false,
+            prefetched: false,
+            dirty: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.block.store(0, Ordering::Relaxed);
+        self.valid.store(0, Ordering::Relaxed);
+        self.referenced = false;
+        self.prefetched = false;
+        self.dirty = false;
+    }
+
+    fn clone_relaxed(&self) -> Self {
+        Self {
+            block: AtomicU64::new(self.block.load(Ordering::Relaxed)),
+            valid: AtomicU8::new(self.valid.load(Ordering::Relaxed)),
+            referenced: self.referenced,
+            prefetched: self.prefetched,
+            dirty: self.dirty,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -157,11 +186,23 @@ struct CompactElastic {
     ops_since_refresh: u8,
 }
 
-/// Elastic-budget file data page cache indexed by block LBA.
-pub struct PageCache {
-    data: Vec<[u8; BLOCK_SIZE]>,
+struct SeqWriteGuard<'a> {
+    seq: &'a AtomicU64,
+    odd: u64,
+}
+
+impl Drop for SeqWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.seq.store(self.odd.wrapping_add(1), Ordering::Release);
+    }
+}
+
+/// Elastic-budget file data page cache indexed by block LBA, with lock-free seqlock
+/// read-only peeking for PKU gate callers.
+struct PageCacheInner {
+    data: Vec<[AtomicU64; WORDS_PER_BLOCK]>,
     entries: Vec<CacheEntry>,
-    table: Vec<u32>,
+    table: Vec<AtomicU32>,
     table_mask: usize,
     cap: usize,
     used: usize,
@@ -173,41 +214,49 @@ pub struct PageCache {
     telemetry: CompactElastic,
 }
 
+pub struct PageCache {
+    seqlock: AtomicU64,
+    inner: PageCacheInner,
+}
+
 impl PageCache {
     /// Creates an empty pass-through cache (capacity 0, no heap allocation).
     pub const fn empty() -> Self {
         Self {
-            data: Vec::new(),
-            entries: Vec::new(),
-            table: Vec::new(),
-            table_mask: 0,
-            cap: 0,
-            used: 0,
-            clock_hand: 0,
-            ceiling: 0,
-            elastic: false,
-            oom_capped: false,
-            stats: CacheStats {
-                hits: 0,
-                misses: 0,
-                readahead_hits: 0,
-                evictions: 0,
-                writes_updated: 0,
-                invalidations: 0,
-                capacity: 0,
+            seqlock: AtomicU64::new(0),
+            inner: PageCacheInner {
+                data: Vec::new(),
+                entries: Vec::new(),
+                table: Vec::new(),
+                table_mask: 0,
+                cap: 0,
                 used: 0,
-            },
-            telemetry: CompactElastic {
-                shrinks: 0,
-                grows: 0,
-                oom_fallbacks: 0,
-                dirty_retained_on_shrink: 0,
-                last_failed_ceiling: 0,
-                last_oom_free_mib: 0,
-                peak_capacity: 0,
-                peak_used: 0,
-                last_pressure: 0,
-                ops_since_refresh: 0,
+                clock_hand: 0,
+                ceiling: 0,
+                elastic: false,
+                oom_capped: false,
+                stats: CacheStats {
+                    hits: 0,
+                    misses: 0,
+                    readahead_hits: 0,
+                    evictions: 0,
+                    writes_updated: 0,
+                    invalidations: 0,
+                    capacity: 0,
+                    used: 0,
+                },
+                telemetry: CompactElastic {
+                    shrinks: 0,
+                    grows: 0,
+                    oom_fallbacks: 0,
+                    dirty_retained_on_shrink: 0,
+                    last_failed_ceiling: 0,
+                    last_oom_free_mib: 0,
+                    peak_capacity: 0,
+                    peak_used: 0,
+                    last_pressure: 0,
+                    ops_since_refresh: 0,
+                },
             },
         }
     }
@@ -217,7 +266,7 @@ impl PageCache {
     #[allow(dead_code)]
     pub const fn empty_elastic() -> Self {
         let mut c = Self::empty();
-        c.elastic = true;
+        c.inner.elastic = true;
         c
     }
 
@@ -230,36 +279,39 @@ impl PageCache {
         // Keep hash load factor <= 0.5 for O(1) probing.
         let table_len = capacity.checked_mul(2)?.checked_next_power_of_two()?;
 
-        let mut data: Vec<[u8; BLOCK_SIZE]> = Vec::new();
+        let mut data: Vec<[AtomicU64; WORDS_PER_BLOCK]> = Vec::new();
         data.try_reserve_exact(capacity).ok()?;
-        data.resize(capacity, [0u8; BLOCK_SIZE]);
+        data.resize_with(capacity, || core::array::from_fn(|_| AtomicU64::new(0)));
 
         let mut entries: Vec<CacheEntry> = Vec::new();
         entries.try_reserve_exact(capacity).ok()?;
-        entries.resize(capacity, CacheEntry::EMPTY);
+        entries.resize_with(capacity, CacheEntry::empty);
 
-        let mut table: Vec<u32> = Vec::new();
+        let mut table: Vec<AtomicU32> = Vec::new();
         table.try_reserve_exact(table_len).ok()?;
-        table.resize(table_len, EMPTY_SLOT);
+        table.resize_with(table_len, || AtomicU32::new(EMPTY_SLOT));
 
         Some(Self {
-            data,
-            entries,
-            table,
-            table_mask: table_len - 1,
-            cap: capacity,
-            used: 0,
-            clock_hand: 0,
-            ceiling: capacity,
-            elastic: false,
-            oom_capped: false,
-            stats: CacheStats {
-                capacity,
-                ..CacheStats::default()
-            },
-            telemetry: CompactElastic {
-                peak_capacity: capacity,
-                ..CompactElastic::default()
+            seqlock: AtomicU64::new(0),
+            inner: PageCacheInner {
+                data,
+                entries,
+                table,
+                table_mask: table_len - 1,
+                cap: capacity,
+                used: 0,
+                clock_hand: 0,
+                ceiling: capacity,
+                elastic: false,
+                oom_capped: false,
+                stats: CacheStats {
+                    capacity,
+                    ..CacheStats::default()
+                },
+                telemetry: CompactElastic {
+                    peak_capacity: capacity,
+                    ..CompactElastic::default()
+                },
             },
         })
     }
@@ -277,9 +329,9 @@ impl PageCache {
         } else {
             Self::new_with_fallback(initial)
         };
-        cache.elastic = true;
-        cache.ceiling = ceiling;
-        cache.telemetry.peak_capacity = cache.cap;
+        cache.inner.elastic = true;
+        cache.inner.ceiling = ceiling;
+        cache.inner.telemetry.peak_capacity = cache.inner.cap;
         cache
     }
 
@@ -311,7 +363,7 @@ impl PageCache {
                 let effective_pressure = (budget.pressure.min(u8::MAX as u64) as u8).max(ram.pressure);
                 let ceiling = page_cache_ceiling(ram.total_ram_bytes, ram.free_ram_bytes, effective_pressure);
                 let mut cache = Self::new_elastic(ceiling);
-                cache.telemetry.last_pressure = effective_pressure;
+                cache.inner.telemetry.last_pressure = effective_pressure;
                 return cache;
             }
         }
@@ -346,51 +398,55 @@ impl PageCache {
     #[inline]
     pub fn elastic_stats(&self) -> ElasticTelemetry {
         ElasticTelemetry {
-            current_ceiling: self.ceiling,
-            current_slots_ceiling: self.ceiling,
-            active_capacity: self.cap,
-            active_used: self.used,
-            shrinks: self.telemetry.shrinks as u64,
-            grows: self.telemetry.grows as u64,
-            oom_fallbacks: self.telemetry.oom_fallbacks as u64,
-            dirty_retained_on_shrink: self.telemetry.dirty_retained_on_shrink as u64,
-            peak_capacity: self.telemetry.peak_capacity,
-            peak_used: self.telemetry.peak_used,
-            last_pressure: self.telemetry.last_pressure,
+            current_ceiling: self.inner.ceiling,
+            current_slots_ceiling: self.inner.ceiling,
+            active_capacity: self.inner.cap,
+            active_used: self.inner.used,
+            shrinks: self.inner.telemetry.shrinks as u64,
+            grows: self.inner.telemetry.grows as u64,
+            oom_fallbacks: self.inner.telemetry.oom_fallbacks as u64,
+            dirty_retained_on_shrink: self.inner.telemetry.dirty_retained_on_shrink as u64,
+            peak_capacity: self.inner.telemetry.peak_capacity,
+            peak_used: self.inner.telemetry.peak_used,
+            last_pressure: self.inner.telemetry.last_pressure,
         }
     }
 
     /// Number of dirty (unflushed) blocks currently resident.
     #[inline]
     pub fn dirty_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.valid && e.dirty).count()
+        self.inner
+            .entries
+            .iter()
+            .filter(|e| e.valid.load(Ordering::Relaxed) != 0 && e.dirty)
+            .count()
     }
 
     /// Applies an updated system RAM snapshot, accounting for `self`'s own cache
     /// footprint and hysteresis so `pressure == 0` never causes self-eviction thrash.
     pub fn apply_ram_snapshot(&mut self, ram: RamSnapshot) {
-        self.telemetry.last_pressure = ram.pressure;
-        let self_bytes = (self.cap as u64).saturating_mul(BLOCK_SIZE as u64);
+        self.inner.telemetry.last_pressure = ram.pressure;
+        let self_bytes = (self.inner.cap as u64).saturating_mul(BLOCK_SIZE as u64);
         let target = page_cache_ceiling_with_self(
             ram.total_ram_bytes,
             ram.free_ram_bytes,
             self_bytes,
             ram.pressure,
         );
-        if self.oom_capped
+        if self.inner.oom_capped
             && ram.pressure == 0
-            && (target > self.telemetry.last_failed_ceiling as usize
+            && (target > self.inner.telemetry.last_failed_ceiling as usize
                 || (ram.free_ram_bytes / MIB)
-                    >= (self.telemetry.last_oom_free_mib as u64).saturating_add(64))
+                    >= (self.inner.telemetry.last_oom_free_mib as u64).saturating_add(64))
         {
-            self.oom_capped = false;
+            self.inner.oom_capped = false;
         }
         self.apply_ceiling_with_pressure(target, ram.pressure);
     }
 
     /// Queries live system RAM/pressure on SexOS and adjusts the ceiling accordingly.
     pub fn refresh_from_system(&mut self) {
-        if !self.elastic {
+        if !self.inner.elastic {
             return;
         }
         #[cfg(target_os = "none")]
@@ -398,8 +454,9 @@ impl PageCache {
         #[cfg(not(target_os = "none"))]
         let heap_total = 0u64;
         if let Some(ram) = probe_system_ram(heap_total) {
-            if self.oom_capped && self.telemetry.last_oom_free_mib == 0 {
-                self.telemetry.last_oom_free_mib = (ram.free_ram_bytes / MIB).min(u32::MAX as u64) as u32;
+            if self.inner.oom_capped && self.inner.telemetry.last_oom_free_mib == 0 {
+                self.inner.telemetry.last_oom_free_mib =
+                    (ram.free_ram_bytes / MIB).min(u32::MAX as u64) as u32;
             }
             self.apply_ram_snapshot(ram);
         }
@@ -408,41 +465,47 @@ impl PageCache {
     /// Polls live pressure (rate-limited by caller/idle loop) without touching hot hits.
     #[allow(dead_code)]
     pub fn poll_pressure(&mut self) {
-        if !self.elastic {
+        if !self.inner.elastic {
             return;
         }
         #[cfg(target_os = "none")]
         {
             let p = sex_pdx::program_memory::pressure().min(u8::MAX as u64) as u8;
-            if p != self.telemetry.last_pressure || (p == 0 && self.cap == 0 && self.ceiling == 0) {
+            if p != self.inner.telemetry.last_pressure
+                || (p == 0 && self.inner.cap == 0 && self.inner.ceiling == 0)
+            {
                 self.refresh_from_system();
             }
         }
     }
 
     fn note_elastic_io(&mut self) {
-        if !self.elastic {
+        if !self.inner.elastic {
             return;
         }
-        if self.cap == 0 && self.ceiling == 0 {
-            self.telemetry.ops_since_refresh = self.telemetry.ops_since_refresh.wrapping_add(1);
-            if self.telemetry.ops_since_refresh >= 16 {
-                self.telemetry.ops_since_refresh = 0;
+        if self.inner.cap == 0 && self.inner.ceiling == 0 {
+            self.inner.telemetry.ops_since_refresh =
+                self.inner.telemetry.ops_since_refresh.wrapping_add(1);
+            if self.inner.telemetry.ops_since_refresh >= 16 {
+                self.inner.telemetry.ops_since_refresh = 0;
                 self.refresh_from_system();
             }
             return;
         }
-        self.telemetry.ops_since_refresh = self.telemetry.ops_since_refresh.saturating_add(1);
-        if self.telemetry.ops_since_refresh >= 64 {
-            self.telemetry.ops_since_refresh = 0;
+        self.inner.telemetry.ops_since_refresh =
+            self.inner.telemetry.ops_since_refresh.saturating_add(1);
+        if self.inner.telemetry.ops_since_refresh >= 64 {
+            self.inner.telemetry.ops_since_refresh = 0;
             self.refresh_from_system();
         }
     }
 
     fn apply_ceiling_with_pressure(&mut self, new_ceiling: usize, pressure: u8) {
-        self.elastic = true;
-        self.ceiling = new_ceiling;
-        if new_ceiling < self.cap && exceeds_shrink_hysteresis(self.cap, new_ceiling, pressure) {
+        self.inner.elastic = true;
+        self.inner.ceiling = new_ceiling;
+        if new_ceiling < self.inner.cap
+            && exceeds_shrink_hysteresis(self.inner.cap, new_ceiling, pressure)
+        {
             let _ = self.shrink_to(new_ceiling);
         }
     }
@@ -451,8 +514,8 @@ impl PageCache {
     /// (or immediately when `new_ceiling == 0`).
     #[allow(dead_code)]
     pub fn apply_ceiling(&mut self, new_ceiling: usize) {
-        if self.oom_capped && new_ceiling > self.telemetry.last_failed_ceiling as usize {
-            self.oom_capped = false;
+        if self.inner.oom_capped && new_ceiling > self.inner.telemetry.last_failed_ceiling as usize {
+            self.inner.oom_capped = false;
         }
         self.apply_ceiling_with_pressure(new_ceiling, if new_ceiling == 0 { 2 } else { 0 });
     }
@@ -466,49 +529,59 @@ impl PageCache {
     /// `data`. Under #1734, construct/resize a fresh `PageCache` and publish via
     /// `AtomicPtr::store(..., Release)` after quiescent reclamation.
     pub fn grow_capacity(&mut self, new_cap: usize) -> bool {
-        if new_cap <= self.cap {
+        if new_cap <= self.inner.cap {
             return true;
         }
-        let Some(new_table_len) = new_cap.checked_mul(2).and_then(|n| n.checked_next_power_of_two()) else {
-            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
-            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+        let Some(new_table_len) = new_cap.checked_mul(2).and_then(|n| n.checked_next_power_of_two())
+        else {
+            self.inner.telemetry.oom_fallbacks =
+                self.inner.telemetry.oom_fallbacks.saturating_add(1);
+            self.inner.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
             return false;
         };
-        let add = new_cap - self.cap;
+        let add = new_cap - self.inner.cap;
 
-        let mut new_table: Vec<u32> = Vec::new();
+        let mut new_table: Vec<AtomicU32> = Vec::new();
         if new_table.try_reserve_exact(new_table_len).is_err() {
-            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
-            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+            self.inner.telemetry.oom_fallbacks =
+                self.inner.telemetry.oom_fallbacks.saturating_add(1);
+            self.inner.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
             return false;
         }
-        if self.data.try_reserve_exact(add).is_err() {
-            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
-            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+        if self.inner.data.try_reserve_exact(add).is_err() {
+            self.inner.telemetry.oom_fallbacks =
+                self.inner.telemetry.oom_fallbacks.saturating_add(1);
+            self.inner.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
             return false;
         }
-        if self.entries.try_reserve_exact(add).is_err() {
-            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
-            self.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
+        if self.inner.entries.try_reserve_exact(add).is_err() {
+            self.inner.telemetry.oom_fallbacks =
+                self.inner.telemetry.oom_fallbacks.saturating_add(1);
+            self.inner.telemetry.last_failed_ceiling = new_cap.min(u32::MAX as usize) as u32;
             return false;
         }
 
-        self.data.resize(new_cap, [0u8; BLOCK_SIZE]);
-        self.entries.resize(new_cap, CacheEntry::EMPTY);
-        new_table.resize(new_table_len, EMPTY_SLOT);
+        let _guard = Self::seq_begin(&self.seqlock);
+        self.inner
+            .data
+            .resize_with(new_cap, || core::array::from_fn(|_| AtomicU64::new(0)));
+        self.inner.entries.resize_with(new_cap, CacheEntry::empty);
+        new_table.resize_with(new_table_len, || AtomicU32::new(EMPTY_SLOT));
 
-        let old_cap = self.cap;
-        self.table = new_table;
-        self.table_mask = new_table_len - 1;
-        self.cap = new_cap;
-        self.clock_hand = old_cap;
+        let old_cap = self.inner.cap;
+        self.inner.table = new_table;
+        self.inner.table_mask = new_table_len - 1;
+        self.inner.cap = new_cap;
+        self.inner.clock_hand = old_cap;
         for slot in 0..new_cap {
-            if self.entries[slot].valid {
-                self.table_insert(self.entries[slot].block, slot as u32);
+            if self.inner.entries[slot].valid.load(Ordering::Relaxed) != 0 {
+                let b = self.inner.entries[slot].block.load(Ordering::Relaxed);
+                self.inner.table_insert(b, slot as u32);
             }
         }
-        self.telemetry.grows = self.telemetry.grows.saturating_add(1);
-        self.telemetry.peak_capacity = self.telemetry.peak_capacity.max(self.cap);
+        self.inner.telemetry.grows = self.inner.telemetry.grows.saturating_add(1);
+        self.inner.telemetry.peak_capacity =
+            self.inner.telemetry.peak_capacity.max(self.inner.cap);
         true
     }
 
@@ -516,34 +589,40 @@ impl PageCache {
     /// `try_reserve_exact`. Never calls `Vec::shrink_to_fit()` (which could abort on
     /// allocators without `realloc`). If any `try_reserve_exact` fails, keeps existing
     /// truncated storage 100% intact.
-    fn try_repack_smaller(&mut self) {
-        if self.cap == 0 || self.data.capacity() <= self.cap.saturating_mul(2) {
+    fn try_repack_smaller(inner: &mut PageCacheInner) {
+        if inner.cap == 0 || inner.data.capacity() <= inner.cap.saturating_mul(2) {
             return;
         }
-        let new_table_len = self.table.len();
-        let mut new_data: Vec<[u8; BLOCK_SIZE]> = Vec::new();
-        if new_data.try_reserve_exact(self.cap).is_err() {
-            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+        let new_table_len = inner.table.len();
+        let mut new_data: Vec<[AtomicU64; WORDS_PER_BLOCK]> = Vec::new();
+        if new_data.try_reserve_exact(inner.cap).is_err() {
+            inner.telemetry.oom_fallbacks = inner.telemetry.oom_fallbacks.saturating_add(1);
             return;
         }
         let mut new_entries: Vec<CacheEntry> = Vec::new();
-        if new_entries.try_reserve_exact(self.cap).is_err() {
-            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+        if new_entries.try_reserve_exact(inner.cap).is_err() {
+            inner.telemetry.oom_fallbacks = inner.telemetry.oom_fallbacks.saturating_add(1);
             return;
         }
-        let mut new_table: Vec<u32> = Vec::new();
+        let mut new_table: Vec<AtomicU32> = Vec::new();
         if new_table.try_reserve_exact(new_table_len).is_err() {
-            self.telemetry.oom_fallbacks = self.telemetry.oom_fallbacks.saturating_add(1);
+            inner.telemetry.oom_fallbacks = inner.telemetry.oom_fallbacks.saturating_add(1);
             return;
         }
 
-        new_data.extend_from_slice(&self.data[..self.cap]);
-        new_entries.extend_from_slice(&self.entries[..self.cap]);
-        new_table.extend_from_slice(&self.table[..new_table_len]);
+        for slot in 0..inner.cap {
+            new_data.push(core::array::from_fn(|w| {
+                AtomicU64::new(inner.data[slot][w].load(Ordering::Relaxed))
+            }));
+            new_entries.push(inner.entries[slot].clone_relaxed());
+        }
+        for t in &inner.table[..new_table_len] {
+            new_table.push(AtomicU32::new(t.load(Ordering::Relaxed)));
+        }
 
-        self.data = new_data;
-        self.entries = new_entries;
-        self.table = new_table;
+        inner.data = new_data;
+        inner.entries = new_entries;
+        inner.table = new_table;
     }
 
     /// Shrinks cache capacity to `target_cap`, evicting clean blocks first and never
@@ -555,28 +634,31 @@ impl PageCache {
     /// SAFETY (PR #1734 rebase contract): Must not mutate buffers in-place while lockless
     /// readers exist; under #1734 publish a shrunk clone via `AtomicPtr` swap.
     pub fn shrink_to(&mut self, target_cap: usize) -> usize {
-        if target_cap >= self.cap {
+        if target_cap >= self.inner.cap {
             return 0;
         }
+        let _guard = Self::seq_begin(&self.seqlock);
         let mut evicted = 0usize;
-        if self.used > target_cap {
-            let max_steps = self.cap.saturating_mul(2).max(1);
+        if self.inner.used > target_cap {
+            let max_steps = self.inner.cap.saturating_mul(2).max(1);
             let mut steps = 0usize;
-            while self.used > target_cap && steps < max_steps {
-                let slot = self.clock_hand;
-                self.clock_hand = (slot + 1) % self.cap;
+            while self.inner.used > target_cap && steps < max_steps {
+                let slot = self.inner.clock_hand;
+                self.inner.clock_hand = (slot + 1) % self.inner.cap;
                 steps += 1;
-                if !self.entries[slot].valid || self.entries[slot].dirty {
+                if self.inner.entries[slot].valid.load(Ordering::Relaxed) == 0
+                    || self.inner.entries[slot].dirty
+                {
                     continue;
                 }
-                if self.entries[slot].referenced {
-                    self.entries[slot].referenced = false;
+                if self.inner.entries[slot].referenced {
+                    self.inner.entries[slot].referenced = false;
                 } else {
-                    let old_block = self.entries[slot].block;
-                    self.table_remove(old_block);
-                    self.entries[slot] = CacheEntry::EMPTY;
-                    self.used -= 1;
-                    self.stats.evictions = self.stats.evictions.saturating_add(1);
+                    let old_block = self.inner.entries[slot].block.load(Ordering::Relaxed);
+                    self.inner.table_remove(old_block);
+                    self.inner.entries[slot].reset();
+                    self.inner.used -= 1;
+                    self.inner.stats.evictions = self.inner.stats.evictions.saturating_add(1);
                     evicted += 1;
                 }
             }
@@ -585,62 +667,68 @@ impl PageCache {
         let dirty_remaining = self.dirty_count();
         let effective_target = target_cap.max(dirty_remaining);
         if dirty_remaining > target_cap {
-            self.telemetry.dirty_retained_on_shrink = self
+            self.inner.telemetry.dirty_retained_on_shrink = self
+                .inner
                 .telemetry
                 .dirty_retained_on_shrink
                 .saturating_add(dirty_remaining.min(u32::MAX as usize) as u32);
         }
-        if effective_target >= self.cap {
-            self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
+        if effective_target >= self.inner.cap {
+            self.inner.telemetry.shrinks = self.inner.telemetry.shrinks.saturating_add(1);
             return evicted;
         }
 
         if effective_target == 0 {
-            self.data = Vec::new();
-            self.entries = Vec::new();
-            self.table = Vec::new();
-            self.table_mask = 0;
-            self.cap = 0;
-            self.used = 0;
-            self.clock_hand = 0;
-            self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
+            self.inner.data = Vec::new();
+            self.inner.entries = Vec::new();
+            self.inner.table = Vec::new();
+            self.inner.table_mask = 0;
+            self.inner.cap = 0;
+            self.inner.used = 0;
+            self.inner.clock_hand = 0;
+            self.inner.telemetry.shrinks = self.inner.telemetry.shrinks.saturating_add(1);
             return evicted;
         }
 
-        // Compact surviving entries from [effective_target..self.cap) into [0..effective_target).
+        // Compact surviving entries from [effective_target..self.inner.cap) into [0..effective_target).
         let mut dst = 0usize;
-        for src in effective_target..self.cap {
-            if !self.entries[src].valid {
+        for src in effective_target..self.inner.cap {
+            if self.inner.entries[src].valid.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            while dst < effective_target && self.entries[dst].valid {
+            while dst < effective_target
+                && self.inner.entries[dst].valid.load(Ordering::Relaxed) != 0
+            {
                 dst += 1;
             }
             if dst < effective_target {
-                self.data.swap(dst, src);
-                self.entries.swap(dst, src);
+                self.inner.data.swap(dst, src);
+                self.inner.entries.swap(dst, src);
                 dst += 1;
             }
         }
 
-        let new_table_len = (effective_target * 2).next_power_of_two().min(self.table.len());
-        for slot in &mut self.table[..new_table_len] {
-            *slot = EMPTY_SLOT;
+        let new_table_len = (effective_target * 2)
+            .next_power_of_two()
+            .min(self.inner.table.len());
+        for slot in &mut self.inner.table[..new_table_len] {
+            slot.store(EMPTY_SLOT, Ordering::Relaxed);
         }
-        self.table_mask = new_table_len - 1;
+        self.inner.table_mask = new_table_len - 1;
         for slot in 0..effective_target {
-            if self.entries[slot].valid {
-                self.table_insert(self.entries[slot].block, slot as u32);
+            if self.inner.entries[slot].valid.load(Ordering::Relaxed) != 0 {
+                let b = self.inner.entries[slot].block.load(Ordering::Relaxed);
+                self.inner.table_insert(b, slot as u32);
             }
         }
 
-        self.data.truncate(effective_target);
-        self.entries.truncate(effective_target);
-        self.table.truncate(new_table_len);
-        self.cap = effective_target;
-        self.clock_hand %= effective_target;
-        self.try_repack_smaller();
-        self.telemetry.shrinks = self.telemetry.shrinks.saturating_add(1);
+        self.inner.data.truncate(effective_target);
+        self.inner.entries.truncate(effective_target);
+        self.inner.table.truncate(new_table_len);
+        self.inner.cap = effective_target;
+        self.inner.clock_hand %= effective_target;
+        Self::try_repack_smaller(&mut self.inner);
+        self.inner.telemetry.shrinks = self.inner.telemetry.shrinks.saturating_add(1);
         evicted
     }
 
@@ -648,215 +736,141 @@ impl PageCache {
     #[inline]
     #[allow(dead_code)]
     pub fn heap_bytes(&self) -> usize {
-        self.data.capacity() * BLOCK_SIZE
-            + self.entries.capacity() * core::mem::size_of::<CacheEntry>()
-            + self.table.capacity() * core::mem::size_of::<u32>()
+        self.inner.data.capacity() * BLOCK_SIZE
+            + self.inner.entries.capacity() * core::mem::size_of::<CacheEntry>()
+            + self.inner.table.capacity() * core::mem::size_of::<AtomicU32>()
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.cap
+        self.inner.cap
     }
 
     #[inline]
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.used
+        self.inner.used
     }
 
     #[inline]
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
-        self.used == 0
+        self.inner.used == 0
     }
 
     #[inline]
     pub fn stats(&self) -> CacheStats {
         CacheStats {
-            capacity: self.cap,
-            used: self.used,
-            ..self.stats
+            capacity: self.inner.cap,
+            used: self.inner.used,
+            ..self.inner.stats
         }
     }
 
+    fn seq_begin(seqlock: &AtomicU64) -> SeqWriteGuard<'_> {
+        let g = seqlock.load(Ordering::Relaxed);
+        let odd = g | 1;
+        seqlock.store(odd, Ordering::Release);
+        fence(Ordering::Release);
+        SeqWriteGuard { seq: seqlock, odd }
+    }
+
+    #[cfg(test)]
     #[inline]
-    fn hash_index(&self, block: u64) -> usize {
-        // Fibonacci / splitmix64 finalizer step for uniform distribution over sequential LBAs.
-        let mut h = block.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^= h >> 27;
-        (h as usize) & self.table_mask
+    pub fn seqlock_generation(&self) -> u64 {
+        self.seqlock.load(Ordering::Acquire)
     }
 
-    fn find_slot(&self, block: u64) -> Option<usize> {
-        if self.cap == 0 {
-            return None;
-        }
-        let mut idx = self.hash_index(block);
-        loop {
-            let slot = self.table[idx];
-            if slot == EMPTY_SLOT {
-                return None;
-            }
-            let s = slot as usize;
-            if self.entries[s].valid && self.entries[s].block == block {
-                return Some(s);
-            }
-            idx = (idx + 1) & self.table_mask;
-        }
-    }
-
-    fn table_insert(&mut self, block: u64, slot: u32) {
-        let mut idx = self.hash_index(block);
-        while self.table[idx] != EMPTY_SLOT {
-            idx = (idx + 1) & self.table_mask;
-        }
-        self.table[idx] = slot;
-    }
-
-    /// Removes `block` from the open-addressing hash table using backward-shift deletion.
-    fn table_remove(&mut self, block: u64) {
-        let mut i = self.hash_index(block);
-        loop {
-            let slot = self.table[i];
-            if slot == EMPTY_SLOT {
-                return;
-            }
-            if self.entries[slot as usize].block == block {
-                break;
-            }
-            i = (i + 1) & self.table_mask;
-        }
-        self.table[i] = EMPTY_SLOT;
-        let mut j = (i + 1) & self.table_mask;
-        while self.table[j] != EMPTY_SLOT {
-            let moved_slot = self.table[j];
-            let natural = self.hash_index(self.entries[moved_slot as usize].block);
-            let dist_from_natural = j.wrapping_sub(natural) & self.table_mask;
-            let dist_from_hole = j.wrapping_sub(i) & self.table_mask;
-            if dist_from_natural >= dist_from_hole {
-                self.table[i] = moved_slot;
-                self.table[j] = EMPTY_SLOT;
-                i = j;
-            }
-            j = (j + 1) & self.table_mask;
-        }
+    #[cfg(test)]
+    #[inline]
+    pub fn set_seqlock_for_test(&self, gen_val: u64) {
+        self.seqlock.store(gen_val, Ordering::Release);
     }
 
     /// Checks whether `block` is resident without updating stats or CLOCK bits.
     #[inline]
     pub fn contains(&self, block: u64) -> bool {
-        self.find_slot(block).is_some()
+        self.inner.find_slot(block).is_some()
     }
 
     #[inline]
     pub fn record_miss(&mut self) {
-        self.stats.misses = self.stats.misses.saturating_add(1);
+        self.inner.stats.misses = self.inner.stats.misses.saturating_add(1);
+    }
+
+    /// Lock-free, zero-allocation seqlock peek of `[offset_in_block .. offset_in_block + out.len())`
+    /// in cached block `block`. Never spins on odd generation; zeroes `out` and returns
+    /// `PeekResult::Miss` on odd/changed generation or miss.
+    #[inline]
+    pub fn peek_seqlock(&self, block: u64, offset_in_block: usize, out: &mut [u8]) -> PeekResult {
+        self.peek_seqlock_inner(block, offset_in_block, out, || {})
+    }
+
+    /// Seqlock peek with an observation hook invoked between payload copy and `gen2` check
+    /// so host tests can inject concurrent torn writes deterministically.
+    #[cfg(test)]
+    pub fn peek_seqlock_observed(
+        &self,
+        block: u64,
+        offset_in_block: usize,
+        out: &mut [u8],
+        mid_copy_hook: impl FnMut(),
+    ) -> PeekResult {
+        self.peek_seqlock_inner(block, offset_in_block, out, mid_copy_hook)
+    }
+
+    fn peek_seqlock_inner(
+        &self,
+        block: u64,
+        offset_in_block: usize,
+        out: &mut [u8],
+        mut mid_copy_hook: impl FnMut(),
+    ) -> PeekResult {
+        if out.is_empty()
+            || offset_in_block
+                .checked_add(out.len())
+                .is_none_or(|end| end > BLOCK_SIZE)
+        {
+            return PeekResult::Invalid;
+        }
+        if self.inner.cap == 0 {
+            return PeekResult::Miss;
+        }
+        let gen1 = self.seqlock.load(Ordering::Acquire);
+        if gen1 & 1 != 0 {
+            return PeekResult::Miss;
+        }
+        let Some(slot) = self.inner.find_slot(block) else {
+            return PeekResult::Miss;
+        };
+        self.inner.read_slot_slice(slot, offset_in_block, out);
+        mid_copy_hook();
+        fence(Ordering::Acquire);
+        let gen2 = self.seqlock.load(Ordering::Relaxed);
+        if gen1 != gen2 {
+            out.fill(0);
+            return PeekResult::Miss;
+        }
+        PeekResult::Hit
     }
 
     /// Looks up `block`. On hit, copies into `out`, marks the page referenced,
     /// and returns `Some(was_prefetched)`. On miss, increments `misses` and returns `None`.
     pub fn get(&mut self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Option<bool> {
-        let Some(slot) = self.find_slot(block) else {
-            self.stats.misses = self.stats.misses.saturating_add(1);
+        let Some(slot) = self.inner.find_slot(block) else {
+            self.inner.stats.misses = self.inner.stats.misses.saturating_add(1);
             return None;
         };
-        let entry = &mut self.entries[slot];
+        let entry = &mut self.inner.entries[slot];
         let was_prefetched = entry.prefetched;
         entry.referenced = true;
         entry.prefetched = false;
-        self.stats.hits = self.stats.hits.saturating_add(1);
+        self.inner.stats.hits = self.inner.stats.hits.saturating_add(1);
         if was_prefetched {
-            self.stats.readahead_hits = self.stats.readahead_hits.saturating_add(1);
+            self.inner.stats.readahead_hits = self.inner.stats.readahead_hits.saturating_add(1);
         }
-        out.copy_from_slice(&self.data[slot]);
+        self.inner.read_slot_slice(slot, 0, out);
         Some(was_prefetched)
-    }
-
-    fn alloc_slot(&mut self) -> Option<usize> {
-        if self.cap == 0 {
-            return None;
-        }
-        if self.used < self.cap {
-            for _ in 0..self.cap {
-                let slot = self.clock_hand;
-                self.clock_hand = (slot + 1) % self.cap;
-                if !self.entries[slot].valid {
-                    return Some(slot);
-                }
-            }
-        }
-        let max_steps = self.cap.saturating_mul(2).max(1);
-        for _ in 0..max_steps {
-            let slot = self.clock_hand;
-            self.clock_hand = (slot + 1) % self.cap;
-            if !self.entries[slot].valid {
-                return Some(slot);
-            }
-            if self.entries[slot].dirty {
-                continue;
-            }
-            if self.entries[slot].referenced {
-                self.entries[slot].referenced = false;
-            } else {
-                let old_block = self.entries[slot].block;
-                self.table_remove(old_block);
-                self.entries[slot] = CacheEntry::EMPTY;
-                self.used -= 1;
-                self.stats.evictions = self.stats.evictions.saturating_add(1);
-                return Some(slot);
-            }
-        }
-        None
-    }
-
-    fn insert_inner(&mut self, block: u64, src: &[u8; BLOCK_SIZE], prefetched: bool, dirty: bool) -> bool {
-        if self.cap == 0 {
-            if self.elastic && self.ceiling > 0 && !self.oom_capped {
-                let init = self.ceiling.min(PAGE_CACHE_INITIAL_ELASTIC_BLOCKS).max(1);
-                if !self.grow_capacity(init) {
-                    self.oom_capped = true;
-                    self.telemetry.last_failed_ceiling = self.ceiling.min(u32::MAX as usize) as u32;
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-        if let Some(slot) = self.find_slot(block) {
-            if !prefetched || dirty {
-                self.data[slot].copy_from_slice(src);
-                self.entries[slot].referenced = true;
-                self.entries[slot].prefetched = false;
-                if dirty {
-                    self.entries[slot].dirty = true;
-                }
-            }
-            return true;
-        }
-        if self.used == self.cap && self.elastic && self.cap < self.ceiling && !self.oom_capped {
-            let next_cap = self.cap.saturating_mul(2).max(1).min(self.ceiling);
-            if !self.grow_capacity(next_cap) {
-                self.oom_capped = true;
-                self.telemetry.last_failed_ceiling = self.ceiling.min(u32::MAX as usize) as u32;
-            }
-        }
-        let Some(slot) = self.alloc_slot() else {
-            return false;
-        };
-        self.data[slot].copy_from_slice(src);
-        self.entries[slot] = CacheEntry {
-            block,
-            valid: true,
-            referenced: !prefetched,
-            prefetched,
-            dirty,
-        };
-        self.table_insert(block, slot as u32);
-        self.used += 1;
-        self.telemetry.peak_used = self.telemetry.peak_used.max(self.used);
-        true
     }
 
     /// Inserts `block` into the cache.
@@ -878,10 +892,79 @@ impl PageCache {
     /// Marks an already-resident block clean once flushed to disk.
     #[allow(dead_code)]
     pub fn mark_clean(&mut self, block: u64) -> bool {
-        let Some(slot) = self.find_slot(block) else {
+        let Some(slot) = self.inner.find_slot(block) else {
             return false;
         };
-        self.entries[slot].dirty = false;
+        self.inner.entries[slot].dirty = false;
+        true
+    }
+
+    fn insert_inner(
+        &mut self,
+        block: u64,
+        src: &[u8; BLOCK_SIZE],
+        prefetched: bool,
+        dirty: bool,
+    ) -> bool {
+        if self.inner.cap == 0 {
+            if self.inner.elastic && self.inner.ceiling > 0 && !self.inner.oom_capped {
+                let init = self
+                    .inner
+                    .ceiling
+                    .min(PAGE_CACHE_INITIAL_ELASTIC_BLOCKS)
+                    .max(1);
+                if !self.grow_capacity(init) {
+                    self.inner.oom_capped = true;
+                    self.inner.telemetry.last_failed_ceiling =
+                        self.inner.ceiling.min(u32::MAX as usize) as u32;
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if let Some(slot) = self.inner.find_slot(block) {
+            if !prefetched || dirty {
+                let _guard = Self::seq_begin(&self.seqlock);
+                self.inner.write_slot_data(slot, src);
+                self.inner.entries[slot].referenced = true;
+                self.inner.entries[slot].prefetched = false;
+                if dirty {
+                    self.inner.entries[slot].dirty = true;
+                }
+            }
+            return true;
+        }
+        if self.inner.used == self.inner.cap
+            && self.inner.elastic
+            && self.inner.cap < self.inner.ceiling
+            && !self.inner.oom_capped
+        {
+            let next_cap = self
+                .inner
+                .cap
+                .saturating_mul(2)
+                .max(1)
+                .min(self.inner.ceiling);
+            if !self.grow_capacity(next_cap) {
+                self.inner.oom_capped = true;
+                self.inner.telemetry.last_failed_ceiling =
+                    self.inner.ceiling.min(u32::MAX as usize) as u32;
+            }
+        }
+        let _guard = Self::seq_begin(&self.seqlock);
+        let Some(slot) = self.inner.alloc_slot() else {
+            return false;
+        };
+        self.inner.write_slot_data(slot, src);
+        self.inner.entries[slot].block.store(block, Ordering::Relaxed);
+        self.inner.entries[slot].valid.store(1, Ordering::Relaxed);
+        self.inner.entries[slot].referenced = !prefetched;
+        self.inner.entries[slot].prefetched = prefetched;
+        self.inner.entries[slot].dirty = dirty;
+        self.inner.table_insert(block, slot as u32);
+        self.inner.used += 1;
+        self.inner.telemetry.peak_used = self.inner.telemetry.peak_used.max(self.inner.used);
         true
     }
 
@@ -889,7 +972,7 @@ impl PageCache {
     /// for a contiguous write starting at `first`.
     #[allow(dead_code)]
     pub fn write_through(&mut self, first: u64, data: &[u8]) {
-        if self.cap == 0 || data.len() % BLOCK_SIZE != 0 {
+        if self.inner.cap == 0 || data.len() % BLOCK_SIZE != 0 {
             return;
         }
         let blocks = data.len() / BLOCK_SIZE;
@@ -898,61 +981,202 @@ impl PageCache {
                 .try_into()
                 .expect("chunk is BLOCK_SIZE");
             self.insert(first + i as u64, chunk, false);
-            self.stats.writes_updated = self.stats.writes_updated.saturating_add(1);
+            self.inner.stats.writes_updated = self.inner.stats.writes_updated.saturating_add(1);
         }
     }
 
     /// Invalidates a single block if present. Returns `true` if it was evicted.
     pub fn invalidate_block(&mut self, block: u64) -> bool {
-        let Some(slot) = self.find_slot(block) else {
+        if self.inner.cap == 0 || self.inner.used == 0 {
             return false;
-        };
-        self.table_remove(block);
-        self.entries[slot] = CacheEntry::EMPTY;
-        self.used -= 1;
-        self.stats.invalidations = self.stats.invalidations.saturating_add(1);
-        true
+        }
+        let _guard = Self::seq_begin(&self.seqlock);
+        self.inner.invalidate_block_inner(block)
     }
 
     /// Invalidates `[first, first + count)` from the cache.
     pub fn invalidate_range(&mut self, first: u64, count: u64) {
-        if self.cap == 0 || self.used == 0 || count == 0 {
+        if self.inner.cap == 0 || self.inner.used == 0 || count == 0 {
             return;
         }
+        let _guard = Self::seq_begin(&self.seqlock);
         // If invalidating more blocks than currently resident, scanning entries is faster.
-        if count >= self.cap as u64 {
+        if count >= self.inner.cap as u64 {
             let end = first.saturating_add(count);
-            for slot in 0..self.cap {
-                if self.entries[slot].valid {
-                    let b = self.entries[slot].block;
+            for slot in 0..self.inner.cap {
+                if self.inner.entries[slot].valid.load(Ordering::Relaxed) != 0 {
+                    let b = self.inner.entries[slot].block.load(Ordering::Relaxed);
                     if b >= first && b < end {
-                        self.table_remove(b);
-                        self.entries[slot] = CacheEntry::EMPTY;
-                        self.used -= 1;
-                        self.stats.invalidations = self.stats.invalidations.saturating_add(1);
+                        self.inner.table_remove(b);
+                        self.inner.entries[slot].reset();
+                        self.inner.used -= 1;
+                        self.inner.stats.invalidations = self.inner.stats.invalidations.saturating_add(1);
                     }
                 }
             }
             return;
         }
         for i in 0..count {
-            let _ = self.invalidate_block(first.saturating_add(i));
+            let _ = self.inner.invalidate_block_inner(first.saturating_add(i));
         }
     }
 
     /// Drops all cached blocks cleanly (e.g. on remount or device reset).
     pub fn clear(&mut self) {
-        if self.cap == 0 {
+        if self.inner.cap == 0 {
             return;
         }
-        for e in self.entries.iter_mut() {
-            *e = CacheEntry::EMPTY;
+        let _guard = Self::seq_begin(&self.seqlock);
+        for e in self.inner.entries.iter_mut() {
+            e.reset();
         }
-        for t in self.table.iter_mut() {
-            *t = EMPTY_SLOT;
+        for t in self.inner.table.iter_mut() {
+            t.store(EMPTY_SLOT, Ordering::Relaxed);
         }
-        self.used = 0;
-        self.clock_hand = 0;
+        self.inner.used = 0;
+        self.inner.clock_hand = 0;
+    }
+}
+
+impl PageCacheInner {
+    #[inline]
+    fn hash_index(&self, block: u64) -> usize {
+        // Fibonacci / splitmix64 finalizer step for uniform distribution over sequential LBAs.
+        let mut h = block.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        (h as usize) & self.table_mask
+    }
+
+    fn write_slot_data(&self, slot: usize, src: &[u8; BLOCK_SIZE]) {
+        for (dst_w, chunk) in self.data[slot].iter().zip(src.chunks_exact(8)) {
+            dst_w.store(u64::from_le_bytes(chunk.try_into().unwrap()), Ordering::Relaxed);
+        }
+    }
+
+    fn read_slot_slice(&self, slot: usize, offset_in_block: usize, out: &mut [u8]) {
+        let words = &self.data[slot];
+        let mut off = offset_in_block;
+        let mut dst_pos = 0usize;
+        while dst_pos < out.len() {
+            let word = words[off / 8].load(Ordering::Relaxed).to_le_bytes();
+            let in_word = off % 8;
+            let take = (8 - in_word).min(out.len() - dst_pos);
+            out[dst_pos..dst_pos + take].copy_from_slice(&word[in_word..in_word + take]);
+            off += take;
+            dst_pos += take;
+        }
+    }
+
+    fn find_slot(&self, block: u64) -> Option<usize> {
+        if self.cap == 0 {
+            return None;
+        }
+        let mut idx = self.hash_index(block);
+        for _ in 0..=self.table_mask {
+            let slot = self.table[idx].load(Ordering::Relaxed);
+            if slot == EMPTY_SLOT {
+                return None;
+            }
+            let s = slot as usize;
+            if s < self.cap
+                && self.entries[s].valid.load(Ordering::Relaxed) != 0
+                && self.entries[s].block.load(Ordering::Relaxed) == block
+            {
+                return Some(s);
+            }
+            idx = (idx + 1) & self.table_mask;
+        }
+        None
+    }
+
+    fn table_insert(&mut self, block: u64, slot: u32) {
+        let mut idx = self.hash_index(block);
+        while self.table[idx].load(Ordering::Relaxed) != EMPTY_SLOT {
+            idx = (idx + 1) & self.table_mask;
+        }
+        self.table[idx].store(slot, Ordering::Relaxed);
+    }
+
+    /// Removes `block` from the open-addressing hash table using backward-shift deletion.
+    fn table_remove(&mut self, block: u64) {
+        let mut i = self.hash_index(block);
+        loop {
+            let slot = self.table[i].load(Ordering::Relaxed);
+            if slot == EMPTY_SLOT {
+                return;
+            }
+            if self.entries[slot as usize].block.load(Ordering::Relaxed) == block {
+                break;
+            }
+            i = (i + 1) & self.table_mask;
+        }
+        self.table[i].store(EMPTY_SLOT, Ordering::Relaxed);
+        let mut j = (i + 1) & self.table_mask;
+        loop {
+            let moved_slot = self.table[j].load(Ordering::Relaxed);
+            if moved_slot == EMPTY_SLOT {
+                break;
+            }
+            let natural = self.hash_index(self.entries[moved_slot as usize].block.load(Ordering::Relaxed));
+            let dist_from_natural = j.wrapping_sub(natural) & self.table_mask;
+            let dist_from_hole = j.wrapping_sub(i) & self.table_mask;
+            if dist_from_natural >= dist_from_hole {
+                self.table[i].store(moved_slot, Ordering::Relaxed);
+                self.table[j].store(EMPTY_SLOT, Ordering::Relaxed);
+                i = j;
+            }
+            j = (j + 1) & self.table_mask;
+        }
+    }
+
+    fn alloc_slot(&mut self) -> Option<usize> {
+        if self.cap == 0 {
+            return None;
+        }
+        if self.used < self.cap {
+            for _ in 0..self.cap {
+                let slot = self.clock_hand;
+                self.clock_hand = (slot + 1) % self.cap;
+                if self.entries[slot].valid.load(Ordering::Relaxed) == 0 {
+                    return Some(slot);
+                }
+            }
+        }
+        let max_steps = self.cap.saturating_mul(2).max(1);
+        for _ in 0..max_steps {
+            let slot = self.clock_hand;
+            self.clock_hand = (slot + 1) % self.cap;
+            if self.entries[slot].valid.load(Ordering::Relaxed) == 0 {
+                return Some(slot);
+            }
+            if self.entries[slot].dirty {
+                continue;
+            }
+            if self.entries[slot].referenced {
+                self.entries[slot].referenced = false;
+            } else {
+                let old_block = self.entries[slot].block.load(Ordering::Relaxed);
+                self.table_remove(old_block);
+                self.entries[slot].reset();
+                self.used -= 1;
+                self.stats.evictions = self.stats.evictions.saturating_add(1);
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn invalidate_block_inner(&mut self, block: u64) -> bool {
+        let Some(slot) = self.find_slot(block) else {
+            return false;
+        };
+        self.table_remove(block);
+        self.entries[slot].reset();
+        self.used -= 1;
+        self.stats.invalidations = self.stats.invalidations.saturating_add(1);
+        true
     }
 }
 

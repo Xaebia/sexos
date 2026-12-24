@@ -2928,7 +2928,12 @@ pub extern "C" fn _start() -> ! {
         if presentation_pending && !unsafe{DISPLAY_IO.pending()} && sex_pdx::pdx_call_checked(SLOT_DISPLAY,sex_pdx::app_lifecycle::OP_APP_PRESENT,catalog.surface_id,1,0).is_ok(){presentation_pending=false;presentation_sent=true;}
         unsafe{record_command::RECORD.poll();}
         if unsafe{capture_command::CAPTURE.step(sb,!DISPLAY_IO.pending(),now)}{unsafe{content_render(&line,sb);}}
-        if unsafe{fs_commands::FS.send(sb,now)}{}
+        {
+            let was_busy = unsafe { fs_commands::FS.busy() };
+            if unsafe { fs_commands::FS.send(sb, now) } && was_busy && unsafe { !fs_commands::FS.busy() } {
+                unsafe { content_render(&line, sb); }
+            }
+        }
         {
             let idle=unsafe{!fs_commands::FS.busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()};
             // A line held while the session file was busy runs before the session opens more.

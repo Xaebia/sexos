@@ -197,6 +197,9 @@ pub extern "C" fn trampoline_main() {
     crash_keeper.load(&mut crate::history_disk::DiskIo);
     crash_keeper.sync(&mut crate::history_disk::DiskIo);
     crate::gate_ping::prove();
+    crate::fs_service::warm_spindle_regions();
+    let peek_gate = sex_pdx::gate::create(crate::gate_peek::entry, sex_pdx::gate::EXPORT_FILES_PEEK);
+    sex_pdx::serial_record!("[files.gate.peek.export] ok={} status={:#x}", peek_gate.is_ok() as u8, peek_gate.err().unwrap_or(0));
     // The next request, when a reply that waited brought it back in registers.
     let mut next:Option<sex_pdx::PdxMessage>=None;
     loop {

@@ -228,6 +228,23 @@ fn client_cache(index: usize) -> Option<&'static [u8]> {
     if *slot == u64::MAX { return None; }
     Some(unsafe { core::slice::from_raw_parts((*slot as usize + w::CACHE_AT) as *const u8, w::CACHE_BYTES) })
 }
+/// Pre-resolves Spindle clients' shared `fs` region views in normal ring-3 context
+/// so `EXPORT_FILES_PEEK` never issues a syscall inside a PKU gate.
+pub(crate) fn warm_spindle_regions() {
+    for index in 0..sex_pdx::app_catalog::SPINDLE_TARGETS.len() {
+        let _ = client_cache(index);
+    }
+}
+/// Returns the already-resolved shared `fs` region slice for `index`, or `None`
+/// without issuing syscalls (safe inside `EXPORT_FILES_PEEK`).
+pub(crate) fn peek_region_slice(index: usize) -> Option<&'static mut [u8]> {
+    let regions = unsafe { &*core::ptr::addr_of!(REGIONS) };
+    let addr = *regions.get(index)?;
+    if addr == 0 || addr == u64::MAX {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts_mut(addr as usize as *mut u8, w::REGION_BYTES) })
+}
 /// Clears what clients were told about `file` (a file id), or about
 /// everything, before the change can be seen. Only Files' own answers are touched,
 /// never a client's data.
@@ -338,6 +355,7 @@ pub(crate) mod ahead {
             }
             (*core::ptr::addr_of_mut!(TRACKER)).reset();
         }
+        crate::gate_peek::invalidate_all();
         super::image_cache::clear();
     }
 
@@ -362,6 +380,12 @@ pub(crate) mod ahead {
                 cache.invalidate_range(first_block, count);
             }
         }
+        crate::gate_peek::invalidate_all();
+    }
+
+    /// Read-only seqlock reference to the page cache if initialized; never allocates.
+    pub fn peek_cache_ref() -> Option<&'static PageCache> {
+        unsafe { (*core::ptr::addr_of!(PAGE_CACHE)).as_ref() }
     }
 
     /// Current page cache diagnostic counters.
@@ -2243,6 +2267,10 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     if r.kind == w::STAT && result.is_ok() {
         let word = |i: usize| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
         w::stat_cache::fill(cache, &spelled[..spelled_len], word(3), word(0) != 0, word(1), word(2), word(3));
+    } else if r.kind == w::READ && result.is_ok() && crate::gate_peek::is_public_peek_path(path) {
+        if let Ok(st) = fs.open(path) {
+            w::stat_cache::fill(cache, &spelled[..spelled_len], st.id, false, st.size, st.mtime, st.id);
+        }
     }
     match result {
         Ok(value) => {
@@ -2619,14 +2647,15 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             Ok(used as u32)
         }
         w::MKDIR => { fs.mkdir_in(base, path, now)?; settle(fs)?; Ok(0) }
-        w::CREATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } fs.create_in(base, path, now)?; settle(fs)?; Ok(0) }
+        w::CREATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::gate_peek::invalidate_path(path); } fs.create_in(base, path, now)?; settle(fs)?; Ok(0) }
         // A document's history (`.versions`) is kept by path: it follows removes and
         // renames by path; one through a handle leaves it where it was.
-        w::REMOVE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::versions::follow_remove(fs, path)?; } fs.unlink_in(base, path)?; settle(fs)?; Ok(0) }
+        w::REMOVE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::gate_peek::invalidate_path(path); crate::versions::follow_remove(fs, path)?; } else { crate::gate_peek::invalidate_all(); } fs.unlink_in(base, path)?; settle(fs)?; Ok(0) }
         w::RENAME => {
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
             if base == sexfs::ROOT { image_cache::invalidate_path(&path[..split]); }
             if to_base == sexfs::ROOT { image_cache::invalidate_path(&path[split + 1..]); }
+            crate::gate_peek::invalidate_all();
             fs.rename_in(base, &path[..split], to_base, &path[split + 1..])?;
             if base == sexfs::ROOT && to_base == sexfs::ROOT { crate::versions::follow_rename(fs, &path[..split], &path[split + 1..], now)?; }
             settle(fs)?;
@@ -2674,6 +2703,13 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             let want = (r.length as usize).min(data.len()).min(own.len());
             let n = fs.read(st.id, r.offset, &mut own[..want])?;
             data[..n].copy_from_slice(&own[..n]);
+            if base == sexfs::ROOT && n > 0 && crate::gate_peek::is_public_peek_path(path) {
+                let block_idx = r.offset / BLOCK as u64;
+                let mut ext = [(0u64, 0u64); 1];
+                if fs.block_map(st.id, block_idx, &mut ext) == Ok(1) {
+                    crate::gate_peek::record(path, block_idx, ext[0].0, st.size);
+                }
+            }
             Ok(n as u32)
         }
         w::WRITE => {
@@ -2681,13 +2717,13 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             if total > data.len() || total > own.len() { return Err(Error::TooBig); }
             let st = fs.open_in(base, path)?;
-            if base == sexfs::ROOT { image_cache::invalidate_path(path); }
+            if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::gate_peek::invalidate_path(path); } else { crate::gate_peek::invalidate_all(); }
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
             Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
         }
-        w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
+        w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::gate_peek::invalidate_path(path); } else { crate::gate_peek::invalidate_all(); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
         w::SET_TIME => { let st = fs.open_in(base, path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
         w::SYNC => { fs.commit()?; Ok(0) }
         w::STATFS => {

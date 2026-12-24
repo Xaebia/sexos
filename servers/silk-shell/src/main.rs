@@ -525,6 +525,7 @@ pub extern "C" fn _start() -> ! {
     unsafe { boot_load_scene_settings(); }
     serial_println!("[silk-shell.ready]");
     serial_println!("[silkshell.ready]");
+    unsafe { attach_display_text_gates(); }
     let mut shell_ready_publisher = sex_pdx::shell_ready::ReadyPublisher::new();
     // First UiIR stream: committed focus transitions, one epoch per turn.
     let mut uiir = match sex_pdx::uiir_producer(sex_pdx::uiir::DISPLAY_PD) {

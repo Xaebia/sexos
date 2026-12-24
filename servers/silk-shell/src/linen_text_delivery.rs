@@ -4,6 +4,28 @@
 pub const CAPACITY: usize = sex_pdx::text_batch::CAPACITY;
 /// Polls to wait for Display's reply before sending an atomic batch again.
 const REPLY_RETRY: u32 = 4096;
+pub const GATE_OK: u64 = 0;
+pub const GATE_OK_WAKE: u64 = 1;
+pub const GATE_E_BUSY: u64 = 0xFFFF_FFFF_FFFF_FFE4;
+pub const GATE_E_INVALID: u64 = 0xFFFF_FFFF_FFFF_FFE5;
+pub const GATE_PEER_DIED: u64 = 0xFFFF_FFFF_FFFF_FFE2;
+pub const GATE_DENIED: u64 = u64::MAX;
+pub type GatePushFn = fn(u64, u64, u64, u64) -> Option<u64>;
+pub type GateWakeFn = fn();
+#[derive(Clone, Copy)]
+pub struct GateTransport { pub push: GatePushFn, pub wake: GateWakeFn }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateStats { pub calls: u64, pub pushed_bytes: u64, pub fallbacks: u64, pub wakes: u64, pub cycles: u64 }
+impl GateStats {
+    pub const ZERO: Self = Self { calls: 0, pushed_bytes: 0, fallbacks: 0, wakes: 0, cycles: 0 };
+}
+#[inline(always)]
+fn gate_cycles_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::x86_64::_rdtsc() }
+    #[cfg(not(target_arch = "x86_64"))]
+    { 0 }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metadata { pub count: usize, pub first: usize, pub rows: usize, pub selected: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +37,7 @@ pub enum Admission { Accepted, Full, Rejected(u64) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Poll { Idle, Pending, Deferred, Complete(Receipt), Rejected(u64) }
 #[derive(Clone, Copy)]
-struct Batch { waits: u32, resent: bool, bytes: [u8; CAPACITY], len: usize, color: u32, metadata: Metadata, cleared: bool, offset: usize, sequence: u32, awaiting: bool, selection:(u16,u16), selection_sent:bool }
+struct Batch { waits: u32, resent: bool, via_ipc: bool, bytes: [u8; CAPACITY], len: usize, color: u32, metadata: Metadata, cleared: bool, offset: usize, sequence: u32, awaiting: bool, selection:(u16,u16), selection_sent:bool }
 impl Batch {
     fn erase(&mut self) {
         for byte in &mut self.bytes {unsafe{core::ptr::write_volatile(byte,0);}}
@@ -25,10 +47,12 @@ impl Batch {
         }
     }
 }
-pub struct Outbox { surface: u64, active: Option<Batch>, latest: Option<Batch>, atomic:bool, sequence:u32, region:u64 }
+pub struct Outbox { surface: u64, active: Option<Batch>, latest: Option<Batch>, atomic:bool, sequence:u32, region:u64, gate: Option<GateTransport>, gate_stats: GateStats }
 impl Outbox {
-    pub const fn new(surface: u64) -> Self { Self { surface, active: None, latest: None, atomic:false, sequence:0, region:0 } }
-    pub const fn atomic(surface:u64)->Self {Self{surface,active:None,latest:None,atomic:true,sequence:0,region:0}}
+    pub const fn new(surface: u64) -> Self { Self { surface, active: None, latest: None, atomic:false, sequence:0, region:0, gate: None, gate_stats: GateStats::ZERO } }
+    pub const fn atomic(surface:u64)->Self {Self{surface,active:None,latest:None,atomic:true,sequence:0,region:0, gate: None, gate_stats: GateStats::ZERO}}
+    pub fn attach_gate(&mut self, transport: GateTransport) { self.gate = Some(transport); }
+    pub fn gate_stats(&self) -> GateStats { self.gate_stats }
     /// In place form of `atomic` for a static outbox (no large move).
     pub fn bind_atomic(&mut self,surface:u64){self.surface=surface;self.atomic=true;}
     /// This app's BOOT text region: batches go by one copy, not by chunks.
@@ -52,7 +76,7 @@ impl Outbox {
             || !sex_pdx::text_encoding::is_boundary(text,end as usize)) { return false; }
         let Some(sequence)=self.sequence.checked_add(1) else {return false;};
         self.sequence=sequence;
-        let mut batch = Batch { waits: 0, resent: false, bytes: [0;CAPACITY], len: text.len(), color, metadata, cleared: false, offset: 0, sequence, awaiting:false, selection, selection_sent:false };
+        let mut batch = Batch { waits: 0, resent: false, via_ipc: false, bytes: [0;CAPACITY], len: text.len(), color, metadata, cleared: false, offset: 0, sequence, awaiting:false, selection, selection_sent:false };
         batch.bytes[..text.len()].copy_from_slice(text);
         if self.active.is_none() { self.active = Some(batch); self.latest = None; }
         else { self.latest = Some(batch); }
@@ -71,19 +95,94 @@ impl Outbox {
         if !(b.awaiting||b.resent) || applied.surface as u64!=self.surface || applied.sequence!=b.sequence{return None;}
         let receipt=Receipt{metadata:b.metadata,bytes:b.len};b.erase();self.active=None;Some(receipt)
     }
+    fn try_gate_batch(&mut self, transport: GateTransport) -> bool {
+        use sex_pdx::text_batch::{hash, selected_hash, GatePacket, GATE_CHUNK_MAX, SEQ27_MASK};
+        let t0 = gate_cycles_now();
+        let surface = match u16::try_from(self.surface) { Ok(s) if s != 0 => s, _ => return false };
+        let b = self.active.as_mut().unwrap();
+        let mut need_wake = false;
+        for _ in 0..512 {
+            let (pkt, data_len) = if !b.cleared {
+                (GatePacket::Begin { sid: surface, sequence: b.sequence, len: b.len, color: b.color }, 0)
+            } else if b.offset < b.len {
+                let chunk = (b.len - b.offset).min(GATE_CHUNK_MAX);
+                let mut bytes = [0u8; GATE_CHUNK_MAX];
+                bytes[..chunk].copy_from_slice(&b.bytes[b.offset..b.offset + chunk]);
+                (GatePacket::Data24 { sid: surface, seq_low27: b.sequence & SEQ27_MASK, offset: b.offset, count: chunk, bytes }, chunk)
+            } else if b.selection != (0, 0) && !b.selection_sent {
+                (GatePacket::Select { sid: surface, sequence: b.sequence, start: b.selection.0 as usize, end: b.selection.1 as usize }, 0)
+            } else {
+                let h = if b.selection != (0, 0) {
+                    selected_hash(&b.bytes[..b.len], b.selection.0 as usize, b.selection.1 as usize).unwrap_or(0)
+                } else {
+                    hash(&b.bytes[..b.len])
+                };
+                (GatePacket::Commit { sid: surface, sequence: b.sequence, hash: h }, 0)
+            };
+            let (a0, a1, a2, a3) = pkt.encode();
+            match (transport.push)(a0, a1, a2, a3) {
+                Some(status @ (GATE_OK | GATE_OK_WAKE)) => {
+                    self.gate_stats.calls = self.gate_stats.calls.saturating_add(1);
+                    self.gate_stats.pushed_bytes = self.gate_stats.pushed_bytes.saturating_add(data_len as u64);
+                    if status == GATE_OK_WAKE { need_wake = true; }
+                    if !b.cleared {
+                        b.cleared = true;
+                    } else if b.offset < b.len {
+                        b.offset += data_len;
+                    } else if b.selection != (0, 0) && !b.selection_sent {
+                        b.selection_sent = true;
+                    } else {
+                        b.awaiting = true;
+                        if need_wake {
+                            (transport.wake)();
+                            self.gate_stats.wakes = self.gate_stats.wakes.saturating_add(1);
+                        }
+                        self.gate_stats.cycles = self.gate_stats.cycles.saturating_add(gate_cycles_now().wrapping_sub(t0));
+                        return true;
+                    }
+                }
+                _ => {
+                    self.gate_stats.fallbacks = self.gate_stats.fallbacks.saturating_add(1);
+                    self.gate_stats.cycles = self.gate_stats.cycles.saturating_add(gate_cycles_now().wrapping_sub(t0));
+                    if b.cleared {
+                        if let Some(next_seq) = self.sequence.checked_add(1) {
+                            self.sequence = next_seq;
+                            b.sequence = next_seq;
+                        }
+                        (b.cleared, b.offset, b.selection_sent) = (false, 0, false);
+                    }
+                    b.via_ipc = true;
+                    if need_wake {
+                        (transport.wake)();
+                        self.gate_stats.wakes = self.gate_stats.wakes.saturating_add(1);
+                    }
+                    return false;
+                }
+            }
+        }
+        false
+    }
     /// At most `budget` calls. Full preserves the exact operation; unexpected
     /// errors abandon only the active batch without a success receipt. A queued
     /// or subsequent repaint can recover by starting with its own clear.
     pub fn poll(&mut self, budget: usize, mut send: impl FnMut(Operation) -> Admission) -> Poll {
         if self.active.is_none() { self.active = self.latest.take(); }
         if self.active.is_none() { return Poll::Idle; }
+        if self.atomic && self.region == 0 {
+            if let Some(transport) = self.gate {
+                let b = self.active.as_ref().unwrap();
+                if !b.awaiting && !b.via_ipc && self.try_gate_batch(transport) {
+                    return Poll::Pending;
+                }
+            }
+        }
         for _ in 0..budget {
             let b = self.active.as_mut().unwrap();
             if b.awaiting {
                 b.waits+=1;
                 if b.waits<REPLY_RETRY {return Poll::Pending;}
                 // No reply: the surface was scrubbed or Display refused the batch.
-                (b.cleared,b.offset,b.selection_sent,b.awaiting,b.waits,b.resent)=(false,0,false,false,0,true);
+                (b.cleared,b.offset,b.selection_sent,b.awaiting,b.waits,b.resent,b.via_ipc)=(false,0,false,false,0,true,false);
             }
             let chunk = (b.len - b.offset).min(8);
             let operation = if self.atomic {
