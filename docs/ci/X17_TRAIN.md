@@ -83,3 +83,62 @@ second hour (and on demand, with optional base, extra PRs, force):
 - The base is the x17 tree, not master, until the two trees converge. Then set
   `x17-proven` to a master commit and every master PR becomes a plain cherry-pick.
 - The A14 joins as a second lane (mega wave L14) with its own base tag and checks.
+
+## Micro-trains (P1/P2 hot-swap, ~2 min)
+
+For P1/P2 changes that do not need a 25-minute ISO rebuild, `scripts/x17/micro_train.py`
+classifies the PR diff strictly fail-closed and runs a targeted build + Tether push +
+check over the live link:
+
+- **Eligible (`MICRO_TRAIN`)**: changes limited to the 11 currently uncoupled Tether-safe
+  restartable servers captured in `kernel/src/init.rs` (`sexdisplay`, `sexdrive`,
+  `silk-shell`, `sexinput`, `sexusb`, `sexbell`, `sexacpi`, `denim`, `cufflinks`,
+  `sexgpu-nv`, `saddle` — 13 are kernel-restartable total; `sexnet` is excluded because
+  swapping it drops the active Tether TCP link, and `sexfiles` is currently promoted due
+  to its `consumed_inputs` SHA pin on `apps/moanplug`) and/or single-binary, uncoupled
+  standalone program ELFs installed to `iso_root/programs/*` (pushed to `/bin/*`),
+  plus markdown docs under `docs/` and `scripts/x17/checks/pr-<N>.toml`.
+  Note: standalone program pushes overwrite `/bin/<name>` directly (rather than a
+  separate `/bin/override/<name>` shadow path), so dirty `/bin/<name>` files persist
+  across warm reboots and are always restored from `--baseline-dir` before the next
+  PR's check.
+- **Auto-promoted to `FULL_TRAIN` (P3)**: any touch to `kernel/`, `kernel-arm64/`,
+  `limine`, `spec/abi_inputs.sha256`, `crates/sex-pdx/`, `crates/organza/`, bootloader,
+  firmware, any `Cargo.lock`/`Cargo.toml`/`rust-toolchain*`/`build.rs`/`.cargo/`/`build/`
+  dir, `sexos_build_spec.toml`, `servers/sexnet`, non-hot-restartable servers
+  (`silkbar`, `sexuvc`, `linen`, `quil`, `sexstore`, `sext`, ...), boot-embedded
+  non-restartable apps (`spindle`, `kaleidoscope`, `purple-scanout`, `hello`),
+  multi-binary or `copy_file`-coupled crates (`apps/hum`, `apps/leather-samples`,
+  `apps/web`), `consumed_inputs`/SHA-pinned pairs (`servers/sexfiles` / `apps/moanplug`),
+  shared crates, unknown/traversal/symlink/submodule paths, or a missing/invalid
+  `pr-<N>.toml`.
+- **10-swap warm-reboot guard**: tracks consecutive swaps in
+  `<tether-dir>/micro_train_state.json`. Before exceeding 10 swaps since boot (or if
+  the state file is corrupt), it sends Spindle's `restart` command, waits for tether
+  reconnect, clears `dirty_servers`, and resets the counter.
+- **Baseline `x17-proven` restore**: before pushing the PR's new ELF(s), dirty servers
+  (when no warm reboot just ran) and dirty `/bin` programs (always, since disk persists)
+  are restored from `--baseline-dir`. Missing baseline ELFs in live mode promote to
+  `FULL_TRAIN`.
+- **Fallback on hot-swap failure**: any `push-server` (<= 8 MiB) or `push-file`
+  (<= 16 MiB) error, oversized ELF, tether re-attach timeout, or check exit `2`
+  (tether dropped) records `decision = "PROMOTE_TO_FULL_TRAIN"` (exit `2`) — never a
+  silent pass.
+
+Commands:
+
+```bash
+# Classify changed files without touching the x17
+python3 scripts/x17/micro_train.py classify --git-diff origin/master HEAD --pr 1234 --json receipt.json
+
+# Dry-run plan (builds nothing, pushes nothing, leaves swap counter untouched)
+python3 scripts/x17/micro_train.py run --git-diff origin/master HEAD --pr 1234 --dry-run --json receipt.json
+
+# Live micro-train on a tethered Mac (0=PASS, 1=BUILD/CHECK_FAILED, 2=PROMOTE_TO_FULL_TRAIN)
+python3 scripts/x17/micro_train.py run --git-diff origin/master HEAD --pr 1234 \
+  --baseline-dir /path/to/x17-proven --target-dir /tmp/sexos-micro-train --json receipt.json
+```
+
+`.github/workflows/x17-micro-train.yml` provides a read-only, opt-in
+(`workflow_dispatch` or `x17-micro-train` label) dry-run receipt generator that never
+interferes with `ci.yml` or the merge queue.

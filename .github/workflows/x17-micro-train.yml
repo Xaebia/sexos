@@ -1,0 +1,85 @@
+name: x17 micro-train
+
+# Manual / opt-in classifier and dry-run plan for 2-minute Tether hot-swap micro-trains.
+# Strictly read-only: never pushes, never edits labels, and never touches the merge queue.
+# Runs only when dispatched manually or when the `x17-micro-train` label is explicitly added.
+# See docs/ci/X17_TRAIN.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'PR number to classify and plan'
+        required: true
+        type: string
+      base:
+        description: 'Base ref (default: x17-proven or origin/master)'
+        required: false
+        default: 'origin/master'
+        type: string
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: x17-micro-train-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'Xaebia/sexos' &&
+      (github.event_name == 'workflow_dispatch' || github.event.label.name == 'x17-micro-train')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: master
+        fetch-depth: 0
+    - name: Classify PR and write dry-run receipt
+      env:
+        PR_NUM: ${{ github.event.pull_request.number || inputs.pr }}
+        BASE_REF: ${{ inputs.base || 'origin/master' }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
+          echo "invalid PR number: $PR_NUM" >&2
+          exit 1
+        fi
+        if ! [[ "$BASE_REF" =~ ^[A-Za-z0-9._/@+\-]+$ ]] || [[ "$BASE_REF" == -* ]] || [[ "$BASE_REF" == *..* ]]; then
+          echo "invalid BASE_REF: $BASE_REF" >&2
+          exit 1
+        fi
+        git fetch -q origin -- "refs/pull/${PR_NUM}/head:refs/remotes/origin/pr-${PR_NUM}"
+        base="$BASE_REF"
+        if ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+          if git fetch -q origin -- "$base" 2>/dev/null && git rev-parse --verify "FETCH_HEAD^{commit}" >/dev/null 2>&1; then
+            base="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          else
+            base="origin/master"
+          fi
+        fi
+        check_args=()
+        if git cat-file -e "refs/remotes/origin/pr-${PR_NUM}:scripts/x17/checks/pr-${PR_NUM}.toml" 2>/dev/null; then
+          tmp_check="$RUNNER_TEMP/pr-${PR_NUM}.toml"
+          git show "refs/remotes/origin/pr-${PR_NUM}:scripts/x17/checks/pr-${PR_NUM}.toml" > "$tmp_check"
+          check_args=(--check "$tmp_check")
+        fi
+        python3 scripts/x17/micro_train.py run \
+          --git-diff "$base" "refs/remotes/origin/pr-${PR_NUM}" \
+          --pr "$PR_NUM" \
+          --base "$base" \
+          "${check_args[@]}" \
+          --dry-run \
+          --json "$RUNNER_TEMP/micro-train-receipt.json"
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: x17-micro-train-${{ github.event.pull_request.number || inputs.pr }}
+        path: ${{ runner.temp }}/micro-train-receipt.json
+        if-no-files-found: ignore
+        retention-days: 14
