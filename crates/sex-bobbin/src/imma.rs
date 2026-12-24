@@ -115,11 +115,16 @@ pub fn tile_mma(kind: Mma, k_steps: u32) -> Option<Kernel> {
     }
     let bytes = sm86::assemble(&code);
     Some(Kernel {
+        stage: Default::default(),
+        io: Default::default(),
+        header: Default::default(),
         code,
         bytes,
         regs: 48,
         local_size: [32, 1, 1],
         bindings: vec![0, 1, 2],
+        images: Vec::new(),
+        pairs: Vec::new(),
         push_bytes: 8,
         shared_bytes: 0,
         barriers: 0,

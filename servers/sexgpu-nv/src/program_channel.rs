@@ -920,6 +920,36 @@ fn wait_recovered(schedule: Option<(u32, u32)>, session: &mut Session<'_, '_>, b
     }
 }
 
+/// The GPU's L2 cache writes back what batches wrote to CPU memory, then forgets that memory.
+/// Afterwards the pages can go to another program, or to a mapping that must not be cached.
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` and `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE`
+/// (535.113.01 `kmemsysDoCacheOp_GM107`, `kmemsysWriteL2SysmemInvalidateReg_TU102`); bits 0
+/// and 1 stay set until each is done.
+#[cfg(feature = "nvk-program-service")]
+pub(super) fn empty_l2(bar0: &mut Bar0, clock: &mut GuardClock) -> Result<(), Error> {
+    const FLUSH_DIRTY: u32 = 0x07_0010;
+    const SYSMEM_INVALIDATE: u32 = 0xb8_0f00;
+    const LIMIT_MS: u64 = 100;
+    /// Reads before the first pause: it is usually done within microseconds.
+    const QUICK_READS: u32 = 256;
+    for register in [FLUSH_DIRTY, SYSMEM_INVALIDATE] {
+        bar0.write(register, 1);
+        let started = sex_pdx::get_ticks();
+        let mut reads = 0u32;
+        while bar0.read(register) & 3 != 0 {
+            reads += 1;
+            if reads < QUICK_READS {
+                continue;
+            }
+            if sex_pdx::get_ticks().wrapping_sub(started) > LIMIT_MS {
+                return Err(Error::Gsp("the L2 cache did not empty"));
+            }
+            clock.pause_for(1)?;
+        }
+    }
+    Ok(())
+}
+
 /// Why a lane's channel is taken down.
 #[cfg(feature = "nvk-program-service")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1128,6 +1158,7 @@ impl<'a> Lane<'a> {
         free_lane_object(session, bar0, clock, client, self.channel, "channel")?;
         lane_quiet(session, bar0, clock, lane, LANE_QUIET_MS)?;
         log_schedule(schedule, bar0, "channel_freed");
+        empty_l2(bar0, clock)?;
         if self.vas_attached {
             free_lane_object(session, bar0, clock, client, r535_vas::VAS_HANDLE, "vas")?;
         }

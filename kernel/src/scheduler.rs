@@ -1,7 +1,7 @@
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, AtomicPtr, AtomicU64};
 use crate::capability::ProtectionDomain;
 use crate::serial_println;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::{self, AcqRel as AR, Acquire as A, Relaxed as R, Release as L}};
 
 /// The execution state of a vThread (Task).
 #[repr(C)]
@@ -49,9 +49,9 @@ static TIMER_WAKES:AtomicU64=AtomicU64::new(0);
 const SELF_WAIT_TASK_FIRST:u32=32;
 static TASK_PARKS:[AtomicU32;64]=[const{AtomicU32::new(0)};64];
 static TASK_WAKES:[AtomicU32;64]=[const{AtomicU32::new(0)};64];
-fn self_wait_sample(global:u64,per_task:&[AtomicU32;64],task:u32)->(bool,u32){
-    let own=match per_task.get(task as usize){Some(slot)=>slot.fetch_add(1,Ordering::Relaxed).saturating_add(1),None=>0};
-    (global<=4||global.is_power_of_two()||(own!=0&&(own<=SELF_WAIT_TASK_FIRST||own.is_power_of_two())),own)
+fn self_wait_sample(g: u64, per_task: &[AtomicU32; 64], task: u32) -> (bool, u32) {
+    let own = per_task.get(task as usize).map_or(0, |s| s.fetch_add(1, R).saturating_add(1));
+    (g <= 4 || g.is_power_of_two() || (own != 0 && (own <= SELF_WAIT_TASK_FIRST || own.is_power_of_two())), own)
 }
 pub use task_exit::{register_paging_exit_watch, validate_dead_target, acknowledge_dead_cleanup, poll_paging_exit_notifications};
 use task_ownership::{Admission, ParkResult, TaskOwnership, WakeResult};
@@ -111,8 +111,7 @@ fn carve(bytes: u64, align: u64) -> u64 {
     let mut base = block.0.next_multiple_of(align);
     if block.1 < base + bytes {
         let size = bytes.max(2 << 20) as usize;
-        let layout = core::alloc::Layout::from_size_align(size, 4096).expect("KSTACK_LAYOUT");
-        base = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
+        base = unsafe { alloc::alloc::alloc_zeroed(core::alloc::Layout::from_size_align(size, 4096).expect("KSTACK_LAYOUT")) } as u64;
         assert!(base != 0, "KSTACK_OUT_OF_MEMORY");
         block.1 = base + size as u64;
     }
@@ -124,15 +123,12 @@ fn fresh_fpu() -> &'static mut crate::fpu::FpuState {
     unsafe { ptr::copy_nonoverlapping(&FPU_INIT, area, 1); &mut *area }
 }
 static GUARDED_STACKS: AtomicU32 = AtomicU32::new(0);
-/// A zeroed kernel stack (never freed) with an unmapped page below it: an overflow
-/// faults into the double-fault IST instead of writing over its heap neighbour.
-/// Returns the top. The guard is skipped where the heap is not mapped by 4 KiB leaves.
 fn guarded_kernel_stack(bytes: usize) -> u64 {
     let base = carve(bytes as u64 + 4096, 4096);
     if let Some(leaf) = crate::boot_memory::existing_leaf_address(base) {
         unsafe { ptr::write_volatile(leaf as *mut u64, ptr::read_volatile(leaf as *const u64) & !1); }
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(base));
-        if GUARDED_STACKS.fetch_add(1, Ordering::Relaxed) == 0 { serial_println!("[kstack.guard] first={:#x} bytes={}", base, bytes); }
+        if GUARDED_STACKS.fetch_add(1, R) == 0 { serial_println!("[kstack.guard] first={:#x} bytes={}", base, bytes); }
     }
     base + 4096 + bytes as u64
 }
@@ -143,16 +139,9 @@ impl Task {
     }
 
     pub fn with_kernel_stack(id: u32, entry_point: u64, stack_top: u64, pd: &ProtectionDomain, is_user: bool, kstack_bytes: usize) -> Self {
-        let pkru = pd.current_pkru_mask.load(Ordering::SeqCst);
-        let selectors = crate::gdt::get_selectors();
-
-        let (cs, ss, rflags) = if is_user {
-            (0x2Bu64, 0x23u64, 0x202u64)  // CS=index5|RPL3, SS=index4|RPL3
-        } else {
-            (selectors.kernel_cs.0 as u64, selectors.kernel_ss.0 as u64, 0x202u64)
-        };
-
-        Self::on_stack(id, entry_point, stack_top, pd, (cs, ss, rflags), guarded_kernel_stack(kstack_bytes), kstack_bytes, fresh_fpu())
+        let sel = crate::gdt::get_selectors();
+        let segs = if is_user { (0x2Bu64, 0x23u64, 0x202u64) } else { (sel.kernel_cs.0 as u64, sel.kernel_ss.0 as u64, 0x202u64) };
+        Self::on_stack(id, entry_point, stack_top, pd, segs, guarded_kernel_stack(kstack_bytes), kstack_bytes, fresh_fpu())
     }
 
     /// The one place a task's state is made: a new task, and every new run of a dead one
@@ -160,52 +149,25 @@ impl Task {
     /// is therefore reset on a restart without anyone remembering to (K2d).
     fn on_stack(id: u32, entry_point: u64, stack_top: u64, pd: &ProtectionDomain, (cs, ss, rflags): (u64, u64, u64),
                 kstack_alloc_top: u64, kstack_bytes: usize, fpu: &'static mut crate::fpu::FpuState) -> Self {
-        let pkru = pd.current_pkru_mask.load(Ordering::SeqCst);
-        // Pre-seed kstack with IRETQ frame + Dummy Error + GPR zeros.
-        // Layout low→high: [r15=0..rax=0][dummy=0][RIP][CS][RFLAGS][RSP][SS]
-        let forged_ksp = unsafe {
-            let mut ksp = kstack_alloc_top as *mut u64;
-            ksp = ksp.sub(1); *ksp = ss;
-            ksp = ksp.sub(1); *ksp = stack_top;
-            ksp = ksp.sub(1); *ksp = rflags;
-            ksp = ksp.sub(1); *ksp = cs;
-            ksp = ksp.sub(1); *ksp = entry_point;
-            ksp = ksp.sub(1); *ksp = 0; // dummy error code
-            for _ in 0..15 { ksp = ksp.sub(1); *ksp = 0; } // rax..r15 zeros
-            ksp as u64
-        };
-
-        let context = TaskContext {
-            r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
-            rdi: 0, rsi: 0, rbp: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0,
-            dummy_error_code: 0,
-            pkru: pkru as u64,
-            pd_id: pd.id as u64,
-            rip: entry_point,
-            cs,
-            rflags,
-            rsp: stack_top,
-            ss,
-            pd_ptr: pd as *const _,
-            kstack_top: forged_ksp,  // active ksp; switch_to saves/loads here
-            fs_base: 0,
-            gate_aux: 0,
-        };
-
+        let forged_ksp = kstack_alloc_top - 21 * 8;
+        let mut frame = [0u64; 21];
+        frame[16..].copy_from_slice(&[entry_point, cs, rflags, stack_top, ss]);
+        unsafe { *(forged_ksp as *mut [u64; 21]) = frame; }
+        let mut context: TaskContext = unsafe { core::mem::zeroed() };
+        context.pkru = pd.current_pkru_mask.load(Ordering::SeqCst) as u64;
+        context.pd_id = pd.id as u64;
+        context.rip = entry_point;
+        context.cs = cs;
+        context.rflags = rflags;
+        context.rsp = stack_top;
+        context.ss = ss;
+        context.pd_ptr = pd as *const _;
+        context.kstack_top = forged_ksp;
         Self {
-            id,
-            context,
-            state: TaskOwnership::new(),
-            fault: fault_transaction::FaultSlot::new(),
-            kstack_top: kstack_alloc_top,  // initial alloc top (for TSS RSP0)
-            kstack_bytes: kstack_bytes as u64,
-            ext_init: None,
-            resume_observation_pending: AtomicBool::new(false),
-            wait_deadline:self_wait::Deadline::new(),
-            fpu,
-            home: AtomicU32::new(u32::MAX),
-            woken_at: AtomicU64::new(0),
-            deliver: AtomicBool::new(false),
+            id, context, state: TaskOwnership::new(), fault: fault_transaction::FaultSlot::new(),
+            kstack_top: kstack_alloc_top, kstack_bytes: kstack_bytes as u64, ext_init: None,
+            resume_observation_pending: AtomicBool::new(false), wait_deadline: self_wait::Deadline::new(),
+            fpu, home: AtomicU32::new(u32::MAX), woken_at: AtomicU64::new(0), deliver: AtomicBool::new(false),
             ipc_v2: crate::ipc_v2::syscall::TaskIpc::new(),
             deadline_us: AtomicU64::new(deadline::default_period_us(pd.id as u64)),
         }
@@ -216,33 +178,17 @@ impl Task {
     /// A dead task's control block and kernel stack start one new run. Only for a
     /// task proven Dead with no owning core: nothing else can hold it running.
     pub fn rearm(&mut self, id: u32, entry: u64, stack_top: u64, pd: &ProtectionDomain) {
-        // Enter as if called: RSP = 8 mod 16, which code built with SSE assumes when it
-        // keeps 16-byte values on the stack. Idempotent, so a top read back from a
-        // context gives the same entry RSP.
-        let stack_top = ((stack_top - 8) & !0xF) + 8;
-        let pd_ptr = self.context.pd_ptr;
-        // Detach any IPC v2 wait queues or unanswered reply cap held by the dead run
-        // before resetting Task fields so no client hangs and no stale pointer remains.
-        crate::ipc_v2::syscall::teardown_task(self as *mut Task, sex_pdx::endpoint::E_RESTARTED);
-        // Every field comes from the constructor; only the kernel stack, the FPU block
-        // (reset below) and the first-run argument carry over.
+        let (stack_top, pd_ptr, me) = (((stack_top - 8) & !0xF) + 8, self.context.pd_ptr, self as *mut Task);
+        crate::ipc_v2::syscall::teardown_task(me, sex_pdx::endpoint::E_RESTARTED);
         unsafe {
-            let old = ptr::read(self);
-            let Task { kstack_top, kstack_bytes, fpu, ext_init, .. } = old;
+            let Task { kstack_top, kstack_bytes, fpu, ext_init, .. } = ptr::read(self);
             let mut fresh = Task::on_stack(id, entry, stack_top, pd, (0x2B, 0x23, 0x202), kstack_top, kstack_bytes as usize, fpu);
             fresh.context.pd_ptr = pd_ptr;
             fresh.ext_init = ext_init;
             ptr::write(self, fresh);
+            ptr::copy_nonoverlapping(&FPU_INIT, &mut *self.fpu, 1);
         }
-        // A new run starts with fresh registers, never the last run's.
-        unsafe { ptr::copy_nonoverlapping(&FPU_INIT, &mut *self.fpu, 1); }
-        let me = self as *mut Task;
-        for loaded in FPU_LOADED.iter() {
-            let _ = loaded.compare_exchange(me, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
-        }
-        // A core's handoff slot still naming the last run lives outside the task: with
-        // custody reset, a stale slot would run this task's kernel stack a second time
-        // (the soak's ret-to-0 after a service restart).
+        for l in FPU_LOADED.iter() { let _ = l.compare_exchange(me, ptr::null_mut(), AR, A); }
         let purged = purge_handoff_for_task(me);
         if purged != 0 { serial_println!("[task.rearm.purged] task={} handoffs={}", id, purged); }
     }
@@ -254,36 +200,27 @@ impl Task {
 pub fn purge_handoff_for_task(task: *mut Task) -> usize {
     if task.is_null() { return 0; }
     let mut purged = 0;
-    for sched in SCHEDULERS.iter() {
-        if sched.handoff.compare_exchange(task, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    for s in SCHEDULERS.iter() {
+        if s.handoff.compare_exchange(task, ptr::null_mut(), AR, A).is_ok() {
             purged += 1;
-            let state = unsafe { (*task).state.snapshot() };
-            if state.exited && state.phase == task_ownership::Phase::Queued {
-                let _ = unsafe { (*task).state.begin_dispatch(sched.core_id) };
-            }
+            let st = unsafe { (*task).state.snapshot() };
+            if st.exited && st.phase == task_ownership::Phase::Queued { let _ = unsafe { (*task).state.begin_dispatch(s.core_id) }; }
         }
     }
     purged
 }
 
-/// Removes any stale handoff slot across all cores pointing to any task belonging
-/// to protection domain `pd_id`. Returns how many handoff slots were cleared.
 pub fn purge_handoff_for_pd(pd_id: u32) -> usize {
     if pd_id == 0 { return 0; }
     let mut purged = 0;
-    for sched in SCHEDULERS.iter() {
-        let task = sched.handoff.load(Ordering::Acquire);
-        if task.is_null() { continue; }
-        let addr = task as usize;
-        if addr < crate::HEAP_START || addr >= crate::HEAP_START + crate::HEAP_SIZE { continue; }
-        if unsafe { (*task).context.pd_id } == pd_id as u64 {
-            if sched.handoff.compare_exchange(task, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                purged += 1;
-                let state = unsafe { (*task).state.snapshot() };
-                if state.exited && state.phase == task_ownership::Phase::Queued {
-                    let _ = unsafe { (*task).state.begin_dispatch(sched.core_id) };
-                }
-            }
+    for s in SCHEDULERS.iter() {
+        let t = s.handoff.load(A);
+        let a = t as usize;
+        if a < crate::HEAP_START || a >= crate::HEAP_START + crate::HEAP_SIZE { continue; }
+        if unsafe { (*t).context.pd_id } == pd_id as u64 && s.handoff.compare_exchange(t, ptr::null_mut(), AR, A).is_ok() {
+            purged += 1;
+            let st = unsafe { (*t).state.snapshot() };
+            if st.exited && st.phase == task_ownership::Phase::Queued { let _ = unsafe { (*t).state.begin_dispatch(s.core_id) }; }
         }
     }
     purged
@@ -292,24 +229,28 @@ pub fn purge_handoff_for_pd(pd_id: u32) -> usize {
 /// For a kernel fault report: this core's current task (id, custody snapshot) and the
 /// outgoing task a switch has not yet finished with.
 pub fn fault_report(core: usize) -> (u32, Option<task_ownership::Snapshot>, *mut Task, *mut Task) {
-    let sched = &SCHEDULERS[core];
-    let (cur, out) = (sched.current_task.load(Ordering::Acquire), sched.pending_outgoing.load(Ordering::Acquire));
-    if cur.is_null() { return (0, None, cur, out); }
-    unsafe { ((*cur).id, Some((*cur).state.snapshot()), cur, out) }
+    let s = &SCHEDULERS[core];
+    let (cur, out) = (s.current_task.load(A), s.pending_outgoing.load(A));
+    if cur.is_null() { (0, None, cur, out) } else { unsafe { ((*cur).id, Some((*cur).state.snapshot()), cur, out) } }
 }
 /// Per core, the last 16 switches: task, saved frame, and that frame's rip and cs<<32|rflags.
 static SWITCHES: [[[AtomicU64; 4]; 16]; 128] = [const { [const { [const { AtomicU64::new(0) }; 4] }; 16] }; 128];
 static SWITCH_AT: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
 unsafe fn note_switch(core: usize, next: &Task) {
     let f = next.context.kstack_top as *const u64;
-    let Some([rip, cs, flags]) = (!f.is_null()).then(|| unsafe { [*f.add(16), *f.add(17), *f.add(18)] }) else { return };
-    for (s, v) in SWITCHES[core][SWITCH_AT[core].fetch_add(1, Ordering::Relaxed) as usize % 16].iter().zip([next.id as u64, f as u64, rip, cs << 32 | flags & 0xFFFF_FFFF]) { s.store(v, Ordering::Relaxed); }
+    if f.is_null() { return; }
+    let [rip, cs, fl] = [*f.add(16), *f.add(17), *f.add(18)];
+    let idx = SWITCH_AT[core].fetch_add(1, R) as usize % 16;
+    let vals = [next.id as u64, f as u64, rip, cs << 32 | fl & 0xFFFF_FFFF];
+    for (s, v) in SWITCHES[core][idx].iter().zip(vals) { s.store(v, R); }
     if rip == 0 { print_switches(core); panic!("SWITCH_TO_NULL_RIP task={} frame={:p}", next.id, f); }
 }
-/// The core's recent switches, oldest first, for a kernel fault report.
 pub fn print_switches(core: usize) {
-    let end = SWITCH_AT[core].load(Ordering::Relaxed) as usize;
-    for (i, w) in (end.saturating_sub(16)..end).map(|i| (i, SWITCHES[core][i % 16].each_ref().map(|a| a.load(Ordering::Relaxed)))) { serial_println!("KERNEL SWITCH: core={} n={} task={} frame={:#x} rip={:#x} cs={:#x} rflags={:#x}", core, i, w[0], w[1], w[2], w[3] >> 32, w[3] & 0xFFFF_FFFF); }
+    let end = SWITCH_AT[core].load(R) as usize;
+    for i in end.saturating_sub(16)..end {
+        let w = SWITCHES[core][i % 16].each_ref().map(|a| a.load(R));
+        serial_println!("KERNEL SWITCH: core={} n={} task={} frame={:#x} rip={:#x} cs={:#x} rflags={:#x}", core, i, w[0], w[1], w[2], w[3] >> 32, w[3] & 0xFFFF_FFFF);
+    }
 }
 
 /// Per core: the task whose x87/SSE registers are in the core right now, if any.
@@ -332,13 +273,7 @@ const INTERACTIVE_DOMAINS: [u64; 5] = [1, 3, 4, 5, 6];
 /// silk-shell's focused window) receives interactive class, bounded by URGENT_STREAK.
 static PRIORITY_HINT_DOMAIN: AtomicU64 = AtomicU64::new(0);
 pub fn class_of(pd: u64) -> usize {
-    if INTERACTIVE_DOMAINS.contains(&pd)
-        || (pd != 0 && pd == PRIORITY_HINT_DOMAIN.load(Ordering::Relaxed))
-    {
-        CLASS_INTERACTIVE
-    } else {
-        CLASS_NORMAL
-    }
+    if INTERACTIVE_DOMAINS.contains(&pd) || (pd != 0 && pd == PRIORITY_HINT_DOMAIN.load(R)) { CLASS_INTERACTIVE } else { CLASS_NORMAL }
 }
 /// Interactive tasks may run this many times in a row ahead of a waiting normal one.
 const URGENT_STREAK: u32 = 16;
@@ -347,36 +282,43 @@ const URGENT_STREAK: u32 = 16;
 /// services still get a fair share while the desktop draws (boot, busy screens).
 const SLICED_KEEP: u32 = 4;
 pub type UrgentQueue = scheduler_queue::BoundedQueue<Task, 64>;
+pub type StealQueue = scheduler_queue::BoundedQueue<Task, 64>;
+fn qdepth(b: &core::sync::atomic::AtomicUsize, t: &core::sync::atomic::AtomicUsize) -> usize {
+    let top = t.load(A);
+    (b.load(A).wrapping_sub(top) as isize).max(0) as usize
+}
+fn take_budget(b: &AtomicU64) -> bool { b.load(R) != 0 && b.fetch_update(AR, A, |v| v.checked_sub(1)).is_ok() }
+fn stealable_pd(pd: u64, period: u64, core: u32) -> bool {
+    let prog = u32::try_from(pd).ok().and_then(sex_pdx::app_catalog::app_of) == Some(sex_pdx::app_catalog::App::Program);
+    period == 0 && core >= 2 && class_of(pd) == CLASS_NORMAL && !crate::program_records::is_record(pd) && prog
+}
 /// Wake-to-run latency per class: wakes, total and worst TSC cycles, and a histogram
 /// by powers of two from 1024 cycles (bucket i holds waits below 1024 << i).
 static LATENCY: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 const BUCKETS: usize = 24;
 static HISTOGRAM: [[AtomicU64; BUCKETS]; 2] = [const { [const { AtomicU64::new(0) }; BUCKETS] }; 2];
 fn note_latency(task: &Task) {
-    let woken = task.woken_at.swap(0, Ordering::Relaxed);
+    let woken = task.woken_at.swap(0, R);
     if woken == 0 { return; }
-    let cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(woken);
-    if cycles > 1 << 40 { return; }
-    let class = class_of(task.context.pd_id);
-    let [count, total, worst] = &LATENCY[class];
-    let bucket = ((64 - (cycles >> 10).leading_zeros()) as usize).min(BUCKETS - 1);
-    HISTOGRAM[class][bucket].fetch_add(1, Ordering::Relaxed);
-    count.fetch_add(1, Ordering::Relaxed);
-    total.fetch_add(cycles, Ordering::Relaxed);
-    worst.fetch_max(cycles, Ordering::Relaxed);
+    let cyc = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(woken);
+    if cyc > 1 << 40 { return; }
+    let cls = class_of(task.context.pd_id);
+    let [cnt, tot, max] = &LATENCY[cls];
+    HISTOGRAM[cls][((64 - (cyc >> 10).leading_zeros()) as usize).min(BUCKETS - 1)].fetch_add(1, R);
+    cnt.fetch_add(1, R);
+    tot.fetch_add(cyc, R);
+    max.fetch_max(cyc, R);
 }
-/// Logs the latency counters; the timekeeper calls it every couple of seconds.
 pub fn report_latency() {
-    let donated = DONATIONS.load(Ordering::Relaxed);
-    if donated != 0 { serial_println!("[sched.donation] wakes={}", donated); }
-    for class in [CLASS_INTERACTIVE, CLASS_NORMAL] {
-        let [count, total, worst] = &LATENCY[class];
-        let n = count.load(Ordering::Relaxed);
+    let d = DONATIONS.load(R);
+    if d != 0 { serial_println!("[sched.donation] wakes={}", d); }
+    for cls in [CLASS_INTERACTIVE, CLASS_NORMAL] {
+        let [cnt, tot, max] = &LATENCY[cls];
+        let n = cnt.load(R);
         if n == 0 { continue; }
-        let mut hist = [0u64; BUCKETS];
-        for (i, b) in HISTOGRAM[class].iter().enumerate() { hist[i] = b.load(Ordering::Relaxed); }
-        serial_println!("[sched.latency] class={} wakes={} avg_cycles={} max_cycles={} preemptions={} hist={:?}",
-            ["interactive", "normal"][class], n, total.load(Ordering::Relaxed) / n, worst.load(Ordering::Relaxed), PREEMPTIONS.load(Ordering::Relaxed), hist);
+        let hist = core::array::from_fn::<u64, BUCKETS, _>(|i| HISTOGRAM[cls][i].load(R));
+        let name = ["interactive", "normal"][cls];
+        serial_println!("[sched.latency] class={} wakes={} avg_cycles={} max_cycles={} preemptions={} hist={:?}", name, n, tot.load(R) / n, max.load(R), PREEMPTIONS.load(R), hist);
     }
 }
 
@@ -384,6 +326,10 @@ pub struct Scheduler {
     pub runqueue: WorkStealingQueue,
     /// Interactive tasks, taken ahead of `runqueue` (see `class_of`).
     pub urgent: UrgentQueue,
+    /// Normal `App::Program` tasks eligible for view-aware cross-core work stealing.
+    pub stealable: StealQueue,
+    steal_view: AtomicU32,
+    steal_cursor: AtomicU32,
     urgent_streak: AtomicU32,
     pub current_task: AtomicPtr<Task>,
     pending_outgoing: AtomicPtr<Task>,
@@ -433,6 +379,9 @@ impl Scheduler {
         Self {
             runqueue: WorkStealingQueue::new(),
             urgent: UrgentQueue::new(),
+            stealable: StealQueue::new(),
+            steal_view: AtomicU32::new(0),
+            steal_cursor: AtomicU32::new(0),
             urgent_streak: AtomicU32::new(0),
             current_task: AtomicPtr::new(ptr::null_mut()),
             pending_outgoing: AtomicPtr::new(ptr::null_mut()),
@@ -455,59 +404,24 @@ impl Scheduler {
     pub fn tick(&self) -> ScheduleDecision {
         // A call's partner runs at once: housekeeping waits for an ordinary turn, at most
         // HANDOFF_STREAK switches away (and core 0's timer polls every tick anyway).
-        let lean = self.lean_next.swap(false, Ordering::Relaxed)
-            || (!self.handoff.load(Ordering::Acquire).is_null() && self.handoff_streak.load(Ordering::Relaxed) < HANDOFF_STREAK);
-        self.lean.store(lean, Ordering::Relaxed);
+        let lean = self.lean_next.swap(false, R)
+            || (!self.handoff.load(A).is_null() && self.handoff_streak.load(R) < HANDOFF_STREAK);
+        self.lean.store(lean, R);
         if !lean { poll_paging_exit_notifications(); }
-        if SCHED_TICK_ENTER_LOG_BUDGET.load(Ordering::Relaxed) != 0
-            && SCHED_TICK_ENTER_LOG_BUDGET
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
-                .is_ok()
-        {
-            let b = self.runqueue.bottom.load(Ordering::Acquire);
-            let t = self.runqueue.top.load(Ordering::Acquire);
-            serial_println!(
-                "scheduler.tick.enter core={} phase={} rq_depth={}",
-                self.core_id,
-                unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 },
-                b.wrapping_sub(t)
-            );
+        if take_budget(&SCHED_TICK_ENTER_LOG_BUDGET) {
+            let d = qdepth(&self.runqueue.bottom, &self.runqueue.top);
+            let phase = unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 };
+            serial_println!("scheduler.tick.enter core={} phase={} rq_depth={}", self.core_id, phase, d);
         }
-        // Enforce hard execution gate
-        assert!(
-            unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 } >= crate::ipc::BootPhase::SchedulerRunning as u8,
-            "SCHEDULER_RUNNING_VIOLATION"
-        );
-
-        // Boot Strap Gate
-        assert!(
-            crate::core_local::INITIALIZED.load(Ordering::Acquire) == true,
-            "SCHEDULER_BOOTSTRAP_VIOLATION"
-        );
-
-        // Retained Detached custody survives Full/Contended admission. Scan a
-        // bounded slice of the existing task inventory; Constructed never enters.
+        assert!(unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 } >= crate::ipc::BootPhase::SchedulerRunning as u8, "SCHEDULER_RUNNING_VIOLATION");
+        assert!(crate::core_local::INITIALIZED.load(A), "SCHEDULER_BOOTSTRAP_VIOLATION");
         if !lean { self.retry_admission(); }
-        // Deadline work first while it is within its share of this core, else last.
         let early = !self.budget.exhausted();
-        let next_task = if early { self.deadline.take() } else { ptr::null_mut() };
-        let next_task = if next_task.is_null() { self.take_handoff() } else { next_task };
-        let next_task = if next_task.is_null() { self.take_queued() } else { next_task };
-        let next_task = if next_task.is_null() && !early { self.deadline.take() } else { next_task };
-        let next_task = if next_task.is_null() { self.attempt_steal() } else { next_task };
-        // SCHEDULER_TICK_PD8_PF_FLAKE_V1: reject corrupt steal results before
-        // they reach set_pd/switch_to. A clobbered Task (heap overwrite of a
-        // live Task struct) or a stale/garbage queue slot shows up as an
-        // out-of-heap pointer, a NULL context.pd_ptr, or an absurd pd_id.
-        // Drain-and-retry rather than give up: a corrupt entry can sit AHEAD
-        // of runnable tasks in the queue, and callers like yield_and_switch
-        // park permanently on a None result (timer ticks skip kernel mode),
-        // so returning None with runnable tasks still queued deadlocks
-        // userland. Bounded by QUEUE_SIZE so a fully-corrupt queue cannot
-        // spin forever. The marker payload identifies the injection path
-        // (out_of_heap = queue slot corruption; corrupt_task = overwrite of
-        // Task memory itself).
-        let mut next_task = next_task;
+        let mut next_task = if early { self.deadline.take() } else { ptr::null_mut() };
+        if next_task.is_null() { next_task = self.take_handoff(); }
+        if next_task.is_null() { next_task = self.take_queued(); }
+        if next_task.is_null() && !early { next_task = self.deadline.take(); }
+        if next_task.is_null() { next_task = self.attempt_steal(); }
         let mut reject_guard = 0usize;
         while !next_task.is_null() {
             let addr = next_task as usize;
@@ -515,29 +429,16 @@ impl Scheduler {
                 serial_println!("[sched.steal.reject] ptr={:#x} reason=out_of_heap", addr as u64);
                 true
             } else if !unsafe { (*next_task).state.begin_dispatch(self.core_id) } {
-                // Stale/duplicate or exited token cannot grant execution custody.
                 true
             } else {
-                let pd_ptr = unsafe { (*next_task).context.pd_ptr };
-                let pd_id = unsafe { (*next_task).context.pd_id };
+                let (pd_ptr, pd_id) = unsafe { ((*next_task).context.pd_ptr, (*next_task).context.pd_id) };
                 if pd_ptr.is_null() || pd_id as usize >= crate::ipc::MAX_DOMAINS {
-                    serial_println!(
-                        "[sched.steal.reject] ptr={:#x} pd_ptr={:#x} pd_id={} reason=corrupt_task",
-                        addr as u64, pd_ptr as u64, pd_id
-                    );
-                    unsafe {
-                        (*next_task).state.exit();
-                        (*next_task).state.cancel_dispatch(self.core_id);
-                    }
+                    serial_println!("[sched.steal.reject] ptr={:#x} pd_ptr={:#x} pd_id={} reason=corrupt_task", addr as u64, pd_ptr as u64, pd_id);
+                    unsafe { (*next_task).state.exit(); (*next_task).state.cancel_dispatch(self.core_id); }
                     true
-                } else {
-                    // An exit before attachment consumes this token to Dead.
-                    !unsafe { (*next_task).state.attach(self.core_id) }
-                }
+                } else { !unsafe { (*next_task).state.attach(self.core_id) } }
             };
-            if !corrupt {
-                break;
-            }
+            if !corrupt { break; }
             reject_guard += 1;
             if reject_guard >= QUEUE_SIZE {
                 serial_println!("[sched.steal.reject.exhausted] rejects={}", reject_guard);
@@ -545,164 +446,92 @@ impl Scheduler {
                 break;
             }
             next_task = self.take_queued();
-            if next_task.is_null() {
-                next_task = self.attempt_steal();
-            }
+            if next_task.is_null() { next_task = self.attempt_steal(); }
         }
-        // Phase 1: explicit NoRunnable.
-        // Do not touch current_task/current_pd until a real next task exists.
+        let cur = self.current_task.load(A);
+        let phase = unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 };
         if next_task.is_null() {
-            if SCHED_NO_RUNNABLE_LOG_BUDGET
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
-                .is_ok()
-            {
-                let current = self.current_task.load(Ordering::Acquire);
-                if current.is_null() {
-                    serial_println!(
-                        "sched.no_runnable.idle core={} phase={} runqueue_empty=true",
-                        self.core_id,
-                        unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 }
-                    );
-                } else {
-                    serial_println!(
-                        "sched.no_runnable.preserve core={} phase={} runqueue_empty=true task={:#x}",
-                        self.core_id,
-                        unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 },
-                        current as u64
-                    );
-                }
+            if take_budget(&SCHED_NO_RUNNABLE_LOG_BUDGET) {
+                if cur.is_null() { serial_println!("sched.no_runnable.idle core={} phase={} runqueue_empty=true", self.core_id, phase); }
+                else { serial_println!("sched.no_runnable.preserve core={} phase={} runqueue_empty=true task={:#x}", self.core_id, phase, cur as u64); }
             }
             return ScheduleDecision::NoRunnable;
         }
-
         note_latency(unsafe { &*next_task });
-        crate::cpu_account::switch(self.core_id, Some(unsafe { (*next_task).context.pd_id as u32 }));
-        self.budget.switched(crate::interrupts::TICKS.load(Ordering::Relaxed), unsafe { core::arch::x86_64::_rdtsc() },
-            unsafe { (*next_task).deadline_us.load(Ordering::Relaxed) } != 0);
-        // A concrete next task has exclusive dispatch custody. Outgoing custody
-        // remains SwitchingOut until the assembly's post-stack-release callback.
-        let old_task = self.current_task.load(Ordering::Acquire);
+        let pd = unsafe { (*next_task).context.pd_id };
+        crate::cpu_account::switch(self.core_id, Some(pd as u32));
+        let due = unsafe { (*next_task).deadline_us.load(R) != 0 };
+        self.budget.switched(crate::interrupts::TICKS.load(R), unsafe { core::arch::x86_64::_rdtsc() }, due);
+        let old_task = cur;
         if !old_task.is_null() {
             assert!(unsafe { (*old_task).state.begin_switch_out(self.core_id) });
-            assert!(self.pending_outgoing.swap(old_task, Ordering::AcqRel).is_null());
+            assert!(self.pending_outgoing.swap(old_task, AR).is_null());
         }
-        let replaced = self.current_task.swap(next_task, Ordering::AcqRel);
-        assert_eq!(replaced, old_task);
-
+        assert_eq!(self.current_task.swap(next_task, AR), old_task);
         unsafe {
-            if TASK_LIFECYCLE_LOG_BUDGET.load(Ordering::Relaxed) != 0
-                && TASK_LIFECYCLE_LOG_BUDGET
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
-                    .is_ok()
-            {
-                serial_println!(
-                    "task.running id={} pd_id={} rip={:#x} rsp={:#x}",
-                    (*next_task).id,
-                    (*next_task).context.pd_id,
-                    (*next_task).context.rip,
-                    (*next_task).context.rsp
-                );
+            if take_budget(&TASK_LIFECYCLE_LOG_BUDGET) {
+                let (id, rip, rsp) = ((*next_task).id, (*next_task).context.rip, (*next_task).context.rsp);
+                serial_println!("task.running id={} pd_id={} rip={:#x} rsp={:#x}", id, pd, rip, rsp);
             }
-        }
-
-        unsafe {
             let core = crate::core_local::CoreLocal::get();
             let next_pd_ptr = (*next_task).context.pd_ptr as *mut crate::capability::ProtectionDomain;
-
-            // Enforce strict atomic ordering: bind -> wrpkru -> switch_to
-            crate::program_records::before_dispatch((*next_task).context.pd_id);
-            crate::program_tenancy::before_dispatch((*next_task).context.pd_id);
-            if !self.ran_task.load(Ordering::Relaxed) && !self.ran_task.swap(true, Ordering::Relaxed) {
-                serial_println!("[smp.core.first_task] core={} pd={} tsc={}", self.core_id, (*next_task).context.pd_id, core::arch::x86_64::_rdtsc());
+            crate::program_records::before_dispatch(pd);
+            crate::program_tenancy::before_dispatch(pd);
+            if !self.ran_task.load(R) && !self.ran_task.swap(true, R) {
+                let tsc = core::arch::x86_64::_rdtsc();
+                serial_println!("[smp.core.first_task] core={} pd={} tsc={}", self.core_id, pd, tsc);
             }
             core.set_pd(next_pd_ptr);
-            note_dispatch((*next_task).context.pd_id);
+            note_dispatch(pd);
             crate::ipc::recv::deliver(next_task);
         }
-
-        if SCHED_PICK_NEXT_LOG_BUDGET.load(Ordering::Relaxed) != 0
-            && SCHED_PICK_NEXT_LOG_BUDGET
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
-                .is_ok()
-        {
-            let next_pd_id = unsafe { (*next_task).context.pd_id };
-            serial_println!("scheduler.pick_next pd_id={}", next_pd_id);
-        }
-
-        // No outgoing pointer is published here: handlers still need to save
-        // its context, and this core is still executing on its kernel stack.
-
-        let old_ctx = if old_task.is_null() {
-            core::ptr::null_mut()
-        } else {
-            unsafe { &mut (*old_task).context as *mut _ }
-        };
-        ScheduleDecision::Switch {
-            old: old_ctx,
-            next: unsafe { &(*next_task).context },
-        }
+        if take_budget(&SCHED_PICK_NEXT_LOG_BUDGET) { serial_println!("scheduler.pick_next pd_id={}", pd); }
+        let old_ctx = if old_task.is_null() { ptr::null_mut() } else { unsafe { &mut (*old_task).context as *mut _ } };
+        ScheduleDecision::Switch { old: old_ctx, next: unsafe { &(*next_task).context } }
     }
 
 
-    /// Interactive first, unless they've had `URGENT_STREAK` turns in a row while a
-    /// normal task waited.
     fn take_queued(&self) -> *mut Task {
-        if self.urgent_streak.load(Ordering::Relaxed) < URGENT_STREAK {
-            let task = self.urgent.steal();
-            if !task.is_null() { self.urgent_streak.fetch_add(1, Ordering::Relaxed); return task; }
+        if self.urgent_streak.load(R) < URGENT_STREAK {
+            let t = self.urgent.steal();
+            if !t.is_null() { self.urgent_streak.fetch_add(1, R); return t; }
         }
-        self.urgent_streak.store(0, Ordering::Relaxed);
-        let task = self.runqueue.steal();
-        if task.is_null() { self.urgent.steal() } else { self.kept.store(0, Ordering::Relaxed); task }
+        self.urgent_streak.store(0, R);
+        let t = self.runqueue.steal();
+        let t = if t.is_null() { self.stealable.steal() } else { t };
+        if t.is_null() { self.urgent.steal() } else { self.kept.store(0, R); t }
     }
 
-    /// The waiting partner's turn, unless partners have had too many in a row: then it
-    /// joins the back of the queue like any wake. Dead, exited, unactivated, or
-    /// restarting tasks are dropped here so a stale handoff pointer can never run.
     fn take_handoff(&self) -> *mut Task {
-        let task = self.handoff.swap(ptr::null_mut(), Ordering::AcqRel);
-        if task.is_null() { self.handoff_streak.store(0, Ordering::Relaxed); return task; }
+        let task = self.handoff.swap(ptr::null_mut(), AR);
+        if task.is_null() { self.handoff_streak.store(0, R); return task; }
         let addr = task as usize;
         if addr < crate::HEAP_START || addr >= crate::HEAP_START + crate::HEAP_SIZE {
             serial_println!("[sched.handoff.reject] ptr={:#x} reason=out_of_heap", addr as u64);
-            self.handoff_streak.store(0, Ordering::Relaxed);
+            self.handoff_streak.store(0, R);
             return ptr::null_mut();
         }
-        let state = unsafe { (*task).state.snapshot() };
-        let pd_id = unsafe { (*task).context.pd_id as u32 };
-        if state.exited || matches!(state.phase, task_ownership::Phase::Dead | task_ownership::Phase::Constructed) {
-            if state.exited && state.phase == task_ownership::Phase::Queued {
-                let _ = unsafe { (*task).state.begin_dispatch(self.core_id) };
-            }
-            self.handoff_streak.store(0, Ordering::Relaxed);
+        let (st, pd_id) = unsafe { ((*task).state.snapshot(), (*task).context.pd_id as u32) };
+        if st.exited || matches!(st.phase, task_ownership::Phase::Dead | task_ownership::Phase::Constructed) {
+            if st.exited && st.phase == task_ownership::Phase::Queued { let _ = unsafe { (*task).state.begin_dispatch(self.core_id) }; }
+            self.handoff_streak.store(0, R);
             return ptr::null_mut();
         }
-        // A live task of a service being restarted holds a real run token: it waits in
-        // the queue like any wake rather than skipping ahead, and is never dropped.
-        if crate::service_restart::down(pd_id) {
-            self.handoff_streak.store(0, Ordering::Relaxed);
-            return if self.runqueue.try_push(task).is_ok() { ptr::null_mut() } else { task };
-        }
-        if self.handoff_streak.fetch_add(1, Ordering::Relaxed) < HANDOFF_STREAK {
-            HANDOFFS.fetch_add(1, Ordering::Relaxed);
+        if !crate::service_restart::down(pd_id) && self.handoff_streak.fetch_add(1, R) < HANDOFF_STREAK {
+            HANDOFFS.fetch_add(1, R);
             return task;
         }
-        self.handoff_streak.store(0, Ordering::Relaxed);
+        self.handoff_streak.store(0, R);
         if self.runqueue.try_push(task).is_ok() { ptr::null_mut() } else { task }
     }
 
-    /// The next wake this core causes is a handoff: see `handoff`.
-    pub fn arm_handoff(&self, on: bool) { self.handoff_armed.store(on, Ordering::Relaxed); }
-
+    pub fn arm_handoff(&self, on: bool) { self.handoff_armed.store(on, R); }
     pub fn admit_task(&self, task: *mut Task) -> Admission { self.admit(task, true, false) }
-
-    /// `tick` for a task whose time ran out: an interactive one in the middle of real
-    /// work (a repaint) keeps its class, so busy programs cannot stretch a frame.
     pub fn tick_sliced(&self) -> ScheduleDecision {
-        self.sliced.store(true, Ordering::Relaxed);
-        let decision = self.tick();
-        if matches!(decision, ScheduleDecision::NoRunnable) { self.sliced.store(false, Ordering::Relaxed); }
-        decision
+        self.sliced.store(true, R);
+        let d = self.tick();
+        if matches!(d, ScheduleDecision::NoRunnable) { self.sliced.store(false, R); }
+        d
     }
 
     /// `woken` is false for a task that was switched out still runnable. One that
@@ -711,62 +540,60 @@ impl Scheduler {
     /// (`sliced`) keeps its class for `SLICED_KEEP` turns.
     fn admit(&self, task: *mut Task, woken: bool, sliced: bool) -> Admission {
         if task.is_null() { return Admission::NotRunnable; }
-        // A task's queue is decided by the task, not by the core that woke it.
-        let home_core = match unsafe { (*task).home.load(Ordering::Acquire) } {
+        let home_core = match unsafe { (*task).home.load(A) } {
             u32::MAX => crate::smp::home_core(unsafe { (*task).context.pd_id }),
             core => core,
         };
         let home = &SCHEDULERS[home_core as usize];
-        // A call's partner runs next on its own core, this one or another: on another,
-        // it takes that core's handoff slot and the core is asked to switch now.
-        let handoff = self.handoff_armed.swap(false, Ordering::Relaxed);
+        let handoff = self.handoff_armed.swap(false, R);
         let (mut urgent, mut due, mut partner) = (false, false, false);
-        let period = unsafe { (*task).deadline_us.load(Ordering::Relaxed) };
-        let pd_id = unsafe { (*task).context.pd_id as u32 };
+        let (period, pd_id) = unsafe { ((*task).deadline_us.load(R), (*task).context.pd_id as u32) };
         let admitted = unsafe { (*task).state.try_admit(|| {
             let now = core::arch::x86_64::_rdtsc();
-            // Wake latency counts real wakes, not a turn given up by yielding.
-            if woken { unsafe { (*task).woken_at.store(now, Ordering::Relaxed) }; }
-            if woken && period != 0 && !home.budget.exhausted() && home.deadline.try_push(task, now + home.budget.cycles(period)).is_ok() { due = true; return Ok(()); }
-            if handoff && !crate::service_restart::down(pd_id) && home.handoff.compare_exchange(ptr::null_mut(), task, Ordering::AcqRel, Ordering::Acquire).is_ok() { partner = true; return Ok(()); }
-            // A service woken by an interactive caller's request runs with the caller's
-            // class for that wake (K3b donation): Shell's call to Files does not queue
-            // behind a busy program on Files' core.
-            let interactive = class_of(unsafe { (*task).context.pd_id }) == CLASS_INTERACTIVE
-                || (woken && self.donating.load(Ordering::Relaxed));
-            let keep = sliced && interactive && home.kept.fetch_add(1, Ordering::Relaxed) < SLICED_KEEP;
+            if woken { (*task).woken_at.store(now, R); }
+            if woken && period != 0 && !home.budget.exhausted() {
+                if home.deadline.try_push(task, now + home.budget.cycles(period)).is_ok() { due = true; return Ok(()); }
+            }
+            if handoff && !crate::service_restart::down(pd_id) {
+                if home.handoff.compare_exchange(ptr::null_mut(), task, AR, A).is_ok() { partner = true; return Ok(()); }
+            }
+            let interactive = class_of(pd_id as u64) == CLASS_INTERACTIVE || (woken && self.donating.load(R));
+            let keep = sliced && interactive && home.kept.fetch_add(1, R) < SLICED_KEEP;
             if (woken || keep) && interactive && home.urgent.try_push(task).is_ok() { urgent = true; return Ok(()); }
+            if stealable_pd(pd_id as u64, period, home_core) {
+                home.steal_view.store(crate::program_tenancy::view_of(pd_id).unwrap_or(0) as u32, R);
+                if home.stealable.try_push(task).is_ok() { return Ok(()); }
+            }
             home.runqueue.try_push(task)
         }) };
-        // That core may be halted, and its next tick is up to a millisecond away.
-        // An interactive wake asks a core running a normal task to switch now, this
-        // core included: the interrupt arrives once it is back in user code.
-        if admitted == Admission::Published && ((urgent && woken && home.running_normal()) || (due && !home.budget.running())) { crate::apic::send_to_core(home_core, crate::smp::PREEMPT_VECTOR); }
-        else if admitted == Admission::Published && partner && home_core != self.core_id { preempt_for_partner(home_core); }
-        else if admitted == Admission::Published && home_core != self.core_id { kick(home_core); }
+        if admitted == Admission::Published && ((urgent && woken && home.running_normal()) || (due && !home.budget.running())) {
+            crate::apic::send_to_core(home_core, crate::smp::PREEMPT_VECTOR);
+        } else if admitted == Admission::Published && partner && home_core != self.core_id { kick(home_core, crate::smp::PREEMPT_VECTOR); }
+        else if admitted == Admission::Published && home_core != self.core_id { kick(home_core, crate::smp::WAKE_VECTOR); }
         admitted
     }
 
     fn has_queued(&self) -> bool {
-        !self.handoff.load(Ordering::Relaxed).is_null() || !self.deadline.is_empty()
-            || self.urgent.bottom.load(Ordering::Acquire) != self.urgent.top.load(Ordering::Acquire)
-            || self.runqueue.bottom.load(Ordering::Acquire) != self.runqueue.top.load(Ordering::Acquire)
+        let ne = |b: &core::sync::atomic::AtomicUsize, t: &core::sync::atomic::AtomicUsize| b.load(A) != t.load(A);
+        !self.handoff.load(R).is_null() || !self.deadline.is_empty()
+            || ne(&self.urgent.bottom, &self.urgent.top) || ne(&self.runqueue.bottom, &self.runqueue.top)
+            || ne(&self.stealable.bottom, &self.stealable.top)
     }
     /// Tasks running or waiting to run here, for pair affinity's load check.
     fn load(&self) -> usize {
-        let depth = |bottom: &core::sync::atomic::AtomicUsize, top: &core::sync::atomic::AtomicUsize| bottom.load(Ordering::Acquire).wrapping_sub(top.load(Ordering::Acquire));
-        depth(&self.runqueue.bottom, &self.runqueue.top) + depth(&self.urgent.bottom, &self.urgent.top)
-            + !self.handoff.load(Ordering::Relaxed).is_null() as usize + !self.current_task.load(Ordering::Relaxed).is_null() as usize
+        qdepth(&self.runqueue.bottom, &self.runqueue.top) + qdepth(&self.urgent.bottom, &self.urgent.top)
+            + qdepth(&self.stealable.bottom, &self.stealable.top)
+            + !self.handoff.load(R).is_null() as usize + !self.current_task.load(R).is_null() as usize
     }
     fn running_normal(&self) -> bool {
-        let current = self.current_task.load(Ordering::Acquire);
-        !current.is_null() && class_of(unsafe { (*current).context.pd_id }) == CLASS_NORMAL
+        let cur = self.current_task.load(A);
+        !cur.is_null() && class_of(unsafe { (*cur).context.pd_id }) == CLASS_NORMAL
     }
     /// An interactive task waits while a normal one runs.
     pub fn should_preempt(&self) -> bool {
         (!self.deadline.is_empty() && !self.budget.running() && !self.budget.exhausted())
-            || (self.running_normal() && self.urgent.bottom.load(Ordering::Acquire) != self.urgent.top.load(Ordering::Acquire))
-            || !self.handoff.load(Ordering::Acquire).is_null()
+            || (self.running_normal() && self.urgent.bottom.load(A) != self.urgent.top.load(A))
+            || !self.handoff.load(A).is_null()
     }
 
     /// First admission is explicit; wake cannot activate unfinished trampolines.
@@ -780,23 +607,41 @@ impl Scheduler {
 
     fn retry_admission(&self) {
         const BATCH: u32 = 32;
-        let start = self.retry_cursor.fetch_add(BATCH, Ordering::Relaxed);
-        for offset in 0..BATCH {
-            // Runnable records can pass the queue's size, so they share the sweep.
-            let id = start.wrapping_add(offset) % (crate::program_records::BASE + crate::program_records::count());
-            if let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(id) {
-                for task in [pd.main_task.load(Ordering::Acquire), pd.trampoline_task.load(Ordering::Acquire)] {
-                    if !task.is_null() && unsafe { (*task).state.needs_admission() } {
-                        self.admit_task(task);
-                    }
-                }
+        let start = self.retry_cursor.fetch_add(BATCH, R);
+        let total = crate::program_records::BASE + crate::program_records::count();
+        for off in 0..BATCH {
+            let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(start.wrapping_add(off) % total) else { continue };
+            for t in [pd.main_task.load(A), pd.trampoline_task.load(A)] {
+                if !t.is_null() && unsafe { (*t).state.needs_admission() } { self.admit_task(t); }
             }
         }
     }
 
-    /// Tasks stay on their home core. Only one core may run records on their shared
-    /// key, and a service moves only once it has been proven away from core 0.
-    fn attempt_steal(&self) -> *mut Task { ptr::null_mut() }
+    /// View-aware bounded work stealing strictly for `App::Program` tasks across program
+    /// cores `2..2+spare`, preserving cache affinity (`depth >= 2`), pinned services, and
+    /// avoiding priority inversion when this core runs an interactive or deadline task.
+    fn attempt_steal(&self) -> *mut Task {
+        let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
+        if spare < 2 || self.core_id < 2 || self.core_id >= 2 + spare { return ptr::null_mut(); }
+        let cur = self.current_task.load(A);
+        if !cur.is_null() {
+            let (st, pd, dl) = unsafe { ((*cur).state.snapshot(), (*cur).context.pd_id, (*cur).deadline_us.load(R)) };
+            if !st.blocked && !st.exited && (class_of(pd) != CLASS_NORMAL || dl != 0) { return ptr::null_mut(); }
+        }
+        let (my_view, start) = (crate::views::active_view(), self.steal_cursor.fetch_add(1, R) % spare);
+        let mut best: Option<(usize, usize)> = None;
+        for i in 0..spare.min(8) {
+            let c = (2 + (start + i) % spare) as usize;
+            let v = &SCHEDULERS[c];
+            let d = if c == self.core_id as usize { 0 } else { qdepth(&v.stealable.bottom, &v.stealable.top) };
+            if d < 2 { continue; }
+            if v.steal_view.load(R) == my_view {
+                let t = v.stealable.steal();
+                if !t.is_null() { return t; }
+            } else if best.is_none_or(|(_, bd)| d > bd) { best = Some((c, d)); }
+        }
+        best.map_or(ptr::null_mut(), |(c, _)| SCHEDULERS[c].stealable.steal())
+    }
 
     #[unsafe(naked)]
     pub unsafe extern "C" fn switch_to(_old_context: *mut TaskContext, next_context: *const TaskContext) -> ! {
@@ -885,16 +730,13 @@ impl Scheduler {
     }
 }
 
-macro_rules! generate_schedulers {
-    ($($idx:expr),*) => { [$(Scheduler::new($idx)),*] };
+const fn make_schedulers() -> [Scheduler; 128] {
+    let mut arr = [const { Scheduler::new(0) }; 128];
+    let mut i = 0;
+    while i < 128 { arr[i].core_id = i as u32; i += 1; }
+    arr
 }
-
-pub static SCHEDULERS: [Scheduler; 128] = generate_schedulers!(
-    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,
-    32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,
-    64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,
-    96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
-);
+pub static SCHEDULERS: [Scheduler; 128] = make_schedulers();
 
 static PARK_COUNT: AtomicU64 = AtomicU64::new(0);
 static DETACHED_WAKE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -904,18 +746,13 @@ static USER_RESUME_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn log_wake_event(event: &str, task: *mut Task) {
     if task.is_null() { return; }
-    let counter = match event {
-        "park" => &PARK_COUNT,
-        "detached_wake" => &DETACHED_WAKE_COUNT,
-        "post_stack_release" => &STACK_RELEASE_COUNT,
-        "local_resume" => &LOCAL_RESUME_COUNT,
-        "user_resumed" => &USER_RESUME_COUNT,
-        _ => return,
+    let c = match event {
+        "park" => &PARK_COUNT, "detached_wake" => &DETACHED_WAKE_COUNT,
+        "post_stack_release" => &STACK_RELEASE_COUNT, "local_resume" => &LOCAL_RESUME_COUNT,
+        "user_resumed" => &USER_RESUME_COUNT, _ => return,
     };
-    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 4 || n.is_power_of_two() {
-        serial_println!("[scheduler.ownership] event={} task={} count={}", event, unsafe { (*task).id }, n);
-    }
+    let n = c.fetch_add(1, R) + 1;
+    if n <= 4 || n.is_power_of_two() { serial_println!("[scheduler.ownership] event={} task={} count={}", event, unsafe { (*task).id }, n); }
 }
 
 /// A fresh syscall or user timer frame proves the parked task actually crossed
@@ -923,12 +760,9 @@ fn log_wake_event(event: &str, task: *mut Task) {
 #[inline]
 pub fn observe_user_entry() {
     let core = crate::core_local::CoreLocal::get().core_id as usize;
-    let task = SCHEDULERS[core].current_task.load(Ordering::Acquire);
-    if !task.is_null() && unsafe {
-        (*task).resume_observation_pending.load(Ordering::Relaxed)
-            && (*task).resume_observation_pending.swap(false, Ordering::AcqRel)
-    } {
-        log_wake_event("user_resumed", task);
+    let t = SCHEDULERS[core].current_task.load(A);
+    if !t.is_null() && unsafe { (*t).resume_observation_pending.load(R) && (*t).resume_observation_pending.swap(false, AR) } {
+        log_wake_event("user_resumed", t);
     }
 }
 
@@ -941,14 +775,11 @@ static LAST_DOMAIN: [AtomicU64; task_ownership::MAX_CORES as usize] = [const { A
 /// program record or the browser (web content, JIT).
 fn untrusted(pd: u64) -> bool {
     use sex_pdx::app_catalog::{by_target, App};
-    crate::program_records::is_record(pd)
-        || u32::try_from(pd).ok().and_then(by_target).is_some_and(|row| matches!(row.app, App::Program | App::Browser))
+    let app = u32::try_from(pd).ok().and_then(by_target);
+    crate::program_records::is_record(pd) || app.is_some_and(|r| matches!(r.app, App::Program | App::Browser))
 }
-/// Spectre v2 between domains (audit S14): eIBRS/AutoIBRS keep user branch training
-/// out of the kernel, not out of the next user domain. When a core leaves an
-/// untrusted domain for a different one, flush branch predictions first.
 fn branch_barrier(core: u32, next: u64) {
-    let last = LAST_DOMAIN[core as usize].swap(next, Ordering::Relaxed);
+    let last = LAST_DOMAIN[core as usize].swap(next, R);
     if last != next && last != 0 && untrusted(last) { crate::hal::x86_64::ibpb(); }
 }
 
@@ -958,53 +789,39 @@ fn branch_barrier(core: u32, next: u64) {
 pub extern "C" fn scheduler_finish_switch() {
     let core = crate::core_local::CoreLocal::get().core_id;
     let sched = &SCHEDULERS[core as usize];
-    let old = sched.pending_outgoing.swap(ptr::null_mut(), Ordering::AcqRel);
+    let old = sched.pending_outgoing.swap(ptr::null_mut(), AR);
     let loaded = &FPU_LOADED[core as usize];
+    let next = sched.current_task.load(A);
     unsafe {
-        // The outgoing task's registers are still in the core (the kernel never uses
-        // them): keep them in its own block before any other core may resume it.
-        if !old.is_null() {
-            crate::fpu::save(&mut *(*old).fpu);
-            loaded.store(ptr::null_mut(), Ordering::Release);
-        }
-        let next = sched.current_task.load(Ordering::Acquire);
-        if !next.is_null() && loaded.load(Ordering::Acquire) != next {
-            crate::fpu::restore(&*(*next).fpu);
-            loaded.store(next, Ordering::Release);
-        }
-    }
-    let next = sched.current_task.load(Ordering::Acquire);
-    if !next.is_null() { branch_barrier(core, unsafe { (*next).context.pd_id }); unsafe { note_switch(core as usize, &*next) } }
-    if old.is_null() { return; }
-    unsafe {
+        if !old.is_null() { crate::fpu::save(&mut *(*old).fpu); loaded.store(ptr::null_mut(), L); }
+        if !next.is_null() && loaded.load(A) != next { crate::fpu::restore(&*(*next).fpu); loaded.store(next, L); }
+        if !next.is_null() { branch_barrier(core, (*next).context.pd_id); note_switch(core as usize, &*next); }
+        if old.is_null() { return; }
         let rsp: u64;
         core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, preserves_flags));
-        let top = (*old).kstack_top;
+        let (top, frame) = ((*old).kstack_top, (*old).context.kstack_top);
         let bottom = top - (*old).kstack_bytes;
         assert!(rsp < bottom || rsp >= top, "OUTGOING_STACK_NOT_RELEASED");
-        let frame = (*old).context.kstack_top;
         assert!(frame >= bottom && frame <= top - 168, "OUTGOING_FRAME_OUTSIDE_STACK");
         log_wake_event("post_stack_release", old);
         assert!((*old).state.release_after_stack_switch(core), "OUTGOING_CUSTODY_MISMATCH");
-        // After release, access only immutable fields or the atomic protocol.
-        // Another lane may immediately acquire and rewrite the saved context.
-        sched.admit(old, false, sched.sliced.swap(false, Ordering::Relaxed));
-        if !sched.lean.swap(false, Ordering::Relaxed) { poll_paging_exit_notifications(); }
+        sched.admit(old, false, sched.sliced.swap(false, R));
+        if !sched.lean.swap(false, R) { poll_paging_exit_notifications(); }
     }
 }
 
 unsafe fn leave_dead_task(sched: &Scheduler, current: *mut Task) -> ! {
     assert!((*current).state.begin_switch_out(sched.core_id));
-    assert!(sched.pending_outgoing.swap(current, Ordering::AcqRel).is_null());
-    assert!(sched.current_task.compare_exchange(current, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok());
+    assert!(sched.pending_outgoing.swap(current, AR).is_null());
+    assert!(sched.current_task.compare_exchange(current, ptr::null_mut(), AR, A).is_ok());
     let stack = crate::core_local::CoreLocal::get().idle_stack;
-    core::arch::asm!("mov rsp, {stack}", "and rsp, -16", "call {idle}", "ud2",
-        stack = in(reg) stack, idle = sym idle_core, options(noreturn));
+    core::arch::asm!("mov rsp, {s}", "and rsp, -16", "call {i}", "ud2", s = in(reg) stack, i = sym idle_core, options(noreturn));
 }
 
 /// A core with no task: on its own stack, waiting for work.
 pub extern "C" fn idle_core() -> ! {
     scheduler_finish_switch();
+    crate::views::enter(0);
     let core = crate::core_local::CoreLocal::get().core_id as usize;
     unsafe {
         let next = wait_for_local_resume_or_switch(&SCHEDULERS[core]);
@@ -1018,55 +835,33 @@ pub extern "C" fn idle_core() -> ! {
 /// event can resume it locally. The caller has already saved the user frame.
 /// IRQs are enabled only around HLT; every state/selection check runs with IF=0.
 pub unsafe fn wait_for_local_resume_or_switch(sched: &Scheduler) -> *const TaskContext {
-    let mut polled = false;
-    // Looks again after a re-check found work, at most this many times in a row: work
-    // that tick never takes cannot spin this core with interrupts off for good.
-    let mut rechecks = 0u32;
-    // While this core looks for work it will see a wake without an interrupt: wakers
-    // skip the IPI (`kick`). Cleared, and everything looked at again, before a halt.
+    let (mut polled, mut rechecks) = (false, 0u32);
     let polling = &POLLING[sched.core_id as usize];
     loop {
         x86_64::instructions::interrupts::disable();
         polling.store(true, Ordering::SeqCst);
         core::sync::atomic::fence(Ordering::SeqCst);
-        let current = sched.current_task.load(Ordering::Acquire);
+        let current = sched.current_task.load(A);
         if !current.is_null() && (*current).state.resume_attached(sched.core_id) {
             polling.store(false, Ordering::SeqCst);
             log_wake_event("local_resume", current);
             crate::ipc::recv::deliver(current);
             crate::cpu_account::switch(sched.core_id, Some((*current).context.pd_id as u32));
-            sched.budget.switched(crate::interrupts::TICKS.load(Ordering::Relaxed), core::arch::x86_64::_rdtsc(), (*current).deadline_us.load(Ordering::Relaxed) != 0);
+            let due = (*current).deadline_us.load(R) != 0;
+            sched.budget.switched(crate::interrupts::TICKS.load(R), core::arch::x86_64::_rdtsc(), due);
             return &(*current).context;
         }
-        // The first look for a task waiting on its partner skips housekeeping, as a
-        // handoff does: the answer usually comes within microseconds.
-        if !polled && !current.is_null() && ((*current).deliver.load(Ordering::Relaxed) || (*current).ipc_v2.waiting()) { sched.lean_next.store(true, Ordering::Relaxed); }
-        match sched.tick() {
-            ScheduleDecision::Switch { next, .. } => { polling.store(false, Ordering::SeqCst); return next }
-            ScheduleDecision::NoRunnable => {}
-        }
-        // A dead task with nothing to replace it would hold this core and its own
-        // memory for good. Leave its stack so it can finish dying.
-        if !current.is_null() && (*current).state.snapshot().exited {
-            polling.store(false, Ordering::SeqCst);
-            leave_dead_task(sched, current);
-        }
+        let waiting = !current.is_null() && ((*current).deliver.load(R) || (*current).ipc_v2.waiting());
+        if !polled && waiting { sched.lean_next.store(true, R); }
+        if let ScheduleDecision::Switch { next, .. } = sched.tick() { polling.store(false, Ordering::SeqCst); return next; }
+        if !current.is_null() && (*current).state.snapshot().exited { polling.store(false, Ordering::SeqCst); leave_dead_task(sched, current); }
         crate::cpu_account::switch(sched.core_id, None);
-        // Idle time is no one's deadline work.
-        sched.budget.switched(crate::interrupts::TICKS.load(Ordering::Relaxed), core::arch::x86_64::_rdtsc(), false);
-        if !polled && !current.is_null() && ((*current).deliver.load(Ordering::Relaxed) || (*current).ipc_v2.waiting()) {
-            polled = true;
-            poll_for_partner(sched, current);
-            continue;
-        }
-        // A wake that saw this core polling sent no interrupt: look once more after
-        // clearing the flag, or the halt could sleep through it.
+        sched.budget.switched(crate::interrupts::TICKS.load(R), core::arch::x86_64::_rdtsc(), false);
+        if !polled && waiting { polled = true; poll_for_partner(sched, current); continue; }
         polling.store(false, Ordering::SeqCst);
         core::sync::atomic::fence(Ordering::SeqCst);
         if rechecks < 64 && ((!current.is_null() && (*current).state.snapshot().pending) || sched.has_queued()) { rechecks += 1; continue; }
         rechecks = 0;
-        // Timer interrupts deliberately do not schedule kernel frames. They
-        // return here, where pending wakes and retained admissions are retried.
         crate::hal::acpi::idle();
     }
 }
@@ -1077,19 +872,11 @@ pub unsafe fn wait_for_local_resume_or_switch(sched: &Scheduler) -> *const TaskC
 /// - op 2: sets `PRIORITY_HINT_DOMAIN` to `arg` (or 0 to clear). Mechanism-only hint;
 ///   only interactive-class domains may set it.
 pub fn sched_syscall(op: u64, arg: u64) -> u64 {
-    let task = SCHEDULERS[crate::core_local::CoreLocal::get().core_id as usize].current_task.load(Ordering::Acquire);
+    let task = SCHEDULERS[crate::core_local::CoreLocal::get().core_id as usize].current_task.load(A);
     if task.is_null() { return u64::MAX; }
     match op {
-        1 => {
-            unsafe { (*task).deadline_us.store(deadline::clamp_period_us(arg), Ordering::Relaxed) };
-            0
-        }
-        2 => {
-            let caller_pd = unsafe { (*task).context.pd_id };
-            if !INTERACTIVE_DOMAINS.contains(&caller_pd) { return u64::MAX; }
-            PRIORITY_HINT_DOMAIN.store(arg, Ordering::Relaxed);
-            0
-        }
+        1 => { unsafe { (*task).deadline_us.store(deadline::clamp_period_us(arg), R) }; 0 }
+        2 if INTERACTIVE_DOMAINS.contains(&unsafe { (*task).context.pd_id }) => { PRIORITY_HINT_DOMAIN.store(arg, R); 0 }
         _ => u64::MAX,
     }
 }
@@ -1111,14 +898,9 @@ unsafe fn poll_for_partner(sched: &Scheduler, current: *mut Task) {
 /// A call's partner waits in another core's handoff slot: a core looking for work
 /// finds it without an interrupt; one running a task is asked to switch now
 /// (`should_preempt`), not at its next tick or yield. A halted core wakes on it too.
-fn preempt_for_partner(core: u32) {
+fn kick(core: u32, vec: u8) {
     core::sync::atomic::fence(Ordering::SeqCst);
-    if !POLLING[core as usize].load(Ordering::SeqCst) { crate::apic::send_to_core(core, crate::smp::PREEMPT_VECTOR); }
-}
-/// Wakes another core for new work, unless it is polling for it anyway.
-fn kick(core: u32) {
-    core::sync::atomic::fence(Ordering::SeqCst);
-    if !POLLING[core as usize].load(Ordering::SeqCst) { crate::apic::send_to_core(core, crate::smp::WAKE_VECTOR); }
+    if !POLLING[core as usize].load(Ordering::SeqCst) { crate::apic::send_to_core(core, vec); }
 }
 
 /// Self-only inbox wait used by syscall 53. Publication performs a pending wake,
@@ -1127,16 +909,14 @@ pub unsafe fn wait_for_message(regs_ptr: *const crate::interrupts::SyscallRegs) 
     x86_64::instructions::interrupts::disable();
     let core = crate::core_local::CoreLocal::get();
     let sched = &SCHEDULERS[core.core_id as usize];
-    let current = sched.current_task.load(Ordering::Acquire);
-    if current.is_null() { return; }
-    let pd = core.current_pd_ref();
-    if pd.inbox.waiting() != 0 { return; }
-    match (*current).state.park(core.core_id) {
+    let cur = sched.current_task.load(A);
+    if cur.is_null() || core.current_pd_ref().inbox.waiting() != 0 { return; }
+    match (*cur).state.park(core.core_id) {
         ParkResult::WakeConsumed => return,
         ParkResult::Blocked => {
-            (*current).resume_observation_pending.store(true, Ordering::Release);
-            log_wake_event("park", current);
-            if (*current).deliver.load(Ordering::Relaxed) { sched.lean_next.store(true, Ordering::Relaxed); }
+            (*cur).resume_observation_pending.store(true, L);
+            log_wake_event("park", cur);
+            if (*cur).deliver.load(R) { sched.lean_next.store(true, R); }
             yield_and_switch(regs_ptr);
         }
         ParkResult::Exited => yield_and_switch(regs_ptr),
@@ -1144,16 +924,15 @@ pub unsafe fn wait_for_message(regs_ptr: *const crate::interrupts::SyscallRegs) 
     }
 }
 
-/// IPC v2: `wait_for_message` with the caller's own ready check instead of the inbox.
 pub unsafe fn park_current_unless(regs_ptr: *const crate::interrupts::SyscallRegs, ready: impl Fn() -> bool) {
     x86_64::instructions::interrupts::disable();
     let core = crate::core_local::CoreLocal::get();
     let sched = &SCHEDULERS[core.core_id as usize];
-    let current = sched.current_task.load(Ordering::Acquire);
-    if current.is_null() || ready() { return; }
-    match (*current).state.park(core.core_id) {
+    let cur = sched.current_task.load(A);
+    if cur.is_null() || ready() { return; }
+    match (*cur).state.park(core.core_id) {
         ParkResult::WakeConsumed => {}
-        ParkResult::Blocked => { (*current).resume_observation_pending.store(true, Ordering::Release); sched.lean_next.store(true, Ordering::Relaxed); yield_and_switch(regs_ptr); }
+        ParkResult::Blocked => { (*cur).resume_observation_pending.store(true, L); sched.lean_next.store(true, R); yield_and_switch(regs_ptr); }
         ParkResult::Exited => yield_and_switch(regs_ptr),
         ParkResult::NotOwner => panic!("WAIT_WITHOUT_ATTACHED_OWNER"),
     }
@@ -1217,12 +996,9 @@ pub unsafe fn wake_record(task:*mut Task){(*task).wait_deadline.cancel();wake_ow
 pub unsafe fn wake_record_if_due(task:*mut Task,now:u64){if (*task).wait_deadline.take_due(now).is_some(){wake_owned_thread(task);}}
 
 pub fn park_current_thread() {
-    let core_id = crate::core_local::CoreLocal::get().core_id;
-    let sched = &SCHEDULERS[core_id as usize];
-    let current = sched.current_task.load(Ordering::Acquire);
-    if !current.is_null() {
-        unsafe { (*current).state.park(core_id); }
-    }
+    let cid = crate::core_local::CoreLocal::get().core_id;
+    let cur = SCHEDULERS[cid as usize].current_task.load(A);
+    if !cur.is_null() { unsafe { (*cur).state.park(cid); } }
 }
 
 /// `unpark_thread` for the server of a call just published. When the caller is
@@ -1231,41 +1007,31 @@ pub fn park_current_thread() {
 pub fn unpark_for_call(task_ptr: *mut Task) {
     if task_ptr.is_null() { return; }
     let sched = &SCHEDULERS[crate::core_local::CoreLocal::get().core_id as usize];
-    let caller = sched.current_task.load(Ordering::Acquire);
-    let server = unsafe { (*task_ptr).context.pd_id };
+    let (caller, server) = (sched.current_task.load(A), unsafe { (*task_ptr).context.pd_id });
     let donate = !caller.is_null() && class_of(unsafe { (*caller).context.pd_id }) == CLASS_INTERACTIVE
         && class_of(server) != CLASS_INTERACTIVE && !crate::program_records::is_record(server)
         && sex_pdx::app_catalog::by_target(server as u32).is_none();
-    if donate { sched.donating.store(true, Ordering::Relaxed); DONATIONS.fetch_add(1, Ordering::Relaxed); }
+    if donate { sched.donating.store(true, R); DONATIONS.fetch_add(1, R); }
     unpark_thread(task_ptr);
-    if donate { sched.donating.store(false, Ordering::Relaxed); }
+    if donate { sched.donating.store(false, R); }
 }
-/// Wakes admitted with a caller's interactive class (`unpark_for_call`).
 pub static DONATIONS: AtomicU64 = AtomicU64::new(0);
-
 pub fn unpark_thread(task_ptr: *mut Task) {
     if task_ptr.is_null() { return; }
     unsafe { (*task_ptr).wait_deadline.cancel(); }
     wake_owned_thread(task_ptr);
 }
-
 fn wake_owned_thread(task_ptr:*mut Task){
     let woke = unsafe { (*task_ptr).state.wake() };
+    let here = crate::core_local::CoreLocal::get().core_id;
     if woke == WakeResult::Recorded {
-        // A task parked on its own core stays attached there, and that core may be
-        // halted: it only looks again on its next interrupt, up to a whole tick away.
         let seen = unsafe { (*task_ptr).state.snapshot() };
-        let here = crate::core_local::CoreLocal::get().core_id;
         if let (true, Some(owner)) = (seen.blocked, seen.owner_core) {
-            if owner != here { kick(owner); REMOTE_RESUMES.fetch_add(1, Ordering::Relaxed); }
+            if owner != here { kick(owner, crate::smp::WAKE_VECTOR); REMOTE_RESUMES.fetch_add(1, R); }
         }
     }
     if woke == WakeResult::NeedsAdmission {
-        // Only Detached can claim admission. Attached/SwitchingOut wakes stay
-        // pending for their owner and cannot duplicate execution custody.
-        let core = crate::core_local::CoreLocal::get().core_id as usize;
-        let result = SCHEDULERS[core].admit_task(task_ptr);
-        if result == Admission::Published {
+        if SCHEDULERS[here as usize].admit_task(task_ptr) == Admission::Published {
             log_wake_event("detached_wake", task_ptr);
         }
     }
@@ -1276,12 +1042,9 @@ fn wake_owned_thread(task_ptr:*mut Task){
 /// retired its unique fault token. This operation never edits the saved frame.
 pub unsafe fn resume_resolved_fault(task: *mut Task) -> bool {
     if task.is_null() { return false; }
-    (*task).resume_observation_pending.store(true, Ordering::Release);
+    (*task).resume_observation_pending.store(true, L);
     if !(*task).state.complete_fault() { return false; }
-    let core = crate::core_local::CoreLocal::get().core_id as usize;
-    // Admission itself rejects Attached/SwitchingOut; final stack release or
-    // the attached wait loop remains responsible for those exact owners.
-    SCHEDULERS[core].admit_task(task);
+    SCHEDULERS[crate::core_local::CoreLocal::get().core_id as usize].admit_task(task);
     true
 }
 
@@ -1303,87 +1066,43 @@ pub fn seal_self_wait_inventory(){
 
 pub fn bootstrap_enqueue_all_domains() -> usize {
     serial_println!("scheduler.bootstrap_enqueue.begin");
-    let sched = &SCHEDULERS[0];
-    let mut count = 0usize;
-
+    let (sched, mut count) = (&SCHEDULERS[0], 0usize);
     for pd_id in 0..crate::program_records::BASE {
-        if let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(pd_id) {
-            let task_ptr = pd.main_task.load(Ordering::Acquire);
-            if task_ptr.is_null() {
-                continue;
-            }
-            if !sched.activate_task(task_ptr) { continue; }
-            count += 1;
-            unsafe {
-                serial_println!("scheduler.enqueue pd_id={} task={:#x}", pd.id, task_ptr as u64);
-                serial_println!(
-                    "task.created id={} pd_id={} rip={:#x} rsp={:#x}",
-                    (*task_ptr).id,
-                    (*task_ptr).context.pd_id,
-                    (*task_ptr).context.rip,
-                    (*task_ptr).context.rsp
-                );
-            }
+        let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(pd_id) else { continue };
+        let t = pd.main_task.load(A);
+        if t.is_null() || !sched.activate_task(t) { continue; }
+        count += 1;
+        unsafe {
+            let (id, rip, rsp) = ((*t).id, (*t).context.rip, (*t).context.rsp);
+            serial_println!("scheduler.enqueue pd_id={} task={:#x}", pd.id, t as u64);
+            serial_println!("task.created id={} pd_id={} rip={:#x} rsp={:#x}", id, pd_id, rip, rsp);
         }
     }
-
     serial_println!("scheduler.bootstrap_enqueue.done count={}", count);
     count
 }
 
 pub fn log_first_scheduled_pd(pd_id: u64) {
-    if FIRST_SCHEDULE_LOGGED
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        serial_println!("first scheduled pd_id={}", pd_id);
-    }
+    if FIRST_SCHEDULE_LOGGED.compare_exchange(0, 1, AR, A).is_ok() { serial_println!("first scheduled pd_id={}", pd_id); }
 }
 
 #[inline]
-fn is_canonical(addr: u64) -> bool {
-    let sign = (addr >> 47) & 1;
-    let high = addr >> 48;
-    (sign == 0 && high == 0) || (sign == 1 && high == 0xFFFF)
-}
+fn is_canonical(addr: u64) -> bool { ((addr as i64) >> 47) == 0 || ((addr as i64) >> 47) == -1 }
 
 pub unsafe fn debug_dump_iret_frame(next_ctx: *const TaskContext) {
-    // switch_to pops 15 GPR qwords + 1 dummy error, then iretq reads RIP/CS/RFLAGS/RSP/SS.
-    let iret_rsp = ((*next_ctx).kstack_top + (16 * 8)) as *const u64;
-    let rip = *iret_rsp.add(0);
-    let cs = *iret_rsp.add(1);
-    let rflags = *iret_rsp.add(2);
-    let rsp = *iret_rsp.add(3);
-    let ss = *iret_rsp.add(4);
-
-    serial_println!(
-        "iret.frame.qwords rsp={:#x} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x} [4]={:#x}",
-        iret_rsp as u64, rip, cs, rflags, rsp, ss
-    );
-    serial_println!(
-        "iret.frame.check rip_canon={} rsp_canon={} rflags.bit1={} rflags.if={} cs={:#x} ss={:#x}",
-        is_canonical(rip),
-        is_canonical(rsp),
-        (rflags & 0x2) != 0,
-        (rflags & 0x200) != 0,
-        cs,
-        ss
-    );
+    let iret = ((*next_ctx).kstack_top + 16 * 8) as *const [u64; 5];
+    let [rip, cs, rfl, rsp, ss] = *iret;
+    let (rc, sc, b1, irq) = (is_canonical(rip), is_canonical(rsp), rfl & 2 != 0, rfl & 0x200 != 0);
+    serial_println!("iret.frame.qwords rsp={:#x} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x} [4]={:#x}", iret as u64, rip, cs, rfl, rsp, ss);
+    serial_println!("iret.frame.check rip_canon={} rsp_canon={} rflags.bit1={} rflags.if={} cs={:#x} ss={:#x}", rc, sc, b1, irq, cs, ss);
 }
 
 pub unsafe fn debug_dump_user_entry_bytes(next_ctx: *const TaskContext) {
     let rip = (*next_ctx).rip as *const u8;
-    let mut bytes = [0u8; 32];
-    core::ptr::copy_nonoverlapping(rip, bytes.as_mut_ptr(), bytes.len());
-
-    serial_println!(
-        "user.entry.bytes rip={:#x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-        rip as u64,
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31]
-    );
+    let b = *(rip as *const [u8; 32]);
+    let mut s = alloc::string::String::new();
+    for x in b { let _ = core::fmt::Write::write_fmt(&mut s, format_args!(" {:02x}", x)); }
+    serial_println!("user.entry.bytes rip={:#x}{}", rip as u64, s);
 }
 
 /// Legacy hint only. Actual yield requires a saved user frame and the unified
@@ -1397,16 +1116,17 @@ pub fn yield_now() { core::hint::spin_loop(); }
 /// The existing yield path saves its complete frame and releases stack custody.
 pub unsafe fn finish_current_task(regs_ptr: *const crate::interrupts::SyscallRegs) -> ! {
     x86_64::instructions::interrupts::disable();
-    let core=crate::core_local::CoreLocal::get();
-    let task=SCHEDULERS[core.core_id as usize].current_task.load(Ordering::Acquire);
+    let core = crate::core_local::CoreLocal::get();
+    let task = SCHEDULERS[core.core_id as usize].current_task.load(A);
     assert!(!task.is_null(), "TASK_FINISH_WITHOUT_TASK");
     (*task).wait_deadline.cancel();
     (*task).state.exit();
     purge_handoff_for_task(task);
     crate::ipc_v2::syscall::teardown_task(task, sex_pdx::endpoint::E_CLOSED);
-    // A worker that ends with an error (a panic) ends its program's run.
     if (*regs_ptr).rdi != 0 { crate::program_workers::faulted(task); }
-    if !crate::program_records::is_record((*task).context.pd_id){serial_println!("[task.finish] pd={} task={} reason={} terminal=1",core.current_pd(),(*task).id,(*regs_ptr).rdi);}
+    if !crate::program_records::is_record((*task).context.pd_id) {
+        serial_println!("[task.finish] pd={} task={} reason={} terminal=1", core.current_pd(), (*task).id, (*regs_ptr).rdi);
+    }
     poll_paging_exit_notifications();
     yield_and_switch(regs_ptr)
 }
@@ -1424,22 +1144,19 @@ const ACTIVE_WINDOW_TICKS: u64 = 10;
 const ACTIVE_SECOND_TICKS: u64 = 1000;
 fn note_dispatch(pd: u64) {
     let bit = 1u64 << (pd & 63);
-    ACTIVE_WINDOW_MASK.fetch_or(bit, Ordering::Relaxed);
-    ACTIVE_SECOND_MASK.fetch_or(bit, Ordering::Relaxed);
-    ACTIVE_SWITCHES.fetch_add(1, Ordering::Relaxed);
-    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
-    if now.wrapping_sub(ACTIVE_WINDOW_START.load(Ordering::Relaxed)) >= ACTIVE_WINDOW_TICKS {
-        ACTIVE_WINDOW_START.store(now, Ordering::Relaxed);
-        let distinct = ACTIVE_WINDOW_MASK.swap(0, Ordering::Relaxed).count_ones() as u64;
-        ACTIVE_WINDOW_PEAK.fetch_max(distinct, Ordering::Relaxed);
+    ACTIVE_WINDOW_MASK.fetch_or(bit, R);
+    ACTIVE_SECOND_MASK.fetch_or(bit, R);
+    ACTIVE_SWITCHES.fetch_add(1, R);
+    let now = crate::interrupts::TICKS.load(R);
+    if now.wrapping_sub(ACTIVE_WINDOW_START.load(R)) >= ACTIVE_WINDOW_TICKS {
+        ACTIVE_WINDOW_START.store(now, R);
+        ACTIVE_WINDOW_PEAK.fetch_max(ACTIVE_WINDOW_MASK.swap(0, R).count_ones() as u64, R);
     }
-    if now.wrapping_sub(ACTIVE_SECOND_START.load(Ordering::Relaxed)) >= ACTIVE_SECOND_TICKS {
-        ACTIVE_SECOND_START.store(now, Ordering::Relaxed);
-        if ACTIVE_LOG_BUDGET.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1)).is_ok() {
-            let mask = ACTIVE_SECOND_MASK.swap(0, Ordering::Relaxed);
-            serial_println!("[sched.active] tick={} second_distinct={} window_peak={} switches={} domains={:#x}", now,
-                mask.count_ones(),
-                ACTIVE_WINDOW_PEAK.swap(0, Ordering::Relaxed), ACTIVE_SWITCHES.swap(0, Ordering::Relaxed), mask);
+    if now.wrapping_sub(ACTIVE_SECOND_START.load(R)) >= ACTIVE_SECOND_TICKS {
+        ACTIVE_SECOND_START.store(now, R);
+        if ACTIVE_LOG_BUDGET.fetch_update(R, R, |v| v.checked_sub(1)).is_ok() {
+            let mask = ACTIVE_SECOND_MASK.swap(0, R);
+            serial_println!("[sched.active] tick={} second_distinct={} window_peak={} switches={} domains={:#x}", now, mask.count_ones(), ACTIVE_WINDOW_PEAK.swap(0, R), ACTIVE_SWITCHES.swap(0, R), mask);
         }
     }
 }
@@ -1451,102 +1168,37 @@ pub unsafe fn yield_and_switch(regs_ptr: *const crate::interrupts::SyscallRegs) 
     let current = sched.current_task.load(Ordering::Acquire);
     if !current.is_null() {
         let ctx = &mut (*current).context;
-        let base = regs_ptr as u64 + 72u64;
-
-        let saved_r15   = *(base.wrapping_add(0)   as *const u64);
-        let saved_r14   = *(base.wrapping_add(8)   as *const u64);
-        let saved_r13   = *(base.wrapping_add(16)  as *const u64);
-        let saved_r12   = *(base.wrapping_add(24)  as *const u64);
-        let saved_rbx   = *(base.wrapping_add(32)  as *const u64);
-        let saved_rbp   = *(base.wrapping_add(40)  as *const u64);
-        let saved_pkru  = *(base.wrapping_add(48)  as *const u64);
-        let saved_r9    = *(base.wrapping_add(56)  as *const u64);
-        let saved_r8    = *(base.wrapping_add(64)  as *const u64);
-        let saved_r10   = *(base.wrapping_add(72)  as *const u64);
-        let saved_rdx   = *(base.wrapping_add(80)  as *const u64);
-        let saved_rsi   = *(base.wrapping_add(88)  as *const u64);
-        let saved_rdi   = *(base.wrapping_add(96)  as *const u64);
-        let saved_rax   = (*regs_ptr).rax; // wait syscall resumes with its explicit result
-        let user_rip    = *(base.wrapping_add(112) as *const u64);
-        let user_rflags = *(base.wrapping_add(120) as *const u64);
-
-        // User RSP is at base+128: pushed onto the per-task kernel stack at syscall_entry
-        // before any other registers, so it survives timer-triggered context switches
-        // that would clobber the shared gs:[24] scratch slot.
-        let user_rsp = *(base.wrapping_add(128) as *const u64);
-        // User SS is always 0x23 (GDT index 4, RPL 3: user data segment).
-        let user_ss: u64 = 0x23u64;
-
-        // (*current).kstack_top = kstack_alloc_top (Task struct field, fixed at alloc).
-        // ctx.kstack_top = last saved ksp (changes each yield — NOT the stable top).
-        // Using ctx.kstack_top here would drift ksp_base by -168 per yield → overflow ~97s.
         // LAYOUT DEPENDENCY: base = regs_ptr + 72 = rbp in syscall_entry's frame.
-        // If syscall_entry push order changes, all base+N offsets below must be reaudited.
+        // User RSP is at base+128 (f[16]), SS is 0x23, CS is 0x2B.
+        let f = *((regs_ptr as u64 + 72u64) as *const [u64; 17]);
+        let (rax, rip, rfl, rsp) = ((*regs_ptr).rax, f[14], f[15], f[16]);
+        // (*current).kstack_top = fixed alloc top (not ctx.kstack_top which drifts).
         let ksp_base = (*current).kstack_top.wrapping_sub(168);
-        let ksp = ksp_base as *mut u64;
-        let iret = ksp.add(16);
-        *iret.add(0) = user_rip;
-        *iret.add(1) = 0x2Bu64;
-        *iret.add(2) = user_rflags;
-        *iret.add(3) = user_rsp;
-        *iret.add(4) = user_ss;
-        *ksp.add(0)  = saved_rax;
-        *ksp.add(1)  = saved_rbx;
-        *ksp.add(2)  = user_rip;
-        *ksp.add(3)  = saved_rdx;
-        *ksp.add(4)  = saved_rbp;
-        *ksp.add(5)  = saved_rsi;
-        *ksp.add(6)  = saved_rdi;
-        *ksp.add(7)  = saved_r8;
-        *ksp.add(8)  = saved_r9;
-        *ksp.add(9)  = saved_r10;
-        *ksp.add(10) = user_rflags;
-        *ksp.add(11) = saved_r12;
-        *ksp.add(12) = saved_r13;
-        *ksp.add(13) = saved_r14;
-        *ksp.add(14) = saved_r15;
-        *ksp.add(15) = 0u64;
-        ctx.r15 = saved_r15; ctx.r14 = saved_r14; ctx.r13 = saved_r13; ctx.r12 = saved_r12;
-        ctx.r11 = user_rflags; ctx.r10 = saved_r10; ctx.r9 = saved_r9; ctx.r8 = saved_r8;
-        ctx.rdi = saved_rdi; ctx.rsi = saved_rsi; ctx.rbp = saved_rbp; ctx.rdx = saved_rdx;
-        ctx.rcx = user_rip; ctx.rbx = saved_rbx; ctx.rax = saved_rax;
-        ctx.rip = user_rip; ctx.cs = 0x2Bu64; ctx.rflags = user_rflags;
-        ctx.rsp = user_rsp; ctx.ss = user_ss; ctx.pkru = saved_pkru;
+        let p = ksp_base as *mut u64;
+        *(p as *mut [u64; 8]) = [rax, f[4], rip, f[10], f[5], f[11], f[12], f[8]];
+        *(p.add(8) as *mut [u64; 8]) = [f[7], f[9], rfl, f[3], f[2], f[1], f[0], 0];
+        *(p.add(16) as *mut [u64; 5]) = [rip, 0x2B, rfl, rsp, 0x23];
+        let c = ctx as *mut TaskContext as *mut u64;
+        *(c as *mut [u64; 8]) = [f[0], f[1], f[2], f[3], rfl, f[9], f[7], f[8]];
+        *(c.add(8) as *mut [u64; 9]) = [f[12], f[11], f[5], f[10], rip, f[4], rax, 0, f[6]];
+        *(c.add(18) as *mut [u64; 5]) = [rip, 0x2B, rfl, rsp, 0x23];
         ctx.kstack_top = ksp_base;
         let yield_n = SCHED_YIELD_SAVED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if yield_n <= 4 {
             serial_println!("scheduler.yield_and_switch.saved pd_id={}", ctx.pd_id);
         } else if yield_n & (yield_n - 1) == 0 {
-            serial_println!("[perf.noise.summary] name=scheduler.yield count={} suppressed={}",
-                yield_n, yield_n - 4);
+            serial_println!("[perf.noise.summary] name=scheduler.yield count={} suppressed={}", yield_n, yield_n - 4);
         }
-
     }
     let next = match sched.tick() {
         ScheduleDecision::Switch { next, .. } => next,
         ScheduleDecision::NoRunnable => wait_for_local_resume_or_switch(sched),
     };
-    {
-        let kstack_top = (*next).kstack_top;
-        // SCHEDULER_TICK_PD8_PF_FLAKE_V1 root cause: `next` is *const TaskContext,
-        // so kstack_top here is ctx.kstack_top = saved-frame BASE (rax slot), the
-        // same field the timer/page-fault paths take +168 on. (The previous
-        // comment believed this was Task.kstack_top/alloc-top — type confusion;
-        // TaskContext sits at Task offset 0, so the pointers alias numerically.)
-        // Without +168, RSP0 lands at the frame base: the next ring3 interrupt
-        // pushes from there and re-saves the frame 168 bytes lower, permanently.
-        // Each yield-path dispatch of a preempted task ratcheted its kstack down
-        // ~168 bytes until pushes ran off the 64 KiB allocation into the heap
-        // neighbor below (adjacent Task structs — the pd_ptr=0/pointer-spray
-        // corruption captured by hardware watchpoint on quil's Task).
-        // RSP0 must be the frame TOP, identical to the timer path.
-        crate::gdt::update_tss_rsp0(x86_64::VirtAddr::new(kstack_top + 168));
-        static FIX_MARKER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-        if !FIX_MARKER.load(Ordering::Relaxed) && !FIX_MARKER.swap(true, Ordering::Relaxed) {
-            serial_println!("[scheduler.pd8.flake.fix.ok] reason=yield_rsp0_frame_base_ratchet");
-        }
-        unsafe {
-            Scheduler::switch_to(core::ptr::null_mut(), next);
-        }
-    }
+    let kstack_top = (*next).kstack_top;
+    // SCHEDULER_TICK_PD8_PF_FLAKE_V1: `next` is *const TaskContext, so kstack_top
+    // is the saved-frame BASE (rax slot). RSP0 must be the frame TOP (+168).
+    crate::gdt::update_tss_rsp0(x86_64::VirtAddr::new(kstack_top + 168));
+    static FIX_MARKER: AtomicBool = AtomicBool::new(false);
+    if !FIX_MARKER.load(R) && !FIX_MARKER.swap(true, R) { serial_println!("[scheduler.pd8.flake.fix.ok] reason=yield_rsp0_frame_base_ratchet"); }
+    Scheduler::switch_to(ptr::null_mut(), next);
 }

@@ -16,6 +16,8 @@
 //!   hotswap deploy descriptor for `<1s` Cranelift + `wild` dev rebuilds.
 //! - [`scan`]: SWAR 64-bit `WRPKRU` (`0F 01 EF`), `XRSTOR` (`0F AE /5`), and
 //!   `XRSTORS` (`0F C7 /3`) executable-segment safety scanner.
+//! - [`neutralize`]: Fail-closed deterministic post-link byte-triple classifier,
+//!   canonical-NOP padding neutralizer, and 1-pass `SECTION_ALIGN_SHIFT` planner.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -24,5 +26,6 @@ extern crate alloc;
 
 pub mod cache;
 pub mod dag;
+pub mod neutralize;
 pub mod scan;
 pub mod spec;

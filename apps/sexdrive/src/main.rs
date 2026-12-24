@@ -40,11 +40,15 @@ static mut DMA_VIEW: Option<RegionView> = None;
 static mut READ_LEASE: Option<DmaLease> = None;
 static mut WRITE_LEASE: Option<DmaLease> = None;
 /// One small PRP list per command slot of a batch (ioq::MAX_IN_FLIGHT of them,
-/// PRP_SLOT_BYTES each, carved from two pool pages): with the block buffer on
+/// PRP_SLOT_BYTES each, carved from the pool): with the block buffer on
 /// loan, these are the only pool memory a command in flight needs.
 static mut PRP_LEASES: [Option<DmaLease>; ioq::MAX_IN_FLIGHT] = [const { None }; ioq::MAX_IN_FLIGHT];
-/// 31 entries cover one BLOCK_CMD_RUN command; a slot never crosses a page.
-const PRP_SLOT_BYTES: u64 = 256;
+/// 255 entries and the command's own first page cover LOAN_BATCH_RUN; a slot never
+/// crosses a page.
+const PRP_SLOT_BYTES: u64 = 2048;
+/// The most one command of a batch into lent memory moves. A 32 MiB direct read is then
+/// 32 commands, all of them out at once, where 128 KiB commands needed 256.
+const LOAN_BATCH_RUN: u64 = 1 << 20;
 /// Bounce leases beyond the read and write leases, from what the pool still has
 /// once every controller is up: without an IOMMU loan they bound how many bytes
 /// a batch has in flight.
@@ -1049,7 +1053,7 @@ fn nvme_batch(write: bool, offset: u64, size: u64, va: u64, loan: u64) -> u64 {
 /// filled into memory one after another: Files' direct read of a file lying in pieces
 /// on the disk keeps the queue full across all of them. Runs are checked by the caller.
 fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64), size: u64, va: u64, loan: u64) -> u64 {
-    let run = cmd_run();
+    let run = if loan != 0 && !write { loan_cmd_run().min(LOAN_BATCH_RUN) } else { cmd_run() };
     // A direct read into lent program memory (loan != 0) may be one whole Files request.
     let max = if loan != 0 && !write { DEVICE_RUN } else { BLOCK_MAX_RUN };
     if size == 0 || size > max || run == 0 || run % NVME_LBA_BYTES != 0
