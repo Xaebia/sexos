@@ -202,9 +202,9 @@ mod boot_memory {
                 return None;
             }
             st.table_budget -= 1;
-            let mut pt = Box::new([0u64; 512]);
-            let ptr = pt.as_mut_ptr() as u64;
-            st.backing_pts.push(pt);
+            let raw = Box::into_raw(Box::new([0u64; 512]));
+            let ptr = raw as *mut u64 as u64;
+            st.backing_pts.push(raw);
             st.tables.insert(va, ptr);
             Some(ptr)
         })
@@ -219,10 +219,17 @@ mod boot_memory {
     }
 }
 
+impl Drop for FixtureState {
+    fn drop(&mut self) {
+        for raw in self.backing_pts.drain(..) {
+            unsafe { drop(Box::from_raw(raw)); }
+        }
+    }
+}
 struct FixtureState {
     pool_mem_base: u64,
     tables: BTreeMap<u64, u64>,
-    backing_pts: Vec<Box<[u64; 512]>>,
+    backing_pts: Vec<*mut [u64; 512]>,
     arena_calls: usize,
     table_budget: usize,
     fail_fill: bool,
@@ -244,7 +251,7 @@ thread_local! {
 
 include!(concat!(env!("OUT_DIR"), "/program_records_lazy.rs"));
 
-fn with_fixture(table_budget: usize, pool_pages: usize, f: impl FnOnce(&mut [Record])) {
+fn with_fixture(table_budget: usize, pool_pages: usize, f: impl FnOnce()) {
     let _guard = TEST_LOCK.lock().unwrap();
     let mut mem = vec![0u8; (POOL_SLOTS + 1) * PAGE as usize];
     let mut pds: Vec<Pd> = (0..CAPACITY).map(|i| Pd { id: BASE + i as u32 }).collect();
@@ -278,9 +285,9 @@ fn with_fixture(table_budget: usize, pool_pages: usize, f: impl FnOnce(&mut [Rec
             activated: 0,
         };
     });
-    f(&mut records);
+    f();
     unsafe { RECORDS = std::ptr::null_mut(); POOL = std::ptr::null_mut(); }
-    let _ = (&mut pds, &mut tasks, &mut pool, &mut mem);
+    let _ = (&mut records, &mut pds, &mut tasks, &mut pool, &mut mem);
 }
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -294,11 +301,11 @@ fn valid_image(pages: u64) -> program_image::Image {
 
 #[test]
 fn lazy_tables_handle_bounds_oom_rollback_and_reuse() {
-    with_fixture(3, 16, |records| {
+    with_fixture(3, 16, || {
         // 0 tables at init; free_pages on null leaves is a safe no-op.
         assert_eq!(STATE.with(|s| s.borrow().tables.len()), 0);
-        free_pages(&mut records[0]);
-        assert!(records[0].leaves.is_null());
+        free_pages(record(0));
+        assert!(record(0).leaves.is_null());
 
         // Bounds failure (too big) and pool shortage never allocate a table or take frames.
         assert_eq!(start_one(0, b"hi", &valid_image(WINDOW_PAGES as u64 + 1)), Err(1));
@@ -312,42 +319,42 @@ fn lazy_tables_handle_bounds_oom_rollback_and_reuse() {
         assert_eq!(STATE.with(|s| (s.borrow().tables.len(), s.borrow().arena_calls)), (2, 2));
         assert_eq!(POOL_FREE.load(Ordering::Relaxed), 6); // 16 - 2 * (1 + 4)
         for &idx in &[0, CAPACITY - 1] {
-            let pte = unsafe { *records[idx].leaves };
+            let pte = unsafe { std::ptr::read_volatile(record(idx).leaves) };
             assert_eq!(pte & 1, 0, "new record page must stay non-present until dispatch");
             assert_eq!(pte >> 59, RECORD_KEY as u64);
         }
 
         // Reap both and restart slot 0: reuses existing table (no new arena_leaf call).
-        free_pages(&mut records[0]);
-        records[0].state = State::Free;
-        free_pages(&mut records[CAPACITY - 1]);
-        records[CAPACITY - 1].state = State::Free;
+        free_pages(record(0));
+        record(0).state = State::Free;
+        free_pages(record(CAPACITY - 1));
+        record(CAPACITY - 1).state = State::Free;
         assert_eq!(POOL_FREE.load(Ordering::Relaxed), 16);
         assert_eq!(start_one(0, b"ok", &valid_image(1)), Ok(()));
         assert_eq!(STATE.with(|s| (s.borrow().tables.len(), s.borrow().arena_calls)), (2, 2));
-        free_pages(&mut records[0]);
-        records[0].state = State::Free;
+        free_pages(record(0));
+        record(0).state = State::Free;
 
         // Post-table fill/scan failures roll back all pool frames and retain the table.
         STATE.with(|s| s.borrow_mut().fail_fill = true);
         assert_eq!(start_one(1, b"bad", &valid_image(1)), Err(3));
-        free_pages(&mut records[1]);
+        free_pages(record(1));
         STATE.with(|s| { let mut st = s.borrow_mut(); st.fail_fill = false; st.fail_scan = true; });
         assert_eq!(start_one(1, b"key", &valid_image(1)), Err(3));
-        free_pages(&mut records[1]);
+        free_pages(record(1));
         STATE.with(|s| s.borrow_mut().fail_scan = false);
         assert_eq!(POOL_FREE.load(Ordering::Relaxed), 16);
-        assert_eq!(records[1].image_pages, 0);
-        assert!(!records[1].leaves.is_null());
+        assert_eq!(record(1).image_pages, 0);
+        assert!(!record(1).leaves.is_null());
         assert_eq!(STATE.with(|s| s.borrow().tables.len()), 3);
 
         // Table-allocator OOM on a fresh slot returns Err(2), keeps leaves null, loses 0 frames.
         assert_eq!(start_one(2, b"oom", &valid_image(1)), Err(2));
-        free_pages(&mut records[2]);
-        assert!(records[2].leaves.is_null());
-        assert_eq!(records[2].image_pages, 0);
+        free_pages(record(2));
+        assert!(record(2).leaves.is_null());
+        assert_eq!(record(2).image_pages, 0);
         assert_eq!(POOL_FREE.load(Ordering::Relaxed), 16);
         assert_eq!(STATE.with(|s| s.borrow().tables.len()), 3);
-        assert_eq!(unsafe { std::slice::from_raw_parts(records[1].leaves, 512) }.iter().all(|&e| e == 0), true);
+        assert_eq!(unsafe { std::slice::from_raw_parts(record(1).leaves, 512) }.iter().all(|&e| e == 0), true);
     });
 }
