@@ -1,0 +1,32 @@
+# NVK: ray queries on the RTX's ray tracing cores, behind NVK_RT_CORES (2026-12-24)
+
+With `NVK_RT_CORES=1` on Ampere (GA10x), NVK writes a second tree in the 3070's own format
+next to the software tree, and `rayQueryProceed` walks it on the ray tracing cores (TTU)
+instead of in the shader. Without the switch nothing changes: sizes, tree and code are as
+before (host check: blas 232 / tlas 552 bytes off, 896 / 1536 on).
+
+Tree (format proven on the x17 by Bobbin's run v644; see `bobbin-ray-cores` notes):
+
+- New pass `bvh/ttu_encode.comp` after the binary encode: one 128-byte node per internal
+  node, children quantized to 8 bits per side with a power-of-two step, triangles as
+  128-byte blocks (9 floats, id, format word), instances as 64-byte leaves with the BLAS root
+  and the world-to-object matrix, AABB leaves as `[index, 0]`.
+- The header's spare word holds `ttu_offset`. The RT UUID changes with the switch.
+- Mesa 26's shared builder no longer waits before encoding, so the new pass has its own
+  compute-to-compute barrier.
+
+Shader:
+
+- Every triangle and box is handed back to the shader (mode 0x02), which decides with the
+  software tree's leaves as `nvk_build_ray_traversal` does: opacity, facing, cull flags,
+  instance mask, tmin/tmax. The cores ignored cull bits on the x17, so the shader decides.
+- One TTU session is one NIR intrinsic, `ttu_op_bundle_nv`, after upstream Mesa MR 43624
+  (SM120). NAK expands it only after scheduling and register allocation
+  (`lower_ttu_op_bundle.rs`): TTUOPEN.DUAL, TTUMACROFUSE, 8 predicated TTUSTs, TTUGO, 6
+  TTULDs. Register allocation keeps its outputs off its inputs; `calc_instr_deps` puts every
+  wait on the TTUOPEN and gives the stores one read scoreboard and the loads one write
+  scoreboard, so no wait falls inside a session (host print checked).
+
+Not proven yet: correctness and speed on the x17 (rayquery check, NVK_RT_CORES=1 vs 0, ray by
+ray). Copies and compaction do not yet move the tree's absolute box-list and instance
+addresses, and RT pipelines still walk in software.
