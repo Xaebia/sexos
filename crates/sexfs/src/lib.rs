@@ -187,8 +187,9 @@ const COMMIT_STACK_STAGE: usize = 4;
 /// Maximum simultaneously active in-RAM CoW `WorldEpoch` snapshots.
 pub const MAX_EPOCHS: usize = 16;
 /// Coalesced block-run log capacity for post-fork allocations and retained blocks.
-const EPOCH_ALLOC_CAP: usize = 512;
-const EPOCH_RETAIN_CAP: usize = 512;
+/// Kept compact so `size_of::<Fs>()` stays well under 16 KiB for small `no_std` stacks.
+const EPOCH_ALLOC_CAP: usize = 256;
+const EPOCH_RETAIN_CAP: usize = 128;
 
 /// Handle returned by [`Fs::fork_epoch`] identifying an active ephemeral CoW snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1978,7 +1979,7 @@ impl<'a, D: Device> Fs<'a, D> {
         put_u64(b, 32, self.next_id);
         put_u64(b, 40, self.total);
         if self.v2 {
-            let flags = if self.suspect { 0 } else { FLAG_MAP } | if self.misplaced > 0 { FLAG_HEAL } else { 0 };
+            let flags = if self.suspect || self.retain_len > 0 { 0 } else { FLAG_MAP } | if self.misplaced > 0 { FLAG_HEAL } else { 0 };
             put_u64(b, SB_FLAGS, flags);
         }
         let sum = checksum(&b[..56]);
@@ -2005,6 +2006,7 @@ impl<'a, D: Device> Fs<'a, D> {
     // ---- O(1) ephemeral root-pointer CoW WorldEpoch snapshots ----
     fn clear_epochs(&mut self) {
         self.epoch_count = 0;
+        self.epoch_seq = 0;
         self.min_pinned_gen = u64::MAX;
         self.alloc_len = 0;
         self.retain_len = 0;
@@ -2020,8 +2022,7 @@ impl<'a, D: Device> Fs<'a, D> {
     }
     fn record_epoch_alloc(&mut self, block: u64) -> Result<()> {
         let tag = self.cur_epoch_seq();
-        let scan_start = self.alloc_len.saturating_sub(4);
-        for r in &mut self.alloc_log[scan_start..self.alloc_len] {
+        for r in self.alloc_log[..self.alloc_len].iter_mut().rev() {
             if r.tag == tag && r.len < u32::MAX {
                 if r.start + r.len as u64 == block {
                     r.len += 1;
@@ -2044,8 +2045,7 @@ impl<'a, D: Device> Fs<'a, D> {
         while len > 0 {
             let chunk = len.min(u32::MAX as u64) as u32;
             let mut merged = false;
-            let scan_start = self.retain_len.saturating_sub(4);
-            for r in &mut self.retain_log[scan_start..self.retain_len] {
+            for r in self.retain_log[..self.retain_len].iter_mut().rev() {
                 if r.freed_seq == freed_seq && r.born_gen == born_gen {
                     if let Some(new_len) = r.len.checked_add(chunk) {
                         if r.start + r.len as u64 == start {
@@ -2125,8 +2125,10 @@ impl<'a, D: Device> Fs<'a, D> {
             return Err(Error::NotFound);
         };
         let target = self.epochs[idx];
+        let next_tx = self.tx.max(target.generation).checked_add(1).ok_or(Error::TooBig)?;
         // Unwind `target` and any newer nested epochs stacked on top of it.
         self.epoch_count = idx;
+        if self.epoch_count == 0 { self.epoch_seq = 0; }
         self.recompute_min_pinned();
 
         // Discard deferred releases that happened after `target` was forked (they are live again).
@@ -2178,13 +2180,13 @@ impl<'a, D: Device> Fs<'a, D> {
         self.next_id = target.next_id;
         self.changed = target.changed || committed_since;
         self.shared = target.shared;
-        self.map_full = target.map_full;
+        self.map_full = target.map_full || committed_since;
         self.suspect = target.suspect;
         self.fresh_tail = None;
         self.fresh_block = u64::MAX;
         self.sequential = (0, 0);
         self.no_stretch = u64::MAX;
-        self.tx = self.tx.max(target.generation) + 1;
+        self.tx = next_tx;
         Ok(())
     }
 
@@ -2214,7 +2216,13 @@ impl<'a, D: Device> Fs<'a, D> {
                 r_keep += 1;
             } else {
                 for k in 0..run.len as u64 {
-                    self.release(run.start + k);
+                    let b = run.start + k;
+                    if run.born_gen != 0 {
+                        if let Some(slot) = self.find_slot(b) {
+                            self.mem.slots[slot] = Slot::EMPTY;
+                        }
+                    }
+                    self.release(b);
                 }
             }
         }
@@ -2223,6 +2231,7 @@ impl<'a, D: Device> Fs<'a, D> {
         // Prune allocation records older than the oldest remaining epoch.
         if self.epoch_count == 0 {
             self.alloc_len = 0;
+            self.epoch_seq = 0;
         } else {
             let min_seq = self.epochs[0].seq;
             let mut a_keep = 0usize;

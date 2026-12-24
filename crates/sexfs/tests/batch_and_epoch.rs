@@ -585,6 +585,135 @@ fn world_epoch_error_paths() {
 }
 
 #[test]
+fn world_epoch_drop_evicts_stale_retained_cache_slots_before_reuse() {
+    // Regression test for P0 #1: uncommitted dirty node -> fork_epoch -> CoW/drop ->
+    // drop_epoch -> commit -> allocate/mutate many nodes (reusing freed metadata blocks).
+    const NBLOCKS: usize = 1024;
+    let mut backing = Backing::new(NBLOCKS, 64);
+    let mut fs = Fs::format(CountingDisk::new(NBLOCKS, 32), backing.mem()).unwrap();
+
+    // Create uncommitted dirty nodes in cache before forking.
+    for i in 0..10u64 {
+        let p = format!("/u_{:02}", i);
+        let id = fs.create(p.as_bytes(), i).unwrap();
+        fs.write(id, 0, b"pre-fork-uncommitted", i).unwrap();
+    }
+    fs.fork_epoch(1).unwrap();
+    // Mutate and remove pre-fork entries so their dirty nodes are CoW'd / dropped and retained.
+    for i in 0..10u64 {
+        let p = format!("/u_{:02}", i);
+        fs.remove_path(p.as_bytes()).unwrap();
+    }
+    fs.drop_epoch(1).unwrap();
+    fs.commit().unwrap();
+    assert_audit_clean(&mut fs, NBLOCKS);
+
+    // Now allocate/mutate heavily across multiple commits to force metadata block reuse.
+    for round in 0..10u64 {
+        for i in 0..30u64 {
+            let p = format!("/r{}_{:02}", round, i);
+            let id = fs.create(p.as_bytes(), round).unwrap();
+            fs.write(id, 0, &pattern(round * 100 + i, 512), round).unwrap();
+        }
+        fs.commit().unwrap();
+        for i in 0..30u64 {
+            let p = format!("/r{}_{:02}", round, i);
+            fs.remove_path(p.as_bytes()).unwrap();
+        }
+        fs.commit().unwrap();
+    }
+    assert_audit_clean(&mut fs, NBLOCKS);
+}
+
+#[test]
+fn world_epoch_commit_during_active_epoch_then_rollback_rebuilds_k_map() {
+    // Regression test for P0 #2: uncommitted /pre write -> fork_epoch -> commit ->
+    // rollback_epoch -> commit -> verify_map() + remount + read /pre intact.
+    const NBLOCKS: usize = 4096;
+    let mut backing = Backing::new(NBLOCKS, 64);
+    let mut fs = Fs::format(CountingDisk::new(NBLOCKS, 32), backing.mem()).unwrap();
+
+    let pre = fs.create(b"/pre", 1).unwrap();
+    let want = pattern(12345, 8192);
+    fs.write(pre, 0, &want, 1).unwrap();
+
+    fs.fork_epoch(1).unwrap();
+    let post = fs.create(b"/post", 2).unwrap();
+    fs.write(post, 0, &pattern(99999, 8192), 2).unwrap();
+    fs.remove_path(b"/pre").unwrap();
+    // Commit while epoch 1 is active.
+    fs.commit().unwrap();
+
+    // Now rollback to epoch 1 and commit the restored state.
+    fs.rollback_epoch(1).unwrap();
+    fs.commit().unwrap();
+    assert_audit_clean(&mut fs, NBLOCKS);
+
+    // Remount and verify /pre is intact, /post is gone, and audit is clean.
+    let (disk, _) = fs.into_parts();
+    let mut backing2 = Backing::new(NBLOCKS, 64);
+    let mut fs2 = Fs::mount(disk, backing2.mem()).unwrap();
+    assert_audit_clean(&mut fs2, NBLOCKS);
+    assert_eq!(fs2.open(b"/post"), Err(Error::NotFound));
+    let st = fs2.open(b"/pre").unwrap();
+    let mut got = vec![0u8; want.len()];
+    assert_eq!(fs2.read(st.id, 0, &mut got).unwrap(), want.len());
+    assert_eq!(got, want);
+}
+
+#[test]
+fn world_epoch_commit_while_retained_omits_flag_map_so_remount_has_zero_leaks() {
+    // Regression test for P1 #3: commit() while retain_len > 0 omits FLAG_MAP so
+    // a crash/remount walks the live tree and reports audit.leaked == 0.
+    const NBLOCKS: usize = 4096;
+    let mut backing = Backing::new(NBLOCKS, 64);
+    let mut fs = Fs::format(CountingDisk::new(NBLOCKS, 32), backing.mem()).unwrap();
+
+    let id = fs.create(b"/victim", 1).unwrap();
+    fs.write(id, 0, &pattern(77, 4 * BLOCK), 1).unwrap();
+    fs.commit().unwrap();
+
+    fs.fork_epoch(1).unwrap();
+    fs.remove_path(b"/victim").unwrap();
+    // Commit while epoch 1 still pins /victim's old blocks in retain_log.
+    fs.commit().unwrap();
+
+    // Simulate power-cut / remount directly from disk (ephemeral epochs vanish).
+    let (disk, _) = fs.into_parts();
+    let mut backing2 = Backing::new(NBLOCKS, 64);
+    let mut fs2 = Fs::mount(disk, backing2.mem()).unwrap();
+    assert_eq!(fs2.open(b"/victim"), Err(Error::NotFound));
+    assert_audit_clean(&mut fs2, NBLOCKS);
+}
+
+#[test]
+fn world_epoch_seq_resets_and_fs_size_is_compact() {
+    // Regression test for P2 #4: repeated fork/drop cycles reset epoch_seq cleanly,
+    // and size_of::<Fs>() stays compact for small no_std stacks.
+    let fs_bytes = core::mem::size_of::<Fs<'_, CountingDisk>>();
+    println!("[sexfs.size] size_of::<Fs>()={} bytes", fs_bytes);
+    assert!(
+        fs_bytes <= 16 * 1024,
+        "size_of::<Fs>()={} bytes exceeds 16 KiB stack budget",
+        fs_bytes
+    );
+
+    const NBLOCKS: usize = 2048;
+    let mut backing = Backing::new(NBLOCKS, 32);
+    let mut fs = Fs::format(CountingDisk::new(NBLOCKS, 32), backing.mem()).unwrap();
+    for i in 1..=200u64 {
+        fs.fork_epoch(i).unwrap();
+        if i % 2 == 0 {
+            fs.rollback_epoch(i).unwrap();
+        } else {
+            fs.drop_epoch(i).unwrap();
+        }
+        assert_eq!(fs.active_epochs(), 0);
+    }
+    assert_audit_clean(&mut fs, NBLOCKS);
+}
+
+#[test]
 fn bench_world_epoch_fork_and_rollback_under_50us() {
     const NBLOCKS: usize = 8192;
     const ITERS: usize = 1000;
