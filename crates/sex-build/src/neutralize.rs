@@ -7,18 +7,25 @@
 //! [`scan_slice_swar`] directly — zero duplicated opcode patterns).
 //!
 //! Security model (strictly **fail-closed**):
-//! - Any hit decoded at a real x86_64 instruction boundary, or whose context
-//!   cannot be proven accidental, returns
-//!   [`NeutralizeError::GenuineForbiddenInstruction`] and is **never** mutated.
-//! - Hits inside verified inert alignment padding ([`PaddingRange`]s) are
-//!   rewritten in-place with canonical NOPs (`0x90` / `0x66 0x90`).
+//! - A bounded CFG walk from offset `0` and all declared `code_anchors` tracks
+//!   unconditional terminators and direct branch targets (`70..=7F`, `EB`, `E8`,
+//!   `E9`, `0F 80..=8F`). Any hit reachable at an instruction boundary, direct
+//!   branch target, prefix/opcode/ModRM overlap, or after CFG budget exhaustion
+//!   returns [`NeutralizeError::GenuineForbiddenInstruction`] and is **never**
+//!   mutated.
+//! - A boundary/branch/anchor finding **always dominates** any operand-payload
+//!   classification and any explicit [`PaddingRange`].
+//! - Only explicitly linker-verified [`PaddingRange`]s unreachable from any
+//!   anchor or branch may be rewritten in-place with canonical NOPs
+//!   (`0x90` / `0x66 0x90`); heuristic padding guessing is intentionally absent.
 //! - Hits strictly inside a `rel32` or RIP-relative `disp32` operand payload
 //!   produce a deterministic [`LinkerShiftPlan`] (`SECTION_ALIGN_SHIFT` in
 //!   `1..=max_shift`, seed `0`, single pass — zero random `SEX_LAYOUT_SEED`
 //!   relink retries).
 //! - Every rewrite runs a mandatory post-condition re-scan via [`scan_elf_or_raw`]
-//!   (or [`scan_raw_bytes`]) and fails closed if any forbidden triple remains.
+//!   (or [`scan_raw_bytes`]) plus rolling cross-segment seam checking.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,6 +41,13 @@ pub const PAGE_SIZE: u64 = 4096;
 
 /// Default upper bound on deterministic linker section-alignment shift (bytes).
 pub const DEFAULT_MAX_SHIFT: usize = 16;
+
+/// Architectural x86-64 maximum instruction length in bytes.
+const MAX_X86_64_INSN_LEN: usize = 15;
+
+/// Upper bound on instructions visited per anchor during CFG reachability check.
+/// Exceeding this bound fails closed as `GenuineOrAmbiguous`.
+const MAX_CFG_VISITED_INSNS: usize = 16_384;
 
 /// Kind of inert alignment/slack padding safe for canonical NOP rewriting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +81,10 @@ impl PaddingRange {
     }
 
     pub const fn contains_triple(&self, file_offset: u64) -> bool {
-        file_offset >= self.file_start && file_offset.saturating_add(3) <= self.file_end
+        match file_offset.checked_add(3) {
+            Some(end) => file_offset >= self.file_start && end <= self.file_end,
+            None => false,
+        }
     }
 }
 
@@ -105,15 +122,15 @@ impl OperandKind {
 /// Security classification of a forbidden byte-triple hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitClassification {
-    /// Located inside verified inert alignment padding; safe to rewrite to
-    /// canonical NOPs in-place.
+    /// Located inside an explicitly verified, CFG-unreachable inert alignment
+    /// padding range; safe to rewrite to canonical NOPs in-place.
     InertPadding {
         padding_kind: PaddingKind,
         span_start: u64,
         span_end: u64,
     },
-    /// Triple starts strictly inside an operand payload of a decoded preceding
-    /// instruction (never at an instruction boundary).
+    /// Triple starts strictly inside an operand payload of a CFG-reachable
+    /// instruction (and never at an instruction boundary or branch target).
     OperandPayload {
         insn_start: usize,
         insn_len: usize,
@@ -121,8 +138,8 @@ pub enum HitClassification {
         operand_len: usize,
         operand_kind: OperandKind,
     },
-    /// Genuine instruction at a decoded instruction boundary, or ambiguous
-    /// decode context that cannot be proven accidental (fail-closed reject).
+    /// Genuine instruction at a decoded instruction boundary / branch target,
+    /// or ambiguous decode context that cannot be proven accidental.
     GenuineOrAmbiguous { reason: &'static str },
 }
 
@@ -188,7 +205,7 @@ pub struct LinkerShiftPlan {
     pub attempts_needed: usize,
     /// Always `0` — completely deterministic, no `SEX_LAYOUT_SEED` search.
     pub seed: u64,
-    /// Earliest hit virtual address affected by the shift.
+    /// Minimum virtual address among all affected hits.
     pub insert_before_vaddr: u64,
     /// `wild`/`lld`-compatible linker script fragment expressing the shift.
     pub linker_script_fragment: String,
@@ -199,15 +216,13 @@ pub struct LinkerShiftPlan {
 /// Configuration for [`neutralize_plan`] and [`neutralize_elf_text`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeutralizeConfig {
-    /// Verified non-executable padding spans in file offsets.
+    /// Explicitly linker-verified non-executable padding spans in file offsets.
+    /// Never overrides a `code_anchor`, decoded instruction boundary, or direct
+    /// branch target.
     pub padding_ranges: Vec<PaddingRange>,
-    /// Optional trusted instruction start offsets (region-relative) in addition
-    /// to offset `0`.
+    /// Optional trusted instruction start offsets `(segment_idx, region_rel_offset)`
+    /// in addition to offset `0`.
     pub code_anchors: Vec<(usize, usize)>,
-    /// When `true`, triples flanked on both sides by at least 2 identical inert
-    /// pad bytes (`0x00` or `0xCC`) are classified as `InertPadding`. Defaults
-    /// to `false` (strict fail-closed).
-    pub allow_heuristic_pad_rewrite: bool,
     /// Maximum deterministic shift bytes explored when emitting a
     /// [`LinkerShiftPlan`].
     pub max_shift: usize,
@@ -220,12 +235,11 @@ impl Default for NeutralizeConfig {
 }
 
 impl NeutralizeConfig {
-    /// Strict fail-closed configuration: no heuristic padding detection.
+    /// Strict fail-closed configuration with no declared padding ranges.
     pub const fn strict() -> Self {
         Self {
             padding_ranges: Vec::new(),
             code_anchors: Vec::new(),
-            allow_heuristic_pad_rewrite: false,
             max_shift: DEFAULT_MAX_SHIFT,
         }
     }
@@ -328,7 +342,7 @@ impl fmt::Display for NeutralizeError {
 }
 
 // ---------------------------------------------------------------------------
-// Tight, conservative, zero-dependency x86_64 instruction-length decoder
+// Tight, strict, zero-dependency x86_64 instruction-length & CFG decoder
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,23 +353,40 @@ struct PayloadSpan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchKind {
+    None,
+    /// Conditional direct branch (`70..=7F`, `0F 80..=8F`): explores target & fall-through.
+    CondRel { rel_start: usize, rel_len: usize },
+    /// Direct call (`E8`): explores target & fall-through (returns).
+    CallRel { rel_start: usize, rel_len: usize },
+    /// Unconditional direct jump (`EB`, `E9`): explores target only (no fall-through).
+    JmpRel { rel_start: usize, rel_len: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DecodedInsn {
     len: usize,
     payloads: [Option<PayloadSpan>; 2],
+    branch: BranchKind,
+    is_terminator: bool,
 }
 
 impl DecodedInsn {
-    const fn simple(len: usize) -> Self {
+    const fn simple(len: usize, is_terminator: bool) -> Self {
         Self {
             len,
             payloads: [None, None],
+            branch: BranchKind::None,
+            is_terminator,
         }
     }
 
-    const fn with_one(len: usize, start: usize, end: usize, kind: OperandKind) -> Self {
+    const fn with_one(len: usize, start: usize, end: usize, kind: OperandKind, is_terminator: bool) -> Self {
         Self {
             len,
             payloads: [Some(PayloadSpan { start, end, kind }), None],
+            branch: BranchKind::None,
+            is_terminator,
         }
     }
 
@@ -369,13 +400,14 @@ impl DecodedInsn {
 }
 
 /// Decodes ModRM (+ optional SIB + displacement) starting at `idx`.
-/// Returns `(bytes_consumed, optional_disp_payload)`.
-fn decode_modrm(code: &[u8], idx: usize) -> Option<(usize, Option<PayloadSpan>)> {
+/// Returns `(bytes_consumed, mod_bits, reg_bits, optional_disp_payload)`.
+fn decode_modrm(code: &[u8], idx: usize) -> Option<(usize, u8, u8, Option<PayloadSpan>)> {
     let modrm = *code.get(idx)?;
     let mod_bits = modrm >> 6;
+    let reg_bits = (modrm >> 3) & 7;
     let rm = modrm & 7;
     if mod_bits == 3 {
-        return Some((1, None));
+        return Some((1, mod_bits, reg_bits, None));
     }
 
     let mut pos = idx + 1;
@@ -432,7 +464,7 @@ fn decode_modrm(code: &[u8], idx: usize) -> Option<(usize, Option<PayloadSpan>)>
     } else {
         None
     };
-    Some((end - idx, span))
+    Some((end - idx, mod_bits, reg_bits, span))
 }
 
 fn imm_operand_size(has_66: bool, rex_w: bool) -> (usize, OperandKind) {
@@ -445,19 +477,53 @@ fn imm_operand_size(has_66: bool, rex_w: bool) -> (usize, OperandKind) {
     }
 }
 
+fn is_lockable_1byte_opcode(op: u8, mod_bits: u8, reg_bits: u8) -> bool {
+    if mod_bits == 3 {
+        return false;
+    }
+    matches!(
+        op,
+        0x00 | 0x01
+            | 0x08
+            | 0x09
+            | 0x10
+            | 0x11
+            | 0x18
+            | 0x19
+            | 0x20
+            | 0x21
+            | 0x28
+            | 0x29
+            | 0x30
+            | 0x31
+            | 0x86
+            | 0x87
+    ) || (matches!(op, 0x80 | 0x81 | 0x83) && reg_bits != 7)
+        || (matches!(op, 0xF6 | 0xF7) && matches!(reg_bits, 2 | 3))
+        || (matches!(op, 0xFE | 0xFF) && matches!(reg_bits, 0 | 1))
+}
+
+fn is_lockable_0f_opcode(op2: u8, mod_bits: u8, reg_bits: u8) -> bool {
+    if mod_bits == 3 {
+        return false;
+    }
+    matches!(op2, 0xAB | 0xB3 | 0xBB) || (op2 == 0xBA && reg_bits >= 5)
+}
+
 fn finish_modrm_imm(
     code: &[u8],
     modrm_idx: usize,
     imm_len: usize,
     imm_kind: OperandKind,
-) -> Option<DecodedInsn> {
-    let (m_len, disp) = decode_modrm(code, modrm_idx)?;
+    is_terminator: bool,
+) -> Option<(DecodedInsn, u8, u8)> {
+    let (m_len, mod_bits, reg_bits, disp) = decode_modrm(code, modrm_idx)?;
     let imm_start = modrm_idx.checked_add(m_len)?;
     let imm_end = imm_start.checked_add(imm_len)?;
-    if imm_end > code.len() {
+    if imm_end > code.len() || imm_end > MAX_X86_64_INSN_LEN {
         return None;
     }
-    let mut insn = DecodedInsn::simple(imm_end);
+    let mut insn = DecodedInsn::simple(imm_end, is_terminator);
     if let Some(d) = disp {
         insn.push_payload(d);
     }
@@ -468,13 +534,13 @@ fn finish_modrm_imm(
             kind: imm_kind,
         });
     }
-    Some(insn)
+    Some((insn, mod_bits, reg_bits))
 }
 
-/// Conservatively decodes one x86_64 instruction at the start of `code`.
+/// Strictly decodes one x86_64 instruction at the start of `code`.
 ///
-/// Returns `None` on any unsupported, truncated, or ambiguous encoding so the
-/// caller always fails closed.
+/// Returns `None` on any unsupported, `#UD`, truncated, or `> 15`-byte encoding
+/// so the caller always fails closed.
 fn decode_x86_64_insn(code: &[u8]) -> Option<DecodedInsn> {
     if code.is_empty() {
         return None;
@@ -482,12 +548,17 @@ fn decode_x86_64_insn(code: &[u8]) -> Option<DecodedInsn> {
 
     let mut idx = 0usize;
     let mut has_66 = false;
+    let mut has_lock = false;
     let mut rex_w = false;
 
-    while idx < code.len() && idx < 14 {
+    while idx < code.len() && idx < MAX_X86_64_INSN_LEN {
         let b = code[idx];
         match b {
-            0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {
+            0xF0 => {
+                has_lock = true;
+                idx += 1;
+            }
+            0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {
                 idx += 1;
             }
             0x66 => {
@@ -510,41 +581,65 @@ fn decode_x86_64_insn(code: &[u8]) -> Option<DecodedInsn> {
     let op = *code.get(idx)?;
     idx += 1;
 
-    if op == 0x0F {
+    let insn = if op == 0x0F {
         let op2 = *code.get(idx)?;
         idx += 1;
-        return match op2 {
+        match op2 {
             // Two-byte single-purpose instructions with no ModRM/imm.
-            0x05 | 0x0B | 0x31 => Some(DecodedInsn::simple(idx)),
-            // System / XSAVE escape instructions: leave exact 3-byte decode
-            // fail-closed so WRPKRU/XRSTOR/XRSTORS at an instruction boundary
-            // are always recognized and rejected.
-            0x01 => {
+            0x05 | 0x31 if !has_lock => DecodedInsn::simple(idx, false),
+            0x0B if !has_lock => DecodedInsn::simple(idx, true), // UD2
+            // System / XSAVE escape instructions: recognize forbidden encodings
+            // at instruction boundaries so they are always rejected.
+            0x01 if !has_lock => {
                 let b2 = *code.get(idx)?;
                 if classify_after_0f(op2, b2).is_some() {
-                    Some(DecodedInsn::simple(idx + 1))
+                    DecodedInsn::simple(idx + 1, false)
                 } else {
-                    None
+                    return None;
                 }
             }
-            0xAE | 0xC7 => {
+            0xAE if !has_lock => {
                 let b2 = *code.get(idx)?;
-                let (m_len, disp) = decode_modrm(code, idx)?;
+                let (m_len, mod_bits, reg_bits, disp) = decode_modrm(code, idx)?;
                 if classify_after_0f(op2, b2).is_some() {
-                    let mut insn = DecodedInsn::simple(idx + m_len);
+                    let mut i = DecodedInsn::simple(idx + m_len, false);
                     if let Some(d) = disp {
-                        insn.push_payload(d);
+                        i.push_payload(d);
                     }
-                    Some(insn)
-                } else if (b2 >> 6) == 3 {
-                    // Register forms (e.g., LFENCE/MFENCE/SFENCE) are benign.
-                    Some(DecodedInsn::simple(idx + 1))
+                    i
+                } else if mod_bits == 3 && reg_bits >= 5 {
+                    // Register forms: LFENCE/MFENCE/SFENCE are benign.
+                    DecodedInsn::simple(idx + 1, false)
+                } else if mod_bits != 3 {
+                    let mut i = DecodedInsn::simple(idx + m_len, false);
+                    if let Some(d) = disp {
+                        i.push_payload(d);
+                    }
+                    i
                 } else {
-                    let mut insn = DecodedInsn::simple(idx + m_len);
+                    return None;
+                }
+            }
+            0xC7 if !has_lock => {
+                let b2 = *code.get(idx)?;
+                let (m_len, mod_bits, reg_bits, disp) = decode_modrm(code, idx)?;
+                if classify_after_0f(op2, b2).is_some() {
+                    let mut i = DecodedInsn::simple(idx + m_len, false);
                     if let Some(d) = disp {
-                        insn.push_payload(d);
+                        i.push_payload(d);
                     }
-                    Some(insn)
+                    i
+                } else if mod_bits == 3 && reg_bits >= 6 {
+                    // RDRAND / RDSEED register forms.
+                    DecodedInsn::simple(idx + 1, false)
+                } else if mod_bits != 3 {
+                    let mut i = DecodedInsn::simple(idx + m_len, false);
+                    if let Some(d) = disp {
+                        i.push_payload(d);
+                    }
+                    i
+                } else {
+                    return None;
                 }
             }
             // Multi-byte NOP `0F 1F /0`, SSE, CMOVcc, SETcc, IMUL, MOVZX/MOVSX, BSF/BSR, BTx.
@@ -563,241 +658,411 @@ fn decode_x86_64_insn(code: &[u8]) -> Option<DecodedInsn> {
             | 0xBC
             | 0xBD
             | 0xBE
-            | 0xBF => finish_modrm_imm(code, idx, 0, OperandKind::Imm8),
-            // BTx r/m, imm8
-            0xBA => finish_modrm_imm(code, idx, 1, OperandKind::Imm8),
-            // Near conditional branch `Jcc rel32`
-            0x80..=0x8F => {
-                let end = idx.checked_add(4)?;
-                if end > code.len() {
+            | 0xBF => {
+                let (i, mod_bits, reg_bits) =
+                    finish_modrm_imm(code, idx, 0, OperandKind::Imm8, false)?;
+                if has_lock && !is_lockable_0f_opcode(op2, mod_bits, reg_bits) {
                     return None;
                 }
-                Some(DecodedInsn::with_one(end, idx, end, OperandKind::Rel32))
+                i
             }
-            _ => None,
-        };
-    }
+            // BTx r/m, imm8
+            0xBA => {
+                let (i, mod_bits, reg_bits) =
+                    finish_modrm_imm(code, idx, 1, OperandKind::Imm8, false)?;
+                if has_lock && !is_lockable_0f_opcode(op2, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            // Near conditional branch `Jcc rel32` (reject 0x66/LOCK prefixes!)
+            0x80..=0x8F if !has_66 && !has_lock => {
+                let end = idx.checked_add(4)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                let mut i = DecodedInsn::with_one(end, idx, end, OperandKind::Rel32, false);
+                i.branch = BranchKind::CondRel {
+                    rel_start: idx,
+                    rel_len: 4,
+                };
+                i
+            }
+            _ => return None,
+        }
+    } else {
+        match op {
+            // 1-byte non-terminating instructions without operands.
+            0x50..=0x5F | 0x90 | 0x98 | 0x99 | 0x9C..=0x9F | 0xC9 | 0xFC | 0xFD if !has_lock => {
+                DecodedInsn::simple(idx, false)
+            }
+            // 1-byte unconditional terminators: RET, RETF, INT3, HLT.
+            0xC3 | 0xCB | 0xCC | 0xF4 if !has_lock => DecodedInsn::simple(idx, true),
+            // RET / RETF imm16 (terminators).
+            0xC2 | 0xCA if !has_lock => {
+                let end = idx.checked_add(2)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                DecodedInsn::with_one(end, idx, end, OperandKind::Imm16, true)
+            }
+            // ALU r/m, r / r, r/m, TEST, XCHG, MOV r/m, shifts.
+            0x00..=0x03
+            | 0x08..=0x0B
+            | 0x10..=0x13
+            | 0x18..=0x1B
+            | 0x20..=0x23
+            | 0x28..=0x2B
+            | 0x30..=0x33
+            | 0x38..=0x3B
+            | 0x84..=0x8B
+            | 0xD0..=0xD3 => {
+                let (i, mod_bits, reg_bits) =
+                    finish_modrm_imm(code, idx, 0, OperandKind::Imm8, false)?;
+                if has_lock && !is_lockable_1byte_opcode(op, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            // LEA r, m (`mod == 3` is #UD; LOCK is invalid).
+            0x8D if !has_lock => {
+                let (i, mod_bits, _) = finish_modrm_imm(code, idx, 0, OperandKind::Imm8, false)?;
+                if mod_bits == 3 {
+                    return None;
+                }
+                i
+            }
+            // Group 4: 0xFE (only /0 INC and /1 DEC are valid; /2..=/7 are #UD).
+            0xFE => {
+                let (i, mod_bits, reg_bits) =
+                    finish_modrm_imm(code, idx, 0, OperandKind::Imm8, false)?;
+                if reg_bits >= 2 {
+                    return None;
+                }
+                if has_lock && !is_lockable_1byte_opcode(op, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            // Group 5: 0xFF (/7 is #UD; /4 JMP r/m and /5 JMP far are terminators).
+            0xFF => {
+                let modrm = *code.get(idx)?;
+                let reg_bits = (modrm >> 3) & 7;
+                if reg_bits == 7 {
+                    return None;
+                }
+                let is_term = matches!(reg_bits, 4 | 5);
+                let (i, mod_bits, _) = finish_modrm_imm(code, idx, 0, OperandKind::Imm8, is_term)?;
+                if has_lock && !is_lockable_1byte_opcode(op, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            // ALU AL, imm8 / TEST AL, imm8
+            0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C | 0xA8 if !has_lock => {
+                let end = idx.checked_add(1)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                DecodedInsn::with_one(end, idx, end, OperandKind::Imm8, false)
+            }
+            // ALU EAX/RAX, imm32/imm16 / TEST EAX/RAX, imm32/imm16
+            0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0xA9 if !has_lock => {
+                let (sz, kind) = imm_operand_size(has_66, rex_w);
+                let end = idx.checked_add(sz)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                DecodedInsn::with_one(end, idx, end, kind, false)
+            }
+            // PUSH imm32/imm16, PUSH imm8
+            0x68 if !has_lock => {
+                let (sz, kind) = imm_operand_size(has_66, rex_w);
+                let end = idx.checked_add(sz)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                DecodedInsn::with_one(end, idx, end, kind, false)
+            }
+            0x6A if !has_lock => {
+                let end = idx.checked_add(1)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                DecodedInsn::with_one(end, idx, end, OperandKind::Imm8, false)
+            }
+            // IMUL r, r/m, imm32/imm16 / imm8
+            0x69 if !has_lock => {
+                let (sz, kind) = imm_operand_size(has_66, rex_w);
+                finish_modrm_imm(code, idx, sz, kind, false)?.0
+            }
+            0x6B if !has_lock => finish_modrm_imm(code, idx, 1, OperandKind::Imm8, false)?.0,
+            // Short conditional branch `Jcc rel8`
+            0x70..=0x7F if !has_lock => {
+                let end = idx.checked_add(1)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                let mut i = DecodedInsn::with_one(end, idx, end, OperandKind::Rel8, false);
+                i.branch = BranchKind::CondRel {
+                    rel_start: idx,
+                    rel_len: 1,
+                };
+                i
+            }
+            // Short unconditional jump `JMP rel8` (terminator)
+            0xEB if !has_lock => {
+                let end = idx.checked_add(1)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                let mut i = DecodedInsn::with_one(end, idx, end, OperandKind::Rel8, true);
+                i.branch = BranchKind::JmpRel {
+                    rel_start: idx,
+                    rel_len: 1,
+                };
+                i
+            }
+            // Group 1 (0x82 is invalid in 64-bit mode!) & Shift r/m, imm8
+            0x80 | 0x83 => {
+                let (i, mod_bits, reg_bits) =
+                    finish_modrm_imm(code, idx, 1, OperandKind::Imm8, false)?;
+                if has_lock && !is_lockable_1byte_opcode(op, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            0xC0 | 0xC1 if !has_lock => finish_modrm_imm(code, idx, 1, OperandKind::Imm8, false)?.0,
+            0x81 => {
+                let (sz, kind) = imm_operand_size(has_66, rex_w);
+                let (i, mod_bits, reg_bits) = finish_modrm_imm(code, idx, sz, kind, false)?;
+                if has_lock && !is_lockable_1byte_opcode(op, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            // MOV r8, imm8
+            0xB0..=0xB7 if !has_lock => {
+                let end = idx.checked_add(1)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                DecodedInsn::with_one(end, idx, end, OperandKind::Imm8, false)
+            }
+            // MOV r, imm16/32/64
+            0xB8..=0xBF if !has_lock => {
+                let (sz, kind) = if rex_w {
+                    (8, OperandKind::Imm64)
+                } else if has_66 {
+                    (2, OperandKind::Imm16)
+                } else {
+                    (4, OperandKind::Imm32)
+                };
+                let end = idx.checked_add(sz)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                DecodedInsn::with_one(end, idx, end, kind, false)
+            }
+            // MOV r/m8, imm8 (/0) & MOV r/m, imm32/imm16 (/0)
+            0xC6 if !has_lock => {
+                let modrm = *code.get(idx)?;
+                if ((modrm >> 3) & 7) != 0 {
+                    return None;
+                }
+                finish_modrm_imm(code, idx, 1, OperandKind::Imm8, false)?.0
+            }
+            0xC7 if !has_lock => {
+                let modrm = *code.get(idx)?;
+                if ((modrm >> 3) & 7) != 0 {
+                    return None;
+                }
+                let (sz, kind) = imm_operand_size(has_66, rex_w);
+                finish_modrm_imm(code, idx, sz, kind, false)?.0
+            }
+            // CALL rel32 (reject 0x66/LOCK prefixes: `66 E8` is 4-byte CALL rel16!)
+            0xE8 if !has_66 && !has_lock => {
+                let end = idx.checked_add(4)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                let mut i = DecodedInsn::with_one(end, idx, end, OperandKind::Rel32, false);
+                i.branch = BranchKind::CallRel {
+                    rel_start: idx,
+                    rel_len: 4,
+                };
+                i
+            }
+            // JMP rel32 (terminator; reject 0x66/LOCK prefixes!)
+            0xE9 if !has_66 && !has_lock => {
+                let end = idx.checked_add(4)?;
+                if end > code.len() || end > MAX_X86_64_INSN_LEN {
+                    return None;
+                }
+                let mut i = DecodedInsn::with_one(end, idx, end, OperandKind::Rel32, true);
+                i.branch = BranchKind::JmpRel {
+                    rel_start: idx,
+                    rel_len: 4,
+                };
+                i
+            }
+            // Group 3: TEST/NOT/NEG/MUL/IMUL/DIV/IDIV
+            0xF6 => {
+                let modrm = *code.get(idx)?;
+                let reg = (modrm >> 3) & 7;
+                let imm = if reg <= 1 { 1 } else { 0 };
+                let (i, mod_bits, reg_bits) =
+                    finish_modrm_imm(code, idx, imm, OperandKind::Imm8, false)?;
+                if has_lock && !is_lockable_1byte_opcode(op, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            0xF7 => {
+                let modrm = *code.get(idx)?;
+                let reg = (modrm >> 3) & 7;
+                let (sz, kind) = if reg <= 1 {
+                    imm_operand_size(has_66, rex_w)
+                } else {
+                    (0, OperandKind::Imm8)
+                };
+                let (i, mod_bits, reg_bits) = finish_modrm_imm(code, idx, sz, kind, false)?;
+                if has_lock && !is_lockable_1byte_opcode(op, mod_bits, reg_bits) {
+                    return None;
+                }
+                i
+            }
+            _ => return None,
+        }
+    };
 
-    match op {
-        // 1-byte instructions without operands.
-        0x50..=0x5F | 0x90 | 0x98 | 0x99 | 0x9C..=0x9F | 0xC3 | 0xC9 | 0xCB | 0xCC | 0xF4 | 0xFC
-        | 0xFD => Some(DecodedInsn::simple(idx)),
-        // RET imm16
-        0xC2 | 0xCA => {
-            let end = idx.checked_add(2)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, OperandKind::Imm16))
-        }
-        // ALU r/m, r / r, r/m
-        0x00..=0x03
-        | 0x08..=0x0B
-        | 0x10..=0x13
-        | 0x18..=0x1B
-        | 0x20..=0x23
-        | 0x28..=0x2B
-        | 0x30..=0x33
-        | 0x38..=0x3B
-        | 0x84..=0x8B
-        | 0x8D
-        | 0xD0..=0xD3
-        | 0xFE
-        | 0xFF => finish_modrm_imm(code, idx, 0, OperandKind::Imm8),
-        // ALU AL, imm8 / TEST AL, imm8
-        0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C | 0xA8 => {
-            let end = idx.checked_add(1)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, OperandKind::Imm8))
-        }
-        // ALU EAX/RAX, imm32/imm16 / TEST EAX/RAX, imm32/imm16
-        0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0xA9 => {
-            let (sz, kind) = imm_operand_size(has_66, rex_w);
-            let end = idx.checked_add(sz)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, kind))
-        }
-        // PUSH imm32/imm16, PUSH imm8
-        0x68 => {
-            let (sz, kind) = imm_operand_size(has_66, rex_w);
-            let end = idx.checked_add(sz)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, kind))
-        }
-        0x6A => {
-            let end = idx.checked_add(1)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, OperandKind::Imm8))
-        }
-        // IMUL r, r/m, imm32/imm16 / imm8
-        0x69 => {
-            let (sz, kind) = imm_operand_size(has_66, rex_w);
-            finish_modrm_imm(code, idx, sz, kind)
-        }
-        0x6B => finish_modrm_imm(code, idx, 1, OperandKind::Imm8),
-        // Short Jcc / JMP rel8
-        0x70..=0x7F | 0xEB => {
-            let end = idx.checked_add(1)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, OperandKind::Rel8))
-        }
-        // Group 1 (ALU r/m, imm) & Shift r/m, imm8
-        0x80 | 0x82 | 0x83 | 0xC0 | 0xC1 => finish_modrm_imm(code, idx, 1, OperandKind::Imm8),
-        0x81 => {
-            let (sz, kind) = imm_operand_size(has_66, rex_w);
-            finish_modrm_imm(code, idx, sz, kind)
-        }
-        // MOV r8, imm8
-        0xB0..=0xB7 => {
-            let end = idx.checked_add(1)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, OperandKind::Imm8))
-        }
-        // MOV r, imm16/32/64
-        0xB8..=0xBF => {
-            let (sz, kind) = if rex_w {
-                (8, OperandKind::Imm64)
-            } else if has_66 {
-                (2, OperandKind::Imm16)
-            } else {
-                (4, OperandKind::Imm32)
-            };
-            let end = idx.checked_add(sz)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, kind))
-        }
-        // MOV r/m8, imm8 (/0) & MOV r/m, imm32/imm16 (/0)
-        0xC6 => {
-            let modrm = *code.get(idx)?;
-            if ((modrm >> 3) & 7) != 0 {
-                return None;
-            }
-            finish_modrm_imm(code, idx, 1, OperandKind::Imm8)
-        }
-        0xC7 => {
-            let modrm = *code.get(idx)?;
-            if ((modrm >> 3) & 7) != 0 {
-                return None;
-            }
-            let (sz, kind) = imm_operand_size(has_66, rex_w);
-            finish_modrm_imm(code, idx, sz, kind)
-        }
-        // CALL rel32 / JMP rel32
-        0xE8 | 0xE9 => {
-            let end = idx.checked_add(4)?;
-            if end > code.len() {
-                return None;
-            }
-            Some(DecodedInsn::with_one(end, idx, end, OperandKind::Rel32))
-        }
-        // Group 3: TEST/NOT/NEG/MUL/IMUL/DIV/IDIV
-        0xF6 => {
-            let modrm = *code.get(idx)?;
-            let reg = (modrm >> 3) & 7;
-            let imm = if reg <= 1 { 1 } else { 0 };
-            finish_modrm_imm(code, idx, imm, OperandKind::Imm8)
-        }
-        0xF7 => {
-            let modrm = *code.get(idx)?;
-            let reg = (modrm >> 3) & 7;
-            let (sz, kind) = if reg <= 1 {
-                imm_operand_size(has_66, rex_w)
-            } else {
-                (0, OperandKind::Imm8)
-            };
-            finish_modrm_imm(code, idx, sz, kind)
-        }
-        _ => None,
+    if insn.len == 0 || insn.len > MAX_X86_64_INSN_LEN {
+        return None;
+    }
+    Some(insn)
+}
+
+fn compute_branch_target(seg: &[u8], insn_start: usize, insn_end: usize, rel_start: usize, rel_len: usize) -> Option<usize> {
+    let abs_start = insn_start.checked_add(rel_start)?;
+    let abs_end = abs_start.checked_add(rel_len)?;
+    let slice = seg.get(abs_start..abs_end)?;
+    let disp: i64 = match rel_len {
+        1 => i8::from_le_bytes([slice[0]]) as i64,
+        4 => i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as i64,
+        _ => return None,
+    };
+    let target = (insn_end as i128).checked_add(disp as i128)?;
+    if target >= 0 && target < seg.len() as i128 {
+        Some(target as usize)
+    } else {
+        None
     }
 }
 
-/// Walks instructions linearly from `anchor` up to `target_pos` to classify a
-/// hit conservatively.
-fn classify_from_anchor(seg: &[u8], anchor: usize, target_pos: usize) -> Option<HitClassification> {
-    if anchor > target_pos || anchor >= seg.len() {
+/// Bounded CFG reachability walk from `anchor` checking whether `target_pos` is:
+/// - a reachable instruction boundary or direct branch target -> `GenuineOrAmbiguous`,
+/// - an instruction prefix/opcode/ModRM overlap -> `GenuineOrAmbiguous`,
+/// - strictly inside an operand payload of a reachable instruction -> `OperandPayload`.
+///
+/// Stops fall-through at unconditional terminators and fails closed if the CFG
+/// visit budget is exceeded.
+fn classify_via_cfg(seg: &[u8], anchor: usize, target_pos: usize) -> Option<HitClassification> {
+    if anchor >= seg.len() {
         return None;
     }
-    let mut cursor = anchor;
-    while cursor <= target_pos {
-        let insn = decode_x86_64_insn(&seg[cursor..])?;
-        if insn.len == 0 {
-            return None;
+
+    let mut visited = BTreeSet::new();
+    let mut worklist = alloc::vec![anchor];
+    let mut saw_operand: Option<HitClassification> = None;
+
+    while let Some(cursor) = worklist.pop() {
+        if !visited.insert(cursor) {
+            continue;
+        }
+        if visited.len() > MAX_CFG_VISITED_INSNS {
+            return Some(HitClassification::GenuineOrAmbiguous {
+                reason: "CFG walk budget exceeded (fail-closed)",
+            });
         }
         if cursor == target_pos {
             return Some(HitClassification::GenuineOrAmbiguous {
-                reason: "hit starts at a decoded x86_64 instruction boundary",
+                reason: "hit starts at a CFG-reachable x86_64 instruction boundary",
             });
         }
-        let end = cursor.checked_add(insn.len)?;
-        if target_pos < end {
+        let Some(insn) = decode_x86_64_insn(&seg[cursor..]) else {
+            // Stop this path cleanly on unknown/truncated opcode (unless we
+            // haven't resolved `target_pos` — caller stays fail-closed).
+            continue;
+        };
+        let Some(end) = cursor.checked_add(insn.len) else {
+            return Some(HitClassification::GenuineOrAmbiguous {
+                reason: "instruction offset overflow (fail-closed)",
+            });
+        };
+
+        if target_pos > cursor && target_pos < end {
             let rel = target_pos - cursor;
+            let mut in_payload = None;
             for payload in insn.payloads.into_iter().flatten() {
                 if rel >= payload.start && rel < payload.end {
-                    return Some(HitClassification::OperandPayload {
+                    in_payload = Some(HitClassification::OperandPayload {
                         insn_start: cursor,
                         insn_len: insn.len,
                         operand_offset: cursor + payload.start,
                         operand_len: payload.end - payload.start,
                         operand_kind: payload.kind,
                     });
+                    break;
                 }
             }
-            return Some(HitClassification::GenuineOrAmbiguous {
-                reason: "hit overlaps instruction prefix/opcode/ModRM bytes",
-            });
+            match in_payload {
+                Some(p) => saw_operand = Some(p),
+                None => {
+                    return Some(HitClassification::GenuineOrAmbiguous {
+                        reason: "hit overlaps instruction prefix/opcode/ModRM bytes",
+                    });
+                }
+            }
         }
-        cursor = end;
+
+        // Follow direct branch target if in-bounds.
+        let (branch_target, follow_fallthrough) = match insn.branch {
+            BranchKind::None => (None, !insn.is_terminator),
+            BranchKind::CondRel { rel_start, rel_len }
+            | BranchKind::CallRel { rel_start, rel_len } => (
+                compute_branch_target(seg, cursor, end, rel_start, rel_len),
+                true,
+            ),
+            BranchKind::JmpRel { rel_start, rel_len } => (
+                compute_branch_target(seg, cursor, end, rel_start, rel_len),
+                false,
+            ),
+        };
+
+        if let Some(t) = branch_target {
+            if t == target_pos {
+                return Some(HitClassification::GenuineOrAmbiguous {
+                    reason: "hit starts at a direct branch target",
+                });
+            }
+            if !visited.contains(&t) {
+                worklist.push(t);
+            }
+        }
+
+        if follow_fallthrough && end < seg.len() && !visited.contains(&end) {
+            worklist.push(end);
+        }
     }
-    None
+
+    saw_operand
 }
 
-/// Checks if a triple at `rel_pos` is strictly flanked by inert `0x00` or `0xCC`
-/// padding runs (never `0x90`, since fall-through NOP sleds can precede real
-/// instructions).
-fn detect_heuristic_inert_pad(seg: &[u8], rel_pos: usize, seg_file_off: u64) -> Option<HitClassification> {
-    if rel_pos < 2 || rel_pos + 5 > seg.len() {
-        return None;
+fn anchor_overlaps_triple(anchor: usize, rel_pos: usize) -> bool {
+    match rel_pos.checked_add(3) {
+        Some(triple_end) => anchor >= rel_pos && anchor < triple_end,
+        None => false,
     }
-    let before = seg[rel_pos - 1];
-    let after = seg[rel_pos + 3];
-    if before != after {
-        return None;
-    }
-    let kind = match before {
-        0x00 => PaddingKind::ZeroPad,
-        0xCC => PaddingKind::Int3Sled,
-        _ => return None,
-    };
-    if seg[rel_pos - 2] != before || seg[rel_pos + 4] != after {
-        return None;
-    }
-    let mut start = rel_pos;
-    while start > 0 && seg[start - 1] == before {
-        start -= 1;
-    }
-    let mut end = rel_pos + 3;
-    while end < seg.len() && seg[end] == after {
-        end += 1;
-    }
-    Some(HitClassification::InertPadding {
-        padding_kind: kind,
-        span_start: seg_file_off.saturating_add(start as u64),
-        span_end: seg_file_off.saturating_add(end as u64),
-    })
 }
 
 fn classify_hit(
@@ -806,23 +1071,23 @@ fn classify_hit(
     seg_file_off: u64,
     rel_pos: usize,
     config: &NeutralizeConfig,
-) -> HitClassification {
-    let file_off = seg_file_off.saturating_add(rel_pos as u64);
+) -> Result<HitClassification, NeutralizeError> {
+    let file_off = seg_file_off
+        .checked_add(rel_pos as u64)
+        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
 
-    // 1. Verified explicit padding spans take highest precedence.
-    for pad in &config.padding_ranges {
-        if pad.contains_triple(file_off) {
-            return HitClassification::InertPadding {
-                padding_kind: pad.kind,
-                span_start: pad.file_start,
-                span_end: pad.file_end,
-            };
+    // 1. Explicit `code_anchor` overlapping the triple ALWAYS fails closed.
+    for &(ridx, off) in &config.code_anchors {
+        if ridx == seg_idx && anchor_overlaps_triple(off, rel_pos) {
+            return Ok(HitClassification::GenuineOrAmbiguous {
+                reason: "hit overlaps a declared code_anchor",
+            });
         }
     }
 
-    // 2. Linear forward decode from trusted code anchors (always includes offset 0).
+    // 2. Bounded CFG walk from offset 0 and every declared code_anchor.
+    //    `GenuineOrAmbiguous` ALWAYS dominates `saw_operand` and `PaddingRange`!
     let mut saw_operand: Option<HitClassification> = None;
-    let mut saw_boundary: Option<HitClassification> = None;
     let anchors = core::iter::once(0usize).chain(
         config
             .code_anchors
@@ -830,38 +1095,33 @@ fn classify_hit(
             .filter_map(|&(ridx, off)| (ridx == seg_idx).then_some(off)),
     );
     for anchor in anchors {
-        if let Some(c) = classify_from_anchor(seg, anchor, rel_pos) {
+        if let Some(c) = classify_via_cfg(seg, anchor, rel_pos) {
             match c {
-                // Remember boundary hits (fail-closed in strict mode).
-                HitClassification::GenuineOrAmbiguous { .. } => {
-                    saw_boundary = Some(c);
-                    break;
-                }
+                HitClassification::GenuineOrAmbiguous { .. } => return Ok(c),
                 HitClassification::OperandPayload { .. } => saw_operand = Some(c),
-                HitClassification::InertPadding { .. } => return c,
+                HitClassification::InertPadding { .. } => return Ok(c),
             }
         }
     }
     if let Some(c) = saw_operand {
-        return c;
+        return Ok(c);
     }
 
-    // 3. Optional conservative heuristic padding check (disabled in strict mode).
-    // Only matches triples strictly flanked on BOTH sides by >= 2 identical
-    // `0x00` or `0xCC` inert pad bytes (never `0x90` fall-through NOP sleds).
-    if config.allow_heuristic_pad_rewrite {
-        if let Some(c) = detect_heuristic_inert_pad(seg, rel_pos, seg_file_off) {
-            return c;
+    // 3. Only if unreachable from EVERY anchor/branch may an explicit,
+    //    linker-verified `PaddingRange` classify the hit as inert padding.
+    for pad in &config.padding_ranges {
+        if pad.contains_triple(file_off) {
+            return Ok(HitClassification::InertPadding {
+                padding_kind: pad.kind,
+                span_start: pad.file_start,
+                span_end: pad.file_end,
+            });
         }
     }
 
-    if let Some(c) = saw_boundary {
-        return c;
-    }
-
-    HitClassification::GenuineOrAmbiguous {
+    Ok(HitClassification::GenuineOrAmbiguous {
         reason: "unable to prove accidental origin (fail-closed)",
-    }
+    })
 }
 
 fn build_triple_hit(
@@ -870,15 +1130,26 @@ fn build_triple_hit(
     rel_pos: usize,
     instruction: ForbiddenInstruction,
     config: &NeutralizeConfig,
-) -> TripleHit {
-    let file_offset = (region.file_offset as u64).saturating_add(rel_pos as u64);
-    let vaddr = region.virtual_address.saturating_add(rel_pos as u64);
+) -> Result<TripleHit, NeutralizeError> {
+    let file_offset = (region.file_offset as u64)
+        .checked_add(rel_pos as u64)
+        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+    let vaddr = region
+        .virtual_address
+        .checked_add(rel_pos as u64)
+        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
     let page_offset = (vaddr & (PAGE_SIZE - 1)) as u16;
     let crosses_page_boundary = page_offset >= (PAGE_SIZE as u16 - 2);
     let bytes = [seg[rel_pos], seg[rel_pos + 1], seg[rel_pos + 2]];
-    let classification = classify_hit(seg, region.segment_idx, region.file_offset as u64, rel_pos, config);
+    let classification = classify_hit(
+        seg,
+        region.segment_idx,
+        region.file_offset as u64,
+        rel_pos,
+        config,
+    )?;
 
-    TripleHit {
+    Ok(TripleHit {
         segment_idx: region.segment_idx,
         region: region.name.clone(),
         file_offset,
@@ -888,7 +1159,7 @@ fn build_triple_hit(
         page_offset,
         crosses_page_boundary,
         classification,
-    }
+    })
 }
 
 fn load_regions(data: &[u8]) -> Result<(bool, Vec<ExecRegion>), NeutralizeError> {
@@ -926,6 +1197,45 @@ fn window_has_forbidden_triple(
     }
     window[local_op..local_op + 4].copy_from_slice(&new_bytes);
     !scan_slice_swar(&window).is_empty()
+}
+
+fn build_linker_script_fragment(
+    delta: usize,
+    direction: ShiftDirection,
+    insert_before_vaddr: u64,
+    predictions: &[ShiftPrediction],
+) -> String {
+    let sign = match direction {
+        ShiftDirection::Add => "+",
+        ShiftDirection::Sub => "-",
+    };
+    let has_rel32 = predictions.iter().any(|p| p.operand_kind == OperandKind::Rel32);
+    let has_rip_rel = predictions
+        .iter()
+        .any(|p| p.operand_kind == OperandKind::RipRelDisp32);
+
+    match (has_rel32, has_rip_rel, direction) {
+        (false, true, ShiftDirection::Add) => format!(
+            "/* sex-build deterministic PKU triple shift (seed=0, attempts=1, target=.rodata, dir={sign}, min_va={insert_before_vaddr:#x}) */\n\
+             SEX_SECTION_ALIGN_SHIFT = {delta};\n\
+             SECTIONS {{ .rodata : SUBALIGN(1) {{ . = . + {delta}; *(.rodata*) }} }}\n"
+        ),
+        (true, false, ShiftDirection::Sub) => format!(
+            "/* sex-build deterministic PKU triple shift (seed=0, attempts=1, target=.text-before-caller, dir={sign}, min_va={insert_before_vaddr:#x}) */\n\
+             SEX_SECTION_ALIGN_SHIFT = {delta};\n\
+             SECTIONS {{ .text.pkushift : SUBALIGN(1) {{ . = . + {delta}; FILL(0x90); }} .text : SUBALIGN(1) {{ *(.text*) }} }}\n"
+        ),
+        (true, false, ShiftDirection::Add) => format!(
+            "/* sex-build deterministic PKU triple shift (seed=0, attempts=1, target=.text-before-target, dir={sign}, min_va={insert_before_vaddr:#x}) */\n\
+             SEX_SECTION_ALIGN_SHIFT = {delta};\n\
+             SECTIONS {{ .text.callee.pkushift : SUBALIGN(1) {{ . = . + {delta}; FILL(0x90); }} .text.callee : SUBALIGN(1) {{ *(.text*) }} }}\n"
+        ),
+        _ => format!(
+            "/* sex-build deterministic PKU triple shift (seed=0, attempts=1, target=.text+.rodata, dir={sign}, min_va={insert_before_vaddr:#x}) */\n\
+             SEX_SECTION_ALIGN_SHIFT = {delta};\n\
+             SECTIONS {{ .text.pkushift : SUBALIGN(1) {{ . = . + {delta}; FILL(0x90); }} .text : SUBALIGN(1) {{ *(.text*) }} .rodata : SUBALIGN(1) {{ . = . + {delta}; *(.rodata*) }} }}\n"
+        ),
+    }
 }
 
 fn solve_shift_plan(
@@ -986,9 +1296,12 @@ fn solve_shift_plan(
                     break;
                 }
 
+                let operand_file_offset = (region.file_offset as u64)
+                    .checked_add(operand_offset as u64)
+                    .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
                 predictions.push(ShiftPrediction {
                     file_offset: hit.file_offset,
-                    operand_file_offset: (region.file_offset + operand_offset) as u64,
+                    operand_file_offset,
                     vaddr: hit.vaddr,
                     operand_kind,
                     old_value,
@@ -1000,16 +1313,13 @@ fn solve_shift_plan(
             }
 
             if all_clean {
-                let insert_before_vaddr = hits[shift_indices[0]].vaddr;
-                let sign = match direction {
-                    ShiftDirection::Add => "+",
-                    ShiftDirection::Sub => "-",
-                };
-                let linker_script_fragment = format!(
-                    "/* sex-build deterministic PKU triple shift (seed=0, attempts=1, dir={sign}) */\n\
-                     SEX_SECTION_ALIGN_SHIFT = {delta};\n\
-                     SECTIONS {{ .rodata : ALIGN(16) {{ . = . + {delta}; *(.rodata*) }} }}\n"
-                );
+                let insert_before_vaddr = shift_indices
+                    .iter()
+                    .map(|&i| hits[i].vaddr)
+                    .min()
+                    .unwrap_or(0);
+                let linker_script_fragment =
+                    build_linker_script_fragment(delta, direction, insert_before_vaddr, &predictions);
                 return Ok(LinkerShiftPlan {
                     section_align_shift: delta,
                     direction,
@@ -1028,97 +1338,197 @@ fn solve_shift_plan(
     })
 }
 
-/// Checks for any forbidden 3-byte sequence straddling the boundary between two
-/// virtually adjacent executable regions (matching `sex_pdx::program_code::Scan::primed`).
+#[derive(Clone, Debug)]
+struct ByteOrigin {
+    byte: u8,
+    segment_idx: usize,
+    region: String,
+    file_offset: u64,
+    vaddr: u64,
+    rel_pos: usize,
+}
+
+/// Checks for any forbidden 3-byte sequence straddling boundaries between
+/// virtually adjacent executable regions using a 2-byte rolling history across
+/// each contiguous VA chain (catching 2-segment seams and 3-segment 1-byte
+/// seams like `[0x0F]`, `[0x01]`, `[0xEF]`).
 fn scan_adjacent_region_seams(
     data: &[u8],
     regions: &[ExecRegion],
     config: &NeutralizeConfig,
     hits: &mut Vec<TripleHit>,
-) {
+) -> Result<(), NeutralizeError> {
     let mut sorted: Vec<&ExecRegion> = regions.iter().filter(|r| r.size > 0).collect();
     sorted.sort_by_key(|r| r.virtual_address);
 
-    for pair in sorted.windows(2) {
-        let prev = pair[0];
-        let next = pair[1];
-        if prev.virtual_address.saturating_add(prev.size as u64) != next.virtual_address {
-            continue;
+    let mut history: Vec<ByteOrigin> = Vec::with_capacity(2);
+    let mut prev_va_end: Option<u64> = None;
+
+    for region in sorted {
+        let seg_end = region
+            .file_offset
+            .checked_add(region.size)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+        let slice = data
+            .get(region.file_offset..seg_end)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+        let va_end = region
+            .virtual_address
+            .checked_add(region.size as u64)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+
+        let contiguous_va = prev_va_end == Some(region.virtual_address);
+        if !contiguous_va {
+            history.clear();
         }
-        let prev_slice = &data[prev.file_offset..prev.file_offset + prev.size];
-        let next_slice = &data[next.file_offset..next.file_offset + next.size];
-        let file_contiguous = prev.file_offset.saturating_add(prev.size) == next.file_offset;
 
-        let check_seam = |rel_pos: usize, b1: u8, b2: u8, hits: &mut Vec<TripleHit>| {
-            let Some(kind) = classify_after_0f(b1, b2) else {
-                return;
-            };
-            let file_offset = (prev.file_offset + rel_pos) as u64;
-            let vaddr = prev.virtual_address.saturating_add(rel_pos as u64);
-            let page_offset = (vaddr & (PAGE_SIZE - 1)) as u16;
+        // Build seam window: up to 2 history bytes + up to 2 leading bytes of this region.
+        if !history.is_empty() {
+            let lead = slice.len().min(2);
+            let mut window: Vec<ByteOrigin> = Vec::with_capacity(history.len() + lead);
+            window.extend(history.iter().cloned());
+            for (i, &b) in slice[..lead].iter().enumerate() {
+                window.push(ByteOrigin {
+                    byte: b,
+                    segment_idx: region.segment_idx,
+                    region: region.name.clone(),
+                    file_offset: (region.file_offset as u64)
+                        .checked_add(i as u64)
+                        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
+                    vaddr: region
+                        .virtual_address
+                        .checked_add(i as u64)
+                        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
+                    rel_pos: i,
+                });
+            }
 
-            // Only allow in-place padding classification if both regions are
-            // contiguous on disk AND the entire 3-byte span lies in one verified
-            // PaddingRange. Otherwise fail closed.
-            let classification = if file_contiguous {
-                config
-                    .padding_ranges
-                    .iter()
-                    .find(|p| p.contains_triple(file_offset))
-                    .map(|p| HitClassification::InertPadding {
-                        padding_kind: p.kind,
-                        span_start: p.file_start,
-                        span_end: p.file_end,
-                    })
-                    .unwrap_or(HitClassification::GenuineOrAmbiguous {
-                        reason: "cross-region seam triple cannot be proven accidental (fail-closed)",
-                    })
-            } else {
-                HitClassification::GenuineOrAmbiguous {
-                    reason: "discontiguous cross-region seam triple (fail-closed)",
+            // Only emit triples that START inside `history` (intra-region triples
+            // inside `region` are already reported by `scan_slice_swar`).
+            for start in 0..history.len() {
+                if start + 3 > window.len() {
+                    break;
                 }
-            };
+                let b0 = &window[start];
+                let b1 = &window[start + 1];
+                let b2 = &window[start + 2];
+                if b0.byte != 0x0F {
+                    continue;
+                }
+                let Some(kind) = classify_after_0f(b1.byte, b2.byte) else {
+                    continue;
+                };
+                let page_offset = (b0.vaddr & (PAGE_SIZE - 1)) as u16;
 
-            hits.push(TripleHit {
-                segment_idx: prev.segment_idx,
-                region: prev.name.clone(),
-                file_offset,
-                vaddr,
-                triple_kind: kind,
-                bytes: [0x0F, b1, b2],
-                page_offset,
-                crosses_page_boundary: page_offset >= (PAGE_SIZE as u16 - 2),
-                classification,
+                let anchor_hit = config.code_anchors.iter().any(|&(ridx, off)| {
+                    (ridx == b0.segment_idx && off == b0.rel_pos)
+                        || (ridx == b1.segment_idx && off == b1.rel_pos)
+                        || (ridx == b2.segment_idx && off == b2.rel_pos)
+                });
+
+                let file_contiguous = b0.file_offset.checked_add(1) == Some(b1.file_offset)
+                    && b1.file_offset.checked_add(1) == Some(b2.file_offset);
+
+                let b0_reachable = if file_contiguous {
+                    regions
+                        .iter()
+                        .find(|r| r.segment_idx == b0.segment_idx)
+                        .and_then(|r| {
+                            let end = r.file_offset.checked_add(r.size)?;
+                            let seg = data.get(r.file_offset..end)?;
+                            let anchors = core::iter::once(0usize).chain(
+                                config
+                                    .code_anchors
+                                    .iter()
+                                    .filter_map(|&(ridx, off)| (ridx == r.segment_idx).then_some(off)),
+                            );
+                            for a in anchors {
+                                if matches!(
+                                    classify_via_cfg(seg, a, b0.rel_pos),
+                                    Some(HitClassification::GenuineOrAmbiguous { .. })
+                                ) {
+                                    return Some(());
+                                }
+                            }
+                            None
+                        })
+                        .is_some()
+                } else {
+                    false
+                };
+
+                let classification = if anchor_hit || b0_reachable {
+                    HitClassification::GenuineOrAmbiguous {
+                        reason: "cross-region seam triple is CFG-reachable or overlaps a code_anchor",
+                    }
+                } else if file_contiguous {
+                    config
+                        .padding_ranges
+                        .iter()
+                        .find(|p| p.contains_triple(b0.file_offset))
+                        .map(|p| HitClassification::InertPadding {
+                            padding_kind: p.kind,
+                            span_start: p.file_start,
+                            span_end: p.file_end,
+                        })
+                        .unwrap_or(HitClassification::GenuineOrAmbiguous {
+                            reason: "cross-region seam triple cannot be proven accidental (fail-closed)",
+                        })
+                } else {
+                    HitClassification::GenuineOrAmbiguous {
+                        reason: "discontiguous cross-region seam triple (fail-closed)",
+                    }
+                };
+
+                hits.push(TripleHit {
+                    segment_idx: b0.segment_idx,
+                    region: b0.region.clone(),
+                    file_offset: b0.file_offset,
+                    vaddr: b0.vaddr,
+                    triple_kind: kind,
+                    bytes: [b0.byte, b1.byte, b2.byte],
+                    page_offset,
+                    crosses_page_boundary: page_offset >= (PAGE_SIZE as u16 - 2),
+                    classification,
+                });
+            }
+        }
+
+        // Update rolling 2-byte history with the trailing bytes of this region.
+        let tail_start = slice.len().saturating_sub(2);
+        for (idx_off, &b) in slice[tail_start..].iter().enumerate() {
+            let rel_pos = tail_start + idx_off;
+            history.push(ByteOrigin {
+                byte: b,
+                segment_idx: region.segment_idx,
+                region: region.name.clone(),
+                file_offset: (region.file_offset as u64)
+                    .checked_add(rel_pos as u64)
+                    .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
+                vaddr: region
+                    .virtual_address
+                    .checked_add(rel_pos as u64)
+                    .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
+                rel_pos,
             });
-        };
+        }
+        if history.len() > 2 {
+            let drop = history.len() - 2;
+            history.drain(0..drop);
+        }
 
-        // Case 1: 0x0F at prev[len - 2], b1 at prev[len - 1], b2 at next[0].
-        if prev_slice.len() >= 2
-            && !next_slice.is_empty()
-            && prev_slice[prev_slice.len() - 2] == 0x0F
-        {
-            check_seam(
-                prev_slice.len() - 2,
-                prev_slice[prev_slice.len() - 1],
-                next_slice[0],
-                hits,
-            );
-        }
-        // Case 2: 0x0F at prev[len - 1], b1 at next[0], b2 at next[1].
-        if !prev_slice.is_empty()
-            && next_slice.len() >= 2
-            && prev_slice[prev_slice.len() - 1] == 0x0F
-        {
-            check_seam(prev_slice.len() - 1, next_slice[0], next_slice[1], hits);
-        }
+        prev_va_end = Some(va_end);
     }
+
+    Ok(())
 }
 
 /// Analyzes an ELF64 binary or raw executable byte slice and produces a
 /// deterministic neutralization plan without mutating the input.
 ///
 /// Fails closed with [`NeutralizeError::GenuineForbiddenInstruction`] on any
-/// genuine instruction or ambiguous hit.
+/// genuine instruction or ambiguous hit (always checked across ALL hits before
+/// reporting [`NeutralizeError::Unneutralizable`]).
 pub fn neutralize_plan(
     data: &[u8],
     config: &NeutralizeConfig,
@@ -1128,14 +1538,31 @@ pub fn neutralize_plan(
     let mut bytes_scanned = 0u64;
 
     for region in &regions {
-        let seg = &data[region.file_offset..region.file_offset + region.size];
-        bytes_scanned = bytes_scanned.saturating_add(seg.len() as u64);
+        let seg_end = region
+            .file_offset
+            .checked_add(region.size)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+        let seg = data
+            .get(region.file_offset..seg_end)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+        bytes_scanned = bytes_scanned
+            .checked_add(seg.len() as u64)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
         for (rel_pos, kind) in scan_slice_swar(seg) {
-            hits.push(build_triple_hit(region, seg, rel_pos, kind, config));
+            hits.push(build_triple_hit(region, seg, rel_pos, kind, config)?);
         }
     }
 
-    scan_adjacent_region_seams(data, &regions, config, &mut hits);
+    scan_adjacent_region_seams(data, &regions, config, &mut hits)?;
+
+    // P2: Always reject genuine/ambiguous hits across ALL hits first so an
+    // earlier non-shiftable operand hit can never mask a genuine WRPKRU.
+    if let Some(hit) = hits
+        .iter()
+        .find(|h| matches!(h.classification, HitClassification::GenuineOrAmbiguous { .. }))
+    {
+        return Err(NeutralizeError::GenuineForbiddenInstruction(hit.clone()));
+    }
 
     let mut padding_rewrites = Vec::new();
     let mut shift_indices = Vec::new();
@@ -1143,7 +1570,11 @@ pub fn neutralize_plan(
     for (idx, hit) in hits.iter().enumerate() {
         match hit.classification {
             HitClassification::InertPadding { .. } => padding_rewrites.push(idx),
-            HitClassification::OperandPayload { operand_kind, operand_len, .. } => {
+            HitClassification::OperandPayload {
+                operand_kind,
+                operand_len,
+                ..
+            } => {
                 if operand_kind.is_shiftable_rel32() && operand_len == 4 {
                     shift_indices.push(idx);
                 } else {
@@ -1198,9 +1629,13 @@ pub fn write_canonical_nop(slot: &mut [u8]) {
     }
 }
 
-/// Applies the predicted `rel32`/`disp32` shift deltas from `plan` to a mutable
-/// copy of the binary and verifies via the canonical scanner that 0 forbidden
-/// triples remain.
+/// Simulation and verification helper that writes the predicted `rel32`/`disp32`
+/// shift deltas from `plan` into `buf` and asserts via the canonical scanner
+/// (plus rolling cross-segment seam check) that zero forbidden triples remain.
+///
+/// NOTE: This helper does **not** relocate actual target addresses or fixups;
+/// production builds must apply [`LinkerShiftPlan::linker_script_fragment`]
+/// during relinking.
 pub fn apply_rel32_shift(buf: &mut [u8], plan: &NeutralizePlan) -> Result<(), NeutralizeError> {
     let Some(shift) = &plan.shift_plan else {
         return Ok(());
@@ -1235,7 +1670,7 @@ fn verify_clean_postcondition(buf: &[u8]) -> Result<(), NeutralizeError> {
     if buf.starts_with(b"\x7fELF") {
         let regions = list_exec_regions(buf)?;
         let mut seam_hits = Vec::new();
-        scan_adjacent_region_seams(buf, &regions, &NeutralizeConfig::strict(), &mut seam_hits);
+        scan_adjacent_region_seams(buf, &regions, &NeutralizeConfig::strict(), &mut seam_hits)?;
         if !seam_hits.is_empty() {
             let remaining = seam_hits
                 .into_iter()
@@ -1253,8 +1688,8 @@ fn verify_clean_postcondition(buf: &[u8]) -> Result<(), NeutralizeError> {
     Ok(())
 }
 
-/// Deterministically neutralizes verified inert-padding triples in an ELF64
-/// binary or raw executable byte slice.
+/// Deterministically neutralizes explicitly verified inert-padding triples in
+/// an ELF64 binary or raw executable byte slice.
 ///
 /// - Clean input returns a byte-identical copy with `rewrites_applied == 0`.
 /// - Genuine or ambiguous hits fail closed with
@@ -1263,7 +1698,8 @@ fn verify_clean_postcondition(buf: &[u8]) -> Result<(), NeutralizeError> {
 ///   [`NeutralizeError::RequiresLinkerShift`] carrying the exact 1-pass
 ///   [`LinkerShiftPlan`].
 /// - After rewriting, re-scans the entire output via [`scan_elf_or_raw`] /
-///   [`scan_raw_bytes`] and rejects if any forbidden triple remains.
+///   [`scan_raw_bytes`] plus rolling seam checking and rejects if any forbidden
+///   triple remains.
 pub fn neutralize_elf_text(
     input: &[u8],
     config: &NeutralizeConfig,
