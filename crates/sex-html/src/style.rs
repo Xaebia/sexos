@@ -1301,6 +1301,9 @@ pub(crate) struct StyleScratchCore {
     lower_buf: String,
     var_buf: String,
     key_buf: String,
+    /// Set whenever any styled element in the pass had an inline `background`,
+    /// `background-color`, `display`, or `width` declaration using `inherit` or `var(`.
+    pub(crate) saw_inline_non_inherited_inherit: bool,
 }
 
 /// Reusable per-pass scratch buffers to eliminate per-element `Vec`/`String` heap allocations.
@@ -1322,6 +1325,11 @@ impl<'a, 'c> StyleScratch<'a, 'c> {
             gen_important: [Vec::new(), Vec::new()],
             seen_classes: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn saw_inline_non_inherited_inherit(&self) -> bool {
+        self.core.saw_inline_non_inherited_inherit
     }
 
     #[inline]
@@ -1742,6 +1750,11 @@ fn compute_inner<'a, 'd: 'a>(
             else if d.name == "font-size" || d.name == "font" { flags |= FLAG_FONT_SIZE; }
             else if d.name == "background-clip" || d.name == "-webkit-background-clip" { flags |= FLAG_BG_CLIP; }
             if d.value.contains("var(") { flags |= FLAG_VAR_REF; }
+            if matches!(d.name.as_str(), "background" | "background-color" | "display" | "width")
+                && (d.value.trim().eq_ignore_ascii_case("inherit") || d.value.contains("var("))
+            {
+                scratch.core.saw_inline_non_inherited_inherit = true;
+            }
         }
     }
     let ctx = Ctx { parent, root_font, viewport, zoom: zoom_pct };
@@ -1753,7 +1766,7 @@ fn compute_inner<'a, 'd: 'a>(
     let has_inline = !inline.is_empty();
 
     let StyleScratch { core, gen_normal, gen_important, .. } = scratch;
-    let StyleScratchCore { found, lower_buf, var_buf, key_buf } = *core;
+    let StyleScratchCore { found, lower_buf, var_buf, key_buf, .. } = *core;
     let matched = &found[0];
 
     // Custom properties first (in exact cascade order: normal rules, normal inline,
