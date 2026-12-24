@@ -39,8 +39,7 @@ fn cpu_profile_name(v: Option<u8>) -> &'static str {
 
 /// The clock this CPU core really runs at now, in MHz. Each `imul` of a chain waits
 /// three cycles for the one before, on every CPU we support, so their number per
-/// millisecond gives the clock. The
-/// best of five 8 ms windows: a window in which something else ran counts too few.
+/// millisecond gives the clock. The best of five 8 ms windows: a window in which something else ran counts too few.
 fn cpu_mhz() -> u64 {
     // 200 rounds of 16 `imul` of 3 cycles.
     const CYCLES: u64 = 200 * 16 * 3;
@@ -140,6 +139,7 @@ pub fn power_command(sb: &mut Scrollback) {
     crate::hw_command::newest(b"[acpi.idle.residency.delta]", sb);
     crate::hw_command::newest(b"[acpi.idle.residency.c7_0]", sb);
     crate::hw_command::newest(b"[acpi.idle.residency.c7_1]", sb);
+    crate::hw_command::newest(b"[acpi.cpu.limits]", sb);
     let before = sb.total_lines;
     crate::hw_command::newest(b"[sexacpi.awcc]", sb);
     crate::hw_command::newest(b"[sexacpi.awcc.reading]", sb);
