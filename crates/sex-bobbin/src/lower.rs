@@ -1725,15 +1725,17 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     dead_code(&mut l.code, l.widths.len(), &l.label_at);
     vector_loads(&mut l);
     // Hoisting predicated work out of loops, and scheduling an `if`'s arms together,
-    // save issue slots and latency but keep more values live. Latency-only scheduling
-    // can also hoist constants/loads past an occupancy cliff or past Ampere's 4 user
-    // predicates (triggering `demote_pred` bloat). Try the ILP variants first (exact
-    // match when everything fits cleanly at peak occupancy), then pressure-aware and
-    // source-order variants (and unhoisted when loops exist). Pick the variant with the
-    // fewest spills, highest SM86 occupancy, fewest demoted predicates, fewest registers,
-    // and smallest body.
+    // save issue slots and latency but keep more values live. Of the four ways to do
+    // that, take the one with the most of them that still leaves half an SM's warps
+    // resident (or as many as any does): past that, latency is hidden by the warps and by
+    // the loads issued together. On the RTX a shorter register file bought with worse
+    // latency cost Zebra and ray queries 2 to 3% (x17 v640), so the orders that save
+    // registers first are tried only when that choice spills, parks conditions in
+    // registers, or stays under half the warps, and kept only when they help with it.
     let threads: u32 = l.local.iter().product();
     let has_loops = !l.loops.is_empty();
+    // The first `LATENCY_FIRST` schedule for latency alone.
+    const LATENCY_FIRST: usize = 4;
     let mut configs: Vec<(bool, bool, bool, Reorder)> = alloc::vec![
         (true, true, true, Reorder::Latency),
         (true, false, true, Reorder::Latency),
@@ -1757,7 +1759,15 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         configs = alloc::vec![(true, t.hoist_ifs, t.join_arms, Reorder::Latency)];
     }
     let light = opts.tuning.is_some_and(|t| t.light);
-    for (hoist, predicated, arms, mode) in configs {
+    let mut quick = 0;
+    for (n, (hoist, predicated, arms, mode)) in configs.into_iter().enumerate() {
+        if n == LATENCY_FIRST {
+            quick = latency_pick(&tried);
+            let (spilled, warps, demoted, ..) = tried[quick];
+            if spilled == 0 && demoted == 0 && warps >= MIN_RESIDENT_WARPS {
+                break;
+            }
+        }
         let (mut code, mut label_at, mut loops) = (l.code.clone(), l.label_at.clone(), l.loops.clone());
         if hoist {
             hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light);
@@ -1795,9 +1805,13 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         let ops = code.iter().filter(|vi| !matches!(vi.op, OpR::Nop)).count();
         tried.push((slots * 4, resident_warps(regs, threads, l.shared_bytes), demoted, regs, ops, code, label_at, out));
     }
-    let pick = (0..tried.len())
+    let tight = (0..tried.len())
         .min_by_key(|&i| (tried[i].0, core::cmp::Reverse(tried[i].1), tried[i].2, tried[i].3, tried[i].4, i))
         .unwrap_or(0);
+    // Less spilling, a quarter more warps, or 5% fewer instructions.
+    let (t, q) = (&tried[tight], &tried[quick]);
+    let helps = t.0 < q.0 || t.0 == q.0 && (t.1 * 4 >= q.1 * 5 || t.2 < q.2 && t.4 * 20 <= q.4 * 19 && t.1 >= q.1);
+    let pick = if helps && tried.len() > LATENCY_FIRST { tight } else { quick };
     let (local_bytes, _, _, regs, _, vcode, label_at, mut code) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
@@ -3619,6 +3633,20 @@ enum Reorder {
     Latency,
     Pressure(usize),
     None,
+}
+
+/// Half of the 48 warps a GA10x SM can hold.
+const MIN_RESIDENT_WARPS: u32 = 24;
+
+/// One lowering of a kernel: bytes spilled, resident warps, conditions kept in registers,
+/// registers, instructions, and the code itself.
+type Tried = (u32, u32, u32, u32, usize, Vec<VInstr>, BTreeMap<u32, usize>, Vec<Instr>);
+
+/// The first of `tried` that spills least and leaves enough warps resident.
+fn latency_pick(tried: &[Tried]) -> usize {
+    let least = tried.iter().map(|t| t.0).min().unwrap_or(0);
+    let enough = tried.iter().filter(|t| t.0 == least).map(|t| t.1).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
+    tried.iter().position(|t| t.0 == least && t.1 >= enough).unwrap_or(0)
 }
 
 /// List scheduling before allocation, where only true dependences constrain the
