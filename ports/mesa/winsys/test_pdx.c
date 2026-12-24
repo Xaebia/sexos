@@ -2,6 +2,7 @@
 /* The GPU service client against a model of the service behind the platform
  * calls: wire words, device facts, page handover, consent before pin. */
 #include "sexos_nvk_pdx.h"
+#include "sexos_nvk_late.h"
 #include "sexos_nvk_platform.h"
 #include "sexos_nvk_wire.h"
 
@@ -256,19 +257,33 @@ main(void)
    assert(s->wait_point(s->user, 101, 1, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
    assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT); /* ask again */
    assert(s->wait_point(s->user, 555, 1, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
-   /* A live status page: the wait watches it and makes no call. */
+   /* A live status page that shows the point answers without a call. */
    m.ctx[1].status->flags = SEXOS_NVK3_STATUS_LIVE;
+   m.ctx[1].status->completed = 2;
+   before = m.calls;
+   assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
+   /* A longer wait asks the service soon and gives the core to nobody by hand. */
+   uint64_t began = now_ms;
+   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before + 1);
+   assert(now_ms == began);
+   /* With late input the wait keeps watching, which copies the samples. */
+   static struct sexos_nvk_late_page late_from, late_to;
+   sexos_nvk_late_attach_from(&late_from, &late_to);
+   sexos_nvk_late_put(&late_from, &(struct sexos_nvk_late_sample){ .seq = 1, .dx = 7 });
    finishing = m.ctx[1].status;
    finish_after = 5;
    before = m.calls;
-   assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
+   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
+   struct sexos_nvk_late_sample late;
+   assert(sexos_nvk_late_newest(&late_to, &late) && late.dx == 7);
    /* Its own deadline ends it, also without a call. */
-   assert(s->wait_point(s->user, 101, 3, 3000000) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before);
+   assert(s->wait_point(s->user, 101, 4, 3000000) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before);
    /* No progress for long: the service is asked, which is how a fault shows. */
-   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before + 1);
+   assert(s->wait_point(s->user, 101, 4, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before + 1);
+   sexos_nvk_late_attach_from(NULL, NULL);
    /* A context that dies while watched is lost. */
    m.ctx[1].status->lost = SEXOS_NVK3_LOST_FAULT;
-   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
+   assert(s->wait_point(s->user, 101, 4, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
    m.ctx[1].status->lost = 0;
    assert(s->gpu_timestamp(s->user) == 123456789);
 

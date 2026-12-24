@@ -883,10 +883,95 @@ index 24d70b0bed279cfedce0c279533d8695b3b838b9..f25667dffc3ff582d7e91e737983a934
          }
      }
 diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/sm70_encode.rs
-index c452c39fba3c2cd3232055fdbf1188abae6f87f7..e4d71f5f7de51a1a193c6960bcd712c916abbfde 100644
+index c452c39fba3c2cd3232055fdbf1188abae6f87f7..009e5ee05b055dd5f0cd49cd0f71c7fdf2b132e3 100644
 --- a/src/nouveau/compiler/nak/sm70_encode.rs
 +++ b/src/nouveau/compiler/nak/sm70_encode.rs
-@@ -4691,6 +4691,77 @@ impl SM70Op for OpNanosleep {
+@@ -24,6 +24,63 @@ struct SM70Encoder<'a> {
+     ip: usize,
+     labels: &'a FxHashMap<Label, usize>,
+     inst: [u32; 4],
++    /// 32-bit GPRs read by the three ALU operand positions (A, B, C)
++    alu_gprs: [Option<RegRef>; 3],
++}
++
++/// Whether to keep an operand of `a` in the register file cache for `b`, the
++/// instruction right after it.  Returns the mask of operand positions.
++///
++/// A GPR bank gives one value per cycle and there are two banks (even and odd
++/// registers), so an FFMA with two register sources in one bank costs an extra
++/// issue slot.  The cache holds one value per bank and operand position until
++/// the next read of that bank in that position, hit or miss; see "Analyzing
++/// Modern NVIDIA GPU cores", arXiv:2503.20481, section 5.3.  We don't know what
++/// a write to a cached register does, so only values that `b` is certain to
++/// read, and that `a` doesn't write, are kept.
++///
++/// The bit that NAK calls yield (bit 109) asks the scheduler to stay on this
++/// warp when it is set; on Volta the reuse flags do nothing without it, see
++/// "Dissecting the NVIDIA Volta GPU Architecture via Microbenchmarking",
++/// arXiv:1804.06826, section 2.1.
++fn reuse_mask(
++    sm: &ShaderModel70,
++    a: &Instr,
++    a_gprs: &[Option<RegRef>; 3],
++    b: &Instr,
++    b_gprs: &[Option<RegRef>; 3],
++) -> u8 {
++    // Past two cycles, or when `b` waits, another warp issues in between and its
++    // reads take the cache.
++    if sm.sm() >= 120
++        || !b.pred.is_true()
++        || a.deps.delay > 2
++        || b.deps.wt_bar_mask != 0
++        || sm.op_needs_scoreboard(&a.op)
++        || sm.op_needs_scoreboard(&b.op)
++    {
++        return 0;
++    }
++
++    let mut mask = 0_u8;
++    for (i, (a_reg, b_reg)) in a_gprs.iter().zip(b_gprs).enumerate() {
++        let Some(reg) = a_reg else { continue };
++        if *a_reg != *b_reg {
++            continue;
++        }
++        let written = a.dsts().iter().any(|dst| match dst {
++            Dst::Reg(dst) => {
++                dst.file() == reg.file()
++                    && (dst.base_idx()..dst.base_idx() + u32::from(dst.comps()))
++                        .contains(&reg.base_idx())
++            }
++            _ => false,
++        });
++        if !written {
++            mask |= 1 << i;
++        }
++    }
++    mask
+ }
+ 
+ impl BitViewable for SM70Encoder<'_> {
+@@ -525,7 +582,19 @@ impl SM70Encoder<'_> {
+         reg: &ALURegRef,
+     ) {
+         match file {
+-            RegFile::GPR => self.set_reg(range, reg.reg),
++            RegFile::GPR => {
++                if reg.reg.comps() == 1
++                    && reg.reg != self.zero_reg(RegFile::GPR)
++                {
++                    self.alu_gprs[match range.start {
++                        24 => 0,
++                        32 => 1,
++                        64 => 2,
++                        _ => panic!("Invalid ALU operand position"),
++                    }] = Some(reg.reg);
++                }
++                self.set_reg(range, reg.reg)
++            }
+             RegFile::UGPR => self.set_ureg(range.start, reg.reg),
+             _ => panic!("Invalid ALU src register file"),
+         }
+@@ -4691,6 +4760,77 @@ impl SM70Op for OpNanosleep {
      }
  }
  
@@ -964,7 +1049,7 @@ index c452c39fba3c2cd3232055fdbf1188abae6f87f7..e4d71f5f7de51a1a193c6960bcd712c9
  macro_rules! sm70_op_match {
      ($op: expr, |$x: ident| $y: expr) => {
          match $op {
-@@ -4782,6 +4853,11 @@ macro_rules! sm70_op_match {
+@@ -4782,6 +4922,11 @@ macro_rules! sm70_op_match {
              Op::Out($x) => $y,
              Op::OutFinal($x) => $y,
              Op::Vote($x) => $y,
@@ -976,6 +1061,40 @@ index c452c39fba3c2cd3232055fdbf1188abae6f87f7..e4d71f5f7de51a1a193c6960bcd712c9
              Op::Match($x) => $y,
              Op::Hmma($x) => $y,
              Op::Imma($x) => $y,
+@@ -4827,18 +4972,32 @@ pub fn encode_sm70_shader(sm: &ShaderModel70, s: &Shader<'_>) -> Vec<u32> {
+         }
+     }
+ 
+-    let mut encoded = Vec::new();
++    let mut encoded: Vec<u32> = Vec::new();
+     for b in &func.blocks {
++        let mut prev: Option<(&Instr, [Option<RegRef>; 3])> = None;
+         for instr in &b.instrs {
+             let mut e = SM70Encoder {
+                 sm: sm.sm(),
+                 ip: encoded.len(),
+                 labels: &labels,
+                 inst: [0_u32; 4],
++                alu_gprs: [None; 3],
+             };
+             instr.op.encode(&mut e);
+             e.set_pred(&instr.pred);
+             e.set_instr_deps(&instr.deps);
++
++            if let Some((a, a_gprs)) = &prev {
++                let mask = reuse_mask(sm, a, a_gprs, instr, &e.alu_gprs);
++                let start = encoded.len() - 4;
++                if mask != 0 {
++                    let mut v = BitMutView::new(&mut encoded[start..]);
++                    v.set_field(122..126, a.deps.reuse_mask | mask);
++                    v.set_bit(109, true);
++                }
++            }
++            prev = Some((instr, e.alu_gprs));
++
+             encoded.extend_from_slice(&e.inst[..]);
+         }
+     }
 diff --git a/src/nouveau/compiler/nak/sm75_instr_latencies.rs b/src/nouveau/compiler/nak/sm75_instr_latencies.rs
 index f14eefd6ab0a9e28a2ba0c4ddf55389d393fb5b8..acba2cf1abf901dbceeee1033471cef72d4268fd 100644
 --- a/src/nouveau/compiler/nak/sm75_instr_latencies.rs
@@ -1734,10 +1853,10 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b6
    'vulkan_nouveau',
    link_whole : [libnvk],
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
-index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..e745bfa4bb0f4673ae513b6aa969916766203568 100644
+index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d7148cb28df 100644
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -1,9 +1,467 @@
+@@ -1,9 +1,473 @@
  /*
 - * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
 + * Copyright © 2024 Valve Corporation
@@ -2006,6 +2125,12 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..e745bfa4bb0f4673ae513b6aa9699167
 +      vk_command_buffer_set_error(&cmd->vk, result);
 +      return;
 +   }
++
++   /* The common builder leaves the wait for its last step to the driver.
++    * Without it the encoder reads a node count of zero and writes an empty
++    * tree, which every ray misses.
++    */
++   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 +
 +   dev->vk.dispatch_table.CmdBindPipeline(commandBuffer,
 +                                          VK_PIPELINE_BIND_POINT_COMPUTE,

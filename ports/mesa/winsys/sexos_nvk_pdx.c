@@ -16,10 +16,14 @@
 #define CALL_TIMEOUT_MS 4000u
 /* A held WaitPoint may legitimately take the service's own bound to answer. */
 #define WAIT_TIMEOUT_MS 10000u
-/* How long a wait watches a live status page before it asks the service. */
+/* How long a wait with late input watches a live status page before it asks the
+ * service. */
 #define WATCH_MS 1000u
-/* Rounds of 64 looks before the first yield, about 0.2 ms: a short batch is done
- * by then, and a yield can hand the core to another program for milliseconds. */
+/* Rounds of 64 looks before the service is asked, about 25 us: a short batch is
+ * done by then. A longer watch takes the core from the program's other threads. */
+#define WATCH_ROUNDS 8u
+/* With late input the watch goes on, because it also copies the input samples.
+ * It keeps the core for about 0.2 ms, then yields between rounds. */
 #define KEEP_CORE_ROUNDS 64u
 #define MAX_CONTEXTS 16u
 
@@ -264,8 +268,8 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
       return SEXOS_NVK_WAIT_DONE;
    if (timeout_ns == 0)
       return SEXOS_NVK_WAIT_TIMEOUT;
-   /* A live status page shows the point by itself. Watching it takes no call and
-    * no lock, so this program's other threads can submit meanwhile. */
+   /* A live status page shows the point by itself, so a short batch costs no call.
+    * After that a held call sleeps until the point is done. */
    if (sexos_nvk3_load32(&row->status->flags) & SEXOS_NVK3_STATUS_LIVE) {
       const uint64_t start = sexos_nvk_platform_now_ms();
       uint64_t waited;
@@ -281,7 +285,10 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
          if (waited * UINT64_C(1000000) >= timeout_ns)
             return SEXOS_NVK_WAIT_TIMEOUT;
          sexos_nvk_late_pump();
-         if (++rounds > KEEP_CORE_ROUNDS)
+         rounds++;
+         if (rounds >= WATCH_ROUNDS && !sexos_nvk_late_attached())
+            break;
+         if (rounds > KEEP_CORE_ROUNDS)
             sexos_nvk_platform_yield();
       }
    }
