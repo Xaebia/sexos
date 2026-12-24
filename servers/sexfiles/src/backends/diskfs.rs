@@ -301,7 +301,8 @@ impl DiskFs {
         // of the block buffer; file data kept further on stays good. A write over the
         // kept sectors, or any other command, drops it.
         match opcode {
-            BLOCK_READ => crate::fs_service::held::clobbered(arg1),
+            BLOCK_READ | sex_pdx::fs::BLOCK_SECOND_READ => crate::fs_service::held::clobbered(arg1),
+            sex_pdx::fs::BLOCK_SECOND => {}
             BLOCK_WRITE => { crate::fs_service::held::clobbered(arg1); crate::fs_service::held::written(arg0, arg1); }
             BLOCK_SYNC | sex_pdx::BLOCK_READ_DEVICE => {}
             // The run list is written over the buffer's start.

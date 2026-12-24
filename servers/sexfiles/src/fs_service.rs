@@ -923,7 +923,8 @@ fn bring_up() -> State {
         State::Absent
     } else { bring_up_on(sectors) };
     // No SexOS filesystem here (a Windows RAID volume, say): its own volumes, read only.
-    if matches!(state, State::Absent) && sectors >= DEVICE_MIN_SECTORS { crate::volumes::attach_device(sectors); }
+    if matches!(state, State::Absent) && sectors >= DEVICE_MIN_SECTORS { crate::volumes::attach_device(sectors, sex_pdx::BLOCK_READ); }
+    crate::volumes::want_second_drive();
     if matches!(state, State::Ready(_)) { crate::organize::mounted(); } else { crate::organize::unmounted(); }
     crate::updater::disk_readable(matches!(state, State::Ready(_)));
     state
