@@ -19,8 +19,14 @@ const RETRAIN: u32 = 1 << 5;
 const TRAINING: u32 = 1 << 27;
 const ACTIVE: u32 = 1 << 29;
 const TRAINED_BEFORE: u32 = 1 << 30;
-/// How long a link may take to train, and a device to answer after it (Linux's 1 s).
-const WAIT_MS: u32 = 1000;
+/// Milliseconds a dead link may take to come up at 2.5 GT/s (the x17's needs under 100 on
+/// Linux), and one that worked a moment ago at another speed. BOOT waits for them.
+const FIRST_MS: u32 = 500;
+const NEXT_MS: u32 = 200;
+/// A training already going on, before ours starts.
+const BUSY_MS: u32 = 50;
+/// How long a device behind a link that is up may take to answer (Linux's 1 s).
+const ANSWER_MS: u32 = 1000;
 /// PCIe 6.6.1: no config request in the first 100 ms after the link came up.
 const SETTLE_US: u32 = 100_000;
 /// Fastest speed tried again (16 GT/s).
@@ -36,8 +42,8 @@ pub struct Revived {
     pub failed_gen: u32,
 }
 
-fn wait<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, mask: u32, want: u32) -> bool {
-    for _ in 0..WAIT_MS {
+fn wait<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, mask: u32, want: u32, ms: u32) -> bool {
+    for _ in 0..ms {
         if c.read(port, at + reg::EXP_LNKCTL) & mask == want { return true; }
         c.delay_us(1000);
     }
@@ -45,19 +51,19 @@ fn wait<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, mask: u32, want: u32)
 }
 
 /// Trains the link again with `gen` as its target speed; true when it is up after it.
-fn train<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, gen: u32) -> bool {
+fn train<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, gen: u32, ms: u32) -> bool {
     update16(c, port, at + reg::EXP_LNKCTL2, 0xF, gen);
-    wait(c, port, at, TRAINING, 0);
+    wait(c, port, at, TRAINING, 0, BUSY_MS);
     let control = c.read(port, at + reg::EXP_LNKCTL) & 0xFFFF;
     // The status half's 1 forgets the training seen so far.
     c.write(port, at + reg::EXP_LNKCTL, control | RETRAIN | TRAINED_BEFORE);
     // A link that is already up shows the training a little later.
     c.delay_us(10_000);
-    wait(c, port, at, TRAINING | ACTIVE, ACTIVE)
+    wait(c, port, at, TRAINING | ACTIVE, ACTIVE, ms)
 }
 
 fn answers<C: Config + ?Sized>(c: &mut C, child: Bdf) -> bool {
-    for _ in 0..WAIT_MS / 10 {
+    for _ in 0..ANSWER_MS / 10 {
         // 0xffff0001: the device is there and still busy (Configuration Request Retry).
         if exists(c, child) && c.read(child, 0) & 0xFFFF != 1 { return true; }
         c.delay_us(10_000);
@@ -77,8 +83,8 @@ pub fn revive<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Revived> {
     if bus <= port.bus { return None; }
     let child = Bdf::new(bus, 0, 0);
     let before = c.read(port, at + reg::EXP_LNKCTL2) & 0xF;
-    if !train(c, port, at, 1) {
-        train(c, port, at, before);
+    if !train(c, port, at, 1, FIRST_MS) {
+        train(c, port, at, before, 0);
         return None;
     }
     c.delay_us(SETTLE_US);
@@ -86,12 +92,12 @@ pub fn revive<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Revived> {
     let id = c.read(child, 0);
     let (mut good, mut failed_gen) = (1, 0);
     for gen in 3..=(cap & 0xF).min(FASTEST) {
-        let up = train(c, port, at, gen);
+        let up = train(c, port, at, gen, NEXT_MS);
         let got = c.read(port, at + reg::EXP_LNKCTL) >> 16 & 0xF;
         if up && got == gen && c.read(child, 0) == id { good = gen; continue; }
         failed_gen = gen;
         // The link may have gone down, and the device with it: both start again.
-        if !train(c, port, at, good) && !train(c, port, at, 1) { return None; }
+        if !train(c, port, at, good, NEXT_MS) && !train(c, port, at, 1, FIRST_MS) { return None; }
         c.delay_us(SETTLE_US);
         if !answers(c, child) { return None; }
         break;
@@ -104,6 +110,7 @@ pub fn revive<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Revived> {
 /// other bridges on `bus`, going down from the lowest. `claimed` says whether the
 /// firmware's memory map names a range. An endpoint's BAR counts as large as its address allows,
 /// so none has to be probed.
+/// The host bridge's own range (`_CRS`) is not known this early: the place is a guess.
 pub fn free_window<C: Config + ?Sized>(c: &mut C, bus: u8, size: u64, claimed: impl Fn(u64, u64) -> bool) -> Option<Window> {
     let mut taken = [Window::default(); 64];
     let (mut n, mut lowest) = (0, u64::MAX);
