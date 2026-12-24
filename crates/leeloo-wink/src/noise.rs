@@ -7,7 +7,7 @@
 //! ("N"); and the PSK comes from the QR secret and the Bluetooth advert, so only the phone
 //! that both saw the screen and is in radio range can finish the handshake.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
 use alloc::vec::Vec;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -17,6 +17,11 @@ use zeroize::Zeroize;
 
 use crate::kdf::hkdf;
 use crate::{Error, Result};
+
+fn zeroize_cipher(c: &mut Aes256Gcm) {
+    *c = Aes256Gcm::new(&Default::default());
+    core::hint::black_box(c);
+}
 
 /// An uncompressed P-256 point (X9.62).
 pub type Point = [u8; 65];
@@ -59,17 +64,23 @@ impl Pattern {
 }
 
 /// Noise's SymmetricState and CipherState together.
-struct Noise { ck: [u8; 32], h: [u8; 32], k: [u8; 32], n: u32 }
+struct Noise { ck: [u8; 32], h: [u8; 32], k: [u8; 32], n: u32, cipher: Option<Aes256Gcm> }
 
 impl Drop for Noise {
-    fn drop(&mut self) { self.ck.zeroize(); self.k.zeroize() }
+    fn drop(&mut self) {
+        self.ck.zeroize();
+        self.k.zeroize();
+        if let Some(c) = &mut self.cipher {
+            zeroize_cipher(c);
+        }
+    }
 }
 
 impl Noise {
     fn new(p: Pattern) -> Noise {
         let mut ck = [0u8; 32];
         ck[..p.name().len()].copy_from_slice(p.name());
-        Noise { ck, h: ck, k: [0; 32], n: 0 }
+        Noise { ck, h: ck, k: [0; 32], n: 0, cipher: None }
     }
     fn mix_hash(&mut self, data: &[u8]) {
         let mut s = Sha256::new();
@@ -83,6 +94,7 @@ impl Noise {
         self.ck.copy_from_slice(&out[..32]);
         self.k.copy_from_slice(&out[32..]);
         self.n = 0;
+        self.cipher = None;
         out.zeroize();
     }
     fn mix_key_and_hash(&mut self, ikm: &[u8]) {
@@ -93,27 +105,35 @@ impl Noise {
         self.mix_hash(&th);
         self.k.copy_from_slice(&out[64..]);
         self.n = 0;
+        self.cipher = None;
         out.zeroize();
     }
-    fn nonce(&mut self) -> [u8; 12] {
+    fn nonce(&mut self) -> Result<[u8; 12]> {
         // Chromium's Noise puts the counter in the FIRST four bytes, big-endian.
+        let next_n = self.n.checked_add(1).ok_or(Error::TooLarge)?;
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&self.n.to_be_bytes());
-        self.n += 1;
-        nonce
+        self.n = next_n;
+        Ok(nonce)
     }
-    fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Vec<u8> {
-        let nonce = self.nonce();
-        let c = Aes256Gcm::new_from_slice(&self.k).unwrap()
-            .encrypt((&nonce).into(), Payload { msg: plaintext, aad: &self.h })
-            .expect("AES-GCM seals any length we send");
+    fn cipher(&mut self) -> &Aes256Gcm {
+        let k = &self.k;
+        self.cipher.get_or_insert_with(|| Aes256Gcm::new(k.into()))
+    }
+    fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let nonce = self.nonce()?;
+        let aad = self.h;
+        let c = self.cipher()
+            .encrypt((&nonce).into(), Payload { msg: plaintext, aad: &aad })
+            .map_err(|_| Error::Crypto)?;
         self.mix_hash(&c);
-        c
+        Ok(c)
     }
     fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = self.nonce();
-        let p = Aes256Gcm::new_from_slice(&self.k).unwrap()
-            .decrypt((&nonce).into(), Payload { msg: ciphertext, aad: &self.h })
+        let nonce = self.nonce()?;
+        let aad = self.h;
+        let p = self.cipher()
+            .decrypt((&nonce).into(), Payload { msg: ciphertext, aad: &aad })
             .map_err(|_| Error::Crypto)?;
         self.mix_hash(ciphertext);
         Ok(p)
@@ -145,7 +165,7 @@ impl Initiator {
         let e = public_point(&ephemeral);
         noise.mix_hash(&e);
         noise.mix_key(&e);
-        let tag = noise.encrypt_and_hash(&[]);
+        let tag = noise.encrypt_and_hash(&[]).expect("AES-GCM seals empty payload at nonce 0");
         let mut msg = Vec::with_capacity(65 + tag.len());
         msg.extend_from_slice(&e);
         msg.extend_from_slice(&tag);
@@ -163,8 +183,11 @@ impl Initiator {
         self.noise.mix_key(&ecdh(&self.identity, &peer));
         let p = self.noise.decrypt_and_hash(&response[65..])?;
         if !p.is_empty() { return Err(Error::Malformed) }
-        let (write, read) = self.noise.split();
-        Ok(Session { crypter: Crypter::new(read, write), handshake_hash: self.noise.h })
+        let (mut write, mut read) = self.noise.split();
+        let crypter = Crypter::new(read, write);
+        read.zeroize();
+        write.zeroize();
+        Ok(Session { crypter, handshake_hash: self.noise.h })
     }
 }
 
@@ -187,20 +210,26 @@ pub fn respond(psk: &[u8; 32], initiator_identity: &Point, ephemeral: SecretKey,
     noise.mix_key(&e);
     noise.mix_key(&ecdh(&ephemeral, &peer));
     noise.mix_key(&ecdh(&ephemeral, &identity));
-    let tag = noise.encrypt_and_hash(&[]);
+    let tag = noise.encrypt_and_hash(&[])?;
     let mut out = Vec::with_capacity(RESPONSE_LEN);
     out.extend_from_slice(&e);
     out.extend_from_slice(&tag);
-    let (read, write) = noise.split();
-    Ok((Session { crypter: Crypter::new(read, write), handshake_hash: noise.h }, out))
+    let (mut read, mut write) = noise.split();
+    let crypter = Crypter::new(read, write);
+    read.zeroize();
+    write.zeroize();
+    Ok((Session { crypter, handshake_hash: noise.h }, out))
 }
 
 /// Frames after the handshake: AES-256-GCM, a counter nonce per direction, and padding to
 /// a multiple of 32 bytes (the last byte counts the zeros before it).
-pub struct Crypter { read: [u8; 32], write: [u8; 32], read_n: u32, write_n: u32 }
+pub struct Crypter { read: Aes256Gcm, write: Aes256Gcm, read_n: u32, write_n: u32 }
 
 impl Drop for Crypter {
-    fn drop(&mut self) { self.read.zeroize(); self.write.zeroize() }
+    fn drop(&mut self) {
+        zeroize_cipher(&mut self.read);
+        zeroize_cipher(&mut self.write);
+    }
 }
 
 const MAX_SEQUENCE: u32 = (1 << 24) - 1;
@@ -213,32 +242,50 @@ fn frame_nonce(n: u32) -> Result<[u8; 12]> {
 }
 
 impl Crypter {
-    pub fn new(read: [u8; 32], write: [u8; 32]) -> Crypter { Crypter { read, write, read_n: 0, write_n: 0 } }
+    pub fn new(read: [u8; 32], write: [u8; 32]) -> Crypter {
+        Crypter {
+            read: Aes256Gcm::new((&read).into()),
+            write: Aes256Gcm::new((&write).into()),
+            read_n: 0,
+            write_n: 0,
+        }
+    }
 
     pub fn encrypt(&mut self, message: &[u8]) -> Result<Vec<u8>> {
-        let padded_len = (message.len() + 1).div_ceil(32) * 32;
-        let mut padded = Vec::with_capacity(padded_len);
-        padded.extend_from_slice(message);
-        padded.resize(padded_len, 0);
-        padded[padded_len - 1] = (padded_len - message.len() - 1) as u8;
         let nonce = frame_nonce(self.write_n)?;
-        self.write_n += 1;
-        let c = Aes256Gcm::new_from_slice(&self.write).unwrap()
-            .encrypt((&nonce).into(), padded.as_slice())
-            .map_err(|_| Error::Crypto);
-        padded.zeroize();
-        c
+        let next_n = self.write_n.checked_add(1).ok_or(Error::TooLarge)?;
+        let padded_len = message.len().checked_add(1).ok_or(Error::TooLarge)?.div_ceil(32) * 32;
+        let total_len = padded_len.checked_add(16).ok_or(Error::TooLarge)?;
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(message);
+        out.resize(padded_len, 0);
+        out[padded_len - 1] = (padded_len - message.len() - 1) as u8;
+        let tag = self.write
+            .encrypt_in_place_detached((&nonce).into(), &[], &mut out)
+            .map_err(|_| {
+                out.zeroize();
+                Error::Crypto
+            })?;
+        out.extend_from_slice(&tag);
+        self.write_n = next_n;
+        Ok(out)
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
         let nonce = frame_nonce(self.read_n)?;
-        let mut p = Aes256Gcm::new_from_slice(&self.read).unwrap()
+        let next_n = self.read_n.checked_add(1).ok_or(Error::TooLarge)?;
+        let mut p = self.read
             .decrypt((&nonce).into(), ciphertext)
             .map_err(|_| Error::Crypto)?;
-        self.read_n += 1;
+        self.read_n = next_n;
         let pad = *p.last().ok_or(Error::Malformed)? as usize;
-        if pad + 1 > p.len() { return Err(Error::Malformed) }
-        p.truncate(p.len() - pad - 1);
+        if pad + 1 > p.len() {
+            p.zeroize();
+            return Err(Error::Malformed);
+        }
+        let msg_len = p.len() - pad - 1;
+        p[msg_len..].zeroize();
+        p.truncate(msg_len);
         Ok(p)
     }
 }
@@ -287,5 +334,23 @@ mod tests {
             assert!(b.decrypt(&c).is_err()); // a replay of the good frame fails too
             msg.push(i as u8);
         }
+    }
+
+    #[test]
+    fn nonce_overflow_is_rejected_without_wrapping() {
+        let mut a = Crypter::new([1; 32], [2; 32]);
+        let mut b = Crypter::new([2; 32], [1; 32]);
+        a.write_n = MAX_SEQUENCE;
+        b.read_n = MAX_SEQUENCE;
+        let ct = a.encrypt(b"last").unwrap();
+        assert_eq!(b.decrypt(&ct).unwrap(), b"last");
+        assert_eq!(a.encrypt(b"overflow"), Err(Error::TooLarge));
+        assert_eq!(b.decrypt(&ct), Err(Error::TooLarge));
+
+        let mut noise = Noise::new(Pattern::KNpsk0);
+        noise.n = u32::MAX - 1;
+        assert!(noise.nonce().is_ok());
+        assert_eq!(noise.nonce(), Err(Error::TooLarge));
+        assert_eq!(noise.n, u32::MAX);
     }
 }
