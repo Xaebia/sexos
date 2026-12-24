@@ -539,8 +539,21 @@ pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame)
         serial_println!("timer.tick.enter");
     }
     // One clock for the whole machine, kept by core 0.
-    let timekeeper = crate::core_local::CoreLocal::get().core_id == 0;
-    if timekeeper { TICKS.fetch_add(1, Ordering::Relaxed); }
+    // When IA32_TSC_DEADLINE is active, derive monotonic 1 ms ticks from TSC and keep
+    // TICKS synchronized via fetch_max so existing watchdogs (TRIAL_DEADLINE, DEADLINE)
+    // stay exact across tickless sleeps; re-arm the next local 1 ms tick before EOI.
+    let core_id = crate::core_local::CoreLocal::get().core_id;
+    let timekeeper = core_id == 0;
+    let now = if crate::tsc_deadline::available() {
+        let t = crate::tsc_deadline::ticks_now(crate::tsc_deadline::rdtsc_ordered());
+        if timekeeper { TICKS.fetch_max(t, Ordering::Relaxed); }
+        crate::tsc_deadline::arm_next_tick();
+        t
+    } else if timekeeper {
+        TICKS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        TICKS.load(Ordering::Relaxed)
+    };
     // Boot-phase guard: skip scheduler tick until SchedulerRunning.
     // Early LAPIC timer interrupts fire before userland PDs are spawned.
     // Accumulate TICKS harmlessly; defer sched.tick() until the boot
@@ -561,15 +574,14 @@ pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame)
             return;
         }
     }
-    let core_id = crate::core_local::CoreLocal::get().core_id;
     if timekeeper {
         crate::scheduler::poll_paging_exit_notifications();
-        crate::scheduler::poll_self_wait_deadlines(TICKS.load(Ordering::Relaxed));
-        crate::program_workers::poll(TICKS.load(Ordering::Relaxed));
+        crate::scheduler::poll_self_wait_deadlines(now);
+        crate::program_workers::poll(now);
         crate::console::tick();
-        if TICKS.load(Ordering::Relaxed) % 2048 == 0 { crate::scheduler::report_latency(); }
+        if now % 2048 == 0 { crate::scheduler::report_latency(); }
     }
-    if core_id == crate::smp::guest_core() { crate::program_records::poll(TICKS.load(Ordering::Relaxed)); }
+    if core_id == crate::smp::guest_core() { crate::program_records::poll(now); }
     reschedule(stack_frame);
 }
 
@@ -761,34 +773,7 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
         let current_ctx_ptr = if current_ptr.is_null() { core::ptr::null_mut() }
             else { &mut (*current_ptr).context as *mut crate::scheduler::TaskContext };
         if !current_ctx_ptr.is_null() {
-            let old_ctx = &mut *current_ctx_ptr;
-            let base = stack_frame as *const _ as *const u64;
-            old_ctx.rip = stack_frame.instruction_pointer.as_u64();
-            old_ctx.cs = stack_frame.code_segment.0 as u64;
-            old_ctx.rflags = stack_frame.cpu_flags.bits();
-            old_ctx.rsp = stack_frame.stack_pointer.as_u64();
-            old_ctx.ss = stack_frame.stack_segment.0 as u64;
-            old_ctx.r15 = *base.offset(-2);
-            old_ctx.r14 = *base.offset(-3);
-            old_ctx.r13 = *base.offset(-4);
-            old_ctx.r12 = *base.offset(-5);
-            old_ctx.r11 = *base.offset(-6);
-            old_ctx.r10 = *base.offset(-7);
-            old_ctx.r9  = *base.offset(-8);
-            old_ctx.r8  = *base.offset(-9);
-            old_ctx.rdi = *base.offset(-10);
-            old_ctx.rsi = *base.offset(-11);
-            old_ctx.rbp = *base.offset(-12);
-            old_ctx.rdx = *base.offset(-13);
-            old_ctx.rcx = *base.offset(-14);
-            old_ctx.rbx = *base.offset(-15);
-            old_ctx.rax = *base.offset(-16);
-            old_ctx.kstack_top = (base as u64) - 128;
-            old_ctx.pkru = if old_ctx.pd_ptr.is_null() {
-                0xFFFF_FFFFu64  // deny-all PKRU (all keys disabled) for broken task
-            } else {
-                (*old_ctx.pd_ptr).current_pkru_mask.load(core::sync::atomic::Ordering::Relaxed) as u64
-            };
+            save_user_frame(&mut *current_ctx_ptr, stack_frame);
         }
 
         if !current_ptr.is_null() {
