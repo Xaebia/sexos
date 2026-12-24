@@ -1,0 +1,29 @@
+# PR 1734: Kintsugi Sprint 1 (Seam 1) — Zero-trap PKU gates for sexdisplay text & sexfiles peek.
+# Verifies gate exports, live bulk-text gate activity from silk-shell -> sexdisplay, and zero crashes.
+name = "pr-1734"
+about = "Kintsugi S1 PKU gates: sexdisplay EXPORT_DISPLAY_TEXT and sexfiles EXPORT_FILES_PEEK"
+proof = "P18"
+
+[[step]]
+send = "hw display.gate.export"
+wait = 6
+expect = ['\[display\.gate\.export\] ok=1 status=0x0']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]']
+
+[[step]]
+send = "hw files.gate.peek.export"
+wait = 6
+expect = ['\[files\.gate\.peek\.export\] ok=1 status=0x0']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]']
+
+[[step]]
+send = "hw display.gate.text"
+wait = 6
+expect = ['\[display\.gate\.text\] side=(?:shell|display) calls=[1-9]\d* bytes=[1-9]\d*']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[gate\.unwind\]']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.|earlier start']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'this start, \d+ s in', 'sexdisplay', 'silk-shell', 'sexfiles', 'spindle']
