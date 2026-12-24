@@ -5,6 +5,7 @@ use sex_satin::{push, qmd, ring};
 
 const QMD_H: &str = include_str!("../nvidia-classes/clc7c0qmd.h");
 const COMPUTE_H: &str = include_str!("../nvidia-classes/clc7c0.h");
+const TEXTURE_H: &str = include_str!("../nvidia-classes/clc797tex.h");
 const GPFIFO_H: &str = include_str!("../nvidia-classes/clc56f.h");
 const USERMODE_H: &str = include_str!("../nvidia-classes/clc361.h");
 
@@ -77,6 +78,11 @@ fn compute_methods_match_nvidia() {
         ("OFFSET_OUT_UPPER", OFFSET_OUT_UPPER),
         ("OFFSET_OUT", OFFSET_OUT),
         ("LAUNCH_DMA", LAUNCH_DMA),
+        ("SET_TEX_SAMPLER_POOL_A", SET_TEX_SAMPLER_POOL_A),
+        ("SET_TEX_HEADER_POOL_A", SET_TEX_HEADER_POOL_A),
+        ("INVALIDATE_SAMPLER_CACHE_NO_WFI", INVALIDATE_SAMPLER_CACHE_NO_WFI),
+        ("INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI", INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI),
+        ("INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI", INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI),
         ("LOAD_INLINE_DATA", LOAD_INLINE_DATA),
         ("SET_SHADER_SHARED_MEMORY_WINDOW_A", SET_SHADER_SHARED_MEMORY_WINDOW_A),
         ("SET_SHADER_SHARED_MEMORY_WINDOW_B", SET_SHADER_SHARED_MEMORY_WINDOW_B),
@@ -152,4 +158,23 @@ fn copy_packet_matches_nvidia() {
         launch |= value(&format!("{name}_{setting}")) << shift;
     }
     assert_eq!(words[12], launch);
+}
+
+#[test]
+fn texture_headers_and_samplers_match_nvidia() {
+    use sex_satin::image;
+    for &(name, hi, lo) in image::HEADER_FIELDS {
+        let d = define(TEXTURE_H, &format!("NVC797_TEXHEAD_PITCH_{name}")).unwrap_or_else(|| panic!("{name} not in clc797tex.h"));
+        assert_eq!(mw(d), (hi, lo), "{name}");
+    }
+    for &(name, v) in image::HEADER_VALUES {
+        assert_eq!(num(define(TEXTURE_H, &format!("NVC797_TEXHEAD_PITCH_{name}")).unwrap_or_else(|| panic!("{name}"))), v as u64, "{name}");
+    }
+    for &(word, (name, hi, lo)) in image::SAMPLER_FIELDS {
+        let d = define(TEXTURE_H, &format!("NVC797_TEXSAMP{word}_{name}")).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(d.trim(), format!("{hi}:{lo}"), "TEXSAMP{word}_{name}");
+    }
+    for &(name, v) in image::SAMPLER_VALUES {
+        assert_eq!(num(define(TEXTURE_H, &format!("NVC797_{name}")).unwrap_or_else(|| panic!("{name}"))), v as u64, "{name}");
+    }
 }

@@ -451,7 +451,8 @@ jobs:
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-26.04' }}
-    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 60 || 30 }}
+    # 50 on GitHub runners: a cold setup (toolchain + QEMU tools) took 18 of 30 min on 12-24.
+    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 60 || 50 }}
     strategy:
       fail-fast: false
       matrix:
@@ -477,10 +478,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope != 'docs' && needs.changes.outputs.scope != 'mirror'
     runs-on: ubuntu-26.04
-    # 120: a build after a big change (or from an older cache) took 88 min on 12-18
-    # (Splicy Studio 34 min, sexgpu_nv 14 min). The build step stops at 105 so the
+    # 210: with no cache at all (GitHub evicted every target, FFmpeg and libc++ cache
+    # on 12-23) the build alone ran past 105 min. The build step stops at 195 so the
     # master target cache is still saved when it runs out of time.
-    timeout-minutes: 120
+    timeout-minutes: 210
     outputs:
       # The jobs that test this image run only when every gate runs.
       full: ${{ needs.changes.outputs.scope == 'full' }}
@@ -495,7 +496,7 @@ jobs:
       with:
         save-cache: "true"
     - name: Build and boot via single entrypoint (mandatory)
-      timeout-minutes: 105
+      timeout-minutes: 195
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
     - name: Scan built Ring-3 ELF64 binaries for forbidden WRPKRU opcodes
       run: python3 scripts/check_wrpkru_safety.py --allowlist sexos-kernel -q iso_root
@@ -644,6 +645,12 @@ jobs:
         bash scripts/selfbuild/build_sexbuild.sh "$RUNNER_TEMP/b6-tools/sexbuild" 2>&1 | tail -n 5
         python3 scripts/selfbuild/stage_program_tree.py \
           --work "$RUNNER_TEMP/b6-stage" --out "$RUNNER_TEMP/b6-tools/stage.tar" 2>&1 | tail -n 5
+    - name: Pack the whole source tree for a build on SexOS (manual runs only)
+      if: github.event_name == 'workflow_dispatch'
+      run: |
+        python3 scripts/selfbuild/stage_whole_tree.py \
+          --work "$RUNNER_TEMP/b8-tree-work" --out "$RUNNER_TEMP/b8-tree" 2>&1 | tail -n 5
+        rm -rf "$RUNNER_TEMP/b8-tree-work"
     - name: Keep the tools for a build on the x17 (manual runs only)
       if: github.event_name == 'workflow_dispatch'
       uses: actions/upload-artifact@v4
@@ -659,6 +666,7 @@ jobs:
           ${{ runner.temp }}/b6-tools/wild
           ${{ runner.temp }}/b6-tools/sexbuild
           ${{ runner.temp }}/b6-tools/stage.tar
+          ${{ runner.temp }}/b8-tree/tree-*.tar
     - name: SexOS builds and runs a std program (native cargo, rustc and wild)
       run: |
         # About 40 crates: minutes with KVM, far longer under emulation.
@@ -669,6 +677,11 @@ jobs:
         else
           echo "[selfbuild] no usable KVM with protection keys on this runner; emulating 4 cores"
         fi
+        # Manual runs with KVM go on to stages of the whole tree and time each one.
+        tree=()
+        if [ "${SEXOS_GATE_ACCEL:-}" = kvm ] && [ -d "$RUNNER_TEMP/b8-tree" ]; then
+          tree=(--tree "$RUNNER_TEMP/b8-tree")
+        fi
         timeout --signal=TERM --kill-after=1m 170m \
           python3 scripts/selfbuild/cargo_program_gate.py \
             --iso sexos-v1.0.0.iso \
@@ -678,6 +691,7 @@ jobs:
             --sexbuild "$RUNNER_TEMP/b6-tools/sexbuild" \
             --clang "$RUNNER_TEMP/b7-clang/clang" \
             --stage "$RUNNER_TEMP/b6-tools/stage.tar" \
+            "${tree[@]}" \
             --out "$RUNNER_TEMP/b6-cargo-program"
     - name: Preserve compiler and guest evidence
       if: always()
@@ -1969,7 +1983,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',recording,')
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    # Cold (no recording cache: it is saved only by master runs and GitHub evicts it
+    # when the 10 GB cache fills) this job needs ~2 h 20 min: FFmpeg, the decoder and
+    # the recording candidate all rebuild. 120 cancelled whole queue groups (12-23).
+    timeout-minutes: 210
     steps:
     - uses: actions/checkout@v4
       with:

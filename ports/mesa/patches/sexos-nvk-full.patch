@@ -1583,7 +1583,7 @@ index 0000000000000000000000000000000000000000..3124c31f5ff3a4a05e271446bed5ce51
 +
 +#endif
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..4d1df389db45e3964efe534307840bd8007296bb 100644
+index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b607f5eb58 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -73,6 +73,12 @@ nvk_files = files(
@@ -1612,7 +1612,7 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..4d1df389db45e3964efe534307840bd8
    'nvkmd/nvkmd.c',
    'nvkmd/nvkmd.h',
  )
-@@ -107,6 +107,35 @@ nvkcl_files = files(
+@@ -107,6 +107,37 @@ nvkcl_files = files(
    'cl/nvk_copy_indirect.cl',
  )
  
@@ -1625,6 +1625,8 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..4d1df389db45e3964efe534307840bd8
 +    'nvkmd/sexos/sexos_nvk_cache.c',
 +    'nvkmd/sexos/sexos_nvk_cache.h',
 +    'nvkmd/sexos/sexos_nvk_ctx.c',
++    'nvkmd/sexos/sexos_nvk_late.c',
++    'nvkmd/sexos/sexos_nvk_late.h',
 +    'nvkmd/sexos/sexos_nvk_mem.c',
 +    'nvkmd/sexos/sexos_nvk_pdx.c',
 +    'nvkmd/sexos/device_info_v2.c',
@@ -1648,7 +1650,7 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..4d1df389db45e3964efe534307840bd8
  nvk_entrypoints = custom_target(
    'nvk_entrypoints',
    input : [vk_entrypoints_gen, vk_api_xml],
-@@ -276,6 +305,13 @@ if with_platform_android
+@@ -276,6 +307,13 @@ if with_platform_android
    nvk_files += files('nvk_android.c')
  endif
  
@@ -1662,7 +1664,7 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..4d1df389db45e3964efe534307840bd8
  libnvk = static_library(
    'nvk',
    [
-@@ -285,15 +321,66 @@ libnvk = static_library(
+@@ -285,15 +323,67 @@ libnvk = static_library(
      nvk_files,
      nvk_rust_h,
      nvkcl,
@@ -1708,9 +1710,10 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..4d1df389db45e3964efe534307840bd8
 +  # draw is Stage N3 (3D C797 triangle), window is Stage N4 (live Silk Shell),
 +  # scene is a heavier 3D run, swapchain draws through VkSurfaceKHR/VkSwapchainKHR,
 +  # rayquery traces the Rays House scene with VK_KHR_ray_query, rtpipe runs
-+  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores.
++  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores,
++  # speed measures math and copies, late steers queued frames.
 +  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery',
-+                   'rtpipe', 'ttu', 'speed']
++                   'rtpipe', 'ttu', 'speed', 'late']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],

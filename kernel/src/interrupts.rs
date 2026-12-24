@@ -525,51 +525,46 @@ unsafe fn end_user_fault(stack_frame: &mut InterruptStackFrame, vector: u64, err
 pub extern "C" fn timer_interrupt_handler(stack_frame: &mut InterruptStackFrame) {
     // Runtime reachability proof v1: unconditional unbudgeted marker.
     // Fires on every timer interrupt to prove LAPIC → IDT → handler path.
-    unsafe {
-        static mut TIMER_FIRE_COUNT: u64 = 0;
-        TIMER_FIRE_COUNT += 1;
-        if TIMER_FIRE_COUNT <= 5 {
-            serial_println!("timer.fire.count={}", TIMER_FIRE_COUNT);
-        }
-    }
-    if TIMER_TICK_LOG_BUDGET
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
-        .is_ok()
-    {
+    static TIMER_FIRE_COUNT: AtomicU64 = AtomicU64::new(0);
+    let fire_n = TIMER_FIRE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if fire_n <= 5 { serial_println!("timer.fire.count={fire_n}"); }
+    if TIMER_TICK_LOG_BUDGET.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).is_ok() {
         serial_println!("timer.tick.enter");
     }
     // One clock for the whole machine, kept by core 0.
-    let timekeeper = crate::core_local::CoreLocal::get().core_id == 0;
-    if timekeeper { TICKS.fetch_add(1, Ordering::Relaxed); }
-    // Boot-phase guard: skip scheduler tick until SchedulerRunning.
-    // Early LAPIC timer interrupts fire before userland PDs are spawned.
-    // Accumulate TICKS harmlessly; defer sched.tick() until the boot
-    // controller advances past SchedulerArmed.
-    unsafe {
-        if (crate::ipc::BOOT_CONTROLLER.phase() as u8)
-            < (crate::ipc::BootPhase::SchedulerRunning as u8)
-        {
-            static mut TICK_DEFER_BUDGET: u32 = 8;
-            if TICK_DEFER_BUDGET > 0 {
-                TICK_DEFER_BUDGET -= 1;
-                serial_println!(
-                    "[timer.tick.defer] reason=scheduler_not_running phase={}",
-                    crate::ipc::BOOT_CONTROLLER.phase() as u8
-                );
-            }
-            send_eoi();
-            return;
-        }
-    }
+    // When IA32_TSC_DEADLINE is active, derive monotonic 1 ms ticks from TSC and keep
+    // TICKS synchronized via read-first fetch_max across all cores so existing watchdogs
+    // (TRIAL_DEADLINE, DEADLINE) stay exact even when core 0 sleeps ticklessly; re-arm 1 ms tick.
     let core_id = crate::core_local::CoreLocal::get().core_id;
+    let timekeeper = core_id == 0;
+    let now = if crate::tsc_deadline::available() {
+        let t = crate::tsc_deadline::ticks_now(crate::tsc_deadline::rdtsc_ordered());
+        if t > TICKS.load(Ordering::Relaxed) { TICKS.fetch_max(t, Ordering::Relaxed); }
+        crate::tsc_deadline::arm_next_tick();
+        t
+    } else if timekeeper {
+        TICKS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        TICKS.load(Ordering::Relaxed)
+    };
+    // Boot-phase guard: skip scheduler tick until SchedulerRunning.
+    let phase = unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 };
+    if phase < (crate::ipc::BootPhase::SchedulerRunning as u8) {
+        static TICK_DEFER_BUDGET: AtomicU32 = AtomicU32::new(8);
+        if TICK_DEFER_BUDGET.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)).is_ok() {
+            serial_println!("[timer.tick.defer] reason=scheduler_not_running phase={phase}");
+        }
+        unsafe { send_eoi(); }
+        return;
+    }
     if timekeeper {
         crate::scheduler::poll_paging_exit_notifications();
-        crate::scheduler::poll_self_wait_deadlines(TICKS.load(Ordering::Relaxed));
-        crate::program_workers::poll(TICKS.load(Ordering::Relaxed));
+        crate::scheduler::poll_self_wait_deadlines(now);
+        crate::program_workers::poll(now);
         crate::console::tick();
-        if TICKS.load(Ordering::Relaxed) % 2048 == 0 { crate::scheduler::report_latency(); }
+        if now % 2048 == 0 { crate::scheduler::report_latency(); }
     }
-    if core_id == crate::smp::guest_core() { crate::program_records::poll(TICKS.load(Ordering::Relaxed)); }
+    if core_id == crate::smp::guest_core() { crate::program_records::poll(now); }
     reschedule(stack_frame);
 }
 
@@ -651,42 +646,19 @@ fn reschedule(stack_frame: &mut InterruptStackFrame) {
 
 /// Saves a user frame the timer stub pushed into `old_ctx`: the IRET frame, the
 /// registers above it, and the domain's PKRU.
-unsafe fn save_user_frame(old_ctx: &mut crate::scheduler::TaskContext, stack_frame: &InterruptStackFrame) {
-            let base = stack_frame as *const _ as *const u64;
-            old_ctx.rip = stack_frame.instruction_pointer.as_u64();
-            old_ctx.cs = stack_frame.code_segment.0 as u64;
-            old_ctx.rflags = stack_frame.cpu_flags.bits();
-            old_ctx.rsp = stack_frame.stack_pointer.as_u64();
-            old_ctx.ss = stack_frame.stack_segment.0 as u64;
-            old_ctx.r15 = *base.offset(-2);
-            old_ctx.r14 = *base.offset(-3);
-            old_ctx.r13 = *base.offset(-4);
-            old_ctx.r12 = *base.offset(-5);
-            old_ctx.r11 = *base.offset(-6);
-            old_ctx.r10 = *base.offset(-7);
-            old_ctx.r9  = *base.offset(-8);
-            old_ctx.r8  = *base.offset(-9);
-            old_ctx.rdi = *base.offset(-10);
-            old_ctx.rsi = *base.offset(-11);
-            old_ctx.rbp = *base.offset(-12);
-            old_ctx.rdx = *base.offset(-13);
-            old_ctx.rcx = *base.offset(-14);
-            old_ctx.rbx = *base.offset(-15);
-            old_ctx.rax = *base.offset(-16);
-            // kstack_top = top of stub's GPR push (where rax sits).
-            // Both forged (Task::new) and saved stacks have 16 qwords
-            // above IRET frame (15 GPRs + 1 dummy).  switch_to loads
-            // this and does add rsp, 128 before iretq.
-            old_ctx.kstack_top = (base as u64) - 128;
-            // Read PKRU from the PD's stored mask (rdpkru would return 0
-            // in God Mode inside this handler).
-            // pp-2026-05-25: guard null pd_ptr to prevent cascading #PF on broken tasks
-            old_ctx.pkru = if old_ctx.pd_ptr.is_null() {
-                0xFFFF_FFFFu64  // deny-all PKRU (all keys disabled) for broken task
-            } else {
-                (*old_ctx.pd_ptr).current_pkru_mask.load(core::sync::atomic::Ordering::Relaxed) as u64
-            };
-        }
+unsafe fn save_user_frame(c: &mut crate::scheduler::TaskContext, f: &InterruptStackFrame) {
+    let base = f as *const _ as *const u64;
+    let r = |n: isize| *base.offset(-n);
+    (c.rip, c.cs) = (f.instruction_pointer.as_u64(), f.code_segment.0 as u64);
+    (c.rsp, c.ss) = (f.stack_pointer.as_u64(), f.stack_segment.0 as u64);
+    (c.rflags, c.kstack_top) = (f.cpu_flags.bits(), (base as u64) - 128);
+    (c.r15, c.r14, c.r13, c.r12, c.r11) = (r(2), r(3), r(4), r(5), r(6));
+    (c.r10, c.r9, c.r8, c.rdi, c.rsi) = (r(7), r(8), r(9), r(10), r(11));
+    (c.rbp, c.rdx, c.rcx, c.rbx, c.rax) = (r(12), r(13), r(14), r(15), r(16));
+    // pp-2026-05-25: guard null pd_ptr to prevent cascading #PF on broken tasks
+    let m = c.pd_ptr.as_ref().map_or(u32::MAX, |p| p.current_pkru_mask.load(Ordering::Relaxed));
+    c.pkru = m as u64;
+}
 
 /// Kernel-mode halt loop. Redirect faulted user tasks here so IRETQ
 /// never returns to the faulting RIP (which causes immediate re-fault).
@@ -761,34 +733,7 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
         let current_ctx_ptr = if current_ptr.is_null() { core::ptr::null_mut() }
             else { &mut (*current_ptr).context as *mut crate::scheduler::TaskContext };
         if !current_ctx_ptr.is_null() {
-            let old_ctx = &mut *current_ctx_ptr;
-            let base = stack_frame as *const _ as *const u64;
-            old_ctx.rip = stack_frame.instruction_pointer.as_u64();
-            old_ctx.cs = stack_frame.code_segment.0 as u64;
-            old_ctx.rflags = stack_frame.cpu_flags.bits();
-            old_ctx.rsp = stack_frame.stack_pointer.as_u64();
-            old_ctx.ss = stack_frame.stack_segment.0 as u64;
-            old_ctx.r15 = *base.offset(-2);
-            old_ctx.r14 = *base.offset(-3);
-            old_ctx.r13 = *base.offset(-4);
-            old_ctx.r12 = *base.offset(-5);
-            old_ctx.r11 = *base.offset(-6);
-            old_ctx.r10 = *base.offset(-7);
-            old_ctx.r9  = *base.offset(-8);
-            old_ctx.r8  = *base.offset(-9);
-            old_ctx.rdi = *base.offset(-10);
-            old_ctx.rsi = *base.offset(-11);
-            old_ctx.rbp = *base.offset(-12);
-            old_ctx.rdx = *base.offset(-13);
-            old_ctx.rcx = *base.offset(-14);
-            old_ctx.rbx = *base.offset(-15);
-            old_ctx.rax = *base.offset(-16);
-            old_ctx.kstack_top = (base as u64) - 128;
-            old_ctx.pkru = if old_ctx.pd_ptr.is_null() {
-                0xFFFF_FFFFu64  // deny-all PKRU (all keys disabled) for broken task
-            } else {
-                (*old_ctx.pd_ptr).current_pkru_mask.load(core::sync::atomic::Ordering::Relaxed) as u64
-            };
+            save_user_frame(&mut *current_ctx_ptr, stack_frame);
         }
 
         if !current_ptr.is_null() {

@@ -44,6 +44,18 @@ impl Root {
         Ok(())
     }
 
+    /// The handle of an image, a combined image sampler, or an image and sampler pair
+    /// ([`crate::image::handle`]) in its root-table slot.
+    pub fn set_image(&mut self, slot: u32, handle: u32) -> Result<(), Error> {
+        if slot >= abi::MAX_BINDINGS {
+            return Err(Error::Binding);
+        }
+        let o = (abi::BUFFERS as usize + 8 * slot as usize) / 4;
+        self.0[o] = handle;
+        self.0[o + 1] = 0;
+        Ok(())
+    }
+
     /// `vkCmdPushConstants`.
     pub fn set_push(&mut self, offset: u32, data: &[u32]) -> Result<(), Error> {
         if offset % 4 != 0 || offset as usize + data.len() * 4 > abi::PUSH_MAX as usize {

@@ -41,25 +41,23 @@ fn pci_ecam(address: PciAddress, offset: u16) -> Option<usize> {
     let r = regions.iter().find(|r| r.segment == address.segment() && (r.bus_start..=r.bus_end).contains(&address.bus()))?;
     Some(r.phys_addr + (((address.bus() - r.bus_start) as usize) << 20 | (address.device() as usize) << 15 | (address.function() as usize) << 12) + offset as usize)
 }
+fn pci_mask(bytes: u8) -> u32 {
+    match bytes { 0 => 0, 1 => 0xFF, 2 => 0xFFFF, _ => u32::MAX }
+}
 fn pci_read(address: PciAddress, offset: u16, bytes: u8) -> u32 {
-    if let Some(at) = pci_ecam(address, offset) {
-        return unsafe { match bytes { 1 => phys::<u8>(at).read_volatile() as u32, 2 => phys::<u16>(at).read_volatile() as u32, _ => phys::<u32>(at).read_volatile() } };
-    }
+    if bytes == 0 { return 0; }
+    if let Some(at) = pci_ecam(address, offset) { return unsafe { mmio_read(at, bytes) as u32 }; }
     if address.segment() != 0 || offset >= 256 { return u32::MAX; }
     // Legacy config ports only through the HAL's locked accessor.
     let word = unsafe { crate::hal::pci::pci_config_read(address.bus(), address.device(), address.function(), (offset & 0xFC) as u8) };
-    let shift = (offset & 3) * 8;
-    match bytes { 1 => (word >> shift) & 0xFF, 2 => (word >> shift) & 0xFFFF, _ => word }
+    (word >> ((offset & 3) * 8)) & pci_mask(bytes)
 }
 fn pci_write(address: PciAddress, offset: u16, bytes: u8, value: u32) {
-    if let Some(at) = pci_ecam(address, offset) {
-        unsafe { match bytes { 1 => phys::<u8>(at).write_volatile(value as u8), 2 => phys::<u16>(at).write_volatile(value as u16), _ => phys::<u32>(at).write_volatile(value) } }
-        return;
-    }
+    if bytes == 0 { return; }
+    if let Some(at) = pci_ecam(address, offset) { unsafe { mmio_write(at, bytes, value as u64) }; return; }
     if address.segment() != 0 || offset >= 256 { return; }
     let (b, d, f, at) = (address.bus(), address.device(), address.function(), (offset & 0xFC) as u8);
-    let shift = (offset & 3) * 8;
-    let mask = match bytes { 1 => 0xFFu32, 2 => 0xFFFF, _ => u32::MAX };
+    let (shift, mask) = ((offset & 3) * 8, pci_mask(bytes));
     unsafe {
         let old = if bytes == 4 { 0 } else { crate::hal::pci::pci_config_read(b, d, f, at) };
         crate::hal::pci::pci_config_write(b, d, f, at, (old & !(mask << shift)) | ((value & mask) << shift));
@@ -134,7 +132,13 @@ unsafe fn mmio_write(a: usize, bytes: u8, v: u64) {
 }
 
 fn gas_bytes(g: &GenericAddress) -> u8 {
-    match g.access_size { 1 => 1, 2 => 2, 3 => 4, 4 => 8, _ => match g.bit_width { 0..=8 => 1, 9..=16 => 2, 17..=32 => 4, _ => 8 } }
+    match g.access_size {
+        1..=4 => 1 << (g.access_size - 1),
+        _ => match g.bit_width { 0..=8 => 1, 9..=16 => 2, 17..=32 => 4, _ => 8 },
+    }
+}
+fn gas_pci(g: &GenericAddress) -> PciAddress {
+    PciAddress::new(0, 0, (g.address >> 32) as u8, (g.address >> 16) as u8)
 }
 fn gas_read(g: &GenericAddress) -> Option<u64> {
     if g.address == 0 { return None; }
@@ -143,7 +147,7 @@ fn gas_read(g: &GenericAddress) -> Option<u64> {
         match g.address_space {
             AddressSpace::SystemIo => io_read(g.address as u16, bytes),
             AddressSpace::SystemMemory => mmio_read(g.address as usize, bytes),
-            AddressSpace::PciConfigSpace => pci_read(PciAddress::new(0, 0, (g.address >> 32) as u8, (g.address >> 16) as u8), g.address as u16, bytes.min(4)) as u64,
+            AddressSpace::PciConfigSpace => pci_read(gas_pci(g), g.address as u16, bytes.min(4)) as u64,
             _ => return None,
         }
     })
@@ -155,7 +159,7 @@ fn gas_write(g: &GenericAddress, v: u64) -> bool {
         match g.address_space {
             AddressSpace::SystemIo => io_write(g.address as u16, bytes, v),
             AddressSpace::SystemMemory => mmio_write(g.address as usize, bytes, v),
-            AddressSpace::PciConfigSpace => pci_write(PciAddress::new(0, 0, (g.address >> 32) as u8, (g.address >> 16) as u8), g.address as u16, bytes.min(4), v as u32),
+            AddressSpace::PciConfigSpace => pci_write(gas_pci(g), g.address as u16, bytes.min(4), v as u32),
             _ => return false,
         }
     }
@@ -163,13 +167,12 @@ fn gas_write(g: &GenericAddress, v: u64) -> bool {
 }
 /// A sub-register of a block: `bytes` wide at `offset`.
 fn gas_part(g: &GenericAddress, offset: u64, bytes: u8) -> GenericAddress {
-    GenericAddress { address_space: g.address_space, bit_width: bytes * 8, bit_offset: 0, access_size: match bytes { 1 => 1, 2 => 2, _ => 3 }, address: g.address + offset }
+    GenericAddress { address_space: g.address_space, bit_width: bytes * 8, bit_offset: 0, access_size: bytes.min(3), address: g.address + offset }
 }
-fn gas_label(g: &Option<GenericAddress>) -> (&'static str, u64) {
-    match g {
-        None => ("none", 0),
-        Some(g) => (match g.address_space { AddressSpace::SystemIo => "io", AddressSpace::SystemMemory => "mmio", AddressSpace::PciConfigSpace => "pci", _ => "other" }, g.address),
-    }
+fn gas_label(g: Option<&GenericAddress>) -> (&'static str, u64) {
+    let Some(g) = g else { return ("none", 0) };
+    let k = match g.address_space { AddressSpace::SystemIo => "io", AddressSpace::SystemMemory => "mmio", AddressSpace::PciConfigSpace => "pci", _ => "other" };
+    (k, g.address)
 }
 
 // ── What the tables say ────────────────────────────────────────────────────
@@ -183,7 +186,6 @@ struct Fixed {
     pm1b_cnt: Option<GenericAddress>,
     sleep_cnt: Option<GenericAddress>,
     reset: Option<(GenericAddress, u8)>,
-    gpe: [(Option<GenericAddress>, u8); 2],
     sci: u16,
     hw_reduced: bool,
     power_button_fixed: bool,
@@ -292,29 +294,36 @@ static SMBIOS_COPY: spin::Once<Vec<u8>> = spin::Once::new();
 /// the HHDM may leave out.
 fn firmware_bytes(address: u64, length: usize) -> Option<Vec<u8>> {
     if length == 0 || memory_refused(address, length as u64, false) { return None; }
-    if mapped(address) && mapped(address + length as u64 - 1) {
-        return Some((0..length).map(|i| unsafe { phys::<u8>(address as usize + i).read_volatile() }).collect());
-    }
-    use x86_64::structures::paging::PageTableFlags as F;
-    let base = address & !0xFFF;
-    let bytes = ((address + length as u64 + 0xFFF) & !0xFFF) - base;
-    let va = crate::memory::va_allocator::allocate_va(bytes as usize)?;
-    let ok = crate::memory::manager::GLOBAL_VAS.lock().as_mut()
-        .map(|vas| vas.map_physical_range(x86_64::VirtAddr::new(va), base, bytes, F::PRESENT | F::NO_EXECUTE, 0).is_ok()).unwrap_or(false);
-    if !ok { return None; }
-    let at = va + (address - base);
-    Some((0..length).map(|i| unsafe { core::ptr::read_volatile((at + i as u64) as *const u8) }).collect())
+    let src = if mapped(address) && mapped(address + length as u64 - 1) {
+        HHDM.load(Ordering::Relaxed) + address
+    } else {
+        use x86_64::structures::paging::PageTableFlags as F;
+        let base = address & !0xFFF;
+        let bytes = ((address + length as u64 + 0xFFF) & !0xFFF) - base;
+        let va = crate::memory::va_allocator::allocate_va(bytes as usize)?;
+        let ok = crate::memory::manager::GLOBAL_VAS.lock().as_mut()
+            .is_some_and(|v| v.map_physical_range(x86_64::VirtAddr::new(va), base, bytes, F::PRESENT | F::NO_EXECUTE, 0).is_ok());
+        if !ok { return None; }
+        va + (address - base)
+    };
+    Some((0..length).map(|i| unsafe { core::ptr::read_volatile((src + i as u64) as *const u8) }).collect())
 }
 
 /// Copies the SMBIOS structure table found from Limine's entry point.
 fn smbios_copy() -> Option<u32> {
     let r = crate::SMBIOS_REQUEST.response()?;
     let hhdm = HHDM.load(Ordering::Relaxed);
-    let phys_of = |p: u64| if p >= hhdm { p - hhdm } else { p };
+    let phys_of = |p: u64| p.checked_sub(hhdm).unwrap_or(p);
+    let le32 = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
     let (e64, e32) = (r.entry_64 as u64, r.entry_32 as u64);
-    let found = if e64 != 0 { firmware_bytes(phys_of(e64), 24).filter(|b| &b[..5] == b"_SM3_").map(|b| (u64::from_le_bytes(b[16..24].try_into().unwrap()), u32::from_le_bytes(b[12..16].try_into().unwrap()), b[7], b[8])) } else { None }
-        .or_else(|| if e32 != 0 { firmware_bytes(phys_of(e32), 31).filter(|b| &b[..4] == b"_SM_").map(|b| (u32::from_le_bytes(b[24..28].try_into().unwrap()) as u64, u16::from_le_bytes([b[22], b[23]]) as u32, b[6], b[7])) } else { None });
-    let (address, length, major, minor) = found?;
+    let found = if let Some(b) = (e64 != 0).then(|| firmware_bytes(phys_of(e64), 24)).flatten().filter(|b| &b[..5] == b"_SM3_") {
+        (u64::from_le_bytes(b[16..24].try_into().unwrap()), le32(&b[12..16]), b[7], b[8])
+    } else if let Some(b) = (e32 != 0).then(|| firmware_bytes(phys_of(e32), 31)).flatten().filter(|b| &b[..4] == b"_SM_") {
+        (le32(&b[24..28]) as u64, u16::from_le_bytes([b[22], b[23]]) as u32, b[6], b[7])
+    } else {
+        return None;
+    };
+    let (address, length, major, minor) = found;
     let copy = firmware_bytes(address, length.min(64 * 1024) as usize);
     serial_println!("[acpi.smbios] version={}.{} table={:#x} length={} readable={}", major, minor, address, length, copy.is_some() as u8);
     let copy = copy?;
@@ -326,18 +335,15 @@ fn smbios_copy() -> Option<u32> {
 fn fw_table(index: u64, offset: u64) -> [u64; 5] {
     let Some(&(address, length, signature)) = TABLES.get().and_then(|t| t.get(index as usize)) else { return [w::INVALID, 0, 0, 0, 0] };
     let copy = (signature == u32::from_le_bytes(*b"SMBI")).then(|| SMBIOS_COPY.get()).flatten();
-    let mut words = [0u64; 3];
-    for (i, word) in words.iter_mut().enumerate() {
-        let mut bytes = [0u8; 8];
-        for (j, b) in bytes.iter_mut().enumerate() {
-            let at = offset + (i * 8 + j) as u64;
-            if at < length as u64 {
-                *b = match copy { Some(c) => c[at as usize], None => unsafe { phys::<u8>((address + at) as usize).read_volatile() } };
-            }
+    let mut buf = [0u8; 24];
+    for (k, b) in buf.iter_mut().enumerate() {
+        let at = offset + k as u64;
+        if at < length as u64 {
+            *b = match copy { Some(c) => c[at as usize], None => unsafe { phys::<u8>((address + at) as usize).read_volatile() } };
         }
-        *word = u64::from_le_bytes(bytes);
     }
-    [w::OK, length as u64 | (signature as u64) << 32, words[0], words[1], words[2]]
+    let word = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap());
+    [w::OK, length as u64 | (signature as u64) << 32, word(0), word(1), word(2)]
 }
 fn fw_io(arg: u64, value: u64) -> [u64; 5] {
     let (port, write) = (arg as u16, (arg >> 24) & 1 != 0);
@@ -411,7 +417,7 @@ fn this_core() -> u32 {
 // ── CPU performance and idle ───────────────────────────────────────────────
 
 /// MWAIT states by exit latency (`sex_idle::Table`), written once at boot by `fw_idle`;
-/// packed for the idle path, which reads them without a lock.
+/// packed for the lock-free idle path (`hint | latency_us << 8 | kind << 40`).
 static IDLE_STATES: spin::Mutex<sex_idle::Table> = spin::Mutex::new(sex_idle::Table::new());
 static IDLE_PACKED: [AtomicU64; sex_idle::MAX] = [const { AtomicU64::new(0) }; sex_idle::MAX];
 static IDLE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -426,14 +432,14 @@ static MONITOR_LINES: [Line; 64] = [const { Line([const { AtomicU64::new(0) }; 8
 
 fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult { unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) } }
 fn max_leaf() -> u32 { cpuid(0, 0).eax }
-fn max_ext_leaf() -> u32 { cpuid(0x8000_0000, 0).eax }
+unsafe fn rdmsr(msr: u32) -> u64 { unsafe { x86_64::registers::model_specific::Msr::new(msr).read() } }
+unsafe fn wrmsr(msr: u32, v: u64) { unsafe { x86_64::registers::model_specific::Msr::new(msr).write(v) } }
 
 /// Each core's highest performance level (HWP or CPPC capabilities), 0 if unknown.
 /// Cores that boost higher (AMD preferred cores, Intel Turbo Boost Max) rank first.
 static HIGHEST_PERF: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 pub fn highest_perf(core: u32) -> u8 { HIGHEST_PERF.get(core as usize).map_or(0, |p| p.load(Ordering::Acquire)) }
-fn note_highest(highest: u64) {
-    let core = crate::core_local::CoreLocal::get().core_id as usize;
+fn note_highest(core: usize, highest: u64) {
     if let Some(p) = HIGHEST_PERF.get(core) { p.store(highest as u8, Ordering::Release); }
 }
 fn record_phys_core(core: usize) {
@@ -444,7 +450,6 @@ fn record_phys_core(core: usize) {
 
 /// Hands frequency choice to the CPU: Intel HWP or AMD CPPC, balanced bias. Per core.
 pub fn cpu_init_local() -> u64 {
-    use x86_64::registers::model_specific::Msr;
     let core = crate::core_local::CoreLocal::get().core_id as usize;
     record_phys_core(core);
     let mut flags = 0;
@@ -452,48 +457,37 @@ pub fn cpu_init_local() -> u64 {
         let eax = cpuid(6, 0).eax;
         if eax & (1 << 7) != 0 {
             unsafe {
-                Msr::new(0x770).write(1); // IA32_PM_ENABLE
-                let caps = Msr::new(0x771).read();
+                wrmsr(0x770, 1); // IA32_PM_ENABLE
+                let caps = rdmsr(0x771);
                 let (highest, lowest) = (caps & 0xFF, (caps >> 24) & 0xFF);
-                note_highest(highest);
+                note_highest(core, highest);
                 let has_epp = eax & (1 << 10) != 0;
-                let epp = if has_epp { (PROFILE_EPP[PROFILE.load(Ordering::Relaxed) as usize % 3] as u64) << 24 } else { 0 };
-                Msr::new(0x774).write(lowest | highest << 8 | epp); // IA32_HWP_REQUEST, desired = auto
+                let epp = if has_epp { current_epp() << 24 } else { 0 };
+                wrmsr(0x774, lowest | highest << 8 | epp); // IA32_HWP_REQUEST, desired = auto
                 if has_epp { EPP_MSR.store(0x774, Ordering::Relaxed); }
             }
             flags |= w::HWP;
         }
     }
-    if flags == 0 && max_ext_leaf() >= 0x8000_0008 && cpuid(0x8000_0008, 0).ebx & (1 << 27) != 0 {
+    if flags == 0 && cpuid(0x8000_0000, 0).eax >= 0x8000_0008 && cpuid(0x8000_0008, 0).ebx & (1 << 27) != 0 {
         unsafe {
-            Msr::new(0xC001_02B1).write(1); // CPPC_ENABLE
-            let caps = Msr::new(0xC001_02B0).read();
+            wrmsr(0xC001_02B1, 1); // CPPC_ENABLE
+            let caps = rdmsr(0xC001_02B0);
             let (highest, lowest) = ((caps >> 24) & 0xFF, caps & 0xFF);
-            note_highest(highest);
-            // Asleep, every core prefers energy whatever the profile.
-    let epp = if SLEEPING.load(Ordering::Relaxed) { 0xFF } else { PROFILE_EPP[PROFILE.load(Ordering::Relaxed) as usize % 3] as u64 };
-            Msr::new(0xC001_02B3).write(highest | lowest << 8 | epp << 24); // max, min, desired auto, EPP
+            note_highest(core, highest);
+            wrmsr(0xC001_02B3, highest | lowest << 8 | current_epp() << 24);
             EPP_MSR.store(0xC001_02B3, Ordering::Relaxed);
         }
         flags |= w::CPPC;
     }
     if is_intel_tigerlake() {
-        let mut msr = Msr::new(0xE2);
-        let v = unsafe { msr.read() };
+        let v = unsafe { rdmsr(0xE2) };
         let (limit, locked, demote) = (v & 0xF, (v >> 15) & 1, (v >> 25) & 0xF);
         let after = if locked == 0 && limit < 0x8 {
-            unsafe {
-                msr.write((v & !0xFu64) | 0x8);
-                msr.read()
-            }
-        } else {
-            v
-        };
+            unsafe { wrmsr(0xE2, (v & !0xFu64) | 0x8); rdmsr(0xE2) }
+        } else { v };
         if core == 0 {
-            serial_println!(
-                "[acpi.pkg_cst] raw={:#x} limit={} locked={} demote={:#x} after={:#x}",
-                v, limit, locked, demote, after
-            );
+            serial_println!("[acpi.pkg_cst] raw={:#x} limit={} locked={} demote={:#x} after={:#x}", v, limit, locked, demote, after);
         }
     }
     flags
@@ -509,6 +503,9 @@ static PROFILE: AtomicU8 = AtomicU8::new(w::PROFILE_BALANCED);
 static EPP_MSR: AtomicU32 = AtomicU32::new(0);
 static PROFILE_EPOCH: AtomicU32 = AtomicU32::new(0);
 static PROFILE_APPLIED: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+fn current_epp() -> u64 {
+    if SLEEPING.load(Ordering::Relaxed) { 0xFF } else { PROFILE_EPP[PROFILE.load(Ordering::Relaxed) as usize % 3] as u64 }
+}
 /// Writes the current profile's preference on this core, once per change.
 fn profile_apply_local() {
     let epoch = PROFILE_EPOCH.load(Ordering::Acquire);
@@ -516,12 +513,7 @@ fn profile_apply_local() {
     if slot.swap(epoch, Ordering::AcqRel) == epoch { return; }
     let msr = EPP_MSR.load(Ordering::Relaxed);
     if msr == 0 { return; }
-    let epp = PROFILE_EPP[PROFILE.load(Ordering::Relaxed) as usize % 3] as u64;
-    unsafe {
-        let mut m = x86_64::registers::model_specific::Msr::new(msr);
-        let v = m.read();
-        m.write(v & !(0xFF << 24) | epp << 24);
-    }
+    unsafe { wrmsr(msr, (rdmsr(msr) & !(0xFF << 24)) | current_epp() << 24); }
 }
 fn set_profile(p: u8) -> [u64; 5] {
     if p > w::PROFILE_SAVER { return [w::INVALID, 0, 0, 0, 0]; }
@@ -546,8 +538,9 @@ pub fn idle() {
     }
     let before = crate::apic::until_tick_us();
     let limit = PROFILE_IDLE_LIMIT_US[PROFILE.load(Ordering::Relaxed) as usize % 3];
-    let pick = if t.is_empty() { None } else { sex_idle::choose(&t, &IDLE_HISTORY[core].lock(), before, limit) };
+    let pick = (!t.is_empty()).then(|| sex_idle::choose(&t, &IDLE_HISTORY[core].lock(), before, limit)).flatten();
     IDLE_USAGE[core][pick.map_or(0, |i| i + 1)].fetch_add(1, Ordering::Relaxed);
+    // Phase 3 hook point: `tsc_deadline::arm_before_idle(...)` plugs in cleanly before entry.
     match pick {
         None => x86_64::instructions::interrupts::enable_and_hlt(),
         Some(i) => {
@@ -558,17 +551,15 @@ pub fn idle() {
             }
         }
     }
-    // The timer is periodic: a later reading above the earlier one means the tick came.
     let after = crate::apic::until_tick_us();
+    crate::tsc_deadline::ensure_tick_armed();
     let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
     IDLE_HISTORY[core].lock().record(slept);
     if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }
     if is_intel_tigerlake() {
-        use x86_64::registers::model_specific::Msr;
-        let (c3, c6, c7) = unsafe { (Msr::new(0x3FC).read(), Msr::new(0x3FD).read(), Msr::new(0x3FE).read()) };
-        CORE_RESIDENCY[core][0].store(c3, Ordering::Relaxed);
-        CORE_RESIDENCY[core][1].store(c6, Ordering::Relaxed);
-        CORE_RESIDENCY[core][2].store(c7, Ordering::Relaxed);
+        for (slot, msr) in CORE_RESIDENCY[core].iter().zip([0x3FCu32, 0x3FD, 0x3FE]) {
+            slot.store(unsafe { rdmsr(msr) }, Ordering::Relaxed);
+        }
     }
 }
 
@@ -608,12 +599,10 @@ fn log_idle_residency() {
     if now.saturating_sub(prev) < 500 || LAST_RESIDENCY_TICK.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
     let (usage, _) = idle_usage();
     if is_intel_tigerlake() {
-        use x86_64::registers::model_specific::Msr;
         let online = crate::smp::ONLINE.load(Ordering::Acquire).min(64) as usize;
         let (mut phys_ids, mut phys_val, mut n_phys, mut cur_c7) = ([u32::MAX; 64], [[0u64; 3]; 64], 0usize, [0u64; 64]);
         for c in 0..online {
-            let row = &CORE_RESIDENCY[c];
-            let r = [row[0].load(Ordering::Relaxed), row[1].load(Ordering::Relaxed), row[2].load(Ordering::Relaxed)];
+            let r = CORE_RESIDENCY[c].each_ref().map(|a| a.load(Ordering::Relaxed));
             cur_c7[c] = r[2];
             if (r[0] | r[1] | r[2]) == 0 { continue; }
             let p = match PHYS_CORE_OF[c].load(Ordering::Acquire) { u32::MAX => c as u32, v => v };
@@ -623,20 +612,15 @@ fn log_idle_residency() {
                 phys_ids[n_phys] = p; phys_val[n_phys] = r; n_phys += 1;
             }
         }
-        let (mut c3, mut c6, mut c7, cores) = (0u64, 0u64, 0u64, n_phys as u32);
-        for v in &phys_val[..n_phys] {
-            c3 = c3.saturating_add(v[0]); c6 = c6.saturating_add(v[1]); c7 = c7.saturating_add(v[2]);
-        }
-        let (p2, p3, p6, p8, p10) = unsafe {
-            (Msr::new(0x60D).read(), Msr::new(0x3F8).read(), Msr::new(0x3F9).read(), Msr::new(0x630).read(), Msr::new(0x632).read())
-        };
+        let [c3, c6, c7] = phys_val[..n_phys].iter().fold([0u64; 3], |a, v| [a[0].saturating_add(v[0]), a[1].saturating_add(v[1]), a[2].saturating_add(v[2])]);
+        let [p2, p3, p6, p8, p10] = [0x60D, 0x3F8, 0x3F9, 0x630, 0x632].map(|m| unsafe { rdmsr(m) });
         let cur = [c3, c6, c7, p2, p3, p6, p8, p10];
         serial_println!("[acpi.idle.residency] cores={} core_c3={} core_c6={} core_c7={} pkg_c2={} pkg_c3={} pkg_c6={} pkg_c8={} pkg_c10={} states={} entries={:?}",
-            cores, c3, c6, c7, p2, p3, p6, p8, p10, n, &usage[..=n]);
+            n_phys, c3, c6, c7, p2, p3, p6, p8, p10, n, &usage[..=n]);
         if let Some((pt, pv)) = PREV_RESIDENCY.lock().replace((now, cur)) {
+            let d = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| cur[i].saturating_sub(pv[i]));
             serial_println!("[acpi.idle.residency.delta] dt_ms={} d_core_c3={} d_core_c6={} d_core_c7={} d_pkg_c2={} d_pkg_c3={} d_pkg_c6={} d_pkg_c8={} d_pkg_c10={}",
-                now.saturating_sub(pt), c3.saturating_sub(pv[0]), c6.saturating_sub(pv[1]), c7.saturating_sub(pv[2]),
-                p2.saturating_sub(pv[3]), p3.saturating_sub(pv[4]), p6.saturating_sub(pv[5]), p8.saturating_sub(pv[6]), p10.saturating_sub(pv[7]));
+                now.saturating_sub(pt), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
         }
         if let Some(pc7) = PREV_CORE_C7.lock().replace(cur_c7) {
             let d = |c: usize| cur_c7[c].saturating_sub(pc7[c]);
@@ -663,19 +647,21 @@ pub fn init(rsdp: u64, hhdm: u64) {
         Err(e) => { serial_println!("[acpi.power] tables=0 error={:?}", e); return; }
     };
     let Some(fadt) = tables.find_table::<Fadt>() else { serial_println!("[acpi.power] fadt=0"); return };
+    let fadt_span = (fadt.physical_start as u64, fadt.region_length as u32);
     let flags = { fadt.flags };
-    let reset = if flags.supports_system_reset_via_fadt() || fadt.header.revision >= 2 {
-        fadt.reset_register().ok().filter(|g| g.address != 0).map(|g| (g, fadt.reset_value))
-    } else { None };
+    let nz = |g: Option<GenericAddress>| g.filter(|g| g.address != 0);
+    let reset = (flags.supports_system_reset_via_fadt() || fadt.header.revision >= 2)
+        .then(|| nz(fadt.reset_register().ok()).map(|g| (g, fadt.reset_value)))
+        .flatten();
+    let gpe = [(fadt.gpe0_block().ok().flatten(), fadt.gpe0_block_length), (fadt.gpe1_block().ok().flatten(), fadt.gpe1_block_length)];
     let fixed = Fixed {
-        pm1a_evt: fadt.pm1a_event_block().ok().filter(|g| g.address != 0),
-        pm1b_evt: fadt.pm1b_event_block().ok().flatten().filter(|g| g.address != 0),
+        pm1a_evt: nz(fadt.pm1a_event_block().ok()),
+        pm1b_evt: nz(fadt.pm1b_event_block().ok().flatten()),
         pm1_half: (fadt.pm1_event_length / 2).max(1),
-        pm1a_cnt: fadt.pm1a_control_block().ok().filter(|g| g.address != 0),
-        pm1b_cnt: fadt.pm1b_control_block().ok().flatten().filter(|g| g.address != 0),
-        sleep_cnt: fadt.sleep_control_register().ok().flatten().filter(|g| g.address != 0),
+        pm1a_cnt: nz(fadt.pm1a_control_block().ok()),
+        pm1b_cnt: nz(fadt.pm1b_control_block().ok().flatten()),
+        sleep_cnt: nz(fadt.sleep_control_register().ok().flatten()),
         reset,
-        gpe: [(fadt.gpe0_block().ok().flatten(), fadt.gpe0_block_length), (fadt.gpe1_block().ok().flatten(), fadt.gpe1_block_length)],
         sci: fadt.sci_interrupt,
         hw_reduced: flags.system_is_hw_reduced_acpi(),
         power_button_fixed: !flags.power_button_is_control_method(),
@@ -694,24 +680,24 @@ pub fn init(rsdp: u64, hhdm: u64) {
     }
     drop(fadt);
 
+    let read_sci_en = || fixed.pm1a_cnt.as_ref().and_then(gas_read).map_or(0, |v| v & PM1_SCI_EN);
     // ACPI mode: firmware hands the fixed events to us and raises the SCI for them.
     if !fixed.hw_reduced {
-        let sci_en = fixed.pm1a_cnt.as_ref().and_then(gas_read).map_or(false, |v| v & PM1_SCI_EN != 0);
-        if !sci_en && smi != 0 && enable != 0 {
+        if read_sci_en() == 0 && smi != 0 && enable != 0 {
             unsafe { Port::<u8>::new(smi as u16).write(enable) };
             for _ in 0..3000 {
-                if fixed.pm1a_cnt.as_ref().and_then(gas_read).map_or(false, |v| v & PM1_SCI_EN != 0) { break; }
+                if read_sci_en() != 0 { break; }
                 stall_us(100);
             }
         }
         // No general purpose events until there is code for them: an armed GPE with
         // no handler would hold the level-triggered SCI asserted.
-        for (block, len) in fixed.gpe.iter() {
-            let (Some(g), half) = (block, *len / 2) else { continue };
+        for (block, len) in gpe {
+            let (Some(g), half) = (block, len / 2) else { continue };
             if g.address_space != AddressSpace::SystemIo { continue; }
             for i in 0..half as u64 {
-                gas_write(&gas_part(g, half as u64 + i, 1), 0);
-                gas_write(&gas_part(g, i, 1), 0xFF);
+                gas_write(&gas_part(&g, half as u64 + i, 1), 0);
+                gas_write(&gas_part(&g, i, 1), 0xFF);
             }
         }
         pm1_status_clear(&fixed, 0xFFFF);
@@ -725,30 +711,30 @@ pub fn init(rsdp: u64, hhdm: u64) {
         }
         unsafe { crate::apic::map_irq(fixed.sci as u8, SCI_VECTOR, 0, x86_64::VirtAddr::new(hhdm)); }
     }
-    let sci_en = fixed.pm1a_cnt.as_ref().and_then(gas_read).map_or(0, |v| v & PM1_SCI_EN);
-    let (rk, ra) = gas_label(&fixed.reset.map(|r| r.0));
-    let (ck, ca) = gas_label(&fixed.pm1a_cnt);
+    let sci_en = read_sci_en();
+    let (rk, ra) = gas_label(fixed.reset.as_ref().map(|r| &r.0));
+    let (ck, ca) = gas_label(fixed.pm1a_cnt.as_ref());
     FIXED.call_once(|| fixed);
 
     // The AML tables, for the ACPI service: FADT, DSDT, then the SSDTs.
     let mut list = Vec::new();
-    if let Some(fadt) = tables.find_table::<Fadt>() { list.push((fadt.physical_start as u64, fadt.region_length as u32, u32::from_le_bytes(*b"FACP"))); }
-    if let Ok(dsdt) = tables.dsdt() { list.push((dsdt.phys_address as u64, dsdt.length, u32::from_le_bytes(*b"DSDT"))); }
-    for ssdt in tables.ssdts().take(64) { list.push((ssdt.phys_address as u64, ssdt.length, u32::from_le_bytes(*b"SSDT"))); }
+    let entry = |addr, len, sig: &[u8; 4]| (addr, len, u32::from_le_bytes(*sig));
+    list.push(entry(fadt_span.0, fadt_span.1, b"FACP"));
+    if let Ok(dsdt) = tables.dsdt() { list.push(entry(dsdt.phys_address as u64, dsdt.length, b"DSDT")); }
+    for ssdt in tables.ssdts().take(64) { list.push(entry(ssdt.phys_address as u64, ssdt.length, b"SSDT")); }
     let table_count = list.len();
     // The SMBIOS structure table goes last, signed "SMBI" (the service skips what it does
     // not know). Read only: it is served through the same byte window as the AML.
-    if let Some(n) = smbios_copy() { list.push((0, n, u32::from_le_bytes(*b"SMBI"))); }
+    if let Some(n) = smbios_copy() { list.push(entry(0, n, b"SMBI")); }
     TABLES.call_once(|| list);
     let cpu_flags = cpu_init_local();
     let s5 = S5.load(Ordering::Acquire);
     let f = FIXED.get().unwrap();
     let mut info = INFO.lock();
-    info.flags |= cpu_flags
-        | if s5 != u32::MAX && (f.pm1a_cnt.is_some() || f.sleep_cnt.is_some()) { w::CAN_OFF } else { 0 }
-        | w::CAN_RESTART
-        | if f.power_button_fixed && !f.hw_reduced { w::POWER_BUTTON } else { 0 }
-        | if f.hw_reduced { w::HW_REDUCED } else { 0 };
+    info.flags |= cpu_flags | w::CAN_RESTART;
+    if s5 != u32::MAX && (f.pm1a_cnt.is_some() || f.sleep_cnt.is_some()) { info.flags |= w::CAN_OFF; }
+    if f.power_button_fixed && !f.hw_reduced { info.flags |= w::POWER_BUTTON; }
+    if f.hw_reduced { info.flags |= w::HW_REDUCED; }
     serial_println!("[acpi.power] s5={} slp_typ_a={} slp_typ_b={} pm1_cnt={}:{:#x} reset={}:{:#x} sci={} sci_en={} power_button={} hw_reduced={} aml_tables={} aml_in_kernel=0 hwp={} cppc={}",
         (info.flags & w::CAN_OFF != 0) as u8, s5 & 0xFF, (s5 >> 8) & 0xFF, ck, ca, rk, ra, f.sci, sci_en,
         (info.flags & w::POWER_BUTTON != 0) as u8, f.hw_reduced as u8, table_count,
@@ -994,29 +980,30 @@ fn sensors_reported(words: [u64; 3]) {
 // ── The Power capability (syscall 84) ──────────────────────────────────────
 
 pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
-    let denied = [w::DENIED, 0, 0, 0, 0];
+    let status = |s: u64| [s, 0, 0, 0, 0];
+    let denied = status(w::DENIED);
     let Some(slot) = crate::capability_slot::decode_capability_slot(slot) else { return denied };
     let Some(crate::capability::CapabilityData::Power(grant)) = pd.find_capability(slot).map(|c| c.data) else { return denied };
     if grant.holder_pd != pd.id { return denied; }
     let has = |right: u8| grant.rights & right != 0;
     match op {
         w::INFO => { log_idle_residency(); INFO.lock().encode() }
-        w::RESTART if has(w::RESTART_ONLY) && !has(w::REQUEST) => if begin(op, "spindle") { [w::OK, 0, 0, 0, 0] } else { [w::BUSY, 0, 0, 0, 0] },
+        w::RESTART if has(w::RESTART_ONLY) && !has(w::REQUEST) => status(if begin(op, "spindle") { w::OK } else { w::BUSY }),
         w::CUT if (has(w::RESTART_ONLY) || has(w::REQUEST)) && arg == w::CUT_CONFIRM => cut(pd.id),
         w::OFF | w::RESTART if has(w::REQUEST) => {
-            let info = INFO.lock().flags;
-            if op == w::OFF && info & w::CAN_OFF == 0 { return [w::UNAVAILABLE, 0, 0, 0, 0]; }
-            if begin(op, "shell") { [w::OK, 0, 0, 0, 0] } else { [w::BUSY, 0, 0, 0, 0] }
+            if op == w::OFF && INFO.lock().flags & w::CAN_OFF == 0 { return status(w::UNAVAILABLE); }
+            status(if begin(op, "shell") { w::OK } else { w::BUSY })
         }
         w::TRIAL_WATCH if has(w::FLUSH) => {
-            TRIAL_DEADLINE.store(if arg == 0 { 0 } else { crate::interrupts::TICKS.load(Ordering::Relaxed) + arg.min(3600) * 1000 }, Ordering::Release);
-            [w::OK, 0, 0, 0, 0]
+            let deadline = if arg == 0 { 0 } else { crate::interrupts::TICKS.load(Ordering::Relaxed) + arg.min(3600) * 1000 };
+            TRIAL_DEADLINE.store(deadline, Ordering::Release);
+            status(w::OK)
         }
         w::READY if has(w::FLUSH) => {
-            if pd.id != FLUSHER.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != 1 { return [w::INVALID, 0, 0, 0, 0]; }
+            if pd.id != FLUSHER.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != 1 { return status(w::INVALID); }
             FLUSHED.store(if arg != 0 { 1 } else { 3 }, Ordering::Release);
             poll();
-            [w::OK, 0, 0, 0, 0]
+            status(w::OK)
         }
         w::SENSORS if has(w::SENSE) || has(w::REQUEST) => read_sensors(has(w::REQUEST)),
         w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE)) => control(pd.id, arg),
@@ -1028,15 +1015,15 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
         w::FW_INVENTORY if has(w::FIRMWARE) => fw_inventory(arg, arg2, arg3),
         w::FW_IDLE if has(w::FIRMWARE) => fw_idle(arg),
         w::FW_DGPU if has(w::FIRMWARE) => super::dgpu::firmware_op(arg, arg2, arg3),
-        w::FW_HOTPLUG if has(w::FIRMWARE) => crate::hotplug::port(arg).map_or([w::INVALID, 0, 0, 0, 0], |p| [w::OK, p as u64, 0, 0, 0]),
+        w::FW_HOTPLUG if has(w::FIRMWARE) => crate::hotplug::port(arg).map_or(status(w::INVALID), |p| [w::OK, p as u64, 0, 0, 0]),
         w::FW_SENSORS if has(w::FIRMWARE) => {
-            let first = SENSOR_WORDS.lock().replace([arg, arg2, arg3]).is_none();
-            if first { serial_println!("[acpi.firmware.sensors] first=1 words={:#x},{:#x},{:#x}", arg, arg2, arg3); }
+            if SENSOR_WORDS.lock().replace([arg, arg2, arg3]).is_none() {
+                serial_println!("[acpi.firmware.sensors] first=1 words={:#x},{:#x},{:#x}", arg, arg2, arg3);
+            }
             sensors_reported([arg, arg2, arg3]);
-            [w::OK, 0, 0, 0, 0]
+            status(w::OK)
         }
-        w::OFF | w::RESTART | w::CUT | w::READY | w::SENSORS | w::CONTROL | w::TRIAL_WATCH => denied,
-        w::FW_TABLE | w::FW_IO | w::FW_MEM | w::FW_PCI | w::FW_INVENTORY | w::FW_IDLE | w::FW_SENSORS | w::FW_DGPU | w::FW_CONTROL | w::FW_HOTPLUG => denied,
-        _ => [w::INVALID, 0, 0, 0, 0],
+        w::OFF..=w::TRIAL_WATCH | w::CUT | w::FW_TABLE..=w::FW_HOTPLUG => denied,
+        _ => status(w::INVALID),
     }
 }
