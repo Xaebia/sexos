@@ -47,6 +47,7 @@ mod laptop;
 mod power_governor;
 #[allow(dead_code)]
 mod power_profile;
+mod residency;
 #[allow(dead_code)]
 mod sleep_state;
 mod touchpad;
@@ -1193,9 +1194,16 @@ pub extern "C" fn _start() -> ! {
     } else {
         cstate
     };
+    let mut telemetry = residency::TelemetryEngine::new();
     let idle = effective_cstates.iter().fold(u64::MAX, |any, &(kind, latency, hint)| {
         let r = w::call4(w::FW_IDLE, kind as u64 | (latency as u64) << 8 | (hint as u64) << 32, 0, 0)[0];
-        if r == w::OK { r } else { last_idle_err = r; any }
+        if r == w::OK {
+            telemetry.register_cstate(kind, latency, hint);
+            r
+        } else {
+            last_idle_err = r;
+            any
+        }
     });
     if idle == w::OK {
         if let Some((model, count)) = fallback_model {
@@ -1314,6 +1322,36 @@ pub extern "C" fn _start() -> ! {
             }
             let words = s.encode();
             let _ = w::call4(w::FW_SENSORS, words[1], words[2], words[3]);
+            let rec = residency::SensorRecord {
+                tick_ms: now,
+                battery_percent: s.battery_percent,
+                charging: s.charging,
+                on_ac: s.on_ac,
+                lid_open: s.lid_open,
+                hottest_dk: s.hottest_decikelvin,
+                critical_dk: s.critical_decikelvin,
+                brightness: s.brightness,
+            };
+            if let Some(rep) = telemetry.observe(now, rec, 1500) {
+                serial_println!(
+                    "[sexacpi.residency] states={} deepest=C{}({}us) rec={} typical_us={} pkg_c={} c7_sum={} samples={} temp_dk={}/{}/{} headroom_dk={} bat_delta={} ac_tr={} lid_tr={}",
+                    rep.cstate_count,
+                    rep.deepest_kind,
+                    rep.deepest_latency_us,
+                    rep.recommended_idx.map_or(-1, |i| i as i32),
+                    rep.typical_interval_us.unwrap_or(0),
+                    rep.deepest_pkg_state,
+                    rep.c7_bank0_sum,
+                    rep.summary.samples,
+                    rep.summary.min_temp_dk.unwrap_or(0),
+                    rep.summary.avg_temp_dk.unwrap_or(0),
+                    rep.summary.max_temp_dk.unwrap_or(0),
+                    rep.summary.headroom_dk.unwrap_or(0),
+                    rep.summary.battery_delta_pct,
+                    rep.summary.ac_transitions,
+                    rep.summary.lid_transitions
+                );
+            }
             next_read = now + 1000;
         }
         if let Some(p) = plug.as_mut() { p.tick(sex_pdx::get_ticks()); }
