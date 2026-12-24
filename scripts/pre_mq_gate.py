@@ -12,6 +12,9 @@ Runs existing in-house fast gates and simulates merging `--head` onto `--base`
   - `scripts/x17/checks/pr-<N>.toml` (existence & TOML parse check when `--pr N`)
   - `git merge-tree --write-tree` against `--base`
   - `git merge-tree --write-tree` against live `mergeQueue(branch: ...)` (`--mq`)
+  - Optional path-matched bench hooks (`--run-benches`):
+    - `hyperion` (`scripts/hyperion_bench.py`)
+    - `pixel_glyph` (`scripts/pixel_glyph_bench.py`)
 
 Pure Python 3 stdlib (zero external dependencies). Exit 0 on PASS/WARN, 1 on
 FAIL/CONFLICT.
@@ -22,6 +25,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 import re
 import shutil
@@ -34,8 +38,54 @@ from typing import Any
 
 DEFAULT_SLACK_WARN = 10
 SUBPROCESS_TIMEOUT_S = 30
+BENCH_TIMEOUT_S = 120
 GH_TIMEOUT_S = 15
 FETCH_TIMEOUT_S = 20
+
+# Grounded in this repo's crate layout: CSS/DOM/layout live in crates/sex-html/,
+# text shaping in crates/sex-shape/, and canvas/SVG rasterization in crates/sex-canvas/.
+BENCH_HOOKS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "hyperion",
+        "script": "scripts/hyperion_bench.py",
+        "paths": (
+            "crates/sex-web/",
+            "crates/sex-html/",
+            "crates/sex-js/",
+            "crates/sex-shields/",
+            "scripts/hyperion_bench.py",
+        ),
+    },
+    {
+        "name": "pixel_glyph",
+        "script": "scripts/pixel_glyph_bench.py",
+        "paths": (
+            "crates/sex-image/",
+            "crates/sex-font/",
+            "crates/sex-shape/",
+            "crates/sex-textedit/",
+            "crates/sex-canvas/",
+            "crates/sex-web/src/canvas/",
+            "crates/sex-web/src/canvas.rs",
+            "crates/sex-web/src/svg.rs",
+            "scripts/pixel_glyph_bench.py",
+        ),
+    },
+)
+
+_BENCH_JSON_METRIC_CONTAINERS = frozenset({"metrics", "results", "deltas", "timings"})
+_BENCH_NUMERIC_SUFFIXES = (
+    "_ms",
+    "_ns",
+    "_us",
+    "_s",
+    "_bytes",
+    "_pct",
+    "_count",
+    "_ratio",
+    "_score",
+    "_fps",
+)
 
 MERGE_QUEUE_QUERY = """
 query($owner: String!, $name: String!, $branch: String!) {
@@ -112,7 +162,7 @@ def _tail(text: str, limit: int = 3) -> str:
 def _run(
     cmd: list[str],
     cwd: Path,
-    timeout: int = SUBPROCESS_TIMEOUT_S,
+    timeout: float = SUBPROCESS_TIMEOUT_S,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, str | None]:
     """Run subprocess safely, returning (returncode, stdout, stderr, error)."""
@@ -124,6 +174,7 @@ def _run(
             text=True,
             encoding="utf-8",
             errors="replace",
+            shell=False,
             timeout=timeout,
             env=env,
             check=False,
@@ -131,7 +182,7 @@ def _run(
         return proc.returncode, proc.stdout, proc.stderr, None
     except subprocess.TimeoutExpired:
         return -1, "", "", f"timed out after {timeout}s"
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return -1, "", "", str(exc)
 
 
@@ -911,6 +962,340 @@ def check_merge_queue(
     )
 
 
+def _valid_bench_timeout(value: Any) -> float | None:
+    """Return `value` as positive finite float (excluding bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0:
+        return None
+    return fval
+
+
+def normalize_repo_path(path: str) -> str:
+    """Normalize a repo-relative path without stripping leading dots from dotfiles."""
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def matches_bench_paths(changed_paths: list[str], patterns: tuple[str, ...]) -> list[str]:
+    """Return sorted unique changed paths matching dir prefixes (`dir/`) or exact files."""
+    matched: set[str] = set()
+    for raw in changed_paths:
+        norm = normalize_repo_path(raw)
+        if not norm:
+            continue
+        for pat in patterns:
+            if pat.endswith("/"):
+                if norm.startswith(pat):
+                    matched.add(norm)
+                    break
+            elif norm == pat:
+                matched.add(norm)
+                break
+    return sorted(matched)
+
+
+def _list_changed_files(
+    repo_root: Path,
+    base_oid: str,
+    head_oid: str,
+) -> tuple[list[str] | None, str | None]:
+    """List repo-relative changed paths between merge-base(base_oid, head_oid) and head_oid."""
+    if not _valid_oid(base_oid) or not _valid_oid(head_oid):
+        return None, "invalid base or head commit OID"
+    rc, out, err, run_err = _run(
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            f"{base_oid}...{head_oid}",
+        ],
+        repo_root,
+    )
+    if run_err is not None:
+        return None, f"git diff exec error: {run_err}"
+    if rc != 0:
+        return None, f"git diff failed: {_tail(err) or _tail(out) or f'exit {rc}'}"
+    paths = [normalize_repo_path(p) for p in out.split("\0") if p]
+    return sorted(set(p for p in paths if p)), None
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _validate_numeric_tree(obj: Any, path: str) -> str | None:
+    """Reject bool-as-int and non-finite floats inside numeric metric containers."""
+    if isinstance(obj, bool):
+        return f"invalid bool value at {path} (expected number)"
+    if isinstance(obj, (int, float)):
+        if not math.isfinite(obj):
+            return f"non-finite number at {path}"
+        return None
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            err = _validate_numeric_tree(val, f"{path}.{key}")
+            if err is not None:
+                return err
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            err = _validate_numeric_tree(item, f"{path}[{idx}]")
+            if err is not None:
+                return err
+    return None
+
+
+def _looks_like_json(text: str) -> bool:
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        return True
+    if stripped in {"true", "false", "null", "NaN", "Infinity", "-Infinity"}:
+        return True
+    return False
+
+
+def validate_bench_json(stdout: str) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Validate optional JSON emitted by a bench script.
+
+    Returns `(report, error, status_override)`. If stdout is empty or non-JSON
+    plain text, returns `(None, None, None)`. If stdout looks like JSON, it is
+    parsed strictly (rejecting NaN/Infinity, non-object roots, bool-as-int
+    metrics, and invalid status/ok/regression fields).
+    """
+    stripped = stdout.strip()
+    if not stripped or not _looks_like_json(stripped):
+        return None, None, None
+
+    try:
+        loaded = json.loads(stripped, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"malformed bench JSON output: {exc}", None
+
+    if not isinstance(loaded, dict):
+        return None, "malformed bench JSON output: root must be an object", None
+
+    if "ok" in loaded:
+        if not isinstance(loaded["ok"], bool):
+            return loaded, "malformed bench JSON output: 'ok' must be a boolean", None
+        if loaded["ok"] is False:
+            return loaded, "bench reported ok=false", None
+
+    for reg_key in ("regression", "regressed"):
+        if reg_key in loaded:
+            if not isinstance(loaded[reg_key], bool):
+                return loaded, f"malformed bench JSON output: '{reg_key}' must be a boolean", None
+            if loaded[reg_key] is True:
+                return loaded, f"bench reported {reg_key}=true", None
+
+    status_override: str | None = None
+    if "status" in loaded:
+        raw_status = loaded["status"]
+        if not isinstance(raw_status, str):
+            return loaded, "malformed bench JSON output: 'status' must be a string", None
+        norm_status = raw_status.strip().upper()
+        if norm_status in {"FAIL", "FAILED", "ERROR", "REGRESSION", "REGRESSED"}:
+            return loaded, f"bench reported status={raw_status}", None
+        if norm_status == "WARN":
+            status_override = "WARN"
+        elif norm_status not in {"PASS", "PASSED", "OK"}:
+            return loaded, f"malformed bench JSON output: unknown status={raw_status!r}", None
+
+    for key, val in loaded.items():
+        if key in _BENCH_JSON_METRIC_CONTAINERS:
+            if not isinstance(val, dict):
+                return loaded, f"malformed bench JSON output: '{key}' must be an object", None
+            err = _validate_numeric_tree(val, key)
+            if err is not None:
+                return loaded, f"malformed bench JSON output: {err}", None
+        elif key == "summary":
+            if isinstance(val, dict):
+                err = _validate_numeric_tree(val, key)
+                if err is not None:
+                    return loaded, f"malformed bench JSON output: {err}", None
+            elif not isinstance(val, str):
+                return (
+                    loaded,
+                    "malformed bench JSON output: 'summary' must be a string or object",
+                    None,
+                )
+        elif key.endswith(_BENCH_NUMERIC_SUFFIXES):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return (
+                    loaded,
+                    f"malformed bench JSON output: '{key}' must be a number (not bool)",
+                    None,
+                )
+            if not math.isfinite(val):
+                return loaded, f"malformed bench JSON output: '{key}' must be finite", None
+
+    return loaded, None, status_override
+
+
+def check_bench_hooks(
+    repo_root: Path,
+    base_oid: str | None,
+    head_oid: str | None,
+    bench_timeout: float = BENCH_TIMEOUT_S,
+    hooks: tuple[dict[str, Any], ...] = BENCH_HOOKS,
+) -> list[dict[str, Any]]:
+    """Run path-matched bench hooks sequentially, failing closed on errors/regressions."""
+    timeout = _valid_bench_timeout(bench_timeout)
+    if timeout is None:
+        start = _now_ms()
+        return [
+            _result(
+                f"bench_{hook['name']}",
+                "FAIL",
+                start,
+                f"invalid bench timeout: {bench_timeout!r}",
+                {"bench": hook["name"], "script": hook["script"], "reason": "invalid timeout"},
+            )
+            for hook in hooks
+        ]
+
+    if not base_oid or not head_oid:
+        start = _now_ms()
+        return [
+            _result(
+                f"bench_{hook['name']}",
+                "SKIPPED",
+                start,
+                "base or head commit unresolved",
+                {
+                    "bench": hook["name"],
+                    "script": hook["script"],
+                    "reason": "base or head commit unresolved",
+                    "matched_paths": [],
+                },
+            )
+            for hook in hooks
+        ]
+
+    changed_paths, diff_err = _list_changed_files(repo_root, base_oid, head_oid)
+    if diff_err is not None or changed_paths is None:
+        start = _now_ms()
+        msg = diff_err or "git diff failed"
+        return [
+            _result(
+                f"bench_{hook['name']}",
+                "FAIL",
+                start,
+                msg,
+                {"bench": hook["name"], "script": hook["script"], "reason": "git diff failed"},
+            )
+            for hook in hooks
+        ]
+
+    results: list[dict[str, Any]] = []
+    for hook in hooks:
+        start = _now_ms()
+        name = hook["name"]
+        script_rel = hook["script"]
+        check_name = f"bench_{name}"
+        matched = matches_bench_paths(changed_paths, hook["paths"])
+        if not matched:
+            results.append(
+                _result(
+                    check_name,
+                    "SKIPPED",
+                    start,
+                    "no matching changed paths",
+                    {
+                        "bench": name,
+                        "script": script_rel,
+                        "reason": "no matching changed paths",
+                        "matched_paths": [],
+                    },
+                )
+            )
+            continue
+
+        script_path = repo_root / script_rel
+        if not script_path.is_file():
+            results.append(
+                _result(
+                    check_name,
+                    "SKIPPED",
+                    start,
+                    f"bench script not present: {script_rel}",
+                    {
+                        "bench": name,
+                        "script": script_rel,
+                        "reason": "bench script not present",
+                        "matched_paths": matched,
+                    },
+                )
+            )
+            continue
+
+        rc, out, err, run_err = _run(
+            [sys.executable, str(script_path)],
+            repo_root,
+            timeout=timeout,
+        )
+        if run_err is not None:
+            results.append(
+                _result(
+                    check_name,
+                    "FAIL",
+                    start,
+                    f"exec error: {run_err}",
+                    {
+                        "bench": name,
+                        "script": script_rel,
+                        "reason": "exec error",
+                        "error": run_err,
+                        "matched_paths": matched,
+                    },
+                )
+            )
+            continue
+
+        parsed, json_err, status_override = validate_bench_json(out)
+        details: dict[str, Any] = {
+            "bench": name,
+            "script": script_rel,
+            "returncode": rc,
+            "matched_paths": matched,
+        }
+        if parsed is not None:
+            details["report"] = parsed
+
+        if rc != 0:
+            if json_err is not None:
+                summary = f"exit {rc}: {json_err}"
+            else:
+                detail = _tail(err) or _tail(out) or f"exit {rc}"
+                summary = f"exit {rc}: {detail}"
+            details["reason"] = "bench failed"
+            results.append(_result(check_name, "FAIL", start, summary, details))
+            continue
+
+        if json_err is not None:
+            details["reason"] = "invalid bench output"
+            results.append(_result(check_name, "FAIL", start, json_err, details))
+            continue
+
+        status = status_override or "PASS"
+        if parsed is not None and isinstance(parsed.get("summary"), str):
+            summary = parsed["summary"]
+        else:
+            summary = f"{len(matched)} matched file(s), bench passed"
+            if status == "WARN":
+                summary = f"{len(matched)} matched file(s), bench warned"
+        results.append(_result(check_name, status, start, summary, details))
+
+    return results
+
+
 def format_human(report: dict[str, Any]) -> str:
     lines: list[str] = []
     name_w = max(len(c["name"]) for c in report["checks"])
@@ -943,6 +1328,9 @@ def run_gates(
     mq: bool = False,
     pr: int | None = None,
     slack_warn: int = DEFAULT_SLACK_WARN,
+    run_benches: bool = False,
+    bench_timeout: float = BENCH_TIMEOUT_S,
+    bench_json_out: Path | None = None,
 ) -> dict[str, Any]:
     total_start = _now_ms()
     repo_root = repo_root.resolve()
@@ -955,7 +1343,7 @@ def run_gates(
         f_pr = pool.submit(check_x17_pr_toml, repo_root, pr)
         f_base = pool.submit(check_merge_base, repo_root, base_ref, head_ref)
 
-        base_res, _base_oid, head_oid = f_base.result()
+        base_res, base_oid, head_oid = f_base.result()
         mq_res = check_merge_queue(repo_root, base_ref, head_oid, mq, pr)
         checks = [
             f_ksize.result(),
@@ -966,6 +1354,38 @@ def run_gates(
             base_res,
             mq_res,
         ]
+
+    bench_checks: list[dict[str, Any]] = []
+    if run_benches:
+        bench_checks = check_bench_hooks(repo_root, base_oid, head_oid, bench_timeout=bench_timeout)
+        checks.extend(bench_checks)
+
+    if run_benches and bench_json_out is not None:
+        write_start = _now_ms()
+        bench_payload = {
+            "ok": all(c["status"] in {"PASS", "WARN", "SKIPPED"} for c in bench_checks),
+            "repo_root": str(repo_root),
+            "base": base_ref,
+            "head": head_ref,
+            "bench_timeout_s": _valid_bench_timeout(bench_timeout),
+            "benches": bench_checks,
+        }
+        try:
+            bench_json_out.parent.mkdir(parents=True, exist_ok=True)
+            bench_json_out.write_text(
+                json.dumps(bench_payload, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            checks.append(
+                _result(
+                    "bench_json_out",
+                    "FAIL",
+                    write_start,
+                    f"failed to write {bench_json_out}: {exc}",
+                    {"path": str(bench_json_out), "error": str(exc)},
+                )
+            )
 
     counts = {"pass": 0, "warn": 0, "fail": 0, "conflict": 0, "skipped": 0}
     warnings: list[str] = []
@@ -1042,7 +1462,29 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_SLACK_WARN,
         help=f"Warn when kernel/src or kernel-mode slack < N lines (default: {DEFAULT_SLACK_WARN})",
     )
+    parser.add_argument(
+        "--run-benches",
+        action="store_true",
+        help="Run path-matched optional benchmark hooks (hyperion, pixel_glyph)",
+    )
+    parser.add_argument(
+        "--bench-timeout",
+        type=float,
+        default=BENCH_TIMEOUT_S,
+        help=f"Per-bench timeout in seconds when --run-benches is set (default: {BENCH_TIMEOUT_S})",
+    )
+    parser.add_argument(
+        "--bench-json-out",
+        type=Path,
+        default=None,
+        help="Optional path to write structured bench hook results JSON",
+    )
     args = parser.parse_args(argv)
+
+    if args.bench_json_out is not None and not args.run_benches:
+        parser.error("--bench-json-out requires --run-benches")
+    if args.run_benches and _valid_bench_timeout(args.bench_timeout) is None:
+        parser.error("--bench-timeout must be a positive finite number")
 
     report = run_gates(
         repo_root=args.repo_root,
@@ -1051,6 +1493,9 @@ def main(argv: list[str] | None = None) -> int:
         mq=args.mq,
         pr=args.pr,
         slack_warn=args.slack_warn,
+        run_benches=args.run_benches,
+        bench_timeout=args.bench_timeout,
+        bench_json_out=args.bench_json_out,
     )
     if args.json_output:
         print(json.dumps(report, indent=2))

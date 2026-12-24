@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -548,6 +549,331 @@ class PreMqGateTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("CONFLICT", proc.stdout)
             self.assertIn("shared.rs", proc.stdout)
+
+    def test_bench_path_boundaries_and_normalization(self) -> None:
+        hooks = {h["name"]: h["paths"] for h in gate.BENCH_HOOKS}
+        hyperion = hooks["hyperion"]
+        pixel_glyph = hooks["pixel_glyph"]
+
+        # Dotfile leading dot preserved; ./ prefix normalized cleanly.
+        self.assertEqual(gate.normalize_repo_path(".github/workflows/ci.yml"), ".github/workflows/ci.yml")
+        self.assertEqual(gate.normalize_repo_path("./crates/sex-font/src/lib.rs"), "crates/sex-font/src/lib.rs")
+        self.assertEqual(gate.normalize_repo_path(r"crates\sex-image\src\lib.rs"), "crates/sex-image/src/lib.rs")
+
+        # Prefix boundary: crates/sex-image-foo MUST NOT match crates/sex-image/.
+        self.assertEqual(gate.matches_bench_paths(["crates/sex-image-foo/src/lib.rs"], pixel_glyph), [])
+        self.assertEqual(gate.matches_bench_paths(["crates/sex-image/src/lib.rs"], pixel_glyph), ["crates/sex-image/src/lib.rs"])
+
+        # Exact file boundary: canvas.rs.bak does not trigger pixel_glyph, canvas.rs and svg.rs do.
+        self.assertEqual(gate.matches_bench_paths(["crates/sex-web/src/canvas.rs.bak"], pixel_glyph), [])
+        self.assertEqual(gate.matches_bench_paths(["crates/sex-web/src/canvas.rs.bak"], hyperion), ["crates/sex-web/src/canvas.rs.bak"])
+        self.assertEqual(gate.matches_bench_paths(["crates/sex-web/src/chrome.rs"], pixel_glyph), [])
+        self.assertEqual(gate.matches_bench_paths(["crates/sex-web/src/chrome.rs"], hyperion), ["crates/sex-web/src/chrome.rs"])
+        for shared in (
+            "crates/sex-web/src/canvas.rs",
+            "crates/sex-web/src/svg.rs",
+            "crates/sex-web/src/canvas/backend.rs",
+        ):
+            self.assertEqual(gate.matches_bench_paths([shared], hyperion), [shared])
+            self.assertEqual(gate.matches_bench_paths([shared], pixel_glyph), [shared])
+
+        # Real repo crate coverage (no phantom crates).
+        self.assertEqual(
+            gate.matches_bench_paths(
+                [
+                    "crates/sex-html/src/layout.rs",
+                    "crates/sex-js/src/fast_vm.rs",
+                    "crates/sex-shields/src/lib.rs",
+                    "scripts/hyperion_bench.py",
+                ],
+                hyperion,
+            ),
+            [
+                "crates/sex-html/src/layout.rs",
+                "crates/sex-js/src/fast_vm.rs",
+                "crates/sex-shields/src/lib.rs",
+                "scripts/hyperion_bench.py",
+            ],
+        )
+        self.assertEqual(
+            gate.matches_bench_paths(
+                [
+                    "./crates/sex-font/src/raster.rs",
+                    "crates/sex-shape/src/bidi.rs",
+                    "crates/sex-textedit/src/editor.rs",
+                    "crates/sex-canvas/src/svg_raster.rs",
+                    "scripts/pixel_glyph_bench.py",
+                ],
+                pixel_glyph,
+            ),
+            [
+                "crates/sex-canvas/src/svg_raster.rs",
+                "crates/sex-font/src/raster.rs",
+                "crates/sex-shape/src/bidi.rs",
+                "crates/sex-textedit/src/editor.rs",
+                "scripts/pixel_glyph_bench.py",
+            ],
+        )
+
+    def test_default_mode_never_runs_benches_and_preserves_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            marker = Path(tmp) / "bench_ran.marker"
+            _write_exec(
+                repo / "scripts" / "hyperion_bench.py",
+                f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text('ran')\nsys.exit(1)\n",
+            )
+            _commit_file(repo, "feat", base, {"crates/sex-web/src/chrome.rs": "// edit\n"}, "touch web")
+
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--repo-root", str(repo), "--base", "master", "--head", "feat", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertLess(elapsed, 5.0)
+            self.assertFalse(marker.exists(), "default mode must not execute bench scripts")
+            data = json.loads(proc.stdout)
+            self.assertEqual(
+                [c["name"] for c in data["checks"]],
+                [
+                    "kernel_size",
+                    "abi_freeze",
+                    "self_wait_pin",
+                    "mesa_check_wire",
+                    "x17_pr_check",
+                    "merge_base",
+                    "merge_queue",
+                ],
+            )
+
+    def test_benches_skip_when_missing_script_or_non_matching_or_empty_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            marker = Path(tmp) / "pixel_ran.marker"
+
+            # Matching hyperion path with missing scripts/hyperion_bench.py -> graceful SKIP, exit 0.
+            # Present failing scripts/pixel_glyph_bench.py with non-matching paths -> SKIP, never run.
+            _commit_file(
+                repo,
+                "feat",
+                base,
+                {"crates/sex-html/src/layout.rs": "// layout\n", "crates/sex-image-foo/src/lib.rs": "// not image\n"},
+                "touch html and decoy crate",
+            )
+            # Write the mock script after committing `feat` so the script itself is not in the diff.
+            _write_exec(
+                repo / "scripts" / "pixel_glyph_bench.py",
+                f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text('ran')\nsys.exit(1)\n",
+            )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--run-benches",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertFalse(marker.exists())
+            by_name = _checks_by_name(json.loads(proc.stdout))
+            self.assertEqual(by_name["bench_hyperion"]["status"], "SKIPPED")
+            self.assertEqual(by_name["bench_hyperion"]["details"]["reason"], "bench script not present")
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "SKIPPED")
+            self.assertEqual(by_name["bench_pixel_glyph"]["details"]["reason"], "no matching changed paths")
+
+            # Empty diff (base == head) -> both skipped, exit 0.
+            report = gate.run_gates(repo, base_ref="master", head_ref="master", run_benches=True)
+            self.assertTrue(report["ok"])
+            by_name = _checks_by_name(report)
+            self.assertEqual(by_name["bench_hyperion"]["status"], "SKIPPED")
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "SKIPPED")
+            self.assertFalse(marker.exists())
+
+    def test_benches_pass_fail_regression_timeout_and_json_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            _commit_file(
+                repo,
+                "feat",
+                base,
+                {
+                    "crates/sex-web/src/chrome.rs": "// web\n",
+                    "crates/sex-image/src/lib.rs": "// img\n",
+                },
+                "touch web and image",
+            )
+            hyperion = repo / "scripts" / "hyperion_bench.py"
+            pixel = repo / "scripts" / "pixel_glyph_bench.py"
+
+            # Passing plain-text + passing JSON (string summary) + --bench-json-out.
+            _write_exec(hyperion, "print('hyperion 142 fps ok')\n")
+            _write_exec(
+                pixel,
+                "import json\nprint(json.dumps({'ok': True, 'regression': False, 'summary': 'glyph p50 1.2ms', 'metrics': {'p50_ms': 1.2}}))\n",
+            )
+            bench_out = Path(tmp) / "out" / "benches.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--run-benches",
+                    "--bench-json-out",
+                    str(bench_out),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            by_name = _checks_by_name(json.loads(proc.stdout))
+            self.assertEqual(by_name["bench_hyperion"]["status"], "PASS")
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "PASS")
+            self.assertEqual(by_name["bench_pixel_glyph"]["summary"], "glyph p50 1.2ms")
+            self.assertTrue(bench_out.is_file())
+            out_data = json.loads(bench_out.read_text(encoding="utf-8"))
+            self.assertTrue(out_data["ok"])
+            self.assertEqual(len(out_data["benches"]), 2)
+
+            # Passing JSON with dict summary + non-zero exit fail-closed.
+            _write_exec(
+                hyperion,
+                "import json\nprint(json.dumps({'ok': True, 'summary': {'fps': 120, 'p95_ms': 8.3}}))\n",
+            )
+            _write_exec(pixel, "import sys\nsys.stderr.write('regression -18%\\n')\nsys.exit(2)\n")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--repo-root", str(repo), "--base", "master", "--head", "feat", "--run-benches", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            by_name = _checks_by_name(json.loads(proc.stdout))
+            self.assertEqual(by_name["bench_hyperion"]["status"], "PASS")
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL")
+            self.assertIn("regression -18%", by_name["bench_pixel_glyph"]["summary"])
+
+            # Exit 0 but JSON signals regression / ok=false / status=REGRESSION -> fail-closed.
+            for payload, expected in (
+                ("{'ok': False}", "ok=false"),
+                ("{'regression': True}", "regression=true"),
+                ("{'status': 'REGRESSION'}", "status=REGRESSION"),
+            ):
+                _write_exec(pixel, f"import json\nprint(json.dumps({payload}))\n")
+                report = gate.run_gates(repo, base_ref="master", head_ref="feat", run_benches=True)
+                self.assertFalse(report["ok"], payload)
+                by_name = _checks_by_name(report)
+                self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL", payload)
+                self.assertIn(expected, by_name["bench_pixel_glyph"]["summary"], payload)
+
+            # Timeout -> fail-closed.
+            _write_exec(pixel, "import time\ntime.sleep(5)\n")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--run-benches",
+                    "--bench-timeout",
+                    "0.2",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            by_name = _checks_by_name(json.loads(proc.stdout))
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL")
+            self.assertIn("timed out", by_name["bench_pixel_glyph"]["summary"])
+
+    def test_benches_reject_malformed_json_nan_and_bool_as_int(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            _commit_file(repo, "feat", base, {"crates/sex-font/src/raster.rs": "// font\n"}, "touch font")
+            pixel = repo / "scripts" / "pixel_glyph_bench.py"
+
+            bad_outputs = [
+                '{"ok": true,',
+                '{"metrics": {"p50_ms": NaN}}',
+                '{"p50_ms": Infinity}',
+                '{"metrics": {"frame_ms": true}}',
+                '{"frame_ms": false}',
+                '{"ok": 1}',
+                '{"regression": 0}',
+                '{"ok": true, "summary": 123}',
+                '[1, 2, 3]',
+                'true',
+                'NaN',
+            ]
+            for raw in bad_outputs:
+                _write_exec(pixel, f"print({raw!r})\n")
+                report = gate.run_gates(repo, base_ref="master", head_ref="feat", run_benches=True)
+                self.assertFalse(report["ok"], raw)
+                by_name = _checks_by_name(report)
+                self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL", raw)
+                self.assertIn("malformed bench JSON", by_name["bench_pixel_glyph"]["summary"], raw)
+
+    def test_benches_cli_arg_validation_and_unrelated_history_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            _git(repo, "checkout", "--orphan", "orphan")
+            _git(repo, "rm", "-rf", ".")
+            (repo / "crates" / "sex-web" / "src").mkdir(parents=True)
+            (repo / "crates" / "sex-web" / "src" / "chrome.rs").write_text("// orphan\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "orphan commit")
+
+            report = gate.run_gates(repo, base_ref="master", head_ref="orphan", run_benches=True)
+            self.assertFalse(report["ok"])
+            by_name = _checks_by_name(report)
+            self.assertEqual(by_name["bench_hyperion"]["status"], "FAIL")
+            self.assertIn("git diff failed", by_name["bench_hyperion"]["summary"])
+
+            # Invalid --bench-timeout values and --bench-json-out without --run-benches.
+            for bad_args in (
+                ["--run-benches", "--bench-timeout", "0"],
+                ["--run-benches", "--bench-timeout", "-1"],
+                ["--run-benches", "--bench-timeout", "nan"],
+                ["--bench-json-out", str(Path(tmp) / "b.json")],
+            ):
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--repo-root", str(repo), "--base", "master", "--head", "master", *bad_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2, bad_args)
 
 
 if __name__ == "__main__":
