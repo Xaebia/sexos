@@ -3997,7 +3997,14 @@ impl Browser {
                 self.open_context_menu(wx, wy);
             }
             Kind::Up { button: 0 } if !kept && y >= 0 => {
-                let i = match (link, pressed) { (Some(n), Some(m)) if n == m => self.page.links.iter().position(|l| l.node == n), _ => None };
+                // After hover/JS relayout, keep the release target if still present and
+                // resolve press/release pairs through their shared interactive ancestor
+                // instead of dropping clicks on exact NodeId drift.
+                let up_link = link.or_else(|| self.doc.get().pointer_link_at(px, py, &self.page.links));
+                let i = match (pressed, up_link) {
+                    (Some(down), Some(up)) => self.doc.get().resolve_click_link(down, up, &self.page.links),
+                    _ => None,
+                };
                 if let Some(i) = i {
                     self.focus = Some(i);
                     let l = &self.page.links[i];
