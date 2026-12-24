@@ -4493,10 +4493,10 @@ index 38643c4..7d7ef10 100644
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
-index 0000000..e60125a
+index 0000000..745ad7e
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.c
-@@ -0,0 +1,1906 @@
+@@ -0,0 +1,1907 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + *
@@ -4540,10 +4540,11 @@ index 0000000..e60125a
 +   uint32_t magic;
 +   uint8_t sha1[SHA1_DIGEST_LENGTH];
 +};
-+STATIC_ASSERT(sizeof(struct nvk_rt_shader_cache_key) ==
-+              4 + SHA1_DIGEST_LENGTH);
-+STATIC_ASSERT(sizeof(struct nvk_rt_shader_cache_key) <=
-+              sizeof(struct vk_shader_pipeline_cache_key));
++static_assert(sizeof(struct nvk_rt_shader_cache_key) == 4 + SHA1_DIGEST_LENGTH,
++              "nvk_rt_shader_cache_key must be packed");
++static_assert(sizeof(struct nvk_rt_shader_cache_key) <=
++              sizeof(struct vk_shader_pipeline_cache_key),
++              "nvk_rt_shader_cache_key must fit in vk_shader.pipeline.cache_key");
 +
 +static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops;
 +
