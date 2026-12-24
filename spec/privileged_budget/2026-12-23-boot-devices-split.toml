@@ -1,0 +1,2 @@
+change = 12
+reason = "Boot device setup split in the cost line (dgpu, devmgr, network) and hal::acpi::stall_us waiting by the TSC: the whole kernel-mode delta of this change over master. Megawave 6 lane P18."

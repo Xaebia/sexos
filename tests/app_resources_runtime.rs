@@ -19,6 +19,7 @@ static REGISTRY:[AtomicPtr<capability::ProtectionDomain>;ipc::MAX_DOMAINS]=[cons
 static WAKES:AtomicUsize=AtomicUsize::new(0);
 #[macro_export]macro_rules! serial_println{($($arg:tt)*)=>{{let _=format_args!($($arg)*);}};}
 #[path="../crates/sex-program-rules/src/app_resource_state.rs"]mod app_resource_state;
+#[path="../crates/sex-program-rules/src/lazy.rs"]mod lazy_state;
 #[path="../crates/sex-program-rules/src/app_catalog_state.rs"]mod app_catalog_state;
 #[path="../crates/sex-pdx/src/app_catalog.rs"]pub mod app_catalog;
 #[path="../crates/sex-pdx/src/program_pool.rs"]pub mod program_pool;

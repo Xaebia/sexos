@@ -64,16 +64,49 @@ pub struct Gpu {
     pieces: usize,
 }
 
+/// A program's shared inbox, for programs whose other tasks also wait on it (a
+/// network server: `sex_app::mailbox`). `take` hands back a kept message `wanted`
+/// accepts; `put` keeps one that belongs to another task.
+#[derive(Clone, Copy)]
+pub struct Inbox {
+    pub take: fn(fn(&sex_pdx::PdxMessage) -> bool) -> Option<sex_pdx::PdxMessage>,
+    pub put: fn(sex_pdx::PdxMessage),
+}
+
+static mut INBOX: Option<Inbox> = None;
+
+/// Shares the inbox: the GPU's replies are looked for in the mailbox too, and what
+/// else arrives while this program waits on the GPU goes there instead of being
+/// dropped. Call once, before [`Gpu::open`] and before other tasks start.
+pub fn share_inbox(inbox: Inbox) {
+    // SAFETY: set once at start, before any other task reads it.
+    unsafe { *core::ptr::addr_of_mut!(INBOX) = Some(inbox) }
+}
+
+fn inbox() -> Option<Inbox> {
+    // SAFETY: only written by `share_inbox`, before other tasks start.
+    unsafe { *core::ptr::addr_of!(INBOX) }
+}
+
+fn from_gpu(m: &sex_pdx::PdxMessage) -> bool {
+    m.type_id == 1 && m.caller_pd == GPU_PD
+}
+
 /// One request and the service's one-word reply. Other inbox traffic that arrives
-/// meanwhile is dropped, so a program should open the GPU before its own services.
+/// meanwhile goes to the shared inbox ([`share_inbox`]), or is dropped when there is
+/// none, so a program without one should open the GPU before its own services.
 fn call(c: v3::Call) -> Result<u64, &'static str> {
     let w = c.wire();
     let deadline = sex_pdx::get_ticks().saturating_add(CALL_MS);
+    let shared = inbox();
     let mut cur = sex_pdx::ipc_recv::pdx_call_recv(SWEEP_SLOT, w.opcode, w.args[0], w.args[1], w.args[2])
         .map_err(|_| "no_route")?;
     loop {
+        if cur.is_none() {
+            cur = shared.and_then(|b| (b.take)(from_gpu));
+        }
         if let Some(m) = cur {
-            if m.type_id == 1 && m.caller_pd == GPU_PD {
+            if from_gpu(&m) {
                 return match m.arg0 {
                     v if !v3::is_error(v) => Ok(v),
                     v3::BUSY => Err("busy"),
@@ -83,6 +116,9 @@ fn call(c: v3::Call) -> Result<u64, &'static str> {
                     v3::UNSUPPORTED => Err("unsupported"),
                     _ => Err("invalid"),
                 };
+            }
+            if let Some(b) = shared {
+                (b.put)(m);
             }
         }
         if sex_pdx::get_ticks() > deadline {
@@ -105,14 +141,23 @@ impl Context {
 
     /// Queues `records` and a seal, kicks, and waits for the seal's point.
     fn run(&mut self, records: &[ring::Record]) -> Result<(), &'static str> {
-        self.point += 1;
-        let p = self.point;
-        let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [p, 0, 0, 0, 0, 0, 0] };
+        let p = self.start(records)?;
+        self.wait(p)
+    }
+
+    /// Queues `records` and a seal and kicks; returns the seal's point.
+    fn start(&mut self, records: &[ring::Record]) -> Result<u64, &'static str> {
         // SAFETY: the service lent this program the ring (read/write) and status (read)
-        // pages; only this context writes the ring, and it waits for each seal, so the
-        // ring never holds more than one submit.
+        // pages; only this context writes the ring, and never over a record the service
+        // has not consumed (`head`).
         unsafe {
             let tail = core::ptr::addr_of!((*self.ring).tail).read_volatile();
+            let head = core::ptr::addr_of!((*self.status).head).read_volatile();
+            if tail.wrapping_sub(head) as usize + records.len() + 1 > ring::RECORDS {
+                return Err("ring_full");
+            }
+            self.point += 1;
+            let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [self.point, 0, 0, 0, 0, 0, 0] };
             for (i, r) in records.iter().chain(core::iter::once(&seal)).enumerate() {
                 core::ptr::addr_of_mut!((*self.ring).records[(tail as usize + i) % ring::RECORDS]).write_volatile(*r);
             }
@@ -121,6 +166,11 @@ impl Context {
         }
         fence(Ordering::SeqCst);
         call(v3::Call::Kick { context: self.token })?;
+        Ok(self.point)
+    }
+
+    /// Waits until the GPU has passed point `p`.
+    fn wait(&mut self, p: u64) -> Result<(), &'static str> {
         let mut answer = Err("timeout");
         for _ in 0..WAIT_ROUNDS {
             answer = call(v3::Call::WaitPoint { context: self.token, point: p });
@@ -128,7 +178,7 @@ impl Context {
                 break;
             }
         }
-        // SAFETY: as above.
+        // SAFETY: the status page the service lent this program.
         let lost = unsafe { core::ptr::addr_of!((*self.status).lost).read_volatile() };
         match answer {
             Ok(v3::WAIT_DONE) => Ok(()),
@@ -160,6 +210,11 @@ impl Gpu {
         };
         let bind = Context::create(epoch, v3::ENGINE_BIND)?;
         Ok(Gpu { epoch, compute, bind, next_va: VA_START, sysmem: Vec::new(), pieces: 0 })
+    }
+
+    /// Ends the session: the service takes everything back, a lost queue's lane too.
+    pub fn close(self) -> Result<(), &'static str> {
+        call(v3::Call::Close { epoch: self.epoch }).map(|_| ())
     }
 
     /// 16 MiB pieces (pins and VRAM allocations) the session holds.
@@ -222,9 +277,21 @@ impl Gpu {
 
     /// Runs `words` push words at `va` on the compute context and waits for them.
     pub fn exec(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        let point = self.start(va, words)?;
+        self.wait(point)
+    }
+
+    /// Starts `words` push words at `va` on the compute context; [`Gpu::wait`] takes the
+    /// point it returns.
+    pub fn start(&mut self, va: u64, words: u32) -> Result<u64, &'static str> {
         fence(Ordering::SeqCst);
         let r = ring::Record { op: ring::OP_EXEC, flags: 0, w: [va, words as u64 * 4, 0, 0, 0, 0, 0] };
-        self.compute.run(&[r])
+        self.compute.start(&[r])
+    }
+
+    /// Waits for the work [`Gpu::start`] gave `point` for.
+    pub fn wait(&mut self, point: u64) -> Result<(), &'static str> {
+        self.compute.wait(point)
     }
 
     /// The CPU address of `va..va + bytes`, when it lies in one sysmem region.
@@ -253,5 +320,11 @@ impl sex_satin::device::Queue for Queue {
     }
     fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
         self.0.exec(va, words)
+    }
+    fn start(&mut self, va: u64, words: u32) -> Result<u64, &'static str> {
+        self.0.start(va, words)
+    }
+    fn wait(&mut self, ticket: u64) -> Result<(), &'static str> {
+        self.0.wait(ticket)
     }
 }
