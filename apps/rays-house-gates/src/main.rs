@@ -10,8 +10,12 @@
 //!   times (judged only on a real GPU);
 //! - moonshot gate: moonshots 1 to 6.
 //!
+//! First it runs a few driver probes (`probe.rs`: barriers between dispatches, shared-memory
+//! halo, packing math, the denoiser frame by frame) and prints `[rayshouse.probe] ...` lines.
+//!
 //! Prints `[rayshouse.gate] ...` lines. Exit 0 all passed, 1 a gate failed, 10 no GPU.
 
+mod probe;
 #[cfg(target_os = "hermit")]
 mod sexos;
 
@@ -47,6 +51,10 @@ fn run() -> i32 {
         rd.is_hardware_accelerated(),
         t0.elapsed().as_millis()
     );
+
+    let t = Instant::now();
+    let probes_ok = probe::run(&rd);
+    println!("[rayshouse.gate] probes ms={} pass={probes_ok}", t.elapsed().as_millis());
 
     let t = Instant::now();
     let c = run_rays_house_competitive_gate(&rd);

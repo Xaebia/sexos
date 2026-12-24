@@ -17,6 +17,7 @@ wgpu-hal = { version = "30", features = ["vulkan"] }
 ash = { version = "0.38", default-features = false, features = ["std"] }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+bevy_math = { version = "0.20.1", default-features = false, features = ["std", "alloc"] }
 
 [target.'cfg(target_os = "hermit")'.dependencies]
 sex-std = { path = "../../crates/sex-std" }
