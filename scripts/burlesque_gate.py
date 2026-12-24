@@ -12,10 +12,23 @@ import time
 import zlib
 from pathlib import Path
 from install_program import install
+from lib.sexos_gate import parse_tagged_lines, require_kv
 from quil_autosave_gate import boot
 from program_gate_geometry import colours, maximize
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def parse_control_xy(log_text, name):
+    """Return the latest complete (newline-terminated) ``(x, y)`` for a control."""
+    matches = [
+        rec for rec in parse_tagged_lines(log_text, 'burlesque.control')
+        if rec.get('name') == name
+    ]
+    assert matches, f'control {name} not found'
+    x = int(require_kv(matches, 'x', regex=r'^-?\d+$', label='burlesque.control'))
+    y = int(require_kv(matches, 'y', regex=r'^-?\d+$', label='burlesque.control'))
+    return x, y
 
 
 def ppm_to_png(ppm_bytes, tile=None):
@@ -121,9 +134,7 @@ def main():
                 time.sleep(0.15)
 
         def control(name):
-            matches = re.findall(rf'\[burlesque.control\] name={name} x=(-?\d+) y=(-?\d+)', text())
-            assert matches, f'control {name} not found'
-            click_at(*map(int, matches[-1]))
+            click_at(*parse_control_xy(text(), name))
 
         def screenshot(name):
             time.sleep(0.5)

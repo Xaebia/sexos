@@ -12,10 +12,23 @@ import time
 import zlib
 from pathlib import Path
 from install_program import install
+from lib.sexos_gate import parse_tagged_lines, require_kv
 from quil_autosave_gate import boot
 from program_gate_geometry import maximize
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def parse_control_xy(log_text, name):
+    """Return the latest complete (newline-terminated) ``(x, y)`` for a control."""
+    matches = [
+        rec for rec in parse_tagged_lines(log_text, 'climax.control')
+        if rec.get('name') == name
+    ]
+    assert matches, f'no control {name} in serial text'
+    x = int(require_kv(matches, 'x', regex=r'^-?\d+$', label='climax.control'))
+    y = int(require_kv(matches, 'y', regex=r'^-?\d+$', label='climax.control'))
+    return x, y
 
 
 def colours(data, tile):
@@ -165,9 +178,7 @@ def main():
             if since is not None:
                 g['wait'](r'\[climax.frame\] n=\d+\n', since, 60)
                 body = text()[since:]
-            matches = re.findall(rf'\[climax.control\] name={name} x=(-?\d+) y=(-?\d+)', body)
-            assert matches, f'no control {name} in serial text'
-            click_at(*map(int, matches[-1]))
+            click_at(*parse_control_xy(body, name))
 
         def screenshot(name):
             time.sleep(0.5)
