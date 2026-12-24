@@ -4,7 +4,7 @@
 name: Mesa NVK
 on:
   push:
-    branches: [ 'claude/project-thread-dpzlwv', 'claude/rtx-mesa-complete', 'claude/project-thread-2bzvg2', 'claude/nak-f2fp-fix-1798139648' ]
+    branches: [ 'claude/project-thread-dpzlwv', 'claude/rtx-mesa-complete', 'claude/project-thread-2bzvg2' ]
     paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', 'patches/rust-std/**', 'scripts/sex_std_source.py', '.github/workflows/mesa-nvk.yml' ]
   pull_request:
     paths: [ 'ports/mesa/**', 'ports/mesa-nvk/**', 'crates/sex-libc/**', 'crates/sex-std/**', 'crates/sex-app/**', 'crates/sex-pdx/**', 'crates/sex-crossdress/**', 'crates/sex-crossdress-vk/**', 'apps/crossdress-vk/**', 'patches/rust-std/**', 'scripts/sex_std_source.py', '.github/workflows/mesa-nvk.yml' ]

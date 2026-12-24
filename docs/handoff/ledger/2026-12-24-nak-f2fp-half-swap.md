@@ -21,3 +21,8 @@ lines.
 unpack checks but showed blue = 1.0 in all 8 denoiser frames. The rebuilt archive goes back to
 the x17 in rays-house-gates. Any Rust or C program linking an older `vendor/nvk-lib-*` keeps the
 bug.
+
+**x17 result (v640, RTX entry, 12-24 20:08Z).** These ran against the fixed archive (fork `vendor/nvk-lib-888fd0992`):
+- rays-house-gates: all gates PASS. The `pack2x16float` constant probe is exact, and the denoiser's blue came back (frame 0 RMSE 0.039, was 0.245).
+- crossdress-vk (`vendor/nvk-programs-888fd0992`): DevilutionX ran at 401-420 fps, the same as the installed build (403-412). Doom ran at 256-281 fps, the same as the installed build on this image (253-285). The gap to the earlier ~320 is in how the driver waits for the GPU, which belongs to the RTX thread, not to this change.
+- No vk.abort or lane faults.
