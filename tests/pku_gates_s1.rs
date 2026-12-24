@@ -15,6 +15,8 @@ pub mod app_catalog;
 pub mod text_encoding;
 #[path = "../crates/sex-pdx/src/text_batch.rs"]
 pub mod text_batch;
+#[path = "../servers/sexfiles/src/elastic_cache.rs"]
+pub mod elastic_cache;
 
 pub mod spindle_history {
     use core::sync::atomic::{AtomicBool, Ordering};
