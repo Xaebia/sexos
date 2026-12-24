@@ -45,7 +45,7 @@ tests/console_remote.rs, scripts/tests/test_tether_host.py.
 x17 proof, 2026-12-24 (v641, PR 1097's work carried to today's master): in the browser
 `keys ctrl+t`, `type URL --enter`, `keys ctrl+w` and `keys ctrl+l` acted on the focused
 window, and `shot` pulled a 1920x1080 PNG (6 MB, about 5 minutes over the tether).
-`click` was accepted but its effect was not proven there. Locking the screen was not
+In Sexport `click` changed the page and opened a game. Locking the screen was not
 tried in this run.
 
 Not yet: the Tether GUI app's `input_inject` RPC still answers `not_yet_wired` (its
