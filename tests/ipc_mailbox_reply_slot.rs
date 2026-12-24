@@ -565,3 +565,169 @@ fn server_restart_purges_pre_restart_revoked_slots_for_retry() {
     assert_eq!(recv_take_event(client), [1, 15, 0x600D_F102, 0, 0, 701]);
     assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn restarted_client_with_queued_request_still_receives_new_reply() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let [client, server, _, _] = setup();
+    set_inc(client.id, 1, 301);
+
+    // Gen 1 receives a sync reply into FIFO, then crashes & clears inbox (leaving dead gen-1 Que slot).
+    running(client, 301);
+    assert_eq!(sync_call(server.id, 0x1101, 0, 0, 0), Ok(server.id));
+    running(server, 701);
+    assert!(mailbox::reply(client.id, 0x57A1_E101));
+    client.inbox.clear();
+
+    // Client restarts as gen 2 (task 302) and receives an unrelated kernel notify/request BEFORE replying
+    // (`waiting() == 1`, `queued() == 1`, `answers() == 0`!).
+    set_inc(client.id, 2, 302);
+    assert!(mailbox::notify(client, 0x77, [1, 2, 3]));
+    assert_eq!(client.inbox.waiting(), 1);
+    assert_eq!(client.inbox.answers(), 0);
+
+    // Gen 2 issues `call_recv`; server replies -> dead gen-1 Que slot MUST be purged via `answers() == 0`
+    // so gen-2's genuine Reply 2 is delivered cleanly!
+    running(client, 302);
+    assert_eq!(sync_call(server.id, 0x1102, 0, 0, 0), Ok(server.id));
+    running(server, 701);
+    assert!(mailbox::reply(client.id, 0x600D_1102));
+    assert_eq!(recv_take_event(client), [1, 15, 0x600D_1102, 0, 0, 701]);
+    assert_eq!(recv_take_event(client), [0x77, 0, 1, 2, 3, 0]);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn full_client_reply_ring_sync_rollback_keeps_owed_and_retries_cleanly() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let [client, server_a, server_b, _] = setup();
+    set_inc(client.id, 1, 301);
+
+    // Fill all 16 reply slots of `client.inbox` via `server_a`.
+    for i in 0..16u64 {
+        running(client, 301);
+        assert_eq!(sync_call(server_a.id, 0x2000 + i, 0, 0, 0), Ok(server_a.id));
+        running(server_a, 701);
+        assert!(mailbox::reply(client.id, 0xA000 + i));
+    }
+
+    // Now `client` makes a sync call to `server_b`; `server_b`'s reply hits full reply ring -> returns false,
+    // atomically refunds `owed` BEFORE returning slot to `Pend`, so `owes(client)` stays true!
+    running(client, 301);
+    assert_eq!(sync_call(server_b.id, 0x20FF, 0, 0, 0), Ok(server_b.id));
+    running(server_b, 702);
+    assert!(!mailbox::reply(client.id, 0x600D_B001));
+    assert!(server_b.inbox.owes(client.id), "refund must keep owed true before Pend rollback");
+
+    // A second call to `server_b` must NOT wipe the rolled-back slot (`owes` is true!).
+    running(client, 301);
+    assert_eq!(sync_call(server_b.id, 0x2100, 0, 0, 0), Ok(server_b.id));
+
+    // Drain 2 replies from `client.inbox`, then `server_b` retries both replies -> BOTH succeed!
+    assert_eq!(recv_take_event(client)[2], 0xA000);
+    assert_eq!(recv_take_event(client)[2], 0xA001);
+    running(server_b, 702);
+    assert!(mailbox::reply(client.id, 0x600D_B001));
+    assert!(mailbox::reply(client.id, 0x600D_B002));
+    for _ in 2..16 {
+        let _ = recv_take_event(client);
+    }
+    assert_eq!(recv_take_event(client), [1, 16, 0x600D_B001, 0, 0, 702]);
+    assert_eq!(recv_take_event(client), [1, 16, 0x600D_B002, 0, 0, 702]);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn callee_bound_async_tag_rejects_cross_server_untagged_bypass() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let [client, server_a, server_b, _] = setup();
+    set_inc(client.id, 1, 301);
+
+    // Client sends one-way `mailbox::call` to `server_a` (e.g. SLOT_BELL).
+    running(client, 301);
+    assert_eq!(mailbox::call(server_a.id, 0x3001, 0, 0, 0), Ok(server_a.id));
+
+    // Unrelated `server_b` (e.g. SLOT_FILES) injects untagged `owed` bypassing `mailbox::call` ->
+    // MUST STILL BE REJECTED because async records are strictly callee-bound!
+    running(server_b, 702);
+    assert!(server_b.inbox.post([0x3002, client.id as u64, 0, 0, 0, 301], client.id, || true));
+    assert!(!mailbox::reply(client.id, 0x5900_F00B));
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 1);
+    assert_eq!(client.inbox.waiting(), 0);
+
+    // Genuine `server_a` still answers its async call cleanly.
+    running(server_a, 701);
+    assert!(mailbox::reply(client.id, 0x600D_A001));
+    assert_eq!(recv_take_event(client), [1, 15, 0x600D_A001, 0, 0, 701]);
+}
+
+#[test]
+fn mixed_live_async_and_revoked_sync_never_inverts_or_steals() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let [client, server, _, _] = setup();
+    set_inc(client.id, 1, 301);
+
+    // Part A: Live async `call` FIRST, then sync `call_recv` that gets REVOKED.
+    // Server answers FIFO: Reply 1 (valid async) MUST be accepted; Reply 2 (stale sync) MUST be rejected!
+    running(client, 301);
+    assert_eq!(mailbox::call(server.id, 0x4001, 0, 0, 0), Ok(server.id));
+    assert_eq!(sync_call(server.id, 0x4002, 0, 0, 0), Ok(server.id));
+    mailbox::revoke(server.id, client.id, 301, false);
+
+    running(server, 701);
+    assert_eq!(server.inbox.take().unwrap()[0], 0x4001);
+    assert!(mailbox::reply(client.id, 0x600D_4001), "valid async reply must not be eaten by revoked sync slot");
+    assert_eq!(server.inbox.take().unwrap()[0], 0x4002);
+    assert!(!mailbox::reply(client.id, 0xBAD_4002), "stale revoked sync reply must be rejected");
+    assert_eq!(recv_take_event(client), [1, 15, 0x600D_4001, 0, 0, 701]);
+    assert_eq!(recv_take_event(client), [0; 6]);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 1);
+
+    // Part B: Revoked sync `call_recv` FIRST, then live async `call` SECOND.
+    // Server answers FIFO: Reply 1 (stale sync) MUST be rejected; Reply 2 (valid async) MUST be accepted!
+    running(client, 301);
+    assert_eq!(sync_call(server.id, 0x4003, 0, 0, 0), Ok(server.id));
+    mailbox::revoke(server.id, client.id, 301, false);
+    assert_eq!(mailbox::call(server.id, 0x4004, 0, 0, 0), Ok(server.id));
+
+    running(server, 701);
+    assert_eq!(server.inbox.take().unwrap()[0], 0x4003);
+    assert!(!mailbox::reply(client.id, 0xBAD_4003), "older revoked sync reply must be rejected first");
+    assert_eq!(server.inbox.take().unwrap()[0], 0x4004);
+    assert!(mailbox::reply(client.id, 0x600D_4004), "newer valid async reply must succeed");
+    assert_eq!(recv_take_event(client), [1, 15, 0x600D_4004, 0, 0, 701]);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 2);
+
+    // Part C: Concurrent async `call` + sync `call_recv` + server `reply()` (zero Arm-steal / fast-server race).
+    mailbox::STALE_REJECTED.store(0, Ordering::Release);
+    set_inc(client.id, 1, 0);
+    const N: u64 = 128;
+    let t_async = std::thread::spawn(move || {
+        running(client, 301);
+        for i in 0..N {
+            while mailbox::call(server.id, 0x5000 + i, 0, 0, 0).is_err() { std::hint::spin_loop(); }
+        }
+    });
+    let t_sync = std::thread::spawn(move || {
+        running(client, 302);
+        for i in 0..N {
+            while sync_call(server.id, 0x6000 + i, 0, 0, 0).is_err() { std::hint::spin_loop(); }
+        }
+    });
+    let t_srv = std::thread::spawn(move || {
+        running(server, 701);
+        for _ in 0..(2 * N) {
+            let msg = loop { if let Some(m) = server.inbox.take() { break m; } std::hint::spin_loop(); };
+            while !mailbox::reply(client.id, msg[0]) { std::hint::spin_loop(); }
+        }
+    });
+    let mut got = 0u64;
+    while got < 2 * N {
+        if recv_take_event(client)[0] == 1 { got += 1; } else { std::hint::spin_loop(); }
+    }
+    t_async.join().unwrap();
+    t_sync.join().unwrap();
+    t_srv.join().unwrap();
+    assert_eq!(got, 2 * N);
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
+}

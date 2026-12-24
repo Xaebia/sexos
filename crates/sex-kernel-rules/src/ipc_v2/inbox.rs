@@ -190,7 +190,10 @@ impl Inbox {
     pub fn take_message(&self) -> Option<Event> { self.pop(false) }
 
     /// Events waiting now. A post or answer made before this read is counted.
-    pub fn waiting(&self) -> usize { self.queued() + self.answers.load(Ordering::Acquire) as usize }
+    pub fn waiting(&self) -> usize { self.queued() + self.answers() }
+
+    /// Answers waiting now.
+    pub fn answers(&self) -> usize { self.answers.load(Ordering::Acquire) as usize }
 
     /// Requests waiting now.
     pub fn queued(&self) -> usize { self.requests.load(Ordering::Acquire) as usize }
