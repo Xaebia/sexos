@@ -705,6 +705,15 @@ fn highlight_all_keywords_types_and_visible_edge_cases() {
     let v2 = hr.visible(src2, 0, 4);
     assert_eq!(v2[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
     assert_eq!(v2[2][0], Span { start: 0, end: 6, kind: Kind::Comment });
+
+    // P1-2 regression: huge `count` (e.g. usize::MAX) must never overflow Vec::with_capacity.
+    let mut hr_max = Highlighter::new(Lang::Rust);
+    let v_max = hr_max.visible(b"let x = 1;", 0, usize::MAX);
+    assert_eq!(v_max.len(), 1);
+    assert_eq!(v_max[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
+    let mut hp_max = Highlighter::new(Lang::Plain);
+    assert_eq!(hp_max.visible(b"a\nb", 0, usize::MAX), vec![Vec::new(), Vec::new()]);
+    assert_eq!(hr_max.visible(b"let x = 1;", 0, 0), Vec::<Vec<Span>>::new());
 }
 
 #[test]
@@ -742,6 +751,32 @@ fn rich_editor_revision_gated_analysis_stays_exact() {
     assert_eq!(&ed.text_str()[ed.misspelled_spans()[0].start..ed.misspelled_spans()[0].end], "recieve");
     ed.set_text("hello good morning");
     assert!(ed.misspelled_spans().is_empty());
+
+    // P1-1 regression: direct clear + reinsert of the same count into `spell.learned`/`ignored`
+    // must invalidate the cached misspelled spans even when `len < 64`.
+    let mut ed2 = RichEditor::from_str("hello zqxfoo zqxbar", TextMode::Prose);
+    assert_eq!(ed2.misspelled_spans().len(), 2);
+    ed2.spell.learn_word("zqxfoo");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxbar");
+    // Clear learned and insert a different word (same len = 1!): must flip which word is flagged.
+    ed2.spell.learned.clear();
+    ed2.spell.learn_word("zqxbar");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxfoo");
+    // Same check for `spell.ignored`: clear + reinsert same count.
+    ed2.spell.learned.clear();
+    ed2.spell.ignore_word("zqxfoo");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxbar");
+    ed2.spell.ignored.clear();
+    ed2.spell.ignore_word("zqxbar");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxfoo");
 }
 
 #[test]
