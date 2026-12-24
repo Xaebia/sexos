@@ -49,8 +49,8 @@ class FakeClock:
 
 class StripAnsiTests(unittest.TestCase):
     def test_strips_csi_osc_and_crlf(self) -> None:
-        raw = "\x1b[32m[ok]\x1b[0m \x1b]0;title\x07x=1\r\nline2\r\npartial\r"
-        self.assertEqual(strip_ansi(raw), "[ok] x=1\nline2\npartial")
+        raw = "\x1b[32m[ok]\x1b[0m \x1b]0;title\x07x=1\r\nline2\r\npart\ra=2"
+        self.assertEqual(strip_ansi(raw), "[ok] x=1\nline2\npart a=2")
 
 
 class ParseTaggedLinesTests(unittest.TestCase):
@@ -106,21 +106,51 @@ class ParseTaggedLinesTests(unittest.TestCase):
             [{"a": "1"}, {"a": "2", "ok": "1"}],
         )
 
+    def test_apostrophe_unclosed_prose_quote_and_glued_closing_quote(self) -> None:
+        log = (
+            "[demo] don't it's a=1 ok=1\n"
+            '[demo] "unclosed prose ok=2\n'
+            '[demo] a="x"b=2 ok=3\n'
+            "[demo] 'x'trailing=4 ok=4\n"
+            '[demo] first\rsecond=5\n'
+        )
+        self.assertEqual(
+            parse_tagged_lines(log, "demo"),
+            [
+                {"a": "1", "ok": "1"},
+                {"ok": "2"},
+                {"ok": "3"},
+                {"ok": "4"},
+                {"second": "5"},
+            ],
+        )
+
     def test_strips_ansi_and_handles_crlf(self) -> None:
         log = "\x1b[1;34m[demo]\x1b[0m x=\x1b[33m12\x1b[0m y=-8\r\n"
         self.assertEqual(parse_tagged_lines(log, "demo"), [{"x": "12", "y": "-8"}])
 
     def test_unwrap_joins_continuations_and_still_drops_unterminated(self) -> None:
+        head1 = "[hw.stat] " + " ".join(f"k{i}=1000" for i in range(11))
+        self.assertLessEqual(len(head1), 100)
+        head2 = "[hw.stat] " + " ".join(f"m{i}=2000" for i in range(11))
         log = (
-            "[hw.stat] a=1 b=2\n"
+            f"{head1}\n"
             "  c=3 d=4\n"
-            "[hw.stat] a=10\n"
+            f"{head2}\n"
             "  b=20"
         )
-        # Line 1 is complete; line 2 lacks trailing '\n' so the whole joined
-        # logical line 2 must be dropped.
+        # Line 1 exceeds WRAP=100 when adding c=3 and ends with '\n'; line 2
+        # lacks trailing '\n' so the whole joined logical line 2 must be dropped.
+        expected = {f"k{i}": "1000" for i in range(11)}
+        expected.update({"c": "3", "d": "4"})
         self.assertEqual(
             parse_tagged_lines(log, "hw.stat", unwrap=True),
+            [expected],
+        )
+        # With wrap_width=None short lines also unwrap explicitly.
+        short_log = "[hw.stat] a=1 b=2\n  c=3 d=4\n[hw.stat] a=10\n  b=20"
+        self.assertEqual(
+            parse_tagged_lines(short_log, "hw.stat", unwrap=True, wrap_width=None),
             [{"a": "1", "b": "2", "c": "3", "d": "4"}],
         )
 
@@ -132,25 +162,42 @@ class ParseTaggedLinesTests(unittest.TestCase):
 
 class UnwrapWrappedLinesTests(unittest.TestCase):
     def test_joins_hw_command_wrap_continuations(self) -> None:
-        raw = (
-            "first=1 second=2 third=3\n"
-            "  fourth=4 fifth=5\n"
-            "  sixth=6\n"
-            "next=7\n"
-        )
+        # Realistic WRAP=100 multi-chunk line (chunk1 <=100, chunk2/3 <=98 + 2-space indent).
+        chunk1 = "a" * 92 + " bbb=1"
+        chunk2 = "  " + "c" * 90 + " ddd=2"
+        chunk3 = "  sixth=6"
+        self.assertLessEqual(len(chunk1), 100)
+        self.assertLessEqual(len(chunk2), 100)
+        raw = f"{chunk1}\n{chunk2}\n{chunk3}\nnext=7\n"
         self.assertEqual(
             unwrap_wrapped_lines(raw),
-            "first=1 second=2 third=3 fourth=4 fifth=5 sixth=6\nnext=7\n",
+            f"{chunk1} {chunk2[2:]} sixth=6\nnext=7\n",
         )
+
+    def test_preserves_short_headers_nested_indent_and_vertical_whitespace(self) -> None:
+        # Short header + 2-space line must NOT join under default WRAP=100.
+        short = "header:\n  item=1\n"
+        self.assertEqual(unwrap_wrapped_lines(short), short)
+        # 4-space nested indent must NOT join even after a long line or wrap_width=None.
+        nested = "a" * 98 + "\n    deep=1\n"
+        self.assertEqual(unwrap_wrapped_lines(nested), nested)
+        self.assertEqual(unwrap_wrapped_lines(nested, wrap_width=None), nested)
+        # Vertical tab / form feed / U+2028 must NOT split lines.
+        tricky = "tok1\x0btok2\x0ctok3\u2028tok4\n"
+        self.assertEqual(unwrap_wrapped_lines(tricky), tricky)
+        # Standalone CR becomes space so tokens never glue.
+        self.assertEqual(unwrap_wrapped_lines("a=1\rb=2\n"), "a=1 b=2\n")
 
     def test_preserves_missing_trailing_newline_and_blank_breaks(self) -> None:
         raw = "line1\n  cont1\n\n  indented_after_blank\n  cont2"
         expected = "line1 cont1\n\n  indented_after_blank cont2"
-        self.assertEqual(unwrap_wrapped_lines(raw), expected)
+        self.assertEqual(unwrap_wrapped_lines(raw, wrap_width=None), expected)
 
-    def test_rejects_empty_indent(self) -> None:
+    def test_rejects_empty_indent_or_bad_width(self) -> None:
         with self.assertRaises(ValueError):
             unwrap_wrapped_lines("abc\n", wrap_indent="")
+        with self.assertRaises(ValueError):
+            unwrap_wrapped_lines("abc\n", wrap_indent="  ", wrap_width=2)
 
 
 class RequireKvTests(unittest.TestCase):
@@ -165,6 +212,17 @@ class RequireKvTests(unittest.TestCase):
         self.assertEqual(require_kv(recs, "pct", regex=r"^\d+\.\d$", min_val=50.0), "99.5")
         self.assertEqual(require_kv(recs[0], "name", equals="old"), "old")
         self.assertEqual(require_kv(recs, "x", equals=1, index=0), "1")
+        # Falsy zero bounds must still be enforced, never skipped!
+        zero_rec = [{"count": "0"}]
+        self.assertEqual(
+            require_kv(zero_rec, "count", equals=0, min_val=0, max_val=0), "0"
+        )
+        with self.assertRaisesRegex(AssertionError, r"expected 0 got 1"):
+            require_kv([{"count": "1"}], "count", equals=0)
+        with self.assertRaisesRegex(AssertionError, r"value=-1 < min_val=0"):
+            require_kv([{"count": "-1"}], "count", min_val=0)
+        with self.assertRaisesRegex(AssertionError, r"value=1 > max_val=0"):
+            require_kv([{"count": "1"}], "count", max_val=0)
 
     def test_diagnostic_messages_show_offending_record(self) -> None:
         rec = [{"name": "export", "x": "120", "y": "1"}]
@@ -298,11 +356,18 @@ class ScanNoCrashTests(unittest.TestCase):
     def test_detects_all_canonical_fault_markers(self) -> None:
         for marker in (
             "KERNEL PANIC: boom",
+            "KERNEL PANIC: failed to clear earlier start",
             "DOUBLE FAULT",
+            "double fault in ring0",
             "GP FAULT rip=0x10",
+            "General Protection exception at 0x20",
+            "general_protection fault",
             "thread 'main' panicked at foo.rs:9",
             "panic: unrecoverable",
             "[store.fatal] disk lost",
+            "[gate.unwind] aborting",
+            "fault IN_GATE during syscall",
+            "this start, 3 s in",
         ):
             with self.subTest(marker=marker):
                 self.assertEqual(scan_no_crash(marker), [marker])
@@ -348,7 +413,9 @@ class NvkSyncTests(unittest.TestCase):
             self.assertEqual(r1["path"], str(sexos_dir.resolve()))
             self.assertTrue(r1["sha256_verified"])
 
-            r2 = nvk_sync.resolve_nvk(env={"NVK_LIB_DIR": str(nvk_dir)}, root=root)
+            r2 = nvk_sync.resolve_nvk(
+                env={"SEXOS_NVK_LIB_DIR": "", "NVK_LIB_DIR": str(nvk_dir)}, root=root
+            )
             self.assertTrue(r2["ok"])
             self.assertEqual(r2["source"], "env:NVK_LIB_DIR")
             self.assertEqual(r2["path"], str(nvk_dir.resolve()))
@@ -396,6 +463,67 @@ class NvkSyncTests(unittest.TestCase):
             res_corrupt = nvk_sync.validate_archive_dir(corrupt)
             self.assertFalse(res_corrupt["ok"])
             self.assertTrue(any("checksum mismatch" in e for e in res_corrupt["errors"]))
+
+    def test_sha256sums_containment_coverage_and_digest_format(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "secret.txt"
+            outside_data = b"top-secret"
+            outside.write_bytes(outside_data)
+            outside_sha = hashlib.sha256(outside_data).hexdigest()
+
+            # 1) Path traversal (../), absolute path, and escaping symlink rejected
+            #    before reading or leaking any digest.
+            trav = self._make_archive(root / "trav", with_manifest=False)
+            link = trav / "escape_link"
+            link.symlink_to(outside)
+            (trav / "SHA256SUMS").write_text(
+                f"{'a' * 64}  ../secret.txt\n"
+                f"{outside_sha}  {outside}\n"
+                f"{outside_sha}  escape_link\n"
+                f"not-a-hex-digest  libvulkan_nouveau.a\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(nvk_sync, "_sha256_file") as mock_hash:
+                res = nvk_sync.validate_archive_dir(trav)
+                mock_hash.assert_not_called()
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["sha256_verified"])
+            self.assertTrue(any("unsafe path" in e for e in res["errors"]))
+            self.assertTrue(any("escapes archive directory" in e for e in res["errors"]))
+            self.assertTrue(any("invalid sha256 digest" in e for e in res["errors"]))
+            self.assertFalse(any(outside_sha in e for e in res["errors"]))
+
+            # 2) Partial SHA256SUMS omitting a required archive file fails closed.
+            partial = self._make_archive(root / "partial", with_manifest=False)
+            a_sha = hashlib.sha256((partial / "libvulkan_nouveau.a").read_bytes()).hexdigest()
+            (partial / "SHA256SUMS").write_text(
+                f"{a_sha}  libvulkan_nouveau.a\n", encoding="utf-8"
+            )
+            res_partial = nvk_sync.validate_archive_dir(partial)
+            self.assertFalse(res_partial["ok"])
+            self.assertFalse(res_partial["sha256_verified"])
+            self.assertTrue(
+                any("libvulkan_nouveau.undefined.txt" in e for e in res_partial["errors"])
+            )
+
+            # 3) --strict also requires nvk_platform.rs to be covered in SHA256SUMS.
+            no_plat_cov = self._make_archive(root / "no_plat_cov", with_manifest=True)
+            u_sha = hashlib.sha256(
+                (no_plat_cov / "libvulkan_nouveau.undefined.txt").read_bytes()
+            ).hexdigest()
+            a_sha2 = hashlib.sha256(
+                (no_plat_cov / "libvulkan_nouveau.a").read_bytes()
+            ).hexdigest()
+            (no_plat_cov / "SHA256SUMS").write_text(
+                f"{a_sha2}  libvulkan_nouveau.a\n"
+                f"{u_sha}  libvulkan_nouveau.undefined.txt\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(nvk_sync.validate_archive_dir(no_plat_cov, strict=False)["ok"])
+            res_strict_cov = nvk_sync.validate_archive_dir(no_plat_cov, strict=True)
+            self.assertFalse(res_strict_cov["ok"])
+            self.assertTrue(any("nvk_platform.rs" in e for e in res_strict_cov["errors"]))
 
     def test_cli_json_env_check_and_missing_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

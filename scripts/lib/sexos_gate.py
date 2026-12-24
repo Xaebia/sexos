@@ -36,56 +36,90 @@ _SCI_INT_RE = re.compile(r"^[+-]?[0-9]+[eE][+-]?[0-9]+$")
 _CRASH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bKERNEL PANIC\b"),
     re.compile(r"\bKERNEL PAGE FAULT\b"),
-    re.compile(r"\bDOUBLE FAULT\b"),
+    re.compile(r"\bdouble fault\b", re.IGNORECASE),
     re.compile(r"\bGP FAULT\b"),
+    re.compile(r"\bgeneral[_ ]protection\b", re.IGNORECASE),
     re.compile(r"\bpanicked at\b"),
     re.compile(r"\bpanic:", re.IGNORECASE),
     re.compile(r"\[store\.fatal\]"),
-    re.compile(r"\bthis start,\s*\d+\s*s in:"),
+    re.compile(r"\[gate\.unwind\]"),
+    re.compile(r"\bIN_GATE\b"),
+    re.compile(r"\bthis start,\s*\d+\s*s in\b"),
     re.compile(r"\[spindle\.crashes\.row\][^\n]*\bearlier=0\b"),
 )
 
 _EARLIER_START_RE = re.compile(
-    r"\bearlier start\b|\[spindle\.crashes\.row\][^\n]*\bearlier=1\b"
+    r"^\s*earlier start,\s*\d+\s*s in:|\[spindle\.crashes\.row\][^\n]*\bearlier=1\b"
 )
 _EARLIER_CRASH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bearlier start,\s*\d+\s*s in:"),
+    re.compile(r"^\s*earlier start,\s*\d+\s*s in:"),
     re.compile(r"\[spindle\.crashes\.row\][^\n]*\bearlier=1\b"),
 )
 
 
 def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences and normalize CRLF line endings."""
+    """Remove ANSI escape sequences and normalize CR/CRLF line endings."""
     cleaned = _ANSI_RE.sub("", text)
-    return cleaned.replace("\r\n", "\n").replace("\r", "")
+    return cleaned.replace("\r\n", "\n").replace("\r", " ")
 
 
-def unwrap_wrapped_lines(text: str, wrap_indent: str = "  ") -> str:
+def unwrap_wrapped_lines(
+    text: str,
+    wrap_indent: str = "  ",
+    *,
+    wrap_width: int | None = 100,
+) -> str:
     """Join continuation lines produced by ``hw_command.rs`` (``WRAP = 100``).
 
-    Continuation lines begin with ``wrap_indent`` (default two spaces).
-    Preserves whether ``text`` ends with a trailing newline so downstream
-    newline-framed parsers still reject truncated final lines.
+    A line is treated as a continuation only when:
+    - the previous line is non-empty,
+    - it begins with the exact ``wrap_indent`` followed by a non-whitespace
+      character (so deeper nested indents are preserved), and
+    - when ``wrap_width`` is set, the first word of the continuation would not
+      have fit on the previous physical line within ``wrap_width`` columns.
+
+    Splits strictly on ``\\n`` (after normalizing ``\\r\\n`` -> ``\\n`` and
+    standalone ``\\r`` -> ``" "``) and preserves whether ``text`` ends with a
+    trailing newline so downstream parsers still reject truncated final lines.
     """
     if not text:
         return ""
     if not wrap_indent:
         raise ValueError("wrap_indent must be non-empty")
+    if wrap_width is not None and wrap_width <= len(wrap_indent):
+        raise ValueError(
+            f"wrap_width ({wrap_width}) must exceed len(wrap_indent) ({len(wrap_indent)})"
+        )
 
-    ends_with_newline = text.endswith("\n")
-    raw_lines = text.splitlines()
+    normalized = text.replace("\r\n", "\n").replace("\r", " ")
+    ends_with_newline = normalized.endswith("\n")
+    raw_lines = (
+        normalized[:-1].split("\n") if ends_with_newline else normalized.split("\n")
+    )
     out: list[str] = []
+    prev_physical_len = 0
+    indent_len = len(wrap_indent)
 
     for line in raw_lines:
-        if (
-            out
-            and out[-1] != ""
-            and line.startswith(wrap_indent)
-            and line[len(wrap_indent) :].strip() != ""
-        ):
-            out[-1] = out[-1].rstrip() + " " + line[len(wrap_indent) :].lstrip()
+        is_cont = False
+        if out and out[-1] != "" and line.startswith(wrap_indent):
+            tail = line[indent_len:]
+            if tail and not tail[0].isspace():
+                if wrap_width is None:
+                    is_cont = True
+                else:
+                    first_word_end = 0
+                    while first_word_end < len(tail) and not tail[first_word_end].isspace():
+                        first_word_end += 1
+                    if prev_physical_len + 1 + first_word_end > wrap_width:
+                        is_cont = True
+        if is_cont:
+            tail = line[indent_len:]
+            out[-1] = out[-1].rstrip() + " " + tail
+            prev_physical_len = len(line)
         else:
             out.append(line)
+            prev_physical_len = len(line)
 
     joined = "\n".join(out)
     return joined + "\n" if ends_with_newline else joined
@@ -103,21 +137,33 @@ def _scan_kv_pairs(rest: str) -> dict[str, str]:
         if i >= n:
             break
 
+        token_start = i
         m = _KV_KEY_RE.match(rest, i)
         if not m or m.end() >= n or rest[m.end()] != "=":
-            # Skip non-kv token, respecting quotes if present.
-            while i < n and not rest[i].isspace():
-                if rest[i] in ('"', "'"):
-                    quote = rest[i]
-                    i += 1
-                    while i < n and rest[i] != quote:
-                        if rest[i] == "\\" and quote == '"' and i + 1 < n:
-                            i += 2
-                        else:
-                            i += 1
-                    if i < n:
+            # Skip non-kv token; only treat quotes at token start as quoted.
+            if rest[token_start] in ('"', "'"):
+                quote = rest[token_start]
+                j = token_start + 1
+                closed = False
+                while j < n:
+                    if rest[j] == "\\" and quote == '"' and j + 1 < n:
+                        j += 2
+                        continue
+                    if rest[j] == quote:
+                        closed = True
+                        j += 1
+                        break
+                    j += 1
+                if closed:
+                    i = j
+                    while i < n and not rest[i].isspace():
                         i += 1
                 else:
+                    i = token_start + 1
+                    while i < n and not rest[i].isspace():
+                        i += 1
+            else:
+                while i < n and not rest[i].isspace():
                     i += 1
             continue
 
@@ -146,6 +192,12 @@ def _scan_kv_pairs(rest: str) -> dict[str, str]:
                 # Ignore malformed unclosed quote on this line rather than
                 # silently inventing a truncated value.
                 break
+            if i < n and not rest[i].isspace():
+                # Trailing junk glued onto a closing quote (e.g. a="x"b=2):
+                # skip the whole malformed token without recording key or tail.
+                while i < n and not rest[i].isspace():
+                    i += 1
+                continue
             value = "".join(buf)
         else:
             start = i
@@ -165,6 +217,7 @@ def parse_tagged_lines(
     strip_ansi_codes: bool = True,
     unwrap: bool = False,
     wrap_indent: str = "  ",
+    wrap_width: int | None = 100,
 ) -> list[dict[str, str]]:
     """Parse newline-terminated ``[tag] k=v ...`` lines into dicts.
 
@@ -175,9 +228,15 @@ def parse_tagged_lines(
     if not tag or any(ch in tag for ch in "[]\r\n"):
         raise ValueError(f"invalid tag: {tag!r}")
 
-    data = strip_ansi(text) if strip_ansi_codes else text.replace("\r\n", "\n")
+    data = (
+        strip_ansi(text)
+        if strip_ansi_codes
+        else text.replace("\r\n", "\n").replace("\r", " ")
+    )
     if unwrap:
-        data = unwrap_wrapped_lines(data, wrap_indent=wrap_indent)
+        data = unwrap_wrapped_lines(
+            data, wrap_indent=wrap_indent, wrap_width=wrap_width
+        )
 
     # Strictly keep only newline-terminated lines.
     last_nl = data.rfind("\n")

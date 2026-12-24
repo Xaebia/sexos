@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -61,13 +62,20 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_sha256sums(directory: Path) -> tuple[bool, list[str]]:
+_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _verify_sha256sums(directory: Path) -> tuple[bool, set[str], list[str]]:
     manifest = directory / "SHA256SUMS"
     if not manifest.is_file():
-        return False, []
+        return False, set(), []
+    base = directory.resolve()
     errors: list[str] = []
+    verified_names: set[str] = set()
     checked = 0
-    for lineno, raw in enumerate(manifest.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+    for lineno, raw in enumerate(
+        manifest.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+    ):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -76,7 +84,18 @@ def _verify_sha256sums(directory: Path) -> tuple[bool, list[str]]:
             errors.append(f"SHA256SUMS:{lineno}: malformed line {raw!r}")
             continue
         expected, name = parts[0].lower(), parts[1].lstrip("*").strip()
-        target = directory / name
+        if not _SHA256_RE.fullmatch(expected):
+            errors.append(f"SHA256SUMS:{lineno}: invalid sha256 digest {expected!r}")
+            continue
+        rel_path = Path(name)
+        if not name or "\x00" in name or rel_path.is_absolute() or ".." in rel_path.parts:
+            errors.append(f"SHA256SUMS:{lineno}: unsafe path {name!r}")
+            continue
+        candidate = directory / rel_path
+        target = candidate.resolve()
+        if not target.is_relative_to(base):
+            errors.append(f"SHA256SUMS:{lineno}: path escapes archive directory: {name!r}")
+            continue
         if not target.is_file():
             errors.append(f"SHA256SUMS:{lineno}: missing file {name}")
             continue
@@ -87,9 +106,11 @@ def _verify_sha256sums(directory: Path) -> tuple[bool, list[str]]:
                 f"SHA256SUMS:{lineno}: checksum mismatch for {name} "
                 f"(expected {expected}, got {actual})"
             )
+            continue
+        verified_names.add(target.relative_to(base).as_posix())
     if checked == 0 and not errors:
         errors.append("SHA256SUMS: contains no checksum entries")
-    return (not errors and checked > 0), errors
+    return (not errors and checked > 0), verified_names, errors
 
 
 def validate_archive_dir(directory: Path, *, strict: bool = False) -> dict:
@@ -141,8 +162,16 @@ def validate_archive_dir(directory: Path, *, strict: bool = False) -> dict:
 
     sha256_verified = False
     if (resolved / "SHA256SUMS").is_file():
-        sha256_verified, sum_errors = _verify_sha256sums(resolved)
+        sha256_ok, verified_names, sum_errors = _verify_sha256sums(resolved)
         errors.extend(sum_errors)
+        uncovered = sorted(
+            name for name in required if name != "SHA256SUMS" and name not in verified_names
+        )
+        if uncovered:
+            errors.append(
+                "SHA256SUMS does not cover required file(s): " + ", ".join(uncovered)
+            )
+        sha256_verified = sha256_ok and not uncovered
 
     return {
         "ok": not errors,
