@@ -20,6 +20,8 @@ use crate::{copy_dma, pramin, program_slot::ProgramSlot, pte, Error, Mmio};
 use core::ops::Range;
 
 pub const CHUNK: u64 = 0x1_0000;
+/// The largest page of the RTX.
+const HUGE: u64 = 2 << 20;
 /// Maximum 64 KiB chunks tracked by one [`ProgramVram`] pool: 65,536 × 64 KiB = 4 GiB.
 pub const MAX_CHUNKS: usize = 65536;
 /// Maximum bytes zeroed by one hardware `0xC7B5` CE2 `LAUNCH_DMA` fill packet (4 MiB).
@@ -190,7 +192,8 @@ impl ProgramVram {
         self.find_run(bytes, |owner| owner == FREE).is_ok()
     }
 
-    /// First fit, contiguous, rounded up to whole chunks.
+    /// First fit, contiguous, rounded up to whole chunks; from 2 MiB on at a 2 MiB boundary
+    /// if one is free.
     pub fn alloc(&mut self, slot: ProgramSlot, bytes: u64) -> Result<Dirty, Error> {
         let Range { start, end } = self.take_run(slot, bytes, |owner| matches!(owner, FREE | DIRTY))?;
         Ok(Dirty { addr: start, bytes: end - start, slot })
@@ -209,6 +212,17 @@ impl ProgramVram {
             return Err(Error::Gsp("invalid program VRAM size"));
         }
         let need = bytes.div_ceil(CHUNK) as usize;
+        // Memory that can hold a 2 MiB page starts at one while there is room for that.
+        let whole = (HUGE / CHUNK) as usize;
+        if need >= whole {
+            let mut start = (self.base.next_multiple_of(HUGE) - self.base) as usize / CHUNK as usize;
+            while start + need <= self.chunks {
+                match (start..start + need).rev().find(|&i| !usable(self.owner_at(i))) {
+                    None => return Ok(start..start + need),
+                    Some(taken) => start += (taken + 1 - start).next_multiple_of(whole),
+                }
+            }
+        }
         let mut run = 0;
         for index in 0..self.chunks {
             run = if usable(self.owner_at(index)) { run + 1 } else { 0 };

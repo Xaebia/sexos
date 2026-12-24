@@ -14,6 +14,9 @@
 //! Dynamic page tables (PD1/PD0/2 MiB leaf tables) are allocated on demand
 //! from cleared 64 KiB `ProgramVram` chunks and installed via `pramin` before
 //! any leaf PTE is made valid.
+//!
+//! Video memory also gets 64 KiB and 2 MiB pages wherever the GPU address and the memory
+//! are aligned alike, so the GPU looks up far fewer addresses.
 
 use core::ops::Range;
 use crate::{
@@ -632,7 +635,29 @@ struct Pd0Entry {
 #[derive(Clone, Copy)]
 struct LeafEntry {
     va_2m: u64,
+    /// The table of 4 KiB entries. It is kept right under large pages too, so a large page
+    /// can be given up at any time.
     phys: u64,
+    /// This window's 16-byte entry in PD0.
+    pd0_at: u64,
+    /// The table of 32 entries of 64 KiB; 0 until one is needed.
+    big: u64,
+    /// The PD0 entry is one 2 MiB page and names no table.
+    huge: bool,
+}
+
+/// A 64 KiB table is 256 bytes (Nouveau `gp100_vmm_desc_16`: 5 bits of 8 bytes).
+const BIG_ENTRIES: usize = (WINDOW / pte::BIG_PAGE_BYTES) as usize;
+const BIG_TABLE: u64 = BIG_ENTRIES as u64 * 8;
+const PAGES_PER_BIG: usize = (pte::BIG_PAGE_BYTES / PAGE) as usize;
+
+/// What a run of pages in one window now maps to.
+#[derive(Clone)]
+struct Run {
+    phys: u64,
+    owned: Range<u64>,
+    access: Access,
+    kind: u8,
 }
 
 /// Dynamic multi-level GA104 VAS table walker & updater.
@@ -647,6 +672,9 @@ pub struct DynamicVas {
     pd0s: [Option<Pd0Entry>; MAX_DYNAMIC_PD0],
     leaves: [LeafEntry; MAX_DYNAMIC_LEAVES],
     leaves_len: usize,
+    /// Pages cut into 64 KiB tables, and how many tables the last one has given out.
+    big_pages: alloc::vec::Vec<u64>,
+    big_used: u64,
 }
 
 impl DynamicVas {
@@ -701,6 +729,8 @@ impl DynamicVas {
                 MAX_DYNAMIC_LEAVES * core::mem::size_of::<LeafEntry>(),
             );
             core::ptr::addr_of_mut!((*dst).leaves_len).write(0);
+            core::ptr::addr_of_mut!((*dst).big_pages).write(alloc::vec::Vec::new());
+            core::ptr::addr_of_mut!((*dst).big_used).write(0);
         }
     }
 
@@ -781,6 +811,92 @@ impl DynamicVas {
         self.spare.extend(self.pd0s.iter_mut().filter_map(Option::take).map(|entry| entry.phys));
         self.spare.extend(self.leaves[..self.leaves_len].iter().map(|leaf| leaf.phys));
         self.leaves_len = 0;
+        self.spare.append(&mut self.big_pages);
+        self.big_used = 0;
+        Ok(())
+    }
+
+    /// A zeroed table of 64 KiB entries.
+    ///
+    /// # Safety
+    /// As [`Self::table_page`].
+    unsafe fn big_table(&mut self, mmio: &mut impl Mmio) -> Result<u64, &'static str> {
+        if self.big_pages.is_empty() || self.big_used == PAGE / BIG_TABLE {
+            let page = unsafe { self.table_page(mmio) }?;
+            self.big_pages.push(page);
+            self.big_used = 0;
+        }
+        let page = *self.big_pages.last().ok_or("big_table")?;
+        self.big_used += 1;
+        Ok(page + (self.big_used - 1) * BIG_TABLE)
+    }
+
+    /// Brings the large pages of `va`'s window in line after `count` of its 4 KiB entries
+    /// from `va` on have changed to `run` (`None`: to nothing).
+    ///
+    /// The walker looks at a 2 MiB page first, then at the 64 KiB table, and at the 4 KiB
+    /// table only where the 64 KiB entry is zero (Nouveau `gp100_vmm_lpt_invalid`). So with
+    /// the small entries always written, a large page only saves the GPU address lookups.
+    ///
+    /// # Safety
+    /// As [`Self::map_vram`], and the caller flushes the TLB afterwards.
+    unsafe fn large_pages(&mut self, mmio: &mut impl Mmio, va: u64, count: usize, run: Option<Run>) -> Result<(), &'static str> {
+        let va_2m = va & !(WINDOW - 1);
+        let Some(index) = self.leaves[..self.leaves_len].iter().position(|l| l.va_2m == va_2m) else {
+            return Ok(()); // the legacy window
+        };
+        let LeafEntry { phys: small, pd0_at, mut big, huge, .. } = self.leaves[index];
+        let owned = self.pool.as_ref().ok_or("no_table_pool")?.pool_extent();
+        let first = ((va - va_2m) / PAGE) as usize;
+
+        if let Some(run) = run.as_ref().filter(|run| count as u64 == PAGES_PER_WINDOW && run.phys % WINDOW == 0) {
+            if let Some(leaf) = pte::program_leaf(Aperture::LocalVideo, run.owned.clone(), run.phys, run.access, run.kind) {
+                // The second half first: nothing in this window was in use.
+                for (at, word) in [(pd0_at + 8, 0), (pd0_at, leaf)] {
+                    unsafe { pramin::replace_entry(mmio, owned.clone(), at, word) }.map_err(|_| "pramin_huge")?;
+                }
+                self.leaves[index].huge = true;
+                return Ok(());
+            }
+        }
+
+        let mut entries = [0u64; BIG_ENTRIES];
+        let (from, to) = (first / PAGES_PER_BIG, (first + count).div_ceil(PAGES_PER_BIG));
+        if let Some(run) = &run {
+            for (b, entry) in entries.iter_mut().enumerate().take(to).skip(from) {
+                let page = b * PAGES_PER_BIG;
+                if page < first || page + PAGES_PER_BIG > first + count {
+                    continue;
+                }
+                let phys = run.phys + (page - first) as u64 * PAGE;
+                *entry = pte::big_page_leaf(Aperture::LocalVideo, run.owned.clone(), phys, run.access, run.kind).unwrap_or(0);
+            }
+        }
+        let wanted = entries.iter().any(|&e| e != 0);
+        if big == 0 && wanted {
+            // Out of tables: the small pages do the work.
+            let Ok(table) = (unsafe { self.big_table(mmio) }) else { return Ok(()) };
+            big = table;
+        }
+        if big != 0 {
+            // Under a 2 MiB page the table still says what was here before it.
+            let part = if huge { 0..BIG_ENTRIES } else { from..to };
+            unsafe { pramin::write_entries_batch(mmio, owned.clone(), big + part.start as u64 * 8, &entries[part]) }
+                .map_err(|_| "pramin_big")?;
+        }
+        if huge || big != self.leaves[index].big {
+            let pointer = |table| pde::directory_pointer(owned.clone(), table, Aperture::LocalVideo).ok_or("pde_encode");
+            if huge {
+                // While the 2 MiB page holds, the walker does not read this half.
+                unsafe { pramin::replace_entry(mmio, owned.clone(), pd0_at + 8, pointer(small)?) }.map_err(|_| "pramin_pd0")?;
+            }
+            let word = if big == 0 { 0 } else {
+                pde::big_table_pointer(owned.clone(), big, Aperture::LocalVideo).ok_or("pde_encode")?
+            };
+            unsafe { pramin::replace_entry(mmio, owned, pd0_at, word) }.map_err(|_| "pramin_pd0")?;
+            self.leaves[index].huge = false;
+            self.leaves[index].big = big;
+        }
         Ok(())
     }
 
@@ -868,7 +984,7 @@ impl DynamicVas {
         let at = pd0_phys + pd0_idx * 16 + 8;
         unsafe { pramin::replace_entry(mmio, pool_extent.clone(), at, ptr) }
             .map_err(|_| "pramin_pd0")?;
-        self.leaves[self.leaves_len] = LeafEntry { va_2m, phys: leaf_phys };
+        self.leaves[self.leaves_len] = LeafEntry { va_2m, phys: leaf_phys, pd0_at: pd0_phys + pd0_idx * 16, big: 0, huge: false };
         self.leaves_len += 1;
         let pte_at = leaf_phys + ((va % WINDOW) / PAGE) * 8;
         Ok((pte_at, pool_extent))
@@ -1025,6 +1141,14 @@ impl DynamicVas {
                 break;
             }
             written += count as u64;
+            // 64 KiB and 2 MiB pages for video memory; CPU memory stays in 4 KiB pages, as in Nouveau.
+            let run = (aperture == Aperture::LocalVideo).then(|| Run {
+                phys: phys_start + (written - count as u64) * PAGE, owned: owned.clone(), access, kind,
+            });
+            if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, run) } {
+                res = Err(e);
+                break;
+            }
         }
         if res.is_err() && written > 0 {
             let zeros = [0u64; PAGES_PER_WINDOW as usize];
@@ -1036,6 +1160,7 @@ impl DynamicVas {
                     let _ = unsafe {
                         pramin::write_entries_batch(mmio, owned_vram, base_at, &zeros[..count])
                     };
+                    let _ = unsafe { self.large_pages(mmio, chunk_va, count, None) };
                 }
                 cleared += count as u64;
             }
@@ -1094,6 +1219,10 @@ impl DynamicVas {
                     break;
                 }
                 touched = true;
+                if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, None) } {
+                    res = Err(e);
+                    break;
+                }
             }
             done += count as u64;
         }
@@ -1550,9 +1679,10 @@ mod tests {
         .unwrap();
 
         // Initial map allocates 1 chunk (zero_range: 2 selector writes), 1 PD0 (2), 3 leaf PDEs (6),
-        // and 3 batched PTE writes (6) = 16 selector writes total for 1024 PTEs (vs >2048 unbatched!).
+        // 3 batched PTE writes (6), and for the 64 KiB tables one page (2), 3 batches (6) and
+        // 3 pointers (6) = 30 selector writes total for 1024 PTEs (vs >2048 unbatched!).
         assert!(
-            mmio.selector_writes <= 24,
+            mmio.selector_writes <= 34,
             "expected batched selector writes, got {}",
             mmio.selector_writes
         );
@@ -1574,10 +1704,84 @@ mod tests {
         // Unmapping all 1024 pages takes only 3 PRAMIN batches (6 selector writes).
         mmio.selector_writes = 0;
         unsafe { vas.unmap_range(&mut mmio, &mut clock, va, pages, |_| false) }.unwrap();
-        assert_eq!(mmio.selector_writes, 6);
+        // Three more clear the 64 KiB tables (this mapping is 1 MiB off a 2 MiB page).
+        assert_eq!(mmio.selector_writes, 12);
         for idx in [0u64, 256, 1023] {
             let (pte_addr, _) = vas.lookup_leaf_entry(va + idx * PAGE).unwrap();
             assert_eq!(mmio.read64(pte_addr), 0);
         }
+    }
+
+    /// What the GPU's walker would find: page size, and the memory `va` leads to.
+    fn walk(vas: &DynamicVas, mmio: &FakeMmio, va: u64) -> Option<(u64, u64)> {
+        let leaf = vas.leaves[..vas.leaves_len].iter().find(|l| l.va_2m == va & !(WINDOW - 1))?;
+        let address = |entry: u64| (entry & 0x1_ffff_ff00) << 4;
+        let (low, high) = (mmio.read64(leaf.pd0_at), mmio.read64(leaf.pd0_at + 8));
+        if low & 1 != 0 {
+            return Some((WINDOW, address(low) + va % WINDOW));
+        }
+        if low != 0 {
+            let table = (low & !0xf) << 4;
+            let entry = mmio.read64(table + va % WINDOW / 65536 * 8);
+            if entry & 1 != 0 {
+                return Some((65536, address(entry) + va % 65536));
+            }
+        }
+        let entry = mmio.read64(((high & !0xff) << 4) + va % WINDOW / PAGE * 8);
+        (entry & 1 != 0).then(|| (PAGE, address(entry) + va % PAGE))
+    }
+
+    #[test]
+    fn video_memory_gets_the_largest_pages_that_fit_and_gives_them_up_again() {
+        let local = 0x1000_0000u64..0x1000_0000 + gr_vm::TABLE_PAGES as u64 * PAGE;
+        let root = local.start + gr_vm::ROOT_INDEX as u64 * PAGE;
+        let pool = ProgramVram::new(0x2000_0000..0x2040_0000).unwrap();
+        let mut vas = DynamicVas::new(local, root, Some(PageTablePool::new(pool, ProgramSlot::new(1).unwrap())));
+        let (mut mmio, mut clock) = (FakeMmio::new(), FakeClock(0));
+        let vram = 0x3000_0000u64..0x3100_0000;
+        let va = VA_USABLE_START;
+        let mut map = |vas: &mut DynamicVas, mmio: &mut FakeMmio, va: u64, pages: u64, phys: u64| {
+            unsafe { vas.map_vram(mmio, &mut clock, va, pages, phys, vram.clone(), 6) }.unwrap();
+        };
+        // 2 MiB, then 1 MiB more: one 2 MiB page and sixteen of 64 KiB.
+        map(&mut vas, &mut mmio, va, 768, vram.start);
+        assert_eq!(walk(&vas, &mmio, va + 0x12_3000), Some((WINDOW, vram.start + 0x12_3000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x2f_f000), Some((65536, vram.start + 0x2f_f000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x30_0000), None);
+        // One page taken out of the 2 MiB page: the rest stays, in small pages.
+        let mut clock = FakeClock(0);
+        unsafe { vas.unmap_range(&mut mmio, &mut clock, va + 0x1_0000, 1, |_| false) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va + 0x1_0000), None);
+        assert_eq!(walk(&vas, &mmio, va + 0x1_1000), Some((PAGE, vram.start + 0x1_1000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x1f_f000), Some((PAGE, vram.start + 0x1f_f000)));
+        // One page out of a 64 KiB page: its neighbours keep theirs.
+        unsafe { vas.unmap_range(&mut mmio, &mut clock, va + 0x20_1000, 1, |_| true) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va + 0x20_1000), None);
+        assert_eq!(walk(&vas, &mmio, va + 0x20_2000), Some((PAGE, vram.start + 0x20_2000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x21_2000), Some((65536, vram.start + 0x21_2000)));
+        // Memory that sits elsewhere in its 64 KiB than the address does: small pages only.
+        let mut map = |vas: &mut DynamicVas, mmio: &mut FakeMmio, va: u64, pages: u64, phys: u64| {
+            unsafe { vas.map_vram(mmio, &mut clock, va, pages, phys, vram.clone(), 0) }.unwrap();
+        };
+        map(&mut vas, &mut mmio, va + 0x40_0000, 512, vram.start + 0x80_1000);
+        assert_eq!(walk(&vas, &mmio, va + 0x40_0000), Some((PAGE, vram.start + 0x80_1000)));
+        // Mapped again over all of it: a 2 MiB page after small ones and after a hole.
+        map(&mut vas, &mut mmio, va, 512, vram.start + 0x40_0000);
+        assert_eq!(walk(&vas, &mmio, va + 0x1_0000), Some((WINDOW, vram.start + 0x41_0000)));
+        // Other memory over a part of a 2 MiB page.
+        map(&mut vas, &mut mmio, va + 0x8_0000, 16, vram.start + 0x60_0000);
+        assert_eq!(walk(&vas, &mmio, va + 0x8_f000), Some((65536, vram.start + 0x60_f000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x9_0000), Some((PAGE, vram.start + 0x49_0000)));
+        // CPU memory over a large page wins.
+        let mut clock = FakeClock(0);
+        let host = 0x5000_0000u64..0x5010_0000;
+        unsafe { vas.map_coherent(&mut mmio, &mut clock, va + 0x8_0000, 16, host.start, host.clone(), 0) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va + 0x8_0000).map(|(size, _)| size), Some(PAGE));
+        // Every table comes back and is given out empty.
+        unsafe { vas.forget_all(&mut mmio, &mut clock) }.unwrap();
+        assert!(vas.big_pages.is_empty());
+        unsafe { vas.map_vram(&mut mmio, &mut clock, va, 16, vram.start, vram.clone(), 0) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va), Some((65536, vram.start)));
+        assert_eq!(walk(&vas, &mmio, va + 0x1_0000), None);
     }
 }
