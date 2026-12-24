@@ -26,6 +26,47 @@ pub const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/ab
 pub const TWCC: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 pub const SDES_MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
 const MTU: usize = 1200;
+/// Bounded SRTP retransmit ring depth, matching `sex_rtp::RtpStream`'s 512-packet history.
+/// Power of two so `seq & (SRTP_CACHE_LEN - 1)` bijectively maps any 512-packet window,
+/// including across `u16::MAX -> 0` wraparound.
+const SRTP_CACHE_LEN: usize = 512;
+
+struct CachedSrtp {
+    ssrc: u32,
+    seq: u16,
+    payload_len: usize,
+    wire: Vec<u8>,
+}
+
+/// Bounded ring of already-protected SRTP wire packets for one sending transceiver.
+///
+/// Retransmitting cached bytes verbatim on `Rtcp::Nack` preserves the original RTP header
+/// extensions (AES-GCM AAD) and avoids calling `protect_rtp` a second time for the same
+/// `(ssrc, seq, roc)` — eliminating AES-GCM nonce reuse and staying compatible with TX
+/// replay-window enforcement.
+#[derive(Default)]
+struct SrtpCache {
+    slots: Vec<Option<CachedSrtp>>,
+}
+
+impl SrtpCache {
+    fn insert(&mut self, ssrc: u32, seq: u16, payload_len: usize, wire: Vec<u8>) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(SRTP_CACHE_LEN, || None);
+        }
+        let idx = (seq as usize) & (SRTP_CACHE_LEN - 1);
+        self.slots[idx] = Some(CachedSrtp { ssrc, seq, payload_len, wire });
+    }
+
+    fn get(&self, ssrc: u32, seq: u16) -> Option<&CachedSrtp> {
+        let slot = self.slots.get((seq as usize) & (SRTP_CACHE_LEN - 1))?.as_ref()?;
+        (slot.ssrc == ssrc && slot.seq == seq).then_some(slot)
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signaling { Stable, HaveLocalOffer, HaveRemoteOffer, HaveLocalPranswer, HaveRemotePranswer, Closed }
@@ -154,6 +195,7 @@ pub struct Transceiver {
     pub ssrc: u32,
     pub cname: String,
     stream: RtpStream,
+    srtp_cache: SrtpCache,
     vp8: sex_rtp::codec::Vp8,
     pub remote_ssrc: Option<u32>,
     /// The peer's msid for this m-line: stream ids and track id.
@@ -179,7 +221,7 @@ impl Transceiver {
         Transceiver {
             mid: None, kind, direction, current_direction: None, negotiated: None, stopped: false, mline: None, from_add_track: false,
             source: None, track_id, stream_ids: Vec::new(), encodings: alloc::vec![Encoding::default()], preferences: Vec::new(),
-            codecs: Vec::new(), ssrc, cname: cname.into(), stream: RtpStream::new(ssrc, 0, seq), vp8: Default::default(), remote_ssrc: None,
+            codecs: Vec::new(), ssrc, cname: cname.into(), stream: RtpStream::new(ssrc, 0, seq), srtp_cache: SrtpCache::default(), vp8: Default::default(), remote_ssrc: None,
             remote_streams: Vec::new(), remote_track: String::new(), jitter: None, depack: None, rstats: ReceiveStats::default(),
             sent: SendStats::default(), received: RecvStats::default(), want_keyframe: true, pli_at: 0, encoder: None, next_frame_ms: 0,
             audio_buf: Vec::new(), audio_ts: 0, video_ts_base: None,
@@ -230,6 +272,12 @@ pub struct Peer {
     remote_lite: bool,
     srtp_tx: Option<sex_srtp::Context>,
     srtp_rx: Option<sex_srtp::Context>,
+    #[cfg(test)]
+    tx_protect_calls: u64,
+    #[cfg(test)]
+    tx_replay_rejects: u64,
+    #[cfg(test)]
+    tx_replay: alloc::collections::BTreeMap<u32, (sex_rtp::packet::SeqUnwrapper, sex_srtp::ReplayWindow)>,
     pending_candidates: Vec<String>,
     events: VecDeque<Event>,
     out: VecDeque<(Route, Vec<u8>)>,
@@ -289,7 +337,14 @@ impl Peer {
             rng, certificate, config, signaling: Signaling::Stable, transceivers: Vec::new(), session_id, version: 1,
             local: None, remote: None, current_local: None, current_remote: None, last_offer: None, last_answer: None, stable_transceivers: 0,
             agent: None, transport_started: false, wants_transport: false, dtls: None, dtls_role: None, remote_fp: None, remote_ice: None, remote_lite: false,
-            srtp_tx: None, srtp_rx: None, pending_candidates: Vec::new(), events: VecDeque::new(), out: VecDeque::new(), frames: VecDeque::new(),
+            srtp_tx: None, srtp_rx: None,
+            #[cfg(test)]
+            tx_protect_calls: 0,
+            #[cfg(test)]
+            tx_replay_rejects: 0,
+            #[cfg(test)]
+            tx_replay: alloc::collections::BTreeMap::new(),
+            pending_candidates: Vec::new(), events: VecDeque::new(), out: VecDeque::new(), frames: VecDeque::new(),
             ice_state: "new", gathering: "new", connection: "new", dtls_state: "new", closed: false,
             bwe: BandwidthEstimator::new(800_000, 50_000, 4_000_000), remb_bps: None, twcc_seq: 0, twcc_rx: TwccRecorder::default(),
             ext_abs: None, ext_twcc: None, ext_mid: None, next_rtcp: 0, next_nack: 0, next_fb: 0,
@@ -341,7 +396,7 @@ impl Peer {
     }
 
     pub fn stop_transceiver(&mut self, i: usize) {
-        if let Some(t) = self.transceivers.get_mut(i) { t.stopped = true; t.source = None; t.direction = Direction::Inactive; }
+        if let Some(t) = self.transceivers.get_mut(i) { t.stopped = true; t.source = None; t.direction = Direction::Inactive; t.srtp_cache.clear(); }
     }
 
     /// Whether a new offer would differ from what was last agreed.
@@ -818,6 +873,9 @@ impl Peer {
                         let (tx, rx) = k.contexts();
                         self.srtp_tx = Some(tx);
                         self.srtp_rx = Some(rx);
+                        for t in self.transceivers.iter_mut() { t.srtp_cache.clear(); }
+                        #[cfg(test)]
+                        self.tx_replay.clear();
                     }
                     self.dtls_state = "connected";
                     self.update_connection();
@@ -920,11 +978,14 @@ impl Peer {
                 Rtcp::Nack { media_ssrc, pairs, .. } => {
                     let Some(ti) = self.transceivers.iter().position(|t| t.ssrc == media_ssrc) else { continue };
                     self.transceivers[ti].sent.nacks += 1;
+                    if self.srtp_tx.is_none() { continue; }
                     for seq in sex_rtp::rtcp::nack_seqs(&pairs) {
-                        let Some(p) = self.transceivers[ti].stream.resend(seq).cloned() else { continue };
-                        self.transceivers[ti].sent.retransmitted_packets += 1;
-                        self.transceivers[ti].sent.retransmitted_bytes += p.payload.len() as u64;
-                        self.send_packet(now, p, false);
+                        let Some(cached) = self.transceivers[ti].srtp_cache.get(media_ssrc, seq) else { continue };
+                        let payload_len = cached.payload_len as u64;
+                        if Self::transmit_raw(&mut self.agent, &mut self.out, &mut self.bytes_sent, &mut self.packets_sent, &cached.wire) {
+                            self.transceivers[ti].sent.retransmitted_packets += 1;
+                            self.transceivers[ti].sent.retransmitted_bytes += payload_len;
+                        }
                     }
                 }
                 Rtcp::Pli { media_ssrc, .. } => {
@@ -960,7 +1021,7 @@ impl Peer {
         }
     }
 
-    fn send_packet(&mut self, now: u64, mut p: Packet, fresh: bool) {
+    fn send_packet(&mut self, now: u64, ti: usize, mut p: Packet) {
         let Some(tx) = self.srtp_tx.as_mut() else { return };
         if let Some(id) = self.ext_abs { p.set_extension(id, sex_rtp::packet::abs_send_time(now * 1000).to_vec()); }
         if let Some(id) = self.ext_twcc {
@@ -969,19 +1030,44 @@ impl Peer {
             p.set_extension(id, s.to_be_bytes().to_vec());
             self.bwe.on_sent(s, p.payload.len() + 40, (now * 1000) as i64);
         }
+        let ssrc = p.ssrc;
+        let seq = p.seq;
+        let payload_len = p.payload.len();
         let raw = p.write();
+        #[cfg(test)]
+        {
+            self.tx_protect_calls += 1;
+            let (unwrapper, win) = self.tx_replay.entry(ssrc).or_default();
+            let idx = unwrapper.peek(seq);
+            if !win.check(idx) {
+                self.tx_replay_rejects += 1;
+                return;
+            }
+            let idx = unwrapper.unwrap(seq);
+            win.accept(idx);
+        }
         let Ok(w) = tx.protect_rtp(&raw) else { return };
-        let _ = fresh;
         self.transmit(&w);
+        self.transceivers[ti].srtp_cache.insert(ssrc, seq, payload_len, w);
+    }
+
+    fn transmit_raw(
+        agent: &mut Option<Agent>,
+        out: &mut VecDeque<(Route, Vec<u8>)>,
+        bytes_sent: &mut u64,
+        packets_sent: &mut u64,
+        data: &[u8],
+    ) -> bool {
+        let Some(a) = agent.as_mut() else { return false };
+        let Some(t) = a.send(data) else { return false };
+        *bytes_sent += data.len() as u64;
+        *packets_sent += 1;
+        out.push_back((t.route, t.data));
+        true
     }
 
     fn transmit(&mut self, data: &[u8]) {
-        let Some(a) = self.agent.as_mut() else { return };
-        if let Some(t) = a.send(data) {
-            self.bytes_sent += data.len() as u64;
-            self.packets_sent += 1;
-            self.out.push_back((t.route, t.data));
-        }
+        Self::transmit_raw(&mut self.agent, &mut self.out, &mut self.bytes_sent, &mut self.packets_sent, data);
     }
 
     fn send_rtcp(&mut self, packets: &[Rtcp]) {
@@ -1029,7 +1115,7 @@ impl Peer {
         if codec.is_audio() && t.sent.packets == 1 { if let Some(p) = pkts.first_mut() { p.marker = true; } }
         for mut p in pkts {
             if let (Some(id), Some(m)) = (self.ext_mid, mid.as_ref()) { p.set_extension(id, m.as_bytes().to_vec()); }
-            self.send_packet(now, p, true);
+            self.send_packet(now, i, p);
         }
     }
 
@@ -1126,7 +1212,7 @@ impl Peer {
         if let Some(a) = self.agent.as_mut() { a.close(now); while let Some(t) = a.poll_transmit() { self.out.push_back((t.route, t.data)); } }
         self.closed = true;
         self.signaling = Signaling::Closed;
-        for t in self.transceivers.iter_mut() { t.stopped = true; t.current_direction = None; t.source = None; }
+        for t in self.transceivers.iter_mut() { t.stopped = true; t.current_direction = None; t.source = None; t.srtp_cache.clear(); }
         self.ice_state = "closed";
         self.connection = "closed";
     }
@@ -1179,3 +1265,266 @@ fn remote_msid(s: &Session, m: &sex_sdp::Media) -> (Vec<String>, String) {
 fn ntp(now: u64) -> u64 { ((now / 1000) << 32) | (((now % 1000) << 32) / 1000) }
 
 pub fn ip_of(a: &SocketAddr) -> IpAddr { a.ip() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+
+    fn connect_pair() -> (Peer, Peer, SocketAddr, SocketAddr, u64) {
+        let addr_a: SocketAddr = "10.0.2.15:41001".parse().unwrap();
+        let addr_b: SocketAddr = "10.0.2.15:41002".parse().unwrap();
+        let mut a = Peer::new(Config::default(), [11; 32]);
+        let mut b = Peer::new(Config::default(), [22; 32]);
+        a.add_transceiver(Kind::Video, Direction::SendRecv, Some("camera".into()), "tv0".into(), alloc::vec!["s1".into()], Vec::new(), true);
+        let offer = a.create_offer(false).unwrap();
+        a.set_local_description(0, SdpType::Offer, &offer).unwrap();
+        b.set_remote_description(0, SdpType::Offer, &offer).unwrap();
+        let answer = b.create_answer().unwrap();
+        b.set_local_description(0, SdpType::Answer, &answer).unwrap();
+        a.set_remote_description(0, SdpType::Answer, &answer).unwrap();
+        a.start_transport(0, &[addr_a], &[]);
+        b.start_transport(0, &[addr_b], &[]);
+
+        let mut now = 0u64;
+        for _ in 0..1500 {
+            now += 1;
+            a.handle_timeout(now);
+            b.handle_timeout(now);
+            for _ in 0..4 {
+                let mut moved = false;
+                while let Some((route, data)) = a.poll_transmit() {
+                    let Route::Udp { from, to } = route else { panic!("unexpected route") };
+                    if to == addr_b { b.receive(now, addr_b, from, &data); moved = true; }
+                }
+                while let Some((route, data)) = b.poll_transmit() {
+                    let Route::Udp { from, to } = route else { panic!("unexpected route") };
+                    if to == addr_a { a.receive(now, addr_a, from, &data); moved = true; }
+                }
+                if !moved { break; }
+            }
+            while let Some(ev) = a.poll_event() {
+                if let Event::Candidate { line, .. } = ev { let _ = b.add_ice_candidate(now, &line); }
+            }
+            while let Some(ev) = b.poll_event() {
+                if let Event::Candidate { line, .. } = ev { let _ = a.add_ice_candidate(now, &line); }
+            }
+            if a.media_ready() && b.media_ready() { break; }
+        }
+        assert!(a.media_ready() && b.media_ready(), "peers failed to connect");
+        // Drain any remaining handshake packets so test captures start clean.
+        while a.poll_transmit().is_some() {}
+        while b.poll_transmit().is_some() {}
+        (a, b, addr_a, addr_b, now)
+    }
+
+    fn drain_rtp(p: &mut Peer, ssrc: u32) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some((_, data)) = p.poll_transmit() {
+            if data.len() >= 12 && sex_rtp::is_rtp_or_rtcp(data[0]) && !sex_rtp::is_rtcp(&data) {
+                let pkt_ssrc = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+                if pkt_ssrc == ssrc {
+                    let seq = u16::from_be_bytes([data[2], data[3]]);
+                    out.push((seq, data));
+                }
+            }
+        }
+        out
+    }
+
+    fn send_nack(sender: &mut Peer, receiver: &mut Peer, now: u64, media_ssrc: u32, seqs: &[u16]) {
+        let sender_ssrc = receiver.transceivers[0].ssrc;
+        let nack = Rtcp::Nack { sender_ssrc, media_ssrc, pairs: sex_rtp::rtcp::nack_pairs(seqs) };
+        let wire = receiver.srtp_tx.as_mut().unwrap().protect_rtcp(&Rtcp::compound(&[nack])).unwrap();
+        sender.receive_rtcp(now, &wire);
+    }
+
+    #[test]
+    fn srtp_cache_bounded_eviction_wraparound_and_guards() {
+        let mut cache = SrtpCache::default();
+        assert!(cache.slots.is_empty());
+        let ssrc = 0x1122_3344;
+        // Insert 600 packets across u16::MAX wraparound.
+        let start: u16 = 65_400;
+        for i in 0..600u16 {
+            let seq = start.wrapping_add(i);
+            cache.insert(ssrc, seq, 100 + i as usize, alloc::vec![(i & 0xff) as u8; 16]);
+        }
+        assert_eq!(cache.slots.len(), SRTP_CACHE_LEN);
+        // First 88 entries were evicted.
+        for i in 0..88u16 {
+            let seq = start.wrapping_add(i);
+            assert!(cache.get(ssrc, seq).is_none(), "evicted seq={seq} must miss");
+        }
+        // Latest 512 entries (including 65535 -> 0 wrap) are intact.
+        for i in 88..600u16 {
+            let seq = start.wrapping_add(i);
+            let entry = cache.get(ssrc, seq).expect("in-window seq must hit");
+            assert_eq!(entry.ssrc, ssrc);
+            assert_eq!(entry.seq, seq);
+            assert_eq!(entry.payload_len, 100 + i as usize);
+            assert_eq!(entry.wire, alloc::vec![(i & 0xff) as u8; 16]);
+        }
+        // Wrong SSRC must miss even for a cached seq.
+        assert!(cache.get(ssrc ^ 1, start.wrapping_add(599)).is_none());
+        // clear() wipes everything and frees slots.
+        cache.clear();
+        assert!(cache.slots.is_empty());
+        assert!(cache.get(ssrc, start.wrapping_add(599)).is_none());
+    }
+
+    #[test]
+    fn nack_retransmits_cached_srtp_without_reprotect_or_tx_replay_drop() {
+        let (mut a, mut b, _addr_a, _addr_b, mut now) = connect_pair();
+        assert_eq!(a.srtp_tx.as_ref().unwrap().profile(), sex_srtp::Profile::AeadAes128Gcm);
+        assert!(a.ext_abs.is_some() && a.ext_twcc.is_some() && a.ext_mid.is_some());
+
+        let ssrc = a.transceivers[0].ssrc;
+        let mut wire_by_seq: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+        let mut seqs = Vec::new();
+        for i in 0..6u32 {
+            now += 33;
+            let payload = alloc::vec![(0x30 + i) as u8; 400];
+            a.send_frame(now, 0, &payload, i == 0, i * 3000);
+            for (seq, w) in drain_rtp(&mut a, ssrc) {
+                seqs.push(seq);
+                wire_by_seq.insert(seq, w);
+            }
+        }
+        assert_eq!(seqs.len(), 6);
+        // Deliver packets 0, 3, 4, 5 to B's SRTP RX, leaving 1 and 2 "dropped" in flight.
+        for &idx in &[0usize, 3, 4, 5] {
+            let plain = b.srtp_rx.as_mut().unwrap().unprotect_rtp(&wire_by_seq[&seqs[idx]]).unwrap();
+            let parsed = Packet::parse(&plain).unwrap();
+            assert_eq!(parsed.seq, seqs[idx]);
+        }
+
+        let protect_calls_before = a.tx_protect_calls;
+        let twcc_before = a.twcc_seq;
+        assert_eq!(protect_calls_before, 6);
+        assert_eq!(a.tx_replay_rejects, 0);
+
+        // Advance time so ext_abs would mutate if re-built, and NACK dropped seqs[1] & seqs[2].
+        now += 123;
+        send_nack(&mut a, &mut b, now, ssrc, &[seqs[1], seqs[2]]);
+        let retx = drain_rtp(&mut a, ssrc);
+        assert_eq!(retx.len(), 2);
+        assert_eq!(retx[0].0, seqs[1]);
+        assert_eq!(retx[1].0, seqs[2]);
+        // Bit-for-bit identical SRTP wire bytes: zero AAD mutation, zero nonce reuse!
+        assert_eq!(retx[0].1, wire_by_seq[&seqs[1]]);
+        assert_eq!(retx[1].1, wire_by_seq[&seqs[2]]);
+        // Zero duplicate protect_rtp calls, zero TX replay rejects, zero twcc_seq mutation!
+        assert_eq!(a.tx_protect_calls, protect_calls_before);
+        assert_eq!(a.tx_replay_rejects, 0);
+        assert_eq!(a.twcc_seq, twcc_before);
+        assert_eq!(a.transceivers[0].sent.nacks, 1);
+        assert_eq!(a.transceivers[0].sent.retransmitted_packets, 2);
+        assert!(a.transceivers[0].sent.retransmitted_bytes > 0);
+
+        // Receiver decrypts both retransmitted SRTP packets cleanly.
+        for (seq, w) in &retx {
+            let plain = b.srtp_rx.as_mut().unwrap().unprotect_rtp(w).expect("retransmitted SRTP must decrypt");
+            let parsed = Packet::parse(&plain).unwrap();
+            assert_eq!(parsed.seq, *seq);
+            assert!(parsed.extension(a.ext_mid.unwrap()).is_some(), "original ext_mid preserved");
+        }
+
+        // Second NACK for seqs[1] (simulating lost 1st retry) still returns identical wire bytes
+        // without touching protect_rtp.
+        now += 80;
+        send_nack(&mut a, &mut b, now, ssrc, &[seqs[1]]);
+        let retx2 = drain_rtp(&mut a, ssrc);
+        assert_eq!(retx2.len(), 1);
+        assert_eq!(retx2[0].1, wire_by_seq[&seqs[1]]);
+        assert_eq!(a.tx_protect_calls, protect_calls_before);
+        assert_eq!(a.tx_replay_rejects, 0);
+
+        // Evict seqs[0] by sending SRTP_CACHE_LEN + 8 new packets, then verify NACK for evicted
+        // seq, unsent seq, and wrong SSRC never fall back to protect_rtp / stream.resend.
+        for i in 0..(SRTP_CACHE_LEN as u32 + 8) {
+            now += 1;
+            a.send_frame(now, 0, &[0x77; 64], false, 100_000 + i * 90);
+        }
+        let _ = drain_rtp(&mut a, ssrc);
+        let calls_after_evict = a.tx_protect_calls;
+        let retx_pkts_before = a.transceivers[0].sent.retransmitted_packets;
+        let unsent_seq = seqs[0].wrapping_sub(50);
+        send_nack(&mut a, &mut b, now + 10, ssrc, &[seqs[0], unsent_seq]);
+        send_nack(&mut a, &mut b, now + 10, ssrc ^ 0xdead_beef, &[seqs[1]]);
+        assert!(drain_rtp(&mut a, ssrc).is_empty(), "evicted/unsent/wrong-SSRC NACK must emit nothing");
+        assert_eq!(a.tx_protect_calls, calls_after_evict, "must never fall back to protect_rtp");
+        assert_eq!(a.transceivers[0].sent.retransmitted_packets, retx_pkts_before);
+
+        // Closing clears the SRTP cache so stale entries cannot be retransmitted.
+        let latest_seq = a.transceivers[0].stream.seq.wrapping_sub(1);
+        assert!(a.transceivers[0].srtp_cache.get(ssrc, latest_seq).is_some());
+        a.close(now + 20);
+        assert!(a.transceivers[0].srtp_cache.get(ssrc, latest_seq).is_none());
+    }
+
+    #[test]
+    fn tx_replay_guard_rejects_reencrypt_while_nack_cache_succeeds() {
+        let (mut a, mut b, _addr_a, _addr_b, mut now) = connect_pair();
+        let ssrc = a.transceivers[0].ssrc;
+        now += 10;
+        a.send_frame(now, 0, &[0xAB; 200], true, 9000);
+        let sent = drain_rtp(&mut a, ssrc);
+        assert_eq!(sent.len(), 1);
+        let (seq, orig_wire) = sent.into_iter().next().unwrap();
+
+        // Simulate what the old buggy NACK path did (cloning from stream.resend and re-calling
+        // send_packet -> protect_rtp): under #1819 TX ReplayWindow enforcement, it MUST be rejected!
+        let dup_pkt = a.transceivers[0].stream.resend(seq).unwrap().clone();
+        a.send_packet(now + 50, 0, dup_pkt);
+        assert_eq!(a.tx_replay_rejects, 1, "duplicate protect_rtp for same (ssrc, seq) must be rejected by TX ReplayWindow");
+        assert!(drain_rtp(&mut a, ssrc).is_empty(), "rejected duplicate send_packet must not emit bytes");
+
+        // By contrast, the real NACK handler serves cached protected SRTP verbatim without
+        // touching protect_rtp or triggering TX replay rejection.
+        let calls_before = a.tx_protect_calls;
+        send_nack(&mut a, &mut b, now + 60, ssrc, &[seq]);
+        let retx = drain_rtp(&mut a, ssrc);
+        assert_eq!(retx.len(), 1);
+        assert_eq!(retx[0].1, orig_wire);
+        assert_eq!(a.tx_protect_calls, calls_before);
+        assert_eq!(a.tx_replay_rejects, 1);
+
+        // Receiver still opens it cleanly.
+        let plain = b.srtp_rx.as_mut().unwrap().unprotect_rtp(&retx[0].1).unwrap();
+        assert_eq!(Packet::parse(&plain).unwrap().seq, seq);
+    }
+
+    #[test]
+    fn nack_across_u16_seq_wraparound_preserves_roc_and_wire_bytes() {
+        let (mut a, mut b, _addr_a, _addr_b, mut now) = connect_pair();
+        let ssrc = a.transceivers[0].ssrc;
+        a.transceivers[0].stream.seq = 65_533;
+
+        let mut wire_by_seq: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+        for i in 0..6u32 {
+            now += 20;
+            a.send_frame(now, 0, &[i as u8; 128], i == 0, i * 1800);
+            for (seq, w) in drain_rtp(&mut a, ssrc) {
+                wire_by_seq.insert(seq, w);
+            }
+        }
+        // Deliver 65533, 65534 (ROC 0) and 1, 2 (ROC 1), dropping 65535 (ROC 0) and 0 (ROC 1).
+        for seq in [65_533u16, 65_534, 1, 2] {
+            let plain = b.srtp_rx.as_mut().unwrap().unprotect_rtp(&wire_by_seq[&seq]).unwrap();
+            assert_eq!(Packet::parse(&plain).unwrap().seq, seq);
+        }
+
+        let calls_before = a.tx_protect_calls;
+        send_nack(&mut a, &mut b, now + 40, ssrc, &[65_535, 0]);
+        let retx = drain_rtp(&mut a, ssrc);
+        assert_eq!(retx.len(), 2);
+        assert_eq!(a.tx_protect_calls, calls_before);
+        assert_eq!(a.tx_replay_rejects, 0);
+        for (seq, w) in retx {
+            assert_eq!(w, wire_by_seq[&seq]);
+            let plain = b.srtp_rx.as_mut().unwrap().unprotect_rtp(&w).expect("ROC-spanning NACK must decrypt");
+            assert_eq!(Packet::parse(&plain).unwrap().seq, seq);
+        }
+    }
+}
