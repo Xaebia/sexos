@@ -445,6 +445,59 @@ class VerifyMwStackTests(unittest.TestCase):
             self.assertEqual(_run_cli(["--log", str(partial)])[0], 0)
             self.assertEqual(_run_cli(["--log", str(partial), "--require-all"])[0], 1)
 
+    def test_p1_r1_r2_and_p2_a_b_residuals(self) -> None:
+        # P1-R1: >4300-digit integer inside JSON input must exit 2 with ValidationError (no ValueError crash).
+        huge_json = '{"schema_version": 1, "metrics": {"boot_os_ms": ' + ("9" * 5000) + "}}"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "huge.json"
+            p.write_text(huge_json, encoding="utf-8")
+            rc, _, err = _run_cli(["--json-in", str(p)])
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err)
+            p_base = Path(tmp) / "huge_base.json"
+            p_base.write_text(
+                '{"schema_version": 1, "name": "x", "metrics": {"boot_os_ms": {"baseline": ' + ("9" * 5000) + "}}}",
+                encoding="utf-8",
+            )
+            rc_b, _, err_b = _run_cli(["--dry-run", "--baseline", str(p_base)])
+            self.assertEqual(rc_b, 2)
+            self.assertIn("error:", err_b)
+
+        # P1-R2: Run 1 unclassified pipeline= ms cleared on NVK_FINAL_RE / NVK_ERR_RE, never leaks into Run 2 warm bucket.
+        rtpipe_log = "\n".join([
+            "[nvk.rtpipe] pipeline=1 ms=632",
+            "[nvk.rtpipe] complete",
+            "[nvk.rtpipe] pipeline=1 ms=40",
+            "[nvk.rtpipe] cache hit=1 bytes=16384 load_ms=3 save_ms=0",
+            "[nvk.rtpipe] complete",
+        ])
+        parsed = mod.parse_log_text(rtpipe_log)
+        self.assertEqual(parsed["samples"]["nvk_rtpipe_pipeline_warm_ms"], [40.0])
+        self.assertTrue(any("unclassified nvk.rtpipe" in w for w in parsed["warnings"]))
+
+        rtpipe_err_log = "\n".join([
+            "[nvk.rtpipe] pipeline=1 ms=999",
+            "[nvk.rtpipe] stopped step=features (no ray tracing pipelines)",
+            "[nvk.rtpipe] pipeline=1 ms=42",
+            "[nvk.rtpipe] cache hit=1 bytes=16384 load_ms=3 save_ms=0",
+        ])
+        parsed_err = mod.parse_log_text(rtpipe_err_log)
+        self.assertEqual(parsed_err["samples"]["nvk_rtpipe_pipeline_warm_ms"], [42.0])
+        self.assertTrue(any("cleared on error" in w for w in parsed_err["warnings"]))
+
+        # P2-A & P2-B: [kaleidoscope.note] ignored; backslash host spoofing rejected.
+        site_log = "\n".join([
+            "remote> run +net kaleidoscope https://x.com/home",
+            "[kaleidoscope.note] ref=https://en.wikipedia.org/wiki/Main_Page",
+            "[web.pace] ms=1000 frames=0 busy_ms=11 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=989",
+            r"remote> run +net kaleidoscope https://evil.com\@youtube.com/",
+            "[web.pace] ms=1000 frames=0 busy_ms=55 events=0 worst_event_ms=1 ticks=1 worst_tick_ms=1 poll=m0/f0+0/p0+0/w0 quiet=945",
+        ])
+        sp = mod.parse_log_text(site_log)
+        self.assertEqual(sp["samples"].get("web_pace_x_busy_ms"), [11.0])
+        self.assertNotIn("web_pace_wikipedia_busy_ms", sp["samples"])
+        self.assertNotIn("web_pace_youtube_busy_ms", sp["samples"])
+
 
 if __name__ == "__main__":
     unittest.main()
