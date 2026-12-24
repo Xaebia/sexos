@@ -384,6 +384,11 @@ const STACK_DEFAULT:u64=1<<20;
 const STACK_MAX:u64=256<<20;
 /// Stack pages a run starts with (64 KiB); the rest of its stack is committed on touch.
 const STACK_COMMIT:usize=16;
+/// Bounded 16-entry LRU Content-Addressed Verified Code Cache (CAVCC).
+static CAVCC:Mutex<sex_pdx::program_store::Cavcc>=Mutex::new(sex_pdx::program_store::Cavcc::new());
+/// Drops all CAVCC entries (for tests/invalidation).
+#[allow(dead_code)]
+pub fn cavcc_clear(){CAVCC.lock().clear();}
 pub(crate) fn checked_program_image(len:usize,source:Option<ImageSource>)->Result<crate::boot_memory::ImageCopy,u64>{
     let copy=crate::boot_memory::program_image(len).ok_or(INVALID)?;
     if source.is_some_and(|approved|!approved.matches(&copy)){return Err(DENIED)}
@@ -436,9 +441,22 @@ fn load_program(app:&mut App,elf:&[u8],task:u32)->Result<(),u64>{
     // makes later is checked the same way when sealed (`code`).
     let hhdm=crate::HHDM_REQUEST.response().ok_or(DENIED)?.offset;
     let code=|page:u64|frame(page).filter(|_|parsed.executable(page)).map(|f|unsafe{core::slice::from_raw_parts((f+hhdm) as *const u8,4096)});
-    if let Some((index,at))=sex_pdx::program_code::scan_pages(image_pages as u64,code){
-        crate::serial_println!("[app.program.rejected] target={} bytes={} reason=key_instruction page={} offset={:#x}",app.target,len,index,at);
-        fail(app,count,"key_instruction");return Err(DENIED);
+    let key=CAVCC.lock().key(||{
+        let mut s=[0u8;32];
+        #[cfg(target_arch="x86_64")]let tsc=unsafe{core::arch::x86_64::_rdtsc()};
+        #[cfg(not(target_arch="x86_64"))]let tsc=0x9e37_79b9_7f4a_7c15u64;
+        s[..8].copy_from_slice(&tsc.to_le_bytes());s[8..16].copy_from_slice(&app.arena.to_le_bytes());
+        s[16..24].copy_from_slice(&(core::ptr::addr_of!(CAVCC) as u64).to_le_bytes());
+        s[24..32].copy_from_slice(&crate::interrupts::TICKS.load(Ordering::Relaxed).to_le_bytes());s
+    });
+    let digest=sex_pdx::program_store::cavcc_digest(&key,image_pages as u64,code);
+    let cached=CAVCC.lock().lookup(&digest);
+    if !cached{
+        if let Some((index,at))=sex_pdx::program_code::scan_pages(image_pages as u64,code){
+            crate::serial_println!("[app.program.rejected] target={} bytes={} reason=key_instruction page={} offset={:#x}",app.target,len,index,at);
+            fail(app,count,"key_instruction");return Err(DENIED);
+        }
+        CAVCC.lock().insert(digest);
     }
     // The stack: at the arena's top, sized by the file (`-z stack-size`) or 1 MiB, with
     // an unmapped guard page below it, so an overflow faults instead of reaching the heap.
@@ -459,7 +477,7 @@ fn load_program(app:&mut App,elf:&[u8],task:u32)->Result<(),u64>{
     let target=crate::ipc::DOMAIN_REGISTRY.get(app.target).ok_or(DENIED)?;
     let main=target.main_task.load(Ordering::Acquire);
     unsafe{(*main).rearm(task,entry,rsp,target);}
-    crate::serial_println!("[app.program.loaded] target={} task={} bytes={} pages={} entry={:#x} stack_pages={} stack_committed={}",app.target,task,len,count,entry,stack_pages,stack_pages.min(STACK_COMMIT));
+    crate::serial_println!("[app.program.loaded] target={} task={} bytes={} pages={} entry={:#x} stack_pages={} stack_committed={} cavcc={}",app.target,task,len,count,entry,stack_pages,stack_pages.min(STACK_COMMIT),cached as u8);
     Ok(())
 }
 /// More memory for the calling program's current run: the arena's next pages after its
@@ -473,11 +491,7 @@ pub fn grow(pd:&ProtectionDomain,want:u64)->[u64;3]{
         if want>m::MAX_PAGES_PER_CALL{return Err(m::INVALID)}
         let mut apps=apps_lock!().ok_or(m::RETRY)?;
         let app=apps.iter_mut().find(|a|a.ready&&a.target==pd.id).ok_or(m::DENIED)?;
-        if !app.reusable||!app.activated||app.arena==0||app.retired||app.rebirthing||app.forced{return Err(m::DENIED)}
-        let main=pd.main_task.load(Ordering::Acquire);
-        if main.is_null()||main as usize!=app.main{return Err(m::DENIED)}
-        let task=unsafe{&*main};
-        if task.id!=app.task||task.state.snapshot().exited{return Err(m::DENIED)}
+        live(app,pd).map_err(|_|m::DENIED)?;
         let base=app.arena+(app.image_pages*4096) as u64;
         let (first,want)=(app.image_pages+app.grown,want as usize);
         if want==0{return Ok([0,base,app.grown as u64])}
@@ -615,11 +629,7 @@ pub fn code(pd:&ProtectionDomain,op:u64,va:u64,want:u64)->[u64;3]{
         if (op!=c::SEAL&&op!=c::OPEN)||want==0||want>c::MAX_PAGES_PER_CALL||va&0xFFF!=0{return Err((c::INVALID,0))}
         let mut apps=apps_lock!().ok_or((c::RETRY,0))?;
         let app=apps.iter_mut().find(|a|a.ready&&a.target==pd.id).ok_or((c::DENIED,0))?;
-        if !app.reusable||!app.activated||app.arena==0||app.retired||app.rebirthing||app.forced{return Err((c::DENIED,0))}
-        let main=pd.main_task.load(Ordering::Acquire);
-        if main.is_null()||main as usize!=app.main{return Err((c::DENIED,0))}
-        let task=unsafe{&*main};
-        if task.id!=app.task||task.state.snapshot().exited{return Err((c::DENIED,0))}
+        live(app,pd).map_err(|_|(c::DENIED,0))?;
         // Only the heap: pages `grow` gave this run, which are the manifest's last
         // `grown` entries, in address order from just past the image.
         let heap=app.arena+(app.image_pages*4096) as u64;
