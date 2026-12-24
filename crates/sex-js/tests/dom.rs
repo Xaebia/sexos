@@ -306,8 +306,21 @@ fn animation_frame_callbacks_can_cancel_siblings() {
         const sibling = requestAnimationFrame(() => console.log('cancelled'));
         requestAnimationFrame(time => console.log('same time', time === firstTime));
     "#, "frame.js").unwrap();
-    assert!(s.dispatch("tick").unwrap() >= 0);
+    let started = std::time::Instant::now();
+    let next = s.dispatch("tick").unwrap();
+    assert!(next >= 0 && next <= 16, "expected 60 Hz frame pacing, got {next}");
     assert_eq!(logs(&mut s), ["0:first true", "0:same time true"]);
+    if next > 0 {
+        let early = s.dispatch("tick").unwrap();
+        if early < 0 {
+            assert!(started.elapsed() >= std::time::Duration::from_millis(15), "nested rAF fired early");
+            assert_eq!(logs(&mut s), ["0:nested"]);
+            return;
+        }
+        assert!(early <= 16, "nested rAF should wait for next frame, got {early}");
+        assert!(logs(&mut s).is_empty(), "nested rAF fired early");
+        std::thread::sleep(std::time::Duration::from_millis(early as u64 + 2));
+    }
     assert_eq!(s.dispatch("tick").unwrap(), -1);
     assert_eq!(logs(&mut s), ["0:nested"]);
 }

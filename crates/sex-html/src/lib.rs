@@ -99,6 +99,8 @@ pub fn styles(dom: &Dom, extra_css: &[&str], width: i32, height: i32) -> Vec<Opt
     styles_at(dom, extra_css, width, height, 0, &mut Timeline::default()).0
 }
 
+type SheetKey = ((u64, u64), usize, i32, Option<dom::NodeId>);
+
 /// When each element's CSS animation started, kept from one styling to the next.
 #[derive(Default)]
 pub struct Timeline {
@@ -106,114 +108,253 @@ pub struct Timeline {
     transitions: style::TransitionState,
     /// When animations found by the first styling start; the time of that styling if None.
     pub begun: Option<u64>,
-    /// Style sheets parsed by the last styling, by (text hash, length, viewport width):
-    /// a page's sheets rarely change between stylings, and parsing YouTube's 3 MB of
-    /// CSS took ~70 ms of each one.
-    parsed: Vec<(u64, usize, i32, alloc::rc::Rc<css::Sheet>)>,
+    /// Style sheets parsed by the last styling, by (128-bit text hash, length, viewport width, scope):
+    /// covers UA, external, `<style>`, and `adoptedStyleSheets` so warm relayouts parse 0 sheets.
+    parsed: Vec<(SheetKey, alloc::rc::Rc<css::Sheet>)>,
+    /// Pre-indexed cascade rule buckets for the exact sheet sequence from the last styling.
+    cached_index: Option<(Vec<alloc::rc::Rc<css::Sheet>>, alloc::rc::Rc<style::CascadeIndex>)>,
 }
 
-fn sheet_hash(text: &str) -> u64 {
+fn sheet_hash(text: &str) -> (u64, u64) {
     let b = text.as_bytes();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut chunks = b.chunks_exact(8);
-    for c in &mut chunks { h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100_0000_01b3).rotate_left(29); }
-    for &x in chunks.remainder() { h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3); }
-    h
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h1 = (h1 ^ w).wrapping_mul(0x100_0000_01b3).rotate_left(29);
+        h2 = (h2 ^ w.wrapping_mul(0xbf58_476d_1ce4_e5b9)).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(31);
+    }
+    for &x in chunks.remainder() {
+        h1 = (h1 ^ x as u64).wrapping_mul(0x100_0000_01b3);
+        h2 = (h2 ^ ((x as u64) << 7 | 1)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    (h1, h2)
 }
 
 impl Timeline {
-    /// `text` parsed, from the last styling's sheets when it was among them.
-    fn sheet(&self, text: &str, width: i32, kept: &mut Vec<(u64, usize, i32, alloc::rc::Rc<css::Sheet>)>) -> alloc::rc::Rc<css::Sheet> {
-        let key = (sheet_hash(text), text.len(), width);
-        let found = kept.iter().chain(self.parsed.iter()).find(|e| (e.0, e.1, e.2) == key).map(|e| e.3.clone());
-        let sheet = found.unwrap_or_else(|| alloc::rc::Rc::new(css::parse_sheet(text, width)));
-        if !kept.iter().any(|e| (e.0, e.1, e.2) == key) { kept.push((key.0, key.1, key.2, sheet.clone())); }
+    /// `text` parsed (with optional `scope`), reusing the cached `Rc<css::Sheet>` from the
+    /// last styling when unchanged.
+    fn sheet(
+        &self,
+        text: &str,
+        width: i32,
+        scope: Option<dom::NodeId>,
+        kept: &mut Vec<(SheetKey, alloc::rc::Rc<css::Sheet>)>,
+    ) -> alloc::rc::Rc<css::Sheet> {
+        let h = sheet_hash(text);
+        let key: SheetKey = (h, text.len(), width, scope);
+        if let Some((_, sh)) = kept.iter().chain(self.parsed.iter()).find(|e| e.0 == key) {
+            let sheet = alloc::rc::Rc::clone(sh);
+            if !kept.iter().any(|e| e.0 == key) { kept.push((key, alloc::rc::Rc::clone(&sheet))); }
+            return sheet;
+        }
+        // If another scope already parsed the exact same CSS at this width, clone its rules
+        // instead of re-parsing raw CSS text.
+        let sheet = if let Some((_, base)) = kept.iter().chain(self.parsed.iter()).find(|e| e.0 .0 == h && e.0 .1 == text.len() && e.0 .2 == width) {
+            alloc::rc::Rc::new(css::Sheet {
+                scope,
+                rules: base.rules.clone(),
+                keyframes: base.keyframes.clone(),
+                font_faces: base.font_faces.clone(),
+                layers: base.layers.clone(),
+            })
+        } else {
+            let mut parsed = css::parse_sheet(text, width);
+            parsed.scope = scope;
+            alloc::rc::Rc::new(parsed)
+        };
+        kept.push((key, alloc::rc::Rc::clone(&sheet)));
         sheet
     }
 }
 
 impl Timeline {
     /// Animations that apply when first styled count from `ms`.
-    pub fn starting_at(ms: u64) -> Self { Timeline { starts: Default::default(), transitions: Default::default(), begun: Some(ms), parsed: Vec::new() } }
+    pub fn starting_at(ms: u64) -> Self { Timeline { begun: Some(ms), ..Self::default() } }
 }
 
 /// [`styles`] at `now_ms`, with CSS animations at that moment: each runs from when it
 /// first applied to its element (as `timeline` remembers). The flag is true while an
 /// animation is still running (style again soon).
 pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms: u64, timeline: &mut Timeline) -> (Vec<Option<Style>>, bool) {
-    let mut kept = Vec::new();
-    let ua = timeline.sheet(style::USER_AGENT_CSS, width, &mut kept);
-    let mut author: Vec<alloc::rc::Rc<css::Sheet>> = extra_css.iter().map(|c| timeline.sheet(c, width, &mut kept)).collect();
-    for (text, media, scope) in page_styles(dom) {
-        if media.map_or(true, |m| css::media_matches(&m, width)) {
-            if scope.is_some() {
-                let mut sheet = css::parse_sheet(&text, width);
-                sheet.scope = scope;
-                author.push(alloc::rc::Rc::new(sheet));
-            } else {
-                author.push(timeline.sheet(&text, width, &mut kept));
+    let mut kept = Vec::with_capacity(1 + extra_css.len() + dom.adopted_styles.len() + 4);
+    let mut all_rcs: Vec<alloc::rc::Rc<css::Sheet>> = Vec::with_capacity(1 + extra_css.len() + dom.adopted_styles.len() + 4);
+    all_rcs.push(timeline.sheet(style::USER_AGENT_CSS, width, None, &mut kept));
+    for c in extra_css {
+        all_rcs.push(timeline.sheet(c, width, None, &mut kept));
+    }
+    // Collect `<style>` elements via a compact stack walk (no full-DOM `descendants` Vec).
+    let mut style_stack = Vec::with_capacity(64);
+    style_stack.push(Dom::ROOT);
+    while let Some(id) = style_stack.pop() {
+        if let Kind::Element { tag, .. } = &dom.nodes[id].kind {
+            if tag == "style" {
+                let media_ok = dom.attr(id, "media").map_or(true, |m| css::media_matches(m, width));
+                if media_ok {
+                    let text = dom.text_content(id);
+                    // A `<style>` inside a shadow tree styles only that tree.
+                    let scope = match dom.style_scope(id) { Dom::ROOT => None, r => Some(r) };
+                    all_rcs.push(timeline.sheet(&text, width, scope, &mut kept));
+                }
+                continue;
+            }
+        }
+        for &c in dom.nodes[id].children.iter().rev() {
+            if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
+                style_stack.push(c);
             }
         }
     }
-    // Adopted sheets carry their scope, so they are parsed each time.
+    // Adopted sheets are cached by (hash, len, width, Some(root)) too.
     for (&root, text) in &dom.adopted_styles {
-        let mut sheet = css::parse_sheet(text, width);
-        sheet.scope = Some(root);
-        author.push(alloc::rc::Rc::new(sheet));
+        all_rcs.push(timeline.sheet(text, width, Some(root), &mut kept));
     }
     timeline.parsed = kept;
-    let mut sheets: Vec<&css::Sheet> = Vec::with_capacity(author.len() + 1);
-    sheets.push(&ua);
-    sheets.extend(author.iter().map(|s| &**s));
-    let mut cascade = style::Cascade::new(dom, sheets);
+
+    // Reuse the pre-indexed `CascadeIndex` when the sheet sequence is identical.
+    let index = match &timeline.cached_index {
+        Some((prev_sheets, idx))
+            if prev_sheets.len() == all_rcs.len()
+                && prev_sheets.iter().zip(&all_rcs).all(|(a, b)| alloc::rc::Rc::ptr_eq(a, b)) =>
+        {
+            alloc::rc::Rc::clone(idx)
+        }
+        _ => {
+            let sheet_refs: Vec<&css::Sheet> = all_rcs.iter().map(|s| &**s).collect();
+            let idx = alloc::rc::Rc::new(style::CascadeIndex::build(&sheet_refs));
+            timeline.cached_index = Some((all_rcs.clone(), alloc::rc::Rc::clone(&idx)));
+            idx
+        }
+    };
+
+    let sheets: Vec<&css::Sheet> = all_rcs.iter().map(|s| &**s).collect();
+    let mut cascade = style::Cascade::with_index(dom, sheets, &index);
     cascade.now_ms = now_ms;
     cascade.start_default = timeline.begun.take().unwrap_or(now_ms);
     cascade.starts = core::cell::RefCell::new(core::mem::take(&mut timeline.starts));
     cascade.transitions_before = core::cell::RefCell::new(core::mem::take(&mut timeline.transitions));
+
     let mut out: Vec<Option<Style>> = alloc::vec![None; dom.nodes.len()];
+    let root_style = Style::initial();
+    let mut root_font = 16;
+    let mut scratch = style::StyleScratch::default();
+    let has_transitions = cascade.has_transitions;
+
+    // Pre-order DFS maintaining the 128-bit ancestor bloom filter, active shadow scope,
+    // and `display: none` subtree flag in a single pass with zero full-DOM allocation.
+    struct Frame {
+        id: dom::NodeId,
+        bloom: [u64; 2],
+        scope: dom::NodeId,
+        parent_hidden: bool,
+        /// The container-query context the element's rules are evaluated in.
+        cq: alloc::rc::Rc<container_queries::ContainerContext>,
+    }
     let root_ctx = alloc::rc::Rc::new(container_queries::ContainerContext::new(
         container_queries::ContainerType::InlineSize,
         width.max(1) as f32,
         height.max(1) as f32,
     ));
-    let mut cq_ctxs: Vec<Option<alloc::rc::Rc<container_queries::ContainerContext>>> =
-        alloc::vec![None; dom.nodes.len()];
-    let root = Style::initial();
-    let mut root_font = 16;
-    // Document order: scripts may move nodes, so arena order is not tree order.
-    let order = dom.descendants(Dom::ROOT);
-    let _index = dom.index_for_matching(&order);
-    for &id in &order {
-        if !matches!(dom.nodes[id].kind, Kind::Element { .. }) { continue; }
-        let p_id = dom.nodes[id].parent;
-        let parent = p_id.and_then(|p| out[p].as_ref()).unwrap_or(&root);
-        let parent_cq = p_id.and_then(|p| cq_ctxs[p].as_ref()).unwrap_or(&root_ctx);
-        let s = style::compute_in_container(dom, &cascade, id, parent, root_font, (width, height), Some(parent_cq));
-        if dom.tag(id) == Some("html") { root_font = s.font_size; }
-        let eff_w = s.width.resolve(parent_cq.width as i32).unwrap_or(parent_cq.width as i32).max(0) as f32;
-        let eff_h = s.height.resolve(parent_cq.height as i32).unwrap_or(parent_cq.height as i32).max(0) as f32;
+    let mut stack: Vec<Frame> = Vec::with_capacity(64);
+    for &c in dom.nodes[Dom::ROOT].children.iter().rev() {
+        if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
+            stack.push(Frame { id: c, bloom: [0, 0], scope: Dom::ROOT, parent_hidden: false, cq: root_ctx.clone() });
+        }
+    }
+
+    while let Some(Frame { id, bloom, scope, parent_hidden, cq }) = stack.pop() {
+        let Kind::Element { tag, attrs } = &dom.nodes[id].kind else {
+            for &c in dom.nodes[id].children.iter().rev() {
+                if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
+                    stack.push(Frame { id: c, bloom, scope, parent_hidden, cq: cq.clone() });
+                }
+            }
+            continue;
+        };
+
+        let parent = dom.nodes[id].parent.and_then(|p| out[p].as_ref()).unwrap_or(&root_style);
+
+        // Hidden subtree fast-path: when parent is `display: none` and the document has no
+        // CSS transitions, every descendant is forced to `display: none` without cascade matching.
+        if parent_hidden && !has_transitions {
+            let mut s = Style::inherit(parent);
+            s.display = style::Display::None;
+            out[id] = Some(s);
+            for &c in dom.nodes[id].children.iter().rev() {
+                if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
+                    stack.push(Frame { id: c, bloom, scope, parent_hidden: true, cq: cq.clone() });
+                }
+            }
+            continue;
+        }
+
+        let node_scope = if tag == "sx-shadow" { id } else { scope };
+        let mut s = style::compute_with_scratch(
+            dom,
+            &cascade,
+            id,
+            parent,
+            root_font,
+            (width, height),
+            bloom,
+            node_scope,
+            Some(&cq),
+            &mut scratch,
+        );
+        if parent_hidden { s.display = style::Display::None; }
+        if tag == "html" { root_font = s.font_size; }
+        let child_hidden = s.display == style::Display::None;
+        // A container (or a box of another size) starts a new container-query context.
+        let eff_w = s.width.resolve(cq.width as i32).unwrap_or(cq.width as i32).max(0) as f32;
+        let eff_h = s.height.resolve(cq.height as i32).unwrap_or(cq.height as i32).max(0) as f32;
         let is_container = s.container_type != container_queries::ContainerType::Normal || !s.container_names.is_empty();
-        if is_container || (eff_w - parent_cq.width).abs() > 0.5 || (eff_h - parent_cq.height).abs() > 0.5 {
+        let child_cq = if is_container || (eff_w - cq.width).abs() > 0.5 || (eff_h - cq.height).abs() > 0.5 {
             let mut next_cq = container_queries::ContainerContext::new(s.container_type, eff_w, eff_h)
                 .with_font_sizes(s.font_size as f32, root_font as f32)
-                .with_parent(parent_cq.clone());
+                .with_parent(cq.clone());
             if !s.container_names.is_empty() {
                 next_cq.names = s.container_names.clone();
             }
-            cq_ctxs[id] = Some(alloc::rc::Rc::new(next_cq));
+            alloc::rc::Rc::new(next_cq)
         } else {
-            cq_ctxs[id] = Some(parent_cq.clone());
-        }
+            cq.clone()
+        };
         out[id] = Some(s);
-    }
-    // display:none hides the subtree; carry it down so layout can skip quickly.
-    for &id in &order {
-        if let Some(p) = dom.nodes[id].parent {
-            if out[p].as_ref().map_or(false, |s| s.display == style::Display::None) {
-                if let Some(s) = out[id].as_mut() { s.display = style::Display::None; }
+
+        let children = &dom.nodes[id].children;
+        if children.is_empty() { continue; }
+        let has_non_text = children.iter().any(|&c| !matches!(dom.nodes[c].kind, Kind::Text(_)));
+        if !has_non_text { continue; }
+
+        let child_bloom = if child_hidden && !has_transitions {
+            bloom
+        } else {
+            let mut b = bloom;
+            css::bloom_add(&mut b, b't', tag);
+            let mut seen_id = false;
+            let mut seen_class = false;
+            for (n, v) in attrs {
+                if !seen_id && n == "id" {
+                    seen_id = true;
+                    css::bloom_add(&mut b, b'#', v);
+                } else if !seen_class && n == "class" {
+                    seen_class = true;
+                    for cls in v.split_ascii_whitespace() {
+                        css::bloom_add(&mut b, b'.', cls);
+                    }
+                }
+            }
+            b
+        };
+
+        for &c in children.iter().rev() {
+            if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
+                stack.push(Frame { id: c, bloom: child_bloom, scope: node_scope, parent_hidden: child_hidden, cq: child_cq.clone() });
             }
         }
     }
+
     timeline.starts = cascade.seen.take();
     timeline.transitions = cascade.transitions_after.take();
     (out, cascade.animating.get())

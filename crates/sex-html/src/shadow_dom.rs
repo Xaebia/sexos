@@ -139,6 +139,11 @@ impl ShadowDom {
         Self::default()
     }
 
+    /// No shadow root is attached anywhere.
+    pub fn is_empty(&self) -> bool {
+        self.by_host.is_empty() && self.by_root.is_empty()
+    }
+
     /// Builds a read-only [`ShadowDom`] view from `<sx-shadow>` host-attached containers already present in `dom`.
     pub fn from_dom(dom: &Dom) -> Self {
         let mut s = Self::new();

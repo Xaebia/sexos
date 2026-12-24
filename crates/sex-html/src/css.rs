@@ -57,6 +57,26 @@ pub struct Selector {
     pub parts: Vec<Compound>,
     pub links: Vec<Combinator>,
     pub specificity: u32,
+    /// Precomputed 128-bit bloom mask of required ancestor tag/id/class tokens for
+    /// compounds strictly left of a `Descendant` or `Child` combinator.
+    pub(crate) ancestor_bloom: [u64; 2],
+}
+
+/// Hash a token `(kind, text)` into two bit positions of a 128-bit ancestor bloom filter.
+/// `kind` separates token namespaces: `b't'` (tag), `b'#'` (id), `b'.'` (class).
+#[inline]
+pub(crate) fn bloom_add(bits: &mut [u64; 2], kind: u8, text: &str) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (kind as u64);
+    for &b in text.as_bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    bits[0] |= 1u64 << (h & 63);
+    bits[1] |= 1u64 << ((h >> 6) & 63);
 }
 
 #[derive(Clone, Debug)]
@@ -519,7 +539,20 @@ fn parse_selector_depth(text: &str, nesting: usize) -> Option<Selector> {
     }
     if parts.is_empty() || pending.is_some() { return None; }
     let specificity = parts.iter().map(compound_specificity).sum();
-    Some(Selector { parts, links, specificity })
+    // Every compound `parts[idx]` whose outgoing link `links[idx]` is `Child` or `Descendant`
+    // is mathematically guaranteed to match a strict ancestor of the matched element (sibling
+    // combinators preserve the ancestor set). Never include tokens from `:not/:is/:where/:has`
+    // or from sibling-only compounds.
+    let mut ancestor_bloom = [0u64; 2];
+    for (idx, &link) in links.iter().enumerate() {
+        if matches!(link, Combinator::Descendant | Combinator::Child) {
+            let p = &parts[idx];
+            if let Some(tag) = &p.tag { bloom_add(&mut ancestor_bloom, b't', tag); }
+            if let Some(id) = &p.id { bloom_add(&mut ancestor_bloom, b'#', id); }
+            for cls in &p.classes { bloom_add(&mut ancestor_bloom, b'.', cls); }
+        }
+    }
+    Some(Selector { parts, links, specificity, ancestor_bloom })
 }
 
 fn compound_specificity(c: &Compound) -> u32 {
@@ -711,7 +744,7 @@ pub fn matches(dom: &Dom, node: NodeId, sel: &Selector) -> bool {
 }
 
 pub(crate) fn matches_element(dom: &Dom, node: NodeId, sel: &Selector) -> bool {
-    matches_from(dom, node, sel, sel.parts.len() - 1, None, None)
+    matches_from(dom, node, sel, sel.parts.len() - 1, None, None, true)
 }
 
 /// Shadow-DOM-aware selector match respecting CSS Scoping Level 1 (`:host`,
@@ -734,7 +767,14 @@ pub(crate) fn matches_element_in_scope(
     if !crate::shadow_dom::can_style_match(dom, shadows, rule_scope, node, &scoping) {
         return false;
     }
-    matches_from(dom, node, sel, sel.parts.len() - 1, None, Some((shadows, rule_scope)))
+    matches_from(dom, node, sel, sel.parts.len() - 1, None, Some((shadows, rule_scope)), true)
+}
+
+/// Fast path used by `style::Cascade` when the 128-bit ancestor bloom filter has already
+/// been checked (so `dom.match_index` is not built and `dom.no_ancestor_has` can be skipped).
+#[inline]
+pub(crate) fn matches_element_no_dom_index(dom: &Dom, node: NodeId, sel: &Selector) -> bool {
+    matches_from(dom, node, sel, sel.parts.len() - 1, None, None, false)
 }
 
 /// [`matches`] with `:scope` being `scope` (a script's `element.matches()`).
@@ -754,12 +794,13 @@ fn matches_from(
     at: usize,
     anchor: Option<(Combinator, NodeId)>,
     shadow: Option<(&crate::shadow_dom::ShadowDom, NodeId)>,
+    check_dom_index: bool,
 ) -> bool {
     if !matches_compound_in(dom, node, &sel.parts[at], shadow) { return false; }
     if at == 0 { return anchor.is_none_or(|(c, a)| related(dom, a, c, node)); }
     if matches!(sel.links[at - 1], Combinator::Child | Combinator::Descendant) {
         let up = &sel.parts[at - 1];
-        if up.never || dom.no_ancestor_has(node, up.tag.as_deref(), up.id.as_deref(), &up.classes) { return false; }
+        if up.never || (check_dom_index && dom.no_ancestor_has(node, up.tag.as_deref(), up.id.as_deref(), &up.classes)) { return false; }
     }
     let parent_step = |n: NodeId| -> Option<NodeId> {
         let p = dom.nodes[n].parent?;
@@ -772,20 +813,20 @@ fn matches_from(
         }
     };
     match sel.links[at - 1] {
-        Combinator::Child => parent_step(node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor, shadow)),
+        Combinator::Child => parent_step(node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor, shadow, check_dom_index)),
         Combinator::Descendant => {
             let mut p = parent_step(node);
             while let Some(n) = p {
-                if matches_from(dom, n, sel, at - 1, anchor, shadow) { return true; }
+                if matches_from(dom, n, sel, at - 1, anchor, shadow, check_dom_index) { return true; }
                 p = parent_step(n);
             }
             false
         }
-        Combinator::Next => dom.prev_element(node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor, shadow)),
+        Combinator::Next => dom.prev_element(node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor, shadow, check_dom_index)),
         Combinator::Subsequent => {
             let mut p = dom.prev_element(node);
             while let Some(n) = p {
-                if matches_from(dom, n, sel, at - 1, anchor, shadow) { return true; }
+                if matches_from(dom, n, sel, at - 1, anchor, shadow, check_dom_index) { return true; }
                 p = dom.prev_element(n);
             }
             false
@@ -818,7 +859,7 @@ fn has(dom: &Dom, node: NodeId, inner: &[(Combinator, Selector)]) -> bool {
         // Only the subtree is searched; past its end the relation can't hold.
         let mut stack: Vec<NodeId> = dom.nodes[within].children.iter().rev().copied().collect();
         while let Some(n) = stack.pop() {
-            if matches_from(dom, n, sel, sel.parts.len() - 1, Some((*c, node)), None) { return true; }
+            if matches_from(dom, n, sel, sel.parts.len() - 1, Some((*c, node)), None, false) { return true; }
             stack.extend(dom.nodes[n].children.iter().rev().copied());
         }
         false
@@ -863,12 +904,18 @@ fn matches_compound_in(
     shadow: Option<(&crate::shadow_dom::ShadowDom, NodeId)>,
 ) -> bool {
     if c.never { return false; }
-    let Kind::Element { tag, .. } = &dom.nodes[node].kind else { return false };
+    let Kind::Element { tag, attrs } = &dom.nodes[node].kind else { return false };
     if let Some(t) = &c.tag { if t != tag { return false; } }
-    if let Some(id) = &c.id { if dom.attr(node, "id") != Some(id.as_str()) { return false; } }
-    if !c.classes.iter().all(|k| dom.has_class(node, k)) { return false; }
+    if let Some(id) = &c.id {
+        if attrs.iter().find(|(n, _)| n == "id").map(|(_, v)| v.as_str()) != Some(id.as_str()) { return false; }
+    }
+    if !c.classes.is_empty() {
+        let Some((_, class_val)) = attrs.iter().find(|(n, _)| n == "class") else { return false };
+        if !c.classes.iter().all(|k| class_val.split_ascii_whitespace().any(|w| w == k)) { return false; }
+    }
     for (name, op) in &c.attrs {
-        let Some(v) = dom.attr(node, name) else { return false };
+        let Some((_, v)) = attrs.iter().find(|(n, _)| n == name) else { return false };
+        let v = v.as_str();
         let ok = match op {
             AttrOp::Exists => true,
             AttrOp::Equals(x) => v == x,

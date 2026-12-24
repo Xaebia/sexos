@@ -393,23 +393,484 @@ summary { font-weight: bold }
 
 #[derive(Clone, Copy)]
 struct Applied {
-    origin: u8,
-    layer_rank: usize,
-    specificity: u32,
-    si: u32,
+    key: u64,
+    rule: u32,
+    decl: u32,
+    /// `@layer` rank of the rule among all page layers (`u32::MAX` = unlayered).
+    layer: u32,
+}
+
+impl Applied {
+    /// Normal cascade order: origin, then `@layer` (unlayered last), then specificity and order.
+    #[inline]
+    fn normal_order(&self) -> (u64, u32, u64, u32, u32) { (self.key >> 62, self.layer, self.key, self.decl, self.rule) }
+    /// `!important` order (CSS Cascade 5): author before user agent, layers reversed
+    /// (unlayered first), then specificity and order. Later entries win.
+    #[inline]
+    fn important_order(&self) -> (bool, u32, u64, u32, u32) { (self.key >> 62 == 0, u32::MAX - self.layer, self.key, self.decl, self.rule) }
+}
+
+const FLAG_TRIVIAL: u8 = 1 << 0;
+const FLAG_CUSTOM_PROP: u8 = 1 << 1;
+const FLAG_VAR_REF: u8 = 1 << 2;
+const FLAG_FONT_SIZE: u8 = 1 << 3;
+const FLAG_BG_CLIP: u8 = 1 << 4;
+const FLAG_IMPORTANT: u8 = 1 << 5;
+
+#[derive(Clone, Copy)]
+struct RuleEntry {
+    /// Precomputed 128-bit ancestor bloom mask from `Selector::ancestor_bloom`.
+    bloom: [u64; 2],
+    /// Precomputed cascade sort key: `(origin << 62) | (specificity << 32) | (si << 24)`.
+    sort_key: u64,
+    /// Scoped shadow/document root (`usize::MAX` for unscoped sheets).
+    scope: usize,
+    si: u16,
+    xi: u16,
     ri: u32,
+    /// 0 = element, 1 = ::before, 2 = ::after.
+    bucket: u8,
+    /// Bitmask of `FLAG_*` precomputed once at index time.
+    flags: u8,
+}
+
+#[derive(Clone, Copy)]
+struct BucketSlot {
+    hash: u64,
+    str_off: u32,
+    str_len: u32,
+    ent_start: u32,
+    ent_len: u32,
+}
+
+impl BucketSlot {
+    const EMPTY: Self = Self { hash: 0, str_off: 0, str_len: 0, ent_start: 0, ent_len: 0 };
+}
+
+/// `#![no_std]` flat CSR open-addressed FNV-1a hash table mapping `&str` -> `&[RuleEntry]`.
+/// Zero per-bucket heap allocations, zero `BTreeMap` pointer chasing, `'static` lifetime.
+struct FlatBucketMap {
+    strings: String,
+    entries: Vec<RuleEntry>,
+    slots: Vec<BucketSlot>,
+    mask: usize,
+}
+
+#[inline]
+fn fnv1a_nonzero(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h | 1
+}
+
+impl FlatBucketMap {
+    fn empty() -> Self {
+        Self { strings: String::new(), entries: Vec::new(), slots: Vec::new(), mask: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    #[inline]
+    fn get(&self, key: &str) -> &[RuleEntry] {
+        if self.slots.is_empty() { return &[]; }
+        let h = fnv1a_nonzero(key);
+        let kb = key.as_bytes();
+        let sb = self.strings.as_bytes();
+        let mut idx = (h as usize) & self.mask;
+        loop {
+            let s = self.slots[idx];
+            if s.hash == 0 { return &[]; }
+            if s.hash == h && s.str_len as usize == kb.len() {
+                let off = s.str_off as usize;
+                if &sb[off..off + kb.len()] == kb {
+                    let es = s.ent_start as usize;
+                    return &self.entries[es..es + s.ent_len as usize];
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BuilderSlot {
+    hash: u64,
+    str_off: u32,
+    str_len: u32,
+    head: u32,
+    tail: u32,
+    count: u32,
+}
+
+impl BuilderSlot {
+    const EMPTY: Self = Self { hash: 0, str_off: 0, str_len: 0, head: u32::MAX, tail: u32::MAX, count: 0 };
+}
+
+struct FlatBucketMapBuilder {
+    strings: String,
+    slots: Vec<BuilderSlot>,
+    nodes: Vec<(RuleEntry, u32)>,
+    used: usize,
+}
+
+impl FlatBucketMapBuilder {
+    fn new() -> Self {
+        Self { strings: String::new(), slots: Vec::new(), nodes: Vec::new(), used: 0 }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() { 16 } else { self.slots.len() * 2 };
+        let mask = new_cap - 1;
+        let mut next = alloc::vec![BuilderSlot::EMPTY; new_cap];
+        for s in self.slots.drain(..) {
+            if s.hash == 0 { continue; }
+            let mut idx = (s.hash as usize) & mask;
+            while next[idx].hash != 0 { idx = (idx + 1) & mask; }
+            next[idx] = s;
+        }
+        self.slots = next;
+    }
+
+    fn insert(&mut self, key: &str, entry: RuleEntry) {
+        if (self.used + 1) * 2 > self.slots.len() { self.grow(); }
+        let h = fnv1a_nonzero(key);
+        let kb = key.as_bytes();
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        let node_idx = self.nodes.len() as u32;
+        self.nodes.push((entry, u32::MAX));
+        loop {
+            let s = self.slots[idx];
+            if s.hash == 0 {
+                let str_off = self.strings.len() as u32;
+                self.strings.push_str(key);
+                self.slots[idx] = BuilderSlot {
+                    hash: h,
+                    str_off,
+                    str_len: kb.len() as u32,
+                    head: node_idx,
+                    tail: node_idx,
+                    count: 1,
+                };
+                self.used += 1;
+                return;
+            }
+            if s.hash == h && s.str_len as usize == kb.len() {
+                let off = s.str_off as usize;
+                if &self.strings.as_bytes()[off..off + kb.len()] == kb {
+                    self.nodes[s.tail as usize].1 = node_idx;
+                    self.slots[idx].tail = node_idx;
+                    self.slots[idx].count += 1;
+                    return;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn finish(self) -> FlatBucketMap {
+        if self.nodes.is_empty() { return FlatBucketMap::empty(); }
+        let mut entries = Vec::with_capacity(self.nodes.len());
+        let mut out_slots = alloc::vec![BucketSlot::EMPTY; self.slots.len()];
+        let mask = self.slots.len() - 1;
+        for (i, s) in self.slots.into_iter().enumerate() {
+            if s.hash == 0 { continue; }
+            let ent_start = entries.len() as u32;
+            let mut cur = s.head;
+            while cur != u32::MAX {
+                let (e, next) = self.nodes[cur as usize];
+                entries.push(e);
+                cur = next;
+            }
+            out_slots[i] = BucketSlot {
+                hash: s.hash,
+                str_off: s.str_off,
+                str_len: s.str_len,
+                ent_start,
+                ent_len: s.count,
+            };
+        }
+        FlatBucketMap { strings: self.strings, entries, slots: out_slots, mask }
+    }
+}
+
+/// Tiny open-addressed frequency counter for choosing the rarest class in multi-class selectors.
+struct ClassFreq {
+    strings: String,
+    slots: Vec<(u64, u32, u32, u32)>, // (hash, str_off, str_len, count)
+    used: usize,
+}
+
+impl ClassFreq {
+    fn new() -> Self { Self { strings: String::new(), slots: Vec::new(), used: 0 } }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() { 32 } else { self.slots.len() * 2 };
+        let mask = new_cap - 1;
+        let mut next = alloc::vec![(0u64, 0u32, 0u32, 0u32); new_cap];
+        for s in self.slots.drain(..) {
+            if s.0 == 0 { continue; }
+            let mut idx = (s.0 as usize) & mask;
+            while next[idx].0 != 0 { idx = (idx + 1) & mask; }
+            next[idx] = s;
+        }
+        self.slots = next;
+    }
+
+    fn bump(&mut self, key: &str) {
+        if (self.used + 1) * 2 > self.slots.len() { self.grow(); }
+        let h = fnv1a_nonzero(key);
+        let kb = key.as_bytes();
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let s = self.slots[idx];
+            if s.0 == 0 {
+                let off = self.strings.len() as u32;
+                self.strings.push_str(key);
+                self.slots[idx] = (h, off, kb.len() as u32, 1);
+                self.used += 1;
+                return;
+            }
+            if s.0 == h && s.2 as usize == kb.len() {
+                let off = s.1 as usize;
+                if &self.strings.as_bytes()[off..off + kb.len()] == kb {
+                    self.slots[idx].3 += 1;
+                    return;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn count(&self, key: &str) -> u32 {
+        if self.slots.is_empty() { return 0; }
+        let h = fnv1a_nonzero(key);
+        let kb = key.as_bytes();
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let s = self.slots[idx];
+            if s.0 == 0 { return 0; }
+            if s.0 == h && s.2 as usize == kb.len() {
+                let off = s.1 as usize;
+                if &self.strings.as_bytes()[off..off + kb.len()] == kb { return s.3; }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+/// Pre-indexed rule buckets shared across warm relayouts via `Timeline`.
+pub(crate) struct CascadeIndex {
+    by_id: FlatBucketMap,
+    by_class: FlatBucketMap,
+    by_tag: FlatBucketMap,
+    by_attr: FlatBucketMap,
+    universal: Vec<RuleEntry>,
+    pub(crate) has_transitions: bool,
+}
+
+impl CascadeIndex {
+    pub(crate) fn build(sheets: &[&Sheet]) -> Self {
+        let mut by_id = FlatBucketMapBuilder::new();
+        let mut by_class = FlatBucketMapBuilder::new();
+        let mut by_tag = FlatBucketMapBuilder::new();
+        let mut by_attr = FlatBucketMapBuilder::new();
+        let mut universal = Vec::new();
+        let mut has_multi_class = false;
+        let mut has_transitions = false;
+
+        for sheet in sheets {
+            for rule in &sheet.rules {
+                if !has_transitions && rule.declarations.iter().any(|d| d.name.starts_with("transition")) {
+                    has_transitions = true;
+                }
+                if !has_multi_class {
+                    for sel in &rule.selectors {
+                        let last = sel.parts.last().unwrap();
+                        if last.id.is_none() && last.classes.len() > 1 {
+                            has_multi_class = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut class_freq = ClassFreq::new();
+        if has_multi_class {
+            for sheet in sheets {
+                for rule in &sheet.rules {
+                    for sel in &rule.selectors {
+                        let last = sel.parts.last().unwrap();
+                        if last.id.is_none() && !last.classes.is_empty() && !sel.parts.iter().any(|p| p.never) {
+                            for cls in &last.classes { class_freq.bump(cls); }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (si, sheet) in sheets.iter().enumerate() {
+            let scope = sheet.scope.unwrap_or(usize::MAX);
+            let origin = if si == 0 { 0u64 } else { 1 };
+            for (ri, rule) in sheet.rules.iter().enumerate() {
+                let mut rule_flags = 0u8;
+                for d in &rule.declarations {
+                    if d.important { rule_flags |= FLAG_IMPORTANT; }
+                    if d.name.starts_with("--") { rule_flags |= FLAG_CUSTOM_PROP; }
+                    else if d.name == "font-size" || d.name == "font" { rule_flags |= FLAG_FONT_SIZE; }
+                    else if d.name == "background-clip" || d.name == "-webkit-background-clip" { rule_flags |= FLAG_BG_CLIP; }
+                    if d.value.contains("var(") { rule_flags |= FLAG_VAR_REF; }
+                }
+                for (xi, sel) in rule.selectors.iter().enumerate() {
+                    // Dead selector: any compound with `never` can never match.
+                    if sel.parts.iter().any(|p| p.never) { continue; }
+                    let last = sel.parts.last().unwrap();
+                    let bucket = last.generated.map_or(0, |pseudo| pseudo as u8);
+                    let sort_key = (origin << 62) | ((sel.specificity as u64) << 32) | ((si as u64) << 24);
+                    let single_clean = sel.parts.len() == 1 && last.pseudo.is_empty();
+                    let base = RuleEntry {
+                        bloom: sel.ancestor_bloom,
+                        sort_key,
+                        scope,
+                        si: si as u16,
+                        xi: xi as u16,
+                        ri: ri as u32,
+                        bucket,
+                        flags: rule_flags,
+                    };
+                    if let Some(id) = &last.id {
+                        let mut e = base;
+                        if single_clean && last.tag.is_none() && last.classes.is_empty() && last.attrs.is_empty() {
+                            e.flags |= FLAG_TRIVIAL;
+                        }
+                        by_id.insert(id, e);
+                    } else if !last.classes.is_empty() {
+                        let mut e = base;
+                        if single_clean && last.tag.is_none() && last.classes.len() == 1 && last.attrs.is_empty() {
+                            e.flags |= FLAG_TRIVIAL;
+                        }
+                        let chosen = if last.classes.len() == 1 {
+                            last.classes[0].as_str()
+                        } else {
+                            // Prefer the rarest class; break ties toward the rightmost modifier class.
+                            let mut best = last.classes[0].as_str();
+                            let mut best_cnt = class_freq.count(best);
+                            for c in &last.classes[1..] {
+                                let cnt = class_freq.count(c);
+                                if cnt <= best_cnt { best = c.as_str(); best_cnt = cnt; }
+                            }
+                            best
+                        };
+                        by_class.insert(chosen, e);
+                    } else if let Some(tag) = &last.tag {
+                        let mut e = base;
+                        if single_clean && last.attrs.is_empty() { e.flags |= FLAG_TRIVIAL; }
+                        by_tag.insert(tag, e);
+                    } else if !last.attrs.is_empty() {
+                        let mut e = base;
+                        if single_clean && last.attrs.len() == 1 && matches!(last.attrs[0].1, css::AttrOp::Exists) {
+                            e.flags |= FLAG_TRIVIAL;
+                        }
+                        let chosen = last.attrs.iter()
+                            .find(|(n, _)| !matches!(n.as_str(), "class" | "id" | "type" | "href" | "style"))
+                            .unwrap_or(&last.attrs[0])
+                            .0.as_str();
+                        by_attr.insert(chosen, e);
+                    } else {
+                        let mut e = base;
+                        if single_clean { e.flags |= FLAG_TRIVIAL; }
+                        universal.push(e);
+                    }
+                }
+            }
+        }
+
+        CascadeIndex {
+            by_id: by_id.finish(),
+            by_class: by_class.finish(),
+            by_tag: by_tag.finish(),
+            by_attr: by_attr.finish(),
+            universal,
+            has_transitions,
+        }
+    }
+}
+
+/// Each sheet's local `@layer` ids mapped to their rank among all the page's layers
+/// (the user-agent sheet and unlayered sheets get an empty map).
+fn layer_ranks(sheets: &[&Sheet]) -> Vec<Vec<usize>> {
+    if sheets.iter().skip(1).all(|sh| sh.layers.ordered_layers().is_empty()) {
+        return alloc::vec![Vec::new(); sheets.len()];
+    }
+    let mut global_layers = crate::cascade_layers::LayerTree::new();
+    let mut layer_maps: Vec<Vec<crate::cascade_layers::LayerId>> = Vec::with_capacity(sheets.len());
+    for (si, sh) in sheets.iter().enumerate() {
+        if si == 0 || sh.layers.ordered_layers().is_empty() {
+            layer_maps.push(Vec::new());
+        } else {
+            layer_maps.push(global_layers.merge_from(&sh.layers));
+        }
+    }
+    let ordered = global_layers.ordered_layers();
+    layer_maps
+        .into_iter()
+        .map(|m| m.into_iter().map(|gid| ordered.iter().position(|&id| id == gid).unwrap_or(usize::MAX)).collect())
+        .collect()
+}
+
+enum CascadeIndexRef<'a> {
+    Owned(CascadeIndex),
+    Shared(&'a CascadeIndex),
+}
+
+impl<'a> CascadeIndexRef<'a> {
+    #[inline]
+    fn get(&self) -> &CascadeIndex {
+        match self {
+            CascadeIndexRef::Owned(i) => i,
+            CascadeIndexRef::Shared(i) => i,
+        }
+    }
+}
+
+/// Reusable per-pass scratch buffers to eliminate per-element `Vec`/`String` heap allocations.
+#[derive(Default)]
+pub(crate) struct StyleScratch<'a> {
+    found: [Vec<Applied>; 3],
+    normal: [Vec<&'a Declaration>; 3],
+    important: [Vec<&'a Declaration>; 3],
+    ordered: Vec<&'a Declaration>,
+    seen_classes: Vec<&'a str>,
+    lower_buf: String,
+}
+
+impl<'a> StyleScratch<'a> {
+    #[inline]
+    fn clear(&mut self) {
+        for b in 0..3 {
+            self.found[b].clear();
+            self.normal[b].clear();
+            self.important[b].clear();
+        }
+        self.ordered.clear();
+        self.seen_classes.clear();
+    }
 }
 
 /// Every applicable declaration, ordered: user agent, then author (by `@layer`, specificity,
 /// then order), then `!important` (with reversed `@layer` order), then the element's `style` attribute.
 pub struct Cascade<'a> {
     sheets: Vec<&'a Sheet>,
+    index: CascadeIndexRef<'a>,
     shadows: crate::shadow_dom::ShadowDom,
+    /// Per sheet, each local `@layer` id's rank among all the page's layers.
     layer_ranks: Vec<Vec<usize>>,
-    by_id: BTreeMap<&'a str, Vec<(u16, u32, u16)>>,
-    by_class: BTreeMap<&'a str, Vec<(u16, u32, u16)>>,
-    by_tag: BTreeMap<&'a str, Vec<(u16, u32, u16)>>,
-    universal: Vec<(u16, u32, u16)>,
     /// The time now in milliseconds, for animations.
     pub now_ms: u64,
     /// When each element's animation started (by element and animation name); an
@@ -427,146 +888,183 @@ pub struct Cascade<'a> {
     pub animating: core::cell::Cell<bool>,
 }
 
-type CascadeDeclarations<'a> = (Vec<&'a Declaration>, Vec<&'a Declaration>);
-
 impl<'a> Cascade<'a> {
     /// `sheets[0]` is the user-agent sheet; the rest are the page's, in document order.
     pub fn new(dom: &Dom, sheets: Vec<&'a Sheet>) -> Self {
-        let shadows = crate::shadow_dom::ShadowDom::from_dom(dom);
-        let mut global_layers = crate::cascade_layers::LayerTree::new();
-        let mut layer_maps: Vec<Vec<crate::cascade_layers::LayerId>> = Vec::with_capacity(sheets.len());
-        for (si, sh) in sheets.iter().enumerate() {
-            if si == 0 || sh.layers.ordered_layers().is_empty() {
-                layer_maps.push(Vec::new());
-            } else {
-                layer_maps.push(global_layers.merge_from(&sh.layers));
-            }
-        }
-        let ordered = global_layers.ordered_layers();
-        let layer_ranks: Vec<Vec<usize>> = layer_maps
-            .into_iter()
-            .map(|m| {
-                m.into_iter()
-                    .map(|gid| ordered.iter().position(|&id| id == gid).unwrap_or(usize::MAX))
-                    .collect()
-            })
-            .collect();
-        let mut c = Cascade {
+        let idx = CascadeIndex::build(&sheets);
+        let has_transitions = idx.has_transitions;
+        let layer_ranks = layer_ranks(&sheets);
+        Cascade {
             sheets,
-            shadows,
+            index: CascadeIndexRef::Owned(idx),
+            shadows: crate::shadow_dom::ShadowDom::from_dom(dom),
             layer_ranks,
-            by_id: BTreeMap::new(),
-            by_class: BTreeMap::new(),
-            by_tag: BTreeMap::new(),
-            universal: Vec::new(),
             now_ms: 0,
             starts: Default::default(),
             start_default: 0,
             seen: Default::default(),
-            has_transitions: false,
+            has_transitions,
             transitions_before: Default::default(),
             transitions_after: Default::default(),
             animating: core::cell::Cell::new(false),
-        };
-        for (si, sheet) in c.sheets.iter().enumerate() {
-            for (ri, rule) in sheet.rules.iter().enumerate() {
-                for (xi, sel) in rule.selectors.iter().enumerate() {
-                    let key = (si as u16, ri as u32, xi as u16);
-                    let last = sel.parts.last().unwrap();
-                    if let Some(id) = &last.id { c.by_id.entry(id.as_str()).or_default().push(key); }
-                    else if let Some(class) = last.classes.first() { c.by_class.entry(class.as_str()).or_default().push(key); }
-                    else if let Some(tag) = &last.tag { c.by_tag.entry(tag.as_str()).or_default().push(key); }
-                    else { c.universal.push(key); }
-                }
-            }
         }
-        c.has_transitions = c.sheets.iter().any(|sh| sh.rules.iter().any(|r| r.declarations.iter().any(|d| d.name.starts_with("transition"))));
-        c
     }
 
-    /// Declarations for the element, ::before and ::after in cascade order.
-    fn declarations(
+    pub(crate) fn with_index(dom: &Dom, sheets: Vec<&'a Sheet>, index: &'a CascadeIndex) -> Self {
+        let layer_ranks = layer_ranks(&sheets);
+        Cascade {
+            sheets,
+            index: CascadeIndexRef::Shared(index),
+            shadows: crate::shadow_dom::ShadowDom::from_dom(dom),
+            layer_ranks,
+            now_ms: 0,
+            starts: Default::default(),
+            start_default: 0,
+            seen: Default::default(),
+            has_transitions: index.has_transitions,
+            transitions_before: Default::default(),
+            transitions_after: Default::default(),
+            animating: core::cell::Cell::new(false),
+        }
+    }
+
+    /// Populates `scratch.normal` and `scratch.important` for element, `::before`, and `::after`
+    /// in cascade order without allocating. Also returns `(elem_rule_flags, inline_style, has_pres_hint)`
+    /// collected in the same single pass over `attrs`.
+    fn collect_declarations<'d>(
         &self,
-        dom: &Dom,
+        dom: &'d Dom,
         node: NodeId,
+        ancestor_bloom: Option<[u64; 2]>,
+        scope_hint: Option<NodeId>,
         container_ctx: Option<&crate::container_queries::ContainerContext>,
-    ) -> [CascadeDeclarations<'a>; 3] {
-        let mut found: [Vec<Applied>; 3] = Default::default();
-        let mut consider = |list: Option<&Vec<(u16, u32, u16)>>| {
-            for &(si, ri, xi) in list.into_iter().flatten() {
-                let sheet = self.sheets[si as usize];
-                let rule = &sheet.rules[ri as usize];
+        scratch: &mut StyleScratch<'a>,
+    ) -> (u8, Option<&'d str>, bool) where 'd: 'a {
+        scratch.clear();
+        let Kind::Element { tag, attrs } = &dom.nodes[node].kind else { return (0, None, false) };
+        let index = self.index.get();
+        let mut scope_cache = scope_hint;
+        let has_bloom = ancestor_bloom.is_some();
+        let bloom = ancestor_bloom.unwrap_or([0, 0]);
+        let sheets = &self.sheets;
+        let shadows = &self.shadows;
+        let layer_ranks = &self.layer_ranks;
+        // Shadow trees in the page: author rules then go through the scoped matcher
+        // (`:host`, `::slotted`, tree-of-trees isolation) instead of the bloom fast path.
+        let shadowed = !shadows.is_empty();
+        let mut elem_flags = 0u8;
+
+        let mut consider = |list: &[RuleEntry], found: &mut [Vec<Applied>; 3], elem_flags: &mut u8| {
+            for e in list {
+                let rule = &sheets[e.si as usize].rules[e.ri as usize];
                 if !rule.container_queries.is_empty()
                     && !container_ctx.is_some_and(|ctx| rule.container_queries.iter().all(|q| ctx.evaluate(q)))
                 {
                     continue;
                 }
-                let sel = &rule.selectors[xi as usize];
-                let matched = if si == 0 {
-                    css::matches_element(dom, node, sel)
+                let sel = &rule.selectors[e.xi as usize];
+                let matched = if e.si != 0 && (shadowed || e.scope != usize::MAX) {
+                    let rule_scope = if e.scope == usize::MAX { Dom::ROOT } else { e.scope };
+                    css::matches_element_in_scope(dom, shadows, rule_scope, node, sel)
                 } else {
-                    css::matches_element_in_scope(dom, &self.shadows, sheet.scope.unwrap_or(Dom::ROOT), node, sel)
+                    if e.scope != usize::MAX {
+                        let sc = *scope_cache.get_or_insert_with(|| dom.style_scope(node));
+                        if e.scope != sc { continue; }
+                    }
+                    if has_bloom
+                        && (((bloom[0] & e.bloom[0]) ^ e.bloom[0]) | ((bloom[1] & e.bloom[1]) ^ e.bloom[1])) != 0
+                    {
+                        continue;
+                    }
+                    (e.flags & FLAG_TRIVIAL) != 0 || css::matches_element_no_dom_index(dom, node, sel)
                 };
                 if matched {
-                    let origin = if si == 0 { 0u8 } else { 1 };
-                    let layer_rank = rule
-                        .layer
-                        .and_then(|lid| self.layer_ranks[si as usize].get(lid.0).copied())
-                        .unwrap_or(usize::MAX);
-                    let bucket = sel.parts.last().unwrap().generated.map_or(0, |pseudo| pseudo as usize);
-                    found[bucket].push(Applied {
-                        origin,
-                        layer_rank,
-                        specificity: sel.specificity,
-                        si: si as u32,
-                        ri,
-                    });
+                    if e.bucket == 0 { *elem_flags |= e.flags; }
+                    let layer = rule.layer
+                        .and_then(|lid| layer_ranks[e.si as usize].get(lid.0).copied())
+                        .map_or(u32::MAX, |r| r.min(u32::MAX as usize - 1) as u32);
+                    found[e.bucket as usize].push(Applied { key: e.sort_key, rule: e.ri, decl: e.si as u32, layer });
                 }
             }
         };
-        if let Some(id) = dom.attr(node, "id") { consider(self.by_id.get(id)); }
-        if let Some(classes) = dom.attr(node, "class") {
-            let mut seen: Vec<&str> = Vec::new();
-            for class in classes.split_ascii_whitespace() {
-                if seen.contains(&class) { continue; }
-                seen.push(class);
-                consider(self.by_class.get(class));
+
+        let check_id = !index.by_id.is_empty();
+        let check_class = !index.by_class.is_empty();
+        let check_attr = !index.by_attr.is_empty();
+        let mut seen_id = false;
+        let mut seen_class = false;
+        let mut inline_style: Option<&'d str> = None;
+        let mut has_pres_hint = matches!(tag.as_str(), "td" | "th");
+
+        for (ai, (name, val)) in attrs.iter().enumerate() {
+            let n = name.as_str();
+            if n == "id" {
+                if !seen_id {
+                    seen_id = true;
+                    if check_id {
+                        let list = index.by_id.get(val);
+                        if !list.is_empty() { consider(list, &mut scratch.found, &mut elem_flags); }
+                    }
+                }
+            } else if n == "class" {
+                if !seen_class {
+                    seen_class = true;
+                    if check_class {
+                        for class in val.split_ascii_whitespace() {
+                            if scratch.seen_classes.contains(&class) { continue; }
+                            scratch.seen_classes.push(class);
+                            let list = index.by_class.get(class);
+                            if !list.is_empty() { consider(list, &mut scratch.found, &mut elem_flags); }
+                        }
+                    }
+                }
+            } else if n == "style" {
+                if inline_style.is_none() { inline_style = Some(val.as_str()); }
+            } else if !has_pres_hint && matches!(n, "bgcolor" | "width" | "height" | "align" | "color" | "size" | "face" | "text" | "border" | "type") {
+                has_pres_hint = true;
+            }
+            if check_attr && !attrs[..ai].iter().any(|(prev, _)| prev == name) {
+                let list = index.by_attr.get(n);
+                if !list.is_empty() { consider(list, &mut scratch.found, &mut elem_flags); }
             }
         }
-        if let Some(tag) = dom.tag(node) { consider(self.by_tag.get(tag)); }
-        consider(Some(&self.universal));
-        found.map(|mut found| {
-            // Sort by normal cascade order first and deduplicate identical `(si, ri)` pairs.
-            found.sort_by(|a, b| {
-                (a.origin, a.layer_rank, a.specificity, a.si, a.ri)
-                    .cmp(&(b.origin, b.layer_rank, b.specificity, b.si, b.ri))
-            });
-            found.dedup_by(|a, b| {
-                (a.origin, a.layer_rank, a.specificity, a.si, a.ri)
-                    == (b.origin, b.layer_rank, b.specificity, b.si, b.ri)
-            });
-            let mut normal = Vec::new();
-            for a in &found {
-                for d in &self.sheets[a.si as usize].rules[a.ri as usize].declarations {
-                    if !d.important { normal.push(d); }
+        let tag_list = index.by_tag.get(tag);
+        if !tag_list.is_empty() { consider(tag_list, &mut scratch.found, &mut elem_flags); }
+        if !index.universal.is_empty() { consider(&index.universal, &mut scratch.found, &mut elem_flags); }
+
+        for b in 0..3 {
+            let f = &mut scratch.found[b];
+            if f.is_empty() { continue; }
+            if f.len() > 1 {
+                // Same selector matched through two buckets counts once; equal (key, decl, rule)
+                // refer to the exact same rule, so in-place unstable sort is exact and zero-alloc.
+                f.sort_unstable_by_key(Applied::normal_order);
+                f.dedup_by(|a, b| a.key == b.key && a.rule == b.rule && a.decl == b.decl);
+            }
+            if b == 0 && (elem_flags & FLAG_IMPORTANT) == 0 {
+                for a in f.iter() {
+                    for d in &sheets[a.decl as usize].rules[a.rule as usize].declarations {
+                        scratch.normal[0].push(d);
+                    }
+                }
+            } else {
+                let mut any_important = false;
+                for a in f.iter() {
+                    for d in &sheets[a.decl as usize].rules[a.rule as usize].declarations {
+                        if d.important { any_important = true } else { scratch.normal[b].push(d) }
+                    }
+                }
+                if any_important {
+                    if f.len() > 1 { f.sort_unstable_by_key(Applied::important_order); }
+                    for a in f.iter() {
+                        for d in &sheets[a.decl as usize].rules[a.rule as usize].declarations {
+                            if d.important { scratch.important[b].push(d) }
+                        }
+                    }
                 }
             }
-            // `!important`: author beats UA? In CSS Cascade Level 5, UA !important > Author !important,
-            // and earlier `@layer` beats later `@layer`, and all layers beat unlayered!
-            found.sort_by(|a, b| {
-                let a_rev = usize::MAX - a.layer_rank;
-                let b_rev = usize::MAX - b.layer_rank;
-                (a.origin == 0, a_rev, a.specificity, a.si, a.ri)
-                    .cmp(&(b.origin == 0, b_rev, b.specificity, b.si, b.ri))
-            });
-            let mut important = Vec::new();
-            for a in &found {
-                for d in &self.sheets[a.si as usize].rules[a.ri as usize].declarations {
-                    if d.important { important.push(d); }
-                }
-            }
-            (normal, important)
-        })
+        }
+        (elem_flags, inline_style, has_pres_hint)
     }
 }
 
@@ -578,10 +1076,10 @@ pub(crate) struct GeneratedBlock {
 /// `content: "text"` of a `::before` or `::after` that stays in the line: one plain
 /// string. Escapes (icon-font glyphs), counters, `attr()` and images are left out, and
 /// so is content that is taken out of the line or hidden.
-fn generated_text(declarations: &(Vec<&Declaration>, Vec<&Declaration>), parent: &Style) -> Option<String> {
-    let ordered: Vec<_> = declarations.0.iter().chain(declarations.1.iter()).collect();
-    let value = |name| {
-        let v = &ordered.iter().rev().find(|d| d.name == name)?.value;
+fn generated_text(normal: &[&Declaration], important: &[&Declaration], parent: &Style) -> Option<String> {
+    if normal.is_empty() && important.is_empty() { return None; }
+    let value = |name: &str| {
+        let v = &important.iter().rev().chain(normal.iter().rev()).find(|d| d.name == name)?.value;
         substitute_vars(v, &parent.vars, 0)
     };
     let content = value("content")?;
@@ -595,19 +1093,21 @@ fn generated_text(declarations: &(Vec<&Declaration>, Vec<&Declaration>), parent:
         .then(|| String::from(text))
 }
 
-fn generated_block(declarations: (Vec<&Declaration>, Vec<&Declaration>), parent: &Style, ctx: &Ctx) -> Option<GeneratedBlock> {
-    let (normal, important) = declarations;
-    let ordered: Vec<_> = normal.into_iter().chain(important).collect();
-    let value = |name| {
-        let v = &ordered.iter().rev().find(|d| d.name == name)?.value;
+fn generated_block(normal: &[&Declaration], important: &[&Declaration], parent: &Style, ctx: &Ctx, lower_buf: &mut String) -> Option<GeneratedBlock> {
+    if normal.is_empty() && important.is_empty() { return None; }
+    let value = |name: &str| {
+        let v = &important.iter().rev().chain(normal.iter().rev()).find(|d| d.name == name)?.value;
         substitute_vars(v, &parent.vars, 0)
     };
     let content = value("content")?;
     if !matches!(content.trim(), "\"\"" | "''") || !value("display").is_some_and(|v| v.trim().eq_ignore_ascii_case("block")) { return None; }
     let mut style = Style::inherit(parent);
-    for d in ordered {
-        let Some(value) = substitute_vars(&d.value, &parent.vars, 0) else { continue };
-        apply(&mut style, &Declaration { name: d.name.clone(), value, important: d.important }, ctx, false);
+    for d in normal.iter().chain(important.iter()) {
+        if !d.value.contains("var(") {
+            apply(&mut style, d, ctx, false, lower_buf);
+        } else if let Some(value) = substitute_vars(&d.value, &parent.vars, 0) {
+            apply(&mut style, &Declaration { name: d.name.clone(), value, important: d.important }, ctx, false, lower_buf);
+        }
     }
     (style.position == Position::Static && style.float == Float::None)
         .then_some(GeneratedBlock { padding: [style.padding[0], style.padding[2]] })
@@ -626,23 +1126,77 @@ pub fn compute_in_container(
     viewport: (i32, i32),
     container_ctx: Option<&crate::container_queries::ContainerContext>,
 ) -> Style {
+    let mut scratch = StyleScratch::default();
+    compute_inner(dom, cascade, node, parent, root_font, viewport, None, None, container_ctx, &mut scratch)
+}
+
+pub(crate) fn compute_with_scratch<'a, 'd: 'a>(
+    dom: &'d Dom,
+    cascade: &Cascade<'a>,
+    node: NodeId,
+    parent: &Style,
+    root_font: i32,
+    viewport: (i32, i32),
+    ancestor_bloom: [u64; 2],
+    scope: NodeId,
+    container_ctx: Option<&crate::container_queries::ContainerContext>,
+    scratch: &mut StyleScratch<'a>,
+) -> Style {
+    compute_inner(dom, cascade, node, parent, root_font, viewport, Some(ancestor_bloom), Some(scope), container_ctx, scratch)
+}
+
+fn compute_inner<'a, 'd: 'a>(
+    dom: &'d Dom,
+    cascade: &Cascade<'a>,
+    node: NodeId,
+    parent: &Style,
+    root_font: i32,
+    viewport: (i32, i32),
+    ancestor_bloom: Option<[u64; 2]>,
+    scope_hint: Option<NodeId>,
+    container_ctx: Option<&crate::container_queries::ContainerContext>,
+    scratch: &mut StyleScratch<'a>,
+) -> Style {
     let mut style = Style::inherit(parent);
     let Kind::Element { .. } = &dom.nodes[node].kind else { return style };
-    let [(normal, important), before, after] = cascade.declarations(dom, node, container_ctx);
-    let inline = dom.attr(node, "style").map(css::parse_declarations).unwrap_or_default();
+    let (mut flags, inline_attr, has_pres_hint) = cascade.collect_declarations(dom, node, ancestor_bloom, scope_hint, container_ctx, scratch);
+    let inline = inline_attr.map(css::parse_declarations).unwrap_or_default();
+    if !inline.is_empty() {
+        for d in &inline {
+            if d.name.starts_with("--") { flags |= FLAG_CUSTOM_PROP; }
+            else if d.name == "font-size" || d.name == "font" { flags |= FLAG_FONT_SIZE; }
+            else if d.name == "background-clip" || d.name == "-webkit-background-clip" { flags |= FLAG_BG_CLIP; }
+            if d.value.contains("var(") { flags |= FLAG_VAR_REF; }
+        }
+    }
     let ctx = Ctx { parent, root_font, viewport };
-    presentational_hints(dom, node, &mut style, &ctx);
-    let ordered: Vec<&Declaration> = normal.iter().copied()
-        .chain(inline.iter().filter(|d| !d.important))
-        .chain(important.iter().copied())
-        .chain(inline.iter().filter(|d| d.important))
-        .collect();
+    if has_pres_hint { presentational_hints(dom, node, &mut style, &ctx); }
+
+    let local_ordered: Vec<&Declaration>;
+    let ordered_slice: &[&Declaration] = if inline.is_empty() {
+        if scratch.important[0].is_empty() {
+            &scratch.normal[0]
+        } else {
+            scratch.ordered.clear();
+            scratch.ordered.extend_from_slice(&scratch.normal[0]);
+            scratch.ordered.extend_from_slice(&scratch.important[0]);
+            &scratch.ordered
+        }
+    } else {
+        local_ordered = scratch.normal[0].iter().copied()
+            .chain(inline.iter().filter(|d| !d.important))
+            .chain(scratch.important[0].iter().copied())
+            .chain(inline.iter().filter(|d| d.important))
+            .collect();
+        &local_ordered
+    };
+
     // Custom properties first, then var() references in every other value.
-    if ordered.iter().any(|d| d.name.starts_with("--")) {
+    if (flags & FLAG_CUSTOM_PROP) != 0 {
         // The cascade's winners first, then each resolved against the others (and what
         // the parent passed down), so order does not matter and cycles drop out.
         let mut own: BTreeMap<String, String> = BTreeMap::new();
-        for d in &ordered { if let Some(name) = d.name.strip_prefix("--") { own.insert(String::from(name), d.value.clone()); } }
+        for d in ordered_slice { if let Some(name) = d.name.strip_prefix("--") { own.insert(String::from(name), d.value.clone()); } }
         let mut done: BTreeMap<String, Option<String>> = BTreeMap::new();
         let names: Vec<String> = own.keys().cloned().collect();
         for name in &names { resolve_var(name, &own, &style.vars, &mut done, &mut Vec::new()); }
@@ -655,23 +1209,34 @@ pub fn compute_in_container(
         }
     }
     let substituted: Vec<Declaration>;
-    let ordered: Vec<&Declaration> = if ordered.iter().any(|d| d.value.contains("var(")) {
-        substituted = ordered.iter().filter(|d| !d.name.starts_with("--")).filter_map(|d| {
+    let sub_refs: Vec<&Declaration>;
+    let ordered: &[&Declaration] = if (flags & FLAG_VAR_REF) != 0 {
+        substituted = ordered_slice.iter().filter(|d| !d.name.starts_with("--")).filter_map(|d| {
             if !d.value.contains("var(") { return Some((*d).clone()); }
             substitute_vars(&d.value, &style.vars, 0).map(|value| Declaration { name: d.name.clone(), value, important: d.important })
         }).collect();
-        substituted.iter().collect()
-    } else { ordered };
+        sub_refs = substituted.iter().collect();
+        &sub_refs
+    } else { ordered_slice };
+
     // font-size first: other `em` lengths depend on it.
-    for d in &ordered { if d.name == "font-size" || d.name == "font" { apply(&mut style, d, &ctx, true); } }
-    for d in &ordered { apply(&mut style, d, &ctx, false); }
+    if (flags & FLAG_FONT_SIZE) != 0 {
+        for d in ordered {
+            if d.name == "font-size" || d.name == "font" { apply(&mut style, d, &ctx, true, &mut scratch.lower_buf); }
+        }
+    }
+    for d in ordered {
+        apply(&mut style, d, &ctx, false, &mut scratch.lower_buf);
+    }
     // `background-clip: text` paints the background only through the letters: the text
     // takes the background's colour (a gradient's first stop) and the box none.
-    if style.background >> 24 != 0 && ordered.iter().rev().find(|d| d.name == "background-clip" || d.name == "-webkit-background-clip").is_some_and(|d| d.value.trim().eq_ignore_ascii_case("text")) {
+    if (flags & FLAG_BG_CLIP) != 0 && style.background >> 24 != 0 && ordered.iter().rev().find(|d| d.name == "background-clip" || d.name == "-webkit-background-clip").is_some_and(|d| d.value.trim().eq_ignore_ascii_case("text")) {
         if style.color >> 24 == 0 { style.color = style.background; }
         style.background = 0;
     }
-    style.transitions = resolve_transitions(&style.transition_lists);
+    if !style.transition_lists.0.is_empty() || !style.transition_lists.1.is_empty() {
+        style.transitions = resolve_transitions(&style.transition_lists);
+    }
     if style.animation.is_some() || !style.transitions.is_empty() || cascade.has_transitions {
         let own = style.clone();
         // A property's value as the element's own style has it (a keyframe or
@@ -703,19 +1268,27 @@ pub fn compute_in_container(
             }
         }
         if !over.is_empty() {
-            for d in &over { if d.name == "font-size" { apply(&mut style, d, &ctx, true); } }
-            for d in &over { apply(&mut style, d, &ctx, false); }
+            for d in &over { if d.name == "font-size" { apply(&mut style, d, &ctx, true, &mut scratch.lower_buf); } }
+            for d in &over { apply(&mut style, d, &ctx, false, &mut scratch.lower_buf); }
             // Both sit below !important declarations.
-            for d in ordered.iter().filter(|d| d.important) { apply(&mut style, d, &ctx, false); }
+            for d in ordered.iter().filter(|d| d.important) { apply(&mut style, d, &ctx, false, &mut scratch.lower_buf); }
         }
     }
     if style.position == Position::Absolute || style.position == Position::Fixed {
         if style.display == Display::Inline { style.display = Display::Block; }
     }
     if style.float != Float::None && style.display == Display::Inline { style.display = Display::Block; }
-    style.generated_text = [generated_text(&before, &style), generated_text(&after, &style)];
-    let generated_ctx = Ctx { parent: &style, root_font, viewport };
-    style.generated = [generated_block(before, &style, &generated_ctx), generated_block(after, &style, &generated_ctx)];
+    if !scratch.normal[1].is_empty() || !scratch.important[1].is_empty() || !scratch.normal[2].is_empty() || !scratch.important[2].is_empty() {
+        style.generated_text = [
+            generated_text(&scratch.normal[1], &scratch.important[1], &style),
+            generated_text(&scratch.normal[2], &scratch.important[2], &style),
+        ];
+        let generated_ctx = Ctx { parent: &style, root_font, viewport };
+        style.generated = [
+            generated_block(&scratch.normal[1], &scratch.important[1], &style, &generated_ctx, &mut scratch.lower_buf),
+            generated_block(&scratch.normal[2], &scratch.important[2], &style, &generated_ctx, &mut scratch.lower_buf),
+        ];
+    }
     style
 }
 
@@ -723,7 +1296,12 @@ struct Ctx<'p> { parent: &'p Style, root_font: i32, viewport: (i32, i32) }
 
 /// Old HTML attributes that still style pages (`bgcolor`, `width`, `align`, `<font>`).
 fn presentational_hints(dom: &Dom, node: NodeId, s: &mut Style, ctx: &Ctx) {
-    let tag = dom.tag(node).unwrap_or("");
+    let Kind::Element { tag, attrs } = &dom.nodes[node].kind else { return };
+    let tag = tag.as_str();
+    let is_cell = matches!(tag, "td" | "th");
+    if !is_cell && !attrs.iter().any(|(n, _)| matches!(n.as_str(), "bgcolor" | "width" | "height" | "align" | "color" | "size" | "face" | "text" | "border" | "type")) {
+        return;
+    }
     if let Some(c) = dom.attr(node, "bgcolor").and_then(parse_color) { s.background = c; }
     if matches!(tag, "td" | "th" | "table" | "img" | "hr" | "div" | "col" | "iframe" | "canvas" | "video" | "svg") {
         if let Some(w) = dom.attr(node, "width").and_then(|v| parse_len(v, s, ctx)) { s.width = w; }
@@ -872,13 +1450,17 @@ fn parse_len(v: &str, s: &Style, ctx: &Ctx) -> Option<Len> {
 fn parse_length_literal(v: &str, s: &Style, ctx: &Ctx) -> Option<Len> {
     let end = v.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(v.len());
     let n = css::parse_number(&v[..end])?;
-    let unit = v[end..].to_ascii_lowercase();
+    let raw_unit = &v[end..];
+    if raw_unit.len() > 4 || !raw_unit.is_ascii() { return None; }
+    let mut ubuf = [0u8; 4];
+    for (dst, &src) in ubuf.iter_mut().zip(raw_unit.as_bytes()) { *dst = src.to_ascii_lowercase(); }
+    let unit = core::str::from_utf8(&ubuf[..raw_unit.len()]).ok()?;
     let px = |hundredths: i64| Some(Len::Px((hundredths / 100) as i32));
     // Absolute units scale with the page zoom; em, rem, % and viewport units follow
     // what they are relative to.
     let z = zoom() as i64;
     let abs = |hundredths: i64| px(hundredths * z / 100);
-    match unit.as_str() {
+    match unit {
         "px" => abs(n as i64),
         "" => if n == 0 { Some(Len::Px(0)) } else { abs(n as i64) },
         "em" => px(n as i64 * s.font_size as i64),
@@ -1019,22 +1601,32 @@ fn calc_atom(t: &[String], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> O
     }
 }
 
-fn font_size(v: &str, s: &Style, ctx: &Ctx) -> Option<i32> {
+fn font_size(v: &str, s: &mut Style, ctx: &Ctx) -> Option<i32> {
     let parent = ctx.parent.font_size;
-    Some(match v.trim().to_ascii_lowercase().as_str() {
-        "xx-small" => zoomed(9), "x-small" => zoomed(10), "small" => zoomed(13), "medium" => zoomed(16), "large" => zoomed(18), "x-large" => zoomed(24), "xx-large" => zoomed(32), "xxx-large" => zoomed(48),
-        "smaller" => parent * 5 / 6, "larger" => parent * 6 / 5,
-        other => {
-            let mut probe = s.clone();
-            probe.font_size = parent;
-            match parse_len(other, &probe, ctx)? {
-                Len::Px(p) => p,
-                Len::Pct(p) => parent * p / 10000,
-                Len::Mix(px, p) => px + parent * p / 10000,
-                Len::Auto => return None,
-            }
+    let vt = v.trim();
+    let px = if vt.eq_ignore_ascii_case("xx-small") { zoomed(9) }
+    else if vt.eq_ignore_ascii_case("x-small") { zoomed(10) }
+    else if vt.eq_ignore_ascii_case("small") { zoomed(13) }
+    else if vt.eq_ignore_ascii_case("medium") { zoomed(16) }
+    else if vt.eq_ignore_ascii_case("large") { zoomed(18) }
+    else if vt.eq_ignore_ascii_case("x-large") { zoomed(24) }
+    else if vt.eq_ignore_ascii_case("xx-large") { zoomed(32) }
+    else if vt.eq_ignore_ascii_case("xxx-large") { zoomed(48) }
+    else if vt.eq_ignore_ascii_case("smaller") { parent * 5 / 6 }
+    else if vt.eq_ignore_ascii_case("larger") { parent * 6 / 5 }
+    else {
+        let saved = s.font_size;
+        s.font_size = parent;
+        let parsed = parse_len(vt, s, ctx);
+        s.font_size = saved;
+        match parsed? {
+            Len::Px(p) => p,
+            Len::Pct(p) => parent * p / 10000,
+            Len::Mix(px, p) => px + parent * p / 10000,
+            Len::Auto => return None,
         }
-    }.clamp(1, 400))
+    };
+    Some(px.clamp(1, 400))
 }
 
 fn sides<T: Copy>(values: &[T]) -> Option<[T; 4]> {
@@ -1497,9 +2089,16 @@ fn border_shorthand(v: &str, s: &Style, ctx: &Ctx) -> (i32, u32) {
     (if visible { width } else { 0 }, color)
 }
 
-fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
+fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool, lower_buf: &mut String) {
     let v = d.value.as_str();
-    let lv = v.to_ascii_lowercase();
+    let lv: &str = if !v.bytes().any(|b| b.is_ascii_uppercase()) {
+        v
+    } else {
+        lower_buf.clear();
+        lower_buf.push_str(v);
+        lower_buf.make_ascii_lowercase();
+        lower_buf.as_str()
+    };
     if lv == "inherit" {
         inherit_one(s, &d.name, ctx.parent);
         return;
@@ -1534,35 +2133,39 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             };
             if lv.contains("list-item") { s.display = Display::ListItem; }
         }
-        "color" => if let Some(c) = parse_color_with(&lv, ctx.parent.color) { s.color = c },
-        "background-color" => if let Some(c) = parse_color_with(&lv, s.color) { s.background = c },
+        "color" => if let Some(c) = parse_color_with(lv, ctx.parent.color) { s.color = c },
+        "background-color" => if let Some(c) = parse_color_with(lv, s.color) { s.background = c },
         "background" => {
             if lv == "none" || lv == "transparent" { s.background = 0; }
-            for w in words(&lv) {
-                if let Some(c) = parse_color_with(w, s.color) { s.background = c; }
-                else if let Some(g) = w.strip_prefix("linear-gradient(").or(w.strip_prefix("radial-gradient(")) {
-                    // A gradient becomes its first colour stop.
-                    if let Some(c) = g.split(',').filter_map(|p| p.split_ascii_whitespace().next().and_then(|c| parse_color_with(c, s.color))).next() { s.background = c; }
+            else if !lv.bytes().any(|b| b.is_ascii_whitespace() || b == b'(') {
+                if let Some(c) = parse_color_with(lv, s.color) { s.background = c; }
+            } else {
+                for w in words(lv) {
+                    if let Some(c) = parse_color_with(w, s.color) { s.background = c; }
+                    else if let Some(g) = w.strip_prefix("linear-gradient(").or(w.strip_prefix("radial-gradient(")) {
+                        // A gradient becomes its first colour stop.
+                        if let Some(c) = g.split(',').filter_map(|p| p.split_ascii_whitespace().next().and_then(|c| parse_color_with(c, s.color))).next() { s.background = c; }
+                    }
                 }
             }
         }
-        "font-weight" => s.bold = match lv.as_str() { "bold" | "bolder" => true, "normal" | "lighter" => false, n => n.parse::<i32>().map_or(s.bold, |w| w >= 600) },
+        "font-weight" => s.bold = match lv { "bold" | "bolder" => true, "normal" | "lighter" => false, n => n.parse::<i32>().map_or(s.bold, |w| w >= 600) },
         "font-style" => s.italic = lv.starts_with("italic") || lv.starts_with("oblique"),
-        "font-family" => { s.mono = is_mono(&lv); s.family = family_of(&d.value); }
+        "font-family" => { s.mono = is_mono(lv); s.family = family_of(&d.value); }
         "line-height" => {
-            s.line_height = if lv == "normal" { 0 } else if let Some(n) = css::parse_number(&lv) {
+            s.line_height = if lv == "normal" { 0 } else if let Some(n) = css::parse_number(lv) {
                 s.font_size * n / 100
             } else {
                 match len(s) { Some(Len::Px(p)) => p, Some(Len::Pct(p)) => s.font_size * p / 10000, _ => s.line_height }
             }
         }
-        "text-align" => s.align = match lv.as_str() { "center" | "-webkit-center" => Align::Center, "right" | "end" | "-webkit-right" => Align::Right, "justify" => Align::Justify, "left" | "start" => Align::Left, _ => s.align },
-        "image-rendering" => match lv.as_str() {
+        "text-align" => s.align = match lv { "center" | "-webkit-center" => Align::Center, "right" | "end" | "-webkit-right" => Align::Right, "justify" => Align::Justify, "left" | "start" => Align::Left, _ => s.align },
+        "image-rendering" => match lv {
             "pixelated" | "crisp-edges" => s.pixelated_images = true,
             "auto" | "smooth" | "high-quality" => s.pixelated_images = false,
             _ => {}
         },
-        "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => s.white_space = match lv.as_str() {
+        "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => s.white_space = match lv {
             "pre" => WhiteSpace::Pre, "nowrap" => WhiteSpace::NoWrap, "pre-wrap" | "break-spaces" | "preserve" => WhiteSpace::PreWrap,
             "pre-line" => WhiteSpace::PreLine, "normal" | "wrap" | "collapse" => WhiteSpace::Normal, _ => s.white_space,
         },
@@ -1571,7 +2174,7 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             if lv.contains("underline") { s.underline = true; }
             if lv.contains("line-through") { s.strike = true; }
         }
-        "text-transform" => s.transform = match lv.as_str() { "uppercase" => Transform::Upper, "lowercase" => Transform::Lower, "capitalize" => Transform::Capitalize, _ => Transform::None },
+        "text-transform" => s.transform = match lv { "uppercase" => Transform::Upper, "lowercase" => Transform::Lower, "capitalize" => Transform::Capitalize, _ => Transform::None },
         "list-style-type" | "list-style" => {
             for w in lv.split_ascii_whitespace() {
                 s.list_style = match w {
@@ -1582,22 +2185,37 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
                 };
             }
         }
-        "pointer-events" => match lv.as_str() {
+        "pointer-events" => match lv {
             "none" => s.pointer_events = false,
             "auto" | "initial" => s.pointer_events = true,
             "unset" => s.pointer_events = ctx.parent.pointer_events,
             _ => {},
         },
-        "visibility" => match lv.as_str() {
+        "visibility" => match lv {
             "hidden" | "collapse" => s.hidden = true,
             "visible" | "initial" => s.hidden = false,
             "unset" => s.hidden = ctx.parent.hidden,
             _ => {},
         },
         "margin" | "padding" => {
-            let vals: Option<Vec<Len>> = words(v).iter().map(|w| parse_len(w, s, ctx)).collect();
-            if let Some(sides) = vals.as_deref().and_then(sides) {
-                if d.name == "margin" { s.margin = sides } else { s.padding = sides.map(|l| if l == Len::Auto { Len::Px(0) } else { l }) }
+            if !v.contains('(') && v.is_ascii() {
+                let mut vals = [Len::Auto; 4];
+                let mut n = 0usize;
+                let mut ok = true;
+                for w in v.split_ascii_whitespace() {
+                    if n >= 4 { ok = false; break; }
+                    if let Some(l) = parse_len(w, s, ctx) { vals[n] = l; n += 1; } else { ok = false; break; }
+                }
+                if ok {
+                    if let Some(sd) = sides(&vals[..n]) {
+                        if d.name == "margin" { s.margin = sd } else { s.padding = sd.map(|l| if l == Len::Auto { Len::Px(0) } else { l }) }
+                    }
+                }
+            } else {
+                let vals: Option<Vec<Len>> = words(v).iter().map(|w| parse_len(w, s, ctx)).collect();
+                if let Some(sides) = vals.as_deref().and_then(sides) {
+                    if d.name == "margin" { s.margin = sides } else { s.padding = sides.map(|l| if l == Len::Auto { Len::Px(0) } else { l }) }
+                }
             }
         }
         "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "margin-block-start" | "margin-block-end" | "margin-inline-start" | "margin-inline-end"
@@ -1628,27 +2246,30 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             s.border[i] = w; s.border[j] = w; s.border_color[i] = c; s.border_color[j] = c;
         }
         "border-width" => {
-            let vals: Option<Vec<i32>> = words(&lv).iter().map(|w| border_width(w, s, ctx)).collect();
+            let vals: Option<Vec<i32>> = words(lv).iter().map(|w| border_width(w, s, ctx)).collect();
             if let Some(sd) = vals.as_deref().and_then(sides) { s.border = sd; }
         }
         "border-color" => {
-            let vals: Option<Vec<u32>> = words(&lv).iter().map(|w| parse_color_with(w, s.color)).collect();
+            let vals: Option<Vec<u32>> = words(lv).iter().map(|w| parse_color_with(w, s.color)).collect();
             if let Some(sd) = vals.as_deref().and_then(sides) { s.border_color = sd; }
         }
         "border-style" => if lv == "none" || lv == "hidden" { s.border = [0; 4] },
         "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
-            if let Some(w) = border_width(&lv, s, ctx) { s.border[side_index(&d.name)] = w; }
+            if let Some(w) = border_width(lv, s, ctx) { s.border[side_index(&d.name)] = w; }
         }
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
-            if let Some(c) = parse_color_with(&lv, s.color) { s.border_color[side_index(&d.name)] = c; }
+            if let Some(c) = parse_color_with(lv, s.color) { s.border_color[side_index(&d.name)] = c; }
         }
-        "border-radius" => if let Some(Len::Px(p)) = words(v).first().and_then(|w| parse_len(w, s, ctx)) { s.radius = p.max(0) },
+        "border-radius" => {
+            let first = if !v.contains('(') && v.is_ascii() { v.split_ascii_whitespace().next() } else { words(v).first().copied() };
+            if let Some(Len::Px(p)) = first.and_then(|w| parse_len(w, s, ctx)) { s.radius = p.max(0) }
+        }
         "width" => if let Some(l) = len(s) { s.width = l },
         "height" => if let Some(l) = len(s) { s.height = l },
         "min-width" => if let Some(l) = len(s) { s.min_width = l },
         "max-width" => if let Some(l) = len(s) { s.max_width = l },
         "min-height" => if let Some(l) = len(s) { s.min_height = l },
-        "position" => s.position = match lv.as_str() { "relative" => Position::Relative, "absolute" => Position::Absolute, "fixed" => Position::Fixed, "sticky" | "-webkit-sticky" => Position::Sticky, _ => Position::Static },
+        "position" => s.position = match lv { "relative" => Position::Relative, "absolute" => Position::Absolute, "fixed" => Position::Fixed, "sticky" | "-webkit-sticky" => Position::Sticky, _ => Position::Static },
         "top" | "right" | "bottom" | "left" => if let Some(l) = len(s) { s.inset[side_index(&d.name)] = l },
         "inset" => {
             let ls: Vec<Len> = words(v).iter().filter_map(|w| if w.eq_ignore_ascii_case("auto") { Some(Len::Auto) } else { parse_len(w, s, ctx) }).collect();
@@ -1659,9 +2280,9 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             }
         }
         "z-index" => s.z_index = lv.trim().parse().ok(),
-        "clear" => s.clear = match lv.as_str() { "left" | "inline-start" => 1, "right" | "inline-end" => 2, "both" => 3, _ => 0 },
+        "clear" => s.clear = match lv { "left" | "inline-start" => 1, "right" | "inline-end" => 2, "both" => 3, _ => 0 },
         "overflow" | "overflow-x" | "overflow-y" => s.overflow_clip = lv.split_ascii_whitespace().any(|w| matches!(w, "hidden" | "auto" | "scroll" | "clip")),
-        "float" => s.float = match lv.as_str() { "left" => Float::Left, "right" => Float::Right, _ => Float::None },
+        "float" => s.float = match lv { "left" => Float::Left, "right" => Float::Right, _ => Float::None },
         "flex-direction" => {
             s.flex_column = lv.starts_with("column");
             s.flex_reverse = lv.ends_with("-reverse");
@@ -1677,11 +2298,11 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             s.flex_wrap_reverse = lv.contains("wrap-reverse");
         }
         "flex" => {
-            match lv.as_str() {
+            match lv {
                 "none" | "initial" => { s.flex_grow = 0; s.flex_shrink = 100; s.flex_basis = Len::Auto; }
                 "auto" => { s.flex_grow = 100; s.flex_shrink = 100; s.flex_basis = Len::Auto; }
                 _ => {
-                    let ws = words(&lv);
+                    let ws = words(lv);
                     s.flex_grow = ws.first().and_then(|w| css::parse_number(w)).unwrap_or(0);
                     // `flex: 1` means a zero basis; `<grow> <shrink> <basis>` supported.
                     s.flex_shrink = 100;
@@ -1699,16 +2320,16 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
         "flex-basis" => if let Some(l) = len(s) { s.flex_basis = l },
         "border-collapse" => s.border_collapse = lv == "collapse",
         "border-spacing" => if let Some(Len::Px(p)) = words(v).first().and_then(|w| parse_len(w, s, ctx)) { s.border_spacing = Some(p) },
-        "flex-grow" => s.flex_grow = css::parse_number(&lv).unwrap_or(0),
-        "flex-shrink" => s.flex_shrink = css::parse_number(&lv).unwrap_or(100),
+        "flex-grow" => s.flex_grow = css::parse_number(lv).unwrap_or(0),
+        "flex-shrink" => s.flex_shrink = css::parse_number(lv).unwrap_or(100),
         "order" => if let Ok(ord) = lv.trim().parse::<i32>() { s.flex_order = ord; },
-        "justify-content" => s.justify = match lv.as_str() {
+        "justify-content" => s.justify = match lv {
             "center" => Justify::Center, "flex-end" | "end" | "right" => Justify::End, "space-between" => Justify::SpaceBetween,
             "space-around" => Justify::SpaceAround, "space-evenly" => Justify::SpaceEvenly, _ => Justify::Start,
         },
         "align-items" => {
             s.align_center = lv == "center";
-            s.align_items = match lv.as_str() {
+            s.align_items = match lv {
                 "flex-start" | "start" => crate::flexbox_layout::AlignItems::FlexStart,
                 "flex-end" | "end" => crate::flexbox_layout::AlignItems::FlexEnd,
                 "center" => crate::flexbox_layout::AlignItems::Center,
@@ -1717,7 +2338,7 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             };
         }
         "align-self" => {
-            s.align_self = match lv.as_str() {
+            s.align_self = match lv {
                 "flex-start" | "start" => crate::flexbox_layout::AlignSelf::FlexStart,
                 "flex-end" | "end" => crate::flexbox_layout::AlignSelf::FlexEnd,
                 "center" => crate::flexbox_layout::AlignSelf::Center,
@@ -1727,7 +2348,7 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             };
         }
         "align-content" => {
-            s.align_content = match lv.as_str() {
+            s.align_content = match lv {
                 "flex-start" | "start" => crate::flexbox_layout::AlignContent::FlexStart,
                 "flex-end" | "end" => crate::flexbox_layout::AlignContent::FlexEnd,
                 "center" => crate::flexbox_layout::AlignContent::Center,
@@ -1743,12 +2364,12 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
         }
         "rotate" | "scale" => {
             // The individual properties: rotate(1 angle), scale(1 or 2 numbers).
-            let f = if d.name == "rotate" { alloc::format!("rotate({lv})") } else { alloc::format!("scale({})", words(&lv).join(",")) };
+            let f = if d.name == "rotate" { alloc::format!("rotate({lv})") } else { alloc::format!("scale({})", words(lv).join(",")) };
             let (name, args) = f.strip_suffix(')').and_then(|f| f.split_once('(')).unwrap();
             s.linear = if lv == "none" { None } else { linear_fn(name, args).filter(|m| *m != IDENTITY) };
         }
         "transform-origin" => {
-            let w = words(&lv);
+            let w = words(lv);
             let side = |w: &str, s: &Style| match w { "left" | "top" => Some(Len::Pct(0)), "center" => Some(Len::Pct(5000)), "right" | "bottom" => Some(Len::Pct(10000)), w => parse_len(w, s, ctx) };
             let (mut ox, mut oy) = (Len::Pct(5000), Len::Pct(5000));
             match w.as_slice() {
@@ -1773,7 +2394,7 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
                 x = w.first().and_then(|w| parse_len(w, s, ctx)).unwrap_or(Len::Px(0));
                 y = w.get(1).and_then(|w| parse_len(w, s, ctx)).unwrap_or(Len::Px(0));
             } else {
-                for f in words(&lv) {
+                for f in words(lv) {
                     let Some((name, args)) = f.strip_suffix(')').and_then(|f| f.split_once('(')) else { continue };
                     let a: Vec<Option<Len>> = args.split(',').map(|a| parse_len(a.trim(), s, ctx)).collect();
                     match name {
@@ -1805,7 +2426,7 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
         }
         "box-shadow" => {
             s.shadow = None;
-            if let Some(first) = css::split_top(&lv, ',').into_iter().find(|p| !p.contains("inset")) {
+            if let Some(first) = css::split_top(lv, ',').into_iter().find(|p| !p.contains("inset")) {
                 let mut lens = Vec::new();
                 let mut color = s.color;
                 for w in words(first) {
@@ -1883,7 +2504,7 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
             }
         }
         "opacity" => {
-            let n = match lv.strip_suffix('%') { Some(p) => css::parse_number(p).map(|p| p / 100), None => css::parse_number(&lv) };
+            let n = match lv.strip_suffix('%') { Some(p) => css::parse_number(p).map(|p| p / 100), None => css::parse_number(lv) };
             if let Some(n) = n { s.opacity = (n.clamp(0, 100) * 255 / 100) as u8; }
         }
         "row-gap" | "grid-row-gap" => if let Some(Len::Px(p)) = parse_len(v, s, ctx) { s.row_gap = p },
@@ -1934,12 +2555,12 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
                 s.grid_column = g;
             }
         }
-        "grid-column-start" => grid_line(&lv, &mut s.grid_column, true),
-        "grid-column-end" => grid_line(&lv, &mut s.grid_column, false),
-        "grid-row-start" => grid_line(&lv, &mut s.grid_row, true),
-        "grid-row-end" => grid_line(&lv, &mut s.grid_row, false),
+        "grid-column-start" => grid_line(lv, &mut s.grid_column, true),
+        "grid-column-end" => grid_line(lv, &mut s.grid_column, false),
+        "grid-row-start" => grid_line(lv, &mut s.grid_row, true),
+        "grid-row-end" => grid_line(lv, &mut s.grid_row, false),
         "container-type" => {
-            if let Some(ct) = crate::container_queries::ContainerType::parse(&lv) { s.container_type = ct; }
+            if let Some(ct) = crate::container_queries::ContainerType::parse(lv) { s.container_type = ct; }
         }
         "container-name" => s.container_names = crate::container_queries::parse_container_names(v),
         "container" => {
@@ -1952,7 +2573,7 @@ fn apply(s: &mut Style, d: &Declaration, ctx: &Ctx, font_only: bool) {
         }
         "box-sizing" => s.box_sizing_border = lv == "border-box",
         "letter-spacing" => s.letter_spacing = match len(s) { Some(Len::Px(p)) => p, _ => 0 },
-        "vertical-align" => s.vertical_super = match lv.as_str() { "super" | "text-top" => 1, "sub" | "text-bottom" => -1, _ => 0 },
+        "vertical-align" => s.vertical_super = match lv { "super" | "text-top" => 1, "sub" | "text-bottom" => -1, _ => 0 },
         _ => {}
     }
 }
