@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PLANNER_PATH = REPO_ROOT / "scripts" / "ci" / "pr_wave_planner.py"
@@ -27,6 +28,13 @@ class TestPrSpecParsing(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     pwp.parse_pr_spec(bad)
+
+    def test_rejects_unbounded_range_dos(self) -> None:
+        with self.assertRaises(ValueError):
+            pwp.parse_pr_spec("1..999999999")
+        with self.assertRaises(ValueError):
+            pwp.parse_pr_spec("1..300,301..600")
+        self.assertEqual(len(pwp.parse_pr_spec("1..500")), 500)
 
 
 class TestPathClassificationAndSafety(unittest.TestCase):
@@ -254,6 +262,87 @@ class TestWavePlanning(unittest.TestCase):
         k, p = pwp.parse_loc_deltas_from_diff(diff)
         self.assertEqual(k, -1)
         self.assertEqual(p, -25)
+
+    def test_deleted_kernel_rs_counted_negative(self) -> None:
+        diff = "\n".join(
+            [
+                "diff --git a/kernel/src/old_mod.rs b/kernel/src/old_mod.rs",
+                "deleted file mode 100644",
+                "--- a/kernel/src/old_mod.rs",
+                "+++ /dev/null",
+                "@@ -1,3 +0,0 @@",
+                "-fn a() {}",
+                "-fn b() {}",
+                "-fn c() {}",
+            ]
+        )
+        k, p = pwp.parse_loc_deltas_from_diff(diff)
+        self.assertEqual(k, -3)
+        self.assertEqual(p, -3)
+
+    def test_non_rs_under_kernel_src_ignored_and_bool_rejected(self) -> None:
+        diff = "\n".join(
+            [
+                "diff --git a/kernel/src/README.md b/kernel/src/README.md",
+                "--- a/kernel/src/README.md",
+                "+++ b/kernel/src/README.md",
+                "@@ -0,0 +1,2 @@",
+                "+# docs",
+                "+more docs",
+            ]
+        )
+        self.assertEqual(pwp.parse_loc_deltas_from_diff(diff), (0, 0))
+
+        pr = pwp.pr_from_dict(
+            {
+                "number": 77,
+                "files": [
+                    {"path": "kernel/src/README.md", "additions": 100, "deletions": 0},
+                    {"path": "kernel/src/real.rs", "additions": True, "deletions": 0},
+                ],
+                "kernel_loc_delta": True,
+                "privileged_loc_delta": False,
+            }
+        )
+        self.assertEqual(pr.kernel_loc_delta, 0)
+        self.assertEqual(pr.privileged_loc_delta, 0)
+
+    def test_malformed_json_entries_handled_cleanly(self) -> None:
+        with self.assertRaises(ValueError):
+            pwp.pr_from_dict(None)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            pwp.pr_from_dict({"number": None})
+        with self.assertRaises(ValueError):
+            pwp.pr_from_dict({"number": True})
+
+        pr = pwp.pr_from_dict(
+            {
+                "number": 88,
+                "files": [{"path": None}, {"path": 123}, None, "kernel/src/ok.rs"],
+            }
+        )
+        self.assertEqual(pr.hard_files, ("kernel/src/ok.rs",))
+
+    def test_gh_subprocess_timeout_converted_to_runtime_error(self) -> None:
+        with mock.patch.object(
+            pwp.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["gh", "pr", "view"], timeout=5),
+        ) as mock_run:
+            with self.assertRaisesRegex(RuntimeError, "timed out after 5s"):
+                pwp._gh_run_json(["gh", "pr", "view"], timeout=5)
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 5)
+
+        with mock.patch.object(
+            pwp.subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess(["gh"], 0, stdout='{"number": 1}', stderr=""),
+                subprocess.TimeoutExpired(cmd=["gh", "pr", "diff"], timeout=7),
+            ],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timed out after 7s"):
+                pwp.fetch_pr_view("Xaebia/sexos", 1, fetch_diff=True, timeout=7)
 
     def test_cli_strict_budget_exit_2_and_schema(self) -> None:
         payload = {

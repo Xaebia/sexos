@@ -32,6 +32,8 @@ from typing import Any, Iterable, Sequence
 
 SCHEMA_VERSION = 1
 DEFAULT_REPO = "Xaebia/sexos"
+DEFAULT_GH_TIMEOUT_SECONDS = 30
+MAX_PR_SPEC_COUNT = 500
 DEFAULT_GH_FIELDS = (
     "number,title,url,headRefName,files,mergeable,mergeStateStatus,"
     "isDraft,labels,additions,deletions"
@@ -51,8 +53,19 @@ SOFT_PREFIXES = (
 
 _BUDGET_BASE_RE = re.compile(r"^\s*budget\s*=\s*(-?\d+)\b", re.MULTILINE)
 _BUDGET_CHANGE_RE = re.compile(r"^\s*change\s*=\s*(-?\d+)\b", re.MULTILINE)
+_DIFF_OLD_HEADER_RE = re.compile(r"^---\s+a/(.+)$")
 _DIFF_HEADER_RE = re.compile(r"^\+\+\+\s+b/(.+)$")
 _RANGE_PART_RE = re.compile(r"^(\d+)(?:\.\.(\d+))?$")
+
+
+def _is_int(value: Any) -> bool:
+    """Return True for integers excluding booleans."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_kernel_rs(path: str) -> bool:
+    """Return True for Rust source files counted toward kernel LOC budget."""
+    return path.startswith("kernel/src/") and path.endswith(".rs")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,6 +167,11 @@ def parse_pr_spec(spec: str) -> list[int]:
             raise ValueError(f"PR numbers must be positive integers: {part!r}")
         if end < start:
             raise ValueError(f"Inverted PR range: {part!r} ({start} > {end})")
+        span = end - start + 1
+        if span > MAX_PR_SPEC_COUNT or len(numbers) + span > MAX_PR_SPEC_COUNT:
+            raise ValueError(
+                f"PR specification exceeds maximum count ({MAX_PR_SPEC_COUNT}): {part!r}"
+            )
         numbers.update(range(start, end + 1))
     return sorted(numbers)
 
@@ -189,6 +207,7 @@ def parse_loc_deltas_from_diff(diff_text: str) -> tuple[int, int]:
     ``spec/privileged_budget/*.toml`` when present, otherwise falls back to
     ``kernel_loc_delta``.
     """
+    old_path = ""
     current_path = ""
     kernel_delta = 0
     privileged_budget_change: int | None = None
@@ -196,7 +215,16 @@ def parse_loc_deltas_from_diff(diff_text: str) -> tuple[int, int]:
 
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
+            old_path = ""
             current_path = ""
+            in_hunk = False
+            continue
+        old_header = _DIFF_OLD_HEADER_RE.match(line)
+        if old_header:
+            old_path, _ = normalize_repo_path(old_header.group(1))
+            continue
+        if line.strip() == "+++ /dev/null":
+            current_path = old_path
             in_hunk = False
             continue
         header = _DIFF_HEADER_RE.match(line)
@@ -210,14 +238,14 @@ def parse_loc_deltas_from_diff(diff_text: str) -> tuple[int, int]:
         if not in_hunk or not current_path:
             continue
         if line.startswith("+") and not line.startswith("+++"):
-            if current_path.startswith("kernel/src/"):
+            if _is_kernel_rs(current_path):
                 kernel_delta += 1
             elif current_path.startswith("spec/privileged_budget/") and current_path.endswith(".toml"):
                 mc = _BUDGET_CHANGE_RE.match(line[1:])
                 if mc:
                     privileged_budget_change = (privileged_budget_change or 0) + int(mc.group(1))
         elif line.startswith("-") and not line.startswith("---"):
-            if current_path.startswith("kernel/src/"):
+            if _is_kernel_rs(current_path):
                 kernel_delta -= 1
 
     priv_delta = privileged_budget_change if privileged_budget_change is not None else kernel_delta
@@ -239,7 +267,10 @@ def _extract_files_and_deltas(raw_pr: dict[str, Any]) -> tuple[list[str], list[s
             adds = None
             dels = None
         elif isinstance(entry, dict):
-            raw_path = str(entry.get("path", ""))
+            raw_path_val = entry.get("path")
+            if not isinstance(raw_path_val, str):
+                continue
+            raw_path = raw_path_val
             adds = entry.get("additions")
             dels = entry.get("deletions")
         else:
@@ -251,9 +282,9 @@ def _extract_files_and_deltas(raw_pr: dict[str, Any]) -> tuple[list[str], list[s
             continue
         seen.add(norm)
         files.append(norm)
-        if isinstance(adds, int) and isinstance(dels, int):
+        if _is_int(adds) and _is_int(dels):
             has_file_stats = True
-            if norm.startswith("kernel/src/"):
+            if _is_kernel_rs(norm):
                 file_kernel_delta += adds - dels
 
     diff_text = raw_pr.get("diff")
@@ -261,7 +292,7 @@ def _extract_files_and_deltas(raw_pr: dict[str, Any]) -> tuple[list[str], list[s
     if isinstance(diff_text, str) and diff_text:
         diff_k, diff_p = parse_loc_deltas_from_diff(diff_text)
 
-    if isinstance(raw_pr.get("kernel_loc_delta"), int):
+    if _is_int(raw_pr.get("kernel_loc_delta")):
         k_delta = int(raw_pr["kernel_loc_delta"])
     elif diff_k is not None:
         k_delta = diff_k
@@ -270,7 +301,7 @@ def _extract_files_and_deltas(raw_pr: dict[str, Any]) -> tuple[list[str], list[s
     else:
         k_delta = 0
 
-    if isinstance(raw_pr.get("privileged_loc_delta"), int):
+    if _is_int(raw_pr.get("privileged_loc_delta")):
         p_delta = int(raw_pr["privileged_loc_delta"])
     elif diff_p is not None:
         p_delta = diff_p
@@ -283,9 +314,14 @@ def _extract_files_and_deltas(raw_pr: dict[str, Any]) -> tuple[list[str], list[s
 
 def pr_from_dict(raw_pr: dict[str, Any]) -> PrInfo:
     """Convert a JSON/GitHub PR dictionary into a normalized ``PrInfo``."""
+    if not isinstance(raw_pr, dict):
+        raise ValueError(f"PR entry must be an object, got {type(raw_pr).__name__}: {raw_pr!r}")
     if "number" not in raw_pr:
         raise ValueError(f"PR entry missing required 'number' field: {raw_pr!r}")
-    number = int(raw_pr["number"])
+    raw_number = raw_pr["number"]
+    if not _is_int(raw_number):
+        raise ValueError(f"PR number must be an integer, got {raw_number!r}")
+    number = int(raw_number)
     if number <= 0:
         raise ValueError(f"PR number must be positive: {number}")
 
@@ -712,23 +748,31 @@ def render_markdown(plan: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _gh_run_json(cmd: list[str]) -> Any:
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+def _gh_run_json(cmd: list[str], *, timeout: int = DEFAULT_GH_TIMEOUT_SECONDS) -> Any:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd)}") from exc
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed ({' '.join(cmd)}): {proc.stderr.strip()}")
     return json.loads(proc.stdout)
 
 
-def fetch_pr_view(repo: str, number: int, *, fetch_diff: bool = False) -> dict[str, Any]:
+def fetch_pr_view(
+    repo: str,
+    number: int,
+    *,
+    fetch_diff: bool = False,
+    timeout: int = DEFAULT_GH_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     cmd = ["gh", "pr", "view", str(number), "-R", repo, "--json", DEFAULT_GH_FIELDS]
-    data = _gh_run_json(cmd)
+    data = _gh_run_json(cmd, timeout=timeout)
     if fetch_diff:
-        proc = subprocess.run(
-            ["gh", "pr", "diff", str(number), "-R", repo],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        diff_cmd = ["gh", "pr", "diff", str(number), "-R", repo]
+        try:
+            proc = subprocess.run(diff_cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(diff_cmd)}") from exc
         if proc.returncode == 0:
             data["diff"] = proc.stdout
     return data
@@ -741,6 +785,7 @@ def fetch_prs_live(
     open_limit: int = 100,
     fetch_diff: bool = False,
     workers: int = 8,
+    timeout: int = DEFAULT_GH_TIMEOUT_SECONDS,
 ) -> list[dict[str, Any]]:
     if pr_numbers is None:
         listed = _gh_run_json(
@@ -756,13 +801,19 @@ def fetch_prs_live(
                 str(open_limit),
                 "--json",
                 "number",
-            ]
+            ],
+            timeout=timeout,
         )
         pr_numbers = [int(item["number"]) for item in listed]
     if not pr_numbers:
         return []
     with cf.ThreadPoolExecutor(max_workers=max(1, min(workers, len(pr_numbers)))) as ex:
-        return list(ex.map(lambda n: fetch_pr_view(repo, n, fetch_diff=fetch_diff), pr_numbers))
+        return list(
+            ex.map(
+                lambda n: fetch_pr_view(repo, n, fetch_diff=fetch_diff, timeout=timeout),
+                pr_numbers,
+            )
+        )
 
 
 def load_json_input(path: pathlib.Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -788,6 +839,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repository (default: {DEFAULT_REPO}).")
     p.add_argument("--limit", type=int, default=100, help="Max open PRs to fetch with --open (default: 100).")
     p.add_argument("--fetch-diffs", action="store_true", help="Also run gh pr diff for hunk-accurate LOC deltas.")
+    p.add_argument("--timeout", type=int, default=DEFAULT_GH_TIMEOUT_SECONDS, help=f"Timeout in seconds for each gh subprocess (default: {DEFAULT_GH_TIMEOUT_SECONDS}).")
     p.add_argument("--repo-root", type=pathlib.Path, default=pathlib.Path("."), help="Repo root for spec/*_budget/ auto-discovery.")
     p.add_argument("--kernel-budget", type=int, default=None, help="Override kernel LOC budget ceiling.")
     p.add_argument("--privileged-budget", type=int, default=None, help="Override privileged LOC budget ceiling.")
@@ -805,15 +857,27 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     meta: dict[str, Any] = {}
     try:
+        if args.timeout <= 0:
+            raise ValueError("--timeout must be a positive integer.")
         if args.from_json is not None:
             raw_prs, meta = load_json_input(args.from_json)
         elif args.prs is not None:
             numbers = parse_pr_spec(args.prs)
-            raw_prs = fetch_prs_live(args.repo, pr_numbers=numbers, fetch_diff=args.fetch_diffs)
+            raw_prs = fetch_prs_live(
+                args.repo,
+                pr_numbers=numbers,
+                fetch_diff=args.fetch_diffs,
+                timeout=args.timeout,
+            )
         else:
             if args.limit <= 0:
                 raise ValueError("--limit must be a positive integer.")
-            raw_prs = fetch_prs_live(args.repo, open_limit=args.limit, fetch_diff=args.fetch_diffs)
+            raw_prs = fetch_prs_live(
+                args.repo,
+                open_limit=args.limit,
+                fetch_diff=args.fetch_diffs,
+                timeout=args.timeout,
+            )
         prs = [pr_from_dict(r) for r in raw_prs]
     except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -822,7 +886,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Resolve budgets: CLI > JSON metadata > repo spec/*_budget/ auto-read > None.
     if args.kernel_budget is not None:
         k_budget, k_src = args.kernel_budget, "cli"
-    elif isinstance(meta.get("kernel_budget"), int):
+    elif _is_int(meta.get("kernel_budget")):
         k_budget, k_src = int(meta["kernel_budget"]), "json"
     else:
         auto_k = parse_budget_dir(args.repo_root / "spec" / "kernel_budget")
@@ -830,7 +894,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.privileged_budget is not None:
         p_budget, p_src = args.privileged_budget, "cli"
-    elif isinstance(meta.get("privileged_budget"), int):
+    elif _is_int(meta.get("privileged_budget")):
         p_budget, p_src = int(meta["privileged_budget"]), "json"
     else:
         auto_p = parse_budget_dir(args.repo_root / "spec" / "privileged_budget")
@@ -839,12 +903,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     k_cur = (
         args.kernel_current
         if args.kernel_current is not None
-        else (int(meta["kernel_current_loc"]) if isinstance(meta.get("kernel_current_loc"), int) else None)
+        else (int(meta["kernel_current_loc"]) if _is_int(meta.get("kernel_current_loc")) else None)
     )
     p_cur = (
         args.privileged_current
         if args.privileged_current is not None
-        else (int(meta["privileged_current_loc"]) if isinstance(meta.get("privileged_current_loc"), int) else None)
+        else (int(meta["privileged_current_loc"]) if _is_int(meta.get("privileged_current_loc")) else None)
     )
 
     plan = plan_waves(
