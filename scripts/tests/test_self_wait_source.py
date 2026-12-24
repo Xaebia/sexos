@@ -173,7 +173,7 @@ class SourceBoundSelfWaitTests(unittest.TestCase):
             # self_wait.rs and task_ownership.rs carry no pin (K6): a change like
             # `if at==0{return None;}` in take_due is caught by the model instead,
             # scripts/scheduler_model_gate.sh's deadline_early mutant.
-            ('kernel/src/interrupts.rs','crate::scheduler::poll_self_wait_deadlines(TICKS.load(Ordering::Relaxed));',''),
+            ('kernel/src/interrupts.rs','crate::scheduler::poll_self_wait_deadlines(now);',''),
             ('crates/sex-pdx/src/lib.rs','inlateout("rax") SYSCALL_GET_TICKS => ret','inlateout("rax") 99u64 => ret'),
             ('servers/sexnet/src/main.rs','let before=sex_pdx::get_ticks();','let before=0;'),
             ('servers/sexnet/src/main.rs','sex_pdx::sys_wait_self_ticks(2).expect','sex_pdx::sys_wait_self_ticks(1).expect'),

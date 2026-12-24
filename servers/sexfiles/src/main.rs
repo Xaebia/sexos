@@ -18,6 +18,7 @@ mod spindle_probe;
 mod program_store;
 mod launcher_present;
 mod program_cache;
+mod elastic_cache;
 mod restricted_image;
 mod restricted_runtime;
 mod restricted_job;

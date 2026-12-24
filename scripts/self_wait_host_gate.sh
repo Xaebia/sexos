@@ -59,7 +59,7 @@ def wiring(s,irq,boot):
     finish=fn(s,'finish_current_task')
     if finish.index('wait_deadline.cancel()')>=finish.index('state.exit()'):raise ValueError('exit does not cancel deadline')
     irq=code(irq)
-    call='crate::scheduler::poll_self_wait_deadlines(TICKS.load(Ordering::Relaxed));'
+    call='crate::scheduler::poll_self_wait_deadlines(now);'
     if irq.count(call)!=1 or irq.index(call)>=irq.index('ifstack_frame.code_segment.0asu64&3==0{'):raise ValueError('kernel HLT timer no longer polls deadline')
 
 wiring(scheduler,interrupts,init)
@@ -71,7 +71,7 @@ controls=[
  ('receipt-fixed32',once(scheduler,',count,self_wait::BOOT_MAIN_CAPACITY,self_wait::MAX_TICKS);',',count,32,self_wait::MAX_TICKS);'),interrupts,init),
  ('runtime-register',scheduler+'\nfn forbidden_runtime_registration(){SELF_WAIT_TASKS.register(0,core::ptr::null_mut());}\n',interrupts,init),
  ('timer-cancels-later-arm',once(scheduler,'            wake_owned_thread(task);','            unpark_thread(task);'),interrupts,init),
- ('kernel-timer-omitted',scheduler,once(interrupts,'    crate::scheduler::poll_self_wait_deadlines(TICKS.load(Ordering::Relaxed));',''),init),
+ ('kernel-timer-omitted',scheduler,once(interrupts,'        crate::scheduler::poll_self_wait_deadlines(now);',''),init),
  ('actual-init-unsealed',scheduler,interrupts,once(init,'    crate::scheduler::seal_self_wait_inventory();','')),
 ]
 for name,s,irq,boot in controls:

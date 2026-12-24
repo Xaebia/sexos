@@ -44,6 +44,9 @@ mod hotplug;
 mod laptop;
 mod power_governor;
 mod power_profile;
+#[allow(dead_code)]
+mod residency;
+#[allow(dead_code)]
 mod sleep_state;
 mod touchpad;
 mod wmi;

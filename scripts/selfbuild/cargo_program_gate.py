@@ -26,6 +26,11 @@ A second build must find everything fresh. Then one service (servers/sexinput) i
 built for the bare target `x86_64-sex` with the core and alloc of the staged sysroot.
 The program and the service are read back from the disk and checked here: static, no
 refused bytes; the service position-independent and without one SSE instruction.
+
+With `--tree DIR` (the tar files of `stage_whole_tree.py`) the whole source tree
+follows: fetched and unpacked part by part, then `run sexbuild stages --root /tree`
+builds the stages named by `--tree-stages` (`all`: every Rust stage of the image)
+and the result holds one time per stage.
 """
 
 import argparse
@@ -70,6 +75,9 @@ BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-s
 # One service, for the bare target the system's own parts are built for (no std; core and
 # alloc come prebuilt in the staged sysroot). It is built and read back, not started: a
 # service runs in a domain the image prepares at boot.
+# Whole-tree stages built by default with --tree: two services, a no-std app and a
+# std program. `--tree-stages all` is the full timing (hours; KVM only).
+TREE_STAGES = "build_sexinput build_sexdisplay build_spindle build_stdhello"
 SERVICE_BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex"
                  " --manifest-path /sexos/Cargo.toml -p sexinput")
 SERVICE = "/sexos/target/x86_64-sex/release/sexinput"
@@ -221,6 +229,64 @@ def probe(qmp, whole: str, section: str, programs: dict[str, Path]) -> str:
     return "\n".join(lines + detail)
 
 
+def stage_lines(out: list[str]) -> tuple[list[dict], str]:
+    """What `sexbuild stages` printed: one entry per stage, and its last line."""
+    stages = [
+        {"id": found[1], "built": found[2] == "built", "seconds": float(found[3])}
+        for entry in out
+        if (found := re.fullmatch(r"\[stages\] (\S+) (built|FAILED) ([0-9.]+) s", entry.strip()))
+    ]
+    total = next((entry.strip() for entry in reversed(out) if entry.startswith("[stages] built ")), "")
+    return stages, total
+
+
+def whole_tree(parts: list[Path], wanted: str, line, sexbuild, port: int, files: dict) -> dict:
+    """Fetches the whole tree (stage_whole_tree.py), unpacks it and builds stages of it.
+
+    Runs last: the tree brings its own cargo home settings, which replace the small
+    stage's. Each tar file is removed once unpacked, so the disk holds the tree once.
+    """
+    began = time.monotonic()
+    count = folders = 0
+    for part in parts:
+        name = f"{HOME}/{part.name}"
+        files[name] = part
+        match, _ = line(f"fetch http://10.0.2.2:{port}{name} {name}",
+                        r"\[spindle.fetch.line\] (Saved \d+ bytes|fetch: [^\n]*)", 3600)
+        if not match[1].startswith(f"Saved {part.stat().st_size} bytes"):
+            raise AssertionError(f"{name}: {match[1]}")
+        with tarfile.open(part) as archive:
+            members = archive.getmembers()
+        # The tools see their shared folder (HOME) as `/`.
+        out, _, _ = sexbuild(f"run sexbuild unpack /{part.name} /", f"unpack of {part.name}", 7200)
+        expected = f"unpacked {sum(m.isfile() for m in members)} files and {sum(m.isdir() for m in members)} folders"
+        if not any(entry.startswith(expected) for entry in out):
+            raise AssertionError(f"unpack of {part.name} printed {out[-3:]!r}, not {expected!r}")
+        count += sum(m.isfile() for m in members)
+        folders += sum(m.isdir() for m in members)
+        removed, _ = line(f"rm {name}", r"\[spindle.fs.result\] kind=\d+ status=(\d+) ")
+        if removed[1] != "0":
+            raise AssertionError(f"rm {name}: status {removed[1]}")
+    unpacked = time.monotonic() - began
+    ids = "" if wanted == "all" else " " + " ".join(wanted.split())
+    command = "run sexbuild stages --root /tree" + ids
+    out, err, seconds = sexbuild(command, "the whole-tree stages", 5 * 3600, allow=(0, 1))
+    stages, total = stage_lines(out)
+    report = {
+        "ok": bool(stages) and all(stage["built"] for stage in stages),
+        "command": command,
+        "files": count,
+        "folders": folders,
+        "fetch_and_unpack_seconds": round(unpacked, 1),
+        "stages_seconds": round(seconds, 1),
+        "total": total,
+        "stages": stages,
+    }
+    if not report["ok"]:
+        raise AssertionError(f"{command}: {total or 'no stage line'}\n" + "\n".join((out + err)[-60:]))
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--iso", required=True, type=Path)
@@ -231,7 +297,12 @@ def main() -> None:
     parser.add_argument("--clang", required=True, type=Path, help="native clang: the compiler's assembler")
     parser.add_argument("--stage", required=True, type=Path, help="tar file from stage_program_tree.py")
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--tree", type=Path, help="folder of tree-NN.tar files from stage_whole_tree.py: also build stages of the whole tree")
+    parser.add_argument("--tree-stages", default=TREE_STAGES, help="stage ids to build in the whole tree; 'all' for every one")
     args = parser.parse_args()
+    parts = sorted(args.tree.glob("tree-*.tar")) if args.tree else []
+    if args.tree and not parts:
+        raise SystemExit(f"no tree-NN.tar in {args.tree}")
 
     tools = {name: getattr(args, name).read_bytes() for name in ("rustc", "cargo", "wild", "sexbuild", "clang")}
     for name, body in tools.items():
@@ -275,7 +346,7 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=False)
     disk = args.out / "nvme.img"
     with disk.open("wb") as stream:
-        stream.truncate(4 * 1024**3)
+        stream.truncate((16 if parts else 4) * 1024**3)
     install(disk, [("rustc", tools["rustc"])])
     os.environ["SEXOS_GATE_NIC"] = "-netdev user,id=n0 -device e1000e,netdev=n0"
     os.environ.setdefault("SEXOS_GATE_MEMORY", "6G")
@@ -296,7 +367,7 @@ def main() -> None:
             qmp.key("ret")
             return guest["wait"](pattern, start, timeout), start
 
-        def sexbuild(command: str, what: str, timeout: int) -> tuple[list[str], list[str], float]:
+        def sexbuild(command: str, what: str, timeout: int, allow=(0,)) -> tuple[list[str], list[str], float]:
             """Run a `run sexbuild ...` line to its exit; its output and its children's."""
             began = time.monotonic()
             loaded, start = line(
@@ -328,7 +399,7 @@ def main() -> None:
             seconds = time.monotonic() - began
             out = re.findall(r"\[std.out\] ([^\n]*)", section)
             err = re.findall(r"\[std.err\] ([^\n]*)", section)
-            if exited[1] != "0":
+            if int(exited[1]) not in allow:
                 raise AssertionError(f"{what} exited {exited[1]}:\n" + evidence(section))
             return out, err, seconds
 
@@ -403,6 +474,15 @@ def main() -> None:
             "service_build_seconds": round(service_seconds, 1),
             "service_bytes": int(service_receipt[1]),
         }
+        tree_error = None
+        if parts:
+            # A measurement on top of the proof above: what it finds is kept either
+            # way, and a failure here still fails the step, after the result is written.
+            try:
+                result["tree"] = whole_tree(parts, args.tree_stages, line, sexbuild, server.server_address[1], files)
+            except AssertionError as error:
+                tree_error = str(error)
+                result["tree"] = {"ok": False, "error": tree_error[-4000:]}
     finally:
         guest["stop"]()
         server.shutdown()
@@ -440,6 +520,8 @@ def main() -> None:
     result["service_sha256"] = hashlib.sha256(body).hexdigest()
     (args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
+    if tree_error:
+        raise SystemExit("the whole-tree build did not pass:\n" + tree_error)
 
 
 if __name__ == "__main__":

@@ -204,6 +204,13 @@ pub extern "C" fn trampoline_main() {
         let bindings_pending = crate::fs_service::poll_binding_recovery();
         crate::restricted_io::poll();
         history.poll(pdx_reply);probes.poll(pdx_reply);documents.poll(pdx_reply);crate::fs_service::poll_replies();
+        static mut CACHE_PRESSURE_POLL_TICK: u8 = 0;
+        unsafe {
+            CACHE_PRESSURE_POLL_TICK = CACHE_PRESSURE_POLL_TICK.wrapping_add(1);
+            if CACHE_PRESSURE_POLL_TICK & 0x3F == 0 {
+                crate::fs_service::poll_cache_pressure();
+            }
+        }
         static mut SEXFILES_TRAMP_LISTEN_BUDGET: u32 = 8;
         unsafe {
             if SEXFILES_TRAMP_LISTEN_BUDGET > 0 {
@@ -394,7 +401,7 @@ pub extern "C" fn trampoline_main() {
             // The terminal on the desktop is up and asking for its history: a system on
             // trial after an update has started well enough to keep.
             if crate::spindle_history::live(caller) { crate::updater::on_healthy(); }
-            if let Some(value)=history.handle(&vfs::RAMFS,caller,crate::spindle_history::live(caller),msg.arg0,msg.arg1,msg.arg2,&mut durable_history){reply_fast_direct!(caller,value);}
+            if let Some(value)=history.handle(&vfs::RAMFS,caller,crate::spindle_history::live(caller),msg.arg0,msg.arg1,msg.arg2,&mut durable_history,crate::spindle_history::page(caller)){reply_fast_direct!(caller,value);}
             continue;
         }
 

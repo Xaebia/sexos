@@ -97,6 +97,8 @@ pub mod core_local;
 #[cfg(target_arch = "x86_64")]
 pub mod apic;
 #[cfg(target_arch = "x86_64")]
+pub mod tsc_deadline;
+#[cfg(target_arch = "x86_64")]
 pub mod smp;
 #[cfg(target_arch = "x86_64")]
 pub mod scheduler;
