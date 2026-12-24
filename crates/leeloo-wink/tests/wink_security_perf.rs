@@ -94,7 +94,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 #[inline(never)]
-fn measure_alloc<F: FnOnce() -> R, R>(f: F) -> (R, usize, usize) {
+fn measure_alloc<F: FnOnce() -> R, R>(f: F) -> (R, usize, usize, core::time::Duration) {
     let _guard = ALLOC_LOCK.lock().unwrap();
     let anchor = 0u8;
     let hi = (&anchor as *const u8) as usize;
@@ -104,10 +104,12 @@ fn measure_alloc<F: FnOnce() -> R, R>(f: F) -> (R, usize, usize) {
     TOTAL_ALLOC.store(0, Ordering::SeqCst);
     TRACK_LO.store(lo, Ordering::SeqCst);
     TRACK_HI.store(hi, Ordering::SeqCst);
+    let t0 = Instant::now();
     let r = f();
+    let dt = t0.elapsed();
     TRACK_HI.store(0, Ordering::SeqCst);
     TRACK_LO.store(0, Ordering::SeqCst);
-    (r, PEAK_ALLOC.load(Ordering::SeqCst), TOTAL_ALLOC.load(Ordering::SeqCst))
+    (r, PEAK_ALLOC.load(Ordering::SeqCst), TOTAL_ALLOC.load(Ordering::SeqCst), dt)
 }
 
 #[test]
@@ -116,9 +118,7 @@ fn cbor_rejects_oom_prealloc_bombs_with_bounded_memory() {
     let mut bomb_map_over = vec![0u8; 1_048_576];
     bomb_map_over[0] = 0xba;
     bomb_map_over[1..5].copy_from_slice(&(1_048_571u32).to_be_bytes());
-    let t0 = Instant::now();
-    let (res, peak, total) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_map_over))));
-    let dt = t0.elapsed();
+    let (res, peak, total, dt) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_map_over))));
     assert_eq!(res, Err(Error::Malformed));
     assert_eq!(peak, 0, "expected 0 B alloc when 2*n > remaining, got {peak} B");
     assert_eq!(total, 0);
@@ -131,9 +131,7 @@ fn cbor_rejects_oom_prealloc_bombs_with_bounded_memory() {
     let mut bomb_map_half = vec![0u8; 1_048_576];
     bomb_map_half[0] = 0xba;
     bomb_map_half[1..5].copy_from_slice(&(524_285u32).to_be_bytes());
-    let t0 = Instant::now();
-    let (res2, peak2, total2) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_map_half))));
-    let dt2 = t0.elapsed();
+    let (res2, peak2, total2, dt2) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_map_half))));
     assert_eq!(res2, Err(Error::Malformed));
     assert!(peak2 <= 8 * 1024, "expected <= 8 KiB alloc, got {peak2} B");
     assert!(total2 <= 8 * 1024);
@@ -147,17 +145,17 @@ fn cbor_rejects_oom_prealloc_bombs_with_bounded_memory() {
     bomb_arr[0] = 0x9a;
     bomb_arr[1..5].copy_from_slice(&(1_048_571u32).to_be_bytes());
     bomb_arr[5] = 0xff;
-    let (res3, peak3, _) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_arr))));
+    let (res3, peak3, _, _) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_arr))));
     assert_eq!(res3, Err(Error::Malformed));
     assert!(peak3 <= 4 * 1024, "expected <= 4 KiB alloc, got {peak3} B");
 
     // 1d. Map claiming u64::MAX entries -> rejected before allocation.
     let mut bomb_u64 = vec![0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00];
-    let (res4, peak4, _) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_u64))));
+    let (res4, peak4, _, _) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_u64))));
     assert_eq!(res4, Err(Error::Malformed));
     assert_eq!(peak4, 0);
     bomb_u64[0] = 0x9b;
-    let (res5, peak5, _) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_u64))));
+    let (res5, peak5, _, _) = measure_alloc(|| black_box(Value::decode(black_box(&bomb_u64))));
     assert_eq!(res5, Err(Error::Malformed));
     assert_eq!(peak5, 0);
 }
@@ -254,7 +252,7 @@ fn cbor_1mib_crafted_map_perf_and_alloc_budget() {
         .collect();
     let big_map = Value::Map(entries).encode();
     assert!(big_map.len() > 1_000_000);
-    let (res, peak, total) = measure_alloc(|| black_box(Value::decode(black_box(&big_map))));
+    let (res, peak, total, _) = measure_alloc(|| black_box(Value::decode(black_box(&big_map))));
     assert!(res.is_ok());
     assert!(peak < 2 * 1024 * 1024, "peak alloc {peak} >= 2 MiB");
     assert!(total < 2 * 1024 * 1024, "total alloc {total} >= 2 MiB");
@@ -274,7 +272,7 @@ fn cbor_1mib_crafted_map_perf_and_alloc_budget() {
     let mut crafted_bomb = vec![0u8; 1_048_576];
     crafted_bomb[0] = 0xba;
     crafted_bomb[1..5].copy_from_slice(&(524_285u32).to_be_bytes());
-    let (res_b, peak_b, total_b) = measure_alloc(|| black_box(Value::decode(black_box(&crafted_bomb))));
+    let (res_b, peak_b, total_b, _) = measure_alloc(|| black_box(Value::decode(black_box(&crafted_bomb))));
     assert_eq!(res_b, Err(Error::Malformed));
     assert!(peak_b < 2 * 1024 * 1024, "peak alloc {peak_b} >= 2 MiB");
     let mut best_bomb = core::time::Duration::MAX;
@@ -300,7 +298,7 @@ fn cbor_1mib_crafted_map_perf_and_alloc_budget() {
         })
         .collect();
     let nested_map = Value::Map(nested_entries).encode();
-    let (res_n, peak_n, _) = measure_alloc(|| black_box(Value::decode(black_box(&nested_map))));
+    let (res_n, peak_n, _, _) = measure_alloc(|| black_box(Value::decode(black_box(&nested_map))));
     assert!(res_n.is_ok());
     assert!(peak_n < 2 * 1024 * 1024);
     let mut best_nested = core::time::Duration::MAX;
