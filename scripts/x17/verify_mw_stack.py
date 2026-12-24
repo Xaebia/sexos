@@ -4,7 +4,7 @@
 
 Covers five subsystems using the exact log formats emitted by SexOS:
   1. Kaleidoscope `[web.pace]` timings (YouTube / X / Wikipedia + overall idle)
-  2. `rays-house-rq` & `nvk.rtpipe` warm `SXPC` pipeline cache (cold vs warm)
+  2. `nvk.rtpipe` warm/cold `SXPC` pipeline cache (`sexos_nvk_rtpipe_check.c`) + `rays-house-rq` (`cache: None`)
   3. NVMe (`#1760`) adaptive poll / queue latency telemetry (`[sexdrive.nvme.*]` + Zebra direct read)
   4. Bobbin (`#1763`) `zebra_matvec_q4k` kernel latency / regs / suite pass ratio
   5. `score power` battery draw, `score idle`, `score syscalls`, plus core `v637` scoreboard rows
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import http.client
 import json
 import math
 import re
@@ -43,6 +44,8 @@ DEFAULT_BASELINE_NAME = "test/x17-581-v637"
 DEFAULT_BASELINE_WHEN = "2026-12-24 06:00 UTC"
 DEFAULT_BASELINE_REF = "docs/perf/x17/history.jsonl:2"
 MAX_HTTP_BYTES = 16 * 1024 * 1024  # 16 MiB cap on live HTTP fetch
+MAX_TIMEOUT_SECS = 3600.0
+MAX_INT_DIGITS = 18
 
 STATUS_IMPROVED = "IMPROVED"
 STATUS_PASS = "PASS"
@@ -55,6 +58,7 @@ VALID_AGGREGATIONS = ("median", "latest")
 
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
 
 # Real repo log patterns
 WEB_PACE_RE = re.compile(
@@ -69,13 +73,10 @@ WEB_PACE_RE = re.compile(
     r"poll=(?P<poll>\S+)\s+"
     r"quiet=(?P<quiet>\d+)"
 )
-SITE_HINT_RE = re.compile(r"(?:site=(?P<site>[a-zA-Z0-9._-]+)|https?://(?P<host>[^\s'\"<>]+))")
+SITE_HINT_RE = re.compile(r"(?:\bsite=(?P<site>[a-zA-Z0-9._:/-]+)|(?P<url>https?://[^\s'\"<>]+))")
 
 RAYSHOUSE_DEVICE_RE = re.compile(r"\[rayshouse\.rq\]\s+device ready ms=(?P<ms>\d+(?:\.\d+)?)")
 RAYSHOUSE_PIPE_RE = re.compile(r"\[rayshouse\.rq\]\s+pipeline ready ms=(?P<ms>\d+(?:\.\d+)?)")
-RAYSHOUSE_PIPE_KV_RE = re.compile(
-    r"\[(?:rayshouse\.rq|nvk\.rtpipe)\][^\n]*\bpipe=(?P<ms>\d+(?:\.\d+)?)\s*(?:ms\b)?"
-)
 RAYSHOUSE_STEP_RE = re.compile(
     r"\[rayshouse\.rq\]\s+step=(?P<step>\d+)\s+(?P<label>\S+)\s+"
     r"hits=(?P<hits>\d+)/(?P<want>\d+)\s+wrong=(?P<wrong>\d+)\s+"
@@ -83,6 +84,9 @@ RAYSHOUSE_STEP_RE = re.compile(
 )
 RAYSHOUSE_VERDICT_RE = re.compile(
     r"\[rayshouse\.rq\]\s+(?P<verdict>PASS|FAIL)\s+total_ms=(?P<total_ms>\d+(?:\.\d+)?)"
+)
+RAYSHOUSE_ERR_RE = re.compile(
+    r"\[rayshouse\.rq\]\s+(?P<msg>no GPU adapter|no ray query on this adapter|device refused:.*)"
 )
 
 NVK_CACHE_RE = re.compile(
@@ -94,9 +98,13 @@ NVK_PASS_TRACE_RE = re.compile(
     r"\[nvk\.rtpipe\]\s+pass=(?P<pass_id>\d+)\s+traced\s+"
     r"build_ms=(?P<build_ms>\d+(?:\.\d+)?)\s+trace_ms=(?P<trace_ms>\d+(?:\.\d+)?)"
 )
+# Real format from ports/mesa/winsys/sexos_nvk_rtpipe_check.c:1068
 NVK_PASS_VERDICT_RE = re.compile(
-    r"\[nvk\.rtpipe\]\s+pass=(?P<pass_id>\d+)\s+(?P<verdict>PASS|FAIL)\s+"
+    r"\[nvk\.rtpipe\]\s+pass=(?P<pass_id>\d+)\s+(?P<label>opaque|alpha|PASS|FAIL)\s+"
     r"hits=(?P<hits>\d+)\s+wrong=(?P<wrong>\d+)"
+)
+NVK_ERR_RE = re.compile(
+    r"\[nvk\.rtpipe\]\s+(?P<msg>stopped step=.*|no GPU offered to this program|no expected answers compiled in)"
 )
 NVK_FINAL_RE = re.compile(r"\[nvk\.rtpipe\]\s+(?P<verdict>complete|FAILED)\b")
 
@@ -106,6 +114,9 @@ NVME_BATCH_RE = re.compile(
     r"doorbells=(?P<doorbells>\d+)\s+limit=(?P<limit>\d+)\s+dma=(?P<dma>\S+)\s+"
     r"total_mcycles=(?P<total_mcycles>\d+)\s+total_waits=(?P<total_waits>\d+)\s+"
     r"total_mib=(?P<total_mib>\d+)\s+sleeps=(?P<sleeps>\d+)"
+)
+NVME_BATCH_ERR_RE = re.compile(
+    r"\[sexdrive\.nvme\.(?:batch\.err|batch\.stopped)\]\s+(?P<msg>.+)"
 )
 NVME_WAIT_RE = re.compile(
     r"\[sexdrive\.nvme\.wait\]\s+(?:batch=(?P<batch>\d+)|cid=(?P<cid>\d+))\s+"
@@ -129,6 +140,14 @@ BOBBIN_CASE_RE = re.compile(
     r"compile_ms=(?P<compile_ms>\d+(?:\.\d+)?)\s+gpu_ms=(?P<gpu_ms>\d+(?:\.\d+)?)\s+"
     r"fence_ok=(?P<fence_ok>true|false|[01])"
 )
+BOBBIN_FAIL_REASON_RE = re.compile(
+    r"\[bobbinsuite\]\s+case=(?P<case>\S+)\s+result=fail\s+reason=(?P<reason>\S+)"
+)
+BOBBIN_SPECIAL_RESULT_RE = re.compile(
+    r"\[bobbinsuite\]\s+case=(?P<case>satin_api|satin_images)\s+result=(?P<result>pass|fail)\s+wrong=(?P<wrong>\d+)"
+)
+BOBBIN_STOPPED_RE = re.compile(r"\[bobbinsuite\]\s+stopped\s+step=(?P<step>\S+)\s+reason=(?P<reason>\S+)")
+BOBBIN_FATAL_RE = re.compile(r"\[bobbinsuite\.fatal\]\s+(?P<msg>.+)")
 BOBBIN_COMPLETE_RE = re.compile(
     r"\[bobbinsuite\]\s+complete\s+passed=(?P<passed>\d+)/(?P<total>\d+)\s+"
     r"skipped=(?P<skipped>\d+)\s+ms=(?P<ms>\d+(?:\.\d+)?)"
@@ -150,6 +169,7 @@ SCORE_BOOT_RE = re.compile(
 )
 SCORE_MEM_RE = re.compile(r"score mem\s+free_mib=(?P<free_mib>\d+)")
 SCORE_LAUNCH_RE = re.compile(r"score launch\s+name=(?P<name>\S+)\s+us=(?P<us>\d+)")
+SCORE_LAUNCH_ERR_RE = re.compile(r"score launch\s+name=(?P<name>\S+)\s+(?P<msg>failed=shell|timeout_ms=\d+.*)")
 
 
 class ValidationError(ValueError):
@@ -183,17 +203,21 @@ DEFAULT_METRICS: tuple[MetricSpec, ...] = (
                "unbaselined (not in v637 history.jsonl)"),
     MetricSpec("web_pace_worst_event_ms", "web", "Web pace worst event", "ms", "lower", None,
                "unbaselined (not in v637 history.jsonl)"),
-    # 2. rays-house-rq / nvk.rtpipe SXPC warm cache
+    # 2. nvk.rtpipe SXPC cold vs warm + rays-house-rq (cache: None)
     MetricSpec("rayshouse_pipeline_ms", "rayshouse", "rays-house-rq pipeline ready", "ms", "lower", None,
-               "unbaselined (not in v637 history.jsonl)"),
-    MetricSpec("rayshouse_trace_ms", "rayshouse", "rays-house-rq trace time", "ms", "lower", None,
+               "unbaselined (not in v637 history.jsonl; cache: None)"),
+    MetricSpec("rayshouse_trace_ms", "rayshouse", "rays-house-rq / rtpipe trace", "ms", "lower", None,
                "unbaselined (not in v637 history.jsonl)"),
     MetricSpec("rayshouse_total_ms", "rayshouse", "rays-house-rq total", "ms", "lower", None,
                "unbaselined (not in v637 history.jsonl)"),
-    MetricSpec("nvk_rtpipe_cache_load_ms", "rayshouse", "nvk.rtpipe SXPC load", "ms", "lower", None,
-               "unbaselined (not in v637 history.jsonl; #1747)"),
-    MetricSpec("nvk_rtpipe_pipeline_ms", "rayshouse", "nvk.rtpipe pipeline create", "ms", "lower", None,
-               "unbaselined (not in v637 history.jsonl; #1747)"),
+    MetricSpec("nvk_rtpipe_cache_cold_load_ms", "rayshouse", "nvk.rtpipe SXPC cold load", "ms", "lower", None,
+               "unbaselined (not in v637 history.jsonl; #1747 hit=0)"),
+    MetricSpec("nvk_rtpipe_cache_warm_load_ms", "rayshouse", "nvk.rtpipe SXPC warm load", "ms", "lower", None,
+               "unbaselined (not in v637 history.jsonl; #1747 hit=1)"),
+    MetricSpec("nvk_rtpipe_pipeline_cold_ms", "rayshouse", "nvk.rtpipe pipeline create (cold)", "ms", "lower", None,
+               "unbaselined (not in v637 history.jsonl; #1747 hit=0)"),
+    MetricSpec("nvk_rtpipe_pipeline_warm_ms", "rayshouse", "nvk.rtpipe pipeline create (warm)", "ms", "lower", None,
+               "unbaselined (not in v637 history.jsonl; #1747 hit=1)"),
     # 3. NVMe (#1760) adaptive poll / queue latency
     MetricSpec("nvme_wait_polls", "nvme", "NVMe wait polls", "polls", "lower", None,
                "unbaselined (not in v637 history.jsonl; #1760)"),
@@ -236,8 +260,10 @@ DRY_RUN_COMMANDS: tuple[dict[str, str], ...] = (
      "marker": "[web.pace]"},
     {"subsystem": "web", "cmd": "run +net kaleidoscope https://x.com/ && sleep 20 && hw web",
      "marker": "[web.pace]"},
-    {"subsystem": "rayshouse", "cmd": "run rays-house-rq && run rays-house-rq",
-     "marker": "[rayshouse.rq] / [nvk.rtpipe] cache hit=0|1"},
+    {"subsystem": "rayshouse", "cmd": "run rays-house-rq",
+     "marker": "[rayshouse.rq] (wgpu; currently cache: None)"},
+    {"subsystem": "rayshouse", "cmd": "run nvk_rtpipe_check && run nvk_rtpipe_check",
+     "marker": "[nvk.rtpipe] cache hit=0 (cold) then hit=1 (warm SXPC)"},
     {"subsystem": "nvme", "cmd": "run zebra info @/data/zebra/model2.gguf && hw sexdrive.nvme.batch && hw sexdrive.nvme.wait",
      "marker": "[sexdrive.nvme.batch] / [sexdrive.nvme.wait] / [zebra] read"},
     {"subsystem": "bobbin", "cmd": "run bobbinsuite && hw bobbinsuite",
@@ -269,12 +295,38 @@ def validate_number(value: Any, *, field: str, allow_none: bool = False) -> floa
         raise ValidationError(f"Expected number for {field}, got bool ({value!r})")
     if not isinstance(value, (int, float)):
         raise ValidationError(f"Expected number for {field}, got {type(value).__name__}")
-    f = float(value)
-    if math.isnan(f) or math.isinf(f):
+    try:
+        f = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValidationError(f"Number out of float range for {field}: {exc}") from exc
+    if not math.isfinite(f):
         raise ValidationError(f"Expected finite number for {field}, got {value!r}")
+    if f == 0.0:
+        f = 0.0  # normalize -0.0 -> 0.0
     if f < 0.0:
         raise ValidationError(f"Expected non-negative number for {field}, got {f}")
     return f
+
+
+def _safe_int(tok: str, *, field: str, max_digits: int = MAX_INT_DIGITS) -> int:
+    if len(tok) > max_digits:
+        raise ValidationError(f"Integer too large for {field} ({len(tok)} digits > {max_digits})")
+    try:
+        return int(tok)
+    except (OverflowError, ValueError) as exc:
+        raise ValidationError(f"Invalid integer for {field}: {tok!r}") from exc
+
+
+def _safe_float(tok: str, *, field: str) -> float:
+    if len(tok) > 64:
+        raise ValidationError(f"Float token too long for {field}")
+    try:
+        f = float(tok)
+    except (OverflowError, ValueError) as exc:
+        raise ValidationError(f"Invalid float for {field}: {tok!r}") from exc
+    v = validate_number(f, field=field, allow_none=False)
+    assert v is not None
+    return v
 
 
 def validate_pct(value: Any, *, field: str) -> float:
@@ -291,13 +343,30 @@ def strip_ansi_and_normalize(raw: str) -> str:
     return CTRL_RE.sub("", text)
 
 
-def _classify_site(text: str) -> str | None:
-    low = text.lower()
-    if "youtube.com" in low or "youtu.be" in low or low == "youtube":
+def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
+    h = host.rstrip(".").lower()
+    return any(h == d or h.endswith("." + d) for d in domains)
+
+
+def _classify_site(raw_val: str) -> str | None:
+    s = raw_val.strip().lower()
+    if not s:
+        return None
+    if s in ("youtube", "youtu"):
         return "youtube"
-    if "wikipedia.org" in low or low == "wikipedia" or low == "wiki":
+    if s in ("wikipedia", "wiki"):
         return "wikipedia"
-    if re.search(r"(?:^|[\s/\.])x\.com(?:$|[\s/:?])", low) or "twitter.com" in low or low == "x":
+    if s in ("x", "twitter"):
+        return "x"
+    parsed = urlparse(s if "://" in s else "https://" + s)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    if _host_matches(host, ("youtube.com", "youtu.be")):
+        return "youtube"
+    if _host_matches(host, ("wikipedia.org",)):
+        return "wikipedia"
+    if _host_matches(host, ("x.com", "twitter.com")):
         return "x"
     return None
 
@@ -314,9 +383,13 @@ def _bool_token(tok: str) -> bool:
     return tok in ("true", "1")
 
 
-def _safe_xml_text(text: str) -> str:
-    cleaned = CTRL_RE.sub("", str(text))
+def _safe_xml_text(text: Any) -> str:
+    cleaned = XML_INVALID_RE.sub("", str(text))
     return xml_escape(cleaned, {'"': "&quot;", "'": "&apos;"})
+
+
+def _md_cell(val: Any) -> str:
+    return str(val).replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", r"\|")
 
 
 def load_baseline(path: Path | None) -> tuple[str, dict[str, MetricSpec], dict[str, dict[str, float]]]:
@@ -409,6 +482,7 @@ def parse_log_text(raw: str) -> dict[str, Any]:
         "power_ac_samples_skipped": 0,
     }
     current_site: str | None = None
+    pending_rtpipe_ms: list[float] = []
 
     def add(key: str, val: float) -> None:
         v = validate_number(val, field=f"parsed.{key}", allow_none=False)
@@ -420,28 +494,25 @@ def parse_log_text(raw: str) -> dict[str, Any]:
         if not stripped:
             continue
 
-        # Track site context from preceding kaleidoscope URL commands or explicit site= hints.
+        # Only update site context on command/kaleidoscope or explicit site= lines (never [web.fetch], etc.).
         low_line = stripped.lower()
-        if "kaleidoscope" in low_line or "site=" in low_line or "https://" in low_line or "http://" in low_line:
+        if "kaleidoscope" in low_line or "site=" in low_line:
             matched_hints = list(SITE_HINT_RE.finditer(stripped))
             if matched_hints:
                 classified_any: str | None = None
                 for hint_m in matched_hints:
-                    candidate = hint_m.group("site") or hint_m.group("host") or ""
+                    candidate = hint_m.group("site") or hint_m.group("url") or ""
                     classified = _classify_site(candidate)
                     if classified is not None:
                         classified_any = classified
-                if classified_any is not None:
-                    current_site = classified_any
-                elif "kaleidoscope" in low_line or "site=" in low_line:
-                    current_site = None
+                current_site = classified_any
 
         m = WEB_PACE_RE.search(stripped)
         if m:
-            frames = int(m.group("frames"))
-            busy_ms = float(m.group("busy_ms"))
-            worst_event_ms = float(m.group("worst_event_ms"))
-            quiet = int(m.group("quiet"))
+            frames = _safe_int(m.group("frames"), field=f"line {line_no} frames")
+            busy_ms = _safe_float(m.group("busy_ms"), field=f"line {line_no} busy_ms")
+            worst_event_ms = _safe_float(m.group("worst_event_ms"), field=f"line {line_no} worst_event_ms")
+            quiet = _safe_int(m.group("quiet"), field=f"line {line_no} quiet")
             add("web_pace_worst_event_ms", worst_event_ms)
             if frames == 0:
                 add("web_pace_idle_busy_ms", busy_ms)
@@ -453,24 +524,18 @@ def parse_log_text(raw: str) -> dict[str, Any]:
                 s_info["frames_total"] += frames
             continue
 
-        m = RAYSHOUSE_DEVICE_RE.search(stripped)
-        if m:
+        if RAYSHOUSE_DEVICE_RE.search(stripped):
             continue
 
         m = RAYSHOUSE_PIPE_RE.search(stripped)
         if m:
-            add("rayshouse_pipeline_ms", float(m.group("ms")))
-            continue
-
-        m = RAYSHOUSE_PIPE_KV_RE.search(stripped)
-        if m:
-            add("rayshouse_pipeline_ms", float(m.group("ms")))
+            add("rayshouse_pipeline_ms", _safe_float(m.group("ms"), field=f"line {line_no} rayshouse pipe ms"))
             continue
 
         m = RAYSHOUSE_STEP_RE.search(stripped)
         if m:
-            wrong = int(m.group("wrong"))
-            add("rayshouse_trace_ms", float(m.group("trace_ms")))
+            wrong = _safe_int(m.group("wrong"), field=f"line {line_no} rayshouse wrong")
+            add("rayshouse_trace_ms", _safe_float(m.group("trace_ms"), field=f"line {line_no} rayshouse trace_ms"))
             if wrong > 0:
                 correctness_failures.append(f"line {line_no}: rayshouse.rq step={m.group('step')} wrong={wrong}")
             continue
@@ -479,39 +544,56 @@ def parse_log_text(raw: str) -> dict[str, Any]:
         if m:
             verdict = m.group("verdict")
             details["rayshouse_verdicts"].append(verdict)
-            add("rayshouse_total_ms", float(m.group("total_ms")))
+            add("rayshouse_total_ms", _safe_float(m.group("total_ms"), field=f"line {line_no} rayshouse total_ms"))
             if verdict != "PASS":
                 correctness_failures.append(f"line {line_no}: rayshouse.rq verdict={verdict}")
             continue
 
-        m = NVK_CACHE_RE.search(stripped)
+        m = RAYSHOUSE_ERR_RE.search(stripped)
         if m:
-            hit = int(m.group("hit"))
-            if hit == 1:
-                details["rayshouse_cache_hits"] += 1
-            else:
-                details["rayshouse_cache_misses"] += 1
-            add("nvk_rtpipe_cache_load_ms", float(m.group("load_ms")))
+            correctness_failures.append(f"line {line_no}: rayshouse.rq {m.group('msg')}")
             continue
 
         m = NVK_PIPE_RE.search(stripped)
         if m:
-            add("nvk_rtpipe_pipeline_ms", float(m.group("ms")))
+            pending_rtpipe_ms.append(_safe_float(m.group("ms"), field=f"line {line_no} nvk.rtpipe pipeline ms"))
+            continue
+
+        m = NVK_CACHE_RE.search(stripped)
+        if m:
+            hit = _safe_int(m.group("hit"), field=f"line {line_no} cache hit", max_digits=1)
+            load_ms = _safe_float(m.group("load_ms"), field=f"line {line_no} cache load_ms")
+            if hit == 1:
+                details["rayshouse_cache_hits"] += 1
+                add("nvk_rtpipe_cache_warm_load_ms", load_ms)
+                for p_ms in pending_rtpipe_ms:
+                    add("nvk_rtpipe_pipeline_warm_ms", p_ms)
+            else:
+                details["rayshouse_cache_misses"] += 1
+                add("nvk_rtpipe_cache_cold_load_ms", load_ms)
+                for p_ms in pending_rtpipe_ms:
+                    add("nvk_rtpipe_pipeline_cold_ms", p_ms)
+            pending_rtpipe_ms.clear()
             continue
 
         m = NVK_PASS_TRACE_RE.search(stripped)
         if m:
-            add("rayshouse_trace_ms", float(m.group("trace_ms")))
+            add("rayshouse_trace_ms", _safe_float(m.group("trace_ms"), field=f"line {line_no} nvk.rtpipe trace_ms"))
             continue
 
         m = NVK_PASS_VERDICT_RE.search(stripped)
         if m:
-            verdict = m.group("verdict")
-            wrong = int(m.group("wrong"))
-            if verdict != "PASS" or wrong > 0:
+            label = m.group("label")
+            wrong = _safe_int(m.group("wrong"), field=f"line {line_no} nvk.rtpipe wrong")
+            if label == "FAIL" or wrong > 0:
                 correctness_failures.append(
-                    f"line {line_no}: nvk.rtpipe pass={m.group('pass_id')} verdict={verdict} wrong={wrong}"
+                    f"line {line_no}: nvk.rtpipe pass={m.group('pass_id')} label={label} wrong={wrong}"
                 )
+            continue
+
+        m = NVK_ERR_RE.search(stripped)
+        if m:
+            correctness_failures.append(f"line {line_no}: nvk.rtpipe {m.group('msg')}")
             continue
 
         m = NVK_FINAL_RE.search(stripped)
@@ -524,21 +606,29 @@ def parse_log_text(raw: str) -> dict[str, Any]:
 
         m = NVME_BATCH_RE.search(stripped)
         if m:
-            add("nvme_batch_sleeps", float(m.group("sleeps")))
+            add("nvme_batch_sleeps", _safe_float(m.group("sleeps"), field=f"line {line_no} nvme sleeps"))
             dma = m.group("dma")
             if dma not in details["nvme_dma_modes"]:
                 details["nvme_dma_modes"].append(dma)
             continue
 
+        m = NVME_BATCH_ERR_RE.search(stripped)
+        if m:
+            correctness_failures.append(f"line {line_no}: sexdrive.nvme {m.group('msg')}")
+            continue
+
         m = NVME_WAIT_RE.search(stripped)
         if m:
-            add("nvme_wait_polls", float(m.group("polls")))
-            add("nvme_wait_elapsed_ticks", float(m.group("elapsed_ticks")))
+            add("nvme_wait_polls", _safe_float(m.group("polls"), field=f"line {line_no} nvme polls"))
+            add("nvme_wait_elapsed_ticks", _safe_float(m.group("elapsed_ticks"), field=f"line {line_no} nvme elapsed_ticks"))
+            res_tok = m.group("result")
+            if res_tok.startswith("Err("):
+                correctness_failures.append(f"line {line_no}: sexdrive.nvme.wait result={res_tok}")
             continue
 
         m = NVME_POLL_END_RE.search(stripped)
         if m:
-            add("nvme_wait_polls", float(m.group("polls")))
+            add("nvme_wait_polls", _safe_float(m.group("polls"), field=f"line {line_no} nvme poll.end polls"))
             if m.group("found") == "0":
                 warnings.append(f"line {line_no}: sexdrive.nvme.poll.end found=0 cid={m.group('cid')}")
             continue
@@ -551,8 +641,8 @@ def parse_log_text(raw: str) -> dict[str, Any]:
 
         m = ZEBRA_READ_RE.search(stripped)
         if m:
-            mib = float(m.group("mib"))
-            sec = float(m.group("sec"))
+            mib = _safe_float(m.group("mib"), field=f"line {line_no} zebra read mib")
+            sec = _safe_float(m.group("sec"), field=f"line {line_no} zebra read sec")
             if sec > 0.0:
                 add("disk_read_mib_s", round(mib / sec, 2))
             else:
@@ -563,21 +653,21 @@ def parse_log_text(raw: str) -> dict[str, Any]:
         if m:
             case_name = m.group("case")
             res = m.group("result")
-            wrong = int(m.group("wrong"))
+            wrong = _safe_int(m.group("wrong"), field=f"line {line_no} bobbin wrong")
             fence_ok = _bool_token(m.group("fence_ok"))
             if case_name == "zebra_matvec_q4k":
-                gpu_ms = float(m.group("gpu_ms"))
-                compile_ms = float(m.group("compile_ms"))
-                regs = float(m.group("regs"))
+                gpu_ms = _safe_float(m.group("gpu_ms"), field=f"line {line_no} bobbin gpu_ms")
+                compile_ms = _safe_float(m.group("compile_ms"), field=f"line {line_no} bobbin compile_ms")
+                regs = _safe_float(m.group("regs"), field=f"line {line_no} bobbin regs")
                 add("bobbin_q4k_gpu_ms", gpu_ms)
                 add("bobbin_q4k_compile_ms", compile_ms)
                 add("bobbin_q4k_regs", regs)
                 details["bobbin_q4k"].append({
                     "result": res,
                     "wrong": wrong,
-                    "bytes": int(m.group("bytes")),
+                    "bytes": _safe_int(m.group("bytes"), field=f"line {line_no} bobbin bytes"),
                     "regs": int(regs),
-                    "shared": int(m.group("shared")),
+                    "shared": _safe_int(m.group("shared"), field=f"line {line_no} bobbin shared"),
                     "compile_ms": compile_ms,
                     "gpu_ms": gpu_ms,
                     "fence_ok": fence_ok,
@@ -588,22 +678,55 @@ def parse_log_text(raw: str) -> dict[str, Any]:
                 )
             continue
 
+        m = BOBBIN_FAIL_REASON_RE.search(stripped)
+        if m:
+            correctness_failures.append(
+                f"line {line_no}: bobbinsuite case={m.group('case')} result=fail reason={m.group('reason')}"
+            )
+            continue
+
+        m = BOBBIN_SPECIAL_RESULT_RE.search(stripped)
+        if m:
+            res = m.group("result")
+            wrong = _safe_int(m.group("wrong"), field=f"line {line_no} bobbin special wrong")
+            if res != "pass" or wrong > 0:
+                correctness_failures.append(
+                    f"line {line_no}: bobbinsuite case={m.group('case')} result={res} wrong={wrong}"
+                )
+            continue
+
+        m = BOBBIN_STOPPED_RE.search(stripped)
+        if m:
+            correctness_failures.append(
+                f"line {line_no}: bobbinsuite stopped step={m.group('step')} reason={m.group('reason')}"
+            )
+            continue
+
+        m = BOBBIN_FATAL_RE.search(stripped)
+        if m:
+            correctness_failures.append(f"line {line_no}: bobbinsuite.fatal {m.group('msg')}")
+            continue
+
         m = BOBBIN_COMPLETE_RE.search(stripped)
         if m:
-            passed = int(m.group("passed"))
-            total = int(m.group("total"))
+            passed = _safe_int(m.group("passed"), field=f"line {line_no} bobbin passed")
+            total = _safe_int(m.group("total"), field=f"line {line_no} bobbin total")
             if total > 0:
                 add("bobbinsuite_pass_ratio", round(passed / total, 4))
+            else:
+                warnings.append(f"line {line_no}: bobbinsuite complete total=0 ignored")
             if passed != total:
                 correctness_failures.append(f"line {line_no}: bobbinsuite complete passed={passed}/{total}")
             continue
 
         m = SCORE_POWER_RE.search(stripped)
         if m:
-            on_battery = int(m.group("on_battery"))
-            sample_count = int(m.group("samples"))
+            on_battery = _safe_int(m.group("on_battery"), field=f"line {line_no} on_battery", max_digits=1)
+            sample_count = _safe_int(m.group("samples"), field=f"line {line_no} power samples")
             if on_battery == 1 and sample_count > 0:
-                add("score_power_mw", float(m.group("mw")))
+                add("score_power_mw", _safe_float(m.group("mw"), field=f"line {line_no} power mw"))
+            elif on_battery == 1 and sample_count == 0:
+                warnings.append(f"line {line_no}: score power samples=0 ignored")
             elif on_battery == 0:
                 details["power_ac_samples_skipped"] += 1
                 warnings.append(
@@ -617,30 +740,42 @@ def parse_log_text(raw: str) -> dict[str, Any]:
 
         m = SCORE_IDLE_RE.search(stripped)
         if m:
-            add("idle_pct", int(m.group("pct_x10")) / 10.0)
+            pct_x10 = _safe_int(m.group("pct_x10"), field=f"line {line_no} idle pct_x10")
+            add("idle_pct", pct_x10 / 10.0)
             continue
 
         m = SCORE_SYSCALLS_RE.search(stripped)
         if m:
-            dt_ms = int(m.group("dt_ms"))
+            dt_ms = _safe_int(m.group("dt_ms"), field=f"line {line_no} syscalls dt_ms")
             if dt_ms > 0:
-                add("idle_syscalls_per_s", float(m.group("syscalls_per_s")))
+                add("idle_syscalls_per_s", _safe_float(m.group("syscalls_per_s"), field=f"line {line_no} syscalls_per_s"))
             continue
 
         m = SCORE_BOOT_RE.search(stripped)
         if m:
-            add("boot_os_ms", float(m.group("kernel_to_desktop_ms")))
+            add("boot_os_ms", _safe_float(m.group("kernel_to_desktop_ms"), field=f"line {line_no} kernel_to_desktop_ms"))
             continue
 
         m = SCORE_MEM_RE.search(stripped)
         if m:
-            add("score_mem_free_mib", float(m.group("free_mib")))
+            add("score_mem_free_mib", _safe_float(m.group("free_mib"), field=f"line {line_no} free_mib"))
+            continue
+
+        m = SCORE_LAUNCH_ERR_RE.search(stripped)
+        if m:
+            correctness_failures.append(f"line {line_no}: score launch name={m.group('name')} {m.group('msg')}")
             continue
 
         m = SCORE_LAUNCH_RE.search(stripped)
         if m and m.group("name") == "jot":
-            add("launch_editor_ms", round(int(m.group("us")) / 1000.0, 3))
+            us = _safe_int(m.group("us"), field=f"line {line_no} score launch us")
+            add("launch_editor_ms", round(us / 1000.0, 3))
             continue
+
+    if pending_rtpipe_ms:
+        warnings.append(
+            f"unclassified nvk.rtpipe pipeline= ms samples ({len(pending_rtpipe_ms)}) with no trailing cache hit=0|1 line"
+        )
 
     return {
         "samples": samples,
@@ -725,12 +860,23 @@ def fetch_url_text(url: str, *, timeout: float) -> str:
             payload = resp.read(MAX_HTTP_BYTES + 1)
             if len(payload) > MAX_HTTP_BYTES:
                 raise ValidationError(f"HTTP response from {url} exceeded {MAX_HTTP_BYTES} bytes cap")
+            headers = getattr(resp, "headers", None)
+            if headers is not None and not headers.get("Content-Encoding"):
+                cl_raw = headers.get("Content-Length")
+                if cl_raw is not None:
+                    cl_s = cl_raw.strip()
+                    if cl_s.isascii() and cl_s.isdigit():
+                        expected = _safe_int(cl_s, field="Content-Length", max_digits=20)
+                        if len(payload) != expected:
+                            raise ValidationError(
+                                f"Truncated HTTP response from {url}: got {len(payload)} bytes, expected Content-Length={expected}"
+                            )
             return payload.decode("utf-8", errors="replace")
     except ValidationError:
         raise
     except urllib.error.HTTPError as exc:
         raise ValidationError(f"HTTP fetch failed for {url}: HTTP {exc.code} {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ValidationError(f"Unreachable --url {url}: {exc}") from exc
 
 
@@ -784,16 +930,26 @@ def evaluate(
                     ratio = None
                     status = STATUS_IMPROVED if spec.direction == "higher" else STATUS_REGRESSED
             else:
-                delta_pct = (value - spec.baseline) / spec.baseline * 100.0
-                ratio = value / spec.baseline
-                # Signed improvement %: positive = better, negative = worse.
-                signed_imp = -delta_pct if spec.direction == "lower" else delta_pct
-                if signed_imp < -reg_tol:
-                    status = STATUS_REGRESSED
-                elif signed_imp > imp_tol:
-                    status = STATUS_IMPROVED
+                try:
+                    raw_delta = (value - spec.baseline) / spec.baseline * 100.0
+                    raw_ratio = value / spec.baseline
+                except OverflowError:
+                    raw_delta = math.inf
+                    raw_ratio = math.inf
+                delta_pct = raw_delta if math.isfinite(raw_delta) else None
+                ratio = raw_ratio if math.isfinite(raw_ratio) else None
+                if delta_pct is not None:
+                    signed_imp = -delta_pct if spec.direction == "lower" else delta_pct
+                    if signed_imp < -reg_tol:
+                        status = STATUS_REGRESSED
+                    elif signed_imp > imp_tol:
+                        status = STATUS_IMPROVED
+                    else:
+                        status = STATUS_PASS
                 else:
-                    status = STATUS_PASS
+                    # Extreme finite overflow: determine direction directly from value vs baseline.
+                    better = value < spec.baseline if spec.direction == "lower" else value > spec.baseline
+                    status = STATUS_IMPROVED if better else STATUS_REGRESSED
 
         counts[status] += 1
         rows.append({
@@ -815,7 +971,6 @@ def evaluate(
             "note": spec.note,
         })
 
-    # Also surface any extra parsed keys not in specs (informational, unbaselined).
     for key in sorted(k for k in samples_map if k not in specs and samples_map[k]):
         s_list = samples_map[key]
         val = _aggregate(s_list, aggregation_override or "median")
@@ -894,8 +1049,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines = [
         f"# x17 MW Stack Proof Report ({verdict})",
         "",
-        f"- **Baseline:** `{report['baseline_name']}`",
-        f"- **Source:** `{report['source']}`",
+        f"- **Baseline:** `{_md_cell(report['baseline_name'])}`",
+        f"- **Source:** `{_md_cell(report['source'])}`",
         f"- **Summary:** {counts[STATUS_IMPROVED]} improved · {counts[STATUS_PASS]} pass · "
         f"{counts[STATUS_REGRESSED]} regressed · {counts[STATUS_UNBASELINED]} unbaselined · "
         f"{counts[STATUS_MISSING]} missing",
@@ -906,27 +1061,25 @@ def render_markdown(report: dict[str, Any]) -> str:
     for r in report["results"]:
         arrow = "↓" if r["direction"] == "lower" else "↑"
         lines.append(
-            f"| {r['subsystem']} | {r['label']} | {_fmt_num(r['value'], r['unit'])} | "
-            f"{_fmt_num(r['baseline'], r['unit'])} | {_fmt_delta(r)} | {arrow} | **{r['status']}** |"
+            f"| {_md_cell(r['subsystem'])} | {_md_cell(r['label'])} | "
+            f"{_md_cell(_fmt_num(r['value'], r['unit']))} | "
+            f"{_md_cell(_fmt_num(r['baseline'], r['unit']))} | "
+            f"{_md_cell(_fmt_delta(r))} | {arrow} | **{_md_cell(r['status'])}** |"
         )
     if report["correctness_failures"]:
         lines.extend(["", "## Correctness Failures", ""])
         for f in report["correctness_failures"]:
-            lines.append(f"- {f}")
+            lines.append(f"- {_md_cell(f)}")
     if report["warnings"]:
         lines.extend(["", "## Warnings", ""])
         for w in report["warnings"]:
-            lines.append(f"- {w}")
+            lines.append(f"- {_md_cell(w)}")
     lines.append("")
     return "\n".join(lines)
 
 
 def render_svg(report: dict[str, Any]) -> str:
-    """Render a self-contained, strictly valid XML SVG delta chart.
-
-    Handles 0x, 1000x, MISSING, UNBASELINED, IMPROVED, PASS, and REGRESSED safely
-    with zero division / log(0) bugs and full XML escaping.
-    """
+    """Render a self-contained, strictly valid XML SVG delta chart."""
     rows = report["results"]
     width = 960
     header_h = 84
@@ -934,9 +1087,9 @@ def render_svg(report: dict[str, Any]) -> str:
     footer_h = 38
     height = header_h + max(len(rows), 1) * row_h + footer_h
 
-    cx = 620.0  # center x of delta bar (0%)
+    cx = 620.0
     half_bar = 135.0
-    max_log_span = math.log1p(10.0)  # saturates cleanly around 10x / 1000x
+    max_log_span = math.log1p(10.0)
 
     colors = {
         STATUS_IMPROVED: "#22c55e",
@@ -1052,7 +1205,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--improve-pct", type=float, default=5.0, help="Default improvement threshold %% (default: 5.0)")
     p.add_argument("--aggregation", choices=VALID_AGGREGATIONS, default=None,
                    help="Override per-metric aggregation (median or latest)")
-    p.add_argument("--timeout", type=float, default=5.0, help="HTTP timeout in seconds for --url (default: 5.0)")
+    p.add_argument("--timeout", type=float, default=5.0,
+                   help="HTTP timeout in seconds for --url (default: 5.0, max: 3600.0)")
     p.add_argument("--require-all", action="store_true", help="Exit non-zero if any tracked metric is MISSING")
     p.add_argument("--json-out", type=Path, help="Write strict normalized JSON report (schema v1)")
     p.add_argument("--md-out", type=Path, help="Write concise Markdown delta table vs baseline")
@@ -1069,11 +1223,13 @@ def main(argv: list[str] | None = None) -> int:
         improve_pct = validate_pct(args.improve_pct, field="--improve-pct")
         timeout = validate_number(args.timeout, field="--timeout", allow_none=False)
         assert timeout is not None
-        if timeout <= 0.0:
-            raise ValidationError("--timeout must be > 0")
+        if timeout <= 0.0 or timeout > MAX_TIMEOUT_SECS:
+            raise ValidationError(f"--timeout must be in (0, {MAX_TIMEOUT_SECS}]")
         baseline_name, specs, thresholds = load_baseline(args.baseline)
 
         if args.dry_run:
+            if args.svg_out is not None:
+                raise ValidationError("--svg-out is not supported with --dry-run (no metrics to chart)")
             plan_txt = render_plan(baseline_name, specs)
             sys.stdout.write(plan_txt)
             if args.json_out:
