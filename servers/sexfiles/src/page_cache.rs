@@ -748,7 +748,7 @@ impl PageCache {
     /// SAFETY (PR #1734 rebase contract): Must not mutate buffers in-place while lockless
     /// readers exist; under #1734 publish a shrunk clone via `AtomicPtr` swap.
     pub fn shrink_to(&self, target_cap: usize) -> usize {
-        let inner = self.inner_mut();
+        let inner = self.inner();
         let meta = unsafe { &mut *inner.meta.get() };
         if target_cap >= inner.cap {
             return 0;
@@ -796,6 +796,8 @@ impl PageCache {
             meta.telemetry.shrinks = meta.telemetry.shrinks.saturating_add(1);
             return evicted;
         }
+        let inner = self.inner_mut();
+        let meta = unsafe { &mut *inner.meta.get() };
 
         if effective_target == 0 {
             inner.data = Vec::new();
