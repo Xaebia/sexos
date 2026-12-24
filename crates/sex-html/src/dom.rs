@@ -184,6 +184,7 @@ impl Dom {
     }
 
     pub fn has_class(&self, id: NodeId, class: &str) -> bool {
+        if class.is_empty() || class.bytes().any(|b| b.is_ascii_whitespace()) { return false; }
         if self.has_match_index.get() {
             if let Some(ix) = &*self.match_index.borrow() {
                 if ix.known.get(id).copied().unwrap_or(false) {

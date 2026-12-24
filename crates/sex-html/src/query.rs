@@ -411,6 +411,9 @@ impl Cache {
             let list = self.keys.as_ref().unwrap().get_slice(key);
             return few_pure(dom, root, list, all);
         }
+        if root != Dom::ROOT {
+            if let Some(found) = walk_small_pure(dom, root, key, all) { return found; }
+        }
         self.ensure_order(dom);
         let ix = self.order.as_ref().unwrap();
         let lo = ix.rank[root] + 1;
@@ -515,6 +518,31 @@ fn few(dom: &Dom, root: NodeId, selectors: &[Selector], lists: &[Option<&[NodeId
     }
     if !all { found.truncate(1); }
     found
+}
+
+/// Direct subtree walk for pure `#id`/`.class`/`tag` on small subtrees when `Order` is stale.
+fn walk_small_pure(dom: &Dom, root: NodeId, key: BucketKey<'_>, all: bool) -> Option<Vec<NodeId>> {
+    let mut visited = 0usize;
+    let mut found = Vec::new();
+    let mut stack: Vec<NodeId> = dom.nodes[root].children.iter().rev().copied().collect();
+    while let Some(n) = stack.pop() {
+        if visited == SMALL { return None; }
+        visited += 1;
+        let matched = match key {
+            BucketKey::Id(id) => dom.attr(n, "id") == Some(id),
+            BucketKey::Class(cls) => dom.has_class(n, cls),
+            BucketKey::Tag(tag) => dom.tag(n) == Some(tag),
+        };
+        if matched {
+            found.push(n);
+            if !all { return Some(found); }
+        }
+        let kids = &dom.nodes[n].children;
+        if !kids.is_empty() {
+            stack.extend(kids.iter().rev().copied());
+        }
+    }
+    Some(found)
 }
 
 /// [`walk`] for a subtree of at most `SMALL` nodes; None for a larger one.

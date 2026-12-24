@@ -362,3 +362,31 @@ fn parser_uppercase_entities_raw_and_svg_semantics() {
     assert_eq!(dom.text_content(script), "if (a < b && c > d) {}");
 }
 
+#[test]
+fn has_class_rejects_empty_and_whitespace_tokens() {
+    let dom = parse::parse(r#"<div id="empty" class=""></div><div id="multi" class="foo bar"></div><div id="single" class="solo"></div>"#);
+    let empty = dom.by_id(Dom::ROOT, "empty").unwrap();
+    let multi = dom.by_id(Dom::ROOT, "multi").unwrap();
+    let single = dom.by_id(Dom::ROOT, "single").unwrap();
+
+    // Without match index
+    assert!(!dom.has_class(empty, ""));
+    assert!(!dom.has_class(multi, ""));
+    assert!(!dom.has_class(multi, "foo bar"));
+    assert!(!dom.has_class(multi, "foo "));
+    assert!(dom.has_class(multi, "foo"));
+    assert!(dom.has_class(multi, "bar"));
+    assert!(dom.has_class(single, "solo"));
+    assert!(!dom.has_class(single, "sol"));
+
+    // With match index active (must agree 100%)
+    let order = dom.descendants(Dom::ROOT);
+    let _guard = dom.index_for_matching(&order);
+    assert!(!dom.has_class(empty, ""));
+    assert!(!dom.has_class(multi, "foo bar"));
+    assert!(dom.has_class(multi, "foo"));
+    assert!(dom.has_class(multi, "bar"));
+    assert!(dom.has_class(single, "solo"));
+}
+
+
