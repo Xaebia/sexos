@@ -10,7 +10,9 @@ MESA="$1"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/src" "$T/guest" "$T/inc"
-python3 gen/make_vk_thunks.py "$MESA/src/vulkan/registry/vk.xml" --report --rust "$T/src/tables.rs" --guest "$T/guest/vulkan_stubs.c" --layout-check "$T/layout.c" | head -3
+python3 gen/make_vk_thunks.py "$MESA/src/vulkan/registry/vk.xml" --report --rust "$T/src/tables.rs" --guest "$T/guest/vulkan_stubs.c" --layout-check "$T/layout.c" > "$T/report.txt"
+# (Not piped into head: the generator dies on the closed pipe when it loses the race.)
+head -3 "$T/report.txt"
 for f in src/tables.rs guest/vulkan_stubs.c guest/vulkan_stubs.def; do
   cmp -s "$f" "$T/$f" || { echo "[vk.bridge.gen] FAILED $f is stale: run gen/make_vk_thunks.py (see README.md)"; exit 1; }
 done

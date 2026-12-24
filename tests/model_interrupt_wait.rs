@@ -14,6 +14,13 @@ mod self_wait;
 #[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 mod inbox;
 
+mod tsc_deadline {
+    pub fn available() -> bool { false }
+    pub fn rdtsc_ordered() -> u64 { 0 }
+    pub fn ticks_now(_: u64) -> u64 { 0 }
+    pub fn arm_next_tick() {}
+}
+
 include!(concat!(env!("OUT_DIR"), "/interrupt_timer.rs"));
 include!(concat!(env!("OUT_DIR"), "/register_irq_route.rs"));
 include!(concat!(env!("OUT_DIR"), "/route_interrupt.rs"));
