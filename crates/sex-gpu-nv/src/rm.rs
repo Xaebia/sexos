@@ -63,6 +63,47 @@ pub const PERF_BOOST_FLAG_CUDA: u32 = 0x10;
 pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
 pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
 
+/// `NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE` (535.113.01 `ctrl2080perf.h`):
+/// forces or clears auxiliary power-state clamping on laptop GPUs (4 B: `NvU32 powerState`).
+/// `P0` (`0`) indicates AC power with no auxiliary power limit.
+pub const CMD_PERF_SET_AUX_POWER_STATE: u32 = 0x2080_2092;
+pub const PERF_SET_AUX_POWER_STATE_SIZE: usize = 4;
+pub const PERF_AUX_POWER_STATE_P0: u32 = 0;
+pub const PERF_AUX_POWER_STATE_P1: u32 = 1;
+pub const PERF_AUX_POWER_STATE_P2: u32 = 2;
+pub const PERF_AUX_POWER_STATE_P3: u32 = 3;
+pub const PERF_AUX_POWER_STATE_P4: u32 = 4;
+pub const PERF_AUX_POWER_STATE_COUNT: u32 = 5;
+
+/// `NV2080_CTRL_CMD_PERF_SET_POWERSTATE` (535.113.01 `ctrl2080perf.h`):
+/// sets the PMU power source (`AC = 0`, `BATTERY = 1`; 4 B: `NvU32 powerState`).
+pub const CMD_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
+pub const PERF_SET_POWERSTATE_SIZE: usize = 4;
+pub const PERF_POWER_SOURCE_AC: u32 = 0;
+pub const PERF_POWER_SOURCE_BATTERY: u32 = 1;
+
+/// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (535.113.01 `ctrl2080perf.h`):
+/// reads the active P-state bitmask (`currPstate`: `1 << n` for `P0..=P15`, 4 B).
+pub const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+pub const PERF_GET_CURRENT_PSTATE_SIZE: usize = 4;
+pub const PERF_PSTATES_P0: u32 = 1 << 0;
+pub const PERF_PSTATES_P8: u32 = 1 << 8;
+pub const PERF_PSTATES_ALL: u32 = 0x0000_ffff;
+
+/// `NV2080_CTRL_CMD_CLK_GET_INFO_V2` (`NV2080_CTRL_CLK_LEGACY_NON_PRIVILEGED = 0x90`,
+/// message `0x04`): flat inline-array clock query (1544 B = 8 B header + 32 × 48 B entries)
+/// with zero embedded pointers, safe for direct GSP-RM RPC.
+pub const CMD_CLK_GET_INFO_V2: u32 = 0x2080_9004;
+pub const CLK_GET_INFO_V2_HEADER_SIZE: usize = 8;
+pub const CLK_GET_INFO_V2_MAX_ENTRIES: usize = 32;
+pub const CLK_GET_INFO_V2_ENTRY_SIZE: usize = 48;
+pub const CLK_GET_INFO_V2_SIZE: usize =
+    CLK_GET_INFO_V2_HEADER_SIZE + CLK_GET_INFO_V2_MAX_ENTRIES * CLK_GET_INFO_V2_ENTRY_SIZE;
+/// `NV2080_CTRL_CLK_DOMAIN_*` bit selectors for `CLK_GET_INFO_V2`.
+pub const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
+pub const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
+pub const CLK_DOMAIN_GPC2CLK: u32 = 0x0000_1000;
+
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` on the application's RM device.
 pub const CTRL_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
 /// R535 FIFO topology and CE fault method buffer size on the internal subdevice.
@@ -1180,7 +1221,8 @@ impl<'m, 'a> Session<'m, 'a> {
     /// Boost or clear GA10x P-state / clocks via `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X`
     /// on the opened subdevice (`CLIENT`, `SUBDEVICE`).
     ///
-    /// `flags`: `PERF_BOOST_FLAG_BOOST` (`1`) to boost, `PERF_BOOST_FLAG_CLEAR` (`0`) to clear.
+    /// `flags`: `PERF_BOOST_FLAG_BOOST_TO_MAX` (`0x02`), `PERF_BOOST_FLAG_BOOST_TO_MAX | PERF_BOOST_FLAG_CUDA` (`0x12`),
+    /// or `PERF_BOOST_FLAG_CLEAR` (`0x00`).
     /// `duration_s`: bounded seconds (`<= 3600`) or `PERF_BOOST_DURATION_INFINITE` (`0xffff_ffff`).
     pub fn set_perf_boost(
         &mut self,
@@ -1192,6 +1234,88 @@ impl<'m, 'a> Session<'m, 'a> {
         let params = perf_boost_params(flags, duration_s)?;
         self.control(m, c, CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, &params)?;
         Ok(())
+    }
+
+    /// Set auxiliary power state via `NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE` (`0x2080_2092`)
+    /// on the opened subdevice (`CLIENT`, `SUBDEVICE`). Passing [`PERF_AUX_POWER_STATE_P0`] (`0`)
+    /// informs the laptop PMU that AC power is attached with no auxiliary power limit.
+    pub fn set_aux_power_state(
+        &mut self,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+        power_state: u32,
+    ) -> Result<(), Error> {
+        let params = perf_aux_power_state_params(power_state)?;
+        self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_SET_AUX_POWER_STATE, &params)?;
+        Ok(())
+    }
+
+    /// Set PMU power source via `NV2080_CTRL_CMD_PERF_SET_POWERSTATE` (`0x2080_205b`)
+    /// on the opened subdevice (`CLIENT`, `SUBDEVICE`).
+    pub fn set_perf_power_state(
+        &mut self,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+        power_source: u32,
+    ) -> Result<(), Error> {
+        let params = perf_power_state_params(power_source)?;
+        self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, &params)?;
+        Ok(())
+    }
+
+    /// Query the active P-state bitmask via `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (`0x2080_2068`)
+    /// on the opened subdevice (`CLIENT`, `SUBDEVICE`). Returns `(raw_mask, decoded_pstate)`.
+    pub fn current_pstate(
+        &mut self,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+    ) -> Result<(u32, Option<u8>), Error> {
+        let r = self.control(
+            m,
+            c,
+            CLIENT,
+            SUBDEVICE,
+            CMD_PERF_GET_CURRENT_PSTATE,
+            &[0u8; PERF_GET_CURRENT_PSTATE_SIZE],
+        )?;
+        let mask = rd32(r, 0).ok_or(Error::Gsp("missing current P-state reply"))?;
+        Ok((mask, decode_pstate_mask(mask)))
+    }
+
+    /// Query live graphics (`GPCCLK` / `GPC2CLK`) and memory (`MCLK`) frequencies in kHz
+    /// via pointer-free `NV2080_CTRL_CMD_CLK_GET_INFO_V2` (`0x2080_9004`).
+    pub fn query_clocks(
+        &mut self,
+        m: &mut impl Mmio,
+        c: &mut impl Clock,
+    ) -> Result<ClockTelemetry, Error> {
+        const DOMAINS: [u32; 3] = [CLK_DOMAIN_GPCCLK, CLK_DOMAIN_GPC2CLK, CLK_DOMAIN_MCLK];
+        let reply = self.call_with(
+            m,
+            c,
+            FN_GSP_RM_CONTROL,
+            CONTROL_HDR + CLK_GET_INFO_V2_SIZE,
+            |request| {
+                control_header(request, CLIENT, SUBDEVICE, CMD_CLK_GET_INFO_V2, CLK_GET_INFO_V2_SIZE);
+                write_clk_get_info_v2_request(&mut request[CONTROL_HDR..], &DOMAINS)
+            },
+        )?;
+        if rd32(reply, 0) != Some(CLIENT)
+            || rd32(reply, 4) != Some(SUBDEVICE)
+            || rd32(reply, 8) != Some(CMD_CLK_GET_INFO_V2)
+        {
+            return Err(Error::Gsp("unexpected CLK_GET_INFO_V2 reply"));
+        }
+        match rd32(reply, 12) {
+            Some(0)
+                if rd32(reply, 16) == Some(CLK_GET_INFO_V2_SIZE as u32)
+                    && reply.len() == CONTROL_HDR + CLK_GET_INFO_V2_SIZE =>
+            {
+                parse_clk_get_info_v2_reply(&reply[CONTROL_HDR..])
+            }
+            Some(status) if status != 0 => Err(Error::Rm { what: CMD_CLK_GET_INFO_V2, status }),
+            _ => Err(Error::Gsp("invalid CLK_GET_INFO_V2 reply length")),
+        }
     }
 
     pub fn fifo_devices(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
@@ -1852,6 +1976,113 @@ pub fn perf_boost_params(flags: u32, duration_s: u32) -> Result<[u8; PERF_BOOST_
     let mut out = [0u8; PERF_BOOST_SET_2X_SIZE];
     wr32(&mut out, 0, flags & 0xff);
     wr32(&mut out, 4, duration_s);
+    Ok(out)
+}
+
+/// Encode `NV2080_CTRL_PERF_SET_AUX_POWER_STATE_PARAMS` (4 bytes: `powerState` at offset 0).
+pub fn perf_aux_power_state_params(
+    power_state: u32,
+) -> Result<[u8; PERF_SET_AUX_POWER_STATE_SIZE], Error> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if power_state >= PERF_AUX_POWER_STATE_COUNT {
+        return Err(Error::Rm { what: CMD_PERF_SET_AUX_POWER_STATE, status: NV_ERR_INVALID_ARGUMENT });
+    }
+    let mut out = [0u8; PERF_SET_AUX_POWER_STATE_SIZE];
+    wr32(&mut out, 0, power_state);
+    Ok(out)
+}
+
+/// Encode `NV2080_CTRL_PERF_SET_POWERSTATE_PARAMS` (4 bytes: `powerState` at offset 0).
+pub fn perf_power_state_params(
+    power_source: u32,
+) -> Result<[u8; PERF_SET_POWERSTATE_SIZE], Error> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if power_source > PERF_POWER_SOURCE_BATTERY {
+        return Err(Error::Rm { what: CMD_PERF_SET_POWERSTATE, status: NV_ERR_INVALID_ARGUMENT });
+    }
+    let mut out = [0u8; PERF_SET_POWERSTATE_SIZE];
+    wr32(&mut out, 0, power_source);
+    Ok(out)
+}
+
+/// Decode `NV2080_CTRL_PERF_PSTATES_*` one-hot bitmask (`0x0001 -> Some(0)` for P0,
+/// `0x0100 -> Some(8)` for P8, `0x8000 -> Some(15)` for P15; `0` or invalid -> `None`).
+pub fn decode_pstate_mask(mask: u32) -> Option<u8> {
+    if mask == 0 || (mask & !PERF_PSTATES_ALL) != 0 || !mask.is_power_of_two() {
+        return None;
+    }
+    Some(mask.trailing_zeros() as u8)
+}
+
+/// Decoded live GPU clock frequencies (kHz) from `NV2080_CTRL_CMD_CLK_GET_INFO_V2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockTelemetry {
+    /// Actual `GPCCLK` (`0x0000_0001`) frequency in kHz (0 if domain unreported).
+    pub gpc_khz: u32,
+    /// Actual `GPC2CLK` (`0x0000_1000`) 2× frequency in kHz (0 if domain unreported).
+    pub gpc2_khz: u32,
+    /// Actual `MCLK` (`0x0000_0010`) memory frequency in kHz (0 if domain unreported).
+    pub mclk_khz: u32,
+}
+
+impl ClockTelemetry {
+    /// Effective graphics clock in kHz (`GPCCLK`, falling back to `GPC2CLK / 2`).
+    pub fn graphics_khz(self) -> u32 {
+        if self.gpc_khz != 0 { self.gpc_khz } else { self.gpc2_khz / 2 }
+    }
+
+    /// Effective graphics clock in MHz.
+    pub fn graphics_mhz(self) -> u32 {
+        self.graphics_khz() / 1000
+    }
+
+    /// Effective memory clock in MHz.
+    pub fn mclk_mhz(self) -> u32 {
+        self.mclk_khz / 1000
+    }
+}
+
+/// Populate a flat, pointer-free `NV2080_CTRL_CLK_GET_INFO_V2_PARAMS` buffer (1544 bytes).
+/// Header: `flags` (`u32`) at `+0`, `clkInfoListSize` (`u32`) at `+4`.
+/// Inline entries at `8 + i * 48`: `clkDomain` (`u32`) at `+4`, `actualFreq` (`u32`, kHz) at `+8`.
+pub fn write_clk_get_info_v2_request(out: &mut [u8], domains: &[u32]) -> Result<(), Error> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if out.len() != CLK_GET_INFO_V2_SIZE {
+        return Err(Error::BufferTooSmall { need: CLK_GET_INFO_V2_SIZE, have: out.len() });
+    }
+    if domains.is_empty() || domains.len() > CLK_GET_INFO_V2_MAX_ENTRIES {
+        return Err(Error::Rm { what: CMD_CLK_GET_INFO_V2, status: NV_ERR_INVALID_ARGUMENT });
+    }
+    out.fill(0);
+    wr32(out, 4, domains.len() as u32);
+    for (i, &domain) in domains.iter().enumerate() {
+        let entry = CLK_GET_INFO_V2_HEADER_SIZE + i * CLK_GET_INFO_V2_ENTRY_SIZE;
+        wr32(out, entry + 4, domain);
+    }
+    Ok(())
+}
+
+/// Parse a flat `NV2080_CTRL_CLK_GET_INFO_V2_PARAMS` reply (1544 bytes) into [`ClockTelemetry`].
+pub fn parse_clk_get_info_v2_reply(bytes: &[u8]) -> Result<ClockTelemetry, Error> {
+    if bytes.len() != CLK_GET_INFO_V2_SIZE {
+        return Err(Error::Gsp("invalid CLK_GET_INFO_V2 reply size"));
+    }
+    let count = rd32(bytes, 4).ok_or(Error::Gsp("missing CLK_GET_INFO_V2 count"))? as usize;
+    if count > CLK_GET_INFO_V2_MAX_ENTRIES {
+        return Err(Error::Gsp("CLK_GET_INFO_V2 entry count out of range"));
+    }
+    let mut out = ClockTelemetry::default();
+    for i in 0..count {
+        let entry = CLK_GET_INFO_V2_HEADER_SIZE + i * CLK_GET_INFO_V2_ENTRY_SIZE;
+        let domain = rd32(bytes, entry + 4).unwrap_or(0);
+        let actual_khz = rd32(bytes, entry + 8).unwrap_or(0);
+        match domain {
+            CLK_DOMAIN_GPCCLK => out.gpc_khz = actual_khz,
+            CLK_DOMAIN_GPC2CLK => out.gpc2_khz = actual_khz,
+            CLK_DOMAIN_MCLK => out.mclk_khz = actual_khz,
+            _ => {}
+        }
+    }
     Ok(out)
 }
 

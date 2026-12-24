@@ -1018,15 +1018,77 @@ impl<'a> Service<'a> {
                         let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
                         if !already_boosted {
                             let ok = if BOOSTS.load(Ordering::Relaxed) == 0 {
-                                let res = session.set_perf_boost(
+                                let aux_res = session.set_aux_power_state(
                                     bar0,
                                     clock,
-                                    sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST,
-                                    sex_gpu_nv::rm::PERF_BOOST_DURATION_INFINITE,
+                                    sex_gpu_nv::rm::PERF_AUX_POWER_STATE_P0,
                                 );
+                                if let Err(err) = aux_res {
+                                    log!(
+                                        "{} phase=perf_aux_power state=ac caller={} warn={:?}",
+                                        LABEL, m.caller_pd, err
+                                    );
+                                }
+                                let pwr_res = session.set_perf_power_state(
+                                    bar0,
+                                    clock,
+                                    sex_gpu_nv::rm::PERF_POWER_SOURCE_AC,
+                                );
+                                if let Err(err) = pwr_res {
+                                    log!(
+                                        "{} phase=perf_power_source state=ac caller={} warn={:?}",
+                                        LABEL, m.caller_pd, err
+                                    );
+                                }
+                                let max_cuda_flags = sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST_TO_MAX
+                                    | sex_gpu_nv::rm::PERF_BOOST_FLAG_CUDA;
+                                let (flags_used, res) = match session.set_perf_boost(
+                                    bar0,
+                                    clock,
+                                    max_cuda_flags,
+                                    sex_gpu_nv::rm::PERF_BOOST_DURATION_INFINITE,
+                                ) {
+                                    Ok(()) => (max_cuda_flags, Ok(())),
+                                    Err(_) => {
+                                        let fallback = session.set_perf_boost(
+                                            bar0,
+                                            clock,
+                                            sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST,
+                                            sex_gpu_nv::rm::PERF_BOOST_DURATION_INFINITE,
+                                        );
+                                        (sex_gpu_nv::rm::PERF_BOOST_FLAG_BOOST, fallback)
+                                    }
+                                };
+                                let pstate = session.current_pstate(bar0, clock);
+                                let clocks = session.query_clocks(bar0, clock);
+                                struct PstateTag(Option<u8>);
+                                impl core::fmt::Display for PstateTag {
+                                    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                                        match self.0 {
+                                            Some(p) => write!(f, "P{}", p),
+                                            None => f.write_str("unknown"),
+                                        }
+                                    }
+                                }
+                                let (pstate_tag, pstate_mask) = match pstate {
+                                    Ok((mask, p)) => (PstateTag(p), mask),
+                                    Err(_) => (PstateTag(None), 0),
+                                };
+                                let (gpc_mhz, mclk_mhz) = match clocks {
+                                    Ok(c) => (c.graphics_mhz(), c.mclk_mhz()),
+                                    Err(_) => (0, 0),
+                                };
                                 log!(
-                                    "{} phase=perf_boost state=on caller={} result={:?}",
-                                    LABEL, m.caller_pd, res
+                                    "{} phase=perf_boost state=on caller={} result={:?} flags={:#x} aux={:?} pstate={} pstate_mask={:#x} gpc_mhz={} mclk_mhz={}",
+                                    LABEL,
+                                    m.caller_pd,
+                                    res,
+                                    flags_used,
+                                    aux_res,
+                                    pstate_tag,
+                                    pstate_mask,
+                                    gpc_mhz,
+                                    mclk_mhz
                                 );
                                 res.is_ok()
                             } else {
