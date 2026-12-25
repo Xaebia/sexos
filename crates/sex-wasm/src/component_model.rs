@@ -530,6 +530,129 @@ pub enum CanonVal {
     Borrow(BorrowHandle),
 }
 
+impl CanonType {
+    #[inline]
+    fn has_children(&self) -> bool {
+        match self {
+            Self::List(b) | Self::Option(b) => !matches!(&**b, Self::Bool),
+            Self::Result { ok, err } => ok.is_some() || err.is_some(),
+            Self::Record(fields) => !fields.is_empty(),
+            Self::Variant(cases) => !cases.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+impl Drop for CanonType {
+    /// Iterative drop so deeply nested `CanonType` trees cannot overflow small thread stacks.
+    fn drop(&mut self) {
+        if !self.has_children() {
+            return;
+        }
+        let mut stack = Vec::new();
+        stack.push(core::mem::replace(self, Self::Bool));
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Self::List(boxed) | Self::Option(boxed) => {
+                    if !matches!(&**boxed, Self::Bool) {
+                        stack.push(core::mem::replace(&mut **boxed, Self::Bool));
+                    }
+                }
+                Self::Result { ok, err } => {
+                    if let Some(mut b) = ok.take() {
+                        stack.push(core::mem::replace(&mut *b, Self::Bool));
+                    }
+                    if let Some(mut b) = err.take() {
+                        stack.push(core::mem::replace(&mut *b, Self::Bool));
+                    }
+                }
+                Self::Record(fields) => {
+                    stack.extend(fields.drain(..));
+                }
+                Self::Variant(cases) => {
+                    stack.extend(cases.drain(..).flatten());
+                }
+                Self::Bool
+                | Self::U8
+                | Self::S8
+                | Self::U16
+                | Self::S16
+                | Self::U32
+                | Self::S32
+                | Self::U64
+                | Self::S64
+                | Self::F32
+                | Self::F64
+                | Self::Char
+                | Self::String
+                | Self::Own(_)
+                | Self::Borrow(_) => {}
+            }
+        }
+    }
+}
+
+impl CanonVal {
+    #[inline]
+    fn has_children(&self) -> bool {
+        match self {
+            Self::List(items) | Self::Record(items) => !items.is_empty(),
+            Self::Option(opt) => opt.is_some(),
+            Self::Result(Ok(opt) | Err(opt)) => opt.is_some(),
+            Self::Variant { payload, .. } => payload.is_some(),
+            _ => false,
+        }
+    }
+}
+
+impl Drop for CanonVal {
+    /// Iterative drop so deeply nested `CanonVal` trees cannot overflow small thread stacks.
+    fn drop(&mut self) {
+        if !self.has_children() {
+            return;
+        }
+        let mut stack = Vec::new();
+        stack.push(core::mem::replace(self, Self::Bool(false)));
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Self::List(items) | Self::Record(items) => {
+                    stack.extend(items.drain(..));
+                }
+                Self::Option(opt) => {
+                    if let Some(mut b) = opt.take() {
+                        stack.push(core::mem::replace(&mut *b, Self::Bool(false)));
+                    }
+                }
+                Self::Result(Ok(opt) | Err(opt)) => {
+                    if let Some(mut b) = opt.take() {
+                        stack.push(core::mem::replace(&mut *b, Self::Bool(false)));
+                    }
+                }
+                Self::Variant { payload, .. } => {
+                    if let Some(mut b) = payload.take() {
+                        stack.push(core::mem::replace(&mut *b, Self::Bool(false)));
+                    }
+                }
+                Self::Bool(_)
+                | Self::U8(_)
+                | Self::S8(_)
+                | Self::U16(_)
+                | Self::S16(_)
+                | Self::U32(_)
+                | Self::S32(_)
+                | Self::U64(_)
+                | Self::S64(_)
+                | Self::F32(_)
+                | Self::F64(_)
+                | Self::Char(_)
+                | Self::String(_)
+                | Self::Own(_)
+                | Self::Borrow(_) => {}
+            }
+        }
+    }
+}
+
 /// Rounds `offset` up to the next multiple of power-of-two `align`.
 #[inline]
 pub fn align_to(offset: u32, align: u32) -> Result<u32, CanonError> {
@@ -1762,5 +1885,55 @@ mod tests {
             mem.cabi_realloc(u32::MAX - 2, 10, 4, 0),
             Err(CanonError::ArithmeticOverflow)
         );
+    }
+
+    #[test]
+    fn iterative_drop_handles_5000_deep_trees_on_128kib_stack() {
+        extern crate std;
+        let handle = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut opt_ty = CanonType::U8;
+                let mut opt_val = CanonVal::U8(1);
+                let mut rec_ty = CanonType::U32;
+                let mut rec_val = CanonVal::U32(2);
+                let mut var_ty = CanonType::U16;
+                let mut var_val = CanonVal::U16(3);
+
+                for _ in 0..5_000 {
+                    opt_ty = CanonType::Option(Box::new(opt_ty));
+                    opt_val = CanonVal::Option(Some(Box::new(opt_val)));
+                    rec_ty = CanonType::Record(vec![rec_ty]);
+                    rec_val = CanonVal::Record(vec![rec_val]);
+                    var_ty = CanonType::Variant(vec![Some(var_ty)]);
+                    var_val = CanonVal::Variant {
+                        discriminant: 0,
+                        payload: Some(Box::new(var_val)),
+                    };
+                }
+
+                assert_eq!(opt_ty.align(), 1);
+                assert_eq!(rec_ty.align(), 4);
+                assert_eq!(var_ty.align(), 2);
+                assert_eq!(opt_ty.size(), Err(CanonError::MaxDepthExceeded));
+                assert_eq!(rec_ty.size(), Err(CanonError::MaxDepthExceeded));
+                assert_eq!(var_ty.size(), Err(CanonError::MaxDepthExceeded));
+
+                let mut mem = CanonMemory::new(256);
+                assert_eq!(lift(&mem, 8, &opt_ty), Err(CanonError::MaxDepthExceeded));
+                assert_eq!(
+                    lower(&mut mem, 8, &opt_ty, &opt_val),
+                    Err(CanonError::MaxDepthExceeded)
+                );
+
+                drop(opt_ty);
+                drop(opt_val);
+                drop(rec_ty);
+                drop(rec_val);
+                drop(var_ty);
+                drop(var_val);
+            })
+            .expect("spawn 128 KiB stack thread");
+        handle.join().expect("128 KiB stack thread must not overflow");
     }
 }

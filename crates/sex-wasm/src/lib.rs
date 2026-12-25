@@ -369,7 +369,17 @@ fn iovecs(d: &[u8], iovs: i32, count: i32) -> Result<Vec<core::ops::Range<usize>
     Ok(out)
 }
 /// `argv` (or an environment) laid out as WASI wants: pointers, then NUL-ended strings.
-fn strings(list: &[Vec<u8>]) -> (u32, u32) { (list.len() as u32, list.iter().map(|a| a.len() as u32 + 1).sum()) }
+fn strings(list: &[Vec<u8>]) -> (u32, u32) {
+    let count = u32::try_from(list.len()).unwrap_or(u32::MAX);
+    let total_bytes = list.iter().fold(0u32, |acc, a| {
+        let with_nul = u32::try_from(a.len())
+            .ok()
+            .and_then(|l| l.checked_add(1))
+            .unwrap_or(u32::MAX);
+        acc.saturating_add(with_nul)
+    });
+    (count, total_bytes)
+}
 fn put_strings(d: &mut [u8], list: &[Vec<u8>], ptrs: i32, buf: i32) -> Result<i32, Refusal> {
     let ptrs_base = ptrs as u32;
     let mut at = buf as u32;
