@@ -234,6 +234,7 @@ pub extern "C" fn trampoline_main() {
                     continue}}}else{pdx_listen_raw(0)};
                 crate::defer_queue::Stamped { message: (m.type_id, m.caller_pd, m.arg0, m.arg1, m.arg2), caller_task: m.caller_task }
             };
+        crate::fs_service::request_taken();
         let (msg_type, msg_caller, msg_a0, msg_a1, msg_a2) = stamped.message;
         let msg = crate::pdx::ReplayMsg {
             type_id: msg_type, caller_pd: msg_caller, caller_task: stamped.caller_task,
