@@ -245,13 +245,7 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
         return Err(format!("{}: cannot combine sig and hsig on one token", token_preview(token)));
     }
 
-    let unsigned = if kept.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{}", kept.join("&"))
-    };
-
-    if let Some(hex) = hsig_hex {
+    let sig = if let Some(hex) = hsig_hex {
         let expected_hex_len = SIGNATURE_LEN * 2;
         if hex.len() != expected_hex_len {
             return Err(format!(
@@ -268,10 +262,8 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
                 bytes.len()
             ));
         }
-        return Ok((unsigned, TokenSig::PqHybrid(bytes)));
-    }
-
-    if let Some(hex) = sig_hex {
+        TokenSig::PqHybrid(bytes)
+    } else if let Some(hex) = sig_hex {
         let expected_hex_len = ED_SIGNATURE * 2;
         if hex.len() != expected_hex_len {
             return Err(format!(
@@ -288,10 +280,18 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
                 v.len()
             )
         })?;
-        return Ok((unsigned, TokenSig::ClassicalEd25519(arr)));
-    }
+        TokenSig::ClassicalEd25519(arr)
+    } else {
+        TokenSig::None
+    };
 
-    Ok((unsigned, TokenSig::None))
+    let unsigned = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+
+    Ok((unsigned, sig))
 }
 
 fn parse_unsigned_sexfiles(unsigned: &str, original: &str) -> Result<Option<FileCap>, String> {

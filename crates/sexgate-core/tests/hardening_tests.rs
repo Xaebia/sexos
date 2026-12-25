@@ -79,13 +79,22 @@ unsafe impl GlobalAlloc for ByteTrackingAlloc {
 #[global_allocator]
 static ALLOC: ByteTrackingAlloc = ByteTrackingAlloc;
 
+struct TrackGuard;
+
+impl Drop for TrackGuard {
+    fn drop(&mut self) {
+        let _ = TRACK_ON.try_with(|o| o.set(false));
+    }
+}
+
 fn measure_peak_and_total<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     TRACK_LIVE.with(|l| l.set(0));
     TRACK_PEAK.with(|p| p.set(0));
     TRACK_TOTAL.with(|t| t.set(0));
     TRACK_ON.with(|o| o.set(true));
+    let guard = TrackGuard;
     let res = f();
-    TRACK_ON.with(|o| o.set(false));
+    drop(guard);
     (res, TRACK_PEAK.with(|p| p.get()), TRACK_TOTAL.with(|t| t.get()))
 }
 
@@ -442,4 +451,44 @@ fn stdfiles_huge_read_does_not_preallocate_1mib_and_pku_arena_checks_overflow() 
 
     assert_eq!(PkuArena::new(usize::MAX, 3).err(), Some(PkuArenaErr::OutOfBounds));
     assert_eq!(PkuArena::new(usize::MAX - 10, 3).err(), Some(PkuArenaErr::OutOfBounds));
+}
+
+#[test]
+fn xshd_unsplit_closing_frame_returns_err_immediately() {
+    let id = Arc::new(Identity::from_seed(&[0x55; 64]));
+    let (keys, errs) = parse_authorized("");
+    assert!(errs.is_empty());
+    let files: SharedFiles = Rc::new(RefCell::new(Box::new(MockFiles {
+        reported_size: 0,
+        data: Vec::new(),
+        flood_chunk: None,
+        uploads: 0,
+    })));
+    let mut conn = XshConnection::new(id, Arc::new(keys), files, det_rng(1), Rc::new(|| 1_000));
+
+    // Complete, unsplit malformed Hello frame (no trailing bytes) must return Err(()).
+    let bad_hello = b"not-a-valid-xsh-hello";
+    let mut frame = (bad_hello.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(bad_hello);
+    assert!(conn.receive(&frame).is_err());
+    assert!(conn.closed());
+}
+
+#[test]
+fn caps_token_preview_handles_multibyte_utf8_at_byte_64() {
+    // Prefix length 62 bytes + 4-byte UTF-8 char '🚀' straddling byte 64 (bytes 62..66).
+    let prefix = format!("cap://sexfiles/{}", "a".repeat(47));
+    assert_eq!(prefix.len(), 62);
+    let tok = format!("{prefix}🚀?ops=rx");
+    let err = CapSet::parse(&[tok]).unwrap_err();
+    assert!(err.starts_with(&prefix), "unexpected preview truncation: {err}");
+    assert!(!err.contains('🚀'), "multibyte char straddling byte 64 must be excluded cleanly");
+    assert!(err.len() < 128, "error string unexpectedly long: {}", err.len());
+
+    // Also test oversized base path with bad sig length (validates sig BEFORE allocating `unsigned`).
+    let long_base = format!("cap://sexfiles/{}?ops=r&sig=deadbeef", "b".repeat(2 << 20));
+    let input = vec![long_base];
+    let (res, peak, total) = measure_peak_and_total(|| CapSet::parse(&input));
+    assert!(res.is_err());
+    assert!(peak < 64 * 1024 && total < 64 * 1024, "allocated unsigned before checking sig len: peak={peak} total={total}");
 }

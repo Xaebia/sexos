@@ -149,6 +149,10 @@ impl XshConnection {
                 return Ok(());
             }
             self.step(&bytes[4..total]);
+            if self.closed() {
+                self.input.clear();
+                return Err(());
+            }
             bytes = &bytes[total..];
         }
         Ok(())

@@ -490,14 +490,15 @@ impl X9Stream {
             self.have.extend_from_slice(&bytes[..need]);
             bytes = &bytes[need..];
             let resp = slab.get_or_insert_with(|| X9SlabPool::lease(&self.slab_pool));
-            let n = dispatch_session_frame(
+            let res = dispatch_session_frame(
                 &mut self.session,
                 (self.clock)(),
                 &self.have[4..total],
                 resp,
-            )?;
+            );
             self.have_head = 0;
             self.have.clear();
+            let n = res?;
             emit(&(n as u32).to_be_bytes())?;
             emit(&resp[..n])?;
         } else {
