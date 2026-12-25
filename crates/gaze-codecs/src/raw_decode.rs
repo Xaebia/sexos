@@ -114,14 +114,19 @@ fn precheck_tiff_raw(bytes: &[u8], limits: &Limits) -> Result<(), Error> {
     const NEW_SUBFILE_TYPE: u16 = 0x00fe;
     const IMAGE_WIDTH: u16 = 0x0100;
     const IMAGE_LENGTH: u16 = 0x0101;
+    const STRIP_OFFSETS: u16 = 0x0111;
     const SAMPLES_PER_PIXEL: u16 = 0x0115;
     const EXIF_IFD: u16 = 0x8769;
     const PIXEL_X: u16 = 0xa002;
     const PIXEL_Y: u16 = 0xa003;
+    const PANA_WIDTH: u16 = 0x0002;
+    const PANA_LENGTH: u16 = 0x0003;
 
     let Some(t) = Tiff::parse(bytes) else {
         return Ok(());
     };
+    let is_rw2 = t.u16_at(2) == Some(0x0055);
+    let is_cr2 = bytes.get(8..10) == Some(b"CR");
     let mut err: Option<Error> = None;
     let mut saw_full = false;
     let mut reduced_candidate: Option<(usize, usize, usize)> = None;
@@ -135,6 +140,35 @@ fn precheck_tiff_raw(bytes: &[u8], limits: &Limits) -> Result<(), Error> {
                 if let Err(e) = admit(limits, px as usize, py as usize) {
                     err = Some(e);
                     return;
+                }
+            }
+        }
+        if is_rw2 {
+            if let (Some(w), Some(h)) = (ifd.uint(PANA_WIDTH), ifd.uint(PANA_LENGTH)) {
+                let cpp = ifd.uint(SAMPLES_PER_PIXEL).unwrap_or(1) as usize;
+                saw_full = true;
+                if let Err(e) = admit_raw_dims(limits, w as usize, h as usize, cpp) {
+                    err = Some(e);
+                    return;
+                }
+            }
+        }
+        if is_cr2 {
+            if let Some(off) = ifd.uint(STRIP_OFFSETS) {
+                if let Some(slice) = bytes.get(off as usize..) {
+                    if let Some((w, h, cps, super_h)) = ljpeg_sof3_dimensions(slice) {
+                        let cpp = if super_h == 2 { 3 } else { 1 };
+                        let Some(sample_w) = w.checked_mul(cps) else {
+                            err = Some(Error::TooLarge);
+                            return;
+                        };
+                        let pixel_w = (sample_w / cpp).max(1);
+                        saw_full = true;
+                        if let Err(e) = admit_raw_dims(limits, pixel_w, h, cpp) {
+                            err = Some(e);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -163,6 +197,42 @@ fn precheck_tiff_raw(bytes: &[u8], limits: &Limits) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+fn ljpeg_sof3_dimensions(j: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    if !j.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut i = 2usize;
+    loop {
+        while j.get(i) == Some(&0xff) && j.get(i + 1) == Some(&0xff) {
+            i += 1;
+        }
+        if *j.get(i)? != 0xff {
+            return None;
+        }
+        let m = *j.get(i + 1)?;
+        if (0xd0..=0xd7).contains(&m) || m == 0x01 {
+            i = i.checked_add(2)?;
+            continue;
+        }
+        if m == 0xda || m == 0xd9 {
+            return None;
+        }
+        let len = u16::from_be_bytes([*j.get(i + 2)?, *j.get(i + 3)?]) as usize;
+        if len < 2 {
+            return None;
+        }
+        if m == 0xc3 {
+            let s = j.get(i + 4..i + 12)?;
+            let h = u16::from_be_bytes([s[1], s[2]]) as usize;
+            let w = u16::from_be_bytes([s[3], s[4]]) as usize;
+            let cps = s[5] as usize;
+            let super_h = (s[7] >> 4) as usize;
+            return (w > 0 && h > 0 && cps > 0).then_some((w, h, cps, super_h));
+        }
+        i = i.checked_add(2 + len)?;
+    }
 }
 
 fn be_u16(b: &[u8], off: usize) -> Option<u16> {
@@ -284,7 +354,7 @@ fn precheck_raf_raw(bytes: &[u8], limits: &Limits) -> Result<(), Error> {
         if let Some(slice) = bytes.get(ifd_off..) {
             if let Some(t) = Tiff::parse(slice) {
                 let mut err: Option<Error> = None;
-                t.walk_ifds(|ifd| {
+                let mut check_fuji = |ifd: crate::tiff::Ifd<'_>| {
                     if err.is_some() {
                         return;
                     }
@@ -292,6 +362,12 @@ fn precheck_raf_raw(bytes: &[u8], limits: &Limits) -> Result<(), Error> {
                         if let Err(e) = admit(limits, w as usize, h as usize) {
                             err = Some(e);
                         }
+                    }
+                };
+                t.walk_ifds(|ifd| {
+                    check_fuji(ifd);
+                    if let Some(fuji) = ifd.sub(0xf000, 0) {
+                        check_fuji(fuji);
                     }
                 });
                 if let Some(e) = err {
@@ -350,12 +426,8 @@ fn develop(bytes: &[u8], limits: &Limits, size: RawSize) -> Result<Image, Error>
     }
     precheck_raw_limits(bytes, limits)?;
     let mut raw = load(bytes)?;
-    // The sensor size (pixels per row include all samples) bounds memory.
-    if raw.cpp == 0 || raw.width == 0 || raw.height == 0 {
-        return Err(Error::Raw);
-    }
-    raw.width.checked_mul(raw.height).ok_or(Error::TooLarge)?;
-    admit(limits, raw.width / raw.cpp, raw.height)?;
+    // RawImage::width is already pixel width (raw.data holds width * height * cpp).
+    admit_raw_dims(limits, raw.width, raw.height, raw.cpp)?;
     let bayer = matches!(&raw.photometric,
         RawPhotometricInterpretation::Cfa(c) if raw.cpp == 1 && c.cfa.is_rgb() && c.sensor == SensorType::Bayer && c.colors.plane_count() == 3);
     match size {

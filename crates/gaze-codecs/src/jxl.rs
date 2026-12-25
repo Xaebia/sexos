@@ -23,29 +23,27 @@ fn init_jxl(bytes: &[u8], max_input_bytes: usize, alloc_limit: usize) -> Result<
         .alloc_tracker(AllocTracker::with_limit(alloc_limit))
         .build_uninit();
     let mut offset = 0usize;
-    let mut chunk = 4096usize;
-    loop {
-        if offset >= bytes.len() {
-            return Err(Error::Jxl);
-        }
-        let end = offset.saturating_add(chunk).min(bytes.len());
-        let consumed = uninit.feed_bytes(&bytes[offset..end]).map_err(|_| Error::Jxl)?;
+    let mut end = 1usize;
+    while offset < bytes.len() {
+        let slice_end = end.min(bytes.len());
+        let consumed = uninit.feed_bytes(&bytes[offset..slice_end]).map_err(|_| Error::Jxl)?;
         offset += consumed;
         match uninit.try_init().map_err(|_| Error::Jxl)? {
             InitializeResult::NeedMoreData(next) => {
                 uninit = next;
                 if consumed == 0 {
-                    if end == bytes.len() {
+                    if slice_end == bytes.len() {
                         return Err(Error::Jxl);
                     }
-                    chunk = chunk.saturating_mul(2);
+                    end = slice_end + 1;
                 } else {
-                    chunk = 4096;
+                    end = offset + 1;
                 }
             }
             InitializeResult::Initialized(image) => return Ok((image, offset)),
         }
     }
+    Err(Error::Jxl)
 }
 
 /// Decodes the first frame of a JPEG XL file (bare codestream or container)

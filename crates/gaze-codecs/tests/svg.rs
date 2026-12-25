@@ -57,6 +57,12 @@ fn scales_to_fit_and_centres() {
     let tight_px = Limits { max_width: 10, max_height: 10, max_pixels: 99, max_input_bytes: 1 << 20 };
     let img = decode(square, &tight_px).unwrap();
     assert!(img.width <= 10 && img.height <= 10 && img.width * img.height <= 99, "{}x{}", img.width, img.height);
+
+    // P2 #2: extreme aspect ratio (10000x10) with max_pixels=100 clamps long side to 100x1.
+    let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="10"/>"#;
+    let wide_lim = Limits { max_width: 1000, max_height: 1000, max_pixels: 100, max_input_bytes: 1 << 20 };
+    let wide_img = decode(wide, &wide_lim).unwrap();
+    assert_eq!((wide_img.width, wide_img.height), (100, 1));
 }
 
 #[test]
@@ -92,4 +98,9 @@ fn refuses_bad_input_and_files() {
     assert_eq!(render_svg(&oversized, 10, 10, &[]), Err(Error::InputTooLarge));
     let zero_px = Limits { max_pixels: 0, ..Limits::PHOTO };
     assert_eq!(decode(SHAPES, &zero_px), Err(Error::TooLarge));
+
+    // P2 #1: subnormal intrinsic SVG dimensions (1e-40 -> +inf scale) fail cleanly.
+    let subnormal = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e-40" height="1e-40"/>"#;
+    assert!(render_svg(subnormal, 100, 100, &[]).is_err());
+    assert!(decode(subnormal, &Limits::PHOTO).is_err());
 }

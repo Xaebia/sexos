@@ -80,12 +80,20 @@ fn container_with_exif_and_limits() {
     let oversized = vec![0u8; Limits::PHOTO.max_input_bytes + 1];
     assert_eq!(jxl_dimensions(&oversized), Err(Error::InputTooLarge));
 
-    // Truncated JXL after SizeHeader (only header bytes present): jxl_dimensions
-    // succeeds without frame data, while decode_jxl rejects oversized dimensions first.
+    // P0 regression: header-only + corrupt Frame 0 must return Err(Error::TooLarge)
+    // BEFORE Frame 0 is parsed/allocated, NOT Err(Error::Jxl).
     let big = encode(&pattern(32, 32, 3), 32, 32, ColorSpace::RGB);
-    let mut header_only = big[..20].to_vec();
-    header_only.truncate(16);
-    if jxl_dimensions(&header_only) == Ok((32, 32)) {
-        assert_eq!(decode_jxl(&header_only, &tiny), Err(Error::TooLarge));
+    let mut header_end = 4;
+    while header_end < big.len() && jxl_dimensions(&big[..header_end]).is_err() {
+        header_end += 1;
     }
+    assert_eq!(jxl_dimensions(&big[..header_end]), Ok((32, 32)));
+    let mut header_plus_corrupt_frame = big[..header_end].to_vec();
+    header_plus_corrupt_frame.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x00, 0x00]);
+    assert_eq!(decode_jxl(&header_plus_corrupt_frame, &tiny), Err(Error::TooLarge));
+
+    // >4 MiB JXL photo container still succeeds in jxl_dimensions without frame allocs.
+    let mut big_container = jxl_container(&cs, None);
+    big_container.extend_from_slice(&isobmff_box(b"free", &vec![0u8; 5 << 20]));
+    assert_eq!(jxl_dimensions(&big_container), Ok((w, h)));
 }

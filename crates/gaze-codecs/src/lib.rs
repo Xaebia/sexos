@@ -182,6 +182,13 @@ pub fn decode_with(bytes: &[u8], opt: &Options<'_>) -> Result<Image, Error> {
                 out_w = ((wf * scale).floor() as u32).clamp(1, limits.max_width.min(SVG_MAX_SIDE as usize) as u32);
                 out_h = ((hf * scale).floor() as u32).clamp(1, limits.max_height.min(SVG_MAX_SIDE as usize) as u32);
             }
+            if (out_w as usize).saturating_mul(out_h as usize) > limits.max_pixels {
+                if out_w >= out_h {
+                    out_w = (limits.max_pixels / out_h as usize).min(limits.max_width).min(SVG_MAX_SIDE as usize).max(1) as u32;
+                } else {
+                    out_h = (limits.max_pixels / out_w as usize).min(limits.max_height).min(SVG_MAX_SIDE as usize).max(1) as u32;
+                }
+            }
             admit(limits, out_w as usize, out_h as usize)?;
             svg::render_svg_with_limit(bytes, out_w, out_h, opt.fonts, limits.max_input_bytes)
         }

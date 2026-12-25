@@ -85,6 +85,9 @@ pub(crate) fn render_svg_with_limit(
         return Err(Error::Svg);
     }
     let scale = (width as f32 / size.width()).min(height as f32 / size.height());
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(Error::Svg);
+    }
     let dx = (width as f32 - size.width() * scale) / 2.0;
     let dy = (height as f32 - size.height() * scale) / 2.0;
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(Error::OutOfMemory)?;
@@ -104,6 +107,9 @@ pub(crate) fn render_svg_with_limit(
 pub fn svg_fit(svg: &[u8], max_width: u32, max_height: u32) -> Result<(u32, u32), Error> {
     let (w, h) = svg_size(svg)?;
     let scale = (max_width as f32 / w).min(max_height as f32 / h);
+    if !scale.is_finite() || scale < 0.0 {
+        return Err(Error::Svg);
+    }
     let fit = |v: f32| ((v * scale + 0.5) as u32).clamp(1, SVG_MAX_SIDE);
     Ok((fit(w), fit(h)))
 }

@@ -226,6 +226,39 @@ fn pre_decode_oom_bombs_rejected_before_allocation() {
     prd[10..12].copy_from_slice(&65_000u16.to_be_bytes());
     mrw.extend_from_slice(&prd);
     assert_eq!(decode_raw(&mrw, &Limits::PHOTO, RawSize::Half), Err(Error::TooLarge));
+
+    // 6. P1 #1: RAF FujiIFD (0xf000) SubIFD with 0xf001/0xf002 claiming 65_000 x 65_000.
+    let fuji_sub = Ifd::new().with(0xf001, Val::Long(vec![65_000])).with(0xf002, Val::Long(vec![65_000]));
+    let fuji_root = tiff(&Ifd::new().with(0xf000, Val::Sub(fuji_sub)), false);
+    let mut raf_fuji_ifd = b"FUJIFILMCCD-RAW 0201FF383501X-T5".to_vec();
+    raf_fuji_ifd.resize(128, 0);
+    let ifd_off = raf_fuji_ifd.len() as u32;
+    raf_fuji_ifd[100..104].copy_from_slice(&ifd_off.to_be_bytes());
+    raf_fuji_ifd.extend_from_slice(&fuji_root);
+    assert_eq!(decode_raw(&raf_fuji_ifd, &Limits::PHOTO, RawSize::Half), Err(Error::TooLarge));
+
+    // 7. P1 #2a: Panasonic RW2 (magic 0x0055) with PanaWidth/PanaLength (0x0002/0x0003) = 65_000 x 65_000.
+    let rw2_bomb = tiff_with(
+        &Ifd::new().with(0x0002, Val::Long(vec![65_000])).with(0x0003, Val::Long(vec![65_000])),
+        false,
+        [b'U', 0],
+        &[],
+    );
+    assert_eq!(decode_raw(&rw2_bomb, &Limits::PHOTO, RawSize::Half), Err(Error::TooLarge));
+
+    // 8. P1 #2b: Canon CR2 with LJPEG SOF3 (0xff 0xc3) at StripOffsets claiming 65_000 x 65_000
+    //    and no ImageWidth/ImageLength tags on the IFD.
+    let mut sof3 = vec![0xff, 0xd8, 0xff, 0xc3, 0, 11, 14];
+    sof3.extend_from_slice(&65_000u16.to_be_bytes());
+    sof3.extend_from_slice(&65_000u16.to_be_bytes());
+    sof3.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
+    let cr2_bomb = tiff_with(
+        &Ifd::new().with(0x0103, Val::Short(vec![6])).with(0x0111, Val::Blob(sof3, 0x0117)),
+        false,
+        [42, 0],
+        b"CR\x02\0\0\0\0\0",
+    );
+    assert_eq!(decode_raw(&cr2_bomb, &Limits::PHOTO, RawSize::Half), Err(Error::TooLarge));
 }
 
 #[test]
