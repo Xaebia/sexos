@@ -61,10 +61,12 @@ def main():
    try:q.cmd('device_add',{'driver':'usb-storage','bus':'xhci.0','drive':'stickdrive','id':'stick2'});break
    except RuntimeError:time.sleep(.5)
   else:raise RuntimeError('the stick could not be plugged back in')
+  # The stick gets its old number back only once Files has seen it leave; read the one it got.
+  again=g['wait'](r'\[sexusb\.storage\] slot=\d+ disk=(\d+) ',s,120)[1]
   g['wait'](r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb',s,120)
   expect('cat /media/FLOPPY/from-usb.txt',r'\[spindle.fs.cat\] written over usb')
   # Pulled out while mounted: Files forgets it.
-  s=len(t());q.cmd('device_del',{'id':'stick2'});g['wait'](r'\[files\.media\.usb\.gone\] name=FLOPPY disk=0',s,60)
+  s=len(t());q.cmd('device_del',{'id':'stick2'});g['wait'](rf'\[files\.media\.usb\.gone\] name=FLOPPY disk={again}',s,60)
   # A card reader (the x17 R1's microSD slot is one, Realtek 0bda:0328 on USB): the
   # reader stays plugged in while its card comes out and goes back in. Only the SCSI
   # medium changes; sexusb finds it by polling TEST UNIT READY (servers/sexusb/src/media.rs).
