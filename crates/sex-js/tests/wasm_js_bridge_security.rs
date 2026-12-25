@@ -467,6 +467,120 @@ fn traps_unbounded_recursion_call_tree_budget_and_operand_stack() {
 }
 
 // ---------------------------------------------------------------------------
+// GAP_AUDITOR regressions: P0 local-init budget, P1 aggregate limits, P2s
+// ---------------------------------------------------------------------------
+
+#[test]
+fn traps_local_allocation_call_tree_bomb_via_step_budget() {
+    // 17-level binary call tree calling a 50,000-local leaf (2^17 = 131k calls).
+    // Previously took ~15s in release due to uncharged local expansion in prepare_call;
+    // now charges (1 + frame_locals) per call and traps in <200 calls (~<1ms).
+    let depth = 17u32;
+    let mut wasm = wasm_header();
+    push_section(&mut wasm, 1, &[0x01, 0x60, 0x00, 0x00]);
+    let mut func_sec = Vec::new();
+    push_leb_u32(&mut func_sec, depth + 1);
+    for _ in 0..=depth {
+        push_leb_u32(&mut func_sec, 0);
+    }
+    push_section(&mut wasm, 3, &func_sec);
+    let mut exp = Vec::new();
+    push_leb_u32(&mut exp, 1);
+    push_name(&mut exp, "bomb");
+    exp.push(0x00);
+    push_leb_u32(&mut exp, depth);
+    push_section(&mut wasm, 7, &exp);
+
+    let mut code = Vec::new();
+    push_leb_u32(&mut code, depth + 1);
+    // func 0: leaf declaring 50,000 i32 locals; end
+    let mut leaf = vec![0x01];
+    push_leb_u32(&mut leaf, 50_000);
+    leaf.push(0x7F);
+    leaf.push(0x0B);
+    push_leb_u32(&mut code, leaf.len() as u32);
+    code.extend_from_slice(&leaf);
+    // func i: call (i-1); call (i-1); end
+    for i in 1..=depth {
+        let mut body = vec![0x00, 0x10];
+        push_leb_u32(&mut body, i - 1);
+        body.push(0x10);
+        push_leb_u32(&mut body, i - 1);
+        body.push(0x0B);
+        push_leb_u32(&mut code, body.len() as u32);
+        code.extend_from_slice(&body);
+    }
+    push_section(&mut wasm, 10, &code);
+
+    let mut src = WebAssembly::instantiate(&wasm, &ImportObject::new()).unwrap();
+    let start = std::time::Instant::now();
+    let err = src.instance.call_export("bomb", &[]).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(&err, WasmError::RuntimeError(msg) if msg.contains("instruction budget exceeded")),
+        "got {err:?}"
+    );
+    assert!(
+        elapsed.as_secs() < 2,
+        "local allocation call-tree bomb took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn rejects_aggregate_memory_and_table_bombs_without_allocating() {
+    // 64 memories x 100 pages = 6,400 pages (400 MiB) > MAX_INSTANCE_MEMORY_PAGES (4,096).
+    let mut mem_bomb = wasm_header();
+    let mut mem_sec = Vec::new();
+    push_leb_u32(&mut mem_sec, 64);
+    for _ in 0..64 {
+        mem_sec.push(0x00);
+        push_leb_u32(&mut mem_sec, 100);
+    }
+    push_section(&mut mem_bomb, 5, &mem_sec);
+    assert_compile_err(&mem_bomb, "64 x 100-page aggregate memory bomb");
+
+    // 1000 tables x 2,000 elements = 2,000,000 > MAX_INSTANCE_TABLE_ELEMENTS (1,000,000).
+    let mut tab_bomb = wasm_header();
+    let mut tab_sec = Vec::new();
+    push_leb_u32(&mut tab_sec, 1_000);
+    for _ in 0..1_000 {
+        tab_sec.push(0x70);
+        tab_sec.push(0x00);
+        push_leb_u32(&mut tab_sec, 2_000);
+    }
+    push_section(&mut tab_bomb, 4, &tab_sec);
+    assert_compile_err(&tab_bomb, "1000 x 2000-element aggregate table bomb");
+}
+
+#[test]
+fn rejects_missing_data_section_for_nonzero_datacount_and_oob_elem_global_get() {
+    // DataCount = 1 with no Data section present.
+    let mut missing_data = wasm_header();
+    push_section(&mut missing_data, 12, &[0x01]);
+    assert_compile_err(&missing_data, "nonzero datacount without data section");
+
+    // DataCount = 0 with no Data section is valid.
+    let mut zero_datacount = wasm_header();
+    push_section(&mut zero_datacount, 12, &[0x00]);
+    assert!(WebAssembly::compile(&zero_datacount).is_ok());
+
+    // Element expression using global.get 0 when module declares 0 globals.
+    let mut oob_elem_global = wasm_header();
+    push_section(
+        &mut oob_elem_global,
+        9,
+        &[
+            0x01, // 1 segment
+            0x05, // passive, expressions
+            0x6F, // externref
+            0x01, // 1 expr
+            0x23, 0x00, 0x0B, // global.get 0; end
+        ],
+    );
+    assert_compile_err(&oob_elem_global, "element global.get out of bounds");
+}
+
+// ---------------------------------------------------------------------------
 // Valid module regression: RLE locals, element section, padded LEB128, execution
 // ---------------------------------------------------------------------------
 

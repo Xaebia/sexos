@@ -64,6 +64,8 @@ const MAX_WASM_IMPORTS: usize = 100_000;
 const MAX_WASM_FUNCTIONS: usize = 1_000_000;
 const MAX_WASM_TABLES: usize = 1_000;
 const MAX_WASM_MEMORIES: usize = 64;
+const MAX_INSTANCE_MEMORY_PAGES: u64 = 4_096; // 256 MiB aggregate across defined memories
+const MAX_INSTANCE_TABLE_ELEMENTS: u64 = 1_000_000; // aggregate across defined tables
 const MAX_WASM_GLOBALS: usize = 1_000_000;
 const MAX_WASM_EXPORTS: usize = 1_000_000;
 const MAX_WASM_ELEMENT_SEGMENTS: usize = 100_000;
@@ -695,7 +697,11 @@ impl<'a> BinaryReader<'a> {
         Ok(expr)
     }
 
-    fn validate_elem_expr(&mut self, total_funcs: u32) -> Result<(), WasmError> {
+    fn validate_elem_expr(
+        &mut self,
+        total_funcs: u32,
+        total_globals: u32,
+    ) -> Result<(), WasmError> {
         let opcode = self.read_byte()?;
         match opcode {
             0xD0 => {
@@ -710,7 +716,12 @@ impl<'a> BinaryReader<'a> {
                 }
             }
             0x23 => {
-                let _global_idx = self.read_u32_leb128()?;
+                let global_idx = self.read_u32_leb128()?;
+                if global_idx >= total_globals {
+                    return Err(WasmError::CompileError(format!(
+                        "element expression global.get references out-of-bounds index {global_idx}"
+                    )));
+                }
             }
             other => {
                 return Err(WasmError::CompileError(format!(
@@ -789,6 +800,7 @@ impl WasmModule {
         let mut defined_functions: Vec<DefinedFunction> = Vec::new();
         let mut data_segments: Vec<ActiveDataSegment> = Vec::new();
         let mut expected_data_count: Option<u32> = None;
+        let mut saw_data_section = false;
 
         while !reader.is_eof() {
             let section_offset = 8 + reader.pos;
@@ -912,8 +924,22 @@ impl WasmModule {
                     defined_tables.try_reserve(count).map_err(|_| {
                         WasmError::CompileError("unable to allocate table section".to_string())
                     })?;
+                    let mut total_elems: u64 = 0;
                     for _ in 0..count {
-                        defined_tables.push(sec.read_table_type()?);
+                        let tab = sec.read_table_type()?;
+                        total_elems = total_elems
+                            .checked_add(tab.limits.initial as u64)
+                            .ok_or_else(|| {
+                                WasmError::CompileError(
+                                    "aggregate table elements overflow".to_string(),
+                                )
+                            })?;
+                        if total_elems > MAX_INSTANCE_TABLE_ELEMENTS {
+                            return Err(WasmError::CompileError(format!(
+                                "aggregate table initial elements {total_elems} exceeds maximum {MAX_INSTANCE_TABLE_ELEMENTS}"
+                            )));
+                        }
+                        defined_tables.push(tab);
                     }
                     ensure_section_consumed(&sec, id)?;
                 }
@@ -923,8 +949,22 @@ impl WasmModule {
                     defined_memories.try_reserve(count).map_err(|_| {
                         WasmError::CompileError("unable to allocate memory section".to_string())
                     })?;
+                    let mut total_pages: u64 = 0;
                     for _ in 0..count {
-                        defined_memories.push(sec.read_memory_type()?);
+                        let mem = sec.read_memory_type()?;
+                        total_pages = total_pages
+                            .checked_add(mem.limits.initial as u64)
+                            .ok_or_else(|| {
+                                WasmError::CompileError(
+                                    "aggregate memory pages overflow".to_string(),
+                                )
+                            })?;
+                        if total_pages > MAX_INSTANCE_MEMORY_PAGES {
+                            return Err(WasmError::CompileError(format!(
+                                "aggregate memory initial pages {total_pages} exceeds maximum {MAX_INSTANCE_MEMORY_PAGES}"
+                            )));
+                        }
+                        defined_memories.push(mem);
                     }
                     ensure_section_consumed(&sec, id)?;
                 }
@@ -1048,6 +1088,12 @@ impl WasmModule {
                         "table",
                         MAX_WASM_TABLES,
                     )?;
+                    let total_globals = total_count(
+                        imported_global_count,
+                        defined_globals.len(),
+                        "global",
+                        MAX_WASM_GLOBALS,
+                    )?;
                     for _ in 0..count {
                         let flags = sec.read_u32_leb128()?;
                         if flags > 7 {
@@ -1091,7 +1137,7 @@ impl WasmModule {
                                 "element expression",
                             )?;
                             for _ in 0..n {
-                                sec.validate_elem_expr(total_funcs)?;
+                                sec.validate_elem_expr(total_funcs, total_globals)?;
                             }
                         } else {
                             let n = sec.read_vec_count(
@@ -1170,6 +1216,7 @@ impl WasmModule {
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Data => {
+                    saw_data_section = true;
                     let count = sec.read_vec_count(2, MAX_WASM_DATA_SEGMENTS, "data segment")?;
                     if let Some(expected) = expected_data_count {
                         if (expected as usize) != count {
@@ -1241,6 +1288,14 @@ impl WasmModule {
                 size,
                 custom_name,
             });
+        }
+
+        if let Some(expected) = expected_data_count {
+            if expected > 0 && !saw_data_section {
+                return Err(WasmError::CompileError(format!(
+                    "datacount ({expected}) declared but data section is missing"
+                )));
+            }
         }
 
         if defined_functions.len() != defined_func_type_indices.len() {
@@ -2043,6 +2098,30 @@ impl WasmInstance {
             });
         }
 
+        // Enforce aggregate defined table & memory budgets before allocating any resource.
+        let mut total_defined_table_elems: u64 = 0;
+        for def_tab in &module.defined_tables {
+            total_defined_table_elems = total_defined_table_elems
+                .checked_add(def_tab.limits.initial as u64)
+                .ok_or_else(|| WasmError::RangeError("aggregate table elements overflow".to_string()))?;
+            if total_defined_table_elems > MAX_INSTANCE_TABLE_ELEMENTS {
+                return Err(WasmError::RangeError(format!(
+                    "aggregate table initial elements {total_defined_table_elems} exceeds MAX_INSTANCE_TABLE_ELEMENTS ({MAX_INSTANCE_TABLE_ELEMENTS})"
+                )));
+            }
+        }
+        let mut total_defined_mem_pages: u64 = 0;
+        for def_mem in &module.defined_memories {
+            total_defined_mem_pages = total_defined_mem_pages
+                .checked_add(def_mem.limits.initial as u64)
+                .ok_or_else(|| WasmError::RangeError("aggregate memory pages overflow".to_string()))?;
+            if total_defined_mem_pages > MAX_INSTANCE_MEMORY_PAGES {
+                return Err(WasmError::RangeError(format!(
+                    "aggregate memory initial pages {total_defined_mem_pages} exceeds MAX_INSTANCE_MEMORY_PAGES ({MAX_INSTANCE_MEMORY_PAGES})"
+                )));
+            }
+        }
+
         for def_tab in &module.defined_tables {
             let tab = WasmTable::new(TableDescriptor {
                 element: def_tab.element,
@@ -2209,7 +2288,7 @@ impl WasmInstance {
         let mut active_locals: usize = 0;
         let mut frames: Vec<CallFrame> = Vec::new();
 
-        let initial = self.prepare_call(func_idx, args, &mut active_locals)?;
+        let initial = self.prepare_call(func_idx, args, &mut remaining_steps, &mut active_locals)?;
         match initial {
             PreparedCall::Done(results) => Ok(results),
             PreparedCall::Frame(frame) => {
@@ -2223,6 +2302,7 @@ impl WasmInstance {
         &self,
         func_idx: u32,
         args: &[WasmValue],
+        remaining_steps: &mut u64,
         active_locals: &mut usize,
     ) -> Result<PreparedCall, WasmError> {
         let func = self.functions.get(func_idx as usize).ok_or_else(|| {
@@ -2248,6 +2328,10 @@ impl WasmInstance {
 
         match func {
             InstanceFunction::Imported(hf) => {
+                let step_cost = 1u64.saturating_add(args.len() as u64);
+                *remaining_steps = remaining_steps.checked_sub(step_cost).ok_or_else(|| {
+                    WasmError::RuntimeError("wasm trap: instruction budget exceeded".to_string())
+                })?;
                 let results = (hf.callback)(args)?;
                 validate_results(&results, &hf.signature)?;
                 Ok(PreparedCall::Done(results))
@@ -2280,6 +2364,12 @@ impl WasmInstance {
                         "wasm trap: local memory budget exhausted".to_string(),
                     ));
                 }
+
+                // Charge instruction budget for frame setup & zero-initialization BEFORE allocating.
+                let step_cost = 1u64.saturating_add(frame_locals as u64);
+                *remaining_steps = remaining_steps.checked_sub(step_cost).ok_or_else(|| {
+                    WasmError::RuntimeError("wasm trap: instruction budget exceeded".to_string())
+                })?;
 
                 let mut locals = Vec::new();
                 locals.try_reserve_exact(frame_locals).map_err(|_| {
@@ -2529,7 +2619,7 @@ impl WasmInstance {
                         "wasm trap: call stack exhausted".to_string(),
                     ));
                 }
-                match self.prepare_call(callee, &call_args, active_locals)? {
+                match self.prepare_call(callee, &call_args, remaining_steps, active_locals)? {
                     PreparedCall::Done(results) => {
                         if let Some(caller) = frames.last_mut() {
                             for v in results {
