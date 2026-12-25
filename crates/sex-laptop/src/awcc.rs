@@ -301,6 +301,38 @@ pub fn steer(inv: &Inventory, r: &Reading, last: &[u8]) -> [u8; MAX_RESOURCES] {
     out
 }
 
+/// Full speed when the boost is not enough. On the x17 a boost of 255 over the balanced
+/// curve reaches about 4,500 rpm while G-Mode's own table runs the same fans at 5,000 to
+/// 5,400 (v646/v647). So when every fan already has the full boost and the hottest of CPU
+/// and GPU stays at [`RESCUE_ENTER_C`] or above for [`RESCUE_READS`] readings in a row, we
+/// lend the fans to the firmware's G-Mode table, and go back to the profile we left once it
+/// is down to [`RESCUE_LEAVE_C`]. Both are the firmware's own profiles, so its protection
+/// stays in charge throughout.
+pub const RESCUE_ENTER_C: u8 = 96;
+pub const RESCUE_LEAVE_C: u8 = 82;
+pub const RESCUE_READS: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rescue { Stay, Enter, Leave, Forget }
+
+/// What to do now. `from` is the profile we left for G-Mode (None when not rescuing),
+/// `hot_reads` counts readings at or above the entry temperature (updated here).
+/// `Forget`: someone else changed the profile while we were rescuing; leave it as it is.
+pub fn rescue(inv: &Inventory, r: &Reading, boost: &[u8], from: Option<u8>, hot_reads: &mut u8) -> Rescue {
+    let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
+    let hottest = temp(0x01).max(temp(0x06));
+    if from.is_some() {
+        *hot_reads = 0;
+        if r.profile.and_then(kind) != Some(Kind::GMode) { return Rescue::Forget; }
+        // A missing reading keeps G-Mode: the loud side is the safe side.
+        return if hottest.is_some_and(|c| c <= RESCUE_LEAVE_C) { Rescue::Leave } else { Rescue::Stay };
+    }
+    let full = inv.fan_count > 0 && boost.iter().take(inv.fan_count).all(|b| *b == u8::MAX);
+    if !steers(r.profile) || !full || !hottest.is_some_and(|c| c >= RESCUE_ENTER_C) { *hot_reads = 0; return Rescue::Stay; }
+    *hot_reads = hot_reads.saturating_add(1);
+    if *hot_reads >= RESCUE_READS { *hot_reads = 0; Rescue::Enter } else { Rescue::Stay }
+}
+
 #[cfg(test)]
 pub mod fake {
     //! A pretend x17 R1 controller: two fans (CPU, GPU), three sensors, four profiles.
@@ -440,6 +472,40 @@ mod tests {
         assert_eq!(STEER_CPU.raw(89), 255);
         assert_eq!(STEER_CPU.raw(100), 255);
         for c in 0..=125u8 { assert!(STEER_CPU.raw(c) <= STEER_CPU.raw(c.saturating_add(1))); }
+    }
+
+    #[test]
+    fn rescue_enters_gmode_only_at_full_boost_and_leaves_when_cool() {
+        let mut fw = fake::X17::default();
+        let inv = probe(&mut fw).unwrap();
+        let mut r = read(&mut fw, &inv);
+        let mut n = 0;
+        r.celsius[0] = Some(98);
+        // Not every fan at 255 yet: stay.
+        for _ in 0..10 { assert_eq!(rescue(&inv, &r, &[255, 224], None, &mut n), Rescue::Stay); }
+        // Full boost: G-Mode after RESCUE_READS readings, and not before.
+        for _ in 1..RESCUE_READS { assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n), Rescue::Stay); }
+        assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n), Rescue::Enter);
+        // One cool reading in between starts the count again.
+        for _ in 1..RESCUE_READS { rescue(&inv, &r, &[255, 255], None, &mut n); }
+        r.celsius[0] = Some(90);
+        assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n), Rescue::Stay);
+        assert_eq!(n, 0);
+        // In G-Mode: stay while hot or unread, leave at RESCUE_LEAVE_C.
+        r.profile = Some(PROFILE_GMODE);
+        let from = Some(PROFILE_USTT_BALANCED);
+        r.celsius[0] = Some(90);
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n), Rescue::Stay);
+        r.celsius[0] = None; r.celsius[1] = None;
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n), Rescue::Stay);
+        r.celsius[0] = Some(RESCUE_LEAVE_C); r.celsius[1] = Some(60);
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n), Rescue::Leave);
+        // Someone picked quiet meanwhile: forget, don't switch back.
+        r.profile = Some(PROFILE_USTT_QUIET);
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n), Rescue::Forget);
+        // Quiet itself never rescues.
+        r.celsius[0] = Some(100);
+        for _ in 0..10 { assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n), Rescue::Stay); }
     }
 
     #[test]

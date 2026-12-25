@@ -66,7 +66,9 @@ impl awcc::Firmware for Wmax<'_> {
 /// The Alienware fan controller, when the machine has one.
 pub struct Awcc { dev: AmlName, method: [u8; 4], pub inventory: awcc::Inventory, pub last: awcc::Reading, reads: u32,
     /// The boost each fan has now (written by [`Awcc::steer`]).
-    boost: [u8; awcc::MAX_RESOURCES] }
+    boost: [u8; awcc::MAX_RESOURCES],
+    /// The profile we left for G-Mode's fan table (`awcc::rescue`), and the hot readings so far.
+    rescued_from: Option<u8>, hot_reads: u8 }
 
 impl Awcc {
     pub fn find(aml: &Aml, devices: &[Device]) -> Option<Self> {
@@ -91,7 +93,7 @@ impl Awcc {
         for p in inventory.profiles() {
             serial_println!("[sexacpi.awcc.profile] id={:#04x} kind={}", p, awcc::kind(*p).map_or("unknown", awcc::kind_name));
         }
-        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES] })
+        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from: None, hot_reads: 0 })
     }
 
     fn fw<'a>(&'a self, aml: &'a Aml) -> Wmax<'a> { Wmax { aml, dev: &self.dev, method: self.method } }
@@ -112,6 +114,37 @@ impl Awcc {
         }
         self.last = r;
         self.steer(aml);
+        self.rescue(aml);
+    }
+
+    /// Full fan speed when the full boost is not enough: G-Mode's own fan table while it
+    /// stays very hot, then back to the profile that was on (`awcc::rescue`).
+    fn rescue(&mut self, aml: &Aml) {
+        let inv = self.inventory;
+        let act = awcc::rescue(&inv, &self.last, &self.boost, self.rescued_from, &mut self.hot_reads);
+        let celsius = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|k| self.last.celsius[k]).map_or(-1, |c| c as i32);
+        let (cpu, gpu, rpm) = (celsius(0x01), celsius(0x06), self.last.rpm[0].map_or(-1, |v| v as i32));
+        match act {
+            awcc::Rescue::Stay => {}
+            awcc::Rescue::Forget => {
+                serial_println!("[sexacpi.awcc.rescue] step=forget profile={} cpu={} gpu={}", self.last.profile.and_then(awcc::kind).map_or("unknown", awcc::kind_name), cpu, gpu);
+                self.rescued_from = None;
+            }
+            awcc::Rescue::Enter => {
+                let Some(from) = self.last.profile else { return };
+                let gmode = inv.profiles().iter().copied().find(|&p| awcc::kind(p) == Some(awcc::Kind::GMode)).unwrap_or(awcc::PROFILE_GMODE);
+                let ok = awcc::activate(&mut self.fw(aml), &inv, gmode);
+                serial_println!("[sexacpi.awcc.rescue] step=enter from={} cpu={} gpu={} rpm={} ok={}", awcc::kind(from).map_or("unknown", awcc::kind_name), cpu, gpu, rpm, ok as u8);
+                if ok { self.rescued_from = Some(from); self.reads = 0; }
+            }
+            awcc::Rescue::Leave => {
+                let Some(from) = self.rescued_from else { return };
+                let ok = awcc::activate(&mut self.fw(aml), &inv, from);
+                serial_println!("[sexacpi.awcc.rescue] step=leave to={} cpu={} gpu={} rpm={} ok={}", awcc::kind(from).map_or("unknown", awcc::kind_name), cpu, gpu, rpm, ok as u8);
+                // A refused switch back is tried again on the next reading.
+                if ok { self.rescued_from = None; self.reads = 0; }
+            }
+        }
     }
 
     /// Speeds the fans up earlier than the balanced firmware curve does (`awcc::steer`):
@@ -138,6 +171,7 @@ impl Awcc {
             return;
         };
         let inv = self.inventory;
+        self.rescued_from = None;
         let ok = awcc::activate(&mut self.fw(aml), &inv, id);
         serial_println!("[sexacpi.awcc.set] desktop={} firmware={:#04x} kind={} ok={}", p.name(), id, awcc::kind(id).map_or("unknown", awcc::kind_name), ok as u8);
     }
@@ -151,6 +185,7 @@ impl Awcc {
             return;
         };
         let inv = self.inventory;
+        self.rescued_from = None;
         let ok = awcc::activate(&mut self.fw(aml), &inv, id);
         serial_println!("[sexacpi.awcc.set] kind={} firmware={:#04x} ok={}", awcc::kind_name(wanted), id, ok as u8);
         self.reads = 0;
