@@ -134,9 +134,13 @@ pub struct Cell {
     /// Host memory lent into the cell, and where the next loan goes.
     lent: Vec<Lent>,
     next_lend: (u64, u64),
-    /// Loans taken back: (host, pages, gpa, write). The same host memory lent again
-    /// gets its old guest-physical address, which the host's VM still maps.
-    unlent: Vec<(u64, u64, u64, bool)>,
+    /// Loans taken back: (host, pages, gpa, write, va). The same host memory lent again
+    /// gets its old guest-physical address, which the host's VM still maps, and its old
+    /// guest address, whose page tables exist already: a buffer mapped anew for every
+    /// frame would otherwise use up the cell's RAM with page tables.
+    unlent: Vec<(u64, u64, u64, bool, u64)>,
+    /// Guest address ranges of forgotten loans, for loans of the same size: (va, pages).
+    free_lend: Vec<(u64, u64)>,
 }
 
 fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool { a < b + blen && b < a + alen }
@@ -145,7 +149,7 @@ impl Cell {
     /// A cell over `ram`, with the ring-0 pieces in place.
     pub fn new(ram: Ram) -> Result<Cell, Error> {
         let lend_gpa = LEND_GPA.max(ram.len().next_multiple_of(1 << 30));
-        let mut c = Cell { ram, next_gpa: PAGE, guest_root: 0, maps: Vec::new(), reserved: Vec::new(), lent: Vec::new(), next_lend: (LEND_VA, lend_gpa), unlent: Vec::new() };
+        let mut c = Cell { ram, next_gpa: PAGE, guest_root: 0, maps: Vec::new(), reserved: Vec::new(), lent: Vec::new(), next_lend: (LEND_VA, lend_gpa), unlent: Vec::new(), free_lend: Vec::new() };
         c.guest_root = c.page()?;
         c.build_system()?;
         Ok(c)
@@ -250,7 +254,8 @@ impl Cell {
     /// Lets user code in the cell reach `pages` pages of the host program at `host`
     /// (page-aligned; memory outside the cell's RAM, such as a buffer a host driver
     /// mapped). Returns the guest address. The pages get a guest-physical address above
-    /// the RAM and a guest address of their own; neither is used again. The program that
+    /// the RAM and a guest address of their own; the same memory lent again gets both
+    /// back. The program that
     /// runs the cell must lend the pages to the VM at `Lent::gpa` before the next entry
     /// (`lent` lists them; on SexOS `vm::lend`, on KVM a memory region). The cell's own
     /// `read` and `write` do not reach lent memory: the host has it at `Lent::host`.
@@ -260,8 +265,19 @@ impl Cell {
         if pages == 0 || host % PAGE != 0 { return Err(Error::BadRange); }
         // Memory that was lent before (a buffer mapped again each frame) keeps its
         // guest-physical address: the host has nothing new to give its VM.
-        let again = self.unlent.iter().position(|&(h, n, _, w)| h == host && n == pages && w == write);
-        if let Some(i) = again { gpa = self.unlent.swap_remove(i).2; }
+        let again = self.unlent.iter().position(|&(h, n, _, w, _)| h == host && n == pages && w == write);
+        // Its old guest address too, or one a forgotten loan of this size had, if the
+        // program was given nothing there in the meantime.
+        let mut old_va = None;
+        if let Some(i) = again {
+            let u = self.unlent.swap_remove(i);
+            gpa = u.2;
+            old_va = Some(u.4);
+        } else if let Some(i) = self.free_lend.iter().position(|&(_, n)| n == pages) {
+            old_va = Some(self.free_lend.swap_remove(i).0);
+        }
+        let reused = old_va.filter(|&v| !self.is_taken(v, bytes));
+        if let Some(v) = reused { va = v; }
         // The range above LEND_VA is the loans' by convention only: step over anything
         // the program was given there in the meantime.
         while va.checked_add(bytes).is_some_and(|end| end <= USER_TOP + 1) && self.is_taken(va, bytes) { va += 16 * PAGE; }
@@ -274,7 +290,7 @@ impl Cell {
         }
         self.lent.push(Lent { va, pages, gpa, host, write });
         // A guard page between loans, in both address spaces.
-        self.next_lend = (end + PAGE, if again.is_some() { self.next_lend.1 } else { gpa + bytes + PAGE });
+        self.next_lend = (if reused.is_some() { self.next_lend.0 } else { end + PAGE }, if again.is_some() { self.next_lend.1 } else { gpa + bytes + PAGE });
         Ok(va)
     }
 
@@ -286,10 +302,13 @@ impl Cell {
         for p in 0..l.pages {
             if let Ok(slot) = self.pte(l.va + p * PAGE) { let _ = self.ram.write_u64(slot, 0); }
         }
-        // Remembered for `lend`; past a bound the oldest is forgotten (its address is
-        // then never used again).
-        if self.unlent.len() == 4096 { self.unlent.remove(0); }
-        self.unlent.push((l.host, l.pages, l.gpa, l.write));
+        // Remembered for `lend`; past a bound the oldest is forgotten, and its guest
+        // address serves a later loan of the same size.
+        if self.unlent.len() == 4096 {
+            let old = self.unlent.remove(0);
+            if self.free_lend.len() < 4096 { self.free_lend.push((old.4, old.1)); }
+        }
+        self.unlent.push((l.host, l.pages, l.gpa, l.write, l.va));
         Some(l)
     }
 
@@ -575,6 +594,39 @@ mod tests {
         assert_eq!(port[0], 0xFF, "bitmap terminator");
     }
 
+    // A game maps a 20 MiB buffer anew for every frame: after 27,000 frames the page
+    // tables for ever new guest addresses had used up the cell's RAM (Doom on the x17).
+    #[test]
+    fn lending_the_same_memory_over_and_over_uses_no_more_of_the_cells_ram() {
+        let mut c = cell();
+        let first = c.lend(0x7000_0000, 5120, true).unwrap();
+        assert!(c.unlend(first).is_some());
+        let free = c.free_bytes();
+        for _ in 0..3_000 {
+            let va = c.lend(0x7000_0000, 5120, true).unwrap();
+            assert_eq!(va, first);
+            assert!(c.unlend(va).is_some());
+        }
+        assert_eq!(c.free_bytes(), free);
+        // Forgotten loans (more than the list remembers) leave their addresses to
+        // later loans of their size.
+        for i in 0..10_000u64 {
+            let va = c.lend(0x1_0000_0000 + i * 0x10_0000, 16, false).unwrap();
+            assert!(c.unlend(va).is_some());
+        }
+        let free = c.free_bytes();
+        for i in 10_000..30_000u64 {
+            let va = c.lend(0x1_0000_0000 + i * 0x10_0000, 16, false).unwrap();
+            assert!(c.unlend(va).is_some());
+        }
+        assert_eq!(c.free_bytes(), free);
+        // An address the program was given in the meantime is not handed out again.
+        let va = c.lend(0x7000_0000, 5120, true).unwrap();
+        assert!(c.unlend(va).is_some());
+        c.reserve(va, PAGE).unwrap();
+        assert_ne!(c.lend(0x7000_0000, 5120, true).unwrap(), va);
+    }
+
     #[test]
     fn memory_lent_again_keeps_its_guest_physical_address() {
         let mut c = cell();
@@ -583,7 +635,7 @@ mod tests {
         assert!(c.unlend(a).is_some() && c.lent().is_empty());
         let other = c.lend(0x7100_0000, 4, true).unwrap();
         let again = c.lend(0x7000_0000, 4, true).unwrap();
-        assert!(again != a && again != other, "a new guest address each time");
+        assert!(again == a && again != other, "the same memory: the guest address it had");
         assert!(c.lent()[0].gpa > first, "other memory: a new guest-physical address");
         assert_eq!(c.lent()[1].gpa, first, "the same memory: the one it had");
         // A different size or right is a different loan.
