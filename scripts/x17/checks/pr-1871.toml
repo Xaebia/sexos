@@ -8,6 +8,13 @@ proof = "P3"
 send = "hw sexacpi.awcc.fans"
 wait = 6
 expect = ['\[sexacpi\.awcc\.fans\] mode=cool70 asleep=1', '\[sexacpi\.awcc\.fans\] mode=cool70 asleep=0']
+
+# asleep: the balanced fan table, the person's own profile back on wake (from performance)
+[[step]]
+send = "hw sexacpi.awcc.set"
+wait = 6
+expect = ['why=sleep enter=1 ok=1', 'why=sleep enter=0 ok=1']
+forbid = ['(?i)panic']
 forbid = ['(?i)panic']
 
 [[step]]

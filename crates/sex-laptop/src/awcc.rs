@@ -360,13 +360,28 @@ fn boosts(mode: Fans, profile: Option<u8>) -> bool {
     if mode == Fans::Firmware { steers(profile) } else { !quiet_on_purpose(profile) }
 }
 
-/// Asleep, the floor drops only while CPU and GPU are both below this (a missing reading
-/// keeps it).
-pub const SLEEP_QUIET_BELOW_C: u8 = 50;
+/// Asleep, the floor goes at sleep entry, comes back once CPU or GPU reaches
+/// `SLEEP_FLOOR_ON_C` and goes again below `SLEEP_FLOOR_OFF_C` (v660: a single 50 °C
+/// threshold flipped it every reading at 49-50 °C). A missing reading brings it back.
+pub const SLEEP_FLOOR_ON_C: u8 = 60;
+pub const SLEEP_FLOOR_OFF_C: u8 = 52;
 
-/// [`steer`] for a fan mode: the floor, then the mode's curves above it. While the machine
-/// sleeps (`asleep`) there is no floor: the curves still answer heat (a closed lid with
-/// something still running), but a cool machine is left quiet.
+/// Whether the floor holds while asleep, given the hotter of CPU and GPU and whether it held.
+pub fn sleep_floor(hottest: Option<u8>, on: bool) -> bool {
+    match hottest {
+        None => true,
+        Some(c) => c >= SLEEP_FLOOR_ON_C || (on && c >= SLEEP_FLOOR_OFF_C),
+    }
+}
+
+/// The hotter of CPU and GPU.
+pub fn hottest(inv: &Inventory, r: &Reading) -> Option<u8> {
+    let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
+    temp(0x01).max(temp(0x06))
+}
+
+/// [`steer`] for a fan mode: the floor, then the mode's curves above it. `asleep`: no
+/// floor (see [`sleep_floor`] for when sexacpi asks for that); the curves still answer heat.
 pub fn steer_fans(inv: &Inventory, r: &Reading, last: &[u8], mode: Fans, asleep: bool) -> [u8; MAX_RESOURCES] {
     if mode == Fans::Firmware { return steer(inv, r, last); }
     let mut out = [0u8; MAX_RESOURCES];
@@ -375,7 +390,7 @@ pub fn steer_fans(inv: &Inventory, r: &Reading, last: &[u8], mode: Fans, asleep:
     let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
     for (i, _) in inv.fans().iter().enumerate() {
         let hold = last.get(i).copied().unwrap_or(0);
-        out[i] = curve_with_hold(temp(0x01), cpu, hold).max(curve_with_hold(temp(0x06), gpu, hold)).max(if asleep && temp(0x01).max(temp(0x06)).is_some_and(|c| c < SLEEP_QUIET_BELOW_C) { 0 } else { mode.floor() });
+        out[i] = curve_with_hold(temp(0x01), cpu, hold).max(curve_with_hold(temp(0x06), gpu, hold)).max(if asleep { 0 } else { mode.floor() });
     }
     out
 }
@@ -618,12 +633,15 @@ mod tests {
         // Asleep: no floor, but heat still drives them.
         r.celsius[0] = Some(40); r.celsius[1] = Some(40);
         assert_eq!(steer_fans(&inv, &r, &[128, 128], Fans::Cool70, true)[0], 0);
-        r.celsius[0] = Some(52);
-        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, true)[0], 128);
         r.celsius[0] = Some(80);
         assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, true)[0], 255);
-        r.celsius[0] = None; r.celsius[1] = None;
-        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, true)[0], 128);
+        // The sleep floor: on at 60, off below 52, no flipping at 49/50 (v660).
+        assert!(!sleep_floor(Some(54), false));
+        assert!(!sleep_floor(Some(59), false));
+        assert!(sleep_floor(Some(60), false));
+        assert!(sleep_floor(Some(52), true));
+        assert!(!sleep_floor(Some(51), true));
+        assert!(sleep_floor(None, false));
     }
 
     #[test]
