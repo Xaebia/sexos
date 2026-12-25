@@ -837,8 +837,7 @@ pub extern "C" fn _start() -> ! {
             let mut ns = [0; 2];
             let mut struck = 0;
             for (ns, sky) in ns.iter_mut().zip([0, 8]) {
-                let p = sex_satin::rays_check::picture(dev, 1024, sky, false)?;
-                *ns = p.ns;
+                let p = sex_satin::rays_check::picture(dev, 1024, sky, false, &mut |t| { *ns = t; false })?;
                 struck = p.pixels.iter().filter(|p| **p >> 24 != 0).count() as u64;
             }
             Ok((wrong, ns, struck))
@@ -961,8 +960,7 @@ pub extern "C" fn _start() -> ! {
                     let mut ns = [0; 2];
                     let mut struck = 0;
                     for (ns, sky) in ns.iter_mut().zip([0, 8]) {
-                        let p = sex_satin::rays_check::picture(dev, 1024, sky, on_cores)?;
-                        *ns = p.ns;
+                        let p = sex_satin::rays_check::picture(dev, 1024, sky, on_cores, &mut |t| { *ns = t; false })?;
                         struck = p.pixels.iter().filter(|p| **p >> 24 != 0).count() as u64;
                     }
                     Ok((ns, struck))
@@ -973,7 +971,9 @@ pub extern "C" fn _start() -> ! {
                 for (kind, name) in ["past", "camera", "scattered_first", "scattered_nearest"].iter().enumerate() {
                     let ((ns, hits), why) = on_device(&mut gpu, "satin_ray_cores", LOCAL_AREA_BYTES, |dev| {
                         if own { dev.add_local(OWN_VA, LOCAL_AREA_BYTES)?; }
-                        sex_satin::rays_check::speed(dev, 1024, kind as u32, on_cores)
+                        let mut ns = 0;
+                        let hits = sex_satin::rays_check::speed(dev, 1024, kind as u32, on_cores, &mut |t| { ns = t; false })?;
+                        Ok((ns, hits.into_iter().map(u64::from).sum::<u64>()))
                     });
                     let rays = (1024 * 1024 * sex_satin::rays_check::RAYS_EACH) as u64;
                     sex_pdx::serial_record!("[bobbinsuite] cores round={} on_cores={} own_memory={} speed={} hits={} us={} mrays_per_s={} error={}",
@@ -1010,7 +1010,9 @@ pub extern "C" fn _start() -> ! {
                     for (k, name) in ["texture", "model"].iter().enumerate() {
                         let ((ns, sum), why) = on_device(&mut gpu, "satin_own_memory", LOCAL_AREA_BYTES, |dev| {
                             if own { put(dev)?; }
-                            if k == 0 { sex_satin::place_check::textures(dev, 1024) } else { sex_satin::place_check::model(dev, 1024, 128) }
+                            let mut ns = 0;
+                            let left = if k == 0 { sex_satin::place_check::textures(dev, 1024, &mut |t| { ns = t; false })? } else { sex_satin::place_check::model(dev, 1024, 128, &mut |t| { ns = t; false })? };
+                            Ok((ns, sex_satin::place_check::sum(left.into_iter())))
                         });
                         let same = *sums[k].get_or_insert(sum) == sum;
                         sex_pdx::serial_record!("[bobbinsuite] own_memory round={} own={} {} us={} sum={:#x} same={} error={}", round, own, name, ns / 1000, sum, same, why);

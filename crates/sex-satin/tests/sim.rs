@@ -2285,13 +2285,13 @@ fn textures_and_models_are_the_same_in_either_memory() {
             dev.add_local(VA + (4 << 20), 4 << 20).unwrap();
         }
         let used = dev.used();
-        let sums = (sex_satin::place_check::textures(&mut dev, 32).unwrap().1, sex_satin::place_check::model(&mut dev, 32, 8).unwrap().1);
+        let sums = (sex_satin::place_check::textures(&mut dev, 32, &mut |_| false).unwrap(), sex_satin::place_check::model(&mut dev, 32, 8, &mut |_| false).unwrap());
         // The first image brings the header and sampler pools.
         assert!(dev.used() - used <= 1 << 20);
         sums
     });
     assert_eq!(host, own);
-    assert!(host.0 != 0 && host.1 != 0);
+    assert!([&host.0, &host.1].iter().all(|w| w.iter().any(|&w| w != 0)));
 }
 
 /// The rays that time the GPU hit the same things in software and on the cores.
@@ -2300,7 +2300,7 @@ fn timed_rays_agree() {
     let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
     let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
     for kind in 0..4 {
-        let [soft, cores] = [false, true].map(|on| sex_satin::rays_check::speed(&mut dev, 16, kind, on).unwrap().1);
+        let [soft, cores] = [false, true].map(|on| sex_satin::rays_check::speed(&mut dev, 16, kind, on, &mut |_| false).unwrap().iter().sum::<u32>());
         assert_eq!(soft == 0, kind == 0, "kind {kind}: {soft}");
         assert!(soft.abs_diff(cores) <= 2, "kind {kind}: {soft} and {cores}");
     }
@@ -2312,8 +2312,8 @@ fn rays_draw_a_picture() {
     let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
     let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
     let size = std::env::var("RAY_PICTURE_SIZE").map_or(48, |s| s.parse().unwrap());
-    let p = sex_satin::rays_check::picture(&mut dev, size, 4, false).unwrap();
-    let cores = sex_satin::rays_check::picture(&mut dev, size, 4, true).unwrap();
+    let p = sex_satin::rays_check::picture(&mut dev, size, 4, false, &mut |_| false).unwrap();
+    let cores = sex_satin::rays_check::picture(&mut dev, size, 4, true, &mut |_| false).unwrap();
     // Rounding may send a ray past the other side of an edge.
     let other = p.pixels.iter().zip(&cores.pixels).filter(|(a, b)| a.to_le_bytes().iter().zip(b.to_le_bytes()).any(|(a, b)| a.abs_diff(b) > 8)).count();
     assert!(other * 100 <= p.pixels.len(), "{other} pixels differ");

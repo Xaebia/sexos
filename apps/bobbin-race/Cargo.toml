@@ -1,0 +1,27 @@
+[package]
+name = "bobbin-race"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "The same shaders and scenes through Bobbin and Satin or through Vulkan (NVK), timed the same way"
+
+[workspace]
+
+[dependencies]
+sex-bobbin = { path = "../../crates/sex-bobbin" }
+sex-satin = { path = "../../crates/sex-satin" }
+ash = { path = "../../vendor/ash-0.38.0", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_os = "hermit"))'.dependencies]
+ash = { path = "../../vendor/ash-0.38.0", default-features = false, features = ["std", "loaded"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }
+sex-libc = { path = "../../crates/sex-libc" }
+sex-app = { path = "../../crates/sex-app", default-features = false }
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-satin-v3 = { path = "../../crates/sex-satin-v3" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
