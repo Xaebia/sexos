@@ -54,13 +54,7 @@ enum sexos_nvk3_op {
  * command buffers (fetched ahead) or words both watch during a batch. Only
  * with STATUS_CACHED_BINDS. */
 #define SEXOS_NVK3_BIND_CACHED      UINT32_C(0x100)
-
-/* status flags: the service keeps `completed` current by itself while work is
- * in flight, so a program may watch the page instead of calling WAIT_POINT.
- * After a long time without progress it still calls: only that call reports a
- * GPU fault. */
-#define SEXOS_NVK3_STATUS_LIVE      UINT32_C(1)
-/* The service knows BIND_CACHED; an older one loses the context over it. */
+/* Status page flag: the service knows BIND_CACHED; an older one loses the context over it. */
 #define SEXOS_NVK3_STATUS_CACHED_BINDS UINT32_C(2)
 
 /* status flags: the service keeps `completed` current by itself while work is
