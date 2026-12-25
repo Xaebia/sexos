@@ -499,13 +499,17 @@ fn half_math_compiles_and_goes_to_the_oracle() {
     save("half_math", &k);
 }
 
-/// Register spills: in 16 registers the float kernel keeps values in local memory, its
-/// QMD size covers every slot, and the code goes to the nvdisasm oracle.
+/// Register spills: in 16 registers `lang_buffer_vectors` keeps values in local
+/// memory, its QMD size covers every slot, and the code goes to the nvdisasm oracle.
+/// (`lang_float_math` got tight enough to fit in 16 regs by rematerializing constants.)
 #[test]
 fn spills_go_to_local_memory() {
     let opts = sex_bobbin::Options { max_regs: 16, ..Default::default() };
-    let k = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
-    save("lang_float_math_spilled", &k);
+    let no_spill = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
+    assert_eq!(no_spill.regs, 16);
+    assert_eq!(no_spill.local_bytes, 0, "float_math fits in 16 regs without spilling");
+    let k = sex_bobbin::compile_with(&sex_bobbin::samples::buffer_vectors(), &opts).unwrap();
+    save("lang_buffer_vectors_spilled", &k);
     assert_eq!(k.regs, 16);
     let (mut ldl, mut stl, mut top) = (0, 0, 0);
     for i in &k.code {
@@ -518,7 +522,63 @@ fn spills_go_to_local_memory() {
     assert!(ldl > 0 && stl > 0, "spill code");
     assert_eq!(k.local_bytes, top as u32, "local memory covers every slot");
     // The default limit never spills these kernels.
-    assert_eq!(compile(&sex_bobbin::samples::float_math()).unwrap().local_bytes, 0);
+    assert_eq!(compile(&sex_bobbin::samples::buffer_vectors()).unwrap().local_bytes, 0);
+}
+
+/// Regression gate for KM-2 register-pressure diet and Ampere's `maxR + 3 <= regs` rule
+/// (prevents dead-reg reservations in `imma.rs` and scheduler/hoist bloat in `lower.rs`).
+#[test]
+fn register_ceilings_and_ampere_padding_hold() {
+    use sex_bobbin::imma::{tile_mma, Mma};
+    use sex_bobbin::samples as s;
+    let check = |name: &str, k: &sex_bobbin::Kernel, max_regs: u32| {
+        assert_eq!(k.regs, sex_bobbin::sched::reg_count(&k.code), "{name}: regs drifts from sched::reg_count");
+        assert!(k.regs <= max_regs, "{name}: regs={} > ceiling {max_regs}", k.regs);
+        let body = k.code.iter().rposition(|i| matches!(i.op, sm86::Op::Exit)).unwrap() + 1;
+        let mut max_r = 0u32;
+        for ins in &k.code[..body] {
+            ins.op.regs(&mut |r, _, w| {
+                if r != sm86::RZ {
+                    max_r = max_r.max(r as u32 + w as u32 - 1);
+                }
+            });
+        }
+        assert!(max_r + 3 <= k.regs, "{name}: maxR={max_r} violates Ampere +2 padding for regs={}", k.regs);
+    };
+    check("imma_tile_k1", &tile_mma(Mma::S8, 1).unwrap(), 24);
+    for k in [2, 4, 8, 16] {
+        check("imma_tile", &tile_mma(Mma::S8, k).unwrap(), 32);
+    }
+    check("hmma_tile_k3", &tile_mma(Mma::F16, 3).unwrap(), 32);
+    let spv = |b: &[u8]| sex_bobbin::spirv::words_from_bytes(b).unwrap();
+    for (name, words, ceil) in [
+        ("lang_logic_select", s::logic_select(), 16),
+        ("lang_int_math", s::int_math(), 24),
+        ("lang_float_math", s::float_math(), 24),
+        ("lang_atomics", s::atomics(), 24),
+        ("lang_narrow_ints", s::narrow_ints(), 24),
+        ("lang_subgroups", s::subgroups(), 32),
+        ("lang_local_arrays", s::local_arrays(), 24),
+        ("lang_int64", s::int64_math(), 48),
+        ("lang_vector_index", s::vector_index(), 16),
+        ("lang_buffer_vectors", s::buffer_vectors(), 48),
+        ("image_sample", s::image_sample(), 40),
+        ("image_separate", s::image_separate(), 32),
+        ("image_store", s::image_store(), 32),
+        ("zebra_dequant_q4k", spv(include_bytes!("../../sex-satin/tests/zebra/dequant_q4k.spv")), 32),
+        ("zebra_matvec_q4k", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_q4k.spv")), 56),
+        ("zebra_matvec_q6k", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_q6k.spv")), 40),
+        ("zebra_matvec_a4", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_a4.spv")), 32),
+        ("zebra_matvec_affine", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_affine.spv")), 32),
+        ("zebra_attention", spv(include_bytes!("../../sex-satin/tests/zebra/attention.spv")), 24),
+    ] {
+        let k = compile(&words).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        check(name, &k, ceil);
+        if name == "lang_vector_index" {
+            let body = k.code.iter().rposition(|i| matches!(i.op, sm86::Op::Exit)).unwrap() + 1;
+            assert!(body <= 120, "{name}: demote_pred bloat returned ({body} ops)");
+        }
+    }
 }
 
 /// 64-bit integer pieces: each must give ptxas 13.5's own bits (from `add.s64`,
