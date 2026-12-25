@@ -11,3 +11,6 @@
 - Not changed: putting misplaced records back (`heal_step`), which old disks need once.
 - A first version allowed one step of 16 leaves every 250 ticks. Reads were fast again (x17 v657: 45 ms), but
   the check had not finished after 15 minutes. `[files.fs.scrub.progress]` now says how far it is.
+- It still stopped on v658: the fast replies answer and sleep in one call, and their own copy of the list of
+  waiting work lacked this check and the folder layout's move. Files slept until the next request with the
+  check unfinished. This was so before this change too. There is one list now (`work_waits!` in `trampoline.rs`).
