@@ -24,6 +24,45 @@ use hmac::{Hmac, Mac};
 use salsa20::Salsa20;
 use sha2::{Digest, Sha256, Sha512};
 
+use crate::{wipe, ZeroVec};
+
+struct ZeroArr<const N: usize>([u8; N]);
+impl<const N: usize> Drop for ZeroArr<N> {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+struct ZeroString(String);
+impl Drop for ZeroString {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: All-zero bytes are valid UTF-8, and `clear()` sets len to 0 immediately after.
+    unsafe { wipe(s.as_bytes_mut()) };
+    s.clear();
+}
+
+struct EntryVecGuard(Vec<KdbxEntry>);
+impl EntryVecGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn into_inner(mut self) -> Vec<KdbxEntry> {
+        core::mem::take(&mut self.0)
+    }
+}
+impl Drop for EntryVecGuard {
+    fn drop(&mut self) {
+        for e in &mut self.0 {
+            e.wipe_secrets();
+        }
+    }
+}
+
 pub const KDBX_SIG1: u32 = 0x9AA2_D903;
 pub const KDBX_SIG2: u32 = 0xB54B_FB67;
 pub const KDBX4_MAJOR: u16 = 4;
@@ -80,6 +119,11 @@ const VD_STR: u8 = 0x18;
 const VD_BYTES: u8 = 0x42;
 
 const MAX_ARGON2_MEMORY: u64 = 128 * 1024 * 1024;
+const MAX_ARGON2_ITERS: u64 = 128;
+const MAX_ARGON2_PARALLELISM: u32 = 64;
+/// Caps combined Argon2 memory * iterations to 1 GiB-passes (allows e.g. 64 MiB * 16 or 128 MiB * 8).
+const MAX_ARGON2_WORK: u64 = 1024 * 1024 * 1024;
+const MAX_KDF_SALT_LEN: usize = 1024;
 const MAX_AES_KDF_ROUNDS: u64 = 20_000_000;
 const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const HMAC_BLOCK_SIZE: usize = 1024 * 1024;
@@ -99,6 +143,15 @@ pub struct KdbxEntry {
     pub otp: String,
     pub kind: String,
     pub apps: String,
+}
+
+impl KdbxEntry {
+    /// Wipes sensitive fields (`password`, `otp`, `notes`) in place.
+    pub fn wipe_secrets(&mut self) {
+        wipe_string(&mut self.password);
+        wipe_string(&mut self.otp);
+        wipe_string(&mut self.notes);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,24 +174,44 @@ enum InnerCipher {
     ChaCha20(ChaCha20),
 }
 
+impl Drop for InnerCipher {
+    fn drop(&mut self) {
+        match self {
+            Self::Plain => {}
+            Self::Salsa20(c) => {
+                *c = Salsa20::new((&[0u8; 32]).into(), (&[0u8; 8]).into());
+                core::hint::black_box(c);
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            }
+            Self::ChaCha20(c) => {
+                *c = ChaCha20::new((&[0u8; 32]).into(), (&[0u8; 12]).into());
+                core::hint::black_box(c);
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 impl InnerCipher {
     fn from_id_and_key(id: u32, key: &[u8]) -> Result<Self, KdbxError> {
         match id {
             0 => Ok(Self::Plain),
             2 => {
-                let hashed = Sha256::digest(key);
-                let mut k = [0u8; 32];
-                k.copy_from_slice(&hashed);
+                let mut hashed = Sha256::digest(key);
+                let mut k = ZeroArr([0u8; 32]);
+                k.0.copy_from_slice(&hashed);
+                wipe(&mut hashed);
                 let iv = [0xE8, 0x30, 0x09, 0x4B, 0x97, 0x20, 0x5D, 0x2A];
-                Ok(Self::Salsa20(Salsa20::new((&k).into(), (&iv).into())))
+                Ok(Self::Salsa20(Salsa20::new((&k.0).into(), (&iv).into())))
             }
             3 => {
-                let hashed = Sha512::digest(key);
-                let mut k = [0u8; 32];
-                let mut n = [0u8; 12];
-                k.copy_from_slice(&hashed[0..32]);
-                n.copy_from_slice(&hashed[32..44]);
-                Ok(Self::ChaCha20(ChaCha20::new((&k).into(), (&n).into())))
+                let mut hashed = Sha512::digest(key);
+                let mut k = ZeroArr([0u8; 32]);
+                let mut n = ZeroArr([0u8; 12]);
+                k.0.copy_from_slice(&hashed[0..32]);
+                n.0.copy_from_slice(&hashed[32..44]);
+                wipe(&mut hashed);
+                Ok(Self::ChaCha20(ChaCha20::new((&k.0).into(), (&n.0).into())))
             }
             _ => Err(KdbxError::UnsupportedVersion),
         }
@@ -153,14 +226,14 @@ impl InnerCipher {
     }
 }
 
-enum KdfSpec {
+enum KdfSpec<'a> {
     Argon2 {
         algorithm: Algorithm,
         version: Version,
         memory_bytes: u64,
         iterations: u64,
         parallelism: u32,
-        salt: Vec<u8>,
+        salt: &'a [u8],
     },
     Aes {
         rounds: u64,
@@ -173,13 +246,22 @@ struct EntropyRng {
     counter: u64,
 }
 
+impl Drop for EntropyRng {
+    fn drop(&mut self) {
+        wipe(&mut self.key);
+    }
+}
+
 impl EntropyRng {
-    fn from_40(entropy: [u8; 40]) -> Self {
+    fn from_40(mut entropy: [u8; 40]) -> Self {
         let mut h = Sha256::new();
         h.update(&entropy);
         h.update(b"leeloo-kdbx4-rng");
+        wipe(&mut entropy);
+        let mut d = h.finalize();
         let mut key = [0u8; 32];
-        key.copy_from_slice(&h.finalize());
+        key.copy_from_slice(&d);
+        wipe(&mut d);
         Self { key, counter: 0 }
     }
 
@@ -190,9 +272,10 @@ impl EntropyRng {
             h.update(&self.key);
             h.update(&self.counter.to_le_bytes());
             self.counter += 1;
-            let blk = h.finalize();
+            let mut blk = h.finalize();
             let take = (out.len() - pos).min(32);
             out[pos..pos + take].copy_from_slice(&blk[..take]);
+            wipe(&mut blk);
             pos += take;
         }
     }
@@ -212,20 +295,22 @@ impl EntropyRng {
 pub fn encode_kdbx4(
     entries: &[KdbxEntry],
     passphrase: &str,
-    entropy40: [u8; 40],
+    mut entropy40: [u8; 40],
 ) -> Result<Vec<u8>, KdbxError> {
     if passphrase.is_empty() {
+        wipe(&mut entropy40);
         return Err(KdbxError::EmptyPassphrase);
     }
     let mut rng = EntropyRng::from_40(entropy40);
+    wipe(&mut entropy40);
     let mut master_seed = [0u8; 32];
     let mut kdf_salt = [0u8; 32];
     let mut outer_iv = [0u8; 16];
-    let mut inner_stream_key = [0u8; 64];
+    let mut inner_stream_key = ZeroArr([0u8; 64]);
     rng.fill(&mut master_seed);
     rng.fill(&mut kdf_salt);
     rng.fill(&mut outer_iv);
-    rng.fill(&mut inner_stream_key);
+    rng.fill(&mut inner_stream_key.0);
 
     // Build KDF VariantDictionary (Argon2id)
     let mut vd = Vec::with_capacity(128);
@@ -260,39 +345,43 @@ pub fn encode_kdbx4(
         memory_bytes: EXPORT_ARGON2_MEM_BYTES,
         iterations: EXPORT_ARGON2_ITERS,
         parallelism: EXPORT_ARGON2_PAR,
-        salt: kdf_salt.to_vec(),
+        salt: &kdf_salt,
     };
-    let transformed_key = derive_transformed_key(&kdf, &composite_key)?;
-    let master_key = derive_master_key(&master_seed, &transformed_key);
-    let hmac_key = derive_hmac_key(&master_seed, &transformed_key);
-    let header_hmac_key = derive_block_hmac_key(u64::MAX, &hmac_key);
-    let header_hmac = hmac_sha256(&header_hmac_key, &[&header]);
+    let transformed_key = derive_transformed_key(&kdf, &composite_key.0)?;
+    let master_key = derive_master_key(&master_seed, &transformed_key.0);
+    let hmac_key = derive_hmac_key(&master_seed, &transformed_key.0);
+    let header_hmac_key = derive_block_hmac_key(u64::MAX, &hmac_key.0);
+    let header_hmac = hmac_sha256(&header_hmac_key.0, &[&header]);
 
     // Inner cipher + XML payload
-    let mut inner_cipher = InnerCipher::from_id_and_key(3, &inner_stream_key)?;
-    let xml = build_xml(entries, &mut rng, Some(&mut inner_cipher));
+    let mut inner_cipher = InnerCipher::from_id_and_key(3, &inner_stream_key.0)?;
+    let xml = ZeroString(build_xml(entries, &mut rng, Some(&mut inner_cipher)));
 
-    let mut payload = Vec::with_capacity(96 + xml.len());
-    write_tlv(&mut payload, INNER_HEADER_RANDOM_STREAM_ID, &3u32.to_le_bytes());
-    write_tlv(&mut payload, INNER_HEADER_RANDOM_STREAM_KEY, &inner_stream_key);
-    write_tlv(&mut payload, INNER_HEADER_END, &[]);
-    payload.extend_from_slice(xml.as_bytes());
+    let mut payload = ZeroVec::with_capacity(96 + xml.0.len());
+    write_tlv(&mut payload.0, INNER_HEADER_RANDOM_STREAM_ID, &3u32.to_le_bytes());
+    write_tlv(&mut payload.0, INNER_HEADER_RANDOM_STREAM_KEY, &inner_stream_key.0);
+    write_tlv(&mut payload.0, INNER_HEADER_END, &[]);
+    payload.0.extend_from_slice(xml.0.as_bytes());
 
-    let compressed = gzip_compress(&payload);
-    let mut encrypted = vec![0u8; compressed.len() + 16];
-    let enc = cbc::Encryptor::<Aes256>::new_from_slices(&master_key, &outer_iv)
+    let compressed = gzip_compress(&payload.0);
+    let mut encrypted = vec![0u8; compressed.0.len() + 16];
+    let mut enc = cbc::Encryptor::<Aes256>::new_from_slices(&master_key.0, &outer_iv)
         .map_err(|_| KdbxError::InvalidFormat)?;
-    let ct_len = enc
-        .encrypt_padded_b2b::<Pkcs7>(&compressed, &mut encrypted)
-        .map_err(|_| KdbxError::InvalidFormat)?
-        .len();
+    let ct_res = enc
+        .encrypt_padded_b2b::<Pkcs7>(&compressed.0, &mut encrypted)
+        .map(|ct| ct.len());
+    // Overwrite AES-256 key schedule before dropping.
+    enc = cbc::Encryptor::<Aes256>::new_from_slices(&[0u8; 32], &[0u8; 16]).unwrap();
+    core::hint::black_box(&enc);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    let ct_len = ct_res.map_err(|_| KdbxError::InvalidFormat)?;
     encrypted.truncate(ct_len);
 
     let mut out = Vec::with_capacity(header.len() + 64 + encrypted.len() + 128);
     out.extend_from_slice(&header);
     out.extend_from_slice(&header_sha256);
     out.extend_from_slice(&header_hmac);
-    write_hmac_block_stream(&mut out, &encrypted, &hmac_key);
+    write_hmac_block_stream(&mut out, &encrypted, &hmac_key.0);
     Ok(out)
 }
 
@@ -320,19 +409,24 @@ pub fn decode_kdbx4(data: &[u8], passphrase: &str) -> Result<Vec<KdbxEntry>, Kdb
     let mut outer_cipher: Option<OuterCipher> = None;
     let mut gzip_compressed: Option<bool> = None;
     let mut master_seed: Option<[u8; 32]> = None;
-    let mut outer_iv: Option<Vec<u8>> = None;
-    let mut kdf_spec: Option<KdfSpec> = None;
+    let mut outer_iv: Option<&[u8]> = None;
+    let mut kdf_spec: Option<KdfSpec<'_>> = None;
 
     loop {
         let id = *data.get(pos).ok_or(KdbxError::InvalidFormat)?;
-        let len_bytes = data.get(pos + 1..pos + 5).ok_or(KdbxError::InvalidFormat)?;
+        let len_end = pos.checked_add(5).ok_or(KdbxError::InvalidFormat)?;
+        let len_bytes = data.get(pos + 1..len_end).ok_or(KdbxError::InvalidFormat)?;
         let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-        let val = data.get(pos + 5..pos + 5 + len).ok_or(KdbxError::InvalidFormat)?;
-        pos += 5 + len;
+        let val_end = len_end.checked_add(len).ok_or(KdbxError::InvalidFormat)?;
+        let val = data.get(len_end..val_end).ok_or(KdbxError::InvalidFormat)?;
+        pos = val_end;
         match id {
             HEADER_END => break,
             HEADER_COMMENT | HEADER_PUBLIC_CUSTOM_DATA => {}
             HEADER_OUTER_ENCRYPTION_ID => {
+                if outer_cipher.is_some() {
+                    return Err(KdbxError::InvalidFormat);
+                }
                 outer_cipher = Some(if val == CIPHER_AES256 {
                     OuterCipher::Aes256Cbc
                 } else if val == CIPHER_CHACHA20 {
@@ -342,7 +436,7 @@ pub fn decode_kdbx4(data: &[u8], passphrase: &str) -> Result<Vec<KdbxEntry>, Kdb
                 });
             }
             HEADER_COMPRESSION_ID => {
-                if val.len() != 4 {
+                if gzip_compressed.is_some() || val.len() != 4 {
                     return Err(KdbxError::InvalidFormat);
                 }
                 let cid = u32::from_le_bytes(val.try_into().unwrap());
@@ -353,15 +447,25 @@ pub fn decode_kdbx4(data: &[u8], passphrase: &str) -> Result<Vec<KdbxEntry>, Kdb
                 });
             }
             HEADER_MASTER_SEED => {
-                if val.len() != 32 {
+                if master_seed.is_some() || val.len() != 32 {
                     return Err(KdbxError::InvalidFormat);
                 }
                 let mut s = [0u8; 32];
                 s.copy_from_slice(val);
                 master_seed = Some(s);
             }
-            HEADER_ENCRYPTION_IV => outer_iv = Some(val.to_vec()),
-            HEADER_KDF_PARAMS => kdf_spec = Some(parse_kdf_vd(val)?),
+            HEADER_ENCRYPTION_IV => {
+                if outer_iv.is_some() {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                outer_iv = Some(val);
+            }
+            HEADER_KDF_PARAMS => {
+                if kdf_spec.is_some() {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                kdf_spec = Some(parse_kdf_vd(val)?);
+            }
             _ => return Err(KdbxError::InvalidFormat),
         }
     }
@@ -372,82 +476,109 @@ pub fn decode_kdbx4(data: &[u8], passphrase: &str) -> Result<Vec<KdbxEntry>, Kdb
     let outer_iv = outer_iv.ok_or(KdbxError::InvalidFormat)?;
     let kdf_spec = kdf_spec.ok_or(KdbxError::InvalidFormat)?;
 
-    let header_data = &data[..pos];
-    let header_sha256 = data.get(pos..pos + 32).ok_or(KdbxError::InvalidFormat)?;
-    let header_hmac = data.get(pos + 32..pos + 64).ok_or(KdbxError::InvalidFormat)?;
-    let block_stream = data.get(pos + 64..).ok_or(KdbxError::InvalidFormat)?;
+    // Validate IV length before spending KDF compute.
+    let expected_iv_len = match outer_cipher {
+        OuterCipher::Aes256Cbc => 16,
+        OuterCipher::ChaCha20 => 12,
+    };
+    if outer_iv.len() != expected_iv_len {
+        return Err(KdbxError::InvalidFormat);
+    }
 
-    if header_sha256 != Sha256::digest(header_data).as_slice() {
+    let header_data = &data[..pos];
+    let sha_end = pos.checked_add(32).ok_or(KdbxError::InvalidFormat)?;
+    let hmac_end = sha_end.checked_add(32).ok_or(KdbxError::InvalidFormat)?;
+    let header_sha256 = data.get(pos..sha_end).ok_or(KdbxError::InvalidFormat)?;
+    let header_hmac = data.get(sha_end..hmac_end).ok_or(KdbxError::InvalidFormat)?;
+    let block_stream = data.get(hmac_end..).ok_or(KdbxError::InvalidFormat)?;
+
+    if !ct_eq(header_sha256, Sha256::digest(header_data).as_slice()) {
         return Err(KdbxError::WrongPassphraseOrCorrupt);
     }
 
     let composite_key = composite_key_password(passphrase.as_bytes());
-    let transformed_key = derive_transformed_key(&kdf_spec, &composite_key)?;
-    let master_key = derive_master_key(&master_seed, &transformed_key);
-    let hmac_key = derive_hmac_key(&master_seed, &transformed_key);
-    let header_hmac_key = derive_block_hmac_key(u64::MAX, &hmac_key);
-    if !ct_eq(&hmac_sha256(&header_hmac_key, &[header_data]), header_hmac) {
+    let transformed_key = derive_transformed_key(&kdf_spec, &composite_key.0)?;
+    let master_key = derive_master_key(&master_seed, &transformed_key.0);
+    let hmac_key = derive_hmac_key(&master_seed, &transformed_key.0);
+    let header_hmac_key = derive_block_hmac_key(u64::MAX, &hmac_key.0);
+    if !ct_eq(&hmac_sha256(&header_hmac_key.0, &[header_data]), header_hmac) {
         return Err(KdbxError::WrongPassphraseOrCorrupt);
     }
 
-    let encrypted = read_hmac_block_stream(block_stream, &hmac_key)?;
+    let encrypted = read_hmac_block_stream(block_stream, &hmac_key.0)?;
     let compressed = match outer_cipher {
         OuterCipher::Aes256Cbc => {
-            if outer_iv.len() != 16 || encrypted.is_empty() {
+            if encrypted.is_empty() || encrypted.len() % 16 != 0 {
                 return Err(KdbxError::InvalidFormat);
             }
-            let dec = cbc::Decryptor::<Aes256>::new_from_slices(&master_key, &outer_iv)
+            let mut dec = cbc::Decryptor::<Aes256>::new_from_slices(&master_key.0, outer_iv)
                 .map_err(|_| KdbxError::InvalidFormat)?;
-            let mut out = vec![0u8; encrypted.len()];
-            let plain_len = dec
-                .decrypt_padded_b2b::<Pkcs7>(&encrypted, &mut out)
-                .map_err(|_| KdbxError::WrongPassphraseOrCorrupt)?
-                .len();
-            out.truncate(plain_len);
-            out
+            let mut buf = ZeroVec(encrypted);
+            let plain_res = dec.decrypt_padded::<Pkcs7>(&mut buf.0).map(|p| p.len());
+            // Overwrite AES-256 key schedule before dropping.
+            dec = cbc::Decryptor::<Aes256>::new_from_slices(&[0u8; 32], &[0u8; 16]).unwrap();
+            core::hint::black_box(&dec);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let plain_len = plain_res.map_err(|_| KdbxError::WrongPassphraseOrCorrupt)?;
+            wipe(&mut buf.0[plain_len..]);
+            buf.0.truncate(plain_len);
+            buf
         }
         OuterCipher::ChaCha20 => {
-            if outer_iv.len() != 12 {
-                return Err(KdbxError::InvalidFormat);
-            }
-            let mut buf = encrypted;
-            let mut c = ChaCha20::new_from_slices(&master_key, &outer_iv)
+            let mut buf = ZeroVec(encrypted);
+            let mut c = ChaCha20::new_from_slices(&master_key.0, outer_iv)
                 .map_err(|_| KdbxError::InvalidFormat)?;
-            c.apply_keystream(&mut buf);
+            c.apply_keystream(&mut buf.0);
+            c = ChaCha20::new((&[0u8; 32]).into(), (&[0u8; 12]).into());
+            core::hint::black_box(&c);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             buf
         }
     };
 
-    let payload = if gzip { gzip_decompress(&compressed)? } else { compressed };
+    let payload = if gzip { gzip_decompress(&compressed.0)? } else { compressed };
 
     // Parse KDBX4 inner header
     let mut ipos = 0usize;
     let mut inner_id: Option<u32> = None;
-    let mut inner_key: Option<Vec<u8>> = None;
+    let mut inner_key: Option<&[u8]> = None;
     loop {
-        let id = *payload.get(ipos).ok_or(KdbxError::InvalidFormat)?;
-        let len_bytes = payload.get(ipos + 1..ipos + 5).ok_or(KdbxError::InvalidFormat)?;
+        let id = *payload.0.get(ipos).ok_or(KdbxError::InvalidFormat)?;
+        let len_end = ipos.checked_add(5).ok_or(KdbxError::InvalidFormat)?;
+        let len_bytes = payload.0.get(ipos + 1..len_end).ok_or(KdbxError::InvalidFormat)?;
         let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-        let val = payload.get(ipos + 5..ipos + 5 + len).ok_or(KdbxError::InvalidFormat)?;
-        ipos += 5 + len;
+        let val_end = len_end.checked_add(len).ok_or(KdbxError::InvalidFormat)?;
+        let val = payload.0.get(len_end..val_end).ok_or(KdbxError::InvalidFormat)?;
+        ipos = val_end;
         match id {
             INNER_HEADER_END => break,
             INNER_HEADER_RANDOM_STREAM_ID => {
-                if val.len() != 4 {
+                if inner_id.is_some() || val.len() != 4 {
                     return Err(KdbxError::InvalidFormat);
                 }
                 inner_id = Some(u32::from_le_bytes(val.try_into().unwrap()));
             }
-            INNER_HEADER_RANDOM_STREAM_KEY => inner_key = Some(val.to_vec()),
+            INNER_HEADER_RANDOM_STREAM_KEY => {
+                if inner_key.is_some() {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                inner_key = Some(val);
+            }
             INNER_HEADER_BINARY_ATTACHMENTS => {}
             _ => return Err(KdbxError::InvalidFormat),
         }
     }
 
     let inner_id = inner_id.ok_or(KdbxError::InvalidFormat)?;
-    let inner_key = inner_key.unwrap_or_default();
-    let mut inner_cipher = InnerCipher::from_id_and_key(inner_id, &inner_key)?;
-    let xml = core::str::from_utf8(&payload[ipos..]).map_err(|_| KdbxError::InvalidFormat)?;
+    let inner_key = match inner_id {
+        0 => inner_key.unwrap_or(&[]),
+        _ => match inner_key {
+            Some(k) if !k.is_empty() => k,
+            _ => return Err(KdbxError::InvalidFormat),
+        },
+    };
+    let mut inner_cipher = InnerCipher::from_id_and_key(inner_id, inner_key)?;
+    let xml = core::str::from_utf8(&payload.0[ipos..]).map_err(|_| KdbxError::InvalidFormat)?;
     decode_xml_with_cipher(xml, Some(&mut inner_cipher))
 }
 
@@ -468,7 +599,18 @@ fn build_xml(
     mut inner_cipher: Option<&mut InnerCipher>,
 ) -> String {
     let group_uuid = rng.uuid_v4_b64();
-    let mut out = String::with_capacity(512 + entries.len() * 256);
+    let est: usize = 512usize.saturating_add(entries.iter().fold(0usize, |acc, e| {
+        acc.saturating_add(384)
+            .saturating_add(e.title.len().saturating_mul(2))
+            .saturating_add(e.username.len().saturating_mul(2))
+            .saturating_add(e.password.len().saturating_mul(2))
+            .saturating_add(e.url.len().saturating_mul(2))
+            .saturating_add(e.notes.len().saturating_mul(2))
+            .saturating_add(e.otp.len().saturating_mul(2))
+            .saturating_add(e.kind.len().saturating_mul(2))
+            .saturating_add(e.apps.len().saturating_mul(2))
+    }));
+    let mut out = String::with_capacity(est);
     out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<KeePassFile>\n");
     out.push_str("<Meta><Generator>Leeloo Keychain (SexOS)</Generator><DatabaseName>Leeloo Keychain</DatabaseName></Meta>\n");
     out.push_str("<Root><Group><UUID>");
@@ -503,14 +645,15 @@ fn push_kv_xml(out: &mut String, k: &str, v: &str, inner_cipher: Option<&mut Inn
     out.push_str("<String><Key>");
     out.push_str(&xml_escape(k));
     if let Some(cipher) = inner_cipher {
-        let mut buf = v.as_bytes().to_vec();
-        cipher.apply(&mut buf);
+        let mut buf = ZeroVec(v.as_bytes().to_vec());
+        cipher.apply(&mut buf.0);
         out.push_str("</Key><Value Protected=\"True\">");
-        out.push_str(&B64.encode(&buf));
+        out.push_str(&B64.encode(&buf.0));
         out.push_str("</Value></String>\n");
     } else {
         out.push_str("</Key><Value>");
-        out.push_str(&xml_escape(v));
+        let esc = ZeroString(xml_escape(v));
+        out.push_str(&esc.0);
         out.push_str("</Value></String>\n");
     }
 }
@@ -524,9 +667,9 @@ fn decode_xml_with_cipher(
     if !xml.contains("<KeePassFile") && !xml.contains("<Entry") {
         return Err(KdbxError::InvalidFormat);
     }
-    let mut entries = Vec::new();
+    let mut entries = EntryVecGuard::new();
     let mut history_depth = 0usize;
-    let mut entry_stack: Vec<KdbxEntry> = Vec::new();
+    let mut entry_stack = EntryVecGuard::new();
     let mut pos = 0usize;
 
     while let Some(rel_lt) = xml[pos..].find('<') {
@@ -546,10 +689,10 @@ fn decode_xml_with_cipher(
             .unwrap_or("");
 
         match tag_name {
-            "History" if !self_closing => history_depth += 1,
+            "History" if !self_closing => history_depth = history_depth.saturating_add(1),
             "/History" => history_depth = history_depth.saturating_sub(1),
             "Entry" if !self_closing && history_depth == 0 => {
-                entry_stack.push(KdbxEntry {
+                entry_stack.0.push(KdbxEntry {
                     title: String::new(),
                     username: String::new(),
                     password: String::new(),
@@ -561,9 +704,11 @@ fn decode_xml_with_cipher(
                 });
             }
             "/Entry" if history_depth == 0 => {
-                if let Some(e) = entry_stack.pop() {
+                if let Some(mut e) = entry_stack.0.pop() {
                     if !e.title.is_empty() {
-                        entries.push(e);
+                        entries.0.push(e);
+                    } else {
+                        e.wipe_secrets();
                     }
                 }
             }
@@ -575,35 +720,51 @@ fn decode_xml_with_cipher(
                 pos += close_rel + "</String>".len();
 
                 let k = xml_tag_value(block, "Key").map(|(t, _)| t).unwrap_or_default();
-                let (mut v, protected) = xml_tag_value(block, "Value").unwrap_or((String::new(), false));
+                let (v_raw, protected) = xml_tag_value(block, "Value").unwrap_or((String::new(), false));
+                let mut v = ZeroString(v_raw);
                 if protected {
                     if let Some(cipher) = inner_cipher.as_deref_mut() {
-                        let raw = B64.decode(v.trim()).map_err(|_| KdbxError::InvalidFormat)?;
-                        let mut dec = raw;
-                        cipher.apply(&mut dec);
-                        v = String::from_utf8(dec).map_err(|_| KdbxError::WrongPassphraseOrCorrupt)?;
+                        let mut dec = ZeroVec(B64.decode(v.0.trim()).map_err(|_| KdbxError::InvalidFormat)?);
+                        wipe_string(&mut v.0);
+                        cipher.apply(&mut dec.0);
+                        let plain = String::from_utf8(dec.into_inner()).map_err(|e| {
+                            let mut bytes = e.into_bytes();
+                            wipe(&mut bytes);
+                            KdbxError::WrongPassphraseOrCorrupt
+                        })?;
+                        v = ZeroString(plain);
                     }
                 }
                 if history_depth == 0 {
-                    if let Some(cur) = entry_stack.last_mut() {
+                    if let Some(cur) = entry_stack.0.last_mut() {
                         match k.as_str() {
-                            "Title" => cur.title = v,
-                            "UserName" => cur.username = v,
-                            "Password" => cur.password = v,
-                            "URL" => cur.url = v,
-                            "Notes" => cur.notes = v,
-                            "otp" | "TOTP" | "TOTP Secret" => cur.otp = v,
-                            "LeelooKind" if !v.is_empty() => cur.kind = v,
-                            "LeelooApps" => cur.apps = v,
+                            "Title" => cur.title = core::mem::take(&mut v.0),
+                            "UserName" => cur.username = core::mem::take(&mut v.0),
+                            "Password" => {
+                                wipe_string(&mut cur.password);
+                                cur.password = core::mem::take(&mut v.0);
+                            }
+                            "URL" => cur.url = core::mem::take(&mut v.0),
+                            "Notes" => {
+                                wipe_string(&mut cur.notes);
+                                cur.notes = core::mem::take(&mut v.0);
+                            }
+                            "otp" | "TOTP" | "TOTP Secret" => {
+                                wipe_string(&mut cur.otp);
+                                cur.otp = core::mem::take(&mut v.0);
+                            }
+                            "LeelooKind" if !v.0.is_empty() => cur.kind = core::mem::take(&mut v.0),
+                            "LeelooApps" => cur.apps = core::mem::take(&mut v.0),
                             _ => {}
                         }
                     }
                 }
+                // `v` is automatically wiped on drop if not moved into `cur`.
             }
             _ => {}
         }
     }
-    Ok(entries)
+    Ok(entries.into_inner())
 }
 
 fn xml_tag_value(block: &str, tag: &str) -> Option<(String, bool)> {
@@ -650,11 +811,33 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        if let Some(after) = rest.strip_prefix("&lt;") {
+            out.push('<');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&gt;") {
+            out.push('>');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&quot;") {
+            out.push('"');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&amp;") {
+            out.push('&');
+            rest = after;
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn write_tlv(out: &mut Vec<u8>, id: u8, val: &[u8]) {
@@ -687,7 +870,7 @@ fn vd_put_bytes(vd: &mut Vec<u8>, key: &str, v: &[u8]) {
     vd.extend_from_slice(v);
 }
 
-fn parse_kdf_vd(buf: &[u8]) -> Result<KdfSpec, KdbxError> {
+fn parse_kdf_vd(buf: &[u8]) -> Result<KdfSpec<'_>, KdbxError> {
     if buf.len() < 3 {
         return Err(KdbxError::InvalidFormat);
     }
@@ -696,9 +879,10 @@ fn parse_kdf_vd(buf: &[u8]) -> Result<KdfSpec, KdbxError> {
         return Err(KdbxError::UnsupportedVersion);
     }
     let mut pos = 2usize;
-    let mut uuid: Option<Vec<u8>> = None;
+    let mut saw_end = false;
+    let mut uuid: Option<[u8; 16]> = None;
     let mut mem: Option<u64> = None;
-    let mut salt: Option<Vec<u8>> = None;
+    let mut salt: Option<&[u8]> = None;
     let mut iters: Option<u64> = None;
     let mut par: Option<u32> = None;
     let mut kdf_ver: Option<u32> = None;
@@ -708,32 +892,78 @@ fn parse_kdf_vd(buf: &[u8]) -> Result<KdfSpec, KdbxError> {
         let ty = buf[pos];
         pos += 1;
         if ty == VD_END {
+            saw_end = true;
             break;
         }
+        let klen_end = pos.checked_add(4).ok_or(KdbxError::InvalidFormat)?;
         let klen = u32::from_le_bytes(
-            buf.get(pos..pos + 4).ok_or(KdbxError::InvalidFormat)?.try_into().unwrap(),
+            buf.get(pos..klen_end).ok_or(KdbxError::InvalidFormat)?.try_into().unwrap(),
         ) as usize;
-        pos += 4;
-        let key = buf.get(pos..pos + klen).ok_or(KdbxError::InvalidFormat)?;
-        pos += klen;
+        pos = klen_end;
+        let key_end = pos.checked_add(klen).ok_or(KdbxError::InvalidFormat)?;
+        let key = buf.get(pos..key_end).ok_or(KdbxError::InvalidFormat)?;
+        pos = key_end;
+        let vlen_end = pos.checked_add(4).ok_or(KdbxError::InvalidFormat)?;
         let vlen = u32::from_le_bytes(
-            buf.get(pos..pos + 4).ok_or(KdbxError::InvalidFormat)?.try_into().unwrap(),
+            buf.get(pos..vlen_end).ok_or(KdbxError::InvalidFormat)?.try_into().unwrap(),
         ) as usize;
-        pos += 4;
-        let val = buf.get(pos..pos + vlen).ok_or(KdbxError::InvalidFormat)?;
-        pos += vlen;
+        pos = vlen_end;
+        let val_end = pos.checked_add(vlen).ok_or(KdbxError::InvalidFormat)?;
+        let val = buf.get(pos..val_end).ok_or(KdbxError::InvalidFormat)?;
+        pos = val_end;
 
         match (ty, key) {
-            (VD_BYTES, b"$UUID") => uuid = Some(val.to_vec()),
-            (VD_U64, b"M") if val.len() == 8 => mem = Some(u64::from_le_bytes(val.try_into().unwrap())),
-            (VD_BYTES, b"S") => salt = Some(val.to_vec()),
-            (VD_U64, b"I") if val.len() == 8 => iters = Some(u64::from_le_bytes(val.try_into().unwrap())),
-            (VD_U32, b"P") if val.len() == 4 => par = Some(u32::from_le_bytes(val.try_into().unwrap())),
-            (VD_U32, b"V") if val.len() == 4 => kdf_ver = Some(u32::from_le_bytes(val.try_into().unwrap())),
-            (VD_U64, b"R") if val.len() == 8 => rounds = Some(u64::from_le_bytes(val.try_into().unwrap())),
+            (VD_BYTES, b"$UUID") => {
+                if uuid.is_some() || val.len() != 16 {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                let mut u = [0u8; 16];
+                u.copy_from_slice(val);
+                uuid = Some(u);
+            }
+            (VD_U64, b"M") => {
+                if mem.is_some() || val.len() != 8 {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                mem = Some(u64::from_le_bytes(val.try_into().unwrap()));
+            }
+            (VD_BYTES, b"S") => {
+                if salt.is_some() || val.len() > MAX_KDF_SALT_LEN {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                salt = Some(val);
+            }
+            (VD_U64, b"I") => {
+                if iters.is_some() || val.len() != 8 {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                iters = Some(u64::from_le_bytes(val.try_into().unwrap()));
+            }
+            (VD_U32, b"P") => {
+                if par.is_some() || val.len() != 4 {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                par = Some(u32::from_le_bytes(val.try_into().unwrap()));
+            }
+            (VD_U32, b"V") => {
+                if kdf_ver.is_some() || val.len() != 4 {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                kdf_ver = Some(u32::from_le_bytes(val.try_into().unwrap()));
+            }
+            (VD_U64, b"R") => {
+                if rounds.is_some() || val.len() != 8 {
+                    return Err(KdbxError::InvalidFormat);
+                }
+                rounds = Some(u64::from_le_bytes(val.try_into().unwrap()));
+            }
             (VD_BOOL | VD_I32 | VD_I64 | VD_U32 | VD_U64 | VD_STR | VD_BYTES, _) => {}
             _ => return Err(KdbxError::InvalidFormat),
         }
+    }
+
+    if !saw_end || pos != buf.len() {
+        return Err(KdbxError::InvalidFormat);
     }
 
     let uuid = uuid.ok_or(KdbxError::InvalidFormat)?;
@@ -748,41 +978,54 @@ fn parse_kdf_vd(buf: &[u8]) -> Result<KdfSpec, KdbxError> {
         let iterations = iters.ok_or(KdbxError::InvalidFormat)?;
         let parallelism = par.ok_or(KdbxError::InvalidFormat)?;
         let salt = salt.ok_or(KdbxError::InvalidFormat)?;
-        if memory_bytes > MAX_ARGON2_MEMORY || memory_bytes < 8 * 1024 || parallelism == 0 || iterations == 0 {
+        let min_mem = 8u64.saturating_mul(1024).saturating_mul(u64::from(parallelism));
+        if memory_bytes > MAX_ARGON2_MEMORY
+            || memory_bytes < min_mem
+            || memory_bytes % 1024 != 0
+            || parallelism == 0
+            || parallelism > MAX_ARGON2_PARALLELISM
+            || iterations == 0
+            || iterations > MAX_ARGON2_ITERS
+            || memory_bytes.saturating_mul(iterations) > MAX_ARGON2_WORK
+            || salt.len() < 8
+        {
             return Err(KdbxError::InvalidFormat);
         }
         Ok(KdfSpec::Argon2 { algorithm: alg, version, memory_bytes, iterations, parallelism, salt })
     } else if uuid == KDF_AES_KDBX3 || uuid == KDF_AES_KDBX4 {
         let rounds = rounds.ok_or(KdbxError::InvalidFormat)?;
         let s = salt.ok_or(KdbxError::InvalidFormat)?;
-        if s.len() != 32 || rounds > MAX_AES_KDF_ROUNDS {
+        if s.len() != 32 || rounds == 0 || rounds > MAX_AES_KDF_ROUNDS {
             return Err(KdbxError::InvalidFormat);
         }
         let mut seed = [0u8; 32];
-        seed.copy_from_slice(&s);
+        seed.copy_from_slice(s);
         Ok(KdfSpec::Aes { rounds, seed })
     } else {
         Err(KdbxError::UnsupportedVersion)
     }
 }
 
-fn composite_key_password(passphrase: &[u8]) -> [u8; 32] {
-    let inner = Sha256::digest(passphrase);
-    let outer = Sha256::digest(&inner);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&outer);
+fn composite_key_password(passphrase: &[u8]) -> ZeroArr<32> {
+    let mut inner = Sha256::digest(passphrase);
+    let mut outer = Sha256::digest(&inner);
+    wipe(&mut inner);
+    let mut out = ZeroArr([0u8; 32]);
+    out.0.copy_from_slice(&outer);
+    wipe(&mut outer);
     out
 }
 
-fn derive_transformed_key(kdf: &KdfSpec, composite_key: &[u8; 32]) -> Result<[u8; 32], KdbxError> {
+fn derive_transformed_key(kdf: &KdfSpec<'_>, composite_key: &[u8; 32]) -> Result<ZeroArr<32>, KdbxError> {
     match kdf {
         KdfSpec::Argon2 { algorithm, version, memory_bytes, iterations, parallelism, salt } => {
-            let m_kib = (*memory_bytes / 1024) as u32;
-            let params = Params::new(m_kib, *iterations as u32, *parallelism, Some(32))
+            let m_kib = u32::try_from(*memory_bytes / 1024).map_err(|_| KdbxError::InvalidFormat)?;
+            let t_cost = u32::try_from(*iterations).map_err(|_| KdbxError::InvalidFormat)?;
+            let params = Params::new(m_kib, t_cost, *parallelism, Some(32))
                 .map_err(|_| KdbxError::InvalidFormat)?;
             let a2 = Argon2::new(*algorithm, *version, params);
-            let mut out = [0u8; 32];
-            a2.hash_password_into(composite_key, salt, &mut out)
+            let mut out = ZeroArr([0u8; 32]);
+            a2.hash_password_into(composite_key, salt, &mut out.0)
                 .map_err(|_| KdbxError::InvalidFormat)?;
             Ok(out)
         }
@@ -799,38 +1042,48 @@ fn derive_transformed_key(kdf: &KdfSpec, composite_key: &[u8; 32]) -> Result<[u8
             let mut h = Sha256::new();
             h.update(&b1);
             h.update(&b2);
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&h.finalize());
+            wipe(&mut b1);
+            wipe(&mut b2);
+            let mut d = h.finalize();
+            let mut out = ZeroArr([0u8; 32]);
+            out.0.copy_from_slice(&d);
+            wipe(&mut d);
             Ok(out)
         }
     }
 }
 
-fn derive_master_key(master_seed: &[u8; 32], transformed: &[u8; 32]) -> [u8; 32] {
+fn derive_master_key(master_seed: &[u8; 32], transformed: &[u8; 32]) -> ZeroArr<32> {
     let mut h = Sha256::new();
     h.update(master_seed);
     h.update(transformed);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&h.finalize());
+    let mut d = h.finalize();
+    let mut out = ZeroArr([0u8; 32]);
+    out.0.copy_from_slice(&d);
+    wipe(&mut d);
     out
 }
 
-fn derive_hmac_key(master_seed: &[u8; 32], transformed: &[u8; 32]) -> [u8; 64] {
+fn derive_hmac_key(master_seed: &[u8; 32], transformed: &[u8; 32]) -> ZeroArr<64> {
     let mut h = Sha512::new();
     h.update(master_seed);
     h.update(transformed);
     h.update(&[0x01]);
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&h.finalize());
+    let mut d = h.finalize();
+    let mut out = ZeroArr([0u8; 64]);
+    out.0.copy_from_slice(&d);
+    wipe(&mut d);
     out
 }
 
-fn derive_block_hmac_key(block_index: u64, hmac_key: &[u8; 64]) -> [u8; 64] {
+fn derive_block_hmac_key(block_index: u64, hmac_key: &[u8; 64]) -> ZeroArr<64> {
     let mut h = Sha512::new();
     h.update(&block_index.to_le_bytes());
     h.update(hmac_key);
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&h.finalize());
+    let mut d = h.finalize();
+    let mut out = ZeroArr([0u8; 64]);
+    out.0.copy_from_slice(&d);
+    wipe(&mut d);
     out
 }
 
@@ -840,8 +1093,10 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     for p in parts {
         hm.update(p);
     }
+    let mut bytes = hm.finalize().into_bytes();
     let mut out = [0u8; 32];
-    out.copy_from_slice(&hm.finalize().into_bytes());
+    out.copy_from_slice(&bytes);
+    wipe(&mut bytes);
     out
 }
 
@@ -854,7 +1109,7 @@ fn write_hmac_block_stream(out: &mut Vec<u8>, data: &[u8], hmac_key: &[u8; 64]) 
         let idx_le = idx.to_le_bytes();
         let len_le = (len as u32).to_le_bytes();
         let key = derive_block_hmac_key(idx, hmac_key);
-        let tag = hmac_sha256(&key, &[&idx_le, &len_le, blk]);
+        let tag = hmac_sha256(&key.0, &[&idx_le, &len_le, blk]);
         out.extend_from_slice(&tag);
         out.extend_from_slice(&len_le);
         out.extend_from_slice(blk);
@@ -864,7 +1119,7 @@ fn write_hmac_block_stream(out: &mut Vec<u8>, data: &[u8], hmac_key: &[u8; 64]) 
     let idx_le = idx.to_le_bytes();
     let zero_le = 0u32.to_le_bytes();
     let key = derive_block_hmac_key(idx, hmac_key);
-    let tag = hmac_sha256(&key, &[&idx_le, &zero_le]);
+    let tag = hmac_sha256(&key.0, &[&idx_le, &zero_le]);
     out.extend_from_slice(&tag);
     out.extend_from_slice(&zero_le);
 }
@@ -874,22 +1129,29 @@ fn read_hmac_block_stream(data: &[u8], hmac_key: &[u8; 64]) -> Result<Vec<u8>, K
     let mut pos = 0usize;
     let mut idx = 0u64;
     while pos < data.len() {
-        let tag = data.get(pos..pos + 32).ok_or(KdbxError::InvalidFormat)?;
-        let len_bytes = data.get(pos + 32..pos + 36).ok_or(KdbxError::InvalidFormat)?;
+        let tag_end = pos.checked_add(32).ok_or(KdbxError::InvalidFormat)?;
+        let hdr_end = tag_end.checked_add(4).ok_or(KdbxError::InvalidFormat)?;
+        let tag = data.get(pos..tag_end).ok_or(KdbxError::InvalidFormat)?;
+        let len_bytes = data.get(tag_end..hdr_end).ok_or(KdbxError::InvalidFormat)?;
         let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-        let blk = data.get(pos + 36..pos + 36 + len).ok_or(KdbxError::InvalidFormat)?;
+        let blk_end = hdr_end.checked_add(len).ok_or(KdbxError::InvalidFormat)?;
+        let blk = data.get(hdr_end..blk_end).ok_or(KdbxError::InvalidFormat)?;
+        let new_len = out.len().checked_add(len).ok_or(KdbxError::InvalidFormat)?;
+        if new_len > MAX_DECOMPRESSED_BYTES {
+            return Err(KdbxError::InvalidFormat);
+        }
         let key = derive_block_hmac_key(idx, hmac_key);
-        let expected = hmac_sha256(&key, &[&idx.to_le_bytes(), len_bytes, blk]);
+        let expected = hmac_sha256(&key.0, &[&idx.to_le_bytes(), len_bytes, blk]);
         if !ct_eq(&expected, tag) {
             return Err(KdbxError::WrongPassphraseOrCorrupt);
         }
-        pos += 36 + len;
-        idx += 1;
+        pos = blk_end;
+        idx = idx.checked_add(1).ok_or(KdbxError::InvalidFormat)?;
         if len == 0 {
+            if pos != data.len() {
+                return Err(KdbxError::InvalidFormat);
+            }
             return Ok(out);
-        }
-        if out.len() + len > MAX_DECOMPRESSED_BYTES {
-            return Err(KdbxError::InvalidFormat);
         }
         out.extend_from_slice(blk);
     }
@@ -919,51 +1181,64 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn gzip_compress(raw: &[u8]) -> Vec<u8> {
-    let deflated = miniz_oxide::deflate::compress_to_vec(raw, 6);
-    let mut out = Vec::with_capacity(10 + deflated.len() + 8);
-    out.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF]);
-    out.extend_from_slice(&deflated);
-    out.extend_from_slice(&crc32(raw).to_le_bytes());
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+fn gzip_compress(raw: &[u8]) -> ZeroVec {
+    let deflated = ZeroVec(miniz_oxide::deflate::compress_to_vec(raw, 6));
+    let mut out = ZeroVec::with_capacity(10 + deflated.0.len() + 8);
+    out.0.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF]);
+    out.0.extend_from_slice(&deflated.0);
+    out.0.extend_from_slice(&crc32(raw).to_le_bytes());
+    out.0.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     out
 }
 
-fn gzip_decompress(gz: &[u8]) -> Result<Vec<u8>, KdbxError> {
+fn gzip_decompress(gz: &[u8]) -> Result<ZeroVec, KdbxError> {
     if gz.len() < 18 || gz[0] != 0x1F || gz[1] != 0x8B || gz[2] != 0x08 {
         return Err(KdbxError::InvalidFormat);
     }
     let flg = gz[3];
+    // RFC 1952 reserves bits 5..7; they must be zero.
+    if flg & 0xE0 != 0 {
+        return Err(KdbxError::InvalidFormat);
+    }
     let mut pos = 10usize;
     if flg & 0x04 != 0 {
-        let xlen = u16::from_le_bytes(gz.get(pos..pos + 2).ok_or(KdbxError::InvalidFormat)?.try_into().unwrap()) as usize;
-        pos += 2 + xlen;
+        let xlen_end = pos.checked_add(2).ok_or(KdbxError::InvalidFormat)?;
+        let xlen = u16::from_le_bytes(gz.get(pos..xlen_end).ok_or(KdbxError::InvalidFormat)?.try_into().unwrap()) as usize;
+        pos = xlen_end.checked_add(xlen).ok_or(KdbxError::InvalidFormat)?;
     }
     if flg & 0x08 != 0 {
         while *gz.get(pos).ok_or(KdbxError::InvalidFormat)? != 0 {
-            pos += 1;
+            pos = pos.checked_add(1).ok_or(KdbxError::InvalidFormat)?;
         }
-        pos += 1;
+        pos = pos.checked_add(1).ok_or(KdbxError::InvalidFormat)?;
     }
     if flg & 0x10 != 0 {
         while *gz.get(pos).ok_or(KdbxError::InvalidFormat)? != 0 {
-            pos += 1;
+            pos = pos.checked_add(1).ok_or(KdbxError::InvalidFormat)?;
         }
-        pos += 1;
+        pos = pos.checked_add(1).ok_or(KdbxError::InvalidFormat)?;
     }
     if flg & 0x02 != 0 {
-        pos += 2;
+        let hcrc_end = pos.checked_add(2).ok_or(KdbxError::InvalidFormat)?;
+        let hcrc_bytes = gz.get(pos..hcrc_end).ok_or(KdbxError::InvalidFormat)?;
+        let expected_hcrc = u16::from_le_bytes(hcrc_bytes.try_into().unwrap());
+        if (crc32(&gz[..pos]) as u16) != expected_hcrc {
+            return Err(KdbxError::WrongPassphraseOrCorrupt);
+        }
+        pos = hcrc_end;
     }
-    if pos + 8 > gz.len() {
+    if pos.checked_add(8).map_or(true, |end| end > gz.len()) {
         return Err(KdbxError::InvalidFormat);
     }
     let deflated = &gz[pos..gz.len() - 8];
     let trailer = &gz[gz.len() - 8..];
     let expected_crc = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
     let expected_isize = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
-    let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(deflated, MAX_DECOMPRESSED_BYTES)
-        .map_err(|_| KdbxError::InvalidFormat)?;
-    if crc32(&raw) != expected_crc || (raw.len() as u32) != expected_isize {
+    let raw = ZeroVec(
+        miniz_oxide::inflate::decompress_to_vec_with_limit(deflated, MAX_DECOMPRESSED_BYTES)
+            .map_err(|_| KdbxError::InvalidFormat)?,
+    );
+    if crc32(&raw.0) != expected_crc || (raw.0.len() as u32) != expected_isize {
         return Err(KdbxError::WrongPassphraseOrCorrupt);
     }
     Ok(raw)
@@ -1037,5 +1312,180 @@ mod tests {
         let parsed = decode_xml_with_cipher(&xml, Some(&mut dec)).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].password, "new-pw");
+    }
+
+    fn build_argon2_vd(mem: u64, iters: u64, par: u32, ver: u32, salt: &[u8]) -> Vec<u8> {
+        let mut vd = Vec::new();
+        vd.extend_from_slice(&VD_VERSION.to_le_bytes());
+        vd_put_bytes(&mut vd, "$UUID", &KDF_ARGON2ID);
+        vd_put_u64(&mut vd, "M", mem);
+        vd_put_bytes(&mut vd, "S", salt);
+        vd_put_u64(&mut vd, "I", iters);
+        vd_put_u32(&mut vd, "P", par);
+        vd_put_u32(&mut vd, "V", ver);
+        vd.push(VD_END);
+        vd
+    }
+
+    #[test]
+    fn kdbx4_rejects_argon2_and_aes_kdf_dos_parameters() {
+        let salt = [0x11u8; 32];
+        // Valid modest Argon2id config succeeds.
+        assert!(parse_kdf_vd(&build_argon2_vd(64 * 1024 * 1024, 3, 1, 0x13, &salt)).is_ok());
+        // Excessive iterations (CPU DoS) and u64->u32 truncation wrap must be rejected.
+        assert_eq!(
+            parse_kdf_vd(&build_argon2_vd(64 * 1024, u32::MAX as u64, 1, 0x13, &salt)).err(),
+            Some(KdbxError::InvalidFormat)
+        );
+        assert_eq!(
+            parse_kdf_vd(&build_argon2_vd(64 * 1024, (1u64 << 32) + 1, 1, 0x13, &salt)).err(),
+            Some(KdbxError::InvalidFormat)
+        );
+        // Excessive parallelism must be rejected.
+        assert_eq!(
+            parse_kdf_vd(&build_argon2_vd(64 * 1024 * 1024, 1, MAX_ARGON2_PARALLELISM + 1, 0x13, &salt)).err(),
+            Some(KdbxError::InvalidFormat)
+        );
+        // Combined memory * iterations > MAX_ARGON2_WORK (1 GiB-passes) must be rejected.
+        assert_eq!(
+            parse_kdf_vd(&build_argon2_vd(MAX_ARGON2_MEMORY, 16, 1, 0x13, &salt)).err(),
+            Some(KdbxError::InvalidFormat)
+        );
+        // Non-KiB multiple memory and too-short salt must be rejected.
+        assert_eq!(
+            parse_kdf_vd(&build_argon2_vd(8 * 1024 + 1, 1, 1, 0x13, &salt)).err(),
+            Some(KdbxError::InvalidFormat)
+        );
+        assert_eq!(
+            parse_kdf_vd(&build_argon2_vd(64 * 1024, 1, 1, 0x13, &[1, 2, 3])).err(),
+            Some(KdbxError::InvalidFormat)
+        );
+        // Missing VD_END terminator must be rejected.
+        let mut truncated = build_argon2_vd(64 * 1024, 1, 1, 0x13, &salt);
+        truncated.pop();
+        assert_eq!(parse_kdf_vd(&truncated).err(), Some(KdbxError::InvalidFormat));
+
+        // AES-KDF with 0 rounds or > MAX_AES_KDF_ROUNDS must be rejected.
+        let mut aes_vd = Vec::new();
+        aes_vd.extend_from_slice(&VD_VERSION.to_le_bytes());
+        vd_put_bytes(&mut aes_vd, "$UUID", &KDF_AES_KDBX4);
+        vd_put_bytes(&mut aes_vd, "S", &salt);
+        vd_put_u64(&mut aes_vd, "R", 0);
+        aes_vd.push(VD_END);
+        assert_eq!(parse_kdf_vd(&aes_vd).err(), Some(KdbxError::InvalidFormat));
+
+        let mut aes_dos = Vec::new();
+        aes_dos.extend_from_slice(&VD_VERSION.to_le_bytes());
+        vd_put_bytes(&mut aes_dos, "$UUID", &KDF_AES_KDBX4);
+        vd_put_bytes(&mut aes_dos, "S", &salt);
+        vd_put_u64(&mut aes_dos, "R", MAX_AES_KDF_ROUNDS + 1);
+        aes_dos.push(VD_END);
+        assert_eq!(parse_kdf_vd(&aes_dos).err(), Some(KdbxError::InvalidFormat));
+    }
+
+    #[test]
+    fn kdbx4_rejects_untrusted_length_overflows_and_trailing_bytes() {
+        // Outer header TLV with u32::MAX length must fail cleanly without overflow.
+        let mut bad_hdr = vec![0u8; 80];
+        bad_hdr[0..4].copy_from_slice(&KDBX_SIG1.to_le_bytes());
+        bad_hdr[4..8].copy_from_slice(&KDBX_SIG2.to_le_bytes());
+        bad_hdr[8..10].copy_from_slice(&KDBX4_MINOR.to_le_bytes());
+        bad_hdr[10..12].copy_from_slice(&KDBX4_MAJOR.to_le_bytes());
+        bad_hdr[12] = HEADER_COMMENT;
+        bad_hdr[13..17].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_kdbx4(&bad_hdr, "pw"), Err(KdbxError::InvalidFormat));
+
+        // VariantDictionary with u32::MAX key length must fail cleanly.
+        let mut bad_vd = Vec::new();
+        bad_vd.extend_from_slice(&VD_VERSION.to_le_bytes());
+        bad_vd.push(VD_BYTES);
+        bad_vd.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_kdf_vd(&bad_vd).err(), Some(KdbxError::InvalidFormat));
+
+        // HMAC block stream with u32::MAX block length must fail cleanly.
+        let mut bad_stream = vec![0u8; 40];
+        bad_stream[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(read_hmac_block_stream(&bad_stream, &[0u8; 64]), Err(KdbxError::InvalidFormat));
+
+        // Trailing unauthenticated bytes after valid HMAC terminator block must be rejected.
+        let mut stream = Vec::new();
+        let key = [0x77u8; 64];
+        write_hmac_block_stream(&mut stream, b"ciphertext-block", &key);
+        assert_eq!(read_hmac_block_stream(&stream, &key).unwrap(), b"ciphertext-block");
+        stream.push(0xAA);
+        assert_eq!(read_hmac_block_stream(&stream, &key), Err(KdbxError::InvalidFormat));
+    }
+
+    #[test]
+    fn kdbx4_rejects_gzip_bomb_and_malformed_gzip_headers() {
+        // Compress 33 MiB of zeros (> MAX_DECOMPRESSED_BYTES = 32 MiB) into a small gzip stream.
+        let huge = vec![0u8; MAX_DECOMPRESSED_BYTES + 1024];
+        let bomb = gzip_compress(&huge);
+        assert!(bomb.0.len() < 128 * 1024, "gzip bomb should be compact");
+        assert_eq!(gzip_decompress(&bomb.0).err(), Some(KdbxError::InvalidFormat));
+
+        // Reserved FLG bits set must be rejected.
+        let mut bad_flg = gzip_compress(b"hello").0.clone();
+        bad_flg[3] |= 0x20;
+        assert_eq!(gzip_decompress(&bad_flg).err(), Some(KdbxError::InvalidFormat));
+
+        // Corrupt CRC32 must be rejected.
+        let mut bad_crc = gzip_compress(b"hello secret").0.clone();
+        let crc_pos = bad_crc.len() - 8;
+        bad_crc[crc_pos] ^= 0xFF;
+        assert_eq!(gzip_decompress(&bad_crc).err(), Some(KdbxError::WrongPassphraseOrCorrupt));
+    }
+
+    #[test]
+    fn kdbx4_xml_unescape_and_wipe_secrets() {
+        assert_eq!(xml_unescape("a &amp;lt; b &lt;c&gt; &quot;d&quot; &apos;e&apos;"), "a &lt; b <c> \"d\" 'e'");
+        let mut e = KdbxEntry {
+            title: "t".into(),
+            username: "u".into(),
+            password: "super-secret-password".into(),
+            url: "https://example.com".into(),
+            notes: "recovery-code-123".into(),
+            otp: "otpauth://totp/secret".into(),
+            kind: "password".into(),
+            apps: "web".into(),
+        };
+        e.wipe_secrets();
+        assert!(e.password.is_empty());
+        assert!(e.otp.is_empty());
+        assert!(e.notes.is_empty());
+    }
+
+    #[test]
+    fn kdbx4_rejects_duplicate_headers_and_bad_iv_before_kdf() {
+        let salt = [0x22u8; 32];
+        // Even with max-cost Argon2id params, invalid IV length must fail immediately before KDF.
+        let vd = build_argon2_vd(MAX_ARGON2_MEMORY, 4, 1, 0x13, &salt);
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&KDBX_SIG1.to_le_bytes());
+        hdr.extend_from_slice(&KDBX_SIG2.to_le_bytes());
+        hdr.extend_from_slice(&KDBX4_MINOR.to_le_bytes());
+        hdr.extend_from_slice(&KDBX4_MAJOR.to_le_bytes());
+        write_tlv(&mut hdr, HEADER_OUTER_ENCRYPTION_ID, &CIPHER_AES256);
+        write_tlv(&mut hdr, HEADER_COMPRESSION_ID, &1u32.to_le_bytes());
+        write_tlv(&mut hdr, HEADER_MASTER_SEED, &[0x33u8; 32]);
+        write_tlv(&mut hdr, HEADER_ENCRYPTION_IV, &[0x44u8; 12]); // Wrong IV len for AES-256-CBC
+        write_tlv(&mut hdr, HEADER_KDF_PARAMS, &vd);
+        write_tlv(&mut hdr, HEADER_END, &[]);
+        let mut blob = hdr.clone();
+        blob.extend_from_slice(&Sha256::digest(&hdr));
+        blob.extend_from_slice(&[0u8; 32]);
+        assert_eq!(decode_kdbx4(&blob, "pw"), Err(KdbxError::InvalidFormat));
+
+        // Duplicate MASTER_SEED header must be rejected.
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&KDBX_SIG1.to_le_bytes());
+        dup.extend_from_slice(&KDBX_SIG2.to_le_bytes());
+        dup.extend_from_slice(&KDBX4_MINOR.to_le_bytes());
+        dup.extend_from_slice(&KDBX4_MAJOR.to_le_bytes());
+        write_tlv(&mut dup, HEADER_MASTER_SEED, &[0x33u8; 32]);
+        write_tlv(&mut dup, HEADER_MASTER_SEED, &[0x44u8; 32]);
+        write_tlv(&mut dup, HEADER_END, &[]);
+        dup.extend_from_slice(&[0u8; 64]);
+        assert_eq!(decode_kdbx4(&dup, "pw"), Err(KdbxError::InvalidFormat));
     }
 }
