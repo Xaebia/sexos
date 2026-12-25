@@ -392,14 +392,17 @@ impl<S: ByteSource> Archive<S> {
     /// pass for tar.gz/tar.zst/tar.xz and solid 7z). Progress totals are the
     /// sum of accepted member sizes known when the member is accepted.
     pub fn extract_all(&self, visitor: &mut dyn ExtractVisitor, progress: ProgressFn<'_>) -> Result<()> {
-        let total: u64 = self.entries.iter().filter(|e| e.safe && e.kind == EntryKind::File).map(|e| e.size).sum();
+        let total: u64 = self
+            .entries
+            .iter()
+            .filter(|e| e.safe && e.kind == EntryKind::File)
+            .fold(0u64, |acc, e| acc.saturating_add(e.size));
         let mut done = 0u64;
         match &self.inner {
             Inner::Tar(c) if *c != Compression::None => {
                 let mut input = Counted { inner: decompressor(&self.src, *c), pos: 0 };
                 for (i, e) in self.entries.iter().enumerate() {
-                    let Some(path) = self.visit_begin(visitor, e)? else { continue };
-                    let (data_entry, _) = self.resolve(i)?;
+                    let Some(data_entry) = self.resolve_and_begin(visitor, i)? else { continue };
                     let d = &self.entries[data_entry];
                     let Loc::Tar { offset } = d.loc else { return Err(Error::Corrupt("bad tar member")) };
                     if offset < input.pos {
@@ -408,7 +411,6 @@ impl<S: ByteSource> Archive<S> {
                     }
                     let skip = offset - input.pos;
                     input.skip(skip)?;
-                    let _ = path;
                     let mut out = |b: &[u8]| visitor.data(b);
                     pump(&mut Take { inner: &mut input, left: d.size }, d.size, &mut out, &mut done, total, progress, None)?;
                     visitor.end(e).map_err(Error::Sink)?;
@@ -418,10 +420,7 @@ impl<S: ByteSource> Archive<S> {
             Inner::SevenZ(info) => sevenz::extract_all(self, info, visitor, &mut done, total, progress),
             _ => {
                 for (i, e) in self.entries.iter().enumerate() {
-                    if self.visit_begin(visitor, e)?.is_none() {
-                        continue;
-                    }
-                    let (data_entry, _) = self.resolve(i)?;
+                    let Some(data_entry) = self.resolve_and_begin(visitor, i)? else { continue };
                     let mut out = |b: &[u8]| visitor.data(b);
                     self.copy_member(data_entry, &mut out, &mut done, total, progress)?;
                     visitor.end(e).map_err(Error::Sink)?;
@@ -472,6 +471,37 @@ impl<S: ByteSource> Archive<S> {
         Ok(path)
     }
 
+    /// Resolve hardlinks before invoking `visitor.begin` so unsafe or
+    /// unresolvable targets never open an output entry.
+    fn resolve_and_begin(&self, visitor: &mut dyn ExtractVisitor, index: usize) -> Result<Option<usize>> {
+        let e = &self.entries[index];
+        if !e.safe {
+            visitor.rejected(e);
+            return Ok(None);
+        }
+        if !self.visit_begin_peek(e) {
+            return Ok(None);
+        }
+        let data_entry = if e.kind == EntryKind::Hardlink {
+            match self.resolve(index) {
+                Ok((idx, _)) => idx,
+                Err(Error::UnsafePath(_)) => {
+                    visitor.rejected(e);
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            index
+        };
+        let path = e.path.clone();
+        if visitor.begin(e, &path) {
+            Ok(Some(data_entry))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Follow a tar hardlink to the member holding the data.
     fn resolve(&self, index: usize) -> Result<(usize, u64)> {
         let e = &self.entries[index];
@@ -479,11 +509,17 @@ impl<S: ByteSource> Archive<S> {
             return Ok((index, e.size));
         }
         let target = e.link_target.as_deref().ok_or(Error::NotAFile)?;
-        let (t, _) = path::normalize(target);
+        let t = path::sanitize_path(target)?;
+        if t.is_empty() {
+            return Err(Error::UnsafePath(String::from(target)));
+        }
         let i = self.entries[..index]
             .iter()
             .rposition(|x| x.path == t && x.kind == EntryKind::File)
             .ok_or(Error::NotAFile)?;
+        if !self.entries[i].safe {
+            return Err(Error::UnsafePath(self.entries[i].raw_path.clone()));
+        }
         Ok((i, self.entries[i].size))
     }
 
@@ -500,7 +536,11 @@ impl<S: ByteSource> Archive<S> {
             (Inner::Zip, Loc::Zip { .. }) => zip::extract(&self.src, e, out, done, total, progress),
             (Inner::Tar(c), Loc::Tar { offset }) => {
                 if *c == Compression::None {
-                    let mut r = SrcReader::new(&self.src, *offset, offset + e.size);
+                    let end = offset.checked_add(e.size).ok_or(Error::Corrupt("tar member offset overflow"))?;
+                    if end > self.src.len() {
+                        return Err(Error::Corrupt("archive is truncated"));
+                    }
+                    let mut r = SrcReader::new(&self.src, *offset, end);
                     pump(&mut r, e.size, out, done, total, progress, None)
                 } else {
                     let mut d = decompressor(&self.src, *c);
@@ -529,12 +569,12 @@ pub(crate) struct Counted<I> {
 impl<I: Input> Input for Counted<I> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let n = self.inner.read(buf)?;
-        self.pos += n as u64;
+        self.pos = self.pos.checked_add(n as u64).ok_or(Error::Corrupt("stream offset overflow"))?;
         Ok(n)
     }
     fn skip(&mut self, n: u64) -> Result<()> {
         self.inner.skip(n)?;
-        self.pos += n;
+        self.pos = self.pos.checked_add(n).ok_or(Error::Corrupt("stream offset overflow"))?;
         Ok(())
     }
 }
@@ -578,7 +618,7 @@ fn single_entry<S: ByteSource>(src: &S, c: Compression, file_name: Option<&str>)
         })
         .or_else(|| {
             let f = file_name?;
-            let base = f.rsplit('/').next().unwrap_or(f);
+            let base = f.rsplit(['/', '\\']).next().unwrap_or(f);
             let lower = base.to_ascii_lowercase();
             for ext in [".gz", ".gzip", ".zst", ".zstd", ".xz", ".z"] {
                 if lower.ends_with(ext) && base.len() > ext.len() {
@@ -623,7 +663,7 @@ pub(crate) fn pump(
         }
         out(&buf[..n]).map_err(Error::Sink)?;
         left -= n as u64;
-        *done += n as u64;
+        *done = done.saturating_add(n as u64);
         if progress(Progress { done: *done, total }) == Flow::Cancel {
             return Err(Error::Cancelled);
         }
@@ -650,10 +690,118 @@ pub(crate) fn pump_unsized(
             return Ok(n_total);
         }
         out(&buf[..n]).map_err(Error::Sink)?;
-        n_total += n as u64;
-        *done += n as u64;
+        n_total = n_total.checked_add(n as u64).ok_or(Error::TooLarge)?;
+        *done = done.saturating_add(n as u64);
         if progress(Progress { done: *done, total }) == Flow::Cancel {
             return Err(Error::Cancelled);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RejectAllVisitor {
+        begun: usize,
+        rejected: Vec<String>,
+    }
+
+    impl ExtractVisitor for RejectAllVisitor {
+        fn begin(&mut self, _entry: &Entry, _path: &str) -> bool {
+            self.begun += 1;
+            true
+        }
+        fn data(&mut self, _bytes: &[u8]) -> core::result::Result<(), IoError> {
+            Ok(())
+        }
+        fn end(&mut self, _entry: &Entry) -> core::result::Result<(), IoError> {
+            Ok(())
+        }
+        fn rejected(&mut self, entry: &Entry) {
+            self.rejected.push(entry.raw_path.clone());
+        }
+    }
+
+    #[test]
+    fn hardlink_rejects_unsafe_resolved_target_entry() {
+        let data = b"data";
+        let mut safe_target = Entry::new(String::from("secret.txt"), EntryKind::File, 4, Loc::Tar { offset: 0 });
+        safe_target.safe = true;
+        let mut unsafe_shadow = Entry::new(String::from("secret.txt"), EntryKind::File, 4, Loc::Tar { offset: 0 });
+        unsafe_shadow.safe = false;
+        let mut link = Entry::new(String::from("innocent.txt"), EntryKind::Hardlink, 0, Loc::Tar { offset: 0 });
+        link.link_target = Some(String::from("secret.txt"));
+
+        // Even when an earlier entry shares the path and is safe, an unsafe shadow must fail closed.
+        let arch = Archive {
+            src: &data[..],
+            format: Format::Tar,
+            entries: vec![safe_target, unsafe_shadow, link],
+            inner: Inner::Tar(Compression::None),
+        };
+        let mut sink = Vec::new();
+        assert_eq!(arch.extract(2, &mut sink, &mut no_progress), Err(Error::UnsafePath(String::from("secret.txt"))));
+        assert!(sink.is_empty());
+
+        let mut v = RejectAllVisitor { begun: 0, rejected: Vec::new() };
+        arch.extract_all(&mut v, &mut no_progress).unwrap();
+        assert_eq!(v.begun, 1);
+        assert_eq!(v.rejected, vec![String::from("secret.txt"), String::from("innocent.txt")]);
+    }
+
+    #[test]
+    fn tar_copy_member_offset_overflow_is_rejected() {
+        let data = [0u8; 520];
+        let e = Entry::new(String::from("huge.bin"), EntryKind::File, u64::MAX - 10, Loc::Tar { offset: 512 });
+        let arch = Archive {
+            src: &data[..],
+            format: Format::Tar,
+            entries: vec![e],
+            inner: Inner::Tar(Compression::None),
+        };
+        let mut sink = Vec::new();
+        assert_eq!(
+            arch.extract(0, &mut sink, &mut no_progress),
+            Err(Error::Corrupt("tar member offset overflow"))
+        );
+        assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn tar_copy_member_truncated_past_eof_is_rejected() {
+        let data = [0u8; 520];
+        let e = Entry::new(String::from("short.bin"), EntryKind::File, 100, Loc::Tar { offset: 512 });
+        let arch = Archive {
+            src: &data[..],
+            format: Format::Tar,
+            entries: vec![e],
+            inner: Inner::Tar(Compression::None),
+        };
+        let mut sink = Vec::new();
+        assert_eq!(
+            arch.extract(0, &mut sink, &mut no_progress),
+            Err(Error::Corrupt("archive is truncated"))
+        );
+        assert!(sink.is_empty());
+    }
+
+    struct OneByteInput;
+    impl Input for OneByteInput {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            buf[0] = 0;
+            Ok(1)
+        }
+        fn skip(&mut self, _n: u64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn counted_overflow_is_rejected() {
+        let mut c = Counted { inner: OneByteInput, pos: u64::MAX };
+        let mut b = [0u8; 1];
+        assert_eq!(c.read(&mut b), Err(Error::Corrupt("stream offset overflow")));
+        assert_eq!(c.skip(1), Err(Error::Corrupt("stream offset overflow")));
     }
 }
