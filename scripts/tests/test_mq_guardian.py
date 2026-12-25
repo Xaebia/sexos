@@ -138,6 +138,18 @@ class WorkflowStructuralTests(unittest.TestCase):
         self.assertIn('if [ "$DRY_RUN" != "1" ] && [ -s "$FLAKE_STATE_FILE" ]; then', self.text)
         self.assertIn("steps.guardian.outputs.state_ready == 'true'", self.text)
         self.assertIn("test_mq_guardian.py", self.text)
+        self.assertIn("GH_REPO: ${{ github.repository }}", self.text)
+        self.assertIn('--repo "$GH_REPO"', self.text)
+        lines = self.text.splitlines()
+        for idx, line in enumerate(lines):
+            if line.strip() == "run: |":
+                run_indent = len(line) - len(line.lstrip(" "))
+                body_lines: list[str] = []
+                for follow in lines[idx + 1:]:
+                    if follow.strip() and (len(follow) - len(follow.lstrip(" "))) <= run_indent:
+                        break
+                    body_lines.append(follow)
+                self.assertNotIn("${{ github.repository }}", "\n".join(body_lines))
 
 
 class OpenPrsQueryAndPaginationTests(unittest.TestCase):
@@ -311,6 +323,156 @@ class OpenPrsQueryAndPaginationTests(unittest.TestCase):
         self.assertEqual(len(report.gates), 1)
         self.assertEqual(report.gates[0].unrelated_pr_count, 1)
 
+    def test_pagination_stops_on_repeated_empty_cursor_and_page_cap(self) -> None:
+        client = mq.GitHubClient("Xaebia/sexos", sleep_fn=lambda _s: None)
+        calls = 0
+
+        def repeated_cursor_graphql(query: str, variables: dict[str, object], **_kw: object) -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            if "pullRequests(states: OPEN" in query:
+                return {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "SAME_CUR"},
+                            "nodes": [
+                                {
+                                    "id": f"PR_{calls}",
+                                    "number": 600 + calls,
+                                    "title": "PR",
+                                    "isDraft": False,
+                                    "baseRefName": "master",
+                                    "headRefName": f"feat/{calls}",
+                                    "headRefOid": "11111111",
+                                    "mergeable": "MERGEABLE",
+                                    "mergeStateStatus": "CLEAN",
+                                    "files": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                                    "commits": {"nodes": []},
+                                    "timelineItems": {"nodes": []},
+                                }
+                            ],
+                        }
+                    }
+                }
+            raise AssertionError(f"Unexpected query: {query}")
+
+        with mock.patch.object(client, "graphql", side_effect=repeated_cursor_graphql):
+            prs = client.fetch_open_prs(max_pages=10)
+        # Page 1 returns SAME_CUR -> Page 2 sees SAME_CUR -> stops immediately (2 calls).
+        self.assertEqual(calls, 2)
+        self.assertEqual(len(prs), 2)
+
+        # Page cap respected when cursors keep advancing.
+        cap_calls = 0
+
+        def advancing_cursor_graphql(query: str, variables: dict[str, object], **_kw: object) -> dict[str, object]:
+            nonlocal cap_calls
+            cap_calls += 1
+            if "pullRequests(states: OPEN" in query:
+                return {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": f"CUR_{cap_calls}"},
+                            "nodes": [],
+                        }
+                    }
+                }
+            if "files(first: 100" in query:
+                return {
+                    "repository": {
+                        "pullRequest": {
+                            "files": {
+                                "pageInfo": {"hasNextPage": True, "endCursor": "FC_REPEAT"},
+                                "nodes": [{"path": "a.rs"}],
+                            }
+                        }
+                    }
+                }
+            if "contexts(first: 100" in query:
+                return {
+                    "repository": {
+                        "pullRequest": {
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "contexts": {
+                                                    "pageInfo": {"hasNextPage": True, "endCursor": ""},
+                                                    "nodes": [{"__typename": "CheckRun", "name": "x", "conclusion": "FAILURE"}],
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            raise AssertionError(f"Unexpected query: {query}")
+
+        with mock.patch.object(client, "graphql", side_effect=advancing_cursor_graphql):
+            client.fetch_open_prs(max_pages=3)
+            self.assertEqual(cap_calls, 3)
+            extra_files = client._fetch_pr_remaining_files(1, "FC_REPEAT")
+            self.assertEqual(extra_files, ["a.rs"])
+            extra_ctx = client._fetch_pr_remaining_context_nodes(1, "CC_START")
+            self.assertEqual(len(extra_ctx), 1)
+
+    def test_fetch_open_prs_skips_extra_pagination_for_draft_prs(self) -> None:
+        client = mq.GitHubClient("Xaebia/sexos", sleep_fn=lambda _s: None)
+        queries: list[str] = []
+
+        def fake_graphql(query: str, _variables: dict[str, object], **_kw: object) -> dict[str, object]:
+            queries.append(query)
+            return {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [
+                            {
+                                "id": "PR_777",
+                                "number": 777,
+                                "title": "Draft big PR",
+                                "isDraft": True,
+                                "baseRefName": "master",
+                                "headRefName": "wip/big",
+                                "headRefOid": "77777777",
+                                "mergeable": "MERGEABLE",
+                                "mergeStateStatus": "CLEAN",
+                                "files": {
+                                    "pageInfo": {"hasNextPage": True, "endCursor": "FC1"},
+                                    "nodes": [{"path": "a.rs"}],
+                                },
+                                "commits": {
+                                    "nodes": [
+                                        {
+                                            "commit": {
+                                                "oid": "77777777",
+                                                "statusCheckRollup": {
+                                                    "state": "FAILURE",
+                                                    "contexts": {
+                                                        "pageInfo": {"hasNextPage": True, "endCursor": "CC1"},
+                                                        "nodes": [],
+                                                    },
+                                                },
+                                            }
+                                        }
+                                    ]
+                                },
+                                "timelineItems": {"nodes": []},
+                            }
+                        ],
+                    }
+                }
+            }
+
+        with mock.patch.object(client, "graphql", side_effect=fake_graphql):
+            prs = client.fetch_open_prs()
+        self.assertEqual(len(prs), 1)
+        self.assertTrue(prs[0].is_draft)
+        self.assertEqual(len(queries), 1)
+
 
 class MergeGroupJobsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -413,6 +575,58 @@ class MergeGroupJobsTests(unittest.TestCase):
 
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0].failed_jobs, ())
+        # Failed job lookup with empty failed_jobs must NEVER fall back to run.name ("Rust CI").
+        failures = mq.collect_gate_failures([], mq_runs=runs)
+        self.assertEqual(failures, [])
+
+    def test_fetch_merge_group_runs_short_circuits_on_403_and_429(self) -> None:
+        for err_msg in ("HTTP 403 Forbidden", "HTTP 429 Too Many Requests"):
+            client = mq.GitHubClient("Xaebia/sexos", sleep_fn=lambda _s: None)
+            runs_json = json.dumps([
+                {
+                    "databaseId": 9201,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "name": "Rust CI",
+                    "headSha": "aaaa",
+                    "headBranch": "gh-readonly-queue/master/pr-1-a",
+                    "createdAt": "2026-12-25T10:00:00Z",
+                },
+                {
+                    "databaseId": 9202,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "name": "Rust CI",
+                    "headSha": "bbbb",
+                    "headBranch": "gh-readonly-queue/master/pr-2-b",
+                    "createdAt": "2026-12-25T10:01:00Z",
+                },
+                {
+                    "databaseId": 9203,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "name": "Rust CI",
+                    "headSha": "cccc",
+                    "headBranch": "gh-readonly-queue/master/pr-3-c",
+                    "createdAt": "2026-12-25T10:02:00Z",
+                },
+            ])
+            rest_calls = 0
+
+            def fake_rest(_path: str) -> dict[str, object]:
+                nonlocal rest_calls
+                rest_calls += 1
+                raise RuntimeError(err_msg)
+
+            with (
+                mock.patch.object(client, "_run_gh", return_value=runs_json),
+                mock.patch.object(client, "rest_get_json", side_effect=fake_rest),
+            ):
+                runs = client.fetch_merge_group_runs(limit=10)
+
+            self.assertEqual(len(runs), 3)
+            self.assertEqual(rest_calls, 1)
+            self.assertEqual(mq.collect_gate_failures([], mq_runs=runs), [])
 
 
 class UnknownRefreshAndDequeueGuardTests(unittest.TestCase):
@@ -536,6 +750,81 @@ class UnknownRefreshAndDequeueGuardTests(unittest.TestCase):
         dequeued = [a.pr_number for a in plan.actions if a.kind == "dequeue_poison"]
         self.assertEqual(dequeued, [203, 205])
 
+    def test_dequeue_guards_cascade_from_skipped_or_error_mq_entries(self) -> None:
+        # Pos 1: skipped draft UNMERGEABLE entry marks upstream unhealthy.
+        draft_unmergeable = _make_pr(301, is_draft=True, in_merge_queue=True, mergeable="CONFLICTING", merge_state_status="DIRTY")
+        # Pos 2: downstream clean PR with MQ FAILURE only -> spared because pos 1 was UNMERGEABLE!
+        downstream_spared = _make_pr(302, in_merge_queue=True, mergeable="MERGEABLE", merge_state_status="CLEAN", rollup_state="SUCCESS")
+        plan1 = mq.plan_actions(
+            [
+                mq.QueueEntry("Q1", 1, "UNMERGEABLE", draft_unmergeable),
+                mq.QueueEntry("Q2", 2, "UNMERGEABLE", downstream_spared, head_commit_rollup_state="FAILURE"),
+            ],
+            [draft_unmergeable, downstream_spared],
+            set(),
+            self.cfg,
+        )
+        self.assertEqual(plan1.actions, [])
+
+        # Pos 1 with head_commit_rollup_state == "ERROR" (not "FAILURE") on CLEAN PR -> NOT dequeued.
+        clean_err_mq = _make_pr(303, in_merge_queue=True, mergeable="MERGEABLE", merge_state_status="CLEAN", rollup_state="SUCCESS")
+        plan2 = mq.plan_actions(
+            [mq.QueueEntry("Q3", 1, "UNMERGEABLE", clean_err_mq, head_commit_rollup_state="ERROR")],
+            [clean_err_mq],
+            set(),
+            self.cfg,
+        )
+        self.assertEqual(plan2.actions, [])
+
+        # Pos 1 with explicit "FAILURE" and NO upstream unhealthy entry -> dequeued.
+        plan3 = mq.plan_actions(
+            [mq.QueueEntry("Q4", 1, "UNMERGEABLE", clean_err_mq, head_commit_rollup_state="FAILURE")],
+            [clean_err_mq],
+            set(),
+            self.cfg,
+        )
+        self.assertEqual([a.pr_number for a in plan3.actions], [303])
+
+    def test_apply_refresh_clears_stale_rollup_state_on_sha_change(self) -> None:
+        ev = mq.TimelineEvent("RemovedFromMergeQueueEvent", "2026-12-25T09:00:00Z", "failed_checks", "github-merge-queue")
+        pr = _make_pr(
+            401,
+            head_oid="1111111111111111",
+            mergeable="UNKNOWN",
+            merge_state_status="UNKNOWN",
+            rollup_state="SUCCESS",
+            timeline_events=(ev,),
+            failed_checks=(mq.CheckRunFailure("old-gate", "FAILURE"),),
+        )
+
+        class ShaMovedClient:
+            def refresh_pr_merge_state(self, _pr_number: int) -> dict[str, object]:
+                return {
+                    "mergeable": "MERGEABLE",
+                    "merge_state_status": "CLEAN",
+                    "rollup_state": None,  # New commit has no rollup yet!
+                    "head_oid": "2222222222222222",
+                }
+
+        _queue, refreshed_prs = mq.resolve_unknown_prs(ShaMovedClient(), [], [pr], self.cfg)
+        self.assertEqual(refreshed_prs[0].head_oid, "2222222222222222")
+        self.assertIsNone(refreshed_prs[0].rollup_state)
+        self.assertEqual(refreshed_prs[0].failed_checks, ())
+
+        # If rollup_state became FAILURE on new SHA while merge_state_status lagged, PR is NOT re-enqueued.
+        class ShaMovedFailClient:
+            def refresh_pr_merge_state(self, _pr_number: int) -> dict[str, object]:
+                return {
+                    "mergeable": "MERGEABLE",
+                    "merge_state_status": "CLEAN",
+                    "rollup_state": "FAILURE",
+                    "head_oid": "3333333333333333",
+                }
+
+        _q2, refreshed_fail = mq.resolve_unknown_prs(ShaMovedFailClient(), [], [pr], self.cfg)
+        plan = mq.plan_actions([], refreshed_fail, set(), self.cfg)
+        self.assertEqual(plan.actions, [])
+
 
 class ResilienceAndCliTests(unittest.TestCase):
     def test_transient_http_502_and_timeout_retried_but_403_not_retried(self) -> None:
@@ -574,6 +863,97 @@ class ResilienceAndCliTests(unittest.TestCase):
                 client.dequeue_pull_request("PR_999")
         self.assertEqual(m_run.call_count, 1)
         self.assertEqual(sleeps, [])
+
+    def test_graphql_uses_single_retry_loop_no_nested_multiplier(self) -> None:
+        sleeps: list[float] = []
+        client = mq.GitHubClient(
+            "Xaebia/sexos",
+            timeout=5.0,
+            max_attempts=3,
+            retry_backoff=0.25,
+            sleep_fn=sleeps.append,
+        )
+        with mock.patch("subprocess.run", return_value=_proc(1, "", "gh: HTTP 502 Bad Gateway")) as m_run:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
+                client.graphql("{ viewer { login } }", {}, retry=True)
+        # Strictly 3 attempts (NOT 3 * 3 = 9!).
+        self.assertEqual(m_run.call_count, 3)
+        self.assertEqual(sleeps, [0.25, 0.5])
+
+    def test_flake_history_rejects_non_list_and_invalid_completed_at(self) -> None:
+        now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "flake-state.json"
+            for bad_failures in (None, 123, True, "bad", {"a": 1}):
+                state_path.write_text(json.dumps({"failures": bad_failures}), encoding="utf-8")
+                self.assertEqual(mq.load_flake_history(state_path, now=now, window_hours=24), [])
+
+            # Missing or unparseable completed_at must be dropped in both load and save.
+            state_path.write_text(
+                json.dumps({
+                    "failures": [
+                        {"gate_name": "valid", "conclusion": "FAILURE", "pr_number": 1, "completed_at": "2026-12-25T10:00:00Z"},
+                        {"gate_name": "missing-ts", "conclusion": "FAILURE", "pr_number": 2},
+                        {"gate_name": "empty-ts", "conclusion": "FAILURE", "pr_number": 3, "completed_at": ""},
+                        {"gate_name": "garbage-ts", "conclusion": "FAILURE", "pr_number": 4, "completed_at": "not-a-timestamp"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            loaded = mq.load_flake_history(state_path, now=now, window_hours=24)
+            self.assertEqual([f.gate_name for f in loaded], ["valid"])
+
+            mq.save_flake_history(
+                state_path,
+                [
+                    mq.CheckRunFailure("valid", "FAILURE", pr_number=1, completed_at="2026-12-25T10:00:00Z"),
+                    mq.CheckRunFailure("missing-ts", "FAILURE", pr_number=2, completed_at=""),
+                    mq.CheckRunFailure("garbage-ts", "FAILURE", pr_number=3, completed_at="not-a-timestamp"),
+                ],
+                now=now,
+                window_hours=24,
+            )
+            saved_payload = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual([item["gate_name"] for item in saved_payload["failures"]], ["valid"])
+
+    def test_render_flake_report_markdown_sanitizes_html_comment_and_cells(self) -> None:
+        evil_gate = "gate --> <script>\n| pipe"
+        rec = mq.FlakeGateRecord(
+            gate_name=evil_gate,
+            severity="P0",
+            quarantine_recommended=True,
+            unrelated_pr_count=3,
+            failure_count=3,
+            merge_group_failure_count=0,
+            affected_prs=(1, 2, 3),
+            affected_branches=("a", "b", "c"),
+            conclusions=("FAILURE",),
+            sample_urls=(),
+            quarantine_reason="bad\nreason | pipe --> end",
+        )
+        report = mq.FlakeTelemetryReport(
+            repo="Xaebia/sexos",
+            base_branch="master",
+            quarantine_threshold=3,
+            scanned_pr_count=3,
+            scanned_mq_run_count=0,
+            total_gate_failures=3,
+            gates=[rec],
+            quarantined_gates=[rec],
+            generated_at="2026-12-25T12:00:00Z",
+        )
+        md = mq.render_flake_report_markdown(report)
+        comment_line = next(line for line in md.splitlines() if "mq-guardian:p0-flakes=" in line)
+        self.assertTrue(comment_line.startswith("<!-- mq-guardian:p0-flakes="))
+        self.assertTrue(comment_line.endswith(" -->"))
+        # Inner body between <!-- and --> must not contain unescaped -->
+        inner = comment_line[len("<!-- "): -len(" -->")]
+        self.assertNotIn("-->", inner)
+        table_rows = [line for line in md.splitlines() if line.startswith("| `gate")]
+        self.assertEqual(len(table_rows), 2)
+        for row in table_rows:
+            self.assertNotIn("\n", row)
+            self.assertIn("\\|", row)
 
     def test_invalid_json_and_corrupt_flake_state_handled_safely(self) -> None:
         client = mq.GitHubClient("Xaebia/sexos", max_attempts=1, sleep_fn=lambda _s: None)
@@ -648,10 +1028,11 @@ class ResilienceAndCliTests(unittest.TestCase):
             state_text = json.dumps(initial_state)
             state_path.write_text(state_text, encoding="utf-8")
 
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             open_pr = _make_pr(
                 501,
                 head_ref_name="feat/live",
-                failed_checks=(mq.CheckRunFailure("usb_storage_gate", "FAILURE"),),
+                failed_checks=(mq.CheckRunFailure("usb_storage_gate", "FAILURE", completed_at=now_iso),),
             )
 
             class FakeClient:

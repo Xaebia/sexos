@@ -56,6 +56,7 @@ jobs:
         id: guardian
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
           FLAKE_STATE_FILE: ${{ runner.temp }}/mq-guardian-state/flake-state.json
           FLAKE_REPORT_JSON: ${{ runner.temp }}/mq-guardian-reports/flake-report.json
@@ -64,12 +65,12 @@ jobs:
           mkdir -p "${{ runner.temp }}/mq-guardian-state" "${{ runner.temp }}/mq-guardian-reports"
           rc=0
           if [ "$DRY_RUN" = "1" ]; then
-            python3 scripts/mq_guardian.py --dry-run --repo "${{ github.repository }}" \
+            python3 scripts/mq_guardian.py --dry-run --repo "$GH_REPO" \
               --flake-state-file "$FLAKE_STATE_FILE" \
               --flake-report-json "$FLAKE_REPORT_JSON" \
               --flake-report-md "$FLAKE_REPORT_MD" || rc=$?
           else
-            python3 scripts/mq_guardian.py --apply --repo "${{ github.repository }}" \
+            python3 scripts/mq_guardian.py --apply --repo "$GH_REPO" \
               --flake-state-file "$FLAKE_STATE_FILE" \
               --flake-report-json "$FLAKE_REPORT_JSON" \
               --flake-report-md "$FLAKE_REPORT_MD" || rc=$?

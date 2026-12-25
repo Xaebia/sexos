@@ -85,6 +85,7 @@ DEFAULT_GH_RETRY_BACKOFF_SECONDS: float = 1.5
 DEFAULT_MAX_UNKNOWN_REFRESHES: int = 10
 DEFAULT_MAX_PR_FILE_PAGES: int = 5
 DEFAULT_MAX_PR_CONTEXT_PAGES: int = 10
+DEFAULT_MAX_OPEN_PR_PAGES: int = 40
 DEFAULT_MAX_MQ_JOB_FETCHES: int = 25
 
 TRANSIENT_GH_ERROR_MARKERS: tuple[str, ...] = (
@@ -394,6 +395,27 @@ def _md_cell(text: str) -> str:
     return " ".join(text.replace("|", "\\|").splitlines())
 
 
+def _sanitize_html_comment(text: str) -> str:
+    """Collapse newlines and neutralize HTML comment markers."""
+    collapsed = " ".join(text.splitlines())
+    return collapsed.replace("-->", "-\\->").replace("--!>", "-\\-!>").replace("<!--", "<\\!--")
+
+
+def _is_auth_or_rate_limit_error(message: str) -> bool:
+    """Return True when a GitHub API failure is an auth/permission or rate-limit block."""
+    lower = message.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "http 403",
+            "http 429",
+            "resource not accessible by integration",
+            "rate limit exceeded",
+            "secondary rate limit",
+        )
+    )
+
+
 def parse_check_context_nodes(
     context_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     pr_number: int,
@@ -540,8 +562,7 @@ def collect_gate_failures(
         concl = run.conclusion.strip().upper()
         if concl not in FAILING_CHECK_CONCLUSIONS:
             continue
-        gate_names = list(run.failed_jobs) if run.failed_jobs else ([run.name] if run.name else [])
-        for gate_name in gate_names:
+        for gate_name in run.failed_jobs:
             add(CheckRunFailure(
                 gate_name=gate_name,
                 conclusion=concl,
@@ -568,8 +589,12 @@ def load_flake_history(
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
+    if not isinstance(payload, dict):
+        return []
+    items = payload.get("failures")
+    if not isinstance(items, list):
+        return []
     cutoff = (now or _utc_now()) - timedelta(hours=max(1, window_hours))
-    items = payload.get("failures", []) if isinstance(payload, dict) else []
     loaded: list[CheckRunFailure] = []
     for raw in items:
         if not isinstance(raw, dict):
@@ -577,9 +602,11 @@ def load_flake_history(
         gate_name = str(raw.get("gate_name") or "").strip()
         if not gate_name:
             continue
-        completed_at = str(raw.get("completed_at") or "")
+        completed_at = raw.get("completed_at")
+        if not isinstance(completed_at, str) or not completed_at.strip():
+            continue
         ts = _parse_iso_utc(completed_at)
-        if ts is not None and ts < cutoff:
+        if ts is None or ts < cutoff:
             continue
         loaded.append(CheckRunFailure(
             gate_name=gate_name,
@@ -605,8 +632,10 @@ def save_flake_history(
     cutoff = ref_now - timedelta(hours=max(1, window_hours))
     kept: list[dict[str, Any]] = []
     for item in failures:
+        if not item.completed_at or not item.completed_at.strip():
+            continue
         ts = _parse_iso_utc(item.completed_at)
-        if ts is not None and ts < cutoff:
+        if ts is None or ts < cutoff:
             continue
         kept.append({
             "gate_name": item.gate_name,
@@ -615,7 +644,7 @@ def save_flake_history(
             "head_oid": item.head_oid,
             "pr_branch": item.pr_branch,
             "details_url": item.details_url,
-            "completed_at": item.completed_at or _format_iso_utc(ref_now),
+            "completed_at": item.completed_at,
             "source": item.source,
         })
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -807,7 +836,7 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
     ]
 
     if report.quarantined_gates:
-        names = ",".join(r.gate_name for r in report.quarantined_gates)
+        names = ",".join(_sanitize_html_comment(r.gate_name) for r in report.quarantined_gates)
         lines.extend([
             f"<!-- mq-guardian:p0-flakes={names} -->",
             "#### P0 Quarantine Alerts",
@@ -816,12 +845,13 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
             "|------|----------|---------------|----------------|--------------|-------------|---------------------------|",
         ])
         for rec in report.quarantined_gates:
-            gate_safe = rec.gate_name.replace("|", "\\|")
-            prs_cell = ", ".join(f"`#{n}`" for n in rec.affected_prs) or "-"
-            concl_cell = ", ".join(rec.conclusions) or "-"
-            reason_safe = rec.quarantine_reason.replace("|", "\\|")
+            gate_safe = _md_cell(rec.gate_name)
+            sev_safe = _md_cell(rec.severity)
+            prs_cell = _md_cell(", ".join(f"`#{n}`" for n in rec.affected_prs) or "-")
+            concl_cell = _md_cell(", ".join(rec.conclusions) or "-")
+            reason_safe = _md_cell(rec.quarantine_reason)
             lines.append(
-                f"| `{gate_safe}` | **{rec.severity}** | {rec.unrelated_pr_count} | "
+                f"| `{gate_safe}` | **{sev_safe}** | {rec.unrelated_pr_count} | "
                 f"{rec.failure_count} | {prs_cell} | {concl_cell} | {reason_safe} |"
             )
         lines.append("")
@@ -834,11 +864,12 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
             "|------|----------|------------|---------------|---------------|--------------|",
         ])
         for rec in report.gates:
-            gate_safe = rec.gate_name.replace("|", "\\|")
-            prs_cell = ", ".join(f"`#{n}`" for n in rec.affected_prs) or "-"
+            gate_safe = _md_cell(rec.gate_name)
+            sev_safe = _md_cell(rec.severity)
+            prs_cell = _md_cell(", ".join(f"`#{n}`" for n in rec.affected_prs) or "-")
             q_cell = "YES (P0)" if rec.quarantine_recommended else "no"
             lines.append(
-                f"| `{gate_safe}` | `{rec.severity}` | {q_cell} | {rec.unrelated_pr_count} | "
+                f"| `{gate_safe}` | `{sev_safe}` | {q_cell} | {rec.unrelated_pr_count} | "
                 f"{rec.failure_count} ({rec.merge_group_failure_count}) | {prs_cell} |"
             )
         lines.append("")
@@ -854,7 +885,7 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
 def is_confirmed_poison_entry(
     entry: QueueEntry,
     *,
-    upstream_dequeued: bool = False,
+    upstream_unhealthy: bool = False,
 ) -> tuple[bool, str]:
     """Verify an UNMERGEABLE queue entry is genuinely broken before dequeuing.
 
@@ -867,18 +898,15 @@ def is_confirmed_poison_entry(
 
     dirty = is_dirty_or_conflicting(pr)
     pr_head_failing = bool(pr.rollup_state and pr.rollup_state.upper() in FAILING_ROLLUP_STATES)
-    mq_commit_failing = bool(
-        entry.head_commit_rollup_state
-        and entry.head_commit_rollup_state.upper() in FAILING_ROLLUP_STATES
-    )
+    mq_commit_failing = (entry.head_commit_rollup_state or "").strip().upper() == "FAILURE"
 
     if pr.merge_state_status == "UNKNOWN" and pr.mergeable == "UNKNOWN" and not (
         pr_head_failing or mq_commit_failing
     ):
         return False, "mergeability UNKNOWN (refusing blind dequeue)"
 
-    if upstream_dequeued and not (dirty or pr_head_failing):
-        return False, "downstream of dequeued poison entry; wait for queue rebuild"
+    if upstream_unhealthy and not (dirty or pr_head_failing):
+        return False, "upstream queue entry is UNMERGEABLE/failing; wait for queue rebuild"
 
     if dirty or pr_head_failing or mq_commit_failing:
         return True, ""
@@ -998,14 +1026,28 @@ def resolve_unknown_prs(
         data = refreshed_by_num.get(pr.number)
         if not data:
             return pr
+        refreshed_oid = data.get("head_oid") or ""
+        new_head_oid = refreshed_oid or pr.head_oid
+        sha_changed = bool(refreshed_oid and pr.head_oid and refreshed_oid.lower() != pr.head_oid.lower())
+        if sha_changed:
+            new_rollup_state = data.get("rollup_state")
+            new_failed_checks: tuple[CheckRunFailure, ...] = ()
+        else:
+            new_rollup_state = (
+                data.get("rollup_state")
+                if data.get("rollup_state") is not None
+                else pr.rollup_state
+            )
+            new_failed_checks = pr.failed_checks
         return replace(
             pr,
             is_draft=bool(data.get("is_draft", pr.is_draft)),
             mergeable=data.get("mergeable") or pr.mergeable,
             merge_state_status=data.get("merge_state_status") or pr.merge_state_status,
-            rollup_state=data.get("rollup_state") if data.get("rollup_state") is not None else pr.rollup_state,
-            head_oid=data.get("head_oid") or pr.head_oid,
+            rollup_state=new_rollup_state,
+            head_oid=new_head_oid,
             in_merge_queue=bool(data.get("in_merge_queue", pr.in_merge_queue)),
+            failed_checks=new_failed_checks,
         )
 
     new_open_prs = [_apply_refresh(pr) for pr in open_prs]
@@ -1037,14 +1079,25 @@ def plan_actions(
 
     sorted_queue = sorted(queue_entries, key=lambda e: e.position)
     dequeued_pr_numbers: set[int] = set()
+    upstream_unhealthy = False
 
     # ------------------------------------------------------------------
     # Rule 1: Dequeue [UNMERGEABLE] poison entries from the merge queue
     # ------------------------------------------------------------------
     for idx, entry in enumerate(sorted_queue):
+        pr = entry.pull_request
+        entry_unhealthy = (
+            entry.state == "UNMERGEABLE"
+            or is_dirty_or_conflicting(pr)
+            or bool(pr.rollup_state and pr.rollup_state.upper() in FAILING_ROLLUP_STATES)
+            or (entry.head_commit_rollup_state or "").strip().upper() in FAILING_ROLLUP_STATES
+        )
+        was_upstream_unhealthy = upstream_unhealthy
+        if entry_unhealthy:
+            upstream_unhealthy = True
+
         if entry.state != "UNMERGEABLE":
             continue
-        pr = entry.pull_request
         if pr.is_draft:
             plan.skipped.append(SkippedItem(pr.number, "poison", "draft PR"))
             continue
@@ -1055,7 +1108,7 @@ def plan_actions(
 
         confirmed, skip_reason = is_confirmed_poison_entry(
             entry,
-            upstream_dequeued=bool(dequeued_pr_numbers),
+            upstream_unhealthy=was_upstream_unhealthy,
         )
         if not confirmed:
             plan.skipped.append(SkippedItem(pr.number, "poison", skip_reason))
@@ -1518,7 +1571,13 @@ class GitHubClient:
 
         attempts = self.max_attempts if retry else 1
         for attempt in range(attempts):
-            raw = self._run_gh(args, retry=retry)
+            try:
+                raw = self._run_gh(args, retry=False)
+            except RuntimeError as exc:
+                if attempt + 1 < attempts and _is_transient_gh_error(str(exc)):
+                    self.sleep_fn(self.retry_backoff * (2 ** attempt))
+                    continue
+                raise
             payload = _parse_json_output(raw, "gh api graphql")
             if not isinstance(payload, dict):
                 raise RuntimeError(f"Expected JSON object from gh api graphql, got {type(payload).__name__}")
@@ -1599,9 +1658,11 @@ class GitHubClient:
     def _fetch_pr_remaining_files(self, pr_number: int, start_cursor: str | None) -> list[str]:
         extra: list[str] = []
         cursor = start_cursor
+        seen_cursors: set[str] = set()
         for _page in range(DEFAULT_MAX_PR_FILE_PAGES):
-            if not cursor:
+            if not cursor or cursor in seen_cursors:
                 break
+            seen_cursors.add(cursor)
             try:
                 data = self.graphql(
                     PR_FILES_QUERY,
@@ -1615,17 +1676,20 @@ class GitHubClient:
                 if isinstance(item, dict) and item.get("path"):
                     extra.append(item["path"])
             page_info = files_conn.get("pageInfo") or {}
-            if not page_info.get("hasNextPage"):
+            next_cursor = page_info.get("endCursor")
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor in seen_cursors:
                 break
-            cursor = page_info.get("endCursor")
+            cursor = next_cursor
         return extra
 
     def _fetch_pr_remaining_context_nodes(self, pr_number: int, start_cursor: str | None) -> list[dict[str, Any]]:
         extra: list[dict[str, Any]] = []
         cursor = start_cursor
+        seen_cursors: set[str] = set()
         for _page in range(DEFAULT_MAX_PR_CONTEXT_PAGES):
-            if not cursor:
+            if not cursor or cursor in seen_cursors:
                 break
+            seen_cursors.add(cursor)
             try:
                 data = self.graphql(
                     PR_CHECK_CONTEXTS_QUERY,
@@ -1643,16 +1707,22 @@ class GitHubClient:
                 if isinstance(ctx, dict):
                     extra.append(ctx)
             page_info = contexts_conn.get("pageInfo") or {}
-            if not page_info.get("hasNextPage"):
+            next_cursor = page_info.get("endCursor")
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor in seen_cursors:
                 break
-            cursor = page_info.get("endCursor")
+            cursor = next_cursor
         return extra
 
-    def fetch_open_prs(self) -> list[PullRequest]:
+    def fetch_open_prs(self, *, max_pages: int = DEFAULT_MAX_OPEN_PR_PAGES) -> list[PullRequest]:
         prs: list[PullRequest] = []
         seen_numbers: set[int] = set()
+        seen_cursors: set[str] = set()
         cursor: str | None = None
-        while True:
+        for _page in range(max(1, max_pages)):
+            if cursor is not None:
+                if not cursor or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
             data = self.graphql(
                 OPEN_PRS_QUERY,
                 {"owner": self.owner, "name": self.name, "cursor": cursor},
@@ -1666,6 +1736,7 @@ class GitHubClient:
                     continue
                 seen_numbers.add(pr_number)
 
+                is_draft = bool(node.get("isDraft"))
                 head_oid = node.get("headRefOid") or ""
                 head_ref = node.get("headRefName") or ""
 
@@ -1676,7 +1747,7 @@ class GitHubClient:
                     if isinstance(f, dict) and f.get("path")
                 ]
                 files_page_info = files_conn.get("pageInfo") or {}
-                if files_page_info.get("hasNextPage"):
+                if not is_draft and files_page_info.get("hasNextPage"):
                     changed_files_list.extend(
                         self._fetch_pr_remaining_files(pr_number, files_page_info.get("endCursor"))
                     )
@@ -1694,7 +1765,7 @@ class GitHubClient:
                             ctx for ctx in (contexts_conn.get("nodes") or []) if isinstance(ctx, dict)
                         ]
                         ctx_page_info = contexts_conn.get("pageInfo") or {}
-                        if ctx_page_info.get("hasNextPage"):
+                        if not is_draft and ctx_page_info.get("hasNextPage"):
                             all_context_nodes.extend(
                                 self._fetch_pr_remaining_context_nodes(
                                     pr_number,
@@ -1735,7 +1806,7 @@ class GitHubClient:
                     id=node["id"],
                     number=pr_number,
                     title=node.get("title") or "",
-                    is_draft=bool(node.get("isDraft")),
+                    is_draft=is_draft,
                     base_ref_name=node.get("baseRefName") or "",
                     head_ref_name=head_ref,
                     head_oid=head_oid,
@@ -1752,9 +1823,10 @@ class GitHubClient:
                 ))
 
             page_info = conn.get("pageInfo") or {}
-            if not page_info.get("hasNextPage"):
+            next_cursor = page_info.get("endCursor")
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor in seen_cursors:
                 break
-            cursor = page_info.get("endCursor")
+            cursor = next_cursor
         return prs
 
     def refresh_pr_merge_state(
@@ -1915,6 +1987,7 @@ class GitHubClient:
             raise RuntimeError(f"Expected JSON list from gh run list, got {type(items).__name__}")
         runs: list[WorkflowRun] = []
         job_fetches = 0
+        job_lookup_blocked = False
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -1923,12 +1996,18 @@ class GitHubClient:
                 continue
             conclusion = item.get("conclusion") or ""
             failed_jobs: tuple[str, ...] = ()
-            if conclusion.strip().upper() in FAILING_CHECK_CONCLUSIONS and job_fetches < max_job_fetches:
+            if (
+                not job_lookup_blocked
+                and conclusion.strip().upper() in FAILING_CHECK_CONCLUSIONS
+                and job_fetches < max_job_fetches
+            ):
                 job_fetches += 1
                 try:
                     failed_jobs = self.fetch_failed_jobs_for_run(run_id)
-                except RuntimeError:
+                except RuntimeError as exc:
                     failed_jobs = ()
+                    if _is_auth_or_rate_limit_error(str(exc)):
+                        job_lookup_blocked = True
             runs.append(WorkflowRun(
                 database_id=run_id,
                 status=item.get("status") or "",
