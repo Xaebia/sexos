@@ -41,5 +41,6 @@ pub use specimen::{
 pub use validator::{
     sha256_digest, sha256_hex, validate_bundle, validate_bundle_with_limit, validate_font_bytes,
     validate_input, InputFormat, InstallPreview, ValidatedFace, ValidatedFontAsset,
-    ValidationError, DEFAULT_MAX_ARCHIVE_MEMBER_BYTES,
+    ValidationError, DEFAULT_MAX_ARCHIVE_MEMBER_BYTES, DEFAULT_MAX_BUNDLE_TOTAL_BYTES,
+    MAX_BUNDLE_FONTS, MAX_COLLECTION_FACES, MAX_SFNT_TABLES,
 };
