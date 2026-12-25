@@ -1,4 +1,4 @@
-# PR 1871: # Fans in sleep: no floor while asleep, heat curves stay. Close the lid with nothing
+# PR 1871: Fans in sleep: no floor while asleep, heat curves stay. Close the lid with nothing
 # running for 1 min (or `sleep` in Spindle if it has one), open it, then read the lines.
 name = "pr-1871"
 about = "fan floor off in sleep, back after wake"
@@ -8,13 +8,13 @@ proof = "P3"
 send = "hw sexacpi.awcc.fans"
 wait = 6
 expect = ['\[sexacpi\.awcc\.fans\] mode=cool70 asleep=1', '\[sexacpi\.awcc\.fans\] mode=cool70 asleep=0']
+forbid = ['(?i)panic']
 
 # asleep: the balanced fan table, the person's own profile back on wake (from performance)
 [[step]]
 send = "hw sexacpi.awcc.set"
 wait = 6
 expect = ['why=sleep enter=1 ok=1', 'why=sleep enter=0 ok=1']
-forbid = ['(?i)panic']
 forbid = ['(?i)panic']
 
 [[step]]
