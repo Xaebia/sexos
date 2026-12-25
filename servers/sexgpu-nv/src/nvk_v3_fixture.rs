@@ -246,6 +246,9 @@ pub(super) struct Service<'a> {
     parked_since: Option<u64>,
     time_parks: u64,
     most_pending: u32,
+    /// Parks because no slot for the service's own methods was free.
+    time_no_slot: u64,
+    trace: Trace,
     /// Batches finished at the last pass, and since when.
     batch_at: (u64, u64),
     /// The newest address ranges taken off this lane (start, end, tick), for a fault's line.
@@ -393,6 +396,41 @@ impl ServiceGpu<'_, '_, '_, '_> {
                 LABEL, phase, error, self.channel.put(), pgraph, waited, line.as_str()
             ),
         }
+    }
+}
+
+/// Events of [`Trace`]: about two of Fernbank's frames.
+const TRACE_KEPT: usize = 48;
+
+/// The newest events of a lane, for one line a second: `s` a batch handed over whole and
+/// `d` a batch seen done (with the count of both), `p` a batch stopped at a full ring and
+/// `g` it went on (with the entries the GPU still had to fetch).
+struct Trace {
+    events: [(u64, char, u64); TRACE_KEPT],
+    next: usize,
+}
+
+impl Trace {
+    fn add(&mut self, tick: u64, what: char, value: u64) {
+        self.events[self.next % TRACE_KEPT] = (tick, what, value);
+        self.next = self.next.wrapping_add(1);
+    }
+
+    fn oldest_first(&self) -> impl DoubleEndedIterator<Item = &(u64, char, u64)> {
+        let (new, old) = self.events.split_at(self.next % TRACE_KEPT);
+        old.iter().chain(new).filter(|event| event.1 != ' ')
+    }
+
+    fn last_park(&self) -> char {
+        self.oldest_first().rev().map(|event| event.1).find(|what| matches!(what, 'p' | 'g')).unwrap_or('g')
+    }
+
+    fn line(&self, now: u64) -> alloc::string::String {
+        let mut line = alloc::string::String::new();
+        for (tick, what, value) in self.oldest_first() {
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" {}:{}{}", now.wrapping_sub(*tick), what, value));
+        }
+        line
     }
 }
 
@@ -717,6 +755,8 @@ impl<'a> Service<'a> {
             parked_since: None,
             time_parks: 0,
             most_pending: 0,
+            time_no_slot: 0,
+            trace: Trace { events: [(0, ' ', 0); TRACE_KEPT], next: 0 },
             batch_at: (0, 0),
             unbound: Unbound { ranges: [(0, 0, 0); UNBOUND_KEPT], next: 0 },
             waiters: [None; MAX_CLIENTS],
@@ -826,6 +866,9 @@ impl<'a> Service<'a> {
                 self.time_unfetched_ms += ms;
             }
             self.time_batch_ms = self.time_batch_ms.max(now.wrapping_sub(self.batch_at.1));
+        }
+        if done != self.batch_at.0 {
+            self.trace.add(now, 'd', done);
         }
         if done != self.batch_at.0 || self.gpu_since.is_none() {
             self.batch_at = (done, now);
@@ -1659,18 +1702,20 @@ impl<'a> Service<'a> {
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={} unfetched_ms={} longest_batch_ms={} parked_ms={} parks={} most_entries={}/{}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={} unfetched_ms={} longest_batch_ms={} parked_ms={} parks={} no_slot={} most_entries={}/{}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
                     self.time_room_ms, self.time_kicks,
                     self.time_kick_tsc / super::TSC_PER_US.load(super::Ordering::Relaxed).max(1),
                     self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_gpu_ms,
                     self.time_unfetched_ms, self.time_batch_ms, self.time_parked_ms, self.time_parks,
-                    self.most_pending, self.channel.entries()
+                    self.time_no_slot, self.most_pending, self.channel.entries()
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
                 (self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_kick_tsc) = (0, 0, 0, 0);
                 (self.time_gpu_ms, self.time_unfetched_ms, self.time_batch_ms) = (0, 0, 0);
+                log!("{} phase=trace ms_ago:event={}", LABEL, self.trace.line(now).as_str());
                 (self.time_parked_ms, self.time_parks, self.most_pending) = (0, 0, 0);
+                self.time_no_slot = 0;
             }
             self.probe_at = now;
             // A program lane is judged by `watch_stalls`, which tells its programs through
@@ -1780,7 +1825,19 @@ impl<'a> Service<'a> {
             let _ = unsafe { gpu.channel.publish(gpu.bar0) };
         }
         self.most_pending = self.most_pending.max(gpu.channel.pending(gpu.bar0).unwrap_or(0));
-        self.time_parks += u64::from(self.queues.midway().is_some());
+        let no_slot = gpu.channel.lacks_slot(gpu.bar0);
+        let parked = matches!(drained, Drain::Parked);
+        self.time_parks += u64::from(parked);
+        self.time_no_slot += u64::from(parked && no_slot);
+        let now = sex_pdx::get_ticks();
+        if any_published {
+            let sealed = self.contexts.iter().flatten()
+                .fold(0u64, |sum, c| sum.wrapping_add(self.queues.sealed(c.slot).unwrap_or(0)));
+            self.trace.add(now, 's', sealed);
+        }
+        if parked != (self.trace.last_park() == 'p') {
+            self.trace.add(now, if parked { 'p' } else { 'g' }, u64::from(gpu.channel.pending(gpu.bar0).unwrap_or(0)));
+        }
         // Resume any parked bind contexts belonging to this client.
         for k in 0..MAX_CONTEXTS {
             let Some(c) = self.contexts[k] else { continue };
