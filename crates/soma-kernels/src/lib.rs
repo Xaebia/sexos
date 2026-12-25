@@ -26,6 +26,7 @@ pub mod ops;
 pub mod quant;
 pub mod spirv;
 pub mod target;
+pub mod turbo_kv;
 
 /// Common error type for SOMA kernel reference oracles and dispatch builders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,4 +56,9 @@ pub use target::{
     dispatch_fnords_recover, dispatch_lora_bwd, dispatch_lora_fwd, dispatch_q4k_gemv,
     dispatch_q6k_gemv, BufferAccess, BufferBindingDesc, DispatchDescriptor, GpuArchProfile,
     GpuTarget, MemoryDomain, SomaKernelKind,
+};
+pub use turbo_kv::{
+    fwht_inplace, fwht_normalized_inplace, is_valid_turbo_dim, PreparedQuery, TurboKvCodec,
+    TurboKvMode, LLOYD_MAX_2BIT, LLOYD_MAX_3BIT, LLOYD_MAX_4BIT, TURBO_KV_HEADER_BYTES,
+    TURBO_KV_MAX_DIM,
 };

@@ -7,10 +7,11 @@
 //! document relayout when only paint state changed, and [`LayoutInvalidation::dirty_bounds`]
 //! to clip partial repaints to the affected bounding box.
 
-use crate::dom::{Dom, NodeId};
+use crate::dom::{Dom, Kind, NodeId};
 use crate::layout::{FontKey, Host, Page};
-use crate::style::Style;
+use crate::style::{Display, Style};
 use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
 
 /// Classification of how a DOM or style change affects layout and painting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,7 +99,9 @@ pub fn classify_style_change(old: &Style, new: &Style) -> InvalidationKind {
         || old.box_sizing_border != new.box_sizing_border
         || old.letter_spacing != new.letter_spacing
         || old.vertical_super != new.vertical_super
-        || old.family != new.family;
+        || old.family != new.family
+        || old.generated != new.generated
+        || old.generated_text != new.generated_text;
 
     if geom_changed {
         return InvalidationKind::SubtreeLayout;
@@ -118,13 +121,40 @@ pub fn classify_style_change(old: &Style, new: &Style) -> InvalidationKind {
         || old.shadow != new.shadow
         || old.translate != new.translate
         || old.linear != new.linear
-        || old.origin != new.origin;
+        || old.origin != new.origin
+        || old.pixelated_images != new.pixelated_images;
 
     if paint_changed {
         InvalidationKind::PaintOnly
     } else {
         InvalidationKind::None
     }
+}
+
+/// Returns `true` when any CSS-inherited property (including custom properties
+/// in [`Style::vars`]) changed between `old` and `new`, meaning descendant
+/// elements may have changed computed style even if no selector re-matched them.
+pub fn inherited_style_changed(old: &Style, new: &Style) -> bool {
+    old.color != new.color
+        || old.font_size != new.font_size
+        || old.bold != new.bold
+        || old.italic != new.italic
+        || old.mono != new.mono
+        || old.family != new.family
+        || old.line_height != new.line_height
+        || old.align != new.align
+        || old.white_space != new.white_space
+        || old.pixelated_images != new.pixelated_images
+        || old.underline != new.underline
+        || old.strike != new.strike
+        || old.transform != new.transform
+        || old.list_style != new.list_style
+        || old.hidden != new.hidden
+        || old.pointer_events != new.pointer_events
+        || old.letter_spacing != new.letter_spacing
+        || old.border_collapse != new.border_collapse
+        || old.border_spacing != new.border_spacing
+        || (!alloc::rc::Rc::ptr_eq(&old.vars, &new.vars) && old.vars != new.vars)
 }
 
 /// Version-stamped, dirty-subtree tracker for incremental layout and paint.
@@ -278,6 +308,52 @@ impl LayoutInvalidation {
         self.diff_ancestor_chains(dom, old_styles, new_styles, old_focus, new_focus)
     }
 
+    /// Evaluates a set of explicitly restyled `changed_nodes` by comparing `old_styles`
+    /// against `new_styles`, marking each changed node paint-, subtree-, or full-layout
+    /// dirty accordingly and returning the strongest [`InvalidationKind`].
+    pub fn mark_restyled_nodes(
+        &mut self,
+        dom: &Dom,
+        old_styles: &[Option<Style>],
+        new_styles: &[Option<Style>],
+        changed_nodes: &[NodeId],
+    ) -> InvalidationKind {
+        let mut worst = InvalidationKind::None;
+        for &id in changed_nodes {
+            let kind = self.record_style_change(
+                dom,
+                id,
+                old_styles.get(id).and_then(|s| s.as_ref()),
+                new_styles.get(id).and_then(|s| s.as_ref()),
+            );
+            worst = worst.max(kind);
+        }
+        worst
+    }
+
+    /// Classifies and records a single node's style transition without requiring a
+    /// full copy of the old style array.
+    pub(crate) fn record_style_change(
+        &mut self,
+        dom: &Dom,
+        id: NodeId,
+        old: Option<&Style>,
+        new: Option<&Style>,
+    ) -> InvalidationKind {
+        let kind = match (old, new) {
+            (Some(o), Some(n)) => classify_style_change(o, n),
+            (None, None) => InvalidationKind::None,
+            _ => InvalidationKind::FullLayout,
+        };
+        match kind {
+            InvalidationKind::None => {}
+            InvalidationKind::PaintOnly => self.mark_paint_dirty(id),
+            InvalidationKind::SubtreeLayout => self.mark_subtree_dirty(dom, id),
+            InvalidationKind::FullLayout => self.mark_full_layout(),
+        }
+        kind
+    }
+
     fn diff_ancestor_chains(
         &mut self,
         dom: &Dom,
@@ -286,34 +362,47 @@ impl LayoutInvalidation {
         a: Option<NodeId>,
         b: Option<NodeId>,
     ) -> InvalidationKind {
-        let mut affected = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut stack: Vec<NodeId> = Vec::new();
         for start in [a, b].into_iter().flatten() {
             let mut cur = Some(start);
             while let Some(id) = cur {
-                if !affected.insert(id) {
+                if !visited.insert(id) {
                     break;
                 }
+                stack.push(id);
                 cur = dom.nodes.get(id).and_then(|n| n.parent);
             }
         }
 
         let mut worst = InvalidationKind::None;
-        for id in affected {
-            let kind = match (
-                old_styles.get(id).and_then(|s| s.as_ref()),
-                new_styles.get(id).and_then(|s| s.as_ref()),
-            ) {
-                (Some(o), Some(n)) => classify_style_change(o, n),
-                (None, None) => InvalidationKind::None,
-                _ => InvalidationKind::FullLayout,
-            };
-            match kind {
-                InvalidationKind::None => {}
-                InvalidationKind::PaintOnly => self.mark_paint_dirty(id),
-                InvalidationKind::SubtreeLayout => self.mark_subtree_dirty(dom, id),
-                InvalidationKind::FullLayout => self.mark_full_layout(),
-            }
+        while let Some(id) = stack.pop() {
+            let old = old_styles.get(id).and_then(|s| s.as_ref());
+            let new = new_styles.get(id).and_then(|s| s.as_ref());
+            let kind = self.record_style_change(dom, id, old, new);
             worst = worst.max(kind);
+
+            // Soundness: if an inherited property or `display: none` visibility toggled
+            // on `id`, descendants may have changed computed style even if they are not
+            // on the ancestor chain of `a` or `b`.
+            let propagates = match (old, new) {
+                (Some(o), Some(n)) => {
+                    inherited_style_changed(o, n)
+                        || (o.display == Display::None) != (n.display == Display::None)
+                }
+                _ => false,
+            };
+            if propagates {
+                if let Some(node) = dom.nodes.get(id) {
+                    for &child in &node.children {
+                        if matches!(dom.nodes.get(child).map(|n| &n.kind), Some(Kind::Element { .. }))
+                            && visited.insert(child)
+                        {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
         }
         worst
     }
@@ -494,5 +583,57 @@ mod tests {
         inv.mark_viewport_change(1024, 768);
         assert!(inv.needs_full_layout());
         assert!(!inv.can_skip_layout(ver, (1024, 768)));
+    }
+
+    #[test]
+    fn hover_inherited_child_is_marked_dirty() {
+        let html = r#"<html><head><style>
+            a { color: #111; }
+            a:hover { color: #d00; }
+        </style></head><body><a id="lnk" href="/x"><span id="inner">Hi</span></a></body></html>"#;
+        let mut dom = parse::parse(html);
+        let lnk = dom.by_id(Dom::ROOT, "lnk").unwrap();
+        let inner = dom.by_id(Dom::ROOT, "inner").unwrap();
+
+        let old_styles = styles(&dom, &[], 800, 600);
+        let mut inv = LayoutInvalidation::new();
+        let ver = inv.commit_layout((800, 600));
+        inv.commit_paint();
+
+        dom.hover = Some(lnk);
+        let new_styles = styles(&dom, &[], 800, 600);
+        assert!(inherited_style_changed(
+            old_styles[lnk].as_ref().unwrap(),
+            new_styles[lnk].as_ref().unwrap(),
+        ));
+        let kind = inv.mark_hover_change(&dom, &old_styles, &new_styles, None, Some(lnk));
+        assert_eq!(kind, InvalidationKind::PaintOnly);
+        assert!(inv.can_skip_layout(ver, (800, 600)));
+        assert!(inv.dirty_paint_nodes().contains(&lnk));
+        assert!(inv.dirty_paint_nodes().contains(&inner));
+    }
+
+    #[test]
+    fn mark_restyled_nodes_classifies_arbitrary_nodes() {
+        let html = r#"<html><head><style>
+            .card .drop { color: #111; }
+            .card:hover .drop { color: #0a0; }
+        </style></head><body><div id="c" class="card"><div id="d" class="drop">Menu</div></div></body></html>"#;
+        let mut dom = parse::parse(html);
+        let c = dom.by_id(Dom::ROOT, "c").unwrap();
+        let d = dom.by_id(Dom::ROOT, "d").unwrap();
+
+        let old_styles = styles(&dom, &[], 800, 600);
+        let mut inv = LayoutInvalidation::new();
+        let ver = inv.commit_layout((800, 600));
+        inv.commit_paint();
+
+        dom.hover = Some(c);
+        let new_styles = styles(&dom, &[], 800, 600);
+        let kind = inv.mark_restyled_nodes(&dom, &old_styles, &new_styles, &[c, d]);
+        assert_eq!(kind, InvalidationKind::PaintOnly);
+        assert!(inv.can_skip_layout(ver, (800, 600)));
+        assert!(!inv.dirty_paint_nodes().contains(&c));
+        assert!(inv.dirty_paint_nodes().contains(&d));
     }
 }
