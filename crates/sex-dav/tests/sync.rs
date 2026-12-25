@@ -232,4 +232,364 @@ fn a_colour_with_multibyte_text_is_refused_not_a_panic() {
     // Found by fuzz_dav: six bytes long, but byte 6 falls inside a multi-byte character.
     assert_eq!(sex_dav::dav::parse_color("#!!\u{0}\u{0}\u{0}\u{FFFD}"), None);
     assert_eq!(sex_dav::dav::parse_color("#ff8800"), Some(0xff8800));
+    assert_eq!(sex_dav::dav::parse_color("#+12345"), None);
+    assert_eq!(sex_dav::dav::parse_color("#ff8800ZZ"), None);
+    assert_eq!(sex_dav::dav::parse_color("#3574E8FF"), Some(0x3574E8));
 }
+
+#[test]
+fn percent_decoding_and_path_traversal_edge_cases() {
+    // Leading '+' must not be accepted as a hex digit (Rust's from_str_radix pitfall).
+    assert_eq!(sex_dav::unpercent("/a/%+a/%+d/%+0.ics"), "/a/%+a/%+d/%+0.ics");
+    assert_eq!(sex_dav::unpercent("/a/%40/%20/%zz/%4/%"), "/a/@/ /%zz/%4/%");
+    assert_eq!(sex_dav::unpercent("/a/%FF%FE.ics"), "/a/%FF%FE.ics");
+
+    // Dot-segment normalization & protocol-relative collapsing in resolve.
+    assert_eq!(sex_dav::resolve("/a/b/", "./c.ics"), "/a/b/c.ics");
+    assert_eq!(sex_dav::resolve("/a/b/", "../c.ics"), "/a/c.ics");
+    assert_eq!(sex_dav::resolve("/a/b/", "../../../../etc/passwd"), "/etc/passwd");
+    assert_eq!(sex_dav::resolve("/a/b/", "/x/./y/../z/"), "/x/z/");
+    assert_eq!(sex_dav::resolve("/a/b/", "//evil.com/x/"), "/evil.com/x/");
+    assert_eq!(sex_dav::resolve("https://dav.example.org/a/b/", "c.ics"), "/a/b/c.ics");
+
+    // resource_name never yields "." or "..".
+    assert_eq!(sex_dav::resource_name(".", ""), "item");
+    assert_eq!(sex_dav::resource_name("..", ""), "item");
+    assert_eq!(sex_dav::resource_name("...", ".ics"), "item.ics");
+    assert_eq!(sex_dav::resource_name("", ".ics"), "item.ics");
+}
+
+#[test]
+fn account_and_url_injection_rejected() {
+    let valid = FileAccount::parse("url=https://dav.example.org/dav/\nentry=calendar.dav.me\n").unwrap();
+    assert_eq!(valid.keychain_entry(), Some("calendar.dav.me"));
+    assert_eq!(valid.auth_header().as_deref(), Some("Basic {{secret calendar.dav.me base64}}"));
+
+    // CRLF, bare CR, whitespace, template delimiters, and overlong names in entry= are refused.
+    assert!(FileAccount::parse("url=https://dav.example.org/dav/\nentry=a\rX-Evil: 1\n").is_none());
+    assert!(FileAccount::parse("url=https://dav.example.org/dav/\nentry=a b\n").is_none());
+    assert!(FileAccount::parse("url=https://dav.example.org/dav/\nentry=a}}injected\n").is_none());
+    let long_entry = "a".repeat(65);
+    assert!(FileAccount::parse(&format!("url=https://dav.example.org/dav/\nentry={long_entry}\n")).is_none());
+
+    // Direct struct construction with malicious entry never emits a header.
+    let bad = FileAccount { url: "https://dav.example.org/".into(), entry: "ok}}\r\nX-Injected: 1".into(), ..Default::default() };
+    assert_eq!(bad.keychain_entry(), None);
+    assert_eq!(bad.auth_header(), None);
+
+    // Control characters and bad hosts in split_url / FileAccount::parse are refused.
+    assert_eq!(sex_dav::split_url("http://h/a\r\nX-Evil: 1"), None);
+    assert_eq!(sex_dav::split_url("http://h evil/a"), None);
+    assert_eq!(sex_dav::split_url("http://h?q=1"), None);
+    assert!(FileAccount::parse("url=http://h/a HTTP/1.1\n").is_none());
+    assert!(FileAccount::parse("url=http://h/a\rX-Evil: 1\n").is_none());
+}
+
+#[test]
+fn xml_security_bounds_and_escaping() {
+    // Namespace URI length cap stops single-tag huge xmlns.
+    let huge_ns = format!("<a xmlns=\"{}\"><b/></a>", "a".repeat(xml::MAX_NS_LEN + 1));
+    assert_eq!(xml::parse(&huge_ns), Err(xml::Error::TooLarge));
+
+    // Namespace expansion bomb (within MAX_NS_LEN, repeated many times) hits byte budget.
+    let bomb = format!("<a xmlns=\"{}\">{}</a>", "a".repeat(2000), "<b/>".repeat(2000));
+    assert_eq!(xml::parse(&bomb), Err(xml::Error::TooLarge));
+
+    // Overlapping PI and comment delimiters are rejected.
+    assert_eq!(xml::parse("<?><a/>"), Err(xml::Error::Syntax));
+    assert_eq!(xml::parse("<!--><a/>"), Err(xml::Error::Syntax));
+    assert_eq!(xml::parse("<!---><a/>"), Err(xml::Error::Syntax));
+
+    // Invalid character references (leading '+', NUL, XML-disallowed CTLs) are rejected.
+    assert_eq!(xml::parse("<a>&#+65;</a>"), Err(xml::Error::Syntax));
+    assert_eq!(xml::parse("<a>&#x+41;</a>"), Err(xml::Error::Syntax));
+    assert_eq!(xml::parse("<a>&#0;</a>"), Err(xml::Error::Syntax));
+    assert_eq!(xml::parse("<a>&#x1;</a>"), Err(xml::Error::Syntax));
+
+    // Escaping handles single quotes (attribute injection) and strips disallowed XML 1.0 CTLs.
+    assert_eq!(xml::escape("a'b\"c<d>&\0\x07\t\n"), "a&apos;b&quot;c&lt;d&gt;&amp;\t\n");
+    let attr_doc = format!("<a k='{}'/>", xml::escape("x' injected='1"));
+    let parsed = xml::parse(&attr_doc).unwrap();
+    assert_eq!(parsed.attrs, vec![("k".into(), "x' injected='1".into())]);
+    xml::parse(&dav::sync_collection(Kind::Calendar, "tok</D:sync-token>\0'\"")).unwrap();
+}
+
+#[test]
+fn crlf_injection_in_dav_paths_and_etags_blocked() {
+    // Malicious <getetag> containing CRLF via XML char refs is ignored.
+    let ms = dav::parse_multistatus(r#"<multistatus xmlns="DAV:">
+      <response><href>/c/a.ics</href><propstat><prop><getetag>"e1"&#13;&#10;X-Evil: 1</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+      <response><href>/c/missing.ics</href><propstat><prop><getetag/></prop><status>HTTP/1.1 404 Not Found</status></propstat></response>
+      <response><href>/c/badstatus.ics</href><status>HTTP/1.1 +200 OK</status></response>
+    </multistatus>"#).unwrap();
+    assert_eq!(ms.responses[0].etag, None);
+    assert_eq!(ms.responses[1].status, 404);
+    assert_eq!(ms.responses[2].status, 200); // status_code rejected "+200" (0) and defaulted
+
+    struct RecordingTransport {
+        replies: Vec<DavResponse>,
+        seen: Vec<(String, String, Vec<(String, String)>)>,
+    }
+    impl DavTransport for RecordingTransport {
+        fn request(&mut self, method: &str, path: &str, _ct: &str, headers: &[(&str, &str)], _body: &[u8]) -> Result<DavResponse, Error> {
+            assert!(!path.contains('\r') && !path.contains('\n'), "CRLF leaked into path: {path:?}");
+            for (k, v) in headers {
+                assert!(!v.contains('\r') && !v.contains('\n'), "CRLF leaked into header {k}: {v:?}");
+            }
+            self.seen.push((method.into(), path.into(), headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()));
+            Ok(if self.replies.is_empty() { DavResponse { status: 200, ..Default::default() } } else { self.replies.remove(0) })
+        }
+    }
+
+    // 1. Malicious principal href in discover() must error and never send CRLF request.
+    let mut t = RecordingTransport {
+        replies: vec![
+            DavResponse { status: 207, etag: None, body: b"<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec() },
+            DavResponse { status: 207, etag: None, body: b"<d:multistatus xmlns:d='DAV:'><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/p%0d%0aX-Evil:%201</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec() },
+        ],
+        seen: Vec::new(),
+    };
+    assert_eq!(sync::discover(&mut t, "/dav/", Kind::Calendar), Err(Error::Address));
+    assert_eq!(t.seen.len(), 2);
+
+    // 2. Malicious href in REPORT response must error without issuing GET.
+    let mut t = RecordingTransport {
+        replies: vec![
+            DavResponse { status: 207, etag: None, body: b"<d:multistatus xmlns:d='DAV:' xmlns:cs='http://calendarserver.org/ns/'><d:response><d:href>/c/</d:href><d:propstat><d:prop><cs:getctag>c1</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec() },
+            DavResponse { status: 207, etag: None, body: b"<d:multistatus xmlns:d='DAV:'><d:response><d:href>/c/bad%0d%0aHost:%20evil.ics</d:href><d:propstat><d:prop><d:getetag>\"1\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec() },
+        ],
+        seen: Vec::new(),
+    };
+    let mut col = Collection { path: "/c/".into(), ..Default::default() };
+    let mut items = Vec::new();
+    assert_eq!(sync::sync(&mut t, Kind::Calendar, &mut col, &mut items), Err(Error::Address));
+    assert_eq!(t.seen.len(), 2);
+
+    // 3. Caller-supplied item with CRLF in etag is rejected before PUT and items are preserved.
+    let mut t = RecordingTransport {
+        replies: vec![
+            DavResponse { status: 207, etag: None, body: b"<d:multistatus xmlns:d='DAV:' xmlns:cs='http://calendarserver.org/ns/'><d:response><d:href>/c/</d:href><d:propstat><d:prop><cs:getctag>c1</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec() },
+        ],
+        seen: Vec::new(),
+    };
+    let mut col = Collection { path: "/c/".into(), ctag: "c1".into(), sync_token: String::new() };
+    let mut items = vec![
+        Item { href: "/c/ok.ics".into(), etag: "\"e1\"\r\nX-Injected: 1".into(), uid: "ok".into(), data: ev("ok", "One"), state: State::Modified },
+        Item { href: "/c/keep.ics".into(), etag: "\"e2\"".into(), uid: "keep".into(), data: ev("keep", "Two"), state: State::Clean },
+    ];
+    assert_eq!(sync::sync(&mut t, Kind::Calendar, &mut col, &mut items), Err(Error::Address));
+    assert_eq!(items.len(), 2);
+}
+
+#[test]
+fn sync_percent_equivalents_duplicates_and_status_edge_cases() {
+    struct Scripted { replies: Vec<DavResponse>, gets: usize }
+    impl DavTransport for Scripted {
+        fn request(&mut self, method: &str, _path: &str, _ct: &str, _headers: &[(&str, &str)], _body: &[u8]) -> Result<DavResponse, Error> {
+            if method == "GET" { self.gets += 1; }
+            Ok(self.replies.remove(0))
+        }
+    }
+
+    // Percent-encoded equivalent local href matches unencoded server href (no redundant pull/remove),
+    // duplicate local hrefs follow exact first-match (.position()) semantics,
+    // duplicate server responses update in place, 410 removes, 403 preserves local copy,
+    // and GET fallback prefers fresh GET ETag (trimmed).
+    let propfind = DavResponse {
+        status: 207,
+        etag: None,
+        body: b"<d:multistatus xmlns:d='DAV:' xmlns:cs='http://calendarserver.org/ns/'><d:response><d:href>/dav/me%40x/cal/</d:href><d:propstat><d:prop><cs:getctag>c2</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec(),
+    };
+    let report = DavResponse {
+        status: 207,
+        etag: None,
+        body: format!(
+            "<d:multistatus xmlns:d='DAV:' xmlns:c='urn:ietf:params:xml:ns:caldav'>
+              <d:response><d:href>/dav/me@x/cal/same%20name.ics</d:href><d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><c:calendar-data><![CDATA[{}]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/me@x/cal/dup.ics</d:href><d:propstat><d:prop><d:getetag>\"d-new\"</d:getetag><c:calendar-data><![CDATA[{}]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/me@x/cal/fresh.ics</d:href><d:propstat><d:prop><d:getetag>\"f1\"</d:getetag><c:calendar-data><![CDATA[{}]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/me%40x/cal/fresh%2Eics</d:href><d:propstat><d:prop><d:getetag>\"f2\"</d:getetag><c:calendar-data><![CDATA[{}]]></c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+              <d:response><d:href>/dav/me@x/cal/gone410.ics</d:href><d:status>HTTP/1.1 410 Gone</d:status></d:response>
+              <d:response><d:href>/dav/me@x/cal/forbid403.ics</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>
+              <d:response><d:href>/dav/me@x/cal/getme.ics</d:href><d:propstat><d:prop><d:getetag>\"stale\"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+            </d:multistatus>",
+            ev("same", "Unchanged"),
+            ev("dup", "DupUpdated"),
+            ev("fresh", "FreshV1"),
+            ev("fresh", "FreshV2"),
+        ).into_bytes(),
+    };
+    let get_resp_ws = DavResponse { status: 200, etag: Some("  \"fresh-etag\"  ".into()), body: ev("getme", "Fetched").into_bytes() };
+    let mut t = Scripted { replies: vec![propfind, report, get_resp_ws], gets: 0 };
+    let mut col = Collection { path: "/dav/me@x/cal/".into(), ctag: "c1".into(), sync_token: String::new() };
+    let mut items = vec![
+        Item { href: "/dav/me%40x/cal/same name.ics".into(), etag: "\"e1\"".into(), uid: "same".into(), data: ev("same", "Unchanged"), state: State::Clean },
+        Item { href: "/dav/me@x/cal/dup.ics".into(), etag: "\"d1\"".into(), uid: "dup".into(), data: ev("dup", "Dup1"), state: State::Clean },
+        Item { href: "/dav/me@x/cal/dup%2Eics".into(), etag: "\"d2\"".into(), uid: "dup2".into(), data: ev("dup2", "Dup2"), state: State::Clean },
+        Item { href: "/dav/me@x/cal/gone410.ics".into(), etag: "\"g1\"".into(), uid: "gone410".into(), data: ev("gone410", "Gone"), state: State::Clean },
+        Item { href: "/dav/me@x/cal/forbid403.ics".into(), etag: "\"fb1\"".into(), uid: "forbid403".into(), data: ev("forbid403", "KeepMe"), state: State::Clean },
+    ];
+    let r = sync::sync(&mut t, Kind::Calendar, &mut col, &mut items).unwrap();
+    assert_eq!(t.gets, 1);
+    assert_eq!(r.removed, 1); // gone410 removed; forbid403 preserved
+    assert_eq!(r.pulled, 4); // dup, fresh v1, fresh v2 (in-place), getme
+    assert_eq!(items.len(), 6);
+    // Exact ordering preserved: same, dup(updated), dup2(untouched), forbid403, fresh(v2), getme
+    assert_eq!(items[0].uid, "same");
+    assert_eq!(items[1].etag, "\"d-new\"");
+    assert_eq!(items[2].etag, "\"d2\"");
+    assert_eq!(items[3].uid, "forbid403");
+    assert_eq!(items[4].etag, "\"f2\"");
+    assert_eq!(items[5].etag, "\"fresh-etag\"");
+
+    // Duplicate local hrefs removed one-by-one on sequential 404 responses (matching .position()).
+    let pf2 = DavResponse {
+        status: 207,
+        etag: None,
+        body: b"<d:multistatus xmlns:d='DAV:' xmlns:cs='http://calendarserver.org/ns/'><d:response><d:href>/c/</d:href><d:propstat><d:prop><cs:getctag>c2</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec(),
+    };
+    let inc404 = DavResponse {
+        status: 207,
+        etag: None,
+        body: b"<d:multistatus xmlns:d='DAV:'><d:response><d:href>/c/d.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response><d:sync-token>tok2</d:sync-token></d:multistatus>".to_vec(),
+    };
+    let mut t2 = Scripted { replies: vec![pf2.clone(), inc404.clone(), pf2, inc404], gets: 0 };
+    let mut col2 = Collection { path: "/c/".into(), ctag: "c1".into(), sync_token: "tok1".into() };
+    let mut dups = vec![
+        Item { href: "/c/d.ics".into(), etag: "\"1\"".into(), uid: "d1".into(), data: ev("d1", "First"), state: State::Modified },
+        Item { href: "/c/d%2Eics".into(), etag: "\"2\"".into(), uid: "d2".into(), data: ev("d2", "Second"), state: State::Clean },
+    ];
+    let r_a = sync::sync(&mut t2, Kind::Calendar, &mut col2, &mut dups).unwrap();
+    assert_eq!((r_a.removed, r_a.conflicts.len(), dups.len()), (1, 1, 1));
+    assert_eq!(dups[0].uid, "d2");
+    col2.ctag = "c1".into();
+    let r_b = sync::sync(&mut t2, Kind::Calendar, &mut col2, &mut dups).unwrap();
+    assert_eq!((r_b.removed, r_b.conflicts.len(), dups.len()), (1, 0, 0));
+}
+
+#[test]
+fn sync_put_without_etag_falls_back_to_get_and_mid_push_error_preserves_items() {
+    struct NoPutEtag { calls: usize }
+    impl DavTransport for NoPutEtag {
+        fn request(&mut self, method: &str, _path: &str, _ct: &str, _headers: &[(&str, &str)], _body: &[u8]) -> Result<DavResponse, Error> {
+            self.calls += 1;
+            match method {
+                "PROPFIND" => Ok(DavResponse { status: 207, etag: None, body: b"<d:multistatus xmlns:d='DAV:' xmlns:cs='http://calendarserver.org/ns/'><d:response><d:href>/c/</d:href><d:propstat><d:prop><cs:getctag>c1</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>".to_vec() }),
+                "DELETE" => Ok(DavResponse { status: 204, etag: None, body: Vec::new() }),
+                "PUT" if self.calls == 3 => Ok(DavResponse { status: 201, etag: Some("  ".into()), body: Vec::new() }),
+                "GET" => Ok(DavResponse { status: 200, etag: Some(" \"from-get\" ".into()), body: ev("n1", "One").into_bytes() }),
+                "PUT" => Err(Error::Transport(42)),
+                _ => unreachable!(),
+            }
+        }
+    }
+    let mut t = NoPutEtag { calls: 0 };
+    let mut col = Collection { path: "/c/".into(), ctag: "c1".into(), sync_token: String::new() };
+    let mut items = vec![
+        Item { href: "/c/del.ics".into(), etag: "\"d\"".into(), uid: "del".into(), data: ev("del", "Del"), state: State::Deleted },
+        Item::new("n1", ev("n1", "One")),
+        Item::new("n2", ev("n2", "Two")),
+        Item { href: "/c/clean.ics".into(), etag: "\"c\"".into(), uid: "clean".into(), data: ev("clean", "Clean"), state: State::Clean },
+    ];
+    let err = sync::sync(&mut t, Kind::Calendar, &mut col, &mut items).unwrap_err();
+    assert_eq!(err, Error::Transport(42));
+    // del was compacted away; n1 was pushed and got its trimmed GET etag; n2 and clean remain intact!
+    assert_eq!(items.len(), 3);
+    assert_eq!((items[0].uid.as_str(), items[0].state, items[0].etag.as_str()), ("n1", State::Clean, "\"from-get\""));
+    assert_eq!((items[1].uid.as_str(), items[1].state), ("n2", State::New));
+    assert_eq!((items[2].uid.as_str(), items[2].state), ("clean", State::Clean));
+}
+
+fn large_scale_sync_case(supports_sync: bool) {
+    const N: usize = 5_000;
+    let mut s = Server::new("/dav/cal/me@x/big/", supports_sync);
+    for i in 0..N {
+        let uid = format!("ev-{i:04}");
+        s.put_here(&format!("{uid}.ics"), &ev(&uid, &format!("T{i}")));
+    }
+    let mut col = Collection { path: "/dav/cal/me@x/big/".into(), ..Default::default() };
+    let mut items: Vec<Item> = Vec::new();
+
+    let start = std::time::Instant::now();
+    // 1. Initial pull of 5,000 items.
+    let r1 = sync::sync(&mut s, Kind::Calendar, &mut col, &mut items).unwrap();
+    assert_eq!((r1.pulled, r1.removed, r1.pushed, r1.deleted, r1.conflicts.len()), (N, 0, 0, 0, 0));
+    assert_eq!(items.len(), N);
+
+    // 2. Apply mixed server + local mutations:
+    // - Server updates 0..250
+    for i in 0..250 {
+        let uid = format!("ev-{i:04}");
+        s.put_here(&format!("{uid}.ics"), &ev(&uid, &format!("SrvMod-{i}")));
+    }
+    // - Server deletes 250..450 (200 items)
+    for i in 250..450 {
+        s.delete_here(&format!("ev-{i:04}.ics"));
+    }
+    // - Server adds 5000..5150 (150 items)
+    for i in N..N + 150 {
+        let uid = format!("ev-{i:04}");
+        s.put_here(&format!("{uid}.ics"), &ev(&uid, &format!("SrvNew-{i}")));
+    }
+    // - Local modifies 0..10 (conflicts with server update)
+    for i in 0..10 {
+        items[i].data = ev(&format!("ev-{i:04}"), &format!("LocConflictMod-{i}"));
+        items[i].state = State::Modified;
+    }
+    // - Local modifies 250..260 (conflicts with server delete)
+    for i in 250..260 {
+        items[i].data = ev(&format!("ev-{i:04}"), &format!("LocConflictDel-{i}"));
+        items[i].state = State::Modified;
+    }
+    // - Local modifies 500..530 (30 clean pushes)
+    for i in 500..530 {
+        items[i].data = ev(&format!("ev-{i:04}"), &format!("LocMod-{i}"));
+        items[i].state = State::Modified;
+    }
+    // - Local marks 600..700 as Deleted (100 deletes)
+    for i in 600..700 {
+        items[i].state = State::Deleted;
+    }
+    // - Local creates 50 new items
+    for i in 0..50 {
+        let uid = format!("loc-new-{i:03}");
+        items.push(Item::new(&uid, ev(&uid, &format!("LocNew-{i}"))));
+    }
+
+    let r2 = sync::sync(&mut s, Kind::Calendar, &mut col, &mut items).unwrap();
+    let elapsed = start.elapsed();
+
+    // Expected counts:
+    // pulled = 250 server updates + 150 server additions = 400
+    // removed = 200 server deletions
+    // conflicts = 10 (update/update) + 10 (update/delete) = 20
+    // pushed = 30 local edits + 50 local new = 80
+    // deleted = 100 local deletes
+    // final items = 5000 - 200 + 150 - 100 + 50 = 4900
+    assert_eq!(r2.incremental, supports_sync);
+    assert_eq!(r2.pulled, 400);
+    assert_eq!(r2.removed, 200);
+    assert_eq!(r2.conflicts.len(), 20);
+    assert_eq!(r2.pushed, 80);
+    assert_eq!(r2.deleted, 100);
+    assert_eq!(r2.failed, 0);
+    assert_eq!(items.len(), 4_900);
+    assert_eq!(s.items.len(), 4_900);
+    assert!(items.iter().all(|i| i.state == State::Clean && !i.etag.is_empty()));
+
+    // Verify exact server-client convergence on every item.
+    for item in &items {
+        let srv = s.items.get(&item.href).expect("item href must exist on server");
+        assert_eq!(item.data, srv.1);
+        assert_eq!(item.etag, tag(srv.0));
+    }
+
+    // With pre-normalized BTreeMap/BTreeSet indexing, 5k full+diff sync completes rapidly even in debug mode.
+    assert!(elapsed.as_secs() < 10, "5k-item sync took too long: {elapsed:?}");
+}
+
+#[test]
+fn large_scale_sync_5k_full_query() { large_scale_sync_case(false); }
+
+#[test]
+fn large_scale_sync_5k_incremental() { large_scale_sync_case(true); }
