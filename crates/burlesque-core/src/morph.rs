@@ -21,8 +21,9 @@ use sex_canvas::{round_rect_path, Canvas, Color, Rect};
 use crate::deck::{AspectRatio, Deck, Slide};
 use crate::elements::{Background, ShapeKind, SlideElement, StrokeStyle};
 use crate::render::{
-    blend_buffer_over_alpha, lerp, lerp_color, lerp_color_opt, lerp_stroke_opt, render_master_chrome,
-    render_single_element, render_text_box, scale_rect,
+    blend_buffer_over_alpha, blend_over_fast, lerp, lerp_color, lerp_color_opt, lerp_stroke_opt,
+    render_master_chrome_with_ctx, render_single_element_with_ctx, render_text_box_with_ctx,
+    scale_rect, RenderContext,
 };
 use crate::theme::Theme;
 
@@ -630,42 +631,55 @@ pub fn render_morph_frame_with_options(
         return;
     }
 
-    let mut canvas = match Canvas::new(buffer, target_w, target_h) {
-        Some(c) => c,
-        None => return,
-    };
-
+    let mut ctx = RenderContext::new();
     let deck_w = aspect_ratio.width();
     let deck_h = aspect_ratio.height();
     let sx = target_w as f32 / deck_w;
     let sy = target_h as f32 / deck_h;
     let ease = easing.apply(progress);
 
-    // 1. Background
-    if transparent_background {
-        canvas.clear(Color::TRANSPARENT);
-    } else {
-        let bg_from = match from_slide.background_override {
-            Some(Background::Solid(c)) => c,
-            Some(Background::Gradient(c1, _)) => c1,
-            None => theme.palette.background,
+    {
+        let mut canvas = match Canvas::new(buffer, target_w, target_h) {
+            Some(c) => c,
+            None => return,
         };
-        let bg_to = match to_slide.background_override {
-            Some(Background::Solid(c)) => c,
-            Some(Background::Gradient(c1, _)) => c1,
-            None => theme.palette.background,
-        };
-        canvas.clear(lerp_color(bg_from, bg_to, ease));
 
-        if theme.show_master_chrome {
-            let active_id = if ease < 0.5 { from_slide.id } else { to_slide.id };
-            render_master_chrome(&mut canvas, theme, active_id, target_w, target_h, sx, sy);
+        // 1. Background
+        if transparent_background {
+            canvas.clear(Color::TRANSPARENT);
+        } else {
+            let bg_from = match from_slide.background_override {
+                Some(Background::Solid(c)) => c,
+                Some(Background::Gradient(c1, _)) => c1,
+                None => theme.palette.background,
+            };
+            let bg_to = match to_slide.background_override {
+                Some(Background::Solid(c)) => c,
+                Some(Background::Gradient(c1, _)) => c1,
+                None => theme.palette.background,
+            };
+            canvas.clear(lerp_color(bg_from, bg_to, ease));
+
+            if theme.show_master_chrome {
+                let active_id = if ease < 0.5 { from_slide.id } else { to_slide.id };
+                render_master_chrome_with_ctx(
+                    &mut canvas,
+                    theme,
+                    active_id,
+                    target_w,
+                    target_h,
+                    sx,
+                    sy,
+                    &mut ctx,
+                );
+            }
         }
     }
 
     // 2. Plan & evaluate
     let plan = compute_morph_plan(from_slide, to_slide);
     let len = needed;
+    let dst = &mut buffer[..len];
 
     // 3. Unmatched from_slide elements (fade out)
     if ease < 1.0 {
@@ -676,7 +690,7 @@ pub fn render_morph_frame_with_options(
             if op <= 0.001 {
                 continue;
             }
-            render_element_transformed(
+            render_element_transformed_with_ctx(
                 ef,
                 None,
                 mf.rotation_deg,
@@ -684,10 +698,11 @@ pub fn render_morph_frame_with_options(
                 theme,
                 sx,
                 sy,
-                canvas.pixels_mut(),
+                dst,
                 target_w,
                 target_h,
                 len,
+                &mut ctx,
             );
         }
     }
@@ -707,20 +722,22 @@ pub fn render_morph_frame_with_options(
 
         match (ef, et) {
             (SlideElement::Shape(sf), SlideElement::Shape(st_shape)) => {
-                render_interpolated_shape(
-                    sf.kind,
-                    st_shape.kind,
-                    r_interp,
-                    st_eval.corner_radius * sx,
-                    st_eval.fill,
-                    st_eval.stroke,
-                    st_eval.rotation_deg,
-                    st_eval.opacity,
-                    sx,
-                    &mut canvas,
-                    target_w,
-                    target_h,
-                );
+                if let Some(mut canvas) = Canvas::new(dst, target_w, target_h) {
+                    render_interpolated_shape(
+                        sf.kind,
+                        st_shape.kind,
+                        r_interp,
+                        st_eval.corner_radius * sx,
+                        st_eval.fill,
+                        st_eval.stroke,
+                        st_eval.rotation_deg,
+                        st_eval.opacity,
+                        sx,
+                        &mut canvas,
+                        target_w,
+                        target_h,
+                    );
+                }
             }
             (SlideElement::TextBox(tbf), SlideElement::TextBox(tbt)) => {
                 let active_tb = if ease < 0.5 { tbf } else { tbt };
@@ -734,7 +751,7 @@ pub fn render_morph_frame_with_options(
                     }
                 }
                 let synth = SlideElement::TextBox(interp_tb);
-                render_element_transformed(
+                render_element_transformed_with_ctx(
                     &synth,
                     Some(r_interp),
                     st_eval.rotation_deg,
@@ -742,16 +759,17 @@ pub fn render_morph_frame_with_options(
                     theme,
                     sx,
                     sy,
-                    canvas.pixels_mut(),
+                    dst,
                     target_w,
                     target_h,
                     len,
+                    &mut ctx,
                 );
             }
             (SlideElement::Image(img_f), SlideElement::Image(img_t)) => {
                 let active_img = if ease < 0.5 { img_f } else { img_t };
                 let synth = SlideElement::Image(active_img.clone());
-                render_element_transformed(
+                render_element_transformed_with_ctx(
                     &synth,
                     Some(r_interp),
                     st_eval.rotation_deg,
@@ -759,10 +777,11 @@ pub fn render_morph_frame_with_options(
                     theme,
                     sx,
                     sy,
-                    canvas.pixels_mut(),
+                    dst,
                     target_w,
                     target_h,
                     len,
+                    &mut ctx,
                 );
             }
             (SlideElement::Code(cf), SlideElement::Code(ct)) => {
@@ -776,7 +795,7 @@ pub fn render_morph_frame_with_options(
                     c_clone.text_color = tc;
                 }
                 let synth = SlideElement::Code(c_clone);
-                render_element_transformed(
+                render_element_transformed_with_ctx(
                     &synth,
                     Some(r_interp),
                     st_eval.rotation_deg,
@@ -784,14 +803,15 @@ pub fn render_morph_frame_with_options(
                     theme,
                     sx,
                     sy,
-                    canvas.pixels_mut(),
+                    dst,
                     target_w,
                     target_h,
                     len,
+                    &mut ctx,
                 );
             }
             _ => {
-                render_element_transformed(
+                render_element_transformed_with_ctx(
                     ef,
                     Some(r_interp),
                     st_eval.rotation_deg,
@@ -799,12 +819,13 @@ pub fn render_morph_frame_with_options(
                     theme,
                     sx,
                     sy,
-                    canvas.pixels_mut(),
+                    dst,
                     target_w,
                     target_h,
                     len,
+                    &mut ctx,
                 );
-                render_element_transformed(
+                render_element_transformed_with_ctx(
                     et,
                     Some(r_interp),
                     st_eval.rotation_deg,
@@ -812,10 +833,11 @@ pub fn render_morph_frame_with_options(
                     theme,
                     sx,
                     sy,
-                    canvas.pixels_mut(),
+                    dst,
                     target_w,
                     target_h,
                     len,
+                    &mut ctx,
                 );
             }
         }
@@ -830,7 +852,7 @@ pub fn render_morph_frame_with_options(
             if op <= 0.001 {
                 continue;
             }
-            render_element_transformed(
+            render_element_transformed_with_ctx(
                 et,
                 None,
                 mt.rotation_deg,
@@ -838,10 +860,11 @@ pub fn render_morph_frame_with_options(
                 theme,
                 sx,
                 sy,
-                canvas.pixels_mut(),
+                dst,
                 target_w,
                 target_h,
                 len,
+                &mut ctx,
             );
         }
     }
@@ -972,7 +995,7 @@ fn tiny_skia_ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<sex_canv
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_element_transformed(
+pub(crate) fn render_element_transformed_with_ctx(
     elem: &SlideElement,
     override_bounds: Option<Rect>,
     rotation_deg: f32,
@@ -984,6 +1007,7 @@ pub(crate) fn render_element_transformed(
     target_w: u32,
     target_h: u32,
     len: usize,
+    ctx: &mut RenderContext,
 ) {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.001 {
@@ -993,7 +1017,18 @@ pub(crate) fn render_element_transformed(
     let needs_rotate = libm::fabsf(rotation_deg) > 0.01;
     if !needs_rotate && opacity >= 0.999 {
         if let Some(mut canvas) = Canvas::new(dst_buf, target_w, target_h) {
-            render_single_element(elem, override_bounds, None, theme, sx, sy, &mut canvas, target_w, target_h);
+            render_single_element_with_ctx(
+                elem,
+                override_bounds,
+                None,
+                theme,
+                sx,
+                sy,
+                &mut canvas,
+                target_w,
+                target_h,
+                ctx,
+            );
         }
         return;
     }
@@ -1020,21 +1055,49 @@ pub(crate) fn render_element_transformed(
         return;
     }
 
-    let mut scratch = vec![0u32; len];
-    if let Some(mut sc) = Canvas::new(&mut scratch, target_w, target_h) {
+    let mut scratch = core::mem::take(&mut ctx.elem_scratch);
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    scratch[..len].fill(0);
+
+    if let Some(mut sc) = Canvas::new(&mut scratch[..len], target_w, target_h) {
         if let SlideElement::TextBox(tb) = elem {
             let rect = override_bounds.unwrap_or_else(|| scale_rect(tb.bounds, sx, sy));
             if let Some(bg) = tb.background {
                 sc.fill_round_rect(rect, 8.0 * sx, bg);
             }
-            render_text_box(tb, rect, theme, sx, sy, sc.pixels_mut(), target_w, target_h, None);
+            render_text_box_with_ctx(
+                tb,
+                rect,
+                theme,
+                sx,
+                sy,
+                sc.pixels_mut(),
+                target_w,
+                target_h,
+                None,
+                ctx,
+            );
         } else {
-            render_single_element(elem, override_bounds, None, theme, sx, sy, &mut sc, target_w, target_h);
+            render_single_element_with_ctx(
+                elem,
+                override_bounds,
+                None,
+                theme,
+                sx,
+                sy,
+                &mut sc,
+                target_w,
+                target_h,
+                ctx,
+            );
         }
     }
 
     if !needs_rotate {
-        blend_buffer_over_alpha(&scratch, dst_buf, opacity, None, target_w, target_h);
+        blend_buffer_over_alpha(&scratch[..len], dst_buf, opacity, None, target_w, target_h);
+        ctx.elem_scratch = scratch;
         return;
     }
 
@@ -1089,20 +1152,12 @@ pub(crate) fn render_element_transformed(
             if idx >= w_usize * h_usize {
                 continue;
             }
-            let dst = dst_buf[idx];
-            let da = (dst >> 24) & 0xFF;
-            let dr = (dst >> 16) & 0xFF;
-            let dg = (dst >> 8) & 0xFF;
-            let db = dst & 0xFF;
-
-            let inv_a = 255 - eff_a;
-            let out_a = (eff_a + (da * inv_a + 127) / 255).min(255);
-            let out_r = (sr + (dr * inv_a + 127) / 255).min(255);
-            let out_g = (sg + (dg * inv_a + 127) / 255).min(255);
-            let out_b = (sb + (db * inv_a + 127) / 255).min(255);
-            dst_buf[idx] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+            let scaled_src = (eff_a << 24) | (sr << 16) | (sg << 8) | sb;
+            dst_buf[idx] = blend_over_fast(scaled_src, dst_buf[idx]);
         }
     }
+
+    ctx.elem_scratch = scratch;
 }
 
 /// Apply Morph transition to two slides in a deck by indices.
