@@ -60,6 +60,41 @@ pub extern "C" fn srandom(seed: c_uint) {
     RANDOM.store(pcg_step(seed as u64 ^ 0x853c_49e6_748f_ea9b).0, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// The state buffer `random` last switched to (`initstate`/`setstate`); null = internal.
+/// The live state stays in RANDOM; a buffer holds it while another one is in use.
+static CURRENT: core::sync::atomic::AtomicPtr<u8> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static mut INTERNAL: [u8; 8] = [0; 8];
+
+/// Saves RANDOM into the buffer in use and makes `next` (holding a saved state) current.
+unsafe fn switch_state(next: *mut u8) -> *mut u8 {
+    use core::sync::atomic::Ordering;
+    let old = CURRENT.swap(next, Ordering::AcqRel);
+    let old = if old.is_null() { unsafe { core::ptr::addr_of_mut!(INTERNAL).cast::<u8>() } } else { old };
+    unsafe { (old as *mut u64).write_unaligned(RANDOM.load(Ordering::Relaxed)) };
+    RANDOM.store(unsafe { (next as *const u64).read_unaligned() }, Ordering::Relaxed);
+    old
+}
+
+/// `initstate`: seeds a caller's state buffer (at least 8 bytes) and makes it current;
+/// returns the buffer used before. One 64-bit generator whatever the size.
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn initstate(seed: c_uint, buf: *mut c_char, n: usize) -> *mut c_char {
+    if buf.is_null() || n < 8 { crate::set_errno(crate::EINVAL); return core::ptr::null_mut(); }
+    // Save the running state first: `buf` may be the buffer in use.
+    let old = unsafe { switch_state(buf.cast()) };
+    let fresh = pcg_step(seed as u64 ^ 0x853c_49e6_748f_ea9b).0;
+    unsafe { (buf as *mut u64).write_unaligned(fresh) };
+    RANDOM.store(fresh, core::sync::atomic::Ordering::Relaxed);
+    old.cast()
+}
+
+/// `setstate`: makes a buffer from `initstate` current again; returns the previous one.
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn setstate(buf: *mut c_char) -> *mut c_char {
+    if buf.is_null() { crate::set_errno(crate::EINVAL); return core::ptr::null_mut(); }
+    unsafe { switch_state(buf.cast()) }.cast()
+}
+
 /// `rand_r`: the whole state is the caller's `unsigned`.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn rand_r(seed: *mut c_uint) -> c_int {
@@ -399,6 +434,7 @@ mod tests {
             let a = rand_r(&mut s);
             let mut t = 1u32;
             assert_eq!(rand_r(&mut t), a, "rand_r depends only on its seed");
+            let _serial = super::random_state_tests::LOCK.lock();
             assert!(random() >= 0);
         }
     }
@@ -417,5 +453,31 @@ mod tests {
         let mut sign = -1i32;
         unsafe { qsort_r(v.as_mut_ptr().cast(), v.len(), 4, by_key, (&mut sign as *mut i32).cast()) };
         assert_eq!(v, want);
+    }
+}
+
+#[cfg(test)]
+mod random_state_tests {
+    use super::*;
+    /// random() is one shared stream: tests that draw from it take turns.
+    pub(super) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn initstate_and_setstate_switch_streams() {
+        let _serial = LOCK.lock();
+        unsafe {
+            let mut a = [0 as c_char; 32];
+            let mut b = [0 as c_char; 32];
+            initstate(7, a.as_mut_ptr(), a.len());
+            let first = [random(), random()];
+            let old = initstate(9, b.as_mut_ptr(), b.len());
+            assert_eq!(old, a.as_mut_ptr(), "initstate returns the buffer used before");
+            let _ = random();
+            setstate(a.as_mut_ptr());
+            let next = random();
+            initstate(7, a.as_mut_ptr(), a.len());
+            assert_eq!([random(), random(), random()], [first[0], first[1], next], "a's stream resumes where it stopped");
+            assert!(initstate(1, b.as_mut_ptr(), 4).is_null());
+        }
     }
 }

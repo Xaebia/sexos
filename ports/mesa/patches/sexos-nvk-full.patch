@@ -138,10 +138,10 @@ index 0000000..4328bbf
 +    }
 +}
 diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
-index 86dc11d..db91a73 100644
+index 3c43dd7..fd4032d 100644
 --- a/src/nouveau/compiler/nak/api.rs
 +++ b/src/nouveau/compiler/nak/api.rs
-@@ -427,6 +427,10 @@ fn nak_compile_shader_internal(
+@@ -433,6 +433,10 @@ fn nak_compile_shader_internal(
  
      s.remove_annotations();
  
@@ -555,10 +555,25 @@ index 178067d..9832dc6 100644
  mod assign_regs;
  mod builder;
 diff --git a/src/nouveau/compiler/nak/sm70.rs b/src/nouveau/compiler/nak/sm70.rs
-index e1a8d78..343a82d 100644
+index e1a8d78..1e63cad 100644
 --- a/src/nouveau/compiler/nak/sm70.rs
 +++ b/src/nouveau/compiler/nak/sm70.rs
-@@ -3391,6 +3391,76 @@ impl SM70Op for OpVote {
+@@ -1926,9 +1926,11 @@ impl SM70Op for OpF2F {
+ impl SM70Op for OpF2FP {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         let gpr = op_gpr(self);
+-        let [src0, src1] = &mut self.srcs;
+-        swap_srcs_if_not_reg(src0, src1, gpr);
+-
++        // F2FP is not commutative: srcs[0] becomes the high half and srcs[1] the low half.
++        // Swapping a constant into the second slot (as 25.0.3 did) swapped the halves, so
++        // pack2x16float(vec2(x, 1.0)) gave (1.0, x). Copy it to a register instead, as
++        // upstream Mesa's sm70_encode.rs does.
++        let [src0, _src1] = &mut self.srcs;
+         b.copy_alu_src_if_not_reg(src0, gpr, SrcType::ALU);
+     }
+ 
+@@ -3391,6 +3393,76 @@ impl SM70Op for OpVote {
      }
  }
  
@@ -635,7 +650,7 @@ index e1a8d78..343a82d 100644
  macro_rules! as_sm70_op_match {
      ($op: expr) => {
          match $op {
-@@ -3475,6 +3545,11 @@ macro_rules! as_sm70_op_match {
+@@ -3475,6 +3547,11 @@ macro_rules! as_sm70_op_match {
              Op::Out(op) => op,
              Op::OutFinal(op) => op,
              Op::Vote(op) => op,
@@ -1183,7 +1198,7 @@ index 0000000..3510ae7
 +
 +#endif
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index f7a4b50..4c7aad7 100644
+index f7a4b50..6901667 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -50,6 +50,12 @@ nvk_files = files(

@@ -7,12 +7,16 @@
 //! `/srv/photos`, `/srv/cloud`), and `Create` / `Read` / `Write` / `QueryDirectory` / `Close`
 //! mapped directly over [`crate::s3::ObjectStorage`].
 
-use crate::s3::{ListObjectsV2Request, ObjectStorage};
+use crate::s3::{ListObjectsV2Request, ObjectStorage, S3Error};
 use crate::util::{constant_time_eq, hex_encode, hmac_sha256, sha256};
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// SMB2/SMB3 4-byte protocol identifier (`\xFESMB`).
 pub const SMB2_PROTOCOL_ID: [u8; 4] = [0xFE, b'S', b'M', b'B'];
@@ -20,8 +24,20 @@ pub const SMB2_PROTOCOL_ID: [u8; 4] = [0xFE, b'S', b'M', b'B'];
 pub const SMB2_HEADER_LEN: usize = 64;
 /// Header flag: packet is a server-to-client response.
 pub const SMB2_FLAGS_SERVER_TO_REDIR: u32 = 0x0000_0001;
+/// Header flag: asynchronous command header layout (unsupported).
+pub const SMB2_FLAGS_ASYNC_COMMAND: u32 = 0x0000_0002;
 /// Header flag: packet is signed with the session signing key.
 pub const SMB2_FLAGS_SIGNED: u32 = 0x0000_0008;
+/// Negotiate security mode bit: signing is enabled.
+pub const SMB2_NEGOTIATE_SIGNING_ENABLED: u16 = 0x0001;
+/// Negotiate security mode bit: signing is required on authenticated sessions.
+pub const SMB2_NEGOTIATE_SIGNING_REQUIRED: u16 = 0x0002;
+/// Maximum single Read/Write payload size in bytes (1 MiB, matches negotiated `MaxReadSize`/`MaxWriteSize`).
+pub const MAX_SMB_IO_BYTES: usize = 1024 * 1024;
+/// Maximum file size permitted for SMB3 writes (16 MiB).
+pub const MAX_SMB_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Direct-TCP NetBIOS 24-bit payload length ceiling.
+const NETBIOS_MAX_FRAME_LEN: usize = 0x00FF_FFFF;
 
 /// Supported SMB2/SMB3 dialects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,6 +143,7 @@ pub struct Smb2Header {
     pub flags: u32,
     pub next_command: u32,
     pub message_id: u64,
+    pub reserved: u32,
     pub tree_id: u32,
     pub session_id: u64,
     pub signature: [u8; 16],
@@ -142,6 +159,7 @@ impl Smb2Header {
             flags: 0,
             next_command: 0,
             message_id,
+            reserved: 0,
             tree_id,
             session_id,
             signature: [0u8; 16],
@@ -159,6 +177,7 @@ impl Smb2Header {
         buf[16..20].copy_from_slice(&self.flags.to_le_bytes());
         buf[20..24].copy_from_slice(&self.next_command.to_le_bytes());
         buf[24..32].copy_from_slice(&self.message_id.to_le_bytes());
+        buf[32..36].copy_from_slice(&self.reserved.to_le_bytes());
         buf[36..40].copy_from_slice(&self.tree_id.to_le_bytes());
         buf[40..48].copy_from_slice(&self.session_id.to_le_bytes());
         buf[48..64].copy_from_slice(&self.signature);
@@ -184,6 +203,7 @@ impl Smb2Header {
             flags: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
             next_command: u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
             message_id: u64::from_le_bytes(raw[24..32].try_into().ok()?),
+            reserved: u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]),
             tree_id: u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]),
             session_id: u64::from_le_bytes(raw[40..48].try_into().ok()?),
             signature,
@@ -213,8 +233,13 @@ impl SmbFrame {
     }
 }
 
-/// Wrap an SMB2/3 frame in a 4-byte NetBIOS Direct-TCP length prefix (port 445).
-pub fn encode_netbios_frame(frame: &SmbFrame) -> Vec<u8> {
+/// Fallibly wrap an SMB2/3 frame in a 4-byte NetBIOS Direct-TCP length prefix (port 445).
+/// Returns `None` if the frame exceeds the 24-bit NetBIOS payload limit.
+pub fn try_encode_netbios_frame(frame: &SmbFrame) -> Option<Vec<u8>> {
+    let body_len = SMB2_HEADER_LEN.checked_add(frame.payload.len())?;
+    if body_len > NETBIOS_MAX_FRAME_LEN {
+        return None;
+    }
     let body = frame.to_bytes();
     let len = body.len() as u32;
     let mut out = Vec::with_capacity(4 + body.len());
@@ -223,7 +248,12 @@ pub fn encode_netbios_frame(frame: &SmbFrame) -> Vec<u8> {
     out.push(((len >> 8) & 0xFF) as u8);
     out.push((len & 0xFF) as u8);
     out.extend_from_slice(&body);
-    out
+    Some(out)
+}
+
+/// Wrap an SMB2/3 frame in a 4-byte NetBIOS Direct-TCP length prefix (port 445).
+pub fn encode_netbios_frame(frame: &SmbFrame) -> Vec<u8> {
+    try_encode_netbios_frame(frame).expect("SMB2/3 NetBIOS frame exceeds 24-bit length limit")
 }
 
 /// Decode a NetBIOS Direct-TCP framed SMB2/3 packet.
@@ -232,10 +262,13 @@ pub fn decode_netbios_frame(raw: &[u8]) -> Option<SmbFrame> {
         return None;
     }
     let len = ((raw[1] as usize) << 16) | ((raw[2] as usize) << 8) | (raw[3] as usize);
-    if raw.len() < 4 + len {
+    if len < SMB2_HEADER_LEN || len > NETBIOS_MAX_FRAME_LEN {
         return None;
     }
-    SmbFrame::from_bytes(&raw[4..4 + len])
+    match raw.len().checked_sub(4) {
+        Some(rem) if rem >= len => SmbFrame::from_bytes(&raw[4..4 + len]),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +368,150 @@ pub fn verify_shibari_token(secret: &[u8], token: &str) -> Option<String> {
     }
 }
 
+/// Derive the 32-byte per-session HMAC-SHA256 signing key.
+pub fn derive_session_signing_key(secret: &[u8], session_id: u64, principal: &str) -> [u8; 32] {
+    hmac_sha256(
+        secret,
+        format!("smb3-session-key:{session_id}:{principal}").as_bytes(),
+    )
+}
+
+fn init_frame_hmac(signing_key: &[u8], header: &Smb2Header, payload: &[u8]) -> Option<HmacSha256> {
+    let mut raw_hdr = header.serialize();
+    raw_hdr[48..64].fill(0);
+    let Ok(mut mac) = HmacSha256::new_from_slice(signing_key) else {
+        return None;
+    };
+    mac.update(&raw_hdr);
+    mac.update(payload);
+    Some(mac)
+}
+
+/// Compute the 16-byte SMB2/SMB3 HMAC-SHA256 frame signature without copying `payload`.
+pub fn compute_frame_signature(
+    signing_key: &[u8],
+    header: &Smb2Header,
+    payload: &[u8],
+) -> [u8; 16] {
+    let mut sig = [0u8; 16];
+    if let Some(mac) = init_frame_hmac(signing_key, header, payload) {
+        let out = mac.finalize().into_bytes();
+        sig.copy_from_slice(&out[..16]);
+    }
+    sig
+}
+
+/// Set `SMB2_FLAGS_SIGNED` and populate `frame.header.signature` with `signing_key`.
+pub fn sign_frame(frame: &mut SmbFrame, signing_key: &[u8]) {
+    let orig_flags = frame.header.flags;
+    frame.header.flags |= SMB2_FLAGS_SIGNED;
+    if let Some(mac) = init_frame_hmac(signing_key, &frame.header, &frame.payload) {
+        let out = mac.finalize().into_bytes();
+        frame.header.signature.copy_from_slice(&out[..16]);
+    } else {
+        frame.header.flags = orig_flags;
+    }
+}
+
+fn read_u32_le(bytes: &[u8]) -> Option<u32> {
+    let arr: [u8; 4] = bytes.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8]) -> Option<u64> {
+    let arr: [u8; 8] = bytes.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn s3_err_to_nt_status(err: &S3Error) -> NtStatus {
+    match err {
+        S3Error::NoSuchBucket => NtStatus::BadNetworkName,
+        S3Error::NoSuchKey => NtStatus::ObjectNameNotFound,
+        S3Error::AccessDenied => NtStatus::AccessDenied,
+        _ => NtStatus::InvalidParameter,
+    }
+}
+
+fn is_invalid_smb_segment(seg: &str) -> bool {
+    seg.is_empty() || seg.trim() != seg || seg == "." || seg == ".." || seg.ends_with('.')
+}
+
+/// Validate and normalize an SMB3 share-relative path into a canonical `/`-separated key.
+fn validate_relative_path(raw_bytes: &[u8], is_dir: bool) -> Result<String, NtStatus> {
+    let raw = core::str::from_utf8(raw_bytes).map_err(|_| NtStatus::InvalidParameter)?;
+    if raw.chars().any(|c| c == '\0' || c.is_control()) || raw != raw.trim() {
+        return Err(NtStatus::InvalidParameter);
+    }
+    let has_bs = raw.contains('\\');
+    let has_fs = raw.contains('/');
+    if (has_bs && has_fs) || raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') {
+        return Err(NtStatus::InvalidParameter);
+    }
+    if raw.is_empty() {
+        return if is_dir {
+            Ok(String::new())
+        } else {
+            Err(NtStatus::InvalidParameter)
+        };
+    }
+
+    let sep = if has_bs { '\\' } else { '/' };
+    let body = if let Some(stripped) = raw.strip_suffix(sep) {
+        if !is_dir {
+            return Err(NtStatus::InvalidParameter);
+        }
+        stripped
+    } else {
+        raw
+    };
+
+    let mut normalized = String::with_capacity(body.len());
+    for (i, seg) in body.split(sep).enumerate() {
+        if is_invalid_smb_segment(seg) {
+            return Err(NtStatus::InvalidParameter);
+        }
+        if i > 0 {
+            normalized.push('/');
+        }
+        normalized.push_str(seg);
+    }
+    Ok(normalized)
+}
+
+/// Validate an SMB3 `TreeConnect` UNC target (`\\server\share` or `//server/share` or bare `share`).
+fn validate_unc_share(raw_bytes: &[u8]) -> Result<&str, NtStatus> {
+    let raw = core::str::from_utf8(raw_bytes).map_err(|_| NtStatus::InvalidParameter)?;
+    if raw.chars().any(|c| c == '\0' || c.is_control()) || raw != raw.trim() {
+        return Err(NtStatus::InvalidParameter);
+    }
+    if raw.is_empty() {
+        return Err(NtStatus::BadNetworkName);
+    }
+    let has_bs = raw.contains('\\');
+    let has_fs = raw.contains('/');
+    if (has_bs && has_fs) || raw.contains(':') {
+        return Err(NtStatus::InvalidParameter);
+    }
+    if !has_bs && !has_fs {
+        return if is_invalid_smb_segment(raw) {
+            Err(NtStatus::InvalidParameter)
+        } else {
+            Ok(raw)
+        };
+    }
+
+    let (prefix, sep) = if has_bs { (r"\\", '\\') } else { ("//", '/') };
+    let rest = raw.strip_prefix(prefix).ok_or(NtStatus::InvalidParameter)?;
+    let rest = rest.strip_suffix(sep).unwrap_or(rest);
+    let mut parts = rest.split(sep);
+    let server = parts.next().ok_or(NtStatus::InvalidParameter)?;
+    let share = parts.next().ok_or(NtStatus::InvalidParameter)?;
+    if parts.next().is_some() || is_invalid_smb_segment(server) || is_invalid_smb_segment(share) {
+        return Err(NtStatus::InvalidParameter);
+    }
+    Ok(share)
+}
+
 // ---------------------------------------------------------------------------
 // SMB3 Server State Machine
 // ---------------------------------------------------------------------------
@@ -373,6 +550,7 @@ pub struct Smb3Server {
     pub shares: ShareTable,
     shibari_secret: Vec<u8>,
     negotiated_dialect: SmbDialect,
+    has_negotiated: bool,
     sessions: BTreeMap<u64, SmbSession>,
     trees: BTreeMap<u32, SmbTree>,
     handles: BTreeMap<[u8; 16], OpenHandle>,
@@ -397,6 +575,7 @@ impl Smb3Server {
             shares,
             shibari_secret: shibari_secret.to_vec(),
             negotiated_dialect: SmbDialect::Smb311,
+            has_negotiated: false,
             sessions: BTreeMap::new(),
             trees: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -429,6 +608,9 @@ impl Smb3Server {
         storage: &mut S,
         now_ms: u64,
     ) -> SmbFrame {
+        if let Err(status) = self.authorize_request(req) {
+            return self.reply_unsigned(req, status, Vec::new());
+        }
         match req.header.command {
             SmbCommand::Negotiate => self.handle_negotiate(req),
             SmbCommand::SessionSetup => self.handle_session_setup(req, now_ms),
@@ -444,8 +626,50 @@ impl Smb3Server {
         }
     }
 
-    fn reply(&self, req: &SmbFrame, status: NtStatus, payload: Vec<u8>) -> SmbFrame {
-        let mut hdr = Smb2Header {
+    fn authorize_request(&self, req: &SmbFrame) -> Result<(), NtStatus> {
+        if (req.header.flags & SMB2_FLAGS_SERVER_TO_REDIR) != 0 {
+            return Err(NtStatus::AccessDenied);
+        }
+        if (req.header.flags & SMB2_FLAGS_ASYNC_COMMAND) != 0 || req.header.next_command != 0 {
+            return Err(NtStatus::NotSupported);
+        }
+        let sid = req.header.session_id;
+        let signed = (req.header.flags & SMB2_FLAGS_SIGNED) != 0;
+        let allows_preauth = matches!(
+            req.header.command,
+            SmbCommand::Negotiate | SmbCommand::SessionSetup | SmbCommand::Echo
+        );
+
+        if allows_preauth && sid == 0 {
+            return if signed {
+                Err(NtStatus::AccessDenied)
+            } else {
+                Ok(())
+            };
+        }
+
+        let Some(sess) = self.sessions.get(&sid) else {
+            return Err(NtStatus::UserSessionDeleted);
+        };
+        if !signed {
+            return Err(NtStatus::AccessDenied);
+        }
+        let Some(mac) = init_frame_hmac(&sess.signing_key, &req.header, &req.payload) else {
+            return Err(NtStatus::AccessDenied);
+        };
+        if mac.verify_truncated_left(&req.header.signature).is_err() {
+            return Err(NtStatus::AccessDenied);
+        }
+        Ok(())
+    }
+
+    fn build_reply_header(
+        req: &SmbFrame,
+        session_id: u64,
+        tree_id: u32,
+        status: NtStatus,
+    ) -> Smb2Header {
+        Smb2Header {
             credit_charge: req.header.credit_charge.max(1),
             status: status as u32,
             command: req.header.command,
@@ -453,16 +677,36 @@ impl Smb3Server {
             flags: SMB2_FLAGS_SERVER_TO_REDIR,
             next_command: 0,
             message_id: req.header.message_id,
-            tree_id: req.header.tree_id,
-            session_id: req.header.session_id,
+            reserved: 0,
+            tree_id,
+            session_id,
             signature: [0u8; 16],
-        };
-        if let Some(sess) = self.sessions.get(&hdr.session_id) {
-            hdr.flags |= SMB2_FLAGS_SIGNED;
-            let mut msg = hdr.serialize().to_vec();
-            msg.extend_from_slice(&payload);
-            let mac = hmac_sha256(&sess.signing_key, &msg);
-            hdr.signature.copy_from_slice(&mac[..16]);
+        }
+    }
+
+    fn reply_unsigned(&self, req: &SmbFrame, status: NtStatus, payload: Vec<u8>) -> SmbFrame {
+        SmbFrame {
+            header: Self::build_reply_header(req, req.header.session_id, req.header.tree_id, status),
+            payload,
+        }
+    }
+
+    fn reply_with_signing_key(
+        &self,
+        req: &SmbFrame,
+        session_id: u64,
+        tree_id: u32,
+        status: NtStatus,
+        payload: Vec<u8>,
+        signing_key: &[u8],
+    ) -> SmbFrame {
+        let mut hdr = Self::build_reply_header(req, session_id, tree_id, status);
+        hdr.flags |= SMB2_FLAGS_SIGNED;
+        if let Some(mac) = init_frame_hmac(signing_key, &hdr, &payload) {
+            let out = mac.finalize().into_bytes();
+            hdr.signature.copy_from_slice(&out[..16]);
+        } else {
+            hdr.flags &= !SMB2_FLAGS_SIGNED;
         }
         SmbFrame {
             header: hdr,
@@ -470,14 +714,49 @@ impl Smb3Server {
         }
     }
 
+    fn reply(&self, req: &SmbFrame, status: NtStatus, payload: Vec<u8>) -> SmbFrame {
+        self.reply_with_ids(req, req.header.session_id, req.header.tree_id, status, payload)
+    }
+
+    fn reply_with_ids(
+        &self,
+        req: &SmbFrame,
+        session_id: u64,
+        tree_id: u32,
+        status: NtStatus,
+        payload: Vec<u8>,
+    ) -> SmbFrame {
+        if let Some(sess) = self.sessions.get(&session_id) {
+            self.reply_with_signing_key(req, session_id, tree_id, status, payload, &sess.signing_key)
+        } else {
+            SmbFrame {
+                header: Self::build_reply_header(req, session_id, tree_id, status),
+                payload,
+            }
+        }
+    }
+
     fn handle_negotiate(&mut self, req: &SmbFrame) -> SmbFrame {
         if req.payload.len() < 4 {
             return self.reply(req, NtStatus::InvalidParameter, Vec::new());
         }
+        let struct_size = u16::from_le_bytes([req.payload[0], req.payload[1]]);
+        if struct_size != 36 {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        }
         let count = u16::from_le_bytes([req.payload[2], req.payload[3]]) as usize;
-        let offset = if req.payload.len() >= 36 + count * 2 {
+        let Some(dialects_bytes) = count.checked_mul(2) else {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        };
+        let offset = if dialects_bytes
+            .checked_add(36)
+            .is_some_and(|need| req.payload.len() >= need)
+        {
             36
-        } else if req.payload.len() >= 4 + count * 2 {
+        } else if dialects_bytes
+            .checked_add(4)
+            .is_some_and(|need| req.payload.len() >= need)
+        {
             4
         } else {
             return self.reply(req, NtStatus::InvalidParameter, Vec::new());
@@ -496,14 +775,20 @@ impl Smb3Server {
         let Some(chosen) = best else {
             return self.reply(req, NtStatus::NotSupported, Vec::new());
         };
+        if (self.has_negotiated || !self.sessions.is_empty()) && chosen < self.negotiated_dialect {
+            return self.reply(req, NtStatus::NotSupported, Vec::new());
+        }
         self.negotiated_dialect = chosen;
+        self.has_negotiated = true;
 
         let mut body = alloc::vec![0u8; 64];
         body[0..2].copy_from_slice(&65u16.to_le_bytes());
-        body[2..4].copy_from_slice(&0x0001u16.to_le_bytes());
+        body[2..4].copy_from_slice(
+            &(SMB2_NEGOTIATE_SIGNING_ENABLED | SMB2_NEGOTIATE_SIGNING_REQUIRED).to_le_bytes(),
+        );
         body[4..6].copy_from_slice(&(chosen as u16).to_le_bytes());
         body[8..24].copy_from_slice(&self.server_guid);
-        let max_io: u32 = 1024 * 1024;
+        let max_io: u32 = MAX_SMB_IO_BYTES as u32;
         body[28..32].copy_from_slice(&max_io.to_le_bytes());
         body[32..36].copy_from_slice(&max_io.to_le_bytes());
         body[36..40].copy_from_slice(&max_io.to_le_bytes());
@@ -511,16 +796,17 @@ impl Smb3Server {
     }
 
     fn handle_session_setup(&mut self, req: &SmbFrame, now_ms: u64) -> SmbFrame {
-        let token = core::str::from_utf8(&req.payload).unwrap_or("").trim();
-        let Some(principal) = verify_shibari_token(&self.shibari_secret, token) else {
+        let Ok(raw_token) = core::str::from_utf8(&req.payload) else {
             return self.reply(req, NtStatus::AccessDenied, Vec::new());
         };
-        self.next_session_id += 1;
-        let sid = self.next_session_id;
-        let signing_key = hmac_sha256(
-            &self.shibari_secret,
-            format!("smb3-session-key:{sid}:{principal}").as_bytes(),
-        );
+        let Some(principal) = verify_shibari_token(&self.shibari_secret, raw_token.trim()) else {
+            return self.reply(req, NtStatus::AccessDenied, Vec::new());
+        };
+        let Some(sid) = self.next_session_id.checked_add(1) else {
+            return self.reply(req, NtStatus::NotSupported, Vec::new());
+        };
+        self.next_session_id = sid;
+        let signing_key = derive_session_signing_key(&self.shibari_secret, sid, &principal);
         self.sessions.insert(
             sid,
             SmbSession {
@@ -532,21 +818,26 @@ impl Smb3Server {
             },
         );
 
-        let mut resp_req = req.clone();
-        resp_req.header.session_id = sid;
         let mut body = alloc::vec![0u8; 8];
         body[0..2].copy_from_slice(&9u16.to_le_bytes());
-        self.reply(&resp_req, NtStatus::Success, body)
+        self.reply_with_ids(req, sid, req.header.tree_id, NtStatus::Success, body)
     }
 
     fn handle_logoff(&mut self, req: &SmbFrame) -> SmbFrame {
         let sid = req.header.session_id;
-        if self.sessions.remove(&sid).is_none() {
-            return self.reply(req, NtStatus::UserSessionDeleted, Vec::new());
-        }
+        let Some(sess) = self.sessions.remove(&sid) else {
+            return self.reply_unsigned(req, NtStatus::UserSessionDeleted, Vec::new());
+        };
         self.trees.retain(|_, t| t.session_id != sid);
         self.handles.retain(|_, h| h.session_id != sid);
-        self.reply(req, NtStatus::Success, alloc::vec![4, 0, 0, 0])
+        self.reply_with_signing_key(
+            req,
+            sid,
+            req.header.tree_id,
+            NtStatus::Success,
+            alloc::vec![4, 0, 0, 0],
+            &sess.signing_key,
+        )
     }
 
     fn handle_tree_connect<S: ObjectStorage>(
@@ -558,19 +849,23 @@ impl Smb3Server {
         if !self.sessions.contains_key(&req.header.session_id) {
             return self.reply(req, NtStatus::UserSessionDeleted, Vec::new());
         }
-        let raw_path = core::str::from_utf8(&req.payload).unwrap_or("").trim();
-        let share_name = raw_path
-            .rsplit(|c| c == '\\' || c == '/')
-            .find(|seg| !seg.is_empty())
-            .unwrap_or("");
+        let share_name = match validate_unc_share(&req.payload) {
+            Ok(name) => name,
+            Err(status) => return self.reply(req, status, Vec::new()),
+        };
         let Some(export) = self.shares.get(share_name).cloned() else {
             return self.reply(req, NtStatus::BadNetworkName, Vec::new());
         };
         if !storage.bucket_exists(&export.bucket_name) {
-            let _ = storage.create_bucket(&export.bucket_name, now_ms);
+            if let Err(err) = storage.create_bucket(&export.bucket_name, now_ms) {
+                return self.reply(req, s3_err_to_nt_status(&err), Vec::new());
+            }
         }
         let tid = self.next_tree_id;
-        self.next_tree_id += 1;
+        let Some(next_tid) = self.next_tree_id.checked_add(1) else {
+            return self.reply(req, NtStatus::NotSupported, Vec::new());
+        };
+        self.next_tree_id = next_tid;
         self.trees.insert(
             tid,
             SmbTree {
@@ -582,19 +877,21 @@ impl Smb3Server {
             },
         );
 
-        let mut resp_req = req.clone();
-        resp_req.header.tree_id = tid;
         let mut body = alloc::vec![0u8; 16];
         body[0..2].copy_from_slice(&16u16.to_le_bytes());
         body[2] = 0x01;
-        self.reply(&resp_req, NtStatus::Success, body)
+        self.reply_with_ids(req, req.header.session_id, tid, NtStatus::Success, body)
     }
 
     fn handle_tree_disconnect(&mut self, req: &SmbFrame) -> SmbFrame {
         let tid = req.header.tree_id;
-        if self.trees.remove(&tid).is_none() {
+        let Some(tree) = self.trees.get(&tid) else {
             return self.reply(req, NtStatus::BadNetworkName, Vec::new());
+        };
+        if tree.session_id != req.header.session_id {
+            return self.reply(req, NtStatus::AccessDenied, Vec::new());
         }
+        self.trees.remove(&tid);
         self.handles.retain(|_, h| h.tree_id != tid);
         self.reply(req, NtStatus::Success, alloc::vec![4, 0, 0, 0])
     }
@@ -617,34 +914,39 @@ impl Smb3Server {
         let flags = req.payload[0];
         let create_if_missing = (flags & 0x01) != 0;
         let is_dir = (flags & 0x02) != 0;
-        let rel = core::str::from_utf8(&req.payload[1..])
-            .unwrap_or("")
-            .trim()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_string();
+        let rel = match validate_relative_path(&req.payload[1..], is_dir) {
+            Ok(p) => p,
+            Err(status) => return self.reply(req, status, Vec::new()),
+        };
 
         if create_if_missing && tree.read_only {
             return self.reply(req, NtStatus::AccessDenied, Vec::new());
         }
 
-        if !is_dir && !rel.is_empty() && storage.head_object(&tree.bucket_name, &rel).is_err() {
-            if create_if_missing {
-                let _ = storage.put_object(
-                    &tree.bucket_name,
-                    &rel,
-                    "application/octet-stream",
-                    BTreeMap::new(),
-                    Vec::new(),
-                    now_ms,
-                );
-            } else {
-                return self.reply(req, NtStatus::ObjectNameNotFound, Vec::new());
+        if !is_dir {
+            match storage.head_object(&tree.bucket_name, &rel) {
+                Ok(_) => {}
+                Err(S3Error::NoSuchKey) if create_if_missing => {
+                    if let Err(err) = storage.put_object(
+                        &tree.bucket_name,
+                        &rel,
+                        "application/octet-stream",
+                        BTreeMap::new(),
+                        Vec::new(),
+                        now_ms,
+                    ) {
+                        return self.reply(req, s3_err_to_nt_status(&err), Vec::new());
+                    }
+                }
+                Err(err) => return self.reply(req, s3_err_to_nt_status(&err), Vec::new()),
             }
         }
 
         let seq = self.next_handle_seq;
-        self.next_handle_seq += 1;
+        let Some(next_seq) = self.next_handle_seq.checked_add(1) else {
+            return self.reply(req, NtStatus::NotSupported, Vec::new());
+        };
+        self.next_handle_seq = next_seq;
         let mut file_id = [0u8; 16];
         file_id[0..8].copy_from_slice(&seq.to_le_bytes());
         file_id[8..12].copy_from_slice(&tree.tree_id.to_le_bytes());
@@ -658,7 +960,7 @@ impl Smb3Server {
                 bucket_name: tree.bucket_name,
                 key: rel,
                 is_dir,
-                writable: !tree.read_only,
+                writable: !tree.read_only && !is_dir,
             },
         );
 
@@ -674,19 +976,34 @@ impl Smb3Server {
         }
         let mut file_id = [0u8; 16];
         file_id.copy_from_slice(&req.payload[0..16]);
-        let offset = u64::from_le_bytes(req.payload[16..24].try_into().unwrap());
-        let length = u32::from_le_bytes(req.payload[24..28].try_into().unwrap()) as usize;
+        let (Some(offset_u64), Some(length_u32)) =
+            (read_u64_le(&req.payload[16..24]), read_u32_le(&req.payload[24..28]))
+        else {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        };
+        let Ok(length) = usize::try_from(length_u32) else {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        };
+        if length > MAX_SMB_IO_BYTES {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        }
 
         let Some(handle) = self.handles.get(&file_id) else {
             return self.reply(req, NtStatus::FileClosed, Vec::new());
         };
-        if handle.session_id != req.header.session_id {
+        if handle.session_id != req.header.session_id || handle.tree_id != req.header.tree_id {
             return self.reply(req, NtStatus::AccessDenied, Vec::new());
         }
-        let Ok(slice) = storage.get_object(&handle.bucket_name, &handle.key, None) else {
-            return self.reply(req, NtStatus::ObjectNameNotFound, Vec::new());
+        if handle.is_dir {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        }
+        let slice = match storage.get_object(&handle.bucket_name, &handle.key, None) {
+            Ok(s) => s,
+            Err(err) => return self.reply(req, s3_err_to_nt_status(&err), Vec::new()),
         };
-        let start = (offset as usize).min(slice.data.len());
+        let start = usize::try_from(offset_u64)
+            .unwrap_or(slice.data.len())
+            .min(slice.data.len());
         let end = start.saturating_add(length).min(slice.data.len());
         let chunk = &slice.data[start..end];
 
@@ -709,38 +1026,57 @@ impl Smb3Server {
         }
         let mut file_id = [0u8; 16];
         file_id.copy_from_slice(&req.payload[0..16]);
-        let offset = u64::from_le_bytes(req.payload[16..24].try_into().unwrap()) as usize;
+        let Some(offset_u64) = read_u64_le(&req.payload[16..24]) else {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        };
         let data = &req.payload[24..];
 
         let Some(handle) = self.handles.get(&file_id).cloned() else {
             return self.reply(req, NtStatus::FileClosed, Vec::new());
         };
-        if handle.session_id != req.header.session_id || !handle.writable {
+        if handle.session_id != req.header.session_id
+            || handle.tree_id != req.header.tree_id
+            || !handle.writable
+        {
             return self.reply(req, NtStatus::AccessDenied, Vec::new());
         }
-
-        let mut buf = storage
-            .get_object(&handle.bucket_name, &handle.key, None)
-            .map(|s| s.data)
-            .unwrap_or_default();
-        let end = offset.saturating_add(data.len());
-        if buf.len() < end {
-            buf.resize(end, 0);
+        if data.len() > MAX_SMB_IO_BYTES {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
         }
-        buf[offset..end].copy_from_slice(data);
+        let Ok(offset) = usize::try_from(offset_u64) else {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        };
+        let Some(end) = offset.checked_add(data.len()) else {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        };
+        if end > MAX_SMB_FILE_BYTES {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+        }
 
-        if storage
-            .put_object(
+        let (content_type, metadata, mut buf) =
+            match storage.get_object(&handle.bucket_name, &handle.key, None) {
+                Ok(slice) => (slice.meta.content_type, slice.meta.metadata, slice.data),
+                Err(err) => return self.reply(req, s3_err_to_nt_status(&err), Vec::new()),
+            };
+        if !data.is_empty() {
+            if buf.len() < end {
+                if buf.try_reserve_exact(end - buf.len()).is_err() {
+                    return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+                }
+                buf.resize(end, 0);
+            }
+            buf[offset..end].copy_from_slice(data);
+
+            if let Err(err) = storage.put_object(
                 &handle.bucket_name,
                 &handle.key,
-                "application/octet-stream",
-                BTreeMap::new(),
+                &content_type,
+                metadata,
                 buf,
                 now_ms,
-            )
-            .is_err()
-        {
-            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
+            ) {
+                return self.reply(req, s3_err_to_nt_status(&err), Vec::new());
+            }
         }
 
         let mut body = Vec::with_capacity(8);
@@ -763,8 +1099,11 @@ impl Smb3Server {
         let Some(handle) = self.handles.get(&file_id) else {
             return self.reply(req, NtStatus::FileClosed, Vec::new());
         };
-        if handle.session_id != req.header.session_id {
+        if handle.session_id != req.header.session_id || handle.tree_id != req.header.tree_id {
             return self.reply(req, NtStatus::AccessDenied, Vec::new());
+        }
+        if !handle.is_dir {
+            return self.reply(req, NtStatus::InvalidParameter, Vec::new());
         }
         let prefix = if handle.key.is_empty() {
             String::new()
@@ -773,14 +1112,15 @@ impl Smb3Server {
         } else {
             format!("{}/", handle.key)
         };
-        let Ok(list) = storage.list_objects_v2(&ListObjectsV2Request {
+        let list = match storage.list_objects_v2(&ListObjectsV2Request {
             bucket: handle.bucket_name.clone(),
             prefix,
             delimiter: Some(String::from("/")),
             continuation_token: None,
             max_keys: 1000,
-        }) else {
-            return self.reply(req, NtStatus::ObjectNameNotFound, Vec::new());
+        }) {
+            Ok(l) => l,
+            Err(err) => return self.reply(req, s3_err_to_nt_status(&err), Vec::new()),
         };
 
         let mut listing = String::new();
@@ -804,9 +1144,13 @@ impl Smb3Server {
         }
         let mut file_id = [0u8; 16];
         file_id.copy_from_slice(&req.payload[0..16]);
-        if self.handles.remove(&file_id).is_none() {
+        let Some(handle) = self.handles.get(&file_id) else {
             return self.reply(req, NtStatus::FileClosed, Vec::new());
+        };
+        if handle.session_id != req.header.session_id || handle.tree_id != req.header.tree_id {
+            return self.reply(req, NtStatus::AccessDenied, Vec::new());
         }
+        self.handles.remove(&file_id);
         self.reply(req, NtStatus::Success, alloc::vec![60, 0, 0, 0])
     }
 }
@@ -957,46 +1301,50 @@ mod tests {
         let sid = setup_resp.header.session_id;
         assert!(sid > 0);
         assert_ne!(setup_resp.header.flags & SMB2_FLAGS_SIGNED, 0);
-
-        let tc_resp = srv.handle_frame(
-            &build_tree_connect_req(4, sid, r"\\zima\photos"),
-            &mut store,
-            1_003,
+        let signing_key = derive_session_signing_key(secret, sid, "alice");
+        assert_eq!(
+            setup_resp.header.signature,
+            compute_frame_signature(&signing_key, &setup_resp.header, &setup_resp.payload)
         );
+
+        let mut tc_req = build_tree_connect_req(4, sid, r"\\zima\photos");
+        sign_frame(&mut tc_req, &signing_key);
+        let tc_resp = srv.handle_frame(&tc_req, &mut store, 1_003);
         assert_eq!(tc_resp.header.status, NtStatus::Success as u32);
         let tid = tc_resp.header.tree_id;
 
-        let cr_resp = srv.handle_frame(
-            &build_create_req(5, sid, tid, r"2026\vacation.txt", true, false),
-            &mut store,
-            1_004,
-        );
+        let mut cr_req = build_create_req(5, sid, tid, r"2026\vacation.txt", true, false);
+        sign_frame(&mut cr_req, &signing_key);
+        let cr_resp = srv.handle_frame(&cr_req, &mut store, 1_004);
         assert_eq!(cr_resp.header.status, NtStatus::Success as u32);
         let mut fid = [0u8; 16];
         fid.copy_from_slice(&cr_resp.payload[2..18]);
 
-        let wr_resp = srv.handle_frame(
-            &build_write_req(6, sid, tid, fid, 0, b"Hello Zima SMB3!"),
-            &mut store,
-            1_005,
-        );
+        let mut wr_req = build_write_req(6, sid, tid, fid, 0, b"Hello Zima SMB3!");
+        sign_frame(&mut wr_req, &signing_key);
+        let wr_resp = srv.handle_frame(&wr_req, &mut store, 1_005);
         assert_eq!(wr_resp.header.status, NtStatus::Success as u32);
 
-        let rd_resp = srv.handle_frame(&build_read_req(7, sid, tid, fid, 6, 10), &mut store, 1_006);
+        let mut rd_req = build_read_req(7, sid, tid, fid, 6, 10);
+        sign_frame(&mut rd_req, &signing_key);
+        let rd_resp = srv.handle_frame(&rd_req, &mut store, 1_006);
         assert_eq!(rd_resp.header.status, NtStatus::Success as u32);
         assert_eq!(&rd_resp.payload[8..], b"Zima SMB3!");
 
-        let cl_resp = srv.handle_frame(&build_close_req(8, sid, tid, fid), &mut store, 1_007);
+        let mut cl_req = build_close_req(8, sid, tid, fid);
+        sign_frame(&mut cl_req, &signing_key);
+        let cl_resp = srv.handle_frame(&cl_req, &mut store, 1_007);
         assert_eq!(cl_resp.header.status, NtStatus::Success as u32);
 
-        let dir_resp = srv.handle_frame(
-            &build_create_req(9, sid, tid, "2026", false, true),
-            &mut store,
-            1_008,
-        );
+        let mut dir_req = build_create_req(9, sid, tid, "2026", false, true);
+        sign_frame(&mut dir_req, &signing_key);
+        let dir_resp = srv.handle_frame(&dir_req, &mut store, 1_008);
+        assert_eq!(dir_resp.header.status, NtStatus::Success as u32);
         let mut dir_fid = [0u8; 16];
         dir_fid.copy_from_slice(&dir_resp.payload[2..18]);
-        let qd_resp = srv.handle_frame(&build_query_dir_req(10, sid, tid, dir_fid), &mut store, 1_009);
+        let mut qd_req = build_query_dir_req(10, sid, tid, dir_fid);
+        sign_frame(&mut qd_req, &signing_key);
+        let qd_resp = srv.handle_frame(&qd_req, &mut store, 1_009);
         assert_eq!(qd_resp.header.status, NtStatus::Success as u32);
         let listing = core::str::from_utf8(&qd_resp.payload).unwrap();
         assert!(listing.contains("F:2026/vacation.txt:16"));
