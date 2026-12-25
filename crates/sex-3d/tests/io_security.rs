@@ -160,9 +160,14 @@ fn ply_valid_binary_and_ascii_round_trip() {
 
 #[test]
 fn gltf_100b_64gib_oom_bomb_no_buffer_view() {
-    // ~100 bytes JSON triggering 1_000_000_000 * 16 * 4 = 64 GiB before fix.
-    let bomb = br#"{"asset":{"version":"2.0"},"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"componentType":5126,"type":"MAT4","count":1000000000}]}"#;
-    let err = import(bomb, Format::Gltf, &no_files).unwrap_err();
+    // 1. ~100 bytes JSON via inverseBindMatrices (MAT4, 1_000_000_000 * 16 * 4 = 64 GiB).
+    let bomb_mat4 = br#"{"asset":{"version":"2.0"},"nodes":[{}],"skins":[{"joints":[0],"inverseBindMatrices":0}],"accessors":[{"componentType":5126,"type":"MAT4","count":1000000000}]}"#;
+    let err = import(bomb_mat4, Format::Gltf, &no_files).unwrap_err();
+    assert!(err.to_string().contains("exceeds limit") || err.to_string().contains("count"), "{err}");
+
+    // 2. ~100 bytes JSON via POSITION (VEC3, 1_000_000_000 * 3 * 4 = 12 GiB).
+    let bomb_vec3 = br#"{"asset":{"version":"2.0"},"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"componentType":5126,"type":"VEC3","count":1000000000}]}"#;
+    let err = import(bomb_vec3, Format::Gltf, &no_files).unwrap_err();
     assert!(err.to_string().contains("exceeds limit") || err.to_string().contains("count"), "{err}");
 }
 
@@ -502,7 +507,7 @@ fn blend_corrupt_compressed_headers_rejected() {
 
 #[test]
 fn ply_multi_vertex_element_and_uv_corner_round_trip() {
-    // Exercise PLY corner texcoord (with odd trailing element) and binary big-endian.
+    // 1. Canonical binary little-endian corner texcoord round-trip.
     let mut m = Mesh::new();
     m.positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
     let mut f = Face::new(vec![0, 1, 2]);
@@ -514,4 +519,116 @@ fn ply_multi_vertex_element_and_uv_corner_round_trip() {
     let back = import(&bin, Format::Ply, &no_files).unwrap();
     let ObjectData::Mesh(mi) = back.objects[0].data else { panic!("expected mesh") };
     assert_eq!(back.meshes[mi].faces[0].uvs, m.faces[0].uvs);
+
+    // 2. Binary big-endian with two separate `element vertex` blocks and an odd-length `texcoord` list.
+    let mut be = b"ply\nformat binary_big_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar uint vertex_indices\nproperty list uchar float texcoord\nend_header\n".to_vec();
+    for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+        for c in p {
+            be.extend_from_slice(&c.to_be_bytes());
+        }
+    }
+    be.push(3);
+    for idx in [0u32, 1, 2] {
+        be.extend_from_slice(&idx.to_be_bytes());
+    }
+    // 7 floats = 3 UV pairs + 1 odd trailing float (discarded cleanly).
+    be.push(7);
+    for v in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 99.0] {
+        be.extend_from_slice(&v.to_be_bytes());
+    }
+    let back_be = import(&be, Format::Ply, &no_files).unwrap();
+    let ObjectData::Mesh(mi) = back_be.objects[0].data else { panic!("expected mesh") };
+    assert_eq!(back_be.meshes[mi].vertex_count(), 3);
+    assert_eq!(back_be.meshes[mi].faces[0].uvs, vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]);
+}
+
+// ---------------------------------------------------------------------------
+// 6. GAP_AUDITOR PoC regressions.
+
+#[test]
+fn gltf_zero_count_oob_byte_offset_no_panic() {
+    // PoC #1: count == 0 with byteOffset == 9999 on a 16-byte bufferView previously panicked
+    // in read_f32's fast path (`bytes[9999..9999]`).
+    let b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 16]);
+    let json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],"buffers":[{{"byteLength":16,"uri":"data:application/octet-stream;base64,{b64}"}}],"bufferViews":[{{"buffer":0,"byteLength":16}}],"accessors":[{{"bufferView":0,"byteOffset":9999,"componentType":5126,"type":"VEC3","count":0}}]}}"#
+    );
+    let err = import(json.as_bytes(), Format::Gltf, &no_files).unwrap_err();
+    assert!(err.to_string().contains("reads"), "{err}");
+}
+
+#[test]
+fn fbx_binary_end_before_pos_no_panic() {
+    // PoC #2a: node with start < end < start + 13 + nlen previously underflowed `end - self.pos`.
+    let mut out = Vec::new();
+    out.extend_from_slice(io::fbx::tree::BINARY_MAGIC);
+    out.extend_from_slice(&7400u32.to_le_bytes());
+    let start = out.len() as u32; // 27
+    // end = 30 > start (27), but header (13) + name (4) puts pos at 44 > 30.
+    out.extend_from_slice(&(start + 3).to_le_bytes()); // end_offset
+    out.extend_from_slice(&1u32.to_le_bytes()); // num_props
+    out.extend_from_slice(&0u32.to_le_bytes()); // prop_list_len
+    out.push(4); // name len
+    out.extend_from_slice(b"Node");
+    out.extend_from_slice(&[0u8; 16]);
+    let err = io::fbx::tree::parse(&out).unwrap_err();
+    assert!(err.contains("invalid end offset"), "{err}");
+}
+
+#[test]
+fn fbx_binary_overlapping_node_rewind_rejected() {
+    // PoC #2b: overlapping nodes where each node's `enc = 0` array payload reads past `end`
+    // and then rewinds `self.pos = end` into the next node header, amplifying 100 KB -> 141 MiB.
+    let mut out = Vec::new();
+    out.extend_from_slice(io::fbx::tree::BINARY_MAGIC);
+    out.extend_from_slice(&7400u32.to_le_bytes());
+    let count = 2000u32;
+    let header_size = 13 + 1; // 12 + 1 + 1-byte name "A"
+    let prop_header = 1 + 12; // 'd' + len + enc + clen
+    let node_stride = header_size + prop_header; // 27 bytes per overlapping node
+    let array_elems = 8000u32; // 64 KiB array payload overlapping subsequent nodes
+    let array_bytes = array_elems * 8;
+    for i in 0..count {
+        let start = out.len() as u32;
+        let end = start + node_stride as u32; // ends BEFORE array payload!
+        out.extend_from_slice(&end.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 prop
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(1);
+        out.push(b'A');
+        out.push(b'd');
+        out.extend_from_slice(&array_elems.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // enc = 0
+        out.extend_from_slice(&array_bytes.to_le_bytes());
+        if i + 1 == count {
+            out.resize(out.len() + array_bytes as usize, 0);
+        }
+    }
+    out.extend_from_slice(&[0u8; 13]);
+    let err = io::fbx::tree::parse(&out).unwrap_err();
+    assert!(err.contains("truncated") || err.contains("overruns") || err.contains("too many properties"), "{err}");
+}
+
+#[test]
+fn gltf_primitive_amplification_unbacked_and_backed_capped() {
+    // PoC #3: 1,000 primitives referencing ONE 4 MiB unbacked accessor (~30 KB JSON -> 4+ GiB without cumulative budget).
+    let prims = vec![r#"{"attributes":{"POSITION":0}}"#; 1000].join(",");
+    let unbacked = format!(
+        r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{prims}]}}],"accessors":[{{"componentType":5126,"type":"VEC3","count":349525}}]}}"#
+    );
+    let err = import(unbacked.as_bytes(), Format::Gltf, &no_files).unwrap_err();
+    assert!(err.to_string().contains("cumulative unbacked") || err.to_string().contains("vertex count exceeds"), "{err}");
+
+    // Also verify backed-accessor primitive amplification (200 primitives x 100_000 verts = 20M > 16M cap).
+    let verts = 100_000usize;
+    let bin = vec![0u8; verts * 12];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    let prims2 = vec![r#"{"attributes":{"POSITION":0}}"#; 200].join(",");
+    let backed = format!(
+        r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{prims2}]}}],"buffers":[{{"byteLength":{},"uri":"data:application/octet-stream;base64,{b64}"}}],"bufferViews":[{{"buffer":0,"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"type":"VEC3","count":{verts}}}]}}"#,
+        bin.len(),
+        bin.len()
+    );
+    let err = import(backed.as_bytes(), Format::Gltf, &no_files).unwrap_err();
+    assert!(err.to_string().contains("total vertex count exceeds limit"), "{err}");
 }

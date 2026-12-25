@@ -167,8 +167,8 @@ pub fn parse(bytes: &[u8]) -> Result<Document, String> {
 const MAX_ARRAY: usize = 16_000_000;
 /// Largest single array payload in bytes (128 MiB).
 const MAX_ARRAY_BYTES: usize = 128 << 20;
-/// Largest total zlib-decompressed bytes accepted across a whole FBX file (256 MiB).
-const MAX_TOTAL_DECOMPRESSED: usize = 256 << 20;
+/// Largest total decoded array payload bytes accepted across a whole FBX file (256 MiB).
+const MAX_TOTAL_ARRAY_BYTES: usize = 256 << 20;
 
 /// Stream-decompress a zlib-encoded FBX array directly into a typed `Vec<T>`,
 /// never pre-allocating based on untrusted `len` and never exceeding `expected_bytes`
@@ -185,7 +185,7 @@ fn decompress_typed<T>(
         return Err(format!("array of {expected} bytes exceeds limit ({MAX_ARRAY_BYTES})"));
     }
     if expected > *budget {
-        return Err(format!("compressed data exceeds total decompression limit ({MAX_TOTAL_DECOMPRESSED} bytes)"));
+        return Err(format!("array data exceeds total document limit ({MAX_TOTAL_ARRAY_BYTES} bytes)"));
     }
     // Start with a conservative capacity bounded by input size so a corrupt
     // header with huge `len` and tiny `raw` allocates almost nothing.
@@ -239,91 +239,94 @@ struct Bin<'a> {
     b: &'a [u8],
     pos: usize,
     wide: bool,
-    decompressed_budget: usize,
+    array_bytes_budget: usize,
 }
 
 impl<'a> Bin<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self.pos.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| format!("truncated at byte {}", self.pos))?;
+    fn take(&mut self, n: usize, limit: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(n).filter(|&e| e <= limit).ok_or_else(|| format!("truncated at byte {}", self.pos))?;
         let s = &self.b[self.pos..end];
         self.pos = end;
         Ok(s)
     }
-    fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.take(1)?[0])
+    fn u8(&mut self, limit: usize) -> Result<u8, String> {
+        Ok(self.take(1, limit)?[0])
     }
-    fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    fn u32(&mut self, limit: usize) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4, limit)?.try_into().unwrap()))
     }
-    fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    fn u64(&mut self, limit: usize) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8, limit)?.try_into().unwrap()))
     }
-    fn off(&mut self) -> Result<u64, String> {
+    fn off(&mut self, limit: usize) -> Result<u64, String> {
         if self.wide {
-            self.u64()
+            self.u64(limit)
         } else {
-            self.u32().map(u64::from)
+            self.u32(limit).map(u64::from)
         }
     }
 
-    /// One node, or `None` at a list-ending null record.
-    fn node(&mut self, depth: usize) -> Result<Option<Node>, String> {
+    /// One node within `..limit`, or `None` at a list-ending null record.
+    fn node(&mut self, depth: usize, limit: usize) -> Result<Option<Node>, String> {
         if depth > 64 {
             return Err("nodes nested too deeply".into());
         }
         let start = self.pos;
-        let end = self.off()?;
-        let nprops = self.off()?;
-        let _plen = self.off()?;
-        let nlen = self.u8()? as usize;
+        let end = self.off(limit)?;
+        let nprops = self.off(limit)?;
+        let _plen = self.off(limit)?;
+        let nlen = self.u8(limit)? as usize;
         if end == 0 && nprops == 0 && nlen == 0 {
             return Ok(None);
         }
+        let name = String::from_utf8_lossy(self.take(nlen, limit)?).into_owned();
         let end = usize::try_from(end).map_err(|_| "bad node offset")?;
-        if end <= start || end > self.b.len() {
-            return Err(format!("node at byte {start} ends outside the file"));
+        if end < self.pos || end > limit {
+            return Err(format!("node at byte {start} has invalid end offset {end}"));
         }
-        let name = String::from_utf8_lossy(self.take(nlen)?).into_owned();
         // Each property takes at least 2 bytes (1-byte type tag + >=1 byte payload).
         if nprops > ((end - self.pos) / 2) as u64 {
             return Err(format!("node {name}: too many properties"));
         }
         let mut props = Vec::with_capacity((nprops as usize).min(4096));
         for _ in 0..nprops {
-            props.push(self.prop()?);
+            props.push(self.prop(end)?);
         }
         let mut children = Vec::new();
         while self.pos < end {
-            match self.node(depth + 1)? {
+            match self.node(depth + 1, end)? {
                 Some(c) => children.push(c),
                 None => break,
             }
+        }
+        if self.pos > end {
+            return Err(format!("node {name}: payload overruns end offset {end}"));
         }
         self.pos = end;
         Ok(Some(Node { name, props, children }))
     }
 
-    fn prop(&mut self) -> Result<Prop, String> {
-        let t = self.u8()?;
+    fn prop(&mut self, limit: usize) -> Result<Prop, String> {
+        let t = self.u8(limit)?;
         Ok(match t {
-            b'C' => Prop::Bool(self.u8()? != 0),
-            b'Y' => Prop::I16(i16::from_le_bytes(self.take(2)?.try_into().unwrap())),
-            b'I' => Prop::I32(self.u32()? as i32),
-            b'L' => Prop::I64(self.u64()? as i64),
-            b'F' => Prop::F32(f32::from_bits(self.u32()?)),
-            b'D' => Prop::F64(f64::from_bits(self.u64()?)),
+            b'C' => Prop::Bool(self.u8(limit)? != 0),
+            b'Y' => Prop::I16(i16::from_le_bytes(self.take(2, limit)?.try_into().unwrap())),
+            b'I' => Prop::I32(self.u32(limit)? as i32),
+            b'L' => Prop::I64(self.u64(limit)? as i64),
+            b'F' => Prop::F32(f32::from_bits(self.u32(limit)?)),
+            b'D' => Prop::F64(f64::from_bits(self.u64(limit)?)),
             b'S' => {
-                let n = self.u32()? as usize;
-                Prop::Str(String::from_utf8_lossy(self.take(n)?).into_owned())
+                let n = self.u32(limit)? as usize;
+                Prop::Str(String::from_utf8_lossy(self.take(n, limit)?).into_owned())
             }
             b'R' => {
-                let n = self.u32()? as usize;
-                Prop::Raw(self.take(n)?.to_vec())
+                let n = self.u32(limit)? as usize;
+                Prop::Raw(self.take(n, limit)?.to_vec())
             }
             b'b' | b'c' | b'i' | b'l' | b'f' | b'd' => {
-                let len = self.u32()? as usize;
-                let enc = self.u32()?;
-                let clen = self.u32()? as usize;
+                let len = self.u32(limit)? as usize;
+                let enc = self.u32(limit)?;
+                let clen = self.u32(limit)? as usize;
                 let elem = match t {
                     b'b' | b'c' => 1,
                     b'i' | b'f' => 4,
@@ -336,12 +339,16 @@ impl<'a> Bin<'a> {
                 if expected > MAX_ARRAY_BYTES {
                     return Err(format!("array of {expected} bytes exceeds limit ({MAX_ARRAY_BYTES})"));
                 }
-                let raw = self.take(clen)?;
+                let raw = self.take(clen, limit)?;
                 match enc {
                     0 => {
                         if raw.len() != expected {
                             return Err(format!("array holds {} bytes, expected {expected}", raw.len()));
                         }
+                        if expected > self.array_bytes_budget {
+                            return Err(format!("array data exceeds total document limit ({MAX_TOTAL_ARRAY_BYTES} bytes)"));
+                        }
+                        self.array_bytes_budget -= expected;
                         match t {
                             b'b' | b'c' => Prop::ArrBool(raw.iter().map(|&x| x != 0).collect()),
                             b'i' => Prop::ArrI32(raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
@@ -351,7 +358,7 @@ impl<'a> Bin<'a> {
                         }
                     }
                     1 => {
-                        let budget = &mut self.decompressed_budget;
+                        let budget = &mut self.array_bytes_budget;
                         match t {
                             b'b' | b'c' => Prop::ArrBool(decompress_typed(raw, len, 1, budget, |c| c[0] != 0)?),
                             b'i' => Prop::ArrI32(decompress_typed(raw, len, 4, budget, |c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))?),
@@ -373,10 +380,10 @@ fn parse_binary(bytes: &[u8]) -> Result<Document, String> {
         return Err("file too short".into());
     }
     let version = u32::from_le_bytes(bytes[23..27].try_into().unwrap());
-    let mut r = Bin { b: bytes, pos: 27, wide: version >= 7500, decompressed_budget: MAX_TOTAL_DECOMPRESSED };
+    let mut r = Bin { b: bytes, pos: 27, wide: version >= 7500, array_bytes_budget: MAX_TOTAL_ARRAY_BYTES };
     let mut nodes = Vec::new();
     while r.pos < bytes.len() {
-        match r.node(0)? {
+        match r.node(0, bytes.len())? {
             Some(n) => nodes.push(n),
             None => break,
         }

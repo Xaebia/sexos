@@ -46,6 +46,7 @@ use crate::scene::{Camera, Light, LightKind, Material, Object, ObjectData, Paren
 mod skin;
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -55,10 +56,13 @@ const GLB_MAGIC: &[u8; 4] = b"glTF";
 const CHUNK_JSON: u32 = 0x4E4F_534A;
 const CHUNK_BIN: u32 = 0x004E_4942;
 
-/// Safety limits for untrusted glTF accessors and skins.
+/// Safety limits for untrusted glTF accessors, primitives, and skins.
 const MAX_ACCESSOR_ELEMENTS: usize = 16_000_000;
 const MAX_ACCESSOR_BYTES: usize = 256 << 20;
 const MAX_ZERO_ACCESSOR_BYTES: usize = 4 << 20;
+const MAX_TOTAL_ZERO_BYTES: usize = 16 << 20;
+const MAX_SCENE_VERTICES: usize = 16_000_000;
+const MAX_SCENE_INDICES: usize = 64_000_000;
 const MAX_JOINTS: usize = 65_536;
 
 /// Extensions this reader understands (or may safely ignore when required).
@@ -171,6 +175,9 @@ struct Reader<'a> {
     doc: &'a Value,
     buffers: Vec<Vec<u8>>,
     views: Vec<View>,
+    zero_bytes_used: Cell<usize>,
+    scene_vertices: Cell<usize>,
+    scene_indices: Cell<usize>,
 }
 
 struct SparsePlan<'a> {
@@ -253,15 +260,32 @@ impl<'a> Reader<'a> {
         Ok((&self.buffers[v.buffer][v.offset..v.offset + v.length], v.stride))
     }
 
+    fn charge_vertices(&self, n: usize) -> Result<(), IoError> {
+        let next = self.scene_vertices.get().checked_add(n).filter(|&v| v <= MAX_SCENE_VERTICES).ok_or_else(|| self.err(format!("total vertex count exceeds limit ({MAX_SCENE_VERTICES})")))?;
+        self.scene_vertices.set(next);
+        Ok(())
+    }
+
+    fn charge_indices(&self, n: usize) -> Result<(), IoError> {
+        let next = self.scene_indices.get().checked_add(n).filter(|&v| v <= MAX_SCENE_INDICES).ok_or_else(|| self.err(format!("total index count exceeds limit ({MAX_SCENE_INDICES})")))?;
+        self.scene_indices.set(next);
+        Ok(())
+    }
+
     /// Validate accessor `i` and return its decoded metadata, optional
     /// bufferView slice + stride + offset, and optional sparse view slices
     /// BEFORE allocating any output buffer.
-    fn validate_accessor<T>(&self, i: usize) -> Result<AccessorPlan<'_>, IoError> {
+    fn validate_accessor<T>(&self, i: usize, want: Option<(usize, &str)>) -> Result<AccessorPlan<'_>, IoError> {
         let acc = self.doc.get("accessors").and_then(|a| a.get(i)).ok_or_else(|| self.err(format!("accessor {i} does not exist")))?;
         let ct = acc.get("componentType").and_then(Value::as_u64).unwrap_or(0);
         let csize = component_size(ct).ok_or_else(|| self.err(format!("accessor {i}: invalid componentType {ct}")))?;
         let ty = acc.get("type").and_then(Value::as_str).unwrap_or("");
         let n = type_components(ty).ok_or_else(|| self.err(format!("accessor {i}: invalid type \"{ty}\"")))?;
+        if let Some((expected, what)) = want {
+            if n != expected {
+                return Err(self.err(format!("{what} accessor {i} has {n} components, expected {expected}")));
+            }
+        }
         let count = idx(acc, "count").ok_or_else(|| self.err(format!("accessor {i}: missing count")))?;
         if count > MAX_ACCESSOR_ELEMENTS {
             return Err(self.err(format!("accessor {i}: count {count} exceeds limit ({MAX_ACCESSOR_ELEMENTS})")));
@@ -281,8 +305,9 @@ impl<'a> Reader<'a> {
             if stride < elem {
                 return Err(self.err(format!("accessor {i}: byteStride {stride} smaller than element size {elem}")));
             }
+            // Even when count == 0, glTF 2.0 requires byteOffset <= bufferView.byteLength.
             let need = if count == 0 {
-                0
+                off
             } else {
                 (count - 1)
                     .checked_mul(stride)
@@ -298,6 +323,10 @@ impl<'a> Reader<'a> {
             if out_bytes > MAX_ZERO_ACCESSOR_BYTES {
                 return Err(self.err(format!("accessor {i}: unbacked accessor of {out_bytes} bytes exceeds limit ({MAX_ZERO_ACCESSOR_BYTES})")));
             }
+            let next_zero = self.zero_bytes_used.get().checked_add(out_bytes).filter(|&b| b <= MAX_TOTAL_ZERO_BYTES).ok_or_else(|| {
+                self.err(format!("accessor {i}: cumulative unbacked accessor size exceeds limit ({MAX_TOTAL_ZERO_BYTES} bytes)"))
+            })?;
+            self.zero_bytes_used.set(next_zero);
             None
         };
 
@@ -312,8 +341,16 @@ impl<'a> Reader<'a> {
             let (ib, _) = self.view(idx(ind, "bufferView").unwrap_or(usize::MAX))?;
             let (vb, _) = self.view(idx(val, "bufferView").unwrap_or(usize::MAX))?;
             let (ioff, voff) = (idx(ind, "byteOffset").unwrap_or(0), idx(val, "byteOffset").unwrap_or(0));
-            let ineed = scount.checked_mul(isize).and_then(|s| ioff.checked_add(s)).ok_or_else(|| self.err(format!("accessor {i}: sparse indices overflow")))?;
-            let vneed = scount.checked_mul(elem).and_then(|s| voff.checked_add(s)).ok_or_else(|| self.err(format!("accessor {i}: sparse values overflow")))?;
+            let ineed = if scount == 0 {
+                ioff
+            } else {
+                scount.checked_mul(isize).and_then(|s| ioff.checked_add(s)).ok_or_else(|| self.err(format!("accessor {i}: sparse indices overflow")))?
+            };
+            let vneed = if scount == 0 {
+                voff
+            } else {
+                scount.checked_mul(elem).and_then(|s| voff.checked_add(s)).ok_or_else(|| self.err(format!("accessor {i}: sparse values overflow")))?
+            };
             if ineed > ib.len() || vneed > vb.len() {
                 return Err(self.err(format!("accessor {i}: sparse data runs past its bufferView")));
             }
@@ -325,10 +362,10 @@ impl<'a> Reader<'a> {
         Ok(AccessorPlan { ct, csize, n, count, normalized, elem, total_vals, source, sparse })
     }
 
-    /// Read accessor `i` as `count * components` values converted by `conv`.
-    /// Returns (components per element, values).
-    fn read<T: Copy + Default>(&self, i: usize, conv: fn(f64) -> T) -> Result<(usize, Vec<T>), IoError> {
-        let plan = self.validate_accessor::<T>(i)?;
+    fn decode_plan<T: Copy + Default>(&self, i: usize, plan: AccessorPlan<'_>, conv: fn(f64) -> T) -> Result<(usize, Vec<T>), IoError> {
+        if plan.total_vals == 0 {
+            return Ok((plan.n, Vec::new()));
+        }
         let mut out = vec![T::default(); plan.total_vals];
         if let Some((bytes, off, stride)) = plan.source {
             for (e, o) in out.chunks_exact_mut(plan.n).enumerate() {
@@ -352,10 +389,17 @@ impl<'a> Reader<'a> {
         Ok((plan.n, out))
     }
 
+    /// Read accessor `i` as `count * components` values converted by `conv`.
+    /// Returns (components per element, values).
+    fn read<T: Copy + Default>(&self, i: usize, conv: fn(f64) -> T) -> Result<(usize, Vec<T>), IoError> {
+        let plan = self.validate_accessor::<T>(i, None)?;
+        self.decode_plan(i, plan, conv)
+    }
+
     fn read_f32(&self, i: usize, want: usize, what: &str) -> Result<Vec<f32>, IoError> {
-        let plan = self.validate_accessor::<f32>(i)?;
-        if plan.n != want {
-            return Err(self.err(format!("{what} accessor {i} has {} components, expected {want}", plan.n)));
+        let plan = self.validate_accessor::<f32>(i, Some((want, what)))?;
+        if plan.total_vals == 0 {
+            return Ok(Vec::new());
         }
         // Fast path for tightly packed IEEE-754 float32 accessors without sparse overrides.
         if plan.ct == 5126 && plan.sparse.is_none() {
@@ -370,7 +414,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        let (_, v) = self.read(i, |x| x as f32)?;
+        let (_, v) = self.decode_plan(i, plan, |x| x as f32)?;
         Ok(v)
     }
 
@@ -475,7 +519,7 @@ pub fn import_into(scene: &mut Scene, bytes: &[u8], resolver: Resolver) -> Resul
         }
         views.push(View { buffer, offset, length, stride: idx(v, "byteStride").filter(|&s| s > 0) });
     }
-    let r = Reader { fmt, doc: &doc, buffers, views };
+    let r = Reader { fmt, doc: &doc, buffers, views, zero_bytes_used: Cell::new(0), scene_vertices: Cell::new(0), scene_indices: Cell::new(0) };
 
     // Images (decoded on first use) and materials.
     let mut images: HashMap<usize, Option<usize>> = HashMap::new();
@@ -843,6 +887,7 @@ fn read_mesh(r: &Reader, mi: usize, gm: &Value) -> Result<(Mesh, Vec<Option<usiz
         let Some(pos_acc) = idx(attrs, "POSITION") else { continue };
         let pos = r.read_f32(pos_acc, 3, "POSITION")?;
         let count = pos.len() / 3;
+        r.charge_vertices(count)?;
         let normals = idx(attrs, "NORMAL").map(|a| r.read_f32(a, 3, "NORMAL")).transpose()?;
         let uvs = idx(attrs, "TEXCOORD_0").map(|a| r.read_f32(a, 2, "TEXCOORD_0")).transpose()?;
         if normals.as_ref().is_some_and(|n| n.len() != pos.len()) || uvs.as_ref().is_some_and(|u| u.len() / 2 != count) {
@@ -852,6 +897,7 @@ fn read_mesh(r: &Reader, mi: usize, gm: &Value) -> Result<(Mesh, Vec<Option<usiz
             Some(a) => r.read(a, |x| x as u32)?.1,
             None => (0..count as u32).collect(),
         };
+        r.charge_indices(indices.len())?;
         if let Some(&bad) = indices.iter().find(|&&i| i as usize >= count) {
             return Err(r.err(format!("mesh {mi} primitive {pi}: index {bad} out of range ({count} vertices)")));
         }
