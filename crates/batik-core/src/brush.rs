@@ -537,11 +537,18 @@ impl StrokeEngine {
         let hard_only = hardness >= 1.0 || feather <= 0.0;
         let inv_feather = if hard_only { 0.0 } else { 1.0 / feather };
 
-        let is_chisel = self.brush.chisel_ratio < 0.99 && self.brush.chisel_ratio > 0.01;
+        let is_chisel = self.brush.chisel_ratio.is_finite()
+            && self.brush.chisel_ratio < 0.99
+            && self.brush.chisel_ratio > 0.01;
         let (cos_a, sin_a, inv_chisel_ratio) = if is_chisel {
+            let angle = if self.brush.chisel_angle.is_finite() {
+                self.brush.chisel_angle
+            } else {
+                0.0
+            };
             (
-                libm::cosf(self.brush.chisel_angle),
-                libm::sinf(self.brush.chisel_angle),
+                libm::cosf(angle),
+                libm::sinf(angle),
                 1.0 / self.brush.chisel_ratio,
             )
         } else {
@@ -596,18 +603,6 @@ fn round_clamp_u8(x: f32) -> u8 {
 }
 
 #[inline(always)]
-fn fast_sqrtf(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let half_x = 0.5 * x;
-    let mut y = f32::from_bits(0x5f37_5a86 - (x.to_bits() >> 1));
-    y = y * (1.5 - half_x * y * y);
-    y = y * (1.5 - half_x * y * y);
-    x * y
-}
-
-#[inline(always)]
 fn cosine_falloff_fast(t: f32) -> f32 {
     // Half-angle identity: 0.5*(1 + cos(pi*t)) = 1 - sin^2(pi*t/2) for t < 0.5,
     // and sin^2(pi*(1-t)/2) for t >= 0.5. Eliminates cancellation near t = 1.0
@@ -656,7 +651,7 @@ fn for_each_dab_pixel<const SEL_ACTIVE: bool, F>(
     for py in params.min_y..=params.max_y {
         let dy = py as f32 + 0.5 - params.ly;
         let dy2 = dy * dy;
-        if !params.is_chisel && dy2 > params.radius_sq {
+        if !params.is_chisel && !(dy2 <= params.radius_sq) {
             continue;
         }
 
@@ -684,7 +679,7 @@ fn for_each_dab_pixel<const SEL_ACTIVE: bool, F>(
             } else {
                 dx * dx + dy2
             };
-            if d2 > params.radius_sq {
+            if !(d2 <= params.radius_sq) {
                 continue;
             }
 
@@ -702,13 +697,13 @@ fn for_each_dab_pixel<const SEL_ACTIVE: bool, F>(
             let falloff = if params.hard_only || d2 <= params.inner_radius_sq {
                 1.0
             } else {
-                let d = fast_sqrtf(d2);
+                let d = libm::sqrtf(d2);
                 let t = ((d - params.inner_radius) * params.inv_feather).clamp(0.0, 1.0);
                 cosine_falloff_fast(t)
             };
 
             let dab_weight = falloff * params.op_flow * mask_factor;
-            if dab_weight <= 0.0 {
+            if !(dab_weight > 0.0) {
                 continue;
             }
 

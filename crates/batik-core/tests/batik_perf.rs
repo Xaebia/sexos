@@ -283,7 +283,24 @@ fn test_ieee_crc32_and_fnv1a_exact_parity() {
     for (i, p) in pixels.iter_mut().enumerate() {
         *p = (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA55A_3C91;
     }
-    for len in [0usize, 1, 3, 7, 63, 64, 65, 255, 256, 257, 1024, TILE_PIXELS, TILE_PIXELS + 19] {
+    for len in [
+        0usize,
+        1,
+        3,
+        7,
+        63,
+        64,
+        65,
+        255,
+        256,
+        257,
+        511,
+        512,
+        513,
+        1024,
+        TILE_PIXELS,
+        TILE_PIXELS + 19,
+    ] {
         assert_eq!(
             crc32_pixels_le(&pixels[..len]),
             reference_crc32_pixels_le(&pixels[..len]),
@@ -555,6 +572,124 @@ fn test_brush_edge_cases_and_max_delta_parity() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_brush_hardness_radius_sweep_and_nan_chisel_guards() {
+    let limits = Limits::PHOTO;
+    let sel_none = SelectionMask::new(220, 220).unwrap();
+
+    // Sweep radii [0, 1, 2, 5, 16, 100] x hardness [0.0 .. 0.99999994 .. 1.0]
+    let radii = [0.0f32, 1.0, 2.0, 5.0, 16.0, 100.0];
+    let hardnesses = [
+        0.0f32,
+        0.5,
+        0.9,
+        0.95,
+        0.99,
+        0.998,
+        0.999,
+        0.9999,
+        0.99999,
+        0.99999994,
+        1.0,
+    ];
+
+    for &r in &radii {
+        for &h in &hardnesses {
+            for &eraser in &[false, true] {
+                for &bg in &[0x0000_0000u32, 0xFFFF_FFFFu32] {
+                    let mut brush = Brush::from_preset(BrushPreset::SoftAirbrush);
+                    brush.size = r * 2.0;
+                    brush.size_dynamics = false;
+                    brush.hardness = h;
+                    brush.opacity = if eraser { 1.0 } else { 0.85 };
+                    brush.flow = if eraser { 1.0 } else { 0.75 };
+                    brush.opacity_dynamics = false;
+                    brush.eraser = eraser;
+                    brush.color = if eraser { 0 } else { 0xE022_66CC };
+
+                    let mut ref_layer = RasterLayer::new(220, 220, &limits).unwrap();
+                    let mut opt_layer = RasterLayer::new(220, 220, &limits).unwrap();
+                    ref_layer.pixels.fill(bg);
+                    opt_layer.pixels.fill(bg);
+                    ref_layer.add_mask(128).unwrap();
+                    opt_layer.add_mask(128).unwrap();
+
+                    let sample = PointerSample::new(110.25, 110.75, 1.0);
+                    reference_render_dab(&brush, &mut ref_layer, &sel_none, sample);
+                    let engine = StrokeEngine::new(brush.clone());
+                    engine.render_dab(&mut opt_layer, &sel_none, sample);
+
+                    let delta = max_argb_channel_delta(&ref_layer.pixels, &opt_layer.pixels);
+                    assert!(
+                        delta <= 1,
+                        "hardness sweep render_dab max delta {delta} > 1 (r={r}, h={h}, eraser={eraser}, bg={bg:#010x})"
+                    );
+
+                    reference_render_mask_dab(&brush, &mut ref_layer, &sel_none, sample, 240);
+                    engine.render_mask_dab(&mut opt_layer, &sel_none, sample, 240);
+                    let mask_delta = ref_layer
+                        .mask
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .zip(opt_layer.mask.as_ref().unwrap().iter())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        mask_delta <= 1,
+                        "hardness sweep render_mask_dab max delta {mask_delta} > 1 (r={r}, h={h})"
+                    );
+                }
+            }
+        }
+    }
+
+    // Non-finite chisel_angle / chisel_ratio must never inject NaN past d2 > radius_sq
+    for &bad_angle in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for &eraser in &[false, true] {
+            for &alpha_lock in &[false, true] {
+                let mut brush_bad = Brush::from_preset(BrushPreset::Calligraphy);
+                brush_bad.size = 20.0;
+                brush_bad.chisel_angle = bad_angle;
+                brush_bad.eraser = eraser;
+                brush_bad.color = 0xFFAA_5511;
+
+                let mut brush_zero = brush_bad.clone();
+                brush_zero.chisel_angle = 0.0;
+
+                let mut layer_bad = RasterLayer::new(64, 64, &limits).unwrap();
+                let mut layer_zero = RasterLayer::new(64, 64, &limits).unwrap();
+                layer_bad.pixels.fill(0xFF33_6699);
+                layer_zero.pixels.fill(0xFF33_6699);
+                layer_bad.alpha_lock = alpha_lock;
+                layer_zero.alpha_lock = alpha_lock;
+                layer_bad.add_mask(200).unwrap();
+                layer_zero.add_mask(200).unwrap();
+
+                let sel = SelectionMask::new(64, 64).unwrap();
+                let sample = PointerSample::new(32.0, 32.0, 1.0);
+                StrokeEngine::new(brush_bad).render_dab(&mut layer_bad, &sel, sample);
+                StrokeEngine::new(brush_zero).render_dab(&mut layer_zero, &sel, sample);
+                assert_eq!(layer_bad.pixels, layer_zero.pixels);
+                // Corner pixel (22, 22) outside ellipse must remain completely untouched
+                assert_eq!(layer_bad.pixels[22 * 64 + 22], 0xFF33_6699);
+
+                let mut brush_bad_mask = Brush::from_preset(BrushPreset::Calligraphy);
+                brush_bad_mask.size = 20.0;
+                brush_bad_mask.chisel_angle = bad_angle;
+                let mut brush_zero_mask = brush_bad_mask.clone();
+                brush_zero_mask.chisel_angle = 0.0;
+
+                StrokeEngine::new(brush_bad_mask).render_mask_dab(&mut layer_bad, &sel, sample, 50);
+                StrokeEngine::new(brush_zero_mask).render_mask_dab(&mut layer_zero, &sel, sample, 50);
+                assert_eq!(layer_bad.mask, layer_zero.mask);
+                assert_eq!(layer_bad.mask.as_ref().unwrap()[22 * 64 + 22], 200);
             }
         }
     }
