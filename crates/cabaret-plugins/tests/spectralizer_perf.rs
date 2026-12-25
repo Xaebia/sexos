@@ -856,6 +856,155 @@ fn test_edge_cases_zero_nan_inf_non_pow2_zero_bands_zero_sr() {
 }
 
 #[test]
+fn test_render_tiny_canvases_extreme_configs_and_sub_half_px_circle() {
+    let mut a = SpectrumAnalyzer::new(SpectrumConfig {
+        fft_size: 256,
+        num_bins: 16,
+        smoothing: 0.0,
+        ..Default::default()
+    });
+    let sig = gen_stereo_signal(256, 48_000.0, 555);
+    a.analyze(&sig, 16.0);
+
+    // 1. Tiny canvases (1x1, 64x1, 1x64) across all renderers and option combinations.
+    for (w, h) in [(1, 1), (64, 1), (1, 64)] {
+        for stereo_mirror in [false, true] {
+            for show_peak_caps in [false, true] {
+                let fb = render_bar_spectrum(
+                    &a,
+                    &BarSpectrumConfig {
+                        width: w,
+                        height: h,
+                        stereo_mirror,
+                        show_peak_caps,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!((fb.width, fb.height), (w, h));
+                assert!(fb.pixels.iter().flatten().all(|v| v.is_finite()));
+            }
+        }
+        for show_peak_caps in [false, true] {
+            let fb = render_circular_spectrum(
+                &a,
+                &CircularSpectrumConfig {
+                    width: w,
+                    height: h,
+                    show_peak_caps,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!((fb.width, fb.height), (w, h));
+            assert!(fb.pixels.iter().flatten().all(|v| v.is_finite()));
+        }
+        let g = render_goniometer(
+            &sig[..16],
+            &GoniometerConfig {
+                width: w,
+                height: h,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!((g.width, g.height), (w, h));
+        assert!(g.pixels.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    // 2. Extreme values: huge bar_gap_px, Inf radius/thickness, NaN corner_radius_px.
+    let bar_extreme = render_bar_spectrum(
+        &a,
+        &BarSpectrumConfig {
+            width: 128,
+            height: 64,
+            bar_gap_px: u32::MAX,
+            corner_radius_px: f32::NAN,
+            stereo_mirror: false,
+            show_peak_caps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(bar_extreme.pixels.iter().flatten().all(|v| v.is_finite()));
+    // With NaN corner_radius_px sanitized to 0.0, bar 0 should still render (not dropped!).
+    assert!(bar_extreme.get_pixel(0, 32).unwrap()[1] > 0.1 || bar_extreme.get_pixel(0, 62).unwrap()[1] > 0.1);
+
+    let bar_huge_gap_mirror = render_bar_spectrum(
+        &a,
+        &BarSpectrumConfig {
+            width: 128,
+            height: 64,
+            bar_gap_px: u32::MAX / 2,
+            corner_radius_px: f32::INFINITY,
+            stereo_mirror: true,
+            show_peak_caps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(bar_huge_gap_mirror.pixels.iter().flatten().all(|v| v.is_finite()));
+
+    let circ_inf = render_circular_spectrum(
+        &a,
+        &CircularSpectrumConfig {
+            width: 64,
+            height: 64,
+            inner_radius_px: f32::INFINITY,
+            max_bar_length_px: f32::MAX,
+            bar_thickness_px: f32::INFINITY,
+            rotation_deg: f32::NAN,
+            show_peak_caps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(circ_inf.pixels.iter().flatten().all(|v| v.is_finite()));
+
+    let g_inf = render_goniometer(
+        &[[0.0, 0.0], [0.5, -0.5]],
+        &GoniometerConfig {
+            width: 64,
+            height: 64,
+            trace_thickness_px: f32::INFINITY,
+            show_reticle: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(g_inf.pixels.iter().flatten().all(|v| v.is_finite()));
+
+    let g_single_inf = render_goniometer(
+        &[[0.0, 0.0]],
+        &GoniometerConfig {
+            width: 64,
+            height: 64,
+            trace_thickness_px: f32::INFINITY,
+            show_reticle: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(g_single_inf.pixels.iter().flatten().all(|v| v.is_finite()));
+
+    // 3. Sub-0.5px circle parity (radius = 0.25 at exact pixel center 16.5, 16.5 on 33x33).
+    let sub_cfg = GoniometerConfig {
+        width: 33,
+        height: 33,
+        trace_thickness_px: 0.25,
+        show_reticle: false,
+        ..Default::default()
+    };
+    let sub_dut = render_goniometer(&[[0.0, 0.0]], &sub_cfg, None).unwrap();
+    let sub_ref = ref_render_goniometer(&[[0.0, 0.0]], &sub_cfg, None);
+    let err_sub = max_fb_err(&sub_dut, &sub_ref);
+    assert!(err_sub <= 1e-6, "sub-0.5px circle parity err={err_sub}");
+}
+
+#[test]
 fn test_steady_state_analyze_zero_alloc() {
     let mut a = SpectrumAnalyzer::new(SpectrumConfig {
         sample_rate_hz: 48_000,
