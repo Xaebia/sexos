@@ -533,14 +533,21 @@ fn extract_bearer(header_val: &str) -> Option<&str> {
 }
 
 fn authenticate_request_ct(req: &HttpRequest, expected_api_key: &str) -> bool {
-    if let Some(auth) = req.header("authorization") {
-        let Some(tok) = extract_bearer(auth) else {
-            return false;
+    let auth_hdr = req.header("authorization");
+    let api_key_hdr = req.header("x-api-key");
+    if auth_hdr.is_some() || api_key_hdr.is_some() {
+        let auth_ok = match auth_hdr {
+            Some(auth) => {
+                extract_bearer(auth).is_some_and(|tok| verify_secret(expected_api_key, tok))
+            }
+            None => true,
         };
-        return verify_secret(expected_api_key, tok);
-    }
-    if let Some(key) = req.header("x-api-key") {
-        return verify_secret(expected_api_key, key.trim());
+        let key_ok = match api_key_hdr {
+            Some(key) => verify_secret(expected_api_key, key.trim()),
+            None => true,
+        };
+        // Evaluate both unconditionally so valid Bearer cannot mask an invalid X-API-Key.
+        return auth_ok & key_ok;
     }
     let mut matched_param: Option<String> = None;
     for (k, v) in parse_urlencoded_pairs(&req.query) {
@@ -941,7 +948,36 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) {
         }
     };
 
-    // Direct byte-range streaming route: capability-token gated, no body expected.
+    // Gate every non-OPTIONS route (including /stream/*) BEFORE reading body or touching engine.
+    // `crates/sex-debrid`'s stream tokens are derived without a secret, so /stream/* must never
+    // bypass API-key authentication.
+    if head.req.method != HttpMethod::Options {
+        let authorized = if let Some((token, _, _)) = parse_stremio_route_token(&head.req.path) {
+            let path_ok = verify_secret(&ctx.api_key, &token);
+            let hdr_ok = if head.req.header("authorization").is_some()
+                || head.req.header("x-api-key").is_some()
+            {
+                authenticate_request_ct(&head.req, &ctx.api_key)
+            } else {
+                true
+            };
+            let mut query_ok = true;
+            for (k, v) in parse_urlencoded_pairs(&head.req.query) {
+                if matches!(k.as_str(), "auth_token" | "apikey" | "token") {
+                    query_ok &= verify_secret(&ctx.api_key, v.trim());
+                }
+            }
+            path_ok & hdr_ok & query_ok
+        } else {
+            authenticate_request_ct(&head.req, &ctx.api_key)
+        };
+        if !authorized {
+            write_http_error(&mut stream, 401, "Unauthorized", "bad_token");
+            return;
+        }
+    }
+
+    // Direct byte-range streaming route: API-key authenticated AND stream-token verified.
     if matches!(head.req.method, HttpMethod::Get | HttpMethod::Head) {
         if let Some(rest) = head.req.path.strip_prefix("/stream/") {
             let token = rest.split('/').next().unwrap_or("");
@@ -989,27 +1025,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) {
                     return;
                 }
             }
-        }
-    }
-
-    // Gate every non-OPTIONS, non-/stream route BEFORE reading request body or touching engine.
-    if head.req.method != HttpMethod::Options {
-        let authorized = if let Some((token, _, _)) = parse_stremio_route_token(&head.req.path) {
-            let path_ok = verify_secret(&ctx.api_key, &token);
-            let hdr_ok = if head.req.header("authorization").is_some()
-                || head.req.header("x-api-key").is_some()
-            {
-                authenticate_request_ct(&head.req, &ctx.api_key)
-            } else {
-                true
-            };
-            path_ok && hdr_ok
-        } else {
-            authenticate_request_ct(&head.req, &ctx.api_key)
-        };
-        if !authorized {
-            write_http_error(&mut stream, 401, "Unauthorized", "bad_token");
-            return;
         }
     }
 
@@ -1207,10 +1222,15 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_unspecified() || ip.is_loopback() {
         return true;
     }
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
+    // Block all IPv4-mapped IPv6 addresses (`::ffff:0:0/96`).
+    if ip.to_ipv4_mapped().is_some() {
+        return true;
     }
     let seg = ip.segments();
+    // Block all IPv4-translated IPv6 addresses (`::ffff:0:0:0/96`, RFC 2765).
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0 {
+        return true;
+    }
     // Deprecated IPv4-compatible ::a.b.c.d
     if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
         let v4 = Ipv4Addr::new(
@@ -1221,9 +1241,12 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         );
         return is_blocked_ipv4(v4);
     }
-    // NAT64 64:ff9b::/96 and 64:ff9b:1::/48
+    // NAT64: block all local-use 64:ff9b:1::/48 (RFC 8215); validate embedded IPv4 in 64:ff9b::/96.
     if seg[0] == 0x0064 && seg[1] == 0xff9b {
-        if (seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) || seg[2] == 0x0001 {
+        if seg[2] == 0x0001 {
+            return true;
+        }
+        if seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
             let v4 = Ipv4Addr::new(
                 (seg[6] >> 8) as u8,
                 (seg[6] & 0xff) as u8,
@@ -1276,6 +1299,8 @@ fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), 
         || authority.contains('\\')
         || authority.contains('?')
         || authority.contains('#')
+        || authority.contains(',')
+        || contains_ctl_or_ws(authority)
     {
         return Err("invalid_authority");
     }
@@ -1295,16 +1320,27 @@ fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), 
         };
         return Ok((ip_s.to_string(), port));
     }
-    match authority.split_once(':') {
+    let (host, port) = match authority.split_once(':') {
         Some((h, p_s)) => {
             if h.is_empty() || p_s.contains(':') {
                 return Err("invalid_authority");
             }
-            let port = parse_port_strict(p_s)?;
-            Ok((h.to_string(), port))
+            (h, parse_port_strict(p_s)?)
         }
-        None => Ok((authority.to_string(), default_port)),
+        None => (authority, default_port),
+    };
+    // Reject hosts starting with '-', '+', ',', or '.', or containing brackets,
+    // so `curl --resolve` can never interpret a host as a directive or glob.
+    if host.starts_with('-')
+        || host.starts_with('+')
+        || host.starts_with(',')
+        || host.starts_with('.')
+        || host.contains('[')
+        || host.contains(']')
+    {
+        return Err("invalid_host");
     }
+    Ok((host.to_string(), port))
 }
 
 fn parse_port_strict(raw: &str) -> Result<u16, &'static str> {
@@ -1371,43 +1407,136 @@ fn fetch_url_bytes(url: &str, allow_private: bool, max_body_bytes: usize) -> Opt
     None
 }
 
+fn build_curl_args(target: &ValidatedTarget, max_body_bytes: usize) -> Vec<String> {
+    let mut args = vec![
+        String::from("-q"), // MUST be first arg to suppress curlrc
+        String::from("-sS"),
+        String::from("-i"),
+        String::from("-g"), // disable URL globbing ({}, [])
+        String::from("--noproxy"),
+        String::from("*"),
+        String::from("--proto"),
+        String::from("=https"),
+        String::from("--max-redirs"),
+        String::from("0"),
+        String::from("--connect-timeout"),
+        String::from("5"),
+        String::from("--max-time"),
+        String::from("8"),
+        String::from("--max-filesize"),
+        max_body_bytes.to_string(),
+    ];
+    // Pin DNS resolution to the SSRF-validated IP to prevent DNS rebinding.
+    if target.host.parse::<IpAddr>().is_err() {
+        let ip_s = match target.addrs[0].ip() {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{}]", v6),
+        };
+        args.push(String::from("--resolve"));
+        args.push(format!("{}:{}:{}", target.host, target.port, ip_s));
+    }
+    args.push(String::from("--"));
+    args.push(format!("https://{}{}", target.authority, target.path));
+    args
+}
+
+fn parse_curl_header_block(head: &str, max_body_bytes: usize) -> Result<u16, ()> {
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or(())?;
+    let mut parts = status_line.split(' ');
+    let version = parts.next().ok_or(())?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/3") {
+        return Err(());
+    }
+    let status = parts.next().ok_or(())?.parse::<u16>().map_err(|_| ())?;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let len = v.trim().parse::<u64>().map_err(|_| ())?;
+                if len > max_body_bytes as u64 {
+                    return Err(());
+                }
+            }
+        }
+    }
+    Ok(status)
+}
+
+fn read_curl_i_bounded<R: Read>(
+    mut reader: R,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 16 * 1024];
+    let mut header_bytes_seen: usize = 0;
+
+    // Parse and discard any 1xx header blocks while bounding cumulative header size.
+    let body_start = loop {
+        if let Some(rel_split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let block_len = rel_split + 4;
+            header_bytes_seen = header_bytes_seen.saturating_add(block_len);
+            if header_bytes_seen > max_header_bytes {
+                return None;
+            }
+            let head = std::str::from_utf8(&buf[..rel_split]).ok()?;
+            let status = parse_curl_header_block(head, max_body_bytes).ok()?;
+            if (100..200).contains(&status) {
+                buf.drain(..block_len);
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return None;
+            }
+            break block_len;
+        }
+        if header_bytes_seen.saturating_add(buf.len()) > max_header_bytes {
+            return None;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+
+    let mut body = buf.split_off(body_start);
+    if body.len() > max_body_bytes {
+        return None;
+    }
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if body.len().saturating_add(n) > max_body_bytes {
+                    return None;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(body)
+}
+
 fn fetch_https_curl_with_opts(
     authority_and_path: &str,
     allow_private: bool,
     max_body_bytes: usize,
 ) -> Option<Vec<u8>> {
     let target = validate_outbound_url(authority_and_path, 443, allow_private).ok()?;
-    let full_url = format!("https://{}{}", target.authority, target.path);
-    let max_bytes_s = max_body_bytes.to_string();
+    let args = build_curl_args(&target, max_body_bytes);
 
     let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsS",
-        "--proto",
-        "=https",
-        "--max-redirs",
-        "0",
-        "--connect-timeout",
-        "5",
-        "--max-time",
-        "8",
-        "--max-filesize",
-        &max_bytes_s,
-    ]);
-    // Pin DNS resolution to the SSRF-validated IP to prevent DNS rebinding.
-    if target.host.parse::<IpAddr>().is_err() {
-        let resolve_arg = format!("{}:{}:{}", target.host, target.port, target.addrs[0].ip());
-        cmd.args(["--resolve", &resolve_arg]);
-    }
-    cmd.arg("--").arg(&full_url);
+    cmd.args(&args);
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
 
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let mut body = Vec::new();
-    let cap = (max_body_bytes as u64).saturating_add(1);
-    let read_res = stdout.take(cap).read_to_end(&mut body);
-    if read_res.is_err() || body.len() > max_body_bytes {
+    let body_opt = read_curl_i_bounded(stdout, MAX_OUTBOUND_HEADER_BYTES, max_body_bytes);
+    if body_opt.is_none() {
         let _ = child.kill();
         let _ = child.wait();
         return None;
@@ -1416,7 +1545,7 @@ fn fetch_https_curl_with_opts(
     if !status.success() {
         return None;
     }
-    Some(body)
+    body_opt
 }
 
 #[cfg(test)]
@@ -2038,6 +2167,49 @@ mod tests {
         let fallback_resp = send_raw_request(ctx.clone(), fallback_req.as_bytes());
         assert!(fallback_resp.starts_with("HTTP/1.1 401 Unauthorized"));
 
+        // Valid Authorization with conflicting invalid X-API-Key MUST also return 401.
+        let conflict_req = format!(
+            "GET /rest/1.0/user HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nX-API-Key: wrong\r\n\r\n",
+            secret
+        );
+        let conflict_resp = send_raw_request(ctx.clone(), conflict_req.as_bytes());
+        assert!(conflict_resp.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // Valid Authorization AND matching X-API-Key succeeds.
+        let both_ok_req = format!(
+            "GET /rest/1.0/user HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nX-API-Key: {}\r\n\r\n",
+            secret, secret
+        );
+        let both_ok_resp = send_raw_request(ctx.clone(), both_ok_req.as_bytes());
+        assert!(both_ok_resp.starts_with("HTTP/1.1 200 OK"));
+
+        // Predictable stream token derived without a secret MUST be rejected with 401 when unauth.
+        let mut eng_guard = ctx.engine.lock().unwrap();
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        eng_guard.cache.insert_or_update(
+            CachedTorrent::new_complete(
+                hash,
+                "secret.mkv",
+                16 * 1024,
+                vec![CachedFile::new(1, "/secret.mkv", 4096, 0, true)],
+                1000,
+            ),
+            1000,
+        );
+        let stream_url = eng_guard.issue_direct_stream_url(hash, 1, 1000);
+        let stream_path = stream_url
+            .strip_prefix("http://127.0.0.1:8099")
+            .unwrap()
+            .to_string();
+        drop(eng_guard);
+        let unauth_stream = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", stream_path);
+        let unauth_stream_resp = send_raw_request(ctx.clone(), unauth_stream.as_bytes());
+        assert!(
+            unauth_stream_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+            "predictable /stream token bypassed auth: {}",
+            unauth_stream_resp
+        );
+
         // Valid Authorization succeeds.
         let ok_req = format!(
             "GET /rest/1.0/user HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
@@ -2224,8 +2396,12 @@ mod tests {
             "[fec0::1]/",
             "[::ffff:127.0.0.1]/",
             "[::ffff:169.254.169.254]/",
+            "[::ffff:8.8.8.8]/",
+            "[::ffff:0:8.8.8.8]/",
             "[::127.0.0.1]/",
             "[64:ff9b::169.254.169.254]/",
+            "[64:ff9b:1::8.8.8.8]/",
+            "[64:ff9b:1:2::1]/",
             "[2002:7f00:0001::1]/",
             "[2001:0000::1]/",
             "localhost/",
@@ -2495,7 +2671,7 @@ mod tests {
 
         let mut client = TcpStream::connect(addr).unwrap();
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nRange: bytes=100-199\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-key\r\nRange: bytes=100-199\r\nConnection: close\r\n\r\n",
             stream_path, addr
         );
         client.write_all(req.as_bytes()).unwrap();
@@ -2543,6 +2719,85 @@ mod tests {
         // Reject CRLF in mirror specs.
         assert!(parse_addon_spec("bad=http://example.com/\r\nX-Injected: 1").is_err());
         assert!(parse_torznab_spec("bad=http://example.com/api\r\n|k").is_err());
+    }
+
+    #[test]
+    fn curl_args_and_response_header_caps_hardened() {
+        // Leading '-', '+', ',', '.' and embedded ',' or brackets rejected in host.
+        for bad_auth in [
+            "-example.com",
+            "+example.com",
+            ",example.com",
+            ".example.com",
+            "a.com,b.com",
+            "a[0].com",
+            "a]b.com",
+            "a.com:443,127.0.0.1",
+        ] {
+            assert!(
+                parse_authority(bad_auth, 443).is_err(),
+                "expected authority '{}' to be rejected",
+                bad_auth
+            );
+        }
+
+        // IPv4 pinned --resolve and exact hardening arg order.
+        let v4_target = ValidatedTarget {
+            authority: String::from("example.com"),
+            host: String::from("example.com"),
+            port: 443,
+            path: String::from("/stream/{id}/[0].json"),
+            addrs: vec!["93.184.216.34:443".parse().unwrap()],
+        };
+        let args = build_curl_args(&v4_target, 4096);
+        assert_eq!(args[0], "-q", "-q must be the first curl argument");
+        assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
+        assert!(args.iter().any(|a| a == "-g"));
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
+        assert!(args.windows(2).any(|w| w == ["--max-filesize", "4096"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--resolve", "example.com:443:93.184.216.34"]));
+        let sep = args.iter().position(|a| a == "--").expect("-- separator");
+        assert_eq!(args[sep + 1], "https://example.com/stream/{id}/[0].json");
+
+        // IPv6 pinned --resolve brackets the address.
+        let v6_target = ValidatedTarget {
+            authority: String::from("example.com:8443"),
+            host: String::from("example.com"),
+            port: 8443,
+            path: String::from("/a"),
+            addrs: vec!["[2606:2800:220:1:248:1893:25c8:1946]:8443"
+                .parse()
+                .unwrap()],
+        };
+        let v6_args = build_curl_args(&v6_target, 2048);
+        assert!(v6_args.windows(2).any(|w| {
+            w == [
+                "--resolve",
+                "example.com:8443:[2606:2800:220:1:248:1893:25c8:1946]",
+            ]
+        }));
+
+        // Bounded curl -i header & body parsing: 100 Continue + HTTP/2 200 OK succeeds.
+        let ok_h2 = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\ncontent-length: 5\r\n\r\nhello";
+        assert_eq!(
+            read_curl_i_bounded(&ok_h2[..], 1024, 10).as_deref(),
+            Some(&b"hello"[..])
+        );
+        // Oversized headers rejected.
+        let big_hdr = format!("HTTP/2 200\r\nx-pad: {}\r\n\r\nhi", "a".repeat(256));
+        assert!(read_curl_i_bounded(big_hdr.as_bytes(), 128, 1024).is_none());
+        // Redirect (302) rejected.
+        let redir = b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\n\r\n";
+        assert!(read_curl_i_bounded(&redir[..], 1024, 1024).is_none());
+        // Declared Content-Length > max rejected.
+        let big_cl = b"HTTP/2 200\r\ncontent-length: 9999\r\n\r\nhi";
+        assert!(read_curl_i_bounded(&big_cl[..], 1024, 100).is_none());
+        // Streamed body > max rejected.
+        let big_body = format!("HTTP/2 200\r\n\r\n{}", "x".repeat(200));
+        assert!(read_curl_i_bounded(big_body.as_bytes(), 1024, 100).is_none());
     }
 
     #[test]
