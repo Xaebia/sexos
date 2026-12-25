@@ -1470,7 +1470,7 @@ impl LiveNvkV3<'static> {
     pub(super) fn idle(&mut self, bar0: &mut Bar0) -> bool {
         let mut busy = self.washer.as_ref().is_some_and(|washer| washer.service.washing());
         for lane in &mut self.lanes {
-            busy |= lane.service.count_gpu_time() | lane.service.has_waiters() | lane.service.is_behind();
+            busy |= lane.service.count_gpu_time(bar0) | lane.service.has_waiters() | lane.service.is_behind();
         }
         let dozed = match self.lanes.first_mut() {
             Some(lane) if busy => lane.service.doze(bar0, &mut self.clock),
@@ -1636,6 +1636,9 @@ impl LiveNvkV3<'static> {
         // On its own line: together they were cut off in the Xid's text (x17 v625).
         if let Some(text) = text {
             log!("{} phase=lane_xid {:?}", LABEL, text);
+            if let Some(va) = sex_gpu_nv::rc_fault::address(text.text()) {
+                self.lanes[index].service.say_address(va);
+            }
         }
         self.quarantine(session, bar0, index, Teardown::Faulted);
     }
