@@ -34,3 +34,14 @@ Copies (follow-up commit): the header's spare word now holds `ttu_leaf_offset`. 
 moves box-list addresses with the structure (a serialized structure holds them relative to
 its start) and, when deserializing, rebuilds each instance leaf's BLAS root from the handle
 list and that BLAS's `ttu_offset`. Compaction is a copy of the same size, so it is covered.
+
+Speed (follow-up, 12-25): Bobbin's race on the x17 (v647) put this driver at about 2.5 to 3
+times Bobbin's time, with the cores and in software alike. Two changes:
+
+- The TTU tree is 12 wide. `ttu_encode.comp` now runs as one workgroup per build, breadth
+  first: each node opens its IR descendants with the largest surface until it holds 12
+  entries or only leaves, and hands out its child nodes' and leaves' slots in list order.
+- Plain mode: the TTU pass records in the header (`ttu_flags`, header now 96 bytes) whether
+  the tree has no boxes and every reachable triangle is opaque. A ray with no culling, skip
+  or no-opaque flag then asks the cores for the closest hit themselves (how 0x20, ends 0x80
+  for first hit), in one session, instead of handing every triangle to the shader.

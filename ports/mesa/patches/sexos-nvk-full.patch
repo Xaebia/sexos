@@ -1705,10 +1705,10 @@ index 0000000000000000000000000000000000000000..3fbe6fdba0acad6dda08143d5bf45640
 +}
 diff --git a/src/nouveau/vulkan/bvh/encode.comp b/src/nouveau/vulkan/bvh/encode.comp
 new file mode 100644
-index 0000000000000000000000000000000000000000..cc57027702fc65defaa8f99172c32b5bf2bc664e
+index 0000000000000000000000000000000000000000..39f142153c51859241086e6ecdae2a639a7b2262
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/encode.comp
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,168 @@
 +/*
 + * Copyright © 2022 Konstantin Seurer
 + * Copyright © 2026 SexOS contributors
@@ -1849,8 +1849,6 @@ index 0000000000000000000000000000000000000000..cc57027702fc65defaa8f99172c32b5b
 +
 +   vk_aabb bounds[2];
 +   uint32_t children[2];
-+   /* For ttu_encode.comp: the TTU node slot of each internal child. */
-+   uint32_t ttu_nodes = 0;
 +   for (uint32_t i = 0; i < 2; ++i) {
 +      uint32_t child = src.children[i];
 +      if (child == VK_BVH_INVALID_NODE) {
@@ -1867,11 +1865,6 @@ index 0000000000000000000000000000000000000000..cc57027702fc65defaa8f99172c32b5b
 +         uint32_t child_ir_index = (offset - leaves_size) / SIZEOF(vk_ir_box_node);
 +         uint32_t slot = internal_count - 1 - child_ir_index;
 +         children[i] = (NVK_BVH_ROOT_NODE_OFFSET + slot * NVK_BVH_BOX_NODE_SIZE) | nvk_bvh_node_internal;
-+         if (args.ttu_offset != 0) {
-+            DEREF(REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, offset))).bvh_offset =
-+               1 + 2 * id + ttu_nodes;
-+            ttu_nodes++;
-+         }
 +      } else {
 +         children[i] = encode_leaf(type, offset);
 +      }
@@ -2019,10 +2012,10 @@ index 0000000000000000000000000000000000000000..947e83a62589d47e31c69e088deeeeac
 +#endif
 diff --git a/src/nouveau/vulkan/bvh/nvk_bvh.h b/src/nouveau/vulkan/bvh/nvk_bvh.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..07ec5da02729f4a4880b0f0deb3ccefb1e6ca002
+index 0000000000000000000000000000000000000000..80d9f6318257af92e6280b84a24a4c7216cd4e97
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/nvk_bvh.h
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,160 @@
 +/*
 + * Copyright © 2021 Google
 + * Copyright © 2023 Valve Corporation
@@ -2121,9 +2114,12 @@ index 0000000000000000000000000000000000000000..07ec5da02729f4a4880b0f0deb3ccefb
 +   uint32_t ttu_offset;
 +   /* Byte offset of the TTU tree's leaves (after its nodes). */
 +   uint32_t ttu_leaf_offset;
++   /* NVK_TTU_FLAG_*, written by ttu_encode.comp (never by the CPU). */
++   uint32_t ttu_flags;
++   uint32_t padding[3];
 +};
 +
-+#define NVK_BVH_HEADER_SIZE     80
++#define NVK_BVH_HEADER_SIZE     96
 +#define NVK_BVH_BOX_NODE_SIZE   56
 +#define NVK_BVH_TRIANGLE_SIZE   48
 +#define NVK_BVH_AABB_SIZE       32
@@ -2172,30 +2168,33 @@ index 0000000000000000000000000000000000000000..07ec5da02729f4a4880b0f0deb3ccefb
 +/* Instance leaf: the top byte of the root address's high word. */
 +#define NVK_TTU_INSTANCE_ROOT_TAG 0x14000000u
 +
++/* ttu_flags: every triangle that a ray can reach is opaque, and the tree
++ * holds no boxes. Then a ray without culling or skip flags lets the cores
++ * pick the closest hit themselves (one session a ray, "plain" mode).
++ */
++#define NVK_TTU_FLAG_ALL_OPAQUE  (1u << 0)
++#define NVK_TTU_FLAG_NO_BOXES    (1u << 1)
++
 +#endif
 diff --git a/src/nouveau/vulkan/bvh/ttu_encode.comp b/src/nouveau/vulkan/bvh/ttu_encode.comp
 new file mode 100644
-index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86d9715eae
+index 0000000000000000000000000000000000000000..492f25f13b63042d7cb1e5f83a76d955dd8b45f0
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/ttu_encode.comp
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,393 @@
 +/*
 + * Copyright © 2026 SexOS contributors
 + * SPDX-License-Identifier: MIT
 + *
 + * IR BVH -> the ray tracing cores' tree (NVK_RT_CORES=1; layout in nvk_bvh.h).
-+ * Runs after encode.comp, which wrote the software tree and, in each internal
-+ * IR child's bvh_offset, the TTU node slot that its parent gave it. One
-+ * invocation per IR internal node, as in encode.comp: software slot id.
-+ *
-+ * Every word is written by exactly one invocation: a node's own words by its
-+ * invocation, except words 5 (place in the parent's list) and 6 (parent),
-+ * which its parent writes.
++ * Runs after encode.comp, which wrote the software tree (instance leaves
++ * copy its world-to-object matrices). Nodes are 12 wide: a binary IR tree
++ * collapses to about a third of its depth, as the RT cores want it.
 + */
 +
 +#version 460
 +
-+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 +
 +#define VK_USED_BUILD_FLAGS (0)
 +#include "nvk_build_interface.h"
@@ -2203,6 +2202,10 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +layout(push_constant) uniform CONSTS {
 +   nvk_encode_args args;
 +};
++
++shared uint32_t s_nodes;
++shared uint32_t s_leaves;
++shared uint32_t s_flags;
 +
 +uint32_t
 +ir_leaf_size()
@@ -2255,25 +2258,6 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +   return OFFSET(args.output_as, args.ttu_offset + slot * NVK_TTU_NODE_SIZE);
 +}
 +
-+/* Where the leaves of software slot id start. */
-+uint64_t
-+leaves_addr(uint32_t id)
-+{
-+   return OFFSET(args.output_as, args.ttu_leaf_offset + id * 2 * ttu_leaf_size());
-+}
-+
-+/* Word 5 of a node: its place, and for box leaves the high bits of the
-+ * address of its list of boxes.
-+ */
-+uint32_t
-+place_word(uint32_t place, uint32_t id)
-+{
-+   uint32_t w = place << 28;
-+   if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
-+      w |= uint32_t(leaves_addr(id) >> 35) & 0x1ffffu;
-+   return w;
-+}
-+
 +/* Box coordinates along one axis of a node: start and exponent. */
 +float
 +step_of(uint32_t exponent)
@@ -2322,6 +2306,8 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +   }
 +   for (uint32_t w = 9; w < 30; w++)
 +      store(dst, w, 0);
++   if ((src.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) == 0)
++      atomicAnd(s_flags, ~NVK_TTU_FLAG_ALL_OPAQUE);
 +   store(dst, 30, 0x80000000u | (index & 0x0fffffffu));
 +   store(dst, 31, NVK_TTU_TRIANGLE_FORMAT);
 +}
@@ -2335,9 +2321,20 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +
 +   uint64_t root = 0;
 +   if (src.base_ptr != 0) {
-+      uint32_t ttu = DEREF(REF(nvk_bvh_header)(src.base_ptr)).ttu_offset;
-+      if (ttu != 0)
-+         root = src.base_ptr + ttu;
++      nvk_bvh_header blas = DEREF(REF(nvk_bvh_header)(src.base_ptr));
++      if (blas.ttu_offset != 0)
++         root = src.base_ptr + blas.ttu_offset;
++
++      /* The instance's own opacity wins over its geometry's. */
++      uint32_t flags = src.sbt_offset_and_flags >> 24;
++      uint32_t keep = blas.ttu_flags | ~(NVK_TTU_FLAG_ALL_OPAQUE | NVK_TTU_FLAG_NO_BOXES);
++      if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) != 0)
++         keep |= NVK_TTU_FLAG_ALL_OPAQUE;
++      else if ((flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) != 0)
++         keep &= ~NVK_TTU_FLAG_ALL_OPAQUE;
++      if ((blas.ttu_flags & NVK_TTU_FLAG_NO_BOXES) == 0)
++         keep = 0;
++      atomicAnd(s_flags, keep);
 +   }
 +
 +   store(dst, 0, 0);
@@ -2356,6 +2353,7 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +void
 +write_box_leaf(uint64_t dst, uint32_t src_offset)
 +{
++   atomicAnd(s_flags, 0u);
 +   store(dst, 0, src_offset / ir_leaf_size());
 +   store(dst, 1, 0);
 +}
@@ -2371,79 +2369,123 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +   store(n, 7, 1);
 +}
 +
-+void
-+main()
-+{
-+   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
-+   uint32_t id = gl_GlobalInvocationID.x;
++#define TTU_GROUP 512
++#define TTU_WIDE 12
 +
-+   if (internal_count == 0) {
-+      if (id == 0)
-+         write_empty_root();
-+      return;
++
++float
++area(vk_aabb b)
++{
++   vec3 d = max(b.max - b.min, vec3(0.0));
++   return d.x * d.y + d.y * d.z + d.z * d.x;
++}
++
++vk_aabb
++ir_bounds(uint32_t child)
++{
++   return DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, ir_id_to_offset(child)))).aabb;
++}
++
++vk_ir_box_node
++ir_box(uint32_t child)
++{
++   return DEREF(REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, ir_id_to_offset(child))));
++}
++
++/* One TTU node: IR node `ir` (an IR child id), at `slot`, place `place` in
++ * the list of the node at `parent`. Its list is up to 12 IR descendants: the
++ * children, then the internal entry with the largest surface opened up, until
++ * the list is full or holds only leaves. Its child nodes and its leaves each
++ * get the next free slots, in list order, and the child nodes' own work
++ * (IR id, place, parent) waits in their words 8-10 for the next level.
++ */
++void
++write_node(uint32_t slot, uint32_t ir, uint32_t place, uint32_t parent)
++{
++   uint32_t list[TTU_WIDE];
++   uint32_t count = 0;
++   vk_ir_box_node src = ir_box(ir);
++   for (uint32_t i = 0; i < 2; i++) {
++      if (src.children[i] != VK_BVH_INVALID_NODE)
++         list[count++] = src.children[i];
++   }
++   while (count < TTU_WIDE) {
++      int best = -1;
++      float best_area = -1.0;
++      for (uint32_t i = 0; i < count; i++) {
++         if (ir_id_to_type(list[i]) != vk_ir_node_internal)
++            continue;
++         float a = area(ir_bounds(list[i]));
++         if (a > best_area) {
++            best_area = a;
++            best = int(i);
++         }
++      }
++      if (best < 0)
++         break;
++      vk_ir_box_node open = ir_box(list[best]);
++      uint32_t kids = 0;
++      for (uint32_t c = 0; c < 2; c++) {
++         if (open.children[c] == VK_BVH_INVALID_NODE)
++            continue;
++         if (kids == 0)
++            list[best] = open.children[c];
++         else
++            list[count++] = open.children[c];
++         kids++;
++      }
++      if (kids == 0) {
++         /* An internal node with no children: drop it. */
++         list[best] = list[--count];
++      }
 +   }
 +
-+   if (id >= internal_count)
-+      return;
-+
-+   uint32_t ir_index = internal_count - 1 - id;
-+   uint32_t leaves_size = args.leaf_node_count * ir_leaf_size();
-+   REF(vk_ir_box_node) src_node =
-+      REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, leaves_size + ir_index * SIZEOF(vk_ir_box_node)));
-+   vk_ir_box_node src = DEREF(src_node);
-+
-+   uint32_t slot = id == 0 ? 0 : src.bvh_offset;
-+   uint64_t n = node_addr(slot);
-+   uint64_t leaves = leaves_addr(id);
-+
-+   /* The node's frame: the union of its children. */
++   uint32_t nodes = 0, leaf_count = 0;
++   vk_aabb bounds[TTU_WIDE];
 +   vec3 lo = vec3(uintBitsToFloat(0x7f800000u));
 +   vec3 hi = vec3(uintBitsToFloat(0xff800000u));
-+   vk_aabb bounds[2];
-+   bool valid[2];
-+   for (uint32_t i = 0; i < 2; i++) {
-+      valid[i] = src.children[i] != VK_BVH_INVALID_NODE;
-+      if (!valid[i])
-+         continue;
-+      bounds[i] = DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh,
-+                                               ir_id_to_offset(src.children[i])))).aabb;
++   for (uint32_t i = 0; i < count; i++) {
++      bounds[i] = ir_bounds(list[i]);
 +      lo = min(lo, bounds[i].min);
 +      hi = max(hi, bounds[i].max);
++      if (ir_id_to_type(list[i]) == vk_ir_node_internal)
++         nodes++;
++      else
++         leaf_count++;
 +   }
-+   if (!(valid[0] || valid[1])) {
++   if (count == 0) {
 +      lo = vec3(0.0);
 +      hi = vec3(0.0);
 +   }
 +   lo = clamp(lo, vec3(-1e37), vec3(1e37));
 +   hi = clamp(hi, vec3(-1e37), vec3(1e37));
 +
++   uint32_t first_child = atomicAdd(s_nodes, nodes);
++   uint32_t first_leaf = atomicAdd(s_leaves, leaf_count);
++   uint64_t n = node_addr(slot);
++   uint64_t leaves = OFFSET(args.output_as, args.ttu_leaf_offset + first_leaf * ttu_leaf_size());
++
 +   uvec3 e = uvec3(exponent_over(lo.x, hi.x), exponent_over(lo.y, hi.y),
 +                   exponent_over(lo.z, hi.z));
-+
 +   store(n, 0, node_kind() | e.x << 8 | e.y << 16 | e.z << 24);
 +   store(n, 1, floatBitsToUint(lo.x));
 +   store(n, 2, floatBitsToUint(lo.y));
 +   store(n, 3, floatBitsToUint(lo.z));
-+   if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
++   uint32_t w5 = place << 28;
++   if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
 +      store(n, 4, uint32_t(leaves >> 3));
-+   else
++      w5 |= uint32_t(leaves >> 35) & 0x1ffffu;
++   } else {
 +      store(n, 4, uint32_t(leaves - n));
-+   uint32_t first_child = 1 + 2 * id;
-+   store(n, 7, first_child - slot);
-+   if (id == 0) {
-+      store(n, 5, place_word(15, 0));
-+      store(n, 6, 0);
 +   }
++   store(n, 5, w5);
++   store(n, 6, parent - slot);
++   store(n, 7, first_child - slot);
 +
-+   uint32_t k = 0, nodes = 0, leaf_count = 0;
-+   for (uint32_t i = 0; i < 2; i++) {
-+      if (!valid[i])
-+         continue;
-+
-+      uint32_t child = src.children[i];
++   uint32_t k = 0, child_nodes = 0, child_leaves = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      uint32_t child = list[i];
 +      uint32_t type = ir_id_to_type(child);
-+      uint32_t offset = ir_id_to_offset(child);
-+
 +      uvec2 qx = steps(lo.x, e.x, bounds[i].min.x, bounds[i].max.x);
 +      uvec2 qy = steps(lo.y, e.y, bounds[i].min.y, bounds[i].max.y);
 +      uvec2 qz = steps(lo.z, e.z, bounds[i].min.z, bounds[i].max.z);
@@ -2451,15 +2493,14 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +      uint32_t what;
 +      if (type == vk_ir_node_internal) {
 +         what = NVK_TTU_CHILD_NODE;
-+         uint32_t child_slot = first_child + nodes;
-+         uint32_t child_ir_index = (offset - leaves_size) / SIZEOF(vk_ir_box_node);
-+         uint32_t child_id = internal_count - 1 - child_ir_index;
-+         uint64_t c = node_addr(child_slot);
-+         store(c, 5, place_word(k, child_id));
-+         store(c, 6, slot - child_slot);
-+         nodes++;
++         uint64_t c = node_addr(first_child + child_nodes);
++         store(c, 8, child);
++         store(c, 9, k);
++         store(c, 10, slot);
++         child_nodes++;
 +      } else {
-+         uint64_t dst = leaves + leaf_count * ttu_leaf_size();
++         uint32_t offset = ir_id_to_offset(child);
++         uint64_t dst = leaves + child_leaves * ttu_leaf_size();
 +         if (type == vk_ir_node_triangle) {
 +            what = NVK_TTU_CHILD_TRIANGLE;
 +            write_triangle_leaf(dst, offset);
@@ -2470,17 +2511,69 @@ index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86
 +            what = NVK_TTU_CHILD_LEAF;
 +            write_instance_leaf(dst, offset);
 +         }
-+         leaf_count++;
++         child_leaves++;
 +      }
 +
 +      store(n, 8 + 2 * k, qx.x | qx.y << 8 | qy.x << 16 | qy.y << 24);
 +      store(n, 9 + 2 * k, qz.x | qz.y << 8 | 0xffu << 16 | what << 24);
 +      k++;
 +   }
-+   for (; k < 12; k++) {
++   for (; k < TTU_WIDE; k++) {
 +      store(n, 8 + 2 * k, 0);
 +      store(n, 9 + 2 * k, 0);
 +   }
++}
++
++/* One workgroup per build, breadth first: each level's nodes are the slots
++ * the level before handed out, so a barrier between levels is all the
++ * ordering there is (no invocation ever waits for another's progress).
++ */
++void
++main()
++{
++   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
++   uint32_t tid = gl_LocalInvocationID.x;
++
++   if (internal_count == 0) {
++      if (tid == 0) {
++         write_empty_root();
++         DEREF(REF(nvk_bvh_header)(args.output_as)).ttu_flags =
++            NVK_TTU_FLAG_ALL_OPAQUE | NVK_TTU_FLAG_NO_BOXES;
++      }
++      return;
++   }
++
++   if (tid == 0) {
++      s_nodes = 1;
++      s_leaves = 0;
++      s_flags = NVK_TTU_FLAG_ALL_OPAQUE | NVK_TTU_FLAG_NO_BOXES;
++   }
++   barrier();
++
++   uint32_t leaves_size = args.leaf_node_count * ir_leaf_size();
++   uint32_t root = (leaves_size + (internal_count - 1) * SIZEOF(vk_ir_box_node)) | vk_ir_node_internal;
++   uint32_t start = 0, end = 1;
++   while (start < end) {
++      for (uint32_t slot = start + tid; slot < end; slot += TTU_GROUP) {
++         if (slot == 0) {
++            write_node(0, root, 15, 0);
++         } else {
++            uint64_t c = node_addr(slot);
++            uint32_t ir = DEREF(REF(uint32_t)(OFFSET(c, 8 * 4)));
++            uint32_t place = DEREF(REF(uint32_t)(OFFSET(c, 9 * 4)));
++            uint32_t parent = DEREF(REF(uint32_t)(OFFSET(c, 10 * 4)));
++            write_node(slot, ir, place, parent);
++         }
++      }
++      memoryBarrierBuffer();
++      memoryBarrierShared();
++      barrier();
++      start = end;
++      end = s_nodes;
++      barrier();
++   }
++   if (tid == 0)
++      DEREF(REF(nvk_bvh_header)(args.output_as)).ttu_flags = s_flags;
 +}
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
 index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b607f5eb58 100644
@@ -2634,10 +2727,10 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b6
    'vulkan_nouveau',
    link_whole : [libnvk],
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
-index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..c2e98d2ce1a458664bf43b89640fe2e096b0d3d0 100644
+index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..1619385db35a296e716a1920cacb7541604953fe 100644
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -1,9 +1,542 @@
+@@ -1,9 +1,545 @@
  /*
 - * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
 + * Copyright © 2024 Valve Corporation
@@ -2750,7 +2843,7 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..c2e98d2ce1a458664bf43b89640fe2e0
 +{
 +   /* Structures with the ray tracing cores' tree are another format. */
 +   static const char tag[VK_UUID_SIZE] = "nvk-bvh-binary-1";
-+   static const char ttu_tag[VK_UUID_SIZE] = "nvk-bvh-bin+ttu1";
++   static const char ttu_tag[VK_UUID_SIZE] = "nvk-bvh-bin+ttu2";
 +   memcpy(uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
 +   for (unsigned i = 0; i < VK_UUID_SIZE; i++)
 +      uuid[i] ^= (uint8_t)(pdev->rt_cores ? ttu_tag[i] : tag[i]);
@@ -2898,8 +2991,9 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..c2e98d2ce1a458664bf43b89640fe2e0
 +    * invocation 0 also handles the empty case.
 +    */
 +   uint32_t invocations = MAX2(leaf_count, 2) - 1;
++   /* ttu_encode.comp: one workgroup walks the tree breadth first. */
 +   dev->vk.dispatch_table.CmdDispatch(commandBuffer,
-+                                      DIV_ROUND_UP(invocations, 64), 1, 1);
++                                      ttu_pass ? 1 : DIV_ROUND_UP(invocations, 64), 1, 1);
 +
 +   /* The TTU pass needs only the node; the header comes with the first. */
 +   if (ttu_pass)
@@ -2927,9 +3021,11 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..c2e98d2ce1a458664bf43b89640fe2e0
 +      .ttu_leaf_offset = bvh_layout.ttu_leaf_offset,
 +   };
 +
++   /* ttu_flags and after are the TTU pass's to write. */
 +   const size_t base = offsetof(struct nvk_bvh_header, instance_count);
++   const size_t end = offsetof(struct nvk_bvh_header, ttu_flags);
 +   nvk_cmd_write_buffer_cp(commandBuffer, as_addr + base,
-+                           (char *)&header + base, sizeof(header) - base);
++                           (char *)&header + base, end - base);
 +}
 +
 +static void
@@ -4091,10 +4187,10 @@ index 00b1f30fc412e5ed8619543349858064aa133754..b8cea52943d3d66cc4ead23ed87edb11
        /* The descriptor is just the handle.  NIR also needs an offset. */
 diff --git a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..7704e55a88dfd335fca8953431ea3a1f73cb9d26
+index 0000000000000000000000000000000000000000..03ff79d0c4c3c7983cfd90f61b45e8a2f121f458
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
-@@ -0,0 +1,1002 @@
+@@ -0,0 +1,1035 @@
 +/*
 + * Copyright © 2023 Valve Corporation
 + * SPDX-License-Identifier: MIT
@@ -4248,6 +4344,11 @@ index 0000000000000000000000000000000000000000..7704e55a88dfd335fca8953431ea3a1f
 +   rq_variable *ttu_at[3];
 +   rq_variable *ttu_first;
 +   rq_variable *ttu_sessions;
++   /* Bits 0-7: extra "ends" bits (0x80: first hit), bits 8-15: "how" (0x20
++    * the cores commit the closest triangle themselves, 0x02 every hit goes
++    * to the shader).
++    */
++   rq_variable *ttu_mode;
 +
 +   struct ray_query_intersection_vars closest;
 +   struct ray_query_intersection_vars candidate;
@@ -4338,6 +4439,8 @@ index 0000000000000000000000000000000000000000..7704e55a88dfd335fca8953431ea3a1f
 +      rq_variable_create(dst, shader, array_length, glsl_bool_type(), VAR_NAME("_ttu_first"));
 +   dst->ttu_sessions =
 +      rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_ttu_sessions"));
++   dst->ttu_mode =
++      rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_ttu_mode"));
 +
 +   dst->closest = init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_closest"));
 +   dst->candidate =
@@ -4472,11 +4575,14 @@ index 0000000000000000000000000000000000000000..7704e55a88dfd335fca8953431ea3a1f
 +                            nir_ine_imm(b, nir_iand_imm(b, instr->src[3].ssa, 0xff), 0));
 +   nir_def *zero = nir_imm_ivec4(b, 0, 0, 0, 0);
 +
-+   nir_def *at0;
++   nir_def *no_flags = nir_imm_int(b, 0);
++   nir_def *at0, *tree_flags;
 +   nir_push_if(b, live);
 +   {
 +      nir_def *ttu_offset = nir_build_load_global(
 +         b, 1, 32, nir_iadd_imm(b, bvh_base, offsetof(struct nvk_bvh_header, ttu_offset)));
++      tree_flags = nir_build_load_global(
++         b, 1, 32, nir_iadd_imm(b, bvh_base, offsetof(struct nvk_bvh_header, ttu_flags)));
 +      nir_def *root = nir_iadd(b, bvh_base, nir_u2u64(b, ttu_offset));
 +      nir_def *lo = nir_unpack_64_2x32_split_x(b, root);
 +      nir_def *hi = nir_unpack_64_2x32_split_y(b, root);
@@ -4485,6 +4591,26 @@ index 0000000000000000000000000000000000000000..7704e55a88dfd335fca8953431ea3a1f
 +   }
 +   nir_pop_if(b, NULL);
 +   at0 = nir_if_phi(b, at0, zero);
++   tree_flags = nir_if_phi(b, tree_flags, no_flags);
++
++   /* Plain mode: no boxes, every reachable triangle opaque (by the tree or
++    * by the ray), and no flag that asks the shader to judge a hit. The
++    * cores' answer is then the closest hit, in one session.
++    */
++   nir_def *ray_flags = instr->src[2].ssa;
++   nir_def *opaque = nir_ior(b, nir_test_mask(b, tree_flags, NVK_TTU_FLAG_ALL_OPAQUE),
++                             nir_test_mask(b, ray_flags, SpvRayFlagsOpaqueKHRMask));
++   nir_def *plain = nir_iand(b, nir_test_mask(b, tree_flags, NVK_TTU_FLAG_NO_BOXES), opaque);
++   plain = nir_iand(b, plain, nir_ieq_imm(b, nir_iand_imm(b, ray_flags,
++      SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsCullBackFacingTrianglesKHRMask |
++      SpvRayFlagsCullFrontFacingTrianglesKHRMask | SpvRayFlagsCullOpaqueKHRMask |
++      SpvRayFlagsCullNoOpaqueKHRMask | SpvRayFlagsSkipTrianglesKHRMask), 0));
++   nir_def *first_hit = nir_bcsel(b, nir_test_mask(b, ray_flags,
++                                                  SpvRayFlagsTerminateOnFirstHitKHRMask),
++                                  nir_imm_int(b, 0x80), nir_imm_int(b, 0));
++   nir_def *mode = nir_bcsel(b, plain, nir_ior_imm(b, first_hit, 0x20 << 8),
++                             nir_imm_int(b, 0x02 << 8));
++   rq_store_var(b, index, vars->ttu_mode, mode, 0x1);
 +
 +   rq_store_var(b, index, vars->ttu_at[0], at0, 0xf);
 +   rq_store_var(b, index, vars->ttu_at[1], zero, 0xf);
@@ -4773,10 +4899,13 @@ index 0000000000000000000000000000000000000000..7704e55a88dfd335fca8953431ea3a1f
 +      nir_def *cull_mask = rq_load_var(b, index, vars->cull_mask);
 +      nir_def *mask16 = nir_ishl_imm(b, nir_ushr_imm(b, cull_mask, 24), 16);
 +      nir_def *zero = nir_imm_int(b, 0);
-+      nir_def *in00 = nir_vec4(b, nir_ior_imm(b, cull_mask, 0x00030207u),
-+                               nir_imm_int(b, 0x50455400u | 0x02u), mask16, zero);
-+      nir_def *in08 = nir_vec4(b, nir_ior_imm(b, cull_mask, 0x00030407u),
-+                               nir_imm_int(b, 0x50400400u | 0x02u), mask16, zero);
++      nir_def *mode = rq_load_var(b, index, vars->ttu_mode);
++      nir_def *ends = nir_ior(b, cull_mask, nir_iand_imm(b, mode, 0xff));
++      nir_def *how = nir_ushr_imm(b, mode, 8);
++      nir_def *in00 = nir_vec4(b, nir_ior_imm(b, ends, 0x00030207u),
++                               nir_ior_imm(b, how, 0x50455400u), mask16, zero);
++      nir_def *in08 = nir_vec4(b, nir_ior_imm(b, ends, 0x00030407u),
++                               nir_ior_imm(b, how, 0x50400400u), mask16, zero);
 +      nir_def *tlas = rq_load_var(b, index, vars->root_bvh_base);
 +      nir_def *tlas_leaves = nir_iadd(b, tlas, nir_u2u64(b, nir_build_load_global(
 +         b, 1, 32, nir_iadd_imm(b, tlas, offsetof(struct nvk_bvh_header, leaf_offset)))));

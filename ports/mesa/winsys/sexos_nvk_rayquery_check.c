@@ -39,6 +39,7 @@
 #include <vulkan/vulkan.h>
 
 #include "sexos_nvk_rayquery_check_data.h"
+#include "sexos_nvk_rayquery_speed_spv.h"
 
 #ifdef SEXOS_NVK_RQ_HOST
 #include <time.h>
@@ -117,11 +118,14 @@ static uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties *mem,
     return UINT32_MAX;
 }
 
-/* Every buffer is host-visible and coherent, with a device address: the
- * check reads the answers back without copies, and the AS build inputs
- * are written by the CPU. */
-static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
-                            VkDeviceSize size, VkBufferUsageFlags usage, struct buffer *out)
+/* Buffers the CPU writes or reads are host-visible and coherent, with a
+ * device address: the check reads the answers back without copies, and the
+ * AS build inputs are written by the CPU. Trees and their scratch live in
+ * video memory (make_vram_buffer): the RT cores walk a tree in main memory
+ * about 20 times slower (Bobbin, x17 v644), which would hide their speed. */
+static VkResult make_buffer_in(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
+                               VkDeviceSize size, VkBufferUsageFlags usage,
+                               VkMemoryPropertyFlags want, struct buffer *out)
 {
     usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBufferCreateInfo info = {
@@ -143,9 +147,7 @@ static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryPropert
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &flags,
         .allocationSize = req.size,
-        .memoryTypeIndex = find_memory_type(mem_props, req.memoryTypeBits,
-                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        .memoryTypeIndex = find_memory_type(mem_props, req.memoryTypeBits, want),
     };
     if (alloc.memoryTypeIndex == UINT32_MAX)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -155,10 +157,12 @@ static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryPropert
     r = vkBindBufferMemory(device, out->buffer, out->memory, 0);
     if (r != VK_SUCCESS)
         return r;
-    r = vkMapMemory(device, out->memory, 0, VK_WHOLE_SIZE, 0, &out->map);
-    if (r != VK_SUCCESS)
-        return r;
-    memset(out->map, 0, size);
+    if (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        r = vkMapMemory(device, out->memory, 0, VK_WHOLE_SIZE, 0, &out->map);
+        if (r != VK_SUCCESS)
+            return r;
+        memset(out->map, 0, size);
+    }
     VkBufferDeviceAddressInfo ainfo = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
         .buffer = out->buffer,
@@ -168,11 +172,27 @@ static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryPropert
     return VK_SUCCESS;
 }
 
+static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
+                            VkDeviceSize size, VkBufferUsageFlags usage, struct buffer *out)
+{
+    return make_buffer_in(device, mem_props, size, usage,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, out);
+}
+
+static VkResult make_vram_buffer(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
+                                 VkDeviceSize size, VkBufferUsageFlags usage, struct buffer *out)
+{
+    return make_buffer_in(device, mem_props, size, usage,
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out);
+}
+
 static void free_buffer(VkDevice device, struct buffer *b)
 {
     if (b->buffer == VK_NULL_HANDLE)
         return;
-    vkUnmapMemory(device, b->memory);
+    if (b->map != NULL)
+        vkUnmapMemory(device, b->memory);
     vkDestroyBuffer(device, b->buffer, NULL);
     vkFreeMemory(device, b->memory, NULL);
     memset(b, 0, sizeof(*b));
@@ -194,8 +214,9 @@ static VkResult make_accel(VkDevice device, const VkPhysicalDeviceMemoryProperti
                            VkAccelerationStructureTypeKHR type, VkDeviceSize size,
                            struct accel *out)
 {
-    VkResult r = make_buffer(device, mem_props, size,
-                             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, &out->storage);
+    VkResult r = make_vram_buffer(device, mem_props, size,
+                                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                                  &out->storage);
     if (r != VK_SUCCESS)
         return r;
     VkAccelerationStructureCreateInfoKHR info = {
@@ -240,11 +261,14 @@ static void as_barrier(VkCommandBuffer cmd)
 /* Which submit is on the GPU, said before it goes (a hung submit never
  * returns, so its STOP line never comes). */
 static const char *submit_step = "none";
+static int submit_quiet; /* the speed pass's repeated submits */
 
 static VkResult submit_wait(VkDevice device, VkQueue queue, VkCommandBuffer cmd, VkFence fence)
 {
-    printf("[nvk.rayquery] submit step=%s\n", submit_step);
-    fflush(stdout);
+    if (!submit_quiet) {
+        printf("[nvk.rayquery] submit step=%s\n", submit_step);
+        fflush(stdout);
+    }
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
@@ -402,6 +426,10 @@ static void bind_tlas(VkDevice device, VkDescriptorSet set, VkAccelerationStruct
  * from (1, 3.6, -1). Expected t 3.6, primitive 0, custom index 7. */
 #define SMOKE_CUSTOM_INDEX 7
 
+/* `--speed [N]`: after the checks, N rays (default 2^20) per dispatch on the
+ * opaque scene, two seconds of warm-up, then three seconds timed. */
+static uint32_t speed_rays;
+
 /* SexOS has no environment for programs started by `run`, so the check
  * takes `--env NAME=value` (or a bare NAME=value) and sets it before the
  * Vulkan instance exists: `run nvk_sexos_rayquery_check --env NVK_RT_CORES=1`.
@@ -410,6 +438,12 @@ static void take_env_args(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
+        if (strcmp(arg, "--speed") == 0) {
+            speed_rays = 1u << 20;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+                speed_rays = (uint32_t)strtoul(argv[++i], NULL, 10);
+            continue;
+        }
         if (strcmp(arg, "--env") == 0 && i + 1 < argc)
             arg = argv[++i];
         const char *eq = strchr(arg, '=');
@@ -660,8 +694,8 @@ int main(int argc, char **argv)
         scratch_align = 1;
     struct buffer scratch = {0};
     CHECK(9, "scratch",
-          make_buffer(device, &mem_props, scratch_size + scratch_align,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch));
+          make_vram_buffer(device, &mem_props, scratch_size + scratch_align,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch));
     VkDeviceAddress scratch_addr = align_up(scratch.address, scratch_align);
 
     /* Rays and answers. */
@@ -886,6 +920,113 @@ int main(int argc, char **argv)
                build_ms, trace_ms);
         if (v.wrong != 0)
             all_ok = 0;
+    }
+
+    if (speed_rays != 0 && all_ok) {
+        /* Same scene, opaque, as moved in pass 2 and 3. */
+        CHECK(30, "begin_speed_build", begin(cmd));
+        for (uint32_t b = 0; b < RQ_BLAS_COUNT; b++) {
+            blas_geometry(b, vertices[b].address, 1, &blas_geom[b]);
+            blas_info[b].dstAccelerationStructure = blas[b].handle;
+            blas_info[b].scratchData.deviceAddress = scratch_addr;
+            VkAccelerationStructureBuildRangeInfoKHR range = {
+                .primitiveCount = rq_blases[b].triangle_count,
+            };
+            const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range;
+            cmd_build_as(cmd, 1, &blas_info[b], &ranges);
+            as_barrier(cmd);
+        }
+        tlas_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        tlas_info.srcAccelerationStructure = VK_NULL_HANDLE;
+        tlas_info.dstAccelerationStructure = tlas.handle;
+        tlas_info.scratchData.deviceAddress = scratch_addr;
+        VkAccelerationStructureBuildRangeInfoKHR trange = { .primitiveCount = RQ_INSTANCE_COUNT };
+        const VkAccelerationStructureBuildRangeInfoKHR *tranges = &trange;
+        cmd_build_as(cmd, 1, &tlas_info, &tranges);
+        as_barrier(cmd);
+        CHECK(31, "end_speed_build", vkEndCommandBuffer(cmd));
+        submit_step = "speed_build";
+        CHECK(32, "speed_build", submit_wait(device, queue, cmd, fence));
+
+        const uint32_t groups = (speed_rays + 63) / 64;
+        struct buffer parts = {0};
+        CHECK(33, "speed_parts", make_buffer(device, &mem_props, (VkDeviceSize)groups * 8,
+                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &parts));
+        VkDescriptorBufferInfo parts_info = { parts.buffer, 0, VK_WHOLE_SIZE };
+        VkWriteDescriptorSet parts_write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &parts_info,
+        };
+        vkUpdateDescriptorSets(device, 1, &parts_write, 0, NULL);
+
+        VkShaderModuleCreateInfo spinfo = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(rq_speed_spv),
+            .pCode = rq_speed_spv,
+        };
+        VkShaderModule speed_cs = VK_NULL_HANDLE;
+        CHECK(34, "speed_shader", vkCreateShaderModule(device, &spinfo, NULL, &speed_cs));
+        cpinfo.stage.module = speed_cs;
+        VkPipeline speed_pipeline = VK_NULL_HANDLE;
+        CHECK(35, "speed_pipeline",
+              vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpinfo, NULL, &speed_pipeline));
+
+        /* Four dispatches per submit; warm up, then time whole submits. */
+        enum { PER_SUBMIT = 4 };
+        uint64_t dispatches = 0, timed_ms = 0;
+        for (int phase = 0; phase < 2; phase++) {
+            const uint64_t span = phase == 0 ? 2000 : 3000;
+            const uint64_t s0 = now_ms();
+            uint64_t n = 0;
+            while (now_ms() - s0 < span) {
+                CHECK(36, "speed_begin", begin(cmd));
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, speed_pipeline);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
+                vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(speed_rays),
+                                   &speed_rays);
+                for (int k = 0; k < PER_SUBMIT; k++)
+                    vkCmdDispatch(cmd, groups, 1, 1);
+                VkMemoryBarrier host = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                };
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, NULL, 0, NULL);
+                CHECK(37, "speed_end", vkEndCommandBuffer(cmd));
+                submit_step = "speed";
+                CHECK(38, "speed", submit_wait(device, queue, cmd, fence));
+                submit_quiet = 1;
+                n += PER_SUBMIT;
+            }
+            if (phase == 1) {
+                dispatches = n;
+                timed_ms = now_ms() - s0;
+            }
+        }
+
+        submit_quiet = 0;
+        const uint32_t *part = parts.map;
+        uint64_t speed_hits = 0;
+        double t_sum = 0.0;
+        for (uint32_t g = 0; g < groups; g++) {
+            float t;
+            speed_hits += part[2 * g];
+            memcpy(&t, &part[2 * g + 1], sizeof(t));
+            t_sum += t;
+        }
+        const double mrays = timed_ms == 0 ? 0.0
+            : (double)dispatches * speed_rays / ((double)timed_ms * 1000.0);
+        printf("[nvk.rayquery] speed rays=%" PRIu32 " dispatches=%" PRIu64 " ms=%" PRIu64
+               " ms_per_dispatch=%.3f mrays_s=%.1f hits=%" PRIu64 " t_sum=%.3f\n",
+               speed_rays, dispatches, timed_ms,
+               dispatches == 0 ? 0.0 : (double)timed_ms / (double)dispatches, mrays,
+               speed_hits, t_sum);
+
+        vkDestroyPipeline(device, speed_pipeline, NULL);
+        vkDestroyShaderModule(device, speed_cs, NULL);
+        free_buffer(device, &parts);
     }
 
     vkDeviceWaitIdle(device);
