@@ -962,3 +962,97 @@ fn site_local_source_prefers_routed_ipv4_for_global_destinations() {
  let mut seen=false;for _ in 0..8{if let Some(f)=tick(&mut e,&mut now){if let Some((7176,7176,body))=parse_udp(&f){assert_eq!(&f.bytes[..6],&[255;6]);assert_eq!(&body[..],b"SEXOS-TETHER-FIND 1");seen=true;break;}}}
  assert!(seen,"broadcast query never left");
 }
+
+#[test]fn open_attach_preserves_wifi_burst_capacity(){
+ let mut e=engine();
+ e.set_burst_capacity(32);
+ assert_eq!(e.burst_capacity(),32);
+ e.open_attach(OpenBuffers{
+  dns_rx_meta:Box::leak(Box::new([DnsMetadata::EMPTY;4])),
+  dns_rx:Box::leak(Box::new([0;2048])),
+  dns_tx_meta:Box::leak(Box::new([DnsMetadata::EMPTY;4])),
+  dns_tx:Box::leak(Box::new([0;1024])),
+ }).unwrap();
+ assert_eq!(e.burst_capacity(),32);
+}
+
+#[test]fn open_flow_active_and_delayed_ack_timer_cover_plain_http(){
+ let(mut e,mut now,_)=resolving();
+ let listener=e.open_add_flow().unwrap();
+ e.open_listen(listener,8080).unwrap();
+ assert!(!e.open_flow_active(listener),"idle listener must stay inactive");
+ let flow=e.open_add_flow().unwrap();
+ e.open_connect(flow,Address::V4(PEER_IP),80).unwrap();
+ assert!(e.open_flow_active(flow),"SynSent flow must stay active");
+ let syn=tick(&mut e,&mut now).unwrap();
+ let s=parse(&syn).unwrap();
+ let local_port=u16::from_be_bytes(syn.bytes[34..36].try_into().unwrap());
+ let client_seq=s.seq.wrapping_add(1);
+ e.submit_frame(&tcp_for(PEER_IP,LOCAL,80,local_port,500,client_seq,0x12,&[])).unwrap();
+ let _ack=tick(&mut e,&mut now).unwrap();
+ assert_eq!(e.open_state(flow),OpenState::Open);
+ assert!(!e.open_flow_active(flow),"quiet established plain-HTTP flow stays inactive");
+ assert!(!e.poll_within_ms(now,10),"no short timer when quiet");
+ // Single incoming HTTP payload segment: unread RX keeps flow active and arms the 4 ms ACK timer.
+ e.submit_frame(&tcp_for(PEER_IP,LOCAL,80,local_port,501,client_seq,0x18,b"HTTP/1.1 200 OK\r\n")).unwrap();
+ now+=1;e.advance(now);
+ assert!(e.open_flow_active(flow),"unread plain-HTTP bytes keep flow active");
+ assert!(e.poll_within_ms(now,10),"4 ms delayed ACK timer must trigger poll_within_ms");
+ let mut buf=[0u8;64];
+ assert_eq!(e.open_receive(flow,&mut buf),Ok(17));
+ // Even right after the app drains the buffer, the pending 4 ms delayed ACK keeps poll_within_ms true.
+ assert!(!e.open_flow_active(flow));
+ assert!(e.poll_within_ms(now,10),"pending delayed ACK must avoid 10/64 ms sleep");
+ // Once the 4 ms deadline passes, smoltcp emits the ACK and the link goes quiet again.
+ let mut ack_sent=false;
+ for _ in 0..5{now+=1;e.advance(now);if e.take_frame().is_some(){ack_sent=true;break;}}
+ assert!(ack_sent,"delayed ACK must fire promptly");
+ assert!(!e.poll_within_ms(now,10),"no short timer after ACK is sent");
+ // Queued TX keeps open_flow_active true until acknowledged/sent.
+ assert_eq!(e.open_send(flow,b"GET / HTTP/1.1\r\n\r\n"),Ok(18));
+ assert!(e.open_flow_active(flow),"queued TX keeps flow active");
+ assert!(e.poll_within_ms(now,10),"unsent TX wants immediate poll");
+ // Drain the outgoing segment and acknowledge it from the peer.
+ now+=1;e.advance(now);
+ let req=parse(&e.take_frame().expect("outgoing GET")).unwrap();
+ e.submit_frame(&tcp_for(PEER_IP,LOCAL,80,local_port,518,req.seq.wrapping_add(18),0x10,&[])).unwrap();
+ now+=1;e.advance(now);
+ assert!(!e.open_flow_active(flow),"acked TX returns flow to quiet");
+ // Peer FIN with unread bytes -> CloseWait (open_flow_active true while unread data remains, false once drained).
+ e.submit_frame(&tcp_for(PEER_IP,LOCAL,80,local_port,518,req.seq.wrapping_add(18),0x19,b"end")).unwrap();
+ now+=1;e.advance(now);
+ assert_eq!(e.open_state(flow),OpenState::PeerClosed);
+ assert!(e.open_flow_active(flow),"unread bytes in CloseWait keep flow active");
+ let mut tail=[0u8;8];
+ assert_eq!(e.open_receive(flow,&mut tail),Ok(3));
+ assert!(!e.open_flow_active(flow),"drained CloseWait returns inactive");
+ // Local FIN after peer FIN -> LastAck stays active, then peer ACK closes the flow.
+ e.open_shutdown(flow);
+ assert!(e.open_flow_active(flow),"LastAck must stay active");
+ now+=1;e.advance(now);
+ let fin=parse(&e.take_frame().expect("outgoing FIN")).unwrap();
+ e.submit_frame(&tcp_for(PEER_IP,LOCAL,80,local_port,522,fin.seq.wrapping_add(1),0x10,&[])).unwrap();
+ now+=1;e.advance(now);
+ assert!(!e.open_flow_active(flow),"closed flow returns inactive");
+ // Fresh open flow: local FIN before peer FIN -> FinWait1 and FinWait2 stay active.
+ let flow2=e.open_add_flow().unwrap();
+ e.open_connect(flow2,Address::V4(PEER_IP),80).unwrap();
+ let syn2=tick(&mut e,&mut now).unwrap();
+ let s2=parse(&syn2).unwrap();
+ let local_port2=u16::from_be_bytes(syn2.bytes[34..36].try_into().unwrap());
+ let seq2=s2.seq.wrapping_add(1);
+ e.submit_frame(&tcp_for(PEER_IP,LOCAL,80,local_port2,900,seq2,0x12,&[])).unwrap();
+ let _ack2=tick(&mut e,&mut now).unwrap();
+ assert!(!e.open_flow_active(flow2));
+ e.open_shutdown(flow2);
+ assert!(e.open_flow_active(flow2),"FinWait1 must stay active");
+ now+=1;e.advance(now);
+ let fin2=parse(&e.take_frame().expect("outgoing FinWait1 FIN")).unwrap();
+ e.submit_frame(&tcp_for(PEER_IP,LOCAL,80,local_port2,901,fin2.seq.wrapping_add(1),0x10,&[])).unwrap();
+ now+=1;e.advance(now);
+ assert!(e.open_flow_active(flow2),"FinWait2 must stay active");
+ // Stopped engine and overflowing clock guard poll_within_ms.
+ assert!(!e.poll_within_ms(u64::MAX,10),"overflowing clock must return false");
+ e.stop(Error::Stopped);
+ assert!(!e.poll_within_ms(now,10),"stopped engine must return false");
+}

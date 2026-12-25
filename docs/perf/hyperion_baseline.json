@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "tool": "hyperion_bench",
+  "generated_utc": "2026-12-24T12:19:12Z",
+  "repo": {
+    "path": "/Users/xmacbookm5/Projects/Sex/.worktrees/mw10-factory",
+    "git_commit": "6e3ee629e5d0",
+    "git_branch": "feat/mw10-hyperion-bench",
+    "git_dirty": false
+  },
+  "environment": {
+    "arch": "arm64",
+    "os": "Darwin",
+    "host_caveat": "host-arm64, not bare-metal x17",
+    "clock_source": "thread_cputime_ns",
+    "rustc_version": "rustc 1.99.0-nightly (0e29c21d9 2026-07-21)",
+    "psl_source": "cargo-registry:psl-2.1.249"
+  },
+  "corpus": {
+    "dom_nodes": 4916,
+    "element_nodes": 2999,
+    "display_none_elements": 1104,
+    "display_none_pct": 36.81,
+    "css_rules": 2500,
+    "adopted_sheets": 12,
+    "query_count": 500,
+    "shields_urls": 200,
+    "shields_blocked": 70,
+    "shields_allowed": 130,
+    "shields_network_filters": 366,
+    "shields_cosmetic_filters": 101,
+    "viewport": "1280x800"
+  },
+  "metrics": {
+    "html_parse_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 924.917,
+      "mean": 1169.476,
+      "p50": 1113.583,
+      "p99": 1410.292,
+      "samples": [
+        1398.083,
+        1410.292,
+        1126.416,
+        1106.0,
+        1107.041,
+        924.917,
+        1113.583
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "css_styles_cold_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 55971.5,
+      "mean": 62939.565,
+      "p50": 62104.042,
+      "p99": 72344.625,
+      "samples": [
+        72344.625,
+        66815.083,
+        63625.416,
+        58223.875,
+        62104.042,
+        55971.5,
+        61492.417
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "css_styles_warm_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 45284.917,
+      "mean": 53276.161,
+      "p50": 53613.042,
+      "p99": 60437.75,
+      "samples": [
+        57616.334,
+        60437.75,
+        50541.625,
+        53723.375,
+        45284.917,
+        51716.083,
+        53613.042
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "layout_in_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 924.125,
+      "mean": 1639.22,
+      "p50": 1750.958,
+      "p99": 1835.084,
+      "samples": [
+        1803.083,
+        1818.791,
+        1676.833,
+        1665.667,
+        1750.958,
+        1835.084,
+        924.125
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "query_selector_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 712.833,
+      "mean": 1179.631,
+      "p50": 778.875,
+      "p99": 2121.958,
+      "samples": [
+        2121.958,
+        2020.542,
+        778.875,
+        720.041,
+        716.834,
+        712.833,
+        1186.334
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    },
+    "shields_check_ns": {
+      "unit": "ns",
+      "direction": "lower_is_better",
+      "iters": 7,
+      "min": 510.217,
+      "mean": 703.798,
+      "p50": 716.392,
+      "p99": 947.375,
+      "samples": [
+        510.217,
+        676.017,
+        947.375,
+        797.917,
+        534.833,
+        716.392,
+        743.833
+      ],
+      "host_caveat": "host-arm64, not bare-metal x17"
+    }
+  }
+}

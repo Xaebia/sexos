@@ -566,6 +566,7 @@ target = "x86_64-sex-app.json"
 manifest = "apps/web/Cargo.toml"
 source_artifact = "target/x86_64-sex-app/release/web"
 dest_artifact = "iso_root/programs/kaleidoscope"
+also_scan = "target/x86_64-sex-app/release/solitaire target/x86_64-sex-app/release/chess target/x86_64-sex-app/release/maze target/x86_64-sex-app/release/chess3d target/x86_64-sex-app/release/pinball"
 
 # Video and sound (sex-media). Without a built FFmpeg (scripts/build_ffmpeg.sh) it
 # builds but refuses every file.

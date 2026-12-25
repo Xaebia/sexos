@@ -25,7 +25,11 @@ pub use date::parse_http_date;
 /// The largest reply head we read.
 pub const HEAD_MAX: usize = 64 * 1024;
 /// The user agent we send unless a request names its own.
-pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// Matches `sex_web::identity::CHROME_USER_AGENT` (`Linux x86_64`, reduced Chrome UA).
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
+/// Default `Accept-Language` matching `sex_web::identity::IdentityProfile::LinuxCompat`.
+pub const DEFAULT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -146,7 +150,7 @@ impl<'a> Request<'a> {
 }
 
 fn token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) }
-fn value_ok(s: &str) -> bool { !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) }
+fn value_ok(s: &str) -> bool { !s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) }
 
 /// Headers a page's script may not set (the browser owns them).
 pub fn forbidden_header(name: &str) -> bool {
@@ -155,10 +159,44 @@ pub fn forbidden_header(name: &str) -> bool {
     NAMES.contains(&n.as_str()) || n.starts_with("proxy-") || n.starts_with("sec-")
 }
 
+fn is_browser_sec_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sec-ch-ua"
+            | "sec-ch-ua-mobile"
+            | "sec-ch-ua-platform"
+            | "sec-ch-ua-full-version-list"
+            | "sec-ch-ua-arch"
+            | "sec-ch-ua-bitness"
+            | "sec-ch-ua-model"
+            | "sec-ch-ua-platform-version"
+            | "sec-ch-ua-wow64"
+            | "sec-ch-ua-form-factors"
+            | "sec-fetch-site"
+            | "sec-fetch-mode"
+            | "sec-fetch-dest"
+            | "sec-fetch-user"
+    )
+}
+
 /// The request's bytes: HTTP/1.1, which keeps the connection for further requests
 /// unless the site says otherwise (see `Head::keeps_connection`).
 /// `cookie` is the jar's `Cookie` value for this address, if any.
 pub fn encode(req: &Request, url: &Url, cookie: Option<&str>) -> Result<Vec<u8>, Error> {
+    encode_inner(req, url, cookie, false)
+}
+
+/// Like [`encode`], but allows only the exact allowlist of browser-owned
+/// `Sec-CH-UA*` and `Sec-Fetch-*` headers (from `sex_web::identity::IdentityProfile`)
+/// while keeping page-script `encode` and all other forbidden headers locked down.
+///
+/// Caller trust boundary (same as [`Request::trusted_origin`]): **never** pass
+/// untrusted or page-originated header slices to this function.
+pub fn encode_trusted_browser(req: &Request, url: &Url, cookie: Option<&str>) -> Result<Vec<u8>, Error> {
+    encode_inner(req, url, cookie, true)
+}
+
+fn encode_inner(req: &Request, url: &Url, cookie: Option<&str>, trust_browser_sec: bool) -> Result<Vec<u8>, Error> {
     let method = if req.method.is_empty() { "GET" } else { req.method };
     if !token(method) { return Err(Error::Header); }
     let mut out = Vec::with_capacity(256 + req.body.len());
@@ -169,14 +207,15 @@ pub fn encode(req: &Request, url: &Url, cookie: Option<&str>) -> Result<Vec<u8>,
     if !named("user-agent") { put("User-Agent: "); put(USER_AGENT); put("\r\n"); }
     if !named("accept") { put("Accept: */*\r\n"); }
     if let Some(r) = req.referrer.filter(|r| value_ok(r)) { put("Referer: "); put(r); put("\r\n"); }
-    if !named("accept-language") { put("Accept-Language: en-US,en;q=0.8\r\n"); }
+    if !named("accept-language") { put("Accept-Language: "); put(DEFAULT_ACCEPT_LANGUAGE); put("\r\n"); }
     put("Accept-Encoding: gzip, deflate\r\n");
     for (k, v) in req.headers {
         if !token(k) || !value_ok(v) { return Err(Error::Header); }
         // The browser's own Origin goes through; a page's Origin or Host never does.
         // So does Global Privacy Control, which only ever says "1".
         let gpc = k.eq_ignore_ascii_case("sec-gpc") && v.trim() == "1";
-        if forbidden_header(k) && !(k.eq_ignore_ascii_case("origin") && req.trusted_origin) && !gpc { continue; }
+        let browser_sec = trust_browser_sec && is_browser_sec_header(k);
+        if forbidden_header(k) && !(k.eq_ignore_ascii_case("origin") && req.trusted_origin) && !gpc && !browser_sec { continue; }
         put(k); put(": "); put(v.trim()); put("\r\n");
     }
     if let Some(c) = cookie.filter(|c| !c.is_empty()) {
@@ -462,3 +501,81 @@ pub fn join(base: &str, reference: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod browser_header_tests {
+    use super::*;
+
+    #[test]
+    fn trusted_browser_encode_allows_ch_and_fetch_metadata_only() {
+        let u = Url::parse("https://example.com/").unwrap();
+        let headers = &[
+            ("Sec-CH-UA", "\"Chromium\";v=\"159\""),
+            ("Sec-CH-UA-Platform", "\"Linux\""),
+            ("Sec-CH-UA-WoW64", "?0"),
+            ("Sec-CH-UA-Form-Factors", "\"Desktop\""),
+            ("Sec-CH-UA-Custom", "spoof"),
+            ("Sec-Fetch-Site", "none"),
+            ("Sec-Fetch-Mode", "navigate"),
+            ("Sec-Fetch-Dest", "document"),
+            ("Sec-Fetch-User", "?1"),
+            ("Sec-Fetch-Evil", "1"),
+            ("Sec-GPC", "1"),
+            ("Sec-GPC", "0"),
+            ("Sec-WebSocket-Key", "blocked"),
+            ("Host", "evil.example"),
+            ("Accept-Encoding", "br"),
+        ];
+        let req = Request { headers, ..Request::get("") };
+
+        let untrusted = core::str::from_utf8(&encode(&req, &u, None).unwrap()).unwrap().to_string();
+        assert!(untrusted.contains("Sec-GPC: 1\r\n"));
+        assert!(!untrusted.contains("Sec-GPC: 0"));
+        assert!(!untrusted.contains("Sec-CH-UA"));
+        assert!(!untrusted.contains("Sec-Fetch-Site"));
+        assert!(!untrusted.contains("Sec-Fetch-Evil"));
+        assert!(!untrusted.contains("evil.example"));
+        assert!(untrusted.contains("Accept-Encoding: gzip, deflate\r\n"));
+        assert!(untrusted.contains("Accept-Language: en-US,en;q=0.9\r\n"));
+
+        let trusted = core::str::from_utf8(&encode_trusted_browser(&req, &u, None).unwrap()).unwrap().to_string();
+        assert!(trusted.contains("Sec-CH-UA: \"Chromium\";v=\"159\"\r\n"));
+        assert!(trusted.contains("Sec-CH-UA-Platform: \"Linux\"\r\n"));
+        assert!(trusted.contains("Sec-CH-UA-WoW64: ?0\r\n"));
+        assert!(trusted.contains("Sec-CH-UA-Form-Factors: \"Desktop\"\r\n"));
+        assert!(!trusted.contains("Sec-CH-UA-Custom"));
+        assert!(trusted.contains("Sec-Fetch-Site: none\r\n"));
+        assert!(trusted.contains("Sec-Fetch-Mode: navigate\r\n"));
+        assert!(trusted.contains("Sec-Fetch-Dest: document\r\n"));
+        assert!(trusted.contains("Sec-Fetch-User: ?1\r\n"));
+        assert!(!trusted.contains("Sec-Fetch-Evil"));
+        assert!(trusted.contains("Sec-GPC: 1\r\n"));
+        assert!(!trusted.contains("Sec-GPC: 0"));
+        assert!(!trusted.contains("Sec-WebSocket-Key"));
+        assert!(!trusted.contains("evil.example"));
+        assert!(!trusted.contains("Accept-Encoding: br"));
+        assert!(trusted.contains("User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36\r\n"));
+    }
+
+    #[test]
+    fn trusted_browser_encode_rejects_crlf_nul_and_ctl_bytes() {
+        let u = Url::parse("https://example.com/").unwrap();
+        for bad in [
+            "a\r\nInjected: 1",
+            "a\nb",
+            "a\0b",
+            "a\x01b",
+            "a\x0bb",
+            "a\x0cb",
+            "a\x1fb",
+            "a\x7fb",
+        ] {
+            let headers = &[("Sec-CH-UA", bad)];
+            let req = Request { headers, ..Request::get("") };
+            assert_eq!(encode_trusted_browser(&req, &u, None), Err(Error::Header), "value={bad:?}");
+        }
+        // Horizontal tab (0x09) remains valid per RFC 9110.
+        let ok = Request { headers: &[("Sec-CH-UA-Platform", "\"Linux\"\t")], ..Request::get("") };
+        assert!(encode_trusted_browser(&ok, &u, None).is_ok());
+    }
+}

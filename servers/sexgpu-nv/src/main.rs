@@ -148,6 +148,8 @@ mod nvk_submit;
 mod nvk_v3_fixture;
 #[cfg(any(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
 mod program_channel;
+#[cfg(feature = "organza-service")]
+mod organza_service;
 #[cfg(any(feature = "gpu-clean-release", feature = "nvk-program-service", feature = "nvk-resource-v2-plan", feature = "diagnostic-vram-alloc", feature = "diagnostic-vram-memlist", feature = "diagnostic-gsp-reload", feature = "diagnostic-sysmem-copy", feature = "diagnostic-compute-admission", feature = "diagnostic-compute-gr-child", feature = "diagnostic-compute-gr-fresh-c56f", feature = "diagnostic-hdmi-prepare", feature = "diagnostic-hdmi-scdc-readback", feature = "diagnostic-hdmi-i2c-402c-ports", feature = "diagnostic-hdmi-i2c-402c-read"))]
 mod vtd_guard;
 #[cfg(any(feature = "diagnostic-gsp-reload", feature = "diagnostic-copy-gsp-unload", feature = "gpu-clean-release"))]
@@ -172,7 +174,53 @@ use sex_gpu_nv::{chip::Chip, rpc::SystemInfo, Clock, Mmio};
 use sex_pdx::memory_region::{DMA_ADDRESS, QUERY_VIEW, READ, WRITE};
 use sex_pdx::nvidia_gpu as n;
 use sex_pdx::pci_command as c;
-use sex_pdx::serial_record as log;
+/// Every line also goes into LAST_WORDS, so park() can say again what stopped the
+/// run after a flood has pushed it out of the boot log (x17 v531).
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        last_words::keep(core::format_args!($($arg)*));
+        sex_pdx::write_serial_record(core::format_args!($($arg)*));
+    }};
+}
+
+mod last_words {
+    const LINES: usize = 6;
+    const BYTES: usize = 160;
+    static mut RING: [([u8; BYTES], usize); LINES] = [([0; BYTES], 0); LINES];
+    static mut NEXT: usize = 0;
+    struct Cut<'a>(&'a mut [u8; BYTES], usize);
+    impl core::fmt::Write for Cut<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() { if self.1 < BYTES { self.0[self.1] = b; self.1 += 1; } }
+            Ok(())
+        }
+    }
+    /// PD53 logs from one task: no lock needed.
+    pub(crate) fn keep(args: core::fmt::Arguments<'_>) {
+        unsafe {
+            let ring = &mut *core::ptr::addr_of_mut!(RING);
+            let k = NEXT % LINES;
+            NEXT = NEXT.wrapping_add(1);
+            let mut cut = Cut(&mut ring[k].0, 0);
+            let _ = core::fmt::write(&mut cut, args);
+            ring[k].1 = cut.1;
+        }
+    }
+    /// The last lines before a park, oldest first, each once.
+    pub(crate) fn say() {
+        unsafe {
+            let ring = &*core::ptr::addr_of!(RING);
+            let next = NEXT;
+            for i in 0..LINES {
+                let k = (next + i) % LINES;
+                let (bytes, len) = &ring[k];
+                if *len == 0 { continue; }
+                let text = core::str::from_utf8(&bytes[..*len]).unwrap_or("?");
+                sex_pdx::write_serial_record(core::format_args!("[nvidia.park] last={}", text));
+            }
+        }
+    }
+}
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // 4 MiB: each NVK lane boxes a PinTable with 4096 mappings (~180 KiB).
@@ -243,6 +291,7 @@ fn await_wake() -> c::LeaseState {
 static RELEASE_CALLER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn park() -> ! {
+    last_words::say();
     let caller = RELEASE_CALLER.swap(0, core::sync::atomic::Ordering::Relaxed);
     if caller != 0 {
         log!("[nvidia.release] answered=busy caller={} holding=1", caller);
@@ -367,7 +416,14 @@ fn reply_or_reject(message: sex_pdx::PdxMessage) {
     }
     // Hybrid graphics: a run that cannot unload GSP cleanly holds the GPU.
     if message.type_id == n::RELEASE_OP {
-        log!("[nvidia.release] answer=busy reason=build_or_state_holds_gpu");
+        // Once, then every 256th: a broker retrying fast must not flood the log.
+        static BUSY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let n = BUSY.fetch_add(1, Ordering::Relaxed);
+        if n % 256 == 0 {
+            sex_pdx::write_serial_record(core::format_args!(
+                "[nvidia.release] answer=busy reason=build_or_state_holds_gpu count={}", n + 1));
+            last_words::say();
+        }
         let _ = sex_pdx::pdx_reply(message.caller_pd, n::RELEASE_BUSY);
         return;
     }
@@ -875,6 +931,22 @@ pub extern "C" fn _start() -> ! {
         log!("[nvidia.gsp.failed] step=chip reason=unsupported boot0={:#010x}", boot0); park()
     };
     NVK_IDENTITY.store(n::nvk_identity_word(id.vendor, id.product, bars.bus, bars.devfn, chip.chipset), Ordering::Relaxed);
+    // A GPU powered on from D3cold runs its own firmware (GFW) devinit first; until
+    // it is done, PFB registers read reset values (x17 v516: WPR2 hi=0xe00 after a
+    // cold _ON, so the flush-page check refused a fresh card). Linux waits the same
+    // way before any use (nouveau devinit/tu102.c tu102_devinit_wait: 0x118128 bit 0,
+    // then 0x118234 low byte 0xff, up to ~2 s).
+    {
+        let began = sex_pdx::get_ticks();
+        let done = loop {
+            let ok = bar0.read(0x118128) & 1 != 0 && bar0.read(0x118234) & 0xff == 0xff;
+            if ok { break true; }
+            if sex_pdx::get_ticks().saturating_sub(began) > 2_500 { break false; }
+            sex_pdx::sys_yield();
+        };
+        log!("[nvidia.gfw] boot_done={} ms={} woken={}", done as u8, sex_pdx::get_ticks().saturating_sub(began),
+            WOKEN.load(Ordering::Relaxed) as u8);
+    }
     #[cfg(feature = "diagnostic-copy-elf-swap")]
     if chip.chipset == 0x174 {
         // The x17's FB-size register returned 0xbadf5108 for roughly one
@@ -1436,13 +1508,22 @@ fn release_when_asked(
             .ok();
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let _ = (info, vendor, product, bars, runtime_dma);
+            // Organza as an internal client of the NVK lane, with DMA from the tail's end.
+            #[cfg(feature = "organza-service")]
+            let mut organza = nvk_rt.as_deref_mut().and_then(|rt| organza_service::Organza::start(rt, &mut session, bar0));
             let request = serve_until_release(
                 &mut session,
                 bar0,
                 hotplug,
                 #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
                 nvk_rt.as_deref_mut(),
+                #[cfg(feature = "organza-service")]
+                organza.as_mut(),
             );
+            #[cfg(feature = "organza-service")]
+            if let (Some(o), Some(rt)) = (organza.as_mut(), nvk_rt.as_deref_mut()) {
+                o.close_rt(rt, &mut session, bar0);
+            }
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
             if let Some(mut rt) = nvk_rt {
                 rt.close_for_release(&mut session, bar0);
@@ -1468,6 +1549,8 @@ fn serve_until_release(
     hotplug: &mut [HdmiHotplug],
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     mut nvk_rt: Option<&mut program_channel::LiveNvkV3<'static>>,
+    #[cfg(feature = "organza-service")]
+    mut organza: Option<&mut organza_service::Organza>,
 ) -> sex_pdx::PdxMessage {
     log!("[nvidia.release] ready holds=0");
     // Same idle work as serve_rm_events (HDMI hot-plug reports included):
@@ -1481,6 +1564,11 @@ fn serve_until_release(
     }
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            // Display's frames for Organza (OP_FRAME / OP_FORGET).
+            #[cfg(feature = "organza-service")]
+            if let (Some(o), Some(rt)) = (organza.as_deref_mut(), nvk_rt.as_deref_mut()) {
+                if o.handle_rt(rt, session, bar0, &m) { continue; }
+            }
             if m.type_id == sex_pdx::power::OP_DEVICE_SLEEP && m.caller_pd == 0 {
                 let asleep = m.arg0 == 1;
                 #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]

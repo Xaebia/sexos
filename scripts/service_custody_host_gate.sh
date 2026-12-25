@@ -15,6 +15,10 @@ Path(sys.argv[1],'diskfs_constant.rs').write_text(line+'\n')
 PY
 rustc --edition=2021 --test tests/service_custody.rs -o "$TEST_DIR/custody"
 "$TEST_DIR/custody"
+# The pager drops a repeated exit hint read after the row began its next run.
+rustc --edition=2021 --test tests/sext_retire_hint.rs -o "$TEST_DIR/sext-retire-hint"
+"$TEST_DIR/sext-retire-hint"
+grep -q 'retire_hint::verdict(n.task_id,answer.map(|pool|(pool.task_id,pool.length)))' servers/sext/src/main.rs
 APP_RESOURCE_TEST_DIR="$TEST_DIR" rustc --edition=2021 --test tests/ramfs_retirement.rs -o "$TEST_DIR/ramfs"
 "$TEST_DIR/ramfs"
 python3 - "$TEST_DIR/history.rs" <<'PY'
@@ -25,7 +29,7 @@ Path(sys.argv[1]).write_text(s[s.index('const MAX_HISTORY:'):s.index('fn history
 assert 'msg.type_id==1 && msg.caller_pd==11' in s
 assert 'spindle_storage_sync' not in s and 'spindle_storage_settle' not in s
 assert 'STORAGE_PROBE.step(' in s and 'STORAGE_PROBE.close()' in s
-assert 'HISTORY_IO.step_at(hist,now,' in s and 'HISTORY_IO.receive(msg.arg0,hist)' in s  # now = this loop pass's get_ticks()
+assert 'HISTORY_IO.step_at(hist,now,' in s and 'HISTORY_IO.receive(msg.arg0,hist,' in s  # now = this loop pass's get_ticks()
 assert 'if !control{unsafe{HISTORY_IO.mark_dirty();}}' in s
 assert 'b"save"|b"load"|b"history-status"|b"history-cancel"|b"history-retry"' in s
 tr=Path('servers/sexfiles/src/trampoline.rs').read_text()
@@ -194,6 +198,10 @@ DISKFS_SECTOR_WRITE_SOURCE="$TEST_DIR/sector_write.rs" DOCUMENT_EXTENT_SOURCE="$
 "$TEST_DIR/document-extent" --test-threads=1
 rustc --edition=2021 --test tests/sexfiles_deferred.rs -o "$TEST_DIR/deferred"
 "$TEST_DIR/deferred"
+rustc --edition=2021 --test tests/sexfiles_replies.rs -o "$TEST_DIR/replies"
+"$TEST_DIR/replies"
+# The exit is acknowledged only after what the run was owed is gone.
+grep -q 'fs_service::forget_replies(notice.target_pd)' servers/sexfiles/src/trampoline.rs
 python3 - "$TEST_DIR" <<'PYSTAMP'
 from pathlib import Path
 import subprocess,sys

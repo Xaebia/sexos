@@ -255,6 +255,7 @@ pub extern "C" fn trampoline_main() {
             if let Some((notice,acked))=app_custody.receive(&mut sex_pdx::app_lifecycle::KernelAuthority,
                 msg.type_id,msg.caller_pd as u64,[msg.arg0,msg.arg1,msg.arg2],|notice| {
                     assert!(crate::restricted_io::retire(sex_pdx::restricted_helper::Subject{pd:notice.target_pd,task:notice.task_id}),"RESTRICTED_RETIRE_SCRUB");
+                    crate::fs_service::forget_replies(notice.target_pd);
                     history.retire(notice.target_pd);probes.retire(notice.target_pd);
                     crate::recording_runtime::retire(notice.target_pd,notice.task_id);
                     assert!(documents.retire(notice.target_pd,&mut vfs::DocumentBackend),"DOCUMENT_SNAPSHOT_RETIRE_SCRUB");
@@ -386,7 +387,7 @@ pub extern "C" fn trampoline_main() {
             // The terminal on the desktop is up and asking for its history: a system on
             // trial after an update has started well enough to keep.
             if crate::spindle_history::live(caller) { crate::updater::on_healthy(); }
-            if let Some(value)=history.handle(&vfs::RAMFS,caller,crate::spindle_history::live(caller),msg.arg0,msg.arg1,msg.arg2,&mut durable_history){reply_fast_direct!(caller,value);}
+            if let Some(value)=history.handle(&vfs::RAMFS,caller,crate::spindle_history::live(caller),msg.arg0,msg.arg1,msg.arg2,&mut durable_history,crate::spindle_history::page(caller)){reply_fast_direct!(caller,value);}
             continue;
         }
 
