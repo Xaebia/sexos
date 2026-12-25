@@ -36,7 +36,10 @@ def run_cli(*args: str) -> tuple[int, str, str]:
     out = io.StringIO()
     err = io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
-        rc = pg.main(list(args))
+        try:
+            rc = pg.main(list(args))
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 2
     return rc, out.getvalue(), err.getvalue()
 
 
@@ -211,7 +214,10 @@ class PreflightGuardTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0, out)
         data = json.loads(out)
-        self.assertEqual([g["id"] for g in data["gates"]], ["py_compile", "unittest:test_helper"])
+        self.assertEqual(
+            [g["id"] for g in data["gates"]],
+            ["py_compile", "unittest:scripts/tests/test_helper.py"],
+        )
         self.assertTrue(all(g["status"] == "pass" for g in data["gates"]))
         self.assertTrue(data["summary"]["ok"])
 
@@ -231,10 +237,20 @@ class PreflightGuardTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         data = json.loads(out)
         ids = [g["id"] for g in data["gates"]]
-        self.assertEqual(ids, ["no_per_process_tables_gate", "rustc_test:smoke_check"])
+        self.assertEqual(ids, ["no_per_process_tables_gate", "rustc_test:tests/smoke_check.rs"])
         self.assertEqual(
-            data["gates"][1]["command"][:7],
-            ["rustc", "-O", "-C", "overflow-checks=on", "-D", "warnings", "--test"],
+            data["gates"][1]["command"][:9],
+            [
+                "rustc",
+                "--edition=2021",
+                "--crate-name",
+                "smoke_check",
+                "-O",
+                "-C",
+                "overflow-checks=on",
+                "-D",
+                "warnings",
+            ],
         )
 
         # Non-virtual workspace must omit rustc_test
@@ -418,18 +434,30 @@ class PreflightGuardTests(unittest.TestCase):
 
     def test_invalid_cli_arguments_rejected_with_exit_2(self) -> None:
         self.setup_standard_repo()
+        blocker_file = write_file(self.root, "not_a_dir", "x")
         for bad_args in (
             ("--repo-root", str(self.root), "--files", "--timeout", "0"),
             ("--repo-root", str(self.root), "--files", "--timeout", "-1.5"),
             ("--repo-root", str(self.root), "--files", "--timeout", "nan"),
+            ("--repo-root", str(self.root), "--files", "--timeout", "inf"),
+            ("--repo-root", str(self.root), "--files", "--timeout=-inf"),
             ("--repo-root", str(self.root), "--files", "--output", ""),
             ("--repo-root", str(self.root), "--files", "--output", "   "),
+            ("--repo-root", str(self.root), "--files", "--output", str(self.root)),
+            ("--repo-root", str(self.root), "--files", "--output", str(blocker_file / "out.json")),
             ("--repo-root", str(self.root), "--files", "--dry-run", "--run"),
             ("--repo-root", str(self.root / "nonexistent"), "--files"),
+            ("--repo-root", str(self.root), "--base=-p", "--json"),
+            ("--repo-root", str(self.root), "--base=--output=/tmp/evil", "--json"),
+            ("--repo-root", str(self.root), "--base", "bad\x00ref", "--json"),
+            ("--repo-root", str(self.root), "--files", "../../etc/passwd"),
+            ("--repo-root", str(self.root), "--files", "a/../b.rs"),
+            ("--repo-root", str(self.root), "--files", "/tmp/evil.rs"),
+            ("--repo-root", str(self.root), "--files", "scripts/bad\x00.py"),
         ):
-            rc, _, err = run_cli(*bad_args)
+            rc, out, err = run_cli(*bad_args)
             self.assertEqual(rc, 2, f"expected exit 2 for {bad_args}, got {rc}")
-            self.assertTrue(err.strip())
+            self.assertTrue((err or out).strip())
 
     def test_git_diff_discovery_and_nonzero_git_exit(self) -> None:
         self.init_git_repo()
@@ -527,13 +555,15 @@ class PreflightGuardTests(unittest.TestCase):
     def test_rustc_test_run_uses_and_cleans_temp_binary_path(self) -> None:
         self.setup_standard_repo(virtual=True)
         write_file(self.root, "tests/smoke_check.rs", "#[test] fn ok() {}\n")
-        seen_out: list[Path] = []
+        seen_calls: list[list[str]] = []
 
         def fake_run(argv, **kwargs):
-            out_path = Path(argv[argv.index("-o") + 1])
-            seen_out.append(out_path)
-            out_path.write_bytes(b"bin")
-            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b"ok\n", stderr=b"")
+            seen_calls.append(list(argv))
+            if argv[0] == "rustc":
+                out_path = Path(argv[argv.index("-o") + 1])
+                out_path.write_bytes(b"bin")
+                return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b"compiled\n", stderr=b"")
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b"test ok\n", stderr=b"")
 
         gates = pg.plan_gates(
             self.root,
@@ -545,8 +575,194 @@ class PreflightGuardTests(unittest.TestCase):
         with mock.patch.object(pg.subprocess, "run", side_effect=fake_run):
             pg.execute_gates(self.root, rustc_gates, timeout_s=5.0, fail_fast=False)
         self.assertEqual(rustc_gates[0].status, "pass")
-        self.assertEqual(len(seen_out), 1)
-        self.assertFalse(seen_out[0].parent.exists())
+        self.assertEqual(len(seen_calls), 2)
+        out_path = Path(seen_calls[0][seen_calls[0].index("-o") + 1])
+        self.assertEqual(seen_calls[1], [str(out_path)])
+        self.assertIn("test ok", rustc_gates[0].stdout_tail)
+        self.assertFalse(out_path.parent.exists())
+
+    def test_real_rustc_test_pass_fail_compile_error_and_cleanup(self) -> None:
+        import shutil
+        if shutil.which("rustc") is None:
+            self.skipTest("rustc not installed")
+        self.setup_standard_repo(virtual=True)
+        write_file(
+            self.root,
+            "tests/real_pass.rs",
+            "#[test]\nfn edition_2021_works() { assert_eq!(i32::try_from(7u8), Ok(7)); }\n",
+        )
+        write_file(
+            self.root,
+            "tests/real_fail.rs",
+            "#[test]\nfn boom() { assert_eq!(1, 2, \"expected failure\"); }\n",
+        )
+        write_file(
+            self.root,
+            "tests/compile_err.rs",
+            "fn broken() { let x: u32 = \"not_a_number\"; }\n",
+        )
+        write_file(
+            self.root,
+            "tests/my test.rs",
+            "#[test]\nfn spaces_ok() { assert_eq!(2 + 2, 4); }\n",
+        )
+        write_file(
+            self.root,
+            "tests/-dash.rs",
+            "#[test]\nfn dash_ok() { assert!(true); }\n",
+        )
+
+        created_dirs: list[Path] = []
+        orig_tmpdir = pg.tempfile.TemporaryDirectory
+
+        def tracked_tmpdir(*args, **kwargs):
+            td = orig_tmpdir(*args, **kwargs)
+            created_dirs.append(Path(td.name))
+            return td
+
+        with mock.patch.object(pg.tempfile, "TemporaryDirectory", side_effect=tracked_tmpdir):
+            rc, out, err = run_cli(
+                "--repo-root",
+                str(self.root),
+                "--files",
+                "tests/real_pass.rs",
+                "tests/real_fail.rs",
+                "tests/compile_err.rs",
+                "tests/my test.rs",
+                "tests/-dash.rs",
+                "--run",
+                "--json",
+            )
+        self.assertEqual(rc, 1, err)
+        by_id = {g["id"]: g for g in json.loads(out)["gates"]}
+        self.assertEqual(by_id["rustc_test:tests/real_pass.rs"]["status"], "pass")
+        self.assertEqual(by_id["rustc_test:tests/my test.rs"]["status"], "pass")
+        self.assertEqual(by_id["rustc_test:tests/-dash.rs"]["status"], "pass")
+        self.assertEqual(by_id["rustc_test:tests/real_fail.rs"]["status"], "fail")
+        self.assertNotEqual(by_id["rustc_test:tests/real_fail.rs"]["exit_code"], 0)
+        self.assertIn("expected failure", by_id["rustc_test:tests/real_fail.rs"]["stdout_tail"])
+        self.assertEqual(by_id["rustc_test:tests/compile_err.rs"]["status"], "fail")
+        self.assertEqual(len(created_dirs), 5)
+        for d in created_dirs:
+            self.assertFalse(d.exists(), f"temp dir leaked: {d}")
+
+    def test_git_diff_uses_end_of_options_and_double_dash(self) -> None:
+        self.setup_standard_repo()
+        captured: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            captured.append(list(argv))
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(pg.subprocess, "run", side_effect=fake_run):
+            rc, _, err = run_cli(
+                "--repo-root", str(self.root), "--base", "origin/master", "--dry-run", "--json"
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            captured[0],
+            ["git", "diff", "--name-only", "-z", "--end-of-options", "origin/master...HEAD", "--"],
+        )
+
+    def test_unittest_gate_id_full_path_and_guardrails_dedupe(self) -> None:
+        self.setup_standard_repo()
+        write_file(self.root, "scripts/tests/test_dup.py", "import unittest\n")
+        write_file(self.root, "scripts/tests/sub/test_dup.py", "import unittest\n")
+        rc, out, _ = run_cli(
+            "--repo-root",
+            str(self.root),
+            "--files",
+            "kernel/src/main.rs",
+            "scripts/tests/test_kernel_design_guardrails.py",
+            "scripts/tests/test_dup.py",
+            "scripts/tests/sub/test_dup.py",
+            "--dry-run",
+            "--json",
+        )
+        self.assertEqual(rc, 0)
+        ids = [g["id"] for g in json.loads(out)["gates"]]
+        self.assertIn("kernel_design_guardrails", ids)
+        self.assertNotIn("unittest:scripts/tests/test_kernel_design_guardrails.py", ids)
+        self.assertIn("unittest:scripts/tests/test_dup.py", ids)
+        self.assertIn("unittest:scripts/tests/sub/test_dup.py", ids)
+
+    def test_kernel_budget_rejects_nan_inf_float_and_bool(self) -> None:
+        self.setup_standard_repo()
+        for name, body in (
+            ("nan.toml", 'change = nan\nreason = "x"\n'),
+            ("inf.toml", 'change = inf\nreason = "x"\n'),
+            ("neginf.toml", 'change = -inf\nreason = "x"\n'),
+            ("float.toml", 'change = 1.5\nreason = "x"\n'),
+            ("bool.toml", 'change = true\nreason = "x"\n'),
+        ):
+            write_file(self.root, f"spec/kernel_budget/{name}", body)
+        rc, out, _ = run_cli(
+            "--repo-root",
+            str(self.root),
+            "--files",
+            "spec/kernel_budget/nan.toml",
+            "spec/kernel_budget/inf.toml",
+            "spec/kernel_budget/neginf.toml",
+            "spec/kernel_budget/float.toml",
+            "spec/kernel_budget/bool.toml",
+            "--dry-run",
+            "--json",
+        )
+        self.assertEqual(rc, 1)
+        findings = json.loads(out)["policy_findings"]
+        self.assertEqual(len(findings), 5)
+        for f in findings:
+            self.assertEqual(f["id"], "kernel_budget_invalid")
+            self.assertEqual(f["severity"], "error")
+
+    def test_non_utf8_unittest_preserves_raw_argv_and_no_json_surrogates(self) -> None:
+        self.setup_standard_repo()
+        raw_name = b"scripts/tests/test_\xffbad.py"
+        raw_rel = os.fsdecode(raw_name)
+        raw_path = self.root / raw_rel
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        orig_is_file = Path.is_file
+        try:
+            raw_path.write_text("import unittest\n", encoding="utf-8")
+            is_file_ctx = mock.patch.object(Path, "is_file", orig_is_file)
+        except OSError:
+            # macOS APFS rejects raw non-UTF-8 bytes in filenames (EILSEQ); simulate existence.
+            raw_path_resolved = self.root.resolve() / raw_rel
+            expected = {os.fspath(raw_path), os.fspath(raw_path_resolved)}
+            is_file_ctx = mock.patch.object(
+                Path,
+                "is_file",
+                lambda p: True if os.fspath(p) in expected else orig_is_file(p),
+            )
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["git"], returncode=0, stdout=raw_name + b"\x00", stderr=b""
+        )
+        with is_file_ctx, mock.patch.object(pg.subprocess, "run", return_value=fake_proc):
+            rc, out, err = run_cli(
+                "--repo-root",
+                str(self.root),
+                "--base",
+                "origin/\udcffmaster",
+                "--dry-run",
+                "--json",
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(any(0xD800 <= ord(ch) <= 0xDFFF for ch in out))
+            self.assertNotIn("\\udc", out.lower())
+            data = json.loads(out)
+            self.assertIn("\\xff", data["base"])
+            unit_gates = [g for g in data["gates"] if g["kind"] == "python_test"]
+            self.assertEqual(len(unit_gates), 1)
+
+            # Verify plan_gates keeps exact OS raw path in _argv and _script_path_raw
+            entries = [pg.decode_git_path(raw_name)]
+            planned = pg.plan_gates(self.root, [e for e in entries if e is not None], [])
+            ug = next(g for g in planned if g.kind == "python_test")
+            self.assertEqual(ug.effective_script_path(), raw_rel)
+            self.assertEqual(ug.effective_argv()[3], raw_rel)
+            # Execute check against non-UTF-8 file must not report missing_script
+            self.assertTrue((self.root / ug.effective_script_path()).is_file())
 
 
 if __name__ == "__main__":

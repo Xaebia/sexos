@@ -39,6 +39,7 @@ DEFAULT_BASE = "origin/master"
 DEFAULT_TIMEOUT_S = 300.0
 OUTPUT_TAIL_BYTES = 64 * 1024
 UNSAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+UNSAFE_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class GateSpec:
     env: dict[str, str] = field(default_factory=dict)
     reasons: list[str] = field(default_factory=list)
     script_path: str | None = None
+    _script_path_raw: str | None = field(default=None, repr=False)
     temp_binary_slot: int | None = None
     _argv: list[str] = field(default_factory=list, repr=False)
 
@@ -73,6 +75,9 @@ class GateSpec:
 
     def effective_argv(self) -> list[str]:
         return self._argv if self._argv else self.command
+
+    def effective_script_path(self) -> str | None:
+        return self._script_path_raw if self._script_path_raw is not None else self.script_path
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,6 +173,27 @@ def sanitize_stem(name: str) -> str:
     return cleaned or "test"
 
 
+def sanitize_crate_name(name: str) -> str:
+    """Return a valid Rust identifier suitable for `rustc --crate-name`."""
+    cleaned = UNSAFE_IDENT_RE.sub("_", name).strip("_")
+    if not cleaned:
+        return "preflight_test"
+    if cleaned[0].isdigit():
+        return f"t_{cleaned}"
+    return cleaned
+
+
+def sanitize_for_json(text: str) -> str:
+    """Ensure no unpaired surrogateescape code points reach JSON output."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="surrogateescape").decode(
+            "utf-8", errors="backslashreplace"
+        )
+
+
 def decode_tail(data: bytes | str | None, limit: int = OUTPUT_TAIL_BYTES) -> str:
     """Return the last `limit` bytes decoded safely as strict UTF-8."""
     if not data:
@@ -220,10 +246,14 @@ def is_crate_in_workspace(crate_rel: str, root_cargo: dict[str, Any] | None) -> 
 
 
 def get_changed_files_from_git(repo_root: Path, base: str, timeout_s: float) -> list[ChangedEntry]:
-    """Read changed files via `git diff --name-only -z <base>...HEAD`."""
+    """Read changed files via `git diff --name-only -z --end-of-options <base>...HEAD --`."""
     if not base or not base.strip():
         raise GuardError("--base must not be empty")
-    argv = ["git", "diff", "--name-only", "-z", f"{base}...HEAD"]
+    if "\x00" in base:
+        raise GuardError("--base must not contain NUL bytes")
+    if base.startswith("-"):
+        raise GuardError(f"--base must not start with '-': {sanitize_for_json(base)!r}")
+    argv = ["git", "diff", "--name-only", "-z", "--end-of-options", f"{base}...HEAD", "--"]
     try:
         proc = subprocess.run(
             argv,
@@ -242,7 +272,8 @@ def get_changed_files_from_git(repo_root: Path, base: str, timeout_s: float) -> 
     if proc.returncode != 0:
         err = decode_tail(proc.stderr, limit=2048).strip()
         raise GuardError(
-            f"git diff failed (exit {proc.returncode}) for base {base!r}: {err or 'no stderr'}"
+            f"git diff failed (exit {proc.returncode}) for base "
+            f"{sanitize_for_json(base)!r}: {err or 'no stderr'}"
         )
 
     entries: list[ChangedEntry] = []
@@ -254,12 +285,23 @@ def get_changed_files_from_git(repo_root: Path, base: str, timeout_s: float) -> 
 
 
 def get_changed_files_from_args(raw_files: list[str]) -> list[ChangedEntry]:
-    """Normalize explicit `--files` entries."""
+    """Validate and normalize explicit `--files` entries."""
     entries: list[ChangedEntry] = []
     for item in raw_files:
+        safe_item = sanitize_for_json(item)
+        if "\x00" in item:
+            raise GuardError(f"--files entry must not contain NUL bytes: {safe_item!r}")
+        if item.startswith("/") or os.path.isabs(item):
+            raise GuardError(f"--files entry must be a relative path: {safe_item!r}")
+        if any(seg == ".." for seg in item.split("/")):
+            raise GuardError(f"--files entry must not contain '..' traversal: {safe_item!r}")
         raw_bytes = os.fsencode(item)
         entry = decode_git_path(raw_bytes)
         if entry is not None:
+            if entry.display_path.startswith("/") or any(
+                seg == ".." for seg in entry.display_path.split("/")
+            ):
+                raise GuardError(f"--files entry escapes repository root: {entry.display_path!r}")
             entries.append(entry)
     return dedupe_entries(entries)
 
@@ -333,13 +375,16 @@ def evaluate_policies(
                 continue
 
             change = data.get("change")
-            if isinstance(change, bool) or not isinstance(change, (int, float)):
+            if isinstance(change, bool) or not isinstance(change, int):
                 findings.append(
                     PolicyFinding(
                         id="kernel_budget_invalid",
-                        severity=default_sev,
+                        severity="error",
                         path=p,
-                        message="spec/kernel_budget entry missing numeric 'change' field",
+                        message=(
+                            "spec/kernel_budget entry must have a finite integer 'change' field "
+                            f"(got {type(change).__name__}: {change!r})"
+                        ),
                     )
                 )
             elif change > 0:
@@ -397,6 +442,7 @@ def plan_gates(
     crate_reasons: dict[str, list[str]] = {}
     py_entries: list[ChangedEntry] = []
     unittest_reasons: dict[str, list[str]] = {}
+    unittest_raw_paths: dict[str, str] = {}
     rustc_test_entries: dict[str, ChangedEntry] = {}
 
     for entry in entries:
@@ -430,6 +476,7 @@ def plan_gates(
                 test_raw = test_rel
             if (repo_root / test_raw).is_file():
                 unittest_reasons.setdefault(test_rel, []).append(p)
+                unittest_raw_paths.setdefault(test_rel, test_raw)
 
         if len(parts) == 2 and parts[0] == "tests" and parts[1].endswith(".rs"):
             if (repo_root / entry.raw_path).is_file():
@@ -561,17 +608,25 @@ def plan_gates(
             )
         )
 
-    # 6. Matching Python unit tests
+    # 6. Matching Python unit tests (keyed on full normalized path; deduplicated vs guardrails)
     for test_rel in sorted(unittest_reasons):
-        test_stem = Path(test_rel).stem
+        if (
+            test_rel == "scripts/tests/test_kernel_design_guardrails.py"
+            and "kernel_design_guardrails" in seen_ids
+        ):
+            continue
+        test_raw = unittest_raw_paths[test_rel]
         display_cmd = [sys.executable, "-m", "unittest", test_rel, "-v"]
+        raw_argv = [sys.executable, "-m", "unittest", test_raw, "-v"]
         add_gate(
             GateSpec(
-                id=f"unittest:{test_stem}",
+                id=f"unittest:{test_rel}",
                 kind="python_test",
                 command=display_cmd,
                 reasons=sorted(set(unittest_reasons[test_rel])),
                 script_path=test_rel,
+                _script_path_raw=test_raw,
+                _argv=raw_argv,
             )
         )
 
@@ -581,9 +636,13 @@ def plan_gates(
             entry = rustc_test_entries[test_rel]
             stem = Path(test_rel).stem
             safe_stem = sanitize_stem(stem)
+            crate_name = sanitize_crate_name(stem)
             out_placeholder = f"/tmp/sexos-preflight-{safe_stem}"
             display_cmd = [
                 "rustc",
+                "--edition=2021",
+                "--crate-name",
+                crate_name,
                 "-O",
                 "-C",
                 "overflow-checks=on",
@@ -596,6 +655,9 @@ def plan_gates(
             ]
             raw_argv = [
                 "rustc",
+                "--edition=2021",
+                "--crate-name",
+                crate_name,
                 "-O",
                 "-C",
                 "overflow-checks=on",
@@ -608,7 +670,7 @@ def plan_gates(
             ]
             add_gate(
                 GateSpec(
-                    id=f"rustc_test:{stem}",
+                    id=f"rustc_test:{test_rel}",
                     kind="rustc_test",
                     command=display_cmd,
                     reasons=[test_rel],
@@ -647,11 +709,12 @@ def execute_gates(
             gate.note = "fail_fast"
             continue
 
-        if gate.script_path is not None and not (repo_root / gate.script_path).is_file():
+        effective_script = gate.effective_script_path()
+        if effective_script is not None and not (repo_root / effective_script).is_file():
             gate.status = "missing_script"
             gate.exit_code = 127
             gate.elapsed_ms = 0.0
-            gate.note = f"missing script: {gate.script_path}"
+            gate.note = f"missing script: {gate.script_path or sanitize_for_json(effective_script)}"
             if fail_fast:
                 aborted = True
             continue
@@ -662,9 +725,11 @@ def execute_gates(
 
         tmpdir_ctx: tempfile.TemporaryDirectory[str] | None = None
         try:
+            bin_path: str | None = None
             if gate.temp_binary_slot is not None:
                 tmpdir_ctx = tempfile.TemporaryDirectory(prefix="sexos-preflight-")
-                argv[gate.temp_binary_slot] = str(Path(tmpdir_ctx.name) / "test_bin")
+                bin_path = str(Path(tmpdir_ctx.name) / "test_bin")
+                argv[gate.temp_binary_slot] = bin_path
 
             proc = subprocess.run(
                 argv,
@@ -674,12 +739,40 @@ def execute_gates(
                 timeout=timeout_s,
                 shell=False,
             )
+            stdout_buf = proc.stdout or b""
+            stderr_buf = proc.stderr or b""
+            rc = proc.returncode
+
+            if gate.kind == "rustc_test" and rc == 0 and bin_path is not None:
+                elapsed_s = (time.monotonic_ns() - start_ns) / 1_000_000_000.0
+                remaining_s = timeout_s - elapsed_s
+                if remaining_s <= 0:
+                    raise subprocess.TimeoutExpired(
+                        cmd=[bin_path],
+                        timeout=timeout_s,
+                        output=stdout_buf,
+                        stderr=stderr_buf,
+                    )
+                test_proc = subprocess.run(
+                    [bin_path],
+                    cwd=repo_root,
+                    env=env,
+                    capture_output=True,
+                    timeout=remaining_s,
+                    shell=False,
+                )
+                if test_proc.stdout:
+                    stdout_buf = (stdout_buf + b"\n" if stdout_buf else b"") + test_proc.stdout
+                if test_proc.stderr:
+                    stderr_buf = (stderr_buf + b"\n" if stderr_buf else b"") + test_proc.stderr
+                rc = test_proc.returncode
+
             elapsed_ms = round((time.monotonic_ns() - start_ns) / 1_000_000.0, 3)
             gate.elapsed_ms = elapsed_ms if math.isfinite(elapsed_ms) else 0.0
-            gate.exit_code = proc.returncode
-            gate.stdout_tail = decode_tail(proc.stdout)
-            gate.stderr_tail = decode_tail(proc.stderr)
-            gate.status = "pass" if proc.returncode == 0 else "fail"
+            gate.exit_code = rc
+            gate.stdout_tail = decode_tail(stdout_buf)
+            gate.stderr_tail = decode_tail(stderr_buf)
+            gate.status = "pass" if rc == 0 else "fail"
         except subprocess.TimeoutExpired as exc:
             elapsed_ms = round((time.monotonic_ns() - start_ns) / 1_000_000.0, 3)
             gate.elapsed_ms = elapsed_ms if math.isfinite(elapsed_ms) else timeout_s * 1000.0
@@ -694,14 +787,14 @@ def execute_gates(
             gate.exit_code = 127
             gate.stderr_tail = decode_tail(str(exc))
             gate.status = "missing_tool"
-            gate.note = f"executable not found: {argv[0]}"
+            gate.note = f"executable not found: {sanitize_for_json(argv[0])}"
         except OSError as exc:
             elapsed_ms = round((time.monotonic_ns() - start_ns) / 1_000_000.0, 3)
             gate.elapsed_ms = elapsed_ms if math.isfinite(elapsed_ms) else 0.0
             gate.exit_code = 126
             gate.stderr_tail = decode_tail(str(exc))
             gate.status = "error"
-            gate.note = str(exc)
+            gate.note = sanitize_for_json(str(exc))
         finally:
             if tmpdir_ctx is not None:
                 tmpdir_ctx.cleanup()
@@ -734,8 +827,8 @@ def build_report(
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
-        "repo_root": str(repo_root),
-        "base": base,
+        "repo_root": sanitize_for_json(str(repo_root)),
+        "base": sanitize_for_json(base),
         "source": source,
         "changed_files": [e.display_path for e in entries],
         "gates": [g.to_dict() for g in gates],
@@ -857,10 +950,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def emit_error(msg: str, json_output: bool) -> int:
+    safe_msg = sanitize_for_json(msg)
     if json_output:
-        sys.stdout.write(render_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": msg}))
+        sys.stdout.write(render_json({"schema_version": SCHEMA_VERSION, "ok": False, "error": safe_msg}))
     else:
-        sys.stderr.write(f"error: {msg}\n")
+        sys.stderr.write(f"error: {safe_msg}\n")
     return 2
 
 
