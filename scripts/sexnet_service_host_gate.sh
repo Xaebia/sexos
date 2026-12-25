@@ -39,7 +39,7 @@ for name in ['nic_lease','bar_lease','pci_view']:
 Path(sys.argv[2]).write_text('\n'.join(parts))
 s=(root/'kernel/src/devmgr.rs').read_text();a=s.index('fn nic_lease(');part=s[a:s.index('\n}\n',a)]
 # The slot is chosen free before any lease is built; the BAR view precedes the grant.
-assert s.index('pd.find_capability(entry.slot as u32).is_none()')<s.index('Lease::Nic => nic_lease(')
+assert s.index('pd.find_capability(s as u32).is_some()')<s.index('!taken(entry.slot)')<s.index('Lease::Nic => nic_lease(')
 assert part.index('crate::boot_memory::nic_lease(')<part.index('pd.grant_capability(')
 assert 'cap(dev, Some(view), 'in part
 PYMEM

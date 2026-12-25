@@ -24,6 +24,7 @@
 //! service the GPU stays in D3hot, which every PCI device must accept.
 
 use super::acpi::stall_us;
+use super::pci::PciDevice;
 use crate::pci_power::Hw;
 use crate::serial_println;
 use alloc::string::String;
@@ -34,14 +35,6 @@ use sex_pdx::power as w;
 
 fn rd(b: Bdf, at: u16) -> u32 { Hw.read(b, at) }
 fn exists(b: Bdf) -> bool { sex_pcipm::exists(&mut Hw, b) }
-
-fn is_bridge(b: Bdf) -> bool { (rd(b, 0x0C) >> 16) & 0x7F == 1 }
-fn secondary_bus(b: Bdf) -> u8 { (rd(b, 0x18) >> 8) as u8 }
-fn functions(bus: u8, dev: u8) -> Vec<Bdf> {
-    if !exists(Bdf { bus, dev, func: 0 }) { return Vec::new(); }
-    let multi = (rd(Bdf { bus, dev, func: 0 }, 0x0C) >> 16) & 0x80 != 0;
-    (0..if multi { 8 } else { 1 }).map(|func| Bdf { bus, dev, func }).filter(|b| exists(*b)).collect()
-}
 
 /// Is physical address `pa` inside the memory a bridge forwards to its secondary side?
 fn bridge_forwards(b: Bdf, pa: u64) -> bool {
@@ -84,6 +77,8 @@ struct Off {
     gpu: Bdf,
     vendor: u16,
     device: u16,
+    /// All functions in the GPU's slot, recorded from the boot PCI census.
+    funcs: Vec<Bdf>,
     /// The bridges above the GPU, root port first.
     chain: Vec<Bdf>,
     port: Bdf,
@@ -98,73 +93,64 @@ struct Off {
 }
 static OFF: spin::Mutex<Vec<Off>> = spin::Mutex::new(Vec::new());
 
-struct Found { at: Bdf, vendor: u16, device: u16, class: u16 }
-/// Config space, read only: the HAL's enumeration also runs boot NIC diagnostics.
-fn scan() -> Vec<Found> {
-    let mut out = Vec::new();
-    for (bus, dev, func, id) in crate::hal::pci::present_functions() {
-        let at = Bdf { bus, dev, func };
-        out.push(Found { at, vendor: id as u16, device: (id >> 16) as u16, class: (rd(at, 0x08) >> 16) as u16 });
+/// Upstream segment-0 PCI-to-PCI bridges above `bus`, root port first.
+pub(crate) fn bridges(devices: &[PciDevice], mut bus: u8) -> Vec<Bdf> {
+    let mut chain = Vec::new();
+    while bus != 0 && chain.len() < 8 {
+        let up = devices.iter().find(|b| b.ecam == 0 && b.class_id == 0x06 && b.subclass_id == 0x04 && b.bus != bus && (b.read_u32(0x0C) >> 16) & 0x7F == 1 && (b.read_u32(0x18) >> 8) as u8 == bus);
+        let Some(b) = up else { break };
+        chain.insert(0, Bdf::new(b.bus, b.dev, b.func));
+        bus = b.bus;
     }
-    out
+    chain
 }
 
-
-/// BOOT: find discrete GPUs and park the ones nothing will drive in D3hot.
+/// BOOT: find discrete GPUs from the single PCI census and queue the ones nothing will
+/// drive for D3hot in the shared parallel power barrier.
 /// `nvidia_driven`: the boot entry started `sexgpu-nv`, which boots NVIDIA GPUs
 /// itself; those stay powered for it.
-pub fn init(nvidia_driven: bool) {
+pub fn plan(devices: &[PciDevice], nvidia_driven: bool) -> Vec<pm::Entry> {
     // `CMDLINE=gpu=dormant`: the driver runs but waits to be woken, so the GPU starts parked.
     let nvidia_driven = nvidia_driven && !crate::boot_option("gpu=dormant");
-    let Some(hhdm) = crate::HHDM_REQUEST.response().map(|r| r.offset) else { return };
+    let Some(hhdm) = crate::HHDM_REQUEST.response().map(|r| r.offset) else { return Vec::new() };
     let fb = crate::FB_REQUEST.response().and_then(|r| r.framebuffers().iter().next().map(|f| (f.address() as u64).wrapping_sub(hhdm)));
-    let all = scan();
-    for d in all.iter().filter(|d| d.class >> 8 == 0x03 && d.at.func == 0) {
-        let gpu = d.at;
-        let name = w::gpu_product(d.vendor, d.device);
-        let chip = if d.vendor == 0x10DE { nvidia_chip(gpu, hhdm) } else { None };
-        serial_println!("[gpu.found] at={} vendor={:04x} device={:04x} class={:04x} name=\"{}\" chip={}", gpu, d.vendor, d.device, d.class,
+    let mut power = Vec::new();
+    for d in devices.iter().filter(|d| d.ecam == 0 && d.class_id == 0x03 && d.func == 0) {
+        let gpu = Bdf::new(d.bus, d.dev, d.func);
+        let class = ((d.class_id as u16) << 8) | d.subclass_id as u16;
+        let name = w::gpu_product(d.vendor_id, d.device_id);
+        let chip = if d.vendor_id == 0x10DE { nvidia_chip(gpu, hhdm) } else { None };
+        serial_println!("[gpu.found] at={} vendor={:04x} device={:04x} class={:04x} name=\"{}\" chip={}", gpu, d.vendor_id, d.device_id, class,
             name, chip.map_or(String::from("unread"), |(c, l)| alloc::format!("{}:{:#x}", l, c)));
-        // The bridges above it, root port first.
-        let mut chain = Vec::new();
-        let mut bus = gpu.bus;
-        while chain.len() < 8 {
-            let Some(up) = all.iter().find(|b| b.class == 0x0604 && is_bridge(b.at) && secondary_bus(b.at) == bus).map(|b| b.at) else { break };
-            chain.insert(0, up);
-            bus = up.bus;
-        }
+        let chain = bridges(devices, gpu.bus);
         if chain.is_empty() { serial_println!("[gpu.power] at={} action=keep reason=integrated", gpu); continue; }
         if crate::safe_start() { serial_println!("[gpu.power] at={} action=keep reason=safe_start", gpu); continue; }
         let port = *chain.last().unwrap();
         if let Some(pa) = fb.filter(|pa| bridge_forwards(port, *pa)) {
             serial_println!("[gpu.power] at={} action=keep reason=boot_framebuffer fb={:#x}", gpu, pa); continue;
         }
-        let port_alone = (0..32u8).all(|dev| dev == gpu.dev || !exists(Bdf { bus: gpu.bus, dev, func: 0 }));
-        let mut off = Off { gpu, vendor: d.vendor, device: d.device, chain, port, port_alone, port_d3: false,
-            saved: Vec::new(), port_saved: None, cold: false, on: true };
+        let port_alone = devices.iter().all(|x| x.ecam != 0 || x.bus != gpu.bus || x.dev == gpu.dev);
+        let funcs = devices.iter().filter(|x| x.ecam == 0 && x.bus == gpu.bus && x.dev == gpu.dev).map(|x| Bdf::new(x.bus, x.dev, x.func)).collect();
+        let mut off = Off { gpu, vendor: d.vendor_id, device: d.device_id, funcs, chain, port, port_alone, port_d3: false, saved: Vec::new(), port_saved: None, cold: false, on: true };
         // A GPU its driver boots stays powered, recorded so its leases can change hands
         // and its power can be cut once they are parked.
-        if nvidia_driven && d.vendor == 0x10DE {
+        if nvidia_driven && d.vendor_id == 0x10DE {
             serial_println!("[gpu.power] at={} name=\"{}\" action=keep reason=driver service=sexgpu-nv", gpu, name);
         } else {
-            prepare(&mut off);
+            save_and_queue(&mut off, &mut power);
             serial_println!("[gpu.power] at={} name=\"{}\" action=off state=d3hot acpi=pending", gpu, name);
         }
         OFF.lock().push(off);
     }
+    power
 }
 
-/// Saves every function's header (and the root port's) and puts the functions in D3hot.
-fn prepare(o: &mut Off) {
-    let funcs = functions(o.gpu.bus, o.gpu.dev);
-    o.saved = funcs.iter().map(|f| (*f, pm::save(&mut Hw, *f))).collect();
+/// Saves every function's header (and the root port's) and queues them for D3hot.
+fn save_and_queue(o: &mut Off, power: &mut Vec<pm::Entry>) {
+    o.saved = o.funcs.iter().map(|&f| (f, pm::save(&mut Hw, f))).collect();
     o.port_saved = o.port_alone.then(|| pm::save(&mut Hw, o.port));
-    for f in &funcs {
-        let _ = pm::set_state(&mut Hw, *f, pm::D3HOT, &mut None);
-    }
-    o.port_d3 = false;
-    o.cold = false;
-    o.on = false;
+    power.extend(o.funcs.iter().map(|&f| pm::Entry::new(f, pm::D3HOT)));
+    (o.port_d3, o.cold, o.on) = (false, false, false);
 }
 
 /// Back to D0 with the configuration restored, once the ACPI service has turned the
@@ -181,10 +167,9 @@ fn power_on(o: &mut Off) -> bool {
     let mut waited = 0;
     while !exists(o.gpu) && waited < 1_000 { stall_us(1_000); waited += 1; }
     if !exists(o.gpu) { serial_println!("[gpu.power] at={} action=on ok=0 reason=no_answer", o.gpu); return false; }
-    for (f, h) in &o.saved {
-        let _ = pm::set_state(&mut Hw, *f, pm::D0, &mut None);
-        pm::restore(&mut Hw, *f, h);
-    }
+    let mut p: Vec<_> = o.saved.iter().map(|&(f, _)| pm::Entry::new(f, pm::D0)).collect();
+    crate::pci_power::apply_barrier(&mut p);
+    for (f, h) in &o.saved { pm::restore(&mut Hw, *f, h); }
     o.on = true;
     serial_println!("[gpu.power] at={} action=on ok=1 cold={} waited_ms={}", o.gpu, o.cold as u8, waited);
     true
@@ -231,7 +216,9 @@ pub fn firmware_op(arg: u64, arg2: u64, arg3: u64) -> [u64; 5] {
                 serial_println!("[gpu.power] at={} action=prepare ok=0 reason=lease_held", o.gpu);
                 return [w::BUSY, 0, 0, 0, 0];
             }
-            prepare(o);
+            let mut p = Vec::new();
+            save_and_queue(o, &mut p);
+            crate::pci_power::apply_barrier(&mut p);
             [w::OK, 0, 0, 0, 0]
         }
         _ => [w::INVALID, 0, 0, 0, 0],

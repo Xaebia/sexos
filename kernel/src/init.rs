@@ -236,14 +236,17 @@ pub fn init() {
         silkbar_id, linen_id, sexstore_id, quil_id, sexbell_id, sexfiles_id, spindle_id, sexnet_id, sext_id, kaleido_id, sexgpu_id];
     grant_routes(&sex_pdx::boot_routes::EARLY, &service_ids);
 
-    // Discrete GPUs no driver owns yet are powered off before leases are made.
-    crate::hal::dgpu::init(sexgpu_id != 0);
+    // Single PCI census shared by discrete-GPU power policy and device manager.
+    let devices = crate::hal::HardwareAbstractionLayer::enumerate_pci(&crate::hal::HAL);
+    let mut power = crate::hal::dgpu::plan(&devices, sexgpu_id != 0);
     crate::boot_cost::lap(crate::boot_cost::Bucket::Dgpu);
 
-    // Hardware discovery and driver lease routing.
+    // Hardware discovery and driver lease routing (runs the shared 2-wave power barrier).
     // Includes XHCI discovery + lease to sexusb (slot SLOT_USB_HOST) when present.
     if sexdrive_id != 0 && sexdisp_id != 0 {
-        crate::devmgr::init(sexdrive_id, sexdisp_id, sexusb_id, sexnet_id, sexbell_id, sexinput_id, sexgpu_id);
+        crate::devmgr::init(devices, power, sexdrive_id, sexdisp_id, sexusb_id, sexnet_id, sexbell_id, sexinput_id, sexgpu_id);
+    } else {
+        crate::pci_power::apply_barrier(&mut power);
     }
 
     crate::boot_cost::lap(crate::boot_cost::Bucket::Devmgr);

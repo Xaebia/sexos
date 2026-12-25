@@ -91,6 +91,12 @@ pub fn boot(devices: &[PciDevice]) {
         r.count, changed, r.ltr_enabled, r.ltr_already, ecam, forbidden as u8, r.dropped);
 }
 
+/// Topological 2-wave parallel D-state barrier over `Hw` (ECAM where mapped, else ports).
+pub fn apply_barrier(e: &mut [pm::Entry]) {
+    let r = pm::apply_barrier(&mut Hw, e);
+    if !e.is_empty() { serial_println!("[pci.power.barrier] requested={} endpoints={} bridges={} waits={}", e.len(), r.endpoints, r.bridges, r.waits); }
+}
+
 /// A driver's D0 / D3hot request for a device BOOT leased it (syscall 86 `OP_POWER`).
 /// `table`/`vectors`: its MSI-X table, kept across a reset. Returns the state it was
 /// in, or an error from `sex_pdx::device`.

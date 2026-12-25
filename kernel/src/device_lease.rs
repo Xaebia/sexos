@@ -18,19 +18,9 @@ pub fn force_power(dev: &PciDevice) -> u32 {
     dev.read_u32(0xc8)
 }
 
-fn pm_cap(dev: &PciDevice) -> Option<u8> { capability(dev, 0x01) }
-
-/// The config-space offset of the standard capability `cap_id`, if listed.
-fn capability(dev: &PciDevice, cap_id: u32) -> Option<u8> {
-    if dev.read_u32(0x04) >> 16 & 0x10 == 0 { return None; }
-    let mut at = (dev.read_u32(0x34) & 0xfc) as u8;
-    for _ in 0..48 {
-        if at < 0x40 { return None; }
-        let head = dev.read_u32(at);
-        if head & 0xff == cap_id { return Some(at); }
-        at = (head >> 8 & 0xfc) as u8;
-    }
-    None
+fn cap(dev: &PciDevice, id: u8) -> Option<u8> {
+    let bdf = sex_pcipm::Bdf::new(dev.bus, dev.dev, dev.func);
+    (dev.ecam == 0).then(|| sex_pcipm::find_cap(&mut crate::pci_power::Hw, bdf, id).map(|a| a as u8)).flatten()
 }
 
 /// AMD HD Audio (Radeon HDMI/DP audio, Ryzen platform audio) may mark its DMA "no
@@ -38,7 +28,7 @@ fn capability(dev: &PciDevice, cap_id: u32) -> Option<u8> {
 /// memory. Clearing Enable No Snoop (PCIe Device Control bit 11) keeps every
 /// transfer coherent. Returns whether the bit was set.
 pub fn snoop_always(dev: &PciDevice) -> bool {
-    let Some(at) = capability(dev, 0x10).and_then(|at| at.checked_add(8)) else { return false };
+    let Some(at) = cap(dev, sex_pcipm::reg::CAP_EXP).and_then(|at| at.checked_add(8)) else { return false };
     let control = dev.read_u32(at);
     if control & 1 << 11 == 0 { return false; }
     // Device Status (upper half) is write-one-to-clear: write zeros there.
@@ -48,16 +38,7 @@ pub fn snoop_always(dev: &PciDevice) -> bool {
 
 /// Raw lower 16 bits of PMCSR, if the function advertises PCI Power Management.
 pub fn pmcsr(dev: &PciDevice) -> Option<u32> {
-    pm_cap(dev).map(|at| dev.read_u32(at + 4) & 0xffff)
-}
-
-/// PCI power management: firmware may leave a Serial IO, Wi-Fi, or GPU function in D3hot,
-/// where its BARs or registers read invalid/all ones. Puts it in D0.
-pub fn wake_d0(dev: &PciDevice) -> bool {
-    let Some(at) = pm_cap(dev) else { return false };
-    let pmcsr = dev.read_u32(at + 4);
-    if pmcsr & 3 != 0 { dev.write_u32(at + 4, pmcsr & !3); return true; }
-    false
+    cap(dev, sex_pcipm::reg::CAP_PM).map(|at| dev.read_u32(at + 4) & 0xffff)
 }
 
 /// HD Audio that only feeds a monitor: function 1+ of a graphics card (AMD and

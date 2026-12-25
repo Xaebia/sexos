@@ -1,20 +1,21 @@
-use crate::hal::{HAL, HardwareAbstractionLayer};
+use crate::hal::pci::PciDevice;
 use crate::serial_println;
 use crate::ipc::DOMAIN_REGISTRY;
 use crate::capability::{CapabilityData, PciCapData, InterruptCapData, ProtectionDomain};
+use alloc::vec::Vec;
 use sex_hwdb::manifest::Lease;
+use sex_pcipm::{pm, Bdf};
 
 // Which device goes to which service is data: the driver manifests in
 // `sex_hwdb::manifest`. This file only builds leases of each kind.
 
-pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexnet_pd_id: u32, sexbell_pd_id: u32, sexinput_pd_id: u32, sexgpu_pd_id: u32) {
+pub fn init(mut devices: Vec<PciDevice>, mut pw: Vec<pm::Entry>,
+    sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexnet_pd_id: u32, sexbell_pd_id: u32, sexinput_pd_id: u32, sexgpu_pd_id: u32) {
     serial_println!("DevMgr: Starting hardware discovery...");
-
-    let mut devices = HAL.enumerate_pci();
     // Drives behind Intel VMD (RST "RAID On") join the list as ordinary devices.
     crate::vmd::expand(&mut devices);
     serial_println!("DevMgr: Enumerated {} PCI devices.", devices.len());
-    // Link power states before any driver touches its device.
+    // Link power states before any driver touches its device (maps ECAM pages too).
     crate::pci_power::boot(&devices);
 
     let mut census = sex_hwdb::Census::default();
@@ -37,7 +38,9 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
     // Monitor-only HD Audio last, so a chipset controller with analog sound always
     // takes the sound slot first (the order is otherwise PCI order).
     devices.sort_by_key(|d| d.class_id == 0x04 && d.subclass_id == 0x03 && crate::device_lease::display_audio(d));
-    for dev in devices {
+    // Plan eligible leases (enforcing max_devices and free slots) before waking anything.
+    let (mut planned, mut queued) = (Vec::new(), [0u8; sex_hwdb::manifest::ALL.len()]);
+    for &dev in &devices {
         // A service this boot did not start passes its devices on (the NVIDIA GPU to
         // Display) instead of leaving them unleased.
         let Some((manifest, entry)) = sex_hwdb::manifest::claim_present(id(&dev), |s| s != sex_hwdb::Service::Gpu || services.gpu != 0) else { continue };
@@ -49,26 +52,6 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
                 dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name());
             continue;
         };
-        if manifest.max_devices != 0 && held[index] >= manifest.max_devices {
-            serial_println!("[devmgr.lease.skip] {:02x}:{:02x}.{} {:04x}:{:04x} service={} reason=manifest_limit max={}",
-                dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name(), manifest.max_devices);
-            continue;
-        }
-        // The first device keeps the slot its driver always read; later ones of the same
-        // service take the next free extra slot, so none ever replaces another.
-        let slot = if entry.slot == 0 { 0 }
-            else if pd.find_capability(entry.slot as u32).is_none() { entry.slot }
-            else {
-                let base = sex_pdx::device::EXTRA_SLOT_BASE;
-                match (base..base + sex_pdx::device::EXTRA_SLOTS).find(|s| pd.find_capability(*s as u32).is_none()) {
-                    Some(s) => s,
-                    None => {
-                        serial_println!("[devmgr.lease.skip] {:02x}:{:02x}.{} service={} reason=no_free_slot", dev.bus, dev.dev, dev.func, manifest.service.name());
-                        continue;
-                    }
-                }
-            };
-        let first = slot == entry.slot;
         // Safe start: nothing that is new on real hardware and not needed to reach the
         // desktop and the disk. The firmware framebuffer still shows the picture.
         if safe && matches!(entry.lease, Lease::Wifi | Lease::Hda | Lease::Acp | Lease::SerialIo | Lease::IntelDisplay) {
@@ -76,24 +59,58 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
                 dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name());
             continue;
         }
+        // HDMI/DisplayPort-only audio on a graphics card plays nothing from the
+        // speakers; it must not take the sound slot.
+        if entry.lease == Lease::Hda && crate::device_lease::display_audio(&dev) && !crate::device_lease::display_audio_driven(&dev) {
+            serial_println!("[kernel.cap.class.skip] kind=Hda reason=display_audio vendor={:04x} device={:04x}", dev.vendor_id, dev.device_id);
+            continue;
+        }
+        if manifest.max_devices != 0 && queued[index] >= manifest.max_devices {
+            serial_println!("[devmgr.lease.skip] {:02x}:{:02x}.{} {:04x}:{:04x} service={} reason=manifest_limit max={}",
+                dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name(), manifest.max_devices);
+            continue;
+        }
+        // The first device keeps the slot its driver always read; later ones of the same
+        // service take the next free extra slot, so none ever replaces another.
+        let taken = |s: u64| pd.find_capability(s as u32).is_some() || planned.iter().any(|&(_, _, _, _, p, sl): &(_, _, _, _, &ProtectionDomain, u64)| p.id == pd.id && sl == s);
+        let slot = if entry.slot == 0 { 0 }
+            else if !taken(entry.slot) { entry.slot }
+            else {
+                let base = sex_pdx::device::EXTRA_SLOT_BASE;
+                match (base..base + sex_pdx::device::EXTRA_SLOTS).find(|&s| !taken(s)) {
+                    Some(s) => s,
+                    None => {
+                        serial_println!("[devmgr.lease.skip] {:02x}:{:02x}.{} service={} reason=no_free_slot", dev.bus, dev.dev, dev.func, manifest.service.name());
+                        continue;
+                    }
+                }
+            };
+        queued[index] += 1;
+        if dev.ecam == 0 && crate::hal::dgpu::group(dev.bus).is_none_or(|(_, on)| on)
+            && matches!(entry.lease, Lease::Xhci | Lease::Wifi | Lease::SerialIo | Lease::Acp | Lease::Hda | Lease::NvidiaGpu)
+        {
+            pw.push(pm::Entry::new(Bdf::new(dev.bus, dev.dev, dev.func), pm::D0));
+            for b in crate::hal::dgpu::bridges(&devices, dev.bus) { pw.push(pm::Entry::new(b, pm::D0)); }
+        }
+        planned.push((dev, manifest, entry, index, pd, slot));
+    }
+    crate::pci_power::apply_barrier(&mut pw);
+    for (dev, manifest, entry, index, pd, slot) in planned {
+        let first = slot == entry.slot;
+        let woke = dev.ecam == 0 && pw.iter().any(|e| e.bdf == Bdf::new(dev.bus, dev.dev, dev.func) && e.to == pm::D0 && e.changed());
+        use crate::device_lease::Kind as K;
         let leased = match entry.lease {
             Lease::Nvme => nvme_lease(&dev, pd, slot),
-            Lease::Xhci => xhci_lease(&dev, pd, slot),
+            Lease::Xhci => xhci_lease(&dev, pd, slot, woke),
             Lease::Nic => nic_lease(&dev, pd, slot),
-            // HDMI/DisplayPort-only audio on a graphics card plays nothing from the
-            // speakers; it must not take the sound slot.
-            Lease::Hda if crate::device_lease::display_audio(&dev) && !crate::device_lease::display_audio_driven(&dev) => {
-                serial_println!("[kernel.cap.class.skip] kind=Hda reason=display_audio vendor={:04x} device={:04x}", dev.vendor_id, dev.device_id);
-                false
-            }
-            Lease::Hda => class_lease(&dev, crate::device_lease::Kind::Hda, pd, slot, first),
-            Lease::Ahci => class_lease(&dev, crate::device_lease::Kind::Ahci, pd, slot, first),
-            Lease::Wifi => class_lease(&dev, crate::device_lease::Kind::Wifi, pd, slot, first),
-            Lease::SerialIo => class_lease(&dev, crate::device_lease::Kind::SerialIo, pd, slot, first),
-            Lease::Thunderbolt => class_lease(&dev, crate::device_lease::Kind::Thunderbolt, pd, slot, first),
-            Lease::NvidiaGpu => class_lease(&dev, crate::device_lease::Kind::NvidiaGpu, pd, slot, first),
-            Lease::Generic => class_lease(&dev, crate::device_lease::Kind::Generic, pd, slot, first),
-            Lease::Acp => class_lease(&dev, crate::device_lease::Kind::Acp, pd, slot, first),
+            Lease::Hda => class_lease(&dev, K::Hda, pd, slot, first, woke),
+            Lease::Ahci => class_lease(&dev, K::Ahci, pd, slot, first, woke),
+            Lease::Wifi => class_lease(&dev, K::Wifi, pd, slot, first, woke),
+            Lease::SerialIo => class_lease(&dev, K::SerialIo, pd, slot, first, woke),
+            Lease::Thunderbolt => class_lease(&dev, K::Thunderbolt, pd, slot, first, woke),
+            Lease::NvidiaGpu => class_lease(&dev, K::NvidiaGpu, pd, slot, first, woke),
+            Lease::Generic => class_lease(&dev, K::Generic, pd, slot, first, woke),
+            Lease::Acp => class_lease(&dev, K::Acp, pd, slot, first, woke),
             Lease::Virtio => virtio(&dev, pd, slot, first),
             Lease::Display => display_lease(&dev, pd),
             Lease::IntelDisplay => display_registers_lease(&dev, pd, slot, 0, sex_pdx::display_frames::INTEL_REGISTERS),
@@ -102,8 +119,8 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
         if !leased { continue; }
         held[index] += 1;
         serial_println!("[devmgr.lease] {:02x}:{:02x}.{} {:04x}:{:04x} service={} pd={} slot={} kind={:?} nth={} tsc={}",
-            dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name(), owner, slot, entry.lease, held[index], crate::boot_cost::now());
-        if slot != 0 { crate::device_irq::record(owner, slot, &dev, if safe { 0 } else { manifest.vectors }); }
+            dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, manifest.service.name(), pd.id, slot, entry.lease, held[index], crate::boot_cost::now());
+        if slot != 0 { crate::device_irq::record(pd.id, slot, &dev, if safe { 0 } else { manifest.vectors }); }
     }
     for &(service, lines) in sex_hwdb::manifest::LINES {
         let index = sex_hwdb::manifest::ALL.iter().position(|m| m.service == service).unwrap_or(0);
@@ -127,12 +144,12 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
 
 /// The lease a service holds for `dev`: its identity, the register view, the command
 /// bits BOOT allows (if any) and the class word the command path reads the kind from.
-fn cap(dev: &crate::hal::pci::PciDevice, bar0_view: Option<sex_pdx::memory_region::RegionGrant>, command: Option<sex_pdx::pci_command::Grant>,
+fn cap(dev: &PciDevice, bar0_view: Option<sex_pdx::memory_region::RegionGrant>, command: Option<sex_pdx::pci_command::Grant>,
     virtio: Option<sex_pdx::virtio::Layout>, class: u32, window: (u32, u32)) -> CapabilityData {
     CapabilityData::Pci(PciCapData { bus: dev.bus, dev: dev.dev, func: dev.func, vendor_id: dev.vendor_id, device_id: dev.device_id, bar0_view, command, virtio, class, window })
 }
 
-pub fn id(dev: &crate::hal::pci::PciDevice) -> sex_hwdb::Id {
+pub fn id(dev: &PciDevice) -> sex_hwdb::Id {
     sex_hwdb::Id { vendor: dev.vendor_id, device: dev.device_id, class: dev.class_id, subclass: dev.subclass_id, prog_if: dev.prog_if, revision: dev.read_u32(0x08) as u8 }
 }
 
@@ -158,7 +175,7 @@ impl Services {
 
 /// NVMe: BAR0 view; firmware may leave the controller cold with DMA off, so BOOT
 /// turns memory space and bus mastering on (the status half is write-one-to-clear).
-fn nvme_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64) -> bool {
+fn nvme_lease(dev: &PciDevice, pd: &ProtectionDomain, slot: u64) -> bool {
     serial_println!("[kernel.pci.nvme.found] {:02x}:{:02x}.{} vendor={:04x} device={:04x} behind_vmd={}", dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id, (dev.ecam != 0) as u8);
     dev.write_u32(0x04, (dev.read_u32(0x04) & 0xFFFF) | 0x0006);
     pd.grant_capability(slot, cap(dev, Some(crate::boot_memory::pci_bar0(pd, dev, slot)), None, None, 0, (0, 0)));
@@ -170,11 +187,10 @@ fn nvme_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64
 static XHCI_LEASES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub fn xhci_leases() -> u32 { XHCI_LEASES.load(core::sync::atomic::Ordering::Relaxed) }
 
-fn xhci_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64) -> bool {
+fn xhci_lease(dev: &PciDevice, pd: &ProtectionDomain, slot: u64, woke: bool) -> bool {
     let irq_line = (dev.read_u32(0x3C) & 0xFF) as u8;
     // Firmware may leave a controller it does not boot from (Tiger Lake's Type-C xHCI)
     // in D3hot or with memory decoding off; its registers then read all ones.
-    let woke = crate::device_lease::wake_d0(dev);
     let command = dev.read_u32(0x04);
     dev.write_u32(0x04, (command & 0xFFFF) | 0x0006);
     serial_println!("[kernel.pci.xhci.power] {:02x}:{:02x}.{} woke_d0={} command={:#06x}", dev.bus, dev.dev, dev.func, woke as u8, command & 0xFFFF);
@@ -189,7 +205,7 @@ fn xhci_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64
 }
 
 /// Wired Ethernet: only parts whose register layout the driver ABI knows.
-fn nic_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64) -> bool {
+fn nic_lease(dev: &PciDevice, pd: &ProtectionDomain, slot: u64) -> bool {
     serial_println!("[kernel.pci.nic.found] {:02x}:{:02x}.{} vendor={:04x} device={:04x}", dev.bus, dev.dev, dev.func, dev.vendor_id, dev.device_id);
     let Some((view, window)) = crate::boot_memory::nic_lease(pd, dev, slot) else {
         serial_println!("[kernel.cap.nic.skip] reason=unsupported_or_invalid_bar vendor={:04x} device={:04x}", dev.vendor_id, dev.device_id);
@@ -202,7 +218,7 @@ fn nic_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64)
 }
 
 /// Display controllers: identity only; the picture still comes from firmware.
-fn display_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain) -> bool {
+fn display_lease(dev: &PciDevice, pd: &ProtectionDomain) -> bool {
     serial_println!("DevMgr: Assigning GPU ({:02x}:{:02x}.{}) to sexdisplay", dev.bus, dev.dev, dev.func);
     pd.grant(cap(dev, None, None, None, 0, (0, 0)));
     true
@@ -211,7 +227,7 @@ fn display_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain) -> boo
 /// Intel or AMD display engine: a read/write view of its display registers so
 /// Display can read what firmware lit and talk to the panel over AUX. No command
 /// grant (firmware left memory decode on) and no DMA pool.
-fn display_registers_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64, bar: u8, length: u64) -> bool {
+fn display_registers_lease(dev: &PciDevice, pd: &ProtectionDomain, slot: u64, bar: u8, length: u64) -> bool {
     let Some(view) = crate::boot_memory::display_register_bar(pd, dev, slot, bar, length) else {
         serial_println!("[kernel.cap.display.skip] vendor={:04x} device={:04x} reason=bar{}", dev.vendor_id, dev.device_id, bar); return false;
     };
@@ -225,7 +241,7 @@ fn display_registers_lease(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDoma
 /// One line per device naming it, the service that owns its kind, and how far that
 /// support goes, so a first boot on new hardware says what works. Description only:
 /// leases are decided below, never by the table.
-fn census_line(census: &mut sex_hwdb::Census, dev: &crate::hal::pci::PciDevice) {
+fn census_line(census: &mut sex_hwdb::Census, dev: &PciDevice) {
     let id = id(dev);
     let d = census.add(id);
     let model = if d.model.is_empty() { sex_hwdb::class_name(id.class, id.subclass, id.prog_if) } else { d.model };
@@ -238,7 +254,7 @@ fn census_line(census: &mut sex_hwdb::Census, dev: &crate::hal::pci::PciDevice) 
 }
 
 /// Modern virtio PCI: the one BAR holding all four register blocks.
-fn virtio(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64, first: bool) -> bool {
+fn virtio(dev: &PciDevice, pd: &ProtectionDomain, slot: u64, first: bool) -> bool {
     serial_println!("[kernel.pci.virtio.found] {:02x}:{:02x}.{} product={:#06x}", dev.bus, dev.dev, dev.func, dev.device_id);
     let Some((bar, layout)) = crate::virtio_boot::layout(dev) else {
         serial_println!("[kernel.cap.virtio.skip] product={:#06x} reason=no_modern_layout", dev.device_id); return false;
@@ -267,12 +283,10 @@ fn virtio(dev: &crate::hal::pci::PciDevice, pd: &ProtectionDomain, slot: u64, fi
 /// HD Audio goes to the Bell service, AHCI to the drive service, Intel Wi-Fi to
 /// the network service: one BAR view, memory and bus-master command bits, and
 /// (for the first device) a DMA pool.
-fn class_lease(dev: &crate::hal::pci::PciDevice, kind: crate::device_lease::Kind, pd: &ProtectionDomain, slot: u64, first: bool) -> bool {
+fn class_lease(dev: &PciDevice, kind: crate::device_lease::Kind, pd: &ProtectionDomain, slot: u64, first: bool, woke: bool) -> bool {
     serial_println!("[kernel.pci.class.found] {:02x}:{:02x}.{} kind={:?} vendor={:04x} device={:04x}",
         dev.bus, dev.dev, dev.func, kind, dev.vendor_id, dev.device_id);
-    // Firmware may leave a part it does not use in D3hot (its BARs or registers read invalid/all ones).
-    if kind.wakes() && crate::device_lease::wake_d0(dev) {
-        crate::hal::acpi::stall_us(10_000);
+    if kind.wakes() && woke {
         serial_println!("[kernel.pci.class.d0] {:02x}:{:02x}.{} kind={:?}", dev.bus, dev.dev, dev.func, kind);
     }
     // Firmware may also leave a Serial IO controller it does not use unassigned.

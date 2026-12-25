@@ -1,0 +1,37 @@
+# Kintsugi Sprint 1 — Seam 3 (Slice A): Single-Census Parallel PCI Power Barrier (dgpu + devmgr).
+# Verifies on the x17 that boot runs one PCI walk, collapses serial N x 10 ms D3<->D0 stalls
+# across dgpu and devmgr into one 2-wave parallel barrier (waits <= 2), preserves discrete GPU
+# power policy, reports [boot.kernel.cost], and finishes with zero crashes.
+name = "pr-1735"
+about = "Single PCI census and 2-wave parallel PCI power barrier across dgpu and devmgr on x17"
+proof = "P18"
+
+[[step]]
+send = "hw pci.walk"
+wait = 6
+expect = ['\[pci\.walk\] functions=[1-9]\d* cached=1']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
+
+[[step]]
+send = "hw pci.power.barrier"
+wait = 6
+expect = ['\[pci\.power\.barrier\] requested=[1-9]\d* endpoints=\d+ bridges=\d+ waits=[012]\b']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
+
+[[step]]
+send = "hw gpu.power"
+wait = 6
+expect = ['\[gpu\.power\] at=', 'action=(off|keep)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
+
+[[step]]
+send = "hw boot.kernel.cost"
+wait = 6
+expect = ['\[boot\.kernel\.cost\] window_cycles=\d+', 'pci_walk_cycles=\d+', 'dgpu_cycles=\d+', 'devmgr_cycles=\d+']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']
