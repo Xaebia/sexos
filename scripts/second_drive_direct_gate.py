@@ -4,7 +4,8 @@
 The drive holds the btrfs volume of tests/volumes/btrfs.sparse, written by Linux. Behind
 QEMU's Intel IOMMU, `elopetest` reads a file that lies in 300 pieces in one go. The bytes
 must match the same file read in short pieces (the ordinary way), no device may reach memory
-it wasn't lent, and the drive's image must stay as it was. Files whose bytes are not on the
+it wasn't lent, and the drive's image must stay as it was. Then the drive stops answering
+in the middle of the same read: SexDrive must restart it and still deliver the right bytes. Files whose bytes are not on the
 disk as they are (compressed, holes, inline): tests/volumes_btrfs.rs."""
 import argparse, os, re, shutil, struct, time
 from pathlib import Path
@@ -46,8 +47,14 @@ def main():
     g = boot(a.iso, disk, a.out, 'direct', a.resolution)
     t, q = g['text'], g['q']
 
-    def drive(path):
-        """Runs elopetest on `path`; what the log said until it was done."""
+    def rate(bytes_a_second):
+        q.cmd('block_set_io_throttle', {'device': 'second', 'bps': 0, 'bps_rd': bytes_a_second, 'bps_wr': 0, 'iops': 0, 'iops_rd': 0, 'iops_wr': 0})
+
+    def drive(path, stall=False):
+        """Runs elopetest on `path`; what the log said until it was done. `stall`: the drive
+        answers nothing until SexDrive has given up on it once."""
+        if stall:
+            rate(100)
         s = len(t())
         g['focus'](153)
         time.sleep(.5)
@@ -59,6 +66,9 @@ def main():
                 q.key(KEYS.get(k, k))
             time.sleep(.06)
         q.key('ret')
+        if stall:
+            g['wait'](r'\[sexdrive\.nvme2\.\w+\.err\] reason=timeout .* stopped=1 resets=1', s, 90)
+            rate(0)
         g['wait'](r'\[elopetest\] drive kib=\d+ long_ms=\d+ short_ms=\d+ same=1 result=pass', s, 90)
         g['wait'](r'\[elopetest\] stopped step=stat', s, 30)
         return t()[s:]
@@ -68,12 +78,13 @@ def main():
         time.sleep(2)
         pieces = re.search(r'\[files\.direct\.volume\] reads=1 bytes=1228800 runs=(\d+) ', drive('plain/frag.bin'))
         assert pieces and int(pieces[1]) > 100, 'the file did not come straight from the drive'
+        drive('plain/frag.bin', stall=True)
         faults = [line for line in re.findall(r'\[iommu\.fault\][^\n]*', t()) if 'owner_pd=selftest' not in line]
         assert not faults, faults[:3]
     finally:
         g['stop']()
     assert sha(second) == before, 'the second drive was written to'
-    print(f'[gate.second_drive_direct.result] PASS runs={pieces[1]} drive_unchanged=1')
+    print(f'[gate.second_drive_direct.result] PASS runs={pieces[1]} restarted=1 drive_unchanged=1')
 
 
 if __name__ == '__main__':
