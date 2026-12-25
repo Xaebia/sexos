@@ -360,6 +360,10 @@ fn boosts(mode: Fans, profile: Option<u8>) -> bool {
     if mode == Fans::Firmware { steers(profile) } else { !quiet_on_purpose(profile) }
 }
 
+/// Asleep, the floor drops only while CPU and GPU are both below this (a missing reading
+/// keeps it).
+pub const SLEEP_QUIET_BELOW_C: u8 = 50;
+
 /// [`steer`] for a fan mode: the floor, then the mode's curves above it. While the machine
 /// sleeps (`asleep`) there is no floor: the curves still answer heat (a closed lid with
 /// something still running), but a cool machine is left quiet.
@@ -371,7 +375,7 @@ pub fn steer_fans(inv: &Inventory, r: &Reading, last: &[u8], mode: Fans, asleep:
     let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
     for (i, _) in inv.fans().iter().enumerate() {
         let hold = last.get(i).copied().unwrap_or(0);
-        out[i] = curve_with_hold(temp(0x01), cpu, hold).max(curve_with_hold(temp(0x06), gpu, hold)).max(if asleep { 0 } else { mode.floor() });
+        out[i] = curve_with_hold(temp(0x01), cpu, hold).max(curve_with_hold(temp(0x06), gpu, hold)).max(if asleep && temp(0x01).max(temp(0x06)).is_some_and(|c| c < SLEEP_QUIET_BELOW_C) { 0 } else { mode.floor() });
     }
     out
 }
@@ -614,8 +618,12 @@ mod tests {
         // Asleep: no floor, but heat still drives them.
         r.celsius[0] = Some(40); r.celsius[1] = Some(40);
         assert_eq!(steer_fans(&inv, &r, &[128, 128], Fans::Cool70, true)[0], 0);
+        r.celsius[0] = Some(52);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, true)[0], 128);
         r.celsius[0] = Some(80);
         assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, true)[0], 255);
+        r.celsius[0] = None; r.celsius[1] = None;
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, true)[0], 128);
     }
 
     #[test]
