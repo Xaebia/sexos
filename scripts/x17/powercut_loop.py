@@ -10,9 +10,11 @@ serve running, Spindle connected), as run_checks.py is. Each cycle:
 
   1. waits for the x17 to come back and the tether to reconnect by itself;
   2. reads back every file committed before every earlier cut (Spindle `cat`), and
-     looks in the boot log for a panic or a home that would not mount;
-  3. writes `pc/c<N>.txt` and commits it (`mkdir pc/done<N>`: a folder made after a
-     write commits what came before it, as scripts/powercut_gate.py relies on);
+     looks in the boot log for a panic, a home that would not mount, or damage that
+     Files found while it checked its tree;
+  3. writes `pc/r<RUN>/c<N>.txt`, makes a folder after it and reads the file back. Files
+     commits changes together at most 250 ms after the first (`COMMIT_AGE`), and the
+     replies take seconds, so by then the file is on the disk;
   4. starts more writes and, a random moment among them, sends `powercut yes`: the
      kernel resets the platform cold at once (SYS_POWER CUT, CF9 full reset: the PCH
      drops its sleep rails for seconds, so the SSD loses power and its write cache).
@@ -31,16 +33,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_checks import Tether, default_dir, default_host  # noqa: E402
 
-BAD_BOOT = [r'(?i)kernel panic', r'KERNEL PAGE FAULT', r'\[files\.home\.mount\.failed\]', r'panicked at']
+BAD_BOOT = [r'(?i)kernel panic', r'KERNEL PAGE FAULT', r'\[files\.home\.mount\.failed\]', r'panicked at',
+            r'\[files\.fs\.scrub\.damaged\]']
+# Parts of those lines to ask the boot log for. None matches BAD_BOOT itself, as the tether
+# log also holds the commands.
+ASK_BOOT = ['panic', 'PAGE FAULT', 'home.mount', 'fs.scrub']
 
 
-def committed_text(n):
-    return f'cycle {n} kept'
+def committed_text(run, n):
+    """Names the run too: a file an earlier run left behind must not count as kept."""
+    return f'run {run} cycle {n} kept'
 
 
-def check_reply(reply, n):
-    """True when `cat pc/c<n>.txt` printed the text the cycle wrote."""
-    return re.search(rf'\[spindle\.fs\.cat\] {re.escape(committed_text(n))}|(^|\n){re.escape(committed_text(n))}\s*($|\n)', reply) is not None
+def check_reply(reply, run, n):
+    """True when a `cat` printed the text the cycle wrote, on a line of its own."""
+    return re.search(rf'(?m)^(\[spindle\.fs\.cat\] )?{re.escape(committed_text(run, n))}\s*$', reply) is not None
 
 
 def bad_boot(log):
@@ -52,11 +59,13 @@ class Loop:
         self.t, self.out, self.cycles, self.wait_tether, self.sleep = t, Path(out), cycles, wait_tether, sleep
         self.out.mkdir(parents=True, exist_ok=True)
         self.state_path = self.out / 'powercut.json'
-        self.state = {'cycles': cycles, 'seed': seed, 'done': 0, 'committed': [], 'cuts': [], 'lost': [], 'failures': [], 'ok': None}
+        self.state = {'cycles': cycles, 'seed': seed, 'done': 0, 'committed': [], 'cuts': [], 'lost': [], 'failures': [], 'ok': None,
+                      'run': int(time.time())}
         if self.state_path.exists():
             self.state.update(json.loads(self.state_path.read_text()))
             self.state['cycles'] = cycles
         self.rng = random.Random(seed * 1_000_003 + self.state['done'])
+        self.dir = f"pc/r{self.state['run']}"
 
     def save(self):
         self.state_path.write_text(json.dumps(self.state, indent=1))
@@ -71,6 +80,28 @@ class Loop:
     def send(self, line, wait=6):
         code, reply = self.t.run('send', line, '--wait', wait, timeout=wait + 60)
         return reply
+
+    def make_dir(self, path):
+        # Spindle can drop the first command while it opens: retried.
+        return any(re.search(r'(?m)^(ok|already exists)\s*$|status=(0|3)', self.send(f'mkdir {path}', 3)) for _ in range(3))
+
+    def missing(self, wanted):
+        """The cycles whose file does not read back. All are asked for at once: a wait for each
+        would take hours over 100 cycles. What did not answer is asked for again."""
+        for attempt in range(3):
+            if not wanted:
+                break
+            at = self.t.log_size()
+            for k in wanted:
+                self.t.run('send', f'cat {self.dir}/c{k}.txt', '--wait', 0, timeout=30)
+            reply = ''
+            for _ in range(10 + len(wanted) // 4):
+                self.sleep(1)
+                reply = self.t.log_since(at)
+                if all(check_reply(reply, self.state['run'], k) for k in wanted):
+                    return []
+            wanted = [k for k in wanted if not check_reply(reply, self.state['run'], k)]
+        return wanted
 
     def wait_back(self):
         start = time.time()
@@ -96,14 +127,13 @@ class Loop:
             if self.state['cuts']:
                 self.state['cuts'][-1]['back_s'] = back
             self.sleep(3)
-            # Spindle can drop the first command while it opens: retried.
-            for _ in range(3):
-                if re.search(r'status=(0|3)|kind=3', self.send('mkdir pc')):
-                    break
-            lost = [k for k in self.state['committed'] if not check_reply(self.send(f'cat pc/c{k}.txt', 8), k)]
+            if not (self.make_dir('pc') and self.make_dir(self.dir)):
+                return self.fail(f'cycle {n}: the folder {self.dir} cannot be made')
+            lost = self.missing(self.state['committed'])
             if self.state['cuts']:
                 self.state['cuts'][-1]['read_back'] = f"{len(self.state['committed']) - len(lost)}/{len(self.state['committed'])}"
-            boot = self.t.log_since(log_at)
+            asked = [self.send(f'hw {text}', 2) for text in ASK_BOOT]
+            boot = self.t.log_since(log_at) + '\n'.join(asked)
             if bad_boot(boot):
                 return self.fail(f'cycle {n}: boot log after the cut has {bad_boot(boot)}')
             if lost:
@@ -114,17 +144,18 @@ class Loop:
                 self.save()
                 return True
             # Write and commit this cycle's file.
-            if not re.search(r'status=0|kind=8', self.send(f'write pc/c{n}.txt {committed_text(n)}', 8)):
-                return self.fail(f'cycle {n}: write pc/c{n}.txt was refused')
-            self.send(f'mkdir pc/done{n}', 8)
-            if not check_reply(self.send(f'cat pc/c{n}.txt', 8), n):
-                return self.fail(f'cycle {n}: pc/c{n}.txt does not read back before the cut')
+            # A `write` that worked says nothing, so reading the file back is the test.
+            answer = self.send(f"write {self.dir}/c{n}.txt {committed_text(self.state['run'], n)}", 2)
+            if not self.make_dir(f'{self.dir}/done{n}'):
+                return self.fail(f'cycle {n}: the folder {self.dir}/done{n} cannot be made')
+            if self.missing([n]):
+                return self.fail(f'cycle {n}: {self.dir}/c{n}.txt does not read back before the cut; write said {answer.strip()[-120:]!r}')
             self.state['committed'].append(n)
             # More writes, cut at a random moment among them.
             delay = round(self.rng.uniform(0.05, 3.0), 2)
             writes = self.rng.randint(1, 6)
             for k in range(writes):
-                self.t.run('send', f'write pc/w{n}-{k}.txt filler {k} for the cut', '--wait', 0, timeout=30)
+                self.t.run('send', f'write {self.dir}/w{n}-{k}.txt filler {k} for the cut', '--wait', 0, timeout=30)
             self.sleep(delay)
             self.t.run('send', 'powercut yes', '--wait', 1, timeout=30)
             self.state['cuts'].append({'cycle': n, 'delay_s': delay, 'writes_sent': writes, 'back_s': None, 'read_back': None})
@@ -134,49 +165,71 @@ class Loop:
 
 
 class FakeTether:
-    """A pretend x17 for --self-test: files committed stay, a cut drops the link."""
-    def __init__(self, lose=None):
-        self.files, self.pending, self.up, self.log, self.lose = {}, {}, True, '', lose
-    def connected(self):
-        self.up = True
-        return True
+    """A pretend x17 for --self-test: files committed stay, a cut drops the link. It answers
+    as Spindle does over the tether: a `write` that worked says nothing."""
+    def __init__(self, lose=None, deaf=0, hw=''):
+        self.files, self.pending, self.dirs, self.log = {}, {}, set(), ''
+        self.lose, self.deaf, self.hw = lose, deaf, hw
+    def connected(self): return True
     def log_size(self): return len(self.log)
     def log_since(self, at): return self.log[at:]
     def run(self, *args, timeout=0):
-        cmd = args[1]
-        if cmd.startswith('write '):
-            _, path, text = cmd.split(' ', 2)
+        reply = f'remote> {args[1]}\n' + self.answer(args[1])
+        self.log += reply
+        return 0, reply
+    def answer(self, cmd):
+        verb, _, rest = cmd.partition(' ')
+        if verb == 'write':
+            path, text = rest.split(' ', 1)
+            if path.rsplit('/', 1)[0] not in self.dirs:
+                return 'not found\n'
             self.pending[path] = text
-            return 0, '[spindle.fs.result] kind=8 status=0\n'
-        if cmd.startswith('mkdir'):
+        elif verb == 'mkdir':
             self.files.update(self.pending); self.pending = {}
-            return 0, '[spindle.fs.result] kind=3 status=0\n'
-        if cmd.startswith('cat '):
-            path = cmd.split(' ', 1)[1]
-            text = self.files.get(path, self.pending.get(path))
-            return 0, f'[spindle.fs.cat] {text}\n' if text else '[spindle.fs.result] kind=4 status=2\n'
-        if cmd == 'powercut yes':
+            if rest in self.dirs:
+                return 'already exists\n'
+            self.dirs.add(rest)
+            return 'ok\n'
+        elif verb == 'cat':
+            if self.deaf:
+                self.deaf -= 1
+                return ''
+            text = self.files.get(rest, self.pending.get(rest))
+            return f'{text}\n' if text else 'not found\n'
+        elif verb == 'hw':
+            return self.hw
+        elif cmd == 'powercut yes':
             self.pending = {}
-            if self.lose and self.lose in self.files:
-                del self.files[self.lose]
-            self.up = False
-            return 0, ''
-        return 0, ''
+            for path in [f for f in self.files if self.lose and f.endswith(self.lose)]:
+                del self.files[path]
+        return ''
 
 
 def self_test():
     import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        assert Loop(FakeTether(), d, 5, 1, 10, sleep=lambda s: None).run()
-        s = json.loads((Path(d) / 'powercut.json').read_text())
-        assert s['done'] == 5 and s['committed'] == [0, 1, 2, 3, 4] and s['ok'] and not s['lost'], s
-        assert 'result **pass**' in (Path(d) / 'results.md').read_text()
-    with tempfile.TemporaryDirectory() as d:
-        assert not Loop(FakeTether(lose='pc/c1.txt'), d, 5, 1, 10, sleep=lambda s: None).run()
-        s = json.loads((Path(d) / 'powercut.json').read_text())
-        assert s['lost'] == ['c1.txt (cut 1)'] and s['ok'] is False, s
+    def loop(t, cycles=5):
+        with tempfile.TemporaryDirectory() as d:
+            ok = Loop(t, d, cycles, 1, 10, sleep=lambda s: None).run()
+            return ok, json.loads((Path(d) / 'powercut.json').read_text()), (Path(d) / 'results.md').read_text()
+    ok, s, table = loop(FakeTether())
+    assert ok and s['done'] == 5 and s['committed'] == [0, 1, 2, 3, 4] and s['ok'] and not s['lost'], s
+    assert 'result **pass**' in table
+    ok, s, _ = loop(FakeTether(deaf=2))
+    assert ok, s  # a command that got lost is sent again
+    ok, s, _ = loop(FakeTether(lose='/c1.txt'))
+    assert not ok and s['lost'] == ['c1.txt (cut 1)'] and s['ok'] is False, s
+    ok, s, _ = loop(FakeTether(hw='[files.fs.scrub.damaged] steps=9 error=Corrupt\n'))
+    assert not ok and 'scrub' in s['failures'][0], s
+    t = FakeTether()
+    t.dirs.add('pc'); t.make = t.answer
+    t.answer = lambda cmd: 'no space\n' if cmd.startswith('write') else t.make(cmd)
+    ok, s, _ = loop(t)
+    assert not ok and 'no space' in s['failures'][0] and not s['cuts'], s
     assert bad_boot('x [files.home.mount.failed] y') and not bad_boot('[files.media.mounted] fine')
-    assert check_reply('[spindle.fs.cat] cycle 7 kept\n', 7) and not check_reply('[spindle.fs.cat] cycle 17 kept\n', 7)
+    assert not bad_boot('\n'.join(f'remote> hw {text}' for text in ASK_BOOT))
+    assert check_reply('run 5 cycle 7 kept\r\n', 5, 7) and check_reply('[spindle.fs.cat] run 5 cycle 7 kept\n', 5, 7)
+    assert not check_reply('run 5 cycle 17 kept\n', 5, 7) and not check_reply('run 4 cycle 7 kept\n', 5, 7)
+    assert not check_reply('remote> write pc/r5/c7.txt run 5 cycle 7 kept\n', 5, 7)
     print('powercut_loop self-test: ok')
 
 
