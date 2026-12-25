@@ -398,15 +398,15 @@ fn nvme_wait_completion(cq_va:u64,head:u32,cid:u16,phase:u32)->completion_wait::
 }
 /// `irq`: whether this queue's interrupts reach us (the second drive's don't).
 fn nvme_wait(cq_va:u64,head:u32,cid:u16,phase:u32,irq:bool)->completion_wait::Report{
-    nvme_wait_any(cq_va,head,cid,|seen|seen==cid,phase,irq)
+    nvme_wait_any(cq_va,head,cid,|seen|seen==cid,phase,irq,completion_wait::MAX_TICKS)
 }
 /// For a CQ slot that may hold any of several commands; `cid` is only for the log line.
-fn nvme_wait_any(cq_va:u64,head:u32,cid:u16,accept:impl Fn(u16)->bool,phase:u32,irq:bool)->completion_wait::Report{
+fn nvme_wait_any(cq_va:u64,head:u32,cid:u16,accept:impl Fn(u16)->bool,phase:u32,irq:bool,limit:u64)->completion_wait::Report{
     const QUICK_TURNS:u32=256;
     let mut quick=0u32;
     let mut inbox_busy=false;
     let cqe=(cq_va as *const u8).wrapping_add(head as usize*16)as *const u32;
-    let report=completion_wait::wait_for(accept,phase,||unsafe{
+    let report=completion_wait::wait_for(limit,accept,phase,||unsafe{
         // Observe the device's phase/status publication before dependent data.
         let dw3=core::ptr::read_volatile(cqe.add(3));compiler_fence(Ordering::Acquire);
         (core::ptr::read_volatile(cqe.add(2)),dw3)
@@ -1258,7 +1258,7 @@ fn nvme_wait_batch(cq_va: u64, head: u32, phase: u32, accept: impl Fn(u16) -> bo
     let mut inbox_busy = false;
     let cqe = (cq_va as *const u8).wrapping_add(head as usize * 16) as *const u32;
     let irq = NVME_IRQ.load(Ordering::Relaxed);
-    let report = completion_wait::wait_for(accept, phase, || unsafe {
+    let report = completion_wait::wait_for(completion_wait::MAX_TICKS, accept, phase, || unsafe {
         let dw3 = core::ptr::read_volatile(cqe.add(3)); compiler_fence(Ordering::Acquire);
         (core::ptr::read_volatile(cqe.add(2)), dw3)
     }, sex_pdx::get_ticks, || {
