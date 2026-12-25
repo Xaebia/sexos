@@ -16,5 +16,6 @@
   with a first version that waited for the earlier jobs it passed 2 of 2, 42,975 numbers a
   round, but the growing submit took as long as the job before (136 to 294 ms). breakdown3 on
   Mesa 26 ran clean with and without it, so that program alone proves nothing.
-- **Still open:** the same check with this version that doesn't wait. Expected: `result=pass`
-  with `earlier=busy/busy` and short submits. On the host: `make -C ports/mesa check-scratch-host`.
+- **Final version (x17, v660):** 2 of 2 `result=pass`, no wrong numbers, `earlier=busy/busy`
+  on every growing job, submits of 0 to 6 ms, no old area unbound between the jobs of the
+  round that the log still held. On the host: `make -C ports/mesa check-scratch-host`.
