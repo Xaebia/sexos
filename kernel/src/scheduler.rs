@@ -416,6 +416,7 @@ impl Scheduler {
         assert!(unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 } >= crate::ipc::BootPhase::SchedulerRunning as u8, "SCHEDULER_RUNNING_VIOLATION");
         assert!(crate::core_local::INITIALIZED.load(A), "SCHEDULER_BOOTSTRAP_VIOLATION");
         if !lean { self.retry_admission(); }
+        if !lean && qdepth(&FROZEN.bottom, &FROZEN.top) != 0 && !crate::hal::acpi::sleeping() { thaw(); }
         let early = !self.budget.exhausted();
         let mut next_task = if early { self.deadline.take() } else { ptr::null_mut() };
         if next_task.is_null() { next_task = self.take_handoff(); }
@@ -549,6 +550,7 @@ impl Scheduler {
         let (mut urgent, mut due, mut partner) = (false, false, false);
         let (period, pd_id) = unsafe { ((*task).deadline_us.load(R), (*task).context.pd_id as u32) };
         let admitted = unsafe { (*task).state.try_admit(|| {
+            if asleep(pd_id as u64) { return FROZEN.try_push(task); }
             let now = core::arch::x86_64::_rdtsc();
             if woken { (*task).woken_at.store(now, R); }
             if woken && period != 0 && !home.budget.exhausted() {
@@ -778,6 +780,42 @@ fn untrusted(pd: u64) -> bool {
     let app = u32::try_from(pd).ok().and_then(by_target);
     crate::program_records::is_record(pd) || app.is_some_and(|r| matches!(r.app, App::Program | App::Browser))
 }
+/// Programs that became runnable while the desktop sleeps (`power::CTL_SLEEP`). They get
+/// no processor time until it wakes: one that is running leaves its core at the next
+/// timer tick or wait and is held here, and one that is woken is held here in place of a
+/// run queue. Services run on, so the lid, the power button and a flush to disk still
+/// work. A full queue refuses the task, which is admitted again later like any other
+/// refused admission.
+static FROZEN: scheduler_queue::BoundedQueue<Task, 1024> = scheduler_queue::BoundedQueue::new();
+pub fn asleep(pd: u64) -> bool { crate::hal::acpi::sleeping() && untrusted(pd) }
+/// The desktop goes to sleep: every other core takes a preempt, so a program that runs
+/// alone on its core leaves it now and not at its next timer tick.
+pub fn freeze() {
+    let here = crate::core_local::CoreLocal::get().core_id;
+    for core in (0..crate::smp::ONLINE.load(A)).filter(|c| *c != here) {
+        crate::apic::send_to_core(core, crate::smp::PREEMPT_VECTOR);
+    }
+}
+/// The desktop woke: every held program goes to its home core's queue, and the count is
+/// returned. One that does not fit stays held, and the next turn of any core tries again.
+pub fn thaw() -> u32 {
+    let mut moved = 0;
+    loop {
+        let task = FROZEN.steal();
+        if task.is_null() { return moved; }
+        let home = match unsafe { (*task).home.load(A) } {
+            u32::MAX => crate::smp::home_core(unsafe { (*task).context.pd_id }),
+            core => core,
+        };
+        let queue = &SCHEDULERS[home as usize].runqueue;
+        if queue.try_push(task).is_err() {
+            while FROZEN.try_push(task).is_err() && queue.try_push(task).is_err() { core::hint::spin_loop(); }
+            return moved;
+        }
+        kick(home, crate::smp::WAKE_VECTOR);
+        moved += 1;
+    }
+}
 fn branch_barrier(core: u32, next: u64) {
     let last = LAST_DOMAIN[core as usize].swap(next, R);
     if last != next && last != 0 && untrusted(last) { crate::hal::x86_64::ibpb(); }
@@ -810,6 +848,8 @@ pub extern "C" fn scheduler_finish_switch() {
     }
 }
 
+/// Takes `current` off its core, whose saved frame is complete. An ended task is dropped
+/// by the admission that follows; a program held for sleep goes to `FROZEN` there.
 unsafe fn leave_dead_task(sched: &Scheduler, current: *mut Task) -> ! {
     assert!((*current).state.begin_switch_out(sched.core_id));
     assert!(sched.pending_outgoing.swap(current, AR).is_null());
@@ -842,6 +882,7 @@ pub unsafe fn wait_for_local_resume_or_switch(sched: &Scheduler) -> *const TaskC
         polling.store(true, Ordering::SeqCst);
         core::sync::atomic::fence(Ordering::SeqCst);
         let current = sched.current_task.load(A);
+        if !current.is_null() && asleep((*current).context.pd_id) { polling.store(false, Ordering::SeqCst); leave_dead_task(sched, current); }
         if !current.is_null() && (*current).state.resume_attached(sched.core_id) {
             polling.store(false, Ordering::SeqCst);
             log_wake_event("local_resume", current);
