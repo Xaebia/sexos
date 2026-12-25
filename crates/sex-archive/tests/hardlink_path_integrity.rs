@@ -50,6 +50,7 @@ fn seal_checksum(h: &mut [u8]) {
 enum RawMember<'a> {
     File(&'a str, &'a [u8]),
     Hardlink(&'a str, &'a str),
+    Symlink(&'a str, &'a str),
 }
 
 fn pax_record(key: &str, val: &[u8]) -> Vec<u8> {
@@ -99,6 +100,14 @@ fn build_tar(members: &[RawMember<'_>]) -> Vec<u8> {
                     out.extend(tar_header(name, 0, b'1', "placeholder"));
                 } else {
                     out.extend(tar_header(name, 0, b'1', target));
+                }
+            }
+            RawMember::Symlink(name, target) => {
+                if target.contains('\0') {
+                    out.extend(build_pax_header(&[("linkpath", target)]));
+                    out.extend(tar_header(name, 0, b'2', "placeholder"));
+                } else {
+                    out.extend(tar_header(name, 0, b'2', target));
                 }
             }
         }
@@ -365,4 +374,87 @@ fn tar_gnu_base256_size_overflow_rejected() {
     let mut tar = tar_header_base256_size("huge.bin", u64::MAX - 511, b'0');
     tar.resize(tar.len() + 1024, 0);
     assert!(Archive::open(tar).is_err());
+}
+
+#[test]
+fn tar_empty_normalized_non_dir_entries_rejected() {
+    let tar = build_tar(&[
+        RawMember::File(".", b"dot"),
+        RawMember::File("", b"empty"),
+        RawMember::File(r".\", b"bsdot"),
+        RawMember::Hardlink("./", "good.txt"),
+        RawMember::File("good.txt", b"ok"),
+    ]);
+    let a = Archive::open(tar).unwrap();
+    assert_eq!(a.entries().len(), 5);
+    assert_eq!(a.find(""), None);
+    assert_eq!(a.find("/"), None);
+    for i in 0..4 {
+        assert!(!a.entries()[i].safe, "entry {i} ({:?}) must be unsafe", a.entries()[i].raw_path);
+        let mut sink = Vec::new();
+        assert!(matches!(a.extract(i, &mut sink, &mut no_progress), Err(Error::UnsafePath(_))));
+        assert!(sink.is_empty());
+    }
+    let root: Vec<_> = a.list_dir("").unwrap().into_iter().map(|d| d.name).collect();
+    assert_eq!(root, vec!["good.txt"]);
+    let mut c = Collector::new();
+    a.extract_all(&mut c, &mut no_progress).unwrap();
+    assert_eq!(c.begun, vec!["good.txt"]);
+    assert_eq!(c.ended, vec!["good.txt"]);
+    assert_eq!(c.files.get("good.txt").map(Vec::as_slice), Some(&b"ok"[..]));
+    assert_eq!(c.rejected, vec![".", "", r".\", "./"]);
+}
+
+#[test]
+fn tar_hardlink_negative_kinds_rejected() {
+    // Hardlink to symlink, shadowing symlink over an earlier file, missing target,
+    // chained hardlinks (both unsafe and safe), and self-hardlink.
+    let tar = build_tar(&[
+        RawMember::File("real.txt", b"real"),
+        RawMember::Symlink("sym", "real.txt"),
+        RawMember::Hardlink("h_sym", "sym"),
+        RawMember::File("tgt", b"old"),
+        RawMember::Symlink("tgt", "/etc/passwd"),
+        RawMember::Hardlink("h_shadow", "tgt"),
+        RawMember::Hardlink("h_missing", "missing.txt"),
+        RawMember::File("../secret.txt", b"TOP_SECRET"),
+        RawMember::Hardlink("chain_b_unsafe", "../secret.txt"),
+        RawMember::Hardlink("chain_a_unsafe", "chain_b_unsafe"),
+        RawMember::Hardlink("chain_b_safe", "real.txt"),
+        RawMember::Hardlink("chain_a_safe", "chain_b_safe"),
+        RawMember::Hardlink("self_link", "self_link"),
+    ]);
+    let a = Archive::open(tar).unwrap();
+    for (name, expect_unsafe) in [
+        ("h_sym", false),
+        ("h_shadow", false),
+        ("h_missing", false),
+        ("chain_b_unsafe", true),
+        ("chain_a_unsafe", false),
+        ("chain_a_safe", false),
+        ("self_link", false),
+    ] {
+        let idx = a.find(name).unwrap();
+        let mut sink = Vec::new();
+        let err = a.extract(idx, &mut sink, &mut no_progress).unwrap_err();
+        if expect_unsafe {
+            assert!(matches!(err, Error::UnsafePath(_)), "{name}: got {err:?}");
+        } else {
+            assert_eq!(err, Error::NotAFile, "{name}: got {err:?}");
+        }
+        assert!(sink.is_empty(), "{name}: sink must stay empty");
+    }
+
+    // In extract_all, a dangling/symlink/chained/self hardlink fails before visitor.begin.
+    for single in [
+        build_tar(&[RawMember::File("r", b"x"), RawMember::Symlink("s", "r"), RawMember::Hardlink("h", "s")]),
+        build_tar(&[RawMember::File("t", b"old"), RawMember::Symlink("t", "/etc/passwd"), RawMember::Hardlink("h", "t")]),
+        build_tar(&[RawMember::Hardlink("h", "missing.txt")]),
+        build_tar(&[RawMember::Hardlink("a", "a")]),
+    ] {
+        let arch = Archive::open(single).unwrap();
+        let mut c = Collector::new();
+        assert_eq!(arch.extract_all(&mut c, &mut no_progress), Err(Error::NotAFile));
+        assert!(!c.begun.iter().any(|p| p == "h" || p == "a"));
+    }
 }

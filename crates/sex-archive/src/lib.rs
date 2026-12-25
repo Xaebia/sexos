@@ -210,6 +210,7 @@ impl Entry {
 
     pub(crate) fn new(raw: String, kind: EntryKind, size: u64, loc: Loc) -> Self {
         let (path, safe) = path::normalize(&raw);
+        let safe = safe && (kind == EntryKind::Dir || !path.is_empty());
         Entry {
             path,
             raw_path: raw,
@@ -364,6 +365,9 @@ impl<S: ByteSource> Archive<S> {
     /// Index of the last member whose normalised path is `path`.
     pub fn find(&self, path: &str) -> Option<usize> {
         let p = path::trim_dir(path);
+        if p.is_empty() {
+            return None;
+        }
         self.entries.iter().rposition(|e| e.safe && e.path == p)
     }
 
@@ -395,7 +399,7 @@ impl<S: ByteSource> Archive<S> {
         let total: u64 = self
             .entries
             .iter()
-            .filter(|e| e.safe && e.kind == EntryKind::File)
+            .filter(|e| e.safe && e.kind == EntryKind::File && !e.path.is_empty())
             .fold(0u64, |acc, e| acc.saturating_add(e.size));
         let mut done = 0u64;
         match &self.inner {
@@ -433,6 +437,7 @@ impl<S: ByteSource> Archive<S> {
     /// Whether `extract_all` would offer this member to a visitor.
     pub(crate) fn visit_begin_peek(&self, e: &Entry) -> bool {
         e.safe
+            && !e.path.is_empty()
             && !e.encrypted
             && (matches!(e.kind, EntryKind::File | EntryKind::Hardlink)
                 || (e.kind == EntryKind::Symlink && matches!(e.loc, Loc::Zip { .. })))
@@ -440,7 +445,7 @@ impl<S: ByteSource> Archive<S> {
 
     /// Returns Some(sanitised path) when the visitor accepted the member.
     pub(crate) fn visit_begin(&self, visitor: &mut dyn ExtractVisitor, e: &Entry) -> Result<Option<String>> {
-        if !e.safe {
+        if !e.safe || (e.kind != EntryKind::Dir && e.path.is_empty()) {
             visitor.rejected(e);
             return Ok(None);
         }
@@ -456,7 +461,7 @@ impl<S: ByteSource> Archive<S> {
     }
 
     fn check_extractable(&self, e: &Entry) -> Result<String> {
-        if !e.safe {
+        if !e.safe || e.path.is_empty() {
             return Err(Error::UnsafePath(e.raw_path.clone()));
         }
         let path = e.path.clone();
@@ -475,7 +480,7 @@ impl<S: ByteSource> Archive<S> {
     /// unresolvable targets never open an output entry.
     fn resolve_and_begin(&self, visitor: &mut dyn ExtractVisitor, index: usize) -> Result<Option<usize>> {
         let e = &self.entries[index];
-        if !e.safe {
+        if !e.safe || (e.kind != EntryKind::Dir && e.path.is_empty()) {
             visitor.rejected(e);
             return Ok(None);
         }
@@ -515,12 +520,16 @@ impl<S: ByteSource> Archive<S> {
         }
         let i = self.entries[..index]
             .iter()
-            .rposition(|x| x.path == t && x.kind == EntryKind::File)
+            .rposition(|x| x.path == t)
             .ok_or(Error::NotAFile)?;
-        if !self.entries[i].safe {
-            return Err(Error::UnsafePath(self.entries[i].raw_path.clone()));
+        let target_entry = &self.entries[i];
+        if !target_entry.safe {
+            return Err(Error::UnsafePath(target_entry.raw_path.clone()));
         }
-        Ok((i, self.entries[i].size))
+        if target_entry.kind != EntryKind::File {
+            return Err(Error::NotAFile);
+        }
+        Ok((i, target_entry.size))
     }
 
     fn copy_member(
@@ -573,8 +582,9 @@ impl<I: Input> Input for Counted<I> {
         Ok(n)
     }
     fn skip(&mut self, n: u64) -> Result<()> {
+        let next = self.pos.checked_add(n).ok_or(Error::Corrupt("stream offset overflow"))?;
         self.inner.skip(n)?;
-        self.pos = self.pos.checked_add(n).ok_or(Error::Corrupt("stream offset overflow"))?;
+        self.pos = next;
         Ok(())
     }
 }
@@ -647,7 +657,7 @@ pub(crate) fn pump(
     progress: ProgressFn<'_>,
     mut crc: Option<&mut crc32fast::Hasher>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; CHUNK.min(size.max(1) as usize)];
+    let mut buf = vec![0u8; size.max(1).min(CHUNK as u64) as usize];
     let mut left = size;
     if progress(Progress { done: *done, total }) == Flow::Cancel {
         return Err(Error::Cancelled);
@@ -786,22 +796,26 @@ mod tests {
         assert!(sink.is_empty());
     }
 
-    struct OneByteInput;
+    struct OneByteInput {
+        skips: usize,
+    }
     impl Input for OneByteInput {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
             buf[0] = 0;
             Ok(1)
         }
         fn skip(&mut self, _n: u64) -> Result<()> {
+            self.skips += 1;
             Ok(())
         }
     }
 
     #[test]
     fn counted_overflow_is_rejected() {
-        let mut c = Counted { inner: OneByteInput, pos: u64::MAX };
+        let mut c = Counted { inner: OneByteInput { skips: 0 }, pos: u64::MAX };
         let mut b = [0u8; 1];
         assert_eq!(c.read(&mut b), Err(Error::Corrupt("stream offset overflow")));
         assert_eq!(c.skip(1), Err(Error::Corrupt("stream offset overflow")));
+        assert_eq!(c.inner.skips, 0);
     }
 }
