@@ -280,7 +280,8 @@ where
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    for n in 1..1000u32 {
+    // The second copy is `name (2)`, as Files and phone transfers number them.
+    for n in 2..1000u32 {
         let candidate = format!("{dir}/{stem} ({n}){ext}");
         if !exists(&candidate) {
             return candidate;
@@ -891,21 +892,21 @@ mod tests {
     }
 
     #[test]
-    fn collision_resolution_uses_numbered_suffixes_starting_at_one() {
+    fn collision_resolution_numbers_the_second_copy_two() {
         let mut taken: Vec<String> = Vec::new();
         let p0 = resolve_collision_path("Downloads", "report.pdf", 99, |p| taken.iter().any(|x| x == p));
         assert_eq!(p0, "Downloads/report.pdf");
         taken.push(p0);
 
         let p1 = resolve_collision_path("Downloads", "report.pdf", 99, |p| taken.iter().any(|x| x == p));
-        assert_eq!(p1, "Downloads/report (1).pdf");
+        assert_eq!(p1, "Downloads/report (2).pdf");
         taken.push(p1);
 
         let p2 = resolve_collision_path("Downloads", "report.pdf", 99, |p| taken.iter().any(|x| x == p));
-        assert_eq!(p2, "Downloads/report (2).pdf");
+        assert_eq!(p2, "Downloads/report (3).pdf");
 
         let no_ext = resolve_collision_path("Downloads", "README", 99, |p| p == "Downloads/README");
-        assert_eq!(no_ext, "Downloads/README (1)");
+        assert_eq!(no_ext, "Downloads/README (2)");
     }
 
     #[test]

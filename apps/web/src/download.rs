@@ -626,7 +626,7 @@ impl Browser {
         h
     }
 
-    /// `Downloads/name`, or `name (1)`, `name (2)` and on when taken.
+    /// `Downloads/name`, or `name (2)` and on when taken.
     fn free_name(&mut self, name: &str) -> String {
         sex_web::downloads::resolve_collision_path(DIR, name, sex_pdx::get_ticks(), |p| {
             files::size(&mut self.window, p.as_bytes()).is_ok()
