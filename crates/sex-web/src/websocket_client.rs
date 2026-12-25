@@ -9,6 +9,7 @@
 //!   fragmented message reassembly, interleaved control frames (auto-`Pong`), UTF-8
 //!   validation on `Text` frames, and close-code handshake enforcement.
 
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -21,6 +22,15 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum payload length allowed in any RFC 6455 control frame (`Close`, `Ping`, `Pong`).
 pub const MAX_CONTROL_PAYLOAD_BYTES: usize = 125;
+
+/// Maximum RFC 6455 wire frame header length (2 base + 8 extended length + 4 mask).
+pub const MAX_FRAME_HEADER_BYTES: usize = 14;
+
+/// Default maximum buffered incomplete receive bytes in [`WsClient`].
+pub const DEFAULT_MAX_RX_BUFFER_BYTES: usize = DEFAULT_MAX_MESSAGE_BYTES + MAX_FRAME_HEADER_BYTES;
+
+/// Maximum `rx_buf` heap capacity retained after draining a completed or rejected frame.
+const MAX_RETAINED_RX_CAPACITY: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Standard Close Codes (RFC 6455 §7.4)
@@ -254,12 +264,287 @@ pub enum WsEvent {
 // Wire Frame Encoder & Decoder (RFC 6455 §5.2)
 // ---------------------------------------------------------------------------
 
+/// Validates that `key` is a canonical Base64-encoded 16-byte nonce (RFC 6455 §4.1)
+/// with no whitespace, CTLs, or non-ASCII bytes.
+fn is_valid_sec_websocket_key(key: &str) -> bool {
+    if key.len() != 24 {
+        return false;
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return false;
+    }
+    use base64::Engine;
+    matches!(
+        base64::engine::general_purpose::STANDARD.decode(key.as_bytes()),
+        Ok(decoded) if decoded.len() == 16
+    )
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().map_or(false, |p| p > 0)
+}
+
+/// Validates an HTTP/1.1 `Host` header value (RFC 9110 §7.2 / RFC 3986 authority host[:port]).
+fn is_valid_ws_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty()
+            || !addr.contains(':')
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        return if after.is_empty() {
+            true
+        } else {
+            after.strip_prefix(':').map_or(false, is_valid_port)
+        };
+    }
+
+    let (name, port) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return false;
+    }
+    match port {
+        Some(p) => is_valid_port(p),
+        None => true,
+    }
+}
+
+/// Validates an origin-form HTTP/1.1 WebSocket request-target path (RFC 9112 §3.2.1).
+fn is_valid_ws_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && b != b'#' && b != b'\\')
+}
+
+/// Rejects CR, LF, NUL, DEL, and all CTLs other than HTAB (RFC 9110 §5.5).
+fn is_valid_header_value_no_ctl(value: &str) -> bool {
+    !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+}
+
+/// Applies RFC 6455 §5.3 4-byte XOR masking/unmasking in place, starting at `offset` bytes
+/// into the mask rotation so chunked calls preserve exact alignment across boundaries.
+#[inline]
+pub fn apply_xor_mask_at(payload: &mut [u8], mask: [u8; 4], offset: usize) {
+    if payload.is_empty() || mask == [0, 0, 0, 0] {
+        return;
+    }
+    let rot = offset & 3;
+    let mut rotated = [
+        mask[rot],
+        mask[(rot + 1) & 3],
+        mask[(rot + 2) & 3],
+        mask[(rot + 3) & 3],
+    ];
+
+    // Peel unaligned head so the word-wide body operates on 8-byte aligned memory.
+    let align_pad = (8 - (payload.as_ptr() as usize & 7)) & 7;
+    let head_len = align_pad.min(payload.len());
+    let (head, rest) = payload.split_at_mut(head_len);
+    if head_len > 0 {
+        for (i, byte) in head.iter_mut().enumerate() {
+            *byte ^= rotated[i & 3];
+        }
+        let hrot = head_len & 3;
+        rotated = [
+            rotated[hrot],
+            rotated[(hrot + 1) & 3],
+            rotated[(hrot + 2) & 3],
+            rotated[(hrot + 3) & 3],
+        ];
+    }
+
+    if rest.is_empty() {
+        return;
+    }
+
+    let word_mask = u64::from_ne_bytes([
+        rotated[0], rotated[1], rotated[2], rotated[3], rotated[0], rotated[1], rotated[2],
+        rotated[3],
+    ]);
+
+    // 64-byte (8 x u64) stripes maximize ILP and enable safe auto-vectorization.
+    let mut chunks64 = rest.chunks_exact_mut(64);
+    for stripe in &mut chunks64 {
+        for w in stripe.chunks_exact_mut(8) {
+            if let Ok(arr) = <&mut [u8; 8]>::try_from(w) {
+                let v = u64::from_ne_bytes(*arr) ^ word_mask;
+                *arr = v.to_ne_bytes();
+            }
+        }
+    }
+    let mut chunks8 = chunks64.into_remainder().chunks_exact_mut(8);
+    for w in &mut chunks8 {
+        if let Ok(arr) = <&mut [u8; 8]>::try_from(w) {
+            let v = u64::from_ne_bytes(*arr) ^ word_mask;
+            *arr = v.to_ne_bytes();
+        }
+    }
+    for (i, byte) in chunks8.into_remainder().iter_mut().enumerate() {
+        *byte ^= rotated[i & 3];
+    }
+}
+
 /// Applies RFC 6455 §5.3 4-byte XOR masking/unmasking in place.
 #[inline]
 pub fn apply_xor_mask(payload: &mut [u8], mask: [u8; 4]) {
-    for (i, byte) in payload.iter_mut().enumerate() {
-        *byte ^= mask[i & 3];
+    apply_xor_mask_at(payload, mask, 0);
+}
+
+struct FrameHeader {
+    fin: bool,
+    rsv: u8,
+    opcode: WsOpcode,
+    mask: Option<[u8; 4]>,
+    header_len: usize,
+    total_len: usize,
+}
+
+#[inline]
+fn min_header_bytes(buf: &[u8]) -> usize {
+    if buf.len() < 2 {
+        2
+    } else {
+        let masked = (buf[1] & 0x80) != 0;
+        let len_extra = match buf[1] & 0x7F {
+            0..=125 => 0,
+            126 => 2,
+            _ => 8,
+        };
+        2 + len_extra + if masked { 4 } else { 0 }
     }
+}
+
+fn decode_frame_header(
+    buf: &[u8],
+    max_payload_bytes: usize,
+    reject_masked: bool,
+) -> Result<Option<FrameHeader>, WsError> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let b0 = buf[0];
+    let b1 = buf[1];
+
+    let fin = (b0 & 0x80) != 0;
+    let rsv = (b0 >> 4) & 0x07;
+    if rsv != 0 {
+        return Err(WsError::ReservedBitsSet(rsv));
+    }
+    let opcode = WsOpcode::from_u8(b0 & 0x0F)?;
+    let masked = (b1 & 0x80) != 0;
+    if reject_masked && masked {
+        return Err(WsError::UnexpectedMaskedServerFrame);
+    }
+    if opcode.is_control() && !fin {
+        return Err(WsError::FragmentedControlFrame);
+    }
+
+    let len7 = b1 & 0x7F;
+    let mut offset = 2usize;
+    let payload_len: usize = match len7 {
+        0..=125 => len7 as usize,
+        126 => {
+            if buf.len() < offset + 2 {
+                return Ok(None);
+            }
+            let raw = u16::from_be_bytes([buf[offset], buf[offset + 1]]) as usize;
+            offset += 2;
+            if raw < 126 {
+                return Err(WsError::NonMinimalLength);
+            }
+            raw
+        }
+        127 => {
+            if buf.len() < offset + 8 {
+                return Ok(None);
+            }
+            let raw64 = u64::from_be_bytes([
+                buf[offset],
+                buf[offset + 1],
+                buf[offset + 2],
+                buf[offset + 3],
+                buf[offset + 4],
+                buf[offset + 5],
+                buf[offset + 6],
+                buf[offset + 7],
+            ]);
+            offset += 8;
+            if (raw64 >> 63) != 0 {
+                return Err(WsError::MalformedFrame("64-bit payload length MSB set"));
+            }
+            if raw64 <= 0xFFFF {
+                return Err(WsError::NonMinimalLength);
+            }
+            usize::try_from(raw64).map_err(|_| WsError::PayloadTooLarge {
+                size: usize::MAX,
+                max: max_payload_bytes,
+            })?
+        }
+        _ => unreachable!(),
+    };
+
+    if opcode.is_control() && payload_len > MAX_CONTROL_PAYLOAD_BYTES {
+        return Err(WsError::ControlFrameTooLarge(payload_len));
+    }
+    if payload_len > max_payload_bytes {
+        return Err(WsError::PayloadTooLarge {
+            size: payload_len,
+            max: max_payload_bytes,
+        });
+    }
+
+    let mask = if masked {
+        if buf.len() < offset + 4 {
+            return Ok(None);
+        }
+        let key = [
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ];
+        offset += 4;
+        Some(key)
+    } else {
+        None
+    };
+
+    let total_len = offset.checked_add(payload_len).ok_or(WsError::PayloadTooLarge {
+        size: usize::MAX,
+        max: max_payload_bytes,
+    })?;
+
+    Ok(Some(FrameHeader {
+        fin,
+        rsv,
+        opcode,
+        mask,
+        header_len: offset,
+        total_len,
+    }))
 }
 
 /// A single RFC 6455 WebSocket wire frame.
@@ -297,7 +582,7 @@ impl WsFrame {
 
     /// Encodes this frame into RFC 6455 wire bytes, applying XOR masking if `self.mask` is `Some`.
     pub fn encode(&self) -> Result<Vec<u8>, WsError> {
-        if self.rsv & !0x07 != 0 || self.rsv != 0 {
+        if self.rsv != 0 {
             return Err(WsError::ReservedBitsSet(self.rsv));
         }
         if self.opcode.is_control() {
@@ -353,116 +638,27 @@ impl WsFrame {
     /// - `Ok(None)` if `buf` does not yet contain a complete frame.
     /// - `Err(WsError)` if the frame violates RFC 6455.
     pub fn decode(buf: &[u8], max_payload_bytes: usize) -> Result<Option<(Self, usize)>, WsError> {
-        if buf.len() < 2 {
+        let Some(hdr) = decode_frame_header(buf, max_payload_bytes, false)? else {
             return Ok(None);
-        }
-        let b0 = buf[0];
-        let b1 = buf[1];
-
-        let fin = (b0 & 0x80) != 0;
-        let rsv = (b0 >> 4) & 0x07;
-        if rsv != 0 {
-            return Err(WsError::ReservedBitsSet(rsv));
-        }
-        let opcode = WsOpcode::from_u8(b0 & 0x0F)?;
-        let masked = (b1 & 0x80) != 0;
-        let len7 = b1 & 0x7F;
-
-        if opcode.is_control() && !fin {
-            return Err(WsError::FragmentedControlFrame);
-        }
-
-        let mut offset = 2usize;
-        let payload_len: usize = match len7 {
-            0..=125 => len7 as usize,
-            126 => {
-                if buf.len() < offset + 2 {
-                    return Ok(None);
-                }
-                let raw = u16::from_be_bytes([buf[offset], buf[offset + 1]]) as usize;
-                offset += 2;
-                if raw < 126 {
-                    return Err(WsError::NonMinimalLength);
-                }
-                raw
-            }
-            127 => {
-                if buf.len() < offset + 8 {
-                    return Ok(None);
-                }
-                let raw64 = u64::from_be_bytes([
-                    buf[offset],
-                    buf[offset + 1],
-                    buf[offset + 2],
-                    buf[offset + 3],
-                    buf[offset + 4],
-                    buf[offset + 5],
-                    buf[offset + 6],
-                    buf[offset + 7],
-                ]);
-                offset += 8;
-                if (raw64 >> 63) != 0 {
-                    return Err(WsError::MalformedFrame("64-bit payload length MSB set"));
-                }
-                if raw64 <= 0xFFFF {
-                    return Err(WsError::NonMinimalLength);
-                }
-                usize::try_from(raw64).map_err(|_| WsError::PayloadTooLarge {
-                    size: usize::MAX,
-                    max: max_payload_bytes,
-                })?
-            }
-            _ => unreachable!(),
         };
-
-        if opcode.is_control() && payload_len > MAX_CONTROL_PAYLOAD_BYTES {
-            return Err(WsError::ControlFrameTooLarge(payload_len));
-        }
-        if payload_len > max_payload_bytes {
-            return Err(WsError::PayloadTooLarge {
-                size: payload_len,
-                max: max_payload_bytes,
-            });
-        }
-
-        let mask = if masked {
-            if buf.len() < offset + 4 {
-                return Ok(None);
-            }
-            let key = [
-                buf[offset],
-                buf[offset + 1],
-                buf[offset + 2],
-                buf[offset + 3],
-            ];
-            offset += 4;
-            Some(key)
-        } else {
-            None
-        };
-
-        let total_len = offset.checked_add(payload_len).ok_or(WsError::PayloadTooLarge {
-            size: usize::MAX,
-            max: max_payload_bytes,
-        })?;
-        if buf.len() < total_len {
+        if buf.len() < hdr.total_len {
             return Ok(None);
         }
 
-        let mut payload = buf[offset..total_len].to_vec();
-        if let Some(key) = mask {
+        let mut payload = buf[hdr.header_len..hdr.total_len].to_vec();
+        if let Some(key) = hdr.mask {
             apply_xor_mask(&mut payload, key);
         }
 
         Ok(Some((
             WsFrame {
-                fin,
-                rsv,
-                opcode,
-                mask,
+                fin: hdr.fin,
+                rsv: hdr.rsv,
+                opcode: hdr.opcode,
+                mask: hdr.mask,
                 payload,
             },
-            total_len,
+            hdr.total_len,
         )))
     }
 }
@@ -478,10 +674,13 @@ pub struct WsClient {
     client_key: String,
     mask_state: u64,
     max_message_bytes: usize,
+    max_rx_buffer_bytes: Option<usize>,
     rx_buf: Vec<u8>,
     frag_opcode: Option<WsOpcode>,
     frag_buf: Vec<u8>,
     outbound: Vec<Vec<u8>>,
+    pending_pong: Option<Vec<u8>>,
+    coalesced_pongs: u64,
     close_code: Option<u16>,
     close_reason: String,
 }
@@ -499,10 +698,13 @@ impl WsClient {
                 mask_seed
             },
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            max_rx_buffer_bytes: None,
             rx_buf: Vec::new(),
             frag_opcode: None,
             frag_buf: Vec::new(),
             outbound: Vec::new(),
+            pending_pong: None,
+            coalesced_pongs: 0,
             close_code: None,
             close_reason: String::new(),
         }
@@ -512,6 +714,37 @@ impl WsClient {
     pub fn with_max_message_bytes(mut self, max_bytes: usize) -> Self {
         self.max_message_bytes = max_bytes;
         self
+    }
+
+    /// Configures the maximum allowed incomplete receive buffer size in bytes.
+    pub fn with_max_rx_buffer_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_rx_buffer_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Returns the effective incomplete receive buffer limit in bytes.
+    #[inline]
+    pub fn max_rx_buffer_bytes(&self) -> usize {
+        self.max_rx_buffer_bytes
+            .unwrap_or_else(|| self.max_message_bytes.saturating_add(MAX_FRAME_HEADER_BYTES))
+    }
+
+    /// Returns the number of bytes currently buffered for an incomplete incoming frame.
+    #[inline]
+    pub fn rx_buf_len(&self) -> usize {
+        self.rx_buf.len()
+    }
+
+    /// Returns the number of queued outbound frames (including at most one coalesced auto-`Pong`).
+    #[inline]
+    pub fn pending_outbound_len(&self) -> usize {
+        self.outbound.len() + usize::from(self.pending_pong.is_some())
+    }
+
+    /// Returns how many redundant auto-`Pong` replies were coalesced under Ping bursts.
+    #[inline]
+    pub const fn coalesced_pongs(&self) -> u64 {
+        self.coalesced_pongs
     }
 
     /// Returns the current [`WsState`].
@@ -538,9 +771,39 @@ impl WsClient {
         &self.close_reason
     }
 
-    /// Builds an HTTP/1.1 WebSocket Upgrade request for `host` and `path`.
-    pub fn build_handshake_request(&self, host: &str, path: &str, protocols: &[&str]) -> String {
+    /// Builds an HTTP/1.1 WebSocket Upgrade request for `host` and `path`, rejecting
+    /// CRLF, CTL, malformed authority/path/key, and invalid or duplicate subprotocol tokens.
+    pub fn build_handshake_request(
+        &self,
+        host: &str,
+        path: &str,
+        protocols: &[&str],
+    ) -> Result<String, WsError> {
+        if !is_valid_ws_host(host) {
+            return Err(WsError::HandshakeFailed("invalid Host header"));
+        }
         let norm_path = if path.is_empty() { "/" } else { path };
+        if !is_valid_ws_path(norm_path) {
+            return Err(WsError::HandshakeFailed("invalid request path"));
+        }
+        if !is_valid_sec_websocket_key(&self.client_key) {
+            return Err(WsError::HandshakeFailed("invalid Sec-WebSocket-Key"));
+        }
+        if !protocols.is_empty() {
+            let mut seen = BTreeSet::new();
+            for &proto in protocols {
+                if !crate::fetch_streams::is_valid_header_name(proto) {
+                    return Err(WsError::HandshakeFailed(
+                        "invalid Sec-WebSocket-Protocol token",
+                    ));
+                }
+                if !seen.insert(proto) {
+                    return Err(WsError::HandshakeFailed(
+                        "duplicate Sec-WebSocket-Protocol token",
+                    ));
+                }
+            }
+        }
         let mut req = alloc::format!(
             "GET {norm_path} HTTP/1.1\r\n\
              Host: {host}\r\n\
@@ -556,7 +819,7 @@ impl WsClient {
             req.push_str("\r\n");
         }
         req.push_str("\r\n");
-        req
+        Ok(req)
     }
 
     /// Verifies the server's HTTP `101 Switching Protocols` handshake response headers and
@@ -572,12 +835,20 @@ impl WsClient {
         if status_code != 101 {
             return Err(WsError::HandshakeFailed("expected HTTP 101 status"));
         }
+        if !is_valid_sec_websocket_key(&self.client_key) {
+            return Err(WsError::HandshakeFailed("invalid Sec-WebSocket-Key"));
+        }
 
         let mut upgrade_ok = false;
         let mut connection_ok = false;
         let mut accept_header: Option<&str> = None;
 
         for &(name, value) in headers {
+            if !crate::fetch_streams::is_valid_header_name(name)
+                || !is_valid_header_value_no_ctl(value)
+            {
+                return Err(WsError::HandshakeFailed("invalid response header"));
+            }
             if name.eq_ignore_ascii_case("upgrade") {
                 if value.trim().eq_ignore_ascii_case("websocket") {
                     upgrade_ok = true;
@@ -590,6 +861,9 @@ impl WsClient {
                     connection_ok = true;
                 }
             } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                if accept_header.is_some() {
+                    return Err(WsError::HandshakeFailed("duplicate Sec-WebSocket-Accept"));
+                }
                 accept_header = Some(value);
             }
         }
@@ -693,94 +967,230 @@ impl WsClient {
         Ok(wire)
     }
 
-    /// Drains any automatically queued outbound frames (such as auto-`Pong` replies to server
-    /// `Ping` frames or `Close` handshake acknowledgements).
+    /// Drains any automatically queued outbound frames (such as the coalesced auto-`Pong`
+    /// reply to server `Ping` frames or `Close` handshake acknowledgements).
     pub fn drain_outbound(&mut self) -> Vec<Vec<u8>> {
-        core::mem::take(&mut self.outbound)
+        let mut out = core::mem::take(&mut self.outbound);
+        if let Some(pong_payload) = self.pending_pong.take() {
+            if let Ok(pong_wire) = self.encode_client_frame(WsOpcode::Pong, true, &pong_payload) {
+                out.push(pong_wire);
+            }
+        }
+        out
+    }
+
+    fn clear_rx_buf(&mut self) {
+        self.rx_buf.clear();
+        if self.rx_buf.capacity() > MAX_RETAINED_RX_CAPACITY {
+            self.rx_buf.shrink_to(0);
+        }
     }
 
     /// Feeds raw bytes received from the server into the client parser/state machine.
     ///
-    /// - Rejects server frames with the MASK bit set (RFC 6455 §5.1).
-    /// - Handles interleaved control frames (`Ping` -> auto-queues masked `Pong`, `Pong`, `Close`)
-    ///   without disrupting in-progress fragmented data messages.
+    /// - Caps incomplete frame buffering at [`WsClient::max_rx_buffer_bytes`].
+    /// - Rejects server frames with the MASK bit set immediately at the 2-byte header (RFC 6455 §5.1).
+    /// - Handles interleaved control frames (`Ping` -> coalesced masked `Pong` per RFC 6455 §5.5.3,
+    ///   `Pong`, `Close`) without disrupting in-progress fragmented data messages.
     /// - Reassembles fragmented `Text`/`Binary` messages and validates UTF-8 on `Text` frames.
     pub fn feed_server_bytes(&mut self, bytes: &[u8]) -> Result<Vec<WsEvent>, WsError> {
         if !matches!(self.state, WsState::Open | WsState::Closing) {
             return Err(WsError::InvalidState(self.state));
         }
-        self.rx_buf.extend_from_slice(bytes);
+        let res = self.feed_server_bytes_inner(bytes);
+        if res.is_err() {
+            self.clear_rx_buf();
+        }
+        res
+    }
+
+    fn feed_server_bytes_inner(&mut self, bytes: &[u8]) -> Result<Vec<WsEvent>, WsError> {
+        let max_rx = self.max_rx_buffer_bytes();
         let mut events = Vec::new();
+        let mut src_offset = 0usize;
 
-        while let Some((frame, consumed)) = WsFrame::decode(&self.rx_buf, self.max_message_bytes)? {
-            self.rx_buf.drain(..consumed);
-
-            if frame.mask.is_some() {
-                return Err(WsError::UnexpectedMaskedServerFrame);
-            }
-
-            match frame.opcode {
-                WsOpcode::Ping => {
-                    // RFC 6455 §5.5.3: automatically enqueue masked Pong with identical payload.
-                    let pong_wire =
-                        self.encode_client_frame(WsOpcode::Pong, true, &frame.payload)?;
-                    self.outbound.push(pong_wire);
-                    events.push(WsEvent::Ping(frame.payload));
-                }
-                WsOpcode::Pong => {
-                    events.push(WsEvent::Pong(frame.payload));
-                }
-                WsOpcode::Close => {
-                    let (code, reason) = parse_close_payload(&frame.payload)?;
-                    self.close_code = code;
-                    self.close_reason = reason.clone();
-                    if self.state == WsState::Open {
-                        // Reply with a masked Close frame echoing the close code (or 1000).
-                        let reply_code = code.unwrap_or(CLOSE_NORMAL);
-                        let reply_wire = self.encode_client_frame(
-                            WsOpcode::Close,
-                            true,
-                            &reply_code.to_be_bytes(),
-                        )?;
-                        self.outbound.push(reply_wire);
+        // Phase 1: complete at most the single partial frame carried over in `rx_buf`,
+        // copying only the exact bytes needed for that frame.
+        while !self.rx_buf.is_empty() {
+            let hdr = match decode_frame_header(&self.rx_buf, self.max_message_bytes, true)? {
+                Some(h) => h,
+                None => {
+                    if src_offset >= bytes.len() {
+                        return Ok(events);
                     }
-                    self.state = WsState::Closed;
-                    events.push(WsEvent::Close { code, reason });
-                    break;
-                }
-                WsOpcode::Text | WsOpcode::Binary => {
-                    if self.frag_opcode.is_some() {
-                        return Err(WsError::ExpectedContinuation);
-                    }
-                    if frame.fin {
-                        events.push(finalize_data_message(frame.opcode, frame.payload)?);
-                    } else {
-                        self.frag_opcode = Some(frame.opcode);
-                        self.frag_buf = frame.payload;
-                    }
-                }
-                WsOpcode::Continuation => {
-                    let Some(start_op) = self.frag_opcode else {
-                        return Err(WsError::UnexpectedContinuation);
-                    };
-                    let new_len = self.frag_buf.len().saturating_add(frame.payload.len());
-                    if new_len > self.max_message_bytes {
+                    let target = min_header_bytes(&self.rx_buf);
+                    let need = target.saturating_sub(self.rx_buf.len());
+                    let take = need.min(bytes.len() - src_offset);
+                    let new_len =
+                        self.rx_buf
+                            .len()
+                            .checked_add(take)
+                            .ok_or(WsError::PayloadTooLarge {
+                                size: usize::MAX,
+                                max: max_rx,
+                            })?;
+                    if new_len > max_rx {
                         return Err(WsError::PayloadTooLarge {
                             size: new_len,
-                            max: self.max_message_bytes,
+                            max: max_rx,
                         });
                     }
-                    self.frag_buf.extend_from_slice(&frame.payload);
-                    if frame.fin {
-                        self.frag_opcode = None;
-                        let assembled = core::mem::take(&mut self.frag_buf);
-                        events.push(finalize_data_message(start_op, assembled)?);
-                    }
+                    self.rx_buf
+                        .extend_from_slice(&bytes[src_offset..src_offset + take]);
+                    src_offset += take;
+                    continue;
                 }
+            };
+
+            if hdr.total_len > max_rx {
+                return Err(WsError::PayloadTooLarge {
+                    size: hdr.total_len,
+                    max: max_rx,
+                });
+            }
+
+            let need = hdr.total_len.saturating_sub(self.rx_buf.len());
+            let avail = bytes.len() - src_offset;
+            if avail < need {
+                self.rx_buf.extend_from_slice(&bytes[src_offset..]);
+                return Ok(events);
+            }
+
+            if need > 0 {
+                self.rx_buf
+                    .extend_from_slice(&bytes[src_offset..src_offset + need]);
+                src_offset += need;
+            }
+
+            let payload = self.rx_buf[hdr.header_len..hdr.total_len].to_vec();
+            self.clear_rx_buf();
+            let closed = self.handle_server_frame(hdr.fin, hdr.opcode, payload, &mut events)?;
+            if closed {
+                return Ok(events);
+            }
+            break;
+        }
+
+        // Phase 2: zero-copy O(N) cursor scan across remaining input bytes.
+        while src_offset < bytes.len() {
+            let remaining = &bytes[src_offset..];
+            let Some(hdr) = decode_frame_header(remaining, self.max_message_bytes, true)? else {
+                if remaining.len() > max_rx {
+                    return Err(WsError::PayloadTooLarge {
+                        size: remaining.len(),
+                        max: max_rx,
+                    });
+                }
+                self.rx_buf.extend_from_slice(remaining);
+                break;
+            };
+            if hdr.total_len > max_rx {
+                return Err(WsError::PayloadTooLarge {
+                    size: hdr.total_len,
+                    max: max_rx,
+                });
+            }
+            if remaining.len() < hdr.total_len {
+                self.rx_buf.extend_from_slice(remaining);
+                break;
+            }
+
+            let payload = remaining[hdr.header_len..hdr.total_len].to_vec();
+            src_offset += hdr.total_len;
+            let closed = self.handle_server_frame(hdr.fin, hdr.opcode, payload, &mut events)?;
+            if closed {
+                self.clear_rx_buf();
+                return Ok(events);
             }
         }
 
         Ok(events)
+    }
+
+    fn handle_server_frame(
+        &mut self,
+        fin: bool,
+        opcode: WsOpcode,
+        payload: Vec<u8>,
+        events: &mut Vec<WsEvent>,
+    ) -> Result<bool, WsError> {
+        match opcode {
+            WsOpcode::Ping => {
+                if payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
+                    return Err(WsError::ControlFrameTooLarge(payload.len()));
+                }
+                // RFC 6455 §5.5.3: coalesce pending auto-Pong to the latest Ping to prevent
+                // unbounded queue memory and masking CPU amplification under Ping floods.
+                if self.pending_pong.is_some() {
+                    self.coalesced_pongs = self.coalesced_pongs.saturating_add(1);
+                }
+                self.pending_pong = Some(payload.clone());
+                events.push(WsEvent::Ping(payload));
+            }
+            WsOpcode::Pong => {
+                events.push(WsEvent::Pong(payload));
+            }
+            WsOpcode::Close => {
+                let (code, reason) = parse_close_payload(&payload)?;
+                self.close_code = code;
+                self.close_reason = reason.clone();
+                self.pending_pong = None;
+                self.frag_opcode = None;
+                self.frag_buf.clear();
+                if self.state == WsState::Open {
+                    // Reply with a masked Close frame echoing the close code (or 1000).
+                    let reply_code = code.unwrap_or(CLOSE_NORMAL);
+                    let reply_wire = self.encode_client_frame(
+                        WsOpcode::Close,
+                        true,
+                        &reply_code.to_be_bytes(),
+                    )?;
+                    self.outbound.push(reply_wire);
+                }
+                self.state = WsState::Closed;
+                events.push(WsEvent::Close { code, reason });
+                return Ok(true);
+            }
+            WsOpcode::Text | WsOpcode::Binary => {
+                if self.frag_opcode.is_some() {
+                    return Err(WsError::ExpectedContinuation);
+                }
+                if fin {
+                    events.push(finalize_data_message(opcode, payload)?);
+                } else {
+                    self.frag_opcode = Some(opcode);
+                    self.frag_buf = payload;
+                }
+            }
+            WsOpcode::Continuation => {
+                let Some(start_op) = self.frag_opcode else {
+                    return Err(WsError::UnexpectedContinuation);
+                };
+                let new_len = self
+                    .frag_buf
+                    .len()
+                    .checked_add(payload.len())
+                    .ok_or(WsError::PayloadTooLarge {
+                        size: usize::MAX,
+                        max: self.max_message_bytes,
+                    })?;
+                if new_len > self.max_message_bytes {
+                    self.frag_opcode = None;
+                    self.frag_buf.clear();
+                    return Err(WsError::PayloadTooLarge {
+                        size: new_len,
+                        max: self.max_message_bytes,
+                    });
+                }
+                self.frag_buf.extend_from_slice(&payload);
+                if fin {
+                    self.frag_opcode = None;
+                    let assembled = core::mem::take(&mut self.frag_buf);
+                    events.push(finalize_data_message(start_op, assembled)?);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -833,7 +1243,9 @@ mod tests {
         let mut client = WsClient::new(key, 0x1234_5678);
         assert_eq!(client.state(), WsState::Connecting);
 
-        let req = client.build_handshake_request("server.example.com", "/chat", &["chat"]);
+        let req = client
+            .build_handshake_request("server.example.com", "/chat", &["chat"])
+            .unwrap();
         assert!(req.contains("Upgrade: websocket\r\n"));
         assert!(req.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
         assert!(req.contains("Sec-WebSocket-Protocol: chat\r\n"));
