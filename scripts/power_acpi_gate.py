@@ -46,7 +46,8 @@ def launch(iso,disk,out,tag,reboot):
  return dict(q=q,proc=proc,text=text,wait=wait,ended=ended,stop=stop,began=began)
 
 def desktop(g,start=0):
- g['wait'](r'\[timer\.mode\] tsc_deadline=1 .* invariant_tsc=1 arat=1',start)
+ # The kernel's timer line (kernel/src/apic.rs): the TSC-deadline timer and an invariant TSC.
+ g['wait'](r'\[timer\.source\] [^\n]*tsc_deadline=1 invariant_tsc=1',start)
  g['wait'](r'\[acpi\.power\] s5=1 ',start)
  g['wait'](r'\[shell.app.registered.reply\] target=15 .*committed=1',start,240)
  g['wait'](r'\[linen.disk.publish.done\]',start,240)
