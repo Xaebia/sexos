@@ -115,6 +115,9 @@ pub fn tile_mma(kind: Mma, k_steps: u32) -> Option<Kernel> {
     }
     let bytes = sm86::assemble(&code);
     Some(Kernel {
+        stage: Default::default(),
+        io: Default::default(),
+        header: Default::default(),
         code,
         bytes,
         regs: 48,
