@@ -48,6 +48,7 @@ const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_PROXY_CONNS: usize = 256;
 const MAX_CONCURRENT_ADMIN_CONNS: usize = 32;
+const MAX_UPSTREAM_CONNECT_ADDRS: usize = 8;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
@@ -127,7 +128,7 @@ struct DaemonState {
     engine: EdgeEngine,
     multipass: MultipassShibariVerifier,
     admin_token_sha256: Option<[u8; 32]>,
-    admin_bind_port: Option<u16>,
+    admin_bind_addr: Option<SocketAddr>,
     allow_loopback_upstreams: bool,
     next_session_seq: u64,
 }
@@ -193,7 +194,7 @@ impl DaemonState {
             engine,
             multipass,
             admin_token_sha256,
-            admin_bind_port: None,
+            admin_bind_addr: None,
             allow_loopback_upstreams,
             next_session_seq: 1,
         })
@@ -501,7 +502,7 @@ fn main() {
     });
 
     let admin_local = admin_listener.local_addr().ok();
-    daemon_state.admin_bind_port = admin_local.map(|a| a.port());
+    daemon_state.admin_bind_addr = admin_local;
     if !is_loopback_socket_addr(admin_local) {
         eprintln!(
             "warning: --admin is bound to non-loopback address {}; ensure Bearer token transport is protected",
@@ -788,6 +789,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawHttpRequest>, H
 
     let mut headers = Vec::new();
     let mut content_len: Option<usize> = None;
+    let mut host_seen = false;
     for line in lines {
         if headers.len() >= MAX_HTTP_HEADERS {
             return Err(HttpParseError::HeadersTooLarge);
@@ -806,6 +808,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawHttpRequest>, H
         let val = v.trim_matches(|c| c == ' ' || c == '\t');
         if !is_valid_header_value(val) {
             return Err(HttpParseError::Malformed("invalid HTTP header value"));
+        }
+        if k.eq_ignore_ascii_case("host") {
+            if host_seen {
+                return Err(HttpParseError::Malformed("duplicate Host header"));
+            }
+            if val.is_empty() || val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return Err(HttpParseError::Malformed("invalid Host header"));
+            }
+            host_seen = true;
         }
         if k.eq_ignore_ascii_case("transfer-encoding") {
             return Err(HttpParseError::UnsupportedTransferEncoding);
@@ -826,6 +837,11 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawHttpRequest>, H
             content_len = Some(parsed);
         }
         headers.push((k.to_string(), val.to_string()));
+    }
+    if version == "HTTP/1.1" && !host_seen {
+        return Err(HttpParseError::Malformed(
+            "missing Host header in HTTP/1.1 request",
+        ));
     }
 
     let expected_len = content_len.unwrap_or(0);
@@ -1197,6 +1213,50 @@ fn is_obfuscated_numeric_ipv4(host: &str) -> bool {
     })
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(mapped);
+            }
+            let segs = v6.segments();
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+                let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                return IpAddr::V4(v4);
+            }
+            IpAddr::V6(v6)
+        }
+    }
+}
+
+/// Returns `true` for IPv4 loopback, IPv6 `::1`, IPv4-mapped `::ffff:127.0.0.0/104`,
+/// and IPv4-compatible `::127.0.0.0/104`.
+fn is_effective_loopback(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+/// Returns `true` if `(ip, port)` could reach the local Admin API listener, including via
+/// IPv4-mapped/compatible loopback aliases or a wildcard admin bind (`0.0.0.0` / `::`).
+fn targets_local_admin_ip(ip: IpAddr, port: u16, admin_bind_addr: Option<SocketAddr>) -> bool {
+    let Some(admin) = admin_bind_addr else {
+        return false;
+    };
+    if port != admin.port() {
+        return false;
+    }
+    if admin.ip().is_unspecified() {
+        return true;
+    }
+    if is_effective_loopback(ip) && is_effective_loopback(admin.ip()) {
+        return true;
+    }
+    canonical_ip(ip) == canonical_ip(admin.ip())
+}
+
 fn validate_upstream_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> Result<(), &'static str> {
     let [a, b, _, _] = v4.octets();
     if a == 0 {
@@ -1224,20 +1284,39 @@ fn validate_upstream_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), &'static
             if v6.is_unspecified() {
                 return Err("unspecified IPv6 address blocked");
             }
+            if v6.is_loopback() {
+                if !allow_loopback {
+                    return Err("loopback IPv6 upstream blocked");
+                }
+                return Ok(());
+            }
             if v6.is_multicast() {
                 return Err("multicast IPv6 address blocked");
             }
             let segs = v6.segments();
+            // Deprecated IPv4-compatible ::/96 (:: and ::1 already handled above)
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+                return Err("IPv4-compatible IPv6 address (::/96) blocked");
+            }
+            // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+            if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                return Err("IPv4-translated IPv6 address (::ffff:0:0/96) blocked");
+            }
+            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                return Err("NAT64 IPv6 address (64:ff9b::/96) blocked");
+            }
+            // Unique local addresses fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::*)
+            if (segs[0] & 0xfe00) == 0xfc00 {
+                return Err("unique-local IPv6 address (fc00::/7) blocked");
+            }
             // Link-local fe80::/10
             if (segs[0] & 0xffc0) == 0xfe80 {
-                return Err("link-local IPv6 address blocked");
+                return Err("link-local IPv6 address (fe80::/10) blocked");
             }
-            // AWS IPv6 IMDS fd00:ec2::254
-            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
-                return Err("cloud metadata IPv6 address blocked");
-            }
-            if v6.is_loopback() && !allow_loopback {
-                return Err("loopback IPv6 upstream blocked");
+            // Deprecated site-local fec0::/10
+            if (segs[0] & 0xffc0) == 0xfec0 {
+                return Err("site-local IPv6 address (fec0::/10) blocked");
             }
             Ok(())
         }
@@ -1247,7 +1326,7 @@ fn validate_upstream_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), &'static
 fn validate_upstream_target(
     upstream: &UpstreamTarget,
     allow_loopback: bool,
-    admin_port: Option<u16>,
+    admin_bind_addr: Option<SocketAddr>,
 ) -> Result<(), &'static str> {
     match upstream {
         UpstreamTarget::Ring { engine, endpoint } => {
@@ -1262,27 +1341,35 @@ fn validate_upstream_target(
                 || host.contains('/')
                 || host.contains('@')
                 || host.contains('\\')
+                || host.contains('%')
             {
                 return Err("invalid host in TCP upstream");
             }
             let host_lower = host.to_ascii_lowercase();
-            if is_blocked_metadata_hostname(&host_lower) {
+            let host_clean = host_lower.trim_end_matches('.');
+            if host_clean.is_empty() {
+                return Err("invalid host in TCP upstream");
+            }
+            if is_blocked_metadata_hostname(host_clean) {
                 return Err("cloud metadata hostname blocked");
             }
-            if is_obfuscated_numeric_ipv4(&host_lower) {
+            if is_obfuscated_numeric_ipv4(host_clean) {
                 return Err("obfuscated numeric IPv4 upstream host blocked");
             }
-            if is_loopback_hostname(&host_lower) {
+            if is_loopback_hostname(host_clean) {
                 if !allow_loopback {
                     return Err("loopback hostname upstream blocked");
                 }
-                if admin_port == Some(*port) {
+                if admin_bind_addr.is_some_and(|a| {
+                    a.port() == *port
+                        && (a.ip().is_unspecified() || is_effective_loopback(a.ip()))
+                }) {
                     return Err("proxying to local admin API port is forbidden");
                 }
             }
-            if let Ok(ip) = host.parse::<IpAddr>() {
+            if let Ok(ip) = host_clean.parse::<IpAddr>() {
                 validate_upstream_ip(ip, allow_loopback)?;
-                if ip.is_loopback() && admin_port == Some(*port) {
+                if targets_local_admin_ip(ip, *port, admin_bind_addr) {
                     return Err("proxying to local admin API port is forbidden");
                 }
             }
@@ -1300,13 +1387,13 @@ fn connect_validated_upstream(
     host: &str,
     port: u16,
     allow_loopback: bool,
-    admin_port: Option<u16>,
+    admin_bind_addr: Option<SocketAddr>,
 ) -> Result<TcpStream, UpstreamConnectError> {
     let target = UpstreamTarget::Tcp {
         host: host.to_string(),
         port,
     };
-    validate_upstream_target(&target, allow_loopback, admin_port)
+    validate_upstream_target(&target, allow_loopback, admin_bind_addr)
         .map_err(UpstreamConnectError::Blocked)?;
 
     let resolved: Vec<SocketAddr> = (host, port)
@@ -1317,18 +1404,24 @@ fn connect_validated_upstream(
         return Err(UpstreamConnectError::Unreachable);
     }
 
-    // Validate EVERY resolved IP (prevents DNS rebinding to metadata/loopback).
+    // Validate EVERY resolved IP (prevents DNS rebinding to metadata/loopback/admin).
     for addr in &resolved {
         validate_upstream_ip(addr.ip(), allow_loopback).map_err(UpstreamConnectError::Blocked)?;
-        if addr.ip().is_loopback() && admin_port == Some(addr.port()) {
+        if targets_local_admin_ip(addr.ip(), addr.port(), admin_bind_addr) {
             return Err(UpstreamConnectError::Blocked(
                 "proxying to local admin API port is forbidden",
             ));
         }
     }
 
-    for addr in resolved {
-        if let Ok(stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+    let connect_deadline = Instant::now() + CONNECT_TIMEOUT;
+    for addr in resolved.into_iter().take(MAX_UPSTREAM_CONNECT_ADDRS) {
+        let now = Instant::now();
+        if now >= connect_deadline {
+            break;
+        }
+        let remain = connect_deadline.saturating_duration_since(now);
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, remain) {
             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             return Ok(stream);
@@ -1394,14 +1487,14 @@ fn handle_proxy_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>
     };
 
     let now_ms = now_epoch_ms();
-    let (decision, allow_loopback, admin_port) = {
+    let (decision, allow_loopback, admin_bind_addr) = {
         let mut guard = lock_state(&state);
         guard.multipass.set_now_ms(now_ms);
         let allow_loopback = guard.allow_loopback_upstreams;
-        let admin_port = guard.admin_bind_port;
+        let admin_bind_addr = guard.admin_bind_addr;
         let DaemonState { engine, multipass, .. } = &mut *guard;
         let d = engine.route_request(&edge_req, Some(multipass), now_ms);
-        (d, allow_loopback, admin_port)
+        (d, allow_loopback, admin_bind_addr)
     };
 
     match decision {
@@ -1421,8 +1514,12 @@ fn handle_proxy_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>
         }
         RouteDecision::Proxy(proxied) => match proxied.upstream {
             UpstreamTarget::Tcp { host, port } => {
-                let mut upstream =
-                    match connect_validated_upstream(&host, port, allow_loopback, admin_port) {
+                let mut upstream = match connect_validated_upstream(
+                    &host,
+                    port,
+                    allow_loopback,
+                    admin_bind_addr,
+                ) {
                         Ok(s) => s,
                         Err(UpstreamConnectError::Blocked(reason)) => {
                             let resp = json_error_response(403, reason);
@@ -1624,7 +1721,7 @@ fn dispatch_admin(
             if let Err(reason) = validate_upstream_target(
                 &upstream,
                 guard.allow_loopback_upstreams,
-                guard.admin_bind_port,
+                guard.admin_bind_addr,
             ) {
                 return admin_err_json(403, reason);
             }
@@ -1689,16 +1786,22 @@ fn dispatch_admin(
         ("POST", "/api/v1/auth/session") => {
             let subject = extract_json_str(body, "subject").unwrap_or_else(|| "admin".into());
             let policy = extract_json_str(body, "policy").unwrap_or_else(|| "*".into());
-            if subject.contains('|')
+            if subject.trim().is_empty()
+                || policy.trim().is_empty()
+                || subject.contains('|')
                 || policy.contains('|')
                 || has_ctrl_char(&subject)
                 || has_ctrl_char(&policy)
             {
-                return admin_err_json(400, "invalid characters in subject or policy");
+                return admin_err_json(400, "invalid subject or policy");
             }
-            let role = extract_json_str(body, "role")
-                .and_then(|r| MultipassRole::parse(&r))
-                .unwrap_or(MultipassRole::Member);
+            let role = match extract_json_str(body, "role") {
+                Some(r) => match MultipassRole::parse(&r) {
+                    Some(parsed) => parsed,
+                    None => return admin_err_json(400, "invalid role"),
+                },
+                None => MultipassRole::Member,
+            };
             let seq = guard.next_session_seq;
             guard.next_session_seq = guard.next_session_seq.saturating_add(1);
             let token = guard.multipass.mint_session(
@@ -1715,15 +1818,28 @@ fn dispatch_admin(
             let user = extract_json_str(body, "user").unwrap_or_else(|| "admin".into());
             let device = extract_json_str(body, "device_id").unwrap_or_else(|| "device-1".into());
             let policy = extract_json_str(body, "policy").unwrap_or_else(|| "media".into());
-            if has_ctrl_char(&user) || has_ctrl_char(&device) || has_ctrl_char(&policy) {
-                return admin_err_json(400, "invalid control characters in app-token parameters");
+            if user.trim().is_empty()
+                || device.trim().is_empty()
+                || policy.trim().is_empty()
+                || user.contains('|')
+                || device.contains('|')
+                || policy.contains('|')
+                || has_ctrl_char(&user)
+                || has_ctrl_char(&device)
+                || has_ctrl_char(&policy)
+            {
+                return admin_err_json(400, "invalid app-token parameters");
             }
-            let app = match extract_json_str(body, "app").as_deref() {
-                Some("subsonic") => AppClientKind::Subsonic,
-                Some("immich") => AppClientKind::Immich,
-                Some("s3") => AppClientKind::S3,
-                Some("dav") => AppClientKind::Dav,
-                _ => AppClientKind::Jellyfin,
+            let app = match extract_json_str(body, "app") {
+                None => AppClientKind::Jellyfin,
+                Some(a) => match a.trim().to_ascii_lowercase().as_str() {
+                    "jellyfin" => AppClientKind::Jellyfin,
+                    "subsonic" => AppClientKind::Subsonic,
+                    "immich" => AppClientKind::Immich,
+                    "s3" => AppClientKind::S3,
+                    "dav" => AppClientKind::Dav,
+                    _ => return admin_err_json(400, "invalid app client kind"),
+                },
             };
             let (id, token) = guard
                 .multipass
@@ -2041,6 +2157,26 @@ mod tests {
         assert_eq!(env_cfg.admin_bind, "127.0.0.1:9082");
         assert_eq!(env_cfg.admin_token.as_deref(), Some(TEST_ADMIN_TOKEN));
 
+        // Empty env secrets fail closed.
+        for (env_k, env_v) in [
+            ("SEX_EDGE_ADMIN_TOKEN", ""),
+            ("SEX_EDGE_ADMIN_TOKEN", "   "),
+            ("SEX_EDGE_MULTIPASS_SECRET", ""),
+            ("SEX_EDGE_MULTIPASS_SECRET", " \t "),
+        ] {
+            let res = parse_cli_with_env(&bare_args, |k| {
+                if k == env_k {
+                    Some(env_v.into())
+                } else {
+                    None
+                }
+            });
+            assert!(
+                res.is_err(),
+                "{env_k}={env_v:?} must fail closed"
+            );
+        }
+
         // Empty secrets / all-zero rustdesk key are rejected.
         let bad_args: Vec<String> = ["sex-edge", "serve", "--admin-token", "   "]
             .iter()
@@ -2231,6 +2367,43 @@ mod tests {
             te.starts_with("HTTP/1.1 501 Not Implemented"),
             "Transfer-Encoding smuggling must be rejected with 501, got: {te}"
         );
+
+        // [P1-1] Duplicate Host, whitespace Host, empty Host, and missing HTTP/1.1 Host -> 400.
+        let dup_host = send_http(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: public\r\nHost: internal\r\n\r\n",
+        );
+        assert!(
+            dup_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "duplicate Host header must return 400, got: {dup_host}"
+        );
+
+        let ws_host = send_http(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: bad host\r\n\r\n",
+        );
+        assert!(
+            ws_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "whitespace Host header must return 400, got: {ws_host}"
+        );
+
+        let empty_host = send_http(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: \r\n\r\n",
+        );
+        assert!(
+            empty_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "empty Host header must return 400, got: {empty_host}"
+        );
+
+        let missing_host = send_http(
+            addr,
+            "GET /healthz HTTP/1.1\r\n\r\n",
+        );
+        assert!(
+            missing_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "missing HTTP/1.1 Host header must return 400, got: {missing_host}"
+        );
     }
 
     #[test]
@@ -2300,6 +2473,64 @@ mod tests {
         );
         assert_eq!(s_ok.status, 201);
         assert!(extract_json_str(&s_ok.body, "token").is_some());
+
+        // [P1-3] Reject empty/whitespace claims, pipe chars in app-token, and unrecognized role/app.
+        for bad_session in [
+            r#"{"subject":"","policy":"media"}"#,
+            r#"{"subject":"   ","policy":"media"}"#,
+            r#"{"subject":"alice","policy":""}"#,
+            r#"{"subject":"alice","policy":"  "}"#,
+            r#"{"subject":"alice","policy":"media","role":"superadmin"}"#,
+            r#"{"subject":"alice","policy":"media","role":""}"#,
+        ] {
+            let r = dispatch_admin(
+                &state,
+                "POST",
+                "/api/v1/auth/session",
+                &auth,
+                bad_session,
+                now_epoch_ms(),
+            );
+            assert_eq!(
+                r.status, 400,
+                "session body {bad_session} must return 400, got {r:?}"
+            );
+        }
+
+        for bad_app in [
+            r#"{"user":"","device_id":"d1","policy":"media"}"#,
+            r#"{"user":"   ","device_id":"d1","policy":"media"}"#,
+            r#"{"user":"alice","device_id":" ","policy":"media"}"#,
+            r#"{"user":"alice","device_id":"d1","policy":" "}"#,
+            r#"{"user":"alice|admin","device_id":"d1","policy":"media"}"#,
+            r#"{"user":"alice","device_id":"d1|x","policy":"media"}"#,
+            r#"{"user":"alice","device_id":"d1","policy":"media|*"}"#,
+            r#"{"user":"alice","device_id":"d1","policy":"media","app":"unknown-client"}"#,
+        ] {
+            let r = dispatch_admin(
+                &state,
+                "POST",
+                "/api/v1/auth/app-token",
+                &auth,
+                bad_app,
+                now_epoch_ms(),
+            );
+            assert_eq!(
+                r.status, 400,
+                "app-token body {bad_app} must return 400, got {r:?}"
+            );
+        }
+
+        let app_ok = dispatch_admin(
+            &state,
+            "POST",
+            "/api/v1/auth/app-token",
+            &auth,
+            r#"{"user":"alice","device_id":"dev-1","policy":"media","app":"jellyfin"}"#,
+            now_epoch_ms(),
+        );
+        assert_eq!(app_ok.status, 201);
+        assert!(extract_json_str(&app_ok.body, "token").is_some());
     }
 
     #[test]
@@ -2365,18 +2596,30 @@ mod tests {
 
         for blocked_upstream in [
             "tcp://169.254.169.254:80",
+            "tcp://169.254.169.254.:80",
             "tcp://[::ffff:169.254.169.254]:80",
-            "tcp://[fe80::1]:80",
+            "tcp://[::169.254.169.254]:80",
+            "tcp://[::ffff:0:169.254.169.254]:80",
+            "tcp://[64:ff9b::169.254.169.254]:80",
+            "tcp://[fc00::1]:80",
+            "tcp://[fd00:ec2::253]:80",
             "tcp://[fd00:ec2::254]:80",
+            "tcp://[fe80::1]:80",
+            "tcp://[fe80::1%en0]:80",
+            "tcp://[fec0::1]:80",
             "tcp://metadata.google.internal:80",
+            "tcp://metadata.google.internal.:80",
             "tcp://0.0.0.0:8082",
             "tcp://[::]:8082",
             "tcp://127.0.0.1:8082",
+            "tcp://127.0.0.1.:8082",
             "tcp://[::1]:8082",
             "tcp://[::ffff:127.0.0.1]:8082",
             "tcp://localhost:8082",
             "tcp://2130706433:8082",
+            "tcp://2130706433.:8082",
             "tcp://0x7f000001:8082",
+            "tcp://0x7f000001.:8082",
             "tcp://0177.0.0.1:8082",
         ] {
             let body = format!(
@@ -2405,27 +2648,68 @@ mod tests {
             );
         }
 
-        // Even with allow_loopback=true, IMDS & local admin port stay blocked.
+        // Even with allow_loopback=true, IMDS & local admin port (including IPv4-mapped / IPv6
+        // loopback / wildcard bind aliases) stay blocked.
         let lb_state = make_test_state(Some(TEST_ADMIN_TOKEN), true);
-        lock_state(&lb_state).admin_bind_port = Some(8082);
-        let imds = dispatch_admin(
+        lock_state(&lb_state).admin_bind_addr = Some("127.0.0.1:8082".parse().unwrap());
+        for blocked_even_with_lb in [
+            "tcp://169.254.169.254:80",
+            "tcp://127.0.0.1:8082",
+            "tcp://[::ffff:127.0.0.1]:8082",
+            "tcp://[::1]:8082",
+            "tcp://localhost:8082",
+            "tcp://[fc00::1]:80",
+            "tcp://[fd00:ec2::253]:80",
+            "tcp://[::169.254.169.254]:80",
+            "tcp://[::ffff:0:169.254.169.254]:80",
+            "tcp://[64:ff9b::169.254.169.254]:80",
+            "tcp://[fec0::1]:80",
+        ] {
+            let body = format!(
+                r#"{{"id":"self","host":"self.zima.lan","upstream":"{blocked_even_with_lb}"}}"#
+            );
+            let r = dispatch_admin(&lb_state, "POST", "/api/v1/routes", &auth, &body, now);
+            assert_eq!(
+                r.status, 403,
+                "target {blocked_even_with_lb} must stay blocked with allow_loopback=true, got {r:?}"
+            );
+        }
+
+        // Wildcard admin bind (0.0.0.0:8082) blocks matching port across all IPs.
+        lock_state(&lb_state).admin_bind_addr = Some("0.0.0.0:8082".parse().unwrap());
+        let wildcard_self = dispatch_admin(
             &lb_state,
             "POST",
             "/api/v1/routes",
             &auth,
-            r#"{"id":"imds","host":"imds.zima.lan","upstream":"tcp://169.254.169.254:80"}"#,
+            r#"{"id":"wc","host":"wc.zima.lan","upstream":"tcp://192.168.1.50:8082"}"#,
             now,
         );
-        assert_eq!(imds.status, 403);
-        let self_admin = dispatch_admin(
-            &lb_state,
-            "POST",
-            "/api/v1/routes",
-            &auth,
-            r#"{"id":"self","host":"self.zima.lan","upstream":"tcp://127.0.0.1:8082"}"#,
-            now,
-        );
-        assert_eq!(self_admin.status, 403);
+        assert_eq!(wildcard_self.status, 403);
+
+        // Explicit LAN admin bind blocks direct IP and IPv4-mapped alias on admin port.
+        lock_state(&lb_state).admin_bind_addr = Some("192.168.1.50:8082".parse().unwrap());
+        for self_lan in [
+            "tcp://192.168.1.50:8082",
+            "tcp://[::ffff:192.168.1.50]:8082",
+        ] {
+            let r = dispatch_admin(
+                &lb_state,
+                "POST",
+                "/api/v1/routes",
+                &auth,
+                &format!(r#"{{"id":"lan-self","host":"ls.zima.lan","upstream":"{self_lan}"}}"#),
+                now,
+            );
+            assert_eq!(r.status, 403, "{self_lan} must be blocked");
+        }
+
+        // Direct unit check on is_effective_loopback for IPv4-mapped and IPv4-compatible aliases.
+        assert!(is_effective_loopback("127.0.0.1".parse().unwrap()));
+        assert!(is_effective_loopback("::1".parse().unwrap()));
+        assert!(is_effective_loopback("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_effective_loopback("::127.0.0.1".parse().unwrap()));
+        assert!(!is_effective_loopback("192.168.1.50".parse().unwrap()));
     }
 
     #[test]
@@ -2486,7 +2770,7 @@ mod tests {
 
         let admin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let admin_addr = admin_listener.local_addr().unwrap();
-        lock_state(&state).admin_bind_port = Some(admin_addr.port());
+        lock_state(&state).admin_bind_addr = Some(admin_addr);
         let s2 = Arc::clone(&state);
         thread::spawn(move || run_admin_loop(admin_listener, s2));
 
