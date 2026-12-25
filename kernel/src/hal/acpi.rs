@@ -622,6 +622,13 @@ fn log_idle_residency() {
             serial_println!("[acpi.idle.residency.delta] dt_ms={} d_core_c3={} d_core_c6={} d_core_c7={} d_pkg_c2={} d_pkg_c3={} d_pkg_c6={} d_pkg_c8={} d_pkg_c10={}",
                 now.saturating_sub(pt), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
         }
+        // Why the CPU is not faster: heat (bit 0), PROCHOT (2) and power limit (10) in the
+        // package's IA32_PACKAGE_THERM_STATUS, this core's in IA32_THERM_STATUS (12 = current);
+        // the bit above each is its sticky log. PL1 and PL2 in W, energy in units of 2^-unit J.
+        let [core, pkg, unit, limit, joule] = [0x19C, 0x1B1, 0x606, 0x610, 0x611].map(|m| unsafe { rdmsr(m) });
+        let watts = |v: u64| (v & 0x7FFF) >> (unit & 0xF);
+        serial_println!("[acpi.cpu.limits] ms={} core_status={:#x} pkg_status={:#x} pl1_w={} pl1_on={} pl2_w={} pl2_on={} energy={} energy_unit={}",
+            now, core, pkg, watts(limit), limit >> 15 & 1, watts(limit >> 32), limit >> 47 & 1, joule as u32, unit >> 8 & 0x1F);
         if let Some(pc7) = PREV_CORE_C7.lock().replace(cur_c7) {
             let d = |c: usize| cur_c7[c].saturating_sub(pc7[c]);
             serial_println!("[acpi.idle.residency.c7_0] c0={} c1={} c2={} c3={} c4={} c5={} c6={} c7={}",

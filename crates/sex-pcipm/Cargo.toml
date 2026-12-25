@@ -7,3 +7,6 @@ description = "PCI Express power management: ASPM, L1 substates, LTR, clock PM a
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+sex-hotplug = { path = "../sex-hotplug" }

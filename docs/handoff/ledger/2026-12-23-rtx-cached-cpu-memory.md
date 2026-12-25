@@ -18,3 +18,9 @@
   so a program that reuses its command memory was fed old words. Command memory is no
   longer cached, which also takes any other cause out of the programs that broke.
 - Needs a Mesa that asks for it: programs built before keep the old speed and still run.
+- A batch of more than 63 records reaches the service in parts. The invalidate was put in
+  front of every part; it now goes in front of the batch only. Mesa 26 ends a piece inside a
+  command and gives the command's data as the next piece (every indirect dispatch), so words
+  in between break the command. x17 v642: Fernbank on Mesa 26 lost its channel in the first
+  frames with "Class 0x100 Subchannel 0x0 Mismatch". GUESS until the x17 has run it again:
+  this was the cause.

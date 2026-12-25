@@ -20,15 +20,21 @@ use sex_vault::dav::{CollectionKind, DavCapability, DavMethod, DavRequest};
 use sex_vault::s3::{
     list_buckets_xml, list_objects_v2_xml, ListObjectsV2Request, ObjectStorage, SigV4Credentials,
 };
-use sex_vault::smb3::{decode_netbios_frame, encode_netbios_frame};
+use sex_vault::smb3::{decode_netbios_frame, encode_netbios_frame, SmbFrame, SMB2_HEADER_LEN};
 use sex_vault::storage_health::{RetentionPolicy, SmartThresholds};
 use sex_vault::{webui, VaultEngine};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum 24-bit payload length representable in a NetBIOS Direct-TCP header.
+const NETBIOS_MAX_FRAME_LEN: usize = 0x00FF_FFFF;
+/// Length in bytes of an ephemeral CSPRNG-generated SMB3 Shibari secret.
+const SMB_SECRET_LEN: usize = 32;
 
 pub struct HttpRequest {
     pub method: String,
@@ -518,6 +524,36 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) {
     let _ = stream.write_all(&resp.body);
 }
 
+fn encode_netbios_frame_bounded(frame: &SmbFrame) -> Option<Vec<u8>> {
+    let wire_len = SMB2_HEADER_LEN.checked_add(frame.payload.len())?;
+    if wire_len > NETBIOS_MAX_FRAME_LEN {
+        return None;
+    }
+    Some(encode_netbios_frame(frame))
+}
+
+fn lock_engine(
+    engine: &Mutex<VaultEngine<DiskObjectStorage>>,
+) -> Option<MutexGuard<'_, VaultEngine<DiskObjectStorage>>> {
+    engine.lock().ok()
+}
+
+fn engine_unavailable_response() -> HttpResponse {
+    HttpResponse::json(500, String::from("{\"error\":\"engine_unavailable\"}"))
+}
+
+fn dispatch_http_locked(
+    engine: &Mutex<VaultEngine<DiskObjectStorage>>,
+    req: &HttpRequest,
+    ts_ms: u64,
+) -> HttpResponse {
+    let Some(mut guard) = lock_engine(engine) else {
+        eprintln!("[sex-vault] engine mutex poisoned; returning 500");
+        return engine_unavailable_response();
+    };
+    dispatch_http(&mut guard, req, ts_ms)
+}
+
 fn handle_smb_stream(mut stream: TcpStream, engine: Arc<Mutex<VaultEngine<DiskObjectStorage>>>) {
     let mut len_hdr = [0u8; 4];
     while stream.read_exact(&mut len_hdr).is_ok() {
@@ -536,7 +572,10 @@ fn handle_smb_stream(mut stream: TcpStream, engine: Arc<Mutex<VaultEngine<DiskOb
             break;
         };
         let reply = {
-            let mut guard = engine.lock().unwrap();
+            let Some(mut guard) = lock_engine(&engine) else {
+                eprintln!("[sex-vault] engine mutex poisoned; closing SMB3 connection");
+                break;
+            };
             let VaultEngine {
                 ref mut smb3,
                 ref mut s3,
@@ -544,20 +583,96 @@ fn handle_smb_stream(mut stream: TcpStream, engine: Arc<Mutex<VaultEngine<DiskOb
             } = *guard;
             smb3.handle_frame(&frame, &mut s3.storage, now_ms())
         };
-        if stream.write_all(&encode_netbios_frame(&reply)).is_err() {
+        let Some(encoded) = encode_netbios_frame_bounded(&reply) else {
+            eprintln!(
+                "[sex-vault] closing SMB3 connection: reply exceeds NetBIOS 24-bit limit ({} bytes)",
+                SMB2_HEADER_LEN.saturating_add(reply.payload.len())
+            );
+            break;
+        };
+        if stream.write_all(&encoded).is_err() {
             break;
         }
     }
 }
 
-fn init_engine(data_dir: PathBuf, access_key: &str, secret_key: &str) -> VaultEngine<DiskObjectStorage> {
-    let storage = DiskObjectStorage::open(&data_dir).expect("failed to initialize DiskObjectStorage");
-    let mut engine = VaultEngine::new(
+#[derive(PartialEq, Eq)]
+enum ResolvedSmbSecret {
+    Configured(Vec<u8>),
+    Generated(Vec<u8>),
+}
+
+impl std::fmt::Debug for ResolvedSmbSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configured(b) => write!(f, "Configured(<redacted:{} bytes>)", b.len()),
+            Self::Generated(b) => write!(f, "Generated(<redacted:{} bytes>)", b.len()),
+        }
+    }
+}
+
+impl ResolvedSmbSecret {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Configured(b) | Self::Generated(b) => b,
+        }
+    }
+}
+
+fn generate_smb_secret() -> Result<[u8; SMB_SECRET_LEN], String> {
+    let mut buf = [0u8; SMB_SECRET_LEN];
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom for SMB3 secret: {e}"))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("failed to read CSPRNG bytes for SMB3 secret: {e}"))?;
+    Ok(buf)
+}
+
+fn resolve_smb_secret_with<F>(
+    cli_secret: Option<Vec<u8>>,
+    env_secret: Option<Vec<u8>>,
+    generate: F,
+) -> Result<ResolvedSmbSecret, String>
+where
+    F: FnOnce() -> Result<[u8; SMB_SECRET_LEN], String>,
+{
+    match cli_secret.or(env_secret) {
+        Some(secret) => {
+            if secret.is_empty() || std::str::from_utf8(&secret).is_ok_and(|s| s.trim().is_empty()) {
+                return Err(String::from("SMB3 secret must not be empty"));
+            }
+            Ok(ResolvedSmbSecret::Configured(secret))
+        }
+        None => Ok(ResolvedSmbSecret::Generated(generate()?.to_vec())),
+    }
+}
+
+fn read_env_smb_secret() -> Result<Option<Vec<u8>>, String> {
+    match std::env::var_os("SEX_VAULT_SMB_SECRET") {
+        None => Ok(None),
+        Some(val) => val
+            .into_string()
+            .map(|s| Some(s.into_bytes()))
+            .map_err(|_| String::from("SEX_VAULT_SMB_SECRET must be valid UTF-8")),
+    }
+}
+
+fn init_engine(
+    data_dir: PathBuf,
+    access_key: &str,
+    secret_key: &str,
+    smb_secret: &[u8],
+) -> Result<VaultEngine<DiskObjectStorage>, String> {
+    let storage = DiskObjectStorage::open(&data_dir)
+        .map_err(|e| format!("failed to initialize DiskObjectStorage: {e:?}"))?;
+    let mut engine = VaultEngine::with_smb_secret(
         storage,
         vec![SigV4Credentials::new(access_key, secret_key, "us-east-1")],
         SmartThresholds::default(),
         RetentionPolicy::default(),
-    );
+        smb_secret,
+    )
+    .map_err(|e| e.to_string())?;
     // Ensure default Zima NAS buckets and DAV roots exist.
     let ts = now_ms();
     for b in ["cloud", "photos", "media"] {
@@ -574,10 +689,10 @@ fn init_engine(data_dir: PathBuf, access_key: &str, secret_key: &str) -> VaultEn
     engine
         .dav
         .register_collection("/carddav/contacts/", CollectionKind::AddressBook, "Contacts", None);
-    engine
+    Ok(engine)
 }
 
-fn main() {
+fn run() -> Result<(), String> {
     let mut bind_addr = std::env::var("SEX_VAULT_BIND").unwrap_or_else(|_| String::from("127.0.0.1:8080"));
     let mut data_dir = PathBuf::from(
         std::env::var("SEX_VAULT_DATA_DIR").unwrap_or_else(|_| String::from("./sex-vault-data")),
@@ -587,42 +702,73 @@ fn main() {
     let mut secret_key =
         std::env::var("SEX_VAULT_S3_SECRET_KEY").unwrap_or_else(|_| String::from("sexvault-secret"));
     let mut smb_bind: Option<String> = std::env::var("SEX_VAULT_SMB_BIND").ok();
+    let mut cli_smb_secret: Option<Vec<u8>> = None;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bind" => {
-                if let Some(v) = args.next() {
+        let bytes = arg.as_encoded_bytes();
+        if let Some(rest) = bytes.strip_prefix(b"--smb-secret=") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| String::from("--smb-secret must be valid UTF-8"))?;
+            cli_smb_secret = Some(s.as_bytes().to_vec());
+            continue;
+        }
+        match bytes {
+            b"--bind" => {
+                if let Some(v) = args.next().and_then(|v| v.into_string().ok()) {
                     bind_addr = v;
                 }
             }
-            "--data-dir" => {
+            b"--data-dir" => {
                 if let Some(v) = args.next() {
                     data_dir = PathBuf::from(v);
                 }
             }
-            "--s3-access-key" => {
-                if let Some(v) = args.next() {
+            b"--s3-access-key" => {
+                if let Some(v) = args.next().and_then(|v| v.into_string().ok()) {
                     access_key = v;
                 }
             }
-            "--s3-secret-key" => {
-                if let Some(v) = args.next() {
+            b"--s3-secret-key" => {
+                if let Some(v) = args.next().and_then(|v| v.into_string().ok()) {
                     secret_key = v;
                 }
             }
-            "--smb-bind" => {
-                smb_bind = args.next();
+            b"--smb-bind" => {
+                smb_bind = args.next().and_then(|v| v.into_string().ok());
+            }
+            b"--smb-secret" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| String::from("--smb-secret requires a value"))?;
+                let s = v
+                    .into_string()
+                    .map_err(|_| String::from("--smb-secret must be valid UTF-8"))?;
+                cli_smb_secret = Some(s.into_bytes());
             }
             _ => {}
         }
+    }
+
+    let env_smb_secret = if cli_smb_secret.is_none() {
+        read_env_smb_secret()?
+    } else {
+        None
+    };
+
+    let smb_secret = resolve_smb_secret_with(cli_smb_secret, env_smb_secret, generate_smb_secret)?;
+    if matches!(smb_secret, ResolvedSmbSecret::Generated(_)) {
+        eprintln!(
+            "[sex-vault] WARNING: neither --smb-secret nor SEX_VAULT_SMB_SECRET was set; generated ephemeral 32-byte SMB3 secret for this process"
+        );
     }
 
     let engine = Arc::new(Mutex::new(init_engine(
         data_dir.clone(),
         &access_key,
         &secret_key,
-    )));
+        smb_secret.as_bytes(),
+    )?));
 
     if let Some(smb_addr) = smb_bind {
         let smb_engine = Arc::clone(&engine);
@@ -637,7 +783,8 @@ fn main() {
         });
     }
 
-    let listener = TcpListener::bind(&bind_addr).expect("failed to bind sex-vault HTTP listener");
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|e| format!("failed to bind sex-vault HTTP listener on {bind_addr}: {e}"))?;
     eprintln!(
         "[sex-vault] listening on http://{bind_addr} (data-dir: {})",
         data_dir.display()
@@ -648,13 +795,21 @@ fn main() {
         std::thread::spawn(move || {
             let mut s = stream;
             if let Some(req) = read_http_request(&mut s) {
-                let resp = {
-                    let mut guard = eng.lock().unwrap();
-                    dispatch_http(&mut guard, &req, now_ms())
-                };
+                let resp = dispatch_http_locked(&eng, &req, now_ms());
                 write_http_response(&mut s, &resp);
             }
         });
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("[sex-vault] error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -672,14 +827,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn daemon_http_router_serves_webui_quil_files_gaze_dav_s3_and_health() {
+    fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("system clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("sex-vault-daemon-{nanos}"));
-        let mut engine = init_engine(dir.clone(), "AKIA1", "SECRET1");
+        std::env::temp_dir().join(format!("sex-vault-daemon-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn daemon_http_router_serves_webui_quil_files_gaze_dav_s3_and_health() {
+        let dir = temp_dir("http");
+        let mut engine = init_engine(dir.clone(), "AKIA1", "SECRET1", b"test-smb-secret-01")
+            .expect("init engine");
 
         // 1. WebUI
         let r = dispatch_http(&mut engine, &mk_req("GET", "/", "", b""), 1_000);
@@ -733,6 +893,179 @@ mod tests {
         let health = String::from_utf8_lossy(&r.body);
         assert!(health.contains("\"quil_docs\":1"));
         assert!(health.contains("\"snapshots\":1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configured_smb_secret_rejects_public_default_token() {
+        use sex_vault::smb3::{
+            build_negotiate_req, build_session_setup_req, mint_shibari_token, NtStatus, SmbDialect,
+            SMB2_FLAGS_SIGNED,
+        };
+
+        let dir = temp_dir("smb-secret");
+        let configured = b"configured-vault-secret-9876543210";
+        let mut engine =
+            init_engine(dir.clone(), "AKIA1", "SECRET1", configured).expect("init engine");
+
+        let neg = engine.smb3.handle_frame(
+            &build_negotiate_req(1, &[SmbDialect::Smb311]),
+            &mut engine.s3.storage,
+            1_000,
+        );
+        assert_eq!(neg.header.status, NtStatus::Success as u32);
+
+        let forged = mint_shibari_token(b"sex-vault-shibari-smb3-key", "admin");
+        let denied = engine.smb3.handle_frame(
+            &build_session_setup_req(2, &forged),
+            &mut engine.s3.storage,
+            1_001,
+        );
+        assert_eq!(denied.header.status, NtStatus::AccessDenied as u32);
+
+        let valid = mint_shibari_token(configured, "alice");
+        let ok = engine.smb3.handle_frame(
+            &build_session_setup_req(3, &valid),
+            &mut engine.s3.storage,
+            1_002,
+        );
+        assert_eq!(ok.header.status, NtStatus::Success as u32);
+        assert_ne!(ok.header.flags & SMB2_FLAGS_SIGNED, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_smb_secret_is_rejected() {
+        let dir = temp_dir("empty-secret");
+        assert!(init_engine(dir.clone(), "AKIA1", "SECRET1", b"").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(resolve_smb_secret_with(Some(Vec::new()), None, || Ok([1u8; 32])).is_err());
+        assert!(resolve_smb_secret_with(Some(b"   \t\n".to_vec()), None, || Ok([1u8; 32])).is_err());
+        assert!(resolve_smb_secret_with(
+            Some("\u{00a0}\u{3000}".as_bytes().to_vec()),
+            None,
+            || Ok([1u8; 32]),
+        )
+        .is_err());
+        assert!(resolve_smb_secret_with(None, Some(Vec::new()), || Ok([1u8; 32])).is_err());
+        assert!(resolve_smb_secret_with(
+            None,
+            Some("\u{00a0}\u{3000}".as_bytes().to_vec()),
+            || Ok([1u8; 32]),
+        )
+        .is_err());
+        assert!(
+            resolve_smb_secret_with(Some(Vec::new()), Some(b"valid-env".to_vec()), || Ok([1u8; 32]))
+                .is_err()
+        );
+        assert_eq!(
+            resolve_smb_secret_with(
+                Some(b"cli-secret".to_vec()),
+                Some(Vec::new()),
+                || Ok([1u8; 32])
+            )
+            .expect("CLI secret overrides empty env"),
+            ResolvedSmbSecret::Configured(b"cli-secret".to_vec())
+        );
+    }
+
+    #[test]
+    fn resolve_smb_secret_fails_closed_when_csprng_errors() {
+        let err = resolve_smb_secret_with(None, None, || Err(String::from("entropy unavailable")))
+            .expect_err("must fail closed when CSPRNG fails");
+        assert!(err.contains("entropy unavailable"));
+    }
+
+    #[test]
+    fn resolved_smb_secret_debug_is_redacted() {
+        let needle = "super-secret-value-99";
+        let cfg_dbg = format!("{:?}", ResolvedSmbSecret::Configured(needle.as_bytes().to_vec()));
+        let gen_dbg = format!("{:?}", ResolvedSmbSecret::Generated(needle.as_bytes().to_vec()));
+        assert!(cfg_dbg.contains("redacted") && !cfg_dbg.contains(needle));
+        assert!(gen_dbg.contains("redacted") && !gen_dbg.contains(needle));
+    }
+
+    #[test]
+    fn csprng_fallback_generates_unique_32_byte_secrets() {
+        let first = resolve_smb_secret_with(None, None, generate_smb_secret)
+            .expect("first CSPRNG secret");
+        let second = resolve_smb_secret_with(None, None, generate_smb_secret)
+            .expect("second CSPRNG secret");
+
+        let (ResolvedSmbSecret::Generated(a), ResolvedSmbSecret::Generated(b)) = (first, second)
+        else {
+            panic!("expected generated secrets");
+        };
+        assert_eq!(a.len(), SMB_SECRET_LEN);
+        assert_eq!(b.len(), SMB_SECRET_LEN);
+        assert_ne!(a, vec![0u8; SMB_SECRET_LEN]);
+        assert_ne!(a.as_slice(), b"sex-vault-shibari-smb3-key");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn oversized_netbios_reply_rejected_without_panic() {
+        use sex_vault::smb3::build_negotiate_req;
+        use sex_vault::smb3::{Smb2Header, SmbCommand, SmbDialect};
+
+        let small = build_negotiate_req(1, &[SmbDialect::Smb311]);
+        let encoded = encode_netbios_frame_bounded(&small).expect("small frame fits");
+        assert_eq!(encoded[0], 0x00);
+
+        let exact_max = SmbFrame {
+            header: Smb2Header::new_request(SmbCommand::Echo, 2, 0, 0),
+            payload: vec![0u8; NETBIOS_MAX_FRAME_LEN - SMB2_HEADER_LEN],
+        };
+        let encoded_max = encode_netbios_frame_bounded(&exact_max).expect("exact limit fits");
+        assert_eq!(&encoded_max[0..4], &[0x00, 0xFF, 0xFF, 0xFF]);
+
+        let oversized = SmbFrame {
+            header: Smb2Header::new_request(SmbCommand::Echo, 3, 0, 0),
+            payload: vec![0u8; NETBIOS_MAX_FRAME_LEN - SMB2_HEADER_LEN + 1],
+        };
+        assert!(encode_netbios_frame_bounded(&oversized).is_none());
+    }
+
+    #[test]
+    fn poisoned_mutex_returns_500_and_closes_smb_without_panic() {
+        use sex_vault::smb3::{build_negotiate_req, SmbDialect};
+
+        let dir = temp_dir("poison");
+        let engine = Arc::new(Mutex::new(
+            init_engine(dir.clone(), "AKIA1", "SECRET1", b"poison-test-secret")
+                .expect("init engine"),
+        ));
+
+        let poison_eng = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_eng.lock().expect("lock before intentional panic");
+            panic!("intentional test poison");
+        })
+        .join();
+        assert!(engine.is_poisoned());
+
+        let resp = dispatch_http_locked(&engine, &mk_req("GET", "/api/telemetry", "", b""), 2_000);
+        assert_eq!(resp.status, 500);
+        assert!(String::from_utf8_lossy(&resp.body).contains("engine_unavailable"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let smb_eng = Arc::clone(&engine);
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            handle_smb_stream(stream, smb_eng);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect loopback");
+        let neg_wire = encode_netbios_frame(&build_negotiate_req(1, &[SmbDialect::Smb311]));
+        client.write_all(&neg_wire).expect("write negotiate");
+        let mut reply_buf = Vec::new();
+        let n = client.read_to_end(&mut reply_buf).expect("read EOF");
+        assert_eq!(n, 0);
+        server_thread.join().expect("smb handler exited cleanly");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

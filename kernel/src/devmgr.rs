@@ -55,9 +55,10 @@ pub fn init(sexdrive_pd_id: u32, sexdisplay_pd_id: u32, sexusb_pd_id: u32, sexne
             continue;
         }
         // The first device keeps the slot its driver always read; later ones of the same
-        // service take the next free extra slot, so none ever replaces another.
+        // service take the next free extra slot, so none ever replaces another. A drive whose
+        // link had to be revived never becomes the first one: SexDrive writes only there.
         let slot = if entry.slot == 0 { 0 }
-            else if pd.find_capability(entry.slot as u32).is_none() { entry.slot }
+            else if !crate::pci_power::revived(&dev) && pd.find_capability(entry.slot as u32).is_none() { entry.slot }
             else {
                 let base = sex_pdx::device::EXTRA_SLOT_BASE;
                 match (base..base + sex_pdx::device::EXTRA_SLOTS).find(|s| pd.find_capability(*s as u32).is_none()) {

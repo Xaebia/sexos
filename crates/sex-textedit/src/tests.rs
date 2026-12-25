@@ -537,3 +537,374 @@ fn rich_editor_context_menu_right_click_and_ctrl_click_with_spell_actions() {
     ed.execute_context_action(learn, None);
     assert!(ed.misspelled_spans().is_empty());
 }
+
+// ---- Adversarial Fuzz & Parity Tests (MW13 Kintsugi) ----
+
+fn ref_word(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+fn ref_eq(a: u8, b: u8, o: Options) -> bool { if o.ignore_case { a.eq_ignore_ascii_case(&b) } else { a == b } }
+
+fn ref_find_all(hay: &[u8], needle: &[u8], o: Options) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if needle.is_empty() || needle.len() > hay.len() { return out; }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()].iter().zip(needle).all(|(a, b)| ref_eq(*a, *b, o))
+            && (!o.whole_word || ((i == 0 || !ref_word(hay[i - 1])) && hay.get(i + needle.len()).is_none_or(|b| !ref_word(*b))))
+        {
+            out.push((i, i + needle.len()));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn ref_find_next(hay: &[u8], needle: &[u8], from: usize, back: bool, o: Options) -> Option<(usize, usize)> {
+    let hits = ref_find_all(hay, needle, o);
+    if back { hits.iter().rev().find(|h| h.0 < from).or(hits.last()).copied() }
+    else { hits.iter().find(|h| h.0 >= from).or(hits.first()).copied() }
+}
+
+fn check_find_parity(hay: &[u8], needle: &[u8], froms: &[usize]) {
+    for ignore_case in [false, true] {
+        for whole_word in [false, true] {
+            let o = Options { ignore_case, whole_word };
+            let want_all = ref_find_all(hay, needle, o);
+            let got_all = find::all(hay, needle, o);
+            assert_eq!(got_all, want_all, "all mismatch hay={hay:?} needle={needle:?} o={o:?}");
+            for &from in froms {
+                for back in [false, true] {
+                    let want = ref_find_next(hay, needle, from, back, o);
+                    let got = find::next(hay, needle, from, back, o);
+                    assert_eq!(got, want, "next mismatch hay={hay:?} needle={needle:?} from={from} back={back} o={o:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn find_self_overlapping_and_boundary_cases() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"", b"a"),
+        (b"abc", b""),
+        (b"a", b"ab"),
+        (b"aaa", b"aa"),
+        (b"aaaa", b"aa"),
+        (b"aaaaa", b"aa"),
+        (b"ababa", b"aba"),
+        (b"abababa", b"ababa"),
+        (b"a a a", b"a a"),
+        (b"AaAaAa", b"aA"),
+        (b"xxxaaxxxaaa", b"aa"),
+        (b"aaaxaa", b"aa"),
+        // Verify bit-5 ASCII trick never conflates '@'(0x40)/'`'(0x60) or '['(0x5B)/'{'(0x7B).
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"@"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"`"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"["),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"{"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"a_"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"\xc1"),
+        // 8-byte SWAR chunk boundary positions (7, 8, 9, 15, 16, 17).
+        (b"0123456a89abcdefA1234567", b"a"),
+        (b"0123456aa9abcdefAA234567", b"aa"),
+    ];
+    for &(hay, needle) in cases {
+        let froms: Vec<usize> = (0..=hay.len() + 2).collect();
+        check_find_parity(hay, needle, &froms);
+    }
+
+    // Long self-overlapping needle (> 128 bytes) to exercise conservative clean-break path.
+    let long_needle = b"ab".repeat(70); // 140 bytes
+    let long_hay = [b"xx".as_slice(), &b"ab".repeat(145), b"yy"].concat();
+    check_find_parity(&long_hay, &long_needle, &[0, 1, 2, 3, 4, 140, 142, 143, 144, long_hay.len(), long_hay.len() + 5]);
+}
+
+#[test]
+fn find_randomized_adversarial_fuzz_4000() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let alphabets: &[&[u8]] = &[
+        b"ab",
+        b"aAbB",
+        b"aA ",
+        b"ab_",
+        b"aAbB _0@",
+        b"abcABC123 _[]`{\x80\xa0",
+    ];
+
+    for case in 0..1000usize {
+        let alpha = alphabets[case % alphabets.len()];
+        let hay_len = (next_u64() as usize) % 48;
+        let needle_len = if case % 25 == 0 { 0 } else { 1 + (next_u64() as usize) % 8 };
+        let mut hay = Vec::with_capacity(hay_len);
+        for _ in 0..hay_len {
+            hay.push(alpha[(next_u64() as usize) % alpha.len()]);
+        }
+        let mut needle = Vec::with_capacity(needle_len);
+        for _ in 0..needle_len {
+            needle.push(alpha[(next_u64() as usize) % alpha.len()]);
+        }
+        let froms = [
+            0,
+            1,
+            hay_len / 3,
+            hay_len / 2,
+            hay_len.saturating_sub(1),
+            hay_len,
+            hay_len + 3,
+        ];
+        // Each case checks 4 Options * 7 froms * 2 directions = 56 next() queries (56,000 total!).
+        check_find_parity(&hay, &needle, &froms);
+    }
+}
+
+#[test]
+fn highlight_all_keywords_types_and_visible_edge_cases() {
+    let rust_kw = ["as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "yield"];
+    let rust_ty = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option", "Result", "Box", "Some", "None", "Ok", "Err"];
+    let c_kw = ["auto", "break", "case", "class", "const", "continue", "default", "delete", "do", "else", "enum", "extern", "for", "goto", "if", "inline", "namespace", "new", "nullptr", "private", "protected", "public", "register", "return", "sizeof", "static", "struct", "switch", "template", "this", "typedef", "union", "using", "virtual", "volatile", "while", "true", "false", "NULL"];
+    let c_ty = ["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "FILE"];
+    let js_kw = ["async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "of", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield"];
+    let js_ty = ["Array", "Object", "String", "Number", "Boolean", "Promise", "Map", "Set", "Math", "JSON", "console", "window", "document"];
+
+    for kw in rust_kw { assert_eq!(line(Lang::Rust, kw.as_bytes(), State::default()).0, [Span { start: 0, end: kw.len(), kind: Kind::Keyword }], "rust kw {kw}"); }
+    for ty in rust_ty { assert_eq!(line(Lang::Rust, ty.as_bytes(), State::default()).0, [Span { start: 0, end: ty.len(), kind: Kind::Type }], "rust ty {ty}"); }
+    for kw in c_kw { assert_eq!(line(Lang::C, kw.as_bytes(), State::default()).0, [Span { start: 0, end: kw.len(), kind: Kind::Keyword }], "c kw {kw}"); }
+    for ty in c_ty { assert_eq!(line(Lang::C, ty.as_bytes(), State::default()).0, [Span { start: 0, end: ty.len(), kind: Kind::Type }], "c ty {ty}"); }
+    for kw in js_kw { assert_eq!(line(Lang::Js, kw.as_bytes(), State::default()).0, [Span { start: 0, end: kw.len(), kind: Kind::Keyword }], "js kw {kw}"); }
+    for ty in js_ty { assert_eq!(line(Lang::Js, ty.as_bytes(), State::default()).0, [Span { start: 0, end: ty.len(), kind: Kind::Type }], "js ty {ty}"); }
+
+    // Invalid UTF-8 bytes in identifier must not panic.
+    let _ = line(Lang::Rust, b"\xff\xfe fn", State::default());
+
+    // Highlighter::visible edge cases: empty, trailing newline, out-of-range, Plain, invalidate.
+    let mut hp = Highlighter::new(Lang::Plain);
+    assert_eq!(hp.visible(b"", 0, 5), vec![Vec::new()]);
+    assert_eq!(hp.visible(b"a\n", 0, 5), vec![Vec::new(), Vec::new()]);
+    assert_eq!(hp.visible(b"a\nb", 5, 5), Vec::<Vec<Span>>::new());
+    assert_eq!(hp.visible(b"a\nb", 0, 0), Vec::<Vec<Span>>::new());
+
+    let mut hr = Highlighter::new(Lang::Rust);
+    let src = b"/* start\nmid\n*/\nlet x = 1;\n";
+    let v_jump = hr.visible(src, 3, 5);
+    assert_eq!(v_jump.len(), 2); // line 3 ("let x = 1;") and trailing empty line 4
+    assert_eq!(v_jump[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
+    assert!(v_jump[1].is_empty());
+    // Invalidate line 0 after changing comment to normal code
+    hr.invalidate(0);
+    let src2 = b"let a = 0;\nmid\n// end\nlet x = 1;\n";
+    let v2 = hr.visible(src2, 0, 4);
+    assert_eq!(v2[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
+    assert_eq!(v2[2][0], Span { start: 0, end: 6, kind: Kind::Comment });
+
+    // P1-2 regression: huge `count` (e.g. usize::MAX) must never overflow Vec::with_capacity.
+    let mut hr_max = Highlighter::new(Lang::Rust);
+    let v_max = hr_max.visible(b"let x = 1;", 0, usize::MAX);
+    assert_eq!(v_max.len(), 1);
+    assert_eq!(v_max[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
+    let mut hp_max = Highlighter::new(Lang::Plain);
+    assert_eq!(hp_max.visible(b"a\nb", 0, usize::MAX), vec![Vec::new(), Vec::new()]);
+    assert_eq!(hr_max.visible(b"let x = 1;", 0, 0), Vec::<Vec<Span>>::new());
+}
+
+#[test]
+fn rich_editor_revision_gated_analysis_stays_exact() {
+    // "pref" is misspelled AND triggers ghost completion when cursor is at its end (offset 10).
+    let mut ed = RichEditor::from_str("hello pref recieve", TextMode::Prose);
+    // Initially cursor is at 0 -> no ghost -> both "pref" and "recieve" (or at least "recieve") flagged.
+    let at_zero = ed.misspelled_spans().to_vec();
+    assert!(at_zero.iter().any(|s| &ed.text_str()[s.start..s.end] == "recieve"));
+
+    // Move cursor to end of "pref" (offset 10) via pure navigation -> ghost "erences" appears.
+    ed.on_primary_click(10, 1, Modifiers::NONE, false);
+    assert_eq!(ed.ghost_suffix(), Some("erences"));
+    let at_ghost = ed.misspelled_spans().to_vec();
+    // Active ghost word must NOT be flagged while ghost is shown!
+    assert!(!at_ghost.iter().any(|s| s.end == 10));
+    assert!(at_ghost.iter().any(|s| &ed.text_str()[s.start..s.end] == "recieve"));
+
+    // Move cursor away via arrow key -> ghost disappears and misspelled spans return to exact `at_zero`.
+    ed.handle_key(Key::Home, Modifiers::NONE, None);
+    assert_eq!(ed.ghost_suffix(), None);
+    assert_eq!(ed.misspelled_spans(), at_zero.as_slice());
+
+    // Toggle spellcheck_enabled directly + refresh_analysis must update immediately.
+    ed.spellcheck_enabled = false;
+    ed.refresh_analysis();
+    assert!(ed.misspelled_spans().is_empty());
+    ed.spellcheck_enabled = true;
+    ed.refresh_analysis();
+    assert_eq!(ed.misspelled_spans(), at_zero.as_slice());
+
+    // set_text with same byte length must invalidate cache!
+    ed.set_text("hello good recieve");
+    assert_eq!(ed.misspelled_spans().len(), 1);
+    assert_eq!(&ed.text_str()[ed.misspelled_spans()[0].start..ed.misspelled_spans()[0].end], "recieve");
+    ed.set_text("hello good morning");
+    assert!(ed.misspelled_spans().is_empty());
+
+    // P1-1 regression: direct clear + reinsert of the same count into `spell.learned`/`ignored`
+    // must invalidate the cached misspelled spans even when `len < 64`.
+    let mut ed2 = RichEditor::from_str("hello zqxfoo zqxbar", TextMode::Prose);
+    assert_eq!(ed2.misspelled_spans().len(), 2);
+    ed2.spell.learn_word("zqxfoo");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxbar");
+    // Clear learned and insert a different word (same len = 1!): must flip which word is flagged.
+    ed2.spell.learned.clear();
+    ed2.spell.learn_word("zqxbar");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxfoo");
+    // Same check for `spell.ignored`: clear + reinsert same count.
+    ed2.spell.learned.clear();
+    ed2.spell.ignore_word("zqxfoo");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxbar");
+    ed2.spell.ignored.clear();
+    ed2.spell.ignore_word("zqxbar");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxfoo");
+}
+
+#[test]
+#[ignore]
+fn bench_mw13_textedit_velocity() {
+    use core::hint::black_box;
+    use std::time::Instant;
+
+    fn measure<F: FnMut()>(name: &str, warmups: usize, iters: usize, mut f: F) {
+        for _ in 0..warmups { f(); }
+        let mut times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            f();
+            times.push(t0.elapsed().as_nanos() as u64);
+        }
+        times.sort_unstable();
+        let min = times[0];
+        let p50 = times[iters / 2];
+        let p99 = times[(iters * 99) / 100];
+        std::eprintln!(
+            "BENCH {:<38} min={:>9.2} us  p50={:>9.2} us  p99={:>9.2} us",
+            name,
+            min as f64 / 1000.0,
+            p50 as f64 / 1000.0,
+            p99 as f64 / 1000.0,
+        );
+    }
+
+    // 1. Build a 4 MiB realistic code/prose buffer.
+    let chunk = b"pub fn render_glyph_atlas(ctx: &mut Context, stride: usize) -> Result<usize, Error> {\n    let mut total = 0usize;\n    for row in 0..stride { total += row.wrapping_mul(31); }\n    Ok(total)\n}\n";
+    let mut hay = Vec::with_capacity(4 * 1024 * 1024 + 256);
+    while hay.len() < 4 * 1024 * 1024 {
+        hay.extend_from_slice(chunk);
+    }
+    // Insert unique markers at ~1 KiB, ~2 MiB, and near end.
+    let near_pos = 1024;
+    let mid_pos = 2 * 1024 * 1024;
+    hay[near_pos..near_pos + 11].copy_from_slice(b"NEAR_MARKER");
+    hay[mid_pos..mid_pos + 10].copy_from_slice(b"MID_MARKER");
+
+    let opt_exact = Options { ignore_case: false, whole_word: false };
+    let opt_ci = Options { ignore_case: true, whole_word: false };
+    let opt_ci_ww = Options { ignore_case: true, whole_word: true };
+
+    measure("find::next 4MiB near (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"NEAR_MARKER"), 0, false, opt_exact));
+    });
+    measure("find::next 4MiB mid (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"MID_MARKER"), 0, false, opt_exact));
+    });
+    measure("find::next 4MiB mid back (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"MID_MARKER"), hay.len(), true, opt_exact));
+    });
+    measure("find::next 4MiB absent (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"ABSENT_NEEDLE"), 0, false, opt_exact));
+    });
+    measure("find::next 4MiB mid (ignore_case)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"mid_marker"), 0, false, opt_ci));
+    });
+    measure("find::next 4MiB absent (ignore_case)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"absent_needle"), 0, false, opt_ci));
+    });
+    measure("find::all 4MiB (exact, ~22k hits)", 3, 25, || {
+        black_box(find::all(black_box(&hay), black_box(b"wrapping_mul"), opt_exact).len());
+    });
+    measure("find::all 4MiB (ci+ww, ~22k hits)", 3, 25, || {
+        black_box(find::all(black_box(&hay), black_box(b"WRAPPING_MUL"), opt_ci_ww).len());
+    });
+
+    // 2. Highlight 10,000 Rust lines + Highlighter::visible viewport on 10,000 lines.
+    let sample_lines: [&[u8]; 8] = [
+        b"pub fn compute_layout(nodes: &[Node], width: usize) -> Result<Vec<Rect>, LayoutError> {",
+        b"    let mut out = Vec::with_capacity(nodes.len()); // preallocate output buffer",
+        b"    for (idx, item) in nodes.iter().enumerate() {",
+        b"        if item.visible && item.width <= width { println!(\"node {idx}: {}\", item.id); }",
+        b"        let rect = Rect { x: 0, y: (idx as i32) * 16, w: item.width, h: 16 };",
+        b"        out.push(rect);",
+        b"    }",
+        b"    Ok(out)",
+    ];
+    let mut rust_doc = Vec::with_capacity(10_000 * 70);
+    for i in 0..10_000 {
+        rust_doc.extend_from_slice(sample_lines[i % sample_lines.len()]);
+        rust_doc.push(b'\n');
+    }
+    let rust_lines: Vec<&[u8]> = rust_doc.split(|b| *b == b'\n').take(10_000).collect();
+
+    measure("highlight::line 10k Rust lines", 2, 20, || {
+        let mut st = State::default();
+        let mut total = 0usize;
+        for &l in &rust_lines {
+            let (spans, next) = line(Lang::Rust, black_box(l), st);
+            total += spans.len();
+            st = next;
+        }
+        black_box(total);
+    });
+
+    let mut hl = Highlighter::new(Lang::Rust);
+    let _ = hl.visible(&rust_doc, 5000, 40); // warm up starts cache to line 5000
+    measure("Highlighter::visible 40L @5000/10k", 3, 50, || {
+        black_box(hl.visible(black_box(&rust_doc), 5000, 40).len());
+    });
+
+    // 3. RichEditor cursor-navigation loop on ~16 KiB prose doc.
+    let para = "The quick brown fox jumps over the lazy dog while recieve and teh appear occasionally in long prose paragraphs for editing.\n";
+    let mut prose = std::string::String::with_capacity(16 * 1024);
+    while prose.len() < 16 * 1024 {
+        prose.push_str(para);
+    }
+    let mut ed = RichEditor::from_str(&prose, TextMode::Prose);
+    measure("RichEditor 200 cursor-nav keys (16KiB)", 2, 20, || {
+        for step in 0..200 {
+            let key = if step % 2 == 0 { Key::Right } else { Key::Down };
+            black_box(ed.handle_key(key, Modifiers::NONE, None));
+        }
+        ed.doc.move_to(Motion::Start, false);
+    });
+
+    // 4. wrap::rows on 1,000 long lines (240B @ 80 cols)
+    let wrap_line = b"The quick brown fox jumps over the lazy dog while packing five dozen liquor jugs into a crate for rapid typography rendering across multiple wrapped display rows in SexOS Jot editor.";
+    measure("wrap::rows 1000 lines (180B @ 80c)", 3, 30, || {
+        let mut total = 0usize;
+        for _ in 0..1000 {
+            let r = crate::wrap::rows(black_box(wrap_line), 80);
+            total += r.len() + crate::wrap::row_of(&r, 120);
+        }
+        black_box(total);
+    });
+}
