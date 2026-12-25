@@ -12292,7 +12292,10 @@ version = "0.1.0"
 name = "sex-js"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
+ "aes-gcm",
  "base64 0.23.1",
+ "ghash",
  "serde_json",
  "sex-app",
  "sex-fetch",
@@ -12302,7 +12305,7 @@ dependencies = [
  "sex-image",
  "sex-rtc",
  "sex-webaudio",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "wasmi",
  "wasmparser 0.228.0",
 ]

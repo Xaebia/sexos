@@ -1343,7 +1343,7 @@ index f7a4b50..6901667 100644
 +  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores,
 +  # late steers queued frames.
 +  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery',
-+                   'rtpipe', 'ttu', 'late']
++                   'rtpipe', 'ttu', 'late', 'speed']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
