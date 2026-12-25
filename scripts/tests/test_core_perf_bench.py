@@ -732,11 +732,13 @@ class CorePerfOutputParserTests(unittest.TestCase):
             import importlib.util
             import os
             import signal
+            import sys
             import tempfile
             from pathlib import Path
 
             spec = importlib.util.spec_from_file_location("cpb", {str(SCRIPT_PATH)!r})
             m = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = m
             spec.loader.exec_module(m)
             td_file = Path(os.environ["TRACK_FILE"])
             orig_mk = tempfile.mkdtemp
