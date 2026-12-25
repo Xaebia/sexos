@@ -77,7 +77,11 @@ pub fn apply_irot(src: &[u32], w: usize, h: usize, irot: u8) -> Result<(usize, u
     }
 
     let (ow, oh) = if mode == 1 || mode == 3 { (h, w) } else { (w, h) };
-    let mut out = alloc_pixels(ow * oh)?;
+    let count = ow.checked_mul(oh).ok_or(Error::TooLarge)?;
+    if src.len() < count {
+        return Err(Error::CorruptData);
+    }
+    let mut out = alloc_pixels(count)?;
 
     for y in 0..h {
         for x in 0..w {
