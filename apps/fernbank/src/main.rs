@@ -14,7 +14,7 @@
 //! `hw fernbank` finds them): `[fpkit.start]`, `[fpkit.nvk]`, `[fpkit.stage]`,
 //! `[fpkit.ready]` (with `ray_query=` and `water_rt=`), `[fpkit.frame]` (first four, then every 30th),
 //! `[fpkit.closed] frames=N`; `[fpkit.alive]` every 5 s from a watch thread
-//! (stage, frames, heap asked for); `[fpkit.late]` compares the age of the mouse sample
+//! (stage, frames, heap asked for); `[fpkit.load]` at frame 60 (what the start did, and when); `[fpkit.late]` compares the age of the mouse sample
 //! a frame began with and of the one the GPU took last (`--late-test`: without a mouse,
 //! `--env FP_LATE_LOOK=0`: late look off); on failure `[fpkit.panic]`, `[fpkit.oom]`,
 //! `[fpkit.novulkan]` or `[fpkit.error]`.
@@ -196,12 +196,18 @@ fn main() {
         // SAFETY: still single-threaded here.
         unsafe { std::env::set_var("FP_CACHE_DIR", "cache") };
     }
+    if std::env::var_os("WGPU_PIPELINE_FILE").is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("WGPU_PIPELINE_FILE", "cache/pipelines.bin") };
+    }
     sex_std::name_window(b"Fernbank Island");
     log(&format!("[fpkit.start] args={:?} frames_limit={frames_limit:?}", args));
     // A panic aborts (panic = "abort") with its message only in the console:
     // put it on the serial record too.
     std::panic::set_hook(Box::new(|info| {
-        log(&format!("[fpkit.panic] stage={} {info}", STAGES[STAGE.load(Relaxed)]));
+        // on one line: `hw fpkit` shows only the line with the tag
+        let why = info.to_string().replace('\n', " ");
+        log(&format!("[fpkit.panic] stage={} {why}", STAGES[STAGE.load(Relaxed)]));
     }));
     // A watch thread, so a long load or a hang still says where it is.
     let started = Instant::now();
@@ -348,6 +354,12 @@ fn main() {
             // the renderer's split, on its own line (long lines get cut in the log)
             log(&format!("[fpkit.time] n={n} {}", session.timing()));
             log(&format!("[fpkit.gpu] n={n} {}", session.gpu_times()));
+        }
+        // the log may have rolled past the start by now, so what it did comes again here
+        if n == 60 {
+            for line in foreplay_showcase::load_log::take().iter().filter(|l| !l.contains("[riviera]")) {
+                log(&format!("[fpkit.load] {line}"));
+            }
         }
         let ta = Instant::now();
         if let Some(s) = sound.as_mut() {

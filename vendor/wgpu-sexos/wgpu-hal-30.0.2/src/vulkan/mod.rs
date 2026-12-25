@@ -31,6 +31,8 @@ mod descriptor;
 mod device;
 mod drm;
 mod instance;
+#[cfg(target_os = "hermit")]
+mod pipeline_file;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
@@ -591,6 +593,8 @@ impl Drop for DeviceShared {
             self.raw
                 .destroy_descriptor_set_layout(self.empty_descriptor_set_layout, None)
         };
+        #[cfg(target_os = "hermit")]
+        pipeline_file::close(&self.raw);
         if self.drop_guard.is_none() {
             unsafe { self.raw.destroy_device(None) };
         }
