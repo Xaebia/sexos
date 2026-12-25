@@ -22,8 +22,11 @@ Three rules together kept two busy threads on the core where they began:
 
 - The focused program's threads may move like any other program's. The interactive services
   stay where they are.
-- An idle core also takes a last task when it waits behind a ready one, and becomes its home
-  (within the limits `scheduler_pair::movable` already sets).
+- A core takes tasks from another only after eight switches in a row there cut a task off at
+  the end of its slice (`CUTS_TO_MOVE`, about 8 ms). A switch by a task that yields or waits
+  starts the count again. Eight is a chosen number, not a measured one.
+- An idle core also takes a last task, and becomes its home (within the limits
+  `scheduler_pair::movable` already sets).
 - `take_queued` alternates between `runqueue` and `stealable`. The order was fixed, so a
   service that computes without sleeping could keep a program on its core from running. That
   gap is read from the code; it was not seen on the x17.
@@ -33,5 +36,10 @@ Three rules together kept two busy threads on the core where they began:
 ## Checks
 
 `tests/views_epoch_s2c.rs`: two threads that never sleep get half a core each with the old
-rule and a whole core each with the new one. x17: pending. Which second thread is busy in
-Fernbank is not known.
+rule and a whole core each with the new one.
+
+x17, first version (8959ba6b2, v656), which took a last task at once: Fernbank's 1,200 frames
+took 59 s instead of 94 and no frame stood still for 300 ms. Doom started as fast as before,
+then fell to 285-295 fps instead of 326-341 once the processor was at 100 C. That its threads
+heated more cores is a guess; the count of eight is there because of it. x17 run of this
+version: pending. Which second thread is busy in Fernbank is not known.

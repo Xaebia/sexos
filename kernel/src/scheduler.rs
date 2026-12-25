@@ -281,6 +281,8 @@ const URGENT_STREAK: u32 = 16;
 /// then waits behind the normal queue once: a long repaint gets most of its core, and
 /// services still get a fair share while the desktop draws (boot, busy screens).
 const SLICED_KEEP: u32 = 4;
+/// Cut-off slices in a row (about a millisecond each) before other cores help out.
+const CUTS_TO_MOVE: u32 = 8;
 pub type UrgentQueue = scheduler_queue::BoundedQueue<Task, 64>;
 pub type StealQueue = scheduler_queue::BoundedQueue<Task, 64>;
 fn qdepth(b: &core::sync::atomic::AtomicUsize, t: &core::sync::atomic::AtomicUsize) -> usize {
@@ -356,6 +358,8 @@ pub struct Scheduler {
     lean_next: AtomicBool,
     /// The outgoing task's time ran out (timer or preemption), as opposed to a yield.
     sliced: AtomicBool,
+    /// Switches in a row, up to now, that cut a task off at the end of its slice.
+    cuts: AtomicU32,
     /// Turns an interactive task kept its class after its time ran out since a normal
     /// task last ran here (see `SLICED_KEEP`).
     kept: AtomicU32,
@@ -402,6 +406,7 @@ impl Scheduler {
             lean: AtomicBool::new(false),
             lean_next: AtomicBool::new(false),
             sliced: AtomicBool::new(false),
+            cuts: AtomicU32::new(0),
             kept: AtomicU32::new(0),
             deadline: deadline::DeadlineSet::new(),
             budget: deadline::Budget::new(),
@@ -466,6 +471,7 @@ impl Scheduler {
             return ScheduleDecision::NoRunnable;
         }
         note_latency(unsafe { &*next_task });
+        if self.sliced.load(R) { self.cuts.fetch_add(1, R); } else { self.cuts.store(0, R); }
         let pd = unsafe { (*next_task).context.pd_id };
         crate::cpu_account::switch(self.core_id, Some(pd as u32));
         let due = unsafe { (*next_task).deadline_us.load(R) != 0 };
@@ -605,7 +611,7 @@ impl Scheduler {
         let cur = self.current_task.load(A);
         !cur.is_null() && class_of(unsafe { (*cur).context.pd_id }) == CLASS_NORMAL
     }
-    /// The task attached here is ready, so a queued one waits for its slice to end.
+    /// The task attached here can go on running.
     fn runs_ready(&self) -> bool {
         let cur = self.current_task.load(A);
         !cur.is_null() && { let st = unsafe { (*cur).state.snapshot() }; !st.blocked && !st.exited }
@@ -640,9 +646,10 @@ impl Scheduler {
 
     /// View-aware bounded work stealing strictly for `App::Program` tasks across program
     /// cores `2..2+spare`, preserving pinned services and avoiding priority inversion when
-    /// this core runs an interactive or deadline task. A core with work of its own takes only
-    /// from a queue of two or more (cache affinity). An idle one also takes a last task that
-    /// waits behind a ready one, and becomes its home, so two busy threads part for good.
+    /// this core runs an interactive or deadline task. It takes only from a core whose tasks
+    /// keep using their whole slices: threads that wait or yield get their turns there soon,
+    /// and spread out they only heat the chip (x17: Doom lost 14 %). An idle core also takes
+    /// a last task and becomes its home, so two busy threads part for good.
     fn attempt_steal(&self) -> *mut Task {
         let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
         if spare < 2 || self.core_id < 2 || self.core_id >= 2 + spare { return ptr::null_mut(); }
@@ -662,7 +669,7 @@ impl Scheduler {
             let c = (2 + (start + i) % spare) as usize;
             let v = &SCHEDULERS[c];
             let d = if c == self.core_id as usize { 0 } else { qdepth(&v.stealable.bottom, &v.stealable.top) };
-            if d == 0 || (d == 1 && !(idle && v.runs_ready())) { continue; }
+            if d == 0 || v.cuts.load(R) < CUTS_TO_MOVE || (d == 1 && !idle) { continue; }
             if v.steal_view.load(R) == my_view {
                 let t = take(v);
                 if !t.is_null() { return t; }

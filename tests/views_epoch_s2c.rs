@@ -223,7 +223,7 @@ fn kernel_source_preserves_sync_close_lazy_open_mag_and_steal_guards() {
     assert!(frames.contains("LOW_WATER: u64 = FLOOR * 2"), "magazine low-mem threshold must be FLOOR * 2");
     assert!(frames.contains("CACHED_STATE: u8 = 2"), "magazine must track global PageMetadata::state");
     assert!(frames.contains("PROGRAM_FRAME_DOUBLE_FREE"), "magazine must enforce global double-free guard");
-    assert!(sched.contains("App::Program") && sched.contains("if d == 0 || (d == 1 && !(idle && v.runs_ready()))"), "steal must restrict to App::Program, and only an idle core takes a last task, from behind a ready one");
+    assert!(sched.contains("App::Program") && sched.contains("if d == 0 || v.cuts.load(R) < CUTS_TO_MOVE || (d == 1 && !idle)"), "steal must restrict to App::Program and to cores whose tasks use whole slices, and only an idle core takes a last task");
     assert!(sched.contains("core >= 2 && !INTERACTIVE_DOMAINS.contains(&pd) &&"), "the focused program's threads must be able to move");
     assert!(sched.contains("crate::views::enter(0);"), "idle_core should clear active view bit via views::enter(0)");
 }
@@ -650,7 +650,7 @@ fn stealable_pd(app: AppKind, is_interactive: bool, deadline_us: u64, home_core:
 struct MockCore {
     queue: Vec<(u32, u32)>, // (task_id, view)
     steal_view: u32,
-    runs_ready: bool,
+    cuts: u32,
 }
 
 fn mock_attempt_steal(
@@ -668,7 +668,7 @@ fn mock_attempt_steal(
         let c = (2 + i) as usize;
         if c as u32 == thief_core { continue; }
         let d = cores[c].queue.len();
-        if d == 0 || (d == 1 && !(idle && cores[c].runs_ready)) { continue; }
+        if d == 0 || cores[c].cuts < 8 || (d == 1 && !idle) { continue; }
         if cores[c].steal_view == thief_view {
             return cores[c].queue.pop();
         } else if best.is_none_or(|(_, bd)| d > bd) {
@@ -694,7 +694,7 @@ fn steal_eligibility_excludes_services_records_interactive_deadline_and_cores_0_
 #[test]
 fn view_aware_stealing_prefers_matching_view_and_respects_depth_ge_2() {
     let mut cores: Vec<MockCore> = (0..6)
-        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, runs_ready: false })
+        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, cuts: 8 })
         .collect();
     // Core 2 has 4 tasks in view 9; core 3 has 2 tasks in view 5 (same view as thief core 4!).
     cores[2].queue = vec![(1, 9), (2, 9), (3, 9), (4, 9)];
@@ -717,13 +717,14 @@ fn view_aware_stealing_prefers_matching_view_and_respects_depth_ge_2() {
 }
 
 #[test]
-fn an_idle_core_takes_a_last_task_that_waits_behind_a_ready_one() {
+fn an_idle_core_takes_a_last_task_that_waits_behind_a_busy_one() {
     let mut cores: Vec<MockCore> = (0..6)
-        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, runs_ready: false })
+        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, cuts: 8 })
         .collect();
     cores[3].queue = vec![(10, 5)];
-    assert_eq!(mock_attempt_steal(4, 5, 4, true, &mut cores), None, "core 3 is about to run it itself");
-    cores[3].runs_ready = true;
+    cores[3].cuts = 7;
+    assert_eq!(mock_attempt_steal(4, 5, 4, true, &mut cores), None, "threads that yield or wait stay together");
+    cores[3].cuts = 8;
     assert_eq!(mock_attempt_steal(4, 5, 4, false, &mut cores), None, "a core with work of its own leaves it");
     assert_eq!(mock_attempt_steal(4, 5, 4, true, &mut cores), Some((10, 5)));
 }
