@@ -1,7 +1,7 @@
-# Intel GPU render standby (RC6) on, so the package can leave PC2 at idle (x17 v646/v647:
+# PR 1839: # Intel GPU render standby (RC6) on, so the package can leave PC2 at idle (x17 v646/v647:
 # rc_control=0, every pkg_c delta 0 at rest). Run once with the RTX on (boot once nvidia)
 # and once with it off; leave the machine untouched for a minute before the residency step.
-name = "pr-rc6"
+name = "pr-1839"
 about = "Intel GT RC6 enabled at boot; residency counts; package C-states deeper than PC2"
 proof = "P3"
 
