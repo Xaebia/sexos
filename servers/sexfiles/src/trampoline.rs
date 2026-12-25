@@ -202,6 +202,25 @@ pub extern "C" fn trampoline_main() {
     loop {
         crate::restricted_runtime::poll();
         let bindings_pending = crate::fs_service::poll_binding_recovery();
+        // Files' own work still to do: while there is any, it looks for requests and never
+        // sleeps for one. The one list for the listen below and for the fast replies, which
+        // answer and sleep in one call: a kind missing there waits for the next request.
+        macro_rules! work_waits {
+            () => {
+                bindings_pending
+                    || crate::restricted_runtime::pending()
+                    || crate::restricted_io::pending()
+                    || crate::fs_service::replies_pending()
+                    || crate::fs_service::writes_pending()
+                    || crate::fs_service::heal_pending()
+                    || crate::fs_service::layout_pending()
+                    || crate::organize::pending()
+                    || crate::volumes::usb_pending()
+                    || history.pending()
+                    || probes.pending()
+                    || documents.pending()
+            };
+        }
         crate::restricted_io::poll();
         history.poll(pdx_reply);probes.poll(pdx_reply);documents.poll(pdx_reply);crate::fs_service::poll_replies();
         static mut CACHE_PRESSURE_POLL_TICK: u8 = 0;
@@ -227,7 +246,7 @@ pub extern "C" fn trampoline_main() {
                 d
             } else {
                 // Listen on slot 0 (self message ring — all servers use this pattern).
-                let m = if bindings_pending||crate::restricted_runtime::pending()||crate::restricted_io::pending()||crate::fs_service::replies_pending()||crate::fs_service::writes_pending()||crate::fs_service::heal_pending()||crate::fs_service::layout_pending()||crate::organize::pending()||crate::volumes::usb_pending()||history.pending()||probes.pending()||documents.pending(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>{crate::fs_service::spin_note(true);m},None=>{crate::fs_service::spin_note(false);documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::volumes::usb_poll_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();sex_pdx::sys_yield();continue}}}else{pdx_listen_raw(0)};
+                let m = if work_waits!(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>{crate::fs_service::spin_note(true);m},None=>{crate::fs_service::spin_note(false);documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::volumes::usb_poll_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();sex_pdx::sys_yield();continue}}}else{pdx_listen_raw(0)};
                 crate::defer_queue::Stamped { message: (m.type_id, m.caller_pd, m.arg0, m.arg1, m.arg2), caller_task: m.caller_task }
             };
         crate::fs_service::request_taken();
@@ -302,17 +321,7 @@ pub extern "C" fn trampoline_main() {
         // fall back to `reply_later` (for queued-reply protocols) or `pdx_reply`.
         macro_rules! reply_fast_queued {
             ($caller:expr, $word:expr) => {{
-                let idle = !bindings_pending
-                    && !crate::restricted_runtime::pending()
-                    && !crate::restricted_io::pending()
-                    && !crate::fs_service::replies_pending()
-                    && !crate::fs_service::writes_pending()
-                    && !crate::organize::pending()
-                    && !crate::volumes::usb_pending()
-                    && !history.pending()
-                    && !probes.pending()
-                    && !documents.pending()
-                    && crate::pdx::defer_empty();
+                let idle = !(work_waits!()) && crate::pdx::defer_empty();
                 match idle.then(|| sex_pdx::ipc_recv::pdx_reply_recv($caller, $word)) {
                     Some(Ok(m)) => next = m,
                     _ => crate::fs_service::reply_later($caller, $word),
@@ -321,17 +330,7 @@ pub extern "C" fn trampoline_main() {
         }
         macro_rules! reply_fast_direct {
             ($caller:expr, $word:expr) => {{
-                let idle = !bindings_pending
-                    && !crate::restricted_runtime::pending()
-                    && !crate::restricted_io::pending()
-                    && !crate::fs_service::replies_pending()
-                    && !crate::fs_service::writes_pending()
-                    && !crate::organize::pending()
-                    && !crate::volumes::usb_pending()
-                    && !history.pending()
-                    && !probes.pending()
-                    && !documents.pending()
-                    && crate::pdx::defer_empty();
+                let idle = !(work_waits!()) && crate::pdx::defer_empty();
                 match idle.then(|| sex_pdx::ipc_recv::pdx_reply_recv($caller, $word)) {
                     Some(Ok(m)) => next = m,
                     _ => { pdx_reply($caller, $word); }
