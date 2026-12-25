@@ -223,7 +223,7 @@ fn kernel_source_preserves_sync_close_lazy_open_mag_and_steal_guards() {
     assert!(frames.contains("LOW_WATER: u64 = FLOOR * 2"), "magazine low-mem threshold must be FLOOR * 2");
     assert!(frames.contains("CACHED_STATE: u8 = 2"), "magazine must track global PageMetadata::state");
     assert!(frames.contains("PROGRAM_FRAME_DOUBLE_FREE"), "magazine must enforce global double-free guard");
-    assert!(sched.contains("App::Program") && sched.contains("if d < 2"), "steal must restrict to App::Program and depth >= 2");
+    assert!(sched.contains("App::Program") && sched.contains("if d == 0 || (d == 1 && !v.runs_pinned())"), "steal must restrict to App::Program, and take a last task only from behind a pinned one");
     assert!(sched.contains("crate::views::enter(0);"), "idle_core should clear active view bit via views::enter(0)");
 }
 
@@ -649,6 +649,7 @@ fn stealable_pd(app: AppKind, is_interactive: bool, deadline_us: u64, home_core:
 struct MockCore {
     queue: Vec<(u32, u32)>, // (task_id, view)
     steal_view: u32,
+    runs_pinned: bool,
 }
 
 fn mock_attempt_steal(
@@ -665,7 +666,7 @@ fn mock_attempt_steal(
         let c = (2 + i) as usize;
         if c as u32 == thief_core { continue; }
         let d = cores[c].queue.len();
-        if d < 2 { continue; }
+        if d == 0 || (d == 1 && !cores[c].runs_pinned) { continue; }
         if cores[c].steal_view == thief_view {
             return cores[c].queue.pop();
         } else if best.is_none_or(|(_, bd)| d > bd) {
@@ -691,7 +692,7 @@ fn steal_eligibility_excludes_services_records_interactive_deadline_and_cores_0_
 #[test]
 fn view_aware_stealing_prefers_matching_view_and_respects_depth_ge_2() {
     let mut cores: Vec<MockCore> = (0..6)
-        .map(|_| MockCore { queue: Vec::new(), steal_view: 0 })
+        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, runs_pinned: false })
         .collect();
     // Core 2 has 4 tasks in view 9; core 3 has 2 tasks in view 5 (same view as thief core 4!).
     cores[2].queue = vec![(1, 9), (2, 9), (3, 9), (4, 9)];
@@ -711,4 +712,47 @@ fn view_aware_stealing_prefers_matching_view_and_respects_depth_ge_2() {
     assert_eq!(mock_attempt_steal(4, 5, 4, &mut cores), Some((4, 9)));
     assert_eq!(cores[3].queue.len(), 1, "victim's last task must preserve cache affinity");
     assert_eq!(cores[2].queue.len(), 3);
+}
+
+#[test]
+fn a_last_task_behind_a_pinned_service_is_stolen() {
+    let mut cores: Vec<MockCore> = (0..6)
+        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, runs_pinned: false })
+        .collect();
+    cores[3].queue = vec![(10, 5)];
+    assert_eq!(mock_attempt_steal(4, 5, 4, &mut cores), None);
+    cores[3].runs_pinned = true;
+    assert_eq!(mock_attempt_steal(4, 5, 4, &mut cores), Some((10, 5)));
+}
+
+/// `Scheduler::take_queued` for the two normal queues: a service that computes goes back to
+/// `runqueue` at every tick. Returns the longest wait of the program beside it, in ticks.
+fn longest_wait(take_turns: bool) -> usize {
+    use std::collections::VecDeque;
+    let (mut runqueue, mut stealable) = (VecDeque::from(["service"]), VecDeque::from(["program"]));
+    let (mut program_turn, mut waited, mut worst) = (false, 0, 0);
+    for _ in 0..2000 {
+        let program_first = take_turns && program_turn;
+        program_turn = !program_turn;
+        let next = if program_first {
+            stealable.pop_front().or_else(|| runqueue.pop_front())
+        } else {
+            runqueue.pop_front().or_else(|| stealable.pop_front())
+        };
+        match next {
+            Some("program") => { waited = 0; stealable.push_back("program"); }
+            Some(service) => { waited += 1; runqueue.push_back(service); }
+            None => unreachable!(),
+        }
+        worst = worst.max(waited);
+    }
+    worst
+}
+
+#[test]
+fn a_computing_service_and_a_program_take_turns() {
+    assert_eq!(longest_wait(false), 2000, "in a fixed order the program never runs");
+    assert_eq!(longest_wait(true), 1);
+    let sched = std::fs::read_to_string("kernel/src/scheduler.rs").expect("read scheduler.rs");
+    assert!(sched.contains("self.program_turn.fetch_xor(true, R)"), "take_queued must alternate between its normal queues");
 }
