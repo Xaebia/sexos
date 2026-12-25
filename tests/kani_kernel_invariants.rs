@@ -473,8 +473,9 @@ const fn domain_isolation_transition_holds(before: u32, after: u32, active_key: 
     if active_key == PKU_KEY_KERNEL || active_key >= TOTAL_PKU_KEYS {
         return false;
     }
-    // 1. Key 0 kernel write protection: WD_0 must remain set.
-    if pkru_can_write(after, PKU_KEY_KERNEL) {
+    // 1. Key 0 kernel write protection: WD_0 must remain set directly (catches AD_0=1, WD_0=0
+    //    as well as AD_0=0, WD_0=0 / `pkru_can_write`).
+    if (after & 0b10u32) == 0 || pkru_can_write(after, PKU_KEY_KERNEL) {
         return false;
     }
     // 2. Bitwise non-interference: activating `active_key` must NEVER clear any AD or WD bit
@@ -920,6 +921,7 @@ mod kani_proofs {
                 assert!(domain_isolation_transition_holds(current_pkru, next, domain_key));
                 assert_eq!(pkru_key_access(next, domain_key), access);
                 assert!(!pkru_can_write(next, PKU_KEY_KERNEL));
+                assert!((next & pku_wd_bit(PKU_KEY_KERNEL).unwrap()) != 0);
                 // Baseline transition from canonical kernel-RO/all-denied mask preserves key-0 RO.
                 let from_base = activate_single_domain(
                     PKRU_KERNEL_RO_ALL_DENIED,
@@ -1475,11 +1477,44 @@ mod tests {
         let valid = activate_single_domain(before, 4, KeyAccess::ReadWrite).expect("valid");
         assert!(domain_isolation_transition_holds(before, valid, 4));
 
-        // Counterexample 1: buggy mask clears key-0 WD bit (allows kernel writes).
-        let leak_kernel_write = valid & !pku_wd_bit(PKU_KEY_KERNEL).unwrap();
+        // Counterexample 1a: buggy mask clears key-0 WD bit from PKRU_KERNEL_RO_ALL_DENIED
+        // (`AD_0=0, WD_0=1` -> `AD_0=0, WD_0=0`), directly making kernel key 0 writable.
+        let valid_from_ro =
+            activate_single_domain(PKRU_KERNEL_RO_ALL_DENIED, 4, KeyAccess::ReadWrite)
+                .expect("valid from RO");
+        assert!(domain_isolation_transition_holds(
+            PKRU_KERNEL_RO_ALL_DENIED,
+            valid_from_ro,
+            4
+        ));
+        let leak_kernel_write = valid_from_ro & !pku_wd_bit(PKU_KEY_KERNEL).unwrap();
+        assert!(pkru_can_write(leak_kernel_write, PKU_KEY_KERNEL));
         assert!(!domain_isolation_transition_holds(
-            before,
+            PKRU_KERNEL_RO_ALL_DENIED,
             leak_kernel_write,
+            4
+        ));
+
+        // Counterexample 1b: starting from `0xFFFF_FFFD` (`AD_0=1, WD_0=0`), a buggy transition
+        // that leaves `WD_0=0` clears zero bits relative to `before` (passing Check 2) and keeps
+        // `AD_0=1` (so `pkru_can_write` is false), yet Check 1 catches `WD_0 == 0` independently.
+        let before_wd0_clear = 0xFFFF_FFFDu32;
+        let target_mask = pku_pair_mask(4).unwrap();
+        let buggy_wd0_kept_clear = before_wd0_clear & !target_mask;
+        assert_eq!((before_wd0_clear & !target_mask) & !buggy_wd0_kept_clear, 0);
+        assert!(!pkru_can_write(buggy_wd0_kept_clear, PKU_KEY_KERNEL));
+        assert!(!domain_isolation_transition_holds(
+            before_wd0_clear,
+            buggy_wd0_kept_clear,
+            4
+        ));
+        let fixed_from_wd0_clear =
+            activate_single_domain(before_wd0_clear, 4, KeyAccess::ReadWrite)
+                .expect("activate enforces WD_0=1");
+        assert!((fixed_from_wd0_clear & pku_wd_bit(PKU_KEY_KERNEL).unwrap()) != 0);
+        assert!(domain_isolation_transition_holds(
+            before_wd0_clear,
+            fixed_from_wd0_clear,
             4
         ));
 
