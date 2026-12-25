@@ -10,4 +10,7 @@
   spare that, it is 4 GiB as before.
 - A window's table is found by its index in the directory instead of a search through all
   tables, so binds stay as fast with more of them.
-- Not run on the x17 yet.
+- x17 v647: the new Fernbank loads and draws (200 frames, no `page_tables_full`), six lanes
+  open, bobbinsuite 55 of 55. The 6 GiB were refused there and it ran with 4 GiB, because
+  `MAX_GR_CONTEXT_BYTES` was still 4 GiB; it is 6 GiB now. The 6 GiB pool itself has not run
+  on the x17 yet.
