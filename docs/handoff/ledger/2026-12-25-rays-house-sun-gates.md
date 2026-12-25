@@ -1,6 +1,6 @@
 # 2026-12-25 Rays House gates: static-sun tier check
 
-`apps/rays-house-gates` now pins fp-engine at Foreplay PR 671 (baked sun in M2 ReSTIR DI;
+`apps/rays-house-gates` now pins fp-engine at Foreplay PR 671 (merged as afc3f995; its rays_house code is identical to the x17-proven 7b1bfc2e) (baked sun in M2 ReSTIR DI;
 casters missing from the bake shadow baked receivers) and runs `src/sun.rs` after the
 moonshots. For each ray backend and for M1 and M2 it prints:
 
