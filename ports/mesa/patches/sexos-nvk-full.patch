@@ -4496,10 +4496,10 @@ index 38643c4..7d7ef10 100644
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
-index 0000000..3309527
+index 0000000..745ad7e
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.c
-@@ -0,0 +1,1670 @@
+@@ -0,0 +1,1907 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + *
@@ -4516,8 +4516,12 @@ index 0000000..3309527
 +#include "nvk_nir_ray_tracing.h"
 +#include "bvh/nvk_bvh.h"
 +
++#include "vk_descriptor_set_layout.h"
++#include "vk_physical_device.h"
++#include "vk_pipeline_cache.h"
 +#include "vk_pipeline_layout.h"
 +#include "vk_shader.h"
++#include "util/blob.h"
 +#include "util/u_atomic.h"
 +
 +#include "vk_pipeline.h"
@@ -4530,6 +4534,178 @@ index 0000000..3309527
 +#include "util/mesa-sha1.h"
 +#include "util/simple_mtx.h"
 +
++#define NVK_RT_SHADER_CACHE_KEY_MAGIC 0x4E565254u /* "NVRT" */
++
++/* Key size (24 B) is disjoint from vk_pipeline_precomp_shader (20 B) and
++ * vk_shader_pipeline_cache_key (36 B) in the same VkPipelineCache.
++ */
++struct nvk_rt_shader_cache_key {
++   uint32_t magic;
++   uint8_t sha1[SHA1_DIGEST_LENGTH];
++};
++static_assert(sizeof(struct nvk_rt_shader_cache_key) == 4 + SHA1_DIGEST_LENGTH,
++              "nvk_rt_shader_cache_key must be packed");
++static_assert(sizeof(struct nvk_rt_shader_cache_key) <=
++              sizeof(struct vk_shader_pipeline_cache_key),
++              "nvk_rt_shader_cache_key must fit in vk_shader.pipeline.cache_key");
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops;
++
++static void
++nvk_rt_shader_init_cache_obj(struct vk_device *vk_dev,
++                             struct vk_shader *shader,
++                             const void *key_data,
++                             size_t key_size)
++{
++   assert(key_size == sizeof(struct nvk_rt_shader_cache_key));
++   memcpy(&shader->pipeline.cache_key, key_data, key_size);
++   vk_pipeline_cache_object_init(vk_dev, &shader->pipeline.cache_obj,
++                                 &nvk_rt_shader_cache_ops,
++                                 &shader->pipeline.cache_key,
++                                 key_size);
++}
++
++static bool
++nvk_rt_shader_cache_serialize(struct vk_pipeline_cache_object *object,
++                              struct blob *blob)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   return shader->ops->serialize(shader->base.device, shader, blob);
++}
++
++static struct vk_pipeline_cache_object *
++nvk_rt_shader_cache_deserialize(struct vk_pipeline_cache *cache,
++                                const void *key_data,
++                                size_t key_size,
++                                struct blob_reader *blob)
++{
++   struct vk_device *vk_dev = cache->base.device;
++   const struct vk_device_shader_ops *ops = vk_dev->shader_ops;
++   const uint32_t version = vk_dev->physical->properties.shaderBinaryVersion;
++
++   struct vk_shader *shader = NULL;
++   VkResult result = ops->deserialize(vk_dev, blob, version,
++                                      &vk_dev->alloc, &shader);
++   if (result != VK_SUCCESS)
++      return NULL;
++
++   nvk_rt_shader_init_cache_obj(vk_dev, shader, key_data, key_size);
++   return &shader->pipeline.cache_obj;
++}
++
++static void
++nvk_rt_shader_cache_destroy(struct vk_device *vk_dev,
++                            struct vk_pipeline_cache_object *object)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   assert(shader->base.device == vk_dev);
++   vk_shader_destroy(vk_dev, shader, &vk_dev->alloc);
++}
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops = {
++   .serialize = nvk_rt_shader_cache_serialize,
++   .deserialize = nvk_rt_shader_cache_deserialize,
++   .destroy = nvk_rt_shader_cache_destroy,
++};
++
++static void
++nvk_rt_hash_stage(struct nvk_device *dev,
++                  VkPipelineCreateFlags2KHR flags,
++                  const void *pipeline_pNext,
++                  const VkPipelineShaderStageCreateInfo *stage_info,
++                  uint8_t sha1_out[SHA1_DIGEST_LENGTH])
++{
++   struct vk_pipeline_robustness_state rs;
++   vk_pipeline_robustness_state_fill(&dev->vk, &rs, pipeline_pNext,
++                                     stage_info->pNext);
++
++   uint8_t base_sha1[SHA1_DIGEST_LENGTH];
++   vk_pipeline_hash_shader_stage(flags, stage_info, &rs, base_sha1);
++
++   struct mesa_sha1 ctx;
++   _mesa_sha1_init(&ctx);
++   _mesa_sha1_update(&ctx, base_sha1, sizeof(base_sha1));
++   const uint8_t null_ubo = rs.null_uniform_buffer_descriptor;
++   const uint8_t null_ssbo = rs.null_storage_buffer_descriptor;
++   _mesa_sha1_update(&ctx, &null_ubo, sizeof(null_ubo));
++   _mesa_sha1_update(&ctx, &null_ssbo, sizeof(null_ssbo));
++   _mesa_sha1_final(&ctx, sha1_out);
++}
++
++static void
++nvk_rt_hash_pipeline_key(const struct nvk_rt_pipeline *pipeline,
++                         const VkRayTracingPipelineCreateInfoKHR *create_info,
++                         VkPipelineCreateFlags2KHR flags,
++                         struct nvk_rt_shader_cache_key *key_out)
++{
++   struct nvk_device *dev = pipeline->device;
++   struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   struct mesa_sha1 ctx;
++
++   _mesa_sha1_init(&ctx);
++
++   _mesa_sha1_update(&ctx, pdev->vk.properties.pipelineCacheUUID,
++                     sizeof(pdev->vk.properties.pipelineCacheUUID));
++   _mesa_sha1_update(&ctx, &pdev->vk.properties.shaderBinaryVersion,
++                     sizeof(pdev->vk.properties.shaderBinaryVersion));
++
++   const VkPipelineCreateFlags2KHR relevant_flags =
++      flags & (VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR |
++               VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR |
++               VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR);
++   _mesa_sha1_update(&ctx, &relevant_flags, sizeof(relevant_flags));
++
++   const uint32_t max_recursion = create_info->maxPipelineRayRecursionDepth;
++   _mesa_sha1_update(&ctx, &max_recursion, sizeof(max_recursion));
++
++   const struct vk_pipeline_layout *layout = pipeline->layout;
++   _mesa_sha1_update(&ctx, &layout->set_count, sizeof(layout->set_count));
++   for (uint32_t i = 0; i < layout->set_count; i++) {
++      const uint8_t present = layout->set_layouts[i] != NULL;
++      _mesa_sha1_update(&ctx, &present, sizeof(present));
++      if (present) {
++         _mesa_sha1_update(&ctx, layout->set_layouts[i]->blake3,
++                           sizeof(layout->set_layouts[i]->blake3));
++      }
++   }
++
++   _mesa_sha1_update(&ctx, &pipeline->rt.stage_count,
++                     sizeof(pipeline->rt.stage_count));
++   for (uint32_t i = 0; i < create_info->stageCount; i++) {
++      uint8_t stage_sha1[SHA1_DIGEST_LENGTH];
++      nvk_rt_hash_stage(dev, flags, create_info->pNext,
++                        create_info->pStages + i, stage_sha1);
++      _mesa_sha1_update(&ctx, stage_sha1, sizeof(stage_sha1));
++   }
++   if (create_info->pLibraryInfo) {
++      for (uint32_t i = 0; i < create_info->pLibraryInfo->libraryCount; i++) {
++         VK_FROM_HANDLE(vk_pipeline, vk_library,
++                        create_info->pLibraryInfo->pLibraries[i]);
++         struct nvk_rt_pipeline *library =
++            container_of(vk_library, struct nvk_rt_pipeline, base);
++         for (uint32_t j = 0; j < library->rt.stage_count; j++) {
++            _mesa_sha1_update(&ctx, library->rt.stages[j]->sha1,
++                              sizeof(library->rt.stages[j]->sha1));
++         }
++      }
++   }
++
++   _mesa_sha1_update(&ctx, &pipeline->rt.group_count,
++                     sizeof(pipeline->rt.group_count));
++   for (uint32_t i = 0; i < pipeline->rt.group_count; i++) {
++      const struct nvk_rt_group *g = pipeline->rt.groups + i;
++      _mesa_sha1_update(&ctx, &g->handle.index, sizeof(g->handle.index));
++      _mesa_sha1_update(&ctx, &g->recursive_index, sizeof(g->recursive_index));
++      _mesa_sha1_update(&ctx, &g->ahit_index, sizeof(g->ahit_index));
++      _mesa_sha1_update(&ctx, &g->isec_index, sizeof(g->isec_index));
++   }
++
++   key_out->magic = NVK_RT_SHADER_CACHE_KEY_MAGIC;
++   _mesa_sha1_final(&ctx, key_out->sha1);
++}
++
 +/* Group handle values: unique per process, never 0 (an unset SBT entry). */
 +static uint32_t nvk_rt_group_handle_alloc;
 +
@@ -4537,6 +4713,15 @@ index 0000000..3309527
 +nvk_rt_init_ray_tracing_groups(struct nvk_rt_pipeline *pipeline,
 +                            const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
++   /* Self-contained pipelines assign deterministic 1-based handles so
++    * identical pipelines hit the cache across creations and processes.
++    * Libraries and pipelines linking them keep globally unique handles.
++    */
++   const bool local_handles =
++      !(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
++      (create_info->pLibraryInfo == NULL ||
++       create_info->pLibraryInfo->libraryCount == 0);
++
 +   uint32_t i = 0;
 +   for (; i < create_info->groupCount; i++) {
 +      const VkRayTracingShaderGroupCreateInfoKHR *group_info = create_info->pGroups + i;
@@ -4575,7 +4760,8 @@ index 0000000..3309527
 +         unreachable("Unimplemented VkRayTracingShaderGroupTypeKHR");
 +      }
 +
-+      dst->handle.index = p_atomic_inc_return(&nvk_rt_group_handle_alloc);
++      dst->handle.index = local_handles ? (i + 1) :
++                          p_atomic_inc_return(&nvk_rt_group_handle_alloc);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -4755,6 +4941,9 @@ index 0000000..3309527
 +         ralloc_free(nir);
 +         return result;
 +      }
++      nvk_rt_hash_stage(pipeline->device, pipeline->base.flags,
++                        create_info->pNext, create_info->pStages + i,
++                        pipeline->rt.stages[i]->sha1);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -5708,8 +5897,9 @@ index 0000000..3309527
 +
 +static VkResult
 +nvk_rt_compile_ray_tracing_pipeline(struct nvk_rt_pipeline *pipeline,
-+                                    const VkRayTracingPipelineCreateInfoKHR *create_info,
-+                                    const VkAllocationCallbacks *alloc)
++                                    struct vk_pipeline_cache *cache,
++                                    const struct nvk_rt_shader_cache_key *cache_key,
++                                    const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
 +   struct nvk_device *dev = pipeline->device;
 +   struct nvk_physical_device *pdev = nvk_device_physical(dev);
@@ -5811,8 +6001,7 @@ index 0000000..3309527
 +      MAX2(0, (int)create_info->maxPipelineRayRecursionDepth - 1) * MAX2(compiler.chit_size, compiler.miss_size) +
 +      NVK_RT_CALLABLE_LEVELS * compiler.callable_size;
 +
-+   if (pipeline->layout == NULL)
-+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++   assert(pipeline->layout != NULL);
 +
 +   const VkPushConstantRange push_range = {
 +      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -5832,10 +6021,17 @@ index 0000000..3309527
 +   };
 +
 +   struct vk_shader *shader = NULL;
-+   VkResult result = nvk_compile_shader(dev, &info, NULL, alloc, &shader);
++   VkResult result = nvk_compile_shader(dev, &info, NULL, &dev->vk.alloc, &shader);
 +   if (result != VK_SUCCESS)
 +      return result;
 +
++   nvk_rt_shader_init_cache_obj(&dev->vk, shader, cache_key, sizeof(*cache_key));
++
++   struct vk_pipeline_cache_object *cache_obj = &shader->pipeline.cache_obj;
++   if (cache != NULL)
++      cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
++
++   shader = container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
 +   pipeline->shader = container_of(shader, struct nvk_shader, vk);
 +   return VK_SUCCESS;
 +}
@@ -5856,7 +6052,7 @@ index 0000000..3309527
 +   free(pipeline->rt.groups);
 +
 +   if (pipeline->shader)
-+      vk_shader_destroy(vk_dev, &pipeline->shader->vk, alloc);
++      vk_pipeline_cache_object_unref(vk_dev, &pipeline->shader->vk.pipeline.cache_obj);
 +
 +   if (pipeline->layout)
 +      vk_pipeline_layout_unref(vk_dev, pipeline->layout);
@@ -5959,6 +6155,7 @@ index 0000000..3309527
 +
 +static VkResult
 +nvk_rt_create_ray_tracing_pipeline(struct nvk_device *dev,
++                                   struct vk_pipeline_cache *cache,
 +                                   const VkAllocationCallbacks *allocator,
 +                                   const VkRayTracingPipelineCreateInfoKHR *create_info,
 +                                   VkPipeline *out_pipeline)
@@ -5997,9 +6194,47 @@ index 0000000..3309527
 +      }
 +   }
 +
-+   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   const bool is_library = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
++
 +   pipeline->rt.groups = calloc(MAX2(pipeline->rt.group_count, 1), sizeof(struct nvk_rt_group));
-+   if (!pipeline->rt.stages || !pipeline->rt.groups) {
++   if (!pipeline->rt.groups) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail;
++   }
++
++   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
++
++   struct nvk_rt_shader_cache_key cache_key = {0};
++   if (!is_library) {
++      if (pipeline->layout == NULL) {
++         result = vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++         goto fail;
++      }
++
++      nvk_rt_hash_pipeline_key(pipeline, create_info, flags, &cache_key);
++      if (cache != NULL) {
++         bool cache_hit = false;
++         struct vk_pipeline_cache_object *cache_obj =
++            vk_pipeline_cache_lookup_object(cache, &cache_key, sizeof(cache_key),
++                                            &nvk_rt_shader_cache_ops, &cache_hit);
++         if (cache_obj != NULL) {
++            struct vk_shader *vk_shader =
++               container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
++            pipeline->shader = container_of(vk_shader, struct nvk_shader, vk);
++            pipeline->rt.stage_count = 0;
++            *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
++            return VK_SUCCESS;
++         }
++      }
++
++      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
++         result = VK_PIPELINE_COMPILE_REQUIRED;
++         goto fail;
++      }
++   }
++
++   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   if (!pipeline->rt.stages) {
 +      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 +      goto fail;
 +   }
@@ -6008,11 +6243,9 @@ index 0000000..3309527
 +   if (result != VK_SUCCESS)
 +      goto fail;
 +
-+   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
-+
-+   if (!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
-+      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, create_info,
-+                                                   allocator != NULL ? allocator : &dev->vk.alloc);
++   if (!is_library) {
++      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, cache, &cache_key,
++                                                   create_info);
 +      if (result != VK_SUCCESS)
 +         goto fail;
 +   }
@@ -6037,12 +6270,16 @@ index 0000000..3309527
 +   VkPipeline *pPipelines)
 +{
 +   VK_FROM_HANDLE(nvk_device, dev, _device);
++   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
 +   VkResult result = VK_SUCCESS;
++
++   if (cache == NULL && dev->vk.mem_cache != NULL)
++      cache = dev->vk.mem_cache;
 +
 +   uint32_t i = 0;
 +   for (; i < createInfoCount; i++) {
 +      VkResult tmp_result = nvk_rt_create_ray_tracing_pipeline(
-+         dev, pAllocator, pCreateInfos + i, pPipelines + i);
++         dev, cache, pAllocator, pCreateInfos + i, pPipelines + i);
 +
 +      if (tmp_result != VK_SUCCESS) {
 +         result = tmp_result;
@@ -6172,10 +6409,10 @@ index 0000000..3309527
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.h b/src/nouveau/vulkan/nvk_rt_pipeline.h
 new file mode 100644
-index 0000000..a50b8e1
+index 0000000..f2dfc54
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + * Copyright © 2026 SexOS contributors
@@ -6189,6 +6426,7 @@ index 0000000..a50b8e1
 +#include "vk_pipeline.h"
 +
 +#include "nir.h"
++#include "util/mesa-sha1.h"
 +#include "util/u_atomic.h"
 +
 +/* VK_KHR_ray_tracing_pipeline, in software on top of the ray query BVH
@@ -6225,6 +6463,7 @@ index 0000000..a50b8e1
 +struct nvk_rt_pipeline_nir {
 +   int ref;
 +   nir_shader *nir;
++   uint8_t sha1[SHA1_DIGEST_LENGTH];
 +};
 +
 +static inline struct nvk_rt_pipeline_nir *

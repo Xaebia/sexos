@@ -148,7 +148,7 @@ ace563bdf9200d362399b478a25fe9f532be6af79edde4ac432e015ae325696f  kernel/src/app
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
-7185ead33ad85662e5b857d7c52f399fa299353e6e37ef39b107a281d8780914  kernel/src/boot_memory.rs
+9fdadb1b6b5a0550547b154789c2bc645e99961905d8d97a29e85254ca60f08d  kernel/src/boot_memory.rs
 
 2fd25f89091106c70503869c40f52cfeb6662fab8ddfcd2c6202d2e04550fe69  kernel/src/boot_network.rs
 

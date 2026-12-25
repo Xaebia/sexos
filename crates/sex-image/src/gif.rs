@@ -179,47 +179,147 @@ impl Gif {
         if let Some(t) = f.transparent {
             colours[t as usize] = 0;
         }
-        let total = f.width * f.height;
-        // Rows in the order they arrive: 0, 8, 16.. then 4, 12.. then 2, 6.. then 1, 3..
-        let mut row_order = (0usize, 0usize); // (pass, row)
-        let (mut x, mut y) = (0usize, 0usize);
-        let mut n = 0usize;
-        let (w, cw, ch) = (self.width, self.width, self.height);
-        lzw(b, f.data, total, |index| {
-            if n >= total {
-                return;
-            }
-            let (cx, cy) = (f.left + x, f.top + y);
-            if cx < cw && cy < ch && (f.transparent != Some(index)) {
-                canvas[cy * w + cx] = colours[index as usize];
-            }
-            n += 1;
-            x += 1;
-            if x == f.width {
-                x = 0;
-                if f.interlaced {
-                    const START: [usize; 4] = [0, 4, 2, 1];
-                    const STEP: [usize; 4] = [8, 8, 4, 2];
-                    let (mut pass, mut row) = row_order;
-                    row += STEP[pass];
-                    while row >= f.height && pass < 3 {
-                        pass += 1;
-                        row = START[pass];
-                    }
-                    row_order = (pass, row);
-                    y = row;
-                } else {
-                    y += 1;
-                }
-            }
-        })
+        let mut blitter = FrameBlitter::new(canvas, self.width, self.height, f, &colours);
+        lzw(b, f.data, f.width * f.height, &mut blitter)
     }
 }
 
-/// Decodes the LZW image data at `at` (code size byte, then sub-blocks), calling
-/// `put` for each colour index, at most `limit` of them. A file that ends early
-/// leaves the rest of the frame as it was, as browsers do.
-fn lzw(b: &[u8], at: usize, limit: usize, mut put: impl FnMut(u8)) -> Result<(), Error> {
+/// Fast row-oriented pixel blitter for GIF frames (non-interlaced & interlaced,
+/// with hoisted transparency and canvas-bounds clipping).
+struct FrameBlitter<'a> {
+    canvas: &'a mut [u32],
+    cw: usize,
+    ch: usize,
+    left: usize,
+    top: usize,
+    fw: usize,
+    fh: usize,
+    visible_w: usize,
+    interlaced: bool,
+    transparent: Option<u8>,
+    colours: &'a [u32; 256],
+    x: usize,
+    y: usize,
+    row_base: usize,
+    row_visible: bool,
+    pass: usize,
+    remaining: usize,
+}
+
+impl<'a> FrameBlitter<'a> {
+    fn new(
+        canvas: &'a mut [u32],
+        cw: usize,
+        ch: usize,
+        f: FrameAt,
+        colours: &'a [u32; 256],
+    ) -> Self {
+        let visible_w = (f.left + f.width).min(cw).saturating_sub(f.left);
+        let row_visible = f.top < ch && visible_w > 0;
+        let row_base = if row_visible { f.top * cw + f.left } else { 0 };
+        Self {
+            canvas,
+            cw,
+            ch,
+            left: f.left,
+            top: f.top,
+            fw: f.width,
+            fh: f.height,
+            visible_w,
+            interlaced: f.interlaced,
+            transparent: f.transparent,
+            colours,
+            x: 0,
+            y: 0,
+            row_base,
+            row_visible,
+            pass: 0,
+            remaining: f.width * f.height,
+        }
+    }
+
+    #[inline(always)]
+    fn advance_row(&mut self) {
+        self.x = 0;
+        if self.interlaced {
+            const START: [usize; 4] = [0, 4, 2, 1];
+            const STEP: [usize; 4] = [8, 8, 4, 2];
+            self.y += STEP[self.pass];
+            while self.y >= self.fh && self.pass < 3 {
+                self.pass += 1;
+                self.y = START[self.pass];
+            }
+        } else {
+            self.y += 1;
+        }
+        let cy = self.top + self.y;
+        self.row_visible = cy < self.ch && self.visible_w > 0;
+        if self.row_visible {
+            self.row_base = cy * self.cw + self.left;
+        }
+    }
+
+    #[inline(always)]
+    fn put_one(&mut self, idx: u8) {
+        if self.remaining == 0 {
+            return;
+        }
+        if self.row_visible && self.x < self.visible_w && self.transparent != Some(idx) {
+            self.canvas[self.row_base + self.x] = self.colours[idx as usize];
+        }
+        self.remaining -= 1;
+        self.x += 1;
+        if self.x == self.fw {
+            self.advance_row();
+        }
+    }
+
+    #[inline(always)]
+    fn put_run(&mut self, mut run: &[u8]) {
+        if run.len() > self.remaining {
+            run = &run[..self.remaining];
+        }
+        if run.is_empty() {
+            return;
+        }
+        self.remaining -= run.len();
+        while !run.is_empty() {
+            let room = self.fw - self.x;
+            let take = run.len().min(room);
+            let seg = &run[..take];
+            if self.row_visible && self.x < self.visible_w {
+                let draw_n = take.min(self.visible_w - self.x);
+                let row_off = self.row_base + self.x;
+                let dst = &mut self.canvas[row_off..row_off + draw_n];
+                let src = &seg[..draw_n];
+                match self.transparent {
+                    None => {
+                        for (d, &idx) in dst.iter_mut().zip(src) {
+                            *d = self.colours[idx as usize];
+                        }
+                    }
+                    Some(t) => {
+                        for (d, &idx) in dst.iter_mut().zip(src) {
+                            if idx != t {
+                                *d = self.colours[idx as usize];
+                            }
+                        }
+                    }
+                }
+            }
+            run = &run[take..];
+            self.x += take;
+            if self.x == self.fw {
+                self.advance_row();
+            }
+        }
+    }
+}
+
+/// Decodes the LZW image data at `at` (code size byte, then sub-blocks),
+/// writing decoded palette-index runs into `blitter`, at most `limit` pixels.
+/// A file that ends early leaves the rest of the frame as it was, as browsers do.
+fn lzw(b: &[u8], at: usize, limit: usize, blitter: &mut FrameBlitter<'_>) -> Result<(), Error> {
     let min = *b.get(at).ok_or(Error::Gif)? as u32;
     if !(1..=11).contains(&min) {
         return Err(Error::Gif);
@@ -236,31 +336,59 @@ fn lzw(b: &[u8], at: usize, limit: usize, mut put: impl FnMut(u8)) -> Result<(),
         first[i] = i as u8;
     }
     let mut size = min + 1;
+    let mut mask = (1u64 << size) - 1;
     let mut next = end + 1;
     let mut old: Option<u32> = None;
-    let (mut acc, mut bits) = (0u32, 0u32);
+    let (mut acc, mut bits) = (0u64, 0u32);
     let mut out = 0usize;
     let mut pos = at + 1;
     let mut left = 0usize;
     loop {
-        while bits < size {
-            if left == 0 {
-                left = match b.get(pos) { Some(&n) => n as usize, None => return Ok(()) };
-                pos += 1;
-                if left == 0 {
-                    return Ok(());
+        if bits < size {
+            if left >= 8 && pos + 8 <= b.len() {
+                // Fast multi-byte refill: pull 6 or 7 whole bytes in one LE u64 load,
+                // keeping all upper bits above `bits` strictly zero.
+                let k = ((63 - bits) >> 3) as usize;
+                let byte_mask = (1u64 << (k * 8)) - 1;
+                let chunk = u64::from_le_bytes([
+                    b[pos],
+                    b[pos + 1],
+                    b[pos + 2],
+                    b[pos + 3],
+                    b[pos + 4],
+                    b[pos + 5],
+                    b[pos + 6],
+                    b[pos + 7],
+                ]) & byte_mask;
+                acc |= chunk << bits;
+                pos += k;
+                left -= k;
+                bits += (k as u32) * 8;
+            } else {
+                while bits < size {
+                    if left == 0 {
+                        left = match b.get(pos) {
+                            Some(&n) => n as usize,
+                            None => return Ok(()),
+                        };
+                        pos += 1;
+                        if left == 0 {
+                            return Ok(());
+                        }
+                    }
+                    acc |= (*b.get(pos).ok_or(Error::Gif)? as u64) << bits;
+                    pos += 1;
+                    left -= 1;
+                    bits += 8;
                 }
             }
-            acc |= (*b.get(pos).ok_or(Error::Gif)? as u32) << bits;
-            pos += 1;
-            left -= 1;
-            bits += 8;
         }
-        let code = acc & ((1 << size) - 1);
+        let code = (acc & mask) as u32;
         acc >>= size;
         bits -= size;
         if code == clear {
             size = min + 1;
+            mask = (1u64 << size) - 1;
             next = end + 1;
             old = None;
             continue;
@@ -272,53 +400,54 @@ fn lzw(b: &[u8], at: usize, limit: usize, mut put: impl FnMut(u8)) -> Result<(),
             if code >= clear {
                 return Err(Error::Gif);
             }
-            put(code as u8);
+            blitter.put_one(code as u8);
             out += 1;
             old = Some(code);
             continue;
         };
-        let (mut c, mut sp) = (code, 0usize);
-        if code >= next {
-            if code > next {
-                return Err(Error::Gif);
-            }
-            // The KwKwK case: the new code is prev + first(prev).
-            stack[sp] = first[prev as usize];
-            sp += 1;
-            c = prev;
-        }
-        while c > end {
-            stack[sp] = suffix[c as usize];
-            sp += 1;
-            c = prefix[c as usize] as u32;
-        }
-        stack[sp] = c as u8;
-        sp += 1;
-        let head = c as u8;
-        while sp > 0 {
-            sp -= 1;
-            put(stack[sp]);
+        let head = if code < clear {
+            // Single-pixel literal fast-path: skip stack unwind & slice dispatch.
+            blitter.put_one(code as u8);
             out += 1;
-        }
+            code as u8
+        } else {
+            let (mut c, mut sp) = (code, MAX);
+            if code >= next {
+                if code > next {
+                    return Err(Error::Gif);
+                }
+                // The KwKwK case: the new code is prev + first(prev).
+                sp -= 1;
+                stack[sp] = first[(prev as usize) & 0xFFF];
+                c = prev;
+            }
+            while c > end {
+                let ci = (c as usize) & 0xFFF;
+                sp -= 1;
+                stack[sp] = suffix[ci];
+                c = prefix[ci] as u32;
+            }
+            sp -= 1;
+            stack[sp] = c as u8;
+            let run = &stack[sp..MAX];
+            blitter.put_run(run);
+            out += run.len();
+            c as u8
+        };
         if (next as usize) < MAX {
-            prefix[next as usize] = prev as u16;
-            suffix[next as usize] = head;
-            first[next as usize] = first[prev as usize];
+            let ni = (next as usize) & 0xFFF;
+            prefix[ni] = prev as u16;
+            suffix[ni] = head;
+            first[ni] = first[(prev as usize) & 0xFFF];
             next += 1;
             if next == 1 << size && size < 12 {
                 size += 1;
+                mask = (1u64 << size) - 1;
             }
         }
         old = Some(code);
         if out >= limit {
             return Ok(());
         }
-    }
-}
-
-impl Gif {
-    /// A placeholder carrying only a size, for stills that do not animate.
-    pub(crate) fn empty(width: usize, height: usize) -> Self {
-        Gif { width, height, frames: Vec::new(), loops: Some(0), next: 0, saved: Vec::new(), pending: None }
     }
 }

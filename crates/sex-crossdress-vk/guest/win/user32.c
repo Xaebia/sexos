@@ -121,6 +121,20 @@ static LRESULT call_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return w && w->proc ? ((WNDPROC)w->proc)(h, m, wp, lp) : 0;
 }
 
+// A program that asked for one size and got the host window's is told so before the
+// call returns, as Windows does. Posting it instead is too late: a program that reads
+// its size when the message arrives (SDL) would read the host window's next size, see
+// no change from what it asked for, and keep drawing for the size it read here.
+static void tell_size(HWND h, struct window *n, int asked_w, int asked_h)
+{
+    WINDOWPOS pos = { 0 };
+    int w = n->rect.right - n->rect.left, ht = n->rect.bottom - n->rect.top;
+    if ((w == asked_w && ht == asked_h) || !top_level((DWORD)n->style, n->parent, w, ht)) return;
+    pos.hwnd = h; pos.cx = w; pos.cy = ht; pos.flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    call_proc(h, WM_WINDOWPOSCHANGED, 0, (LPARAM)&pos);
+    call_proc(h, WM_SIZE, SIZE_RESTORED, MAKELPARAM(w, ht));
+}
+
 // A window of a registered class gets WM_NCCREATE and WM_CREATE as on Windows. A class
 // nobody registered still makes a window (no messages reach anyone): enough for a
 // program that only needs an HWND to draw into.
@@ -205,6 +219,7 @@ BOOL WINAPI MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint)
     if (!w) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     w->rect.left = x; w->rect.top = y; w->rect.right = x + cx; w->rect.bottom = y + cy;
     fit(w);
+    tell_size(h, w, cx, cy);
     return 1;
 }
 BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
@@ -218,6 +233,7 @@ BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT 
     if (!(flags & SWP_NOSIZE)) { ww = cx; wh = cy; }
     w->rect.right = w->rect.left + ww; w->rect.bottom = w->rect.top + wh;
     fit(w);
+    if (!(flags & SWP_NOSIZE)) tell_size(h, w, cx, cy);
     return 1;
 }
 BOOL WINAPI SetRect(LPRECT r, int l, int t, int rr, int b) { if (!r) return 0; r->left = l; r->top = t; r->right = rr; r->bottom = b; return 1; }
