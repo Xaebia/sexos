@@ -20,8 +20,10 @@ use crate::{copy_dma, pramin, program_slot::ProgramSlot, pte, Error, Mmio};
 use core::ops::Range;
 
 pub const CHUNK: u64 = 0x1_0000;
-/// Maximum 64 KiB chunks tracked by one [`ProgramVram`] pool: 65,536 × 64 KiB = 4 GiB.
-pub const MAX_CHUNKS: usize = 65536;
+/// The largest page of the RTX.
+const HUGE: u64 = 2 << 20;
+/// Maximum 64 KiB chunks tracked by one [`ProgramVram`] pool: 98,304 × 64 KiB = 6 GiB.
+pub const MAX_CHUNKS: usize = 98304;
 /// Maximum bytes zeroed by one hardware `0xC7B5` CE2 `LAUNCH_DMA` fill packet (4 MiB).
 pub const CE2_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// Allocations at or below 256 KiB stay on windowed 64-bit PRAMIN [`Dirty::clear`];
@@ -41,7 +43,7 @@ pub struct ProgramVram {
     base: u64,
     chunks: usize,
     /// 4-bit nibble per chunk: `FREE`, `WASHING`, `DIRTY`, or `slot.index() + 1` (1..=8).
-    /// Packing two chunks per byte tracks up to 4 GiB in 32 KiB with no heap.
+    /// Packing two chunks per byte tracks up to 6 GiB in 48 KiB.
     owner: [u8; OWNER_BYTES],
     dirty: usize,
 }
@@ -66,7 +68,7 @@ impl ProgramVram {
     }
 
     /// Allocate and initialize [`ProgramVram`] directly on the heap, avoiding any
-    /// 32 KiB stack allocation.
+    /// 48 KiB stack allocation.
     pub fn boxed(pool: Range<u64>) -> Result<alloc::boxed::Box<Self>, Error> {
         let layout = core::alloc::Layout::new::<Self>();
         // SAFETY: `Self` is non-zero-sized.
@@ -84,7 +86,7 @@ impl ProgramVram {
     }
 
     /// Initialize [`ProgramVram`] directly into `dst` (e.g. static BSS or heap `Box`),
-    /// avoiding a 32 KiB stack temporary on no_std service threads.
+    /// avoiding a 48 KiB stack temporary on no_std service threads.
     ///
     /// # Safety
     /// `dst` must be valid, writable, and properly aligned for `ProgramVram`.
@@ -190,7 +192,8 @@ impl ProgramVram {
         self.find_run(bytes, |owner| owner == FREE).is_ok()
     }
 
-    /// First fit, contiguous, rounded up to whole chunks.
+    /// First fit, contiguous, rounded up to whole chunks; from 2 MiB on at a 2 MiB boundary
+    /// if one is free.
     pub fn alloc(&mut self, slot: ProgramSlot, bytes: u64) -> Result<Dirty, Error> {
         let Range { start, end } = self.take_run(slot, bytes, |owner| matches!(owner, FREE | DIRTY))?;
         Ok(Dirty { addr: start, bytes: end - start, slot })
@@ -209,6 +212,17 @@ impl ProgramVram {
             return Err(Error::Gsp("invalid program VRAM size"));
         }
         let need = bytes.div_ceil(CHUNK) as usize;
+        // Memory that can hold a 2 MiB page starts at one while there is room for that.
+        let whole = (HUGE / CHUNK) as usize;
+        if need >= whole {
+            let mut start = (self.base.next_multiple_of(HUGE) - self.base) as usize / CHUNK as usize;
+            while start + need <= self.chunks {
+                match (start..start + need).rev().find(|&i| !usable(self.owner_at(i))) {
+                    None => return Ok(start..start + need),
+                    Some(taken) => start += (taken + 1 - start).next_multiple_of(whole),
+                }
+            }
+        }
         let mut run = 0;
         for index in 0..self.chunks {
             run = if usable(self.owner_at(index)) { run + 1 } else { 0 };
@@ -517,7 +531,7 @@ mod tests {
     fn supports_2gib_and_4gib_pools_with_nibble_packed_slots() {
         const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
         const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-        assert_eq!(MAX_CHUNKS as u64 * CHUNK, FOUR_GIB);
+        assert!(ProgramVram::new(0x1000_0000..0x1000_0000 + MAX_CHUNKS as u64 * CHUNK).is_ok());
 
         // 2 GiB pool test.
         let base = 0x1000_0000u64;

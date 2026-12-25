@@ -116,6 +116,7 @@ impl HostCopyChannels {
 /// are half-open. The ring is GPU VA, instance and USERD use the selected
 /// aperture, and the method buffer is a coherent device DMA address. The smoke profile
 /// uses a single 512-entry ring below 1 TiB. This cap is a placement policy.
+/// A program's lane has a longer ring; it is a power of two of whole pages.
 pub struct CopyChannel {
     pub va_space: u32,
     pub channel_id: u16,
@@ -165,7 +166,11 @@ impl CopyChannel {
                 self.handle(),
             ]
             .contains(&self.va_space)
-            || !page(&self.ring_va, 40u32)
+            || self.ring_va.start % 4096 != 0
+            || self.ring_va.end > 1u64 << 40
+            || !self.ring_va.end.checked_sub(self.ring_va.start).is_some_and(|bytes| {
+                bytes % 4096 == 0 && crate::gr_child_dma::ring_pages_valid((bytes / 4096) as usize)
+            })
             || self.ring_va.start == 0
             || !page(&self.instance, bits)
             || !page(&self.userd_page, bits)
@@ -186,7 +191,7 @@ impl CopyChannel {
         }
         let mut out = [0; PARAM_BYTES];
         wr64(&mut out, 8, self.ring_va.start);
-        wr32(&mut out, 16, 512);
+        wr32(&mut out, 16, ((self.ring_va.end - self.ring_va.start) / 8) as u32);
         let flags = (1 << 21) | ((id / u32::from(CHANNELS_PER_USERD)) << 12) | (slot << 8) | (u32::from(self.runqueue) << 4);
         wr32(&mut out, 20, flags);
         wr32(&mut out, 28, self.va_space);
