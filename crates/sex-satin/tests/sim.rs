@@ -12,6 +12,7 @@ use sex_satin::push::{self, Push};
 use sex_satin::qmd::{self, Qmd};
 use sex_satin::ring::{self, Channel, Ring, Timeline};
 use sex_satin::root::Root;
+mod cores;
 mod differential;
 mod raster;
 mod texture;
@@ -199,7 +200,7 @@ impl Gpu {
                     let n = ths.len() as u32;
                     let mut p = [false; 8];
                     p[7] = true;
-                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, bars: 0, local: Vec::new(), pixel: Default::default() });
+                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, bars: 0, local: Vec::new(), cores: None, pixel: Default::default() });
                 }
             }
         }
@@ -992,6 +993,37 @@ impl Gpu {
                     };
                     set(&mut r, d, (v as f32).to_bits());
                 }
+                (_, 0x3d0) => {
+                    assert!(th.cores.is_none(), "a session in a session");
+                    th.cores = Some(Box::new([[0; 4]; 64]));
+                    assert!(bit(72), "slot 0x08 without .DUAL");
+                }
+                (_, 0x9d4) => {
+                    // As many as it says belong to it, and none of them is anything else.
+                    for k in 0..f(40, 5) {
+                        assert!(matches!(self.r32(pc + 16 * k) & 0xfff, 0x3d1..=0x3d3), "TTUMACROFUSE over something else");
+                    }
+                    assert_eq!(self.r32(pc + 16 * f(40, 5) - 8) >> 10 & 1, 1, "a session without its end");
+                }
+                (_, 0x3d1) => {
+                    let (a, b) = (f(64, 8), f(32, 8));
+                    let next = |n: u64| if n == 255 { 0 } else { reg(&r, n + 1) };
+                    let slots = th.cores.as_mut().expect("TTUST outside of a session");
+                    slots[f(44, 12) as usize] = [reg(&r, a), next(a), reg(&r, b), next(b)];
+                }
+                (_, 0x3d3) => cores::go(self, th.cores.as_mut().expect("TTUGO outside of a session")),
+                (_, 0x3d2) => {
+                    let slot = th.cores.as_ref().expect("TTULD outside of a session")[f(44, 12) as usize];
+                    for (k, n) in [d, f(64, 8)].into_iter().enumerate() {
+                        if n != 255 {
+                            set(&mut r, n, slot[2 * k]);
+                            set(&mut r, n + 1, slot[2 * k + 1]);
+                        }
+                    }
+                    if bit(74) {
+                        th.cores = None;
+                    }
+                }
                 (_, 0x381) | (_, 0x386) => {
                     assert!(bit(72), "64-bit address");
                     let size = f(73, 3);
@@ -1091,6 +1123,8 @@ enum Ev {
 }
 
 struct Th {
+    /// What it has told the ray tracing cores and they it, while it talks to them.
+    cores: Option<Box<cores::Slots>>,
     pixel: raster::Pixel,
     r: [u32; 256],
     p: [bool; 8],
@@ -2183,10 +2217,12 @@ fn a_running_program_gets_faster_shaders_between_frames() {
 fn ray_queries_find_what_the_cpu_finds() {
     let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
     let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
-    let wrong = sex_satin::rays_check::run(&mut dev).unwrap();
-    println!("{wrong:?}");
-    assert_eq!((wrong.rays, wrong.leaks), (0, 0), "{wrong:?}");
-    assert!(wrong.close < 100, "{wrong:?}");
+    for on_cores in [false, true] {
+        let wrong = sex_satin::rays_check::run(&mut dev, on_cores).unwrap();
+        println!("cores {on_cores}: {wrong:?}");
+        assert_eq!((wrong.rays, wrong.leaks), (0, 0), "cores {on_cores}: {wrong:?}");
+        assert!(wrong.close < 100, "{wrong:?}");
+    }
 }
 
 /// The ray traced picture: a floor, balls, sky, and shadows on the floor.
@@ -2195,7 +2231,11 @@ fn rays_draw_a_picture() {
     let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
     let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
     let size = std::env::var("RAY_PICTURE_SIZE").map_or(48, |s| s.parse().unwrap());
-    let p = sex_satin::rays_check::picture(&mut dev, size, 4).unwrap();
+    let p = sex_satin::rays_check::picture(&mut dev, size, 4, false).unwrap();
+    let cores = sex_satin::rays_check::picture(&mut dev, size, 4, true).unwrap();
+    // Rounding may send a ray past the other side of an edge.
+    let other = p.pixels.iter().zip(&cores.pixels).filter(|(a, b)| a.to_le_bytes().iter().zip(b.to_le_bytes()).any(|(a, b)| a.abs_diff(b) > 8)).count();
+    assert!(other * 100 <= p.pixels.len(), "{other} pixels differ");
     if let Ok(path) = std::env::var("RAY_PICTURE") {
         let rgb: Vec<u8> = p.pixels.iter().flat_map(|w| w.to_le_bytes()[..3].to_vec()).collect();
         std::fs::write(path, [format!("P6 {size} {size} 255\n").as_bytes(), &rgb].concat()).unwrap();
@@ -2207,4 +2247,15 @@ fn rays_draw_a_picture() {
     assert!(floor[0].abs_diff(floor[2]) < 40 && floor[0] > 60, "{floor:?}");
     let colors: std::collections::BTreeSet<u32> = p.pixels.iter().map(|w| w >> 4 & 0x0f_0f0f).collect();
     assert!(colors.len() > 100, "{}", colors.len());
+}
+
+/// The simulator's ray tracing cores and the software walk agree on every scene.
+#[test]
+fn the_ray_cores_find_what_the_walk_finds() {
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    let mut said = String::new();
+    let wrong = sex_satin::cores_check::run(&mut dev, &mut |s| said += &format!("{s}\n")).unwrap();
+    println!("{said}");
+    assert_eq!(wrong, 0);
 }

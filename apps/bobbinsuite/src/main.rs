@@ -824,11 +824,11 @@ pub extern "C" fn _start() -> ! {
     let rays_ok = {
         let t0 = sex_pdx::get_ticks();
         let ((wrong, ns, struck), why) = on_device(&mut gpu, "satin_rays", LOCAL_AREA_BYTES, |dev| {
-            let wrong = sex_satin::rays_check::run(dev)?;
+            let wrong = sex_satin::rays_check::run(dev, false)?;
             let mut ns = [0; 2];
             let mut struck = 0;
             for (ns, sky) in ns.iter_mut().zip([0, 8]) {
-                let p = sex_satin::rays_check::picture(dev, 1024, sky)?;
+                let p = sex_satin::rays_check::picture(dev, 1024, sky, false)?;
                 *ns = p.ns;
                 struck = p.pixels.iter().filter(|p| **p >> 24 != 0).count() as u64;
             }
@@ -924,7 +924,39 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if atomics_ok { passed += 1; }
-    let total = cases.len() + 8 - skipped;
+    // The same rays walked by the RTX's ray tracing cores: scene by scene against the
+    // software walk, every kind of query against the CPU, then the pictures again.
+    let cores_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let (scenes, why_scenes) = on_device(&mut gpu, "satin_ray_cores", LOCAL_AREA_BYTES, |dev| {
+            sex_satin::cores_check::run(dev, &mut |line| sex_pdx::serial_record!("[bobbinsuite] cores {}", line))
+        });
+        let (wrong, why) = on_device(&mut gpu, "satin_ray_cores", LOCAL_AREA_BYTES, |dev| sex_satin::rays_check::run(dev, true));
+        let ok = (why_scenes, why) == ("none", "none") && (scenes, wrong.rays, wrong.leaks) == (0, 0, 0);
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_ray_cores result={} scenes_wrong={} error={} wrong={} leaks={} close={} first={:?} error={} ms={}",
+            if ok { "pass" } else { "fail" }, scenes, why_scenes, wrong.rays, wrong.leaks, wrong.close, wrong.first, why, sex_pdx::get_ticks().saturating_sub(t0));
+        // Software and cores by turns, so that heat and clocks weigh on both alike.
+        for round in 0..3 {
+            for on_cores in [false, true] {
+                let ((ns, struck), why) = on_device(&mut gpu, "satin_ray_cores", LOCAL_AREA_BYTES, |dev| {
+                    let mut ns = [0; 2];
+                    let mut struck = 0;
+                    for (ns, sky) in ns.iter_mut().zip([0, 8]) {
+                        let p = sex_satin::rays_check::picture(dev, 1024, sky, on_cores)?;
+                        *ns = p.ns;
+                        struck = p.pixels.iter().filter(|p| **p >> 24 != 0).count() as u64;
+                    }
+                    Ok((ns, struck))
+                });
+                let mrays = 8 * struck * 1000 / ns[1].saturating_sub(ns[0]).max(1);
+                sex_pdx::serial_record!("[bobbinsuite] cores round={} on_cores={} picture=1024x1024 struck={} us={} with_sky_us={} sky_mrays_per_s={} error={}",
+                    round, on_cores, struck, ns[0] / 1000, ns[1] / 1000, mrays, why);
+            }
+        }
+        ok
+    };
+    if cores_ok { passed += 1; }
+    let total = cases.len() + 9 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

@@ -420,7 +420,12 @@ impl<Q: Queue> Device<Q> {
 
     /// `vkCreateComputePipelines` from one SPIR-V compute module.
     pub fn create_pipeline(&mut self, spirv: &[u32]) -> Result<Pipeline, Error> {
-        let kernel = sex_bobbin::compile(spirv).map_err(|_| Error::Compile)?;
+        self.create_pipeline_with(spirv, &sex_bobbin::Options::default())
+    }
+
+    /// The same, compiled as `how` says.
+    pub fn create_pipeline_with(&mut self, spirv: &[u32], how: &sex_bobbin::Options) -> Result<Pipeline, Error> {
+        let kernel = sex_bobbin::compile_with(spirv, how).map_err(|_| Error::Compile)?;
         self.pipeline_from(kernel)
     }
 
