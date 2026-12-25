@@ -4,9 +4,10 @@
 //! must name the id and version the repository promised. Limits keep a hostile zip
 //! from filling memory.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use sex_archive::tar_ustar_pax::validate_safe_archive_path;
 use sex_archive::{Archive, Entry, EntryKind, Format, IoError, Sink};
@@ -20,6 +21,8 @@ pub const MAX_FILES: usize = 20_000;
 
 /// Cap per-entry initial allocation so forged headers cannot trigger a 256 MiB OOM.
 const INITIAL_ALLOC_CAP: usize = 64 * 1024;
+/// Maximum allowed byte length of any archive member path.
+const MAX_PATH_BYTES: usize = 4096;
 /// Maximum allowed size of `<id>/addon.xml` extracted during pre-auth verification.
 const MAX_ADDON_XML_BYTES: u64 = 4 << 20;
 /// Maximum uncompressed-to-compressed ratio permitted above the small-file floor.
@@ -63,19 +66,28 @@ fn has_drive_prefix(comp: &str) -> bool {
 
 fn is_safe_addon_id(id: &str) -> bool {
     !id.is_empty()
+        && id.len() <= MAX_PATH_BYTES
         && id != "."
         && id != ".."
-        && !id.contains(['/', '\\', '\0'])
+        && !id.contains(['/', '\\'])
+        && !id.bytes().any(|b| b.is_ascii_control())
+        && !id.ends_with(['.', ' '])
         && !has_drive_prefix(id)
 }
 
 fn is_safe_rel_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.contains(['\\', '\0']) || rel.starts_with('/') || rel.ends_with('/') {
+    if rel.is_empty()
+        || rel.len() > MAX_PATH_BYTES
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.bytes().any(|b| b.is_ascii_control())
+    {
         return false;
     }
     let mut first = true;
     for comp in rel.split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." {
+        if comp.is_empty() || comp == "." || comp == ".." || comp.ends_with(['.', ' ']) {
             return false;
         }
         if first && has_drive_prefix(comp) {
@@ -87,7 +99,11 @@ fn is_safe_rel_path(rel: &str) -> bool {
 }
 
 fn is_safe_entry_path(e: &Entry) -> bool {
-    e.safe && validate_safe_archive_path(&e.raw_path).is_ok_and(|norm| norm == e.path)
+    e.safe
+        && e.raw_path.len() <= MAX_PATH_BYTES
+        && e.path.len() <= MAX_PATH_BYTES
+        && !e.raw_path.bytes().any(|b| b.is_ascii_control())
+        && validate_safe_archive_path(&e.raw_path).is_ok_and(|norm| norm == e.path)
 }
 
 fn exceeds_ratio(uncompressed: u64, compressed: u64, floor: u64) -> bool {
@@ -191,11 +207,14 @@ pub fn unpack(zip: Vec<u8>, id: &str, version: Option<&str>) -> Result<Package, 
     // Phase 1: Validate all entry metadata, paths, duplicates, and header bounds before
     // allocating or decompressing any file payload.
     let mut declared_total = 0u64;
-    let mut seen_files = BTreeSet::new();
-    let mut seen_dirs = BTreeSet::new();
+    let mut seen_files: BTreeMap<String, &str> = BTreeMap::new();
+    let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
     let mut xml_index = None;
 
     for (index, e) in entries.iter().enumerate() {
+        if e.raw_path.len() > MAX_PATH_BYTES || e.path.len() > MAX_PATH_BYTES {
+            return Err(Error::TooBig);
+        }
         let inside = e.path.len() > prefix.len() && e.path.starts_with(&prefix);
         let safe_path = is_safe_entry_path(e);
         match e.kind {
@@ -205,10 +224,11 @@ pub fn unpack(zip: Vec<u8>, id: &str, version: Option<&str>) -> Result<Package, 
                     if !is_safe_rel_path(rel) {
                         return Err(Error::Outside(e.raw_path.clone()));
                     }
-                    if seen_files.contains(rel) {
+                    let folded = rel.to_ascii_lowercase();
+                    if seen_files.contains_key(&folded) {
                         return Err(Error::Duplicate(String::from(rel)));
                     }
-                    seen_dirs.insert(rel);
+                    seen_dirs.insert(folded);
                 }
                 continue;
             }
@@ -220,7 +240,8 @@ pub fn unpack(zip: Vec<u8>, id: &str, version: Option<&str>) -> Result<Package, 
         if !is_safe_rel_path(rel) {
             return Err(Error::Outside(e.raw_path.clone()));
         }
-        if seen_dirs.contains(rel) || !seen_files.insert(rel) {
+        let folded = rel.to_ascii_lowercase();
+        if seen_dirs.contains(&folded) || seen_files.insert(folded, rel).is_some() {
             return Err(Error::Duplicate(String::from(rel)));
         }
         if e.encrypted {
@@ -253,12 +274,23 @@ pub fn unpack(zip: Vec<u8>, id: &str, version: Option<&str>) -> Result<Package, 
         }
     }
 
-    for &file_rel in &seen_files {
-        for (slash_idx, _) in file_rel.match_indices('/') {
-            let parent = &file_rel[..slash_idx];
-            if seen_files.contains(parent) {
-                return Err(Error::Duplicate(String::from(parent)));
-            }
+    // Check file-vs-descendant-file and file-vs-descendant-dir collisions in O(N log N)
+    // using a single sorted BTreeSet range probe per file.
+    let mut probe = String::new();
+    for (file_folded, &orig_rel) in &seen_files {
+        probe.clear();
+        probe.push_str(file_folded);
+        probe.push('/');
+        if seen_files
+            .range::<str, _>((Bound::Included(probe.as_str()), Bound::Unbounded))
+            .next()
+            .is_some_and(|(next, _)| next.starts_with(probe.as_str()))
+            || seen_dirs
+                .range::<str, _>((Bound::Included(probe.as_str()), Bound::Unbounded))
+                .next()
+                .is_some_and(|next| next.starts_with(probe.as_str()))
+        {
+            return Err(Error::Duplicate(String::from(orig_rel)));
         }
     }
 
@@ -567,6 +599,77 @@ mod tests {
         assert!(matches!(
             unpack(truncated, "plugin.video.sec", Some("1.0.0")),
             Err(Error::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_case_insensitive_duplicates_control_chars_trailing_dots_and_file_dir_collisions() {
+        let xml = br#"<addon id="plugin.video.case" version="1.0.0" name="C"><extension point="xbmc.python.pluginsource" library="a.py"/></addon>"#;
+
+        // Case-insensitive duplicate: addon.xml + ADDON.XML
+        let dup_xml = build_zip(&[
+            ("plugin.video.case/addon.xml", xml),
+            ("plugin.video.case/ADDON.XML", xml),
+        ]);
+        assert!(matches!(
+            unpack(dup_xml, "plugin.video.case", Some("1.0.0")),
+            Err(Error::Duplicate(_))
+        ));
+
+        // Case-insensitive duplicate on ordinary files preserves case for valid single entries
+        let dup_py = build_zip(&[
+            ("plugin.video.case/addon.xml", xml),
+            ("plugin.video.case/Foo.py", b"1"),
+            ("plugin.video.case/foo.PY", b"2"),
+        ]);
+        assert!(matches!(
+            unpack(dup_py, "plugin.video.case", Some("1.0.0")),
+            Err(Error::Duplicate(_))
+        ));
+
+        let mixed_case_valid = build_zip(&[
+            ("plugin.video.case/addon.xml", xml),
+            ("plugin.video.case/Lib/ModA.py", b"ok"),
+        ]);
+        let pkg = unpack(mixed_case_valid, "plugin.video.case", Some("1.0.0")).unwrap();
+        assert!(pkg.files.iter().any(|(p, _)| p == "Lib/ModA.py"));
+
+        // Control chars and trailing dot/space rejected in id and relative entry paths
+        let valid = build_zip(&[("plugin.video.case/addon.xml", xml)]);
+        for bad_id in ["foo\tbar", "foo\nbar", "foo\rbar", "foo.", "foo "] {
+            assert!(
+                matches!(unpack(valid.clone(), bad_id, None), Err(Error::Outside(_))),
+                "expected Outside for id {bad_id:?}"
+            );
+        }
+
+        for bad_name in [
+            "plugin.video.case/foo\tbar",
+            "plugin.video.case/foo\nbar",
+            "plugin.video.case/foo.",
+            "plugin.video.case/foo ",
+        ] {
+            let z = build_zip(&[
+                ("plugin.video.case/addon.xml", xml),
+                (bad_name, b"x"),
+            ]);
+            assert!(
+                matches!(unpack(z, "plugin.video.case", Some("1.0.0")), Err(Error::Outside(_))),
+                "expected Outside for entry {bad_name:?}"
+            );
+        }
+
+        // File-vs-descendant-empty-dir collision: `a/b` file vs `A/B/C/` dir (with `-` sibling in between)
+        let mut b = ArchiveBuilder::new(OutputFormat::Zip);
+        b.add_file("plugin.video.case/addon.xml", xml.len() as u64, 0, &xml[..]).unwrap();
+        b.add_file("plugin.video.case/a/b", 1, 0, &b"1"[..]).unwrap();
+        b.add_file("plugin.video.case/a/b-sibling", 1, 0, &b"2"[..]).unwrap();
+        b.add_dir("plugin.video.case/A/B/C", 0).unwrap();
+        let mut file_dir_zip = Vec::new();
+        b.write(&mut file_dir_zip, &mut no_progress).unwrap();
+        assert!(matches!(
+            unpack(file_dir_zip, "plugin.video.case", Some("1.0.0")),
+            Err(Error::Duplicate(_))
         ));
     }
 }

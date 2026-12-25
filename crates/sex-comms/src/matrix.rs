@@ -212,8 +212,12 @@ const MAX_ID_LEN: usize = 255;
 const MAX_TOKEN_LEN: usize = 512;
 const MAX_PASSWORD_LEN: usize = 4096;
 
-/// Constant-time byte-slice equality comparison without early-return on content
-/// or length mismatch.
+/// Constant-time byte-slice equality comparison.
+///
+/// Prevents content-dependent short-circuiting and panics via `core::hint::black_box`,
+/// and always returns `false` on length mismatch. Execution time scales with
+/// `min(a.len(), b.len())`, which is appropriate for the fixed-length tokens and
+/// digest strings compared at all authentication call sites in this module.
 #[inline(never)]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff: usize = a.len() ^ b.len();
@@ -543,14 +547,13 @@ impl<S: CommsStorage> MatrixCore<S> {
             .storage
             .resolve_token(token)
             .ok_or_else(|| MatrixError::unknown_token("Unrecognized access token"))?;
-        if let Some(device) = self
+        let device = self
             .storage
             .get_user(user_id)
             .and_then(|u| u.devices.get(device_id))
-        {
-            if !ct_eq(device.access_token.as_bytes(), token.as_bytes()) {
-                return Err(MatrixError::unknown_token("Unrecognized access token"));
-            }
+            .ok_or_else(|| MatrixError::unknown_token("Unrecognized access token"))?;
+        if !ct_eq(device.access_token.as_bytes(), token.as_bytes()) {
+            return Err(MatrixError::unknown_token("Unrecognized access token"));
         }
         Ok(AuthSession {
             user_id: user_id.to_string(),
@@ -1344,7 +1347,9 @@ impl<S: CommsStorage> MatrixCore<S> {
             .storage
             .get_user_mut(user_id)
             .ok_or_else(|| MatrixError::not_found("User not found"))?;
-        user.devices.insert(device_id.clone(), device);
+        if let Some(old) = user.devices.insert(device_id.clone(), device) {
+            self.storage.remove_token(&old.access_token);
+        }
         self.storage
             .index_token(access_token.clone(), user_id.to_string(), device_id.clone());
 
@@ -1745,5 +1750,45 @@ mod tests {
                 .errcode,
             "M_BAD_JSON"
         );
+    }
+
+    #[test]
+    fn reissuing_same_device_revokes_superseded_token_and_authenticate_fails_closed() {
+        let mut core = test_core();
+        let login1 = core
+            .register_user("erin", Some("secret-pass"), Some("Erin"), None, 1_000)
+            .unwrap();
+        let tok1 = login1.access_token.clone();
+        let dev = login1.device_id.clone();
+
+        // Re-login using the same device_id mints tok2 and revokes tok1.
+        let login2 = core
+            .login(
+                &LoginRequest {
+                    login_type: "m.login.password".to_string(),
+                    user: Some("erin".to_string()),
+                    identifier: None,
+                    password: Some("secret-pass".to_string()),
+                    token: None,
+                    device_id: Some(dev.clone()),
+                    initial_device_display_name: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        let tok2 = login2.access_token.clone();
+        assert_ne!(tok1, tok2);
+        assert!(core.storage.resolve_token(&tok1).is_none());
+        assert_eq!(core.authenticate(&tok1).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
+
+        let sess2 = core.authenticate(&tok2).unwrap();
+        core.logout(&sess2).unwrap();
+
+        // Even if a stale index entry existed after device removal, authenticate fails closed.
+        assert_eq!(core.authenticate(&tok1).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
+        assert_eq!(core.authenticate(&tok2).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
+        core.storage
+            .index_token(tok1.clone(), login1.user_id, dev);
+        assert_eq!(core.authenticate(&tok1).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
     }
 }
