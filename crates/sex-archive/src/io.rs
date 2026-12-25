@@ -275,10 +275,11 @@ impl<S: ByteSource + ?Sized> Input for SrcReader<'_, S> {
             self.buf_pos += n as usize;
             return Ok(());
         }
-        let target = self.pos + (n - buffered);
-        if target > self.end {
-            return Err(Error::Corrupt("archive is truncated"));
-        }
+        let target = self
+            .pos
+            .checked_add(n - buffered)
+            .filter(|&t| t <= self.end)
+            .ok_or(Error::Corrupt("archive is truncated"))?;
         self.pos = target;
         self.buf_pos = 0;
         self.buf_len = 0;
@@ -293,7 +294,7 @@ pub(crate) fn read_exact_at<S: ByteSource + ?Sized>(src: &S, mut offset: u64, mu
         if n == 0 {
             return Err(Error::Corrupt("archive is truncated"));
         }
-        offset += n as u64;
+        offset = offset.checked_add(n as u64).ok_or(Error::Corrupt("archive is truncated"))?;
         buf = &mut buf[n..];
     }
     Ok(())
@@ -377,3 +378,39 @@ mod std_impls {
 
 #[cfg(feature = "std")]
 pub use std_impls::{StdItem, StdSink, StdSource};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn src_reader_skip_overflow_is_rejected() {
+        let data = [0u8; 1536];
+        let mut r = SrcReader::new(&data[..], 0, data.len() as u64);
+        let mut hdr = [0u8; 512];
+        r.read_exact(&mut hdr).unwrap();
+        // Previously self.pos (1536) + (u64::MAX - 511 - 1024) wrapped to 0 <= self.end.
+        assert_eq!(r.skip(u64::MAX - 511), Err(Error::Corrupt("archive is truncated")));
+        assert_eq!(r.skip(u64::MAX), Err(Error::Corrupt("archive is truncated")));
+    }
+
+    struct NearMaxSource;
+    impl ByteSource for NearMaxSource {
+        fn len(&self) -> u64 {
+            u64::MAX
+        }
+        fn read_at(&self, _offset: u64, buf: &mut [u8]) -> core::result::Result<usize, IoError> {
+            buf[0] = 0;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn read_exact_at_offset_overflow_is_rejected() {
+        let mut buf = [0u8; 2];
+        assert_eq!(
+            read_exact_at(&NearMaxSource, u64::MAX, &mut buf),
+            Err(Error::Corrupt("archive is truncated"))
+        );
+    }
+}
