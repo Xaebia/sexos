@@ -3,13 +3,14 @@
 
 use sex_http::h2::{
     hpack, Client, Error, Event, CONTINUATION, DATA, ENHANCE_YOUR_CALM, FLOW_CONTROL_ERROR,
-    FRAME_SIZE_ERROR, GOAWAY, HEADERS, HEADER_LIST_MAX, PING, PRIORITY, PROTOCOL_ERROR,
-    RST_STREAM, SETTINGS, WINDOW_UPDATE,
+    FRAME_SIZE_ERROR, GOAWAY, HEADERS, HEADER_LIST_MAX, NO_ERROR, PING, PRIORITY, PROTOCOL_ERROR,
+    REFUSED_STREAM, RST_STREAM, SETTINGS, WINDOW_UPDATE,
 };
 
 const END_STREAM: u8 = 1;
 const ACK: u8 = 1;
 const END_HEADERS: u8 = 4;
+const PADDED: u8 = 8;
 const PRIORITY_FLAG: u8 = 0x20;
 const MAX_PENDING_ACKS: usize = 64;
 
@@ -135,9 +136,13 @@ fn settings_validation_rules() {
         assert_eq!(c.receive(&settings_frame(&[(5, bad)])), Err(Error::Connection(PROTOCOL_ERROR)));
     }
 
-    // ENABLE_PUSH outside {0, 1} is PROTOCOL_ERROR.
+    // ENABLE_PUSH != 0 from a server is PROTOCOL_ERROR (RFC 9113 6.5.2).
     let mut c = ready_client();
-    assert_eq!(c.receive(&settings_frame(&[(2, 2)])), Err(Error::Connection(PROTOCOL_ERROR)));
+    c.receive(&settings_frame(&[(2, 0)])).unwrap();
+    for bad in [1u32, 2u32] {
+        let mut c = ready_client();
+        assert_eq!(c.receive(&settings_frame(&[(2, bad)])), Err(Error::Connection(PROTOCOL_ERROR)));
+    }
 }
 
 #[test]
@@ -503,4 +508,196 @@ fn rst_stream_data_and_headers_stream_id_rules() {
             Err(Error::Connection(PROTOCOL_ERROR))
         );
     }
+}
+
+#[test]
+fn queued_wire_idle_streams_enforce_idle_rules_without_desync() {
+    // (a) MAX_CONCURRENT_STREAMS = 0: stream 1 stays queued (wire-idle).
+    for bad_frame in [
+        raw_frame(RST_STREAM, 0, 1, &0u32.to_be_bytes()),
+        raw_frame(WINDOW_UPDATE, 0, 1, &1u32.to_be_bytes()),
+        raw_frame(DATA, 0, 1, b"x"),
+        raw_frame(HEADERS, END_HEADERS, 1, &[0x88]),
+    ] {
+        let mut c = ready_client();
+        c.receive(&settings_frame(&[(3, 0)])).unwrap();
+        let s = c.request(b"GET", b"https", b"example.org", b"/", &[], None).unwrap();
+        assert_eq!(s, 1);
+        c.output();
+        assert_eq!(c.receive(&bad_frame), Err(Error::Connection(PROTOCOL_ERROR)));
+    }
+
+    // PRIORITY (self-dep or bad length) on a wire-idle queued stream must be a no-op.
+    let mut c = ready_client();
+    c.receive(&settings_frame(&[(3, 0)])).unwrap();
+    let s = c.request(b"POST", b"https", b"example.org", b"/", &[], Some(b"ok")).unwrap();
+    assert_eq!(s, 1);
+    c.output();
+    let mut self_dep = 1u32.to_be_bytes().to_vec();
+    self_dep.push(15);
+    c.receive(&raw_frame(PRIORITY, 0, s, &self_dep)).unwrap();
+    c.receive(&raw_frame(PRIORITY, 0, s, &[0; 4])).unwrap();
+    assert!(c.output().is_empty(), "must not emit RST_STREAM before HEADERS");
+    assert!(drain_events(&mut c).is_empty());
+    assert_eq!(c.active(), 1);
+
+    // (b) MAX_CONCURRENT_STREAMS = 1 with s1 open and s2 queued:
+    // PRIORITY(3, dep=3) + RST_STREAM(1) must cleanly launch s2 with its body intact.
+    let mut c = ready_client();
+    c.receive(&settings_frame(&[(3, 1)])).unwrap();
+    let s1 = c.request(b"GET", b"https", b"example.org", b"/1", &[], None).unwrap();
+    let s2 = c.request(b"POST", b"https", b"example.org", b"/2", &[], Some(b"hello")).unwrap();
+    assert_eq!((s1, s2), (1, 3));
+    c.output();
+    let mut self_dep = s2.to_be_bytes().to_vec();
+    self_dep.push(15);
+    c.receive(&raw_frame(PRIORITY, 0, s2, &self_dep)).unwrap();
+    assert!(c.output().is_empty());
+    assert!(drain_events(&mut c).is_empty());
+    c.receive(&raw_frame(RST_STREAM, 0, s1, &NO_ERROR.to_be_bytes())).unwrap();
+    let fr = parse_frames(&c.output());
+    assert!(fr.iter().any(|(k, _, st, _)| *k == HEADERS && *st == s2));
+    assert!(fr.iter().any(|(k, f, st, p)| *k == DATA && *st == s2 && f & END_STREAM != 0 && p == b"hello"));
+    assert_eq!(drain_events(&mut c), vec![Event::Reset { stream: s1, code: NO_ERROR }]);
+    assert_eq!(c.active(), 1);
+
+    // RST_STREAM on queued stream 3 is PROTOCOL_ERROR (wire-idle).
+    let mut c = ready_client();
+    c.receive(&settings_frame(&[(3, 1)])).unwrap();
+    c.request(b"GET", b"https", b"example.org", b"/1", &[], None).unwrap();
+    let s2 = c.request(b"GET", b"https", b"example.org", b"/2", &[], None).unwrap();
+    c.output();
+    assert_eq!(
+        c.receive(&raw_frame(RST_STREAM, 0, s2, &NO_ERROR.to_be_bytes())),
+        Err(Error::Connection(PROTOCOL_ERROR))
+    );
+}
+
+#[test]
+fn graceful_goaway_resets_queued_streams_once_without_orphans() {
+    let mut c = ready_client();
+    c.receive(&settings_frame(&[(3, 1)])).unwrap();
+    let s1 = c.request(b"GET", b"https", b"example.org", b"/1", &[], None).unwrap();
+    let s2 = c.request(b"GET", b"https", b"example.org", b"/2", &[], None).unwrap();
+    let s3 = c.request(b"GET", b"https", b"example.org", b"/3", &[], None).unwrap();
+    c.output();
+
+    // Graceful GOAWAY(last=0x7fff_ffff): s1 remains open, queued s2 and s3 reset once each.
+    let mut gp = 0x7fff_ffffu32.to_be_bytes().to_vec();
+    gp.extend_from_slice(&NO_ERROR.to_be_bytes());
+    c.receive(&raw_frame(GOAWAY, 0, 0, &gp)).unwrap();
+    let evs = drain_events(&mut c);
+    assert_eq!(
+        evs,
+        vec![
+            Event::Reset { stream: s2, code: REFUSED_STREAM },
+            Event::Reset { stream: s3, code: REFUSED_STREAM },
+            Event::GoAway { last: 0x7fff_ffff, code: NO_ERROR },
+        ]
+    );
+    assert_eq!(c.active(), 1);
+    c.receive(&raw_frame(HEADERS, END_HEADERS | END_STREAM, s1, &[0x88])).unwrap();
+    assert_eq!(c.active(), 0);
+
+    // Partial GOAWAY(last=3) with queued s2=3 and s3=5 must also reset each queued stream exactly once.
+    let mut c = ready_client();
+    c.receive(&settings_frame(&[(3, 1)])).unwrap();
+    let s1 = c.request(b"GET", b"https", b"example.org", b"/1", &[], None).unwrap();
+    let s2 = c.request(b"GET", b"https", b"example.org", b"/2", &[], None).unwrap();
+    let s3 = c.request(b"GET", b"https", b"example.org", b"/3", &[], None).unwrap();
+    c.output();
+    let mut gp = s2.to_be_bytes().to_vec();
+    gp.extend_from_slice(&NO_ERROR.to_be_bytes());
+    c.receive(&raw_frame(GOAWAY, 0, 0, &gp)).unwrap();
+    let evs = drain_events(&mut c);
+    assert_eq!(evs.iter().filter(|e| **e == Event::Reset { stream: s2, code: REFUSED_STREAM }).count(), 1);
+    assert_eq!(evs.iter().filter(|e| **e == Event::Reset { stream: s3, code: REFUSED_STREAM }).count(), 1);
+    assert!(evs.contains(&Event::GoAway { last: s2, code: NO_ERROR }));
+    assert_eq!(c.active(), 1);
+    c.receive(&raw_frame(HEADERS, END_HEADERS | END_STREAM, s1, &[0x88])).unwrap();
+    assert_eq!(c.active(), 0);
+}
+
+#[test]
+fn additional_rfc9113_edge_cases() {
+    // (a) WINDOW_UPDATE on an already-closed stream is ignored; connection survives.
+    let mut c = ready_client();
+    let s = c.request(b"GET", b"https", b"example.org", b"/", &[], None).unwrap();
+    c.output();
+    c.receive(&raw_frame(HEADERS, END_HEADERS | END_STREAM, s, &[0x88])).unwrap();
+    assert_eq!(c.active(), 0);
+    c.receive(&raw_frame(WINDOW_UPDATE, 0, s, &100u32.to_be_bytes())).unwrap();
+    assert_eq!(c.broken(), None);
+
+    // (b) HEADERS with short PRIORITY, bad PADDED length, and PADDED|PRIORITY short payload.
+    let mut c = ready_client();
+    let s = c.request(b"GET", b"https", b"example.org", b"/", &[], None).unwrap();
+    assert_eq!(
+        c.receive(&raw_frame(HEADERS, PRIORITY_FLAG | END_HEADERS, s, &[0; 4])),
+        Err(Error::Connection(FRAME_SIZE_ERROR))
+    );
+    for bad_pad in [vec![], vec![4, 1, 2, 3], vec![5, 1, 2]] {
+        let mut c = ready_client();
+        let s = c.request(b"GET", b"https", b"example.org", b"/", &[], None).unwrap();
+        assert_eq!(
+            c.receive(&raw_frame(HEADERS, PADDED | END_HEADERS, s, &bad_pad)),
+            Err(Error::Connection(PROTOCOL_ERROR))
+        );
+    }
+    let mut c = ready_client();
+    let s = c.request(b"GET", b"https", b"example.org", b"/", &[], None).unwrap();
+    assert_eq!(
+        c.receive(&raw_frame(HEADERS, PADDED | PRIORITY_FLAG | END_HEADERS, s, &[0, 1, 2, 3, 4])),
+        Err(Error::Connection(FRAME_SIZE_ERROR))
+    );
+
+    // (c) PING(ACK) flood neither triggers ENHANCE_YOUR_CALM nor queues output.
+    let mut c = ready_client();
+    let mut ack_flood = Vec::new();
+    for i in 0..1000u64 {
+        ack_flood.extend(raw_frame(PING, ACK, 0, &i.to_be_bytes()));
+    }
+    c.receive(&ack_flood).unwrap();
+    assert!(c.output().is_empty());
+    assert_eq!(c.broken(), None);
+
+    // (d) GOAWAY with same last_stream_id and different error code emits the new event.
+    let mut c = ready_client();
+    let mut g1 = 3u32.to_be_bytes().to_vec();
+    g1.extend_from_slice(&NO_ERROR.to_be_bytes());
+    let mut g2 = 3u32.to_be_bytes().to_vec();
+    g2.extend_from_slice(&PROTOCOL_ERROR.to_be_bytes());
+    c.receive(&raw_frame(GOAWAY, 0, 0, &g1)).unwrap();
+    c.receive(&raw_frame(GOAWAY, 0, 0, &g2)).unwrap();
+    assert_eq!(
+        drain_events(&mut c),
+        vec![
+            Event::GoAway { last: 3, code: NO_ERROR },
+            Event::GoAway { last: 3, code: PROTOCOL_ERROR },
+        ]
+    );
+
+    // (e) Negative SETTINGS_INITIAL_WINDOW_SIZE delta pauses body sending until recovered.
+    let mut c = ready_client();
+    c.receive(&settings_frame(&[(4, 100)])).unwrap();
+    c.output();
+    let body = vec![b'a'; 150];
+    let s = c.request(b"POST", b"https", b"example.org", b"/", &[], Some(&body)).unwrap();
+    let first_sent: usize =
+        parse_frames(&c.output()).iter().filter(|(k, _, st, _)| *k == DATA && *st == s).map(|(_, _, _, p)| p.len()).sum();
+    assert_eq!(first_sent, 100);
+    // Shrink initial window to 40 -> stream window becomes 0 - 60 = -60.
+    c.receive(&settings_frame(&[(4, 40)])).unwrap();
+    c.output();
+    // Raising initial window to 90 -> stream window becomes -10 (still paused).
+    c.receive(&settings_frame(&[(4, 90)])).unwrap();
+    let paused: usize =
+        parse_frames(&c.output()).iter().filter(|(k, _, st, _)| *k == DATA && *st == s).map(|(_, _, _, p)| p.len()).sum();
+    assert_eq!(paused, 0);
+    // Raising initial window to 150 -> stream window becomes +50, sending the remaining 50 bytes.
+    c.receive(&settings_frame(&[(4, 150)])).unwrap();
+    let fr = parse_frames(&c.output());
+    let rest: usize = fr.iter().filter(|(k, _, st, _)| *k == DATA && *st == s).map(|(_, _, _, p)| p.len()).sum();
+    assert_eq!(rest, 50);
+    assert!(fr.iter().any(|(k, f, st, _)| *k == DATA && *st == s && f & END_STREAM != 0));
 }

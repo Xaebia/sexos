@@ -166,7 +166,7 @@ impl Client {
     pub fn has_output(&self) -> bool { !self.out.is_empty() }
     pub fn event(&mut self) -> Option<Event> { self.events.pop_front() }
     /// Streams open or waiting to open.
-    pub fn active(&self) -> usize { self.streams.len() + self.queued.len() }
+    pub fn active(&self) -> usize { self.streams.len() }
     pub fn broken(&self) -> Option<u32> { self.broken }
     /// The server's SETTINGS came: its limits are known (until then, RFC 9113's
     /// defaults are assumed, which allow 100 streams).
@@ -213,8 +213,11 @@ impl Client {
         self.going_away = Some(0);
     }
 
-    fn open_streams(&self) -> usize { self.streams.len() - self.queued.len() }
-    fn is_idle_stream(&self, stream: u32) -> bool { stream % 2 == 0 || stream >= self.next_stream }
+    fn open_streams(&self) -> usize { self.streams.len().saturating_sub(self.queued.len()) }
+    fn is_queued(&self, stream: u32) -> bool { self.queued.iter().any(|p| p.stream == stream) }
+    fn is_idle_stream(&self, stream: u32) -> bool {
+        stream % 2 == 0 || stream >= self.next_stream || self.is_queued(stream)
+    }
 
     fn start_queued(&mut self) {
         while self.open_streams() < self.peer_max_streams {
@@ -259,6 +262,7 @@ impl Client {
     }
 
     fn reset(&mut self, stream: u32, code: u32) {
+        if self.is_queued(stream) { return; }
         if self.streams.remove(&stream).is_some() {
             frame(&mut self.out, RST_STREAM, 0, stream, &code.to_be_bytes());
             self.events.push_back(Event::Reset { stream, code });
@@ -340,7 +344,7 @@ impl Client {
                             if !(16384..=16_777_215).contains(&v) { return Err(self.fail(PROTOCOL_ERROR)); }
                             self.peer_max_frame = v as usize;
                         }
-                        2 if v > 1 => return Err(self.fail(PROTOCOL_ERROR)),
+                        2 if v != 0 => return Err(self.fail(PROTOCOL_ERROR)),
                         _ => {}
                     }
                 }
@@ -367,10 +371,14 @@ impl Client {
                 let emit = self.peer_goaway != Some((last, code));
                 self.peer_goaway = Some((last, code));
                 self.going_away = Some(last);
-                // Streams above `last` were never processed: report them reset (refused).
+                // Streams above `last` were never processed, and queued streams were never sent.
                 let gone: Vec<u32> = self.streams.keys().copied().filter(|s| *s > last).collect();
                 for s in gone { self.streams.remove(&s); self.events.push_back(Event::Reset { stream: s, code: REFUSED_STREAM }); }
-                self.queued.clear();
+                for p in self.queued.drain(..) {
+                    if self.streams.remove(&p.stream).is_some() {
+                        self.events.push_back(Event::Reset { stream: p.stream, code: REFUSED_STREAM });
+                    }
+                }
                 if emit { self.events.push_back(Event::GoAway { last, code }); }
             }
             WINDOW_UPDATE => {
