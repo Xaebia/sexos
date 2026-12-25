@@ -91,6 +91,16 @@ struct Saved { x: usize, y: usize, pen: Pen, origin: bool }
 struct Line { cells: Vec<Cell>, wrapped: bool }
 impl Line {
     fn new(cols: usize) -> Self { Line { cells: vec![Cell::BLANK; cols], wrapped: false } }
+    #[inline]
+    fn clear_with(&mut self, cols: usize, erased: Cell) {
+        if self.cells.len() == cols {
+            self.cells.fill(erased);
+        } else {
+            self.cells.clear();
+            self.cells.resize(cols, erased);
+        }
+        self.wrapped = false;
+    }
     fn text(&self) -> String {
         let mut s: String = self.cells.iter().map(|c| c.ch).filter(|&c| c != SPACER).collect();
         let keep = s.trim_end_matches(' ').len();
@@ -98,6 +108,10 @@ impl Line {
         s
     }
 }
+
+/// Hard grid bounds preventing OOM on hostile or erroneous `Screen::new` / `Screen::resize`.
+pub const MAX_COLS: usize = 2048;
+pub const MAX_ROWS: usize = 2048;
 
 /// A point on the whole history: `row` counts from the oldest scrollback line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,9 +152,9 @@ struct Extras {
 pub struct Screen {
     cols: usize,
     rows: usize,
-    lines: Vec<Line>,
+    lines: VecDeque<Line>,
     /// The primary screen while the alternate one is shown (full-screen programs).
-    saved_primary: Option<(Vec<Line>, Saved)>,
+    saved_primary: Option<(VecDeque<Line>, Saved)>,
     history: VecDeque<Line>,
     history_max: usize,
     x: usize,
@@ -182,7 +196,7 @@ pub struct Screen {
 
 impl Screen {
     pub fn new(cols: usize, rows: usize) -> Self {
-        let (cols, rows) = (cols.max(2), rows.max(1));
+        let (cols, rows) = (cols.clamp(2, MAX_COLS), rows.clamp(1, MAX_ROWS));
         let saved = Saved { x: 0, y: 0, pen: PLAIN, origin: false };
         Screen {
             cols, rows, lines: (0..rows).map(|_| Line::new(cols)).collect(), saved_primary: None,
@@ -357,23 +371,23 @@ impl Screen {
 
     /// New size. Rows leaving the top go into the history; the cursor stays on its line.
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        let (cols, rows) = (cols.max(2), rows.max(1));
+        let (cols, rows) = (cols.clamp(2, MAX_COLS), rows.clamp(1, MAX_ROWS));
         if cols == self.cols && rows == self.rows { return; }
         for line in self.lines.iter_mut().chain(self.history.iter_mut()) { line.cells.resize(cols, Cell::BLANK); }
         if let Some((lines, _)) = self.saved_primary.as_mut() { for l in lines.iter_mut() { l.cells.resize(cols, Cell::BLANK); } }
         while self.lines.len() > rows {
             // Drop blank rows below the cursor first, then push the top into the history.
-            if self.y + 1 < self.lines.len() && self.lines.last().is_some_and(|l| l.text().is_empty()) { self.lines.pop(); continue; }
-            let top = self.lines.remove(0);
+            if self.y + 1 < self.lines.len() && self.lines.back().is_some_and(|l| l.text().is_empty()) { self.lines.pop_back(); continue; }
+            let Some(top) = self.lines.pop_front() else { break };
             if !self.alternate() { self.push_history(top); }
             self.y = self.y.saturating_sub(1);
         }
         while self.lines.len() < rows {
             // Growing pulls lines back out of the history, as xterm does.
-            if !self.alternate() { if let Some(l) = self.history.pop_back() { self.lines.insert(0, l); self.y += 1; continue; } }
-            self.lines.push(Line::new(cols));
+            if !self.alternate() { if let Some(l) = self.history.pop_back() { self.lines.push_front(l); self.y += 1; continue; } }
+            self.lines.push_back(Line::new(cols));
         }
-        if let Some((lines, _)) = self.saved_primary.as_mut() { lines.resize(rows, Line::new(cols)); }
+        if let Some((lines, _)) = self.saved_primary.as_mut() { lines.resize_with(rows, || Line::new(cols)); }
         self.cols = cols;
         self.rows = rows;
         self.x = self.x.min(cols - 1);
@@ -390,17 +404,43 @@ impl Screen {
 
     // ---- What the escape sequences do ----
 
-    fn touch(&mut self, row: usize) { if let Some(d) = self.dirty.get_mut(row) { *d = true; } }
+    #[inline]
+    fn touch(&mut self, row: usize) { if !self.all_dirty { if let Some(d) = self.dirty.get_mut(row) { *d = true; } } }
     fn touch_all(&mut self) { self.all_dirty = true; }
     fn push_history(&mut self, line: Line) {
         self.history.push_back(line);
         self.trim_history();
     }
+    /// Pushes `line` into the scrollback ring and returns a recycled, cleared `Line`
+    /// buffer when the ring was already at capacity (zero alloc/dealloc per scroll).
+    #[inline]
+    fn push_history_recycle(&mut self, line: Line, erased: Cell) -> Line {
+        if self.history_max == 0 {
+            self.images_trimmed_n(1);
+            self.rows_dropped(1);
+            let mut recycled = line;
+            recycled.clear_with(self.cols, erased);
+            return recycled;
+        }
+        if self.history.len() >= self.history_max {
+            if let Some(mut recycled) = self.history.pop_front() {
+                let extra = self.history.len().saturating_sub(self.history_max - 1);
+                if extra > 0 { self.history.drain(..extra); }
+                self.images_trimmed_n(extra + 1);
+                self.rows_dropped(extra + 1);
+                self.history.push_back(line);
+                recycled.clear_with(self.cols, erased);
+                return recycled;
+            }
+        }
+        self.history.push_back(line);
+        Line { cells: vec![erased; self.cols], wrapped: false }
+    }
     fn trim_history(&mut self) {
         let over = self.history.len().saturating_sub(self.history_max);
         if over == 0 { return; }
         self.history.drain(..over);
-        for _ in 0..over { self.images_trimmed(); }
+        self.images_trimmed_n(over);
         self.rows_dropped(over);
     }
     /// `n` lines left the top of the history: everything kept in absolute rows moves up.
@@ -418,27 +458,78 @@ impl Screen {
     /// Lines ever dropped off the top of the history. Something holding absolute rows
     /// across output (copy mode does) subtracts the change.
     pub fn rows_dropped_total(&self) -> usize { self.ext.dropped }
+    /// Scrolls `top..=bottom` up by `n` without touching history (zero allocation).
+    fn scroll_up_no_history(&mut self, top: usize, bottom: usize, n: usize) {
+        let n = n.min(bottom - top + 1);
+        if n == 0 { return; }
+        let erased = Cell::erased(&self.pen);
+        let cols = self.cols;
+        if top == 0 && bottom == self.rows - 1 {
+            for _ in 0..n {
+                if let Some(mut line) = self.lines.pop_front() {
+                    line.clear_with(cols, erased);
+                    self.lines.push_back(line);
+                }
+            }
+        } else {
+            let s = self.lines.make_contiguous();
+            s[top..=bottom].rotate_left(n);
+            for line in &mut s[bottom + 1 - n..=bottom] {
+                line.clear_with(cols, erased);
+            }
+        }
+    }
     /// Moves rows `top..=bottom` up by `n`; what leaves the top of a full-screen region
     /// goes into the history.
     fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = (self.top, self.bottom);
         let n = n.min(bottom - top + 1);
-        let blank = Line { cells: vec![Cell::erased(&self.pen); self.cols], wrapped: false };
-        for _ in 0..n {
-            let line = self.lines.remove(top);
-            if top == 0 && !self.alternate() { self.push_history(line); }
-            self.lines.insert(bottom, blank.clone());
+        if n == 0 { return; }
+        let into_history = top == 0 && !self.alternate();
+        if !into_history {
+            self.scroll_up_no_history(top, bottom, n);
+        } else if bottom == self.rows - 1 {
+            let erased = Cell::erased(&self.pen);
+            for _ in 0..n {
+                let Some(line) = self.lines.pop_front() else { break };
+                let blank = self.push_history_recycle(line, erased);
+                self.lines.push_back(blank);
+            }
+        } else {
+            let erased = Cell::erased(&self.pen);
+            let mut recycled = Vec::with_capacity(n);
+            for _ in 0..n {
+                let Some(line) = self.lines.pop_front() else { break };
+                recycled.push(self.push_history_recycle(line, erased));
+            }
+            for buf in recycled.into_iter().rev() {
+                self.lines.push_front(buf);
+            }
+            let s = self.lines.make_contiguous();
+            s[..=bottom].rotate_left(n);
         }
-        self.images_scrolled(top, bottom, n, true, top == 0 && !self.alternate());
+        self.images_scrolled(top, bottom, n, true, into_history);
         self.touch_all();
     }
     fn scroll_down(&mut self, n: usize) {
         let (top, bottom) = (self.top, self.bottom);
         let n = n.min(bottom - top + 1);
-        let blank = Line { cells: vec![Cell::erased(&self.pen); self.cols], wrapped: false };
-        for _ in 0..n {
-            self.lines.remove(bottom);
-            self.lines.insert(top, blank.clone());
+        if n == 0 { return; }
+        let erased = Cell::erased(&self.pen);
+        let cols = self.cols;
+        if top == 0 && bottom == self.rows - 1 {
+            for _ in 0..n {
+                if let Some(mut line) = self.lines.pop_back() {
+                    line.clear_with(cols, erased);
+                    self.lines.push_front(line);
+                }
+            }
+        } else {
+            let s = self.lines.make_contiguous();
+            s[top..=bottom].rotate_right(n);
+            for line in &mut s[top..top + n] {
+                line.clear_with(cols, erased);
+            }
         }
         self.images_scrolled(top, bottom, n, false, false);
         self.touch_all();
@@ -452,9 +543,22 @@ impl Screen {
         if self.y == self.top { self.scroll_down(1); } else if self.y > 0 { self.y -= 1; }
     }
     fn print(&mut self, c: char) {
+        // Fast path for printable ASCII in overwrite mode (avoids width table lookup).
+        if (0x20..=0x7E).contains(&(c as u32)) && !self.insert && !self.pending_wrap {
+            let (x, y, cols) = (self.x, self.y, self.cols);
+            let row = &mut self.lines[y].cells;
+            let here = row[x];
+            if here.ch != SPACER && here.flags & WIDE == 0 {
+                row[x] = Cell { ch: c, fg: self.pen.fg, bg: self.pen.bg, flags: self.pen.flags, link: self.ext.link };
+                self.touch(y);
+                self.last_char = c;
+                if x + 1 >= cols { self.x = cols - 1; self.pending_wrap = true; } else { self.x = x + 1; }
+                return;
+            }
+        }
         let c = if c.is_control() { ' ' } else { c };
         // A combining mark, joiner or variation selector belongs to the character before it.
-        let width = sex_shape::cells::width(c as u32);
+        let width = if (0x20..=0x7E).contains(&(c as u32)) { 1 } else { sex_shape::cells::width(c as u32) };
         if width == 0 { return; }
         let wide = width == 2 && self.cols >= 2;
         if self.pending_wrap {
@@ -488,9 +592,10 @@ impl Screen {
         let spacer = Cell { ch: SPACER, flags: self.pen.flags, ..cell };
         let row = &mut self.lines[y].cells;
         if self.insert {
-            if wide { row.insert(x, spacer); }
-            row.insert(x, cell);
-            row.truncate(cols);
+            let shift = if wide { 2 } else { 1 }.min(cols - x);
+            row[x..].rotate_right(shift);
+            row[x] = cell;
+            if wide && x + 1 < cols { row[x + 1] = spacer; }
             // Pushed off the right edge, half a pair is no pair.
             if row[cols - 1].flags & WIDE != 0 { row[cols - 1].flags &= !WIDE; row[cols - 1].ch = ' '; }
         } else {
@@ -606,13 +711,18 @@ impl Screen {
                 38 | 48 => {
                     // Either `38;5;N` / `38;2;R;G;B` or the colon form `38:5:N` / `38:2::R:G:B`.
                     let color = if p.len() > 1 { extended(&p[1..]) } else {
-                        let mut more: Vec<u16> = Vec::new();
+                        let mut more = [0u16; 5];
+                        let mut mlen = 0usize;
                         match it.next().map(|q| q[0]) {
-                            Some(5) => { if let Some(q) = it.next() { more.extend_from_slice(&[5, q[0]]); } }
-                            Some(2) => { more.push(2); for _ in 0..3 { if let Some(q) = it.next() { more.push(q[0]); } } }
+                            Some(5) => { if let Some(q) = it.next() { more[0] = 5; more[1] = q[0]; mlen = 2; } }
+                            Some(2) => {
+                                more[0] = 2;
+                                mlen = 1;
+                                for _ in 0..3 { if let Some(q) = it.next() { more[mlen] = q[0]; mlen += 1; } }
+                            }
                             _ => {}
                         }
-                        extended(&more)
+                        extended(&more[..mlen])
                     };
                     if let Some(c) = color { if n == 38 { self.pen.fg = c } else { self.pen.bg = c } }
                 }
@@ -685,18 +795,21 @@ impl vte::Perform for Performer<'_> {
                 let (x, y, cols) = (s.x.min(s.cols - 1), s.y, s.cols);
                 match arg(params, 0, 0) { 0 => s.erase_cells(y, x, cols), 1 => s.erase_cells(y, 0, x + 1), 2 => s.erase_cells(y, 0, cols), _ => {} }
             }
-            ('X', []) => { let (x, y) = (s.x.min(s.cols - 1), s.y); let n = a(0, 1); s.erase_cells(y, x, x + n); }
+            ('X', []) => { let (x, y) = (s.x.min(s.cols - 1), s.y); let n = a(0, 1); s.erase_cells(y, x, x.saturating_add(n)); }
             ('@', []) => {
                 let (x, y, cols, blank) = (s.x.min(s.cols - 1), s.y, s.cols, Cell::erased(&s.pen));
+                let n = a(0, 1).min(cols - x);
                 let row = &mut s.lines[y].cells;
-                for _ in 0..a(0, 1).min(cols - x) { row.insert(x, blank); }
-                row.truncate(cols);
+                row[x..].rotate_right(n);
+                row[x..x + n].fill(blank);
                 s.touch(y);
             }
             ('P', []) => {
                 let (x, y, cols, blank) = (s.x.min(s.cols - 1), s.y, s.cols, Cell::erased(&s.pen));
+                let n = a(0, 1).min(cols - x);
                 let row = &mut s.lines[y].cells;
-                for _ in 0..a(0, 1).min(cols - x) { row.remove(x); row.push(blank); }
+                row[x..].rotate_left(n);
+                row[cols - n..].fill(blank);
                 s.touch(y);
             }
             ('L', []) | ('M', []) => {
@@ -706,8 +819,7 @@ impl vte::Perform for Performer<'_> {
                 if action == 'L' { s.scroll_down(a(0, 1)) } else {
                     // Deleting lines inside a region never feeds the history.
                     let n = a(0, 1).min(s.bottom - s.y + 1);
-                    let blank = Line { cells: vec![Cell::erased(&s.pen); s.cols], wrapped: false };
-                    for _ in 0..n { s.lines.remove(s.y); s.lines.insert(s.bottom, blank.clone()); }
+                    s.scroll_up_no_history(s.y, s.bottom, n);
                     s.images_scrolled(s.y, s.bottom, n, true, false);
                     s.touch_all();
                 }
@@ -720,7 +832,7 @@ impl vte::Perform for Performer<'_> {
                 s.scroll_up(a(0, 1));
             }
             ('T', []) => s.scroll_down(a(0, 1)),
-            ('b', []) => { let c = s.last_char; for _ in 0..a(0, 1).min(s.cols * s.rows) { s.print(c); } }
+            ('b', []) => { let c = s.last_char; for _ in 0..a(0, 1).min(s.cols.saturating_mul(s.rows)) { s.print(c); } }
             ('g', []) => match arg(params, 0, 0) { 0 => { let x = s.x.min(s.cols - 1); s.tabs[x] = false; } 3 => s.tabs.iter_mut().for_each(|t| *t = false), _ => {} },
             ('m', []) => s.sgr(params),
             ('r', []) => {
@@ -736,7 +848,7 @@ impl vte::Perform for Performer<'_> {
             ('n', []) => match arg(params, 0, 0) {
                 5 => s.replies.extend_from_slice(b"\x1b[0n"),
                 6 => {
-                    let row = if s.origin { s.y - s.top } else { s.y } + 1;
+                    let row = if s.origin { s.y.saturating_sub(s.top) } else { s.y } + 1;
                     let col = s.x.min(s.cols - 1) + 1;
                     s.replies.extend_from_slice(alloc::format!("\x1b[{};{}R", row, col).as_bytes());
                 }
