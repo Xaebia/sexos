@@ -51,6 +51,12 @@ fn scales_to_fit_and_centres() {
     assert_eq!(decode(SHAPES, &Limits::SURFACE).map(|i| (i.width, i.height)), Ok((200, 100)));
     let small = Limits { max_width: 50, max_height: 50, max_pixels: 2500, max_input_bytes: 1 << 20 };
     assert_eq!(decode(SHAPES, &small).map(|i| (i.width, i.height)), Ok((50, 25)));
+
+    // Rounding guard: 100x100 scaled into max_pixels=99 must stay <= 99 pixels.
+    let square = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>"#;
+    let tight_px = Limits { max_width: 10, max_height: 10, max_pixels: 99, max_input_bytes: 1 << 20 };
+    let img = decode(square, &tight_px).unwrap();
+    assert!(img.width <= 10 && img.height <= 10 && img.width * img.height <= 99, "{}x{}", img.width, img.height);
 }
 
 #[test]
@@ -78,4 +84,12 @@ fn refuses_bad_input_and_files() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">
       <image width="10" height="10" xlink:href="/etc/passwd"/></svg>"#;
     assert!(render_svg(svg, 10, 10, &[]).unwrap().pixels.iter().all(|&p| p == 0));
+
+    // Input byte and zero-pixel limits.
+    let oversized = vec![b' '; Limits::PHOTO.max_input_bytes + 1];
+    assert_eq!(svg_size(&oversized), Err(Error::InputTooLarge));
+    assert_eq!(svg_fit(&oversized, 100, 100), Err(Error::InputTooLarge));
+    assert_eq!(render_svg(&oversized, 10, 10, &[]), Err(Error::InputTooLarge));
+    let zero_px = Limits { max_pixels: 0, ..Limits::PHOTO };
+    assert_eq!(decode(SHAPES, &zero_px), Err(Error::TooLarge));
 }

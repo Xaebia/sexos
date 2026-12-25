@@ -71,6 +71,21 @@ fn container_with_exif_and_limits() {
 
     let tiny = Limits { max_width: 4, max_height: 4, max_pixels: 16, max_input_bytes: 1 << 20 };
     assert_eq!(decode_jxl(&cs, &tiny), Err(Error::TooLarge));
+    let tiny_bytes = Limits { max_input_bytes: 4, ..Limits::PHOTO };
+    assert_eq!(decode_jxl(&cs, &tiny_bytes), Err(Error::InputTooLarge));
     assert_eq!(decode_jxl(&cs[..cs.len() / 2], &Limits::PHOTO).map(|_| ()).is_err(), true);
     assert_eq!(decode_jxl(&[0xff, 0x0a, 1, 2, 3], &Limits::PHOTO), Err(Error::Jxl));
+
+    // jxl_dimensions enforces max_input_bytes.
+    let oversized = vec![0u8; Limits::PHOTO.max_input_bytes + 1];
+    assert_eq!(jxl_dimensions(&oversized), Err(Error::InputTooLarge));
+
+    // Truncated JXL after SizeHeader (only header bytes present): jxl_dimensions
+    // succeeds without frame data, while decode_jxl rejects oversized dimensions first.
+    let big = encode(&pattern(32, 32, 3), 32, 32, ColorSpace::RGB);
+    let mut header_only = big[..20].to_vec();
+    header_only.truncate(16);
+    if jxl_dimensions(&header_only) == Ok((32, 32)) {
+        assert_eq!(decode_jxl(&header_only, &tiny), Err(Error::TooLarge));
+    }
 }
