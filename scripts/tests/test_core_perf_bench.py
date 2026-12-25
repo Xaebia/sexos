@@ -57,18 +57,31 @@ def _sample_report(
     benchmarks = {}
     for key, p50 in defaults.items():
         val = float(p50)
+        if val > 0.0:
+            samples = [
+                round(val * 0.95, 4),
+                round(val * 0.99, 4),
+                round(val, 4),
+                round(val * 1.01, 4),
+                round(val * 1.10, 4),
+            ]
+            stats = bench.summarize_samples(samples)
+        else:
+            stats = {
+                "iters": 5,
+                "min": round(val, 4),
+                "mean": round(val, 4),
+                "p50": round(val, 4),
+                "p99": round(val, 4),
+                "samples": [round(val, 4)] * 5,
+            }
         benchmarks[key] = {
             "suite": key.split(".", 1)[0].replace("_", "-"),
             "crate": "sex-io-ring" if key.startswith("io_ring") else "sex-speech",
             "unit": default_units.get(key, "us"),
             "direction": default_dirs.get(key, "lower_is_better"),
             "warmup": 1,
-            "iters": 5,
-            "min": round(val * 0.95, 4),
-            "mean": round(val * 1.01, 4),
-            "p50": round(val, 4),
-            "p99": round(val * 1.10, 4),
-            "samples": [round(val, 4)] * 5,
+            **stats,
             "source": "unit_test",
         }
 
@@ -98,6 +111,20 @@ class CorePerfCliAndDryRunTests(unittest.TestCase):
     def test_script_is_executable(self) -> None:
         self.assertTrue(SCRIPT_PATH.is_file())
         self.assertTrue(os.access(SCRIPT_PATH, os.X_OK))
+        try:
+            ls_res = subprocess.run(
+                ["git", "-C", str(REPO), "ls-files", "-s", "scripts/core_perf_bench.py"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            ls_res = None
+        if ls_res is not None and ls_res.returncode == 0 and ls_res.stdout.strip():
+            self.assertTrue(
+                ls_res.stdout.startswith("100755 "),
+                f"expected git mode 100755, got {ls_res.stdout!r}",
+            )
 
     def test_real_list_and_dry_run_subprocess(self) -> None:
         res_list = subprocess.run(
@@ -256,13 +283,80 @@ class CorePerfValidationTests(unittest.TestCase):
                 with self.assertRaises(bench.BenchError):
                     bench.load_report(p)
 
-        # Oversized file rejected before JSON parsing
+        # Oversized file rejected via bounded read(MAX_JSON_BYTES + 1)
         oversized = self.tmp_path / "oversized.json"
-        oversized.write_text("{}", encoding="utf-8")
-        with mock.patch.object(bench, "MAX_JSON_BYTES", 1):
+        oversized.write_text("{" + (" " * 16) + "}", encoding="utf-8")
+        with mock.patch.object(bench, "MAX_JSON_BYTES", 4):
             with self.assertRaises(bench.BenchError) as ctx:
                 bench.load_report(oversized)
             self.assertIn("Oversized", str(ctx.exception))
+
+    def test_rejects_duplicate_json_keys(self) -> None:
+        raw_base = json.dumps(_sample_report())
+        dup_p50 = raw_base.replace('"p50": 15.0', '"p50": 15.0, "p50": 14.0', 1)
+        p_dup_stat = self.tmp_path / "dup_p50.json"
+        p_dup_stat.write_text(dup_p50, encoding="utf-8")
+        with self.assertRaises(bench.BenchError) as ctx1:
+            bench.load_report(p_dup_stat)
+        self.assertIn("Duplicate JSON key", str(ctx1.exception))
+
+        dup_bench = raw_base.replace(
+            '"speech.mel_10s_ms":',
+            '"io_ring.spsc_latency_ns": {"stub": 1}, "speech.mel_10s_ms":',
+            1,
+        )
+        # Put duplicate benchmark key cleanly by duplicating speech.mel_10s_ms entry
+        rep = _sample_report()
+        entry_json = json.dumps(rep["benchmarks"]["speech.mel_10s_ms"])
+        dup_bench = raw_base.replace(
+            '"speech.mel_10s_ms": ' + entry_json,
+            '"speech.mel_10s_ms": ' + entry_json + ', "speech.mel_10s_ms": ' + entry_json,
+            1,
+        )
+        p_dup_bench = self.tmp_path / "dup_bench.json"
+        p_dup_bench.write_text(dup_bench, encoding="utf-8")
+        with self.assertRaises(bench.BenchError) as ctx2:
+            bench.load_report(p_dup_bench)
+        self.assertIn("Duplicate JSON key", str(ctx2.exception))
+
+        valid_p = self.tmp_path / "valid.json"
+        valid_p.write_text(raw_base, encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = bench.main(["--input", str(valid_p), "--compare", str(p_dup_stat)])
+        self.assertEqual(rc, 2)
+        self.assertIn("Duplicate JSON key", err.getvalue())
+
+    def test_rejects_samples_reconciliation_and_suite_mismatches(self) -> None:
+        # Modified summary stat that disagrees with samples (even while ordered)
+        rep_bad_mean = _sample_report()
+        rep_bad_mean["benchmarks"]["io_ring.spsc_latency_ns"]["mean"] = 15.0
+        with self.assertRaises(bench.BenchError) as ctx1:
+            bench.validate_report(rep_bad_mean)
+        self.assertIn("does not match samples summary", str(ctx1.exception))
+
+        # Modified samples that change actual median without updating p50
+        rep_bad_samples = _sample_report()
+        rep_bad_samples["benchmarks"]["io_ring.spsc_latency_ns"]["samples"] = [
+            14.25, 14.25, 16.49, 16.49, 16.5
+        ]
+        with self.assertRaises(bench.BenchError) as ctx2:
+            bench.validate_report(rep_bad_samples)
+        self.assertIn("does not match samples summary", str(ctx2.exception))
+
+        # Duplicate suite in 'suites'
+        rep_dup_suite = _sample_report()
+        rep_dup_suite["suites"] = ["io-ring", "io-ring", "speech"]
+        with self.assertRaises(bench.BenchError) as ctx3:
+            bench.validate_report(rep_dup_suite)
+        self.assertIn("duplicate suite", str(ctx3.exception))
+
+        # Missing/extra suite relative to benchmarks
+        rep_extra_suite = _sample_report()
+        rep_extra_suite["suites"] = ["io-ring", "speech", "archive"]
+        with self.assertRaises(bench.BenchError) as ctx4:
+            bench.validate_report(rep_extra_suite)
+        self.assertIn("does not match benchmark suites", str(ctx4.exception))
 
 
 class CorePerfComparisonAndGateTests(unittest.TestCase):
@@ -348,9 +442,10 @@ class CorePerfComparisonAndGateTests(unittest.TestCase):
     def test_missing_or_mismatched_keys_and_units_rejected(self) -> None:
         base = _sample_report()
 
-        # Missing key in current
+        # Missing key in current (valid single-suite report compared against 2-suite baseline)
         missing_cur = copy.deepcopy(base)
         del missing_cur["benchmarks"]["speech.mel_10s_ms"]
+        missing_cur["suites"] = ["io-ring"]
         with self.assertRaises(bench.BenchError) as ctx1:
             bench.compare_reports(base, missing_cur)
         self.assertIn("missing in current", str(ctx1.exception))
@@ -567,7 +662,7 @@ class CorePerfOutputParserTests(unittest.TestCase):
             self.assertEqual(written["benchmarks"]["io_ring.spsc_latency_ns"]["p50"], 15.0)
             self.assertEqual(json.loads(buf.getvalue())["tool"], bench.TOOL_NAME)
 
-    def test_parsers_reject_nonfinite_or_missing_values(self) -> None:
+    def test_parsers_reject_nonfinite_missing_or_duplicate_values(self) -> None:
         with self.assertRaises(bench.BenchError):
             bench.parse_io_ring_output("no bench marker here")
         with self.assertRaises(bench.BenchError):
@@ -578,6 +673,99 @@ class CorePerfOutputParserTests(unittest.TestCase):
             bench.parse_speech_output(
                 "BENCH_RESULT mel_10s_ms=0.0 (ref=1, 1x) mel_30s_ms=1.0 decode_32x4_50k_ms=2.0 (ref=3, 1x) decode_32x4_1k_ms=1.0"
             )
+        with self.assertRaises(bench.BenchError) as ctx_js:
+            bench.parse_js_code_cache_output(
+                "\n".join(
+                    [
+                        "[bench] 1_hot_lookups_512x5000 min=1.0us p50=2.0us p99=3.0us",
+                        "[bench] 1_hot_lookups_512x5000 min=1.0us p50=2.5us p99=3.0us",
+                    ]
+                )
+            )
+        self.assertIn("Duplicate metric marker", str(ctx_js.exception))
+
+        with self.assertRaises(bench.BenchError) as ctx_te:
+            bench.parse_textedit_velocity_output(
+                "\n".join(
+                    [
+                        "BENCH find::next 4MiB mid (exact) min=1.0 us p50=2.0 us p99=3.0 us",
+                        "BENCH find::next 4MiB mid (exact) min=1.0 us p50=2.5 us p99=3.0 us",
+                    ]
+                )
+            )
+        self.assertIn("Duplicate metric marker", str(ctx_te.exception))
+
+        with self.assertRaises(bench.BenchError) as ctx_img:
+            bench.parse_image_view_output(
+                "\n".join(
+                    [
+                        "[BENCH] rotate_into 2048x1536 90deg:",
+                        "  AFTER min=1.0us p50=2.0us p99=3.0us",
+                        "[BENCH] rotate_into 2048x1536 90deg:",
+                        "  AFTER min=1.0us p50=2.5us p99=3.0us",
+                    ]
+                )
+            )
+        self.assertIn("Duplicate metric marker", str(ctx_img.exception))
+
+    def test_ephemeral_release_bin_path_respects_cargo_build_target(self) -> None:
+        base_target = Path("/tmp/example-target")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CARGO_BUILD_TARGET", None)
+            self.assertEqual(
+                bench._ephemeral_release_bin_path(base_target, "harness"),
+                base_target / "release" / "harness",
+            )
+        with mock.patch.dict(os.environ, {"CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu"}):
+            self.assertEqual(
+                bench._ephemeral_release_bin_path(base_target, "harness"),
+                base_target / "x86_64-unknown-linux-gnu" / "release" / "harness",
+            )
+
+    def test_ephemeral_micro_suites_cleans_tmpdir_on_sigterm(self) -> None:
+        import signal
+        import textwrap
+
+        prev = signal.getsignal(signal.SIGTERM)
+        script = textwrap.dedent(
+            f"""\
+            import importlib.util
+            import os
+            import signal
+            import tempfile
+            from pathlib import Path
+
+            spec = importlib.util.spec_from_file_location("cpb", {str(SCRIPT_PATH)!r})
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            td_file = Path(os.environ["TRACK_FILE"])
+            orig_mk = tempfile.mkdtemp
+
+            def mk(*a, **kw):
+                d = orig_mk(*a, **kw)
+                td_file.write_text(d, encoding="utf-8")
+                return d
+
+            tempfile.mkdtemp = mk
+            m._run_subprocess = lambda *a, **kw: os.kill(os.getpid(), signal.SIGTERM)
+            m.run_ephemeral_micro_suites(["voice"], repo=Path("."), target_dir=None, warmup=0, iters=1)
+            """
+        )
+        with tempfile.TemporaryDirectory(prefix="core-perf-sigterm-") as td:
+            track = Path(td) / "tmpdir_path.txt"
+            env = dict(os.environ, TRACK_FILE=str(track))
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, -signal.SIGTERM, proc.stderr)
+            created = Path(track.read_text(encoding="utf-8").strip())
+            self.assertFalse(created.exists(), f"SIGTERM left tmp_dir behind: {created}")
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev)
 
 
 if __name__ == "__main__":
