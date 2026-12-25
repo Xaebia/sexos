@@ -385,6 +385,143 @@ class X17SoakManifestTests(unittest.TestCase):
             assert_zero_overlap(self, data)
             self.assertEqual(data["summary"]["wave_count"], 1)
 
+    def test_18_mergeable_validation_and_markdown_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            for bad_val in ("DIRTY", "foo|bar", "MERGEABLE\nEXTRA", "   "):
+                with self.subTest(mergeable=bad_val):
+                    inp = self._write_json(d, "bad_m.json", [make_pr(1, [], mergeable=bad_val)])
+                    rc, _, err = self._run_cli(["--input", str(inp)])
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("mergeable", err)
+
+        # Direct render_markdown call with hostile mergeable value must still escape table chars.
+        manifest = self.mod.build_manifest(self.mod.validate_pr_records([]), source="a`b\\c|d\ne")
+        manifest["excluded"] = [
+            {
+                "number": 8,
+                "title": "t",
+                "mergeable": "CONFLICTING|bad`x",
+                "ci_pass": 0,
+                "ci_fail": 1,
+                "ci_pend": 0,
+                "reasons": ["ci_fail=1"],
+            }
+        ]
+        md = self.mod.render_markdown(manifest)
+        # Source uses CommonMark multi-backtick code span without backslash escaping.
+        self.assertIn("- **Source:** ``a`b\\c|d e``", md)
+        self.assertIn(r"| #8 | t | CONFLICTING\|bad\`x | 0/1/0 | ci_fail=1 |", md)
+
+    def test_19_virtio_blk_underscore_and_hyphen_lanes(self) -> None:
+        for path in ("crates/virtio_blk/src/lib.rs", "crates/virtio-blk/src/lib.rs", "misc/virtio_blk.rs"):
+            with self.subTest(path=path):
+                primary, matched = self.mod.classify_pr_lanes([path])
+                self.assertEqual(primary, "storage")
+                self.assertIn("storage", matched)
+
+    def test_20_live_gh_empty_mergeable_and_malformed_json(self) -> None:
+        gh_payload = [
+            {
+                "number": 601,
+                "title": "Empty mergeable",
+                "headRefName": "feat/empty-m",
+                "files": [{"path": "docs/README.md"}],
+                "statusCheckRollup": [],
+                "mergeable": "",
+            },
+            {
+                "number": 602,
+                "title": "Whitespace mergeable",
+                "headRefName": "feat/ws-m",
+                "files": [{"path": "docs/OTHER.md"}],
+                "statusCheckRollup": [],
+                "mergeable": "   ",
+            },
+        ]
+        ok_proc = subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=json.dumps(gh_payload).encode("utf-8"), stderr=b""
+        )
+        with mock.patch.object(subprocess, "run", return_value=ok_proc):
+            rc, out, err = self._run_cli(["--live-gh"])
+        self.assertEqual(rc, 0, err)
+        manifest = json.loads(out)
+        self.assertEqual([p["mergeable"] for p in manifest["waves"][0]["prs"]], ["UNKNOWN", "UNKNOWN"])
+
+        bad_json_proc = subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=b"{bad", stderr=b""
+        )
+        with mock.patch.object(subprocess, "run", return_value=bad_json_proc):
+            rc_bad, _, err_bad = self._run_cli(["--live-gh"])
+        self.assertNotEqual(rc_bad, 0)
+        self.assertIn("malformed JSON", err_bad)
+
+        bad_utf8_proc = subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=b"\xff\xfe", stderr=b""
+        )
+        with mock.patch.object(subprocess, "run", return_value=bad_utf8_proc):
+            rc_u, _, err_u = self._run_cli(["--live-gh"])
+        self.assertNotEqual(rc_u, 0)
+        self.assertIn("UTF-8", err_u)
+
+    def test_21_output_empty_directory_and_file_parent_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            inp = self._write_json(d, "empty.json", [])
+
+            # Empty string and whitespace-only --output must fail cleanly, not print to stdout.
+            for bad_out in ("", "   "):
+                with self.subTest(output=bad_out):
+                    rc, out, err = self._run_cli(["--input", str(inp), "--output", bad_out])
+                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(out, "")
+                    self.assertIn("--output", err)
+
+            # Existing directory as --output
+            out_dir = Path(d) / "adir"
+            out_dir.mkdir()
+            rc_dir, _, err_dir = self._run_cli(["--input", str(inp), "--output", str(out_dir)])
+            self.assertNotEqual(rc_dir, 0)
+            self.assertIn("failed to write output", err_dir)
+
+            # Existing regular file as parent directory of --output
+            blocker = Path(d) / "blocker"
+            blocker.write_text("x", encoding="utf-8")
+            rc_p, _, err_p = self._run_cli(
+                ["--input", str(inp), "--output", str(blocker / "manifest.json")]
+            )
+            self.assertNotEqual(rc_p, 0)
+            self.assertIn("failed to write output", err_p)
+
+    def test_22_numeric_validation_and_normalize_path_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            bad_records = [
+                ("number=0", make_pr(0, [])),
+                ("number=-5", make_pr(-5, [])),
+                ("number=True", make_pr(True, [])),  # type: ignore[arg-type]
+                ("ci_pass=-1", make_pr(1, [], ci_pass=-1)),
+                ("ci_fail=-2", make_pr(1, [], ci_fail=-2)),
+                ("ci_pend=-3", make_pr(1, [], ci_pend=-3)),
+            ]
+            for label, rec in bad_records:
+                with self.subTest(case=label):
+                    inp = self._write_json(d, "bad.json", [rec])
+                    rc, _, err = self._run_cli(["--input", str(inp)])
+                    self.assertNotEqual(rc, 0)
+                    self.assertTrue(err.startswith("error:"), err)
+
+        # normalize_path trims whitespace, converts backslashes, strips leading slash.
+        self.assertEqual(
+            self.mod.normalize_path(r"  /kernel\src\\main.rs  ", "test"),
+            "kernel/src/main.rs",
+        )
+        self.assertEqual(
+            self.mod.normalize_path(r"  \./servers/sexnet\src/main.rs ", "test"),
+            "servers/sexnet/src/main.rs",
+        )
+        for bad_path in ("", "   ", "/", ".", "./"):
+            with self.subTest(bad_path=bad_path):
+                with self.assertRaises(self.mod.ManifestError):
+                    self.mod.normalize_path(bad_path, "test")
+
 
 if __name__ == "__main__":
     unittest.main()

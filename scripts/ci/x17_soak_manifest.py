@@ -49,6 +49,8 @@ REQUIRED_FIELDS = (
     "mergeable",
 )
 
+VALID_MERGEABLE: frozenset[str] = frozenset({"MERGEABLE", "CONFLICTING", "UNKNOWN"})
+
 # Priority order (highest hardware blast radius first) when a PR spans multiple lanes.
 LANE_ORDER: tuple[str, ...] = (
     "kernel",
@@ -157,13 +159,14 @@ _EXACT_PREFIX_RULES: tuple[tuple[str, str], ...] = (
 _TOKEN_LANE_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("acpi-a14", frozenset({"acpi", "a14", "sexacpi", "pcipm"})),
     ("gpu", frozenset({"gpu", "nvidia", "sexgpu", "nvk", "vulkan", "drm", "scanout"})),
-    ("storage", frozenset({"nvme", "ahci", "sexfs", "sexdrive", "sexfiles", "virtio_blk"})),
+    ("storage", frozenset({"nvme", "ahci", "sexfs", "sexdrive", "sexfiles"})),
     ("net", frozenset({"sexnet", "wifi", "wireguard", "dtls", "silknet"})),
     ("ai-soma", frozenset({"soma", "zebra", "gguf", "vegavis", "lora"})),
 )
 
 _SUBSTRING_LANE_RULES: tuple[tuple[str, str], ...] = (
     ("virtio-blk", "storage"),
+    ("virtio_blk", "storage"),
 )
 
 
@@ -201,6 +204,21 @@ def escape_markdown(text: str) -> str:
     for ch in ("|", "[", "]", "*", "`"):
         out = out.replace(ch, f"\\{ch}")
     return out
+
+
+def _markdown_code_span(text: str) -> str:
+    """Format text as a CommonMark inline code span without backslash escaping."""
+    flattened = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    longest_run = max((len(m.group(0)) for m in re.finditer(r"`+", flattened)), default=0)
+    fence = "`" * (longest_run + 1)
+    needs_padding = (
+        flattened.startswith("`")
+        or flattened.endswith("`")
+        or (flattened.startswith(" ") and flattened.endswith(" ") and flattened.strip() != "")
+    )
+    if needs_padding:
+        return f"{fence} {flattened} {fence}"
+    return f"{fence}{flattened}{fence}"
 
 
 def classify_path(path: str) -> str:
@@ -288,6 +306,11 @@ def validate_pr_record(raw: Any, index: int) -> dict[str, Any]:
     if not isinstance(mergeable, str) or not mergeable.strip():
         raise ManifestError(f"PR #{number}: 'mergeable' must be a non-empty string, got {mergeable!r}")
     mergeable_norm = mergeable.strip().upper()
+    if mergeable_norm not in VALID_MERGEABLE:
+        allowed = ", ".join(sorted(VALID_MERGEABLE))
+        raise ManifestError(
+            f"PR #{number}: 'mergeable' must be one of {allowed}, got {mergeable!r}"
+        )
 
     primary_lane, matched_lanes = classify_pr_lanes(norm_files)
     return {
@@ -391,7 +414,10 @@ def normalize_gh_prs(raw_data: Any) -> list[dict[str, Any]]:
                 raise ManifestError(f"gh PR {item['number']}: invalid file entry {f_entry!r}")
         ci_pass, ci_fail, ci_pend = _parse_gh_rollup(item.get("statusCheckRollup"))
         mergeable = item.get("mergeable")
-        mergeable_str = "UNKNOWN" if mergeable is None else mergeable
+        if mergeable is None or (isinstance(mergeable, str) and not mergeable.strip()):
+            mergeable_str = "UNKNOWN"
+        else:
+            mergeable_str = mergeable
         converted.append(
             {
                 "number": item["number"],
@@ -660,8 +686,8 @@ def render_markdown(manifest: dict[str, Any]) -> str:
     lines: list[str] = [
         "# x17 Conflict-Free Merge Micro-Train & Soak Manifest",
         "",
-        f"- **Schema:** `{manifest['schema']}`",
-        f"- **Source:** `{escape_markdown(manifest['source'])}`",
+        f"- **Schema:** {_markdown_code_span(manifest['schema'])}",
+        f"- **Source:** {_markdown_code_span(manifest['source'])}",
         f"- **Require all green (`ci_pend == 0`):** `{str(manifest['require_all_green']).lower()}`",
         (
             f"- **Totals:** {s['total_prs']} PR(s) | {s['eligible_prs']} eligible | "
@@ -706,10 +732,11 @@ def render_markdown(manifest: dict[str, Any]) -> str:
         lines.append("| ---: | --- | --- | --- | --- |")
         for pr in manifest["excluded"]:
             safe_title = escape_markdown(pr["title"])
+            safe_mergeable = escape_markdown(str(pr["mergeable"]))
             ci_text = f"{pr['ci_pass']}/{pr['ci_fail']}/{pr['ci_pend']}"
             reasons = escape_markdown(", ".join(pr["reasons"]))
             lines.append(
-                f"| #{pr['number']} | {safe_title} | `{pr['mergeable']}` | {ci_text} | {reasons} |"
+                f"| #{pr['number']} | {safe_title} | {safe_mergeable} | {ci_text} | {reasons} |"
             )
         lines.append("")
 
@@ -786,7 +813,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             rendered = json.dumps(manifest, indent=2, sort_keys=False) + "\n"
 
-        if args.output:
+        if args.output is not None:
+            if not args.output.strip():
+                raise ManifestError("--output path must not be empty or whitespace")
             out_path = Path(args.output)
             try:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
