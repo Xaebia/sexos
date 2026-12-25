@@ -38,6 +38,25 @@ fn log(line: &str) {
     sex_std::record(&format!("{line} app=fernbank"));
 }
 
+/// How fast this core is right now: 40 pieces of 100,000 steps that each wait for the one
+/// before (one core cycle a step), timed in TSC cycles. The quickest piece gives the clock,
+/// the sum over the quickest says how much of the time others had this core.
+fn core_speed() -> String {
+    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let core_at = |i: u32| sex_pdx::mesh_stats::core(i).map_or(0, |c| c.running);
+    let (mut best, mut worst, all) = (u64::MAX, 0, tsc());
+    for _ in 0..40 {
+        let from = tsc();
+        // SAFETY: only counts down a register.
+        unsafe { core::arch::asm!("2:", "dec {n}", "jnz 2b", n = inout(reg) 100_000u64 => _, options(nomem, nostack)) };
+        let took = tsc() - from;
+        (best, worst) = (best.min(took), worst.max(took));
+    }
+    let all = tsc() - all;
+    let busy: Vec<String> = (0..16).map(|i| core_at(i).to_string()).collect();
+    format!("[fpkit.core] best={best} worst={worst} all={all} cores={}", busy.join(","))
+}
+
 /// Where the run is, for the watch thread: an index into `STAGES`.
 static STAGE: AtomicUsize = AtomicUsize::new(0);
 const STAGES: [&str; 6] = ["start", "nvk", "window", "engine-load", "playing", "closing"];
@@ -218,6 +237,39 @@ fn main() {
             started.elapsed().as_secs()));
     });
 
+    // A second one that looks often: when the picture stands still, it says which step the
+    // frame is in and what every core runs. `late_ms` is how long this thread itself was
+    // kept waiting beyond its sleep.
+    let _ = std::thread::Builder::new().name("fpkit-freeze".into()).spawn(|| {
+        use foreplay_showcase::steps;
+        let mut seen = (0, (0, 0));
+        let mut since = Instant::now();
+        let mut said = 0u32;
+        loop {
+            let asleep = Instant::now();
+            std::thread::sleep(Duration::from_millis(50));
+            let late_ms = asleep.elapsed().as_millis().saturating_sub(50);
+            let now = (FRAMES.load(Relaxed), steps::parts());
+            if now != seen || now.0 == 0 {
+                if said > 0 {
+                    log(&format!("[fpkit.freeze] over n={} after {}ms", now.0, since.elapsed().as_millis()));
+                }
+                (seen, since, said) = (now, Instant::now(), 0);
+                continue;
+            }
+            let still = since.elapsed().as_millis() as u32;
+            if still >= 300 << said && said < 5 {
+                said += 1;
+                let cores: Vec<String> = (0..32)
+                    .map_while(sex_pdx::mesh_stats::core)
+                    .map(|c| c.running.to_string())
+                    .collect();
+                log(&format!("[fpkit.freeze] n={} still={still}ms step={} parts={:?} late_ms={late_ms} cores={}",
+                    now.0, steps::now(), now.1, cores.join(",")));
+            }
+        }
+    });
+
     if cfg!(not(feature = "nvk")) {
         log("[fpkit.novulkan] this build has no Vulkan driver (build with --features nvk)");
         show_message(&[
@@ -341,7 +393,7 @@ fn main() {
         }
         n += 1;
         FRAMES.store(n, Relaxed);
-        if n <= 4 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
+        if n <= 4 || dt > 0.5 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
             let ticks = ((session.time() - t_before) * 120.0).round() as u32;
             log(&format!(
                 "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1} events_ms={events_ms:.1} audio_ms={audio_ms:.1}",
@@ -354,6 +406,7 @@ fn main() {
             // the renderer's split, on its own line (long lines get cut in the log)
             log(&format!("[fpkit.time] n={n} {}", session.timing()));
             log(&format!("[fpkit.gpu] n={n} {}", session.gpu_times()));
+            log(&format!("{} n={n}", core_speed()));
         }
         // the log may have rolled past the start by now, so what it did comes again here
         if n == 60 {
