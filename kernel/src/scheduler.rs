@@ -648,7 +648,7 @@ impl Scheduler {
     /// cores `2..2+spare`, preserving pinned services and avoiding priority inversion when
     /// this core runs an interactive or deadline task. It takes only from a core whose tasks
     /// keep using their whole slices: threads that wait or yield get their turns there soon,
-    /// and spread out they only heat the chip (x17: Doom lost 14 %). An idle core also takes
+    /// and spread out they only keep more cores awake. An idle core also takes
     /// a last task and becomes its home, so two busy threads part for good.
     fn attempt_steal(&self) -> *mut Task {
         let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);

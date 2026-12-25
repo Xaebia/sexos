@@ -39,7 +39,7 @@ Three rules together kept two busy threads on the core where they began:
 rule and a whole core each with the new one.
 
 x17, first version (8959ba6b2, v656), which took a last task at once: Fernbank's 1,200 frames
-took 59 s instead of 94 and no frame stood still for 300 ms. Doom started as fast as before,
-then fell to 285-295 fps instead of 326-341 once the processor was at 100 C. That its threads
-heated more cores is a guess; the count of eight is there because of it. x17 run of this
+took 59 s instead of 94 and no frame stood still for 300 ms. Doom's first two runs after the
+start fell to 285-295 fps when hot; four later runs on the same system held 342-349, as
+before the change. The cause of the two slow runs is not known. x17 run of this
 version: pending. Which second thread is busy in Fernbank is not known.
