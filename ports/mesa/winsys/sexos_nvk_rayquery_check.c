@@ -402,8 +402,33 @@ static void bind_tlas(VkDevice device, VkDescriptorSet set, VkAccelerationStruct
  * from (1, 3.6, -1). Expected t 3.6, primitive 0, custom index 7. */
 #define SMOKE_CUSTOM_INDEX 7
 
-int main(void)
+/* SexOS has no environment for programs started by `run`, so the check
+ * takes `--env NAME=value` (or a bare NAME=value) and sets it before the
+ * Vulkan instance exists: `run nvk_sexos_rayquery_check --env NVK_RT_CORES=1`.
+ */
+static void take_env_args(int argc, char **argv)
 {
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--env") == 0 && i + 1 < argc)
+            arg = argv[++i];
+        const char *eq = strchr(arg, '=');
+        if (eq == NULL || eq == arg)
+            continue;
+        char name[64];
+        size_t len = (size_t)(eq - arg);
+        if (len >= sizeof(name))
+            continue;
+        memcpy(name, arg, len);
+        name[len] = 0;
+        setenv(name, eq + 1, 1);
+        printf("[nvk.rayquery] env %s=%s\n", name, eq + 1);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    take_env_args(argc, argv);
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "nvk-rayquery-check",
