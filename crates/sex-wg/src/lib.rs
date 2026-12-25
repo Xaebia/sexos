@@ -106,69 +106,117 @@ fn dh(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32], Error> {
     // An all-zero result means a low-order point: refuse it.
     if s == [0; 32] { Err(Error::Authentication) } else { Ok(s) }
 }
+#[inline]
 fn nonce(counter: u64) -> [u8; 12] { let mut n = [0u8; 12]; n[4..].copy_from_slice(&counter.to_le_bytes()); n }
-fn seal(key: &[u8; 32], counter: u64, plain: &[u8], ad: &[u8]) -> Vec<u8> {
-    let mut buf = plain.to_vec();
-    let tag = ChaCha20Poly1305::new(key.into()).encrypt_in_place_detached(&nonce(counter).into(), ad, &mut buf).expect("length");
-    buf.extend_from_slice(&tag);
-    buf
+fn seal_in_place(key: &[u8; 32], counter: u64, buf: &mut [u8], ad: &[u8]) -> Result<[u8; 16], Error> {
+    let tag = ChaCha20Poly1305::new(key.into())
+        .encrypt_in_place_detached(&nonce(counter).into(), ad, buf)
+        .map_err(|_| Error::Malformed)?;
+    Ok(tag.into())
 }
-fn open(key: &[u8; 32], counter: u64, sealed: &[u8], ad: &[u8]) -> Result<Vec<u8>, Error> {
-    if sealed.len() < 16 { return Err(Error::Malformed); }
-    let (c, tag) = sealed.split_at(sealed.len() - 16);
-    let mut buf = c.to_vec();
-    ChaCha20Poly1305::new(key.into()).decrypt_in_place_detached(&nonce(counter).into(), ad, &mut buf, tag.into()).map_err(|_| Error::Authentication)?;
-    Ok(buf)
+fn open_in_place(key: &[u8; 32], counter: u64, buf: &mut [u8], tag: &[u8; 16], ad: &[u8]) -> Result<(), Error> {
+    ChaCha20Poly1305::new(key.into())
+        .decrypt_in_place_detached(&nonce(counter).into(), ad, buf, tag.into())
+        .map_err(|_| Error::Authentication)
 }
 fn mix(h: &[u8; 32], data: &[u8]) -> [u8; 32] { hash(&[h, data]) }
 
 /// A sliding window of the last 2048 counters seen (RFC 6479's idea, as WireGuard uses).
-struct Window { top: u64, bits: [u64; 32], any: bool }
+/// Uses 64 words (4096-bit ring) so advancing across a 64-bit word boundary never aliases
+/// or clears live bits still within the 2048-counter window.
+struct Window { top: u64, bits: [u64; Self::WORDS], any: bool }
 impl Window {
     const SIZE: u64 = 2048;
-    fn new() -> Self { Self { top: 0, bits: [0; 32], any: false } }
-    fn check(&self, n: u64) -> bool {
-        if !self.any || n > self.top { return n < REJECT_AFTER_MESSAGES; }
+    const WORDS: usize = 64;
+    const MASK: usize = Self::WORDS - 1;
+    fn new() -> Self { Self { top: 0, bits: [0; Self::WORDS], any: false } }
+    fn check(&self, n: u64, limit: u64) -> bool {
+        if n >= limit { return false; }
+        if !self.any || n > self.top { return true; }
         if self.top - n >= Self::SIZE { return false; }
-        self.bits[((n / 64) % 32) as usize] & (1 << (n % 64)) == 0
+        self.bits[((n >> 6) as usize) & Self::MASK] & (1u64 << (n & 63)) == 0
     }
     fn set(&mut self, n: u64) {
         if !self.any || n > self.top {
-            let from = if self.any { self.top / 64 + 1 } else { n / 64 };
-            let to = n / 64;
-            // Clear the words the window slid over.
-            if to >= from { for w in from..=to.min(from + 32) { self.bits[(w % 32) as usize] = 0; } }
+            let to = n >> 6;
+            if self.any {
+                let from = (self.top >> 6) + 1;
+                if to >= from {
+                    if to - from >= Self::WORDS as u64 {
+                        self.bits = [0; Self::WORDS];
+                    } else {
+                        for w in from..=to {
+                            self.bits[(w as usize) & Self::MASK] = 0;
+                        }
+                    }
+                }
+            } else {
+                self.bits = [0; Self::WORDS];
+            }
             self.top = n;
             self.any = true;
         }
-        self.bits[((n / 64) % 32) as usize] |= 1 << (n % 64);
+        self.bits[((n >> 6) as usize) & Self::MASK] |= 1u64 << (n & 63);
     }
 }
 
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-struct Session { ours: u32, theirs: u32, send: [u8; 32], recv: [u8; 32], counter: u64, window: Window, born: u64, initiator: bool, confirmed: bool }
+struct Session {
+    ours: u32,
+    theirs: u32,
+    /// Pre-keyed AEAD ciphers (ChaCha20Poly1305 implements ZeroizeOnDrop).
+    send_cipher: ChaCha20Poly1305,
+    recv_cipher: ChaCha20Poly1305,
+    counter: u64,
+    window: Window,
+    born: u64,
+    initiator: bool,
+    confirmed: bool,
+}
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.send);
-        zeroize_bytes(&mut self.recv);
+impl Session {
+    fn new(
+        ours: u32,
+        theirs: u32,
+        mut send: [u8; 32],
+        mut recv: [u8; 32],
+        born: u64,
+        initiator: bool,
+        confirmed: bool,
+    ) -> Self {
+        let send_cipher = ChaCha20Poly1305::new((&send).into());
+        let recv_cipher = ChaCha20Poly1305::new((&recv).into());
+        zeroize_bytes(&mut send);
+        zeroize_bytes(&mut recv);
+        Self {
+            ours,
+            theirs,
+            send_cipher,
+            recv_cipher,
+            counter: 0,
+            window: Window::new(),
+            born,
+            initiator,
+            confirmed,
+        }
     }
 }
 
 /// A handshake we started and await the answer to.
-struct Pending { index: u32, ephemeral: [u8; 32], hash: [u8; 32], chain: [u8; 32], sent_at: u64 }
+struct Pending { index: u32, ephemeral: [u8; 32], hash: [u8; 32], chain: [u8; 32], mac1: [u8; 16], sent_at: u64 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.ephemeral);
         zeroize_bytes(&mut self.hash);
         zeroize_bytes(&mut self.chain);
+        zeroize_bytes(&mut self.mac1);
     }
 }
 
@@ -177,11 +225,11 @@ pub struct Tunnel {
     public: [u8; 32],
     peer: [u8; 32],
     psk: [u8; 32],
-    /// The peer's MAC keys: mac1 key for messages to it, cookie key for its cookies.
+    /// The peer's MAC keys: mac1 key for messages to it, pre-keyed cookie cipher for its cookies.
     peer_mac1: [u8; 32],
-    peer_cookie_key: [u8; 32],
+    peer_cookie_cipher: XChaCha20Poly1305,
     our_mac1: [u8; 32],
-    our_cookie_key: [u8; 32],
+    our_cookie_cipher: XChaCha20Poly1305,
     pending: Option<Pending>,
     current: Option<Session>,
     previous: Option<Session>,
@@ -190,7 +238,6 @@ pub struct Tunnel {
     /// The newest initiation timestamp taken from the peer (replay protection).
     last_timestamp: [u8; 12],
     cookie: Option<([u8; 16], u64)>,
-    last_mac1: [u8; 16],
     /// Timers: first attempt of the current handshake run, last data sent and received.
     attempt_began: Option<u64>,
     last_sent: u64,
@@ -207,6 +254,9 @@ impl Drop for Tunnel {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.private);
         zeroize_bytes(&mut self.psk);
+        if let Some((ref mut c, _)) = self.cookie {
+            zeroize_bytes(c);
+        }
     }
 }
 
@@ -215,11 +265,15 @@ impl Tunnel {
     /// optional preshared key.
     pub fn new(private: [u8; 32], peer: [u8; 32], psk: Option<[u8; 32]>) -> Self {
         let public = public_key(&private);
+        let peer_cookie_key = hash(&[LABEL_COOKIE, &peer]);
+        let our_cookie_key = hash(&[LABEL_COOKIE, &public]);
         Self {
             private, public, peer, psk: psk.unwrap_or([0; 32]),
-            peer_mac1: hash(&[LABEL_MAC1, &peer]), peer_cookie_key: hash(&[LABEL_COOKIE, &peer]),
-            our_mac1: hash(&[LABEL_MAC1, &public]), our_cookie_key: hash(&[LABEL_COOKIE, &public]),
-            pending: None, current: None, previous: None, next: None, last_timestamp: [0; 12], cookie: None, last_mac1: [0; 16],
+            peer_mac1: hash(&[LABEL_MAC1, &peer]),
+            peer_cookie_cipher: XChaCha20Poly1305::new((&peer_cookie_key).into()),
+            our_mac1: hash(&[LABEL_MAC1, &public]),
+            our_cookie_cipher: XChaCha20Poly1305::new((&our_cookie_key).into()),
+            pending: None, current: None, previous: None, next: None, last_timestamp: [0; 12], cookie: None,
             attempt_began: None, last_sent: 0, last_received: 0, persistent_keepalive: None,
             rekey_policy: RekeyPolicy::default(),
             allowed_ips: None,
@@ -233,7 +287,14 @@ impl Tunnel {
     /// Sends a keepalive at least this often while idle (for NAT), in seconds.
     pub fn set_persistent_keepalive(&mut self, seconds: Option<u16>) { self.persistent_keepalive = seconds.map(|s| s as u64 * 1000); }
     /// Configure session key rotation thresholds (clamped to WireGuard spec ceilings).
-    pub fn set_rekey_policy(&mut self, policy: RekeyPolicy) { self.rekey_policy = policy; }
+    pub fn set_rekey_policy(&mut self, policy: RekeyPolicy) {
+        self.rekey_policy = RekeyPolicy::new(
+            policy.rekey_after_time,
+            policy.reject_after_time,
+            policy.rekey_after_messages,
+            policy.reject_after_messages,
+        );
+    }
     pub fn rekey_policy(&self) -> RekeyPolicy { self.rekey_policy }
     /// Configure AllowedIPs CIDR enforcement on inbound source and outbound destination IPs.
     pub fn set_allowed_ips(&mut self, allowed: Option<AllowedIps>) { self.allowed_ips = allowed; }
@@ -244,7 +305,13 @@ impl Tunnel {
     pub fn roaming_count(&self) -> u64 { self.roaming_count }
     pub fn set_roaming_policy(&mut self, policy: RoamingPolicy) { self.roaming_policy = policy; }
     /// A session is up and may carry packets.
-    pub fn up(&self, now: u64) -> bool { self.current.as_ref().is_some_and(|s| now.saturating_sub(s.born) < self.rekey_policy.reject_after_time && (s.initiator || s.confirmed)) }
+    pub fn up(&self, now: u64) -> bool {
+        let reject_time = self.rekey_policy.reject_after_time.min(REJECT_AFTER_TIME);
+        let reject_msgs = self.rekey_policy.reject_after_messages.min(REJECT_AFTER_MESSAGES);
+        self.current.as_ref().is_some_and(|s| {
+            now.saturating_sub(s.born) < reject_time && s.counter < reject_msgs && (s.initiator || s.confirmed)
+        })
+    }
     /// Returns true if the active session has reached its rekey time or message threshold
     /// and no handshake is currently in flight.
     pub fn needs_rekey(&self, now: u64) -> bool {
@@ -276,13 +343,13 @@ impl Tunnel {
         })
     }
 
-    fn macs(&mut self, msg: &mut [u8], now: u64) {
+    fn macs(&mut self, msg: &mut [u8], now: u64) -> [u8; 16] {
         let n = msg.len();
         let m1 = mac(&self.peer_mac1, &msg[..n - 32]);
         msg[n - 32..n - 16].copy_from_slice(&m1);
-        self.last_mac1 = m1;
         let m2 = match self.cookie { Some((c, at)) if now.saturating_sub(at) < COOKIE_LIFETIME => mac(&c, &msg[..n - 16]), _ => [0; 16] };
         msg[n - 16..].copy_from_slice(&m2);
+        m1
     }
 
     /// A handshake initiation. `ephemeral` is 32 fresh random bytes, `index` a fresh
@@ -299,16 +366,24 @@ impl Tunnel {
         msg[8..40].copy_from_slice(&e_pub);
         // A peer key that is a low-order point makes the DH zero: the message then
         // carries garbage the peer refuses, which is all such a misconfiguration deserves.
-        let [c, k] = kdf::<2>(&c, &dh(&ephemeral, &self.peer).unwrap_or([0; 32]));
-        let s = seal(&k, 0, &self.public, &h);
-        msg[40..88].copy_from_slice(&s);
-        let h = mix(&h, &s);
-        let [c, k] = kdf::<2>(&c, &dh(&self.private, &self.peer).unwrap_or([0; 32]));
-        let t = seal(&k, 0, &timestamp, &h);
-        msg[88..116].copy_from_slice(&t);
-        let h = mix(&h, &t);
-        self.macs(&mut msg, now);
-        self.pending = Some(Pending { index, ephemeral, hash: h, chain: c, sent_at: now });
+        let mut dh_ep = dh(&ephemeral, &self.peer).unwrap_or([0; 32]);
+        let [c, mut k] = kdf::<2>(&c, &dh_ep);
+        zeroize_bytes(&mut dh_ep);
+        msg[40..72].copy_from_slice(&self.public);
+        let tag_s = seal_in_place(&k, 0, &mut msg[40..72], &h).expect("fixed 32-byte plaintext");
+        zeroize_bytes(&mut k);
+        msg[72..88].copy_from_slice(&tag_s);
+        let h = mix(&h, &msg[40..88]);
+        let mut dh_sp = dh(&self.private, &self.peer).unwrap_or([0; 32]);
+        let [c, mut k] = kdf::<2>(&c, &dh_sp);
+        zeroize_bytes(&mut dh_sp);
+        msg[88..100].copy_from_slice(&timestamp);
+        let tag_t = seal_in_place(&k, 0, &mut msg[88..100], &h).expect("fixed 12-byte plaintext");
+        zeroize_bytes(&mut k);
+        msg[100..116].copy_from_slice(&tag_t);
+        let h = mix(&h, &msg[88..116]);
+        let mac1 = self.macs(&mut msg, now);
+        self.pending = Some(Pending { index, ephemeral, hash: h, chain: c, mac1, sent_at: now });
         if self.attempt_began.is_none() { self.attempt_began = Some(now); }
         self.last_sent = now;
         msg
@@ -325,18 +400,26 @@ impl Tunnel {
                 }
             }
         }
-        let reject_time = self.rekey_policy.reject_after_time;
-        let reject_msgs = self.rekey_policy.reject_after_messages;
+        let reject_time = self.rekey_policy.reject_after_time.min(REJECT_AFTER_TIME);
+        let reject_msgs = self.rekey_policy.reject_after_messages.min(REJECT_AFTER_MESSAGES);
         let s = self.current.as_mut().filter(|s| now.saturating_sub(s.born) < reject_time && s.counter < reject_msgs).ok_or(Error::NoSession)?;
         // The responder may not send until the initiator's first data confirms the keys.
         if !s.initiator && !s.confirmed { return Err(Error::NoSession); }
-        let mut msg = Vec::with_capacity(DATA_HEADER + packet.len() + 32);
+        let padded_len = packet.len().checked_add(15).map(|n| n & !15).ok_or(Error::Malformed)?;
+        let total_len = DATA_HEADER
+            .checked_add(padded_len)
+            .and_then(|n| n.checked_add(16))
+            .ok_or(Error::Malformed)?;
+        let mut msg = Vec::with_capacity(total_len);
         msg.extend_from_slice(&[4, 0, 0, 0]);
         msg.extend_from_slice(&s.theirs.to_le_bytes());
         msg.extend_from_slice(&s.counter.to_le_bytes());
-        let mut padded = packet.to_vec();
-        padded.resize(packet.len().div_ceil(16) * 16, 0);
-        msg.extend(seal(&s.send, s.counter, &padded, &[]));
+        msg.extend_from_slice(packet);
+        msg.resize(DATA_HEADER + padded_len, 0);
+        let tag = s.send_cipher
+            .encrypt_in_place_detached(&nonce(s.counter).into(), &[], &mut msg[DATA_HEADER..])
+            .map_err(|_| Error::Malformed)?;
+        msg.extend_from_slice(&tag);
         s.counter += 1;
         self.last_sent = now;
         Ok(msg)
@@ -405,13 +488,26 @@ impl Tunnel {
         let e_i: [u8; 32] = msg[8..40].try_into().unwrap();
         let [c] = kdf::<1>(&c, &e_i);
         let h = mix(&h, &e_i);
-        let [c, k] = kdf::<2>(&c, &dh(&self.private, &e_i)?);
-        let s = open(&k, 0, &msg[40..88], &h)?;
+        let mut dh_se = dh(&self.private, &e_i)?;
+        let [c, mut k] = kdf::<2>(&c, &dh_se);
+        zeroize_bytes(&mut dh_se);
+        let mut s = [0u8; 32];
+        s.copy_from_slice(&msg[40..72]);
+        let tag_s: [u8; 16] = msg[72..88].try_into().unwrap();
+        let res_s = open_in_place(&k, 0, &mut s, &tag_s, &h);
+        zeroize_bytes(&mut k);
+        res_s?;
         if s != self.peer { return Err(Error::WrongPeer); }
         let h = mix(&h, &msg[40..88]);
-        let [c, k] = kdf::<2>(&c, &dh(&self.private, &self.peer)?);
-        let t = open(&k, 0, &msg[88..116], &h)?;
-        let t: [u8; 12] = t.try_into().map_err(|_| Error::Malformed)?;
+        let mut dh_ss = dh(&self.private, &self.peer)?;
+        let [c, mut k] = kdf::<2>(&c, &dh_ss);
+        zeroize_bytes(&mut dh_ss);
+        let mut t = [0u8; 12];
+        t.copy_from_slice(&msg[88..100]);
+        let tag_t: [u8; 16] = msg[100..116].try_into().unwrap();
+        let res_t = open_in_place(&k, 0, &mut t, &tag_t, &h);
+        zeroize_bytes(&mut k);
+        res_t?;
         // TAI64N compares as big-endian bytes; an old or repeated one is a replay.
         if t <= self.last_timestamp { return Err(Error::Replay); }
         self.last_timestamp = t;
@@ -431,17 +527,31 @@ impl Tunnel {
         out[12..44].copy_from_slice(&e_r);
         let [c] = kdf::<1>(&c, &e_r);
         let h = mix(&h, &e_r);
-        let [c] = kdf::<1>(&c, &dh(&eph, &e_i)?);
-        let [c] = kdf::<1>(&c, &dh(&eph, &self.peer)?);
-        let [c, tau, k] = kdf::<3>(&c, &self.psk);
+        let mut dh_ee = match dh(&eph, &e_i) {
+            Ok(v) => v,
+            Err(e) => { zeroize_bytes(&mut eph); return Err(e); }
+        };
+        let [c] = kdf::<1>(&c, &dh_ee);
+        zeroize_bytes(&mut dh_ee);
+        let mut dh_es = match dh(&eph, &self.peer) {
+            Ok(v) => v,
+            Err(e) => { zeroize_bytes(&mut eph); return Err(e); }
+        };
+        zeroize_bytes(&mut eph);
+        let [c] = kdf::<1>(&c, &dh_es);
+        zeroize_bytes(&mut dh_es);
+        let [mut c, mut tau, mut k] = kdf::<3>(&c, &self.psk);
         let h = mix(&h, &tau);
-        let empty = seal(&k, 0, &[], &h);
-        out[44..60].copy_from_slice(&empty);
-        self.macs(&mut out, now);
+        zeroize_bytes(&mut tau);
+        let empty_tag = seal_in_place(&k, 0, &mut [], &h).expect("empty plaintext");
+        zeroize_bytes(&mut k);
+        out[44..60].copy_from_slice(&empty_tag);
+        let _ = self.macs(&mut out, now);
         let [recv, send] = kdf::<2>(&c, &[]);
+        zeroize_bytes(&mut c);
         // Stage the responder session in `next` so an active `current` session keeps
         // carrying traffic with zero blackout until the initiator's first data confirms it.
-        self.next = Some(Session { ours, theirs, send, recv, counter: 0, window: Window::new(), born: now, initiator: false, confirmed: false });
+        self.next = Some(Session::new(ours, theirs, send, recv, now, false, false));
         self.last_sent = now;
         self.last_received = now;
         Ok(Received::Reply(out.to_vec()))
@@ -454,18 +564,30 @@ impl Tunnel {
         let e_r: [u8; 32] = msg[12..44].try_into().unwrap();
         let [c] = kdf::<1>(&p.chain, &e_r);
         let h = mix(&p.hash, &e_r);
-        let [c] = kdf::<1>(&c, &dh(&p.ephemeral, &e_r)?);
-        let [c] = kdf::<1>(&c, &dh(&self.private, &e_r)?);
-        let [c, tau, k] = kdf::<3>(&c, &self.psk);
+        let mut dh_ee = dh(&p.ephemeral, &e_r)?;
+        let [c] = kdf::<1>(&c, &dh_ee);
+        zeroize_bytes(&mut dh_ee);
+        let mut dh_se = dh(&self.private, &e_r)?;
+        let [c] = kdf::<1>(&c, &dh_se);
+        zeroize_bytes(&mut dh_se);
+        let [mut c, mut tau, mut k] = kdf::<3>(&c, &self.psk);
         let h = mix(&h, &tau);
-        open(&k, 0, &msg[44..60], &h)?;
+        zeroize_bytes(&mut tau);
+        let tag: [u8; 16] = msg[44..60].try_into().unwrap();
+        let open_res = open_in_place(&k, 0, &mut [], &tag, &h);
+        zeroize_bytes(&mut k);
+        if let Err(e) = open_res {
+            zeroize_bytes(&mut c);
+            return Err(e);
+        }
         let [send, recv] = kdf::<2>(&c, &[]);
+        zeroize_bytes(&mut c);
         let theirs = u32::from_le_bytes(msg[4..8].try_into().unwrap());
         let ours = p.index;
         self.pending = None;
         self.attempt_began = None;
         self.previous = self.current.take();
-        self.current = Some(Session { ours, theirs, send, recv, counter: 0, window: Window::new(), born: now, initiator: true, confirmed: true });
+        self.current = Some(Session::new(ours, theirs, send, recv, now, true, true));
         self.last_received = now;
         // A keepalive confirms the session to the responder, which may not send before.
         let k = self.send(now, &[])?;
@@ -475,11 +597,15 @@ impl Tunnel {
     fn take_cookie(&mut self, now: u64, msg: &[u8]) -> Result<Received, Error> {
         let p = self.pending.as_ref().ok_or(Error::UnknownIndex)?;
         if u32::from_le_bytes(msg[4..8].try_into().unwrap()) != p.index { return Err(Error::UnknownIndex); }
-        let mut c = msg[32..48].to_vec();
+        let mut c: [u8; 16] = msg[32..48].try_into().unwrap();
         let tag: [u8; 16] = msg[48..64].try_into().unwrap();
-        XChaCha20Poly1305::new((&self.peer_cookie_key).into())
-            .decrypt_in_place_detached(msg[8..32].into(), &self.last_mac1, &mut c, (&tag).into()).map_err(|_| Error::Authentication)?;
-        self.cookie = Some((c.try_into().unwrap(), now));
+        self.peer_cookie_cipher
+            .decrypt_in_place_detached(msg[8..32].into(), &p.mac1, &mut c, (&tag).into())
+            .map_err(|_| Error::Authentication)?;
+        if let Some((ref mut old, _)) = self.cookie {
+            zeroize_bytes(old);
+        }
+        self.cookie = Some((c, now));
         Ok(Received::Cookie)
     }
 
@@ -489,25 +615,28 @@ impl Tunnel {
     pub fn cookie_reply(&self, initiation: &[u8], secret: &[u8; 32], source: &[u8], nonce: [u8; 24]) -> Result<[u8; COOKIE_BYTES], Error> {
         if initiation.len() != INITIATION_BYTES { return Err(Error::Malformed); }
         self.check_mac1(initiation)?;
-        let cookie = mac(secret, source);
+        let mut c = mac(secret, source);
         let mut out = [0u8; COOKIE_BYTES];
         out[0] = 3;
         out[4..8].copy_from_slice(&initiation[4..8]);
         out[8..32].copy_from_slice(&nonce);
-        let mut c = cookie.to_vec();
-        let tag = XChaCha20Poly1305::new((&self.our_cookie_key).into())
-            .encrypt_in_place_detached((&nonce).into(), &initiation[INITIATION_BYTES - 32..INITIATION_BYTES - 16], &mut c).map_err(|_| Error::Malformed)?;
+        let tag = self.our_cookie_cipher
+            .encrypt_in_place_detached((&nonce).into(), &initiation[INITIATION_BYTES - 32..INITIATION_BYTES - 16], &mut c)
+            .map_err(|_| Error::Malformed)?;
         out[32..48].copy_from_slice(&c);
         out[48..64].copy_from_slice(&tag);
+        zeroize_bytes(&mut c);
         Ok(out)
     }
 
     fn data(&mut self, now: u64, msg: &[u8]) -> Result<Received, Error> {
+        if msg.len() < DATA_HEADER + 16 { return Err(Error::Malformed); }
         let index = u32::from_le_bytes(msg[4..8].try_into().unwrap());
         let counter = u64::from_le_bytes(msg[8..16].try_into().unwrap());
-        let reject_time = self.rekey_policy.reject_after_time;
+        let reject_time = self.rekey_policy.reject_after_time.min(REJECT_AFTER_TIME);
+        let reject_msgs = self.rekey_policy.reject_after_messages.min(REJECT_AFTER_MESSAGES);
         let is_next = self.next.as_ref().is_some_and(|s| s.ours == index);
-        let plain = {
+        let mut plain = {
             let s = if is_next {
                 self.next.as_mut().unwrap()
             } else {
@@ -518,12 +647,17 @@ impl Tunnel {
                 }
             };
             if now.saturating_sub(s.born) >= reject_time { return Err(Error::NoSession); }
-            if !s.window.check(counter) { return Err(Error::Replay); }
-            let plain = open(&s.recv, counter, &msg[16..], &[])?;
+            if !s.window.check(counter, reject_msgs) { return Err(Error::Replay); }
+            let (ct, tag) = msg[DATA_HEADER..].split_at(msg.len() - DATA_HEADER - 16);
+            let mut buf = Vec::with_capacity(ct.len());
+            buf.extend_from_slice(ct);
+            s.recv_cipher
+                .decrypt_in_place_detached(&nonce(counter).into(), &[], &mut buf, tag.into())
+                .map_err(|_| Error::Authentication)?;
             s.window.set(counter);
             // The initiator's first data confirms the keys to us, the responder.
             s.confirmed = true;
-            plain
+            buf
         };
         if is_next {
             self.previous = self.current.take();
@@ -533,29 +667,50 @@ impl Tunnel {
         if plain.is_empty() { return Ok(Received::Keepalive); }
         // Cut the padding by the IP header's own length.
         let len = match plain[0] >> 4 {
-            4 if plain.len() >= 20 => u16::from_be_bytes([plain[2], plain[3]]) as usize,
-            6 if plain.len() >= 40 => 40 + u16::from_be_bytes([plain[4], plain[5]]) as usize,
+            4 if plain.len() >= 20 => {
+                let ihl = ((plain[0] & 0x0f) as usize) * 4;
+                let total = u16::from_be_bytes([plain[2], plain[3]]) as usize;
+                if ihl < 20 || total < ihl || total > plain.len() {
+                    return Err(Error::Malformed);
+                }
+                total
+            }
+            6 if plain.len() >= 40 => {
+                let total = 40 + u16::from_be_bytes([plain[4], plain[5]]) as usize;
+                if total > plain.len() {
+                    return Err(Error::Malformed);
+                }
+                total
+            }
             _ => return Err(Error::Malformed),
         };
-        if len > plain.len() { return Err(Error::Malformed); }
-        let packet = &plain[..len];
+        plain.truncate(len);
         if let Some(allowed) = &self.allowed_ips {
-            let (src, _dst) = extract_ip_addrs(packet).map_err(|_| Error::Malformed)?;
+            let (src, _dst) = extract_ip_addrs(&plain).map_err(|_| Error::Malformed)?;
             if !allowed.allows(src) {
                 return Err(Error::AllowedIpDenied);
             }
         }
-        Ok(Received::Packet(packet.to_vec()))
+        Ok(Received::Packet(plain))
     }
 
     /// What the timers want now. Call every so often (each second is plenty).
     pub fn tick(&mut self, now: u64) -> Option<Due> {
-        let reject_time = self.rekey_policy.reject_after_time;
+        let reject_time = self.rekey_policy.reject_after_time.min(REJECT_AFTER_TIME);
         if self.previous.as_ref().is_some_and(|s| now.saturating_sub(s.born) >= reject_time) {
             self.previous = None;
         }
         if self.next.as_ref().is_some_and(|s| now.saturating_sub(s.born) >= reject_time) {
             self.next = None;
+        }
+        if self.current.as_ref().is_some_and(|s| now.saturating_sub(s.born) >= reject_time) {
+            self.current = None;
+        }
+        if self.cookie.is_some_and(|(_, at)| now.saturating_sub(at) >= COOKIE_LIFETIME) {
+            if let Some((ref mut c, _)) = self.cookie {
+                zeroize_bytes(c);
+            }
+            self.cookie = None;
         }
         if let Some(began) = self.attempt_began {
             if now.saturating_sub(began) >= REKEY_ATTEMPT_TIME { self.attempt_began = None; self.pending = None; return Some(Due::GiveUp); }
@@ -564,7 +719,6 @@ impl Tunnel {
         }
         let s = self.current.as_ref()?;
         let age = now.saturating_sub(s.born);
-        if age >= reject_time { self.current = None; return None; }
         // Renew keys before they exceed time or message ceilings.
         if (s.initiator && (age >= self.rekey_policy.rekey_after_time || s.counter >= self.rekey_policy.rekey_after_messages))
             || (!s.initiator && s.confirmed && s.counter >= self.rekey_policy.rekey_after_messages)
@@ -583,7 +737,7 @@ impl Tunnel {
 /// TAI64N for `unix_seconds` and `nanos`: what `initiate` wants as its timestamp.
 pub fn tai64n(unix_seconds: u64, nanos: u32) -> [u8; 12] {
     let mut t = [0u8; 12];
-    t[..8].copy_from_slice(&(0x4000_0000_0000_000a_u64 + unix_seconds).to_be_bytes());
+    t[..8].copy_from_slice(&(0x4000_0000_0000_000a_u64.saturating_add(unix_seconds)).to_be_bytes());
     t[8..].copy_from_slice(&nanos.to_be_bytes());
     t
 }

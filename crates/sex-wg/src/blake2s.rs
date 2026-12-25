@@ -12,6 +12,16 @@ const SIGMA: [[usize; 16]; 10] = [
 
 pub struct State { h: [u32; 8], t: u64, buf: [u8; 64], len: usize, out: usize }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.buf);
+        for w in self.h.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl State {
     pub fn new(out: usize, key: &[u8]) -> Self {
         assert!((1..=32).contains(&out) && key.len() <= 32);
@@ -90,18 +100,25 @@ pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     for p in parts { inner.update(p); }
     let mut ih = [0u8; 32];
     inner.finish(&mut ih);
-    hash(&[&opad, &ih])
+    let out = hash(&[&opad, &ih]);
+    crate::zeroize_bytes(&mut k);
+    crate::zeroize_bytes(&mut ipad);
+    crate::zeroize_bytes(&mut opad);
+    crate::zeroize_bytes(&mut ih);
+    out
 }
 
 /// HKDF with HMAC-BLAKE2s, giving `N` keys (WireGuard's KDF1/2/3).
 pub fn kdf<const N: usize>(key: &[u8; 32], input: &[u8]) -> [[u8; 32]; N] {
-    let t0 = hmac(key, &[input]);
+    let mut t0 = hmac(key, &[input]);
     let mut out = [[0u8; 32]; N];
     let mut prev: [u8; 32] = [0; 32];
     for i in 0..N {
         prev = if i == 0 { hmac(&t0, &[&[1]]) } else { hmac(&t0, &[&prev, &[i as u8 + 1]]) };
         out[i] = prev;
     }
+    crate::zeroize_bytes(&mut t0);
+    crate::zeroize_bytes(&mut prev);
     out
 }
 
