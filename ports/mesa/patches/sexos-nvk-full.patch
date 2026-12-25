@@ -1568,10 +1568,10 @@ index de6d45806b727781a2b855f82c06c9a1545f1279..de31579f72d21f8cfe3c19e6b66aefbe
    subdir('nil')
 diff --git a/src/nouveau/vulkan/bvh/copy.comp b/src/nouveau/vulkan/bvh/copy.comp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b60889ea7e94f83d16436154d970a59039b95348
+index 0000000000000000000000000000000000000000..3fbe6fdba0acad6dda08143d5bf45640fa866bbd
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/copy.comp
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,131 @@
 +/*
 + * Copyright © 2022 Konstantin Seurer
 + * Copyright © 2026 SexOS contributors
@@ -1583,6 +1583,13 @@ index 0000000000000000000000000000000000000000..b60889ea7e94f83d16436154d970a590
 + * address per TLAS instance leaf (instance i = leaf i), then the AS bytes.
 + * Instance leaves keep their BLAS address in their first 8 bytes, so the
 + * invocation that copies that word also reads or patches the handle list.
++ *
++ * The ray tracing cores' tree (NVK_RT_CORES) holds absolute addresses in
++ * two places: the box list of a box node (+16, address >> 3 over 49 bits)
++ * and the BLAS root of an instance leaf (+8). Box lists point into this
++ * structure, so they move with it: a serialized structure holds them
++ * relative to its start. Instance roots point at other structures and are
++ * rebuilt from the handle list when deserializing.
 + */
 +
 +#version 460
@@ -1597,6 +1604,40 @@ index 0000000000000000000000000000000000000000..b60889ea7e94f83d16436154d970a590
 +layout(push_constant) uniform CONSTS {
 +   nvk_copy_args args;
 +};
++
++uint64_t
++ttu_relocate(uint64_t word, uint64_t offset, nvk_bvh_header header, uint64_t src,
++             uint64_t from, uint64_t to, uint64_t handles)
++{
++   if (offset < header.ttu_leaf_offset) {
++      /* Words 4 and 5 of a node of box leaves. */
++      if ((offset - header.ttu_offset) % NVK_TTU_NODE_SIZE != 16 || word == 0)
++         return word;
++      uint32_t w0 = DEREF(REF(uint32_t)(src + offset - 16));
++      if ((w0 & 0xff) != NVK_TTU_KIND_BOXES)
++         return word;
++      uint64_t list = (word & 0xffffffffUL) | (((word >> 32) & 0x1ffffUL) << 32);
++      list = (((list << 3) - from) + to) >> 3;
++      return (word & 0xfffe000000000000UL) | (list & 0xffffffffUL) |
++             (((list >> 32) & 0x1ffffUL) << 32);
++   }
++
++   /* Word pair 2-3 of an instance leaf: its BLAS's TTU root. */
++   if (args.mode != NVK_COPY_MODE_DESERIALIZE || header.instance_count == 0 ||
++       (offset - header.ttu_leaf_offset) % NVK_TTU_INSTANCE_SIZE != 8)
++      return word;
++   uint32_t id = DEREF(REF(uint32_t)(src + offset - 4));
++   if (id == 0 || id > header.instance_count)
++      return word;
++   uint64_t blas = DEREF(INDEX(uint64_t, handles, id - 1));
++   uint64_t root = 0;
++   if (blas != 0) {
++      uint32_t ttu = DEREF(REF(nvk_bvh_header)(blas)).ttu_offset;
++      if (ttu != 0)
++         root = blas + ttu;
++   }
++   return root | (root != 0 ? uint64_t(NVK_TTU_INSTANCE_ROOT_TAG) << 32 : 0);
++}
 +
 +void
 +main(void)
@@ -1635,6 +1676,10 @@ index 0000000000000000000000000000000000000000..b60889ea7e94f83d16436154d970a590
 +      }
 +   }
 +
++   /* Box lists go from 'from'-relative to 'to'-relative addresses. */
++   uint64_t from = args.mode == NVK_COPY_MODE_DESERIALIZE ? 0 : copy_src_addr;
++   uint64_t to = args.mode == NVK_COPY_MODE_SERIALIZE ? 0 : copy_dst_addr;
++
 +   uint64_t leaf_start = header.leaf_offset;
 +   uint64_t leaf_end = leaf_start + uint64_t(header.instance_count) * header.leaf_size;
 +
@@ -1651,6 +1696,9 @@ index 0000000000000000000000000000000000000000..b60889ea7e94f83d16436154d970a590
 +         else
 +            word = DEREF(handle);
 +      }
++
++      if (header.ttu_offset != 0 && offset >= header.ttu_offset)
++         word = ttu_relocate(word, offset, header, copy_src_addr, from, to, handles);
 +
 +      DEREF(REF(uint64_t)(copy_dst_addr + offset)) = word;
 +   }
@@ -1971,10 +2019,10 @@ index 0000000000000000000000000000000000000000..947e83a62589d47e31c69e088deeeeac
 +#endif
 diff --git a/src/nouveau/vulkan/bvh/nvk_bvh.h b/src/nouveau/vulkan/bvh/nvk_bvh.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..5795536aa5d0ba5008f83a118f6a193529cd3691
+index 0000000000000000000000000000000000000000..07ec5da02729f4a4880b0f0deb3ccefb1e6ca002
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/nvk_bvh.h
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +/*
 + * Copyright © 2021 Google
 + * Copyright © 2023 Valve Corporation
@@ -2071,7 +2119,8 @@ index 0000000000000000000000000000000000000000..5795536aa5d0ba5008f83a118f6a1935
 +    * below), or 0 when this structure has none.
 +    */
 +   uint32_t ttu_offset;
-+   uint32_t padding;
++   /* Byte offset of the TTU tree's leaves (after its nodes). */
++   uint32_t ttu_leaf_offset;
 +};
 +
 +#define NVK_BVH_HEADER_SIZE     80
@@ -2585,10 +2634,10 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b6
    'vulkan_nouveau',
    link_whole : [libnvk],
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
-index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..e34a82962469687966045474b92484394227c3bf 100644
+index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..c2e98d2ce1a458664bf43b89640fe2e096b0d3d0 100644
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -1,9 +1,541 @@
+@@ -1,9 +1,542 @@
  /*
 - * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
 + * Copyright © 2024 Valve Corporation
@@ -2875,6 +2924,7 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..e34a82962469687966045474b9248439
 +      },
 +      .leaf_size = bvh_layout.leaf_size,
 +      .ttu_offset = bvh_layout.ttu_offset,
++      .ttu_leaf_offset = bvh_layout.ttu_leaf_offset,
 +   };
 +
 +   const size_t base = offsetof(struct nvk_bvh_header, instance_count);
