@@ -54,12 +54,12 @@ pub fn frame_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let mut sum_sq = 0.0f32;
+    let mut sum_sq = 0.0f64;
     for &s in samples {
-        let v = sanitize_headroom(s);
+        let v = sanitize_headroom(s) as f64;
         sum_sq += v * v;
     }
-    libm::sqrtf(sum_sq / samples.len() as f32)
+    libm::sqrtf((sum_sq / samples.len() as f64) as f32)
 }
 
 /// Computes the normalized zero-crossing rate in `[0.0, 1.0]` for a frame.
@@ -280,13 +280,14 @@ impl AdaptiveJitterBuffer {
         self.target_delay_ms
     }
 
-    /// Number of packets currently buffered awaiting playout.
-    #[inline]
     /// RTP sequence number of the last real frame [`Self::pop_frame`] played.
+    #[inline]
     pub fn last_played_seq(&self) -> Option<u16> {
         self.last_played_seq
     }
 
+    /// Number of packets currently buffered awaiting playout.
+    #[inline]
     pub fn buffered_packets(&self) -> usize {
         self.queue.len()
     }
@@ -324,7 +325,7 @@ impl AdaptiveJitterBuffer {
     fn unwrap_seq(seq: u16, reference: i64) -> i64 {
         let ref_u16 = (reference & 0xFFFF) as u16;
         let delta = seq.wrapping_sub(ref_u16) as i16 as i64;
-        reference + delta
+        reference.wrapping_add(delta)
     }
 
     /// Updates RFC 3550 inter-arrival jitter `J = J + (|D| - J) / 16` and
@@ -339,19 +340,27 @@ impl AdaptiveJitterBuffer {
             let arrival_delta_ms = arrival_ms - prev_arr;
             let transit_diff = libm::fabs(arrival_delta_ms - rtp_delta_ms);
             if transit_diff.is_finite() {
-                self.jitter_ms += (transit_diff - self.jitter_ms) / 16.0;
-                let desired = (self.config.min_delay_ms
-                    + self.config.jitter_multiplier * (self.jitter_ms as f32))
-                    .clamp(self.config.min_delay_ms, self.config.max_delay_ms);
-                // Fast attack on rising jitter, gentle decay on falling jitter.
-                let alpha = if desired > self.target_delay_ms {
-                    0.5
-                } else {
-                    0.05
-                };
-                self.target_delay_ms = (self.target_delay_ms
-                    + alpha * (desired - self.target_delay_ms))
-                    .clamp(self.config.min_delay_ms, self.config.max_delay_ms);
+                // Bound single-packet transit spikes so `jitter_ms` stays finite in f32
+                // while remaining far above any plausible network delay (1e9 ms > 11 days).
+                let bounded_diff = transit_diff.min(1.0e9);
+                self.jitter_ms = (self.jitter_ms + (bounded_diff - self.jitter_ms) / 16.0).max(0.0);
+                // Compute desired target delay in f64 before casting to f32 so
+                // `0.0 * inf` can never produce NaN.
+                let min_d = self.config.min_delay_ms as f64;
+                let max_d = self.config.max_delay_ms as f64;
+                let desired = (min_d + (self.config.jitter_multiplier as f64) * self.jitter_ms)
+                    .clamp(min_d, max_d) as f32;
+                if desired.is_finite() {
+                    // Fast attack on rising jitter, gentle decay on falling jitter.
+                    let alpha = if desired > self.target_delay_ms {
+                        0.5
+                    } else {
+                        0.05
+                    };
+                    self.target_delay_ms = (self.target_delay_ms
+                        + alpha * (desired - self.target_delay_ms))
+                        .clamp(self.config.min_delay_ms, self.config.max_delay_ms);
+                }
             }
         }
         self.prev_rtp_timestamp = Some(timestamp);
@@ -362,27 +371,29 @@ impl AdaptiveJitterBuffer {
     pub fn push(&mut self, packet: AudioPacket) -> PushOutcome {
         self.stats.packets_received += 1;
 
-        let unwrapped = match self.last_rx_seq {
+        // Once playout is active, unwrap against the later of `last_rx_seq` and
+        // `next_playout_seq` so recovery after a long outage (> 32,767 frames)
+        // never permanently wraps behind the playout cursor.
+        let reference = if self.started {
+            match (self.last_rx_seq, self.next_playout_seq) {
+                (Some(r), Some(n)) => Some(r.max(n)),
+                (Some(r), None) => Some(r),
+                (None, Some(n)) => Some(n),
+                (None, None) => None,
+            }
+        } else {
+            self.last_rx_seq
+        };
+        let unwrapped = match reference {
             Some(r) => Self::unwrap_seq(packet.seq, r),
             None => packet.seq as i64,
         };
-        if self.last_rx_seq.is_none_or(|r| unwrapped > r) {
-            self.last_rx_seq = Some(unwrapped);
-        }
 
-        // Discard packets older than the current playout cursor.
-        if let Some(next_seq) = self.next_playout_seq {
-            if self.started && unwrapped < next_seq {
-                self.stats.late_packets_discarded += 1;
-                return PushOutcome::LateDiscarded;
-            }
-            if !self.started && unwrapped < next_seq {
-                // Before playout starts, an earlier out-of-order packet becomes
-                // the new starting sequence number.
-                self.next_playout_seq = Some(unwrapped);
-            }
-        } else {
-            self.next_playout_seq = Some(unwrapped);
+        // Validate late, duplicate, and overflow BEFORE mutating sequence state
+        // so rejected packets can never poison `last_rx_seq` or `next_playout_seq`.
+        if self.started && self.next_playout_seq.is_some_and(|next_seq| unwrapped < next_seq) {
+            self.stats.late_packets_discarded += 1;
+            return PushOutcome::LateDiscarded;
         }
 
         if self.queue.contains_key(&unwrapped) {
@@ -393,6 +404,21 @@ impl AdaptiveJitterBuffer {
         if self.queue.len() >= self.config.max_packets {
             self.stats.overflow_packets_discarded += 1;
             return PushOutcome::OverflowDiscarded;
+        }
+
+        if self.last_rx_seq.is_none_or(|r| unwrapped > r) {
+            self.last_rx_seq = Some(unwrapped);
+        }
+        match self.next_playout_seq {
+            Some(next_seq) if !self.started && unwrapped < next_seq => {
+                // Before playout starts, an earlier out-of-order packet becomes
+                // the new starting sequence number.
+                self.next_playout_seq = Some(unwrapped);
+            }
+            None => {
+                self.next_playout_seq = Some(unwrapped);
+            }
+            _ => {}
         }
 
         // Update RFC 3550 inter-arrival jitter only for accepted, non-duplicate packets.
@@ -425,7 +451,9 @@ impl AdaptiveJitterBuffer {
 
         if !self.started {
             let frame_ms = self.frame_duration_ms().max(1.0);
-            let min_primed_packets = libm::ceilf(self.target_delay_ms / frame_ms).max(1.0) as usize;
+            let min_primed_packets = (libm::ceilf(self.target_delay_ms / frame_ms).max(1.0)
+                as usize)
+                .clamp(1, self.config.max_packets);
             if self.queue.len() < min_primed_packets {
                 self.stats.silence_frames_emitted += 1;
                 self.last_output_sample = 0.0;
@@ -448,7 +476,7 @@ impl AdaptiveJitterBuffer {
         };
 
         // Advance expected playout cursor for the next tick.
-        self.next_playout_seq = Some(seq + 1);
+        self.next_playout_seq = Some(seq.wrapping_add(1));
 
         if let Some(mut samples) = self.queue.remove(&seq) {
             // Smooth recovery crossfade if the previous frame was concealed.
@@ -525,19 +553,21 @@ impl AdaptiveJitterBuffer {
         let tail_start = h_len - window;
         let stride = if window > 120 { 2 } else { 1 };
 
+        let tail = &self.plc_history[tail_start..tail_start + window];
         let mut best_lag = min_lag;
         let mut best_corr = -1.0f32;
 
         let mut lag = min_lag;
         while lag <= max_lag {
             let ref_start = tail_start - lag;
+            let reference = &self.plc_history[ref_start..ref_start + window];
             let mut num = 0.0f32;
             let mut den_a = 0.0f32;
             let mut den_b = 0.0f32;
             let mut i = 0usize;
             while i < window {
-                let a = self.plc_history[tail_start + i];
-                let b = self.plc_history[ref_start + i];
+                let a = tail[i];
+                let b = reference[i];
                 num += a * b;
                 den_a += a * a;
                 den_b += b * b;
@@ -628,6 +658,64 @@ impl Default for NlmsAecConfig {
     }
 }
 
+/// Interval (in samples) between exact resynchronizations of the running
+/// NLMS reference-window energy `||x[n]||^2` to prevent long-term drift.
+const AEC_ENERGY_RESYNC_INTERVAL: usize = 1024;
+
+/// Contiguous slice dot product with 4-way unrolled accumulators so LLVM can
+/// emit packed SIMD FMA instructions without ring-buffer wrap branches.
+#[inline]
+fn dot_product(weights: &[f32], x: &[f32]) -> f32 {
+    let mut w_chunks = weights.chunks_exact(4);
+    let mut x_chunks = x.chunks_exact(4);
+    let (mut acc0, mut acc1, mut acc2, mut acc3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (wc, xc) in w_chunks.by_ref().zip(x_chunks.by_ref()) {
+        acc0 += wc[0] * xc[0];
+        acc1 += wc[1] * xc[1];
+        acc2 += wc[2] * xc[2];
+        acc3 += wc[3] * xc[3];
+    }
+    let mut sum = (acc0 + acc1) + (acc2 + acc3);
+    for (&w, &xi) in w_chunks.remainder().iter().zip(x_chunks.remainder().iter()) {
+        sum += w * xi;
+    }
+    sum
+}
+
+/// Contiguous slice NLMS weight update `w[i] = clamp(w[i] + scale * x[i], -4, 4)`.
+#[inline]
+fn update_weights(weights: &mut [f32], x: &[f32], scale: f32) {
+    // Fast path: because `|w| <= 4.0` and `|xi| <= 4.0`, `w + scale * xi` is
+    // guaranteed finite whenever `|scale| <= 1e30`, allowing branch-free
+    // auto-vectorization.
+    if scale.abs() <= 1.0e30 {
+        let mut w_chunks = weights.chunks_exact_mut(4);
+        let mut x_chunks = x.chunks_exact(4);
+        for (wc, xc) in w_chunks.by_ref().zip(x_chunks.by_ref()) {
+            wc[0] = (wc[0] + scale * xc[0]).clamp(-4.0, 4.0);
+            wc[1] = (wc[1] + scale * xc[1]).clamp(-4.0, 4.0);
+            wc[2] = (wc[2] + scale * xc[2]).clamp(-4.0, 4.0);
+            wc[3] = (wc[3] + scale * xc[3]).clamp(-4.0, 4.0);
+        }
+        for (w, &xi) in w_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(x_chunks.remainder().iter())
+        {
+            *w = (*w + scale * xi).clamp(-4.0, 4.0);
+        }
+    } else {
+        for (w, &xi) in weights.iter_mut().zip(x.iter()) {
+            let updated = *w + scale * xi;
+            *w = if updated.is_finite() {
+                updated.clamp(-4.0, 4.0)
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
 /// Normalized Least-Mean-Squares (NLMS) Acoustic Echo Canceller with
 /// double-talk step-size attenuation.
 ///
@@ -637,9 +725,17 @@ impl Default for NlmsAecConfig {
 /// - `w <- w + (mu_eff / (||x[n]||^2 + eps)) * e[n] * x[n]`
 pub struct NlmsEchoCanceller {
     config: NlmsAecConfig,
+    /// Precomputed `dtd_threshold^2` for sqrt-free double-talk detection.
+    dtd_threshold_sq: f32,
     weights: Vec<f32>,
+    /// Mirrored contiguous delay line of length `2 * filter_len`.
+    /// `&ref_ring[head..head + filter_len]` always holds `[x[n], ..., x[n-L+1]]`
+    /// contiguously with zero wrap-around branches.
     ref_ring: Vec<f32>,
     head: usize,
+    /// Running reference window energy `||x[n]||^2` in `f64` with periodic resync.
+    ref_energy: f64,
+    energy_resync_countdown: usize,
     far_power: f32,
     mic_power: f32,
     err_power: f32,
@@ -680,17 +776,35 @@ impl NlmsEchoCanceller {
         }
 
         let len = config.filter_len;
+        let dtd_threshold_sq = config.dtd_threshold * config.dtd_threshold;
         Self {
             config,
+            dtd_threshold_sq,
             weights: vec![0.0; len],
-            ref_ring: vec![0.0; len],
+            ref_ring: vec![0.0; len.saturating_mul(2)],
             head: 0,
+            ref_energy: 0.0,
+            energy_resync_countdown: AEC_ENERGY_RESYNC_INTERVAL,
             far_power: 0.0,
             mic_power: 0.0,
             err_power: 0.0,
             double_talk_active: false,
             dtd_hold_samples: 0,
         }
+    }
+
+    /// Recomputes `ref_energy` exactly from the active delay-line window.
+    #[inline]
+    fn resync_ref_energy(&mut self) {
+        let len = self.weights.len();
+        let x_slice = &self.ref_ring[self.head..self.head + len];
+        let mut sum = 0.0f64;
+        for &x in x_slice {
+            let xd = x as f64;
+            sum += xd * xd;
+        }
+        self.ref_energy = sum;
+        self.energy_resync_countdown = AEC_ENERGY_RESYNC_INTERVAL;
     }
 
     /// Processes a single pair of `(far_end, mic)` samples and returns the
@@ -700,23 +814,26 @@ impl NlmsEchoCanceller {
         let d = sanitize_headroom(mic);
 
         let len = self.weights.len();
-        self.head = if self.head == 0 { len - 1 } else { self.head - 1 };
-        self.ref_ring[self.head] = x0;
+        let new_head = if self.head == 0 { len - 1 } else { self.head - 1 };
+        let evicted = self.ref_ring[new_head];
+        self.ref_ring[new_head] = x0;
+        self.ref_ring[new_head + len] = x0;
+        self.head = new_head;
 
-        // Compute FIR echo estimate y = w^T x and reference energy ||x||^2.
-        let mut y = 0.0f32;
-        let mut x_energy = 0.0f32;
-        let mut idx = self.head;
-        for &w in &self.weights {
-            let x = self.ref_ring[idx];
-            y += w * x;
-            x_energy += x * x;
-            idx += 1;
-            if idx == len {
-                idx = 0;
-            }
+        // O(1) running energy recurrence with periodic exact resync.
+        let x0_d = x0 as f64;
+        let ev_d = evicted as f64;
+        self.ref_energy += x0_d * x0_d - ev_d * ev_d;
+        self.energy_resync_countdown = self.energy_resync_countdown.saturating_sub(1);
+        if self.energy_resync_countdown == 0 || self.ref_energy < 0.0 || !self.ref_energy.is_finite()
+        {
+            self.resync_ref_energy();
         }
+        let x_energy = self.ref_energy as f32;
 
+        // Compute FIR echo estimate y = w^T x over the contiguous mirrored slice.
+        let x_slice = &self.ref_ring[self.head..self.head + len];
+        let y = dot_product(&self.weights, x_slice);
         let e = sanitize_headroom(d - y);
 
         // Update smoothed power envelopes for double-talk detection & ERLE.
@@ -724,13 +841,22 @@ impl NlmsEchoCanceller {
         self.far_power += PWR_ALPHA * (x0 * x0 - self.far_power);
         self.mic_power += PWR_ALPHA * (d * d - self.mic_power);
         self.err_power += PWR_ALPHA * (e * e - self.err_power);
-
-        let far_rms = libm::sqrtf(self.far_power + EPSILON);
-        let mic_rms = libm::sqrtf(self.mic_power + EPSILON);
+        if self.far_power < 1e-24 {
+            self.far_power = 0.0;
+        }
+        if self.mic_power < 1e-24 {
+            self.mic_power = 0.0;
+        }
+        if self.err_power < 1e-24 {
+            self.err_power = 0.0;
+        }
 
         // Geigel-style energy-ratio double-talk detector with short hold.
+        // Comparing squared powers is algebraically identical to
+        // `sqrt(mic_power + EPS) > dtd_threshold * sqrt(far_power + EPS)`
+        // without calling `sqrtf` twice per sample.
         if self.far_power > self.config.min_far_energy
-            && mic_rms > self.config.dtd_threshold * far_rms
+            && (self.mic_power + EPSILON) > self.dtd_threshold_sq * (self.far_power + EPSILON)
         {
             self.double_talk_active = true;
             self.dtd_hold_samples = len;
@@ -752,19 +878,7 @@ impl NlmsEchoCanceller {
             };
             let scale = (mu_eff * e) / (x_energy + self.config.eps);
             if scale.is_finite() {
-                let mut idx = self.head;
-                for w in &mut self.weights {
-                    let updated = *w + scale * self.ref_ring[idx];
-                    *w = if updated.is_finite() {
-                        updated.clamp(-4.0, 4.0)
-                    } else {
-                        0.0
-                    };
-                    idx += 1;
-                    if idx == len {
-                        idx = 0;
-                    }
-                }
+                update_weights(&mut self.weights, x_slice, scale);
             }
         }
 
@@ -774,8 +888,8 @@ impl NlmsEchoCanceller {
     /// Processes a block of `(far_end, mic)` frames into `out`.
     pub fn process_frame(&mut self, far_end: &[f32], mic: &[f32], out: &mut [f32]) {
         let n = far_end.len().min(mic.len()).min(out.len());
-        for i in 0..n {
-            out[i] = self.process_sample(far_end[i], mic[i]);
+        for ((&f, &m), o) in far_end[..n].iter().zip(&mic[..n]).zip(&mut out[..n]) {
+            *o = self.process_sample(f, m);
         }
     }
 
@@ -809,6 +923,8 @@ impl NlmsEchoCanceller {
             *x = 0.0;
         }
         self.head = 0;
+        self.ref_energy = 0.0;
+        self.energy_resync_countdown = AEC_ENERGY_RESYNC_INTERVAL;
         self.far_power = 0.0;
         self.mic_power = 0.0;
         self.err_power = 0.0;
@@ -897,6 +1013,7 @@ impl VoiceActivityDetector {
         if !config.initial_noise_floor.is_finite() || config.initial_noise_floor < 1e-6 {
             config.initial_noise_floor = 0.005;
         }
+        config.initial_noise_floor = config.initial_noise_floor.min(1.0e6);
         if !config.noise_floor_alpha.is_finite() {
             config.noise_floor_alpha = 0.1;
         }
@@ -1039,6 +1156,7 @@ impl NoiseSuppressor {
         if !config.over_subtraction.is_finite() || config.over_subtraction < 0.0 {
             config.over_subtraction = 1.2;
         }
+        config.over_subtraction = config.over_subtraction.min(1.0e6);
         if !config.attack_alpha.is_finite() {
             config.attack_alpha = 0.6;
         }
@@ -1054,6 +1172,7 @@ impl NoiseSuppressor {
         if !config.initial_noise_floor.is_finite() || config.initial_noise_floor < 1e-6 {
             config.initial_noise_floor = 0.005;
         }
+        config.initial_noise_floor = config.initial_noise_floor.min(1.0e6);
         if !config.silence_snr_threshold.is_finite() || config.silence_snr_threshold < 1.0 {
             config.silence_snr_threshold = 2.0;
         }
@@ -1068,13 +1187,16 @@ impl NoiseSuppressor {
     /// Suppresses background noise in `frame` in-place using an internal
     /// SNR-based silence detector, returning the target smoothed gain applied.
     pub fn process_frame(&mut self, frame: &mut [f32]) -> f32 {
+        if frame.is_empty() {
+            return self.current_gain;
+        }
         let rms = frame_rms(frame);
         let vad = if rms <= self.noise_floor_rms * self.config.silence_snr_threshold {
             VadDecision::Silence
         } else {
             VadDecision::Speech
         };
-        self.process_frame_with_vad(frame, vad)
+        self.process_frame_inner(frame, rms, vad)
     }
 
     /// Suppresses background noise in `frame` in-place using an explicit
@@ -1084,8 +1206,11 @@ impl NoiseSuppressor {
         if frame.is_empty() {
             return self.current_gain;
         }
-
         let rms = frame_rms(frame);
+        self.process_frame_inner(frame, rms, vad)
+    }
+
+    fn process_frame_inner(&mut self, frame: &mut [f32], rms: f32, vad: VadDecision) -> f32 {
 
         // Update noise-floor RMS envelope during silence frames.
         if vad == VadDecision::Silence {
@@ -1697,5 +1822,446 @@ mod tests {
             }
             other => panic!("expected recovered Audio frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nlms_aec_running_energy_matches_exact_window_across_resyncs_and_transients() {
+        let mut aec = NlmsEchoCanceller::with_config(NlmsAecConfig {
+            filter_len: 67, // non-multiple of 4 to test remainder path
+            step_size: 0.5,
+            eps: 1e-4,
+            ..NlmsAecConfig::default()
+        });
+        let mut rng = Prng::new(0xBEEF_1234);
+
+        // Loud burst -> quiet tail -> silence -> loud again, crossing multiple resync intervals.
+        for n in 0..5000usize {
+            let far = if n < 1500 {
+                rng.next_f32() * 3.5
+            } else if n < 2500 {
+                rng.next_f32() * 0.002
+            } else if n < 3500 {
+                0.0
+            } else {
+                rng.next_f32() * 0.8
+            };
+            let mic = far * 0.35;
+            let e = aec.process_sample(far, mic);
+            assert!(e.is_finite());
+
+            // Verify mirrored delay line invariant and running energy accuracy.
+            let len = aec.weights.len();
+            let exact: f64 = aec.ref_ring[aec.head..aec.head + len]
+                .iter()
+                .map(|&x| (x as f64) * (x as f64))
+                .sum();
+            let diff = libm::fabs(aec.ref_energy - exact);
+            assert!(
+                diff < 1e-6,
+                "running energy drifted at sample {n}: running={}, exact={exact}, diff={diff}",
+                aec.ref_energy
+            );
+            assert_eq!(
+                aec.ref_ring[aec.head],
+                aec.ref_ring[aec.head + len],
+                "mirrored delay line invariant violated"
+            );
+        }
+    }
+
+    #[test]
+    fn nlms_aec_handles_extreme_params_and_non_multiple_filter_lengths() {
+        for filter_len in [0usize, 1, 2, 3, 4, 5, 17, 127, 128] {
+            let mut aec = NlmsEchoCanceller::with_config(NlmsAecConfig {
+                filter_len,
+                step_size: f32::NAN,
+                eps: f32::MIN_POSITIVE,
+                dtd_threshold: 1.0e30,
+                dtd_step_attenuation: -5.0,
+                min_far_energy: 0.0,
+            });
+            assert_eq!(aec.weights().len(), filter_len.max(1));
+
+            let inputs = [
+                (0.0, 0.0),
+                (1e-20, 1.0),
+                (f32::NAN, f32::INFINITY),
+                (f32::NEG_INFINITY, -1e38),
+                (0.5, 0.25),
+                (-0.5, -0.25),
+            ];
+            for (far, mic) in inputs {
+                let e = aec.process_sample(far, mic);
+                assert!(e.is_finite(), "non-finite output for filter_len={filter_len}");
+            }
+            assert!(aec.weights().iter().all(|w| w.is_finite() && w.abs() <= 4.0));
+            assert!(aec.erle_db().is_finite());
+
+            aec.reset();
+            assert!(aec.weights().iter().all(|&w| w == 0.0));
+            assert_eq!(aec.ref_energy, 0.0);
+        }
+
+        // Also exercise ultra-small dtd_threshold (squares to 0.0 in f32).
+        let mut aec = NlmsEchoCanceller::with_config(NlmsAecConfig {
+            filter_len: 16,
+            step_size: 2.5,
+            eps: -1.0,
+            dtd_threshold: 1.0e-30,
+            dtd_step_attenuation: f32::INFINITY,
+            min_far_energy: f32::NAN,
+        });
+        for _ in 0..64 {
+            let e = aec.process_sample(0.4, 0.2);
+            assert!(e.is_finite());
+        }
+        assert!(aec.weights().iter().all(|w| w.is_finite()));
+    }
+
+    #[test]
+    fn nlms_aec_processes_multi_second_48khz_audio_cleanly_and_converges() {
+        // 3 seconds at 48 kHz processed in 20 ms (960-sample) frames.
+        const SAMPLE_RATE: usize = 48_000;
+        const SECONDS: usize = 3;
+        const TOTAL_SAMPLES: usize = SAMPLE_RATE * SECONDS;
+        const FRAME_LEN: usize = 960;
+
+        let mut aec = NlmsEchoCanceller::with_config(NlmsAecConfig {
+            filter_len: 128,
+            step_size: 0.6,
+            eps: 1e-4,
+            ..NlmsAecConfig::default()
+        });
+
+        let mut rng = Prng::new(0xC0FF_EE42);
+        let mut far = vec![0.0f32; TOTAL_SAMPLES];
+        for s in &mut far {
+            *s = rng.next_f32() * 0.5;
+        }
+        let mut mic = vec![0.0f32; TOTAL_SAMPLES];
+        for n in 0..TOTAL_SAMPLES {
+            let mut echo = 0.0f32;
+            if n >= 7 {
+                echo += 0.45 * far[n - 7];
+            }
+            if n >= 23 {
+                echo -= 0.22 * far[n - 23];
+            }
+            if n >= 61 {
+                echo += 0.11 * far[n - 61];
+            }
+            mic[n] = echo;
+        }
+
+        let mut out = vec![0.0f32; FRAME_LEN];
+        let mut mic_tail_sq = 0.0f64;
+        let mut err_tail_sq = 0.0f64;
+
+        for start in (0..TOTAL_SAMPLES).step_by(FRAME_LEN) {
+            let end = (start + FRAME_LEN).min(TOTAL_SAMPLES);
+            let n = end - start;
+            aec.process_frame(&far[start..end], &mic[start..end], &mut out[..n]);
+            if start >= TOTAL_SAMPLES - SAMPLE_RATE {
+                for i in 0..n {
+                    let m = mic[start + i] as f64;
+                    let e = out[i] as f64;
+                    assert!(e.is_finite());
+                    mic_tail_sq += m * m;
+                    err_tail_sq += e * e;
+                }
+            }
+        }
+
+        let erle_db = 10.0 * libm::log10((mic_tail_sq + 1e-12) / (err_tail_sq + 1e-12));
+        assert!(
+            erle_db >= 20.0,
+            "expected >= 20 dB ERLE over 3s 48kHz audio, got {erle_db:.2} dB"
+        );
+        assert!(libm::fabsf(aec.weights()[7] - 0.45) < 0.02);
+        assert!(libm::fabsf(aec.weights()[23] - (-0.22)) < 0.02);
+        assert!(libm::fabsf(aec.weights()[61] - 0.11) < 0.02);
+    }
+
+    #[test]
+    fn jitter_buffer_prevents_priming_deadlock_when_delay_exceeds_max_packets() {
+        // min_delay_ms = 200ms needs 10 frames of 20ms, but max_packets = 4.
+        // Without clamping min_primed_packets <= max_packets, playout would deadlock forever.
+        let cfg = JitterBufferConfig {
+            sample_rate: 48_000,
+            frame_samples: 960,
+            min_delay_ms: 200.0,
+            max_delay_ms: 400.0,
+            max_packets: 4,
+            ..JitterBufferConfig::default()
+        };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+
+        for seq in 0..4u16 {
+            assert_eq!(
+                jb.push(AudioPacket {
+                    seq,
+                    timestamp: seq as u32 * 960,
+                    arrival_ms: seq as f64 * 20.0,
+                    samples: vec![0.25; 960],
+                }),
+                PushOutcome::Accepted
+            );
+        }
+        // Buffer is at capacity; 5th packet overflows.
+        assert_eq!(
+            jb.push(AudioPacket {
+                seq: 4,
+                timestamp: 4 * 960,
+                arrival_ms: 80.0,
+                samples: vec![0.25; 960],
+            }),
+            PushOutcome::OverflowDiscarded
+        );
+
+        // Playout MUST begin rather than emitting Silence forever.
+        for expected_seq in 0..4u16 {
+            match jb.pop_frame() {
+                PlayoutFrame::Audio(_) => assert_eq!(jb.last_played_seq(), Some(expected_seq)),
+                other => panic!("expected Audio for seq {expected_seq}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn jitter_buffer_recovers_after_long_outage_past_half_u16_epoch() {
+        let cfg = JitterBufferConfig {
+            sample_rate: 48_000,
+            frame_samples: 960,
+            min_delay_ms: 20.0,
+            max_delay_ms: 200.0,
+            max_plc_frames: 2,
+            ..JitterBufferConfig::default()
+        };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+
+        // Play initial packet seq = 10.
+        assert_eq!(
+            jb.push(AudioPacket {
+                seq: 10,
+                timestamp: 10 * 960,
+                arrival_ms: 0.0,
+                samples: vec![0.3; 960],
+            }),
+            PushOutcome::Accepted
+        );
+        assert!(matches!(jb.pop_frame(), PlayoutFrame::Audio(_)));
+
+        // Simulate a prolonged outage of 35,000 frames (> 32,768 half u16 epoch).
+        for _ in 0..35_000 {
+            let frame = jb.pop_frame();
+            assert!(!matches!(frame, PlayoutFrame::Audio(_)));
+        }
+
+        // Next expected sequence is (10 + 1 + 35_000) mod 65536 = 35_011.
+        let resumed_seq = 10u16.wrapping_add(1).wrapping_add(35_000);
+        assert_eq!(
+            jb.push(AudioPacket {
+                seq: resumed_seq,
+                timestamp: resumed_seq as u32 * 960,
+                arrival_ms: 700_020.0,
+                samples: vec![0.5; 960],
+            }),
+            PushOutcome::Accepted
+        );
+        match jb.pop_frame() {
+            PlayoutFrame::Audio(_) => assert_eq!(jb.last_played_seq(), Some(resumed_seq)),
+            other => panic!("expected Audio after outage recovery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jitter_buffer_overflow_does_not_poison_sequence_state_and_bounds_memory() {
+        let cfg = JitterBufferConfig {
+            sample_rate: 48_000,
+            frame_samples: 160,
+            min_delay_ms: 1.0,
+            max_delay_ms: 200.0,
+            max_packets: 4,
+            ..JitterBufferConfig::default()
+        };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+
+        // Fill buffer to max_packets = 4 with seqs 10..14.
+        for seq in 10..14u16 {
+            assert_eq!(
+                jb.push(AudioPacket {
+                    seq,
+                    timestamp: seq as u32 * 160,
+                    arrival_ms: seq as f64 * 3.33,
+                    samples: vec![0.1 * (seq - 9) as f32; 160],
+                }),
+                PushOutcome::Accepted
+            );
+        }
+        assert_eq!(jb.buffered_packets(), 4);
+
+        // Flood with far-future and far-past packets while full -> all rejected,
+        // memory remains bounded at 4, and sequence unwrap reference is not poisoned.
+        for bad_seq in [30_000u16, 55_000, 5, 65_500] {
+            assert_eq!(
+                jb.push(AudioPacket {
+                    seq: bad_seq,
+                    timestamp: bad_seq as u32 * 160,
+                    arrival_ms: 9999.0,
+                    samples: vec![0.9; 160],
+                }),
+                PushOutcome::OverflowDiscarded
+            );
+            assert_eq!(jb.buffered_packets(), 4);
+        }
+
+        // Drain 10..14 and push 14 -> must be accepted and played in exact order.
+        assert!(matches!(jb.pop_frame(), PlayoutFrame::Audio(_)));
+        assert_eq!(jb.last_played_seq(), Some(10));
+        assert_eq!(
+            jb.push(AudioPacket {
+                seq: 14,
+                timestamp: 14 * 160,
+                arrival_ms: 14.0 * 3.33,
+                samples: vec![0.5; 160],
+            }),
+            PushOutcome::Accepted
+        );
+        for expected in 11..=14u16 {
+            assert!(matches!(jb.pop_frame(), PlayoutFrame::Audio(_)));
+            assert_eq!(jb.last_played_seq(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn jitter_buffer_pre_start_u16_wraparound_negative_unwrapped_seq() {
+        let cfg = JitterBufferConfig {
+            sample_rate: 48_000,
+            frame_samples: 160,
+            min_delay_ms: 1.0,
+            max_delay_ms: 200.0,
+            ..JitterBufferConfig::default()
+        };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+
+        // Seq 0 arrives first, then earlier packet seq 65535 arrives before playout starts.
+        assert_eq!(
+            jb.push(AudioPacket {
+                seq: 0,
+                timestamp: 160,
+                arrival_ms: 3.33,
+                samples: vec![0.2; 160],
+            }),
+            PushOutcome::Accepted
+        );
+        assert_eq!(
+            jb.push(AudioPacket {
+                seq: 65535,
+                timestamp: 0,
+                arrival_ms: 0.0,
+                samples: vec![0.1; 160],
+            }),
+            PushOutcome::Accepted
+        );
+
+        match jb.pop_frame() {
+            PlayoutFrame::Audio(s) => {
+                assert_eq!(jb.last_played_seq(), Some(65535));
+                assert!(libm::fabsf(s[80] - 0.1) < 1e-5);
+            }
+            other => panic!("expected seq 65535 first, got {other:?}"),
+        }
+        match jb.pop_frame() {
+            PlayoutFrame::Audio(s) => {
+                assert_eq!(jb.last_played_seq(), Some(0));
+                assert!(libm::fabsf(s[80] - 0.2) < 1e-5);
+            }
+            other => panic!("expected seq 0 second, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jitter_buffer_extreme_arrival_ms_and_zero_multiplier_never_nan() {
+        let cfg = JitterBufferConfig {
+            sample_rate: 48_000,
+            frame_samples: 960,
+            min_delay_ms: 20.0,
+            max_delay_ms: 200.0,
+            jitter_multiplier: 0.0,
+            ..JitterBufferConfig::default()
+        };
+        let mut jb = AdaptiveJitterBuffer::new(cfg);
+
+        jb.push(AudioPacket {
+            seq: 0,
+            timestamp: 0,
+            arrival_ms: 0.0,
+            samples: vec![0.1; 960],
+        });
+        // Finite f64 that overflows f32 when cast directly; previously `0.0 * inf` produced NaN.
+        jb.push(AudioPacket {
+            seq: 1,
+            timestamp: 960,
+            arrival_ms: 1.0e300,
+            samples: vec![0.1; 960],
+        });
+
+        assert!(jb.jitter_ms().is_finite());
+        assert!(jb.target_delay_ms().is_finite());
+        assert!(
+            jb.target_delay_ms() >= 20.0 && jb.target_delay_ms() <= 200.0,
+            "target_delay_ms out of bounds: {}",
+            jb.target_delay_ms()
+        );
+    }
+
+    #[test]
+    fn dsp_extreme_zero_and_non_finite_configs_never_panic() {
+        let mut jb = AdaptiveJitterBuffer::new(JitterBufferConfig {
+            sample_rate: 0,
+            frame_samples: 0,
+            min_delay_ms: f32::NAN,
+            max_delay_ms: -10.0,
+            jitter_multiplier: f32::INFINITY,
+            max_plc_frames: 0,
+            max_packets: 0,
+        });
+        assert!(matches!(jb.pop_frame(), PlayoutFrame::Silence(_)));
+        assert_eq!(
+            jb.push(AudioPacket {
+                seq: 0,
+                timestamp: u32::MAX,
+                arrival_ms: f64::INFINITY,
+                samples: Vec::new(),
+            }),
+            PushOutcome::Accepted
+        );
+        assert!(matches!(jb.pop_frame(), PlayoutFrame::Silence(_) | PlayoutFrame::Audio(_)));
+
+        let mut vad = VoiceActivityDetector::new(VadConfig {
+            energy_threshold: f32::NAN,
+            snr_threshold: -1.0,
+            max_speech_zcr: f32::INFINITY,
+            hangover_frames: 0,
+            initial_noise_floor: f32::MAX,
+            noise_floor_alpha: f32::NEG_INFINITY,
+        });
+        assert_eq!(vad.process_frame(&[]), VadDecision::Silence);
+        assert!(vad.noise_floor_rms().is_finite());
+
+        let mut ns = NoiseSuppressor::new(NoiseSuppressorConfig {
+            min_gain: f32::NAN,
+            over_subtraction: f32::MAX,
+            attack_alpha: -1.0,
+            release_alpha: 10.0,
+            noise_alpha: f32::INFINITY,
+            initial_noise_floor: f32::MAX,
+            silence_snr_threshold: 0.0,
+        });
+        let mut empty: [f32; 0] = [];
+        assert!(ns.process_frame(&mut empty).is_finite());
+        let mut frame = vec![0.1; 64];
+        assert!(ns.process_frame(&mut frame).is_finite());
+        assert!(frame.iter().all(|v| v.is_finite()));
     }
 }
