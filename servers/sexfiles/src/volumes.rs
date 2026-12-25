@@ -87,10 +87,19 @@ struct DeviceDisk { sectors: u64, op: u64 }
 /// the block calls, getting the buffer, all of the volume's read (block calls included),
 /// the copy to the client, and from one read's end to the next one's start (a pause longer
 /// than 2^25 cycles isn't counted).
-struct Spent { reads: u64, bytes: u64, calls: u64, device: u64, buffer: u64, volume: u64, copy: u64, between: u64, ended: u64 }
-static mut SPENT: Spent = Spent { reads: 0, bytes: 0, calls: 0, device: 0, buffer: 0, volume: 0, copy: 0, between: 0, ended: 0 };
+struct Spent { reads: u64, bytes: u64, calls: u64, device: u64, buffer: u64, volume: u64, copy: u64, between: u64, ended: u64, polls: u64, work: u64, yielded: u64, waiting: u32 }
+static mut SPENT: Spent = Spent { reads: 0, bytes: 0, calls: 0, device: 0, buffer: 0, volume: 0, copy: 0, between: 0, ended: 0, polls: 0, work: 0, yielded: 0, waiting: 0 };
 fn spent() -> &'static mut Spent { unsafe { &mut *core::ptr::addr_of_mut!(SPENT) } }
-fn cycles() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+/// Files looked for a request and found none, with work of its own waiting: how often, the
+/// cycles in that work and in the yield after it, and which kinds waited (bit = place in the
+/// server loop's list).
+static mut POLLED: (u64, u64, u64, u32) = (0, 0, 0, 0);
+pub fn note_poll(work: u64, yielded: u64, waiting: [bool; 11]) {
+    let p = unsafe { &mut *core::ptr::addr_of_mut!(POLLED) };
+    let bits = waiting.iter().enumerate().fold(0, |b, (i, w)| b | (*w as u32) << i);
+    *p = (p.0 + 1, p.1 + work, p.2 + yielded, p.3 | bits);
+}
+pub fn cycles() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 impl sv::Disk for DeviceDisk {
     fn sectors(&self) -> u64 { self.sectors }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> sv::Result<()> {
@@ -369,9 +378,17 @@ fn note_read(bytes: u64, [t0, t1, t2, t3]: [u64; 4]) {
     s.copy += t3.saturating_sub(t2);
     if pause < 1 << 25 { s.between += pause; }
     s.ended = t3;
+    let polled = unsafe { &mut *core::ptr::addr_of_mut!(POLLED) };
+    if pause < 1 << 25 {
+        s.polls += polled.0;
+        s.work += polled.1;
+        s.yielded += polled.2;
+        s.waiting |= polled.3;
+    }
+    *polled = (0, 0, 0, 0);
     if s.reads.is_power_of_two() {
-        sex_pdx::serial_record!("[files.volume.read] reads={} total_kib={} calls={} device_kcycles={} buffer_kcycles={} volume_kcycles={} copy_kcycles={} between_kcycles={}",
-            s.reads, s.bytes >> 10, s.calls, s.device >> 10, s.buffer >> 10, s.volume >> 10, s.copy >> 10, s.between >> 10);
+        sex_pdx::serial_record!("[files.volume.read] reads={} total_kib={} calls={} device_kcycles={} buffer_kcycles={} volume_kcycles={} copy_kcycles={} between_kcycles={} polls={} work_kcycles={} yield_kcycles={} waiting={:#x}",
+            s.reads, s.bytes >> 10, s.calls, s.device >> 10, s.buffer >> 10, s.volume >> 10, s.copy >> 10, s.between >> 10, s.polls, s.work >> 10, s.yielded >> 10, s.waiting);
     }
 }
 
