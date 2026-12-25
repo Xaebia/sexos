@@ -434,7 +434,7 @@ impl Browser {
             );
             let _ = self.download_queue.on_chunk(queue_id, &vec![0u8; 0], began_ms);
         }
-        web_record!("[web.download.start] id={} path={} url={} offset={}", queue_id, path, url, start);
+        web_record!("[web.download.start] path={} url={} offset={} id={}", path, url, start, queue_id);
         let mut cancelled = false;
         let mut interrupted = false;
         let mut written = start;

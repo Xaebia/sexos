@@ -3318,7 +3318,7 @@ fn render_prepared(fb:*mut u32,w:usize,h:usize,bar:&SilkBar,requested:Plan)->Opt
         let m=scene.metrics;let stamp=(m.pct(),w,h);
         unsafe{if LAST_CHROME_METRICS!=Some(stamp){
             LAST_CHROME_METRICS=Some(stamp);
-            sex_pdx::serial_record!("[display.chrome.metrics] scale={} pct={} bar={} title={} inset={} body_top={} target={} width={} height={} publication=1",m.scale(),m.pct(),m.bar_pct(),m.title_pct(),m.px_pct(8),m.title_pct()+m.px_pct(8),m.px_pct(24),w,h);
+            sex_pdx::serial_record!("[display.chrome.metrics] scale={} bar={} title={} inset={} body_top={} target={} width={} height={} publication=1 pct={}",m.scale(),m.bar_pct(),m.title_pct(),m.px_pct(8),m.title_pct()+m.px_pct(8),m.px_pct(24),w,h,m.pct());
         }}
     }
     if plan.clock_dirty(){civil_clock_drawn(&scene.bar,w,h,plan.label());}

@@ -204,6 +204,14 @@ impl Search {
                     index.trigram.upsert(&path, size, mtime, &content);
                 }
                 content_hit = !self.crawl && self.doc_matches(index, &path);
+            } else if size <= TEXT_MAX && !self.crawl {
+                // Outside the word index (it covers Home only): read and match here, keep nothing.
+                let mut buf = vec![0u8; size as usize];
+                let n = files::read(window, &at(&path), &mut buf).unwrap_or(0);
+                buf.truncate(n);
+                self.read += 1;
+                let lower = extract_searchable_content(&path, &buf).to_ascii_lowercase();
+                content_hit = self.terms.iter().all(|t| lower.windows(t.len()).any(|w| w == &t[..]));
             } else if size > TEXT_MAX && index.trigram.allows_path(&path) && index.trigram.get(&path).is_none() {
                 // Too big to read: indexed by filename only.
                 index.trigram.upsert(&path, size, 0, b"");

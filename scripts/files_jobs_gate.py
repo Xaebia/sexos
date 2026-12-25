@@ -81,10 +81,10 @@ def main():
   m=step(lambda:ctrl('i'),r'\[files.app.sum\] path=(\S+) bytes=(\d+) sha256=([0-9a-f]{64})',300)
   assert m[1]=='/0gate/dst/big.bin' and int(m[2])==SIZE and m[3]==BIG_SHA,(m[1],m[2],m[3],BIG_SHA)
   # 3. Trash, see it there with where it came from, restore, same checksum.
-  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/dst/big.bin to=/.Trash/big.bin')
+  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/dst/big.bin to=/.Trash/files/big.bin')
   step(trash,r'\[files.app.list\] dir=/.Trash count=1\b')
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'files-trash.ppm')})
-  step(lambda:ctrl('r'),r'\[files.app.restored\] from=/.Trash/big.bin to=/0gate/dst/big.bin')
+  step(lambda:ctrl('r'),r'\[files.app.restored\] from=/.Trash/files/big.bin to=/0gate/dst/big.bin ')
   step(lambda:q.key('backspace'),r'\[files.app.list\] dir=/ count=')
   step(lambda:q.key('ret'),r'\[files.app.list\] dir=/0gate count=2\b')
   step(lambda:q.key('ret'),r'\[files.app.list\] dir=/0gate/dst count=1\b')
@@ -99,29 +99,31 @@ def main():
   # 5. Empty the trash: the source goes there, then Ctrl+E twice.
   step(lambda:q.key('backspace'),r'\[files.app.list\] dir=/0gate count=2\b')
   q.key('down');time.sleep(.3)
-  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/big.bin to=/.Trash/big.bin')
+  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/big.bin to=/.Trash/files/big.bin')
   step(trash,r'\[files.app.list\] dir=/.Trash count=1\b')
   ctrl('e');time.sleep(.5)
   s=len(t());ctrl('e')
-  g['wait'](r'\[files.app.job.done\] kind=Delete what=the trash ',s,120)
+  g['wait'](r'\[files.app.emptied\] items=1 ',s,120)
   g['wait'](r'\[files.app.list\] dir=/.Trash count=0\b',s,30)
   # 6. Search by a word inside a text file; the second time from the index, in under 1 s.
-  expect('mkdir 0gate/notes',r'\[spindle.fs.result\] kind=3 status=0')
-  expect('write 0gate/notes/plan.txt meeting about the Zanzibar budget',r'\[spindle.fs.result\] kind=8 status=0')
-  expect('write 0gate/notes/other.txt nothing to see',r'\[spindle.fs.result\] kind=8 status=0')
+  # The word index covers Home only (Baloo's default), so the notes live there.
+  expect('mkdir home',r'\[spindle.fs.result\] kind=3 status=')
+  expect('mkdir home/0gate',r'\[spindle.fs.result\] kind=3 status=0')
+  expect('mkdir home/0gate/notes',r'\[spindle.fs.result\] kind=3 status=0')
+  expect('write home/0gate/notes/plan.txt meeting about the Zanzibar budget',r'\[spindle.fs.result\] kind=8 status=0')
+  expect('write home/0gate/notes/other.txt nothing to see',r'\[spindle.fs.result\] kind=8 status=0')
   g['focus'](fa_sid);time.sleep(.5)
-  step(lambda:ctrl('h'),r'\[files.app.list\] dir=/ count=')
-  step(lambda:q.key('ret'),r'\[files.app.list\] dir=/0gate count=2\b')
+  step(lambda:(ctrl('l'),time.sleep(.3),keys('/home/0gate'),q.key('ret')),r'\[files.app.list\] dir=/home/0gate count=1\b')
   for n in (1,2):
    ctrl('f');time.sleep(.5);keys('zanzib')
-   m=step(lambda:q.key('ret'),r'\[files.app.search\] base=/0gate query=zanzib results=(\d+) looked=(\d+) read=(\d+) ms=(\d+) finished=1',60)
+   m=step(lambda:q.key('ret'),r'\[files.app.search\] base=/home/0gate query=zanzib results=(\d+) looked=(\d+) read=(\d+) ms=(\d+) finished=1',60)
    result[f'search{n}']={'results':int(m[1]),'looked':int(m[2]),'read':int(m[3]),'ms':int(m[4])}
    assert int(m[1])==1,m[0]
    g['wait'](r'\[files.app.found\] path=notes/plan.txt by=words',0,10)
   assert result['search2']['read']==0 and result['search2']['ms']<1000,result
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'files-search.ppm')})
-  step(lambda:q.key('ret'),r'\[files.app.found.opened\] path=/0gate/notes/plan.txt')
-  g['wait'](r'\[files.app.list\] dir=/0gate/notes count=2\b',0,10)
+  step(lambda:q.key('ret'),r'\[files.app.found.opened\] path=/home/0gate/notes/plan.txt')
+  g['wait'](r'\[files.app.list\] dir=/home/0gate/notes count=2\b',0,10)
   # Spindle sees the same: nothing left of either copy, no hidden parts.
   s=len(t());line('ls 0gate/dst');g['wait'](r'\[spindle.fs.result\] kind=2 status=0',s,60);time.sleep(1)
   listed=re.findall(r'\[spindle.fs.line\] ([^\n]*)',t()[s:]);assert not any('big' in x or 'part' in x for x in listed),listed
