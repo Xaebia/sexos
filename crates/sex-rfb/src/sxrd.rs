@@ -375,6 +375,7 @@ pub fn rle_decode_rgba(
             .checked_add(run)
             .is_none_or(|n| n > expected_pixels)
         {
+            out.clear();
             return Err(SxrdError::CorruptRleStream);
         }
         let bytes = run * 4;
