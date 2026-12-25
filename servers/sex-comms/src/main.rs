@@ -25,7 +25,20 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+#[cfg(all(unix, target_vendor = "apple"))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(all(unix, target_os = "linux", target_arch = "x86_64"))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+#[cfg(all(unix, target_os = "linux", target_arch = "aarch64"))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x0800;
+#[cfg(all(
+    unix,
+    not(target_vendor = "apple"),
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+const OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
 
 use sex_comms::matrix::MatrixConfig;
 use sex_comms::rtc_sfu::SfuConfig;
@@ -49,8 +62,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 const SECRET_RANDOM_BYTES: usize = 32;
-const KNOWN_WEAK_TURN_SECRETS: &[&str] = &["sex-edge-turn-dev-secret-rotate-me"];
-const KNOWN_WEAK_GUEST_PASS_SECRETS: &[&str] = &["sex-comms-guest-pass-secret-rotate-me"];
+const KNOWN_WEAK_SECRETS: &[&str] = &[
+    "sex-edge-turn-dev-secret-rotate-me",
+    "sex-comms-guest-pass-secret-rotate-me",
+];
 
 #[derive(Clone)]
 struct ServerConfig {
@@ -132,7 +147,10 @@ where
             if trimmed.is_empty() {
                 return Err(format!("{env_name} must not be empty"));
             }
-            if known_weak.iter().any(|weak| trimmed == *weak) {
+            if known_weak
+                .iter()
+                .any(|weak| trimmed.eq_ignore_ascii_case(weak))
+            {
                 return Err(format!(
                     "{env_name} must not use a known hardcoded default secret"
                 ));
@@ -150,8 +168,11 @@ fn validate_cors_origin(raw: &str) -> Result<String, String> {
     if origin == "*" {
         return Err("SEX_COMMS_CORS_ORIGIN must not be wildcard '*'".to_string());
     }
-    if has_header_forbidden_bytes(origin.as_bytes())
-        || origin.bytes().any(|b| b.is_ascii_whitespace())
+    if !origin.is_ascii()
+        || has_header_forbidden_bytes(origin.as_bytes())
+        || origin
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'*' | b'@' | b'\\'))
     {
         return Err("SEX_COMMS_CORS_ORIGIN contains forbidden characters".to_string());
     }
@@ -161,6 +182,49 @@ fn validate_cors_origin(raw: &str) -> Result<String, String> {
         .ok_or_else(|| "SEX_COMMS_CORS_ORIGIN must start with http:// or https://".to_string())?;
     if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
         return Err("SEX_COMMS_CORS_ORIGIN must be an origin (scheme://host[:port])".to_string());
+    }
+    let (host, port_opt) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((v6, tail)) = after_open.split_once(']') else {
+            return Err("SEX_COMMS_CORS_ORIGIN has unclosed IPv6 literal".to_string());
+        };
+        if v6.is_empty()
+            || !v6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err("SEX_COMMS_CORS_ORIGIN has invalid IPv6 host".to_string());
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("SEX_COMMS_CORS_ORIGIN has invalid suffix after IPv6 host".to_string());
+        };
+        (v6, port)
+    } else if let Some((h, p)) = rest.split_once(':') {
+        (h, Some(p))
+    } else {
+        (rest, None)
+    };
+    if host.is_empty()
+        || (!rest.starts_with('[')
+            && !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
+        return Err("SEX_COMMS_CORS_ORIGIN has invalid host".to_string());
+    }
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("SEX_COMMS_CORS_ORIGIN has invalid port".to_string());
+        }
+        let parsed: u16 = p
+            .parse()
+            .map_err(|_| "SEX_COMMS_CORS_ORIGIN port out of range".to_string())?;
+        if parsed == 0 {
+            return Err("SEX_COMMS_CORS_ORIGIN port must be non-zero".to_string());
+        }
     }
     Ok(origin.to_string())
 }
@@ -259,25 +323,57 @@ impl FilePersistence {
         }
     }
 
+    fn verify_parent_dir(&self) -> Result<&Path, StorageError> {
+        let parent = self
+            .state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::Io("data directory must not be a symlink".into()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(StorageError::Io("data path is not a directory".into()));
+                }
+                Ok(parent)
+            }
+            Err(e) => Err(StorageError::Io(e.to_string())),
+        }
+    }
+
     fn ensure_parent_dir(&self) -> Result<&Path, StorageError> {
         let parent = self
             .state_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if !parent.exists() {
-            let mut builder = DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder
-                .create(parent)
-                .map_err(|e| StorageError::Io(e.to_string()))?;
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::Io("data directory must not be a symlink".into()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(StorageError::Io("data path is not a directory".into()));
+                }
+                Ok(parent)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                builder.mode(0o700);
+                builder
+                    .create(parent)
+                    .map_err(|e| StorageError::Io(e.to_string()))?;
+                self.verify_parent_dir()
+            }
+            Err(e) => Err(StorageError::Io(e.to_string())),
         }
-        Ok(parent)
     }
 
-    fn reject_symlink(&self) -> Result<bool, StorageError> {
+    fn reject_symlink(&self) -> Result<Option<fs::Metadata>, StorageError> {
         match fs::symlink_metadata(&self.state_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -286,9 +382,9 @@ impl FilePersistence {
                 if !meta.file_type().is_file() {
                     return Err(StorageError::Io("state path is not a regular file".into()));
                 }
-                Ok(true)
+                Ok(Some(meta))
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StorageError::Io(e.to_string())),
         }
     }
@@ -389,10 +485,45 @@ impl PersistenceBackend for FilePersistence {
     }
 
     fn load_snapshot(&self) -> Result<Option<Vec<u8>>, StorageError> {
-        if !self.reject_symlink()? {
-            return Ok(None);
+        let parent = self
+            .state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::Io("data directory must not be a symlink".into()));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(StorageError::Io("data path is not a directory".into()));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StorageError::Io(e.to_string())),
         }
-        let file = File::open(&self.state_path).map_err(|e| StorageError::Io(e.to_string()))?;
+
+        let Some(lmeta) = self.reject_symlink()? else {
+            return Ok(None);
+        };
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        if OPEN_NOFOLLOW_NONBLOCK != 0 {
+            opts.custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+        }
+        let file = opts
+            .open(&self.state_path)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        let fmeta = file.metadata().map_err(|e| StorageError::Io(e.to_string()))?;
+        if !fmeta.file_type().is_file() {
+            return Err(StorageError::Io("state path is not a regular file".into()));
+        }
+        #[cfg(unix)]
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(StorageError::Io("state file changed during open".into()));
+        }
+        let _ = lmeta;
         let mut bytes = Vec::new();
         file.take(MAX_SNAPSHOT_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -435,13 +566,13 @@ fn run() -> Result<(), String> {
     let turn_secret = resolve_secret(
         "SEX_COMMS_TURN_SECRET",
         env::var_os("SEX_COMMS_TURN_SECRET"),
-        KNOWN_WEAK_TURN_SECRETS,
+        KNOWN_WEAK_SECRETS,
         generate_hex_secret,
     )?;
     let guest_pass_secret = resolve_secret(
         "SEX_COMMS_GUEST_PASS_SECRET",
         env::var_os("SEX_COMMS_GUEST_PASS_SECRET"),
-        KNOWN_WEAK_GUEST_PASS_SECRETS,
+        KNOWN_WEAK_SECRETS,
         generate_hex_secret,
     )?;
     let cors_origin = match env::var("SEX_COMMS_CORS_ORIGIN") {
@@ -545,19 +676,15 @@ fn run() -> Result<(), String> {
 
 fn write_busy_response(stream: &mut TcpStream) {
     let _ = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
-    let body = br#"{"errcode":"M_LIMIT_EXCEEDED","error":"Server busy"}"#;
-    let header = format!(
-        "HTTP/1.1 503 Service Unavailable\r\n\
+    const BUSY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
-         Content-Length: {}\r\n\
+         Content-Length: 52\r\n\
          Retry-After: 1\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body);
+         Connection: close\r\n\r\n\
+         {\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Server busy\"}";
+    let _ = stream.write_all(BUSY_RESPONSE);
     let _ = stream.flush();
 }
 
@@ -757,8 +884,8 @@ fn read_bounded_line<R: BufRead>(
                 return Err(ParseError::BadRequest("bare CR in HTTP header"));
             }
             if b == b'\n' {
-                found_lf = true;
-                break;
+                reader.consume(consumed);
+                return Err(ParseError::BadRequest("bare LF in HTTP header"));
             }
             if b == b'\r' {
                 pending_cr = true;
@@ -822,13 +949,16 @@ fn parse_http_head<R: BufRead>(
     }
     let method = std::str::from_utf8(method_bytes)
         .map_err(|_| ParseError::BadRequest("invalid HTTP method"))?
-        .to_ascii_uppercase();
+        .to_string();
 
     if version_bytes != b"HTTP/1.1" && version_bytes != b"HTTP/1.0" {
         return Err(ParseError::HttpVersionNotSupported);
     }
 
-    if target_bytes.is_empty() || has_header_forbidden_bytes(target_bytes) {
+    if target_bytes.is_empty()
+        || has_header_forbidden_bytes(target_bytes)
+        || target_bytes.iter().any(|&b| b == b'\t' || b == b' ')
+    {
         return Err(ParseError::BadRequest("invalid request target"));
     }
     let target = std::str::from_utf8(target_bytes)
@@ -949,6 +1079,10 @@ fn parse_http_head<R: BufRead>(
         return Err(ParseError::NotImplemented(
             "Transfer-Encoding is not supported",
         ));
+    }
+
+    if version_bytes == b"HTTP/1.1" && !headers.contains_key("host") {
+        return Err(ParseError::BadRequest("missing Host header for HTTP/1.1"));
     }
 
     Ok(ParsedHead {
@@ -1086,16 +1220,19 @@ fn format_http_response_header(
     let content_type = sanitize_header_value(resp.content_type)?;
     let mut header = format!(
         "HTTP/1.1 {} {}\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         X-Content-Type-Options: nosniff\r\n\
+         Content-Type: {}\r\n",
+        resp.status,
+        reason_phrase(resp.status),
+        content_type
+    );
+    if !matches!(resp.status, 100..=199 | 204) {
+        header.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+    }
+    header.push_str(
+        "X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n\
          Cache-Control: no-store\r\n",
-        resp.status,
-        reason_phrase(resp.status),
-        content_type,
-        resp.body.len()
     );
     if let Some(origin) = cors_origin {
         let safe_origin = sanitize_header_value(origin)?;
@@ -1169,9 +1306,9 @@ mod tests {
 
     #[test]
     fn secret_resolution_generates_ephemeral_and_rejects_defaults() {
-        let s1 = resolve_secret("SEX_COMMS_TURN_SECRET", None, KNOWN_WEAK_TURN_SECRETS, generate_hex_secret)
+        let s1 = resolve_secret("SEX_COMMS_TURN_SECRET", None, KNOWN_WEAK_SECRETS, generate_hex_secret)
             .expect("ephemeral secret");
-        let s2 = resolve_secret("SEX_COMMS_TURN_SECRET", None, KNOWN_WEAK_TURN_SECRETS, generate_hex_secret)
+        let s2 = resolve_secret("SEX_COMMS_TURN_SECRET", None, KNOWN_WEAK_SECRETS, generate_hex_secret)
             .expect("second ephemeral secret");
         assert!(s1.is_ephemeral());
         assert_eq!(s1.as_str().len(), SECRET_RANDOM_BYTES * 2);
@@ -1182,8 +1319,8 @@ mod tests {
 
         assert!(resolve_secret(
             "SEX_COMMS_TURN_SECRET",
-            Some(OsString::from("sex-edge-turn-dev-secret-rotate-me")),
-            KNOWN_WEAK_TURN_SECRETS,
+            Some(OsString::from("SEX-EDGE-TURN-DEV-SECRET-ROTATE-ME")),
+            KNOWN_WEAK_SECRETS,
             generate_hex_secret
         )
         .is_err());
@@ -1191,7 +1328,15 @@ mod tests {
         assert!(resolve_secret(
             "SEX_COMMS_GUEST_PASS_SECRET",
             Some(OsString::from("sex-comms-guest-pass-secret-rotate-me")),
-            KNOWN_WEAK_GUEST_PASS_SECRETS,
+            KNOWN_WEAK_SECRETS,
+            generate_hex_secret
+        )
+        .is_err());
+
+        assert!(resolve_secret(
+            "SEX_COMMS_TURN_SECRET",
+            Some(OsString::from("sex-comms-guest-pass-secret-rotate-me")),
+            KNOWN_WEAK_SECRETS,
             generate_hex_secret
         )
         .is_err());
@@ -1199,7 +1344,7 @@ mod tests {
         assert!(resolve_secret(
             "SEX_COMMS_TURN_SECRET",
             Some(OsString::from("   ")),
-            KNOWN_WEAK_TURN_SECRETS,
+            KNOWN_WEAK_SECRETS,
             generate_hex_secret
         )
         .is_err());
@@ -1207,7 +1352,7 @@ mod tests {
         let custom = resolve_secret(
             "SEX_COMMS_TURN_SECRET",
             Some(OsString::from("my-strong-operator-secret-value")),
-            KNOWN_WEAK_TURN_SECRETS,
+            KNOWN_WEAK_SECRETS,
             generate_hex_secret,
         )
         .expect("configured secret");
@@ -1350,9 +1495,39 @@ mod tests {
             ParseError::HttpVersionNotSupported
         );
         assert!(matches!(
-            parse_raw(b"POST /x HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort"),
+            parse_raw(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nshort"),
             Err(ParseError::BadRequest(_))
         ));
+
+        // P1: bare LF without CR rejected in request line and headers (RFC 9112)
+        assert!(matches!(
+            parse_raw(b"GET /x HTTP/1.1\nHost: a\r\n\r\n"),
+            Err(ParseError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_raw(b"GET /x HTTP/1.1\r\nHost: a\n\r\n"),
+            Err(ParseError::BadRequest(_))
+        ));
+
+        // P2: HTTP/1.1 requires Host header; HTTP/1.0 may omit Host
+        assert!(matches!(
+            parse_raw(b"GET /healthz HTTP/1.1\r\n\r\n"),
+            Err(ParseError::BadRequest(_))
+        ));
+        assert_eq!(
+            parse_raw(b"GET /healthz HTTP/1.0\r\n\r\n").expect("http/1.0 ok").method,
+            "GET"
+        );
+
+        // P2: HTAB forbidden in request target; methods remain case-sensitive
+        assert!(matches!(
+            parse_raw(b"GET /a\tb HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Err(ParseError::BadRequest(_))
+        ));
+        assert_eq!(
+            parse_raw(b"get /healthz HTTP/1.1\r\nHost: x\r\n\r\n").expect("parsed").method,
+            "get"
+        );
     }
 
     #[test]
@@ -1375,10 +1550,28 @@ mod tests {
         assert!(validate_cors_origin("https://app.example.com\r\nX-Evil: 1").is_err());
         assert!(validate_cors_origin("ftp://app.example.com").is_err());
         assert!(validate_cors_origin("https://app.example.com/path").is_err());
+        assert!(validate_cors_origin("https://user@app.example.com").is_err());
+        assert!(validate_cors_origin("https://app.example.com\\evil").is_err());
+        assert!(validate_cors_origin("https://app.*.example.com").is_err());
+        assert!(validate_cors_origin("https://exämple.com").is_err());
+        assert!(validate_cors_origin("https://app.example.com:0").is_err());
+        assert!(validate_cors_origin("https://app.example.com:99999").is_err());
         assert_eq!(
             validate_cors_origin("https://app.example.com:8443").expect("valid origin"),
             "https://app.example.com:8443"
         );
+        assert_eq!(
+            validate_cors_origin("http://[::1]:8008").expect("valid ipv6 origin"),
+            "http://[::1]:8008"
+        );
+
+        let no_content = HttpResponse {
+            status: 204,
+            content_type: "text/plain",
+            body: Vec::new(),
+        };
+        let h_204 = format_http_response_header(&no_content, None).expect("204 headers");
+        assert!(!h_204.contains("Content-Length:"));
 
         let resp = HttpResponse::json(200, &serde_json::json!({"ok": true}));
         let h_default = format_http_response_header(&resp, None).expect("default headers");
@@ -1465,6 +1658,36 @@ mod tests {
         assert!(persistence.save_snapshot_gen(1, b"{\"new\":1}").is_err());
         assert!(persistence.load_snapshot().is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistence_rejects_symlink_parent_dir_and_fifo() {
+        let root = temp_test_dir("parent-symlink");
+        let real_dir = root.join("real-data");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        let link_dir = root.join("link-data");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create dir symlink");
+
+        let persistence = FilePersistence::new(&link_dir);
+        assert!(persistence.save_snapshot_gen(1, b"{\"x\":1}").is_err());
+        assert!(persistence.load_snapshot().is_err());
+
+        // Non-regular file (FIFO) rejected without hanging.
+        let fifo_dir = root.join("fifo-data");
+        fs::create_dir_all(&fifo_dir).expect("create fifo dir");
+        let fifo_path = fifo_dir.join("state.json");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let fifo_persistence = FilePersistence::new(&fifo_dir);
+            assert!(fifo_persistence.load_snapshot().is_err());
+            assert!(fifo_persistence.save_snapshot_gen(1, b"{\"x\":1}").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
