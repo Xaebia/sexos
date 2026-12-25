@@ -30,7 +30,11 @@ fn decompress_zstd_bounded(
         )));
     }
     let mut dec = ruzstd::decoding::FrameDecoder::new();
-    dec.set_max_window_size(max_len as u64);
+    // Bound window size tightly to the blob's expected size (with a 128 KiB floor matching
+    // ruzstd's encoder window) so tiny blobs cannot trigger huge window allocations.
+    let min_window = 128 * 1024usize;
+    let max_window = expected_len.checked_next_power_of_two().unwrap_or(max_len).clamp(min_window, max_len);
+    dec.set_max_window_size(max_window as u64);
     let mut input = compressed;
     let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
     let mut scratch = alloc::vec![0u8; 32 * 1024];

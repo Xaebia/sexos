@@ -282,8 +282,15 @@ fn parse_rel_components(rel: &str) -> Result<Vec<&str>, Error> {
     Ok(comps)
 }
 
-/// Verifies that a symlink target is a relative path that cannot escape the restore root.
-fn validate_symlink_target(parent_depth: usize, target: &str) -> Result<(), Error> {
+/// Verifies that a symlink target is a relative path that cannot escape the restore root,
+/// returning the normalized path components relative to `root`.
+///
+/// Rejects:
+/// - empty targets, absolute targets (`/...`), `\`, NUL, control characters, Windows drive prefixes;
+/// - any `..` component appearing *after* a normal path component (prevents symlink-chaining
+///   escapes such as `a/up -> ..` followed by `escape -> a/up/..`);
+/// - leading `..` components that ascend past `root`.
+fn validate_symlink_target<'a>(parents: &[&'a str], target: &'a str) -> Result<Vec<&'a str>, Error> {
     if target.is_empty()
         || target.starts_with('/')
         || target.bytes().any(|b| b == 0 || b == b'\\')
@@ -295,20 +302,33 @@ fn validate_symlink_target(parent_depth: usize, target: &str) -> Result<(), Erro
     if target.contains(':') {
         return Err(Error::Sink(format!("refusing drive-qualified symlink target: {target:?}")));
     }
-    let mut depth = parent_depth;
+    let mut resolved: Vec<&str> = parents.to_vec();
+    let mut seen_normal = false;
     for comp in target.split('/') {
         match comp {
             "" | "." => {}
             ".." => {
-                if depth == 0 {
+                if seen_normal {
+                    return Err(Error::Sink(format!(
+                        "refusing symlink target with '..' after path component: {target:?}"
+                    )));
+                }
+                if resolved.pop().is_none() {
                     return Err(Error::Sink(format!("symlink target escapes restore root: {target:?}")));
                 }
-                depth -= 1;
             }
-            _ => depth += 1,
+            c => {
+                if !crate::is_valid_entry_name(c) {
+                    return Err(Error::Sink(format!(
+                        "invalid symlink target component {c:?} in {target:?}"
+                    )));
+                }
+                seen_normal = true;
+                resolved.push(c);
+            }
         }
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// Restores into a host directory, jailed strictly under `root`. Symlinks are recreated on
@@ -365,6 +385,31 @@ impl FsSink {
         }
         Ok(cur)
     }
+
+    /// Walks a resolved symlink target path inside `self.root` and refuses if any existing
+    /// intermediate or final component is a symlink (blocks pre-existing symlink escapes like
+    /// `root/pre -> /outside` followed by `escape -> pre/secret` or `escape -> pre`, as well
+    /// as chained symlinks). Missing trailing components are allowed so forward-referenced
+    /// symlinks created before their target file still restore cleanly.
+    fn reject_symlink_in_target_path(&self, resolved: &[&str], target: &str) -> Result<(), Error> {
+        let mut cur = self.root.clone();
+        for &c in resolved {
+            cur.push(c);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        return Err(Error::Sink(format!(
+                            "{}: refusing symlink target {target:?} traversing existing symlink",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(ke(e, &cur)),
+            }
+        }
+        Ok(())
+    }
 }
 
 fn ke(e: std::io::Error, p: &Path) -> Error {
@@ -413,6 +458,16 @@ impl Sink for FsSink {
                 if !m.file_type().is_file() {
                     return Err(Error::Sink(format!("{}: target is not a regular file", p.display())));
                 }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.nlink() > 1 {
+                        return Err(Error::Sink(format!(
+                            "{}: refusing to overwrite hard-linked file",
+                            p.display()
+                        )));
+                    }
+                }
                 let mut opts = fs::OpenOptions::new();
                 opts.write(true).truncate(true);
                 #[cfg(unix)]
@@ -428,8 +483,19 @@ impl Sink for FsSink {
             }
             Err(e) => return Err(ke(e, &p)),
         };
-        if !f.metadata().map_err(|e| ke(e, &p))?.is_file() {
+        let fm = f.metadata().map_err(|e| ke(e, &p))?;
+        if !fm.is_file() {
             return Err(Error::Sink(format!("{}: opened target is not a regular file", p.display())));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fm.nlink() > 1 {
+                return Err(Error::Sink(format!(
+                    "{}: refusing to overwrite hard-linked file",
+                    p.display()
+                )));
+            }
         }
         self.file = Some((f, p));
         Ok(())
@@ -455,23 +521,22 @@ impl Sink for FsSink {
     fn symlink(&mut self, path: &str, node: &Node) -> Result<(), Error> {
         let comps = parse_rel_components(path)?;
         let (leaf, parents) = comps.split_last().unwrap();
-        validate_symlink_target(parents.len(), &node.target)?;
+        let resolved_target = validate_symlink_target(parents, &node.target)?;
         let mut p = self.resolve_dir(parents, true)?;
+        self.reject_symlink_in_target_path(&resolved_target, &node.target)?;
         p.push(leaf);
-        #[cfg(unix)]
-        {
-            match fs::symlink_metadata(&p) {
-                Ok(m) => {
-                    if m.file_type().is_dir() {
-                        return Err(Error::Sink(format!("{}: cannot replace directory with symlink", p.display())));
-                    }
-                    fs::remove_file(&p).map_err(|e| ke(e, &p))?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(ke(e, &p)),
+        match fs::symlink_metadata(&p) {
+            Ok(_) => {
+                return Err(Error::Sink(format!(
+                    "{}: refusing to overwrite existing path with symlink",
+                    p.display()
+                )));
             }
-            std::os::unix::fs::symlink(&node.target, &p).map_err(|e| ke(e, &p))?;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ke(e, &p)),
         }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&node.target, &p).map_err(|e| ke(e, &p))?;
         #[cfg(not(unix))]
         let _ = p;
         Ok(())
@@ -641,6 +706,60 @@ mod tests {
         std::os::unix::fs::symlink(&victim, root.join("note.txt")).unwrap();
         assert!(matches!(sink.begin_file("note.txt", &file_node("note.txt", 0o644)), Err(Error::Sink(_))));
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        // 5. Replacing a pre-existing symlink or file with a symlink fails closed.
+        assert!(matches!(sink.symlink("note.txt", &link_node("note.txt", "real")), Err(Error::Sink(_))));
+
+        // 6. Hard-linked pre-existing file pointing outside root must not be overwritten in place.
+        fs::hard_link(&victim, root.join("hardlinked.txt")).unwrap();
+        assert!(matches!(
+            sink.begin_file("hardlinked.txt", &file_node("hardlinked.txt", 0o644)),
+            Err(Error::Sink(_))
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sink_blocks_symlink_chaining_and_preexisting_target_traversal() {
+        let base = temp_dir("symlink-chain");
+        let outside = base.join("outside");
+        let root = base.join("root");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(outside.join("secret"), b"top-secret").unwrap();
+
+        let mut sink = FsSink::new(&root).unwrap();
+
+        // 1. Symlink-chaining escape: `a/up -> ..` (resolves to root), then `escape -> a/up/..`
+        //    (syntactically depth 0->1->2->1, but on POSIX resolves to root/..).
+        sink.create_dir("a", &dir_node("a")).unwrap();
+        sink.symlink("a/up", &link_node("up", "..")).unwrap();
+        assert!(matches!(sink.symlink("escape", &link_node("escape", "a/up/..")), Err(Error::Sink(_))));
+        assert!(!root.join("escape").exists());
+        // Even without trailing `..`, pointing through existing symlink `a/up` is rejected.
+        assert!(matches!(sink.symlink("chain", &link_node("chain", "a/up/file")), Err(Error::Sink(_))));
+        assert!(!root.join("chain").exists());
+        // Any `..` after a normal component is rejected statically even before target exists.
+        assert!(matches!(sink.symlink("nonexistent_chain", &link_node("x", "dir/sub/..")), Err(Error::Sink(_))));
+
+        // 2. Pre-existing symlink `root/pre -> outside`, then `escape -> pre/secret` or `escape -> pre`.
+        std::os::unix::fs::symlink(&outside, root.join("pre")).unwrap();
+        assert!(matches!(sink.symlink("escape_secret", &link_node("escape_secret", "pre/secret")), Err(Error::Sink(_))));
+        assert!(!root.join("escape_secret").exists());
+        assert!(matches!(sink.symlink("escape_dir", &link_node("escape_dir", "pre")), Err(Error::Sink(_))));
+        assert!(!root.join("escape_dir").exists());
+
+        // 3. Safe relative symlinks (leading `..` only, no symlink traversal) still work.
+        sink.create_dir("sub", &dir_node("sub")).unwrap();
+        sink.symlink("sub/link", &link_node("link", "../file.txt")).unwrap();
+        assert_eq!(fs::read_link(root.join("sub/link")).unwrap(), Path::new("../file.txt"));
+        sink.begin_file("file.txt", &file_node("file.txt", 0o644)).unwrap();
+        sink.write(b"safe").unwrap();
+        sink.end_file("file.txt", &file_node("file.txt", 0o644)).unwrap();
+        assert_eq!(fs::read(root.join("sub/link")).unwrap(), b"safe");
 
         fs::remove_dir_all(&base).unwrap();
     }
