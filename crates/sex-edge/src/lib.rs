@@ -37,7 +37,9 @@ use core::net::IpAddr;
 use dns::{DnsEngine, DnsError, DnsOutcome, ZoneScope};
 use mdns::{MdnsResponder, DEFAULT_MDNS_DOMAIN};
 use router::{HttpRequest, HttpResponse, RouteDecision, RouteRule, Router, RouterError, ShibariVerifier, TlsMode};
-use rustdesk::RustDeskEngine;
+use rustdesk::{RustDeskEngine, RustDeskError};
+
+pub use sex_http::tls13_trust_hsts::{ct_eq, hmac_sha256, sha256};
 
 /// Unified top-level facade for SexOS Server Edition Engine 1 (`sex-edge`).
 ///
@@ -60,8 +62,51 @@ pub struct EdgeEngine {
 }
 
 impl EdgeEngine {
+    /// Creates a new `EdgeEngine` with explicit non-zero cryptographic keys for DERP
+    /// (`derp_private_key`) and RustDesk (`rustdesk_server_key`).
+    ///
+    /// Production daemons MUST use this constructor with CSPRNG-generated or operator-provisioned
+    /// keys so neither DERP nor RustDesk runs unkeyed or with static material.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_keys(
+        acme_directory_url: impl Into<String>,
+        acme_jwk_thumbprint: impl Into<String>,
+        turn_realm: impl Into<String>,
+        turn_nonce: impl Into<String>,
+        turn_relay_ip: IpAddr,
+        dns_cache_capacity: usize,
+        dns_telemetry_capacity: usize,
+        derp_private_key: [u8; 32],
+        rustdesk_server_key: [u8; 32],
+    ) -> Result<Self, RustDeskError> {
+        if derp_private_key == [0u8; 32] {
+            return Err(RustDeskError::InvalidServerKey);
+        }
+        let rustdesk = RustDeskEngine::new_with_key("rustdesk.zima.lan", rustdesk_server_key)?;
+        let derp_key = sex_wg::public_key(&derp_private_key);
+        let mdns = match turn_relay_ip {
+            IpAddr::V4(v4) => MdnsResponder::with_zima_defaults(v4.octets()),
+            IpAddr::V6(_) => MdnsResponder::new(DEFAULT_MDNS_DOMAIN),
+        };
+        Ok(Self {
+            router: Router::new(),
+            dns: DnsEngine::new(dns_cache_capacity, dns_telemetry_capacity),
+            mdns,
+            certs: CertStore::new(),
+            acme: AcmeEngine::new(acme_directory_url, acme_jwk_thumbprint),
+            coord: TailnetCoordinator::new(),
+            derp: DerpRelay::new(derp_key),
+            turn: TurnServer::new(turn_realm, turn_nonce, turn_relay_ip, 49152, 65535),
+            rustdesk,
+        })
+    }
+
     /// Creates a new `EdgeEngine` with configured ACME directory, TURN relay parameters,
     /// DNS cache capacity, and telemetry ring size.
+    ///
+    /// Note: RustDesk starts unkeyed and **fails closed** (`RustDeskError::MissingServerKey`)
+    /// until configured via [`rustdesk::HbbsServer::set_server_key`]; production callers should
+    /// prefer [`Self::new_with_keys`] with CSPRNG-provisioned keys.
     pub fn new(
         acme_directory_url: impl Into<String>,
         acme_jwk_thumbprint: impl Into<String>,
@@ -71,7 +116,14 @@ impl EdgeEngine {
         dns_cache_capacity: usize,
         dns_telemetry_capacity: usize,
     ) -> Self {
-        let derp_key = sex_wg::public_key(&[0x42u8; 32]);
+        let thumbprint = acme_jwk_thumbprint.into();
+        let nonce = turn_nonce.into();
+        let mut derp_seed = alloc::vec::Vec::with_capacity(thumbprint.len() + nonce.len() + 1);
+        derp_seed.extend_from_slice(thumbprint.as_bytes());
+        derp_seed.push(b'|');
+        derp_seed.extend_from_slice(nonce.as_bytes());
+        let derp_priv = sha256(&derp_seed);
+        let derp_key = sex_wg::public_key(&derp_priv);
         let mdns = match turn_relay_ip {
             IpAddr::V4(v4) => MdnsResponder::with_zima_defaults(v4.octets()),
             IpAddr::V6(_) => MdnsResponder::new(DEFAULT_MDNS_DOMAIN),
@@ -81,10 +133,10 @@ impl EdgeEngine {
             dns: DnsEngine::new(dns_cache_capacity, dns_telemetry_capacity),
             mdns,
             certs: CertStore::new(),
-            acme: AcmeEngine::new(acme_directory_url, acme_jwk_thumbprint),
+            acme: AcmeEngine::new(acme_directory_url, thumbprint),
             coord: TailnetCoordinator::new(),
             derp: DerpRelay::new(derp_key),
-            turn: TurnServer::new(turn_realm, turn_nonce, turn_relay_ip, 49152, 65535),
+            turn: TurnServer::new(turn_realm, nonce, turn_relay_ip, 49152, 65535),
             rustdesk: RustDeskEngine::narwal_default("rustdesk.zima.lan", None),
         }
     }
