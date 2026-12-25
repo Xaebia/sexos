@@ -9,7 +9,7 @@ same way, so its files reach video memory without the CPU copying them.
   filesystem, take the ordinary way.
 - `BLOCK_SECOND_READ_RUNS` (13): SexDrive reads a run list from the second drive into memory Files
   lent it, 16 commands in flight. The controller still has no write command. Its PRP lists are its
-  own page, so a drive that hangs costs the first drive nothing.
+  own page.
 - `fs::DIRECT_PLAIN`: a program built from now on says it also takes bytes without block sums, and
   Files answers with the same word. Programs built before never get that answer.
 - **Not checked:** btrfs keeps a crc32c per 4 KiB of data, and neither the ordinary nor the direct
@@ -21,3 +21,19 @@ same way, so its files reach video memory without the CPU copying them.
 QEMU (`-device intel-iommu`): 64 MiB in 72 ms, 820 ms in short pieces; no DMA fault; the image
 unchanged. `scripts/second_drive_direct_gate.py` (CI): a file in 300 pieces that Linux wrote.
 `tests/volumes_btrfs.rs` compares every extent with the bytes, compressed and holey files included.
+
+**x17, image v646:** 512 MiB from the Samsung into video memory at 3,160 MB/s, 1,233 MB/s the
+ordinary way, same bytes. After about 2 GB the drive answered nothing more, with 16 commands in
+flight, and stayed lost until a restart. Two changes:
+
+- `read_runs` rang the submission doorbell after every completion, also with no new command. The
+  same tail twice is an invalid doorbell write in the NVMe specification (Linux avoids it for that
+  reason, "Revert nvme-pci: remove last_sq_tail"), and the first drive's path never does it. The
+  likely cause, not proven: the next x17 run says.
+- A command of the second drive that takes over 5 s (was 30 s; the first drive waits behind it)
+  now stops the controller, brings it up again and sends the read once more. The log line has CSTS:
+  all ones means the PCIe link is gone, which a controller reset can't fix. After three resets with
+  no good read in between the drive is left alone, as before. A timed-out short read also no longer
+  takes the first drive's queue down with it.
+
+The gate makes the emulated drive stall in the middle of a direct read and checks the bytes.
