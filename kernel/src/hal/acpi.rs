@@ -909,6 +909,8 @@ static BUTTON_CLAIMED: AtomicBool = AtomicBool::new(false);
 static BUTTON_PRESSED: AtomicBool = AtomicBool::new(false);
 /// Suspend to idle (`CTL_SLEEP`): the desktop is dark and waits for the lid or the button.
 static SLEEPING: AtomicBool = AtomicBool::new(false);
+/// Whether the desktop sleeps: the scheduler then holds programs back (`scheduler::thaw`).
+pub fn sleeping() -> bool { SLEEPING.load(Ordering::Relaxed) }
 /// Brightness requests waiting for the ACPI service (it runs the firmware's `_BCM`).
 static CONTROL_QUEUE: spin::Mutex<([u64; 8], usize)> = spin::Mutex::new(([0; 8], 0));
 
@@ -946,6 +948,7 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
             let (usage, n) = idle_usage();
             serial_println!("[acpi.idle.usage] states={} entries={:?}", n, &usage[..=n]);
             if value == 0 { crate::pci_power::tell_drivers(false); }
+            if value == 1 { crate::scheduler::freeze(); } else { serial_println!("[sched.sleep.thaw] programs={}", crate::scheduler::thaw()); }
             [w::OK, 0, 0, 0, 0]
         }
         w::CTL_CHARGE if !w::charge_value_ok(value) => [w::INVALID, 0, 0, 0, 0],

@@ -151,6 +151,8 @@ def main():
   g['wait'](r'\[shell\.sleep\] enter=0 by=lid ok=1',opened,30)
   g['wait'](r'\[sexacpi\.sleep\] enter=0 lps0=\\_SB\.PEPD ran=intel:6 intel:4 panel=60',opened,30)
   g['wait'](r'\[pci\.power\.sleep\] asleep=0 drivers_told=[2-9]',opened,30)
+  # Programs were held off the processor while it slept; waking lets them run again.
+  result['programs_held']=int(g['wait'](r'\[sched\.sleep\.thaw\] programs=(\d+)',opened,30)[1])
   g['wait'](r'\[sexdrive\.sleep\] asleep=0 ',opened,30)
   g['wait'](r'\[sexusb\.resume\] port=\d+ ok=1',opened,30)
   g['wait'](r'\[sexusb\.sleep\] asleep=0 devices=\d+ ports=1',opened,30)
