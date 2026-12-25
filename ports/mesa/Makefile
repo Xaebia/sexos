@@ -74,6 +74,15 @@ check-speed-host:
 	$(OUT)/speed_host 3 32
 .PHONY: check-speed-host
 
+# Scratch memory growing under a running job, on any host Vulkan driver (this checks
+# the program and its numbers; the driver under test is NVK on the x17).
+check-scratch-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_SCRATCH_HOST \
+		winsys/sexos_nvk_scratch_check.c -lvulkan -o $(OUT)/scratch_host
+	$(OUT)/scratch_host 2 50
+.PHONY: check-scratch-host
+
 # Late steering (sexos_nvk_late_check.c) on any host Vulkan driver, with a model of
 # the window: the latch, the pictures and after_submit are real, the times are not.
 check-late-host:

@@ -2576,7 +2576,7 @@ index 0000000000000000000000000000000000000000..492f25f13b63042d7cb1e5f83a76d955
 +      DEREF(REF(nvk_bvh_header)(args.output_as)).ttu_flags = s_flags;
 +}
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b607f5eb58 100644
+index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..1bbac6606939e2129fb08391518ff9bb7860da99 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -73,6 +73,12 @@ nvk_files = files(
@@ -2657,7 +2657,7 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b6
  libnvk = static_library(
    'nvk',
    [
-@@ -285,15 +323,67 @@ libnvk = static_library(
+@@ -285,15 +323,68 @@ libnvk = static_library(
      nvk_files,
      nvk_rust_h,
      nvkcl,
@@ -2704,9 +2704,10 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b6
 +  # scene is a heavier 3D run, swapchain draws through VkSurfaceKHR/VkSwapchainKHR,
 +  # rayquery traces the Rays House scene with VK_KHR_ray_query, rtpipe runs
 +  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores,
-+  # speed measures math and copies, late steers queued frames.
++  # speed measures math and copies, late steers queued frames, scratch grows
++  # the shaders' scratch memory under a running job.
 +  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery',
-+                   'rtpipe', 'ttu', 'speed', 'late']
++                   'rtpipe', 'ttu', 'speed', 'late', 'scratch']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],

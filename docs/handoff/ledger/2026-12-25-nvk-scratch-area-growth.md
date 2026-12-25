@@ -10,4 +10,8 @@
   effect at once.
 - **Change:** the queue finishes its earlier work before it drops the old area. The area only
   grows, so this costs a few waits in a program's life.
-- **Not proven yet:** the x17 run of breakdown3 rebuilt with this driver.
+- **x17, v660:** breakdown3 on Mesa 26 ran clean 2 of 2 with the change, but also 1 of 1
+  without it, so that program does not prove the cause.
+- **Proof still open:** `run nvk_sexos_scratch_check` grows the scratch area under running
+  jobs on purpose. Expected: a build without the change faults or gives wrong numbers, one
+  with it prints `result=pass`. On the host: `make -C ports/mesa check-scratch-host`.
