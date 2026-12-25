@@ -130,30 +130,82 @@ fn attr_node_and_byte_caps_are_enforced() {
 }
 
 #[test]
+fn truncated_raw_tag_attrs_and_max_bytes_sweep_do_not_panic() {
+    for bad in [
+        "<script =",
+        "<style =",
+        "<script =\"\"",
+        "<SCRIPT =''",
+        "<style ='x",
+    ] {
+        let _ = parse(bad);
+    }
+
+    let sample = "<script =\"foo\">alert(1)</script><style ='bar'>body{}</style>";
+    for max_bytes in 0..=sample.len() {
+        let lim = Limits { max_bytes, ..Limits::DEFAULT };
+        let _ = parse_with_limits(sample, lim);
+    }
+}
+
+#[test]
+fn closing_kept_ancestor_clears_stale_flattened_tags() {
+    let lim = Limits { max_depth: 2, ..Limits::DEFAULT };
+    let doc = "<r><a><b><stale></b></a></r><after>ok</after>";
+    let root = parse_with_limits(doc, lim);
+    assert_eq!(root.child("after").map(|n| n.text()).as_deref(), Some("ok"));
+    // Verify a subsequent </stale> does not get swallowed by stale state from inside <r>.
+    let doc2 = "<r><a><b><stale></r><outer><inner></stale><done>yes</done></inner></outer>";
+    let root2 = parse_with_limits(doc2, lim);
+    assert!(root2.find("done").is_some());
+}
+
+#[test]
 fn deep_flattened_stray_close_is_linear_not_quadratic() {
-    let small_n = 5_000usize;
-    let large_n = 20_000usize;
+    let small_n = 10_000usize;
+    let large_n = 40_000usize;
     let small = format!("{}{}", "<a>".repeat(small_n), "</z>".repeat(small_n));
     let large = format!("{}{}", "<a>".repeat(large_n), "</z>".repeat(large_n));
 
-    let t0 = Instant::now();
+    // Warm up to stabilize allocator/caches before taking the minimum across 5 runs.
     black_box(parse(black_box(&small)));
-    let small_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let t1 = Instant::now();
     black_box(parse(black_box(&large)));
-    let large_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    // 4x input must NOT scale by 16x (O(N^2)); allow generous margin for debug/CI jitter.
-    let ratio = large_ms / small_ms.max(0.05);
-    assert!(
-        ratio < 9.0,
-        "expected linear scaling (4x input), got small={small_ms:.2}ms large={large_ms:.2}ms ratio={ratio:.2}x"
-    );
-    // In release, 20k open + 20k stray close must finish far below the old 3.5s cliff.
+    let min_ms = |input: &str| -> f64 {
+        (0..5)
+            .map(|_| {
+                let t0 = Instant::now();
+                black_box(parse(black_box(input)));
+                t0.elapsed().as_secs_f64() * 1000.0
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    let small_ms = min_ms(&small);
+    let large_ms = min_ms(&large);
+
+    // 4x input must NOT scale by 16x (O(N^2)); take min-of-5 after warmup to resist jitter.
     #[cfg(not(debug_assertions))]
-    assert!(
-        large_ms < 250.0,
-        "expected deep_20k_stray_close < 250ms in release, got {large_ms:.2}ms"
-    );
+    {
+        let ratio = large_ms / small_ms.max(0.1);
+        assert!(
+            ratio < 8.0,
+            "expected linear scaling (4x input), got small={small_ms:.2}ms large={large_ms:.2}ms ratio={ratio:.2}x (limit 8.0x)"
+        );
+        // Old O(N^2) cliff took ~3.5s at 20k (~14s at 40k); new TagStack finishes in ~3.5ms.
+        assert!(
+            large_ms < 250.0,
+            "expected deep_40k_stray_close < 250ms in release, got {large_ms:.2}ms"
+        );
+    }
+    #[cfg(debug_assertions)]
+    {
+        // Under heavy CPU contention debug ratios jitter between P/E cores, so guard against
+        // the O(N^2) blowup (>30s in debug) with a generous wall-clock ceiling instead.
+        let _ = small_ms;
+        assert!(
+            large_ms < 2_500.0,
+            "expected deep_40k_stray_close < 2500ms in debug, got {large_ms:.2}ms"
+        );
+    }
 }

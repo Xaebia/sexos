@@ -166,8 +166,17 @@ impl TagStack {
             free_ids: Vec::new(),
             scratch: String::new(),
             overflow: 0,
-            max_tracked,
+            max_tracked: max_tracked.min(u32::MAX as usize),
         }
+    }
+
+    fn clear(&mut self) {
+        self.stack.clear();
+        self.ids.clear();
+        self.names.clear();
+        self.positions.clear();
+        self.free_ids.clear();
+        self.overflow = 0;
     }
 
     fn key_into<'a>(scratch: &'a mut String, name: &'a str) -> &'a str {
@@ -313,6 +322,7 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
             }
             // Close up to the matching element, if it is open at all.
             if let Some(pos) = kept.close_matching(name) {
+                flattened.clear();
                 let at = pos + 1;
                 while stack.len() > at {
                     let done = stack.pop().unwrap();
@@ -364,13 +374,15 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
                     empty = false;
                     has_attrs = true;
                     if store { attrs.push((String::from(key), value)); }
-                } else {
+                } else if j < b.len() {
                     // Skip the stray character whole: stepping one byte could land inside
                     // a UTF-8 sequence and the next slice would panic (issue #261).
-                    j += text[j.min(text.len())..].chars().next().map_or(1, char::len_utf8);
+                    j += text[j..].chars().next().map_or(1, char::len_utf8);
+                } else {
+                    break;
                 }
             }
-            i = j;
+            i = j.min(b.len());
             let void = VOID.iter().any(|v| v.eq_ignore_ascii_case(lower))
                 || (has_attrs && (lower.eq_ignore_ascii_case("link") || lower.eq_ignore_ascii_case("meta")));
             if empty || void {
