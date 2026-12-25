@@ -217,6 +217,9 @@ pub(super) struct Service<'a> {
     time_kicks: u64,
     /// TSC ticks spent answering kicks, start to end.
     time_kick_tsc: u64,
+    /// ms with a batch handed to the GPU and not finished, and since when that has been so.
+    time_gpu_ms: u64,
+    gpu_since: Option<u64>,
     time_wait_ms: u64,
     time_waits: u64,
     time_late_wakes: u64,
@@ -673,6 +676,8 @@ impl<'a> Service<'a> {
             time_room_ms: 0,
             time_kicks: 0,
             time_kick_tsc: 0,
+            time_gpu_ms: 0,
+            gpu_since: None,
             waiters: [None; MAX_CLIENTS],
             live: false,
             slept_out: false,
@@ -761,6 +766,19 @@ impl<'a> Service<'a> {
                 !c.is_bind && self.completed(k) < self.queues.sealed(c.slot).unwrap_or(0)
             })
         })
+    }
+
+    /// [`Self::refresh_status`], and adds up how long the GPU has owed this lane work. A
+    /// program that waits long while `gpu_ms` stays well below the window's length leaves
+    /// the GPU idle between its batches.
+    pub(super) fn count_gpu_time(&mut self) -> bool {
+        let owes = self.refresh_status();
+        let now = sex_pdx::get_ticks();
+        if let Some(since) = self.gpu_since {
+            self.time_gpu_ms += now.wrapping_sub(since);
+        }
+        self.gpu_since = owes.then_some(now);
+        owes
     }
 
     /// Called once by a serve loop that runs [`Self::finish_waits`] and
@@ -1554,17 +1572,19 @@ impl<'a> Service<'a> {
         // 106 for 60 s, 4.3 million kicks) is lost after STALL_MS rather than waited
         // on for good; the line names the entry it is stuck behind.
         let now = sex_pdx::get_ticks();
+        self.count_gpu_time();
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
                     self.time_room_ms, self.time_kicks,
                     self.time_kick_tsc / super::TSC_PER_US.load(super::Ordering::Relaxed).max(1),
-                    self.time_wait_ms, self.time_waits, self.time_late_wakes
+                    self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_gpu_ms
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
                 (self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_kick_tsc) = (0, 0, 0, 0);
+                self.time_gpu_ms = 0;
             }
             self.probe_at = now;
             // A program lane is judged by `watch_stalls`, which tells its programs through
@@ -1609,7 +1629,7 @@ impl<'a> Service<'a> {
                 self.kick_count
             );
         }
-        self.publish_status();
+        self.count_gpu_time();
         match drained {
             Drain::Lost(_) => v3::LOST,
             _ => 0,
