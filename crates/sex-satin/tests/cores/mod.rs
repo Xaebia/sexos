@@ -60,8 +60,11 @@ pub(crate) fn go(gpu: &Gpu, s: &mut Slots) {
     }
     s[0x30] = hit;
     s[0x32] = [0, m.instance, 0, 0];
-    s[0x38] = [if ask || m.is_box { *n as u32 + 1 } else { u32::MAX }, 0x0240_0800, 0, 0];
-    s[0x3c] = root;
+    // An RTX 3070 has nothing left to go on with once it has settled a triangle itself.
+    if ask || m.is_box {
+        s[0x38] = [*n as u32 + 1, 0x0240_0800, 0, 0];
+        s[0x3c] = root;
+    }
 }
 
 fn node(gpu: &Gpu, at: u64, ray: &Ray, inside: Option<(u32, &Ray)>, depth: u32, met: &mut Vec<Met>) {

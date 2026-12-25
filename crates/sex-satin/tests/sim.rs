@@ -2225,6 +2225,60 @@ fn ray_queries_find_what_the_cpu_finds() {
     }
 }
 
+/// Memory the CPU cannot reach: any word goes there and back, and scenes live there.
+#[test]
+fn the_gpus_own_memory_holds_scenes() {
+    /// The simulator's queue, but for a CPU that sees only the lower 6 MiB.
+    struct Far(SimQueue);
+    impl sex_satin::device::Queue for Far {
+        fn write(&mut self, va: u64, words: &[u32]) {
+            assert!(va + 4 * words.len() as u64 <= VA + (6 << 20), "the CPU wrote to {va:#x}");
+            self.0.write(va, words)
+        }
+        fn read(&mut self, va: u64, out: &mut [u32]) {
+            assert!(va + 4 * out.len() as u64 <= VA + (6 << 20), "the CPU read {va:#x}");
+            self.0.read(va, out)
+        }
+        fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+            self.0.execute(va, words)
+        }
+    }
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(Far(SimQueue(Gpu::new())), VA, 6 << 20, setup).unwrap();
+    dev.add_local(VA + (7 << 20), 1 << 20).unwrap();
+    let used = dev.used();
+    let b = dev.create_local_buffer(400).unwrap();
+    assert!(b.va >= VA + (7 << 20));
+    dev.write(&b, 0, &[7; 100]).unwrap();
+    dev.write(&b, 3, &[1, 2, 3, 4, 5, 6]).unwrap();
+    let mut back = [0; 9];
+    dev.read(&b, 2, &mut back).unwrap();
+    assert_eq!(back, [7, 1, 2, 3, 4, 5, 6, 7, 7]);
+    dev.destroy_buffer(b).unwrap();
+    assert_eq!(dev.used(), used);
+    // What does not fit goes where it went before.
+    let big = dev.create_local_buffer(2 << 20).unwrap();
+    assert!(big.va < VA + (6 << 20));
+    dev.destroy_buffer(big).unwrap();
+    for on_cores in [false, true] {
+        let wrong = sex_satin::rays_check::run(&mut dev, on_cores).unwrap();
+        assert_eq!((wrong.rays, wrong.leaks), (0, 0), "{:?}", wrong.first);
+    }
+    assert_eq!(dev.used(), used);
+}
+
+/// The rays that time the GPU hit the same things in software and on the cores.
+#[test]
+fn timed_rays_agree() {
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    for kind in 0..4 {
+        let [soft, cores] = [false, true].map(|on| sex_satin::rays_check::speed(&mut dev, 16, kind, on).unwrap().1);
+        assert_eq!(soft == 0, kind == 0, "kind {kind}: {soft}");
+        assert!(soft.abs_diff(cores) <= 2, "kind {kind}: {soft} and {cores}");
+    }
+}
+
 /// The ray traced picture: a floor, balls, sky, and shadows on the floor.
 #[test]
 fn rays_draw_a_picture() {

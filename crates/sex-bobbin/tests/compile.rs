@@ -374,13 +374,15 @@ fn shader_language_kernels_compile() {
         ("ray_queries", s::ray_queries()),
         ("ray_picture", s::ray_picture()),
         ("ray_closest", s::ray_closest()),
+        ("ray_speed", s::ray_speed()),
+        ("copy_words", s::copy_words()),
         ("ray_slots", s::ray_slots()),
         ("texture_formats", s::texture_formats()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         save(name, &k);
-        if matches!(*name, "ray_queries" | "ray_picture" | "ray_closest") {
+        if matches!(*name, "ray_queries" | "ray_picture" | "ray_closest" | "ray_speed") {
             let how = sex_bobbin::Options { ray_cores: true, ..Default::default() };
             let k = sex_bobbin::compile_with(spv, &how).unwrap_or_else(|e| panic!("{name} on the ray cores: {e:?}"));
             sex_bobbin::sched::verify(&k.code).unwrap_or_else(|e| panic!("{name} on the ray cores: {e}"));

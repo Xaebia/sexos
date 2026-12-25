@@ -469,9 +469,11 @@ pub struct Picture {
 const BALL: usize = 16;
 /// Balls on each side of the field.
 const FIELD: usize = 8;
+/// Rays a lane in [`speed`].
+pub const RAYS_EACH: u32 = 8;
 
-/// A field of balls on a floor, with `sky` rays a pixel for the light of the sky.
-pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, on_cores: bool) -> Result<Picture, Error> {
+/// A field of balls on a floor.
+fn field<Q: Queue>(dev: &mut Device<Q>) -> Result<(Scene, [RayShape; 2]), Error> {
     // A cube's faces blown up into a ball.
     let mut ball = Vec::new();
     for face in 0..6 {
@@ -506,6 +508,31 @@ pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, on_cores: boo
         }
     }
     let scene = dev.create_scene(&instances)?;
+    Ok((scene, [ball, floor]))
+}
+
+/// How long `RAYS_EACH` rays from each of `size` x `size` lanes take, in nanoseconds, and
+/// how many hit something. For the kinds see `ray_speed.comp`.
+pub fn speed<Q: Queue>(dev: &mut Device<Q>, size: u32, kind: u32, on_cores: bool) -> Result<(u64, u64), Error> {
+    let (scene, shapes) = field(dev)?;
+    let out = dev.create_buffer(u64::from(size * size) * 4)?;
+    let clock = dev.create_buffer(32)?;
+    let pipeline = dev.create_pipeline_with(&sex_bobbin::samples::ray_speed(), &how(on_cores))?;
+    let set = [Bound::Buffer(&scene.buffer), Bound::Buffer(&out)];
+    let groups = size.div_ceil(8);
+    let ns = time(dev, &mut |c, dev, p| c.dispatch_bound(dev, p, &[&set], &[kind, size, RAYS_EACH], [groups, groups, 1]), &pipeline, &clock)?;
+    let mut hits = vec![0u32; (size * size) as usize];
+    dev.read(&out, 0, &mut hits)?;
+    for b in [out, clock, scene.buffer, shapes[0].buffer, shapes[1].buffer] {
+        dev.destroy_buffer(b)?;
+    }
+    dev.destroy_pipeline(pipeline)?;
+    Ok((ns, hits.iter().map(|&h| u64::from(h)).sum()))
+}
+
+/// That field, with `sky` rays a pixel for the light of the sky.
+pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, on_cores: bool) -> Result<Picture, Error> {
+    let (scene, [ball, floor]) = field(dev)?;
     let out = dev.create_buffer(u64::from(size * size) * 4)?;
     let clock = dev.create_buffer(32)?;
     let pipeline = dev.create_pipeline_with(&sex_bobbin::samples::ray_picture(), &how(on_cores))?;

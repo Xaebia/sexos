@@ -228,6 +228,8 @@ pub struct Flight {
 /// Root tables and QMDs are 256-byte aligned (`QMD_ADDRESS_SHIFTED8`, constant buffers).
 const SLOT_ALIGN: u64 = 256;
 const QMD_BYTES: u64 = 256;
+/// What one copy to or from the GPU's own memory moves at most: 1 MiB.
+const STAGE_WORDS: usize = 1 << 18;
 /// Shader code: 256-byte aligned, plus 256 bytes of slack after it (the instruction
 /// prefetcher may read past the last instruction).
 const CODE_ALIGN: u64 = 256;
@@ -238,6 +240,8 @@ const FENCE_BASE: u32 = 0x5a71_0000;
 pub struct Device<Q: Queue> {
     pub queue: Q,
     pub(crate) heap: Heap,
+    /// The GPU's own memory, if any was added, and the shader that reaches it.
+    local: Option<(Heap, Pipeline)>,
     setup: ComputeSetup,
     set_up: bool,
     pools: Option<Pools>,
@@ -256,13 +260,65 @@ impl<Q: Queue> Device<Q> {
     pub fn new(queue: Q, base: u64, bytes: u64, setup: ComputeSetup) -> Result<Self, Error> {
         let mut heap = Heap::new(Kind::Sysmem, base, bytes);
         let fence = heap.alloc(16, 16)?;
-        let mut d = Device { queue, heap, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, fence, point: 0 };
+        let mut d = Device { queue, heap, local: None, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, fence, point: 0 };
         d.queue.write(fence, &[0]);
         Ok(d)
     }
 
     pub fn used(&self) -> u64 {
-        self.heap.used()
+        self.heap.used() + self.local.as_ref().map_or(0, |l| l.0.used())
+    }
+
+    /// Gives the device `[base, base + bytes)` of the GPU's own memory (VRAM), which the CPU
+    /// need not reach. Ray tracing scenes go there from now on.
+    pub fn add_local(&mut self, base: u64, bytes: u64) -> Result<(), Error> {
+        let copy = self.create_pipeline(&sex_bobbin::samples::copy_words())?;
+        self.local = Some((Heap::new(Kind::Vram, base, bytes), copy));
+        Ok(())
+    }
+
+    /// A buffer in the GPU's own memory where there is any left, otherwise like
+    /// [`Device::create_buffer`]. Its contents are undefined. [`Device::write`] and
+    /// [`Device::read`] work as on any other, by way of a copy that the GPU makes.
+    pub fn create_local_buffer(&mut self, bytes: u64) -> Result<Buffer, Error> {
+        let bytes = (bytes + 3) & !3;
+        match self.local.as_mut().map(|l| l.0.alloc(bytes.max(4), SLOT_ALIGN)) {
+            Some(Ok(va)) => Ok(Buffer { va, bytes }),
+            _ => self.create_buffer(bytes),
+        }
+    }
+
+    fn is_local(&self, va: u64) -> bool {
+        self.local.as_ref().is_some_and(|(h, _)| va >= h.base && va - h.base < h.size)
+    }
+
+    /// Copies between buffers on the GPU and waits for it.
+    fn copy(&mut self, to: &Buffer, from: &Buffer) -> Result<(), Error> {
+        let Some((heap, copy)) = self.local.take() else { return Err(Error::Bindings) };
+        // Shaders take buffers from 16-byte steps on.
+        let whole = |b: &Buffer| (Buffer { va: b.va & !15, bytes: b.bytes + b.va % 16 }, (b.va % 16 / 4) as u32);
+        let ((to, first_to), (from, first_from), words) = (whole(to), whole(from), (to.bytes / 4) as u32);
+        let mut c = self.commands();
+        let r = c.dispatch(self, &copy, &[&to, &from], &[words, first_to, first_from], [words.div_ceil(64), 1, 1]);
+        let r = r.and_then(|()| self.submit(c));
+        self.local = Some((heap, copy));
+        r
+    }
+
+    /// Runs `f` on each part of `b` that one copy moves: a buffer the CPU reaches, the part
+    /// itself, and where it starts, in words.
+    fn staged(&mut self, b: &Buffer, first: usize, words: usize, f: &mut dyn FnMut(&mut Self, &Buffer, &Buffer, usize) -> Result<(), Error>) -> Result<(), Error> {
+        let mut at = 0;
+        while at < words {
+            let n = (words - at).min(STAGE_WORDS);
+            let part = Buffer { va: b.va + (first + at) as u64 * 4, bytes: n as u64 * 4 };
+            let stage = self.create_buffer(part.bytes)?;
+            let r = f(self, &stage, &part, at);
+            self.destroy_buffer(stage)?;
+            r?;
+            at += n;
+        }
+        Ok(())
     }
 
     /// `vkCreateBuffer` + memory: zero-filled.
@@ -284,6 +340,9 @@ impl<Q: Queue> Device<Q> {
     }
 
     pub fn destroy_buffer(&mut self, b: Buffer) -> Result<(), Error> {
+        if self.is_local(b.va) {
+            return Ok(self.local.as_mut().map_or(Ok(()), |l| l.0.free(b.va, b.bytes.max(4)))?);
+        }
         Ok(self.heap.free(b.va, b.bytes.max(4))?)
     }
 
@@ -406,6 +465,12 @@ impl<Q: Queue> Device<Q> {
         if (first + words.len()) as u64 * 4 > b.bytes {
             return Err(Error::Bindings);
         }
+        if self.is_local(b.va) {
+            return self.staged(b, first, words.len(), &mut |dev, stage, part, at| {
+                dev.queue.write(stage.va, &words[at..][..part.bytes as usize / 4]);
+                dev.copy(part, stage)
+            });
+        }
         self.queue.write(b.va + first as u64 * 4, words);
         Ok(())
     }
@@ -414,13 +479,21 @@ impl<Q: Queue> Device<Q> {
         if (first + out.len()) as u64 * 4 > b.bytes {
             return Err(Error::Bindings);
         }
+        if self.is_local(b.va) {
+            return self.staged(b, first, out.len(), &mut |dev, stage, part, at| {
+                dev.copy(stage, part)?;
+                dev.queue.read(stage.va, &mut out[at..][..part.bytes as usize / 4]);
+                Ok(())
+            });
+        }
         self.queue.read(b.va + first as u64 * 4, out);
         Ok(())
     }
 
-    /// `vkCreateComputePipelines` from one SPIR-V compute module.
+    /// `vkCreateComputePipelines` from one SPIR-V compute module. Ray queries go to the ray
+    /// tracing cores.
     pub fn create_pipeline(&mut self, spirv: &[u32]) -> Result<Pipeline, Error> {
-        self.create_pipeline_with(spirv, &sex_bobbin::Options::default())
+        self.create_pipeline_with(spirv, &sex_bobbin::Options { ray_cores: true, ..Default::default() })
     }
 
     /// The same, compiled as `how` says.

@@ -2,7 +2,8 @@
 
 - `sex_bobbin::Options::ray_cores` turns `GL_EXT_ray_query` into instructions for the ray
   tracing cores (TTU) of an SM86 GPU instead of the walk in software. The same shaders and the
-  same scenes work both ways; `Device::create_pipeline_with` takes the options. Off unless asked.
+  same scenes work both ways. Satin's compute pipelines use the cores
+  (`Device::create_pipeline_with` takes other options); drawing shaders still walk in software.
 - `sex_satin::rays` writes a second tree for the cores into each shape and scene (`Cores`).
   Its layout was read out of trees that a driver built and is confirmed on an RTX 3070:
   nodes of 128 bytes with up to 12 children in 8-bit boxes, one triangle per 128-byte block,
@@ -15,5 +16,15 @@
 - Fixed: the inliner could name the wrong block in a phi after a call had been put in.
 - Checks: `cores_check` (scene by scene against the software walk), `rays_check` on the cores,
   and a model of the cores in the simulator.
-- x17 (v644, three rounds by turns): every checked ray right, no faults. 1024 x 1024 picture
-  3.94 ms in software, 2.06 ms on the cores; sky rays 241 and 303 million a second.
+- Scenes belong in the GPU's own memory. From main memory every line the caches lack comes over
+  PCIe, and scattered rays then wait 60 times longer. `Device::add_local` gives a device VRAM;
+  scenes go there by themselves, and `write` and `read` reach it through a copy on the GPU.
+- x17 (v644), every checked ray right, no faults, 1024 x 1024, two rounds by turns:
+
+  | | software, main memory | software, VRAM | cores, main memory | cores, VRAM |
+  |---|---|---|---|---|
+  | picture | 3.96 ms | 2.98 ms | 1.97 ms | 0.64 ms |
+  | with 8 sky rays a pixel | 32.3 ms | 28.1 ms | 23.5 ms | 1.78 ms |
+  | sky rays a second | 240 M | 270 M | 316 M | 5,970 M |
+  | scattered rays, first hit | 56 M | 205 M | 78 M | 4,650 M |
+  | scattered rays, nearest hit | 44 M | 163 M | 64 M | 3,740 M |

@@ -47,7 +47,7 @@ void main() {
         s.hit = rtLoad(0x30u);
         said[i * 3u + k] = s;
         // Nothing left to go on with.
-        if (s.hit.w >> 25 == 0x70u || s.hit.w == ~0u) break;
+        if (s.hit.w >> 25 == 0x70u || s.hit.w == ~0u || (s.on0.x | s.on0.y) == 0u) break;
         on0 = s.on0;
         on1 = s.on1;
         on2 = s.on2;

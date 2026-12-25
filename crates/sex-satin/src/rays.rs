@@ -573,7 +573,7 @@ impl<Q: Queue> Device<Q> {
     /// `vkCmdBuildAccelerationStructuresKHR`, bottom level.
     pub fn create_shape(&mut self, geometries: &[Geometry]) -> Result<RayShape, Error> {
         let mut s = shape_words(geometries)?;
-        let buffer = self.create_buffer(s.words.len() as u64 * 4)?;
+        let buffer = self.create_local_buffer(s.words.len() as u64 * 4)?;
         let cores = s.cores as u32 * 4;
         if s.boxes {
             Cores::place_boxes(&mut s.words[s.cores..], buffer.va + u64::from(cores));
@@ -585,7 +585,7 @@ impl<Q: Queue> Device<Q> {
     /// The top level. The shapes must outlive it.
     pub fn create_scene(&mut self, instances: &[Instance]) -> Result<Scene, Error> {
         let words = scene_words(instances);
-        let buffer = self.create_buffer(words.len() as u64 * 4)?;
+        let buffer = self.create_local_buffer(words.len() as u64 * 4)?;
         self.write(&buffer, 0, &words)?;
         Ok(Scene { buffer })
     }

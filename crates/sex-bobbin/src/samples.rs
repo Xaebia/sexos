@@ -1181,6 +1181,10 @@ built! {
     ray_slots,
     /// A picture made of rays: camera, shadows, open sky.
     ray_picture,
+    /// Words from one buffer to another.
+    copy_words,
+    /// Rays and little else, to time them.
+    ray_speed,
     /// Gradients of 3D and cube textures, offsets chosen at run time.
     texture_gradients,
     /// Packed and compressed formats.
