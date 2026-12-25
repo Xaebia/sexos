@@ -4048,6 +4048,8 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         "[sexblock.abi.reply.encode] caller={} status={}",
         msg.caller_pd, reply_val
     ); }
+    // Answering and sleeping for the next request in one entry would sleep past the look.
+    if raid::look_due() { pdx_reply(msg.caller_pd, reply_val); return; }
     match sex_pdx::ipc_recv::pdx_reply_recv(msg.caller_pd, reply_val) {
         Ok(m) => *next = m,
         Err(()) => { pdx_reply(msg.caller_pd, reply_val); }
@@ -4140,5 +4142,5 @@ pub extern "C" fn _start() -> ! {
     sex_pdx::serial_record!("[sexdrive.boot.serving]");
     SERVING.store(true, Ordering::Relaxed);
     let mut next: Option<sex_pdx::PdxMessage> = None;
-    loop { service_next_request(&mut next); }
+    loop { raid::look_at_second(&mut next); service_next_request(&mut next); }
 }

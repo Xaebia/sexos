@@ -12540,6 +12540,9 @@ version = "0.1.0"
 [[package]]
 name = "sex-pcipm"
 version = "0.1.0"
+dependencies = [
+ "sex-hotplug",
+]
 
 [[package]]
 name = "sex-pdx"

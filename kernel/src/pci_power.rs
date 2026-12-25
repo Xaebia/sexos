@@ -10,7 +10,7 @@
 use crate::hal::pci::{pci_config_read, pci_config_write, PciDevice};
 use crate::serial_println;
 use core::sync::atomic::{AtomicBool, Ordering};
-use sex_pcipm::{aspm, pm, Bdf, Config};
+use sex_pcipm::{aspm, pm, revive, Bdf, Config};
 
 const MAX_PAGES: usize = 128;
 const MAX_SAVED: usize = 16;
@@ -65,11 +65,34 @@ fn map_ecam(devices: &[PciDevice]) -> usize {
     n
 }
 
+/// Devices whose link [`revive_links`] brought up.
+static REVIVED: spin::Mutex<alloc::vec::Vec<Bdf>> = spin::Mutex::new(alloc::vec::Vec::new());
+pub fn revived(d: &PciDevice) -> bool { d.ecam == 0 && REVIVED.lock().contains(&Bdf::new(d.bus, d.dev, d.func)) }
+
+/// BOOT, before the first bus walk: root ports whose link never came up
+/// (`sex_pcipm::revive`). Firmware gave such a device no addresses, so it gets them here.
+pub fn revive_links() {
+    let t = crate::boot_cost::now();
+    let claimed = |base: u64, size: u64| crate::MEMMAP_REQUEST.response().is_none_or(|m| m.entries().iter().any(|e| base < e.base + e.length && e.base < base + size));
+    for i in 0..=255u8 {
+        let port = Bdf::new(0, i >> 3, i & 7);
+        let Some(r) = revive::revive(&mut Hw, port) else { continue };
+        let window = revive::free_window(&mut Hw, 0, 1 << 20, claimed);
+        let id = Hw.read(r.child, 0);
+        let placed = revive::place(&mut Hw, port, r.child, window);
+        serial_println!("[pci.link.revived] port={} device={} id={:08x} gen={} width={} failed_gen={} window={:#x} placed={}",
+            port, r.child, id, r.gen, r.width, r.failed_gen, window.map_or(0, |w| w.base), placed as u8);
+        REVIVED.lock().push(r.child);
+    }
+    crate::boot_cost::add(crate::boot_cost::Bucket::Revive, t, REVIVED.lock().len() as u64);
+}
+
 /// BOOT, before any lease: link power states for every PCIe link in segment 0
-/// (devices behind VMD are on VMD's own links and are left as firmware set them).
+/// (devices behind VMD are on VMD's own links and are left as firmware set them; a revived
+/// link is weak enough to stay awake).
 pub fn boot(devices: &[PciDevice]) {
     let ecam = map_ecam(devices);
-    let functions: alloc::vec::Vec<Bdf> = devices.iter().filter(|d| d.ecam == 0).map(|d| Bdf::new(d.bus, d.dev, d.func)).collect();
+    let functions: alloc::vec::Vec<Bdf> = devices.iter().filter(|d| d.ecam == 0 && !revived(d)).map(|d| Bdf::new(d.bus, d.dev, d.func)).collect();
     let forbidden = ASPM_FORBIDDEN.load(Ordering::Acquire);
     let r = aspm::configure(&mut Hw, &functions, aspm::Policy::POWERSAVE, forbidden);
     let mut changed = 0;
