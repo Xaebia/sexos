@@ -83,6 +83,14 @@ impl sv::Disk for ImageDisk<'_> {
 /// The block device itself, by absolute sector, through Files' shared block buffer.
 /// Nothing is ever written through it.
 struct DeviceDisk { sectors: u64, op: u64 }
+/// Where the time of ordinary reads from a mounted disk goes, in TSC cycles since boot:
+/// the block calls, getting the buffer, all of the volume's read (block calls included),
+/// the copy to the client, and from one read's end to the next one's start (a pause longer
+/// than 2^25 cycles isn't counted).
+struct Spent { reads: u64, bytes: u64, calls: u64, device: u64, buffer: u64, volume: u64, copy: u64, between: u64, ended: u64 }
+static mut SPENT: Spent = Spent { reads: 0, bytes: 0, calls: 0, device: 0, buffer: 0, volume: 0, copy: 0, between: 0, ended: 0 };
+fn spent() -> &'static mut Spent { unsafe { &mut *core::ptr::addr_of_mut!(SPENT) } }
+fn cycles() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 impl sv::Disk for DeviceDisk {
     fn sectors(&self) -> u64 { self.sectors }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> sv::Result<()> {
@@ -93,7 +101,10 @@ impl sv::Disk for DeviceDisk {
         let mut done = 0;
         while done < buf.len() {
             let n = (buf.len() - done).min(room);
+            let began = cycles();
             if DiskFs::diskfs_block_call(self.op, lba * sv::SECTOR as u64 + done as u64, n as u64, sex_pdx::SLOT_BUF_LEND) != 0 { return Err(sv::Error::Io); }
+            spent().device += cycles().saturating_sub(began);
+            spent().calls += 1;
             let shared = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
             buf[done..done + n].copy_from_slice(shared);
             done += n;
@@ -348,6 +359,22 @@ fn find(path: &[u8]) -> Option<(usize, &[u8])> {
 /// The image a change through the SexOS filesystem would touch while it is mounted.
 pub fn busy(id: u64) -> bool { mounts().iter().any(|m| matches!(m.source, Source::Image { id: i, .. } if i == id)) }
 
+fn note_read(bytes: u64, [t0, t1, t2, t3]: [u64; 4]) {
+    let s = spent();
+    let pause = t0.saturating_sub(s.ended);
+    s.reads += 1;
+    s.bytes += bytes;
+    s.buffer += t1.saturating_sub(t0);
+    s.volume += t2.saturating_sub(t1);
+    s.copy += t3.saturating_sub(t2);
+    if pause < 1 << 25 { s.between += pause; }
+    s.ended = t3;
+    if s.reads.is_power_of_two() {
+        sex_pdx::serial_record!("[files.volume.read] reads={} total_kib={} calls={} device_kcycles={} buffer_kcycles={} volume_kcycles={} copy_kcycles={} between_kcycles={}",
+            s.reads, s.bytes >> 10, s.calls, s.device >> 10, s.buffer >> 10, s.volume >> 10, s.copy >> 10, s.between >> 10);
+    }
+}
+
 /// One request on a path under `/media`.
 pub fn run(fs: Option<&mut Fs<'static, FsDisk>>, r: w::Request, path: &[u8], data: &mut [u8]) -> Result<u32, u8> {
     usb_flush_on_demand();
@@ -385,8 +412,15 @@ pub fn run(fs: Option<&mut Fs<'static, FsDisk>>, r: w::Request, path: &[u8], dat
                 if let Some(blocks) = read_direct(m, client, inner, &r, data) { return Ok(blocks); }
             }
             let want = (r.length as usize).min(data.len()).min(w::IO_MAX);
+            let device = matches!(m.source, Source::Device { .. });
+            let t0 = cycles();
             let mut own = vec![0u8; want];
-            with(fs, m, |v, d| v.read(d, inner, r.offset, &mut own)).map(|n| { data[..n].copy_from_slice(&own[..n]); n as u32 })
+            let t1 = cycles();
+            let got = with(fs, m, |v, d| v.read(d, inner, r.offset, &mut own));
+            let t2 = cycles();
+            let answer = got.map(|n| { data[..n].copy_from_slice(&own[..n]); n as u32 });
+            if device { note_read(answer.unwrap_or(0) as u64, [t0, t1, t2, cycles()]); }
+            answer
         }
         // The client can change its region at any time: copy before the volume sees it.
         w::WRITE => {
