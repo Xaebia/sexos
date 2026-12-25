@@ -168,8 +168,9 @@ pub(crate) fn pack_glyph_key(
     size_arg: u32,
     glyph_box_w: usize,
 ) -> (u64, u64) {
-    let k0 = font_id ^ (gn as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let k1 = ((is_scalar_key as u64) << 46)
+    let k0 = font_id;
+    let k1 = ((gn as u64) << 47)
+        | ((is_scalar_key as u64) << 46)
         | ((id_or_scalar as u64 & 0x1F_FFFF) << 25)
         | ((size_arg as u64 & 0x7FFF) << 10)
         | (glyph_box_w as u64 & 0x3FF);

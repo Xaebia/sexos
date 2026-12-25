@@ -247,10 +247,50 @@ fn test_arena_mutation_never_returns_stale_unchanged() {
     // Now calling publish_to_arena_if_changed with the source MUST detect mismatch and re-publish!
     let out4 = source.publish_to_arena_if_changed(&mut arena, 640, 360, 6000).unwrap();
     assert!(out4.was_published(), "publish_argb_with must invalidate live source skip cache");
+
+    // Moving a previously published source through consuming builders `with_overlay_mode` and
+    // `with_skip_hidden` must also bump mutation_gen so stale Unchanged is never returned.
+    let source = source.with_overlay_mode(PresentationOverlayMode::LowerThird);
+    let out5 = source.publish_to_arena_if_changed(&mut arena, 640, 360, 7000).unwrap();
+    assert!(out5.was_published(), "with_overlay_mode must publish fresh pixels");
+    assert_eq!(out5.descriptor().overlay(), Some(PresentationOverlayMode::LowerThird));
+
+    let mut source = source.with_skip_hidden(false);
+    source.deck_mut().slides[1].hidden = true;
+    // With skip_hidden=false, advancing onto hidden slide 1 succeeds and publishes fresh pixels.
+    assert!(source.next_step());
+    let out6 = source.publish_to_arena_if_changed(&mut arena, 640, 360, 8000).unwrap();
+    assert!(out6.was_published(), "with_skip_hidden(false) + next_step must publish hidden slide 1");
+
+    // Verify `with_skip_hidden` alone bumps mutation_gen when changed (bypassing O(1) fast-skip).
+    let mut arena2 = PresentationArena::new(320, 180, DEFAULT_PRESENTATION_PKU_KEY).unwrap();
+    let mut src2 = LivePresentationSource::new(make_text_heavy_deck());
+    src2.deck_mut().slides[0].hidden = true;
+    src2.goto_slide(1);
+    let d_init = src2.publish_to_arena(&mut arena2, 320, 180, 100).unwrap();
+    assert_eq!(d_init.epoch, 1);
+    let src2_moved = src2.with_skip_hidden(false);
+    let out_skip = src2_moved.publish_to_arena_if_changed(&mut arena2, 320, 180, 200).unwrap();
+    assert!(matches!(out_skip, PublishOutcome::Unchanged(_)));
+    let src2_trans = src2_moved.with_overlay_mode(PresentationOverlayMode::TransparentSlide);
+    let out_trans = src2_trans.publish_to_arena_if_changed(&mut arena2, 320, 180, 300).unwrap();
+    assert!(out_trans.was_published(), "with_overlay_mode after publish must render fresh pixels");
+    assert_eq!(out_trans.descriptor().overlay(), Some(PresentationOverlayMode::TransparentSlide));
 }
 
 #[test]
 fn bench_render_and_publish_release() {
+    if cfg!(debug_assertions) {
+        // Keep debug CI fast; full 1080p/4K benchmark runs in `--release`.
+        let deck = make_text_heavy_deck();
+        let source = LivePresentationSource::new(deck);
+        let mut arena = PresentationArena::new(320, 180, DEFAULT_PRESENTATION_PKU_KEY).unwrap();
+        let d0 = source.publish_to_arena(&mut arena, 320, 180, 1).unwrap();
+        let out = source.publish_to_arena_if_changed(&mut arena, 320, 180, 2).unwrap();
+        assert_eq!(out, PublishOutcome::Unchanged(d0));
+        return;
+    }
+
     let deck = make_text_heavy_deck();
     let slide = &deck.slides[0];
 

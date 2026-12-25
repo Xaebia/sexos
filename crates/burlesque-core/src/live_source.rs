@@ -165,12 +165,18 @@ impl LivePresentationSource {
     }
 
     pub fn with_overlay_mode(mut self, mode: PresentationOverlayMode) -> Self {
-        self.overlay_mode = mode;
+        if self.overlay_mode != mode {
+            self.overlay_mode = mode;
+            self.bump_gen();
+        }
         self
     }
 
     pub fn with_skip_hidden(mut self, skip_hidden: bool) -> Self {
-        self.skip_hidden = skip_hidden;
+        if self.skip_hidden != skip_hidden {
+            self.skip_hidden = skip_hidden;
+            self.bump_gen();
+        }
         self
     }
 
