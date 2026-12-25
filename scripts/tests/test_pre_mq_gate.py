@@ -13,11 +13,27 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "pre_mq_gate.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import pre_mq_gate as gate  # noqa: E402
+
+
+def _strict_json_loads(text: str) -> Any:
+    def reject_const(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token}")
+
+    def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, val in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key: {key!r}")
+            out[key] = val
+        return out
+
+    return json.loads(text, parse_constant=reject_const, object_pairs_hook=no_dups)
 
 
 def _write_exec(path: Path, body: str) -> None:
@@ -154,7 +170,16 @@ class PreMqGateTests(unittest.TestCase):
             by_name = _checks_by_name(report)
             self.assertTrue(report["ok"])
             self.assertEqual(report["status"], "PASS")
-            for name in ("kernel_size", "abi_freeze", "self_wait_pin", "mesa_check_wire", "x17_pr_check", "merge_queue"):
+            for name in (
+                "kernel_size",
+                "abi_freeze",
+                "self_wait_pin",
+                "mesa_check_wire",
+                "x17_pr_check",
+                "tls_platform",
+                "merge_queue",
+                "pr_overlap",
+            ):
                 self.assertEqual(by_name[name]["status"], "SKIPPED", name)
             self.assertEqual(by_name["merge_base"]["status"], "PASS")
 
@@ -532,7 +557,7 @@ class PreMqGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            data = json.loads(proc.stdout)
+            data = _strict_json_loads(proc.stdout)
             self.assertTrue(data["ok"])
             self.assertEqual(data["status"], "WARN")
             self.assertIn("LOW SLACK", data["warnings"][0])
@@ -644,7 +669,7 @@ class PreMqGateTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertLess(elapsed, 5.0)
             self.assertFalse(marker.exists(), "default mode must not execute bench scripts")
-            data = json.loads(proc.stdout)
+            data = _strict_json_loads(proc.stdout)
             self.assertEqual(
                 [c["name"] for c in data["checks"]],
                 [
@@ -653,10 +678,15 @@ class PreMqGateTests(unittest.TestCase):
                     "self_wait_pin",
                     "mesa_check_wire",
                     "x17_pr_check",
+                    "tls_platform",
                     "merge_base",
                     "merge_queue",
+                    "pr_overlap",
                 ],
             )
+            by_name = _checks_by_name(data)
+            self.assertEqual(by_name["tls_platform"]["status"], "SKIPPED")
+            self.assertEqual(by_name["pr_overlap"]["status"], "SKIPPED")
 
     def test_benches_skip_when_missing_script_or_non_matching_or_empty_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -698,7 +728,7 @@ class PreMqGateTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertFalse(marker.exists())
-            by_name = _checks_by_name(json.loads(proc.stdout))
+            by_name = _checks_by_name(_strict_json_loads(proc.stdout))
             self.assertEqual(by_name["bench_hyperion"]["status"], "SKIPPED")
             self.assertEqual(by_name["bench_hyperion"]["details"]["reason"], "bench script not present")
             self.assertEqual(by_name["bench_pixel_glyph"]["status"], "SKIPPED")
@@ -774,7 +804,7 @@ class PreMqGateTests(unittest.TestCase):
                 hyperion,
                 f"import json, pathlib, sys\n"
                 f"p = pathlib.Path({str(args_log)!r})\n"
-                f"data = json.loads(p.read_text()) if p.exists() else {{}}\n"
+                f"data = json.loads(p.read_text(), object_pairs_hook=dict) if p.exists() else {{}}\n"
                 f"data['hyperion'] = sys.argv[1:]\n"
                 f"p.write_text(json.dumps(data))\n"
                 f"print(json.dumps({hyperion_report!r}))\n",
@@ -783,7 +813,7 @@ class PreMqGateTests(unittest.TestCase):
                 pixel,
                 f"import json, pathlib, sys\n"
                 f"p = pathlib.Path({str(args_log)!r})\n"
-                f"data = json.loads(p.read_text()) if p.exists() else {{}}\n"
+                f"data = json.loads(p.read_text(), object_pairs_hook=dict) if p.exists() else {{}}\n"
                 f"data['pixel_glyph'] = sys.argv[1:]\n"
                 f"p.write_text(json.dumps(data))\n"
                 f"print(json.dumps({{'ok': True, 'regression': False, 'summary': 'glyph p50 1.2ms', 'metrics': {{'p50_ms': 1.2}}}}))\n",
@@ -809,10 +839,10 @@ class PreMqGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-            recorded_args = json.loads(args_log.read_text(encoding="utf-8"))
+            recorded_args = _strict_json_loads(args_log.read_text(encoding="utf-8"))
             self.assertEqual(recorded_args["hyperion"], ["--json", "--compare", str(hyperion_base.resolve())])
             self.assertEqual(recorded_args["pixel_glyph"], ["--json"])
-            by_name = _checks_by_name(json.loads(proc.stdout))
+            by_name = _checks_by_name(_strict_json_loads(proc.stdout))
             self.assertEqual(by_name["bench_hyperion"]["status"], "PASS")
             self.assertTrue(by_name["bench_hyperion"]["details"]["baseline_used"])
             self.assertFalse(by_name["bench_hyperion"]["details"]["baseline_missing"])
@@ -820,10 +850,11 @@ class PreMqGateTests(unittest.TestCase):
             self.assertEqual(by_name["bench_pixel_glyph"]["status"], "WARN")
             self.assertTrue(by_name["bench_pixel_glyph"]["details"]["baseline_missing"])
             self.assertEqual(by_name["bench_pixel_glyph"]["summary"], "glyph p50 1.2ms")
+            self.assertEqual(by_name["bench_core_perf"]["status"], "SKIPPED")
             self.assertTrue(bench_out.is_file())
-            out_data = json.loads(bench_out.read_text(encoding="utf-8"))
+            out_data = _strict_json_loads(bench_out.read_text(encoding="utf-8"))
             self.assertTrue(out_data["ok"])
-            self.assertEqual(len(out_data["benches"]), 2)
+            self.assertEqual(len(out_data["benches"]), 3)
 
             # Passing JSON with dict summary + non-zero exit fail-closed.
             _write_exec(
@@ -838,7 +869,7 @@ class PreMqGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 1)
-            by_name = _checks_by_name(json.loads(proc.stdout))
+            by_name = _checks_by_name(_strict_json_loads(proc.stdout))
             self.assertEqual(by_name["bench_hyperion"]["status"], "PASS")
             self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL")
             self.assertIn("regression -18%", by_name["bench_pixel_glyph"]["summary"])
@@ -908,7 +939,7 @@ class PreMqGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 1)
-            by_name = _checks_by_name(json.loads(proc.stdout))
+            by_name = _checks_by_name(_strict_json_loads(proc.stdout))
             self.assertEqual(by_name["bench_pixel_glyph"]["status"], "FAIL")
             self.assertIn("timed out", by_name["bench_pixel_glyph"]["summary"])
             if os.name == "posix" and grandchild_pid_file.is_file():
@@ -1048,6 +1079,554 @@ class PreMqGateTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(proc.returncode, 2, bad_args)
+
+    def test_tls_path_triggering_hit_miss_pass_fail_and_boundaries(self) -> None:
+        # Prefix boundary checks across required TLS/crypto paths.
+        self.assertEqual(
+            gate.matches_path_patterns(
+                [
+                    "crates/sex-tls-helper/Cargo.toml",
+                    "crates/sex-http-client/src/lib.rs",
+                    "crates/sex-web/src/chrome.rs",
+                ],
+                gate.TLS_TRIGGER_PATHS,
+            ),
+            [],
+        )
+        hit_paths = [
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/sex-tls/Cargo.toml",
+            "crates/kaleidoscope/Cargo.toml",
+            "apps/kaleidoscope/Cargo.toml",
+            "crates/sexnet/Cargo.toml",
+            "servers/sexnet/Cargo.toml",
+            "crates/sex-http/src/lib.rs",
+            "crates/sex-trust-config/Cargo.toml",
+            "sexos_build_spec.toml",
+            "x86_64-sex.json",
+        ]
+        self.assertEqual(
+            gate.matches_path_patterns(hit_paths, gate.TLS_TRIGGER_PATHS),
+            sorted(hit_paths),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            marker = Path(tmp) / "tls_ran.marker"
+
+            # Create all feature branches BEFORE writing mock scripts (since _commit_file runs `git add .`).
+            _commit_file(repo, "non_tls", base, {"crates/sex-web/src/chrome.rs": "// web\n"}, "non tls")
+            hit_rels = [
+                "crates/sex-tls/src/lib.rs",
+                "crates/kaleidoscope/Cargo.toml",
+                "crates/sexnet/Cargo.toml",
+                "crates/sex-http/Cargo.toml",
+                "Cargo.toml",
+                "Cargo.lock",
+            ]
+            for idx, rel in enumerate(hit_rels):
+                _commit_file(repo, f"tls_hit_{idx}", base, {rel: "# touched\n"}, f"touch {rel}")
+
+            # Untouched TLS paths -> SKIPPED and script is never invoked.
+            _write_exec(
+                repo / "scripts" / "check_tls_platform.py",
+                f"import json, pathlib, sys\n"
+                f"pathlib.Path({str(marker)!r}).write_text('ran')\n"
+                f"print(json.dumps({{'ok': True, 'errors': []}}))\n",
+            )
+            miss_report = gate.run_gates(repo, base_ref="master", head_ref="non_tls")
+            self.assertTrue(miss_report["ok"])
+            self.assertFalse(marker.exists(), "TLS checker must skip when no TLS paths touched")
+            self.assertEqual(_checks_by_name(miss_report)["tls_platform"]["status"], "SKIPPED")
+
+            # Hit on each trigger path category -> runs check_tls_platform.py with --root and PASSes.
+            for idx, rel in enumerate(hit_rels):
+                branch = f"tls_hit_{idx}"
+                args_file = Path(tmp) / f"tls_args_{idx}.json"
+                _write_exec(
+                    repo / "scripts" / "check_tls_platform.py",
+                    f"import json, pathlib, sys\n"
+                    f"pathlib.Path({str(args_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                    f"print(json.dumps({{'ok': True, 'errors': [], 'packages': {{'sex-tls': {{}}}}, 'graph_sha256': 'a' * 64}}))\n",
+                )
+                hit_report = gate.run_gates(repo, base_ref="master", head_ref=branch)
+                self.assertTrue(hit_report["ok"], (rel, hit_report))
+                tls_res = _checks_by_name(hit_report)["tls_platform"]
+                self.assertEqual(tls_res["status"], "PASS", rel)
+                self.assertIn(rel, tls_res["details"]["matched_paths"])
+                self.assertIn("1 graph pkg(s)", tls_res["summary"])
+                self.assertEqual(
+                    _strict_json_loads(args_file.read_text(encoding="utf-8")),
+                    ["--root", str(repo.resolve())],
+                )
+
+            # Policy violation (exit 1 + errors) -> FAIL closed.
+            _write_exec(
+                repo / "scripts" / "check_tls_platform.py",
+                "import json, sys\n"
+                "print(json.dumps({'ok': False, 'errors': ['OS provider in graph: libc']}))\n"
+                "sys.exit(1)\n",
+            )
+            fail_report = gate.run_gates(repo, base_ref="master", head_ref="tls_hit_0")
+            self.assertFalse(fail_report["ok"])
+            tls_fail = _checks_by_name(fail_report)["tls_platform"]
+            self.assertEqual(tls_fail["status"], "FAIL")
+            self.assertIn("libc", tls_fail["summary"])
+
+            # Contradictory exit 0 with ok=False or malformed/NaN/duplicate-key JSON -> FAIL closed.
+            for body in (
+                "import json\nprint(json.dumps({'ok': False, 'errors': ['bad dep']}))\n",
+                "print('not json')\n",
+                "print('{\"ok\": true, \"score\": NaN}')\n",
+                "print('{\"ok\": true, \"ok\": false}')\n",
+            ):
+                _write_exec(repo / "scripts" / "check_tls_platform.py", body)
+                bad = gate.run_gates(repo, base_ref="master", head_ref="tls_hit_0")
+                self.assertFalse(bad["ok"], body)
+                self.assertEqual(_checks_by_name(bad)["tls_platform"]["status"], "FAIL", body)
+
+            # Broken symlink -> FAIL closed.
+            tls_script = repo / "scripts" / "check_tls_platform.py"
+            tls_script.unlink()
+            tls_script.symlink_to(repo / "scripts" / "missing_tls.py")
+            broken = gate.run_gates(repo, base_ref="master", head_ref="tls_hit_0")
+            self.assertFalse(broken["ok"])
+            self.assertEqual(_checks_by_name(broken)["tls_platform"]["status"], "FAIL")
+
+    def test_overlap_pass_conflict_missing_base_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            _commit_file(
+                repo,
+                "feat",
+                base,
+                {"crates/sex-web/src/chrome.rs": "// web\n", "other.rs": "changed\n"},
+                "feat change",
+            )
+            alt_base = _commit_file(
+                repo,
+                "alt_base",
+                base,
+                {"crates/sex-web/src/chrome.rs": "// web\n"},
+                "alt base already has chrome",
+            )
+            _commit_file(
+                repo,
+                "feat_stacked",
+                alt_base,
+                {"other.rs": "changed\n"},
+                "stacked commit on alt_base",
+            )
+
+            # Missing script when --overlap is requested -> FAIL closed (even with empty diff).
+            miss_report = gate.run_gates(repo, base_ref="master", head_ref="master", overlap=True)
+            self.assertFalse(miss_report["ok"])
+            self.assertEqual(_checks_by_name(miss_report)["pr_overlap"]["status"], "FAIL")
+            self.assertIn("missing overlap script", _checks_by_name(miss_report)["pr_overlap"]["summary"])
+
+            # Pass (DISJOINT): verify CLI args, --exclude-pr, stdin paths, and clear summary.
+            radar = repo / "scripts" / "ci" / "pr_overlap_radar.py"
+            capture_path = Path(tmp) / "overlap_call.json"
+            disjoint_payload = {
+                "schema_version": 1,
+                "command": "check-paths",
+                "ok": True,
+                "status": "DISJOINT",
+                "exit_code": 0,
+                "summary": {"open_prs_scanned": 14, "overlaps_blocking": 0},
+                "warnings": [],
+                "overlaps": [],
+            }
+            _write_exec(
+                radar,
+                f"import json, pathlib, sys\n"
+                f"stdin_data = sys.stdin.read()\n"
+                f"pathlib.Path({str(capture_path)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'stdin': stdin_data}}))\n"
+                f"print(json.dumps({disjoint_payload!r}))\n",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--pr",
+                    "77",
+                    "--overlap",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            # Create dummy pr-77.toml is omitted above, so x17_pr_check FAILS while pr_overlap PASSES.
+            self.assertEqual(proc.returncode, 1)
+            ov_check = _checks_by_name(_strict_json_loads(proc.stdout))["pr_overlap"]
+            self.assertEqual(ov_check["status"], "PASS")
+            self.assertIn("disjoint across 14 open PR(s) (2 path(s) checked)", ov_check["summary"])
+            captured = _strict_json_loads(capture_path.read_text(encoding="utf-8"))
+            self.assertEqual(captured["stdin"], "crates/sex-web/src/chrome.rs\nother.rs\n")
+            self.assertIn("--exclude-pr", captured["argv"])
+            self.assertIn("77", captured["argv"])
+            self.assertIn("--paths-file", captured["argv"])
+            self.assertIn("-", captured["argv"])
+
+            # Without --pr, exit 0 on PASS.
+            pass_report = gate.run_gates(repo, base_ref="master", head_ref="feat", overlap=True)
+            self.assertTrue(pass_report["ok"])
+            self.assertEqual(_checks_by_name(pass_report)["pr_overlap"]["status"], "PASS")
+
+            # Conflict (exit 1 + CONFLICT) -> CONFLICT status and clear human + JSON summary.
+            conflict_payload = {
+                "schema_version": 1,
+                "command": "check-paths",
+                "ok": False,
+                "status": "CONFLICT",
+                "exit_code": 1,
+                "summary": {"open_prs_scanned": 5, "overlaps_blocking": 1, "blocking_prs": [1821]},
+                "warnings": [],
+                "overlaps": [
+                    {
+                        "pr": 1821,
+                        "title": "Overlap PR",
+                        "classification": "active",
+                        "blocking": True,
+                        "overlapping_paths": [{"pr_path": "crates/sex-web/src/chrome.rs", "match_type": "exact"}],
+                    }
+                ],
+            }
+            _write_exec(
+                radar,
+                f"import json, sys\nprint(json.dumps({conflict_payload!r}))\nsys.exit(1)\n",
+            )
+            proc_conflict = subprocess.run(
+                [sys.executable, str(SCRIPT), "--repo-root", str(repo), "--base", "master", "--head", "feat", "--overlap"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_conflict.returncode, 1)
+            self.assertIn("CONFLICT", proc_conflict.stdout)
+            self.assertIn("PR #1821", proc_conflict.stdout)
+            self.assertIn("crates/sex-web/src/chrome.rs", proc_conflict.stdout)
+
+            # Radar exit 2 (gh offline/error) -> FAIL closed.
+            _write_exec(
+                radar,
+                "import json, sys\nprint(json.dumps({'ok': False, 'status': 'ERROR', 'error': 'gh offline'}))\nsys.exit(2)\n",
+            )
+            err_report = gate.run_gates(repo, base_ref="master", head_ref="feat", overlap=True)
+            self.assertFalse(err_report["ok"])
+            self.assertEqual(_checks_by_name(err_report)["pr_overlap"]["status"], "FAIL")
+            self.assertIn("gh offline", _checks_by_name(err_report)["pr_overlap"]["summary"])
+
+            # --overlap-base overrides base ref cleanly (stacked PR only diffs other.rs).
+            _write_exec(
+                radar,
+                f"import json, pathlib, sys\n"
+                f"pathlib.Path({str(capture_path)!r}).write_text(sys.stdin.read())\n"
+                f"print(json.dumps({disjoint_payload!r}))\n",
+            )
+            alt_report = gate.run_gates(
+                repo, base_ref="master", head_ref="feat_stacked", overlap=True, overlap_base="alt_base"
+            )
+            self.assertTrue(alt_report["ok"])
+            self.assertEqual(capture_path.read_text(encoding="utf-8"), "other.rs\n")
+
+            # Unresolvable --overlap-base -> FAIL closed.
+            bad_base = gate.run_gates(repo, base_ref="master", head_ref="feat", overlap=True, overlap_base="no-such-ref")
+            self.assertFalse(bad_base["ok"])
+            self.assertEqual(_checks_by_name(bad_base)["pr_overlap"]["status"], "FAIL")
+
+            # --overlap-timeout kills hung process group cleanly -> FAIL closed.
+            gc_pid_file = Path(tmp) / "overlap_gc.pid"
+            _write_exec(
+                radar,
+                f"import pathlib, subprocess, sys, time\n"
+                f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(gc.pid))\n"
+                f"time.sleep(30)\n",
+            )
+            proc_to = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--overlap",
+                    "--overlap-timeout",
+                    "0.4",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_to.returncode, 1)
+            self.assertIn("timed out", _checks_by_name(_strict_json_loads(proc_to.stdout))["pr_overlap"]["summary"])
+            if os.name == "posix" and gc_pid_file.is_file():
+                gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+                dead = False
+                for _ in range(20):
+                    try:
+                        os.kill(gc_pid, 0)
+                    except ProcessLookupError:
+                        dead = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(dead, f"overlap grandchild PID {gc_pid} survived timeout")
+
+            # Invalid CLI combos for --overlap-base / --overlap-timeout -> exit 2.
+            for bad_args in (
+                ["--overlap-base", "master"],
+                ["--overlap", "--overlap-base", "-badref"],
+                ["--overlap", "--overlap-timeout", "0"],
+                ["--overlap", "--overlap-timeout", "nan"],
+            ):
+                p_bad = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--repo-root", str(repo), "--base", "master", "--head", "master", *bad_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(p_bad.returncode, 2, bad_args)
+
+    def test_benches_allowlist_unknown_and_core_perf_optional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo)
+            _commit_file(
+                repo,
+                "feat",
+                base,
+                {
+                    "crates/sex-web/src/chrome.rs": "// web\n",
+                    "crates/sex-image/src/lib.rs": "// img\n",
+                    "crates/moan-core/src/lib.rs": "// core perf\n",
+                },
+                "touch all bench domains",
+            )
+
+            # Create non-core_perf branch upfront so _commit_file doesn't touch scripts/.
+            _commit_file(repo, "web_only", base, {"crates/sex-web/src/chrome.rs": "// web only\n"}, "web only")
+
+            hyp_marker = Path(tmp) / "hyp.marker"
+            pix_marker = Path(tmp) / "pix.marker"
+            _write_exec(
+                repo / "scripts" / "hyperion_bench.py",
+                f"import json, pathlib\n"
+                f"pathlib.Path({str(hyp_marker)!r}).write_text('ran')\n"
+                f"print(json.dumps({{'ok': True, 'summary': 'hyperion ok'}}))\n",
+            )
+            _write_exec(
+                repo / "scripts" / "pixel_glyph_bench.py",
+                f"import json, pathlib\n"
+                f"pathlib.Path({str(pix_marker)!r}).write_text('ran')\n"
+                f"print(json.dumps({{'ok': True, 'summary': 'pixel ok'}}))\n",
+            )
+
+            # 1) --run-benches when core_perf_bench.py is ABSENT: hyperion+pixel run, core_perf SKIPS (never fails!).
+            bench_out = Path(tmp) / "benches_all.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--run-benches",
+                    "--bench-json-out",
+                    str(bench_out),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            by_name = _checks_by_name(_strict_json_loads(proc.stdout))
+            self.assertEqual(by_name["bench_hyperion"]["status"], "WARN")
+            self.assertEqual(by_name["bench_pixel_glyph"]["status"], "WARN")
+            self.assertEqual(by_name["bench_core_perf"]["status"], "SKIPPED")
+            self.assertEqual(by_name["bench_core_perf"]["details"]["reason"], "bench script not present")
+            self.assertTrue(hyp_marker.exists() and pix_marker.exists())
+            hyp_marker.unlink()
+            pix_marker.unlink()
+
+            # 2) --benches hyperion: ONLY hyperion runs (pixel_glyph marker stays absent!).
+            sel_out = Path(tmp) / "benches_hyp.json"
+            proc_sel = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--benches",
+                    "hyperion",
+                    "--bench-json-out",
+                    str(sel_out),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_sel.returncode, 0, proc_sel.stderr + proc_sel.stdout)
+            self.assertTrue(hyp_marker.exists())
+            self.assertFalse(pix_marker.exists(), "--benches hyperion must not run pixel_glyph")
+            sel_data = _strict_json_loads(sel_out.read_text(encoding="utf-8"))
+            self.assertEqual([b["name"] for b in sel_data["benches"]], ["bench_hyperion"])
+            self.assertEqual(sel_data["selected_benches"], ["hyperion"])
+
+            # 3) Explicit --benches core_perf when core_perf_bench.py is ABSENT -> FAIL closed!
+            proc_req_missing = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--benches",
+                    "core_perf",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_req_missing.returncode, 1)
+            cp_missing = _checks_by_name(_strict_json_loads(proc_req_missing.stdout))["bench_core_perf"]
+            self.assertEqual(cp_missing["status"], "FAIL")
+            self.assertEqual(cp_missing["details"]["reason"], "requested bench script not present")
+
+            # 4) Unknown or empty --benches -> FAIL closed (exit 2 on CLI, ok=False in Python API).
+            for bad_benches in ("unknown", "hyperion,bogus", "", "hyperion,", ",pixel_glyph"):
+                proc_bad = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "--repo-root",
+                        str(repo),
+                        "--base",
+                        "master",
+                        "--head",
+                        "feat",
+                        "--benches",
+                        bad_benches,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc_bad.returncode, 2, repr(bad_benches))
+            api_bad = gate.run_gates(repo, base_ref="master", head_ref="feat", benches=["bogus"], bench_json_out=sel_out)
+            self.assertFalse(api_bad["ok"])
+            self.assertEqual(_checks_by_name(api_bad)["benches"]["status"], "FAIL")
+
+            # 5) Present scripts/core_perf_bench.py -> runs cleanly (--json without baseline -> PASS, with baseline -> --compare).
+            cp_args = Path(tmp) / "cp_args.json"
+            _write_exec(
+                repo / "scripts" / "core_perf_bench.py",
+                f"import json, pathlib, sys\n"
+                f"pathlib.Path({str(cp_args)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                f"print(json.dumps({{'ok': True, 'summary': 'core_perf geomean 1.4x', 'metrics': {{'ns': 42.0}}}}))\n",
+            )
+            proc_cp = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "feat",
+                    "--benches",
+                    "hyperion,core_perf",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_cp.returncode, 0, proc_cp.stderr + proc_cp.stdout)
+            by_cp = _checks_by_name(_strict_json_loads(proc_cp.stdout))
+            self.assertEqual(by_cp["bench_core_perf"]["status"], "PASS")
+            self.assertEqual(by_cp["bench_core_perf"]["summary"], "core_perf geomean 1.4x")
+            self.assertEqual(_strict_json_loads(cp_args.read_text(encoding="utf-8")), ["--json"])
+
+            # Repeated --benches flags and non-matching path with present core_perf_bench.py -> SKIPPED.
+            proc_cp_rep = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--base",
+                    "master",
+                    "--head",
+                    "web_only",
+                    "--benches",
+                    "hyperion",
+                    "--benches",
+                    "core_perf",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_cp_rep.returncode, 0, proc_cp_rep.stderr + proc_cp_rep.stdout)
+            by_rep = _checks_by_name(_strict_json_loads(proc_cp_rep.stdout))
+            self.assertEqual(by_rep["bench_hyperion"]["status"], "WARN")
+            self.assertEqual(by_rep["bench_core_perf"]["status"], "SKIPPED")
+            self.assertEqual(by_rep["bench_core_perf"]["details"]["reason"], "no matching changed paths")
+
+            # With baseline present -> --compare is passed automatically.
+            cp_base = repo / "docs" / "perf" / "core_perf_baseline.json"
+            cp_base.parent.mkdir(parents=True, exist_ok=True)
+            cp_base.write_text('{"schema_version": 1, "metrics": {}}\n', encoding="utf-8")
+            cp_report = gate.run_gates(repo, base_ref="master", head_ref="feat", benches=["core_perf"])
+            self.assertTrue(cp_report["ok"])
+            self.assertEqual(_checks_by_name(cp_report)["bench_core_perf"]["status"], "PASS")
+            self.assertEqual(
+                _strict_json_loads(cp_args.read_text(encoding="utf-8")),
+                ["--json", "--compare", str(cp_base.resolve())],
+            )
+
+    def test_strict_json_hygiene_and_no_shell_true(self) -> None:
+        src = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("shell=True", src)
+        # Zero bare json.loads calls anywhere in pre_mq_gate.py (single strict helper only).
+        self.assertEqual(src.count("json.loads("), 1)
+        self.assertIn("object_pairs_hook=_no_duplicate_json_keys", src)
+        self.assertIn("parse_constant=_reject_json_constant", src)
+
+        parsed, err, _ = gate.validate_bench_json('{"ok": true, "ok": false}', require_json=True)
+        self.assertIsNone(parsed)
+        self.assertIsNotNone(err)
+        self.assertIn("duplicate JSON key", err)
 
 
 if __name__ == "__main__":
