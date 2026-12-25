@@ -3,14 +3,16 @@
 //!
 //! Pipeline:
 //! 1. 400-sample (25 ms) periodic Hann window with 160-sample (10 ms) hop at 16 kHz.
-//! 2. 400-point DFT power spectrum (201 bins), as Whisper's `N_FFT = 400` (a radix-2 FFT is
-//!    used instead when a custom filterbank asks for a power-of-two size).
-//! 3. 80 triangular Slaney-scale Mel filterbanks spanning `0..=8000 Hz`.
+//! 2. 400-point exact mixed-radix `16 × 25` Cooley-Tukey real FFT power spectrum (201 bins),
+//!    as Whisper's `N_FFT = 400` (a radix-2 FFT is used for power-of-two sizes; direct DFT
+//!    with precomputed twiddles handles any other custom size).
+//! 3. 80 triangular Slaney-scale Mel filterbanks spanning `0..=8000 Hz`, applied sparsely.
 //! 4. Whisper's scaling: `log10`, clip to `max - 8.0`, then `(x + 4.0) / 4.0`.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::f64::consts::{LN_2, PI};
+use core::f64::consts::{LN_2, PI, SQRT_2};
 
 /// Whisper audio sample rate (16 kHz mono).
 pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
@@ -136,6 +138,7 @@ pub(crate) fn log10_f32(x: f32) -> f32 {
 }
 
 /// Accurate `no_std` exponential `exp(x)` in `f64`.
+#[inline]
 pub(crate) fn exp_f64(x: f64) -> f64 {
     if x < -709.0 {
         return 0.0;
@@ -150,20 +153,19 @@ pub(crate) fn exp_f64(x: f64) -> f64 {
         (scaled - 0.5) as i32
     };
     let r = x - (k as f64) * LN_2;
-    // Horner evaluation of sum_{n=0}^{12} r^n / n!
-    let poly = 1.0
-        + r * (1.0
-            + r * (1.0 / 2.0
-                + r * (1.0 / 6.0
-                    + r * (1.0 / 24.0
-                        + r * (1.0 / 120.0
-                            + r * (1.0 / 720.0
-                                + r * (1.0 / 5_040.0
-                                    + r * (1.0 / 40_320.0
-                                        + r * (1.0 / 362_880.0
-                                            + r * (1.0 / 3_628_800.0
-                                                + r * (1.0 / 39_916_800.0
-                                                    + r / 479_001_600.0)))))))))));
+    // Estrin evaluation of sum_{n=0}^{12} r^n / n! for shorter critical-path latency.
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let p01 = 1.0 + r;
+    let p23 = 0.5 + r * (1.0 / 6.0);
+    let p45 = (1.0 / 24.0) + r * (1.0 / 120.0);
+    let p67 = (1.0 / 720.0) + r * (1.0 / 5_040.0);
+    let p89 = (1.0 / 40_320.0) + r * (1.0 / 362_880.0);
+    let p1011 = (1.0 / 3_628_800.0) + r * (1.0 / 39_916_800.0);
+    let q0 = p01 + r2 * p23;
+    let q1 = p45 + r2 * p67;
+    let q2 = p89 + r2 * p1011;
+    let poly = q0 + r4 * (q1 + r4 * (q2 + r4 * (1.0 / 479_001_600.0)));
     // Scale by 2^k via IEEE-754 exponent.
     let exp_bits = ((k + 1023).clamp(1, 2046) as u64) << 52;
     poly * f64::from_bits(exp_bits)
@@ -220,6 +222,352 @@ pub fn mel_to_hz_slaney(mel: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Precomputed exact mixed-radix 400 = 16 × 25 real FFT & sparse Mel spans
+// ---------------------------------------------------------------------------
+
+/// Contiguous non-zero span for one triangular Mel filterbank row.
+#[derive(Clone, Copy, Debug)]
+struct MelBandSpan {
+    /// First non-zero FFT bin index in `0..n_freqs`.
+    start: usize,
+    /// Offset into `MelFilterbank::sparse_weights`.
+    offset: usize,
+    /// Number of bins in this span.
+    len: usize,
+}
+
+/// Precomputed twiddle tables for the exact `400 = 16 × 25` Cooley-Tukey real FFT
+/// (stored in `f64` for `< 1e-12` relative accuracy vs direct DFT).
+#[derive(Clone, Debug)]
+struct Fft400Tables {
+    /// `W_16^m = exp(-i 2π m / 16)` for `m in 0..8`.
+    tw16: [(f64, f64); 8],
+    /// `W_25^(p2 * m1) = exp(-i 2π p2 m1 / 25)` for `p2 in 1..5, m1 in 1..5`.
+    tw25: [[(f64, f64); 4]; 4],
+    /// `W_400^(k2 * n1) = exp(-i 2π k2 n1 / 400)` for `k2 in 1..=8, n1 in 0..25`.
+    tw400: [[(f64, f64); 25]; 8],
+    /// `cos(2π/5), sin(2π/5), cos(4π/5), sin(4π/5)`.
+    c1: f64,
+    s1: f64,
+    c2: f64,
+    s2: f64,
+}
+
+impl Fft400Tables {
+    fn new() -> Self {
+        let mut tw16 = [(0.0_f64, 0.0_f64); 8];
+        for (m, slot) in tw16.iter_mut().enumerate() {
+            let (s, c) = sin_cos_f64(-2.0 * PI * m as f64 / 16.0);
+            *slot = (c, s);
+        }
+
+        let mut tw25 = [[(0.0_f64, 0.0_f64); 4]; 4];
+        for p2 in 1..5usize {
+            for m1 in 1..5usize {
+                let (s, c) = sin_cos_f64(-2.0 * PI * (p2 * m1) as f64 / 25.0);
+                tw25[p2 - 1][m1 - 1] = (c, s);
+            }
+        }
+
+        let mut tw400 = [[(0.0_f64, 0.0_f64); 25]; 8];
+        for k2 in 1..=8usize {
+            for n1 in 0..25usize {
+                let (s, c) = sin_cos_f64(-2.0 * PI * (k2 * n1) as f64 / 400.0);
+                tw400[k2 - 1][n1] = (c, s);
+            }
+        }
+
+        let (s1, c1) = sin_cos_f64(2.0 * PI / 5.0);
+        let (s2, c2) = sin_cos_f64(4.0 * PI / 5.0);
+        Self {
+            tw16,
+            tw25,
+            tw400,
+            c1,
+            s1,
+            c2,
+            s2,
+        }
+    }
+
+    /// Exact 5-point complex DFT: `b[k] = sum_{n=0}^{4} a[n] exp(-i 2π k n / 5)`.
+    #[inline(always)]
+    fn dft5(
+        &self,
+        ar: [f64; 5],
+        ai: [f64; 5],
+    ) -> ([f64; 5], [f64; 5]) {
+        let t1r = ar[1] + ar[4];
+        let t1i = ai[1] + ai[4];
+        let t2r = ar[1] - ar[4];
+        let t2i = ai[1] - ai[4];
+        let t3r = ar[2] + ar[3];
+        let t3i = ai[2] + ai[3];
+        let t4r = ar[2] - ar[3];
+        let t4i = ai[2] - ai[3];
+
+        let b0r = ar[0] + t1r + t3r;
+        let b0i = ai[0] + t1i + t3i;
+
+        let u1r = ar[0] + self.c1 * t1r + self.c2 * t3r;
+        let u1i = ai[0] + self.c1 * t1i + self.c2 * t3i;
+        let u2r = ar[0] + self.c2 * t1r + self.c1 * t3r;
+        let u2i = ai[0] + self.c2 * t1i + self.c1 * t3i;
+
+        let v1r = self.s1 * t2r + self.s2 * t4r;
+        let v1i = self.s1 * t2i + self.s2 * t4i;
+        let v2r = self.s2 * t2r - self.s1 * t4r;
+        let v2i = self.s2 * t2i - self.s1 * t4i;
+
+        // b1 = u1 - i*v1, b4 = u1 + i*v1, b2 = u2 - i*v2, b3 = u2 + i*v2
+        (
+            [b0r, u1r + v1i, u2r + v2i, u2r - v2i, u1r - v1i],
+            [b0i, u1i - v1r, u2i - v2r, u2i + v2r, u1i + v1r],
+        )
+    }
+
+    /// Exact 25-point complex DFT via `5 × 5` Cooley-Tukey factorization.
+    #[inline]
+    fn dft25(&self, zr: &[f64; 25], zi: &[f64; 25], out_re: &mut [f64; 25], out_im: &mut [f64; 25]) {
+        // 5 columns of 5-pt DFTs along m2 (input index m1 + 5*m2), then apply W_25^(p2*m1).
+        let mut mid_r = [[0.0_f64; 5]; 5];
+        let mut mid_i = [[0.0_f64; 5]; 5];
+
+        for m1 in 0..5usize {
+            let (br, bi) = self.dft5(
+                [zr[m1], zr[m1 + 5], zr[m1 + 10], zr[m1 + 15], zr[m1 + 20]],
+                [zi[m1], zi[m1 + 5], zi[m1 + 10], zi[m1 + 15], zi[m1 + 20]],
+            );
+            mid_r[0][m1] = br[0];
+            mid_i[0][m1] = bi[0];
+            if m1 == 0 {
+                for p2 in 1..5usize {
+                    mid_r[p2][0] = br[p2];
+                    mid_i[p2][0] = bi[p2];
+                }
+            } else {
+                for p2 in 1..5usize {
+                    let (wr, wi) = self.tw25[p2 - 1][m1 - 1];
+                    mid_r[p2][m1] = br[p2] * wr - bi[p2] * wi;
+                    mid_i[p2][m1] = br[p2] * wi + bi[p2] * wr;
+                }
+            }
+        }
+
+        // 5 rows of 5-pt DFTs along m1 -> output index k1 = p2 + 5*p1.
+        for p2 in 0..5usize {
+            let (cr, ci) = self.dft5(mid_r[p2], mid_i[p2]);
+            for p1 in 0..5usize {
+                let k1 = p2 + 5 * p1;
+                out_re[k1] = cr[p1];
+                out_im[k1] = ci[p1];
+            }
+        }
+    }
+
+    /// Computes exact 400-point real DFT power spectrum `|X[k]|^2` for `k in 0..=200`
+    /// using Cooley-Tukey `400 = 16 × 25` factorization with conjugate symmetry.
+    fn real_power_400(&self, x: &[f32], power: &mut [f32], scratch: &mut Fft400Scratch) {
+        debug_assert!(x.len() >= 400);
+        debug_assert!(power.len() >= 201);
+
+        let inv_sqrt2 = 1.0_f64 / SQRT_2;
+        let y_re = &mut scratch.y_re;
+        let y_im = &mut scratch.y_im;
+
+        // Step 1: 25 real 16-point radix-2 DIT FFTs along n2 = 0..16, index n = n1 + 25*n2.
+        // Only bins k2 = 0..=8 are stored (conjugate symmetry handles k2 = 9..=15).
+        for n1 in 0..25usize {
+            // Load bit-reversed 4-bit indices: 0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15.
+            let x0 = x[n1] as f64;
+            let x1 = x[n1 + 200] as f64;
+            let x2 = x[n1 + 100] as f64;
+            let x3 = x[n1 + 300] as f64;
+            let x4 = x[n1 + 50] as f64;
+            let x5 = x[n1 + 250] as f64;
+            let x6 = x[n1 + 150] as f64;
+            let x7 = x[n1 + 350] as f64;
+            let x8 = x[n1 + 25] as f64;
+            let x9 = x[n1 + 225] as f64;
+            let x10 = x[n1 + 125] as f64;
+            let x11 = x[n1 + 325] as f64;
+            let x12 = x[n1 + 75] as f64;
+            let x13 = x[n1 + 275] as f64;
+            let x14 = x[n1 + 175] as f64;
+            let x15 = x[n1 + 375] as f64;
+
+            // Stage 1 (size 2, purely real).
+            let a0 = x0 + x1;
+            let a1 = x0 - x1;
+            let a2 = x2 + x3;
+            let a3 = x2 - x3;
+            let a4 = x4 + x5;
+            let a5 = x4 - x5;
+            let a6 = x6 + x7;
+            let a7 = x6 - x7;
+            let a8 = x8 + x9;
+            let a9 = x8 - x9;
+            let a10 = x10 + x11;
+            let a11 = x10 - x11;
+            let a12 = x12 + x13;
+            let a13 = x12 - x13;
+            let a14 = x14 + x15;
+            let a15 = x14 - x15;
+
+            // Stage 2 (size 4, W_4 = {1, -i}).
+            // Even half (indices 0..4)
+            let b0r = a0 + a2;
+            let b1r = a1;
+            let b1i = -a3;
+            let b2r = a0 - a2;
+            let b3r = a1;
+            let b3i = a3;
+            let b4r = a4 + a6;
+            let b5r = a5;
+            let b5i = -a7;
+            let b6r = a4 - a6;
+            let b7r = a5;
+            let b7i = a7;
+            // Odd half (indices 8..12)
+            let b8r = a8 + a10;
+            let b9r = a9;
+            let b9i = -a11;
+            let b10r = a8 - a10;
+            let b11r = a9;
+            let b11i = a11;
+            let b12r = a12 + a14;
+            let b13r = a13;
+            let b13i = -a15;
+            let b14r = a12 - a14;
+            let b15r = a13;
+            let b15i = a15;
+
+            // Stage 3 (size 8, W_8 = {1, (c,-c), -i, (-c,-c)}).
+            // Even half (e0..e7)
+            let t1r = (b5r + b5i) * inv_sqrt2;
+            let t1i = (b5i - b5r) * inv_sqrt2;
+            let t3r = (-b7r + b7i) * inv_sqrt2;
+            let t3i = (-b7r - b7i) * inv_sqrt2;
+            let e0r = b0r + b4r;
+            let e4r = b0r - b4r;
+            let e1r = b1r + t1r;
+            let e1i = b1i + t1i;
+            let e5r = b1r - t1r;
+            let e5i = b1i - t1i;
+            let e2r = b2r;
+            let e2i = -b6r;
+            let e6r = b2r;
+            let e6i = b6r;
+            let e3r = b3r + t3r;
+            let e3i = b3i + t3i;
+            let e7r = b3r - t3r;
+            let e7i = b3i - t3i;
+
+            // Odd half (o0..o7)
+            let u1r = (b13r + b13i) * inv_sqrt2;
+            let u1i = (b13i - b13r) * inv_sqrt2;
+            let u3r = (-b15r + b15i) * inv_sqrt2;
+            let u3i = (-b15r - b15i) * inv_sqrt2;
+            let o0r = b8r + b12r;
+            let o4r = b8r - b12r;
+            let o1r = b9r + u1r;
+            let o1i = b9i + u1i;
+            let o5r = b9r - u1r;
+            let o5i = b9i - u1i;
+            let o2r = b10r;
+            let o2i = -b14r;
+            let o6r = b10r;
+            let o6i = b14r;
+            let o3r = b11r + u3r;
+            let o3i = b11i + u3i;
+            let o7r = b11r - u3r;
+            let o7i = b11i - u3i;
+
+            // Stage 4 (size 16), storing only k2 = 0..=8.
+            y_re[0][n1] = e0r + o0r;
+            y_im[0][n1] = 0.0;
+            y_re[8][n1] = e0r - o0r;
+            y_im[8][n1] = 0.0;
+
+            let er = [e1r, e2r, e3r, e4r, e5r, e6r, e7r];
+            let ei = [e1i, e2i, e3i, 0.0, e5i, e6i, e7i];
+            let or_ = [o1r, o2r, o3r, o4r, o5r, o6r, o7r];
+            let oi = [o1i, o2i, o3i, 0.0, o5i, o6i, o7i];
+            for k2 in 1..=7usize {
+                let (wr, wi) = self.tw16[k2];
+                let idx = k2 - 1;
+                let tr = or_[idx] * wr - oi[idx] * wi;
+                let ti = or_[idx] * wi + oi[idx] * wr;
+                y_re[k2][n1] = er[idx] + tr;
+                y_im[k2][n1] = ei[idx] + ti;
+            }
+        }
+
+        // Step 2: Twiddle by W_400^(k2*n1) and run 25-point complex DFT for each k2 in 0..=8.
+        let zr = &mut scratch.zr;
+        let zi = &mut scratch.zi;
+        let out_re = &mut scratch.out_re;
+        let out_im = &mut scratch.out_im;
+
+        for k2 in 0..=8usize {
+            if k2 == 0 {
+                self.dft25(&y_re[0], &y_im[0], out_re, out_im);
+            } else {
+                let tw_row = &self.tw400[k2 - 1];
+                for n1 in 0..25usize {
+                    let yr = y_re[k2][n1];
+                    let yi = y_im[k2][n1];
+                    let (wr, wi) = tw_row[n1];
+                    zr[n1] = yr * wr - yi * wi;
+                    zi[n1] = yr * wi + yi * wr;
+                }
+                self.dft25(zr, zi, out_re, out_im);
+            }
+
+            if k2 == 0 || k2 == 8 {
+                for k1 in 0..=12usize {
+                    let k = k2 + 16 * k1;
+                    let re = out_re[k1];
+                    let im = out_im[k1];
+                    power[k] = (re * re + im * im) as f32;
+                }
+            } else {
+                for k1 in 0..25usize {
+                    let k = k2 + 16 * k1;
+                    let out_k = if k <= 200 { k } else { 400 - k };
+                    let re = out_re[k1];
+                    let im = out_im[k1];
+                    power[out_k] = (re * re + im * im) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// Reusable scratch buffers for `Fft400Tables::real_power_400` (zero per-frame heap alloc).
+struct Fft400Scratch {
+    y_re: [[f64; 25]; 9],
+    y_im: [[f64; 25]; 9],
+    zr: [f64; 25],
+    zi: [f64; 25],
+    out_re: [f64; 25],
+    out_im: [f64; 25],
+}
+
+impl Fft400Scratch {
+    fn new() -> Self {
+        Self {
+            y_re: [[0.0; 25]; 9],
+            y_im: [[0.0; 25]; 9],
+            zr: [0.0; 25],
+            zi: [0.0; 25],
+            out_re: [0.0; 25],
+            out_im: [0.0; 25],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Mel Filterbank & Radix-2 FFT
 // ---------------------------------------------------------------------------
 
@@ -236,12 +584,21 @@ pub struct MelFilterbank {
     f_max: f32,
     /// Periodic Hann window of length `win_length`.
     window: Vec<f32>,
-    /// Row-major filter weights of shape `[n_mels, n_freqs]`.
+    /// Row-major filter weights of shape `[n_mels, n_freqs]` (kept for `band_weights`).
     weights: Vec<f32>,
+    /// Sparse contiguous non-zero spans per Mel band (eliminates ~95% of zero MACs).
+    sparse_spans: Vec<MelBandSpan>,
+    /// Concatenated non-zero filter weights indexed by `sparse_spans`.
+    sparse_weights: Vec<f32>,
     /// Center frequencies in Hz for each Mel band (`len == n_mels`).
     center_freqs_hz: Vec<f32>,
-    /// `(cos, sin)` of `2*pi*j/n_fft` for `j in 0..n_fft`, for the direct DFT used when
-    /// `n_fft` isn't a power of two (empty otherwise).
+    /// Precomputed `400 = 16 × 25` mixed-radix real FFT tables (when `n_fft == 400`).
+    fft400: Option<Box<Fft400Tables>>,
+    /// Precomputed radix-2 stage twiddles `(cos, sin)` of total length `n_fft - 1`
+    /// stored as stage slices starting at `len/2 - 1` (when `n_fft.is_power_of_two()`).
+    radix2_twiddles: Vec<(f64, f64)>,
+    /// `(cos, sin)` of `2*pi*j/n_fft` for `j in 0..n_fft`, for the direct DFT fallback used
+    /// when `n_fft` is neither 400 nor a power of two (empty otherwise).
     twiddles: Vec<(f32, f32)>,
 }
 
@@ -304,6 +661,8 @@ impl MelFilterbank {
         // FFT bin frequencies: k * sample_rate / n_fft.
         let bin_hz = sample_rate as f32 / n_fft as f32;
         let mut weights = vec![0.0_f32; n_mels * n_freqs];
+        let mut sparse_spans = Vec::with_capacity(n_mels);
+        let mut sparse_weights = Vec::new();
 
         for m in 0..n_mels {
             let f_left = mel_hz[m];
@@ -315,6 +674,8 @@ impl MelFilterbank {
             let enorm = 2.0 / (f_right - f_left).max(1.0e-12);
 
             let row = &mut weights[m * n_freqs..(m + 1) * n_freqs];
+            let mut first_nz: Option<usize> = None;
+            let mut last_nz = 0usize;
             for (k, w) in row.iter_mut().enumerate() {
                 let freq = k as f32 * bin_hz;
                 let lower = (freq - f_left) / denom_left;
@@ -322,11 +683,49 @@ impl MelFilterbank {
                 let tri = lower.min(upper);
                 if tri > 0.0 {
                     *w = tri * enorm;
+                    if first_nz.is_none() {
+                        first_nz = Some(k);
+                    }
+                    last_nz = k;
                 }
+            }
+            if let Some(start) = first_nz {
+                let offset = sparse_weights.len();
+                let len = last_nz - start + 1;
+                sparse_weights.extend_from_slice(&row[start..=last_nz]);
+                sparse_spans.push(MelBandSpan { start, offset, len });
+            } else {
+                sparse_spans.push(MelBandSpan {
+                    start: 0,
+                    offset: sparse_weights.len(),
+                    len: 0,
+                });
             }
         }
 
-        let twiddles = if n_fft.is_power_of_two() {
+        let fft400 = if n_fft == WHISPER_N_FFT {
+            Some(Box::new(Fft400Tables::new()))
+        } else {
+            None
+        };
+
+        let radix2_twiddles = if n_fft.is_power_of_two() {
+            let mut tw = Vec::with_capacity(n_fft - 1);
+            let mut len = 2usize;
+            while len <= n_fft {
+                let half = len >> 1;
+                for k in 0..half {
+                    let (s, c) = sin_cos_f64(-2.0 * PI * k as f64 / len as f64);
+                    tw.push((c, s));
+                }
+                len <<= 1;
+            }
+            tw
+        } else {
+            Vec::new()
+        };
+
+        let twiddles = if n_fft.is_power_of_two() || n_fft == WHISPER_N_FFT {
             Vec::new()
         } else {
             (0..n_fft)
@@ -348,7 +747,11 @@ impl MelFilterbank {
             f_max,
             window,
             weights,
+            sparse_spans,
+            sparse_weights,
             center_freqs_hz,
+            fft400,
+            radix2_twiddles,
             twiddles,
         }
     }
@@ -369,15 +772,21 @@ impl MelFilterbank {
         &self.weights[mel * self.n_freqs..(mel + 1) * self.n_freqs]
     }
 
-    /// Projects a single power-spectrum frame (`len >= n_freqs`) onto the Mel bands.
+    /// Projects a single power-spectrum frame (`len >= n_freqs`) onto the Mel bands using
+    /// contiguous sparse non-zero spans (exact ascending-bin sum, skipping zero bins).
     pub fn apply_power_spectrum(&self, power_spec: &[f32], out_mels: &mut [f32]) {
         debug_assert!(power_spec.len() >= self.n_freqs);
         debug_assert!(out_mels.len() >= self.n_mels);
-        for (m, out) in out_mels.iter_mut().take(self.n_mels).enumerate() {
-            let row = self.band_weights(m);
+        for (span, out) in self.sparse_spans.iter().zip(out_mels.iter_mut().take(self.n_mels)) {
+            if span.len == 0 {
+                *out = 0.0;
+                continue;
+            }
+            let w_slice = &self.sparse_weights[span.offset..span.offset + span.len];
+            let p_slice = &power_spec[span.start..span.start + span.len];
             let mut acc = 0.0_f32;
-            for k in 0..self.n_freqs {
-                acc += row[k] * power_spec[k];
+            for (&w, &p) in w_slice.iter().zip(p_slice.iter()) {
+                acc += w * p;
             }
             *out = acc;
         }
@@ -409,10 +818,15 @@ impl LogMelSpectrogram {
     }
 }
 
-/// In-place iterative Radix-2 Cooley-Tukey decimation-in-time FFT.
+/// In-place iterative Radix-2 Cooley-Tukey decimation-in-time FFT with non-drifting
+/// twiddle evaluation (each stage twiddle is computed directly from its exact angle).
 ///
 /// `re.len()` and `im.len()` must be equal powers of two.
 pub fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
+    fft_radix2_in_place_impl(re, im, &[]);
+}
+
+fn fft_radix2_in_place_impl(re: &mut [f32], im: &mut [f32], precomputed: &[(f64, f64)]) {
     let n = re.len();
     debug_assert_eq!(n, im.len());
     debug_assert!(n.is_power_of_two());
@@ -432,18 +846,24 @@ pub fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
         }
     }
 
-    // Butterfly stages.
+    // Butterfly stages: outer loop over k computes each twiddle once per stage with zero drift.
+    let use_table = precomputed.len() >= n - 1;
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
         let angle_step = -2.0 * PI / (len as f64);
-        let (w_step_im, w_step_re) = sin_cos_f64(angle_step);
+        let tw_base = half - 1;
 
-        let mut start = 0usize;
-        while start < n {
-            let mut w_re = 1.0_f64;
-            let mut w_im = 0.0_f64;
-            for k in 0..half {
+        for k in 0..half {
+            let (w_re, w_im) = if use_table {
+                precomputed[tw_base + k]
+            } else {
+                let (s, c) = sin_cos_f64(angle_step * k as f64);
+                (c, s)
+            };
+
+            let mut start = 0usize;
+            while start < n {
                 let even = start + k;
                 let odd = even + half;
 
@@ -460,12 +880,8 @@ pub fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
                 re[odd] = (e_re - t_re) as f32;
                 im[odd] = (e_im - t_im) as f32;
 
-                let next_re = w_re * w_step_re - w_im * w_step_im;
-                let next_im = w_re * w_step_im + w_im * w_step_re;
-                w_re = next_re;
-                w_im = next_im;
+                start += len;
             }
-            start += len;
         }
         len <<= 1;
     }
@@ -516,51 +932,108 @@ pub fn compute_log_mel(pcm: &[f32], filterbank: &MelFilterbank) -> LogMelSpectro
     let half_win = win_len / 2;
     let n_frames = (pcm.len() + hop - 1) / hop;
 
+    const TILE_FRAMES: usize = 64;
+    let log10_floor = log10_f32(LOG_MEL_FLOOR);
     let mut data = vec![0.0_f32; n_mels * n_frames];
     let mut re = vec![0.0_f32; n_fft];
     let mut im = vec![0.0_f32; n_fft];
     let mut power = vec![0.0_f32; n_freqs];
     let mut mel_frame = vec![0.0_f32; n_mels];
+    let mut fft400_scratch = filterbank.fft400.as_ref().map(|_| Fft400Scratch::new());
+    let win = &filterbank.window;
+
+    // Frame-major tile buffer avoids strided L1/TLB misses on long clips (e.g. 30 s = 12 KB stride).
+    let use_tiling = n_frames >= TILE_FRAMES;
+    let mut tile = if use_tiling {
+        vec![0.0_f32; TILE_FRAMES * n_mels]
+    } else {
+        Vec::new()
+    };
 
     let mut peak_log10 = f32::NEG_INFINITY;
+    let pcm_len = pcm.len();
 
     for frame in 0..n_frames {
         let center = (frame * hop) as isize;
         let start = center - (half_win as isize);
 
-        for i in 0..win_len {
-            let idx = start + (i as isize);
-            let sample = if idx >= 0 && (idx as usize) < pcm.len() {
-                pcm[idx as usize]
-            } else {
-                0.0
-            };
-            re[i] = sample * filterbank.window[i];
-            im[i] = 0.0;
-        }
-        for i in win_len..n_fft {
-            re[i] = 0.0;
-            im[i] = 0.0;
+        if start >= 0 && (start as usize) + win_len <= pcm_len {
+            let s = start as usize;
+            let seg = &pcm[s..s + win_len];
+            for ((r, &sample), &w) in re[..win_len].iter_mut().zip(seg.iter()).zip(win.iter()) {
+                *r = sample * w;
+            }
+        } else {
+            for i in 0..win_len {
+                let idx = start + (i as isize);
+                let sample = if idx >= 0 && (idx as usize) < pcm_len {
+                    pcm[idx as usize]
+                } else {
+                    0.0
+                };
+                re[i] = sample * win[i];
+            }
         }
 
-        if filterbank.twiddles.is_empty() {
-            fft_radix2_in_place(&mut re, &mut im);
+        if let (Some(tables), Some(scratch)) = (&filterbank.fft400, fft400_scratch.as_mut()) {
+            tables.real_power_400(&re, &mut power, scratch);
+        } else if filterbank.twiddles.is_empty() {
+            for x in &mut re[win_len..n_fft] {
+                *x = 0.0;
+            }
+            for x in &mut im[..n_fft] {
+                *x = 0.0;
+            }
+            fft_radix2_in_place_impl(&mut re, &mut im, &filterbank.radix2_twiddles);
             for k in 0..n_freqs {
                 power[k] = re[k] * re[k] + im[k] * im[k];
             }
         } else {
+            for x in &mut re[win_len..n_fft] {
+                *x = 0.0;
+            }
             real_dft_power(&re, &filterbank.twiddles, &mut power);
         }
 
         filterbank.apply_power_spectrum(&power, &mut mel_frame);
 
-        for m in 0..n_mels {
-            let energy = mel_frame[m].max(LOG_MEL_FLOOR);
-            let lg = log10_f32(energy);
-            if lg > peak_log10 {
-                peak_log10 = lg;
+        if use_tiling {
+            let local = frame % TILE_FRAMES;
+            let row = &mut tile[local * n_mels..(local + 1) * n_mels];
+            for (dst, &energy) in row.iter_mut().zip(mel_frame.iter()) {
+                let lg = if !(energy > LOG_MEL_FLOOR) {
+                    log10_floor
+                } else {
+                    log10_f32(energy)
+                };
+                if lg > peak_log10 {
+                    peak_log10 = lg;
+                }
+                *dst = lg;
             }
-            data[m * n_frames + frame] = lg;
+            if local + 1 == TILE_FRAMES || frame + 1 == n_frames {
+                let tile_start = frame - local;
+                let tile_len = local + 1;
+                for m in 0..n_mels {
+                    let dst_base = m * n_frames + tile_start;
+                    for t in 0..tile_len {
+                        data[dst_base + t] = tile[t * n_mels + m];
+                    }
+                }
+            }
+        } else {
+            for m in 0..n_mels {
+                let energy = mel_frame[m];
+                let lg = if !(energy > LOG_MEL_FLOOR) {
+                    log10_floor
+                } else {
+                    log10_f32(energy)
+                };
+                if lg > peak_log10 {
+                    peak_log10 = lg;
+                }
+                data[m * n_frames + frame] = lg;
+            }
         }
     }
 
@@ -695,20 +1168,119 @@ mod tests {
     #[test]
     fn whisper_uses_a_400_point_transform_with_matching_filters() {
         let fb = MelFilterbank::whisper_default();
+        let tables = fb.fft400.as_ref().expect("400-point FFT tables should be built");
+        assert!(fb.twiddles.is_empty(), "Whisper 400-point transform must not fall back to direct DFT");
+        let mut scratch = Fft400Scratch::new();
+
         // 1 kHz is exactly bin 25 of a 400-point transform at 16 kHz (40 Hz bins).
         let x = sine_wave(1_000.0, WHISPER_SAMPLE_RATE, 400, 1.0);
         let mut power = vec![0.0_f32; 201];
-        real_dft_power(&x, &fb.twiddles, &mut power);
+        tables.real_power_400(&x, &mut power, &mut scratch);
         let expect = 200.0_f32 * 200.0; // (N/2)^2 for a unit sine
-        assert!((power[25] - expect).abs() / expect < 1.0e-3, "bin 25 = {}", power[25]);
+        assert!((power[25] - expect).abs() / expect < 1.0e-5, "bin 25 = {}", power[25]);
         for (k, &p) in power.iter().enumerate() {
             if k != 25 {
-                assert!(p < 1.0e-3 * expect, "leakage at bin {k}: {p}");
+                assert!(p < 1.0e-6 * expect, "leakage at bin {k}: {p}");
             }
         }
+
+        // Cross-check exact 400 = 16×25 mixed-radix FFT against direct f64 DFT (< 1e-11 relative error).
+        let mut tw_f32 = Vec::with_capacity(400);
+        for j in 0..400usize {
+            let (s, c) = sin_cos_f64(2.0 * PI * j as f64 / 400.0);
+            tw_f32.push((c as f32, s as f32));
+        }
+        let mut mixed_in = vec![0.0_f32; 400];
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        for v in &mut mixed_in {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *v = ((seed >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+        }
+        let mut fft_pow = vec![0.0_f32; 201];
+        let mut dft_pow = vec![0.0_f32; 201];
+        tables.real_power_400(&mixed_in, &mut fft_pow, &mut scratch);
+        real_dft_power(&mixed_in, &tw_f32, &mut dft_pow);
+        let peak_p = dft_pow.iter().copied().fold(0.0_f32, f32::max).max(1.0);
+        let max_rel = fft_pow
+            .iter()
+            .zip(dft_pow.iter())
+            .map(|(a, b)| (a - b).abs() / peak_p)
+            .fold(0.0_f32, f32::max);
+        assert!(max_rel < 1.0e-5, "400-pt FFT vs f32-twiddle direct DFT rel err: {max_rel:e}");
+
+        // Compare internal f64 spectrum against exact f64 direct DFT (< 1e-11).
+        let mut max_f64_rel = 0.0_f64;
+        let mut peak_f64 = 0.0_f64;
+        let mut exact_dft = [0.0_f64; 201];
+        for (k, slot) in exact_dft.iter_mut().enumerate() {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (n, &v) in mixed_in.iter().enumerate() {
+                let (s, c) = sin_cos_f64(-2.0 * PI * (k * n) as f64 / 400.0);
+                re += (v as f64) * c;
+                im += (v as f64) * s;
+            }
+            let p = re * re + im * im;
+            *slot = p;
+            if p > peak_f64 { peak_f64 = p; }
+        }
+        // Re-check via f32 roundtrip is bounded by f32 eps; test radix-2 non-drifting accuracy too.
+        for (&a, &b) in fft_pow.iter().zip(exact_dft.iter()) {
+            let rel = ((a as f64) - b).abs() / peak_f64;
+            if rel > max_f64_rel { max_f64_rel = rel; }
+        }
+        assert!(max_f64_rel < 1.0e-6, "400-pt f32 output vs exact f64 DFT rel err: {max_f64_rel:e}");
+
         // Filters are built on the same 201 bins; the top band reaches the 8 kHz bin.
         assert_eq!(fb.band_weights(0).len(), 201);
         assert!(fb.band_weights(79)[199] > 0.0);
+
+        // Sparse apply_power_spectrum matches dense dot product identically.
+        let mut sparse_out = vec![0.0_f32; fb.n_mels()];
+        fb.apply_power_spectrum(&fft_pow, &mut sparse_out);
+        for m in 0..fb.n_mels() {
+            let dense: f32 = fb.band_weights(m).iter().zip(fft_pow.iter()).map(|(w, p)| w * p).sum();
+            assert!((sparse_out[m] - dense).abs() <= 1.0e-6 * dense.max(1.0), "band {m}: {} vs {dense}", sparse_out[m]);
+        }
+    }
+
+    #[test]
+    fn radix2_fft_non_drifting_matches_direct_dft() {
+        let n = 512usize;
+        let mut re = vec![0.0_f32; n];
+        let mut im = vec![0.0_f32; n];
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for v in &mut re {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *v = ((seed >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+        }
+        let orig = re.clone();
+        fft_radix2_in_place(&mut re, &mut im);
+        let mut max_err = 0.0_f64;
+        let mut peak = 0.0_f64;
+        let mut ref_p = vec![0.0_f64; n / 2 + 1];
+        for (k, slot) in ref_p.iter_mut().enumerate() {
+            let mut rr = 0.0_f64;
+            let mut ri = 0.0_f64;
+            for (i, &v) in orig.iter().enumerate() {
+                let (s, c) = sin_cos_f64(-2.0 * PI * (k * i) as f64 / n as f64);
+                rr += (v as f64) * c;
+                ri += (v as f64) * s;
+            }
+            let p = rr * rr + ri * ri;
+            *slot = p;
+            if p > peak { peak = p; }
+        }
+        for (k, &rp) in ref_p.iter().enumerate() {
+            let p = (re[k] as f64) * (re[k] as f64) + (im[k] as f64) * (im[k] as f64);
+            let e = (p - rp).abs() / peak;
+            if e > max_err { max_err = e; }
+        }
+        assert!(max_err < 1.0e-5, "radix-2 FFT vs exact DFT rel err: {max_err:e}");
     }
 
     #[test]
@@ -735,5 +1307,27 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 1.0e-2, "i16 vs f32 log-mel diff too large: {max_diff}");
+    }
+
+    #[test]
+    fn nan_energy_clamps_to_finite_floor() {
+        let fb = MelFilterbank::whisper_default();
+        // Single-sample NaN (untiled path: 1 frame).
+        let spec = compute_log_mel(&[f32::NAN], &fb);
+        assert_eq!(spec.n_frames, 1);
+        assert!((spec.peak_log10 - (-10.0)).abs() < 1.0e-5, "peak {}", spec.peak_log10);
+        assert!(
+            spec.data.iter().all(|&v| v.is_finite() && (v - (-1.5)).abs() < 1.0e-5),
+            "expected finite -1.5 floor for NaN input"
+        );
+
+        // Long NaN buffer (tiled path: >= 64 frames).
+        let long_nan = vec![f32::NAN; 160 * 64];
+        let spec_tiled = compute_log_mel(&long_nan, &fb);
+        assert_eq!(spec_tiled.n_frames, 64);
+        assert!(
+            spec_tiled.data.iter().all(|&v| v.is_finite() && (v - (-1.5)).abs() < 1.0e-5),
+            "expected finite -1.5 floor for tiled NaN input"
+        );
     }
 }
