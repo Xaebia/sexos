@@ -32,3 +32,11 @@ send = "hw acpi.idle.residency"
 wait = 8
 expect = ['\[acpi\.idle\.residency\] cores=\d+ .* pkg_c2=\d+ pkg_c3=\d+']
 forbid = ['(?i)panic']
+
+# later, idle for a minute: does the GT really sit in RC6 (residency_delta > 0, core_state=3)?
+# If not, the forcewake acks and rc6_ctx_base (0 = firmware set no RC6 context) say why.
+[[step]]
+send = "hw display.intel.rc6.watch"
+wait = 6
+expect = ['\[display\.intel\.rc6\.watch\] ms=\d+ rc_control=0x88040000 core_state=\d residency_delta=\d+']
+forbid = ['(?i)panic']

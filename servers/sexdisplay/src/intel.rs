@@ -89,6 +89,23 @@ pub const GPU_ACCEL: bool = false;
 /// keeps the package out of deep idle (x17 v646/v647: rc_control=0, pkg_c deltas 0).
 pub const RC6: bool = true;
 
+/// The register view and the last RC6 residency reading, for [`rc6_watch`].
+static mut RC6_WATCH: Option<(u64, u64, u32, u64)> = None;
+
+/// Every 30 s: does the GT reach RC6 after boot, and what holds it awake? Residency over
+/// the interval, current RC state, forcewake acknowledges (anyone holding the GT awake)
+/// and the firmware's RC6 context base (0xD48; RC6 can't save state without it).
+pub fn rc6_watch(now: u64) {
+    let Some((va, len, last, at)) = (unsafe { *core::ptr::addr_of!(RC6_WATCH) }) else { return };
+    if now < at + 30_000 { return; }
+    let mut bar = Bar { va, len };
+    let r = bar.read(rc6::RC6_RESIDENCY);
+    unsafe { RC6_WATCH = Some((va, len, r, now)); }
+    sex_pdx::serial_record!("[display.intel.rc6.watch] ms={} rc_control={:#x} core_state={} residency_delta={} seconds={} fw_ack_gt={:#x} fw_ack_render={:#x} fw_ack_media={:#x} rc6_ctx_base={:#x} rc_state={:#x} pg_enable={:#x}",
+        now, bar.read(rc6::RC_CONTROL), bar.read(rc6::GT_CORE_STATUS) & 7, r.wrapping_sub(last), (now - at) / 1000,
+        bar.read(rc6::FORCEWAKE_ACK_GT), bar.read(rc6::FORCEWAKE_ACK_RENDER), bar.read(0x0d88), bar.read(0x0d48), bar.read(rc6::RC_STATE), bar.read(rc6::PG_ENABLE));
+}
+
 pub fn report() -> bool {
     let id = match sex_pdx::device_identity(df::INTEL_SLOT) {
         Ok(id) => id,
@@ -195,6 +212,7 @@ pub fn report() -> bool {
                 e, bar.read(rc6::FORCEWAKE_ACK_GT), bar.read(rc6::FORCEWAKE_ACK_RENDER)),
         }
     }
+    unsafe { RC6_WATCH = Some((view.virtual_address, view.length, bar.read(rc6::RC6_RESIDENCY), sex_pdx::get_ticks())); }
     let rc6_a = bar.read(rc6::RC6_RESIDENCY);
     delay_us(300_000);
     let rc6_b = bar.read(rc6::RC6_RESIDENCY);

@@ -1618,6 +1618,7 @@ static mut PANEL_BATTERY_NEXT: u64 = 0;
 /// Polls the sensors every two seconds; true when the text changed.
 fn panel_battery_poll(scale: u32, now: u64) -> bool {
     unsafe { if now < PANEL_BATTERY_NEXT { return false; } PANEL_BATTERY_NEXT = now + 2000; }
+    intel::rc6_watch(now);
     let Ok(s) = sex_pdx::power::sensors() else { return false };
     let mut text = [0u8; 24];
     let mut n = 0;
