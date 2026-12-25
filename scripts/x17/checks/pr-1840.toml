@@ -1,0 +1,33 @@
+# PR 1840: # Fans to full speed when the full boost is not enough: G-Mode's own fan table while
+# the CPU or GPU stays at 96 C or more with every fan at boost 255, back to balanced at
+# 82 C. Start cool (below 60 C) in balanced, run the same CPU load as run A (Zebra,
+# all cores) for 3 minutes, then let it rest 3 minutes. Save rpm and celsius lines.
+name = "pr-1840"
+about = "balanced: boost first, then G-Mode fan table at 96 C, back at 82 C"
+proof = "P3"
+
+[[step]]
+send = "profile balanced"
+wait = 4
+expect = ['profile=balanced']
+forbid = ['(?i)panic']
+
+# during the load: the rescue started and the fans went past the ~4,500 rpm boost ceiling
+[[step]]
+send = "hw sexacpi.awcc.rescue"
+wait = 8
+expect = ['\[sexacpi\.awcc\.rescue\] step=enter from=balanced .* ok=1']
+forbid = ['(?i)panic', 'awcc\.rescue\] .* ok=0']
+
+[[step]]
+send = "hw sexacpi.awcc.reading"
+wait = 8
+expect = ['\[sexacpi\.awcc\.reading\] rpm=.* profile=gmode']
+forbid = ['(?i)panic']
+
+# after the rest: back to balanced by itself
+[[step]]
+send = "hw sexacpi.awcc.rescue"
+wait = 8
+expect = ['\[sexacpi\.awcc\.rescue\] step=leave to=balanced .* ok=1']
+forbid = ['(?i)panic', 'awcc\.rescue\] .* ok=0']
