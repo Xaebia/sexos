@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 sex-bobbin = { path = "../sex-bobbin" }
+sex-elope = { path = "../sex-elope" }
 sex-satin = { path = "../sex-satin" }
 zebra = { git = "https://github.com/xirtus/Zebra", rev = "e515e54de27821a6369515fdcdca859ca06a06b3", features = ["std"] }
 zebra-cli = { git = "https://github.com/xirtus/Zebra", rev = "e515e54de27821a6369515fdcdca859ca06a06b3" }
