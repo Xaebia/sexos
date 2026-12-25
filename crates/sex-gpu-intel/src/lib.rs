@@ -26,6 +26,7 @@ pub mod modeset;
 pub mod pcode;
 pub mod phy;
 pub mod plane;
+pub mod rc6;
 pub mod readout;
 pub mod refresh;
 pub mod regs;
