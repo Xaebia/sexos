@@ -118,11 +118,14 @@ static uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties *mem,
     return UINT32_MAX;
 }
 
-/* Every buffer is host-visible and coherent, with a device address: the
- * check reads the answers back without copies, and the AS build inputs
- * are written by the CPU. */
-static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
-                            VkDeviceSize size, VkBufferUsageFlags usage, struct buffer *out)
+/* Buffers the CPU writes or reads are host-visible and coherent, with a
+ * device address: the check reads the answers back without copies, and the
+ * AS build inputs are written by the CPU. Trees and their scratch live in
+ * video memory (make_vram_buffer): the RT cores walk a tree in main memory
+ * about 20 times slower (Bobbin, x17 v644), which would hide their speed. */
+static VkResult make_buffer_in(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
+                               VkDeviceSize size, VkBufferUsageFlags usage,
+                               VkMemoryPropertyFlags want, struct buffer *out)
 {
     usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBufferCreateInfo info = {
@@ -144,9 +147,7 @@ static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryPropert
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &flags,
         .allocationSize = req.size,
-        .memoryTypeIndex = find_memory_type(mem_props, req.memoryTypeBits,
-                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        .memoryTypeIndex = find_memory_type(mem_props, req.memoryTypeBits, want),
     };
     if (alloc.memoryTypeIndex == UINT32_MAX)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -156,10 +157,12 @@ static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryPropert
     r = vkBindBufferMemory(device, out->buffer, out->memory, 0);
     if (r != VK_SUCCESS)
         return r;
-    r = vkMapMemory(device, out->memory, 0, VK_WHOLE_SIZE, 0, &out->map);
-    if (r != VK_SUCCESS)
-        return r;
-    memset(out->map, 0, size);
+    if (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        r = vkMapMemory(device, out->memory, 0, VK_WHOLE_SIZE, 0, &out->map);
+        if (r != VK_SUCCESS)
+            return r;
+        memset(out->map, 0, size);
+    }
     VkBufferDeviceAddressInfo ainfo = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
         .buffer = out->buffer,
@@ -169,11 +172,27 @@ static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryPropert
     return VK_SUCCESS;
 }
 
+static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
+                            VkDeviceSize size, VkBufferUsageFlags usage, struct buffer *out)
+{
+    return make_buffer_in(device, mem_props, size, usage,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, out);
+}
+
+static VkResult make_vram_buffer(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
+                                 VkDeviceSize size, VkBufferUsageFlags usage, struct buffer *out)
+{
+    return make_buffer_in(device, mem_props, size, usage,
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out);
+}
+
 static void free_buffer(VkDevice device, struct buffer *b)
 {
     if (b->buffer == VK_NULL_HANDLE)
         return;
-    vkUnmapMemory(device, b->memory);
+    if (b->map != NULL)
+        vkUnmapMemory(device, b->memory);
     vkDestroyBuffer(device, b->buffer, NULL);
     vkFreeMemory(device, b->memory, NULL);
     memset(b, 0, sizeof(*b));
@@ -195,8 +214,9 @@ static VkResult make_accel(VkDevice device, const VkPhysicalDeviceMemoryProperti
                            VkAccelerationStructureTypeKHR type, VkDeviceSize size,
                            struct accel *out)
 {
-    VkResult r = make_buffer(device, mem_props, size,
-                             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, &out->storage);
+    VkResult r = make_vram_buffer(device, mem_props, size,
+                                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                                  &out->storage);
     if (r != VK_SUCCESS)
         return r;
     VkAccelerationStructureCreateInfoKHR info = {
@@ -674,8 +694,8 @@ int main(int argc, char **argv)
         scratch_align = 1;
     struct buffer scratch = {0};
     CHECK(9, "scratch",
-          make_buffer(device, &mem_props, scratch_size + scratch_align,
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch));
+          make_vram_buffer(device, &mem_props, scratch_size + scratch_align,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &scratch));
     VkDeviceAddress scratch_addr = align_up(scratch.address, scratch_align);
 
     /* Rays and answers. */
