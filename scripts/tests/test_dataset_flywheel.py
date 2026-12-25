@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -460,6 +461,155 @@ class DatasetFlywheelTests(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(missing.returncode, 0)
+
+    def test_ipv4_before_trailing_dots_and_ignores_five_octets(self) -> None:
+        counts: collections.Counter[str] = collections.Counter()
+        text = "host 203.0.113.42. ellipsis 203.0.113.42... five 1.2.3.4.5 bad 999.999.999.999"
+        out = df.scrub_text(text, counts)
+        self.assertNotIn("203.0.113.42", out)
+        self.assertIn("1.2.3.4.5", out)
+        self.assertIn("999.999.999.999", out)
+        self.assertEqual(out, "host [REDACTED_IP]. ellipsis [REDACTED_IP]... five 1.2.3.4.5 bad 999.999.999.999")
+        self.assertEqual(counts["ipv4"], 2)
+
+    def test_scrub_redos_linear_time(self) -> None:
+        payloads = [
+            "a." * 20000,
+            "a@" + "a." * 20000 + "1",
+            "a_" * 20000 + "@x.1",
+            "1." * 20000,
+            ("-----BEGIN " + "PRIVATE KEY-----") * 1000 + ("A" * 50000),
+            ("-----BEGIN " + "PRIVATE KEY-----") * 1000 + ("A" * 50000) + ("-----END " + "PRIVATE KEY-----"),
+        ]
+        for idx, payload in enumerate(payloads):
+            t0 = time.perf_counter()
+            out = df.scrub_text(payload)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 0.1, f"ReDoS regression on payload #{idx}: {elapsed:.3f}s")
+            if "-----BEGIN " in payload:
+                self.assertNotIn("AAAA", out)
+
+    def test_scrub_underscore_adjacent_trailing_hyphen_and_stripe_tokens(self) -> None:
+        sk_proj = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQrStUvWx"
+        ghp = "ghp_" + "A1B2C3D4E5F6G7H8I9J0K1L2"
+        aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        sk_dash = "sk-" + "12345678901-"
+        aiza_dash = "AIza" + "SyDummyKeyMaterial0123456789a-"
+        glpat_dash = "glpat-" + "1234567890abcdef-"
+        xoxb_dash = "xoxb-" + "1234567890-abcdef-"
+        stripe_live = "sk_" + "live_" + "AbCdEfGhIjKlMnOp"
+        stripe_test = "sk_" + "test_" + "1234567890abcdef"
+        email = "alice" + "@" + "example.com"
+
+        cases = [
+            (f"key_{sk_proj}", sk_proj),
+            (f"tok_{ghp}", ghp),
+            (f"{ghp}_prod", ghp),
+            (f"aws_{aws}", aws),
+            (f"{aws}_prod", aws),
+            (f"{sk_dash} end", sk_dash),
+            (f"{aiza_dash} end", aiza_dash),
+            (f"{glpat_dash} end", glpat_dash),
+            (f"{xoxb_dash} end", xoxb_dash),
+            (f"key_{email}_v2", email),
+            (f"stripe={stripe_live}", stripe_live),
+            (f"stripe={stripe_test}", stripe_test),
+        ]
+        for text, secret in cases:
+            out = df.scrub_text(text)
+            self.assertNotIn(secret, out, f"bypass for {text!r} -> {out!r}")
+
+    def test_invalid_ratios_rejected_in_direct_api_calls(self) -> None:
+        src = _write_jsonl(self.tmp / "one.jsonl", [_make_record("ep-1")])
+        bad_ratios = [
+            (0.5, 0.5),
+            (0.5, 0.5, 0.0, 0.0),
+            (-0.1, 0.6, 0.5),
+            (0.0, 0.0, 0.0),
+            (float("nan"), 0.5, 0.5),
+            (float("inf"), 0.5, 0.5),
+            (True, 0.5, 0.5),
+        ]
+        for bad in bad_ratios:
+            with self.assertRaises(ValueError, msg=f"run_flywheel accepted {bad!r}"):
+                df.run_flywheel([src], self.tmp / "out", ratios=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"stratified_split accepted {bad!r}"):
+                df.stratified_split([], bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError, msg=f"_allocate_quotas accepted {bad!r}"):
+                df._allocate_quotas(10, bad)  # type: ignore[arg-type]
+
+    def test_repaired_in_content_hash_and_duplicate_winner_deterministic(self) -> None:
+        # Same task/reasoning/actions/verifier, differing only in top-level `repaired`:
+        # must NOT collapse into one duplicate.
+        base_actions = [{"action": "cargo test", "observation": "test result: ok. 5 passed; 0 failed"}]
+        unrepaired = _make_record("ep-u", actions=base_actions, repaired=False)
+        repaired = _make_record("ep-r", actions=base_actions, repaired=True)
+        src_rep = _write_jsonl(self.tmp / "rep.jsonl", [unrepaired, repaired])
+        m_rep = df.run_flywheel([src_rep], self.tmp / "out_rep")
+        self.assertEqual(m_rep["counts"]["accepted"], 2)
+        self.assertEqual(m_rep["counts"]["duplicates_removed"], 0)
+
+        # Duplicate records with identical content_hash but distinct episode_id must pick
+        # the exact same winner regardless of input arrival order.
+        dup_a = _make_record("ep-zzz", task="Same task")
+        dup_b = _make_record("ep-aaa", task="Same task")
+        f_fwd = _write_jsonl(self.tmp / "dup_fwd.jsonl", [dup_a, dup_b])
+        f_rev = _write_jsonl(self.tmp / "dup_rev.jsonl", [dup_b, dup_a])
+        m_fwd = df.run_flywheel([f_fwd], self.tmp / "out_fwd")
+        m_rev = df.run_flywheel([f_rev], self.tmp / "out_rev")
+        self.assertEqual(m_fwd["counts"]["accepted"], 1)
+        self.assertEqual(m_fwd["counts"]["duplicates_removed"], 1)
+        self.assertEqual(m_fwd["files"], m_rev["files"])
+        rec_fwd = json.loads((self.tmp / "out_fwd" / "train.jsonl").read_text(encoding="utf-8").strip())
+        rec_rev = json.loads((self.tmp / "out_rev" / "train.jsonl").read_text(encoding="utf-8").strip())
+        self.assertEqual(rec_fwd["episode_id"], "ep-aaa")
+        self.assertEqual(rec_rev["episode_id"], "ep-aaa")
+
+    def test_soma_adaptation_exact_scrub_counts_and_no_duplicate_fields(self) -> None:
+        email = "owner" + "@" + "example.org"
+        home = "/Users/" + "devperson"
+        soma_rec = {
+            "schema": "soma.frontier_trajectory/0.1",
+            "id": "soma-dedup-1",
+            "domain": "sexos-ci",
+            "task": "Fix lockfile mismatch",
+            "turns": [
+                {
+                    "role": "assistant",
+                    "reasoning_summary": f"Contacted {email} before updating the lockfile checksums cleanly.",
+                    "action": f"cargo test --manifest-path {home}/repo/Cargo.toml",
+                    "observation": "test result: ok. 12 passed; 0 failed",
+                    "repaired": True,
+                }
+            ],
+            "verifier": {"gate": f"cargo test --manifest-path {home}/repo/Cargo.toml", "passed": True, "repaired": True},
+        }
+        src = _write_jsonl(self.tmp / "soma_exact.jsonl", [soma_rec])
+        out = self.tmp / "soma_out"
+        manifest = df.run_flywheel([src], out)
+        self.assertEqual(manifest["pii_scrub_counts"]["email"], 1)
+        self.assertEqual(manifest["pii_scrub_counts"]["home_path"], 2)
+        self.assertEqual(manifest["pii_scrub_counts"]["total"], 3)
+
+        parsed = json.loads((out / "train.jsonl").read_text(encoding="utf-8").strip())
+        self.assertNotIn("turns", parsed)
+        self.assertNotIn("id", parsed)
+        self.assertNotIn("gate", parsed["verifier"])
+        self.assertEqual(parsed["episode_id"], "soma-dedup-1")
+        self.assertIn("command", parsed["verifier"])
+
+    def test_strict_rfc8259_rejects_nan_and_infinity(self) -> None:
+        src = self.tmp / "non_rfc.jsonl"
+        lines = [
+            json.dumps({**_make_record("e-nan"), "score": 0}).replace('"score": 0', '"score": NaN'),
+            json.dumps({**_make_record("e-inf"), "score": 0}).replace('"score": 0', '"score": Infinity'),
+            json.dumps({**_make_record("e-ninf"), "score": 0}).replace('"score": 0', '"score": -Infinity'),
+            json.dumps(_make_record("e-ok", task="Valid RFC-8259 record")),
+        ]
+        src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        manifest = df.run_flywheel([src], self.tmp / "rfc_out")
+        self.assertEqual(manifest["counts"]["accepted"], 1)
+        self.assertEqual(manifest["rejection_reasons"]["malformed_json"], 3)
 
 
 if __name__ == "__main__":

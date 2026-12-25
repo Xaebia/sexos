@@ -69,33 +69,63 @@ TRIVIAL_OBSERVATIONS = frozenset(
 SPLIT_NAMES = ("train", "val", "test")
 
 # Ordered from highest specificity / multi-line blocks to narrower scalar tokens.
-_PRIVATE_KEY_CLOSED_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
-    r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
-    re.DOTALL,
+_PRIVATE_KEY_HEADER_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
 )
-_PRIVATE_KEY_OPEN_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*",
-    re.DOTALL,
+_PRIVATE_KEY_FOOTER_RE = re.compile(
+    r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
 )
 
 _API_TOKEN_PATTERNS = (
-    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
-    re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
-    re.compile(r"\bglpat-[0-9A-Za-z_-]{16,}\b"),
-    re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{16,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])glpat-[0-9A-Za-z_-]{16,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{16,}(?![A-Za-z0-9])"),
 )
 
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
 _HOME_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+")
 _IPV4_RE = re.compile(
-    r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
-    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])"
+    r"(?<!\d)(?<!\d\.)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
+    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!(?:\d|\.\d))"
 )
+
+
+def _scrub_private_keys(text: str, counts: collections.Counter[str] | None = None) -> str:
+    """Linear-time PEM/SSH private key scrubber (closed blocks and unclosed tails)."""
+    if "-----BEGIN " not in text:
+        return text
+
+    has_end = "-----END " in text
+    parts: list[str] = []
+    pos = 0
+    redacted = 0
+
+    while True:
+        hm = _PRIVATE_KEY_HEADER_RE.search(text, pos)
+        if hm is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos : hm.start()])
+        parts.append("[REDACTED_PRIVATE_KEY]")
+        redacted += 1
+        if not has_end:
+            break
+        fm = _PRIVATE_KEY_FOOTER_RE.search(text, hm.end())
+        if fm is None:
+            break
+        pos = fm.end()
+
+    if redacted and counts is not None:
+        counts["private_key"] += redacted
+    return "".join(parts) if redacted else text
 
 
 def scrub_text(text: str, counts: collections.Counter[str] | None = None) -> str:
@@ -109,12 +139,11 @@ def scrub_text(text: str, counts: collections.Counter[str] | None = None) -> str
             counts[category] += n
         return new_value
 
-    out = text
-    out = _apply(_PRIVATE_KEY_CLOSED_RE, "[REDACTED_PRIVATE_KEY]", "private_key", out)
-    out = _apply(_PRIVATE_KEY_OPEN_RE, "[REDACTED_PRIVATE_KEY]", "private_key", out)
+    out = _scrub_private_keys(text, counts)
     for pat in _API_TOKEN_PATTERNS:
         out = _apply(pat, "[REDACTED_TOKEN]", "api_token", out)
-    out = _apply(_EMAIL_RE, "[REDACTED_EMAIL]", "email", out)
+    if "@" in out:
+        out = _apply(_EMAIL_RE, "[REDACTED_EMAIL]", "email", out)
     out = _apply(_HOME_PATH_RE, "[REDACTED_HOME]", "home_path", out)
     out = _apply(_IPV4_RE, "[REDACTED_IP]", "ipv4", out)
     return out
@@ -138,19 +167,30 @@ def _is_nonempty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _reject_non_rfc_json_constant(token: str) -> Any:
+    raise ValueError(f"non-RFC-8259 JSON constant: {token}")
+
+
 def adapt_soma_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Adapt `soma.frontier_trajectory/0.1` records to canonical flywheel shape."""
+    """Adapt `soma.frontier_trajectory/0.1` records to canonical flywheel shape.
+
+    Moves alias fields (`id` -> `episode_id`, `turns` -> `actions`,
+    `verifier.gate` -> `verifier.command`) and drops the source aliases so
+    outputs do not duplicate payloads.
+    """
     if record.get("schema") != SOMA_SCHEMA:
         return record
 
     adapted = dict(record)
     if "episode_id" not in adapted and _is_nonempty_str(adapted.get("id")):
-        adapted["episode_id"] = adapted["id"]
+        adapted["episode_id"] = adapted.pop("id")
 
     turns = adapted.get("turns")
     if isinstance(turns, list):
+        moved_turns = False
         if "actions" not in adapted:
             adapted["actions"] = turns
+            moved_turns = True
         if "reasoning_summary" not in adapted:
             summaries = [
                 t["reasoning_summary"].strip()
@@ -159,11 +199,14 @@ def adapt_soma_record(record: dict[str, Any]) -> dict[str, Any]:
             ]
             if summaries:
                 adapted["reasoning_summary"] = " ".join(summaries)
+                moved_turns = True
+        if moved_turns:
+            adapted.pop("turns", None)
 
     verifier = adapted.get("verifier")
     if isinstance(verifier, dict) and "command" not in verifier and _is_nonempty_str(verifier.get("gate")):
         new_verifier = dict(verifier)
-        new_verifier["command"] = verifier["gate"]
+        new_verifier["command"] = new_verifier.pop("gate")
         adapted["verifier"] = new_verifier
 
     return adapted
@@ -213,9 +256,28 @@ def compute_content_hash(scrubbed_record: dict[str, Any]) -> str:
         "reasoning_summary": scrubbed_record["reasoning_summary"],
         "actions": scrubbed_record["actions"],
         "verifier": scrubbed_record["verifier"],
+        "repaired": _has_repaired(scrubbed_record),
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _duplicate_winner_key(record: dict[str, Any]) -> tuple[float, str, str]:
+    """Order-independent tie-breaker: highest quality, smallest episode_id, canonical JSON."""
+    canonical = json.dumps(
+        record,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return (-float(record["quality_score"]), str(record["episode_id"]), canonical)
 
 
 def _has_repaired(record: dict[str, Any]) -> bool:
@@ -285,13 +347,14 @@ def compute_quality_score(record: dict[str, Any]) -> float:
     return round(max(0.0, min(1.0, score)), 4)
 
 
-def parse_ratios(raw: str) -> tuple[float, float, float]:
-    """Parse ratios such as '80/10/10', '0.8,0.1,0.1', or '80,10,10' into normalized floats."""
-    parts = [p.strip() for p in re.split(r"[/,]", raw.strip()) if p.strip()]
-    if len(parts) != 3:
-        raise ValueError(f"ratios must have exactly 3 values (train/val/test), got {raw!r}")
-    vals = []
-    for part in parts:
+def normalize_ratios(ratios: tuple[float, float, float] | list[float]) -> tuple[float, float, float]:
+    """Validate and normalize a 3-tuple/list of (train, val, test) ratios."""
+    if not isinstance(ratios, (tuple, list)) or len(ratios) != 3:
+        raise ValueError(f"ratios must have exactly 3 values (train/val/test), got {ratios!r}")
+    vals: list[float] = []
+    for part in ratios:
+        if isinstance(part, bool) or not isinstance(part, (int, float)):
+            raise ValueError(f"ratio values must be numbers, got {part!r}")
         v = float(part)
         if not math.isfinite(v) or v < 0.0:
             raise ValueError(f"ratio values must be finite and non-negative, got {part!r}")
@@ -302,22 +365,35 @@ def parse_ratios(raw: str) -> tuple[float, float, float]:
     return (vals[0] / total, vals[1] / total, vals[2] / total)
 
 
+def parse_ratios(raw: str) -> tuple[float, float, float]:
+    """Parse ratios such as '80/10/10', '0.8,0.1,0.1', or '80,10,10' into normalized floats."""
+    parts = [p.strip() for p in re.split(r"[/,]", raw.strip()) if p.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"ratios must have exactly 3 values (train/val/test), got {raw!r}")
+    vals = [float(part) for part in parts]
+    return normalize_ratios(vals)
+
+
 def _allocate_quotas(count: int, ratios: tuple[float, float, float]) -> dict[str, int]:
     """Largest-remainder quota allocation honoring zero ratios strictly."""
-    raw = [count * r for r in ratios]
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError(f"count must be a non-negative integer, got {count!r}")
+    norm = normalize_ratios(ratios)
+    raw = [count * r for r in norm]
     floors = [int(math.floor(x)) for x in raw]
     remainder = count - sum(floors)
     order = sorted(
         range(len(SPLIT_NAMES)),
-        key=lambda i: (-(raw[i] - floors[i]), -ratios[i], i),
+        key=lambda i: (-(raw[i] - floors[i]), -norm[i], i),
     )
     for i in order:
-        if remainder == 0:
+        if remainder <= 0:
             break
-        if ratios[i] <= 0.0:
+        if norm[i] <= 0.0:
             continue
         floors[i] += 1
         remainder -= 1
+    assert sum(floors) == count, f"quota invariant violated: {floors} != {count}"
     return {SPLIT_NAMES[i]: floors[i] for i in range(len(SPLIT_NAMES))}
 
 
@@ -326,6 +402,7 @@ def stratified_split(
     ratios: tuple[float, float, float],
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, int]]]:
     """Deterministic hash-based stratified split grouped by `domain`."""
+    norm_ratios = normalize_ratios(ratios)
     by_domain: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for rec in records:
         by_domain[rec["domain"]].append(rec)
@@ -341,7 +418,7 @@ def stratified_split(
                 r["content_hash"],
             ),
         )
-        quotas = _allocate_quotas(len(ranked), ratios)
+        quotas = _allocate_quotas(len(ranked), norm_ratios)
         domain_stats[domain] = {"total": len(ranked), **quotas}
 
         idx = 0
@@ -374,6 +451,10 @@ def run_flywheel(
     min_quality: float = 0.0,
 ) -> dict[str, Any]:
     """Execute the full Dataset Flywheel pipeline and return the manifest dict."""
+    norm_ratios = normalize_ratios(ratios)
+    if isinstance(min_quality, bool) or not math.isfinite(min_quality) or not (0.0 <= min_quality <= 1.0):
+        raise ValueError(f"min_quality must be in [0.0, 1.0], got {min_quality!r}")
+
     allowed_lower = frozenset(lic.strip().lower() for lic in allowed_licenses if lic.strip())
     rejection_counts: dict[str, int] = {k: 0 for k in REJECTION_KEYS}
     scrub_counts: collections.Counter[str] = collections.Counter()
@@ -404,7 +485,7 @@ def run_flywheel(
                 continue
 
             try:
-                obj = json.loads(line)
+                obj = json.loads(line, parse_constant=_reject_non_rfc_json_constant)
             except (json.JSONDecodeError, ValueError):
                 rejection_counts["malformed_json"] += 1
                 continue
@@ -413,48 +494,53 @@ def run_flywheel(
                 rejection_counts["malformed_json"] += 1
                 continue
 
-            normalized = adapt_soma_record(obj)
-            err = validate_record(normalized)
+            preview = adapt_soma_record(obj)
+            err = validate_record(preview)
             if err is not None:
                 rejection_counts["schema_invalid"] += 1
                 continue
 
-            if not license_allowed(normalized, allowed_lower):
+            if not license_allowed(preview, allowed_lower):
                 rejection_counts["disallowed_license"] += 1
                 continue
 
-            if not include_failed and normalized["verifier"]["passed"] is not True:
+            if not include_failed and preview["verifier"]["passed"] is not True:
                 rejection_counts["verifier_failed"] += 1
                 continue
 
-            # Pre-hash PII & secret scrubbing across every key and value.
-            scrubbed = scrub_value(normalized, scrub_counts)
+            # Pre-hash PII & secret scrubbing ONCE on the original object before adapting
+            # so SOMA alias fields (`turns`/`reasoning_summary`, `gate`/`command`) are never double-counted.
+            scrubbed_raw = scrub_value(obj, scrub_counts)
+            scrubbed = adapt_soma_record(scrubbed_raw)
             domain_raw = scrubbed.get("domain")
             scrubbed["domain"] = domain_raw.strip() if isinstance(domain_raw, str) and domain_raw.strip() else "general"
-
-            content_hash = compute_content_hash(scrubbed)
-            if content_hash in seen_hashes:
-                rejection_counts["duplicate"] += 1
-                continue
 
             quality_score = compute_quality_score(scrubbed)
             if quality_score < min_quality:
                 rejection_counts["below_min_quality"] += 1
                 continue
 
+            content_hash = compute_content_hash(scrubbed)
             scrubbed["content_hash"] = content_hash
             scrubbed["quality_score"] = quality_score
+
+            if content_hash in seen_hashes:
+                rejection_counts["duplicate"] += 1
+                if _duplicate_winner_key(scrubbed) < _duplicate_winner_key(seen_hashes[content_hash]):
+                    seen_hashes[content_hash] = scrubbed
+                continue
+
             seen_hashes[content_hash] = scrubbed
 
     accepted_records = list(seen_hashes.values())
-    splits, domain_stats = stratified_split(accepted_records, ratios)
+    splits, domain_stats = stratified_split(accepted_records, norm_ratios)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     files_meta: dict[str, dict[str, Any]] = {}
     for name in SPLIT_NAMES:
         filename = f"{name}.jsonl"
         lines = [
-            json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
             for rec in splits[name]
         ]
         payload = ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
@@ -483,9 +569,9 @@ def run_flywheel(
         "options": {
             "include_failed": bool(include_failed),
             "ratios": {
-                "train": round(ratios[0], 6),
-                "val": round(ratios[1], 6),
-                "test": round(ratios[2], 6),
+                "train": round(norm_ratios[0], 6),
+                "val": round(norm_ratios[1], 6),
+                "test": round(norm_ratios[2], 6),
             },
             "allowed_licenses": sorted(allowed_licenses),
             "min_quality": round(float(min_quality), 4),
@@ -504,7 +590,9 @@ def run_flywheel(
         "files": files_meta,
     }
 
-    manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    manifest_bytes = (
+        json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
     (output_dir / "manifest.json").write_bytes(manifest_bytes)
     return manifest
 
@@ -584,7 +672,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.json:
-        print(json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False))
+        print(json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         c = manifest["counts"]
         s = c["splits"]
