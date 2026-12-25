@@ -243,6 +243,19 @@ fn validates_trailers_request_line_headers_and_connection_lists() {
         b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: evil.example\r\n\r\n",
         b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nAuthorization: Basic AA==\r\n\r\n",
         b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Transmission-Session-Id: abc\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nCookie: SID=evil\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nProxy-Authorization: Basic AA==\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTrailer: X-Foo\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTE: trailers\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nExpect: 100-continue\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nUpgrade: h2c\r\n\r\n",
+        // Obsolete line folding (RFC 9112 §5.2).
+        b"GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\r\n cont\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\r\n\tcont\r\n\r\n",
+        // HTTP/1.1 missing or duplicate Host header (RFC 9112 §3.2).
+        b"GET / HTTP/1.1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        b"GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n",
     ];
     for req in bad {
         assert_eq!(
@@ -263,10 +276,41 @@ fn validates_trailers_request_line_headers_and_connection_lists() {
     assert_eq!(parse_request(&too_many_trailers), Err(HttpError::TooLarge));
 
     // Exact MAX_HEAD boundary overflow check.
-    let mut big_head = b"GET / HTTP/1.1\r\nX-Big: ".to_vec();
+    let mut big_head = b"GET / HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
     big_head.resize(MAX_HEAD + 1, b'a');
     big_head.extend_from_slice(b"\r\n\r\n");
     assert_eq!(parse_request(&big_head), Err(HttpError::TooLarge));
+
+    // MAX_HEAD incremental read: MAX_HEAD + 1..=MAX_HEAD + 3 without CRLFCRLF stays Incomplete.
+    let mut max_ok = b"GET / HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
+    max_ok.resize(MAX_HEAD, b'a');
+    max_ok.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(parse_request(&max_ok[..MAX_HEAD + 1]), Err(HttpError::Incomplete));
+    assert_eq!(parse_request(&max_ok[..MAX_HEAD + 3]), Err(HttpError::Incomplete));
+    assert!(parse_request(&max_ok).is_ok());
+    let mut no_end = vec![b'a'; MAX_HEAD + 4];
+    no_end[..25].copy_from_slice(b"GET / HTTP/1.1\r\nHost: h\r\n");
+    assert_eq!(parse_request(&no_end), Err(HttpError::TooLarge));
+
+    // Chunked zero-trailer near MAX_HEAD retains 2-byte budget for terminating CRLF.
+    let mut near_max = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nX-P: ".to_vec();
+    near_max.resize(MAX_HEAD - 2, b'p');
+    near_max.extend_from_slice(b"\r\n\r\n0\r\n\r\n");
+    let (r_near, used_near) = parse_request(&near_max).unwrap();
+    assert_eq!((r_near.body.len(), used_near), (0, near_max.len()));
+    let mut near_with_trailer = near_max[..near_max.len() - 2].to_vec();
+    near_with_trailer.extend_from_slice(b"X-T: 1\r\n\r\n");
+    assert_eq!(parse_request(&near_with_trailer), Err(HttpError::TooLarge));
+
+    // Chunked trailing-byte pipelining preserves exact `consumed`.
+    let pipe_first = b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\nX-T: 1\r\n\r\n";
+    let pipe_second = b"GET /next HTTP/1.0\r\n\r\n";
+    let mut piped = pipe_first.to_vec();
+    piped.extend_from_slice(pipe_second);
+    let (p1, used1) = parse_request(&piped).unwrap();
+    assert_eq!((p1.body.as_slice(), used1), (&b"Wiki"[..], pipe_first.len()));
+    let (p2, used2) = parse_request(&piped[used1..]).unwrap();
+    assert_eq!((p2.path.as_str(), used2), ("/next", pipe_second.len()));
 
     // Connection token lists and multiple headers.
     let (r, _) = parse_request(b"GET / HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, close\r\n\r\n").unwrap();
@@ -323,6 +367,19 @@ fn host_auth_and_csrf_edge_cases() {
     let HttpOutcome::Reply { bytes, .. } = s.handle_http(ws_auth.as_bytes(), &mut b) else { panic!() };
     assert_eq!(status_code(&bytes), 401);
 
+    // Non-canonical RFC 4648 base64 in Basic auth rejected; canonical padded accepted.
+    let mut s_pass = make_server(true, "pass");
+    let valid_pass = "YWRtaW46cGFzcw==";
+    assert_eq!(base64_encode(b"admin:pass"), valid_pass);
+    let ok_b64 = format!("GET /swingers/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {valid_pass}\r\n\r\n");
+    let HttpOutcome::Reply { bytes, .. } = s_pass.handle_http(ok_b64.as_bytes(), &mut b) else { panic!() };
+    assert_eq!(status_code(&bytes), 200);
+    for bad_b64 in ["YWRtaW46cGFzcw", "=", "=======", "YWRtaW46cGFzcx==", "YWRtaW46 cGFzcw=="] {
+        let req = format!("GET /swingers/ HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {bad_b64}\r\n\r\n");
+        let HttpOutcome::Reply { bytes, .. } = s_pass.handle_http(req.as_bytes(), &mut b) else { panic!() };
+        assert_eq!(status_code(&bytes), 401, "non-canonical Basic token accepted: {bad_b64:?}");
+    }
+
     // Missing ':' in Basic credentials rejected even when configured password is empty.
     let mut s_empty = make_server(true, "");
     let no_colon = format!(
@@ -343,8 +400,9 @@ fn host_auth_and_csrf_edge_cases() {
     let HttpOutcome::Reply { bytes, .. } = s_noauth.handle_http(dup_sid.as_bytes(), &mut b) else { panic!() };
     assert_eq!(status_code(&bytes), 409);
 
-    // Direct Request host checks: Unicode whitespace, leading dot, double dot, leading-zero port.
-    for bad_host in ["localhost\u{00a0}", ".localhost", "a..localhost", "localhost:00080"] {
+    // Direct Request host checks: Unicode whitespace, leading/trailing dot, double dot, leading-zero port.
+    s_noauth.config.host_whitelist = vec![String::from("a.*")];
+    for bad_host in ["localhost\u{00a0}", ".localhost", "localhost.", "127.0.0.1.", "a.", "a..localhost", "localhost:00080"] {
         let req = Request {
             method: String::from("GET"),
             path: String::from("/swingers/"),
@@ -354,6 +412,38 @@ fn host_auth_and_csrf_edge_cases() {
         let resp = s_noauth.handle(&req, &mut b);
         assert_eq!(resp.status, 421, "bad host accepted: {bad_host:?}");
     }
+
+    // Even with host_whitelist_enabled = false, host_ok rejects missing/dup/malformed HTTP/1.1 Host.
+    s_noauth.config.host_whitelist_enabled = false;
+    for bad_req in [
+        Request { method: String::from("GET"), path: String::from("/swingers/"), ..Request::default() },
+        Request {
+            method: String::from("GET"),
+            path: String::from("/swingers/"),
+            headers: vec![
+                (String::from("Host"), String::from("localhost")),
+                (String::from("Host"), String::from("evil.example")),
+            ],
+            ..Request::default()
+        },
+        Request {
+            method: String::from("GET"),
+            path: String::from("/swingers/"),
+            headers: vec![(String::from("Host"), String::from("localhost."))],
+            ..Request::default()
+        },
+        Request {
+            method: String::from("GET"),
+            path: String::from("/swingers/"),
+            headers: vec![(String::from("Host"), String::from("[not-ipv6]:80"))],
+            ..Request::default()
+        },
+    ] {
+        assert_eq!(s_noauth.handle(&bad_req, &mut b).status, 421, "bad host bypassed disabled whitelist: {:?}", bad_req.headers);
+    }
+    // HTTP/1.0 without Host remains allowed when whitelist is disabled.
+    let h10 = Request { method: String::from("GET"), path: String::from("/swingers/"), http10: true, ..Request::default() };
+    assert_eq!(s_noauth.handle(&h10, &mut b).status, 200);
 }
 
 #[test]
