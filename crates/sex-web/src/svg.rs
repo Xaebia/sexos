@@ -7,9 +7,8 @@
 //! opacity, `fill-rule`, line caps and joins, `transform` and the outer `viewBox`.
 //! Paint comes from attributes and the `style` attribute; `currentColor` is the
 //! element's CSS colour. Text, gradients, masks and filters are not drawn.
+use crate::canvas::RECIP_ALPHA;
 use crate::Image;
-use alloc::string::String;
-use alloc::vec::Vec;
 use sex_canvas::tiny_skia::{self as sk, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use sex_html::dom::{Dom, Kind, NodeId};
 
@@ -43,10 +42,21 @@ pub fn natural_size(dom: &Dom, svg: NodeId) -> Option<(i32, i32)> {
     }
 }
 
+fn find_svg_root(dom: &Dom, root: NodeId) -> Option<NodeId> {
+    let mut stack = alloc::vec![root];
+    while let Some(node) = stack.pop() {
+        if dom.tag(node) == Some("svg") {
+            return Some(node);
+        }
+        stack.extend(dom.nodes[node].children.iter().rev().copied());
+    }
+    None
+}
+
 /// Draws an SVG file at its own size (fitted within `max_w` x `max_h`).
 pub fn decode(text: &str, max_w: usize, max_h: usize) -> Option<Image> {
     let dom = sex_html::parse::parse(text);
-    let svg = dom.descendants(Dom::ROOT).into_iter().find(|&n| dom.tag(n) == Some("svg"))?;
+    let svg = find_svg_root(&dom, Dom::ROOT)?;
     let (w, h) = natural_size(&dom, svg).unwrap_or((300, 150));
     let (mut w, mut h) = (w.max(1) as usize, h.max(1) as usize);
     if w > max_w { h = (h * max_w / w).max(1); w = max_w; }
@@ -74,20 +84,29 @@ pub fn render(dom: &Dom, svg: NodeId, width: u32, height: u32, color: u32) -> Op
     let state = State { fill: Some(0xFF00_0000), stroke: None, width: 1.0, opacity: 1.0, fill_opacity: 1.0, stroke_opacity: 1.0, even_odd: false, cap: LineCap::Butt, join: LineJoin::Miter, current: color };
     let state = paint_state(dom, svg, state);
     let mut r = Renderer { dom, pm: &mut pm, depth: 0 };
-    for c in dom.nodes[svg].children.clone() { r.node(c, ts, state); }
+    for &c in &dom.nodes[svg].children { r.node(c, ts, state); }
     let mut img = Image { width: w as usize, height: h as usize, pixels: alloc::vec![0; (w * h) as usize] };
     for (d, p) in img.pixels.iter_mut().zip(pm.data().chunks_exact(4)) {
         let a = p[3] as u32;
-        if a == 0 { continue; }
-        let un = |c: u8| if a == 255 { c as u32 } else { ((c as u32 * 255 + a / 2) / a).min(255) };
-        *d = (a << 24) | (un(p[0]) << 16) | (un(p[1]) << 8) | un(p[2]);
+        *d = match a {
+            0 => continue,
+            255 => 0xFF00_0000 | (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]),
+            _ => {
+                let inv = RECIP_ALPHA[a as usize];
+                let r = ((u32::from(p[0]) * inv + 0x8000) >> 16).min(255);
+                let g = ((u32::from(p[1]) * inv + 0x8000) >> 16).min(255);
+                let b = ((u32::from(p[2]) * inv + 0x8000) >> 16).min(255);
+                (a << 24) | (r << 16) | (g << 8) | b
+            }
+        };
     }
     Some(img)
 }
 
 fn view_box(dom: &Dom, n: NodeId) -> Option<[f32; 4]> {
-    let v = numbers(dom.attr(n, "viewbox")?);
-    (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+    let mut lex = Lexer { b: dom.attr(n, "viewbox")?.as_bytes(), i: 0 };
+    let v = [lex.number()?, lex.number()?, lex.number()?, lex.number()?];
+    lex.number().is_none().then_some(v)
 }
 
 struct Renderer<'a> {
@@ -112,14 +131,17 @@ impl Renderer<'_> {
                 let mut ts = ts;
                 if tag == "svg" { ts = ts.pre_translate(f("x"), f("y")); }
                 self.depth += 1;
-                for c in self.dom.nodes[n].children.clone() { self.node(c, ts, st); }
+                for i in 0..self.dom.nodes[n].children.len() {
+                    let c = self.dom.nodes[n].children[i];
+                    self.node(c, ts, st);
+                }
                 self.depth -= 1;
                 return;
             }
             "use" => {
                 let href = self.dom.attr(n, "href").or_else(|| self.dom.attr(n, "xlink:href")).unwrap_or("");
                 let Some(id) = href.strip_prefix('#') else { return };
-                let Some(target) = self.dom.descendants(Dom::ROOT).into_iter().find(|&t| self.dom.attr(t, "id") == Some(id)) else { return };
+                let Some(target) = self.dom.by_id(Dom::ROOT, id) else { return };
                 let mut ts = ts.pre_translate(f("x"), f("y"));
                 if self.dom.tag(target) == Some("symbol") {
                     // A symbol's viewBox maps onto the use's width and height.
@@ -131,7 +153,10 @@ impl Renderer<'_> {
                     }
                     let st = paint_state(self.dom, target, st);
                     self.depth += 1;
-                    for c in self.dom.nodes[target].children.clone() { self.node(c, ts, st); }
+                    for i in 0..self.dom.nodes[target].children.len() {
+                        let c = self.dom.nodes[target].children[i];
+                        self.node(c, ts, st);
+                    }
                     self.depth -= 1;
                 } else {
                     self.depth += 1;
@@ -171,18 +196,28 @@ impl Renderer<'_> {
             }
             "line" => { let mut pb = PathBuilder::new(); pb.move_to(f("x1"), f("y1")); pb.line_to(f("x2"), f("y2")); pb.finish() }
             "polyline" | "polygon" => {
-                let v = numbers(self.dom.attr(n, "points").unwrap_or(""));
-                if v.len() < 4 { return; }
+                let mut lex = Lexer { b: self.dom.attr(n, "points").unwrap_or("").as_bytes(), i: 0 };
+                let (Some(x0), Some(y0), Some(x1), Some(y1)) = (lex.number(), lex.number(), lex.number(), lex.number()) else { return };
                 let mut pb = PathBuilder::new();
-                pb.move_to(v[0], v[1]);
-                for p in v[2..].chunks_exact(2) { pb.line_to(p[0], p[1]); }
+                pb.move_to(x0, y0);
+                pb.line_to(x1, y1);
+                while let (Some(x), Some(y)) = (lex.number(), lex.number()) {
+                    pb.line_to(x, y);
+                }
                 if tag == "polygon" { pb.close(); }
                 pb.finish()
             }
             "path" => path_data(self.dom.attr(n, "d").unwrap_or("")),
             _ => {
                 // Unknown containers (foreignObject aside) may still hold shapes.
-                if tag != "foreignobject" { self.depth += 1; for c in self.dom.nodes[n].children.clone() { self.node(c, ts, st); } self.depth -= 1; }
+                if tag != "foreignobject" {
+                    self.depth += 1;
+                    for i in 0..self.dom.nodes[n].children.len() {
+                        let c = self.dom.nodes[n].children[i];
+                        self.node(c, ts, st);
+                    }
+                    self.depth -= 1;
+                }
                 return;
             }
         };
@@ -210,30 +245,54 @@ fn paint(c: u32, opacity: f32) -> Paint<'static> {
     p
 }
 
+/// One property from a `style` attribute value.
+fn style_prop<'a>(style: Option<&'a str>, name: &str) -> Option<&'a str> {
+    style?
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
 /// One property from the `style` attribute.
-fn style_value(dom: &Dom, n: NodeId, name: &str) -> Option<String> {
-    let style = dom.attr(n, "style")?;
-    style.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| String::from(v.trim()))
+fn style_value<'a>(dom: &'a Dom, n: NodeId, name: &str) -> Option<&'a str> {
+    style_prop(dom.attr(n, "style"), name)
+}
+
+fn parse_svg_color(v: &str, cur: u32) -> Option<u32> {
+    if !v.bytes().any(|b| b.is_ascii_uppercase()) {
+        return sex_html::style::parse_color_with(v, cur);
+    }
+    if v.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf.iter_mut().zip(v.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return core::str::from_utf8(&buf[..v.len()])
+            .ok()
+            .and_then(|s| sex_html::style::parse_color_with(s, cur));
+    }
+    sex_html::style::parse_color_with(&v.to_ascii_lowercase(), cur)
 }
 
 fn paint_state(dom: &Dom, n: NodeId, mut st: State) -> State {
-    let get = |name: &str| style_value(dom, n, name).or_else(|| dom.attr(n, name).map(|v| String::from(v.trim())));
-    if let Some(c) = get("color").and_then(|v| sex_html::style::parse_color_with(&v.to_ascii_lowercase(), st.current)) { st.current = c; }
+    let style = dom.attr(n, "style");
+    let get = |name: &str| style_prop(style, name).or_else(|| dom.attr(n, name).map(str::trim));
+    if let Some(c) = get("color").and_then(|v| parse_svg_color(v, st.current)) { st.current = c; }
     let color = |v: &str, cur: u32| -> Option<Option<u32>> {
-        let v = v.to_ascii_lowercase();
-        if v == "none" || v == "transparent" { return Some(None); }
-        if v.starts_with("url(") { return Some(Some(0xFF80_8080)); }
-        sex_html::style::parse_color_with(&v, cur).map(Some)
+        if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("transparent") { return Some(None); }
+        if v.len() >= 4 && v.as_bytes()[..4].eq_ignore_ascii_case(b"url(") { return Some(Some(0xFF80_8080)); }
+        parse_svg_color(v, cur).map(Some)
     };
-    if let Some(v) = get("fill").and_then(|v| color(&v, st.current)) { st.fill = v; }
-    if let Some(v) = get("stroke").and_then(|v| color(&v, st.current)) { st.stroke = v; }
+    if let Some(v) = get("fill").and_then(|v| color(v, st.current)) { st.fill = v; }
+    if let Some(v) = get("stroke").and_then(|v| color(v, st.current)) { st.stroke = v; }
     if let Some(w) = get("stroke-width").and_then(|v| number(v.trim_end_matches("px"))) { st.width = w.max(0.0); }
-    if let Some(o) = get("opacity").and_then(|v| number(&v)) { st.opacity *= o.clamp(0.0, 1.0); }
-    if let Some(o) = get("fill-opacity").and_then(|v| number(&v)) { st.fill_opacity = o.clamp(0.0, 1.0); }
-    if let Some(o) = get("stroke-opacity").and_then(|v| number(&v)) { st.stroke_opacity = o.clamp(0.0, 1.0); }
+    if let Some(o) = get("opacity").and_then(number) { st.opacity *= o.clamp(0.0, 1.0); }
+    if let Some(o) = get("fill-opacity").and_then(number) { st.fill_opacity = o.clamp(0.0, 1.0); }
+    if let Some(o) = get("stroke-opacity").and_then(number) { st.stroke_opacity = o.clamp(0.0, 1.0); }
     if let Some(r) = get("fill-rule") { st.even_odd = r == "evenodd"; }
-    if let Some(c) = get("stroke-linecap") { st.cap = match c.as_str() { "round" => LineCap::Round, "square" => LineCap::Square, _ => LineCap::Butt }; }
-    if let Some(j) = get("stroke-linejoin") { st.join = match j.as_str() { "round" => LineJoin::Round, "bevel" => LineJoin::Bevel, _ => LineJoin::Miter }; }
+    if let Some(c) = get("stroke-linecap") { st.cap = match c { "round" => LineCap::Round, "square" => LineCap::Square, _ => LineCap::Butt }; }
+    if let Some(j) = get("stroke-linejoin") { st.join = match j { "round" => LineJoin::Round, "bevel" => LineJoin::Bevel, _ => LineJoin::Miter }; }
     st
 }
 
@@ -242,14 +301,6 @@ fn number(s: &str) -> Option<f32> {
     let (s, pct) = match s.strip_suffix('%') { Some(r) => (r, true), None => (s, false) };
     let v: f32 = s.parse().ok()?;
     Some(if pct { v / 100.0 } else { v })
-}
-
-/// Numbers in SVG's compact syntax: `1.5.5-2e1` is 1.5, .5, -20.
-fn numbers(s: &str) -> Vec<f32> {
-    let mut out = Vec::new();
-    let mut lex = Lexer { b: s.as_bytes(), i: 0 };
-    while let Some(v) = lex.number() { out.push(v); }
-    out
 }
 
 struct Lexer<'a> { b: &'a [u8], i: usize }
@@ -408,18 +459,24 @@ fn transform(v: &str) -> Transform {
     while let Some(open) = rest.find('(') {
         let name = rest[..open].trim().trim_start_matches(',').trim();
         let Some(close) = rest[open..].find(')') else { break };
-        let a = numbers(&rest[open + 1..open + close]);
-        let g = |i: usize, d: f32| a.get(i).copied().unwrap_or(d);
+        let mut a = [0.0f32; 6];
+        let mut n = 0usize;
+        let mut lex = Lexer { b: rest[open + 1..open + close].as_bytes(), i: 0 };
+        while let Some(v) = lex.number() {
+            if n < a.len() { a[n] = v; }
+            n += 1;
+        }
+        let g = |i: usize, d: f32| if i < n { a[i] } else { d };
         let t = match name {
             "translate" => Transform::from_translate(g(0, 0.0), g(1, 0.0)),
             "scale" => Transform::from_scale(g(0, 1.0), g(1, g(0, 1.0))),
             "rotate" => {
                 let r = Transform::from_rotate(g(0, 0.0));
-                if a.len() >= 3 { Transform::from_translate(a[1], a[2]).pre_concat(r).pre_translate(-a[1], -a[2]) } else { r }
+                if n >= 3 { Transform::from_translate(a[1], a[2]).pre_concat(r).pre_translate(-a[1], -a[2]) } else { r }
             }
             "skewx" | "skewX" => Transform::from_row(1.0, 0.0, libm::tanf(g(0, 0.0).to_radians()), 1.0, 0.0, 0.0),
             "skewy" | "skewY" => Transform::from_row(1.0, libm::tanf(g(0, 0.0).to_radians()), 0.0, 1.0, 0.0, 0.0),
-            "matrix" if a.len() == 6 => Transform::from_row(a[0], a[1], a[2], a[3], a[4], a[5]),
+            "matrix" if n == 6 => Transform::from_row(a[0], a[1], a[2], a[3], a[4], a[5]),
             _ => Transform::identity(),
         };
         ts = ts.pre_concat(t);
@@ -439,12 +496,11 @@ pub fn draw_inline(page: &sex_html::layout::Page, dom: &Dom, styles: &[Option<se
     for it in &page.items {
         let sex_html::layout::Item::Image { w, h, src, .. } = it else { continue };
         if let Some((_, text, _)) = fonts.svgs.iter().find(|(s, _, _)| s == src) {
-            let text = text.clone();
             let have = fonts.images.iter().position(|(s, _)| s == src);
             if have.is_some_and(|i| fonts.images[i].1.width == *w as usize && fonts.images[i].1.height == *h as usize) { continue; }
             if *w <= 0 || *h <= 0 || *w > 2048 || *h > 2048 { continue; }
-            let file = sex_html::parse::parse(&text);
-            let Some(root) = file.descendants(Dom::ROOT).into_iter().find(|&n| file.tag(n) == Some("svg")) else { continue };
+            let file = sex_html::parse::parse(text);
+            let Some(root) = find_svg_root(&file, Dom::ROOT) else { continue };
             if let Some(img) = render(&file, root, *w as u32, *h as u32, 0xFF00_0000) {
                 let img = alloc::rc::Rc::new(img);
                 match have { Some(i) => fonts.images[i].1 = img, None => fonts.images.push((src.clone(), img)) }

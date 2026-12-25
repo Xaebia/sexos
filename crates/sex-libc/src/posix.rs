@@ -22,7 +22,7 @@ use crate::stdio::{c_str, Va};
 use crate::{c_char, c_int, c_long, c_void, set_errno};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ffi::VaList;
+use crate::va::VaList;
 use core::ptr::null_mut;
 
 #[repr(C)]
@@ -109,17 +109,18 @@ pub fn run(main: unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int, argv: &
 
 // ---- descriptors --------------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
+variadic! { 2; all();
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int; mut ap) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_open(path, flags, mode) } as i64) as c_int
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
     ret(unsafe { sys_open(path, 0o1 | 0o100 | 0o1000, mode) } as i64) as c_int
 }
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    if mem_fd(fd) { return mem_ret(objects(|o, b| o.close(fd, b).map(|_| 0))) as c_int; }
     ret(unsafe { sys_close(fd) } as i64) as c_int
 }
 
@@ -131,11 +132,11 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
 
 const O_DIRECTORY: c_int = 0o200000;
 
-#[no_mangle]
-pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mut ap: ...) -> c_int {
+variadic! { 3; all();
+pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int; mut ap) -> c_int {
     let mode = if flags & 0o100 != 0 { unsafe { ap.next_arg::<c_int>() } } else { 0 };
     ret(unsafe { sys_openat(dirfd, path, flags, mode) } as i64) as c_int
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     ret(unsafe { sys_unlinkat(dirfd, path, flags) } as i64) as c_int
@@ -157,21 +158,29 @@ pub unsafe extern "C" fn renameat(from_fd: c_int, from: *const c_char, to_fd: c_
 }
 #[no_mangle]
 pub unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize {
+    if mem_fd(fd) { return mem_ret(objects(|o, _| o.read(fd, unsafe { core::slice::from_raw_parts_mut(buf.cast(), n) }, None))) as isize; }
     ret(unsafe { sys_read(fd, buf.cast(), n) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: usize) -> isize {
+    if mem_fd(fd) { return mem_ret(objects(|o, b| o.write(fd, unsafe { core::slice::from_raw_parts(buf.cast(), n) }, None, b))) as isize; }
     if fd == 1 || fd == 2 { unsafe { flush_stream(if fd == 1 { core::ptr::addr_of_mut!(STDOUT) } else { core::ptr::addr_of_mut!(STDERR) }); } }
     ret(unsafe { sys_write(fd, buf.cast(), n) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
+    if mem_fd(fd) { return mem_ret(objects(|o, _| o.seek(fd, offset, whence as i32))); }
     ret(unsafe { sys_lseek(fd, offset as isize, whence) } as i64)
 }
 #[no_mangle]
-pub unsafe extern "C" fn fsync(fd: c_int) -> c_int { ret(unsafe { sys_fsync(fd) } as i64) as c_int }
+pub unsafe extern "C" fn fsync(fd: c_int) -> c_int { if mem_fd(fd) { return 0; } ret(unsafe { sys_fsync(fd) } as i64) as c_int }
 #[no_mangle]
-pub unsafe extern "C" fn ftruncate(fd: c_int, size: i64) -> c_int { ret(unsafe { sys_ftruncate(fd, size) } as i64) as c_int }
+pub unsafe extern "C" fn ftruncate(fd: c_int, size: i64) -> c_int {
+    if mem_fd(fd) {
+        if size < 0 { set_errno(crate::EINVAL); return -1; }
+        return mem_ret(objects(|o, b| o.truncate(fd, size as usize, b).map(|_| 0))) as c_int;
+    }
+    ret(unsafe { sys_ftruncate(fd, size) } as i64) as c_int }
 #[no_mangle]
 pub unsafe extern "C" fn isatty(fd: c_int) -> c_int { unsafe { sys_isatty(fd) } }
 
@@ -210,17 +219,17 @@ pub unsafe extern "C" fn cfgetispeed(t: *const Termios) -> u32 { unsafe { t.as_r
 pub unsafe extern "C" fn cfsetospeed(t: *mut Termios, speed: u32) -> c_int { if let Some(t) = unsafe { t.as_mut() } { t.c_ospeed = speed; } 0 }
 #[no_mangle]
 pub unsafe extern "C" fn cfsetispeed(t: *mut Termios, speed: u32) -> c_int { if let Some(t) = unsafe { t.as_mut() } { t.c_ispeed = speed; } 0 }
+variadic! { 2; all();
 /// `ioctl` for what a terminal program asks: TIOCGWINSZ (the console's size in cells),
 /// TCGETS and TCSETS* (termios), FIONBIO (sockets). Anything else is ENOTTY or EINVAL.
-#[no_mangle]
-pub unsafe extern "C" fn ioctl(fd: c_int, request: core::ffi::c_ulong, mut ap: ...) -> c_int {
+pub unsafe extern "C" fn ioctl(fd: c_int, request: core::ffi::c_ulong; mut ap) -> c_int {
     let arg = unsafe { ap.next_arg::<*mut c_void>() };
     match request as u32 {
         0x5401 => unsafe { tcgetattr(fd, arg.cast()) },
         0x5402..=0x5404 => unsafe { tcsetattr(fd, 0, arg.cast()) },
         r => ret(unsafe { sys_ioctl(fd, r as i32, arg) } as i64) as c_int,
     }
-}
+} }
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int { ret(unsafe { sys_unlink(path) } as i64) as c_int }
 #[no_mangle]
@@ -290,6 +299,17 @@ pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut stat) -> c_int { u
 #[no_mangle]
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut stat) -> c_int {
     let mut h: HStat = unsafe { core::mem::zeroed() };
+    if mem_fd(fd) {
+        return match objects(|o, _| o.stat(fd)) {
+            Ok(st) => {
+                (h.mode, h.size, h.blksize, h.ino, h.nlink) = (0o100600, st.size as i64, 4096, st.id as u64, 1);
+                h.blocks = (st.size as i64 + 511) / 512;
+                to_musl(&h, out);
+                0
+            }
+            Err(e) => { set_errno(e); -1 }
+        };
+    }
     let r = unsafe { sys_fstat(fd, &mut h) };
     if r == 0 { to_musl(&h, out); }
     ret(r as i64) as c_int
@@ -858,34 +878,73 @@ pub unsafe extern "C" fn vfprintf(f: *mut FILE, fmt: *const c_char, mut ap: VaLi
     let n = format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut out);
     if out.1 { n as c_int } else { -1 }
 }
-#[no_mangle]
-pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char, ap: ...) -> c_int { unsafe { vfprintf(f, fmt, ap) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn fprintf(f: *mut FILE, fmt: *const c_char; ap) -> c_int { unsafe { vfprintf(f, fmt, ap) } } }
 #[no_mangle]
 pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: VaList) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } }
-#[no_mangle]
-pub unsafe extern "C" fn printf(fmt: *const c_char, ap: ...) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } }
+variadic! { 1; all();
+pub unsafe extern "C" fn printf(fmt: *const c_char; ap) -> c_int { unsafe { vfprintf(stdout, fmt, ap) } } }
 #[no_mangle]
 pub unsafe extern "C" fn vdprintf(fd: c_int, fmt: *const c_char, mut ap: VaList) -> c_int {
     struct Fd(c_int);
     impl Sink for Fd { fn put(&mut self, b: &[u8]) { unsafe { sys_write(self.0, b.as_ptr(), b.len()) }; } }
     format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut Fd(fd)) as c_int
 }
-#[no_mangle]
-pub unsafe extern "C" fn dprintf(fd: c_int, fmt: *const c_char, ap: ...) -> c_int { unsafe { vdprintf(fd, fmt, ap) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn dprintf(fd: c_int, fmt: *const c_char; ap) -> c_int { unsafe { vdprintf(fd, fmt, ap) } } }
 
 // ---- positioned reads and writes, duplicates ----------------------------------------------
 
 #[no_mangle]
 pub unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, n: usize, offset: i64) -> isize {
+    if mem_fd(fd) {
+        if offset < 0 { set_errno(crate::EINVAL); return -1; }
+        return mem_ret(objects(|o, _| o.read(fd, unsafe { core::slice::from_raw_parts_mut(buf.cast(), n) }, Some(offset as usize)))) as isize;
+    }
     ret(unsafe { sys_pread(fd, buf.cast(), n, offset) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: usize, offset: i64) -> isize {
+    if mem_fd(fd) {
+        if offset < 0 { set_errno(crate::EINVAL); return -1; }
+        return mem_ret(objects(|o, b| o.write(fd, unsafe { core::slice::from_raw_parts(buf.cast(), n) }, Some(offset as usize), b))) as isize;
+    }
     ret(unsafe { sys_pwrite(fd, buf.cast(), n, offset) } as i64) as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn dup(fd: c_int) -> c_int {
+    if mem_fd(fd) { return mem_ret(objects(|o, _| o.dup(fd).map(|d| d as usize))) as c_int; }
     ret(unsafe { sys_dup(fd) } as i64) as c_int
+}
+/// `sendfile`: copies `count` bytes from `in_fd` to `out_fd` through a buffer. With
+/// `offset`, reads from there and moves `*offset`, not `in_fd`'s position (libc++'s
+/// std::filesystem::copy_file uses it).
+#[no_mangle]
+pub unsafe extern "C" fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut i64, count: usize) -> isize {
+    let mut buf = alloc::vec![0u8; count.min(256 * 1024).max(1)];
+    let mut done = 0usize;
+    while done < count {
+        let want = (count - done).min(buf.len());
+        let n = if offset.is_null() {
+            unsafe { read(in_fd, buf.as_mut_ptr().cast(), want) }
+        } else {
+            unsafe { pread(in_fd, buf.as_mut_ptr().cast(), want, *offset + done as i64) }
+        };
+        if n < 0 { return if done > 0 { done as isize } else { -1 }; }
+        if n == 0 { break; }
+        let mut put = 0usize;
+        while put < n as usize {
+            let w = unsafe { write(out_fd, buf.as_ptr().add(put).cast(), n as usize - put) };
+            if w <= 0 {
+                if !offset.is_null() { unsafe { *offset += (done + put) as i64 }; }
+                return if done + put > 0 { (done + put) as isize } else { -1 };
+            }
+            put += w as usize;
+        }
+        done += n as usize;
+    }
+    if !offset.is_null() { unsafe { *offset += done as i64 }; }
+    done as isize
 }
 #[no_mangle]
 pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int { unsafe { fsync(fd) } }
@@ -1047,6 +1106,61 @@ pub extern "C" fn __libc_current_sigrtmin() -> c_int { 35 }
 #[no_mangle]
 pub extern "C" fn __libc_current_sigrtmax() -> c_int { 64 }
 
+// ---- memory objects: shm_open, memfd_create (crate::memobj) -------------------------------
+
+static mut OBJECTS: crate::memobj::Objects = crate::memobj::Objects::new();
+static OBJECTS_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Object memory: first-touch space when the kernel has it, else zeroed heap pages.
+struct ObjectMemory;
+impl crate::memobj::Backing for ObjectMemory {
+    fn alloc(&mut self, bytes: usize) -> Option<usize> {
+        match lazy_map(0, bytes, false) {
+            Some(Ok(at)) => Some(at),
+            Some(Err(_)) => None,
+            None => page_layout(bytes).map(|l| unsafe { alloc::alloc::alloc_zeroed(l) } as usize).filter(|p| *p != 0),
+        }
+    }
+    fn free(&mut self, at: usize, bytes: usize) {
+        if in_space(at, bytes) { let (_held, s) = space(); let _ = s.unmap(at, bytes, &mut decommit); }
+        else if let Some(l) = page_layout(bytes) { unsafe { alloc::alloc::dealloc(at as *mut u8, l) } }
+    }
+    fn zero(&mut self, at: usize, bytes: usize) {
+        if in_space(at, bytes) && decommit(at, bytes / crate::posix_util::PAGE).is_ok() { return; }
+        unsafe { core::ptr::write_bytes(at as *mut u8, 0, bytes) }
+    }
+}
+
+/// Runs `f` on the program's memory objects, one caller at a time. Lock order: objects,
+/// then the first-touch space.
+fn objects<R>(f: impl FnOnce(&mut crate::memobj::Objects, &mut ObjectMemory) -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while OBJECTS_HELD.swap(true, Ordering::Acquire) { unsafe { sys_yield() }; }
+    let r = f(unsafe { &mut *core::ptr::addr_of_mut!(OBJECTS) }, &mut ObjectMemory);
+    OBJECTS_HELD.store(false, Ordering::Release);
+    r
+}
+fn mem_fd(fd: c_int) -> bool { crate::memobj::Objects::is_fd(fd) }
+fn mem_ret(r: Result<usize, c_int>) -> i64 { match r { Ok(n) => n as i64, Err(e) => { set_errno(e); -1 } } }
+
+/// `shm_open`: a named memory object inside this program (O_CREAT, O_EXCL, O_TRUNC).
+#[no_mangle]
+pub unsafe extern "C" fn shm_open(name: *const c_char, oflag: c_int, _mode: u32) -> c_int {
+    let name = unsafe { c_str(name) };
+    let writable = oflag & 3 == 2;
+    mem_ret(objects(|o, b| o.open(name, writable, oflag & 0o100 != 0, oflag & 0o200 != 0, oflag & 0o1000 != 0, b).map(|fd| fd as usize))) as c_int
+}
+#[no_mangle]
+pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    let name = unsafe { c_str(name) };
+    mem_ret(objects(|o, b| o.unlink(name, b).map(|_| 0))) as c_int
+}
+/// `memfd_create`: a nameless memory object (the name is only a label; flags ignored).
+#[no_mangle]
+pub unsafe extern "C" fn memfd_create(_name: *const c_char, _flags: u32) -> c_int {
+    mem_ret(objects(|o, _| o.create().map(|fd| fd as usize))) as c_int
+}
+
 // ---- mmap, as a library ------------------------------------------------------------------
 //
 // There is no paging behind a file here: a program's memory is its own heap, and its
@@ -1055,14 +1169,52 @@ pub extern "C" fn __libc_current_sigrtmax() -> c_int { 64 }
 // then exact (changes stay in memory). `MAP_SHARED` with `PROT_WRITE` writes the
 // memory back to the file at `msync` and `munmap` (and when the program exits): up to
 // the file's end, never extending it. What it cannot do: show another descriptor's
-// writes to the file in the mapping, place a mapping at a fixed address (`MAP_FIXED`),
-// or unmap part of a mapping.
+// writes to the file in the mapping, or place or partly unmap a file mapping.
+//
+// Anonymous mappings are first-touch address space from the kernel's RESERVE call
+// (crate::vmspace): nothing is committed until a page is touched, `munmap` and
+// `madvise(MADV_DONTNEED/FREE)` give frames back (DECOMMIT), any page-aligned part may
+// be unmapped, and `MAP_FIXED` works inside that space. On a kernel without RESERVE
+// they fall back to zeroed heap memory, whole mappings only.
 
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
 const MAP_FIXED: c_int = 0x10;
 const MAP_ANONYMOUS: c_int = 0x20;
+const MADV_DONTNEED: c_int = 4;
+const MADV_FREE: c_int = 8;
+
+static mut SPACE: crate::vmspace::Space = crate::vmspace::Space::new();
+static SPACE_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Set once RESERVE is refused as unknown (an older kernel) or not ours (a BOOT service).
+static NO_LAZY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+struct SpaceGuard;
+impl Drop for SpaceGuard { fn drop(&mut self) { SPACE_HELD.store(false, core::sync::atomic::Ordering::Release); } }
+fn space() -> (SpaceGuard, &'static mut crate::vmspace::Space) {
+    while SPACE_HELD.swap(true, core::sync::atomic::Ordering::Acquire) { unsafe { sys_yield() }; }
+    (SpaceGuard, unsafe { &mut *core::ptr::addr_of_mut!(SPACE) })
+}
+fn reserve(pages: usize) -> Result<usize, u64> { sex_pdx::program_memory::reserve(pages as u64).map(|b| b as usize) }
+fn decommit(at: usize, pages: usize) -> Result<(), u64> { sex_pdx::program_memory::decommit(at as u64, pages as u64) }
+fn in_space(at: usize, len: usize) -> bool { let (_held, s) = space(); s.contains(at, len) }
+
+/// An anonymous mapping from first-touch space. None: use the heap instead.
+fn lazy_map(hint: usize, bytes: usize, fixed: bool) -> Option<Result<usize, c_int>> {
+    if NO_LAZY.load(core::sync::atomic::Ordering::Relaxed) && !fixed { return None; }
+    let (_held, s) = space();
+    if fixed {
+        return Some(s.map_fixed(hint, bytes, &mut decommit).map_err(|_| crate::EINVAL));
+    }
+    match s.map(hint, bytes, &mut reserve) {
+        Ok(at) => Some(Ok(at)),
+        Err(sex_pdx::program_memory::FULL) => {
+            sex_pdx::serial_record!("[libc.mmap.full] bytes={} reserved={}", bytes, s.hi - s.lo);
+            Some(Err(crate::ENOMEM))
+        }
+        Err(_) => { NO_LAZY.store(true, core::sync::atomic::Ordering::Relaxed); None }
+    }
+}
 const MS_SYNC: c_int = 4;
 const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
@@ -1110,10 +1262,35 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
     let fail = |e: c_int| { set_errno(e); MAP_FAILED };
     let kind = flags & (MAP_SHARED | MAP_PRIVATE); // 3: MAP_SHARED_VALIDATE, shared
     if kind == 0 || offset < 0 || offset as usize % crate::posix_util::PAGE != 0 { return fail(crate::EINVAL); }
-    if flags & MAP_FIXED != 0 { let _ = addr; return fail(95); } // ENOTSUP: no fixed placement
     let Some(pages) = crate::posix_util::map_len(len) else { return fail(crate::EINVAL) };
-    let Some(layout) = page_layout(pages) else { return fail(crate::ENOMEM) };
     let anonymous = flags & MAP_ANONYMOUS != 0;
+    let fixed = flags & MAP_FIXED != 0;
+    if anonymous {
+        match lazy_map(addr as usize, pages, fixed) {
+            Some(Ok(at)) => return at as *mut c_void,
+            Some(Err(e)) => return fail(e),
+            None => {}
+        }
+    }
+    if fixed { return fail(95); } // ENOTSUP: fixed placement only inside first-touch space
+    if mem_fd(fd) {
+        let off = offset as usize;
+        if kind & MAP_SHARED != 0 {
+            return match objects(|o, b| o.map_shared(fd, off, pages, b)) { Ok(at) => at as *mut c_void, Err(e) => fail(e) };
+        }
+        // Private: a copy of the object's bytes in fresh memory.
+        let Ok((from, have)) = objects(|o, _| o.contents(fd, off)) else { return fail(9) };
+        let at = match lazy_map(0, pages, false) {
+            Some(Ok(at)) => at as *mut u8,
+            Some(Err(e)) => return fail(e),
+            None => match page_layout(pages) { Some(l) => unsafe { alloc::alloc::alloc_zeroed(l) }, None => null_mut() },
+        };
+        if at.is_null() { return fail(crate::ENOMEM); }
+        unsafe { core::ptr::copy_nonoverlapping(from as *const u8, at, have.min(len)) };
+        if !in_space(at as usize, pages) { let (_held, all) = maps(); all.push(Mapping { addr: at as usize, pages, len, fd: -1, offset: 0 }); }
+        return at as *mut c_void;
+    }
+    let Some(layout) = page_layout(pages) else { return fail(crate::ENOMEM) };
     let shared_write = !anonymous && kind & MAP_SHARED != 0 && prot & PROT_WRITE != 0;
     if !anonymous {
         // A regular file, open for reading (and writing, to share writes).
@@ -1144,9 +1321,16 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
 
 #[no_mangle]
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
+    if objects(|o, b| o.unmap(addr as usize, b)) { return 0; }
     let m = {
         let (_held, all) = maps();
-        let Some(i) = all.iter().position(|m| m.addr == addr as usize) else { set_errno(crate::EINVAL); return -1 };
+        let Some(i) = all.iter().position(|m| m.addr == addr as usize) else {
+            drop(_held);
+            let (at, bytes) = (addr as usize, crate::posix_util::map_len(len).unwrap_or(0));
+            let (_space, s) = space();
+            if bytes == 0 || s.unmap(at, bytes, &mut decommit).is_err() { set_errno(crate::EINVAL); return -1; }
+            return 0;
+        };
         if crate::posix_util::map_len(len) != Some(all[i].pages) { set_errno(crate::EINVAL); return -1; } // whole mappings only
         all.swap_remove(i)
     };
@@ -1163,7 +1347,10 @@ pub unsafe extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c
         let (_held, all) = maps();
         all.iter().find(|m| at >= m.addr && end <= m.addr + m.pages).copied()
     };
-    let Some(m) = found else { set_errno(crate::ENOMEM); return -1 };
+    let Some(m) = found else {
+        if in_space(at, len) || objects(|o, _| o.mapped(at)) { return 0; } // memory only: nothing to write back
+        set_errno(crate::ENOMEM); return -1
+    };
     let mut r = unsafe { write_back(&m) };
     if r == 0 && m.fd >= 0 && flags & MS_SYNC != 0 { r = unsafe { sys_fsync(m.fd) }; }
     ret(r as i64) as c_int
@@ -1179,7 +1366,19 @@ unsafe fn unmap_all() {
 #[no_mangle]
 pub unsafe extern "C" fn mprotect(_addr: *mut c_void, _len: usize, _prot: c_int) -> c_int { 0 }
 #[no_mangle]
-pub unsafe extern "C" fn madvise(_addr: *mut c_void, _len: usize, _advice: c_int) -> c_int { 0 }
+pub unsafe extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    // DONTNEED and FREE on first-touch space give the frames back; the pages read zero
+    // when next touched (what Linux gives for private anonymous memory). Other advice,
+    // and memory outside that space, is accepted and ignored.
+    if advice != MADV_DONTNEED && advice != MADV_FREE { return 0; }
+    // Shared memory objects keep their bytes: dropping a mapping's pages changes nothing.
+    if objects(|o, _| o.mapped(addr as usize)) { return 0; }
+    let (at, Some(bytes)) = (addr as usize, crate::posix_util::map_len(len)) else { return 0 };
+    if at % crate::posix_util::PAGE != 0 { set_errno(crate::EINVAL); return -1; }
+    let (_held, s) = space();
+    if s.contains(at, bytes) && decommit(at, bytes / crate::posix_util::PAGE).is_err() { set_errno(crate::EINVAL); return -1; }
+    0
+}
 #[no_mangle]
 pub unsafe extern "C" fn posix_madvise(_addr: *mut c_void, _len: usize, _advice: c_int) -> c_int { 0 }
 #[no_mangle]

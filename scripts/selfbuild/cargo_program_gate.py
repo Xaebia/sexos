@@ -22,8 +22,15 @@ where the whole workspace is not built (see WHOLE). sexbuild is the parent of it
 so every tool shares one folder,
 /data/sexbuild, which each of them sees as `/`.
 
-A second build must find everything fresh. The program is then read back from the
-disk and checked here: static, no refused bytes.
+A second build must find everything fresh. Then one service (servers/sexinput) is
+built for the bare target `x86_64-sex` with the core and alloc of the staged sysroot.
+The program and the service are read back from the disk and checked here: static, no
+refused bytes; the service position-independent and without one SSE instruction.
+
+With `--tree DIR` (the tar files of `stage_whole_tree.py`) the whole source tree
+follows: fetched and unpacked part by part, then `run sexbuild stages --root /tree`
+builds the stages named by `--tree-stages` (`all`: every Rust stage of the image)
+and the result holds one time per stage.
 """
 
 import argparse
@@ -65,6 +72,15 @@ WHOLE = os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" and os.environ.get("S
 QUIET = 900 if os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" else 3600
 BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
          + ("" if WHOLE else " -p selfhello -p selfasm"))
+# One service, for the bare target the system's own parts are built for (no std; core and
+# alloc come prebuilt in the staged sysroot). It is built and read back, not started: a
+# service runs in a domain the image prepares at boot.
+# Whole-tree stages built by default with --tree: two services, a no-std app and a
+# std program. `--tree-stages all` is the full timing (hours; KVM only).
+TREE_STAGES = "build_sexinput build_sexdisplay build_spindle build_stdhello"
+SERVICE_BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex"
+                 " --manifest-path /sexos/Cargo.toml -p sexinput")
+SERVICE = "/sexos/target/x86_64-sex/release/sexinput"
 ASM_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfasm"
 ASM_EXPECTED = "selfasm: inline=42 global=7 parts=21 args=3"
 NAMED_PROGRAM = "/sexos/target/x86_64-sex-std/release/selfstd"
@@ -213,6 +229,64 @@ def probe(qmp, whole: str, section: str, programs: dict[str, Path]) -> str:
     return "\n".join(lines + detail)
 
 
+def stage_lines(out: list[str]) -> tuple[list[dict], str]:
+    """What `sexbuild stages` printed: one entry per stage, and its last line."""
+    stages = [
+        {"id": found[1], "built": found[2] == "built", "seconds": float(found[3])}
+        for entry in out
+        if (found := re.fullmatch(r"\[stages\] (\S+) (built|FAILED) ([0-9.]+) s", entry.strip()))
+    ]
+    total = next((entry.strip() for entry in reversed(out) if entry.startswith("[stages] built ")), "")
+    return stages, total
+
+
+def whole_tree(parts: list[Path], wanted: str, line, sexbuild, port: int, files: dict) -> dict:
+    """Fetches the whole tree (stage_whole_tree.py), unpacks it and builds stages of it.
+
+    Runs last: the tree brings its own cargo home settings, which replace the small
+    stage's. Each tar file is removed once unpacked, so the disk holds the tree once.
+    """
+    began = time.monotonic()
+    count = folders = 0
+    for part in parts:
+        name = f"{HOME}/{part.name}"
+        files[name] = part
+        match, _ = line(f"fetch http://10.0.2.2:{port}{name} {name}",
+                        r"\[spindle.fetch.line\] (Saved \d+ bytes|fetch: [^\n]*)", 3600)
+        if not match[1].startswith(f"Saved {part.stat().st_size} bytes"):
+            raise AssertionError(f"{name}: {match[1]}")
+        with tarfile.open(part) as archive:
+            members = archive.getmembers()
+        # The tools see their shared folder (HOME) as `/`.
+        out, _, _ = sexbuild(f"run sexbuild unpack /{part.name} /", f"unpack of {part.name}", 7200)
+        expected = f"unpacked {sum(m.isfile() for m in members)} files and {sum(m.isdir() for m in members)} folders"
+        if not any(entry.startswith(expected) for entry in out):
+            raise AssertionError(f"unpack of {part.name} printed {out[-3:]!r}, not {expected!r}")
+        count += sum(m.isfile() for m in members)
+        folders += sum(m.isdir() for m in members)
+        removed, _ = line(f"rm {name}", r"\[spindle.fs.result\] kind=\d+ status=(\d+) ")
+        if removed[1] != "0":
+            raise AssertionError(f"rm {name}: status {removed[1]}")
+    unpacked = time.monotonic() - began
+    ids = "" if wanted == "all" else " " + " ".join(wanted.split())
+    command = "run sexbuild stages --root /tree" + ids
+    out, err, seconds = sexbuild(command, "the whole-tree stages", 5 * 3600, allow=(0, 1))
+    stages, total = stage_lines(out)
+    report = {
+        "ok": bool(stages) and all(stage["built"] for stage in stages),
+        "command": command,
+        "files": count,
+        "folders": folders,
+        "fetch_and_unpack_seconds": round(unpacked, 1),
+        "stages_seconds": round(seconds, 1),
+        "total": total,
+        "stages": stages,
+    }
+    if not report["ok"]:
+        raise AssertionError(f"{command}: {total or 'no stage line'}\n" + "\n".join((out + err)[-60:]))
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--iso", required=True, type=Path)
@@ -223,7 +297,12 @@ def main() -> None:
     parser.add_argument("--clang", required=True, type=Path, help="native clang: the compiler's assembler")
     parser.add_argument("--stage", required=True, type=Path, help="tar file from stage_program_tree.py")
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--tree", type=Path, help="folder of tree-NN.tar files from stage_whole_tree.py: also build stages of the whole tree")
+    parser.add_argument("--tree-stages", default=TREE_STAGES, help="stage ids to build in the whole tree; 'all' for every one")
     args = parser.parse_args()
+    parts = sorted(args.tree.glob("tree-*.tar")) if args.tree else []
+    if args.tree and not parts:
+        raise SystemExit(f"no tree-NN.tar in {args.tree}")
 
     tools = {name: getattr(args, name).read_bytes() for name in ("rustc", "cargo", "wild", "sexbuild", "clang")}
     for name, body in tools.items():
@@ -267,7 +346,7 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=False)
     disk = args.out / "nvme.img"
     with disk.open("wb") as stream:
-        stream.truncate(4 * 1024**3)
+        stream.truncate((16 if parts else 4) * 1024**3)
     install(disk, [("rustc", tools["rustc"])])
     os.environ["SEXOS_GATE_NIC"] = "-netdev user,id=n0 -device e1000e,netdev=n0"
     os.environ.setdefault("SEXOS_GATE_MEMORY", "6G")
@@ -288,7 +367,7 @@ def main() -> None:
             qmp.key("ret")
             return guest["wait"](pattern, start, timeout), start
 
-        def sexbuild(command: str, what: str, timeout: int) -> tuple[list[str], list[str], float]:
+        def sexbuild(command: str, what: str, timeout: int, allow=(0,)) -> tuple[list[str], list[str], float]:
             """Run a `run sexbuild ...` line to its exit; its output and its children's."""
             began = time.monotonic()
             loaded, start = line(
@@ -320,7 +399,7 @@ def main() -> None:
             seconds = time.monotonic() - began
             out = re.findall(r"\[std.out\] ([^\n]*)", section)
             err = re.findall(r"\[std.err\] ([^\n]*)", section)
-            if exited[1] != "0":
+            if int(exited[1]) not in allow:
                 raise AssertionError(f"{what} exited {exited[1]}:\n" + evidence(section))
             return out, err, seconds
 
@@ -368,6 +447,11 @@ def main() -> None:
         _, second, fresh_seconds = sexbuild(BUILD, "the second build", 1800)
         if any("Compiling" in entry for entry in second) or not any("Finished" in entry for entry in second):
             raise AssertionError(f"the second build was not fresh: {second[-30:]!r}")
+        _, third, service_seconds = sexbuild(SERVICE_BUILD, "the service build", 3600)
+        service_crates = [entry.split()[1] for entry in third if entry.strip().startswith("Compiling ")]
+        if "sexinput" not in service_crates or not any("Finished" in entry for entry in third):
+            raise AssertionError(f"the service build did not compile sexinput: {third[-30:]!r}")
+        service_receipt, _ = line(f"sum {HOME}{SERVICE}", r"\[spindle.fs.line\] (\d+) bytes, fnv ([0-9a-f]{16})", 120)
         receipt, _ = line(f"sum {HOME}{PROGRAM}", r"\[spindle.fs.line\] (\d+) bytes, fnv ([0-9a-f]{16})", 120)
         result = {
             "ok": True,
@@ -385,7 +469,20 @@ def main() -> None:
             "program_bytes": int(receipt[1]),
             "program_fnv": receipt[2],
             "first_build_tail": first[-12:],
+            "service_command": SERVICE_BUILD,
+            "service_crates_compiled": len(service_crates),
+            "service_build_seconds": round(service_seconds, 1),
+            "service_bytes": int(service_receipt[1]),
         }
+        tree_error = None
+        if parts:
+            # A measurement on top of the proof above: what it finds is kept either
+            # way, and a failure here still fails the step, after the result is written.
+            try:
+                result["tree"] = whole_tree(parts, args.tree_stages, line, sexbuild, server.server_address[1], files)
+            except AssertionError as error:
+                tree_error = str(error)
+                result["tree"] = {"ok": False, "error": tree_error[-4000:]}
     finally:
         guest["stop"]()
         server.shutdown()
@@ -405,8 +502,26 @@ def main() -> None:
     if "INTERP" in headers or "(NEEDED)" in needed or scan(str(program)):
         raise AssertionError("the natively built program needs a loader or library, or holds refused bytes")
     result["program_sha256"] = hashlib.sha256(body).hexdigest()
+    service = args.out / "sexinput"
+    subprocess.run([str(extractor), str(disk), f"{HOME}{SERVICE}", str(service)], check=True)
+    body = service.read_bytes()
+    headers = subprocess.run(["llvm-readelf", "-hlW", str(service)], capture_output=True, text=True, check=True).stdout
+    needed = subprocess.run(["llvm-readelf", "-dW", str(service)], capture_output=True, text=True, check=True).stdout
+    if len(body) != result["service_bytes"] or body[:4] != b"\x7fELF":
+        raise AssertionError("the service read back from the disk is not the one the guest summed")
+    if "DYN (" not in headers or "INTERP" in headers or "(NEEDED)" in needed:
+        raise AssertionError("the natively built service is not a self-contained position-independent program")
+    # Servers keep no SSE state: the compiler on SexOS must not have used any.
+    code = subprocess.run(["llvm-objdump", "-d", "--no-show-raw-insn", str(service)], capture_output=True,
+                          text=True, check=True).stdout
+    sse = [entry.strip() for entry in code.splitlines() if re.search(r"%[xyz]mm\d", entry)]
+    if sse:
+        raise AssertionError(f"the natively built service uses {len(sse)} SSE instructions, first: {sse[:5]!r}")
+    result["service_sha256"] = hashlib.sha256(body).hexdigest()
     (args.out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
+    if tree_error:
+        raise SystemExit("the whole-tree build did not pass:\n" + tree_error)
 
 
 if __name__ == "__main__":

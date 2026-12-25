@@ -11,7 +11,7 @@ use crate::posix::{FILE, fgetc};
 use crate::stdio::{c_str, Va};
 use crate::{c_char, c_int, c_long, c_void, set_errno, EINVAL, ENOSYS};
 use alloc::vec::Vec;
-use core::ffi::VaList;
+use crate::va::VaList;
 use core::ptr::null_mut;
 
 const PAGE: usize = 4096;
@@ -100,7 +100,8 @@ pub extern "C" fn get_nprocs_conf() -> c_int { get_nprocs() }
 #[no_mangle] pub extern "C" fn issetugid() -> c_int { 0 }
 #[no_mangle] pub extern "C" fn getpgrp() -> c_int { unsafe { crate::posix_process::getpid() } }
 #[no_mangle] pub extern "C" fn getsid(_pid: c_int) -> c_int { unsafe { crate::posix_process::getpid() } }
-#[no_mangle] pub extern "C" fn gettid() -> c_int { unsafe { crate::posix_process::getpid() } }
+/// The calling thread's number (crate::pthread::thread_id), as Linux's per-thread id.
+#[no_mangle] pub extern "C" fn gettid() -> c_int { crate::pthread::thread_id() }
 #[no_mangle]
 pub unsafe extern "C" fn getgroups(size: c_int, list: *mut u32) -> c_int {
     if size > 0 { unsafe { *list = UID } }
@@ -352,10 +353,10 @@ pub unsafe extern "C" fn getline(line: *mut *mut c_char, cap: *mut usize, f: *mu
     unsafe { getdelim(line, cap, b'\n' as c_int, f) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn asprintf(out: *mut *mut c_char, fmt: *const c_char, args: ...) -> c_int {
+variadic! { 2; all();
+pub unsafe extern "C" fn asprintf(out: *mut *mut c_char, fmt: *const c_char; args) -> c_int {
     unsafe { crate::stdio::vasprintf(out, fmt, args) }
-}
+} }
 
 /// `err`/`warn` family (BSD): "message: error text" on standard error.
 unsafe fn warn_line(fmt: *const c_char, ap: Option<VaList>, with_errno: bool) {
@@ -374,12 +375,16 @@ unsafe fn warn_line(fmt: *const c_char, ap: Option<VaList>, with_errno: bool) {
 }
 #[no_mangle] pub unsafe extern "C" fn vwarn(fmt: *const c_char, ap: VaList) { unsafe { warn_line(fmt, Some(ap), true) } }
 #[no_mangle] pub unsafe extern "C" fn vwarnx(fmt: *const c_char, ap: VaList) { unsafe { warn_line(fmt, Some(ap), false) } }
-#[no_mangle] pub unsafe extern "C" fn warn(fmt: *const c_char, args: ...) { unsafe { warn_line(fmt, Some(args), true) } }
-#[no_mangle] pub unsafe extern "C" fn warnx(fmt: *const c_char, args: ...) { unsafe { warn_line(fmt, Some(args), false) } }
+variadic! { 1; all();
+pub unsafe extern "C" fn warn(fmt: *const c_char; args) { unsafe { warn_line(fmt, Some(args), true) } } }
+variadic! { 1; all();
+pub unsafe extern "C" fn warnx(fmt: *const c_char; args) { unsafe { warn_line(fmt, Some(args), false) } } }
 #[no_mangle] pub unsafe extern "C" fn verr(code: c_int, fmt: *const c_char, ap: VaList) -> ! { unsafe { warn_line(fmt, Some(ap), true); crate::posix::exit(code) } }
 #[no_mangle] pub unsafe extern "C" fn verrx(code: c_int, fmt: *const c_char, ap: VaList) -> ! { unsafe { warn_line(fmt, Some(ap), false); crate::posix::exit(code) } }
-#[no_mangle] pub unsafe extern "C" fn err(code: c_int, fmt: *const c_char, args: ...) -> ! { unsafe { warn_line(fmt, Some(args), true); crate::posix::exit(code) } }
-#[no_mangle] pub unsafe extern "C" fn errx(code: c_int, fmt: *const c_char, args: ...) -> ! { unsafe { warn_line(fmt, Some(args), false); crate::posix::exit(code) } }
+variadic! { 2; all();
+pub unsafe extern "C" fn err(code: c_int, fmt: *const c_char; args) -> ! { unsafe { warn_line(fmt, Some(args), true); crate::posix::exit(code) } } }
+variadic! { 2; all();
+pub unsafe extern "C" fn errx(code: c_int, fmt: *const c_char; args) -> ! { unsafe { warn_line(fmt, Some(args), false); crate::posix::exit(code) } } }
 
 // ── temporary folders ────────────────────────────────────────────────────────
 
@@ -519,3 +524,41 @@ pub unsafe extern "C" fn statvfs(path: *const c_char, out: *mut statvfs) -> c_in
 /// program opens lives on the one volume).
 #[no_mangle]
 pub unsafe extern "C" fn fstatvfs(_fd: c_int, out: *mut statvfs) -> c_int { unsafe { fill_statvfs(c".".as_ptr(), out) } }
+
+// ---- syslog --------------------------------------------------------------------------
+//
+// There is no system log daemon: each message becomes one `[syslog]` line on the serial
+// log, after the `openlog` name. Priorities masked off by `setlogmask` are dropped.
+
+static mut LOG_IDENT: *const c_char = core::ptr::null();
+static LOG_MASK: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0xff);
+
+#[no_mangle]
+pub unsafe extern "C" fn openlog(ident: *const c_char, _option: c_int, _facility: c_int) {
+    unsafe { LOG_IDENT = ident };
+}
+#[no_mangle]
+pub unsafe extern "C" fn closelog() {
+    unsafe { LOG_IDENT = core::ptr::null() };
+}
+#[no_mangle]
+pub extern "C" fn setlogmask(mask: c_int) -> c_int {
+    use core::sync::atomic::Ordering;
+    if mask == 0 { LOG_MASK.load(Ordering::Relaxed) } else { LOG_MASK.swap(mask, Ordering::Relaxed) }
+}
+#[no_mangle]
+pub unsafe extern "C" fn vsyslog(priority: c_int, fmt: *const c_char, mut ap: VaList) {
+    if LOG_MASK.load(core::sync::atomic::Ordering::Relaxed) & (1 << (priority & 7)) == 0 { return; }
+    struct Text(Vec<u8>);
+    impl crate::format::Sink for Text { fn put(&mut self, b: &[u8]) { self.0.extend_from_slice(b) } }
+    let mut text = Text(Vec::new());
+    crate::format::format(unsafe { c_str(fmt) }, &mut Va(&mut ap), &mut text);
+    let ident = unsafe { LOG_IDENT };
+    let ident = if ident.is_null() { &b"program"[..] } else { unsafe { c_str(ident) } };
+    sex_pdx::serial_record!("[syslog] {}: {}", core::str::from_utf8(ident).unwrap_or("?"),
+        alloc::string::String::from_utf8_lossy(&text.0).trim_end());
+}
+#[no_mangle]
+pub unsafe extern "C" fn syslog(priority: c_int, fmt: *const c_char, ap: ...) {
+    unsafe { vsyslog(priority, fmt, ap) }
+}

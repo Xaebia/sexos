@@ -381,11 +381,12 @@
   }
   // Records for a change that replaces all of `n`'s children (innerHTML, textContent).
   function replacingChildren(n, change) {
-    if (!mutWatched()) return change();
+    if (!mutWatched()) { change(); ioDirty(); return; }
     const removedNodes = n.childNodes;
     change();
     const addedNodes = n.childNodes;
     if (removedNodes.length || addedNodes.length) mutation('childList', n, { addedNodes, removedNodes });
+    ioDirty();
   }
   // A custom element's callbacks as it leaves the page.
   function disconnected(root) {
@@ -442,6 +443,7 @@
         const old = mutWatched() ? H(OP.GET_TEXT, this._id) : null;
         H(OP.SET_TEXT, this._id, v);
         mutation('characterData', this, { oldValue: old });
+        ioDirty();
         return;
       }
       if (customByName.size) for (const c of this.childNodes) disconnected(c);
@@ -464,6 +466,7 @@
       if (old && (watched || customByName.size)) nodeRemove.call(old, c);
       const prev = watched ? (ref ? ref.previousSibling : this.lastChild) : null;
       check(H(OP.INSERT, this._id, c._id, ref ? ref._id : ''));
+      ioDirty();
       if (customByName.size && c.nodeType === 1 && c.isConnected) connected(c);
       mutation('childList', this, { addedNodes: [c], previousSibling: prev, nextSibling: ref });
       if (freshScripts && c.nodeType === 1 && c.isConnected) for (const sc of c.localName === 'script' ? [c] : c.querySelectorAll('script')) if (sc._sxFresh) runScript(sc);
@@ -474,6 +477,7 @@
       const r = mutWatched() ? { removedNodes: [c], previousSibling: c.previousSibling, nextSibling: c.nextSibling } : null;
       const was = customByName.size && c.isConnected;
       H(OP.DETACH, c._id);
+      ioDirty();
       if (was) disconnected(c);
       if (r) mutation('childList', this, r);
       return c;
@@ -678,6 +682,7 @@
       const watched = mutWatched() || customByName.size;
       const old = watched ? this.getAttribute(n) : null;
       check(H(OP.SET_ATTR, this._id, n, v));
+      ioDirty();
       if (watched) { mutation('attributes', this, { attributeName: n, oldValue: old }); attributeChanged(this, n, old, v); }
       if (this instanceof HTMLImageElement && n.toLowerCase() === 'src') pictureAsked(this, v);
     }
@@ -686,6 +691,7 @@
       const watched = mutWatched() || customByName.size;
       const old = watched ? this.getAttribute(n) : null;
       H(OP.REMOVE_ATTR, this._id, n);
+      ioDirty();
       if (watched && old !== null) { mutation('attributes', this, { attributeName: n, oldValue: old }); attributeChanged(this, n, old, null); }
     }
     setAttributeNS(ns, n, v) { this.setAttribute(String(n).replace(/^\w+:/, ''), v); }
@@ -2987,6 +2993,7 @@
       for (const sheet of list) sheetState.get(sheet).roots.delete(root);
       list.splice(0, list.length, ...next);
       for (const sheet of list) sheetState.get(sheet).roots.add(root);
+      ioDirty();
     }
     const methods = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin']);
     let proxy;
@@ -3041,6 +3048,7 @@
       if (!o || o.localName !== 'style') return;
       if (this._base === undefined) this._base = o.textContent;
       H(OP.SET_TEXT, o._id, this._base + '\n' + this.cssRules.map(r => r.cssText).join('\n'));
+      ioDirty();
     }
   }
   class HTMLStyleElement extends HTMLElement {
@@ -4064,6 +4072,8 @@
   let timerSeq = 0;
   const timers = new Map();
   const frames = new Map();
+  const FRAME_MS = 16;
+  let lastFrameAt = -Infinity;
   let inAnimationFrame = false, graphicsStartupRequested = false, graphicsStartupActive = false;
   function addTimer(fn, ms, args, repeat) {
     const id = ++timerSeq;
@@ -4073,18 +4083,21 @@
   }
   function runTimers(now) {
     // Each timer due now runs once per tick, in due order.
-    const due = [...timers.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
-    let ran = 0;
-    for (const [id, t] of due) {
-      if (!timers.has(id)) continue;
-      // Yield between callbacks so a busy timer queue cannot hold up the next
-      // network poll, frame or audio buffer. Unrun timers retain their due time.
-      if (ran && (ran >= 16 || performance.now() - now >= 4)) break;
-      ran++;
-      if (t.every) t.due = Math.max(t.due + t.every, now); else timers.delete(id);
-      try { typeof t.fn === 'function' ? t.fn(...t.args) : (0, eval)(String(t.fn)); } catch (e) { report(e); }
+    if (timers.size) {
+      const due = [...timers.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+      let ran = 0;
+      for (const [id, t] of due) {
+        if (!timers.has(id)) continue;
+        // Yield between callbacks so a busy timer queue cannot hold up the next
+        // network poll, frame or audio buffer. Unrun timers retain their due time.
+        if (ran && (ran >= 16 || performance.now() - now >= 4)) break;
+        ran++;
+        if (t.every) t.due = Math.max(t.due + t.every, now); else timers.delete(id);
+        try { typeof t.fn === 'function' ? t.fn(...t.args) : (0, eval)(String(t.fn)); } catch (e) { report(e); }
+      }
     }
-    if (frames.size) {
+    if (frames.size && now - lastFrameAt >= FRAME_MS) {
+      lastFrameAt = now;
       // Snapshot handles so callbacks can cancel siblings and queue the next frame.
       for (const id of [...frames.keys()]) {
         if (!frames.has(id)) continue;
@@ -4105,7 +4118,10 @@
     const now = performance.now();
     for (const t of timers.values()) { const w = Math.max(0, Math.ceil(t.due - now)); if (next < 0 || w < next) next = w; }
     if (rejectionHead) next = 0;
-    if (frames.size) next = next < 0 ? 16 : Math.min(next, 16);
+    if (frames.size) {
+      const fw = lastFrameAt === -Infinity ? 0 : Math.max(0, Math.ceil(FRAME_MS - (now - lastFrameAt)));
+      next = next < 0 ? fw : Math.min(next, fw);
+    }
     return next;
   }
 
@@ -6244,23 +6260,30 @@
   class File extends Blob { constructor(parts, name, opts) { super(parts, opts); this.name = String(name); this.lastModified = Date.now(); } }
   // Observers: everything counts as on screen and at its laid-out size, once, soon after
   // it is observed (pages use them to start lazy loading and animations).
-  // Watched elements are checked against the viewport after layouts (every 100 ms while
-  // any are watched): an entry goes out when one first has a box and whenever it moves
-  // in or out of view. Pages act only on entries with a real size: YouTube's
-  // thumbnails ask for intersectionRect.height > 0 before they set a src, so the old
-  // "everything intersects at once, before layout" answer left them empty.
-  const ioAll = new Set(), ioSince = new WeakMap();
-  let ioTimer = null;
+  // Watched elements are checked against the viewport on observe, scroll, resize,
+  // DOM mutation, and picture arrival (not on a permanent 100 ms loop). Only elements
+  // still awaiting their first layout retry up to 1 s before firing.
+  var ioAll = new Set(), ioSince = new WeakMap(), ioTimer = null, ioTimerAt = Infinity;
   function ioMargin(m, w, h) {
     const p = String(m || '0px').trim().split(/\s+/).map((v, i) => { const n = parseFloat(v) || 0; return /%$/.test(v) ? n / 100 * (i % 2 ? w : h) : n; });
     const [t, r = t, b = t, l = r] = p;
     return { t, r, b, l };
   }
+  function ioSchedule(ms) {
+    const due = performance.now() + ms;
+    if (ioTimer !== null && ioTimerAt <= due) return;
+    if (ioTimer !== null) timers.delete(ioTimer);
+    ioTimerAt = due;
+    ioTimer = addTimer(ioSweep, ms, [], false);
+  }
   function ioSweep() {
     ioTimer = null;
+    ioTimerAt = Infinity;
+    if (!ioAll.size) return;
     const vw = view(), W = +vw[0] || 0, Hh = +vw[1] || 0;
     // Before any layout (or without one, as in tests) entries go out at once.
     const de = document.documentElement, laidOut = !!de && de.getBoundingClientRect().height > 0;
+    let pending = false, pendingWait = 100;
     for (const io of ioAll) {
       const m = ioMargin(io.rootMargin, W, Hh);
       const rootR = io.root && io.root.getBoundingClientRect ? io.root.getBoundingClientRect() : { left: 0, top: 0, right: W, bottom: Hh, width: W, height: Hh };
@@ -6269,7 +6292,10 @@
         if (!el.isConnected) continue;
         const r = el.getBoundingClientRect();
         // Not laid out yet: wait for a layout (up to a second) before the first entry.
-        if (was === undefined && r.width === 0 && r.height === 0 && laidOut && performance.now() - (ioSince.get(el) || 0) < 1000) continue;
+        if (was === undefined && r.width === 0 && r.height === 0 && laidOut) {
+          const left = 1000 - (performance.now() - (ioSince.get(el) || 0));
+          if (left > 0) { pending = true; pendingWait = Math.min(pendingWait, Math.ceil(left)); continue; }
+        }
         const L = Math.max(r.left, rootR.left - m.l), T = Math.max(r.top, rootR.top - m.t);
         const R = Math.min(r.right, rootR.right + m.r), B = Math.min(r.bottom, rootR.bottom + m.b);
         const iw = Math.max(0, R - L), ih = Math.max(0, B - T);
@@ -6285,7 +6311,7 @@
       }
       if (out.length) { try { io._cb(out, io); } catch (e) { log(2, [e]); } }
     }
-    if (ioAll.size && !ioTimer) ioTimer = setTimeout(ioSweep, 100);
+    if (pending) ioSchedule(pendingWait);
   }
   // Pages test 'isIntersecting' in IntersectionObserverEntry.prototype; without it
   // YouTube loads a polyfill that measures with documentElement.clientHeight and
@@ -6301,7 +6327,9 @@
     get time() { return this._i.time; }
     get isVisible() { return !!this._i.isVisible; }
   }
-  function ioSoon() { if (!ioTimer) ioTimer = setTimeout(ioSweep, 0); }
+  function ioSoon() { ioSchedule(0); }
+  function ioDirty() { if (ioAll && ioAll.size) { ioSoon(); return true; } return false; }
+  function ioCancelIfEmpty() { if (!ioAll.size && ioTimer !== null) { timers.delete(ioTimer); ioTimer = null; ioTimerAt = Infinity; } }
   class IntersectionObserver {
     constructor(cb, opts) { this._cb = cb; this._els = new Map(); this.root = (opts && opts.root) || null; this.rootMargin = (opts && opts.rootMargin) || '0px'; this.thresholds = [].concat((opts && opts.threshold) || 0); }
     observe(el) {
@@ -6311,8 +6339,8 @@
       ioAll.add(this);
       ioSoon();
     }
-    unobserve(el) { this._els.delete(el); if (!this._els.size) ioAll.delete(this); }
-    disconnect() { this._els.clear(); ioAll.delete(this); }
+    unobserve(el) { this._els.delete(el); if (!this._els.size) { ioAll.delete(this); ioCancelIfEmpty(); } }
+    disconnect() { this._els.clear(); ioAll.delete(this); ioCancelIfEmpty(); }
     takeRecords() { return []; }
   }
   class ResizeObserver {
@@ -6662,7 +6690,7 @@
   }
   let extEvent = null;
   function dispatch(msg, detail) {
-    if (String(msg).startsWith('pictures\n')) { picturesLanded(String(msg).split('\n').slice(1)); return 0; }
+    if (String(msg).startsWith('pictures\n')) { picturesLanded(String(msg).split('\n').slice(1)); ioDirty(); return 0; }
     const f = String(msg).split('\t');
     switch (f[0]) {
       case 'mouse': return mouseInput(f);
@@ -6677,6 +6705,7 @@
       case 'flush': return 0;
       case 'tick': return runTimers(performance.now());
       case 'next-timer': return nextTimer();
+      case 'layout': return ioDirty() ? 1 : 0;
       case 'script-error': report(detail); return 0;
       case 'script-error-muted': log(2, ['Script error.']); notifyError(null, 'Script error.'); return 0;
       case 'fetchstart': fetchStart(+f[1], +f[2]); return 0;
@@ -6728,8 +6757,8 @@
       case 'script': document.currentScript = f[1] ? wrap(f[1]) : null; return 0;
       case 'scriptload': { const el = wrap(f[1]); if (el) el.dispatchEvent(new Event('load')); return 0; }
       case 'scriptend': { const el = wrap(f[1]); if (el) setTimeout(() => el.dispatchEvent(new Event(f[2] === '1' ? 'load' : 'error')), 0); return 0; }
-      case 'scroll': window.scrollY = window.pageYOffset = +f[1] || 0; return 0;
-      case 'resize': window.dispatchEvent(new Event('resize')); return 0;
+      case 'scroll': window.scrollY = window.pageYOffset = +f[1] || 0; ioDirty(); return 0;
+      case 'resize': window.dispatchEvent(new Event('resize')); ioDirty(); return 0;
       case 'click': {
         const el = wrap(f[1]);
         if (!el) return 0;

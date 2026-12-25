@@ -18,12 +18,15 @@
 //! own `malloc` or `printf`.
 #![cfg_attr(not(test), no_std)]
 #![feature(c_variadic)]
+#![feature(linkage)]
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_camel_case_types)]
 
 extern crate alloc;
 use alloc::vec::Vec;
 
+#[macro_use]
+pub mod va;
 pub mod format;
 pub mod mem;
 pub mod stdio;
@@ -42,6 +45,8 @@ pub mod cxx;
 pub mod locale;
 pub mod wide;
 pub mod posix_util;
+pub mod vmspace;
+pub mod memobj;
 pub mod setjmp;
 #[cfg(target_os = "hermit")]
 pub mod posix;
@@ -82,7 +87,11 @@ pub fn set_log(sink: fn(&[u8])) {
 }
 
 /// Sets the log only if the program set none: for a library that links C code.
+/// Does nothing in a sex-std program: its log already goes to standard error.
 pub fn set_log_default(sink: fn(&[u8])) {
+    #[cfg(target_os = "hermit")]
+    { let _ = sink; }
+    #[cfg(not(target_os = "hermit"))]
     unsafe { if (*core::ptr::addr_of!(LOG)).is_none() { LOG = Some(sink) } };
 }
 
@@ -104,7 +113,11 @@ pub fn set_exit(exit: fn(c_int) -> !) {
 }
 
 /// Sets the exit only if the program set none.
+/// Does nothing in a sex-std program: its exit and abort are std's.
 pub fn set_exit_default(exit: fn(c_int) -> !) {
+    #[cfg(target_os = "hermit")]
+    { let _ = exit; }
+    #[cfg(not(target_os = "hermit"))]
     unsafe { if (*core::ptr::addr_of!(EXIT)).is_none() { EXIT = Some(exit) } };
 }
 
@@ -251,9 +264,9 @@ pub unsafe extern "C" fn iconv_close(_cd: *mut c_void) -> c_int {
     0
 }
 
+variadic! { 2; target_os = "none";
 /// No file system path reaches C code; see the crate notes.
-#[cfg_attr(target_os = "none", no_mangle)]
-pub unsafe extern "C" fn open(_path: *const c_char, _flags: c_int, _: ...) -> c_int {
+pub unsafe extern "C" fn open(_path: *const c_char, _flags: c_int; _) -> c_int {
     set_errno(ENOENT);
     -1
-}
+} }

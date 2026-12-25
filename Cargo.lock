@@ -3483,6 +3483,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "elopetest"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-elope",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
+]
+
+[[package]]
 name = "emath"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5803,6 +5814,16 @@ dependencies = [
  "sex-font",
  "sex-pdx",
  "sex-theme",
+]
+
+[[package]]
+name = "gpufault"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
 ]
 
 [[package]]
@@ -12059,6 +12080,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sex-elope"
+version = "0.1.0"
+dependencies = [
+ "sex-app",
+ "sex-bobbin",
+ "sex-pdx",
+ "sex-satin",
+ "sex-satin-v3",
+]
+
+[[package]]
 name = "sex-episodes"
 version = "0.1.0"
 
@@ -12093,6 +12125,10 @@ version = "0.1.0"
 dependencies = [
  "ttf-parser",
 ]
+
+[[package]]
+name = "sex-fpkit"
+version = "0.1.0"
 
 [[package]]
 name = "sex-gate"
@@ -12504,6 +12540,9 @@ version = "0.1.0"
 [[package]]
 name = "sex-pcipm"
 version = "0.1.0"
+dependencies = [
+ "sex-hotplug",
+]
 
 [[package]]
 name = "sex-pdx"
@@ -12603,6 +12642,7 @@ version = "0.1.0"
 name = "sex-sdl"
 version = "0.1.0"
 dependencies = [
+ "sex-fpkit",
  "sex-libc",
  "sex-std",
 ]
@@ -12888,7 +12928,9 @@ dependencies = [
 name = "sex-zebra"
 version = "0.1.0"
 dependencies = [
+ "sex-app",
  "sex-bobbin",
+ "sex-elope",
  "sex-pdx",
  "sex-satin",
  "sex-satin-v3",
@@ -12954,6 +12996,7 @@ name = "sexdisplay"
 version = "0.1.0"
 dependencies = [
  "harness",
+ "organza",
  "sex-font",
  "sex-gpu-amd",
  "sex-gpu-intel",
@@ -13032,6 +13075,7 @@ name = "sexgpu-nv"
 version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
+ "organza",
  "sex-gpu-nv",
  "sex-pdx",
  "sha2 0.10.9",
@@ -13084,6 +13128,7 @@ version = "0.1.0"
 dependencies = [
  "sex-app",
  "sex-fetch",
+ "sex-fpkit",
  "sex-image",
  "sex-pdx",
  "sexport-ui",
@@ -19231,12 +19276,12 @@ checksum = "c6e61e59a957b7ccee15d2049f86e8bfd6f66968fcd88f018950662d9b86e675"
 [[package]]
 name = "zebra"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=6264442eec9720f1aeba2cf7dc9a143e679172e3#6264442eec9720f1aeba2cf7dc9a143e679172e3"
+source = "git+https://github.com/xirtus/Zebra?rev=3053e4dde44d82895bd4994b7375fac97d08ed5f#3053e4dde44d82895bd4994b7375fac97d08ed5f"
 
 [[package]]
 name = "zebra-cli"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=6264442eec9720f1aeba2cf7dc9a143e679172e3#6264442eec9720f1aeba2cf7dc9a143e679172e3"
+source = "git+https://github.com/xirtus/Zebra?rev=3053e4dde44d82895bd4994b7375fac97d08ed5f#3053e4dde44d82895bd4994b7375fac97d08ed5f"
 dependencies = [
  "zebra",
  "zebra-metal",
@@ -19245,7 +19290,7 @@ dependencies = [
 [[package]]
 name = "zebra-metal"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=6264442eec9720f1aeba2cf7dc9a143e679172e3#6264442eec9720f1aeba2cf7dc9a143e679172e3"
+source = "git+https://github.com/xirtus/Zebra?rev=3053e4dde44d82895bd4994b7375fac97d08ed5f#3053e4dde44d82895bd4994b7375fac97d08ed5f"
 dependencies = [
  "zebra",
 ]
@@ -19255,6 +19300,8 @@ name = "zebra-satin"
 version = "0.1.0"
 dependencies = [
  "sex-bobbin",
+ "sex-elope",
+ "sex-pdx",
  "sex-satin",
  "zebra",
  "zebra-cli",

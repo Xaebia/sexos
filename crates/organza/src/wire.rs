@@ -56,6 +56,8 @@ pub struct Source {
     /// Where the page starts in Display's address space: the offer PD53
     /// takes with OP_LEND_SELF (0 for frame spans).
     pub va: u64,
+    /// The program whose pixels these are (OP_LEND_SELF's client).
+    pub program: u32,
 }
 
 /// One item: `source == 0` is a fill with `color`; else layer from source
@@ -83,7 +85,7 @@ pub struct Header {
 }
 
 const H_BYTES: usize = 64;
-const S_BYTES: usize = 24;
+const S_BYTES: usize = 32;
 const I_BYTES: usize = 24;
 const I_START: usize = H_BYTES + MAX_SOURCES * S_BYTES;
 const _: () = assert!(I_START + MAX_ITEMS * I_BYTES <= PAGE_BYTES);
@@ -125,6 +127,7 @@ impl Page {
             put32(b, at + 8, s.pitch);
             b[at + 12] = s.opaque as u8;
             b[at + 16..at + 24].copy_from_slice(&s.va.to_le_bytes());
+            put32(b, at + 24, s.program);
         }
         for (i, it) in items.iter().enumerate() {
             let at = I_START + i * I_BYTES;
@@ -139,6 +142,14 @@ impl Page {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         b[8..16].copy_from_slice(&h.sequence.to_le_bytes());
         true
+    }
+
+    /// The frame size Display names (its clip starts at 0,0 and covers the
+    /// whole frame), for the caller to check against the span before decode.
+    pub fn frame_size(b: &[u8]) -> Option<(u32, u32)> {
+        if b.len() < PAGE_BYTES || get32(b, 0) != MAGIC { return None; }
+        let r = get_rect(b, 20);
+        (r.x == 0 && r.y == 0 && r.w > 0 && r.h > 0).then_some((r.w as u32, r.h as u32))
     }
 
     /// Checks a copied page; `width`/`height` = the frame span's size. None
@@ -158,7 +169,7 @@ impl Page {
             let kind = match b[at] { 1 => SourceKind::AppPage, 2 => SourceKind::FrameSpan, _ => return None };
             let s = Source { kind, page: b[at + 1], row: get16(b, at + 2), width: get16(b, at + 4),
                 height: get16(b, at + 6), pitch: get32(b, at + 8), opaque: b[at + 12] != 0,
-                va: u64::from_le_bytes(b[at + 16..at + 24].try_into().ok()?) };
+                va: u64::from_le_bytes(b[at + 16..at + 24].try_into().ok()?), program: get32(b, at + 24) };
             if s.width == 0 || s.height == 0 || (s.pitch as u64) < s.width as u64 * 4 || s.page > 2 { return None; }
             *slot = Some(s);
         }

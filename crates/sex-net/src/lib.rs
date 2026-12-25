@@ -301,7 +301,7 @@ impl<'a> Engine<'a>{
         let HardwareAddress::Ethernet(mac)=self.iface.hardware_addr() else{return Err(Error::Mac)};
         let mut config=InterfaceConfig::new(mac.into());config.random_seed=self.seed;config.slaac=true;
         let addresses:alloc::vec::Vec<IpCidr>=self.iface.ip_addrs().to_vec();
-        self.adapter.set_capacity(ADAPTER_OPEN_BURST);
+        self.adapter.set_capacity(self.adapter.capacity().max(ADAPTER_OPEN_BURST));
         let mut iface=Interface::new(config,&mut self.adapter,Instant::from_millis(self.last as i64));
         iface.update_ip_addrs(|ips|{for a in addresses{let _=ips.push(a);}let _=ips.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(link_local(mac.0))),64));});
         let g=self.network.gateway;iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(g[0],g[1],g[2],g[3])).map_err(|_|Error::Config)?;
@@ -635,6 +635,22 @@ impl<'a> Engine<'a>{
         let Ok(h)=self.tcp_handle(flow) else{return (false,false)};
         let f=self.flows.get::<tcp::Socket>(h);
         (f.can_recv(),f.may_send()&&f.can_send())
+    }
+    /// Whether open-internet flow `flow` has active work (handshake, teardown,
+    /// unread received bytes, or queued/in-flight transmit data). Idle
+    /// listeners, closed slots, and quiet established flows return `false`.
+    pub fn open_flow_active(&self,flow:usize)->bool{
+        let Ok(h)=self.tcp_handle(flow) else{return false};
+        let f=self.flows.get::<tcp::Socket>(h);
+        matches!(f.state(),State::SynSent|State::SynReceived|State::FinWait1|State::FinWait2|State::Closing|State::LastAck)
+            ||f.can_recv()||f.send_queue()>0
+    }
+    /// Whether the stack has a protocol timer (delayed ACK, retransmit, or
+    /// handshake retry) due strictly sooner than `limit_ms` milliseconds.
+    pub fn poll_within_ms(&mut self,now:u64,limit_ms:u64)->bool{
+        if self.stopped||now>i64::MAX as u64{return false;}
+        self.iface.poll_delay(Instant::from_millis(now as i64),&self.flows)
+            .is_some_and(|d|d<Duration::from_millis(limit_ms))
     }
     pub fn open_receive(&mut self,flow:usize,out:&mut[u8])->Result<usize,Error>{
         let flow=self.flows.get_mut::<tcp::Socket>(self.tcp_handle(flow)?);

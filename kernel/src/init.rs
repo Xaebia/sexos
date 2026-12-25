@@ -238,6 +238,7 @@ pub fn init() {
 
     // Discrete GPUs no driver owns yet are powered off before leases are made.
     crate::hal::dgpu::init(sexgpu_id != 0);
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Dgpu);
 
     // Hardware discovery and driver lease routing.
     // Includes XHCI discovery + lease to sexusb (slot SLOT_USB_HOST) when present.
@@ -245,6 +246,7 @@ pub fn init() {
         crate::devmgr::init(sexdrive_id, sexdisp_id, sexusb_id, sexnet_id, sexbell_id, sexinput_id, sexgpu_id);
     }
 
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Devmgr);
     grant_routes(&sex_pdx::boot_routes::LATE, &service_ids);
     serial_println!("[kernel.sexnet.passive] spawned={} id={} slot_net_grant=0 browser_network=0",
         if sexnet_id != 0 { 1u64 } else { 0u64 }, sexnet_id as u64);
@@ -252,6 +254,7 @@ pub fn init() {
     // sexnet asks the network for the time (SNTP) and alone may set civil time.
     crate::clock_source::KEEPER.store(sexnet_id,core::sync::atomic::Ordering::Release);
     crate::boot_network::init(sexnet_id);
+    crate::boot_cost::lap(crate::boot_cost::Bucket::Network);
 
     // Hand framebuffer to sexdisplay: Limine fb.address is ALREADY VIRTUAL.
     if sexdisp_id != 0 {
@@ -335,6 +338,7 @@ pub fn init() {
     if recorder_source.is_some(){crate::boot_memory::init_recording_capture(sexdisp_id);}
 
     crate::boot_memory::init_sound_rings(sexbell_id);
+    crate::boot_memory::init_late_input(silkshell_id);
     crate::boot_memory::init_usb_audio(sexbell_id, sexusb_id);
     crate::boot_memory::init_program_image(sexfiles_id);
     crate::boot_memory::init_fs_regions(sexfiles_id);
@@ -509,10 +513,12 @@ pub fn init() {
     }
     // NVK: program rows and Spindle call the GPU service, which checks the sender per op.
     if sexgpu_id!=0 {
-        for row in sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)) {
-            let pd=crate::ipc::DOMAIN_REGISTRY.get(row.target).expect("BOOT_GPU_ROUTE_SUBJECT");
-            assert!(pd.find_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT as u32).is_none(),"BOOT_PROGRAM_GPU_COLLISION");
-            pd.grant_capability(sex_pdx::nvidia_gpu::SWEEP_SLOT,crate::capability::CapabilityData::Domain(sexgpu_id));
+        // Shell names the front program there (nvidia_gpu::FRONT_OP), through a slot of its own.
+        let callers=sex_pdx::app_catalog::INCARNATIONS.iter().filter(|i|matches!(i.app,sex_pdx::app_catalog::App::Program|sex_pdx::app_catalog::App::Spindle)).map(|i|(i.target,sex_pdx::nvidia_gpu::SWEEP_SLOT));
+        for (target,slot) in callers.chain((silkshell_id!=0).then_some((silkshell_id,sex_pdx::nvidia_gpu::SHELL_FRONT_SLOT))) {
+            let pd=crate::ipc::DOMAIN_REGISTRY.get(target).expect("BOOT_GPU_ROUTE_SUBJECT");
+            assert!(pd.find_capability(slot as u32).is_none(),"BOOT_PROGRAM_GPU_COLLISION");
+            pd.grant_capability(slot,crate::capability::CapabilityData::Domain(sexgpu_id));
         }
     }
     // Shell's route to the network service for program runs, and Files' routes to the
