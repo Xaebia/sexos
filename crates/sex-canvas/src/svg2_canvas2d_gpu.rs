@@ -28,7 +28,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::f64::consts::{FRAC_PI_2, PI, TAU};
+use core::f64::consts::{FRAC_PI_2, TAU};
 
 /// Maximum `<use>` instantiation nesting depth before lowering refuses with an error.
 pub const MAX_USE_DEPTH: usize = 16;
@@ -78,25 +78,12 @@ fn sqrt_f64(x: f64) -> f64 { libm::sqrt(x) }
 #[inline]
 fn sqrt_f32(x: f32) -> f32 { libm::sqrtf(x) }
 
-/// Pure `no_std` `sin`/`cos` in `f64` using range reduction to `[-PI/2, PI/2]` and
-/// Horner-form Taylor polynomials (error < 1e-12).
+#[inline]
 fn sin_cos_f64(angle: f64) -> (f64, f64) {
     if !angle.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    let mut x = angle - floor_f64((angle + PI) / TAU) * TAU;
-    let mut cos_sign = 1.0;
-    if x > FRAC_PI_2 {
-        x = PI - x;
-        cos_sign = -1.0;
-    } else if x < -FRAC_PI_2 {
-        x = -PI - x;
-        cos_sign = -1.0;
-    }
-    let x2 = x * x;
-    let s = x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0 * (1.0 - x2 / 156.0))))));
-    let c = cos_sign * (1.0 - x2 / 2.0 * (1.0 - x2 / 12.0 * (1.0 - x2 / 30.0 * (1.0 - x2 / 56.0 * (1.0 - x2 / 90.0 * (1.0 - x2 / 132.0))))));
-    (s, c)
+    libm::sincos(angle)
 }
 
 #[inline]
@@ -106,10 +93,7 @@ fn sin_cos_f32(angle: f32) -> (f32, f32) {
 }
 
 #[inline]
-fn tan_f64(angle: f64) -> f64 {
-    let (s, c) = sin_cos_f64(angle);
-    s / c
-}
+fn tan_f64(angle: f64) -> f64 { libm::tan(angle) }
 
 #[inline]
 fn atan2_f64(y: f64, x: f64) -> f64 { libm::atan2(y, x) }
@@ -871,6 +855,8 @@ impl ColorStop {
         if !offset.is_finite() || !(0.0..=1.0).contains(&offset) {
             return Err(CanvasError::InvalidColorStopOffset(offset));
         }
+        // Normalize `-0.0` to `+0.0` so `<=` and `f32::total_cmp` always agree.
+        let offset = if offset == 0.0 { 0.0 } else { offset };
         Ok(Self { offset, color })
     }
 }
@@ -960,9 +946,12 @@ pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread
 
     if len == 2 {
         let (a, b) = (stops[0], stops[1]);
-        let (s0, s1) = if a.offset <= b.offset {
+        let (s0, s1) = if a.offset < b.offset
+            || (a.offset == b.offset
+                && !(a.offset == 0.0 && a.offset.is_sign_positive() && b.offset.is_sign_negative()))
+        {
             (a, b)
-        } else if b.offset < a.offset {
+        } else if b.offset <= a.offset {
             (b, a)
         } else {
             return sample_unsorted_stops(stops, u);
@@ -973,8 +962,9 @@ pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread
     }
 
     // Single-pass branchless scan: if endpoints are finite and `prev <= cur`
-    // holds at every step, every intermediate stop is finite and sorted, and
-    // `lo` tracks the last stop strictly below `u`.
+    // (agreeing with `total_cmp` on `-0.0` vs `+0.0`) holds at every step,
+    // every intermediate stop is finite and sorted, and `lo` tracks the last
+    // stop strictly below `u`.
     let first = stops[0];
     let last = stops[len - 1];
     if !first.offset.is_finite() || !last.offset.is_finite() {
@@ -984,7 +974,9 @@ pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread
     let mut lo: usize = 0;
     for (i, stop) in stops.iter().enumerate().skip(1) {
         let cur = stop.offset;
-        if !(prev <= cur) {
+        if !(prev <= cur)
+            || (prev == 0.0 && cur == 0.0 && prev.is_sign_positive() && cur.is_sign_negative())
+        {
             return sample_unsorted_stops(stops, u);
         }
         if cur < u {

@@ -364,7 +364,7 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
-        let sigma = (blur / 2.0).max(0.5);
+        let sigma = (blur.clamp(0.0, 4096.0) / 2.0).max(0.5);
         let reach = 3.0 * sigma;
         let x0 = (libm::floorf(rect.x - reach).max(0.0) as u32).min(self.width);
         let y0 = (libm::floorf(rect.y - reach).max(0.0) as u32).min(self.height);
