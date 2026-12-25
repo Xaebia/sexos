@@ -108,7 +108,9 @@ pub fn parse_multistatus(body: &str) -> Result<Multistatus, Error> {
         for ps in r.children_named(DAV, "propstat") {
             let code = ps.child(DAV, "status").map_or(200, |s| status_code(&s.text()));
             if !(200..300).contains(&code) {
-                if first_err == 0 && code != 0 { first_err = code; }
+                // A 404 or 410 here is about the properties. Only one on the response itself
+                // says that the resource is gone (RFC 6578 3.5), so it must not remove ours.
+                if first_err == 0 && !matches!(code, 0 | 404 | 410) { first_err = code; }
                 continue;
             }
             if resp.status == 0 { resp.status = code; }

@@ -323,7 +323,7 @@ fn crlf_injection_in_dav_paths_and_etags_blocked() {
       <response><href>/c/badstatus.ics</href><status>HTTP/1.1 +200 OK</status></response>
     </multistatus>"#).unwrap();
     assert_eq!(ms.responses[0].etag, None);
-    assert_eq!(ms.responses[1].status, 404);
+    assert_eq!(ms.responses[1].status, 200); // the property is missing, not the resource
     assert_eq!(ms.responses[2].status, 200); // status_code rejected "+200" (0) and defaulted
 
     struct RecordingTransport {
@@ -593,3 +593,24 @@ fn large_scale_sync_5k_full_query() { large_scale_sync_case(false); }
 
 #[test]
 fn large_scale_sync_5k_incremental() { large_scale_sync_case(true); }
+
+#[test]
+fn an_item_whose_properties_are_not_found_is_not_a_removal() {
+    // RFC 6578: only a 404 on the response itself says that the resource is gone. A
+    // propstat 404 says that the server doesn't have those properties.
+    struct T(Vec<DavResponse>);
+    impl DavTransport for T {
+        fn request(&mut self, _m: &str, _p: &str, _ct: &str, _h: &[(&str, &str)], _b: &[u8]) -> Result<DavResponse, Error> { Ok(self.0.remove(0)) }
+    }
+    let ok = |b: &str| DavResponse { status: 207, etag: None, body: b.as_bytes().to_vec() };
+    let mut t = T(vec![
+        ok("<d:multistatus xmlns:d='DAV:' xmlns:cs='http://calendarserver.org/ns/'><d:response><d:href>/c/</d:href><d:propstat><d:prop><cs:getctag>c2</cs:getctag><d:sync-token>t2</d:sync-token></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"),
+        ok("<d:multistatus xmlns:d='DAV:'><d:response><d:href>/c/a.ics</d:href><d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response><d:sync-token>t2</d:sync-token></d:multistatus>"),
+        DavResponse { status: 200, etag: Some("\"2\"".into()), body: ev("a", "New").into_bytes() },
+    ]);
+    let mut col = Collection { path: "/c/".into(), ctag: "c1".into(), sync_token: "t1".into() };
+    let mut items = vec![Item { href: "/c/a.ics".into(), etag: "\"1\"".into(), uid: "a".into(), data: ev("a", "Old"), state: State::Clean }];
+    let r = sync::sync(&mut t, Kind::Calendar, &mut col, &mut items).unwrap();
+    assert_eq!((r.removed, r.pulled, items.len()), (0, 1, 1));
+    assert!(items[0].data.contains("New"));
+}
