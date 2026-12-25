@@ -22,7 +22,7 @@ fi
 bin=apps/fernbank/target/x86_64-sex-std/release/fernbank
 # std's own rename, folder listing and so on are refused on this target; ours answer.
 src="$(python3 scripts/sex_std_source.py)"
-for seed in $(seq 0 47); do
+for seed in $(seq 0 399); do
   (cd apps/fernbank && __CARGO_TESTS_ONLY_SRC_ROOT="$src" SEXOS_NVK_LIB_DIR="$NVK_LIB_DIR" SEX_LAYOUT_SEED=$seed cargo build --release \
     --features nvk --target ../../x86_64-sex-std.json -Zbuild-std=std,panic_abort \
     -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec)
@@ -37,5 +37,5 @@ for seed in $(seq 0 47); do
   fi
   echo "[fernbank] seed $seed has key bytes, linking again"
 done
-echo "[fernbank] no clean layout in 48 seeds" >&2
+echo "[fernbank] no clean layout in 400 seeds" >&2
 exit 1
