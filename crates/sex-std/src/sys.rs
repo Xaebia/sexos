@@ -274,6 +274,8 @@ pub extern "C" fn sys_abort() -> ! {
 // ---- memory ----------------------------------------------------------------------------
 
 static HEAP: sex_app::heap::Heap = sex_app::heap::Heap::new(sex_app::heap::Window::new());
+// Both heaps would claim the run's window from its start and hand out the same bytes.
+const _: () = assert!(!sex_app::heap::GLOBAL, "sex-app's `heap` feature is on in a std program: some dependency needs `default-features = false` for sex-app");
 
 /// Blocks this big start on a page, so a file read into one can go straight from the
 /// drive (`files` direct reads need page-aligned buffers). Same rule on every call, so
