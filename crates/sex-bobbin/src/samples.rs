@@ -1134,10 +1134,32 @@ macro_rules! built {
     )*};
 }
 built! {
+    /// Matrices, whole structs, vectors of conditions.
+    matrices,
+    /// Geometry, trigonometry, bit fields, wide products, packing.
+    math,
+    /// A vertex shader that pulls its vertices from a buffer.
+    scene_vert,
+    /// Its fragment shader: smooth and flat inputs, discard, an early return.
+    scene_frag,
+    /// A picture at an implicit level; the second instance darkens it.
+    poster_frag,
+    /// A triangle over the whole target.
+    resolve_vert,
+    /// Averages four samples a pixel.
+    resolve_frag,
+    /// Three colors of different kinds, and a depth.
+    targets_frag,
+    /// Implicit levels, bias, derivatives, a depth of its own.
+    textured_frag,
     /// findLSB/findMSB and run-time indices into local vectors.
     vector_index,
+    /// Functions with branches and early returns; loops and barriers inside ifs.
+    function_branches,
     /// Vectors, structs and arrayLength in bound and addressed buffers.
     buffer_vectors,
+    /// Every 32-bit atomic: bound buffers, buffer addresses and shared memory.
+    buffer_atomics,
     /// OpPtrAccessChain with positive, negative and run-time steps.
     pointer_steps,
     /// Combined image samplers: filtering, wrapping, gather, fetch, sizes.
@@ -1146,6 +1168,24 @@ built! {
     image_separate,
     /// Storage image loads and stores in four formats.
     image_store,
+    /// Sampled textures of every shape, with mip levels.
+    texture_shapes,
+    /// Storage images of every shape.
+    texture_store,
+    /// Atomics on storage images.
+    texture_atomics,
+    /// Every ray query instruction.
+    ray_queries,
+    /// A picture made of rays: camera, shadows, open sky.
+    ray_picture,
+    /// Gradients of 3D and cube textures, offsets chosen at run time.
+    texture_gradients,
+    /// Packed and compressed formats.
+    texture_formats,
+    /// Requests to the program through a ring (`requests.glsl`).
+    requests,
+    /// A tree of the CPU's, walked through the CPU's own pointers.
+    shared_tree,
 }
 
 /// Subgroup operations on 32-lane warps (64 threads = 2 warps; `uint x = a[i]`,
@@ -1447,10 +1487,13 @@ pub fn switches() -> Vec<u32> {
 
 #[path = "image_cases.rs"]
 mod image_cases;
+#[path = "math_cases.rs"]
+mod math_cases;
 
 pub mod lang {
     use alloc::vec;
     use alloc::vec::Vec;
+    use super::math_cases::{math, matrices};
 
     pub trait FloatMath {
         fn floor(&self, x: f32) -> f32;
@@ -1463,6 +1506,9 @@ pub mod lang {
         fn log2(&self, x: f32) -> f32;
         fn sqrt(&self, x: f32) -> f32;
         fn tanh(&self, x: f32) -> f32;
+        fn atan2(&self, y: f32, x: f32) -> f32;
+        fn sin(&self, x: f32) -> f32;
+        fn cos(&self, x: f32) -> f32;
     }
 
     /// How a word is compared: bit for bit, as floats (NaN equals NaN), or as floats
@@ -1526,6 +1572,104 @@ pub mod lang {
 
     fn ints(f: impl Fn(u32) -> i32) -> Vec<u32> {
         (0..64).map(|i| f(i) as u32).collect()
+    }
+
+    /// `function_branches.comp`, written again in Rust.
+    fn function_branches_case() -> Case {
+        fn steps(mut x: u32, limit: u32) -> u32 {
+            for n in 0..limit {
+                match x {
+                    1 => return n,
+                    0 => return 1000,
+                    _ => x = if x & 1 != 0 { x.wrapping_mul(3).wrapping_add(1) } else { x >> 1 },
+                }
+            }
+            limit + 500
+        }
+        fn find(mut x: u32) -> u32 {
+            for i in 0..4 {
+                for j in 0..12 {
+                    if ((x >> i) ^ j) % 11 == 3 {
+                        return i * 16 + j;
+                    }
+                    if j > x & 31 {
+                        break;
+                    }
+                }
+                x = x.wrapping_add(i);
+            }
+            77
+        }
+        let odd_bits = |x: u32| x.count_ones() & 1 != 0;
+        let pick = |x: u32| match x & 3 {
+            0 => [1.0f32, 2.0],
+            1 => [(x & 255) as f32, 3.0],
+            _ => [0.5, 0.5],
+        };
+        let both = |x: u32| if x & 4 != 0 { steps(x & 15, 9) + 1 } else { find(x) + if odd_bits(x) { 100 } else { 0 } };
+        let a: Vec<u32> = (0..64u32).map(|i| if i == 9 { 0 } else { i.wrapping_mul(0x9e37_79b9).rotate_left(i) >> (i % 27) }).collect();
+        let mut s = a.clone();
+        let mut seen = [0u32; 64];
+        for k in 0..6 {
+            if a[k] & 1 != 0 {
+                s = (0..64).map(|i| s[(i + k + 1) & 63].wrapping_add(k as u32)).collect();
+            }
+            for (i, v) in seen.iter_mut().enumerate() {
+                *v = v.wrapping_mul(3).wrapping_add(s[63 - i]);
+            }
+        }
+        let mut want = Vec::new();
+        for i in 0..64u32 {
+            let x = a[i as usize];
+            let (v, w) = (pick(x), pick(x >> 2));
+            let (p, q) = (x & 255, i * 4);
+            let (mut sum, mut last) = (0u32, 5u32);
+            for k in 0..10 {
+                if (x >> k) & 1 != 0 {
+                    for j in 0..steps(k + i, 3) % 4 {
+                        if j == 2 {
+                            continue;
+                        }
+                        sum = sum.wrapping_add(both(x.wrapping_add(j))).wrapping_add(k);
+                        last = j + k * 10;
+                    }
+                    sum ^= last;
+                } else if odd_bits(k ^ i) {
+                    let mut y = x | 1;
+                    loop {
+                        y >>= 3;
+                        sum = sum.wrapping_add(y & 7);
+                        if y <= 40 {
+                            break;
+                        }
+                    }
+                }
+                sum = sum.wrapping_add(last);
+            }
+            let t = match x & 3 {
+                0 => (0..i & 15).fold(i, |t, k| t.wrapping_mul(5).wrapping_add(k)),
+                1 => both(i),
+                _ if i > 3 => (i - 1) % 3 + 1,
+                _ => i,
+            };
+            let (mut kept, mut all) = (0u32, 0u32);
+            for k in 0..12 {
+                if k % 3 == i % 3 || k == 0 {
+                    kept = k * 16 + (i & 3);
+                }
+                all = all.wrapping_mul(7).wrapping_add(kept);
+            }
+            want.extend([steps(x & 63, 40), find(x), (v[0] + w[0] + (v[1] + w[1]) * 256.0).to_bits(), p.min(q) * 256 + p.max(q), sum, t, seen[i as usize], all]);
+        }
+        Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
+            name: "lang_function_branches",
+            addresses: Vec::new(),
+            spirv: super::function_branches(),
+            checks: vec![(1, want, vec![EXACT; 512])],
+            buffers: vec![a, vec![0; 512]],
+        }
     }
 
     pub fn cases(m: &dyn FloatMath) -> Vec<Case> {
@@ -1833,6 +1977,7 @@ pub mod lang {
             checks: vec![(1, want, vec![EXACT; 512])],
             buffers: vec![a, vec![0; 512]],
         });
+        out.push(function_branches_case());
         // Vectors and structs in buffers: 48-byte particles { pos, vel, id, cell[2] }.
         let part = |i: usize| -> [u32; 12] {
             let f = |k: usize| ((i * 7 + k * 3) as f32 * 0.25 - 20.0).to_bits();
@@ -1864,6 +2009,42 @@ pub mod lang {
             spirv: super::buffer_vectors(),
             checks: vec![(1, o, vec![EXACT; 768]), (2, swapped.collect(), vec![EXACT; 65]), (3, o3, vec![EXACT; 192])],
             buffers: vec![(0..64).flat_map(part).collect(), vec![0; 768], core::iter::once(64).chain((0..64).map(bytes)).collect(), vec![0; 192]],
+        });
+        out.push(matrices());
+        out.push(math(m));
+        // Atomics. The buffer's last five words are shared by all threads.
+        let start = |i: u32| i.wrapping_mul(0x0101_4bb1) ^ 0x55;
+        let (mut o, mut t) = (Vec::new(), Vec::new());
+        let mut ends = [0u32, 0, u32::MAX, 0, u32::MAX];
+        let mut shared = [u32::MAX, 0, 0];
+        for i in 0..64u32 {
+            ends[0] |= 1 << (i & 31);
+            ends[1] ^= i * 77;
+            ends[2] &= !(1 << (i & 15));
+            ends[3] = ends[3].max(i * 5);
+            ends[4] = ends[4].min(1000 - i);
+            shared[0] &= !(1 << (i & 7));
+            shared[1] |= 1 << (i >> 2);
+            shared[2] ^= i * 13;
+        }
+        for i in 0..64u32 {
+            let a = start(i);
+            let b = a.wrapping_add(7);
+            let c = b & 0xff;
+            let d = c | i << 8;
+            let e = d ^ 0xf0f0;
+            o.extend([a, b, c, d, e, if e == i { 1 } else { e }, shared[i as usize % 3], i * 3]);
+            t.push(i * 3);
+        }
+        t.extend(ends);
+        out.push(Case {
+            images: Vec::new(),
+            samplers: Vec::new(),
+            name: "lang_buffer_atomics",
+            addresses: vec![1],
+            spirv: super::buffer_atomics(),
+            checks: vec![(0, o, vec![EXACT; 512]), (1, t, vec![EXACT; 69])],
+            buffers: vec![vec![0; 512], (0..64).map(start).chain([0, 0, u32::MAX, 0, u32::MAX]).collect()],
         });
         // Pointer arithmetic over 8-byte pairs: o[i] = pair[i].y + pair[i + 1].x * 3.
         let pairs: Vec<u32> = (0..130u32).map(|k| k * k + 17).collect();

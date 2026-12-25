@@ -14,8 +14,10 @@ check:
 	$(OUT)/test_sync
 	$(CC) $(CFLAGS) winsys/test_ctx.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c -o $(OUT)/test_ctx
 	$(OUT)/test_ctx
-	$(CC) $(CFLAGS) -I../mesa-nvk winsys/test_pdx.c winsys/sexos_nvk_pdx.c ../mesa-nvk/device_info_v2.c -o $(OUT)/test_pdx
+	$(CC) $(CFLAGS) -I../mesa-nvk winsys/test_pdx.c winsys/sexos_nvk_pdx.c winsys/sexos_nvk_late.c ../mesa-nvk/device_info_v2.c -o $(OUT)/test_pdx
 	$(OUT)/test_pdx
+	$(CC) $(CFLAGS) winsys/test_late.c winsys/sexos_nvk_late.c -lpthread -o $(OUT)/test_late
+	$(OUT)/test_late
 	$(CC) $(CFLAGS) winsys/test_cache.c winsys/sexos_nvk_cache.c -o $(OUT)/test_cache
 	$(OUT)/test_cache
 	$(CC) $(CFLAGS) winsys/test_swapchain.c winsys/sexos_nvk_swapchain.c -o $(OUT)/test_swapchain
@@ -60,6 +62,15 @@ check-rayquery-host:
 		winsys/sexos_nvk_rayquery_check.c -lvulkan -lm -o $(OUT)/rayquery_host
 	$(OUT)/rayquery_host
 .PHONY: check-rayquery-host
+
+# Late steering (sexos_nvk_late_check.c) on any host Vulkan driver, with a model of
+# the window: the latch, the pictures and after_submit are real, the times are not.
+check-late-host:
+	mkdir -p $(OUT)
+	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror -DSEXOS_NVK_LATE_HOST \
+		winsys/sexos_nvk_late_check.c winsys/sexos_nvk_late.c -lvulkan -lm -lpthread -o $(OUT)/late_host
+	$(OUT)/late_host
+.PHONY: check-late-host
 
 # Ray tracing pipeline check (VK_KHR_ray_tracing_pipeline, every stage kind)
 # against the answers lavapipe gave (winsys/sexos_nvk_rtpipe_check_expect.h).
