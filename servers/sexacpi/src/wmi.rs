@@ -96,9 +96,10 @@ impl Awcc {
         for p in inventory.profiles() {
             serial_println!("[sexacpi.awcc.profile] id={:#04x} kind={}", p, awcc::kind(*p).map_or("unknown", awcc::kind_name));
         }
-        // Alienware gaming laptops (a G-Mode profile; the x17 R1): fans always on, aiming for
-        // about 70 °C (Andreas 2026-12-25). Other AWCC machines: the firmware's own curve.
-        let fans = if inventory.profiles().iter().any(|&p| awcc::kind(p) == Some(awcc::Kind::GMode)) { awcc::Fans::Cool70 } else { awcc::Fans::Firmware };
+        // Fans always on, aiming for about 70 °C (Andreas 2026-12-25) on Alienware laptops
+        // with two or more fans. Not by G-Mode in the profile list: the x17 R1 lists five
+        // profiles without it (v649) yet has the G-Mode key. Other vendors never get here.
+        let fans = awcc::default_fans(&inventory);
         serial_println!("[sexacpi.awcc.fans] mode={} why=default", fans.name());
         Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from: None, hot_reads: 0, fans, dirty: true })
     }

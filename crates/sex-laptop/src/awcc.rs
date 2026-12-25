@@ -346,6 +346,10 @@ impl Fans {
     }
 }
 
+/// The fan mode an AWCC machine starts with: cool70 with two or more fans (Alienware
+/// gaming laptops such as the x17 R1, whose list has no G-Mode entry), firmware otherwise.
+pub fn default_fans(inv: &Inventory) -> Fans { if inv.fan_count >= 2 { Fans::Cool70 } else { Fans::Firmware } }
+
 /// Profiles the person made quieter on purpose: the fans are left to the firmware there.
 pub fn quiet_on_purpose(profile: Option<u8>) -> bool {
     matches!(profile.and_then(kind), Some(Kind::Quiet | Kind::Cool | Kind::LowPower))
@@ -603,6 +607,8 @@ mod tests {
         assert_eq!(Fans::from_name(b"cool70"), Some(Fans::Cool70));
         assert_eq!(Fans::from_u8(4), Some(Fans::Cool70));
         assert_eq!(Fans::from_u8(5), None);
+        // The x17's list has no G-Mode entry (v649): two fans are enough.
+        assert_eq!(default_fans(&inv), Fans::Cool70);
     }
 
     #[test]
