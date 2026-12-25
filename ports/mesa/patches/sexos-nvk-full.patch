@@ -150,7 +150,7 @@ index 5668b608c16ad7db9757bdb2cc55318b605047f9..1945a9bbf5fbe249e50b198f2fd4136a
        },
     },
 diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
-index a1b6af96aa323bc628e29c9dbac9d96995ace471..41407c851c167fecbdd21fbec06fd398585ae3b7 100644
+index a1b6af96aa323bc628e29c9dbac9d96995ace471..40e403167f39d8f58145f386de94fa4841f1706d 100644
 --- a/src/compiler/nir/nir_divergence_analysis.c
 +++ b/src/compiler/nir/nir_divergence_analysis.c
 @@ -1113,6 +1113,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
@@ -161,11 +161,19 @@ index a1b6af96aa323bc628e29c9dbac9d96995ace471..41407c851c167fecbdd21fbec06fd398
     case nir_intrinsic_printf:
     case nir_intrinsic_abort:
     case nir_intrinsic_load_gs_header_ir3:
+@@ -1149,6 +1150,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_return_param_amd:
+    case nir_intrinsic_load_local_invocation_index_intel:
+    case nir_intrinsic_load_global_transpose_amd:
++   case nir_intrinsic_ttu_op_bundle_nv:
+    case nir_intrinsic_load_deref_transpose_amd:
+    case nir_intrinsic_load_global_tr_amd:
+       is_divergent = true;
 diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
-index 1c69db147acdff399ba4ba8c5123f54b391ec332..cc43dd9aa5ec41ab86c09856c7a3c5a87a0b13b6 100644
+index 1c69db147acdff399ba4ba8c5123f54b391ec332..49f1beddc408e24ebc7d61a6d00a37aad19a4fad 100644
 --- a/src/compiler/nir/nir_intrinsics.py
 +++ b/src/compiler/nir/nir_intrinsics.py
-@@ -3119,6 +3119,31 @@ intrinsic("sustga_nv", src_comp=[2, 1, 1, 0],
+@@ -3119,6 +3119,39 @@ intrinsic("sustga_nv", src_comp=[2, 1, 1, 0],
  intrinsic("load_shared_lock_nv", src_comp=[1], dest_comp=2, indices=[BASE])
  intrinsic("store_shared_unlock_nv", src_comp=[1, 1], dest_comp=1, indices=[BASE])
  
@@ -193,6 +201,14 @@ index 1c69db147acdff399ba4ba8c5123f54b391ec332..cc43dd9aa5ec41ab86c09856c7a3c5a8
 +
 +# Instruct the TTU coprocessor to start its works
 +intrinsic("ttugo_nv")
++
++# One whole TTU session (SexOS; after upstream Mesa MR 43624). Sources: the
++# vec4 payloads of slots 0x00, 0x04, 0x05, 0x08, 0x10, 0x18 and 0x19 (0x20
++# takes the 0x10 one), then a vec8 of booleans: which of the eight stores run.
++# Each 64-bit destination component is one register pair: components 0..11
++# hold the two pairs of slots 0x38, 0x3c, 0x3d, 0x32, 0x31 and 0x30.
++intrinsic("ttu_op_bundle_nv", src_comp=[4, 4, 4, 4, 4, 4, 4, 8],
++          dest_comp=16, bit_sizes=[64])
 +
  # NVIDIA-specific Geometry Shader intrinsics.
  # These contain an additional integer source and destination with the primitive handle input/output.
@@ -321,7 +337,7 @@ index 0000000000000000000000000000000000000000..965865eba933b265a78c1d97afa7d95b
 +    }
 +}
 diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
-index 6c558fd52a1c0a838d4770448d69e2f5d9d4cc85..bfa765c244c6314f7a272614c9ebd57bc4a3ae61 100644
+index 6c558fd52a1c0a838d4770448d69e2f5d9d4cc85..8988a549615a09a008bc21fed5a84541ad09296d 100644
 --- a/src/nouveau/compiler/nak/api.rs
 +++ b/src/nouveau/compiler/nak/api.rs
 @@ -36,6 +36,12 @@ pub struct Debug {
@@ -346,22 +362,157 @@ index 6c558fd52a1c0a838d4770448d69e2f5d9d4cc85..bfa765c244c6314f7a272614c9ebd57b
      pass!(s, opt_instr_sched_prepass);
      pass!(s, assign_regs);
      pass!(s, lower_par_copies);
-@@ -545,6 +553,10 @@ fn nak_compile_shader_internal(
+@@ -545,6 +553,11 @@ fn nak_compile_shader_internal(
      s.remove_annotations();
  
      pass!(s, opt_instr_sched_postpass);
 +    if s.info.uses_ttu {
++        pass!(s, lower_ttu_op_bundle);
 +        pass!(s, add_ttu_macrofuse_instrs);
 +    }
 +
      pass!(s, calc_instr_deps);
  
      s.gather_info();
+diff --git a/src/nouveau/compiler/nak/assign_regs.rs b/src/nouveau/compiler/nak/assign_regs.rs
+index bc444fb07a6c1958050353e7948ee3dc77483ba4..1a9a3be1735997f2c244319959d822a50f27cee5 100644
+--- a/src/nouveau/compiler/nak/assign_regs.rs
++++ b/src/nouveau/compiler/nak/assign_regs.rs
+@@ -1256,6 +1256,20 @@ impl AssignRegsBlock {
+ 
+                 None
+             }
++            Op::TtuOpBundle(_) => {
++                // The TTU reads the stores' registers while the session runs
++                // and no wait may come inside it, so no destination may take
++                // a source's register: they are freed only afterwards.
++                let none = KillSet::new();
++                for file in self.ra.values_mut() {
++                    instr_assign_regs_file(
++                        &mut instr, ip, sum, phi_webs, &none, pcopy, file,
++                    );
++                }
++                self.ra.free_killed(srcs_killed);
++                self.ra.free_killed(dsts_killed);
++                Some(instr)
++            }
+             _ => {
+                 for file in self.ra.values_mut() {
+                     instr_assign_regs_file(
 diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/nak/calc_instr_deps.rs
-index c89c3357686b87cd9aeb33be23e8725ca758e2ac..a8567178eac1d65cf50cf8bf9fc521724d8eefc4 100644
+index c89c3357686b87cd9aeb33be23e8725ca758e2ac..8ee06bab8dd0bba9e18d261d723fcb6326b3c463 100644
 --- a/src/nouveau/compiler/nak/calc_instr_deps.rs
 +++ b/src/nouveau/compiler/nak/calc_instr_deps.rs
-@@ -1043,7 +1043,12 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+@@ -173,6 +173,17 @@ impl DepGraph {
+         (rd, wr)
+     }
+ 
++    /// Gives an instruction the read and write deps of an earlier one, so
++    /// that both signal the same scoreboard (one TTU session).
++    pub fn share_instr(
++        &mut self,
++        block_idx: usize,
++        ip: usize,
++        deps: (usize, usize),
++    ) {
++        self.instr_deps.insert((block_idx, ip), deps);
++    }
++
+     pub fn add_signal(&mut self, dep: usize) {
+         self.active.insert(dep);
+     }
+@@ -646,8 +657,60 @@ fn assign_barriers(f: &mut Function, sm: &ShaderModelInfo) {
+     let mut uses = Box::new(RegTracker::new_with(&|| RegUse::None));
+     let mut deps = DepGraph::new();
+ 
++    // A TTU session (TTUOPEN up to TTULD.CLOSE) must not hold a single
++    // scoreboard wait after its TTUOPEN.  So the TTUOPEN waits for
++    // everything, all of a session's TTUSTs share one read scoreboard and
++    // all of its TTULDs one write scoreboard; register allocation keeps the
++    // loads' registers off the stores' (lower_ttu_op_bundle.rs).
++    let mut ttu_st: Option<(usize, usize)> = None;
++    let mut ttu_ld: Option<(usize, usize)> = None;
++
+     for (bi, b) in f.blocks.iter().enumerate() {
+         for (ip, instr) in b.instrs.iter().enumerate() {
++            if matches!(instr.op, Op::TtuOpen(_)) {
++                deps.add_barrier(bi, ip);
++                deps.add_instr(bi, ip);
++                ttu_st = None;
++                ttu_ld = None;
++                continue;
++            }
++            let shared = match &instr.op {
++                Op::TtuSt(_) => Some(&mut ttu_st),
++                Op::TtuLd(_) => Some(&mut ttu_ld),
++                _ => None,
++            };
++            if let Some(shared) = shared {
++                let mut waits = Vec::new();
++                uses.for_each_instr_pred_mut(instr, |u| {
++                    let u = u.clear_write();
++                    waits.extend_from_slice(u.deps());
++                });
++                let (rd, wr) = match *shared {
++                    Some(d) => {
++                        deps.share_instr(bi, ip, d);
++                        d
++                    }
++                    None => {
++                        let d = deps.add_instr(bi, ip);
++                        *shared = Some(d);
++                        d
++                    }
++                };
++                uses.for_each_instr_src_mut(instr, |_, u| {
++                    deps.add_signal(rd);
++                    let u = u.add_read(rd);
++                    waits.extend(u.deps().iter().filter(|d| **d != rd));
++                });
++                uses.for_each_instr_dst_mut(instr, |_, u| {
++                    deps.add_signal(wr);
++                    let u = u.set_write(wr);
++                    waits.extend(
++                        u.deps().iter().filter(|d| **d != rd && **d != wr),
++                    );
++                });
++                deps.add_waits(bi, ip, waits);
++                continue;
++            }
+             if instr.is_branch() {
+                 deps.add_barrier(bi, ip);
+             } else {
+@@ -722,6 +785,29 @@ fn assign_barriers(f: &mut Function, sm: &ShaderModelInfo) {
+             }
+ 
+             let (rd_dep, wr_dep) = deps.get_instr_deps(bi, ip);
++            if matches!(instr.op, Op::TtuSt(_) | Op::TtuLd(_)) {
++                // One shared scoreboard per kind in a TTU session.
++                let mut shared = |dep: usize, instr: &mut Instr, rd: bool| {
++                    if !deps.dep_is_waited_after(dep, bi, ip) {
++                        return;
++                    }
++                    let bar = bars.get_bar_for_dep(dep).unwrap_or_else(|| {
++                        let bar = bars
++                            .try_find_free_bar()
++                            .expect("TTUOPEN waits for every scoreboard");
++                        bars.set_bar_dep(bar, dep);
++                        bar
++                    });
++                    if rd {
++                        instr.deps.set_rd_bar(bar);
++                    } else {
++                        instr.deps.set_wr_bar(bar);
++                    }
++                };
++                shared(rd_dep, instr, true);
++                shared(wr_dep, instr, false);
++                continue;
++            }
+             if deps.dep_is_waited_after(rd_dep, bi, ip) {
+                 let rd_bar = bars.try_find_free_bar().unwrap_or_else(|| {
+                     let bar = bars.free_some_bar();
+@@ -1043,7 +1129,12 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
          } else if matches!(instr.op, Op::SrcBar(_)) {
              instr.op = Op::Nop(OpNop { label: None });
              [instr].into()
@@ -376,7 +527,7 @@ index c89c3357686b87cd9aeb33be23e8725ca758e2ac..a8567178eac1d65cf50cf8bf9fc52172
              // of 2 after every instruction which has an exec latency.  Perhaps
              // it has something to do with .yld?  In any case, the extra 2
 diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
-index e2da8a2549756f2b2fb7263aacc8ad29f93b5280..fc9f000c8833877b1ce3e7a5d70b866789d88073 100644
+index e2da8a2549756f2b2fb7263aacc8ad29f93b5280..66d4b8bf9909d68088cce9f0b19204df6771fd20 100644
 --- a/src/nouveau/compiler/nak/from_nir.rs
 +++ b/src/nouveau/compiler/nak/from_nir.rs
 @@ -42,6 +42,16 @@ fn init_info_from_nir(
@@ -404,7 +555,7 @@ index e2da8a2549756f2b2fb7263aacc8ad29f93b5280..fc9f000c8833877b1ce3e7a5d70b8667
          stage: match nir.info.stage() {
              MESA_SHADER_COMPUTE => {
                  ShaderStageInfo::Compute(ComputeShaderInfo {
-@@ -3365,6 +3376,44 @@ impl<'a> ShaderFromNir<'a> {
+@@ -3365,6 +3376,79 @@ impl<'a> ShaderFromNir<'a> {
                  });
                  self.set_dst(&intrin.def, dst);
              }
@@ -446,6 +597,41 @@ index e2da8a2549756f2b2fb7263aacc8ad29f93b5280..fc9f000c8833877b1ce3e7a5d70b8667
 +            nir_intrinsic_ttugo_nv => {
 +                b.push_op(OpTtuGo {});
 +            }
++            nir_intrinsic_ttu_op_bundle_nv => {
++                // One whole TTU session (lower_ttu_op_bundle.rs).
++                self.info.uses_ttu = true;
++                let gpr_srcs = std::array::from_fn(|i| {
++                    let data = self.get_ssa(srcs[i / 2].as_def());
++                    debug_assert_eq!(data.len(), 4);
++                    let c = (i % 2) * 2;
++                    Src::from(SSARef::from([data[c], data[c + 1]]))
++                });
++                let predicates = self.get_ssa(srcs[7].as_def());
++                debug_assert_eq!(predicates.len(), 8);
++                let pred_srcs = std::array::from_fn(|i| {
++                    Src::from(predicates[i])
++                });
++
++                let mut nir_dst = Vec::with_capacity(32);
++                let dsts = std::array::from_fn(|_| {
++                    let pair = b.alloc_ssa_vec(RegFile::GPR, 2);
++                    nir_dst.extend_from_slice(&pair[..]);
++                    Dst::from(pair)
++                });
++                // NIR has no vec12 of 64-bit values: four unused ones.
++                for _ in 12..16 {
++                    let u = b.alloc_ssa_vec(RegFile::GPR, 2);
++                    b.push_op(OpUndef { dst: u[0].into() });
++                    b.push_op(OpUndef { dst: u[1].into() });
++                    nir_dst.extend_from_slice(&u[..]);
++                }
++                b.push_op(OpTtuOpBundle {
++                    gpr_srcs,
++                    pred_srcs,
++                    dsts,
++                });
++                self.set_ssa(&intrin.def, nir_dst);
++            }
              nir_intrinsic_load_sample_id => {
                  let dst = b.alloc_ssa(RegFile::GPR);
                  b.push_op(OpPixLd {
@@ -462,10 +648,10 @@ index a2adf05edfd8de6714b775eb05126fc0db008f88..5a9045eb516802f9998e64e816a92c26
              io: ShaderIoInfo::None,
          };
 diff --git a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
-index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79feb161ba 100644
+index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..edc597affef5434649fb0214a6bc914b8d178ace 100644
 --- a/src/nouveau/compiler/nak/ir.rs
 +++ b/src/nouveau/compiler/nak/ir.rs
-@@ -7593,6 +7593,89 @@ impl DisplayOp for OpVote {
+@@ -7593,6 +7593,139 @@ impl DisplayOp for OpVote {
  }
  impl_display_for_op!(OpVote);
  
@@ -552,10 +738,60 @@ index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79
 +}
 +impl_display_for_op!(OpTtuMacroFuse);
 +
++/// One whole session with the ray tracing cores, kept as one op through
++/// scheduling and register allocation and expanded afterwards by
++/// lower_ttu_op_bundle into TTUOPEN.DUAL, the stores, TTUGO and the loads
++/// (after upstream Mesa MR 43624 for SM120). Nothing may come between those,
++/// so its destinations never share registers with its sources (see
++/// assign_regs) and calc_instr_deps puts every wait the session needs on its
++/// TTUOPEN.
++///
++/// `gpr_srcs` are 14 GPR pairs: slots 0x00, 0x04, 0x05, 0x08, 0x10, 0x18 and
++/// 0x19 (0x20 takes the 0x10 payload); `pred_srcs` say which of the eight
++/// stores run; `dsts` are the 12 GPR pairs of slots 0x38, 0x3c, 0x3d, 0x32,
++/// 0x31 and 0x30.
++#[repr(C)]
++#[derive(SrcsAsSlice)]
++pub struct OpTtuOpBundle {
++    #[src_type(GPR)]
++    pub gpr_srcs: [Src; 14],
++    #[src_type(Pred)]
++    pub pred_srcs: [Src; 8],
++    pub dsts: [Dst; 12],
++}
++
++impl DstsAsSlice for OpTtuOpBundle {
++    fn dsts_as_slice(&self) -> &[Dst] {
++        &self.dsts
++    }
++
++    fn dsts_as_mut_slice(&mut self) -> &mut [Dst] {
++        &mut self.dsts
++    }
++
++    fn dst_types(&self) -> DstTypeList {
++        DstTypeList::Uniform(DstType::Vec)
++    }
++}
++
++impl DisplayOp for OpTtuOpBundle {
++    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "ttu.bundle")?;
++        for src in &self.gpr_srcs {
++            write!(f, " {}", src)?;
++        }
++        for src in &self.pred_srcs {
++            write!(f, " {}", src)?;
++        }
++        Ok(())
++    }
++}
++impl_display_for_op!(OpTtuOpBundle);
++
  #[allow(dead_code)]
  #[derive(Copy, Clone)]
  pub enum MatchOp {
-@@ -8198,6 +8281,11 @@ pub enum Op {
+@@ -8198,6 +8331,12 @@ pub enum Op {
      PixLd(Box<OpPixLd>),
      S2R(Box<OpS2R>),
      Vote(Box<OpVote>),
@@ -564,23 +800,26 @@ index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79
 +    TtuLd(Box<OpTtuLd>),
 +    TtuGo(Box<OpTtuGo>),
 +    TtuMacroFuse(Box<OpTtuMacroFuse>),
++    TtuOpBundle(Box<OpTtuOpBundle>),
      Match(Box<OpMatch>),
      Undef(Box<OpUndef>),
      SrcBar(Box<OpSrcBar>),
-@@ -8388,6 +8476,12 @@ impl Op {
+@@ -8388,6 +8527,14 @@ impl Op {
              | Op::Nanosleep(_) => false,
              Op::Nop(_) | Op::Vote(_) => true,
  
 +            // TTU ops
-+            Op::TtuOpen(_) | Op::TtuSt(_) | Op::TtuLd(_) | Op::TtuGo(_) => {
-+                false
-+            }
++            Op::TtuOpen(_)
++            | Op::TtuSt(_)
++            | Op::TtuLd(_)
++            | Op::TtuGo(_)
++            | Op::TtuOpBundle(_) => false,
 +            Op::TtuMacroFuse(_) => true,
 +
              // Virtual ops
              Op::Undef(_)
              | Op::SrcBar(_)
-@@ -8573,6 +8667,11 @@ impl Op {
+@@ -8573,6 +8720,12 @@ impl Op {
              | Op::Match(_)
              | Op::Nop(_)
              | Op::Vote(_)
@@ -589,10 +828,11 @@ index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79
 +            | Op::TtuLd(_)
 +            | Op::TtuGo(_)
 +            | Op::TtuMacroFuse(_)
++            | Op::TtuOpBundle(_)
              | Op::Nanosleep(_) => false,
  
              // Virtual ops
-@@ -8964,7 +9063,12 @@ impl Instr {
+@@ -8964,7 +9117,12 @@ impl Instr {
              | Op::OutFinal(_)
              | Op::Isbewr(_)
              | Op::Nanosleep(_)
@@ -605,7 +845,7 @@ index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79
              Op::BMov(op) => !op.clear,
              _ => true,
          }
-@@ -9111,6 +9215,11 @@ impl Instr {
+@@ -9111,6 +9269,12 @@ impl Instr {
              | Op::S2R(_)
              | Op::Vote(_)
              | Op::Match(_)
@@ -614,10 +854,11 @@ index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79
 +            | Op::TtuLd(_)
 +            | Op::TtuGo(_)
 +            | Op::TtuMacroFuse(_)
++            | Op::TtuOpBundle(_)
              | Op::Undef(_)
              | Op::SrcBar(_)
              | Op::PhiSrcs(_)
-@@ -9625,6 +9734,7 @@ pub struct ShaderInfo {
+@@ -9625,6 +9789,7 @@ pub struct ShaderInfo {
      pub uses_global_mem: bool,
      pub writes_global_mem: bool,
      pub uses_fp64: bool,
@@ -626,18 +867,19 @@ index a3de98ac3457756cec3d7ef10ddfba6f4741cc8c..628add8c3e390431c3edc213c660ec79
      pub io: ShaderIoInfo,
  }
 diff --git a/src/nouveau/compiler/nak/lib.rs b/src/nouveau/compiler/nak/lib.rs
-index 5f7abd1b5789dbb5f48c434216f1eb8306352c01..6a3c9784fa1d248285fe7b3115ffdb6b70b42dc7 100644
+index 5f7abd1b5789dbb5f48c434216f1eb8306352c01..2f73552dfec3917818388a526b7c8ca3286307d8 100644
 --- a/src/nouveau/compiler/nak/lib.rs
 +++ b/src/nouveau/compiler/nak/lib.rs
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  // Copyright © 2023 Collabora, Ltd.
  // SPDX-License-Identifier: MIT
  
 +mod add_ttu_macrofuse_instrs;
++mod lower_ttu_op_bundle;
  mod api;
  mod assign_regs;
  mod builder;
-@@ -13,6 +14,7 @@ mod liveness;
+@@ -13,6 +15,7 @@ mod liveness;
  mod lower_copy_swap;
  mod lower_par_copies;
  mod opt_bar_prop;
@@ -645,6 +887,104 @@ index 5f7abd1b5789dbb5f48c434216f1eb8306352c01..6a3c9784fa1d248285fe7b3115ffdb6b
  mod opt_copy_prop;
  mod opt_crs;
  mod opt_dce;
+diff --git a/src/nouveau/compiler/nak/lower_ttu_op_bundle.rs b/src/nouveau/compiler/nak/lower_ttu_op_bundle.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c4f27dd7a322813fb3a57ad77093eb19283c098
+--- /dev/null
++++ b/src/nouveau/compiler/nak/lower_ttu_op_bundle.rs
+@@ -0,0 +1,92 @@
++// Copyright © 2026 SexOS contributors
++// SPDX-License-Identifier: MIT
++
++//! Expands a TTU bundle (one whole session with the ray tracing cores) into
++//! the instruction sequence that the RTX 3070 answers correctly (SexOS x17
++//! runs v621 to v644; the same sequence as upstream Mesa MR 43624 for SM120):
++//!
++//!   TTUOPEN.DUAL
++//!   @p0..p7 TTUST to slots 0x00, 0x04, 0x05, 0x08, 0x10, 0x18, 0x19, 0x20
++//!   TTUGO
++//!   TTULD from slots 0x38, 0x3c, 0x3d, 0x32, 0x31, then TTULD.CLOSE 0x30
++//!
++//! It runs after scheduling and register allocation, so no other
++//! instruction can land inside; add_ttu_macrofuse_instrs then puts the
++//! TTUMACROFUSE before the stores, and calc_instr_deps the waits on the
++//! TTUOPEN.
++
++use crate::ir::*;
++
++/// (slot, index of the source pair) for each store.
++const STORES: [(u16, usize); 8] = [
++    (0x00, 0),
++    (0x04, 1),
++    (0x05, 2),
++    (0x08, 3),
++    (0x10, 4),
++    (0x18, 5),
++    (0x19, 6),
++    (0x20, 4),
++];
++
++const LOADS: [u16; 6] = [0x38, 0x3c, 0x3d, 0x32, 0x31, 0x30];
++
++fn src_to_pred(src: &Src) -> Pred {
++    let (pred_ref, base_inv) = match &src.src_ref {
++        SrcRef::True => (PredRef::None, false),
++        SrcRef::False => (PredRef::None, true),
++        SrcRef::Reg(reg) => (PredRef::Reg(*reg), false),
++        _ => panic!("invalid TTU predicate"),
++    };
++    let modifier_inv = match src.src_mod {
++        SrcMod::None => false,
++        SrcMod::BNot => true,
++        _ => panic!("invalid TTU predicate modifier"),
++    };
++    Pred {
++        pred_ref,
++        pred_inv: base_inv ^ modifier_inv,
++    }
++}
++
++impl Shader<'_> {
++    pub fn lower_ttu_op_bundle(&mut self) {
++        self.map_instrs(|instr, _| {
++            let Op::TtuOpBundle(bundle) = instr.op else {
++                return [instr].into();
++            };
++            assert!(instr.pred.is_true());
++            let bundle = *bundle;
++
++            let mut out: Vec<Instr> = Vec::with_capacity(17);
++            out.push(Instr::new(OpTtuOpen { dual: true }));
++            for (k, (slot, pair)) in STORES.iter().enumerate() {
++                let pred = src_to_pred(&bundle.pred_srcs[k]);
++                if pred.is_false() {
++                    continue;
++                }
++                let mut st = Instr::new(OpTtuSt {
++                    srcs: [
++                        bundle.gpr_srcs[pair * 2].clone(),
++                        bundle.gpr_srcs[pair * 2 + 1].clone(),
++                    ],
++                    offset: slot * 16,
++                });
++                st.pred = pred;
++                out.push(st);
++            }
++            out.push(Instr::new(OpTtuGo {}));
++            for (k, slot) in LOADS.iter().enumerate() {
++                out.push(Instr::new(OpTtuLd {
++                    dsts: [
++                        bundle.dsts[k * 2].clone(),
++                        bundle.dsts[k * 2 + 1].clone(),
++                    ],
++                    offset: slot * 16,
++                    close: k == LOADS.len() - 1,
++                }));
++            }
++            out.into()
++        });
++    }
++}
 diff --git a/src/nouveau/compiler/nak/nvdisasm_tests.rs b/src/nouveau/compiler/nak/nvdisasm_tests.rs
 index 846a1f6bc2646ae45701ca0db1b1796bc1c54d2e..687a819dfb8866ef1fcd812a5feb2ed091d8ce23 100644
 --- a/src/nouveau/compiler/nak/nvdisasm_tests.rs
@@ -824,10 +1164,10 @@ index 0000000000000000000000000000000000000000..1b64b634a4cf66c474c65d3ae45e0ab6
 +    }
 +}
 diff --git a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
-index d1e5553120ba1c11dde78ad57c1e10bb0a93a448..9348298b625343a5a59cf9819a038d69ae9a02e6 100644
+index d1e5553120ba1c11dde78ad57c1e10bb0a93a448..220ef9c61800e7a273381c9c44de37172d860ef7 100644
 --- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
 +++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
-@@ -218,6 +218,14 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
+@@ -218,6 +218,15 @@ pub fn side_effect_type(op: &Op) -> SideEffect {
          | Op::Kill(_)
          | Op::S2R(_)
          | Op::Nanosleep(_) => SideEffect::Barrier,
@@ -838,29 +1178,38 @@ index d1e5553120ba1c11dde78ad57c1e10bb0a93a448..9348298b625343a5a59cf9819a038d69
 +        | Op::TtuSt(_)
 +        | Op::TtuLd(_)
 +        | Op::TtuGo(_)
-+        | Op::TtuMacroFuse(_) => SideEffect::Barrier,
++        | Op::TtuMacroFuse(_)
++        | Op::TtuOpBundle(_) => SideEffect::Barrier,
          Op::PixLd(_) | Op::Vote(_) | Op::Match(_) => SideEffect::None,
          Op::Nop(OpNop { label, .. }) => {
              if label.is_none() {
-@@ -338,6 +346,9 @@ pub fn estimate_variable_latency(sm: &ShaderModelInfo, op: &Op) -> u32 {
+@@ -338,6 +347,13 @@ pub fn estimate_variable_latency(sm: &ShaderModelInfo, op: &Op) -> u32 {
          | Op::S2R(_)
          | Op::Match(_) => 16,
  
 +        // GUESS: like a texture fetch or a little more
-+        Op::TtuOpen(_) | Op::TtuSt(_) | Op::TtuLd(_) | Op::TtuGo(_) => 32,
++        Op::TtuOpen(_)
++        | Op::TtuSt(_)
++        | Op::TtuLd(_)
++        | Op::TtuGo(_)
++        | Op::TtuOpBundle(_) => 32,
 +
          Op::Hmma(_) | Op::Imma(_) => 22,
  
          _ => panic!("Unknown variable latency op {op}"),
 diff --git a/src/nouveau/compiler/nak/sm120_instr_latencies.rs b/src/nouveau/compiler/nak/sm120_instr_latencies.rs
-index 4c5a67f84f4013b6e0643a3e73d6c3defc51b5e3..35735a4f4e4f2a7585c549656b935864d3cdc6f6 100644
+index 4c5a67f84f4013b6e0643a3e73d6c3defc51b5e3..745069767131a23a9c4e31c99b9ad6ba21c6d886 100644
 --- a/src/nouveau/compiler/nak/sm120_instr_latencies.rs
 +++ b/src/nouveau/compiler/nak/sm120_instr_latencies.rs
-@@ -100,6 +100,10 @@ fn op_reg_latency(op: &Op, reader: bool, op_reg_idx: usize) -> RegLatencySM100 {
+@@ -100,6 +100,14 @@ fn op_reg_latency(op: &Op, reader: bool, op_reg_idx: usize) -> RegLatencySM100 {
          Op::PLop3(_) => Alu,
          Op::Prmt(_) => Alu,
          Op::Nop(_) => Disp64,
-+        Op::TtuOpen(_) | Op::TtuSt(_) | Op::TtuLd(_) | Op::TtuGo(_) => {
++        Op::TtuOpen(_)
++        | Op::TtuSt(_)
++        | Op::TtuLd(_)
++        | Op::TtuGo(_)
++        | Op::TtuOpBundle(_) => {
 +            Decoupled
 +        }
 +        Op::TtuMacroFuse(_) => Disp64,
@@ -883,7 +1232,7 @@ index 24d70b0bed279cfedce0c279533d8695b3b838b9..f25667dffc3ff582d7e91e737983a934
          }
      }
 diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/sm70_encode.rs
-index c452c39fba3c2cd3232055fdbf1188abae6f87f7..009e5ee05b055dd5f0cd49cd0f71c7fdf2b132e3 100644
+index c452c39fba3c2cd3232055fdbf1188abae6f87f7..97156bfd373327b31f378e51b4466455cb73aa2c 100644
 --- a/src/nouveau/compiler/nak/sm70_encode.rs
 +++ b/src/nouveau/compiler/nak/sm70_encode.rs
 @@ -24,6 +24,63 @@ struct SM70Encoder<'a> {
@@ -971,7 +1320,7 @@ index c452c39fba3c2cd3232055fdbf1188abae6f87f7..009e5ee05b055dd5f0cd49cd0f71c7fd
              RegFile::UGPR => self.set_ureg(range.start, reg.reg),
              _ => panic!("Invalid ALU src register file"),
          }
-@@ -4691,6 +4760,77 @@ impl SM70Op for OpNanosleep {
+@@ -4691,6 +4760,89 @@ impl SM70Op for OpNanosleep {
      }
  }
  
@@ -1035,6 +1384,18 @@ index c452c39fba3c2cd3232055fdbf1188abae6f87f7..009e5ee05b055dd5f0cd49cd0f71c7fd
 +    }
 +}
 +
++impl SM70Op for OpTtuOpBundle {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        for src in &mut self.gpr_srcs {
++            b.copy_src_if_uniform(src);
++        }
++    }
++
++    fn encode(&self, _e: &mut SM70Encoder<'_>) {
++        panic!("lower_ttu_op_bundle expands TTU bundles before encoding");
++    }
++}
++
 +impl SM70Op for OpTtuMacroFuse {
 +    fn legalize(&mut self, _b: &mut LegalizeBuilder) {
 +        // Nothing to do
@@ -1049,7 +1410,7 @@ index c452c39fba3c2cd3232055fdbf1188abae6f87f7..009e5ee05b055dd5f0cd49cd0f71c7fd
  macro_rules! sm70_op_match {
      ($op: expr, |$x: ident| $y: expr) => {
          match $op {
-@@ -4782,6 +4922,11 @@ macro_rules! sm70_op_match {
+@@ -4782,6 +4934,12 @@ macro_rules! sm70_op_match {
              Op::Out($x) => $y,
              Op::OutFinal($x) => $y,
              Op::Vote($x) => $y,
@@ -1058,10 +1419,11 @@ index c452c39fba3c2cd3232055fdbf1188abae6f87f7..009e5ee05b055dd5f0cd49cd0f71c7fd
 +            Op::TtuLd($x) => $y,
 +            Op::TtuGo($x) => $y,
 +            Op::TtuMacroFuse($x) => $y,
++            Op::TtuOpBundle($x) => $y,
              Op::Match($x) => $y,
              Op::Hmma($x) => $y,
              Op::Imma($x) => $y,
-@@ -4827,18 +4972,32 @@ pub fn encode_sm70_shader(sm: &ShaderModel70, s: &Shader<'_>) -> Vec<u32> {
+@@ -4827,18 +4985,32 @@ pub fn encode_sm70_shader(sm: &ShaderModel70, s: &Shader<'_>) -> Vec<u32> {
          }
      }
  
@@ -1096,14 +1458,18 @@ index c452c39fba3c2cd3232055fdbf1188abae6f87f7..009e5ee05b055dd5f0cd49cd0f71c7fd
          }
      }
 diff --git a/src/nouveau/compiler/nak/sm75_instr_latencies.rs b/src/nouveau/compiler/nak/sm75_instr_latencies.rs
-index f14eefd6ab0a9e28a2ba0c4ddf55389d393fb5b8..acba2cf1abf901dbceeee1033471cef72d4268fd 100644
+index f14eefd6ab0a9e28a2ba0c4ddf55389d393fb5b8..55ec9b41997d4ca1786119a29f4284f26a3a6f5f 100644
 --- a/src/nouveau/compiler/nak/sm75_instr_latencies.rs
 +++ b/src/nouveau/compiler/nak/sm75_instr_latencies.rs
-@@ -129,6 +129,10 @@ impl RegLatencySM75 {
+@@ -129,6 +129,14 @@ impl RegLatencySM75 {
              Op::PLop3(_) => CoupledAlu,
              Op::Prmt(_) => CoupledAlu,
              Op::Nop(_) => CoupledDisp,
-+            Op::TtuOpen(_) | Op::TtuSt(_) | Op::TtuLd(_) | Op::TtuGo(_) => {
++            Op::TtuOpen(_)
++            | Op::TtuSt(_)
++            | Op::TtuLd(_)
++            | Op::TtuGo(_)
++            | Op::TtuOpBundle(_) => {
 +                Decoupled
 +            }
 +            Op::TtuMacroFuse(_) => CoupledDisp,
@@ -1111,14 +1477,18 @@ index f14eefd6ab0a9e28a2ba0c4ddf55389d393fb5b8..acba2cf1abf901dbceeee1033471cef7
              Op::Match(_) => Decoupled,
              Op::S2R(_) => Decoupled,
 diff --git a/src/nouveau/compiler/nak/sm80_instr_latencies.rs b/src/nouveau/compiler/nak/sm80_instr_latencies.rs
-index 1cfc1ba27b0d5c29c470f8f4b6e4b345f0159c25..f5d63a6e5b90c06762b0d0e856c328328411ddc3 100644
+index 1cfc1ba27b0d5c29c470f8f4b6e4b345f0159c25..40364fca977b4cbf19ed5374b182e267a46c0b3d 100644
 --- a/src/nouveau/compiler/nak/sm80_instr_latencies.rs
 +++ b/src/nouveau/compiler/nak/sm80_instr_latencies.rs
-@@ -173,6 +173,10 @@ impl RegLatencySM80 {
+@@ -173,6 +173,14 @@ impl RegLatencySM80 {
              Op::PLop3(_) => CoupledAlu,
              Op::Prmt(_) => CoupledAlu,
              Op::Nop(_) => CoupledDisp64,
-+            Op::TtuOpen(_) | Op::TtuSt(_) | Op::TtuLd(_) | Op::TtuGo(_) => {
++            Op::TtuOpen(_)
++            | Op::TtuSt(_)
++            | Op::TtuLd(_)
++            | Op::TtuGo(_)
++            | Op::TtuOpBundle(_) => {
 +                Decoupled
 +            }
 +            Op::TtuMacroFuse(_) => CoupledDisp64,
@@ -1287,10 +1657,10 @@ index 0000000000000000000000000000000000000000..b60889ea7e94f83d16436154d970a590
 +}
 diff --git a/src/nouveau/vulkan/bvh/encode.comp b/src/nouveau/vulkan/bvh/encode.comp
 new file mode 100644
-index 0000000000000000000000000000000000000000..39f142153c51859241086e6ecdae2a639a7b2262
+index 0000000000000000000000000000000000000000..cc57027702fc65defaa8f99172c32b5bf2bc664e
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/encode.comp
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,175 @@
 +/*
 + * Copyright © 2022 Konstantin Seurer
 + * Copyright © 2026 SexOS contributors
@@ -1431,6 +1801,8 @@ index 0000000000000000000000000000000000000000..39f142153c51859241086e6ecdae2a63
 +
 +   vk_aabb bounds[2];
 +   uint32_t children[2];
++   /* For ttu_encode.comp: the TTU node slot of each internal child. */
++   uint32_t ttu_nodes = 0;
 +   for (uint32_t i = 0; i < 2; ++i) {
 +      uint32_t child = src.children[i];
 +      if (child == VK_BVH_INVALID_NODE) {
@@ -1447,6 +1819,11 @@ index 0000000000000000000000000000000000000000..39f142153c51859241086e6ecdae2a63
 +         uint32_t child_ir_index = (offset - leaves_size) / SIZEOF(vk_ir_box_node);
 +         uint32_t slot = internal_count - 1 - child_ir_index;
 +         children[i] = (NVK_BVH_ROOT_NODE_OFFSET + slot * NVK_BVH_BOX_NODE_SIZE) | nvk_bvh_node_internal;
++         if (args.ttu_offset != 0) {
++            DEREF(REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, offset))).bvh_offset =
++               1 + 2 * id + ttu_nodes;
++            ttu_nodes++;
++         }
 +      } else {
 +         children[i] = encode_leaf(type, offset);
 +      }
@@ -1461,10 +1838,10 @@ index 0000000000000000000000000000000000000000..39f142153c51859241086e6ecdae2a63
 +}
 diff --git a/src/nouveau/vulkan/bvh/meson.build b/src/nouveau/vulkan/bvh/meson.build
 new file mode 100644
-index 0000000000000000000000000000000000000000..7304cc72c277d3784601eb0ebbaf7c2daa2f1e6f
+index 0000000000000000000000000000000000000000..82388e968e4f816f057170d8d9580a907478cde4
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/meson.build
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,40 @@
 +# Copyright © 2022 Konstantin Seurer
 +# Copyright © 2026 SexOS contributors
 +# SPDX-License-Identifier: MIT
@@ -1472,6 +1849,7 @@ index 0000000000000000000000000000000000000000..7304cc72c277d3784601eb0ebbaf7c2d
 +# source file, output name, defines
 +nvk_bvh_shaders = [
 +  ['encode.comp', 'encode', []],
++  ['ttu_encode.comp', 'ttu_encode', []],
 +  ['copy.comp', 'copy', []],
 +]
 +
@@ -1530,10 +1908,10 @@ index 0000000000000000000000000000000000000000..ca3c41514ff7bda445d1e0ca7c2b6518
 +#endif
 diff --git a/src/nouveau/vulkan/bvh/nvk_build_interface.h b/src/nouveau/vulkan/bvh/nvk_build_interface.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..75f1faed0ed4c57ae2a63525518e3a455e0b6845
+index 0000000000000000000000000000000000000000..947e83a62589d47e31c69e088deeeeaceac582a7
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/nvk_build_interface.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,57 @@
 +/*
 + * Copyright © 2026 SexOS contributors
 + * SPDX-License-Identifier: MIT
@@ -1562,6 +1940,11 @@ index 0000000000000000000000000000000000000000..75f1faed0ed4c57ae2a63525518e3a45
 +   /* Byte offset of the first leaf in the destination. */
 +   uint32_t leaf_offset;
 +   uint32_t leaf_size;
++   /* The ray tracing cores' tree (bvh/ttu_encode.comp): where its root node
++    * and its leaves start, in bytes from output_as; ttu_offset 0 = none.
++    */
++   uint32_t ttu_offset;
++   uint32_t ttu_leaf_offset;
 +};
 +
 +struct nvk_header_args {
@@ -1588,10 +1971,10 @@ index 0000000000000000000000000000000000000000..75f1faed0ed4c57ae2a63525518e3a45
 +#endif
 diff --git a/src/nouveau/vulkan/bvh/nvk_bvh.h b/src/nouveau/vulkan/bvh/nvk_bvh.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3124c31f5ff3a4a05e271446bed5ce519b6a9f7a
+index 0000000000000000000000000000000000000000..5795536aa5d0ba5008f83a118f6a193529cd3691
 --- /dev/null
 +++ b/src/nouveau/vulkan/bvh/nvk_bvh.h
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,149 @@
 +/*
 + * Copyright © 2021 Google
 + * Copyright © 2023 Valve Corporation
@@ -1684,7 +2067,11 @@ index 0000000000000000000000000000000000000000..3124c31f5ff3a4a05e271446bed5ce51
 +   /* Dispatch for copy.comp: local size 64, 8 bytes per invocation per step. */
 +   uint32_t copy_dispatch_size[3];
 +   uint32_t leaf_size;
-+   uint32_t padding[2];
++   /* Byte offset of the ray tracing cores' root node (the TTU tree, see
++    * below), or 0 when this structure has none.
++    */
++   uint32_t ttu_offset;
++   uint32_t padding;
 +};
 +
 +#define NVK_BVH_HEADER_SIZE     80
@@ -1700,7 +2087,352 @@ index 0000000000000000000000000000000000000000..3124c31f5ff3a4a05e271446bed5ce51
 +
 +#define NVK_COPY_LOCAL_SIZE 64
 +
++/* The ray tracing cores' tree (NVK_RT_CORES=1), written after the software
++ * tree in the same structure by bvh/ttu_encode.comp. Its layout was worked out
++ * on an RTX 3070 (SexOS x17 runs v621 to v644) from the node layout Mesa
++ * published for Blackwell (MR 43624); see docs/handoff/ledger and the Bobbin
++ * tree writer (sex-satin rays.rs) that it follows.
++ *
++ * A node is 128 bytes: word 0 = kind | exponent x << 8 | y << 16 | z << 24,
++ * words 1-3 = where its boxes count from, word 4 = where its leaves start
++ * (bytes from the node; for box leaves an absolute address >> 3, with bits
++ * 35..51 in word 5), word 5 = its place in the parent's list << 28, word 6 =
++ * parent - this node and word 7 = first child node - this node (in nodes),
++ * then 12 children of 8 bytes: lo x, hi x, lo y, hi y, lo z, hi z, 0xff, what
++ * it is. A child box goes from start + lo * step to start + (hi + 1) * step,
++ * step = 2^(exponent - 135). Child nodes, and child leaves, come one after
++ * the other in the order of the node's list.
++ *
++ * NVK writes it as a binary tree: the box node in software slot k is TTU
++ * node slot(k), its internal children are TTU nodes 1 + 2k + i (i counting
++ * internal children only), so siblings sit next to each other; its leaves
++ * are leaf slots 2k + i. Slot(0) = 0.
++ */
++#define NVK_TTU_NODE_SIZE        128
++#define NVK_TTU_KIND_TRIANGLES   0x60
++#define NVK_TTU_KIND_INSTANCES   0xa0
++#define NVK_TTU_KIND_BOXES       0x00
++#define NVK_TTU_CHILD_NODE       0x00
++#define NVK_TTU_CHILD_TRIANGLE   0x01
++#define NVK_TTU_CHILD_LEAF       0x41
++#define NVK_TTU_TRIANGLE_SIZE    128
++#define NVK_TTU_INSTANCE_SIZE    64
++#define NVK_TTU_BOX_SIZE         8
++/* Triangle block word 31: how wide a packed corner's fields are (32). */
++#define NVK_TTU_TRIANGLE_FORMAT  0x20007fffu
++/* Instance leaf: the top byte of the root address's high word. */
++#define NVK_TTU_INSTANCE_ROOT_TAG 0x14000000u
++
 +#endif
+diff --git a/src/nouveau/vulkan/bvh/ttu_encode.comp b/src/nouveau/vulkan/bvh/ttu_encode.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..748c9a7343ec512c5a1ee4a88edf3b86d9715eae
+--- /dev/null
++++ b/src/nouveau/vulkan/bvh/ttu_encode.comp
+@@ -0,0 +1,303 @@
++/*
++ * Copyright © 2026 SexOS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * IR BVH -> the ray tracing cores' tree (NVK_RT_CORES=1; layout in nvk_bvh.h).
++ * Runs after encode.comp, which wrote the software tree and, in each internal
++ * IR child's bvh_offset, the TTU node slot that its parent gave it. One
++ * invocation per IR internal node, as in encode.comp: software slot id.
++ *
++ * Every word is written by exactly one invocation: a node's own words by its
++ * invocation, except words 5 (place in the parent's list) and 6 (parent),
++ * which its parent writes.
++ */
++
++#version 460
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#define VK_USED_BUILD_FLAGS (0)
++#include "nvk_build_interface.h"
++
++layout(push_constant) uniform CONSTS {
++   nvk_encode_args args;
++};
++
++uint32_t
++ir_leaf_size()
++{
++   switch (args.geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
++      return SIZEOF(vk_ir_triangle_node);
++   case VK_GEOMETRY_TYPE_AABBS_KHR:
++      return SIZEOF(vk_ir_aabb_node);
++   default:
++      return SIZEOF(vk_ir_instance_node);
++   }
++}
++
++uint32_t
++node_kind()
++{
++   switch (args.geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
++      return NVK_TTU_KIND_TRIANGLES;
++   case VK_GEOMETRY_TYPE_AABBS_KHR:
++      return NVK_TTU_KIND_BOXES;
++   default:
++      return NVK_TTU_KIND_INSTANCES;
++   }
++}
++
++uint32_t
++ttu_leaf_size()
++{
++   switch (args.geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
++      return NVK_TTU_TRIANGLE_SIZE;
++   case VK_GEOMETRY_TYPE_AABBS_KHR:
++      return NVK_TTU_BOX_SIZE;
++   default:
++      return NVK_TTU_INSTANCE_SIZE;
++   }
++}
++
++void
++store(uint64_t addr, uint32_t word, uint32_t value)
++{
++   DEREF(REF(uint32_t)(OFFSET(addr, word * 4))) = value;
++}
++
++uint64_t
++node_addr(uint32_t slot)
++{
++   return OFFSET(args.output_as, args.ttu_offset + slot * NVK_TTU_NODE_SIZE);
++}
++
++/* Where the leaves of software slot id start. */
++uint64_t
++leaves_addr(uint32_t id)
++{
++   return OFFSET(args.output_as, args.ttu_leaf_offset + id * 2 * ttu_leaf_size());
++}
++
++/* Word 5 of a node: its place, and for box leaves the high bits of the
++ * address of its list of boxes.
++ */
++uint32_t
++place_word(uint32_t place, uint32_t id)
++{
++   uint32_t w = place << 28;
++   if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
++      w |= uint32_t(leaves_addr(id) >> 35) & 0x1ffffu;
++   return w;
++}
++
++/* Box coordinates along one axis of a node: start and exponent. */
++float
++step_of(uint32_t exponent)
++{
++   /* 2^(exponent - 135); exponents below 9 would be subnormal steps. */
++   return exp2(float(int(exponent) - 135));
++}
++
++uint32_t
++exponent_over(float lo, float hi)
++{
++   float wide = max(hi - lo, 0.0);
++   for (uint32_t e = 1; e < 255; e++) {
++      if (step_of(e) * 255.0 >= wide)
++         return e;
++   }
++   return 255;
++}
++
++/* Steps rounded outward: the box always holds [mn, mx]. */
++uvec2
++steps(float start, uint32_t exponent, float mn, float mx)
++{
++   float step = step_of(exponent);
++   float a = (mn - start) / step;
++   float b = (mx - start) / step;
++   /* (x - start) and the division may each round inward by half an ulp. */
++   a = a - abs(a) * (1.0 / 1048576.0) - 1.0 / 1048576.0;
++   b = b + abs(b) * (1.0 / 1048576.0) + 1.0 / 1048576.0;
++   int lo = int(floor(a));
++   int hi = int(ceil(b)) - 1;
++   lo = clamp(lo, 0, 255);
++   hi = clamp(max(hi, lo), 0, 255);
++   return uvec2(lo, hi);
++}
++
++void
++write_triangle_leaf(uint64_t dst, uint32_t src_offset)
++{
++   vk_ir_triangle_node src =
++      DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, src_offset)));
++   uint32_t index = src_offset / ir_leaf_size();
++   for (uint32_t v = 0; v < 3; v++) {
++      for (uint32_t c = 0; c < 3; c++)
++         store(dst, v * 3 + c, floatBitsToUint(src.coords[v][c]));
++   }
++   for (uint32_t w = 9; w < 30; w++)
++      store(dst, w, 0);
++   store(dst, 30, 0x80000000u | (index & 0x0fffffffu));
++   store(dst, 31, NVK_TTU_TRIANGLE_FORMAT);
++}
++
++void
++write_instance_leaf(uint64_t dst, uint32_t src_offset)
++{
++   uint32_t index = src_offset / ir_leaf_size();
++   vk_ir_instance_node src =
++      DEREF(REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, src_offset)));
++
++   uint64_t root = 0;
++   if (src.base_ptr != 0) {
++      uint32_t ttu = DEREF(REF(nvk_bvh_header)(src.base_ptr)).ttu_offset;
++      if (ttu != 0)
++         root = src.base_ptr + ttu;
++   }
++
++   store(dst, 0, 0);
++   store(dst, 1, index + 1);
++   store(dst, 2, uint32_t(root));
++   store(dst, 3, uint32_t(root >> 32) | (root != 0 ? NVK_TTU_INSTANCE_ROOT_TAG : 0));
++
++   /* World to object, as encode.comp wrote it to the software leaf. */
++   uint64_t sw = OFFSET(args.output_as, args.leaf_offset + index * args.leaf_size);
++   for (uint32_t w = 0; w < 12; w++) {
++      store(dst, 4 + w,
++            DEREF(REF(uint32_t)(OFFSET(sw, 16 + w * 4))));
++   }
++}
++
++void
++write_box_leaf(uint64_t dst, uint32_t src_offset)
++{
++   store(dst, 0, src_offset / ir_leaf_size());
++   store(dst, 1, 0);
++}
++
++void
++write_empty_root()
++{
++   uint64_t n = node_addr(0);
++   store(n, 0, node_kind());
++   for (uint32_t w = 1; w < 32; w++)
++      store(n, w, 0);
++   store(n, 5, 15u << 28);
++   store(n, 7, 1);
++}
++
++void
++main()
++{
++   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
++   uint32_t id = gl_GlobalInvocationID.x;
++
++   if (internal_count == 0) {
++      if (id == 0)
++         write_empty_root();
++      return;
++   }
++
++   if (id >= internal_count)
++      return;
++
++   uint32_t ir_index = internal_count - 1 - id;
++   uint32_t leaves_size = args.leaf_node_count * ir_leaf_size();
++   REF(vk_ir_box_node) src_node =
++      REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, leaves_size + ir_index * SIZEOF(vk_ir_box_node)));
++   vk_ir_box_node src = DEREF(src_node);
++
++   uint32_t slot = id == 0 ? 0 : src.bvh_offset;
++   uint64_t n = node_addr(slot);
++   uint64_t leaves = leaves_addr(id);
++
++   /* The node's frame: the union of its children. */
++   vec3 lo = vec3(uintBitsToFloat(0x7f800000u));
++   vec3 hi = vec3(uintBitsToFloat(0xff800000u));
++   vk_aabb bounds[2];
++   bool valid[2];
++   for (uint32_t i = 0; i < 2; i++) {
++      valid[i] = src.children[i] != VK_BVH_INVALID_NODE;
++      if (!valid[i])
++         continue;
++      bounds[i] = DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh,
++                                               ir_id_to_offset(src.children[i])))).aabb;
++      lo = min(lo, bounds[i].min);
++      hi = max(hi, bounds[i].max);
++   }
++   if (!(valid[0] || valid[1])) {
++      lo = vec3(0.0);
++      hi = vec3(0.0);
++   }
++   lo = clamp(lo, vec3(-1e37), vec3(1e37));
++   hi = clamp(hi, vec3(-1e37), vec3(1e37));
++
++   uvec3 e = uvec3(exponent_over(lo.x, hi.x), exponent_over(lo.y, hi.y),
++                   exponent_over(lo.z, hi.z));
++
++   store(n, 0, node_kind() | e.x << 8 | e.y << 16 | e.z << 24);
++   store(n, 1, floatBitsToUint(lo.x));
++   store(n, 2, floatBitsToUint(lo.y));
++   store(n, 3, floatBitsToUint(lo.z));
++   if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
++      store(n, 4, uint32_t(leaves >> 3));
++   else
++      store(n, 4, uint32_t(leaves - n));
++   uint32_t first_child = 1 + 2 * id;
++   store(n, 7, first_child - slot);
++   if (id == 0) {
++      store(n, 5, place_word(15, 0));
++      store(n, 6, 0);
++   }
++
++   uint32_t k = 0, nodes = 0, leaf_count = 0;
++   for (uint32_t i = 0; i < 2; i++) {
++      if (!valid[i])
++         continue;
++
++      uint32_t child = src.children[i];
++      uint32_t type = ir_id_to_type(child);
++      uint32_t offset = ir_id_to_offset(child);
++
++      uvec2 qx = steps(lo.x, e.x, bounds[i].min.x, bounds[i].max.x);
++      uvec2 qy = steps(lo.y, e.y, bounds[i].min.y, bounds[i].max.y);
++      uvec2 qz = steps(lo.z, e.z, bounds[i].min.z, bounds[i].max.z);
++
++      uint32_t what;
++      if (type == vk_ir_node_internal) {
++         what = NVK_TTU_CHILD_NODE;
++         uint32_t child_slot = first_child + nodes;
++         uint32_t child_ir_index = (offset - leaves_size) / SIZEOF(vk_ir_box_node);
++         uint32_t child_id = internal_count - 1 - child_ir_index;
++         uint64_t c = node_addr(child_slot);
++         store(c, 5, place_word(k, child_id));
++         store(c, 6, slot - child_slot);
++         nodes++;
++      } else {
++         uint64_t dst = leaves + leaf_count * ttu_leaf_size();
++         if (type == vk_ir_node_triangle) {
++            what = NVK_TTU_CHILD_TRIANGLE;
++            write_triangle_leaf(dst, offset);
++         } else if (type == vk_ir_node_aabb) {
++            what = NVK_TTU_CHILD_LEAF;
++            write_box_leaf(dst, offset);
++         } else {
++            what = NVK_TTU_CHILD_LEAF;
++            write_instance_leaf(dst, offset);
++         }
++         leaf_count++;
++      }
++
++      store(n, 8 + 2 * k, qx.x | qx.y << 8 | qy.x << 16 | qy.y << 24);
++      store(n, 9 + 2 * k, qz.x | qz.y << 8 | 0xffu << 16 | what << 24);
++      k++;
++   }
++   for (; k < 12; k++) {
++      store(n, 8 + 2 * k, 0);
++      store(n, 9 + 2 * k, 0);
++   }
++}
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
 index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b607f5eb58 100644
 --- a/src/nouveau/vulkan/meson.build
@@ -1853,10 +2585,10 @@ index 029ecbd0663fb875738194ccbdcefb6e10f4b7d7..9ca9415bbe71427c20c7c28a6ef0a2b6
    'vulkan_nouveau',
    link_whole : [libnvk],
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
-index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d7148cb28df 100644
+index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..e34a82962469687966045474b92484394227c3bf 100644
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -1,9 +1,473 @@
+@@ -1,9 +1,541 @@
  /*
 - * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
 + * Copyright © 2024 Valve Corporation
@@ -1887,6 +2619,10 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +#include "bvh/encode.spv.h"
 +};
 +
++static const uint32_t ttu_encode_spv[] = {
++#include "bvh/ttu_encode.spv.h"
++};
++
 +static const uint32_t copy_spv[] = {
 +#include "bvh/copy.spv.h"
 +};
@@ -1901,12 +2637,15 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +struct nvk_bvh_layout {
 +   uint32_t leaf_offset;
 +   uint32_t leaf_size;
++   /* The ray tracing cores' tree, when NVK_RT_CORES=1 (else 0). */
++   uint32_t ttu_offset;
++   uint32_t ttu_leaf_offset;
 +   uint64_t size;
 +};
 +
 +static void
 +nvk_get_bvh_layout(VkGeometryTypeKHR geometry_type, uint32_t leaf_count,
-+                   struct nvk_bvh_layout *layout)
++                   bool rt_cores, struct nvk_bvh_layout *layout)
 +{
 +   /* An empty build still gets one (empty) root node. */
 +   uint32_t internal_count = MAX2(leaf_count, 2) - 1;
@@ -1928,6 +2667,31 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +   layout->leaf_offset = NVK_BVH_ROOT_NODE_OFFSET +
 +                         internal_count * NVK_BVH_BOX_NODE_SIZE;
 +   layout->size = layout->leaf_offset + (uint64_t)leaf_count * layout->leaf_size;
++   layout->ttu_offset = 0;
++   layout->ttu_leaf_offset = 0;
++   if (!rt_cores)
++      return;
++
++   /* After the software tree: 1 + 2 * internal_count node slots (see
++    * nvk_bvh.h), then two leaf slots per internal node.
++    */
++   uint32_t ttu_leaf_size;
++   switch (geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
++      ttu_leaf_size = NVK_TTU_TRIANGLE_SIZE;
++      break;
++   case VK_GEOMETRY_TYPE_AABBS_KHR:
++      ttu_leaf_size = NVK_TTU_BOX_SIZE;
++      break;
++   default:
++      ttu_leaf_size = NVK_TTU_INSTANCE_SIZE;
++      break;
++   }
++   layout->ttu_offset = align64(layout->size, NVK_TTU_NODE_SIZE);
++   layout->ttu_leaf_offset = layout->ttu_offset +
++      (1 + 2 * internal_count) * NVK_TTU_NODE_SIZE;
++   layout->size = align64(layout->ttu_leaf_offset +
++                          (uint64_t)internal_count * 2 * ttu_leaf_size, 8);
 +}
 +
 +/* Our BVH format version mixed into the driver UUID. */
@@ -1935,10 +2699,12 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +nvk_get_rt_uuid(const struct nvk_physical_device *pdev,
 +                uint8_t uuid[VK_UUID_SIZE])
 +{
++   /* Structures with the ray tracing cores' tree are another format. */
 +   static const char tag[VK_UUID_SIZE] = "nvk-bvh-binary-1";
++   static const char ttu_tag[VK_UUID_SIZE] = "nvk-bvh-bin+ttu1";
 +   memcpy(uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
 +   for (unsigned i = 0; i < VK_UUID_SIZE; i++)
-+      uuid[i] ^= (uint8_t)tag[i];
++      uuid[i] ^= (uint8_t)(pdev->rt_cores ? ttu_tag[i] : tag[i]);
 +}
 +
 +static VkResult
@@ -2034,14 +2800,17 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +                const struct vk_acceleration_structure_build_state *state)
 +{
 +   struct nvk_bvh_layout layout;
++   VK_FROM_HANDLE(nvk_device, dev, device);
 +   nvk_get_bvh_layout(vk_get_as_geometry_type(state->build_info),
-+                      state->leaf_node_count, &layout);
++                      state->leaf_node_count,
++                      nvk_device_physical(dev)->rt_cores, &layout);
 +   return layout.size;
 +}
 +
 +static void
 +nvk_encode_one(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
-+               const struct vk_acceleration_structure_build_state *state)
++               const struct vk_acceleration_structure_build_state *state,
++               bool ttu_pass)
 +{
 +   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
 +   VK_FROM_HANDLE(vk_acceleration_structure, dst,
@@ -2058,7 +2827,8 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +
 +   VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(state->build_info);
 +   struct nvk_bvh_layout bvh_layout;
-+   nvk_get_bvh_layout(geometry_type, leaf_count, &bvh_layout);
++   nvk_get_bvh_layout(geometry_type, leaf_count,
++                      nvk_device_physical(dev)->rt_cores, &bvh_layout);
 +
 +   VkDeviceAddress as_addr = vk_acceleration_structure_get_va(dst);
 +   const struct nvk_encode_args args = {
@@ -2069,6 +2839,8 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +      .geometry_type = geometry_type,
 +      .leaf_offset = bvh_layout.leaf_offset,
 +      .leaf_size = bvh_layout.leaf_size,
++      .ttu_offset = bvh_layout.ttu_offset,
++      .ttu_leaf_offset = bvh_layout.ttu_leaf_offset,
 +   };
 +   nvk_push_args(commandBuffer, layout, &args, sizeof(args));
 +
@@ -2079,6 +2851,10 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +   uint32_t invocations = MAX2(leaf_count, 2) - 1;
 +   dev->vk.dispatch_table.CmdDispatch(commandBuffer,
 +                                      DIV_ROUND_UP(invocations, 64), 1, 1);
++
++   /* The TTU pass needs only the node; the header comes with the first. */
++   if (ttu_pass)
++      return;
 +
 +   /* Everything else in the header is known now. The encoder writes only
 +    * the bounds (bytes 0..23); the rest comes from the copy engine.
@@ -2098,6 +2874,7 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +         DIV_ROUND_UP(bvh_layout.size, 8 * NVK_COPY_LOCAL_SIZE), 1, 1,
 +      },
 +      .leaf_size = bvh_layout.leaf_size,
++      .ttu_offset = bvh_layout.ttu_offset,
 +   };
 +
 +   const size_t base = offsetof(struct nvk_bvh_header, instance_count);
@@ -2136,7 +2913,30 @@ index dba1c1f33767d598aff38908e8a1fd1e9c685f9e..a9aa3aed137fceba9aa86e09a0426d71
 +                                          VK_PIPELINE_BIND_POINT_COMPUTE,
 +                                          pipeline);
 +   for (uint32_t i = 0; i < build_count; i++)
-+      nvk_encode_one(commandBuffer, layout, &states[i]);
++      nvk_encode_one(commandBuffer, layout, &states[i], false);
++
++   if (!nvk_device_physical(dev)->rt_cores)
++      return;
++
++   /* The ray tracing cores' tree reads the software leaves and the TTU node
++    * slots that encode.comp left in the IR, so it waits for all of it.
++    */
++   result = get_pipeline_spv(dev, "nvk-bvh-ttu-encode", ttu_encode_spv,
++                             sizeof(ttu_encode_spv),
++                             sizeof(struct nvk_encode_args),
++                             &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
++
++   dev->vk.dispatch_table.CmdBindPipeline(commandBuffer,
++                                          VK_PIPELINE_BIND_POINT_COMPUTE,
++                                          pipeline);
++   for (uint32_t i = 0; i < build_count; i++)
++      nvk_encode_one(commandBuffer, layout, &states[i], true);
 +}
 +
 +static const struct vk_acceleration_structure_build_ops nvk_build_ops = {
@@ -3241,10 +4041,10 @@ index 00b1f30fc412e5ed8619543349858064aa133754..b8cea52943d3d66cc4ead23ed87edb11
        /* The descriptor is just the handle.  NIR also needs an offset. */
 diff --git a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda705dbdd58
+index 0000000000000000000000000000000000000000..7704e55a88dfd335fca8953431ea3a1f73cb9d26
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
-@@ -0,0 +1,671 @@
+@@ -0,0 +1,1002 @@
 +/*
 + * Copyright © 2023 Valve Corporation
 + * SPDX-License-Identifier: MIT
@@ -3391,6 +4191,14 @@ index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda7
 +
 +   rq_variable *incomplete;
 +
++   /* NVK_RT_CORES: what the ray tracing cores go on with (slots 0x38, 0x3c
++    * and 0x3d of their last answer), whether no session has run yet, and
++    * how many have.
++    */
++   rq_variable *ttu_at[3];
++   rq_variable *ttu_first;
++   rq_variable *ttu_sessions;
++
 +   struct ray_query_intersection_vars closest;
 +   struct ray_query_intersection_vars candidate;
 +
@@ -3471,6 +4279,15 @@ index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda7
 +
 +   dst->incomplete =
 +      rq_variable_create(dst, shader, array_length, glsl_bool_type(), VAR_NAME("_incomplete"));
++
++   const struct glsl_type *uvec4_type = glsl_vector_type(GLSL_TYPE_UINT, 4);
++   dst->ttu_at[0] = rq_variable_create(dst, shader, array_length, uvec4_type, VAR_NAME("_ttu_at0"));
++   dst->ttu_at[1] = rq_variable_create(dst, shader, array_length, uvec4_type, VAR_NAME("_ttu_at1"));
++   dst->ttu_at[2] = rq_variable_create(dst, shader, array_length, uvec4_type, VAR_NAME("_ttu_at2"));
++   dst->ttu_first =
++      rq_variable_create(dst, shader, array_length, glsl_bool_type(), VAR_NAME("_ttu_first"));
++   dst->ttu_sessions =
++      rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_ttu_sessions"));
 +
 +   dst->closest = init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_closest"));
 +   dst->candidate =
@@ -3589,6 +4406,42 @@ index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda7
 +   rq_store_var(b, index, vars->trav.stack_base, nir_imm_int(b, -1), 0x1);
 +
 +   rq_store_var(b, index, vars->incomplete, nir_ine_imm(b, bvh_base, 0), 0x1);
++}
++
++/* NVK_RT_CORES: the cores start at the root of their own tree (nvk_bvh.h);
++ * a mask of zero meets nothing.
++ */
++static void
++lower_rq_initialize_ttu(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
++                        struct ray_query_vars *vars)
++{
++   lower_rq_initialize(b, index, instr, vars);
++
++   nir_def *bvh_base = instr->src[1].ssa;
++   nir_def *live = nir_iand(b, nir_ine_imm(b, bvh_base, 0),
++                            nir_ine_imm(b, nir_iand_imm(b, instr->src[3].ssa, 0xff), 0));
++   nir_def *zero = nir_imm_ivec4(b, 0, 0, 0, 0);
++
++   nir_def *at0;
++   nir_push_if(b, live);
++   {
++      nir_def *ttu_offset = nir_build_load_global(
++         b, 1, 32, nir_iadd_imm(b, bvh_base, offsetof(struct nvk_bvh_header, ttu_offset)));
++      nir_def *root = nir_iadd(b, bvh_base, nir_u2u64(b, ttu_offset));
++      nir_def *lo = nir_unpack_64_2x32_split_x(b, root);
++      nir_def *hi = nir_unpack_64_2x32_split_y(b, root);
++      at0 = nir_vec4(b, lo, nir_ior_imm(b, hi, 0x10000000u), nir_imm_int(b, 0),
++                     nir_imm_int(b, 0));
++   }
++   nir_pop_if(b, NULL);
++   at0 = nir_if_phi(b, at0, zero);
++
++   rq_store_var(b, index, vars->ttu_at[0], at0, 0xf);
++   rq_store_var(b, index, vars->ttu_at[1], zero, 0xf);
++   rq_store_var(b, index, vars->ttu_at[2], zero, 0xf);
++   rq_store_var(b, index, vars->ttu_first, nir_imm_true(b), 0x1);
++   rq_store_var(b, index, vars->ttu_sessions, nir_imm_int(b, 0), 0x1);
++   rq_store_var(b, index, vars->incomplete, live, 0x1);
 +}
 +
 +static nir_def *
@@ -3800,6 +4653,280 @@ index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda7
 +   return rq_load_var(b, index, vars->incomplete);
 +}
 +
++/* One session with the ray tracing cores (after the Bobbin walk that was
++ * proven on the x17, sex-satin rays.comp): the ray, then where to go on
++ * from, then the answer. Straight-line code: no wait may come between
++ * TTUOPEN and the last TTULD.
++ */
++static void
++ttu_session(nir_builder *b, nir_def *const in[4], nir_def *first, nir_def *const at[3],
++            nir_variable *const out[5])
++{
++   /* One bundle (lower_ttu_op_bundle.rs in NAK): written out only after
++    * register allocation and scheduling, so nothing lands inside it.
++    * Stores: 0x00 0x04 0x05 0x08, then 0x10 0x18 0x19 when going on, or
++    * 0x20 (from the 0x10 source) on the first session.
++    */
++   nir_def *not_first = nir_inot(b, first);
++   nir_def *t = nir_imm_true(b);
++   nir_def *preds[8] = { t, t, t, t, not_first, not_first, not_first, first };
++   nir_def *res = nir_ttu_op_bundle_nv(b, in[0], in[1], in[2], in[3], at[0], at[1], at[2],
++                                       nir_vec(b, preds, 8));
++   /* Loads, in bundle order: 0x38 0x3c 0x3d 0x32 0x31 0x30. */
++   static const unsigned load_of_out[5] = { 0, 1, 2, 3, 5 };
++   for (unsigned i = 0; i < 5; i++) {
++      unsigned k = load_of_out[i];
++      nir_def *lo = nir_unpack_64_2x32(b, nir_channel(b, res, 2 * k));
++      nir_def *hi = nir_unpack_64_2x32(b, nir_channel(b, res, 2 * k + 1));
++      nir_store_var(b, out[i], nir_vec4(b, nir_channel(b, lo, 0), nir_channel(b, lo, 1),
++                                        nir_channel(b, hi, 0), nir_channel(b, hi, 1)),
++                    0xf);
++   }
++}
++
++/* Whether a hit is opaque: as nvk_nir_ray_tracing.c decides it. */
++static nir_def *
++ttu_hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags, nir_def *flags,
++                  nir_def *geometry_id_and_flags)
++{
++   nir_def *opaque = nir_uge_imm(b, nir_ior(b, geometry_id_and_flags, sbt_offset_and_flags),
++                                 NVK_INSTANCE_FORCE_OPAQUE | NVK_INSTANCE_NO_FORCE_NOT_OPAQUE);
++   opaque = nir_bcsel(b, nir_test_mask(b, flags, SpvRayFlagsOpaqueKHRMask), nir_imm_true(b),
++                      opaque);
++   opaque = nir_bcsel(b, nir_test_mask(b, flags, SpvRayFlagsNoOpaqueKHRMask), nir_imm_false(b),
++                      opaque);
++   return opaque;
++}
++
++static nir_def *
++ttu_flag_clear(nir_builder *b, nir_def *flags, uint32_t mask)
++{
++   return nir_ieq_imm(b, nir_iand_imm(b, flags, mask), 0);
++}
++
++/* NVK_RT_CORES: rayQueryProceed on the ray tracing cores. The cores hand
++ * every triangle and every box of the tree to the shader (mode 0x02), and
++ * this decides with the software tree's leaves, as nvk_build_ray_traversal
++ * does: opacity, faces, culling flags and instance masks.
++ */
++static nir_def *
++lower_rq_proceed_ttu(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
++{
++   const struct glsl_type *uvec4_type = glsl_vector_type(GLSL_TYPE_UINT, 4);
++   nir_variable *out[5];
++   for (unsigned i = 0; i < 5; i++)
++      out[i] = nir_local_variable_create(b->impl, uvec4_type, "ttu_out");
++
++   nir_push_if(b, rq_load_var(b, index, vars->incomplete));
++   {
++      nir_def *flags = rq_load_var(b, index, vars->flags);
++      nir_def *cull_mask = rq_load_var(b, index, vars->cull_mask);
++      nir_def *mask16 = nir_ishl_imm(b, nir_ushr_imm(b, cull_mask, 24), 16);
++      nir_def *zero = nir_imm_int(b, 0);
++      nir_def *in00 = nir_vec4(b, nir_ior_imm(b, cull_mask, 0x00030207u),
++                               nir_imm_int(b, 0x50455400u | 0x02u), mask16, zero);
++      nir_def *in08 = nir_vec4(b, nir_ior_imm(b, cull_mask, 0x00030407u),
++                               nir_imm_int(b, 0x50400400u | 0x02u), mask16, zero);
++      nir_def *tlas = rq_load_var(b, index, vars->root_bvh_base);
++      nir_def *tlas_leaves = nir_iadd(b, tlas, nir_u2u64(b, nir_build_load_global(
++         b, 1, 32, nir_iadd_imm(b, tlas, offsetof(struct nvk_bvh_header, leaf_offset)))));
++
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *origin = rq_load_var(b, index, vars->origin);
++         nir_def *dir = rq_load_var(b, index, vars->direction);
++         nir_def *tmin = rq_load_var(b, index, vars->tmin);
++         nir_def *tmax = rq_load_var(b, index, vars->closest.t);
++         nir_def *in[4] = {
++            in00,
++            nir_vec4(b, nir_channel(b, origin, 0), nir_channel(b, origin, 1),
++                     nir_channel(b, origin, 2), tmin),
++            nir_vec4(b, nir_channel(b, dir, 0), nir_channel(b, dir, 1),
++                     nir_channel(b, dir, 2), tmax),
++            in08,
++         };
++         nir_def *at[3];
++         for (unsigned i = 0; i < 3; i++)
++            at[i] = rq_load_var(b, index, vars->ttu_at[i]);
++
++         ttu_session(b, in, rq_load_var(b, index, vars->ttu_first), at, out);
++
++         nir_def *next0 = nir_load_var(b, out[0]);
++         rq_store_var(b, index, vars->ttu_at[0], next0, 0xf);
++         rq_store_var(b, index, vars->ttu_at[1], nir_load_var(b, out[1]), 0xf);
++         rq_store_var(b, index, vars->ttu_at[2], nir_load_var(b, out[2]), 0xf);
++         rq_store_var(b, index, vars->ttu_first, nir_imm_false(b), 0x1);
++         nir_def *sessions = nir_iadd_imm(b, rq_load_var(b, index, vars->ttu_sessions), 1);
++         rq_store_var(b, index, vars->ttu_sessions, sessions, 0x1);
++
++         nir_def *place = nir_load_var(b, out[3]);
++         nir_def *hit = nir_load_var(b, out[4]);
++         nir_def *hit_w = nir_channel(b, hit, 3);
++         nir_def *what = nir_ushr_imm(b, hit_w, 25);
++         nir_def *nothing_more = nir_ieq_imm(b, nir_ior(b, nir_channel(b, next0, 0),
++                                                        nir_channel(b, next0, 1)), 0);
++
++         /* The end, or a lane that the cores would answer for ever. */
++         nir_def *end = nir_ior(b, nir_ieq_imm(b, what, 0x70),
++                                nir_ior(b, nir_iand(b, nir_ieq_imm(b, hit_w, ~0u),
++                                                    nir_ieq_imm(b, nir_channel(b, next0, 1), 0)),
++                                        nir_ieq_imm(b, sessions, 65536)));
++         nir_push_if(b, end);
++         {
++            rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
++            nir_jump(b, nir_jump_break);
++         }
++         nir_pop_if(b, NULL);
++
++         nir_def *inst_addr = nir_iadd(b, tlas_leaves, nir_u2u64(b, nir_imul_imm(
++            b, nir_iadd_imm(b, nir_channel(b, place, 1), -1), NVK_BVH_INSTANCE_SIZE)));
++
++         nir_def *is_triangle = nir_ior(b, nir_ult_imm(b, what, 0x40), nir_ieq_imm(b, what, 0x51));
++         nir_push_if(b, is_triangle);
++         {
++            nir_def *inst = nir_build_load_global(b, 4, 32, inst_addr);
++            nir_def *blas = nir_pack_64_2x32(b, nir_channels(b, inst, 0x3));
++            nir_def *custom_and_mask = nir_channel(b, inst, 2);
++            nir_def *sbt = nir_channel(b, inst, 3);
++            nir_def *blas_leaves = nir_iadd(b, blas, nir_u2u64(b, nir_build_load_global(
++               b, 1, 32, nir_iadd_imm(b, blas, offsetof(struct nvk_bvh_header, leaf_offset)))));
++            nir_def *item = nir_iand_imm(b, nir_channel(b, hit, 0), 0x0fffffff);
++            nir_def *tri_addr = nir_iadd(b, blas_leaves,
++                                         nir_u2u64(b, nir_imul_imm(b, item, NVK_BVH_TRIANGLE_SIZE)));
++            nir_def *tri_info = nir_build_load_global(
++               b, 2, 32, nir_iadd_imm(b, tri_addr, offsetof(struct nvk_bvh_triangle_node, primitive_id)));
++            nir_def *primitive_id = nir_channel(b, tri_info, 0);
++            nir_def *geometry = nir_channel(b, tri_info, 1);
++
++            nir_def *t = nir_iand_imm(b, nir_channel(b, hit, 1), 0x7fffffff);
++            nir_def *bary = nir_vec2(b, nir_iand_imm(b, nir_channel(b, hit, 2), 0x7fffffff), hit_w);
++            nir_def *frontface = nir_ieq_imm(b, nir_ushr_imm(b, nir_channel(b, hit, 2), 31), 0);
++            frontface = nir_ixor(b, frontface,
++                                 nir_test_mask(b, sbt, NVK_INSTANCE_TRIANGLE_FLIP_FACING));
++            nir_def *opaque = ttu_hit_is_opaque(b, sbt, flags, geometry);
++
++            nir_def *take = ttu_flag_clear(b, flags, SpvRayFlagsSkipTrianglesKHRMask);
++            nir_def *facing_ok = nir_bcsel(
++               b, frontface, ttu_flag_clear(b, flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask),
++               ttu_flag_clear(b, flags, SpvRayFlagsCullBackFacingTrianglesKHRMask));
++            facing_ok = nir_ior(b, facing_ok,
++                                nir_test_mask(b, sbt, NVK_INSTANCE_TRIANGLE_FACING_CULL_DISABLE));
++            take = nir_iand(b, take, facing_ok);
++            take = nir_iand(b, take, nir_bcsel(b, opaque,
++               ttu_flag_clear(b, flags, SpvRayFlagsCullOpaqueKHRMask),
++               ttu_flag_clear(b, flags, SpvRayFlagsCullNoOpaqueKHRMask)));
++            take = nir_iand(b, take, nir_uge_imm(b, nir_iand(b, custom_and_mask, cull_mask),
++                                                 1u << 24));
++            take = nir_iand(b, take, nir_iand(b, nir_flt(b, tmin, t), nir_flt(b, t, tmax)));
++
++            nir_push_if(b, take);
++            {
++               rq_store_var(b, index, vars->candidate.barycentrics, bary, 0x3);
++               rq_store_var(b, index, vars->candidate.primitive_id, primitive_id, 0x1);
++               rq_store_var(b, index, vars->candidate.geometry_id_and_flags, geometry, 0x1);
++               rq_store_var(b, index, vars->candidate.t, t, 0x1);
++               rq_store_var(b, index, vars->candidate.opaque, opaque, 0x1);
++               rq_store_var(b, index, vars->candidate.frontface, frontface, 0x1);
++               rq_store_var(b, index, vars->candidate.intersection_type,
++                            nir_imm_int(b, intersection_type_triangle), 0x1);
++               rq_store_var(b, index, vars->candidate.instance_addr, inst_addr, 0x1);
++               rq_store_var(b, index, vars->candidate.sbt_offset_and_flags, sbt, 0x1);
++
++               nir_push_if(b, opaque);
++               {
++                  copy_candidate_to_closest(b, index, vars);
++                  insert_terminate_on_first_hit(b, index, vars, true);
++               }
++               nir_push_else(b, NULL);
++               {
++                  /* The shader decides; proceed returns true. */
++                  nir_jump(b, nir_jump_break);
++               }
++               nir_pop_if(b, NULL);
++            }
++            nir_pop_if(b, NULL);
++
++            nir_push_if(b, nothing_more);
++            {
++               rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
++               nir_jump(b, nir_jump_break);
++            }
++            nir_pop_if(b, NULL);
++         }
++         nir_push_else(b, NULL);
++         {
++            nir_def *is_box = nir_iand(b, nir_ieq_imm(b, what, 0x50),
++                                       nir_ine_imm(b, nir_iand_imm(b, hit_w, 0x3f), 0));
++            nir_push_if(b, is_box);
++            {
++               /* Where in the shape's list of boxes, in units of 8 bytes. */
++               nir_def *hx = nir_channel(b, hit, 0);
++               nir_def *list_lo = nir_ishl_imm(b, hx, 3);
++               nir_def *list_hi = nir_iand_imm(b, nir_ior(b, nir_ishl_imm(b, nir_channel(b, hit, 1), 3),
++                                                          nir_ushr_imm(b, hx, 29)), 0x1ffff);
++               nir_def *list = nir_pack_64_2x32_split(b, list_lo, list_hi);
++               nir_def *box_index = nir_build_load_global(b, 1, 32, list);
++
++               nir_def *inst = nir_build_load_global(b, 4, 32, inst_addr);
++               nir_def *blas = nir_pack_64_2x32(b, nir_channels(b, inst, 0x3));
++               nir_def *custom_and_mask = nir_channel(b, inst, 2);
++               nir_def *sbt = nir_channel(b, inst, 3);
++               nir_def *blas_leaves = nir_iadd(b, blas, nir_u2u64(b, nir_build_load_global(
++                  b, 1, 32, nir_iadd_imm(b, blas, offsetof(struct nvk_bvh_header, leaf_offset)))));
++               nir_def *aabb_addr = nir_iadd(b, blas_leaves,
++                                             nir_u2u64(b, nir_imul_imm(b, box_index, NVK_BVH_AABB_SIZE)));
++               nir_def *lo = nir_build_load_global(b, 3, 32, aabb_addr);
++               nir_def *hi = nir_build_load_global(b, 3, 32, nir_iadd_imm(b, aabb_addr, 12));
++               nir_def *info = nir_build_load_global(
++                  b, 2, 32, nir_iadd_imm(b, aabb_addr, offsetof(struct nvk_bvh_aabb_node, primitive_id)));
++               nir_def *primitive_id = nir_channel(b, info, 0);
++               nir_def *geometry = nir_channel(b, info, 1);
++               nir_def *opaque = ttu_hit_is_opaque(b, sbt, flags, geometry);
++
++               /* The cores' boxes are rounded outward: test the real one. */
++               nir_def *wto[3];
++               nvk_load_wto_matrix(b, inst_addr, wto);
++               nir_def *o = nvk_mul_vec3_mat(b, origin, wto, true);
++               nir_def *inv = nir_frcp(b, nvk_mul_vec3_mat(b, dir, wto, false));
++               nir_def *u = nir_fmul(b, nir_fsub(b, lo, o), inv);
++               nir_def *v = nir_fmul(b, nir_fsub(b, hi, o), inv);
++               nir_def *near = nir_fmin(b, u, v), *far = nir_fmax(b, u, v);
++               nir_def *t0 = nir_fmax(b, nir_fmax(b, nir_channel(b, near, 0), nir_channel(b, near, 1)),
++                                      nir_fmax(b, nir_channel(b, near, 2), tmin));
++               nir_def *t1 = nir_fmin(b, nir_fmin(b, nir_channel(b, far, 0), nir_channel(b, far, 1)),
++                                      nir_fmin(b, nir_channel(b, far, 2), tmax));
++
++               nir_def *take = nir_fge(b, t1, t0);
++               take = nir_iand(b, take, ttu_flag_clear(b, flags, SpvRayFlagsSkipAABBsKHRMask));
++               take = nir_iand(b, take, nir_bcsel(b, opaque,
++                  ttu_flag_clear(b, flags, SpvRayFlagsCullOpaqueKHRMask),
++                  ttu_flag_clear(b, flags, SpvRayFlagsCullNoOpaqueKHRMask)));
++               take = nir_iand(b, take, nir_uge_imm(b, nir_iand(b, custom_and_mask, cull_mask),
++                                                    1u << 24));
++               nir_push_if(b, take);
++               {
++                  rq_store_var(b, index, vars->candidate.primitive_id, primitive_id, 0x1);
++                  rq_store_var(b, index, vars->candidate.geometry_id_and_flags, geometry, 0x1);
++                  rq_store_var(b, index, vars->candidate.opaque, opaque, 0x1);
++                  rq_store_var(b, index, vars->candidate.intersection_type,
++                               nir_imm_int(b, intersection_type_aabb), 0x1);
++                  rq_store_var(b, index, vars->candidate.instance_addr, inst_addr, 0x1);
++                  rq_store_var(b, index, vars->candidate.sbt_offset_and_flags, sbt, 0x1);
++                  nir_jump(b, nir_jump_break);
++               }
++               nir_pop_if(b, NULL);
++            }
++            nir_pop_if(b, NULL);
++         }
++         nir_pop_if(b, NULL);
++      }
++      nir_pop_loop(b, loop);
++   }
++   nir_pop_if(b, NULL);
++
++   return rq_load_var(b, index, vars->incomplete);
++}
++
 +static void
 +lower_rq_terminate(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
 +                   struct ray_query_vars *vars)
@@ -3808,7 +4935,7 @@ index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda7
 +}
 +
 +bool
-+nvk_nir_lower_ray_queries(struct nir_shader *shader)
++nvk_nir_lower_ray_queries(struct nir_shader *shader, bool rt_cores)
 +{
 +   bool progress = false;
 +   struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
@@ -3874,13 +5001,17 @@ index 0000000000000000000000000000000000000000..6a5558426ed174b546fac575fc77cda7
 +               lower_rq_generate_intersection(&builder, index, intrinsic, vars);
 +               break;
 +            case nir_intrinsic_rq_initialize:
-+               lower_rq_initialize(&builder, index, intrinsic, vars);
++               if (rt_cores)
++                  lower_rq_initialize_ttu(&builder, index, intrinsic, vars);
++               else
++                  lower_rq_initialize(&builder, index, intrinsic, vars);
 +               break;
 +            case nir_intrinsic_rq_load:
 +               new_dest = lower_rq_load(&builder, index, intrinsic, vars);
 +               break;
 +            case nir_intrinsic_rq_proceed:
-+               new_dest = lower_rq_proceed(&builder, index, vars);
++               new_dest = rt_cores ? lower_rq_proceed_ttu(&builder, index, vars)
++                                   : lower_rq_proceed(&builder, index, vars);
 +               break;
 +            case nir_intrinsic_rq_terminate:
 +               lower_rq_terminate(&builder, index, intrinsic, vars);
@@ -4602,7 +5733,7 @@ index 0000000000000000000000000000000000000000..80b9c2d87523770abfd0c3edb34f0d59
 +}
 diff --git a/src/nouveau/vulkan/nvk_nir_ray_tracing.h b/src/nouveau/vulkan/nvk_nir_ray_tracing.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d71d9181b791fd1d6ac5a222881befbaa35151bf
+index 0000000000000000000000000000000000000000..b9481e4faadc52bb883487a2f1fd77cba80a38cd
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_nir_ray_tracing.h
 @@ -0,0 +1,110 @@
@@ -4710,14 +5841,14 @@ index 0000000000000000000000000000000000000000..d71d9181b791fd1d6ac5a222881befba
 + */
 +nir_def *nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args);
 +
-+bool nvk_nir_lower_ray_queries(struct nir_shader *shader);
++bool nvk_nir_lower_ray_queries(struct nir_shader *shader, bool rt_cores);
 +
 +/* TTU probe (nvk_nir_lower_ttu_probe.c): shared uvec4 nvk_ttu[] -> TTU ops. */
 +bool nvk_nir_lower_ttu_probe(struct nir_shader *shader);
 +
 +#endif
 diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
-index 17a0dd2f1bc420108651996e6f772c35042f9bb5..b3246b392bbaf507a3e6d8098f81273170349482 100644
+index 17a0dd2f1bc420108651996e6f772c35042f9bb5..fe6cc424720f9c3d1f1b6979371ca45d9dab069e 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -3,6 +3,8 @@
@@ -4898,11 +6029,33 @@ index 17a0dd2f1bc420108651996e6f772c35042f9bb5..b3246b392bbaf507a3e6d8098f812731
  
     result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                      &supported_extensions,
+@@ -1615,6 +1693,10 @@ nvk_create_drm_physical_device(struct vk_instance *_instance,
+    pdev->nvkmd = nvkmd;
+    pdev->info = nvkmd->dev_info;
+    pdev->debug_flags = instance->debug_flags;
++   /* The ray tracing cores' tree format is proven on Ampere (SM86). */
++   pdev->rt_cores = pdev->info.cls_eng3d >= AMPERE_B &&
++                    pdev->info.cls_eng3d < ADA_A &&
++                    debug_get_bool_option("NVK_RT_CORES", false);
+ 
+    pdev->nak = nak_compiler_create(&pdev->info);
+    if (pdev->nak == NULL) {
 diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
-index 69cbe0326dc3b10880dd740ede67ca20d4d50cd3..0e18d4e96ca2ddf6ed89e09970fea31b75961e06 100644
+index 69cbe0326dc3b10880dd740ede67ca20d4d50cd3..f02b29bb6e765dee488405d6b96272ea3649768d 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.h
 +++ b/src/nouveau/vulkan/nvk_physical_device.h
-@@ -93,6 +93,10 @@ nvk_video_enabled(const struct nvk_instance *instance,
+@@ -41,6 +41,10 @@ struct nvk_physical_device {
+    struct nv_device_info info;
+    enum nvk_debug debug_flags;
+    bool ssbo_align_4b;
++   /* NVK_RT_CORES=1: acceleration structures also get the ray tracing
++    * cores' tree and ray queries walk it on the cores (Ampere, SexOS x17).
++    */
++   bool rt_cores;
+ 
+    struct nvkmd_pdev *nvkmd;
+ 
+@@ -93,6 +97,10 @@ nvk_video_enabled(const struct nvk_instance *instance,
            info->has_video && VIDEO_CODEC_H264DEC;
  }
  
@@ -4913,7 +6066,7 @@ index 69cbe0326dc3b10880dd740ede67ca20d4d50cd3..0e18d4e96ca2ddf6ed89e09970fea31b
  VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
                                          struct _drmDevice *drm_device,
                                          struct vk_physical_device **pdev_out);
-@@ -105,7 +109,8 @@ VkExtent2D nvk_max_shading_rate(const struct nvk_physical_device *pdev,
+@@ -105,7 +113,8 @@ VkExtent2D nvk_max_shading_rate(const struct nvk_physical_device *pdev,
  #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
      defined(VK_USE_PLATFORM_XCB_KHR) || \
      defined(VK_USE_PLATFORM_XLIB_KHR) || \
@@ -5045,10 +6198,10 @@ index 3169dea15f8433543da1219519580db7ef04a816..3c01b7e7ff945c9be8744e276db6d644
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e839a5918eb
+index 0000000000000000000000000000000000000000..f01e7e866d62c545132a6f4a0b07ab950bcc27ee
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.c
-@@ -0,0 +1,1666 @@
+@@ -0,0 +1,1907 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + *
@@ -5065,8 +6218,12 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +#include "nvk_nir_ray_tracing.h"
 +#include "bvh/nvk_bvh.h"
 +
++#include "vk_descriptor_set_layout.h"
++#include "vk_physical_device.h"
++#include "vk_pipeline_cache.h"
 +#include "vk_pipeline_layout.h"
 +#include "vk_shader.h"
++#include "util/blob.h"
 +#include "util/u_atomic.h"
 +
 +#include "vk_pipeline.h"
@@ -5078,6 +6235,169 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +
 +#include "util/simple_mtx.h"
 +
++/* Starts every ray tracing pipeline key, so that it can't equal the key of
++ * another kind of object in the same VkPipelineCache.
++ */
++static const char nvk_rt_shader_cache_key_tag[] = "nvk_rt_pipeline";
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops;
++
++static void
++nvk_rt_shader_init_cache_obj(struct vk_device *vk_dev,
++                             struct vk_shader *shader,
++                             const void *key_data,
++                             size_t key_size)
++{
++   assert(key_size == sizeof(blake3_hash));
++   memcpy(&shader->pipeline.cache_key, key_data, key_size);
++   vk_pipeline_cache_object_init(vk_dev, &shader->pipeline.cache_obj,
++                                 &nvk_rt_shader_cache_ops,
++                                 &shader->pipeline.cache_key,
++                                 key_size);
++}
++
++static bool
++nvk_rt_shader_cache_serialize(struct vk_pipeline_cache_object *object,
++                              struct blob *blob)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   return shader->ops->serialize(shader->base.device, shader, blob);
++}
++
++static struct vk_pipeline_cache_object *
++nvk_rt_shader_cache_deserialize(struct vk_pipeline_cache *cache,
++                                const void *key_data,
++                                size_t key_size,
++                                struct blob_reader *blob)
++{
++   struct vk_device *vk_dev = cache->base.device;
++   const struct vk_device_shader_ops *ops = vk_dev->shader_ops;
++   const uint32_t version = vk_dev->physical->properties.shaderBinaryVersion;
++
++   struct vk_shader *shader = NULL;
++   VkResult result = ops->deserialize(vk_dev, blob, version,
++                                      &vk_dev->alloc, &shader);
++   if (result != VK_SUCCESS)
++      return NULL;
++
++   nvk_rt_shader_init_cache_obj(vk_dev, shader, key_data, key_size);
++   return &shader->pipeline.cache_obj;
++}
++
++static void
++nvk_rt_shader_cache_destroy(struct vk_device *vk_dev,
++                            struct vk_pipeline_cache_object *object)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   assert(shader->base.device == vk_dev);
++   vk_shader_destroy(vk_dev, shader, &vk_dev->alloc);
++}
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops = {
++   .serialize = nvk_rt_shader_cache_serialize,
++   .deserialize = nvk_rt_shader_cache_deserialize,
++   .destroy = nvk_rt_shader_cache_destroy,
++};
++
++static void
++nvk_rt_hash_stage(struct nvk_device *dev,
++                  VkPipelineCreateFlags2KHR flags,
++                  const void *pipeline_pNext,
++                  const VkPipelineShaderStageCreateInfo *stage_info,
++                  blake3_hash blake3_out)
++{
++   struct vk_pipeline_robustness_state rs;
++   vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &rs, pipeline_pNext,
++                                     stage_info->pNext);
++
++   blake3_hash base_blake3;
++   vk_pipeline_hash_shader_stage(flags, stage_info, &rs, base_blake3);
++
++   struct mesa_blake3 ctx;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, base_blake3, sizeof(base_blake3));
++   const uint8_t null_ubo = rs.null_uniform_buffer_descriptor;
++   const uint8_t null_ssbo = rs.null_storage_buffer_descriptor;
++   _mesa_blake3_update(&ctx, &null_ubo, sizeof(null_ubo));
++   _mesa_blake3_update(&ctx, &null_ssbo, sizeof(null_ssbo));
++   _mesa_blake3_final(&ctx, blake3_out);
++}
++
++static void
++nvk_rt_hash_pipeline_key(const struct nvk_rt_pipeline *pipeline,
++                         const VkRayTracingPipelineCreateInfoKHR *create_info,
++                         VkPipelineCreateFlags2KHR flags,
++                         blake3_hash key_out)
++{
++   struct nvk_device *dev = pipeline->device;
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   struct mesa_blake3 ctx;
++
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, nvk_rt_shader_cache_key_tag,
++                       sizeof(nvk_rt_shader_cache_key_tag));
++
++   _mesa_blake3_update(&ctx, pdev->vk.properties.pipelineCacheUUID,
++                       sizeof(pdev->vk.properties.pipelineCacheUUID));
++   _mesa_blake3_update(&ctx, &pdev->vk.properties.shaderBinaryVersion,
++                       sizeof(pdev->vk.properties.shaderBinaryVersion));
++
++   /* These two say what to do without a finished pipeline, not what is in it. */
++   const VkPipelineCreateFlags2KHR relevant_flags =
++      flags & ~(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR |
++                VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR);
++   _mesa_blake3_update(&ctx, &relevant_flags, sizeof(relevant_flags));
++
++   const uint32_t max_recursion = create_info->maxPipelineRayRecursionDepth;
++   _mesa_blake3_update(&ctx, &max_recursion, sizeof(max_recursion));
++
++   const struct vk_pipeline_layout *layout = pipeline->layout;
++   _mesa_blake3_update(&ctx, &layout->set_count, sizeof(layout->set_count));
++   for (uint32_t i = 0; i < layout->set_count; i++) {
++      const uint8_t present = layout->set_layouts[i] != NULL;
++      _mesa_blake3_update(&ctx, &present, sizeof(present));
++      if (present) {
++         _mesa_blake3_update(&ctx, layout->set_layouts[i]->blake3,
++                             sizeof(layout->set_layouts[i]->blake3));
++      }
++   }
++
++   _mesa_blake3_update(&ctx, &pipeline->rt.stage_count,
++                       sizeof(pipeline->rt.stage_count));
++   for (uint32_t i = 0; i < create_info->stageCount; i++) {
++      blake3_hash stage_blake3;
++      nvk_rt_hash_stage(dev, flags, create_info->pNext,
++                        create_info->pStages + i, stage_blake3);
++      _mesa_blake3_update(&ctx, stage_blake3, sizeof(stage_blake3));
++   }
++   if (create_info->pLibraryInfo) {
++      for (uint32_t i = 0; i < create_info->pLibraryInfo->libraryCount; i++) {
++         VK_FROM_HANDLE(vk_pipeline, vk_library,
++                        create_info->pLibraryInfo->pLibraries[i]);
++         struct nvk_rt_pipeline *library =
++            container_of(vk_library, struct nvk_rt_pipeline, base);
++         for (uint32_t j = 0; j < library->rt.stage_count; j++) {
++            _mesa_blake3_update(&ctx, library->rt.stages[j]->blake3,
++                                sizeof(library->rt.stages[j]->blake3));
++         }
++      }
++   }
++
++   _mesa_blake3_update(&ctx, &pipeline->rt.group_count,
++                       sizeof(pipeline->rt.group_count));
++   for (uint32_t i = 0; i < pipeline->rt.group_count; i++) {
++      const struct nvk_rt_group *g = pipeline->rt.groups + i;
++      _mesa_blake3_update(&ctx, &g->handle.index, sizeof(g->handle.index));
++      _mesa_blake3_update(&ctx, &g->recursive_index, sizeof(g->recursive_index));
++      _mesa_blake3_update(&ctx, &g->ahit_index, sizeof(g->ahit_index));
++      _mesa_blake3_update(&ctx, &g->isec_index, sizeof(g->isec_index));
++   }
++
++   _mesa_blake3_final(&ctx, key_out);
++}
++
 +/* Group handle values: unique per process, never 0 (an unset SBT entry). */
 +static uint32_t nvk_rt_group_handle_alloc;
 +
@@ -5085,6 +6405,15 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +nvk_rt_init_ray_tracing_groups(struct nvk_rt_pipeline *pipeline,
 +                            const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
++   /* Self-contained pipelines assign deterministic 1-based handles so
++    * identical pipelines hit the cache across creations and processes.
++    * Libraries and pipelines linking them keep globally unique handles.
++    */
++   const bool local_handles =
++      !(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
++      (create_info->pLibraryInfo == NULL ||
++       create_info->pLibraryInfo->libraryCount == 0);
++
 +   uint32_t i = 0;
 +   for (; i < create_info->groupCount; i++) {
 +      const VkRayTracingShaderGroupCreateInfoKHR *group_info = create_info->pGroups + i;
@@ -5123,7 +6452,8 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +         UNREACHABLE("Unimplemented VkRayTracingShaderGroupTypeKHR");
 +      }
 +
-+      dst->handle.index = p_atomic_inc_return(&nvk_rt_group_handle_alloc);
++      dst->handle.index = local_handles ? (i + 1) :
++                          p_atomic_inc_return(&nvk_rt_group_handle_alloc);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -5304,6 +6634,9 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +         ralloc_free(nir);
 +         return result;
 +      }
++      nvk_rt_hash_stage(pipeline->device, pipeline->base.flags,
++                        create_info->pNext, create_info->pStages + i,
++                        pipeline->rt.stages[i]->blake3);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -6257,8 +7590,9 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +
 +static VkResult
 +nvk_rt_compile_ray_tracing_pipeline(struct nvk_rt_pipeline *pipeline,
-+                                    const VkRayTracingPipelineCreateInfoKHR *create_info,
-+                                    const VkAllocationCallbacks *alloc)
++                                    struct vk_pipeline_cache *cache,
++                                    const blake3_hash cache_key,
++                                    const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
 +   struct nvk_device *dev = pipeline->device;
 +   struct nvk_physical_device *pdev =
@@ -6362,8 +7696,7 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +      MAX2(0, (int)create_info->maxPipelineRayRecursionDepth - 1) * MAX2(compiler.chit_size, compiler.miss_size) +
 +      NVK_RT_CALLABLE_LEVELS * compiler.callable_size;
 +
-+   if (pipeline->layout == NULL)
-+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++   assert(pipeline->layout != NULL);
 +
 +   const VkPushConstantRange push_range = {
 +      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -6382,7 +7715,27 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +      .push_constant_ranges = &push_range,
 +   };
 +
-+   return nvk_compile_preprocessed_nir(dev, &info, alloc, &pipeline->shader);
++   /* The cache may keep the shader longer than the pipeline, so it comes from
++    * the device's allocator, not from the application's.
++    */
++   struct nvk_shader *nvk_shader = NULL;
++   VkResult result = nvk_compile_preprocessed_nir(dev, &info, &dev->vk.alloc,
++                                                  &nvk_shader);
++   if (result != VK_SUCCESS)
++      return result;
++
++   nvk_rt_shader_init_cache_obj(&dev->vk, &nvk_shader->vk, cache_key,
++                                sizeof(blake3_hash));
++
++   struct vk_pipeline_cache_object *cache_obj =
++      &nvk_shader->vk.pipeline.cache_obj;
++   if (cache != NULL)
++      cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
++
++   struct vk_shader *shader =
++      container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
++   pipeline->shader = container_of(shader, struct nvk_shader, vk);
++   return VK_SUCCESS;
 +}
 +
 +static void
@@ -6401,7 +7754,7 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +   free(pipeline->rt.groups);
 +
 +   if (pipeline->shader)
-+      vk_shader_destroy(vk_dev, &pipeline->shader->vk, alloc);
++      vk_pipeline_cache_object_unref(vk_dev, &pipeline->shader->vk.pipeline.cache_obj);
 +
 +   if (pipeline->layout)
 +      vk_pipeline_layout_unref(vk_dev, pipeline->layout);
@@ -6504,6 +7857,7 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +
 +static VkResult
 +nvk_rt_create_ray_tracing_pipeline(struct nvk_device *dev,
++                                   struct vk_pipeline_cache *cache,
 +                                   const VkAllocationCallbacks *allocator,
 +                                   const VkRayTracingPipelineCreateInfoKHR *create_info,
 +                                   VkPipeline *out_pipeline)
@@ -6542,9 +7896,47 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +      }
 +   }
 +
-+   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   const bool is_library = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
++
 +   pipeline->rt.groups = calloc(MAX2(pipeline->rt.group_count, 1), sizeof(struct nvk_rt_group));
-+   if (!pipeline->rt.stages || !pipeline->rt.groups) {
++   if (!pipeline->rt.groups) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail;
++   }
++
++   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
++
++   blake3_hash cache_key = {0};
++   if (!is_library) {
++      if (pipeline->layout == NULL) {
++         result = vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++         goto fail;
++      }
++
++      nvk_rt_hash_pipeline_key(pipeline, create_info, flags, cache_key);
++      if (cache != NULL) {
++         bool cache_hit = false;
++         struct vk_pipeline_cache_object *cache_obj =
++            vk_pipeline_cache_lookup_object(cache, cache_key, sizeof(cache_key),
++                                            &nvk_rt_shader_cache_ops, &cache_hit);
++         if (cache_obj != NULL) {
++            struct vk_shader *vk_shader =
++               container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
++            pipeline->shader = container_of(vk_shader, struct nvk_shader, vk);
++            pipeline->rt.stage_count = 0;
++            *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
++            return VK_SUCCESS;
++         }
++      }
++
++      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
++         result = VK_PIPELINE_COMPILE_REQUIRED;
++         goto fail;
++      }
++   }
++
++   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   if (!pipeline->rt.stages) {
 +      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 +      goto fail;
 +   }
@@ -6553,11 +7945,9 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +   if (result != VK_SUCCESS)
 +      goto fail;
 +
-+   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
-+
-+   if (!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
-+      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, create_info,
-+                                                   allocator != NULL ? allocator : &dev->vk.alloc);
++   if (!is_library) {
++      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, cache, cache_key,
++                                                   create_info);
 +      if (result != VK_SUCCESS)
 +         goto fail;
 +   }
@@ -6582,12 +7972,16 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +   VkPipeline *pPipelines)
 +{
 +   VK_FROM_HANDLE(nvk_device, dev, _device);
++   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
 +   VkResult result = VK_SUCCESS;
++
++   if (cache == NULL && dev->vk.mem_cache != NULL)
++      cache = dev->vk.mem_cache;
 +
 +   uint32_t i = 0;
 +   for (; i < createInfoCount; i++) {
 +      VkResult tmp_result = nvk_rt_create_ray_tracing_pipeline(
-+         dev, pAllocator, pCreateInfos + i, pPipelines + i);
++         dev, cache, pAllocator, pCreateInfos + i, pPipelines + i);
 +
 +      if (tmp_result != VK_SUCCESS) {
 +         result = tmp_result;
@@ -6717,10 +8111,10 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.h b/src/nouveau/vulkan/nvk_rt_pipeline.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a50b8e17a4bd28c2e68a3cb3d53014480eb257a6
+index 0000000000000000000000000000000000000000..e24aa86d4b610bdbf8fadf52b439a05e15a32de4
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + * Copyright © 2026 SexOS contributors
@@ -6734,6 +8128,7 @@ index 0000000000000000000000000000000000000000..a50b8e17a4bd28c2e68a3cb3d5301448
 +#include "vk_pipeline.h"
 +
 +#include "nir.h"
++#include "util/mesa-blake3.h"
 +#include "util/u_atomic.h"
 +
 +/* VK_KHR_ray_tracing_pipeline, in software on top of the ray query BVH
@@ -6770,6 +8165,7 @@ index 0000000000000000000000000000000000000000..a50b8e17a4bd28c2e68a3cb3d5301448
 +struct nvk_rt_pipeline_nir {
 +   int ref;
 +   nir_shader *nir;
++   blake3_hash blake3;
 +};
 +
 +static inline struct nvk_rt_pipeline_nir *
@@ -6819,7 +8215,7 @@ index 0000000000000000000000000000000000000000..a50b8e17a4bd28c2e68a3cb3d5301448
 +
 +#endif /* NVK_RT_PIPELINE_H */
 diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
-index f0680fb40963063a8d7d6506499a8c58adaef6d0..37c868c189e28e03e27c1868537a34f635f7936f 100644
+index f0680fb40963063a8d7d6506499a8c58adaef6d0..dbbae8375aea78d08289a71e8b210a9fc649f30b 100644
 --- a/src/nouveau/vulkan/nvk_shader.c
 +++ b/src/nouveau/vulkan/nvk_shader.c
 @@ -7,6 +7,7 @@
@@ -6830,7 +8226,15 @@ index f0680fb40963063a8d7d6506499a8c58adaef6d0..37c868c189e28e03e27c1868537a34f6
  
  #include "nvk_cmd_buffer.h"
  #include "nvk_descriptor_set_layout.h"
-@@ -158,7 +159,7 @@ nvk_get_spirv_options(struct vk_physical_device *vk_pdev,
+@@ -84,6 +85,7 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
+    return (no_cbufs ? 1 << 12 : 0)
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
++      | (pdev->rt_cores ? 1 << 15 : 0)
+       | (nak_flags << 48);
+ }
+ 
+@@ -158,7 +160,7 @@ nvk_get_spirv_options(struct vk_physical_device *vk_pdev,
     };
  }
  
@@ -6839,7 +8243,7 @@ index f0680fb40963063a8d7d6506499a8c58adaef6d0..37c868c189e28e03e27c1868537a34f6
  nvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                     nir_shader *nir,
                     UNUSED const struct vk_pipeline_robustness_state *rs)
-@@ -388,6 +389,19 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
+@@ -388,6 +390,19 @@ nvk_lower_nir(struct nvk_device *dev, nir_shader *nir,
                 nir->info.tess.tcs_vertices_out, NULL);
     }
  
@@ -6847,7 +8251,7 @@ index f0680fb40963063a8d7d6506499a8c58adaef6d0..37c868c189e28e03e27c1868537a34f6
 +    * Runs before descriptor lowering so the acceleration structure handle is
 +    * still a load_vulkan_descriptor when it is captured.
 +    */
-+   NIR_PASS(_, nir, nvk_nir_lower_ray_queries);
++   NIR_PASS(_, nir, nvk_nir_lower_ray_queries, pdev->rt_cores);
 +
 +   /* SexOS R2 TTU probe: shared uvec4 nvk_ttu[] becomes raw TTU ops
 +    * (nvk_nir_lower_ttu_probe.c).  Turing+ only.
@@ -6859,7 +8263,7 @@ index f0680fb40963063a8d7d6506499a8c58adaef6d0..37c868c189e28e03e27c1868537a34f6
     const struct lower_ycbcr_state ycbcr_state = {
        .set_layout_count = set_layout_count,
        .set_layouts = set_layouts,
-@@ -1262,6 +1276,26 @@ nir_opts(nir_shader *nir, void *data)
+@@ -1262,6 +1277,26 @@ nir_opts(nir_shader *nir, void *data)
     } while (progress);
  }
  
