@@ -28,5 +28,9 @@ Shader:
   scoreboard, so no wait falls inside a session (host print checked).
 
 Not proven yet: correctness and speed on the x17 (rayquery check, NVK_RT_CORES=1 vs 0, ray by
-ray). Copies and compaction do not yet move the tree's absolute box-list and instance
-addresses, and RT pipelines still walk in software.
+ray). RT pipelines still walk in software.
+
+Copies (follow-up commit): the header's spare word now holds `ttu_leaf_offset`. `copy.comp`
+moves box-list addresses with the structure (a serialized structure holds them relative to
+its start) and, when deserializing, rebuilds each instance leaf's BLAS root from the handle
+list and that BLAS's `ttu_offset`. Compaction is a copy of the same size, so it is covered.
