@@ -15,3 +15,11 @@ send = "hw sexacpi.awcc.boost"
 wait = 6
 expect = ['\[sexacpi\.awcc\.boost\] fan=\w+ from=\d+ to=0 ']
 forbid = ['(?i)panic', 'awcc\.boost\] .* ok=0']
+
+# with the lid shut and a load still running (e.g. Zebra started just before closing),
+# the fans must come up with heat: boost above 0 at 50 C or more
+[[step]]
+send = "hw sexacpi.awcc.boost"
+wait = 6
+expect = ['\[sexacpi\.awcc\.boost\] fan=\w+ from=\d+ to=(1[2-9]\d|2\d\d) cpu=([5-9]\d|1\d\d) ']
+forbid = ['(?i)panic']
