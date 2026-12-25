@@ -626,3 +626,274 @@ fn parse_mcu_fw_trailer_rejects_bad_kind_zero_len_and_file_slice_overlap() {
         Err(Mt7925Error::FwMalformedRegion(1))
     );
 }
+
+#[test]
+fn wfdma_ring_try_new_capacity_validation_and_n2_wraparound() {
+    assert_eq!(
+        WfdmaRing::<0>::try_new(),
+        Err(Mt7925Error::InvalidRingCapacity(0))
+    );
+    assert_eq!(
+        WfdmaRing::<1>::try_new(),
+        Err(Mt7925Error::InvalidRingCapacity(1))
+    );
+    assert_eq!(
+        WfdmaRing::<3>::try_new(),
+        Err(Mt7925Error::InvalidRingCapacity(3))
+    );
+    assert_eq!(
+        WfdmaRing::<6>::try_new(),
+        Err(Mt7925Error::InvalidRingCapacity(6))
+    );
+
+    let mut ring = WfdmaRing::<2>::try_new().unwrap();
+    assert_eq!(ring.enqueue(0x1000, 64, true), Ok(0));
+    assert_eq!(ring.enqueue(0x2000, 128, true), Ok(1));
+    assert_eq!(ring.enqueue(0x3000, 64, true), Err(Mt7925Error::RingFull));
+    assert_eq!(ring.complete_next().unwrap().dma_addr(), 0x1000);
+    assert_eq!(ring.enqueue(0x3000, 256, false), Ok(0));
+    assert_eq!(ring.complete_next().unwrap().dma_addr(), 0x2000);
+    assert_eq!(ring.complete_next().unwrap().dma_addr(), 0x3000);
+    assert!(ring.is_empty());
+}
+
+#[test]
+fn wfdma_ring_mark_hw_done_rejects_idle_and_oversized_slots() {
+    let mut ring = WfdmaRing::<4>::new();
+    // Empty ring: slot 0 is idle.
+    assert_eq!(
+        ring.mark_hw_done(0, None),
+        Err(Mt7925Error::InvalidSlotIndex(0))
+    );
+
+    // Enqueue 2 at slots 0 and 1, pop slot 0 -> tail is 1, head is 2.
+    let s0 = ring.enqueue(0x1000, 128, true).unwrap();
+    let s1 = ring.enqueue(0x2000, 256, true).unwrap();
+    assert_eq!(s0, 0);
+    assert_eq!(s1, 1);
+    ring.complete_next().unwrap();
+
+    // Slot 0 (completed) and slot 2 (never queued) are idle.
+    assert_eq!(
+        ring.mark_hw_done(0, None),
+        Err(Mt7925Error::InvalidSlotIndex(0))
+    );
+    assert_eq!(
+        ring.mark_hw_done(2, None),
+        Err(Mt7925Error::InvalidSlotIndex(2))
+    );
+
+    // Slot 1 is in-flight with sdl0 = 256: reject actual_len > 256, accept <= 256.
+    assert_eq!(
+        ring.mark_hw_done(1, Some(257)),
+        Err(Mt7925Error::TransferTooLong { len: 257, max: 256 })
+    );
+    assert!(!ring.descriptor(1).unwrap().ddone());
+    assert_eq!(ring.mark_hw_done(1, Some(256)), Ok(()));
+    assert!(ring.descriptor(1).unwrap().ddone());
+}
+
+#[test]
+fn mcu_fw_encode_and_parse_unsorted_overlap_adjacent_and_u32_offset_overflow() {
+    // Adjacent non-overlapping regions ([0x1000..0x1010) and [0x1010..0x1020)) in reverse address order.
+    let mut buf = [0u8; 512];
+    let len = encode_mcu_fw_image(
+        Mt7925Chip::Mt7925,
+        0,
+        *b"ver0000002",
+        *b"2026-12-25_07:30",
+        &[
+            (
+                McuRegionSpec {
+                    addr: 0x0010_0010,
+                    kind: McuRegionKind::Ram,
+                    feature_set: 0,
+                    decomp_len: 16,
+                },
+                &[0x11; 16],
+            ),
+            (
+                McuRegionSpec {
+                    addr: 0x0010_0000,
+                    kind: McuRegionKind::Ram,
+                    feature_set: 0,
+                    decomp_len: 16,
+                },
+                &[0x22; 16],
+            ),
+        ],
+        &mut buf,
+    )
+    .unwrap();
+    let parsed = parse_mcu_fw_trailer(&buf[..len], Some(Mt7925Chip::Mt7925)).unwrap();
+    assert_eq!(parsed.region_count(), 2);
+
+    // Unsorted overlapping regions in encode_mcu_fw_image are rejected cleanly.
+    let mut enc_err_buf = [0u8; 512];
+    assert_eq!(
+        encode_mcu_fw_image(
+            Mt7925Chip::Mt7925,
+            0,
+            *b"ver0000002",
+            *b"2026-12-25_07:30",
+            &[
+                (
+                    McuRegionSpec {
+                        addr: 0x0010_0010,
+                        kind: McuRegionKind::Ram,
+                        feature_set: 0,
+                        decomp_len: 32,
+                    },
+                    &[0x11; 32],
+                ),
+                (
+                    McuRegionSpec {
+                        addr: 0x0010_0000,
+                        kind: McuRegionKind::Flash,
+                        feature_set: 0,
+                        decomp_len: 32,
+                    },
+                    &[0x22; 32],
+                ),
+            ],
+            &mut enc_err_buf,
+        ),
+        Err(Mt7925Error::FwOverlappingRegions(0, 1))
+    );
+
+    // Unsorted overlap in raw image (patch region 1 addr to overlap region 0 from lower addr).
+    let table_start = len - MCU_FW_TRAILER_BYTES - 2 * MCU_FW_REGION_DESC_BYTES;
+    let r1_off = table_start + MCU_FW_REGION_DESC_BYTES;
+    buf[r1_off..r1_off + 4].copy_from_slice(&0x0010_0008u32.to_le_bytes());
+    let crc = crc32_ieee(&buf[..len - 4]);
+    buf[len - 4..len].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        parse_mcu_fw_trailer(&buf[..len], None),
+        Err(Mt7925Error::FwOverlappingRegions(0, 1))
+    );
+
+    // Restore region 1 addr and test u32 offset + len overflow (0xffff_fff8 + 16).
+    buf[r1_off..r1_off + 4].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+    buf[r1_off + 8..r1_off + 12].copy_from_slice(&0xffff_fff8u32.to_le_bytes());
+    let crc2 = crc32_ieee(&buf[..len - 4]);
+    buf[len - 4..len].copy_from_slice(&crc2.to_le_bytes());
+    assert_eq!(
+        parse_mcu_fw_trailer(&buf[..len], None),
+        Err(Mt7925Error::FwRegionOverflow(1))
+    );
+
+    // > MCU_FW_MAX_REGIONS (9) rejected by encode_mcu_fw_image.
+    let too_many = [(
+        McuRegionSpec {
+            addr: 0x1000,
+            kind: McuRegionKind::Ram,
+            feature_set: 0,
+            decomp_len: 4,
+        },
+        &[1u8; 4][..],
+    ); 9];
+    assert_eq!(
+        encode_mcu_fw_image(
+            Mt7925Chip::Mt7925,
+            0,
+            *b"ver0000002",
+            *b"2026-12-25_07:30",
+            &too_many,
+            &mut enc_err_buf,
+        ),
+        Err(Mt7925Error::FwTooManyRegions(9))
+    );
+}
+
+#[test]
+fn mcu_cmd_header_invariant_getters_wire_positions_and_reserved_bytes() {
+    let mut hdr = McuCmdHeader::new(
+        MCU_PQ_ID_WM,
+        0xed,
+        0x22,
+        0x5a,
+        McuSetQuery::Set,
+        McuS2dIndex::H2NAndH2C,
+        true,
+        MCU_CMD_MAX_PAYLOAD as u16,
+    )
+    .unwrap();
+    assert_eq!(hdr.pq_id(), MCU_PQ_ID_WM);
+    assert_eq!(hdr.cid(), 0xed);
+    assert_eq!(hdr.ext_cid(), 0x22);
+    assert_eq!(hdr.seq(), 0x5a);
+    assert_eq!(hdr.set_query(), McuSetQuery::Set);
+    assert_eq!(hdr.s2d_index(), McuS2dIndex::H2NAndH2C);
+    assert!(hdr.ext_cid_ack());
+    assert_eq!(hdr.payload_len(), MCU_CMD_MAX_PAYLOAD as u16);
+
+    assert_eq!(
+        hdr.set_payload_len(MCU_CMD_MAX_PAYLOAD as u16 + 1),
+        Err(Mt7925Error::TransferTooLong {
+            len: usize::from(WFDMA_MAX_SDL0) + 1,
+            max: usize::from(WFDMA_MAX_SDL0),
+        })
+    );
+    assert_eq!(hdr.payload_len(), MCU_CMD_MAX_PAYLOAD as u16);
+    hdr.set_payload_len(12).unwrap();
+    assert_eq!(hdr.payload_len(), 12);
+    assert_eq!(hdr.total_len(), 44);
+
+    let wire = hdr.to_le_bytes();
+    assert_eq!(u16::from_le_bytes([wire[0], wire[1]]), 44);
+    assert_eq!(u16::from_le_bytes([wire[2], wire[3]]), MCU_PQ_ID_WM);
+    assert_eq!(
+        u32::from_le_bytes([wire[4], wire[5], wire[6], wire[7]]),
+        (0x2 << 16) | (0x2 << 25)
+    );
+    assert_eq!(u16::from_le_bytes([wire[8], wire[9]]), 36);
+    assert_eq!(u16::from_le_bytes([wire[10], wire[11]]), MCU_PQ_ID_WM);
+    assert_eq!(wire[16], 0);
+    assert_eq!(u32::from_le_bytes([wire[20], wire[21], wire[22], wire[23]]), 2);
+    assert_eq!(&wire[24..32], &[0u8; 8]);
+
+    // Reject non-zero reserved byte 16.
+    let mut bad_rsv16 = wire;
+    bad_rsv16[16] = 1;
+    assert_eq!(
+        McuCmdHeader::from_le_bytes(bad_rsv16),
+        Err(Mt7925Error::InvalidMcuHeader)
+    );
+
+    // Reject non-zero reserved tail bytes [24..32].
+    let mut bad_rsv_tail = wire;
+    bad_rsv_tail[31] = 0xff;
+    assert_eq!(
+        McuCmdHeader::from_le_bytes(bad_rsv_tail),
+        Err(Mt7925Error::InvalidMcuHeader)
+    );
+}
+
+#[test]
+fn wfdma_desc_ctrl_bit_isolation() {
+    let mut d = WfdmaDesc::new(0x000f_0000_1000, WFDMA_MAX_SDL0, true, false, 0, 0).unwrap();
+    assert_eq!(d.sdp0_hi(), 0x0f);
+    assert_eq!(d.sdl0(), WFDMA_MAX_SDL0);
+    assert!(d.ls0());
+    assert!(!d.ddone());
+
+    // Toggling ddone preserves sdp0_hi, sdl0, and ls0.
+    d.set_ddone(true);
+    assert!(d.ddone());
+    assert!(d.ls0());
+    assert_eq!(d.sdl0(), WFDMA_MAX_SDL0);
+    assert_eq!(d.sdp0_hi(), 0x0f);
+
+    // Updating sdl0 preserves ddone, ls0, and sdp0_hi.
+    d.set_sdl0(64).unwrap();
+    assert!(d.ddone());
+    assert!(d.ls0());
+    assert_eq!(d.sdl0(), 64);
+    assert_eq!(d.sdp0_hi(), 0x0f);
+
+    d.set_ddone(false);
+    assert!(!d.ddone());
+    assert!(d.ls0());
+    assert_eq!(d.sdl0(), 64);
+    assert_eq!(d.sdp0_hi(), 0x0f);
+}

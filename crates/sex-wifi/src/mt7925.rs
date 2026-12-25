@@ -569,7 +569,7 @@ impl<const N: usize> WfdmaRing<N> {
         let desc = WfdmaDesc::new(dma_addr, len, ls0, false, sdp1_info, ctrl2)?;
         let slot = self.head;
         self.descs[slot] = desc;
-        self.head = (self.head + 1) & (N - 1);
+        self.head = (self.head + 1) & N.wrapping_sub(1);
         self.count += 1;
         Ok(slot)
     }
@@ -584,7 +584,7 @@ impl<const N: usize> WfdmaRing<N> {
         let slot = self.tail;
         let desc = self.descs[slot];
         self.descs[slot] = WfdmaDesc::empty();
-        self.tail = (self.tail + 1) & (N - 1);
+        self.tail = (self.tail + 1) & N.wrapping_sub(1);
         self.count -= 1;
         Ok(desc)
     }
@@ -601,11 +601,21 @@ impl<const N: usize> WfdmaRing<N> {
     }
 
     /// Simulates or records hardware DMA completion writeback on descriptor `slot`.
+    ///
+    /// Rejects out-of-range or idle (not currently in-flight) slots, and rejects
+    /// `actual_len` larger than the queued descriptor's `sdl0` buffer size.
     pub fn mark_hw_done(&mut self, slot: usize, actual_len: Option<u16>) -> Result<(), Mt7925Error> {
-        if slot >= N {
+        if slot >= N || (slot.wrapping_sub(self.tail) & N.wrapping_sub(1)) >= self.count {
             return Err(Mt7925Error::InvalidSlotIndex(slot));
         }
         if let Some(len) = actual_len {
+            let queued = self.descs[slot].sdl0();
+            if len > queued {
+                return Err(Mt7925Error::TransferTooLong {
+                    len: usize::from(len),
+                    max: usize::from(queued),
+                });
+            }
             self.descs[slot].set_sdl0(len)?;
         }
         self.descs[slot].set_ddone(true);
@@ -866,6 +876,11 @@ pub fn parse_mcu_fw_trailer<'a>(
         addr.checked_add(len)
             .ok_or(Mt7925Error::FwRegionOverflow(idx))?;
 
+        // Reject file offset + length wraparound in u32 for 32-bit/64-bit parity.
+        offset
+            .checked_add(len)
+            .ok_or(Mt7925Error::FwRegionOverflow(idx))?;
+
         let off_usize = usize::try_from(offset).map_err(|_| Mt7925Error::FwRegionOverflow(idx))?;
         let len_usize = usize::try_from(len).map_err(|_| Mt7925Error::FwRegionOverflow(idx))?;
         let end_usize = off_usize
@@ -934,7 +949,9 @@ pub fn encode_mcu_fw_image(
         return Err(Mt7925Error::FwEmptyRegions);
     }
     if regions.len() > MCU_FW_MAX_REGIONS {
-        return Err(Mt7925Error::FwTooManyRegions(regions.len() as u8));
+        return Err(Mt7925Error::FwTooManyRegions(
+            u8::try_from(regions.len()).unwrap_or(u8::MAX),
+        ));
     }
 
     let mut payload_total: usize = 0;
@@ -946,6 +963,15 @@ pub fn encode_mcu_fw_image(
         spec.addr
             .checked_add(len_u32)
             .ok_or(Mt7925Error::FwRegionOverflow(idx))?;
+        for prev_idx in 0..idx {
+            let (prev_spec, prev_data) = &regions[prev_idx];
+            let prev_len = prev_data.len() as u32;
+            if ranges_overlap_u32(spec.addr, len_u32, prev_spec.addr, prev_len)
+                .ok_or(Mt7925Error::FwRegionOverflow(idx))?
+            {
+                return Err(Mt7925Error::FwOverlappingRegions(prev_idx, idx));
+            }
+        }
         payload_total = payload_total
             .checked_add(data.len())
             .ok_or(Mt7925Error::FwRegionOverflow(idx))?;
@@ -1064,14 +1090,14 @@ impl McuS2dIndex {
 /// - `[24..32]`: reserved (`0`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct McuCmdHeader {
-    pub pq_id: u16,
-    pub cid: u8,
-    pub ext_cid: u8,
-    pub seq: u8,
-    pub set_query: McuSetQuery,
-    pub s2d_index: McuS2dIndex,
-    pub ext_cid_ack: bool,
-    pub payload_len: u16,
+    pq_id: u16,
+    cid: u8,
+    ext_cid: u8,
+    seq: u8,
+    set_query: McuSetQuery,
+    s2d_index: McuS2dIndex,
+    ext_cid_ack: bool,
+    payload_len: u16,
 }
 
 const TXD1_V2_MCU_CMD_FLAGS: u32 = (0x2 << 16) | (0x2 << 25);
@@ -1106,6 +1132,58 @@ impl McuCmdHeader {
             ext_cid_ack,
             payload_len,
         })
+    }
+
+    /// Port/queue ID (`MCU_PQ_ID_WM` / `MCU_PQ_ID_FWDL`).
+    pub const fn pq_id(self) -> u16 {
+        self.pq_id
+    }
+
+    /// Command ID.
+    pub const fn cid(self) -> u8 {
+        self.cid
+    }
+
+    /// Extended / unified command ID.
+    pub const fn ext_cid(self) -> u8 {
+        self.ext_cid
+    }
+
+    /// Sequence number.
+    pub const fn seq(self) -> u8 {
+        self.seq
+    }
+
+    /// Command set/query mode.
+    pub const fn set_query(self) -> McuSetQuery {
+        self.set_query
+    }
+
+    /// Source-to-destination routing index.
+    pub const fn s2d_index(self) -> McuS2dIndex {
+        self.s2d_index
+    }
+
+    /// Whether extended command ACK is expected.
+    pub const fn ext_cid_ack(self) -> bool {
+        self.ext_cid_ack
+    }
+
+    /// Validated payload byte length (`<= MCU_CMD_MAX_PAYLOAD`).
+    pub const fn payload_len(self) -> u16 {
+        self.payload_len
+    }
+
+    /// Updates `payload_len` while preserving the `payload_len <= MCU_CMD_MAX_PAYLOAD` invariant.
+    pub fn set_payload_len(&mut self, len: u16) -> Result<(), Mt7925Error> {
+        if usize::from(len) > MCU_CMD_MAX_PAYLOAD {
+            return Err(Mt7925Error::TransferTooLong {
+                len: MCU_CMD_HEADER_BYTES + usize::from(len),
+                max: usize::from(WFDMA_MAX_SDL0),
+            });
+        }
+        self.payload_len = len;
+        Ok(())
     }
 
     /// Total frame byte length (`32 + payload_len`).
@@ -1146,6 +1224,7 @@ impl McuCmdHeader {
         let pkt_type = bytes[13];
         let set_query = McuSetQuery::from_u8(bytes[14])?;
         let seq = bytes[15];
+        let uc_d2b0_rev = bytes[16];
         let ext_cid = bytes[17];
         let s2d_index = McuS2dIndex::from_u8(bytes[18])?;
         let ext_cid_ack = match bytes[19] {
@@ -1161,7 +1240,9 @@ impl McuCmdHeader {
             || pq_id != pq_id_2
             || pkt_type != MCU_PKT_TYPE_CMD
             || txd1 != TXD1_V2_MCU_CMD_FLAGS
+            || uc_d2b0_rev != 0
             || option != MCU_TXD_VERSION_V2
+            || bytes[24..32] != [0u8; 8]
         {
             return Err(Mt7925Error::InvalidMcuHeader);
         }
