@@ -68,7 +68,10 @@ pub struct Awcc { dev: AmlName, method: [u8; 4], pub inventory: awcc::Inventory,
     /// The boost each fan has now (written by [`Awcc::steer`]).
     boost: [u8; awcc::MAX_RESOURCES],
     /// The profile we left for G-Mode's fan table (`awcc::rescue`), and the hot readings so far.
-    rescued_from: Option<u8>, hot_reads: u8 }
+    rescued_from: Option<u8>, hot_reads: u16,
+    /// How hard the fans work (`CTL_FANS`); `dirty` rewrites every boost on the next
+    /// reading (after a profile change or a wake the firmware may have dropped them).
+    pub fans: awcc::Fans, dirty: bool }
 
 impl Awcc {
     pub fn find(aml: &Aml, devices: &[Device]) -> Option<Self> {
@@ -93,7 +96,11 @@ impl Awcc {
         for p in inventory.profiles() {
             serial_println!("[sexacpi.awcc.profile] id={:#04x} kind={}", p, awcc::kind(*p).map_or("unknown", awcc::kind_name));
         }
-        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from: None, hot_reads: 0 })
+        // Alienware gaming laptops (a G-Mode profile; the x17 R1): fans always on, aiming for
+        // about 70 °C (Andreas 2026-12-25). Other AWCC machines: the firmware's own curve.
+        let fans = if inventory.profiles().iter().any(|&p| awcc::kind(p) == Some(awcc::Kind::GMode)) { awcc::Fans::Cool70 } else { awcc::Fans::Firmware };
+        serial_println!("[sexacpi.awcc.fans] mode={} why=default", fans.name());
+        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from: None, hot_reads: 0, fans, dirty: true })
     }
 
     fn fw<'a>(&'a self, aml: &'a Aml) -> Wmax<'a> { Wmax { aml, dev: &self.dev, method: self.method } }
@@ -112,6 +119,7 @@ impl Awcc {
             serial_println!("[sexacpi.awcc.reading] rpm={} celsius={} profile={} boost={:?}", fans.trim_end(), temps.trim_end(),
                 r.profile.and_then(awcc::kind).map_or("unknown", awcc::kind_name), &self.boost[..self.inventory.fan_count]);
         }
+        if r.profile != self.last.profile { self.dirty = true; }
         self.last = r;
         self.steer(aml);
         self.rescue(aml);
@@ -121,7 +129,7 @@ impl Awcc {
     /// stays very hot, then back to the profile that was on (`awcc::rescue`).
     fn rescue(&mut self, aml: &Aml) {
         let inv = self.inventory;
-        let act = awcc::rescue(&inv, &self.last, &self.boost, self.rescued_from, &mut self.hot_reads);
+        let act = awcc::rescue(&inv, &self.last, &self.boost, self.rescued_from, &mut self.hot_reads, self.fans);
         let celsius = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|k| self.last.celsius[k]).map_or(-1, |c| c as i32);
         let (cpu, gpu, rpm) = (celsius(0x01), celsius(0x06), self.last.rpm[0].map_or(-1, |v| v as i32));
         match act {
@@ -150,10 +158,11 @@ impl Awcc {
     /// Speeds the fans up earlier than the balanced firmware curve does (`awcc::steer`):
     /// a boost on top of that curve, so the firmware's own protection stays in charge.
     fn steer(&mut self, aml: &Aml) {
-        let want = awcc::steer(&self.inventory, &self.last, &self.boost);
+        let want = awcc::steer_fans(&self.inventory, &self.last, &self.boost, self.fans);
         let inv = self.inventory;
+        let dirty = core::mem::take(&mut self.dirty);
         for (i, f) in inv.fans().iter().enumerate() {
-            if want[i] == self.boost[i] { continue; }
+            if want[i] == self.boost[i] && !dirty { continue; }
             let ok = awcc::set_boost(&mut self.fw(aml), &inv, f.id, want[i]);
             let celsius = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|k| self.last.celsius[k]).map_or(-1, |c| c as i32);
             serial_println!("[sexacpi.awcc.boost] fan={} from={} to={} cpu={} gpu={} rpm={} profile={} ok={}", awcc::fan_name(f.id), self.boost[i], want[i],
@@ -163,6 +172,17 @@ impl Awcc {
             if ok { self.boost[i] = want[i]; }
         }
     }
+
+    /// A new fan mode (`CTL_FANS`, Spindle `fans`), applied at once.
+    pub fn set_fans(&mut self, aml: &Aml, mode: awcc::Fans, why: &str) {
+        serial_println!("[sexacpi.awcc.fans] mode={} why={}", mode.name(), why);
+        self.fans = mode;
+        self.dirty = true;
+        self.refresh(aml);
+    }
+
+    /// After a wake: write every boost again.
+    pub fn rewrite(&mut self) { self.dirty = true; }
 
     /// Follows the desktop's power profile with the matching firmware thermal profile.
     pub fn follow(&mut self, aml: &Aml, p: Profile) {

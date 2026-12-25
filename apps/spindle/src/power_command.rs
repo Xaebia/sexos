@@ -185,16 +185,36 @@ pub fn profile_command(args: &[u8], sb: &mut Scrollback) {
     }
 }
 
-/// `fan`: shows AWCC fan inventory and live RPM / temperature readings.
-pub fn fan_command(sb: &mut Scrollback) {
+/// `fan [MODE]`: shows AWCC fan inventory and live RPM / temperature readings, or sets how
+/// hard the fans work beyond the firmware (`CTL_FANS`): `cool70` (aim for about 70 °C, the
+/// default on Alienware gaming laptops), `high`, `medium`, `low` (never silent), `firmware`.
+pub fn fan_command(args: &[u8], sb: &mut Scrollback) {
+    const MODES: [(&[u8], u8); 5] = [(b"firmware", p::FANS_FIRMWARE), (b"low", p::FANS_LOW), (b"medium", p::FANS_MEDIUM), (b"high", p::FANS_HIGH), (b"cool70", p::FANS_COOL70)];
+    let mut w = args;
+    while let [b' ' | b'\t', rest @ ..] = w { w = rest; }
+    while let [rest @ .., b' ' | b'\t'] = w { w = rest; }
+    if !w.is_empty() {
+        let Some(&(name, v)) = MODES.iter().find(|(n, _)| *n == w) else {
+            sb.push(b"Usage: fan [cool70|high|medium|low|firmware]");
+            return;
+        };
+        let r = p::control(p::CTL_FANS, v);
+        sex_pdx::serial_record!("[spindle.fans] mode={} ok={}", core::str::from_utf8(name).unwrap_or("?"), r.is_ok() as u8);
+        match r {
+            Ok(()) => say!(sb, "fan: {} (queued; `hw sexacpi.awcc.fans` shows it taken)", core::str::from_utf8(name).unwrap_or("?")),
+            Err(e) => say!(sb, "fan: failed (status={:#x})", e),
+        }
+        return;
+    }
     let before = sb.total_lines;
     crate::hw_command::newest(b"[sexacpi.awcc]", sb);
     crate::hw_command::newest(b"[sexacpi.awcc.reading]", sb);
+    crate::hw_command::newest(b"[sexacpi.awcc.fans]", sb);
     crate::hw_command::newest(b"[sexacpi.awcc.set]", sb);
     if sb.total_lines == before {
         sb.push(b"fan: no AWCC fan controller detected in boot log.");
     } else {
-        sb.push(b"Tip: switch fan curves with `profile quiet|balanced|performance|gmode`");
+        sb.push(b"Tip: `fan cool70|high|medium|low|firmware`; fan curves also follow `profile quiet|balanced|performance|gmode`");
     }
 }
 
