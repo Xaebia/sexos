@@ -5,7 +5,7 @@ use ash::{khr, vk};
 use sex_bobbin::samples;
 use sex_satin::{place_check, rays_check};
 
-use crate::{Test, SIDE, SQUARES};
+use crate::{Test, SIDE};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -351,9 +351,9 @@ impl Side {
         self.dispatch(&p, &[SIDE, place_check::SAMPLES_EACH], &out, again)
     }
 
-    fn model(&self, again: rays_check::Again) -> Result<Vec<u32>> {
+    fn model(&self, across: u32, again: rays_check::Again) -> Result<Vec<u32>> {
         use vk::{ImageAspectFlags as A, ImageLayout as L, ImageUsageFlags as U};
-        let vertices = self.filled(&bytes(&place_check::corners(SQUARES)))?;
+        let vertices = self.filled(&bytes(&place_check::corners(across)))?;
         let color = self.image(COLOR, U::COLOR_ATTACHMENT | U::TRANSFER_SRC, A::COLOR)?;
         let depth = self.image(DEPTH, U::DEPTH_STENCIL_ATTACHMENT, A::DEPTH)?;
         let (layout, set) = self.layout(&[vk::DescriptorType::STORAGE_BUFFER])?;
@@ -389,7 +389,7 @@ impl Side {
             d.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipeline);
             d.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
             d.cmd_push_constants(c, layout, vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX, 0, &push);
-            d.cmd_draw(c, 6 * SQUARES * SQUARES, 1, 0, 0);
+            d.cmd_draw(c, 6 * across * across, 1, 0, 0);
             d.cmd_end_rendering(c);
         })?) {}
         self.words(&|d, c, to| {
@@ -405,7 +405,7 @@ impl crate::Side for Side {
             Test::Picture { sky } => self.rays(&samples::ray_picture(), &rays_check::camera(SIDE, sky), again),
             Test::Rays { kind } => self.rays(&samples::ray_speed(), &[kind, SIDE, rays_check::RAYS_EACH], again),
             Test::Texture => self.texture(again),
-            Test::Model => self.model(again),
+            Test::Model { across } => self.model(across, again),
         }
     }
 }

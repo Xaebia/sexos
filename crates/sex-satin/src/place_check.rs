@@ -83,8 +83,8 @@ pub fn model<Q: Queue>(dev: &mut Device<Q>, side: u32, across: u32, again: Again
     let vertices = dev.create_local_buffer(4 * words.len() as u64)?;
     dev.write(&vertices, 0, &words)?;
     drop(words);
-    let target = dev.create_texture(shape(side, 37)?)?;
-    let depth = dev.create_texture(shape(side, 100)?)?;
+    let target = dev.create_target(shape(side, 37)?)?;
+    let depth = dev.create_target(shape(side, 100)?)?;
     let state = State { depth: Some(Compare::Less), ..State::default() };
     let pipeline = dev.create_graphics_pipeline(&samples::scene_vert(), &samples::scene_frag(), state)?;
     let clock = dev.create_buffer(32)?;

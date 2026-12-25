@@ -242,6 +242,8 @@ pub struct Device<Q: Queue> {
     pub(crate) heap: Heap,
     /// The GPU's own memory, if any was added, and the shader that reaches it.
     local: Option<(Heap, Pipeline)>,
+    /// The part of it for pictures to draw into, if any.
+    targets: Option<Heap>,
     setup: ComputeSetup,
     set_up: bool,
     pools: Option<Pools>,
@@ -260,13 +262,13 @@ impl<Q: Queue> Device<Q> {
     pub fn new(queue: Q, base: u64, bytes: u64, setup: ComputeSetup) -> Result<Self, Error> {
         let mut heap = Heap::new(Kind::Sysmem, base, bytes);
         let fence = heap.alloc(16, 16)?;
-        let mut d = Device { queue, heap, local: None, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, fence, point: 0 };
+        let mut d = Device { queue, heap, local: None, targets: None, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, fence, point: 0 };
         d.queue.write(fence, &[0]);
         Ok(d)
     }
 
     pub fn used(&self) -> u64 {
-        self.heap.used() + self.local.as_ref().map_or(0, |l| l.0.used())
+        self.heap.used() + self.local.iter().map(|l| &l.0).chain(&self.targets).map(Heap::used).sum::<u64>()
     }
 
     /// Gives the device `[base, base + bytes)` of the GPU's own memory (VRAM), which the CPU
@@ -275,6 +277,17 @@ impl<Q: Queue> Device<Q> {
     pub fn add_local(&mut self, base: u64, bytes: u64) -> Result<(), Error> {
         let copy = self.create_pipeline(&sex_bobbin::samples::copy_words())?;
         self.local = Some((Heap::new(Kind::Vram, base, bytes), copy));
+        Ok(())
+    }
+
+    /// Gives the device more of the GPU's own memory, mapped with
+    /// [`tiled::COMPRESSED_KIND`] in pages of [`tiled::COMPRESSED_PAGE`] or larger, for
+    /// [`Device::create_target`]. After [`Device::add_local`].
+    pub fn add_targets(&mut self, base: u64, bytes: u64) -> Result<(), Error> {
+        if self.local.is_none() || base % tiled::COMPRESSED_PAGE != 0 {
+            return Err(Error::Bindings);
+        }
+        self.targets = Some(Heap::new(Kind::Vram, base, bytes));
         Ok(())
     }
 
@@ -293,7 +306,12 @@ impl<Q: Queue> Device<Q> {
     fn zeroed_local(&mut self, bytes: u64, align: u64) -> Result<Buffer, Error> {
         let bytes = (bytes + 3) & !3;
         let Some(Ok(va)) = self.local.as_mut().map(|l| l.0.alloc(bytes.max(4), align)) else { return self.zeroed(bytes, align) };
-        let b = Buffer { va, bytes };
+        self.zero(Buffer { va, bytes })
+    }
+
+    /// Clears `b`, in the GPU's own memory.
+    fn zero(&mut self, b: Buffer) -> Result<Buffer, Error> {
+        let bytes = b.bytes;
         let words = (bytes / 4) as usize;
         let zero = alloc::vec![0; words.min(STAGE_WORDS)];
         for first in (0..words).step_by(STAGE_WORDS) {
@@ -303,7 +321,7 @@ impl<Q: Queue> Device<Q> {
     }
 
     fn is_local(&self, va: u64) -> bool {
-        self.local.as_ref().is_some_and(|(h, _)| va >= h.base && va - h.base < h.size)
+        self.local.iter().map(|l| &l.0).chain(&self.targets).any(|h| va >= h.base && va - h.base < h.size)
     }
 
     /// Copies between buffers on the GPU and waits for it.
@@ -354,10 +372,8 @@ impl<Q: Queue> Device<Q> {
     }
 
     pub fn destroy_buffer(&mut self, b: Buffer) -> Result<(), Error> {
-        if self.is_local(b.va) {
-            return Ok(self.local.as_mut().map_or(Ok(()), |l| l.0.free(b.va, b.bytes.max(4)))?);
-        }
-        Ok(self.heap.free(b.va, b.bytes.max(4))?)
+        let own = self.local.iter_mut().map(|l| &mut l.0).chain(&mut self.targets).find(|h| b.va >= h.base && b.va - h.base < h.size);
+        Ok(own.unwrap_or(&mut self.heap).free(b.va, b.bytes.max(4))?)
     }
 
     fn pools(&mut self) -> Result<&mut Pools, Error> {
@@ -387,7 +403,21 @@ impl<Q: Queue> Device<Q> {
     pub fn create_texture(&mut self, shape: Shape) -> Result<Image, Error> {
         shape.check()?;
         let buffer = self.zeroed_local(shape.bytes(), tiled::ALIGN)?;
-        let t = Tiled { va: buffer.va, shape };
+        self.texture(buffer, shape, false)
+    }
+
+    /// The same for a picture to draw into, compressed while [`Device::add_targets`]'s
+    /// memory lasts. Everything else works on it as on any texture.
+    pub fn create_target(&mut self, shape: Shape) -> Result<Image, Error> {
+        shape.check()?;
+        let bytes = shape.bytes().next_multiple_of(tiled::COMPRESSED_PAGE);
+        let Some(Ok(va)) = self.targets.as_mut().map(|h| h.alloc(bytes, tiled::COMPRESSED_PAGE)) else { return self.create_texture(shape) };
+        let buffer = self.zero(Buffer { va, bytes })?;
+        self.texture(buffer, shape, true)
+    }
+
+    fn texture(&mut self, buffer: Buffer, shape: Shape, compressed: bool) -> Result<Image, Error> {
+        let t = Tiled { va: buffer.va, shape, compressed };
         self.image(buffer, t.header(&shape.whole()), Layout::Tiled(t), shape.dim)
     }
 

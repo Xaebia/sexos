@@ -3,9 +3,10 @@
 //! Satin or through Vulkan, which on SexOS is Mesa's NVK linked in. What the shaders
 //! touch lies in the graphics card's own memory on both sides.
 //!
-//!   bobbin-race bobbin | bobbin-software | vulkan | vulkan-software
+//!   bobbin-race bobbin | bobbin-plain | bobbin-software | vulkan | vulkan-software [TEST]
 //!
-//! `-software` walks the rays without the ray tracing cores. One side a run, so that each
+//! `-software` walks the rays without the ray tracing cores, `-plain` keeps pictures
+//! uncompressed. With TEST only the tests whose names start with it run. One side a run, so that each
 //! has the card for itself; take turns. Each test repeats for a second to wake the card,
 //! then for `TIMED`. A line gives the middle and the best GPU time, the middle time from
 //! one run to the next, and two numbers for the result: `sum` tells any difference,
@@ -22,8 +23,6 @@ mod vulkan;
 
 /// Lanes, pixels and texels across.
 pub const SIDE: u32 = 1024;
-/// The model is this many squares across, two triangles each.
-pub const SQUARES: u32 = 128;
 const WARM: Duration = Duration::from_millis(1000);
 const TIMED: Duration = Duration::from_millis(500);
 
@@ -35,10 +34,11 @@ pub enum Test {
     Rays { kind: u32 },
     /// Sixteen filtered samples a lane from random places.
     Texture,
-    Model,
+    /// A picture of `across` x `across` squares, two triangles each, with depth.
+    Model { across: u32 },
 }
 
-const TESTS: [(&str, Test); 8] = [
+const TESTS: [(&str, Test); 10] = [
     ("picture", Test::Picture { sky: 0 }),
     ("picture_sky8", Test::Picture { sky: 8 }),
     ("rays_past", Test::Rays { kind: 0 }),
@@ -46,7 +46,9 @@ const TESTS: [(&str, Test); 8] = [
     ("rays_scattered_first", Test::Rays { kind: 2 }),
     ("rays_scattered_nearest", Test::Rays { kind: 3 }),
     ("texture", Test::Texture),
-    ("model", Test::Model),
+    ("model_512", Test::Model { across: 16 }),
+    ("model_32768", Test::Model { across: 128 }),
+    ("model_524288", Test::Model { across: 512 }),
 ];
 
 pub trait Side {
@@ -63,9 +65,9 @@ fn middle(v: &mut [u64]) -> u64 {
 fn open(name: &str) -> Result<Box<dyn Side>, String> {
     match name {
         #[cfg(target_os = "hermit")]
-        "bobbin" | "bobbin-software" => Ok(Box::new(satin::Side::new(name == "bobbin")?)),
+        "bobbin" | "bobbin-plain" | "bobbin-software" => Ok(Box::new(satin::Side::new(name != "bobbin-software", name != "bobbin-plain")?)),
         "vulkan" | "vulkan-software" => Ok(Box::new(vulkan::Side::new(name == "vulkan")?)),
-        _ => Err("which side? bobbin, bobbin-software, vulkan or vulkan-software".into()),
+        _ => Err("which side? bobbin, bobbin-plain, bobbin-software, vulkan or vulkan-software".into()),
     }
 }
 
@@ -75,8 +77,9 @@ fn main() {
         println!("[race] side={name} error={e}");
         std::process::exit(1)
     });
+    let only = std::env::args().nth(2).unwrap_or_default();
     let mut fine = true;
-    for (test, what) in TESTS {
+    for (test, what) in TESTS.into_iter().filter(|(test, _)| test.starts_with(&only)) {
         let (mut gpu, mut turns) = (Vec::new(), Vec::new());
         let start = Instant::now();
         let mut last = start;

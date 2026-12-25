@@ -461,6 +461,14 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
         (all, w)
     };
     let (colors, depth) = (Target::colors(e), Target::depth(e));
+    let compressed = |t: &Target| (gpu.targets.0..gpu.targets.0 + gpu.targets.1).contains(&t.va) as u32;
+    for (i, c) in colors.iter().enumerate() {
+        let to = e.get(m::SET_CT_SELECT) >> (4 + 3 * i) & 7;
+        assert_eq!(e.get(m::SET_COLOR_COMPRESSION + 4 * to), c.as_ref().map_or(0, compressed), "compression of color {to}");
+    }
+    if let Some(z) = &depth {
+        assert_eq!(e.get(m::SET_Z_COMPRESSION), compressed(z), "compression of depth");
+    }
     let samples = samples(e);
     let scale = if samples.len() == 4 { 2 } else { 1 };
     let bounds = |i: usize| {

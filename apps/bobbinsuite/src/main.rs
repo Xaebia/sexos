@@ -52,6 +52,8 @@ const LOCAL_AREA_BYTES: u64 = LOCAL_AREA_PAGES * 4096;
 const SHARED_BYTES: u64 = 64 * 1024;
 /// As much of the RTX's own memory, right after it, and the point its bind seals.
 const OWN_VA: u64 = LOCAL_AREA_VA + LOCAL_AREA_BYTES;
+/// The same again, for compressed pictures.
+const TARGETS_VA: u64 = OWN_VA + LOCAL_AREA_BYTES;
 const OWN_POINT: u64 = 3;
 /// TPCs the area is sized for: the RTX 3070 Laptop has 20 (device facts); 24 leaves margin
 /// for floorswept parts that number TPCs past the enabled count.
@@ -425,6 +427,8 @@ struct Gpu {
     area_object: u64,
     /// The RTX's own memory at [`OWN_VA`], if the session got any.
     own: Result<(), &'static str>,
+    /// More of it at [`TARGETS_VA`], in compressed pages.
+    targets: Result<(), &'static str>,
     epoch: u64,
     /// Token, ring page and status page.
     contexts: [(u64, u64, u64); 2],
@@ -451,17 +455,20 @@ impl Gpu {
             let status_va = call(v3::Call::CtxPage { context: token, which: v3::PAGE_STATUS }).map_err(at("status_page"))?;
             *context = (token, ring_va, status_va);
         }
-        let mut gpu = Gpu { base, area_base, area: Err("not_bound"), area_object: 0, own: Err("not_bound"), epoch, contexts, point: 0 };
+        let mut gpu = Gpu { base, area_base, area: Err("not_bound"), area_object: 0, own: Err("not_bound"), targets: Err("not_bound"), epoch, contexts, point: 0 };
         gpu.lend(base, PAGES, BIND_VA, 1)?;
         // If any step is refused the suite still runs, without what needs the area.
         gpu.area = area_base.and_then(|at| {
             gpu.area_object = gpu.lend(at, LOCAL_AREA_PAGES, LOCAL_AREA_VA, 2).map_err(|(step, _)| step)?;
             Ok(at)
         });
-        gpu.own = call(v3::Call::VramAlloc { epoch, pages: LOCAL_AREA_PAGES }).and_then(|object| {
-            let bind = ring::Record { op: ring::OP_BIND, flags: PTE_KIND, w: [OWN_VA, object, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
-            gpu.run(1, &[bind, seal(OWN_POINT)], OWN_POINT).map(|_| ())
-        });
+        let vram = |gpu: &Gpu, va: u64, kind: u32, point: u64| {
+            let object = call(v3::Call::VramAlloc { epoch, pages: LOCAL_AREA_PAGES })?;
+            let bind = ring::Record { op: ring::OP_BIND, flags: kind, w: [va, object, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
+            gpu.run(1, &[bind, seal(point)], point).map(|_| ())
+        };
+        gpu.own = vram(&gpu, OWN_VA, PTE_KIND, OWN_POINT);
+        gpu.targets = vram(&gpu, TARGETS_VA, sex_satin::tiled::COMPRESSED_KIND, OWN_POINT + 1);
         Ok(gpu)
     }
 
@@ -1025,7 +1032,39 @@ pub extern "C" fn _start() -> ! {
         fine
     };
     if own_ok { passed += 1; }
-    let total = cases.len() + 10 - skipped;
+    // Compressed pictures: everything that draws, then what it gains, by turns.
+    let targets_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let targets = gpu.targets;
+        let mut fine = targets.is_ok();
+        if fine {
+            let put = |dev: &mut Device<&mut V3Queue>, targets: bool| {
+                dev.add_local(OWN_VA, LOCAL_AREA_BYTES)?;
+                if targets { dev.add_targets(TARGETS_VA, LOCAL_AREA_BYTES) } else { Ok(()) }
+            };
+            let (good, why) = on_device(&mut gpu, "satin_compression", LOCAL_AREA_BYTES, |dev| { put(dev, true)?; Ok(sex_satin::draw_check::run(dev)? == Default::default()) });
+            sex_pdx::serial_record!("[bobbinsuite] compression check=triangles good={} error={}", good, why);
+            fine = good && why == "none";
+            let mut want = None;
+            for round in 0..3 {
+                for targets in [false, true] {
+                    let ((ns, sum), why) = on_device(&mut gpu, "satin_compression", LOCAL_AREA_BYTES, |dev| {
+                        put(dev, targets)?;
+                        let mut ns = 0;
+                        let left = sex_satin::place_check::model(dev, 1024, 128, &mut |t| { ns = t; false })?;
+                        Ok((ns, sex_satin::place_check::sum(left.into_iter())))
+                    });
+                    let same = *want.get_or_insert(sum) == sum;
+                    sex_pdx::serial_record!("[bobbinsuite] compression round={} on={} us={} sum={:#x} same={} error={}", round, targets, ns / 1000, sum, same, why);
+                    fine &= same && why == "none";
+                }
+            }
+        }
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_compression result={} memory={:?} ms={}", if fine { "pass" } else { "fail" }, targets, sex_pdx::get_ticks().saturating_sub(t0));
+        fine
+    };
+    if targets_ok { passed += 1; }
+    let total = cases.len() + 11 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

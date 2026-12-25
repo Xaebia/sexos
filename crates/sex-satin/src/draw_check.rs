@@ -207,11 +207,11 @@ const LEVEL_COLOR: [[u8; 4]; 4] = [[255, 0, 0, 255], [0, 255, 0, 255], [40, 80, 
 pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     let rgba8 = Format::from_vk(37).ok_or(Error::Bindings)?;
     let float = Format::from_vk(100).ok_or(Error::Bindings)?;
-    let first = dev.create_texture(picture(1, [WIDTH, HEIGHT], rgba8))?;
-    let depth = dev.create_texture(picture(1, [WIDTH, HEIGHT], float))?;
-    let second = dev.create_texture(picture(1, [WIDTH, HEIGHT], rgba8))?;
+    let first = dev.create_target(picture(1, [WIDTH, HEIGHT], rgba8))?;
+    let depth = dev.create_target(picture(1, [WIDTH, HEIGHT], float))?;
+    let second = dev.create_target(picture(1, [WIDTH, HEIGHT], rgba8))?;
     let third = dev.create_image(WIDTH, HEIGHT, rgba8)?;
-    let levels = dev.create_texture(picture(4, [SIDE, SIDE], rgba8))?;
+    let levels = dev.create_target(picture(4, [SIDE, SIDE], rgba8))?;
     for (l, color) in LEVEL_COLOR.iter().enumerate() {
         let n = (SIDE >> l) as usize;
         dev.write_level(&levels, l as u32, 0, &color.repeat(n * n))?;
@@ -274,7 +274,7 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     let mut got: Vec<u8> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
     wrong.linear = compare(&got, |x, y| scene_pixel(x, y, 1).map(|p| p.0));
 
-    let [smooth, smooth_depth] = [rgba8, float].map(|f| dev.create_texture(picture(1, [2 * WIDTH, 2 * HEIGHT], f)));
+    let [smooth, smooth_depth] = [rgba8, float].map(|f| dev.create_target(picture(1, [2 * WIDTH, 2 * HEIGHT], f)));
     let (smooth, smooth_depth) = (smooth?, smooth_depth?);
     let resolver = dev.create_resolver()?;
     let mut c = dev.commands();
@@ -322,7 +322,7 @@ fn targets<Q: Queue>(dev: &mut Device<Q>) -> Result<usize, Error> {
     // RGBA8, RGBA16F, RG32 of integers, R32F; and the depth.
     let mut images = Vec::new();
     for vk in [37, 97, 101, 100, 100] {
-        images.push(dev.create_texture(picture(1, [SIDE, SIDE], Format::from_vk(vk).ok_or(Error::Bindings)?))?);
+        images.push(dev.create_target(picture(1, [SIDE, SIDE], Format::from_vk(vk).ok_or(Error::Bindings)?))?);
     }
     let corners = square(8.0, 4.0, 48.0);
     let data = words(&corners, [f64::from(SIDE); 2]);

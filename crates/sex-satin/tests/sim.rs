@@ -32,6 +32,8 @@ pub(crate) struct Gpu {
     pub instrs: u64,
     /// Memory of this test itself, bound on the GPU at its own address: start and bytes.
     pub same: (u64, u64),
+    /// Memory in compressed pages: start and bytes.
+    pub targets: (u64, u64),
     /// Texture header and sampler pools: address and last index.
     header_pool: (u64, u32),
     sampler_pool: (u64, u32),
@@ -44,7 +46,7 @@ pub(crate) struct Gpu {
 
 impl Gpu {
     pub(crate) fn new() -> Gpu {
-        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, same: (0, 0), header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false, engine3d: Default::default() }
+        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, same: (0, 0), targets: (0, 0), header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false, engine3d: Default::default() }
     }
     fn at(&self, va: u64) -> usize {
         assert!(va >= VA && va < VA + SIZE as u64, "GPU fault at {va:#x}");
@@ -2273,6 +2275,24 @@ fn the_gpus_own_memory_holds_all_but_what_the_cpu_changes() {
     assert!(sex_satin::texture_check::run_atomics(&mut dev).unwrap().none());
     let wrong = sex_satin::draw_check::run(&mut dev).unwrap();
     assert_eq!(wrong, Default::default());
+}
+
+/// Everything the drawing check does, into compressed pages. The rasterizer checks that the
+/// GPU is told which targets those are.
+#[test]
+fn draws_into_compressed_pages() {
+    let setup = push::ComputeSetup { local_memory: VA + (3 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut gpu = Gpu::new();
+    gpu.targets = (VA + (5 << 20), 3 << 20);
+    let mut dev = sex_satin::device::Device::new(SimQueue(gpu), VA, 3 << 20, setup).unwrap();
+    assert!(dev.add_targets(VA + (5 << 20), 3 << 20).is_err());
+    dev.add_local(VA + (4 << 20), 1 << 20).unwrap();
+    dev.add_targets(VA + (5 << 20), 3 << 20).unwrap();
+    assert_eq!(sex_satin::draw_check::run(&mut dev).unwrap(), Default::default());
+    let used = dev.used();
+    let plain = sex_satin::place_check::model(&mut dev, 32, 8, &mut |_| false).unwrap();
+    assert!(plain.iter().any(|&w| w != 0));
+    assert_eq!(dev.used(), used, "targets are given back");
 }
 
 /// What `place_check` times gives the same picture wherever the texture and the model lie.
