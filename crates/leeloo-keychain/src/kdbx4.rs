@@ -119,10 +119,12 @@ const VD_STR: u8 = 0x18;
 const VD_BYTES: u8 = 0x42;
 
 const MAX_ARGON2_MEMORY: u64 = 128 * 1024 * 1024;
-const MAX_ARGON2_ITERS: u64 = 128;
+const MAX_ARGON2_ITERS: u64 = 1024;
 const MAX_ARGON2_PARALLELISM: u32 = 64;
-/// Caps combined Argon2 memory * iterations to 1 GiB-passes (allows e.g. 64 MiB * 16 or 128 MiB * 8).
-const MAX_ARGON2_WORK: u64 = 1024 * 1024 * 1024;
+/// Caps combined Argon2 memory * iterations to 16 GiB-passes (64 MiB * 256 or 128 MiB * 128).
+/// KeePassXC picks the iterations by timing the computer (1 s by default, up to 5 s), so
+/// dozens of passes over 64 MiB are common in real databases.
+const MAX_ARGON2_WORK: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_KDF_SALT_LEN: usize = 1024;
 const MAX_AES_KDF_ROUNDS: u64 = 20_000_000;
 const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
@@ -1346,9 +1348,9 @@ mod tests {
             parse_kdf_vd(&build_argon2_vd(64 * 1024 * 1024, 1, MAX_ARGON2_PARALLELISM + 1, 0x13, &salt)).err(),
             Some(KdbxError::InvalidFormat)
         );
-        // Combined memory * iterations > MAX_ARGON2_WORK (1 GiB-passes) must be rejected.
+        // Combined memory * iterations > MAX_ARGON2_WORK (16 GiB-passes) must be rejected.
         assert_eq!(
-            parse_kdf_vd(&build_argon2_vd(MAX_ARGON2_MEMORY, 16, 1, 0x13, &salt)).err(),
+            parse_kdf_vd(&build_argon2_vd(MAX_ARGON2_MEMORY, 129, 1, 0x13, &salt)).err(),
             Some(KdbxError::InvalidFormat)
         );
         // Non-KiB multiple memory and too-short salt must be rejected.
@@ -1381,6 +1383,16 @@ mod tests {
         vd_put_u64(&mut aes_dos, "R", MAX_AES_KDF_ROUNDS + 1);
         aes_dos.push(VD_END);
         assert_eq!(parse_kdf_vd(&aes_dos).err(), Some(KdbxError::InvalidFormat));
+    }
+
+    #[test]
+    fn kdbx4_accepts_rounds_that_keepassxc_measures() {
+        // KeePassXC picks the rounds by timing the computer, so 64 MiB with dozens of
+        // rounds is an ordinary database, not an attack.
+        let salt = [0x11u8; 32];
+        for iters in [16, 24, 60, 200] {
+            assert!(parse_kdf_vd(&build_argon2_vd(64 * 1024 * 1024, iters, 2, 0x13, &salt)).is_ok(), "{iters} rounds");
+        }
     }
 
     #[test]
