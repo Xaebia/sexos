@@ -147,16 +147,43 @@ pub enum Auth<'a> {
 pub enum Mech { Plain, XOAuth2 }
 
 impl Auth<'_> {
-    pub(crate) fn sasl(&self) -> (&'static str, String) {
+    pub(crate) fn sasl(&self) -> Result<(&'static str, String)> {
+        let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+        let has_keychain_bad = |s: &str| {
+            s.is_empty()
+                || s.bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || b == b'{' || b == b'}')
+        };
         match self {
             Auth::Plain { user, password } => {
-                let mut raw = Vec::new();
-                raw.push(0); raw.extend_from_slice(user.as_bytes()); raw.push(0); raw.extend_from_slice(password.as_bytes());
-                ("PLAIN", b64::encode(&raw))
+                if has_ctl(user) || password.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+                    return Err(Error::Protocol("invalid control character in SASL PLAIN credentials".into()));
+                }
+                let mut raw = Vec::with_capacity(user.len() + password.len() + 2);
+                raw.push(0);
+                raw.extend_from_slice(user.as_bytes());
+                raw.push(0);
+                raw.extend_from_slice(password.as_bytes());
+                Ok(("PLAIN", b64::encode(&raw)))
             }
-            Auth::XOAuth2 { user, token } => ("XOAUTH2", b64::encode(alloc::format!("user={user}\x01auth=Bearer {token}\x01\x01").as_bytes())),
-            Auth::Keychain { mech: Mech::Plain, user, entry } => ("PLAIN", alloc::format!("{{{{secret {entry} plain {user}}}}}")),
-            Auth::Keychain { mech: Mech::XOAuth2, user, entry } => ("XOAUTH2", alloc::format!("{{{{secret {entry} xoauth2 {user}}}}}")),
+            Auth::XOAuth2 { user, token } => {
+                if has_ctl(user) || has_ctl(token) || token.bytes().any(|b| b.is_ascii_whitespace()) {
+                    return Err(Error::Protocol("invalid character in SASL XOAUTH2 credentials".into()));
+                }
+                Ok((
+                    "XOAUTH2",
+                    b64::encode(alloc::format!("user={user}\x01auth=Bearer {token}\x01\x01").as_bytes()),
+                ))
+            }
+            Auth::Keychain { mech, user, entry } => {
+                if has_keychain_bad(entry) || has_keychain_bad(user) {
+                    return Err(Error::Protocol("invalid character in keychain auth parameters".into()));
+                }
+                match mech {
+                    Mech::Plain => Ok(("PLAIN", alloc::format!("{{{{secret {entry} plain {user}}}}}"))),
+                    Mech::XOAuth2 => Ok(("XOAUTH2", alloc::format!("{{{{secret {entry} xoauth2 {user}}}}}"))),
+                }
+            }
         }
     }
     pub(crate) fn is_secret(&self) -> bool { matches!(self, Auth::Keychain { .. }) }
