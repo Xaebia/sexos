@@ -53,9 +53,10 @@ fn boot_module(suffix: &str, hhdm_tag: &str, on_absent: impl FnOnce()) -> Option
         .and_then(|m| m.modules().iter().find(|m| m.path().ends_with(suffix)))
         .map(|m| m.data());
     let Some(data) = mod_data else { on_absent(); return None; };
+    let offset = hhdm(hhdm_tag);
     let (virt, raw_len) = (data.as_ptr() as u64, data.len());
     let length = (raw_len as u64).next_multiple_of(4096);
-    (virt % 4096 == 0 && length != 0).then_some((virt - hhdm(hhdm_tag), length, raw_len))
+    (virt % 4096 == 0 && length != 0).then(|| (virt - offset, length, raw_len))
 }
 fn map_phys(va: u64, phys: u64, len: u64, flags: PageTableFlags, pkey: u8, vas_tag: &str, map_tag: &str) -> u64 {
     GLOBAL_VAS.lock().as_mut().expect(vas_tag)
@@ -989,7 +990,7 @@ pub fn class_dma(pd_id: u32, kind: crate::device_lease::Kind) {
     let (region, bytes) = kind.dma();
     dma_at(pd_id, kind.dma_slot(), region, bytes);
     if kind == Kind::Wifi { firmware_pack(pd_id, sex_pdx::pci_command::SLOT_WIFI_FIRMWARE, sex_pdx::pci_command::WIFI_FIRMWARE_REGION_ID); }
-    if kind == Kind::NvidiaGpu {
+    if kind==crate::device_lease::Kind::NvidiaGpu {
         use sex_pdx::nvidia_gpu as n;
         module_region(pd_id, n::SLOT_FIRMWARE, n::FIRMWARE_REGION_ID, n::FIRMWARE_MODULE);
     }
@@ -1063,17 +1064,17 @@ fn module_region(pd_id: u32, slot: u64, region_id: u32, name: &str) {
 pub fn init_bluetooth(usb: u32, cufflinks: u32, files: u32, bell: u32, shell: u32) {
     use sex_pdx::{bt_audio as a, bt_hci as b, bt_ui as u};
     require_boot();
-    if domain(cufflinks).is_none() { return; }
+    let Some(pd) = (cufflinks != 0).then(|| DOMAIN_REGISTRY.get(cufflinks)).flatten() else { return };
     paired(usb, cufflinks, b::SLOT, b::REGION_ID, b::BYTES, true);
     grant_route(usb, b::NOTIFY_SLOT, cufflinks);
-    grant_route(cufflinks, sex_pdx::SLOT_STORAGE, files);
+    if files != 0 { pd.grant_capability(sex_pdx::SLOT_STORAGE, CapabilityData::Domain(files)); }
     firmware_pack(cufflinks, b::FIRMWARE_SLOT, b::FIRMWARE_REGION_ID);
     serial_println!("[boot.bt.hci] usb={usb} cufflinks={cufflinks} files={files} slot={} bytes={} runtime_mint=0", b::SLOT, b::BYTES);
     paired(bell, cufflinks, a::SLOT, a::REGION_ID, a::BYTES, true);
     serial_println!("[boot.bt.audio] bell={bell} cufflinks={cufflinks} slot={} bytes={} runtime_mint=0", a::SLOT, a::BYTES);
     // The desktop's Bluetooth panel: a shared region and Cufflinks's wake route to the Shell.
     paired(shell, cufflinks, u::SLOT, u::REGION_ID, u::BYTES, true);
-    grant_route(cufflinks, u::NOTIFY_SLOT, shell);
+    if shell != 0 { pd.grant_capability(u::NOTIFY_SLOT, CapabilityData::Domain(shell)); }
     serial_println!("[boot.bt.ui] shell={shell} cufflinks={cufflinks} slot={} notify={} runtime_mint=0", u::SLOT, u::NOTIFY_SLOT);
 }
 
@@ -1089,7 +1090,7 @@ fn grant_program_bank(writer: &ProtectionDomain, writer_slot: u64, client_slot: 
 pub fn init_usb_uvc(usb: u32, uvc: u32) {
     use sex_pdx::usb_uvc as u;
     require_boot();
-    let Some(uvc_pd) = domain(uvc) else { return };
+    let Some(uvc_pd) = (uvc != 0).then(|| DOMAIN_REGISTRY.get(uvc)).flatten() else { return };
     paired(usb, uvc, u::SLOT, u::REGION_ID, u::BYTES, true);
     grant_route(usb, u::NOTIFY_SLOT, uvc);
     let phys = backing(u::FRAME_BYTES);
