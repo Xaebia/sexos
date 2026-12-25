@@ -13,6 +13,7 @@ use sex_satin::qmd::{self, Qmd};
 use sex_satin::ring::{self, Channel, Ring, Timeline};
 use sex_satin::root::Root;
 mod differential;
+mod raster;
 mod texture;
 
 pub(crate) const VA: u64 = 0x1_0000_0000;
@@ -28,6 +29,8 @@ pub(crate) struct Gpu {
     sem: [u32; 3],
     pub launches: u32,
     pub instrs: u64,
+    /// Memory of this test itself, bound on the GPU at its own address: start and bytes.
+    pub same: (u64, u64),
     /// Texture header and sampler pools: address and last index.
     header_pool: (u64, u32),
     sampler_pool: (u64, u32),
@@ -35,21 +38,33 @@ pub(crate) struct Gpu {
     /// whether the running launch had all three.
     invalidated: u32,
     textures_fresh: bool,
+    engine3d: raster::Engine,
 }
 
 impl Gpu {
     pub(crate) fn new() -> Gpu {
-        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false }
+        Gpu { mem: vec![0; SIZE], line_len: 0, dst: 0, inline_at: 0, inline_left: 0, sem: [0; 3], launches: 0, instrs: 0, same: (0, 0), header_pool: (0, 0), sampler_pool: (0, 0), invalidated: 0, textures_fresh: false, engine3d: Default::default() }
     }
     fn at(&self, va: u64) -> usize {
         assert!(va >= VA && va < VA + SIZE as u64, "GPU fault at {va:#x}");
         (va - VA) as usize
     }
+    fn is_same(&self, va: u64) -> bool {
+        va >= self.same.0 && va + 4 <= self.same.0 + self.same.1
+    }
     pub(crate) fn r32(&self, va: u64) -> u32 {
+        if self.is_same(va) {
+            // SAFETY: the test keeps this memory alive and out of its own hands meanwhile.
+            return unsafe { (va as *const u32).read_volatile() };
+        }
         let i = self.at(va);
         u32::from_le_bytes(self.mem[i..i + 4].try_into().unwrap())
     }
     pub(crate) fn w32(&mut self, va: u64, v: u32) {
+        if self.is_same(va) {
+            // SAFETY: as in `r32`.
+            return unsafe { (va as *mut u32).write_volatile(v) };
+        }
         let i = self.at(va);
         self.mem[i..i + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -62,14 +77,15 @@ impl Gpu {
             let sec = h >> 29;
             let count = (h >> 16) & 0x1fff;
             let mut method = (h & 0xfff) << 2;
+            let subc = h >> 13 & 7;
             i += 1;
             if sec == 4 {
-                self.method(method, count);
+                self.on(subc, method, count);
                 continue;
             }
             for n in 0..count as usize {
                 let v = words[i + n];
-                self.method(method, v);
+                self.on(subc, method, v);
                 match sec {
                     1 => method += 4,
                     5 if n == 0 => method += 4,
@@ -77,6 +93,13 @@ impl Gpu {
                 }
             }
             i += count as usize;
+        }
+    }
+
+    fn on(&mut self, subc: u32, m: u32, v: u32) {
+        match subc {
+            sex_satin::draw::SUBC_3D => raster::method(self, m, v),
+            _ => self.method(m, v),
         }
     }
 
@@ -117,6 +140,14 @@ impl Gpu {
                 let a = (self.sem[0] as u64) << 32 | self.sem[1] as u64;
                 let p = self.sem[2];
                 self.w32(a, p);
+                if v >> 28 & 1 == 0 {
+                    // FOUR_WORDS: the time in nanoseconds at byte 8. This clock only
+                    // knows how many instructions ran.
+                    assert_eq!(a % 16, 0, "a four-word report's address");
+                    self.w32(a + 4, 0);
+                    self.w32(a + 8, self.instrs as u32);
+                    self.w32(a + 12, (self.instrs >> 32) as u32);
+                }
             }
             _ => {}
         }
@@ -144,7 +175,7 @@ impl Gpu {
         for gz in 0..groups[2] {
             for gy in 0..groups[1] {
                 for gx in 0..groups[0] {
-                    let env = Env { local_bytes, prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
+                    let env = Env { header: None, local_bytes, prog, cb0, cb0_size, regs, ctaid: [gx, gy, gz], uses_bar };
                     self.workgroup(&env, local, shared_bytes);
                 }
             }
@@ -168,13 +199,18 @@ impl Gpu {
                     let n = ths.len() as u32;
                     let mut p = [false; 8];
                     p[7] = true;
-                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, local: Vec::new() });
+                    ths.push(Th { r: [0; 256], p, pc: env.prog, tid: [tx, ty, tz], lane: n % 32, at: None, done: false, bars: 0, local: Vec::new(), pixel: Default::default() });
                 }
             }
         }
+        self.threads(env, &mut ths, &mut shared);
+    }
+
+    /// Runs threads to their end, meeting where they must.
+    fn threads(&mut self, env: &Env, ths: &mut Vec<Th>, shared: &mut [u8]) {
         loop {
             for t in ths.iter_mut().filter(|t| !t.done && t.at.is_none()) {
-                match self.step(t, env, &mut shared) {
+                match self.step(t, env, shared) {
                     Ev::Exit => t.done = true,
                     ev => t.at = Some(ev),
                 }
@@ -182,7 +218,7 @@ impl Gpu {
             if ths.iter().all(|t| t.done) {
                 return;
             }
-            let mut moved = false;
+            let mut moved = raster::neighbours(ths);
             // Shuffles, warp by warp.
             for w in 0..ths.len().div_ceil(32) {
                 let n = ths.len();
@@ -409,6 +445,38 @@ impl Gpu {
             let fl = f32::from_bits;
             match (base, opc) {
                 (_, 0x94d) => out!(Ev::Exit),
+                (_, 0x321) => {
+                    assert_eq!((f(24, 8), f(32, 8), f(74, 2), bit(79)), (255, 255, 0, false), "ALD.32 of this vertex");
+                    set(&mut r, d, env.header.as_ref().expect("a header").input(&th.pixel, f(40, 10) as u32));
+                }
+                (_, 0x322) => {
+                    assert_eq!((f(24, 8), f(64, 8)), (255, 255), "AST without an offset");
+                    let (at, first) = (f(40, 10) as u32, f(32, 8));
+                    for k in 0..f(74, 2) + 1 {
+                        env.header.as_ref().expect("a header").output(&mut th.pixel, at + 4 * k as u32, reg(&r, first + k));
+                    }
+                }
+                (_, 0x326) => {
+                    // IPA.PASS, or IPA.CONSTANT, at the pixel's middle; no offset.
+                    assert_eq!((f(32, 8), f(76, 2), f(79, 2), f(81, 3)), (255, 0, 0, 7), "IPA modifiers");
+                    let v = env.header.as_ref().expect("a header").spread(&th.pixel, 4 * f(64, 8) as u32, bit(78));
+                    set(&mut r, d, v);
+                }
+                (_, 0x95b) => {
+                    assert!(env.header.as_ref().is_some_and(|h| h.kills()), "KIL without its bit in the header");
+                    th.pixel.killed = true;
+                }
+                (_, 0x822) => {
+                    let (ops, lane) = (f(32, 8), th.lane & 3);
+                    assert!(env.header.is_some(), "FSWZADD outside a pixel shader");
+                    let (x, y) = (fl(a), fl(c));
+                    set(&mut r, d, match ops >> (2 * (3 - lane)) & 3 {
+                        0 => x + y,
+                        1 => x - y,
+                        2 => y - x,
+                        _ => x,
+                    }.to_bits());
+                }
                 (_, 0x237) => {
                     // IMMA.16832.S8.S8 (only the ptxas form: modifier bytes 0x5c, 0x40).
                     assert_eq!((f(72, 8), f(80, 8)), (0x5c, 0x40), "IMMA modifiers");
@@ -430,52 +498,75 @@ impl Gpu {
                     out!(Ev::Hmma { pc: pc - 16, d, a: a4, b: b2, c: c4 })
                 }
                 // Texture unit (bound handles, 2D): TEX, TLD, TLD4, TXQ, SULD.P, SUST.P.
-                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6f | 0xb97 | 0xb9b) => {
+                (_, 0xb60 | 0xb66 | 0xb63 | 0xb6c | 0xb6f | 0xb97 | 0xb9b | 0x394 | 0x396) => {
                     assert!(self.textures_fresh, "texture caches not invalidated before this launch");
-                    let off = f(40, 14) as u32 * 4;
-                    assert_eq!(f(54, 5), 0, "handle in c[0x0]");
-                    assert!(off + 4 <= cb0_size);
-                    let handle = self.r32(cb0 + off as u64);
-                    let m = texture::Image::load(self, handle);
-                    let (an, bn) = (f(24, 8), f(32, 8));
-                    let next = |r: &[u32; 256]| {
-                        assert_eq!(an % 2, 0, "register pair");
-                        reg(r, an + 1)
+                    let handle = if matches!(opc, 0x394 | 0x396) {
+                        assert_eq!(f(40, 20), 0, "handle in a register");
+                        reg(&r, f(64, 8))
+                    } else {
+                        let off = f(40, 14) as u32 * 4;
+                        assert_eq!(f(54, 5), 0, "handle in c[0x0]");
+                        assert!(off + 4 <= cb0_size);
+                        self.r32(cb0 + off as u64)
                     };
+                    let field = |lo: u32, n: u32| f(lo, n) as u32;
+                    let (an, bn) = (f(24, 8), f(32, 8));
                     let texel = match opc {
                         0xb6f => {
                             assert_eq!((f(61, 3), f(64, 8)), (0, 255), "TXQ of TEX_HEADER_DIMENSION");
-                            let v = match f(72, 4) { 1 => m.width, 2 => m.height, x => panic!("TXQ mask {x}") };
-                            set(&mut r, d, v as u32);
+                            let mask = f(72, 4) as u32;
+                            assert!(mask.is_power_of_two(), "TXQ mask {mask}");
+                            set(&mut r, d, texture::Image::load(self, handle).query(a, mask.trailing_zeros() as usize));
+                            continue;
+                        }
+                        0x394 | 0x396 => {
+                            // SUATOM.D.<op>.STRONG.GPU.IGN / SUATOM.D.CAS, no predicate out.
+                            assert_eq!((f(60, 1), f(72, 1), f(74, 10), bit(84)), (0, 0, 0x3b8, true), "surface atomic modifiers");
+                            assert_ne!(bn, 255, "the RTX refuses a surface atomic with RZ as its data");
+                            let m = texture::Image::load(self, handle);
+                            let at = texture::surface(&m, field(61, 3), an as u32, &|n| reg(&r, n as _));
+                            let x = reg(&r, bn);
+                            let old = if opc == 0x396 {
+                                assert_eq!((bn % 2, f(85, 6)), (0, 0), "CAS takes a register pair");
+                                let new = reg(&r, bn + 1);
+                                m.atomic(self, at, |old| if old == x { new } else { old })
+                            } else {
+                                m.atomic(self, at, |old| atom_op(field(87, 4), bit(73), old, x))
+                            };
+                            set(&mut r, d, old);
                             continue;
                         }
                         0xb97 | 0xb9b => {
-                            // SU*.P.2D.STRONG.SM.IGN, all four channels.
-                            assert_eq!((f(60, 4), f(72, 8), bit(84)), (6, 0xaf, true), "surface modifiers");
-                            let (x, y) = (a as i32 as i64, next(&r) as i32 as i64);
+                            // SU*.P.STRONG.SM.IGN, all four channels.
+                            assert_eq!((f(60, 1), f(72, 8), bit(84)), (0, 0xaf, true), "surface modifiers");
+                            let m = texture::Image::load(self, handle);
+                            let at = texture::surface(&m, field(61, 3), an as u32, &|n| reg(&r, n as _));
                             if opc == 0xb9b {
                                 assert_eq!(bn % 4, 0, "register quad");
-                                m.store(self, x, y, [0, 1, 2, 3].map(|k| reg(&r, bn + k)));
+                                m.store(self, at, [0, 1, 2, 3].map(|k| reg(&r, bn + k)));
                                 continue;
                             }
                             assert_eq!(d % 4, 0, "register quad");
-                            let v = m.texel(self, x, y);
+                            let v = m.texel(self, 0, at);
                             for k in 0..4 {
                                 set(&mut r, d + k, v[k as usize]);
                             }
                             continue;
                         }
                         _ => {
-                            assert_eq!((f(60, 4), f(72, 4), f(81, 4)), (3, 0xf, 0xf), "texture modifiers");
-                            // LL (3) puts x and y in operand a and the level in b.
-                            let b = reg(&r, bn);
-                            let (x, y) = if opc != 0xb63 && f(87, 2) == 3 { (a, next(&r)) } else { (a, b) };
-                            let s = |gpu: &Gpu| texture::Sampler::load(gpu, handle);
-                            match opc {
-                                0xb66 => m.texel(self, x as i32 as i64, y as i32 as i64),
-                                0xb63 => s(self).gather(self, &m, fl(x), fl(y), f(87, 2) as usize),
-                                _ => s(self).sample(self, &m, fl(x), fl(y)),
-                            }
+                            assert_eq!((f(72, 4), f(81, 4)), (0xf, 0xf), "texture modifiers");
+                            let near = if texture::wants_neighbours(opc, field(87, 2)) {
+                                let Some(slopes) = th.pixel.slopes.take() else {
+                                    let place = texture::place(field(61, 3), an as u32, &|n| reg(&r, n as _));
+                                    // Again, once the neighbours are here too.
+                                    pc -= 16;
+                                    out!(Ev::Slopes { pc, place })
+                                };
+                                texture::level_of(self, handle, slopes)
+                            } else {
+                                0.0
+                            };
+                            texture::unit(self, opc as u32, handle, near, &field, &|n| reg(&r, n as _))
                         }
                     };
                     let d2 = f(64, 8);
@@ -506,8 +597,18 @@ impl Gpu {
                     let tw = self.r32(t) & 0xfff;
                     assert_eq!(tw, 0x941, "BSSY target is not a BSYNC");
                     assert_eq!((self.r32(t) >> 16) & 0xf, f(16, 4) as u32, "BSSY/BSYNC barrier");
+                    // Lanes that left without BREAK would keep the others waiting.
+                    assert_eq!(th.bars & 1 << f(16, 4), 0, "BSSY of a barrier this thread is still in");
+                    th.bars |= 1 << f(16, 4);
                 }
-                (_, 0x941) => {}
+                (_, 0x941) => {
+                    assert_eq!(th.bars >> f(16, 4), 1, "BSYNC while in an inner barrier, or not in this one");
+                    th.bars &= !(1 << f(16, 4));
+                }
+                (_, 0x942) => {
+                    assert_ne!(th.bars & 1 << f(16, 4), 0, "BREAK of a barrier this thread is not in");
+                    th.bars &= !(1 << f(16, 4));
+                }
                 (_, 0xb1d) => out!(Ev::Bar),
                 (_, 0xf89) | (_, 0x589) => {
                     let val = reg(&r, f(24, 8));
@@ -781,13 +882,13 @@ impl Gpu {
                     set(&mut r, d, v);
                 }
                 (_, 0x307) => {
-                    // FRND.FLOOR / .CEIL / .TRUNC.
+                    // FRND (ties to even) / .FLOOR / .CEIL / .TRUNC.
                     let x = fl(reg(&r, f(32, 8)));
                     let v = match f(78, 2) {
                         1 => x.floor(),
                         2 => x.ceil(),
                         3 => x.trunc(),
-                        _ => panic!("FRND mode"),
+                        _ => x.round_ties_even(),
                     };
                     set(&mut r, d, v.to_bits());
                 }
@@ -952,12 +1053,17 @@ fn atom_op(op: u32, signed: bool, old: u32, x: u32) -> u32 {
         1 => old.min(x),
         2 if signed => (old as i32).max(x as i32) as u32,
         2 => old.max(x),
+        5 => old & x,
+        6 => old | x,
+        7 => old ^ x,
         8 => x,
         o => panic!("atomic op {o}"),
     }
 }
 
 struct Env {
+    /// A graphics shader's header, in front of its code.
+    header: Option<raster::Header>,
     local_bytes: u32,
     prog: u64,
     cb0: u64,
@@ -971,6 +1077,8 @@ struct Env {
 enum Ev {
     Exit,
     Bar,
+    /// At a TEX that takes its level from the neighbours: where, and what it samples.
+    Slopes { pc: u64, place: [f32; 3] },
     /// At a shuffle: its address, destination register, this lane's value, its lane
     /// operand, the mode (IDX UP DOWN BFLY) and the clamp.
     Shfl { pc: u64, d: u64, val: u32, lane: u32, mode: u32, clamp: u32 },
@@ -983,6 +1091,7 @@ enum Ev {
 }
 
 struct Th {
+    pixel: raster::Pixel,
     r: [u32; 256],
     p: [bool; 8],
     pc: u64,
@@ -990,6 +1099,8 @@ struct Th {
     lane: u32,
     at: Option<Ev>,
     done: bool,
+    /// Convergence barriers this thread has joined (BSSY) and not left (BSYNC, BREAK).
+    bars: u16,
     /// Local memory (register spills), grown on first touch.
     local: Vec<u8>,
 }
@@ -1659,6 +1770,50 @@ fn the_compute_api_stores_and_samples_images() {
     assert_eq!(dev.queue.0.launches, 6);
 }
 
+/// Shaders ask the program for pieces of a file and log lines, in rings with room and
+/// without; places they take and leave empty are passed over.
+#[test]
+fn shaders_ask_the_program_for_things() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 4 << 20, setup).unwrap();
+    let before = dev.used();
+    let r = sex_satin::request_check::run(&mut dev, false).unwrap();
+    eprintln!("{r:?}");
+    assert_eq!((r.wrong, r.during, r.waited), (0, 0, None));
+    assert!(r.logged >= 64 && r.dropped > 0 && r.served > 576);
+    assert_eq!(dev.used(), before);
+}
+
+/// A tree of Rust references, walked by a shader through the same references.
+#[test]
+fn a_shader_walks_the_cpus_own_tree() {
+    use sex_satin::{device::Device, shared_check};
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut memory = vec![0u64; shared_check::BYTES.div_ceil(8)];
+    let mut gpu = Gpu::new();
+    gpu.same = (memory.as_ptr() as u64, shared_check::BYTES as u64);
+    let mut dev = Device::new(SimQueue(gpu), VA, 4 << 20, setup).unwrap();
+    assert_eq!(shared_check::run(&mut dev, &mut memory), Ok(0));
+}
+
+/// Every texture shape through the compute API: filtering, levels, layers and faces, and
+/// stores the CPU then finds where the layout says.
+#[test]
+fn the_compute_api_reads_and_writes_tiled_textures() {
+    use sex_satin::device::Device;
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    let before = dev.used();
+    let wrong = sex_satin::texture_check::run(&mut dev).unwrap();
+    assert!(wrong.none() && wrong.rounded == 0, "{wrong:?}");
+    let wrong = sex_satin::texture_check::run_atomics(&mut dev).unwrap();
+    assert!(wrong.none(), "{wrong:?}");
+    assert_eq!(dev.queue.0.launches, 3 + 2 + 1 + 15 * 3);
+    // Only the pools stay.
+    assert_eq!(dev.used() - before, 40 << 10);
+}
+
 /// std's float math for the stage V4 references.
 struct StdMath;
 impl sex_bobbin::samples::lang::FloatMath for StdMath {
@@ -1669,6 +1824,9 @@ impl sex_bobbin::samples::lang::FloatMath for StdMath {
     fn powf(&self, x: f32, y: f32) -> f32 { x.powf(y) }
     fn ln(&self, x: f32) -> f32 { x.ln() }
     fn exp2(&self, x: f32) -> f32 { x.exp2() }
+    fn atan2(&self, y: f32, x: f32) -> f32 { y.atan2(x) }
+    fn sin(&self, x: f32) -> f32 { x.sin() }
+    fn cos(&self, x: f32) -> f32 { x.cos() }
     fn log2(&self, x: f32) -> f32 { x.log2() }
     fn sqrt(&self, x: f32) -> f32 { x.sqrt() }
     fn tanh(&self, x: f32) -> f32 { x.tanh() }
@@ -1686,7 +1844,7 @@ fn shader_language_kernels_run() {
 /// and every result must still match.
 #[test]
 fn shader_language_kernels_run_with_spills() {
-    let spilled = run_lang(&sex_bobbin::Options { max_regs: 16 });
+    let spilled = run_lang(&sex_bobbin::Options { max_regs: 16, ..Default::default() });
     assert!(spilled >= 3, "only {spilled} kernels spilled");
 }
 
@@ -1923,4 +2081,130 @@ fn zebra_add_adds_in_place() {
     for i in 0..300 {
         assert_eq!(f32::from_bits(got[i]), i as f32 * 0.5 + (1.0 - i as f32), "y[{i}]");
     }
+}
+
+/// Self-tuning on Zebra's Q4_K product: every kernel tried gives the same bits, and the
+/// one kept is not slower by the simulator's clock (instructions run).
+#[test]
+fn tuning_keeps_the_fastest_kernel_that_agrees() {
+    let spirv = sex_bobbin::spirv::words_from_bytes(include_bytes!("zebra/matvec_q4k.spv")).unwrap();
+    let words = |b: &[u8]| -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let (w, x) = (words(include_bytes!("zebra/matvec_q4k.w.in.bin")), words(include_bytes!("zebra/matvec_q4k.x.in.bin")));
+    let setup = sex_satin::push::ComputeSetup { local_memory: VA + 0x2f_0000, local_memory_bytes: 0x1_0000, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA + 0x1000, 0x2e_0000, setup).unwrap();
+    let before = dev.used();
+    let [wb, xb, out] = [w.len(), x.len(), 8].map(|n| dev.create_buffer(n as u64 * 4).unwrap());
+    dev.write(&wb, 0, &w).unwrap();
+    dev.write(&xb, 0, &x).unwrap();
+    let (p, r) = sex_satin::tune::tune(
+        &mut dev,
+        &spirv,
+        &mut |c, dev, p| c.dispatch(dev, p, &[&wb, &xb, &out], &[512, 6], [2, 1, 1]),
+        &mut |dev| {
+            let mut o = vec![0; 8];
+            dev.read(&out, 0, &mut o)?;
+            Ok(o)
+        },
+    )
+    .unwrap();
+    eprintln!("[satin.tune] {} -> {} instructions run, {:?}, {} tried", r.first.ns, r.kept.ns, r.kept.how, r.trials.len());
+    assert!(r.trials.len() >= 6 && r.trials.iter().all(|t| t.same), "{:?}", r.trials);
+    assert!(r.kept.ns <= r.first.ns);
+    dev.destroy_pipeline(p).unwrap();
+    for b in [wb, xb, out] {
+        dev.destroy_buffer(b).unwrap();
+    }
+    assert_eq!(dev.used(), before);
+}
+
+/// A pipeline that is improved while it is in use: every frame computes the same bits, no
+/// swap makes a frame longer, and after a while nothing is measured any more.
+#[test]
+fn a_running_program_gets_faster_shaders_between_frames() {
+    use sex_satin::live::Live;
+    let spirv = sex_bobbin::spirv::words_from_bytes(include_bytes!("zebra/matvec_q4k.spv")).unwrap();
+    let words = |b: &[u8]| -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let (w, x) = (words(include_bytes!("zebra/matvec_q4k.w.in.bin")), words(include_bytes!("zebra/matvec_q4k.x.in.bin")));
+    let setup = push::ComputeSetup { local_memory: VA + 0x2f_0000, local_memory_bytes: 0x1_0000, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA + 0x1000, 0x2e_0000, setup).unwrap();
+    let before = dev.used();
+    let [wb, xb, out] = [w.len(), x.len(), 8].map(|n| dev.create_buffer(n as u64 * 4).unwrap());
+    dev.write(&wb, 0, &w).unwrap();
+    dev.write(&xb, 0, &x).unwrap();
+    let mut live: Live<sex_satin::device::Pipeline> = {
+        // A poor start: no loop unrolled.
+        let poor = sex_bobbin::Tuning { unroll: 0, ..Default::default() };
+        Live::from(&mut dev, spirv.clone(), sex_bobbin::Options { tuning: Some(poor), ..Default::default() }).unwrap()
+    };
+    let mut first = None;
+    let (mut frames, mut swaps) = (0, 0);
+    let mut frame = |dev: &mut sex_satin::device::Device<SimQueue>, live: &mut Live<sex_satin::device::Pipeline>| {
+        let mut c = dev.commands();
+        dev.write(&out, 0, &[0xdead_beef; 8]).unwrap();
+        live.record(dev, &mut c, |c, dev, p| c.dispatch(dev, p, &[&wb, &xb, &out], &[512, 6], [2, 1, 1])).unwrap();
+        dev.submit(c).unwrap();
+        let mut got = [0u32; 8];
+        dev.read(&out, 0, &mut got).unwrap();
+        assert_eq!(*first.get_or_insert(got), got, "a frame differs");
+        live.after(dev).unwrap()
+    };
+    while !live.settled() {
+        assert!(frames < 2000, "never settles");
+        live.step(&mut dev).unwrap();
+        if let Some(s) = frame(&mut dev, &mut live) {
+            assert!(s.after * 1000 <= s.before * 980, "{s:?}");
+            swaps += 1;
+        }
+        frames += 1;
+    }
+    eprintln!("[satin.live] settled after {frames} frames, {swaps} swaps, {:?}", live.how());
+    assert!(swaps > 0);
+
+    // Shaders that do not compile change nothing; new ones start the search again, and a
+    // build of the old ones that comes late is not used.
+    let how = live.how();
+    assert!(live.replace(&mut dev, vec![1, 2, 3]).is_err());
+    assert!(live.settled() && live.how() == how);
+    live.replace(&mut dev, spirv.clone()).unwrap();
+    let late = live.wants().unwrap();
+    live.replace(&mut dev, spirv).unwrap();
+    live.offer(&mut dev, late.build::<sex_satin::device::Pipeline>()).unwrap();
+    assert!(live.wants().is_some(), "a late build is on trial");
+    frame(&mut dev, &mut live);
+    live.destroy(&mut dev).unwrap();
+    for b in [wb, xb, out] {
+        dev.destroy_buffer(b).unwrap();
+    }
+    assert_eq!(dev.used(), before);
+}
+
+/// Every ray query instruction, against a walk through the whole scene.
+#[test]
+fn ray_queries_find_what_the_cpu_finds() {
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    let wrong = sex_satin::rays_check::run(&mut dev).unwrap();
+    println!("{wrong:?}");
+    assert_eq!((wrong.rays, wrong.leaks), (0, 0), "{wrong:?}");
+    assert!(wrong.close < 100, "{wrong:?}");
+}
+
+/// The ray traced picture: a floor, balls, sky, and shadows on the floor.
+#[test]
+fn rays_draw_a_picture() {
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    let size = std::env::var("RAY_PICTURE_SIZE").map_or(48, |s| s.parse().unwrap());
+    let p = sex_satin::rays_check::picture(&mut dev, size, 4).unwrap();
+    if let Ok(path) = std::env::var("RAY_PICTURE") {
+        let rgb: Vec<u8> = p.pixels.iter().flat_map(|w| w.to_le_bytes()[..3].to_vec()).collect();
+        std::fs::write(path, [format!("P6 {size} {size} 255\n").as_bytes(), &rgb].concat()).unwrap();
+    }
+    let at = |x: u32, y: u32| p.pixels[(y * size / 48 * size + x * size / 48) as usize].to_le_bytes();
+    // Sky is blue; the floor in front is grey, no channel far from the others.
+    let (sky, floor) = (at(24, 1), at(24, 46));
+    assert!(sky[2] > sky[0] + 20, "{sky:?}");
+    assert!(floor[0].abs_diff(floor[2]) < 40 && floor[0] > 60, "{floor:?}");
+    let colors: std::collections::BTreeSet<u32> = p.pixels.iter().map(|w| w >> 4 & 0x0f_0f0f).collect();
+    assert!(colors.len() > 100, "{}", colors.len());
 }

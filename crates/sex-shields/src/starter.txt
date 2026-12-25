@@ -1,6 +1,8 @@
 ! Title: Shields starter list (SexOS)
-! The commonest ad and tracking hosts, used until EasyList and EasyPrivacy are
-! downloaded. Written for SexOS; GPL-3.0-only.
+! Curated zero-false-positive ad and telemetry rules, used until EasyList and
+! EasyPrivacy are downloaded. Written for SexOS; GPL-3.0-only.
+!
+! Google / YouTube ads & telemetry (never blocks playback, player API, or media)
 ||doubleclick.net^
 ||googlesyndication.com^
 ||googleadservices.com^
@@ -8,18 +10,43 @@
 ||googletagmanager.com^
 ||googletagservices.com^
 ||adservice.google.com^
-||pagead2.googlesyndication.com^
 ||analytics.google.com^
+||imasdk.googleapis.com^
+||fundingchoicesmessages.google.com^
+||youtube.com/api/stats/ads^
+||youtube.com/pagead/
+||youtube.com/ptracking^
+||youtube.com/pcs/activeview^
+||youtube.com/get_midroll_info^
+||youtube.com/youtubei/v1/log_event^
+!
+! X.com / Twitter ads & telemetry (never blocks timelines, GraphQL, or twimg media)
+||ads-api.x.com^
+||ads-api.twitter.com^
+||analytics.x.com^
+||analytics.twitter.com^
+||ads-twitter.com^
+||syndication.twitter.com/i/jot^
+||twitter.com/i/jot^
+||x.com/i/api/1.1/jot/
+!
+! Social & cross-site ad/tracking pixels
 ||connect.facebook.net^
 ||facebook.com/tr^
-||ads-twitter.com^
-||analytics.twitter.com^
-||static.ads-twitter.com^
 ||ads.linkedin.com^
-||px.ads.linkedin.com^
 ||snap.licdn.com^
 ||bat.bing.com^
 ||clarity.ms^$third-party
+||analytics.tiktok.com^
+||sc-static.net/scevent.min.js
+||ct.pinterest.com^
+||s.pinimg.com/ct/
+||alb.reddit.com^
+||events.redditmedia.com^
+||pixel.wp.com^
+||stats.wp.com^
+!
+! Analytics, RUM & session replay
 ||scorecardresearch.com^
 ||quantserve.com^
 ||hotjar.com^$third-party
@@ -35,10 +62,22 @@
 ||heapanalytics.com^$third-party
 ||newrelic.com^$third-party
 ||nr-data.net^
+||datadoghq-browser-agent.com^
+||browser-intake-datadoghq.com^
+||posthog.com^$third-party
+||pendo.io^$third-party
+||logrocket.com^$third-party
+||lr-ingest.io^
+||smartlook.com^$third-party
 ||optimizely.com^$third-party
 ||chartbeat.com^$third-party
 ||chartbeat.net^
 ||parsely.com^$third-party
+||adobedtm.com^
+||2o7.net^
+||tiqcdn.com^
+!
+! Programmatic ad networks, SSPs & DMPs
 ||taboola.com^
 ||outbrain.com^
 ||criteo.com^
@@ -77,6 +116,22 @@
 ||rlcdn.com^
 ||tapad.com^
 ||adroll.com^
+||cdn.permutive.com^
+||id5-sync.com^
+||indexww.com^
+||3lift.com^
+||liadm.com^
+||intentiq.com^
+||contextweb.com^
+||bidr.io^
+||tremorhub.com^
+||spotxchange.com^
+||fwmrm.net^
+||innovid.com^
+||connatix.com^
+||primis.tech^
+!
+! Regional telemetry & mobile attribution
 ||yandex.ru/metrika^
 ||mc.yandex.ru^
 ||top-fwz1.mail.ru^
@@ -90,6 +145,8 @@
 ||appsflyer.com^$third-party
 ||adjust.com^$third-party
 ||sentry-cdn.com^$script,third-party
+!
+! Generic ad/beacon URL paths
 /pagead/js/adsbygoogle.js
 /ads.js$script
 /adsbygoogle.$script
@@ -100,6 +157,8 @@
 /pixel.gif$image,third-party
 /track.gif$image
 /collect?v=$third-party
+!
+! Generic & YouTube element hiding (plain CSS only)
 ##.adsbygoogle
 ##.ad-banner
 ##.ad-container
@@ -121,3 +180,11 @@
 ##iframe[src*="doubleclick.net"]
 ##amp-ad
 ##amp-embed[type="taboola"]
+youtube.com##.ytp-ad-module
+youtube.com##.ytp-ad-overlay-container
+youtube.com##ytd-ad-slot-renderer
+youtube.com##ytd-promoted-sparkles-web-renderer
+youtube.com##ytd-display-ad-renderer
+youtube.com##ytd-banner-promo-renderer
+youtube.com###player-ads
+youtube.com###masthead-ad
