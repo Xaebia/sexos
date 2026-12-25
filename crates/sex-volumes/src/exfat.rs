@@ -72,7 +72,7 @@ impl ExFat {
             root: Ext { first: root, contig: false }, root_len: 0, bitmap: Vec::new(), free: 0, hint: 2,
             upcase: Vec::new(), label: String::new(), cache: VecDeque::new(), cursor: None,
         };
-        v.root_len = v.chain_len(disk, root)?.checked_shl(v.cshift).ok_or(Error::Corrupt)?;
+        v.root_len = v.chain_len(disk, root)?.checked_mul(v.csize()).ok_or(Error::Corrupt)?;
         if v.root_len > MAX_DIR { return Err(Error::Corrupt); }
         let mut data = vec![0u8; v.root_len as usize];
         v.read_ext(disk, v.root, 0, &mut data)?;
@@ -229,6 +229,7 @@ impl ExFat {
     fn cluster_at(&mut self, disk: &mut dyn Disk, ext: Ext, idx: u64) -> Result<u32> {
         if idx >= self.count as u64 { return Err(Error::Corrupt); }
         if ext.contig {
+            if !self.ok(ext.first) { return Err(Error::Corrupt); }
             let c = ext.first as u64 + idx;
             return if c <= u32::MAX as u64 && self.ok(c as u32) { Ok(c as u32) } else { Err(Error::Corrupt) };
         }
@@ -313,12 +314,13 @@ impl ExFat {
             }
             *ext = Ext { first: 0, contig: false };
         } else if ext.contig {
+            if !self.ok(ext.first) { return Err(Error::Corrupt); }
+            self.cluster_at(disk, *ext, have - 1)?;
             let next = (ext.first as u64).checked_add(have).ok_or(Error::Corrupt)?;
             if next.checked_add(need).is_some_and(|e| e <= self.count as u64 + 2) && self.run_free(disk, next as u32, need)? {
                 return self.set_bits(disk, next as u32, need, true);
             }
             let last = (next - 1) as u32;
-            self.cluster_at(disk, *ext, have - 1)?;
             for c in ext.first..last { self.fat_set(disk, c, c + 1)?; }
             self.fat_set(disk, last, EOC)?;
             ext.contig = false;
@@ -484,12 +486,12 @@ impl ExFat {
         if run == 0 { start = data.len() / 32; }
         if run < need {
             let more = self.clusters(((need - run) * 32) as u64);
-            let add = more.checked_shl(self.cshift).ok_or(Error::NoSpace)?;
+            let add = more.checked_mul(self.csize()).ok_or(Error::NoSpace)?;
             if d.size.checked_add(add).is_none_or(|s| s > MAX_DIR) { return Err(Error::NoSpace); }
             let have = self.clusters(d.size);
             self.grow(disk, &mut d.ext, have, have + more)?;
-            self.zero(disk, d.ext, d.size, more << self.cshift)?;
-            d.size += more << self.cshift;
+            self.zero(disk, d.ext, d.size, add)?;
+            d.size += add;
             d.valid = d.size;
             self.save(disk, d)?;
         }
@@ -822,5 +824,24 @@ mod tests {
         assert_eq!(fs.stat(&mut d, b"/hello.txt").unwrap().size, 100);
         // Zero-length span guard.
         assert_eq!(fs.span(&mut d, Ext { first: 2, contig: true }, 0, 0), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn corrupt_contig_first_below_two_rejected_in_cluster_at_and_grow() {
+        let mut d = build_minimal_exfat(256, 128);
+        let fat = 24 * SECTOR;
+        let orig_fat01 = d.data[fat..fat + 8].to_vec();
+        let mut fs = ExFat::mount(&mut d).unwrap();
+        for first in [0u32, 1] {
+            let ext = Ext { first, contig: true };
+            assert_eq!(fs.cluster_at(&mut d, ext, 0), Err(Error::Corrupt));
+            assert_eq!(fs.cluster_at(&mut d, ext, 2), Err(Error::Corrupt));
+            assert_eq!(fs.span(&mut d, ext, 1024, 512), Err(Error::Corrupt));
+            let mut ext_mut = ext;
+            assert_eq!(fs.grow(&mut d, &mut ext_mut, 2, 4), Err(Error::Corrupt));
+            assert_eq!(ext_mut.first, ext.first);
+            assert_eq!(ext_mut.contig, ext.contig);
+            assert_eq!(&d.data[fat..fat + 8], &orig_fat01[..]);
+        }
     }
 }

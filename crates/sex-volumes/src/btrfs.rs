@@ -339,9 +339,15 @@ impl Btrfs {
     }
     fn next_tick(&mut self) -> u64 {
         if self.node_tick == u64::MAX {
-            self.nodes.sort_unstable_by_key(|e| e.2);
-            for (idx, e) in self.nodes.iter_mut().enumerate() { e.2 = idx as u64; }
-            self.node_tick = self.nodes.len() as u64;
+            // Re-rank timestamps without reordering `self.nodes` so callers holding an
+            // index `i` remain valid.
+            let len = self.nodes.len();
+            let mut order: Vec<usize> = (0..len).collect();
+            order.sort_unstable_by_key(|&idx| self.nodes[idx].2);
+            for (rank, idx) in order.into_iter().enumerate() {
+                self.nodes[idx].2 = rank as u64;
+            }
+            self.node_tick = len as u64;
         }
         self.node_tick += 1;
         self.node_tick
@@ -823,5 +829,45 @@ mod tests {
         let mut vol_bad = Btrfs::mount(&mut bad_fs).unwrap();
         bad_fs.0[0x22000] ^= 0xFF;
         assert_eq!(vol_bad.list(&mut bad_fs, b"/").err(), Some(Error::Corrupt));
+    }
+
+    #[test]
+    fn node_cache_tick_wrap_preserves_index_and_lru_order() {
+        let mut disk = build_minimal_btrfs(b"tick wrap");
+        let mut vol = Btrfs::mount(&mut disk).unwrap();
+        // Seed 64 entries with unsorted timestamps:
+        // - slot 1 (bytenr 0x10001) has the lowest tick (100) -> hit should return [2u8]
+        // - slot 3 (bytenr 0x10003) has the second-lowest tick (200) -> becomes LRU after hit
+        vol.nodes.clear();
+        for i in 0..64u64 {
+            let tag = (i + 1) as u8;
+            let tick = match i {
+                0 => 5000,
+                1 => 100,
+                2 => 9000,
+                3 => 200,
+                _ => 1000 + (64 - i) * 17, // intentionally unsorted
+            };
+            vol.nodes.push((0x10000 + i, Rc::new(vec![tag]), tick));
+        }
+        let expected_keys: Vec<u64> = vol.nodes.iter().map(|e| e.0).collect();
+        vol.node_tick = u64::MAX;
+
+        // Cache hit triggers next_tick() re-ranking; must still return slot 1's exact block.
+        let hit = vol.node(&mut disk, 0x10001).unwrap();
+        assert_eq!(&hit[..], &[2u8]);
+        let after_keys: Vec<u64> = vol.nodes.iter().map(|e| e.0).collect();
+        assert_eq!(after_keys, expected_keys);
+        assert_eq!(vol.nodes[3].2, 1); // second-lowest became LRU
+        assert_eq!(vol.nodes[1].2, 65); // hit entry bumped to newest (len + 1)
+        assert!(vol.nodes[0].2 < vol.nodes[2].2);
+        assert!(vol.nodes[2].2 < vol.nodes[1].2);
+
+        // Next cache miss (real fs tree leaf 0x22000) must evict LRU slot 3 (0x10003), not slot 1.
+        let loaded = vol.node(&mut disk, 0x22000).unwrap();
+        assert_eq!(le64(&loaded, 0x30), 0x22000);
+        assert!(vol.nodes.iter().any(|e| e.0 == 0x10001));
+        assert!(vol.nodes.iter().all(|e| e.0 != 0x10003));
+        assert_eq!(vol.nodes[3].0, 0x22000);
     }
 }
