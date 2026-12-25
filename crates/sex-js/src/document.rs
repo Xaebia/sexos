@@ -585,7 +585,13 @@ impl Page for Document {
                 return r;
             }
             op::CAPTURE => {
-                let origin = self.page_url()?.origin();
+                // A built-in page (about:meet) has no http origin: its own name stands
+                // for it, as the browser's capture rules expect.
+                let origin = match self.page_url() {
+                    Some(u) => u.origin(),
+                    None if self.url.starts_with("about:") => String::from(self.url.split(['#', '?']).next().unwrap_or("")),
+                    None => return None,
+                };
                 let capture = self.capture.clone();
                 let flag = |i: usize| a.get(i).is_some_and(|v| *v == "1");
                 return match *a.first()? {

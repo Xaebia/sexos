@@ -64,11 +64,38 @@ impl<C: Conn> Client<C> {
     pub fn connect(conn: C) -> Result<Self> {
         let mut c = Self { io: Lines::new(conn), tag: 0, capabilities: Vec::new(), authenticated: false };
         let g = c.read_response()?;
-        match g.word(0).as_deref() {
-            Some("OK") => {}
-            Some("PREAUTH") => c.authenticated = true,
-            _ => return Err(Error::Refused(g.rest())),
+        if g.word(0).as_deref() == Some("OK") {
+            if let Some(Token::Atom(code)) = g.tokens.get(1) {
+                if code.eq_ignore_ascii_case("[CAPABILITY") {
+                    c.capabilities = g.tokens[2..]
+                        .iter()
+                        .filter_map(Token::text)
+                        .map(|s| s.trim_end_matches(']').to_ascii_uppercase())
+                        .collect();
+                }
+            }
+        } else if g.word(0).as_deref() == Some("PREAUTH") {
+            c.authenticated = true;
+        } else {
+            return Err(Error::Refused(g.rest()));
         }
+        Ok(c)
+    }
+
+    /// Connect over plaintext TCP (port 143) and upgrade to TLS via STARTTLS (RFC 2595).
+    pub fn connect_starttls(conn: C) -> Result<Self> {
+        let mut c = Self::connect(conn)?;
+        if c.capabilities.is_empty() {
+            let _ = c.capability()?;
+        }
+        if !c.has("STARTTLS") {
+            return Err(Error::Refused("IMAP server does not advertise STARTTLS".into()));
+        }
+        c.command("STARTTLS")?;
+        c.io.ensure_clean_starttls()?;
+        c.io.conn.start_tls()?;
+        c.capabilities.clear();
+        let _ = c.capability()?;
         Ok(c)
     }
 
@@ -278,9 +305,57 @@ impl<C: Conn> Client<C> {
         }
     }
 
+    /// Non-blocking check for server push events while idling (`Ok(None)` when nothing arrived).
+    pub fn idle_poll(&mut self) -> Result<Option<Event>> {
+        loop {
+            let Some(line) = self.io.try_line()? else { return Ok(None); };
+            // An IDLE push line can carry a literal in rare cases; handle synchronously once line arrives.
+            let r = self.finish_response_from_first_line(line)?;
+            if r.tag != "*" { continue; }
+            let n = r.tokens.first().and_then(Token::num).unwrap_or(0);
+            match r.word(1).as_deref() {
+                Some("EXISTS") => return Ok(Some(Event::Exists(n))),
+                Some("EXPUNGE") => return Ok(Some(Event::Expunge(n))),
+                Some("FETCH") => return Ok(Some(Event::Flags(n))),
+                _ => {}
+            }
+        }
+    }
+
     pub fn idle_done(&mut self, tag: &str) -> Result<()> {
         self.io.send(b"DONE\r\n")?;
         self.finish(tag).map(|_| ())
+    }
+
+    fn finish_response_from_first_line(&mut self, first: Vec<u8>) -> Result<Response> {
+        let mut data = Vec::new();
+        let mut literals: Vec<Vec<u8>> = Vec::new();
+        let mut total = 0usize;
+        let mut line = first;
+        loop {
+            let lit = literal_len(&line);
+            let text_len = data.len().checked_add(line.len()).and_then(|n| n.checked_add(usize::from(lit.is_some())))
+                .ok_or_else(|| Error::Protocol("IMAP response too large".into()))?;
+            total = total.checked_add(line.len()).and_then(|n| n.checked_add(lit.unwrap_or(0)))
+                .ok_or_else(|| Error::Protocol("IMAP response too large".into()))?;
+            if text_len > MAX_RESPONSE_TEXT || total > MAX_RESPONSE_TOTAL {
+                return Err(Error::Protocol("IMAP response too large".into()));
+            }
+            data.extend_from_slice(&line);
+            match lit {
+                Some(n) => {
+                    literals.push(self.io.bytes(n)?);
+                    data.extend_from_slice(b"\x00");
+                    line = self.io.line()?;
+                }
+                None => break,
+            }
+        }
+        let mut lits = literals.into_iter();
+        let (tag, rest) = match data.iter().position(|&b| b == b' ') { Some(i) => (&data[..i], &data[i + 1..]), None => (&data[..], &[][..]) };
+        let mut p = Parser { s: rest, i: 0 };
+        let tokens = p.list_until(None, &mut lits);
+        Ok(Response { tag: String::from_utf8_lossy(tag).into_owned(), tokens })
     }
 
     pub fn logout(&mut self) -> Result<()> { self.command("LOGOUT").map(|_| ()) }
