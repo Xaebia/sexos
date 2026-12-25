@@ -418,7 +418,7 @@ variadic! { 1; any(target_os = "none", target_os = "hermit");
 pub unsafe extern "C" fn syscall(n: c_long; mut args) -> c_long {
     const SYS_FUTEX: c_long = 202;
     const SYS_CLOCK_GETTIME: c_long = 228;
-    #[cfg(target_os = "hermit")] const SYS_GETTID: c_long = 186;
+    const SYS_GETTID: c_long = 186;
     #[cfg(target_os = "hermit")] const SYS_EPOLL_CREATE: c_long = 213;
     #[cfg(target_os = "hermit")] const SYS_GETDENTS64: c_long = 217;
     #[cfg(target_os = "hermit")] const SYS_EPOLL_WAIT: c_long = 232;
@@ -444,8 +444,7 @@ pub unsafe extern "C" fn syscall(n: c_long; mut args) -> c_long {
             let ts = unsafe { args.next_arg::<*mut crate::time::timespec>() };
             unsafe { crate::time::clock_gettime(clk, ts) as c_long }
         }
-        #[cfg(target_os = "hermit")]
-        SYS_GETTID => crate::posix_ext::gettid() as c_long,
+        SYS_GETTID => crate::pthread::thread_id() as c_long,
         #[cfg(target_os = "hermit")]
         SYS_EPOLL_CREATE => {
             let sz = unsafe { args.next_arg::<c_int>() };

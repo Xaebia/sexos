@@ -7,6 +7,16 @@ use crate::{c_char, c_int, c_long, c_void};
 macro_rules! export {
     ($($item:item)*) => { $( #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)] $item )* };
 }
+/// Weak exports: a program's own copy wins (Mesa builds its own c11/impl/threads_posix.c
+/// and time.c), so the two never clash at link time, whichever archive member the
+/// linker pulls in.
+macro_rules! export_weak {
+    ($($item:item)*) => { $(
+        #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+        #[cfg_attr(any(target_os = "none", target_os = "hermit"), linkage = "weak")]
+        $item
+    )* };
+}
 
 export! {
     pub unsafe extern "C" fn bzero(d: *mut c_void, n: usize) { unsafe { core::ptr::write_bytes(d as *mut u8, 0, n) } }
@@ -74,17 +84,6 @@ fn thrd(r: c_int) -> c_int {
     match r { 0 => 0, p::EBUSY => 1, p::ETIMEDOUT => 4, crate::ENOMEM | p::EAGAIN => 3, _ => 2 }
 }
 type ThrdStart = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-// Weak so ports that compile Mesa/C11 `threads_posix.c` (`libmesa_util_c11.a`)
-// override cleanly without duplicate-symbol errors regardless of CGU layout.
-macro_rules! export_weak {
-    ($($item:item)*) => {
-        $(
-            #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle, linkage = "weak")]
-            $item
-        )*
-    };
-}
 
 export_weak! {
     pub unsafe extern "C" fn thrd_create(out: *mut p::pthread_t, f: ThrdStart, arg: *mut c_void) -> c_int {
