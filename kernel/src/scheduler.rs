@@ -292,17 +292,20 @@ fn stealable_pd(pd: u64, period: u64, core: u32) -> bool {
     let prog = u32::try_from(pd).ok().and_then(sex_pdx::app_catalog::app_of) == Some(sex_pdx::app_catalog::App::Program);
     period == 0 && core >= 2 && class_of(pd) == CLASS_NORMAL && !crate::program_records::is_record(pd) && prog
 }
-/// Wake-to-run latency per class: wakes, total and worst TSC cycles, and a histogram
-/// by powers of two from 1024 cycles (bucket i holds waits below 1024 << i).
-static LATENCY: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+/// Wait-to-run latency per class, and in the third row of tasks switched out while still
+/// ready: waits, total and worst TSC cycles, and a histogram by powers of two from 1024
+/// cycles (bucket i holds waits below 1024 << i).
+const REQUEUED: usize = 2;
+static LATENCY: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
 const BUCKETS: usize = 24;
-static HISTOGRAM: [[AtomicU64; BUCKETS]; 2] = [const { [const { AtomicU64::new(0) }; BUCKETS] }; 2];
+static HISTOGRAM: [[AtomicU64; BUCKETS]; 3] = [const { [const { AtomicU64::new(0) }; BUCKETS] }; 3];
 fn note_latency(task: &Task) {
     let woken = task.woken_at.swap(0, R);
     if woken == 0 { return; }
     let cyc = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(woken);
     if cyc > 1 << 40 { return; }
-    let cls = class_of(task.context.pd_id);
+    // Bit 0 marks a task that never slept (`admit`).
+    let cls = if woken & 1 != 0 { REQUEUED } else { class_of(task.context.pd_id) };
     let [cnt, tot, max] = &LATENCY[cls];
     HISTOGRAM[cls][((64 - (cyc >> 10).leading_zeros()) as usize).min(BUCKETS - 1)].fetch_add(1, R);
     cnt.fetch_add(1, R);
@@ -312,12 +315,12 @@ fn note_latency(task: &Task) {
 pub fn report_latency() {
     let d = DONATIONS.load(R);
     if d != 0 { serial_println!("[sched.donation] wakes={}", d); }
-    for cls in [CLASS_INTERACTIVE, CLASS_NORMAL] {
+    for cls in [CLASS_INTERACTIVE, CLASS_NORMAL, REQUEUED] {
         let [cnt, tot, max] = &LATENCY[cls];
         let n = cnt.load(R);
         if n == 0 { continue; }
         let hist = core::array::from_fn::<u64, BUCKETS, _>(|i| HISTOGRAM[cls][i].load(R));
-        let name = ["interactive", "normal"][cls];
+        let name = ["interactive", "normal", "requeued"][cls];
         serial_println!("[sched.latency] class={} wakes={} avg_cycles={} max_cycles={} preemptions={} hist={:?}", name, n, tot.load(R) / n, max.load(R), PREEMPTIONS.load(R), hist);
     }
 }
@@ -328,6 +331,8 @@ pub struct Scheduler {
     pub urgent: UrgentQueue,
     /// Normal `App::Program` tasks eligible for view-aware cross-core work stealing.
     pub stealable: StealQueue,
+    /// Whether `stealable` goes before `runqueue` at the next turn (`take_queued`).
+    program_turn: AtomicBool,
     steal_view: AtomicU32,
     steal_cursor: AtomicU32,
     urgent_streak: AtomicU32,
@@ -380,6 +385,7 @@ impl Scheduler {
             runqueue: WorkStealingQueue::new(),
             urgent: UrgentQueue::new(),
             stealable: StealQueue::new(),
+            program_turn: AtomicBool::new(false),
             steal_view: AtomicU32::new(0),
             steal_cursor: AtomicU32::new(0),
             urgent_streak: AtomicU32::new(0),
@@ -497,8 +503,16 @@ impl Scheduler {
             if !t.is_null() { self.urgent_streak.fetch_add(1, R); return t; }
         }
         self.urgent_streak.store(0, R);
-        let t = self.runqueue.steal();
-        let t = if t.is_null() { self.stealable.steal() } else { t };
+        // Programs and everything else take turns. A service that computes for seconds goes
+        // back to `runqueue` at every tick, so a fixed order kept the programs here waiting
+        // as long (x17 v653: a game stood still for 1 to 4 s at a time).
+        let t = if self.program_turn.fetch_xor(true, R) {
+            let t = self.stealable.steal();
+            if t.is_null() { self.runqueue.steal() } else { t }
+        } else {
+            let t = self.runqueue.steal();
+            if t.is_null() { self.stealable.steal() } else { t }
+        };
         if t.is_null() { self.urgent.steal() } else { self.kept.store(0, R); t }
     }
 
@@ -550,7 +564,7 @@ impl Scheduler {
         let (period, pd_id) = unsafe { ((*task).deadline_us.load(R), (*task).context.pd_id as u32) };
         let admitted = unsafe { (*task).state.try_admit(|| {
             let now = core::arch::x86_64::_rdtsc();
-            if woken { (*task).woken_at.store(now, R); }
+            (*task).woken_at.store((now & !1) | !woken as u64, R);
             if woken && period != 0 && !home.budget.exhausted() {
                 if home.deadline.try_push(task, now + home.budget.cycles(period)).is_ok() { due = true; return Ok(()); }
             }
@@ -589,6 +603,11 @@ impl Scheduler {
         let cur = self.current_task.load(A);
         !cur.is_null() && class_of(unsafe { (*cur).context.pd_id }) == CLASS_NORMAL
     }
+    /// The task running here cannot move to another core, so one that can should.
+    fn runs_pinned(&self) -> bool {
+        let cur = self.current_task.load(A);
+        !cur.is_null() && unsafe { !stealable_pd((*cur).context.pd_id, (*cur).deadline_us.load(R), self.core_id) }
+    }
     /// An interactive task waits while a normal one runs.
     pub fn should_preempt(&self) -> bool {
         (!self.deadline.is_empty() && !self.budget.running() && !self.budget.exhausted())
@@ -618,8 +637,9 @@ impl Scheduler {
     }
 
     /// View-aware bounded work stealing strictly for `App::Program` tasks across program
-    /// cores `2..2+spare`, preserving cache affinity (`depth >= 2`), pinned services, and
-    /// avoiding priority inversion when this core runs an interactive or deadline task.
+    /// cores `2..2+spare`, preserving cache affinity (`depth >= 2`, or one that waits behind
+    /// a service), pinned services, and avoiding priority inversion when this core runs an
+    /// interactive or deadline task.
     fn attempt_steal(&self) -> *mut Task {
         let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
         if spare < 2 || self.core_id < 2 || self.core_id >= 2 + spare { return ptr::null_mut(); }
@@ -634,7 +654,7 @@ impl Scheduler {
             let c = (2 + (start + i) % spare) as usize;
             let v = &SCHEDULERS[c];
             let d = if c == self.core_id as usize { 0 } else { qdepth(&v.stealable.bottom, &v.stealable.top) };
-            if d < 2 { continue; }
+            if d == 0 || (d == 1 && !v.runs_pinned()) { continue; }
             if v.steal_view.load(R) == my_view {
                 let t = v.stealable.steal();
                 if !t.is_null() { return t; }
