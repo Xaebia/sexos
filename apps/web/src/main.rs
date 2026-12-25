@@ -598,6 +598,9 @@ struct Browser {
     frame_dirty: bool,
     /// The page the next `open` comes from (its `Referer`).
     referrer_next: Option<String>,
+    /// The next `open` comes from the address bar: the person typed it, so an
+    /// `about:` action address (`?install=`, `?update`) may act; a page's link may not.
+    typed_next: bool,
     /// A reader page made from the live document, consumed by the next navigation.
     reader_pending: Option<(String, String)>,
     /// While a page loads (`Some`): the page it was opened from, for its requests'
@@ -2313,6 +2316,7 @@ impl Browser {
     fn open(&mut self, url: &str, remember: bool) {
         let prev_interstitial = self.http_interstitial_url.take();
         let prev_url = self.url.clone();
+        let typed = core::mem::take(&mut self.typed_next) && self.in_frame.is_none();
         if self.in_frame.is_none() && prev_url == "about:downloads" {
             if let Some(index) = url.strip_prefix("about:downloads?forget=").and_then(|s| s.parse::<usize>().ok()) {
                 return self.forget_download(index);
@@ -2478,7 +2482,7 @@ impl Browser {
                 (self.site_settings_page(url), String::from("about:site"))
             }
         } else if url == "about:shields" || url == "about:shields?update" {
-            let safe_url = if url == "about:shields?update" && (self.in_frame.is_some() || prev_url != "about:shields") {
+            let safe_url = if url == "about:shields?update" && !typed && (self.in_frame.is_some() || prev_url != "about:shields") {
                 "about:shields"
             } else {
                 url
@@ -2487,7 +2491,7 @@ impl Browser {
         } else if url == panel::BOOKMARKS {
             (self.bookmarks_page(), String::from(url))
         } else if url == "about:extensions" || url.starts_with("about:extensions?") {
-            let safe_url = if url.starts_with("about:extensions?") && (self.in_frame.is_some() || prev_url != "about:extensions") {
+            let safe_url = if url.starts_with("about:extensions?") && !typed && (self.in_frame.is_some() || prev_url != "about:extensions") {
                 "about:extensions"
             } else {
                 url
@@ -5294,7 +5298,7 @@ impl Browser {
                     self.suggestions.clear();
                     self.chosen = None;
                     let url = sex_web::resolve_omnibox_input(&raw);
-                    if !url.is_empty() { self.open(&url, true); } else { self.draw(); }
+                    if !url.is_empty() { self.typed_next = true; self.open(&url, true); } else { self.draw(); }
                     return;
                 }
                 0x0E => { if sex_web::omnibox_selected() { text.clear(); } else { text.pop(); } }
@@ -5490,7 +5494,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
     let page = sex_html::render("", view.0, view.1, &fonts as &dyn Host);
     let doc = Doc::Plain(Document::new(sex_html::dom::Dom::new(), "", view, clock));
     let mut b = Browser { fullscreen_video: None, fullscreen_pending: None, fullscreen_gesture: false, fullscreen_active: false,
-        fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, tick_states: Vec::new(), last_poll_same: 0, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, portal_pending: None, page_source: String::new(), buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, reader_pending: None, nav_from: None, frames_check: false,
+        fullscreen_clicks: Default::default(), fullscreen_f_down: false, #[cfg(feature = "baseline-jit")] jit_enabled: !given.split_ascii_whitespace().any(|a| a == "--no-jit"), code_cache: alloc::rc::Rc::new(core::cell::RefCell::new(sex_js::CodeCache::new(CODE_CACHE_BYTES))), window, surface, reported_size: (width, height), fonts, page, doc, sheets: Vec::new(), timer: None, tick_states: Vec::new(), last_poll_same: 0, timeline: Default::default(), animating: false, canvases: sex_web::canvas::PageCanvases::new(), media: Vec::new(), media_asked: false, watch_runtime: None, media_loads: Vec::new(), fetch_waiting: Vec::new(), fetch_going: Vec::new(), pictures: Default::default(), url: String::new(), history: Vec::new(), scroll: 0, focus: None, editing: None, status: None, portal_pending: None, page_source: String::new(), buf: Vec::new(), full_redraw: true, jar: Default::default(), storage: Default::default(), jarbox: Default::default(), press_link: None, script_scroll: 0, hover_css: false, post: None, import_map: Vec::new(), view, parent: None, frames: Vec::new(), in_frame: None, frame_dirty: false, referrer_next: None, typed_next: false, reader_pending: None, nav_from: None, frames_check: false,
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_queue: sex_web::downloads::DownloadManager::new(), pending_download_confirm: None, confirmed_downloads: Vec::new(), download_status: None, web_fonts: Vec::new(),
         shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, jsc: None, page_uses_webkit: false,
