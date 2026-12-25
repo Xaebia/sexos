@@ -204,6 +204,12 @@ pub mod id {
     /// Consent to export anonymized crash bundles (0 = OFF, the default; 1 = allowed).
     /// Gates `sex_pdx::crash_log::format_telemetry_bundle`; nothing sends a bundle yet.
     pub const TELEMETRY_OPT_IN: u16 = 87;
+    /// How hard the laptop's fans work (`FAN_MODES`; 0 = this machine's default, which is
+    /// "cool70" on Alienware gaming laptops). Sent by the Shell as `power::CTL_FANS`.
+    pub const POWER_FANS: u16 = 88;
+    /// CPU package power cap in watts (0 = off, the default: the firmware's own limits).
+    /// Cooler and slower under long loads; the fans stay on. Sent as `power::CTL_CPU_CAP`.
+    pub const POWER_CPU_CAP: u16 = 89;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -242,6 +248,8 @@ pub const THEMES: &[&str] = &["Light", "Dark", "High contrast"];
 /// grants): ask the person, no, or yes. Files applies it to a run; nothing is recorded,
 /// so going back to "ask" asks again. Append-only.
 pub const FIRST_RUN: &[&str] = &["ask", "no", "yes"];
+/// `power.fans`: "auto" leaves the machine's default; the rest are `power::FANS_*` + 1.
+pub const FAN_MODES: &[&str] = &["auto", "firmware", "low", "medium", "high", "cool70"];
 
 /// Colour filters, in `sex_pdx::access_view` order. Append-only.
 pub const COLOUR_FILTERS: &[&str] = &["Off", "High contrast", "Inverted", "Grayscale", "Red-green aid", "Blue-yellow aid"];
@@ -390,6 +398,8 @@ pub const KEYS: &[Key] = &[
     Key { id: id::FIRST_RUN_NETWORK, name: "privacy.network_first_run", label: "New programs asking for the network", kind: Kind::Choice(FIRST_RUN), default: 0 },
     Key { id: id::FIRST_RUN_MICROPHONE, name: "privacy.microphone_first_run", label: "New programs asking for the microphone", kind: Kind::Choice(FIRST_RUN), default: 0 },
     Key { id: id::TELEMETRY_OPT_IN, name: "privacy.telemetry_opt_in", label: "Opt-in anonymized crash reports", kind: Kind::Bool, default: 0 },
+    Key { id: id::POWER_FANS, name: "power.fans", label: "Fans", kind: Kind::Choice(FAN_MODES), default: 0 },
+    Key { id: id::POWER_CPU_CAP, name: "power.cpu_cap_w", label: "CPU power limit (watts, 0 off)", kind: int(0, 90), default: 0 },
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
