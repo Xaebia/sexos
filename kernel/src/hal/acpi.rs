@@ -891,6 +891,7 @@ pub fn restart() -> ! {
 // ── Sensors ────────────────────────────────────────────────────────────────
 
 fn read_sensors(take_button: bool) -> [u64; 5] {
+    cap_hold();
     let mut r = match *SENSOR_WORDS.lock() {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
         None => w::Sensors::default().encode(),
@@ -959,6 +960,21 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
 /// `watts`, or the firmware's own values again for 0. Intel only; refused when the firmware
 /// locked the register. Lowering is all it can do: the firmware's MMIO limit still applies.
 static CAP_FIRMWARE: AtomicU64 = AtomicU64::new(0);
+/// The value we wrote (0 = no cap) and how often the firmware wrote over it.
+static CAP_WANT: AtomicU64 = AtomicU64::new(0);
+static CAP_REWRITES: AtomicU64 = AtomicU64::new(0);
+/// The x17's firmware puts 165 W back within seconds (v649, likely during its own SMM work):
+/// on every sensor read (Display asks every 2 s) a cap that was undone is written again.
+fn cap_hold() {
+    let want = CAP_WANT.load(Ordering::Acquire);
+    if want == 0 { return; }
+    let now = unsafe { rdmsr(0x610) };
+    const WATTS: u64 = 0x7FFF | 0x7FFF << 32;
+    if now & WATTS == want & WATTS { return; }
+    unsafe { wrmsr(0x610, want) };
+    let n = CAP_REWRITES.fetch_add(1, Ordering::AcqRel);
+    if n < 4 || n % 64 == 0 { serial_println!("[acpi.cpu.cap.restore] count={} found={:#x} wrote={:#x}", n + 1, now, want); }
+}
 fn cpu_cap(watts: u8) -> [u64; 5] {
     if cpuid(0, 0).ebx != 0x756e_6547 { return [w::INVALID, 0, 0, 0, 0]; } // "Genu"
     let now = unsafe { rdmsr(0x610) };
@@ -972,6 +988,7 @@ fn cpu_cap(watts: u8) -> [u64; 5] {
         (fw & !(0x7FFF | 0x7FFF << 32)) | lim(watts as u64) | 1 << 15 | (lim(watts as u64) | 1 << 15) << 32
     };
     unsafe { wrmsr(0x610, v) };
+    CAP_WANT.store(if watts == 0 { 0 } else { v }, Ordering::Release);
     let after = unsafe { rdmsr(0x610) };
     serial_println!("[acpi.cpu.cap] watts={} before={:#x} after={:#x} firmware={:#x} unit={}", watts, now, after, fw, unit);
     [w::OK, after, 0, 0, 0]
