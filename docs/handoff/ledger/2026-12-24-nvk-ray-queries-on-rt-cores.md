@@ -27,8 +27,9 @@ Shader:
   wait on the TTUOPEN and gives the stores one read scoreboard and the loads one write
   scoreboard, so no wait falls inside a session (host print checked).
 
-Not proven yet: correctness and speed on the x17 (rayquery check, NVK_RT_CORES=1 vs 0, ray by
-ray). RT pipelines still walk in software.
+x17 v651 (1,048,576 rays, timed by turns): 5,110 and 5,174 million rays a second with the cores,
+809 and 804 without; 830,136 hits and wrong=0 in all four. In Fernbank Island the switch gave no
+gain (v648). RT pipelines still walk in software.
 
 Copies (follow-up commit): the header's spare word now holds `ttu_leaf_offset`. `copy.comp`
 moves box-list addresses with the structure (a serialized structure holds them relative to
