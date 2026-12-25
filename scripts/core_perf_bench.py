@@ -1680,9 +1680,8 @@ def _resolve_cargo_test_binary(
         line = line.strip()
         if not line.startswith("{"):
             continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
+        msg = _strict_json_loads(line, context=f"cargo --message-format=json ({hook.package})")
+        if not isinstance(msg, dict):
             continue
         if msg.get("reason") != "compiler-artifact":
             continue
