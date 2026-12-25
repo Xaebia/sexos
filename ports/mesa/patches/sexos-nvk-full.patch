@@ -6392,30 +6392,156 @@ index 3169dea15f8433543da1219519580db7ef04a816..3c01b7e7ff945c9be8744e276db6d644
 +   }
 +}
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 0b543a61b554981b852569712713281a3ff63f4b..eb3c6451bb4df08271df2f9662a557bded803a19 100644
+index 0b543a61b554981b852569712713281a3ff63f4b..4e0ace8a7a8bd84d95d2c0173419f0c8705acdce 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
-@@ -202,8 +202,19 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+@@ -173,6 +173,8 @@ nvk_queue_slm_state_init(struct nvk_queue_slm_state *qss)
+    /* Set something bogus to force it to flush on the first set */
+    qss->bytes_per_warp = -1;
+    qss->bytes_per_tpc = -1;
++
++   qss->old = UTIL_DYNARRAY_INIT;
+ }
+ 
+ static void
+@@ -181,6 +183,42 @@ nvk_queue_slm_state_finish(struct nvk_device *dev,
+ {
+    if (qss->mem)
+       nvkmd_mem_unref(qss->mem);
++
++   /* The caller has waited for the queue's work */
++   util_dynarray_foreach(&qss->old, struct nvk_queue_old_slm, old)
++      nvkmd_mem_unref(old->mem);
++   util_dynarray_fini(&qss->old);
++}
++
++/* Drops the areas the GPU has left.  The array is in time point order. */
++static VkResult
++nvk_queue_slm_state_drop_old(struct nvk_queue *queue,
++                             struct nvk_queue_slm_state *qss)
++{
++   struct nvk_device *dev = nvk_queue_device(queue);
++
++   if (likely(util_dynarray_num_elements(&qss->old,
++                                         struct nvk_queue_old_slm) == 0))
++      return VK_SUCCESS;
++
++   uint64_t passed;
++   VkResult result = vk_sync_get_value(&dev->vk, queue->push_stream.sync,
++                                       &passed);
++   if (result != VK_SUCCESS)
++      return result;
++
++   uint32_t kept = 0;
++   util_dynarray_foreach(&qss->old, struct nvk_queue_old_slm, old) {
++      if (old->idle_time_point <= passed) {
++         nvkmd_mem_unref(old->mem);
++      } else {
++         *util_dynarray_element(&qss->old, struct nvk_queue_old_slm,
++                                kept++) = *old;
++      }
++   }
++   qss->old.size = kept * sizeof(struct nvk_queue_old_slm);
++
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -190,6 +228,10 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+    struct nvk_device *dev = nvk_queue_device(queue);
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+ 
++   VkResult result = nvk_queue_slm_state_drop_old(queue, qss);
++   if (result != VK_SUCCESS)
++      return result;
++
+    struct nvkmd_mem *mem;
+    uint32_t bytes_per_warp, bytes_per_tpc;
+    mem = nvk_slm_area_get_mem_ref(&dev->slm, &bytes_per_warp, &bytes_per_tpc);
+@@ -202,8 +244,10 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
        return VK_SUCCESS;
     }
  
 -   if (qss->mem)
-+   if (qss->mem) {
-+      /* Work submitted earlier may still spill into the old area, and freeing
-+       * it unmaps it at once, so let that work finish first. The area only
-+       * ever grows, so this happens a few times in a program's life.
-+       */
-+      VkResult result = nvkmd_ctx_sync(queue->exec_ctx, &queue->vk.base);
-+      if (result != VK_SUCCESS) {
-+         if (mem)
-+            nvkmd_mem_unref(mem);
-+         return result;
-+      }
-       nvkmd_mem_unref(qss->mem);
-+   }
+-      nvkmd_mem_unref(qss->mem);
++   /* Work submitted earlier may still spill into the old area and freeing it
++    * unmaps it at once, so keep it until that work is done.
++    */
++   struct nvkmd_mem *old_mem = qss->mem;
     qss->mem = mem;
     qss->bytes_per_warp = bytes_per_warp;
     qss->bytes_per_tpc = bytes_per_tpc;
+@@ -221,6 +265,12 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+       const uint64_t slm_per_tpc = qss->bytes_per_tpc;
+       assert(!(slm_per_tpc & 0x7fff));
+ 
++      /* Shaders still running must not see their area move */
++      if (queue->engines & NVKMD_ENGINE_COMPUTE)
++         P_IMMD(p, NVA0C0, WAIT_FOR_IDLE, 0);
++      if (queue->engines & NVKMD_ENGINE_3D)
++         P_IMMD(p, NV9097, WAIT_FOR_IDLE, 0);
++
+       if (queue->engines & NVKMD_ENGINE_COMPUTE) {
+          P_MTHD(p, NVA0C0, SET_SHADER_LOCAL_MEMORY_A);
+          P_NVA0C0_SET_SHADER_LOCAL_MEMORY_A(p, slm_addr >> 32);
+@@ -249,7 +299,22 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+       }
+    }
+ 
+-   return nvk_queue_push(queue, p);
++   result = nvk_queue_push(queue, p);
++
++   if (old_mem != NULL) {
++      /* The push is behind all earlier work and just got the stream's last
++       * time point.  If it failed, the queue is lost and this one never
++       * passes, so the area stays until the queue is destroyed.
++       */
++      const struct nvk_queue_old_slm old = {
++         .mem = old_mem,
++         .idle_time_point = result == VK_SUCCESS ?
++                            queue->push_stream.next_time_point - 1 : UINT64_MAX,
++      };
++      util_dynarray_append(&qss->old, old);
++   }
++
++   return result;
+ }
+ 
+ static VkResult
+diff --git a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
+index d49a103ee6f7b7364183816b6bc7b39aeb6ef34e..6976a0bc34365b7df7b4e720e65e592720dacec0 100644
+--- a/src/nouveau/vulkan/nvk_queue.h
++++ b/src/nouveau/vulkan/nvk_queue.h
+@@ -8,6 +8,7 @@
+ #include "nvk_mem_stream.h"
+ #include "nv_push.h"
+ 
++#include "util/u_dynarray.h"
+ #include "vk_queue.h"
+ #include "nvkmd/nvkmd.h"
+ 
+@@ -25,10 +26,21 @@ struct nvk_queue_heap_state {
+    uint32_t sampler_count;
+ };
+ 
++/* An area the queue no longer sets, but which earlier work may still use */
++struct nvk_queue_old_slm {
++   struct nvkmd_mem *mem;
++
++   /* Time point of nvk_queue::push_stream after which the GPU has left it */
++   uint64_t idle_time_point;
++};
++
+ struct nvk_queue_slm_state {
+    struct nvkmd_mem *mem;
+    uint32_t bytes_per_warp;
+    uint32_t bytes_per_tpc;
++
++   /* array of nvk_queue_old_slm */
++   struct util_dynarray old;
+ };
+ 
+ struct nvk_queue {
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..f01e7e866d62c545132a6f4a0b07ab950bcc27ee

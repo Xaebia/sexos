@@ -8,10 +8,13 @@
 - **Cause:** when a shader needs more scratch, `nvk_queue_slm_state_update` drops the old
   area at the next submit, while frames submitted earlier may still use it. Our unbind takes
   effect at once.
-- **Change:** the queue finishes its earlier work before it drops the old area. The area only
-  grows, so this costs a few waits in a program's life.
-- **x17, v660:** breakdown3 on Mesa 26 ran clean 2 of 2 with the change, but also 1 of 1
-  without it, so that program does not prove the cause.
-- **Proof still open:** `run nvk_sexos_scratch_check` grows the scratch area under running
-  jobs on purpose. Expected: a build without the change faults or gives wrong numbers, one
-  with it prints `result=pass`. On the host: `make -C ports/mesa check-scratch-host`.
+- **Change:** the queue keeps the old area on a list with the time point of the push that
+  sets the new one (which first waits, on the GPU, for running shaders), and frees it at a
+  later submit once that point has passed. The CPU never waits.
+- **Proven cause (x17, v660):** `run nvk_sexos_scratch_check` grows the area under running jobs on
+  purpose. Without a fix it faults in the first round (exception 31, unbound 26 ms before);
+  with a first version that waited for the earlier jobs it passed 2 of 2, 42,975 numbers a
+  round, but the growing submit took as long as the job before (136 to 294 ms). breakdown3 on
+  Mesa 26 ran clean with and without it, so that program alone proves nothing.
+- **Still open:** the same check with this version that doesn't wait. Expected: `result=pass`
+  with `earlier=busy/busy` and short submits. On the host: `make -C ports/mesa check-scratch-host`.
