@@ -45,29 +45,72 @@ pub fn premul_channel(c: u8, a: u8) -> u8 {
 
 /// Exact division-free unpremultiply via CEIL [`RECIP_ALPHA`]:
 /// bit-identical to `((c * 255 + a / 2) / a).min(255)` across all 65,536 `(c, a)` pairs.
+/// Branchless: `RECIP_ALPHA[0] == 0` yields `0`, `RECIP_ALPHA[255] == 65536` yields `c`.
 #[inline]
 pub fn unpremul_channel(c: u8, a: u8) -> u8 {
-    match a {
-        0 => 0,
-        255 => c,
-        _ => ((u32::from(c) * RECIP_ALPHA[a as usize] + 0x8000) >> 16).min(255) as u8,
-    }
+    let inv = RECIP_ALPHA[a as usize];
+    ((u32::from(c) * inv + 0x8000) >> 16).min(255) as u8
 }
 
 /// Unpremultiplies a premultiplied `0xAARRGGBB` pixel into straight alpha using [`RECIP_ALPHA`].
+/// Branchless across all `alpha in 0..=255` and `c in 0..=255` (including `c > alpha` clamping).
 #[inline]
 pub fn unpremul_pixel(p: u32) -> u32 {
     let a = p >> 24;
-    match a {
-        255 => p,
-        0 => 0,
-        _ => {
-            let inv = RECIP_ALPHA[a as usize];
-            let r = ((((p >> 16) & 0xFF) * inv + 0x8000) >> 16).min(255);
-            let g = ((((p >> 8) & 0xFF) * inv + 0x8000) >> 16).min(255);
-            let b = (((p & 0xFF) * inv + 0x8000) >> 16).min(255);
-            (a << 24) | (r << 16) | (g << 8) | b
+    let inv = RECIP_ALPHA[a as usize];
+    let r = ((((p >> 16) & 0xFF) * inv + 0x8000) >> 16).min(255);
+    let g = ((((p >> 8) & 0xFF) * inv + 0x8000) >> 16).min(255);
+    let b = (((p & 0xFF) * inv + 0x8000) >> 16).min(255);
+    (p & 0xFF00_0000) | (r << 16) | (g << 8) | b
+}
+
+/// Unpremultiplies a contiguous span of premultiplied `0xAARRGGBB` pixels into `dst`.
+/// Uses 4-pixel fast paths for all-opaque / all-transparent quads and a branchless 4-wide
+/// [`RECIP_ALPHA`] loop so LLVM auto-vectorizes channel arithmetic cleanly.
+#[inline]
+fn unpremul_span(src: &[u32], dst: &mut [u32]) {
+    let mut s_chunks = src.chunks_exact(4);
+    let mut d_chunks = dst.chunks_exact_mut(4);
+    for (s, d) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+        let p0 = s[0];
+        let p1 = s[1];
+        let p2 = s[2];
+        let p3 = s[3];
+        if (p0 & p1 & p2 & p3) >= 0xFF00_0000 {
+            d[0] = p0;
+            d[1] = p1;
+            d[2] = p2;
+            d[3] = p3;
+        } else if (p0 | p1 | p2 | p3) < 0x0100_0000 {
+            d[0] = 0;
+            d[1] = 0;
+            d[2] = 0;
+            d[3] = 0;
+        } else {
+            let ps = [p0, p1, p2, p3];
+            let inv = [
+                RECIP_ALPHA[(p0 >> 24) as usize],
+                RECIP_ALPHA[(p1 >> 24) as usize],
+                RECIP_ALPHA[(p2 >> 24) as usize],
+                RECIP_ALPHA[(p3 >> 24) as usize],
+            ];
+            let mut out = [0u32; 4];
+            for i in 0..4 {
+                let p = ps[i];
+                let iv = inv[i];
+                let r = ((((p >> 16) & 0xFF) * iv + 0x8000) >> 16).min(255);
+                let g = ((((p >> 8) & 0xFF) * iv + 0x8000) >> 16).min(255);
+                let b = (((p & 0xFF) * iv + 0x8000) >> 16).min(255);
+                out[i] = (p & 0xFF00_0000) | (r << 16) | (g << 8) | b;
+            }
+            d[0] = out[0];
+            d[1] = out[1];
+            d[2] = out[2];
+            d[3] = out[3];
         }
+    }
+    for (d, &p) in d_chunks.into_remainder().iter_mut().zip(s_chunks.remainder()) {
+        *d = unpremul_pixel(p);
     }
 }
 
@@ -207,6 +250,11 @@ impl Surface {
         }
     }
 
+    /// Current pending dirty rectangle `[x0, y0, x1, y1]` (exclusive), if any.
+    pub fn dirty_rect(&self) -> Option<[u32; 4]> {
+        self.dirty
+    }
+
     /// Notes that pixels in x0..x1, y0..y1 changed.
     fn touch(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
         let (x1, y1) = (x1.min(self.width), y1.min(self.height));
@@ -217,6 +265,70 @@ impl Surface {
         });
     }
     fn touch_all(&mut self) { self.dirty = Some([0, 0, self.width, self.height]); }
+
+    /// Marks the clamped device-space float rect dirty; returns `false` if completely off-canvas.
+    fn touch_f32(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            self.touch_all();
+            return true;
+        }
+        let (wf, hf) = (self.width as f32, self.height as f32);
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= wf || y0 >= hf || x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        let ix0 = libm::floorf(x0.clamp(0.0, wf)) as u32;
+        let iy0 = libm::floorf(y0.clamp(0.0, hf)) as u32;
+        let ix1 = libm::ceilf(x1.clamp(0.0, wf)) as u32;
+        let iy1 = libm::ceilf(y1.clamp(0.0, hf)) as u32;
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return false;
+        }
+        self.touch(ix0, iy0, ix1, iy1);
+        true
+    }
+
+    /// Marks the conservative bounding box of a device-space `path` expanded by `pad` pixels.
+    fn touch_path(&mut self, path: &sk::Path, pad: f32) -> bool {
+        let b = path.bounds();
+        self.touch_f32(b.left() - pad, b.top() - pad, b.right() + pad, b.bottom() + pad)
+    }
+
+    /// Marks the axis-aligned bounding box of `(x0..x1, y0..y1)` transformed by `map`, expanded by `pad`.
+    fn touch_mapped_rect(&mut self, map: Transform, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32) -> bool {
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (cx, cy) in corners {
+            let tx = map.sx * cx + map.kx * cy + map.tx;
+            let ty = map.ky * cx + map.sy * cy + map.ty;
+            if !(tx.is_finite() && ty.is_finite()) {
+                self.touch_all();
+                return true;
+            }
+            min_x = min_x.min(tx);
+            min_y = min_y.min(ty);
+            max_x = max_x.max(tx);
+            max_y = max_y.max(ty);
+        }
+        self.touch_f32(min_x - pad, min_y - pad, max_x + pad, max_y + pad)
+    }
+
+    /// Conservative pixel expansion around a device-space path for stroking (caps, miters, AA).
+    fn stroke_pad(stroke: &Stroke) -> f32 {
+        if !stroke.width.is_finite() {
+            return f32::INFINITY;
+        }
+        let half = (stroke.width * 0.5).max(1.0);
+        let join_mul = match stroke.line_join {
+            LineJoin::Miter => stroke.miter_limit.max(1.0),
+            _ => 1.0,
+        };
+        let cap_mul = match stroke.line_cap {
+            LineCap::Square => 1.5,
+            _ => 1.0,
+        };
+        half * join_mul.max(cap_mul) + 2.0
+    }
 
     fn map(&self, x: f32, y: f32) -> (f32, f32) {
         let t = &self.state.ctm;
@@ -295,22 +407,25 @@ impl Surface {
         paint
     }
 
-    fn pixmap(&mut self) -> Option<PixmapMut<'_>> {
-        self.touch_all();
+    /// Borrows the pixel buffer as a `tiny_skia::PixmapMut` without blanket dirtying;
+    /// callers must mark their exact affected dirty rectangle via `touch*`.
+    fn pixmap_raw(&mut self) -> Option<PixmapMut<'_>> {
         PixmapMut::from_bytes(as_bytes(&mut self.pixels), self.width, self.height)
     }
 
     fn fill(&mut self, rule: FillRule) {
         let Some(path) = self.path.clone().finish() else { return };
         let paint = self.paint(&self.state.fill);
-        if let Some(mut pm) = self.pixmap() { pm.fill_path(&path, &paint, rule, Transform::identity(), None); }
+        if !self.touch_path(&path, 1.0) { return; }
+        if let Some(mut pm) = self.pixmap_raw() { pm.fill_path(&path, &paint, rule, Transform::identity(), None); }
     }
 
     fn stroke(&mut self) {
         let Some(path) = self.path.clone().finish() else { return };
         let paint = self.paint(&self.state.stroke);
         let stroke = Stroke { width: self.state.line_width * self.scale(), line_cap: self.state.cap, line_join: self.state.join, ..Stroke::default() };
-        if let Some(mut pm) = self.pixmap() { pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None); }
+        if stroke.width < 0.0 || !self.touch_path(&path, Self::stroke_pad(&stroke)) { return; }
+        if let Some(mut pm) = self.pixmap_raw() { pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None); }
     }
 
     fn rect_path(&self, x: f32, y: f32, w: f32, h: f32) -> Option<sk::Path> {
@@ -352,24 +467,45 @@ impl Surface {
         let a = ((color >> 24) as f32 * self.state.alpha) as u32;
         let color = (color & 0x00FF_FFFF) | a.min(255) << 24;
         if plain {
+            if a == 0 || text.is_empty() { return; }
             let (px, py) = self.map(x, y);
+            if !(px.is_finite() && py.is_finite()) { return; }
             let (w, h) = (self.width as i32, self.height as i32);
-            self.touch_all();
+            let draw_x = libm::roundf(px) as i32 + dx;
+            let draw_y = libm::roundf(py) as i32 + dy;
+            // Tight conservative dirty bounds matching `text_run_measured` in `lib.rs`.
+            let draw_size = font.size.clamp(1, 96);
+            let pad = 2 + draw_size / 6;
+            let (asc_d, desc_d) = if draw_size == font.size {
+                (asc, desc)
+            } else {
+                fonts.metrics(FontKey { size: draw_size, ..font })
+            };
+            let bh = (asc_d + desc_d + 2 * pad).min(255);
+            let smear = if font.bold { if font.size >= 28 { 2 } else { 1 } } else { 0 };
+            let slant_pad = if font.italic { ((bh * 13) >> 6) + 2 } else { 0 };
+            let x0 = draw_x.saturating_sub(pad + slant_pad + 1);
+            let x1 = draw_x.saturating_add(width).saturating_add(pad + smear + slant_pad + 2);
+            let y0 = draw_y.saturating_sub(asc_d + pad);
+            let y1 = y0.saturating_add(bh);
+            if x1 <= 0 || y1 <= 0 || x0 >= w || y0 >= h { return; }
+            self.touch(x0.max(0) as u32, y0.max(0) as u32, x1.max(0) as u32, y1.max(0) as u32);
             let mut target = Target { pixels: &mut self.pixels, width: w, height: h, scroll: 0, top: 0, premul: true, clip: None, stride: w };
-            text_run(&mut target, fonts, libm::roundf(px) as i32 + dx, libm::roundf(py) as i32 + dy, font, color, text);
+            text_run(&mut target, fonts, draw_x, draw_y, font, color, text);
             return;
         }
         if s <= 0.0 { return; }
         let pad = 2 + font.size / 4;
         let (tw, th) = ((width + 2 * pad).clamp(1, MAX_SIDE as i32) as u32, (asc + desc + 2 * pad).clamp(1, MAX_SIDE as i32) as u32);
+        // Scratch pixel (u, v) sits at user point (x, y) + ((u - pad + dx) / s, (v - pad - asc + dy) / s).
+        let map = t.pre_translate(x, y).pre_scale(1.0 / s, 1.0 / s).pre_translate((dx - pad) as f32, (dy - pad - asc) as f32);
+        if !self.touch_mapped_rect(map, 0.0, 0.0, tw as f32, th as f32, 2.0) { return; }
         let mut scratch = alloc::vec![0u32; (tw * th) as usize];
         let mut target = Target { pixels: &mut scratch, width: tw as i32, height: th as i32, scroll: 0, top: 0, premul: true, clip: None, stride: tw as i32 };
         text_run(&mut target, fonts, pad, pad + asc, font, color, text);
-        // Scratch pixel (u, v) sits at user point (x, y) + ((u - pad + dx) / s, (v - pad - asc + dy) / s).
-        let map = t.pre_translate(x, y).pre_scale(1.0 / s, 1.0 / s).pre_translate((dx - pad) as f32, (dy - pad - asc) as f32);
         let Some(src) = sk::PixmapRef::from_bytes(as_bytes(&mut scratch), tw, th) else { return };
         let paint = sk::PixmapPaint { opacity: 1.0, blend_mode: self.state.blend, quality: sk::FilterQuality::Bilinear };
-        if let Some(mut pm) = self.pixmap() { pm.draw_pixmap(0, 0, src, &paint, map, None); }
+        if let Some(mut pm) = self.pixmap_raw() { pm.draw_pixmap(0, 0, src, &paint, map, None); }
     }
 
     /// Draws the part `sx, sy, sw, sh` of a picture into `dx, dy, dw, dh` (a negative source
@@ -425,6 +561,16 @@ impl Surface {
             }
             return;
         }
+        // Only the part of the source rectangle that lies on the picture shows.
+        let clip = if exact {
+            if !self.touch_mapped_rect(map, 0.0, 0.0, cw as f32, ch as f32, 2.0) { return; }
+            None
+        } else {
+            let (cx0, cy0, cx1, cy1) = (sx.max(0.0), sy.max(0.0), (sx + sw).min(iw), (sy + sh).min(ih));
+            let Some(clip) = self.rect_path(dx + (cx0 - sx) * kx, dy + (cy0 - sy) * ky, (cx1 - cx0) * kx, (cy1 - cy0) * ky) else { return };
+            if !self.touch_path(&clip, 2.0) { return; }
+            Some(clip)
+        };
         let mut part = alloc::vec![0u32; (cw * ch) as usize];
         for y in 0..ch as usize {
             let row = &img.pixels[(y0 as usize + y) * img.width + x0 as usize..][..cw as usize];
@@ -441,10 +587,7 @@ impl Surface {
         let quality = if exact { sk::FilterQuality::Nearest } else { sk::FilterQuality::Bilinear };
         let Some(src) = sk::PixmapRef::from_bytes(as_bytes(&mut part), cw, ch) else { return };
         let paint = sk::PixmapPaint { opacity: self.state.alpha.clamp(0.0, 1.0), blend_mode: self.state.blend, quality };
-        // Only the part of the source rectangle that lies on the picture shows.
-        let (cx0, cy0, cx1, cy1) = (sx.max(0.0), sy.max(0.0), (sx + sw).min(iw), (sy + sh).min(ih));
-        let clip = self.rect_path(dx + (cx0 - sx) * kx, dy + (cy0 - sy) * ky, (cx1 - cx0) * kx, (cy1 - cy0) * ky);
-        let Some(mut pm) = self.pixmap() else { return };
+        let Some(mut pm) = self.pixmap_raw() else { return };
         if exact {
             pm.draw_pixmap(0, 0, src, &paint, map, None);
         } else if let Some(clip) = clip {
@@ -527,16 +670,25 @@ impl Surface {
             "fr" | "sr" | "cr" => {
                 let path = self.rect_path(f(a, 0)?, f(a, 1)?, f(a, 2)?, f(a, 3)?)?;
                 match name {
-                    "fr" => { let p = self.paint(&self.state.fill); self.pixmap()?.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None); }
+                    "fr" => {
+                        let p = self.paint(&self.state.fill);
+                        if self.touch_path(&path, 1.0) {
+                            self.pixmap_raw()?.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
                     "sr" => {
                         let p = self.paint(&self.state.stroke);
                         let st = Stroke { width: self.state.line_width * self.scale(), line_join: self.state.join, ..Stroke::default() };
-                        self.pixmap()?.stroke_path(&path, &p, &st, Transform::identity(), None);
+                        if st.width >= 0.0 && self.touch_path(&path, Self::stroke_pad(&st)) {
+                            self.pixmap_raw()?.stroke_path(&path, &p, &st, Transform::identity(), None);
+                        }
                     }
                     _ => {
                         let mut p = Paint::default();
                         p.blend_mode = BlendMode::Clear;
-                        self.pixmap()?.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+                        if self.touch_path(&path, 1.0) {
+                            self.pixmap_raw()?.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+                        }
                     }
                 }
             }
@@ -575,10 +727,19 @@ impl Surface {
     /// Writes the part `x0, y0, x1, y1` of the surface into `img` (the same size), straight alpha.
     fn unpremultiply(&self, img: &mut Image, [x0, y0, x1, y1]: [u32; 4]) {
         let w = self.width as usize;
-        for y in y0 as usize..y1 as usize {
-            let (src, dst) = (&self.pixels[y * w + x0 as usize..y * w + x1 as usize], &mut img.pixels[y * w + x0 as usize..y * w + x1 as usize]);
-            for (d, &p) in dst.iter_mut().zip(src) {
-                *d = Self::straight(p);
+        let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if x0 == 0 && x1 == w {
+            let start = y0 * w;
+            let end = y1 * w;
+            unpremul_span(&self.pixels[start..end], &mut img.pixels[start..end]);
+        } else {
+            for y in y0..y1 {
+                let start = y * w + x0;
+                let end = y * w + x1;
+                unpremul_span(&self.pixels[start..end], &mut img.pixels[start..end]);
             }
         }
     }
@@ -698,4 +859,65 @@ pub fn present_gl_nodes(fonts: &mut Fonts, gl: &mut sex_js::webgl::GlCanvases) -
 pub fn canvas_size(dom: &sex_html::dom::Dom, node: usize) -> (u32, u32) {
     let get = |name, default| dom.attr(node, name).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(default);
     (get("width", 300), get("height", 150))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+    use alloc::vec;
+
+    const FS: char = '\u{1f}';
+    const RS: char = '\u{1e}';
+
+    fn dirty_area(r: Option<[u32; 4]>) -> u64 {
+        match r {
+            Some([x0, y0, x1, y1]) => u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0)),
+            None => 0,
+        }
+    }
+
+    #[test]
+    fn tight_dirty_rects_for_all_incremental_commands() {
+        let mut fonts = Fonts::new().unwrap();
+        let sprite = alloc::rc::Rc::new(Image { width: 16, height: 16, pixels: vec![0x8040_2010; 256] });
+        fonts.images.push((String::from("https://t.test/s.png"), sprite));
+
+        let mut c = Canvases::new();
+        let (w, h) = (1280u32, 720u32);
+        c.run(&mut fonts, 1, w, h, &format!("fs{FS}c{FS}#102030{RS}fr{FS}0{FS}0{FS}{w}{FS}{h}"));
+        assert_eq!(c.surfaces[0].1.dirty_rect(), None);
+
+        let check_tight = |c: &mut Canvases, fonts: &mut Fonts, label: &str, cmd: &str, max_area: u64| {
+            c.draw(fonts, 1, w, h, cmd);
+            let rect = c.surfaces[0].1.dirty_rect();
+            let area = dirty_area(rect);
+            assert!(area > 0 && area <= max_area, "{label}: expected tight dirty area in 1..={max_area}, got {area} ({rect:?})");
+            c.publish(fonts, 1);
+            assert_eq!(c.surfaces[0].1.dirty_rect(), None);
+            let published = &fonts.images.iter().find(|(k, _)| k == "canvas:1").unwrap().1;
+            assert_eq!(published.pixels, c.surfaces[0].1.image().pixels, "{label}: bit-exact mismatch");
+        };
+
+        check_tight(&mut c, &mut fonts, "fillRect", &format!("fs{FS}c{FS}#ff4020{RS}fr{FS}100{FS}100{FS}24{FS}24"), 1_000);
+        check_tight(&mut c, &mut fonts, "strokeRect", &format!("ss{FS}c{FS}#20ff80{RS}lw{FS}4{RS}sr{FS}200{FS}200{FS}24{FS}24"), 3_000);
+        check_tight(&mut c, &mut fonts, "clearRect", &format!("cr{FS}104{FS}104{FS}16{FS}16"), 1_000);
+        check_tight(&mut c, &mut fonts, "fill", &format!("bp{RS}mt{FS}300{FS}300{RS}lt{FS}330{FS}305{RS}lt{FS}310{FS}330{RS}cp{RS}fs{FS}c{FS}#4080ff{RS}fi"), 2_000);
+        check_tight(&mut c, &mut fonts, "stroke", &format!("bp{RS}mt{FS}400{FS}300{RS}lt{FS}430{FS}310{RS}lt{FS}405{FS}325{RS}ss{FS}c{FS}#ffdd00{RS}lw{FS}5{RS}sk"), 6_000);
+        check_tight(&mut c, &mut fonts, "fillText_plain", &format!("fo{FS}16px sans-serif{RS}fs{FS}c{FS}#ffffff{RS}ft{FS}FPS: 120{FS}500{FS}200"), 15_000);
+        check_tight(&mut c, &mut fonts, "fillText_rot", &format!("sv{RS}tf{FS}0{FS}1{FS}-1{FS}0{FS}600{FS}200{RS}fo{FS}16px sans-serif{RS}fs{FS}c{FS}#00ffff{RS}ft{FS}HUD{FS}0{FS}0{RS}rs"), 20_000);
+        check_tight(&mut c, &mut fonts, "drawImage_slow", &format!("sv{RS}ga{FS}0.7{RS}di{FS}https://t.test/s.png{FS}0{FS}0{FS}16{FS}16{FS}700{FS}300{FS}32{FS}32{RS}rs"), 3_000);
+
+        // Off-screen commands must NOT dirty the surface at all.
+        c.draw(&mut fonts, 1, w, h, &format!("fr{FS}-50{FS}-50{FS}10{FS}10{RS}ft{FS}off{FS}2000{FS}2000"));
+        assert_eq!(c.surfaces[0].1.dirty_rect(), None);
+
+        // Full reset must dirty the entire surface.
+        c.draw(&mut fonts, 1, w, h, "re0");
+        assert_eq!(c.surfaces[0].1.dirty_rect(), Some([0, 0, w, h]));
+        c.publish(&mut fonts, 1);
+        assert_eq!(c.surfaces[0].1.dirty_rect(), None);
+        let published = &fonts.images.iter().find(|(k, _)| k == "canvas:1").unwrap().1;
+        assert!(published.pixels.iter().all(|&p| p == 0));
+    }
 }
