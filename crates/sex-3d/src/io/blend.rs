@@ -207,7 +207,7 @@ mod write_rig;
 pub use export::{export_blend, BlendExport};
 
 /// Largest decompressed file accepted (guards against decompression bombs).
-const MAX_DECOMPRESSED: u64 = 4 << 30;
+const MAX_DECOMPRESSED: u64 = 256 << 20;
 
 // CustomData layer types (eCustomDataType values stored in files).
 const CD_MVERT: i64 = 0;
@@ -330,7 +330,7 @@ fn zstd_decode(mut input: &[u8]) -> Result<Vec<u8>, String> {
             let before = input.len();
             dec.decode_blocks(&mut input, BlockDecodingStrategy::UptoBytes(1 << 20)).map_err(err)?;
             let got = dec.collect().unwrap_or_default();
-            if (out.len() + got.len()) as u64 > MAX_DECOMPRESSED {
+            if (out.len() as u64).saturating_add(got.len() as u64) > MAX_DECOMPRESSED {
                 return Err("blend: decompressed file too large".into());
             }
             let progressed = !got.is_empty() || input.len() != before;
@@ -342,7 +342,11 @@ fn zstd_decode(mut input: &[u8]) -> Result<Vec<u8>, String> {
                 return Err("blend: zstd: truncated frame".into());
             }
         }
-        out.extend_from_slice(&dec.collect().unwrap_or_default());
+        let tail = dec.collect().unwrap_or_default();
+        if (out.len() as u64).saturating_add(tail.len() as u64) > MAX_DECOMPRESSED {
+            return Err("blend: decompressed file too large".into());
+        }
+        out.extend_from_slice(&tail);
     }
     Ok(out)
 }

@@ -164,12 +164,82 @@ pub fn parse(bytes: &[u8]) -> Result<Document, String> {
 
 /// Largest array the reader accepts (elements), so a corrupt count cannot
 /// make it allocate gigabytes.
-const MAX_ARRAY: usize = 1 << 28;
+const MAX_ARRAY: usize = 16_000_000;
+/// Largest single array payload in bytes (128 MiB).
+const MAX_ARRAY_BYTES: usize = 128 << 20;
+/// Largest total zlib-decompressed bytes accepted across a whole FBX file (256 MiB).
+const MAX_TOTAL_DECOMPRESSED: usize = 256 << 20;
+
+/// Stream-decompress a zlib-encoded FBX array directly into a typed `Vec<T>`,
+/// never pre-allocating based on untrusted `len` and never exceeding `expected_bytes`
+/// or the document's remaining decompression budget.
+fn decompress_typed<T>(
+    raw: &[u8],
+    len: usize,
+    elem: usize,
+    budget: &mut usize,
+    decode: impl Fn(&[u8]) -> T,
+) -> Result<Vec<T>, String> {
+    let expected = len.checked_mul(elem).ok_or_else(|| format!("array of {len} elements overflows size"))?;
+    if expected > MAX_ARRAY_BYTES {
+        return Err(format!("array of {expected} bytes exceeds limit ({MAX_ARRAY_BYTES})"));
+    }
+    if expected > *budget {
+        return Err(format!("compressed data exceeds total decompression limit ({MAX_TOTAL_DECOMPRESSED} bytes)"));
+    }
+    // Start with a conservative capacity bounded by input size so a corrupt
+    // header with huge `len` and tiny `raw` allocates almost nothing.
+    let init_cap = len.min(raw.len().saturating_mul(4) / elem.max(1)).min(8192);
+    let mut out = Vec::with_capacity(init_cap);
+    let mut dec = flate2::read::ZlibDecoder::new(raw);
+    let mut buf = [0u8; 16384];
+    let mut carry = [0u8; 8];
+    let mut carry_len = 0usize;
+    let mut total_read = 0usize;
+    loop {
+        let n = dec.read(&mut buf).map_err(|e| format!("bad compressed array: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.checked_add(n).ok_or("compressed array size overflow")?;
+        if total_read > expected {
+            return Err(format!("array holds more than expected {expected} bytes"));
+        }
+        let mut slice = &buf[..n];
+        if carry_len > 0 {
+            let need = elem - carry_len;
+            if slice.len() < need {
+                carry[carry_len..carry_len + slice.len()].copy_from_slice(slice);
+                carry_len += slice.len();
+                continue;
+            }
+            carry[carry_len..elem].copy_from_slice(&slice[..need]);
+            out.push(decode(&carry[..elem]));
+            carry_len = 0;
+            slice = &slice[need..];
+        }
+        let chunks = slice.chunks_exact(elem);
+        let rem = chunks.remainder();
+        for c in chunks {
+            out.push(decode(c));
+        }
+        if !rem.is_empty() {
+            carry[..rem.len()].copy_from_slice(rem);
+            carry_len = rem.len();
+        }
+    }
+    if total_read != expected || carry_len != 0 || out.len() != len {
+        return Err(format!("array holds {total_read} bytes, expected {expected}"));
+    }
+    *budget -= total_read;
+    Ok(out)
+}
 
 struct Bin<'a> {
     b: &'a [u8],
     pos: usize,
     wide: bool,
+    decompressed_budget: usize,
 }
 
 impl<'a> Bin<'a> {
@@ -214,10 +284,11 @@ impl<'a> Bin<'a> {
             return Err(format!("node at byte {start} ends outside the file"));
         }
         let name = String::from_utf8_lossy(self.take(nlen)?).into_owned();
-        if nprops > (end - self.pos) as u64 {
+        // Each property takes at least 2 bytes (1-byte type tag + >=1 byte payload).
+        if nprops > ((end - self.pos) / 2) as u64 {
             return Err(format!("node {name}: too many properties"));
         }
-        let mut props = Vec::with_capacity(nprops as usize);
+        let mut props = Vec::with_capacity((nprops as usize).min(4096));
         for _ in 0..nprops {
             props.push(self.prop()?);
         }
@@ -261,25 +332,35 @@ impl<'a> Bin<'a> {
                 if len > MAX_ARRAY {
                     return Err(format!("array of {len} elements is too large"));
                 }
+                let expected = len.checked_mul(elem).ok_or_else(|| format!("array of {len} elements overflows size"))?;
+                if expected > MAX_ARRAY_BYTES {
+                    return Err(format!("array of {expected} bytes exceeds limit ({MAX_ARRAY_BYTES})"));
+                }
                 let raw = self.take(clen)?;
-                let data: Vec<u8> = match enc {
-                    0 => raw.to_vec(),
+                match enc {
+                    0 => {
+                        if raw.len() != expected {
+                            return Err(format!("array holds {} bytes, expected {expected}", raw.len()));
+                        }
+                        match t {
+                            b'b' | b'c' => Prop::ArrBool(raw.iter().map(|&x| x != 0).collect()),
+                            b'i' => Prop::ArrI32(raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
+                            b'l' => Prop::ArrI64(raw.chunks_exact(8).map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect()),
+                            b'f' => Prop::ArrF32(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
+                            _ => Prop::ArrF64(raw.chunks_exact(8).map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect()),
+                        }
+                    }
                     1 => {
-                        let mut out = Vec::with_capacity(len * elem);
-                        flate2::read::ZlibDecoder::new(raw).take((len * elem) as u64 + 1).read_to_end(&mut out).map_err(|e| format!("bad compressed array: {e}"))?;
-                        out
+                        let budget = &mut self.decompressed_budget;
+                        match t {
+                            b'b' | b'c' => Prop::ArrBool(decompress_typed(raw, len, 1, budget, |c| c[0] != 0)?),
+                            b'i' => Prop::ArrI32(decompress_typed(raw, len, 4, budget, |c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))?),
+                            b'l' => Prop::ArrI64(decompress_typed(raw, len, 8, budget, |c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))?),
+                            b'f' => Prop::ArrF32(decompress_typed(raw, len, 4, budget, |c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))?),
+                            _ => Prop::ArrF64(decompress_typed(raw, len, 8, budget, |c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))?),
+                        }
                     }
                     e => return Err(format!("unknown array encoding {e}")),
-                };
-                if data.len() != len * elem {
-                    return Err(format!("array holds {} bytes, expected {}", data.len(), len * elem));
-                }
-                match t {
-                    b'b' | b'c' => Prop::ArrBool(data.iter().map(|&x| x != 0).collect()),
-                    b'i' => Prop::ArrI32(data.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()),
-                    b'l' => Prop::ArrI64(data.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect()),
-                    b'f' => Prop::ArrF32(data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()),
-                    _ => Prop::ArrF64(data.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()),
                 }
             }
             t => return Err(format!("unknown property type {:?} at byte {}", t as char, self.pos - 1)),
@@ -292,7 +373,7 @@ fn parse_binary(bytes: &[u8]) -> Result<Document, String> {
         return Err("file too short".into());
     }
     let version = u32::from_le_bytes(bytes[23..27].try_into().unwrap());
-    let mut r = Bin { b: bytes, pos: 27, wide: version >= 7500 };
+    let mut r = Bin { b: bytes, pos: 27, wide: version >= 7500, decompressed_budget: MAX_TOTAL_DECOMPRESSED };
     let mut nodes = Vec::new();
     while r.pos < bytes.len() {
         match r.node(0)? {
@@ -431,7 +512,11 @@ impl Ascii {
                 if !matches!(self.next(), Some(Tok::Key(_))) {
                     return Err(self.err("expected a: in array"));
                 }
-                let mut ints = Vec::with_capacity(n.min(MAX_ARRAY));
+                if n > MAX_ARRAY {
+                    return Err(self.err(&format!("array of {n} elements is too large")));
+                }
+                let remaining = self.toks.len().saturating_sub(self.pos);
+                let mut ints = Vec::with_capacity(n.min(remaining).min(65_536));
                 let mut floats: Option<Vec<f64>> = None;
                 loop {
                     match self.next() {
