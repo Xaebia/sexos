@@ -191,6 +191,20 @@ pub fn fan_command(args: &[u8], sb: &mut Scrollback) {
     }
 }
 
+/// `cpucap WATTS|off`: caps the CPU package power (PL1 and PL2) for measuring heat against
+/// speed; `off` gives the firmware's limits back. Not saved: Settings > Power keeps a cap.
+pub fn cpucap_command(args: &[u8], sb: &mut Scrollback) {
+    let w = core::str::from_utf8(args).unwrap_or("").trim();
+    let watts = if w == "off" { Some(0) } else { w.parse::<u8>().ok().filter(|v| (5..=165).contains(v)) };
+    let Some(watts) = watts else { sb.push(b"Usage: cpucap WATTS (5-165) | off"); return; };
+    let r = p::control(p::CTL_CPU_CAP, watts);
+    sex_pdx::serial_record!("[spindle.cpucap] watts={} ok={}", watts, r.is_ok() as u8);
+    match r {
+        Ok(()) => { say!(sb, "cpucap: {} W", watts); crate::hw_command::newest(b"[acpi.cpu.cap]", sb); }
+        Err(e) => say!(sb, "cpucap: refused (status={:#x})", e),
+    }
+}
+
 /// `gpu nvidia auto|on|off|status|aml|reset`: hybrid graphics for the RTX 3070 the kernel
 /// parked in D3cold at boot. `auto` (the default) powers it while something uses it and
 /// parks it 10 s after the last use; `on` keeps it powered; `off` keeps it parked
