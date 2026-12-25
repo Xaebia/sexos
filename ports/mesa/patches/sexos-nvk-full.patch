@@ -4187,10 +4187,10 @@ index 00b1f30fc412e5ed8619543349858064aa133754..b8cea52943d3d66cc4ead23ed87edb11
        /* The descriptor is just the handle.  NIR also needs an offset. */
 diff --git a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..03ff79d0c4c3c7983cfd90f61b45e8a2f121f458
+index 0000000000000000000000000000000000000000..75ee85e4e57013636e2ad606715ac91157bb4c26
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
-@@ -0,0 +1,1035 @@
+@@ -0,0 +1,1050 @@
 +/*
 + * Copyright © 2023 Valve Corporation
 + * SPDX-License-Identifier: MIT
@@ -4579,10 +4579,14 @@ index 0000000000000000000000000000000000000000..03ff79d0c4c3c7983cfd90f61b45e8a2
 +   nir_def *at0, *tree_flags;
 +   nir_push_if(b, live);
 +   {
-+      nir_def *ttu_offset = nir_build_load_global(
-+         b, 1, 32, nir_iadd_imm(b, bvh_base, offsetof(struct nvk_bvh_header, ttu_offset)));
-+      tree_flags = nir_build_load_global(
-+         b, 1, 32, nir_iadd_imm(b, bvh_base, offsetof(struct nvk_bvh_header, ttu_flags)));
++      /* ttu_offset, ttu_leaf_offset, ttu_flags: one load. */
++      STATIC_ASSERT(offsetof(struct nvk_bvh_header, ttu_flags) ==
++                    offsetof(struct nvk_bvh_header, ttu_offset) + 8);
++      nir_def *words = nir_build_load_global(
++         b, 3, 32, nir_iadd_imm(b, bvh_base, offsetof(struct nvk_bvh_header, ttu_offset)),
++         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER, .align_mul = 8);
++      nir_def *ttu_offset = nir_channel(b, words, 0);
++      tree_flags = nir_channel(b, words, 2);
 +      nir_def *root = nir_iadd(b, bvh_base, nir_u2u64(b, ttu_offset));
 +      nir_def *lo = nir_unpack_64_2x32_split_x(b, root);
 +      nir_def *hi = nir_unpack_64_2x32_split_y(b, root);
@@ -4834,6 +4838,14 @@ index 0000000000000000000000000000000000000000..03ff79d0c4c3c7983cfd90f61b45e8a2
 + * from, then the answer. Straight-line code: no wait may come between
 + * TTUOPEN and the last TTULD.
 + */
++/* Trees do not change while a ray walks them. */
++static nir_def *
++ttu_load(nir_builder *b, unsigned comps, nir_def *addr)
++{
++   return nir_build_load_global(b, comps, 32, addr,
++                                .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++}
++
 +static void
 +ttu_session(nir_builder *b, nir_def *const in[4], nir_def *first, nir_def *const at[3],
 +            nir_variable *const out[5])
@@ -4907,8 +4919,6 @@ index 0000000000000000000000000000000000000000..03ff79d0c4c3c7983cfd90f61b45e8a2
 +      nir_def *in08 = nir_vec4(b, nir_ior_imm(b, ends, 0x00030407u),
 +                               nir_ior_imm(b, how, 0x50400400u), mask16, zero);
 +      nir_def *tlas = rq_load_var(b, index, vars->root_bvh_base);
-+      nir_def *tlas_leaves = nir_iadd(b, tlas, nir_u2u64(b, nir_build_load_global(
-+         b, 1, 32, nir_iadd_imm(b, tlas, offsetof(struct nvk_bvh_header, leaf_offset)))));
 +
 +      nir_loop *loop = nir_push_loop(b);
 +      {
@@ -4957,23 +4967,28 @@ index 0000000000000000000000000000000000000000..03ff79d0c4c3c7983cfd90f61b45e8a2
 +         }
 +         nir_pop_if(b, NULL);
 +
++         /* Only now: a load before the session would hold up its TTUOPEN,
++          * which waits for everything (rays that miss pay for nothing).
++          */
++         nir_def *tlas_leaves = nir_iadd(b, tlas, nir_u2u64(b, ttu_load(
++            b, 1, nir_iadd_imm(b, tlas, offsetof(struct nvk_bvh_header, leaf_offset)))));
 +         nir_def *inst_addr = nir_iadd(b, tlas_leaves, nir_u2u64(b, nir_imul_imm(
 +            b, nir_iadd_imm(b, nir_channel(b, place, 1), -1), NVK_BVH_INSTANCE_SIZE)));
 +
 +         nir_def *is_triangle = nir_ior(b, nir_ult_imm(b, what, 0x40), nir_ieq_imm(b, what, 0x51));
 +         nir_push_if(b, is_triangle);
 +         {
-+            nir_def *inst = nir_build_load_global(b, 4, 32, inst_addr);
++            nir_def *inst = ttu_load(b, 4, inst_addr);
 +            nir_def *blas = nir_pack_64_2x32(b, nir_channels(b, inst, 0x3));
 +            nir_def *custom_and_mask = nir_channel(b, inst, 2);
 +            nir_def *sbt = nir_channel(b, inst, 3);
-+            nir_def *blas_leaves = nir_iadd(b, blas, nir_u2u64(b, nir_build_load_global(
-+               b, 1, 32, nir_iadd_imm(b, blas, offsetof(struct nvk_bvh_header, leaf_offset)))));
++            nir_def *blas_leaves = nir_iadd(b, blas, nir_u2u64(b, ttu_load(
++               b, 1, nir_iadd_imm(b, blas, offsetof(struct nvk_bvh_header, leaf_offset)))));
 +            nir_def *item = nir_iand_imm(b, nir_channel(b, hit, 0), 0x0fffffff);
 +            nir_def *tri_addr = nir_iadd(b, blas_leaves,
 +                                         nir_u2u64(b, nir_imul_imm(b, item, NVK_BVH_TRIANGLE_SIZE)));
-+            nir_def *tri_info = nir_build_load_global(
-+               b, 2, 32, nir_iadd_imm(b, tri_addr, offsetof(struct nvk_bvh_triangle_node, primitive_id)));
++            nir_def *tri_info = ttu_load(
++               b, 2, nir_iadd_imm(b, tri_addr, offsetof(struct nvk_bvh_triangle_node, primitive_id)));
 +            nir_def *primitive_id = nir_channel(b, tri_info, 0);
 +            nir_def *geometry = nir_channel(b, tri_info, 1);
 +
@@ -5044,20 +5059,20 @@ index 0000000000000000000000000000000000000000..03ff79d0c4c3c7983cfd90f61b45e8a2
 +               nir_def *list_hi = nir_iand_imm(b, nir_ior(b, nir_ishl_imm(b, nir_channel(b, hit, 1), 3),
 +                                                          nir_ushr_imm(b, hx, 29)), 0x1ffff);
 +               nir_def *list = nir_pack_64_2x32_split(b, list_lo, list_hi);
-+               nir_def *box_index = nir_build_load_global(b, 1, 32, list);
++               nir_def *box_index = ttu_load(b, 1, list);
 +
-+               nir_def *inst = nir_build_load_global(b, 4, 32, inst_addr);
++               nir_def *inst = ttu_load(b, 4, inst_addr);
 +               nir_def *blas = nir_pack_64_2x32(b, nir_channels(b, inst, 0x3));
 +               nir_def *custom_and_mask = nir_channel(b, inst, 2);
 +               nir_def *sbt = nir_channel(b, inst, 3);
-+               nir_def *blas_leaves = nir_iadd(b, blas, nir_u2u64(b, nir_build_load_global(
-+                  b, 1, 32, nir_iadd_imm(b, blas, offsetof(struct nvk_bvh_header, leaf_offset)))));
++               nir_def *blas_leaves = nir_iadd(b, blas, nir_u2u64(b, ttu_load(
++               b, 1, nir_iadd_imm(b, blas, offsetof(struct nvk_bvh_header, leaf_offset)))));
 +               nir_def *aabb_addr = nir_iadd(b, blas_leaves,
 +                                             nir_u2u64(b, nir_imul_imm(b, box_index, NVK_BVH_AABB_SIZE)));
-+               nir_def *lo = nir_build_load_global(b, 3, 32, aabb_addr);
-+               nir_def *hi = nir_build_load_global(b, 3, 32, nir_iadd_imm(b, aabb_addr, 12));
-+               nir_def *info = nir_build_load_global(
-+                  b, 2, 32, nir_iadd_imm(b, aabb_addr, offsetof(struct nvk_bvh_aabb_node, primitive_id)));
++               nir_def *lo = ttu_load(b, 3, aabb_addr);
++               nir_def *hi = ttu_load(b, 3, nir_iadd_imm(b, aabb_addr, 12));
++               nir_def *info = ttu_load(
++                  b, 2, nir_iadd_imm(b, aabb_addr, offsetof(struct nvk_bvh_aabb_node, primitive_id)));
 +               nir_def *primitive_id = nir_channel(b, info, 0);
 +               nir_def *geometry = nir_channel(b, info, 1);
 +               nir_def *opaque = ttu_hit_is_opaque(b, sbt, flags, geometry);
