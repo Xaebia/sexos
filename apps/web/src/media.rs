@@ -303,11 +303,11 @@ impl Media {
                         sex_pdx::serial_record!("[web.media.first_frame] node={} at_ms={} w={} h={} mse={}",
                             self.node, at_ms, self.size.0, self.size.1, self.mse.is_some() as u8);
                     }
+                    // Every picture counts (gates and the relay checkpoints count them all);
+                    // a late or busy one is just not drawn.
+                    self.frames += 1;
                     match p.evaluate_present(true) {
-                        PresentAction::Present => {
-                            drew = true;
-                            self.frames += 1;
-                        }
+                        PresentAction::Present => drew = true,
                         PresentAction::SkipLate | PresentAction::DropBusy => {}
                     }
                     if self.relay.is_some() && (self.frames == 1 || self.frames == 30 || self.frames == 60 || self.frames % 300 == 0) {
