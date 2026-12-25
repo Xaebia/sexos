@@ -1421,7 +1421,10 @@ pub extern "C" fn _start() -> ! {
             s.mic_mute_events = mic_mute_events;
             if let Some(a) = amd.as_mut() { bounded(|| a.power_source(aml, s.on_ac)); }
             let rapl = w::call(w::RAPL, 0);
-            let idle_secs = if rapl[0] == w::OK { ((rapl[4] >> 16) & 0xFFFF).min(u16::MAX as u64) as u16 } else { 0 };
+            // Idle sleep only on battery: on mains (or with no battery, a desktop or VM) a
+            // quiet keyboard is not a reason to sleep under a download, Tether or a monitor.
+            // Lid close still sleeps either way.
+            let idle_secs = if rapl[0] == w::OK && s.on_ac == Some(false) { ((rapl[4] >> 16) & 0xFFFF).min(u16::MAX as u64) as u16 } else { 0 };
             let dt_ms = if last_gov_tick == 0 { 1000 } else { now.saturating_sub(last_gov_tick).clamp(1, 60_000) as u32 };
             last_gov_tick = now;
             let has_temp = s.hottest_decikelvin.is_some();
