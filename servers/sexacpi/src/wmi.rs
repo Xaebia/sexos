@@ -103,7 +103,13 @@ impl Awcc {
         // profiles without it (v649) yet has the G-Mode key. Other vendors never get here.
         let fans = awcc::default_fans(&inventory);
         serial_println!("[sexacpi.awcc.fans] mode={} why=default", fans.name());
-        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from: None, hot_reads: 0, fans, dirty: true, asleep: false })
+        // G-Mode outlives a restart in the firmware (lid test 12-25: a rescue was on when the
+        // machine was restarted, and the next boot kept G-Mode for good). Take a G-Mode found
+        // at start as a rescue in progress: it ends at the leave temperature, back to balanced.
+        let balanced = inventory.profiles().iter().copied().find(|&p| awcc::kind(p) == Some(awcc::Kind::Balanced));
+        let rescued_from = (fans != awcc::Fans::Firmware && last.profile.and_then(awcc::kind) == Some(awcc::Kind::GMode)).then_some(balanced).flatten();
+        if let Some(b) = rescued_from { serial_println!("[sexacpi.awcc.rescue] step=adopt found=gmode back_to={:#04x}", b); }
+        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from, hot_reads: 0, fans, dirty: true, asleep: false })
     }
 
     fn fw<'a>(&'a self, aml: &'a Aml) -> Wmax<'a> { Wmax { aml, dev: &self.dev, method: self.method } }
