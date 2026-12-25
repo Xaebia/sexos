@@ -473,11 +473,7 @@ pub fn grow(pd:&ProtectionDomain,want:u64)->[u64;3]{
         if want>m::MAX_PAGES_PER_CALL{return Err(m::INVALID)}
         let mut apps=apps_lock!().ok_or(m::RETRY)?;
         let app=apps.iter_mut().find(|a|a.ready&&a.target==pd.id).ok_or(m::DENIED)?;
-        if !app.reusable||!app.activated||app.arena==0||app.retired||app.rebirthing||app.forced{return Err(m::DENIED)}
-        let main=pd.main_task.load(Ordering::Acquire);
-        if main.is_null()||main as usize!=app.main{return Err(m::DENIED)}
-        let task=unsafe{&*main};
-        if task.id!=app.task||task.state.snapshot().exited{return Err(m::DENIED)}
+        live(app,pd).map_err(|_|m::DENIED)?;
         let base=app.arena+(app.image_pages*4096) as u64;
         let (first,want)=(app.image_pages+app.grown,want as usize);
         if want==0{return Ok([0,base,app.grown as u64])}
@@ -615,11 +611,7 @@ pub fn code(pd:&ProtectionDomain,op:u64,va:u64,want:u64)->[u64;3]{
         if (op!=c::SEAL&&op!=c::OPEN)||want==0||want>c::MAX_PAGES_PER_CALL||va&0xFFF!=0{return Err((c::INVALID,0))}
         let mut apps=apps_lock!().ok_or((c::RETRY,0))?;
         let app=apps.iter_mut().find(|a|a.ready&&a.target==pd.id).ok_or((c::DENIED,0))?;
-        if !app.reusable||!app.activated||app.arena==0||app.retired||app.rebirthing||app.forced{return Err((c::DENIED,0))}
-        let main=pd.main_task.load(Ordering::Acquire);
-        if main.is_null()||main as usize!=app.main{return Err((c::DENIED,0))}
-        let task=unsafe{&*main};
-        if task.id!=app.task||task.state.snapshot().exited{return Err((c::DENIED,0))}
+        live(app,pd).map_err(|_|(c::DENIED,0))?;
         // Only the heap: pages `grow` gave this run, which are the manifest's last
         // `grown` entries, in address order from just past the image.
         let heap=app.arena+(app.image_pages*4096) as u64;
