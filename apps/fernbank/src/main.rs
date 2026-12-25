@@ -151,6 +151,7 @@ fn main() {
     let mut frames_limit: Option<u64> = None;
     let mut fixed_dt: Option<f64> = None;
     let mut no_copy = false;
+    let mut pause = Duration::ZERO;
     let mut fullscreen = false;
     let mut late_test = false;
     let mut it = std::env::args().skip(1);
@@ -168,6 +169,9 @@ fn main() {
             // `--fixed-dt S`: step the game by S seconds a frame instead of wall time
             // (0 = render only, no simulation ticks; 0.008333 = one 120 Hz tick).
             "--fixed-dt" => fixed_dt = it.next().and_then(|v| v.parse().ok()),
+            // `--pause-ms N`: do nothing for N ms before every frame. If the GPU works meanwhile,
+            // `wait_ms` in [fpkit.time] falls by as much.
+            "--pause-ms" => pause = Duration::from_millis(it.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             // Still render, submit and wait, but don't copy the pixels out (black screen).
             "--no-readback-copy" => no_copy = true,
             // `--env KEY=VALUE` (repeatable): set an engine switch for this run, e.g.
@@ -186,6 +190,11 @@ fn main() {
             }
             _ => args.push(a),
         }
+    }
+    // What takes long to build (cliffs, cave, clusters) is kept in this program's own folder.
+    if std::env::var_os("FP_CACHE_DIR").is_none() {
+        // SAFETY: still single-threaded here.
+        unsafe { std::env::set_var("FP_CACHE_DIR", "cache") };
     }
     sex_std::name_window(b"Fernbank Island");
     log(&format!("[fpkit.start] args={:?} frames_limit={frames_limit:?}", args));
@@ -307,6 +316,9 @@ fn main() {
         let (fw, fh) = session.size();
         // Where the frame goes: game step + render + readback (session.frame), copy
         // into the window page (blit), hand the page to the compositor (show).
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
         let t0 = Instant::now();
         let t_before = session.time();
         session.frame(fixed_dt.unwrap_or(dt));
