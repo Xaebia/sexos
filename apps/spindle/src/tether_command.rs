@@ -1157,17 +1157,20 @@ impl Tether {
         }
         if status == w::BUSY && self.phase == Phase::ResolveAsk { self.next_at = now + POLL_MS * 5; return true; }
         if !matches!(status, w::OK | w::WAIT) {
+            let connecting = matches!(
+                self.phase,
+                Phase::Up | Phase::V4Wait | Phase::ResolveAsk | Phase::ResolveWait | Phase::Connect | Phase::Opening
+            );
             let reason = match status {
                 w::OFFLINE => "no network (join Wi-Fi with `wifi join N PASSWORD`, or plug in Ethernet)",
                 w::NO_NAME => "name not found (use the computer's IP address)",
                 w::BUSY => "the network is busy",
                 w::DENIED => "not allowed to use the network",
+                // Once connected, a failed send or receive is the far end going away (a
+                // reset while the log tail is streaming), the same as an orderly close.
+                w::FAILED if !connecting => "the other computer closed the connection",
                 _ => "network error",
             };
-            let connecting = matches!(
-                self.phase,
-                Phase::Up | Phase::V4Wait | Phase::ResolveAsk | Phase::ResolveWait | Phase::Connect | Phase::Opening
-            );
             if connecting && status != w::DENIED {
                 self.fail_retryable(sb, reason);
             } else {
