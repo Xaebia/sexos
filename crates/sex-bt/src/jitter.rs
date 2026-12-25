@@ -283,7 +283,7 @@ impl RtpHeader {
 pub enum JitterError {
     /// Capacity `N` is not a power of two in `2..=16384`.
     InvalidCapacity(usize),
-    /// Configured `target_depth` exceeds capacity `N`.
+    /// Configured `target_depth` is outside `1..=capacity`.
     InvalidTargetDepth { target_depth: usize, capacity: usize },
     /// Frame payload exceeds `MAX_FRAME`.
     PayloadTooLarge { len: usize, max: usize },
@@ -300,7 +300,7 @@ impl fmt::Display for JitterError {
                 capacity,
             } => write!(
                 f,
-                "jitter buffer target_depth {target_depth} exceeds capacity {capacity}"
+                "jitter buffer target_depth {target_depth} must be in 1..={capacity}"
             ),
             Self::PayloadTooLarge { len, max } => {
                 write!(f, "payload length {len} exceeds MAX_FRAME {max}")
@@ -395,7 +395,7 @@ pub struct RtpJitterBuffer<const N: usize, const MAX_FRAME: usize> {
 
 impl<const N: usize, const MAX_FRAME: usize> RtpJitterBuffer<N, MAX_FRAME> {
     /// Compile-time validated constructor enforcing `N >= 2`, `N <= 16384`, `N` power-of-2,
-    /// and `target_depth <= N`.
+    /// and `1 <= target_depth <= N`.
     pub const fn new(target_depth: usize) -> Self {
         const {
             assert!(
@@ -403,17 +403,20 @@ impl<const N: usize, const MAX_FRAME: usize> RtpJitterBuffer<N, MAX_FRAME> {
                 "RtpJitterBuffer capacity N must be a power of 2 in 2..=16384"
             );
         }
-        assert!(target_depth <= N, "target_depth must not exceed capacity N");
+        assert!(
+            target_depth >= 1 && target_depth <= N,
+            "target_depth must be in 1..=N"
+        );
         Self::new_unchecked(target_depth)
     }
 
     /// Checked runtime constructor returning [`JitterError`] on invalid `N` (including
-    /// `N = 0, 1, 3`) or `target_depth > N`.
+    /// `N = 0, 1, 3`) or `target_depth` outside `1..=N`.
     pub fn try_new(target_depth: usize) -> Result<Self, JitterError> {
         if N < 2 || N > MAX_JITTER_CAPACITY || !N.is_power_of_two() {
             return Err(JitterError::InvalidCapacity(N));
         }
-        if target_depth > N {
+        if target_depth == 0 || target_depth > N {
             return Err(JitterError::InvalidTargetDepth {
                 target_depth,
                 capacity: N,

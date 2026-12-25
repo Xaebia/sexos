@@ -570,3 +570,124 @@ fn zero_max_frame_and_reset_behavior() {
     assert_eq!(jb.pop_next(), PopOutcome::Buffering);
     assert_eq!(jb.stats().buffered, 0);
 }
+
+#[test]
+fn try_new_rejects_zero_target_depth() {
+    assert_eq!(
+        RtpJitterBuffer::<8, 64>::try_new(0).err(),
+        Some(JitterError::InvalidTargetDepth {
+            target_depth: 0,
+            capacity: 8,
+        })
+    );
+}
+
+#[test]
+fn half_range_seq_jump_i16_min_triggers_resync() {
+    let mut jb = RtpJitterBuffer::<8, 16>::new(1);
+    assert_eq!(jb.push(100, 10, b"a"), Ok(PushOutcome::InOrder));
+    assert_eq!(
+        jb.pop_next(),
+        PopOutcome::Frame {
+            seq: 100,
+            timestamp: 10,
+            data: b"a"
+        }
+    );
+
+    // Exact half-range jump: seq = next_seq.wrapping_add(0x8000) -> seq_delta == i16::MIN.
+    let jump_seq = 101u16.wrapping_add(0x8000);
+    assert_eq!(seq_delta(jump_seq, 101), i16::MIN);
+    assert_eq!(jb.push(jump_seq, 20, b"b"), Ok(PushOutcome::Resynced));
+    assert_eq!(jb.next_seq(), Some(jump_seq));
+    assert_eq!(
+        jb.pop_next(),
+        PopOutcome::Frame {
+            seq: jump_seq,
+            timestamp: 20,
+            data: b"b"
+        }
+    );
+    assert_eq!(jb.stats().resyncs, 1);
+}
+
+#[test]
+fn startup_rewind_boundary_aliasing_drops_late_and_preserves_slot() {
+    // N = 4: 9 & 3 == 13 & 3 == 1. Pushing 10, 13, then 9 has span == 4 == N,
+    // so 9 must be rejected as Late without overwriting 13.
+    let mut jb = RtpJitterBuffer::<4, 16>::new(2);
+    assert_eq!(jb.push(10, 100, b"ten"), Ok(PushOutcome::InOrder));
+    assert_eq!(jb.push(13, 130, b"thirteen"), Ok(PushOutcome::InOrder));
+    assert_eq!(jb.push(9, 90, b"nine"), Ok(PushOutcome::Late));
+
+    assert_eq!(jb.len(), 2);
+    assert_eq!(jb.next_seq(), Some(10));
+    assert_eq!(
+        jb.pop_next(),
+        PopOutcome::Frame {
+            seq: 10,
+            timestamp: 100,
+            data: b"ten"
+        }
+    );
+    assert_eq!(jb.pop_next(), PopOutcome::PlcConceal { missing_seq: 11 });
+    assert_eq!(jb.pop_next(), PopOutcome::PlcConceal { missing_seq: 12 });
+    assert_eq!(
+        jb.pop_next(),
+        PopOutcome::Frame {
+            seq: 13,
+            timestamp: 130,
+            data: b"thirteen"
+        }
+    );
+    assert_eq!(jb.stats().late_dropped, 1);
+}
+
+#[test]
+fn rtp_header_zero_word_ext_full_padding_and_combined_flags() {
+    // 1) X=1 with ext_words=0 (4-byte extension header, 0 extension body words).
+    let mut zero_ext = RtpHeader::new(96, 1, 10, 2).unwrap().to_be_bytes().to_vec();
+    zero_ext[0] |= 0x10; // X=1
+    zero_ext.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x00]); // ext_words = 0
+    zero_ext.extend_from_slice(&[0xAA, 0xBB]);
+    let (hdr, payload) = RtpHeader::parse_packet(&zero_ext).unwrap();
+    assert!(hdr.extension());
+    assert_eq!(hdr.header_len(), 16);
+    assert_eq!(payload, &[0xAA, 0xBB]);
+
+    // 2) P=1 full-padding packet yielding an empty payload (pad_len == remaining).
+    let mut full_pad = RtpHeader::new(96, 2, 20, 3).unwrap().to_be_bytes().to_vec();
+    full_pad[0] |= 0x20; // P=1
+    full_pad.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]);
+    let (hdr, payload) = RtpHeader::parse_packet(&full_pad).unwrap();
+    assert!(hdr.padding());
+    assert_eq!(hdr.header_len(), 12);
+    assert!(payload.is_empty());
+
+    // 3) Combined CC=2 + X=1 (ext_words=1) + P=1 (pad_len=2).
+    let mut combined = vec![
+        0xB2, // V=2, P=1, X=1, CC=2
+        0x80 | 97, // M=1, PT=97
+        0x00, 0x05, // seq=5
+        0x00, 0x00, 0x00, 0x64, // ts=100
+        0x01, 0x02, 0x03, 0x04, // ssrc
+        // 2 CSRCs (8 bytes)
+        0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23,
+        // Extension header (ext_words = 1) + 4-byte body = 8 bytes
+        0xAB, 0xCD, 0x00, 0x01, 0xDE, 0xAD, 0xBE, 0xEF,
+        // Payload (2 bytes) + Padding (2 bytes)
+        0xCA, 0xFE, 0x00, 0x02,
+    ];
+    let (hdr, payload) = RtpHeader::parse_packet(&combined).unwrap();
+    assert!(hdr.padding());
+    assert!(hdr.extension());
+    assert_eq!(hdr.csrc_count(), 2);
+    assert!(hdr.marker());
+    assert_eq!(hdr.payload_type(), 97);
+    assert_eq!(hdr.header_len(), 28);
+    assert_eq!(payload, &[0xCA, 0xFE]);
+
+    // Exact boundary: reducing by 1 byte breaks padding.
+    combined.pop();
+    assert_eq!(RtpHeader::parse_packet(&combined), Err(RtpError::InvalidPadding));
+}
