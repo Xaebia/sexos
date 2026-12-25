@@ -26,7 +26,33 @@ cleanup_docroundtrip_tmp() {
   fi
 }
 
-trap cleanup_docroundtrip_tmp EXIT INT TERM
+trap cleanup_docroundtrip_tmp EXIT
+trap 'cleanup_docroundtrip_tmp; trap - INT; kill -INT $$' INT
+trap 'cleanup_docroundtrip_tmp; trap - TERM; kill -TERM $$' TERM
+
+require_sha256_tool() {
+  if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "docroundtrip: neither sha256sum nor shasum is installed" >&2
+  return 1
+}
+
+validate_docroundtrip_env() {
+  local max_attempts="${DOCROUNDTRIP_MAX_ATTEMPTS:-6}"
+  local sleep_scale="${DOCROUNDTRIP_SLEEP_SCALE:-1}"
+  local int_re='^[1-9][0-9]*$'
+  local scale_re='^([0-9]+(\.[0-9]+)?|\.[0-9]+)$'
+
+  if ! [[ "$max_attempts" =~ $int_re ]]; then
+    echo "docroundtrip: DOCROUNDTRIP_MAX_ATTEMPTS must be a positive integer (got '$max_attempts')" >&2
+    return 1
+  fi
+  if ! [[ "$sleep_scale" =~ $scale_re ]]; then
+    echo "docroundtrip: DOCROUNDTRIP_SLEEP_SCALE must be a non-negative number (got '$sleep_scale')" >&2
+    return 1
+  fi
+}
 
 compute_sha256() {
   local file="$1"
@@ -56,11 +82,15 @@ sleep_backoff() {
     return 0
   fi
   if [[ "$scale" =~ ^[0-9]+$ ]]; then
-    delay=$((attempt * 2 * scale))
-    [[ "$delay" -gt 0 ]] && sleep "$delay"
+    delay=$((attempt * 2 * 10#$scale))
+    if (( delay > 0 )); then
+      sleep "$delay"
+    fi
   else
     delay="$(awk -v a="$attempt" -v s="$scale" 'BEGIN { printf "%.3f", a * 2 * s }')"
-    [[ "$delay" != "0.000" ]] && sleep "$delay"
+    if [[ "$delay" != "0.000" ]]; then
+      sleep "$delay"
+    fi
   fi
 }
 
@@ -92,10 +122,7 @@ fetch_corpus_file() {
   local curl_bin="${DOCROUNDTRIP_CURL:-curl}"
   local max_attempts="${DOCROUNDTRIP_MAX_ATTEMPTS:-6}"
 
-  if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
-    echo "docroundtrip: DOCROUNDTRIP_MAX_ATTEMPTS must be a positive integer (got '$max_attempts')" >&2
-    return 1
-  fi
+  validate_docroundtrip_env || return 1
 
   local -a urls=(
     "https://raw.githubusercontent.com/$repo/$commit/$subpath"
@@ -131,6 +158,8 @@ fetch_corpus_file() {
   return 1
 }
 
+require_sha256_tool
+validate_docroundtrip_env
 [[ -n "$REV" ]] || { echo "docroundtrip: missing poi_commit in $LIST" >&2; exit 1; }
 mkdir -p "$CACHE/$REV"
 

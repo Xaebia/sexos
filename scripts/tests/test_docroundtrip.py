@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -18,6 +19,7 @@ SCRIPT_SRC = REPO_ROOT / "scripts" / "docroundtrip.sh"
 
 MOCK_CURL_SOURCE = """import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -87,7 +89,6 @@ if status >= 400:
 if out_path and rule.get("write_file", True):
     Path(out_path).write_bytes(rule.get("body", "").encode("utf-8"))
 if rule.get("sigterm_parent"):
-    import signal
     os.kill(os.getppid(), signal.SIGTERM)
     sys.exit(1)
 sys.exit(0)
@@ -373,14 +374,66 @@ class DocroundtripTests(unittest.TestCase):
                     "status": 200,
                     "body": "partial",
                     "sigterm_parent": True,
-                }
+                },
+                "api.github.com": {"status": 200, "body": payload.decode("utf-8")},
+                "github.com/apache/poi/raw/": {"status": 200, "body": payload.decode("utf-8")},
             }
         )
 
         res = self.run_script()
-        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(res.returncode, (-signal.SIGTERM, 128 + signal.SIGTERM))
+        self.assertEqual(len(self.read_calls()), 1)
         self.assertFalse((self.cache / self.rev / "IllustrativeCases.docx").exists())
         self.assertEqual(self.part_files(), [])
+
+    def test_invalid_sleep_scale_fails_fast_without_network(self) -> None:
+        payload = b"unused"
+        self.write_corpus([f"{sha256_hex(payload)}  test-data/document/IllustrativeCases.docx"])
+        self.set_rules({"raw.githubusercontent.com": {"status": 200, "body": payload.decode("utf-8")}})
+
+        for bad in ("-1", "abc", "1.2.3"):
+            with self.subTest(sleep_scale=bad):
+                res = self.run_script(extra_env={"DOCROUNDTRIP_SLEEP_SCALE": bad})
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("DOCROUNDTRIP_SLEEP_SCALE", res.stderr)
+                self.assertEqual(self.read_calls(), [])
+
+    def test_leading_zero_sleep_scale_avoids_octal_error(self) -> None:
+        payload = b"leading-zero-ok"
+        self.write_corpus([f"{sha256_hex(payload)}  test-data/document/IllustrativeCases.docx"])
+        self.set_rules(
+            {
+                "raw.githubusercontent.com": [
+                    {"status": 503},
+                    {"status": 503},
+                    {"status": 503},
+                    {"status": 200, "body": payload.decode("utf-8")},
+                ],
+                "api.github.com": {"status": 503},
+                "github.com/apache/poi/raw/": {"status": 503},
+            }
+        )
+
+        res = self.run_script(max_attempts=2, extra_env={"DOCROUNDTRIP_SLEEP_SCALE": "00"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.cache / self.rev / "IllustrativeCases.docx").read_bytes(), payload)
+
+    def test_missing_hash_tool_fails_fast_without_network(self) -> None:
+        bin_dir = self.root / "bin_no_hash"
+        bin_dir.mkdir()
+        for tool in ("bash", "mkdir", "sed", "awk", "tr", "mktemp", "rm", "mv", "dirname", "basename", "sleep"):
+            found = shutil.which(tool)
+            if found:
+                (bin_dir / tool).symlink_to(found)
+
+        payload = b"no-hash-tool"
+        self.write_corpus([f"{sha256_hex(payload)}  test-data/document/IllustrativeCases.docx"])
+        self.set_rules({"raw.githubusercontent.com": {"status": 200, "body": payload.decode("utf-8")}})
+
+        res = self.run_script(extra_env={"PATH": str(bin_dir)})
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("neither sha256sum nor shasum is installed", res.stderr)
+        self.assertEqual(self.read_calls(), [])
 
     def test_system_bash32_runtime_execution(self) -> None:
         if not Path("/bin/bash").exists():
