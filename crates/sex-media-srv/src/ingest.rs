@@ -1219,16 +1219,18 @@ pub fn handle_request(
         return Some(handle_library_summary(catalog, pipeline));
     }
     if path == "/api/v1/documents" && req.method == Method::Get {
-        if let Err(resp) = require_user(catalog, req) {
-            return Some(resp);
-        }
-        return Some(handle_documents(catalog));
+        let uid = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_documents(catalog, catalog.is_admin(uid)));
     }
     if path == "/api/v1/photos" && req.method == Method::Get {
-        if let Err(resp) = require_user(catalog, req) {
-            return Some(resp);
-        }
-        return Some(handle_photos(catalog));
+        let uid = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_photos(catalog, catalog.is_admin(uid)));
     }
 
     None
@@ -1333,8 +1335,10 @@ fn handle_cow_reflink(
     let source_path = match json::extract_str(body, "source_path") {
         Some(src) => {
             if src.is_empty()
+                || !src.starts_with('/')
+                || src.ends_with('/')
                 || src.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'\\')
-                || src.split('/').any(|seg| seg == "..")
+                || src[1..].split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
             {
                 return HttpResponse::bad_request("invalid source_path");
             }
@@ -1425,7 +1429,15 @@ fn handle_library_summary(catalog: &MediaCatalog, pipeline: &IngestPipeline) -> 
     HttpResponse::json(200, j.into_string())
 }
 
-fn handle_documents(catalog: &MediaCatalog) -> HttpResponse {
+fn display_path_for_caller(path: &str, is_admin: bool) -> &str {
+    if is_admin {
+        path
+    } else {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+}
+
+fn handle_documents(catalog: &MediaCatalog, is_admin: bool) -> HttpResponse {
     let mut j = JsonBuf::with_capacity(512);
     j.begin_object();
     j.field_array("documents", |j| {
@@ -1438,7 +1450,7 @@ fn handle_documents(catalog: &MediaCatalog) -> HttpResponse {
                     j.field_str("format", &d.format);
                     j.field_u64("page_count", d.page_count as u64);
                     j.field_u64("size_bytes", d.file.size_bytes);
-                    j.field_str("path", &d.file.path);
+                    j.field_str("path", display_path_for_caller(&d.file.path, is_admin));
                     j.field_array("tags", |j| {
                         for t in &d.tags {
                             j.str_val(t);
@@ -1452,7 +1464,7 @@ fn handle_documents(catalog: &MediaCatalog) -> HttpResponse {
     HttpResponse::json(200, j.into_string())
 }
 
-fn handle_photos(catalog: &MediaCatalog) -> HttpResponse {
+fn handle_photos(catalog: &MediaCatalog, is_admin: bool) -> HttpResponse {
     let mut j = JsonBuf::with_capacity(512);
     j.begin_object();
     j.field_array("photos", |j| {
@@ -1467,7 +1479,7 @@ fn handle_photos(catalog: &MediaCatalog) -> HttpResponse {
                     j.field_u64("taken_epoch", p.taken_epoch);
                     j.field_bool("is_video", p.is_video);
                     j.field_str("camera", &p.camera_model);
-                    j.field_str("path", &p.file.path);
+                    j.field_str("path", display_path_for_caller(&p.file.path, is_admin));
                     if let Some(thumb) = &p.thumbnail_url {
                         j.field_str("thumbnail_url", thumb);
                     }

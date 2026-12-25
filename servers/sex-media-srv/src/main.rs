@@ -14,20 +14,21 @@
 use sex_media_srv::http::{
     HttpRequest, HttpResponse, HwAccelBackend, Method, ResponseBody, ServerConfig, StreamDescriptor,
 };
-use sex_media_srv::ingest::ScanEntry;
+use sex_media_srv::ingest::{validate_upload_filename, ScanEntry};
 use sex_media_srv::json::{self, JsonBuf};
 use sex_media_srv::MediaServer;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
@@ -36,7 +37,11 @@ const MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTH_FAILURE_LIMIT: u32 = 10;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_AUTH_IPS: usize = 4096;
 
 struct CliArgs {
     bind: String,
@@ -258,6 +263,195 @@ fn lexical_check_raw_path(raw_path: &str) -> Result<&Path, JailError> {
         }
     }
     Ok(p)
+}
+
+/// OS-specific `O_NOFOLLOW` open flag for symlink-swap TOCTOU prevention without external `libc`.
+#[cfg(unix)]
+fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0000_0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_file_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flag = unix_o_nofollow_flag();
+        if flag != 0 {
+            opts.custom_flags(flag);
+        }
+    }
+    opts.open(path)
+}
+
+/// Atomically resolve and open a jailed regular file with `O_NOFOLLOW` and `fstat` `(dev, ino)`
+/// verification to defeat symlink-swap TOCTOU races.
+fn open_jailed_file(raw_path: &str, allowed_roots: &[PathBuf]) -> Result<(File, fs::Metadata), JailError> {
+    let canon = resolve_jailed_file(raw_path, allowed_roots)?;
+    let pre_meta = fs::symlink_metadata(&canon).map_err(|_| JailError::NotFound)?;
+    if !pre_meta.is_file() {
+        return Err(JailError::EscapesRoot);
+    }
+
+    let file = match open_file_nofollow(&canon) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(JailError::NotFound),
+        Err(_) => return Err(JailError::EscapesRoot),
+    };
+    let fd_meta = file.metadata().map_err(|_| JailError::NotFound)?;
+    if !fd_meta.is_file() {
+        return Err(JailError::EscapesRoot);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != pre_meta.dev() || fd_meta.ino() != pre_meta.ino() {
+            return Err(JailError::EscapesRoot);
+        }
+    }
+
+    // Re-check parent chain has not been swapped outside allowed_roots during open.
+    let re_canon = fs::canonicalize(&canon).map_err(|_| JailError::EscapesRoot)?;
+    if re_canon != canon || !allowed_roots.iter().any(|r| re_canon.starts_with(r) && re_canon != *r) {
+        return Err(JailError::EscapesRoot);
+    }
+    Ok((file, fd_meta))
+}
+
+struct AuthRateLimiter {
+    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl AuthRateLimiter {
+    fn new() -> Self {
+        Self {
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_blocked(&self, ip: IpAddr, now: Instant) -> bool {
+        let Ok(mut map) = self.failures.lock() else {
+            return false;
+        };
+        if let Some(&(count, window_start)) = map.get(&ip) {
+            if now.duration_since(window_start) >= AUTH_FAILURE_WINDOW {
+                map.remove(&ip);
+                return false;
+            }
+            return count >= AUTH_FAILURE_LIMIT;
+        }
+        false
+    }
+
+    fn record_failure(&self, ip: IpAddr, now: Instant) {
+        let Ok(mut map) = self.failures.lock() else {
+            return;
+        };
+        if map.len() >= MAX_TRACKED_AUTH_IPS && !map.contains_key(&ip) {
+            map.retain(|_, &mut (_, ts)| now.duration_since(ts) < AUTH_FAILURE_WINDOW);
+            if map.len() >= MAX_TRACKED_AUTH_IPS {
+                if let Some(oldest_ip) = map
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_ip);
+                }
+            }
+        }
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= AUTH_FAILURE_WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+
+    fn clear(&self, ip: IpAddr) {
+        if let Ok(mut map) = self.failures.lock() {
+            map.remove(&ip);
+        }
+    }
+}
+
+/// Socket read wrapper enforcing an absolute monotonic Slowloris deadline across headers + body.
+struct DeadlineStream<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl<'a> DeadlineStream<'a> {
+    fn new(stream: &'a mut TcpStream, deadline: Instant) -> Self {
+        Self { stream, deadline }
+    }
+}
+
+impl<'a> Read for DeadlineStream<'a> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "total request deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "total request deadline exceeded",
+            ));
+        }
+        let _ = self
+            .stream
+            .set_read_timeout(Some(remaining.min(READ_TIMEOUT)));
+        self.stream.read(buf)
+    }
 }
 
 /// Resolve an existing regular file strictly contained inside one of `allowed_roots`,
@@ -483,6 +677,7 @@ fn main() -> io::Result<()> {
     let state = Arc::new(Mutex::new(srv));
     let allowed_roots = Arc::new(canonical_roots);
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let auth_limiter = Arc::new(AuthRateLimiter::new());
 
     // Background DVR state-machine & stale-session reaper thread.
     {
@@ -520,11 +715,12 @@ fn main() -> io::Result<()> {
                 };
                 let st = Arc::clone(&state);
                 let roots = Arc::clone(&allowed_roots);
+                let limiter = Arc::clone(&auth_limiter);
                 if let Err(e) = thread::Builder::new()
                     .name(String::from("sex-media-conn"))
                     .spawn(move || {
                         let _slot = guard;
-                        let _ = handle_connection(sock, &st, &roots);
+                        let _ = handle_connection(sock, &st, &roots, &limiter);
                     })
                 {
                     eprintln!("[sex-media-srv] worker spawn failed: {}", e);
@@ -550,6 +746,20 @@ fn forbidden_response(msg: &str) -> HttpResponse {
     HttpResponse::json(403, json_error_body(msg))
 }
 
+fn is_public_daemon_route(method: Method, trimmed_path: &str) -> bool {
+    if method == Method::Get {
+        return trimmed_path.is_empty()
+            || trimmed_path == "/ui"
+            || trimmed_path == "/app"
+            || trimmed_path == "/index.html"
+            || trimmed_path == "/healthz"
+            || trimmed_path.eq_ignore_ascii_case("/System/Info/Public");
+    }
+    method == Method::Post && trimmed_path.eq_ignore_ascii_case("/Users/AuthenticateByName")
+}
+
+/// Validate ALL path and filename channels on upload/ingest requests unconditionally
+/// (preventing any JSON vs header/query parser differential between `main.rs` and `ingest.rs`).
 fn precheck_host_ingest_jail(
     srv: &MediaServer,
     req: &HttpRequest,
@@ -585,48 +795,162 @@ fn precheck_host_ingest_jail(
             }
         }
     } else if path == "/api/v1/upload" {
-        let explicit_path = json::extract_str(body, "path")
-            .or_else(|| req.header("X-File-Path").map(String::from));
-        if let Some(p) = explicit_path {
+        // Validate every explicit path channel present (JSON "path" AND X-File-Path header).
+        if let Some(p) = json::extract_str(body, "path") {
             if resolve_jailed_upload_target(&p, allowed_roots).is_err() {
                 return Some(forbidden_response("path outside allowed media root"));
             }
-        } else {
-            let fname = json::extract_str(body, "filename")
-                .or_else(|| req.header("X-Filename").map(String::from))
-                .or_else(|| req.query_param("filename"))
-                .unwrap_or_default();
-            if !fname.is_empty() && !fname.contains(['/', '\\', '\0']) && !fname.contains("..") {
-                if let Some(root) = allowed_roots.first() {
-                    let derived = root.join("uploads").join(&fname);
-                    if resolve_jailed_upload_target(&derived.to_string_lossy(), allowed_roots)
-                        .is_err()
-                    {
-                        return Some(forbidden_response("path outside allowed media root"));
-                    }
-                }
+        }
+        if let Some(p) = req.header("X-File-Path") {
+            if resolve_jailed_upload_target(p, allowed_roots).is_err() {
+                return Some(forbidden_response("path outside allowed media root"));
+            }
+        }
+        // Validate every filename channel present (JSON "filename", X-Filename, ?filename=).
+        for candidate in [
+            json::extract_str(body, "filename"),
+            req.header("X-Filename").map(String::from),
+            req.query_param("filename"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if candidate.is_empty() {
+                continue;
+            }
+            if validate_upload_filename(&candidate).is_err() {
+                return Some(HttpResponse::bad_request("invalid upload filename"));
+            }
+            let Some(root) = allowed_roots.first() else {
+                return Some(forbidden_response("no allowed media roots configured"));
+            };
+            let derived = root.join("uploads").join(&candidate);
+            if resolve_jailed_upload_target(&derived.to_string_lossy(), allowed_roots).is_err() {
+                return Some(forbidden_response("path outside allowed media root"));
             }
         }
     }
     None
 }
 
+/// Handle `POST /Users/AuthenticateByName` with PBKDF2-HMAC-SHA256 executed **outside**
+/// `Mutex<MediaServer>`, plus per-IP brute-force rate limiting.
+fn handle_authenticate_off_lock(
+    state: &Arc<Mutex<MediaServer>>,
+    auth_limiter: &AuthRateLimiter,
+    peer_ip: Option<IpAddr>,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let now = Instant::now();
+    if let Some(ip) = peer_ip {
+        if auth_limiter.is_blocked(ip, now) {
+            return HttpResponse::json(429, json_error_body("too many failed login attempts"));
+        }
+    }
+
+    let body = req.body_str();
+    let username = json::extract_str(body, "Username").unwrap_or_default();
+    let password = json::extract_str(body, "Pw").unwrap_or_default();
+
+    // Lock #1 (microseconds): verify CSPRNG seeded & snapshot salt/hash; drop lock immediately.
+    let (snapshot, server_id) = match state.lock() {
+        Ok(guard) => {
+            if !guard.catalog.is_entropy_seeded() {
+                return HttpResponse::service_unavailable("authentication entropy unavailable");
+            }
+            (
+                guard.catalog.snapshot_password_check(&username),
+                guard.config.server_id.clone(),
+            )
+        }
+        Err(_) => {
+            eprintln!("[sex-media-srv] media server state lock poisoned; failing closed");
+            return HttpResponse::service_unavailable("media server temporarily unavailable");
+        }
+    };
+
+    // Off-lock: run PBKDF2-HMAC-SHA256 + constant-time verification without holding Mutex.
+    let Some((uid, canonical_name, is_admin)) = snapshot.verify(&password) else {
+        if let Some(ip) = peer_ip {
+            auth_limiter.record_failure(ip, now);
+        }
+        return HttpResponse::unauthorized("invalid username or password");
+    };
+
+    if let Some(ip) = peer_ip {
+        auth_limiter.clear(ip);
+    }
+
+    // Lock #2 (microseconds): mix fresh OS entropy and mint 256-bit session token.
+    let token = match state.lock() {
+        Ok(mut guard) => {
+            let mut fresh = [0u8; 32];
+            if os_random_bytes(&mut fresh).is_ok() {
+                let _ = guard.catalog.seed_entropy(fresh);
+            }
+            match guard.catalog.mint_session_token(uid) {
+                Some(t) => t,
+                None => {
+                    return HttpResponse::service_unavailable("authentication entropy unavailable");
+                }
+            }
+        }
+        Err(_) => {
+            eprintln!("[sex-media-srv] media server state lock poisoned; failing closed");
+            return HttpResponse::service_unavailable("media server temporarily unavailable");
+        }
+    };
+
+    let mut j = JsonBuf::new();
+    j.begin_object();
+    j.field_object("User", |j| {
+        j.field_str("Name", canonical_name);
+        j.field_str("ServerId", &server_id);
+        j.field_str("Id", &uid.to_id_string());
+        j.field_object("Policy", |j| {
+            j.field_bool("IsAdministrator", is_admin);
+        });
+    });
+    j.field_str("AccessToken", &token);
+    j.field_str("ServerId", &server_id);
+    j.end_object();
+    HttpResponse::json(200, j.into_string())
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     state: &Arc<Mutex<MediaServer>>,
     allowed_roots: &[PathBuf],
+    auth_limiter: &AuthRateLimiter,
 ) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    handle_connection_with_deadline(
+        &mut stream,
+        state,
+        allowed_roots,
+        auth_limiter,
+        Instant::now() + TOTAL_REQUEST_DEADLINE,
+    )
+}
+
+fn handle_connection_with_deadline(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MediaServer>>,
+    allowed_roots: &[PathBuf],
+    auth_limiter: &AuthRateLimiter,
+    deadline: Instant,
+) -> io::Result<()> {
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
 
     let req = {
-        let mut reader = BufReader::new(&mut stream);
+        let deadline_stream = DeadlineStream::new(stream, deadline);
+        let mut reader = BufReader::new(deadline_stream);
         match parse_http_request(&mut reader) {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(()),
             Err(ParseError::Timeout) => {
                 return write_http_response(
-                    &mut stream,
+                    stream,
                     HttpResponse::json(408, json_error_body("request timed out")),
                     None,
                     allowed_roots,
@@ -634,7 +958,7 @@ fn handle_connection(
             }
             Err(ParseError::HeadersTooLarge) => {
                 return write_http_response(
-                    &mut stream,
+                    stream,
                     HttpResponse::json(431, json_error_body("request headers too large")),
                     None,
                     allowed_roots,
@@ -642,7 +966,7 @@ fn handle_connection(
             }
             Err(ParseError::BodyTooLarge) => {
                 return write_http_response(
-                    &mut stream,
+                    stream,
                     HttpResponse::json(413, json_error_body("request body too large")),
                     None,
                     allowed_roots,
@@ -650,15 +974,23 @@ fn handle_connection(
             }
             Err(ParseError::MethodNotAllowed) => {
                 return write_http_response(
-                    &mut stream,
+                    stream,
                     HttpResponse::json(405, json_error_body("method not allowed")),
+                    None,
+                    allowed_roots,
+                );
+            }
+            Err(ParseError::NotImplemented) => {
+                return write_http_response(
+                    stream,
+                    HttpResponse::json(501, json_error_body("transfer encoding not supported")),
                     None,
                     allowed_roots,
                 );
             }
             Err(ParseError::BadRequest) => {
                 return write_http_response(
-                    &mut stream,
+                    stream,
                     HttpResponse::bad_request("malformed HTTP request"),
                     None,
                     allowed_roots,
@@ -669,18 +1001,37 @@ fn handle_connection(
     };
 
     let range_hdr = req.header("Range").map(String::from);
+    let trimmed_path = req.path.trim_end_matches('/');
+
+    // Liveness probe (explicitly public, zero state mutation or data exposure).
+    if req.method == Method::Get && trimmed_path == "/healthz" {
+        return write_http_response(
+            stream,
+            HttpResponse::json(200, String::from("{\"status\":\"ok\"}")),
+            None,
+            allowed_roots,
+        );
+    }
+
+    // Run PBKDF2 authentication outside the global Mutex<MediaServer>.
+    if req.method == Method::Post && trimmed_path.eq_ignore_ascii_case("/Users/AuthenticateByName") {
+        let resp = handle_authenticate_off_lock(state, auth_limiter, peer_ip, &req);
+        return write_http_response(stream, resp, range_hdr.as_deref(), allowed_roots);
+    }
 
     let resp = match state.lock() {
         Ok(mut guard) => {
-            if req.method == Method::Post
-                && req.path.trim_end_matches('/').eq_ignore_ascii_case("/Users/AuthenticateByName")
+            // Daemon-level fail-closed default auth gate: every route not explicitly public
+            // (except /rest/* which produces its own OpenSubsonic 401 envelope) requires a valid token.
+            if !is_public_daemon_route(req.method, trimmed_path)
+                && !trimmed_path.starts_with("/rest/")
+                && req
+                    .auth_token()
+                    .and_then(|t| guard.catalog.user_by_token(&t))
+                    .is_none()
             {
-                let mut fresh = [0u8; 32];
-                if os_random_bytes(&mut fresh).is_ok() {
-                    let _ = guard.catalog.seed_entropy(fresh);
-                }
-            }
-            if let Some(rejected) = precheck_host_ingest_jail(&guard, &req, allowed_roots) {
+                HttpResponse::unauthorized("authentication required")
+            } else if let Some(rejected) = precheck_host_ingest_jail(&guard, &req, allowed_roots) {
                 rejected
             } else {
                 guard.handle(&req)
@@ -692,17 +1043,48 @@ fn handle_connection(
         }
     };
 
-    write_http_response(&mut stream, resp, range_hdr.as_deref(), allowed_roots)
+    write_http_response(stream, resp, range_hdr.as_deref(), allowed_roots)
 }
 
 #[derive(Debug)]
 enum ParseError {
     BadRequest,
     MethodNotAllowed,
+    NotImplemented,
     HeadersTooLarge,
     BodyTooLarge,
     Timeout,
     Io(io::Error),
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn strip_strict_line_ending(raw: &str) -> Result<&str, ParseError> {
+    let without_lf = raw.strip_suffix('\n').ok_or(ParseError::BadRequest)?;
+    let trimmed = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+    if trimmed.bytes().any(|b| b == b'\r' || b == 0) {
+        return Err(ParseError::BadRequest);
+    }
+    Ok(trimmed)
 }
 
 fn read_line_bounded<R: BufRead>(
@@ -722,7 +1104,7 @@ fn read_line_bounded<R: BufRead>(
             if buf.is_empty() {
                 return Ok(None);
             }
-            break;
+            return Err(ParseError::BadRequest);
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
@@ -750,15 +1132,29 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
     let Some(request_line) = read_line_bounded(reader, MAX_REQUEST_LINE_BYTES)? else {
         return Ok(None);
     };
+    let req_line = strip_strict_line_ending(&request_line)?;
 
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    // Strictly enforce RFC 9112 request-line: METHOD SP request-target SP HTTP-version
+    let mut parts = req_line.split(' ');
     let Some(method_str) = parts.next() else {
         return Err(ParseError::BadRequest);
     };
     let Some(target) = parts.next() else {
         return Err(ParseError::BadRequest);
     };
-    if target.is_empty() || !target.starts_with('/') {
+    let Some(version) = parts.next() else {
+        return Err(ParseError::BadRequest);
+    };
+    if parts.next().is_some() {
+        return Err(ParseError::BadRequest);
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(ParseError::BadRequest);
+    }
+    if target.is_empty()
+        || !target.starts_with('/')
+        || target.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         return Err(ParseError::BadRequest);
     }
 
@@ -769,7 +1165,10 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
         "PUT" => Method::Put,
         "DELETE" => Method::Delete,
         "HEAD" => Method::Head,
-        _ => return Err(ParseError::MethodNotAllowed),
+        _ if !method_str.is_empty() && method_str.bytes().all(is_http_tchar) => {
+            return Err(ParseError::MethodNotAllowed);
+        }
+        _ => return Err(ParseError::BadRequest),
     };
 
     let (path, query) = match target.split_once('?') {
@@ -780,35 +1179,57 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
     let mut headers = Vec::new();
     let mut content_len: Option<usize> = None;
     let mut has_transfer_encoding = false;
+    let mut host_count: usize = 0;
     let mut total_header_bytes: usize = request_line.len();
 
     loop {
+        // Premature EOF before the blank header terminator line is malformed HTTP.
         let Some(line) = read_line_bounded(reader, MAX_HEADER_LINE_BYTES)? else {
-            break;
+            return Err(ParseError::BadRequest);
         };
         total_header_bytes = total_header_bytes.saturating_add(line.len());
         if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
             return Err(ParseError::HeadersTooLarge);
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let trimmed = strip_strict_line_ending(&line)?;
         if trimmed.is_empty() {
             break;
+        }
+        // Reject obs-fold (leading SP or HTAB).
+        if trimmed.starts_with([' ', '\t']) {
+            return Err(ParseError::BadRequest);
         }
         if headers.len() >= MAX_HEADER_COUNT {
             return Err(ParseError::HeadersTooLarge);
         }
-        let Some((k, v)) = trimmed.split_once(':') else {
+        let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
             return Err(ParseError::BadRequest);
         };
-        let key = k.trim();
-        let val = v.trim();
-        if key.is_empty() {
+        // RFC 9110: field-name must be 1*tchar with NO whitespace before ':'.
+        if raw_key.is_empty() || !raw_key.bytes().all(is_http_tchar) {
             return Err(ParseError::BadRequest);
         }
-        if key.eq_ignore_ascii_case("Transfer-Encoding") {
+        if raw_val
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(ParseError::BadRequest);
+        }
+        let val = raw_val.trim_matches([' ', '\t']);
+
+        if raw_key.eq_ignore_ascii_case("Host") {
+            host_count += 1;
+            if host_count > 1 || val.is_empty() {
+                return Err(ParseError::BadRequest);
+            }
+        }
+        if raw_key.eq_ignore_ascii_case("Transfer-Encoding") {
             has_transfer_encoding = true;
         }
-        if key.eq_ignore_ascii_case("Content-Length") {
+        if raw_key.eq_ignore_ascii_case("Content-Length") {
+            if content_len.is_some() {
+                return Err(ParseError::BadRequest);
+            }
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(ParseError::BadRequest);
             }
@@ -816,17 +1237,17 @@ fn parse_http_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>,
             if parsed > MAX_BODY_BYTES {
                 return Err(ParseError::BodyTooLarge);
             }
-            if let Some(prev) = content_len {
-                if prev != parsed {
-                    return Err(ParseError::BadRequest);
-                }
-            }
             content_len = Some(parsed);
         }
-        headers.push((String::from(key), String::from(val)));
+        headers.push((String::from(raw_key), String::from(val)));
     }
-    if has_transfer_encoding && content_len.is_some() {
-        return Err(ParseError::BadRequest);
+
+    if has_transfer_encoding {
+        return Err(if content_len.is_some() {
+            ParseError::BadRequest
+        } else {
+            ParseError::NotImplemented
+        });
     }
 
     let expected_len = content_len.unwrap_or(0);
@@ -868,8 +1289,10 @@ fn status_reason(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "OK",
     }
@@ -995,8 +1418,8 @@ fn write_http_response<W: Write>(
             stream.flush()
         }
         ResponseBody::Stream(StreamDescriptor::DirectFile(lend)) => {
-            let safe_path = match resolve_jailed_file(&lend.path, allowed_roots) {
-                Ok(p) => p,
+            let (mut file, meta) = match open_jailed_file(&lend.path, allowed_roots) {
+                Ok(pair) => pair,
                 Err(JailError::NotFound) => {
                     let body = json_error_body("media file unavailable");
                     return write_json_response(stream, 404, &body, &[]);
@@ -1006,19 +1429,6 @@ fn write_http_response<W: Write>(
                     return write_json_response(stream, 403, &body, &[]);
                 }
             };
-
-            let Ok(mut file) = File::open(&safe_path) else {
-                let body = json_error_body("media file unavailable");
-                return write_json_response(stream, 404, &body, &[]);
-            };
-            let Ok(meta) = file.metadata() else {
-                let body = json_error_body("media file unavailable");
-                return write_json_response(stream, 404, &body, &[]);
-            };
-            if !meta.is_file() {
-                let body = json_error_body("access denied");
-                return write_json_response(stream, 403, &body, &[]);
-            }
 
             let total = meta.len();
             let (start, end, partial) = parse_byte_range(range_header, total);
@@ -1363,15 +1773,17 @@ mod tests {
 
         let state = Arc::new(Mutex::new(srv));
         let roots = Arc::new(canon_roots.clone());
+        let limiter = Arc::new(AuthRateLimiter::new());
 
         let send_raw = |raw_req: &str| -> String {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let st = Arc::clone(&state);
             let rts = Arc::clone(&roots);
+            let lim = Arc::clone(&limiter);
             let h = thread::spawn(move || {
                 let (sock, _) = listener.accept().unwrap();
-                let _ = handle_connection(sock, &st, &rts);
+                let _ = handle_connection(sock, &st, &rts, &lim);
             });
             let mut client = TcpStream::connect(addr).unwrap();
             client.write_all(raw_req.as_bytes()).unwrap();
@@ -1382,6 +1794,13 @@ mod tests {
             resp
         };
 
+        // 0. Health probe & public info work unauthenticated; unknown route fails closed (401)
+        assert!(send_raw("GET /healthz HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(
+            send_raw("GET /api/v1/does-not-exist HTTP/1.1\r\n\r\n")
+                .starts_with("HTTP/1.1 401 Unauthorized\r\n")
+        );
+
         // 1. Unauthenticated ingest attempt -> 401
         let payload = r#"{"filename":"a.epub","path":"/etc/passwd","category":"book"}"#;
         let r_unauth = send_raw(&format!(
@@ -1391,7 +1810,7 @@ mod tests {
         ));
         assert!(r_unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{}", r_unauth);
 
-        // 2. Authenticate via Jellyfin endpoint to get 256-bit token
+        // 2. Authenticate via off-lock Jellyfin endpoint to get 256-bit token
         let login_body = r#"{"Username":"admin","Pw":"e2e-strong-pw!"}"#;
         let r_login = send_raw(&format!(
             "POST /Users/AuthenticateByName HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -1403,9 +1822,12 @@ mod tests {
         let tok = json::extract_str(login_json, "AccessToken").expect("token");
         assert_eq!(tok.len(), "sexos-tok-".len() + 64);
 
-        // 3. Authenticated admin symlink escape via CoW-reflink -> 403 Forbidden
+        // 3. Authenticated admin symlink escape via CoW-reflink AND parser-differential upload -> 403
         #[cfg(unix)]
         {
+            // Verify O_NOFOLLOW rejects symlink atomically
+            assert!(open_file_nofollow(&escape_link).is_err());
+
             let cow_evil = format!(
                 r#"{{"dest_path":"{}","category":"book","size_bytes":17}}"#,
                 escape_link.display()
@@ -1417,6 +1839,21 @@ mod tests {
                 cow_evil
             ));
             assert!(r_sym.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{}", r_sym);
+
+            // Parser differential: valid JSON "path" paired with malicious X-File-Path header -> 403
+            let canon_legit = fs::canonicalize(&legit).unwrap();
+            let diff_body = format!(
+                r#"{{"filename":"ok.epub","path":"{}","category":"book"}}"#,
+                canon_legit.display()
+            );
+            let r_diff = send_raw(&format!(
+                "POST /api/v1/upload HTTP/1.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nX-File-Path: {}\r\nContent-Length: {}\r\n\r\n{}",
+                tok,
+                escape_link.display(),
+                diff_body.len(),
+                diff_body
+            ));
+            assert!(r_diff.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{}", r_diff);
         }
 
         // 4. Authenticated admin legitimate CoW-reflink -> 201, then authenticated download -> 200, unauth download -> 401
@@ -1445,7 +1882,41 @@ mod tests {
         assert!(r_dl_ok.starts_with("HTTP/1.1 200 OK\r\n"), "{}", r_dl_ok);
         assert!(r_dl_ok.ends_with("LEGIT-EPUB-BYTES"));
 
-        // 5. Poisoned mutex fails closed with 503 instead of panicking worker
+        // 5. Real Slowloris partial request hitting monotonic total deadline -> 408 Request Timeout
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let st = Arc::clone(&state);
+            let rts = Arc::clone(&roots);
+            let lim = Arc::clone(&limiter);
+            let h = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(80);
+                let _ = handle_connection_with_deadline(&mut sock, &st, &rts, &lim, deadline);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(b"GET /System/Info/Public HTTP/1.1\r\n").unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            h.join().unwrap();
+            assert!(resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{}", resp);
+        }
+
+        // 6. Auth rate limiter blocks brute-force bursts with 429
+        let bad_login = r#"{"Username":"admin","Pw":"wrong-pw"}"#;
+        let bad_req = format!(
+            "POST /Users/AuthenticateByName HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            bad_login.len(),
+            bad_login
+        );
+        for _ in 0..AUTH_FAILURE_LIMIT {
+            let r = send_raw(&bad_req);
+            assert!(r.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{}", r);
+        }
+        let r_429 = send_raw(&bad_req);
+        assert!(r_429.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{}", r_429);
+
+        // 7. Poisoned mutex fails closed with 503 instead of panicking worker
         let st_poison = Arc::clone(&state);
         let _ = thread::spawn(move || {
             let _g = st_poison.lock().unwrap();
@@ -1460,5 +1931,76 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn http_parser_rejects_smuggling_obs_fold_bad_version_and_premature_eof() {
+        // Transfer-Encoding alone -> 501 NotImplemented
+        let te_only = b"POST /api/v1/upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(te_only.as_slice())),
+            Err(ParseError::NotImplemented)
+        ));
+
+        // obs-fold continuation line -> BadRequest
+        let obs_fold = b"GET /System/Info/Public HTTP/1.1\r\nX-Test: a\r\n b\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(obs_fold.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+
+        // Whitespace before colon -> BadRequest
+        let sp_colon = b"GET /System/Info/Public HTTP/1.1\r\nHost : localhost\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(sp_colon.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+
+        // Non-tchar header name -> BadRequest
+        let bad_name = b"GET /System/Info/Public HTTP/1.1\r\nBad(Name): val\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(bad_name.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+
+        // Bare CR inside header -> BadRequest
+        let bare_cr = b"GET /System/Info/Public HTTP/1.1\r\nX-A: foo\rbar\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(bare_cr.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+
+        // Invalid HTTP version or trailing garbage -> BadRequest
+        let bad_ver = b"GET /System/Info/Public HTTP/2.0\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(bad_ver.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+        let trailing = b"GET /System/Info/Public HTTP/1.1 EXTRA\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(trailing.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+
+        // Premature EOF before terminating blank line -> BadRequest
+        let eof_early = b"GET /System/Info/Public HTTP/1.1\r\nHost: localhost\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(eof_early.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+
+        // Duplicate Host headers -> BadRequest
+        let dup_host = b"GET /System/Info/Public HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(dup_host.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
+
+        // Duplicate identical Content-Length -> BadRequest
+        let dup_same_cl = b"POST /api/v1/upload HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nabcd";
+        assert!(matches!(
+            parse_http_request(&mut Cursor::new(dup_same_cl.as_slice())),
+            Err(ParseError::BadRequest)
+        ));
     }
 }

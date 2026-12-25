@@ -550,6 +550,41 @@ impl core::fmt::Debug for TokenCsprng {
     }
 }
 
+/// Immutable snapshot of password verification material so expensive PBKDF2-HMAC-SHA256
+/// verification can execute outside any global lock (preventing login-induced lock convoy DoS).
+#[derive(Clone)]
+pub struct PasswordCheckSnapshot {
+    user_id: Option<UserId>,
+    username: String,
+    is_admin: bool,
+    salt: [u8; 16],
+    expected_hash: [u8; 32],
+}
+
+impl PasswordCheckSnapshot {
+    /// Execute PBKDF2-HMAC-SHA256 + constant-time verification without holding any Catalog lock.
+    /// Returns `Some((user_id, canonical_username, is_admin))` only on valid credentials.
+    pub fn verify(&self, password: &str) -> Option<(UserId, &str, bool)> {
+        let derived = pbkdf2_hmac_sha256(password.as_bytes(), &self.salt, PASSWORD_KDF_ITERATIONS);
+        let ok = ct_eq(&self.expected_hash, &derived);
+        if ok {
+            self.user_id.map(|uid| (uid, self.username.as_str(), self.is_admin))
+        } else {
+            None
+        }
+    }
+}
+
+impl core::fmt::Debug for PasswordCheckSnapshot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PasswordCheckSnapshot")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("expected_hash", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Alias for [`Catalog`] used by the unified Brootlite / Qupid Media Cloud API.
 pub type MediaCatalog = Catalog;
 
@@ -652,6 +687,47 @@ impl Catalog {
         self.users.get(&id).is_some_and(|u| u.is_admin)
     }
 
+    /// Snapshot password verification material for `username` (or dummy material when the
+    /// account does not exist, equalizing timing) so PBKDF2 can run outside a global lock.
+    pub fn snapshot_password_check(&self, username: &str) -> PasswordCheckSnapshot {
+        match self
+            .users
+            .values()
+            .find(|u| u.username.eq_ignore_ascii_case(username))
+        {
+            Some(u) => PasswordCheckSnapshot {
+                user_id: Some(u.id),
+                username: u.username.clone(),
+                is_admin: u.is_admin,
+                salt: u.password_salt,
+                expected_hash: u.password_hash,
+            },
+            None => PasswordCheckSnapshot {
+                user_id: None,
+                username: String::new(),
+                is_admin: false,
+                salt: DUMMY_USER_SALT,
+                expected_hash: DUMMY_USER_HASH,
+            },
+        }
+    }
+
+    /// Mint an unpredictable 256-bit CSPRNG session token for an already-verified `uid`.
+    /// Fails closed (returns `None`) if the CSPRNG is unseeded or `uid` does not exist.
+    pub fn mint_session_token(&mut self, uid: UserId) -> Option<String> {
+        if !self.csprng.seeded || !self.users.contains_key(&uid) {
+            return None;
+        }
+        let raw_bytes = self.csprng.next_bytes_32()?;
+        let token = format!("sexos-tok-{}", encode_hex_lower(&raw_bytes));
+        let token_hash = sha256(token.as_bytes());
+        if self.tokens.len() >= MAX_ACTIVE_TOKENS {
+            self.tokens.remove(0);
+        }
+        self.tokens.push((token_hash, uid));
+        Some(token)
+    }
+
     /// Authenticate by username + password and mint an unpredictable 256-bit session token.
     ///
     /// Fails closed (returns `None`) if the CSPRNG has not been seeded via [`Self::seed_entropy`],
@@ -660,36 +736,9 @@ impl Catalog {
         if !self.csprng.seeded {
             return None;
         }
-        let matched = self
-            .users
-            .values()
-            .find(|u| u.username.eq_ignore_ascii_case(username));
-        let uid = match matched {
-            Some(u) => {
-                if !u.verify_password(password) {
-                    return None;
-                }
-                u.id
-            }
-            None => {
-                // Equalize timing for unknown usernames to resist account enumeration.
-                let dummy = pbkdf2_hmac_sha256(
-                    password.as_bytes(),
-                    &DUMMY_USER_SALT,
-                    PASSWORD_KDF_ITERATIONS,
-                );
-                let _ = ct_eq(&DUMMY_USER_HASH, &dummy);
-                return None;
-            }
-        };
-
-        let raw_bytes = self.csprng.next_bytes_32()?;
-        let token = format!("sexos-tok-{}", encode_hex_lower(&raw_bytes));
-        let token_hash = sha256(token.as_bytes());
-        if self.tokens.len() >= MAX_ACTIVE_TOKENS {
-            self.tokens.remove(0);
-        }
-        self.tokens.push((token_hash, uid));
+        let snap = self.snapshot_password_check(username);
+        let (uid, _, _) = snap.verify(password)?;
+        let token = self.mint_session_token(uid)?;
         Some((uid, token))
     }
 

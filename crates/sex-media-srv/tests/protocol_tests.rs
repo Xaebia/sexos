@@ -733,28 +733,43 @@ http://upstream.iptv/live/espn.ts
     assert_eq!(now.unwrap().title, "World News Now");
     assert_eq!(next.unwrap().title, "Tech Hour");
 
+    let tok = alice_token(&mut srv);
+    let auth = format!("Bearer {}", tok);
+
     // HDHomeRun HTTP endpoints
-    let disc = srv.handle(&HttpRequest::get("/discover.json"));
+    let disc = srv.handle(
+        &HttpRequest::get("/discover.json").with_header("Authorization", auth.clone()),
+    );
     assert_eq!(disc.status, 200);
     assert!(disc.body_str().unwrap().contains("\"TunerCount\":2"));
     assert!(disc.body_str().unwrap().contains("\"LineupURL\":\"http://zima.local:8096/lineup.json\""));
 
-    let status = srv.handle(&HttpRequest::get("/lineup_status.json"));
+    let status = srv.handle(
+        &HttpRequest::get("/lineup_status.json").with_header("Authorization", auth.clone()),
+    );
     assert_eq!(status.status, 200);
     assert!(status.body_str().unwrap().contains("\"ScanPossible\":1"));
 
-    let lineup = srv.handle(&HttpRequest::get("/lineup.json"));
+    let lineup = srv.handle(
+        &HttpRequest::get("/lineup.json").with_header("Authorization", auth.clone()),
+    );
     assert_eq!(lineup.status, 200);
     assert!(lineup.body_str().unwrap().contains("\"GuideNumber\":\"201\""));
     assert!(lineup.body_str().unwrap().contains("/auto/v201"));
 
-    let m3u_out = srv.handle(&HttpRequest::get("/playlist.m3u"));
+    let m3u_out = srv.handle(
+        &HttpRequest::get("/playlist.m3u").with_header("Authorization", auth.clone()),
+    );
     assert_eq!(m3u_out.status, 200);
     assert!(m3u_out.body_str().unwrap().starts_with("#EXTM3U"));
     assert!(m3u_out.body_str().unwrap().contains("tvg-id=\"cnn.us\""));
 
     // Acquire 2 tuner leases (pool max = 2), 3rd returns 503
-    let t1 = srv.handle(&HttpRequest::get("/auto/v201").with_now(1000));
+    let t1 = srv.handle(
+        &HttpRequest::get("/auto/v201")
+            .with_header("Authorization", auth.clone())
+            .with_now(1000),
+    );
     assert_eq!(t1.status, 200);
     let lease1_id = match t1.body {
         ResponseBody::Stream(StreamDescriptor::LiveIptv { lease_id, tuner_index, .. }) => {
@@ -764,15 +779,25 @@ http://upstream.iptv/live/espn.ts
         other => panic!("expected LiveIptv, got {:?}", other),
     };
 
-    let t2 = srv.handle(&HttpRequest::get("/auto/v101").with_now(1005));
+    let t2 = srv.handle(
+        &HttpRequest::get("/auto/v101")
+            .with_header("Authorization", auth.clone())
+            .with_now(1005),
+    );
     assert_eq!(t2.status, 200);
     assert_eq!(srv.iptv.tuners.active_count(), 2);
 
-    let t3 = srv.handle(&HttpRequest::get("/auto/v201").with_now(1010));
+    let t3 = srv.handle(
+        &HttpRequest::get("/auto/v201")
+            .with_header("Authorization", auth.clone())
+            .with_now(1010),
+    );
     assert_eq!(t3.status, 503);
 
     // Release lease 1 via HTTP DELETE -> tuner 0 freed
-    let rel = srv.handle(&HttpRequest::delete(format!("/tuners/{}", lease1_id)));
+    let rel = srv.handle(
+        &HttpRequest::delete(format!("/tuners/{}", lease1_id)).with_header("Authorization", auth),
+    );
     assert_eq!(rel.status, 204);
     assert_eq!(srv.iptv.tuners.active_count(), 1);
 
@@ -1019,6 +1044,14 @@ fn iptv_extgrp_fallback_and_not_found_paths() {
     assert_eq!(srv.iptv.channels[0].group_title, "Documentaries");
     assert_eq!(srv.iptv.channels[0].guide_number, "101");
 
-    assert_eq!(srv.handle(&HttpRequest::get("/auto/v999")).status, 404);
-    assert_eq!(srv.handle(&HttpRequest::delete("/tuners/999")).status, 404);
+    let tok = alice_token(&mut srv);
+    let auth = format!("Bearer {}", tok);
+    assert_eq!(
+        srv.handle(&HttpRequest::get("/auto/v999").with_header("Authorization", auth.clone())).status,
+        404
+    );
+    assert_eq!(
+        srv.handle(&HttpRequest::delete("/tuners/999").with_header("Authorization", auth)).status,
+        404
+    );
 }

@@ -476,3 +476,359 @@ fn p0_position_ms_overflow_and_float_validation_never_panic() {
         assert_eq!(resp.status, 400, "expected 400 for body {}", bad_body);
     }
 }
+
+#[test]
+fn p0_analytics_routes_require_auth_and_enforce_scope() {
+    let (mut srv, admin_id, admin_tok, user_id, user_tok) = seeded_server_with_users();
+    let admin_auth = format!("Bearer {}", admin_tok);
+    let user_auth = format!("Bearer {}", user_tok);
+
+    // 1. All unauthenticated analytics endpoints return 401
+    for req in [
+        HttpRequest::get("/api/v1/analytics/sessions"),
+        HttpRequest::get("/api/v1/analytics/history"),
+        HttpRequest::post("/api/v1/analytics/sessions", r#"{"session_id":"s1","item_id":1}"#),
+        HttpRequest::delete("/api/v1/analytics/sessions/s1"),
+    ] {
+        assert_eq!(srv.handle(&req).status, 401, "expected 401 for {}", req.path);
+    }
+
+    // 2. Non-admin cannot view global sessions or watch history (403)
+    assert_eq!(
+        srv.handle(
+            &HttpRequest::get("/api/v1/analytics/sessions")
+                .with_header("Authorization", user_auth.clone())
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        srv.handle(
+            &HttpRequest::get("/api/v1/analytics/history")
+                .with_header("Authorization", user_auth.clone())
+        )
+        .status,
+        403
+    );
+
+    // 3. Non-admin POST session is strictly bound to caller_uid (cannot spoof admin user_id/username)
+    let bob_post = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/analytics/sessions",
+            format!(
+                r#"{{"session_id":"bob-sess","user_id":{},"username":"alice","item_id":1}}"#,
+                admin_id.0
+            ),
+        )
+        .with_header("Authorization", user_auth.clone())
+        .with_now(1000),
+    );
+    assert_eq!(bob_post.status, 201);
+    assert_eq!(srv.analytics.active_sessions()[0].user_id, user_id);
+    assert_eq!(srv.analytics.active_sessions()[0].username, "bob");
+
+    // 4. Admin starts session; non-admin Bob cannot overwrite or DELETE Alice's session (403)
+    let alice_post = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/analytics/sessions",
+            r#"{"session_id":"alice-sess","item_id":1,"position_ms":500,"duration_ms":1000}"#,
+        )
+        .with_header("Authorization", admin_auth.clone())
+        .with_now(1001),
+    );
+    assert_eq!(alice_post.status, 201);
+
+    let bob_hijack = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/analytics/sessions",
+            r#"{"session_id":"alice-sess","item_id":1}"#,
+        )
+        .with_header("Authorization", user_auth.clone()),
+    );
+    assert_eq!(bob_hijack.status, 403);
+
+    let bob_kill = srv.handle(
+        &HttpRequest::delete("/api/v1/analytics/sessions/alice-sess")
+            .with_header("Authorization", user_auth.clone()),
+    );
+    assert_eq!(bob_kill.status, 403);
+
+    // 5. Bob CAN stop his own session (200), and u128 completion math never misclassifies large u64s
+    let bob_stop = srv.handle(
+        &HttpRequest::delete("/api/v1/analytics/sessions/bob-sess")
+            .with_header("Authorization", user_auth)
+            .with_now(1200),
+    );
+    assert_eq!(bob_stop.status, 200);
+
+    // Admin can view global sessions & history (200)
+    assert_eq!(
+        srv.handle(
+            &HttpRequest::get("/api/v1/analytics/sessions")
+                .with_header("Authorization", admin_auth.clone())
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        srv.handle(
+            &HttpRequest::get("/api/v1/analytics/history")
+                .with_header("Authorization", admin_auth)
+        )
+        .status,
+        200
+    );
+}
+
+#[test]
+fn p0_iptv_dvr_tuner_routes_require_auth_admin_and_saturating_math() {
+    let (mut srv, _, admin_tok, _, user_tok) = seeded_server_with_users();
+    let admin_auth = format!("Bearer {}", admin_tok);
+    let user_auth = format!("Bearer {}", user_tok);
+
+    srv.iptv.load_m3u(
+        "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch1\" tvg-chno=\"101\" group-title=\"News\",News HD\nhttp://iptv/ch1.ts\n",
+    );
+
+    // 1. All unauthenticated IPTV/DVR/tuner endpoints fail closed with 401
+    for req in [
+        HttpRequest::get("/discover.json"),
+        HttpRequest::get("/lineup_status.json"),
+        HttpRequest::get("/lineup.json"),
+        HttpRequest::get("/playlist.m3u"),
+        HttpRequest::get("/auto/v101"),
+        HttpRequest::delete("/tuners/1"),
+        HttpRequest::get("/api/v1/iptv/channels"),
+        HttpRequest::get("/api/v1/iptv/groups"),
+        HttpRequest::post("/api/v1/iptv/groups", r#"{"name":"Sports"}"#),
+        HttpRequest::post("/api/v1/iptv/channels/101/logo", r#"{"logo_url":"http://x/a.png"}"#),
+        HttpRequest::post("/api/v1/iptv/channels/101/group", r#"{"group":"Sports"}"#),
+        HttpRequest::get("/api/v1/dvr/recordings"),
+        HttpRequest::post("/api/v1/dvr/recordings", r#"{"guide_number":"101","title":"Show"}"#),
+        HttpRequest::delete("/api/v1/dvr/recordings/1"),
+        HttpRequest::get("/api/v1/dvr/series-rules"),
+        HttpRequest::post("/api/v1/dvr/series-rules", r#"{"title_contains":"News"}"#),
+        HttpRequest::delete("/api/v1/dvr/series-rules/1"),
+        HttpRequest::get("/api/v1/dvr/timeshift"),
+        HttpRequest::post("/api/v1/dvr/timeshift", r#"{"guide_number":"101"}"#),
+        HttpRequest::delete("/api/v1/dvr/timeshift/1"),
+    ] {
+        assert_eq!(srv.handle(&req).status, 401, "expected 401 for {} {:?}", req.path, req.method);
+    }
+
+    // 2. Authenticated non-admin can read/tune (200) but CANNOT mutate DVR/IPTV/tuners (403)
+    assert_eq!(
+        srv.handle(&HttpRequest::get("/discover.json").with_header("Authorization", user_auth.clone())).status,
+        200
+    );
+    assert_eq!(
+        srv.handle(&HttpRequest::get("/auto/v101").with_header("Authorization", user_auth.clone())).status,
+        200
+    );
+    for mut_req in [
+        HttpRequest::delete("/tuners/1"),
+        HttpRequest::post("/api/v1/iptv/groups", r#"{"name":"Sports"}"#),
+        HttpRequest::post("/api/v1/dvr/recordings", r#"{"guide_number":"101","title":"Show"}"#),
+        HttpRequest::delete("/api/v1/dvr/recordings/1"),
+        HttpRequest::post("/api/v1/dvr/series-rules", r#"{"title_contains":"News"}"#),
+        HttpRequest::post("/api/v1/dvr/timeshift", r#"{"guide_number":"101"}"#),
+    ] {
+        let r = srv.handle(&mut_req.with_header("Authorization", user_auth.clone()));
+        assert_eq!(r.status, 403, "expected 403 for non-admin mutation");
+    }
+
+    // 3. Admin DVR schedule with start_epoch = u64::MAX must NOT panic (saturating_add(3600))
+    let overflow_dvr = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/dvr/recordings",
+            format!(r#"{{"guide_number":"101","title":"MaxEpoch","start_epoch":{}}}"#, u64::MAX),
+        )
+        .with_header("Authorization", admin_auth.clone()),
+    );
+    assert_eq!(overflow_dvr.status, 201);
+
+    // 4. seek_timeshift with large offsets never overflows
+    let ts = srv
+        .iptv
+        .open_timeshift("101", 3600, u64::MAX, "admin", 1000)
+        .expect("timeshift");
+    srv.iptv.advance_timeshift(ts.buffer_id, u64::MAX / 2, 2000);
+    assert!(srv.iptv.seek_timeshift(ts.buffer_id, 500).is_some());
+    assert!(srv.iptv.close_timeshift(ts.buffer_id));
+}
+
+#[test]
+fn p0_transcode_routes_require_auth_ownership_and_overflow_safety() {
+    let (mut srv, _, admin_tok, _, user_tok) = seeded_server_with_users();
+    let admin_auth = format!("Bearer {}", admin_tok);
+    let user_auth = format!("Bearer {}", user_tok);
+
+    let movie_id = srv.catalog.add_movie(
+        "MaxRuntime Movie",
+        MovieMeta {
+            year: 2026,
+            overview: String::new(),
+            genres: vec![],
+            runtime_ms: u64::MAX,
+            stream: VideoStreamInfo::default(),
+            chapters: vec![],
+            segments: vec![],
+            file: FileLendRef::new(90, 10_000, "video/x-matroska", "/srv/media/max.mkv"),
+        },
+    );
+
+    // 1. All unauthenticated transcode endpoints fail closed with 401
+    for req in [
+        HttpRequest::get("/api/v1/transcode/jobs"),
+        HttpRequest::post("/api/v1/transcode/jobs", format!(r#"{{"item_id":{}}}"#, movie_id.0)),
+        HttpRequest::delete("/api/v1/transcode/jobs/1"),
+        HttpRequest::post("/api/v1/transcode/subtitles/vtt", b"1\n00:00:01,000 --> 00:00:02,000\nhi\n".to_vec()),
+    ] {
+        assert_eq!(srv.handle(&req).status, 401, "expected 401 for {}", req.path);
+    }
+
+    // 2. Admin creates job with runtime_ms = u64::MAX (must NOT overflow/panic!)
+    let create_admin = srv.handle(
+        &HttpRequest::post("/api/v1/transcode/jobs", format!(r#"{{"item_id":{}}}"#, movie_id.0))
+            .with_header("Authorization", admin_auth.clone()),
+    );
+    assert_eq!(create_admin.status, 201);
+    let admin_job_id = sex_media_srv::json::extract_u64(create_admin.body_str().unwrap(), "job_id").unwrap();
+
+    // 3. Non-admin Bob cannot see or cancel Alice's job (403 on DELETE, hidden in GET)
+    let bob_list = srv.handle(
+        &HttpRequest::get("/api/v1/transcode/jobs").with_header("Authorization", user_auth.clone()),
+    );
+    assert_eq!(bob_list.status, 200);
+    assert!(bob_list.body_str().unwrap().contains("\"jobs\":[]"));
+
+    let bob_del = srv.handle(
+        &HttpRequest::delete(format!("/api/v1/transcode/jobs/{}", admin_job_id))
+            .with_header("Authorization", user_auth.clone()),
+    );
+    assert_eq!(bob_del.status, 403);
+
+    // 4. Bob creates and cancels his own job (201 -> 204)
+    let create_bob = srv.handle(
+        &HttpRequest::post("/api/v1/transcode/jobs", format!(r#"{{"item_id":{}}}"#, movie_id.0))
+            .with_header("Authorization", user_auth.clone()),
+    );
+    assert_eq!(create_bob.status, 201);
+    let bob_job_id = sex_media_srv::json::extract_u64(create_bob.body_str().unwrap(), "job_id").unwrap();
+    let del_bob = srv.handle(
+        &HttpRequest::delete(format!("/api/v1/transcode/jobs/{}", bob_job_id))
+            .with_header("Authorization", user_auth),
+    );
+    assert_eq!(del_bob.status, 204);
+}
+
+#[test]
+fn p0_webui_apis_require_auth_escape_html_and_redact_non_admin_paths() {
+    let mut cfg = ServerConfig::default();
+    cfg.server_name = String::from("<script>alert(1)</script>");
+    let mut srv = MediaServer::new(cfg, 1);
+    assert!(srv.catalog.seed_entropy([0xa1; 32]));
+    let admin_id = srv.catalog.add_user("alice", "admin-pw", true);
+    let _bob_id = srv.catalog.add_user("bob", "bob-pw", false);
+    let (_, admin_tok) = srv.catalog.authenticate("alice", "admin-pw").unwrap();
+    let (_, bob_tok) = srv.catalog.authenticate("bob", "bob-pw").unwrap();
+
+    // 1. Static WebUI HTML escapes {{SERVER_NAME}} against XSS
+    let ui = srv.handle(&HttpRequest::get("/"));
+    assert_eq!(ui.status, 200);
+    let html = ui.body_str().unwrap();
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // 2. Unauthenticated /api/v1/watch-party & /api/v1/koito/scrobbles fail closed (401)
+    assert_eq!(
+        srv.handle(&HttpRequest::post(
+            "/api/v1/watch-party",
+            r#"{"item_id":1,"start_secs":0,"host":"alice"}"#,
+        ))
+        .status,
+        401
+    );
+    assert_eq!(srv.handle(&HttpRequest::get("/api/v1/koito/scrobbles")).status, 401);
+
+    // 3. Authenticated Bob cannot spoof Watch-Party host as "alice" (bound to "bob")
+    let wp_bob = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/watch-party",
+            r#"{"item_id":1,"start_secs":10,"host":"alice"}"#,
+        )
+        .with_header("Authorization", format!("Bearer {}", bob_tok)),
+    );
+    assert_eq!(wp_bob.status, 201);
+    assert!(wp_bob.body_str().unwrap().contains("\"host\":\"bob\""));
+
+    // 4. Non-admin Bob only sees his own Koito scrobbles (not Alice's)
+    let art = srv.catalog.add_artist("BOC", vec![]);
+    let alb = srv.catalog.add_album(
+        "Geogaddi",
+        AlbumMeta {
+            artist_id: art,
+            artist_name: String::from("BOC"),
+            year: 2002,
+            genre: String::from("IDM"),
+            cover_art_id: None,
+            created_epoch: 100,
+            starred: false,
+        },
+    );
+    let tr = srv.catalog.add_track(
+        "Secret Track",
+        TrackMeta {
+            artist_id: art,
+            artist_name: String::from("BOC"),
+            album_id: alb,
+            album_title: String::from("Geogaddi"),
+            track_number: 1,
+            disc_number: 1,
+            year: 2002,
+            genre: String::from("IDM"),
+            duration_secs: 200,
+            bitrate_kbps: 320,
+            sample_rate_hz: 44_100,
+            codec: String::from("flac"),
+            play_count: 0,
+            starred: false,
+            file: FileLendRef::new(30, 1000, "audio/flac", "/srv/media/t.flac"),
+        },
+    );
+    srv.catalog.record_scrobble(admin_id, tr, 500, true);
+    let bob_scrobs = srv.handle(
+        &HttpRequest::get("/api/v1/koito/scrobbles")
+            .with_header("Authorization", format!("Bearer {}", bob_tok)),
+    );
+    assert_eq!(bob_scrobs.status, 200);
+    assert!(bob_scrobs.body_str().unwrap().contains("\"total\":0"));
+
+    // 5. P2: Non-admin /api/v1/documents redacts full host directory path to basename only
+    let up = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/upload",
+            r#"{"filename":"Private_Report.pdf","category":"document","size_bytes":500}"#,
+        )
+        .with_header("Authorization", format!("Bearer {}", admin_tok)),
+    );
+    assert_eq!(up.status, 201);
+    let bob_docs = srv.handle(
+        &HttpRequest::get("/api/v1/documents")
+            .with_header("Authorization", format!("Bearer {}", bob_tok)),
+    );
+    assert_eq!(bob_docs.status, 200);
+    let body = bob_docs.body_str().unwrap();
+    assert!(body.contains("\"path\":\"Private_Report.pdf\""));
+    assert!(!body.contains("/srv/media/uploads/"));
+
+    // 6. Off-lock PBKDF2 snapshot + mint_session_token works cleanly
+    let snap = srv.catalog.snapshot_password_check("alice");
+    assert!(snap.verify("wrong").is_none());
+    let (uid, name, is_adm) = snap.verify("admin-pw").expect("verified");
+    assert_eq!(uid, admin_id);
+    assert_eq!(name, "alice");
+    assert!(is_adm);
+    let minted = srv.catalog.mint_session_token(uid).expect("token minted");
+    assert_eq!(srv.catalog.user_by_token(&minted), Some(admin_id));
+}
