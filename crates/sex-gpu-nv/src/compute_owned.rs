@@ -779,6 +779,7 @@ impl<'a> ShaderLaunch<'a> {
         }
         let mut channel = V3FixtureChannel { command: self.command, userd: self.userd,
             base: MESA_FIXTURE_VA, put: 1, published: 1, fixture_push: true,
+            entries: crate::copy_userd::RING_ENTRIES,
             svc_next: 1, svc_entry: [u32::MAX; V3_SLOTS as usize] };
         for slot in 0..crate::nvk_queue::MAX_CONTEXTS {
             channel.reset_release_word(slot);
@@ -796,11 +797,6 @@ const V3_RELEASE_STRIDE: usize = 0x10;
 const V3_SLOT_OFFSET: usize = PUSH_OFFSET + PAGE / 2;
 const V3_SLOT_BYTES: usize = 64;
 const V3_SLOTS: u32 = (PAGE / 2 / V3_SLOT_BYTES) as u32;
-const V3_RING_ENTRIES: u32 = 512;
-/// Outstanding GPFIFO entries stay below this (one ring slot always free so
-/// GP_PUT never catches up with GP_GET).
-const V3_RING_LIMIT: u32 = V3_RING_ENTRIES - 1;
-
 /// The fixture's channel driven by NVK v3 rings: GPFIFO entries are
 /// appended after the first launch, service methods go in slots in the push
 /// page, and the release word lives in the fence page.
@@ -808,6 +804,9 @@ pub struct V3FixtureChannel<'a> {
     command: Dma<'a>,
     userd: CopyUserd<'a>,
     base: u64,
+    /// Entries of the ring. At least one slot stays free so that GP_PUT never catches up
+    /// with GP_GET.
+    entries: u32,
     /// Next entry to stage.
     put: u32,
     /// GP_PUT as last published.
@@ -827,14 +826,18 @@ pub type V3Channel<'a> = V3FixtureChannel<'a>;
 
 impl<'a> V3FixtureChannel<'a> {
     /// A program channel that has never been submitted to: empty ring, same
-    /// command page layout (push page 5, fence page 6, ring page 7).
+    /// command page layout (push page 5, fence page 6, ring from page 7 to the end).
     pub(crate) fn fresh(command: Dma<'a>, userd: CopyUserd<'a>, base: u64) -> Result<Self, Error> {
-        if command.len() != 8 * PAGE || base % PAGE as u64 != 0
+        let pages = crate::gr_child_dma::ring_pages(command.len())
+            .ok_or(Error::Gsp("v3 program channel has no whole ring"))?;
+        let entries = (pages * PAGE / 8) as u32;
+        let userd = userd.with_entries(entries);
+        if base % PAGE as u64 != 0
             || read_owned_word(&command, RING_OFFSET) != 0
             || read_owned_word(&command, RING_OFFSET + 4) != 0 {
             return Err(Error::Gsp("v3 program channel is not fresh"));
         }
-        let mut channel = Self { command, userd, base, put: 0, published: 0, fixture_push: false,
+        let mut channel = Self { command, userd, base, entries, put: 0, published: 0, fixture_push: false,
             svc_next: 0, svc_entry: [u32::MAX; V3_SLOTS as usize] };
         for slot in 0..crate::nvk_queue::MAX_CONTEXTS {
             channel.reset_release_word(slot);
@@ -879,6 +882,12 @@ impl V3FixtureChannel<'_> {
 
     pub fn put(&self) -> u32 { self.put }
 
+    /// Entries of the ring.
+    pub fn entries(&self) -> u32 { self.entries }
+
+    /// Entries are staged that the GPU has not been told of.
+    pub fn has_staged(&self) -> bool { self.put != self.published }
+
     fn write_word(&mut self, offset: usize, value: u32) {
         let ptr = unsafe { self.command.cpu.as_mut_ptr().add(offset).cast::<u32>() };
         unsafe { ptr.write_volatile(value.to_le()) };
@@ -887,17 +896,17 @@ impl V3FixtureChannel<'_> {
     /// Entries staged or published that the GPU has not fetched yet.
     pub fn pending(&self, mmio: &mut impl Mmio) -> Result<u32, Error> {
         let (get, put) = self.userd.snapshot_indices(mmio)?;
-        if put != self.published || get >= V3_RING_ENTRIES {
+        if put != self.published || get >= self.entries {
             return Err(Error::Gsp("unexpected v3 fixture FIFO indices"));
         }
-        Ok((self.put + V3_RING_ENTRIES - get) % V3_RING_ENTRIES)
+        Ok((self.put + self.entries - get) % self.entries)
     }
 
     /// The GPU's fetch index, the published put, and the GPFIFO entry at the fetch
     /// index (what a stalled channel is stuck behind).
     pub fn fifo_state(&self, mmio: &mut impl Mmio) -> Result<(u32, u32, u64), Error> {
         let (get, put) = self.userd.snapshot_indices(mmio)?;
-        let at = RING_OFFSET + (get % V3_RING_ENTRIES) as usize * 8;
+        let at = RING_OFFSET + (get % self.entries) as usize * 8;
         let entry = u64::from(read_owned_word(&self.command, at))
             | (u64::from(read_owned_word(&self.command, at + 4)) << 32);
         Ok((get, put, entry))
@@ -905,7 +914,7 @@ impl V3FixtureChannel<'_> {
 
     /// The GPFIFO entry written at ring index `index` (for diagnostics).
     pub fn entry_at(&self, index: u32) -> u64 {
-        let at = RING_OFFSET + (index.wrapping_add(V3_RING_ENTRIES) % V3_RING_ENTRIES) as usize * 8;
+        let at = RING_OFFSET + (index.wrapping_add(self.entries) % self.entries) as usize * 8;
         u64::from(read_owned_word(&self.command, at)) | (u64::from(read_owned_word(&self.command, at + 4)) << 32)
     }
 
@@ -913,26 +922,26 @@ impl V3FixtureChannel<'_> {
     /// entries count until the GPU fetches them).
     pub fn has_room(&self, mmio: &mut impl Mmio, need: u32) -> Result<bool, Error> {
         let (get, _) = self.userd.snapshot_indices(mmio)?;
-        Ok(self.pending(mmio)? + need < V3_RING_LIMIT && !self.slot_busy(get, self.svc_next % V3_SLOTS))
+        Ok(self.pending(mmio)? + need < self.entries - 1 && !self.slot_busy(get, self.svc_next % V3_SLOTS))
     }
 
     /// The service slot's last entry is staged or published but not yet fetched.
     fn slot_busy(&self, get: u32, slot: u32) -> bool {
         let index = self.svc_entry[slot as usize];
         index != u32::MAX
-            && (index + V3_RING_ENTRIES - get) % V3_RING_ENTRIES < (self.put + V3_RING_ENTRIES - get) % V3_RING_ENTRIES
+            && (index + self.entries - get) % self.entries < (self.put + self.entries - get) % self.entries
     }
 
-    /// Stage one GPFIFO entry (not yet published). At most V3_RING_LIMIT - 1
-    /// entries may be outstanding.
+    /// Stage one GPFIFO entry (not yet published). At most two fewer than the ring
+    /// has may be outstanding.
     pub fn stage_entry(&mut self, mmio: &mut impl Mmio, entry: u64) -> Result<(), Error> {
-        if self.pending(mmio)? + 1 >= V3_RING_LIMIT {
+        if self.pending(mmio)? + 1 >= self.entries - 1 {
             return Err(Error::Gsp("v3 fixture ring full"));
         }
         let at = RING_OFFSET + self.put as usize * 8;
         self.write_word(at, entry as u32);
         self.write_word(at + 4, (entry >> 32) as u32);
-        self.put = (self.put + 1) % V3_RING_ENTRIES;
+        self.put = (self.put + 1) % self.entries;
         Ok(())
     }
 
@@ -944,7 +953,7 @@ impl V3FixtureChannel<'_> {
         }
         let (get, _) = self.userd.snapshot_indices(mmio)?;
         let index = self.svc_next % V3_SLOTS;
-        if self.slot_busy(get, index) || self.pending(mmio)? + 1 >= V3_RING_LIMIT {
+        if self.slot_busy(get, index) || self.pending(mmio)? + 1 >= self.entries - 1 {
             return Err(Error::Gsp("v3 fixture ring full"));
         }
         let slot = V3_SLOT_OFFSET + index as usize * V3_SLOT_BYTES;
@@ -1412,7 +1421,7 @@ mod tests {
         for _ in 0..V3_SLOTS { v3.stage_service(&mut bell, &release).unwrap(); }
         assert!(matches!(v3.stage_service(&mut bell, &release), Err(Error::Gsp("v3 fixture ring full"))));
         assert!(!v3.has_room(&mut bell, 2).unwrap());
-        while v3.pending(&mut bell).unwrap() + 1 < V3_RING_LIMIT { v3.stage_entry(&mut bell, exec).unwrap(); }
+        while v3.pending(&mut bell).unwrap() + 1 < v3.entries() - 1 { v3.stage_entry(&mut bell, exec).unwrap(); }
         assert!(matches!(v3.stage_entry(&mut bell, exec), Err(Error::Gsp("v3 fixture ring full"))));
     }
 
@@ -1439,6 +1448,35 @@ mod tests {
         let word = |at: usize| u32::from_le_bytes(v3.command.cpu[at..at + 4].try_into().unwrap());
         // Entry 0 fetches slot 0 of the push page's service half.
         assert_eq!((word(RING_OFFSET), word(RING_OFFSET + 4)), (0x0060_5800, 13 << 10));
+    }
+
+    #[test]
+    fn a_longer_ring_takes_a_whole_frame_and_wraps_at_its_own_end() {
+        const BYTES: usize = 11 * PAGE;
+        #[repr(align(8))]
+        struct Pages([u8; BYTES]);
+        let mut command = Pages([0; BYTES]);
+        let mut userd_bytes = [0u8; PAGE];
+        let mut userd_dma = Dma::new(&mut userd_bytes, 0x5300_0000);
+        let userd = unsafe { CopyUserd::borrow_coherent(&mut userd_dma, 40, 0x0003_0028) }.unwrap();
+        let mut v3 = V3Channel::fresh(Dma::new(&mut command.0, 0x5200_0000), userd, 0x0060_0000).unwrap();
+        let mut io = Io::default();
+        assert_eq!(v3.entries(), 2048);
+        let mut staged = 0;
+        while v3.has_room(&mut io, 2).unwrap() {
+            v3.stage_entry(&mut io, 0x1000 + staged * 4).unwrap();
+            staged += 1;
+        }
+        assert_eq!(staged, 2045);
+        assert_eq!((v3.entry_at(600), v3.has_staged()), (0x1000 + 600 * 4, true));
+        unsafe { v3.publish(&mut io) }.unwrap();
+        assert!(!v3.has_staged());
+        io = Io::default(); // it takes one doorbell
+        // The GPU fetches all of it: the next entries go on past the end of the ring.
+        v3.userd.simulate_coherent_get(2045);
+        for entry in 0..5 { v3.stage_entry(&mut io, 0x9000 + entry * 4).unwrap(); }
+        assert_eq!((v3.put(), v3.entry_at(1), v3.pending(&mut io).unwrap()), (2, 0x9010, 5));
+        unsafe { v3.publish(&mut io) }.unwrap();
     }
 
     #[test]

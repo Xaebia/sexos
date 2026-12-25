@@ -20,7 +20,7 @@ use sex_gpu_nv::{
     chip::Chip,
     fifo::GrRoute,
     gr_channel_context::ChannelContextOwner,
-    gr_child_dma::ChildDma,
+    gr_child_dma::{ChildDma, LANE_RING_PAGES},
     display_vram::GrVramReservation,
     gr_golden::GoldenContext,
     graphics_offscreen::GraphicsObjectReceipt,
@@ -989,7 +989,7 @@ impl LaneMemory {
         use sex_gpu_nv::program_vram::CHUNK;
         let golden = host.golden;
         let method_bytes = session.copy_fault_method_buffer_size(bar0, clock, host.info)?;
-        let need = ChildDma::bytes(method_bytes)?;
+        let need = ChildDma::bytes_with_ring(method_bytes, LANE_RING_PAGES)?;
         let tail = host.dma_tail.take().ok_or(Error::Gsp("no DMA left for this lane"))?;
         let (have, bus) = (tail.len(), tail.bus);
         if need > have {
@@ -1959,7 +1959,7 @@ fn open_lane_generation(
     // SAFETY: the lane owns this block and no channel borrows it: the last channel's
     // owner was dropped after its verified teardown (`Lane::into_memory`).
     let block = Dma::new(unsafe { &mut *memory.dma }, memory.dma_bus);
-    let (dma, _) = ChildDma::reserve(block, memory.method_bytes)?;
+    let (dma, _) = ChildDma::reserve_with_ring(block, memory.method_bytes, LANE_RING_PAGES)?;
     let commands = command_spans(&dma.command)?;
 
     let mut owner_ctx = Box::new(ChannelContextOwner::with_private(

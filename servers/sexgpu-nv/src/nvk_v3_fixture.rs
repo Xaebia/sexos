@@ -240,6 +240,12 @@ pub(super) struct Service<'a> {
     time_unfetched_ms: u64,
     unfetched: bool,
     time_batch_ms: u64,
+    /// ms with a batch begun that stood still at a full ring, how often one stopped there,
+    /// and the most entries the GPU still had to fetch.
+    time_parked_ms: u64,
+    parked_since: Option<u64>,
+    time_parks: u64,
+    most_pending: u32,
     /// Batches finished at the last pass, and since when.
     batch_at: (u64, u64),
     /// The newest address ranges taken off this lane (start, end, tick), for a fault's line.
@@ -707,6 +713,10 @@ impl<'a> Service<'a> {
             time_unfetched_ms: 0,
             unfetched: false,
             time_batch_ms: 0,
+            time_parked_ms: 0,
+            parked_since: None,
+            time_parks: 0,
+            most_pending: 0,
             batch_at: (0, 0),
             unbound: Unbound { ranges: [(0, 0, 0); UNBOUND_KEPT], next: 0 },
             waiters: [None; MAX_CLIENTS],
@@ -820,6 +830,10 @@ impl<'a> Service<'a> {
         if done != self.batch_at.0 || self.gpu_since.is_none() {
             self.batch_at = (done, now);
         }
+        if let Some(since) = self.parked_since {
+            self.time_parked_ms += now.wrapping_sub(since);
+        }
+        self.parked_since = self.queues.midway().map(|_| now);
         self.gpu_since = owes.then_some(now);
         self.unfetched = owes && self.fifo(bar0).is_some_and(|(get, put, _)| get != put);
         owes
@@ -1630,16 +1644,18 @@ impl<'a> Service<'a> {
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={} unfetched_ms={} longest_batch_ms={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={} unfetched_ms={} longest_batch_ms={} parked_ms={} parks={} most_entries={}/{}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
                     self.time_room_ms, self.time_kicks,
                     self.time_kick_tsc / super::TSC_PER_US.load(super::Ordering::Relaxed).max(1),
                     self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_gpu_ms,
-                    self.time_unfetched_ms, self.time_batch_ms
+                    self.time_unfetched_ms, self.time_batch_ms, self.time_parked_ms, self.time_parks,
+                    self.most_pending, self.channel.entries()
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
                 (self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_kick_tsc) = (0, 0, 0, 0);
                 (self.time_gpu_ms, self.time_unfetched_ms, self.time_batch_ms) = (0, 0, 0);
+                (self.time_parked_ms, self.time_parks, self.most_pending) = (0, 0, 0);
             }
             self.probe_at = now;
             // A program lane is judged by `watch_stalls`, which tells its programs through
@@ -1743,6 +1759,13 @@ impl<'a> Service<'a> {
                 any_published = true;
             }
         }
+        // The GPU starts on a long batch while its program still writes the rest of it.
+        if self.live && gpu.channel.has_staged() {
+            // SAFETY: as in `room`.
+            let _ = unsafe { gpu.channel.publish(gpu.bar0) };
+        }
+        self.most_pending = self.most_pending.max(gpu.channel.pending(gpu.bar0).unwrap_or(0));
+        self.time_parks += u64::from(self.queues.midway().is_some());
         // Resume any parked bind contexts belonging to this client.
         for k in 0..MAX_CONTEXTS {
             let Some(c) = self.contexts[k] else { continue };
