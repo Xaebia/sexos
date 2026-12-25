@@ -224,10 +224,486 @@ impl DenoiseParams {
     }
 }
 
+const EXP_LUT_N: usize = 1024;
+const EXP_LUT_N_F32: f32 = EXP_LUT_N as f32;
+const EXP_LUT_U_MAX: f32 = 16.0;
+const EXP_LUT_SCALE: f32 = EXP_LUT_N_F32 / EXP_LUT_U_MAX; // 64.0
+
+/// Compile-time `exp(-u)` (`u >= 0`) accurate to f64 precision via range reduction + 14-term Taylor.
+const fn const_exp_neg_f64(u: f64) -> f64 {
+    const LN2: f64 = core::f64::consts::LN_2;
+    let k = (u / LN2 + 0.5) as i32;
+    let r = u - (k as f64) * LN2;
+    let x = -r;
+    let mut term = 1.0_f64;
+    let mut sum = 1.0_f64;
+    let mut n = 1;
+    while n <= 14 {
+        term *= x / (n as f64);
+        sum += term;
+        n += 1;
+    }
+    let mut i = 0;
+    while i < k {
+        sum *= 0.5_f64;
+        i += 1;
+    }
+    sum
+}
+
+/// Compile-time `[val, slope]` LUT for `exp(-u)` over `u in [0, 16]` with sentinel `[0, 0]` at `1024`.
+/// Linear interpolation error is strictly bounded by `(1/64)^2 / 8 = 3.05e-5` everywhere on `[0, ∞)`.
+const EXP_NEG_LUT: [[f32; 2]; EXP_LUT_N + 1] = {
+    let mut table = [[0.0_f32; 2]; EXP_LUT_N + 1];
+    let step = (EXP_LUT_U_MAX as f64) / (EXP_LUT_N as f64);
+    let mut i = 0;
+    while i < EXP_LUT_N {
+        let v0 = const_exp_neg_f64((i as f64) * step) as f32;
+        let v1 = const_exp_neg_f64(((i + 1) as f64) * step) as f32;
+        table[i] = [v0, v1 - v0];
+        i += 1;
+    }
+    table[EXP_LUT_N] = [0.0, 0.0];
+    table
+};
+
+/// Evaluates `exp(-u)` from pre-scaled non-negative `t = u * EXP_LUT_SCALE` with linear interpolation.
+#[inline(always)]
+fn exp_neg_lut_scaled(t: f32) -> f32 {
+    let tc = t.min(EXP_LUT_N_F32);
+    let idx = (tc as usize).min(EXP_LUT_N);
+    let entry = EXP_NEG_LUT[idx];
+    entry[0] + entry[1] * (tc - idx as f32)
+}
+
+/// Evaluates `exp(-u)` when caller already verified `0.0 <= t < EXP_LUT_N_F32`.
+#[inline(always)]
+fn exp_neg_lut_in_range(t: f32) -> f32 {
+    let idx = (t as usize) & (EXP_LUT_N - 1);
+    let entry = EXP_NEG_LUT[idx];
+    entry[0] + entry[1] * (t - idx as f32)
+}
+
+/// Pure-arithmetic SIMD-vectorizable `2^(-x)` for `x >= 0.0` (exact endpoints, max err `6.02e-6`).
+/// Uses Estrin's scheme (degree-4 minimax) for minimum critical-path latency and register pressure.
+/// Clamps `x >= 32.0` (and NaN) so output is `<= 2.33e-10` without subnormals or branches.
+#[inline(always)]
+fn fast_exp2_neg(x: f32) -> f32 {
+    let xc = x.min(32.0);
+    let k = xc as u32;
+    let f = xc - (k as f32);
+    let f2 = f * f;
+    let p01 = 1.0 - 0.693_115_773 * f;
+    let p23 = 0.239_625_984 - 0.053_359_043 * f;
+    let p = p01 + f2 * (p23 + 0.006_848_832 * f2);
+    let pow2 = f32::from_bits(127u32.wrapping_sub(k) << 23);
+    pow2 * p
+}
+
+/// Fast full-precision f32 cube root via IEEE-754 seed + 2 cubic-convergent Halley iterations
+/// (0-1 ULP across `[1e-30, 1e12]`, zero libm call on the hot path).
+#[inline(always)]
+fn fast_cbrtf(x: f32) -> f32 {
+    let ax = fabsf(x);
+    if ax < 1e-30 || ax > 1e12 || !ax.is_finite() {
+        return if ax == 0.0 { 0.0 } else { libm::cbrtf(x) };
+    }
+    let mut y = f32::from_bits(ax.to_bits() / 3 + 0x2a51_7d47);
+    let y3 = y * y * y;
+    y *= (y3 + 2.0 * ax) / (2.0 * y3 + ax);
+    let y3 = y * y * y;
+    y *= (y3 + 2.0 * ax) / (2.0 * y3 + ax);
+    y.copysign(x)
+}
+
+/// Fast linear Rec.709 RGB -> Oklab conversion matching `sex_color::linear_rec709_to_oklab` to ~1 ULP.
+#[inline(always)]
+fn fast_linear_rec709_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
+    let l = fast_cbrtf(0.412_221_46 * rgb[0] + 0.536_332_55 * rgb[1] + 0.051_445_99 * rgb[2]);
+    let m = fast_cbrtf(0.211_903_5 * rgb[0] + 0.680_699_5 * rgb[1] + 0.107_396_96 * rgb[2]);
+    let s = fast_cbrtf(0.088_302_46 * rgb[0] + 0.281_718_85 * rgb[1] + 0.629_978_7 * rgb[2]);
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_05 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_04 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+#[inline(always)]
+fn write_oklab_pixel(
+    dst: &mut RgbaF32,
+    lab: [f32; 3],
+    from_709: Option<&[[f32; 3]; 3]>,
+) {
+    let out_rgb709 = oklab_to_linear_rec709(lab);
+    let out_rgb = match from_709 {
+        Some(m) => sex_color::mul_mat3(m, out_rgb709),
+        None => out_rgb709,
+    };
+    let alpha = dst.a();
+    *dst = RgbaF32::from_rgb(
+        [out_rgb[0].max(0.0), out_rgb[1].max(0.0), out_rgb[2].max(0.0)],
+        alpha,
+    );
+}
+
+#[inline]
+fn convert_row_to_oklab(
+    src_row: &[RgbaF32],
+    to_709: Option<&[[f32; 3]; 3]>,
+    dst_l: &mut [f32],
+    dst_a: &mut [f32],
+    dst_b: &mut [f32],
+) {
+    if let Some(m) = to_709 {
+        for (i, &px) in src_row.iter().enumerate() {
+            let s = px.sanitize();
+            let lab = fast_linear_rec709_to_oklab(sex_color::mul_mat3(m, s.rgb()));
+            dst_l[i] = lab[0];
+            dst_a[i] = lab[1];
+            dst_b[i] = lab[2];
+        }
+    } else {
+        for (i, &px) in src_row.iter().enumerate() {
+            let lab = fast_linear_rec709_to_oklab(px.sanitize().rgb());
+            dst_l[i] = lab[0];
+            dst_a[i] = lab[1];
+            dst_b[i] = lab[2];
+        }
+    }
+}
+
+/// Filters one interior row (`R <= y < h - R`, columns `R..w-R`) from the L2-resident
+/// `(2R+1)`-row Oklab ring buffer using 8-wide SIMD-vectorizable Estrin-4 `fast_exp2_neg`
+/// + precomputed `ws_2d`, with `EXP_NEG_LUT` for scalar tail columns.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn denoise_bilateral_interior_row<const R: usize>(
+    w: usize,
+    row_offs: &[usize; 11],
+    lab_l: &[f32],
+    lab_a: &[f32],
+    lab_b: &[f32],
+    ws_2d: &[[f32; 11]; 11],
+    scale_l_lut: f32,
+    scale_c_lut: f32,
+    scale_l_log2: f32,
+    scale_c_log2: f32,
+    luma_s: f32,
+    chroma_s: f32,
+    from_709: Option<&[[f32; 3]; 3]>,
+    dst_row: &mut [RgbaF32],
+) {
+    let win = 2 * R + 1;
+    let row_span = win + 7;
+    let center_off = row_offs[R];
+    let do_luma = luma_s > 1e-4;
+    let do_chroma = chroma_s > 1e-4;
+    let x_end = w - R;
+    let mut x = R;
+
+    if do_luma && do_chroma {
+        while x + 8 <= x_end {
+            let cidx = center_off + x;
+            let mut cl = [0.0f32; 8];
+            let mut ca = [0.0f32; 8];
+            let mut cb = [0.0f32; 8];
+            cl.copy_from_slice(&lab_l[cidx..cidx + 8]);
+            ca.copy_from_slice(&lab_a[cidx..cidx + 8]);
+            cb.copy_from_slice(&lab_b[cidx..cidx + 8]);
+
+            let mut sum_l = [0.0f32; 8];
+            let mut sum_wl = [0.0f32; 8];
+            let mut sum_a = [0.0f32; 8];
+            let mut sum_b = [0.0f32; 8];
+            let mut sum_wc = [0.0f32; 8];
+
+            for dy in 0..win {
+                let row_base = row_offs[dy] + (x - R);
+                let rl = &lab_l[row_base..row_base + row_span];
+                let ra = &lab_a[row_base..row_base + row_span];
+                let rb = &lab_b[row_base..row_base + row_span];
+                let ws_row = &ws_2d[dy][..win];
+                for dx in 0..win {
+                    let ws = ws_row[dx];
+                    let nl = &rl[dx..dx + 8];
+                    let na = &ra[dx..dx + 8];
+                    let nb = &rb[dx..dx + 8];
+                    for lane in 0..8 {
+                        let vl = nl[lane];
+                        let va = na[lane];
+                        let vb = nb[lane];
+                        let dl = vl - cl[lane];
+                        let da = va - ca[lane];
+                        let db = vb - cb[lane];
+                        let w_luma = ws * fast_exp2_neg((dl * dl) * scale_l_log2);
+                        let w_chroma =
+                            w_luma * fast_exp2_neg((da * da + db * db) * scale_c_log2);
+                        sum_l[lane] += vl * w_luma;
+                        sum_wl[lane] += w_luma;
+                        sum_a[lane] += va * w_chroma;
+                        sum_b[lane] += vb * w_chroma;
+                        sum_wc[lane] += w_chroma;
+                    }
+                }
+            }
+
+            let dst_slice = &mut dst_row[x..x + 8];
+            for lane in 0..8 {
+                let fil_l = if sum_wl[lane] > 1e-6 {
+                    sum_l[lane] / sum_wl[lane]
+                } else {
+                    cl[lane]
+                };
+                let fil_a = if sum_wc[lane] > 1e-6 {
+                    sum_a[lane] / sum_wc[lane]
+                } else {
+                    ca[lane]
+                };
+                let fil_b = if sum_wc[lane] > 1e-6 {
+                    sum_b[lane] / sum_wc[lane]
+                } else {
+                    cb[lane]
+                };
+                write_oklab_pixel(
+                    &mut dst_slice[lane],
+                    [
+                        lerp(cl[lane], fil_l, luma_s),
+                        lerp(ca[lane], fil_a, chroma_s),
+                        lerp(cb[lane], fil_b, chroma_s),
+                    ],
+                    from_709,
+                );
+            }
+            x += 8;
+        }
+
+        while x < x_end {
+            let cidx = center_off + x;
+            let cl = lab_l[cidx];
+            let ca = lab_a[cidx];
+            let cb = lab_b[cidx];
+            let mut sum_l = 0.0f32;
+            let mut sum_wl = 0.0f32;
+            let mut sum_a = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_wc = 0.0f32;
+
+            for dy in 0..win {
+                let row_start = row_offs[dy] + (x - R);
+                let rl = &lab_l[row_start..row_start + win];
+                let ra = &lab_a[row_start..row_start + win];
+                let rb = &lab_b[row_start..row_start + win];
+                let ws_row = &ws_2d[dy][..win];
+                for k in 0..win {
+                    let nl = rl[k];
+                    let dl = nl - cl;
+                    let w_luma = ws_row[k] * exp_neg_lut_scaled((dl * dl) * scale_l_lut);
+                    let na = ra[k];
+                    let nb = rb[k];
+                    let da = na - ca;
+                    let db = nb - cb;
+                    let w_chroma = w_luma * exp_neg_lut_scaled((da * da + db * db) * scale_c_lut);
+                    sum_l += nl * w_luma;
+                    sum_wl += w_luma;
+                    sum_a += na * w_chroma;
+                    sum_b += nb * w_chroma;
+                    sum_wc += w_chroma;
+                }
+            }
+            let fil_l = if sum_wl > 1e-6 { sum_l / sum_wl } else { cl };
+            let fil_a = if sum_wc > 1e-6 { sum_a / sum_wc } else { ca };
+            let fil_b = if sum_wc > 1e-6 { sum_b / sum_wc } else { cb };
+            write_oklab_pixel(
+                &mut dst_row[x],
+                [
+                    lerp(cl, fil_l, luma_s),
+                    lerp(ca, fil_a, chroma_s),
+                    lerp(cb, fil_b, chroma_s),
+                ],
+                from_709,
+            );
+            x += 1;
+        }
+    } else if do_luma {
+        while x + 8 <= x_end {
+            let cidx = center_off + x;
+            let mut cl = [0.0f32; 8];
+            cl.copy_from_slice(&lab_l[cidx..cidx + 8]);
+            let mut sum_l = [0.0f32; 8];
+            let mut sum_wl = [0.0f32; 8];
+
+            for dy in 0..win {
+                let row_base = row_offs[dy] + (x - R);
+                let rl = &lab_l[row_base..row_base + row_span];
+                let ws_row = &ws_2d[dy][..win];
+                for dx in 0..win {
+                    let ws = ws_row[dx];
+                    let nl = &rl[dx..dx + 8];
+                    for lane in 0..8 {
+                        let vl = nl[lane];
+                        let dl = vl - cl[lane];
+                        let w_luma = ws * fast_exp2_neg((dl * dl) * scale_l_log2);
+                        sum_l[lane] += vl * w_luma;
+                        sum_wl[lane] += w_luma;
+                    }
+                }
+            }
+            let dst_slice = &mut dst_row[x..x + 8];
+            for lane in 0..8 {
+                let fil_l = if sum_wl[lane] > 1e-6 {
+                    sum_l[lane] / sum_wl[lane]
+                } else {
+                    cl[lane]
+                };
+                write_oklab_pixel(
+                    &mut dst_slice[lane],
+                    [
+                        lerp(cl[lane], fil_l, luma_s),
+                        lab_a[cidx + lane],
+                        lab_b[cidx + lane],
+                    ],
+                    from_709,
+                );
+            }
+            x += 8;
+        }
+        while x < x_end {
+            let cidx = center_off + x;
+            let cl = lab_l[cidx];
+            let mut sum_l = 0.0f32;
+            let mut sum_wl = 0.0f32;
+            for dy in 0..win {
+                let row_start = row_offs[dy] + (x - R);
+                let rl = &lab_l[row_start..row_start + win];
+                let ws_row = &ws_2d[dy][..win];
+                for k in 0..win {
+                    let nl = rl[k];
+                    let dl = nl - cl;
+                    let w_luma = ws_row[k] * exp_neg_lut_scaled((dl * dl) * scale_l_lut);
+                    sum_l += nl * w_luma;
+                    sum_wl += w_luma;
+                }
+            }
+            let fil_l = if sum_wl > 1e-6 { sum_l / sum_wl } else { cl };
+            write_oklab_pixel(
+                &mut dst_row[x],
+                [lerp(cl, fil_l, luma_s), lab_a[cidx], lab_b[cidx]],
+                from_709,
+            );
+            x += 1;
+        }
+    } else {
+        // Chroma-only: joint luma+chroma kernel folds into ONE `fast_exp2_neg` per tap!
+        while x + 8 <= x_end {
+            let cidx = center_off + x;
+            let mut cl = [0.0f32; 8];
+            let mut ca = [0.0f32; 8];
+            let mut cb = [0.0f32; 8];
+            cl.copy_from_slice(&lab_l[cidx..cidx + 8]);
+            ca.copy_from_slice(&lab_a[cidx..cidx + 8]);
+            cb.copy_from_slice(&lab_b[cidx..cidx + 8]);
+
+            let mut sum_a = [0.0f32; 8];
+            let mut sum_b = [0.0f32; 8];
+            let mut sum_wc = [0.0f32; 8];
+
+            for dy in 0..win {
+                let row_base = row_offs[dy] + (x - R);
+                let rl = &lab_l[row_base..row_base + row_span];
+                let ra = &lab_a[row_base..row_base + row_span];
+                let rb = &lab_b[row_base..row_base + row_span];
+                let ws_row = &ws_2d[dy][..win];
+                for dx in 0..win {
+                    let ws = ws_row[dx];
+                    let nl = &rl[dx..dx + 8];
+                    let na = &ra[dx..dx + 8];
+                    let nb = &rb[dx..dx + 8];
+                    for lane in 0..8 {
+                        let dl = nl[lane] - cl[lane];
+                        let va = na[lane];
+                        let vb = nb[lane];
+                        let da = va - ca[lane];
+                        let db = vb - cb[lane];
+                        let w_chroma = ws
+                            * fast_exp2_neg(
+                                (dl * dl) * scale_l_log2 + (da * da + db * db) * scale_c_log2,
+                            );
+                        sum_a[lane] += va * w_chroma;
+                        sum_b[lane] += vb * w_chroma;
+                        sum_wc[lane] += w_chroma;
+                    }
+                }
+            }
+
+            let dst_slice = &mut dst_row[x..x + 8];
+            for lane in 0..8 {
+                let fil_a = if sum_wc[lane] > 1e-6 {
+                    sum_a[lane] / sum_wc[lane]
+                } else {
+                    ca[lane]
+                };
+                let fil_b = if sum_wc[lane] > 1e-6 {
+                    sum_b[lane] / sum_wc[lane]
+                } else {
+                    cb[lane]
+                };
+                write_oklab_pixel(
+                    &mut dst_slice[lane],
+                    [
+                        cl[lane],
+                        lerp(ca[lane], fil_a, chroma_s),
+                        lerp(cb[lane], fil_b, chroma_s),
+                    ],
+                    from_709,
+                );
+            }
+            x += 8;
+        }
+        while x < x_end {
+            let cidx = center_off + x;
+            let cl = lab_l[cidx];
+            let ca = lab_a[cidx];
+            let cb = lab_b[cidx];
+            let mut sum_a = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_wc = 0.0f32;
+            for dy in 0..win {
+                let row_start = row_offs[dy] + (x - R);
+                let rl = &lab_l[row_start..row_start + win];
+                let ra = &lab_a[row_start..row_start + win];
+                let rb = &lab_b[row_start..row_start + win];
+                let ws_row = &ws_2d[dy][..win];
+                for k in 0..win {
+                    let dl = rl[k] - cl;
+                    let na = ra[k];
+                    let nb = rb[k];
+                    let da = na - ca;
+                    let db = nb - cb;
+                    let t = (dl * dl) * scale_l_lut + (da * da + db * db) * scale_c_lut;
+                    let w_chroma = ws_row[k] * exp_neg_lut_scaled(t);
+                    sum_a += na * w_chroma;
+                    sum_b += nb * w_chroma;
+                    sum_wc += w_chroma;
+                }
+            }
+            let fil_a = if sum_wc > 1e-6 { sum_a / sum_wc } else { ca };
+            let fil_b = if sum_wc > 1e-6 { sum_b / sum_wc } else { cb };
+            write_oklab_pixel(
+                &mut dst_row[x],
+                [cl, lerp(ca, fil_a, chroma_s), lerp(cb, fil_b, chroma_s)],
+                from_709,
+            );
+            x += 1;
+        }
+    }
+}
+
 /// Applies offline edge-preserving Oklab luma/chroma bilateral denoising in place on `frame`.
 ///
-/// Luma (`L`) and perceptual chroma (`a, b`) are filtered in Oklab space with a joint edge-stopping
-/// range kernel so flat sensor noise is suppressed without blurring sharp edges.
+/// Uses an alias-free L2-resident `(2r+1)`-row Oklab rolling ring buffer (~161 KiB at 1080p `r=3`
+/// vs 25 MiB full-frame planes), precomputed spatial Gaussian weights, and 8-wide SIMD-vectorizable
+/// range weights (`fast_exp2_neg` + `EXP_NEG_LUT` tail/border).
 pub fn denoise_bilateral(frame: &mut LinearFrame, params: &DenoiseParams) {
     let p = params.sanitized();
     if !p.is_active() || frame.width == 0 || frame.height == 0 {
@@ -240,35 +716,136 @@ pub fn denoise_bilateral(frame: &mut LinearFrame, params: &DenoiseParams) {
         return;
     }
 
-    // Convert frame pixels to Oklab [L, a, b] (using Rec.709 conversion for perceptual Oklab).
-    let mut labs = Vec::new();
-    if labs.try_reserve_exact(count).is_err() {
+    let r_usize = p.radius as usize; // sanitized in 1..=5
+    let win = 2 * r_usize + 1;
+    let ring_len = match win.checked_mul(w) {
+        Some(len) => len,
+        None => return,
+    };
+
+    // L2-resident `(2r+1)`-row rolling Oklab ring buffer (OOM-safe allocation).
+    let mut lab_l = Vec::new();
+    let mut lab_a = Vec::new();
+    let mut lab_b = Vec::new();
+    if lab_l.try_reserve_exact(ring_len).is_err()
+        || lab_a.try_reserve_exact(ring_len).is_err()
+        || lab_b.try_reserve_exact(ring_len).is_err()
+    {
         return;
     }
-    for &px in &frame.pixels[..count] {
-        let s = px.sanitize();
-        let rgb709 = sex_color::convert_primaries(s.rgb(), frame.primaries, ColorPrimaries::Rec709);
-        labs.push(linear_rec709_to_oklab(rgb709));
-    }
+    lab_l.resize(ring_len, 0.0);
+    lab_a.resize(ring_len, 0.0);
+    lab_b.resize(ring_len, 0.0);
 
-    let r = p.radius as isize;
-    let sigma_s = (r as f32 * 0.75).max(0.5);
+    let same_primaries = frame.primaries == ColorPrimaries::Rec709;
+    let to_709 = if same_primaries {
+        None
+    } else {
+        Some(sex_color::primaries_matrix(
+            frame.primaries,
+            ColorPrimaries::Rec709,
+        ))
+    };
+    let from_709 = if same_primaries {
+        None
+    } else {
+        Some(sex_color::primaries_matrix(
+            ColorPrimaries::Rec709,
+            frame.primaries,
+        ))
+    };
+
+    let sigma_s = (r_usize as f32 * 0.75).max(0.5);
     let inv_two_s2 = 1.0 / (2.0 * sigma_s * sigma_s);
+
+    // Precompute separable 1D and 2D spatial Gaussian weight table once per call (<= 6 expf total).
+    let mut ws_1d = [0.0f32; 6];
+    for d in 0..=r_usize {
+        ws_1d[d] = expf(-((d * d) as f32) * inv_two_s2);
+    }
+    let mut ws_2d = [[0.0f32; 11]; 11];
+    for dy in 0..win {
+        let wy = ws_1d[dy.abs_diff(r_usize)];
+        for dx in 0..win {
+            ws_2d[dy][dx] = wy * ws_1d[dx.abs_diff(r_usize)];
+        }
+    }
 
     let sigma_l = (p.edge_preserve * (0.45 + 0.65 * p.luma_strength)).max(0.01);
     let inv_two_l2 = 1.0 / (2.0 * sigma_l * sigma_l);
+    let scale_l_lut = inv_two_l2 * EXP_LUT_SCALE;
+    let scale_l_log2 = inv_two_l2 * core::f32::consts::LOG2_E;
+
     let sigma_c = (p.edge_preserve * (1.20 + 2.00 * p.chroma_strength)).max(0.05);
     let inv_two_c2 = 1.0 / (2.0 * sigma_c * sigma_c);
+    let scale_c_lut = inv_two_c2 * EXP_LUT_SCALE;
+    let scale_c_log2 = inv_two_c2 * core::f32::consts::LOG2_E;
+
+    let pixels = &mut frame.pixels[..count];
+
+    // Prime rows `0..=min(r, h-1)` into ring slots `sy % win` before mutating row 0.
+    let init_end = r_usize.min(h - 1);
+    for sy in 0..=init_end {
+        let off = (sy % win) * w;
+        convert_row_to_oklab(
+            &pixels[sy * w..(sy + 1) * w],
+            to_709.as_ref(),
+            &mut lab_l[off..off + w],
+            &mut lab_a[off..off + w],
+            &mut lab_b[off..off + w],
+        );
+    }
+
+    let mut row_offs = [0usize; 11];
+    let has_interior_cols = w > 2 * r_usize;
 
     for y in 0..h {
-        let y_min = (y as isize - r).max(0) as usize;
-        let y_max = (y as isize + r).min(h as isize - 1) as usize;
-        for x in 0..w {
-            let idx = y * w + x;
-            let center = labs[idx];
+        let y_min = y.saturating_sub(r_usize);
+        let y_max = (y + r_usize).min(h - 1);
+        let dst_row = &mut pixels[y * w..(y + 1) * w];
+        let is_interior_row = y >= r_usize && y + r_usize < h && has_interior_cols;
 
-            let x_min = (x as isize - r).max(0) as usize;
-            let x_max = (x as isize + r).min(w as isize - 1) as usize;
+        if is_interior_row {
+            for dy in 0..win {
+                row_offs[dy] = ((y + dy - r_usize) % win) * w;
+            }
+            match r_usize {
+                1 => denoise_bilateral_interior_row::<1>(
+                    w, &row_offs, &lab_l, &lab_a, &lab_b, &ws_2d, scale_l_lut, scale_c_lut,
+                    scale_l_log2, scale_c_log2, p.luma_strength, p.chroma_strength,
+                    from_709.as_ref(), dst_row,
+                ),
+                2 => denoise_bilateral_interior_row::<2>(
+                    w, &row_offs, &lab_l, &lab_a, &lab_b, &ws_2d, scale_l_lut, scale_c_lut,
+                    scale_l_log2, scale_c_log2, p.luma_strength, p.chroma_strength,
+                    from_709.as_ref(), dst_row,
+                ),
+                3 => denoise_bilateral_interior_row::<3>(
+                    w, &row_offs, &lab_l, &lab_a, &lab_b, &ws_2d, scale_l_lut, scale_c_lut,
+                    scale_l_log2, scale_c_log2, p.luma_strength, p.chroma_strength,
+                    from_709.as_ref(), dst_row,
+                ),
+                4 => denoise_bilateral_interior_row::<4>(
+                    w, &row_offs, &lab_l, &lab_a, &lab_b, &ws_2d, scale_l_lut, scale_c_lut,
+                    scale_l_log2, scale_c_log2, p.luma_strength, p.chroma_strength,
+                    from_709.as_ref(), dst_row,
+                ),
+                _ => denoise_bilateral_interior_row::<5>(
+                    w, &row_offs, &lab_l, &lab_a, &lab_b, &ws_2d, scale_l_lut, scale_c_lut,
+                    scale_l_log2, scale_c_log2, p.luma_strength, p.chroma_strength,
+                    from_709.as_ref(), dst_row,
+                ),
+            }
+        }
+
+        // Clipped border columns (or full row when `y` is in top/bottom border or `w <= 2*r`).
+        let filter_clipped_x = |x: usize, dst_px: &mut RgbaF32| {
+            let cidx = (y % win) * w + x;
+            let cl = lab_l[cidx];
+            let ca = lab_a[cidx];
+            let cb = lab_b[cidx];
+            let x_min = x.saturating_sub(r_usize);
+            let x_max = (x + r_usize).min(w - 1);
 
             let mut sum_l = 0.0f32;
             let mut sum_wl = 0.0f32;
@@ -277,48 +854,69 @@ pub fn denoise_bilateral(frame: &mut LinearFrame, params: &DenoiseParams) {
             let mut sum_wc = 0.0f32;
 
             for ny in y_min..=y_max {
-                let dy = (ny as isize - y as isize) as f32;
-                let dy2 = dy * dy;
-                let row = ny * w;
+                let wy = ws_1d[ny.abs_diff(y)];
+                let row = (ny % win) * w;
                 for nx in x_min..=x_max {
-                    let dx = (nx as isize - x as isize) as f32;
-                    let dist2 = dx * dx + dy2;
-                    let w_spatial = expf(-dist2 * inv_two_s2);
+                    let w_spatial = wy * ws_1d[nx.abs_diff(x)];
+                    let nidx = row + nx;
+                    let nl = lab_l[nidx];
+                    let dl = nl - cl;
+                    let tl = (dl * dl) * scale_l_lut;
+                    if tl < EXP_LUT_N_F32 {
+                        let w_luma = w_spatial * exp_neg_lut_in_range(tl);
+                        sum_l += nl * w_luma;
+                        sum_wl += w_luma;
 
-                    let nb = labs[row + nx];
-                    let dl = nb[0] - center[0];
-                    let da = nb[1] - center[1];
-                    let db = nb[2] - center[2];
-                    let dc2 = da * da + db * db;
-
-                    let w_luma = w_spatial * expf(-(dl * dl) * inv_two_l2);
-                    // Joint chroma weight stops chroma bleeding across luminance edges as well.
-                    let w_chroma = w_spatial * expf(-(dl * dl) * inv_two_l2 - dc2 * inv_two_c2);
-
-                    sum_l += nb[0] * w_luma;
-                    sum_wl += w_luma;
-                    sum_a += nb[1] * w_chroma;
-                    sum_b += nb[2] * w_chroma;
-                    sum_wc += w_chroma;
+                        let na = lab_a[nidx];
+                        let nb = lab_b[nidx];
+                        let da = na - ca;
+                        let db = nb - cb;
+                        let tc = (da * da + db * db) * scale_c_lut;
+                        let w_chroma = w_luma * exp_neg_lut_scaled(tc);
+                        sum_a += na * w_chroma;
+                        sum_b += nb * w_chroma;
+                        sum_wc += w_chroma;
+                    }
                 }
             }
 
-            let fil_l = if sum_wl > 1e-6 { sum_l / sum_wl } else { center[0] };
-            let fil_a = if sum_wc > 1e-6 { sum_a / sum_wc } else { center[1] };
-            let fil_b = if sum_wc > 1e-6 { sum_b / sum_wc } else { center[2] };
+            let fil_l = if sum_wl > 1e-6 { sum_l / sum_wl } else { cl };
+            let fil_a = if sum_wc > 1e-6 { sum_a / sum_wc } else { ca };
+            let fil_b = if sum_wc > 1e-6 { sum_b / sum_wc } else { cb };
+            write_oklab_pixel(
+                dst_px,
+                [
+                    lerp(cl, fil_l, p.luma_strength),
+                    lerp(ca, fil_a, p.chroma_strength),
+                    lerp(cb, fil_b, p.chroma_strength),
+                ],
+                from_709.as_ref(),
+            );
+        };
 
-            let out_lab = [
-                lerp(center[0], fil_l, p.luma_strength),
-                lerp(center[1], fil_a, p.chroma_strength),
-                lerp(center[2], fil_b, p.chroma_strength),
-            ];
+        if is_interior_row {
+            for x in 0..r_usize {
+                filter_clipped_x(x, &mut dst_row[x]);
+            }
+            for x in (w - r_usize)..w {
+                filter_clipped_x(x, &mut dst_row[x]);
+            }
+        } else {
+            for x in 0..w {
+                filter_clipped_x(x, &mut dst_row[x]);
+            }
+        }
 
-            let out_rgb709 = oklab_to_linear_rec709(out_lab);
-            let out_rgb = sex_color::convert_primaries(out_rgb709, ColorPrimaries::Rec709, frame.primaries);
-            let alpha = frame.pixels[idx].a();
-            frame.pixels[idx] = RgbaF32::from_rgb(
-                [out_rgb[0].max(0.0), out_rgb[1].max(0.0), out_rgb[2].max(0.0)],
-                alpha,
+        // Convert incoming row `y + 1 + r` into its ring slot (strictly unread & unmutated).
+        let next_sy = y + 1 + r_usize;
+        if next_sy < h {
+            let off = (next_sy % win) * w;
+            convert_row_to_oklab(
+                &pixels[next_sy * w..(next_sy + 1) * w],
+                to_709.as_ref(),
+                &mut lab_l[off..off + w],
+                &mut lab_a[off..off + w],
+                &mut lab_b[off..off + w],
             );
         }
     }
@@ -389,73 +987,116 @@ pub fn find_best_heal_source(
         return (tx.min(w.saturating_sub(1)), ty.min(h.saturating_sub(1)));
     }
 
-    // Build collar sample offsets in [r + 1 .. r + 3].
+    // Build collar sample offsets in [r + 1 .. r + 3] and pre-fetch valid target RGBs once.
     let outer = r + 3;
-    let mut collar: Vec<(isize, isize)> = Vec::new();
+    let mut raw_collar: Vec<(isize, isize)> = Vec::new();
     for dy in -outer..=outer {
         for dx in -outer..=outer {
             let d2 = dx * dx + dy * dy;
             if d2 >= r * r && d2 <= outer * outer && (dx + dy).rem_euclid(2) == 0 {
-                collar.push((dx, dy));
+                raw_collar.push((dx, dy));
             }
         }
     }
-    if collar.is_empty() {
-        collar.push((r + 1, 0));
-        collar.push((-r - 1, 0));
-        collar.push((0, r + 1));
-        collar.push((0, -r - 1));
+    if raw_collar.is_empty() {
+        raw_collar.push((r + 1, 0));
+        raw_collar.push((-r - 1, 0));
+        raw_collar.push((0, r + 1));
+        raw_collar.push((0, -r - 1));
+    }
+
+    let wi = w as isize;
+    let hi = h as isize;
+    let txi = tx as isize;
+    let tyi = ty as isize;
+    let mut target_collar: Vec<(isize, isize, [f32; 3])> = Vec::with_capacity(raw_collar.len());
+    for (dx, dy) in raw_collar {
+        let txx = txi + dx;
+        let tyy = tyi + dy;
+        if txx >= 0 && tyy >= 0 && txx < wi && tyy < hi {
+            let tp = frame.pixels[tyy as usize * w + txx as usize].rgb();
+            target_collar.push((dx, dy, tp));
+        }
+    }
+
+    // Precompute the 16 unit direction vectors once instead of 48 cosf/sinf calls.
+    let mut dir_cos = [0.0f32; 16];
+    let mut dir_sin = [0.0f32; 16];
+    for dir in 0..16 {
+        let angle = (dir as f32) * (2.0 * PI / 16.0);
+        dir_cos[dir] = cosf(angle);
+        dir_sin[dir] = sinf(angle);
     }
 
     let step_dist = (r * 2 + 2).max(3);
+    let min_cdist2 = (r * 2).pow(2);
     let mut best_coord = (tx.min(w - 1), ty.min(h - 1));
     let mut best_cost = f32::INFINITY;
+    let n_full = target_collar.len();
 
     // Search deterministic concentric rings around (tx, ty).
     for ring in [step_dist, step_dist + r + 2, step_dist * 2 + 2] {
+        let ring_f = ring as f32;
         for dir in 0..16 {
-            let angle = (dir as f32) * (2.0 * PI / 16.0);
-            let cx = tx as isize + roundf(cosf(angle) * ring as f32) as isize;
-            let cy = ty as isize + roundf(sinf(angle) * ring as f32) as isize;
-            if cx < r || cy < r || cx + r >= w as isize || cy + r >= h as isize {
+            let cx = txi + roundf(dir_cos[dir] * ring_f) as isize;
+            let cy = tyi + roundf(dir_sin[dir] * ring_f) as isize;
+            if cx < r || cy < r || cx + r >= wi || cy + r >= hi {
                 continue;
             }
             // Ensure candidate disk doesn't heavily overlap the spot core.
-            let cdist2 = (cx - tx as isize).pow(2) + (cy - ty as isize).pow(2);
-            if cdist2 < (r * 2).pow(2) {
+            let cdist2 = (cx - txi).pow(2) + (cy - tyi).pow(2);
+            if cdist2 < min_cdist2 {
                 continue;
             }
 
-            let mut ssd = 0.0f32;
-            let mut n = 0usize;
-            for &(dx, dy) in &collar {
-                let txx = tx as isize + dx;
-                let tyy = ty as isize + dy;
-                let sxx = cx + dx;
-                let syy = cy + dy;
-                if txx >= 0
-                    && tyy >= 0
-                    && txx < w as isize
-                    && tyy < h as isize
-                    && sxx >= 0
-                    && syy >= 0
-                    && sxx < w as isize
-                    && syy < h as isize
-                {
-                    let tp = frame.pixels[tyy as usize * w + txx as usize].rgb();
-                    let sp = frame.pixels[syy as usize * w + sxx as usize].rgb();
+            // When the entire candidate collar is in-bounds, `n == n_full` is known upfront,
+            // enabling an exact monotonic early-exit bound as soon as `ssd >= best_cost * n_full`.
+            if cx >= outer && cy >= outer && cx + outer < wi && cy + outer < hi {
+                if n_full == 0 {
+                    continue;
+                }
+                let limit = best_cost * (n_full as f32);
+                let mut ssd = 0.0f32;
+                let mut aborted = false;
+                for &(dx, dy, tp) in &target_collar {
+                    let sp = frame.pixels[(cy + dy) as usize * w + (cx + dx) as usize].rgb();
                     let dr = tp[0] - sp[0];
                     let dg = tp[1] - sp[1];
                     let db = tp[2] - sp[2];
                     ssd += dr * dr + dg * dg + db * db;
-                    n += 1;
+                    if ssd >= limit {
+                        aborted = true;
+                        break;
+                    }
                 }
-            }
-            if n > 0 {
-                let mean_ssd = ssd / n as f32;
-                if mean_ssd < best_cost {
-                    best_cost = mean_ssd;
-                    best_coord = (cx as usize, cy as usize);
+                if !aborted {
+                    let mean_ssd = ssd / n_full as f32;
+                    if mean_ssd < best_cost {
+                        best_cost = mean_ssd;
+                        best_coord = (cx as usize, cy as usize);
+                    }
+                }
+            } else {
+                let mut ssd = 0.0f32;
+                let mut n = 0usize;
+                for &(dx, dy, tp) in &target_collar {
+                    let sxx = cx + dx;
+                    let syy = cy + dy;
+                    if sxx >= 0 && syy >= 0 && sxx < wi && syy < hi {
+                        let sp = frame.pixels[syy as usize * w + sxx as usize].rgb();
+                        let dr = tp[0] - sp[0];
+                        let dg = tp[1] - sp[1];
+                        let db = tp[2] - sp[2];
+                        ssd += dr * dr + dg * dg + db * db;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    let mean_ssd = ssd / n as f32;
+                    if mean_ssd < best_cost {
+                        best_cost = mean_ssd;
+                        best_coord = (cx as usize, cy as usize);
+                    }
                 }
             }
         }
@@ -512,9 +1153,7 @@ pub fn heal_region(
     };
     let core = (1.0 - feather_clamped).clamp(0.0, 0.999);
 
-    // Snapshot original pixels so overlapping target/source reads never alias mid-heal,
-    // and compute mean collar delta for seamless exposure/tint matching.
-    let orig = frame.pixels.clone();
+    // Compute mean collar delta directly from unmodified `frame.pixels` (zero full-frame clone!).
     let mut sum_t = [0.0f32; 3];
     let mut sum_s = [0.0f32; 3];
     let mut collar_n = 0usize;
@@ -536,8 +1175,8 @@ pub fn heal_region(
                     && sxx < w as isize
                     && syy < h as isize
                 {
-                    let tp = orig[tyy as usize * w + txx as usize].rgb();
-                    let sp = orig[syy as usize * w + sxx as usize].rgb();
+                    let tp = frame.pixels[tyy as usize * w + txx as usize].rgb();
+                    let sp = frame.pixels[syy as usize * w + sxx as usize].rgb();
                     for c in 0..3 {
                         sum_t[c] += tp[c];
                         sum_s[c] += sp[c];
@@ -558,19 +1197,53 @@ pub fn heal_region(
         [0.0, 0.0, 0.0]
     };
 
+    // Only snapshot the tiny `(2r+1)x(2r+1)` source patch if target and source disks overlap;
+    // when disjoint, heal directly in place with zero heap allocation!
+    let overlaps = tx.abs_diff(sx) <= 2 * radius && ty.abs_diff(sy) <= 2 * radius;
+    let patch_dim = 2 * radius + 1;
+    let src_snapshot: Vec<RgbaF32> = if overlaps {
+        let mut snap = vec![RgbaF32::TRANSPARENT; patch_dim * patch_dim];
+        for dy in -r..=r {
+            let qy = sy as isize + dy;
+            if qy < 0 || qy >= h as isize {
+                continue;
+            }
+            let row_s = qy as usize * w;
+            let row_snap = (dy + r) as usize * patch_dim;
+            for dx in -r..=r {
+                let qx = sx as isize + dx;
+                if qx >= 0 && qx < w as isize {
+                    snap[row_snap + (dx + r) as usize] = frame.pixels[row_s + qx as usize];
+                }
+            }
+        }
+        snap
+    } else {
+        Vec::new()
+    };
+
+    let r2_i = r * r;
     for dy in -r..=r {
         let py = ty as isize + dy;
         let qy = sy as isize + dy;
         if py < 0 || py >= h as isize || qy < 0 || qy >= h as isize {
             continue;
         }
+        let dy2 = dy * dy;
+        let row_t = py as usize * w;
+        let row_s = qy as usize * w;
+        let row_snap = (dy + r) as usize * patch_dim;
         for dx in -r..=r {
             let px = tx as isize + dx;
             let qx = sx as isize + dx;
             if px < 0 || px >= w as isize || qx < 0 || qx >= w as isize {
                 continue;
             }
-            let dist = sqrtf((dx * dx + dy * dy) as f32) / r_f;
+            let d2 = dx * dx + dy2;
+            if d2 > r2_i {
+                continue;
+            }
+            let dist = sqrtf(d2 as f32) / r_f;
             if dist > 1.0 {
                 continue;
             }
@@ -581,10 +1254,13 @@ pub fn heal_region(
             };
             let blend = (falloff * op).clamp(0.0, 1.0);
 
-            let t_idx = py as usize * w + px as usize;
-            let s_idx = qy as usize * w + qx as usize;
-            let dst = orig[t_idx];
-            let src_px = orig[s_idx];
+            let t_idx = row_t + px as usize;
+            let dst = frame.pixels[t_idx];
+            let src_px = if overlaps {
+                src_snapshot[row_snap + (dx + r) as usize]
+            } else {
+                frame.pixels[row_s + qx as usize]
+            };
 
             // Seamless gain/bias match weighted slightly stronger near boundary.
             let bias_w = 0.35 + 0.65 * dist;
