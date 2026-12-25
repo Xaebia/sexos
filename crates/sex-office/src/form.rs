@@ -65,7 +65,7 @@ impl Form {
     /// The text of field `i` (empty for a choice).
     pub fn text(&self, i: usize) -> &str { match &self.fields[i].0 { Field::Text { value, .. } => value.trim(), _ => "" } }
     /// The word of field `i`'s chosen option.
-    pub fn word(&self, i: usize) -> &'static str { match &self.fields[i].0 { Field::Choice { options, at, .. } => options[*at].1, _ => "" } }
+    pub fn word(&self, i: usize) -> &'static str { match &self.fields[i].0 { Field::Choice { options, at, .. } => options.get(*at).map(|p| p.1).unwrap_or(""), _ => "" } }
     /// Which option field `i` has.
     pub fn at(&self, i: usize) -> usize { match &self.fields[i].0 { Field::Choice { at, .. } => *at, _ => 0 } }
     pub fn set_at(&mut self, i: usize, to: usize) { if let Field::Choice { at, options, .. } = &mut self.fields[i].0 { if !options.is_empty() { *at = to.min(options.len() - 1); } } }

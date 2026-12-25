@@ -955,7 +955,10 @@ impl CowDocStore {
     /// Unchanged blocks already present in the store are deduplicated and are
     /// NOT re-written to the WAL.
     pub fn commit_full(&mut self, bytes: &[u8], label: &str) -> Result<CommitReport, CowError> {
-        if (bytes.len() as u64) > MAX_DOCUMENT_BYTES {
+        if (bytes.len() as u64) > MAX_DOCUMENT_BYTES
+            || self.next_snapshot_id == u64::MAX
+            || label.len() > u16::MAX as usize
+        {
             return Err(CowError::TooLarge);
         }
         let mut block_hashes = Vec::with_capacity(bytes.len().div_ceil(self.block_size));
@@ -997,6 +1000,9 @@ impl CowDocStore {
         new_len: Option<usize>,
         label: &str,
     ) -> Result<CommitReport, CowError> {
+        if self.next_snapshot_id == u64::MAX || label.len() > u16::MAX as usize {
+            return Err(CowError::TooLarge);
+        }
         let (old_len, old_blocks): (usize, Vec<BlockDigest>) = match self.head {
             Some(id) => {
                 let rec = self
@@ -1597,6 +1603,9 @@ impl CowDocStore {
                     head = Some(target);
                 }
                 WalOpKind::CompactCheckpoint => {
+                    if valid_records != 0 {
+                        break;
+                    }
                     let Some((ck_kind, ck_bs, ck_next, ck_head)) =
                         decode_compact_checkpoint_payload(payload)
                     else {
@@ -2087,7 +2096,6 @@ impl<'a> PreviewWriteGuard<'a> {
             len: pixels.len(),
             capacity: usize::MAX,
         })?;
-        self.set_geometry(width, height, stride_bytes, PreviewFormat::Xrgb8888);
         let buf = self.buf_mut();
         if let Some(limit) = buf.max_bytes {
             if needed_bytes > limit {
@@ -2109,6 +2117,10 @@ impl<'a> PreviewWriteGuard<'a> {
             buf.lines.resize(needed_lines, CacheLine::ZERO);
         }
         buf.seal.byte_len = needed_bytes as u64;
+        buf.seal.width = width;
+        buf.seal.height = height;
+        buf.seal.stride_bytes = stride_bytes;
+        buf.seal.format = PreviewFormat::Xrgb8888 as u32;
         for (i, &px) in pixels.iter().enumerate() {
             let byte_pos = i * 4;
             let line_idx = byte_pos / CACHE_LINE_BYTES;
@@ -3045,6 +3057,53 @@ mod tests {
         assert_eq!(rep.recovered_head, None);
         assert_eq!(store.head(), None);
         assert_eq!(rep.recovered_snapshots, 0);
+    }
+
+    #[test]
+    fn wal_rejects_mid_stream_compact_checkpoint() {
+        let mut store = CowDocStore::new(DocKind::Assuit, 64).unwrap();
+        let doc = make_distinct_doc(7, 96);
+        let s1 = store.commit_full(&doc, "v1").unwrap().snapshot_id;
+        let orig_wal_len = store.wal_len();
+        let orig_seq = store.wal_seq();
+        let orig_head_hash = store.wal_head_hash();
+
+        // Append a crafted mid-stream CompactCheckpoint trying to mutate kind, block_size, next_snapshot_id, and head.
+        let bad_ckpt = encode_compact_checkpoint_payload(DocKind::Custom(999), 512, 999, None);
+        let mut wal = store.wal_bytes().to_vec();
+        wal.extend_from_slice(&build_wal_frame(
+            WalOpKind::CompactCheckpoint,
+            orig_seq + 1,
+            &orig_head_hash,
+            &bad_ckpt,
+        ));
+
+        let (rec, rep) = CowDocStore::recover_from_wal(&wal).unwrap();
+        assert_eq!(rep.valid_wal_bytes, orig_wal_len);
+        assert!(rep.truncated_tail_bytes > 0);
+        assert_eq!(rec.kind(), DocKind::Assuit);
+        assert_eq!(rec.block_size(), 64);
+        assert_eq!(rec.head(), Some(s1));
+        assert_eq!(rec.next_snapshot_id, 2);
+        assert_eq!(rec.read_document(Some(s1)).unwrap(), doc);
+        rec.verify_wal().unwrap();
+    }
+
+    #[test]
+    fn commit_precheck_leaves_wal_and_blocks_clean_on_rejection() {
+        let mut store = CowDocStore::new(DocKind::Abacus, 64).unwrap();
+        let huge_label = "x".repeat((u16::MAX as usize) + 1);
+        assert_eq!(store.commit_full(b"alpha", &huge_label).err(), Some(CowError::TooLarge));
+        assert_eq!(store.wal_len(), 0);
+        assert_eq!(store.stored_block_count(), 0);
+
+        store.next_snapshot_id = u64::MAX;
+        assert_eq!(store.commit_full(b"beta", "ok").err(), Some(CowError::TooLarge));
+        assert_eq!(store.wal_len(), 0);
+        assert_eq!(store.stored_block_count(), 0);
+        assert_eq!(store.commit_patch(0, b"beta", None, "ok").err(), Some(CowError::TooLarge));
+        assert_eq!(store.wal_len(), 0);
+        assert_eq!(store.stored_block_count(), 0);
     }
 
     #[test]
