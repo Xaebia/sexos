@@ -67,12 +67,11 @@ def main():
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(3)
   # The programs that hold the data: Loom (files and their words) and Kaleidoscope (history).
-  # Loom's word index covers Home only (Baloo's default), so the notes live there.
-  spindle('mkdir home',r'\[spindle.fs.result\] kind=3 status=');spindle('mkdir home/voyeur',r'\[spindle.fs.result\] kind=3 status=0')
-  fetch('files','/bin/loom');fetch('notes.txt','home/voyeur/notes.txt');fetch('web','/bin/kaleidoscope')
+  spindle('mkdir voyeur',r'\[spindle.fs.result\] kind=3 status=0')
+  fetch('files','/bin/loom');fetch('notes.txt','voyeur/notes.txt');fetch('web','/bin/kaleidoscope')
   s=len(t());spindle('files',r'\[shell.program.launch\] target=(\d+) task=(\d+) surface=(\d+)')
   g['wait'](r'\[voyeur.provider.register\] pd=\d+ name=loom status=Ok ',s,60)
-  m=g['wait'](r'\[files.app.indexed\] base=/home files=(\d+) looked=(\d+) read=(\d+) ',s,300);results['indexed']=m[0]
+  m=g['wait'](r'\[files.app.indexed\] base=/ files=(\d+) looked=(\d+) read=(\d+) ',s,300);results['indexed']=m[0]
   s=len(t());spindle(f'run +net kaleidoscope {base}/site/platypus.html',r'\[web.ready\] target=\d+ task=\d+',300)
   g['wait'](r'\[voyeur.provider.register\] pd=\d+ name=kaleidoscope status=Ok ',s,60)
   g['wait'](r'\[web.loaded\] bytes_ok=1 ',s,120);time.sleep(2)
@@ -92,8 +91,8 @@ def main():
   s=len(t());tap('tab');g['wait'](r'\[voyeur.action\] index=0 title=notes.txt action=reveal',s,30)
   s=len(t());tap('ret')
   g['wait'](r'\[voyeur.activate\] provider=loom kind=content action=reveal title=notes.txt ok=1 detail=program',s,30)
-  g['wait'](r'\[files.app.voyeur\] action=3 path=/home/voyeur/notes.txt ok=1',s,30)
-  g['wait'](r'\[files.app.list\] dir=/home/voyeur count=1\b',s,30);shot('04-revealed-in-loom')
+  g['wait'](r'\[files.app.voyeur\] action=3 path=/voyeur/notes.txt ok=1',s,30)
+  g['wait'](r'\[files.app.list\] dir=/voyeur count=1\b',s,30);shot('04-revealed-in-loom')
   # A visited page's title: Kaleidoscope's history answers; Tab picks copy, which the Shell does.
   launcher()
   s,_=query(list('platypus'),'platypus');results['platypus']=first(s,'platypus','Platypus Field Notes','history','kaleidoscope')

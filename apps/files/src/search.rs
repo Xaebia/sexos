@@ -42,6 +42,9 @@ pub struct Index {
     trigram: TrigramIndex,
     privacy: spotlight_recall::PrivacyPolicy,
     loaded: bool,
+    /// Where the word index may look: `/home` once an encrypted Home is unlocked, the whole
+    /// disk (`/`) while there is none, or a program's own root.
+    root: Vec<u8>,
 }
 
 #[cfg(not(test))]
@@ -51,7 +54,13 @@ impl Index {
             trigram: TrigramIndex::new(),
             privacy: spotlight_recall::PrivacyPolicy::new(),
             loaded: false,
+            root: voyeur::trigram::DEFAULT_HOME_ROOT.to_vec(),
         }
+    }
+    /// Confines the index (and its crawl) to `root`; `/` is the whole disk.
+    pub fn set_root(&mut self, root: &[u8]) {
+        self.root = root.to_vec();
+        if root == b"/" { self.trigram.set_whole_disk(); } else { let _ = self.trigram.set_home_root(root); }
     }
     /// Reads `search.idx` once (supports both v2 and legacy v1 formats without failure).
     fn load(&mut self, window: &mut Window) {
@@ -61,7 +70,9 @@ impl Index {
         let mut raw = vec![0u8; st.size as usize];
         let Ok(n) = files::read(window, INDEX, &mut raw) else { return };
         raw.truncate(n);
-        self.trigram = TrigramIndex::decode_any(&raw);
+        let enabled = self.trigram.is_enabled();
+        self.trigram = TrigramIndex::decode_any_in(&raw, &self.root);
+        if !enabled { self.trigram.set_enabled(false); }
     }
     fn save(&mut self, window: &mut Window) {
         if !self.trigram.is_dirty() { return; }

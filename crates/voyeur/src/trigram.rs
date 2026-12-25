@@ -205,6 +205,28 @@ impl TrigramIndex {
         true
     }
 
+    /// Widens the index to the whole disk (`/`). Only for a system with no unlocked
+    /// encrypted Home, where the person's files live on the disk itself; excluded
+    /// folders and segments still apply. `set_home_root` still refuses `/`.
+    pub fn set_whole_disk(&mut self) {
+        self.policy.home_root = b"/".to_vec();
+    }
+
+    pub fn home_root(&self) -> &[u8] {
+        &self.policy.home_root
+    }
+
+    /// Loads either format confined to `root`, which may be the whole disk (`/`).
+    pub fn decode_any_in(raw: &[u8], root: &[u8]) -> Self {
+        if root != b"/" {
+            return Self::decode_any_for_home(raw, root);
+        }
+        let mut idx = Self::new();
+        idx.set_whole_disk();
+        idx.decode_into(raw);
+        idx
+    }
+
     pub fn exclude_folder(&mut self, folder: &[u8]) -> bool {
         let Some(norm) = IndexPolicy::normalize_dir(folder) else {
             return false;
@@ -584,6 +606,12 @@ impl TrigramIndex {
     pub fn decode_any_for_home(raw: &[u8], home_root: &[u8]) -> Self {
         let mut idx = Self::new();
         let _ = idx.set_home_root(home_root);
+        idx.decode_into(raw);
+        idx
+    }
+
+    fn decode_into(&mut self, raw: &[u8]) {
+        let idx = self;
         if let Some(rest) = raw.strip_prefix(b"V2\n") {
             let mut lines = rest.split(|&b| b == b'\n');
             while let Some(head) = lines.next() {
@@ -603,7 +631,7 @@ impl TrigramIndex {
                 idx.upsert(path, size, mtime, &content);
             }
             idx.dirty = false;
-            return idx;
+            return;
         }
         // Legacy v1 format fallback.
         let mut lines = raw.split(|&b| b == b'\n');
@@ -628,7 +656,6 @@ impl TrigramIndex {
             idx.upsert_legacy_words(path, size, mtime, words);
         }
         idx.dirty = false;
-        idx
     }
 }
 
@@ -886,5 +913,19 @@ mod tests {
         idx.set_enabled(true);
         assert!(idx.upsert(b"/home/docs/new.md", 20, 5, b"photonics resumed"));
         assert_eq!(idx.query(b"resumed", 10).len(), 1);
+    }
+
+    #[test]
+    fn whole_disk_scope_keeps_files_outside_home_across_reload() {
+        let mut idx = TrigramIndex::new();
+        idx.set_whole_disk();
+        assert!(idx.allows_path(b"/voyeur/notes.txt"));
+        assert!(!idx.allows_path(b"/.Trash/files/x"));
+        assert!(idx.upsert(b"/voyeur/notes.txt", 5, 1, b"platypus"));
+        let raw = idx.encode_v2();
+        assert!(TrigramIndex::decode_any(&raw).get(b"/voyeur/notes.txt").is_none());
+        let back = TrigramIndex::decode_any_in(&raw, b"/");
+        assert_eq!(back.home_root(), b"/");
+        assert!(back.get(b"/voyeur/notes.txt").is_some());
     }
 }

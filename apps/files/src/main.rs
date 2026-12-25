@@ -84,6 +84,13 @@ const KEY_F: u8 = 0x21;
 const KEY_G: u8 = 0x22;
 const KEY_K: u8 = 0x25;
 const HOME: &[u8] = sex_pdx::home_lock::HOME;
+
+/// Where the word index looks: an unlocked encrypted Home when there is one, else the
+/// whole disk the person's files live on (Loom's own root, `/`), or a program's root.
+fn index_root(window: &mut Window, root: &[u8]) -> Vec<u8> {
+    if root != b"/" { return root.to_vec(); }
+    if files::home_state(window) == Ok(sex_pdx::home_lock::STATE_UNLOCKED) { HOME.to_vec() } else { b"/".to_vec() }
+}
 /// Size of the encrypted home Ctrl+K makes.
 const HOME_MIB: u64 = 256;
 
@@ -480,7 +487,8 @@ impl App {
             if !index_on {
                 self.crawl = None;
             } else {
-                let crawl_base = if self.root == b"/" { HOME.to_vec() } else { self.root.clone() };
+                let crawl_base = index_root(window, &self.root);
+                self.index.set_root(&crawl_base);
                 self.crawl = Some(Search::crawl(window, &mut self.index, &crawl_base));
             }
         }
@@ -1236,7 +1244,8 @@ pub extern "C" fn _start() -> ! {
     let index_on = sex_app::settings::get(sex_config::id::CONTENT_INDEX).unwrap_or(1) != 0;
     app.index.set_enabled(&mut window, index_on);
     if index_on {
-        let crawl_base = if app.root == b"/" { HOME.to_vec() } else { app.root.clone() };
+        let crawl_base = index_root(&mut window, &app.root);
+        app.index.set_root(&crawl_base);
         app.crawl = Some(Search::crawl(&mut window, &mut app.index, &crawl_base));
     }
     let registered = sex_app::search::register("loom", &[sex_app::search::KIND_FILE, sex_app::search::KIND_CONTENT]);
