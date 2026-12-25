@@ -14,6 +14,31 @@ def unsparse(name):
   lba=struct.unpack('<Q',raw[at:at+8])[0];out[lba*512:lba*512+512]=raw[at+8:at+520];at+=520
  return bytes(out)
 KEYS={' ':'spc','/':'slash','.':'dot','-':'minus'}
+DISK_PATTERNS={
+ 'sexusb_storage':r'\[sexusb\.storage\] slot=\d+ disk={disk} name="QEMU QEMU HARDDISK" block=512 sectors=\d+ ',
+ 'sexusb_reader':r'\[sexusb\.storage\] slot=\d+ disk={disk} name="QEMU QEMU HARDDISK" [^\n]*removable=1(?=\s|$)',
+ 'sexusb_gone':r'\[sexusb\.storage\.gone\] disk={disk} ',
+ 'sexusb_card_out':r'\[sexusb\.storage\.gone\] disk={disk} generation=\d+ why=card_out(?=\s|$)',
+ 'sexusb_unplugged':r'\[sexusb\.storage\.gone\] disk={disk} generation=\d+ why=unplugged(?=\s|$)',
+ 'files_mounted':r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb disk={disk}(?=\s|$)',
+ 'files_usb_gone':r'\[files\.media\.usb\.gone\] name=FLOPPY disk={disk}(?=\s|$)',
+}
+def _disk_expr(disk=None):
+ """Return a capturing regex group for a non-negative integer disk index."""
+ if disk is None:return r'(\d+)'
+ if isinstance(disk,bool) or not isinstance(disk,int) or disk<0:
+  raise ValueError(f'invalid disk index: {disk!r}')
+ return rf'({disk})'
+def disk_pattern(kind,disk=None):
+ """Build a serial-log regex matching `kind` for any or a specific disk index."""
+ return DISK_PATTERNS[kind].format(disk=_disk_expr(disk))
+def parse_disk_event(kind,text,*,disk=None):
+ """Match serial event `kind` in `text` and return its non-negative disk index."""
+ match=re.search(disk_pattern(kind,disk=disk),text)
+ return None if match is None else int(match.group(1))
+def wait_disk(wait_fn,kind,start,timeout,*,disk=None):
+ """Wait for serial event `kind` and return its validated non-negative disk index."""
+ return int(wait_fn(disk_pattern(kind,disk=disk),start,timeout).group(1))
 def main():
  p=argparse.ArgumentParser();p.add_argument('--iso',required=True,type=Path);p.add_argument('--source-disk',required=True,type=Path);p.add_argument('--out',required=True,type=Path);p.add_argument('--resolution',default='1280x800');a=p.parse_args()
  a.out.mkdir(parents=True,exist_ok=True);disk=a.out/'nvme.img';shutil.copyfile(a.source_disk,disk)
@@ -40,8 +65,8 @@ def main():
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(2)
   q.cmd('blockdev-add',{'driver':'raw','node-name':'stickdrive','file':{'driver':'file','filename':str(stick)}})
   s=len(t());q.cmd('device_add',{'driver':'usb-storage','bus':'xhci.0','drive':'stickdrive','id':'stick'})
-  g['wait'](r'\[sexusb\.storage\] slot=\d+ disk=0 name="QEMU QEMU HARDDISK" block=512 sectors=\d+ ',s,60)
-  g['wait'](r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb disk=0',s,60)
+  stick_disk=wait_disk(g['wait'],'sexusb_storage',s,60)
+  wait_disk(g['wait'],'files_mounted',s,60,disk=stick_disk)
   # Spindle can drop the first keys while it opens; the first command is retried.
   for attempt in range(3):
    s=len(t());line('ls /media/FLOPPY')
@@ -55,16 +80,16 @@ def main():
   expect('cat /media/FLOPPY/from-usb.txt',r'\[spindle.fs.cat\] written over usb')
   expect('unmount FLOPPY',r'\[spindle.fs.line\] Safe to remove\.')
   # Pull it out, then plug it back in: it mounts again, with the file.
-  s=len(t());q.cmd('device_del',{'id':'stick'});g['wait'](r'\[sexusb\.storage\.gone\] disk=0 ',s,60)
+  s=len(t());q.cmd('device_del',{'id':'stick'});wait_disk(g['wait'],'sexusb_gone',s,60,disk=stick_disk)
   s=len(t())
   for _ in range(40):  # device_del finishes when the guest lets go; the drive is free then
    try:q.cmd('device_add',{'driver':'usb-storage','bus':'xhci.0','drive':'stickdrive','id':'stick2'});break
    except RuntimeError:time.sleep(.5)
   else:raise RuntimeError('the stick could not be plugged back in')
-  g['wait'](r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb',s,120)
+  stick2_disk=wait_disk(g['wait'],'files_mounted',s,120)
   expect('cat /media/FLOPPY/from-usb.txt',r'\[spindle.fs.cat\] written over usb')
   # Pulled out while mounted: Files forgets it.
-  s=len(t());q.cmd('device_del',{'id':'stick2'});g['wait'](r'\[files\.media\.usb\.gone\] name=FLOPPY disk=0',s,60)
+  s=len(t());q.cmd('device_del',{'id':'stick2'});wait_disk(g['wait'],'files_usb_gone',s,60,disk=stick2_disk)
   # A card reader (the x17 R1's microSD slot is one, Realtek 0bda:0328 on USB): the
   # reader stays plugged in while its card comes out and goes back in. Only the SCSI
   # medium changes; sexusb finds it by polling TEST UNIT READY (servers/sexusb/src/media.rs).
@@ -73,17 +98,17 @@ def main():
    try:q.cmd('device_add',{'driver':'usb-storage','bus':'xhci.0','drive':'stickdrive','id':'reader','removable':True});break
    except RuntimeError:time.sleep(.5)
   else:raise RuntimeError('the card reader could not be plugged in')
-  g['wait'](r'\[sexusb\.storage\] slot=\d+ disk=\d+ name="QEMU QEMU HARDDISK" [^\n]*removable=1',s,60)
-  g['wait'](r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb',s,120)
+  reader_disk=wait_disk(g['wait'],'sexusb_reader',s,60)
+  wait_disk(g['wait'],'files_mounted',s,120,disk=reader_disk)
   card=next(b['qdev'] for b in q.cmd('query-block') if b.get('inserted',{}).get('node-name')=='stickdrive')
   s=len(t());q.cmd('blockdev-open-tray',{'id':card});q.cmd('blockdev-remove-medium',{'id':card})
-  g['wait'](r'\[sexusb\.storage\.gone\] disk=\d+ generation=\d+ why=card_out',s,30)
-  g['wait'](r'\[files\.media\.usb\.gone\] name=FLOPPY',s,60)
+  wait_disk(g['wait'],'sexusb_card_out',s,30,disk=reader_disk)
+  wait_disk(g['wait'],'files_usb_gone',s,60,disk=reader_disk)
   s=len(t());q.cmd('blockdev-insert-medium',{'id':card,'node-name':'stickdrive'});q.cmd('blockdev-close-tray',{'id':card})
-  g['wait'](r'\[sexusb\.storage\.media\] slot=\d+ medium=Ready mounted=1 inserted=2 removed=1',s,30)
-  g['wait'](r'\[files\.media\.mounted\] name=FLOPPY format=FAT12 [^\n]*source=usb',s,120)
+  g['wait'](r'\[sexusb\.storage\.media\] slot=\d+ medium=Ready mounted=1 inserted=2 removed=1(?=\s|$)',s,30)
+  reader_disk2=wait_disk(g['wait'],'files_mounted',s,120)
   expect('cat /media/FLOPPY/from-usb.txt',r'\[spindle.fs.cat\] written over usb')
-  s=len(t());q.cmd('device_del',{'id':'reader'});g['wait'](r'\[sexusb\.storage\.gone\] disk=\d+ generation=\d+ why=unplugged',s,60)
+  s=len(t());q.cmd('device_del',{'id':'reader'});wait_disk(g['wait'],'sexusb_unplugged',s,60,disk=reader_disk2)
   assert 'KERNEL PANIC' not in t() and 'panicked' not in t()
  finally:g['stop']()
  if shutil.which('mtype'):

@@ -1,0 +1,23 @@
+# Megawave 6 Lane P13: Sexport Foreplay (fpkit) runtime integration.
+# Follows pr-1459.toml: verifies what ships in this PR on the x17 today.
+# Live `run fernbank` / `[fpkit.ready]` / `[fpkit.frame]` steps attach in the
+# follow-up PR once `fp-engine` builds and stages the `fernbank` SexOS binary
+# (see docs/handoff/FOREPLAY_SEXOS_TARGET_PATCH.md).
+name = "pr-1579"
+about = "Sexport starts cleanly with fpkit discovery/fullscreen wired and zero crashes"
+proof = "P13"
+
+[[step]]
+send = "run +net sexport"
+wait = 15
+
+[[step]]
+send = "hw sexport"
+wait = 6
+expect = ['\[sexport\.ready\] target=\d+ task=\d+ games=\d+']
+forbid = ['sexport\.fatal', 'fpkit\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport\.fatal', 'fpkit\.fatal']

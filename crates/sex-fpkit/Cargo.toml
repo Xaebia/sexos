@@ -1,0 +1,14 @@
+[package]
+name = "sex-fpkit"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "SexOS platform runtime and launcher bridge for Foreplay (fpkit) games and Fernbank Island"
+
+[lib]
+name = "sex_fpkit"
+path = "src/lib.rs"
+
+[features]
+default = []
+std = []

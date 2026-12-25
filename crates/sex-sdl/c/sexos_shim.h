@@ -7,10 +7,17 @@
 
 enum {
     SEX_SDL_NONE = 0,
-    SEX_SDL_KEY = 1,     /* code (set-1 or Linux-normalised), shift, control, text */
+    SEX_SDL_KEY = 1,     /* code (set-1), shift, control, text, detail = SEX_SDL_MOD_* */
     SEX_SDL_POINTER = 2, /* x, y, buttons, kind (1 move 2 down 3 up 4 wheel 5 leave), detail */
     SEX_SDL_CLOSE = 3,
     SEX_SDL_RESIZE = 4,  /* x = width, y = height */
+    SEX_SDL_KEY_UP = 5,  /* key release matching Shell Event::KeyUp, detail = SEX_SDL_MOD_* */
+    SEX_SDL_FULLSCREEN = 6, /* detail = 1 when Shell confirmed fullscreen, 0 otherwise */
+};
+
+enum {
+    SEX_SDL_MOD_ALT = 1 << 0,
+    SEX_SDL_MOD_KEYPAD = 1 << 1,
 };
 
 struct sex_sdl_event {
@@ -31,6 +38,8 @@ uint32_t *sex_sdl_window_pixels(uint64_t *len);
 void sex_sdl_window_size(int32_t *w, int32_t *h);
 void sex_sdl_window_present(int32_t w, int32_t h);
 void sex_sdl_window_title(const char *title);
+int32_t sex_sdl_window_set_fullscreen(int32_t on);
+int32_t sex_sdl_window_fullscreen(void);
 /* 1 and the event, or 0 when nothing is waiting. */
 int32_t sex_sdl_poll(struct sex_sdl_event *out);
 

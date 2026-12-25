@@ -83,7 +83,7 @@ pub use webfont_woff2::{
     MAX_WOFF_TABLES, WOFF1_MAGIC, WOFF2_MAGIC,
 };
 pub use ttf_parser::GlyphId;
-use raster::{div_round, Raster, FX};
+use raster::{div_round, FastDiv, Raster, FX};
 use ttf_parser::{Face, OutlineBuilder};
 
 /// `true` when the 25 static `include_bytes!` font blobs are compiled into this crate;
@@ -369,14 +369,46 @@ pub fn subtle_darkening(size: u32) -> i32 {
 /// (descenders and lowercase, x-height to cap height, above the caps) is scaled so
 /// its top lands on a whole pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct VMap { xh: i32, xh_to: i32, cap: i32, cap_to: i32 }
+struct VMap {
+    xh: i32,
+    xh_to: i32,
+    cap: i32,
+    cap_to: i32,
+    xh_div: FastDiv,
+    cap_xh_div: FastDiv,
+    cap_div: FastDiv,
+}
 
 impl VMap {
+    #[inline]
+    fn new(xh: i32, xh_to: i32, cap: i32, cap_to: i32) -> Self {
+        Self {
+            xh,
+            xh_to,
+            cap,
+            cap_to,
+            xh_div: FastDiv::new((xh as i64).max(1) as u64),
+            cap_xh_div: FastDiv::new((cap as i64 - xh as i64).max(1) as u64),
+            cap_div: FastDiv::new((cap as i64).max(1) as u64),
+        }
+    }
+
+    #[inline(always)]
     fn map(&self, y: i32) -> i32 {
-        let lerp = |v: i32, from: i32, to: i32| (v as i64 * to as i64 / from.max(1) as i64) as i32;
-        if y <= self.xh { lerp(y, self.xh, self.xh_to) }
-        else if y <= self.cap { self.xh_to + lerp(y - self.xh, self.cap - self.xh, self.cap_to - self.xh_to) }
-        else { self.cap_to + lerp(y - self.cap, self.cap, self.cap_to) }
+        if y <= self.xh {
+            self.xh_div.div_i64(y as i64 * self.xh_to as i64) as i32
+        } else if y <= self.cap {
+            self.xh_to
+                + self
+                    .cap_xh_div
+                    .div_i64((y as i64 - self.xh as i64) * (self.cap_to as i64 - self.xh_to as i64))
+                    as i32
+        } else {
+            self.cap_to
+                + self
+                    .cap_div
+                    .div_i64((y as i64 - self.cap as i64) * self.cap_to as i64) as i32
+        }
     }
 }
 
@@ -384,13 +416,20 @@ impl VMap {
 pub struct Font<'a> {
     face: Face<'a>,
     upem: i64,
+    upem_div: FastDiv,
+    upem4_div: FastDiv,
 }
 
 impl<'a> Font<'a> {
     pub fn new(data: &'a [u8]) -> Option<Self> {
         let face = Face::parse(data, 0).ok()?;
         let upem = face.units_per_em() as i64;
-        (upem > 0).then_some(Self { face, upem })
+        (upem > 0).then(|| Self {
+            face,
+            upem,
+            upem_div: FastDiv::new(upem as u64),
+            upem4_div: FastDiv::new((upem * 4) as u64),
+        })
     }
 
     /// The glyph for a scalar, or `None` when the font lacks it (rather than .notdef).
@@ -400,8 +439,10 @@ impl<'a> Font<'a> {
     }
 
     /// Font units to 1/256 pixel at `size` (1/64 pixel per em).
+    #[inline]
     fn fx(&self, units: i64, size: u32) -> i32 {
-        div_round(units * size as i64 * 4, self.upem) as i32
+        self.upem_div
+            .div_round_i64(units * size as i64 * 4, (self.upem >> 1) as u64) as i32
     }
 
     pub fn advance(&self, glyph: GlyphId, size: u32) -> i32 {
@@ -529,7 +570,7 @@ impl<'a> Font<'a> {
         let snap = |v: i32| (div_round(v as i64, FX as i64) as i32).max(1) * FX;
         let (xh, cap) = (self.fx(xh as i64, size), self.fx(cap as i64, size));
         let xh_to = snap(xh);
-        Some(VMap { xh, xh_to, cap, cap_to: snap(cap).max(xh_to + FX) })
+        Some(VMap::new(xh, xh_to, cap, snap(cap).max(xh_to + FX)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -538,7 +579,18 @@ impl<'a> Font<'a> {
         let smear = Self::smear(size, synth);
         // Copies a quarter pixel apart at most, so the smear stays solid.
         let copies = if smear > 0 { (smear / 64).clamp(1, 16) + 1 } else { 1 };
-        let mut pen = Pen { raster, font: self, size, x, baseline, slant: synth.slant, vmap, start: (0, 0), at: (0, 0) };
+        let mut pen = Pen {
+            raster,
+            size_i64: size as i64,
+            upem4_div: self.upem4_div,
+            half_upem2: (self.upem * 2) as u64,
+            x,
+            baseline,
+            slant: synth.slant,
+            vmap,
+            start: (0, 0),
+            at: (0, 0),
+        };
         for n in 0..copies {
             pen.x = x + if copies > 1 { smear * n / (copies - 1) } else { 0 };
             self.face.outline_glyph(glyph, &mut pen);
@@ -550,10 +602,11 @@ impl<'a> Font<'a> {
 }
 
 /// Outline callbacks in font units, converted at once to fixed-point pixels.
-struct Pen<'f, 'a, 'r> {
+struct Pen<'r> {
     raster: Raster<'r>,
-    font: &'f Font<'a>,
-    size: u32,
+    size_i64: i64,
+    upem4_div: FastDiv,
+    half_upem2: u64,
     x: i32,
     baseline: i32,
     /// Lean in 1/1024 per unit of height.
@@ -564,18 +617,26 @@ struct Pen<'f, 'a, 'r> {
     at: (i32, i32),
 }
 
-impl Pen<'_, '_, '_> {
+impl Pen<'_> {
+    #[inline(always)]
     fn point(&self, x: f32, y: f32) -> (i32, i32) {
         // Sixteenths of a font unit keep composite-glyph offsets exact enough.
-        let units = |v: f32| (v * 16.0 + if v < 0.0 { -0.5 } else { 0.5 }) as i64;
-        let scale = |v: f32| div_round(units(v) * self.size as i64 * 4, self.font.upem * 16) as i32;
-        let (sx, sy) = (scale(x), scale(y));
+        // Algebraic cancellation: `div_round(units * size * 4, upem * 16) == div_round(units * size, upem * 4)`.
+        let ux = (x * 16.0 + if x < 0.0 { -0.5 } else { 0.5 }) as i64;
+        let uy = (y * 16.0 + if y < 0.0 { -0.5 } else { 0.5 }) as i64;
+        let sx = self.upem4_div.div_round_i64(ux * self.size_i64, self.half_upem2) as i32;
+        let sy = self.upem4_div.div_round_i64(uy * self.size_i64, self.half_upem2) as i32;
         let sy = self.vmap.map_or(sy, |m| m.map(sy));
-        (self.x + sx + (sy as i64 * self.slant as i64 / 1024) as i32, self.baseline - sy)
+        let lean = if self.slant != 0 {
+            (sy as i64 * self.slant as i64 / 1024) as i32
+        } else {
+            0
+        };
+        (self.x + sx + lean, self.baseline - sy)
     }
 }
 
-impl OutlineBuilder for Pen<'_, '_, '_> {
+impl OutlineBuilder for Pen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         self.close();
         self.at = self.point(x, y);
