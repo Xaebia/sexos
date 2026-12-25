@@ -17,6 +17,7 @@
 //!
 //! Prints `[rayshouse.gate] ...` lines. Exit 0 all passed, 1 a gate failed, 10 no GPU.
 
+mod breakdown;
 mod probe;
 mod sun;
 #[cfg(target_os = "hermit")]
@@ -54,6 +55,17 @@ fn run() -> i32 {
         rd.is_hardware_accelerated(),
         t0.elapsed().as_millis()
     );
+
+    // Built with RH_MODE=breakdown: only measure where the frame's time goes.
+    if option_env!("RH_MODE") == Some("breakdown") {
+        let ok = breakdown::run(&rd);
+        println!(
+            "[rayshouse.breakdown] {} total_ms={}",
+            if ok { "PASS" } else { "FAIL" },
+            t0.elapsed().as_millis()
+        );
+        return if ok { 0 } else { 1 };
+    }
 
     let t = Instant::now();
     let probes_ok = probe::run(&rd);
