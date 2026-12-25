@@ -292,10 +292,81 @@ pub fn rle_decode_rgba(
     let expected_bytes = expected_pixels
         .checked_mul(4)
         .ok_or(SxrdError::LengthOverflow)?;
-    out.reserve(expected_bytes);
+    if expected_bytes > MAX_FRAME_BYTES {
+        return Err(SxrdError::FrameTooLarge(expected_bytes));
+    }
+    // Every RLE token takes at least 5 bytes on the wire and expands to at most 128 pixels (512 bytes).
+    let wire_cap = (encoded.len() / 5).saturating_mul(512);
+    let initial_cap = expected_bytes.min(wire_cap);
+    out.try_reserve(initial_cap)
+        .map_err(|_| SxrdError::LengthOverflow)?;
 
     let mut cursor = 0usize;
     let mut produced = 0usize;
+    if expected_bytes <= wire_cap {
+        // Valid-size fast path: allocate/resize once and fill via slice writes without per-token Vec checks.
+        out.resize(expected_bytes, 0);
+        let mut out_pos = 0usize;
+        while cursor < encoded.len() {
+            let ctrl = encoded[cursor];
+            cursor += 1;
+            let run = ((ctrl & 0x7F) as usize) + 1;
+            if produced
+                .checked_add(run)
+                .is_none_or(|n| n > expected_pixels)
+            {
+                out.clear();
+                return Err(SxrdError::CorruptRleStream);
+            }
+            let bytes = run * 4;
+            let dst = &mut out[out_pos..out_pos + bytes];
+            if (ctrl & 0x80) != 0 {
+                if encoded.len().saturating_sub(cursor) < 4 {
+                    out.clear();
+                    return Err(SxrdError::Truncated);
+                }
+                let px = [
+                    encoded[cursor],
+                    encoded[cursor + 1],
+                    encoded[cursor + 2],
+                    encoded[cursor + 3],
+                ];
+                cursor += 4;
+                if run <= 4 {
+                    for chunk in dst.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
+                    }
+                } else {
+                    let pat = [
+                        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
+                        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
+                    ];
+                    let mut chunks = dst.chunks_exact_mut(16);
+                    for chunk in chunks.by_ref() {
+                        chunk.copy_from_slice(&pat);
+                    }
+                    for chunk in chunks.into_remainder().chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
+                    }
+                }
+            } else {
+                if encoded.len().saturating_sub(cursor) < bytes {
+                    out.clear();
+                    return Err(SxrdError::Truncated);
+                }
+                dst.copy_from_slice(&encoded[cursor..cursor + bytes]);
+                cursor += bytes;
+            }
+            out_pos += bytes;
+            produced += run;
+        }
+        if produced != expected_pixels {
+            out.clear();
+            return Err(SxrdError::CorruptRleStream);
+        }
+        return Ok(());
+    }
+
     while cursor < encoded.len() {
         let ctrl = encoded[cursor];
         cursor += 1;
@@ -306,17 +377,28 @@ pub fn rle_decode_rgba(
         {
             return Err(SxrdError::CorruptRleStream);
         }
+        let bytes = run * 4;
+        if out.capacity() - out.len() < bytes {
+            out.try_reserve(bytes)
+                .map_err(|_| SxrdError::LengthOverflow)?;
+        }
         if (ctrl & 0x80) != 0 {
             if encoded.len().saturating_sub(cursor) < 4 {
                 return Err(SxrdError::Truncated);
             }
-            let px = &encoded[cursor..cursor + 4];
+            let px = [
+                encoded[cursor],
+                encoded[cursor + 1],
+                encoded[cursor + 2],
+                encoded[cursor + 3],
+            ];
             cursor += 4;
-            for _ in 0..run {
-                out.extend_from_slice(px);
+            let start = out.len();
+            out.resize(start + bytes, 0);
+            for chunk in out[start..start + bytes].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px);
             }
         } else {
-            let bytes = run * 4;
             if encoded.len().saturating_sub(cursor) < bytes {
                 return Err(SxrdError::Truncated);
             }
@@ -660,13 +742,28 @@ pub fn decode_damage_frame_with_blit(
     let h = height as usize;
     let tiles_x = w.div_ceil(ts);
     let tiles_y = h.div_ceil(ts);
+    let max_tiles = tiles_x
+        .checked_mul(tiles_y)
+        .ok_or(SxrdError::LengthOverflow)?;
+    let tile_count = header.tile_count as usize;
+    if tile_count > max_tiles {
+        return Err(SxrdError::TileOutOfBounds);
+    }
+    let remaining = wire.len().saturating_sub(DAMAGE_HEADER_LEN);
+    let needed_headers = tile_count
+        .checked_mul(TILE_RECORD_HEADER_LEN)
+        .ok_or(SxrdError::LengthOverflow)?;
+    if needed_headers > remaining {
+        return Err(SxrdError::Truncated);
+    }
+
     let keyframe = (header.flags & DISPLAY_FLAG_KEYFRAME) != 0;
     let sxui_overlay = (header.flags & DISPLAY_FLAG_SXUI_OVERLAY) != 0;
 
     let mut cursor = DAMAGE_HEADER_LEN;
-    let mut dirty_tiles = Vec::with_capacity(header.tile_count as usize);
+    let mut dirty_tiles = Vec::with_capacity(tile_count);
 
-    for _ in 0..header.tile_count {
+    for _ in 0..tile_count {
         if wire.len().saturating_sub(cursor) < TILE_RECORD_HEADER_LEN {
             return Err(SxrdError::Truncated);
         }
@@ -703,22 +800,38 @@ pub fn decode_damage_frame_with_blit(
         for row in 0..th {
             let dst_row = ((y0 + row) * w + x0) * 4;
             let row_bytes = tw * 4;
-            if keyframe {
-                target_rgba[dst_row..dst_row + row_bytes]
-                    .copy_from_slice(&scratch_tile[src_off..src_off + row_bytes]);
-            } else {
-                for b in 0..row_bytes {
-                    target_rgba[dst_row + b] ^= scratch_tile[src_off + b];
-                }
-            }
+            let src_row = &scratch_tile[src_off..src_off + row_bytes];
+            let dst_slice = &mut target_rgba[dst_row..dst_row + row_bytes];
             if let Some(fb_mut) = fb.as_deref_mut() {
                 let fb_row = (y0 + row) * w + x0;
-                for col in 0..tw {
-                    let off = dst_row + col * 4;
-                    let r = target_rgba[off] as u32;
-                    let g = target_rgba[off + 1] as u32;
-                    let b = target_rgba[off + 2] as u32;
-                    fb_mut.pixels[fb_row + col] = (r << 16) | (g << 8) | b;
+                let fb_slice = &mut fb_mut.pixels[fb_row..fb_row + tw];
+                if keyframe {
+                    dst_slice.copy_from_slice(src_row);
+                    for (s, p) in src_row.chunks_exact(4).zip(fb_slice.iter_mut()) {
+                        *p = ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32);
+                    }
+                } else {
+                    for ((d, s), p) in dst_slice
+                        .chunks_exact_mut(4)
+                        .zip(src_row.chunks_exact(4))
+                        .zip(fb_slice.iter_mut())
+                    {
+                        let r = d[0] ^ s[0];
+                        let g = d[1] ^ s[1];
+                        let b = d[2] ^ s[2];
+                        let a = d[3] ^ s[3];
+                        d[0] = r;
+                        d[1] = g;
+                        d[2] = b;
+                        d[3] = a;
+                        *p = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                    }
+                }
+            } else if keyframe {
+                dst_slice.copy_from_slice(src_row);
+            } else {
+                for (d, &s) in dst_slice.iter_mut().zip(src_row.iter()) {
+                    *d ^= s;
                 }
             }
             src_off += row_bytes;
@@ -1193,6 +1306,7 @@ pub enum SxrdEvent {
 pub struct SxrdClient {
     pub framing: SxrdFraming,
     input: Vec<u8>,
+    input_pos: usize,
     output: Vec<u8>,
     events: VecDeque<SxrdEvent>,
     rgba: Vec<u8>,
@@ -1210,6 +1324,7 @@ impl SxrdClient {
         Self {
             framing,
             input: Vec::new(),
+            input_pos: 0,
             output: Vec::new(),
             events: VecDeque::new(),
             rgba: Vec::new(),
@@ -1236,7 +1351,24 @@ impl SxrdClient {
 
     /// Appends received transport bytes to the internal receive buffer.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        } else if self.input_pos >= 4096 && self.input_pos >= self.input.len() - self.input_pos {
+            self.input.drain(..self.input_pos);
+            self.input_pos = 0;
+        }
         self.input.extend_from_slice(bytes);
+    }
+
+    fn compact_input(&mut self) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        } else if self.input_pos > 0 {
+            self.input.drain(..self.input_pos);
+            self.input_pos = 0;
+        }
     }
 
     /// Takes queued outbound `SXIN` bytes to transmit to the peer.
@@ -1337,46 +1469,59 @@ impl SxrdClient {
             if let Some(ev) = self.events.pop_front() {
                 return Ok(Some(ev));
             }
-            if self.input.len() < 4 {
+            let avail = &self.input[self.input_pos..];
+            if avail.len() < 4 {
+                self.compact_input();
                 return Ok(None);
             }
-            let magic = [self.input[0], self.input[1], self.input[2], self.input[3]];
+            let magic = [avail[0], avail[1], avail[2], avail[3]];
             if magic == *b"RFB " {
                 return Err(SxrdError::UnexpectedLegacyRfb);
             }
-            if magic == SXP_MAGIC {
-                let consumed = match self.step_sxp9()? {
+            let consumed = if magic == SXP_MAGIC {
+                match self.step_sxp9()? {
                     Some(n) => n,
-                    None => return Ok(None),
-                };
-                self.input.drain(..consumed);
+                    None => {
+                        self.compact_input();
+                        return Ok(None);
+                    }
+                }
             } else if magic == DISPLAY_MAGIC {
-                let consumed = match self.step_raw_sxrd()? {
+                match self.step_raw_sxrd()? {
                     Some(n) => n,
-                    None => return Ok(None),
-                };
-                self.input.drain(..consumed);
+                    None => {
+                        self.compact_input();
+                        return Ok(None);
+                    }
+                }
             } else {
                 return Err(SxrdError::InvalidMagic);
+            };
+            self.input_pos += consumed;
+            if self.input_pos == self.input.len() {
+                self.input.clear();
+                self.input_pos = 0;
             }
         }
     }
 
     fn step_sxp9(&mut self) -> Result<Option<usize>, SxrdError> {
-        if self.input.len() < SXP_HEADER_LEN {
+        let start = self.input_pos;
+        let rem = &self.input[start..];
+        if rem.len() < SXP_HEADER_LEN {
             return Ok(None);
         }
-        let hdr = Sxp9Header::decode(&self.input)?;
+        let hdr = Sxp9Header::decode(rem)?;
         let total = SXP_HEADER_LEN
             .checked_add(hdr.payload_len as usize)
             .ok_or(SxrdError::LengthOverflow)?;
-        if self.input.len() < total {
+        if rem.len() < total {
             return Ok(None);
         }
         // Take input temporarily so we can borrow payload cleanly without copying.
         let buf = core::mem::take(&mut self.input);
         let result = (|| -> Result<usize, SxrdError> {
-            let payload = &buf[SXP_HEADER_LEN..total];
+            let payload = &buf[start + SXP_HEADER_LEN..start + total];
             if hdr.compute_checksum(payload) != hdr.fnv1a_checksum {
                 return Err(SxrdError::ChecksumMismatch);
             }
@@ -1394,11 +1539,12 @@ impl SxrdClient {
     }
 
     fn step_raw_sxrd(&mut self) -> Result<Option<usize>, SxrdError> {
-        let Some(frame_len) = probe_raw_sxrd_frame_len(&self.input)? else {
+        let start = self.input_pos;
+        let Some(frame_len) = probe_raw_sxrd_frame_len(&self.input[start..])? else {
             return Ok(None);
         };
         let buf = core::mem::take(&mut self.input);
-        let result = self.apply_sxrd_payload(&buf[..frame_len]);
+        let result = self.apply_sxrd_payload(&buf[start..start + frame_len]);
         self.input = buf;
         result?;
         Ok(Some(frame_len))
@@ -1490,6 +1636,12 @@ pub fn probe_raw_sxrd_frame_len(buf: &[u8]) -> Result<Option<usize>, SxrdError> 
     let ts = header.tile_size.pixels();
     let tiles_x = (header.frame_width as usize).div_ceil(ts);
     let tiles_y = (header.frame_height as usize).div_ceil(ts);
+    let max_tiles = tiles_x
+        .checked_mul(tiles_y)
+        .ok_or(SxrdError::LengthOverflow)?;
+    if (header.tile_count as usize) > max_tiles {
+        return Err(SxrdError::TileOutOfBounds);
+    }
 
     let mut cursor = DAMAGE_HEADER_LEN;
     for _ in 0..header.tile_count {
