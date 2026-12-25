@@ -41,6 +41,7 @@ pub const FRAME_SIZE_ERROR: u32 = 6;
 pub const REFUSED_STREAM: u32 = 7;
 pub const CANCEL: u32 = 8;
 pub const COMPRESSION_ERROR: u32 = 9;
+pub const ENHANCE_YOUR_CALM: u32 = 11;
 
 /// What we tell the server: frames up to 64 KiB, 4 MiB per stream in flight and
 /// 16 MiB for the connection, header lists up to 256 KiB, no server push.
@@ -49,6 +50,11 @@ pub const OUR_STREAM_WINDOW: u32 = 4 << 20;
 pub const OUR_CONNECTION_WINDOW: u32 = 16 << 20;
 pub const HEADER_LIST_MAX: usize = 256 << 10;
 const DEFAULT_WINDOW: i64 = 65535;
+const MAX_FLOW_WINDOW: i64 = 0x7fff_ffff;
+const MAX_PENDING_PING_ACKS: usize = 64;
+const MAX_PENDING_SETTINGS_ACKS: usize = 64;
+const MAX_CONTINUATION_FRAMES: usize = 32;
+const MAX_HEADER_BLOCK_BYTES: usize = HEADER_LIST_MAX * 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -88,6 +94,13 @@ struct Stream {
 
 struct Pending { headers: Vec<u8>, stream: u32 }
 
+struct Continuation {
+    stream: u32,
+    end_stream: bool,
+    block: Vec<u8>,
+    frames: usize,
+}
+
 pub struct Client {
     out: Vec<u8>,
     input: Vec<u8>,
@@ -103,9 +116,12 @@ pub struct Client {
     peer_max_frame: usize,
     peer_initial_window: i64,
     peer_max_streams: usize,
-    /// A header block in pieces: stream, end-stream flag, bytes so far.
-    continuation: Option<(u32, bool, Vec<u8>)>,
+    /// A header block in pieces: stream, end-stream flag, bytes so far, frame count.
+    continuation: Option<Continuation>,
     going_away: Option<u32>,
+    peer_goaway: Option<(u32, u32)>,
+    pending_ping_acks: usize,
+    pending_settings_acks: usize,
     broken: Option<u32>,
     got_settings: bool,
 }
@@ -127,7 +143,8 @@ impl Client {
             out: Vec::new(), input: Vec::new(), events: VecDeque::new(), streams: BTreeMap::new(), queued: VecDeque::new(),
             next_stream: 1, decoder: hpack::Decoder::new(4096, HEADER_LIST_MAX), send_window: DEFAULT_WINDOW,
             recv_window: OUR_CONNECTION_WINDOW as i64, conn_unacked: 0, peer_max_frame: 16384, peer_initial_window: DEFAULT_WINDOW,
-            peer_max_streams: 100, continuation: None, going_away: None, broken: None, got_settings: false,
+            peer_max_streams: 100, continuation: None, going_away: None, peer_goaway: None,
+            pending_ping_acks: 0, pending_settings_acks: 0, broken: None, got_settings: false,
         };
         c.out.extend_from_slice(PREFACE);
         let mut s = Vec::new();
@@ -141,7 +158,11 @@ impl Client {
     }
 
     /// Bytes to send to the server now.
-    pub fn output(&mut self) -> Vec<u8> { core::mem::take(&mut self.out) }
+    pub fn output(&mut self) -> Vec<u8> {
+        self.pending_ping_acks = 0;
+        self.pending_settings_acks = 0;
+        core::mem::take(&mut self.out)
+    }
     pub fn has_output(&self) -> bool { !self.out.is_empty() }
     pub fn event(&mut self) -> Option<Event> { self.events.pop_front() }
     /// Streams open or waiting to open.
@@ -193,6 +214,7 @@ impl Client {
     }
 
     fn open_streams(&self) -> usize { self.streams.len() - self.queued.len() }
+    fn is_idle_stream(&self, stream: u32) -> bool { stream % 2 == 0 || stream >= self.next_stream }
 
     fn start_queued(&mut self) {
         while self.open_streams() < self.peer_max_streams {
@@ -289,21 +311,30 @@ impl Client {
         // The first frame from the server is its SETTINGS (section 3.4).
         if !self.got_settings && kind != SETTINGS { return Err(self.fail(PROTOCOL_ERROR)); }
         // Nothing may come between a header block's frames (section 6.10).
-        if let Some((s, _, _)) = &self.continuation { if kind != CONTINUATION || stream != *s { return Err(self.fail(PROTOCOL_ERROR)); } }
+        if let Some(c) = &self.continuation { if kind != CONTINUATION || stream != c.stream { return Err(self.fail(PROTOCOL_ERROR)); } }
         match kind {
             SETTINGS => {
                 if stream != 0 { return Err(self.fail(PROTOCOL_ERROR)); }
-                if flags & ACK != 0 { if !p.is_empty() { return Err(self.fail(FRAME_SIZE_ERROR)); } return Ok(()); }
+                if flags & ACK != 0 {
+                    if !self.got_settings { return Err(self.fail(PROTOCOL_ERROR)); }
+                    if !p.is_empty() { return Err(self.fail(FRAME_SIZE_ERROR)); }
+                    return Ok(());
+                }
                 if p.len() % 6 != 0 { return Err(self.fail(FRAME_SIZE_ERROR)); }
                 for s in p.chunks_exact(6) {
                     let v = u32::from_be_bytes([s[2], s[3], s[4], s[5]]);
                     match u16::from_be_bytes([s[0], s[1]]) {
                         3 => self.peer_max_streams = v as usize,
                         4 => {
-                            if v > 0x7fff_ffff { return Err(self.fail(FLOW_CONTROL_ERROR)); }
+                            if v > MAX_FLOW_WINDOW as u32 { return Err(self.fail(FLOW_CONTROL_ERROR)); }
                             let delta = v as i64 - self.peer_initial_window;
                             self.peer_initial_window = v as i64;
-                            for st in self.streams.values_mut() { st.send_window += delta; }
+                            for st in self.streams.values_mut() {
+                                match st.send_window.checked_add(delta).filter(|&w| w <= MAX_FLOW_WINDOW) {
+                                    Some(w) => st.send_window = w,
+                                    None => return Err(self.fail(FLOW_CONTROL_ERROR)),
+                                }
+                            }
                         }
                         5 => {
                             if !(16384..=16_777_215).contains(&v) { return Err(self.fail(PROTOCOL_ERROR)); }
@@ -313,63 +344,92 @@ impl Client {
                         _ => {}
                     }
                 }
+                if self.pending_settings_acks >= MAX_PENDING_SETTINGS_ACKS { return Err(self.fail(ENHANCE_YOUR_CALM)); }
+                self.pending_settings_acks += 1;
                 self.got_settings = true;
                 frame(&mut self.out, SETTINGS, ACK, 0, &[]);
             }
             PING => {
                 if stream != 0 { return Err(self.fail(PROTOCOL_ERROR)); }
                 if p.len() != 8 { return Err(self.fail(FRAME_SIZE_ERROR)); }
-                if flags & ACK == 0 { frame(&mut self.out, PING, ACK, 0, p); }
+                if flags & ACK == 0 {
+                    if self.pending_ping_acks >= MAX_PENDING_PING_ACKS { return Err(self.fail(ENHANCE_YOUR_CALM)); }
+                    self.pending_ping_acks += 1;
+                    frame(&mut self.out, PING, ACK, 0, p);
+                }
             }
             GOAWAY => {
+                if stream != 0 { return Err(self.fail(PROTOCOL_ERROR)); }
                 if p.len() < 8 { return Err(self.fail(FRAME_SIZE_ERROR)); }
                 let last = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
                 let code = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+                if let Some((prev_last, _)) = self.peer_goaway { if last > prev_last { return Err(self.fail(PROTOCOL_ERROR)); } }
+                let emit = self.peer_goaway != Some((last, code));
+                self.peer_goaway = Some((last, code));
                 self.going_away = Some(last);
                 // Streams above `last` were never processed: report them reset (refused).
                 let gone: Vec<u32> = self.streams.keys().copied().filter(|s| *s > last).collect();
                 for s in gone { self.streams.remove(&s); self.events.push_back(Event::Reset { stream: s, code: REFUSED_STREAM }); }
                 self.queued.clear();
-                self.events.push_back(Event::GoAway { last, code });
+                if emit { self.events.push_back(Event::GoAway { last, code }); }
             }
             WINDOW_UPDATE => {
                 if p.len() != 4 { return Err(self.fail(FRAME_SIZE_ERROR)); }
                 let n = (u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff) as i64;
                 if stream == 0 {
                     if n == 0 { return Err(self.fail(PROTOCOL_ERROR)); }
-                    self.send_window += n;
-                    if self.send_window > 0x7fff_ffff { return Err(self.fail(FLOW_CONTROL_ERROR)); }
+                    self.send_window = self.send_window.checked_add(n).filter(|&w| w <= MAX_FLOW_WINDOW).ok_or_else(|| self.fail(FLOW_CONTROL_ERROR))?;
+                } else if self.is_idle_stream(stream) {
+                    return Err(self.fail(PROTOCOL_ERROR));
                 } else if let Some(s) = self.streams.get_mut(&stream) {
-                    s.send_window += n;
                     if n == 0 { self.reset(stream, PROTOCOL_ERROR); }
-                    else if s.send_window > 0x7fff_ffff { self.reset(stream, FLOW_CONTROL_ERROR); }
+                    else if let Some(w) = s.send_window.checked_add(n).filter(|&w| w <= MAX_FLOW_WINDOW) { s.send_window = w; }
+                    else { self.reset(stream, FLOW_CONTROL_ERROR); }
                 }
             }
             RST_STREAM => {
-                if p.len() != 4 { return Err(self.fail(FRAME_SIZE_ERROR)); }
                 if stream == 0 { return Err(self.fail(PROTOCOL_ERROR)); }
+                if p.len() != 4 { return Err(self.fail(FRAME_SIZE_ERROR)); }
+                if self.is_idle_stream(stream) { return Err(self.fail(PROTOCOL_ERROR)); }
                 if self.streams.remove(&stream).is_some() {
                     self.events.push_back(Event::Reset { stream, code: u32::from_be_bytes([p[0], p[1], p[2], p[3]]) });
                 }
             }
             PUSH_PROMISE => return Err(self.fail(PROTOCOL_ERROR)), // we said ENABLE_PUSH=0
-            PRIORITY => if p.len() != 5 { self.reset(stream, FRAME_SIZE_ERROR); },
+            PRIORITY => {
+                if stream == 0 { return Err(self.fail(PROTOCOL_ERROR)); }
+                if p.len() != 5 { self.reset(stream, FRAME_SIZE_ERROR); }
+                else {
+                    let dep = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
+                    if dep == stream { self.reset(stream, PROTOCOL_ERROR); }
+                }
+            }
             HEADERS => {
-                if stream == 0 || stream % 2 == 0 { return Err(self.fail(PROTOCOL_ERROR)); }
+                if stream == 0 || self.is_idle_stream(stream) { return Err(self.fail(PROTOCOL_ERROR)); }
                 let mut body = unpad(flags, p).ok_or_else(|| self.fail(PROTOCOL_ERROR))?;
-                if flags & PRIORITY_FLAG != 0 { body = body.get(5..).ok_or_else(|| self.fail(FRAME_SIZE_ERROR))?; }
+                let mut self_dep = false;
+                if flags & PRIORITY_FLAG != 0 {
+                    let prio = body.get(..5).ok_or_else(|| self.fail(FRAME_SIZE_ERROR))?;
+                    let dep = u32::from_be_bytes([prio[0], prio[1], prio[2], prio[3]]) & 0x7fff_ffff;
+                    self_dep = dep == stream;
+                    body = &body[5..];
+                }
                 let block = body.to_vec();
+                if self_dep { self.reset(stream, PROTOCOL_ERROR); }
+                if block.len() > MAX_HEADER_BLOCK_BYTES { return Err(self.fail(PROTOCOL_ERROR)); }
                 if flags & END_HEADERS != 0 { self.header_block(stream, flags & END_STREAM != 0, &block)?; }
-                else { self.continuation = Some((stream, flags & END_STREAM != 0, block)); }
+                else { self.continuation = Some(Continuation { stream, end_stream: flags & END_STREAM != 0, block, frames: 0 }); }
             }
             CONTINUATION => {
-                let Some((s, end, mut block)) = self.continuation.take() else { return Err(self.fail(PROTOCOL_ERROR)) };
-                block.extend_from_slice(p);
-                if block.len() > HEADER_LIST_MAX * 2 { return Err(self.fail(PROTOCOL_ERROR)); }
-                if flags & END_HEADERS != 0 { self.header_block(s, end, &block)?; } else { self.continuation = Some((s, end, block)); }
+                let Some(mut c) = self.continuation.take() else { return Err(self.fail(PROTOCOL_ERROR)) };
+                c.frames += 1;
+                if c.frames > MAX_CONTINUATION_FRAMES { return Err(self.fail(ENHANCE_YOUR_CALM)); }
+                if c.block.len().checked_add(p.len()).is_none_or(|n| n > MAX_HEADER_BLOCK_BYTES) { return Err(self.fail(PROTOCOL_ERROR)); }
+                c.block.extend_from_slice(p);
+                if flags & END_HEADERS != 0 { self.header_block(c.stream, c.end_stream, &c.block)?; } else { self.continuation = Some(c); }
             }
             DATA => {
-                if stream == 0 { return Err(self.fail(PROTOCOL_ERROR)); }
+                if stream == 0 || self.is_idle_stream(stream) { return Err(self.fail(PROTOCOL_ERROR)); }
                 // The whole frame, padding included, counts against the windows.
                 self.recv_window -= p.len() as i64;
                 if self.recv_window < 0 { return Err(self.fail(FLOW_CONTROL_ERROR)); }
