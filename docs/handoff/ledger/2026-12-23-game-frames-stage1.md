@@ -16,3 +16,5 @@ GPU memory with Organza instead of the CPU copy into the window page.
 The CPU copy stays the fallback for every case Display does not answer COMPOSED.
 Unproven until the x17 run: the image bytes Organza reads match what cpu_map shows
 (blit buffer), Display's reply reaches WSI in time (20 ms), no tearing on image reuse.
+
+x17 v645 (after #1714): a program that ended while its window stayed kept its image in every frame, and PD53 refused each one (UNKNOWN_SOURCE, `image refused reason=no_program`). Display now turns images off for that program (`[display.organza] images off program=`) until its exit is acked: its window goes back to the page path, and its presents to the copy path. The stats line now also comes from full-screen frames (`full=`).

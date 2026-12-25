@@ -109,7 +109,7 @@ pub fn record_program_row(row: *mut u32, y: usize, from: usize, to: usize, src: 
 /// than the window page is stretched to the page's size by the same GPU copy
 /// (a game rendering below its window size gets upscaled for free).
 fn shown_image(owner_pd: u32, width: usize, height: usize) -> Option<Image> {
-    if !link::enabled() || !link::ready() || width == 0 || height == 0 { return None; }
+    if !link::enabled() || !link::ready() || width == 0 || height == 0 || no_image(owner_pd) { return None; }
     let i = unsafe { (*core::ptr::addr_of!(crate::VK_SWAPCHAINS)).shown_image(owner_pd) }?;
     let fits = i.width != 0 && i.height != 0 && (i.stride_bytes as u64) >= i.width as u64 * 4;
     // The engine steps the source in 32.32: keep the ratio well inside it.
@@ -117,6 +117,23 @@ fn shown_image(owner_pd: u32, width: usize, height: usize) -> Option<Image> {
     (fits && sane && i.stride_bytes % 64 == 0 && i.offset <= u32::MAX as u64)
         .then_some(Image { program: owner_pd, object: i.object, offset: i.offset, stride: i.stride_bytes,
             width: i.width, height: i.height })
+}
+
+/// Programs whose images PD53 refused (x17 v645: a program that ended while its window
+/// stayed): their windows go back to the page path, and their presents to the copy
+/// path, until the program's exit is acked (`forget`).
+static mut NO_IMAGE: [u32; 8] = [0; 8];
+fn no_image(pd: u32) -> bool { pd != 0 && unsafe { (*core::ptr::addr_of!(NO_IMAGE)).contains(&pd) } }
+fn refuse_images(sources: &[Source]) {
+    for s in sources {
+        let Some(i) = s.image else { continue };
+        if no_image(i.program) { continue; }
+        let list = unsafe { &mut *core::ptr::addr_of_mut!(NO_IMAGE) };
+        // Full: the oldest entry goes (its program is long gone or retries once).
+        list.rotate_right(1);
+        list[0] = i.program;
+        sex_pdx::serial_record!("[display.organza] images off program={}", i.program);
+    }
 }
 
 /// Whether Organza draws `owner_pd`'s presented image now: the present reply tells
@@ -173,8 +190,13 @@ pub fn finish(span: Option<u8>) {
     }
     f.runs.clear();
     f.fb = core::ptr::null_mut();
+    maybe_log();
+}
+
+/// The stats line every LOG_EVERY_MS of frames (windowed or full screen).
+fn maybe_log() {
     let s = unsafe { *core::ptr::addr_of!(STATS) };
-    let frames = s[S_GPU] + s[S_CPU];
+    let frames = s[S_GPU] + s[S_CPU] + s[S_FULL];
     let now = sex_pdx::get_ticks();
     if (frames == 1 && unsafe { LOGGED_AT } == 0) || now.saturating_sub(unsafe { LOGGED_TICK }) >= LOG_EVERY_MS {
         unsafe { LOGGED_AT = frames.max(1); LOGGED_TICK = now; }
@@ -208,6 +230,7 @@ pub fn fullscreen(fb: *mut u32, w: usize, h: usize, span: Option<u8>, owner_pd: 
     let pieces = [Piece { source: 0, dst: organza::Rect::new(0, 0, w as i32, h as i32), sx: 0, sy: 0 }];
     let gpu = link::submit(span, w, h, &sources, &pieces, Some((w as u16, h as u16)));
     stat(if gpu { S_FULL } else { S_CPU }, 1);
+    maybe_log();
     gpu
 }
 
@@ -243,7 +266,11 @@ fn check(f: &Frame) -> bool {
 pub fn stashed() -> Option<sex_pdx::PdxMessage> { if ON { link::stashed() } else { None } }
 
 /// `program`'s window is gone: the GPU service returns its page loans (before Display acks the exit).
-pub fn forget(program: u32) { if ON { link::forget(program); } }
+pub fn forget(program: u32) {
+    if !ON { return; }
+    unsafe { (*core::ptr::addr_of_mut!(NO_IMAGE)).iter_mut().filter(|p| **p == program).for_each(|p| *p = 0); }
+    link::forget(program);
+}
 
 /// The copy text_run would have made, for one run.
 fn cpu_copy(fb: *mut u32, w: usize, sources: &[Source], r: &Run) {
@@ -331,6 +358,7 @@ mod link {
                     Ok(answer) => {
                         sex_pdx::serial_record!("[display.organza] frame refused sequence={} answer={:#x}", sequence, answer);
                         if answer == organza::wire::GPU_LOST { pause("gpu_lost", answer); }
+                        if answer == organza::wire::UNKNOWN_SOURCE { super::refuse_images(sources); }
                     }
                     Err((why, detail)) => pause(why, detail),
                 }
