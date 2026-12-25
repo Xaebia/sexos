@@ -76,6 +76,7 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     swap(swapped, &mut z2, &mut z3);
     let mut out = [0u8; 32];
     fiat_25519_to_bytes(&mut out, &mul(&relax(&x2), &relax(&invert(&z2))));
+    crate::zeroize_bytes(&mut k);
     out
 }
 pub const BASE: [u8; 32] = { let mut b = [0u8; 32]; b[0] = 9; b };

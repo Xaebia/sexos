@@ -159,8 +159,8 @@ impl Shim {
         if dns.is_none() && self.on_link(dst) { return Egress::Pass; }
         // Off-link from an address that isn't ours: never around the tunnel (no leak).
         if ip[12..16] != self.settings.lan { self.stats.dropped += 1; return Egress::Dropped; }
-        let total = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
-        if total > self.settings.mtu as usize { self.stats.dropped += 1; return Egress::Dropped; }
+        let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        if total < h || total > ip.len() || total > self.settings.mtu as usize { self.stats.dropped += 1; return Egress::Dropped; }
         self.header = Some(frame[..ETH].try_into().unwrap());
         let mut packet = ip[..total].to_vec();
         let address = self.settings.address;
@@ -214,9 +214,15 @@ impl Shim {
         if ip[9] != 17 || ip[12..16] != self.settings.endpoint || ip[16..20] != self.settings.lan { return Ingress::Pass; }
         if l4_port(ip, h, 0) != Some(self.settings.endpoint_port) || l4_port(ip, h, 2) != Some(self.settings.listen_port) { return Ingress::Pass; }
         if u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 { return Ingress::Pass; }
-        let total = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
-        let udp_len = (u16::from_be_bytes([ip[h + 4], ip[h + 5]]) as usize).min(total.saturating_sub(h));
-        if udp_len < 8 { return Ingress::Consumed; }
+        let total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        if ip.len() < h + 8 || total < h + 8 || total > ip.len() { self.stats.refused += 1; return Ingress::Consumed; }
+        let udp_len = u16::from_be_bytes([ip[h + 4], ip[h + 5]]) as usize;
+        if udp_len < 8 || h + udp_len > total { self.stats.refused += 1; return Ingress::Consumed; }
+        let payload = &ip[h + 8..h + udp_len];
+        let received = match self.tunnel.receive(now, payload, fresh) {
+            Ok(r) => r,
+            Err(_) => { self.stats.refused += 1; return Ingress::Consumed; }
+        };
         if self.header.is_none() {
             let mut hd = [0u8; ETH];
             hd[..6].copy_from_slice(&frame[6..12]);
@@ -224,16 +230,14 @@ impl Shim {
             hd[12..].copy_from_slice(&[8, 0]);
             self.header = Some(hd);
         }
-        let payload = &ip[h + 8..h + udp_len];
-        match self.tunnel.receive(now, payload, fresh) {
-            Ok(Received::Packet(mut p)) => {
+        match received {
+            Received::Packet(mut p) => {
                 self.stats.received += 1;
                 self.stats.received_bytes += p.len() as u64;
-                if p.len() < 20 || p[0] >> 4 != 4 { return Ingress::Consumed; }
+                let Some(ph) = ipv4_header(&p) else { return Ingress::Consumed; };
                 if p[16..20] != self.settings.address { self.stats.refused += 1; return Ingress::Consumed; }
                 rewrite_addr(&mut p, 16, self.settings.lan);
                 if let Some(d) = self.settings.dns {
-                    let ph = ((p[0] & 15) as usize) * 4;
                     if p[12..16] == d && (p[9] == 17 || p[9] == 6) && l4_port(&p, ph, 0) == Some(53) {
                         let lan_dns = self.settings.lan_dns;
                         rewrite_addr(&mut p, 12, lan_dns);
@@ -247,13 +251,12 @@ impl Shim {
                 out.extend_from_slice(&p);
                 Ingress::Deliver(out)
             }
-            Ok(Received::Reply(msg)) => {
+            Received::Reply(msg) => {
                 self.push_udp(&msg);
                 if self.tunnel.up(now) { self.handshake_sent_at = None; self.flush(now); }
                 Ingress::Consumed
             }
-            Ok(Received::Keepalive) | Ok(Received::Cookie) => { if self.tunnel.up(now) { self.flush(now); } Ingress::Consumed }
-            Err(_) => { self.stats.refused += 1; Ingress::Consumed }
+            Received::Keepalive | Received::Cookie => { if self.tunnel.up(now) { self.flush(now); } Ingress::Consumed }
         }
     }
 
@@ -361,12 +364,14 @@ fn write16(p: &mut [u8], at: usize, v: u16) { p[at..at + 2].copy_from_slice(&v.t
 /// Replace the IPv4 address at `at` (12 source, 16 destination), keeping the IP and
 /// TCP/UDP checksums right.
 fn rewrite_addr(p: &mut [u8], at: usize, new: [u8; 4]) {
+    if p.len() < 20 || at + 4 > p.len() { return; }
+    let h = ((p[0] & 15) as usize) * 4;
+    if h < 20 || h > p.len() { return; }
     let old: [u8; 4] = p[at..at + 4].try_into().unwrap();
     if old == new { return; }
     p[at..at + 4].copy_from_slice(&new);
     let c = adjust(read16(p, 10), &old, &new);
     write16(p, 10, c);
-    let h = ((p[0] & 15) as usize) * 4;
     // Only the first fragment carries the L4 header (and its checksum).
     if read16(p, 6) & 0x1fff != 0 { return; }
     let at = match p[9] { 6 => h + 16, 17 => h + 6, _ => return };
@@ -380,8 +385,9 @@ fn rewrite_addr(p: &mut [u8], at: usize, new: [u8; 4]) {
 
 /// Lower a TCP SYN's MSS option to `mss`. True if it changed.
 fn clamp_mss(p: &mut [u8], mss: u16) -> bool {
+    if p.len() < 20 { return false; }
     let h = ((p[0] & 15) as usize) * 4;
-    if read16(p, 6) & 0x1fff != 0 || p.len() < h + 20 || p[h + 13] & 0x02 == 0 { return false; }
+    if h < 20 || read16(p, 6) & 0x1fff != 0 || p.len() < h + 20 || p[h + 13] & 0x02 == 0 { return false; }
     let off = ((p[h + 12] >> 4) as usize) * 4;
     if off < 20 || p.len() < h + off { return false; }
     let mut i = h + 20;
@@ -390,8 +396,8 @@ fn clamp_mss(p: &mut [u8], mss: u16) -> bool {
             0 => break,
             1 => i += 1,
             kind => {
-                let Some(&len) = p.get(i + 1) else { break };
-                let len = len as usize;
+                if i + 1 >= h + off { break; }
+                let len = p[i + 1] as usize;
                 if len < 2 || i + len > h + off { break; }
                 if kind == 2 && len == 4 {
                     let old = read16(p, i + 2);
@@ -599,5 +605,74 @@ mod tests {
         assert_eq!(shim.stats().handshakes, 1);
         let init = shim.take_out().unwrap();
         assert_eq!(&init[ETH + 12..ETH + 16], &[172, 20, 10, 5]);
+    }
+
+    #[test]
+    fn malformed_short_and_ip_option_frames_do_not_panic_or_poison_header() {
+        let (mut shim, _peer) = pair();
+        let mut r = rng(9);
+
+        // 1) Egress IPv4 with total_len = 0 (< 20): must drop cleanly without panicking in rewrite_addr.
+        let mut zero_total = packet(17, [192, 168, 1, 20], [8, 8, 8, 8], 1000, 2000, b"hi", None);
+        write16(&mut zero_total, 2, 0);
+        assert_eq!(shim.egress(0, 0, &frame(GW, ME, 0x0800, &zero_total), &mut r), Egress::Dropped);
+
+        // 2) Egress IPv4 with total_len = 10 (< IHL 20): must drop cleanly.
+        let mut short_total = packet(17, [192, 168, 1, 20], [8, 8, 8, 8], 1000, 2000, b"hi", None);
+        write16(&mut short_total, 2, 10);
+        assert_eq!(shim.egress(0, 0, &frame(GW, ME, 0x0800, &short_total), &mut r), Egress::Dropped);
+
+        // 3) Egress IPv4 with total_len > actual slice length (truncated): must drop cleanly.
+        let mut trunc_total = packet(17, [192, 168, 1, 20], [8, 8, 8, 8], 1000, 2000, b"hi", None);
+        write16(&mut trunc_total, 2, 500);
+        assert_eq!(shim.egress(0, 0, &frame(GW, ME, 0x0800, &trunc_total), &mut r), Egress::Dropped);
+
+        // 4) Ingress 42-byte Ethernet frame with IHL=6 (24-byte IP header + only 4 bytes of UDP):
+        // previously panicked indexing ip[h + 4..h + 6] out of bounds!
+        let s = settings();
+        let mut ip_opts = vec![0u8; 28];
+        ip_opts[0] = 0x46; // IHL = 6 -> 24 bytes
+        write16(&mut ip_opts, 2, 28);
+        ip_opts[9] = 17;
+        ip_opts[12..16].copy_from_slice(&s.endpoint);
+        ip_opts[16..20].copy_from_slice(&s.lan);
+        write16(&mut ip_opts, 24, s.endpoint_port);
+        write16(&mut ip_opts, 26, s.listen_port);
+        assert_eq!(shim.ingress(1, 0, &frame(ME, GW, 0x0800, &ip_opts), &mut r), Ingress::Consumed);
+
+        // 5) Ingress UDP with udp_len < 8 or exceeding IP total_len: must consume safely.
+        let mut bad_udp = vec![0u8; 28];
+        bad_udp[0] = 0x45;
+        write16(&mut bad_udp, 2, 28);
+        bad_udp[9] = 17;
+        bad_udp[12..16].copy_from_slice(&s.endpoint);
+        bad_udp[16..20].copy_from_slice(&s.lan);
+        write16(&mut bad_udp, 20, s.endpoint_port);
+        write16(&mut bad_udp, 22, s.listen_port);
+        write16(&mut bad_udp, 24, 4); // udp_len < 8
+        assert_eq!(shim.ingress(1, 0, &frame(ME, GW, 0x0800, &bad_udp), &mut r), Ingress::Consumed);
+        write16(&mut bad_udp, 24, 100); // udp_len > total - h
+        assert_eq!(shim.ingress(1, 0, &frame(ME, GW, 0x0800, &bad_udp), &mut r), Ingress::Consumed);
+
+        // 6) Unauthenticated ingress packet MUST NOT poison `shim.header` with attacker MAC.
+        let attacker_mac = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01];
+        let mut bogus = vec![0u8; 20 + 8 + 32];
+        bogus[0] = 0x45;
+        let bogus_len = bogus.len() as u16;
+        write16(&mut bogus, 2, bogus_len);
+        bogus[9] = 17;
+        bogus[12..16].copy_from_slice(&s.endpoint);
+        bogus[16..20].copy_from_slice(&s.lan);
+        write16(&mut bogus, 20, s.endpoint_port);
+        write16(&mut bogus, 22, s.listen_port);
+        write16(&mut bogus, 24, (8 + 32) as u16);
+        bogus[28] = 4; // bogus WG data packet
+        assert_eq!(shim.ingress(2, 0, &frame(ME, attacker_mac, 0x0800, &bogus), &mut r), Ingress::Consumed);
+        assert!(shim.header.is_none(), "unauthenticated ingress must not set gateway header");
+
+        // 7) Direct helper bounds safety on short slices.
+        let mut tiny = vec![0u8; 4];
+        rewrite_addr(&mut tiny, 12, [10, 0, 0, 1]);
+        assert!(!clamp_mss(&mut tiny, 1380));
     }
 }
