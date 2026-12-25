@@ -6126,10 +6126,10 @@ index 3169dea15f8433543da1219519580db7ef04a816..3c01b7e7ff945c9be8744e276db6d644
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e839a5918eb
+index 0000000000000000000000000000000000000000..f01e7e866d62c545132a6f4a0b07ab950bcc27ee
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.c
-@@ -0,0 +1,1666 @@
+@@ -0,0 +1,1907 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + *
@@ -6146,8 +6146,12 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +#include "nvk_nir_ray_tracing.h"
 +#include "bvh/nvk_bvh.h"
 +
++#include "vk_descriptor_set_layout.h"
++#include "vk_physical_device.h"
++#include "vk_pipeline_cache.h"
 +#include "vk_pipeline_layout.h"
 +#include "vk_shader.h"
++#include "util/blob.h"
 +#include "util/u_atomic.h"
 +
 +#include "vk_pipeline.h"
@@ -6159,6 +6163,169 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +
 +#include "util/simple_mtx.h"
 +
++/* Starts every ray tracing pipeline key, so that it can't equal the key of
++ * another kind of object in the same VkPipelineCache.
++ */
++static const char nvk_rt_shader_cache_key_tag[] = "nvk_rt_pipeline";
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops;
++
++static void
++nvk_rt_shader_init_cache_obj(struct vk_device *vk_dev,
++                             struct vk_shader *shader,
++                             const void *key_data,
++                             size_t key_size)
++{
++   assert(key_size == sizeof(blake3_hash));
++   memcpy(&shader->pipeline.cache_key, key_data, key_size);
++   vk_pipeline_cache_object_init(vk_dev, &shader->pipeline.cache_obj,
++                                 &nvk_rt_shader_cache_ops,
++                                 &shader->pipeline.cache_key,
++                                 key_size);
++}
++
++static bool
++nvk_rt_shader_cache_serialize(struct vk_pipeline_cache_object *object,
++                              struct blob *blob)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   return shader->ops->serialize(shader->base.device, shader, blob);
++}
++
++static struct vk_pipeline_cache_object *
++nvk_rt_shader_cache_deserialize(struct vk_pipeline_cache *cache,
++                                const void *key_data,
++                                size_t key_size,
++                                struct blob_reader *blob)
++{
++   struct vk_device *vk_dev = cache->base.device;
++   const struct vk_device_shader_ops *ops = vk_dev->shader_ops;
++   const uint32_t version = vk_dev->physical->properties.shaderBinaryVersion;
++
++   struct vk_shader *shader = NULL;
++   VkResult result = ops->deserialize(vk_dev, blob, version,
++                                      &vk_dev->alloc, &shader);
++   if (result != VK_SUCCESS)
++      return NULL;
++
++   nvk_rt_shader_init_cache_obj(vk_dev, shader, key_data, key_size);
++   return &shader->pipeline.cache_obj;
++}
++
++static void
++nvk_rt_shader_cache_destroy(struct vk_device *vk_dev,
++                            struct vk_pipeline_cache_object *object)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   assert(shader->base.device == vk_dev);
++   vk_shader_destroy(vk_dev, shader, &vk_dev->alloc);
++}
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops = {
++   .serialize = nvk_rt_shader_cache_serialize,
++   .deserialize = nvk_rt_shader_cache_deserialize,
++   .destroy = nvk_rt_shader_cache_destroy,
++};
++
++static void
++nvk_rt_hash_stage(struct nvk_device *dev,
++                  VkPipelineCreateFlags2KHR flags,
++                  const void *pipeline_pNext,
++                  const VkPipelineShaderStageCreateInfo *stage_info,
++                  blake3_hash blake3_out)
++{
++   struct vk_pipeline_robustness_state rs;
++   vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &rs, pipeline_pNext,
++                                     stage_info->pNext);
++
++   blake3_hash base_blake3;
++   vk_pipeline_hash_shader_stage(flags, stage_info, &rs, base_blake3);
++
++   struct mesa_blake3 ctx;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, base_blake3, sizeof(base_blake3));
++   const uint8_t null_ubo = rs.null_uniform_buffer_descriptor;
++   const uint8_t null_ssbo = rs.null_storage_buffer_descriptor;
++   _mesa_blake3_update(&ctx, &null_ubo, sizeof(null_ubo));
++   _mesa_blake3_update(&ctx, &null_ssbo, sizeof(null_ssbo));
++   _mesa_blake3_final(&ctx, blake3_out);
++}
++
++static void
++nvk_rt_hash_pipeline_key(const struct nvk_rt_pipeline *pipeline,
++                         const VkRayTracingPipelineCreateInfoKHR *create_info,
++                         VkPipelineCreateFlags2KHR flags,
++                         blake3_hash key_out)
++{
++   struct nvk_device *dev = pipeline->device;
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   struct mesa_blake3 ctx;
++
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, nvk_rt_shader_cache_key_tag,
++                       sizeof(nvk_rt_shader_cache_key_tag));
++
++   _mesa_blake3_update(&ctx, pdev->vk.properties.pipelineCacheUUID,
++                       sizeof(pdev->vk.properties.pipelineCacheUUID));
++   _mesa_blake3_update(&ctx, &pdev->vk.properties.shaderBinaryVersion,
++                       sizeof(pdev->vk.properties.shaderBinaryVersion));
++
++   /* These two say what to do without a finished pipeline, not what is in it. */
++   const VkPipelineCreateFlags2KHR relevant_flags =
++      flags & ~(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR |
++                VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR);
++   _mesa_blake3_update(&ctx, &relevant_flags, sizeof(relevant_flags));
++
++   const uint32_t max_recursion = create_info->maxPipelineRayRecursionDepth;
++   _mesa_blake3_update(&ctx, &max_recursion, sizeof(max_recursion));
++
++   const struct vk_pipeline_layout *layout = pipeline->layout;
++   _mesa_blake3_update(&ctx, &layout->set_count, sizeof(layout->set_count));
++   for (uint32_t i = 0; i < layout->set_count; i++) {
++      const uint8_t present = layout->set_layouts[i] != NULL;
++      _mesa_blake3_update(&ctx, &present, sizeof(present));
++      if (present) {
++         _mesa_blake3_update(&ctx, layout->set_layouts[i]->blake3,
++                             sizeof(layout->set_layouts[i]->blake3));
++      }
++   }
++
++   _mesa_blake3_update(&ctx, &pipeline->rt.stage_count,
++                       sizeof(pipeline->rt.stage_count));
++   for (uint32_t i = 0; i < create_info->stageCount; i++) {
++      blake3_hash stage_blake3;
++      nvk_rt_hash_stage(dev, flags, create_info->pNext,
++                        create_info->pStages + i, stage_blake3);
++      _mesa_blake3_update(&ctx, stage_blake3, sizeof(stage_blake3));
++   }
++   if (create_info->pLibraryInfo) {
++      for (uint32_t i = 0; i < create_info->pLibraryInfo->libraryCount; i++) {
++         VK_FROM_HANDLE(vk_pipeline, vk_library,
++                        create_info->pLibraryInfo->pLibraries[i]);
++         struct nvk_rt_pipeline *library =
++            container_of(vk_library, struct nvk_rt_pipeline, base);
++         for (uint32_t j = 0; j < library->rt.stage_count; j++) {
++            _mesa_blake3_update(&ctx, library->rt.stages[j]->blake3,
++                                sizeof(library->rt.stages[j]->blake3));
++         }
++      }
++   }
++
++   _mesa_blake3_update(&ctx, &pipeline->rt.group_count,
++                       sizeof(pipeline->rt.group_count));
++   for (uint32_t i = 0; i < pipeline->rt.group_count; i++) {
++      const struct nvk_rt_group *g = pipeline->rt.groups + i;
++      _mesa_blake3_update(&ctx, &g->handle.index, sizeof(g->handle.index));
++      _mesa_blake3_update(&ctx, &g->recursive_index, sizeof(g->recursive_index));
++      _mesa_blake3_update(&ctx, &g->ahit_index, sizeof(g->ahit_index));
++      _mesa_blake3_update(&ctx, &g->isec_index, sizeof(g->isec_index));
++   }
++
++   _mesa_blake3_final(&ctx, key_out);
++}
++
 +/* Group handle values: unique per process, never 0 (an unset SBT entry). */
 +static uint32_t nvk_rt_group_handle_alloc;
 +
@@ -6166,6 +6333,15 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +nvk_rt_init_ray_tracing_groups(struct nvk_rt_pipeline *pipeline,
 +                            const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
++   /* Self-contained pipelines assign deterministic 1-based handles so
++    * identical pipelines hit the cache across creations and processes.
++    * Libraries and pipelines linking them keep globally unique handles.
++    */
++   const bool local_handles =
++      !(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
++      (create_info->pLibraryInfo == NULL ||
++       create_info->pLibraryInfo->libraryCount == 0);
++
 +   uint32_t i = 0;
 +   for (; i < create_info->groupCount; i++) {
 +      const VkRayTracingShaderGroupCreateInfoKHR *group_info = create_info->pGroups + i;
@@ -6204,7 +6380,8 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +         UNREACHABLE("Unimplemented VkRayTracingShaderGroupTypeKHR");
 +      }
 +
-+      dst->handle.index = p_atomic_inc_return(&nvk_rt_group_handle_alloc);
++      dst->handle.index = local_handles ? (i + 1) :
++                          p_atomic_inc_return(&nvk_rt_group_handle_alloc);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -6385,6 +6562,9 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +         ralloc_free(nir);
 +         return result;
 +      }
++      nvk_rt_hash_stage(pipeline->device, pipeline->base.flags,
++                        create_info->pNext, create_info->pStages + i,
++                        pipeline->rt.stages[i]->blake3);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -7338,8 +7518,9 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +
 +static VkResult
 +nvk_rt_compile_ray_tracing_pipeline(struct nvk_rt_pipeline *pipeline,
-+                                    const VkRayTracingPipelineCreateInfoKHR *create_info,
-+                                    const VkAllocationCallbacks *alloc)
++                                    struct vk_pipeline_cache *cache,
++                                    const blake3_hash cache_key,
++                                    const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
 +   struct nvk_device *dev = pipeline->device;
 +   struct nvk_physical_device *pdev =
@@ -7443,8 +7624,7 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +      MAX2(0, (int)create_info->maxPipelineRayRecursionDepth - 1) * MAX2(compiler.chit_size, compiler.miss_size) +
 +      NVK_RT_CALLABLE_LEVELS * compiler.callable_size;
 +
-+   if (pipeline->layout == NULL)
-+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++   assert(pipeline->layout != NULL);
 +
 +   const VkPushConstantRange push_range = {
 +      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -7463,7 +7643,27 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +      .push_constant_ranges = &push_range,
 +   };
 +
-+   return nvk_compile_preprocessed_nir(dev, &info, alloc, &pipeline->shader);
++   /* The cache may keep the shader longer than the pipeline, so it comes from
++    * the device's allocator, not from the application's.
++    */
++   struct nvk_shader *nvk_shader = NULL;
++   VkResult result = nvk_compile_preprocessed_nir(dev, &info, &dev->vk.alloc,
++                                                  &nvk_shader);
++   if (result != VK_SUCCESS)
++      return result;
++
++   nvk_rt_shader_init_cache_obj(&dev->vk, &nvk_shader->vk, cache_key,
++                                sizeof(blake3_hash));
++
++   struct vk_pipeline_cache_object *cache_obj =
++      &nvk_shader->vk.pipeline.cache_obj;
++   if (cache != NULL)
++      cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
++
++   struct vk_shader *shader =
++      container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
++   pipeline->shader = container_of(shader, struct nvk_shader, vk);
++   return VK_SUCCESS;
 +}
 +
 +static void
@@ -7482,7 +7682,7 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +   free(pipeline->rt.groups);
 +
 +   if (pipeline->shader)
-+      vk_shader_destroy(vk_dev, &pipeline->shader->vk, alloc);
++      vk_pipeline_cache_object_unref(vk_dev, &pipeline->shader->vk.pipeline.cache_obj);
 +
 +   if (pipeline->layout)
 +      vk_pipeline_layout_unref(vk_dev, pipeline->layout);
@@ -7585,6 +7785,7 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +
 +static VkResult
 +nvk_rt_create_ray_tracing_pipeline(struct nvk_device *dev,
++                                   struct vk_pipeline_cache *cache,
 +                                   const VkAllocationCallbacks *allocator,
 +                                   const VkRayTracingPipelineCreateInfoKHR *create_info,
 +                                   VkPipeline *out_pipeline)
@@ -7623,9 +7824,47 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +      }
 +   }
 +
-+   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   const bool is_library = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
++
 +   pipeline->rt.groups = calloc(MAX2(pipeline->rt.group_count, 1), sizeof(struct nvk_rt_group));
-+   if (!pipeline->rt.stages || !pipeline->rt.groups) {
++   if (!pipeline->rt.groups) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail;
++   }
++
++   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
++
++   blake3_hash cache_key = {0};
++   if (!is_library) {
++      if (pipeline->layout == NULL) {
++         result = vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++         goto fail;
++      }
++
++      nvk_rt_hash_pipeline_key(pipeline, create_info, flags, cache_key);
++      if (cache != NULL) {
++         bool cache_hit = false;
++         struct vk_pipeline_cache_object *cache_obj =
++            vk_pipeline_cache_lookup_object(cache, cache_key, sizeof(cache_key),
++                                            &nvk_rt_shader_cache_ops, &cache_hit);
++         if (cache_obj != NULL) {
++            struct vk_shader *vk_shader =
++               container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
++            pipeline->shader = container_of(vk_shader, struct nvk_shader, vk);
++            pipeline->rt.stage_count = 0;
++            *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
++            return VK_SUCCESS;
++         }
++      }
++
++      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
++         result = VK_PIPELINE_COMPILE_REQUIRED;
++         goto fail;
++      }
++   }
++
++   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   if (!pipeline->rt.stages) {
 +      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 +      goto fail;
 +   }
@@ -7634,11 +7873,9 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +   if (result != VK_SUCCESS)
 +      goto fail;
 +
-+   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
-+
-+   if (!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
-+      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, create_info,
-+                                                   allocator != NULL ? allocator : &dev->vk.alloc);
++   if (!is_library) {
++      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, cache, cache_key,
++                                                   create_info);
 +      if (result != VK_SUCCESS)
 +         goto fail;
 +   }
@@ -7663,12 +7900,16 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +   VkPipeline *pPipelines)
 +{
 +   VK_FROM_HANDLE(nvk_device, dev, _device);
++   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
 +   VkResult result = VK_SUCCESS;
++
++   if (cache == NULL && dev->vk.mem_cache != NULL)
++      cache = dev->vk.mem_cache;
 +
 +   uint32_t i = 0;
 +   for (; i < createInfoCount; i++) {
 +      VkResult tmp_result = nvk_rt_create_ray_tracing_pipeline(
-+         dev, pAllocator, pCreateInfos + i, pPipelines + i);
++         dev, cache, pAllocator, pCreateInfos + i, pPipelines + i);
 +
 +      if (tmp_result != VK_SUCCESS) {
 +         result = tmp_result;
@@ -7798,10 +8039,10 @@ index 0000000000000000000000000000000000000000..7225ef16968879c1b8d158c94e659e83
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.h b/src/nouveau/vulkan/nvk_rt_pipeline.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a50b8e17a4bd28c2e68a3cb3d53014480eb257a6
+index 0000000000000000000000000000000000000000..e24aa86d4b610bdbf8fadf52b439a05e15a32de4
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + * Copyright © 2026 SexOS contributors
@@ -7815,6 +8056,7 @@ index 0000000000000000000000000000000000000000..a50b8e17a4bd28c2e68a3cb3d5301448
 +#include "vk_pipeline.h"
 +
 +#include "nir.h"
++#include "util/mesa-blake3.h"
 +#include "util/u_atomic.h"
 +
 +/* VK_KHR_ray_tracing_pipeline, in software on top of the ray query BVH
@@ -7851,6 +8093,7 @@ index 0000000000000000000000000000000000000000..a50b8e17a4bd28c2e68a3cb3d5301448
 +struct nvk_rt_pipeline_nir {
 +   int ref;
 +   nir_shader *nir;
++   blake3_hash blake3;
 +};
 +
 +static inline struct nvk_rt_pipeline_nir *
