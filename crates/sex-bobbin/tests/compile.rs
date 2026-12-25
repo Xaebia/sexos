@@ -376,6 +376,7 @@ fn shader_language_kernels_compile() {
         ("ray_closest", s::ray_closest()),
         ("ray_speed", s::ray_speed()),
         ("copy_words", s::copy_words()),
+        ("texture_speed", s::texture_speed()),
         ("ray_slots", s::ray_slots()),
         ("texture_formats", s::texture_formats()),
     ];

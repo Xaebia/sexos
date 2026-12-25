@@ -28,3 +28,16 @@
   | sky rays a second | 240 M | 270 M | 316 M | 5,970 M |
   | scattered rays, first hit | 56 M | 205 M | 78 M | 4,650 M |
   | scattered rays, nearest hit | 44 M | 163 M | 64 M | 3,740 M |
+
+- Textures, linear images, drawing targets and shader code follow the scenes into VRAM; models
+  go there with `create_local_buffer`. `write_level` and `read_level` move a whole level at
+  once. `place_check` times both places (x17 v646, 55 of 55, three rounds by turns):
+
+  | | main memory | VRAM |
+  |---|---|---|
+  | 16.8 M filtered samples at random places of a 1024 x 1024 texture | 304.5 ms | 0.67 ms |
+  | 32,768 triangles with depth, 1024 x 1024 | 3.59 ms | 0.072 ms |
+
+  Random places are the worst case for main memory; neighbouring ones hit the caches more.
+- Zebra had all but its code in VRAM already. With the code there too: 31.4 instead of 30.9
+  tokens a second (three runs each by turns), same text as far as the log shows it.

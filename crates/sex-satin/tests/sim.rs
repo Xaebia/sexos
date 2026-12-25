@@ -2225,30 +2225,31 @@ fn ray_queries_find_what_the_cpu_finds() {
     }
 }
 
-/// Memory the CPU cannot reach: any word goes there and back, and scenes live there.
+/// Memory the CPU cannot reach: any word goes there and back, and textures, scenes
+/// and code live there.
 #[test]
-fn the_gpus_own_memory_holds_scenes() {
-    /// The simulator's queue, but for a CPU that sees only the lower 6 MiB.
+fn the_gpus_own_memory_holds_all_but_what_the_cpu_changes() {
+    /// The simulator's queue, but for a CPU that sees only the lower 3 MiB.
     struct Far(SimQueue);
     impl sex_satin::device::Queue for Far {
         fn write(&mut self, va: u64, words: &[u32]) {
-            assert!(va + 4 * words.len() as u64 <= VA + (6 << 20), "the CPU wrote to {va:#x}");
+            assert!(va + 4 * words.len() as u64 <= VA + (3 << 20), "the CPU wrote to {va:#x}");
             self.0.write(va, words)
         }
         fn read(&mut self, va: u64, out: &mut [u32]) {
-            assert!(va + 4 * out.len() as u64 <= VA + (6 << 20), "the CPU read {va:#x}");
+            assert!(va + 4 * out.len() as u64 <= VA + (3 << 20), "the CPU read {va:#x}");
             self.0.read(va, out)
         }
         fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
             self.0.execute(va, words)
         }
     }
-    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
-    let mut dev = sex_satin::device::Device::new(Far(SimQueue(Gpu::new())), VA, 6 << 20, setup).unwrap();
-    dev.add_local(VA + (7 << 20), 1 << 20).unwrap();
+    let setup = push::ComputeSetup { local_memory: VA + (3 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(Far(SimQueue(Gpu::new())), VA, 3 << 20, setup).unwrap();
+    dev.add_local(VA + (4 << 20), 4 << 20).unwrap();
     let used = dev.used();
     let b = dev.create_local_buffer(400).unwrap();
-    assert!(b.va >= VA + (7 << 20));
+    assert!(b.va >= VA + (4 << 20));
     dev.write(&b, 0, &[7; 100]).unwrap();
     dev.write(&b, 3, &[1, 2, 3, 4, 5, 6]).unwrap();
     let mut back = [0; 9];
@@ -2257,14 +2258,40 @@ fn the_gpus_own_memory_holds_scenes() {
     dev.destroy_buffer(b).unwrap();
     assert_eq!(dev.used(), used);
     // What does not fit goes where it went before.
-    let big = dev.create_local_buffer(2 << 20).unwrap();
-    assert!(big.va < VA + (6 << 20));
-    dev.destroy_buffer(big).unwrap();
+    let most = dev.create_local_buffer(3 << 20).unwrap();
+    let more = dev.create_local_buffer(2 << 20).unwrap();
+    assert!(more.va < VA + (3 << 20));
+    dev.destroy_buffer(most).unwrap();
+    dev.destroy_buffer(more).unwrap();
     for on_cores in [false, true] {
         let wrong = sex_satin::rays_check::run(&mut dev, on_cores).unwrap();
         assert_eq!((wrong.rays, wrong.leaks), (0, 0), "{:?}", wrong.first);
     }
-    assert_eq!(dev.used(), used);
+    assert_eq!(sex_satin::image_check::run(&mut dev), Ok(0));
+    let wrong = sex_satin::texture_check::run(&mut dev).unwrap();
+    assert!(wrong.none() && wrong.rounded == 0, "{wrong:?}");
+    assert!(sex_satin::texture_check::run_atomics(&mut dev).unwrap().none());
+    let wrong = sex_satin::draw_check::run(&mut dev).unwrap();
+    assert_eq!(wrong, Default::default());
+}
+
+/// What `place_check` times gives the same picture wherever the texture and the model lie.
+#[test]
+fn textures_and_models_are_the_same_in_either_memory() {
+    let setup = push::ComputeSetup { local_memory: VA + (3 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let [host, own] = [false, true].map(|own| {
+        let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 3 << 20, setup).unwrap();
+        if own {
+            dev.add_local(VA + (4 << 20), 4 << 20).unwrap();
+        }
+        let used = dev.used();
+        let sums = (sex_satin::place_check::textures(&mut dev, 32).unwrap().1, sex_satin::place_check::model(&mut dev, 32, 8).unwrap().1);
+        // The first image brings the header and sampler pools.
+        assert!(dev.used() - used <= 1 << 20);
+        sums
+    });
+    assert_eq!(host, own);
+    assert!(host.0 != 0 && host.1 != 0);
 }
 
 /// The rays that time the GPU hit the same things in software and on the cores.

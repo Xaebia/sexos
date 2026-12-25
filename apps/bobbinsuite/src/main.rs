@@ -459,7 +459,7 @@ impl Gpu {
             Ok(at)
         });
         gpu.own = call(v3::Call::VramAlloc { epoch, pages: LOCAL_AREA_PAGES }).and_then(|object| {
-            let bind = ring::Record { op: ring::OP_BIND, flags: 0, w: [OWN_VA, object, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
+            let bind = ring::Record { op: ring::OP_BIND, flags: PTE_KIND, w: [OWN_VA, object, 0, LOCAL_AREA_BYTES, 0, 0, 0] };
             gpu.run(1, &[bind, seal(OWN_POINT)], OWN_POINT).map(|_| ())
         });
         Ok(gpu)
@@ -984,7 +984,46 @@ pub extern "C" fn _start() -> ! {
         ok
     };
     if cores_ok { passed += 1; }
-    let total = cases.len() + 9 - skipped;
+    // Textures, drawing and shader code in the RTX's own memory: the same checks, then what
+    // it gains, by turns.
+    let own_ok = {
+        let t0 = sex_pdx::get_ticks();
+        let own = gpu.own;
+        let mut fine = own.is_ok();
+        let mut check = |name: &str, good: bool, why: &str| {
+            sex_pdx::serial_record!("[bobbinsuite] own_memory check={} good={} error={}", name, good, why);
+            fine &= good && why == "none";
+        };
+        if own.is_ok() {
+            let put = |dev: &mut Device<&mut V3Queue>| dev.add_local(OWN_VA, LOCAL_AREA_BYTES);
+            let (n, why) = on_device(&mut gpu, "satin_own_memory", LOCAL_AREA_BYTES, |dev| { put(dev)?; sex_satin::image_check::run(dev) });
+            check("images", n == 0, why);
+            let (good, why) = on_device(&mut gpu, "satin_own_memory", LOCAL_AREA_BYTES, |dev| { put(dev)?; Ok(sex_satin::texture_check::run(dev)?.none()) });
+            check("textures", good, why);
+            let (good, why) = on_device(&mut gpu, "satin_own_memory", LOCAL_AREA_BYTES, |dev| { put(dev)?; Ok(sex_satin::texture_check::run_atomics(dev)?.none()) });
+            check("atomics", good, why);
+            let (good, why) = on_device(&mut gpu, "satin_own_memory", LOCAL_AREA_BYTES, |dev| { put(dev)?; Ok(sex_satin::draw_check::run(dev)? == Default::default()) });
+            check("triangles", good, why);
+            let mut sums = [None; 2];
+            for round in 0..3 {
+                for own in [false, true] {
+                    for (k, name) in ["texture", "model"].iter().enumerate() {
+                        let ((ns, sum), why) = on_device(&mut gpu, "satin_own_memory", LOCAL_AREA_BYTES, |dev| {
+                            if own { put(dev)?; }
+                            if k == 0 { sex_satin::place_check::textures(dev, 1024) } else { sex_satin::place_check::model(dev, 1024, 128) }
+                        });
+                        let same = *sums[k].get_or_insert(sum) == sum;
+                        sex_pdx::serial_record!("[bobbinsuite] own_memory round={} own={} {} us={} sum={:#x} same={} error={}", round, own, name, ns / 1000, sum, same, why);
+                        fine &= same && why == "none";
+                    }
+                }
+            }
+        }
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_own_memory result={} own={:?} ms={}", if fine { "pass" } else { "fail" }, own, sex_pdx::get_ticks().saturating_sub(t0));
+        fine
+    };
+    if own_ok { passed += 1; }
+    let total = cases.len() + 10 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

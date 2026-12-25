@@ -1183,6 +1183,8 @@ built! {
     ray_picture,
     /// Words from one buffer to another.
     copy_words,
+    /// Texture samples and little else, to time them.
+    texture_speed,
     /// Rays and little else, to time them.
     ray_speed,
     /// Gradients of 3D and cube textures, offsets chosen at run time.
