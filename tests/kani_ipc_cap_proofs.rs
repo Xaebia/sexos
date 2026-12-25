@@ -93,6 +93,11 @@ pub mod cap_table {
     }
 
     impl<const SLOTS: usize> CapTable<SLOTS> {
+        const ASSERT_SLOTS_FIT_U16: () = assert!(
+            SLOTS <= (u16::MAX as usize) + 1,
+            "CapTable slot count must fit in u16"
+        );
+
         /// Create a new table using the full `u32::MAX` generation space.
         pub const fn new() -> Self {
             Self::with_max_gen(u32::MAX)
@@ -101,6 +106,7 @@ pub mod cap_table {
         /// Create a new table with an explicit saturation bound `max_gen >= 1`.
         /// Panics if `max_gen == 0` because generation `0` is never valid.
         pub const fn with_max_gen(max_gen: u32) -> Self {
+            let () = Self::ASSERT_SLOTS_FIT_U16;
             assert!(max_gen >= 1, "max_gen must be >= 1");
             Self {
                 slots: [SlotState::Free { next_gen: 1 }; SLOTS],
@@ -352,7 +358,10 @@ pub mod ipc_spsc {
             CAP > 0 && (CAP & (CAP - 1)) == 0,
             "IpcSpscRing capacity must be a non-zero power of two"
         );
-        const MASK: u64 = (CAP as u64) - 1;
+        const MASK: u64 = {
+            let () = Self::ASSERT_POWER_OF_TWO;
+            (CAP as u64) - 1
+        };
 
         /// Construct an empty ring starting at cursor `0`.
         pub const fn new() -> Self {
