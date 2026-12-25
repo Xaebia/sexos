@@ -379,11 +379,14 @@ pub fn rle_decode_rgba(
         }
         let bytes = run * 4;
         if out.capacity() - out.len() < bytes {
-            out.try_reserve(bytes)
-                .map_err(|_| SxrdError::LengthOverflow)?;
+            if out.try_reserve(bytes).is_err() {
+                out.clear();
+                return Err(SxrdError::LengthOverflow);
+            }
         }
         if (ctrl & 0x80) != 0 {
             if encoded.len().saturating_sub(cursor) < 4 {
+                out.clear();
                 return Err(SxrdError::Truncated);
             }
             let px = [
@@ -400,6 +403,7 @@ pub fn rle_decode_rgba(
             }
         } else {
             if encoded.len().saturating_sub(cursor) < bytes {
+                out.clear();
                 return Err(SxrdError::Truncated);
             }
             out.extend_from_slice(&encoded[cursor..cursor + bytes]);
@@ -408,6 +412,46 @@ pub fn rle_decode_rgba(
         produced += run;
     }
 
+    if produced != expected_pixels {
+        out.clear();
+        return Err(SxrdError::CorruptRleStream);
+    }
+    Ok(())
+}
+
+fn validate_rle_rgba(encoded: &[u8], expected_pixels: usize) -> Result<(), SxrdError> {
+    let expected_bytes = expected_pixels
+        .checked_mul(4)
+        .ok_or(SxrdError::LengthOverflow)?;
+    if expected_bytes > MAX_FRAME_BYTES {
+        return Err(SxrdError::FrameTooLarge(expected_bytes));
+    }
+    let mut cursor = 0usize;
+    let mut produced = 0usize;
+    while cursor < encoded.len() {
+        let ctrl = encoded[cursor];
+        cursor += 1;
+        let run = ((ctrl & 0x7F) as usize) + 1;
+        if produced
+            .checked_add(run)
+            .is_none_or(|n| n > expected_pixels)
+        {
+            return Err(SxrdError::CorruptRleStream);
+        }
+        if (ctrl & 0x80) != 0 {
+            if encoded.len().saturating_sub(cursor) < 4 {
+                return Err(SxrdError::Truncated);
+            }
+            cursor += 4;
+        } else {
+            let bytes = run * 4;
+            if encoded.len().saturating_sub(cursor) < bytes {
+                return Err(SxrdError::Truncated);
+            }
+            cursor += bytes;
+        }
+        produced += run;
+    }
     if produced != expected_pixels {
         return Err(SxrdError::CorruptRleStream);
     }
@@ -760,27 +804,32 @@ pub fn decode_damage_frame_with_blit(
     let keyframe = (header.flags & DISPLAY_FLAG_KEYFRAME) != 0;
     let sxui_overlay = (header.flags & DISPLAY_FLAG_SXUI_OVERLAY) != 0;
 
-    let mut cursor = DAMAGE_HEADER_LEN;
-    let mut dirty_tiles = Vec::with_capacity(tile_count);
+    // Pass 1: validate every tile header, RLE payload, and exact wire consumption
+    // before mutating `target_rgba` or `fb` so failures leave caller buffers untouched.
+    let mut dirty_tiles = Vec::new();
+    dirty_tiles
+        .try_reserve_exact(tile_count)
+        .map_err(|_| SxrdError::LengthOverflow)?;
 
+    let mut probe = DAMAGE_HEADER_LEN;
     for _ in 0..tile_count {
-        if wire.len().saturating_sub(cursor) < TILE_RECORD_HEADER_LEN {
+        if wire.len().saturating_sub(probe) < TILE_RECORD_HEADER_LEN {
             return Err(SxrdError::Truncated);
         }
-        let tx = u16::from_le_bytes([wire[cursor], wire[cursor + 1]]);
-        let ty = u16::from_le_bytes([wire[cursor + 2], wire[cursor + 3]]);
+        let tx = u16::from_le_bytes([wire[probe], wire[probe + 1]]);
+        let ty = u16::from_le_bytes([wire[probe + 2], wire[probe + 3]]);
         let payload_len = u32::from_le_bytes([
-            wire[cursor + 4],
-            wire[cursor + 5],
-            wire[cursor + 6],
-            wire[cursor + 7],
+            wire[probe + 4],
+            wire[probe + 5],
+            wire[probe + 6],
+            wire[probe + 7],
         ]) as usize;
-        cursor += TILE_RECORD_HEADER_LEN;
+        probe += TILE_RECORD_HEADER_LEN;
 
         if (tx as usize) >= tiles_x || (ty as usize) >= tiles_y {
             return Err(SxrdError::TileOutOfBounds);
         }
-        let end = cursor
+        let end = probe
             .checked_add(payload_len)
             .ok_or(SxrdError::LengthOverflow)?;
         if end > wire.len() {
@@ -791,9 +840,40 @@ pub fn decode_damage_frame_with_blit(
         let y0 = (ty as usize) * ts;
         let tw = (w - x0).min(ts);
         let th = (h - y0).min(ts);
-        let tile_pixels = tw * th;
+        validate_rle_rgba(&wire[probe..end], tw * th)?;
+        probe = end;
 
-        rle_decode_rgba(&wire[cursor..end], tile_pixels, scratch_tile)?;
+        dirty_tiles.push(DirtyTile {
+            tx,
+            ty,
+            x: x0 as u16,
+            y: y0 as u16,
+            width: tw as u16,
+            height: th as u16,
+        });
+    }
+
+    if probe != wire.len() {
+        return Err(SxrdError::CorruptRleStream);
+    }
+
+    // Pass 2: decode and apply validated tiles.
+    let mut cursor = DAMAGE_HEADER_LEN;
+    for tile in &dirty_tiles {
+        let payload_len = u32::from_le_bytes([
+            wire[cursor + 4],
+            wire[cursor + 5],
+            wire[cursor + 6],
+            wire[cursor + 7],
+        ]) as usize;
+        cursor += TILE_RECORD_HEADER_LEN;
+        let end = cursor + payload_len;
+        let x0 = tile.x as usize;
+        let y0 = tile.y as usize;
+        let tw = tile.width as usize;
+        let th = tile.height as usize;
+
+        rle_decode_rgba(&wire[cursor..end], tw * th, scratch_tile)?;
         cursor = end;
 
         let mut src_off = 0usize;
@@ -836,19 +916,6 @@ pub fn decode_damage_frame_with_blit(
             }
             src_off += row_bytes;
         }
-
-        dirty_tiles.push(DirtyTile {
-            tx,
-            ty,
-            x: x0 as u16,
-            y: y0 as u16,
-            width: tw as u16,
-            height: th as u16,
-        });
-    }
-
-    if cursor != wire.len() {
-        return Err(SxrdError::CorruptRleStream);
     }
 
     let area = bounding_rect(&dirty_tiles);

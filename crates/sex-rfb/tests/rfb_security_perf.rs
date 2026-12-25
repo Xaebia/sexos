@@ -477,6 +477,73 @@ fn zrle_corrupt_and_truncated_streams_rejected() {
 }
 
 #[test]
+fn zlib_fdict_need_dict_rejected() {
+    // Valid RFC 1950 zlib header with FDICT=1 (0x78*256 + 0x20 == 31*992) + 4-byte DICTID.
+    let fdict_z = [0x78u8, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00];
+    let mut c = connected(2, 2);
+    let mut m = server::update_header(1).to_vec();
+    m.extend_from_slice(&server::rect_header(0, 0, 2, 2, encoding::ZRLE));
+    m.extend_from_slice(&(fdict_z.len() as u32).to_be_bytes());
+    m.extend_from_slice(&fdict_z);
+    c.feed(&m);
+    assert_eq!(c.next_event(), Err(Error::Protocol("ZRLE zlib stream")));
+}
+
+#[test]
+fn sxrd_decode_is_atomic_on_corrupt_second_tile_and_trailing_bytes() {
+    let (w, h) = (32u16, 16u16);
+    let base = vec![0x22u8; (w as usize) * (h as usize) * 4];
+    let key = sxrd::encode_damage_frame(None, &base, w, h, TileSize::Tile16, 1, 100).unwrap();
+
+    let mut next = base.clone();
+    // Dirty both tile (0, 0) and tile (1, 0).
+    next[0..4].copy_from_slice(&[0xEE, 0x11, 0x22, 0xFF]);
+    next[16 * 4..16 * 4 + 4].copy_from_slice(&[0x11, 0xAA, 0xBB, 0xFF]);
+    let delta = sxrd::encode_damage_frame(Some(&base), &next, w, h, TileSize::Tile16, 2, 100).unwrap();
+
+    let mut rgba = vec![0u8; base.len()];
+    let mut fb = sex_rfb::Framebuffer::new(w as usize, h as usize);
+    let mut scratch = Vec::new();
+    sxrd::decode_damage_frame_with_blit(&key, &mut rgba, Some(&mut fb), w, h, &mut scratch).unwrap();
+    let rgba_before = rgba.clone();
+    let fb_before = fb.pixels.clone();
+
+    // Case 1: valid tile 0 followed by corrupt RLE payload in tile 1.
+    let mut corrupt = delta.clone();
+    let tile0_len = u32::from_le_bytes(corrupt[24..28].try_into().unwrap()) as usize;
+    let tile1_payload = DAMAGE_HEADER_LEN + 8 + tile0_len + 8;
+    corrupt[tile1_payload] = 0x7F; // literal of 128 pixels (needs 512B inside small tile payload)
+    assert!(sxrd::decode_damage_frame_with_blit(
+        &corrupt,
+        &mut rgba,
+        Some(&mut fb),
+        w,
+        h,
+        &mut scratch
+    )
+    .is_err());
+    assert_eq!(rgba, rgba_before);
+    assert_eq!(fb.pixels, fb_before);
+
+    // Case 2: valid tiles followed by an unexpected trailing byte.
+    let mut trailing = delta;
+    trailing.push(0x00);
+    assert_eq!(
+        sxrd::decode_damage_frame_with_blit(
+            &trailing,
+            &mut rgba,
+            Some(&mut fb),
+            w,
+            h,
+            &mut scratch
+        ),
+        Err(SxrdError::CorruptRleStream)
+    );
+    assert_eq!(rgba, rgba_before);
+    assert_eq!(fb.pixels, fb_before);
+}
+
+#[test]
 #[ignore]
 fn bench_release_baselines() {
     let (w, h) = (1920usize, 1080usize);

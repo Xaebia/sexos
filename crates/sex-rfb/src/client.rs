@@ -461,7 +461,7 @@ fn inflate_all(state: &mut InflateState, mut input: &[u8], out: &mut Vec<u8>, ma
         if input.is_empty() { return Ok(()); }
         let mut overflow = [0u8; 1];
         let r = inflate(state, input, &mut overflow, MZFlush::None);
-        if r.bytes_written > 0 || !matches!(r.status, Ok(_) | Err(MZError::Buf)) || r.bytes_consumed != input.len() {
+        if r.bytes_written > 0 || !matches!(r.status, Ok(MZStatus::Ok) | Err(MZError::Buf)) || r.bytes_consumed != input.len() {
             return Err(BAD);
         }
         return Ok(());
@@ -475,12 +475,12 @@ fn inflate_all(state: &mut InflateState, mut input: &[u8], out: &mut Vec<u8>, ma
             if r.bytes_written > 0 { return Err(BAD); }
             match r.status {
                 Ok(MZStatus::StreamEnd) => return Ok(()),
-                Ok(_) | Err(MZError::Buf) => {
+                Ok(MZStatus::Ok) | Err(MZError::Buf) => {
                     input = &input[r.bytes_consumed..];
                     if input.is_empty() { return Ok(()); }
                     if r.bytes_consumed == 0 { return Err(BAD); }
                 }
-                Err(_) => return Err(BAD),
+                Ok(MZStatus::NeedDict) | Err(_) => return Err(BAD),
             }
             continue;
         }
@@ -492,8 +492,8 @@ fn inflate_all(state: &mut InflateState, mut input: &[u8], out: &mut Vec<u8>, ma
         out.truncate(at + r.bytes_written);
         match r.status {
             Ok(MZStatus::StreamEnd) => return Ok(()),
-            Ok(_) | Err(MZError::Buf) => {}
-            Err(_) => return Err(BAD),
+            Ok(MZStatus::Ok) | Err(MZError::Buf) => {}
+            Ok(MZStatus::NeedDict) | Err(_) => return Err(BAD),
         }
         if input.is_empty() && r.bytes_written < chunk { return Ok(()); }
         if r.bytes_consumed == 0 && r.bytes_written == 0 { return Err(BAD); }
