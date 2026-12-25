@@ -288,9 +288,11 @@ fn qdepth(b: &core::sync::atomic::AtomicUsize, t: &core::sync::atomic::AtomicUsi
     (b.load(A).wrapping_sub(top) as isize).max(0) as usize
 }
 fn take_budget(b: &AtomicU64) -> bool { b.load(R) != 0 && b.fetch_update(AR, A, |v| v.checked_sub(1)).is_ok() }
+/// The focused program (`PRIORITY_HINT_DOMAIN`) counts too: a game has many threads, and
+/// two busy ones that began on one core would otherwise stay there for good.
 fn stealable_pd(pd: u64, period: u64, core: u32) -> bool {
     let prog = u32::try_from(pd).ok().and_then(sex_pdx::app_catalog::app_of) == Some(sex_pdx::app_catalog::App::Program);
-    period == 0 && core >= 2 && class_of(pd) == CLASS_NORMAL && !crate::program_records::is_record(pd) && prog
+    period == 0 && core >= 2 && !INTERACTIVE_DOMAINS.contains(&pd) && !crate::program_records::is_record(pd) && prog
 }
 /// Wait-to-run latency per class, and in the third row of tasks switched out while still
 /// ready: waits, total and worst TSC cycles, and a histogram by powers of two from 1024
@@ -603,10 +605,10 @@ impl Scheduler {
         let cur = self.current_task.load(A);
         !cur.is_null() && class_of(unsafe { (*cur).context.pd_id }) == CLASS_NORMAL
     }
-    /// The task running here cannot move to another core, so one that can should.
-    fn runs_pinned(&self) -> bool {
+    /// The task attached here is ready, so a queued one waits for its slice to end.
+    fn runs_ready(&self) -> bool {
         let cur = self.current_task.load(A);
-        !cur.is_null() && unsafe { !stealable_pd((*cur).context.pd_id, (*cur).deadline_us.load(R), self.core_id) }
+        !cur.is_null() && { let st = unsafe { (*cur).state.snapshot() }; !st.blocked && !st.exited }
     }
     /// An interactive task waits while a normal one runs.
     pub fn should_preempt(&self) -> bool {
@@ -637,30 +639,36 @@ impl Scheduler {
     }
 
     /// View-aware bounded work stealing strictly for `App::Program` tasks across program
-    /// cores `2..2+spare`, preserving cache affinity (`depth >= 2`, or one that waits behind
-    /// a service), pinned services, and avoiding priority inversion when this core runs an
-    /// interactive or deadline task.
+    /// cores `2..2+spare`, preserving pinned services and avoiding priority inversion when
+    /// this core runs an interactive or deadline task. A core with work of its own takes only
+    /// from a queue of two or more (cache affinity). An idle one also takes a last task that
+    /// waits behind a ready one, and becomes its home, so two busy threads part for good.
     fn attempt_steal(&self) -> *mut Task {
         let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
         if spare < 2 || self.core_id < 2 || self.core_id >= 2 + spare { return ptr::null_mut(); }
-        let cur = self.current_task.load(A);
-        if !cur.is_null() {
-            let (st, pd, dl) = unsafe { ((*cur).state.snapshot(), (*cur).context.pd_id, (*cur).deadline_us.load(R)) };
-            if !st.blocked && !st.exited && (class_of(pd) != CLASS_NORMAL || dl != 0) { return ptr::null_mut(); }
+        let idle = !self.runs_ready();
+        if !idle {
+            let cur = self.current_task.load(A);
+            if class_of(unsafe { (*cur).context.pd_id }) != CLASS_NORMAL || unsafe { (*cur).deadline_us.load(R) } != 0 { return ptr::null_mut(); }
         }
+        let take = |v: &Scheduler| {
+            let t = v.stealable.steal();
+            if idle && !t.is_null() && pair::movable(unsafe { (*t).context.pd_id }, self.core_id) { unsafe { (*t).home.store(self.core_id, Ordering::Release) }; }
+            t
+        };
         let (my_view, start) = (crate::views::active_view(), self.steal_cursor.fetch_add(1, R) % spare);
         let mut best: Option<(usize, usize)> = None;
         for i in 0..spare.min(8) {
             let c = (2 + (start + i) % spare) as usize;
             let v = &SCHEDULERS[c];
             let d = if c == self.core_id as usize { 0 } else { qdepth(&v.stealable.bottom, &v.stealable.top) };
-            if d == 0 || (d == 1 && !v.runs_pinned()) { continue; }
+            if d == 0 || (d == 1 && !(idle && v.runs_ready())) { continue; }
             if v.steal_view.load(R) == my_view {
-                let t = v.stealable.steal();
+                let t = take(v);
                 if !t.is_null() { return t; }
             } else if best.is_none_or(|(_, bd)| d > bd) { best = Some((c, d)); }
         }
-        best.map_or(ptr::null_mut(), |(c, _)| SCHEDULERS[c].stealable.steal())
+        best.map_or(ptr::null_mut(), |(c, _)| take(&SCHEDULERS[c]))
     }
 
     #[unsafe(naked)]
