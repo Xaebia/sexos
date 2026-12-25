@@ -9,7 +9,7 @@ use crate::Error;
 pub const INSTANCE_SIZE: u64 = 65536;
 pub const COPY_BATCH_BYTES: u64 = 8 * 4096;
 /// Maximum single GR context / child-buffer reservation size (4 GiB).
-pub const MAX_GR_CONTEXT_BYTES: u64 = 1 << 32;
+pub const MAX_GR_CONTEXT_BYTES: u64 = 6 << 30;
 // Golden set (~12), fixture child (3), the shared program pool, and 4 for each of 7 lanes.
 pub const GR_CONTEXT_SLOTS: usize = 48;
 
@@ -1532,11 +1532,13 @@ mod gr_context_tests {
     }
 
     #[test]
-    fn gr_context_child_buffer_ceiling_supports_2gib_and_4gib_pools() {
+    fn gr_context_child_buffer_ceiling_supports_2_4_and_6_gib_pools() {
         const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
         const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        const SIX_GIB: u64 = 6 * 1024 * 1024 * 1024;
         const CHUNK: u64 = 65536;
-        assert_eq!(MAX_GR_CONTEXT_BYTES, FOUR_GIB);
+        assert_eq!(MAX_GR_CONTEXT_BYTES, SIX_GIB);
+        assert_eq!(MAX_GR_CONTEXT_BYTES, crate::program_vram::MAX_CHUNKS as u64 * CHUNK);
 
         // Modeled 8 GiB GA104 host-eligible VRAM region (matching x17 RTX 3070 Laptop).
         let mut raw = [0u8; crate::rm::STATIC_INFO_SIZE];
@@ -1556,7 +1558,7 @@ mod gr_context_tests {
         assert_eq!(pool2.extent().addr % CHUNK, 0);
         assert!(pool2.extent().end() <= 0x1f28e_0000);
 
-        // 4 GiB pool reservation (ceiling) succeeds.
+        // 4 GiB pool reservation succeeds.
         let mut owner4 = DisplayVram::default();
         let pool4 = owner4.reserve_gr_context_extent(&info, 0x1f28e_0000,
             Some(&[]), None, FOUR_GIB, CHUNK).unwrap();
@@ -1564,9 +1566,16 @@ mod gr_context_tests {
         assert_eq!(pool4.extent().addr % CHUNK, 0);
         assert!(pool4.extent().end() <= 0x1f28e_0000);
 
-        // Exceeding 4 GiB, unaligned sizes, or invalid alignments are still rejected.
+        // 6 GiB (ceiling) fits below the firmware on the x17's 8 GiB card.
+        let mut owner6 = DisplayVram::default();
+        let pool6 = owner6.reserve_gr_context_extent(&info, 0x1f28e_0000,
+            Some(&[]), None, SIX_GIB, CHUNK).unwrap();
+        assert_eq!(pool6.extent().size, SIX_GIB);
+        assert!(pool6.extent().end() <= 0x1f28e_0000);
+
+        // Exceeding 6 GiB, unaligned sizes, or invalid alignments are still rejected.
         assert_eq!(
-            owner4.reserve_gr_context_extent(&info, 0x1f28e_0000, Some(&[]), None, FOUR_GIB + 4096, CHUNK).unwrap_err(),
+            owner4.reserve_gr_context_extent(&info, 0x1f28e_0000, Some(&[]), None, SIX_GIB + 4096, CHUNK).unwrap_err(),
             Error::Gsp("invalid GR context allocation size/alignment"),
         );
         assert_eq!(
