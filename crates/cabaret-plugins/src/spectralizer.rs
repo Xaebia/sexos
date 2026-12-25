@@ -741,14 +741,16 @@ fn blend_over_linear(dst: &mut LinearRgba, src: LinearRgba) {
     dst[3] = out_a;
 }
 
-fn fill_rect_fast(fb: &mut FrameBuffer, x: i32, y: i32, w: i32, h: i32, color: LinearRgba) {
-    if w <= 0 || h <= 0 || color[3] <= 0.0 {
+fn fill_rect_fast(fb: &mut FrameBuffer, x: i64, y: i64, w: i64, h: i64, color: LinearRgba) {
+    if w <= 0 || h <= 0 || color[3] <= 0.0 || !color[3].is_finite() {
         return;
     }
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(fb.width as i32);
-    let y1 = (y + h).min(fb.height as i32);
+    let fb_w = fb.width as i64;
+    let fb_h = fb.height as i64;
+    let x0 = x.clamp(0, fb_w);
+    let y0 = y.clamp(0, fb_h);
+    let x1 = x.saturating_add(w).clamp(x0, fb_w);
+    let y1 = y.saturating_add(h).clamp(y0, fb_h);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -778,28 +780,44 @@ fn fill_rounded_rect_fast(
     radius: f32,
     color: LinearRgba,
 ) {
-    if w <= 0.0 || h <= 0.0 || color[3] <= 0.0 {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || !color[3].is_finite()
+        || color[3] <= 0.0
+    {
         return;
     }
-    let r = radius.clamp(0.0, 0.5 * w.min(h));
-    let x0 = (floorf(x) as i32).max(0);
-    let y0 = (floorf(y) as i32).max(0);
-    let x1 = (ceilf(x + w) as i32).min(fb.width as i32);
-    let y1 = (ceilf(y + h) as i32).min(fb.height as i32);
+    let rad = if radius.is_finite() { radius } else { 0.0 };
+    let r = rad.clamp(0.0, (0.5 * w.min(h)).max(0.0));
+    let fb_w = fb.width as i64;
+    let fb_h = fb.height as i64;
+    let x0 = (floorf(x) as i64).clamp(0, fb_w) as i32;
+    let y0 = (floorf(y) as i64).clamp(0, fb_h) as i32;
+    let x1 = (ceilf(x + w) as i64).clamp(x0 as i64, fb_w) as i32;
+    let y1 = (ceilf(y + h) as i64).clamp(y0 as i64, fb_h) as i32;
     if x0 >= x1 || y0 >= y1 {
         return;
     }
 
     let cx = x + w * 0.5;
     let cy = y + h * 0.5;
-    let hx = w * 0.5 - r;
-    let hy = h * 0.5 - r;
+    if !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
+    let hx = (w * 0.5 - r).max(0.0);
+    let hy = (h * 0.5 - r).max(0.0);
     let stride = fb.width as usize;
     let opaque = color[3] >= 1.0;
     let opaque_col = [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), 1.0];
 
-    let inner_x0 = (ceilf(cx - hx - 0.5) as i32).clamp(x0, x1);
-    let inner_x1 = (floorf(cx + hx - 0.5) as i32 + 1).clamp(inner_x0, x1);
+    let inner_x0 = (ceilf(cx - hx - 0.5) as i64).clamp(x0 as i64, x1 as i64) as i32;
+    let inner_x1 = (floorf(cx + hx - 0.5) as i64)
+        .saturating_add(1)
+        .clamp(inner_x0 as i64, x1 as i64) as i32;
 
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
@@ -858,17 +876,25 @@ fn fill_circle_fast(
     radius: f32,
     color: LinearRgba,
 ) {
-    if radius <= 0.0 || color[3] <= 0.0 || !cx.is_finite() || !cy.is_finite() {
+    if !radius.is_finite()
+        || radius <= 0.0
+        || !color[3].is_finite()
+        || color[3] <= 0.0
+        || !cx.is_finite()
+        || !cy.is_finite()
+    {
         return;
     }
     let outer_r = radius + 0.5;
     let outer_r_sq = outer_r * outer_r;
     let inner_r = (radius - 0.5).max(0.0);
     let inner_r_sq = inner_r * inner_r;
-    let x0 = (floorf(cx - radius - 1.0) as i32).max(0);
-    let y0 = (floorf(cy - radius - 1.0) as i32).max(0);
-    let x1 = (ceilf(cx + radius + 1.0) as i32).min(fb.width as i32);
-    let y1 = (ceilf(cy + radius + 1.0) as i32).min(fb.height as i32);
+    let fb_w = fb.width as i64;
+    let fb_h = fb.height as i64;
+    let x0 = (floorf(cx - radius - 1.0) as i64).clamp(0, fb_w) as i32;
+    let y0 = (floorf(cy - radius - 1.0) as i64).clamp(0, fb_h) as i32;
+    let x1 = (ceilf(cx + radius + 1.0) as i64).clamp(x0 as i64, fb_w) as i32;
+    let y1 = (ceilf(cy + radius + 1.0) as i64).clamp(y0 as i64, fb_h) as i32;
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -881,14 +907,16 @@ fn fill_circle_fast(
             continue;
         }
         let span = sqrtf(outer_r_sq - dy2);
-        let rx0 = ((cx - span - 1.0).max(0.0) as i32).max(x0);
-        let rx1 = ((cx + span + 1.0).max(0.0) as i32 + 1).min(x1);
+        let rx0 = ((cx - span - 1.0) as i64).clamp(x0 as i64, x1 as i64) as i32;
+        let rx1 = ((cx + span + 1.0) as i64)
+            .saturating_add(1)
+            .clamp(rx0 as i64, x1 as i64) as i32;
         let row = &mut fb.pixels[py as usize * stride..py as usize * stride + stride];
         for px in rx0..rx1 {
             let dx = (px as f32 + 0.5) - cx;
             let dist_sq = dx * dx + dy2;
             if dist_sq < outer_r_sq {
-                if dist_sq <= inner_r_sq {
+                if radius >= 0.5 && dist_sq <= inner_r_sq {
                     blend_over_linear(&mut row[px as usize], color);
                 } else {
                     let cov = clamp01(outer_r - sqrtf(dist_sq));
@@ -912,7 +940,10 @@ fn draw_line_fast(
     thickness: f32,
     color: LinearRgba,
 ) {
-    if color[3] <= 0.0
+    if !color[3].is_finite()
+        || color[3] <= 0.0
+        || !thickness.is_finite()
+        || thickness <= 0.0
         || !x0.is_finite()
         || !y0.is_finite()
         || !x1.is_finite()
@@ -925,10 +956,12 @@ fn draw_line_fast(
     let outer_r_sq = outer_r * outer_r;
     let inner_r = (outer_r - 1.0).max(0.0);
     let inner_r_sq = inner_r * inner_r;
-    let min_x = (floorf(x0.min(x1) - half_t - 1.0) as i32).max(0);
-    let min_y = (floorf(y0.min(y1) - half_t - 1.0) as i32).max(0);
-    let max_x = (ceilf(x0.max(x1) + half_t + 1.0) as i32).min(fb.width as i32);
-    let max_y = (ceilf(y0.max(y1) + half_t + 1.0) as i32).min(fb.height as i32);
+    let fb_w = fb.width as i64;
+    let fb_h = fb.height as i64;
+    let min_x = (floorf(x0.min(x1) - half_t - 1.0) as i64).clamp(0, fb_w) as i32;
+    let min_y = (floorf(y0.min(y1) - half_t - 1.0) as i64).clamp(0, fb_h) as i32;
+    let max_x = (ceilf(x0.max(x1) + half_t + 1.0) as i64).clamp(min_x as i64, fb_w) as i32;
+    let max_y = (ceilf(y0.max(y1) + half_t + 1.0) as i64).clamp(min_y as i64, fb_h) as i32;
     if min_x >= max_x || min_y >= max_y {
         return;
     }
@@ -936,8 +969,10 @@ fn draw_line_fast(
     let vx = x1 - x0;
     let vy = y1 - y0;
     let len2 = vx * vx + vy * vy;
-    if len2 <= 1e-6 {
-        fill_circle_fast(fb, x0, y0, half_t, color);
+    if !len2.is_finite() || len2 <= 1e-6 {
+        if len2 <= 1e-6 {
+            fill_circle_fast(fb, x0, y0, half_t, color);
+        }
         return;
     }
 
@@ -953,8 +988,10 @@ fn draw_line_fast(
             let t_b = ((fy + outer_r - y0) * inv_vy).clamp(0.0, 1.0);
             let xa = x0 + t_a * vx;
             let xb = x0 + t_b * vx;
-            let lo = ((xa.min(xb) - outer_r - 1.0).max(0.0) as i32).max(min_x);
-            let hi = ((xa.max(xb) + outer_r + 1.0).max(0.0) as i32 + 1).min(max_x);
+            let lo = ((xa.min(xb) - outer_r - 1.0) as i64).clamp(min_x as i64, max_x as i64) as i32;
+            let hi = ((xa.max(xb) + outer_r + 1.0) as i64)
+                .saturating_add(1)
+                .clamp(lo as i64, max_x as i64) as i32;
             (lo, hi)
         } else {
             (min_x, max_x)
@@ -972,7 +1009,7 @@ fn draw_line_fast(
             let dy = dy0 - t * vy;
             let dist_sq = dx * dx + dy * dy;
             if dist_sq < outer_r_sq {
-                if dist_sq <= inner_r_sq {
+                if inner_r > 0.0 && dist_sq <= inner_r_sq {
                     blend_over_linear(&mut row[px as usize], color);
                 } else {
                     let cov = clamp01(outer_r - sqrtf(dist_sq));
@@ -1033,11 +1070,19 @@ pub fn render_bar_spectrum(
     let gap = cfg.bar_gap_px as f32;
     let total_gap = gap * (n.saturating_sub(1)) as f32;
     let bar_w = ((cfg.width as f32 - total_gap) / n as f32).max(1.0);
+    let wf = cfg.width as f32;
     let hf = cfg.height as f32;
+    let max_bar_h = (hf - 4.0).max(0.0);
+    let max_py = (hf - 2.0).max(0.0);
+    let mid = hf * 0.5;
+    let half_span = (mid - 2.0).max(0.0);
     let inv_n_minus_1 = if n > 1 { 1.0 / (n - 1) as f32 } else { 0.0 };
 
     for i in 0..n {
         let bx = i as f32 * (bar_w + gap);
+        if !bx.is_finite() || bx >= wf {
+            break;
+        }
         let t_bin = if n > 1 { i as f32 * inv_n_minus_1 } else { 0.0 };
         let col = [
             lerp(cfg.bar_color_low[0], cfg.bar_color_high[0], t_bin),
@@ -1046,12 +1091,14 @@ pub fn render_bar_spectrum(
             lerp(cfg.bar_color_low[3], cfg.bar_color_high[3], t_bin),
         ];
 
+        let bx_i = bx as i64;
+        let bw_i = bar_w.max(1.0).min(wf + 2.0) as i64;
+
         if cfg.stereo_mirror {
-            let mid = hf * 0.5;
             let l_lvl = analyzer.levels_left.get(i).copied().unwrap_or(0.0);
             let r_lvl = analyzer.levels_right.get(i).copied().unwrap_or(0.0);
-            let lh = clamp01(l_lvl) * (mid - 2.0);
-            let rh = clamp01(r_lvl) * (mid - 2.0);
+            let lh = clamp01(l_lvl) * half_span;
+            let rh = clamp01(r_lvl) * half_span;
             if lh > 0.5 {
                 fill_rounded_rect_fast(&mut fb, bx, mid - lh, bar_w, lh, cfg.corner_radius_px, col);
             }
@@ -1060,26 +1107,26 @@ pub fn render_bar_spectrum(
             }
             if cfg.show_peak_caps {
                 let cap = analyzer.peak_caps.get(i).copied().unwrap_or(0.0);
-                let p = clamp01(cap) * (mid - 2.0);
+                let p = clamp01(cap) * half_span;
                 fill_rect_fast(
                     &mut fb,
-                    bx as i32,
-                    (mid - p - 2.0) as i32,
-                    bar_w.max(1.0) as i32,
+                    bx_i,
+                    (mid - p - 2.0) as i64,
+                    bw_i,
                     2,
                     cfg.peak_cap_color,
                 );
                 fill_rect_fast(
                     &mut fb,
-                    bx as i32,
-                    (mid + p) as i32,
-                    bar_w.max(1.0) as i32,
+                    bx_i,
+                    (mid + p) as i64,
+                    bw_i,
                     2,
                     cfg.peak_cap_color,
                 );
             }
         } else {
-            let h_bar = clamp01(analyzer.levels_mono[i]) * (hf - 4.0);
+            let h_bar = clamp01(analyzer.levels_mono[i]) * max_bar_h;
             if h_bar > 0.5 {
                 fill_rounded_rect_fast(
                     &mut fb,
@@ -1093,12 +1140,12 @@ pub fn render_bar_spectrum(
             }
             if cfg.show_peak_caps {
                 let cap = analyzer.peak_caps.get(i).copied().unwrap_or(0.0);
-                let py = (hf - clamp01(cap) * (hf - 4.0) - 2.0).clamp(0.0, hf - 2.0);
+                let py = (hf - clamp01(cap) * max_bar_h - 2.0).clamp(0.0, max_py);
                 fill_rect_fast(
                     &mut fb,
-                    bx as i32,
-                    py as i32,
-                    bar_w.max(1.0) as i32,
+                    bx_i,
+                    py as i64,
+                    bw_i,
                     2,
                     cfg.peak_cap_color,
                 );
@@ -1154,14 +1201,31 @@ pub fn render_circular_spectrum(
 
     let cx = cfg.width as f32 * 0.5;
     let cy = cfg.height as f32 * 0.5;
-    let rot = deg_to_rad(cfg.rotation_deg);
+    let rot_deg = if cfg.rotation_deg.is_finite() {
+        cfg.rotation_deg
+    } else {
+        0.0
+    };
+    let rot = deg_to_rad(rot_deg);
     let cos_rot = cosf(rot);
     let sin_rot = sinf(rot);
     let use_cached_dirs = analyzer.circular_dirs.len() == n;
     let step = (2.0 * PI) / n as f32;
-    let r0 = cfg.inner_radius_px.max(2.0);
-    let max_len = cfg.max_bar_length_px.max(2.0);
-    let peak_r = (cfg.bar_thickness_px * 0.55).max(1.5);
+    let r0 = if cfg.inner_radius_px.is_finite() {
+        cfg.inner_radius_px.max(2.0)
+    } else {
+        2.0
+    };
+    let max_len = if cfg.max_bar_length_px.is_finite() {
+        cfg.max_bar_length_px.max(2.0)
+    } else {
+        2.0
+    };
+    let peak_r = if cfg.bar_thickness_px.is_finite() && cfg.bar_thickness_px > 0.0 {
+        (cfg.bar_thickness_px * 0.55).max(1.5)
+    } else {
+        0.0
+    };
 
     for i in 0..n {
         let (dx, dy) = if use_cached_dirs {
