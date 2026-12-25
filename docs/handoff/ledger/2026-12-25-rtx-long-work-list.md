@@ -13,7 +13,13 @@
   sits at 0x608000. `ALLOC_CHANNEL` gets the entry count from the ring's size.
 - What a program has written of an unfinished batch is published after each kick, so the
   GPU starts on a long frame while the rest is still being written.
-- `phase=time` ends with `parked_ms=` (a begun batch stood still at a full ring), `parks=`
-  and `most_entries=used/size`.
+- A second limit was closer in the plain run: 32 slots for the service's own methods, about
+  three a batch, so ten batches could be under way and Fernbank hands over some 45 a frame.
+  A lane now has 384 slots, in its six pages before the fence. A slot that an older lap of
+  the ring had used no longer counts as busy.
+- `phase=trace` follows each `phase=time` line: the newest 48 events with their age in ms,
+  `s` batch handed over, `d` batch done, `p` stopped at a full ring, `g` going on.
+- `phase=time` ends with `parked_ms=` (a begun batch stood still at a full ring), `parks=`,
+  `no_slot=` (parks for want of a slot) and `most_entries=used/size`.
 - Checks: host tests of sex-gpu-nv, among them a ring that wraps at 2,048 entries. Not run on
   the x17 yet.
