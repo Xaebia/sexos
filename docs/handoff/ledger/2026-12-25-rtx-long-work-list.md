@@ -7,7 +7,8 @@
 - Seen on x17 v652 with `FP_CUTOUT_Z=1`: the program's submit took 12 ms of a 12.7 ms GPU
   frame, with 40,000 to 54,000 kicks in 1 to 2 s. In the plain run the submit took 2 ms, but
   `gpu_ms` counted about 5 of 36 ms a frame, which fits a parked batch that is not sealed yet.
-  Whether this is also why the plain run waits a whole GPU frame is open until it runs.
+  The plain run's wait for a whole GPU frame had another cause: Foreplay waited for the
+  frame it had just submitted instead of the one before (fixed there).
 - The ring now has 8,192 entries: 16 pages at the end of the lane's command pages,
   0x607000..0x617000. The diagnostic channels keep one page, because their shared sync page
   sits at 0x608000. `ALLOC_CHANNEL` gets the entry count from the ring's size.
