@@ -15,6 +15,10 @@ Path(sys.argv[1],'diskfs_constant.rs').write_text(line+'\n')
 PY
 rustc --edition=2021 --test tests/service_custody.rs -o "$TEST_DIR/custody"
 "$TEST_DIR/custody"
+# The pager drops a repeated exit hint read after the row began its next run.
+rustc --edition=2021 --test tests/sext_retire_hint.rs -o "$TEST_DIR/sext-retire-hint"
+"$TEST_DIR/sext-retire-hint"
+grep -q 'retire_hint::verdict(n.task_id,answer.map(|pool|(pool.task_id,pool.length)))' servers/sext/src/main.rs
 APP_RESOURCE_TEST_DIR="$TEST_DIR" rustc --edition=2021 --test tests/ramfs_retirement.rs -o "$TEST_DIR/ramfs"
 "$TEST_DIR/ramfs"
 python3 - "$TEST_DIR/history.rs" <<'PY'
@@ -274,6 +278,11 @@ rustc --edition=2021 -A dead_code --test tests/window_groups.rs -o "$TEST_DIR/wi
 printf '#![no_std]\n#[path = "%s/crates/sex-pdx/src/silk_ctl.rs"] pub mod silk_ctl;\n' "$ROOT_DIR" > "$TEST_DIR/silk_ctl_pdx.rs"
 rustc --edition=2021 -A dead_code --crate-type=rlib --crate-name sex_pdx "$TEST_DIR/silk_ctl_pdx.rs" -o "$TEST_DIR/libsilk_ctl_pdx.rlib"
 rustc --edition=2021 -A dead_code --extern sex_pdx="$TEST_DIR/libsilk_ctl_pdx.rlib" --test tests/silk_ctl.rs -o "$TEST_DIR/silk-ctl"
+# Tether's hands: the Shell -> Input wire, Input's steps and the `silk key/type/click` words.
+printf '#![no_std]\n#[path = "%s/crates/sex-pdx/src/silk_ctl.rs"] pub mod silk_ctl;\n#[path = "%s/crates/sex-pdx/src/remote_input.rs"] pub mod remote_input;\n#[path = "%s/crates/sex-pdx/src/silk_input.rs"] pub mod silk_input;\n' "$ROOT_DIR" "$ROOT_DIR" "$ROOT_DIR" > "$TEST_DIR/remote_input_pdx.rs"
+rustc --edition=2021 -A dead_code --crate-type=rlib --crate-name sex_pdx "$TEST_DIR/remote_input_pdx.rs" -o "$TEST_DIR/libremote_input_pdx.rlib"
+rustc --edition=2021 -A dead_code --extern sex_pdx="$TEST_DIR/libremote_input_pdx.rlib" --test tests/remote_input.rs -o "$TEST_DIR/remote-input"
+"$TEST_DIR/remote-input"
 "$TEST_DIR/silk-ctl"
 # Wasm layout plugins (S4 follow-up): the wire and the Shell's bookkeeping and checks.
 rustc --edition=2021 -A dead_code --test tests/layout_plugin.rs -o "$TEST_DIR/layout-plugin"

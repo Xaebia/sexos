@@ -259,17 +259,6 @@ pub fn program_image(len: usize) -> Option<ImageCopy> {
     crate::smp::tlb::flush_pages(pages, (0..pages).map(|i| window + i as u64 * 4096));
     Some(ImageCopy { frames, len, _held: held })
 }
-/// The page table for a 2 MiB span, with all of its entries clear.
-pub fn reserve_table(base: u64, pkey: u8, any_frame: u64) -> *mut u64 {
-    require_boot();
-    let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-    crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
-        .map_physical_range(VirtAddr::new(base), any_frame, 4096, flags, pkey).expect("BOOT_RECORD_TABLE_MAP");
-    let leaf = existing_leaf_address(base).expect("BOOT_RECORD_TABLE_LEAF");
-    unsafe { core::ptr::write_volatile(leaf as *mut u64, 0); }
-    x86_64::instructions::tlb::flush(VirtAddr::new(base));
-    leaf as *mut u64
-}
 /// Address space for one program row's arena; no page tables yet, every page absent.
 /// Tables are made on first use (`arena_leaf`) and frames are lent per run
 /// (`program_frames`), so the size, set once from what this machine holds, costs
@@ -303,6 +292,11 @@ pub fn reserve_arena(pkey: u8) -> (u64, usize) {
 /// visible to a program on another core that shares the key). One lock orders makers,
 /// so two cores cannot both create one table.
 pub fn arena_leaf(va: u64, pkey: u8) -> Option<u64> {
+    arena_leaf_from(va, pkey, || crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(0))
+}
+/// `arena_leaf` with the caller's own frames for any table it has to make, so a pool
+/// that set its tables aside at boot takes nothing from the machine's free frames later.
+pub fn arena_leaf_from(va: u64, pkey: u8, mut frame: impl FnMut() -> Option<u64>) -> Option<u64> {
     static MAKE: spin::Mutex<()> = spin::Mutex::new(());
     if let Some(leaf) = existing_leaf_address(va) { return Some(leaf); }
     let _held = MAKE.lock();
@@ -317,7 +311,7 @@ pub fn arena_leaf(va: u64, pkey: u8) -> Option<u64> {
         let slot = (hhdm + table + ((va >> shift) & 511) * 8) as *mut u64;
         let mut entry = unsafe { core::ptr::read_volatile(slot) };
         if entry & 1 == 0 {
-            let frame = crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(0)?;
+            let frame = frame()?;
             zero_frame(frame);
             entry = frame | link;
             unsafe { core::ptr::write_volatile(slot, entry); }
