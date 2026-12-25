@@ -88,6 +88,7 @@ methods! {
     SET_POST_PS_INITIAL_COVERAGE = 0x1138,
     SET_FILL_VIA_TRIANGLE = 0x113c,
     SET_BLEND_PER_FORMAT_ENABLE = 0x1140,
+    FLUSH_PENDING_WRITES = 0x1144,
     SET_CONSERVATIVE_RASTER = 0x1148,
     SET_MESH_CONTROL = 0x114c,
     SET_ANTI_ALIAS_SAMPLE_POSITIONS = 0x11e0,
@@ -171,6 +172,7 @@ methods! {
     SET_CT_WRITE = 0x1a00,
     SET_VERTEX_STREAM_A_FORMAT = 0x1c00,
     SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA = 0x1e00,
+    SET_REPORT_SEMAPHORE_A = 0x1b00,
     SET_PIPELINE_SHADER = 0x2000,
     SET_PIPELINE_REGISTER_COUNT = 0x200c,
     SET_PIPELINE_PROGRAM_ADDRESS_A = 0x2014,
@@ -437,8 +439,6 @@ pub fn begin(p: &mut Push, t: &Targets) -> Result<(), Error> {
     let (mode, places) = if t.samples == Samples::Four { (2, FOUR) } else { (0, CENTERS) };
     p.inc(s, SET_ANTI_ALIAS, &[mode])?;
     p.inc(s, SET_ANTI_ALIAS_SAMPLE_POSITIONS, &[places; 4])?;
-    // Vertices, constants and code the CPU or an earlier dispatch wrote.
-    p.inc(s, INVALIDATE_SHADER_CACHES_NO_WFI, &[crate::push::INVALIDATE_NO_WFI_ALL])?;
     let count = t.colors.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
     for (i, color) in t.colors.iter().enumerate() {
         let words = match color {
@@ -456,7 +456,9 @@ pub fn begin(p: &mut Push, t: &Targets) -> Result<(), Error> {
         };
         p.inc(s, SET_COLOR_TARGET_A + 64 * i as u32, &words)?;
     }
-    p.inc(s, SET_COLOR_COMPRESSION, &t.colors.map(|c| c.is_some_and(|c| c.compressed) as u32))?;
+    // Four equal samples would be kept as one, which readers that see plain texels, as
+    // `Samples::Four` has them, don't undo (found on the RTX 3070).
+    p.inc(s, SET_COLOR_COMPRESSION, &t.colors.map(|c| c.is_some_and(|c| c.compressed && t.samples == Samples::One) as u32))?;
     // Location n goes to target n. Without a color, one that is not there.
     p.inc(s, SET_CT_SELECT, &[(0..8).fold(count.max(1) as u32, |v, i| v | i << (4 + 3 * i))])?;
     match t.depth {
@@ -703,6 +705,24 @@ pub fn draw(p: &mut Push, indexed: bool, first: u32, count: u32, instances: u32)
     const INSTANCE_ITERATE: u32 = 1 << 9;
     p.inc(SUBC_3D, SET_DRAW_CONTROL_A, &[INSTANCE_ITERATE, instances])?;
     p.inc(SUBC_3D, if indexed { DRAW_INDEX_BUFFER_BEGIN_END_A } else { DRAW_VERTEX_ARRAY_BEGIN_END_A }, &[first, count])
+}
+
+/// Forgets vertices, constants and code that the CPU or a dispatch may have changed.
+pub fn invalidate(p: &mut Push) -> Result<(), Error> {
+    p.inc(SUBC_3D, INVALIDATE_SHADER_CACHES_NO_WFI, &[crate::push::INVALIDATE_NO_WFI_ALL])
+}
+
+pub fn wait_for_idle(p: &mut Push) -> Result<(), Error> {
+    p.inc(SUBC_3D, WAIT_FOR_IDLE, &[0])
+}
+
+/// [`crate::push::release_semaphore`], or [`crate::push::write_timestamp`] with `clock`,
+/// after every draw before it.
+pub fn release_semaphore(p: &mut Push, addr: u64, payload: u32, clock: bool) -> Result<(), Error> {
+    // RELEASE, AFTER_ALL_PRECEEDING_WRITES_COMPLETE, PIPELINE_LOCATION_ALL.
+    let d = 1 << 4 | 0xf << 12 | if clock { 0 } else { crate::push::REPORT_SEMAPHORE_D_ONE_WORD };
+    p.inc(SUBC_3D, FLUSH_PENDING_WRITES, &[0])?;
+    p.inc(SUBC_3D, SET_REPORT_SEMAPHORE_A, &[(addr >> 32) as u32, addr as u32, payload, d])
 }
 
 /// Waits for every draw and hands what the shaders stored to whoever reads next.

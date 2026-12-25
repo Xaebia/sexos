@@ -213,6 +213,9 @@ pub struct Commands {
     /// Inside a render pass: how many color targets it has, and whether a depth target.
     pub(crate) pass: Option<(u32, bool)>,
     pub(crate) draws: bool,
+    /// The 3D engine had the last word, not the compute engine. Waits and clocks go
+    /// through the one that did: going from one to the other costs microseconds.
+    pub(crate) on_3d: bool,
 }
 
 /// Work the GPU has been given and may still be doing ([`Device::start`]): hand it back
@@ -251,6 +254,8 @@ pub struct Device<Q: Queue> {
     /// The same two for the 3D engine, whose setup waits for the first drawing.
     draw_set_up: bool,
     draw_pools_bound: bool,
+    /// How the last submit ended ([`Commands::on_3d`]).
+    on_3d: bool,
     fence: u64,
     point: u32,
 }
@@ -262,7 +267,7 @@ impl<Q: Queue> Device<Q> {
     pub fn new(queue: Q, base: u64, bytes: u64, setup: ComputeSetup) -> Result<Self, Error> {
         let mut heap = Heap::new(Kind::Sysmem, base, bytes);
         let fence = heap.alloc(16, 16)?;
-        let mut d = Device { queue, heap, local: None, targets: None, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, fence, point: 0 };
+        let mut d = Device { queue, heap, local: None, targets: None, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, on_3d: false, fence, point: 0 };
         d.queue.write(fence, &[0]);
         Ok(d)
     }
@@ -582,7 +587,7 @@ impl<Q: Queue> Device<Q> {
     }
 
     pub fn commands(&self) -> Commands {
-        Commands { words: Vec::new(), transient: Vec::new(), dispatches: 0, pass: None, draws: false }
+        Commands { words: Vec::new(), transient: Vec::new(), dispatches: 0, pass: None, draws: false, on_3d: self.on_3d }
     }
 
     /// `vkQueueSubmit` + wait: runs `c` and returns once the GPU has finished it and
@@ -635,15 +640,16 @@ impl<Q: Queue> Device<Q> {
     fn launch(&mut self, c: &mut Commands) -> Result<(u64, u32), Error> {
         let (at, words, want) = self.prepare(c)?;
         let ticket = self.queue.start(at, words).map_err(Error::Queue)?;
-        self.bound(c.draws);
+        self.bound(c);
         Ok((ticket, want))
     }
 
     /// Notes what the queue's channel now has set up.
-    fn bound(&mut self, draws: bool) {
+    fn bound(&mut self, c: &Commands) {
         self.set_up = true;
         self.pools_bound = self.pools.is_some();
-        if draws {
+        self.on_3d = c.on_3d;
+        if c.draws {
             self.draw_set_up = true;
             self.draw_pools_bound = self.pools.is_some();
         }
@@ -667,7 +673,7 @@ impl<Q: Queue> Device<Q> {
             got[0] == want
         });
         r.map_err(Error::Queue)?;
-        self.bound(c.draws);
+        self.bound(c);
         let mut got = [0u32];
         self.queue.read(self.fence, &mut got);
         if got[0] != want {
@@ -708,12 +714,18 @@ impl<Q: Queue> Device<Q> {
             if let (Some(pools), false) = (&pools, self.draw_pools_bound) {
                 draw::texture_pools(&mut p, pools)?;
             }
+            draw::invalidate(&mut p)?;
         }
         let head_len = p.len();
         let mut tail = [0u32; 32];
         let mut t = Push::new(&mut tail);
-        push::wait_for_idle(&mut t)?;
-        push::release_semaphore(&mut t, self.fence, want)?;
+        if c.on_3d {
+            draw::wait_for_idle(&mut t)?;
+            draw::release_semaphore(&mut t, self.fence, want, false)?;
+        } else {
+            push::wait_for_idle(&mut t)?;
+            push::release_semaphore(&mut t, self.fence, want)?;
+        }
         let tail_len = t.len();
         let mut seg: Vec<u32> = Vec::with_capacity(head_len + c.words.len() + tail_len);
         seg.extend_from_slice(&head[..head_len]);
@@ -822,6 +834,7 @@ impl Commands {
         dispatch::launch(&mut pb, &p.kernel, qmd_va)?;
         let n = pb.len();
         self.words.extend_from_slice(&buf[..n]);
+        self.on_3d = false;
         self.dispatches += 1;
         Ok(())
     }
@@ -863,12 +876,12 @@ impl Commands {
         self.launch(dev, p, &mut root, groups)
     }
 
-    /// `vkCmdPipelineBarrier` (compute to compute): later work starts only after
+    /// `vkCmdPipelineBarrier`: later work starts only after
     /// everything before has finished and its writes are visible.
     pub fn barrier(&mut self) -> Result<(), Error> {
         let mut buf = [0u32; 4];
         let mut p = Push::new(&mut buf);
-        push::wait_for_idle(&mut p)?;
+        if self.on_3d { draw::wait_for_idle(&mut p)? } else { push::wait_for_idle(&mut p)? }
         let n = p.len();
         self.words.extend_from_slice(&buf[..n]);
         Ok(())
@@ -883,10 +896,14 @@ impl Commands {
         if self.pass.is_some() {
             return Err(Error::Pass);
         }
-        self.barrier()?;
         let mut buf = [0u32; 8];
         let mut p = Push::new(&mut buf);
-        push::write_timestamp(&mut p, b.va + at, 1)?;
+        if self.on_3d {
+            draw::release_semaphore(&mut p, b.va + at, 1, true)?;
+        } else {
+            self.barrier()?;
+            push::write_timestamp(&mut p, b.va + at, 1)?;
+        }
         let n = p.len();
         self.words.extend_from_slice(&buf[..n]);
         Ok(())

@@ -106,7 +106,7 @@ impl Gpu {
         }
     }
 
-    fn method(&mut self, m: u32, v: u32) {
+    pub(crate) fn method(&mut self, m: u32, v: u32) {
         use push::method::*;
         match m {
             LINE_LENGTH_IN => self.line_len = v,

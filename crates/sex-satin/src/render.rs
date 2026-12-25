@@ -166,6 +166,7 @@ impl Commands {
         }
         if self.dispatches > 0 {
             self.barrier()?;
+            self.record(4, draw::invalidate)?;
         }
         let mut t = Targets { depth: pass.depth.map(|a| a.surface()).transpose()?, clear_depth: pass.clear_depth, samples: pass.samples, ..Targets::default() };
         if pass.colors.len() > draw::COLORS {
@@ -178,6 +179,7 @@ impl Commands {
         self.record(320, |p| draw::begin(p, &t))?;
         self.pass = Some((pass.colors.len() as u32, t.depth.is_some()));
         self.draws = true;
+        self.on_3d = true;
         Ok(())
     }
 

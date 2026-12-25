@@ -278,7 +278,10 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     let (smooth, smooth_depth) = (smooth?, smooth_depth?);
     let resolver = dev.create_resolver()?;
     let mut c = dev.commands();
-    c.begin(&Pass { colors: &[on(&smooth)], depth: Some((&smooth_depth).into()), clear_depth: Some(1.0), samples: Samples::Four })?;
+    // Cleared with one sample a pixel, so a compressed target starts out compressed.
+    c.begin(&Pass { colors: &[on(&smooth)], ..Pass::default() })?;
+    c.end()?;
+    c.begin(&Pass { colors: &[Color { clear: None, ..on(&smooth) }], depth: Some((&smooth_depth).into()), clear_depth: Some(1.0), samples: Samples::Four })?;
     c.draw(dev, &scene_pipe, &[&[Bound::Buffer(&vertices)]], &push(0), Draw::vertices(12))?;
     c.end()?;
     c.resolve(dev, &resolver, &smooth, (&first).into())?;
