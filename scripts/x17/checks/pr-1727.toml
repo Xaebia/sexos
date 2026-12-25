@@ -1,0 +1,52 @@
+# Megawave 6 Lane P2: x17 R1 hardware sweep (AlienFX, AWCC thermal floor, SOF DMIC, TB4 NHI, eDP EDID/VRR).
+name = "pr-1727"
+about = "x17 R1 hardware sweep: AlienFX, AWCC fans, SOF DMIC route, TB4 NHI, iGPU eDP EDID, no crashes"
+proof = "P2"
+
+[[step]]
+send = "hw sexusb.alienfx"
+wait = 6
+expect = ['\[sexusb\.alienfx\] slot=\d+ vendor=0x187c product=0x0550']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw sexacpi.awcc"
+wait = 6
+expect = ['fans=\d+ sensors=\d+ profiles=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw bell.dsp"
+wait = 6
+expect = ['ready inputs=\d+ outputs=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw bell.mic.card"
+wait = 6
+expect = ['\[bell\.mic\.card\] input=-?\d+ codec=-?\d+ sof_dmic=[01]']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw sexusb.thunderbolt"
+wait = 6
+expect = ['nhi=1']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw display.intel.edid"
+wait = 6
+expect = ['\[display\.intel\.edid\] port=\S+ bytes=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw sexusb.controllers"
+wait = 6
+expect = ['held=2 running=2']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.|earlier start']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexusb', 'sexacpi', 'sexbell', 'sexdisplay', 'saddle']

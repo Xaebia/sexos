@@ -34,6 +34,8 @@ sex-laptop = { path = "../../crates/sex-laptop" }
 sex-i2c-dw = { path = "../../crates/sex-i2c-dw" }
 sex-hid-touch = { path = "../../crates/sex-hid-touch" }
 sex-hda-realtek = { path = "../../crates/sex-hda-realtek" }
+sex-sdhci = { path = "../../crates/sex-sdhci" }
+harness = { path = "../../crates/harness" }
 p256 = { version = "=0.13.2", default-features = false, features = ["arithmetic"] }
 acpi = { path = "../../vendor/acpi-6.1.1", default-features = false, features = ["alloc", "aml"] }
 sex_pdx = { package = "sex-pdx-model", path = "pdx-model" }
@@ -143,5 +145,11 @@ doc = false
 [[bin]]
 name = "drv_wifi_rtw"
 path = "fuzz_targets/drv_wifi_rtw.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "drv_sdhci"
+path = "fuzz_targets/drv_sdhci.rs"
 test = false
 doc = false

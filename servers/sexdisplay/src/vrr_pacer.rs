@@ -98,6 +98,21 @@ impl VrrConfig {
         Self::new(48, 240, DEFAULT_EWMA_ALPHA_Q16, DEFAULT_MAX_SLEW_US, true, 3)
     }
 
+    /// Alienware x17 R1 360 Hz eDP Adaptive-Sync preset (`48..=360 Hz`, 3x LFC).
+    #[inline]
+    pub const fn edp_48_360() -> Self {
+        Self::new(48, 360, DEFAULT_EWMA_ALPHA_Q16, DEFAULT_MAX_SLEW_US, true, 3)
+    }
+
+    /// Constructs a [`VrrConfig`] from a validated EDID/panel `[min_hz, max_hz]` range.
+    #[inline]
+    pub const fn from_edid_range(min_hz: u16, max_hz: u16) -> Option<Self> {
+        if min_hz == 0 || min_hz > max_hz || (min_hz as u32) < MIN_SUPPORTED_HZ || (max_hz as u32) > MAX_SUPPORTED_HZ {
+            return None;
+        }
+        Some(Self::new(min_hz as u32, max_hz as u32, DEFAULT_EWMA_ALPHA_Q16, DEFAULT_MAX_SLEW_US, true, 3))
+    }
+
     /// Standard FreeSync desktop preset (`48..=144 Hz`, 3x LFC, `2000 us` slew cap).
     #[inline]
     pub const fn freesync_48_144() -> Self {
@@ -385,5 +400,25 @@ mod tests {
         assert!(hitch.ewma_render_us > 10_000 && hitch.ewma_render_us < 10_800);
         assert!(hitch.panel_interval_us <= 8_333 + DEFAULT_MAX_SLEW_US);
         assert!(hitch.slew_clamped);
+    }
+
+    #[test]
+    fn edp_360hz_vrr_clamps_bounds_and_engages_lfc() {
+        let cfg = VrrConfig::edp_48_360();
+        assert_eq!((cfg.min_hz, cfg.max_hz), (48, 360));
+        assert_eq!(cfg.min_interval_us(), 2_778);
+        assert!(VrrConfig::from_edid_range(120, 60).is_none());
+        assert!(VrrConfig::from_edid_range(48, 360).is_some());
+
+        let mut pacer = VrrPacer::new(VrrConfig::new(48, 360, Q16_ONE, 50_000, true, 3));
+        // 500 fps render (2000 us) clamps to 360 Hz (2778 us).
+        let fast = pacer.record_frame(2_000);
+        assert_eq!(fast.panel_interval_us, 2_778);
+        assert!(!fast.lfc_active);
+        // 30 fps render (33333 us) triggers 2x LFC (16667 us = 60 Hz).
+        let slow = pacer.record_frame(33_333);
+        assert!(slow.lfc_active);
+        assert_eq!(slow.lfc_multiplier, 2);
+        assert_eq!(slow.panel_interval_us, 16_667);
     }
 }

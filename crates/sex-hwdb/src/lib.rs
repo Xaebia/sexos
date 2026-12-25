@@ -219,8 +219,8 @@ fn exact(vendor: u16, device: u16) -> Option<Device> {
         (0x10ec, 0x3000) => known("Killer E3000/E3100G 2.5GbE (RTL8125 family)", Net, Driven),
         (0x10ec, 0x8168) => known("RTL8111/8168 Gigabit", Net, Driven),
         (0x10ec, 0x8139) => known("RTL8139 Fast Ethernet", Net, Unsupported),
-        (0x10ec, 0x525a) => known("RTS525A PCIe card reader", Drive, Planned),
-        (0x10ec, 0x522a) => known("RTS522A PCIe card reader", Drive, Planned),
+        (0x10ec, 0x525a) => known("RTS525A PCIe card reader", Saddle, InProgress),
+        (0x10ec, 0x522a) => known("RTS522A PCIe card reader", Saddle, InProgress),
         // ZimaBoard 2 (Twin Lake N150) & ZimaCube / ZimaCube Pro (Alder Lake-U).
         (0x8086, 0x46d4) | (0x8086, 0x46d1) => known("UHD Graphics (Alder Lake-N / Twin Lake N150)", Display, Firmware),
         (0x8086, 0x46a6) | (0x8086, 0x46a8) | (0x8086, 0x46b3) => known("Iris Xe / UHD Graphics (Alder Lake-U)", Display, Firmware),

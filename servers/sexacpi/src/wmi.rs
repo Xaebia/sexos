@@ -64,7 +64,14 @@ impl awcc::Firmware for Wmax<'_> {
 }
 
 /// The Alienware fan controller, when the machine has one.
-pub struct Awcc { dev: AmlName, method: [u8; 4], pub inventory: awcc::Inventory, pub last: awcc::Reading, reads: u32 }
+pub struct Awcc {
+    dev: AmlName,
+    method: [u8; 4],
+    pub inventory: awcc::Inventory,
+    pub last: awcc::Reading,
+    reads: u32,
+    curve: Option<awcc::AwccFanCurve>,
+}
 
 impl Awcc {
     pub fn find(aml: &Aml, devices: &[Device]) -> Option<Self> {
@@ -89,14 +96,35 @@ impl Awcc {
         for p in inventory.profiles() {
             serial_println!("[sexacpi.awcc.profile] id={:#04x} kind={}", p, awcc::kind(*p).map_or("unknown", awcc::kind_name));
         }
-        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0 })
+        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, curve: None })
     }
 
     fn fw<'a>(&'a self, aml: &'a Aml) -> Wmax<'a> { Wmax { aml, dev: &self.dev, method: self.method } }
 
     /// New fan speeds and temperatures; a summary line about once a minute.
+    /// When a custom AWCC curve is active, enforces the thermal safety floor on every tick.
     pub fn refresh(&mut self, aml: &Aml) {
-        let r = awcc::read(&mut self.fw(aml), &self.inventory);
+        let mut r = awcc::read(&mut self.fw(aml), &self.inventory);
+        if let Some(curve) = self.curve {
+            let inv = self.inventory;
+            if let Some(boost) = awcc::apply_curve(&mut self.fw(aml), &inv, &r, &curve) {
+                r.profile = Some(awcc::PROFILE_CUSTOM);
+                if self.reads % 60 == 0 || r.hottest_celsius().is_none() {
+                    serial_println!("[sexacpi.awcc.curve] temp_c={} boost={} fans={} blind={}",
+                        r.hottest_celsius().unwrap_or(awcc::FAILSAFE_BLIND_TEMP_C),
+                        boost,
+                        inv.fan_count,
+                        r.hottest_celsius().is_none() as u8);
+                }
+            } else {
+                self.curve = None;
+                if let Some(fallback) = awcc::for_profile(Profile::Balanced, inv.profiles()) {
+                    let _ = awcc::activate(&mut self.fw(aml), &inv, fallback);
+                    r.profile = Some(fallback);
+                }
+                serial_println!("[sexacpi.awcc.curve] fallback=balanced reason=apply_failed");
+            }
+        }
         self.reads = self.reads.wrapping_add(1);
         if self.reads % 60 == 1 || r.profile != self.last.profile {
             let mut fans = alloc::string::String::new();
@@ -117,6 +145,7 @@ impl Awcc {
             serial_println!("[sexacpi.awcc.set] desktop={} firmware=none", p.name());
             return;
         };
+        self.curve = None;
         let inv = self.inventory;
         let ok = awcc::activate(&mut self.fw(aml), &inv, id);
         serial_println!("[sexacpi.awcc.set] desktop={} firmware={:#04x} kind={} ok={}", p.name(), id, awcc::kind(id).map_or("unknown", awcc::kind_name), ok as u8);
@@ -124,6 +153,18 @@ impl Awcc {
 
     /// Directly activates a specific AWCC thermal profile kind (from Spindle `profile <name>`).
     pub fn set_kind(&mut self, aml: &Aml, wanted: awcc::Kind) {
+        if wanted == awcc::Kind::Custom {
+            let curve = self.curve.unwrap_or_else(awcc::AwccFanCurve::default_balanced);
+            self.curve = Some(curve);
+            let inv = self.inventory;
+            let applied = awcc::apply_curve(&mut self.fw(aml), &inv, &self.last, &curve);
+            serial_println!("[sexacpi.awcc.set] kind=custom firmware={:#04x} ok={} boost={}",
+                awcc::PROFILE_CUSTOM, applied.is_some() as u8, applied.unwrap_or(0));
+            self.reads = 0;
+            self.refresh(aml);
+            return;
+        }
+        self.curve = None;
         let id = self.inventory.profiles().iter().copied().find(|&p| awcc::kind(p) == Some(wanted))
             .or_else(|| (wanted == awcc::Kind::GMode).then_some(awcc::PROFILE_GMODE));
         let Some(id) = id else {

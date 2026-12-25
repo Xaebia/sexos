@@ -26,6 +26,26 @@ pub const MAX_DUTY_PCT: u8 = 100;
 const MPCT_PER_PCT: u32 = 1_000;
 const MAX_DUTY_MPCT: u32 = (MAX_DUTY_PCT as u32) * MPCT_PER_PCT;
 
+/// Temperature (millidegrees Celsius) at and above which fans may NEVER stop (`0%`).
+pub const SAFETY_FLOOR_TEMP_MC: i32 = 60 * MC_PER_C;
+
+/// Minimum safe fan PWM duty (%) enforced at high temperature.
+pub const fn min_safe_duty_pct(temp_mc: i32) -> u8 {
+    if temp_mc < SAFETY_FLOOR_TEMP_MC {
+        0
+    } else if temp_mc < 70 * MC_PER_C {
+        20
+    } else if temp_mc < 80 * MC_PER_C {
+        35
+    } else if temp_mc < 90 * MC_PER_C {
+        60
+    } else if temp_mc < 95 * MC_PER_C {
+        85
+    } else {
+        100
+    }
+}
+
 /// Errors returned when constructing or validating a [`FanCurve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurveError {
@@ -37,6 +57,8 @@ pub enum CurveError {
     NotStrictlyAscending,
     /// A control point duty cycle exceeded `100%`.
     DutyOutOfRange,
+    /// A point or segment at high temperature (`>= 60°C`) drops below the safety floor.
+    UnsafeThermalFloor,
 }
 
 /// A single `(temperature_mc, duty_pct)` control point on a [`FanCurve`].
@@ -197,6 +219,32 @@ impl FanCurve {
     /// returning the rounded target PWM duty percentage (`0..=100`).
     pub fn eval(&self, temp_mc: i32) -> u8 {
         mpct_to_pct_rounded(self.eval_mpct(temp_mc))
+    }
+
+    /// Validates that every point and interpolated high-temperature point (`>= 60°C`)
+    /// respects [`min_safe_duty_pct`].
+    pub fn validate_safety_floor(&self) -> Result<(), CurveError> {
+        for pt in self.points() {
+            if pt.duty_pct < min_safe_duty_pct(pt.temp_mc) {
+                return Err(CurveError::UnsafeThermalFloor);
+            }
+        }
+        let mut temp_c = 60i32;
+        while temp_c <= 100 {
+            let temp_mc = temp_c * MC_PER_C;
+            if self.eval(temp_mc) < min_safe_duty_pct(temp_mc) {
+                return Err(CurveError::UnsafeThermalFloor);
+            }
+            temp_c += 1;
+        }
+        Ok(())
+    }
+
+    /// Constructs a [`FanCurve`] and verifies its high-temperature safety floor.
+    pub fn from_pairs_safe(pairs: &[(i32, u8)]) -> Result<Self, CurveError> {
+        let curve = Self::from_pairs(pairs)?;
+        curve.validate_safety_floor()?;
+        Ok(curve)
     }
 }
 
@@ -503,6 +551,18 @@ impl FanController {
             slew_clamped,
         }
     }
+
+    /// Advances the fan controller while clamping output to [`min_safe_duty_pct`]
+    /// so fans can never be stalled at high temperature even during slew ramp-up.
+    pub fn update_safe(&mut self, temp_mc: i32, dt_ms: u32) -> FanUpdate {
+        let mut upd = self.update(temp_mc, dt_ms);
+        let floor = min_safe_duty_pct(temp_mc);
+        if upd.duty_pct < floor {
+            upd.duty_pct = floor;
+            self.current_duty_mpct = Some((floor as u32) * MPCT_PER_PCT);
+        }
+        upd
+    }
 }
 
 #[inline]
@@ -681,5 +741,22 @@ mod tests {
         assert_eq!(FanPreset::from_u8(1), Some(FanPreset::Balanced));
         assert_eq!(FanPreset::from_u8(2), Some(FanPreset::Performance));
         assert_eq!(FanPreset::from_u8(3), None);
+    }
+
+    #[test]
+    fn safety_floor_rejects_zero_fan_at_high_temp_and_clamps_runtime_updates() {
+        assert!(FanPreset::Silent.curve().validate_safety_floor().is_ok());
+        assert!(FanPreset::Balanced.curve().validate_safety_floor().is_ok());
+        assert!(FanPreset::Performance.curve().validate_safety_floor().is_ok());
+
+        assert_eq!(
+            FanCurve::from_pairs_safe(&[(40_000, 0), (75_000, 0), (95_000, 100)]),
+            Err(CurveError::UnsafeThermalFloor)
+        );
+
+        let mut ctrl = FanController::from_preset(FanPreset::Silent);
+        let _ = ctrl.update_safe(40_000, 1_000);
+        let hot = ctrl.update_safe(85_000, 100);
+        assert!(hot.duty_pct >= min_safe_duty_pct(85_000));
     }
 }

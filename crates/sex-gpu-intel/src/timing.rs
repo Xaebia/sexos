@@ -14,6 +14,49 @@ pub struct Timing {
     pub flags: u8,
 }
 
+/// Minimum and maximum supported Adaptive-Sync VRR refresh range (Hz).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VrrRange {
+    pub min_hz: u16,
+    pub max_hz: u16,
+}
+
+impl VrrRange {
+    pub const MIN_SUPPORTED_HZ: u16 = 20;
+    pub const MAX_SUPPORTED_HZ: u16 = 1000;
+
+    /// Returns `true` when `[min_hz, max_hz]` is a non-degenerate VRR range within display hardware bounds.
+    pub const fn is_valid(&self) -> bool {
+        self.min_hz >= Self::MIN_SUPPORTED_HZ
+            && self.max_hz <= Self::MAX_SUPPORTED_HZ
+            && self.min_hz < self.max_hz
+    }
+
+    /// Clamps `hz` into `[min_hz, max_hz]`.
+    pub const fn clamp_hz(&self, hz: u16) -> u16 {
+        if hz < self.min_hz {
+            self.min_hz
+        } else if hz > self.max_hz {
+            self.max_hz
+        } else {
+            hz
+        }
+    }
+
+    /// Clamps a refresh rate in millihertz into `[min_hz * 1000, max_hz * 1000]`.
+    pub const fn clamp_mhz(&self, mhz: u32) -> u32 {
+        let min = self.min_hz as u32 * 1_000;
+        let max = self.max_hz as u32 * 1_000;
+        if mhz < min {
+            min
+        } else if mhz > max {
+            max
+        } else {
+            mhz
+        }
+    }
+}
+
 impl Timing {
     /// Refresh in millihertz.
     pub fn refresh_mhz(&self) -> u32 {
@@ -26,6 +69,57 @@ impl Timing {
     pub fn same_raster(&self, other: &Timing) -> bool {
         self.h == other.h && self.v == other.v && self.flags == other.flags
     }
+
+    /// Adaptive-Sync VRR total vertical lines (`v[3]`) needed to achieve `target_mhz`
+    /// while holding pixel clock and `h[3]` constant. Validates against vsync end
+    /// (`v[2]`) and the Gen12 13-bit `VTOTAL` register ceiling (`8191`).
+    pub fn vtotal_for_refresh_mhz(&self, target_mhz: u32) -> Option<u16> {
+        if self.clock_khz == 0 || self.h[3] == 0 || target_mhz == 0 {
+            return None;
+        }
+        let denom = self.h[3] as u64 * target_mhz as u64;
+        let numer = self.clock_khz as u64 * 1_000_000;
+        let vtotal = (numer + denom / 2) / denom;
+        if vtotal < self.v[2] as u64 || vtotal > 8191 {
+            return None;
+        }
+        Some(vtotal as u16)
+    }
+}
+
+/// Decodes EDID Display Range Limits (`0xFD`) from the base block's four
+/// 18-byte descriptor slots, including EDID 1.4 >255 Hz vertical rate offsets (e.g. 360 Hz).
+pub fn edid_vrr_range(edid: &[u8]) -> Option<VrrRange> {
+    if edid.len() < 128 {
+        return None;
+    }
+    // VESA E-EDID 1.4+ (version 1, revision >= 4) defines byte 4 rate-offset flags.
+    let edid_14 = edid[18] == 1 && edid[19] >= 4;
+    for d in edid[54..126].chunks(18) {
+        if d.len() == 18 && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0xFD {
+            // E-EDID 1.4 Section 3.10.3.3: byte 4 bits 1:0 = vertical rate offsets:
+            // 00 = none, 01 = reserved, 10 = max +255 Hz, 11 = min & max +255 Hz.
+            let (min_off, max_off) = if edid_14 {
+                match d[4] & 0x03 {
+                    0x00 => (0u16, 0u16),
+                    0x01 => continue,
+                    0x02 => (0u16, 255u16),
+                    0x03 => (255u16, 255u16),
+                    _ => unreachable!(),
+                }
+            } else {
+                (0u16, 0u16)
+            };
+            let range = VrrRange {
+                min_hz: d[5] as u16 + min_off,
+                max_hz: d[6] as u16 + max_off,
+            };
+            if range.is_valid() {
+                return Some(range);
+            }
+        }
+    }
+    None
 }
 
 /// Decode one 18-byte EDID detailed timing descriptor. None for the display

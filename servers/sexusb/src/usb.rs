@@ -38,6 +38,8 @@ mod sleep;
 mod eject_guard;
 #[path = "media.rs"]
 mod media;
+#[path = "alienfx.rs"]
+mod alienfx;
 #[allow(dead_code)]
 #[path = "ctap2_hid.rs"]
 pub mod ctap2_hid;
@@ -54,7 +56,7 @@ const IN_FLIGHT: u32 = 4;
 const REPORT: u64 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role { None, Keyboard, Pointer, Hub, Media, PointerMedia }
+pub enum Role { None, Keyboard, Pointer, Hub, Media, PointerMedia, AlienFx }
 
 /// A USB mass storage device (bulk-only transport, SCSI commands): a stick, a card
 /// reader, an external disk. Files sees it as disk `disk`.
@@ -224,6 +226,8 @@ pub struct Usb {
     suspended: [u64; MAX_CTL],
     /// Writes since the last cache flush, per mounted disk (keyed by disk slot).
     eject_guard: eject_guard::SafeEjectGuard,
+    /// AlienFX keyboard & chassis HID LED controller (`187c:0550`), when present.
+    alienfx: Option<(usize, alienfx::AlienFxController)>,
 }
 
 const BOUNCE: u64 = sex_pdx::usb_disk::BUFFER_BYTES + 8192;
@@ -249,7 +253,7 @@ impl Usb {
             generation: 0, changed: false, freed: 0, ether: None, net_region: 0, ether_buffers: ((0, 0), (0, 0)),
             bt: None, bt_region: 0, bt_buffers: ((0, 0), (0, 0), (0, 0)), bt_sco_mem: ((0, 0), (0, 0), (0, 0)), bt_keys: [(0, 0, 0); 8], bt_buttons: [(0, 0); 8],
             audio: None, audio_region: 0, audio_buffers: (0, 0), audio_ring: (0, 0), mic: None, mic_buffers: (0, 0),
-            uvc: None, uvc_region: 0, uvc_ring: (0, 0), uvc_buffers: (0, 0), media: [(0, 0, crate::hid::MediaLayout { fields: [crate::hid::MediaField { report_id: 0, bit: 0, size: 0, key: 0, array: false, umin: 0, umax: 0, lmin: 0 }; crate::hid::MEDIA_FIELDS], n: 0, ids: false }); 8], suspended: [0; MAX_CTL], eject_guard: eject_guard::SafeEjectGuard::new() }
+            uvc: None, uvc_region: 0, uvc_ring: (0, 0), uvc_buffers: (0, 0), media: [(0, 0, crate::hid::MediaLayout { fields: [crate::hid::MediaField { report_id: 0, bit: 0, size: 0, key: 0, array: false, umin: 0, umax: 0, lmin: 0 }; crate::hid::MEDIA_FIELDS], n: 0, ids: false }); 8], suspended: [0; MAX_CTL], eject_guard: eject_guard::SafeEjectGuard::new(), alienfx: None }
     }
 
     /// Adds another controller; Ok(its index).
@@ -571,6 +575,23 @@ impl Usb {
         self.dev[i].ep0 = ring;
         r
     }
+    fn send_alienfx_packet(&mut self, i: usize, iface: u8, pkt: &alienfx::HidPacket) -> Result<(), Failure> {
+        let Some(mem) = self.dev[i].mem else { return Err(Failure::Code(0)) };
+        unsafe { core::ptr::copy_nonoverlapping(pkt.bytes.as_ptr(), mem.buf.1 as *mut u8, alienfx::PACKET_LEN) };
+        self.get(i, pkt.bm_request_type(), pkt.b_request(), pkt.w_value(), iface as u16, mem.buf.0, alienfx::PACKET_LEN as u16)?;
+        Ok(())
+    }
+
+    pub fn alienfx_sleep(&mut self, asleep: bool) {
+        let Some((i, mut ctrl)) = self.alienfx else { return };
+        let pkt = if asleep { ctrl.sleep_dim().ok().flatten() } else { ctrl.wake_restore().ok().flatten() };
+        if let Some(pkt) = pkt {
+            let ok = self.send_alienfx_packet(i, ctrl.iface, &pkt).is_ok();
+            log!("[sexusb.alienfx.sleep] slot={} asleep={} brightness={} ok={}", ctrl.slot, asleep as u8, if asleep { 0 } else { ctrl.brightness }, ok as u8);
+        }
+        self.alienfx = Some((i, ctrl));
+    }
+
     fn set(&mut self, i: usize, rt: u8, req: u8, value: u16, index: u16) -> Result<u32, Failure> {
         self.get(i, rt, req, value, index, 0, 0)
     }
@@ -660,6 +681,29 @@ impl Usb {
                     media = true;
                     log!("[sexusb.hid.media] slot={} iface={} fields={} report_ids={} pointer={}", self.dev[i].slot, iface, m.n, m.ids as u8, pointer as u8);
                 }
+            }
+            if !pointer && !media && alienfx::is_alienfx(self.dev[i].vendor, self.dev[i].product) {
+                let mut ctrl = alienfx::AlienFxController::new(self.dev[i].slot, iface);
+                let mut ok = true;
+                if let Ok(pkt) = ctrl.reset() {
+                    ok &= self.send_alienfx_packet(i, iface, &pkt).is_ok();
+                }
+                if let Ok(pkt) = ctrl.set_zone(0, alienfx::Effect::Static { color: alienfx::Rgb::new(0, 180, 255) }) {
+                    ok &= self.send_alienfx_packet(i, iface, &pkt).is_ok();
+                }
+                if let Ok(pkt) = ctrl.set_brightness(alienfx::ZONE_ALL_MASK, 75) {
+                    ok &= self.send_alienfx_packet(i, iface, &pkt).is_ok();
+                }
+                if let Ok(pkt) = ctrl.apply(alienfx::ZONE_ALL_MASK) {
+                    ok &= self.send_alienfx_packet(i, iface, &pkt).is_ok();
+                }
+                log!("[sexusb.alienfx] slot={} vendor={:#06x} product={:#06x} iface={} brightness={} ok={}",
+                    self.dev[i].slot, self.dev[i].vendor, self.dev[i].product, iface, ctrl.brightness, ok as u8);
+                self.alienfx = Some((i, ctrl));
+                self.dev[i].intr[k].role = Role::AlienFx;
+                self.dev[i].intr[k].active = false;
+                self.stats.hid += 1;
+                return;
             }
             if !pointer && !media && sub == 1 && proto == 2 {
                 // A boot mouse whose descriptor we couldn't read: the boot protocol has a known layout.
@@ -836,6 +880,7 @@ impl Usb {
             e.active = false;
         }
         if keys_changed { self.send_keys(); }
+        if self.alienfx.is_some_and(|(idx, _)| idx == i) { self.alienfx = None; }
         self.ether_gone(i);
         self.bt_gone(i);
         self.audio_gone(i);
@@ -943,7 +988,7 @@ impl Usb {
                 for (b, byte) in report.iter().enumerate().take(4) { bits |= (*byte as u32) << (8 * b); }
                 self.dev[i].hub_pending |= bits & !1;
             }
-            Role::None => {}
+            Role::None | Role::AlienFx => {}
         }
         self.arm(i, k, 1);
     }
