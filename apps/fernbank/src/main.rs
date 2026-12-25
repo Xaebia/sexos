@@ -177,6 +177,10 @@ fn main() {
             "--env" => {
                 if let Some((k, v)) = it.next().as_deref().and_then(|kv| kv.split_once('=')) {
                     unsafe { std::env::set_var(k, v) };
+                    // Mesa's C code reads its own table (NVK_DEBUG), not Rust std's.
+                    if let (Ok(k), Ok(v)) = (std::ffi::CString::new(k), std::ffi::CString::new(v)) {
+                        unsafe { sex_libc::setenv(k.as_ptr(), v.as_ptr(), 1) };
+                    }
                     log(&format!("[fpkit.env] {k}={v}"));
                 }
             }

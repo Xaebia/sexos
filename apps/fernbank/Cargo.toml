@@ -26,7 +26,7 @@ sex-libc = { path = "../../crates/sex-libc" }
 # for the NVK platform shim
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-app = { path = "../../crates/sex-app", default-features = false }
-foreplay-showcase = { git = "https://github.com/xirtus/Foreplay", rev = "d605bff5a178f73fb5e7590de2793acbf1af5897" }
+foreplay-showcase = { git = "https://github.com/xirtus/Foreplay", rev = "9e0b56f3892318d61adf35a5c34e79e60e34b35f" }
 
 [workspace]
 
@@ -42,3 +42,7 @@ opt-level = 3
 debug = false
 panic = "abort"
 codegen-units = 16
+
+# The car models are code that runs once, at the start: small, not fast.
+[profile.release.package.foreplay-crumple]
+opt-level = "s"
