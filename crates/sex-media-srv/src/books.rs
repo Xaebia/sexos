@@ -16,6 +16,10 @@ use alloc::format;
 use alloc::vec::Vec;
 use sex_ebook::layout::Position as EbookPosition;
 
+/// Maximum accepted progress/duration value in seconds (~31.7 years).
+/// Prevents float-to-u64 saturation and downstream millisecond/tick overflows.
+const MAX_PROGRESS_SECS: f64 = 1_000_000_000.0;
+
 /// Dispatch an HTTP request to the OPDS 2.0 or Audiobookshelf router.
 /// Returns `None` if the path does not belong to `/opds/v2/*` or `/api/*`.
 pub fn handle_request(
@@ -27,13 +31,22 @@ pub fn handle_request(
 
     // OPDS 2.0
     if path == "/opds/v2/catalog" && req.method == Method::Get {
+        if resolve_user(catalog, req).is_none() {
+            return Some(HttpResponse::unauthorized("authentication required"));
+        }
         return Some(handle_opds_catalog(catalog, cfg, None));
     }
     if path == "/opds/v2/search" && req.method == Method::Get {
+        if resolve_user(catalog, req).is_none() {
+            return Some(HttpResponse::unauthorized("authentication required"));
+        }
         let q = req.query_param("query").unwrap_or_default();
         return Some(handle_opds_catalog(catalog, cfg, Some(&q)));
     }
     if let Some(id_str) = path.strip_prefix("/opds/v2/download/") {
+        if resolve_user(catalog, req).is_none() {
+            return Some(HttpResponse::unauthorized("authentication required"));
+        }
         let Some(item_id) = ItemId::parse(id_str) else {
             return Some(HttpResponse::bad_request("invalid book id"));
         };
@@ -42,23 +55,30 @@ pub fn handle_request(
 
     // Audiobookshelf REST API
     if path == "/api/libraries" && req.method == Method::Get {
+        if resolve_user(catalog, req).is_none() {
+            return Some(HttpResponse::unauthorized("authentication required"));
+        }
         return Some(handle_abs_libraries(catalog));
     }
     if let Some(id_str) = path.strip_prefix("/api/items/") {
         if !id_str.contains('/') && req.method == Method::Get {
+            let Some(uid) = resolve_user(catalog, req) else {
+                return Some(HttpResponse::unauthorized("authentication required"));
+            };
             let Some(item_id) = ItemId::parse(id_str) else {
                 return Some(HttpResponse::bad_request("invalid item id"));
             };
-            let uid = resolve_user(catalog, req);
             return Some(handle_abs_item(catalog, uid, item_id));
         }
     }
     if let Some(id_str) = path.strip_prefix("/api/me/progress/") {
         if !id_str.contains('/') {
+            let Some(uid) = resolve_user(catalog, req) else {
+                return Some(HttpResponse::unauthorized("authentication required"));
+            };
             let Some(item_id) = ItemId::parse(id_str) else {
                 return Some(HttpResponse::bad_request("invalid item id"));
             };
-            let uid = resolve_user(catalog, req);
             return match req.method {
                 Method::Get => Some(handle_abs_get_progress(catalog, uid, item_id)),
                 Method::Patch | Method::Post => Some(handle_abs_patch_progress(catalog, uid, item_id, req)),
@@ -70,13 +90,9 @@ pub fn handle_request(
     None
 }
 
-fn resolve_user(catalog: &Catalog, req: &HttpRequest) -> UserId {
-    if let Some(tok) = req.auth_token() {
-        if let Some(uid) = catalog.user_by_token(&tok) {
-            return uid;
-        }
-    }
-    catalog.default_user_id()
+fn resolve_user(catalog: &Catalog, req: &HttpRequest) -> Option<UserId> {
+    let tok = req.auth_token()?;
+    catalog.user_by_token(&tok)
 }
 
 fn handle_opds_catalog(catalog: &Catalog, cfg: &ServerConfig, query: Option<&str>) -> HttpResponse {
@@ -190,6 +206,9 @@ fn handle_opds_download(catalog: &Catalog, item_id: ItemId) -> HttpResponse {
     let Some(item) = catalog.get(item_id) else {
         return HttpResponse::not_found("publication not found");
     };
+    if !matches!(item.kind.tag(), KindTag::Book | KindTag::Audiobook) {
+        return HttpResponse::bad_request("item is not a downloadable publication");
+    }
     let Some(file) = item.file_ref() else {
         return HttpResponse::bad_request("item has no downloadable file");
     };
@@ -325,6 +344,16 @@ fn handle_abs_get_progress(catalog: &Catalog, uid: UserId, item_id: ItemId) -> H
     HttpResponse::json(200, j.into_string())
 }
 
+fn parse_validated_secs_ms(body: &str, key: &str) -> Result<u64, HttpResponse> {
+    let Some(secs) = json::extract_f64(body, key) else {
+        return Ok(0);
+    };
+    if !secs.is_finite() || secs < 0.0 || secs > MAX_PROGRESS_SECS {
+        return Err(HttpResponse::bad_request("invalid progress timestamp or duration"));
+    }
+    Ok((secs * 1000.0) as u64)
+}
+
 fn handle_abs_patch_progress(
     catalog: &mut Catalog,
     uid: UserId,
@@ -332,12 +361,15 @@ fn handle_abs_patch_progress(
     req: &HttpRequest,
 ) -> HttpResponse {
     let body = req.body_str();
-    let current_time_secs = json::extract_f64(body, "currentTime").unwrap_or(0.0).max(0.0);
-    let duration_secs = json::extract_f64(body, "duration").unwrap_or(0.0).max(0.0);
+    let pos_ms = match parse_validated_secs_ms(body, "currentTime") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dur_ms = match parse_validated_secs_ms(body, "duration") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let is_finished = json::extract_bool(body, "isFinished");
-
-    let pos_ms = (current_time_secs * 1000.0) as u64;
-    let dur_ms = (duration_secs * 1000.0) as u64;
 
     if catalog
         .update_progress(uid, item_id, pos_ms, dur_ms, is_finished, req.now_epoch)
@@ -348,19 +380,24 @@ fn handle_abs_patch_progress(
 
     // Optional e-book chapter/offset position (synced with sex-ebook::layout::Position).
     if let Some(ch) = json::extract_u64(body, "ebookChapter") {
-        let off = json::extract_u64(body, "ebookOffset").unwrap_or(0) as usize;
+        let Ok(chapter) = usize::try_from(ch) else {
+            return HttpResponse::bad_request("invalid ebookChapter");
+        };
+        let off_raw = json::extract_u64(body, "ebookOffset").unwrap_or(0);
+        let Ok(offset) = usize::try_from(off_raw) else {
+            return HttpResponse::bad_request("invalid ebookOffset");
+        };
         catalog.update_ebook_position(
             uid,
             item_id,
-            EbookPosition {
-                chapter: ch as usize,
-                offset: off,
-            },
+            EbookPosition { chapter, offset },
             req.now_epoch,
         );
     }
 
-    let st = catalog.playback_state(uid, item_id).unwrap();
+    let Some(st) = catalog.playback_state(uid, item_id) else {
+        return HttpResponse::not_found("item not found");
+    };
     let mut j = JsonBuf::new();
     j.begin_object();
     write_progress_fields(&mut j, item_id, st);
