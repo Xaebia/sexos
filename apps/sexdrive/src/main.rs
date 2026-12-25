@@ -403,7 +403,13 @@ fn nvme_wait(cq_va:u64,head:u32,cid:u16,phase:u32,irq:bool)->completion_wait::Re
 /// For a CQ slot that may hold any of several commands; `cid` is only for the log line.
 fn nvme_wait_any(cq_va:u64,head:u32,cid:u16,accept:impl Fn(u16)->bool,phase:u32,irq:bool,limit:u64)->completion_wait::Report{
     const QUICK_TURNS:u32=256;
-    let mut quick=0u32;
+    /// Ticks a polled wait only yields for. Counted in time, not turns: on the x17 256 turns
+    /// last about as long as one 128 KiB read, so a little less idle time made each read of
+    /// the second drive sleep out a tick (64 MiB in 450 ms instead of 44).
+    const QUICK_TICKS:u64=2;
+    /// Yields at most, for a clock that stands still.
+    const MOST_YIELDS:u32=1<<14;
+    let (started,mut quick)=(sex_pdx::get_ticks(),0u32);
     let mut inbox_busy=false;
     let cqe=(cq_va as *const u8).wrapping_add(head as usize*16)as *const u32;
     let report=completion_wait::wait_for(limit,accept,phase,||unsafe{
@@ -448,7 +454,7 @@ fn nvme_wait_any(cq_va:u64,head:u32,cid:u16,accept:impl Fn(u16)->bool,phase:u32,
         }
         // A device usually answers within microseconds: give the core away briefly
         // first, and only then sleep whole ticks, so a command does not cost a tick.
-        if quick<QUICK_TURNS{quick+=1;sex_pdx::sys_yield();Ok(())}else{sex_pdx::sys_wait_self_ticks(1)}
+        if quick<MOST_YIELDS&&sex_pdx::get_ticks().saturating_sub(started)<QUICK_TICKS{quick+=1;sex_pdx::sys_yield();Ok(())}else{sex_pdx::sys_wait_self_ticks(1)}
     });
     if irq&&report.result.is_ok(){let _=sex_pdx::device::irq_take();}
     // An interrupt that never arrives (a route that does not work on this machine, such
@@ -458,7 +464,7 @@ fn nvme_wait_any(cq_va:u64,head:u32,cid:u16,accept:impl Fn(u16)->bool,phase:u32,
         sex_pdx::serial_record!("[sexdrive.nvme.irq.silent] waits={} wakes=0 polling=1",IRQ_SILENT_WAITS);
     }
     // Only slow or failed waits are worth a line; the serial port is slow too.
-    if report.turns>QUICK_TURNS||report.result.is_err(){
+    if report.result.is_err()||if irq{report.turns>QUICK_TURNS}else{report.elapsed>QUICK_TICKS}{
         sex_pdx::serial_record!("[sexdrive.nvme.wait] cid={} head={} phase={} polls={} turns={} elapsed_ticks={} result={:?}",cid,head,phase,report.polls,report.turns,report.elapsed,report.result.map(|_|()));
     }
     report

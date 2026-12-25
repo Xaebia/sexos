@@ -37,3 +37,9 @@ flight, and stayed lost until a restart. Two changes:
   takes the first drive's queue down with it.
 
 The gate makes the emulated drive stall in the middle of a direct read and checks the bytes.
+
+**x17, v648, with both changes:** 9.5 GB of direct reads in four runs, no stall, 3,220 MiB/s. The
+same bytes in short pieces took 450 ms instead of v646's 44: 0.9 ms a command, so each one slept
+until the next clock tick. A polled wait yielded 256 times before it slept, which on the x17 is
+about as long as one 128 KiB read. It now yields for up to two ticks. The x17 has not confirmed
+this last change yet.
