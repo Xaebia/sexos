@@ -137,8 +137,124 @@ fn large_full_grid_blocker_terminates_cleanly() {
     ];
     let layout = layout_grid(&container, &items, 1000.0, Some(1000.0));
     assert_eq!(layout.items.len(), 3);
+    assert_eq!(layout.items[0].col_start, 0);
+    assert_eq!(layout.items[0].col_span, MAX_GRID_TRACKS);
+    assert_eq!(layout.items[0].row_start, 0);
+    assert_eq!(layout.items[0].row_span, MAX_GRID_TRACKS);
+    // Items 1 and 2 hit the full-grid overflow clamp at the last row.
+    assert_eq!(layout.items[1].row_start, MAX_GRID_TRACKS - 1);
+    assert_eq!(layout.items[2].row_start, MAX_GRID_TRACKS - 1);
     assert!(layout.cols.len() <= MAX_GRID_TRACKS);
     assert!(layout.rows.len() <= MAX_GRID_TRACKS);
+}
+
+#[test]
+fn line_end_index_allows_full_10k_track_span_and_negative_end_line() {
+    let c10k = GridContainer::new(
+        repeat(MAX_GRID_TRACKS, TrackSize::Px(1.0)),
+        repeat(MAX_GRID_TRACKS, TrackSize::Px(1.0)),
+    );
+    let items = vec![
+        GridItem::new(0)
+            .with_col(GridPlacement::range(1, 10_001))
+            .with_row(GridPlacement::range(1, 10_001)),
+        GridItem::new(1)
+            .with_col(GridPlacement::range(1, -1))
+            .with_row(GridPlacement::range(1, -1)),
+        GridItem::new(2)
+            .with_col(GridPlacement { start: GridLine::Auto, end: GridLine::Line(-1) })
+            .with_row(GridPlacement { start: GridLine::Auto, end: GridLine::Line(-1) }),
+        GridItem::new(3)
+            .with_col(GridPlacement::range(10_001, 10_001))
+            .with_row(GridPlacement { start: GridLine::Span(5), end: GridLine::Line(10_001) }),
+    ];
+    let layout = layout_grid(&c10k, &items, 10_000.0, Some(10_000.0));
+    assert_eq!((layout.items[0].col_start, layout.items[0].col_span), (0, MAX_GRID_TRACKS));
+    assert_eq!((layout.items[0].row_start, layout.items[0].row_span), (0, MAX_GRID_TRACKS));
+    assert_eq!((layout.items[1].col_start, layout.items[1].col_span), (0, MAX_GRID_TRACKS));
+    assert_eq!((layout.items[1].row_start, layout.items[1].row_span), (0, MAX_GRID_TRACKS));
+    assert_eq!((layout.items[2].col_start, layout.items[2].col_span), (MAX_GRID_TRACKS - 1, 1));
+    assert_eq!((layout.items[2].row_start, layout.items[2].row_span), (MAX_GRID_TRACKS - 1, 1));
+    assert_eq!((layout.items[3].col_start, layout.items[3].col_span), (MAX_GRID_TRACKS - 1, 1));
+    assert_eq!((layout.items[3].row_start, layout.items[3].row_span), (MAX_GRID_TRACKS - 5, 5));
+}
+
+#[test]
+fn pass3_secondary_axis_locked_respects_max_grid_tracks_bound() {
+    // Row flow: cursor_row reaches MAX_GRID_TRACKS after Item 0 fills all 10k rows.
+    let row_c = GridContainer::new(Vec::new(), Vec::new()).with_auto_flow(AutoFlow::Row);
+    let row_items = vec![
+        GridItem::new(0)
+            .with_col(GridPlacement::line(1))
+            .with_row(GridPlacement::range(1, 10_000)),
+        GridItem::new(1)
+            .with_col(GridPlacement::line(1))
+            .with_row(GridPlacement::auto()),
+        GridItem::new(2)
+            .with_col(GridPlacement::line(2))
+            .with_row(GridPlacement::span(5)),
+        GridItem::new(3)
+            .with_col(GridPlacement::line(3))
+            .with_row(GridPlacement { start: GridLine::Span(usize::MAX), end: GridLine::Auto }),
+    ];
+    let rl = layout_grid(&row_c, &row_items, 1000.0, None);
+    for p in &rl.items {
+        assert!(p.col_start.saturating_add(p.col_span) <= MAX_GRID_TRACKS, "row-flow col OOB: {p:?}");
+        assert!(p.row_start.saturating_add(p.row_span) <= MAX_GRID_TRACKS, "row-flow row OOB: {p:?}");
+    }
+    assert!(rl.rows.len() <= MAX_GRID_TRACKS);
+
+    // Column flow: symmetric check when cursor_col hits MAX_GRID_TRACKS.
+    let col_c = GridContainer::new(Vec::new(), Vec::new()).with_auto_flow(AutoFlow::Column);
+    let col_items = vec![
+        GridItem::new(0)
+            .with_row(GridPlacement::line(1))
+            .with_col(GridPlacement::range(1, 10_000)),
+        GridItem::new(1)
+            .with_row(GridPlacement::line(1))
+            .with_col(GridPlacement::auto()),
+        GridItem::new(2)
+            .with_row(GridPlacement::line(2))
+            .with_col(GridPlacement::span(5)),
+        GridItem::new(3)
+            .with_row(GridPlacement::line(3))
+            .with_col(GridPlacement { start: GridLine::Span(usize::MAX), end: GridLine::Auto }),
+    ];
+    let cl = layout_grid(&col_c, &col_items, 1000.0, Some(1000.0));
+    for p in &cl.items {
+        assert!(p.col_start.saturating_add(p.col_span) <= MAX_GRID_TRACKS, "col-flow col OOB: {p:?}");
+        assert!(p.row_start.saturating_add(p.row_span) <= MAX_GRID_TRACKS, "col-flow row OOB: {p:?}");
+    }
+    assert!(cl.cols.len() <= MAX_GRID_TRACKS);
+}
+
+#[test]
+fn sparse_rows_overflow_advances_cursor_and_stays_bounded() {
+    // 313 full-width items of row_span = 32 (<= SPARSE_ROW_EXPAND_LIMIT) fill all 10k rows in sparse_rows.
+    let mut items = Vec::with_capacity(513);
+    for i in 0..313usize {
+        let start_line = (i * 32 + 1) as i32;
+        items.push(
+            GridItem::new(i)
+                .with_col(GridPlacement::range(1, 10_001))
+                .with_row(GridPlacement::line_span(start_line, 32)),
+        );
+    }
+    for j in 0..200usize {
+        items.push(GridItem::new(313 + j));
+    }
+    let container = GridContainer::new(Vec::new(), Vec::new()).with_auto_flow(AutoFlow::Row);
+    let layout = layout_grid(&container, &items, 1000.0, None);
+    assert_eq!(layout.items.len(), 513);
+    assert!(layout.cols.len() <= MAX_GRID_TRACKS);
+    assert!(layout.rows.len() <= MAX_GRID_TRACKS);
+    for p in &layout.items {
+        assert!(p.col_start.saturating_add(p.col_span) <= MAX_GRID_TRACKS);
+        assert!(p.row_start.saturating_add(p.row_span) <= MAX_GRID_TRACKS);
+    }
+    for p in &layout.items[313..] {
+        assert_eq!(p.row_start, MAX_GRID_TRACKS - 1);
+    }
 }
 
 #[test]
