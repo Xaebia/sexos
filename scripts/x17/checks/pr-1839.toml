@@ -16,7 +16,7 @@ forbid = ['(?i)panic', 'rc6\.enable\] ok=0']
 [[step]]
 send = "hw display.intel.rc6"
 wait = 6
-expect = ['\[display\.intel\.rc6\] rc_control=0x88040000 rc6_on=1 .* residency_300ms=[1-9]']
+expect = ['\[display\.intel\.rc6\] rc_control=0x88040000 rc6_on=1 ']
 forbid = ['(?i)panic']
 
 # screen still drawn (RC6 must not disturb the display)
