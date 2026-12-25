@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Packs (many sealed blobs plus a sealed header), index files, config and locks.
 
-use crate::codec::{Dec, Enc};
+use crate::codec::{Dec, Enc, MAX_PREALLOC};
 use crate::crypto::{sha256, MasterKey, Rng};
 use crate::model::Timestamp;
 use crate::{ChunkerParams, Error, Id};
@@ -108,15 +108,22 @@ pub(crate) fn decode_pack_header(key: &MasterKey, sealed: &[u8], data_len: u64) 
     let mut d = Dec::new(&plain, PACK_HEADER_MAGIC, PACK_VERSION, "pack header")?;
     let n = d.count(42)?;
     let mut off: u64 = 0;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(MAX_PREALLOC));
     for _ in 0..n {
         let kind = BlobKind::from_code(d.u8()?)?;
         let flags = d.u8()?;
+        if flags & !FLAG_ZSTD != 0 {
+            return Err(Error::Unsupported("pack header: unknown blob flags".into()));
+        }
         let id = d.id()?;
         let length = d.u32()?;
         let raw_len = d.u32()?;
-        out.push(PackEntry { id, kind, offset: off as u32, length, raw_len, compressed: flags & FLAG_ZSTD != 0 });
-        off += length as u64;
+        let offset = u32::try_from(off).map_err(|_| Error::Corrupt("pack header: offset overflow".into()))?;
+        if offset.checked_add(length).is_none() {
+            return Err(Error::Corrupt("pack header: blob range overflow".into()));
+        }
+        off = off.checked_add(length as u64).ok_or_else(|| Error::Corrupt("pack header: length overflow".into()))?;
+        out.push(PackEntry { id, kind, offset, length, raw_len, compressed: flags & FLAG_ZSTD != 0 });
     }
     d.finish()?;
     if off != data_len {
@@ -131,7 +138,7 @@ pub(crate) fn split_pack(pack: &[u8]) -> Result<(usize, &[u8]), Error> {
         return Err(Error::Corrupt("pack too short".into()));
     }
     let hl = u32::from_le_bytes(pack[pack.len() - 4..].try_into().unwrap()) as usize;
-    if hl + 4 > pack.len() {
+    if hl.checked_add(4).map_or(true, |total| total > pack.len()) {
         return Err(Error::Corrupt("pack header length past start".into()));
     }
     let start = pack.len() - 4 - hl;
@@ -163,20 +170,30 @@ pub(crate) fn encode_index(packs: &[(Id, Vec<PackEntry>)]) -> Vec<u8> {
 pub(crate) fn decode_index(plain: &[u8]) -> Result<Vec<(Id, Vec<PackEntry>)>, Error> {
     let mut d = Dec::new(plain, INDEX_MAGIC, INDEX_VERSION, "index")?;
     let np = d.count(36)?;
-    let mut out = Vec::with_capacity(np);
+    let mut out = Vec::with_capacity(np.min(MAX_PREALLOC));
     for _ in 0..np {
         let pack = d.id()?;
         let n = d.count(46)?;
-        let mut entries = Vec::with_capacity(n);
+        let mut entries = Vec::with_capacity(n.min(MAX_PREALLOC));
         for _ in 0..n {
             let kind = BlobKind::from_code(d.u8()?)?;
             let flags = d.u8()?;
+            if flags & !FLAG_ZSTD != 0 {
+                return Err(Error::Unsupported("index: unknown blob flags".into()));
+            }
+            let id = d.id()?;
+            let offset = d.u32()?;
+            let length = d.u32()?;
+            let raw_len = d.u32()?;
+            if offset.checked_add(length).is_none() {
+                return Err(Error::Corrupt("index: blob range overflow".into()));
+            }
             entries.push(PackEntry {
-                id: d.id()?,
+                id,
                 kind,
-                offset: d.u32()?,
-                length: d.u32()?,
-                raw_len: d.u32()?,
+                offset,
+                length,
+                raw_len,
                 compressed: flags & FLAG_ZSTD != 0,
             });
         }
