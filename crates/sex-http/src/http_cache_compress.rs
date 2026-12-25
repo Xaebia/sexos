@@ -196,12 +196,31 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }
 
-/// Compute Adler-32 checksum (RFC 1950 zlib).
+/// Compute Adler-32 checksum (RFC 1950 zlib) with deferred modulo (`NMAX = 5552`).
 pub fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    // Largest chunk guaranteed not to overflow u32 `a`/`b` starting from `< 65521`.
+    const NMAX: usize = 5552;
     let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
+    for chunk in data.chunks(NMAX) {
+        let mut iter = chunk.chunks_exact(16);
+        for block in &mut iter {
+            let mut sum = 0u32;
+            let mut wsum = 0u32;
+            for (i, &byte) in block.iter().enumerate() {
+                let v = byte as u32;
+                sum += v;
+                wsum += (16 - i as u32) * v;
+            }
+            b += 16 * a + wsum;
+            a += sum;
+        }
+        for &byte in iter.remainder() {
+            a += byte as u32;
+            b += a;
+        }
+        a %= MOD_ADLER;
+        b %= MOD_ADLER;
     }
     (b << 16) | a
 }
@@ -273,6 +292,15 @@ struct BitReader<'a> {
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, byte_pos: 0, bit_buf: 0, bit_count: 0 }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        while self.bit_count <= 56 && self.byte_pos < self.data.len() {
+            self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_count;
+            self.byte_pos += 1;
+            self.bit_count += 8;
+        }
     }
 
     #[inline]
@@ -387,15 +415,87 @@ impl BitWriter {
 // --- RFC 1951 DEFLATE Decoder (Uncompressed, Fixed Huffman, Dynamic Huffman) ---
 
 const MAX_HUFFMAN_BITS: usize = 15;
+const HUFFMAN_FAST_BITS: usize = 10;
+
+const fn build_fixed_litlen_fast() -> [u16; 512] {
+    let mut table = [0u16; 512];
+    let mut sym = 0u16;
+    while sym < 288 {
+        let (code, len): (u16, u32) = if sym <= 143 {
+            (0x30 + sym, 8)
+        } else if sym <= 255 {
+            (0x190 + (sym - 144), 9)
+        } else if sym <= 279 {
+            (sym - 256, 7)
+        } else {
+            (0xC0 + (sym - 280), 8)
+        };
+        let rev = code.reverse_bits() >> (16 - len);
+        let entry = (sym << 4) | (len as u16);
+        let step = 1usize << len;
+        let mut idx = rev as usize;
+        while idx < 512 {
+            table[idx] = entry;
+            idx += step;
+        }
+        sym += 1;
+    }
+    table
+}
+
+const fn build_fixed_dist_fast() -> [u16; 32] {
+    let mut table = [0u16; 32];
+    let mut sym = 0u16;
+    while sym < 32 {
+        let rev = sym.reverse_bits() >> (16 - 5);
+        table[rev as usize] = (sym << 4) | 5;
+        sym += 1;
+    }
+    table
+}
+
+static FIXED_LITLEN_FAST: [u16; 512] = build_fixed_litlen_fast();
+static FIXED_DIST_FAST: [u16; 32] = build_fixed_dist_fast();
+
+#[inline]
+fn decode_fixed_fast(
+    table: &[u16],
+    fast_bits: u32,
+    reader: &mut BitReader<'_>,
+) -> Result<u16, DecodeError> {
+    if reader.bit_count < fast_bits {
+        reader.refill();
+        if reader.bit_count == 0 {
+            return Err(DecodeError::TruncatedInput);
+        }
+    }
+    let entry = table[(reader.bit_buf as usize) & (table.len() - 1)];
+    let len = (entry & 0x0F) as u32;
+    if len == 0 {
+        return Err(DecodeError::InvalidCode);
+    }
+    if len > reader.bit_count {
+        return Err(DecodeError::TruncatedInput);
+    }
+    reader.bit_buf >>= len;
+    reader.bit_count -= len;
+    Ok(entry >> 4)
+}
 
 struct CanonicalHuffman {
+    fast: Vec<u16>,
+    fast_bits: u32,
+    fast_mask: u64,
     counts: [u16; MAX_HUFFMAN_BITS + 1],
+    first_code: [u32; MAX_HUFFMAN_BITS + 1],
+    offsets: [u16; MAX_HUFFMAN_BITS + 1],
     symbols: Vec<u16>,
 }
 
 impl CanonicalHuffman {
     fn from_code_lengths(lengths: &[u8]) -> Result<Self, DecodeError> {
         let mut counts = [0u16; MAX_HUFFMAN_BITS + 1];
+        let mut max_len = 0usize;
         for &len in lengths {
             if len as usize > MAX_HUFFMAN_BITS {
                 return Err(DecodeError::InvalidHuffmanTable);
@@ -404,6 +504,9 @@ impl CanonicalHuffman {
                 counts[len as usize] = counts[len as usize]
                     .checked_add(1)
                     .ok_or(DecodeError::InvalidHuffmanTable)?;
+                if len as usize > max_len {
+                    max_len = len as usize;
+                }
             }
         }
 
@@ -419,49 +522,126 @@ impl CanonicalHuffman {
             return Err(DecodeError::InvalidHuffmanTable);
         }
 
-        let mut offsets = [0usize; MAX_HUFFMAN_BITS + 1];
-        let mut sum = 0usize;
+        let mut offsets = [0u16; MAX_HUFFMAN_BITS + 1];
+        let mut first_code = [0u32; MAX_HUFFMAN_BITS + 1];
+        let mut next_code = [0u32; MAX_HUFFMAN_BITS + 1];
+        let (mut sum, mut code) = (0u16, 0u32);
         for bits in 1..=MAX_HUFFMAN_BITS {
             offsets[bits] = sum;
-            sum += counts[bits] as usize;
+            sum += counts[bits];
+            code = (code + counts[bits - 1] as u32) << 1;
+            first_code[bits] = code;
+            next_code[bits] = code;
         }
 
+        let fast_bits = max_len.min(HUFFMAN_FAST_BITS);
+        let fast_len = 1usize << fast_bits;
+        let mut fast = vec![0u16; fast_len];
+        let mut write_pos = offsets;
         let mut symbols = vec![0u16; total_symbols];
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 0 {
-                symbols[offsets[len as usize]] = sym as u16;
-                offsets[len as usize] += 1;
+                let l = len as usize;
+                let c = next_code[l];
+                next_code[l] += 1;
+                symbols[write_pos[l] as usize] = sym as u16;
+                write_pos[l] += 1;
+                if l <= fast_bits {
+                    let rev = (c as u16).reverse_bits() >> (16 - l as u32);
+                    let entry = ((sym as u16) << 4) | (len as u16);
+                    let step = 1usize << l;
+                    let mut idx = rev as usize;
+                    while idx < fast_len {
+                        fast[idx] = entry;
+                        idx += step;
+                    }
+                }
             }
         }
-        Ok(Self { counts, symbols })
+        Ok(Self {
+            fast,
+            fast_bits: fast_bits as u32,
+            fast_mask: (fast_len - 1) as u64,
+            counts,
+            first_code,
+            offsets,
+            symbols,
+        })
     }
 
     #[inline]
     fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, DecodeError> {
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0usize);
-        for bits in 1..=MAX_HUFFMAN_BITS {
-            code |= reader.read_bit()? as i32;
-            let count = self.counts[bits] as i32;
-            if code - count < first {
-                return Ok(self.symbols[index + (code - first) as usize]);
+        if reader.bit_count < self.fast_bits {
+            reader.refill();
+            if reader.bit_count == 0 {
+                return Err(DecodeError::TruncatedInput);
             }
-            index += count as usize;
-            first = (first + count) << 1;
-            code <<= 1;
+        }
+        let entry = self.fast[(reader.bit_buf & self.fast_mask) as usize];
+        if entry != 0 {
+            let len = (entry & 0x0F) as u32;
+            if len <= reader.bit_count {
+                reader.bit_buf >>= len;
+                reader.bit_count -= len;
+                return Ok(entry >> 4);
+            }
+            return Err(DecodeError::TruncatedInput);
+        }
+        if reader.bit_count < self.fast_bits {
+            return Err(DecodeError::TruncatedInput);
+        }
+        self.decode_slow(reader)
+    }
+
+    fn decode_slow(&self, reader: &mut BitReader<'_>) -> Result<u16, DecodeError> {
+        let mut code = ((reader.bit_buf as u16).reverse_bits() >> (16 - self.fast_bits)) as i32;
+        let mut buf = reader.bit_buf >> self.fast_bits;
+        let mut avail = reader.bit_count - self.fast_bits;
+        for bits in (self.fast_bits as usize + 1)..=MAX_HUFFMAN_BITS {
+            if avail == 0 {
+                reader.bit_buf = buf;
+                reader.bit_count = 0;
+                reader.refill();
+                if reader.bit_count == 0 {
+                    return Err(DecodeError::TruncatedInput);
+                }
+                buf = reader.bit_buf;
+                avail = reader.bit_count;
+            }
+            code = (code << 1) | (buf & 1) as i32;
+            buf >>= 1;
+            avail -= 1;
+            let count = self.counts[bits] as i32;
+            let first = self.first_code[bits] as i32;
+            if count > 0 && code >= first && code - first < count {
+                reader.bit_buf = buf;
+                reader.bit_count = avail;
+                return Ok(self.symbols[self.offsets[bits] as usize + (code - first) as usize]);
+            }
         }
         Err(DecodeError::InvalidCode)
     }
 }
 
-fn fixed_litlen_table() -> CanonicalHuffman {
-    let mut lengths = [8u8; 288];
-    lengths[144..=255].fill(9);
-    lengths[256..=279].fill(7);
-    CanonicalHuffman::from_code_lengths(&lengths).expect("valid RFC 1951 fixed litlen")
-}
-
-fn fixed_dist_table() -> CanonicalHuffman {
-    CanonicalHuffman::from_code_lengths(&[5u8; 32]).expect("valid RFC 1951 fixed dist")
+#[inline]
+fn copy_lz77_match(out: &mut Vec<u8>, distance: usize, length: usize) {
+    let start = out.len() - distance;
+    if distance == 1 {
+        let b = out[start];
+        out.resize(out.len() + length, b);
+    } else if distance >= length {
+        out.extend_from_within(start..start + length);
+    } else {
+        out.reserve(length);
+        let mut remaining = length;
+        let mut chunk = distance;
+        while remaining > 0 {
+            let copy_len = remaining.min(chunk);
+            out.extend_from_within(start..start + copy_len);
+            remaining -= copy_len;
+            chunk = chunk.saturating_mul(2);
+        }
+    }
 }
 
 fn decode_dynamic_tables(
@@ -555,16 +735,43 @@ pub fn decode_deflate_raw_with_len(
                 }
                 reader.read_aligned_bytes_into(len as usize, &mut out)?;
             }
-            1 | 2 => {
-                let (litlen, dist_table) = if btype == 1 {
-                    (fixed_litlen_table(), Some(fixed_dist_table()))
-                } else {
-                    decode_dynamic_tables(&mut reader)?
-                };
+            1 => {
+                loop {
+                    let sym = decode_fixed_fast(&FIXED_LITLEN_FAST, 9, &mut reader)?;
+                    if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err(DecodeError::BombDetected);
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else if sym <= 285 {
+                        let li = (sym - 257) as usize;
+                        let length = LEN_BASE[li] as usize + reader.read_bits(LEN_EXTRA[li] as u32)? as usize;
+                        let d_sym = decode_fixed_fast(&FIXED_DIST_FAST, 5, &mut reader)? as usize;
+                        if d_sym >= 30 {
+                            return Err(DecodeError::InvalidDistance);
+                        }
+                        let distance = DIST_BASE[d_sym] as usize + reader.read_bits(DIST_EXTRA[d_sym] as u32)? as usize;
+                        if distance == 0 || distance > out.len() {
+                            return Err(DecodeError::InvalidDistance);
+                        }
+                        // Bomb guard BEFORE writing match bytes.
+                        if out.len().checked_add(length).map_or(true, |p| p > max_out) {
+                            return Err(DecodeError::BombDetected);
+                        }
+                        copy_lz77_match(&mut out, distance, length);
+                    } else {
+                        return Err(DecodeError::InvalidCode);
+                    }
+                }
+            }
+            2 => {
+                let (litlen, dist_table) = decode_dynamic_tables(&mut reader)?;
                 loop {
                     let sym = litlen.decode(&mut reader)?;
                     if sym < 256 {
-                        if out.len() + 1 > max_out {
+                        if out.len() >= max_out {
                             return Err(DecodeError::BombDetected);
                         }
                         out.push(sym as u8);
@@ -585,10 +792,7 @@ pub fn decode_deflate_raw_with_len(
                         if out.len().checked_add(length).map_or(true, |p| p > max_out) {
                             return Err(DecodeError::BombDetected);
                         }
-                        for _ in 0..length {
-                            let b = out[out.len() - distance];
-                            out.push(b);
-                        }
+                        copy_lz77_match(&mut out, distance, length);
                     } else {
                         return Err(DecodeError::InvalidCode);
                     }
@@ -1502,28 +1706,75 @@ impl CacheLookup {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct CacheKey {
-    url: String,
-    vary_pairs: Vec<(String, String)>,
+const NONE: usize = usize::MAX;
+
+#[inline]
+fn hash_url(url: &str) -> u64 {
+    // FNV-1a 64-bit with SplitMix64 avalanche finalizer (pure safe #![no_std]).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in url.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
-impl CacheKey {
-    fn byte_size(&self) -> usize {
+#[inline]
+fn vary_pairs_match(vary_pairs: &[(String, String)], req_headers: &[(String, String)]) -> bool {
+    for (name, expected) in vary_pairs {
+        let mut rem = expected.as_bytes();
+        let mut first = true;
+        for (rk, rv) in req_headers {
+            if !rk.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if !first {
+                if !rem.starts_with(b", ") {
+                    return false;
+                }
+                rem = &rem[2..];
+            }
+            first = false;
+            let trimmed = rv.trim().as_bytes();
+            if !rem.starts_with(trimmed) {
+                return false;
+            }
+            rem = &rem[trimmed.len()..];
+        }
+        if !rem.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug)]
+struct CacheSlot {
+    url: String,
+    url_hash: u64,
+    vary_pairs: Vec<(String, String)>,
+    response: CachedResponse,
+    /// Tick at which this entry was stored (breaks ties between equal `stored_at_secs`).
+    stored_tick: u64,
+    byte_size: usize,
+    lru_prev: usize,
+    lru_next: usize,
+    bucket_prev: usize,
+    bucket_next: usize,
+}
+
+impl CacheSlot {
+    #[inline]
+    fn key_byte_size(&self) -> usize {
         self.url.len() + self.vary_pairs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
     }
 }
 
-#[derive(Clone, Debug)]
-struct CacheEntry {
-    response: CachedResponse,
-    last_used_tick: u64,
-    /// Tick at which this entry was stored (breaks ties between equal `stored_at_secs`).
-    stored_tick: u64,
-    byte_size: usize,
-}
-
-/// RFC 9111 HTTP Cache with `Vary` isolation, `ETag` `304` revalidation, and byte-capped LRU.
+/// RFC 9111 HTTP Cache with `Vary` isolation, `ETag` `304` revalidation, and byte-capped O(1) LRU.
 #[derive(Clone, Debug)]
 pub struct HttpCache {
     max_bytes: usize,
@@ -1531,12 +1782,29 @@ pub struct HttpCache {
     is_shared: bool,
     tick: u64,
     evictions: u64,
-    entries: BTreeMap<CacheKey, CacheEntry>,
+    live_count: usize,
+    slots: Vec<Option<CacheSlot>>,
+    free_slots: Vec<usize>,
+    buckets: Vec<usize>,
+    lru_head: usize,
+    lru_tail: usize,
 }
 
 impl HttpCache {
     pub fn new(max_bytes: usize) -> Self {
-        Self { max_bytes, current_bytes: 0, is_shared: false, tick: 0, evictions: 0, entries: BTreeMap::new() }
+        Self {
+            max_bytes,
+            current_bytes: 0,
+            is_shared: false,
+            tick: 0,
+            evictions: 0,
+            live_count: 0,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            buckets: Vec::new(),
+            lru_head: NONE,
+            lru_tail: NONE,
+        }
     }
 
     pub fn new_shared(max_bytes: usize) -> Self {
@@ -1544,8 +1812,8 @@ impl HttpCache {
     }
 
     pub fn current_bytes(&self) -> usize { self.current_bytes }
-    pub fn len(&self) -> usize { self.entries.len() }
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize { self.live_count }
+    pub fn is_empty(&self) -> bool { self.live_count == 0 }
     pub fn evictions(&self) -> u64 { self.evictions }
 
     fn next_tick(&mut self) -> u64 {
@@ -1567,13 +1835,139 @@ impl HttpCache {
             .collect()
     }
 
-    fn evict_lru_until(&mut self, needed_free: usize) {
-        while self.current_bytes + needed_free > self.max_bytes {
-            let Some(k) = self.entries.iter().min_by_key(|(_, e)| e.last_used_tick).map(|(k, _)| k.clone()) else {
-                break;
+    #[inline]
+    fn lru_unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.slots[idx].as_mut() {
+            Some(s) => {
+                let pair = (s.lru_prev, s.lru_next);
+                s.lru_prev = NONE;
+                s.lru_next = NONE;
+                pair
+            }
+            None => return,
+        };
+        if prev != NONE {
+            if let Some(p) = self.slots[prev].as_mut() {
+                p.lru_next = next;
+            }
+        } else {
+            self.lru_head = next;
+        }
+        if next != NONE {
+            if let Some(n) = self.slots[next].as_mut() {
+                n.lru_prev = prev;
+            }
+        } else {
+            self.lru_tail = prev;
+        }
+    }
+
+    #[inline]
+    fn lru_push_back(&mut self, idx: usize) {
+        let tail = self.lru_tail;
+        if let Some(s) = self.slots[idx].as_mut() {
+            s.lru_prev = tail;
+            s.lru_next = NONE;
+        }
+        if tail != NONE {
+            if let Some(t) = self.slots[tail].as_mut() {
+                t.lru_next = idx;
+            }
+        } else {
+            self.lru_head = idx;
+        }
+        self.lru_tail = idx;
+    }
+
+    #[inline]
+    fn lru_touch(&mut self, idx: usize) {
+        if self.lru_tail != idx {
+            self.lru_unlink(idx);
+            self.lru_push_back(idx);
+        }
+    }
+
+    #[inline]
+    fn bucket_link(&mut self, idx: usize, bucket: usize) {
+        let head = self.buckets[bucket];
+        if let Some(s) = self.slots[idx].as_mut() {
+            s.bucket_prev = NONE;
+            s.bucket_next = head;
+        }
+        if head != NONE {
+            if let Some(h) = self.slots[head].as_mut() {
+                h.bucket_prev = idx;
+            }
+        }
+        self.buckets[bucket] = idx;
+    }
+
+    #[inline]
+    fn bucket_unlink(&mut self, idx: usize, bucket: usize) {
+        let (prev, next) = match self.slots[idx].as_mut() {
+            Some(s) => {
+                let pair = (s.bucket_prev, s.bucket_next);
+                s.bucket_prev = NONE;
+                s.bucket_next = NONE;
+                pair
+            }
+            None => return,
+        };
+        if prev != NONE {
+            if let Some(p) = self.slots[prev].as_mut() {
+                p.bucket_next = next;
+            }
+        } else {
+            self.buckets[bucket] = next;
+        }
+        if next != NONE {
+            if let Some(n) = self.slots[next].as_mut() {
+                n.bucket_prev = prev;
+            }
+        }
+    }
+
+    fn ensure_bucket_capacity(&mut self) {
+        if self.buckets.is_empty() {
+            self.buckets.resize(16, NONE);
+            return;
+        }
+        if self.live_count + 1 <= self.buckets.len() {
+            return;
+        }
+        let new_cap = self.buckets.len() * 2;
+        self.buckets = vec![NONE; new_cap];
+        let mask = new_cap - 1;
+        let mut cur = self.lru_head;
+        while cur != NONE {
+            let (next, h) = match self.slots[cur].as_ref() {
+                Some(s) => (s.lru_next, s.url_hash),
+                None => break,
             };
-            if let Some(removed) = self.entries.remove(&k) {
-                self.current_bytes = self.current_bytes.saturating_sub(removed.byte_size);
+            self.bucket_link(cur, (h as usize) & mask);
+            cur = next;
+        }
+    }
+
+    fn remove_slot(&mut self, idx: usize) -> Option<CacheSlot> {
+        let url_hash = self.slots[idx].as_ref()?.url_hash;
+        let bucket = (url_hash as usize) & (self.buckets.len() - 1);
+        self.lru_unlink(idx);
+        self.bucket_unlink(idx, bucket);
+        let removed = self.slots[idx].take()?;
+        self.live_count -= 1;
+        self.current_bytes = self.current_bytes.saturating_sub(removed.byte_size);
+        self.free_slots.push(idx);
+        Some(removed)
+    }
+
+    fn evict_lru_until(&mut self, needed_free: usize) {
+        while self.current_bytes.saturating_add(needed_free) > self.max_bytes {
+            let victim = self.lru_head;
+            if victim == NONE {
+                break;
+            }
+            if self.remove_slot(victim).is_some() {
                 self.evictions += 1;
             }
         }
@@ -1587,6 +1981,21 @@ impl HttpCache {
     /// when `public`, `s-maxage` or `must-revalidate` explicitly allows it.
     fn shared_auth_ok(cc: &CacheControl) -> bool {
         cc.public || cc.s_maxage.is_some() || cc.must_revalidate
+    }
+
+    fn find_exact_slot(&self, url: &str, url_hash: u64, vary_pairs: &[(String, String)]) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut cur = self.buckets[(url_hash as usize) & (self.buckets.len() - 1)];
+        while cur != NONE {
+            let Some(slot) = self.slots[cur].as_ref() else { break };
+            if slot.url_hash == url_hash && slot.url == url && slot.vary_pairs == vary_pairs {
+                return Some(cur);
+            }
+            cur = slot.bucket_next;
+        }
+        None
     }
 
     /// Store a response. Refuses `no-store`, `private` (in shared caches), authenticated responses
@@ -1606,20 +2015,46 @@ impl HttpCache {
             return false;
         }
         response.stored_at_secs = now_secs;
-        let key = CacheKey {
-            url: url.to_string(),
-            vary_pairs: Self::extract_vary_pairs(&response.vary_headers, req_headers),
-        };
-        let entry_bytes = response.byte_size() + key.byte_size();
+        let vary_pairs = Self::extract_vary_pairs(&response.vary_headers, req_headers);
+        let key_bytes = url.len() + vary_pairs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+        let entry_bytes = response.byte_size() + key_bytes;
         if entry_bytes > self.max_bytes {
             return false;
         }
-        if let Some(old) = self.entries.remove(&key) {
-            self.current_bytes = self.current_bytes.saturating_sub(old.byte_size);
+        let url_hash = hash_url(url);
+        if let Some(old_idx) = self.find_exact_slot(url, url_hash, &vary_pairs) {
+            self.remove_slot(old_idx);
         }
         self.evict_lru_until(entry_bytes);
+        self.ensure_bucket_capacity();
         let tick = self.next_tick();
-        self.entries.insert(key, CacheEntry { response, last_used_tick: tick, stored_tick: tick, byte_size: entry_bytes });
+        let slot = CacheSlot {
+            url: url.to_string(),
+            url_hash,
+            vary_pairs,
+            response,
+            stored_tick: tick,
+            byte_size: entry_bytes,
+            lru_prev: NONE,
+            lru_next: NONE,
+            bucket_prev: NONE,
+            bucket_next: NONE,
+        };
+        let idx = match self.free_slots.pop() {
+            Some(free_idx) => {
+                self.slots[free_idx] = Some(slot);
+                free_idx
+            }
+            None => {
+                let new_idx = self.slots.len();
+                self.slots.push(Some(slot));
+                new_idx
+            }
+        };
+        let bucket = (url_hash as usize) & (self.buckets.len() - 1);
+        self.bucket_link(idx, bucket);
+        self.lru_push_back(idx);
+        self.live_count += 1;
         self.current_bytes += entry_bytes;
         true
     }
@@ -1627,29 +2062,42 @@ impl HttpCache {
     /// The newest stored entry for `url` whose `Vary` headers match `req_headers`
     /// (RFC 9111 §4.1: when several match, use the most recent one). Used by both
     /// lookup and revalidation.
-    fn find_matching_key(&self, url: &str, req_headers: &[(String, String)]) -> Option<CacheKey> {
-        self.entries
-            .iter()
-            .filter(|(key, entry)| {
-                key.url == url
-                    && !entry.response.vary_headers.iter().any(|v| v == "*")
-                    && key.vary_pairs == Self::extract_vary_pairs(&entry.response.vary_headers, req_headers)
-            })
-            .max_by_key(|(_, entry)| (entry.response.stored_at_secs, entry.stored_tick))
-            .map(|(key, _)| key.clone())
+    fn find_matching_slot(&self, url: &str, req_headers: &[(String, String)]) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let url_hash = hash_url(url);
+        let mut cur = self.buckets[(url_hash as usize) & (self.buckets.len() - 1)];
+        let mut best: Option<(usize, (u64, u64))> = None;
+        while cur != NONE {
+            let Some(slot) = self.slots[cur].as_ref() else { break };
+            if slot.url_hash == url_hash
+                && slot.url == url
+                && !slot.response.vary_headers.iter().any(|v| v == "*")
+                && slot.vary_pairs.len() == slot.response.vary_headers.len()
+                && vary_pairs_match(&slot.vary_pairs, req_headers)
+            {
+                let rank = (slot.response.stored_at_secs, slot.stored_tick);
+                if best.map_or(true, |(_, best_rank)| rank > best_rank) {
+                    best = Some((cur, rank));
+                }
+            }
+            cur = slot.bucket_next;
+        }
+        best.map(|(idx, _)| idx)
     }
 
     /// Look up a cached response for `(url, req_headers)` at `now_secs`.
     pub fn lookup(&mut self, url: &str, req_headers: &[(String, String)], now_secs: u64) -> CacheLookup {
-        let Some(key) = self.find_matching_key(url, req_headers) else {
+        let Some(idx) = self.find_matching_slot(url, req_headers) else {
             return CacheLookup::Miss;
         };
-        let tick = self.next_tick();
-        let Some(entry) = self.entries.get_mut(&key) else {
+        self.next_tick();
+        self.lru_touch(idx);
+        let Some(slot) = self.slots[idx].as_ref() else {
             return CacheLookup::Miss;
         };
-        entry.last_used_tick = tick;
-        let resp = entry.response.clone();
+        let resp = slot.response.clone();
 
         let current_age = resp.age_secs.saturating_add(now_secs.saturating_sub(resp.stored_at_secs));
         let freshness = if self.is_shared {
@@ -1693,35 +2141,68 @@ impl HttpCache {
         response_headers: &[(String, String)],
         now_secs: u64,
     ) -> Option<CachedResponse> {
-        let key = self.find_matching_key(url, req_headers)?;
-        let tick = self.next_tick();
-        let entry = self.entries.get_mut(&key)?;
-
-        let mut merged = entry.response.headers.clone();
-        for (nk, nv) in response_headers {
-            if let Some((_, ev)) = merged.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(nk)) {
-                *ev = nv.clone();
-            } else {
-                merged.push((nk.clone(), nv.clone()));
+        let idx = self.find_matching_slot(url, req_headers)?;
+        self.next_tick();
+        let (merged, status, body, old_bytes, url_hash, vary_changed) = {
+            let slot = self.slots[idx].as_ref()?;
+            let mut merged = slot.response.headers.clone();
+            for (nk, nv) in response_headers {
+                if let Some((_, ev)) = merged.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(nk)) {
+                    *ev = nv.clone();
+                } else {
+                    merged.push((nk.clone(), nv.clone()));
+                }
             }
-        }
+            (
+                merged,
+                slot.response.status,
+                slot.response.body.clone(),
+                slot.byte_size,
+                slot.url_hash,
+                response_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("vary")),
+            )
+        };
 
-        let refreshed = CachedResponse::from_response(entry.response.status, merged, entry.response.body.clone(), now_secs);
+        let refreshed = CachedResponse::from_response(status, merged, body, now_secs);
         let shared_forbidden = self.is_shared
             && (refreshed.cache_control.private
                 || (Self::has_authorization(req_headers) && !Self::shared_auth_ok(&refreshed.cache_control)));
-        if refreshed.cache_control.no_store || shared_forbidden {
-            if let Some(removed) = self.entries.remove(&key) {
-                self.current_bytes = self.current_bytes.saturating_sub(removed.byte_size);
-            }
+        if refreshed.cache_control.no_store
+            || shared_forbidden
+            || refreshed.vary_headers.iter().any(|v| v == "*")
+        {
+            self.remove_slot(idx);
             return None;
         }
 
-        let new_bytes = refreshed.byte_size() + key.byte_size();
-        self.current_bytes = self.current_bytes.saturating_sub(entry.byte_size) + new_bytes;
-        entry.byte_size = new_bytes;
-        entry.response = refreshed.clone();
-        entry.last_used_tick = tick;
+        let (new_vary_pairs, key_bytes) = if vary_changed {
+            let new_vp = Self::extract_vary_pairs(&refreshed.vary_headers, req_headers);
+            let kb = url.len() + new_vp.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+            (Some(new_vp), kb)
+        } else {
+            let kb = self.slots[idx].as_ref()?.key_byte_size();
+            (None, kb)
+        };
+
+        if let Some(ref new_vp) = new_vary_pairs {
+            if let Some(dup_idx) = self.find_exact_slot(url, url_hash, new_vp) {
+                if dup_idx != idx {
+                    // Slot indices are stable across remove_slot; keep `(url, vary_pairs)` unique.
+                    self.remove_slot(dup_idx);
+                }
+            }
+        }
+
+        let new_bytes = refreshed.byte_size() + key_bytes;
+        self.current_bytes = self.current_bytes.saturating_sub(old_bytes) + new_bytes;
+        if let Some(slot) = self.slots[idx].as_mut() {
+            if let Some(new_vp) = new_vary_pairs {
+                slot.vary_pairs = new_vp;
+            }
+            slot.byte_size = new_bytes;
+            slot.response = refreshed.clone();
+        }
+        self.lru_touch(idx);
         if self.current_bytes > self.max_bytes {
             self.evict_lru_until(0);
         }
