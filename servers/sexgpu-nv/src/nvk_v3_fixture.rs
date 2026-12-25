@@ -276,8 +276,6 @@ struct ServiceGpu<'s, 'a, 'x, 'y> {
     room_ms: u64,
     /// See [`Service::caching`].
     caching: &'s mut bool,
-    /// The batch being staged has begun with [`push::forget_cpu_memory`].
-    batch_open: bool,
     /// The serve loop resumes parked batches (`resume_parked`).
     may_park: bool,
 }
@@ -389,6 +387,15 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
         unsafe { self.channel.publish(self.bar0) }.is_err()
     }
 
+    fn begin(&mut self) -> Result<(), ()> {
+        if *self.caching {
+            // The program wrote its data before it handed the batch over.
+            self.room()?;
+            self.channel.stage_service(self.bar0, &push::forget_cpu_memory()).map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
         // The GPU would fault fetching it, and GSP-RM's recovery from that has taken a long
         // job of another program with it (Fernbank, x17 v627 to v631).
@@ -397,12 +404,6 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             return Err(());
         }
         let entry = push::exec_entry(va, bytes, no_prefetch).ok_or(())?;
-        if *self.caching && !self.batch_open {
-            // The program wrote its data before it handed the batch over.
-            self.room()?;
-            self.channel.stage_service(self.bar0, &push::forget_cpu_memory()).map_err(|_| ())?;
-            self.batch_open = true;
-        }
         self.room()?;
         self.channel.stage_entry(self.bar0, entry).map_err(|_| ())
     }
@@ -435,7 +436,6 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
         if *self.caching {
             self.room()?;
             self.channel.stage_service(self.bar0, &push::write_back()).map_err(|_| ())?;
-            self.batch_open = false;
         }
         self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
@@ -1646,7 +1646,6 @@ impl<'a> Service<'a> {
             published: [false; MAX_CONTEXTS],
             room_ms: 0,
             caching: &mut self.caching,
-            batch_open: false,
             may_park: self.live,
         };
         let started = sex_pdx::get_ticks();
