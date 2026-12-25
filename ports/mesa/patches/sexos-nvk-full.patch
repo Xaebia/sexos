@@ -6390,6 +6390,31 @@ index 3169dea15f8433543da1219519580db7ef04a816..3c01b7e7ff945c9be8744e276db6d644
 +      });
 +   }
 +}
+diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+index 0b543a61b554981b852569712713281a3ff63f4b..eb3c6451bb4df08271df2f9662a557bded803a19 100644
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -202,8 +202,19 @@ nvk_queue_slm_state_update(struct nvk_queue *queue,
+       return VK_SUCCESS;
+    }
+ 
+-   if (qss->mem)
++   if (qss->mem) {
++      /* Work submitted earlier may still spill into the old area, and freeing
++       * it unmaps it at once, so let that work finish first. The area only
++       * ever grows, so this happens a few times in a program's life.
++       */
++      VkResult result = nvkmd_ctx_sync(queue->exec_ctx, &queue->vk.base);
++      if (result != VK_SUCCESS) {
++         if (mem)
++            nvkmd_mem_unref(mem);
++         return result;
++      }
+       nvkmd_mem_unref(qss->mem);
++   }
+    qss->mem = mem;
+    qss->bytes_per_warp = bytes_per_warp;
+    qss->bytes_per_tpc = bytes_per_tpc;
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..f01e7e866d62c545132a6f4a0b07ab950bcc27ee
