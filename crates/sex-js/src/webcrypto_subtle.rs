@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! `#![no_std]` + `alloc` W3C WebCrypto (`crypto.subtle`) implementation in pure Rust.
 //!
-//! Zero external crate dependencies, `#![forbid(unsafe_code)]`, suitable for both
-//! embedded `sex-js` integration and standalone compilation.
+//! Uses `sha2`, `aes`, `ghash`, and `aes-gcm` (`no_std`, hardware-accelerated where available)
+//! with `#![forbid(unsafe_code)]`, suitable for both embedded `sex-js` integration and
+//! standalone compilation.
 //!
 //! Implemented primitives & APIs:
 //! - **FIPS 180-4**: [`sha256`], [`sha384`], [`sha512`] (+ streaming hashers)
@@ -161,188 +162,24 @@ impl Default for Sha256 {
     }
 }
 
-const SHA512_IV: [u64; 8] = [
-    0x6a09_e667_f3bc_c908,
-    0xbb67_ae85_84ca_a73b,
-    0x3c6e_f372_fe94_f82b,
-    0xa54f_f53a_5f1d_36f1,
-    0x510e_527f_ade6_82d1,
-    0x9b05_688c_2b3e_6c1f,
-    0x1f83_d9ab_fb41_bd6b,
-    0x5be0_cd19_137e_2179,
-];
-
-const SHA384_IV: [u64; 8] = [
-    0xcbbb_9d5d_c105_9ed8,
-    0x629a_292a_367c_d507,
-    0x9159_015a_3070_dd17,
-    0x152f_ecd8_f70e_5939,
-    0x6733_2667_ffc0_0b31,
-    0x8eb4_4a87_6858_1511,
-    0xdb0c_2e0d_64f9_8fa7,
-    0x47b5_481d_befa_4fa4,
-];
-
-const SHA512_K: [u64; 80] = [
-    0x428a_2f98_d728_ae22, 0x7137_4491_23ef_65cd, 0xb5c0_fbcf_ec4d_3b2f, 0xe9b5_dba5_8189_dbbc,
-    0x3956_c25b_f348_b538, 0x59f1_11f1_b605_d019, 0x923f_82a4_af19_4f9b, 0xab1c_5ed5_da6d_8118,
-    0xd807_aa98_a303_0242, 0x1283_5b01_4570_6fbe, 0x2431_85be_4ee4_b28c, 0x550c_7dc3_d5ff_b4e2,
-    0x72be_5d74_f27b_896f, 0x80de_b1fe_3b16_96b1, 0x9bdc_06a7_25c7_1235, 0xc19b_f174_cf69_2694,
-    0xe49b_69c1_9ef1_4ad2, 0xefbe_4786_384f_25e3, 0x0fc1_9dc6_8b8c_d5b5, 0x240c_a1cc_77ac_9c65,
-    0x2de9_2c6f_592b_0275, 0x4a74_84aa_6ea6_e483, 0x5cb0_a9dc_bd41_fbd4, 0x76f9_88da_8311_53b5,
-    0x983e_5152_ee66_dfab, 0xa831_c66d_2db4_3210, 0xb003_27c8_98fb_213f, 0xbf59_7fc7_beef_0ee4,
-    0xc6e0_0bf3_3da8_8fc2, 0xd5a7_9147_930a_a725, 0x06ca_6351_e003_826f, 0x1429_2967_0a0e_6e70,
-    0x27b7_0a85_46d2_2ffc, 0x2e1b_2138_5c26_c926, 0x4d2c_6dfc_5ac4_2aed, 0x5338_0d13_9d95_b3df,
-    0x650a_7354_8baf_63de, 0x766a_0abb_3c77_b2a8, 0x81c2_c92e_47ed_aee6, 0x9272_2c85_1482_353b,
-    0xa2bf_e8a1_4cf1_0364, 0xa81a_664b_bc42_3001, 0xc24b_8b70_d0f8_9791, 0xc76c_51a3_0654_be30,
-    0xd192_e819_d6ef_5218, 0xd699_0624_5565_a910, 0xf40e_3585_5771_202a, 0x106a_a070_32bb_d1b8,
-    0x19a4_c116_b8d2_d0c8, 0x1e37_6c08_5141_ab53, 0x2748_774c_df8e_eb99, 0x34b0_bcb5_e19b_48a8,
-    0x391c_0cb3_c5c9_5a63, 0x4ed8_aa4a_e341_8acb, 0x5b9c_ca4f_7763_e373, 0x682e_6ff3_d6b2_b8a3,
-    0x748f_82ee_5def_b2fc, 0x78a5_636f_4317_2f60, 0x84c8_7814_a1f0_ab72, 0x8cc7_0208_1a64_39ec,
-    0x90be_fffa_2363_1e28, 0xa450_6ceb_de82_bde9, 0xbef9_a3f7_b2c6_7915, 0xc671_78f2_e372_532b,
-    0xca27_3ece_ea26_619c, 0xd186_b8c7_21c0_c207, 0xeada_7dd6_cde0_eb1e, 0xf57d_4f7f_ee6e_d178,
-    0x06f0_67aa_7217_6fba, 0x0a63_7dc5_a2c8_98a6, 0x113f_9804_bef9_0dae, 0x1b71_0b35_131c_471b,
-    0x28db_77f5_2304_7d84, 0x32ca_ab7b_40c7_2493, 0x3c9e_be0a_15c9_bebc, 0x431d_67c4_9c10_0d4c,
-    0x4cc5_d4be_cb3e_42b6, 0x597f_299c_fc65_7e2a, 0x5fcb_6fab_3ad6_faec, 0x6c44_198c_4a47_5817,
-];
-
-/// Streaming FIPS 180-4 SHA-512 core (shared by SHA-512 and SHA-384).
+/// Streaming FIPS 180-4 SHA-512 hasher.
 #[derive(Clone)]
-pub struct Sha512 {
-    state: [u64; 8],
-    buf: [u8; 128],
-    buf_len: usize,
-    total_bytes: u128,
-}
+pub struct Sha512(sha2::Sha512);
 
 impl Sha512 {
     pub fn new() -> Self {
-        Self::with_iv(SHA512_IV)
+        use sha2::Digest;
+        Self(sha2::Sha512::new())
     }
 
-    fn with_iv(iv: [u64; 8]) -> Self {
-        Self {
-            state: iv,
-            buf: [0u8; 128],
-            buf_len: 0,
-            total_bytes: 0,
-        }
+    pub fn update(&mut self, data: &[u8]) {
+        use sha2::Digest;
+        self.0.update(data);
     }
 
-    fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
-        let mut w = [0u64; 80];
-        for i in 0..16 {
-            let o = i * 8;
-            w[i] = u64::from_be_bytes([
-                block[o],
-                block[o + 1],
-                block[o + 2],
-                block[o + 3],
-                block[o + 4],
-                block[o + 5],
-                block[o + 6],
-                block[o + 7],
-            ]);
-        }
-        for i in 16..80 {
-            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA512_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
-
-        if self.buf_len > 0 {
-            let take = (128 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 128 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
-            }
-        }
-
-        while data.len() >= 128 {
-            let mut block = [0u8; 128];
-            block.copy_from_slice(&data[..128]);
-            Self::compress(&mut self.state, &block);
-            data = &data[128..];
-        }
-
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    pub fn finalize(mut self) -> [u8; 64] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-
-        if self.buf_len > 112 {
-            for b in &mut self.buf[self.buf_len..128] {
-                *b = 0;
-            }
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf = [0u8; 128];
-            self.buf_len = 0;
-        } else {
-            for b in &mut self.buf[self.buf_len..112] {
-                *b = 0;
-            }
-        }
-
-        self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-
-        let mut out = [0u8; 64];
-        for (i, &word) in self.state.iter().enumerate() {
-            out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
-        }
-        out
+    pub fn finalize(self) -> [u8; 64] {
+        use sha2::Digest;
+        self.0.finalize().into()
     }
 }
 
@@ -354,26 +191,22 @@ impl Default for Sha512 {
 
 /// Streaming FIPS 180-4 SHA-384 hasher.
 #[derive(Clone)]
-pub struct Sha384 {
-    inner: Sha512,
-}
+pub struct Sha384(sha2::Sha384);
 
 impl Sha384 {
     pub fn new() -> Self {
-        Self {
-            inner: Sha512::with_iv(SHA384_IV),
-        }
+        use sha2::Digest;
+        Self(sha2::Sha384::new())
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
+        use sha2::Digest;
+        self.0.update(data);
     }
 
     pub fn finalize(self) -> [u8; 48] {
-        let full = self.inner.finalize();
-        let mut out = [0u8; 48];
-        out.copy_from_slice(&full[..48]);
-        out
+        use sha2::Digest;
+        self.0.finalize().into()
     }
 }
 
@@ -642,219 +475,55 @@ pub fn pbkdf2_derive_bits(
 // FIPS 197 AES & NIST SP 800-38D AES-GCM (AES-128-GCM & AES-256-GCM)
 // ============================================================================
 
-#[rustfmt::skip]
-const AES_SBOX: [u8; 256] = [
-    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
-];
-
-const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
-
-struct AesKey {
-    round_keys: [[u8; 16]; 15],
-    rounds: usize,
+enum AesCipher {
+    Aes128(aes::Aes128),
+    Aes256(aes::Aes256),
 }
 
-impl Drop for AesKey {
-    fn drop(&mut self) {
-        for rk in &mut self.round_keys {
-            zeroize(rk);
-        }
-    }
-}
-
-impl AesKey {
+impl AesCipher {
     fn new(key: &[u8]) -> Result<Self, CryptoError> {
-        let (nk, rounds) = match key.len() {
-            16 => (4usize, 10usize),
-            32 => (8usize, 14usize),
-            _ => return Err(CryptoError::DataError),
-        };
-
-        let total_words = 4 * (rounds + 1);
-        let mut w = [[0u8; 4]; 60];
-
-        for i in 0..nk {
-            w[i].copy_from_slice(&key[i * 4..i * 4 + 4]);
+        use aes::cipher::KeyInit;
+        match key.len() {
+            16 => Ok(Self::Aes128(
+                aes::Aes128::new_from_slice(key).map_err(|_| CryptoError::DataError)?,
+            )),
+            32 => Ok(Self::Aes256(
+                aes::Aes256::new_from_slice(key).map_err(|_| CryptoError::DataError)?,
+            )),
+            _ => Err(CryptoError::DataError),
         }
-
-        for i in nk..total_words {
-            let mut temp = w[i - 1];
-            if i % nk == 0 {
-                // RotWord + SubWord + Rcon
-                temp = [
-                    AES_SBOX[temp[1] as usize] ^ AES_RCON[(i / nk) - 1],
-                    AES_SBOX[temp[2] as usize],
-                    AES_SBOX[temp[3] as usize],
-                    AES_SBOX[temp[0] as usize],
-                ];
-            } else if nk > 6 && i % nk == 4 {
-                // SubWord (AES-256)
-                temp = [
-                    AES_SBOX[temp[0] as usize],
-                    AES_SBOX[temp[1] as usize],
-                    AES_SBOX[temp[2] as usize],
-                    AES_SBOX[temp[3] as usize],
-                ];
-            }
-            for j in 0..4 {
-                w[i][j] = w[i - nk][j] ^ temp[j];
-            }
-        }
-
-        let mut round_keys = [[0u8; 16]; 15];
-        for (r, rk) in round_keys.iter_mut().take(rounds + 1).enumerate() {
-            for c in 0..4 {
-                rk[c * 4..c * 4 + 4].copy_from_slice(&w[r * 4 + c]);
-            }
-        }
-
-        for word in &mut w {
-            zeroize(word);
-        }
-
-        Ok(Self { round_keys, rounds })
     }
 
     #[inline]
-    fn xtime(a: u8) -> u8 {
-        let hi = (a >> 7) & 1;
-        (a << 1) ^ (hi.wrapping_neg() & 0x1b)
+    fn encrypt_block(&self, block: &mut [u8; 16]) {
+        use aes::cipher::BlockEncrypt;
+        let ga = aes::cipher::Block::<aes::Aes128>::from_mut_slice(block);
+        match self {
+            Self::Aes128(c) => c.encrypt_block(ga),
+            Self::Aes256(c) => c.encrypt_block(ga),
+        }
     }
 
-    fn encrypt_block(&self, state: &mut [u8; 16]) {
-        // Initial AddRoundKey
-        for (s, &k) in state.iter_mut().zip(self.round_keys[0].iter()) {
-            *s ^= k;
-        }
-
-        for r in 1..self.rounds {
-            // SubBytes
-            for b in state.iter_mut() {
-                *b = AES_SBOX[*b as usize];
-            }
-
-            // ShiftRows (column-major 4x4 state)
-            let t = state[1];
-            state[1] = state[5];
-            state[5] = state[9];
-            state[9] = state[13];
-            state[13] = t;
-
-            state.swap(2, 10);
-            state.swap(6, 14);
-
-            let t = state[15];
-            state[15] = state[11];
-            state[11] = state[7];
-            state[7] = state[3];
-            state[3] = t;
-
-            // MixColumns
-            for col in 0..4 {
-                let i = col * 4;
-                let s0 = state[i];
-                let s1 = state[i + 1];
-                let s2 = state[i + 2];
-                let s3 = state[i + 3];
-                let t = s0 ^ s1 ^ s2 ^ s3;
-                state[i] ^= t ^ Self::xtime(s0 ^ s1);
-                state[i + 1] ^= t ^ Self::xtime(s1 ^ s2);
-                state[i + 2] ^= t ^ Self::xtime(s2 ^ s3);
-                state[i + 3] ^= t ^ Self::xtime(s3 ^ s0);
-            }
-
-            // AddRoundKey
-            for (s, &k) in state.iter_mut().zip(self.round_keys[r].iter()) {
-                *s ^= k;
-            }
-        }
-
-        // Final round: SubBytes + ShiftRows + AddRoundKey (no MixColumns)
-        for b in state.iter_mut() {
-            *b = AES_SBOX[*b as usize];
-        }
-
-        let t = state[1];
-        state[1] = state[5];
-        state[5] = state[9];
-        state[9] = state[13];
-        state[13] = t;
-
-        state.swap(2, 10);
-        state.swap(6, 14);
-
-        let t = state[15];
-        state[15] = state[11];
-        state[11] = state[7];
-        state[7] = state[3];
-        state[3] = t;
-
-        for (s, &k) in state.iter_mut().zip(self.round_keys[self.rounds].iter()) {
-            *s ^= k;
+    #[inline]
+    fn encrypt_blocks(&self, blocks: &mut [aes::cipher::Block<aes::Aes128>]) {
+        use aes::cipher::BlockEncrypt;
+        match self {
+            Self::Aes128(c) => c.encrypt_blocks(blocks),
+            Self::Aes256(c) => c.encrypt_blocks(blocks),
         }
     }
 }
 
-/// Constant-time multiplication in GF(2^128) per NIST SP 800-38D Section 6.3.
-#[inline]
-fn gf128_mul(x: u128, y: u128) -> u128 {
-    const R: u128 = 0xe100_0000_0000_0000_0000_0000_0000_0000;
-    let mut z: u128 = 0;
-    let mut v: u128 = y;
-
-    for i in 0..128 {
-        let bit = (x >> (127 - i)) & 1;
-        z ^= v & 0u128.wrapping_sub(bit);
-        let lsb = v & 1;
-        v >>= 1;
-        v ^= 0u128.wrapping_sub(lsb) & R;
-    }
-    z
-}
-
-fn ghash_update(h: u128, y: &mut u128, data: &[u8]) {
-    let mut chunks = data.chunks_exact(16);
-    for chunk in &mut chunks {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(chunk);
-        *y = gf128_mul(*y ^ u128::from_be_bytes(block), h);
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut block = [0u8; 16];
-        block[..rem.len()].copy_from_slice(rem);
-        *y = gf128_mul(*y ^ u128::from_be_bytes(block), h);
-    }
-}
-
-fn ghash(h: u128, aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let mut y: u128 = 0;
-    ghash_update(h, &mut y, aad);
-    ghash_update(h, &mut y, ciphertext);
-
-    let aad_bits = (aad.len() as u64).wrapping_mul(8);
-    let ct_bits = (ciphertext.len() as u64).wrapping_mul(8);
+fn ghash_bytes(h: &[u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
+    use ghash::universal_hash::{KeyInit, UniversalHash};
+    let mut gh = ghash::GHash::new(ghash::Key::from_slice(h));
+    gh.update_padded(aad);
+    gh.update_padded(data);
     let mut len_block = [0u8; 16];
-    len_block[..8].copy_from_slice(&aad_bits.to_be_bytes());
-    len_block[8..16].copy_from_slice(&ct_bits.to_be_bytes());
-
-    y = gf128_mul(y ^ u128::from_be_bytes(len_block), h);
-    y.to_be_bytes()
+    len_block[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
+    len_block[8..16].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    gh.update(&[ghash::Block::from(len_block)]);
+    gh.finalize().into()
 }
 
 #[inline]
@@ -863,7 +532,7 @@ fn inc32(counter: &mut [u8; 16]) {
     counter[12..16].copy_from_slice(&c.wrapping_add(1).to_be_bytes());
 }
 
-fn compute_j0(h: u128, iv: &[u8]) -> Result<[u8; 16], CryptoError> {
+fn compute_j0(h: &[u8; 16], iv: &[u8]) -> Result<[u8; 16], CryptoError> {
     if iv.is_empty() {
         return Err(CryptoError::OperationError);
     }
@@ -873,23 +542,34 @@ fn compute_j0(h: u128, iv: &[u8]) -> Result<[u8; 16], CryptoError> {
         j0[15] = 1;
         Ok(j0)
     } else {
-        Ok(ghash(h, &[], iv))
+        Ok(ghash_bytes(h, &[], iv))
     }
 }
 
-fn gctr(aes: &AesKey, icb: [u8; 16], input: &[u8], output: &mut [u8]) {
+fn gctr(aes: &AesCipher, icb: [u8; 16], input: &[u8], output: &mut [u8]) {
+    const PAR_BLOCKS: usize = 8;
     let mut cb = icb;
+    let mut ks = [aes::cipher::Block::<aes::Aes128>::default(); PAR_BLOCKS];
     let mut offset = 0;
     while offset < input.len() {
-        let mut keystream = cb;
-        aes.encrypt_block(&mut keystream);
-        let take = (input.len() - offset).min(16);
-        for i in 0..take {
-            output[offset + i] = input[offset + i] ^ keystream[i];
+        let rem = input.len() - offset;
+        let n_blocks = rem.div_ceil(16).min(PAR_BLOCKS);
+        for slot in ks.iter_mut().take(n_blocks) {
+            slot.copy_from_slice(&cb);
+            inc32(&mut cb);
         }
-        zeroize(&mut keystream);
-        offset += take;
-        inc32(&mut cb);
+        aes.encrypt_blocks(&mut ks[..n_blocks]);
+        for (i, keystream) in ks.iter().take(n_blocks).enumerate() {
+            let pos = offset + i * 16;
+            let take = (input.len() - pos).min(16);
+            for j in 0..take {
+                output[pos + j] = input[pos + j] ^ keystream[j];
+            }
+        }
+        offset += n_blocks * 16;
+    }
+    for slot in &mut ks {
+        zeroize(slot.as_mut_slice());
     }
 }
 
@@ -897,6 +577,14 @@ fn validate_gcm_tag_bits(tag_bits: usize) -> Result<usize, CryptoError> {
     match tag_bits {
         32 | 64 | 96 | 104 | 112 | 120 | 128 => Ok(tag_bits / 8),
         _ => Err(CryptoError::OperationError),
+    }
+}
+
+fn validate_gcm_key_len(key_len: usize) -> Result<(), CryptoError> {
+    if matches!(key_len, 16 | 32) {
+        Ok(())
+    } else {
+        Err(CryptoError::DataError)
     }
 }
 
@@ -911,20 +599,43 @@ pub fn aes_gcm_encrypt(
     tag_bits: usize,
 ) -> Result<Vec<u8>, CryptoError> {
     let tag_len = validate_gcm_tag_bits(tag_bits)?;
-    let aes = AesKey::new(key)?;
+    validate_gcm_key_len(key.len())?;
+    if iv.is_empty() {
+        return Err(CryptoError::OperationError);
+    }
 
+    if iv.len() == 12 && tag_bits == 128 {
+        use aes_gcm::aead::{AeadInPlace, KeyInit};
+        let mut out = Vec::with_capacity(plaintext.len() + 16);
+        out.extend_from_slice(plaintext);
+        let nonce = aes_gcm::Nonce::from_slice(iv);
+        let tag = match key.len() {
+            16 => aes_gcm::Aes128Gcm::new_from_slice(key)
+                .map_err(|_| CryptoError::DataError)?
+                .encrypt_in_place_detached(nonce, aad, &mut out)
+                .map_err(|_| CryptoError::OperationError)?,
+            32 => aes_gcm::Aes256Gcm::new_from_slice(key)
+                .map_err(|_| CryptoError::DataError)?
+                .encrypt_in_place_detached(nonce, aad, &mut out)
+                .map_err(|_| CryptoError::OperationError)?,
+            _ => return Err(CryptoError::DataError),
+        };
+        out.extend_from_slice(&tag);
+        return Ok(out);
+    }
+
+    let aes = AesCipher::new(key)?;
     let mut h_bytes = [0u8; 16];
     aes.encrypt_block(&mut h_bytes);
-    let h = u128::from_be_bytes(h_bytes);
 
-    let j0 = compute_j0(h, iv)?;
+    let j0 = compute_j0(&h_bytes, iv)?;
     let mut icb = j0;
     inc32(&mut icb);
 
     let mut out = vec![0u8; plaintext.len() + tag_len];
     gctr(&aes, icb, plaintext, &mut out[..plaintext.len()]);
 
-    let s = ghash(h, aad, &out[..plaintext.len()]);
+    let s = ghash_bytes(&h_bytes, aad, &out[..plaintext.len()]);
     let mut full_tag = [0u8; 16];
     gctr(&aes, j0, &s, &mut full_tag);
 
@@ -936,8 +647,9 @@ pub fn aes_gcm_encrypt(
 
 /// Decrypts `ciphertext_and_tag` (`ciphertext || tag`) with NIST SP 800-38D AES-GCM.
 ///
-/// Verifies the authentication tag in constant time. On authentication failure,
-/// zeroizes the plaintext buffer and returns `Err(CryptoError::OperationError)`.
+/// Verifies the authentication tag in constant time before releasing plaintext. On
+/// authentication failure, zeroizes any working buffer and returns
+/// `Err(CryptoError::OperationError)`.
 pub fn aes_gcm_decrypt(
     key: &[u8],
     iv: &[u8],
@@ -949,24 +661,42 @@ pub fn aes_gcm_decrypt(
     if ciphertext_and_tag.len() < tag_len {
         return Err(CryptoError::OperationError);
     }
-    let aes = AesKey::new(key)?;
+    validate_gcm_key_len(key.len())?;
+    if iv.is_empty() {
+        return Err(CryptoError::OperationError);
+    }
 
     let ct_len = ciphertext_and_tag.len() - tag_len;
     let ciphertext = &ciphertext_and_tag[..ct_len];
     let provided_tag = &ciphertext_and_tag[ct_len..];
 
+    if iv.len() == 12 && tag_bits == 128 {
+        use aes_gcm::aead::{AeadInPlace, KeyInit};
+        let mut buf = ciphertext.to_vec();
+        let nonce = aes_gcm::Nonce::from_slice(iv);
+        let tag = aes_gcm::Tag::from_slice(provided_tag);
+        let res = match key.len() {
+            16 => aes_gcm::Aes128Gcm::new_from_slice(key)
+                .map_err(|_| CryptoError::DataError)?
+                .decrypt_in_place_detached(nonce, aad, &mut buf, tag),
+            32 => aes_gcm::Aes256Gcm::new_from_slice(key)
+                .map_err(|_| CryptoError::DataError)?
+                .decrypt_in_place_detached(nonce, aad, &mut buf, tag),
+            _ => return Err(CryptoError::DataError),
+        };
+        if res.is_err() {
+            zeroize(&mut buf);
+            return Err(CryptoError::OperationError);
+        }
+        return Ok(buf);
+    }
+
+    let aes = AesCipher::new(key)?;
     let mut h_bytes = [0u8; 16];
     aes.encrypt_block(&mut h_bytes);
-    let h = u128::from_be_bytes(h_bytes);
 
-    let j0 = compute_j0(h, iv)?;
-    let mut icb = j0;
-    inc32(&mut icb);
-
-    let mut plaintext = vec![0u8; ct_len];
-    gctr(&aes, icb, ciphertext, &mut plaintext);
-
-    let s = ghash(h, aad, ciphertext);
+    let j0 = compute_j0(&h_bytes, iv)?;
+    let s = ghash_bytes(&h_bytes, aad, ciphertext);
     let mut full_tag = [0u8; 16];
     gctr(&aes, j0, &s, &mut full_tag);
 
@@ -975,10 +705,13 @@ pub fn aes_gcm_decrypt(
     zeroize(&mut full_tag);
 
     if !tag_ok {
-        zeroize(&mut plaintext);
         return Err(CryptoError::OperationError);
     }
 
+    let mut icb = j0;
+    inc32(&mut icb);
+    let mut plaintext = vec![0u8; ct_len];
+    gctr(&aes, icb, ciphertext, &mut plaintext);
     Ok(plaintext)
 }
 
