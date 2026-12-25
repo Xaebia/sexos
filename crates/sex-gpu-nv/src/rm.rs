@@ -62,6 +62,35 @@ pub const PERF_BOOST_FLAG_CUDA: u32 = 0x10;
 /// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
 pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
 pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+/// `NV2080_CTRL_CMD_PERF_SET_POWERSTATE` (public 2080 control, 4 B:
+/// `NV2080_CTRL_PERF_POWERSTATE_PARAMS.powerState`). NVIDIA's own driver sends it
+/// on laptops at init and on every AC/battery change (`RmPowerSourceChangeEvent`,
+/// osinit.c / osapi.c, 535.113.01); GSP-RM picks its clock and power policy from it.
+pub const CMD_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
+/// `NV2080_CTRL_PERF_POWER_SOURCE_AC` / `_BATTERY`.
+pub const POWER_SOURCE_AC: u32 = 0;
+pub const POWER_SOURCE_BATTERY: u32 = 1;
+
+// The next four are not in NVIDIA's public headers. They are what nvidia-smi sends to
+// this same firmware (535.113.01) on the x17; layouts were read off that trace by
+// matching the answers with nvidia-smi's own output. All are reads.
+/// P-state now, one word: bit n is Pn (0x1 P0 under load, 0x100 P8 idle).
+pub const CMD_PERF_PSTATE_NOW: u32 = 0x2080_a068;
+/// One clock domain: word 1 = 1, word 3 = domain; answers in kHz in words 4, 5 and 7.
+pub const CMD_CLK_DOMAIN_NOW: u32 = 0x2080_9004;
+pub const CLK_DOMAIN_BYTES: usize = 1544;
+pub const CLK_DOMAIN_GRAPHICS: u32 = 0x1;
+pub const CLK_DOMAIN_MEMORY: u32 = 0x10;
+/// One thermal sensor: GPU temperature in degrees C in word 10.
+pub const CMD_THERMAL_NOW: u32 = 0x2080_8513;
+pub const THERMAL_BYTES: usize = 1432;
+/// Time spent in each performance limit since start (counters in ns, layout only partly known).
+pub const CMD_PERF_LIMIT_TIMES: u32 = 0x2080_a081;
+pub const LIMIT_TIMES_BYTES: usize = 1872;
+
+/// What the firmware says about one clock domain, in kHz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockNow { pub target: u32, pub effective: u32, pub measured: u32 }
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` on the application's RM device.
 pub const CTRL_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
@@ -1192,6 +1221,52 @@ impl<'m, 'a> Session<'m, 'a> {
         let params = perf_boost_params(flags, duration_s)?;
         self.control(m, c, CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, &params)?;
         Ok(())
+    }
+
+    /// Tell GSP-RM whether the laptop runs on AC or battery
+    /// (`NV2080_CTRL_CMD_PERF_SET_POWERSTATE` on the opened subdevice).
+    pub fn set_power_source(&mut self, m: &mut impl Mmio, c: &mut impl Clock, on_ac: bool) -> Result<(), Error> {
+        let source = if on_ac { POWER_SOURCE_AC } else { POWER_SOURCE_BATTERY };
+        self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, &source.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// The P-state mask now (`CMD_PERF_PSTATE_NOW`). Read only.
+    pub fn pstate_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<u32, Error> {
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_PSTATE_NOW, &[0u8; 4])?;
+        rd32(r, 0).ok_or(Error::Gsp("P-state reply too short"))
+    }
+
+    /// One clock domain's clocks now (`CLK_DOMAIN_*`). Read only.
+    pub fn clock_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock, domain: u32) -> Result<ClockNow, Error> {
+        let mut p = [0u8; CLK_DOMAIN_BYTES];
+        wr32(&mut p, 4, 1);
+        wr32(&mut p, 12, domain);
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_CLK_DOMAIN_NOW, &p)?;
+        let word = |i: usize| rd32(r, 4 * i).ok_or(Error::Gsp("clock reply too short"));
+        Ok(ClockNow { target: word(4)?, effective: word(5)?, measured: word(7)? })
+    }
+
+    /// GPU temperature in degrees C. Read only.
+    pub fn temperature_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<u32, Error> {
+        let mut p = [0u8; THERMAL_BYTES];
+        for (word, value) in [(0, 1), (2, 0x2c), (3, 3), (5, 1), (8, 0x1500)] {
+            wr32(&mut p, 4 * word, value);
+        }
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_THERMAL_NOW, &p)?;
+        rd32(r, 40).ok_or(Error::Gsp("temperature reply too short"))
+    }
+
+    /// The first `N` words of the per-limit time counters. Read only.
+    pub fn limit_times<const N: usize>(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<[u32; N], Error> {
+        let mut p = [0u8; LIMIT_TIMES_BYTES];
+        wr32(&mut p, 12, 0x3f);
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_LIMIT_TIMES, &p)?;
+        let mut out = [0u32; N];
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = rd32(r, 4 * i).ok_or(Error::Gsp("limit times reply too short"))?;
+        }
+        Ok(out)
     }
 
     pub fn fifo_devices(&mut self, m: &mut impl Mmio, c: &mut impl Clock,

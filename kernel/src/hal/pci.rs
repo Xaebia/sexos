@@ -278,7 +278,7 @@ pub(crate) fn apply_command(update:sex_pdx::pci_command::Update)->Result<sex_pdx
 static PRESENT: spin::Mutex<Option<Vec<(u8, u8, u8, u32)>>> = spin::Mutex::new(None);
 pub fn present_functions() -> Vec<(u8, u8, u8, u32)> {
     let boot = crate::ipc::BOOT_PHASE.load(Ordering::Acquire) == crate::ipc::BootPhase::RegistryBuild as u8;
-    if boot { if let Some(found) = PRESENT.lock().as_ref() { return found.clone(); } }
+    if boot { if let Some(found) = PRESENT.lock().as_ref() { return found.clone(); } crate::pci_power::revive_links(); }
     let t = crate::boot_cost::now();
     let mut found = Vec::new();
     for bus in 0..256u16 {

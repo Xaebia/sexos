@@ -22,6 +22,7 @@ fn pdx_listen_raw(slot:u64)->Message{assert_eq!(slot,0);INBOX.lock().unwrap().as
 fn pdx_reply(caller:u32,value:u64){EFFECTS.lock().unwrap().replies.push((caller,value));}
 // Reply-and-receive (syscall 103) double: the reply lands, nothing waits, so the next turn listens.
 type PdxMessage=Message;
+mod raid{pub fn look_due()->bool{false}}
 mod ipc_recv{pub(crate) fn pdx_reply_recv(caller:u32,value:u64)->Result<Option<super::Message>,()>{super::pdx_reply(caller,value);Ok(None)}}
 fn block_buffer_view(caller:u32,slot:u64,size:u64,_rights:u8)->Option<RegionView>{
  if caller==27&&slot==17&&size>0&&size<=BLOCK_MAX_RUN{Some(RegionView{virtual_address:0x400000})}else{None}

@@ -1,0 +1,38 @@
+[package]
+name = "rays-house-gates"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Rays House gates on SexOS: fp-engine RayPipeline (M1 + baked sun) over NVK"
+
+[workspace]
+
+[dependencies]
+serde_json = "1"
+# fp-engine (xirtus/Foreplay) master after PR 466.
+foreplay-render = { git = "https://github.com/xirtus/Foreplay", rev = "24c3b390b8241efba3a365f424592e09d8c6cf9f" }
+foreplay-rays-gate = { git = "https://github.com/xirtus/Foreplay", rev = "24c3b390b8241efba3a365f424592e09d8c6cf9f" }
+wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "wgsl", "std"] }
+wgpu-hal = { version = "30", features = ["vulkan"] }
+ash = { version = "0.38", default-features = false, features = ["std"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+bevy_math = { version = "0.20.1", default-features = false, features = ["std", "alloc"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }
+sex-libc = { path = "../../crates/sex-libc" }
+sex-pdx = { path = "../../crates/sex-pdx" }
+sex-app = { path = "../../crates/sex-app", default-features = false }
+
+[patch.crates-io]
+ash = { path = "../../vendor/ash-0.38.0" }
+wgpu = { path = "../../vendor/wgpu-30.0.2" }
+wgpu-core = { path = "../../vendor/wgpu-core-30.0.2" }
+proptest = { path = "../../vendor/proptest-1.12.0" }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = "fat"
+codegen-units = 1
