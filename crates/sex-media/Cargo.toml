@@ -13,7 +13,8 @@ sex-episodes = { path = "../sex-episodes" }
 sex-scanout-pacing = { path = "../sex-scanout-pacing" }
 
 # Programs get the SDK's heap; host tests (tests/live.rs) keep the host's allocator.
-[target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))'.dependencies]
+# A std program (`x86_64-sex-std`, hermit) has sex-std's allocator, so not the SDK's heap either.
+[target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "hermit")))'.dependencies]
 sex-app = { path = "../sex-app" }
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "hermit"))'.dependencies]
 sex-app = { path = "../sex-app", default-features = false }
