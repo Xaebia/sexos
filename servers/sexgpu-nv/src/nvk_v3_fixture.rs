@@ -54,6 +54,21 @@ const LABEL: &str = "[nvidia.nvk.v3]";
 const WAIT_BOUND_MS: u64 = 200;
 /// A departed or closing owner's sealed work gets this long before teardown.
 const EXIT_DRAIN_MS: u64 = 1_000;
+/// Address ranges remembered after they were taken off a lane.
+const UNBOUND_KEPT: usize = 128;
+
+struct Unbound {
+    ranges: [(u64, u64, u64); UNBOUND_KEPT],
+    next: usize,
+}
+
+impl Unbound {
+    fn note(&mut self, start: u64, end: u64) {
+        self.ranges[self.next % UNBOUND_KEPT] = (start, end, sex_pdx::get_ticks());
+        self.next = self.next.wrapping_add(1);
+    }
+}
+
 /// Maximum number of concurrent independent Vulkan client sessions.
 const MAX_CLIENTS: usize = 8;
 
@@ -220,6 +235,15 @@ pub(super) struct Service<'a> {
     /// ms with a batch handed to the GPU and not finished, and since when that has been so.
     time_gpu_ms: u64,
     gpu_since: Option<u64>,
+    /// ms of that with entries on the ring that the GPU had not fetched, and the longest
+    /// time between two finished batches while one was owed.
+    time_unfetched_ms: u64,
+    unfetched: bool,
+    time_batch_ms: u64,
+    /// Batches finished at the last pass, and since when.
+    batch_at: (u64, u64),
+    /// The newest address ranges taken off this lane (start, end, tick), for a fault's line.
+    unbound: Unbound,
     time_wait_ms: u64,
     time_waits: u64,
     time_late_wakes: u64,
@@ -279,6 +303,7 @@ struct ServiceGpu<'s, 'a, 'x, 'y> {
     room_ms: u64,
     /// See [`Service::caching`].
     caching: &'s mut bool,
+    unbound: &'s mut Unbound,
     /// The serve loop resumes parked batches (`resume_parked`).
     may_park: bool,
 }
@@ -555,6 +580,7 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             log!("{} phase=unbind_refused va={:#x} bytes={:#x} mappings={}", LABEL, va, bytes, self.pins.mapping_count());
             return Err(());
         }
+        self.unbound.note(va, va + bytes);
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -678,6 +704,11 @@ impl<'a> Service<'a> {
             time_kick_tsc: 0,
             time_gpu_ms: 0,
             gpu_since: None,
+            time_unfetched_ms: 0,
+            unfetched: false,
+            time_batch_ms: 0,
+            batch_at: (0, 0),
+            unbound: Unbound { ranges: [(0, 0, 0); UNBOUND_KEPT], next: 0 },
             waiters: [None; MAX_CLIENTS],
             live: false,
             slept_out: false,
@@ -771,14 +802,37 @@ impl<'a> Service<'a> {
     /// [`Self::refresh_status`], and adds up how long the GPU has owed this lane work. A
     /// program that waits long while `gpu_ms` stays well below the window's length leaves
     /// the GPU idle between its batches.
-    pub(super) fn count_gpu_time(&mut self) -> bool {
+    ///
+    /// `unfetched_ms` is the part of it in which the GPU had not even fetched all entries:
+    /// near `gpu_ms` with short batches means that it did not hear the doorbell.
+    pub(super) fn count_gpu_time(&mut self, bar0: &mut Bar0) -> bool {
         let owes = self.refresh_status();
         let now = sex_pdx::get_ticks();
+        let done = (0..MAX_CONTEXTS).fold(0u64, |sum, k| sum.wrapping_add(self.completed(k)));
         if let Some(since) = self.gpu_since {
-            self.time_gpu_ms += now.wrapping_sub(since);
+            let ms = now.wrapping_sub(since);
+            self.time_gpu_ms += ms;
+            if self.unfetched {
+                self.time_unfetched_ms += ms;
+            }
+            self.time_batch_ms = self.time_batch_ms.max(now.wrapping_sub(self.batch_at.1));
+        }
+        if done != self.batch_at.0 || self.gpu_since.is_none() {
+            self.batch_at = (done, now);
         }
         self.gpu_since = owes.then_some(now);
+        self.unfetched = owes && self.fifo(bar0).is_some_and(|(get, put, _)| get != put);
         owes
+    }
+
+    /// What this lane knows about the address a fault names: whether it is mapped, and how
+    /// long ago it was taken off, if that is among the last [`UNBOUND_KEPT`] times.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn say_address(&self, va: u64) {
+        let page = va & !(PAGE - 1);
+        let ago = self.unbound.ranges.iter().filter(|(start, end, _)| (*start..*end).contains(&page))
+            .map(|(.., tick)| sex_pdx::get_ticks().wrapping_sub(*tick)).min();
+        log!("{} phase=fault_at va={:#x} mapped={} unbound_ms_ago={:?}", LABEL, va, self.pins.is_mapped(page) as u8, ago);
     }
 
     /// Called once by a serve loop that runs [`Self::finish_waits`] and
@@ -1587,19 +1641,20 @@ impl<'a> Service<'a> {
         // 106 for 60 s, 4.3 million kicks) is lost after STALL_MS rather than waited
         // on for good; the line names the entry it is stuck behind.
         let now = sex_pdx::get_ticks();
-        self.count_gpu_time();
+        self.count_gpu_time(bar0);
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={} unfetched_ms={} longest_batch_ms={}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
                     self.time_room_ms, self.time_kicks,
                     self.time_kick_tsc / super::TSC_PER_US.load(super::Ordering::Relaxed).max(1),
-                    self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_gpu_ms
+                    self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_gpu_ms,
+                    self.time_unfetched_ms, self.time_batch_ms
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
                 (self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_kick_tsc) = (0, 0, 0, 0);
-                self.time_gpu_ms = 0;
+                (self.time_gpu_ms, self.time_unfetched_ms, self.time_batch_ms) = (0, 0, 0);
             }
             self.probe_at = now;
             // A program lane is judged by `watch_stalls`, which tells its programs through
@@ -1644,7 +1699,7 @@ impl<'a> Service<'a> {
                 self.kick_count
             );
         }
-        self.count_gpu_time();
+        self.count_gpu_time(bar0);
         match drained {
             Drain::Lost(_) => v3::LOST,
             _ => 0,
@@ -1681,6 +1736,7 @@ impl<'a> Service<'a> {
             published: [false; MAX_CONTEXTS],
             room_ms: 0,
             caching: &mut self.caching,
+            unbound: &mut self.unbound,
             may_park: self.live,
         };
         let started = sex_pdx::get_ticks();
@@ -1954,6 +2010,7 @@ impl<'a> Service<'a> {
                     "{} phase=unbind va={:#x} bytes={:#x} caller={} result={:?} why={}",
                     LABEL, start, end - start, caller, result, why
                 );
+                self.unbound.note(start, end);
                 if result.is_err() {
                     unmap_ok = false;
                 }

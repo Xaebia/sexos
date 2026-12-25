@@ -17,3 +17,7 @@
 - The service's `phase=time` line now ends with `gpu_ms`: how long in that window the GPU owed
   the program a batch. Fernbank waits as long as its whole GPU time although it asks for the
   frame before (x17 v647); this tells whether the GPU stands idle in between.
+
+`phase=time` also says `unfetched_ms` (GPU work owed while ring entries were not even fetched)
+and `longest_batch_ms`. After a fault that names an address, `phase=fault_at` says whether the
+lane still has that address mapped and how long ago it was unmapped. Not yet run on the x17.
