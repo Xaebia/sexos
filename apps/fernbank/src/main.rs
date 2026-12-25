@@ -40,7 +40,8 @@ fn log(line: &str) {
 
 /// How fast this core is right now: 40 pieces of 100,000 steps that each wait for the one
 /// before (one core cycle a step), timed in TSC cycles. The quickest piece gives the clock,
-/// the sum over the quickest says how much of the time others had this core.
+/// the sum over the quickest says how much of the time others had this core. Takes a
+/// millisecond or two, so it is only asked for with `--env FP_GPU_TIMES=1`.
 fn core_speed() -> String {
     let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
     let core_at = |i: u32| sex_pdx::mesh_stats::core(i).map_or(0, |c| c.running);
@@ -406,7 +407,9 @@ fn main() {
             // the renderer's split, on its own line (long lines get cut in the log)
             log(&format!("[fpkit.time] n={n} {}", session.timing()));
             log(&format!("[fpkit.gpu] n={n} {}", session.gpu_times()));
-            log(&format!("{} n={n}", core_speed()));
+            if std::env::var_os("FP_GPU_TIMES").is_some() {
+                log(&format!("{} n={n}", core_speed()));
+            }
         }
         // the log may have rolled past the start by now, so what it did comes again here
         if n == 60 {
