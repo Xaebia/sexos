@@ -22,11 +22,8 @@ Three rules together kept two busy threads on the core where they began:
 
 - The focused program's threads may move like any other program's. The interactive services
   stay where they are.
-- A core takes tasks from another only after eight switches in a row there cut a task off at
-  the end of its slice (`CUTS_TO_MOVE`, about 8 ms). A switch by a task that yields or waits
-  starts the count again. Eight is a chosen number, not a measured one.
-- An idle core also takes a last task, and becomes its home (within the limits
-  `scheduler_pair::movable` already sets).
+- An idle core also takes a last task when it waits behind a ready one, and becomes its home
+  (within the limits `scheduler_pair::movable` already sets).
 - `take_queued` alternates between `runqueue` and `stealable`. The order was fixed, so a
   service that computes without sleeping could keep a program on its core from running. That
   gap is read from the code; it was not seen on the x17.
@@ -38,8 +35,14 @@ Three rules together kept two busy threads on the core where they began:
 `tests/views_epoch_s2c.rs`: two threads that never sleep get half a core each with the old
 rule and a whole core each with the new one.
 
-x17, first version (8959ba6b2, v656), which took a last task at once: Fernbank's 1,200 frames
-took 59 s instead of 94 and no frame stood still for 300 ms. Doom's first two runs after the
-start fell to 285-295 fps when hot; four later runs on the same system held 342-349, as
-before the change. The cause of the two slow runs is not known. x17 run of this
-version: pending. Which second thread is busy in Fernbank is not known.
+x17 (v656), against the same program without the change: Fernbank's 1,200 frames took 59 s
+instead of 94, no frame stood still for 300 ms during play (11 before), and 2 of 42 log lines
+show a shared main core (27 of 43 before). No fault or panic.
+
+Doom's first two runs after that start fell to 285-295 fps when hot; four later runs on the
+same system held 342-349, as before the change. The cause of the two slow runs is not known.
+In a call 0 of 2,500 sound packets came late. The mouse was not tested by hand.
+
+A variant that moved a task only after eight cut-off slices in a row (c11883559, v657) gave
+63 s and 4 of 47 lines for Fernbank and the same Doom speed, so the simpler rule stays.
+Which second thread is busy in Fernbank is not known.
