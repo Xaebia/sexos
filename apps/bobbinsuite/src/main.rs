@@ -893,7 +893,7 @@ pub extern "C" fn _start() -> ! {
         let at = gpu.area.map(|base| base + LOCAL_AREA_BYTES - SHARED_BYTES);
         let bound = at.and_then(|at| {
             let bind = ring::Record { op: ring::OP_BIND, flags: PTE_KIND, w: [at, gpu.area_object, LOCAL_AREA_BYTES - SHARED_BYTES, SHARED_BYTES, 0, 0, 0] };
-            gpu.run(1, &[bind, seal(OWN_POINT + 1)], OWN_POINT + 1).map(|_| at)
+            gpu.run(1, &[bind, seal(OWN_POINT + 2)], OWN_POINT + 2).map(|_| at)
         });
         match bound {
             Ok(at) => {
@@ -1042,9 +1042,9 @@ pub extern "C" fn _start() -> ! {
                 dev.add_local(OWN_VA, LOCAL_AREA_BYTES)?;
                 if targets { dev.add_targets(TARGETS_VA, LOCAL_AREA_BYTES) } else { Ok(()) }
             };
-            let (good, why) = on_device(&mut gpu, "satin_compression", LOCAL_AREA_BYTES, |dev| { put(dev, true)?; Ok(sex_satin::draw_check::run(dev)? == Default::default()) });
-            sex_pdx::serial_record!("[bobbinsuite] compression check=triangles good={} error={}", good, why);
-            fine = good && why == "none";
+            let (wrong, why) = on_device(&mut gpu, "satin_compression", LOCAL_AREA_BYTES, |dev| { put(dev, true)?; sex_satin::draw_check::run(dev) });
+            sex_pdx::serial_record!("[bobbinsuite] compression check=triangles {:?} error={}", wrong, why);
+            fine = wrong == Default::default() && why == "none";
             let mut want = None;
             for round in 0..3 {
                 for targets in [false, true] {
