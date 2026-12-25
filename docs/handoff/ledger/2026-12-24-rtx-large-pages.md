@@ -9,5 +9,7 @@
 - Programs with an older Mesa keep working; their addresses are rarely aligned, so they gain
   little. The Mesa side is "nvk: place video memory so the GPU can use 64 KiB and 2 MiB pages".
 - Sources: Nouveau vmmgp100.c (a zero 64 KiB entry falls through to the 4 KiB table).
-- GUESS until the x17 has run it: the walker accepts both tables filled for the same address,
-  and the lookups are what holds Fernbank's geometry back.
+- x17 v644: every check and picture right with both tables filled for the same address, but
+  no faster (scene 124 against 117 us of GPU time, Fernbank 14.4 to 15.2 against 14.6 to
+  15.1 ms). The guess that lookups hold Fernbank back was wrong. Compressed video memory
+  needs these pages, so they stay.

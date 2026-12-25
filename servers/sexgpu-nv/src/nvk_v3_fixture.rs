@@ -1958,13 +1958,8 @@ impl<'a> Service<'a> {
                     log!("{} phase=tables_kept caller={} reason={}", LABEL, caller, error);
                 }
             }
-            let mut objects = [0u64; sex_gpu_nv::vas_map::MAX_PINS];
-            let mut count = 0;
-            for p in self.pins.caller_pins(caller) {
-                objects[count] = p.object;
-                count += 1;
-            }
-            for &obj in &objects[..count] {
+            let objects: alloc::vec::Vec<u64> = self.pins.caller_pins(caller).map(|p| p.object).collect();
+            for obj in objects {
                 if let Some(pin) = self.pins.get(obj) {
                     if pin.is_vram {
                         if let Some((pool, slot)) = self.vram.as_ref() {

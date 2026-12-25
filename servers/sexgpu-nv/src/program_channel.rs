@@ -61,6 +61,10 @@ const EXTRA_LANES: usize = 3;
 const LANE_VRAM_CHUNKS: [u64; 2] = [65536, 8192];
 #[cfg(all(feature = "diagnostic-nvk-program-channels", feature = "nvk-program-service"))]
 const LANE0_VRAM_FALLBACK_CHUNKS: u64 = 32768;
+/// Page tables of one program lane, in 64 KiB chunks: 32 MiB name 16 GiB of addresses.
+/// With 8 MiB Fernbank ran out at 3.7 GiB (x17 v644).
+#[cfg(feature = "nvk-program-service")]
+const LANE_TABLE_CHUNKS: u64 = 512;
 /// Every engine the NVK queue objects on a program channel serve.
 #[cfg(feature = "nvk-program-service")]
 const PROGRAM_ENGINES: u64 = {
@@ -1824,7 +1828,7 @@ pub(super) fn try_open_v3_service(
         let started = sex_pdx::get_ticks();
         let slot = ProgramSlot::new(1 + index as u8).ok_or(Error::Gsp("program slot missing"))?;
         let quiet = if index == 0 { vtd_guard::QUIET_MS } else { LANE_QUIET_MS };
-        let opened = LaneMemory::reserve(&mut host, 128, session, bar0, &mut clock).and_then(|mut memory| {
+        let opened = LaneMemory::reserve(&mut host, LANE_TABLE_CHUNKS, session, bar0, &mut clock).and_then(|mut memory| {
             open_lane_generation(&mut host, session, bar0, &mut clock, slot, 1, index, &mut memory, quiet)
                 .map(|opened| Lane::new(opened, memory, slot, 1))
         });
@@ -1864,8 +1868,9 @@ pub(super) fn try_open_v3_service(
 fn open_washer(host: &mut V3LaneHost, session: &mut Session<'_, '_>, bar0: &mut Bar0,
     clock: &mut GuardClock) -> Result<Lane<'static>, Error> {
     let slot = ProgramSlot::new(1 + WASHER as u8).ok_or(Error::Gsp("no program slot for the washing lane"))?;
-    // Page tables for all of a 4 GiB pool: 2048 leaves of 4 KiB and their directories.
-    let mut memory = LaneMemory::reserve(host, 136, session, bar0, clock)?;
+    // Page tables for all of a 6 GiB pool: 3072 leaves of 4 KiB, 192 pages of 64 KiB
+    // tables and their directories.
+    let mut memory = LaneMemory::reserve(host, 224, session, bar0, clock)?;
     let opened = open_lane_generation(host, session, bar0, clock, slot, 1, WASHER, &mut memory, LANE_QUIET_MS)?;
     let mut lane = Lane::new(opened, memory, slot, 1);
     lane.service.start_washing(bar0)?;
@@ -2037,11 +2042,11 @@ fn open_lane_generation(
     let page_tables = memory.page_tables.clone();
     let pt_pool = PageTablePool::boxed(page_tables.clone(), slot_b)?;
 
-    // 4 GiB (Fernbank with ray tracing reached 1.5 GiB of 2 on x17 v617), else
-    // 2 GiB, else 256 MiB.
+    // 6 GiB of the card's 8 (Fernbank asked for more than 2.4 GiB while it loaded on
+    // x17 v644), else 4 GiB, 2 GiB or 256 MiB.
     // One pool for all lanes, so a program alone can still have all of it.
     if host.vram.is_none() {
-        let pool = [65536u64, 32768, 4096]
+        let pool = [98304u64, 65536, 32768, 4096]
             .iter()
             .find_map(|&chunks| match golden_ref.reserve_child_buffer(chunks * CHUNK, CHUNK) {
                 Ok(r) => Some(r),
