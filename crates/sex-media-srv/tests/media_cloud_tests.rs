@@ -49,6 +49,13 @@ fn ingest_magic_classifier_cow_reflink_and_idempotent_scan() {
 
     // 2. Full pipeline: upload + CoW-reflink + library scan
     let mut srv = MediaServer::default();
+    assert!(srv.catalog.seed_entropy([0x5a; 32]));
+    srv.catalog.add_user("admin", "test-admin-pw", true);
+    let (_, admin_tok) = srv
+        .catalog
+        .authenticate("admin", "test-admin-pw")
+        .expect("admin auth token");
+    let auth_hdr = format!("Bearer {}", admin_tok);
     let rec_flac = srv
         .ingest
         .ingest_upload(
@@ -123,21 +130,29 @@ fn ingest_magic_classifier_cow_reflink_and_idempotent_scan() {
     assert_eq!(rep.indexed, 2);
 
     // HTTP endpoints: POST /api/v1/upload, POST /api/v1/ingest/cow-reflink, GET /api/v1/library/summary
-    let up = srv.handle(&HttpRequest::post(
-        "/api/v1/upload",
-        r#"{"filename":"Tax_2026.pdf","category":"document","size_bytes":12000}"#,
-    ));
+    let up = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/upload",
+            r#"{"filename":"Tax_2026.pdf","category":"document","size_bytes":12000}"#,
+        )
+        .with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(up.status, 201);
     assert!(up.body_str().unwrap().contains("\"class\":\"document\""));
 
-    let cow_http = srv.handle(&HttpRequest::post(
-        "/api/v1/ingest/cow-reflink",
-        r#"{"dest_path":"/srv/tv/Andor.S02E01.1080p.WEB-DL.mkv","inode":404,"size_bytes":3500000000,"reflink_cow":true}"#,
-    ));
+    let cow_http = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/ingest/cow-reflink",
+            r#"{"dest_path":"/srv/tv/Andor.S02E01.1080p.WEB-DL.mkv","inode":404,"size_bytes":3500000000,"reflink_cow":true}"#,
+        )
+        .with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(cow_http.status, 201);
     assert!(cow_http.body_str().unwrap().contains("\"class\":\"episode\""));
 
-    let summary = srv.handle(&HttpRequest::get("/api/v1/library/summary"));
+    let summary = srv.handle(
+        &HttpRequest::get("/api/v1/library/summary").with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(summary.status, 200);
     let s = summary.body_str().unwrap();
     assert!(s.contains("\"movies\":1"));
@@ -146,11 +161,15 @@ fn ingest_magic_classifier_cow_reflink_and_idempotent_scan() {
     assert!(s.contains("\"documents\":2"));
     assert!(s.contains("\"photos\":1"));
 
-    let docs = srv.handle(&HttpRequest::get("/api/v1/documents"));
+    let docs = srv.handle(
+        &HttpRequest::get("/api/v1/documents").with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(docs.status, 200);
     assert!(docs.body_str().unwrap().contains("Tax 2026"));
 
-    let photos = srv.handle(&HttpRequest::get("/api/v1/photos"));
+    let photos = srv.handle(
+        &HttpRequest::get("/api/v1/photos").with_header("Authorization", auth_hdr),
+    );
     assert_eq!(photos.status, 200);
     assert!(photos.body_str().unwrap().contains("Sunset"));
 }

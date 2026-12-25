@@ -24,8 +24,16 @@ fn sample_server() -> (MediaServer, sex_media_srv::catalog::UserId) {
         hls_segment_secs: 6,
     };
     let mut srv = MediaServer::new(cfg, 2);
+    assert!(srv.catalog.seed_entropy([0x42; 32]));
     let uid = srv.catalog.add_user("alice", "s3cret", true);
     (srv, uid)
+}
+
+fn alice_token(srv: &mut MediaServer) -> String {
+    srv.catalog
+        .authenticate("alice", "s3cret")
+        .expect("alice login")
+        .1
 }
 
 // ---------------------------------------------------------------------------
@@ -70,7 +78,10 @@ fn catalog_episode_ingestion_and_next_episode_via_sex_episodes() {
     assert_ne!(srv.catalog.next_episode_for(ep1), Some(ep2_other));
 
     // Verify MediaSegments were derived from chapters via sex-episodes.
-    let seg_resp = srv.handle(&HttpRequest::get(format!("/MediaSegments/{}", ep1.0)));
+    let tok = alice_token(&mut srv);
+    let seg_resp = srv.handle(
+        &HttpRequest::get(format!("/MediaSegments/{}", ep1.0)).with_header("X-Emby-Token", tok),
+    );
     assert_eq!(seg_resp.status, 200);
     let body = seg_resp.body_str().unwrap();
     assert!(body.contains("\"Type\":\"Intro\""));
@@ -221,10 +232,13 @@ fn jellyfin_auth_items_resume_and_progress() {
         .expect("token minted");
 
     // 3. List items with filter
-    let items_resp = srv.handle(&HttpRequest::get(format!(
-        "/Users/{}/Items?IncludeItemTypes=Movie&SearchTerm=Blade",
-        uid.0
-    )));
+    let items_resp = srv.handle(
+        &HttpRequest::get(format!(
+            "/Users/{}/Items?IncludeItemTypes=Movie&SearchTerm=Blade",
+            uid.0
+        ))
+        .with_header("X-Emby-Token", tok.clone()),
+    );
     assert_eq!(items_resp.status, 200);
     assert!(items_resp.body_str().unwrap().contains("Blade Runner 2049"));
 
@@ -233,13 +247,16 @@ fn jellyfin_auth_items_resume_and_progress() {
         "/Sessions/Playing/Progress",
         format!(r#"{{"ItemId":"{}","PositionTicks":{}}}"#, movie_id.0, 1_000_000 * TICKS_PER_MS),
     )
-    .with_header("X-Emby-Token", tok)
+    .with_header("X-Emby-Token", tok.clone())
     .with_now(1_700_000_000);
     let prog_resp = srv.handle(&prog_req);
     assert_eq!(prog_resp.status, 204);
 
     // 5. Verify /Users/{id}/Items/Resume returns the movie with exact ticks
-    let resume_resp = srv.handle(&HttpRequest::get(format!("/Users/{}/Items/Resume", uid.0)));
+    let resume_resp = srv.handle(
+        &HttpRequest::get(format!("/Users/{}/Items/Resume", uid.0))
+            .with_header("X-Emby-Token", tok),
+    );
     assert_eq!(resume_resp.status, 200);
     let rbody = resume_resp.body_str().unwrap();
     assert!(rbody.contains("Blade Runner 2049"));
@@ -340,19 +357,26 @@ fn jellyfin_transcode_planner_direct_remux_qsv_nvenc_and_hls() {
         },
     );
 
-    let pb = srv.handle(&HttpRequest::get(format!(
-        "/Items/{}/PlaybackInfo?MaxStreamingBitrate=8000000&VideoCodec=h264&MaxHeight=1080",
-        mid.0
-    )));
+    let tok = alice_token(&mut srv);
+    let pb = srv.handle(
+        &HttpRequest::get(format!(
+            "/Items/{}/PlaybackInfo?MaxStreamingBitrate=8000000&VideoCodec=h264&MaxHeight=1080",
+            mid.0
+        ))
+        .with_header("X-Emby-Token", tok.clone()),
+    );
     assert_eq!(pb.status, 200);
     let pb_body = pb.body_str().unwrap();
     assert!(pb_body.contains("\"HwAccel\":\"vaapi-qsv\""));
     assert!(pb_body.contains("master.m3u8"));
 
-    let master = srv.handle(&HttpRequest::get(format!(
-        "/Videos/{}/master.m3u8?MaxStreamingBitrate=8000000&VideoCodec=h264&MaxHeight=1080",
-        mid.0
-    )));
+    let master = srv.handle(
+        &HttpRequest::get(format!(
+            "/Videos/{}/master.m3u8?MaxStreamingBitrate=8000000&VideoCodec=h264&MaxHeight=1080",
+            mid.0
+        ))
+        .with_header("X-Emby-Token", tok.clone()),
+    );
     assert_eq!(master.status, 200);
     let m3u8 = master.body_str().unwrap();
     assert!(m3u8.starts_with("#EXTM3U"));
@@ -360,17 +384,23 @@ fn jellyfin_transcode_planner_direct_remux_qsv_nvenc_and_hls() {
     assert!(m3u8.contains("RESOLUTION=1920x1080"));
     assert!(m3u8.contains("RESOLUTION=1280x720"));
 
-    let variant = srv.handle(&HttpRequest::get(format!("/Videos/{}/hls/variant.m3u8", mid.0)));
+    let variant = srv.handle(
+        &HttpRequest::get(format!("/Videos/{}/hls/variant.m3u8", mid.0))
+            .with_header("X-Emby-Token", tok.clone()),
+    );
     assert_eq!(variant.status, 200);
     let vbody = variant.body_str().unwrap();
     assert!(vbody.contains(&format!("/Videos/{}/hls/0.ts", mid.0)));
     assert!(vbody.contains(&format!("/Videos/{}/hls/2.ts", mid.0)));
     assert!(vbody.contains("#EXT-X-ENDLIST"));
 
-    let seg0 = srv.handle(&HttpRequest::get(format!(
-        "/Videos/{}/hls/0.ts?MaxStreamingBitrate=8000000&VideoCodec=h264&MaxHeight=1080",
-        mid.0
-    )));
+    let seg0 = srv.handle(
+        &HttpRequest::get(format!(
+            "/Videos/{}/hls/0.ts?MaxStreamingBitrate=8000000&VideoCodec=h264&MaxHeight=1080",
+            mid.0
+        ))
+        .with_header("X-Emby-Token", tok.clone()),
+    );
     assert_eq!(seg0.status, 200);
     match seg0.body {
         ResponseBody::Stream(StreamDescriptor::HlsSegment {
@@ -391,7 +421,9 @@ fn jellyfin_transcode_planner_direct_remux_qsv_nvenc_and_hls() {
     }
 
     // Out-of-range segment returns 404
-    let seg_oob = srv.handle(&HttpRequest::get(format!("/Videos/{}/hls/99.ts", mid.0)));
+    let seg_oob = srv.handle(
+        &HttpRequest::get(format!("/Videos/{}/hls/99.ts", mid.0)).with_header("X-Emby-Token", tok),
+    );
     assert_eq!(seg_oob.status, 404);
 }
 
@@ -436,37 +468,58 @@ fn subsonic_full_music_and_koito_scrobble_flow() {
         },
     );
 
+    let tok = alice_token(&mut srv);
+    let auth = format!("Bearer {}", tok);
+
     // ping & getLicense
-    let ping = srv.handle(&HttpRequest::get("/rest/ping.view?f=json"));
+    let ping = srv.handle(
+        &HttpRequest::get("/rest/ping.view?f=json").with_header("Authorization", auth.clone()),
+    );
     assert_eq!(ping.status, 200);
     assert!(ping.body_str().unwrap().contains("\"status\":\"ok\""));
     assert!(ping.body_str().unwrap().contains("\"openSubsonic\":true"));
 
-    let lic = srv.handle(&HttpRequest::get("/rest/getLicense"));
+    let lic = srv.handle(
+        &HttpRequest::get("/rest/getLicense").with_header("Authorization", auth.clone()),
+    );
     assert!(lic.body_str().unwrap().contains("\"valid\":true"));
 
     // getArtists
-    let artists = srv.handle(&HttpRequest::get("/rest/getArtists"));
+    let artists = srv.handle(
+        &HttpRequest::get("/rest/getArtists").with_header("Authorization", auth.clone()),
+    );
     assert!(artists.body_str().unwrap().contains("Boards of Canada"));
     assert!(artists.body_str().unwrap().contains("\"name\":\"B\""));
 
     // getAlbumList2 & getAlbum
-    let albs = srv.handle(&HttpRequest::get("/rest/getAlbumList2?type=newest&size=5"));
+    let albs = srv.handle(
+        &HttpRequest::get("/rest/getAlbumList2?type=newest&size=5")
+            .with_header("Authorization", auth.clone()),
+    );
     assert!(albs.body_str().unwrap().contains("Music Has the Right to Children"));
 
-    let alb = srv.handle(&HttpRequest::get(format!("/rest/getAlbum?id={}", album_id.0)));
+    let alb = srv.handle(
+        &HttpRequest::get(format!("/rest/getAlbum?id={}", album_id.0))
+            .with_header("Authorization", auth.clone()),
+    );
     assert!(alb.body_str().unwrap().contains("Roygbiv"));
 
     // search3
-    let search = srv.handle(&HttpRequest::get("/rest/search3?query=royg"));
+    let search = srv.handle(
+        &HttpRequest::get("/rest/search3?query=royg").with_header("Authorization", auth.clone()),
+    );
     assert!(search.body_str().unwrap().contains("Roygbiv"));
 
     // star & scrobble (now-playing then submission)
-    let star = srv.handle(&HttpRequest::get(format!("/rest/star?id={}", track_id.0)));
+    let star = srv.handle(
+        &HttpRequest::get(format!("/rest/star?id={}", track_id.0))
+            .with_header("Authorization", auth.clone()),
+    );
     assert!(star.body_str().unwrap().contains("\"status\":\"ok\""));
 
     let np = srv.handle(
         &HttpRequest::get(format!("/rest/scrobble?id={}&submission=false", track_id.0))
+            .with_header("Authorization", auth.clone())
             .with_now(1_700_000_100),
     );
     assert!(np.body_str().unwrap().contains("\"status\":\"ok\""));
@@ -475,6 +528,7 @@ fn subsonic_full_music_and_koito_scrobble_flow() {
 
     let sub = srv.handle(
         &HttpRequest::get(format!("/rest/scrobble?id={}&submission=true", track_id.0))
+            .with_header("Authorization", auth.clone())
             .with_now(1_700_000_250),
     );
     assert!(sub.body_str().unwrap().contains("\"status\":\"ok\""));
@@ -483,17 +537,23 @@ fn subsonic_full_music_and_koito_scrobble_flow() {
     assert_eq!(srv.catalog.scrobble_history()[1].artist, "Boards of Canada");
 
     // stream: direct zero-copy FLAC lend vs transcoded 128 kbps Opus
-    let direct = srv.handle(&HttpRequest::get(format!("/rest/stream?id={}", track_id.0)));
+    let direct = srv.handle(
+        &HttpRequest::get(format!("/rest/stream?id={}", track_id.0))
+            .with_header("Authorization", auth.clone()),
+    );
     assert_eq!(direct.status, 200);
     assert!(matches!(
         direct.body,
         ResponseBody::Stream(StreamDescriptor::DirectFile(ref f)) if f.inode == 700
     ));
 
-    let xcoded = srv.handle(&HttpRequest::get(format!(
-        "/rest/stream?id={}&maxBitRate=128&format=opus",
-        track_id.0
-    )));
+    let xcoded = srv.handle(
+        &HttpRequest::get(format!(
+            "/rest/stream?id={}&maxBitRate=128&format=opus",
+            track_id.0
+        ))
+        .with_header("Authorization", auth),
+    );
     assert_eq!(xcoded.status, 200);
     match xcoded.body {
         ResponseBody::Stream(StreamDescriptor::AudioTranscode {
@@ -545,8 +605,13 @@ fn books_opds2_and_audiobookshelf_progress_sync() {
         },
     );
 
+    let tok = alice_token(&mut srv);
+    let auth = format!("Bearer {}", tok);
+
     // OPDS 2.0 catalog
-    let cat = srv.handle(&HttpRequest::get("/opds/v2/catalog"));
+    let cat = srv.handle(
+        &HttpRequest::get("/opds/v2/catalog").with_header("Authorization", auth.clone()),
+    );
     assert_eq!(cat.status, 200);
     assert!(cat.content_type.contains("application/opds+json"));
     let cbody = cat.body_str().unwrap();
@@ -555,13 +620,19 @@ fn books_opds2_and_audiobookshelf_progress_sync() {
     assert!(cbody.contains("application/epub+zip"));
 
     // OPDS 2.0 search
-    let srch = srv.handle(&HttpRequest::get("/opds/v2/search?query=gibson"));
+    let srch = srv.handle(
+        &HttpRequest::get("/opds/v2/search?query=gibson")
+            .with_header("Authorization", auth.clone()),
+    );
     assert_eq!(srch.status, 200);
     assert!(srch.body_str().unwrap().contains("Neuromancer"));
     assert!(!srch.body_str().unwrap().contains("Project Hail Mary"));
 
     // OPDS 2.0 zero-copy download
-    let dl = srv.handle(&HttpRequest::get(format!("/opds/v2/download/{}", book_id.0)));
+    let dl = srv.handle(
+        &HttpRequest::get(format!("/opds/v2/download/{}", book_id.0))
+            .with_header("Authorization", auth.clone()),
+    );
     assert_eq!(dl.status, 200);
     assert!(matches!(
         dl.body,
@@ -569,7 +640,9 @@ fn books_opds2_and_audiobookshelf_progress_sync() {
     ));
 
     // Audiobookshelf /api/libraries & /api/items/{id}
-    let libs = srv.handle(&HttpRequest::get("/api/libraries"));
+    let libs = srv.handle(
+        &HttpRequest::get("/api/libraries").with_header("Authorization", auth.clone()),
+    );
     assert_eq!(libs.status, 200);
     assert!(libs.body_str().unwrap().contains("\"totalDuration\":58000"));
 
@@ -579,6 +652,7 @@ fn books_opds2_and_audiobookshelf_progress_sync() {
             format!("/api/me/progress/{}", ab_id.0),
             r#"{"currentTime":3100.5,"duration":58000,"isFinished":false}"#,
         )
+        .with_header("Authorization", auth.clone())
         .with_now(1_700_001_000),
     );
     assert_eq!(patch_ab.status, 200);
@@ -589,12 +663,15 @@ fn books_opds2_and_audiobookshelf_progress_sync() {
             format!("/api/me/progress/{}", book_id.0),
             r#"{"currentTime":0,"ebookChapter":5,"ebookOffset":1280}"#,
         )
+        .with_header("Authorization", auth.clone())
         .with_now(1_700_001_100),
     );
     assert_eq!(patch_eb.status, 200);
     assert!(patch_eb.body_str().unwrap().contains("\"ebookChapter\":5"));
 
-    let item_detail = srv.handle(&HttpRequest::get(format!("/api/items/{}", ab_id.0)));
+    let item_detail = srv.handle(
+        &HttpRequest::get(format!("/api/items/{}", ab_id.0)).with_header("Authorization", auth),
+    );
     assert_eq!(item_detail.status, 200);
     let ibody = item_detail.body_str().unwrap();
     assert!(ibody.contains("Ray Porter"));
@@ -808,26 +885,53 @@ fn subsonic_errors_unstar_and_frequent_album_list() {
         },
     );
 
+    let tok = alice_token(&mut srv);
+    let auth = format!("Bearer {}", tok);
+
     // Missing id -> error code 10; unknown id -> error code 70
-    let missing = srv.handle(&HttpRequest::get("/rest/getAlbum"));
+    let missing = srv.handle(
+        &HttpRequest::get("/rest/getAlbum").with_header("Authorization", auth.clone()),
+    );
     assert!(missing.body_str().unwrap().contains("\"code\":10"));
-    let not_found = srv.handle(&HttpRequest::get("/rest/getAlbum?id=99999"));
+    let not_found = srv.handle(
+        &HttpRequest::get("/rest/getAlbum?id=99999").with_header("Authorization", auth.clone()),
+    );
     assert!(not_found.body_str().unwrap().contains("\"code\":70"));
 
     // Scrobble Xtal twice so alb1 ranks first in frequent list
-    srv.handle(&HttpRequest::get(format!("/rest/scrobble?id={}", t1.0)));
-    srv.handle(&HttpRequest::get(format!("/rest/scrobble?id={}", t1.0)));
-    let freq = srv.handle(&HttpRequest::get("/rest/getAlbumList2?type=frequent&size=2"));
+    srv.handle(
+        &HttpRequest::get(format!("/rest/scrobble?id={}", t1.0))
+            .with_header("Authorization", auth.clone()),
+    );
+    srv.handle(
+        &HttpRequest::get(format!("/rest/scrobble?id={}", t1.0))
+            .with_header("Authorization", auth.clone()),
+    );
+    let freq = srv.handle(
+        &HttpRequest::get("/rest/getAlbumList2?type=frequent&size=2")
+            .with_header("Authorization", auth.clone()),
+    );
     let fbody = freq.body_str().unwrap();
     assert!(fbody.find("Selected Ambient Works").unwrap() < fbody.find("Drukqs").unwrap());
 
     // Star then unstar alb2
-    srv.handle(&HttpRequest::get(format!("/rest/star?albumId={}", alb2.0)));
-    let starred = srv.handle(&HttpRequest::get("/rest/getAlbumList2?type=starred"));
+    srv.handle(
+        &HttpRequest::get(format!("/rest/star?albumId={}", alb2.0))
+            .with_header("Authorization", auth.clone()),
+    );
+    let starred = srv.handle(
+        &HttpRequest::get("/rest/getAlbumList2?type=starred")
+            .with_header("Authorization", auth.clone()),
+    );
     assert!(starred.body_str().unwrap().contains("Drukqs"));
 
-    srv.handle(&HttpRequest::get(format!("/rest/unstar?albumId={}", alb2.0)));
-    let starred_after = srv.handle(&HttpRequest::get("/rest/getAlbumList2?type=starred"));
+    srv.handle(
+        &HttpRequest::get(format!("/rest/unstar?albumId={}", alb2.0))
+            .with_header("Authorization", auth.clone()),
+    );
+    let starred_after = srv.handle(
+        &HttpRequest::get("/rest/getAlbumList2?type=starred").with_header("Authorization", auth),
+    );
     assert!(!starred_after.body_str().unwrap().contains("Drukqs"));
 }
 
@@ -859,13 +963,21 @@ fn books_pdf_cbz_and_continue_listening_queue() {
         },
     );
 
-    let opds = srv.handle(&HttpRequest::get("/opds/v2/catalog"));
+    let tok = alice_token(&mut srv);
+    let auth = format!("Bearer {}", tok);
+
+    let opds = srv.handle(
+        &HttpRequest::get("/opds/v2/catalog").with_header("Authorization", auth.clone()),
+    );
     let body = opds.body_str().unwrap();
     assert!(body.contains("application/pdf"));
     assert!(body.contains("application/vnd.comicbook+zip"));
 
     // Before progress is recorded, GET /api/me/progress/{id} returns 404
-    let no_prog = srv.handle(&HttpRequest::get(format!("/api/me/progress/{}", pdf_id.0)));
+    let no_prog = srv.handle(
+        &HttpRequest::get(format!("/api/me/progress/{}", pdf_id.0))
+            .with_header("Authorization", auth.clone()),
+    );
     assert_eq!(no_prog.status, 404);
 
     // Record reading progress on both; cbz is more recent
@@ -874,6 +986,7 @@ fn books_pdf_cbz_and_continue_listening_queue() {
             format!("/api/me/progress/{}", pdf_id.0),
             r#"{"currentTime":0,"ebookChapter":2,"ebookOffset":400}"#,
         )
+        .with_header("Authorization", auth.clone())
         .with_now(500),
     );
     srv.handle(
@@ -881,10 +994,14 @@ fn books_pdf_cbz_and_continue_listening_queue() {
             format!("/api/me/progress/{}", cbz_id.0),
             r#"{"currentTime":0,"ebookChapter":45,"ebookOffset":0}"#,
         )
+        .with_header("Authorization", auth.clone())
         .with_now(600),
     );
 
-    let got = srv.handle(&HttpRequest::get(format!("/api/me/progress/{}", cbz_id.0)));
+    let got = srv.handle(
+        &HttpRequest::get(format!("/api/me/progress/{}", cbz_id.0))
+            .with_header("Authorization", auth),
+    );
     assert_eq!(got.status, 200);
     assert!(got.body_str().unwrap().contains("\"ebookChapter\":45"));
 
