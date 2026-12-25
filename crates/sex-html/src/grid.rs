@@ -391,11 +391,14 @@ impl GridPlacement {
     /// Resolves this placement against an explicit track count, returning either a definite
     /// `(start_track_0based, span)` or `Err(span)` when auto-placement is needed.
     ///
-    /// Line indices and spans are clamped so `start + span <= MAX_GRID_TRACKS` without overflow.
+    /// Grid line indices are clamped to `0..=MAX_GRID_TRACKS` (since a `MAX_GRID_TRACKS`-track
+    /// grid has `MAX_GRID_TRACKS + 1` lines), and resolved track starts/spans are clamped so
+    /// `start < MAX_GRID_TRACKS` and `start + span <= MAX_GRID_TRACKS` without overflow.
     fn resolve(&self, explicit_tracks: usize) -> Result<(usize, usize), usize> {
         let explicit_lines = (explicit_tracks.min(MAX_GRID_TRACKS) as i64) + 1;
-        let max_idx = (MAX_GRID_TRACKS - 1) as i64;
-        let to_0based = |line: i32| -> Option<usize> {
+        let max_line = MAX_GRID_TRACKS as i64;
+        let max_track = MAX_GRID_TRACKS - 1;
+        let to_0based_line = |line: i32| -> Option<usize> {
             if line == 0 {
                 return None;
             }
@@ -404,7 +407,7 @@ impl GridPlacement {
             } else {
                 explicit_lines + (line as i64)
             };
-            Some(raw.clamp(0, max_idx) as usize)
+            Some(raw.clamp(0, max_line) as usize)
         };
         let clamp_span = |start: usize, sp: usize| -> usize {
             sp.clamp(1, MAX_GRID_TRACKS.saturating_sub(start).max(1))
@@ -412,41 +415,46 @@ impl GridPlacement {
 
         match (self.start, self.end) {
             (GridLine::Line(s), GridLine::Line(e)) => {
-                match (to_0based(s), to_0based(e)) {
+                match (to_0based_line(s), to_0based_line(e)) {
                     (Some(a), Some(b)) => {
                         if a == b {
-                            Ok((a, 1))
+                            Ok((a.min(max_track), 1))
                         } else if a < b {
-                            Ok((a, clamp_span(a, b - a)))
+                            let start = a.min(max_track);
+                            Ok((start, clamp_span(start, b - start)))
                         } else {
-                            Ok((b, clamp_span(b, a - b)))
+                            let start = b.min(max_track);
+                            Ok((start, clamp_span(start, a - start)))
                         }
                     }
-                    (Some(a), None) => Ok((a, 1)),
-                    (None, Some(b)) => Ok((b.saturating_sub(1), 1)),
+                    (Some(a), None) => Ok((a.min(max_track), 1)),
+                    (None, Some(b)) => Ok((b.saturating_sub(1).min(max_track), 1)),
                     (None, None) => Err(1),
                 }
             }
-            (GridLine::Line(s), GridLine::Span(sp)) => match to_0based(s) {
-                Some(a) => Ok((a, clamp_span(a, sp))),
+            (GridLine::Line(s), GridLine::Span(sp)) => match to_0based_line(s) {
+                Some(a) => {
+                    let start = a.min(max_track);
+                    Ok((start, clamp_span(start, sp)))
+                }
                 None => Err(sp.clamp(1, MAX_GRID_TRACKS)),
             },
             (GridLine::Span(sp), GridLine::Line(e)) => {
                 let capped = sp.clamp(1, MAX_GRID_TRACKS);
-                match to_0based(e) {
+                match to_0based_line(e) {
                     Some(b) => {
-                        let start = b.saturating_sub(capped);
+                        let start = b.saturating_sub(capped).min(max_track);
                         Ok((start, clamp_span(start, capped)))
                     }
                     None => Err(capped),
                 }
             }
-            (GridLine::Line(s), GridLine::Auto) => match to_0based(s) {
-                Some(a) => Ok((a, 1)),
+            (GridLine::Line(s), GridLine::Auto) => match to_0based_line(s) {
+                Some(a) => Ok((a.min(max_track), 1)),
                 None => Err(1),
             },
-            (GridLine::Auto, GridLine::Line(e)) => match to_0based(e) {
-                Some(b) => Ok((b.saturating_sub(1), 1)),
+            (GridLine::Auto, GridLine::Line(e)) => match to_0based_line(e) {
+                Some(b) => Ok((b.saturating_sub(1).min(max_track), 1)),
                 None => Err(1),
             },
             (GridLine::Span(sp), GridLine::Auto)
@@ -1035,7 +1043,8 @@ pub fn layout_grid(
             match (col_res[i], row_res[i]) {
                 (Ok((cs, csp)), Err(rsp)) => {
                     // Locked to a specific column, auto row.
-                    let mut r = if is_dense { 0 } else { cursor_row };
+                    let mut r = if is_dense { 0 } else { cursor_row }
+                        .min(MAX_GRID_TRACKS.saturating_sub(rsp));
                     while let Some(next_r) = occ.blocker_row_end(r, cs, rsp, csp) {
                         if next_r.saturating_add(rsp) > MAX_GRID_TRACKS {
                             r = MAX_GRID_TRACKS.saturating_sub(rsp);
@@ -1064,6 +1073,10 @@ pub fn layout_grid(
                             c = 0;
                             occ.mark(r, c, rsp, csp);
                             placed[i] = Some((c, csp, r, rsp));
+                            if !is_dense {
+                                cursor_row = MAX_GRID_TRACKS;
+                                cursor_col = 0;
+                            }
                             break;
                         }
                         if c == 0 {
@@ -1096,7 +1109,8 @@ pub fn layout_grid(
             match (col_res[i], row_res[i]) {
                 (Err(csp), Ok((rs, rsp))) => {
                     // Locked to a specific row, auto column.
-                    let mut c = if is_dense { 0 } else { cursor_col };
+                    let mut c = if is_dense { 0 } else { cursor_col }
+                        .min(MAX_GRID_TRACKS.saturating_sub(csp));
                     while let Some(next_c) = occ.blocker_col_end(rs, c, rsp, csp) {
                         if next_c.saturating_add(csp) > MAX_GRID_TRACKS {
                             c = MAX_GRID_TRACKS.saturating_sub(csp);
@@ -1125,6 +1139,10 @@ pub fn layout_grid(
                             r = 0;
                             occ.mark(r, c, rsp, csp);
                             placed[i] = Some((c, csp, r, rsp));
+                            if !is_dense {
+                                cursor_col = MAX_GRID_TRACKS;
+                                cursor_row = 0;
+                            }
                             break;
                         }
                         if r == 0 {
