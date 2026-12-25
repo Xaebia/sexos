@@ -1,24 +1,7 @@
 [package]
-
 name = "sexstore"
 version = "0.1.0"
 edition = "2021"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 [dependencies]
 sex-disk = { path = "../../crates/sex-disk" }
@@ -26,6 +9,8 @@ linked_list_allocator = "0.10.5"
 serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }
 bitflags = { version = "2.6.0", default-features = false }
 spin = "0.9.8"
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }
 sex-rt = { path = "../../sex-rt" }
 libsys = { path = "../../sex-src/lib/libsys" }
