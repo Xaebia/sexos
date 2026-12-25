@@ -14,3 +14,6 @@
   open, bobbinsuite 55 of 55. The 6 GiB were refused there and it ran with 4 GiB, because
   `MAX_GR_CONTEXT_BYTES` was still 4 GiB; it is 6 GiB now. The 6 GiB pool itself has not run
   on the x17 yet.
+- The service's `phase=time` line now ends with `gpu_ms`: how long in that window the GPU owed
+  the program a batch. Fernbank waits as long as its whole GPU time although it asks for the
+  frame before (x17 v647); this tells whether the GPU stands idle in between.

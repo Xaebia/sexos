@@ -1470,7 +1470,7 @@ impl LiveNvkV3<'static> {
     pub(super) fn idle(&mut self, bar0: &mut Bar0) -> bool {
         let mut busy = self.washer.as_ref().is_some_and(|washer| washer.service.washing());
         for lane in &mut self.lanes {
-            busy |= lane.service.refresh_status() | lane.service.has_waiters() | lane.service.is_behind();
+            busy |= lane.service.count_gpu_time() | lane.service.has_waiters() | lane.service.is_behind();
         }
         let dozed = match self.lanes.first_mut() {
             Some(lane) if busy => lane.service.doze(bar0, &mut self.clock),
