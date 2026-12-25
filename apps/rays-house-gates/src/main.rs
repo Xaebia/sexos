@@ -57,14 +57,19 @@ fn run() -> i32 {
     );
 
     // Built with RH_MODE=breakdown: only measure where the frame's time goes.
-    if option_env!("RH_MODE") == Some("breakdown") {
-        let ok = breakdown::run(&rd);
+    // RH_MODE=breakdown+gates: measure, then run every gate below with the new defaults.
+    let mode = option_env!("RH_MODE").unwrap_or("");
+    let mut breakdown_ok = true;
+    if mode.starts_with("breakdown") {
+        breakdown_ok = breakdown::run(&rd);
         println!(
             "[rayshouse.breakdown] {} total_ms={}",
-            if ok { "PASS" } else { "FAIL" },
+            if breakdown_ok { "PASS" } else { "FAIL" },
             t0.elapsed().as_millis()
         );
-        return if ok { 0 } else { 1 };
+        if mode == "breakdown" {
+            return if breakdown_ok { 0 } else { 1 };
+        }
     }
 
     let t = Instant::now();
@@ -143,7 +148,8 @@ fn run() -> i32 {
         && c.scorecard.all_passed
         && c.passes_competitive_gate
         && m.all_passed
-        && sun_ok;
+        && sun_ok
+        && breakdown_ok;
     println!(
         "[rayshouse.gate] {} total_ms={}",
         if ok { "PASS" } else { "FAIL" },

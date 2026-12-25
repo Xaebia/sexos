@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use foreplay_rays_gate::frame_breakdown::rays_house_frame_breakdown;
+use foreplay_rays_gate::frame_breakdown::{nrc_infer_ab, rays_house_frame_breakdown, shader_ab};
 use foreplay_render::WgpuRenderDevice;
 
 static TSC_PER_MS: OnceLock<f64> = OnceLock::new();
@@ -51,6 +51,56 @@ pub fn run(rd: &WgpuRenderDevice) -> bool {
             println!("[rayshouse.breakdown] {l}");
         }
         ok &= r.marks_available && !r.rays_stages.is_empty();
+    }
+    // Same picture? Each shader against itself (the renderer's run-to-run noise), then the
+    // new shaders against the old one.
+    use foreplay_render::rays_house::pipeline::NrcInferShader as S;
+    let mut noise = 0.0f64;
+    for (a, b) in [
+        (S::Arrayed, S::Arrayed),
+        (S::Unrolled, S::Unrolled),
+        (S::Arrayed, S::Unrolled),
+        (S::Arrayed, S::UnrolledVec4),
+    ] {
+        match nrc_infer_ab(rd, 1920, 1080, 12, a, b) {
+            Some(r) => {
+                println!("[rayshouse.breakdown] {}", r.line());
+                if a == b {
+                    noise = noise.max(r.rmse);
+                } else {
+                    let same = r.rmse <= (2.0 * noise).max(5e-3 * r.mean);
+                    println!(
+                        "[rayshouse.breakdown] same_picture a={a:?} b={b:?} rmse={:.7} noise_rmse={noise:.7} pass={same}",
+                        r.rmse
+                    );
+                    ok &= same;
+                }
+            }
+            None => {
+                println!("[rayshouse.breakdown] nrc_infer_ab a={a:?} b={b:?} did not run");
+                ok = false;
+            }
+        }
+    }
+    // Denoiser U-Net with its 3x3 loops written out, against today's.
+    use foreplay_render::rays_house::pipeline::RayShaderChoice;
+    let a = RayShaderChoice::default();
+    let b = RayShaderChoice { denoiser_unet_unrolled: true, ..a };
+    for (x, y, name) in [(a, a, "unet_looped_vs_itself"), (a, b, "unet_looped_vs_unrolled")] {
+        match shader_ab(rd, 1920, 1080, 12, x, y, "denoiser_unet") {
+            Some(r) => {
+                println!("[rayshouse.breakdown] {name} {}", r.line());
+                if x != y {
+                    let same = r.rmse <= (2.0 * noise).max(5e-3 * r.mean);
+                    println!("[rayshouse.breakdown] same_picture {name} pass={same}");
+                    ok &= same;
+                }
+            }
+            None => {
+                println!("[rayshouse.breakdown] {name} did not run");
+                ok = false;
+            }
+        }
     }
     ok
 }

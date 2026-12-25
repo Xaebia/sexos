@@ -10,8 +10,8 @@ description = "Rays House gates on SexOS: fp-engine RayPipeline (M1 + baked sun)
 [dependencies]
 serde_json = "1"
 # fp-engine (xirtus/Foreplay): Rays House with the sun bake in M1 and M2 (PR 671, merged).
-foreplay-render = { git = "https://github.com/xirtus/Foreplay", rev = "19160e0b09fa680d55549ba79533798f4bdfe492" }
-foreplay-rays-gate = { git = "https://github.com/xirtus/Foreplay", rev = "19160e0b09fa680d55549ba79533798f4bdfe492" }
+foreplay-render = { git = "https://github.com/xirtus/Foreplay", rev = "c0c6e0bf4b5a8497a01f9a55e47fa75a4312982b" }
+foreplay-rays-gate = { git = "https://github.com/xirtus/Foreplay", rev = "c0c6e0bf4b5a8497a01f9a55e47fa75a4312982b" }
 wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "wgsl", "std"] }
 wgpu-hal = { version = "30", features = ["vulkan"] }
 ash = { version = "0.38", default-features = false, features = ["std"] }
