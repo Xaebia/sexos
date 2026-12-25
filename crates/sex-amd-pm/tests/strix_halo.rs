@@ -180,10 +180,12 @@ fn t05_cppc_target_enforces_ordering_and_msr_packing() {
     assert_eq!(t.desired_perf(), 90);
     t.set_desired_perf(120).unwrap();
     assert_eq!(t.desired_perf(), 120);
+    let msr_val = t.to_msr_cppc_req();
     assert_eq!(
-        t.to_msr_cppc_req(),
-        200u64 | (160u64 << 8) | (20u64 << 16) | (120u64 << 24) | (0x40u64 << 32)
+        msr_val,
+        160u64 | (20u64 << 8) | (120u64 << 16) | (0x40u64 << 24)
     );
+    assert_eq!(msr_val >> 32, 0);
 }
 
 #[test]
@@ -517,4 +519,155 @@ fn t16_end_to_end_envelope_and_s0ix_drive_simulated_smu_mailbox() {
 
     assert_eq!(smu_pmc.messages, [(0x03, 1), (0x03, 0)]);
     assert_eq!(gate.s0ix_deep_residency_us(), 25_000);
+}
+
+#[test]
+fn t17_cppc_selector_and_headroom_boundary_adversarial_inputs() {
+    assert_eq!(
+        select_cppc_target(CppcGovernorInput {
+            utilization_pct: 50,
+            thermal_headroom_mc: 10_000,
+            on_ac: true,
+            profile: StrixHaloProfile::Balanced,
+            min_perf: 0,
+            highest_perf: 0,
+        }),
+        Err(StrixHaloError::ZeroHighestPerf)
+    );
+
+    assert_eq!(
+        select_cppc_target(CppcGovernorInput {
+            utilization_pct: 50,
+            thermal_headroom_mc: 10_000,
+            on_ac: true,
+            profile: StrixHaloProfile::Balanced,
+            min_perf: 101,
+            highest_perf: 100,
+        }),
+        Err(StrixHaloError::InvalidCppcOrdering {
+            min: 101,
+            desired: 101,
+            max: 101,
+            highest: 100,
+        })
+    );
+
+    let equal_bounds = select_cppc_target(CppcGovernorInput {
+        utilization_pct: u8::MAX,
+        thermal_headroom_mc: i32::MIN,
+        on_ac: false,
+        profile: StrixHaloProfile::BatterySaver,
+        min_perf: 42,
+        highest_perf: 42,
+    })
+    .unwrap();
+    assert_eq!(equal_bounds.min_perf(), 42);
+    assert_eq!(equal_bounds.desired_perf(), 42);
+    assert_eq!(equal_bounds.max_perf(), 42);
+    assert_eq!(equal_bounds.highest_perf(), 42);
+
+    let extreme = select_cppc_target(CppcGovernorInput {
+        utilization_pct: u8::MAX,
+        thermal_headroom_mc: i32::MIN,
+        on_ac: true,
+        profile: StrixHaloProfile::Performance,
+        min_perf: 15,
+        highest_perf: 255,
+    })
+    .unwrap();
+    assert_eq!(extreme.max_perf(), 15);
+    assert_eq!(extreme.desired_perf(), 15);
+
+    let env = StrixHaloProfile::Balanced.envelope(true);
+    assert_eq!(env.headroom_mc(u32::MAX, u32::MAX), i32::MIN);
+}
+
+#[test]
+fn t18_sub_one_degree_skin_limit_clamps_to_valid_pmf_limits_and_smu_reqs() {
+    let env = StrixHaloEnvelope::new(
+        StrixHaloProfile::BatterySaver,
+        15_000,
+        20_000,
+        25_000,
+        500,
+        75_000,
+    )
+    .unwrap();
+    let limits = env.to_pmf_limits(0);
+    assert!(limits.skin_apu >= limits.skin_hs2 && limits.skin_hs2 >= 1);
+    assert_eq!(limits.skin_apu, 1);
+    assert_eq!(limits.skin_hs2, 1);
+
+    let reqs = env.to_smu_requests().unwrap();
+    assert_eq!(reqs[4].param(), 1 << 8);
+    assert_eq!(reqs[5].param(), 1 << 8);
+}
+
+#[test]
+fn t19_s0ix_gate_abort_path_illegal_jump_and_smu_failure_atomicity() {
+    let mut gate = StrixS0ixGate::tuf_a14_default();
+    gate.enter_display_off().unwrap();
+    assert_eq!(
+        gate.enter_s0ix_deep(),
+        Err(StrixHaloError::InvalidTransition {
+            from: S0ixState::DisplayOff,
+            to: S0ixState::S0ixDeep,
+        })
+    );
+
+    gate.enter_low_power_idle().unwrap();
+    let layout = StrixHaloIdentity::tuf_a14_default()
+        .pmc_info()
+        .unwrap()
+        .mailbox;
+    let mut failing_smu = Smu::new(layout);
+    failing_smu.reply = mailbox::BUSY;
+    assert_eq!(
+        gate.send_lps0_enter_hint_smu(&mut failing_smu, &layout),
+        Err(StrixHaloError::MailboxIo(mailbox::Error::Busy))
+    );
+    assert!(!gate.lps0_hint_asserted());
+
+    gate.send_lps0_enter_hint().unwrap();
+    assert!(gate.lps0_hint_asserted());
+    gate.send_lps0_exit_hint().unwrap();
+    assert!(!gate.lps0_hint_asserted());
+    gate.abort_to_active().unwrap();
+    assert_eq!(gate.state(), S0ixState::Active);
+    assert_eq!(gate.s0ix_abort_count(), 1);
+}
+
+#[test]
+fn t20_smu_mailbox_req_byte_rejections_and_stt_upper_bound() {
+    let mut bad_domain = [0u8; 12];
+    bad_domain[0..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        SmuMailboxReq::from_le_bytes(bad_domain),
+        Err(StrixHaloError::InvalidMailboxDomain { raw: 9 })
+    );
+
+    let mut bad_opcode = [0u8; 12];
+    bad_opcode[4..8].copy_from_slice(&0x1FFu32.to_le_bytes());
+    assert_eq!(
+        SmuMailboxReq::from_le_bytes(bad_opcode),
+        Err(StrixHaloError::OpcodeOutOfRange { raw: 0x1FF })
+    );
+
+    let over_q88 = ((MAX_TCTL_LIMIT_MC / 1000) + 1) << 8;
+    assert_eq!(
+        SmuMailboxReq::new(MailboxDomain::Pmf, 0x19, over_q88),
+        Err(StrixHaloError::ParamOutOfBounds {
+            domain: MailboxDomain::Pmf,
+            opcode: 0x19,
+            param: over_q88,
+        })
+    );
+    assert_eq!(
+        SmuMailboxReq::new(MailboxDomain::Pmf, 0x1A, over_q88),
+        Err(StrixHaloError::ParamOutOfBounds {
+            domain: MailboxDomain::Pmf,
+            opcode: 0x1A,
+            param: over_q88,
+        })
+    );
 }

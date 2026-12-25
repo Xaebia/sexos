@@ -327,7 +327,7 @@ impl StrixHaloEnvelope {
 
     /// Converts this envelope into a [`crate::pmf::Limits`] row for SMU submission.
     pub fn to_pmf_limits(&self, fan_id: u32) -> Limits {
-        let skin_c = (self.skin_temp_limit_mc / 1000).min(u8::MAX as u32) as u8;
+        let skin_c = (self.skin_temp_limit_mc / 1000).clamp(1, u8::MAX as u32) as u8;
         let hs2_c = skin_c.saturating_sub(2).max(1);
         let apu_only = ((self.spl_mw as u64 * 85) / 100).max(1) as u32;
         let stt_min = ((self.spl_mw as u64 * 50) / 100).max(1) as u32;
@@ -515,13 +515,14 @@ impl CppcTarget {
         self.epp
     }
 
-    /// Encodes the target in AMD `MSR_AMD_CPPC_REQ` (`0xC001_02B3`) bit layout.
+    /// Encodes the target in AMD `MSR_AMD_CPPC_REQ` (`0xC001_02B3`) bit layout:
+    /// bits `7:0` = `max_perf`, `15:8` = `min_perf`, `23:16` = `desired_perf`,
+    /// `31:24` = `epp`, `63:32` = `0` (`highest_perf` lives in `MSR_AMD_CPPC_CAP1`).
     pub const fn to_msr_cppc_req(&self) -> u64 {
-        (self.highest_perf as u64)
-            | ((self.max_perf as u64) << 8)
-            | ((self.min_perf as u64) << 16)
-            | ((self.desired_perf as u64) << 24)
-            | ((self.epp as u64) << 32)
+        (self.max_perf as u64)
+            | ((self.min_perf as u64) << 8)
+            | ((self.desired_perf as u64) << 16)
+            | ((self.epp as u64) << 24)
     }
 }
 
