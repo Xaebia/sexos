@@ -1,0 +1,17 @@
+# PR 1871: # Fans in sleep: no floor while asleep, heat curves stay. Close the lid with nothing
+# running for 1 min (or `sleep` in Spindle if it has one), open it, then read the lines.
+name = "pr-1871"
+about = "fan floor off in sleep, back after wake"
+proof = "P3"
+
+[[step]]
+send = "hw sexacpi.awcc.fans"
+wait = 6
+expect = ['\[sexacpi\.awcc\.fans\] mode=cool70 asleep=1', '\[sexacpi\.awcc\.fans\] mode=cool70 asleep=0']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "hw sexacpi.awcc.boost"
+wait = 6
+expect = ['\[sexacpi\.awcc\.boost\] fan=\w+ from=\d+ to=0 ']
+forbid = ['(?i)panic', 'awcc\.boost\] .* ok=0']
