@@ -416,14 +416,19 @@ fn is_forbidden_trailer(name: &str) -> bool {
         || name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("x-transmission-session-id")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("expect")
+        || name.eq_ignore_ascii_case("upgrade")
 }
 
 /// Parses one request from the front of `buf`; returns it and the bytes it used.
 pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), HttpError> {
     let head_end = match find(&buf[..buf.len().min(MAX_HEAD + 4)], b"\r\n\r\n") {
-        Some(p) if p <= MAX_HEAD => p,
-        Some(_) => return Err(HttpError::TooLarge),
-        None => return Err(if buf.len() > MAX_HEAD { HttpError::TooLarge } else { HttpError::Incomplete }),
+        Some(p) => p,
+        None => return Err(if buf.len() >= MAX_HEAD + 4 { HttpError::TooLarge } else { HttpError::Incomplete }),
     };
     let head = core::str::from_utf8(&buf[..head_end]).map_err(|_| HttpError::BadRequest)?;
     let mut lines = head.split("\r\n");
@@ -444,6 +449,16 @@ pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), HttpError> {
         if req.headers.len() >= MAX_HEADERS { return Err(HttpError::TooLarge); }
         req.headers.push((String::from(k), String::from(v)));
     }
+    // RFC 9112 §3.2: HTTP/1.1 requires exactly one Host; HTTP/1.0 allows zero or one.
+    {
+        let mut hosts = req.header_values("Host");
+        match (hosts.next(), hosts.next()) {
+            (None, _) if !req.http10 => return Err(HttpError::BadRequest),
+            (Some(_), Some(_)) => return Err(HttpError::BadRequest),
+            _ => {}
+        }
+    }
+
     // RFC 9112 §9.6: inspect all Connection headers and comma-separated token lists; `close` wins.
     let (mut saw_close, mut saw_keep_alive) = (false, false);
     for raw in req.header_values("Connection") {
@@ -492,8 +507,8 @@ pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), HttpError> {
             if req.body.len().checked_add(size).is_none_or(|n| n > MAX_BODY) { return Err(HttpError::TooLarge); }
             at = at.checked_add(le).and_then(|v| v.checked_add(2)).ok_or(HttpError::TooLarge)?;
             if size == 0 {
-                // Trailers until an empty line; with the head they get MAX_HEAD bytes and MAX_HEADERS entries in all.
-                let (start, budget) = (at, MAX_HEAD.saturating_sub(head_end + 4));
+                // Trailers until an empty line; with the head they get MAX_HEAD bytes (at least 2 for final CRLF) and MAX_HEADERS entries in all.
+                let (start, budget) = (at, MAX_HEAD.saturating_sub(head_end + 4).max(2));
                 let mut trailer_count = 0usize;
                 loop {
                     let room = budget.saturating_sub(at - start);
@@ -1147,6 +1162,7 @@ pub const SERVER_VERSION: &str = "4.0.6 (Swingers 0.1.0)";
 pub struct RpcServer {
     pub config: RpcConfig,
     session_id: String,
+    hash_key: (u64, u64),
 }
 
 const SID_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -1311,7 +1327,6 @@ impl SeenIds {
 /// name in `Host`. We take exactly one `Host` (HTTP/1.0 may omit it), a strict optional
 /// port, and accept localhost, IP literals (which cannot be rebound) or the whitelist.
 fn host_ok(cfg: &RpcConfig, req: &Request) -> bool {
-    if !cfg.host_whitelist_enabled { return true; }
     let mut hosts = req.header_values("Host").map(trim_ows);
     let h = match (hosts.next(), hosts.next()) { (None, _) => return req.http10, (Some(h), None) => h, _ => return false };
     let port_ok = |p: Option<&str>| match p {
@@ -1324,7 +1339,8 @@ fn host_ok(cfg: &RpcConfig, req: &Request) -> bool {
         return port_ok(port) && matches!(crate::tracker::parse_ip(inner), Some(crate::Ip::V6(_)));
     }
     let (name, port) = match h.rsplit_once(':') { Some((n, p)) => (n, Some(p)), None => (h, None) };
-    if !port_ok(port) || name.is_empty() || name.starts_with('.') || name.contains("..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') { return false; }
+    if !port_ok(port) || name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') { return false; }
+    if !cfg.host_whitelist_enabled { return true; }
     let name = name.to_ascii_lowercase();
     if name == "localhost" || name.ends_with(".localhost") { return true; }
     if matches!(crate::tracker::parse_ip(&name), Some(crate::Ip::V4(_))) { return true; }
@@ -1352,9 +1368,15 @@ fn snake_keys(j: Json, depth: usize) -> Json {
 }
 
 impl RpcServer {
-    /// A server with a fresh session id from `random`.
+    /// A server with a fresh session id and private SipHash key from `random`.
     pub fn new(config: RpcConfig, random: &mut dyn FnMut(&mut [u8])) -> RpcServer {
-        let mut s = RpcServer { config, session_id: String::new() };
+        let mut kb = [0u8; 16];
+        random(&mut kb);
+        let hash_key = (
+            u64::from_le_bytes([kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7]]),
+            u64::from_le_bytes([kb[8], kb[9], kb[10], kb[11], kb[12], kb[13], kb[14], kb[15]]),
+        );
+        let mut s = RpcServer { config, session_id: String::new(), hash_key };
         s.rotate_session_id(random);
         s
     }
@@ -1415,6 +1437,7 @@ impl RpcServer {
     }
 
     fn authorized(&self, req: &Request) -> bool {
+        use base64::Engine;
         let mut auths = req.header_values("Authorization");
         let h = match (auths.next(), auths.next()) {
             (Some(h), None) => h,
@@ -1423,10 +1446,9 @@ impl RpcServer {
         let Some((scheme, rest)) = h.split_once(|c| c == ' ' || c == '\t') else { return false };
         if !scheme.eq_ignore_ascii_case("basic") { return false; }
         let b64 = trim_ows(rest);
-        if b64.is_empty() || !b64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
-            return false;
-        }
-        let Some(raw) = base64_decode(b64.as_bytes()) else { return false };
+        if b64.is_empty() { return false; }
+        // Strict canonical RFC 4648 base64: rejects missing/excess padding, non-zero trailing bits, and whitespace.
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else { return false };
         // RFC 7617 §2 requires the ':' separator between userid and password.
         let Some(i) = raw.iter().position(|&c| c == b':') else { return false };
         let (u, p) = (&raw[..i], &raw[i + 1..]);
@@ -1434,13 +1456,6 @@ impl RpcServer {
         let a = ct_eq(&Sha256::digest(u), &Sha256::digest(self.config.username.as_bytes()));
         let b = ct_eq(&Sha256::digest(p), &Sha256::digest(self.config.password.as_bytes()));
         a & b
-    }
-
-    fn hash_key(&self) -> (u64, u64) {
-        let d = Sha256::digest(self.session_id.as_bytes());
-        let k0 = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
-        let k1 = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
-        (k0, k1)
     }
 
     /// Handles a JSON request body (no HTTP); the error is for unparsable input.
@@ -1480,7 +1495,7 @@ impl RpcServer {
             }
             v => core::slice::from_ref(v),
         };
-        let (k0, k1) = self.hash_key();
+        let (k0, k1) = self.hash_key;
         let mut out = Vec::new();
         let mut seen = SeenIds::new(k0, k1);
         let mut index: Option<StrIdMap> = None;
@@ -1793,24 +1808,24 @@ mod tests {
         assert_eq!((r.method.as_str(), r.path.as_str(), r.query.as_str(), r.body.as_slice(), r.close), ("POST", "/transmission/rpc", "x=1", &b"{}"[..], false));
         let (r2, n2) = parse_request(&req[n..]).unwrap();
         assert_eq!((r2.method.as_str(), r2.close, n + n2), ("GET", true, req.len()));
-        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab"), Err(HttpError::Incomplete));
+        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nab"), Err(HttpError::Incomplete));
         assert_eq!(parse_request(b"POST / HTTP/1.1\r\nHost"), Err(HttpError::Incomplete));
         // Fuzz round 5 (#336): chunk trailers count against MAX_HEAD, complete or not.
-        let mut big = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n".to_vec();
+        let mut big = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n".to_vec();
         for i in 0..800 { big.extend_from_slice(format!("X-T{i}: aaaaaaaaaaaaaaaaaaaa\r\n").as_bytes()); }
         assert_eq!(parse_request(&big), Err(HttpError::TooLarge));
         big.extend_from_slice(b"\r\n");
         assert_eq!(parse_request(&big), Err(HttpError::TooLarge));
-        assert!(parse_request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\r\n\r\n").is_ok());
-        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n"), Err(HttpError::TooLarge));
+        assert!(parse_request(b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\r\n\r\n").is_ok());
+        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999999\r\n\r\n"), Err(HttpError::TooLarge));
         assert_eq!(parse_request(b"GARBAGE\r\n\r\n"), Err(HttpError::BadRequest));
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nNoColon\r\n\r\n"), Err(HttpError::BadRequest));
         assert_eq!(parse_request(&[b'a'; MAX_HEAD + 10]), Err(HttpError::TooLarge));
-        let chunked = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-T: y\r\n\r\n";
+        let chunked = b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-T: y\r\n\r\n";
         let (r, n) = parse_request(chunked).unwrap();
         assert_eq!((r.body.as_slice(), n), (&b"Wikipedia"[..], chunked.len()));
         assert_eq!(parse_request(&chunked[..chunked.len() - 3]), Err(HttpError::Incomplete));
-        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), Err(HttpError::BadRequest));
+        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), Err(HttpError::BadRequest));
         let resp = Response::new(200, "text/plain", b"hi".to_vec()).with("X-Evil", "a\r\nSet-Cookie: x").to_bytes();
         assert_eq!(resp, b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Evil: aSet-Cookie: x\r\nContent-Length: 2\r\n\r\nhi".to_vec());
     }
@@ -1885,9 +1900,9 @@ mod tests {
         };
         assert_eq!(s.handle(&nul_req, &mut m).status, 421);
         let two = mk(Some("admin:s3cret"), "localhost").replace("\r\n\r\n", "\r\nHost: attacker.example\r\n\r\n");
-        assert_eq!(status(&mut s, &mut m, two), "421");
+        assert_eq!(status(&mut s, &mut m, two), "400");
         let none = mk(Some("admin:s3cret"), "localhost").replace("Host: localhost\r\n", "");
-        assert_eq!(status(&mut s, &mut m, none.clone()), "421");
+        assert_eq!(status(&mut s, &mut m, none.clone()), "400");
         assert_eq!(status(&mut s, &mut m, none.replace("HTTP/1.1", "HTTP/1.0")), "200");
         s.config.host_whitelist = vec![String::from("*.home.arpa")];
         assert_eq!(status(&mut s, &mut m, mk(Some("admin:s3cret"), "nas.home.arpa")), "200");
@@ -2021,5 +2036,49 @@ mod tests {
         assert!(bytes.starts_with(b"HTTP/1.1 200") && bytes.windows(8).any(|w| w == b"Swingers"));
         let HttpOutcome::Reply { close, consumed, .. } = s.handle_http(b"BAD\r\n\r\nmore", &mut m) else { panic!() };
         assert!(close && consumed == 11);
+    }
+
+    #[test]
+    fn siphash24_reference_vectors_and_private_hash_key() {
+        // Aumasson & Bernstein SipHash-2-4 test vectors (key = 0x00..=0x0f).
+        let k0 = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
+        let k1 = u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]);
+        let vectors: &[(usize, u64)] = &[
+            (0, 0x726f_db47_dd0e_0e31),
+            (1, 0x74f8_39c5_93dc_67fd),
+            (7, 0xab02_00f5_8b01_d137),
+            (8, 0x93f5_f579_9a93_2462),
+            (15, 0xa129_ca61_49be_45e5),
+            (16, 0x3f2a_cc7f_57c2_9bdb),
+            (63, 0x958a_324c_eb06_4572),
+        ];
+        for &(len, expected) in vectors {
+            let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            assert_eq!(siphash24(k0, k1, &msg), expected, "len={len}");
+        }
+
+        // Private hash_key must be drawn from random independently of public session_id.
+        let sid_digest_key = |sid: &str| {
+            let d = Sha256::digest(sid.as_bytes());
+            (
+                u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]),
+                u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]),
+            )
+        };
+        let mut s1 = RpcServer::new(RpcConfig::default(), &mut |b| {
+            if b.len() == 16 { b.fill(0x11); } else { b.fill(0x42); }
+        });
+        let s2 = RpcServer::new(RpcConfig::default(), &mut |b| {
+            if b.len() == 16 { b.fill(0x99); } else { b.fill(0x42); }
+        });
+        assert_eq!(s1.session_id(), s2.session_id());
+        assert_ne!(s1.hash_key, s2.hash_key);
+        assert_ne!(s1.hash_key, sid_digest_key(s1.session_id()));
+        let key_before = s1.hash_key;
+        let sid_before = String::from(s1.session_id());
+        s1.rotate_session_id(&mut |b| b.fill(0x77));
+        assert_ne!(s1.session_id(), sid_before);
+        assert_eq!(s1.hash_key, key_before);
+        assert_ne!(s1.hash_key, sid_digest_key(s1.session_id()));
     }
 }
