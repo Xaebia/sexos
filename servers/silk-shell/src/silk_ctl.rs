@@ -155,6 +155,8 @@ pub enum Act {
     Plugin { scene: u8, ticket: u32, key: u64 },
     /// Enter (`enter = true`) or exit (`enter = false`) suspend-to-idle.
     Sleep { enter: bool },
+    /// Tether's hands: the grant or a key/pointer request (`remote_input_glue`).
+    Hands(Request),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +200,7 @@ pub fn check(req: Request, wins: &[Win], active: u8) -> Result<Act, Refusal> {
         Request::Unfollow => Act::Unfollow,
         Request::Plugin { workspace, ticket, key } => Act::Plugin { scene: workspace.saturating_sub(1), ticket, key },
         Request::Sleep { enter } => Act::Sleep { enter },
+        Request::Drive { .. } | Request::Keys { .. } | Request::Text { .. } | Request::Point { .. } | Request::Button { .. } | Request::Scroll { .. } => Act::Hands(req),
     })
 }
 

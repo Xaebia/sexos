@@ -56,6 +56,7 @@ mod layouts_glue;
 mod animations;
 mod silk_ctl;
 mod silk_ctl_glue;
+mod remote_input_glue;
 mod denim_notice;
 mod hot_corners;
 mod gamepad_glue;
@@ -570,6 +571,7 @@ pub extern "C" fn _start() -> ! {
             ruffle_glue::poll();
             layouts_glue::poll();
             silk_ctl_glue::poll();
+            remote_input_glue::poll();
             hot_corners_glue::poll();
             layout_plugin_glue::poll();
             space_slide_glue::poll();

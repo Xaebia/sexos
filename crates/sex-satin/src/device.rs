@@ -684,10 +684,13 @@ impl Commands {
         if self.dispatches > 0 {
             self.barrier()?;
         }
-        // Root table + QMD (+ setup) words fit in 512; grow the buffer as needed.
-        let mut buf = [0u32; 512];
+        // The slots are this dispatch's alone until its flight is finished.
+        let q = dispatch::build(&p.kernel, root, Slots { program: p.program, root: root_va, qmd: qmd_va }, groups, None)?;
+        dev.queue.write(root_va, &root.0);
+        dev.queue.write(qmd_va, &q.0);
+        let mut buf = [0u32; 32];
         let mut pb = Push::new(&mut buf);
-        dispatch::record(&mut pb, &p.kernel, root, Slots { program: p.program, root: root_va, qmd: qmd_va }, groups, None)?;
+        dispatch::launch(&mut pb, &p.kernel, qmd_va)?;
         let n = pb.len();
         self.words.extend_from_slice(&buf[..n]);
         self.dispatches += 1;

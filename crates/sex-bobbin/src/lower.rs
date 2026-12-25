@@ -1725,32 +1725,66 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     dead_code(&mut l.code, l.widths.len(), &l.label_at);
     vector_loads(&mut l);
     // Hoisting predicated work out of loops, and scheduling an `if`'s arms together,
-    // save issue slots and latency but keep more values live. Take the most of them
-    // that still leaves half an SM's warps resident (or as many as any choice does):
-    // past that, latency is hidden by the warps and by the loads issued together.
+    // save issue slots and latency but keep more values live. Of the four ways to do
+    // that, take the one with the most of them that still leaves half an SM's warps
+    // resident (or as many as any does): past that, latency is hidden by the warps and by
+    // the loads issued together. On the RTX a shorter register file bought with worse
+    // latency cost Zebra and ray queries 2 to 3% (x17 v640), so the orders that save
+    // registers first are tried only when that choice spills, parks conditions in
+    // registers, or stays under half the warps, and kept only when they help with it.
     let threads: u32 = l.local.iter().product();
+    let has_loops = !l.loops.is_empty();
+    // The first `LATENCY_FIRST` schedule for latency alone.
+    const LATENCY_FIRST: usize = 4;
+    let mut configs: Vec<(bool, bool, bool, Reorder)> = alloc::vec![
+        (true, true, true, Reorder::Latency),
+        (true, false, true, Reorder::Latency),
+        (true, true, false, Reorder::Latency),
+        (true, false, false, Reorder::Latency),
+        (true, true, true, Reorder::Pressure(13)),
+        (true, false, false, Reorder::Pressure(13)),
+        (true, true, true, Reorder::None),
+        (true, false, false, Reorder::None),
+    ];
+    if has_loops {
+        configs.push((false, false, false, Reorder::None));
+    }
     let mut tried = Vec::new();
     let vars: BTreeSet<u32> = l.fvars.values().flatten().map(|r| r.0).chain(l.phi_vals.values().flat_map(|v| match v {
         Val::R(r) => alloc::vec![r.0],
         Val::Vec { n, r } => r[..*n as usize].iter().map(|r| r.0).collect(),
         _ => Vec::new(),
     })).collect();
-    let choices: Vec<(bool, bool, bool)> = match opts.tuning {
-        Some(t) => alloc::vec![(t.hoist_ifs, t.join_arms, t.light)],
-        None => [(true, true), (false, true), (true, false), (false, false)].map(|(h, a)| (h, a, false)).to_vec(),
-    };
-    for (predicated, arms, light) in choices {
+    if let Some(t) = opts.tuning {
+        configs = alloc::vec![(true, t.hoist_ifs, t.join_arms, Reorder::Latency)];
+    }
+    let light = opts.tuning.is_some_and(|t| t.light);
+    let mut quick = 0;
+    for (n, (hoist, predicated, arms, mode)) in configs.into_iter().enumerate() {
+        if n == LATENCY_FIRST {
+            quick = latency_pick(&tried);
+            let (spilled, warps, demoted, ..) = tried[quick];
+            if spilled == 0 && demoted == 0 && warps >= MIN_RESIDENT_WARPS {
+                break;
+            }
+        }
         let (mut code, mut label_at, mut loops) = (l.code.clone(), l.label_at.clone(), l.loops.clone());
-        hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light);
+        if hoist {
+            hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light);
+        }
         // Work hoisted from different blocks now shares one: the same constants and
         // offsets made in each `if` arm become one.
         common_subexpressions(&mut code, l.widths.len(), &label_at, &mut l.precise.clone());
         dead_code(&mut code, l.widths.len(), &label_at);
-        reorder_virtual(&mut code, &label_at, arms, load_latency);
+        match mode {
+            Reorder::Latency => reorder_virtual(&mut code, &label_at, &loops, arms, load_latency, None),
+            Reorder::Pressure(reg_limit) => reorder_virtual(&mut code, &label_at, &loops, arms, load_latency, Some(reg_limit)),
+            Reorder::None => {}
+        }
         // Too many conditions live at once: the longest-lived waits in a register.
         let mut widths = l.widths.clone();
         let mut next_pred = l.next_pred;
-        let mut demoted = 0;
+        let mut demoted = 0u32;
         // Too many values live at once: the cheapest long-lived one waits in local memory.
         let (mut slots, mut temps, mut spills) = (0u32, BTreeSet::new(), 0u32);
         // Spill slots go above the local arrays.
@@ -1768,14 +1802,17 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                 r => break r?,
             }
         };
-        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs, slots * 4));
+        let ops = code.iter().filter(|vi| !matches!(vi.op, OpR::Nop)).count();
+        tried.push((slots * 4, resident_warps(regs, threads, l.shared_bytes), demoted, regs, ops, code, label_at, out));
     }
-    // Spilling costs a memory round trip per use: only the variants that spill least.
-    let least = tried.iter().map(|t| t.5).min().unwrap_or(0);
-    tried.retain(|t| t.5 == least);
-    let enough = tried.iter().map(|t| t.0).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
-    let pick = tried.iter().position(|t| t.0 >= enough).unwrap_or(0);
-    let (_, vcode, label_at, mut code, regs, local_bytes) = tried.swap_remove(pick);
+    let tight = (0..tried.len())
+        .min_by_key(|&i| (tried[i].0, core::cmp::Reverse(tried[i].1), tried[i].2, tried[i].3, tried[i].4, i))
+        .unwrap_or(0);
+    // Less spilling, a quarter more warps, or 5% fewer instructions.
+    let (t, q) = (&tried[tight], &tried[quick]);
+    let helps = t.0 < q.0 || t.0 == q.0 && (t.1 * 4 >= q.1 * 5 || t.2 < q.2 && t.4 * 20 <= q.4 * 19 && t.1 >= q.1);
+    let pick = if helps && tried.len() > LATENCY_FIRST { tight } else { quick };
+    let (local_bytes, _, _, regs, _, vcode, label_at, mut code) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
     let regs = place_results(&mut l, &mut code, regs)?;
@@ -2146,9 +2183,6 @@ fn known_zeros(code: &[VInstr], nvals: usize) -> Vec<u32> {
         }
     }
 }
-
-/// Half of the 48 warps a GA10x SM can hold.
-const MIN_RESIDENT_WARPS: u32 = 24;
 
 /// Warps of this kernel an Ampere GA10x SM holds at once: 64K registers allocated per
 /// warp in 256s, at most 1536 threads, 16 workgroups and 100 KiB of shared memory.
@@ -3594,10 +3628,38 @@ fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slot
     Ok((phys, high))
 }
 
+#[derive(Clone, Copy)]
+enum Reorder {
+    Latency,
+    Pressure(usize),
+    None,
+}
+
+/// Half of the 48 warps a GA10x SM can hold.
+const MIN_RESIDENT_WARPS: u32 = 24;
+
+/// One lowering of a kernel: bytes spilled, resident warps, conditions kept in registers,
+/// registers, instructions, and the code itself.
+type Tried = (u32, u32, u32, u32, usize, Vec<VInstr>, BTreeMap<u32, usize>, Vec<Instr>);
+
+/// The first of `tried` that spills least and leaves enough warps resident.
+fn latency_pick(tried: &[Tried]) -> usize {
+    let least = tried.iter().map(|t| t.0).min().unwrap_or(0);
+    let enough = tried.iter().filter(|t| t.0 == least).map(|t| t.1).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
+    tried.iter().position(|t| t.0 == least && t.1 >= enough).unwrap_or(0)
+}
+
 /// List scheduling before allocation, where only true dependences constrain the
 /// order (after allocation, reused registers add false ones). Blocks are the runs
 /// between branch targets and control flow, so positions of labels and loops stay.
-fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: bool, load_latency: u32) {
+fn reorder_virtual(
+    code: &mut [VInstr],
+    label_at: &BTreeMap<u32, usize>,
+    loops: &[(usize, usize)],
+    arms: bool,
+    load_latency: u32,
+    reg_limit: Option<usize>,
+) {
     // With `arms`, only branch targets split blocks: an `if`'s arms are predicated
     // straight-line code, so their loads can issue together (the dependences already
     // treat a predicated write as keeping the old value).
@@ -3647,7 +3709,75 @@ fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: b
                 n
             })
             .collect();
-        let order = sched::order(&nodes);
+        let order = match reg_limit {
+            None => sched::order(&nodes),
+            Some(limit) => {
+                let (mut block_r, mut block_p) = (BTreeSet::new(), BTreeSet::new());
+                for nd in &nodes {
+                    block_r.extend(nd.reads.iter().chain(&nd.writes).copied());
+                    block_p.extend(nd.pred_reads.iter().chain(&nd.pred_writes).copied());
+                }
+                let (mut before_r, mut before_p) = (BTreeSet::new(), BTreeSet::new());
+                for vi in &code[..start] {
+                    vi.op.regs(&mut |r: VReg, _, w| {
+                        if r != VRZ {
+                            for k in 0..w { before_r.insert(key(r, k)); }
+                        }
+                    });
+                    if let Some((p, _)) = vi.pred {
+                        if p < VP_USER_MAX { before_p.insert(p as u64); }
+                    }
+                    vi.op.preds(&mut |p, _| {
+                        if p < VP_USER_MAX { before_p.insert(p as u64); }
+                    });
+                }
+                let (mut after_r, mut after_p) = (BTreeSet::new(), BTreeSet::new());
+                let (mut live_out_r, mut live_out_p) = (BTreeSet::new(), BTreeSet::new());
+                for vi in &code[end..] {
+                    vi.op.regs(&mut |r: VReg, def, w| {
+                        if !def && r != VRZ {
+                            for k in 0..w {
+                                let kk = key(r, k);
+                                after_r.insert(kk);
+                                if block_r.contains(&kk) { live_out_r.insert(kk); }
+                            }
+                        }
+                    });
+                    if let Some((p, _)) = vi.pred {
+                        if p < VP_USER_MAX {
+                            after_p.insert(p as u64);
+                            if block_p.contains(&(p as u64)) { live_out_p.insert(p as u64); }
+                        }
+                    }
+                    vi.op.preds(&mut |p, def| {
+                        if !def && p < VP_USER_MAX {
+                            after_p.insert(p as u64);
+                            if block_p.contains(&(p as u64)) { live_out_p.insert(p as u64); }
+                        }
+                    });
+                }
+                for &(ls, le) in loops {
+                    if ls <= start && end <= le {
+                        for vi in &code[ls..start] {
+                            vi.op.regs(&mut |r: VReg, def, w| {
+                                if !def && r != VRZ {
+                                    for k in 0..w {
+                                        let kk = key(r, k);
+                                        after_r.insert(kk);
+                                        if block_r.contains(&kk) { live_out_r.insert(kk); }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                let live_through_r = before_r.iter().filter(|k| after_r.contains(*k) && !block_r.contains(*k)).count();
+                let live_through_p = before_p.iter().filter(|k| after_p.contains(*k) && !block_p.contains(*k)).count();
+                let lor: Vec<u64> = live_out_r.into_iter().collect();
+                let lop: Vec<u64> = live_out_p.into_iter().collect();
+                sched::order_pressured(&nodes, limit, USER_PREDS as usize, live_through_r, live_through_p, &lor, &lop)
+            }
+        };
         let block: Vec<VInstr> = order.iter().map(|&i| code[start + i]).collect();
         code[start..end].copy_from_slice(&block);
         start = end;
@@ -4285,12 +4415,8 @@ fn allocate(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, var
         }
         out.push(ins);
     }
-    // R0..R(high-1) are used. Like ptxas (its "Used N registers" is the highest Rn + 3 on
-    // sm_70+: -maxrregcount 48 gives R45 at most), the count names two registers past the
-    // last one used: a kernel whose count covered only its own registers (R47 at 48) hung
-    // the RTX (zebra_matvec_q4k, x17 v497). Ampere allocates in steps of 8; 255 at most.
-    let regs = (((high as u32).max(1) + 2 + 7) & !7).min(255);
-    Ok((out, regs.max(16)))
+    let regs = sched::reg_count_for_high(high);
+    Ok((out, regs))
 }
 
 

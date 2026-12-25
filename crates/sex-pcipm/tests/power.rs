@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-extern crate std;
 use std::collections::BTreeMap;
 use std::vec;
 use std::vec::Vec;
 
-use crate::aspm::{self, Policy, Skip};
-use crate::{pm, reg, Bdf, Config};
+use sex_pcipm::aspm::{self, Policy, Skip};
+use sex_pcipm::{pm, reg, Bdf, Config};
 
 const PM_AT: u16 = 0x40;
 const EXP_AT: u16 = 0x50;
