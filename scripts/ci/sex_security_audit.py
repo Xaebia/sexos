@@ -250,17 +250,6 @@ _FIELD_COLON_PREFIXES = (
 _AS_USIZE_BYTES_RE = re.compile(rb"\bas\s+usize\b")
 
 
-_R2_BROAD_LOWER_SEEDS = (
-    b"secret",
-    b"pass",
-    b"_key",
-    b"_token",
-    b"credential",
-    b"rotate-me",
-    b"change-me",
-)
-
-
 def _has_with_capacity_as_usize(raw_bytes: bytes) -> bool:
     """Check if `as usize` appears within 260 bytes after any `Vec::with_capacity(`."""
     idx = raw_bytes.find(b"Vec::with_capacity")
@@ -293,20 +282,13 @@ def _needs_scan(raw_bytes: bytes, is_servers: bool, active_rules: set[str]) -> b
         if b"const " in raw_bytes and (b"SECRET" in raw_bytes or b"PASS" in raw_bytes or b"_KEY" in raw_bytes):
             if any(k in raw_bytes for k in _CONST_SECRET_WORDS):
                 return True
-        if b"secret" in raw_bytes or b"pass" in raw_bytes or b"_key" in raw_bytes or b"_token" in raw_bytes or b"rotate-me" in raw_bytes or b"change-me" in raw_bytes or b"credential" in raw_bytes:
-            if any(k in raw_bytes for k in _DEV_LITERALS_LOWER):
-                return True
-            if any(k in raw_bytes for k in _FIELD_COLON_PREFIXES):
-                return True
-            if b"unwrap_or" in raw_bytes and any(k in raw_bytes.lower() for k in _SECRET_WORDS_LOWER):
-                return True
-        if b"ROTATE-ME" in raw_bytes or b"DEV-SECRET" in raw_bytes or b"CHANGE-ME" in raw_bytes or b"LOCAL-DEBRID-KEY" in raw_bytes:
+        low = raw_bytes.lower()
+        if any(k in low for k in _DEV_LITERALS_LOWER):
             return True
-        if b"unwrap_or" in raw_bytes:
-            low = raw_bytes.lower()
-            if any(k in low for k in _R2_BROAD_LOWER_SEEDS):
-                if any(k in low for k in _SECRET_WORDS_LOWER) or any(k in low for k in _DEV_LITERALS_LOWER):
-                    return True
+        if any(k in low for k in _FIELD_COLON_PREFIXES):
+            return True
+        if b"unwrap_or" in low and any(k in low for k in _SECRET_WORDS_LOWER):
+            return True
     return False
 
 
@@ -314,26 +296,25 @@ def _needs_scan(raw_bytes: bytes, is_servers: bool, active_rules: set[str]) -> b
 # Fast Rust Lexical Masking & Suppression Parsing
 # ---------------------------------------------------------------------------
 
-# Ultra-fast trigger regex: matches full normal strings `"..."` in C, and triggers
-# on `//`, `/*`, `"` (for raw-string check), and char literals `'...'`.
+# Detect raw-string openers `(?:b|c)?r(#*)"` BEFORE normal `"..."` so raw strings
+# ending in `\` (e.g. `r"http://x\"`, `r#"// fake\"#`) never trigger backslash-escape
+# skipping and swallow subsequent code.
 _RUST_LEX_FAST_RE = re.compile(
     r"(?P<lc>//[^\n]*)"
     r"|(?P<bc>/\*)"
+    r"|(?P<raw_start>\b(?:[bc])?r(?P<raw_hashes>#*)\")"
     r"|(?P<str>\"[^\"\\]*(?:\\.[^\"\\]*)*\")"
     r"|(?P<chr>'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^'\n])|[^'\\\n])')",
     re.DOTALL,
 )
 
 _SUPPRESS_RE = re.compile(
-    r"sex-audit\s*:\s*allow\(\s*(SEXSEC\d{3})\s*\)\s*:\s*(.+?)\s*(?:\*/)?$"
+    r"sex-audit\s*:\s*allow\(\s*(SEXSEC\d{3})\s*\)\s*:\s*(.+?)(?=(?:\s*[;|,]?\s*sex-audit\s*:)|$)"
 )
 
-_CFG_TEST_ATTR_RE = re.compile(
-    r"#\s*(!?)\s*\[\s*cfg\s*\(\s*([^\]\n]*)\s*\)\s*\]"
-)
-
+_CFG_OPEN_RE = re.compile(r"#\s*(!?)\s*\[\s*cfg\s*\(")
+_NOT_OPEN_RE = re.compile(r"\bnot\s*\(")
 _HAS_TEST_TOKEN_RE = re.compile(r"\btest\b")
-_NOT_TEST_TOKEN_RE = re.compile(r"\bnot\s*\([^)]*\btest\b[^)]*\)")
 
 
 def _blank_preserving_newlines(segment: str) -> str:
@@ -367,40 +348,21 @@ def _extract_suppressions_from_comment(
     start_line: int,
     suppressions: dict[int, dict[str, str]],
 ) -> None:
-    """Parse `// sex-audit: allow(SEXSECNNN): <reason>` directives with non-empty reason."""
+    """Parse one or more `sex-audit: allow(SEXSECNNN): <reason>` directives per line."""
     for offset, raw_line in enumerate(comment_text.splitlines()):
         cleaned = raw_line.rstrip()
         if cleaned.endswith("*/"):
             cleaned = cleaned[:-2].rstrip()
-        m = _SUPPRESS_RE.search(cleaned)
-        if not m:
-            continue
-        rule_id = m.group(1)
-        reason = m.group(2).strip(" \t*/")
-        if reason:
-            line_no = start_line + offset
-            suppressions.setdefault(line_no, {})[rule_id] = reason
+        for m in _SUPPRESS_RE.finditer(cleaned):
+            rule_id = m.group(1)
+            reason = m.group(2).strip(" \t*/;|,")
+            if reason:
+                line_no = start_line + offset
+                suppressions.setdefault(line_no, {})[rule_id] = reason
 
 
 def _is_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
-
-
-def _raw_string_prefix_start(text: str, quote_pos: int, min_bound: int) -> tuple[int, int] | None:
-    """If `text[quote_pos]` opens a raw string (`r#"..."#`), return (prefix_start, hash_count)."""
-    idx = quote_pos - 1
-    hashes = 0
-    while idx >= min_bound and text[idx] == "#":
-        hashes += 1
-        idx -= 1
-    if idx < min_bound or text[idx] != "r":
-        return None
-    start = idx
-    if idx - 1 >= min_bound and text[idx - 1] in ("b", "c"):
-        start = idx - 1
-    if start > 0 and _is_ident_char(text[start - 1]):
-        return None
-    return start, hashes
 
 
 def _lex_rust_views(text: str) -> tuple[str, str, dict[int, dict[str, str]]]:
@@ -447,30 +409,36 @@ def _lex_rust_views(text: str) -> tuple[str, str, dict[int, dict[str, str]]]:
             with_str_parts.append(blank)
             line_no += seg.count("\n")
             pos = end_idx
+        elif kind == "raw_start":
+            hashes = m.group("raw_hashes") or ""
+            closing_pat = '"' + hashes
+            close_pos = text.find(closing_pat, m_end)
+            end_idx = n if close_pos == -1 else close_pos + len(closing_pat)
+            if m_start > pos:
+                gap = text[pos:m_start]
+                only_parts.append(gap)
+                with_str_parts.append(gap)
+                line_no += gap.count("\n")
+            seg = text[m_start:end_idx]
+            only_parts.append(_blank_preserving_newlines(seg))
+            with_str_parts.append(seg)
+            line_no += seg.count("\n")
+            pos = end_idx
         elif kind == "str":
-            raw_info = _raw_string_prefix_start(text, m_start, pos)
-            if raw_info is not None:
-                tok_start, hashes = raw_info
-                closing_pat = '"' + ("#" * hashes)
-                close_pos = text.find(closing_pat, m_start + 1)
-                end_idx = n if close_pos == -1 else close_pos + len(closing_pat)
-            else:
-                tok_start = m_start
-                if m_start - 1 >= pos and text[m_start - 1] in ("b", "c"):
-                    if m_start - 1 == 0 or not _is_ident_char(text[m_start - 2]):
-                        tok_start = m_start - 1
-                end_idx = m_end
-
+            tok_start = m_start
+            if m_start - 1 >= pos and text[m_start - 1] in ("b", "c"):
+                if m_start - 1 == 0 or not _is_ident_char(text[m_start - 2]):
+                    tok_start = m_start - 1
             if tok_start > pos:
                 gap = text[pos:tok_start]
                 only_parts.append(gap)
                 with_str_parts.append(gap)
                 line_no += gap.count("\n")
-            seg = text[tok_start:end_idx]
+            seg = text[tok_start:m_end]
             only_parts.append(_blank_preserving_newlines(seg))
             with_str_parts.append(seg)
             line_no += seg.count("\n")
-            pos = end_idx
+            pos = m_end
         else:
             # char literal (with optional `b` prefix)
             tok_start = m_start
@@ -497,9 +465,21 @@ def _lex_rust_views(text: str) -> tuple[str, str, dict[int, dict[str, str]]]:
 
 
 def _is_cfg_test_expr(expr: str) -> bool:
-    """Return True if a #[cfg(...)] expression enables test-only compilation."""
-    cleaned = _NOT_TEST_TOKEN_RE.sub("", expr)
-    return bool(_HAS_TEST_TOKEN_RE.search(cleaned))
+    """Return True if a #[cfg(...)] expression enables test-only compilation (balanced not(...) handling)."""
+    if "test" not in expr:
+        return False
+    # Strip balanced `not(...)` sub-expressions so nested `not(any(all(...), test))` is ignored.
+    out: list[str] = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        nm = _NOT_OPEN_RE.search(expr, pos)
+        if nm is None:
+            out.append(expr[pos:])
+            break
+        out.append(expr[pos : nm.start()])
+        pos = _find_matching_paren(expr, nm.end() - 1)
+    return bool(_HAS_TEST_TOKEN_RE.search("".join(out)))
 
 
 def _find_matching_brace(code_only: str, open_idx: int) -> int:
@@ -546,19 +526,29 @@ def _strip_cfg_test_spans(code_only: str, code_with_strings: str) -> tuple[str, 
     pos = 0
 
     while pos < n:
-        m = _CFG_TEST_ATTR_RE.search(code_only, pos)
+        m = _CFG_OPEN_RE.search(code_only, pos)
         if m is None:
             break
-        bang, expr = m.group(1), m.group(2)
+        bang = m.group(1)
+        paren_end = _find_matching_paren(code_only, m.end() - 1)
+        expr = code_only[m.end() : max(m.end(), paren_end - 1)]
+        idx = paren_end
+        while idx < n and code_only[idx].isspace():
+            idx += 1
+        if idx >= n or code_only[idx] != "]":
+            pos = paren_end
+            continue
+        attr_end = idx + 1
+
         if not _is_cfg_test_expr(expr):
-            pos = m.end()
+            pos = attr_end
             continue
 
         if bang == "!":
             return _blank_preserving_newlines(code_only), _blank_preserving_newlines(code_with_strings)
 
         start = m.start()
-        idx = m.end()
+        idx = attr_end
         while idx < n:
             while idx < n and code_only[idx].isspace():
                 idx += 1
@@ -624,7 +614,7 @@ def _strip_cfg_test_spans(code_only: str, code_with_strings: str) -> tuple[str, 
 # Rule Scanners
 # ---------------------------------------------------------------------------
 
-_R1_ZLIB_RE = re.compile(r"\b(decompress_to_vec_zlib|decompress_to_vec)\s*\(")
+_R1_ZLIB_RE = re.compile(r"\b(decompress_to_vec_zlib|decompress_to_vec)\s*(?:::<[^>]+>\s*)?\(")
 _FN_DEF_PREFIX_RE = re.compile(r"\bfn\s+$")
 
 _R2_DEV_TOKEN_RE = re.compile(
@@ -657,11 +647,15 @@ _R3_LOOP_HEADER_RE = re.compile(r"\b(for|while|loop)\b")
 _R3_SPAWN_RE = re.compile(r"(?:\bstd::)?\bthread::spawn\s*\(")
 _R3_LIMITER_RE = re.compile(
     r"\b(?:Semaphore|acquire_owned|try_acquire|ThreadPool|WorkerPool|rayon|"
-    r"pool\.execute|pool\.spawn|active_conns|inflight_conns|in_flight_conns|"
-    r"MAX_CONNS|MAX_CONNECTIONS|MAX_WORKERS|MAX_CLIENTS|conn_limit|permit)\b",
+    r"pool\.execute|pool\.spawn|permit)\b",
     re.IGNORECASE,
 )
-_R3_ATOMIC_LIMIT_RE = re.compile(r"\bAtomic(?:Usize|U32|U64|I32|I64)\b|\bfetch_add\s*\(")
+_R3_ATOMIC_DECL_RE = re.compile(r"\bAtomic(?:Usize|U32|U64|I32|I64)\b")
+_R3_ATOMIC_CAP_RE = re.compile(
+    r"\b(?:MAX_[A-Z0-9_]+|limit|max_conns|max_connections|max_workers|max_clients|conn_limit)\b"
+    r"|>=|<=|compare_exchange"
+)
+_R3_ATOMIC_RELEASE_RE = re.compile(r"\.\s*fetch_sub\s*\(|\bimpl\s+Drop\s+for\b")
 
 _R4_SPLIT_AT_RE = re.compile(
     r"\.split_at(?:_mut)?\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\.len\s*\(\s*\)\s*"
@@ -886,7 +880,12 @@ def _scan_r3_unbounded_accept_spawn(
         pre_ctx = code_only[max(0, l_start - 1500) : l_start]
         if _R3_LIMITER_RE.search(loop_body) or _R3_LIMITER_RE.search(pre_ctx):
             continue
-        if _R3_ATOMIC_LIMIT_RE.search(loop_body) and _R3_ATOMIC_LIMIT_RE.search(pre_ctx):
+        has_atomic_cap = (
+            (_R3_ATOMIC_DECL_RE.search(pre_ctx) or _R3_ATOMIC_DECL_RE.search(loop_body))
+            and _R3_ATOMIC_CAP_RE.search(loop_body)
+            and (_R3_ATOMIC_RELEASE_RE.search(loop_body) or _R3_ATOMIC_RELEASE_RE.search(code_only))
+        )
+        if has_atomic_cap:
             continue
 
         for sp in spawns:
@@ -1039,7 +1038,11 @@ def _scan_r6_alloc_and_heap(
             fn_brace_open = fn_m.end() - 1
             fn_brace_end = _find_matching_brace(impl_body, fn_brace_open)
             body = impl_body[fn_brace_open + 1 : max(fn_brace_open + 1, fn_brace_end - 1)]
-            stripped = re.sub(r"[\s;]+|\(\)|return\b", "", body)
+            stripped = re.sub(
+                r"\blet\s+_\s*=\s*(?![^;]*[A-Za-z0-9_]\s*\()[^;]*;|[\s;]+|\(\)|return\b",
+                "",
+                body,
+            )
             if stripped == "":
                 ln = _line_of(code_only, brace_open + fn_m.start())
                 out.append(
@@ -1351,7 +1354,7 @@ def _git_changed_rust_files(repo_root: Path, ref: str) -> list[Path]:
         raise AuditError(f"invalid --changed-against ref {ref!r}: {err.strip() or 'not found'}")
 
     rc_diff, out_diff, err_diff = _run_git(
-        ["git", "diff", "-z", "--name-only", "--diff-filter=ACMRTUXB", ref],
+        ["git", "diff", "-z", "--name-only", "--diff-filter=ACMRTUXB", ref, "--"],
         cwd=repo_root,
     )
     if rc_diff != 0:
@@ -1373,9 +1376,15 @@ def _git_changed_rust_files(repo_root: Path, ref: str) -> list[Path]:
             if s.endswith(".rs"):
                 rel_paths.add(s)
 
+    repo_resolved = repo_root.resolve()
     files: list[Path] = []
     for rel in sorted(rel_paths):
-        p = (repo_root / rel).resolve()
+        raw_p = repo_resolved / rel
+        if raw_p.is_symlink():
+            continue
+        p = raw_p.resolve()
+        if not p.is_relative_to(repo_resolved):
+            continue
         if p.is_file():
             files.append(p)
     return files

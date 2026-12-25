@@ -317,6 +317,122 @@ class ExclusionAndSuppressionTests(unittest.TestCase):
             self.assertEqual(report["counts"]["suppressed"], 2)
             self.assertEqual([f["line"] for f in report["findings"]], [6, 8, 10])
 
+    def test_p1_1_raw_string_ending_in_backslash_does_not_swallow_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "crates" / "raw" / "src" / "lib.rs",
+                "pub fn f(d: &[u8]) {\n"
+                '    let _a = r"http://x\\";\n'
+                '    let _b = r#"// fake\\"#;\n'
+                '    let _c = r#"a /* b\\"#;\n'
+                "    let _z = decompress_to_vec_zlib::<u8>(d);\n"
+                '    let _s = "my-dev-secret";\n'
+                "}\n",
+            )
+            report, rc = audit.run_scan(repo_root=root)
+            self.assertEqual(rc, 1)
+            self.assertEqual(
+                [(f["line"], f["rule_id"]) for f in report["findings"]],
+                [(5, "SEXSEC001"), (6, "SEXSEC002")],
+            )
+
+    def test_p1_3_mixed_case_dev_secret_literals_not_dropped_by_prefilter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "crates" / "case" / "src" / "lib.rs",
+                "pub fn secrets() {\n"
+                '    let _a = "Dev-Secret-Token";\n'
+                '    let _b = "Rotate-Me-Now";\n'
+                '    let _c = "Change-Me-Please";\n'
+                '    let _d = "Local-Debrid-Key-Val";\n'
+                "}\n",
+            )
+            report, rc = audit.run_scan(repo_root=root, rules=["SEXSEC002"])
+            self.assertEqual(rc, 1)
+            self.assertEqual([f["line"] for f in report["findings"]], [2, 3, 4, 5])
+
+    def test_p1_4_multiline_and_nested_not_cfg_test_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "crates" / "cfg" / "src" / "lib.rs",
+                "#[cfg(all(\n"
+                "    test,\n"
+                "    unix\n"
+                "))]\n"
+                "mod multiline_tests {\n"
+                "    fn skip_me(d: &[u8]) { let _ = decompress_to_vec_zlib(d); }\n"
+                "}\n"
+                '#[cfg(not(any(all(feature = "a"), test)))]\n'
+                "pub fn keep_me(d: &[u8]) {\n"
+                "    let _ = decompress_to_vec_zlib(d);\n"
+                "}\n",
+            )
+            report, rc = audit.run_scan(repo_root=root, rules=["SEXSEC001"])
+            self.assertEqual(rc, 1)
+            self.assertEqual([f["line"] for f in report["findings"]], [10])
+
+    def test_p1_5_unrelated_atomic_counter_does_not_bypass_r3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "servers" / "r3" / "src" / "main.rs",
+                "static REQ_ID: AtomicUsize = AtomicUsize::new(0);\n"
+                "pub fn bad_serve(l: TcpListener) {\n"
+                "    for stream in l.incoming().flatten() {\n"
+                "        let _id = REQ_ID.fetch_add(1, Ordering::Relaxed);\n"
+                "        std::thread::spawn(move || drop(stream));\n"
+                "    }\n"
+                "}\n"
+                "static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);\n"
+                "const MAX_CONNS: usize = 64;\n"
+                "pub fn good_serve(l: TcpListener) {\n"
+                "    for stream in l.incoming().flatten() {\n"
+                "        if ACTIVE_CONNS.load(Ordering::Relaxed) >= MAX_CONNS { continue; }\n"
+                "        ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);\n"
+                "        std::thread::spawn(move || {\n"
+                "            drop(stream);\n"
+                "            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);\n"
+                "        });\n"
+                "    }\n"
+                "}\n",
+            )
+            report, rc = audit.run_scan(repo_root=root, rules=["SEXSEC003"])
+            self.assertEqual(rc, 1)
+            self.assertEqual([f["line"] for f in report["findings"]], [5])
+
+    def test_p2_multi_allow_and_let_underscore_dealloc_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "crates" / "p2" / "src" / "lib.rs",
+                "pub fn f(d: &[u8], s: &str) {\n"
+                "    // sex-audit: allow(SEXSEC001): frame capped; sex-audit: allow(SEXSEC004): ascii checked\n"
+                "    let _ = decompress_to_vec_zlib(d); let _ = s.split_at(s.len() - 2);\n"
+                "    // sex-audit: allow(SEXSEC001): ; sex-audit: allow(SEXSEC004): ok\n"
+                "    let _ = decompress_to_vec(d);\n"
+                "}\n"
+                "struct LeakAlloc;\n"
+                "unsafe impl GlobalAlloc for LeakAlloc {\n"
+                "    unsafe fn alloc(&self, _: Layout) -> *mut u8 { core::ptr::null_mut() }\n"
+                "    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { let _ = (ptr, layout); }\n"
+                "}\n"
+                "struct RealAlloc;\n"
+                "unsafe impl GlobalAlloc for RealAlloc {\n"
+                "    unsafe fn alloc(&self, _: Layout) -> *mut u8 { core::ptr::null_mut() }\n"
+                "    unsafe fn dealloc(&self, ptr: *mut u8, _l: Layout) { let _ = real_free(ptr); }\n"
+                "}\n",
+            )
+            report, rc = audit.run_scan(repo_root=root)
+            self.assertEqual(rc, 1)
+            self.assertEqual(report["counts"]["suppressed"], 2)
+            self.assertEqual(
+                [(f["line"], f["rule_id"]) for f in report["findings"]],
+                [(5, "SEXSEC001"), (10, "SEXSEC006")],
+            )
+
 
 class CliJsonGitAndPerfTests(unittest.TestCase):
     def test_rules_json_and_human(self) -> None:
@@ -418,6 +534,37 @@ class CliJsonGitAndPerfTests(unittest.TestCase):
             # Invalid git ref -> exit 2
             proc_bad_ref = _run_cli(["scan", "--repo-root", str(repo), "--changed-against", "no-such-ref"])
             self.assertEqual(proc_bad_ref.returncode, 2)
+
+    def test_p1_2_changed_against_skips_symlink_escapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            secret_target = _write(
+                outside / "leak.rs",
+                'pub fn outside() { let _ = "dev-secret-outside"; }\n',
+            )
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "master")
+            _git(repo, "config", "user.name", "Audit Test")
+            _git(repo, "config", "user.email", "audit@example.invalid")
+            _write(repo / "crates" / "ok" / "src" / "lib.rs", "pub fn ok() {}\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+
+            # Add untracked direct symlink AND committed directory symlink escaping repo root
+            escape_file = repo / "crates" / "ok" / "src" / "sym.rs"
+            escape_file.symlink_to(secret_target)
+            escape_dir = repo / "crates" / "symdir"
+            escape_dir.symlink_to(outside)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add symlinks")
+
+            proc = _run_cli(["scan", "--repo-root", str(repo), "--changed-against", "master", "--json"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["scanned_files"], 0)
+            self.assertEqual(data["findings"], [])
 
     def test_dynamic_importlib_dataclass_compat(self) -> None:
         spec = importlib.util.spec_from_file_location("dynamic_sex_sec_audit", SCRIPT)
