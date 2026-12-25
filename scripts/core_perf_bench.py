@@ -52,10 +52,12 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any, Callable, Sequence
 
 SCHEMA_VERSION = 1
@@ -115,6 +117,28 @@ class MicroBenchSpec:
 
 def _reject_json_constant(token: str) -> Any:
     raise BenchError(f"Non-finite JSON constant rejected: {token!r}")
+
+
+def _no_dup_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise BenchError(f"Duplicate JSON key rejected: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _strict_json_loads(text: str, *, context: str) -> Any:
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_no_dup_object_pairs,
+        )
+    except BenchError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise BenchError(f"Corrupt JSON in {context}: {exc}") from exc
 
 
 def _is_finite_positive_number(val: Any) -> bool:
@@ -207,8 +231,12 @@ def validate_report(payload: Any, *, label: str = "report") -> dict[str, Any]:
     suites = payload.get("suites")
     if not isinstance(suites, list) or not suites:
         raise BenchError(f"Malformed {label}: 'suites' must be a non-empty list")
+    seen_suites: set[str] = set()
     for idx, s in enumerate(suites):
-        _validate_nonempty_str(s, context=f"{label}.suites[{idx}]")
+        s_name = _validate_nonempty_str(s, context=f"{label}.suites[{idx}]")
+        if s_name in seen_suites:
+            raise BenchError(f"Malformed {label}: duplicate suite {s_name!r} in 'suites'")
+        seen_suites.add(s_name)
 
     for section in ("repo", "environment"):
         if section in payload and not isinstance(payload[section], dict):
@@ -227,12 +255,16 @@ def validate_report(payload: Any, *, label: str = "report") -> dict[str, Any]:
     if len(benchmarks) > MAX_METRICS_COUNT:
         raise BenchError(f"Malformed {label}: too many benchmark entries ({len(benchmarks)})")
 
+    bench_suites: set[str] = set()
     for key, entry in benchmarks.items():
         _validate_nonempty_str(key, context=f"{label}.benchmarks key")
         if not isinstance(entry, dict):
             raise BenchError(f"Malformed {label}: benchmark '{key}' must be an object")
 
-        _validate_nonempty_str(entry.get("suite"), context=f"{label}.benchmarks['{key}'].suite")
+        entry_suite = _validate_nonempty_str(
+            entry.get("suite"), context=f"{label}.benchmarks['{key}'].suite"
+        )
+        bench_suites.add(entry_suite)
         _validate_nonempty_str(entry.get("crate"), context=f"{label}.benchmarks['{key}'].crate")
         _validate_nonempty_str(entry.get("unit"), context=f"{label}.benchmarks['{key}'].unit")
         _validate_nonempty_str(entry.get("source"), context=f"{label}.benchmarks['{key}'].source")
@@ -284,32 +316,48 @@ def validate_report(payload: Any, *, label: str = "report") -> dict[str, Any]:
                     f"Malformed {label}: benchmark '{key}'.samples[{s_idx}] must be finite and > 0, got {s_val!r}"
                 )
 
+        recomputed = summarize_samples(
+            [float(x) for x in samples],
+            context=f"{label}.benchmarks['{key}'].samples",
+        )
+        for stat in ("min", "mean", "p50", "p99"):
+            reported = float(entry[stat])
+            expected = float(recomputed[stat])
+            if not math.isclose(reported, expected, rel_tol=1e-6, abs_tol=1e-4):
+                raise BenchError(
+                    f"Malformed {label}: benchmark '{key}'.{stat} ({reported}) "
+                    f"does not match samples summary ({expected})"
+                )
+
+    if bench_suites != seen_suites:
+        raise BenchError(
+            f"Malformed {label}: 'suites' ({sorted(seen_suites)}) does not match "
+            f"benchmark suites ({sorted(bench_suites)})"
+        )
+
     return payload
 
 
 def load_report(path: Path, *, label: str = "baseline") -> dict[str, Any]:
-    try:
-        st = path.stat()
-    except OSError as exc:
-        raise BenchError(f"Unable to access {label} file '{path}': {exc}") from exc
     if not path.is_file():
         raise BenchError(f"{label} path is not a regular file: '{path}'")
-    if st.st_size <= 0:
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_JSON_BYTES + 1)
+    except OSError as exc:
+        raise BenchError(f"Unable to access or read {label} file '{path}': {exc}") from exc
+    if not raw:
         raise BenchError(f"Malformed {label}: file '{path}' is empty")
-    if st.st_size > MAX_JSON_BYTES:
+    if len(raw) > MAX_JSON_BYTES:
         raise BenchError(
-            f"Oversized {label} file '{path}': {st.st_size} bytes exceeds limit {MAX_JSON_BYTES}"
+            f"Oversized {label} file '{path}': exceeds limit {MAX_JSON_BYTES} bytes"
         )
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise BenchError(f"Unable to read {label} file '{path}': {exc}") from exc
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BenchError(f"Unable to decode {label} file '{path}' as UTF-8: {exc}") from exc
 
-    try:
-        data = json.loads(text, parse_constant=_reject_json_constant)
-    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
-        raise BenchError(f"Corrupt JSON in {label} file '{path}': {exc}") from exc
-
+    data = _strict_json_loads(text, context=f"{label} file '{path}'")
     return validate_report(data, label=label)
 
 
@@ -380,6 +428,12 @@ def parse_image_hotpaths_output(text: str) -> dict[str, float]:
     }
 
 
+def _record_unique_metric(out: dict[str, float], key: str, value: float, *, source: str) -> None:
+    if key in out:
+        raise BenchError(f"Duplicate metric marker '{key}' in {source}")
+    out[key] = value
+
+
 def parse_image_view_output(text: str) -> dict[str, float]:
     label_to_key = {
         "view_into 4K->1080p pct=75 (zoom<1 pan)": "image.view_4k_pct75_us",
@@ -398,7 +452,12 @@ def parse_image_view_output(text: str) -> dict[str, float]:
         if current_key is not None:
             m = re.search(r"AFTER\s+min=[^\s]+us\s+p50=([^\s]+)us\s+p99=[^\s]+us", line)
             if m:
-                out[current_key] = _parse_positive_float(m.group(1), context=current_key)
+                _record_unique_metric(
+                    out,
+                    current_key,
+                    _parse_positive_float(m.group(1), context=current_key),
+                    source="sex-image view_perf output",
+                )
                 current_key = None
     missing = sorted(set(label_to_key.values()) - out.keys())
     if missing:
@@ -455,7 +514,12 @@ def parse_js_code_cache_output(text: str) -> dict[str, float]:
     ):
         key = label_to_key.get(m.group("name"))
         if key:
-            out[key] = _parse_positive_float(m.group("p50"), context=key)
+            _record_unique_metric(
+                out,
+                key,
+                _parse_positive_float(m.group("p50"), context=key),
+                source="sex-js code_cache_perf output",
+            )
     missing = sorted(set(label_to_key.values()) - out.keys())
     if missing:
         raise BenchError(f"Missing metrics in sex-js code_cache_perf output: {missing}")
@@ -489,7 +553,12 @@ def parse_textedit_velocity_output(text: str) -> dict[str, float]:
         if m:
             key = label_to_key.get(m.group("label").strip())
             if key:
-                out[key] = _parse_positive_float(m.group("p50"), context=key)
+                _record_unique_metric(
+                    out,
+                    key,
+                    _parse_positive_float(m.group("p50"), context=key),
+                    source="sex-textedit velocity output",
+                )
     missing = sorted(set(label_to_key.values()) - out.keys())
     if missing:
         raise BenchError(f"Missing metrics in sex-textedit velocity output: {missing}")
@@ -1682,6 +1751,16 @@ def run_cargo_hook(
     return out
 
 
+def _ephemeral_release_bin_path(effective_target: Path, bin_name: str) -> Path:
+    build_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
+    release_dir = (
+        effective_target / build_target / "release"
+        if build_target
+        else effective_target / "release"
+    )
+    return release_dir / bin_name
+
+
 def run_ephemeral_micro_suites(
     suite_names: Sequence[str],
     *,
@@ -1692,6 +1771,22 @@ def run_ephemeral_micro_suites(
 ) -> dict[str, dict[str, Any]]:
     specs = [MICRO_SUITES[s] for s in suite_names]
     tmp_dir = Path(tempfile.mkdtemp(prefix="sexos-core-perf-"))
+    prev_sigterm: Any = None
+    can_install_sigterm = (
+        hasattr(signal, "SIGTERM")
+        and threading.current_thread() is threading.main_thread()
+    )
+    if can_install_sigterm:
+        def _handle_sigterm(signum: int, frame: Any) -> None:  # noqa: ARG001
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            signal.signal(
+                signal.SIGTERM,
+                prev_sigterm if prev_sigterm is not None else signal.SIG_DFL,
+            )
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
         crate_dir = tmp_dir / "harness"
         src_dir = crate_dir / "src"
@@ -1765,7 +1860,7 @@ def run_ephemeral_micro_suites(
             env=_cargo_build_env(effective_target),
         )
         bin_name = "sexos-core-perf-harness.exe" if os.name == "nt" else "sexos-core-perf-harness"
-        bin_path = effective_target / "release" / bin_name
+        bin_path = _ephemeral_release_bin_path(effective_target, bin_name)
         if not bin_path.is_file():
             raise BenchError(f"Expected compiled micro-bench binary missing: {bin_path}")
 
@@ -1774,10 +1869,7 @@ def run_ephemeral_micro_suites(
             cwd=repo,
             label="sexos-core-perf-harness",
         )
-        try:
-            parsed = json.loads(proc.stdout, parse_constant=_reject_json_constant)
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise BenchError(f"Micro-bench harness emitted invalid JSON: {exc}") from exc
+        parsed = _strict_json_loads(proc.stdout, context="micro-bench harness output")
         if not isinstance(parsed, dict):
             raise BenchError("Micro-bench harness JSON root must be an object")
 
@@ -1799,6 +1891,8 @@ def run_ephemeral_micro_suites(
                 }
         return out
     finally:
+        if can_install_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
