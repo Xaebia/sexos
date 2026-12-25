@@ -1195,6 +1195,16 @@ class PreMqGateTests(unittest.TestCase):
             self.assertFalse(broken["ok"])
             self.assertEqual(_checks_by_name(broken)["tls_platform"]["status"], "FAIL")
 
+            # Missing script when TLS manifest path (crates/sex-tls/Cargo.toml) is touched -> FAIL closed!
+            tls_script.unlink()
+            _commit_file(repo, "tls_manifest_hit", base, {"crates/sex-tls/Cargo.toml": "[package]\n"}, "touch tls manifest")
+            missing_tls = gate.run_gates(repo, base_ref="master", head_ref="tls_manifest_hit")
+            self.assertFalse(missing_tls["ok"])
+            missing_res = _checks_by_name(missing_tls)["tls_platform"]
+            self.assertEqual(missing_res["status"], "FAIL")
+            self.assertIn("missing tls_platform script", missing_res["summary"])
+            self.assertIn("crates/sex-tls/Cargo.toml", missing_res["details"]["matched_paths"])
+
     def test_overlap_pass_conflict_missing_base_and_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -1282,6 +1292,34 @@ class PreMqGateTests(unittest.TestCase):
             pass_report = gate.run_gates(repo, base_ref="master", head_ref="feat", overlap=True)
             self.assertTrue(pass_report["ok"])
             self.assertEqual(_checks_by_name(pass_report)["pr_overlap"]["status"], "PASS")
+
+            # WARN_STALE_ONLY with ok=True -> WARN (and ok=True).
+            warn_stale_payload = {
+                "schema_version": 1,
+                "command": "check-paths",
+                "ok": True,
+                "status": "WARN_STALE_ONLY",
+                "exit_code": 0,
+                "summary": {"open_prs_scanned": 3, "warning_prs": [901]},
+                "warnings": ["PR #901 [stale, 96.0h]: Old PR"],
+                "overlaps": [],
+            }
+            _write_exec(radar, f"import json\nprint(json.dumps({warn_stale_payload!r}))\n")
+            warn_report = gate.run_gates(repo, base_ref="master", head_ref="feat", overlap=True)
+            self.assertTrue(warn_report["ok"])
+            self.assertEqual(warn_report["status"], "WARN")
+            self.assertEqual(_checks_by_name(warn_report)["pr_overlap"]["status"], "WARN")
+            self.assertIn("#901", _checks_by_name(warn_report)["pr_overlap"]["summary"])
+
+            # Unexpected status (BOGUS) even with ok=True (or missing ok) -> FAIL closed!
+            for bogus_payload in (
+                {"ok": True, "status": "BOGUS", "overlaps": []},
+                {"status": "DISJOINT", "overlaps": []},
+            ):
+                _write_exec(radar, f"import json\nprint(json.dumps({bogus_payload!r}))\n")
+                bogus_report = gate.run_gates(repo, base_ref="master", head_ref="feat", overlap=True)
+                self.assertFalse(bogus_report["ok"], bogus_payload)
+                self.assertEqual(_checks_by_name(bogus_report)["pr_overlap"]["status"], "FAIL", bogus_payload)
 
             # Conflict (exit 1 + CONFLICT) -> CONFLICT status and clear human + JSON summary.
             conflict_payload = {

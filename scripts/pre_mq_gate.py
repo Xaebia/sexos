@@ -107,7 +107,6 @@ BENCH_HOOKS: tuple[dict[str, Any], ...] = (
         "name": "core_perf",
         "script": "scripts/core_perf_bench.py",
         "baseline": "docs/perf/core_perf_baseline.json",
-        "optional": True,
         "baseline_optional": True,
         "paths": (
             "crates/climax-core/",
@@ -1439,20 +1438,12 @@ def check_tls_platform(
             {"script": script_rel, "matched_paths": matched, "reason": "not a file"},
         )
     if not script.exists():
-        if script_rel in matched:
-            return _result(
-                "tls_platform",
-                "FAIL",
-                start,
-                f"{script_rel} missing/removed while TLS paths touched",
-                {"script": script_rel, "matched_paths": matched, "reason": "script removed"},
-            )
         return _result(
             "tls_platform",
-            "SKIPPED",
+            "FAIL",
             start,
-            f"{script_rel} not found",
-            {"script": script_rel, "matched_paths": matched, "reason": "script not found"},
+            f"missing tls_platform script: {script_rel}",
+            {"script": script_rel, "matched_paths": matched, "reason": "missing script"},
         )
 
     rc, out, err, run_err = _run(
@@ -1782,13 +1773,13 @@ def check_overlap(
                 details,
                 warnings,
             )
-        if radar_status not in {"DISJOINT", "WARN_STALE_ONLY"} and radar_ok is not True:
+        if radar_status not in {"DISJOINT", "WARN_STALE_ONLY"} or radar_ok is not True:
             details["reason"] = "unexpected overlap status"
             return _result(
                 "pr_overlap",
                 "FAIL",
                 start,
-                f"malformed overlap JSON: unexpected status={radar_status!r}",
+                f"malformed overlap JSON: unexpected status={radar_status!r} ok={radar_ok!r}",
                 details,
                 warnings,
             )
