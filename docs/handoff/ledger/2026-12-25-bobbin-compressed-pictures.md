@@ -11,5 +11,5 @@
   timed by the GPU. Build: `scripts/build_bobbin_race.sh`, `NVK_LIB_DIR` = an NVK library checkout.
 - x17 (v648): bobbinsuite 56 of 56. GPU microseconds for 512 / 32,768 / 524,288 triangles:
   Bobbin 15.4 / 23.6 / 328, Vulkan 12.3 / 24.6 / 329. Before, Bobbin took 55.0 / 72.7 / 358.
-- The suite's case `satin_compression` needs the RTX service's large pages (branch
-  claude/rtx-large-pages).
+- The suite's case `satin_compression` needs the RTX service's large pages (PR
+  1844).
