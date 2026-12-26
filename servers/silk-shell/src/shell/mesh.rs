@@ -307,7 +307,7 @@ pub(crate) unsafe fn mesh_render_pd_graph() {
         buf[base + 14] = if FOCUSED_SURFACE_ID == *sid { b'F' } else { b'-' };
     }
 
-    pdx_call(SLOT_DISPLAY, sex_pdx::OP_TEXT_CLEAR, SURFACE_ID_MESH, 0, 0);
+    shell_clear_text(SURFACE_ID_MESH);
     let (drawn, ok) = shell_draw_text(SURFACE_ID_MESH, &buf, 0x00E8FFFF);
     serial_println!("[mesh.pd_graph.render.ok] rows={} bytes={} ok={}",
         ROWS, drawn, ok as u8);

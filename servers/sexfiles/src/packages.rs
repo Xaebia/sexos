@@ -193,7 +193,7 @@ pub fn handle(fs: &mut F, op: u64, arg: &[u8], length: u64, out: &mut [u8], fold
             // A download is used once, whatever came of it.
             let download = downloaded(folder, p::DOWNLOAD);
             if arg == &download[..] && op == p::INSTALL {
-                if st != w::OK && fs.has_changes() { let _ = fs.rollback(); }
+                if st != w::OK && fs.has_changes() { let _ = crate::fs_service::rollback_fs(fs); }
                 if fs.remove_path(&download).is_ok() && st != w::OK { let _ = fs.commit(); }
             }
             st
@@ -216,8 +216,9 @@ pub fn handle(fs: &mut F, op: u64, arg: &[u8], length: u64, out: &mut [u8], fold
     };
     // A change is all or nothing: commit it, or go back to before it.
     if status == w::OK && matches!(op, p::INSTALL | p::REMOVE | p::TRUST | p::CONSENT | p::CATALOG | p::REPO_ADD | p::REPO_REMOVE | p::ROLLBACK) {
-        if let Err(e) = fs.commit() { let _ = fs.rollback(); r.line(&format!("The disk failed while saving ({e:?}). Nothing changed.")); return (w::IO, r.n as u32); }
-    } else if fs.has_changes() { let _ = fs.rollback(); }
+        if let Err(e) = fs.commit() { let _ = crate::fs_service::rollback_fs(fs); r.line(&format!("The disk failed while saving ({e:?}). Nothing changed.")); return (w::IO, r.n as u32); }
+        crate::gate_peek::invalidate_all();
+    } else if fs.has_changes() { let _ = crate::fs_service::rollback_fs(fs); }
     (status, r.n as u32)
 }
 
@@ -269,7 +270,7 @@ fn install(fs: &mut F, path: &[u8], go: bool, downgrade: bool, r: &mut Report) -
     r.line(&format!("{} {}{} ({} files, publisher {}...{})", m.name, m.version, summary, layout.entries.len(), &sex_pkg::hex(&key)[..16], shown_from));
     if m.grants != 0 { r.line(&format!("It asks for: {}. You are asked on its first run.", m.grant_words())); }
     if !go { return w::OK; }
-    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
+    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = crate::fs_service::rollback_fs(fs); return w::IO; } }
     let keep = old.as_ref().is_some_and(|o| rollback::keeps_previous(o.version, m.version));
     let result = (|| -> Result<(), Error> {
         let prev_files = read_all(fs, &record(program, "files"), 1 << 20).unwrap_or_default();
@@ -314,7 +315,7 @@ fn install(fs: &mut F, path: &[u8], go: bool, downgrade: bool, r: &mut Report) -
             w::OK
         }
         Err(e) => {
-            let _ = fs.rollback();
+            let _ = crate::fs_service::rollback_fs(fs);
             sex_pdx::serial_record!("[files.pkg.failed] name={} error={:?}", m.name, e);
             r.line(&format!("Not grafted: {}. Nothing was changed.", core::str::from_utf8(w::message(crate::fs_service::status(e))).unwrap_or("?")));
             crate::fs_service::status(e)
@@ -351,7 +352,7 @@ fn have(fs: &mut F) -> Vec<(String, Have)> {
 fn remove(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
     let name = core::str::from_utf8(arg).unwrap_or("");
     let Some((program, m)) = resolve(fs, name) else { r.line(&format!("No grafted package {name}.")); return w::NOT_FOUND };
-    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
+    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = crate::fs_service::rollback_fs(fs); return w::IO; } }
     let files = read_all(fs, &record(&program, "files"), 1 << 20).unwrap_or_default();
     for rel in rollback::data_files(&files) { let _ = fs.remove_path(&data_path(&program, rel)); }
     let bin_path = bin(&program);
@@ -374,7 +375,7 @@ fn roll_back(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
     let prev_dir = format!("{}/{}/{}/", root(), program, rollback::PREV);
     let Some(prev) = manifest_at(fs, format!("{prev_dir}manifest").as_bytes()) else { r.line(&format!("No earlier version of {} is kept. One is kept when it is upgraded.", cur.name)); return w::NOT_FOUND };
     if prev.name != cur.name || prev.program != cur.program { return refused(r, "The kept version is another package's. Not rolled back."); }
-    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
+    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = crate::fs_service::rollback_fs(fs); return w::IO; } }
     let result = (|| -> Result<(), Error> {
         let files = read_all(fs, &record(&program, "files"), 1 << 20).unwrap_or_default();
         let prev_files = read_all(fs, format!("{prev_dir}files").as_bytes(), 1 << 20).unwrap_or_default();
@@ -393,7 +394,7 @@ fn roll_back(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
             w::OK
         }
         Err(e) => {
-            let _ = fs.rollback();
+            let _ = crate::fs_service::rollback_fs(fs);
             sex_pdx::serial_record!("[files.pkg.failed] name={} rollback error={:?}", cur.name, e);
             r.line("Not rolled back: the disk refused a step. Nothing was changed.");
             crate::fs_service::status(e)
@@ -443,7 +444,7 @@ fn trust(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
     let Some(key) = sex_pkg::unhex::<32>(arg) else { return refused(r, "A publisher key is 64 hex digits.") };
     let mut text = read_all(fs, p::TRUSTED, 64 * 1024).unwrap_or_default();
     if sex_pkg::parse_keys(&text).contains(&key) { r.line("That publisher is already trusted."); return w::OK; }
-    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
+    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = crate::fs_service::rollback_fs(fs); return w::IO; } }
     text.extend_from_slice(sex_pkg::hex(&key).as_bytes());
     text.push(b'\n');
     if write_file(fs, p::TRUSTED, &text).is_err() { r.line("The disk failed."); return w::IO; }
@@ -460,7 +461,7 @@ fn consent(fs: &mut F, arg: &[u8], length: u64, r: &mut Report) -> u8 {
     let allowed_all = (n.allowed & !answered) | (allowed & answered);
     let mut text = [0u8; 64];
     let k = p::consent_text(answered_all, allowed_all, &mut text);
-    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
+    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = crate::fs_service::rollback_fs(fs); return w::IO; } }
     if write_file(fs, &record(program, "consent"), &text[..k]).is_err() { return w::IO; }
     sex_pdx::serial_record!("[files.pkg.consent] program={} answered={} allowed={}", program, answered_all, allowed_all);
     w::OK
@@ -582,7 +583,7 @@ fn locate(fs: &mut F, name: &[u8], r: &mut Report) -> u8 {
 fn repo_add(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
     let new = match repo::parse_add(core::str::from_utf8(arg).unwrap_or("")) { Ok(rp) => rp, Err(why) => return refused(r, why) };
     let list = match repo::add(&repos(fs), new.clone()) { Ok(l) => l, Err(why) => return refused(r, why) };
-    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
+    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = crate::fs_service::rollback_fs(fs); return w::IO; } }
     if write_file(fs, p::REPOS_FILE, repo::text(&list).as_bytes()).is_err() { r.line("The disk failed."); return w::IO; }
     sex_pdx::serial_record!("[files.pkg.repo] added name={} key={}", new.name, &sex_pkg::hex(&new.key)[..16]);
     r.line(&format!("Repository {} added: its catalog and packages count when signed by {}... Get its catalog with: pkg refresh", new.name, &sex_pkg::hex(&new.key)[..16]));
@@ -591,7 +592,7 @@ fn repo_add(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
 fn repo_remove(fs: &mut F, arg: &[u8], r: &mut Report) -> u8 {
     let name = core::str::from_utf8(arg).unwrap_or("").trim();
     let Some(list) = repo::remove(&repos(fs), name) else { r.line(&format!("No repository {name}.")); return w::NOT_FOUND };
-    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = fs.rollback(); return w::IO; } }
+    if crate::fs_service::writes_pending() { if fs.commit().is_err() { let _ = crate::fs_service::rollback_fs(fs); return w::IO; } }
     if write_file(fs, p::REPOS_FILE, repo::text(&list).as_bytes()).is_err() { r.line("The disk failed."); return w::IO; }
     let _ = fs.remove_path(&catalog_file(name));
     sex_pdx::serial_record!("[files.pkg.repo] removed name={}", name);

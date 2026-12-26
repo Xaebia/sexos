@@ -261,3 +261,66 @@ fn publish_output_turn(stage: &mut display_transaction::Stage) {
         assert!(stage.release_after_publication());
     }
 }
+
+#[test]
+fn gate_transport_delivers_burst_with_single_wake_and_falls_back_on_busy_or_peer_died() {
+    use std::cell::RefCell;
+    thread_local! {
+        static LOG: RefCell<(Vec<(u64, u64, u64, u64)>, usize, Option<u64>)> = RefCell::new((Vec::new(), 0, Some(GATE_OK)));
+    }
+    fn push(a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        LOG.with(|l| {
+            let mut s = l.borrow_mut();
+            let mode = s.2;
+            match mode {
+                Some(GATE_OK) => {
+                    let first = s.0.is_empty();
+                    s.0.push((a0, a1, a2, a3));
+                    Some(if first { GATE_OK_WAKE } else { GATE_OK })
+                }
+                other => other,
+            }
+        })
+    }
+    fn wake() {
+        LOG.with(|l| l.borrow_mut().1 += 1);
+    }
+
+    // 1. Happy path: 60-byte multi-chunk burst -> 0 IPC calls, exactly 1 wake.
+    LOG.with(|l| *l.borrow_mut() = (Vec::new(), 0, Some(GATE_OK)));
+    let mut o = Outbox::atomic(200);
+    o.attach_gate(GateTransport { push, wake });
+    let msg = b"hello zero-trap PKU gate world - 60 bytes of bulk UTF-8!!";
+    assert!(o.queue(msg, 0x112233, metadata(10)));
+    assert_eq!(o.poll(4, |_| panic!("IPC must not be called on gate hit")), Poll::Pending);
+    let (pkts, wakes) = LOG.with(|l| (l.borrow().0.clone(), l.borrow().1));
+    assert_eq!(wakes, 1, "exactly 1 wake on empty -> non-empty burst");
+    assert_eq!(pkts.len(), 5); // Begin + 3x Data24 + Commit
+    assert_eq!(o.gate_stats().pushed_bytes, msg.len() as u64);
+    assert_eq!(o.gate_stats().wakes, 1);
+    assert_eq!(o.gate_stats().fallbacks, 0);
+
+    // 2. E_BUSY / PEER_DIED / None fallback routes seamlessly to 8-byte IPC.
+    for mode in [None, Some(GATE_E_BUSY), Some(GATE_PEER_DIED), Some(GATE_DENIED)] {
+        LOG.with(|l| *l.borrow_mut() = (Vec::new(), 0, mode));
+        let mut o = Outbox::atomic(200);
+        o.attach_gate(GateTransport { push, wake });
+        assert!(o.queue(b"fallback text", 0x445566, metadata(11)));
+        let mut stage = display_transaction::Stage::EMPTY;
+        for _ in 0..8 {
+            o.poll(4, |op| {
+                let req = text_batch::Request::decode(op.opcode, op.packed, op.control).unwrap();
+                let _ = stage.receive(3, 30, op.surface, req);
+                Admission::Accepted
+            });
+        }
+        publish_output_turn(&mut stage);
+        let mut receipt = None;
+        stage.poll_reply(|_, v| {
+            receipt = o.receive(1, v);
+            0
+        });
+        assert_eq!(receipt, Some(Receipt { metadata: metadata(11), bytes: 13 }));
+        assert_eq!(o.gate_stats().fallbacks, 1);
+    }
+}

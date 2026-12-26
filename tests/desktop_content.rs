@@ -48,7 +48,21 @@ mod integration {
     static mut APP_CUSTODY:[Option<app_custody::Entry>;3]=[None;3];
     macro_rules! serial_println {($($arg:tt)*)=>{{ let _=format_args!($($arg)*); }}}
     #[macro_export]macro_rules! discard_record {($($arg:tt)*)=>{{ let _=format_args!($($arg)*); }}}
-    mod sex_pdx {pub use crate::discard_record as serial_record;pub use crate::desktop_style;}
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    mod sex_pdx {
+        pub use crate::discard_record as serial_record;
+        pub use crate::desktop_style;
+        pub use crate::text_batch;
+        pub mod gate {
+            pub fn is_ok(_: u64) -> bool { false }
+            pub fn needs_wake(_: u64) -> bool { false }
+        }
+    }
+    static SHELL_DRAW_GATE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SHELL_GATE_PENDING_WAKE: AtomicBool = AtomicBool::new(false);
+    fn display_text_gate_push(_: u64, _: u64, _: u64, _: u64) -> Option<u64> { None }
+    fn display_text_gate_wake() {}
+    unsafe fn log_display_gate_stats() {}
     static mut SPINDLE_VIEWS:[crate::spindle_view::Delivery;2]=[crate::spindle_view::Delivery::new(),crate::spindle_view::Delivery::new()];
     fn pdx_call(_:usize,op:u64,sid:u64,a:u64,b:u64){CALLS.lock().unwrap().push((op,sid,a,b));}
     static mut DOCUMENT_VIEWS:[document_view::Delivery;3]=[document_view::Delivery::new(),document_view::Delivery::new(),document_view::Delivery::new()];

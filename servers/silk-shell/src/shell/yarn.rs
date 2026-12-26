@@ -450,7 +450,7 @@ unsafe fn spiderweb_render() {
     }
 
     // Clear text then render query + results via 0xFB.
-    pdx_call(SLOT_DISPLAY, 0xFA, SURFACE_ID_SPINDLE, 0, 0);
+    shell_clear_text(SURFACE_ID_SPINDLE);
 
     // Pack: mode_prefix + query into header text area.
     let mut buf = [0u8; 40];

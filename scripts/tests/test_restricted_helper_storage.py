@@ -71,6 +71,7 @@ mod fs_service{
  pub fn live_run(pd:u32,task:u32)->bool{pd==42&&task==TASK.load(Ordering::SeqCst)||pd==43&&task!=0&&task==CHILD_TASK.load(Ordering::SeqCst)}
  pub fn restricted_path(_:restricted_helper::Subject,token:&[u8],out:&mut[u8;fs::PATH_BYTES])->Option<usize>{if !wire::path(token){return None}out[..token.len()-1].copy_from_slice(&token[1..]);Some(token.len()-1)}
  pub fn restricted_storage<T>(action:impl FnOnce(&mut sexfs::Fs<'static,tests::Disk>)->Result<T,restricted_job::Error>)->Result<T,restricted_job::Error>{unsafe{action((&mut *core::ptr::addr_of_mut!(FS)).as_mut().unwrap())}}
+ pub fn rollback_fs<D:sexfs::Device>(fs:&mut sexfs::Fs<'_,D>)->Result<(),sexfs::Error>{fs.rollback()}
 }
 #[cfg(test)]mod tests{
 use super::*;use sexfs::*;use restricted_job::{Job,Blob,Error as JobError};use restricted_helper::{Subject,Binding};

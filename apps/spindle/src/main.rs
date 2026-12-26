@@ -2912,6 +2912,7 @@ pub extern "C" fn _start() -> ! {
     let mut registration_pending=incarnation.ordinal!=0;
     let mut presentation_pending=false;let mut presentation_sent=false;
     let mut storage_owner=0u8;
+    fs_commands::request_files_peek_gate();
     loop {
         let now = sex_pdx::get_ticks();
         unsafe{NETWORK_PROBE.advance(now);}
@@ -2928,7 +2929,12 @@ pub extern "C" fn _start() -> ! {
         if presentation_pending && !unsafe{DISPLAY_IO.pending()} && sex_pdx::pdx_call_checked(SLOT_DISPLAY,sex_pdx::app_lifecycle::OP_APP_PRESENT,catalog.surface_id,1,0).is_ok(){presentation_pending=false;presentation_sent=true;}
         unsafe{record_command::RECORD.poll();}
         if unsafe{capture_command::CAPTURE.step(sb,!DISPLAY_IO.pending(),now)}{unsafe{content_render(&line,sb);}}
-        if unsafe{fs_commands::FS.send(sb,now)}{}
+        {
+            let was_busy = unsafe { fs_commands::FS.busy() };
+            if unsafe { fs_commands::FS.send(sb, now) } && was_busy && unsafe { !fs_commands::FS.busy() } {
+                unsafe { content_render(&line, sb); }
+            }
+        }
         {
             let idle=unsafe{!fs_commands::FS.busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()};
             // A line held while the session file was busy runs before the session opens more.
@@ -3049,6 +3055,10 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if unsafe{(*core::ptr::addr_of_mut!(silk_command::SILK)).receive(&msg,sb)} {unsafe{content_render(&line,sb);}continue;}
+        if msg.type_id==sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT && msg.caller_pd==sex_pdx::uiir::SHELL_PD {
+            fs_commands::record_files_peek_gate_slot(msg.arg0 as u32);
+            continue;
+        }
         if msg.type_id==1 && unsafe{(*core::ptr::addr_of_mut!(volume_command::VOLUME)).receive(msg.caller_pd,msg.arg0,sb)} {unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1 && unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).receive(msg.caller_pd,msg.arg0,sb)} {unsafe{content_render(&line,sb);}continue;}
         if msg.type_id==1 && msg.caller_pd==13 {

@@ -45,10 +45,62 @@ pub fn pull_may_reopen() -> bool {
 /// The last package report's lines meant for Spindle (URLs), newline separated.
 pub static mut PACKAGE_MACHINE: ([u8; 4096], usize) = ([0; 4096], 0);
 pub static mut FS: Client = Client { sent_at: 0, cmd: None, seq: 0, kind: 0, path_len: 0, offset: 0, length: 0, sent: false, cwd: [0; CWD_MAX], cwd_len: 0, carry: [0; 160], carry_len: 0, shown: 0, data_len: 0, bare: [0; 16], bare_len: 0, fnv: 0 };
+static FILES_PEEK_GATE: sex_pdx::gate::GateCache = sex_pdx::gate::GateCache::new_granted();
+static FILES_PEEK_STATS: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+static CACHED_REGION_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CACHED_CLIENT_IDX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+static PEEK_GRANT_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn record_files_peek_gate_slot(slot: u32) {
+    use core::sync::atomic::Ordering;
+    PEEK_GRANT_PENDING.store(false, Ordering::Release);
+    FILES_PEEK_GATE.set_granted_slot(slot);
+}
+
+pub(crate) fn request_files_peek_gate() {
+    use core::sync::atomic::Ordering;
+    if FILES_PEEK_GATE.granted_slot() == 0
+        && !FILES_PEEK_GATE.is_unavailable()
+        && !PEEK_GRANT_PENDING.swap(true, Ordering::AcqRel)
+    {
+        if sex_pdx::pdx_call_checked(crate::SLOT_SHELL, w::OP_FILES_PEEK_GATE_GRANT, 0, 0, 0).is_err() {
+            PEEK_GRANT_PENDING.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn cached_region_view() -> Option<(u64, usize)> {
+    use core::sync::atomic::Ordering;
+    let va = CACHED_REGION_VA.load(Ordering::Acquire);
+    let idx = CACHED_CLIENT_IDX.load(Ordering::Acquire);
+    if va != 0 && idx < sex_pdx::app_catalog::SPINDLE_TARGETS.len() as u64 {
+        return Some((va, idx as usize));
+    }
+    let view = sex_pdx::memory_region_view(w::CLIENT_SLOT, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).ok()?;
+    let client_idx = view.region_id.checked_sub(w::REGION_ID_BASE)? as usize;
+    if client_idx >= sex_pdx::app_catalog::SPINDLE_TARGETS.len() || view.virtual_address == 0 {
+        return None;
+    }
+    CACHED_CLIENT_IDX.store(client_idx as u64, Ordering::Release);
+    CACHED_REGION_VA.store(view.virtual_address, Ordering::Release);
+    Some((view.virtual_address, client_idx))
+}
+
+#[inline(always)]
+fn peek_cycles_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::x86_64::_rdtsc() }
+    #[cfg(not(target_arch = "x86_64"))]
+    { 0 }
+}
+
+fn gate_reply_word(seq: u32, status: u8, value: u32) -> u64 {
+    (seq as u64 & 0xFF_FFFF) | ((status as u64) << 24) | ((value as u64) << 32)
+}
 
 fn region() -> Option<&'static mut [u8]> {
-    let view = sex_pdx::memory_region_view(w::CLIENT_SLOT, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).ok()?;
-    Some(unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) })
+    let (va, _) = cached_region_view()?;
+    Some(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, w::REGION_BYTES) })
 }
 fn split(args: &[u8]) -> (&[u8], &[u8]) {
     match args.iter().position(|b| *b == b' ') {
@@ -638,10 +690,66 @@ impl Client {
         sex_pdx::serial_record!("[spindle.silk.plugin] ws={} what={} key={:x} prepare=1", workspace, shown(named), key);
         self.start(Cmd::Plugin(workspace, key), w::PREPARE, path.len(), 0, m as u64);
     }
+    fn try_gate_peek(&mut self, sb: &mut Scrollback) -> bool {
+        use core::sync::atomic::Ordering;
+        if self.sent || self.kind != w::READ || !matches!(self.cmd, Some(Cmd::Cat | Cmd::Sum)) {
+            return false;
+        }
+        let path_len = self.path_len as usize;
+        if path_len == 0 || path_len > w::PATH_BYTES {
+            return false;
+        }
+        let Some((va, _client_idx)) = cached_region_view() else {
+            return false;
+        };
+        if FILES_PEEK_GATE.granted_slot() == 0 {
+            request_files_peek_gate();
+            return false;
+        }
+        let region = unsafe { core::slice::from_raw_parts(va as *const u8, w::REGION_BYTES) };
+        let in_block_rem = 4096u64 - (self.offset % 4096);
+        let peek_len = if let Some((false, size, _, _)) = w::stat_cache::read(&region[w::CACHE_AT..], &region[..path_len]) {
+            if self.offset >= size {
+                return false;
+            }
+            self.length.min(size - self.offset).min(in_block_rem)
+        } else {
+            self.length.min(in_block_rem)
+        };
+        if peek_len == 0 || peek_len > 4096 {
+            return false;
+        }
+        let t0 = peek_cycles_now();
+        let ret = FILES_PEEK_GATE.call_granted(path_len as u64, self.offset, peek_len, 0);
+        let dt = peek_cycles_now().wrapping_sub(t0);
+        match ret {
+            Some(sex_pdx::gate::OK) => {
+                let hits = FILES_PEEK_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+                let misses = FILES_PEEK_STATS[1].load(Ordering::Relaxed);
+                let cyc = FILES_PEEK_STATS[2].fetch_add(dt, Ordering::Relaxed) + dt;
+                if hits.is_power_of_two() {
+                    sex_pdx::serial_record!("[files.gate.peek] hits={} misses={} bytes={} cycles={}", hits, misses, peek_len, cyc);
+                }
+                self.sent = true;
+                let _ = self.receive(gate_reply_word(self.seq, w::OK, peek_len as u32), sb);
+                true
+            }
+            Some(code) if sex_pdx::gate::is_fatal(code) => {
+                PEEK_GRANT_PENDING.store(false, Ordering::Release);
+                FILES_PEEK_STATS[1].fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            _ => {
+                FILES_PEEK_STATS[1].fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
     /// Delivers the current request. Retries a full queue on the next pass.
-    pub fn send(&mut self, sb: &Scrollback, now: u64) -> bool {
+    pub fn send(&mut self, sb: &mut Scrollback, now: u64) -> bool {
         if self.cmd.is_none() || self.sent { return false; }
         if self.cmd == Some(Cmd::Cat) && unsafe { crate::tether_command::TETHER.backpressure(sb) } { return false; }
+        if self.try_gate_peek(sb) { return true; }
         let r = w::Request { seq: self.seq, kind: self.kind, path_len: self.path_len, offset: self.offset, length: self.length };
         let a = r.args();
         match sex_pdx::pdx_call_checked(sex_pdx::SLOT_STORAGE, w::OP, a[0], a[1], a[2]) {

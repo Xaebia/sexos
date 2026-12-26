@@ -227,7 +227,7 @@ fn place(fs: &mut F, path: &[u8], expected: Option<u64>, report: bool) -> (Outco
             (Outcome::Moved, rule, dest, n)
         }
         Err(e) => {
-            if !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) { let _ = fs.rollback(); }
+            if !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) { let _ = crate::fs_service::rollback_fs(fs); }
             sex_pdx::serial_record!("[files.organize.stayed] rule={} from={} why={}", rule, shown(path), shown(w::message(crate::fs_service::status(e))));
             (Outcome::Failed(crate::fs_service::status(e)), rule, dest, n)
         }
@@ -347,7 +347,7 @@ pub fn unmounted() {
 /// already committed.
 pub fn request(fs: &mut F, r: w::Request, path: &[u8], data: &mut [u8]) -> Result<u32, u8> {
     let st = |e: Error| crate::fs_service::status(e);
-    let commit = |fs: &mut F| fs.commit().map_err(|e| { let _ = fs.rollback(); st(e) });
+    let commit = |fs: &mut F| fs.commit().map_err(|e| { let _ = crate::fs_service::rollback_fs(fs); st(e) });
     match r.kind {
         w::ORGANIZE_STATE => {
             if !path.is_empty() || data.len() < 21 { return Err(w::NAME); }
@@ -379,8 +379,8 @@ pub fn request(fs: &mut F, r: w::Request, path: &[u8], data: &mut [u8]) -> Resul
             if !sex_organize::ingress(from) || !sex_organize::destination_allowed(folder) { return Err(w::DENIED); }
             // The person named the file just now: offset 0 means "the file there now".
             let id = if r.offset != 0 { r.offset } else { fs.open(from).map_err(st)?.id };
-            make_folders(fs, folder).map_err(|e| { let _ = fs.rollback(); st(e) })?;
-            store::move_and_record(fs, from, to, id).map_err(|e| { let _ = fs.rollback(); st(e) })?;
+            make_folders(fs, folder).map_err(|e| { let _ = crate::fs_service::rollback_fs(fs); st(e) })?;
+            store::move_and_record(fs, from, to, id).map_err(|e| { let _ = crate::fs_service::rollback_fs(fs); st(e) })?;
             commit(fs)?;
             crate::fs_service::forget_all_stats();
             sex_pdx::serial_record!("[files.organize.moved] rule=0 from={} to={}", shown(from), shown(to));
@@ -390,7 +390,7 @@ pub fn request(fs: &mut F, r: w::Request, path: &[u8], data: &mut [u8]) -> Resul
             if !path.is_empty() { return Err(w::NAME); }
             let mut record = [0u8; store::RECORD_BYTES];
             let shown_move = store::last(fs, &mut record).ok().flatten();
-            let left = store::undo_last(fs).map_err(|e| { let _ = fs.rollback(); st(e) })?;
+            let left = store::undo_last(fs).map_err(|e| { let _ = crate::fs_service::rollback_fs(fs); st(e) })?;
             commit(fs)?;
             crate::fs_service::forget_all_stats();
             let mut n = 0;
@@ -417,7 +417,7 @@ pub fn request(fs: &mut F, r: w::Request, path: &[u8], data: &mut [u8]) -> Resul
             if r.offset > 1 { return Err(w::NAME); }
             let f = fs.open(path).map_err(st)?;
             if f.kind != Kind::File { return Err(w::IS_DIR); }
-            store::pin(fs, f.id, r.offset == 1).map_err(|e| { let _ = fs.rollback(); st(e) })?;
+            store::pin(fs, f.id, r.offset == 1).map_err(|e| { let _ = crate::fs_service::rollback_fs(fs); st(e) })?;
             commit(fs)?;
             sex_pdx::serial_record!("[files.organize.pin] path={} on={}", shown(path), r.offset);
             Ok(0)
@@ -449,7 +449,7 @@ pub fn request(fs: &mut F, r: w::Request, path: &[u8], data: &mut [u8]) -> Resul
                 if len + n + 1 > next.len() { return Err(w::NO_SPACE); }
                 next[len..len + n].copy_from_slice(&line[..n]); next[len + n] = b'\n'; len += n + 1;
             } else if !found { return Err(w::NOT_FOUND); }
-            store::set_rules(fs, &next[..len]).map_err(|e| { let _ = fs.rollback(); st(e) })?;
+            store::set_rules(fs, &next[..len]).map_err(|e| { let _ = crate::fs_service::rollback_fs(fs); st(e) })?;
             commit(fs)?;
             unsafe { RULES_LEN = None; }
             sex_pdx::serial_record!("[files.organize.rule] pattern={} dest={}", shown(pattern), dest.map(shown).unwrap_or("-"));

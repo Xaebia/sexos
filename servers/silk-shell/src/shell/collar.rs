@@ -367,7 +367,7 @@ pub(crate) unsafe fn collar_render_grants_text() {
         vis_idx += 1;
     }
 
-    pdx_call(SLOT_DISPLAY, sex_pdx::OP_TEXT_CLEAR, SURFACE_ID_COLLAR, 0, 0);
+    shell_clear_text(SURFACE_ID_COLLAR);
     let (_drawn, ok) = shell_draw_text(SURFACE_ID_COLLAR, &buf, 0x00E8FFFF);
     static mut COLLAR_GRANTS_TEXT_BUDGET: u32 = 8;
     if COLLAR_GRANTS_TEXT_BUDGET > 0 {

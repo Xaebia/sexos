@@ -40,6 +40,7 @@ mod keychain_store;
 mod bt_bonds;
 mod wink_adverts;
 mod gate_ping;
+pub mod gate_peek;
 mod gpu_firmware;
 mod recording_role;
 mod recording_image;

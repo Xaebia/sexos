@@ -968,3 +968,84 @@ fn real_global_alloc_oom_never_aborts_and_avoids_retry_storm() {
     assert!(page_cache.elastic_stats().current_ceiling >= 16);
 }
 
+#[test]
+fn seqlock_peek_hit_miss_odd_gen_torn_read_and_bounds() {
+    use page_cache::PeekResult;
+    let mut cache = PageCache::try_new(8).expect("8-block cache");
+    let blk7 = pattern_block(7, 3);
+    cache.insert(7, &blk7, false);
+
+    // 1. Out-of-bounds / zero-len slices rejected with PeekResult::Invalid.
+    let mut empty_slice = [0u8; 0];
+    assert_eq!(cache.peek_seqlock(7, 0, &mut empty_slice), PeekResult::Invalid);
+    let mut small = [0u8; 64];
+    assert_eq!(cache.peek_seqlock(7, BLOCK_SIZE - 32, &mut small), PeekResult::Invalid);
+    assert_eq!(cache.peek_seqlock(7, BLOCK_SIZE + 8, &mut small), PeekResult::Invalid);
+
+    // 2. Clean seqlock hit at unaligned offset & length.
+    let mut unaligned = [0u8; 37];
+    assert_eq!(cache.peek_seqlock(7, 13, &mut unaligned), PeekResult::Hit);
+    assert_eq!(&unaligned[..], &blk7[13..50]);
+
+    // 3. Cache miss returns PeekResult::Miss.
+    assert_eq!(cache.peek_seqlock(999, 0, &mut small), PeekResult::Miss);
+
+    // 4. Concurrent writer odd generation -> immediate Miss (never spins).
+    let saved_gen = cache.seqlock_generation();
+    assert_eq!(saved_gen & 1, 0);
+    cache.set_seqlock_for_test(saved_gen | 1);
+    let mut out = [0xAAu8; 64];
+    assert_eq!(cache.peek_seqlock(7, 0, &mut out), PeekResult::Miss);
+    cache.set_seqlock_for_test(saved_gen);
+    assert_eq!(cache.peek_seqlock(7, 0, &mut out), PeekResult::Hit);
+    assert_eq!(&out[..], &blk7[..64]);
+
+    // 5. Mid-copy torn-read injection (gen1 != gen2) -> Miss AND zeroes out!
+    out.fill(0x55);
+    let res = cache.peek_seqlock_observed(7, 0, &mut out, || {
+        cache.set_seqlock_for_test(saved_gen + 2);
+    });
+    assert_eq!(res, PeekResult::Miss);
+    assert!(out.iter().all(|&b| b == 0), "torn read must zero caller buffer");
+
+    // 6. Invalidation removes block from seqlock peek.
+    assert!(cache.invalidate_block(7));
+    assert_eq!(cache.peek_seqlock(7, 0, &mut out), PeekResult::Miss);
+}
+
+#[test]
+fn published_page_cache_never_reallocates_backing_buffers_across_grow_or_shrink() {
+    let cache = PageCache::try_new(16).expect("16-block cache");
+    for blk in 0..12u64 {
+        let data = pattern_block(blk, 11);
+        if blk < 2 {
+            assert!(cache.insert_dirty(blk, &data));
+        } else {
+            cache.insert(blk, &data, false);
+        }
+    }
+    cache.mark_published();
+    let ptrs_before = cache.backing_ptrs();
+
+    // grow_capacity must refuse to reallocate once published.
+    assert!(!cache.grow_capacity(64));
+    assert_eq!(cache.capacity(), 16);
+    assert_eq!(cache.backing_ptrs(), ptrs_before);
+
+    // shrink_to evicts clean entries under seqlock without freeing/reallocating Vec buffers.
+    let evicted = cache.shrink_to(4);
+    assert_eq!(evicted, 8);
+    assert_eq!(cache.capacity(), 16);
+    assert_eq!(cache.len(), 4);
+    assert_eq!(cache.dirty_count(), 2);
+    assert_eq!(cache.backing_ptrs(), ptrs_before);
+
+    // Seqlock peek still sees retained dirty blocks with zero UAF.
+    let mut out = [0u8; 64];
+    assert_eq!(
+        cache.peek_seqlock(0, 0, &mut out),
+        page_cache::PeekResult::Hit
+    );
+    assert_eq!(&out[..], &pattern_block(0, 11)[..64]);
+}
+

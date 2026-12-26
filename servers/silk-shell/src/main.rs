@@ -526,6 +526,7 @@ pub extern "C" fn _start() -> ! {
     unsafe { boot_load_scene_settings(); }
     serial_println!("[silk-shell.ready]");
     serial_println!("[silkshell.ready]");
+    unsafe { attach_display_text_gates(); }
     let mut shell_ready_publisher = sex_pdx::shell_ready::ReadyPublisher::new();
     // First UiIR stream: committed focus transitions, one epoch per turn.
     let mut uiir = match sex_pdx::uiir_producer(sex_pdx::uiir::DISPLAY_PD) {
@@ -960,11 +961,13 @@ pub extern "C" fn _start() -> ! {
             if program_end_receive(&msg) { continue; }
             if display_scale_receive(&msg) { continue; }
             if desktop_text_receive(&msg) { continue; }
+            if unsafe { display_text_gate_slot_granted(&msg) } { continue; }
             if linen_async_reply(&msg) { continue; }
             if APP_CUSTODY.iter().flatten().any(|e| e.target == msg.caller_pd && !e.allows_operation(msg.caller_task,msg.type_id, [msg.arg0,msg.arg1,msg.arg2])) {
                 sex_pdx::serial_record!("[shell.app.stale] target={} opcode={:#x} rejected=1", msg.caller_pd, msg.type_id);
                 continue;
             }
+            if unsafe { files_peek_gate_msg(&msg) } { continue; }
         }
         if msg.type_id==sex_pdx::document_view::READY{unsafe{if let Some(e)=APP_CUSTODY.iter().flatten().find(|e|document_view_sender(e,&msg)){let view=app_catalog::by_target(e.target).unwrap();let frame=view.frame();DOCUMENT_VIEWS[app_catalog::document_view_index(e.target).unwrap()].refresh();if let Some((x,y,w,h))=get_surface_bounds(frame){native_child_geometry(frame,x,y,w,h);}}}continue;}
         if msg.type_id==sex_pdx::document_view::OPEN_LINEN{unsafe{if APP_CUSTODY.iter().flatten().any(|e|document_view_sender(e,&msg)){focus_or_open_linen();sex_pdx::serial_record!("[shell.document.open] target={} linen=200",msg.caller_pd);}}continue;}

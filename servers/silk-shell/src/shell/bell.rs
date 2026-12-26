@@ -428,7 +428,7 @@ pub(crate) unsafe fn bell_render_lane_text() {
         buf[ROW_W..ROW_W + 8].copy_from_slice(b"NO LINKS");
     }
 
-    pdx_call(SLOT_DISPLAY, sex_pdx::OP_TEXT_CLEAR, SURFACE_ID_BELL_PLACEHOLDER, 0, 0);
+    shell_clear_text(SURFACE_ID_BELL_PLACEHOLDER);
     let mut history = [0u8; 512];
     let history_len = if NOTIFY_TOTAL > 0 { notify_history_text(&mut history) } else { 0 };
     let text: &[u8] = if history_len > 0 { &history[..history_len] } else { &buf };

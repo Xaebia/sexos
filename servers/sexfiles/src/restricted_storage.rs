@@ -181,7 +181,7 @@ impl Storage {
             Ok(())
         })();
         if outcome.is_err() {
-            let _ = fs.rollback();
+            let _ = crate::fs_service::rollback_fs(fs);
         }
         outcome
     }

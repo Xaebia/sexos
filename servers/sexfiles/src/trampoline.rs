@@ -197,9 +197,50 @@ pub extern "C" fn trampoline_main() {
     crash_keeper.load(&mut crate::history_disk::DiskIo);
     crash_keeper.sync(&mut crate::history_disk::DiskIo);
     crate::gate_ping::prove();
+    crate::fs_service::warm_spindle_regions();
+    crate::gate_peek::refresh_spindle_liveness();
+    let mut files_gate_slots = [0u32; sex_pdx::app_catalog::SPINDLE_TARGETS.len()];
+    let mut shell_gate_slots = [0u32; sex_pdx::app_catalog::SPINDLE_TARGETS.len()];
+    let mut peek_gate_res: Result<(), u64> = Ok(());
+    for (idx, &entry_fn) in crate::gate_peek::ENTRY_TABLE.iter().enumerate() {
+        match sex_pdx::gate::create(entry_fn, 0) {
+            Ok(cap_slot) => {
+                files_gate_slots[idx] = cap_slot as u32;
+                match sex_pdx::endpoint::grant(
+                    cap_slot as u32,
+                    sex_pdx::boot_routes::SLOT_FILES_SHELL as u32,
+                    sex_pdx::endpoint::RIGHT_CALL | sex_pdx::endpoint::RIGHT_GRANT,
+                    0,
+                ) {
+                    Ok(shell_slot) => {
+                        shell_gate_slots[idx] = shell_slot;
+                        let _ = sex_pdx::pdx_call(
+                            sex_pdx::boot_routes::SLOT_FILES_SHELL,
+                            sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT,
+                            idx as u64,
+                            shell_slot as u64,
+                            0,
+                        );
+                    }
+                    Err(e) => {
+                        if peek_gate_res.is_ok() {
+                            peek_gate_res = Err(e);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if peek_gate_res.is_ok() {
+                    peek_gate_res = Err(e);
+                }
+            }
+        }
+    }
+    sex_pdx::serial_record!("[files.gate.peek.export] ok={} status={:#x}", peek_gate_res.is_ok() as u8, peek_gate_res.err().unwrap_or(0));
     // The next request, when a reply that waited brought it back in registers.
     let mut next:Option<sex_pdx::PdxMessage>=None;
     loop {
+        crate::gate_peek::refresh_spindle_liveness();
         crate::restricted_runtime::poll();
         let bindings_pending = crate::fs_service::poll_binding_recovery();
         crate::restricted_io::poll();
@@ -362,6 +403,23 @@ pub extern "C" fn trampoline_main() {
         }
         if msg.type_id==sex_pdx::program_store::OP_BIND{
             if caller==3{crate::fs_service::bind(msg.arg0 as u32,msg.arg1 as u32);}
+            continue;
+        }
+        if msg.type_id==sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT{
+            if caller==3{
+                let idx=msg.arg0 as usize;
+                let force=msg.arg1!=0;
+                if idx<files_gate_slots.len() && files_gate_slots[idx]!=0 {
+                    if force || shell_gate_slots[idx]==0 {
+                        if let Ok(slot)=sex_pdx::endpoint::grant(files_gate_slots[idx], sex_pdx::boot_routes::SLOT_FILES_SHELL as u32, sex_pdx::endpoint::RIGHT_CALL | sex_pdx::endpoint::RIGHT_GRANT, 0) {
+                            shell_gate_slots[idx]=slot;
+                        }
+                    }
+                    if shell_gate_slots[idx]!=0 {
+                        let _=sex_pdx::pdx_call(sex_pdx::boot_routes::SLOT_FILES_SHELL, sex_pdx::fs::OP_FILES_PEEK_GATE_GRANT, idx as u64, shell_gate_slots[idx] as u64, 0);
+                    }
+                }
+            }
             continue;
         }
         if msg.type_id==sex_pdx::program_store::OP{

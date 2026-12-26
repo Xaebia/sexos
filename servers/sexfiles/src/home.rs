@@ -190,7 +190,7 @@ fn setup(main: &mut Fs<'static, FsDisk>, mib: u64, password: &[u8]) -> Result<u3
         main.commit()?;
         Ok(id)
     })();
-    let id = match made { Ok(id) => id, Err(e) => { let _ = main.rollback(); return Err(crate::fs_service::status(e)); } };
+    let id = match made { Ok(id) => id, Err(e) => { let _ = crate::fs_service::rollback_fs(main); return Err(crate::fs_service::status(e)); } };
     let dev = HomeDev { id, blocks, xts: Xts::new(&master) };
     let formatted = lend(main, || Fs::format(dev, memory(blocks)).and_then(|mut fs| { fs.commit()?; Ok(fs) }));
     match formatted {
@@ -250,7 +250,7 @@ fn change(main: &mut Fs<'static, FsDisk>, old_len: usize, both: &[u8]) -> Result
     };
     let now = sex_pdx::civil_time_ms().map(|ms| ms / 1000).unwrap_or(0);
     let written = main.write(st.id, 0, &next, now).and_then(|_| main.commit());
-    if let Err(e) = written { let _ = main.rollback(); return Err(crate::fs_service::status(e)); }
+    if let Err(e) = written { let _ = crate::fs_service::rollback_fs(main); return Err(crate::fs_service::status(e)); }
     sex_pdx::serial_record!("[files.home.changed] ms={}", sex_pdx::get_ticks().saturating_sub(start));
     Ok(0)
 }
@@ -295,7 +295,7 @@ fn run_here(main: &mut Fs<'static, FsDisk>, r: w::Request, path: &[u8], data: &m
         // Writes wait for home's next commit, which the system's batching drives.
         Ok(v) => Ok(v),
         Err(e) => {
-            if !read_only && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) { let _ = lend(main, || fs.rollback()); }
+            if !read_only && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) { crate::gate_peek::invalidate_all(); let _ = lend(main, || fs.rollback()); crate::fs_service::forget_all_stats(); }
             Err(crate::fs_service::status(e))
         }
     }
@@ -307,7 +307,7 @@ pub fn run_from(main: &mut Fs<'static, FsDisk>, r: w::Request, base: u64, rel: &
         let Some(fs) = home().as_mut() else { return Err(h::LOCKED) };
         let read_only = matches!(r.kind, w::STAT | w::LIST | w::READ) || r.kind == w::OPEN && r.offset & (w::open::CREATE | w::open::TRUNC) == 0;
         lend(main, || crate::fs_service::run_from(fs, r, base, rel, to_base, data)).map_err(|e| {
-            if !read_only && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) { let _ = lend(main, || fs.rollback()); }
+            if !read_only && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) { crate::gate_peek::invalidate_all(); let _ = lend(main, || fs.rollback()); crate::fs_service::forget_all_stats(); }
             crate::fs_service::status(e)
         })
     })

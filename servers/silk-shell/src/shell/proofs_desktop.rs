@@ -465,7 +465,7 @@ fn sink_scancode_to_char(sc: u8) -> Option<u8> {
 /// Redraw the sink buffer on the sink surface via OP_TEXT_CLEAR + OP_TEXT_DRAW.
 /// Bounded: at most SILK_TEXT_SINK_CAP/8 + 1 display calls per keystroke.
 unsafe fn silk_text_sink_redraw() -> bool {
-    pdx_call(SLOT_DISPLAY, sex_pdx::OP_TEXT_CLEAR, SILK_TEXT_SINK_SID, 0, 0);
+    shell_clear_text(SILK_TEXT_SINK_SID);
     let len = SILK_TEXT_LEN;
     if len == 0 {
         serial_println!("[silk.text.draw] surface={} len=0 ok=1", SILK_TEXT_SINK_SID);
