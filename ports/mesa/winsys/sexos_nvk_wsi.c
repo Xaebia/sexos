@@ -14,6 +14,7 @@ static struct sexos_nvk_wsi_ops g_ops = {
    .display_call = sexos_nvk_display_call,
    .user = NULL,
    .show_only = sexos_nvk_window_show_only,
+   .window_ready = sexos_nvk_window_shown,
 };
 #else
 static struct sexos_nvk_wsi_ops g_ops = { 0 };
@@ -80,8 +81,14 @@ static bool
 wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
 {
    struct sexos_nvk_wsi_swapchain *wsi_sc = (struct sexos_nvk_wsi_swapchain *)user;
-   if (wsi_sc)
+   if (wsi_sc) {
       wsi_sc->last_reply = 0u;
+      /* Display draws nothing of a window the program hands its frames to. */
+      if (wsi_sc->surface && wsi_sc->surface->has_target)
+         return true;
+      if (opcode == SEXOS_SWAPCHAIN_OP_PRESENT && !wsi_sc->ask_display)
+         return true;
+   }
    if (g_ops.display_call) {
       uint64_t reply = 0;
       /* No Display link (or an old Display): the copy path still shows the frame. */
@@ -294,6 +301,15 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    if (!wsi_sc || image_index >= wsi_sc->sc.image_count)
       return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
 
+   /* Display's answer takes milliseconds and its repaint costs CPU time, so it
+    * hears only of frames it can show: not while it still has the last one
+    * (that frame is dropped, as on the copy path), and rarely while it
+    * leaves the drawing to the copy. */
+   const bool ready = !g_ops.window_ready || g_ops.window_ready();
+   wsi_sc->ask_display = wsi_sc->gpu_object[image_index] && ready && wsi_sc->ask_in == 0u;
+   if (ready && wsi_sc->ask_in > 0u)
+      wsi_sc->ask_in--;
+
    enum sexos_swapchain_status st = sexos_nvk_swapchain_present(
       &wsi_sc->sc, (uint8_t)image_index, flags, out_token);
    if (st != SEXOS_SWAPCHAIN_OK)
@@ -305,6 +321,9 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
       if (sexos_nvk_swapchain_commit_next(&wsi_sc->sc, &commit_tok) && out_token)
          *out_token = commit_tok;
    }
+
+   if (wsi_sc->ask_display && wsi_sc->last_reply != SEXOS_NVK_WSI_PRESENT_COMPOSED)
+      wsi_sc->ask_in = SEXOS_NVK_WSI_ASK_AGAIN;
 
    const uint32_t *src = pixels_override
       ? pixels_override
@@ -353,7 +372,8 @@ sexos_nvk_wsi_set_image_object(struct sexos_nvk_wsi_swapchain *wsi_sc,
                                uint64_t object,
                                uint64_t offset)
 {
-   if (!wsi_sc || image_index >= wsi_sc->sc.image_count || object == 0u || object > UINT32_MAX ||
+   if (!wsi_sc || (wsi_sc->surface && wsi_sc->surface->has_target) ||
+       image_index >= wsi_sc->sc.image_count || object == 0u || object > UINT32_MAX ||
        (offset % SEXOS_SWAPCHAIN_PAGE_BYTES) != 0u ||
        offset / SEXOS_SWAPCHAIN_PAGE_BYTES > UINT32_MAX)
       return false;

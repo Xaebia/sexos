@@ -22,11 +22,18 @@ struct sexos_nvk_wsi_ops {
    /* Shows the window's page at w x h without copying pixels into it: Display
     * draws the presented GPU image there instead (present reply COMPOSED). */
    bool (*show_only)(uint32_t w, uint32_t h);
+   /* True once Display took the picture shown last. Without it every present
+    * asks Display. */
+   bool (*window_ready)(void);
 };
 
 /* Present reply from Display: the desktop compositor draws the image straight
  * from GPU memory, so no CPU copy into the window is needed. */
 #define SEXOS_NVK_WSI_PRESENT_COMPOSED UINT64_C(0x5357434300000001)
+
+/* After Display declined to draw an image itself, this many frames it takes
+ * are copied before it is asked again. */
+#define SEXOS_NVK_WSI_ASK_AGAIN 60u
 
 /* A window the program already owns (an SDL window, a Windows program's
  * window in Crossdress). Bound to a surface id before the surface is created,
@@ -62,6 +69,9 @@ struct sexos_nvk_wsi_swapchain {
    bool gpu_object[SEXOS_SWAPCHAIN_MAX_IMAGES];
    /* Display's answer to the last message sent (0 when there is no Display link). */
    uint64_t last_reply;
+   /* The present under way is told to Display, which costs a round trip. */
+   bool ask_display;
+   uint32_t ask_in;
 };
 
 void sexos_nvk_wsi_set_ops(const struct sexos_nvk_wsi_ops *ops);
