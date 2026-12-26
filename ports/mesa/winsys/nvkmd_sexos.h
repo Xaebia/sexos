@@ -82,6 +82,13 @@ struct nvkmd_sexos_mem {
 };
 NVKMD_DECL_SUBCLASS(mem, sexos);
 
+/* The NVK object (a pin or a VRAM allocation) that holds `bytes` of `mem`
+ * from `offset` in one piece, and where in it they start: what the desktop
+ * compositor maps to read a swapchain image straight from GPU memory. False
+ * when the range spans pieces or `mem` is not SexOS memory. */
+bool nvkmd_sexos_mem_object(struct nvkmd_mem *mem, uint64_t offset, uint64_t bytes,
+                            uint64_t *object, uint64_t *object_offset);
+
 struct nvkmd_sexos_va {
    struct nvkmd_va base;
 };

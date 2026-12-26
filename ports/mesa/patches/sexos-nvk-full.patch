@@ -8660,10 +8660,10 @@ index 782a78851e47ca9c1b6be3125e3df5de8acb3394..c093ea7f7cd962ca88c9314a752868cc
  nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
                         const VkAllocationCallbacks *alloc,
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
-index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..5119e504c6f9599968883bfbf944fd10745b89e4 100644
+index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d665bca9b 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
 +++ b/src/nouveau/vulkan/nvk_wsi.c
-@@ -7,6 +7,12 @@
+@@ -7,6 +7,14 @@
  #include "nvkmd/nvkmd.h"
  #include "wsi_common.h"
  
@@ -8671,12 +8671,14 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..5119e504c6f9599968883bfbf944fd10
 +#include "vk_alloc.h"
 +#include "vk_util.h"
 +#include "vulkan/wsi/wsi_common_private.h"
++#include "nvk_device_memory.h"
++#include "nvkmd/sexos/nvkmd_sexos.h"
 +#endif
 +
  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
  {
-@@ -14,6 +20,448 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -14,6 +22,464 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
     return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
  }
  
@@ -9084,6 +9086,22 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..5119e504c6f9599968883bfbf944fd10
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +   }
 +
++   /* Name each image's GPU memory to Display, so the desktop compositor can
++    * read the frame straight from it and the CPU copy at present is skipped.
++    * The bytes are the ones cpu_map shows (the blit buffer when there is one).
++    * An image that can't be named keeps the CPU copy. */
++   for (uint32_t i = 0; i < num_images; i++) {
++      struct wsi_image *img = &chain->images[i];
++      VkDeviceMemory vk_mem =
++         img->blit.memory != VK_NULL_HANDLE ? img->blit.memory : img->memory;
++      VK_FROM_HANDLE(nvk_device_memory, mem, vk_mem);
++      uint64_t bytes = (uint64_t)img->row_pitches[0] * pCreateInfo->imageExtent.height;
++      uint64_t object = 0, object_offset = 0;
++      if (mem != NULL && mem->mem != NULL &&
++          nvkmd_sexos_mem_object(mem->mem, 0, bytes, &object, &object_offset))
++         sexos_nvk_wsi_set_image_object(&chain->wsi_sc, i, object, object_offset);
++   }
++
 +   *swapchain_out = &chain->base;
 +   return VK_SUCCESS;
 +}
@@ -9125,7 +9143,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..5119e504c6f9599968883bfbf944fd10
  VkResult
  nvk_init_wsi(struct nvk_physical_device *pdev)
  {
-@@ -34,7 +482,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
+@@ -34,7 +500,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
     if (result != VK_SUCCESS)
        return result;
  
@@ -9155,7 +9173,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..5119e504c6f9599968883bfbf944fd10
     pdev->wsi_device.supports_modifiers =
        pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
  
-@@ -47,5 +517,12 @@ void
+@@ -47,5 +535,12 @@ void
  nvk_finish_wsi(struct nvk_physical_device *pdev)
  {
     pdev->vk.wsi_device = NULL;

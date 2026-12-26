@@ -174,6 +174,9 @@ unsafe impl talc::source::Source for Window {
     }
 }
 
+/// Whether this build has the SDK's own `#[global_allocator]` (feature `heap`).
+pub const GLOBAL: bool = cfg!(feature = "heap");
+
 pub type Heap = talc::TalcLock<Lock, Window>;
 
 #[cfg(feature = "heap")]

@@ -177,6 +177,17 @@ fn sm86_tile_schedules_and_kernel_lowering_for_zebra_8b_shapes() {
 
         let kern = emit_hmma_tile_kernel(&plan);
         sched::verify(&kern.code).unwrap_or_else(|e| panic!("{name}: unsafe schedule: {e}"));
+        assert_eq!(kern.regs, 24, "{name}: expected 24 regs");
+        assert_eq!(kern.regs, sched::reg_count(&kern.code), "{name}: regs drifts from sched::reg_count");
+        let mut max_r = 0u32;
+        for ins in &kern.code {
+            ins.op.regs(&mut |r, _, w| {
+                if r != sm86::RZ {
+                    max_r = max_r.max(r as u32 + w as u32 - 1);
+                }
+            });
+        }
+        assert!(max_r + 3 <= kern.regs, "{name}: maxR={max_r} violates Ampere +2 padding for regs={}", kern.regs);
         assert_eq!(kern.bytes.len() % 128, 0);
         assert_eq!(kern.bytes.len(), kern.code.len() * 16);
         assert!(kern.code.iter().any(|i| matches!(i.op, Op::Hmma16816 { .. })));

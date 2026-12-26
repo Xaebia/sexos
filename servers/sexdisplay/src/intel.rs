@@ -9,7 +9,7 @@
 //! register logic is `sex-gpu-intel`, host-tested against simulated registers.
 
 use sex_gpu_intel::regs::{self, PORTS};
-use sex_gpu_intel::{aux, backlight, dpll, hotplug, modeset, readout, refresh, timing, watermarks, Mmio};
+use sex_gpu_intel::{aux, backlight, rc6, dpll, hotplug, modeset, readout, refresh, timing, watermarks, Mmio};
 use sex_gpu_intel::timing::Timing;
 use sex_pdx::{display_frames as df, memory_region as m};
 
@@ -85,6 +85,26 @@ pub const TAKEOVER: bool = false;
 /// in the scanout frames (`gpu_selftest`). Off until an x17 receipt shows
 /// `[display.intel.gpu] step=selftest ok=1`.
 pub const GPU_ACCEL: bool = false;
+/// Turn on GT render standby (RC6) in `report()`: firmware leaves it off, which
+/// keeps the package out of deep idle (x17 v646/v647: rc_control=0, pkg_c deltas 0).
+pub const RC6: bool = true;
+
+/// The register view and the last RC6 residency reading, for [`rc6_watch`].
+static mut RC6_WATCH: Option<(u64, u64, u32, u64)> = None;
+
+/// Every 30 s: does the GT reach RC6 after boot, and what holds it awake? Residency over
+/// the interval, current RC state, forcewake acknowledges (anyone holding the GT awake)
+/// and the firmware's RC6 context base (0xD48; RC6 can't save state without it).
+pub fn rc6_watch(now: u64) {
+    let Some((va, len, last, at)) = (unsafe { *core::ptr::addr_of!(RC6_WATCH) }) else { return };
+    if now < at + 30_000 { return; }
+    let mut bar = Bar { va, len };
+    let r = bar.read(rc6::RC6_RESIDENCY);
+    unsafe { RC6_WATCH = Some((va, len, r, now)); }
+    sex_pdx::serial_record!("[display.intel.rc6.watch] ms={} rc_control={:#x} core_state={} residency_delta={} seconds={} fw_ack_gt={:#x} fw_ack_render={:#x} fw_ack_media={:#x} rc6_ctx_base={:#x} rc_state={:#x} pg_enable={:#x}",
+        now, bar.read(rc6::RC_CONTROL), bar.read(rc6::GT_CORE_STATUS) & 7, r.wrapping_sub(last), (now - at) / 1000,
+        bar.read(rc6::FORCEWAKE_ACK_GT), bar.read(rc6::FORCEWAKE_ACK_RENDER), bar.read(0x0d88), bar.read(0x0d48), bar.read(rc6::RC_STATE), bar.read(rc6::PG_ENABLE));
+}
 
 pub fn report() -> bool {
     let id = match sex_pdx::device_identity(df::INTEL_SLOT) {
@@ -178,8 +198,30 @@ pub fn report() -> bool {
     t.meta_hex("lit", lit as u64);
     if let Some(p) = edp { t.meta_hex("edp", p as u64); }
     crate::hw_trace::finish();
-    sex_pdx::serial_record!("[display.intel] device={:04x} pipes_lit={} edp={} registers={} writes=aux_only",
-        id.product, lit, edp.is_some() as u8, view.length);
+    // Why the package may stay in PC2 (megawave 6, x17 v644): a GT that never enters RC6
+    // and a display that never enters DC5/DC6 both keep it out of the deeper states.
+    // RC6 on (hardware timer mode, sex_gpu_intel::rc6); RC6 = false keeps the
+    // old read-only line. Residency and RC state are read 300 ms later.
+    let rc6_from = bar.read(rc6::RC6_RESIDENCY);
+    let rc6_set = if RC6 { Some(rc6::enable(&mut bar, 200_000)) } else { None };
+    if let Some(r) = rc6_set {
+        match r {
+            Ok(b) => sex_pdx::serial_record!("[display.intel.rc6.enable] ok=1 rc_control_before={:#x} pg_before={:#x} fw_ack_gt_before={:#x} fw_ack_render_before={:#x}",
+                b.rc_control, b.pg_enable, b.fw_ack_gt, b.fw_ack_render),
+            Err(e) => sex_pdx::serial_record!("[display.intel.rc6.enable] ok=0 error={:?} fw_ack_gt={:#x} fw_ack_render={:#x}",
+                e, bar.read(rc6::FORCEWAKE_ACK_GT), bar.read(rc6::FORCEWAKE_ACK_RENDER)),
+        }
+    }
+    unsafe { RC6_WATCH = Some((view.virtual_address, view.length, bar.read(rc6::RC6_RESIDENCY), sex_pdx::get_ticks())); }
+    let rc6_a = bar.read(rc6::RC6_RESIDENCY);
+    delay_us(300_000);
+    let rc6_b = bar.read(rc6::RC6_RESIDENCY);
+    sex_pdx::serial_record!("[display.intel.rc6] rc_control={:#x} rc6_on={} pg_enable={:#x} core_state={} rc_state={:#x} residency={} residency_300ms={} since_boot_read={} fw_ack_gt={:#x} fw_ack_render={:#x} dc_state_en={:#x}",
+        bar.read(rc6::RC_CONTROL), (bar.read(rc6::RC_CONTROL) >> 18) & 1, bar.read(rc6::PG_ENABLE), bar.read(rc6::GT_CORE_STATUS) & 7,
+        bar.read(rc6::RC_STATE), rc6_b, rc6_b.wrapping_sub(rc6_a), rc6_b.wrapping_sub(rc6_from),
+        bar.read(rc6::FORCEWAKE_ACK_GT), bar.read(rc6::FORCEWAKE_ACK_RENDER), bar.read(0x45504));
+    sex_pdx::serial_record!("[display.intel] device={:04x} pipes_lit={} edp={} registers={} writes={}",
+        id.product, lit, edp.is_some() as u8, view.length, if RC6 { "aux_rc6" } else { "aux_only" });
     true
 }
 

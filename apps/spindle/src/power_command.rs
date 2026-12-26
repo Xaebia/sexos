@@ -37,6 +37,30 @@ fn cpu_profile_name(v: Option<u8>) -> &'static str {
     }
 }
 
+/// The clock this CPU core really runs at now, in MHz. Each `imul` of a chain waits
+/// three cycles for the one before, on every CPU we support, so their number per
+/// millisecond gives the clock. The best of five 8 ms windows: a window in which something else ran counts too few.
+fn cpu_mhz() -> u64 {
+    // 200 rounds of 16 `imul` of 3 cycles.
+    const CYCLES: u64 = 200 * 16 * 3;
+    let mut best = 0;
+    for _ in 0..5 {
+        let edge = sex_pdx::get_ticks();
+        while sex_pdx::get_ticks() == edge { core::hint::spin_loop(); }
+        let (start, mut cycles) = (sex_pdx::get_ticks(), 0u64);
+        let ms = loop {
+            // SAFETY: works in two registers only.
+            unsafe { core::arch::asm!("2:", ".rept 16", "imul {x}, {x}", ".endr", "dec {n}", "jnz 2b",
+                x = inout(reg) 3u64 => _, n = inout(reg) 200u64 => _, options(nomem, nostack)) };
+            cycles += CYCLES;
+            let ms = sex_pdx::get_ticks().saturating_sub(start);
+            if ms >= 8 { break ms; }
+        };
+        best = best.max(cycles / ms / 1000);
+    }
+    best
+}
+
 /// `power`: shows CPU profile, AC, battery, ACPI temps, and AWCC fans/temps/profile.
 pub fn power_command(sb: &mut Scrollback) {
     match p::info() {
@@ -61,6 +85,8 @@ pub fn power_command(sb: &mut Scrollback) {
             say!(sb, "power: info unavailable (status={:#x})", e);
         }
     }
+
+    say!(sb, "  clock:   this core runs at {} MHz", cpu_mhz());
 
     match p::sensors() {
         Ok(s) => {
@@ -113,6 +139,7 @@ pub fn power_command(sb: &mut Scrollback) {
     crate::hw_command::newest(b"[acpi.idle.residency.delta]", sb);
     crate::hw_command::newest(b"[acpi.idle.residency.c7_0]", sb);
     crate::hw_command::newest(b"[acpi.idle.residency.c7_1]", sb);
+    crate::hw_command::newest(b"[acpi.cpu.limits]", sb);
     let before = sb.total_lines;
     crate::hw_command::newest(b"[sexacpi.awcc]", sb);
     crate::hw_command::newest(b"[sexacpi.awcc.reading]", sb);
@@ -130,7 +157,7 @@ pub fn profile_command(args: &[u8], sb: &mut Scrollback) {
 
     if trimmed.is_empty() {
         let cur = p::sensors().ok().and_then(|s| s.profile);
-        say!(sb, "profile: current cpu={}", cpu_profile_name(cur));
+        say!(sb, "profile: current cpu={} core_mhz={}", cpu_profile_name(cur), cpu_mhz());
         crate::hw_command::newest(b"[sexacpi.awcc.reading]", sb);
         sb.push(b"Usage: profile quiet|balanced|balanced_performance|performance|cool|low_power|gmode");
         return;

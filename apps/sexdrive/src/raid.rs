@@ -173,10 +173,47 @@ fn second_read(offset: u64, size: u64, dst_va: u64) -> u64 {
     unsafe { (*core::ptr::addr_of_mut!(SECOND)).read(offset, size, dst_va) }
 }
 
+static mut LOOKED: bool = false;
+/// Whether [`look_at_second`] still has to run.
+pub fn look_due() -> bool { unsafe { !LOOKED } }
+/// Once, some time after boot: a second drive that is no part of a RAID volume. It is
+/// identified and its partition table read, for the log. [`Controller`] has no write
+/// command, so nothing can change what is on it.
+pub fn look_at_second(next: &mut Option<sex_pdx::PdxMessage>) {
+    const AFTER_MS: u64 = 20_000;
+    unsafe {
+        if LOOKED { return; }
+        if STATE != State::Plain || sex_pdx::memory_region_info(sex_pdx::SLOT_NVME_HOST_2).is_err() { LOOKED = true; return; }
+    }
+    // The service sleeps until a request comes, and an idle desktop sends none: until
+    // the look is done, sleep in bounded steps. Requests always go first.
+    while sex_pdx::get_ticks() < AFTER_MS {
+        if next.is_none() { *next = sex_pdx::pdx_try_listen_raw(0); }
+        if next.is_some() { return; }
+        if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { return; }
+    }
+    unsafe { LOOKED = true; }
+    let second = unsafe { &mut *core::ptr::addr_of_mut!(SECOND) };
+    let start = sex_pdx::get_ticks();
+    if !second.init(sex_pdx::SLOT_NVME_HOST_2) { return; }
+    serial_println!("[sexdrive.nvme2.up] ms={}", sex_pdx::get_ticks().saturating_sub(start));
+    report_partitions("nvme2", second.sectors, second_read);
+    // What one command after another gives: a floor, not the drive's speed.
+    const RUNS: u64 = 256;
+    static mut BUF: [u8; BLOCK_CMD_RUN as usize] = [0; BLOCK_CMD_RUN as usize];
+    let start = sex_pdx::get_ticks();
+    for i in 0..RUNS {
+        if (i + 1) * BLOCK_CMD_RUN > second.sectors * SECTOR as u64 { return; }
+        if second.read(i * BLOCK_CMD_RUN, BLOCK_CMD_RUN, core::ptr::addr_of_mut!(BUF) as u64) != 0 { return; }
+    }
+    serial_println!("[sexdrive.nvme2.read] mib={} ms={} writes=0", RUNS * BLOCK_CMD_RUN >> 20, sex_pdx::get_ticks().saturating_sub(start));
+}
+
 /// Evidence for a bare-metal log: what is on the volume. Reads the first
 /// 16 KiB (the MBR, the GPT header and the first 120 entries) and the backup
 /// GPT header in the volume's last sector, so both ends of the mapping are used.
-fn report_partition_table() {
+fn report_partition_table() { report_partitions("raid", sectors(), read); }
+fn report_partitions(of: &str, sectors: u64, read: fn(u64, u64, u64) -> u64) {
     const BYTES: usize = 16 * 1024;
     static mut BUF: [u8; BYTES] = [0; BYTES];
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
@@ -201,16 +238,16 @@ fn report_partition_table() {
                 let n = name.iter().position(|&b| b == 0).unwrap_or(36);
                 let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
                 let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
-                serial_println!("[sexdrive.raid.partition] index={} first_lba={} sectors={} name={}", i, first, (last + 1).saturating_sub(first), text(&name[..n]));
+                serial_println!("[sexdrive.{}.partition] index={} first_lba={} sectors={} name={}", of, i, first, (last + 1).saturating_sub(first), text(&name[..n]));
             }
         }
     }
     let mut backup = false;
-    let last = sectors().saturating_sub(1);
+    let last = sectors.saturating_sub(1);
     if gpt && read(last * SECTOR as u64, SECTOR as u64, buf.as_mut_ptr() as u64) == 0 {
         backup = &buf[..8] == b"EFI PART" && u64::from_le_bytes(buf[24..32].try_into().unwrap()) == last;
     }
-    serial_println!("[sexdrive.raid.volume.read] ok=1 mbr_signature={} gpt={} partitions={} backup_gpt_at_end={}", mbr as u8, gpt as u8, entries, backup as u8);
+    serial_println!("[sexdrive.{}.volume.read] ok=1 mbr_signature={} gpt={} partitions={} backup_gpt_at_end={}", of, mbr as u8, gpt as u8, entries, backup as u8);
 }
 
 // ── The second drive ───────────────────────────────────────────────────────

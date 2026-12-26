@@ -560,13 +560,10 @@ impl InstancedDrawCall {
     }
 
     /// Produces the full schedule of per-instance attribute offsets across
-    /// `0..self.instance_count`.
-    pub fn plan_all_instances(&self, vao: &VertexArrayObject) -> Vec<Vec<InstanceAttribOffset>> {
-        let mut schedule = Vec::with_capacity(self.instance_count as usize);
-        for inst in 0..self.instance_count {
-            schedule.push(self.instance_attrib_offsets(vao, inst));
-        }
-        schedule
+    /// `0..self.instance_count`, worked out one instance at a time: the count is the
+    /// page's to choose (up to 2^32 - 1), so nothing here is sized by it.
+    pub fn plan_all_instances<'a>(&'a self, vao: &'a VertexArrayObject) -> impl Iterator<Item = Vec<InstanceAttribOffset>> + 'a {
+        (0..self.instance_count).map(move |inst| self.instance_attrib_offsets(vao, inst))
     }
 }
 
@@ -1398,7 +1395,7 @@ mod tests {
         assert!(!draw.is_empty());
         assert_eq!(draw.vertex_count(), 36);
 
-        let schedule = draw.plan_all_instances(&vao);
+        let schedule: Vec<_> = draw.plan_all_instances(&vao).collect();
         assert_eq!(schedule.len(), 4);
 
         // Only divisor > 0 attributes appear in instance_attrib_offsets.
@@ -1419,6 +1416,17 @@ mod tests {
 
         // Per-vertex attrib offset uses vertex_index, ignoring instance_id.
         assert_eq!(InstancedDrawCall::attrib_byte_offset(&vao.attribs[0], 5, 3), 60);
+    }
+
+    #[test]
+    fn a_huge_instance_count_costs_nothing_until_walked() {
+        let mut vao = VertexArrayObject::default();
+        vao.set_enabled(0, true);
+        vao.set_attrib_pointer(0, 1, 4, FLOAT, false, 16, 0);
+        vao.set_divisor(0, 1);
+        let draw = InstancedDrawCall::arrays(0x0004, 0, 3, u32::MAX);
+        let third = draw.plan_all_instances(&vao).nth(2).unwrap();
+        assert_eq!(third[0].byte_offset, 32);
     }
 
     #[test]

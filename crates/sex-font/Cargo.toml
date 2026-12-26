@@ -26,6 +26,10 @@ name = "render"
 required-features = ["bundled-fonts"]
 
 [[test]]
+name = "silkbar_menu_labels"
+required-features = ["bundled-fonts"]
+
+[[test]]
 name = "styles"
 required-features = ["bundled-fonts"]
 

@@ -54,6 +54,15 @@ pub trait Source {
     }
 }
 
+impl<S: Source + ?Sized> Source for alloc::boxed::Box<S> {
+    fn read(&mut self, offset: u64, slot: usize, bytes: u64, raw: bool, sums: &mut [u8]) -> Result<Got, u64> {
+        (**self).read(offset, slot, bytes, raw, sums)
+    }
+    fn now(&mut self) -> u64 {
+        (**self).now()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The file service refused a read (its status).

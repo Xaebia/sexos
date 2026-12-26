@@ -172,6 +172,21 @@ impl ImageSlot {
     };
 }
 
+/// A presented image the desktop compositor reads straight from the program's GPU memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShownImage {
+    pub object: u32,
+    pub offset: u64,
+    pub stride_bytes: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Present reply (not an error, tagged "SWCC" so a program tells it from Display's
+/// other answers): the desktop compositor draws this image straight from GPU
+/// memory, so the program need not copy it into its window page.
+pub const STATUS_COMPOSED: u64 = 0x5357_4343_0000_0001;
+
 /// Latest presented image and Vulkan timeline semaphore points for a swapchain surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresentedFrame {
@@ -494,6 +509,22 @@ impl SwapchainRegistry {
             }
         }
         released
+    }
+
+    /// The image `owner_pd` presented last, when it is a GPU object the desktop
+    /// compositor can read straight (`ImageBacking::NvkObject`).
+    pub fn shown_image(&self, owner_pd: u32) -> Option<ShownImage> {
+        let surface = self.surfaces.iter().find(|s| s.active && s.owner_pd == owner_pd && s.latest_present.is_some())?;
+        let present = surface.latest_present?;
+        let slot = surface.images.get(present.image_id as usize).filter(|i| i.active)?;
+        if slot.backing != ImageBacking::NvkObject || slot.dma_handle >> 32 == 0 { return None; }
+        Some(ShownImage {
+            object: (slot.dma_handle >> 32) as u32,
+            offset: (slot.dma_handle & 0xffff_ffff) * 4096,
+            stride_bytes: slot.stride_bytes,
+            width: slot.width,
+            height: slot.height,
+        })
     }
 
     /// Mark all dirty presented swapchain frames as consumed after a display publication.

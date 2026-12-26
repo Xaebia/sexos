@@ -11,8 +11,9 @@ static struct sexos_nvk_wsi_ops g_ops = {
    .open_window = sexos_nvk_window_open,
    .present_bgra = sexos_nvk_window_present_bgra,
    .close_window = sexos_nvk_window_close,
-   .display_call = NULL,
+   .display_call = sexos_nvk_display_call,
    .user = NULL,
+   .show_only = sexos_nvk_window_show_only,
 };
 #else
 static struct sexos_nvk_wsi_ops g_ops = { 0 };
@@ -78,10 +79,14 @@ wsi_target_for(uint32_t surface_id)
 static bool
 wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
 {
-   (void)user;
+   struct sexos_nvk_wsi_swapchain *wsi_sc = (struct sexos_nvk_wsi_swapchain *)user;
+   if (wsi_sc)
+      wsi_sc->last_reply = 0u;
    if (g_ops.display_call) {
       uint64_t reply = 0;
-      return g_ops.display_call(g_ops.user, opcode, words, &reply);
+      /* No Display link (or an old Display): the copy path still shows the frame. */
+      if (g_ops.display_call(g_ops.user, opcode, words, &reply) && wsi_sc)
+         wsi_sc->last_reply = reply;
    }
    return true;
 }
@@ -309,6 +314,14 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    uint32_t h = wsi_sc->sc.height;
 
    const struct sexos_nvk_surface *surface = wsi_sc->surface;
+   /* Display draws this image straight from GPU memory: show the window at the
+    * image's size without copying (the program's own window only). */
+   if (wsi_sc->gpu_object[image_index] && wsi_sc->last_reply == SEXOS_NVK_WSI_PRESENT_COMPOSED &&
+       g_ops.show_only && surface && !surface->has_target && w > 0u && h > 0u) {
+      if (!g_ops.show_only(w, h))
+         return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
+      return SEXOS_SWAPCHAIN_OK;
+   }
    if (src && surface && surface->has_target && w > 0u && h > 0u) {
       if (!surface->target.present(surface->target.user, src, w, h, pitch ? pitch : w * 4u))
          return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
@@ -332,6 +345,39 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    }
 
    return SEXOS_SWAPCHAIN_OK;
+}
+
+bool
+sexos_nvk_wsi_set_image_object(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                               uint32_t image_index,
+                               uint64_t object,
+                               uint64_t offset)
+{
+   if (!wsi_sc || image_index >= wsi_sc->sc.image_count || object == 0u || object > UINT32_MAX ||
+       (offset % SEXOS_SWAPCHAIN_PAGE_BYTES) != 0u ||
+       offset / SEXOS_SWAPCHAIN_PAGE_BYTES > UINT32_MAX)
+      return false;
+   uint32_t height = wsi_sc->sc.height;
+   uint32_t stride = wsi_sc->stride_bytes[image_index];
+   if (stride == 0u || (stride % SEXOS_SWAPCHAIN_STRIDE_ALIGN) != 0u)
+      return false;
+   struct sexos_swapchain_image_desc desc = {
+      .surface_id = wsi_sc->surface ? wsi_sc->surface->surface_id : 0u,
+      .image_index = (uint8_t)image_index,
+      .backing = SEXOS_IMAGE_BACKING_NVK_OBJECT,
+      .format = wsi_sc->sc.format,
+      .width = (uint16_t)wsi_sc->sc.width,
+      .height = (uint16_t)height,
+      .stride_bytes = stride,
+      .backing_handle = (object << 32) | (offset / SEXOS_SWAPCHAIN_PAGE_BYTES),
+      .byte_len = ((uint64_t)stride * height + SEXOS_SWAPCHAIN_PAGE_BYTES - 1u) &
+                  ~(SEXOS_SWAPCHAIN_PAGE_BYTES - 1u),
+   };
+   if (sexos_nvk_swapchain_register_image(&wsi_sc->sc, &desc) != SEXOS_SWAPCHAIN_OK ||
+       wsi_sc->last_reply != 0u)
+      return false;
+   wsi_sc->gpu_object[image_index] = true;
+   return true;
 }
 
 void

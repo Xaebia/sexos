@@ -19,10 +19,17 @@
 //! A program uses it with `use sex_sdl as _;`. Its build script finds SDL's headers in
 //! `DEP_SDL2_INCLUDE` (`#include <SDL.h>`).
 use sex_libc as _;
+pub use sex_fpkit::sdl_bridge;
 
 #[cfg(target_os = "hermit")]
 mod shim {
     use core::ffi::{c_char, CStr};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use sex_fpkit::sdl_bridge::{
+        SEX_SDL_CLOSE, SEX_SDL_FULLSCREEN, SEX_SDL_KEY, SEX_SDL_KEY_UP, SEX_SDL_MOD_ALT,
+        SEX_SDL_MOD_KEYPAD, SEX_SDL_POINTER, SEX_SDL_PTR_DOWN, SEX_SDL_PTR_LEAVE,
+        SEX_SDL_PTR_MOVE, SEX_SDL_PTR_UP, SEX_SDL_PTR_WHEEL, SEX_SDL_RESIZE,
+    };
     use sex_std::sex_app::{self, sound::Sound, Event, Window};
     use sex_std::sex_pdx::app_pointer::Kind;
     use std::sync::Mutex;
@@ -62,14 +69,16 @@ mod shim {
         unsafe { *w = width as i32; *h = height as i32; }
     }
 
-    static PRESENTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static PRESENTED: AtomicU64 = AtomicU64::new(0);
+    static LAST_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+    static PENDING_RESIZE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
     #[no_mangle]
     pub extern "C" fn sex_sdl_window_present(w: i32, h: i32) {
         let window = window();
         window.show_pixels(w.max(0) as usize, h.max(0) as usize);
         // The first frames and then one in a thousand, so a game does not flood the record.
-        let n = PRESENTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        let n = PRESENTED.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 4 || n % 1000 == 0 { sex_std::record(&format!("[sdl.present] n={n} w={w} h={h}")); }
     }
 
@@ -81,42 +90,82 @@ mod shim {
     }
 
     #[no_mangle]
+    pub extern "C" fn sex_sdl_window_set_fullscreen(on: i32) -> i32 {
+        let want = on != 0;
+        let sent = window().set_fullscreen(want);
+        sex_std::record(&format!("[sdl.fullscreen] req={} sent={}", want as u8, sent as u8));
+        sent as i32
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sex_sdl_window_fullscreen() -> i32 {
+        window().fullscreen() as i32
+    }
+
+    #[no_mangle]
     pub unsafe extern "C" fn sex_sdl_poll(out: *mut SexSdlEvent) -> i32 {
+        if let Ok(mut pending) = PENDING_RESIZE.lock() {
+            if let Some((w, h)) = pending.take() {
+                let e = SexSdlEvent { kind: SEX_SDL_RESIZE, code: 0, shift: 0, control: 0, text: 0, x: w, y: h, buttons: 0, pointer: 0, detail: 0 };
+                unsafe { out.write(e) };
+                return 1;
+            }
+        }
         let Some(event) = window().poll() else { return 0 };
         let mut e = SexSdlEvent { kind: 0, code: 0, shift: 0, control: 0, text: 0, x: 0, y: 0, buttons: 0, pointer: 0, detail: 0 };
         match event {
             Event::Key(key) => {
-                e.kind = 1;
+                e.kind = SEX_SDL_KEY;
                 e.code = key.code as i32;
                 e.shift = key.shift as i32;
                 e.control = key.control as i32;
                 e.text = sex_app::typed(key).map_or(0, |c| c as i32);
-                sex_std::record(&format!("[sdl.key] code={:#04x} shift={} control={} text={}", key.code, e.shift, e.control, e.text));
+                e.detail = (if key.alt { SEX_SDL_MOD_ALT } else { 0 })
+                    | (if key.keypad { SEX_SDL_MOD_KEYPAD } else { 0 });
+                sex_std::record(&format!("[sdl.key] code={:#04x} shift={} control={} alt={} text={}", key.code, e.shift, e.control, key.alt as i32, e.text));
+            }
+            Event::KeyUp(key) => {
+                e.kind = SEX_SDL_KEY_UP;
+                e.code = key.code as i32;
+                e.shift = key.shift as i32;
+                e.control = key.control as i32;
+                e.detail = (if key.alt { SEX_SDL_MOD_ALT } else { 0 })
+                    | (if key.keypad { SEX_SDL_MOD_KEYPAD } else { 0 });
             }
             Event::Pointer(p) => {
-                e.kind = 2;
+                e.kind = SEX_SDL_POINTER;
                 e.x = p.x as i32;
                 e.y = p.y as i32;
                 e.buttons = p.buttons as i32;
                 (e.pointer, e.detail) = match p.kind {
-                    Kind::Move => (1, 0),
-                    Kind::Down { button } => (2, button as i32),
-                    Kind::Up { button } => (3, button as i32),
-                    Kind::Wheel { steps } => (4, steps as i32),
-                    Kind::Leave => (5, 0),
+                    Kind::Move => (SEX_SDL_PTR_MOVE, 0),
+                    Kind::Down { button } => (SEX_SDL_PTR_DOWN, button as i32),
+                    Kind::Up { button } => (SEX_SDL_PTR_UP, button as i32),
+                    Kind::Wheel { steps } => (SEX_SDL_PTR_WHEEL, steps as i32),
+                    Kind::Leave => (SEX_SDL_PTR_LEAVE, 0),
                 };
             }
             Event::Close => {
-                e.kind = 3;
+                e.kind = SEX_SDL_CLOSE;
                 sex_std::record("[sdl.close]");
             }
             Event::Resize { width, height } => {
-                e.kind = 4;
-                e.x = width as i32;
-                e.y = height as i32;
+                let fs_now = window().fullscreen();
+                let fs_prev = LAST_FULLSCREEN.swap(fs_now, Ordering::Relaxed);
+                if fs_now != fs_prev {
+                    if let Ok(mut pending) = PENDING_RESIZE.lock() {
+                        *pending = Some((width as i32, height as i32));
+                    }
+                    e.kind = SEX_SDL_FULLSCREEN;
+                    e.detail = fs_now as i32;
+                } else {
+                    e.kind = SEX_SDL_RESIZE;
+                    e.x = width as i32;
+                    e.y = height as i32;
+                }
             }
-            // SDL games take no drops.
-            Event::Drop { .. } | Event::DragEnded { .. } | Event::KeyUp(_) | Event::Menu(_) | Event::Hidden(_) | Event::Shown => return 0,
+            // SDL games take no drops, menus, or visibility changes yet.
+            Event::Drop { .. } | Event::DragEnded { .. } | Event::Menu(_) | Event::Hidden(_) | Event::Shown => return 0,
         }
         unsafe { out.write(e) };
         1

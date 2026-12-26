@@ -6,6 +6,9 @@
 //! `accelerationStructureEXT` binding takes [`Scene::buffer`]. Both are binary trees in
 //! the layout that Bobbin's `shaders/lib/rays.comp` walks, split by the surface area
 //! heuristic over 16 bins.
+//!
+//! The same buffer then holds the tree again as the GPU's ray tracing cores read it
+//! ([`Cores`]), made from the first by joining nodes.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -80,6 +83,10 @@ pub enum Geometry<'a> {
 pub struct RayShape {
     pub buffer: Buffer,
     pub bounds: Bounds,
+    /// Where in the buffer the ray tracing cores start.
+    cores: u32,
+    /// Only opaque triangles: the cores need no shader to decide.
+    plain: bool,
 }
 
 /// A shape placed in a scene.
@@ -231,16 +238,220 @@ fn best_split(bounds: &[Bounds], items: &[u32]) -> Option<(f32, usize, f32)> {
     best
 }
 
-/// The words of a tree: its nodes, then its items.
-fn words(mut t: Tree, items: Vec<u32>) -> Vec<u32> {
+/// The words of a tree: its nodes, its items, and the nodes and leaves of the ray tracing
+/// cores, whose first word this returns too.
+fn words(mut t: Tree, items: Vec<u32>, bounds: &[Bounds], leaves: Leaves, plain: bool) -> (Vec<u32>, usize) {
+    let cores = Cores::join(&t, bounds, &leaves);
     // Where the items start, in bytes, is in the root.
-    t.nodes[15] = t.nodes.len() as u32 * 4;
-    t.nodes.extend(items);
-    t.nodes
+    let items_at = t.nodes.len();
+    t.nodes[15] = items_at as u32 * 4;
+    let mut w = t.nodes;
+    w.extend(items);
+    w.resize(w.len().next_multiple_of(CORE_NODE_WORDS), 0);
+    let at = w.len();
+    w[14] = at as u32 * 4 | !plain as u32;
+    w.extend(cores);
+    (w, at)
+}
+
+/// What a tree's leaves are to the ray tracing cores.
+enum Leaves<'a> {
+    /// Corners of the triangles, in leaf order.
+    Triangles(&'a [[[f32; 3]; 3]]),
+    Boxes,
+    /// Instances' words, in leaf order, but for their numbers.
+    Instances(&'a [[u32; 16]]),
+}
+
+const CORE_NODE_WORDS: usize = 32;
+/// Children of a node.
+const CORE_WIDTH: usize = 12;
+
+/// The tree as NVIDIA's ray tracing cores read it. Worked out on an RTX 3070 (x17 v621 to
+/// v627) from the node layout Mesa published for Blackwell (MR 43624, MIT).
+///
+/// A node is 128 bytes: a kind (byte 0) and three exponents, where its boxes count from
+/// (three floats), where its leaves start (8 bytes, the node's place among its siblings
+/// in the highest four bits), where its parent and its first child are (in nodes, from
+/// this one), and 12 children of 8 bytes: least and greatest x, y, z, a byte of ones, and
+/// what it is. A box goes from `start + lo * step` to `start + (hi + 1) * step`, with
+/// `step = 2^(exponent - 135)`. Children that are nodes, and those that are leaves, come one
+/// after the other in the order of the node's list.
+struct Cores;
+
+/// Something a joined node may have as a child.
+#[derive(Clone, Copy)]
+enum Child {
+    Node(usize),
+    /// First and count in leaf order.
+    Items(usize, usize),
+}
+
+impl Cores {
+    fn join(t: &Tree, bounds: &[Bounds], leaves: &Leaves) -> Vec<u32> {
+        let node = |n: usize, k: usize| -> Option<(Child, Bounds)> {
+            let w = &t.nodes[n * NODE_WORDS..][..NODE_WORDS];
+            let f = |i: usize| f32::from_bits(w[k * 6 + i]);
+            let b = Bounds { min: [f(0), f(1), f(2)], max: [f(3), f(4), f(5)] };
+            let c = match w[12 + k] {
+                NOTHING => return None,
+                l if l & LEAF != 0 => Child::Items(l as usize & 0xfff_ffff, (l as usize >> 28 & 7) + 1),
+                l => Child::Node(l as usize),
+            };
+            Some((c, b))
+        };
+        let open = |c: Child| -> Vec<(Child, Bounds)> {
+            match c {
+                Child::Node(n) => [0, 1].into_iter().filter_map(|k| node(n, k)).collect(),
+                Child::Items(at, n) => (at..at + n).map(|i| (Child::Items(i, 1), bounds[t.order[i] as usize])).collect(),
+            }
+        };
+        // Joined nodes so far, each with its parent, its place there and its children; and
+        // the leaves' order.
+        let mut nodes = vec![(0usize, 15u32, vec![(Child::Node(0), Bounds::EMPTY)])];
+        let mut first_leaf = Vec::new();
+        let mut order: Vec<u32> = Vec::new();
+        let mut first_child = Vec::new();
+        let mut n = 0;
+        while n < nodes.len() {
+            let mut list = core::mem::take(&mut nodes[n].2);
+            // The biggest child that can be opened is replaced with its own.
+            loop {
+                let inner = list.iter().enumerate().filter(|(_, c)| {
+                    let more = match c.0 {
+                        Child::Node(_) => 2,
+                        Child::Items(_, n) => n,
+                    };
+                    more > 1 && list.len() - 1 + more <= CORE_WIDTH
+                });
+                let area = |b: &Bounds| if b.is_empty() { f32::INFINITY } else { b.area() };
+                let Some(k) = inner.max_by(|a, b| area(&a.1 .1).total_cmp(&area(&b.1 .1))).map(|x| x.0) else { break };
+                let c = list.swap_remove(k);
+                list.extend(open(c.0));
+            }
+            first_leaf.push(order.len());
+            first_child.push(nodes.len());
+            for (k, (c, _)) in list.iter().enumerate() {
+                match *c {
+                    Child::Items(i, 1) => order.push(i as u32),
+                    c => nodes.push((n, k as u32, open(c))),
+                }
+            }
+            nodes[n].2 = list;
+            n += 1;
+        }
+
+        let mut w = vec![0u32; nodes.len() * CORE_NODE_WORDS];
+        let leaves_at = w.len();
+        let (kind, leaf, leaf_words) = match leaves {
+            Leaves::Triangles(_) => (0x60, 0x01, 32),
+            Leaves::Boxes => (0x00, 0x41, 2),
+            Leaves::Instances(_) => (0xa0, 0x41, 16),
+        };
+        for (n, (parent, place, list)) in nodes.iter().enumerate() {
+            let at = n * CORE_NODE_WORDS;
+            let mut all = Bounds::EMPTY;
+            list.iter().for_each(|c| all.join(&c.1));
+            let axes = [0, 1, 2].map(|k| Axis::over(all.min[k], all.max[k]));
+            w[at] = kind | axes[0].exponent << 8 | axes[1].exponent << 16 | axes[2].exponent << 24;
+            for k in 0..3 {
+                w[at + 1 + k] = axes[k].start.to_bits();
+            }
+            // From this node, in bytes.
+            w[at + 4] = ((leaves_at + first_leaf[n] * leaf_words - at) * 4) as u32;
+            w[at + 5] = place << 28;
+            w[at + 6] = (*parent as u32).wrapping_sub(n as u32);
+            w[at + 7] = (first_child[n].min(nodes.len() - 1).max(n + 1) - n) as u32;
+            for (k, (c, b)) in list.iter().enumerate() {
+                let q = [0, 1, 2].map(|k| axes[k].steps(b.min[k], b.max[k]));
+                let is = if matches!(c, Child::Items(_, 1)) { leaf } else { 0 };
+                w[at + 8 + 2 * k] = q[0].0 | q[0].1 << 8 | q[1].0 << 16 | q[1].1 << 24;
+                w[at + 9 + 2 * k] = q[2].0 | q[2].1 << 8 | 0xff << 16 | is << 24;
+            }
+        }
+        for &i in &order {
+            match leaves {
+                Leaves::Triangles(p) => {
+                    // Three whole corners, and how wide the fields of a packed one are: 32.
+                    let mut block = [0u32; 32];
+                    for (k, x) in p[i as usize].iter().flatten().enumerate() {
+                        block[k] = x.to_bits();
+                    }
+                    block[30] = 1 << 31 | i;
+                    block[31] = 0x2000_7fff;
+                    w.extend(block);
+                }
+                Leaves::Boxes => w.extend([i, 0]),
+                Leaves::Instances(words) => {
+                    let mut l = words[i as usize];
+                    l[1] = i + 1;
+                    w.extend(l);
+                }
+            }
+        }
+        w
+    }
+
+    /// A list of boxes is named by its address, not from its node: `w` starts at `va`.
+    fn place_boxes(w: &mut [u32], va: u64) {
+        let nodes = w.iter().skip(4).step_by(CORE_NODE_WORDS);
+        // The first list follows the last node.
+        let count = nodes.clone().next().map_or(0, |&o| o as usize / 4 / CORE_NODE_WORDS);
+        for n in 0..count {
+            let at = n * CORE_NODE_WORDS;
+            let list = va + (at * 4) as u64 + u64::from(w[at + 4]);
+            w[at + 4] = (list >> 3) as u32;
+            w[at + 5] = w[at + 5] & 0xf000_0000 | (list >> 35) as u32 & 0x1_ffff;
+        }
+    }
+}
+
+/// How a node counts along one axis.
+struct Axis {
+    start: f32,
+    exponent: u32,
+}
+
+impl Axis {
+    fn step(exponent: u32) -> f64 {
+        f64::from_bits(u64::from(1023 + exponent - 135) << 52)
+    }
+    fn over(min: f32, max: f32) -> Axis {
+        // Room for a step's rounding at both ends of what floats can say.
+        let limit = |x: f32| x.clamp(-1e37, 1e37);
+        let (start, end) = if min <= max { (limit(min), limit(max)) } else { (0.0, 0.0) };
+        let wide = f64::from(end) - f64::from(start);
+        let exponent = (1..255).find(|&e| Axis::step(e) * 255.0 >= wide).unwrap_or(255);
+        Axis { start, exponent }
+    }
+    fn steps(&self, min: f32, max: f32) -> (u32, u32) {
+        let step = Axis::step(self.exponent);
+        let at = |x: f32| (f64::from(x) - f64::from(self.start)) / step;
+        // Rounded outward; the greatest names the step that it is in.
+        let lo = at(min) as u32;
+        let (hi, whole) = (at(max), at(max) as u32);
+        let hi = if f64::from(whole) < hi { whole } else { whole.saturating_sub(1) };
+        (lo.min(255), hi.max(lo).min(255))
+    }
+}
+
+struct ShapeWords {
+    words: Vec<u32>,
+    /// The first word for the ray tracing cores.
+    cores: usize,
+    bounds: Bounds,
+    boxes: bool,
+    plain: bool,
 }
 
 /// A bottom level's words and bounds.
-pub fn shape_words(geometries: &[Geometry]) -> Result<(Vec<u32>, Bounds), Error> {
+fn shape_words(geometries: &[Geometry]) -> Result<ShapeWords, Error> {
+    let boxes = geometries.iter().any(|g| matches!(g, Geometry::Boxes { .. }));
+    if boxes && geometries.iter().any(|g| matches!(g, Geometry::Triangles { .. })) {
+        // Nor does Vulkan have both in one.
+        return Err(Error::Bindings);
+    }
+    let plain = geometries.iter().all(|g| matches!(g, Geometry::Triangles { opaque: true, .. }));
     let (mut bounds, mut items): (Vec<Bounds>, Vec<[u32; ITEM_WORDS]>) = (Vec::new(), Vec::new());
     let mut item = |b: Bounds, p: [[f32; 3]; 3], primitive: usize, geometry: u32| {
         // Not a number anywhere: Vulkan calls it inactive.
@@ -280,8 +491,12 @@ pub fn shape_words(geometries: &[Geometry]) -> Result<(Vec<u32>, Bounds), Error>
     let mut all = Bounds::EMPTY;
     bounds.iter().for_each(|b| all.join(b));
     let t = tree(&bounds, MAX_LEAF);
+    let corner = |w: &[u32]| [0, 1, 2].map(|k| f32::from_bits(w[k]));
+    let corners: Vec<[[f32; 3]; 3]> = t.order.iter().map(|&i| items[i as usize]).map(|w| [corner(&w), corner(&w[4..]), corner(&w[8..])]).collect();
     let items = t.order.iter().flat_map(|&i| items[i as usize]).collect();
-    Ok((words(t, items), all))
+    let leaves = if boxes { Leaves::Boxes } else { Leaves::Triangles(&corners) };
+    let (words, cores) = words(t, items, &bounds, leaves, plain);
+    Ok(ShapeWords { words, cores, bounds: all, boxes, plain })
 }
 
 /// The inverse of a transform, or `None` if it flattens space.
@@ -307,8 +522,11 @@ pub fn inverse(m: &[[f32; 4]; 3]) -> Option<[[f32; 4]; 3]> {
 }
 
 /// A top level's words.
-pub fn scene_words(instances: &[Instance]) -> Vec<u32> {
+fn scene_words(instances: &[Instance]) -> Vec<u32> {
     let (mut bounds, mut items): (Vec<Bounds>, Vec<[u32; INSTANCE_WORDS]>) = (Vec::new(), Vec::new());
+    let mut leaves: Vec<[u32; 16]> = Vec::new();
+    // Nothing that the cores leave to the shader.
+    let mut plain = true;
     for (id, i) in instances.iter().enumerate() {
         let b = i.shape.bounds;
         // Empty or flattened: nothing to hit.
@@ -334,29 +552,41 @@ pub fn scene_words(instances: &[Instance]) -> Vec<u32> {
         w[26] = i.custom & 0xff_ffff | (i.mask as u32) << 24;
         w[27] = i.sbt_offset & 0xff_ffff | (i.flags as u32) << 24;
         w[28] = id as u32;
+        plain &= i.shape.plain && i.mask == 0xff && i.flags & !flags::NO_FACE_CULL == 0;
+        let root = i.shape.buffer.va + u64::from(i.shape.cores);
+        let mut leaf = [0u32; 16];
+        (leaf[2], leaf[3]) = (root as u32, (root >> 32) as u32 | 0x0400_0000);
+        // With 0x10 as well the cores skip no faces here, whatever the ray says.
+        leaf[3] |= u32::from(i.flags & flags::NO_FACE_CULL != 0) << 28;
+        leaf[4..].copy_from_slice(&w[..12]);
+        leaves.push(leaf);
         bounds.push(world);
         items.push(w);
     }
     let t = tree(&bounds, 1);
+    let leaves: Vec<[u32; 16]> = t.order.iter().map(|&i| leaves[i as usize]).collect();
     let items = t.order.iter().flat_map(|&i| items[i as usize]).collect();
-    words(t, items)
+    words(t, items, &bounds, Leaves::Instances(&leaves), plain).0
 }
 
 impl<Q: Queue> Device<Q> {
     /// `vkCmdBuildAccelerationStructuresKHR`, bottom level.
     pub fn create_shape(&mut self, geometries: &[Geometry]) -> Result<RayShape, Error> {
-        let (words, bounds) = shape_words(geometries)?;
-        Ok(RayShape { buffer: self.create_tree(&words)?, bounds })
+        let mut s = shape_words(geometries)?;
+        let buffer = self.create_local_buffer(s.words.len() as u64 * 4)?;
+        let cores = s.cores as u32 * 4;
+        if s.boxes {
+            Cores::place_boxes(&mut s.words[s.cores..], buffer.va + u64::from(cores));
+        }
+        self.write(&buffer, 0, &s.words)?;
+        Ok(RayShape { buffer, bounds: s.bounds, cores, plain: s.plain })
     }
 
     /// The top level. The shapes must outlive it.
     pub fn create_scene(&mut self, instances: &[Instance]) -> Result<Scene, Error> {
-        Ok(Scene { buffer: self.create_tree(&scene_words(instances))? })
-    }
-
-    fn create_tree(&mut self, words: &[u32]) -> Result<Buffer, Error> {
-        let b = self.create_buffer(words.len() as u64 * 4)?;
-        self.write(&b, 0, words)?;
-        Ok(b)
+        let words = scene_words(instances);
+        let buffer = self.create_local_buffer(words.len() as u64 * 4)?;
+        self.write(&buffer, 0, &words)?;
+        Ok(Scene { buffer })
     }
 }
