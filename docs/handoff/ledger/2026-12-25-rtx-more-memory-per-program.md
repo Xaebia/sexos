@@ -12,12 +12,17 @@
   tables, so binds stay as fast with more of them.
 - x17 v647: the new Fernbank loads and draws (200 frames, no `page_tables_full`), six lanes
   open, bobbinsuite 55 of 55. The 6 GiB were refused there and it ran with 4 GiB, because
-  `MAX_GR_CONTEXT_BYTES` was still 4 GiB; it is 6 GiB now. The 6 GiB pool itself has not run
-  on the x17 yet.
+  `MAX_GR_CONTEXT_BYTES` was still 4 GiB; it is 6 GiB now, and
+  x17 v648 opened with `phase=lane_vram_pool shared=1 mib=6144`.
 - The service's `phase=time` line now ends with `gpu_ms`: how long in that window the GPU owed
   the program a batch. Fernbank waits as long as its whole GPU time although it asks for the
   frame before (x17 v647); this tells whether the GPU stands idle in between.
 
 `phase=time` also says `unfetched_ms` (GPU work owed while ring entries were not even fetched)
 and `longest_batch_ms`. After a fault that names an address, `phase=fault_at` says whether the
-lane still has that address mapped and how long ago it was unmapped. Not yet run on the x17.
+lane still has that address mapped and how long ago it was unmapped.
+x17 v651: runs, no fault.
+
+x17 v651 with Mesa 26 programs that use compression, which needs the large pages (scene check
+2,479 fps with right pixels, ray queries and ray tracing pipelines wrong=0, bobbinsuite 56 of 56,
+vkQuake, Doom 326 s at about 333 fps): no RTX fault.
