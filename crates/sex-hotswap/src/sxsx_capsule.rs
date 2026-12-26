@@ -884,6 +884,13 @@ impl QuiesceGate {
                 {
                     return Err(GateError::DuplicateInFlightCall { call_id });
                 }
+                if self.in_flight.len().saturating_add(self.held_queue.len())
+                    >= DEFAULT_MAX_IN_FLIGHT_CALLS
+                {
+                    return Err(GateError::InFlightOverflow {
+                        capacity: DEFAULT_MAX_IN_FLIGHT_CALLS,
+                    });
+                }
                 if self.held_queue.len() >= self.max_held_calls {
                     self.stats.total_queue_overflows =
                         self.stats.total_queue_overflows.saturating_add(1);
@@ -1933,5 +1940,61 @@ mod tests {
             max_gate.begin_hydrate(wire, target),
             Err(GateError::GenerationEpochOverflow)
         );
+    }
+
+    #[test]
+    fn quiesce_gate_enforces_in_flight_cap_across_running_and_draining() {
+        let gen = sample_generation(1, 0x7D);
+        let mut gate = QuiesceGate::with_defaults(gen);
+
+        // Fill in_flight to DEFAULT_MAX_IN_FLIGHT_CALLS - 1 in Running.
+        let prefill = (DEFAULT_MAX_IN_FLIGHT_CALLS - 1) as u64;
+        for cid in 1..=prefill {
+            assert!(gate.on_ipc_call(1, cid, 1, vec![], 100).is_ok());
+        }
+        assert_eq!(gate.in_flight_count(), DEFAULT_MAX_IN_FLIGHT_CALLS - 1);
+
+        // One more fills Running to exact capacity; the next returns InFlightOverflow.
+        let cap_cid = DEFAULT_MAX_IN_FLIGHT_CALLS as u64;
+        assert!(gate.on_ipc_call(1, cap_cid, 1, vec![], 101).is_ok());
+        assert_eq!(
+            gate.on_ipc_call(1, cap_cid + 1, 1, vec![], 102),
+            Err(GateError::InFlightOverflow {
+                capacity: DEFAULT_MAX_IN_FLIGHT_CALLS,
+            })
+        );
+        assert_eq!(gate.in_flight_count(), DEFAULT_MAX_IN_FLIGHT_CALLS);
+
+        // Free 1 slot so Draining can hold 1 call, leaving combined total at capacity - 1.
+        assert_eq!(gate.on_ipc_complete(cap_cid, 103).unwrap(), GatePhase::Running);
+        assert_eq!(gate.begin_quiesce(200).unwrap(), GatePhase::Draining);
+
+        // Holding 1 call succeeds (seq = 1, combined = DEFAULT_MAX_IN_FLIGHT_CALLS).
+        assert_eq!(
+            gate.on_ipc_call(2, cap_cid + 2, 1, vec![1], 210).unwrap(),
+            IpcIngressDecision::Held {
+                seq: 1,
+                queue_depth: 1,
+            }
+        );
+
+        // Next held call fails with InFlightOverflow BEFORE QueueOverflow / next_seq mutation.
+        assert_eq!(
+            gate.on_ipc_call(2, cap_cid + 3, 1, vec![2], 220),
+            Err(GateError::InFlightOverflow {
+                capacity: DEFAULT_MAX_IN_FLIGHT_CALLS,
+            })
+        );
+        assert_eq!(gate.next_seq, Some(2));
+        assert_eq!(gate.stats().total_queue_overflows, 0);
+        assert_eq!(gate.held_count(), 1);
+
+        // Abort drain and replay: combined in-flight count equals exact cap, existing calls intact.
+        let replayed = gate.abort_drain_and_replay().unwrap();
+        assert_eq!(gate.phase(), GatePhase::Running);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].call_id, cap_cid + 2);
+        assert_eq!(replayed[0].seq, 1);
+        assert_eq!(gate.in_flight_count(), DEFAULT_MAX_IN_FLIGHT_CALLS);
     }
 }
