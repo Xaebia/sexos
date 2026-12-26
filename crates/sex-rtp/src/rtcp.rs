@@ -13,6 +13,15 @@ pub const PT_BYE: u8 = 203;
 pub const PT_RTPFB: u8 = 205;
 pub const PT_PSFB: u8 = 206;
 
+/// Maximum RTCP packets allowed inside one compound datagram.
+pub const MAX_COMPOUND_PACKETS: usize = 64;
+/// Maximum packet-status symbols accepted in a single TWCC feedback packet.
+pub const MAX_TWCC_PACKETS: usize = 16_384;
+/// Maximum generic NACK FCI entries accepted in one RTCP NACK packet.
+pub const MAX_NACK_PAIRS: usize = 4_096;
+/// Maximum FIR entries accepted in one RTCP FIR packet.
+pub const MAX_FIR_ENTRIES: usize = 256;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReportBlock {
     pub ssrc: u32,
@@ -76,6 +85,7 @@ fn finish(v: &mut Vec<u8>, at: usize) -> Result<(), Error> {
     }
     let words = (v.len() - at) / 4 - 1;
     if words > u16::MAX as usize {
+        v.truncate(at);
         return Err(Error::TooLarge);
     }
     v[at + 2..at + 4].copy_from_slice(&(words as u16).to_be_bytes());
@@ -110,12 +120,21 @@ fn read_block(b: &[u8]) -> ReportBlock {
 impl Rtcp {
     /// Parse a compound packet.
     pub fn parse_compound(mut b: &[u8]) -> Result<Vec<Rtcp>, Error> {
+        if b.is_empty() {
+            return Err(Error::Malformed);
+        }
         let mut out = Vec::new();
         while !b.is_empty() {
+            if out.len() >= MAX_COMPOUND_PACKETS {
+                return Err(Error::Malformed);
+            }
             if b.len() < 4 || b[0] >> 6 != 2 {
                 return Err(Error::Malformed);
             }
-            let len = (be16(&b[2..]) as usize + 1) * 4;
+            let len = (be16(&b[2..]) as usize)
+                .checked_add(1)
+                .and_then(|w| w.checked_mul(4))
+                .ok_or(Error::Malformed)?;
             if b.len() < len {
                 return Err(Error::Malformed);
             }
@@ -136,7 +155,11 @@ impl Rtcp {
     fn parse_one(count: u8, pt: u8, d: &[u8]) -> Result<Rtcp, Error> {
         let need = |n: usize| if d.len() < n { Err(Error::Malformed) } else { Ok(()) };
         let blocks = |at: usize| -> Result<Vec<ReportBlock>, Error> {
-            if d.len() < at + 24 * count as usize {
+            let need_len = (count as usize)
+                .checked_mul(24)
+                .and_then(|n| at.checked_add(n))
+                .ok_or(Error::Malformed)?;
+            if d.len() < need_len {
                 return Err(Error::Malformed);
             }
             Ok((0..count as usize).map(|i| read_block(&d[at + 24 * i..])).collect())
@@ -159,42 +182,53 @@ impl Rtcp {
             }
             (PT_SDES, _) => {
                 let mut v = Vec::new();
-                let mut i = 0;
+                let mut i: usize = 0;
                 for _ in 0..count {
-                    if d.len() < i + 4 {
+                    let ssrc_end = i.checked_add(4).ok_or(Error::Malformed)?;
+                    if d.len() < ssrc_end {
                         return Err(Error::Malformed);
                     }
                     let ssrc = be32(&d[i..]);
-                    i += 4;
+                    i = ssrc_end;
                     let mut cname = String::new();
                     while i < d.len() && d[i] != 0 {
-                        if i + 2 > d.len() || i + 2 + d[i + 1] as usize > d.len() {
+                        let hdr_end = i.checked_add(2).ok_or(Error::Malformed)?;
+                        if hdr_end > d.len() {
                             return Err(Error::Malformed);
                         }
                         let (t, l) = (d[i], d[i + 1] as usize);
-                        if t == 1 {
-                            cname = String::from_utf8_lossy(&d[i + 2..i + 2 + l]).into();
+                        let item_end = hdr_end.checked_add(l).ok_or(Error::Malformed)?;
+                        if item_end > d.len() {
+                            return Err(Error::Malformed);
                         }
-                        i += 2 + l;
+                        if t == 1 {
+                            cname = String::from_utf8_lossy(&d[hdr_end..item_end]).into();
+                        }
+                        i = item_end;
                     }
                     if i >= d.len() {
                         return Err(Error::Malformed);
                     }
-                    i = (i + 4) & !3;
+                    let next = i.checked_add(4).ok_or(Error::Malformed)? & !3;
+                    if next > d.len() {
+                        return Err(Error::Malformed);
+                    }
+                    i = next;
                     v.push((ssrc, cname));
                 }
                 Rtcp::Sdes(v)
             }
             (PT_BYE, _) => {
-                need(4 * count as usize)?;
-                let ssrcs = (0..count as usize).map(|i| be32(&d[4 * i..])).collect();
                 let at = 4 * count as usize;
+                need(at)?;
+                let ssrcs = (0..count as usize).map(|i| be32(&d[4 * i..])).collect();
                 let reason = if d.len() > at {
                     let rlen = d[at] as usize;
-                    if d.len() < at + 1 + rlen {
+                    let r_end = at.checked_add(1).and_then(|x| x.checked_add(rlen)).ok_or(Error::Malformed)?;
+                    if d.len() < r_end {
                         return Err(Error::Malformed);
                     }
-                    Some(String::from_utf8_lossy(&d[at + 1..at + 1 + rlen]).into())
+                    Some(String::from_utf8_lossy(&d[at + 1..r_end]).into())
                 } else {
                     None
                 };
@@ -202,7 +236,8 @@ impl Rtcp {
             }
             (PT_RTPFB, 1) => {
                 need(8)?;
-                if (d.len() - 8) % 4 != 0 {
+                let fci = d.len() - 8;
+                if fci % 4 != 0 || fci / 4 > MAX_NACK_PAIRS {
                     return Err(Error::Malformed);
                 }
                 let pairs = d[8..].chunks_exact(4).map(|c| (be16(c), be16(&c[2..]))).collect();
@@ -210,12 +245,15 @@ impl Rtcp {
             }
             (PT_RTPFB, 15) => Rtcp::TransportCc(parse_twcc(d)?),
             (PT_PSFB, 1) => {
-                need(8)?;
+                if d.len() != 8 {
+                    return Err(Error::Malformed);
+                }
                 Rtcp::Pli { sender_ssrc: be32(d), media_ssrc: be32(&d[4..]) }
             }
             (PT_PSFB, 4) => {
                 need(8)?;
-                if (d.len() - 8) % 8 != 0 {
+                let fci = d.len() - 8;
+                if fci % 8 != 0 || fci / 8 > MAX_FIR_ENTRIES {
                     return Err(Error::Malformed);
                 }
                 let entries = d[8..].chunks_exact(8).map(|c| (be32(c), c[4])).collect();
@@ -225,7 +263,10 @@ impl Rtcp {
                 let n = d[12] as usize;
                 let exp = d[13] >> 2;
                 let mant = ((d[13] & 3) as u64) << 16 | (d[14] as u64) << 8 | d[15] as u64;
-                need(16 + 4 * n)?;
+                let exact_len = n.checked_mul(4).and_then(|x| x.checked_add(16)).ok_or(Error::Malformed)?;
+                if d.len() != exact_len {
+                    return Err(Error::Malformed);
+                }
                 let bitrate = (mant as u128)
                     .checked_shl(exp as u32)
                     .and_then(|v| u64::try_from(v).ok())
@@ -264,7 +305,7 @@ impl Rtcp {
                 finish(v, at)?;
             }
             Rtcp::Sdes(chunks) => {
-                if chunks.len() > 31 {
+                if chunks.len() > 31 || chunks.iter().any(|(_, cname)| cname.len() > 255) {
                     return Err(Error::TooLarge);
                 }
                 let at = header(v, chunks.len() as u8, PT_SDES)?;
@@ -272,8 +313,8 @@ impl Rtcp {
                     let c0 = v.len();
                     put32(v, *ssrc);
                     v.push(1);
-                    v.push(cname.len().min(255) as u8);
-                    v.extend_from_slice(&cname.as_bytes()[..cname.len().min(255)]);
+                    v.push(cname.len() as u8);
+                    v.extend_from_slice(cname.as_bytes());
                     v.push(0);
                     while (v.len() - c0) % 4 != 0 {
                         v.push(0);
@@ -282,14 +323,14 @@ impl Rtcp {
                 finish(v, at)?;
             }
             Rtcp::Bye { ssrcs, reason } => {
-                if ssrcs.len() > 31 {
+                if ssrcs.len() > 31 || reason.as_ref().is_some_and(|r| r.len() > 255) {
                     return Err(Error::TooLarge);
                 }
                 let at = header(v, ssrcs.len() as u8, PT_BYE)?;
                 ssrcs.iter().for_each(|s| put32(v, *s));
                 if let Some(r) = reason {
-                    v.push(r.len().min(255) as u8);
-                    v.extend_from_slice(&r.as_bytes()[..r.len().min(255)]);
+                    v.push(r.len() as u8);
+                    v.extend_from_slice(r.as_bytes());
                 }
                 finish(v, at)?;
             }
@@ -339,6 +380,12 @@ impl Rtcp {
             Rtcp::TransportCc(t) => {
                 if t.deltas.len() > u16::MAX as usize {
                     return Err(Error::TooLarge);
+                }
+                if !(-0x80_0000..=0x7f_ffff).contains(&t.reference_time) {
+                    return Err(Error::Malformed);
+                }
+                if t.deltas.iter().any(|d| d.is_some_and(|x| x < i16::MIN as i32 || x > i16::MAX as i32)) {
+                    return Err(Error::Malformed);
                 }
                 let at = header(v, 15, PT_RTPFB)?;
                 write_twcc(v, t);
@@ -414,6 +461,9 @@ fn parse_twcc(d: &[u8]) -> Result<TransportCc, Error> {
     }
     let base_seq = be16(&d[8..]);
     let count = be16(&d[10..]) as usize;
+    if count > MAX_TWCC_PACKETS {
+        return Err(Error::Malformed);
+    }
     let rt = (d[12] as u32) << 16 | (d[13] as u32) << 8 | d[14] as u32;
     let reference_time = ((rt << 8) as i32) >> 8;
     let fb_count = d[15];
@@ -424,6 +474,7 @@ fn parse_twcc(d: &[u8]) -> Result<TransportCc, Error> {
         return Err(Error::Malformed);
     }
     let mut sym: Vec<u8> = Vec::with_capacity(count.min(4096));
+    let mut delta_bytes: usize = 0;
     while sym.len() < count {
         if i + 2 > d.len() {
             return Err(Error::Malformed);
@@ -433,25 +484,45 @@ fn parse_twcc(d: &[u8]) -> Result<TransportCc, Error> {
         if c & 0x8000 == 0 {
             let s = ((c >> 13) & 3) as u8;
             let n = (c & 0x1fff) as usize;
-            if n == 0 {
+            if n == 0 || s > 2 {
                 return Err(Error::Malformed);
             }
-            sym.extend(core::iter::repeat(s).take(n.min(count - sym.len())));
+            let take = n.min(count - sym.len());
+            delta_bytes = delta_bytes
+                .checked_add(take.saturating_mul(s as usize))
+                .ok_or(Error::Malformed)?;
+            if i.checked_add(delta_bytes).map_or(true, |end| end > d.len()) {
+                return Err(Error::Malformed);
+            }
+            sym.extend(core::iter::repeat(s).take(take));
         } else if c & 0x4000 == 0 {
             for k in (0..14).rev() {
                 if sym.len() < count {
-                    sym.push(((c >> k) & 1) as u8);
+                    let s = ((c >> k) & 1) as u8;
+                    delta_bytes = delta_bytes.checked_add(s as usize).ok_or(Error::Malformed)?;
+                    sym.push(s);
                 }
+            }
+            if i.checked_add(delta_bytes).map_or(true, |end| end > d.len()) {
+                return Err(Error::Malformed);
             }
         } else {
             for k in (0..7).rev() {
                 if sym.len() < count {
-                    sym.push(((c >> (2 * k)) & 3) as u8);
+                    let s = ((c >> (2 * k)) & 3) as u8;
+                    if s > 2 {
+                        return Err(Error::Malformed);
+                    }
+                    delta_bytes = delta_bytes.checked_add(s as usize).ok_or(Error::Malformed)?;
+                    sym.push(s);
                 }
+            }
+            if i.checked_add(delta_bytes).map_or(true, |end| end > d.len()) {
+                return Err(Error::Malformed);
             }
         }
     }
-    let mut deltas = Vec::with_capacity(sym.len().min(4096));
+    let mut deltas = Vec::with_capacity(sym.len());
     for s in sym {
         deltas.push(match s {
             0 => None,
@@ -543,23 +614,22 @@ impl TwccRecorder {
         let (&first, &first_t) = self.arrivals.iter().next()?;
         let last = *self.arrivals.keys().next_back().unwrap();
         let base = self.next_base.map_or(first, |b| b.min(first)).max(last.saturating_sub(16383));
-        let reference_time = (first_t / 64_000) as i32;
-        let mut prev = reference_time as i64 * 64_000;
+        let ref_ticks = first_t / 64_000;
+        let reference_time = (((ref_ticks as u32) << 8) as i32) >> 8;
+        let mut prev: i128 = (ref_ticks as i128) * 64_000;
         let mut deltas = Vec::new();
         for s in base..=last {
             match self.arrivals.get(&s) {
                 Some(&t) => {
-                    let t_i64 = i64::try_from(t).unwrap_or(i64::MAX);
-                    let mut q = t_i64.saturating_sub(prev) / 250;
-                    q = q.clamp(i16::MIN as i64, i16::MAX as i64);
-                    prev = prev.saturating_add(q * 250);
-                    deltas.push(Some(q as i32));
+                    let q = ((t as i128 - prev) / 250).clamp(i16::MIN as i128, i16::MAX as i128) as i32;
+                    prev += (q as i128) * 250;
+                    deltas.push(Some(q));
                 }
                 None => deltas.push(None),
             }
         }
         self.arrivals.clear();
-        self.next_base = Some(last + 1);
+        self.next_base = Some(last.saturating_add(1));
         let fb = TransportCc {
             sender_ssrc,
             media_ssrc,

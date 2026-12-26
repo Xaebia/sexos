@@ -7,6 +7,29 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+fn no_ctrl(s: &str) -> bool {
+    !s.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+}
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+}
+fn strip_ctrl(s: &str) -> String {
+    if no_ctrl(s) {
+        return s.into();
+    }
+    s.chars().filter(|&c| c != '\0' && c != '\r' && c != '\n').collect()
+}
+fn parse_uint<T: core::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+fn parse_pt(s: &str) -> Option<u8> {
+    let pt: u8 = parse_uint(s)?;
+    (pt <= 127).then_some(pt)
+}
+
 /// An attribute with a typed value.
 pub trait Attr: Sized {
     const NAME: &'static str;
@@ -17,23 +40,28 @@ pub trait Attr: Sized {
 }
 
 macro_rules! text_attr {
-    ($(#[$m:meta])* $t:ident, $name:literal) => {
+    ($(#[$m:meta])* $t:ident, $name:literal, $max_len:expr) => {
         $(#[$m])*
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub struct $t(pub String);
         impl Attr for $t {
             const NAME: &'static str = $name;
-            fn parse(v: Option<&str>) -> Option<Self> { v.map(|v| $t(v.trim().into())) }
+            fn parse(v: Option<&str>) -> Option<Self> {
+                let raw = v?;
+                if !no_ctrl(raw) { return None; }
+                let trimmed = raw.trim();
+                (is_token(trimmed) && trimmed.len() <= $max_len).then(|| $t(trimmed.into()))
+            }
             fn value(&self) -> Option<String> { Some(self.0.clone()) }
         }
     };
 }
-text_attr!(/// `a=mid:0`.
-    Mid, "mid");
-text_attr!(/// `a=ice-ufrag:`.
-    IceUfrag, "ice-ufrag");
-text_attr!(/// `a=ice-pwd:`.
-    IcePwd, "ice-pwd");
+text_attr!(/// `a=mid:0` (RFC 8285 caps two-byte RTP header extension payloads at 255 bytes).
+    Mid, "mid", 255);
+text_attr!(/// `a=ice-ufrag:` (RFC 8839 §5.4 caps at 256 characters).
+    IceUfrag, "ice-ufrag", 256);
+text_attr!(/// `a=ice-pwd:` (RFC 8839 §5.4 caps at 256 characters).
+    IcePwd, "ice-pwd", 256);
 
 macro_rules! num_attr {
     ($(#[$m:meta])* $t:ident, $ty:ty, $name:literal) => {
@@ -42,7 +70,11 @@ macro_rules! num_attr {
         pub struct $t(pub $ty);
         impl Attr for $t {
             const NAME: &'static str = $name;
-            fn parse(v: Option<&str>) -> Option<Self> { v?.trim().parse().ok().map($t) }
+            fn parse(v: Option<&str>) -> Option<Self> {
+                let raw = v?;
+                if !no_ctrl(raw) { return None; }
+                parse_uint(raw.trim()).map($t)
+            }
             fn value(&self) -> Option<String> { Some(self.0.to_string()) }
         }
     };
@@ -56,7 +88,11 @@ num_attr!(/// `a=ptime:20`.
 num_attr!(/// `a=maxptime:120`.
     MaxPtime, u32, "maxptime");
 
-fn words(v: Option<&str>) -> impl Iterator<Item = &str> { v.unwrap_or("").split_ascii_whitespace() }
+fn checked_words(v: Option<&str>) -> Option<impl Iterator<Item = &str>> {
+    let raw = v?;
+    if !no_ctrl(raw) { return None; }
+    Some(raw.split_ascii_whitespace())
+}
 
 /// `a=ice-options:trickle renomination`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +100,7 @@ pub struct IceOptions(pub Vec<String>);
 impl IceOptions { pub fn trickle(&self) -> bool { self.0.iter().any(|o| o == "trickle") } }
 impl Attr for IceOptions {
     const NAME: &'static str = "ice-options";
-    fn parse(v: Option<&str>) -> Option<Self> { Some(IceOptions(words(v).map(Into::into).collect())) }
+    fn parse(v: Option<&str>) -> Option<Self> { Some(IceOptions(checked_words(v)?.map(Into::into).collect())) }
     fn value(&self) -> Option<String> { Some(self.0.join(" ")) }
 }
 
@@ -74,7 +110,7 @@ pub struct Group { pub semantics: String, pub mids: Vec<String> }
 impl Attr for Group {
     const NAME: &'static str = "group";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
+        let mut w = checked_words(v)?;
         Some(Group { semantics: w.next()?.into(), mids: w.map(Into::into).collect() })
     }
     fn value(&self) -> Option<String> {
@@ -90,7 +126,7 @@ pub struct MsidSemantic { pub semantics: String, pub ids: Vec<String> }
 impl Attr for MsidSemantic {
     const NAME: &'static str = "msid-semantic";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
+        let mut w = checked_words(v)?;
         Some(MsidSemantic { semantics: w.next()?.into(), ids: w.map(Into::into).collect() })
     }
     fn value(&self) -> Option<String> {
@@ -106,13 +142,27 @@ pub struct Fingerprint { pub algorithm: String, pub bytes: Vec<u8> }
 impl Attr for Fingerprint {
     const NAME: &'static str = "fingerprint";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
+        let mut w = checked_words(v)?;
         let algorithm = w.next()?.to_ascii_lowercase();
         let hex = w.next()?;
+        if w.next().is_some() { return None; }
         let mut bytes = Vec::new();
         for pair in hex.split(':') {
-            if pair.len() != 2 { return None; }
+            if pair.len() != 2 || !pair.bytes().all(|b| b.is_ascii_hexdigit()) || bytes.len() >= 64 {
+                return None;
+            }
             bytes.push(u8::from_str_radix(pair, 16).ok()?);
+        }
+        if bytes.is_empty() { return None; }
+        let expected_len = match algorithm.as_str() {
+            "sha-1" => Some(20),
+            "sha-256" => Some(32),
+            "sha-384" => Some(48),
+            "sha-512" => Some(64),
+            _ => None,
+        };
+        if let Some(len) = expected_len {
+            if bytes.len() != len { return None; }
         }
         Some(Fingerprint { algorithm, bytes })
     }
@@ -132,7 +182,9 @@ pub enum Setup { Active, Passive, Actpass, Holdconn }
 impl Attr for Setup {
     const NAME: &'static str = "setup";
     fn parse(v: Option<&str>) -> Option<Self> {
-        Some(match v?.trim() { "active" => Setup::Active, "passive" => Setup::Passive, "actpass" => Setup::Actpass, "holdconn" => Setup::Holdconn, _ => return None })
+        let raw = v?;
+        if !no_ctrl(raw) { return None; }
+        Some(match raw.trim() { "active" => Setup::Active, "passive" => Setup::Passive, "actpass" => Setup::Actpass, "holdconn" => Setup::Holdconn, _ => return None })
     }
     fn value(&self) -> Option<String> {
         Some(match self { Setup::Active => "active", Setup::Passive => "passive", Setup::Actpass => "actpass", Setup::Holdconn => "holdconn" }.into())
@@ -163,12 +215,24 @@ pub struct Rtpmap { pub pt: u8, pub encoding: String, pub clock: u32, pub channe
 impl Attr for Rtpmap {
     const NAME: &'static str = "rtpmap";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let (pt, rest) = v?.trim().split_once(' ')?;
+        let raw = v?;
+        if !no_ctrl(raw) { return None; }
+        let (pt, rest) = raw.trim().split_once(' ')?;
         let mut p = rest.trim().split('/');
-        Some(Rtpmap {
-            pt: pt.parse().ok()?, encoding: p.next()?.into(), clock: p.next()?.parse().ok()?,
-            channels: match p.next() { Some(c) => Some(c.parse().ok()?), None => None },
-        })
+        let encoding = p.next()?;
+        if !is_token(encoding) { return None; }
+        let clock: u32 = parse_uint(p.next()?)?;
+        if clock == 0 { return None; }
+        let channels = match p.next() {
+            Some(c) => {
+                let ch: u16 = parse_uint(c)?;
+                if ch == 0 { return None; }
+                Some(ch)
+            }
+            None => None,
+        };
+        if p.next().is_some() { return None; }
+        Some(Rtpmap { pt: parse_pt(pt)?, encoding: encoding.into(), clock, channels })
     }
     fn value(&self) -> Option<String> {
         let mut s = format!("{} {}/{}", self.pt, self.encoding, self.clock);
@@ -190,8 +254,10 @@ impl Fmtp {
 impl Attr for Fmtp {
     const NAME: &'static str = "fmtp";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let (pt, rest) = v?.trim().split_once(' ')?;
-        Some(Fmtp { pt: pt.parse().ok()?, params: rest.trim().into() })
+        let raw = v?;
+        if !no_ctrl(raw) { return None; }
+        let (pt, rest) = raw.trim().split_once(' ')?;
+        Some(Fmtp { pt: parse_pt(pt)?, params: rest.trim().into() })
     }
     fn value(&self) -> Option<String> { Some(format!("{} {}", self.pt, self.params)) }
 }
@@ -202,8 +268,8 @@ pub struct RtcpFb { pub pt: Option<u8>, pub kind: String, pub param: Option<Stri
 impl Attr for RtcpFb {
     const NAME: &'static str = "rtcp-fb";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
-        let pt = match w.next()? { "*" => None, p => Some(p.parse().ok()?) };
+        let mut w = checked_words(v)?;
+        let pt = match w.next()? { "*" => None, p => Some(parse_pt(p)?) };
         let kind = w.next()?.into();
         let rest: Vec<&str> = w.collect();
         Some(RtcpFb { pt, kind, param: if rest.is_empty() { None } else { Some(rest.join(" ")) } })
@@ -222,12 +288,14 @@ pub struct Extmap { pub id: u16, pub direction: Option<Direction>, pub uri: Stri
 impl Attr for Extmap {
     const NAME: &'static str = "extmap";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
+        let mut w = checked_words(v)?;
         let head = w.next()?;
         let (id, direction) = match head.split_once('/') { Some((i, d)) => (i, Some(Direction::from_name(d)?)), None => (head, None) };
+        let id: u16 = parse_uint(id)?;
+        if id == 0 || id > 255 { return None; }
         let uri = w.next()?.into();
         let rest: Vec<&str> = w.collect();
-        Some(Extmap { id: id.parse().ok()?, direction, uri, attributes: if rest.is_empty() { None } else { Some(rest.join(" ")) } })
+        Some(Extmap { id, direction, uri, attributes: if rest.is_empty() { None } else { Some(rest.join(" ")) } })
     }
     fn value(&self) -> Option<String> {
         let mut s = self.id.to_string();
@@ -244,9 +312,13 @@ pub struct Ssrc { pub ssrc: u32, pub attribute: String, pub value: Option<String
 impl Attr for Ssrc {
     const NAME: &'static str = "ssrc";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let (id, rest) = v?.trim().split_once(' ')?;
-        let (attribute, value) = match rest.split_once(':') { Some((a, b)) => (a.into(), Some(b.into())), None => (rest.into(), None) };
-        Some(Ssrc { ssrc: id.parse().ok()?, attribute, value })
+        let raw = v?;
+        if !no_ctrl(raw) { return None; }
+        let (id, rest) = raw.trim().split_once(' ')?;
+        let rest = rest.trim_start();
+        let (attribute, value) = match rest.split_once(':') { Some((a, b)) => (a, Some(b)), None => (rest, None) };
+        if !is_token(attribute) { return None; }
+        Some(Ssrc { ssrc: parse_uint(id)?, attribute: attribute.into(), value: value.map(Into::into) })
     }
     fn value(&self) -> Option<String> {
         Some(match &self.value { Some(v) => format!("{} {}:{}", self.ssrc, self.attribute, v), None => format!("{} {}", self.ssrc, self.attribute) })
@@ -259,9 +331,10 @@ pub struct SsrcGroup { pub semantics: String, pub ssrcs: Vec<u32> }
 impl Attr for SsrcGroup {
     const NAME: &'static str = "ssrc-group";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
+        let mut w = checked_words(v)?;
         let semantics = w.next()?.into();
-        let ssrcs = w.map(|s| s.parse().ok()).collect::<Option<Vec<u32>>>()?;
+        let ssrcs = w.map(parse_uint).collect::<Option<Vec<u32>>>()?;
+        if ssrcs.is_empty() { return None; }
         Some(SsrcGroup { semantics, ssrcs })
     }
     fn value(&self) -> Option<String> {
@@ -277,8 +350,11 @@ pub struct Msid { pub stream: String, pub track: Option<String> }
 impl Attr for Msid {
     const NAME: &'static str = "msid";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
-        Some(Msid { stream: w.next()?.into(), track: w.next().map(Into::into) })
+        let mut w = checked_words(v)?;
+        let stream = w.next()?.into();
+        let track = w.next().map(Into::into);
+        if w.next().is_some() { return None; }
+        Some(Msid { stream, track })
     }
     fn value(&self) -> Option<String> {
         Some(match &self.track { Some(t) => format!("{} {}", self.stream, t), None => self.stream.clone() })
@@ -314,7 +390,7 @@ impl Attr for Simulcast {
     const NAME: &'static str = "simulcast";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut s = Simulcast::default();
-        let mut w = words(v);
+        let mut w = checked_words(v)?;
         while let Some(dir) = w.next() {
             let list = streams(w.next()?);
             match dir { "send" => s.send = list, "recv" => s.recv = list, _ => return None }
@@ -336,9 +412,9 @@ impl Attr for Simulcast {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rid { pub id: String, pub send: bool, pub restrictions: Option<String> }
 impl Rid {
-    /// The `pt=` payload types it allows, if it limits them.
+    /// The `pt=` payload types it allows, if it limits them (0..=127).
     pub fn payload_types(&self) -> Vec<u8> {
-        self.restriction("pt").map(|v| v.split(',').filter_map(|p| p.parse().ok()).collect()).unwrap_or_default()
+        self.restriction("pt").map(|v| v.split(',').filter_map(parse_pt).collect()).unwrap_or_default()
     }
     pub fn restriction(&self, key: &str) -> Option<&str> {
         self.restrictions.as_deref()?.split(';').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v)
@@ -347,10 +423,12 @@ impl Rid {
 impl Attr for Rid {
     const NAME: &'static str = "rid";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let mut w = words(v);
+        let mut w = checked_words(v)?;
         let id = w.next()?.into();
         let send = match w.next()? { "send" => true, "recv" => false, _ => return None };
-        Some(Rid { id, send, restrictions: w.next().map(Into::into) })
+        let restrictions = w.next().map(Into::into);
+        if w.next().is_some() { return None; }
+        Some(Rid { id, send, restrictions })
     }
     fn value(&self) -> Option<String> {
         let mut s = format!("{} {}", self.id, if self.send { "send" } else { "recv" });
@@ -365,9 +443,11 @@ pub struct Rtcp { pub port: u16, pub address: Option<String> }
 impl Attr for Rtcp {
     const NAME: &'static str = "rtcp";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let v = v?.trim();
+        let raw = v?;
+        if !no_ctrl(raw) { return None; }
+        let v = raw.trim();
         let (port, rest) = v.split_once(' ').unwrap_or((v, ""));
-        Some(Rtcp { port: port.parse().ok()?, address: if rest.is_empty() { None } else { Some(rest.into()) } })
+        Some(Rtcp { port: parse_uint(port)?, address: if rest.is_empty() { None } else { Some(rest.into()) } })
     }
     fn value(&self) -> Option<String> {
         Some(match &self.address { Some(a) => format!("{} {}", self.port, a), None => self.port.to_string() })
@@ -406,41 +486,92 @@ pub struct Candidate {
 impl Candidate {
     /// From a trickled `candidate:...` string, or an `a=candidate:...` line.
     pub fn parse_line(s: &str) -> Option<Self> {
+        if !no_ctrl(s) { return None; }
         let s = s.trim();
         let s = s.strip_prefix("a=").unwrap_or(s);
         Self::parse(Some(s.strip_prefix("candidate:").unwrap_or(s)))
     }
-    /// The `candidate:...` string an RTCIceCandidate carries.
-    pub fn to_line(&self) -> String { format!("candidate:{}", self.value().unwrap_or_default()) }
+    /// Strict serializer: returns `None` if any token contains whitespace, NUL, or CR/LF.
+    pub fn try_to_line(&self) -> Option<String> {
+        if !is_token(&self.foundation)
+            || !is_token(&self.transport)
+            || !is_token(&self.address)
+            || self.component == 0
+            || self.component > 256
+            || self.priority == 0
+        {
+            return None;
+        }
+        if let Some((a, _)) = &self.related {
+            if !is_token(a) { return None; }
+        }
+        if let Some(t) = &self.tcptype {
+            if !is_token(t) { return None; }
+        }
+        for (k, v) in &self.extensions {
+            if !is_token(k) || !is_token(v) { return None; }
+        }
+        Some(format!("candidate:{}", self.value()?))
+    }
+    /// The `candidate:...` string an RTCIceCandidate carries (strips any CR/LF/NUL).
+    pub fn to_line(&self) -> String { format!("candidate:{}", strip_ctrl(&self.value().unwrap_or_default())) }
 }
 impl Attr for Candidate {
     const NAME: &'static str = "candidate";
     fn parse(v: Option<&str>) -> Option<Self> {
-        let w: Vec<&str> = words(v).collect();
-        if w.len() < 8 || w[6] != "typ" { return None; }
+        let w: Vec<&str> = checked_words(v)?.collect();
+        if w.len() < 8 || w[6] != "typ" || (w.len() - 8) % 2 != 0 { return None; }
+        if w[0].is_empty() || w[0].len() > 32 { return None; }
+        let component: u16 = parse_uint(w[1])?;
+        if component == 0 || component > 256 { return None; }
+        let priority: u32 = parse_uint(w[3])?;
+        if priority == 0 { return None; }
         let mut c = Candidate {
-            foundation: w[0].into(), component: w[1].parse().ok()?, transport: w[2].to_ascii_lowercase(),
-            priority: w[3].parse().ok()?, address: w[4].into(), port: w[5].parse().ok()?,
+            foundation: w[0].into(), component, transport: w[2].to_ascii_lowercase(),
+            priority, address: w[4].into(), port: parse_uint(w[5])?,
             kind: CandidateType::from_str(w[7])?, related: None, tcptype: None, extensions: Vec::new(),
         };
         let mut raddr = None;
         let mut i = 8;
         while i + 1 < w.len() {
             match w[i] {
-                "raddr" => raddr = Some(w[i + 1]),
-                "rport" => { let p = w[i + 1].parse().ok()?; c.related = Some((raddr.unwrap_or("0.0.0.0").into(), p)); }
-                "tcptype" => c.tcptype = Some(w[i + 1].into()),
-                k => c.extensions.push((k.into(), w[i + 1].into())),
+                "raddr" => {
+                    if raddr.is_some() || c.related.is_some() { return None; }
+                    raddr = Some(w[i + 1]);
+                }
+                "rport" => {
+                    let addr = raddr.take()?;
+                    let p = parse_uint(w[i + 1])?;
+                    c.related = Some((addr.into(), p));
+                }
+                "tcptype" => {
+                    if c.tcptype.is_some() { return None; }
+                    c.tcptype = Some(w[i + 1].into());
+                }
+                k => {
+                    if c.extensions.len() >= 32 { return None; }
+                    c.extensions.push((k.into(), w[i + 1].into()));
+                }
             }
             i += 2;
         }
+        if raddr.is_some() { return None; }
         Some(c)
     }
     fn value(&self) -> Option<String> {
-        let mut s = format!("{} {} {} {} {} {} typ {}", self.foundation, self.component, self.transport, self.priority, self.address, self.port, self.kind.as_str());
-        if let Some((a, p)) = &self.related { let _ = write!(s, " raddr {} rport {}", a, p); }
-        if let Some(t) = &self.tcptype { let _ = write!(s, " tcptype {}", t); }
-        for (k, v) in &self.extensions { let _ = write!(s, " {} {}", k, v); }
+        let mut s = format!(
+            "{} {} {} {} {} {} typ {}",
+            strip_ctrl(&self.foundation),
+            self.component,
+            strip_ctrl(&self.transport),
+            self.priority,
+            strip_ctrl(&self.address),
+            self.port,
+            self.kind.as_str()
+        );
+        if let Some((a, p)) = &self.related { let _ = write!(s, " raddr {} rport {}", strip_ctrl(a), p); }
+        if let Some(t) = &self.tcptype { let _ = write!(s, " tcptype {}", strip_ctrl(t)); }
+        for (k, v) in &self.extensions { let _ = write!(s, " {} {}", strip_ctrl(k), strip_ctrl(v)); }
         Some(s)
     }
 }

@@ -33,6 +33,21 @@ const CONSENT_MIN: u64 = 4_000;
 const CONSENT_SPREAD: u64 = 2_000;
 const CONSENT_DISCONNECTED: u64 = 10_000;
 const CONSENT_LOST: u64 = 30_000;
+/// RFC 8445 5.7.1 / DoS amplification caps.
+pub const MAX_LOCAL_CANDIDATES: usize = 64;
+pub const MAX_REMOTE_CANDIDATES: usize = 64;
+pub const MAX_PAIRS: usize = 100;
+pub const MAX_OUT_QUEUE: usize = 512;
+
+fn is_valid_candidate_addr(addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -61,9 +76,10 @@ impl Candidate {
     /// candidates, other components, and mDNS `.local` names (which need a lookup first:
     /// resolve the name and set `address`).
     pub fn from_sdp(c: &sex_sdp::Candidate) -> Option<Candidate> {
-        if c.transport != "udp" { return None; }
+        if c.transport != "udp" || c.component == 0 || c.component > 256 || c.priority == 0 { return None; }
         let ip: IpAddr = c.address.parse().ok()?;
         let address = SocketAddr::new(ip, c.port);
+        if !is_valid_candidate_addr(address) { return None; }
         Some(Candidate {
             kind: c.kind, address, base: address, priority: c.priority, foundation: c.foundation.clone(), component: c.component,
             related: c.related.as_ref().and_then(|(a, p)| Some(SocketAddr::new(a.parse().ok()?, *p))),
@@ -76,12 +92,14 @@ pub fn type_preference(k: Kind) -> u32 {
 }
 /// RFC 8445 5.1.2.1.
 pub fn priority(k: Kind, local_preference: u16, component: u16) -> u32 {
-    (type_preference(k) << 24) | ((local_preference as u32) << 8) | (256 - component.min(256) as u32)
+    let comp = component.clamp(1, 256) as u32;
+    (type_preference(k) << 24) | ((local_preference as u32) << 8) | (256 - comp)
 }
 /// RFC 8445 6.1.2.3: G is the controlling side's candidate priority.
 pub fn pair_priority(g: u32, d: u32) -> u64 {
-    let (g, d) = (g as u64, d as u64);
-    (1 << 32) * g.min(d) + 2 * g.max(d) + (g > d) as u64
+    let (g, d) = (g as u128, d as u128);
+    let p = (1u128 << 32) * g.min(d) + 2 * g.max(d) + (g > d) as u128;
+    p.min(u64::MAX as u128) as u64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,8 +304,10 @@ impl Agent {
             let tid = self.rng.transaction();
             let mut m = Message::request(method::BINDING, tid);
             if let Some(sw) = self.software { m.add_str(attr::SOFTWARE, sw); }
-            let raw = m.encode(None, true);
-            self.out.push_back(Transmit { route: Route::Udp { from: h, to: s }, data: raw.clone() });
+            let Ok(raw) = m.try_encode(None, true) else { continue };
+            if self.out.len() < MAX_OUT_QUEUE {
+                self.out.push_back(Transmit { route: Route::Udp { from: h, to: s }, data: raw.clone() });
+            }
             self.gathers.push(Gather { server: s, base: h, tid, raw, sent: now, rto: GATHER_RTO, tries: 1, done: false });
         }
     }
@@ -299,6 +319,7 @@ impl Agent {
     }
 
     fn add_local(&mut self, now: u64, kind: Kind, address: SocketAddr, base: SocketAddr, related: Option<SocketAddr>, lp: u16, server: &str) -> Option<usize> {
+        if self.locals.len() >= MAX_LOCAL_CANDIDATES { return None; }
         if self.locals.iter().any(|c| c.address == address && c.kind == kind) { return None; }
         let c = Candidate {
             kind, address, base, related, priority: priority(kind, lp, 1),
@@ -316,12 +337,13 @@ impl Agent {
 
     /// A candidate the peer signalled (trickled, or from its description).
     pub fn add_remote_candidate(&mut self, now: u64, c: Candidate) {
-        if c.component != 1 { return; }
+        if c.component != 1 || c.priority == 0 || !is_valid_candidate_addr(c.address) { return; }
         if let Some(r) = self.remotes.iter_mut().find(|r| r.address == c.address) {
             // A peer-reflexive one learned from a check takes the signalled type.
             if r.kind == Kind::PeerReflexive { r.kind = c.kind; r.foundation = c.foundation; }
             return;
         }
+        if self.remotes.len() >= MAX_REMOTE_CANDIDATES { return; }
         self.remotes.push(c);
         let ri = self.remotes.len() - 1;
         for li in 0..self.locals.len() {
@@ -343,6 +365,7 @@ impl Agent {
         let (l, r) = (&self.locals[li], &self.remotes[ri]);
         if l.base.is_ipv4() != r.address.is_ipv4() { return None; }
         if let Some(i) = self.pairs.iter().position(|p| p.local == li && p.remote == ri) { return Some(i); }
+        if self.pairs.len() >= MAX_PAIRS { return None; }
         if l.kind == Kind::Relay {
             let ip = r.address.ip();
             if let Some(ri) = self.relays.iter().position(|x| x.candidate == Some(li)) {
@@ -434,7 +457,11 @@ impl Agent {
 
     fn flush_relay(&mut self, ri: usize) {
         let route = self.relay_route(ri);
-        while let Some(b) = self.relays[ri].client.poll_transmit() { self.out.push_back(Transmit { route, data: b }); }
+        while let Some(b) = self.relays[ri].client.poll_transmit() {
+            if self.out.len() < MAX_OUT_QUEUE {
+                self.out.push_back(Transmit { route, data: b });
+            }
+        }
     }
 
     fn after_relay(&mut self, now: u64, ri: usize) {
@@ -443,7 +470,8 @@ impl Agent {
                 turn::Event::Allocated { relayed, mapped, .. } => {
                     self.relays[ri].done = true;
                     let server = format!("{}", self.relays[ri].client.server());
-                    let li = self.add_local(now, Kind::Relay, relayed, relayed, mapped, 65535 - ri as u16, &server);
+                    let lp = 65535u16.saturating_sub(ri.min(65535) as u16);
+                    let li = self.add_local(now, Kind::Relay, relayed, relayed, mapped, lp, &server);
                     self.relays[ri].candidate = li;
                     // Pairs made by add_local asked for permissions before the
                     // candidate was known: ask now.
@@ -473,12 +501,13 @@ impl Agent {
     }
 
     fn handle_gather(&mut self, now: u64, local: SocketAddr, from: SocketAddr, data: &[u8]) {
+        if stun::check_fingerprint(data) == Some(false) { return; }
         let Ok(m) = Message::decode(data) else { return };
         let Some(gi) = self.gathers.iter().position(|g| g.tid == m.transaction && g.base == local && g.server == from && !g.done) else { return };
         self.gathers[gi].done = true;
         if m.class == Class::Success && !self.relay_only {
             if let Some(mapped) = m.mapped() {
-                if mapped != local {
+                if mapped != local && is_valid_candidate_addr(mapped) {
                     let lp = self.local_preference(local);
                     self.add_local(now, Kind::ServerReflexive, mapped, local, Some(local), lp, &format!("{}", from));
                 }
@@ -490,7 +519,9 @@ impl Agent {
     /// Sends `data` from local candidate `li` to `to`.
     fn send_from(&mut self, li: usize, to: SocketAddr, data: Vec<u8>) {
         if self.locals[li].kind != Kind::Relay {
-            self.out.push_back(Transmit { route: Route::Udp { from: self.locals[li].base, to }, data });
+            if self.out.len() < MAX_OUT_QUEUE {
+                self.out.push_back(Transmit { route: Route::Udp { from: self.locals[li].base, to }, data });
+            }
             return;
         }
         if let Some(ri) = self.relays.iter().position(|r| r.candidate == Some(li)) {
@@ -514,8 +545,9 @@ impl Agent {
         let mut r = m.reply(false);
         r.add_error(code, reason);
         let key = self.local_pwd.clone();
-        let bytes = r.encode(if sign { Some(key.as_bytes()) } else { None }, true);
-        self.send_from(li, to, bytes);
+        if let Ok(bytes) = r.try_encode(if sign { Some(key.as_bytes()) } else { None }, true) {
+            self.send_from(li, to, bytes);
+        }
     }
 
     fn handle_request(&mut self, now: u64, li: usize, from: SocketAddr, raw: &[u8], m: &Message) {
@@ -533,8 +565,13 @@ impl Agent {
             r.add_error(code::UNKNOWN_ATTRIBUTE, "Unknown Attribute");
             let v: Vec<u8> = unknown.iter().flat_map(|t| t.to_be_bytes()).collect();
             r.add(attr::UNKNOWN_ATTRIBUTES, &v);
-            let bytes = r.encode(Some(self.local_pwd.clone().as_bytes()), true);
-            return self.send_from(li, from, bytes);
+            if let Ok(bytes) = r.try_encode(Some(self.local_pwd.clone().as_bytes()), true) {
+                self.send_from(li, from, bytes);
+            }
+            return;
+        }
+        if m.has(attr::ICE_CONTROLLING) && m.has(attr::ICE_CONTROLLED) {
+            return self.reply_error(li, from, m, code::BAD_REQUEST, "Bad Request", true);
         }
         // Role conflicts (RFC 8445 7.3.1.1).
         if let Some(theirs) = m.get_u64(if self.controlling { attr::ICE_CONTROLLING } else { attr::ICE_CONTROLLED }) {
@@ -546,14 +583,17 @@ impl Agent {
         }
         let mut r = m.reply(true);
         r.add_xor_address(attr::XOR_MAPPED_ADDRESS, from);
-        let bytes = r.encode(Some(self.local_pwd.clone().as_bytes()), true);
-        self.send_from(li, from, bytes);
+        if let Ok(bytes) = r.try_encode(Some(self.local_pwd.clone().as_bytes()), true) {
+            self.send_from(li, from, bytes);
+        }
 
         // The sender is a remote candidate; one not signalled yet is peer-reflexive.
+        if !is_valid_candidate_addr(from) { return; }
         let ri = match self.remotes.iter().position(|r| r.address == from) {
             Some(i) => i,
             None => {
-                let prio = m.get_u32(attr::PRIORITY).unwrap_or_else(|| priority(Kind::PeerReflexive, 65535, 1));
+                if self.remotes.len() >= MAX_REMOTE_CANDIDATES { return; }
+                let prio = m.get_u32(attr::PRIORITY).filter(|&p| p > 0).unwrap_or_else(|| priority(Kind::PeerReflexive, 65535, 1));
                 self.remotes.push(Candidate {
                     kind: Kind::PeerReflexive, address: from, base: from, related: None, priority: prio,
                     foundation: format!("{}", self.remotes.len() + 100), component: 1,
@@ -591,6 +631,11 @@ impl Agent {
         let Some(pwd) = self.remote_pwd.clone() else { return };
         if !stun::check_integrity(raw, pwd.as_bytes()) { return; }
         if let Some(i) = self.consent_tids.iter().position(|t| *t == m.transaction) {
+            if let Some(s) = self.selected {
+                if self.pairs[s].local != li || self.remotes[self.pairs[s].remote].address != from {
+                    return;
+                }
+            }
             self.consent_tids.remove(i);
             if m.class == Class::Success {
                 self.consent_ok = now;
@@ -640,7 +685,9 @@ impl Agent {
             }
         }
         self.consent_ok = now;
-        if self.next_consent == u64::MAX { self.next_consent = now + CONSENT_MIN + self.rng.below(CONSENT_SPREAD); }
+        if self.next_consent == u64::MAX {
+            self.next_consent = now.saturating_add(CONSENT_MIN).saturating_add(self.rng.below(CONSENT_SPREAD));
+        }
         self.set_state(State::Connected);
     }
 
@@ -658,7 +705,7 @@ impl Agent {
         } else {
             m.add_u64(attr::ICE_CONTROLLED, self.tie_breaker);
         }
-        (tid, m.encode(Some(rp.as_bytes()), true))
+        (tid, m.try_encode(Some(rp.as_bytes()), true).unwrap_or_default())
     }
 
     fn start_check(&mut self, now: u64, pi: usize, nominate: bool) {
@@ -689,12 +736,14 @@ impl Agent {
         if !self.started || matches!(self.state, State::Failed | State::Closed) { return; }
         // Gathering retransmissions.
         for g in self.gathers.iter_mut().filter(|g| !g.done) {
-            if now >= g.sent + g.rto {
+            if now >= g.sent.saturating_add(g.rto) {
                 if g.tries >= GATHER_TRIES { g.done = true; continue; }
                 g.tries += 1;
                 g.sent = now;
-                g.rto *= 2;
-                self.out.push_back(Transmit { route: Route::Udp { from: g.base, to: g.server }, data: g.raw.clone() });
+                g.rto = g.rto.saturating_mul(2).min(16_000);
+                if self.out.len() < MAX_OUT_QUEUE {
+                    self.out.push_back(Transmit { route: Route::Udp { from: g.base, to: g.server }, data: g.raw.clone() });
+                }
             }
         }
         for ri in 0..self.relays.len() {
@@ -706,11 +755,11 @@ impl Agent {
         // Check retransmissions.
         let mut resend = Vec::new();
         for (i, p) in self.pairs.iter_mut().enumerate() {
-            if p.state == PairState::InProgress && now >= p.sent + p.rto {
+            if p.state == PairState::InProgress && now >= p.sent.saturating_add(p.rto) {
                 if p.tries >= CHECK_TRIES { p.state = PairState::Failed; continue; }
                 p.tries += 1;
                 p.sent = now;
-                p.rto = (p.rto * 2).min(3_000);
+                p.rto = p.rto.saturating_mul(2).min(3_000);
                 resend.push(i);
             }
         }
@@ -731,7 +780,7 @@ impl Agent {
                 // nominated pair).
                 let nominate = self.controlling && self.selected.is_none() && self.remote_lite;
                 self.start_check(now, i, nominate);
-                self.next_pace = now + PACE;
+                self.next_pace = now.saturating_add(PACE);
             }
         }
 
@@ -742,7 +791,7 @@ impl Agent {
                 if let Some(b) = best {
                     let bp = self.pair_prio(&self.pairs[b]);
                     let better_pending = self.pairs.iter().any(|p| matches!(p.state, PairState::Waiting | PairState::InProgress) && self.pair_prio(p) > bp);
-                    if !better_pending || now >= first + NOMINATION_WAIT { self.start_check(now, b, true); }
+                    if !better_pending || now >= first.saturating_add(NOMINATION_WAIT) { self.start_check(now, b, true); }
                 }
             }
         }
@@ -757,7 +806,7 @@ impl Agent {
                     let (li, to) = (self.pairs[s].local, self.remotes[self.pairs[s].remote].address);
                     self.send_from(li, to, raw);
                 }
-                self.next_consent = now + CONSENT_MIN + self.rng.below(CONSENT_SPREAD);
+                self.next_consent = now.saturating_add(CONSENT_MIN).saturating_add(self.rng.below(CONSENT_SPREAD));
             }
             let quiet = now.saturating_sub(self.consent_ok);
             if quiet >= CONSENT_LOST { self.set_state(State::Failed); return; }
@@ -773,18 +822,18 @@ impl Agent {
         if !self.started || matches!(self.state, State::Failed | State::Closed) { return None; }
         let mut t: Option<u64> = None;
         let mut at = |x: u64| t = Some(t.map_or(x, |y: u64| y.min(x)));
-        for g in self.gathers.iter().filter(|g| !g.done) { at(g.sent + g.rto); }
+        for g in self.gathers.iter().filter(|g| !g.done) { at(g.sent.saturating_add(g.rto)); }
         for r in &self.relays { if let Some(x) = r.client.poll_timeout() { at(x); } }
         for p in self.pairs.iter() {
-            if p.state == PairState::InProgress { at(p.sent + p.rto); }
+            if p.state == PairState::InProgress { at(p.sent.saturating_add(p.rto)); }
             if p.state == PairState::Waiting && self.remote_pwd.is_some() { at(self.next_pace); }
         }
         if self.controlling && self.selected.is_none() {
-            if let Some(f) = self.first_success { at(f + NOMINATION_WAIT); at(self.next_pace); }
+            if let Some(f) = self.first_success { at(f.saturating_add(NOMINATION_WAIT)); at(self.next_pace); }
         }
         if self.selected.is_some() {
             at(self.next_consent);
-            at(self.consent_ok + if self.state == State::Connected { CONSENT_DISCONNECTED } else { CONSENT_LOST });
+            at(self.consent_ok.saturating_add(if self.state == State::Connected { CONSENT_DISCONNECTED } else { CONSENT_LOST }));
         }
         t
     }

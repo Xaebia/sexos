@@ -119,7 +119,7 @@ impl BandwidthEstimator {
         if span < 100_000.0 {
             return None;
         }
-        let bytes: usize = self.acked.iter().map(|x| x.1).sum();
+        let bytes: usize = self.acked.iter().fold(0usize, |acc, x| acc.saturating_add(x.1));
         Some(bytes as f64 * 8.0 * 1e6 / span)
     }
 
@@ -148,7 +148,9 @@ impl BandwidthEstimator {
             sent.acked = true;
             let sent = *sent;
             self.acked.push_back((at, sent.size));
-            while self.acked.front().map_or(false, |f| f.0 < at.saturating_sub(500_000)) {
+            while self.acked.len() > 10_000
+                || self.acked.front().map_or(false, |f| f.0 < at.saturating_sub(500_000))
+            {
                 self.acked.pop_front();
             }
             self.on_arrival(sent.send_us, at, now_us);
@@ -182,8 +184,14 @@ impl BandwidthEstimator {
 
     /// Add one inter-group delay variation (ms) and classify the trend.
     fn trendline(&mut self, delta_ms: f64, arrival_us: i64) {
+        if !delta_ms.is_finite() {
+            return;
+        }
         let first = *self.first_arrival.get_or_insert(arrival_us);
         let t_ms = (arrival_us as f64 - first as f64) / 1000.0;
+        if !t_ms.is_finite() {
+            return;
+        }
         self.num_deltas = (self.num_deltas + 1).min(1000);
         self.acc_delay += delta_ms;
         self.smoothed = 0.9 * self.smoothed + 0.1 * self.acc_delay;
@@ -278,10 +286,16 @@ impl BandwidthEstimator {
                 self.last_change_us = Some(now_us);
             }
         }
+        if !self.delay_bps.is_finite() {
+            self.delay_bps = self.min_bps as f64;
+        }
         self.delay_bps = self.delay_bps.clamp(self.min_bps as f64, self.max_bps as f64);
     }
 
     fn update_loss(&mut self, loss: f64, now_us: i64) {
+        if !loss.is_finite() {
+            return;
+        }
         self.last_loss = loss;
         if now_us.saturating_sub(self.last_loss_change_us) < 200_000 {
             return;
@@ -291,6 +305,9 @@ impl BandwidthEstimator {
             self.loss_bps = (self.loss_bps * 1.05).max(self.delay_bps.min(self.loss_bps));
         } else if loss > 0.10 {
             self.loss_bps *= 1.0 - 0.5 * loss;
+        }
+        if !self.loss_bps.is_finite() {
+            self.loss_bps = self.min_bps as f64;
         }
         self.loss_bps = self.loss_bps.clamp(self.min_bps as f64, self.max_bps as f64);
     }

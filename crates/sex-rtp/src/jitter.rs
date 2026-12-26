@@ -27,6 +27,11 @@ impl JitterConfig {
     }
 }
 
+/// Hard cap on tracked missing-sequence entries so sparse-seq floods cannot OOM NACK state.
+pub const MAX_MISSING_NACKS: usize = 1024;
+/// Hard cap on buffered payload bytes across the jitter buffer (16 MiB).
+pub const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
 struct Missing {
     last_nack: Option<u64>,
     tries: u32,
@@ -36,6 +41,7 @@ pub struct JitterBuffer {
     cfg: JitterConfig,
     unwrap: SeqUnwrapper,
     packets: BTreeMap<u64, (Packet, u64)>,
+    buffered_bytes: usize,
     next: Option<u64>,
     delivered: bool,
     missing: BTreeMap<u64, Missing>,
@@ -52,6 +58,7 @@ impl JitterBuffer {
             cfg,
             unwrap: SeqUnwrapper::default(),
             packets: BTreeMap::new(),
+            buffered_bytes: 0,
             next: None,
             delivered: false,
             missing: BTreeMap::new(),
@@ -61,15 +68,26 @@ impl JitterBuffer {
         }
     }
 
+    fn insert_missing(&mut self, seq: u64) {
+        self.missing.insert(seq, Missing { last_nack: None, tries: 0 });
+        while self.missing.len() > MAX_MISSING_NACKS {
+            self.missing.pop_first();
+        }
+    }
+
     pub fn push(&mut self, p: Packet, now_ms: u64) {
+        if p.payload.len() > MAX_BUFFER_BYTES {
+            self.late_packets = self.late_packets.saturating_add(1);
+            return;
+        }
         let s = self.unwrap.unwrap(p.seq);
         let mut next = *self.next.get_or_insert(s);
         if s < next && !self.delivered && next - s < 512 {
             // Before the first frame goes out, the stream starts at the lowest seen.
             if self.cfg.max_nacks > 0 {
-                for m in s + 1..next {
+                for m in s.saturating_add(1)..next {
                     if !self.packets.contains_key(&m) {
-                        self.missing.insert(m, Missing { last_nack: None, tries: 0 });
+                        self.insert_missing(m);
                     }
                 }
             }
@@ -77,19 +95,21 @@ impl JitterBuffer {
             next = s;
         }
         if s < next || self.packets.contains_key(&s) {
-            self.late_packets += 1;
+            self.late_packets = self.late_packets.saturating_add(1);
             return;
         }
         let top = self.packets.keys().next_back().copied().map_or(next, |t| t.saturating_add(1)).max(next);
         if self.cfg.max_nacks > 0 && s > top {
             for m in top..s.min(top.saturating_add(512)) {
-                self.missing.insert(m, Missing { last_nack: None, tries: 0 });
+                self.insert_missing(m);
             }
         }
         self.missing.remove(&s);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(p.payload.len());
         self.packets.insert(s, (p, now_ms));
-        while self.packets.len() > self.cfg.capacity {
-            let (k, _) = self.packets.pop_first().unwrap();
+        while self.packets.len() > self.cfg.capacity || self.buffered_bytes > MAX_BUFFER_BYTES {
+            let Some((k, (evicted, _))) = self.packets.pop_first() else { break };
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(evicted.payload.len());
             let new_next = k.saturating_add(1);
             self.next = Some(new_next);
             self.missing = self.missing.split_off(&new_next);
@@ -102,7 +122,8 @@ impl JitterBuffer {
             let n = self.next?;
             if self.cfg.frame_per_packet {
                 if let Some((p, _)) = self.packets.remove(&n) {
-                    self.next = Some(n + 1);
+                    self.buffered_bytes = self.buffered_bytes.saturating_sub(p.payload.len());
+                    self.next = Some(n.saturating_add(1));
                     self.delivered = true;
                     return Some(alloc::vec![p]);
                 }
@@ -114,11 +135,17 @@ impl JitterBuffer {
                         end = Some(k);
                         break;
                     }
-                    k += 1;
+                    let Some(next_k) = k.checked_add(1) else { break };
+                    k = next_k;
                 }
                 if let Some(e) = end {
-                    let v = (n..=e).map(|k| self.packets.remove(&k).unwrap().0).collect();
-                    self.next = Some(e + 1);
+                    let mut v = Vec::new();
+                    for k in n..=e {
+                        let (p, _) = self.packets.remove(&k).unwrap();
+                        self.buffered_bytes = self.buffered_bytes.saturating_sub(p.payload.len());
+                        v.push(p);
+                    }
+                    self.next = Some(e.saturating_add(1));
                     self.delivered = true;
                     return Some(v);
                 }
@@ -134,9 +161,9 @@ impl JitterBuffer {
 
     /// Drop the broken frame at the head: everything up to its marker.
     fn skip_frame(&mut self, n: u64) {
-        let first = *self.packets.keys().next().unwrap();
+        let Some(&first) = self.packets.keys().next() else { return };
         let target_next = if self.cfg.frame_per_packet {
-            first
+            Some(first)
         } else {
             // Through the broken frame's marker; without one, all we have of it.
             let e = self
@@ -145,14 +172,25 @@ impl JitterBuffer {
                 .find(|(_, v)| v.0.marker)
                 .map(|(k, _)| *k)
                 .unwrap_or(*self.packets.keys().next_back().unwrap());
-            e.saturating_add(1)
+            e.checked_add(1)
         };
-        let keep = self.packets.split_off(&target_next);
-        self.packets = keep;
-        self.missing = self.missing.split_off(&target_next);
-        self.next = Some(target_next.max(n));
+        match target_next {
+            Some(t) => {
+                let keep = self.packets.split_off(&t);
+                self.packets = keep;
+                self.buffered_bytes = self.packets.values().map(|(p, _)| p.payload.len()).sum();
+                self.missing = self.missing.split_off(&t);
+                self.next = Some(t.max(n));
+            }
+            None => {
+                self.packets.clear();
+                self.buffered_bytes = 0;
+                self.missing.clear();
+                self.next = Some(u64::MAX);
+            }
+        }
         self.delivered = true;
-        self.lost_frames += 1;
+        self.lost_frames = self.lost_frames.saturating_add(1);
     }
 
     /// Sequence numbers to NACK now.

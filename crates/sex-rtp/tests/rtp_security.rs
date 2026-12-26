@@ -323,3 +323,197 @@ fn jitter_buffer_and_bwe_boundary_hardening() {
     bwe.on_feedback(&fb, 1_000);
     assert!(bwe.target_bps() >= 500_000);
 }
+
+#[test]
+fn seq_unwrapper_i16_min_and_wraparound_safe() {
+    let mut u = sex_rtp::SeqUnwrapper::default();
+    let base = u.unwrap(0);
+    assert_eq!(base, 0x1_0000);
+    // Exact 0x8000 delta produces i16::MIN (-32768); must never panic or wrap under 0.
+    let half = u.peek(0x8000);
+    assert_eq!(half, 0x1_0000 - 32768);
+    // Advance across multiple 16-bit wraps monotonically.
+    let mut prev = base;
+    for step in 1..=200_000u32 {
+        let seq = (step * 1000) as u16;
+        let ext = u.unwrap(seq);
+        assert!(ext > prev);
+        prev = ext;
+    }
+}
+
+#[test]
+fn rtp_extension_fanout_and_rtcp_amplification_blocked() {
+    // 65 one-byte extensions (130 bytes -> 33 words) must exceed MAX_EXTENSIONS and be rejected.
+    let mut pkt = vec![0x90, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0xbe, 0xde, 0x00, 33];
+    for _ in 0..65 {
+        pkt.extend_from_slice(&[0x10, 0xaa]); // id=1, len=1
+    }
+    pkt.extend_from_slice(&[0, 0]);
+    assert_eq!(Packet::parse(&pkt), Err(Error::Malformed));
+
+    // Empty compound RTCP must be rejected.
+    assert_eq!(Rtcp::parse_compound(&[]), Err(Error::Malformed));
+
+    // 65 tiny 4-byte RTCP packets (len=0 words each) must exceed MAX_COMPOUND_PACKETS.
+    let mut flood = Vec::new();
+    for _ in 0..65 {
+        flood.extend_from_slice(&[0x80, 204, 0x00, 0x00]);
+    }
+    assert_eq!(Rtcp::parse_compound(&flood), Err(Error::Malformed));
+
+    // TWCC 34-byte amplification bomb: count=65535 with 9 all-lost run-length chunks.
+    let mut twcc_bomb = vec![
+        0x8f, 205, 0x00, 0x09, // 40 bytes total -> 36-byte body (16 header + 20 chunks)
+        0, 0, 0, 1, 0, 0, 0, 2,
+        0, 1, 0xff, 0xff, // base_seq=1, count=65535 > MAX_TWCC_PACKETS
+        0, 0, 0, 0,
+    ];
+    for _ in 0..10 {
+        twcc_bomb.extend_from_slice(&[0x1f, 0xff]);
+    }
+    assert_eq!(Rtcp::parse_compound(&twcc_bomb), Err(Error::Malformed));
+
+    // TWCC run-length chunk claiming 8191 large deltas (s=2) on a 20-byte body fails immediately.
+    let twcc_trunc_deltas = [
+        0x8f, 205, 0x00, 0x05,
+        0, 0, 0, 1, 0, 0, 0, 2,
+        0, 1, 0x10, 0x00, // count=4096
+        0, 0, 0, 0,
+        0x5f, 0xff, 0x00, 0x00, // s=2 (large delta), run=8191, but only 2 bytes left
+    ];
+    assert_eq!(Rtcp::parse_compound(&twcc_trunc_deltas), Err(Error::Malformed));
+
+    // TWCC invalid symbol s=3 in run-length chunk fails immediately.
+    let twcc_bad_sym = [
+        0x8f, 205, 0x00, 0x05,
+        0, 0, 0, 1, 0, 0, 0, 2,
+        0, 1, 0x00, 0x04,
+        0, 0, 0, 0,
+        0x60, 0x04, 0x00, 0x00, // s=3, n=4
+    ];
+    assert_eq!(Rtcp::parse_compound(&twcc_bad_sym), Err(Error::Malformed));
+
+    // PLI with trailing FCI bytes and REMB with trailing bytes must be rejected.
+    let pli_trailing = [0x81, 206, 0x00, 0x03, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0];
+    assert_eq!(Rtcp::parse_compound(&pli_trailing), Err(Error::Malformed));
+    let remb_trailing = [
+        0x8f, 206, 0x00, 0x05,
+        0, 0, 0, 1, 0, 0, 0, 0,
+        b'R', b'E', b'M', b'B',
+        0, 0, 0, 1, // n=0 SSRCs, yet 4 extra bytes follow
+        0, 0, 0, 0,
+    ];
+    assert_eq!(Rtcp::parse_compound(&remb_trailing), Err(Error::Malformed));
+
+    // SDES with P=1 trimming inside the 32-bit chunk boundary must be rejected.
+    let sdes_trunc_pad = [0xa1, 202, 0x00, 0x02, 0, 0, 0, 1, 0, 0, 0, 3]; // d.len()=5, END at 4, aligned next=8 > 5
+    assert_eq!(Rtcp::parse_compound(&sdes_trunc_pad), Err(Error::Malformed));
+
+    // SDES CNAME > 255 bytes, BYE reason > 255 bytes, and out-of-range TWCC fields rejected atomically.
+    let mut buf = vec![0xde, 0xad];
+    assert_eq!(Rtcp::Sdes(vec![(1, "a".repeat(256))]).try_write(&mut buf), Err(Error::TooLarge));
+    assert_eq!(buf, vec![0xde, 0xad]);
+    assert_eq!(Rtcp::Bye { ssrcs: vec![1], reason: Some("b".repeat(256)) }.try_write(&mut buf), Err(Error::TooLarge));
+    assert_eq!(buf, vec![0xde, 0xad]);
+    let bad_twcc = Rtcp::TransportCc(TransportCc {
+        sender_ssrc: 1, media_ssrc: 2, base_seq: 0, reference_time: 0x0100_0000, fb_count: 0, deltas: vec![Some(1)],
+    });
+    assert_eq!(bad_twcc.try_write(&mut buf), Err(Error::Malformed));
+    let bad_delta_twcc = Rtcp::TransportCc(TransportCc {
+        sender_ssrc: 1, media_ssrc: 2, base_seq: 0, reference_time: 0, fb_count: 0, deltas: vec![Some(100_000)],
+    });
+    assert_eq!(bad_delta_twcc.try_write(&mut buf), Err(Error::Malformed));
+}
+
+#[test]
+fn twcc_recorder_epoch_timestamps_roundtrip_cleanly() {
+    let mut rec = TwccRecorder::default();
+    let epoch_us = 1_700_000_000_000_000u64;
+    rec.record(10, epoch_us);
+    rec.record(11, epoch_us + 2_500);
+    rec.record(12, epoch_us + 5_000);
+    let fb = rec.feedback(1, 2).unwrap();
+    let raw = Rtcp::try_compound(&[Rtcp::TransportCc(fb.clone())]).unwrap();
+    let parsed = Rtcp::parse_compound(&raw).unwrap();
+    assert_eq!(parsed, vec![Rtcp::TransportCc(fb)]);
+}
+
+#[test]
+fn jitter_sparse_nack_bomb_and_codec_malformed_fua_vp9() {
+    // Sparse seq bomb: 2048 packets spaced by 512 must NOT allocate >1M missing entries.
+    let mut jb = JitterBuffer::new(JitterConfig::video());
+    for i in 0..2048u32 {
+        jb.push(Packet { seq: (i * 512) as u16, ..Default::default() }, i as u64);
+    }
+    assert!(jb.nacks(10_000).len() <= sex_rtp::jitter::MAX_MISSING_NACKS);
+
+    // Payload byte cap: pushing >16 MiB of huge payloads must stay bounded without OOM.
+    let mut jb_bytes = JitterBuffer::new(JitterConfig::video());
+    for i in 0..300u16 {
+        jb_bytes.push(Packet { seq: i, payload: vec![0u8; 100_000], ..Default::default() }, i as u64);
+    }
+    assert!(jb_bytes.pop(10_000).is_none());
+
+    // VP9 flexible mode: >3 P_DIFF reference octets (all with N=1) must return None.
+    let bad_vp9 = [0x50, 0x03, 0x03, 0x03, 0x02, 0xaa]; // F=1, P=1, 4 P_DIFF octets
+    assert_eq!(sex_rtp::codec::vp9_descriptor(&bad_vp9), None);
+
+    // H.264 FU-A with S=1 and E=1 simultaneously must be rejected; mismatched NAL type drops FU.
+    let mut h264 = H264::default();
+    assert!(h264.push(&[0x7c, 0xc5, 0x11, 0x22], true).is_none());
+    assert!(h264.push(&[0x7c, 0x85, 0x11], false).is_none()); // S=1, type=5
+    assert!(h264.push(&[0x7c, 0x41, 0x22], true).is_none()); // E=1, type=1 (mismatch!)
+
+    // H.264 1-byte NAL with mtu=0 must not be silently dropped.
+    let mut tx = H264::default();
+    let pkts = tx.packetize(&[0, 0, 0, 1, 0x65], 0);
+    assert_eq!(pkts, vec![vec![0x65]]);
+}
+
+#[test]
+fn hostile_rtp_rtcp_codec_fuzz_sweep_zero_panics() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut jb = JitterBuffer::new(JitterConfig::video());
+    let mut bwe = BandwidthEstimator::new(300_000, 50_000, 2_000_000);
+    let mut vp8 = Vp8::default();
+    let mut vp9 = Vp9::default();
+    let mut h264 = H264::default();
+
+    for iter in 0..2500u64 {
+        let len = (next_u64() % 160) as usize;
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = next_u64() as u8;
+        }
+        // Force valid RTP/RTCP version bits on half the samples to reach deep parser branches.
+        if !buf.is_empty() && iter % 2 == 0 {
+            buf[0] = (buf[0] & 0x3f) | 0x80;
+        }
+        if let Ok(p) = Packet::parse(&buf) {
+            let _ = p.try_write();
+            jb.push(p, iter);
+            let _ = jb.pop(iter);
+        }
+        if let Ok(list) = Rtcp::parse_compound(&buf) {
+            let _ = Rtcp::try_compound(&list);
+            for item in &list {
+                if let Rtcp::TransportCc(twcc) = item {
+                    bwe.on_feedback(twcc, (iter as i64) * 1000);
+                }
+            }
+        }
+        let marker = iter % 3 == 0;
+        let _ = sex_rtp::codec::vp8_descriptor(&buf);
+        let _ = sex_rtp::codec::vp9_descriptor(&buf);
+        let _ = vp8.push_timestamped(&buf, (iter as u32).wrapping_mul(3000), marker);
+        let _ = vp9.push_timestamped(&buf, (iter as u32).wrapping_mul(3000), marker);
+        let _ = h264.push_timestamped(&buf, (iter as u32).wrapping_mul(3000), marker);
+    }
+}
