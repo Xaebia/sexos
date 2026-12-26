@@ -186,6 +186,12 @@ fn domain_matches(host: &str, d: &str) -> bool {
 /// High bit in `Slot::val` / `StrEntry::val` indicates `val & !MULTI_BIT` indexes `overflow`.
 const MULTI_BIT: u32 = 0x8000_0000;
 
+/// Hard ingestion bounds so hostile filter lists cannot trigger OOM or `u32` truncation.
+const MAX_FILTER_LINE_BYTES: usize = 16 * 1024;
+const MAX_NETWORK_RULES: usize = 1_000_000;
+const MAX_COSMETIC_RULES: usize = 1_000_000;
+const MAX_TEXT_ARENA_BYTES: usize = 64 * 1024 * 1024;
+
 /// Byte span inside a contiguous `String` arena.
 #[derive(Clone, Copy, Default)]
 struct Span {
@@ -343,7 +349,8 @@ impl StrIdMap {
                 if e.key.slice(&self.keys) == key {
                     if e.val & MULTI_BIT == 0 {
                         if e.val == id { return; }
-                        let oidx = self.overflow.len() as u32;
+                        let Ok(oidx) = u32::try_from(self.overflow.len()) else { return };
+                        if oidx & MULTI_BIT != 0 { return; }
                         self.overflow.push(vec![e.val, id]);
                         e.val = MULTI_BIT | oidx;
                     } else {
@@ -465,7 +472,8 @@ impl TokenMap {
             if s.key == key {
                 if s.val & MULTI_BIT == 0 {
                     if s.val == id { return; }
-                    let oidx = self.overflow.len() as u32;
+                    let Ok(oidx) = u32::try_from(self.overflow.len()) else { return };
+                    if oidx & MULTI_BIT != 0 { return; }
                     self.overflow.push(vec![s.val, id]);
                     self.slots[idx].val = MULTI_BIT | oidx;
                 } else {
@@ -532,7 +540,8 @@ impl TokenMap {
                     0 => continue,
                     1 => list[0],
                     _ => {
-                        let oidx = self.overflow.len() as u32;
+                        let Ok(oidx) = u32::try_from(self.overflow.len()) else { continue };
+                        if oidx & MULTI_BIT != 0 { continue; }
                         self.overflow.push(list);
                         MULTI_BIT | oidx
                     }
@@ -627,11 +636,35 @@ impl Engine {
     pub fn add_filter(&mut self, line: &str) -> bool {
         let line = line.trim();
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') { return false; }
-        // Hosts file lines: `0.0.0.0 tracker.example`.
-        if let Some(host) = line.strip_prefix("0.0.0.0 ").or_else(|| line.strip_prefix("127.0.0.1 ")) {
+        if line.len() > MAX_FILTER_LINE_BYTES {
+            self.counts.skipped += 1;
+            return false;
+        }
+        // Hosts file lines: `0.0.0.0 tracker.example` or `127.0.0.1\ttracker.example`.
+        if let Some(host) = line
+            .strip_prefix("0.0.0.0")
+            .or_else(|| line.strip_prefix("127.0.0.1"))
+            .filter(|rest| rest.starts_with([' ', '\t']))
+        {
             let host = host.split('#').next().unwrap_or("").trim();
-            if host.is_empty() || host.contains(char::is_whitespace) || host == "localhost" || host == "0.0.0.0" { return false; }
-            let mut f = String::from("||");
+            if host.is_empty()
+                || host == "."
+                || host == "localhost"
+                || host == "localhost.localdomain"
+                || host == "broadcasthost"
+                || host == "0.0.0.0"
+                || host == "127.0.0.1"
+                || host.contains(|c: char| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '*' | '^' | '|' | '$' | '/' | '\\' | '@' | '?' | '#' | ':')
+                })
+            {
+                self.counts.skipped += 1;
+                return false;
+            }
+            let mut f = String::with_capacity(host.len() + 3);
+            f.push_str("||");
             f.push_str(host);
             f.push('^');
             return self.add_filter(&f);
@@ -644,10 +677,14 @@ impl Engine {
         ok
     }
 
-    fn keep_text(&mut self, text: &str) -> u32 {
+    fn keep_text(&mut self, text: &str) -> Option<u32> {
+        let new_len = self.texts.len().checked_add(text.len())?;
+        if new_len > MAX_TEXT_ARENA_BYTES { return None; }
+        let end = u32::try_from(new_len).ok()?;
+        let id = u32::try_from(self.text_ends.len()).ok()?;
         self.texts.push_str(text);
-        self.text_ends.push(self.texts.len() as u32);
-        self.text_ends.len() as u32 - 1
+        self.text_ends.push(end);
+        Some(id)
     }
 
     /// The text of the filter a [`Verdict`] names.
@@ -656,7 +693,7 @@ impl Engine {
         let i = net.text as usize;
         let Some(&end) = self.text_ends.get(i) else { return "" };
         let start = if i == 0 { 0 } else { self.text_ends[i - 1] as usize };
-        &self.texts[start..end as usize]
+        self.texts.get(start..end as usize).unwrap_or("")
     }
 
     fn add_network(&mut self, line: &str) -> bool {
@@ -704,8 +741,16 @@ impl Engine {
                 match (key, neg) {
                     ("third-party" | "3p", false) | ("first-party" | "1p", true) => f.third = Some(true),
                     ("third-party" | "3p", true) | ("first-party" | "1p", false) => f.third = Some(false),
-                    ("domain" | "from", false) => f.domains = Domains::parse(value.unwrap_or(""), '|'),
-                    ("to", false) => f.to = Domains::parse(value.unwrap_or(""), '|'),
+                    ("domain" | "from", false) => {
+                        let parsed = Domains::parse(value.unwrap_or(""), '|');
+                        if parsed.is_empty() { return false; }
+                        f.domains = parsed;
+                    }
+                    ("to", false) => {
+                        let parsed = Domains::parse(value.unwrap_or(""), '|');
+                        if parsed.is_empty() { return false; }
+                        f.to = parsed;
+                    }
                     ("match-case", false) => f.match_case = true,
                     ("important", false) => f.important = true,
                     ("elemhide" | "ehide", false) if exception => f.elemhide = true,
@@ -745,7 +790,7 @@ impl Engine {
         if let Some(p) = pattern.strip_suffix('|') { f.end_anchor = true; pattern = p; }
         let pattern = if f.host_anchor || f.start_anchor { pattern } else { pattern.trim_start_matches('*') };
         let pattern = if f.end_anchor { pattern } else { pattern.trim_end_matches('*') };
-        if pattern.is_empty() && f.domains.is_empty() && f.to.is_empty() && f.third.is_none() && !(f.elemhide || f.generichide) { return false; }
+        if pattern.bytes().all(|b| b == b'*') && f.domains.is_empty() && f.to.is_empty() && f.third.is_none() && !(f.elemhide || f.generichide) { return false; }
         // Suppress rules already cancelled by a previously applied `$badfilter`.
         if !self.applied_badfilters.is_empty() && self.applied_badfilters.contains(line) {
             return true;
@@ -790,7 +835,10 @@ impl Engine {
         {
             f.mode = MatchMode::PureSubstr;
         }
-        let id = self.nets.len() as u32;
+        if self.nets.len() >= MAX_NETWORK_RULES { return false; }
+        let Ok(id) = u32::try_from(self.nets.len()) else { return false };
+        if id & MULTI_BIT != 0 { return false; }
+        let Some(text_id) = self.keep_text(line) else { return false };
         if is_doc_exc {
             self.has_doc_exceptions = true;
             match doc_token {
@@ -805,7 +853,7 @@ impl Engine {
                 None => self.untokened.push(id),
             }
         }
-        f.text = self.keep_text(line);
+        f.text = text_id;
         self.nets.push(f);
         self.counts.network += 1;
         true
@@ -873,35 +921,40 @@ impl Engine {
         let has_domain_text = !domains.trim().is_empty();
         let domains = Domains::parse(domains, ',');
         if has_domain_text && domains.is_empty() { return false; }
-        self.counts.cosmetic += 1;
+        if self.counts.cosmetic >= MAX_COSMETIC_RULES { return false; }
         if domains.is_empty() {
             if exception {
                 self.generic_off.insert(selector);
+                self.counts.cosmetic += 1;
                 return true;
             }
-            let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return true };
-            match selector_key(selector) {
-                Some(key) => {
-                    let sel_id = self.generic_spans.len() as u32;
-                    self.generic_spans.push(span);
-                    if key.as_bytes()[0] == b'.' {
-                        self.generic_by_class.insert(&key[1..], sel_id);
-                    } else {
-                        self.generic_by_id.insert(&key[1..], sel_id);
-                    }
+            if let Some(key) = selector_key(selector) {
+                let Ok(sel_id) = u32::try_from(self.generic_spans.len()) else { return false };
+                if sel_id & MULTI_BIT != 0 { return false; }
+                let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
+                self.generic_spans.push(span);
+                if key.as_bytes()[0] == b'.' {
+                    self.generic_by_class.insert(&key[1..], sel_id);
+                } else {
+                    self.generic_by_id.insert(&key[1..], sel_id);
                 }
-                None => self.generic_always.push(span),
+            } else {
+                let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
+                self.generic_always.push(span);
             }
+            self.counts.cosmetic += 1;
             return true;
         }
-        let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return true };
-        let id = self.specific.len() as u32;
+        let Ok(id) = u32::try_from(self.specific.len()) else { return false };
+        if id & MULTI_BIT != 0 { return false; }
+        let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
         if domains.on.is_empty() { self.specific_negated.push(id); }
         for d in &domains.on {
             if d.ends_with(".*") { self.has_specific_entity = true; }
             self.specific_by_domain.insert(d, id);
         }
         self.specific.push(Specific { domains, selector: span, exception });
+        self.counts.cosmetic += 1;
         true
     }
 
@@ -1230,7 +1283,9 @@ fn plain_selector(s: &str) -> bool {
     while let Some(rel) = s[i..].find(':') {
         let pos = i + rel;
         let tail = &s[pos..];
-        if EXTENDED.iter().any(|e| tail.starts_with(e)) {
+        if EXTENDED.iter().any(|e| {
+            tail.len() >= e.len() && tail.as_bytes()[..e.len()].eq_ignore_ascii_case(e.as_bytes())
+        }) {
             return false;
         }
         i = pos + 1;
@@ -1247,9 +1302,19 @@ fn selector_key(s: &str) -> Option<&str> {
     while i < b.len() {
         match b[i] {
             b'[' | b'(' => depth += 1,
-            b']' | b')' => depth -= 1,
+            b']' | b')' => {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
             b'\\' => i += 1,
-            b'"' | b'\'' => { let q = b[i]; i += 1; while i < b.len() && b[i] != q { i += 1; } }
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' { i += 1; }
+                    if i < b.len() { i += 1; }
+                }
+            }
             b',' if depth == 0 => return None,
             b'.' | b'#' if depth == 0 && key.is_none() => {
                 let start = i + 1;
@@ -1280,13 +1345,21 @@ impl<'a> ParsedUrl<'a> {
     #[inline]
     fn parse(url: &'a str) -> Option<ParsedUrl<'a>> {
         let bytes = url.as_bytes();
-        let mut i = 0;
+        // Require a valid RFC 3986 scheme before `://` so relative paths, `javascript:`,
+        // and `data:` URLs cannot spoof a host via an embedded `://`.
+        if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() { return None; }
+        let mut i = 1;
         let scheme_end = loop {
             if i + 2 >= bytes.len() { return None; }
             let b = bytes[i];
-            if b == b'#' { return None; }
-            if b == b':' && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
-                break i;
+            if b == b':' {
+                if bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+                    break i;
+                }
+                return None;
+            }
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+                return None;
             }
             i += 1;
         };
@@ -1295,7 +1368,9 @@ impl<'a> ParsedUrl<'a> {
         let mut host_start = start;
         while end < bytes.len() {
             let b = bytes[end];
-            if b == b'/' || b == b'?' || b == b'#' { break; }
+            // Treat `\` as an authority terminator per WHATWG URL so `evil.com\good.com`
+            // and `good.com\@evil.com` cannot spoof hosts.
+            if b == b'/' || b == b'?' || b == b'#' || b == b'\\' { break; }
             if b == b'@' { host_start = end + 1; }
             end += 1;
         }
@@ -1430,29 +1505,50 @@ fn matches_pure_domain(host: &[u8], dom: &[u8]) -> bool {
 }
 
 #[inline(always)]
-fn norm<const MATCH_CASE: bool>(b: u8) -> u8 {
-    if MATCH_CASE { b } else { b.to_ascii_lowercase() }
+fn norm<const MATCH_CASE: bool, const CANON_SEP: bool>(b: u8) -> u8 {
+    if CANON_SEP && separator(b) {
+        b'^'
+    } else if MATCH_CASE {
+        b
+    } else {
+        b.to_ascii_lowercase()
+    }
 }
 
 #[inline(always)]
-fn eq_byte<const MATCH_CASE: bool>(s_byte: u8, p_byte: u8) -> bool {
-    if MATCH_CASE { s_byte == p_byte } else { s_byte.to_ascii_lowercase() == p_byte }
+fn eq_byte<const MATCH_CASE: bool, const CANON_SEP: bool>(s_byte: u8, p_byte: u8) -> bool {
+    if CANON_SEP {
+        norm::<MATCH_CASE, true>(s_byte) == norm::<MATCH_CASE, true>(p_byte)
+    } else if MATCH_CASE {
+        s_byte == p_byte
+    } else {
+        s_byte.to_ascii_lowercase() == p_byte
+    }
 }
 
 #[inline]
-fn eq_slice<const MATCH_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
-    if MATCH_CASE { a == b } else { a.eq_ignore_ascii_case(b) }
+fn eq_slice<const MATCH_CASE: bool, const CANON_SEP: bool>(a: &[u8], b: &[u8]) -> bool {
+    if CANON_SEP {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(&x, &y)| norm::<MATCH_CASE, true>(x) == norm::<MATCH_CASE, true>(y))
+    } else if MATCH_CASE {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
 }
 
 /// Computes the maximal suffix `(left, period)` of `needle` for Crochemore-Perrin Two-Way.
-fn maximal_suffix<const MATCH_CASE: bool>(needle: &[u8], reverse: bool) -> (usize, usize) {
+fn maximal_suffix<const MATCH_CASE: bool, const CANON_SEP: bool>(needle: &[u8], reverse: bool) -> (usize, usize) {
     let mut left = 0usize;
     let mut right = 1usize;
     let mut offset = 0usize;
     let mut period = 1usize;
     while right + offset < needle.len() {
-        let a = norm::<MATCH_CASE>(needle[right + offset]);
-        let b = norm::<MATCH_CASE>(needle[left + offset]);
+        let a = norm::<MATCH_CASE, CANON_SEP>(needle[right + offset]);
+        let b = norm::<MATCH_CASE, CANON_SEP>(needle[left + offset]);
         if a == b {
             if offset + 1 == period {
                 right += period;
@@ -1477,24 +1573,25 @@ fn maximal_suffix<const MATCH_CASE: bool>(needle: &[u8], reverse: bool) -> (usiz
 /// Guaranteed O(|haystack| + |needle|) time, O(1) space, zero-allocation substring search.
 /// Uses a fast first+last byte scan for short needles and Crochemore-Perrin Two-Way for
 /// longer needles so adversarial repetitive patterns cannot trigger quadratic blowup.
+/// When `CANON_SEP` is true, every separator byte (and `^`) maps to `b'^'`.
 #[inline]
-fn find_bytes<const MATCH_CASE: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_bytes<const MATCH_CASE: bool, const CANON_SEP: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nl = needle.len();
     if nl == 0 { return Some(0); }
     if haystack.len() < nl { return None; }
     if nl == 1 {
-        let b0 = norm::<MATCH_CASE>(needle[0]);
-        return haystack.iter().position(|&b| eq_byte::<MATCH_CASE>(b, b0));
+        let b0 = norm::<MATCH_CASE, CANON_SEP>(needle[0]);
+        return haystack.iter().position(|&b| eq_byte::<MATCH_CASE, CANON_SEP>(b, b0));
     }
     if nl <= 32 {
-        let first = norm::<MATCH_CASE>(needle[0]);
-        let last = norm::<MATCH_CASE>(needle[nl - 1]);
+        let first = norm::<MATCH_CASE, CANON_SEP>(needle[0]);
+        let last = norm::<MATCH_CASE, CANON_SEP>(needle[nl - 1]);
         let end = haystack.len() - nl;
         let mut i = 0;
         while i <= end {
-            if eq_byte::<MATCH_CASE>(haystack[i], first)
-                && eq_byte::<MATCH_CASE>(haystack[i + nl - 1], last)
-                && eq_slice::<MATCH_CASE>(&haystack[i..i + nl], needle)
+            if eq_byte::<MATCH_CASE, CANON_SEP>(haystack[i], first)
+                && eq_byte::<MATCH_CASE, CANON_SEP>(haystack[i + nl - 1], last)
+                && eq_slice::<MATCH_CASE, CANON_SEP>(&haystack[i..i + nl], needle)
             {
                 return Some(i);
             }
@@ -1502,22 +1599,22 @@ fn find_bytes<const MATCH_CASE: bool>(haystack: &[u8], needle: &[u8]) -> Option<
         }
         return None;
     }
-    two_way_find::<MATCH_CASE>(haystack, needle)
+    two_way_find::<MATCH_CASE, CANON_SEP>(haystack, needle)
 }
 
 #[inline(never)]
-fn two_way_find<const MATCH_CASE: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn two_way_find<const MATCH_CASE: bool, const CANON_SEP: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nl = needle.len();
-    let (ms1, p1) = maximal_suffix::<MATCH_CASE>(needle, false);
-    let (ms2, p2) = maximal_suffix::<MATCH_CASE>(needle, true);
+    let (ms1, p1) = maximal_suffix::<MATCH_CASE, CANON_SEP>(needle, false);
+    let (ms2, p2) = maximal_suffix::<MATCH_CASE, CANON_SEP>(needle, true);
     let (crit_pos, period) = if ms1 >= ms2 { (ms1, p1) } else { (ms2, p2) };
 
-    if period + crit_pos <= nl && eq_slice::<MATCH_CASE>(&needle[..crit_pos], &needle[period..period + crit_pos]) {
+    if period + crit_pos <= nl && eq_slice::<MATCH_CASE, CANON_SEP>(&needle[..crit_pos], &needle[period..period + crit_pos]) {
         let mut pos = 0usize;
         let mut memory = 0usize;
         while pos + nl <= haystack.len() {
             let mut i = crit_pos.max(memory);
-            while i < nl && eq_byte::<MATCH_CASE>(haystack[pos + i], norm::<MATCH_CASE>(needle[i])) {
+            while i < nl && eq_byte::<MATCH_CASE, CANON_SEP>(haystack[pos + i], norm::<MATCH_CASE, CANON_SEP>(needle[i])) {
                 i += 1;
             }
             if i < nl {
@@ -1525,7 +1622,7 @@ fn two_way_find<const MATCH_CASE: bool>(haystack: &[u8], needle: &[u8]) -> Optio
                 memory = 0;
             } else {
                 let mut j = crit_pos;
-                while j > memory && eq_byte::<MATCH_CASE>(haystack[pos + j - 1], norm::<MATCH_CASE>(needle[j - 1])) {
+                while j > memory && eq_byte::<MATCH_CASE, CANON_SEP>(haystack[pos + j - 1], norm::<MATCH_CASE, CANON_SEP>(needle[j - 1])) {
                     j -= 1;
                 }
                 if j <= memory {
@@ -1540,14 +1637,14 @@ fn two_way_find<const MATCH_CASE: bool>(haystack: &[u8], needle: &[u8]) -> Optio
         let mut pos = 0usize;
         while pos + nl <= haystack.len() {
             let mut i = crit_pos;
-            while i < nl && eq_byte::<MATCH_CASE>(haystack[pos + i], norm::<MATCH_CASE>(needle[i])) {
+            while i < nl && eq_byte::<MATCH_CASE, CANON_SEP>(haystack[pos + i], norm::<MATCH_CASE, CANON_SEP>(needle[i])) {
                 i += 1;
             }
             if i < nl {
                 pos += i - crit_pos + 1;
             } else {
                 let mut j = crit_pos;
-                while j > 0 && eq_byte::<MATCH_CASE>(haystack[pos + j - 1], norm::<MATCH_CASE>(needle[j - 1])) {
+                while j > 0 && eq_byte::<MATCH_CASE, CANON_SEP>(haystack[pos + j - 1], norm::<MATCH_CASE, CANON_SEP>(needle[j - 1])) {
                     j -= 1;
                 }
                 if j == 0 {
@@ -1562,7 +1659,55 @@ fn two_way_find<const MATCH_CASE: bool>(haystack: &[u8], needle: &[u8]) -> Optio
 
 #[inline]
 fn matches_pure_substr(haystack: &[u8], needle: &[u8]) -> bool {
-    find_bytes::<false>(haystack, needle).is_some()
+    find_bytes::<false, false>(haystack, needle).is_some()
+}
+
+/// Finds the earliest match of `*`-free `seg` at a host boundary (`h_start` or immediately
+/// after a `.` inside `h_start..h_end`), returning its end offset in `s`.
+/// Uses Two-Way search to avoid quadratic `O(|seg| * |host|)` scans on repetitive hosts.
+#[inline]
+fn find_seg_host_aligned<const MATCH_CASE: bool>(
+    seg: &[u8],
+    s: &[u8],
+    h_start: usize,
+    h_end: usize,
+) -> Option<usize> {
+    if seg.is_empty() { return Some(h_start); }
+    let mut search = h_start;
+    while search < h_end {
+        let (pos, end_pos) = find_seg_span::<MATCH_CASE>(seg, s, search)?;
+        if pos >= h_end { return None; }
+        if pos == h_start || s[pos - 1] == b'.' {
+            return Some(end_pos);
+        }
+        search = pos + 1;
+    }
+    None
+}
+
+/// Checks whether `*`-free `seg` matches starting at a host boundary inside `[h_start, h_end)`
+/// and ending exactly at `s.len()`.
+#[inline]
+fn match_seg_end_host_aligned<const MATCH_CASE: bool>(
+    seg: &[u8],
+    s: &[u8],
+    h_start: usize,
+    h_end: usize,
+) -> bool {
+    let trailing = usize::from(seg.ends_with(b"^"));
+    let min_len = seg.len() - trailing;
+    if s.len() < min_len { return false; }
+    let lo = s.len().saturating_sub(seg.len()).max(h_start);
+    let hi = (s.len() - min_len).min(h_end.saturating_sub(1));
+    if lo > hi { return false; }
+    for pos in lo..=hi {
+        if (pos == h_start || (pos > h_start && s[pos - 1] == b'.'))
+            && match_seg_at::<MATCH_CASE>(seg, s, pos) == Some(s.len())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl Net {
@@ -1592,49 +1737,15 @@ impl Net {
                 // the remaining suffix for `*rest`, so checking `*rest` once is exact.
                 let first_seg = &p[..star_pos];
                 let rest = &p[star_pos + 1..];
-                if let Some(next) = match_seg_at::<MATCH_CASE>(first_seg, s, h.start) {
-                    return glob::<MATCH_CASE>(rest, s, next, self.end_anchor, true);
-                }
-                let first = first_seg.first().copied();
-                let mut i = h.start + 1;
-                while i < h.end {
-                    if s[i - 1] == b'.' {
-                        if let Some(c) = first {
-                            if c != b'^' && !eq_byte::<MATCH_CASE>(s[i], c) {
-                                i += 1;
-                                continue;
-                            }
-                        }
-                        if let Some(next) = match_seg_at::<MATCH_CASE>(first_seg, s, i) {
-                            return glob::<MATCH_CASE>(rest, s, next, self.end_anchor, true);
-                        }
-                    }
-                    i += 1;
-                }
-                return false;
+                let Some(next) = find_seg_host_aligned::<MATCH_CASE>(first_seg, s, h.start, h.end) else {
+                    return false;
+                };
+                return glob::<MATCH_CASE>(rest, s, next, self.end_anchor, true);
             }
-            let check = |pos: usize| -> bool {
-                match match_seg_at::<MATCH_CASE>(p, s, pos) {
-                    Some(end_si) => !self.end_anchor || end_si == s.len(),
-                    None => false,
-                }
-            };
-            if check(h.start) { return true; }
-            let first = p.first().copied();
-            let mut i = h.start + 1;
-            while i < h.end {
-                if s[i - 1] == b'.' {
-                    if let Some(c) = first {
-                        if c != b'^' && !eq_byte::<MATCH_CASE>(s[i], c) {
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    if check(i) { return true; }
-                }
-                i += 1;
+            if self.end_anchor {
+                return match_seg_end_host_aligned::<MATCH_CASE>(p, s, h.start, h.end);
             }
-            return false;
+            return find_seg_host_aligned::<MATCH_CASE>(p, s, h.start, h.end).is_some();
         }
         if p.is_empty() { return true; }
         glob::<MATCH_CASE>(p, s, 0, self.end_anchor, true)
@@ -1646,17 +1757,20 @@ impl Net {
 fn separator(c: u8) -> bool { !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%')) }
 
 /// Matches a `*`-free segment (may contain `^`) anchored at `s[at..]`.
+/// Only the final `^` of `seg` may match end-of-string; interior `^` require a real separator.
 /// Returns `Some(end_pos)` on match.
 #[inline]
 fn match_seg_at<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], at: usize) -> Option<usize> {
     let mut si = at;
-    for &c in seg {
+    for (idx, &c) in seg.iter().enumerate() {
         if c == b'^' {
             if si < s.len() {
                 if !separator(s[si]) { return None; }
                 si += 1;
+            } else if idx + 1 != seg.len() {
+                return None;
             }
-        } else if si < s.len() && eq_byte::<MATCH_CASE>(s[si], c) {
+        } else if si < s.len() && eq_byte::<MATCH_CASE, false>(s[si], c) {
             si += 1;
         } else {
             return None;
@@ -1665,53 +1779,65 @@ fn match_seg_at<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], at: usize) -> Opti
     Some(si)
 }
 
-/// Finds the earliest match of `*`-free `seg` at or after `from`, returning its end offset.
+/// Finds the earliest match of `*`-free `seg` at or after `from`, returning `(start, end)`.
 #[inline]
-fn find_seg<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> Option<usize> {
-    if seg.is_empty() { return Some(from); }
+fn find_seg_span<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> Option<(usize, usize)> {
+    if seg.is_empty() { return Some((from, from)); }
     if !seg.contains(&b'^') {
-        return find_bytes::<MATCH_CASE>(&s[from..], seg).map(|off| from + off + seg.len());
+        return find_bytes::<MATCH_CASE, false>(&s[from..], seg)
+            .map(|off| (from + off, from + off + seg.len()));
     }
-    // Locate longest `^`-free literal chunk to anchor searches in linear time.
-    let (mut best_s, mut best_e) = (0usize, 0usize);
-    let mut i = 0usize;
-    while i < seg.len() {
-        while i < seg.len() && seg[i] == b'^' { i += 1; }
-        let st = i;
-        while i < seg.len() && seg[i] != b'^' { i += 1; }
-        if i - st > best_e - best_s {
-            best_s = st;
-            best_e = i;
+    // Check whether `seg` contains any literal separator byte besides the `^` wildcard.
+    let has_lit_sep = seg.iter().any(|&b| b != b'^' && separator(b));
+    if !has_lit_sep {
+        // Exact bijection: guaranteed O(|s| + |seg|) time, zero heap allocations.
+        if let Some(rel) = find_bytes::<MATCH_CASE, true>(&s[from..], seg) {
+            let pos = from + rel;
+            return Some((pos, pos + seg.len()));
         }
-    }
-    if best_e > best_s {
-        let lit = &seg[best_s..best_e];
-        let mut search = from + best_s;
-        while search + lit.len() <= s.len() {
-            let Some(rel) = find_bytes::<MATCH_CASE>(&s[search..], lit) else { return None };
-            let hit = search + rel;
-            let pos = hit - best_s;
-            if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
-                return Some(end_pos);
+        if seg.ends_with(b"^") {
+            if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= from) {
+                if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
+                    return Some((pos, end_pos));
+                }
             }
-            search = hit + 1;
         }
         return None;
     }
-    // Segment consists solely of `^` bytes.
-    for pos in from..=s.len() {
+    // `seg` has both `^` and literal separator byte(s). Use canonical-separator Two-Way as a
+    // fast O(|s| + |seg|) necessary filter, then verify exact literal separators.
+    let mut search = from;
+    while search <= s.len() {
+        let Some(rel) = find_bytes::<MATCH_CASE, true>(&s[search..], seg) else {
+            if seg.ends_with(b"^") {
+                if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= search) {
+                    if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
+                        return Some((pos, end_pos));
+                    }
+                }
+            }
+            return None;
+        };
+        let pos = search + rel;
         if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
-            return Some(end_pos);
+            return Some((pos, end_pos));
         }
+        search = pos + 1;
     }
     None
+}
+
+/// Finds the earliest match of `*`-free `seg` at or after `from`, returning its end offset.
+#[inline]
+fn find_seg<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> Option<usize> {
+    find_seg_span::<MATCH_CASE>(seg, s, from).map(|(_, end_pos)| end_pos)
 }
 
 /// Checks whether `*`-free `seg` matches ending at `s.len()`, starting at `>= min_start`.
 #[inline]
 fn match_seg_end<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], min_start: usize) -> bool {
-    let trailing_carets = seg.iter().rev().take_while(|&&b| b == b'^').count();
-    let min_len = seg.len() - trailing_carets;
+    let trailing = usize::from(seg.ends_with(b"^"));
+    let min_len = seg.len() - trailing;
     if s.len() < min_len { return false; }
     let lo = s.len().saturating_sub(seg.len()).max(min_start);
     let hi = s.len() - min_len;

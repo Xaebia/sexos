@@ -474,3 +474,237 @@ fn malformed_filters_and_non_ascii_domains_never_panic() {
     // Verify non-ASCII network rule works cleanly
     assert!(e.check(&Request { url: "https://münchen.de/x.js", page: "https://other.org/", kind: Kind::Script }).blocked());
 }
+
+#[test]
+fn url_scheme_backslash_userinfo_and_domain_anchor_spoofing() {
+    let mut e = Engine::new();
+    e.add_list(
+        "||evil.com^\n\
+         ||evil.com^$match-case\n\
+         ||good.com^\n\
+         @@||trusted.org^$document\n\
+         @@||ok.evil.com^\n\
+         @@||evil.com/allowed/$script\n\
+         ||forced.evil.com^$important\n\
+         @@||forced.evil.com^\n\
+         ||a.co.uk^$third-party\n\
+         ||tracker.example^$script,third-party\n",
+    );
+    let p = "https://news.example/";
+
+    // 1. Domain-anchor boundary checks.
+    assert!(e.check(&Request { url: "https://evil.com/x.js", page: p, kind: Kind::Script }).blocked());
+    assert!(e.check(&Request { url: "https://sub.evil.com:8443/x.js", page: p, kind: Kind::Script }).blocked());
+    assert!(e.check(&Request { url: "https://evil.com./x.js", page: p, kind: Kind::Script }).blocked());
+    assert!(!e.check(&Request { url: "https://not-evil.com/x.js", page: p, kind: Kind::Script }).blocked());
+    assert!(!e.check(&Request { url: "https://evil.com.attacker.org/x.js", page: p, kind: Kind::Script }).blocked());
+    assert!(!e.check(&Request { url: "https://evil.com%2eattacker.org/x.js", page: p, kind: Kind::Script }).blocked());
+
+    // 2. Exception & $important precedence.
+    assert!(matches!(
+        e.check(&Request { url: "https://ok.evil.com/x.js", page: p, kind: Kind::Script }),
+        Verdict::Excepted(_)
+    ));
+    assert!(matches!(
+        e.check(&Request { url: "https://evil.com/allowed/a.js", page: p, kind: Kind::Script }),
+        Verdict::Excepted(_)
+    ));
+    assert!(e.check(&Request { url: "https://forced.evil.com/x.js", page: p, kind: Kind::Script }).blocked());
+
+    // 3. First-party / third-party eTLD checks.
+    assert!(e.check(&Request { url: "https://a.co.uk/x.js", page: "https://b.co.uk/", kind: Kind::Script }).blocked());
+    assert!(!e.check(&Request { url: "https://a.co.uk/x.js", page: "https://www.a.co.uk/", kind: Kind::Script }).blocked());
+    assert!(e.check(&Request { url: "https://tracker.example/t.js", page: "https://not-tracker.example/", kind: Kind::Script }).blocked());
+
+    // 4. Userinfo spoofing (`good.com@evil.com` has host `evil.com`).
+    let mut e_evil_only = Engine::new();
+    e_evil_only.add_list("||evil.com^");
+    assert!(e_evil_only.check(&Request { url: "https://good.com@evil.com/x.js", page: p, kind: Kind::Script }).blocked());
+    assert!(!e_evil_only.check(&Request { url: "https://evil.com@good.com/x.js", page: p, kind: Kind::Script }).blocked());
+    assert!(e_evil_only.check(&Request { url: "https://user:pass@evil.com:8080/x.js", page: p, kind: Kind::Script }).blocked());
+
+    // 5. Scheme spoofing via `://` in relative URL, query, javascript:, data: must NOT disable blocking.
+    for spoof_page in [
+        "/redirect?next=https://trusted.org/",
+        "javascript:fetch('https://trusted.org/')",
+        "data:text/html,https://trusted.org/",
+        "mailto:a@b?url=https://trusted.org/",
+    ] {
+        assert_eq!(e.page_exceptions(spoof_page), (false, false, false), "scheme spoof page_exceptions: {spoof_page}");
+        assert!(
+            e.check(&Request { url: "https://evil.com/track.js", page: spoof_page, kind: Kind::Script }).blocked(),
+            "scheme spoof bypassed blocking: {spoof_page}"
+        );
+    }
+
+    // 6. Backslash authority-terminator spoofing (`\` terminates authority per WHATWG URL).
+    assert!(
+        e_evil_only.check(&Request { url: "https://evil.com\\good.com/track.js", page: p, kind: Kind::Script }).blocked(),
+        "backslash must terminate authority so evil.com is blocked"
+    );
+    assert!(
+        !e_evil_only.check(&Request { url: "https://good.com\\@evil.com/track.js", page: p, kind: Kind::Script }).blocked(),
+        "backslash before @evil.com must keep host as good.com"
+    );
+    let mut e_good_only = Engine::new();
+    e_good_only.add_list("||good.com^");
+    assert!(
+        e_good_only.check(&Request { url: "https://good.com\\@evil.com/track.js", page: p, kind: Kind::Script }).blocked(),
+        "backslash before @evil.com must match ||good.com^"
+    );
+}
+
+#[test]
+fn malformed_domain_opts_hosts_injection_cosmetic_and_bounds() {
+    let mut e = Engine::new();
+    let skipped_lines = [
+        "||ads.example^$domain=",
+        "||ads.example^$domain=~|~",
+        "||ads.example^$from=",
+        "||ads.example^$to=",
+        "||ads.example^$to=~",
+        "||*",
+        "||***",
+        "0.0.0.0 *",
+        "0.0.0.0 .",
+        "0.0.0.0 evil.com^$all",
+        "0.0.0.0 evil.com/path",
+        "##div:HAS(> .ad)",
+        "##div:HAS-TEXT(Sponsored)",
+    ];
+    for line in skipped_lines {
+        assert!(!e.add_filter(line), "line must be skipped: {line}");
+    }
+    // Oversized filter line must be rejected cleanly without panicking.
+    let huge_line = format!("||example.com/{}", "a".repeat(20_000));
+    assert!(!e.add_filter(&huge_line));
+    assert_eq!(e.counts().network, 0);
+    assert_eq!(e.counts().cosmetic, 0);
+    assert_eq!(e.counts().skipped, skipped_lines.len() + 1);
+
+    // None of the skipped rules may block innocent URLs.
+    assert_eq!(
+        e.check(&Request { url: "https://ads.example/a.js", page: "https://innocent.org/", kind: Kind::Script }),
+        Verdict::Pass
+    );
+    assert_eq!(
+        e.check(&Request { url: "https://innocent.org/a.js", page: "https://other.org/", kind: Kind::Script }),
+        Verdict::Pass
+    );
+
+    // Tab-separated hosts line + CRLF must parse as a pure-domain block rule.
+    e.add_list("0.0.0.0\ttracker.tab.example\r\n127.0.0.1\tbeacon.tab.example # note\r\n");
+    assert_eq!(e.counts().network, 2);
+    assert!(e.check(&Request { url: "https://tracker.tab.example/x.js", page: "https://a.org/", kind: Kind::Script }).blocked());
+    assert!(e.check(&Request { url: "https://beacon.tab.example/x.png", page: "https://a.org/", kind: Kind::Image }).blocked());
+    assert!(!e.check(&Request { url: "https://a.org/?u=0.0.0.0\ttracker.tab.example", page: "https://a.org/", kind: Kind::Script }).blocked());
+
+    // Escaped quotes inside attribute selector must not break selector_key extraction.
+    assert!(e.add_filter(r#"##a[title="foo \"bar\""] .ad-escaped"#));
+    let h_hit = e.hidden_for("https://news.example/", &["ad-escaped"], &[]);
+    let h_miss = e.hidden_for("https://news.example/", &["other"], &[]);
+    assert_eq!(h_hit, vec![r#"a[title="foo \"bar\""] .ad-escaped"#]);
+    assert!(h_miss.is_empty());
+
+    // Hostile UTF-8 sweep around delimiters and escapes.
+    let hostile_utf8 = [
+        "||é$domain=ü",
+        "é##.ß",
+        "é#@#.ß",
+        "##a[x=\"é\\\"ü\"] .λ",
+        "##.é\\ü.z",
+        "https://é/ü^$é",
+        "é*ü^ñ|@",
+        "||ü.example^$to=Ü.example",
+        "0.0.0.0\t日本語.example\r\n",
+        "\0\x01\x02é\x7f\u{202e}",
+    ];
+    for s in hostile_utf8 {
+        let _ = e.add_filter(s);
+        let _ = e.check(&Request { url: s, page: s, kind: Kind::Other });
+        let _ = e.page_exceptions(s);
+        let _ = e.hidden_for(s, &[s], &[s]);
+        let _ = e.css_for(s, &[s], &[s]);
+    }
+}
+
+#[test]
+fn dos_caret_segment_trailing_carets_and_host_anchor_are_linear() {
+    let page = "https://p.com/";
+    let limit = Duration::from_millis(20);
+
+    // 1. Caret-separated repeating segment `a^a^...^a^b` (no literal separator byte).
+    let mut caret_rule = String::from("/");
+    for _ in 0..1_000 { caret_rule.push_str("a^"); }
+    caret_rule.push('b');
+    let mut caret_url = String::from("https://x.com/");
+    for _ in 0..10_000 { caret_url.push_str("a/"); }
+    let mut e1 = Engine::new();
+    e1.add_list(&caret_rule);
+    let t0 = Instant::now();
+    assert_eq!(e1.check(&Request { url: &caret_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_caret = t0.elapsed();
+    let mut caret_hit = caret_url.clone();
+    caret_hit.push('b');
+    assert!(e1.check(&Request { url: &caret_hit, page, kind: Kind::Script }).blocked());
+
+    // 2. Trailing caret storm `a/^^^^...^^^^|` and `a^^|` EOF semantics.
+    let mut trail_rule = String::from("*a/");
+    trail_rule.extend(std::iter::repeat('^').take(2_000));
+    trail_rule.push('|');
+    let mut trail_url = String::from("https://x.com/a/");
+    trail_url.extend(std::iter::repeat('/').take(10_000));
+    trail_url.push('z');
+    let mut e2 = Engine::new();
+    e2.add_list(&trail_rule);
+    let t1 = Instant::now();
+    assert_eq!(e2.check(&Request { url: &trail_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_trail = t1.elapsed();
+
+    let mut e_eof = Engine::new();
+    e_eof.add_list("a^^|");
+    assert!(e_eof.check(&Request { url: "https://x.com/a/", page, kind: Kind::Other }).blocked());
+    assert!(e_eof.check(&Request { url: "https://x.com/a/?", page, kind: Kind::Other }).blocked());
+
+    // 3. Host-anchor without `*` or trailing `^`: `||a.a.a...a.b` vs 2,000 `a.` subdomains.
+    let mut host_rule = String::from("||");
+    for _ in 0..1_000 { host_rule.push_str("a."); }
+    host_rule.push('b');
+    let mut host_url = String::from("https://");
+    for _ in 0..2_000 { host_url.push_str("a."); }
+    host_url.push_str("com/");
+    let mut e3 = Engine::new();
+    e3.add_list(&host_rule);
+    let t2 = Instant::now();
+    assert_eq!(e3.check(&Request { url: &host_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_host = t2.elapsed();
+    let mut host_hit = String::from("https://sub.");
+    for _ in 0..1_000 { host_hit.push_str("a."); }
+    host_hit.push_str("b.com/");
+    assert!(e3.check(&Request { url: &host_hit, page, kind: Kind::Script }).blocked());
+
+    // 4. Literal separator + caret repeating segment `a/^a/^...^b` vs 3-byte `a//` stride.
+    let mut lit_caret_rule = String::from("/");
+    for _ in 0..700 { lit_caret_rule.push_str("a/^"); }
+    lit_caret_rule.push('b');
+    let mut lit_caret_url = String::from("https://x.com/");
+    for _ in 0..7_000 { lit_caret_url.push_str("a//"); }
+    let mut e4 = Engine::new();
+    e4.add_list(&lit_caret_rule);
+    let t3 = Instant::now();
+    assert_eq!(e4.check(&Request { url: &lit_caret_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_lit_caret = t3.elapsed();
+    let mut lit_caret_hit = lit_caret_url.clone();
+    lit_caret_hit.push('b');
+    assert!(e4.check(&Request { url: &lit_caret_hit, page, kind: Kind::Script }).blocked());
+
+    println!(
+        "DOS_MV18D: caret={:?} trail={:?} host={:?} lit_caret={:?}",
+        d_caret, d_trail, d_host, d_lit_caret
+    );
+    assert!(!e_eof.check(&Request { url: "https://x.com/a", page, kind: Kind::Other }).blocked(), "a^^| must not consume EOF twice");
+    assert!(d_caret < limit, "caret segment too slow: {:?}", d_caret);
+    assert!(d_trail < limit, "trailing caret too slow: {:?}", d_trail);
+    assert!(d_host < limit, "host anchor too slow: {:?}", d_host);
+    assert!(d_lit_caret < limit, "literal-sep+caret too slow: {:?}", d_lit_caret);
+}
