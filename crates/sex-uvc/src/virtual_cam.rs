@@ -29,6 +29,7 @@ pub enum VirtualCamError {
     BufferTooShort,
     BufferTooSmall,
     FrameTooLarge,
+    OutOfMemory,
     InvalidHeader,
     UnsupportedFormat,
     Pixel(PixelError),
@@ -174,14 +175,22 @@ impl VirtualCamHeader {
         if bytes[0..4] != HEADER_MAGIC {
             return Err(VirtualCamError::InvalidHeader);
         }
-        let epoch = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
-        let sequence = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
-        let width = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
-        let height = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-        let fps = u16::from_le_bytes(bytes[28..30].try_into().unwrap()) as u32;
+        let epoch = u64::from_le_bytes([
+            bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+        ]);
+        let sequence = u64::from_le_bytes([
+            bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+        ]);
+        let width = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let fps = u16::from_le_bytes([bytes[28], bytes[29]]) as u32;
         let format =
             VirtualCamFormat::from_tag(bytes[30]).ok_or(VirtualCamError::InvalidHeader)?;
-        let active_tally = bytes[31] != 0;
+        let active_tally = match bytes[31] {
+            0 => false,
+            1 => true,
+            _ => return Err(VirtualCamError::InvalidHeader),
+        };
         let header = Self {
             epoch,
             sequence,
@@ -191,7 +200,7 @@ impl VirtualCamHeader {
             format,
             active_tally,
         };
-        let _ = header.payload_len()?;
+        header.payload_len()?;
         Ok(header)
     }
 }
@@ -509,6 +518,9 @@ impl VirtualCamRing {
         let idx = self.back_slot_index();
         let slot = &mut self.slots[idx];
         slot.data.clear();
+        if slot.data.try_reserve(expected).is_err() {
+            return Err(VirtualCamError::OutOfMemory);
+        }
         slot.data.extend_from_slice(&payload[..expected]);
         slot.header = header;
 
@@ -550,6 +562,12 @@ impl VirtualCamRing {
 
         let idx = self.back_slot_index();
         let slot = &mut self.slots[idx];
+        if slot.data.capacity() < out_expected {
+            slot.data.clear();
+            if slot.data.try_reserve(out_expected).is_err() {
+                return Err(VirtualCamError::OutOfMemory);
+            }
+        }
         slot.data.resize(out_expected, 0);
 
         match out_format {

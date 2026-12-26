@@ -7,7 +7,6 @@
 
 extern crate alloc;
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// The 9 classic Photo Booth live filters.
@@ -143,27 +142,37 @@ const fn make_thermal_lut() -> [u32; 256] {
 
 pub static THERMAL_LUT: [u32; 256] = make_thermal_lut();
 
+/// Overflow-proof 64-bit integer square root (deterministic, no floating point).
+fn isqrt_u64(n: u64) -> u64 {
+    let mut op = n;
+    let mut res = 0u64;
+    let mut one = 1u64 << 62;
+    while one > op {
+        one >>= 2;
+    }
+    while one != 0 {
+        if op >= res + one {
+            op -= res + one;
+            res = (res >> 1) + one;
+        } else {
+            res >>= 1;
+        }
+        one >>= 2;
+    }
+    res
+}
+
 /// Integer square root (deterministic, no floating point).
 pub fn isqrt(n: u32) -> u32 {
-    if n == 0 {
-        return 0;
-    }
-    let mut x0 = n / 2;
-    if x0 == 0 {
-        x0 = 1;
-    }
-    let mut x1 = (x0 + n / x0) / 2;
-    while x1 < x0 {
-        x0 = x1;
-        x1 = (x0 + n / x0) / 2;
-    }
-    x0
+    isqrt_u64(n as u64) as u32
 }
 
 /// Applies one of the 9 Photo Booth filters to `src` writing into `dst`.
 /// Both slices must have at least `width * height` elements.
 pub fn apply_filter(filter: Filter, src: &[u32], dst: &mut [u32], width: usize, height: usize) {
-    let total = width.saturating_mul(height);
+    let Some(total) = width.checked_mul(height) else {
+        return;
+    };
     if total == 0 || src.len() < total || dst.len() < total {
         return;
     }
@@ -185,12 +194,16 @@ pub fn apply_filter(filter: Filter, src: &[u32], dst: &mut [u32], width: usize, 
             }
         }
         Filter::Noir => {
-            let cx = (width / 2) as i32;
-            let cy = (height / 2) as i32;
-            let max_dist_sq = (cx * cx + cy * cy).max(1);
+            let cx = (width / 2) as i64;
+            let cy = (height / 2) as i64;
+            let max_dist_sq = cx
+                .saturating_mul(cx)
+                .saturating_add(cy.saturating_mul(cy))
+                .max(1) as u128;
 
             for y in 0..height {
-                let dy = y as i32 - cy;
+                let dy = y as i64 - cy;
+                let dy_sq = (dy as i128 * dy as i128) as u128;
                 let row = y * width;
                 for x in 0..width {
                     let p = src[row + x];
@@ -204,10 +217,11 @@ pub fn apply_filter(filter: Filter, src: &[u32], dst: &mut [u32], width: usize, 
                     } else {
                         255 - ((255 - lum) * (255 - lum)) / 128
                     };
-                    // Vignette falloff
-                    let dx = x as i32 - cx;
-                    let dist_sq = dx * dx + dy * dy;
-                    let vig = (256 - ((dist_sq * 96) / max_dist_sq).min(96)) as u32;
+                    // Vignette falloff (overflow-free for arbitrary resolutions)
+                    let dx = x as i64 - cx;
+                    let dist_sq = ((dx as i128 * dx as i128) as u128).saturating_add(dy_sq);
+                    let falloff = ((dist_sq.saturating_mul(96)) / max_dist_sq).min(96) as u32;
+                    let vig = 256 - falloff;
                     let val = ((contrast * vig) >> 8).min(255);
                     dst[row + x] = (val << 16) | (val << 8) | val;
                 }
@@ -312,24 +326,27 @@ pub fn apply_filter(filter: Filter, src: &[u32], dst: &mut [u32], width: usize, 
             }
         }
         Filter::Bulge => {
-            let cx = (width / 2) as i32;
-            let cy = (height / 2) as i32;
+            let cx = (width / 2) as i64;
+            let cy = (height / 2) as i64;
             let max_r = cx.min(cy).max(1);
-            let max_r_sq = max_r * max_r;
+            let max_r_sq = (max_r as u128) * (max_r as u128);
+            let max_x = (width - 1) as i64;
+            let max_y = (height - 1) as i64;
 
             for y in 0..height {
-                let dy = y as i32 - cy;
+                let dy = y as i64 - cy;
+                let dy_sq = (dy as i128 * dy as i128) as u128;
                 let row = y * width;
                 for x in 0..width {
-                    let dx = x as i32 - cx;
-                    let r_sq = dx * dx + dy * dy;
+                    let dx = x as i64 - cx;
+                    let r_sq = ((dx as i128 * dx as i128) as u128).saturating_add(dy_sq);
                     if r_sq < max_r_sq && r_sq > 0 {
-                        let r = isqrt(r_sq as u32) as i32;
-                        let scale = (r * r) / max_r;
-                        let sx = cx + (dx * scale) / r;
-                        let sy = cy + (dy * scale) / r;
-                        let sx = sx.clamp(0, width as i32 - 1) as usize;
-                        let sy = sy.clamp(0, height as i32 - 1) as usize;
+                        let r = isqrt_u64(r_sq.min(u64::MAX as u128) as u64).max(1) as i64;
+                        let scale = ((r as i128 * r as i128) / max_r as i128) as i64;
+                        let sx = (cx + ((dx as i128 * scale as i128) / r as i128) as i64)
+                            .clamp(0, max_x) as usize;
+                        let sy = (cy + ((dy as i128 * scale as i128) / r as i128) as i64)
+                            .clamp(0, max_y) as usize;
                         dst[row + x] = src[sy * width + sx];
                     } else {
                         dst[row + x] = src[row + x];
@@ -526,27 +543,53 @@ static FONT_8X8: [[u8; 8]; 95] = [
 ];
 
 /// Draws text onto an ARGB pixel buffer with bounds checking.
-pub fn draw_text_8x8(dst: &mut [u32], dst_w: usize, dst_h: usize, x: usize, y: usize, text: &[u8], fg: u32, bg: Option<u32>) {
+pub fn draw_text_8x8(
+    dst: &mut [u32],
+    dst_w: usize,
+    dst_h: usize,
+    x: usize,
+    y: usize,
+    text: &[u8],
+    fg: u32,
+    bg: Option<u32>,
+) {
+    let Some(dst_total) = dst_w.checked_mul(dst_h) else {
+        return;
+    };
+    if dst_total == 0 || dst.len() < dst_total {
+        return;
+    }
     let mut cx = x;
     for &b in text {
+        if cx >= dst_w {
+            break;
+        }
         if b < 32 || b > 126 {
-            cx += 8;
+            let Some(next_cx) = cx.checked_add(8) else {
+                break;
+            };
+            cx = next_cx;
             continue;
         }
         let glyph = &FONT_8X8[(b - 32) as usize];
         for row in 0..8usize {
-            let py = y + row;
+            let Some(py) = y.checked_add(row) else {
+                break;
+            };
             if py >= dst_h {
                 break;
             }
             let byte = glyph[row];
+            let row_off = py * dst_w;
             for col in 0..8usize {
-                let px = cx + col;
+                let Some(px) = cx.checked_add(col) else {
+                    break;
+                };
                 if px >= dst_w {
                     break;
                 }
                 let bit = (byte >> (7 - col)) & 1;
-                let offset = py * dst_w + px;
+                let offset = row_off + px;
                 if bit != 0 {
                     dst[offset] = fg;
                 } else if let Some(b_col) = bg {
@@ -554,20 +597,51 @@ pub fn draw_text_8x8(dst: &mut [u32], dst_w: usize, dst_h: usize, x: usize, y: u
                 }
             }
         }
-        cx += 8;
+        let Some(next_cx) = cx.checked_add(8) else {
+            break;
+        };
+        cx = next_cx;
     }
 }
 
 /// Renders all 9 live filters in a 3x3 Photo Booth preview matrix with labels and borders.
-pub fn render_effects_grid(src: &[u32], src_w: usize, src_h: usize, dst: &mut [u32], dst_w: usize, dst_h: usize) {
+pub fn render_effects_grid(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u32],
+    dst_w: usize,
+    dst_h: usize,
+) {
     if dst_w < 30 || dst_h < 30 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let Some(src_total) = src_w.checked_mul(src_h) else {
+        return;
+    };
+    let Some(dst_total) = dst_w.checked_mul(dst_h) else {
+        return;
+    };
+    if src.len() < src_total || dst.len() < dst_total {
         return;
     }
     let cell_w = dst_w / 3;
     let cell_h = dst_h / 3;
+    let max_cur_w = dst_w - 2 * cell_w;
+    let max_cur_h = dst_h - 2 * cell_h;
+    let Some(max_cell_pixels) = max_cur_w.checked_mul(max_cur_h) else {
+        return;
+    };
 
-    let mut cell_buf = vec![0u32; cell_w * cell_h];
-    let mut filtered_cell = vec![0u32; cell_w * cell_h];
+    let mut cell_buf = Vec::new();
+    let mut filtered_cell = Vec::new();
+    if cell_buf.try_reserve_exact(max_cell_pixels).is_err()
+        || filtered_cell.try_reserve_exact(max_cell_pixels).is_err()
+    {
+        return;
+    }
+    cell_buf.resize(max_cell_pixels, 0u32);
+    filtered_cell.resize(max_cell_pixels, 0u32);
 
     for row_idx in 0..3 {
         for col_idx in 0..3 {
@@ -584,31 +658,34 @@ pub fn render_effects_grid(src: &[u32], src_w: usize, src_h: usize, dst: &mut [u
             if cur_w == 0 || cur_h == 0 {
                 continue;
             }
-
-            if cell_buf.len() < cur_w * cur_h {
-                cell_buf.resize(cur_w * cur_h, 0);
-                filtered_cell.resize(cur_w * cur_h, 0);
-            }
+            let cur_pixels = cur_w * cur_h;
 
             // Downsample src into cell_buf
             for cy in 0..cur_h {
-                let sy = (cy * src_h) / cur_h;
+                let sy = ((cy as u128 * src_h as u128) / cur_h as u128) as usize;
                 let sy_off = sy * src_w;
                 let cy_off = cy * cur_w;
                 for cx in 0..cur_w {
-                    let sx = (cx * src_w) / cur_w;
+                    let sx = ((cx as u128 * src_w as u128) / cur_w as u128) as usize;
                     cell_buf[cy_off + cx] = src[sy_off + sx];
                 }
             }
 
             // Apply filter to downsampled cell
-            apply_filter(filter, &cell_buf[..cur_w * cur_h], &mut filtered_cell[..cur_w * cur_h], cur_w, cur_h);
+            apply_filter(
+                filter,
+                &cell_buf[..cur_pixels],
+                &mut filtered_cell[..cur_pixels],
+                cur_w,
+                cur_h,
+            );
 
             // Copy filtered cell to destination
             for cy in 0..cur_h {
                 let dst_off = (y0 + cy) * dst_w + x0;
                 let cell_off = cy * cur_w;
-                dst[dst_off..dst_off + cur_w].copy_from_slice(&filtered_cell[cell_off..cell_off + cur_w]);
+                dst[dst_off..dst_off + cur_w]
+                    .copy_from_slice(&filtered_cell[cell_off..cell_off + cur_w]);
             }
 
             // Draw tile border (2px dark line)
@@ -666,8 +743,20 @@ pub fn render_effects_grid(src: &[u32], src_w: usize, src_h: usize, dst: &mut [u
 }
 
 /// Composes a classic 2x2 Photo Booth Contact Sheet from 4 burst frames.
-/// Returns (width, height, ARGB pixels).
-pub fn compose_burst_contact_sheet(frames: [&[u32]; 4], w: usize, h: usize) -> (usize, usize, Vec<u32>) {
+/// Returns `(width, height, ARGB pixels)`, or `(0, 0, Vec::new())` if dimensions
+/// or frame slices are invalid.
+pub fn compose_burst_contact_sheet(
+    frames: [&[u32]; 4],
+    w: usize,
+    h: usize,
+) -> (usize, usize, Vec<u32>) {
+    let Some(frame_pixels) = w.checked_mul(h) else {
+        return (0, 0, Vec::new());
+    };
+    if w < 2 || h < 2 || frames.iter().any(|f| f.len() < frame_pixels) {
+        return (0, 0, Vec::new());
+    }
+
     let cell_w = w / 2;
     let cell_h = h / 2;
 
@@ -676,12 +765,29 @@ pub fn compose_burst_contact_sheet(frames: [&[u32]; 4], w: usize, h: usize) -> (
     let gap = 16usize;
     let pad_bottom = 60usize;
 
-    let out_w = pad_x * 2 + cell_w * 2 + gap;
-    let out_h = pad_top + cell_h * 2 + gap + pad_bottom;
+    let Some(out_w) = cell_w
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(pad_x * 2 + gap))
+    else {
+        return (0, 0, Vec::new());
+    };
+    let Some(out_h) = cell_h
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(pad_top + gap + pad_bottom))
+    else {
+        return (0, 0, Vec::new());
+    };
+    let Some(out_pixels) = out_w.checked_mul(out_h) else {
+        return (0, 0, Vec::new());
+    };
 
     // Background: classic photo paper white
     let paper_color = 0x00FBFBFC;
-    let mut out = vec![paper_color; out_w * out_h];
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_pixels).is_err() {
+        return (0, 0, Vec::new());
+    }
+    out.resize(out_pixels, paper_color);
 
     let border_color = 0x00D0D2D8;
 
@@ -696,12 +802,12 @@ pub fn compose_burst_contact_sheet(frames: [&[u32]; 4], w: usize, h: usize) -> (
         let frame = frames[i];
         // Downsample frame into cell
         for cy in 0..cell_h {
-            let sy = (cy * h) / cell_h;
+            let sy = ((cy as u128 * h as u128) / cell_h as u128) as usize;
             let sy_off = sy * w;
             let out_y = py + cy;
             let out_row = out_y * out_w;
             for cx in 0..cell_w {
-                let sx = (cx * w) / cell_w;
+                let sx = ((cx as u128 * w as u128) / cell_w as u128) as usize;
                 out[out_row + px + cx] = frame[sy_off + sx];
             }
         }

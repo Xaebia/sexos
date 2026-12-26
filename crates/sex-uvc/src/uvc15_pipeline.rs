@@ -12,6 +12,10 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+/// Upper bound on queued completed frames in [`UvcFrameAssembler`] so a hostile
+/// stream toggling `FID` + `EOF` cannot exhaust memory if callers don't drain `pop_frame`.
+const MAX_READY_FRAMES: usize = 8;
+
 /// UVC 1.5 `bmHeaderInfo` bit flags (USB Video Class 1.5 Specification, Table 2-5).
 pub const BFH_FID: u8 = 0x01; // Frame ID toggle
 pub const BFH_EOF: u8 = 0x02; // End of Frame
@@ -306,7 +310,7 @@ impl UvcFrameAssembler {
         if fid_toggled {
             if !self.current_corrupted && !self.buffer.is_empty() {
                 let frame = self.finalize_current_frame(self.current_fid.unwrap_or(!header.fid));
-                self.ready.push_back(frame);
+                self.push_ready(frame);
             } else {
                 self.buffer.clear();
             }
@@ -381,7 +385,11 @@ impl UvcFrameAssembler {
             }
             if self.buffer.try_reserve(payload.len()).is_err() {
                 self.buffer.clear();
-                self.current_corrupted = true;
+                if header.eof {
+                    self.reset_frame();
+                } else {
+                    self.current_corrupted = true;
+                }
                 return Err(UvcPipelineError::OutOfMemory);
             }
             self.buffer.extend_from_slice(payload);
@@ -391,12 +399,19 @@ impl UvcFrameAssembler {
         if header.eof {
             if !self.buffer.is_empty() {
                 let frame = self.finalize_current_frame(header.fid);
-                self.ready.push_back(frame);
+                self.push_ready(frame);
             }
             self.reset_frame();
         }
 
         Ok(self.ready.pop_front())
+    }
+
+    fn push_ready(&mut self, frame: AssembledFrame) {
+        if self.ready.len() >= MAX_READY_FRAMES {
+            self.ready.pop_front();
+        }
+        self.ready.push_back(frame);
     }
 
     /// Hands out the next completed frame still queued after [`Self::push_packet`].

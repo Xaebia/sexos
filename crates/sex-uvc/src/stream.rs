@@ -5,7 +5,10 @@
 //! Strictly bounds-checked, enforces a hard quota on maximum frame size,
 //! handles UVC 1.1/1.5 payload headers (FID toggle, EOF, PTS, SCR, ERR drop).
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+
+const MAX_READY_FRAMES: usize = 8;
 
 pub const HEADER_INFO_FID: u8 = 0x01; // Frame ID
 pub const HEADER_INFO_EOF: u8 = 0x02; // End of Frame
@@ -117,6 +120,7 @@ pub struct UvcStreamAssembler {
     current_pts: Option<u32>,
     current_still: bool,
     corrupted_current: bool,
+    ready: VecDeque<CompleteFrame>,
 
     // Statistics
     pub frames_received: u64,
@@ -134,6 +138,7 @@ impl UvcStreamAssembler {
             current_pts: None,
             current_still: false,
             corrupted_current: false,
+            ready: VecDeque::new(),
             frames_received: 0,
             frames_corrupted: 0,
             packets_received: 0,
@@ -142,11 +147,29 @@ impl UvcStreamAssembler {
     }
 
     pub fn reset(&mut self) {
+        self.reset_current_frame();
+        self.ready.clear();
+    }
+
+    fn reset_current_frame(&mut self) {
         self.accumulating.clear();
         self.current_fid = None;
         self.current_pts = None;
         self.current_still = false;
         self.corrupted_current = false;
+    }
+
+    fn push_ready(&mut self, frame: CompleteFrame) {
+        if self.ready.len() >= MAX_READY_FRAMES {
+            self.ready.pop_front();
+        }
+        self.ready.push_back(frame);
+    }
+
+    /// Pops any additional completed frame queued when a single packet both
+    /// closes the previous frame via `FID` toggle and finishes a new one via `EOF`.
+    pub fn pop_frame(&mut self) -> Option<CompleteFrame> {
+        self.ready.pop_front()
     }
 
     /// Feeds one raw UVC packet (starting with the UVC payload header).
@@ -158,63 +181,96 @@ impl UvcStreamAssembler {
         let header = UvcPayloadHeader::parse(packet)?;
         let payload = &packet[header.length as usize..];
 
-        // If the hardware marked this packet as having an error, drop the current frame.
+        // Detect FID toggle before inspecting ERR so a clean prior frame is
+        // finalized and frame metadata never leaks across FID boundaries.
+        let fid_toggled = match self.current_fid {
+            Some(cur) => cur != header.fid,
+            None => false,
+        };
+
+        if fid_toggled {
+            if !self.corrupted_current && !self.accumulating.is_empty() {
+                self.frames_received = self.frames_received.wrapping_add(1);
+                let frame = CompleteFrame {
+                    data: core::mem::take(&mut self.accumulating),
+                    pts: self.current_pts,
+                    fid: self.current_fid.unwrap_or(!header.fid),
+                    still_image: self.current_still,
+                };
+                self.push_ready(frame);
+            } else {
+                self.accumulating.clear();
+            }
+            self.corrupted_current = false;
+            self.current_pts = None;
+            self.current_still = false;
+            self.current_fid = Some(header.fid);
+        } else if self.current_fid.is_none() {
+            self.current_fid = Some(header.fid);
+        }
+
+        // If the hardware marked this packet as having an error, taint and drop
+        // the entire current frame (preserving `current_fid` unless EOF is set so
+        // trailing packets of the same FID are also discarded cleanly).
         if header.error {
-            self.corrupted_current = true;
-            self.frames_corrupted = self.frames_corrupted.wrapping_add(1);
+            if !self.corrupted_current {
+                self.frames_corrupted = self.frames_corrupted.wrapping_add(1);
+            }
             self.accumulating.clear();
-            self.current_fid = None;
+            if header.eof {
+                self.reset_current_frame();
+            } else {
+                self.corrupted_current = true;
+            }
             return Err(StreamError::CorruptFrame);
         }
 
-        let mut completed_frame = None;
-
-        let new_frame = match self.current_fid {
-            None => true,
-            Some(cur) => cur != header.fid,
-        };
-
-        if new_frame {
-            if !self.accumulating.is_empty() {
-                if !self.corrupted_current {
-                    self.frames_received = self.frames_received.wrapping_add(1);
-                    completed_frame = Some(CompleteFrame {
-                        data: core::mem::take(&mut self.accumulating),
-                        pts: self.current_pts,
-                        fid: self.current_fid.unwrap_or(header.fid),
-                        still_image: self.current_still,
-                    });
-                } else {
-                    self.accumulating.clear();
-                }
+        // Drop trailing packets belonging to an already-tainted frame.
+        if self.corrupted_current {
+            if header.eof {
+                self.reset_current_frame();
             }
-            self.corrupted_current = false;
-            self.current_fid = Some(header.fid);
+            return Ok(self.ready.pop_front());
         }
+
         if header.pts.is_some() {
             self.current_pts = header.pts;
         }
-        self.current_still = header.still_image;
+        if header.still_image {
+            self.current_still = true;
+        }
 
         if !payload.is_empty() {
-            let new_len = self.accumulating.len().checked_add(payload.len()).ok_or(StreamError::FrameTooLarge)?;
+            let new_len = self
+                .accumulating
+                .len()
+                .checked_add(payload.len())
+                .ok_or(StreamError::FrameTooLarge)?;
             if new_len > self.max_frame_bytes {
-                self.corrupted_current = true;
                 self.frames_corrupted = self.frames_corrupted.wrapping_add(1);
                 self.accumulating.clear();
+                if header.eof {
+                    self.reset_current_frame();
+                } else {
+                    self.corrupted_current = true;
+                }
                 return Err(StreamError::FrameTooLarge);
             }
             if self.accumulating.try_reserve(payload.len()).is_err() {
-                self.corrupted_current = true;
                 self.frames_corrupted = self.frames_corrupted.wrapping_add(1);
                 self.accumulating.clear();
+                if header.eof {
+                    self.reset_current_frame();
+                } else {
+                    self.corrupted_current = true;
+                }
                 return Err(StreamError::OutOfMemory);
             }
             self.accumulating.extend_from_slice(payload);
         }
 
         if header.eof {
-            if !self.corrupted_current && !self.accumulating.is_empty() {
+            if !self.accumulating.is_empty() {
                 self.frames_received = self.frames_received.wrapping_add(1);
                 let frame = CompleteFrame {
                     data: core::mem::take(&mut self.accumulating),
@@ -222,16 +278,11 @@ impl UvcStreamAssembler {
                     fid: header.fid,
                     still_image: self.current_still,
                 };
-                self.current_fid = None;
-                self.corrupted_current = false;
-                return Ok(Some(frame));
-            } else {
-                self.accumulating.clear();
-                self.current_fid = None;
-                self.corrupted_current = false;
+                self.push_ready(frame);
             }
+            self.reset_current_frame();
         }
 
-        Ok(completed_frame)
+        Ok(self.ready.pop_front())
     }
 }
