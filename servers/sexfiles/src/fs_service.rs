@@ -132,19 +132,25 @@ fn misplaced_pending() -> bool {
 pub fn heal_pending() -> bool {
     misplaced_pending() || matches!(unsafe { &*core::ptr::addr_of!(STATE) }, State::Ready(fs) if !fs.scrubbed())
 }
-static mut SCRUB_STEPS: u64 = 0;
-/// Between requests, after any heal: the next few leaves of the tree read and checked
+static mut SCRUB_PACE: crate::scrub_pace::Pace = crate::scrub_pace::Pace::new();
+/// A request was taken: the check of the tree stands back while they keep coming.
+pub fn request_taken() {
+    if heal_pending() { unsafe { (*core::ptr::addr_of_mut!(SCRUB_PACE)).request(sex_pdx::get_ticks()) } }
+}
+/// Once requests rest (`scrub_pace`), after any heal: the next few leaves of the tree read and checked
 /// (what mounting a format 1 disk did all at once). Damage found here is logged and
 /// committed as "walk me": the next start walks the tree, meets it and repairs.
 fn scrub_idle(fs: &mut Fs<'static, Disk>) {
-    let steps = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_STEPS) };
-    *steps += 1;
-    match fs.scrub_step(16) {
-        Ok(false) => {}
-        Ok(true) => sex_pdx::serial_record!("[files.fs.scrubbed] steps={}", *steps),
+    let pace = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PACE) };
+    let now = sex_pdx::get_ticks();
+    if !pace.due(now) { return; }
+    let (steps, ticks) = (pace.steps(), now.saturating_sub(pace.first));
+    match fs.scrub_step(crate::scrub_pace::LEAVES) {
+        Ok(false) => if steps >= 1024 && steps.is_power_of_two() { sex_pdx::serial_record!("[files.fs.scrub.progress] steps={} quiet={} shared={} ticks={}", steps, pace.quiet, pace.shared, ticks); },
+        Ok(true) => sex_pdx::serial_record!("[files.fs.scrubbed] steps={} quiet={} shared={} ticks={}", steps, pace.quiet, pace.shared, ticks),
         Err(e) => {
             let saved = fs.commit();
-            sex_pdx::serial_record!("[files.fs.scrub.damaged] steps={} error={:?} repair=next_start saved={}", *steps, e, saved.is_ok() as u8);
+            sex_pdx::serial_record!("[files.fs.scrub.damaged] steps={} error={:?} repair=next_start saved={}", steps, e, saved.is_ok() as u8);
         }
     }
 }
