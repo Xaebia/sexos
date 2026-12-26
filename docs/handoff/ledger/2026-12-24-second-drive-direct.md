@@ -29,15 +29,14 @@ flight, and stayed lost until a restart. Two changes:
 - `read_runs` rang the submission doorbell after every completion, also with no new command. The
   same tail twice is an invalid doorbell write in the NVMe specification (Linux avoids it for that
   reason, "Revert nvme-pci: remove last_sq_tail"), and the first drive's path never does it. The
-  likely cause, not proven: the next x17 run says.
+  likely cause, not proven: with both changes the drive has not gone silent again (below).
 - A command of the second drive that takes over 5 s (was 30 s; the first drive waits behind it)
   now stops the controller, brings it up again and sends the read once more. The log line has CSTS:
   all ones means the PCIe link is gone, which a controller reset can't fix. After three resets with
   no good read in between the drive is left alone, as before. A timed-out short read also no longer
   takes the first drive's queue down with it.
 
-The gate makes the emulated drive stall in the middle of a direct read and checks the bytes.
+**x17 with both changes, v648:** 9.5 GB in four runs at 3,220 MiB/s against 1,233 the ordinary way, same
+bytes, no drive error. Images v651 to v659 loaded from it without one too.
 
-**x17, v648, with both changes:** 9.5 GB of direct reads in four runs, no stall, 3,220 MiB/s; the
-same on v651. The same bytes in short pieces took 450 ms there and 44 ms on v646. Waiting longer
-before a polled read sleeps changed nothing (v651, taken out again), so the time goes elsewhere.
+The gate makes the emulated drive stall in the middle of a direct read and checks the bytes.

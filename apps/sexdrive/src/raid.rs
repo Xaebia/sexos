@@ -293,11 +293,6 @@ const LIST_BYTES: u64 = super::PAGE_SIZE / LISTS as u64;
 const _: () = assert!(BLOCK_CMD_RUN / super::PAGE_SIZE * 8 <= LIST_BYTES && LISTS < Q as usize);
 const CID_BASE: u16 = 0x8000;
 
-/// Where the time of bounced reads goes, in TSC cycles: waiting for the drive (and how many
-/// turns), copying out, and `away`, from one read's end to the next one's start (Files, the
-/// program and the messages between them; a longer pause than 2^25 cycles isn't counted).
-struct Short { reads: u64, bytes: u64, wait: u64, turns: u64, copy: u64, away: u64, ended: u64 }
-
 pub struct Controller {
     regs: u64, stride: u64, ready: bool,
     asq: (u64, u64), acq: (u64, u64), sq: (u64, u64), cq: (u64, u64), id: (u64, u64),
@@ -310,7 +305,6 @@ pub struct Controller {
     pub sectors: u64,
     /// Direct reads so far: how many, bytes, TSC cycles.
     direct: (u64, u64, u64),
-    short: Short,
     pub serial: [u8; 20],
 }
 
@@ -325,7 +319,7 @@ fn page() -> Option<(u64, u64)> {
 impl Controller {
     const fn empty() -> Self {
         Controller { regs: 0, stride: 4, ready: false, asq: (0, 0), acq: (0, 0), sq: (0, 0), cq: (0, 0), id: (0, 0), lists: (0, 0),
-            a_tail: 0, a_head: 0, a_phase: 1, tail: 0, head: 0, phase: 1, cid: CID_BASE, run: BLOCK_CMD_RUN, sectors: 0, direct: (0, 0, 0), short: Short { reads: 0, bytes: 0, wait: 0, turns: 0, copy: 0, away: 0, ended: 0 }, serial: [0; 20] }
+            a_tail: 0, a_head: 0, a_phase: 1, tail: 0, head: 0, phase: 1, cid: CID_BASE, run: BLOCK_CMD_RUN, sectors: 0, direct: (0, 0, 0), serial: [0; 20] }
     }
     fn r32(&self, at: u64) -> u32 { unsafe { core::ptr::read_volatile((self.regs + at) as *const u32) } }
     fn w32(&self, at: u64, v: u32) { unsafe { core::ptr::write_volatile((self.regs + at) as *mut u32, v) } }
@@ -485,7 +479,7 @@ impl Controller {
             // doorbell write (NVMe 2.0, "Invalid Doorbell Write Value").
             if self.tail != rung { self.w32(0x1000 + 2 * self.stride, self.tail); }
             if batch.finished() { break; }
-            let wait = super::nvme_wait_any(self.cq.0, batch.ring.cq_head, 0, |cid| batch.accepts(cid), batch.ring.phase, false, SECOND_TICKS);
+            let wait = super::nvme_wait_for(self.cq.0, batch.ring.cq_head, batch.ring.phase, None, false, SECOND_TICKS, |cid| batch.accepts(cid));
             let Ok(done) = wait.result else {
                 self.stopped("runs", batch.flight.len());
                 return BLOCK_ERR_NO_DEVICE;
@@ -524,8 +518,6 @@ impl Controller {
             return 0;
         }
         let cid = self.cid; self.cid = self.cid.wrapping_add(1) | CID_BASE;
-        let now = || unsafe { core::arch::x86_64::_rdtsc() };
-        let began = now();
         let Some(mut transfer) = super::prepare_bounce(false, cid) else { return BLOCK_ERR_NO_DEVICE };
         if transfer.buffer.length < size { return BLOCK_ERR_NO_DEVICE; }
         let Some(prp2) = super::prp2_for(&transfer.buffer, size) else { return BLOCK_ERR_BAD_LEN };
@@ -534,7 +526,7 @@ impl Controller {
         self.queue_read(cid, lba, size / sector, phys, prp2);
         if transfer.submit().is_err() { return BLOCK_ERR_NO_DEVICE; }
         self.w32(0x1000 + 2 * self.stride, self.tail);
-        let wait = super::nvme_wait_any(self.cq.0, self.head, cid, |seen| seen == cid, self.phase, false, SECOND_TICKS);
+        let wait = super::nvme_wait_for(self.cq.0, self.head, self.phase, Some(cid), false, SECOND_TICKS, |seen| seen == cid);
         let Ok(done) = wait.result else {
             // A stopped controller is done with the buffer, as after a completion. Without
             // that the buffer is lost, and the first drive's queue with it.
@@ -550,17 +542,7 @@ impl Controller {
             serial_println!("[sexdrive.nvme2.read.err] reason=status status={:#x} lba={}", status, lba);
             return BLOCK_ERR_NO_DEVICE;
         }
-        let copying = now();
         unsafe { core::ptr::copy_nonoverlapping(va as *const u8, dst_va as *mut u8, size as usize); }
-        let ended = now();
-        let s = &mut self.short;
-        let away = began.saturating_sub(s.ended);
-        *s = Short { reads: s.reads + 1, bytes: s.bytes + size, wait: s.wait + copying.saturating_sub(began), turns: s.turns + wait.turns as u64,
-            copy: s.copy + ended.saturating_sub(copying), away: s.away + if away < 1 << 25 { away } else { 0 }, ended };
-        if s.reads.is_power_of_two() {
-            sex_pdx::serial_record!("[sexdrive.nvme2.short] reads={} total_kib={} wait_kcycles={} turns={} copy_kcycles={} away_kcycles={}",
-                s.reads, s.bytes >> 10, s.wait >> 10, s.turns, s.copy >> 10, s.away >> 10);
-        }
         0
     }
 }

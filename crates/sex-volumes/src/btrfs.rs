@@ -562,7 +562,7 @@ impl Volume for Btrfs {
             // Only a regular piece, neither compressed nor encrypted, is on the disk as it is.
             if h[20] != 1 || h[16] != 0 || h[17] != 0 || le16(h, 18) != 0 || bytenr == 0 || file_at > at { break; }
             while at < stop {
-                let from = bytenr.checked_add(ext_off + (at - file_at)).ok_or(Error::Corrupt)?;
+                let from = ext_off.checked_add(at - file_at).and_then(|o| bytenr.checked_add(o)).ok_or(Error::Corrupt)?;
                 let (disk_at, room) = self.map(from)?;
                 let n = room.min(stop - at);
                 if n == 0 { return Err(Error::Corrupt); }
