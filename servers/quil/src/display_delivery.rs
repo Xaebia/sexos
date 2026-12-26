@@ -10,9 +10,15 @@ struct Batch {
     awaiting: Option<u16>,
     /// Polls spent waiting for the reply; a lost reply re-sends the batch.
     waits: u32,
+    /// Tick the batch was committed (0: not known).
+    sent_at: u64,
 }
 /// Polls to wait for Display's reply before sending the batch again.
 const REPLY_RETRY: u32 = 4096;
+/// Milliseconds to wait for Display's reply before sending the batch again. An idle
+/// Quil polls only every 64 ticks, so the poll count alone left a refused batch (Display
+/// still owed an older one) unseen for minutes.
+const REPLY_RETRY_MS: u64 = 500;
 pub struct Outbox {
     active: Option<Batch>,
     latest: Option<Batch>,
@@ -60,6 +66,7 @@ impl Outbox {
             selected: false,
             awaiting: None,
             waits: 0,
+            sent_at: 0,
         };
         if self.active.is_none() {
             // An ACK can leave latest queued until the next poll. A newer
@@ -118,6 +125,16 @@ impl Outbox {
     pub fn poll(
         &mut self,
         sid: u64,
+        send: impl FnMut(u64, u64, u64, u64) -> Result<(), u64>,
+        done: impl FnMut(u64, usize),
+    ) {
+        self.poll_at(0, sid, send, done)
+    }
+    /// `poll` that also re-sends once `REPLY_RETRY_MS` pass without a reply (`now` in ticks).
+    pub fn poll_at(
+        &mut self,
+        now: u64,
+        sid: u64,
         mut send: impl FnMut(u64, u64, u64, u64) -> Result<(), u64>,
         mut done: impl FnMut(u64, usize),
     ) {
@@ -141,7 +158,8 @@ impl Outbox {
             };
             if b.awaiting.is_some() {
                 b.waits += 1;
-                if b.waits < REPLY_RETRY {
+                let late = b.sent_at != 0 && now.saturating_sub(b.sent_at) >= REPLY_RETRY_MS;
+                if b.waits < REPLY_RETRY && !late {
                     return;
                 }
                 // No reply: Display refused this batch while it still owed the
@@ -150,7 +168,7 @@ impl Outbox {
                     b.text.bytes.fill(0);
                     *b = next;
                 } else {
-                    (b.begun, b.offset, b.selected, b.awaiting, b.waits) = (false, 0, false, None, 0);
+                    (b.begun, b.offset, b.selected, b.awaiting, b.waits, b.sent_at) = (false, 0, false, None, 0, 0);
                 }
             }
             let region = self.region;
@@ -222,6 +240,7 @@ impl Outbox {
             } else {
                 done(b.paint, b.text.len);
                 b.awaiting = Some(surface);
+                b.sent_at = now;
                 return;
             }
         }
