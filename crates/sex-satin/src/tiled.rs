@@ -17,6 +17,13 @@ use crate::image::{fields, put, Error, Field, Format, MAX_SIDE};
 /// `nvk_ring::OP_BIND` takes it in the record's `flags`.
 pub const PTE_KIND: u32 = 0x06;
 
+/// `NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE`: the GPU keeps what it draws there
+/// compressed where that works, which saves memory traffic, not memory. For VRAM in pages
+/// of [`COMPRESSED_PAGE`] or larger. Whatever is read or written through such a page sees
+/// plain texels; the same memory through a page of another kind does not.
+pub const COMPRESSED_KIND: u32 = 0x08;
+pub const COMPRESSED_PAGE: u64 = 1 << 16;
+
 const GOB_WIDTH: u32 = 64;
 const GOB_ROWS: u32 = 8;
 const GOB_BYTES: u64 = 512;
@@ -90,6 +97,8 @@ pub struct Shape {
 pub struct Tiled {
     pub va: u64,
     pub shape: Shape,
+    /// In pages of [`COMPRESSED_KIND`].
+    pub compressed: bool,
 }
 
 /// The part of an image a texture header shows (`VkImageViewCreateInfo`).

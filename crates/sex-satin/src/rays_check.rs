@@ -461,7 +461,6 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>, on_cores: bool) -> Result<Wrong, Error
 pub struct Picture {
     /// RGBA, 8 bits each, `size` rows of `size`. Alpha is 0 where the camera sees sky.
     pub pixels: Vec<u32>,
-    pub ns: u64,
     pub triangles: usize,
 }
 
@@ -472,8 +471,20 @@ const FIELD: usize = 8;
 /// Rays a lane in [`speed`].
 pub const RAYS_EACH: u32 = 8;
 
+/// Told how many nanoseconds each run took on the GPU; the work runs again while it says so.
+pub type Again<'a> = &'a mut dyn FnMut(u64) -> bool;
+
 /// A field of balls on a floor.
-fn field<Q: Queue>(dev: &mut Device<Q>) -> Result<(Scene, [RayShape; 2]), Error> {
+pub struct Field {
+    /// Three corners a triangle.
+    pub ball: Vec<[f32; 3]>,
+    pub floor: [[f32; 3]; 4],
+    pub floor_index: [[u32; 3]; 2],
+    /// The floor, then the balls; an instance's custom number is its place here.
+    pub placed: Vec<[[f32; 4]; 3]>,
+}
+
+pub fn field() -> Field {
     // A cube's faces blown up into a ball.
     let mut ball = Vec::new();
     for face in 0..6 {
@@ -493,59 +504,67 @@ fn field<Q: Queue>(dev: &mut Device<Q>) -> Result<(Scene, [RayShape; 2]), Error>
         }
     }
     let floor = [[-60.0, 0.0, -60.0], [60.0, 0.0, -60.0], [-60.0, 0.0, 60.0], [60.0, 0.0, 60.0]];
-    let index = [[0, 2, 1], [1, 2, 3]];
-    let ball = dev.create_shape(&[Geometry::Triangles { vertices: &ball, indices: None, opaque: true }])?;
-    let floor = dev.create_shape(&[Geometry::Triangles { vertices: &floor, indices: Some(&index), opaque: true }])?;
     let mut r = Random(3);
-    let mut instances = vec![Instance::new(&floor, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])];
+    let mut placed = vec![[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]];
     for z in 0..FIELD {
         for x in 0..FIELD {
             let s = r.between(0.35, 0.95);
             let (x, z) = (2.0 * x as f32 - 7.0 + r.between(-0.2, 0.2), 2.0 * z as f32 - 4.0 + r.between(-0.2, 0.2));
-            let mut i = Instance::new(&ball, [[s, 0.0, 0.0, x], [0.0, s, 0.0, s], [0.0, 0.0, s, z]]);
-            i.custom = instances.len() as u32;
-            instances.push(i);
+            placed.push([[s, 0.0, 0.0, x], [0.0, s, 0.0, s], [0.0, 0.0, s, z]]);
         }
     }
+    Field { ball, floor, floor_index: [[0, 2, 1], [1, 2, 3]], placed }
+}
+
+fn build<Q: Queue>(dev: &mut Device<Q>, f: &Field) -> Result<(Scene, [RayShape; 2]), Error> {
+    let ball = dev.create_shape(&[Geometry::Triangles { vertices: &f.ball, indices: None, opaque: true }])?;
+    let floor = dev.create_shape(&[Geometry::Triangles { vertices: &f.floor, indices: Some(&f.floor_index), opaque: true }])?;
+    let instance = |(i, at): (usize, &[[f32; 4]; 3])| Instance { custom: i as u32, ..Instance::new(if i == 0 { &floor } else { &ball }, *at) };
+    let instances: Vec<Instance> = f.placed.iter().enumerate().map(instance).collect();
     let scene = dev.create_scene(&instances)?;
     Ok((scene, [ball, floor]))
 }
 
-/// How long `RAYS_EACH` rays from each of `size` x `size` lanes take, in nanoseconds, and
-/// how many hit something. For the kinds see `ray_speed.comp`.
-pub fn speed<Q: Queue>(dev: &mut Device<Q>, size: u32, kind: u32, on_cores: bool) -> Result<(u64, u64), Error> {
-    let (scene, shapes) = field(dev)?;
-    let out = dev.create_buffer(u64::from(size * size) * 4)?;
+/// How many of its `RAYS_EACH` rays hit something, for each of `size` x `size` lanes. For the
+/// kinds see `ray_speed.comp`.
+pub fn speed<Q: Queue>(dev: &mut Device<Q>, size: u32, kind: u32, on_cores: bool, again: Again) -> Result<Vec<u32>, Error> {
+    let (scene, shapes) = build(dev, &field())?;
+    let out = dev.create_local_buffer(u64::from(size * size) * 4)?;
     let clock = dev.create_buffer(32)?;
     let pipeline = dev.create_pipeline_with(&sex_bobbin::samples::ray_speed(), &how(on_cores))?;
     let set = [Bound::Buffer(&scene.buffer), Bound::Buffer(&out)];
     let groups = size.div_ceil(8);
-    let ns = time(dev, &mut |c, dev, p| c.dispatch_bound(dev, p, &[&set], &[kind, size, RAYS_EACH], [groups, groups, 1]), &pipeline, &clock)?;
+    while again(time(dev, &mut |c, dev, p| c.dispatch_bound(dev, p, &[&set], &[kind, size, RAYS_EACH], [groups, groups, 1]), &pipeline, &clock)?) {}
     let mut hits = vec![0u32; (size * size) as usize];
     dev.read(&out, 0, &mut hits)?;
     for b in [out, clock, scene.buffer, shapes[0].buffer, shapes[1].buffer] {
         dev.destroy_buffer(b)?;
     }
     dev.destroy_pipeline(pipeline)?;
-    Ok((ns, hits.iter().map(|&h| u64::from(h)).sum()))
+    Ok(hits)
+}
+
+/// What `ray_picture.comp` is told: the camera, the picture's size, sky rays a pixel.
+pub fn camera(size: u32, sky: u32) -> [u32; 16] {
+    let (w, s) = (size as f32, sky as f32);
+    [0.0, 3.2, -9.5, 1.0, 1.0, 0.0, 0.0, w, 0.0, 0.94, 0.34, w, 0.0, -0.34, 0.94, s].map(f32::to_bits)
 }
 
 /// That field, with `sky` rays a pixel for the light of the sky.
-pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, on_cores: bool) -> Result<Picture, Error> {
-    let (scene, [ball, floor]) = field(dev)?;
-    let out = dev.create_buffer(u64::from(size * size) * 4)?;
+pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, on_cores: bool, again: Again) -> Result<Picture, Error> {
+    let (scene, [ball, floor]) = build(dev, &field())?;
+    let out = dev.create_local_buffer(u64::from(size * size) * 4)?;
     let clock = dev.create_buffer(32)?;
     let pipeline = dev.create_pipeline_with(&sex_bobbin::samples::ray_picture(), &how(on_cores))?;
-    let (w, s) = (size as f32, sky as f32);
-    let push = [0.0, 3.2, -9.5, 1.0, 1.0, 0.0, 0.0, w, 0.0, 0.94, 0.34, w, 0.0, -0.34, 0.94, s].map(f32::to_bits);
+    let push = camera(size, sky);
     let set = [Bound::Buffer(&scene.buffer), Bound::Buffer(&out)];
     let groups = size.div_ceil(8);
-    let ns = time(dev, &mut |c, dev, p| c.dispatch_bound(dev, p, &[&set], &push, [groups, groups, 1]), &pipeline, &clock)?;
+    while again(time(dev, &mut |c, dev, p| c.dispatch_bound(dev, p, &[&set], &push, [groups, groups, 1]), &pipeline, &clock)?) {}
     let mut pixels = vec![0u32; (size * size) as usize];
     dev.read(&out, 0, &mut pixels)?;
     for b in [out, clock, scene.buffer, ball.buffer, floor.buffer] {
         dev.destroy_buffer(b)?;
     }
     dev.destroy_pipeline(pipeline)?;
-    Ok(Picture { pixels, ns, triangles: 2 + FIELD * FIELD * 12 * BALL * BALL })
+    Ok(Picture { pixels, triangles: 2 + FIELD * FIELD * 12 * BALL * BALL })
 }
