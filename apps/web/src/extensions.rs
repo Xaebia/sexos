@@ -698,7 +698,9 @@ impl Browser {
                     self.ext_deliver(&from, &json!({ "k": "reply", "n": n, "e": "Cannot message privileged tab." }));
                     return;
                 }
-                let can_see_tab = self.extensions.list[ei].manifest.can_query_tab(&self.url);
+                // An extension always sees the tab that shows one of its own pages.
+                let own_tab = split_url(&self.url).is_some_and(|(own, _)| own == id);
+                let can_see_tab = own_tab || self.extensions.list[ei].manifest.can_query_tab(&self.url);
                 let tab_val = if can_see_tab {
                     serde_json::from_str::<Value>(&self.ext_tab()).unwrap_or(Value::Null)
                 } else {
