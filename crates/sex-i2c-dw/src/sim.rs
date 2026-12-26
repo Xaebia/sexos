@@ -33,14 +33,24 @@ pub struct Sim<D: Device> {
     rx_delay_left: usize,
     /// Inject an arbitration-lost abort on the next transfer.
     pub arb_lost_next: bool,
+    /// When true, DesignWare registers return 0xFFFF_FFFF after `reads_before_gone` reads.
+    pub reads_before_gone: Option<usize>,
+    /// When true, `IC_ENABLE = 0` is ignored until `IC_ENABLE` `ABORT` (`1 << 1`) is written.
+    pub stuck_until_abort: bool,
+    /// When true, `IC_ENABLE` ignores `ENABLE = 1` (simulates enable timeout).
+    pub refuse_enable: bool,
+    /// When true, the simulated device only responds to 10-bit addressing.
+    pub ten_bit_device: bool,
 }
 
 impl<D: Device> Sim<D> {
     pub fn new(address: u16, device: D) -> Self {
         Self { address, device, regs: [0; 0x400 / 4], rx: VecDeque::new(), pending_write: Vec::new(), in_transfer: false,
             abort_source: 0, raw: 0, nacked: false, restarts: 0, stops: 0, max_rx_level: 0, comp_type: COMP_TYPE,
-            lpss_released: false, require_lpss_reset: false, hang: false, rx_depth: 16, rx_delay_polls: 0, rx_delay_left: 0, arb_lost_next: false }
+            lpss_released: false, require_lpss_reset: false, hang: false, rx_depth: 16, rx_delay_polls: 0, rx_delay_left: 0,
+            arb_lost_next: false, reads_before_gone: None, stuck_until_abort: false, refuse_enable: false, ten_bit_device: address > 0x7f }
     }
+    fn is_ten_bit(&self) -> bool { self.reg(IC_CON) & CON_10BIT_MASTER != 0 }
     pub fn seed_stale_rx(&mut self, bytes: &[u8]) {
         for &b in bytes { self.rx.push_back(b); }
     }
@@ -59,8 +69,8 @@ impl<D: Device> Sim<D> {
             if self.arb_lost_next {
                 self.arb_lost_next = false;
                 self.abort(ABRT_ARB_LOST);
-            } else if self.target() != self.address {
-                self.abort(ABRT_7B_ADDR_NOACK);
+            } else if self.target() != self.address || self.is_ten_bit() != self.ten_bit_device || (self.ten_bit_device && self.reg(IC_TAR) & TAR_10BIT_MASTER == 0) {
+                self.abort(if self.ten_bit_device { ABRT_10ADDR1_NOACK } else { ABRT_7B_ADDR_NOACK });
             }
         }
         if cmd & CMD_RESTART != 0 { self.restarts += 1; self.flush_write(); }
@@ -89,6 +99,10 @@ impl<D: Device> Sim<D> {
 
 impl<D: Device> Regs for Sim<D> {
     fn read(&mut self, offset: u32) -> u32 {
+        if let Some(left) = self.reads_before_gone.as_mut() {
+            if *left == 0 { return u32::MAX; }
+            *left -= 1;
+        }
         if self.require_lpss_reset && !self.lpss_released && offset < LPSS_PRIVATE {
             return u32::MAX;
         }
@@ -121,7 +135,22 @@ impl<D: Device> Regs for Sim<D> {
                 self.command(value)
             }
             IC_ENABLE => {
-                if value & 1 == 0 {
+                if value & ENABLE_ABORT != 0 {
+                    self.stuck_until_abort = false;
+                    self.hang = false;
+                    self.in_transfer = false;
+                    self.nacked = false;
+                    self.pending_write.clear();
+                    self.regs[offset as usize / 4] = value & !ENABLE_ABORT;
+                    return;
+                }
+                if value & ENABLE_EN == 0 && self.stuck_until_abort {
+                    return;
+                }
+                if value & ENABLE_EN != 0 && self.refuse_enable {
+                    return;
+                }
+                if value & ENABLE_EN == 0 {
                     self.in_transfer = false;
                     self.nacked = false;
                     self.pending_write.clear();
