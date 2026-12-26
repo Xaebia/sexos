@@ -15,13 +15,12 @@
 - **Needs:** a driver that sees the end of a batch without a call to the service (status page or
   the program's own done word). The Mesa 26.3.3 driver has both; the 1 ms wait dates from a
   service that told only a waiting caller. `vkGetFenceStatus` alone needs the same.
-- **To compare:** `--env CROSSDRESS_PRESENT=wait` turns the early present off.
+- **To compare:** `crossdress-vk --present-wait` turns the early present off.
 - **Checked on the host:** the order of turns and the sleeps (unit test), Crossdress's own tests,
   the Vulkan triangle on lavapipe. The Wine and DXVK tests skip here, for want of their files.
-- **Result (x17, v669, Doom 854x515, two runs each):** 384 and 384 fps against 341 and 331 with
-  the driver before (1c8b2d998), both after the first 14 s. With `CROSSDRESS_PRESENT=wait` 341 and
-  384. vkQuake 200 (its own limit), Diablo about 470, each with a resize and a close, no fault.
-- **New, off by default:** `--env CROSSDRESS_GPU_TIME=1` prints `[crossdress.vk.gpu]` once a second:
+- **Result (x17, v669, Doom 854x515, 60 s each):** 384, 341, 384 and 384 fps against 341 and
+  331 with the driver before (1c8b2d998), all after the first 14 s. vkQuake 200 (its own limit), Diablo about 470, each with a resize and a close, no fault.
+- **New, off by default:** `--gpu-time` prints `[crossdress.vk.gpu]` once a second:
   the time the RTX worked, had nothing to do, and had work it had not begun. The GPU writes its own
   clock before and after each batch (semaphore release with timestamp). `gpu_ms` in the service's
   `phase=time` line only says that work was outstanding.

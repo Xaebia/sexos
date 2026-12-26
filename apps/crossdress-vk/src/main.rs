@@ -308,7 +308,9 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Default)]
 struct GpuTrace { batches: u64, busy_ns: u64, cpu_ns: u64, start_ns: u64 }
-/// `--env CROSSDRESS_GPU_TIME=1`: `[crossdress.vk.gpu]` lines, for a small cost per batch.
+/// `--present-wait`: a present waits for its frame, to compare with the early one.
+static PRESENT_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--gpu-time`: `[crossdress.vk.gpu]` lines, for a small cost per batch.
 static GPU_TIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(not(feature = "nvk"))]
 unsafe fn sexos_nvk_gpu_trace_on() {}
@@ -342,9 +344,7 @@ impl Platform for Nvk {
         if !unsafe { sexos_nvk_wsi_bind_surface(id, &target) } { return Err(ERROR_INITIALIZATION_FAILED); }
         // One host thread serves all the cell's threads, so a present that waits for the
         // GPU stops the whole game. Finished frames are shown from `callback` and `sleep`.
-        // `--env CROSSDRESS_PRESENT=wait` turns that off, to compare the two.
-        let wait = std::env::var("CROSSDRESS_PRESENT").is_ok_and(|v| v == "wait");
-        unsafe { sexos_nvk_wsi_defer_presents(!wait); }
+        unsafe { sexos_nvk_wsi_defer_presents(!PRESENT_WAITS.load(Relaxed)); }
         let create = self.proc_addr(instance, c"vkCreateSexosSurfaceSEX");
         if create == 0 { return Err(ERROR_EXTENSION_NOT_PRESENT); }
         let create: unsafe extern "C" fn(u64, *const SurfaceInfo, *const c_void, *mut u64) -> i32 = unsafe { core::mem::transmute(create) };
@@ -704,10 +704,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    if std::env::var("CROSSDRESS_GPU_TIME").is_ok_and(|v| v == "1") {
-        GPU_TIME.store(true, Relaxed);
-        unsafe { sexos_nvk_gpu_trace_on(); }
-    }
+    if GPU_TIME.load(Relaxed) { unsafe { sexos_nvk_gpu_trace_on(); } }
     let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), fine: None, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
@@ -785,6 +782,8 @@ fn main() {
             // An environment variable for the Windows program: --env NAME=value.
             "--env" => if let Some(v) = it.next() { env_list.push(v); },
             "--winver" => winver = it.next(),
+            "--present-wait" => PRESENT_WAITS.store(true, Relaxed),
+            "--gpu-time" => GPU_TIME.store(true, Relaxed),
             // The first plain word is the program, the rest are its own arguments.
             _ if path.is_some() => { if !args.is_empty() { args.push(' '); } args.push_str(&a); }
             _ => path = Some(a),
@@ -793,7 +792,7 @@ fn main() {
     // A game gets more than a small Windows program (DevilutionX needs about 1 GiB).
     if cell_mib == 0 { cell_mib = if game_dir.is_some() { GAME_CELL_MIB } else if wine_dir.is_some() { WINE_CELL_MIB } else { DEFAULT_CELL_MIB }; }
     sex_std::name_window(b"Crossdress");
-    log(&format!("[crossdress.vk.start] program={} wine={} nvk={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), wine_dir.as_deref().unwrap_or("no"), cfg!(feature = "nvk") as u8));
+    log(&format!("[crossdress.vk.start] program={} wine={} nvk={} present_waits={} gpu_time={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), wine_dir.as_deref().unwrap_or("no"), cfg!(feature = "nvk") as u8, PRESENT_WAITS.load(Relaxed) as u8, GPU_TIME.load(Relaxed) as u8));
     // C code under the bridge (Mesa) that calls abort(): say during which command, and
     // which return addresses are on the stack (as offsets from `main`, for a symbol table).
     sex_libc::set_exit(abort_exit);
