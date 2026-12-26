@@ -197,7 +197,7 @@ static S5: AtomicU32 = AtomicU32::new(u32::MAX);
 /// How the last start ended, kept in the RTC across resets and the power button
 /// (`clock_source::mark`); the next start logs it as `[power.last_end]`.
 mod end { pub const KERNEL: u8 = 0x10; pub const FILES: u8 = 0x20; pub const BEGIN: u8 = 0x30; pub const FLUSHED: u8 = 0x31;
-    pub const RESTART: u8 = 0x40; pub const FADT: u8 = 0x41; pub const CF9: u8 = 0x42; pub const KBC: u8 = 0x43; pub const TRIPLE: u8 = 0x44;
+    pub const RESTART: u8 = 0x40; pub const FADT: u8 = 0x41; pub const CF9: u8 = 0x42; pub const KBC: u8 = 0x43; pub const TRIPLE: u8 = 0x44; pub const FULL: u8 = 0x45;
     pub const OFF: u8 = 0x50; pub const CUT: u8 = 0x51; }
 /// Flags: 1 = a driver held a switched-power device (the RTX) at the mark, 2 = unknown.
 fn end_mark(stage: u8) {
@@ -213,6 +213,7 @@ fn log_last_end() {
         end::FILES => "running: the last start ended without a SexOS restart or off (power button, hang, power loss)",
         end::BEGIN | end::FLUSHED | end::RESTART => "in_restart: stopped inside SexOS before the reset was written",
         end::FADT | end::CF9 | end::KBC => "reset_written: the CPU stopped after the reset; a hang after this is firmware or loader",
+        end::FULL => "full_reset_written: 0xCF9 0x0E (power-cycling reset) was written; a hang after this is firmware or loader",
         end::TRIPLE => "reset_failed: every reset method returned",
         end::OFF => "off", end::CUT => "cut", _ => "unknown",
     };
@@ -863,10 +864,25 @@ pub fn cut(by: u32) -> ! {
     restart()
 }
 
+const FULL_RESET_FIRST: bool = true;
 pub fn restart() -> ! {
     serial_println!("[acpi.power.restart] entering=1");
     stop_everything();
     end_mark(end::RESTART);
+    // x17 experiment (12-26): its FADT reset register is 0xB2, the SMI port, so the
+    // firmware's SMM does the reset and twice left the machine in Dell SupportAssist.
+    // A full reset (power-cycles the platform, as `cut` does) goes first; the warm
+    // methods stay as fallbacks.
+    if FULL_RESET_FIRST {
+        serial_println!("[acpi.power.restart] method=port_cf9_full");
+        end_mark(end::FULL);
+        unsafe {
+            Port::<u8>::new(0xCF9).write(0x02);
+            stall_us(10);
+            Port::<u8>::new(0xCF9).write(0x0E);
+        }
+        stall_us(50_000);
+    }
     if let Some((g, value)) = FIXED.get().and_then(|f| f.reset) {
         serial_println!("[acpi.power.restart] method=fadt_reset_register");
         end_mark(end::FADT);
