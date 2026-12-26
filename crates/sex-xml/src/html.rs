@@ -47,54 +47,6 @@ impl Walk {
             }
         }
     }
-    fn node(&mut self, n: &Node) {
-        let name = crate::local(&n.name);
-        if SKIP.iter().any(|s| s.eq_ignore_ascii_case(name)) { return; }
-        let kind = if name.len() == 2
-            && matches!(name.as_bytes()[0], b'h' | b'H')
-            && (b'1'..=b'6').contains(&name.as_bytes()[1])
-        {
-            Some(Kind::Heading(name.as_bytes()[1] - b'0'))
-        } else if name.eq_ignore_ascii_case("li") {
-            Some(Kind::Item)
-        } else if name.eq_ignore_ascii_case("blockquote") {
-            Some(Kind::Quote)
-        } else if name.eq_ignore_ascii_case("pre") {
-            Some(Kind::Pre)
-        } else if BLOCK.iter().any(|s| s.eq_ignore_ascii_case(name)) {
-            Some(Kind::Para)
-        } else {
-            None
-        };
-        if name.eq_ignore_ascii_case("br") {
-            self.flush();
-            return;
-        } else if name.eq_ignore_ascii_case("img") || name.eq_ignore_ascii_case("image") {
-            if let Some(alt) = n.attr("alt").filter(|a| !a.trim().is_empty()) {
-                self.space = true;
-                self.text("[");
-                self.cur.push_str(alt.trim());
-                self.cur.push(']');
-            }
-            return;
-        }
-        let outer = self.kind;
-        if let Some(k) = kind {
-            self.flush();
-            // A paragraph inside a quote or list item stays a quote or item.
-            self.kind = if k == Kind::Para && outer != Kind::Para { outer } else { k };
-        }
-        if (name.eq_ignore_ascii_case("td") || name.eq_ignore_ascii_case("th")) && !self.cur.is_empty() {
-            self.cur.push_str("  ");
-        }
-        for c in &n.children {
-            match c { Child::Text(t) => self.text(t), Child::Element(e) => self.node(e) }
-        }
-        if kind.is_some() {
-            self.flush();
-            self.kind = outer;
-        }
-    }
 }
 
 /// The blocks of text in an HTML document or fragment.
@@ -102,9 +54,67 @@ pub fn blocks(html: &str) -> Vec<Block> { blocks_of(&parse(html)) }
 
 /// The blocks of text under an already parsed node.
 pub fn blocks_of(root: &Node) -> Vec<Block> {
+    enum Frame<'a> {
+        Child(&'a Child),
+        Exit(Kind),
+    }
     let mut w = Walk { blocks: Vec::new(), cur: String::new(), kind: Kind::Para, space: false };
-    for c in &root.children {
-        match c { Child::Text(t) => w.text(t), Child::Element(e) => w.node(e) }
+    let mut stack: Vec<Frame<'_>> = root.children.iter().rev().map(Frame::Child).collect();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Exit(outer) => {
+                w.flush();
+                w.kind = outer;
+            }
+            Frame::Child(Child::Text(t)) => w.text(t),
+            Frame::Child(Child::Element(n)) => {
+                let name = crate::local(&n.name);
+                if SKIP.iter().any(|s| s.eq_ignore_ascii_case(name)) { continue; }
+                let kind = if name.len() == 2
+                    && matches!(name.as_bytes()[0], b'h' | b'H')
+                    && (b'1'..=b'6').contains(&name.as_bytes()[1])
+                {
+                    Some(Kind::Heading(name.as_bytes()[1] - b'0'))
+                } else if name.eq_ignore_ascii_case("li") {
+                    Some(Kind::Item)
+                } else if name.eq_ignore_ascii_case("blockquote") {
+                    Some(Kind::Quote)
+                } else if name.eq_ignore_ascii_case("pre") {
+                    Some(Kind::Pre)
+                } else if BLOCK.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                    Some(Kind::Para)
+                } else {
+                    None
+                };
+                if name.eq_ignore_ascii_case("br") {
+                    w.flush();
+                    continue;
+                } else if name.eq_ignore_ascii_case("img") || name.eq_ignore_ascii_case("image") {
+                    if let Some(alt) = n.attr("alt").filter(|a| !a.trim().is_empty()) {
+                        w.space = true;
+                        w.text("[");
+                        w.cur.push_str(alt.trim());
+                        w.cur.push(']');
+                    }
+                    continue;
+                }
+                let outer = w.kind;
+                if let Some(k) = kind {
+                    w.flush();
+                    // A paragraph inside a quote or list item stays a quote or item.
+                    w.kind = if k == Kind::Para && outer != Kind::Para { outer } else { k };
+                }
+                if (name.eq_ignore_ascii_case("td") || name.eq_ignore_ascii_case("th")) && !w.cur.is_empty() {
+                    w.cur.push_str("  ");
+                }
+                if kind.is_some() {
+                    stack.push(Frame::Exit(outer));
+                }
+                for c in n.children.iter().rev() {
+                    stack.push(Frame::Child(c));
+                }
+            }
+        }
     }
     w.flush();
     w.blocks

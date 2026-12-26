@@ -252,9 +252,16 @@ mod tests {
         assert!(g(1900, 2, 29, 0, 0, 0).to_timestamp().is_none());
         assert!(g(2024, 2, 30, 0, 0, 0).to_timestamp().is_none());
         for bad in [g(2024, 0, 1, 0, 0, 0), g(2024, 13, 1, 0, 0, 0), g(2024, 4, 31, 0, 0, 0), g(2024, 1, 1, 24, 0, 0),
-                    g(2024, 1, 1, 0, 60, 0), g(2024, 1, 1, 0, 0, 60), g(MAX_YEAR + 1, 1, 1, 0, 0, 0)] {
+                    g(2024, 1, 1, 0, 60, 0), g(2024, 1, 1, 0, 0, 60), g(MAX_YEAR + 1, 1, 1, 0, 0, 0),
+                    g(2024, 1, 0, 0, 0, 0), g(2023, 2, 29, 0, 0, 0), g(2100, 2, 29, 0, 0, 0),
+                    g(-100, 2, 29, 0, 0, 0), g(i64::MIN, 1, 1, 0, 0, 0), g(i64::MAX, 1, 1, 0, 0, 0),
+                    g(MIN_YEAR - 1, 12, 31, 0, 0, 0)] {
             assert!(bad.to_timestamp().is_none(), "{bad:?}");
         }
+        assert_eq!(days_in_month(2024, 0), 0);
+        assert_eq!(days_in_month(2024, 13), 0);
+        assert!(is_leap_year(i64::MIN) || !is_leap_year(i64::MIN));
+        assert!(is_leap_year(i64::MAX) || !is_leap_year(i64::MAX));
     }
 
     #[test]

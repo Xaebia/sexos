@@ -209,3 +209,54 @@ fn deep_flattened_stray_close_is_linear_not_quadratic() {
         );
     }
 }
+
+#[test]
+fn doctype_quotes_and_comments_do_not_break_out() {
+    let doc = parse("<!DOCTYPE x [ <!ENTITY a \"]>leak\"> <!ENTITY b \"[\"> <!-- ]> --> ]><ok>1</ok>");
+    assert_eq!(doc.child("ok").map(|n| n.text()).as_deref(), Some("1"));
+    assert!(!doc.text().contains("leak"), "quoted ]> broke out of DOCTYPE: {:?}", doc.text());
+}
+
+#[test]
+fn empty_close_tag_does_not_desync_flattened_overflow() {
+    let lim = Limits { max_depth: 1, max_flattened: 1, ..Limits::DEFAULT };
+    // 1 kept <a>, 1 tracked <b>, 2 overflow <c><d>. Bogus </> tags must NOT decrement overflow.
+    let doc = "<a><b><c><d></></></d></c></b><inside>yes</inside></a>";
+    let root = parse_with_limits(doc, lim);
+    let a = root.child("a").expect("a");
+    assert!(a.text().contains("yes"), "bogus </> closed <a> early: {root:?}");
+}
+
+#[test]
+fn deep_tree_walk_and_drop_are_iterative() {
+    // Run on a constrained 2 MiB stack so recursive Drop/text/find/blocks_of overflow immediately.
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let depth = 15_000;
+            let deep = format!("{}{}{}", "<a>".repeat(depth), "<p>leaf</p>", "</a>".repeat(depth));
+            let lim = Limits { max_depth: depth + 16, max_nodes: depth + 16, ..Limits::DEFAULT };
+            let root = parse_with_limits(&deep, lim);
+            assert_eq!(root.text(), "leaf");
+            assert_eq!(root.find("p").map(|n| n.text()).as_deref(), Some("leaf"));
+            let mut found = Vec::new();
+            root.find_all("p", &mut found);
+            assert_eq!(found.len(), 1);
+            let blocks = sex_xml::html::blocks_of(&root);
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].text, "leaf");
+            drop(root);
+        })
+        .expect("spawn");
+    handle.join().expect("deep tree walk/drop must not stack overflow");
+}
+
+#[test]
+fn text_of_utf16_odd_byte_and_body_encoding_guard() {
+    // Odd trailing byte in UTF-16LE/BE becomes U+FFFD rather than being silently dropped.
+    assert_eq!(sex_xml::text_of(&[0xFF, 0xFE, b'a', 0, 0x41]), "a\u{FFFD}");
+    assert_eq!(sex_xml::text_of(&[0xFE, 0xFF, 0, b'a', 0x41]), "a\u{FFFD}");
+    // Body text mentioning encoding="windows-1251" before `?>` must not hijack UTF-8 decoding.
+    let body = "<doc encoding=\"windows-1251\">café ?></doc>".as_bytes();
+    assert_eq!(sex_xml::text_of(body), "<doc encoding=\"windows-1251\">café ?></doc>");
+}

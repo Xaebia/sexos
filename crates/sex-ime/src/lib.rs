@@ -86,14 +86,18 @@ impl Pinyin {
     }
 
     fn set_commit(&mut self, text: &str) {
-        let n = text.len().min(COMMIT_MAX);
+        let mut n = text.len().min(COMMIT_MAX);
+        while n > 0 && !text.is_char_boundary(n) { n -= 1; }
         self.commit[..n].copy_from_slice(&text.as_bytes()[..n]);
         self.commit_len = n;
     }
 
     fn choose(&mut self, index: usize) -> Outcome {
         let Some((words, covered)) = self.entry() else { return Outcome::Changed };
-        let Some(word) = words.split(' ').filter(|w| !w.is_empty()).nth(self.page * PAGE + index) else { return Outcome::Changed };
+        let Some(pos) = self.page.checked_mul(PAGE).and_then(|base| base.checked_add(index)) else {
+            return Outcome::Changed;
+        };
+        let Some(word) = words.split(' ').filter(|w| !w.is_empty()).nth(pos) else { return Outcome::Changed };
         self.set_commit(word);
         self.preedit.copy_within(covered..self.len, 0);
         self.len -= covered;
@@ -122,7 +126,16 @@ impl Pinyin {
             }
             Input::Backspace => { self.len -= 1; self.page = 0; Outcome::Changed }
             Input::Escape => { self.len = 0; self.page = 0; Outcome::Changed }
-            Input::NextPage => { if self.candidates().count() == PAGE { self.page += 1; } Outcome::Changed }
+            Input::NextPage => {
+                if let Some((words, _)) = self.entry() {
+                    if let Some(next_start) = self.page.checked_add(1).and_then(|p| p.checked_mul(PAGE)) {
+                        if words.split(' ').filter(|w| !w.is_empty()).nth(next_start).is_some() {
+                            self.page += 1;
+                        }
+                    }
+                }
+                Outcome::Changed
+            }
             Input::PrevPage => { self.page = self.page.saturating_sub(1); Outcome::Changed }
             // While composing, other keys wait (as in other input methods).
             _ => Outcome::Changed,
@@ -131,3 +144,18 @@ impl Pinyin {
 }
 
 impl Default for Pinyin { fn default() -> Self { Self::new() } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_commit_truncates_on_utf8_char_boundary() {
+        let mut p = Pinyin::new();
+        let long_cjk = "你".repeat(30); // 90 bytes > COMMIT_MAX (64)
+        p.set_commit(&long_cjk);
+        assert!(p.committed().len() <= COMMIT_MAX);
+        assert_eq!(p.committed().len(), 63); // 21 whole 3-byte chars, never empty
+        assert!(p.committed().chars().all(|c| c == '你'));
+    }
+}

@@ -36,6 +36,18 @@ pub enum Child {
     Text(String),
 }
 
+impl Drop for Node {
+    fn drop(&mut self) {
+        if self.children.is_empty() { return; }
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(child) = stack.pop() {
+            if let Child::Element(mut node) = child {
+                stack.append(&mut node.children);
+            }
+        }
+    }
+}
+
 /// The part of `name` after any `prefix:`.
 pub fn local(name: &str) -> &str { name.rsplit(':').next().unwrap_or(name) }
 
@@ -62,16 +74,32 @@ impl Node {
     }
     /// The first element called `name` at any depth below this one, in document order.
     pub fn find(&self, name: &str) -> Option<&Node> {
-        for e in self.elements() {
+        let mut stack: Vec<&Node> = Vec::new();
+        for c in self.children.iter().rev() {
+            if let Child::Element(e) = c { stack.push(e); }
+        }
+        while let Some(e) = stack.pop() {
             if e.is(name) { return Some(e); }
-            if let Some(f) = e.find(name) { return Some(f); }
+            for c in e.children.iter().rev() {
+                if let Child::Element(ch) = c { stack.push(ch); }
+            }
         }
         None
     }
     /// Every element called `name` below this one, in document order (not below a match).
     pub fn find_all<'a>(&'a self, name: &str, out: &mut Vec<&'a Node>) {
-        for e in self.elements() {
-            if e.is(name) { out.push(e); } else { e.find_all(name, out); }
+        let mut stack: Vec<&'a Node> = Vec::new();
+        for c in self.children.iter().rev() {
+            if let Child::Element(e) = c { stack.push(e); }
+        }
+        while let Some(e) = stack.pop() {
+            if e.is(name) {
+                out.push(e);
+            } else {
+                for c in e.children.iter().rev() {
+                    if let Child::Element(ch) = c { stack.push(ch); }
+                }
+            }
         }
     }
     /// All the text inside, concatenated.
@@ -81,8 +109,16 @@ impl Node {
         s
     }
     fn text_into(&self, s: &mut String) {
-        for c in &self.children {
-            match c { Child::Text(t) => s.push_str(t), Child::Element(e) => e.text_into(s) }
+        let mut stack: Vec<&Child> = self.children.iter().rev().collect();
+        while let Some(c) = stack.pop() {
+            match c {
+                Child::Text(t) => s.push_str(t),
+                Child::Element(e) => {
+                    for ch in e.children.iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+            }
         }
     }
     /// The text inside with runs of white space made one space and the ends trimmed.
@@ -219,6 +255,9 @@ impl TagStack {
     }
 
     fn close_matching(&mut self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
         if self.overflow > 0 {
             self.overflow -= 1;
             return Some(self.stack.len());
@@ -294,17 +333,33 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
         } else if rest.starts_with("<![CDATA[") {
             let end = rest[9..].find("]]>").map_or(rest.len(), |n| 9 + n);
             push_text(&mut stack, &rest[9..end]);
-            i += (end + 3).min(rest.len());
+            i += end.saturating_add(3).min(rest.len());
         } else if rest.starts_with("<?") {
             i = rest[2..].find("?>").map_or(b.len(), |n| i + 2 + n + 2);
         } else if rest.starts_with("<!") {
             // A doctype, perhaps with an internal subset in brackets. Custom entities are
-            // never expanded, so DTD billion-laughs payloads cannot amplify.
+            // never expanded, so DTD billion-laughs payloads cannot amplify. Track quotes
+            // and comments inside the declaration so `]`, `[`, or `>` inside them cannot
+            // terminate the DOCTYPE early or swallow the rest of the document.
             let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
             let mut j = 2;
             let rb = rest.as_bytes();
             while j < rb.len() {
+                if let Some(q) = quote {
+                    if rb[j] == q {
+                        quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if rb[j..].starts_with(b"<!--") {
+                    j = rb[j + 4..].windows(3).position(|w| w == b"-->")
+                        .map_or(rb.len(), |n| j + 4 + n + 3);
+                    continue;
+                }
                 match rb[j] {
+                    b'"' | b'\'' => quote = Some(rb[j]),
                     b'[' => depth = depth.saturating_add(1),
                     b']' => depth = depth.saturating_sub(1),
                     b'>' if depth == 0 => break,
@@ -312,7 +367,7 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
                 }
                 j += 1;
             }
-            i += (j + 1).min(rest.len());
+            i += j.saturating_add(1).min(rest.len());
         } else if rest.starts_with("</") {
             let end = memchr(b'>', &b[i..]).map_or(b.len(), |n| i + n);
             let name = text[i + 2..end].trim();
@@ -503,19 +558,52 @@ fn entity(name: &str) -> Option<char> {
 pub fn text_of(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) { return String::from_utf8_lossy(rest).into_owned(); }
     let utf16 = |rest: &[u8], be: bool| {
-        let units = rest.chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
-        char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect::<String>()
+        let mut chunks = rest.chunks_exact(2);
+        let odd = !chunks.remainder().is_empty();
+        let units = (&mut chunks)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+        let mut out = char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect::<String>();
+        if odd { out.push('\u{FFFD}'); }
+        out
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) { return utf16(rest, false); }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) { return utf16(rest, true); }
     let head = &bytes[..bytes.len().min(200)];
-    let decl_end = head.windows(2).position(|w| w == b"?>").unwrap_or(0);
-    let decl = String::from_utf8_lossy(&head[..decl_end]).to_ascii_lowercase();
-    let encoding = decl.split("encoding=").nth(1).map(|v| v.trim_start_matches(['"', '\'']).split(['"', '\'']).next().unwrap_or("")).unwrap_or("");
+    let trimmed_start = head.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[][..], |p| &head[p..]);
+    let encoding = if trimmed_start.starts_with(b"<?xml") {
+        let decl_end = trimmed_start.windows(2).position(|w| w == b"?>").unwrap_or(0);
+        let decl = String::from_utf8_lossy(&trimmed_start[..decl_end]).to_ascii_lowercase();
+        decl.split_once("encoding")
+            .and_then(|(_, rest)| rest.trim_start().strip_prefix('='))
+            .and_then(|rest| {
+                let r = rest.trim_start();
+                let q = r.chars().next().filter(|&c| c == '"' || c == '\'')?;
+                r[1..].split(q).next()
+            })
+            .unwrap_or("")
+            .pipe_encoding()
+    } else {
+        Encoding::Utf8
+    };
     match encoding {
-        "windows-1251" | "cp1251" => bytes.iter().map(|&b| cp1251(b)).collect(),
-        "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" => bytes.iter().map(|&b| char::from(b)).collect(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        Encoding::Cp1251 => bytes.iter().map(|&b| cp1251(b)).collect(),
+        Encoding::Latin1 => bytes.iter().map(|&b| char::from(b)).collect(),
+        Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+enum Encoding { Utf8, Cp1251, Latin1 }
+
+trait EncodingStr {
+    fn pipe_encoding(self) -> Encoding;
+}
+impl EncodingStr for &str {
+    fn pipe_encoding(self) -> Encoding {
+        match self {
+            "windows-1251" | "cp1251" => Encoding::Cp1251,
+            "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" => Encoding::Latin1,
+            _ => Encoding::Utf8,
+        }
     }
 }
 

@@ -197,3 +197,45 @@ fn the_languages_sexos_speaks_have_their_letters() {
     assert!(matches!(gr.press(0x27), Typed::Pending));
     assert_eq!(ch(&mut gr, 0x1E), Some('ά'));
 }
+
+#[test]
+fn switching_from_altgr_layout_to_compose_layout_clears_stuck_altgr() {
+    let mut k = Keyboard::new();
+    assert!(k.choose(["de", "us"]));
+    k.observe(code::ALT_GR, 1);
+    assert_eq!(ch(&mut k, 0x12), Some('€')); // AltGr+E on DE
+    // Switch to US while AltGr is held, then release AltGr.
+    assert_eq!(k.next_layout().name, "us");
+    k.observe(code::ALT_GR, 0);
+    // AltGr must NOT remain stuck on US (would turn Space into NBSP and E into None/level 2).
+    assert_eq!(ch(&mut k, code::SPACE), Some(' '));
+    assert_eq!(ch(&mut k, 0x12), Some('e'));
+}
+
+#[test]
+fn out_of_range_scancodes_and_compose_nul_sentinel_are_safe() {
+    let mut k = kb("de");
+    for c in 0x7Fu8..=0xFF {
+        let _ = k.observe(c, u64::MAX);
+        assert_eq!(k.press(c), Typed::None);
+        assert_eq!(k.shortcut_code(c), c);
+    }
+    // Switching layout mid-dead-key and mid-compose clears pending state cleanly.
+    let mut k = Keyboard::new();
+    assert!(k.choose(["de", "us"]));
+    assert_eq!(k.press(0x0D), Typed::Pending);
+    assert!(k.pending());
+    assert_eq!(k.next_layout().name, "us");
+    assert!(!k.pending());
+    k.observe(code::ALT_GR, 1);
+    k.observe(code::ALT_GR, 0);
+    assert_eq!(k.press(0x28), Typed::Pending);
+    assert!(k.pending());
+    assert_eq!(k.next_layout().name, "de");
+    assert!(!k.pending());
+    // NUL is the padding sentinel in SEQUENCES and must never match a shorter prefix.
+    assert_eq!(sex_keymap::compose::sequence(&['-', '\0']), sex_keymap::compose::Seq::Unknown);
+    assert_eq!(sex_keymap::compose::sequence(&['\'', 'e', '\0']), sex_keymap::compose::Seq::Unknown);
+    assert_eq!(sex_keymap::compose::sequence(&[]), sex_keymap::compose::Seq::Unknown);
+    assert_eq!(sex_keymap::compose::sequence(&['-', '-', '-', '-']), sex_keymap::compose::Seq::Unknown);
+}
