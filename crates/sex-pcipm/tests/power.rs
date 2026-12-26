@@ -339,6 +339,7 @@ fn threshold_encoding_matches_linux() {
 fn describe_names_states() {
     let mut buf = [0u8; 48];
     assert_eq!(aspm::describe(0, &mut buf), "none");
+    assert_eq!(aspm::describe(0x80, &mut buf), "none");
     let mut buf = [0u8; 48];
     assert_eq!(aspm::describe(aspm::ALL, &mut buf), "l0s+l1+l1.1+l1.2+pm1.1+pm1.2+clkpm");
 }

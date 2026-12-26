@@ -256,7 +256,7 @@ fn survey_link<C: Config>(c: &mut C, l: &mut Link, forbidden: bool) {
     (l.l0s_dw_ns, l.l1_dw_ns) = (exit_ns(port_cap, 12, 64, 5_000), exit_ns(port_cap, 15, 1_000, 65_000));
     if clkpm_cap { support |= CLKPM; }
     l.before = (port_ctl as u8 & 3) & ch_aspm | if clkpm_on { CLKPM } else { 0 };
-        // L1 substates: both ends, through ECAM.
+    // L1 substates: both ends, through ECAM.
     let ext = |c: &mut C, f: Bdf| find_ext_cap(c, f, reg::EXT_L1SS).filter(|&a| a <= 0xFF0);
     if let (Some(pa), Some(ca)) = (ext(c, l.port), ext(c, child)) {
         let caps = read_ok(c, l.port, pa + reg::L1SS_CAP).zip(read_ok(c, child, ca + reg::L1SS_CAP));
@@ -374,7 +374,6 @@ pub fn configure<C: Config>(c: &mut C, functions: &[Bdf], policy: Policy, forbid
 
 /// Short text for a set of state bits, for logs: "l0s+l1+l1.1+l1.2+pm1.1+pm1.2+clkpm" or "none".
 pub fn describe(bits: u8, out: &mut [u8; 48]) -> &str {
-    if bits == 0 { return "none"; }
     const NAMES: [(u8, &str); 7] = [(L0S, "l0s"), (L1, "l1"), (ASPM_L1_1, "l1.1"), (ASPM_L1_2, "l1.2"), (PCIPM_L1_1, "pm1.1"), (PCIPM_L1_2, "pm1.2"), (CLKPM, "clkpm")];
     let mut n = 0;
     for (bit, name) in NAMES {
@@ -383,5 +382,6 @@ pub fn describe(bits: u8, out: &mut [u8; 48]) -> &str {
         out[n..n + name.len()].copy_from_slice(name.as_bytes());
         n += name.len();
     }
+    if n == 0 { return "none"; }
     core::str::from_utf8(&out[..n]).unwrap_or("?")
 }

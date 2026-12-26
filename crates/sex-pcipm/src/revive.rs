@@ -53,7 +53,7 @@ fn wait<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, mask: u32, want: u32,
 
 /// Trains the link again with `gen` as its target speed; true when it is up after it.
 fn train<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, gen: u32, ms: u32) -> bool {
-    update16(c, port, at + reg::EXP_LNKCTL2, 0xF, gen);
+    if update16(c, port, at + reg::EXP_LNKCTL2, 0xF, gen).is_none() { return false; }
     wait(c, port, at, TRAINING, 0, BUSY_MS);
     let Some(raw) = read_ok(c, port, at + reg::EXP_LNKCTL) else { return false };
     // The status half's 1 forgets the training seen so far.
