@@ -75,6 +75,7 @@ pub struct BandwidthEstimator {
 
 impl BandwidthEstimator {
     pub fn new(start_bps: u32, min_bps: u32, max_bps: u32) -> BandwidthEstimator {
+        let max_bps = max_bps.max(min_bps);
         BandwidthEstimator {
             unwrap: SeqUnwrapper::default(),
             sent: BTreeMap::new(),
@@ -114,7 +115,7 @@ impl BandwidthEstimator {
     /// Bitrate the far end acknowledged receiving over the last 500 ms.
     pub fn acked_bps(&self) -> Option<f64> {
         let (a, b) = (self.acked.front()?, self.acked.back()?);
-        let span = (b.0 - a.0).max(1) as f64;
+        let span = b.0.saturating_sub(a.0).max(1) as f64;
         if span < 100_000.0 {
             return None;
         }
@@ -147,7 +148,7 @@ impl BandwidthEstimator {
             sent.acked = true;
             let sent = *sent;
             self.acked.push_back((at, sent.size));
-            while self.acked.front().map_or(false, |f| f.0 < at - 500_000) {
+            while self.acked.front().map_or(false, |f| f.0 < at.saturating_sub(500_000)) {
                 self.acked.pop_front();
             }
             self.on_arrival(sent.send_us, at, now_us);
@@ -162,7 +163,7 @@ impl BandwidthEstimator {
 
     fn on_arrival(&mut self, send: i64, arrival: i64, _now_us: i64) {
         match self.group.as_mut() {
-            Some(g) if send - g.first_send <= 5_000 => {
+            Some(g) if send.saturating_sub(g.first_send) <= 5_000 => {
                 g.last_send = g.last_send.max(send);
                 g.last_arrival = g.last_arrival.max(arrival);
                 return;
@@ -171,8 +172,8 @@ impl BandwidthEstimator {
             _ => {}
         }
         if let (Some(prev), Some(cur)) = (self.prev_group, self.group) {
-            let send_d = (cur.last_send - prev.last_send) as f64 / 1000.0;
-            let arr_d = (cur.last_arrival - prev.last_arrival) as f64 / 1000.0;
+            let send_d = (cur.last_send as f64 - prev.last_send as f64) / 1000.0;
+            let arr_d = (cur.last_arrival as f64 - prev.last_arrival as f64) / 1000.0;
             self.trendline(arr_d - send_d, cur.last_arrival);
         }
         self.prev_group = self.group;
@@ -182,7 +183,7 @@ impl BandwidthEstimator {
     /// Add one inter-group delay variation (ms) and classify the trend.
     fn trendline(&mut self, delta_ms: f64, arrival_us: i64) {
         let first = *self.first_arrival.get_or_insert(arrival_us);
-        let t_ms = (arrival_us - first) as f64 / 1000.0;
+        let t_ms = (arrival_us as f64 - first as f64) / 1000.0;
         self.num_deltas = (self.num_deltas + 1).min(1000);
         self.acc_delay += delta_ms;
         self.smoothed = 0.9 * self.smoothed + 0.1 * self.acc_delay;
@@ -230,7 +231,7 @@ impl BandwidthEstimator {
         self.prev_trend = trend;
         // Adapt the threshold toward |trend|, quickly down, slowly up.
         let last = self.last_update_ms.unwrap_or(now_ms);
-        let dt = (now_ms - last).min(100.0);
+        let dt = (now_ms - last).clamp(0.0, 100.0);
         self.last_update_ms = Some(now_ms);
         if fabs(trend) <= self.threshold + 15.0 {
             let k = if fabs(trend) < self.threshold { 0.039 } else { 0.0087 };
@@ -242,11 +243,11 @@ impl BandwidthEstimator {
     fn update_rate(&mut self, now_us: i64) {
         let acked = self.acked_bps();
         let last = *self.last_change_us.get_or_insert(now_us);
-        let dt_s = ((now_us - last) as f64 / 1e6).min(1.0);
+        let dt_s = (now_us.saturating_sub(last).max(0) as f64 / 1e6).min(1.0);
         match self.usage {
             Usage::Over => {
                 // Decrease once per round trip at most.
-                if now_us - last >= (self.rtt_ms as i64 * 1000).max(100_000) || self.increasing {
+                if now_us.saturating_sub(last) >= (self.rtt_ms as i64 * 1000).max(100_000) || self.increasing {
                     let base = acked.unwrap_or(self.delay_bps);
                     let new = 0.85 * base;
                     if new < self.delay_bps {
@@ -282,7 +283,7 @@ impl BandwidthEstimator {
 
     fn update_loss(&mut self, loss: f64, now_us: i64) {
         self.last_loss = loss;
-        if now_us - self.last_loss_change_us < 200_000 {
+        if now_us.saturating_sub(self.last_loss_change_us) < 200_000 {
             return;
         }
         self.last_loss_change_us = now_us;

@@ -57,10 +57,84 @@ pub struct Selector {
     pub(crate) ancestor_bloom: [u64; 2],
 }
 
+/// Summary of how dynamic user-action pseudo-classes (`:hover`, `:focus`, `:focus-within`)
+/// appear across a set of stylesheets, used by incremental restyle to pick the narrowest
+/// sound invalidation scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PseudoStateFlags {
+    pub has_hover: bool,
+    pub has_focus: bool,
+    pub hover_left_descendant: bool,
+    pub hover_sibling_or_has: bool,
+    pub focus_left_descendant: bool,
+    pub focus_sibling_or_has: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PseudoPos {
+    Subject,
+    Ancestor,
+    SiblingOrHas,
+}
+
+pub(crate) fn collect_selector_pseudo_flags(sel: &Selector, flags: &mut PseudoStateFlags) {
+    analyze_selector_pseudo(sel, PseudoPos::Subject, flags);
+}
+
+fn analyze_selector_pseudo(sel: &Selector, outer: PseudoPos, flags: &mut PseudoStateFlags) {
+    let len = sel.parts.len();
+    for (idx, part) in sel.parts.iter().enumerate() {
+        let pos = if outer == PseudoPos::SiblingOrHas {
+            PseudoPos::SiblingOrHas
+        } else if idx + 1 == len {
+            outer
+        } else if sel.links[idx..].iter().any(|c| matches!(c, Combinator::Next | Combinator::Subsequent)) {
+            PseudoPos::SiblingOrHas
+        } else {
+            PseudoPos::Ancestor
+        };
+        analyze_compound_pseudo(part, pos, flags);
+    }
+}
+
+fn analyze_compound_pseudo(c: &Compound, pos: PseudoPos, flags: &mut PseudoStateFlags) {
+    for p in &c.pseudo {
+        match p {
+            Pseudo::Hover => {
+                flags.has_hover = true;
+                match pos {
+                    PseudoPos::Subject => {}
+                    PseudoPos::Ancestor => flags.hover_left_descendant = true,
+                    PseudoPos::SiblingOrHas => flags.hover_sibling_or_has = true,
+                }
+            }
+            Pseudo::Focus | Pseudo::FocusWithin => {
+                flags.has_focus = true;
+                match pos {
+                    PseudoPos::Subject => {}
+                    PseudoPos::Ancestor => flags.focus_left_descendant = true,
+                    PseudoPos::SiblingOrHas => flags.focus_sibling_or_has = true,
+                }
+            }
+            Pseudo::Not(inner) | Pseudo::Is(inner) | Pseudo::Where(inner) => {
+                for s in inner {
+                    analyze_selector_pseudo(s, pos, flags);
+                }
+            }
+            Pseudo::Has(inner) => {
+                for (_, s) in inner {
+                    analyze_selector_pseudo(s, PseudoPos::SiblingOrHas, flags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Hash a token `(kind, text)` into two bit positions of a 128-bit ancestor bloom filter.
 /// `kind` separates token namespaces: `b't'` (tag), `b'#'` (id), `b'.'` (class).
 #[inline]
-pub(crate) fn bloom_add(bits: &mut [u64; 2], kind: u8, text: &str) {
+fn bloom_bits(kind: u8, text: &str) -> (u64, u64) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (kind as u64);
     for &b in text.as_bytes() {
         h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
@@ -70,8 +144,20 @@ pub(crate) fn bloom_add(bits: &mut [u64; 2], kind: u8, text: &str) {
     h ^= h >> 27;
     h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^= h >> 31;
-    bits[0] |= 1u64 << (h & 63);
-    bits[1] |= 1u64 << ((h >> 6) & 63);
+    (1u64 << (h & 63), 1u64 << ((h >> 6) & 63))
+}
+
+#[inline]
+pub(crate) fn bloom_add(bits: &mut [u64; 2], kind: u8, text: &str) {
+    let (b0, b1) = bloom_bits(kind, text);
+    bits[0] |= b0;
+    bits[1] |= b1;
+}
+
+#[inline]
+pub(crate) fn bloom_contains(bits: [u64; 2], kind: u8, text: &str) -> bool {
+    let (b0, b1) = bloom_bits(kind, text);
+    (bits[0] & b0) != 0 && (bits[1] & b1) != 0
 }
 
 #[derive(Clone, Debug)]

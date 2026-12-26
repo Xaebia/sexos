@@ -197,9 +197,23 @@ pub fn cap_token_v1_signing_message(unsigned_token: &str) -> Vec<u8> {
     msg
 }
 
+/// Bounds untrusted token text echoed into error messages so a multi-MiB
+/// malformed token cannot trigger a matching heap allocation or log flood.
+fn token_preview(token: &str) -> &str {
+    const MAX_PREVIEW: usize = 64;
+    if token.len() <= MAX_PREVIEW {
+        return token;
+    }
+    let mut end = MAX_PREVIEW;
+    while end > 0 && !token.is_char_boundary(end) {
+        end -= 1;
+    }
+    &token[..end]
+}
+
 fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
     if !token.starts_with("cap://") {
-        return Err(format!("not a cap:// token: {token}"));
+        return Err(format!("not a cap:// token: {}", token_preview(token)));
     }
     let Some((base, query)) = token.split_once('?') else {
         return Ok((token.to_string(), TokenSig::None));
@@ -213,13 +227,13 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
         match kv.split_once('=') {
             Some(("hsig", v)) => {
                 if hsig_hex.is_some() {
-                    return Err(format!("{token}: repeated hsig field"));
+                    return Err(format!("{}: repeated hsig field", token_preview(token)));
                 }
                 hsig_hex = Some(v);
             }
             Some(("sig", v)) => {
                 if sig_hex.is_some() {
-                    return Err(format!("{token}: repeated sig field"));
+                    return Err(format!("{}: repeated sig field", token_preview(token)));
                 }
                 sig_hex = Some(v);
             }
@@ -228,8 +242,48 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
     }
 
     if hsig_hex.is_some() && sig_hex.is_some() {
-        return Err(format!("{token}: cannot combine sig and hsig on one token"));
+        return Err(format!("{}: cannot combine sig and hsig on one token", token_preview(token)));
     }
+
+    let sig = if let Some(hex) = hsig_hex {
+        let expected_hex_len = SIGNATURE_LEN * 2;
+        if hex.len() != expected_hex_len {
+            return Err(format!(
+                "{}: bad hsig length (expected {SIGNATURE_LEN} bytes, got {} hex chars)",
+                token_preview(token),
+                hex.len()
+            ));
+        }
+        let bytes = decode_hex(hex).ok_or_else(|| format!("{}: bad hsig hex", token_preview(token)))?;
+        if bytes.len() != SIGNATURE_LEN {
+            return Err(format!(
+                "{}: bad hsig length (expected {SIGNATURE_LEN} bytes, got {})",
+                token_preview(token),
+                bytes.len()
+            ));
+        }
+        TokenSig::PqHybrid(bytes)
+    } else if let Some(hex) = sig_hex {
+        let expected_hex_len = ED_SIGNATURE * 2;
+        if hex.len() != expected_hex_len {
+            return Err(format!(
+                "{}: bad sig length (expected {ED_SIGNATURE} bytes, got {} hex chars)",
+                token_preview(token),
+                hex.len()
+            ));
+        }
+        let bytes = decode_hex(hex).ok_or_else(|| format!("{}: bad sig hex", token_preview(token)))?;
+        let arr: [u8; ED_SIGNATURE] = bytes.try_into().map_err(|v: Vec<u8>| {
+            format!(
+                "{}: bad sig length (expected {ED_SIGNATURE} bytes, got {})",
+                token_preview(token),
+                v.len()
+            )
+        })?;
+        TokenSig::ClassicalEd25519(arr)
+    } else {
+        TokenSig::None
+    };
 
     let unsigned = if kept.is_empty() {
         base.to_string()
@@ -237,55 +291,34 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
         format!("{base}?{}", kept.join("&"))
     };
 
-    if let Some(hex) = hsig_hex {
-        let bytes = decode_hex(hex).ok_or_else(|| format!("{token}: bad hsig hex"))?;
-        if bytes.len() != SIGNATURE_LEN {
-            return Err(format!(
-                "{token}: bad hsig length (expected {SIGNATURE_LEN} bytes, got {})",
-                bytes.len()
-            ));
-        }
-        return Ok((unsigned, TokenSig::PqHybrid(bytes)));
-    }
-
-    if let Some(hex) = sig_hex {
-        let bytes = decode_hex(hex).ok_or_else(|| format!("{token}: bad sig hex"))?;
-        let arr: [u8; ED_SIGNATURE] = bytes.try_into().map_err(|v: Vec<u8>| {
-            format!(
-                "{token}: bad sig length (expected {ED_SIGNATURE} bytes, got {})",
-                v.len()
-            )
-        })?;
-        return Ok((unsigned, TokenSig::ClassicalEd25519(arr)));
-    }
-
-    Ok((unsigned, TokenSig::None))
+    Ok((unsigned, sig))
 }
 
 fn parse_unsigned_sexfiles(unsigned: &str, original: &str) -> Result<Option<FileCap>, String> {
+    let preview = token_preview(original);
     let rest = unsigned
         .strip_prefix("cap://")
-        .ok_or_else(|| format!("not a cap:// token: {original}"))?;
+        .ok_or_else(|| format!("not a cap:// token: {preview}"))?;
     let Some(rest) = rest.strip_prefix("sexfiles/") else {
         return Ok(None);
     };
-    let (path, query) = rest.split_once('?').ok_or_else(|| format!("{original}: missing ?ops="))?;
-    let prefix = clean(path).ok_or_else(|| format!("{original}: bad path"))?;
+    let (path, query) = rest.split_once('?').ok_or_else(|| format!("{preview}: missing ?ops="))?;
+    let prefix = clean(path).ok_or_else(|| format!("{preview}: bad path"))?;
     let (mut ops, mut expires) = (None, None);
     for kv in query.split('&') {
         match kv.split_once('=') {
             Some(("ops", v)) if ops.is_none() => {
-                ops = Some(Ops::parse(v).ok_or_else(|| format!("{original}: bad ops"))?)
+                ops = Some(Ops::parse(v).ok_or_else(|| format!("{preview}: bad ops"))?)
             }
             Some(("exp", v)) if expires.is_none() => {
-                expires = Some(v.parse().map_err(|_| format!("{original}: bad exp"))?)
+                expires = Some(v.parse().map_err(|_| format!("{preview}: bad exp"))?)
             }
-            _ => return Err(format!("{original}: unknown or repeated field {kv}")),
+            _ => return Err(format!("{preview}: unknown or repeated field {}", token_preview(kv))),
         }
     }
     Ok(Some(FileCap {
         prefix,
-        ops: ops.ok_or_else(|| format!("{original}: missing ops"))?,
+        ops: ops.ok_or_else(|| format!("{preview}: missing ops"))?,
         expires,
     }))
 }
