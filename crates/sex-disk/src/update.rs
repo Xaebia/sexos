@@ -185,9 +185,9 @@ impl State {
             match k {
                 "version" => st.version = num()?,
                 "candidate" => st.candidate = num()?,
-                "prev" => st.prev = num()? as u32,
-                "once" => st.once = num()? as u32,
-                "attempts" => { st.attempts = num()?.min(u8::MAX as u64) as u8; saw_attempts = true; }
+                "prev" => st.prev = u32::try_from(num()?).map_err(|_| Error::Corrupt)?,
+                "once" => st.once = u32::try_from(num()?).map_err(|_| Error::Corrupt)?,
+                "attempts" => { st.attempts = u8::try_from(num()?).map_err(|_| Error::Corrupt)?; saw_attempts = true; }
                 "epoch" => { st.epoch = num()?; saw_epoch = true; }
                 "prev_epoch" => st.prev_epoch = num()?,
                 "candidate_epoch" => { st.candidate_epoch = num()?; saw_cand_epoch = true; }
@@ -642,12 +642,19 @@ fn valid_menu_size(len: usize) -> bool {
 pub fn restate(menu: &[u8], state: &State) -> Result<Vec<u8>, Error> {
     State::parse(menu)?;
     let text = core::str::from_utf8(menu).map_err(|_| Error::Corrupt)?;
+    let has_default = text.lines().any(|l| l.starts_with("DEFAULT_ENTRY="));
     let mut out = String::new();
     for line in text.lines() {
-        if line.starts_with(STATE_TAG) { out.push_str(&state.line()); continue; }
+        if line.starts_with(STATE_TAG) {
+            out.push_str(&state.line());
+            if !has_default {
+                out.push_str(&format!("DEFAULT_ENTRY={}\n", state.default_entry()));
+            }
+            continue;
+        }
         if line.starts_with("DEFAULT_ENTRY=") { out.push_str(&format!("DEFAULT_ENTRY={}\n", state.default_entry())); continue; }
         // The padding line goes; `pad` puts it back at the new length.
-        if line.starts_with('#') && line.len() > 64 && line[1..].bytes().all(|b| b == b' ') { continue; }
+        if line.starts_with('#') && line.len() > 1 && line[1..].bytes().all(|b| b == b' ') { continue; }
         out.push_str(line);
         out.push('\n');
     }
@@ -726,14 +733,18 @@ impl Index {
             if line.is_empty() || line.starts_with('#') { continue; }
             let (k, v) = line.split_once('=').ok_or(Error::Corrupt)?;
             match k.trim() {
-                "version" => version = v.trim().parse().ok(),
+                "version" => version = Some(v.trim().parse().map_err(|_| Error::Corrupt)?),
                 "security_epoch" | "epoch" => security_epoch = Some(v.trim().parse().map_err(|_| Error::Corrupt)?),
                 "channel" => channel = Some(String::from(v.trim())),
-                "image" => image = Some(String::from(v.trim())),
-                "sha256" => sha256 = unhex::<32>(v.as_bytes()),
+                "image" => {
+                    let img = v.trim();
+                    if img.is_empty() { return Err(Error::Corrupt); }
+                    image = Some(String::from(img));
+                }
+                "sha256" => sha256 = Some(unhex::<32>(v.as_bytes()).ok_or(Error::Corrupt)?),
                 "sha384" => sha384 = Some(unhex::<48>(v.as_bytes()).ok_or(Error::Corrupt)?),
                 "blake3" => blake3 = Some(unhex::<32>(v.as_bytes()).ok_or(Error::Corrupt)?),
-                "bytes" => bytes = v.trim().parse().ok(),
+                "bytes" => bytes = Some(v.trim().parse().map_err(|_| Error::Corrupt)?),
                 "source_sha256" => source_sha256 = Some(unhex::<32>(v.as_bytes()).ok_or(Error::Corrupt)?),
                 "delta_plan_sha256" => delta_plan_sha256 = Some(unhex::<32>(v.as_bytes()).ok_or(Error::Corrupt)?),
                 "delta" => delta_file = Some(String::from(v.trim())),
@@ -1073,6 +1084,7 @@ pub fn verify_quorum_index(
         .unwrap_or(OtaChannel::Stable);
 
     let mut seen = BTreeSet::new();
+    let mut seen_vks: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut approved = Vec::new();
 
     for entry in &quorum.signers {
@@ -1091,6 +1103,10 @@ pub fn verify_quorum_index(
             }
             let rel_bytes = unhex_vec(vk_hex.as_bytes()).ok_or(Error::BadSignature)?;
             if is_key_revoked(Some(&entry.key_id), &rel_bytes, revoked_key_ids) {
+                return Err(Error::BadSignature);
+            }
+            let vk_fp: [u8; 32] = Sha256::digest(&rel_bytes).into();
+            if !seen_vks.insert(vk_fp) {
                 return Err(Error::BadSignature);
             }
             let rel_vk = HybridVerifyKey::from_bytes(&rel_bytes).map_err(|_| Error::BadSignature)?;
@@ -1115,6 +1131,10 @@ pub fn verify_quorum_index(
             approved.push(entry.key_id.clone());
         } else if let Some((_, raw_vk)) = trusted_keys.iter().find(|(id, _)| *id == entry.key_id) {
             if is_key_revoked(Some(&entry.key_id), raw_vk, revoked_key_ids) {
+                return Err(Error::BadSignature);
+            }
+            let vk_fp: [u8; 32] = Sha256::digest(raw_vk).into();
+            if !seen_vks.insert(vk_fp) {
                 return Err(Error::BadSignature);
             }
             if raw_vk.len() == 32 && sig_bytes.len() == 64 {
@@ -1150,16 +1170,27 @@ pub struct System { pub a: (Extent, Guid), pub b: (Extent, Guid), pub esp: Exten
 impl System {
     pub fn find<D: BlockDev + ?Sized>(dev: &mut D) -> Result<Self, Error> {
         let gpt = Gpt::read(dev)?;
+        gpt.check()?;
         let mut slots: Vec<(Extent, Guid)> = gpt.find_type(TYPE_SEXOS_BOOT).map(|e| (Extent { first: e.first(), sectors: e.sectors() }, e.part_guid())).collect();
         if slots.len() != 2 { return Err(Error::NotFound); }
         slots.sort_by_key(|s| s.0.first);
         for e in gpt.find_type(TYPE_ESP) {
             let esp = Extent { first: e.first(), sectors: e.sectors() };
             let mut w = Window::new(dev, esp.first, esp.sectors)?;
-            let Ok(f) = Fat::open(&mut w) else { continue };
-            let Ok(at) = f.extent(&mut w, MENU_PATH) else { continue };
-            if !valid_menu_size(at.sectors as usize * SECTOR) { continue; }
-            let menu = fat::Extent { first_lba: at.first_lba + esp.first, sectors: at.sectors };
+            let f = match Fat::open(&mut w) {
+                Ok(f) => f,
+                Err(Error::Io) => return Err(Error::Io),
+                Err(_) => continue,
+            };
+            let at = match f.extent(&mut w, MENU_PATH) {
+                Ok(at) => at,
+                Err(Error::Io) => return Err(Error::Io),
+                Err(_) => continue,
+            };
+            let Some(menu_bytes) = at.sectors.checked_mul(SECTOR as u64).and_then(|b| usize::try_from(b).ok()) else { continue };
+            if !valid_menu_size(menu_bytes) { continue; }
+            let Some(first_lba) = at.first_lba.checked_add(esp.first) else { continue };
+            let menu = fat::Extent { first_lba, sectors: at.sectors };
             return Ok(System { a: slots[0], b: slots[1], esp, menu });
         }
         Err(Error::NotFound)
@@ -1168,8 +1199,15 @@ impl System {
         if part == self.a.1 { Some(Slot::A) } else if part == self.b.1 { Some(Slot::B) } else { None }
     }
     pub fn slot(&self, s: Slot) -> (Extent, Guid) { match s { Slot::A => self.a, Slot::B => self.b } }
+    fn menu_len(&self) -> Result<usize, Error> {
+        self.menu
+            .sectors
+            .checked_mul(SECTOR as u64)
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or(Error::Invalid)
+    }
     pub fn read_menu<D: BlockDev + ?Sized>(&self, dev: &mut D) -> Result<Vec<u8>, Error> {
-        let len = self.menu.sectors as usize * SECTOR;
+        let len = self.menu_len()?;
         if !valid_menu_size(len) { return Err(Error::Invalid); }
         let mut m = vec![0u8; len];
         dev.read(self.menu.first_lba, &mut m)?;
@@ -1178,7 +1216,8 @@ impl System {
     /// Rewrites ONLY the existing contiguous `LIMINE.CFG` extent in place; never allocates or
     /// touches FAT metadata/clusters (used by early boot so ESP payloads/FAT cannot be mutated).
     pub fn write_menu_in_place<D: BlockDev + ?Sized>(&self, dev: &mut D, menu: &[u8]) -> Result<(), Error> {
-        if !valid_menu_size(menu.len()) || menu.len() != self.menu.sectors as usize * SECTOR {
+        let len = self.menu_len().map_err(|_| Error::NoSpace)?;
+        if !valid_menu_size(menu.len()) || menu.len() != len {
             return Err(Error::NoSpace);
         }
         dev.write(self.menu.first_lba, menu)
@@ -1188,7 +1227,7 @@ impl System {
     /// it atomically on the ESP FAT filesystem when upgrading from a legacy 16 KiB menu.
     pub fn write_menu<D: BlockDev + ?Sized>(&self, dev: &mut D, menu: &[u8]) -> Result<(), Error> {
         if !valid_menu_size(menu.len()) { return Err(Error::Invalid); }
-        if menu.len() == self.menu.sectors as usize * SECTOR {
+        if self.menu_len().is_ok_and(|len| menu.len() == len) {
             return dev.write(self.menu.first_lba, menu);
         }
         let mut esp = Window::new(dev, self.esp.first, self.esp.sectors)?;
@@ -1202,8 +1241,9 @@ impl System {
 fn blocks(menu: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in menu.lines() {
-        if line.trim_start().starts_with(':') { out.push(String::new()); }
-        if line.starts_with('#') && line[1..].bytes().all(|b| b == b' ') { continue; }
+        let t = line.trim_start();
+        if t.starts_with(':') && !t.starts_with("::") { out.push(String::new()); }
+        if line.starts_with('#') && line.len() > 1 && line[1..].bytes().all(|b| b == b' ') { continue; }
         if let Some(b) = out.last_mut() { b.push_str(line); b.push('\n'); }
     }
     out
@@ -1262,6 +1302,7 @@ impl Digests {
 
 /// Streams `bytes` of `dev` once, returning SHA-256, SHA-384, and (with `hybrid-ota`) BLAKE3.
 pub fn hash_all<D: BlockDev + ?Sized>(dev: &mut D, at: u64, bytes: u64) -> Result<Digests, Error> {
+    if bytes % SECTOR as u64 != 0 { return Err(Error::Invalid); }
     let mut h256 = Sha256::new();
     let mut h384 = Sha384::new();
     #[cfg(feature = "hybrid-ota")]
@@ -1271,7 +1312,8 @@ pub fn hash_all<D: BlockDev + ?Sized>(dev: &mut D, at: u64, bytes: u64) -> Resul
     let mut done = 0;
     while done < sectors {
         let n = (sectors - done).min(CHUNK as u64) as usize;
-        dev.read(at + done, &mut buf[..n * SECTOR])?;
+        let lba = at.checked_add(done).ok_or(Error::Invalid)?;
+        dev.read(lba, &mut buf[..n * SECTOR])?;
         h256.update(&buf[..n * SECTOR]);
         h384.update(&buf[..n * SECTOR]);
         #[cfg(feature = "hybrid-ota")]
@@ -1324,7 +1366,11 @@ pub fn verify_slot_fat_modules<I: BlockDev + ?Sized>(
             continue;
         }
         if is_kernel || rel.starts_with("/programs/") || rel.starts_with("/firmware/") {
-            let entry = img_fat.find(image, rel).map_err(|_| Error::BundleInconsistent)?;
+            let entry = match img_fat.find(image, rel) {
+                Ok(e) => e,
+                Err(Error::Io) => return Err(Error::Io),
+                Err(_) => return Err(Error::BundleInconsistent),
+            };
             if entry.is_dir || entry.size == 0 {
                 return Err(Error::BundleInconsistent);
             }
@@ -1358,7 +1404,11 @@ fn verify_esp_firmware_inner<D: BlockDev + ?Sized>(
     let mut esp = Window::new(dev, sys.esp.first, sys.esp.sectors)?;
     let esp_fat = Fat::open(&mut esp)?;
     for p in &entry1_esp {
-        let e = esp_fat.find(&mut esp, p).map_err(|_| Error::BundleInconsistent)?;
+        let e = match esp_fat.find(&mut esp, p) {
+            Ok(e) => e,
+            Err(Error::Io) => return Err(Error::Io),
+            Err(_) => return Err(Error::BundleInconsistent),
+        };
         if e.is_dir || e.size == 0 {
             return Err(Error::BundleInconsistent);
         }
@@ -1369,7 +1419,11 @@ fn verify_esp_firmware_inner<D: BlockDev + ?Sized>(
     let nvgsp_path = "/EFI/SEXOS/NVGSP.PAK";
     match esp_fat.find(&mut esp, nvgsp_path) {
         Ok(entry) if !entry.is_dir && entry.size >= 16 => {
-            let ext = esp_fat.extent(&mut esp, nvgsp_path).map_err(|_| Error::BundleInconsistent)?;
+            let ext = match esp_fat.extent(&mut esp, nvgsp_path) {
+                Ok(e) => e,
+                Err(Error::Io) => return Err(Error::Io),
+                Err(_) => return Err(Error::BundleInconsistent),
+            };
             let mut head = [0u8; SECTOR];
             esp.read(ext.first_lba, &mut head)?;
             if !valid_nvgsp_header(&head[..16]) {
@@ -1381,7 +1435,11 @@ fn verify_esp_firmware_inner<D: BlockDev + ?Sized>(
                 }
             }
             if let Some(want_sha) = index.nvgsp_sha256 {
-                let full = esp_fat.read_file(&mut esp, nvgsp_path).map_err(|_| Error::BundleInconsistent)?;
+                let full = match esp_fat.read_file(&mut esp, nvgsp_path) {
+                    Ok(v) => v,
+                    Err(Error::Io) => return Err(Error::Io),
+                    Err(_) => return Err(Error::BundleInconsistent),
+                };
                 let got_sha: [u8; 32] = Sha256::digest(&full).into();
                 if got_sha != want_sha {
                     return Err(Error::BundleInconsistent);
@@ -1389,6 +1447,7 @@ fn verify_esp_firmware_inner<D: BlockDev + ?Sized>(
             }
         }
         Ok(_) => return Err(Error::BundleInconsistent),
+        Err(Error::Io) => return Err(Error::Io),
         Err(_) => {
             if index.nvgsp_sha256.is_some() && entry1_esp.iter().any(|p| p.eq_ignore_ascii_case(nvgsp_path)) {
                 return Err(Error::BundleInconsistent);
@@ -1447,10 +1506,12 @@ pub fn apply_with_hooks<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
     progress("checking the image");
     if !hash_all(image, 0, index.bytes)?.matches(index) { return Err(Error::BadSignature); }
     let cfg = {
-        let img = Fat::open(image)?;
-        String::from_utf8(img.read_file(image, "/limine.cfg")?).map_err(|_| Error::Corrupt)?
+        let mut img_win = Window::new(image, 0, sectors)?;
+        let img = Fat::open(&mut img_win)?;
+        let cfg = String::from_utf8(img.read_file(&mut img_win, "/limine.cfg")?).map_err(|_| Error::Corrupt)?;
+        verify_slot_fat_modules(&mut img_win, &cfg)?;
+        cfg
     };
-    verify_slot_fat_modules(image, &cfg)?;
     verify_esp_firmware_inner(dev, sys, &cfg, index, staged_nvgsp_deferred)?;
     let mut menu = update_menu(&old, &cfg, (target, guid), booted, index.version)?;
     {
@@ -1465,8 +1526,9 @@ pub fn apply_with_hooks<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
     let mut done = 0;
     while done < sectors {
         let n = (sectors - done).min(CHUNK as u64) as usize;
+        let dst_lba = extent.first.checked_add(done).ok_or(Error::Invalid)?;
         image.read(done, &mut buf[..n * SECTOR])?;
-        dev.write(extent.first + done, &buf[..n * SECTOR])?;
+        dev.write(dst_lba, &buf[..n * SECTOR])?;
         done += n as u64;
     }
     progress("reading the slot back");
@@ -1540,6 +1602,11 @@ pub fn apply_delta_plan_with_hooks<D: BlockDev + ?Sized>(
             return Err(Error::BadSignature);
         }
     }
+    if let Some(expected_src_sha) = index.source_sha256 {
+        if !constant_time_eq(&plan.source_image_sha256, &expected_src_sha) {
+            return Err(Error::BadSignature);
+        }
+    }
     if plan.target_image_size != index.bytes
         || !constant_time_eq(&plan.target_image_sha256, &index.sha256)
     {
@@ -1588,11 +1655,13 @@ pub fn apply_delta_plan_with_hooks<D: BlockDev + ?Sized>(
             return Err(Error::Corrupt);
         }
         let n_sec = (buf.len() / SECTOR) as u64;
-        if *lba + n_sec > dst_sectors {
+        let next_lba = lba.checked_add(n_sec).ok_or(Error::NoSpace)?;
+        if next_lba > dst_sectors {
             return Err(Error::NoSpace);
         }
-        dev.write(dst_extent.first + *lba, buf)?;
-        *lba += n_sec;
+        let phys = dst_extent.first.checked_add(*lba).ok_or(Error::Invalid)?;
+        dev.write(phys, buf)?;
+        *lba = next_lba;
         Ok(())
     };
 
@@ -1602,25 +1671,23 @@ pub fn apply_delta_plan_with_hooks<D: BlockDev + ?Sized>(
                 if src_offset.checked_add(*len).is_none_or(|e| e > plan.source_image_size) {
                     return Err(Error::Corrupt);
                 }
-                if *src_offset % SECTOR as u64 != 0 && buf_used % SECTOR != 0 {
-                    // Handle arbitrary byte offsets cleanly via sector read window.
-                }
                 let mut rem = *len;
                 let mut cur_off = *src_offset;
                 let mut read_scratch = vec![0u8; SECTOR];
                 while rem > 0 {
                     let cur_lba = cur_off / SECTOR as u64;
                     let intra = (cur_off % SECTOR as u64) as usize;
+                    let src_phys = src_extent.first.checked_add(cur_lba).ok_or(Error::Invalid)?;
                     if intra == 0 && rem >= SECTOR as u64 && buf_used == 0 {
-                        let max_copy = ((rem / SECTOR as u64) as usize).min(CHUNK) * SECTOR;
-                        dev.read(src_extent.first + cur_lba, &mut sector_buf[..max_copy])?;
+                        let max_copy = ((rem / SECTOR as u64).min(CHUNK as u64) as usize) * SECTOR;
+                        dev.read(src_phys, &mut sector_buf[..max_copy])?;
                         flush_buf(dev, &sector_buf[..max_copy], &mut dst_lba)?;
                         cur_off += max_copy as u64;
                         rem -= max_copy as u64;
-                        total_written += max_copy as u64;
+                        total_written = total_written.checked_add(max_copy as u64).ok_or(Error::Corrupt)?;
                     } else {
-                        dev.read(src_extent.first + cur_lba, &mut read_scratch)?;
-                        let take = (SECTOR - intra).min(rem as usize);
+                        dev.read(src_phys, &mut read_scratch)?;
+                        let take = rem.min((SECTOR - intra) as u64) as usize;
                         let space = buf_cap - buf_used;
                         let piece = take.min(space);
                         sector_buf[buf_used..buf_used + piece]
@@ -1628,7 +1695,7 @@ pub fn apply_delta_plan_with_hooks<D: BlockDev + ?Sized>(
                         buf_used += piece;
                         cur_off += piece as u64;
                         rem -= piece as u64;
-                        total_written += piece as u64;
+                        total_written = total_written.checked_add(piece as u64).ok_or(Error::Corrupt)?;
                         if buf_used == buf_cap {
                             flush_buf(dev, &sector_buf[..buf_cap], &mut dst_lba)?;
                             buf_used = 0;
@@ -1646,7 +1713,7 @@ pub fn apply_delta_plan_with_hooks<D: BlockDev + ?Sized>(
                     sector_buf[buf_used..buf_used + take].copy_from_slice(&data[off..off + take]);
                     buf_used += take;
                     off += take;
-                    total_written += take as u64;
+                    total_written = total_written.checked_add(take as u64).ok_or(Error::Corrupt)?;
                     if buf_used == buf_cap {
                         flush_buf(dev, &sector_buf[..buf_cap], &mut dst_lba)?;
                         buf_used = 0;
@@ -1830,7 +1897,9 @@ pub fn rollback<D: BlockDev + ?Sized>(dev: &mut D, sys: &System, disk_sexfs_vers
     let required_format = match disk_sexfs_version {
         Some(v) => v,
         None => {
-            let store = Gpt::read(dev)?
+            let gpt = Gpt::read(dev)?;
+            gpt.check()?;
+            let store = gpt
                 .find_type(crate::gpt::TYPE_SEXOS_DATA)
                 .next()
                 .map(|e| Extent { first: e.first(), sectors: e.sectors() });

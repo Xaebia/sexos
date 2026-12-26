@@ -1485,3 +1485,83 @@ fn a_declined_update_keeps_the_running_system_and_frees_its_slot() {
     assert_eq!(State { prev: 0, ..staged }.decline(Slot::A), None);
     assert_eq!(d.decline(Slot::A), None);
 }
+
+#[test]
+fn hardened_update_state_index_system_and_hash_boundaries() {
+    // 1. State::parse must reject u32/u8 overflows instead of silently truncating prev/once/attempts.
+    let bad_prev = format!("{MENU_MARK}\n{STATE_TAG}version=1 candidate=2 current=a trial=none prev=4294967296\n");
+    assert_eq!(State::parse(bad_prev.as_bytes()), Err(Error::Corrupt));
+    let bad_once = format!("{MENU_MARK}\n{STATE_TAG}version=1 candidate=2 current=a trial=none prev=0 once=4294967297\n");
+    assert_eq!(State::parse(bad_once.as_bytes()), Err(Error::Corrupt));
+    let bad_att = format!("{MENU_MARK}\n{STATE_TAG}version=1 candidate=2 current=a trial=pending prev=2 attempts=256\n");
+    assert_eq!(State::parse(bad_att.as_bytes()), Err(Error::Corrupt));
+
+    // 2. restate inserts DEFAULT_ENTRY= if missing and strips short padding comments cleanly.
+    let raw_menu = format!(
+        "{MENU_MARK}\n{STATE_TAG}version=1 candidate=2 current=b trial=pending prev=2 attempts=2\n:SexOS\n    PROTOCOL=limine\n#    \n"
+    );
+    let next = State {
+        version: 1,
+        candidate: 2,
+        current: Slot::B,
+        trial: Trial::Failed,
+        prev: 2,
+        once: 0,
+        attempts: 0,
+        epoch: 1,
+        prev_epoch: 1,
+        candidate_epoch: 2,
+    };
+    let restated = restate(raw_menu.as_bytes(), &next).unwrap();
+    let restated_str = core::str::from_utf8(&restated).unwrap();
+    assert!(restated_str.contains("DEFAULT_ENTRY=2\n"), "{restated_str}");
+    assert_eq!(restated.len(), MENU_BYTES);
+
+    // 3. Index::parse rejects malformed fields immediately and rejects empty image=.
+    let hex0 = "00".repeat(32);
+    let bad_ver = format!("version=notanumber\nversion=5\nimage=a.img\nsha256={hex0}\nbytes=512\n");
+    assert_eq!(Index::parse(bad_ver.as_bytes()), Err(Error::Corrupt));
+    let empty_img = format!("version=5\nimage=   \nsha256={hex0}\nbytes=512\n");
+    assert_eq!(Index::parse(empty_img.as_bytes()), Err(Error::Corrupt));
+    let bad_sha = format!("version=5\nimage=a.img\nsha256=zzzz\nsha256={hex0}\nbytes=512\n");
+    assert_eq!(Index::parse(bad_sha.as_bytes()), Err(Error::Corrupt));
+
+    // 4. hash_all rejects non-sector-aligned byte lengths and LBA overflow.
+    let mut dev = MemDev(vec![0u8; 4 * SECTOR]);
+    assert_eq!(hash_all(&mut dev, 0, 513), Err(Error::Invalid));
+    assert_eq!(hash_all(&mut dev, u64::MAX, 512), Err(Error::Invalid));
+
+    // 5. System::find rejects corrupt GPT with inverted/overlapping boot slots without panicking.
+    let mut disk = MemDev(vec![0u8; 4096 * SECTOR]);
+    let mut g = Gpt::new_empty(disk.sectors(), Guid::random([1; 16])).unwrap();
+    g.add(TYPE_SEXOS_BOOT, Guid::random([2; 16]), 2048, 512, "Slot A").unwrap();
+    g.add(TYPE_SEXOS_BOOT, Guid::random([3; 16]), 2560, 512, "Slot B").unwrap();
+    g.write(&mut disk).unwrap();
+    // Corrupt slot A in place to inverted range (first=3000 > last=2000) and fix CRCs.
+    let entry_off = 2 * SECTOR;
+    disk.0[entry_off + 32..entry_off + 40].copy_from_slice(&3000u64.to_le_bytes());
+    disk.0[entry_off + 40..entry_off + 48].copy_from_slice(&2000u64.to_le_bytes());
+    let used = g.header.entry_count as usize * g.header.entry_size as usize;
+    let mut hdr = g.header;
+    hdr.entries_crc = crate::crc32::crc32(&disk.0[entry_off..entry_off + used]);
+    disk.0[SECTOR..2 * SECTOR].copy_from_slice(&hdr.encode());
+    assert_eq!(System::find(&mut disk), Err(Error::Corrupt));
+}
+
+#[cfg(feature = "hybrid-ota")]
+#[test]
+fn quorum_rejects_duplicate_physical_key_under_distinct_key_ids() {
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([42u8; 32]));
+    let pk: [u8; 32] = *kp.pk;
+    let img = vec![0x5Au8; 4096];
+    let idx_bytes = index_for(&img, 10);
+    let sig_hex: String = kp.sk.sign(&idx_bytes, None).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let manifest_text = format!("threshold=2\nsigner=alice {sig_hex}\nsigner=bob {sig_hex}\n");
+    let q = QuorumManifest::parse(manifest_text.as_bytes()).unwrap();
+    // Same physical key listed under two key_ids must NOT satisfy a 2-of-2 quorum.
+    let trusted: &[(&str, &[u8])] = &[("alice", &pk), ("bob", &pk)];
+    assert_eq!(
+        verify_quorum_index(&idx_bytes, &q, 2, None, None, trusted, &[]),
+        Err(Error::BadSignature)
+    );
+}
