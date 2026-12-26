@@ -40,6 +40,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use sex_app::{files, Event, Window};
 use sex_episodes::segments::{from_chapters, skip_at, Chapter, Segment, UpNext, UpNextCard};
+use qupid_player::hud::draw_text as draw_noir_text_u16;
 use sex_media::audio_dsp::{AudioDspConfig, EqPreset};
 use sex_media::{Decoder, Player, Source, Step};
 use sex_pdx::pixel_region::{MAX_H, MAX_W};
@@ -287,78 +288,7 @@ fn draw_noir_text(
     text: &str,
     color: u32,
 ) {
-    use sex_font::raster::{scratch_len, FX};
-    let px_size = px_h.max(10) as usize;
-    let size = (px_size * 64) as u32;
-    let asc = font.ascender(size);
-    let line_h =
-        ((font.ascender(size) - font.descender(size)) / FX + 2).max(px_size as i32) as usize;
-    let limit = (x + max_w).min(bw as i32);
-    let cr = ((color >> 16) & 0xFF) as u32;
-    let cg = ((color >> 8) & 0xFF) as u32;
-    let cb = (color & 0xFF) as u32;
-    let pad = 2usize;
-    let mut pen = x * FX;
-    let mut prev = None;
-    let mut acc = alloc::vec::Vec::new();
-    let mut glyph = alloc::vec::Vec::new();
-    for ch in text.chars() {
-        if pen / FX >= limit - 6 {
-            break;
-        }
-        let Some((gf, id, gn)) = sex_font::stack::pick(&font, ch, false) else {
-            pen += (px_h / 2) * FX;
-            prev = None;
-            continue;
-        };
-        if let Some(p) = prev {
-            pen += (if gn == 0 { gf.kerning(p, id, size) } else { 0 });
-        }
-        let adv = gf.advance(id, size);
-        let gx0 = (pen / FX) - pad as i32;
-        let gw = ((adv / FX).max(0) as usize + 2 * pad + 2).min(64);
-        if gw > 0 && line_h > 0 && line_h <= 64 {
-            let slen = scratch_len(gw, line_h);
-            if acc.len() < slen {
-                acc.resize(slen, 0);
-            }
-            if glyph.len() < gw * line_h {
-                glyph.resize(gw * line_h, 0);
-            }
-            for b in &mut glyph[..gw * line_h] {
-                *b = 0;
-            }
-            let sub = pen - (pen / FX) * FX + pad as i32 * FX;
-            gf.draw(id, size, sub, asc + FX, gw, line_h, &mut acc[..slen], &mut glyph[..gw * line_h]);
-            for row in 0..line_h {
-                let py = y + row as i32;
-                if py < 0 || py >= bh as i32 {
-                    continue;
-                }
-                let row_off = py as usize * bw;
-                for col in 0..gw {
-                    let px = gx0 + col as i32;
-                    if px < 0 || px >= limit {
-                        continue;
-                    }
-                    let a = glyph[row * gw + col] as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    let dst = buf[row_off + px as usize];
-                    let dr = (dst >> 16) & 0xFF;
-                    let dg = (dst >> 8) & 0xFF;
-                    let db = dst & 0xFF;
-                    let inv = 255 - a;
-                    buf[row_off + px as usize] = (((cr * a + dr * inv) / 255) << 16)
-                        | (((cg * a + dg * inv) / 255) << 8)
-                        | ((cb * a + db * inv) / 255);
-                }
-            }
-        }
-        pen += adv;
-        prev = (gn == 0).then_some(id);
-    }
+    draw_noir_text_u16(font, buf, bw, bh, x, y, max_w, px_h.max(10) as u16, text, color);
 }
 
 fn say(window: &mut Window, why: &[u8]) {
@@ -878,6 +808,7 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
         sex_pdx::serial_record!("[qupid.upnext.armed] from_ms={} label={}", c.from_ms.map_or(-1, |m| m as i64), ui.next_label.as_deref().unwrap_or(""));
     }
     let mut player = Player::new(dec, w, h, true, false);
+    player.set_drop_late(true);
     if ui.muted { player.set_muted(true); }
     player.set_sound_effects(ui.effects);
     if info.sample_rate > 0 && !player.has_sound() {
@@ -1012,8 +943,8 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
     Ok(Played { pictures: player.shown, sound_frames: player.heard, outcome, at_ms, duration_ms: player.duration_ms() })
 }
 
-/// Where each video was left, in Play's own folder: "ms<TAB>path" lines, newest first.
-const RESUME_FILE: &[u8] = b"qupid-resume.txt";
+/// Where each video was left, shared with `qupid-player`.
+const RESUME_FILE: &[u8] = qupid_player::resume::RESUME_FILE;
 const RESUME_MAX: usize = 64;
 /// Positions this close to either end are not kept: start again from the beginning.
 const RESUME_EDGE_MS: u64 = 3000;
