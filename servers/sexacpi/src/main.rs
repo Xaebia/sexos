@@ -912,9 +912,18 @@ fn release_driver(gpu: Bdf, why: u64, wait_ms: u64) -> bool {
 fn prepare_gpus(parked: &[Parked], kind: u64) {
     use sex_pdx::nvidia_gpu as nv;
     let why = if kind == w::RESTART { nv::RELEASE_FOR_RESTART } else { nv::RELEASE_FOR_OFF };
+    let wait = w::FIRMWARE_TICKS - 1_000;
+    if parked.is_empty() {
+        // The NVIDIA entry: the driver holds the card from boot (never parked or woken),
+        // so it is asked with generation 0. With no NVIDIA driver running the call fails at once.
+        let t = sex_pdx::get_ticks();
+        let answer = call_gpu_driver(nv::RELEASE_OP, nv::RELEASE_VERSION, 0, why, wait);
+        serial_println!("[sexacpi.prepare.gpu] at=held_from_boot kind={} answer={:?} ms={}", kind, answer, sex_pdx::get_ticks() - t);
+        return;
+    }
     for p in parked.iter().filter(|p| p.on) {
         let t = sex_pdx::get_ticks();
-        let ok = release_driver(p.g.gpu, why, w::FIRMWARE_TICKS - 1_000);
+        let ok = release_driver(p.g.gpu, why, wait);
         serial_println!("[sexacpi.prepare.gpu] at={} kind={} released={} ms={}", p.g.gpu, kind, ok as u8, sex_pdx::get_ticks() - t);
     }
 }

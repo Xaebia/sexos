@@ -1628,8 +1628,12 @@ fn serve_until_release(
             let holds = nvk_rt.as_ref().map_or(0, |rt| rt.active_client_count());
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let holds = 0usize;
+            // Generation 0 = "whatever you hold": the broker's restart/off ask on an entry
+            // where the card was never parked (held from boot, so the broker never saw a
+            // generation). Only the ACPI service may ask it, and never for USER.
+            let any_gen = m.arg1 == 0 && m.arg2 != n::RELEASE_FOR_USER && m.caller_pd == n::ACPI_PD;
             let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 <= n::RELEASE_FOR_RESTART
-                && held.is_ok_and(|s| s.held && u64::from(s.generation) == m.arg1);
+                && held.is_ok_and(|s| s.held && (any_gen || u64::from(s.generation) == m.arg1));
             // Power off and restart don't wait for programs: their GPU sessions are
             // closed first (like Linux's nv_pci_shutdown tearing the driver down).
             #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]

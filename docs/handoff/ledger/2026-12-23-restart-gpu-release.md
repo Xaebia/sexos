@@ -10,3 +10,8 @@
 - Not covered: the plain NVIDIA entry (driver held from boot, not broker-woken) is not in
   sexacpi's parked list, so nothing is released there.
 - Restart with the RTX on takes about 5.5 s longer (GSP unload).
+
+2026-12-26: on the NVIDIA entry the driver holds the card from boot, so the broker
+never parks or wakes it and `prepare_gpus` skipped it (x17 v669 hang: stage 0x41,
+gpu_held=1). With no parked GPU, sexacpi now asks PD53 to release with generation 0;
+PD53 accepts generation 0 only for OFF/RESTART and only from the ACPI service (pd 50).

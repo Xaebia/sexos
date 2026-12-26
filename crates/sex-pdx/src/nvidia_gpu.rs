@@ -104,6 +104,8 @@ pub const WAKE_VERSION: u64 = 1;
 pub const WAKE_STARTED: u64 = 0;
 /// The ACPI service's route to PD53, for `WAKE_OP` (BOOT grants it when both run).
 pub const ACPI_SLOT: u64 = 63;
+/// The ACPI service's domain (the only caller of a generation-0 RELEASE).
+pub const ACPI_PD: u32 = 50;
 /// Power broker -> PD53: give the GPU back so its power can be cut. arg0 =
 /// RELEASE_VERSION, arg1 = the generation it was woken with, arg2 = why
 /// (RELEASE_FOR_USER, RELEASE_FOR_OFF, RELEASE_FOR_RESTART). For USER, PD53 answers
