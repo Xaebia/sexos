@@ -1635,7 +1635,7 @@ impl LiveNvkV3<'static> {
             self.lanes[index].service.active_client_count(), notice);
         // On its own line: together they were cut off in the Xid's text (x17 v625).
         if let Some(text) = text {
-            log!("{} phase=lane_xid {:?}", LABEL, text);
+            log!("{} phase=lane_xid xid={} chid={:#x} text={}", LABEL, text.exception, text.chid, text.text());
             if let Some(va) = sex_gpu_nv::rc_fault::address(text.text()) {
                 self.lanes[index].service.say_address(va);
             }
@@ -1659,6 +1659,9 @@ impl LiveNvkV3<'static> {
             }
             Err(error) => {
                 log!("{} phase=lane_retired lane={} step=teardown reason={:?}", LABEL, index, error);
+                let (function, _, object, cmd) = sex_gpu_nv::rm::last_timeout();
+                log!("{} phase=last_unanswered function={} object={:#x} cmd={:#x} why={:?}", LABEL, function,
+                    object, cmd, sex_gpu_nv::rm::last_stall());
                 LaneState::Retired
             }
         };
