@@ -1,5 +1,9 @@
 [target.x86_64-sex]
-rustflags = ["-C", "target-cpu=generic"]
+rustflags = [
+    "-C", "target-cpu=generic",
+    "--cfg", "aes_force_soft",
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+]
 
 # Enable ARMv8 AES/PMULL backends on non-bare-metal AArch64 hosts (macOS/Linux);
 # aes 0.8.4 and polyval 0.6.2 runtime-detect via cpufeatures (sysctlbyname/getauxval)

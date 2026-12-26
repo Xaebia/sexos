@@ -47,12 +47,28 @@ impl<B: StoreBackend> SexshopService<B> {
         }
     }
 
+    pub fn with_cache_limits(backend: B, max_cache_bytes: usize, max_cache_entries: usize) -> Self {
+        Self {
+            engine: StoreEngine::new(backend),
+            cache: WorkspaceBuildCache::with_limits(max_cache_bytes, max_cache_entries),
+            ops_total: AtomicU64::new(0),
+            denied_ops: AtomicU64::new(0),
+            grafts_committed: AtomicU64::new(0),
+            prunes_committed: AtomicU64::new(0),
+            rollbacks_executed: AtomicU64::new(0),
+        }
+    }
+
     pub fn engine(&self) -> &StoreEngine<B> {
         &self.engine
     }
 
     pub fn engine_mut(&mut self) -> &mut StoreEngine<B> {
         &mut self.engine
+    }
+
+    pub fn cache(&self) -> &WorkspaceBuildCache {
+        &self.cache
     }
 
     pub fn cache_mut(&mut self) -> &mut WorkspaceBuildCache {
@@ -65,6 +81,11 @@ impl<B: StoreBackend> SexshopService<B> {
 
     pub fn record_denied(&self) {
         self.denied_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Persists a trusted CNSA 2.0 PQ hybrid (`Ed25519 + ML-DSA-87`) publisher verify key.
+    pub fn trust_hybrid_key(&mut self, vk: &[u8]) -> Result<(), StoreError> {
+        self.engine.trust_hybrid_key(vk)
     }
 
     /// Verifies a signed third-party catalogue (Ed25519 or PQ hybrid `Ed25519+ML-DSA-87`)
@@ -135,16 +156,32 @@ impl<B: StoreBackend> SexshopService<B> {
 
     /// Atomically prunes `name_or_program` and reclaims all unreferenced CAS blobs.
     pub fn prune(&mut self, name_or_program: &str) -> Result<TxReceipt, StoreError> {
-        let receipt = self.engine.prune(name_or_program)?;
-        self.prunes_committed.fetch_add(1, Ordering::Relaxed);
-        Ok(receipt)
+        match self.engine.prune(name_or_program) {
+            Ok(receipt) => {
+                self.prunes_committed.fetch_add(1, Ordering::Relaxed);
+                Ok(receipt)
+            }
+            Err(err @ StoreError::ExtractFailed { rolled_back: true, .. }) => {
+                self.rollbacks_executed.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Rolls back `program` to its recorded `prev/` version.
     pub fn rollback(&mut self, program: &str) -> Result<TxReceipt, StoreError> {
-        let receipt = self.engine.rollback(program)?;
-        self.rollbacks_executed.fetch_add(1, Ordering::Relaxed);
-        Ok(receipt)
+        match self.engine.rollback(program) {
+            Ok(receipt) => {
+                self.rollbacks_executed.fetch_add(1, Ordering::Relaxed);
+                Ok(receipt)
+            }
+            Err(err @ StoreError::ExtractFailed { rolled_back: true, .. }) => {
+                self.rollbacks_executed.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Recovers/rolls back any incomplete WAL records left on crash.
