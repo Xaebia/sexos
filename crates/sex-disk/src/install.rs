@@ -610,7 +610,7 @@ fn format_other_entry(o: &Other) -> Option<String> {
         return None;
     }
     let cleaned: String = o.name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
-    let trimmed = cleaned.trim().trim_start_matches(':').trim();
+    let trimmed = cleaned.trim_start_matches([':', ' ']).trim_end();
     let name = if trimmed.is_empty() { "Other" } else { trimmed };
     Some(format!(":{name}\n    PROTOCOL=efi_chainload\n    IMAGE_PATH=boot://{}\n\n", o.loader))
 }

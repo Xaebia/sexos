@@ -1322,6 +1322,22 @@ mod tests {
         lfn.push(&bogus_lfn);
         assert_eq!(lfn.take(b"SHORT   TXT"), None);
         assert_eq!(short_display(b"\x05A\x05     TXT", 0), "\u{00e5}A\x05.TXT");
+
+        // 6. Cycle detection across the inline (64-cluster) -> BTreeSet (65-cluster) transition boundary.
+        let mut cyc64: Vec<(u32, u32)> = (10..73u32).map(|c| (c, c + 1)).collect();
+        cyc64.push((73, 10)); // 64 clusters: index 63 -> index 0
+        fat2.set_entries(&mut d2, &mut cyc64).unwrap();
+        assert_eq!(fat2.chain(&mut d2, 10), Err(Error::Corrupt));
+
+        let mut cyc65: Vec<(u32, u32)> = (100..164u32).map(|c| (c, c + 1)).collect();
+        cyc65.push((164, 100)); // 65 clusters: crosses BTreeSet transition then wraps to index 0
+        fat2.set_entries(&mut d2, &mut cyc65).unwrap();
+        assert_eq!(fat2.chain(&mut d2, 100), Err(Error::Corrupt));
+
+        let mut ok66: Vec<(u32, u32)> = (200..265u32).map(|c| (c, c + 1)).collect();
+        ok66.push((265, fat2.eoc())); // 66-cluster valid acyclic chain across BTreeSet transition
+        fat2.set_entries(&mut d2, &mut ok66).unwrap();
+        assert_eq!(fat2.chain(&mut d2, 200).unwrap().len(), 66);
     }
 
     #[test]
