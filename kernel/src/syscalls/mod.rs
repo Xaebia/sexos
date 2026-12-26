@@ -8,9 +8,7 @@ const RAW_PRINT_MAX: usize = 4096;
 /// Reject addresses whose high bits do not match bit 47 (x86_64 canonical form).
 #[inline]
 fn is_canonical_addr(addr: u64) -> bool {
-    let sign = (addr >> 47) & 1;
-    let high = addr >> 48;
-    (sign == 0 && high == 0) || (sign == 1 && high == 0xFFFF)
+    matches!((addr as i64) >> 47, 0 | -1)
 }
 
 /// Validate that every 4 KiB page touched by `[start, start + len)` is mapped,
@@ -38,31 +36,18 @@ unsafe fn wait_unless_pending(regs: &mut crate::interrupts::SyscallRegs) {
 }
 
 pub(crate) fn validate_user_bytes(start: u64, len: usize, writable: bool) -> bool {
-    if len == 0 {
-        return true;
-    }
-    if !is_canonical_addr(start) {
-        return false;
-    }
+    if len == 0 { return true; }
     // Validate the inclusive end address independently before any page
-    // alignment, masking, or translation.  Reject arithmetic wraparound
+    // alignment, masking, or translation. Reject arithmetic wraparound
     // and any range that touches a non-canonical byte.
-    let inclusive_end = match start.checked_add((len as u64) - 1) {
-        Some(e) => e,
-        None => return false,
-    };
-    if !is_canonical_addr(inclusive_end) {
-        return false;
-    }
+    let Some(inclusive_end) = start.checked_add((len as u64) - 1) else { return false };
+    if !is_canonical_addr(start) || !is_canonical_addr(inclusive_end) { return false; }
 
-    let pd = crate::core_local::CoreLocal::get().current_pd_ref();
+    let pd = current_pd();
     let pkru = pd.current_pkru_mask.load(Ordering::Acquire);
-
-    let first_page = start & !0xFFFu64;
-    let last_page = inclusive_end & !0xFFFu64;
-    let mut va = first_page;
+    let (mut va, last_page) = (start & !0xFFFu64, inclusive_end & !0xFFFu64);
     loop {
-        match crate::memory::manager::read_pte_flags(x86_64::VirtAddr::new(va)) {
+        match crate::memory::manager::read_pte_flags(VirtAddr::new(va)) {
             // A page committed on first touch that the caller has not touched yet is
             // committed now, as a touch would, then checked again: a program's stack
             // (#306), a service's stack (`service_stack`), a pixel page (`pixel_pages`),
@@ -73,35 +58,19 @@ pub(crate) fn validate_user_bytes(start: u64, len: usize, writable: bool) -> boo
                 || crate::pixel_pages::commit(pd.id, va) == Some(true)
                 || crate::boot_memory::program_image_commit(pd.id, va) == Some(true) => continue,
             Ok(pte) => {
-                if (pte & 0x1) == 0 {
-                    return false; // not present
-                }
-                if (pte & 0x4) == 0 {
-                    return false; // not user-accessible
-                }
-                if writable && (pte & 0x2) == 0 {
-                    return false; // not writable
-                }
-                let pkey = ((pte >> 59) & 0xF) as u32;
-                let shift = pkey * 2;
-                if ((pkru >> shift) & 1) != 0 {
-                    return false; // access disabled for this pkey
-                }
-                if writable && ((pkru >> (shift + 1)) & 1) != 0 {
-                    return false; // write disabled for this pkey
+                let shift = (((pte >> 59) & 0xF) as u32) * 2;
+                if (pte & 0x1) == 0 || (pte & 0x4) == 0 || (writable && (pte & 0x2) == 0)
+                    || ((pkru >> shift) & 1) != 0 || (writable && ((pkru >> (shift + 1)) & 1) != 0)
+                {
+                    return false;
                 }
             }
             Err(_) => return false,
         }
-        if va == last_page {
-            break;
-        }
-        va = match va.checked_add(4096) {
-            Some(v) => v,
-            None => return false,
-        };
+        if va == last_page { return true; }
+        let Some(next) = va.checked_add(4096) else { return false };
+        va = next;
     }
-    true
 }
 
 /// Syscall 28's registers for one inbox event: rax type, rsi caller_pd, rdx r10 r8 the
@@ -119,56 +88,38 @@ pub(crate) fn region_query(pd: &crate::capability::ProtectionDomain, number: u64
     use crate::capability::CapabilityData;
     use sex_pdx::memory_region::{resolve_info, resolve_register_view};
     let fail = [u64::MAX, 0, 0, 0, 0];
-    let Some(slot) = crate::capability_slot::decode_capability_slot(slot) else { return fail; };
+    let Some(slot) = crate::capability_slot::decode_capability_slot(slot) else { return fail };
     let grant = match pd.find_capability(slot).map(|cap| cap.data) {
         Some(CapabilityData::Region(grant)) => Some(grant),
         Some(CapabilityData::Pci(data)) => data.bar0_view,
         _ => None,
     };
     match number {
-        54 => match resolve_register_view(grant.as_ref(), offset, length, rights) {
-            Ok(view) => [0, view.virtual_address, view.length, view.dma_address.unwrap_or(0), view.region_id as u64],
-            Err(_) => fail,
-        },
-        55 => match resolve_info(grant.as_ref()) {
-            Ok(info) => [0, info.length, info.rights as u64, info.peer_pd.unwrap_or(0) as u64, info.region_id as u64],
-            Err(_) => fail,
-        },
+        54 => resolve_register_view(grant.as_ref(), offset, length, rights)
+            .map_or(fail, |v| [0, v.virtual_address, v.length, v.dma_address.unwrap_or(0), v.region_id as u64]),
+        55 => resolve_info(grant.as_ref())
+            .map_or(fail, |i| [0, i.length, i.rights as u64, i.peer_pd.unwrap_or(0) as u64, i.region_id as u64]),
         _ => fail,
     }
 }
 
 pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
-    let rax = regs.rax;
-    let rdi = regs.rdi;
-    let rsi = regs.rsi;
-    let rdx = regs.rdx;
-    let r10 = regs.r10;
-    let r8  = regs.r8;
+    let (rax, rdi, rsi, rdx, r10, r8) = (regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8);
     crate::cpu_account::count_syscall();
 
     // Reject full-width selector aliases before lookup, dequeue, allocation,
     // mapping, or reply insertion. Validated selector casts below are safe.
     if !crate::capability_slot::valid_syscall_selectors(rax, rdi, rdx) {
         let error = match rax {
-            0 => {
-                regs.rsi = 0;
-                sex_pdx::ERR_CAP_INVALID
-            }
+            0 => { regs.rsi = 0; sex_pdx::ERR_CAP_INVALID }
             28 => {
                 // Preserve the existing invalid-listen/empty result contract.
-                regs.rsi = 0;
-                regs.rdx = 0;
-                regs.r10 = 0;
-                regs.r8 = 0;
+                (regs.rsi, regs.rdx, regs.r10, regs.r8) = (0, 0, 0, 0);
                 regs.rdi = 0;
                 0
             }
             29 => 1,
-            68 | 69 | 71 => {
-                regs.rsi=0;regs.rdx=0;regs.r10=0;regs.r8=0;
-                sex_pdx::pci_command::DENIED
-            },
+            68 | 69 | 71 => { (regs.rsi, regs.rdx, regs.r10, regs.r8) = (0, 0, 0, 0); sex_pdx::pci_command::DENIED }
             _ => u64::MAX,
         };
         regs.rax = error;
@@ -205,79 +156,45 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         85 => crate::crash_log::syscall(regs),
         87 => crate::mesh_stats::syscall(regs).unwrap_or_else(|| crate::cpu_account::syscall(regs)), // SYS_STATS: CPU time and memory by domain, read-only.
         0 => { // SYSCALL_PDX_CALL
-            let slot = rdi as u32;
-            let num = rsi;
-            let arg0 = rdx;
-            let arg1 = r10;
-            let arg2 = r8;
-
+            let (slot, num, arg0, arg1, arg2) = (rdi as u32, rsi, rdx, r10, r8);
             let (status, value) = if slot == 0 {
                 use crate::capability_slot::{decode_bridge_op, BridgeOp};
                 match decode_bridge_op(num) {
                     Some(BridgeOp::BootDisplayQuery) => {
-                        let caller=crate::core_local::CoreLocal::get().current_pd_ref().id;
-                        match crate::boot_display::query(caller,arg0,arg1,arg2){Some(value)=>(0,value),None=>(sex_pdx::ERR_CAP_INVALID,0)}
+                        crate::boot_display::query(current_pd().id, arg0, arg1, arg2)
+                            .map_or((sex_pdx::ERR_CAP_INVALID, 0), |v| (0, v))
                     }
                     Some(BridgeOp::SerialRecord) => {
-                        let ptr = arg0 as *const u8;
-                        let len = arg1 as usize;
+                        let (ptr, len) = (arg0 as *const u8, arg1 as usize);
                         if len == 0 {
-                            (0u64, 0u64)
-                        } else if ptr.is_null()
-                            || len > RAW_PRINT_MAX
-                            || !validate_user_bytes(arg0, len, false)
-                        {
+                            (0, 0)
+                        } else if ptr.is_null() || len > RAW_PRINT_MAX || !validate_user_bytes(arg0, len, false) {
                             (sex_pdx::ERR_CAP_INVALID, 0)
                         } else {
                             let mut copy = [0u8; RAW_PRINT_MAX];
                             crate::smap::user(|| unsafe { core::ptr::copy_nonoverlapping(ptr, copy.as_mut_ptr(), len) });
-                            unsafe {
-                                let slice = &copy[..len];
-                                // The kernel's own prints hold this lock, so whole lines stay whole.
-                                let _line = crate::serial::SERIAL1.lock();
-                                if crate::serial::is_serial_present() { crate::serial::write_string(slice); }
-                                // Services' own records are in the log the stop screen shows.
-                                crate::console::write(slice);
-                            }
-                            (0u64, 0u64)
+                            let slice = &copy[..len];
+                            // The kernel's own prints hold this lock, so whole lines stay whole.
+                            let _line = crate::serial::SERIAL1.lock();
+                            if crate::serial::is_serial_present() { crate::serial::write_string(slice); }
+                            // Services' own records are in the log the stop screen shows.
+                            crate::console::write(slice);
+                            (0, 0)
                         }
                     }
-                    Some(BridgeOp::InitArg) => {
-                        let core_local = crate::core_local::CoreLocal::get();
-                        let sched = &crate::scheduler::SCHEDULERS[core_local.core_id as usize];
-                        let current_task_ptr = sched.current_task.load(core::sync::atomic::Ordering::Acquire);
-                        if !current_task_ptr.is_null() {
-                            let task = unsafe { &mut *current_task_ptr };
-                            // Phase 1.5: Pure structural ownership via move semantics.
-                            // No identity/PD-ID checks here.
-                            if let Some(init_arg) = task.ext_init.take() {
-                                let lease = init_arg.display_lease;
-                                // Pack lease: [8:bus][8:dev][8:func][16:vendor][16:device]
-                                let packed = (lease.bus as u64) 
-                                           | ((lease.dev as u64) << 8)
-                                           | ((lease.func as u64) << 16)
-                                           | ((lease.vendor_id as u64) << 24)
-                                           | ((lease.device_id as u64) << 40);
-                                (0u64, packed)
-                            } else { (sex_pdx::ERR_CAP_INVALID, 0) }
-                        } else { (sex_pdx::ERR_CAP_INVALID, 0) }
-                    }
+                    Some(BridgeOp::InitArg) => bridge_init_arg(),
                     None => (sex_pdx::ERR_CAP_INVALID, 0),
                 }
             } else {
-                match crate::ipc::call(slot, num, arg0, arg1, arg2) {
-                    Ok(_) => (0u64, 0u64),
-                    Err(e)  => (e, 0u64),
-                }
+                crate::ipc::call(slot, num, arg0, arg1, arg2).map_or_else(|e| (e, 0), |_| (0, 0))
             };
-
             regs.rsi = value;
             status
         },
 
         28 => { // SYSCALL_PDX_LISTEN: the caller's next event, type 0 when nothing waits.
             use crate::capability::CapabilityData;
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
+            let pd = current_pd();
             // Slot 0 is the caller's own inbox: an answer ahead of any request.
             let event = if rdi == 0 { crate::ipc::recv::take_event(pd) } else {
                 let event = match pd.find_capability(rdi as u32).map(|c| c.data) {
@@ -300,7 +217,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         29 => if crate::ipc::reply(rdi as u32, rsi) { 0 } else { 1 }, // SYSCALL_PDX_REPLY
 
         // Ambient physical allocation/mapping and runtime capability minting
-        // are unavailable. Boot regions are queried through54/55 only.
+        // are unavailable. Boot regions are queried through 54/55 only.
         30 | 31 | 50 | 51 => u64::MAX,
         40 => 0, // historical shared-buffer failure convention
 
@@ -317,206 +234,105 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         },
 
         43 => { // Existing ABI, now an idempotent boot BAR0 view query.
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
-            let grant = match pd.find_capability(rdi as u32).map(|cap| cap.data) {
+            let grant = match current_pd().find_capability(rdi as u32).map(|c| c.data) {
                 Some(crate::capability::CapabilityData::Pci(data)) => data.bar0_view,
                 _ => None,
             };
             if rsi != 0 { u64::MAX } else {
-                let size = if rdx == 0 { 4096 } else { rdx };
-                sex_pdx::memory_region::resolve_register_view(grant.as_ref(), 0, size,
+                sex_pdx::memory_region::resolve_register_view(grant.as_ref(), 0, if rdx == 0 { 4096 } else { rdx },
                     (sex_pdx::memory_region::QUERY_VIEW | sex_pdx::memory_region::READ | sex_pdx::memory_region::WRITE) as u64)
-                    .map(|view| view.virtual_address).unwrap_or(u64::MAX)
+                    .map_or(u64::MAX, |view| view.virtual_address)
             }
         },
         54 | 55 => {
             let pd = crate::core_local::CoreLocal::get().current_pd_ref();
             let reply = region_query(pd, rax, rdi, rsi, rdx, r10);
-            regs.rsi = reply[1];
-            regs.rdx = reply[2];
-            regs.r10 = reply[3];
-            regs.r8 = reply[4];
-            reply[0]
+            reply5(regs, reply)
         },
-        56 => {
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
-            crate::paging::commit(pd,rdi,rsi,rdx,r10,r8)
-        },
-        57 | 59 => {
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply = if rax == 57 { crate::paging::query(pd,rdi,rsi) }
-                else { crate::paging::info(pd,rdi) };
-            regs.rsi=reply[1]; regs.rdx=reply[2]; regs.r10=reply[3]; regs.r8=reply[4];
-            reply[0]
-        },
-        58 => {
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
-            crate::paging::reject(pd,rdi,rsi)
-        },
-        60 => {
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
-            crate::paging::reclaim(pd,rdi,rsi,rdx,r10)
-        },
-        61 => {
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply = crate::paging::cleanup(pd,rdi,rsi);
-            regs.rsi=reply[1]; regs.rdx=reply[2]; regs.r10=0; regs.r8=0;
-            reply[0]
-        },
+        56 => crate::paging::commit(current_pd(), rdi, rsi, rdx, r10, r8),
+        57 | 59 => reply5(regs, if rax == 57 { crate::paging::query(current_pd(), rdi, rsi) } else { crate::paging::info(current_pd(), rdi) }),
+        58 => crate::paging::reject(current_pd(), rdi, rsi),
+        60 => crate::paging::reclaim(current_pd(), rdi, rsi, rdx, r10),
+        61 => { let r = crate::paging::cleanup(current_pd(), rdi, rsi); reply5(regs, [r[0], r[1], r[2], 0, 0]) },
 
-        62 => { // Self-only task finish; never returns to the exited frame.
-            unsafe { crate::scheduler::finish_current_task(regs as *const _) }
-        },
+        62 => unsafe { crate::scheduler::finish_current_task(regs as *const _) }, // Self-only task finish; never returns.
         63 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            if rdi==sex_pdx::app_lifecycle::WATCHER {
+            let pd = current_pd();
+            if rdi == sex_pdx::app_lifecycle::WATCHER {
                 use sex_pdx::app_lifecycle as l;
-                let reply=match rdx {
-                    l::WATCH => crate::app_resources::watch(pd,rsi),
-                    l::LEND|l::LEND_WRITE => crate::app_resources::lend(pd,rsi,r10,rdx==l::LEND_WRITE),
-                    l::TAKE_BACK => [crate::app_resources::take_back(pd,rsi,r10),0],
-                    _ => [l::INVALID,0],
+                let reply = match rdx {
+                    l::WATCH => crate::app_resources::watch(pd, rsi),
+                    l::LEND | l::LEND_WRITE => crate::app_resources::lend(pd, rsi, r10, rdx == l::LEND_WRITE),
+                    l::TAKE_BACK => [crate::app_resources::take_back(pd, rsi, r10), 0],
+                    _ => [l::INVALID, 0],
                 };
-                regs.rdx=reply[1]; return reply[0];
+                regs.rdx = reply[1];
+                return reply[0];
             }
-            let reply=crate::app_resources::status(pd,rdi,rsi,rdx);
-            regs.rsi=reply[1]; regs.rdx=reply[2]; regs.r10=reply[3]; regs.r8=reply[4]; reply[0]
+            reply5(regs, crate::app_resources::status(pd, rdi, rsi, rdx))
         },
-        64 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            if rdi==sex_pdx::app_lifecycle::WATCHER { crate::app_resources::unwatch(pd,rsi,rdx) } else { crate::app_resources::ack(pd,rdi,rsi) }
-        },
-        65 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::app_resources::retire(pd,rdi);
-            regs.rsi=reply[1]; regs.rdx=reply[2]; regs.r10=reply[3]; regs.r8=0; reply[0]
-        },
+        64 => if rdi == sex_pdx::app_lifecycle::WATCHER { crate::app_resources::unwatch(current_pd(), rsi, rdx) } else { crate::app_resources::ack(current_pd(), rdi, rsi) },
+        65 => { let r = crate::app_resources::retire(current_pd(), rdi); reply5(regs, [r[0], r[1], r[2], r[3], 0]) },
 
-        80 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            crate::app_resources::force_end(pd,rdi)
-        },
+        80 => crate::app_resources::force_end(current_pd(), rdi),
         81 => { // SYS_PROGRAM_MEMORY: self-only, pages from the caller's own row window.
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
+            let pd = current_pd();
             // A BOOT service with an arena grows there; a program row in its window.
             // The top byte names a call other than GROW: RESERVE, DECOMMIT (program rows only).
-            let (op,pages)=(rdi>>56,if rdi>>56==1{rdi<<8>>8}else{rdx});
-            let lazy=||crate::app_resources::lazy(pd,op,rsi,pages).map_or_else(|e|[e,0,0],|base|[0,base,0]);
-            let reply=if op!=0{lazy()}else{crate::service_memory::grow(pd.id,rdi).unwrap_or_else(||crate::app_resources::grow(pd,rdi))};
-            regs.rsi=reply[1];regs.rdx=reply[2];
+            let (op, pages) = (rdi >> 56, if rdi >> 56 == 1 { rdi << 8 >> 8 } else { rdx });
+            let reply = if op != 0 {
+                crate::app_resources::lazy(pd, op, rsi, pages).map_or_else(|e| [e, 0, 0], |base| [0, base, 0])
+            } else {
+                crate::service_memory::grow(pd.id, rdi).unwrap_or_else(|| crate::app_resources::grow(pd, rdi))
+            };
             // Every caller learns the machine's memory pressure, whatever the status.
-            regs.r10=crate::program_frames::pressure();reply[0]
+            regs.r10 = crate::program_frames::pressure();
+            reply3(regs, reply)
         },
 
         83 => { // SYS_PROGRAM_THREAD: workers of the caller's own run.
-            if rdi==sex_pdx::program_threads::SPAWN_ON{crate::program_workers::spawn_service(regs)}
-            else{crate::program_workers::call(regs,rdi,rsi,rdx,r10)}
+            if rdi == sex_pdx::program_threads::SPAWN_ON { crate::program_workers::spawn_service(regs) }
+            else { crate::program_workers::call(regs, rdi, rsi, rdx, r10) }
         },
 
         82 => { // SYS_PROGRAM_CODE: self-only, the run's own heap pages become code or data.
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let mut reply=crate::app_resources::code(pd,rdi,rsi,rdx);
-            if reply[0]==crate::app_resource_state::RECALL{crate::denim::recall(pd.id);reply[0]=sex_pdx::program_code::RETRY;}
-            regs.rsi=reply[1];regs.rdx=reply[2];reply[0]
+            let pd = current_pd();
+            let mut reply = crate::app_resources::code(pd, rdi, rsi, rdx);
+            if reply[0] == crate::app_resource_state::RECALL { crate::denim::recall(pd.id); reply[0] = sex_pdx::program_code::RETRY; }
+            reply3(regs, reply)
         },
-        88 => { // SYS_DENIM: compressed memory, Denim only (sex_pdx::denim).
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::denim::call(pd.id,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-
-        84 => { // SYS_POWER: shut down, restart, Files' flush answer, power sensors.
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::hal::acpi::invoke(pd,rdi,rsi,rdx,regs.r10,regs.r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-
-        79 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::program_records::call(pd,rdi,rsi,rdx);
-            regs.rsi=reply[1];regs.rdx=reply[2];reply[0]
-        },
-
-        67 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::history_recovery::query(pd,rdi,rsi);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-
-        66 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::app_resources::activation(pd,rdi,rsi,rdx);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-
-        68 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::pci_command::invoke(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-        69 => {
-            let pd = crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::pci_command::identity(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];
-            reply[0]
-        },
-        90 => { // SYS_DMA: IOMMU loans of the caller's own memory to its own devices.
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::iommu::call(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-        75 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::pci_command::virtio_layout(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-        71 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::pci_command::network_config(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-        74 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::trust_source::invoke(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
+        88 => reply5(regs, crate::denim::call(current_pd().id, rdi, rsi, rdx, r10, r8)), // SYS_DENIM: compressed memory, Denim only (sex_pdx::denim).
+        84 => reply5(regs, crate::hal::acpi::invoke(current_pd(), rdi, rsi, rdx, r10, r8)), // SYS_POWER: shut down, restart, Files' flush answer, power sensors.
+        79 => reply3(regs, crate::program_records::call(current_pd(), rdi, rsi, rdx)),
+        67 => reply5(regs, crate::history_recovery::query(current_pd(), rdi, rsi)),
+        66 => reply5(regs, crate::app_resources::activation(current_pd(), rdi, rsi, rdx)),
+        68 => { let pd = current_pd(); reply5(regs, crate::pci_command::invoke(pd,rdi,rsi,rdx,r10,r8)) },
+        69 => reply5(regs, crate::pci_command::identity(current_pd(), rdi, rsi, rdx, r10, r8)),
+        90 => reply5(regs, crate::iommu::call(current_pd(), rdi, rsi, rdx, r10, r8)), // SYS_DMA: IOMMU loans of the caller's own memory to its own devices.
+        75 => reply5(regs, crate::pci_command::virtio_layout(current_pd(), rdi, rsi, rdx, r10, r8)),
+        71 => reply5(regs, crate::pci_command::network_config(current_pd(), rdi, rsi, rdx, r10, r8)),
+        74 => reply5(regs, crate::trust_source::invoke(current_pd(), rdi, rsi, rdx, r10, r8)),
         76 => { // civil time: ms since the Unix epoch, for any task (sex_pdx::clock_source::civil)
-            if rdi==sex_pdx::clock_source::civil::SET{
-                let pd=crate::core_local::CoreLocal::get().current_pd_ref().id;
-                let status=crate::clock_source::set_civil(pd,rsi);regs.rsi=0;status
-            }else{match crate::clock_source::civil_ms(){Ok(ms)=>{regs.rsi=ms;0},Err(e)=>{regs.rsi=0;e}}}
+            let (st, ms) = if rdi == sex_pdx::clock_source::civil::SET {
+                (crate::clock_source::set_civil(current_pd().id, rsi), 0)
+            } else {
+                crate::clock_source::civil_ms().map_or_else(|e| (e, 0), |ms| (0, ms))
+            };
+            regs.rsi = ms;
+            st
         },
-        73 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::clock_source::invoke(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
-        72 => {
-            let pd=crate::core_local::CoreLocal::get().current_pd_ref();
-            let reply=crate::entropy_source::invoke(pd,rdi,rsi,rdx,r10,r8);
-            regs.rsi=reply[1];regs.rdx=reply[2];regs.r10=reply[3];regs.r8=reply[4];reply[0]
-        },
+        73 => reply5(regs, crate::clock_source::invoke(current_pd(), rdi, rsi, rdx, r10, r8)),
+        72 => reply5(regs, crate::entropy_source::invoke(current_pd(), rdi, rsi, rdx, r10, r8)),
 
-        34 => { // SYSCALL_GET_TICKS — exposes kernel TICKS counter
-            crate::interrupts::TICKS.load(core::sync::atomic::Ordering::Relaxed)
-        },
-
+        34 => crate::interrupts::TICKS.load(Ordering::Relaxed), // SYSCALL_GET_TICKS — exposes kernel TICKS counter
         42 => 0, // SYS_SET_STATE: nothing to record.
 
         52 => { // SYS_NET_DIAG
             match rdi {
                 0 => {
                     let (status, bytes, source) = crate::hal::pci::get_net_diag();
-                    let packed = ((status as u64) << 32)
-                        | ((source as u64) << 16)
-                        | (core::cmp::min(bytes, 0xFFFF) as u64);
-                    crate::serial_println!(
-                        "[net.diag.syscall.reply] status={} bytes={} source={}",
-                        status,
-                        bytes,
-                        source
-                    );
-                    packed
+                    crate::serial_println!("[net.diag.syscall.reply] status={} bytes={} source={}", status, bytes, source);
+                    ((status as u64) << 32) | ((source as u64) << 16) | (core::cmp::min(bytes, 0xFFFF) as u64)
                 }
                 1 => {
                     let len = crate::hal::pci::get_net_diag_body_len();
@@ -534,42 +350,31 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         },
 
         70 => { // PDX_WAIT_SELF_TICKS: bounded delay, current BOOT task only.
-            if rsi!=0||rdx!=0||r10!=0||r8!=0 { sex_pdx::ERR_CAP_INVALID }
+            if rsi != 0 || rdx != 0 || r10 != 0 || r8 != 0 { sex_pdx::ERR_CAP_INVALID }
             else {
-                regs.rax=0;
+                regs.rax = 0;
                 if unsafe {crate::scheduler::wait_for_message_ticks(regs as *const _,rdi)} {0}
-                else {sex_pdx::ERR_CAP_INVALID}
+                else { sex_pdx::ERR_CAP_INVALID }
             }
         },
 
         86 => crate::device_irq::syscall(regs), // SYS_DEVICE: own leases, own vectors, own bits.
-
         110 => crate::vmx::syscall(regs), // SYS_VM: Drag virtual machines, Machine capability only.
         111 => crate::gate::syscall(regs), // SYS_GATE: PKU gates between trusted services.
 
         100 => { // PDX_CALL_WAIT: syscall 0 to a slot, then syscall 53, in one entry.
             // The callee runs next on this core if it lives here (a handoff).
-            let sched = &crate::scheduler::SCHEDULERS[crate::core_local::CoreLocal::get().core_id as usize];
-            sched.arm_handoff(true);
-            let called = crate::ipc::call(rdi as u32, rsi, rdx, r10, r8);
-            sched.arm_handoff(false);
-            match called {
-                Ok(_) => {
-                    regs.rsi = 0;
-                    regs.rax = 0;
-                    unsafe { wait_unless_pending(regs) };
-                    0
-                }
-                Err(e) => { regs.rsi = 0; e }
+            regs.rsi = 0;
+            match with_handoff(|| crate::ipc::call(rdi as u32, rsi, rdx, r10, r8)) {
+                Ok(_) => { regs.rax = 0; unsafe { wait_unless_pending(regs) }; 0 }
+                Err(e) => e,
             }
         },
 
         101 => { // PDX_REPLY_WAIT: syscall 29, then syscall 53 if it was delivered.
-            let sched = &crate::scheduler::SCHEDULERS[crate::core_local::CoreLocal::get().core_id as usize];
-            sched.arm_handoff(true);
-            let sent = crate::ipc::reply(rdi as u32, rsi);
-            sched.arm_handoff(false);
-            if sent { regs.rax = 0; unsafe { wait_unless_pending(regs) }; 0 } else { 1 }
+            if with_handoff(|| crate::ipc::reply(rdi as u32, rsi)) {
+                regs.rax = 0; unsafe { wait_unless_pending(regs) }; 0
+            } else { 1 }
         },
 
         102 => unsafe { crate::ipc::recv::call_recv(regs) }, // PDX_CALL_RECV: 100, answer in registers.
@@ -580,13 +385,7 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         112 => unsafe { crate::world_snapshot::syscall(regs) }, // SYS_WORLD: L0 snapshot/restore of one program record.
 
         53 => { // PDX_WAIT_SELF: only this domain's own inbox/reply events.
-            if rdi != 0 {
-                sex_pdx::ERR_CAP_INVALID
-            } else {
-                regs.rax = 0;
-                unsafe { wait_unless_pending(regs) };
-                0
-            }
+            if rdi != 0 { sex_pdx::ERR_CAP_INVALID } else { regs.rax = 0; unsafe { wait_unless_pending(regs) }; 0 }
         },
 
         _ => u64::MAX,
@@ -594,4 +393,43 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
 
     regs.rax = result;
     result
+}
+
+#[inline(always)]
+fn current_pd() -> &'static crate::capability::ProtectionDomain {
+    crate::core_local::CoreLocal::get().current_pd_ref()
+}
+
+#[inline(always)]
+fn reply5(regs: &mut SyscallRegs, r: [u64; 5]) -> u64 {
+    (regs.rsi, regs.rdx, regs.r10, regs.r8) = (r[1], r[2], r[3], r[4]);
+    r[0]
+}
+
+#[inline(always)]
+fn reply3(regs: &mut SyscallRegs, r: [u64; 3]) -> u64 {
+    (regs.rsi, regs.rdx) = (r[1], r[2]);
+    r[0]
+}
+
+#[inline(always)]
+fn with_handoff<T>(f: impl FnOnce() -> T) -> T {
+    let sched = &crate::scheduler::SCHEDULERS[crate::core_local::CoreLocal::get().core_id as usize];
+    sched.arm_handoff(true);
+    let out = f();
+    sched.arm_handoff(false);
+    out
+}
+
+fn bridge_init_arg() -> (u64, u64) {
+    let core_id = crate::core_local::CoreLocal::get().core_id as usize;
+    let task_ptr = crate::scheduler::SCHEDULERS[core_id].current_task.load(Ordering::Acquire);
+    // Phase 1.5: Pure structural ownership via move semantics. No identity/PD-ID checks here.
+    let Some(init_arg) = (unsafe { task_ptr.as_mut() }).and_then(|t| t.ext_init.take()) else {
+        return (sex_pdx::ERR_CAP_INVALID, 0);
+    };
+    let l = init_arg.display_lease;
+    // Pack lease: [8:bus][8:dev][8:func][16:vendor][16:device]
+    (0, (l.bus as u64) | ((l.dev as u64) << 8) | ((l.func as u64) << 16)
+        | ((l.vendor_id as u64) << 24) | ((l.device_id as u64) << 40))
 }

@@ -178,11 +178,11 @@ cae67c2ff9adc1e53c84114f80246865f1b7dd70b6a2718098d45738ed846fda  kernel/src/ipc
 
 59e0e8e10311af239aafa810b893d16d1dc23e77fb3b66c6cadc72880bba3263  kernel/src/pci_command.rs
 
-1012a6dd88daadf52f48a92c2f087d6ba0f974612fa6300395fa9948a7d0d69b  kernel/src/service_restart.rs
+7ef312e2247fa41a2ebe3a1d7b3f790b2732216695d24b6cdf6e20b5a0871709  kernel/src/service_restart.rs
 
 ebf4f5f735b80f64ec5367fe708805882c764d02a846faa8858a58a28aa45235  kernel/src/svm.rs
 
-1c5ff625f83b65ccb5fd65f2903fe9908dc8386ccd5115c26252b2d21ca4f567  kernel/src/syscalls/mod.rs
+2400d069e7ae53e2d133fcc3cebb1f0f8b17a19ad9cb04a14965910b95c51fb5  kernel/src/syscalls/mod.rs
 
 d96aa774f2c9ddf72f5fca8c9aa31e6127d182038f9bff826faa5e55ef8083eb  kernel/src/trust_source.rs
 
