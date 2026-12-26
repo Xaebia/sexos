@@ -61,6 +61,7 @@ fn grant_browser_successor_route(pd:&crate::capability::ProtectionDomain,slot:u6
 
 pub fn init() {
     crate::boot_cost::begin();
+    crate::pci_power::start_links();
     // Advance boot phase to allow registry insertion
     unsafe { crate::ipc::BOOT_CONTROLLER.advance(crate::ipc::BootPhase::RegistryBuild); }
 
