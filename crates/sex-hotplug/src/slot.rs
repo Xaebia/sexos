@@ -32,7 +32,7 @@ pub enum State {
     Empty,
     Settling { since: u64 },
     Linking { since: u64 },
-    LinkUp { since: u64 },
+    LinkUp { since: u64, attempt_since: u64 },
     Up,
     Button { since: u64 },
     /// Let go by the button and powered off; the card may still be in.
@@ -89,7 +89,7 @@ impl Slot {
                 out.led = Some(crate::pcie::control::LED_OFF);
                 Empty
             }
-            Linking { since } if look.link => { let _ = since; LinkUp { since: now } }
+            Linking { since } if look.link => LinkUp { since: now, attempt_since: since },
             Linking { since } if now.saturating_sub(since) >= LINK_TIMEOUT_MS => {
                 if pc { out.power = Some(false); }
                 out.led = Some(crate::pcie::control::LED_OFF);
@@ -97,8 +97,17 @@ impl Slot {
                 Failed
             }
             s @ Linking { .. } => s,
-            LinkUp { since } if !look.link => Linking { since },
-            LinkUp { since } if now.saturating_sub(since) >= LINK_MS => {
+            LinkUp { attempt_since, .. } if !look.link => {
+                if now.saturating_sub(attempt_since) >= LINK_TIMEOUT_MS {
+                    if pc { out.power = Some(false); }
+                    out.led = Some(crate::pcie::control::LED_OFF);
+                    out.failed = true;
+                    Failed
+                } else {
+                    Linking { since: attempt_since }
+                }
+            }
+            LinkUp { since, .. } if now.saturating_sub(since) >= LINK_MS => {
                 out.arrived = true;
                 out.led = Some(crate::pcie::control::LED_ON);
                 Up
@@ -113,8 +122,9 @@ impl Slot {
             }
             Up if look.button => { out.led = Some(crate::pcie::control::LED_BLINK); Button { since: now } }
             Up => Up,
-            Button { .. } if !look.present => {
+            Button { .. } if !look.present || !look.link => {
                 out.left = true;
+                if pc && look.powered { out.power = Some(false); }
                 out.led = Some(crate::pcie::control::LED_OFF);
                 Empty
             }
