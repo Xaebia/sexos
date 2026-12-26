@@ -199,6 +199,9 @@ pub struct Bridge {
     /// threads run and make the same call again. One vCPU serves all the cell's threads,
     /// so a wait inside the host would stop the thread that ends it.
     pub poll_waits: bool,
+    /// With `poll_waits`, set before a call: another thread of the cell could run, so a
+    /// waiting command only looks and never waits in the host.
+    pub others_run: bool,
     /// The host's clock, set before a call (for the waits' timeouts).
     pub now_ms: u64,
     /// After a call: make this call again in so many milliseconds (its result is not one).
@@ -273,12 +276,13 @@ impl Bridge {
         // how far it got only to a caller that waits (the SexOS NVIDIA service does), and
         // a wait that only looks would then never see the end. Work the GPU has not
         // finished does not need the cell's other threads; a wait for something nobody
-        // submitted yet ends after this one millisecond and lets them run.
+        // submitted yet ends after this one millisecond and lets them run. While one of
+        // them could run now, the wait only looks: it would stop that thread too.
         const LOOK_NS: u64 = 1_000_000;
         let waited = match wait_slot {
             Some(w) if self.poll_waits && slots[w] != 0 => {
                 let asked = slots[w];
-                slots[w] = if c.name == "vkAcquireNextImageKHR\0" { 0 } else { asked.min(LOOK_NS) };
+                slots[w] = if c.name == "vkAcquireNextImageKHR\0" || self.others_run { 0 } else { asked.min(LOOK_NS) };
                 Some(asked)
             }
             _ => None,

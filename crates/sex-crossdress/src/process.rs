@@ -135,6 +135,10 @@ pub trait Host {
     /// `callback` returned is dropped). For a host call that would wait for something
     /// another thread of the cell does.
     fn callback_again(&mut self) -> Option<u32> { None }
+    /// Told before each `callback` of a process with threads: whether the call may wait
+    /// in the host. False while another thread of the cell could run, because a wait
+    /// there stops them all.
+    fn callback_may_wait(&mut self, _may: bool) {}
     /// The time `now_ms` counts, in 100 ns units, as fine as the host can tell it.
     fn now_100ns(&mut self) -> u64 { self.now_ms() * 10_000 }
     /// A thread's wait took `threads::LONG_WAIT_MS` or longer (for the host's log).
@@ -500,13 +504,22 @@ impl WinProcess {
                             self.counters.callbacks += 1;
                             let g = &e.regs;
                             let args = [g.rcx, g.rdx, g.r8, g.r9];
+                            if !self.threads.is_empty() {
+                                let now = host.now_ms();
+                                host.callback_may_wait(!self.others_want_to_run(now));
+                            }
                             let r = host.callback(n, args, &mut self.cell);
                             match if self.threads.is_empty() { None } else { host.callback_again() } {
                                 // Back to the thunk's first instruction (`mov eax, code`, five bytes
                                 // before the `out`): the thread calls again when its turn comes, and
                                 // the end of its pause has put a status in RAX by then.
                                 Some(ms) => { e.regs.rip -= 5; if let Err(s) = self.pause(ms, cpu, host, &mut e.regs) { return s; } }
-                                None => { e.regs.rax = r; e.regs.rip = next; }
+                                None => {
+                                    e.regs.rax = r;
+                                    e.regs.rip = next;
+                                    let me = self.current;
+                                    if let Some(t) = self.threads.get_mut(me) { t.asking_since = None; }
+                                }
                             }
                             load = true;
                         }
@@ -661,6 +674,51 @@ mod tests {
         fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
         fn now_ms(&mut self) -> u64 { 1234 }
         fn sleep(&mut self, _: u32) {}
+    }
+
+    #[derive(Default)]
+    struct Clocked { now: u64, slept: u32 }
+    impl Host for Clocked {
+        fn output(&mut self, _: u32, _: &[u8]) {}
+        fn now_ms(&mut self) -> u64 { self.now }
+        fn sleep(&mut self, ms: u32) { self.slept += ms; self.now += ms as u64; }
+    }
+
+    #[test]
+    fn a_thread_that_waits_for_the_host_lets_others_run_and_never_sleeps_first() {
+        use crate::threads::{main_thread, Run, Wait};
+        let mut p = load();
+        let mut second = main_thread(&mut p.nt);
+        second.id += 4;
+        second.run = Run::Ready;
+        p.threads.push(second);
+        let (mut cpu, mut host, mut regs) = (Fake { steps: VecDeque::new(), regs: Regs::default(), state: State::default() }, Clocked { now: 100, slept: 0 }, Regs::default());
+
+        // The other thread can run: the call must not wait, and that thread gets the CPU.
+        assert!(p.others_want_to_run(100));
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (1, 0));
+        // Now it waits for long: the first one asks again at once, and may wait there.
+        p.threads[1].run = Run::Waiting(Wait::Delay { deadline: 1000 });
+        p.schedule(&mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (0, 0));
+        assert!(!p.others_want_to_run(100));
+        assert!(p.others_want_to_run(1000), "the other one's delay is over");
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (0, 0));
+        // Two that wait for the host take turns: neither may wait there.
+        p.threads[1].run = Run::Waiting(Wait::Host { deadline: 101 });
+        p.threads[1].asking_since = Some(100);
+        assert!(p.others_want_to_run(100));
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (1, 0));
+        // A wait that goes on for long sleeps between its questions.
+        p.threads[1].run = Run::Waiting(Wait::Delay { deadline: 1000 });
+        p.threads[0].run = Run::Running;
+        p.current = 0;
+        host.now = 108;
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (0, 1));
     }
 
     fn out_exit(regs: &Regs, eax: u32) -> Exit {

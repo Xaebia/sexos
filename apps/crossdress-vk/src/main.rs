@@ -330,7 +330,9 @@ impl Platform for Nvk {
         if !unsafe { sexos_nvk_wsi_bind_surface(id, &target) } { return Err(ERROR_INITIALIZATION_FAILED); }
         // One host thread serves all the cell's threads, so a present that waits for the
         // GPU stops the whole game. Finished frames are shown from `callback` and `sleep`.
-        unsafe { sexos_nvk_wsi_defer_presents(true); }
+        // `--env CROSSDRESS_PRESENT=wait` turns that off, to compare the two.
+        let wait = std::env::var("CROSSDRESS_PRESENT").is_ok_and(|v| v == "wait");
+        unsafe { sexos_nvk_wsi_defer_presents(!wait); }
         let create = self.proc_addr(instance, c"vkCreateSexosSurfaceSEX");
         if create == 0 { return Err(ERROR_EXTENSION_NOT_PRESENT); }
         let create: unsafe extern "C" fn(u64, *const SurfaceInfo, *const c_void, *mut u64) -> i32 = unsafe { core::mem::transmute(create) };
@@ -444,6 +446,7 @@ impl Host for Program {
     fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); unsafe { sexos_nvk_wsi_show_pending(); } self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
     // A Vulkan wait that is not over: the cell's other threads run, then it is asked again.
     fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
+    fn callback_may_wait(&mut self, may: bool) { self.bridge.others_run = !may; }
     // The first long waits of the cell's threads, and one a second after those.
     fn long_wait(&mut self, w: sex_crossdress::threads::LongWait) {
         let now = sex_std::sex_pdx::get_ticks().saturating_sub(self.t0);
