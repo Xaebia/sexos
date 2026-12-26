@@ -17,3 +17,13 @@ v643 the GPU step itself was about 46M cycles, so there was no GPU wait to overl
 
 Checks: `cargo test -p sex-pcipm --test revive` (8 tests; `start` waits 0 us, a port that
 misses the first request is asked again). x17: `revive_cycles` and `[pci.link.revived]`.
+
+x17, `revive_cycles` (before: 499,734,954 on the RTX start, v643; 580,367,580 on the normal start, v644):
+
+| Image | Start | Cycles | About |
+|---|---|---|---|
+| v646 | RTX | 66,422,236 | 0.03 s |
+| v647 | RTX | 177,199,282 | 0.08 s |
+| v647 | normal | 177,176,572 | 0.08 s |
+
+The link came up at gen 3 x4 each time.

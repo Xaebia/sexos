@@ -15,6 +15,7 @@ pub mod autofill;
 pub mod settings;
 pub mod fonts;
 pub mod keychain;
+pub mod permissions;
 pub mod text_field;
 pub mod doc;
 pub mod gpu_present;

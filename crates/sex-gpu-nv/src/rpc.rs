@@ -68,13 +68,22 @@ pub fn system_info(out: &mut [u8; SYSTEM_INFO_SIZE], i: &SystemInfo) {
     wr64(out, 56, i.max_user_va);
     wr32(out, 64, crate::regs::PCI_CONFIG_MIRROR);
     wr32(out, 68, crate::regs::PCI_CONFIG_MIRROR_SIZE);
+    wr32(out, HYPERVISOR_TYPE, HYPERVISOR_NONE);
 }
+
+/// `GspSystemInfo.hypervisorType`. Zero names Xen (`HYPERVISOR_TYPE`, nv-hypervisor.h), so
+/// a zero-filled message tells the firmware it runs under Xen. NVIDIA's driver sends
+/// `OS_HYPERVISOR_UNKNOWN` on a bare x17.
+const HYPERVISOR_TYPE: usize = 0x25c;
+pub const HYPERVISOR_NONE: u32 = 4;
 
 pub const REG_TYPE_DWORD: u8 = 1;
 const REG_ENTRY: usize = 16;
 
-/// The registry keys nouveau sends (dword values).
-pub const DEFAULT_REGISTRY: &[(&str, u32)] = &[("RMSecBusResetEnable", 1), ("RMForcePcieConfigSave", 1), ("RMDevidCheckIgnore", 1)];
+/// The firmware-side keys NVIDIA's own driver sends on the x17 (the other 30 it sends
+/// configure its CPU side). It does not send nouveau's `RMDevidCheckIgnore`.
+pub const DEFAULT_REGISTRY: &[(&str, u32)] = &[("RMSecBusResetEnable", 1), ("RMForcePcieConfigSave", 1),
+    ("OpenRmEnableUnsupportedGpus", 1), ("RmLogonRC", 1)];
 
 /// `PACKED_REGISTRY_TABLE` with dword entries; returns the payload length.
 pub fn registry(out: &mut [u8], entries: &[(&str, u32)]) -> Result<usize, Error> {

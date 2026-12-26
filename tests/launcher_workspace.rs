@@ -147,7 +147,7 @@ unsafe fn reset(target:u32,sid:u64,scene:u8,minimized:bool,visible:bool){
  for cause in 0..9{
   reset(12,153,0,false,true);STATUS=9;assert_eq!(launcher_focus_existing(12,153,None),Some(true));let n=OPS.len();
   match cause{0=>CATALOG_BAD_TASK=true,1=>APP_CUSTODY[0].as_mut().unwrap().close_pending=true,2=>APP_CUSTODY[0].as_mut().unwrap().dead=true,
-   3=>FOCUSED_SURFACE_ID=0,4=>ACTIVE_SCENE_IDX=1,5=>FRAMES[0].as_mut().unwrap().flags=1,6=>NOW=2000,
+   3=>FOCUSED_SURFACE_ID=0,4=>ACTIVE_SCENE_IDX=1,5=>FRAMES[0].as_mut().unwrap().flags=1,6=>NOW=10_000,
    7=>LAUNCHER_FOCUS.as_mut().unwrap().turns=4095,_=>{LAUNCHER_FOCUS.as_mut().unwrap().last=1;NOW=0;}}
   launcher_focus_poll();assert!(LAUNCHER_FOCUS.is_none(),"cause {cause}");STATUS=0;desktop_state_poll();assert_eq!(OPS.len(),n,"cause {cause}");
  }
@@ -155,7 +155,7 @@ unsafe fn reset(target:u32,sid:u64,scene:u8,minimized:bool,visible:bool){
 #[test]fn focus_retry_waits_for_fresh_live_and_cancels_before_any_postdeadline_send(){let _l=LOCK.lock().unwrap();unsafe{
  reset(12,153,0,false,true);STATUS=9;assert_eq!(launcher_focus_existing(12,153,None),Some(true));let n=OPS.len();STATUS=0;CATALOG_ERROR=Some(2);
  desktop_state_poll();launcher_focus_poll();assert_eq!(OPS.len(),n);assert!(LAUNCHER_FOCUS.is_some());
- NOW=2000;desktop_state_poll();launcher_focus_poll();assert_eq!(OPS.len(),n);assert!(LAUNCHER_FOCUS.is_none());
+ NOW=10_000;desktop_state_poll();launcher_focus_poll();assert_eq!(OPS.len(),n);assert!(LAUNCHER_FOCUS.is_none());
  CATALOG_ERROR=None;desktop_state_poll();assert_eq!(OPS.len(),n);
 }}
 #[test]fn reserved_ready_titles_truthfully_offer_open_and_live_titles_follow_frame(){let _l=LOCK.lock().unwrap();unsafe{
@@ -168,7 +168,7 @@ unsafe fn reset(target:u32,sid:u64,scene:u8,minimized:bool,visible:bool){
 #[test]fn actual_focus_retry_never_sends_on_live_deadline_or_terminal_or_child_denial(){let _l=LOCK.lock().unwrap();unsafe{
  for cause in 0..5{
   reset(12,153,0,false,true);STATUS=9;assert_eq!(launcher_focus_existing(12,153,None),Some(true));let n=OPS.len();STATUS=0;
-  match cause{0=>NOW=2000,1=>LAUNCHER_FOCUS.as_mut().unwrap().turns=4095,2=>APP_CUSTODY[0].as_mut().unwrap().dead=true,3=>CATALOG_BAD_TASK=true,_=>READY[index(999)]=false}
+  match cause{0=>NOW=10_000,1=>LAUNCHER_FOCUS.as_mut().unwrap().turns=4095,2=>APP_CUSTODY[0].as_mut().unwrap().dead=true,3=>CATALOG_BAD_TASK=true,_=>READY[index(999)]=false}
   desktop_state_poll();assert_eq!(OPS.len(),n,"cause {cause}");launcher_focus_poll();
   if cause<4{assert!(LAUNCHER_FOCUS.is_none());desktop_state_poll();assert_eq!(OPS.len(),n)}else{assert!(LAUNCHER_FOCUS.is_some());READY[index(999)]=true;desktop_state_poll();launcher_focus_poll();assert_eq!(OPS.len(),n+1)}
  }
@@ -220,10 +220,20 @@ unsafe fn reset(target:u32,sid:u64,scene:u8,minimized:bool,visible:bool){
  // The 1800-second compact session: Spindle content took ~1100-1600 ticks
  // to become ready and 4096 polls cancelled the restore focus first.
  reset(12,153,0,false,true);READY[index(999)]=false;assert_eq!(launcher_focus_existing(12,153,None),Some(true));
- // 15,992 polls, far beyond the old 4096 bound, as ticks advance to 1999.
+ // 15,992 polls, far beyond the old 4096 bound, as ticks advance to 1999,
+ // well inside the deadline.
  for poll in 0..15_992u64{NOW=poll/8;launcher_focus_poll();assert!(LAUNCHER_FOCUS.is_some(),"poll {poll}");}
  // A clock that stops advancing is still bounded by polls.
  for _ in 0..4096{launcher_focus_poll();}assert!(LAUNCHER_FOCUS.is_none());
+}}
+
+#[test]fn content_ready_after_one_very_slow_frame_still_gets_the_focus(){let _l=LOCK.lock().unwrap();unsafe{
+ // CI run 51920165159: with 30 windows open one frame took 1902 ticks. The restored window's
+ // content was ready at the first poll after it, 2016 ticks in, and the focus was dropped.
+ reset(12,153,0,false,true);READY[index(999)]=false;assert_eq!(launcher_focus_existing(12,153,None),Some(true));let n=OPS.len();
+ launcher_focus_poll();assert!(LAUNCHER_FOCUS.is_some());
+ READY[index(999)]=true;NOW=2016;launcher_focus_poll();
+ assert_eq!(OPS.len(),n+1);assert!(LAUNCHER_FOCUS.is_none());assert_eq!(FOCUSED_SURFACE_ID,153);
 }}
 
 #[test]fn noncanonical_held_slot_content_or_frame_never_moves_or_focuses(){let _l=LOCK.lock().unwrap();unsafe{

@@ -56,6 +56,13 @@ pub const SHA256_DIGEST_LEN: usize = 32;
 /// Maximum permitted wire size of a complete `SXSX` capsule (16 MiB).
 pub const MAX_CAPSULE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Hard upper bound on the number of TLV sections allowed in a single `SXSX` capsule.
+pub const MAX_CAPSULE_SECTIONS: usize = 4_096;
+
+/// Maximum upfront `Vec` capacity allocated for decoded TLV sections before
+/// the actual wire records are validated one by one.
+const MAX_SECTION_PREALLOC: usize = 256;
+
 /// Default maximum drain window in microseconds (`2_000 us` = 2 ms).
 pub const DEFAULT_MAX_DRAIN_US: u64 = 2_000;
 
@@ -127,12 +134,13 @@ pub fn hash_capability_set(capabilities: &[u64]) -> [u8; SHA256_DIGEST_LEN] {
 }
 
 /// Constant-time comparison of two 32-byte digests.
+#[inline(never)]
 pub fn ct_eq_32(a: &[u8; SHA256_DIGEST_LEN], b: &[u8; SHA256_DIGEST_LEN]) -> bool {
     let mut diff = 0u8;
     for i in 0..SHA256_DIGEST_LEN {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i] ^ b[i]);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 // ============================================================================
@@ -164,6 +172,8 @@ pub enum CapsuleError {
     },
     /// Number of sections exceeds `u32::MAX` or section payload exceeds `u32::MAX`.
     CountOverflow,
+    /// Number of sections exceeds `MAX_CAPSULE_SECTIONS`.
+    TooManySections { count: u32, max: usize },
     /// Unparsed trailing bytes remain between the final TLV section and the SHA-256 trailer.
     TrailingBytes { count: usize },
 }
@@ -302,6 +312,12 @@ impl SxsxCapsule {
             .checked_add(1)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(CapsuleError::CountOverflow)?;
+        if (next_count as usize) > MAX_CAPSULE_SECTIONS {
+            return Err(CapsuleError::TooManySections {
+                count: next_count,
+                max: MAX_CAPSULE_SECTIONS,
+            });
+        }
         if u32::try_from(payload.len()).is_err() {
             return Err(CapsuleError::CountOverflow);
         }
@@ -353,6 +369,12 @@ pub fn encode_capsule(capsule: &SxsxCapsule) -> Result<Vec<u8>, CapsuleError> {
 
     let section_count =
         u32::try_from(capsule.sections.len()).map_err(|_| CapsuleError::CountOverflow)?;
+    if capsule.sections.len() > MAX_CAPSULE_SECTIONS {
+        return Err(CapsuleError::TooManySections {
+            count: section_count,
+            max: MAX_CAPSULE_SECTIONS,
+        });
+    }
     for sec in &capsule.sections {
         if u32::try_from(sec.payload.len()).is_err() {
             return Err(CapsuleError::CountOverflow);
@@ -380,9 +402,10 @@ pub fn encode_capsule(capsule: &SxsxCapsule) -> Result<Vec<u8>, CapsuleError> {
     out.extend_from_slice(&section_count.to_le_bytes());
 
     for sec in &capsule.sections {
+        let sec_len = u32::try_from(sec.payload.len()).map_err(|_| CapsuleError::CountOverflow)?;
         out.extend_from_slice(&sec.tag.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(sec.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&sec_len.to_le_bytes());
         out.extend_from_slice(&sec.payload);
     }
 
@@ -430,7 +453,9 @@ pub fn decode_capsule_unverified_caps(
         });
     }
 
-    let min_len = SXSX_HEADER_LEN + SHA256_DIGEST_LEN;
+    let min_len = SXSX_HEADER_LEN
+        .checked_add(SHA256_DIGEST_LEN)
+        .ok_or(CapsuleError::CountOverflow)?;
     if bytes.len() < min_len {
         return Err(CapsuleError::TruncatedCapsule {
             actual: bytes.len(),
@@ -495,23 +520,31 @@ pub fn decode_capsule_unverified_caps(
     header.check_schema_compat(reader_schema_ver)?;
 
     let mut cursor = SXSX_HEADER_LEN;
-    let max_possible_sections = (body_end - SXSX_HEADER_LEN) / SXSX_TLV_HEADER_LEN;
-    if (section_count as usize) > max_possible_sections {
-        return Err(CapsuleError::TruncatedCapsule {
-            actual: body_end,
-            needed: SXSX_HEADER_LEN
-                .saturating_add((section_count as usize).saturating_mul(SXSX_TLV_HEADER_LEN)),
+    let section_count_usize =
+        usize::try_from(section_count).map_err(|_| CapsuleError::CountOverflow)?;
+    if section_count_usize > MAX_CAPSULE_SECTIONS {
+        return Err(CapsuleError::TooManySections {
+            count: section_count,
+            max: MAX_CAPSULE_SECTIONS,
         });
     }
 
-    let mut sections = Vec::with_capacity(section_count as usize);
-    for _ in 0..section_count {
+    let remaining_body = body_end - SXSX_HEADER_LEN;
+    let min_sections_bytes = section_count_usize
+        .checked_mul(SXSX_TLV_HEADER_LEN)
+        .ok_or(CapsuleError::CountOverflow)?;
+    if min_sections_bytes > remaining_body {
+        return Err(CapsuleError::TruncatedCapsule {
+            actual: body_end,
+            needed: SXSX_HEADER_LEN.saturating_add(min_sections_bytes),
+        });
+    }
+
+    let mut sections = Vec::with_capacity(section_count_usize.min(MAX_SECTION_PREALLOC));
+    for idx in 0..section_count_usize {
         let next_hdr_end = cursor
             .checked_add(SXSX_TLV_HEADER_LEN)
-            .ok_or(CapsuleError::TruncatedCapsule {
-                actual: body_end,
-                needed: usize::MAX,
-            })?;
+            .ok_or(CapsuleError::CountOverflow)?;
         if next_hdr_end > body_end {
             return Err(CapsuleError::TruncatedCapsule {
                 actual: body_end,
@@ -519,29 +552,38 @@ pub fn decode_capsule_unverified_caps(
             });
         }
 
-        let tag = u16::from_le_bytes([body[cursor], body[cursor + 1]]);
-        let reserved = u16::from_le_bytes([body[cursor + 2], body[cursor + 3]]);
+        let tlv_hdr = &body[cursor..next_hdr_end];
+        let tag = u16::from_le_bytes([tlv_hdr[0], tlv_hdr[1]]);
+        let reserved = u16::from_le_bytes([tlv_hdr[2], tlv_hdr[3]]);
         if reserved != 0 {
             return Err(CapsuleError::UnsupportedFlags(reserved));
         }
-        let payload_len = u32::from_le_bytes([
-            body[cursor + 4],
-            body[cursor + 5],
-            body[cursor + 6],
-            body[cursor + 7],
-        ]) as usize;
+        let payload_len_u32 = u32::from_le_bytes([tlv_hdr[4], tlv_hdr[5], tlv_hdr[6], tlv_hdr[7]]);
+        let payload_len =
+            usize::try_from(payload_len_u32).map_err(|_| CapsuleError::CountOverflow)?;
         cursor = next_hdr_end;
 
         let payload_end = cursor
             .checked_add(payload_len)
-            .ok_or(CapsuleError::TruncatedCapsule {
-                actual: body_end,
-                needed: usize::MAX,
-            })?;
+            .ok_or(CapsuleError::CountOverflow)?;
         if payload_end > body_end {
             return Err(CapsuleError::TruncatedCapsule {
                 actual: body_end,
                 needed: payload_end,
+            });
+        }
+
+        let remaining_sections = section_count_usize - idx - 1;
+        let min_trailing_headers = remaining_sections
+            .checked_mul(SXSX_TLV_HEADER_LEN)
+            .ok_or(CapsuleError::CountOverflow)?;
+        let min_total_needed = payload_end
+            .checked_add(min_trailing_headers)
+            .ok_or(CapsuleError::CountOverflow)?;
+        if min_total_needed > body_end {
+            return Err(CapsuleError::TruncatedCapsule {
+                actual: body_end,
+                needed: min_total_needed,
             });
         }
 
@@ -690,13 +732,20 @@ pub enum GateError {
     DuplicateInFlightCall { call_id: u64 },
     /// Capsule codec verification error.
     Capsule(CapsuleError),
-    /// Exported capsule `service_id` or `pd_id` does not match the active server.
+    /// Exported capsule `service_id` does not match the active server.
     ServiceIdentityMismatch {
         expected_service_id: u64,
         actual_service_id: u64,
     },
+    /// Exported capsule `pd_id` does not match the active server.
+    PdIdentityMismatch {
+        expected_pd_id: u32,
+        actual_pd_id: u32,
+    },
     /// Exported capsule `generation_epoch` does not match the active generation.
     GenerationMismatch { expected: u64, actual: u64 },
+    /// Generation epoch counter reached `u64::MAX` and cannot advance monotonically.
+    GenerationEpochOverflow,
     /// Replacement ELF attempted capability inflation (mismatched `capability_mask_hash`).
     CapabilityInflationRefused,
     /// Post-swap health check failed; gate transitioned to `RollingBack`.
@@ -827,7 +876,7 @@ impl QuiesceGate {
                 }
 
                 let seq = self.next_seq;
-                self.next_seq = self.next_seq.wrapping_add(1);
+                self.next_seq = self.next_seq.checked_add(1).unwrap_or(1);
 
                 self.held_queue.push_back(HeldIpcCall {
                     seq,
@@ -972,6 +1021,12 @@ impl QuiesceGate {
                 actual_service_id: capsule.header.service_id,
             });
         }
+        if capsule.header.pd_id != self.active.pd_id {
+            return Err(GateError::PdIdentityMismatch {
+                expected_pd_id: self.active.pd_id,
+                actual_pd_id: capsule.header.pd_id,
+            });
+        }
         if capsule.header.generation_epoch != self.active.generation_epoch {
             return Err(GateError::GenerationMismatch {
                 expected: self.active.generation_epoch,
@@ -979,7 +1034,11 @@ impl QuiesceGate {
             });
         }
 
-        let next_epoch = self.active.generation_epoch.saturating_add(1);
+        let next_epoch = self
+            .active
+            .generation_epoch
+            .checked_add(1)
+            .ok_or(GateError::GenerationEpochOverflow)?;
         let candidate = ServerGeneration {
             service_id: self.active.service_id,
             pd_id: self.active.pd_id,
@@ -1079,7 +1138,7 @@ impl QuiesceGate {
     /// Drains `held_queue` in FIFO order, registers each call as in flight, and
     /// updates replay counters.
     fn drain_held_fifo(&mut self) -> Vec<HeldIpcCall> {
-        let count = self.held_queue.len();
+        let count = self.held_queue.len().min(self.max_held_calls);
         let mut out = Vec::with_capacity(count);
         while let Some(call) = self.held_queue.pop_front() {
             // Replayed calls are dispatched now, so they count as in flight: a
@@ -1617,5 +1676,200 @@ mod tests {
         assert_eq!(gate.stats().total_calls_held, 6);
         assert_eq!(gate.stats().total_calls_replayed, 6);
         assert_eq!(gate.stats().total_rollbacks, 0);
+    }
+
+    fn sign_crafted_body(mut body: Vec<u8>) -> Vec<u8> {
+        let digest = sha256(&body);
+        body.extend_from_slice(&digest);
+        body
+    }
+
+    fn build_header_body(gen: &ServerGeneration, section_count: u32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(SXSX_HEADER_LEN);
+        body.extend_from_slice(&SXSX_MAGIC);
+        body.extend_from_slice(&SXSX_VERSION_V1.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&gen.service_id.to_le_bytes());
+        body.extend_from_slice(&gen.pd_id.to_le_bytes());
+        body.extend_from_slice(&gen.generation_epoch.to_le_bytes());
+        body.extend_from_slice(&gen.schema_ver.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&gen.capability_mask_hash);
+        body.extend_from_slice(&section_count.to_le_bytes());
+        assert_eq!(body.len(), SXSX_HEADER_LEN);
+        body
+    }
+
+    #[test]
+    fn sxsx_capsule_rejects_u32_max_section_count_without_oom() {
+        let gen = sample_generation(1, 0x77);
+        let wire = sign_crafted_body(build_header_body(&gen, u32::MAX));
+
+        assert_eq!(
+            decode_capsule(&wire, 2, &gen.capability_mask_hash),
+            Err(CapsuleError::TooManySections {
+                count: u32::MAX,
+                max: MAX_CAPSULE_SECTIONS,
+            })
+        );
+        assert_eq!(
+            decode_capsule_unverified_caps(&wire, 2),
+            Err(CapsuleError::TooManySections {
+                count: u32::MAX,
+                max: MAX_CAPSULE_SECTIONS,
+            })
+        );
+
+        // Corrupting the SHA-256 trailer on a u32::MAX header fails integrity BEFORE header parsing.
+        let mut corrupted = wire;
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xFF;
+        assert_eq!(
+            decode_capsule(&corrupted, 2, &gen.capability_mask_hash),
+            Err(CapsuleError::IntegrityCheckFailed)
+        );
+    }
+
+    #[test]
+    fn sxsx_capsule_rejects_section_count_above_hard_cap_and_truncated_counts() {
+        let gen = sample_generation(2, 0x78);
+
+        // Even with exact 8-byte empty TLV headers for (MAX_CAPSULE_SECTIONS + 1) sections,
+        // decode rejects before allocating > MAX_CAPSULE_SECTIONS.
+        let over_cap = (MAX_CAPSULE_SECTIONS + 1) as u32;
+        let mut body = build_header_body(&gen, over_cap);
+        for idx in 0..over_cap {
+            body.extend_from_slice(&(idx as u16).to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let wire_over_cap = sign_crafted_body(body);
+        assert_eq!(
+            decode_capsule(&wire_over_cap, 2, &gen.capability_mask_hash),
+            Err(CapsuleError::TooManySections {
+                count: over_cap,
+                max: MAX_CAPSULE_SECTIONS,
+            })
+        );
+
+        // push_section and encode_capsule also enforce MAX_CAPSULE_SECTIONS.
+        let mut cap = SxsxCapsule::new(
+            gen.service_id,
+            gen.pd_id,
+            gen.generation_epoch,
+            gen.schema_ver,
+            1,
+            gen.capability_mask_hash,
+        );
+        for idx in 0..MAX_CAPSULE_SECTIONS {
+            cap.push_section(idx as u16, Vec::new()).unwrap();
+        }
+        assert_eq!(
+            cap.push_section(0, Vec::new()),
+            Err(CapsuleError::TooManySections {
+                count: over_cap,
+                max: MAX_CAPSULE_SECTIONS,
+            })
+        );
+
+        // Section count within MAX_CAPSULE_SECTIONS but exceeding remaining bytes fails before alloc.
+        let wire_short = sign_crafted_body(build_header_body(&gen, 64));
+        assert_eq!(
+            decode_capsule(&wire_short, 2, &gen.capability_mask_hash),
+            Err(CapsuleError::TruncatedCapsule {
+                actual: SXSX_HEADER_LEN,
+                needed: SXSX_HEADER_LEN + 64 * SXSX_TLV_HEADER_LEN,
+            })
+        );
+    }
+
+    #[test]
+    fn sxsx_capsule_rejects_overflowing_and_overlapping_section_offsets() {
+        let gen = sample_generation(3, 0x79);
+
+        // 1. Section payload_len = u32::MAX (integer overflow / OOB guard).
+        let mut overflow_body = build_header_body(&gen, 1);
+        overflow_body.extend_from_slice(&1u16.to_le_bytes());
+        overflow_body.extend_from_slice(&0u16.to_le_bytes());
+        overflow_body.extend_from_slice(&u32::MAX.to_le_bytes());
+        let overflow_wire = sign_crafted_body(overflow_body);
+        assert!(matches!(
+            decode_capsule(&overflow_wire, 2, &gen.capability_mask_hash),
+            Err(CapsuleError::TruncatedCapsule { .. } | CapsuleError::CountOverflow)
+        ));
+
+        // 2. Two declared sections, but section 0's payload_len steals section 1's header bytes.
+        let mut overlap_body = build_header_body(&gen, 2);
+        // Section 0 claims payload_len = 8, leaving 0 bytes for section 1's 8-byte TLV header.
+        overlap_body.extend_from_slice(&1u16.to_le_bytes());
+        overlap_body.extend_from_slice(&0u16.to_le_bytes());
+        overlap_body.extend_from_slice(&8u32.to_le_bytes());
+        // Only 8 bytes of extra data total (not enough for 8 payload + 8 header).
+        overlap_body.extend_from_slice(&[0xAA; 8]);
+        let overlap_wire = sign_crafted_body(overlap_body);
+        assert_eq!(
+            decode_capsule(&overlap_wire, 2, &gen.capability_mask_hash),
+            Err(CapsuleError::TruncatedCapsule {
+                actual: SXSX_HEADER_LEN + 16,
+                needed: SXSX_HEADER_LEN + 24,
+            })
+        );
+
+        // 3. Non-zero reserved TLV flags rejected.
+        let mut bad_flags_body = build_header_body(&gen, 1);
+        bad_flags_body.extend_from_slice(&1u16.to_le_bytes());
+        bad_flags_body.extend_from_slice(&0x0001u16.to_le_bytes());
+        bad_flags_body.extend_from_slice(&0u32.to_le_bytes());
+        let bad_flags_wire = sign_crafted_body(bad_flags_body);
+        assert_eq!(
+            decode_capsule(&bad_flags_wire, 2, &gen.capability_mask_hash),
+            Err(CapsuleError::UnsupportedFlags(1))
+        );
+    }
+
+    #[test]
+    fn sxsx_capsule_max_sections_roundtrip_and_pd_id_check() {
+        let gen = sample_generation(7, 0x7A);
+        let mut cap = SxsxCapsule::new(
+            gen.service_id,
+            gen.pd_id,
+            gen.generation_epoch,
+            gen.schema_ver,
+            1,
+            gen.capability_mask_hash,
+        );
+        // Round-trip at the MAX_CAPSULE_SECTIONS boundary (mixed empty & non-empty sections).
+        for idx in 0..MAX_CAPSULE_SECTIONS {
+            let payload = if idx % 2 == 0 {
+                Vec::new()
+            } else {
+                vec![(idx & 0xFF) as u8; 4]
+            };
+            cap.push_section(idx as u16, payload).unwrap();
+        }
+        let wire = encode_capsule(&cap).expect("encode max sections");
+        let decoded = decode_capsule(&wire, gen.schema_ver, &gen.capability_mask_hash)
+            .expect("decode max sections");
+        assert_eq!(decoded, cap);
+
+        // QuiesceGate rejects mismatched pd_id even when service_id and capability_mask_hash match.
+        let mut gate = QuiesceGate::with_defaults(gen.clone());
+        assert_eq!(gate.begin_quiesce(100).unwrap(), GatePhase::Quiesced);
+        let mut wrong_pd_gen = gen.clone();
+        wrong_pd_gen.pd_id = gen.pd_id + 1;
+        let wrong_pd_wire = encode_capsule(&build_sample_capsule(&wrong_pd_gen, 1)).unwrap();
+        let target = SwapTarget {
+            target_elf_digest: sha256(b"new-elf"),
+            target_schema_ver: gen.schema_ver,
+            target_capability_mask_hash: gen.capability_mask_hash,
+        };
+        assert_eq!(
+            gate.begin_hydrate(wrong_pd_wire, target),
+            Err(GateError::PdIdentityMismatch {
+                expected_pd_id: gen.pd_id,
+                actual_pd_id: wrong_pd_gen.pd_id,
+            })
+        );
+        assert_eq!(gate.phase(), GatePhase::Quiesced);
     }
 }

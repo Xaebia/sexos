@@ -25,6 +25,12 @@ pub const OP_SEAL: u32 = 6;
 
 pub const EXEC_NO_PREFETCH: u32 = 1;
 pub const SPARSE_ON: u32 = 1;
+/// BIND flags are the PTE kind (8 bits) and this one: the GPU's L2 cache may keep this CPU
+/// memory. What the program writes reaches the GPU at the next batch, and what the GPU
+/// writes reaches the program when its batch has completed; nothing crosses in between.
+/// So never for command buffers, which the GPU fetches ahead, nor for words that CPU and
+/// GPU watch during a batch. No effect on video memory. Only with [`STATUS_CACHED_BINDS`].
+pub const BIND_CACHED: u32 = 1 << 8;
 /// One GPFIFO entry is below this many bytes and a multiple of four.
 pub const EXEC_MAX_BYTES: u64 = 1 << 23;
 
@@ -55,6 +61,8 @@ pub struct Ring {
 /// A program that sees no progress for long still calls it: only that call
 /// reports a GPU fault.
 pub const STATUS_LIVE: u32 = 1;
+/// `Status::reserved`, bit 1: the service knows [`BIND_CACHED`]. An older one loses the context.
+pub const STATUS_CACHED_BINDS: u32 = 2;
 
 /// Service-written page.
 #[repr(C)]

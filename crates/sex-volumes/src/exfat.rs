@@ -10,7 +10,7 @@
 //! The volume keeps geometry, the up-case pairs, a free-cluster count and a few FAT and
 //! bitmap sectors; everything else is read again on each call.
 use crate::{days_from_civil, le16, le32, le64, parts, read_bytes, split_last, write_bytes, Disk, Entry, Error, Format, Kind, Result, Stat, Volume, SECTOR};
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 
 const EOC: u32 = 0xFFFF_FFFF;
 /// 1980-01-01 00:00, the DOS epoch: a volume isn't handed a clock, so new entries get this.
@@ -46,10 +46,11 @@ pub struct ExFat {
     upcase: Vec<(u16, u16)>,
     label: String,
     /// A few recently used FAT and bitmap sectors.
-    cache: Vec<(u64, [u8; SECTOR])>,
-    /// The last chain position looked up (first cluster, index, cluster): sequential
-    /// reads of a chained file don't walk the chain from its start each time.
-    cursor: Option<(u32, u64, u32)>,
+    cache: VecDeque<(u64, [u8; SECTOR])>,
+    /// The last chain position looked up (first cluster, index, cluster, Brent tortoise,
+    /// power, lam): sequential reads of a chained file don't walk from start and still
+    /// detect cycles in O(cycle_start + cycle_len).
+    cursor: Option<(u32, u64, u32, u32, u64, u64)>,
 }
 
 impl ExFat {
@@ -64,14 +65,14 @@ impl ExFat {
         let (fats, active) = (b[110] as u64, (le16(&b, 106) & 1) as u64);
         if fats == 0 || fats > 2 || active >= fats || fat_off < 24 || count == 0 || count > 0xFFFF_FFF5
             || (fat_len << bps) < (count as u64 + 2) * 4 || heap_off < fat_off + fat_len * fats
-            || heap_off + ((count as u64) << spc) > vol_len || vol_len > (disk.sectors() * SECTOR as u64) >> bps
+            || heap_off + ((count as u64) << spc) > vol_len || vol_len > disk.sectors().saturating_mul(SECTOR as u64) >> bps
         { return Err(Error::Corrupt); }
         let mut v = ExFat {
             cshift: bps + spc, fat: (fat_off + active * fat_len) << bps, heap: heap_off << bps, count,
             root: Ext { first: root, contig: false }, root_len: 0, bitmap: Vec::new(), free: 0, hint: 2,
-            upcase: Vec::new(), label: String::new(), cache: Vec::new(), cursor: None,
+            upcase: Vec::new(), label: String::new(), cache: VecDeque::new(), cursor: None,
         };
-        v.root_len = v.chain_len(disk, root)? << v.cshift;
+        v.root_len = v.chain_len(disk, root)?.checked_mul(v.csize()).ok_or(Error::Corrupt)?;
         if v.root_len > MAX_DIR { return Err(Error::Corrupt); }
         let mut data = vec![0u8; v.root_len as usize];
         v.read_ext(disk, v.root, 0, &mut data)?;
@@ -91,7 +92,9 @@ impl ExFat {
         }
         let (first, len) = bm.ok_or(Error::Corrupt)?;
         if len < (count as u64).div_ceil(8) || len > MAX_DIR { return Err(Error::Corrupt); }
-        for i in 0..len.div_ceil(1 << v.cshift) {
+        let bm_clusters = len.div_ceil(1 << v.cshift);
+        if bm_clusters > count as u64 { return Err(Error::Corrupt); }
+        for i in 0..bm_clusters {
             let c = v.cluster_at(disk, Ext { first, contig: false }, i)?;
             v.bitmap.push(c);
         }
@@ -120,7 +123,7 @@ impl ExFat {
                 used += (*byte as u32 & ((1u32 << bits) - 1)).count_ones() as u64;
             }
         }
-        v.free = count as u64 - used;
+        v.free = (count as u64).saturating_sub(used);
         Ok(v)
     }
 
@@ -135,8 +138,8 @@ impl ExFat {
         if let Some(i) = self.cache.iter().position(|e| e.0 == lba) { return Ok(i); }
         let mut buf = [0u8; SECTOR];
         disk.read(lba, &mut buf)?;
-        if self.cache.len() >= 8 { self.cache.remove(0); }
-        self.cache.push((lba, buf));
+        if self.cache.len() >= 8 { self.cache.pop_front(); }
+        self.cache.push_back((lba, buf));
         Ok(self.cache.len() - 1)
     }
     fn put_sector(&mut self, disk: &mut dyn Disk, lba: u64) -> Result<()> {
@@ -148,6 +151,7 @@ impl ExFat {
         Ok(le32(&self.cache[i].1, (at % SECTOR as u64) as usize))
     }
     fn fat_set(&mut self, disk: &mut dyn Disk, c: u32, next: u32) -> Result<()> {
+        self.cursor = None;
         let at = self.fat + c as u64 * 4;
         let (lba, w) = (at / SECTOR as u64, (at % SECTOR as u64) as usize);
         let i = self.sector(disk, lba)?;
@@ -183,6 +187,7 @@ impl ExFat {
     }
     /// The first run of `n` free clusters at or after `from`, else from the start.
     fn find_run(&mut self, disk: &mut dyn Disk, n: u64, from: u32) -> Result<Option<u32>> {
+        if n == 0 { return Ok(None); }
         let end = self.count as u64 + 2;
         for start in [(from as u64).clamp(2, end), 2] {
             let mut run = 0;
@@ -197,39 +202,66 @@ impl ExFat {
     }
 
     fn chain_len(&mut self, disk: &mut dyn Disk, first: u32) -> Result<u64> {
-        let (mut c, mut n) = (first, 1);
+        // Brent's cycle detection: O(1) space, zero extra FAT reads, catches cycles in
+        // O(cycle_start + cycle_len) instead of walking all `self.count` clusters.
+        let mut cur = first;
+        let mut n = 1u64;
+        let mut tortoise = first;
+        let mut power = 1u64;
+        let mut lam = 1u64;
         loop {
-            if !self.ok(c) { return Err(Error::Corrupt); }
-            let next = self.fat_get(disk, c)?;
+            if !self.ok(cur) { return Err(Error::Corrupt); }
+            let next = self.fat_get(disk, cur)?;
             if next >= 0xFFFF_FFF8 { return Ok(n); }
+            if next == tortoise { return Err(Error::Corrupt); }
             n += 1;
             if n > self.count as u64 { return Err(Error::Corrupt); }
-            c = next;
+            if lam == power {
+                tortoise = next;
+                power = power.saturating_mul(2);
+                lam = 0;
+            }
+            cur = next;
+            lam += 1;
         }
     }
     /// The `idx`th cluster of an extent.
     fn cluster_at(&mut self, disk: &mut dyn Disk, ext: Ext, idx: u64) -> Result<u32> {
         if idx >= self.count as u64 { return Err(Error::Corrupt); }
         if ext.contig {
+            if !self.ok(ext.first) { return Err(Error::Corrupt); }
             let c = ext.first as u64 + idx;
             return if c <= u32::MAX as u64 && self.ok(c as u32) { Ok(c as u32) } else { Err(Error::Corrupt) };
         }
-        let (mut i, mut c) = match self.cursor { Some((f, ci, cc)) if f == ext.first && ci <= idx => (ci, cc), _ => (0, ext.first) };
+        let (mut i, mut c, mut tortoise, mut power, mut lam) = match self.cursor {
+            Some((f, ci, cc, t, p, l)) if f == ext.first && ci <= idx => (ci, cc, t, p, l),
+            _ => (0, ext.first, ext.first, 1u64, 1u64),
+        };
         while i < idx {
             if !self.ok(c) { return Err(Error::Corrupt); }
-            c = self.fat_get(disk, c)?;
+            let next = self.fat_get(disk, c)?;
+            if next == tortoise { return Err(Error::Corrupt); }
+            if lam == power {
+                tortoise = next;
+                power = power.saturating_mul(2);
+                lam = 0;
+            }
+            c = next;
+            lam += 1;
             i += 1;
         }
         if !self.ok(c) { return Err(Error::Corrupt); }
-        self.cursor = Some((ext.first, idx, c));
+        self.cursor = Some((ext.first, idx, c, tortoise, power, lam));
         Ok(c)
     }
     /// The disk byte offset of byte `at` of an extent, and how many bytes from there on
     /// are contiguous on disk (up to `left`).
     fn span(&mut self, disk: &mut dyn Disk, ext: Ext, at: u64, left: usize) -> Result<(u64, usize)> {
+        if left == 0 { return Err(Error::Corrupt); }
         let within = at & (self.csize() - 1);
         let take = if ext.contig {
-            self.cluster_at(disk, ext, (at + left as u64 - 1) >> self.cshift)?;
+            let end = at.checked_add(left as u64 - 1).ok_or(Error::Corrupt)?;
+            self.cluster_at(disk, ext, end >> self.cshift)?;
             left
         } else { left.min((self.csize() - within) as usize) };
         let c = self.cluster_at(disk, ext, at >> self.cshift)?;
@@ -282,12 +314,13 @@ impl ExFat {
             }
             *ext = Ext { first: 0, contig: false };
         } else if ext.contig {
-            let next = ext.first as u64 + have;
-            if next + need <= self.count as u64 + 2 && self.run_free(disk, next as u32, need)? {
+            if !self.ok(ext.first) { return Err(Error::Corrupt); }
+            self.cluster_at(disk, *ext, have - 1)?;
+            let next = (ext.first as u64).checked_add(have).ok_or(Error::Corrupt)?;
+            if next.checked_add(need).is_some_and(|e| e <= self.count as u64 + 2) && self.run_free(disk, next as u32, need)? {
                 return self.set_bits(disk, next as u32, need, true);
             }
             let last = (next - 1) as u32;
-            self.cluster_at(disk, *ext, have - 1)?;
             for c in ext.first..last { self.fat_set(disk, c, c + 1)?; }
             self.fat_set(disk, last, EOC)?;
             ext.contig = false;
@@ -368,7 +401,7 @@ impl ExFat {
             if data[i * 32] == 0x85 && sc >= 2 && i + sc < n {
                 let set = &data[i * 32..(i + sc + 1) * 32];
                 let names = (set[35] as usize).div_ceil(15);
-                if set[32] == 0xC0 && names > 0 && names < sc + 1 && (2..2 + names).all(|k| set[k * 32] == 0xC1)
+                if set[32] == 0xC0 && names > 0 && names < sc && (2..2 + names).all(|k| set[k * 32] == 0xC1)
                     && (1..=sc).all(|k| set[k * 32] >= 0xC0)
                 {
                     out.push(node(set.to_vec(), Some((d.ext, i as u64))));
@@ -453,11 +486,12 @@ impl ExFat {
         if run == 0 { start = data.len() / 32; }
         if run < need {
             let more = self.clusters(((need - run) * 32) as u64);
-            if d.size + (more << self.cshift) > MAX_DIR { return Err(Error::NoSpace); }
+            let add = more.checked_mul(self.csize()).ok_or(Error::NoSpace)?;
+            if d.size.checked_add(add).is_none_or(|s| s > MAX_DIR) { return Err(Error::NoSpace); }
             let have = self.clusters(d.size);
             self.grow(disk, &mut d.ext, have, have + more)?;
-            self.zero(disk, d.ext, d.size, more << self.cshift)?;
-            d.size += more << self.cshift;
+            self.zero(disk, d.ext, d.size, add)?;
+            d.size += add;
             d.valid = d.size;
             self.save(disk, d)?;
         }
@@ -607,4 +641,207 @@ fn mtime(set: &[u8]) -> u64 {
         + ((t >> 11) & 31) as i64 * 3600 + ((t >> 5) & 63) as i64 * 60 + (t & 31) as i64 * 2 + set[21] as i64 / 100;
     if set[23] & 0x80 != 0 { s -= ((set[23] << 1) as i8 >> 1) as i64 * 15 * 60; }
     s.max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CountingDisk {
+        data: Vec<u8>,
+        reads: usize,
+    }
+    impl CountingDisk {
+        fn new(sectors: usize) -> Self { Self { data: vec![0u8; sectors * SECTOR], reads: 0 } }
+    }
+    impl Disk for CountingDisk {
+        fn sectors(&self) -> u64 { (self.data.len() / SECTOR) as u64 }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+            self.reads += 1;
+            let start = (lba as usize).checked_mul(SECTOR).ok_or(Error::Io)?;
+            let end = start.checked_add(buf.len()).ok_or(Error::Io)?;
+            buf.copy_from_slice(self.data.get(start..end).ok_or(Error::Io)?);
+            Ok(())
+        }
+        fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+            let start = (lba as usize).checked_mul(SECTOR).ok_or(Error::Io)?;
+            let end = start.checked_add(buf.len()).ok_or(Error::Io)?;
+            self.data.get_mut(start..end).ok_or(Error::Io)?.copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<()> { Ok(()) }
+    }
+
+    struct HugeSectorsDisk([u8; SECTOR]);
+    impl Disk for HugeSectorsDisk {
+        fn sectors(&self) -> u64 { u64::MAX }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+            if lba != 0 || buf.len() != SECTOR { return Err(Error::Io); }
+            buf.copy_from_slice(&self.0);
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<()> { Err(Error::ReadOnly) }
+        fn flush(&mut self) -> Result<()> { Ok(()) }
+    }
+
+    fn build_minimal_exfat(sectors: usize, count: u32) -> CountingDisk {
+        let mut d = CountingDisk::new(sectors);
+        let fat_off = 24u32;
+        let fat_len = 8u32;
+        let heap_off = 32u32;
+        // Boot sector.
+        let b = &mut d.data[0..SECTOR];
+        b[3..11].copy_from_slice(b"EXFAT   ");
+        b[72..80].copy_from_slice(&(sectors as u64).to_le_bytes());
+        b[80..84].copy_from_slice(&fat_off.to_le_bytes());
+        b[84..88].copy_from_slice(&fat_len.to_le_bytes());
+        b[88..92].copy_from_slice(&heap_off.to_le_bytes());
+        b[92..96].copy_from_slice(&count.to_le_bytes());
+        b[96..100].copy_from_slice(&3u32.to_le_bytes()); // root at cluster 3
+        b[108] = 9; // 512 bytes/sector
+        b[109] = 0; // 1 sector/cluster (512B clusters)
+        b[110] = 1; // 1 FAT
+        b[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        // FAT: cluster 2 = bitmap (EOC), cluster 3 = root (EOC).
+        let fat = fat_off as usize * SECTOR;
+        d.data[fat..fat + 4].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
+        d.data[fat + 4..fat + 8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        d.data[fat + 8..fat + 12].copy_from_slice(&EOC.to_le_bytes());
+        d.data[fat + 12..fat + 16].copy_from_slice(&EOC.to_le_bytes());
+
+        // Mark clusters 2 and 3 allocated in bitmap (cluster 2).
+        let bm = heap_off as usize * SECTOR;
+        d.data[bm] = 0b0000_0011;
+
+        // Root directory (cluster 3): allocation bitmap entry (0x81).
+        let root = (heap_off as usize + 1) * SECTOR;
+        d.data[root] = 0x81;
+        d.data[root + 20..root + 24].copy_from_slice(&2u32.to_le_bytes());
+        d.data[root + 24..root + 32].copy_from_slice(&(count as u64).div_ceil(8).to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn corrupt_boot_sector_rejected_without_panic() {
+        let mut d = build_minimal_exfat(256, 64);
+        d.data[108] = 0; // invalid bytes_per_sector_shift
+        assert_eq!(ExFat::mount(&mut d).err(), Some(Error::Corrupt));
+
+        let mut d = build_minimal_exfat(256, 64);
+        d.data[108] = 12;
+        d.data[109] = 14; // bps + spc = 26 > 25
+        assert_eq!(ExFat::mount(&mut d).err(), Some(Error::Corrupt));
+
+        let mut d = build_minimal_exfat(256, 64);
+        d.data[110] = 0; // zero FATs
+        assert_eq!(ExFat::mount(&mut d).err(), Some(Error::Corrupt));
+
+        let mut d = build_minimal_exfat(256, 64);
+        d.data[92..96].copy_from_slice(&0u32.to_le_bytes()); // zero clusters
+        assert_eq!(ExFat::mount(&mut d).err(), Some(Error::Corrupt));
+
+        let mut huge = HugeSectorsDisk([0u8; SECTOR]);
+        huge.0[3..11].copy_from_slice(b"EXFAT   ");
+        huge.0[72..80].copy_from_slice(&256u64.to_le_bytes());
+        huge.0[80..84].copy_from_slice(&24u32.to_le_bytes());
+        huge.0[84..88].copy_from_slice(&8u32.to_le_bytes());
+        huge.0[88..92].copy_from_slice(&32u32.to_le_bytes());
+        huge.0[92..96].copy_from_slice(&64u32.to_le_bytes());
+        huge.0[96..100].copy_from_slice(&3u32.to_le_bytes());
+        huge.0[108] = 9;
+        huge.0[110] = 1;
+        huge.0[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert_eq!(ExFat::mount(&mut huge).err(), Some(Error::Io));
+    }
+
+    #[test]
+    fn cycle_detection_rejects_fat_loops_fast() {
+        let mut d = build_minimal_exfat(1024, 900);
+        // Self-loop on root cluster 3 -> 3 must fail mount immediately.
+        let fat = 24 * SECTOR;
+        d.data[fat + 12..fat + 16].copy_from_slice(&3u32.to_le_bytes());
+        d.reads = 0;
+        assert_eq!(ExFat::mount(&mut d).err(), Some(Error::Corrupt));
+        assert!(d.reads <= 4);
+
+        // 2-cycle and tail+cycle detected by chain_len & cursor-assisted cluster_at.
+        let mut d = build_minimal_exfat(1024, 900);
+        let mut fs = ExFat::mount(&mut d).unwrap();
+        let set_fat = |d: &mut CountingDisk, c: u32, v: u32| {
+            let at = fat + c as usize * 4;
+            d.data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        set_fat(&mut d, 10, 11);
+        set_fat(&mut d, 11, 10);
+        set_fat(&mut d, 20, 21);
+        set_fat(&mut d, 21, 22);
+        set_fat(&mut d, 22, 21);
+        fs.cache.clear();
+        assert_eq!(fs.chain_len(&mut d, 10), Err(Error::Corrupt));
+        assert_eq!(fs.chain_len(&mut d, 20), Err(Error::Corrupt));
+        // Sequential cluster_at (through cursor) catches cycle on step 4, not step 900.
+        let ext = Ext { first: 20, contig: false };
+        assert_eq!(fs.cluster_at(&mut d, ext, 0).unwrap(), 20);
+        assert_eq!(fs.cluster_at(&mut d, ext, 1).unwrap(), 21);
+        assert_eq!(fs.cluster_at(&mut d, ext, 2).unwrap(), 22);
+        assert_eq!(fs.cluster_at(&mut d, ext, 3), Err(Error::Corrupt));
+        // Non-sequential jump also catches cycle cleanly.
+        fs.cursor = None;
+        assert_eq!(fs.cluster_at(&mut d, ext, 500), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn children_skips_corrupt_entry_with_names_equal_sc_without_panic() {
+        let mut d = build_minimal_exfat(256, 64);
+        // Place a corrupt File entry right after the bitmap entry: sc=2, stream name_len=16 (names=2 == sc).
+        let root = 33 * SECTOR;
+        d.data[root + 32] = 0x85;
+        d.data[root + 33] = 2; // secondary count = 2 (total 3 entries = 96 bytes)
+        d.data[root + 64] = 0xC0;
+        d.data[root + 67] = 16; // names = ceil(16/15) = 2 (would index set[96] out of bounds!)
+        d.data[root + 96] = 0xC1;
+        let mut fs = ExFat::mount(&mut d).unwrap();
+        assert!(fs.list(&mut d, b"/").unwrap().is_empty());
+    }
+
+    #[test]
+    fn exfat_roundtrip_and_cache_eviction() {
+        let mut d = build_minimal_exfat(256, 128);
+        let mut fs = ExFat::mount(&mut d).unwrap();
+        fs.create(&mut d, b"/hello.txt").unwrap();
+        let data = vec![0x5Au8; 6000]; // spans 12 clusters (forces cache eviction > 8)
+        assert_eq!(fs.write(&mut d, b"/hello.txt", 0, &data).unwrap(), data.len());
+        let mut out = vec![0u8; data.len()];
+        assert_eq!(fs.read(&mut d, b"/hello.txt", 0, &mut out).unwrap(), data.len());
+        assert_eq!(out, data);
+        assert!(fs.cache.len() <= 8);
+        let list = fs.list(&mut d, b"/").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "hello.txt");
+        assert_eq!(list[0].size, data.len() as u64);
+        fs.truncate(&mut d, b"/hello.txt", 100).unwrap();
+        assert_eq!(fs.stat(&mut d, b"/hello.txt").unwrap().size, 100);
+        // Zero-length span guard.
+        assert_eq!(fs.span(&mut d, Ext { first: 2, contig: true }, 0, 0), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn corrupt_contig_first_below_two_rejected_in_cluster_at_and_grow() {
+        let mut d = build_minimal_exfat(256, 128);
+        let fat = 24 * SECTOR;
+        let orig_fat01 = d.data[fat..fat + 8].to_vec();
+        let mut fs = ExFat::mount(&mut d).unwrap();
+        for first in [0u32, 1] {
+            let ext = Ext { first, contig: true };
+            assert_eq!(fs.cluster_at(&mut d, ext, 0), Err(Error::Corrupt));
+            assert_eq!(fs.cluster_at(&mut d, ext, 2), Err(Error::Corrupt));
+            assert_eq!(fs.span(&mut d, ext, 1024, 512), Err(Error::Corrupt));
+            let mut ext_mut = ext;
+            assert_eq!(fs.grow(&mut d, &mut ext_mut, 2, 4), Err(Error::Corrupt));
+            assert_eq!(ext_mut.first, ext.first);
+            assert_eq!(ext_mut.contig, ext.contig);
+            assert_eq!(&d.data[fat..fat + 8], &orig_fat01[..]);
+        }
+    }
 }

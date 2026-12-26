@@ -2,6 +2,12 @@
 //! Bounded observation of one already submitted NVMe command. This helper
 //! neither submits, consumes a CQE, reclaims DMA nor receives another request.
 pub const POLL_QUANTUM:u32=64;
+/// Bounded adaptive CQ spin window before falling back to `sys_wait_self_ticks(1)`.
+/// At ~3 GHz nominal TSC, 750_000 cycles is ~250 us (covering 128 KiB-1 MiB Gen3 x4
+/// completions in Ring 3 without burning CPU on stalled or long-running commands).
+pub const ADAPTIVE_SPIN_CYCLES:u64=750_000;
+/// Iteration backstop for `adaptive_spin` when TSC stalls, is unavailable, or `PAUSE` is fast.
+pub const ADAPTIVE_SPIN_ITERS:u32=16_384;
 /// As long as Linux gives a command (30 s): a flush on a busy or slow disk can take seconds.
 pub const MAX_TICKS:u64=30_000;
 /// A backstop for a clock that never advances; the deadline above is what ends a wait.
@@ -15,6 +21,27 @@ pub enum Failure{Deadline,ClockRollback,ClockOverflow,TurnLimit,WaitDenied(u64)}
 pub struct Completion{pub dw2:u32,pub dw3:u32}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Report{pub result:Result<Completion,Failure>,pub polls:u32,pub turns:u32,pub elapsed:u64,pub last_dw3:u32}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct SpinOutcome{pub matched:bool,pub polls:u32,pub cycles:u64}
+/// Bounded Ring-3 spin checking `ready()` until completion or either the TSC
+/// or iteration ceiling is reached. Never spins forever even if TSC stalls.
+#[inline]
+pub fn adaptive_spin(max_cycles:u64,max_iters:u32,mut ready:impl FnMut()->bool,mut tsc:impl FnMut()->u64)->SpinOutcome{
+    let start=tsc();
+    let mut polls=0u32;
+    while polls<max_iters{
+        if ready(){
+            return SpinOutcome{matched:true,polls:polls+1,cycles:tsc().wrapping_sub(start)};
+        }
+        polls+=1;
+        let elapsed=tsc().wrapping_sub(start);
+        if elapsed>=max_cycles{
+            return SpinOutcome{matched:false,polls,cycles:elapsed};
+        }
+        core::hint::spin_loop();
+    }
+    SpinOutcome{matched:false,polls,cycles:tsc().wrapping_sub(start)}
+}
 /// The caller retains its submitted DMA guard throughout every pause. A pause
 /// is only scheduling cooperation; only exact CID+phase proves completion.
 pub fn wait(cid:u16,phase:u32,read:impl FnMut()->(u32,u32),ticks:impl FnMut()->u64,pause:impl FnMut()->Result<(),u64>)->Report{

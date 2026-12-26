@@ -69,6 +69,11 @@ def _spindle_arrival(trace):
 # program heap gate opens all 32 program rows at once.
 FOCUS_TRAVERSAL_BOUND = 64
 
+# How long one key press may take to be handled and to move the focus. The key is never
+# sent again meanwhile. A software-drawn frame with 30 windows open took up to 4 s on a
+# slow CI runner (its own [display.frame.time] line), so 5 s failed working images.
+ACTION_SECONDS = 30
+
 
 def focus_surface(sid, text, key):
     spindle_restore_used = False
@@ -84,7 +89,7 @@ def focus_surface(sid, text, key):
         proof = bool(re.search(r'\[input\.payload\.mode\] component=sexinput mode=proof(?:\s|$)', text()))
         start = len(text())
         key('scroll_lock' if spindle else 'tab', _SPINDLE_RESULT if spindle else _TAB_RESULT)
-        end = time.monotonic() + 5
+        end = time.monotonic() + ACTION_SECONDS
         while not _completed(text()[start:], code, action, proof=proof):
             if time.monotonic() >= end:
                 raise RuntimeError('missing completed keyboard focus action: ' + action)

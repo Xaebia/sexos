@@ -23,6 +23,7 @@ pub fn generate(random: &[[u8; 8]; COUNT]) -> (Vec<String>, Vec<[u8; 32]>) {
             s.push(SAFE[(v % SAFE.len() as u64) as usize] as char);
             v /= SAFE.len() as u64;
         }
+        crate::wipe_u64(&mut v);
         hashes.push(hash(&s).expect("well-formed"));
         codes.push(s);
     }
@@ -31,24 +32,50 @@ pub fn generate(random: &[[u8; 8]; COUNT]) -> (Vec<String>, Vec<[u8; 32]>) {
 
 /// The hash of a typed code: case, spaces and dashes do not matter.
 pub fn hash(typed: &str) -> Option<[u8; 32]> {
-    let mut norm = String::with_capacity(12);
+    let mut norm = [0u8; 12];
+    let mut n = 0usize;
     for c in typed.chars().filter(|c| !matches!(c, ' ' | '-')) {
-        let c = c.to_ascii_uppercase();
-        if !SAFE.contains(&(c as u8)) || !c.is_ascii() { return None }
-        norm.push(c);
+        if !c.is_ascii() || n >= norm.len() {
+            crate::wipe_bytes(&mut norm);
+            return None;
+        }
+        let b = (c as u8).to_ascii_uppercase();
+        if !SAFE.contains(&b) {
+            crate::wipe_bytes(&mut norm);
+            return None;
+        }
+        norm[n] = b;
+        n += 1;
     }
-    if norm.len() != 12 { return None }
-    Some(Sha256::digest(norm.as_bytes()).into())
+    if n != norm.len() {
+        crate::wipe_bytes(&mut norm);
+        return None;
+    }
+    let digest: [u8; 32] = Sha256::digest(norm).into();
+    crate::wipe_bytes(&mut norm);
+    Some(digest)
 }
 
 /// Uses a code: if it matches one of `kept`, removes it and returns true.
 pub fn redeem(kept: &mut Vec<[u8; 32]>, typed: &str) -> bool {
-    let Some(h) = hash(typed) else { return false };
-    let mut hit = None;
+    let Some(mut h) = hash(typed) else { return false };
+    let mut hit_idx = 0usize;
+    let mut found = 0u8;
     for (i, k) in kept.iter().enumerate() {
-        if k.iter().zip(&h).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0 { hit = Some(i) }
+        let eq = crate::ct_eq_32(k, &h);
+        let take = eq & (1u8 ^ found);
+        let mask = (take as usize).wrapping_neg();
+        hit_idx = (hit_idx & !mask) | (i & mask);
+        found |= take;
     }
-    if let Some(i) = hit { kept.remove(i); true } else { false }
+    crate::wipe_bytes(&mut h);
+    if core::hint::black_box(found) != 0 {
+        crate::wipe_bytes(&mut kept[hit_idx]);
+        kept.remove(hit_idx);
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -68,5 +95,11 @@ mod tests {
         assert_eq!(kept.len(), COUNT - 1);
         assert!(!redeem(&mut kept, "AAAA-AAAA-AAA"));
         assert!(!redeem(&mut kept, "0000-0000-0000"));
+        assert!(!redeem(&mut kept, &"A".repeat(10_000)));
+        assert!(!redeem(&mut kept, "AAAA-AAAA-AA✓"));
+        // Redeem first and last entries cleanly.
+        assert!(redeem(&mut kept, &codes[0]));
+        assert!(redeem(&mut kept, &codes[COUNT - 1]));
+        assert_eq!(kept.len(), COUNT - 3);
     }
 }

@@ -537,3 +537,819 @@ fn rich_editor_context_menu_right_click_and_ctrl_click_with_spell_actions() {
     ed.execute_context_action(learn, None);
     assert!(ed.misspelled_spans().is_empty());
 }
+
+// ---- Adversarial Fuzz & Parity Tests (MW13 Kintsugi) ----
+
+fn ref_word(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+fn ref_eq(a: u8, b: u8, o: Options) -> bool { if o.ignore_case { a.eq_ignore_ascii_case(&b) } else { a == b } }
+
+fn ref_find_all(hay: &[u8], needle: &[u8], o: Options) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if needle.is_empty() || needle.len() > hay.len() { return out; }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()].iter().zip(needle).all(|(a, b)| ref_eq(*a, *b, o))
+            && (!o.whole_word || ((i == 0 || !ref_word(hay[i - 1])) && hay.get(i + needle.len()).is_none_or(|b| !ref_word(*b))))
+        {
+            out.push((i, i + needle.len()));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn ref_find_next(hay: &[u8], needle: &[u8], from: usize, back: bool, o: Options) -> Option<(usize, usize)> {
+    let hits = ref_find_all(hay, needle, o);
+    if back { hits.iter().rev().find(|h| h.0 < from).or(hits.last()).copied() }
+    else { hits.iter().find(|h| h.0 >= from).or(hits.first()).copied() }
+}
+
+fn check_find_parity(hay: &[u8], needle: &[u8], froms: &[usize]) {
+    for ignore_case in [false, true] {
+        for whole_word in [false, true] {
+            let o = Options { ignore_case, whole_word };
+            let want_all = ref_find_all(hay, needle, o);
+            let got_all = find::all(hay, needle, o);
+            assert_eq!(got_all, want_all, "all mismatch hay={hay:?} needle={needle:?} o={o:?}");
+            for &from in froms {
+                for back in [false, true] {
+                    let want = ref_find_next(hay, needle, from, back, o);
+                    let got = find::next(hay, needle, from, back, o);
+                    assert_eq!(got, want, "next mismatch hay={hay:?} needle={needle:?} from={from} back={back} o={o:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn find_self_overlapping_and_boundary_cases() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"", b"a"),
+        (b"abc", b""),
+        (b"a", b"ab"),
+        (b"aaa", b"aa"),
+        (b"aaaa", b"aa"),
+        (b"aaaaa", b"aa"),
+        (b"ababa", b"aba"),
+        (b"abababa", b"ababa"),
+        (b"a a a", b"a a"),
+        (b"AaAaAa", b"aA"),
+        (b"xxxaaxxxaaa", b"aa"),
+        (b"aaaxaa", b"aa"),
+        // Verify bit-5 ASCII trick never conflates '@'(0x40)/'`'(0x60) or '['(0x5B)/'{'(0x7B).
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"@"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"`"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"["),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"{"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"a_"),
+        (b"@[`{A_a_Z_z_0_9_\x80\xa0\xc1\xe1", b"\xc1"),
+        // 8-byte SWAR chunk boundary positions (7, 8, 9, 15, 16, 17).
+        (b"0123456a89abcdefA1234567", b"a"),
+        (b"0123456aa9abcdefAA234567", b"aa"),
+    ];
+    for &(hay, needle) in cases {
+        let froms: Vec<usize> = (0..=hay.len() + 2).collect();
+        check_find_parity(hay, needle, &froms);
+    }
+
+    // Long self-overlapping needle (> 128 bytes) to exercise conservative clean-break path.
+    let long_needle = b"ab".repeat(70); // 140 bytes
+    let long_hay = [b"xx".as_slice(), &b"ab".repeat(145), b"yy"].concat();
+    check_find_parity(&long_hay, &long_needle, &[0, 1, 2, 3, 4, 140, 142, 143, 144, long_hay.len(), long_hay.len() + 5]);
+}
+
+#[test]
+fn find_randomized_adversarial_fuzz_4000() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let alphabets: &[&[u8]] = &[
+        b"ab",
+        b"aAbB",
+        b"aA ",
+        b"ab_",
+        b"aAbB _0@",
+        b"abcABC123 _[]`{\x80\xa0",
+    ];
+
+    for case in 0..1000usize {
+        let alpha = alphabets[case % alphabets.len()];
+        let hay_len = (next_u64() as usize) % 48;
+        let needle_len = if case % 25 == 0 { 0 } else { 1 + (next_u64() as usize) % 8 };
+        let mut hay = Vec::with_capacity(hay_len);
+        for _ in 0..hay_len {
+            hay.push(alpha[(next_u64() as usize) % alpha.len()]);
+        }
+        let mut needle = Vec::with_capacity(needle_len);
+        for _ in 0..needle_len {
+            needle.push(alpha[(next_u64() as usize) % alpha.len()]);
+        }
+        let froms = [
+            0,
+            1,
+            hay_len / 3,
+            hay_len / 2,
+            hay_len.saturating_sub(1),
+            hay_len,
+            hay_len + 3,
+        ];
+        // Each case checks 4 Options * 7 froms * 2 directions = 56 next() queries (56,000 total!).
+        check_find_parity(&hay, &needle, &froms);
+    }
+}
+
+#[test]
+fn highlight_all_keywords_types_and_visible_edge_cases() {
+    let rust_kw = ["as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "yield"];
+    let rust_ty = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option", "Result", "Box", "Some", "None", "Ok", "Err"];
+    let c_kw = ["auto", "break", "case", "class", "const", "continue", "default", "delete", "do", "else", "enum", "extern", "for", "goto", "if", "inline", "namespace", "new", "nullptr", "private", "protected", "public", "register", "return", "sizeof", "static", "struct", "switch", "template", "this", "typedef", "union", "using", "virtual", "volatile", "while", "true", "false", "NULL"];
+    let c_ty = ["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "FILE"];
+    let js_kw = ["async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "of", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield"];
+    let js_ty = ["Array", "Object", "String", "Number", "Boolean", "Promise", "Map", "Set", "Math", "JSON", "console", "window", "document"];
+
+    for kw in rust_kw { assert_eq!(line(Lang::Rust, kw.as_bytes(), State::default()).0, [Span { start: 0, end: kw.len(), kind: Kind::Keyword }], "rust kw {kw}"); }
+    for ty in rust_ty { assert_eq!(line(Lang::Rust, ty.as_bytes(), State::default()).0, [Span { start: 0, end: ty.len(), kind: Kind::Type }], "rust ty {ty}"); }
+    for kw in c_kw { assert_eq!(line(Lang::C, kw.as_bytes(), State::default()).0, [Span { start: 0, end: kw.len(), kind: Kind::Keyword }], "c kw {kw}"); }
+    for ty in c_ty { assert_eq!(line(Lang::C, ty.as_bytes(), State::default()).0, [Span { start: 0, end: ty.len(), kind: Kind::Type }], "c ty {ty}"); }
+    for kw in js_kw { assert_eq!(line(Lang::Js, kw.as_bytes(), State::default()).0, [Span { start: 0, end: kw.len(), kind: Kind::Keyword }], "js kw {kw}"); }
+    for ty in js_ty { assert_eq!(line(Lang::Js, ty.as_bytes(), State::default()).0, [Span { start: 0, end: ty.len(), kind: Kind::Type }], "js ty {ty}"); }
+
+    // Invalid UTF-8 bytes in identifier must not panic.
+    let _ = line(Lang::Rust, b"\xff\xfe fn", State::default());
+
+    // Highlighter::visible edge cases: empty, trailing newline, out-of-range, Plain, invalidate.
+    let mut hp = Highlighter::new(Lang::Plain);
+    assert_eq!(hp.visible(b"", 0, 5), vec![Vec::new()]);
+    assert_eq!(hp.visible(b"a\n", 0, 5), vec![Vec::new(), Vec::new()]);
+    assert_eq!(hp.visible(b"a\nb", 5, 5), Vec::<Vec<Span>>::new());
+    assert_eq!(hp.visible(b"a\nb", 0, 0), Vec::<Vec<Span>>::new());
+
+    let mut hr = Highlighter::new(Lang::Rust);
+    let src = b"/* start\nmid\n*/\nlet x = 1;\n";
+    let v_jump = hr.visible(src, 3, 5);
+    assert_eq!(v_jump.len(), 2); // line 3 ("let x = 1;") and trailing empty line 4
+    assert_eq!(v_jump[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
+    assert!(v_jump[1].is_empty());
+    // Invalidate line 0 after changing comment to normal code
+    hr.invalidate(0);
+    let src2 = b"let a = 0;\nmid\n// end\nlet x = 1;\n";
+    let v2 = hr.visible(src2, 0, 4);
+    assert_eq!(v2[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
+    assert_eq!(v2[2][0], Span { start: 0, end: 6, kind: Kind::Comment });
+
+    // P1-2 regression: huge `count` (e.g. usize::MAX) must never overflow Vec::with_capacity.
+    let mut hr_max = Highlighter::new(Lang::Rust);
+    let v_max = hr_max.visible(b"let x = 1;", 0, usize::MAX);
+    assert_eq!(v_max.len(), 1);
+    assert_eq!(v_max[0][0], Span { start: 0, end: 3, kind: Kind::Keyword });
+    let mut hp_max = Highlighter::new(Lang::Plain);
+    assert_eq!(hp_max.visible(b"a\nb", 0, usize::MAX), vec![Vec::new(), Vec::new()]);
+    assert_eq!(hr_max.visible(b"let x = 1;", 0, 0), Vec::<Vec<Span>>::new());
+}
+
+#[test]
+fn rich_editor_revision_gated_analysis_stays_exact() {
+    // "pref" is misspelled AND triggers ghost completion when cursor is at its end (offset 10).
+    let mut ed = RichEditor::from_str("hello pref recieve", TextMode::Prose);
+    // Initially cursor is at 0 -> no ghost -> both "pref" and "recieve" (or at least "recieve") flagged.
+    let at_zero = ed.misspelled_spans().to_vec();
+    assert!(at_zero.iter().any(|s| &ed.text_str()[s.start..s.end] == "recieve"));
+
+    // Move cursor to end of "pref" (offset 10) via pure navigation -> ghost "erences" appears.
+    ed.on_primary_click(10, 1, Modifiers::NONE, false);
+    assert_eq!(ed.ghost_suffix(), Some("erences"));
+    let at_ghost = ed.misspelled_spans().to_vec();
+    // Active ghost word must NOT be flagged while ghost is shown!
+    assert!(!at_ghost.iter().any(|s| s.end == 10));
+    assert!(at_ghost.iter().any(|s| &ed.text_str()[s.start..s.end] == "recieve"));
+
+    // Move cursor away via arrow key -> ghost disappears and misspelled spans return to exact `at_zero`.
+    ed.handle_key(Key::Home, Modifiers::NONE, None);
+    assert_eq!(ed.ghost_suffix(), None);
+    assert_eq!(ed.misspelled_spans(), at_zero.as_slice());
+
+    // Toggle spellcheck_enabled directly + refresh_analysis must update immediately.
+    ed.spellcheck_enabled = false;
+    ed.refresh_analysis();
+    assert!(ed.misspelled_spans().is_empty());
+    ed.spellcheck_enabled = true;
+    ed.refresh_analysis();
+    assert_eq!(ed.misspelled_spans(), at_zero.as_slice());
+
+    // set_text with same byte length must invalidate cache!
+    ed.set_text("hello good recieve");
+    assert_eq!(ed.misspelled_spans().len(), 1);
+    assert_eq!(&ed.text_str()[ed.misspelled_spans()[0].start..ed.misspelled_spans()[0].end], "recieve");
+    ed.set_text("hello good morning");
+    assert!(ed.misspelled_spans().is_empty());
+
+    // P1-1 regression: direct clear + reinsert of the same count into `spell.learned`/`ignored`
+    // must invalidate the cached misspelled spans even when `len < 64`.
+    let mut ed2 = RichEditor::from_str("hello zqxfoo zqxbar", TextMode::Prose);
+    assert_eq!(ed2.misspelled_spans().len(), 2);
+    ed2.spell.learn_word("zqxfoo");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxbar");
+    // Clear learned and insert a different word (same len = 1!): must flip which word is flagged.
+    ed2.spell.learned.clear();
+    ed2.spell.learn_word("zqxbar");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxfoo");
+    // Same check for `spell.ignored`: clear + reinsert same count.
+    ed2.spell.learned.clear();
+    ed2.spell.ignore_word("zqxfoo");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxbar");
+    ed2.spell.ignored.clear();
+    ed2.spell.ignore_word("zqxbar");
+    ed2.refresh_analysis();
+    assert_eq!(ed2.misspelled_spans().len(), 1);
+    assert_eq!(&ed2.text_str()[ed2.misspelled_spans()[0].start..ed2.misspelled_spans()[0].end], "zqxfoo");
+}
+
+#[test]
+#[ignore]
+fn bench_mw13_textedit_velocity() {
+    use core::hint::black_box;
+    use std::time::Instant;
+
+    fn measure<F: FnMut()>(name: &str, warmups: usize, iters: usize, mut f: F) {
+        for _ in 0..warmups { f(); }
+        let mut times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            f();
+            times.push(t0.elapsed().as_nanos() as u64);
+        }
+        times.sort_unstable();
+        let min = times[0];
+        let p50 = times[iters / 2];
+        let p99 = times[(iters * 99) / 100];
+        std::eprintln!(
+            "BENCH {:<38} min={:>9.2} us  p50={:>9.2} us  p99={:>9.2} us",
+            name,
+            min as f64 / 1000.0,
+            p50 as f64 / 1000.0,
+            p99 as f64 / 1000.0,
+        );
+    }
+
+    // 1. Build a 4 MiB realistic code/prose buffer.
+    let chunk = b"pub fn render_glyph_atlas(ctx: &mut Context, stride: usize) -> Result<usize, Error> {\n    let mut total = 0usize;\n    for row in 0..stride { total += row.wrapping_mul(31); }\n    Ok(total)\n}\n";
+    let mut hay = Vec::with_capacity(4 * 1024 * 1024 + 256);
+    while hay.len() < 4 * 1024 * 1024 {
+        hay.extend_from_slice(chunk);
+    }
+    // Insert unique markers at ~1 KiB, ~2 MiB, and near end.
+    let near_pos = 1024;
+    let mid_pos = 2 * 1024 * 1024;
+    hay[near_pos..near_pos + 11].copy_from_slice(b"NEAR_MARKER");
+    hay[mid_pos..mid_pos + 10].copy_from_slice(b"MID_MARKER");
+
+    let opt_exact = Options { ignore_case: false, whole_word: false };
+    let opt_ci = Options { ignore_case: true, whole_word: false };
+    let opt_ci_ww = Options { ignore_case: true, whole_word: true };
+
+    measure("find::next 4MiB near (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"NEAR_MARKER"), 0, false, opt_exact));
+    });
+    measure("find::next 4MiB mid (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"MID_MARKER"), 0, false, opt_exact));
+    });
+    measure("find::next 4MiB mid back (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"MID_MARKER"), hay.len(), true, opt_exact));
+    });
+    measure("find::next 4MiB absent (exact)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"ABSENT_NEEDLE"), 0, false, opt_exact));
+    });
+    measure("find::next 4MiB mid (ignore_case)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"mid_marker"), 0, false, opt_ci));
+    });
+    measure("find::next 4MiB absent (ignore_case)", 3, 25, || {
+        black_box(find::next(black_box(&hay), black_box(b"absent_needle"), 0, false, opt_ci));
+    });
+    measure("find::all 4MiB (exact, ~22k hits)", 3, 25, || {
+        black_box(find::all(black_box(&hay), black_box(b"wrapping_mul"), opt_exact).len());
+    });
+    measure("find::all 4MiB (ci+ww, ~22k hits)", 3, 25, || {
+        black_box(find::all(black_box(&hay), black_box(b"WRAPPING_MUL"), opt_ci_ww).len());
+    });
+
+    // 2. Highlight 10,000 Rust lines + Highlighter::visible viewport on 10,000 lines.
+    let sample_lines: [&[u8]; 8] = [
+        b"pub fn compute_layout(nodes: &[Node], width: usize) -> Result<Vec<Rect>, LayoutError> {",
+        b"    let mut out = Vec::with_capacity(nodes.len()); // preallocate output buffer",
+        b"    for (idx, item) in nodes.iter().enumerate() {",
+        b"        if item.visible && item.width <= width { println!(\"node {idx}: {}\", item.id); }",
+        b"        let rect = Rect { x: 0, y: (idx as i32) * 16, w: item.width, h: 16 };",
+        b"        out.push(rect);",
+        b"    }",
+        b"    Ok(out)",
+    ];
+    let mut rust_doc = Vec::with_capacity(10_000 * 70);
+    for i in 0..10_000 {
+        rust_doc.extend_from_slice(sample_lines[i % sample_lines.len()]);
+        rust_doc.push(b'\n');
+    }
+    let rust_lines: Vec<&[u8]> = rust_doc.split(|b| *b == b'\n').take(10_000).collect();
+
+    measure("highlight::line 10k Rust lines", 2, 20, || {
+        let mut st = State::default();
+        let mut total = 0usize;
+        for &l in &rust_lines {
+            let (spans, next) = line(Lang::Rust, black_box(l), st);
+            total += spans.len();
+            st = next;
+        }
+        black_box(total);
+    });
+
+    let mut hl = Highlighter::new(Lang::Rust);
+    let _ = hl.visible(&rust_doc, 5000, 40); // warm up starts cache to line 5000
+    measure("Highlighter::visible 40L @5000/10k", 3, 50, || {
+        black_box(hl.visible(black_box(&rust_doc), 5000, 40).len());
+    });
+
+    // 3. RichEditor cursor-navigation loop on ~16 KiB prose doc.
+    let para = "The quick brown fox jumps over the lazy dog while recieve and teh appear occasionally in long prose paragraphs for editing.\n";
+    let mut prose = std::string::String::with_capacity(16 * 1024);
+    while prose.len() < 16 * 1024 {
+        prose.push_str(para);
+    }
+    let mut ed = RichEditor::from_str(&prose, TextMode::Prose);
+    measure("RichEditor 200 cursor-nav keys (16KiB)", 2, 20, || {
+        for step in 0..200 {
+            let key = if step % 2 == 0 { Key::Right } else { Key::Down };
+            black_box(ed.handle_key(key, Modifiers::NONE, None));
+        }
+        ed.doc.move_to(Motion::Start, false);
+    });
+
+    // 4. wrap::rows on 1,000 long lines (240B @ 80 cols)
+    let wrap_line = b"The quick brown fox jumps over the lazy dog while packing five dozen liquor jugs into a crate for rapid typography rendering across multiple wrapped display rows in SexOS Jot editor.";
+    measure("wrap::rows 1000 lines (180B @ 80c)", 3, 30, || {
+        let mut total = 0usize;
+        for _ in 0..1000 {
+            let r = crate::wrap::rows(black_box(wrap_line), 80);
+            total += r.len() + crate::wrap::row_of(&r, 120);
+        }
+        black_box(total);
+    });
+}
+
+// ---- Polish20 B4: Newline Index Oracle, Fuzz, UTF-8 Hardening & 100k-Line Microbench ----
+
+fn oracle_newlines(text: &[u8]) -> Vec<usize> {
+    text.iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i)).collect()
+}
+fn oracle_line_start(text: &[u8], at: usize) -> usize {
+    text[..at.min(text.len())].iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+}
+fn oracle_line_end(text: &[u8], at: usize) -> usize {
+    let c = at.min(text.len());
+    text[c..].iter().position(|b| *b == b'\n').map_or(text.len(), |i| c + i)
+}
+fn oracle_line_of(text: &[u8], at: usize) -> usize {
+    text[..at.min(text.len())].iter().filter(|b| **b == b'\n').count()
+}
+fn oracle_line_count(text: &[u8]) -> usize {
+    text.iter().filter(|b| **b == b'\n').count() + 1
+}
+fn oracle_offset_of_line(text: &[u8], n: usize) -> usize {
+    if n == 0 { return 0; }
+    let mut seen = 0;
+    for (i, b) in text.iter().enumerate() {
+        if *b == b'\n' {
+            seen += 1;
+            if seen == n { return i + 1; }
+        }
+    }
+    text.len()
+}
+fn oracle_column(text: &[u8], at: usize) -> usize {
+    let c = at.min(text.len());
+    chars(&text[oracle_line_start(text, c)..c])
+}
+
+fn assert_doc_matches_oracle(d: &Doc, step: usize) {
+    let text = d.text();
+    let expected_nls = oracle_newlines(text);
+    assert_eq!(d.newlines, expected_nls, "step {step}: newlines table drifted");
+    assert_eq!(d.line_count(), oracle_line_count(text), "step {step}: line_count mismatch");
+
+    let lc = d.line_count();
+    let probe_lines = [0, 1, lc / 2, lc.saturating_sub(1), lc, lc + 3, usize::MAX];
+    for &ln in &probe_lines {
+        assert_eq!(
+            d.offset_of_line(ln),
+            oracle_offset_of_line(text, ln),
+            "step {step}: offset_of_line({ln}) mismatch"
+        );
+    }
+
+    let len = text.len();
+    let mut probe_offs = vec![0, 1, d.cursor, len / 3, len / 2, len.saturating_sub(1), len, len + 1, usize::MAX];
+    for &nl in expected_nls.iter().take(4).chain(expected_nls.iter().rev().take(4)) {
+        probe_offs.push(nl);
+        probe_offs.push(nl.saturating_sub(1));
+        probe_offs.push(nl + 1);
+    }
+    for off in probe_offs {
+        assert_eq!(d.line_of(off), oracle_line_of(text, off), "step {step}: line_of({off}) mismatch");
+        assert_eq!(d.line_start(off), oracle_line_start(text, off), "step {step}: line_start({off}) mismatch");
+        assert_eq!(d.line_end(off), oracle_line_end(text, off), "step {step}: line_end({off}) mismatch");
+        assert_eq!(d.column(off), oracle_column(text, off), "step {step}: column({off}) mismatch");
+        let clamped_char = floor_char(text, off.min(len));
+        assert_eq!(
+            d.line_bounds_at(off),
+            (oracle_line_start(text, clamped_char), oracle_line_end(text, clamped_char)),
+            "step {step}: line_bounds_at({off}) mismatch"
+        );
+    }
+}
+
+#[test]
+fn swar_newline_scanner_carry_and_alignment_edge_cases() {
+    // Exhaustive adjacent-byte check: ensure `\n` (0x0A) paired with ANY byte 0..=255
+    // (especially 0x0B which triggers a false positive in naive Mycroft `(x - LO) & !x & HI`)
+    // yields exact newline positions at every alignment across 32-byte and 8-byte chunks.
+    let mut buf = Vec::new();
+    for b in 0u8..=255 {
+        buf.push(b'\n');
+        buf.push(b);
+        buf.push(b);
+        buf.push(b'\n');
+    }
+    for lead in 0..=40usize {
+        let mut padded = vec![b'x'; lead];
+        padded.extend_from_slice(&buf);
+        padded.extend_from_slice(&vec![b'\n'; lead % 9]);
+        let mut got = Vec::new();
+        push_newlines_swar(&padded, 0, &mut got);
+        assert_eq!(got, oracle_newlines(&padded), "lead={lead}");
+
+        let mut got_base = Vec::new();
+        push_newlines_swar(&padded, 137, &mut got_base);
+        let want_base: Vec<usize> = oracle_newlines(&padded).into_iter().map(|i| i + 137).collect();
+        assert_eq!(got_base, want_base, "base lead={lead}");
+    }
+
+    // All-newline and zero-newline buffers across lengths 0..=96.
+    for len in 0..=96usize {
+        let all_nl = vec![b'\n'; len];
+        let d1 = Doc::new(all_nl.clone());
+        assert_doc_matches_oracle(&d1, len);
+
+        let no_nl = vec![0x0Bu8; len];
+        let d2 = Doc::new(no_nl);
+        assert_eq!(d2.newlines.capacity(), 0, "single-line doc should not heap-allocate newlines");
+        assert_doc_matches_oracle(&d2, len);
+    }
+}
+
+#[test]
+fn doc_newline_index_differential_fuzz_oracle_2000() {
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    let mut rng = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let payloads: &[&[u8]] = &[
+        b"",
+        b"a",
+        b"\n",
+        b"\n\n",
+        b"  \t",
+        b"hello\nworld",
+        b"\n\x0b\n\x0b\n",
+        "café\n→🦀\n🔥\n".as_bytes(),
+        b"0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n0123456789abcdef\n",
+        b"long single line payload exceeding thirty two bytes without any line break inside it at all",
+        b"    indented line one\n\tindented line two\n\nline four after blank line\nline five",
+    ];
+
+    let initial_docs: &[&[u8]] = &[
+        b"",
+        b"single line without newline",
+        b"\n\n\n",
+        "line0\n  café→🦀\nline2\n".as_bytes(),
+    ];
+
+    for (doc_idx, &init) in initial_docs.iter().enumerate() {
+        let mut d = Doc::new(init.to_vec());
+        assert_doc_matches_oracle(&d, doc_idx * 1000);
+
+        for step in 0..600usize {
+            let op = (rng() as usize) % 20;
+            let len = d.len();
+            match op {
+                0..=3 => {
+                    let p = payloads[(rng() as usize) % payloads.len()];
+                    d.insert(p);
+                }
+                4..=5 => {
+                    let a = if len == 0 { 0 } else { (rng() as usize) % (len + 1) };
+                    let b = if len == 0 { 0 } else { (rng() as usize) % (len + 1) };
+                    let (from, to) = if a <= b { (a, b) } else { (b, a) };
+                    let p = payloads[(rng() as usize) % payloads.len()];
+                    d.replace(from, to, p);
+                }
+                6 => d.newline(),
+                7 => d.backspace(),
+                8 => d.delete(),
+                9 => d.delete_word_back(),
+                10 => d.delete_word_forward(),
+                11 => d.delete_to_line_start(),
+                12 => d.delete_to_line_end(),
+                13 => { let _ = d.cut(); }
+                14 => { let _ = d.undo(); }
+                15 => { let _ = d.redo(); }
+                16 => { let _ = d.switch_branch(); let _ = d.redo(); }
+                17 => {
+                    let pos = if len == 0 { 0 } else { (rng() as usize) % (len + 4) };
+                    let extend = (rng() & 1) == 1;
+                    d.click_at(pos, extend);
+                }
+                18 => {
+                    let motions = [
+                        Motion::Left, Motion::Right, Motion::WordLeft, Motion::WordRight,
+                        Motion::Up, Motion::Down, Motion::Home, Motion::End,
+                        Motion::LineStart, Motion::LineEnd, Motion::PageUp(3), Motion::PageDown(3),
+                        Motion::Start, Motion::End_, Motion::To((rng() as usize) % (len + 5)),
+                    ];
+                    let m = motions[(rng() as usize) % motions.len()];
+                    d.move_to(m, (rng() & 1) == 1);
+                }
+                _ => {
+                    if step % 3 == 0 {
+                        let _ = find::replace_all(&mut d, b"\n", b"\n\n", Options::default());
+                    } else if step % 3 == 1 {
+                        let _ = find::replace_all(&mut d, b"\n\n", b"\n", Options::default());
+                    } else {
+                        d.seal();
+                    }
+                }
+            }
+            // Keep document size bounded so 2,400 full-oracle steps stay fast (< 100 ms).
+            if d.len() > 4096 {
+                let cut_to = d.len() / 2;
+                d.replace(0, cut_to, b"");
+            }
+            assert_doc_matches_oracle(&d, doc_idx * 1000 + step + 1);
+        }
+    }
+}
+
+#[test]
+fn utf8_multibyte_empty_doc_and_oob_cursor_no_panic() {
+    // 1. Empty doc: all queries, motions, and edits must never panic.
+    let mut empty = Doc::new(Vec::new());
+    assert_doc_matches_oracle(&empty, 0);
+    assert_eq!(prev_char(b"", 0), 0);
+    assert_eq!(prev_char(b"", 99), 0);
+    assert_eq!(next_char(b"", 0), 0);
+    assert_eq!(next_char(b"", 99), 0);
+    empty.cursor = 42;
+    empty.anchor = Some(99);
+    assert_eq!(empty.selection(), None);
+    assert_eq!(empty.selected(), b"");
+    assert_eq!(empty.column(42), 0);
+    assert_eq!(empty.word_bounds_at(42), (0, 0));
+    assert_eq!(empty.line_bounds_at(42), (0, 0));
+    empty.backspace();
+    empty.delete();
+    empty.delete_word_back();
+    empty.delete_word_forward();
+    empty.delete_to_line_start();
+    empty.delete_to_line_end();
+    assert_eq!(empty.cut(), Vec::<u8>::new());
+    empty.move_to(Motion::PageDown(usize::MAX), false);
+    empty.move_to(Motion::PageUp(usize::MAX), false);
+    empty.move_to(Motion::Home, false);
+    empty.move_to(Motion::Left, true);
+    empty.newline();
+    assert_eq!(empty.text(), b"\n");
+    assert_doc_matches_oracle(&empty, 1);
+    assert!(empty.undo());
+    assert_eq!(empty.text(), b"");
+    assert_doc_matches_oracle(&empty, 2);
+
+    // 2. Multibyte UTF-8 with OOB cursor/anchor, mid-char offsets, and inverted replace ranges.
+    let mut d = doc("aé→🔥\n  🦀b");
+    let len = d.len();
+    d.cursor = len + 50;
+    d.anchor = Some(len + 100);
+    assert_eq!(d.selection(), None);
+    assert_eq!(d.column(len + 50), 4); // "  🦀b" has 4 chars
+    d.move_to(Motion::Left, false);
+    assert!(d.text_str().is_char_boundary(d.cursor));
+    d.move_to(Motion::PageDown(usize::MAX), false);
+    assert_eq!(d.cursor, d.len());
+    d.move_to(Motion::PageUp(usize::MAX), false);
+    assert_eq!(d.line_of(d.cursor), 0);
+    assert!(d.text_str().is_char_boundary(d.cursor));
+    d.move_to(Motion::PageUp(usize::MAX), false);
+    assert_eq!(d.cursor, 0);
+
+    // Inverted and out-of-bounds replace must clamp cleanly and never panic or drift.
+    d.replace(999, 500, b"\nend");
+    assert!(d.text().ends_with(b"\nend"));
+    assert_doc_matches_oracle(&d, 3);
+    assert!(d.undo());
+    assert_eq!(text(&d), "aé→🔥\n  🦀b");
+    assert_doc_matches_oracle(&d, 4);
+    assert!(d.redo());
+    assert!(d.text().ends_with(b"\nend"));
+    assert_doc_matches_oracle(&d, 5);
+
+    // 3. RichEditor::clamp_cursor & open_context_menu_at with mid-UTF-8 byte index.
+    let mut ed = RichEditor::from_str("aé🔥 test", TextMode::Prose);
+    ed.doc.cursor = 2; // middle of 'é' (bytes 1..3)
+    ed.clamp_cursor();
+    assert_eq!(ed.doc.cursor, 1);
+    ed.doc.cursor = 999;
+    ed.clamp_cursor();
+    assert_eq!(ed.doc.cursor, ed.doc.len());
+    let _ = ed.open_context_menu_at(4, false); // middle of '🔥' (bytes 3..7)
+    assert!(ed.text_str().is_char_boundary(ed.doc.cursor));
+}
+
+#[test]
+#[ignore]
+fn bench_polish20_newline_index_speedup() {
+    use core::hint::black_box;
+    use std::time::Instant;
+
+    fn bench_ns<F: FnMut()>(warmups: usize, iters: usize, mut f: F) -> f64 {
+        for _ in 0..warmups { f(); }
+        let mut times = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            f();
+            times.push(t0.elapsed().as_nanos() as u64);
+        }
+        times.sort_unstable();
+        times[iters / 2] as f64
+    }
+
+    // Build a 100,000-line realistic source document (~6.5 MiB).
+    let line_template = b"    let score = compute_metric(node.id, stride.wrapping_mul(31));\n";
+    let n_lines = 100_000usize;
+    let mut buf = Vec::with_capacity(n_lines * line_template.len());
+    for _ in 0..n_lines {
+        buf.extend_from_slice(line_template);
+    }
+    let doc_bytes = buf.len();
+    let d = Doc::new(buf.clone());
+    assert_eq!(d.line_count(), n_lines + 1);
+
+    let mid_off = doc_bytes / 2;
+    let end_off = doc_bytes - 10;
+
+    let pairs: &[(&str, f64, f64)] = &[
+        (
+            "line_count (100k lines, x100)",
+            bench_ns(2, 11, || {
+                let mut s = 0usize;
+                for _ in 0..100 { s += oracle_line_count(black_box(d.text())); }
+                black_box(s);
+            }),
+            bench_ns(5, 31, || {
+                let mut s = 0usize;
+                for _ in 0..100 { s += black_box(&d).line_count(); }
+                black_box(s);
+            }),
+        ),
+        (
+            "offset_of_line(50k) (x100)",
+            bench_ns(2, 11, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += oracle_offset_of_line(black_box(d.text()), black_box(50_000 + i)); }
+                black_box(s);
+            }),
+            bench_ns(5, 31, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += black_box(&d).offset_of_line(black_box(50_000 + i)); }
+                black_box(s);
+            }),
+        ),
+        (
+            "line_of(mid_off) (x100)",
+            bench_ns(2, 11, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += oracle_line_of(black_box(d.text()), black_box(mid_off + i)); }
+                black_box(s);
+            }),
+            bench_ns(5, 31, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += black_box(&d).line_of(black_box(mid_off + i)); }
+                black_box(s);
+            }),
+        ),
+        (
+            "line_start(mid_off) (x100)",
+            bench_ns(2, 11, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += oracle_line_start(black_box(d.text()), black_box(mid_off + i)); }
+                black_box(s);
+            }),
+            bench_ns(5, 31, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += black_box(&d).line_start(black_box(mid_off + i)); }
+                black_box(s);
+            }),
+        ),
+        (
+            "line_end(mid_off) (x100)",
+            bench_ns(2, 11, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += oracle_line_end(black_box(d.text()), black_box(mid_off + i)); }
+                black_box(s);
+            }),
+            bench_ns(5, 31, || {
+                let mut s = 0usize;
+                for i in 0..100 { s += black_box(&d).line_end(black_box(mid_off + i)); }
+                black_box(s);
+            }),
+        ),
+        (
+            "Jot 40-row viewport frame @50k/100k",
+            bench_ns(2, 11, || {
+                let text = black_box(d.text());
+                let mut acc = oracle_line_count(text);
+                let mut start = oracle_offset_of_line(text, 50_000);
+                for _ in 0..40 {
+                    acc += oracle_line_count(text);
+                    let ls = oracle_line_start(text, start);
+                    let le = oracle_line_end(text, ls);
+                    acc += ls + le;
+                    start = (le + 1).min(text.len());
+                }
+                acc += oracle_line_of(text, black_box(end_off));
+                black_box(acc);
+            }),
+            bench_ns(5, 31, || {
+                let doc = black_box(&d);
+                let mut acc = doc.line_count();
+                let mut start = doc.offset_of_line(50_000);
+                for _ in 0..40 {
+                    acc += doc.line_count();
+                    let ls = doc.line_start(start);
+                    let le = doc.line_end(ls);
+                    acc += ls + le;
+                    start = (le + 1).min(doc.len());
+                }
+                acc += doc.line_of(black_box(end_off));
+                black_box(acc);
+            }),
+        ),
+    ];
+
+    std::eprintln!("=== POLISH20 B4 100k-LINE ({:.2} MiB) BEFORE -> AFTER ===", doc_bytes as f64 / (1024.0 * 1024.0));
+    for &(name, before_ns, after_ns) in pairs {
+        let speedup = before_ns / after_ns.max(1.0);
+        std::eprintln!(
+            "BENCH {:<38} BEFORE={:>10.2} us  AFTER={:>8.3} us  SPEEDUP={:>9.1}x",
+            name,
+            before_ns / 1000.0,
+            after_ns / 1000.0,
+            speedup,
+        );
+    }
+
+    // 10 MiB SWAR indexing speed test (Doc::new vs naive byte scan).
+    let mut ten_mib = Vec::with_capacity(10 * 1024 * 1024 + 128);
+    while ten_mib.len() < 10 * 1024 * 1024 {
+        ten_mib.extend_from_slice(line_template);
+    }
+    let naive_10m_ns = bench_ns(2, 11, || {
+        black_box(oracle_newlines(black_box(&ten_mib)).len());
+    });
+    let swar_10m_ns = bench_ns(2, 11, || {
+        let mut out = Vec::new();
+        push_newlines_swar(black_box(&ten_mib), 0, &mut out);
+        black_box(out.len());
+    });
+    std::eprintln!(
+        "BENCH {:<38} BEFORE={:>10.2} us  AFTER={:>8.2} us  SPEEDUP={:>9.1}x",
+        "10 MiB newline index build (SWAR)",
+        naive_10m_ns / 1000.0,
+        swar_10m_ns / 1000.0,
+        naive_10m_ns / swar_10m_ns.max(1.0),
+    );
+}

@@ -360,15 +360,35 @@ fn shader_language_kernels_compile() {
         ("lang_descriptor_sets", s::descriptor_sets()),
         ("lang_buffer_addresses", s::buffer_addresses()),
         ("lang_vector_index", s::vector_index()),
+        ("lang_function_branches", s::function_branches()),
         ("lang_buffer_vectors", s::buffer_vectors()),
+        ("lang_buffer_atomics", s::buffer_atomics()),
         ("lang_pointer_steps", s::pointer_steps()),
         ("image_sample", s::image_sample()),
         ("image_separate", s::image_separate()),
         ("image_store", s::image_store()),
+        ("texture_shapes", s::texture_shapes()),
+        ("texture_store", s::texture_store()),
+        ("texture_atomics", s::texture_atomics()),
+        ("texture_gradients", s::texture_gradients()),
+        ("ray_queries", s::ray_queries()),
+        ("ray_picture", s::ray_picture()),
+        ("ray_closest", s::ray_closest()),
+        ("ray_speed", s::ray_speed()),
+        ("copy_words", s::copy_words()),
+        ("texture_speed", s::texture_speed()),
+        ("ray_slots", s::ray_slots()),
+        ("texture_formats", s::texture_formats()),
     ];
     for (name, spv) in &all {
         let k = compile(spv).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         save(name, &k);
+        if matches!(*name, "ray_queries" | "ray_picture" | "ray_closest" | "ray_speed") {
+            let how = sex_bobbin::Options { ray_cores: true, ..Default::default() };
+            let k = sex_bobbin::compile_with(spv, &how).unwrap_or_else(|e| panic!("{name} on the ray cores: {e:?}"));
+            sex_bobbin::sched::verify(&k.code).unwrap_or_else(|e| panic!("{name} on the ray cores: {e}"));
+            save(&format!("{name}_cores"), &k);
+        }
         match *name {
             "lang_logic_select" => {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Sel { .. })), "OpSelect is SEL");
@@ -379,6 +399,7 @@ fn shader_language_kernels_compile() {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::F2iS32 { .. })), "FToS is F2I.S32");
             }
             "lang_float_math" => assert!(has(&k, &|o| matches!(o, sm86::Op::Frnd { .. })), "floor/ceil is FRND"),
+            "lang_function_branches" => assert!(has(&k, &|o| matches!(o, sm86::Op::Break { .. })), "a return out of a loop leaves its barrier"),
             "lang_control_flow" => assert!(k.code.iter().filter(|i| matches!(i.op, sm86::Op::Bssy { .. })).count() >= 1),
             "lang_atomics" => {
                 assert!(has(&k, &|o| matches!(o, sm86::Op::Atoms { .. })), "shared atomics are ATOMS");
@@ -489,13 +510,17 @@ fn half_math_compiles_and_goes_to_the_oracle() {
     save("half_math", &k);
 }
 
-/// Register spills: in 16 registers the float kernel keeps values in local memory, its
-/// QMD size covers every slot, and the code goes to the nvdisasm oracle.
+/// Register spills: in 16 registers `lang_buffer_vectors` keeps values in local
+/// memory, its QMD size covers every slot, and the code goes to the nvdisasm oracle.
+/// (`lang_float_math` got tight enough to fit in 16 regs by rematerializing constants.)
 #[test]
 fn spills_go_to_local_memory() {
-    let opts = sex_bobbin::Options { max_regs: 16 };
-    let k = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
-    save("lang_float_math_spilled", &k);
+    let opts = sex_bobbin::Options { max_regs: 16, ..Default::default() };
+    let no_spill = sex_bobbin::compile_with(&sex_bobbin::samples::float_math(), &opts).unwrap();
+    assert_eq!(no_spill.regs, 16);
+    assert_eq!(no_spill.local_bytes, 0, "float_math fits in 16 regs without spilling");
+    let k = sex_bobbin::compile_with(&sex_bobbin::samples::buffer_vectors(), &opts).unwrap();
+    save("lang_buffer_vectors_spilled", &k);
     assert_eq!(k.regs, 16);
     let (mut ldl, mut stl, mut top) = (0, 0, 0);
     for i in &k.code {
@@ -508,7 +533,63 @@ fn spills_go_to_local_memory() {
     assert!(ldl > 0 && stl > 0, "spill code");
     assert_eq!(k.local_bytes, top as u32, "local memory covers every slot");
     // The default limit never spills these kernels.
-    assert_eq!(compile(&sex_bobbin::samples::float_math()).unwrap().local_bytes, 0);
+    assert_eq!(compile(&sex_bobbin::samples::buffer_vectors()).unwrap().local_bytes, 0);
+}
+
+/// Regression gate for KM-2 register-pressure diet and Ampere's `maxR + 3 <= regs` rule
+/// (prevents dead-reg reservations in `imma.rs` and scheduler/hoist bloat in `lower.rs`).
+#[test]
+fn register_ceilings_and_ampere_padding_hold() {
+    use sex_bobbin::imma::{tile_mma, Mma};
+    use sex_bobbin::samples as s;
+    let check = |name: &str, k: &sex_bobbin::Kernel, max_regs: u32| {
+        assert_eq!(k.regs, sex_bobbin::sched::reg_count(&k.code), "{name}: regs drifts from sched::reg_count");
+        assert!(k.regs <= max_regs, "{name}: regs={} > ceiling {max_regs}", k.regs);
+        let body = k.code.iter().rposition(|i| matches!(i.op, sm86::Op::Exit)).unwrap() + 1;
+        let mut max_r = 0u32;
+        for ins in &k.code[..body] {
+            ins.op.regs(&mut |r, _, w| {
+                if r != sm86::RZ {
+                    max_r = max_r.max(r as u32 + w as u32 - 1);
+                }
+            });
+        }
+        assert!(max_r + 3 <= k.regs, "{name}: maxR={max_r} violates Ampere +2 padding for regs={}", k.regs);
+    };
+    check("imma_tile_k1", &tile_mma(Mma::S8, 1).unwrap(), 24);
+    for k in [2, 4, 8, 16] {
+        check("imma_tile", &tile_mma(Mma::S8, k).unwrap(), 32);
+    }
+    check("hmma_tile_k3", &tile_mma(Mma::F16, 3).unwrap(), 32);
+    let spv = |b: &[u8]| sex_bobbin::spirv::words_from_bytes(b).unwrap();
+    for (name, words, ceil) in [
+        ("lang_logic_select", s::logic_select(), 16),
+        ("lang_int_math", s::int_math(), 24),
+        ("lang_float_math", s::float_math(), 24),
+        ("lang_atomics", s::atomics(), 24),
+        ("lang_narrow_ints", s::narrow_ints(), 24),
+        ("lang_subgroups", s::subgroups(), 32),
+        ("lang_local_arrays", s::local_arrays(), 24),
+        ("lang_int64", s::int64_math(), 48),
+        ("lang_vector_index", s::vector_index(), 16),
+        ("lang_buffer_vectors", s::buffer_vectors(), 48),
+        ("image_sample", s::image_sample(), 40),
+        ("image_separate", s::image_separate(), 32),
+        ("image_store", s::image_store(), 32),
+        ("zebra_dequant_q4k", spv(include_bytes!("../../sex-satin/tests/zebra/dequant_q4k.spv")), 32),
+        ("zebra_matvec_q4k", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_q4k.spv")), 56),
+        ("zebra_matvec_q6k", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_q6k.spv")), 40),
+        ("zebra_matvec_a4", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_a4.spv")), 32),
+        ("zebra_matvec_affine", spv(include_bytes!("../../sex-satin/tests/zebra/matvec_affine.spv")), 32),
+        ("zebra_attention", spv(include_bytes!("../../sex-satin/tests/zebra/attention.spv")), 24),
+    ] {
+        let k = compile(&words).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        check(name, &k, ceil);
+        if name == "lang_vector_index" {
+            let body = k.code.iter().rposition(|i| matches!(i.op, sm86::Op::Exit)).unwrap() + 1;
+            assert!(body <= 120, "{name}: demote_pred bloat returned ({body} ops)");
+        }
+    }
 }
 
 /// 64-bit integer pieces: each must give ptxas 13.5's own bits (from `add.s64`,
@@ -568,10 +649,11 @@ fn int64_encodings_match_ptxas() {
 /// `txq`, `sust.p`, `suld.p` and `fence.acq_rel`), control bits aside.
 #[test]
 fn image_encodings_match_ptxas() {
-    use sm86::{Instr, Op, TexOp};
-    let tex = |d, d2, a, b, op| Op::Tex { d, d2, a, b, cb: 0x168, op };
+    use sm86::{AtomOp, Fence, Instr, Op, TexDim, TexOp};
+    let tex = |d, d2, a, b, op| Op::Tex { d, d2, a, b, cb: 0x168, op, dim: TexDim::D2, offset: false };
+    let shaped = |a, b, op, dim, offset| Op::Tex { d: 4, d2: 6, a, b, cb: 0x168, op, dim, offset };
     // (instruction, low word, high word without control bits)
-    let cases: [(Op, u64, u64); 12] = [
+    let cases = [
         // TEX.SCR.LL R6, R4, R4, R6, 0x0, 0x5a, 2D
         (tex(4, 6, 4, 6, TexOp::SampleLod), 0x30005a0604047b60, 0x019e0f06),
         // TLD.SCR.LZ R6, R4, R5, R4, 0x0, 0x5a, 2D
@@ -585,12 +667,53 @@ fn image_encodings_match_ptxas() {
         // TXQ RZ, R5, R5, TEX_HEADER_DIMENSION, 0x0, 0x5a, 0x1
         (Op::Txq { d: 5, lod: 5, cb: 0x168, comp: 0 }, 0x00005a0005057b6f, 0x000001ff),
         // SUST.P.2D.RGBA.IGN [R4], R4, 0x0, 0x5e
-        (Op::Sust { addr: 4, data: 4, cb: 0x178 }, 0x60005e0404007b9b, 0x0010af00),
+        (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D2 }, 0x60005e0404007b9b, 0x0010af00),
         // SULD.P.2D.RGBA.IGN R4, [R4], 0x0, 0x5e
-        (Op::Suld { d: 4, addr: 4, cb: 0x178 }, 0x60005e0004047b97, 0x001eaf00),
+        (Op::Suld { d: 4, addr: 4, cb: 0x178, dim: TexDim::D2 }, 0x60005e0004047b97, 0x001eaf00),
+        // SUST.P of the other shapes
+        (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D1 }, 0x00005e0404007b9b, 0x0010af00),
+        (Op::Sust { addr: 8, data: 4, cb: 0x178, dim: TexDim::D1Array }, 0x40005e0408007b9b, 0x0010af00),
+        (Op::Sust { addr: 8, data: 4, cb: 0x178, dim: TexDim::D2Array }, 0x80005e0408007b9b, 0x0010af00),
+        (Op::Sust { addr: 4, data: 4, cb: 0x178, dim: TexDim::D3 }, 0xa0005e0404007b9b, 0x0010af00),
+        // SUATOM (texels as numbers, .STRONG.GPU, .IGN). ptxas has only the form without a
+        // result; nvdisasm reads these as SUATOM.D.2D.ADD.STRONG.GPU.IGN R4, [R2], R0...
+        (Op::Suatom { d: 4, addr: 2, data: 0, handle: 6, dim: TexDim::D2, op: AtomOp::Add, signed: false, cas: false }, 0x6000000002047394, 0x001ee006),
+        (Op::Suatom { d: 4, addr: 4, data: 0, handle: 6, dim: TexDim::D3, op: AtomOp::Min, signed: true, cas: false }, 0xa000000004047394, 0x009ee206),
+        (Op::Suatom { d: 4, addr: 2, data: 8, handle: 6, dim: TexDim::D1, op: AtomOp::Exch, signed: false, cas: false }, 0x0000000802047394, 0x041ee006),
+        (Op::Suatom { d: 4, addr: 2, data: 8, handle: 6, dim: TexDim::D2, op: AtomOp::Exch, signed: false, cas: true }, 0x6000000802047396, 0x001ee006),
+        // TEX.SCR.LL R6, R4, R4, R6 of 3D, ARRAY_1D, ARRAY_2D, CUBE; .LZ of ARRAY_CUBE
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D3, false), 0x50005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D1Array, false), 0x90005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D2Array, false), 0xb0005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::Cube, false), 0x70005a0604047b60, 0x019e0f06),
+        (shaped(4, 6, TexOp::Sample, TexDim::CubeArray, false), 0xf0005a0604047b60, 0x009e0f06),
+        // Five values: TEX.LL ARRAY_CUBE, TEX.LL.AOFFI 3D and ARRAY_2D
+        (shaped(4, 8, TexOp::SampleLod, TexDim::CubeArray, false), 0xe0005a0804047b60, 0x019e0f06),
+        (shaped(4, 8, TexOp::SampleLod, TexDim::D3, true), 0x40005a0804047b60, 0x019e1f06),
+        (shaped(4, 8, TexOp::SampleLod, TexDim::D2Array, true), 0xa0005a0804047b60, 0x019e1f06),
+        // TEX.SCR.LZ.AOFFI 2D, TEX.SCR.LL.AOFFI 2D
+        (shaped(4, 6, TexOp::Sample, TexDim::D2, true), 0x30005a0604047b60, 0x009e1f06),
+        (shaped(4, 6, TexOp::SampleLod, TexDim::D2, true), 0x30005a0604047b60, 0x019e1f06),
+        // TLD.SCR.LZ 1D (no second operand) and 3D, TLD.SCR.LZ.CL ARRAY_1D and ARRAY_2D
+        (shaped(4, sm86::RZ, TexOp::Fetch, TexDim::D1, false), 0x10005aff04047b66, 0x009e0f06),
+        (shaped(4, 6, TexOp::Fetch, TexDim::D3, false), 0x50005a0604047b66, 0x009e0f06),
+        (shaped(4, 5, TexOp::Fetch, TexDim::D1Array, false), 0x90005a0504047b66, 0x009e2f06),
+        (shaped(4, 6, TexOp::Fetch, TexDim::D2Array, false), 0xb0005a0604047b66, 0x009e2f06),
+        // TLD.SCR.LL.CL 1D and 3D
+        (shaped(4, 5, TexOp::FetchLod, TexDim::D1, false), 0x10005a0504047b66, 0x019e2f06),
+        (shaped(4, 6, TexOp::FetchLod, TexDim::D3, false), 0x50005a0604047b66, 0x019e2f06),
+        // TLD4.SCR.G CUBE, TLD4.SCR.B.AOFFI 2D, TLD4.SCR.B ARRAY_CUBE
+        (shaped(4, 6, TexOp::Gather(1), TexDim::Cube, false), 0x70005a0604047b63, 0x009e0f06),
+        (shaped(4, 6, TexOp::Gather(2), TexDim::D2, true), 0x30005a0604047b63, 0x011e1f06),
+        (shaped(4, 6, TexOp::Gather(2), TexDim::CubeArray, false), 0xf0005a0604047b63, 0x011e0f06),
+        // TXD 2D, ARRAY_2D, ARRAY_1D
+        (shaped(4, 8, TexOp::Grad, TexDim::D2, false), 0x20005a0804047b6c, 0x001e0f06),
+        (shaped(4, 8, TexOp::Grad, TexDim::D2Array, false), 0xa0005a0804047b6c, 0x001e0f06),
+        (shaped(4, 6, TexOp::Grad, TexDim::D1Array, false), 0x80005a0604047b6c, 0x001e0f06),
         // MEMBAR.ALL.CTA, MEMBAR.ALL.GPU
-        (Op::Membar { gpu: false }, 0x0000000000007992, 0x00008000),
-        (Op::Membar { gpu: true }, 0x0000000000007992, 0x0000a000),
+        (Op::Membar { scope: Fence::Workgroup }, 0x0000000000007992, 0x00008000),
+        (Op::Membar { scope: Fence::Gpu }, 0x0000000000007992, 0x0000a000),
+        (Op::Membar { scope: Fence::System }, 0x0000000000007992, 0x0000b000),
         // CCTL.IVALL
         (Op::CctlIvall, 0x00000000ff00798f, 0x02000000),
     ];

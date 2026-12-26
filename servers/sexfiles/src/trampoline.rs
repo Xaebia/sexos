@@ -246,11 +246,7 @@ pub extern "C" fn trampoline_main() {
                 d
             } else {
                 // Listen on slot 0 (self message ring — all servers use this pattern).
-                let m = if work_waits!(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>{crate::fs_service::spin_note(true);m},None=>{let looked=crate::volumes::cycles();crate::fs_service::spin_note(false);documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::volumes::usb_poll_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();let worked=crate::volumes::cycles();sex_pdx::sys_yield();
-                    crate::volumes::note_poll(worked.saturating_sub(looked),crate::volumes::cycles().saturating_sub(worked),
-                        [bindings_pending,crate::restricted_runtime::pending()||crate::restricted_io::pending(),crate::fs_service::replies_pending(),crate::fs_service::writes_pending(),
-                         crate::fs_service::heal_pending(),crate::fs_service::layout_pending(),crate::organize::pending(),crate::volumes::usb_pending(),history.pending(),probes.pending(),documents.pending()]);
-                    continue}}}else{pdx_listen_raw(0)};
+                let m = if work_waits!(){match sex_pdx::pdx_try_listen_raw(0){Some(m)=>{crate::fs_service::spin_note(true);m},None=>{crate::fs_service::spin_note(false);documents.progress(&mut vfs::DocumentBackend);crate::fs_service::commit_when_idle();crate::volumes::usb_poll_idle();crate::fs_service::heal_idle();crate::fs_service::layout_idle();crate::fs_service::organize_idle();sex_pdx::sys_yield();continue}}}else{pdx_listen_raw(0)};
                 crate::defer_queue::Stamped { message: (m.type_id, m.caller_pd, m.arg0, m.arg1, m.arg2), caller_task: m.caller_task }
             };
         crate::fs_service::request_taken();
@@ -279,6 +275,7 @@ pub extern "C" fn trampoline_main() {
             if let Some((notice,acked))=app_custody.receive(&mut sex_pdx::app_lifecycle::KernelAuthority,
                 msg.type_id,msg.caller_pd as u64,[msg.arg0,msg.arg1,msg.arg2],|notice| {
                     assert!(crate::restricted_io::retire(sex_pdx::restricted_helper::Subject{pd:notice.target_pd,task:notice.task_id}),"RESTRICTED_RETIRE_SCRUB");
+                    crate::fs_service::forget_replies(notice.target_pd);
                     history.retire(notice.target_pd);probes.retire(notice.target_pd);
                     crate::recording_runtime::retire(notice.target_pd,notice.task_id);
                     assert!(documents.retire(notice.target_pd,&mut vfs::DocumentBackend),"DOCUMENT_SNAPSHOT_RETIRE_SCRUB");
@@ -368,11 +365,16 @@ pub extern "C" fn trampoline_main() {
             continue;
         }
         if msg.type_id==sex_pdx::program_store::OP{
-            if caller==3{let word=if crate::recording_runtime::image_busy(){sex_pdx::program_store::failed(sex_pdx::program_store::IMAGE_BUSY)}else{crate::program_store::load([msg.arg0,msg.arg1],msg.arg2 as u32)};reply_fast_queued!(caller,word);}
+            // Every call is answered: one left unanswered stays owed and parks its caller.
+            let word=if caller!=3{sex_pdx::program_store::failed(sex_pdx::program_store::NOT_ALLOWED)}else if crate::recording_runtime::image_busy(){sex_pdx::program_store::failed(sex_pdx::program_store::IMAGE_BUSY)}else{crate::program_store::load([msg.arg0,msg.arg1],msg.arg2 as u32)};
+            reply_fast_queued!(caller,word);
             continue;
         }
         if msg.type_id==sex_pdx::app_permissions::OP{
-            if caller==3{let word=crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2);reply_fast_queued!(caller,word);}
+            // Any program may read an entry; only Shell changes one. A refusal is still an
+            // answer: before x17 v644, other callers got none and waited forever.
+            let word=if caller==3||msg.arg2==sex_pdx::app_permissions::VERB_GET{crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2)}else{sex_pdx::app_permissions::encode_reply(false,false,false,false)};
+            reply_fast_queued!(caller,word);
             continue;
         }
         if msg.type_id==sex_pdx::document::OP{
