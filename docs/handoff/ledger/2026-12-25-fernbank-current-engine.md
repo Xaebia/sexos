@@ -12,7 +12,7 @@
 - What takes long to build (cliffs, cave, clusters) and the compiled GPU programs stay in the
   program's own folder (`cache/`), so only the first start makes them. `vendor/wgpu-sexos` reads and
   writes the pipeline file that `WGPU_PIPELINE_FILE` names.
-- New record lines: `[fpkit.load]` (what the start did), `[fpkit.freeze]` (which step a frame that
+- New record lines: `[fpkit.load]` (what the start did), `[fpkit.vram]` (the memory on the card, by name), `[fpkit.freeze]` (which step a frame that
   stands still is in, and what every core runs), and with `--env FP_GPU_TIMES=1` `[fpkit.core]`
   (the speed of the core the frame is on).
 

@@ -411,6 +411,10 @@ fn main() {
                 log(&format!("{} n={n}", core_speed()));
             }
         }
+        // memory on the card by name; making the list takes a moment
+        if n % 240 == 0 {
+            log(&format!("[fpkit.vram] n={n} {}", session.gpu_memory(12)));
+        }
         // the log may have rolled past the start by now, so what it did comes again here, and later
         // what the game builds while it runs
         if n >= 60 && n % 60 == 0 {
