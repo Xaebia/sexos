@@ -44,6 +44,7 @@ pub mod hfp;
 pub mod hidp;
 pub mod host;
 pub mod intel;
+pub mod jitter;
 pub mod l2cap;
 pub mod pack;
 pub mod report;
