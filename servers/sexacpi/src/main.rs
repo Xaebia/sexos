@@ -38,6 +38,7 @@ use sex_laptop::dgpu_policy::{Action, Mode, Policy};
 use sex_pdx::serial_println;
 
 mod amd;
+mod amd_s0ix;
 mod fadt_check;
 #[allow(dead_code)]
 mod fan_curve;
@@ -1116,6 +1117,10 @@ fn dump_power_aml(aml: &Aml, p: &Parked, page: usize) {
 
 // ── Bring-up ───────────────────────────────────────────────────────────────
 
+static FADT_S0IX_VALID: AtomicBool = AtomicBool::new(false);
+static FADT_S0IX_FLAGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FADT_S0IX_PM_PROFILE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 fn load() -> Option<&'static Aml> {
     let (sig, fadt_bytes) = table(0)?;
     if sig != u32::from_le_bytes(*b"FACP") { return None; }
@@ -1126,6 +1131,16 @@ fn load() -> Option<&'static Aml> {
     if let Some(block) = fadt_check::pm1_not_io(&fadt) {
         serial_println!("[sexacpi.fadt.refused] block={} reason=not_io_space", block);
         return None;
+    }
+    match amd_s0ix::FadtS0ixInfo::parse(&fadt_bytes) {
+        Ok(info) => {
+            FADT_S0IX_FLAGS.store(info.flags, Ordering::Relaxed);
+            FADT_S0IX_PM_PROFILE.store(info.preferred_pm_profile, Ordering::Relaxed);
+            FADT_S0IX_VALID.store(true, Ordering::Relaxed);
+        }
+        Err(err) => {
+            serial_println!("[acpi.amd.s0ix] fadt_parse_err={}", err.name());
+        }
     }
     if let Ok(Some(g)) = fadt.gpe0_block() {
         if g.address_space == acpi::address::AddressSpace::SystemIo && g.address <= 0xffff {
@@ -1260,7 +1275,22 @@ pub extern "C" fn _start() -> ! {
     serial_println!("[sexacpi.vendor] awcc={} hotkeys={} charge={} asus={} smbios={}", awcc.is_some() as u8, hotkeys.is_some() as u8,
         charge.is_some() as u8, asus.is_some() as u8, smbios_table.as_ref().map_or(0, |t| t.len()));
     // AMD: LPS0 _DSMs and the S0i3 hint around sleep, and the PMF power slider.
-    let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
+    let fadt_s0ix = FADT_S0IX_VALID.load(Ordering::Relaxed).then(|| {
+        amd_s0ix::FadtS0ixInfo::from_flags(
+            FADT_S0IX_FLAGS.load(Ordering::Relaxed),
+            FADT_S0IX_PM_PROFILE.load(Ordering::Relaxed),
+        )
+    });
+    let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml), fadt_s0ix));
+    if let Some(a) = amd.as_ref() {
+        let low_power_s0 = fadt_s0ix.map_or(false, |f| f.low_power_s0_idle_capable);
+        serial_println!(
+            "[acpi.amd.s0ix] fadt_low_power_s0={} active={} strix_halo={}",
+            low_power_s0 as u8,
+            a.s0ix_active() as u8,
+            a.is_strix_halo() as u8
+        );
+    }
 
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
