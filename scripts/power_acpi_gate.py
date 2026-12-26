@@ -48,7 +48,8 @@ def launch(iso,disk,out,tag,reboot):
 def desktop(g,start=0):
  # The kernel's timer line (kernel/src/apic.rs). Whether QEMU passes the TSC-deadline
  # timer and an invariant TSC through depends on the runner (KVM or TCG), so only log them.
- print(g['wait'](r'\[timer\.source\] [^\n]*',start)[0],flush=True)
+ # After a restart `start` is past the [acpi.power] line, which the timer line precedes.
+ if start==0:print(g['wait'](r'\[timer\.source\] [^\n]*',start)[0],flush=True)
  g['wait'](r'\[acpi\.power\] s5=1 ',start)
  g['wait'](r'\[shell.app.registered.reply\] target=15 .*committed=1',start,240)
  g['wait'](r'\[linen.disk.publish.done\]',start,240)
