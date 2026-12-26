@@ -839,7 +839,7 @@ impl GpuPowerSource {
         let Some(ac) = on_ac else { return };
         if self.told == Some(ac) && now < self.next_ms { return; }
         let source = if ac { nv::POWER_SOURCE_AC } else { nv::POWER_SOURCE_BATTERY };
-        let answer = call_gpu_driver(nv::POWER_SOURCE_OP, nv::POWER_SOURCE_VERSION, source, 100);
+        let answer = call_gpu_driver(nv::POWER_SOURCE_OP, nv::POWER_SOURCE_VERSION, source, 0, 100);
         if self.told != Some(ac) {
             serial_println!("[sexacpi.gpu.power_source] ac={} answer={:?}", ac as u8, answer);
         }
