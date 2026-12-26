@@ -153,3 +153,21 @@ fn streams_and_tracks_behave_like_other_browsers() {
     // Disabled, the only camera track no longer needs the camera.
     assert_eq!(s.page().capture_use, Some((false, false)));
 }
+
+#[test]
+fn the_built_in_meet_page_may_ask_with_its_fragment() {
+    // about:meet has no http origin; it asks as "about:meet", fragment or not, so the
+    // browser's capture rules (which trust it) see it. It used to be refused unseen.
+    for url in ["about:meet", "about:meet#auto+screen"] {
+        let mut s = page(url, "", Some(shared()));
+        s.eval("navigator.mediaDevices.getUserMedia({ audio: true, video: true }).catch(e => console.log(e.name))", "t.js").unwrap();
+        assert!(logs(&mut s).is_empty(), "{url} was refused");
+        let asks = std::mem::take(&mut s.page_mut().capture_asks);
+        assert_eq!(asks.len(), 1, "{url}");
+        assert_eq!(asks[0].origin, "about:meet");
+    }
+    // Other built-in pages ask too but stay untrusted: plain about pages are not secure.
+    let mut s = page("about:blank", "", Some(shared()));
+    s.eval("navigator.mediaDevices.getUserMedia({ video: true }).catch(e => console.log(e.name))", "t.js").unwrap();
+    assert_eq!(logs(&mut s), ["0:NotAllowedError"]);
+}

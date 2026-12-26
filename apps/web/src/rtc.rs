@@ -12,7 +12,11 @@
 //! TURN over TCP, TLS and UDP are all wired through `sex-ice::Route`.
 //! Microphone capture passes through `sex_webaudio::voice_aec_jitter` (NLMS AEC + VAD +
 //! NoiseSuppressor) and remote decoded audio plays through `AdaptiveJitterBuffer` + PLC.
+//! Lip sync (`sex_rtc::lipsync`): remote pictures wait, still encoded, until the sound
+//! captured with them plays (the sender's RTCP reports give both tracks one clock), and
+//! every 10 s a `[web.call]` line per remote picture says how far apart they were.
 use alloc::format;
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -23,6 +27,8 @@ use sex_app::net::{self, TcpStream, UdpSocket};
 use sex_app::Window;
 use sex_ice::turn::Transport;
 use sex_rtc::peer::ServerKind;
+use sex_rtc::lipsync::{Due, LipSync};
+use sex_rtc::peer::Received;
 use sex_rtc::Codec;
 use sex_web::Image;
 use sex_webaudio::voice_aec_jitter::{
@@ -59,7 +65,20 @@ struct Remote {
     pixels: Vec<u32>,
     pub frames: u32,
     errors: u32,
+    /// Pictures waiting for their sound (lip sync), oldest first, with when each came.
+    held: VecDeque<(Received, u64)>,
+    sync: LipSync,
+    /// Sound: RTP timestamps of recent packets by sequence number, and the one playing.
+    ts_by_seq: VecDeque<(u16, u32)>,
+    played: Option<(u32, u64)>,
+    /// Frames at the last `[web.call]` line.
+    frames_logged: u32,
 }
+
+/// At most this many pictures wait for their sound; more are shown at once.
+const MAX_HELD: usize = 30;
+/// How often the `[web.call]` lines go out (ms).
+const CALL_LOG_MS: u64 = 10_000;
 
 pub struct VoiceDsp {
     pub aec_enabled: bool,
@@ -129,6 +148,7 @@ impl VoiceDsp {
 pub struct Rtc {
     pub shared: Rc<RefCell<sex_rtc::Rtc>>,
     pub dsp: Rc<RefCell<VoiceDsp>>,
+    entropy_ok: bool,
     sockets: Vec<Socket>,
     turn_streams: Vec<TurnStream>,
     remotes: Vec<Remote>,
@@ -142,6 +162,9 @@ pub struct Rtc {
     buf: Vec<u8>,
     mic_buf: Vec<[i16; 2]>,
     logged: u64,
+    /// When remote media first came, and the last `[web.call]` lines.
+    call_since: Option<u64>,
+    call_logged: u64,
 }
 
 fn to_core(ip: &net::IpAddr) -> IpAddr {
@@ -151,31 +174,66 @@ fn to_app(ip: IpAddr) -> net::IpAddr {
     match ip { IpAddr::V4(a) => net::IpAddr::V4(a.octets()), IpAddr::V6(a) => net::IpAddr::V6(a.octets()) }
 }
 
-/// A seed for certificates, ICE credentials and SSRCs: the CPU's random numbers when it
-/// has them, mixed with its cycle counter.
-fn seed() -> [u8; 32] {
+/// Real hardware CSPRNG seed for WebRTC DTLS certificates, ICE credentials and SSRCs.
+/// Prefers `RDSEED` with `RDRAND` fallback via inline `asm!`; never uses `_rdrand64_step`
+/// or timer fallbacks and fails closed (`None`) if hardware entropy is unavailable.
+fn try_seed() -> Option<[u8; 32]> {
     let mut s = [0u8; 32];
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
-        for (i, c) in s.chunks_mut(8).enumerate() {
-            let mut v = core::arch::x86_64::_rdtsc().rotate_left(i as u32 * 17) ^ sex_pdx::get_ticks().wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            if rdrand {
-                let mut r = 0u64;
-                for _ in 0..10 { if core::arch::x86_64::_rdrand64_step(&mut r) == 1 { break; } }
-                v ^= r;
-            }
-            c.copy_from_slice(&v.to_le_bytes());
+        let has_rdseed = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 18) != 0;
+        let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+        if !has_rdseed && !has_rdrand {
+            return None;
         }
+        for c in s.chunks_mut(8) {
+            let mut word = 0u64;
+            let mut ok_word = false;
+            for _ in 0..128 {
+                let ok: u8;
+                if has_rdseed {
+                    core::arch::asm!(
+                        "rdseed {w}",
+                        "setc {ok}",
+                        w = out(reg) word,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
+                } else {
+                    core::arch::asm!(
+                        "rdrand {w}",
+                        "setc {ok}",
+                        w = out(reg) word,
+                        ok = out(reg_byte) ok,
+                        options(nomem, nostack),
+                    );
+                }
+                if ok != 0 {
+                    ok_word = true;
+                    break;
+                }
+                core::ptr::write_volatile(&mut word, 0);
+                core::hint::spin_loop();
+            }
+            if !ok_word {
+                for b in s.iter_mut() { core::ptr::write_volatile(b, 0); }
+                return None;
+            }
+            c.copy_from_slice(&word.to_le_bytes());
+        }
+        return Some(s);
     }
-    s
+    #[cfg(not(target_arch = "x86_64"))]
+    None
 }
 
 impl Rtc {
     pub fn new() -> Rtc {
+        let seeded = try_seed();
         Rtc {
-            shared: Rc::new(RefCell::new(sex_rtc::Rtc::new(seed()))),
+            shared: Rc::new(RefCell::new(sex_rtc::Rtc::new(seeded.unwrap_or([0; 32])))),
             dsp: Rc::new(RefCell::new(VoiceDsp::new())),
+            entropy_ok: seeded.is_some(),
             sockets: Vec::new(),
             turn_streams: Vec::new(),
             remotes: Vec::new(),
@@ -186,6 +244,8 @@ impl Rtc {
             buf: alloc::vec![0; 2048],
             mic_buf: Vec::new(),
             logged: 0,
+            call_since: None,
+            call_logged: 0,
         }
     }
 
@@ -193,6 +253,7 @@ impl Rtc {
     pub fn hook(&self) -> Rc<dyn Fn(u64, &[&str]) -> Option<String>> {
         let shared = self.shared.clone();
         let dsp = self.dsp.clone();
+        let entropy_ok = self.entropy_ok;
         Rc::new(move |owner, args: &[&str]| {
             if args.first().copied() == Some("aec") {
                 let mut d = dsp.borrow_mut();
@@ -205,6 +266,9 @@ impl Rtc {
                     "{{\"enabled\":{},\"erleDb\":{:.2},\"doubleTalk\":{},\"speech\":{},\"noiseFloor\":{:.5}}}",
                     d.aec_enabled, d.aec.erle_db(), d.aec.is_double_talk(), speech, d.ns.noise_floor_rms()
                 ));
+            }
+            if !entropy_ok {
+                return Some(String::from("!NotSupportedError\tHardware CSPRNG (RDSEED/RDRAND) unavailable"));
             }
             let mut r = shared.borrow_mut();
             r.now = sex_pdx::get_ticks();
@@ -362,7 +426,15 @@ impl Rtc {
         self.flush(window);
         self.receive_frames(now);
         self.drain_audio_jitter(now);
+        let held_due = self.release_video(now);
         self.play();
+        if self.remotes.is_empty() { self.call_since = None; } else {
+            let since = *self.call_since.get_or_insert(now);
+            if now >= self.call_logged + CALL_LOG_MS {
+                if self.call_logged != 0 { self.log_call((now - since) / 1000); }
+                self.call_logged = now;
+            }
+        }
         // Closed peers with nothing left to send let their sockets go.
         let gone = self.shared.borrow_mut().take_closed();
         for id in gone {
@@ -394,7 +466,9 @@ impl Rtc {
         for (_, e) in &events {
             if e.contains("\tconnection\t") || e.contains("\tice\t") || e.contains("\tunmute\t") { sex_pdx::serial_record!("[web.rtc.event] {}", e.replace('\t', " ")); }
         }
-        let next = r.poll_timeout().map(|t| t.saturating_sub(sex_pdx::get_ticks()).clamp(1, 20)).or(if r.peers.is_empty() { None } else { Some(20) });
+        let mut next = r.poll_timeout().map(|t| t.saturating_sub(sex_pdx::get_ticks()).clamp(1, 20)).or(if r.peers.is_empty() { None } else { Some(20) });
+        // A picture waiting for its sound wakes the browser when it is due.
+        if let Some(due) = held_due { let d = due.saturating_sub(sex_pdx::get_ticks()).clamp(1, 20); next = Some(next.map_or(d, |n| n.min(d))); }
         (events, next)
     }
 
@@ -446,31 +520,20 @@ impl Rtc {
                         }
                     };
                     let jitter = f.codec.is_audio().then(|| AdaptiveJitterBuffer::new(JitterBufferConfig::default()));
-                    self.remotes.push(Remote { key: key.clone(), codec: f.codec, decoder, jitter, jitter_next_ms: now_ms, pixels: Vec::new(), frames: 0, errors: 0 });
+                    self.remotes.push(Remote { key: key.clone(), codec: f.codec, decoder, jitter, jitter_next_ms: now_ms, pixels: Vec::new(), frames: 0, errors: 0,
+                        held: VecDeque::new(), sync: LipSync::new(), ts_by_seq: VecDeque::new(), played: None, frames_logged: 0 });
                     self.remotes.len() - 1
                 }
             };
             let r = &mut self.remotes[i];
+            if !f.codec.is_audio() {
+                r.held.push_back((f, now_ms));
+                continue;
+            }
+            if r.ts_by_seq.len() >= 256 { r.ts_by_seq.pop_front(); }
+            r.ts_by_seq.push_back((f.seq, f.timestamp));
             match &mut r.decoder {
-                Decoder::Media(d) if !f.codec.is_audio() => match d.picture(&f.data, &mut r.pixels, MAX_W, MAX_H) {
-                    Ok(Some(p)) => {
-                        r.frames += 1;
-                        let img = Rc::new(Image { width: p.shown_w, height: p.shown_h, pixels: core::mem::take(&mut r.pixels) });
-                        if r.frames <= 3 || r.frames.is_power_of_two() { sex_pdx::serial_record!("[web.rtc.frame] key={} n={} w={} h={} key_frame={}", key, r.frames, p.width, p.height, f.keyframe as u8); }
-                        self.shared.borrow_mut().decoded(&key, p.width as u32, p.height as u32);
-                        match self.pictures.iter_mut().find(|x| x.0 == key) {
-                            Some(x) => { x.1 = img; x.2 = x.2.wrapping_add(1); }
-                            None => self.pictures.push((key.clone(), img, 1)),
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        r.errors += 1;
-                        let mut s = self.shared.borrow_mut();
-                        s.now = sex_pdx::get_ticks();
-                        s.request_keyframe(&key);
-                    }
-                },
+                Decoder::Media(_) if !f.codec.is_audio() => unreachable!(),
                 Decoder::Media(d) => {
                     let mut pcm = Vec::new();
                     if d.sound(&f.data, &mut pcm).is_ok() && !pcm.is_empty() {
@@ -518,6 +581,11 @@ impl Rtc {
                 if now_ms.saturating_sub(r.jitter_next_ms) > 200 {
                     r.jitter_next_ms = now_ms + 20;
                 }
+                if matches!(frame, PlayoutFrame::Audio(_)) {
+                    if let Some(seq) = jb.last_played_seq() {
+                        if let Some(&(_, ts)) = r.ts_by_seq.iter().rev().find(|x| x.0 == seq) { r.played = Some((ts, now_ms)); }
+                    }
+                }
                 match frame {
                     PlayoutFrame::Audio(s) | PlayoutFrame::PlcConcealed(s) => {
                         if self.audible.contains(&r.key) {
@@ -533,6 +601,82 @@ impl Rtc {
                     }
                 }
             }
+        }
+    }
+
+    /// Shows the pictures whose sound has come (or that waited long enough), decoding
+    /// them in order. Returns the soonest local time a held picture is due, if any.
+    fn release_video(&mut self, now_ms: u64) -> Option<u64> {
+        let mut soonest: Option<u64> = None;
+        for i in 0..self.remotes.len() {
+            if self.remotes[i].codec.is_audio() || self.remotes[i].held.is_empty() { continue; }
+            // The clocks from the sender's reports, and the sound playing on the paired track.
+            let clocks = self.shared.borrow().sync_clocks(&self.remotes[i].key);
+            if let Some((v, audio)) = clocks {
+                let played = audio.as_ref().and_then(|(k, _)| self.remotes.iter().find(|r| &r.key == k)).and_then(|r| r.played);
+                let r = &mut self.remotes[i];
+                r.sync.video = v;
+                r.sync.audio = audio.and_then(|a| a.1);
+                if let Some((ts, at)) = played { r.sync.sound_played(ts, at); }
+            }
+            loop {
+                let r = &mut self.remotes[i];
+                let Some((f, since)) = r.held.front() else { break };
+                let due = if r.held.len() > MAX_HELD { Due::Show { skew_ms: None } } else { r.sync.due(f.timestamp, *since, now_ms) };
+                match due {
+                    Due::Hold { until } => { soonest = Some(soonest.map_or(until, |s| s.min(until))); break }
+                    Due::Show { skew_ms } => {
+                        let (f, since) = r.held.pop_front().unwrap();
+                        r.sync.shown(skew_ms, now_ms > since);
+                        self.decode_picture(i, f);
+                    }
+                }
+            }
+        }
+        soonest
+    }
+
+    fn decode_picture(&mut self, i: usize, f: Received) {
+        let r = &mut self.remotes[i];
+        let key = r.key.clone();
+        let Decoder::Media(d) = &mut r.decoder else { return };
+        match d.picture(&f.data, &mut r.pixels, MAX_W, MAX_H) {
+        Ok(Some(p)) => {
+            r.frames += 1;
+            let img = Rc::new(Image { width: p.shown_w, height: p.shown_h, pixels: core::mem::take(&mut r.pixels) });
+            if r.frames <= 3 || r.frames.is_power_of_two() { sex_pdx::serial_record!("[web.rtc.frame] key={} n={} w={} h={} key_frame={}", key, r.frames, p.width, p.height, f.keyframe as u8); }
+            self.shared.borrow_mut().decoded(&key, p.width as u32, p.height as u32);
+            match self.pictures.iter_mut().find(|x| x.0 == key) {
+                Some(x) => { x.1 = img; x.2 = x.2.wrapping_add(1); }
+                None => self.pictures.push((key.clone(), img, 1)),
+            }
+        }
+        Ok(None) => {}
+        Err(_) => {
+            r.errors += 1;
+            let mut s = self.shared.borrow_mut();
+            s.now = sex_pdx::get_ticks();
+            s.request_keyframe(&key);
+        }
+        }
+    }
+
+    /// One `[web.call]` line per remote picture (frame rate, lip sync) and one
+    /// `[web.call.sound]` per remote sound track (jitter buffer), every CALL_LOG_MS.
+    fn log_call(&mut self, secs: u64) {
+        for r in &mut self.remotes {
+            let frames = r.frames.wrapping_sub(core::mem::replace(&mut r.frames_logged, r.frames));
+            let fps10 = frames as u64 * 10_000 / CALL_LOG_MS; // tenths of a frame per second
+            if let Some(jb) = r.jitter.as_ref() {
+                let st = jb.stats();
+                sex_pdx::serial_record!("[web.call.sound] key={} t={}s packets={} played={} concealed={} late={} jitter_ms={} delay_ms={}",
+                    r.key, secs, frames, st.packets_played, st.plc_frames_emitted, st.late_packets_discarded, jb.jitter_ms() as u32, jb.target_delay_ms() as u32);
+                continue;
+            }
+            let w = r.sync.take_window();
+            let sync = if w.measured == 0 { "unmeasured" } else if w.in_sync() { "ok" } else { "off" };
+            sex_pdx::serial_record!("[web.call] key={} t={}s fps={}.{} shown={} waited={} measured={} skew_p50_ms={} skew_p95_ms={} skew_max_ms={} noticeable={} errors={} sync={}",
+                r.key, secs, fps10 / 10, fps10 % 10, w.shown, w.held, w.measured, w.p50_ms, w.p95_abs_ms, w.max_abs_ms, w.noticeable, r.errors, sync);
         }
     }
 
