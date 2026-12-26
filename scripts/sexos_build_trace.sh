@@ -201,7 +201,16 @@ run_stage() {
       fi
       if [[ $seed -eq 0 ]]; then
         layout_build ""
-        while ! layout_clean; do
+        # The same bytes refused at 8 layouts in a row are fixed code (the end of one
+        # instruction and the start of the next), not a displacement: no layout moves
+        # them, so the search stops there and not after 512 relinks.
+        local hits="" kept="" same=0
+        while ! hits="$(layout_clean)"; do
+          echo "$hits"
+          hits="$(sed -E 's/^.*  //' <<<"$hits" | sort -u)"
+          [[ $same -eq 0 ]] && kept="$hits" || kept="$(comm -12 <(echo "$kept") <(echo "$hits"))"
+          if [[ -n $kept ]]; then same=$((same + 1)); else kept="$hits"; same=1; fi
+          [[ $same -lt 8 ]] || { echo "[FAIL] $src holds the same refused bytes at 8 layouts in a row ($(head -1 <<<"$kept")): this is fixed code, not a displacement, and no layout moves it"; exit 1; }
           seed=$((seed + 1))
           [[ $seed -le 512 ]] || { echo "[FAIL] $src holds a refused instruction at every layout tried"; exit 1; }
           echo "[layout] $src: linking again with SEX_LAYOUT_SEED=$seed"
