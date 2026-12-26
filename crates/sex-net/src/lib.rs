@@ -252,7 +252,7 @@ pub fn program_port(port:u16)->bool{(1..=PROGRAM_PORT_MAX).contains(&port)&&port
 /// 256 KiB of window (scaled, shift 3) covers a few hundred Mbit/s at Wi-Fi round
 /// trips of 5-10 ms; 64 KiB held one stream to about 50-100 Mbit/s at best.
 pub const OPEN_RX_BYTES:usize=256*1024;
-pub const OPEN_TX_BYTES:usize=16*1024;
+pub const OPEN_TX_BYTES:usize=128*1024;
 pub struct OpenBuffers<'a>{pub dns_rx_meta:&'a mut[udp::PacketMetadata],pub dns_rx:&'a mut[u8],pub dns_tx_meta:&'a mut[udp::PacketMetadata],pub dns_tx:&'a mut[u8]}
 impl<'a> Engine<'a>{
     /// `seed` is explicit input. A predictable development seed does not provide

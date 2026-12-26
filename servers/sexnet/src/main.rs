@@ -878,9 +878,9 @@ pub extern "C" fn _start() -> ! {
             // One message per device turn; no startup polling loop can starve
             // cleanup or ordinary service calls. try_listen yields when empty.
             match sex_pdx::pdx_try_listen_raw(0) {
-                // Yield after each message, as on master: the caller often waits on
-                // a reply or a peer that needs the core.
-                Some(req) => { if wifi_transport{wifi::note_message(req.caller_pd);} sex_pdx::sys_yield(); req },
+                // Service fast-path `web::OP` immediately without an extra pre-reply yield;
+                // preserve fairness by yielding on non-fast-path messages.
+                Some(req) => { if wifi_transport{wifi::note_message(req.caller_pd);} if req.type_id!=sex_pdx::web::OP{sex_pdx::sys_yield();} req },
                 None => {
                     // A full burst with frames still waiting: straight back to the
                     // ring (try-listen already yielded once), no 2-tick stall.

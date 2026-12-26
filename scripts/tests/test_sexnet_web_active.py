@@ -18,6 +18,8 @@ class SexnetWebActiveBounds(unittest.TestCase):
         pump_fn = function(source, 'fn pump(')
         rust = r'''
 const RESOLVE_HOLD_TICKS: u64 = 5_000;
+const TLS_PUMP_CHUNK: usize = 16 * 1024;
+static mut TLS_RX_CHUNK: [u8; TLS_PUMP_CHUNK] = [0; TLS_PUMP_CHUNK];
 #[derive(Clone, Copy, PartialEq, Eq)] struct Identity { pd: u32, task: u32 }
 #[derive(Clone, Copy, PartialEq, Eq)] enum OpenState { Opening, Open, PeerClosed, Closed }
 #[derive(Clone, Copy, PartialEq, Eq)] enum Stage { Handshake, Ready, Finished }
@@ -27,6 +29,7 @@ struct Session { stage: Stage, wire_room: usize, rx_offered: usize, to_emit: Vec
 impl Session {
     fn stage(&self) -> Stage { self.stage }
     fn wire_room(&self) -> usize { self.wire_room }
+    fn wire_waiting(&self) -> usize { self.to_emit.len() }
     fn offer_wire(&mut self, bytes: &[u8]) { self.rx_offered += bytes.len(); }
     fn peer_closed(&mut self) {}
     fn poll(&mut self) {}
@@ -68,13 +71,13 @@ struct Slot {
     told: bool,
     last_active_at: Option<u64>,
     tls_started_at: Option<u64>,
-    out: [u8; 1400],
+    out: Vec<u8>,
     out_at: usize,
     out_len: usize,
 }
 impl Slot {
     fn empty() -> Self {
-        Self { owner: None, tls: None, told: true, last_active_at: None, tls_started_at: None, out: [0; 1400], out_at: 0, out_len: 0 }
+        Self { owner: None, tls: None, told: true, last_active_at: None, tls_started_at: None, out: Vec::new(), out_at: 0, out_len: 0 }
     }
 ''' + pump_fn + r'''
 }
@@ -120,6 +123,7 @@ fn id() -> Identity { Identity { pd: 12, task: 1 } }
     s.owner = Some((id(), 0));
     s.tls = Some(Session { stage: Stage::Ready, wire_room: 0, rx_offered: 0, to_emit: vec![] });
     s.last_active_at = Some(100);
+    s.out = vec![0; 16];
     s.out_at = 0;
     s.out_len = 16;
     let svc = Service { slots: vec![s], resolving: None, secure_resolve: None };
@@ -160,12 +164,26 @@ fn id() -> Identity { Identity { pd: 12, task: 1 } }
     let sec_orphan = Service { slots: vec![], resolving: None, secure_resolve: Some(SecureResolve { phase: SecurePhase::Exchange }) };
     assert!(!sec_orphan.active(&e, 10));
 }
+#[test] fn pump_lazily_allocates_out_only_when_wire_waiting() {
+    let mut s = Slot::empty();
+    s.owner = Some((id(), 0));
+    s.tls = Some(Session { stage: Stage::Ready, wire_room: 0, rx_offered: 0, to_emit: vec![] });
+    let mut e = Engine { states: vec![OpenState::Open], active: vec![false], rx: vec![], send_result: Ok(4), _p: core::marker::PhantomData };
+    s.pump(0, &mut e, 100);
+    assert!(s.out.is_empty(), "idle pump must not allocate out buffer");
+    assert_eq!(s.last_active_at, None);
+    s.tls.as_mut().unwrap().to_emit.extend_from_slice(&[1, 2, 3, 4]);
+    s.pump(0, &mut e, 200);
+    assert_eq!(s.out.len(), TLS_PUMP_CHUNK);
+    assert_eq!((s.out_at, s.out_len), (4, 4));
+    assert_eq!(s.last_active_at, Some(200));
+}
 '''
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'web_active.rs'
             path.write_text(rust)
             binary = Path(d) / 'tests'
-            for cmd in (['rustc', '--edition=2021', '--test', str(path), '-o', str(binary)], [str(binary)]):
+            for cmd in (['rustc', '--edition=2021', '--test', str(path), '-o', str(binary)], [str(binary), '--test-threads=1']):
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 

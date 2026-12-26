@@ -20,7 +20,76 @@ mod provider;
 mod x25519;
 pub use crate::Failure;
 /// Plaintext either way, and encrypted bytes waiting to go out, are held to this much.
-const QUEUE: usize = 16 * 1024;
+const QUEUE: usize = 64 * 1024;
+/// Minimum consumed prefix before `CursorBuf` compacts remaining bytes down to index 0.
+const COMPACT_THRESHOLD: usize = 4096;
+
+/// Zero-copy head-offset cursor buffer replacing O(N) `Vec::drain(..n)` on hot TLS queues.
+/// Resets in O(1) via `clear()` when fully drained (`head == buf.len()`) and compacts only
+/// when `head >= buf.len() / 2 && head >= COMPACT_THRESHOLD` (or before capacity growth).
+#[derive(Default, Debug)]
+pub struct CursorBuf {
+    buf: Vec<u8>,
+    head: usize,
+}
+impl CursorBuf {
+    pub const fn new() -> Self { Self { buf: Vec::new(), head: 0 } }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), alloc::collections::TryReserveError> {
+        self.buf.try_reserve_exact(additional)
+    }
+    pub fn len(&self) -> usize { self.buf.len() - self.head }
+    pub fn is_empty(&self) -> bool { self.head == self.buf.len() }
+    pub fn as_slice(&self) -> &[u8] { &self.buf[self.head..] }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.buf[self.head..] }
+    pub fn extend_from_slice(&mut self, data: &[u8]) {
+        if data.is_empty() { return; }
+        if self.head > 0 && self.buf.len() + data.len() > self.buf.capacity() {
+            self.compact();
+        }
+        self.buf.extend_from_slice(data);
+    }
+    pub fn consume(&mut self, n: usize) {
+        let take = n.min(self.len());
+        if take == 0 { return; }
+        self.head += take;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= self.buf.len() / 2 && self.head >= COMPACT_THRESHOLD {
+            self.compact();
+        }
+    }
+    pub fn read_into(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len());
+        if n > 0 {
+            out[..n].copy_from_slice(&self.buf[self.head..self.head + n]);
+            self.consume(n);
+        }
+        n
+    }
+    fn compact(&mut self) {
+        if self.head == 0 { return; }
+        let rem = self.buf.len() - self.head;
+        if rem == 0 {
+            self.buf.clear();
+        } else {
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+        }
+        self.head = 0;
+    }
+    fn prepare_tail(&mut self, extra: usize) -> (usize, &mut [u8]) {
+        if self.head > 0 && self.buf.len() + extra > self.buf.capacity() {
+            self.compact();
+        }
+        let at = self.buf.len();
+        self.buf.resize(at + extra, 0);
+        (at, &mut self.buf[at..])
+    }
+    fn commit_tail(&mut self, raw_start: usize, written: usize) {
+        self.buf.truncate(raw_start + written);
+    }
+}
 /// Encrypted bytes from the site: room for the largest record (TLS 1.2 allows 2^14
 /// plus 2048 of expansion, and a 5-byte header) and a little more.
 const WIRE_IN: usize = 16384 + 2048 + 5 + 1024;
@@ -391,7 +460,7 @@ impl Failure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage { Handshake, Ready, Finished, Failed(Option<Failure>) }
-pub struct Session { conn: Option<UnbufferedClientConnection>, wire_in: Vec<u8>, wire_out: Vec<u8>, plain_out: Vec<u8>, plain_in: Vec<u8>, peer_closed: bool, stage: Stage, resumed: bool, negotiated_alpn: Option<Vec<u8>> }
+pub struct Session { conn: Option<UnbufferedClientConnection>, wire_in: CursorBuf, wire_out: CursorBuf, plain_out: CursorBuf, plain_in: CursorBuf, peer_closed: bool, stage: Stage, resumed: bool, negotiated_alpn: Option<Vec<u8>> }
 impl Session {
     /// Starts the handshake with `host`. The kernel-seeded `seed` is mixed into the
     /// service's generator and wiped; `seconds` is the time certificates are checked
@@ -412,7 +481,7 @@ impl Session {
         let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
         let config = cache.config_for(seconds, alpn).map_err(|_| crate::Error::Policy)?;
         let conn = UnbufferedClientConnection::new(config, name).map_err(|_| crate::Error::Policy)?;
-        let mut session = Self { conn: Some(conn), wire_in: Vec::new(), wire_out: Vec::new(), plain_out: Vec::new(), plain_in: Vec::new(), peer_closed: false, stage: Stage::Handshake, resumed: false, negotiated_alpn: None };
+        let mut session = Self { conn: Some(conn), wire_in: CursorBuf::new(), wire_out: CursorBuf::new(), plain_out: CursorBuf::new(), plain_in: CursorBuf::new(), peer_closed: false, stage: Stage::Handshake, resumed: false, negotiated_alpn: None };
         session.wire_in.try_reserve_exact(WIRE_IN).map_err(|_| crate::Error::Memory)?;
         Ok(session)
     }
@@ -421,7 +490,7 @@ impl Session {
     pub fn poll(&mut self) -> Stage {
         for _ in 0..64 {
             let Some(conn) = self.conn.as_mut() else { break };
-            let UnbufferedStatus { mut discard, state } = conn.process_tls_records(&mut self.wire_in);
+            let UnbufferedStatus { mut discard, state } = conn.process_tls_records(self.wire_in.as_mut_slice());
             let mut more = true;
             match state {
                 Err(error) => {
@@ -440,18 +509,18 @@ impl Session {
                     }
                 }
                 Ok(ConnectionState::EncodeTlsData(mut encode)) => {
-                    let at = self.wire_out.len();
-                    self.wire_out.resize(at + 4096, 0);
-                    match encode.encode(&mut self.wire_out[at..]) {
-                        Ok(n) => self.wire_out.truncate(at + n),
+                    let (at, dst) = self.wire_out.prepare_tail(4096);
+                    match encode.encode(dst) {
+                        Ok(n) => self.wire_out.commit_tail(at, n),
                         Err(EncodeError::InsufficientSize(need)) => {
-                            self.wire_out.resize(at + need.required_size, 0);
-                            match encode.encode(&mut self.wire_out[at..]) {
-                                Ok(n) => self.wire_out.truncate(at + n),
-                                Err(_) => { self.wire_out.truncate(at); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
+                            self.wire_out.commit_tail(at, 0);
+                            let (at, dst) = self.wire_out.prepare_tail(need.required_size);
+                            match encode.encode(dst) {
+                                Ok(n) => self.wire_out.commit_tail(at, n),
+                                Err(_) => { self.wire_out.commit_tail(at, 0); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
                             }
                         }
-                        Err(_) => { self.wire_out.truncate(at); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
+                        Err(_) => { self.wire_out.commit_tail(at, 0); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
                     }
                 }
                 // Encoded bytes wait in `wire_out` for the caller to take.
@@ -467,11 +536,10 @@ impl Session {
                     // Plaintext goes out in records of up to 16 KiB while there's room.
                     if !self.plain_out.is_empty() && self.wire_out.len() < QUEUE {
                         let take = self.plain_out.len().min(16384);
-                        let at = self.wire_out.len();
-                        self.wire_out.resize(at + take + 64, 0);
-                        match write.encrypt(&self.plain_out[..take], &mut self.wire_out[at..]) {
-                            Ok(n) => { self.wire_out.truncate(at + n); self.plain_out.drain(..take); more = true; }
-                            Err(_) => { self.wire_out.truncate(at); drop(write); self.fail(Some(Failure::Application)); return self.stage; }
+                        let (at, dst) = self.wire_out.prepare_tail(take + 64);
+                        match write.encrypt(&self.plain_out.as_slice()[..take], dst) {
+                            Ok(n) => { self.wire_out.commit_tail(at, n); self.plain_out.consume(take); more = true; }
+                            Err(_) => { self.wire_out.commit_tail(at, 0); drop(write); self.fail(Some(Failure::Application)); return self.stage; }
                         }
                     } else if self.peer_closed && discard == 0 {
                         // The site closed and no complete record could be decoded; any
@@ -491,7 +559,7 @@ impl Session {
                     if let Some(proto) = conn.alpn_protocol() { self.negotiated_alpn = Some(proto.to_vec()); }
                 }
             }
-            self.wire_in.drain(..discard);
+            self.wire_in.consume(discard);
             if !more && discard == 0 { break; }
         }
         self.stage
@@ -510,12 +578,7 @@ impl Session {
     }
     /// The site will send nothing more: every byte it sent has been offered.
     pub fn peer_closed(&mut self) { self.peer_closed = true; }
-    pub fn take_wire(&mut self, out: &mut [u8]) -> usize {
-        let n = out.len().min(self.wire_out.len());
-        out[..n].copy_from_slice(&self.wire_out[..n]);
-        self.wire_out.drain(..n);
-        n
-    }
+    pub fn take_wire(&mut self, out: &mut [u8]) -> usize { self.wire_out.read_into(out) }
     pub fn wire_waiting(&self) -> usize { self.wire_out.len() }
     /// Plaintext bytes `send` takes now.
     pub fn send_room(&self) -> usize { QUEUE.saturating_sub(self.plain_out.len()) }
@@ -527,12 +590,7 @@ impl Session {
     /// Plaintext goes out as soon as it's queued; kept for callers that mark the end
     /// of each request.
     pub fn finish_request(&mut self) { self.poll(); }
-    pub fn receive(&mut self, out: &mut [u8]) -> usize {
-        let n = out.len().min(self.plain_in.len());
-        out[..n].copy_from_slice(&self.plain_in[..n]);
-        self.plain_in.drain(..n);
-        n
-    }
+    pub fn receive(&mut self, out: &mut [u8]) -> usize { self.plain_in.read_into(out) }
     /// The application protocol the server chose by ALPN, once the handshake is done.
     pub fn alpn(&self) -> Option<&[u8]> {
         self.conn.as_ref().and_then(|c| c.alpn_protocol()).or(self.negotiated_alpn.as_deref())

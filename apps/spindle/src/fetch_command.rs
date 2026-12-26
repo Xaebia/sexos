@@ -9,6 +9,11 @@ use sex_pdx::web as w;
 enum Phase { Idle, Up, ResolveAsk, ResolveWait, Connect, Opening, TlsStart, TlsWait, Send, FinishRequest, CreateFile, CutFile, Receive, CheckPeer, Store, Close }
 const HEAD_MAX: usize = 16 * 1024;
 const TICK_POLL: u64 = 5;
+/// Active body receive poll interval (1 ms) so smoltcp's 256 KiB RX window never zeroes mid-burst.
+const BODY_TICK_POLL: u64 = 1;
+/// Coalesce received body chunks directly in `files()` up to Spindle's 4 KiB-aligned I/O ceiling
+/// (`244 KiB`) before issuing `fs::WRITE`, cutting `sexfiles` IPCs + inode updates by 4-16x.
+const STORE_CAP: usize = fs::SPINDLE_IO_MAX;
 /// A download that drops part way (a Wi-Fi stall past the flow's timeout, a reset) is
 /// resumed from where it stopped this many times, with `Range` when the server honours it
 /// and from the start when it does not.
@@ -18,7 +23,7 @@ const NO_LENGTH: u64 = u64::MAX;
 pub struct Fetch {
     phase: Phase, seq: u32, sent: bool, to_files: bool, next_at: u64, deadline: u64, host: [u8; 256], host_len: usize, port: u16, address: [u8; 4],
     request: [u8; 2400], request_len: usize, request_sent: usize, path_len: usize, head: [u8; HEAD_MAX], head_len: usize, in_body: bool,
-    written: u64, chunk: usize, fs_seq: u32, peer_done: bool, status: u32, tls: bool,
+    written: u64, staged: usize, net_off: usize, net_rem: usize, flush_close: bool, fs_seq: u32, peer_done: bool, status: u32, tls: bool,
     /// Network's run when the pending call went out, and when it did: a call the old
     /// run took is never answered after a restart, so the download ends instead of waiting.
     net_epoch: u64, sent_at: u64,
@@ -43,7 +48,7 @@ pub struct Fetch {
     /// When `start` ran (ms ticks): the scoreboard's download time.
     started: u64,
 }
-pub static mut FETCH: Fetch = Fetch { phase: Phase::Idle, seq: 0, sent: false, to_files: false, next_at: 0, deadline: 0, host: [0; 256], host_len: 0, port: 80, address: [0; 4], request: [0; 2400], request_len: 0, request_sent: 0, path_len: 0, head: [0; HEAD_MAX], head_len: 0, in_body: false, written: 0, chunk: 0, fs_seq: 0x80_0000, peer_done: false, status: 0, tls: false, net_epoch: 0, sent_at: 0, redirect: [0; 2048], redirect_len: 0, hops: 0, result: None, expected: NO_LENGTH, from: 0, aborted: false, resumes: 0, resume_next: false, chunk_pending: false, again: [0; 2048], again_len: 0, started: 0 };
+pub static mut FETCH: Fetch = Fetch { phase: Phase::Idle, seq: 0, sent: false, to_files: false, next_at: 0, deadline: 0, host: [0; 256], host_len: 0, port: 80, address: [0; 4], request: [0; 2400], request_len: 0, request_sent: 0, path_len: 0, head: [0; HEAD_MAX], head_len: 0, in_body: false, written: 0, staged: 0, net_off: 0, net_rem: 0, flush_close: false, fs_seq: 0x80_0000, peer_done: false, status: 0, tls: false, net_epoch: 0, sent_at: 0, redirect: [0; 2048], redirect_len: 0, hops: 0, result: None, expected: NO_LENGTH, from: 0, aborted: false, resumes: 0, resume_next: false, chunk_pending: false, again: [0; 2048], again_len: 0, started: 0 };
 
 fn net() -> Option<&'static mut [u8]> {
     let view = sex_pdx::memory_region_view(w::CLIENT_SLOT, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE).ok()?;
@@ -102,9 +107,9 @@ fn number(text: &[u8]) -> Option<u64> {
 impl Fetch {
     pub fn busy(&self) -> bool { self.phase != Phase::Idle }
     /// True while `fetch` holds Spindle's shared network region (an in-flight `SLOT_NET`
-    /// call, or received bytes waiting in `net()` for `Phase::Store` to copy to `files()`).
-    pub fn region_in_use(&self) -> bool { (self.sent && !self.to_files) || self.phase == Phase::Store || self.chunk_pending }
-    fn end(&mut self) { self.phase = Phase::Close; self.sent = false; self.to_files = false; }
+    /// call, or received bytes still waiting in `net()` to be copied into `files()`).
+    pub fn region_in_use(&self) -> bool { (self.sent && !self.to_files) || self.net_rem > 0 || self.chunk_pending }
+    fn end(&mut self) { self.phase = Phase::Close; self.sent = false; self.to_files = false; self.staged = 0; self.net_off = 0; self.net_rem = 0; self.flush_close = false; }
     fn fail(&mut self, sb: &mut Scrollback, why: &str) {
         // While resuming, a failed reconnect (Wi-Fi still coming back) is one more try.
         if self.resumes > 0 && self.resumes < MAX_RESUMES && self.written > 0 && !self.resume_next { self.cut_off(sb, why); return; }
@@ -128,6 +133,21 @@ impl Fetch {
         let mut msg = [0u8; 160];
         msg[..t.len].copy_from_slice(&t.buf[..t.len]);
         self.fail(sb, core::str::from_utf8(&msg[..t.len]).unwrap_or("download incomplete"));
+    }
+    /// Copies pending body bytes from `net()` into the coalesced `files()` data buffer up to
+    /// `STORE_CAP`. Returns `Some(true)` when the buffer is full and ready to flush via `Phase::Store`.
+    fn stage_from_net(&mut self, region: &[u8]) -> Option<bool> {
+        let file = files()?;
+        let space = STORE_CAP.saturating_sub(self.staged);
+        let take = self.net_rem.min(space);
+        if take > 0 {
+            file[fs::PATH_BYTES + self.staged..fs::PATH_BYTES + self.staged + take]
+                .copy_from_slice(&region[self.net_off..self.net_off + take]);
+            self.staged += take;
+            self.net_off += take;
+            self.net_rem -= take;
+        }
+        Some(self.staged >= STORE_CAP)
     }
     /// The body is in the file when the peer closed after all of it: what the length said,
     /// or (no length) a clean FIN rather than a reset or timeout.
@@ -182,7 +202,7 @@ impl Fetch {
         for p in parts { self.request[at..at + p.len()].copy_from_slice(p); at += p.len(); }
         self.request[at..at + 2].copy_from_slice(b"\r\n"); at += 2;
         self.request_len = at;
-        self.request_sent = 0; self.head_len = 0; self.in_body = false; self.written = from; self.from = from; self.peer_done = false; self.status = 0;
+        self.request_sent = 0; self.head_len = 0; self.in_body = false; self.written = from; self.staged = 0; self.net_off = 0; self.net_rem = 0; self.flush_close = false; self.from = from; self.peer_done = false; self.status = 0;
         self.aborted = false; self.chunk_pending = false; if from == 0 { self.expected = NO_LENGTH; }
         self.next_at = 0;
         self.deadline = sex_pdx::get_ticks() + 60_000;
@@ -198,8 +218,9 @@ impl Fetch {
     /// Ticks until `FETCH` next needs a turn, or `None` when idle.
     pub fn next_wait_ms(&self, now: u64) -> Option<u64> {
         if self.phase == Phase::Idle { return None; }
-        if self.sent { return Some(4); }
-        Some(self.next_at.saturating_sub(now).clamp(1, 4))
+        let cap = if self.in_body { BODY_TICK_POLL } else { 4 };
+        if self.sent { return Some(cap); }
+        Some(self.next_at.saturating_sub(now).clamp(1, cap))
     }
     /// A call Network or Files took before it restarted (or was hot-swapped) gets no answer:
     /// give up on it (and on one that has gone unanswered far past the download's deadline),
@@ -256,9 +277,7 @@ impl Fetch {
             Phase::Receive => self.net_call(w::RECEIVE, w::REGION_BYTES as u64),
             Phase::CheckPeer => self.net_call(w::STATE, 0),
             Phase::Store => {
-                let Some(file) = files() else { self.phase = Phase::Idle; return true };
-                file[fs::PATH_BYTES..fs::PATH_BYTES + self.chunk].copy_from_slice(&region[..self.chunk]);
-                self.fs_call(fs::WRITE, self.written, self.chunk as u64);
+                self.fs_call(fs::WRITE, self.written, self.staged as u64);
             }
             Phase::Close => self.net_call(w::CLOSE, 0),
             Phase::Idle => {}
@@ -340,13 +359,42 @@ impl Fetch {
                     else { let m = core::str::from_utf8(fs::message(status)).unwrap_or("?"); self.fail(sb, m); }
                 }
                 Phase::CutFile => {
-                    if status == fs::OK { self.phase = if self.chunk_pending { self.chunk_pending = false; Phase::Store } else { Phase::Receive }; } else { let m = core::str::from_utf8(fs::message(status)).unwrap_or("?"); self.fail(sb, m); }
+                    if status == fs::OK {
+                        if self.chunk_pending {
+                            self.chunk_pending = false;
+                            let Some(region) = net() else { self.phase = Phase::Idle; return true };
+                            match self.stage_from_net(region) {
+                                Some(true) => self.phase = Phase::Store,
+                                Some(false) => self.phase = Phase::Receive,
+                                None => self.phase = Phase::Idle,
+                            }
+                        } else {
+                            self.phase = Phase::Receive;
+                        }
+                    } else { let m = core::str::from_utf8(fs::message(status)).unwrap_or("?"); self.fail(sb, m); }
                 }
                 Phase::Store => {
                     if status != fs::OK { let m = core::str::from_utf8(fs::message(status)).unwrap_or("?"); self.fail(sb, m); return true; }
+                    let expected_write = self.staged;
+                    self.staged = 0;
                     self.written += value as u64;
-                    if (value as usize) < self.chunk { self.fail(sb, "disk full"); return true; }
-                    self.phase = Phase::Receive;
+                    if (value as usize) < expected_write { self.fail(sb, "disk full"); return true; }
+                    if self.flush_close {
+                        self.flush_close = false;
+                        if self.in_body && !self.complete() { self.cut_off(sb, if self.aborted { "connection lost" } else { "connection closed early" }); return true; }
+                        self.end();
+                        return true;
+                    }
+                    if self.net_rem > 0 {
+                        let Some(region) = net() else { self.phase = Phase::Idle; return true };
+                        match self.stage_from_net(region) {
+                            Some(true) => self.phase = Phase::Store,
+                            Some(false) => self.phase = Phase::Receive,
+                            None => self.phase = Phase::Idle,
+                        }
+                    } else {
+                        self.phase = Phase::Receive;
+                    }
                 }
                 _ => {}
             }
@@ -410,7 +458,7 @@ impl Fetch {
                 // Bytes can land between the two calls, so a closed peer gets one last read.
                 self.peer_done = matches!(value, w::STATE_PEER_CLOSED | w::STATE_CLOSED);
                 self.aborted |= value == w::STATE_CLOSED;
-                if !self.peer_done { self.next_at = now + TICK_POLL; }
+                if !self.peer_done { self.next_at = now + if self.in_body { BODY_TICK_POLL } else { TICK_POLL }; }
                 self.phase = Phase::Receive;
             }
             Phase::Opening => match value {
@@ -437,6 +485,11 @@ impl Fetch {
             Phase::Receive => {
                 if value == 0 {
                     if self.peer_done {
+                        if self.staged > 0 {
+                            self.flush_close = true;
+                            self.phase = Phase::Store;
+                            return true;
+                        }
                         if self.in_body && !self.complete() { self.cut_off(sb, if self.aborted { "connection lost" } else { "connection closed early" }); return true; }
                         if !self.in_body && self.head_len > 0 { self.fail(sb, "reply cut off in its headers"); return true; }
                         self.end(); return true;
@@ -462,9 +515,14 @@ impl Fetch {
                     bytes -= chunk_start;
                     if bytes == 0 { if self.chunk_pending { self.chunk_pending = false; self.phase = Phase::CutFile; } return true; }
                 }
-                self.chunk = bytes;
+                self.net_off = 0;
+                self.net_rem = bytes;
                 if self.chunk_pending { self.phase = Phase::CutFile; return true; }
-                self.phase = Phase::Store;
+                match self.stage_from_net(region) {
+                    Some(true) => self.phase = Phase::Store,
+                    Some(false) => self.phase = Phase::Receive,
+                    None => self.phase = Phase::Idle,
+                }
             }
             _ => {}
         }
