@@ -956,6 +956,18 @@ impl<'a> Service<'a> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
+    /// Any program with a session here; not PD53's own (the desktop's).
+    pub(super) fn any_client(&self) -> Option<u32> {
+        self.clients.iter().flatten().map(|c| c.pd).find(|&pd| pd != INTERNAL)
+    }
+
+    /// Ends one program's session: its contexts drain for at most EXIT_DRAIN_MS each,
+    /// then pins, binds and the boost go.
+    pub(super) fn close_client(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+        clock: &mut GuardClock, pd: u32, why: &str) {
+        self.close_session(session, bar0, clock, pd, why);
+    }
+
     /// App clients only: PD53's own internal session (Organza) never keeps the GPU
     /// wanted or a release busy (x17 v530: every off refused with holds=1).
     pub(super) fn active_client_count(&self) -> usize {
