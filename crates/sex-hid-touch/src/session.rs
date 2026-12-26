@@ -134,19 +134,29 @@ impl Touchpad {
         self.last_empty = false;
         if !bus.transfer(&[], &mut raw[..n]) { return Err(()); }
         let Some(payload) = hid::input_payload(&raw[..n]) else { self.last_empty = true; return Ok(None) };
-        if let Some(mouse) = touch::decode_mouse(&self.layout, payload) {
-            self.reports += 1;
-            return Ok(Some(Report::Mouse(mouse)));
+        if !self.touch_mode {
+            if let Some(mouse) = touch::decode_mouse(&self.layout, payload) {
+                self.reports += 1;
+                return Ok(Some(Report::Mouse(mouse)));
+            }
         }
         if payload.len() == self.last_len && payload == &self.last[..self.last_len] {
             self.repeats += 1;
             return Ok(None);
         }
-        self.last[..payload.len()].copy_from_slice(payload);
-        self.last_len = payload.len();
-        let frame = touch::decode(&self.layout, payload);
-        if frame.is_some() { self.reports += 1; }
-        Ok(frame.map(Report::Touch))
+        if let Some(frame) = touch::decode(&self.layout, payload) {
+            self.last[..payload.len()].copy_from_slice(payload);
+            self.last_len = payload.len();
+            self.reports += 1;
+            return Ok(Some(Report::Touch(frame)));
+        }
+        if self.touch_mode {
+            if let Some(mouse) = touch::decode_mouse(&self.layout, payload) {
+                self.reports += 1;
+                return Ok(Some(Report::Mouse(mouse)));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads the input register once for PTP touch frames. `Ok(None)`: nothing new. `Err(())`: the bus failed.
@@ -171,7 +181,7 @@ impl Touchpad {
         if !bus.transfer(&cmd[..n], &mut []) { return false; }
         bus.delay_ms(10);
         if self.touch_mode && self.layout.input_mode_report.is_some() {
-            let _ = set_input_mode(bus, &self.hid, &self.layout);
+            return set_input_mode(bus, &self.hid, &self.layout);
         }
         true
     }
@@ -322,5 +332,27 @@ pub(crate) mod tests {
         let t = up(&mut pad);
         assert!(t.sleep(&mut pad));
         assert!(!pad.powered);
+    }
+
+    #[test]
+    fn malformed_report_does_not_corrupt_dedup_cache() {
+        let mut pad = Pad::new();
+        let mut t = up(&mut pad);
+        let valid = report(&[(1, true, 500, 500)], false);
+        pad.push(valid.clone());
+        assert!(t.poll(&mut pad).unwrap().is_some());
+        assert_eq!(t.reports, 1);
+
+        // Interleave a truncated/malformed report and a wrong-ID report.
+        pad.push(vec![1, 0, 0]);
+        assert_eq!(t.poll(&mut pad), Ok(None));
+        pad.push(vec![9, 0, 0, 0, 0]);
+        assert_eq!(t.poll(&mut pad), Ok(None));
+
+        // Repeating the previous valid frame must still be deduplicated.
+        pad.push(valid);
+        assert_eq!(t.poll(&mut pad), Ok(None));
+        assert_eq!(t.reports, 1);
+        assert_eq!(t.repeats, 1);
     }
 }

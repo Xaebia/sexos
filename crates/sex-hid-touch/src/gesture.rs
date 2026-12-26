@@ -318,7 +318,7 @@ impl Recognizer {
                     self.acc.1 = 0;
                 }
                 self.acc.1 = self.acc.1.saturating_add(dy);
-                let step = self.config.scroll_step;
+                let step = self.config.scroll_step.max(1);
                 let steps = (self.acc.1 / step).clamp(-127, 127);
                 if steps != 0 {
                     self.acc.1 -= steps * step;
