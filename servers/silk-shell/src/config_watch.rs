@@ -29,7 +29,7 @@ struct Watch {
     target: u64,
     asked: Asked,
     asked_at: u64,
-    last_poll: u64,
+    last_poll: Option<u64>,
     queue: [(u16, i32); QUEUE],
     queued: usize,
     /// The look from settings still has to reach Display.
@@ -64,7 +64,7 @@ struct Watch {
 }
 
 static mut WATCH: Watch = Watch {
-    copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: 0,
+    copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: None,
     queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_prev: 0,
     zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
     walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
@@ -118,6 +118,13 @@ fn ask(w: &mut Watch, asked: Asked, verb: u8, key: u16, arg1: u64) {
     if status == 0 { w.asked = asked; w.asked_at = sex_pdx::get_ticks(); }
 }
 
+const fn poll_due(last_poll: Option<u64>, now: u64) -> bool {
+    match last_poll {
+        None => true,
+        Some(last) => now.saturating_sub(last) >= POLL_TICKS,
+    }
+}
+
 /// Called each time the Shell wakes. Sends at most one request.
 pub fn poll() {
     let w = watch();
@@ -151,8 +158,8 @@ pub fn poll() {
         ask(w, Asked::Present, c::PRESENT, w.present_owed.trailing_zeros() as u16, 0);
         return;
     }
-    if now.saturating_sub(w.last_poll) < POLL_TICKS { return; }
-    w.last_poll = now;
+    if !poll_due(w.last_poll, now) { return; }
+    w.last_poll = Some(now);
     ask(w, Asked::Generation, c::GENERATION, 0, 0);
 }
 
@@ -222,7 +229,7 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             if w.queued > 0 { w.queue.copy_within(1..w.queued, 0); w.queued -= 1; }
             if r.status == c::OK { let _ = w.copy.set(r.key, r.value); }
             // The change came from here; the next poll picks up its generation.
-            w.last_poll = 0;
+            w.last_poll = None;
         }
         _ => {}
     }

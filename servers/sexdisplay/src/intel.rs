@@ -106,6 +106,11 @@ pub fn rc6_watch(now: u64) {
         bar.read(rc6::FORCEWAKE_ACK_GT), bar.read(rc6::FORCEWAKE_ACK_RENDER), bar.read(0x0d88), bar.read(0x0d48), bar.read(rc6::RC_STATE), bar.read(rc6::PG_ENABLE));
 }
 
+/// Only spend 250 ms measuring the live pipe refresh during boot `report()`
+/// when native takeover or GPU acceleration is enabled and consumes
+/// `PANEL.measured_mhz`.
+const fn should_measure_boot_refresh() -> bool { TAKEOVER || GPU_ACCEL }
+
 pub fn report() -> bool {
     let id = match sex_pdx::device_identity(df::INTEL_SLOT) {
         Ok(id) => id,
@@ -137,7 +142,7 @@ pub fn report() -> bool {
         let port = r.port.unwrap_or(u32::MAX);
         if port == 0 && r.mode_select == regs::FUNC_MODE_DP_SST { edp = Some(0); }
         let f0 = bar.read(regs::pipe(p, regs::FRMCOUNT));
-        let refresh_mhz = measure_refresh(&mut bar, p);
+        let refresh_mhz = if should_measure_boot_refresh() { measure_refresh(&mut bar, p) } else { 0 };
         sex_pdx::serial_record!("[display.intel.pipe] pipe={} port={} mode={} bpc={} h={},{},{},{} v={},{},{},{} src={}x{} plane={} linear_xrgb={} stride={} size={}x{} surf={:#x} psr={} psr2={} frame={} refresh_mhz={}",
             (b'A' + p as u8) as char, regs::port_name(port), mode_name(r.mode_select), r.bpc,
             r.h[0], r.h[1], r.h[2], r.h[3], r.v[0], r.v[1], r.v[2], r.v[3], r.src_w, r.src_h,
