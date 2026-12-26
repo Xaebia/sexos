@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * Stage N2 end-to-end Vulkan 1.3 compute check for Mesa NVK on SexOS:
- * public Vulkan API -> unmodified Mesa 25.0.3 NVK + NAK SM86 compiler ->
+ * public Vulkan API -> unmodified Mesa 26.3.3 NVK + NAK SM86 compiler ->
  * SexOS nvkmd winsys -> PDX v3 GPU service (PD 53) -> RTX 3070 Laptop.
  *
  * Compiles an embedded GLSL-450/SPIR-V 1.0 compute shader

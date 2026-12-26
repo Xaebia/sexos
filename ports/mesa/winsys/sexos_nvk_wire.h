@@ -30,6 +30,8 @@
 #define SEXOS_NVK3_VRAM_USED   13u
 #define SEXOS_NVK3_TELEMETRY   14u
 #define SEXOS_NVK3_RESET       15u
+/* KICK without an answer: only with SEXOS_NVK3_STATUS_QUIET_KICK. */
+#define SEXOS_NVK3_KICK_QUIET  16u
 /* RESET's one argument ("RESETF"), so no stray word ends the service. */
 #define SEXOS_NVK3_RESET_FORCED UINT64_C(0x524553455446)
 

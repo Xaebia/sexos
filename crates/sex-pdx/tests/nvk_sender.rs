@@ -5,7 +5,7 @@
 use sex_pdx::app_catalog::{App, INCARNATIONS};
 use sex_pdx::nvidia_gpu::v3::{pd_may, sender_may, Call};
 
-fn every_call() -> [Call; 16] {
+fn every_call() -> [Call; 17] {
     [
         Call::Open,
         Call::Close { epoch: 1 },
@@ -13,6 +13,7 @@ fn every_call() -> [Call; 16] {
         Call::CtxPage { context: 1, which: 0 },
         Call::CtxDestroy { context: 1 },
         Call::Kick { context: 1 },
+        Call::KickQuiet { context: 1 },
         Call::WaitPoint { context: 1, point: 1 },
         Call::MemPin { epoch: 1, address: 0x1000, pages: 1 },
         Call::MemUnpin { epoch: 1, object: 1 },

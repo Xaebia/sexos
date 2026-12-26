@@ -16,13 +16,27 @@
 #define CALL_TIMEOUT_MS 4000u
 /* A held WaitPoint may legitimately take the service's own bound to answer. */
 #define WAIT_TIMEOUT_MS 10000u
-/* How long a wait watches a live status page before it asks the service. */
+/* How long a wait with late input watches a live status page before it asks the
+ * service. */
 #define WATCH_MS 1000u
+/* Rounds of 64 looks before the service is asked, about 25 us: a short batch is
+ * done by then. A longer watch takes the core from the program's other threads. */
+#define WATCH_ROUNDS 8u
+/* With late input the watch goes on, because it also copies the input samples.
+ * It keeps the core for about 0.2 ms, then yields between rounds. */
+#define KEEP_CORE_ROUNDS 64u
 #define MAX_CONTEXTS 16u
+/* Quiet kicks the service may still owe a look before one waits for it, so a fast
+ * program cannot fill the service's inbox. */
+#define QUIET_KICKS 8u
 
 struct context_row {
    const struct sexos_nvk3_status *status;
+   const uint64_t *done; /* the program's own done word, or NULL */
    uint64_t token, id;
+   const struct sexos_nvk3_ring *ring;
+   bool waits; /* a bind context: its caller waits for the result anyway */
+   uint32_t quiet, quiet_tail; /* quiet kicks not seen taken, the last one's tail */
 };
 
 struct client {
@@ -71,6 +85,33 @@ device_name(uint16_t device)
    }
 }
 
+/* Device facts 17-20 (servers/sexgpu-nv/src/nvk_device_info.rs, zcull_words). A
+ * service without them answers 0. It answers all four or none, and it has
+ * checked them against what Mesa's nil_zcull_new divides by. */
+static void
+read_zcull(uint64_t epoch, struct sexos_nvk_device_facts *facts)
+{
+   uint64_t w[4];
+   for (unsigned i = 0; i < 4; i++) {
+      const uint64_t selector = 17 + i;
+      if (sexos_nvk_platform_call(SEXOS_NVK_INFO_OPCODE, SEXOS_NVK_INFO_VERSION, selector, epoch,
+                                  CALL_TIMEOUT_MS, &w[i]) != SEXOS_NVK_PLATFORM_OK ||
+          w[i] >> 48 != (SEXOS_NVK_INFO_TAG | selector))
+         return;
+   }
+   facts->zcull.width_align = (uint16_t)w[0];
+   facts->zcull.height_align = (uint16_t)(w[0] >> 16);
+   facts->zcull.subregion_count = (uint16_t)(w[0] >> 32);
+   facts->zcull.pixel_squares_by_aliquots = w[1] & 0xffffff;
+   facts->zcull.aliquot_total = (w[1] >> 24) & 0xffffff;
+   facts->zcull.region_byte_multiplier = (uint16_t)w[2];
+   facts->zcull.region_header_size = (uint16_t)(w[2] >> 16);
+   facts->zcull.subregion_header_size = (uint16_t)(w[2] >> 32);
+   facts->zcull.subregion_width_align = (uint16_t)w[3];
+   facts->zcull.subregion_height_align = (uint16_t)(w[3] >> 16);
+   facts->has_zcull = true;
+}
+
 static bool
 read_facts(uint64_t epoch, struct sexos_nvk_device_facts *facts)
 {
@@ -110,6 +151,7 @@ read_facts(uint64_t epoch, struct sexos_nvk_device_facts *facts)
       snprintf(facts->device_name, sizeof(facts->device_name), "%s", name);
    else
       snprintf(facts->device_name, sizeof(facts->device_name), "NVIDIA GPU (%04x)", d.device);
+   read_zcull(epoch, facts);
    return true;
 }
 
@@ -183,7 +225,9 @@ pdx_ctx_create(void *user, uint32_t engines, struct sexos_nvk3_ring **ring,
       call(SEXOS_NVK3_CTX_DESTROY, token, 0, CALL_TIMEOUT_MS, NULL);
       return s;
    }
-   *row = (struct context_row){ .status = st, .token = token, .id = st->context };
+   *row = (struct context_row){ .status = st, .token = token, .id = st->context,
+                                  .ring = (const void *)(uintptr_t)ring_va,
+                                  .waits = engines & SEXOS_NVK3_ENGINE_BIND };
    *ring = (void *)(uintptr_t)ring_va;
    *status = st;
    return SEXOS_NVK_OK;
@@ -209,11 +253,41 @@ pdx_ctx_destroy(void *user, const struct sexos_nvk3_status *status)
 }
 
 static void
-pdx_kick(void *user, const struct sexos_nvk3_status *status)
+pdx_ctx_done(void *user, const struct sexos_nvk3_status *status, const uint64_t *done)
 {
    struct context_row *row = row_of_status(user, status);
    if (row)
-      call(SEXOS_NVK3_KICK, row->token, 0, CALL_TIMEOUT_MS, NULL);
+      row->done = done;
+}
+
+static bool
+passed(const struct context_row *row, uint64_t point)
+{
+   return sexos_nvk3_load64(&row->status->completed) >= point ||
+          (row->done && sexos_nvk3_load64(row->done) >= point);
+}
+
+static void
+pdx_kick(void *user, const struct sexos_nvk3_status *status)
+{
+   struct context_row *row = row_of_status(user, status);
+   if (!row)
+      return;
+   if (!row->waits && (sexos_nvk3_load32(&status->flags) & SEXOS_NVK3_STATUS_QUIET_KICK)) {
+      if ((int32_t)(sexos_nvk3_load32(&status->head) - row->quiet_tail) >= 0)
+         row->quiet = 0;
+      if (row->quiet < QUIET_KICKS) {
+         const struct sexos_nvk3_call c = sexos_nvk3_call(SEXOS_NVK3_KICK_QUIET, row->token, 0);
+         const uint32_t tail = sexos_nvk3_load32(&row->ring->tail);
+         if (sexos_nvk_platform_post(c.opcode, c.args[0], c.args[1], c.args[2])) {
+            row->quiet++;
+            row->quiet_tail = tail;
+            return;
+         }
+      }
+      row->quiet = 0;
+   }
+   call(SEXOS_NVK3_KICK, row->token, 0, CALL_TIMEOUT_MS, NULL);
 }
 
 static enum sexos_nvk_wait
@@ -229,18 +303,19 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
       return SEXOS_NVK_WAIT_LOST;
    if (sexos_nvk3_load32(&row->status->lost))
       return SEXOS_NVK_WAIT_LOST;
-   if (sexos_nvk3_load64(&row->status->completed) >= point)
+   if (passed(row, point))
       return SEXOS_NVK_WAIT_DONE;
    if (timeout_ns == 0)
       return SEXOS_NVK_WAIT_TIMEOUT;
-   /* A live status page shows the point by itself. Watching it takes no call and
-    * no lock, so this program's other threads can submit meanwhile. */
+   /* A live status page shows the point by itself, so a short batch costs no call.
+    * After that a held call sleeps until the point is done. */
    if (sexos_nvk3_load32(&row->status->flags) & SEXOS_NVK3_STATUS_LIVE) {
       const uint64_t start = sexos_nvk_platform_now_ms();
       uint64_t waited;
+      uint32_t rounds = 0;
       while ((waited = sexos_nvk_platform_now_ms() - start) < WATCH_MS) {
          for (unsigned i = 0; i < 64; i++) {
-            if (sexos_nvk3_load64(&row->status->completed) >= point)
+            if (passed(row, point))
                return SEXOS_NVK_WAIT_DONE;
             if (sexos_nvk3_load32(&row->status->lost))
                return SEXOS_NVK_WAIT_LOST;
@@ -249,7 +324,11 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
          if (waited * UINT64_C(1000000) >= timeout_ns)
             return SEXOS_NVK_WAIT_TIMEOUT;
          sexos_nvk_late_pump();
-         sexos_nvk_platform_yield();
+         rounds++;
+         if (!row->done && rounds >= WATCH_ROUNDS && !sexos_nvk_late_attached())
+            break;
+         if (rounds > (row->done ? WATCH_ROUNDS : KEEP_CORE_ROUNDS))
+            sexos_nvk_platform_yield();
       }
    }
    /* One held call; the back end re-checks its own deadline and asks again. */
@@ -361,6 +440,7 @@ static const struct sexos_nvk_service pdx_service = {
    .wait_point = pdx_wait_point,
    .kick = pdx_kick,
    .yield = pdx_yield,
+   .ctx_done = pdx_ctx_done,
    .gpu_timestamp = pdx_gpu_timestamp,
    .vram_alloc = pdx_vram_alloc,
    .vram_free = pdx_vram_free,

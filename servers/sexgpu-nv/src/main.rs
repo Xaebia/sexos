@@ -440,7 +440,8 @@ fn reply_or_reject(message: sex_pdx::PdxMessage) {
         }
         return;
     }
-    if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0 {
+    if message.type_id == sex_pdx::power::OP_DEVICE_SLEEP && message.caller_pd == 0
+        || !n::v3::wants_answer(message.type_id, message.arg0) {
         return;
     }
     // Kept for the next GSP session's boost; this loop cannot reach GSP-RM.
@@ -1642,7 +1643,9 @@ fn serve_until_release(
                         last_clients = count;
                         reset::report_client_holds(count);
                     }
-                    let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                    if n::v3::wants_answer(m.type_id, m.arg0) {
+                        let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                    }
                     clocks.tick(session, bar0, &mut Tsc);
                 } else {
                     reply_or_reject(m);

@@ -63,4 +63,7 @@ void sexos_nvk_late_attach_from(const struct sexos_nvk_late_page *source,
  * it all the time, a program may too. */
 void sexos_nvk_late_pump(void);
 
+/* Whether a mirror is attached, so that somebody needs the copies. */
+bool sexos_nvk_late_attached(void);
+
 #endif

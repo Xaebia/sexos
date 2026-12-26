@@ -1146,7 +1146,7 @@ impl<'a> Service<'a> {
         }
         let is_client = self.client_idx(m.caller_pd).is_some();
         let mine = |epoch: u64| is_client && epoch == self.epoch;
-        if self.dead && is_client && matches!(call, v3::Call::CtxCreate { .. } | v3::Call::Kick { .. }
+        if self.dead && is_client && matches!(call, v3::Call::CtxCreate { .. } | v3::Call::Kick { .. } | v3::Call::KickQuiet { .. }
             | v3::Call::WaitPoint { .. } | v3::Call::VramAlloc { .. } | v3::Call::MemPin { .. })
         {
             return v3::LOST;
@@ -1250,7 +1250,7 @@ impl<'a> Service<'a> {
                 self.destroy_context(session, bar0, clock, k, c);
                 0
             }
-            v3::Call::Kick { context } => {
+            v3::Call::Kick { context } | v3::Call::KickQuiet { context } => {
                 let Some((_, c)) = self.context_for(&m, context) else {
                     return v3::STALE;
                 };
@@ -1389,7 +1389,7 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
             addr_of_mut!((*s).epoch).write_volatile(self.epoch);
             addr_of_mut!((*s).context).write_volatile(token);
-            addr_of_mut!((*s).reserved).write_volatile(ring::STATUS_CACHED_BINDS | if self.live { ring::STATUS_LIVE } else { 0 });
+            addr_of_mut!((*s).reserved).write_volatile(ring::STATUS_CACHED_BINDS | ring::STATUS_QUIET_KICK | if self.live { ring::STATUS_LIVE } else { 0 });
             addr_of_mut!((*s).release_va).write_volatile(release_va);
         }
         use sex_pdx::app_lifecycle as life;
@@ -1690,6 +1690,7 @@ impl<'a> Service<'a> {
         caller_pd: u32,
         slot: usize,
     ) -> u64 {
+        let began = super::rdtsc();
         if let Err(error) = lane_events(session, bar0, clock, self.slot) {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
@@ -1743,7 +1744,6 @@ impl<'a> Service<'a> {
                 }
             }
         }
-        let began = super::rdtsc();
         let (drained, any_published) = self.drain_slot(session, bar0, clock, caller_pd, slot);
         self.time_kick_tsc += super::rdtsc().wrapping_sub(began);
         self.kick_count = self.kick_count.wrapping_add(1);
@@ -2246,6 +2246,7 @@ pub(super) fn serve_lanes(
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             if m.type_id == v3::OP {
+                let answer = v3::wants_answer(m.type_id, m.arg0);
                 let value = match lane_for(lanes, &m) {
                     Some(i) => match lanes[i].as_mut() {
                         Some(service) => service.handle(session, bar0, clock, m),
@@ -2256,7 +2257,9 @@ pub(super) fn serve_lanes(
                         v3::BUSY
                     }
                 };
-                let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                if answer {
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                }
             } else if m.type_id == life::OP_APP_EXIT
                 && m.caller_pd == 0
                 && m.arg2 == life::EXIT_WATCHED
@@ -2309,7 +2312,9 @@ pub(super) fn serve(
             }
             if m.type_id == v3::OP {
                 let value = service.handle(session, bar0, clock, m);
-                let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                if v3::wants_answer(m.type_id, m.arg0) {
+                    let _ = sex_pdx::pdx_reply(m.caller_pd, value);
+                }
             } else if m.type_id == life::OP_APP_EXIT
                 && m.caller_pd == 0
                 && m.arg2 == life::EXIT_WATCHED

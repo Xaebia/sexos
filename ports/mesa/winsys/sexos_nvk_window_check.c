@@ -2,7 +2,7 @@
 /*
  * Stage N4 live Vulkan 1.3 3D Silk Shell window demo for Mesa NVK on SexOS:
  * renders an animated spinning RGB triangle on the RTX 3070 (C797 3D engine via
- * unmodified Mesa 25.0.3 NVK + NAK SM86) and presents each frame into a real
+ * unmodified Mesa 26.3.3 NVK + NAK SM86) and presents each frame into a real
  * Silk Shell desktop window via sexos_nvk_window_* (sex_app::Window).
  * Exit: 0 pass, 10 no GPU offered, other values name the failing step.
  */
