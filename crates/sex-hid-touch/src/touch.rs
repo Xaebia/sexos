@@ -19,7 +19,9 @@ pub struct Frame {
     pub button: bool,
 }
 impl Frame {
-    pub fn down(&self) -> impl Iterator<Item = &Contact> { self.contacts[..self.count].iter().filter(|c| c.down) }
+    pub fn down(&self) -> impl Iterator<Item = &Contact> {
+        self.contacts[..self.count.min(self.contacts.len())].iter().filter(|c| c.down)
+    }
     pub fn fingers(&self) -> usize { self.down().count() }
 }
 
@@ -39,6 +41,16 @@ pub fn extent(l: &Layout) -> (i32, i32) {
     (x, y)
 }
 
+fn clamp_field(v: i32, f: &d::Field) -> Option<i32> {
+    if f.logical_min > f.logical_max {
+        return None;
+    }
+    if f.logical_min == 0 && f.logical_max == 0 {
+        return Some(v);
+    }
+    Some(v.clamp(f.logical_min, f.logical_max))
+}
+
 /// Decodes a report (as read, report id first when the layout uses ids). Hybrid pads
 /// send one finger per report: then `count` is the slots this report carries.
 pub fn decode(l: &Layout, raw: &[u8]) -> Option<Frame> {
@@ -50,10 +62,16 @@ pub fn decode(l: &Layout, raw: &[u8]) -> Option<Frame> {
         if l.touch_report.is_none() { return None; }
         raw
     };
+    if report.is_empty() { return None; }
     let mut f = Frame::default();
-    let reported = l.field(d::PAGE_DIGITIZER, d::USAGE_CONTACT_COUNT).and_then(|c| d::value(c, report)).map(|v| v.max(0) as usize);
     let slots = (l.fingers as usize).min(d::MAX_FINGERS);
-    let mut n = reported.map_or(slots, |c| c.min(slots));
+    let mut n = if let Some(cc) = l.field(d::PAGE_DIGITIZER, d::USAGE_CONTACT_COUNT) {
+        let count = d::value(cc, report)?;
+        if count < 0 { return None; }
+        (count as usize).min(slots)
+    } else {
+        slots
+    };
     // Hybrid single-slot pads send Contact Count = 0 on continuation packets while tip is down.
     if n == 0 && slots == 1 {
         let tip0 = l.finger_field(0, d::PAGE_DIGITIZER, d::USAGE_TIP_SWITCH)
@@ -65,10 +83,14 @@ pub fn decode(l: &Layout, raw: &[u8]) -> Option<Frame> {
         let get = |page, usage| l.finger_field(i8, page, usage).and_then(|fd| d::value(fd, report));
         let tip = get(d::PAGE_DIGITIZER, d::USAGE_TIP_SWITCH).unwrap_or(0) != 0;
         let confident = get(d::PAGE_DIGITIZER, d::USAGE_CONFIDENCE).map_or(true, |v| v != 0);
+        let fx = l.finger_field(i8, d::PAGE_DESKTOP, d::USAGE_X)?;
+        let fy = l.finger_field(i8, d::PAGE_DESKTOP, d::USAGE_Y)?;
+        let x = clamp_field(d::value(fx, report)?, fx)?;
+        let y = clamp_field(d::value(fy, report)?, fy)?;
         f.contacts[i] = Contact {
-            id: get(d::PAGE_DIGITIZER, d::USAGE_CONTACT_ID).unwrap_or(i as i32) as u8,
-            x: get(d::PAGE_DESKTOP, d::USAGE_X)?,
-            y: get(d::PAGE_DESKTOP, d::USAGE_Y)?,
+            id: get(d::PAGE_DIGITIZER, d::USAGE_CONTACT_ID).unwrap_or(i as i32).clamp(0, u8::MAX as i32) as u8,
+            x,
+            y,
             down: tip && confident,
         };
     }
@@ -87,9 +109,14 @@ pub fn decode_mouse(l: &Layout, raw: &[u8]) -> Option<MouseReport> {
         if l.mouse_report.is_none() { return None; }
         raw
     };
-    let dx = l.mouse_field(d::PAGE_DESKTOP, d::USAGE_X).and_then(|f| d::value(f, report)).unwrap_or(0);
-    let dy = l.mouse_field(d::PAGE_DESKTOP, d::USAGE_Y).and_then(|f| d::value(f, report)).unwrap_or(0);
-    let wheel = l.mouse_field(d::PAGE_DESKTOP, d::USAGE_WHEEL).and_then(|f| d::value(f, report)).unwrap_or(0);
+    if report.is_empty() { return None; }
+    let read_opt = |usage| -> Option<i32> {
+        let Some(fd) = l.mouse_field(d::PAGE_DESKTOP, usage) else { return Some(0); };
+        clamp_field(d::value(fd, report)?, fd)
+    };
+    let dx = read_opt(d::USAGE_X)?;
+    let dy = read_opt(d::USAGE_Y)?;
+    let wheel = read_opt(d::USAGE_WHEEL)?;
     let mut buttons = 0u8;
     for b in 0..3u8 {
         if l.mouse_field(d::PAGE_BUTTON, (b + 1) as u16).and_then(|f| d::value(f, report)).unwrap_or(0) != 0 {
@@ -144,5 +171,37 @@ pub(crate) mod tests {
         let l = parse(&ptp_descriptor()).unwrap();
         assert!(l.uses_report_ids);
         assert!(decode(&l, &[]).is_none());
+    }
+
+    #[test]
+    fn out_of_range_xy_clamped_and_corrupt_counts_or_bounds_never_panic() {
+        let l = parse(&ptp_descriptor()).unwrap();
+        // X=4095 > 3000, Y=2500 > 2000 must clamp to logical bounds.
+        let f = decode(&l, &report(&[(1, true, 4095, 2500)], false)).unwrap();
+        assert_eq!((f.contacts[0].x, f.contacts[0].y), (3000, 2000));
+
+        // Contact count exceeding MAX_FINGERS / slots clamps cleanly to available slots (2).
+        let mut r = report(&[(1, true, 100, 200), (2, true, 300, 400)], false);
+        r[1 + 10] = 99; // Contact count = 99
+        let f = decode(&l, &r).unwrap();
+        assert_eq!(f.count, 2);
+
+        // Truncated report missing Contact Count must return None (not fabricate slots).
+        assert!(decode(&l, &r[..10]).is_none());
+
+        // Frame::down() with out-of-bounds count must never panic.
+        let mut bad_frame = Frame::default();
+        bad_frame.count = 100;
+        assert_eq!(bad_frame.fingers(), 0);
+
+        // Inverted Field logical_min > logical_max must not panic in clamp().
+        let mut bad_layout = l.clone();
+        for fld in &mut bad_layout.fields[..bad_layout.count] {
+            if fld.page == d::PAGE_DESKTOP && fld.usage == d::USAGE_X {
+                fld.logical_min = 500;
+                fld.logical_max = 10;
+            }
+        }
+        assert!(decode(&bad_layout, &report(&[(1, true, 100, 100)], false)).is_none());
     }
 }

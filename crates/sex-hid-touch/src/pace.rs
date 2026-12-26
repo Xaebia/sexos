@@ -83,7 +83,7 @@ impl Pace {
     }
 
     pub fn line(edge: bool, now: u64) -> Self {
-        Self { mode: Mode::Line { edge }, next: now + CHECK_TICKS, ..Self::polling() }
+        Self { mode: Mode::Line { edge }, next: now.saturating_add(CHECK_TICKS), ..Self::polling() }
     }
 
     /// Whether to read now. `fired`: the line's bit was taken since the last call.
@@ -109,7 +109,7 @@ impl Pace {
         if let Read::Report { touch: true } = read { self.last_touch = now; }
         match self.mode {
             Mode::Poll => {
-                self.next = now + if now.saturating_sub(self.last_touch) < IDLE_AFTER { ACTIVE_TICKS } else { IDLE_TICKS };
+                self.next = now.saturating_add(if now.saturating_sub(self.last_touch) < IDLE_AFTER { ACTIVE_TICKS } else { IDLE_TICKS });
                 Next::Done
             }
             Mode::Line { edge } if self.on_irq => {
@@ -135,7 +135,7 @@ impl Pace {
                     self.silent_checks = 0;
                 }
                 self.fired_since_check = false;
-                self.next = now + CHECK_TICKS;
+                self.next = now.saturating_add(CHECK_TICKS);
                 if self.silent_checks >= SILENT_AFTER { return self.fall_back(now, "line_silent"); }
                 Next::Done
             }
