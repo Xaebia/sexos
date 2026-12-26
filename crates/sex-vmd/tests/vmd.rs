@@ -227,3 +227,78 @@ fn vmd_vectors_skip_vector_0_and_run_out() {
     assert_eq!(Vectors::new(1).free(), 0, "a table with only vector 0 gives children nothing");
     assert_eq!(Vectors::new(4096).free(), 255);
 }
+
+#[test]
+fn rejects_overflowing_windows_and_sub_mib_bridge_overrun() {
+    let mut out = [Device::default(); 16];
+    let overflow = Window { base: u64::MAX - 0xFFF, length: 0x2000 };
+    let ok_win = Window { base: 0x8200_0000, length: 32 << 20 };
+    assert_eq!(configure(&mut laptop(), 0, 32, overflow, ok_win, &mut out), Err(Error::InvalidWindow));
+    assert_eq!(configure(&mut laptop(), 0, 32, ok_win, overflow, &mut out), Err(Error::InvalidWindow));
+
+    // A 512 KiB MEMBAR1 fits a 16 KiB NVMe BAR, but the bridge's 1 MiB window would
+    // run 512 KiB past MEMBAR1's end: must fail with OutOfMemory, not overflow MEMBAR1.
+    let sub_mib = Window { base: 0x8200_0000, length: 512 * 1024 };
+    let no_pref = Window { base: 0x40_0000_0000, length: 0x2000 };
+    assert!(matches!(configure(&mut laptop(), 0, 32, sub_mib, no_pref, &mut out), Err(Error::OutOfMemory { .. })));
+}
+
+#[test]
+fn hostile_bar5_wide_and_dead_bus_probe_never_corrupt_or_allocate_fake_bars() {
+    struct Hostile {
+        /// Reads of BAR0 probe return all ones (dead bus mid-probe).
+        dead_probe: bool,
+        probed_bar0: bool,
+        cis_written: bool,
+        regs: [u32; 64],
+    }
+    impl ConfigSpace for Hostile {
+        fn read(&mut self, bus: u8, dev: u8, func: u8, offset: u16) -> u32 {
+            if (bus, dev, func) != (0, 0, 0) { return u32::MAX; }
+            if offset == 0x10 && self.dead_probe && self.probed_bar0 { return u32::MAX; }
+            self.regs[(offset / 4) as usize]
+        }
+        fn write(&mut self, bus: u8, dev: u8, func: u8, offset: u16, value: u32) {
+            if (bus, dev, func) != (0, 0, 0) { return; }
+            if offset == 0x28 { self.cis_written = true; }
+            if offset == 0x10 && value == u32::MAX { self.probed_bar0 = true; }
+            self.regs[(offset / 4) as usize] = value;
+        }
+    }
+    let mut h = Hostile { dead_probe: true, probed_bar0: false, cis_written: false, regs: [0; 64] };
+    h.regs[0] = 0xa80a_144d;
+    h.regs[2] = NVME << 8;
+    h.regs[4] = 0x0; // 32-bit BAR0 that dies on probe
+    h.regs[9] = 0x4; // BAR5 claiming 64-bit wide (would touch 0x28 CIS pointer!)
+    let mut out = [Device::default(); 8];
+    let n = configure(&mut h, 0, 4, Window { base: 0x8200_0000, length: 16 << 20 }, Window { base: 0x40_0000_0000, length: 16 << 20 }, &mut out).unwrap();
+    assert_eq!(n, 1);
+    assert!(!h.cis_written, "64-bit BAR in slot 5 must never touch offset 0x28");
+    assert_eq!(out[0].bars().len(), 0, "dead-bus BAR probe must not allocate a fake 16-byte BAR");
+
+    // Device::bars() clamps out-of-range bar_count safely without panicking.
+    let mut bad_dev = Device::default();
+    bad_dev.bar_count = 99;
+    assert_eq!(bad_dev.bars().len(), 6);
+}
+
+#[test]
+fn excessive_bridge_nesting_is_bounded_without_stack_overflow() {
+    struct DeepChain;
+    impl ConfigSpace for DeepChain {
+        fn read(&mut self, _bus: u8, dev: u8, func: u8, offset: u16) -> u32 {
+            if dev != 0 || func != 0 { return u32::MAX; }
+            match offset {
+                0x00 => 0x9a09_8086,
+                0x04 => 0x0010_0000,
+                0x08 => BRIDGE << 8,
+                0x0C => 1 << 16, // Type 1 bridge on every bus
+                _ => 0,
+            }
+        }
+        fn write(&mut self, _bus: u8, _dev: u8, _func: u8, _offset: u16, _value: u32) {}
+    }
+    let mut out = [Device::default(); 64];
+    let res = configure(&mut DeepChain, 0, 256, Window { base: 0x8200_0000, length: 32 << 20 }, Window { base: 0x40_0000_0000, length: 32 << 20 }, &mut out);
+    assert_eq!(res, Err(Error::OutOfBuses));
+}

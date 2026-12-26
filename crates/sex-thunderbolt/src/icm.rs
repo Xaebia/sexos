@@ -10,7 +10,7 @@
 
 use crate::frame::{self, Words, PDF_ERROR, PDF_ICM_COMMAND, PDF_ICM_EVENT, PDF_ICM_RESPONSE, PDF_READ};
 use crate::regs::{self, FRAME_SIZE};
-use crate::ring::{Layout, Ring};
+use crate::ring::{Layout, Ring, SLOTS};
 use crate::Nhi;
 
 /// Commands.
@@ -48,6 +48,8 @@ pub const ROOT_RETRY_US: u64 = 50_000;
 pub const ROOT_TRIES: u8 = 50;
 /// Devices tracked at once (a dock chain is at most 6 deep, 2 ports).
 pub const MAX_DEVICES: usize = 16;
+/// Maximum RX frames drained in a single [`Manager::poll`] call (prevents starvation/hangs).
+pub const MAX_POLL_FRAMES: usize = SLOTS as usize * 4;
 
 pub fn header(code: u8, flags: u8, packet: u8, total: u8) -> u32 {
     code as u32 | (flags as u32) << 8 | (packet as u32) << 16 | (total as u32) << 24
@@ -97,11 +99,13 @@ impl Device {
     /// Linux `__icm_tr_device_connected`.
     pub fn parse(w: &Words) -> Option<Device> {
         if w.len < 8 { return None; }
+        let route = (w.word(5) as u64) << 32 | w.word(6) as u64;
+        if route == 0 { return None; }
         let f = flags(w);
         let link_info = (w.word(7) >> 16) as u16;
         Some(Device {
             uuid: uuid_of(w, 1),
-            route: (w.word(5) as u64) << 32 | w.word(6) as u64,
+            route,
             connection_id: w.word(7) as u8,
             security: Security::of((f >> 3) & 3),
             authorized: link_info & LINK_INFO_APPROVED != 0,
@@ -250,6 +254,7 @@ impl Manager {
 
     fn command(&mut self, n: &mut impl Nhi, words: &[u32], timeout: u64, route: u64, now: u64) {
         let mut w = [0u32; 8];
+        if words.is_empty() || words.len() > w.len() { return; }
         w[..words.len()].copy_from_slice(words);
         let r = Request { code: words[0] as u8, words: w, len: words.len(), sent: now, tries: 0, timeout, route };
         self.send(n, words, PDF_ICM_COMMAND);
@@ -289,19 +294,36 @@ impl Manager {
                     if now.saturating_sub(self.started) >= FIRMWARE_WAIT_US { self.fail(Failure::NoFirmware { status }, &mut events); }
                     return;
                 }
-                self.hops = (n.read(regs::CAPS) & regs::CAPS_HOPS_MASK) as u16;
+                let caps = n.read(regs::CAPS);
+                if caps == u32::MAX { return self.fail(Failure::Gone, &mut events); }
+                self.hops = (caps & regs::CAPS_HOPS_MASK) as u16;
                 self.tx.start(n);
                 self.rx.start(n);
                 self.command(n, &[header(DRIVER_READY, 0, 0, 0)], DRIVER_READY_TIMEOUT_US, 0, now);
                 self.phase = Phase::DriverReady;
             }
-            _ => {}
+            _ => {
+                if n.read(regs::FW_STS) == u32::MAX {
+                    self.tx.running = false;
+                    self.rx.running = false;
+                    self.request = None;
+                    return self.fail(Failure::Gone, &mut events);
+                }
+            }
         }
         self.tx.reap(n);
         let mut buf = [0u8; FRAME_SIZE];
         // RX flag 0x4 (buffer overrun) is the same bit as POSTED, which the
-        // controller may leave set; like Linux, trust the size and CRC instead.
-        while let Some((pdf, len, _flags)) = self.rx.receive(n, &mut buf) {
+        // controller may leave set; like Linux, trust the size and CRC instead,
+        // and bound the drain loop so a misbehaving controller cannot starve poll().
+        let mut processed = 0usize;
+        while processed < MAX_POLL_FRAMES {
+            let Some((pdf, len, flags)) = self.rx.receive(n, &mut buf) else { break };
+            processed += 1;
+            if flags & regs::DESC_CRC_ERROR != 0 && frame::checked(pdf) {
+                self.bad_frames += 1;
+                continue;
+            }
             match frame::decode(pdf, &buf[..len]) {
                 Ok(w) => { self.frames_in += 1; self.frame(n, &w, now, &mut events); }
                 Err(_) => self.bad_frames += 1,
@@ -344,9 +366,13 @@ impl Manager {
                 let Some(r) = self.request else { return };
                 if code(w) != r.code { return; }
                 let (id, total) = packet(w);
-                if total != 0 && id + 1 < total { return; }
-                self.request = None;
+                if total != 0 && (id as u16) + 1 < total as u16 { return; }
                 let error = flags(w) & FLAGS_ERROR != 0;
+                if r.code == DRIVER_READY && !error && w.len < 4 {
+                    self.bad_frames += 1;
+                    return;
+                }
+                self.request = None;
                 match r.code {
                     DRIVER_READY if error => self.fail(Failure::Refused, events),
                     DRIVER_READY => {
@@ -364,7 +390,7 @@ impl Manager {
                     _ => {}
                 }
             }
-            PDF_READ if self.phase == Phase::RootRouter && frame::route_of(w) == 0 => self.phase = Phase::Ready,
+            PDF_READ if self.phase == Phase::RootRouter && w.len >= 3 && frame::route_of(w) == 0 => self.phase = Phase::Ready,
             PDF_ERROR => {}
             PDF_ICM_EVENT => self.event(w, events),
             _ => {}
@@ -376,7 +402,7 @@ impl Manager {
             EVENT_DEVICE_CONNECTED => {
                 // A second packet carries QoS data nobody uses.
                 if packet(w).0 != 0 { return; }
-                let Some(d) = Device::parse(w) else { return };
+                let Some(d) = Device::parse(w) else { self.bad_frames += 1; return };
                 if (w.word(7) >> 16) as u16 & LINK_INFO_REJECTED != 0 { return events(Event::Rejected { route: d.route }); }
                 // The same device again (after DRIVER_READY, or re-sent): update it.
                 if let Some(old) = self.devices.iter_mut().flatten().find(|o| o.uuid == d.uuid || o.route == d.route) {
@@ -387,7 +413,9 @@ impl Manager {
                 events(Event::Connected(d));
             }
             EVENT_DEVICE_DISCONNECTED => {
+                if w.len < 3 { self.bad_frames += 1; return; }
                 let route = (w.word(1) as u64) << 32 | w.word(2) as u64;
+                if route == 0 { self.bad_frames += 1; return; }
                 // Deepest first, so the hot-plug code drops a dock's children before the dock.
                 for depth in (0..=8).rev() {
                     for slot in self.devices.iter_mut() {
@@ -398,7 +426,10 @@ impl Manager {
                 }
                 self.approvals.iter_mut().for_each(|a| if a.is_some_and(|r| r == route || below(r, route)) { *a = None });
             }
-            EVENT_RTD3_VETO => events(Event::Veto(w.word(1))),
+            EVENT_RTD3_VETO => {
+                if w.len < 2 { self.bad_frames += 1; return; }
+                events(Event::Veto(w.word(1)));
+            }
             EVENT_XDOMAIN_CONNECTED => events(Event::XDomain { connected: true }),
             EVENT_XDOMAIN_DISCONNECTED => events(Event::XDomain { connected: false }),
             _ => {}

@@ -380,3 +380,73 @@ fn sleep_unloads_then_a_new_manager_says_driver_ready_again() {
     assert_eq!(m.phase, Phase::Ready);
     assert_eq!(f.sent[sent].1[0] as u8, icm::DRIVER_READY);
 }
+
+#[test]
+fn dead_mmio_and_dead_dma_never_spin_or_corrupt_rings() {
+    use sex_thunderbolt::mailbox;
+    use sex_thunderbolt::ring::{Error as RingError, Ring};
+
+    // 1. Zero-size and stopped rings never divide by zero or write DMA.
+    let mut f = Fake::new();
+    let mut bad = Ring { hop: 0, tx: true, size: 0, descriptors: 0, buffers: 0, bus: BUS, head: 0, tail: 0, running: true };
+    assert!(bad.full());
+    assert!(bad.empty());
+    assert_eq!(bad.reap(&f), 0);
+    assert_eq!(bad.send(&mut f, &[1, 2, 3, 4], PDF_READ), Err(RingError::Full));
+
+    // 2. Dead DMA (all 0xFF descriptor status) on RX ring must return None, never infinite-loop poll().
+    let (mut m, mut f) = ready();
+    let d = m.layout.rx_descriptors + m.rx.tail as u64 * 16;
+    f.store(d + 8, &u32::MAX.to_le_bytes());
+    let mut buf = [0u8; FRAME_SIZE];
+    assert_eq!(m.rx.receive(&mut f, &mut buf), None);
+
+    // 3. Oversized hardware RX length (> FRAME_SIZE) reposts slot and reports size 0 -> bad_frames++.
+    f.store(d + 8, &(512u32 | (PDF_ICM_EVENT as u32) << 12 | (DESC_COMPLETED << 20)).to_le_bytes());
+    let prev_bad = m.bad_frames;
+    run(&mut m, &mut f, 5000);
+    assert_eq!(m.bad_frames, prev_bad + 1);
+
+    // 4. Dead MMIO while Ready transitions cleanly to Phase::Failed(Failure::Gone).
+    f.regs.insert(FW_STS, u32::MAX);
+    assert_eq!(run(&mut m, &mut f, 6000), vec![Event::Failed(Failure::Gone)]);
+    assert_eq!(m.phase, Phase::Failed(Failure::Gone));
+
+    // 5. Mailbox post on dead MMIO does not write INMAIL_DATA/INMAIL_CMD.
+    f.regs.insert(INMAIL_CMD, u32::MAX);
+    f.regs.insert(INMAIL_DATA, 0x1234_5678);
+    mailbox::post(&mut f, mailbox::DRV_UNLOADS, 0xdead_beef);
+    assert_eq!(f.reg(INMAIL_DATA), 0x1234_5678);
+    assert_eq!(f.reg(INMAIL_CMD), u32::MAX);
+}
+
+#[test]
+fn truncated_disconnect_and_overflow_packet_id_are_rejected_safely() {
+    let (mut m, mut f) = ready();
+    f.connected(0xd0, 0x01, 1 | 1 << 4 | icm::LINK_INFO_APPROVED, 1);
+    run(&mut m, &mut f, 10_000);
+    assert_eq!(m.count(), 1);
+
+    // A 1-word truncated EVENT_DEVICE_DISCONNECTED must NOT decode route=0 and wipe all devices!
+    f.push(PDF_ICM_EVENT, vec![header(EVENT_DEVICE_DISCONNECTED, 0, 0, 1)]);
+    // A 3-word EVENT_DEVICE_DISCONNECTED targeting route 0 must also be rejected!
+    f.push(PDF_ICM_EVENT, vec![header(EVENT_DEVICE_DISCONNECTED, 0, 0, 1), 0, 0]);
+    let e = run(&mut m, &mut f, 11_000);
+    assert!(e.is_empty(), "truncated/root disconnect must not emit Disconnected: {e:?}");
+    assert_eq!(m.count(), 1, "attached dock must survive hostile disconnect frame");
+    assert!(m.bad_frames >= 2);
+
+    // Packet id = 255, total = 255 in a response must not overflow u8 (id + 1).
+    m.approve(0x01);
+    run(&mut m, &mut f, 12_000);
+    f.push(PDF_ICM_RESPONSE, vec![header(APPROVE_DEVICE, 0, 255, 255)]);
+    let _ = run(&mut m, &mut f, 13_000);
+
+    // Frame decode rejects 0-word (4-byte) frames, invalid PDFs, and bad CRC on PDF_NOTIFY_ACK.
+    assert_eq!(frame::decode(PDF_READ, &[0u8; 4]).err(), Some(frame::Error::Size));
+    assert_eq!(frame::decode(0x10, &[0u8; 8]).err(), Some(frame::Error::Size));
+    let mut ack = [0u8; FRAME_SIZE];
+    let n = frame::encode(&[0x1122_3344], &mut ack).unwrap();
+    ack[0] ^= 1;
+    assert_eq!(frame::decode(PDF_NOTIFY_ACK, &ack[..n]).err(), Some(frame::Error::Crc));
+}

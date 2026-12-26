@@ -15,8 +15,10 @@ pub const TIMEOUT_US: u64 = 500_000;
 pub enum State { Busy, Done, Error }
 
 pub fn post(n: &mut impl Nhi, command: u8, data: u32) {
+    let raw = n.read(INMAIL_CMD);
+    if raw == u32::MAX { return; }
     n.write(INMAIL_DATA, data);
-    let word = n.read(INMAIL_CMD) & !(INMAIL_CMD_MASK | INMAIL_ERROR);
+    let word = raw & !(INMAIL_CMD_MASK | INMAIL_ERROR);
     n.write(INMAIL_CMD, word | INMAIL_OP_REQUEST | command as u32);
 }
 
