@@ -11,23 +11,50 @@
 //! handler. Freed memory is reused by this run; pages return only at exit.
 use core::alloc::Layout;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use sex_pdx::program_memory as memory;
+use sex_pdx::program_threads as threads;
 use talc::base::binning::Binning;
 use talc::base::Talc;
 
 /// Least the heap grows by at once, so small allocations don't each cost a call.
 const STEP_PAGES: u64 = 16;
 
-/// A spin lock. A program's tasks share one heap.
-pub struct Lock(AtomicBool);
+/// Looks at a taken lock before the thread sleeps: about as long as an allocation takes.
+const LOOKS: u32 = 100;
+const FREE: u32 = 0;
+const TAKEN: u32 = 1;
+/// Taken, and others may sleep until it is free.
+const WANTED: u32 = 2;
+
+/// The heap's lock. A program's tasks share one heap. A task that finds it taken looks a few
+/// times and then sleeps, so its core is free for the task that holds it: with more busy tasks
+/// than cores, spinning ones can keep the holder from running at all.
+pub struct Lock(AtomicU32);
+impl Lock {
+    #[cold]
+    fn lock_taken(&self) {
+        for _ in 0..LOOKS {
+            if self.0.load(Ordering::Relaxed) == FREE && self.try_take() { return; }
+            core::hint::spin_loop();
+        }
+        // Whoever gets it here leaves it WANTED: others may still sleep.
+        while self.0.swap(WANTED, Ordering::Acquire) != FREE {
+            // Refused where a program has only one task: then it looks again.
+            if !threads::wait(self.0.as_ptr(), WANTED) { core::hint::spin_loop(); }
+        }
+    }
+    fn try_take(&self) -> bool { self.0.compare_exchange(FREE, TAKEN, Ordering::Acquire, Ordering::Relaxed).is_ok() }
+}
 unsafe impl talc::lock_api::RawMutex for Lock {
     #[allow(clippy::declare_interior_mutable_const)]
-    const INIT: Self = Lock(AtomicBool::new(false));
+    const INIT: Self = Lock(AtomicU32::new(FREE));
     type GuardMarker = talc::lock_api::GuardSend;
-    fn lock(&self) { while !self.try_lock() { core::hint::spin_loop(); } }
-    fn try_lock(&self) -> bool { self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() }
-    unsafe fn unlock(&self) { self.0.store(false, Ordering::Release); }
+    fn lock(&self) { if !self.try_take() { self.lock_taken(); } }
+    fn try_lock(&self) -> bool { self.try_take() }
+    unsafe fn unlock(&self) {
+        if self.0.swap(FREE, Ordering::Release) == WANTED { threads::wake(self.0.as_ptr(), 1); }
+    }
 }
 
 /// Where the heap's memory comes from: the run's window, one contiguous span that
