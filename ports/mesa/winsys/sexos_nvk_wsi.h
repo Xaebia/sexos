@@ -78,6 +78,11 @@ sexos_nvk_wsi_open_surface(uint32_t surface_id,
 
 void sexos_nvk_wsi_close_surface(struct sexos_nvk_surface *surface);
 
+/* Refresh a bound surface's width/height/target from the latest
+ * sexos_nvk_wsi_bind_surface call for its surface_id. Returns true if the
+ * surface dimensions changed. */
+bool sexos_nvk_wsi_sync_surface_size(struct sexos_nvk_surface *surface);
+
 enum sexos_swapchain_status
 sexos_nvk_wsi_create_swapchain(struct sexos_nvk_surface *surface,
                                enum sexos_present_mode mode,
