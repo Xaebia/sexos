@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Prism</title>
+<style>
+  html { background: #14101c; color: #efe9f7; font: 16px/1.5 sans-serif; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+  main { max-width: 34em; padding: 2em; }
+  h1 { font-size: 34px; margin: 0 0 .2em; background: linear-gradient(90deg, #ff4fa3, #9b6bff, #35d0ff); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  p { margin: .6em 0; color: #c9bfdc; }
+  .row { display: flex; gap: .6em; margin-top: 1.2em; }
+  input { flex: 1; font: inherit; padding: .5em .8em; border-radius: 8px; border: 1px solid #54417a; background: #1e1830; color: inherit; outline: none; }
+  input:focus { border-color: #ff4fa3; }
+  button { font: inherit; padding: .5em 1.1em; border-radius: 8px; border: 0; background: #ff4fa3; color: #14101c; font-weight: 600; }
+  small { color: #8b7fa3; }
+  #out { min-height: 1.5em; color: #35d0ff; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Prism</h1>
+  <p>Kaleidoscope's WebKit view. This page is laid out, scripted and painted by WebKit, running on SexOS.</p>
+  <div class="row">
+    <input id="where" placeholder="Type an address and press Enter" autofocus>
+    <button id="go">Go</button>
+  </div>
+  <p id="out"></p>
+  <p><small>Alt+Left and Alt+Right go back and forward. F5 reloads. Esc stops a page that is loading.</small></p>
+</main>
+<script>
+  var where = document.getElementById('where'), out = document.getElementById('out');
+  function go() {
+    var a = where.value.trim();
+    if (!a) return;
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(a)) a = 'https://' + a;
+    out.textContent = 'Opening ' + a;
+    location.href = a;
+  }
+  document.getElementById('go').addEventListener('click', go);
+  where.addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); });
+  document.title = 'Prism ' + [6, 7].reduce(function (a, b) { return a * b; });
+</script>
+</body>
+</html>

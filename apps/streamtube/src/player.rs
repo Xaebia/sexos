@@ -314,7 +314,9 @@ impl Remote {
                 }
                 continue;
             }
-            if response.head.status == 416 && cache_ref.live {
+            // Past the end: a live stream's end moves, and a file shorter than two pieces is
+            // asked for its second piece before its length is known.
+            if response.head.status == 416 {
                 if let Some(size) = response
                     .head
                     .get("content-range")
@@ -976,6 +978,12 @@ impl Playback {
         let picture = player.picture();
         (self.shown && width > 0 && height > 0 && picture.len() == width * height)
             .then_some((picture, width, height))
+    }
+
+    /// The picture's size once the decoder is open, before any frame is shown
+    /// (0 by 0 for sound alone).
+    pub fn size(&self) -> Option<(usize, usize)> {
+        self.player.as_ref().map(Player::size)
     }
 
     pub fn position_ms(&self) -> u64 {
