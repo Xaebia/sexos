@@ -6,11 +6,115 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// A request's bytes. `body` with a `content_type` gets a Content-Length.
-pub fn request(method: &str, url: &Url, content_type: Option<&str>, body: &[u8]) -> Vec<u8> {
-    let mut head = format!("{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Needle/0.1 (SexOS)\r\nConnection: close\r\n", url.path, url.host_header());
-    if let Some(t) = content_type { head.push_str(&format!("Content-Type: {t}\r\n")); }
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HEADERS: usize = 128;
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_INTERIM_RESPONSES: usize = 8;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn is_valid_header_value(s: &str) -> bool {
+    s.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+}
+
+fn is_valid_request_target(s: &str) -> bool {
+    s.starts_with('/') && s.bytes().all(|b| b > 0x20 && b < 0x7F)
+}
+
+fn is_valid_host(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.contains(':') {
+        return s.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+    }
+    s.bytes()
+        .all(|b| b > 0x20 && b < 0x7F && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\' | b'[' | b']'))
+}
+
+fn sanitize_token(s: &str, fallback: &str) -> String {
+    let clean: String = s.chars().filter(|c| c.is_ascii() && is_tchar(*c as u8)).collect();
+    if clean.is_empty() { fallback.to_string() } else { clean }
+}
+
+fn sanitize_target(s: &str) -> String {
+    let clean: String = s.chars().filter(|&c| c.is_ascii() && (c as u8) > 0x20 && (c as u8) < 0x7F).collect();
+    if clean.starts_with('/') { clean } else { format!("/{clean}") }
+}
+
+fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_ascii() || c == '\t' || ((c as u8) >= 0x20 && (c as u8) != 0x7F))
+        .collect()
+}
+
+/// Strictly validated request builder; rejects CRLF/header/target injection.
+pub fn try_request(method: &str, url: &Url, content_type: Option<&str>, body: &[u8]) -> Result<Vec<u8>, Error> {
+    if method.is_empty() || !method.bytes().all(is_tchar) {
+        return Err(Error::Malformed);
+    }
+    if !is_valid_host(&url.host) || url.port == 0 {
+        return Err(Error::Malformed);
+    }
+    if !is_valid_request_target(&url.path) {
+        return Err(Error::Malformed);
+    }
+    if let Some(t) = content_type {
+        if t.is_empty() || !is_valid_header_value(t) {
+            return Err(Error::Malformed);
+        }
+    }
+    let host_hdr = url.host_header();
+    if !is_valid_header_value(&host_hdr) {
+        return Err(Error::Malformed);
+    }
+    let mut head = format!(
+        "{method} {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Needle/0.1 (SexOS)\r\nConnection: close\r\n",
+        url.path
+    );
+    if let Some(t) = content_type {
+        head.push_str(&format!("Content-Type: {t}\r\n"));
+    }
     if content_type.is_some() || !body.is_empty() || method == "POST" || method == "PUT" {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// A request's bytes. `body` with a `content_type` gets a Content-Length.
+///
+/// Strips any control/CRLF bytes if called with an unvalidated `Url` or header
+/// value; prefer [`try_request`] when strict error reporting is desired.
+pub fn request(method: &str, url: &Url, content_type: Option<&str>, body: &[u8]) -> Vec<u8> {
+    if let Ok(req) = try_request(method, url, content_type, body) {
+        return req;
+    }
+    let clean_method = sanitize_token(method, "GET");
+    let clean_path = sanitize_target(&url.path);
+    let clean_host = sanitize_header_value(&url.host_header())
+        .chars()
+        .filter(|&c| !c.is_ascii_whitespace())
+        .collect::<String>();
+    let mut head = format!(
+        "{clean_method} {clean_path} HTTP/1.1\r\nHost: {clean_host}\r\nUser-Agent: Needle/0.1 (SexOS)\r\nConnection: close\r\n"
+    );
+    if let Some(t) = content_type {
+        let ct = sanitize_header_value(t);
+        if !ct.is_empty() {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+    }
+    if content_type.is_some() || !body.is_empty() || clean_method == "POST" || clean_method == "PUT" {
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     head.push_str("\r\n");
@@ -32,53 +136,191 @@ impl Response {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Malformed, Truncated }
+pub enum Error { Malformed, Truncated, TooLarge }
 
 /// A whole response from `data`, or `Ok(None)` while more bytes are needed.
 /// `eof` says the connection has closed (which ends a body with no length).
-pub fn parse_response(data: &[u8], eof: bool) -> Result<Option<Response>, Error> {
-    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return if eof { Err(Error::Truncated) } else { Ok(None) };
-    };
-    let head = core::str::from_utf8(&data[..end]).map_err(|_| Error::Malformed)?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or(Error::Malformed)?;
-    let mut parts = status_line.splitn(3, ' ');
-    if !parts.next().is_some_and(|v| v.starts_with("HTTP/1.")) { return Err(Error::Malformed); }
-    let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or(Error::Malformed)?;
-    let mut headers = Vec::new();
-    for l in lines {
-        let (k, v) = l.split_once(':').ok_or(Error::Malformed)?;
-        headers.push((k.trim().to_string(), v.trim().to_string()));
-    }
-    let mut r = Response { status, headers, body: Vec::new() };
-    let rest = &data[end + 4..];
-    // 1xx (100 Continue) carries no body: skip it and read what follows.
-    if (100..200).contains(&status) { return parse_response(rest, eof); }
-    if r.header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
-        let mut at = 0;
-        loop {
-            let Some(nl) = rest[at..].windows(2).position(|w| w == b"\r\n") else { return if eof { Err(Error::Truncated) } else { Ok(None) } };
-            let size_text = core::str::from_utf8(&rest[at..at + nl]).map_err(|_| Error::Malformed)?;
-            let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16).map_err(|_| Error::Malformed)?;
-            at += nl + 2;
-            if size == 0 { break; }
-            if rest.len() < at + size + 2 { return if eof { Err(Error::Truncated) } else { Ok(None) }; }
-            r.body.extend_from_slice(&rest[at..at + size]);
-            at += size + 2;
+pub fn parse_response(mut data: &[u8], eof: bool) -> Result<Option<Response>, Error> {
+    let mut interim_count = 0usize;
+    loop {
+        let search_len = data.len().min(MAX_HEADER_BYTES.saturating_add(4));
+        let Some(end) = data[..search_len].windows(4).position(|w| w == b"\r\n\r\n") else {
+            if data.len() > MAX_HEADER_BYTES {
+                return Err(Error::TooLarge);
+            }
+            return if eof { Err(Error::Truncated) } else { Ok(None) };
+        };
+        if end > MAX_HEADER_BYTES {
+            return Err(Error::TooLarge);
         }
+        let head = core::str::from_utf8(&data[..end]).map_err(|_| Error::Malformed)?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().ok_or(Error::Malformed)?;
+        if status_line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(Error::Malformed);
+        }
+        let mut parts = status_line.splitn(3, ' ');
+        let version = parts.next().ok_or(Error::Malformed)?;
+        if version != "HTTP/1.1" && version != "HTTP/1.0" {
+            return Err(Error::Malformed);
+        }
+        let status_str = parts.next().ok_or(Error::Malformed)?;
+        if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Malformed);
+        }
+        let status: u16 = status_str.parse().map_err(|_| Error::Malformed)?;
+        if !(100..=599).contains(&status) {
+            return Err(Error::Malformed);
+        }
+
+        let mut headers = Vec::new();
+        for l in lines {
+            if headers.len() >= MAX_HEADERS {
+                return Err(Error::TooLarge);
+            }
+            let (k, v) = l.split_once(':').ok_or(Error::Malformed)?;
+            if k.is_empty() || !k.bytes().all(is_tchar) {
+                return Err(Error::Malformed);
+            }
+            let v_trimmed = v.trim();
+            if !is_valid_header_value(v_trimmed) {
+                return Err(Error::Malformed);
+            }
+            headers.push((k.to_string(), v_trimmed.to_string()));
+        }
+
+        let rest = &data[end + 4..];
+        // 1xx (100 Continue) carries no body: skip iteratively up to MAX_INTERIM_RESPONSES.
+        if (100..200).contains(&status) {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(Error::Malformed);
+            }
+            data = rest;
+            continue;
+        }
+
+        let mut has_te = false;
+        let mut is_chunked = false;
+        let mut content_length: Option<usize> = None;
+        for (k, v) in &headers {
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_te = true;
+                if v.split(',')
+                    .last()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            } else if k.eq_ignore_ascii_case("content-length") {
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::Malformed);
+                }
+                let parsed: usize = v.parse().map_err(|_| Error::TooLarge)?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(Error::Malformed);
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            }
+        }
+        if has_te && content_length.is_some() {
+            return Err(Error::Malformed);
+        }
+
+        let mut r = Response { status, headers, body: Vec::new() };
+
+        if status == 204 || status == 304 {
+            return Ok(Some(r));
+        }
+
+        if is_chunked {
+            let mut at = 0usize;
+            loop {
+                let tail = &rest[at..];
+                let line_search = tail.len().min(MAX_CHUNK_LINE_BYTES.saturating_add(2));
+                let Some(nl) = tail[..line_search].windows(2).position(|w| w == b"\r\n") else {
+                    if tail.len() > MAX_CHUNK_LINE_BYTES {
+                        return Err(Error::TooLarge);
+                    }
+                    return if eof { Err(Error::Truncated) } else { Ok(None) };
+                };
+                if nl > MAX_CHUNK_LINE_BYTES {
+                    return Err(Error::TooLarge);
+                }
+                let size_text = core::str::from_utf8(&tail[..nl]).map_err(|_| Error::Malformed)?;
+                if size_text.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    return Err(Error::Malformed);
+                }
+                let hex = size_text.split(';').next().unwrap_or("").trim();
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Error::Malformed);
+                }
+                let size = usize::from_str_radix(hex, 16).map_err(|_| Error::TooLarge)?;
+                at = at.checked_add(nl).and_then(|x| x.checked_add(2)).ok_or(Error::TooLarge)?;
+                if size == 0 {
+                    // Terminating CRLF (or optional trailer headers ending in CRLFCRLF).
+                    let trailer = &rest[at..];
+                    if trailer.starts_with(b"\r\n") {
+                        return Ok(Some(r));
+                    }
+                    if trailer.len() < 2 {
+                        return if eof { Err(Error::Truncated) } else { Ok(None) };
+                    }
+                    if trailer[0] == b'\r' || trailer[0] == b'\n' {
+                        return Err(Error::Malformed);
+                    }
+                    let tr_search = trailer.len().min(MAX_HEADER_BYTES.saturating_add(4));
+                    if trailer[..tr_search].windows(4).any(|w| w == b"\r\n\r\n") {
+                        return Ok(Some(r));
+                    }
+                    if trailer.len() > MAX_HEADER_BYTES {
+                        return Err(Error::TooLarge);
+                    }
+                    return if eof { Err(Error::Truncated) } else { Ok(None) };
+                }
+                if size > MAX_BODY_BYTES {
+                    return Err(Error::TooLarge);
+                }
+                let new_len = r.body.len().checked_add(size).ok_or(Error::TooLarge)?;
+                if new_len > MAX_BODY_BYTES {
+                    return Err(Error::TooLarge);
+                }
+                let data_end = at.checked_add(size).ok_or(Error::TooLarge)?;
+                let chunk_end = data_end.checked_add(2).ok_or(Error::TooLarge)?;
+                if rest.len() < chunk_end {
+                    return if eof { Err(Error::Truncated) } else { Ok(None) };
+                }
+                if &rest[data_end..chunk_end] != b"\r\n" {
+                    return Err(Error::Malformed);
+                }
+                r.body.extend_from_slice(&rest[at..data_end]);
+                at = chunk_end;
+            }
+        }
+
+        if let Some(n) = content_length {
+            if n > MAX_BODY_BYTES {
+                return Err(Error::TooLarge);
+            }
+            if rest.len() < n {
+                return if eof { Err(Error::Truncated) } else { Ok(None) };
+            }
+            r.body = rest[..n].to_vec();
+            return Ok(Some(r));
+        }
+
+        if !eof {
+            return Ok(None);
+        }
+        if rest.len() > MAX_BODY_BYTES {
+            return Err(Error::TooLarge);
+        }
+        r.body = rest.to_vec();
         return Ok(Some(r));
     }
-    if let Some(n) = r.header("content-length") {
-        let n: usize = n.parse().map_err(|_| Error::Malformed)?;
-        if rest.len() < n { return if eof { Err(Error::Truncated) } else { Ok(None) }; }
-        r.body = rest[..n].to_vec();
-        return Ok(Some(r));
-    }
-    if status == 204 || status == 304 { return Ok(Some(r)); }
-    if !eof { return Ok(None); }
-    r.body = rest.to_vec();
-    Ok(Some(r))
 }
 
 #[cfg(test)]

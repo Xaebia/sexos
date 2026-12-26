@@ -331,6 +331,12 @@ impl IppAttrGroup {
     }
 }
 
+pub const MAX_GROUPS: usize = 256;
+pub const MAX_ATTRIBUTES: usize = 4096;
+pub const MAX_VALUES: usize = 16384;
+pub const MAX_TXT_RECORDS: usize = 256;
+pub const MAX_CAP_LIST_ITEMS: usize = 128;
+
 /// Errors produced during RFC 8010 IPP wire encoding, decoding, or mDNS TXT parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IppError {
@@ -354,6 +360,7 @@ pub enum IppError {
     EmptyAttributeValues,
     InvalidRequestId(i32),
     MalformedTxtRecord,
+    LimitExceeded,
 }
 
 impl fmt::Display for IppError {
@@ -385,6 +392,7 @@ impl fmt::Display for IppError {
             Self::EmptyAttributeValues => write!(f, "attribute must contain at least one value"),
             Self::InvalidRequestId(id) => write!(f, "invalid IPP request-id {}", id),
             Self::MalformedTxtRecord => write!(f, "malformed DNS-SD TXT record wire encoding"),
+            Self::LimitExceeded => write!(f, "IPP message or TXT record exceeded structural limit"),
         }
     }
 }
@@ -456,7 +464,7 @@ impl IppMessage {
 
     /// Encode this message into RFC 8010 binary wire format.
     pub fn encode(&self) -> Result<Vec<u8>, IppError> {
-        if self.version_major == 0 {
+        if self.version_major == 0 || self.version_major > 3 {
             return Err(IppError::InvalidVersion(
                 self.version_major,
                 self.version_minor,
@@ -521,6 +529,8 @@ impl IppMessage {
         let mut pos: usize = 8;
         let mut groups: Vec<IppAttrGroup> = Vec::new();
         let mut found_end = false;
+        let mut attr_count: usize = 0;
+        let mut val_count: usize = 0;
 
         while let Some(&tag_byte) = bytes.get(pos) {
             pos = pos.checked_add(1).ok_or(IppError::Truncated)?;
@@ -534,6 +544,9 @@ impl IppMessage {
             if tag_byte <= 0x0F {
                 let group_tag = IppAttrGroupTag::from_byte(tag_byte)
                     .ok_or(IppError::InvalidGroupTag(tag_byte))?;
+                if groups.len() >= MAX_GROUPS {
+                    return Err(IppError::LimitExceeded);
+                }
                 groups.push(IppAttrGroup::new(group_tag));
                 continue;
             }
@@ -541,20 +554,23 @@ impl IppMessage {
             // Value tag: must belong to an active group.
             let current_group = groups.last_mut().ok_or(IppError::AttributeBeforeGroup)?;
 
-            let name_len_bytes = bytes
-                .get(pos..pos.checked_add(2).ok_or(IppError::Truncated)?)
-                .ok_or(IppError::Truncated)?;
-            pos += 2;
+            if val_count >= MAX_VALUES {
+                return Err(IppError::LimitExceeded);
+            }
+            val_count += 1;
+
+            let name_len_end = pos.checked_add(2).ok_or(IppError::Truncated)?;
+            let name_len_bytes = bytes.get(pos..name_len_end).ok_or(IppError::Truncated)?;
+            pos = name_len_end;
             let name_len = u16::from_be_bytes([name_len_bytes[0], name_len_bytes[1]]) as usize;
 
             let name_end = pos.checked_add(name_len).ok_or(IppError::Truncated)?;
             let name_slice = bytes.get(pos..name_end).ok_or(IppError::Truncated)?;
             pos = name_end;
 
-            let val_len_bytes = bytes
-                .get(pos..pos.checked_add(2).ok_or(IppError::Truncated)?)
-                .ok_or(IppError::Truncated)?;
-            pos += 2;
+            let val_len_end = pos.checked_add(2).ok_or(IppError::Truncated)?;
+            let val_len_bytes = bytes.get(pos..val_len_end).ok_or(IppError::Truncated)?;
+            pos = val_len_end;
             let val_len = u16::from_be_bytes([val_len_bytes[0], val_len_bytes[1]]) as usize;
 
             let val_end = pos.checked_add(val_len).ok_or(IppError::Truncated)?;
@@ -570,6 +586,10 @@ impl IppMessage {
                     .ok_or(IppError::OrphanAdditionalValue)?;
                 prev.values.push(value);
             } else {
+                if attr_count >= MAX_ATTRIBUTES {
+                    return Err(IppError::LimitExceeded);
+                }
+                attr_count += 1;
                 let name = core::str::from_utf8(name_slice)
                     .map_err(|_| IppError::InvalidUtf8)?
                     .to_string();
@@ -913,7 +933,9 @@ impl PrinterCapabilities {
                         } else if lower == "image/urf" {
                             caps.urf_supported = true;
                         }
-                        if !caps.pdl_formats.iter().any(|p| p.eq_ignore_ascii_case(fmt)) {
+                        if caps.pdl_formats.len() < MAX_CAP_LIST_ITEMS
+                            && !caps.pdl_formats.iter().any(|p| p.eq_ignore_ascii_case(fmt))
+                        {
                             caps.pdl_formats.push(fmt.to_string());
                         }
                     }
@@ -922,7 +944,9 @@ impl PrinterCapabilities {
                     if !val.is_empty() {
                         caps.urf_supported = true;
                         for tok in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                            caps.airprint_urf.push(tok.to_string());
+                            if caps.airprint_urf.len() < MAX_CAP_LIST_ITEMS {
+                                caps.airprint_urf.push(tok.to_string());
+                            }
                             let upper = tok.to_ascii_uppercase();
                             if !explicit_duplex && matches!(upper.as_str(), "DM1" | "DM2" | "DM3") {
                                 caps.duplex = true;
@@ -995,6 +1019,9 @@ impl PrinterCapabilities {
             pos = end;
 
             if !slice.is_empty() {
+                if entries.len() >= MAX_TXT_RECORDS {
+                    return Err(IppError::LimitExceeded);
+                }
                 let text = core::str::from_utf8(slice).map_err(|_| IppError::InvalidUtf8)?;
                 entries.push(text.to_string());
             }
@@ -1022,7 +1049,7 @@ fn parse_txt_bool(val: &str) -> bool {
 }
 
 fn push_unique_paper(list: &mut Vec<PaperSize>, size: PaperSize) {
-    if !list.contains(&size) {
+    if list.len() < MAX_CAP_LIST_ITEMS && !list.contains(&size) {
         list.push(size);
     }
 }

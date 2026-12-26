@@ -48,8 +48,12 @@ pub struct PrinterCaps {
 fn dpi(v: &Value) -> Option<(i32, i32)> {
     match *v {
         // units 3 = dots per inch, 4 = dots per centimetre.
-        Value::Resolution { x, y, units: 4 } => Some(((x * 254 + 50) / 100, (y * 254 + 50) / 100)),
-        Value::Resolution { x, y, .. } => Some((x, y)),
+        Value::Resolution { x, y, units: 4 } if x > 0 && y > 0 => {
+            let rx = i32::try_from((x as i64).checked_mul(254)?.checked_add(50)? / 100).ok()?;
+            let ry = i32::try_from((y as i64).checked_mul(254)?.checked_add(50)? / 100).ok()?;
+            if rx > 0 && ry > 0 { Some((rx, ry)) } else { None }
+        }
+        Value::Resolution { x, y, .. } if x > 0 && y > 0 => Some((x, y)),
         _ => None,
     }
 }
@@ -80,7 +84,7 @@ impl PrinterCaps {
                     "pwg-raster-document-type-supported" => c.raster_types = strings(),
                     "pwg-raster-document-sheet-back" => c.raster_sheet_back = first(),
                     "urf-supported" => c.urf = strings(),
-                    "copies-supported" => if let Some(Value::Range(_, hi)) = a.first() { c.copies_max = *hi },
+                    "copies-supported" => if let Some(Value::Range(_, hi)) = a.first() { if *hi >= 1 { c.copies_max = *hi } },
                     "operations-supported" => c.operations = a.values.iter().filter_map(Value::as_int).collect(),
                     "ipp-versions-supported" => c.ipp_versions = strings(),
                     _ => {}
@@ -109,7 +113,7 @@ impl PrinterCaps {
         } else {
             from_urf.unwrap_or_default()
         };
-        list.iter().filter(|r| r.0 == r.1).map(|r| r.0).min().unwrap_or(300) as u32
+        list.iter().filter(|r| r.0 > 0 && r.0 == r.1).map(|r| r.0).min().unwrap_or(300) as u32
     }
 
     /// Whether raster pages may be sent in colour (`srgb_8` / URF `SRGB24`).
@@ -124,27 +128,42 @@ impl PrinterCaps {
     }
 }
 
+/// Maximum dimension in hundredths of a millimetre (10 metres).
+pub const MAX_MEDIA_HMM: u32 = 1_000_000;
+
 /// A PWG 5101.1 self-describing media name's size in hundredths of millimetres:
 /// `iso_a4_210x297mm`, `na_letter_8.5x11in`.
 pub fn media_size(name: &str) -> Option<(u32, u32)> {
     let dims = name.rsplit('_').next()?;
     let (scale, dims) = if let Some(d) = dims.strip_suffix("mm") { (100u64, d) } else { (2540u64, dims.strip_suffix("in")?) };
     let (w, h) = dims.split_once('x')?;
-    let fixed = |s: &str| -> Option<u64> {
-        // Up to four decimals, kept integer.
+    let fixed = |s: &str| -> Option<u32> {
         let (i, f) = s.split_once('.').unwrap_or((s, ""));
+        if i.is_empty() || !i.bytes().all(|b| b.is_ascii_digit()) || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let mut v: u64 = i.parse().ok()?;
         let mut div = 1u64;
-        for ch in f.chars().take(4) { v = v * 10 + ch.to_digit(10)? as u64; div *= 10; }
-        Some((v * scale + div / 2) / div)
+        for ch in f.chars().take(4) {
+            v = v.checked_mul(10)?.checked_add(ch.to_digit(10)? as u64)?;
+            div = div.checked_mul(10)?;
+        }
+        let scaled = v.checked_mul(scale)?.checked_add(div / 2)? / div;
+        let hmm = u32::try_from(scaled).ok()?;
+        if hmm == 0 || hmm > MAX_MEDIA_HMM { return None; }
+        Some(hmm)
     };
-    Some((fixed(w)? as u32, fixed(h)? as u32))
+    Some((fixed(w)?, fixed(h)?))
 }
 
 /// A media size in hundredths of millimetres as PostScript points.
-pub fn hmm_to_points(hmm: u32) -> u32 { ((hmm as u64 * 72 + 1270) / 2540) as u32 }
+pub fn hmm_to_points(hmm: u32) -> u32 {
+    (((hmm as u128) * 72 + 1270) / 2540).min(u32::MAX as u128) as u32
+}
 /// ... and as pixels at `dpi`.
-pub fn hmm_to_pixels(hmm: u32, dpi: u32) -> u32 { ((hmm as u64 * dpi as u64 + 1270) / 2540) as u32 }
+pub fn hmm_to_pixels(hmm: u32, dpi: u32) -> u32 {
+    (((hmm as u128) * (dpi as u128) + 1270) / 2540).min(u32::MAX as u128) as u32
+}
 
 #[cfg(test)]
 mod tests {

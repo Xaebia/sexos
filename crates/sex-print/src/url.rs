@@ -12,20 +12,59 @@ pub struct Url {
     pub path: String,
 }
 
+fn is_valid_host_char(b: u8) -> bool {
+    b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\' | b'[' | b']' | b':')
+}
+
+fn is_valid_ipv6_char(b: u8) -> bool {
+    b.is_ascii_hexdigit() || matches!(b, b':' | b'.')
+}
+
+fn is_valid_path_char(b: u8) -> bool {
+    b > 0x20 && b < 0x7F && b != b'#'
+}
+
+fn parse_port(p: &str) -> Option<u16> {
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
 impl Url {
     pub fn parse(s: &str) -> Option<Url> {
+        if s.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return None;
+        }
         let (scheme, rest) = s.split_once("://")?;
         let scheme = scheme.to_ascii_lowercase();
         let default = match scheme.as_str() { "ipp" => 631, "ipps" => 631, "http" => 80, "https" => 443, _ => return None };
         let (authority, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+        if authority.is_empty() || authority.contains('@') || authority.contains('?') || authority.contains('#') {
+            return None;
+        }
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             let (h, after) = v6.split_once(']')?;
-            (h, after.strip_prefix(':'))
+            if h.is_empty() || !h.contains(':') || !h.bytes().all(is_valid_ipv6_char) {
+                return None;
+            }
+            let port = if after.is_empty() {
+                None
+            } else {
+                Some(after.strip_prefix(':')?)
+            };
+            (h, port)
         } else {
-            match authority.rsplit_once(':') { Some((h, p)) => (h, Some(p)), None => (authority, None) }
+            let (h, p) = match authority.rsplit_once(':') { Some((h, p)) => (h, Some(p)), None => (authority, None) };
+            if h.is_empty() || !h.bytes().all(is_valid_host_char) {
+                return None;
+            }
+            (h, p)
         };
-        if host.is_empty() { return None; }
-        let port = match port { Some(p) => p.parse().ok()?, None => default };
+        let port = match port { Some(p) => parse_port(p)?, None => default };
+        if !path.starts_with('/') || !path.bytes().all(is_valid_path_char) {
+            return None;
+        }
         Some(Url { scheme, host: host.to_string(), port, path: path.to_string() })
     }
 
@@ -40,13 +79,26 @@ impl Url {
 
     /// A path or absolute URL from a `Location:` header, against this URL.
     pub fn join(&self, location: &str) -> Option<Url> {
+        if location.is_empty() || location.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return None;
+        }
         if location.contains("://") { return Url::parse(location); }
+        if location.starts_with("//") || !location.bytes().all(is_valid_path_char) {
+            return None;
+        }
         let path = if location.starts_with('/') {
             location.to_string()
         } else {
-            let base = &self.path[..self.path.rfind('/').map_or(0, |i| i + 1)];
+            let base = if self.path.starts_with('/') {
+                &self.path[..self.path.rfind('/').map_or(1, |i| i + 1)]
+            } else {
+                "/"
+            };
             format!("{base}{location}")
         };
+        if !path.starts_with('/') || !path.bytes().all(is_valid_path_char) {
+            return None;
+        }
         Some(Url { path, ..self.clone() })
     }
 }

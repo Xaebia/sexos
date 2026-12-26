@@ -40,6 +40,8 @@ pub struct Capabilities {
 
 fn num(e: &Element, name: &str) -> u32 { e.text_of(name).and_then(|t| t.parse().ok()).unwrap_or(0) }
 
+const MAX_CAPS_LIST: usize = 128;
+
 fn input_caps(e: &Element) -> InputCaps {
     let mut c = InputCaps {
         min_width: num(e, "MinWidth"), max_width: num(e, "MaxWidth"),
@@ -48,14 +50,26 @@ fn input_caps(e: &Element) -> InputCaps {
     };
     let mut found = Vec::new();
     e.find_all("ColorMode", &mut found);
-    for m in found.drain(..) { let t = m.text.trim().to_string(); if !t.is_empty() && !c.color_modes.contains(&t) { c.color_modes.push(t); } }
+    for m in found.drain(..) {
+        let t = m.text.trim().to_string();
+        if !t.is_empty() && c.color_modes.len() < MAX_CAPS_LIST && !c.color_modes.contains(&t) {
+            c.color_modes.push(t);
+        }
+    }
     e.find_all("DocumentFormat", &mut found);
     e.find_all("DocumentFormatExt", &mut found);
-    for m in found.drain(..) { let t = m.text.trim().to_string(); if !t.is_empty() && !c.formats.contains(&t) { c.formats.push(t); } }
+    for m in found.drain(..) {
+        let t = m.text.trim().to_string();
+        if !t.is_empty() && c.formats.len() < MAX_CAPS_LIST && !c.formats.contains(&t) {
+            c.formats.push(t);
+        }
+    }
     e.find_all("DiscreteResolution", &mut found);
     for r in found.drain(..) {
         let v = (num(r, "XResolution"), num(r, "YResolution"));
-        if v.0 > 0 && !c.resolutions.contains(&v) { c.resolutions.push(v); }
+        if v.0 > 0 && v.1 > 0 && c.resolutions.len() < MAX_CAPS_LIST && !c.resolutions.contains(&v) {
+            c.resolutions.push(v);
+        }
     }
     c
 }
@@ -107,7 +121,7 @@ impl ScanSettings {
         let modes = if gray { ["Grayscale8", "RGB24"] } else { ["RGB24", "Grayscale8"] };
         let color_mode = modes.iter().find(|m| input.color_modes.iter().any(|x| x == *m)).map(|s| s.to_string())
             .or_else(|| input.color_modes.first().cloned()).unwrap_or_else(|| "RGB24".into());
-        let mut dpis: Vec<u32> = input.resolutions.iter().filter(|r| r.0 == r.1).map(|r| r.0).collect();
+        let mut dpis: Vec<u32> = input.resolutions.iter().filter(|r| r.0 > 0 && r.0 == r.1).map(|r| r.0).collect();
         dpis.sort_unstable();
         let resolution = dpis.iter().copied().find(|d| *d >= min_dpi).or_else(|| dpis.last().copied()).unwrap_or(300);
         Some(ScanSettings {
@@ -149,6 +163,7 @@ impl ScanSettings {
 /// `ScannerStatus`: the scanner's state (Idle, Processing, Stopped, Testing).
 pub fn scanner_state(doc: &str) -> Option<String> {
     let root = xml::parse(doc).ok()?;
+    if root.name != "ScannerStatus" { return None; }
     root.text_of("State").map(|s| s.to_string())
 }
 
