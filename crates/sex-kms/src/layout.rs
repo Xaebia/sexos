@@ -76,10 +76,10 @@ impl Desktop {
         };
         let w = r.w.min(dst.w);
         let h = r.h.min(dst.h);
-        let x = (dst.x as i128 + rel(r.x, src.x, src.w, dst.w))
-            .clamp(dst.x as i128, (dst.right() - w as i64) as i128);
-        let y = (dst.y as i128 + rel(r.y, src.y, src.h, dst.h))
-            .clamp(dst.y as i128, (dst.bottom() - h as i64) as i128);
+        let max_x = (dst.right() - w as i64).min(i32::MAX as i64) as i128;
+        let max_y = (dst.bottom() - h as i64).min(i32::MAX as i64) as i128;
+        let x = (dst.x as i128 + rel(r.x, src.x, src.w, dst.w)).clamp(dst.x as i128, max_x);
+        let y = (dst.y as i128 + rel(r.y, src.y, src.h, dst.h)).clamp(dst.y as i128, max_y);
         Some(Rect::new(x as i32, y as i32, w, h))
     }
 }

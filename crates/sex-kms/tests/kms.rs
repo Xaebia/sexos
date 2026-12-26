@@ -254,7 +254,7 @@ fn wire_round_trip() {
 #[test]
 fn hostile_edid_dtd_truncation_sanitization_and_displayid() {
     use sex_kms::edid_parser::{
-        self, parse_dtd, parse_edid, EdidParseError, VrrSource, CTA_EXT_TAG, DISPLAYID_EXT_TAG,
+        parse_dtd, parse_edid, EdidParseError, VrrSource, CTA_EXT_TAG, DISPLAYID_EXT_TAG,
         EDID_MAGIC,
     };
 
@@ -439,7 +439,6 @@ fn hostile_edid_dtd_truncation_sanitization_and_displayid() {
     fixtures::fix(&mut did_edid[128..256]);
     assert!(Edid::parse(&did_edid).unwrap().modes.is_empty());
     assert!(parse_edid(&did_edid).unwrap().detailed_timings.is_empty());
-    let _ = edid_parser::EDID_BLOCK_SIZE;
 }
 
 #[test]
@@ -675,4 +674,8 @@ fn hostile_state_overflow_and_atomic_modeset_guards() {
     let big_win = Rect::new(i32::MAX, 0, u32::MAX, u32::MAX);
     assert!(huge.output_of(&big_win).is_some());
     assert!(huge.move_to(&big_win, 0).is_some());
+    // Moving a smaller window onto an output at x = i32::MAX must not wrap x negative on `as i32`.
+    let moved = huge.move_to(&Rect::new(1_000_000_000, 0, 800, 600), 1).unwrap();
+    assert!(moved.x >= huge.outputs[1].x);
+    assert_eq!(moved.x, i32::MAX);
 }
