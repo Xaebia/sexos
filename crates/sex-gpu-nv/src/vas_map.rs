@@ -195,6 +195,19 @@ impl PinTable {
             || (!pin.is_vram && pin.address != 0 && pin.address.checked_add(offset) == Some(va))
     }
 
+    /// Whether a frame may be put at `[va, va + bytes)`: Mesa's usable range, nothing bound
+    /// or sparse there.
+    pub fn free_for_frame(&self, va: u64, bytes: u64) -> Result<(), &'static str> {
+        if !valid_va_range(va, bytes) || va < VA_USABLE_START || va + bytes > VA_USABLE_END {
+            return Err("range");
+        }
+        let taken = |(start, end): (u64, u64)| start < va + bytes && va < end;
+        if self.mapped_ranges().any(taken) || self.sparse_ranges().any(taken) {
+            return Err("address_in_use");
+        }
+        Ok(())
+    }
+
     pub fn insert_vram(&mut self, caller: u32, phys_address: u64, pages: u64) -> Option<u64> {
         self.insert_with_kind(caller, 0, phys_address, pages, true)
     }
@@ -877,7 +890,29 @@ impl DynamicVas {
         kind: u8,
     ) -> Result<(), &'static str> {
         unsafe {
-            self.map_aperture(mmio, clock, Aperture::CoherentSystem, va, pages, device_start, owned_iova, kind)
+            self.map_aperture(mmio, clock, Aperture::CoherentSystem, Access::ReadWrite, va, pages, device_start, owned_iova, kind)
+        }
+    }
+
+    /// [`Self::map_coherent`] for a program's own memory, which the GPU's L2 cache may keep.
+    /// Without that every read crosses PCIe again (x17 v632: 1.8 us for each of 3,073 cubes
+    /// that share 36 corners). See [`pte::cached`] for what its batches need.
+    ///
+    /// # Safety
+    /// As [`Self::map_coherent`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn map_cached(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        va: u64,
+        pages: u64,
+        device_start: u64,
+        owned_iova: Range<u64>,
+        kind: u8,
+    ) -> Result<(), &'static str> {
+        unsafe {
+            self.map_leaves(mmio, clock, Aperture::CoherentSystem, Access::ReadWrite, true, va, pages, device_start, owned_iova, kind)
         }
     }
 
@@ -897,15 +932,54 @@ impl DynamicVas {
         kind: u8,
     ) -> Result<(), &'static str> {
         unsafe {
-            self.map_aperture(mmio, clock, Aperture::LocalVideo, va, pages, phys_start, owned_vram, kind)
+            self.map_aperture(mmio, clock, Aperture::LocalVideo, Access::ReadWrite, va, pages, phys_start, owned_vram, kind)
         }
     }
 
+    /// Map memory that belongs to another address space's program, for reading only.
+    ///
+    /// # Safety
+    /// Exclusive PRAMIN selector; `owned` stays that program's until unmapped and TLB-flushed.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn map_read_only(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        va: u64,
+        pages: u64,
+        start: u64,
+        owned: Range<u64>,
+        vram: bool,
+        kind: u8,
+    ) -> Result<(), &'static str> {
+        let aperture = if vram { Aperture::LocalVideo } else { Aperture::CoherentSystem };
+        unsafe { self.map_aperture(mmio, clock, aperture, Access::ReadOnly, va, pages, start, owned, kind) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn map_aperture(
         &mut self,
         mmio: &mut impl Mmio,
         clock: &mut impl Clock,
         aperture: Aperture,
+        access: Access,
+        va: u64,
+        pages: u64,
+        phys_start: u64,
+        owned: Range<u64>,
+        kind: u8,
+    ) -> Result<(), &'static str> {
+        unsafe { self.map_leaves(mmio, clock, aperture, access, false, va, pages, phys_start, owned, kind) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn map_leaves(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        aperture: Aperture,
+        access: Access,
+        cached: bool,
         va: u64,
         pages: u64,
         phys_start: u64,
@@ -924,10 +998,10 @@ impl DynamicVas {
                     aperture,
                     owned.clone(),
                     phys_start + page_idx * PAGE,
-                    Access::ReadWrite,
+                    access,
                     kind,
                 ) {
-                    Some(v) => batch[j] = v,
+                    Some(v) => batch[j] = if cached { pte::cached(v) } else { v },
                     None => {
                         res = Err("leaf");
                         break;
@@ -1268,6 +1342,11 @@ mod tests {
             pte::program_leaf(Aperture::CoherentSystem, iova.clone(), iova.start, Access::ReadWrite, 6).unwrap()
         );
 
+        // A program's own memory differs only in that the L2 cache may keep it.
+        unsafe { vas.map_cached(&mut mmio, &mut clock, mesa_va, 1, iova.start, iova.clone(), 6) }.unwrap();
+        assert_eq!(mmio.read64(leaf_phys), pte::program_leaf(Aperture::CoherentSystem, iova.clone(), iova.start, Access::ReadWrite, 6).unwrap() ^ 1 << 3);
+        unsafe { vas.map_coherent(&mut mmio, &mut clock, mesa_va, 1, iova.start, iova.clone(), 6) }.unwrap();
+
         // 3. Sparse on/off sets SPARSE_LEAF on unbacked pages without touching mapped ones.
         unsafe {
             vas.apply_sparse(&mut mmio, &mut clock, mesa_va, 4, true, |p| p < mesa_va + 2 * PAGE)
@@ -1366,6 +1445,52 @@ mod tests {
             assert!((0..512).all(|i| mmio.read64(pd1_fixed(i << 29)) == kept[i as usize]));
             assert_eq!(*spare.get_or_insert(vas.spare.len()), vas.spare.len());
         }
+    }
+
+    #[test]
+    fn another_programs_memory_is_mapped_for_reading_only() {
+        let local_base = 0x1000_0000u64;
+        let local = local_base..local_base + gr_vm::TABLE_PAGES as u64 * PAGE;
+        let root = local_base + gr_vm::ROOT_INDEX as u64 * PAGE;
+        let pool = PageTablePool::new(ProgramVram::new(0x2000_0000..0x2040_0000).unwrap(), ProgramSlot::new(1).unwrap());
+        let mut vas = DynamicVas::new(local, root, Some(pool));
+        let (mut mmio, mut clock) = (FakeMmio::new(), FakeClock(0));
+        for (va, memory, vram, aperture) in [
+            (VA_USABLE_START, 0x1_0000_0000..0x1_0000_2000u64, false, Aperture::CoherentSystem),
+            (VA_USABLE_START + WINDOW, 0x3000_0000..0x3000_2000, true, Aperture::LocalVideo),
+        ] {
+            unsafe { vas.map_read_only(&mut mmio, &mut clock, va, 2, memory.start, memory.clone(), vram, 0) }.unwrap();
+            let (at, _) = vas.lookup_leaf_entry(va + PAGE).unwrap();
+            let word = mmio.read64(at);
+            assert_eq!(word, pte::program_leaf(aperture, memory.clone(), memory.start + PAGE, Access::ReadOnly, 0).unwrap());
+            assert_ne!(word, pte::program_leaf(aperture, memory.clone(), memory.start + PAGE, Access::ReadWrite, 0).unwrap());
+            unsafe { vas.unmap_range(&mut mmio, &mut clock, va, 2, |_| false) }.unwrap();
+            assert_eq!(mmio.read64(at), 0);
+        }
+    }
+
+    #[test]
+    fn a_frame_takes_only_free_addresses_and_a_program_cannot_unbind_it() {
+        const FRAME: u64 = 8 * PAGE;
+        let mut t = PinTable::boxed();
+        let at = VA_USABLE_START + 0x10_0000;
+        let mine = t.insert(41, 0x4000_0000_0000, 0x1000, 8).unwrap();
+        t.record_bind(at, FRAME, mine).unwrap();
+        t.record_sparse_for(41, at + 4 * FRAME, FRAME, true).unwrap();
+        assert_eq!(t.free_for_frame(at + FRAME - PAGE, FRAME), Err("address_in_use"));
+        assert_eq!(t.free_for_frame(at + 4 * FRAME, PAGE), Err("address_in_use"));
+        assert_eq!(t.free_for_frame(VA_OWN_START, FRAME), Err("range"));
+        assert_eq!(t.free_for_frame(VA_USABLE_END - PAGE, FRAME), Err("range"));
+        assert_eq!(t.free_for_frame(at + FRAME + 1, FRAME), Err("range"));
+        assert_eq!(t.free_for_frame(at + FRAME, FRAME), Ok(()));
+
+        let frame = t.insert(u32::MAX, at + FRAME, 0x9_0000, 8).unwrap();
+        t.record_bind(at + FRAME, FRAME, frame).unwrap();
+        t.record_unbind_for(41, at, 2 * FRAME).unwrap();
+        assert!(!t.is_mapped(at) && t.is_mapped(at + FRAME));
+        assert_eq!(t.remove_if_unbound(frame), Err(UnpinError::Busy));
+        t.record_unbind_for(u32::MAX, at + FRAME, FRAME).unwrap();
+        assert!(t.remove_if_unbound(frame).is_ok());
     }
 
     #[test]

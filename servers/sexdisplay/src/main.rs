@@ -138,6 +138,7 @@ const MAX_RECTS: usize = 8;
 /// while active. Content belongs to that PD. The immutable catalog coordinator
 /// may manage geometry and hide its associated app/frame surfaces.
 mod surface_lifecycle;
+mod organza_out;
 /// The BOOT incarnation catalog, at crate root for display modules.
 use sex_pdx::app_catalog;
 mod text_transaction;
@@ -732,6 +733,8 @@ fn fast_content_row(row:*mut u32,x0:usize,x1:usize,y:usize,w:usize,h:usize,sourc
 /// The ink and selection of `surface_text_fg_at` for one row run.
 fn text_run(row:*mut u32,x0:usize,x1:usize,y:usize,surf:&Surface,metrics:sex_pdx::desktop_style::chrome::Metrics){
     if let Some((src,from,to))=program_pixel_row_for(y,x0,x1,surf,metrics){
+        // With Organza the GPU copies it after the body pass.
+        if organza_out::record_program_row(row,y,from,to,src,surf.owner_pd){return;}
         // Straight from the program's own region: one span copy per row.
         let out=unsafe{core::slice::from_raw_parts_mut(row.add(from),to-from)};
         for(i,o)in out.iter_mut().enumerate(){*o=unsafe{core::ptr::read_volatile(src.add(i))}&0x00FF_FFFF;}
@@ -1615,6 +1618,7 @@ static mut PANEL_BATTERY_NEXT: u64 = 0;
 /// Polls the sensors every two seconds; true when the text changed.
 fn panel_battery_poll(scale: u32, now: u64) -> bool {
     unsafe { if now < PANEL_BATTERY_NEXT { return false; } PANEL_BATTERY_NEXT = now + 2000; }
+    intel::rc6_watch(now);
     let Ok(s) = sex_pdx::power::sensors() else { return false };
     let mut text = [0u8; 24];
     let mut n = 0;
@@ -3032,16 +3036,18 @@ fn draw_frame_meter_hud(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::Sc
 /// Shell's exclusive program surface, when one is presented: draws its pixel page
 /// edge to edge (unless only the cursor moves) and returns true. Desktop body,
 /// chrome and the program tray are then skipped; overlays still draw on top.
-fn paint_fullscreen(fb:*mut u32,w:usize,total:usize,scene:&scene::SceneSnapshot,cursor_only:bool)->bool{
+fn paint_fullscreen(fb:*mut u32,w:usize,total:usize,span:Option<u8>,scene:&scene::SceneSnapshot,cursor_only:bool)->bool{
     let sid = unsafe { FULLSCREEN_SURFACE };
     if sid == 0 { return false; }
     let Some((surface, k)) = scene.surfaces.iter().find(|s| s.active && s.surface_id == sid)
         .and_then(|s| sex_pdx::pixel_region::index_of(s.owner_pd).map(|k| (s, k))) else { return false };
     if !cursor_only {
         let (pw, ph) = unsafe { PIXEL_SIZE[k] };
+        // One GPU copy (or the game's own image) in place of a CPU copy of every pixel.
+        let gpu = w != 0 && organza_out::fullscreen(fb, w, total / w, span, surface.owner_pd);
         let out = unsafe { core::slice::from_raw_parts_mut(fb, total) };
         unsafe {
-            fullscreen::paint(out, w, pixel_page_base(k) as *const u32, pw, ph);
+            if !gpu { fullscreen::paint(out, w, pixel_page_base(k) as *const u32, pw, ph); }
             APP_PRESENT_BITS |= surface_lifecycle::native_pixel_bit(surface.owner_pd, surface.surface_id);
         }
     }
@@ -3054,12 +3060,16 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     if plan.settle_only(){return true;}
     let (fb,w,h,total)=(target.pointer(),target.width(),target.height(),target.len());
     if !plan.is_full(){restore_cursor_under(fb,w,h,total,scene.metrics);}
-    let fullscreen = paint_fullscreen(fb,w,total,scene,plan.cursor_only());
+    let fullscreen = paint_fullscreen(fb,w,total,target.span(),scene,plan.cursor_only());
     if !fullscreen {
+        organza_out::begin(fb,w,h);
         let body=match plan.content{
             Content::Full=>raster_full(target,scene),Content::Area=>raster_area(target,scene),
             Content::Damage(rect)=>raster_damage(target,rect,scene),Content::None|Content::Settle|Content::Cursor=>true};
+        // A refused body is never published: the next begin drops what it deferred.
         if !body||plan.strip&&!raster_strip(target,scene){return false;}
+        // Deferred window content lands before glass and overlays read or cover it.
+        organza_out::finish(target.span());
         if !plan.cursor_only(){
             glass_body(fb,w,h,scene,plan);
             if plan.is_full()||matches!(plan.content,Content::Area)||plan.strip{
@@ -4877,6 +4887,8 @@ fn prepare_app_cleanup(lifecycle: &mut surface_lifecycle::Lifecycle, bar: &mut S
                 }
                 BITMAP_STORES.retire(info.target_pd,info.task_id);
                 (*core::ptr::addr_of_mut!(VK_SWAPCHAINS)).release_owner(info.target_pd);
+                // The GPU gives back the window's pages before the exit is acked.
+                organza_out::forget(info.target_pd);
                 for (index,stage) in TEXT_STAGES.iter_mut().enumerate() {
                     stage.retire(info.target_pd,info.task_id);
                     if !SURFACES[index].active { stage.reset(); }
@@ -5518,7 +5530,8 @@ pub extern "C" fn _start() -> ! {
         let mut full_cause: (u64, u32) = (0, 0);
         let mut prev_msg: (u64, u32) = (0, 0);
         for _drain_i in 0..DRAIN_MAX {
-            let Some(msg) = sex_pdx::pdx_try_listen_raw(0) else {
+            // Messages set aside while a frame waited for the GPU come first.
+            let Some(msg) = organza_out::stashed().or_else(|| sex_pdx::pdx_try_listen_raw(0)) else {
                 break;
             };
             drained += 1;
@@ -6889,7 +6902,14 @@ pub extern "C" fn _start() -> ! {
                     if outcome.needs_repaint {
                         needs_surface_redraw = true;
                     }
-                    let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                    // Organza draws this image straight from GPU memory: the program skips
+                    // its copy into the window page (it still shows the page's size).
+                    let status = if outcome.status == vk_swapchain::STATUS_OK && organza_out::composes_image(msg.caller_pd) {
+                        vk_swapchain::STATUS_COMPOSED
+                    } else {
+                        outcome.status
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
                 }
                 // The Shell's old window snapshot (OP_DISPLAY_SET_SNAPSHOT), still sent on every
                 // key and focus change: Display places windows from surface messages, so it is

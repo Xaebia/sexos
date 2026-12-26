@@ -259,17 +259,6 @@ pub fn program_image(len: usize) -> Option<ImageCopy> {
     crate::smp::tlb::flush_pages(pages, (0..pages).map(|i| window + i as u64 * 4096));
     Some(ImageCopy { frames, len, _held: held })
 }
-/// The page table for a 2 MiB span, with all of its entries clear.
-pub fn reserve_table(base: u64, pkey: u8, any_frame: u64) -> *mut u64 {
-    require_boot();
-    let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-    crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
-        .map_physical_range(VirtAddr::new(base), any_frame, 4096, flags, pkey).expect("BOOT_RECORD_TABLE_MAP");
-    let leaf = existing_leaf_address(base).expect("BOOT_RECORD_TABLE_LEAF");
-    unsafe { core::ptr::write_volatile(leaf as *mut u64, 0); }
-    x86_64::instructions::tlb::flush(VirtAddr::new(base));
-    leaf as *mut u64
-}
 /// Address space for one program row's arena; no page tables yet, every page absent.
 /// Tables are made on first use (`arena_leaf`) and frames are lent per run
 /// (`program_frames`), so the size, set once from what this machine holds, costs
@@ -303,6 +292,11 @@ pub fn reserve_arena(pkey: u8) -> (u64, usize) {
 /// visible to a program on another core that shares the key). One lock orders makers,
 /// so two cores cannot both create one table.
 pub fn arena_leaf(va: u64, pkey: u8) -> Option<u64> {
+    arena_leaf_from(va, pkey, || crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(0))
+}
+/// `arena_leaf` with the caller's own frames for any table it has to make, so a pool
+/// that set its tables aside at boot takes nothing from the machine's free frames later.
+pub fn arena_leaf_from(va: u64, pkey: u8, mut frame: impl FnMut() -> Option<u64>) -> Option<u64> {
     static MAKE: spin::Mutex<()> = spin::Mutex::new(());
     if let Some(leaf) = existing_leaf_address(va) { return Some(leaf); }
     let _held = MAKE.lock();
@@ -317,7 +311,7 @@ pub fn arena_leaf(va: u64, pkey: u8) -> Option<u64> {
         let slot = (hhdm + table + ((va >> shift) & 511) * 8) as *mut u64;
         let mut entry = unsafe { core::ptr::read_volatile(slot) };
         if entry & 1 == 0 {
-            let frame = crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(0)?;
+            let frame = frame()?;
             zero_frame(frame);
             entry = frame | link;
             unsafe { core::ptr::write_volatile(slot, entry); }
@@ -617,6 +611,23 @@ pub fn init_pixel_regions(display: u32) {
         grant(second, display_slot(k), RegionGrant::view(region_id(k), second_va, length, QUERY_VIEW | READ).peer(first.id));
     }
     crate::serial_println!("[boot.pixel.regions] display={} bytes={} whole_pages=1 rows={} lazy=1 runtime_mint=0", display, length, rows);
+}
+
+/// One late-input page per program row: Shell writes them all, each row reads its own.
+pub fn init_late_input(shell: u32) {
+    use sex_pdx::late_input::{CLIENT_SLOT, PAGE, REGION_ID, ROWS, SHELL_SLOT};
+    let length = PAGE * ROWS as u64;
+    let physical = backing(length);
+    if let Some(writer) = DOMAIN_REGISTRY.get(shell) {
+        let va = alias(writer, physical, length, true, false);
+        grant(writer, SHELL_SLOT, RegionGrant::view(REGION_ID, va, length, QUERY_VIEW | READ | WRITE));
+    }
+    for (k, target) in sex_pdx::program_pool::TARGETS.into_iter().enumerate() {
+        if let Some(row) = DOMAIN_REGISTRY.get(target) {
+            let va = alias(row, physical + k as u64 * PAGE, PAGE, false, false);
+            grant(row, CLIENT_SLOT, RegionGrant::view(REGION_ID, va, PAGE, QUERY_VIEW | READ).peer(shell));
+        }
+    }
 }
 
 /// One sound ring per program row: the program writes sound, Bell mixes and plays it

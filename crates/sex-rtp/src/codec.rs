@@ -7,6 +7,9 @@
 //! does the ordering) and hands back whole frames.
 use alloc::vec::Vec;
 
+/// Hard cap on a single depacketized media frame (4 MiB) to bound memory against missing-marker / missing-E floods.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 pub trait Packetizer {
     fn packetize(&mut self, frame: &[u8], mtu: usize) -> Vec<Vec<u8>>;
 }
@@ -20,6 +23,15 @@ pub struct Frame {
 pub trait Depacketizer {
     /// One payload, in sequence order, with its RTP marker.
     fn push(&mut self, payload: &[u8], marker: bool) -> Option<Frame>;
+
+    /// Drop any partial frame buffered so far.
+    fn reset(&mut self) {}
+
+    /// Push a payload with its RTP timestamp; drops any incomplete prior frame on timestamp jump.
+    fn push_timestamped(&mut self, payload: &[u8], timestamp: u32, marker: bool) -> Option<Frame> {
+        let _ = timestamp;
+        self.push(payload, marker)
+    }
 }
 
 /// Opus: one frame per packet, no payload header.
@@ -33,7 +45,7 @@ impl Packetizer for Opus {
 }
 impl Depacketizer for Opus {
     fn push(&mut self, p: &[u8], _marker: bool) -> Option<Frame> {
-        (!p.is_empty()).then(|| Frame { data: p.into(), keyframe: true })
+        (!p.is_empty() && p.len() <= MAX_FRAME_BYTES).then(|| Frame { data: p.into(), keyframe: true })
     }
 }
 
@@ -44,6 +56,7 @@ pub struct Vp8 {
     buf: Vec<u8>,
     started: bool,
     keyframe: bool,
+    last_ts: Option<u32>,
 }
 
 impl Packetizer for Vp8 {
@@ -88,6 +101,21 @@ pub fn vp8_descriptor(p: &[u8]) -> Option<(usize, bool, u8)> {
 }
 
 impl Depacketizer for Vp8 {
+    fn reset(&mut self) {
+        self.buf = Vec::new();
+        self.started = false;
+        self.keyframe = false;
+        self.last_ts = None;
+    }
+
+    fn push_timestamped(&mut self, p: &[u8], timestamp: u32, marker: bool) -> Option<Frame> {
+        if self.last_ts.is_some_and(|prev| prev != timestamp) {
+            self.reset();
+        }
+        self.last_ts = Some(timestamp);
+        self.push(p, marker)
+    }
+
     fn push(&mut self, p: &[u8], marker: bool) -> Option<Frame> {
         let (n, s, pid) = vp8_descriptor(p)?;
         let data = &p[n..];
@@ -100,9 +128,14 @@ impl Depacketizer for Vp8 {
         if !self.started {
             return None;
         }
+        if data.len() > MAX_FRAME_BYTES.saturating_sub(self.buf.len()) {
+            self.reset();
+            return None;
+        }
         self.buf.extend_from_slice(data);
         if marker {
             self.started = false;
+            self.last_ts = None;
             return Some(Frame { data: core::mem::take(&mut self.buf), keyframe: self.keyframe });
         }
         None
@@ -121,6 +154,7 @@ pub struct Vp9 {
     buf: Vec<u8>,
     started: bool,
     rx_key: bool,
+    last_ts: Option<u32>,
 }
 
 impl Packetizer for Vp9 {
@@ -196,6 +230,21 @@ pub fn vp9_descriptor(p: &[u8]) -> Option<(usize, bool, bool, bool)> {
 }
 
 impl Depacketizer for Vp9 {
+    fn reset(&mut self) {
+        self.buf = Vec::new();
+        self.started = false;
+        self.rx_key = false;
+        self.last_ts = None;
+    }
+
+    fn push_timestamped(&mut self, p: &[u8], timestamp: u32, marker: bool) -> Option<Frame> {
+        if self.last_ts.is_some_and(|prev| prev != timestamp) {
+            self.reset();
+        }
+        self.last_ts = Some(timestamp);
+        self.push(p, marker)
+    }
+
     fn push(&mut self, p: &[u8], marker: bool) -> Option<Frame> {
         let (n, b, e, inter) = vp9_descriptor(p)?;
         if b {
@@ -206,9 +255,15 @@ impl Depacketizer for Vp9 {
         if !self.started {
             return None;
         }
-        self.buf.extend_from_slice(&p[n..]);
+        let data = &p[n..];
+        if data.len() > MAX_FRAME_BYTES.saturating_sub(self.buf.len()) {
+            self.reset();
+            return None;
+        }
+        self.buf.extend_from_slice(data);
         if e || marker {
             self.started = false;
+            self.last_ts = None;
             return Some(Frame { data: core::mem::take(&mut self.buf), keyframe: self.rx_key });
         }
         None
@@ -221,6 +276,7 @@ pub struct H264 {
     buf: Vec<u8>,
     fu: Option<Vec<u8>>,
     keyframe: bool,
+    last_ts: Option<u32>,
 }
 
 /// Split an Annex B stream into NAL units (start codes 00 00 01 or 00 00 00 01).
@@ -270,7 +326,7 @@ impl Packetizer for H264 {
             stap.clear();
         };
         for nal in nals {
-            if nal.len() <= mtu {
+            if nal.len() <= mtu.min(u16::MAX as usize) {
                 let size = 1 + stap.iter().map(|n| 2 + n.len()).sum::<usize>() + 2 + nal.len();
                 if size > mtu {
                     flush(&mut stap, &mut out);
@@ -296,56 +352,100 @@ impl Packetizer for H264 {
 }
 
 impl H264 {
-    fn nal(&mut self, n: &[u8]) {
+    fn nal(&mut self, n: &[u8]) -> bool {
         if n.is_empty() {
-            return;
+            return true;
+        }
+        if 4usize.saturating_add(n.len()) > MAX_FRAME_BYTES.saturating_sub(self.buf.len()) {
+            self.reset();
+            return false;
         }
         if matches!(n[0] & 0x1f, 5 | 7) {
             self.keyframe = true;
         }
         self.buf.extend_from_slice(&[0, 0, 0, 1]);
         self.buf.extend_from_slice(n);
+        true
     }
 }
 
 impl Depacketizer for H264 {
+    fn reset(&mut self) {
+        self.buf = Vec::new();
+        self.fu = None;
+        self.keyframe = false;
+        self.last_ts = None;
+    }
+
+    fn push_timestamped(&mut self, p: &[u8], timestamp: u32, marker: bool) -> Option<Frame> {
+        if self.last_ts.is_some_and(|prev| prev != timestamp) {
+            self.reset();
+        }
+        self.last_ts = Some(timestamp);
+        self.push(p, marker)
+    }
+
     fn push(&mut self, p: &[u8], marker: bool) -> Option<Frame> {
         let t = p.first()? & 0x1f;
         match t {
-            1..=23 => self.nal(p),
+            1..=23 => {
+                self.fu = None;
+                if !self.nal(p) {
+                    return None;
+                }
+            }
             24 => {
+                self.fu = None;
                 let mut d = &p[1..];
                 while d.len() >= 2 {
                     let n = u16::from_be_bytes([d[0], d[1]]) as usize;
                     if d.len() < 2 + n {
                         break;
                     }
-                    let nal = d[2..2 + n].to_vec();
-                    self.nal(&nal);
+                    if !self.nal(&d[2..2 + n]) {
+                        return None;
+                    }
                     d = &d[2 + n..];
                 }
             }
             28 if p.len() >= 2 => {
                 let (s, e) = (p[1] & 0x80 != 0, p[1] & 0x40 != 0);
+                let frag = &p[2..];
                 if s {
-                    let mut v = Vec::from([p[0] & 0xe0 | p[1] & 0x1f]);
-                    v.extend_from_slice(&p[2..]);
+                    if 5usize.saturating_add(frag.len()) > MAX_FRAME_BYTES.saturating_sub(self.buf.len()) {
+                        self.reset();
+                        return None;
+                    }
+                    let mut v = Vec::with_capacity(1 + frag.len());
+                    v.push(p[0] & 0xe0 | p[1] & 0x1f);
+                    v.extend_from_slice(frag);
                     self.fu = Some(v);
                 } else if let Some(v) = self.fu.as_mut() {
-                    v.extend_from_slice(&p[2..]);
+                    let used = self.buf.len().saturating_add(4).saturating_add(v.len());
+                    if frag.len() > MAX_FRAME_BYTES.saturating_sub(used) {
+                        self.reset();
+                        return None;
+                    }
+                    v.extend_from_slice(frag);
                 }
                 if e {
                     if let Some(v) = self.fu.take() {
-                        self.nal(&v);
+                        if !self.nal(&v) {
+                            return None;
+                        }
                     }
                 }
             }
             _ => {}
         }
-        if marker && !self.buf.is_empty() {
+        if marker {
             self.fu = None;
-            let key = core::mem::take(&mut self.keyframe);
-            return Some(Frame { data: core::mem::take(&mut self.buf), keyframe: key });
+            self.last_ts = None;
+            if !self.buf.is_empty() {
+                let key = core::mem::take(&mut self.keyframe);
+                return Some(Frame { data: core::mem::take(&mut self.buf), keyframe: key });
+            }
+            self.keyframe = false;
         }
         None
     }

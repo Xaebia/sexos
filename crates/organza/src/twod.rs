@@ -256,6 +256,20 @@ impl TwoD {
         p.mthd(SUBCHANNEL, m::SET_PIXELS_FROM_MEMORY_SRC_X0_FRAC, &[0, src.x as u32, 0, src.y as u32]);
     }
 
+    /// Scales onto `dst` from 32.32 fixed-point source coordinates: `x0`/`y0`
+    /// is where `dst`'s top-left pixel samples, `du`/`dv` the source step per
+    /// destination pixel. Bilinear. UNPROVEN on hardware: whether the engine
+    /// adds half a texel to `x0` itself in centre mode (Nouveau's nv50 blit
+    /// passes the plain corner; we do the same).
+    pub fn blit_scaled_fixed(&mut self, p: &mut Push, dst: Rect, x0: u64, y0: u64, du: u64, dv: u64, op: Op, alpha: u8) {
+        if dst.is_empty() || du == 0 || dv == 0 { return; }
+        self.op(p, op, alpha);
+        self.sample(p, SAMPLE_CENTER_BILINEAR);
+        p.mthd(SUBCHANNEL, m::SET_PIXELS_FROM_MEMORY_DST_X0, &[dst.x as u32, dst.y as u32, dst.w as u32, dst.h as u32]);
+        p.mthd(SUBCHANNEL, m::SET_PIXELS_FROM_MEMORY_DU_DX_FRAC, &[du as u32, (du >> 32) as u32, dv as u32, (dv >> 32) as u32]);
+        p.mthd(SUBCHANNEL, m::SET_PIXELS_FROM_MEMORY_SRC_X0_FRAC, &[x0 as u32, (x0 >> 32) as u32, y0 as u32, (y0 >> 32) as u32]);
+    }
+
     /// Fills `r` of the destination with one colour (replace, no blending).
     pub fn fill(&mut self, p: &mut Push, r: Rect, color: u32) {
         if r.is_empty() { return; }

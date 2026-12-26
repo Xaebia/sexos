@@ -7,7 +7,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::device::{Bound, Buffer, Device, Error, Image, Queue};
+use crate::device::{Bound, Buffer, Device, Error, Image, Layout, Queue};
 use crate::image::{Address, Format, Sampler};
 
 const SIDE: u32 = 8;
@@ -27,12 +27,12 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<usize, Error> {
     let halves = dev.create_image(SIDE, SIDE, rgba16f)?;
     let floats = dev.create_image(SIDE, SIDE, r32f)?;
     let border = dev.create_sampler(&Sampler::NEAREST)?;
-    let mirror = dev.create_sampler(&Sampler { linear: true, address: [Address::MirroredRepeat; 2], ..Sampler::NEAREST })?;
+    let mirror = dev.create_sampler(&Sampler { linear: true, address: [Address::MirroredRepeat; 3], ..Sampler::NEAREST })?;
     let log = dev.create_buffer(64 * 2 * 16)?;
     let out = dev.create_buffer(64 * 4 * 16)?;
 
     let texel = |i: usize| i as u32 * 0x0301_0204 + 0x0010_2000;
-    let row = (source.desc.pitch / 4) as usize;
+    let row = pitch_words(&source);
     for y in 0..SIDE as usize {
         let line: Vec<u32> = (0..SIDE as usize).map(|x| texel(y * 8 + x)).collect();
         dev.write(&source.buffer, y * row, &line)?;
@@ -81,6 +81,11 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<usize, Error> {
 fn word_at<Q: Queue>(dev: &mut Device<Q>, image: &Image, i: usize) -> Result<u32, Error> {
     let mut w = [0u32];
     let b: Buffer = image.buffer;
-    dev.read(&b, i / 8 * (image.desc.pitch / 4) as usize + i % 8, &mut w)?;
+    dev.read(&b, i / 8 * pitch_words(image) + i % 8, &mut w)?;
     Ok(w[0])
+}
+
+/// Words from one row to the next (0 for an image that has no pitch).
+fn pitch_words(image: &Image) -> usize {
+    if let Layout::Linear(i) = image.layout { i.pitch as usize / 4 } else { 0 }
 }

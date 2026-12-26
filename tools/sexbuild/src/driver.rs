@@ -375,6 +375,40 @@ fn scan_targets(src: &str, stage: &Table) -> Vec<String> {
 
 /// Match the shell driver's opt-in Wild policy. The default keeps RUSTFLAGS byte-for-byte
 /// identical; Wild is selected only for groups named by SEXOS_WILD_GROUPS.
+/// Layouts in a row at which the same bytes must be refused before the search stops.
+const FIXED_LAYOUTS: u32 = 8;
+
+/// Tells a hit that no layout can move from a chance displacement. A displacement holds
+/// other bytes at every layout; a refused triple made by the code itself (the end of one
+/// instruction and the start of the next, or a constant) has the same bytes around it
+/// each time. Searching 512 layouts for one of those costs a quarter of an hour and
+/// cannot succeed.
+#[derive(Default)]
+struct FixedHits {
+    kept: Option<std::collections::BTreeSet<String>>,
+    layouts: u32,
+}
+
+impl FixedHits {
+    /// Takes the hits of one layout (`KeyHit::near`). Answers the bytes of a hit seen
+    /// at `FIXED_LAYOUTS` layouts in a row.
+    fn seen<'a>(&mut self, near: impl Iterator<Item = &'a str>) -> Option<String> {
+        let now: std::collections::BTreeSet<String> = near.map(str::to_string).collect();
+        let kept = match self.kept.take() {
+            Some(kept) => kept.intersection(&now).cloned().collect(),
+            None => now.clone(),
+        };
+        if kept.is_empty() {
+            (self.kept, self.layouts) = (Some(now), 1);
+            return None;
+        }
+        self.layouts += 1;
+        let first = kept.iter().next().cloned();
+        self.kept = Some(kept);
+        first.filter(|_| self.layouts >= FIXED_LAYOUTS)
+    }
+}
+
 fn apply_linker_hook(root: &Path, group: &str, rustflags: String) -> Result<String, String> {
     let mode = os::env_var("SEXOS_LINKER").unwrap_or_else(|| "rust-lld".to_string());
     if mode == "rust-lld" {
@@ -733,13 +767,19 @@ fn run_trace_inner(
                 if !done {
                     build_at(None)?;
                     let mut seed = 0u32;
+                    let mut fixed = FixedHits::default();
                     loop {
                         let hits = scan_all()?;
                         if hits.is_empty() {
                             break;
                         }
                         for (path, h) in &hits {
-                            println!("{path}: {} {:#x}", h.region, h.address_or_offset);
+                            println!("{path}: {} {:#x}  {}", h.region, h.address_or_offset, h.near);
+                        }
+                        if let Some(bytes) = fixed.seen(hits.iter().map(|(_, h)| h.near.as_str())) {
+                            return Err(format!(
+                                "[FAIL] {src} holds the same refused bytes at {FIXED_LAYOUTS} layouts in a row ({bytes}): this is fixed code, not a displacement, and no layout moves it"
+                            ));
                         }
                         seed += 1;
                         if seed > 512 {
@@ -1010,6 +1050,31 @@ mod tests {
     /// 51612273617 and 51612283467): only `web` was scanned, the manifest's other
     /// programs were not. Every program copied out of a build directory must be scanned
     /// by the stage that links it.
+    #[test]
+    fn a_hit_no_layout_moves_stops_the_search_and_a_moving_one_does_not() {
+        // A displacement: other bytes around the triple at every layout.
+        let mut moving = FixedHits::default();
+        for seed in 0..64 {
+            let near = format!("48 8d 05 [0f 01 ef] {seed:02x}");
+            assert_eq!(moving.seen([near.as_str()].into_iter()), None);
+        }
+        // Fixed code next to a hit that moves: found at the eighth layout in a row.
+        let mut fixed = FixedHits::default();
+        let rol_add = "c1 c3 [0f 01 ef] 89 d8";
+        for seed in 1..FIXED_LAYOUTS {
+            let other = format!("e8 [0f 01 ef] {seed:02x}");
+            assert_eq!(fixed.seen([rol_add, other.as_str()].into_iter()), None);
+        }
+        assert_eq!(fixed.seen([rol_add].into_iter()), Some(rol_add.to_string()));
+        // A clean stretch of other hits in between starts the count again.
+        let mut broken = FixedHits::default();
+        for _ in 1..FIXED_LAYOUTS {
+            assert_eq!(broken.seen([rol_add].into_iter()), None);
+        }
+        assert_eq!(broken.seen(["90 [0f 01 ef] 90"].into_iter()), None);
+        assert_eq!(broken.seen([rol_add].into_iter()), None);
+    }
+
     #[test]
     fn a_stage_scans_every_program_its_manifest_links() {
         let stage = parse_toml(

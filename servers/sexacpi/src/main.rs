@@ -825,6 +825,29 @@ fn next_message() -> Option<sex_pdx::PdxMessage> {
     let stashed = { let mut s = STASH.0.borrow_mut(); if s.is_empty() { None } else { Some(s.remove(0)) } };
     stashed.or_else(|| sex_pdx::pdx_try_listen_raw(0))
 }
+/// Tells the NVIDIA GPU service whether the laptop runs on AC or battery, so GSP-RM
+/// uses the matching clock and power policy (NVIDIA's driver does the same at init and
+/// on every change). Sent on each change and again every minute, because the GPU
+/// service may start, restart or wake after the last change.
+#[derive(Default)]
+struct GpuPowerSource { told: Option<bool>, next_ms: u64 }
+
+impl GpuPowerSource {
+    const REPEAT_MS: u64 = 60_000;
+    fn tell(&mut self, on_ac: Option<bool>, now: u64) {
+        use sex_pdx::nvidia_gpu as nv;
+        let Some(ac) = on_ac else { return };
+        if self.told == Some(ac) && now < self.next_ms { return; }
+        let source = if ac { nv::POWER_SOURCE_AC } else { nv::POWER_SOURCE_BATTERY };
+        let answer = call_gpu_driver(nv::POWER_SOURCE_OP, nv::POWER_SOURCE_VERSION, source, 100);
+        if self.told != Some(ac) {
+            serial_println!("[sexacpi.gpu.power_source] ac={} answer={:?}", ac as u8, answer);
+        }
+        self.told = Some(ac);
+        self.next_ms = now.saturating_add(Self::REPEAT_MS);
+    }
+}
+
 /// Send one request to the GPU driver (PD 53) and wait up to `wait_ms` for its answer,
 /// which comes back as its own message (type 1 from PD 53), not as the call's status.
 /// Err: not delivered (no route, driver down). Ok(None): no answer in time.
@@ -1241,6 +1264,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut next_read = 0u64;
     let mut last = w::Sensors::default();
+    let mut gpu_power = GpuPowerSource::default();
     let mut mic_mute_events = 0u8;
     let mut gpe_seen = [0u32; 256];
     loop {
@@ -1305,6 +1329,7 @@ pub extern "C" fn _start() -> ! {
             });
             s.mic_mute_events = mic_mute_events;
             if let Some(a) = amd.as_mut() { bounded(|| a.power_source(aml, s.on_ac)); }
+            gpu_power.tell(s.on_ac, now);
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.
             if s != last {

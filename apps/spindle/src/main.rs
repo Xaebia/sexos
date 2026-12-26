@@ -903,7 +903,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         // A power cut on purpose (no flush): the x17 power-cut loop, scripts/x17/powercut_loop.py.
         b"powercut"=>{if args!=b"yes"{sb.push(b"powercut yes: cuts the power now, nothing is flushed (unsaved work is lost)");}else{sex_pdx::serial_record!("[spindle.powercut] go=1");let e=sex_pdx::power::cut();sex_pdx::serial_record!("[spindle.powercut] ok=0 status={:#x}",e);sb.push(b"powercut: not allowed");}true},
         b"profile"=>{power_command::profile_command(args,sb);true},
-        b"fan"=>{power_command::fan_command(sb);true},
+        b"fan"|b"fans"=>{power_command::fan_command(args,sb);true},
         b"gpu"=>{power_command::gpu_command(args,sb);true},
         b"record"=>{unsafe{record_command::RECORD.start(args,sb);}true},
         b"record-stop"=>{unsafe{record_command::RECORD.stop(args,sb);}true},
@@ -2958,6 +2958,8 @@ pub extern "C" fn _start() -> ! {
             // The tether and `hw record` poll on their own clocks: draw only when they said something.
             let before=sb.total_lines;
             unsafe{(*core::ptr::addr_of_mut!(tether_command::TETHER)).step(sb,fetch_command::FETCH.region_in_use(),now);}
+            // Tether's hands follow the live tether (`tether input off` keeps them off).
+            unsafe{let live=(*core::ptr::addr_of!(tether_command::TETHER)).live_control();(*core::ptr::addr_of_mut!(silk_command::SILK)).hands(live,sb);}
             unsafe{(*core::ptr::addr_of_mut!(wifi_command::WIFI)).step(sb,now);}
             let files_free=unsafe{!session_command::SESSION.io_busy()&&!autoconf::AUTOCONF.io_busy()&&!play_command::PLAY.busy()&&!capture_command::CAPTURE.busy()&&!fetch_command::FETCH.busy()&&!update_command::UPDATE.busy()&&!pkg_command::PKG.busy()&&!record_command::RECORD.sending()&&HELD_LEN==0};
             hw_command::tick(sb,files_free,now);

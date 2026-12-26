@@ -57,18 +57,22 @@ impl Packet {
                 return Err(Error::Malformed);
             }
             let profile = be16(&b[off..]);
-            let len = be16(&b[off + 2..]) as usize * 4;
+            let len = (be16(&b[off + 2..]) as usize) * 4;
             let start = off + 4;
-            if b.len() < start + len {
+            let ext_end = start.checked_add(len).ok_or(Error::Malformed)?;
+            if b.len() < ext_end {
                 return Err(Error::Malformed);
             }
-            extensions = parse_extensions(profile, &b[start..start + len])?;
-            off = start + len;
+            extensions = parse_extensions(profile, &b[start..ext_end])?;
+            off = ext_end;
         }
         let mut end = b.len();
         let mut padding = 0;
         if b[0] & 0x20 != 0 {
-            padding = *b.last().unwrap();
+            if end <= off {
+                return Err(Error::Malformed);
+            }
+            padding = b[end - 1];
             if padding == 0 || end - off < padding as usize {
                 return Err(Error::Malformed);
             }
@@ -87,9 +91,18 @@ impl Packet {
         })
     }
 
-    pub fn write(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(12 + self.payload.len() + 32);
+    /// Serialize this packet, rejecting headers that exceed RFC 3550 / RFC 8285 limits.
+    pub fn try_write(&self) -> Result<Vec<u8>, Error> {
+        if self.csrc.len() > 15 {
+            return Err(Error::TooLarge);
+        }
+        if self.payload_type > 127 {
+            return Err(Error::Malformed);
+        }
         let x = !self.extensions.is_empty();
+        let mut v = Vec::with_capacity(
+            12 + self.csrc.len() * 4 + self.payload.len() + self.padding as usize + if x { 32 } else { 0 },
+        );
         v.push(0x80 | if self.padding > 0 { 0x20 } else { 0 } | if x { 0x10 } else { 0 } | self.csrc.len() as u8);
         v.push(if self.marker { 0x80 } else { 0 } | self.payload_type);
         v.extend_from_slice(&self.seq.to_be_bytes());
@@ -99,14 +112,18 @@ impl Packet {
             v.extend_from_slice(&c.to_be_bytes());
         }
         if x {
-            write_extensions(&mut v, &self.extensions);
+            try_write_extensions(&mut v, &self.extensions)?;
         }
         v.extend_from_slice(&self.payload);
         if self.padding > 0 {
             v.extend(core::iter::repeat(0).take(self.padding as usize - 1));
             v.push(self.padding);
         }
-        v
+        Ok(v)
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        self.try_write().expect("invalid RTP packet")
     }
 
     pub fn extension(&self, id: u8) -> Option<&[u8]> {
@@ -135,7 +152,7 @@ fn parse_extensions(profile: u16, d: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, Error>
             if id == 15 {
                 break;
             }
-            if i + 1 + len > d.len() {
+            if id == 0 || i + 1 + len > d.len() {
                 return Err(Error::Malformed);
             }
             v.push((id, d[i + 1..i + 1 + len].into()));
@@ -162,8 +179,14 @@ fn parse_extensions(profile: u16, d: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, Error>
 }
 
 /// One-byte form when every id is 1..=14 and every value 1..=16 bytes, else two-byte.
-fn write_extensions(v: &mut Vec<u8>, exts: &[(u8, Vec<u8>)]) {
+fn try_write_extensions(v: &mut Vec<u8>, exts: &[(u8, Vec<u8>)]) -> Result<(), Error> {
+    if exts.iter().any(|(id, _)| *id == 0) {
+        return Err(Error::Malformed);
+    }
     let one = exts.iter().all(|(id, d)| (1..=14).contains(id) && (1..=16).contains(&d.len()));
+    if !one && exts.iter().any(|(_, d)| d.len() > u8::MAX as usize) {
+        return Err(Error::TooLarge);
+    }
     let start = v.len();
     v.extend_from_slice(&if one { 0xbedeu16 } else { 0x1000 }.to_be_bytes());
     v.extend_from_slice(&[0, 0]);
@@ -179,13 +202,17 @@ fn write_extensions(v: &mut Vec<u8>, exts: &[(u8, Vec<u8>)]) {
     while (v.len() - start) % 4 != 0 {
         v.push(0);
     }
-    let words = ((v.len() - start - 4) / 4) as u16;
-    v[start + 2..start + 4].copy_from_slice(&words.to_be_bytes());
+    let words = (v.len() - start - 4) / 4;
+    if words > u16::MAX as usize {
+        return Err(Error::TooLarge);
+    }
+    v[start + 2..start + 4].copy_from_slice(&(words as u16).to_be_bytes());
+    Ok(())
 }
 
 /// abs-send-time: 6.18 fixed-point seconds, 24 bits, from microseconds.
 pub fn abs_send_time(now_us: u64) -> [u8; 3] {
-    let v = ((now_us << 18) / 1_000_000) as u32 & 0xff_ffff;
+    let v = (((now_us as u128) << 18) / 1_000_000) as u32 & 0xff_ffff;
     [(v >> 16) as u8, (v >> 8) as u8, v as u8]
 }
 
@@ -222,7 +249,7 @@ impl SeqUnwrapper {
             None => seq as u64 + 0x1_0000,
             Some(l) => {
                 let d = seq.wrapping_sub(l as u16) as i16 as i64;
-                (l as i64 + d).max(0) as u64
+                l.saturating_add_signed(d)
             }
         }
     }
