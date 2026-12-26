@@ -1,10 +1,14 @@
 # Merge-Queue Guardian: zero-LLM-cost self-healer for the master merge queue.
-# Runs every 15 minutes to dequeue [UNMERGEABLE] poison entries, re-enqueue
-# evicted CLEAN PRs (bounded retry cap), retarget stacked PRs whose base
-# branch has already merged into master, and cancel orphaned merge_group runs.
+# Runs on Rust CI merge_group completions and every 15 minutes as backstop to
+# dequeue confirmed poison entries, re-enqueue evicted CLEAN PRs (bounded retry
+# cap), retarget stacked PRs whose base branch has already merged into master,
+# cancel orphaned merge_group runs, and persist sliding-window flake state.
 name: Merge-Queue Guardian
 
 on:
+  workflow_run:
+    workflows: [Rust CI]
+    types: [completed]
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
@@ -19,30 +23,75 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
   actions: write
+  checks: read
+  statuses: read
 
 jobs:
   guard:
-    if: github.repository == 'Xaebia/sexos' || github.event_name == 'workflow_dispatch'
+    if: (github.repository == 'Xaebia/sexos' || github.event_name == 'workflow_dispatch') && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Run Merge-Queue Guardian self-tests
-        run: python3 scripts/mq_guardian.py --self-test
+        run: |
+          python3 scripts/mq_guardian.py --self-test
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_mq_guardian.py' -v
+
+      - name: Restore flake telemetry state
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mq-guardian-state
+          key: mq-guardian-flake-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mq-guardian-flake-state-
 
       - name: Run Merge-Queue Guardian
+        id: guardian
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          FLAKE_STATE_FILE: ${{ runner.temp }}/mq-guardian-state/flake-state.json
+          FLAKE_REPORT_JSON: ${{ runner.temp }}/mq-guardian-reports/flake-report.json
+          FLAKE_REPORT_MD: ${{ runner.temp }}/mq-guardian-reports/flake-report.md
         run: |
+          mkdir -p "${{ runner.temp }}/mq-guardian-state" "${{ runner.temp }}/mq-guardian-reports"
+          rc=0
           if [ "$DRY_RUN" = "1" ]; then
-            python3 scripts/mq_guardian.py --dry-run --repo "${{ github.repository }}"
+            python3 scripts/mq_guardian.py --dry-run --repo "$GH_REPO" \
+              --flake-state-file "$FLAKE_STATE_FILE" \
+              --flake-report-json "$FLAKE_REPORT_JSON" \
+              --flake-report-md "$FLAKE_REPORT_MD" || rc=$?
           else
-            python3 scripts/mq_guardian.py --apply --repo "${{ github.repository }}"
+            python3 scripts/mq_guardian.py --apply --repo "$GH_REPO" \
+              --flake-state-file "$FLAKE_STATE_FILE" \
+              --flake-report-json "$FLAKE_REPORT_JSON" \
+              --flake-report-md "$FLAKE_REPORT_MD" || rc=$?
           fi
+          if [ "$DRY_RUN" != "1" ] && [ -s "$FLAKE_STATE_FILE" ]; then
+            echo "state_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+
+      - name: Save flake telemetry state
+        if: ${{ !cancelled() && steps.guardian.outputs.state_ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mq-guardian-state
+          key: mq-guardian-flake-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload flake telemetry report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mq-guardian-flake-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mq-guardian-reports/
+          retention-days: 7
+          if-no-files-found: ignore
