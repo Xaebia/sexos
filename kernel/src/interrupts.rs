@@ -602,13 +602,16 @@ fn reschedule(stack_frame: &mut InterruptStackFrame) {
             // ends) must not keep running user code just because nothing else is
             // ready: save its frame and leave it, as the page-fault path does.
             let current = sched.current_task.load(Ordering::Acquire);
-            if current.is_null() || !unsafe { (*current).state.snapshot().exited } {
+            // The same holds for a program while the desktop sleeps (`scheduler::asleep`).
+            let leave = |t: &crate::scheduler::Task| t.state.snapshot().exited || crate::scheduler::asleep(t.context.pd_id);
+            if current.is_null() || !leave(unsafe { &*current }) {
                 unsafe { send_eoi(); }
                 return;
             }
             unsafe {
                 let ctx = &mut (*current).context;
                 save_user_frame(ctx, stack_frame);
+                crate::gate::keep_live_pkru(ctx, stack_frame);
                 send_eoi();
                 let next = crate::scheduler::wait_for_local_resume_or_switch(sched);
                 crate::gdt::update_tss_rsp0(x86_64::VirtAddr::new((*next).kstack_top + 168));

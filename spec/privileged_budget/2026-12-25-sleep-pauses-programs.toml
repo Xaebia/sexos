@@ -1,0 +1,2 @@
+change = 54
+reason = "Raised. Sleep pauses programs: on power::CTL_SLEEP the scheduler holds every program, record and browser task off the processor (scheduler::FROZEN, asleep, freeze, thaw) and lets them run again on wake. Which task may run is the scheduler's own decision and cannot be a server."
