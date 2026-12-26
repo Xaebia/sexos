@@ -13,8 +13,8 @@
     can run, and then waits in the driver. After 8 ms it sleeps between its questions as before,
     so a long wait does not keep a core busy.
 - **Needs:** a driver that sees the end of a batch without a call to the service (status page or
-  the program's own done word). Both are in the Mesa driver since PR 1714; the 1 ms wait dates from
-  before that.
+  the program's own done word). The Mesa 26.3.3 driver has both; the 1 ms wait dates from a
+  service that told only a waiting caller. `vkGetFenceStatus` alone needs the same.
 - **To compare:** `--env CROSSDRESS_PRESENT=wait` turns the early present off.
 - **Checked on the host:** the order of turns and the sleeps (unit test), Crossdress's own tests,
   the Vulkan triangle on lavapipe. The Wine and DXVK tests skip here, for want of their files.
