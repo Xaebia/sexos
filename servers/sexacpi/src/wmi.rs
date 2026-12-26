@@ -71,7 +71,12 @@ pub struct Awcc { dev: AmlName, method: [u8; 4], pub inventory: awcc::Inventory,
     rescued_from: Option<u8>, hot_reads: u16,
     /// How hard the fans work (`CTL_FANS`); `dirty` rewrites every boost on the next
     /// reading (after a profile change or a wake the firmware may have dropped them).
-    pub fans: awcc::Fans, dirty: bool }
+    pub fans: awcc::Fans, dirty: bool,
+    /// The desktop sleeps (lid shut or Sleep): no fan floor, heat curves only.
+    asleep: bool,
+    /// Asleep: whether the floor came back with heat (`awcc::sleep_floor`), and the profile
+    /// to go back to on wake (balanced while asleep: performance kept them up, v660).
+    sleep_floor: bool, wake_profile: Option<u8> }
 
 impl Awcc {
     pub fn find(aml: &Aml, devices: &[Device]) -> Option<Self> {
@@ -101,7 +106,13 @@ impl Awcc {
         // profiles without it (v649) yet has the G-Mode key. Other vendors never get here.
         let fans = awcc::default_fans(&inventory);
         serial_println!("[sexacpi.awcc.fans] mode={} why=default", fans.name());
-        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from: None, hot_reads: 0, fans, dirty: true })
+        // G-Mode outlives a restart in the firmware (lid test 12-25: a rescue was on when the
+        // machine was restarted, and the next boot kept G-Mode for good). Take a G-Mode found
+        // at start as a rescue in progress: it ends at the leave temperature, back to balanced.
+        let balanced = inventory.profiles().iter().copied().find(|&p| awcc::kind(p) == Some(awcc::Kind::Balanced));
+        let rescued_from = (fans != awcc::Fans::Firmware && last.profile.and_then(awcc::kind) == Some(awcc::Kind::GMode)).then_some(balanced).flatten();
+        if let Some(b) = rescued_from { serial_println!("[sexacpi.awcc.rescue] step=adopt found=gmode back_to={:#04x}", b); }
+        Some(Self { dev: dev.path.clone(), method, inventory, last, reads: 0, boost: [0; awcc::MAX_RESOURCES], rescued_from, hot_reads: 0, fans, dirty: true, asleep: false, sleep_floor: false, wake_profile: None })
     }
 
     fn fw<'a>(&'a self, aml: &'a Aml) -> Wmax<'a> { Wmax { aml, dev: &self.dev, method: self.method } }
@@ -159,7 +170,12 @@ impl Awcc {
     /// Speeds the fans up earlier than the balanced firmware curve does (`awcc::steer`):
     /// a boost on top of that curve, so the firmware's own protection stays in charge.
     fn steer(&mut self, aml: &Aml) {
-        let want = awcc::steer_fans(&self.inventory, &self.last, &self.boost, self.fans);
+        if self.asleep {
+            let on = awcc::sleep_floor(awcc::hottest(&self.inventory, &self.last), self.sleep_floor);
+            if on != self.sleep_floor { serial_println!("[sexacpi.awcc.fans] asleep=1 floor={} hottest={}", on as u8, awcc::hottest(&self.inventory, &self.last).map_or(-1, |c| c as i32)); }
+            self.sleep_floor = on;
+        }
+        let want = awcc::steer_fans(&self.inventory, &self.last, &self.boost, self.fans, self.asleep && !self.sleep_floor);
         let inv = self.inventory;
         let dirty = core::mem::take(&mut self.dirty);
         for (i, f) in inv.fans().iter().enumerate() {
@@ -182,8 +198,29 @@ impl Awcc {
         self.refresh(aml);
     }
 
-    /// After a wake: write every boost again.
-    pub fn rewrite(&mut self) { self.dirty = true; }
+    /// Sleep entry or exit: drop or restore the floor, and write every boost again (the
+    /// firmware may have dropped them).
+    pub fn sleep(&mut self, aml: &Aml, enter: bool) {
+        self.asleep = enter;
+        self.sleep_floor = false;
+        self.dirty = true;
+        let inv = self.inventory;
+        // Asleep: the balanced fan table (quieter than performance; a G-Mode rescue in
+        // progress stays). Awake: the person's own profile again.
+        if self.fans != awcc::Fans::Firmware && self.rescued_from.is_none() {
+            let balanced = inv.profiles().iter().copied().find(|&p| awcc::kind(p) == Some(awcc::Kind::Balanced));
+            let switch = if enter {
+                let cur = self.last.profile;
+                if cur.is_some() && cur != balanced { self.wake_profile = cur; balanced } else { None }
+            } else { self.wake_profile.take() };
+            if let Some(id) = switch {
+                let ok = awcc::activate(&mut self.fw(aml), &inv, id);
+                serial_println!("[sexacpi.awcc.set] kind={} firmware={:#04x} why=sleep enter={} ok={}", awcc::kind(id).map_or("unknown", awcc::kind_name), id, enter as u8, ok as u8);
+            }
+        }
+        serial_println!("[sexacpi.awcc.fans] mode={} asleep={}", self.fans.name(), enter as u8);
+        self.refresh(aml);
+    }
 
     /// Follows the desktop's power profile with the matching firmware thermal profile.
     pub fn follow(&mut self, aml: &Aml, p: Profile) {

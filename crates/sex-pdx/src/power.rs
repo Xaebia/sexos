@@ -335,6 +335,11 @@ pub const FANS_LOW: u8 = 1;
 pub const FANS_MEDIUM: u8 = 2;
 pub const FANS_HIGH: u8 = 3;
 pub const FANS_COOL70: u8 = 4;
+/// Cap the CPU package's power (Intel PL1 and PL2) at `value` watts; 0 gives the firmware's
+/// limits back. Off (0) by default: a cap makes the machine cooler and slower under long
+/// loads. Handled in the kernel (MSR 0x610); refused (`DENIED`) when the firmware locked it.
+/// Logs `[acpi.cpu.cap]`. `PROFILE` right is enough (Spindle's `cpucap`). ABI 2026-12-25: new.
+pub const CTL_CPU_CAP: u64 = 11;
 pub const BUTTON_FALLBACK_TICKS: u64 = 10_000;
 pub const fn control_word(command: u64, value: u8) -> u64 { command | (value as u64) << 8 }
 
