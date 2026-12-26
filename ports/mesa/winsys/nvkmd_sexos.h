@@ -25,6 +25,7 @@ struct nvkmd_sexos_ctx {
    struct sexos_nvk_ctx ctx;
    const struct sexos_nvk3_status *status;
    struct nvkmd_mem *done; /* the done word and its pushes, may be NULL */
+   struct nvkmd_mem *trace; /* GPU times per batch, only when asked for */
    bool is_bind;
 };
 

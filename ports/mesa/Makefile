@@ -14,7 +14,7 @@ check:
 	$(OUT)/test_sync
 	$(CC) $(CFLAGS) winsys/test_ctx.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c -o $(OUT)/test_ctx
 	$(OUT)/test_ctx
-	$(CC) $(CFLAGS) -I../mesa-nvk winsys/test_pdx.c winsys/sexos_nvk_pdx.c winsys/sexos_nvk_late.c ../mesa-nvk/device_info_v2.c -o $(OUT)/test_pdx
+	$(CC) $(CFLAGS) -I../mesa-nvk winsys/test_pdx.c winsys/sexos_nvk_pdx.c winsys/sexos_nvk_ctx.c winsys/sexos_nvk_sync.c winsys/sexos_nvk_mem.c winsys/sexos_nvk_late.c ../mesa-nvk/device_info_v2.c -o $(OUT)/test_pdx
 	$(OUT)/test_pdx
 	$(CC) $(CFLAGS) winsys/test_late.c winsys/sexos_nvk_late.c -lpthread -o $(OUT)/test_late
 	$(OUT)/test_late

@@ -16,6 +16,11 @@ struct sexos_nvk_ctx {
    uint32_t *done_slots; /* pushes that write the done word, or NULL */
    uint64_t done_va;
    uint32_t done_count;
+   uint32_t *trace_slots; /* see sexos_nvk_ctx_use_trace, or NULL */
+   uint64_t trace_va;
+   uint64_t trace_read;   /* the batches up to this point are counted */
+   uint64_t trace_begun;  /* the point whose begin stamp is written */
+   uint64_t trace_end;    /* GPU time at which the last counted batch ended */
 };
 
 /* Words of one such push, and the memory all of them take with the word. */
@@ -30,6 +35,22 @@ bool sexos_nvk_ctx_init(struct sexos_nvk_ctx *ctx, struct sexos_nvk3_ring *ring,
  * wait then reads the program's own memory: no call, and no service in between.
  * The status page still counts, also for the few batches that write nothing. */
 void sexos_nvk_ctx_use_done(struct sexos_nvk_ctx *ctx, void *map, uint64_t gpu_va);
+/* When the GPU began and ended each batch, for finding lost time. */
+#define SEXOS_NVK_TRACE_SLOT_DW 32u
+#define SEXOS_NVK_TRACE_SLOTS 256u
+#define SEXOS_NVK_TRACE_BYTES (4u * SEXOS_NVK_TRACE_SLOT_DW * SEXOS_NVK_TRACE_SLOTS)
+struct sexos_nvk_gpu_trace {
+   uint64_t batches;  /* batches counted */
+   uint64_t busy_ns;  /* the GPU worked on one */
+   uint64_t cpu_ns;   /* the GPU had none, and the program had not handed one over */
+   uint64_t start_ns; /* one was handed over and the GPU had not begun it */
+};
+/* `map` and `gpu_va` as for the done word, SEXOS_NVK_TRACE_BYTES. */
+void sexos_nvk_ctx_use_trace(struct sexos_nvk_ctx *ctx, void *map, uint64_t gpu_va);
+/* Two clocks read at the same moment; call about once a second. */
+void sexos_nvk_trace_clocks(uint64_t gpu_ns, uint64_t tsc);
+/* What was counted since the last call. */
+void sexos_nvk_trace_take(struct sexos_nvk_gpu_trace *out);
 /* Call after the context is idle or lost, before the pages are returned. */
 void sexos_nvk_ctx_finish(struct sexos_nvk_ctx *ctx);
 

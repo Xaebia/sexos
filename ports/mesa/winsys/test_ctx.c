@@ -147,6 +147,56 @@ int main(void)
       sexos_nvk_ctx_finish(&c);
    }
 
+   /* GPU times: a stamp before the batch's first commands and one after them. */
+   {
+      static struct model D;
+      static uint32_t slots[SEXOS_NVK_TRACE_BYTES / 4];
+      struct sexos_nvk_ctx d;
+      const struct sexos_nvk3_port pd = { kick, yield, &D };
+      D.status = B.status;
+      D.status.context = 4;
+      D.status.awake = 1;
+      D.status.completed = 0;
+      assert(sexos_nvk_ctx_init(&d, &D.ring, &D.status, &pd));
+      sexos_nvk_ctx_use_trace(&d, slots, 0x3456780000);
+      struct sexos_nvk_gpu_trace t;
+      sexos_nvk_trace_take(&t);
+      /* The CPU's clock runs three times as fast as the GPU's. */
+      sexos_nvk_trace_clocks(1000000, 3000000);
+      const uint64_t tsc0 = __builtin_ia32_rdtsc();
+      sexos_nvk_trace_clocks(1000000 + (tsc0 - 3000000) / 3, tsc0);
+      uint64_t gpu = 1000000 + (tsc0 - 3000000) / 3 - 1000000;
+      for (uint32_t i = 1; i <= 600; i++) {
+         const uint32_t first = d.writer.tail;
+         assert(sexos_nvk_ctx_exec(&d, 0x120000000, 64, false) == SEXOS_NVK_OK);
+         assert(sexos_nvk_ctx_exec(&d, 0x120000000, 64, false) == SEXOS_NVK_OK);
+         assert(sexos_nvk_ctx_seal(&d, &point) == SEXOS_NVK_OK && point == i);
+         assert(d.writer.tail - first == 5);
+         uint32_t *s = slots + i % 256 * 32;
+         assert(s[5] == 0x02000001 && s[13] == 0x02100001 && s[3] == i && s[11] == i);
+         assert(s[1] == 0x56780000 + i % 256 * 128 + 64 && s[9] == s[1] + 16);
+         /* What the GPU would write: 5 of nothing, 30 of work. */
+         s[16] = s[20] = i;
+         *(uint64_t *)(s + 18) = gpu + 5;
+         *(uint64_t *)(s + 22) = gpu += 35;
+         D.status.head = d.writer.tail;
+         D.status.completed = i;
+      }
+      sexos_nvk_trace_take(&t);
+      /* The first batch has none before it; the last is counted with the next one. */
+      assert(t.batches == 598 && t.busy_ns == 598 * 30 && t.cpu_ns + t.start_ns == 598 * 5);
+      /* A GPU that stops: at most 255 batches ahead are stamped, none is overwritten. */
+      const uint32_t before = d.writer.tail;
+      for (uint32_t i = 601; i <= 1000; i++) {
+         assert(sexos_nvk_ctx_exec(&d, 0x120000000, 64, false) == SEXOS_NVK_OK);
+         D.status.head = d.writer.tail;
+         assert(sexos_nvk_ctx_seal(&d, &point) == SEXOS_NVK_OK);
+         D.status.completed = 600;
+      }
+      assert(d.writer.tail - before == 255 * 4 + 145 * 2);
+      sexos_nvk_ctx_finish(&d);
+   }
+
    /* B waits for work on A that the GPU has not finished: B's batch is
     * held behind it and completes only after A does. */
    b_runs = false; /* B's service is asleep while we build */

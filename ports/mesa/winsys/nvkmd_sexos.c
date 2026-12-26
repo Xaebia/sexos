@@ -116,6 +116,8 @@ nvkmd_sexos_ctx_destroy(struct nvkmd_ctx *_ctx)
    sexos_nvk_ctx_finish(&ctx->ctx);
    if (ctx->done)
       nvkmd_mem_unref(ctx->done);
+   if (ctx->trace)
+      nvkmd_mem_unref(ctx->trace);
    dev->service->ctx_destroy(dev->service->user, status);
    simple_mtx_destroy(&ctx->mutex);
    FREE(ctx);
@@ -260,6 +262,17 @@ const struct nvkmd_ctx_ops nvkmd_sexos_bind_ctx_ops = {
    .flush = nvkmd_sexos_ctx_flush,
 };
 
+/* For a program that wants to know where its GPU time goes: `on` before the
+ * device is made; then `sexos_nvk_gpu_trace_take` about once a second. */
+static bool sexos_nvk_trace_wanted;
+
+void sexos_nvk_gpu_trace_on(void);
+void
+sexos_nvk_gpu_trace_on(void)
+{
+   sexos_nvk_trace_wanted = true;
+}
+
 static VkResult
 nvkmd_sexos_create_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
                        enum nvkmd_engines engines, struct nvkmd_ctx **ctx_out)
@@ -282,6 +295,14 @@ nvkmd_sexos_create_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
       sexos_nvk_ctx_use_done(&ctx->ctx, map, ctx->done->va->addr);
       if (dev->service->ctx_done)
          dev->service->ctx_done(dev->service->user, ctx->status, map);
+   }
+   if (sexos_nvk_trace_wanted && !ctx->is_bind &&
+       nvkmd_dev_alloc_mapped_mem(_dev, log_obj, SEXOS_NVK_TRACE_BYTES, 0,
+                                  NVKMD_MEM_GART | NVKMD_MEM_COHERENT, NVKMD_MEM_MAP_RDWR,
+                                  &ctx->trace) == VK_SUCCESS) {
+      void *map = ctx->trace->map;
+      memset(map, 0, SEXOS_NVK_TRACE_BYTES);
+      sexos_nvk_ctx_use_trace(&ctx->ctx, map, ctx->trace->va->addr);
    }
    *ctx_out = &ctx->base;
    return VK_SUCCESS;

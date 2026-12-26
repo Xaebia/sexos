@@ -3,6 +3,7 @@
  * (crates/sex-pdx/NVK_V3.md) and the device facts protocol
  * (ports/mesa-nvk/DEVICE_INFO_V2.md). */
 #include "sexos_nvk_pdx.h"
+#include "sexos_nvk_ctx.h"
 
 #include "device_info_v2.h"
 #include "sexos_nvk_late.h"
@@ -353,6 +354,17 @@ pdx_gpu_timestamp(void *user)
    uint64_t ns = 0;
    call(SEXOS_NVK3_TIMESTAMP, c->epoch, 0, CALL_TIMEOUT_MS, &ns);
    return ns;
+}
+
+/* For the program (see `sexos_nvk_gpu_trace_on`): the counts since the last call. */
+void sexos_nvk_gpu_trace_take(struct sexos_nvk_gpu_trace *out);
+void
+sexos_nvk_gpu_trace_take(struct sexos_nvk_gpu_trace *out)
+{
+   const uint64_t before = __builtin_ia32_rdtsc();
+   const uint64_t gpu = pdx_gpu_timestamp(&client);
+   sexos_nvk_trace_clocks(gpu, before + (__builtin_ia32_rdtsc() - before) / 2);
+   sexos_nvk_trace_take(out);
 }
 
 /* Program memory comes from the program's own allocator: the run's heap is

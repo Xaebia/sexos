@@ -18,5 +18,12 @@
 - **To compare:** `--env CROSSDRESS_PRESENT=wait` turns the early present off.
 - **Checked on the host:** the order of turns and the sleeps (unit test), Crossdress's own tests,
   the Vulkan triangle on lavapipe. The Wine and DXVK tests skip here, for want of their files.
-- **Open:** Doom, DevilutionX and vkQuake on the x17. That this wait is what holds Doom back is
-  read from the code and the call times, not measured yet.
+- **Result (x17, v669, Doom 854x515, two runs each):** 384 and 384 fps against 341 and 331 with
+  the driver before (1c8b2d998), both after the first 14 s. With `CROSSDRESS_PRESENT=wait` 341 and
+  384. vkQuake 200 (its own limit), Diablo about 470, each with a resize and a close, no fault.
+- **New, off by default:** `--env CROSSDRESS_GPU_TIME=1` prints `[crossdress.vk.gpu]` once a second:
+  the time the RTX worked, had nothing to do, and had work it had not begun. The GPU writes its own
+  clock before and after each batch (semaphore release with timestamp). `gpu_ms` in the service's
+  `phase=time` line only says that work was outstanding.
+- **Open:** whether the early present and the quiet kicks add anything to this. The picture's
+  order was seen only in a still.

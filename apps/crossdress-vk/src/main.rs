@@ -301,7 +301,19 @@ unsafe extern "C" {
     fn sexos_nvk_wsi_bind_surface(surface_id: u32, target: *const WsiTarget) -> bool;
     fn sexos_nvk_wsi_defer_presents(on: bool);
     fn sexos_nvk_wsi_show_pending() -> bool;
+    fn sexos_nvk_gpu_trace_on();
+    fn sexos_nvk_gpu_trace_take(out: *mut GpuTrace);
 }
+/// Batches counted, then nanoseconds: the RTX worked, had nothing handed over, had not begun.
+#[repr(C)]
+#[derive(Default)]
+struct GpuTrace { batches: u64, busy_ns: u64, cpu_ns: u64, start_ns: u64 }
+/// `--env CROSSDRESS_GPU_TIME=1`: `[crossdress.vk.gpu]` lines, for a small cost per batch.
+static GPU_TIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_gpu_trace_on() {}
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_gpu_trace_take(_: *mut GpuTrace) {}
 #[cfg(not(feature = "nvk"))]
 #[allow(non_snake_case)]
 unsafe fn vk_icdGetInstanceProcAddr(_: u64, _: *const c_char) -> usize { 0 }
@@ -410,6 +422,11 @@ impl Cost {
         top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
         let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
         log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed)));
+        if GPU_TIME.load(Relaxed) {
+            let mut g = GpuTrace::default();
+            unsafe { sexos_nvk_gpu_trace_take(&mut g); }
+            log(&format!("[crossdress.vk.gpu] batches={} busy_us={} nothing_to_do_us={} not_begun_us={}", g.batches, g.busy_ns / 1000, g.cpu_ns / 1000, g.start_ns / 1000));
+        }
         *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), frame: self.frame, frame_calls: self.frame_calls, frame_us: self.frame_us, frame_worst: self.frame_worst, ..Cost::default() };
         self.by.iter_mut().for_each(|c| *c = (0, 0, 0));
     }
@@ -687,6 +704,10 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
+    if std::env::var("CROSSDRESS_GPU_TIME").is_ok_and(|v| v == "1") {
+        GPU_TIME.store(true, Relaxed);
+        unsafe { sexos_nvk_gpu_trace_on(); }
+    }
     let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), fine: None, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let result = (|| {
         stage(3);
