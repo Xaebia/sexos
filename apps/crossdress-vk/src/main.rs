@@ -307,7 +307,7 @@ unsafe extern "C" {
 /// Batches counted, then nanoseconds: the RTX worked, had nothing handed over, had not begun.
 #[repr(C)]
 #[derive(Default)]
-struct GpuTrace { batches: u64, busy_ns: u64, cpu_ns: u64, start_ns: u64 }
+struct GpuTrace { batches: u64, busy_ns: u64, cpu_ns: u64, start_ns: u64, call_tsc: [u64; 3] }
 /// `--present-wait`: a present waits for its frame, to compare with the early one.
 static PRESENT_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--gpu-time`: `[crossdress.vk.gpu]` lines, for a small cost per batch.
@@ -425,7 +425,7 @@ impl Cost {
         if GPU_TIME.load(Relaxed) {
             let mut g = GpuTrace::default();
             unsafe { sexos_nvk_gpu_trace_take(&mut g); }
-            log(&format!("[crossdress.vk.gpu] batches={} busy_us={} nothing_to_do_us={} not_begun_us={}", g.batches, g.busy_ns / 1000, g.cpu_ns / 1000, g.start_ns / 1000));
+            log(&format!("[crossdress.vk.gpu] batches={} busy_us={} nothing_to_do_us={} not_begun_us={} empty_call_kcycles={}/{}/{}", g.batches, g.busy_ns / 1000, g.cpu_ns / 1000, g.start_ns / 1000, g.call_tsc[0] / 1000, g.call_tsc[1] / 1000, g.call_tsc[2] / 1000));
         }
         *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), frame: self.frame, frame_calls: self.frame_calls, frame_us: self.frame_us, frame_worst: self.frame_worst, ..Cost::default() };
         self.by.iter_mut().for_each(|c| *c = (0, 0, 0));

@@ -44,6 +44,7 @@ struct sexos_nvk_gpu_trace {
    uint64_t busy_ns;  /* the GPU worked on one */
    uint64_t cpu_ns;   /* the GPU had none, and the program had not handed one over */
    uint64_t start_ns; /* one was handed over and the GPU had not begun it */
+   uint64_t call_tsc[3]; /* a service call that does nothing: shortest, median, longest */
 };
 /* `map` and `gpu_va` as for the done word, SEXOS_NVK_TRACE_BYTES. */
 void sexos_nvk_ctx_use_trace(struct sexos_nvk_ctx *ctx, void *map, uint64_t gpu_va);

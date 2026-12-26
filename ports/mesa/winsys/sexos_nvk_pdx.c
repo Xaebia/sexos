@@ -361,10 +361,28 @@ void sexos_nvk_gpu_trace_take(struct sexos_nvk_gpu_trace *out);
 void
 sexos_nvk_gpu_trace_take(struct sexos_nvk_gpu_trace *out)
 {
-   const uint64_t before = __builtin_ia32_rdtsc();
-   const uint64_t gpu = pdx_gpu_timestamp(&client);
-   sexos_nvk_trace_clocks(gpu, before + (__builtin_ia32_rdtsc() - before) / 2);
+   /* The two clocks are read together only as well as the call is quick, so
+    * the quickest of a few calls counts. What they take is worth knowing too. */
+   enum { CALLS = 9 };
+   uint64_t took[CALLS], gpu = 0, tsc = 0;
+   for (unsigned i = 0; i < CALLS; i++) {
+      const uint64_t before = __builtin_ia32_rdtsc();
+      const uint64_t now = pdx_gpu_timestamp(&client);
+      const uint64_t t = __builtin_ia32_rdtsc() - before;
+      if (now && (!gpu || t < took[0])) {
+         gpu = now;
+         tsc = before + t / 2;
+      }
+      unsigned at = i;
+      for (; at > 0 && took[at - 1] > t; at--)
+         took[at] = took[at - 1];
+      took[at] = t;
+   }
+   sexos_nvk_trace_clocks(gpu, tsc);
    sexos_nvk_trace_take(out);
+   out->call_tsc[0] = took[0];
+   out->call_tsc[1] = took[CALLS / 2];
+   out->call_tsc[2] = took[CALLS - 1];
 }
 
 /* Program memory comes from the program's own allocator: the run's heap is
