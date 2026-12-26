@@ -552,6 +552,28 @@ fn url_scheme_backslash_userinfo_and_domain_anchor_spoofing() {
         e_good_only.check(&Request { url: "https://good.com\\@evil.com/track.js", page: p, kind: Kind::Script }).blocked(),
         "backslash before @evil.com must match ||good.com^"
     );
+
+    // 7. WHATWG special schemes skip consecutive `/` and `\` immediately after `://`.
+    for evil_url in [
+        "https://\\evil.com/track.js",
+        "https:///evil.com/track.js",
+        "https://\\/evil.com/track.js",
+        "http://\\\\evil.com/track.js",
+        "ws://\\evil.com/sock",
+        "wss:///evil.com/sock",
+        "ftp://\\evil.com/file",
+    ] {
+        assert!(
+            e_evil_only.check(&Request { url: evil_url, page: p, kind: Kind::Script }).blocked(),
+            "special-scheme leading slash/backslash must still extract evil.com: {evil_url}"
+        );
+    }
+    assert!(
+        e_good_only.check(&Request { url: "HTTPS://\\\\good.com\\@evil.com/track.js", page: p, kind: Kind::Script }).blocked()
+    );
+    assert!(
+        !e_evil_only.check(&Request { url: "HTTPS://\\\\good.com\\@evil.com/track.js", page: p, kind: Kind::Script }).blocked()
+    );
 }
 
 #[test]
@@ -707,4 +729,91 @@ fn dos_caret_segment_trailing_carets_and_host_anchor_are_linear() {
     assert!(d_trail < limit, "trailing caret too slow: {:?}", d_trail);
     assert!(d_host < limit, "host anchor too slow: {:?}", d_host);
     assert!(d_lit_caret < limit, "literal-sep+caret too slow: {:?}", d_lit_caret);
+}
+
+#[test]
+fn dos_neon_gap_auditor_p1_repros_are_linear() {
+    let page = "https://p.com/";
+    let strict_lit = Duration::from_millis(2);
+    let strict_host = Duration::from_millis(2);
+
+    // P1-1a: `/a/^...a/^?` vs `a//...` (literal `/` + `^` + tail `?`).
+    let mut tail_q_rule = String::from("/");
+    for _ in 0..700 { tail_q_rule.push_str("a/^"); }
+    tail_q_rule.push('?');
+    let mut a_slash2_url = String::from("https://x.com/");
+    for _ in 0..7_000 { a_slash2_url.push_str("a//"); }
+    let mut e1 = Engine::new();
+    e1.add_list(&tail_q_rule);
+    let t0 = Instant::now();
+    assert_eq!(e1.check(&Request { url: &a_slash2_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_tail_q_miss = t0.elapsed();
+    let mut a_slash2_hit = a_slash2_url.clone();
+    a_slash2_hit.push('?');
+    let t1 = Instant::now();
+    assert!(e1.check(&Request { url: &a_slash2_hit, page, kind: Kind::Script }).blocked());
+    let d_tail_q_hit = t1.elapsed();
+
+    // P1-1b: UTF-8 `é...ü^` vs long `é` URL (UTF-8 bytes satisfy `separator(b)`).
+    let mut utf8_rule = String::from("/");
+    utf8_rule.extend(std::iter::repeat('é').take(1_000));
+    utf8_rule.push_str("ü^");
+    let mut utf8_url = String::from("https://x.com/");
+    utf8_url.extend(std::iter::repeat('é').take(10_000));
+    let mut e2 = Engine::new();
+    e2.add_list(&utf8_rule);
+    let t2 = Instant::now();
+    assert_eq!(e2.check(&Request { url: &utf8_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_utf8_miss = t2.elapsed();
+    let mut utf8_hit = String::from("https://x.com/");
+    utf8_hit.extend(std::iter::repeat('é').take(1_000));
+    utf8_hit.push('ü');
+    assert!(e2.check(&Request { url: &utf8_hit, page, kind: Kind::Script }).blocked());
+
+    // P1-1c: Final `^` matching EOF after mismatch in literal-separator + caret segment.
+    let mut e_eof = Engine::new();
+    e_eof.add_list("/a/^b^");
+    assert!(e_eof.check(&Request { url: "https://x.com/a/?b", page, kind: Kind::Other }).blocked());
+    assert!(e_eof.check(&Request { url: "https://x.com/a/?b/", page, kind: Kind::Other }).blocked());
+    assert!(!e_eof.check(&Request { url: "https://x.com/a/?bc", page, kind: Kind::Other }).blocked());
+    assert!(!e_eof.check(&Request { url: "https://x.com/a/xb", page, kind: Kind::Other }).blocked());
+
+    // P1-2a: Misaligned `||a...a` vs `https://x<20k 'a'>.com/`.
+    let mut host_a_rule = String::from("||");
+    host_a_rule.extend(std::iter::repeat('a').take(2_000));
+    let mut host_xa_url = String::from("https://x");
+    host_xa_url.extend(std::iter::repeat('a').take(20_000));
+    host_xa_url.push_str(".com/");
+    let mut e3 = Engine::new();
+    e3.add_list(&host_a_rule);
+    let t3 = Instant::now();
+    assert_eq!(e3.check(&Request { url: &host_xa_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_host_xa = t3.elapsed();
+    let mut host_xa_hit = String::from("https://x.");
+    host_xa_hit.extend(std::iter::repeat('a').take(2_000));
+    host_xa_hit.push_str(".com/");
+    assert!(e3.check(&Request { url: &host_xa_hit, page, kind: Kind::Script }).blocked());
+
+    // P1-2b: Case-sensitive `||a.a...a.b^$match-case` vs `https://x` + `a.` * 2000 + `com/`.
+    let mut host_caret_rule = String::from("||");
+    for _ in 0..1_000 { host_caret_rule.push_str("a."); }
+    host_caret_rule.push_str("b^$match-case");
+    let mut host_dot_url = String::from("https://x");
+    for _ in 0..2_000 { host_dot_url.push_str("a."); }
+    host_dot_url.push_str("com/");
+    let mut e4 = Engine::new();
+    e4.add_list(&host_caret_rule);
+    let t4 = Instant::now();
+    assert_eq!(e4.check(&Request { url: &host_dot_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_host_dot = t4.elapsed();
+
+    println!(
+        "DOS_NEON_P1: tail_q_miss={:?} tail_q_hit={:?} utf8_miss={:?} host_xa={:?} host_dot={:?}",
+        d_tail_q_miss, d_tail_q_hit, d_utf8_miss, d_host_xa, d_host_dot
+    );
+    assert!(d_tail_q_miss < strict_lit, "tail_q_miss too slow: {:?}", d_tail_q_miss);
+    assert!(d_tail_q_hit < strict_lit, "tail_q_hit too slow: {:?}", d_tail_q_hit);
+    assert!(d_utf8_miss < strict_lit, "utf8_miss too slow: {:?}", d_utf8_miss);
+    assert!(d_host_xa < strict_host, "host_xa too slow: {:?}", d_host_xa);
+    assert!(d_host_dot < strict_host, "host_dot too slow: {:?}", d_host_dot);
 }
