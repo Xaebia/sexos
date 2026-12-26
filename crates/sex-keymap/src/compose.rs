@@ -24,7 +24,7 @@ pub enum Seq { Done(char), Prefix, Unknown }
 
 /// Looks up a Compose sequence typed so far (one to three keys).
 pub fn sequence(keys: &[char]) -> Seq {
-    if keys.is_empty() || keys.len() > 3 { return Seq::Unknown; }
+    if keys.is_empty() || keys.len() > 3 || keys.contains(&'\0') { return Seq::Unknown; }
     let mut padded = [0u32; 3];
     for (p, k) in padded.iter_mut().zip(keys) { *p = *k as u32; }
     match SEQUENCES.binary_search_by(|e| e.0.cmp(&padded)) {
@@ -34,5 +34,27 @@ pub fn sequence(keys: &[char]) -> Seq {
             Some(e) if e.0[..keys.len()] == padded[..keys.len()] => Seq::Prefix,
             _ => Seq::Unknown,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_tables_are_sorted_and_valid_unicode() {
+        for w in ACCENTED.windows(2) {
+            assert!((w[0].0, w[0].1) < (w[1].0, w[1].1), "ACCENTED unsorted: {:?}", w);
+        }
+        for &(m, b, c) in &ACCENTED {
+            assert!(char::from_u32(m).is_some() && char::from_u32(b).is_some() && char::from_u32(c).is_some());
+        }
+        for w in SEQUENCES.windows(2) {
+            assert!(w[0].0 < w[1].0, "SEQUENCES unsorted: {:?}", w);
+        }
+        for &(keys, out) in &SEQUENCES {
+            assert!(char::from_u32(out).is_some());
+            assert!(keys.iter().all(|&k| k == 0 || char::from_u32(k).is_some()));
+        }
     }
 }

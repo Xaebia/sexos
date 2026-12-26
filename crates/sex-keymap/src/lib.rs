@@ -61,6 +61,7 @@ pub enum Typed {
 /// How many layouts a person can switch between.
 pub const MAX_CHOSEN: usize = 8;
 const CODES: usize = 0x80;
+const _: () = assert!(layouts::ALL.len() <= u8::MAX as usize);
 
 pub struct Keyboard {
     table: [[Sym; 4]; CODES],
@@ -112,6 +113,9 @@ impl Keyboard {
             if keys.next().is_some() { return false; }
         }
         self.alt_gr_composes = table.iter().all(|k| matches!(k[2], Sym::None));
+        if self.alt_gr_composes {
+            self.alt_gr = false;
+        }
         table[code::SPACE as usize] = [Sym::Char(' '), Sym::Char(' '), Sym::Char('\u{a0}'), Sym::Char('\u{a0}')];
         table[code::KEYPAD_STAR as usize] = [Sym::Char('*'); 4];
         table[code::KEYPAD_MINUS as usize] = [Sym::Char('-'); 4];
@@ -119,6 +123,7 @@ impl Keyboard {
         self.table = table;
         self.dead = None;
         self.composing = false;
+        self.compose_len = 0;
         true
     }
 
@@ -243,14 +248,19 @@ impl Keyboard {
             let key = match sym {
                 Sym::Char(c) => c,
                 Sym::Dead(m) => compose::spacing(m),
-                Sym::None => { self.composing = false; return Typed::None; }
+                Sym::None => { self.composing = false; self.compose_len = 0; return Typed::None; }
             };
+            if self.compose_len >= self.compose.len() {
+                self.composing = false;
+                self.compose_len = 0;
+                return Typed::Pending;
+            }
             self.compose[self.compose_len] = key;
             self.compose_len += 1;
             return match compose::sequence(&self.compose[..self.compose_len]) {
-                compose::Seq::Done(c) => { self.composing = false; Typed::Char(c) }
-                compose::Seq::Prefix if self.compose_len < 3 => Typed::Pending,
-                _ => { self.composing = false; Typed::Pending }
+                compose::Seq::Done(c) => { self.composing = false; self.compose_len = 0; Typed::Char(c) }
+                compose::Seq::Prefix if self.compose_len < self.compose.len() => Typed::Pending,
+                _ => { self.composing = false; self.compose_len = 0; Typed::Pending }
             };
         }
         match (self.dead.take(), sym) {

@@ -13,15 +13,21 @@ pub fn is_syllable(s: &str) -> bool { !s.is_empty() && s.len() <= LONGEST && !s.
 /// yet (still being typed) counts as one.
 pub fn split(letters: &str, ends: &mut [usize]) -> usize {
     let n = letters.len();
-    if n == 0 || n > 48 || ends.is_empty() { return 0; }
+    if n == 0 || n > crate::PREEDIT_MAX || ends.is_empty() { return 0; }
+    let bytes = letters.as_bytes();
     // best[i]: fewest syllables covering letters[i..]; next[i]: end of the first.
-    let mut best = [u8::MAX; 49];
-    let mut next = [0usize; 49];
+    let mut best = [u8::MAX; crate::PREEDIT_MAX + 1];
+    let mut next = [0usize; crate::PREEDIT_MAX + 1];
     best[n] = 0;
     for i in (0..n).rev() {
+        if !bytes[i].is_ascii_lowercase() { continue; }
         for len in (1..=LONGEST.min(n - i)).rev() {
             let j = i + len;
-            if best[j] != u8::MAX && is_syllable(&letters[i..j]) && best[j] + 1 < best[i] {
+            if best[j] != u8::MAX
+                && bytes[i..j].iter().all(u8::is_ascii_lowercase)
+                && is_syllable(&letters[i..j])
+                && best[j] + 1 < best[i]
+            {
                 best[i] = best[j] + 1;
                 next[i] = j;
             }
