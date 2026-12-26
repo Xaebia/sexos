@@ -1209,7 +1209,12 @@ pub extern "C" fn _start() -> ! {
     let counts = devices.batteries.len().min(255) as u64 | (devices.lids.len().min(255) as u64) << 8
         | (devices.thermal.len().min(255) as u64) << 16 | (devices.i2c_hid.len().min(255) as u64) << 24 | 1 << 32;
     let _ = w::call4(w::FW_INVENTORY, counts, s5, 0);
-    let s3_ready = w::call4(w::FW_S3_TYP, s3, 0, 0)[1] != 0;
+    // A low-power S0 device (PNP0D80/INT33A1) marks a Modern Standby machine: its firmware
+    // and drivers expect suspend-to-idle, as Linux's default mem_sleep picks there. S3 is
+    // used only where the firmware offers it and no such device exists.
+    let modern_standby = laptop::has_lps0(aml);
+    let s3_ready = w::call4(w::FW_S3_TYP, s3, 0, 0)[1] != 0 && !modern_standby;
+    serial_println!("[sexacpi.sleep.target] s3={} modern_standby={}", s3_ready as u8, modern_standby as u8);
     let mut last_idle_err = w::OK;
     let mut fallback_model: Option<(u8, usize)> = None;
     let effective_cstates = if cstate.is_empty() && matches!(cst_diag, Some(CstDiag::NoCst) | None) {

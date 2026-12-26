@@ -312,6 +312,11 @@ fn dsm_mask(aml: &Aml, dev: &AmlName, uuid: &[u8; 16], revision: u64) -> u64 {
 
 static SLEEP_SAVED: Single<u8> = Single(RefCell::new(None));
 
+/// Whether the firmware has a low-power S0 device (Modern Standby).
+pub(crate) fn has_lps0(aml: &Aml) -> bool {
+    crate::acpi_devices(aml).iter().any(|p| crate::ids_of(aml, p).iter().any(|i| i == "INT33A1" || i == "PNP0D80"))
+}
+
 /// The low-power S0 `_DSM`s on machines without `crate::amd` (Intel, QEMU).
 fn lps0(aml: &Aml, enter: bool) -> (Option<AmlName>, alloc::string::String) {
     let all = crate::acpi_devices(aml);
