@@ -1444,6 +1444,24 @@ impl LiveNvkV3<'static> {
         lane.service.owner_exit(session, bar0, &mut self.clock, target, task);
     }
 
+    /// Closes every program's session on every lane, for a release the system needs before
+    /// power goes off or the machine restarts. Returns how many it closed.
+    pub(super) fn close_all_clients(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+        why: &str) -> usize {
+        let mut closed = 0;
+        for index in 0..self.lanes.len() {
+            // Bounded: a session that would not go must not hold up the restart.
+            for _ in 0..self.lanes[index].service.active_client_count() {
+                let Some(pd) = self.lanes[index].service.any_client() else { break };
+                #[cfg(feature = "organza-service")]
+                self.unshare(session, bar0, pd, None);
+                self.lanes[index].service.close_client(session, bar0, &mut self.clock, pd, why);
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     /// Once per serve pass: acknowledge the completion interrupt, act on a fault,
     /// open repaired lanes again and answer the waits that are due.
     pub(super) fn tend(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, taken: u64) {
