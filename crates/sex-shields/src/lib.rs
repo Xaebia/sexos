@@ -1654,88 +1654,134 @@ fn find_bytes_impl<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREF
     two_way_find::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(haystack, needle)
 }
 
+/// Streaming Crochemore-Perrin Two-Way cursor: precomputes factorization once and
+/// advances monotonically through `haystack` with zero heap allocations.
+struct TwoWayCursor {
+    nl: usize,
+    crit_pos: usize,
+    period: usize,
+    long_period: usize,
+    is_periodic: bool,
+    pos: usize,
+    memory: usize,
+}
+
+impl TwoWayCursor {
+    #[inline]
+    fn new<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+        needle: &[u8],
+        start_pos: usize,
+    ) -> Self {
+        let nl = pat_len::<DOT_PREFIX>(needle);
+        let (ms1, p1) = maximal_suffix::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, false);
+        let (ms2, p2) = maximal_suffix::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, true);
+        let (crit_pos, period) = if ms1 >= ms2 { (ms1, p1) } else { (ms2, p2) };
+        let is_periodic = period + crit_pos <= nl
+            && (0..crit_pos).all(|k| {
+                norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, k))
+                    == norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, period + k))
+            });
+        let long_period = crit_pos.max(nl.saturating_sub(crit_pos)) + 1;
+        Self { nl, crit_pos, period, long_period, is_periodic, pos: start_pos, memory: 0 }
+    }
+
+    #[inline]
+    fn next_at_or_after<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+        &mut self,
+        haystack: &[u8],
+        needle: &[u8],
+        min_pos: usize,
+    ) -> Option<usize> {
+        let nl = self.nl;
+        if nl == 0 {
+            let p = self.pos.max(min_pos);
+            if p <= haystack.len() {
+                self.pos = p + 1;
+                return Some(p);
+            }
+            return None;
+        }
+        if min_pos > self.pos {
+            self.pos = min_pos;
+            self.memory = 0;
+        }
+        if self.is_periodic {
+            while self.pos + nl <= haystack.len() {
+                let mut i = self.crit_pos.max(self.memory);
+                while i < nl
+                    && eq_byte::<MATCH_CASE, CANON_SEP>(
+                        haystack[self.pos + i],
+                        norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, i)),
+                    )
+                {
+                    i += 1;
+                }
+                if i < nl {
+                    self.pos += i - self.crit_pos + 1;
+                    self.memory = 0;
+                } else {
+                    let mut j = self.crit_pos;
+                    while j > self.memory
+                        && eq_byte::<MATCH_CASE, CANON_SEP>(
+                            haystack[self.pos + j - 1],
+                            norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, j - 1)),
+                        )
+                    {
+                        j -= 1;
+                    }
+                    if j <= self.memory {
+                        let hit = self.pos;
+                        self.pos += self.period;
+                        self.memory = nl - self.period;
+                        return Some(hit);
+                    }
+                    self.pos += self.period;
+                    self.memory = nl - self.period;
+                }
+            }
+        } else {
+            while self.pos + nl <= haystack.len() {
+                let mut i = self.crit_pos;
+                while i < nl
+                    && eq_byte::<MATCH_CASE, CANON_SEP>(
+                        haystack[self.pos + i],
+                        norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, i)),
+                    )
+                {
+                    i += 1;
+                }
+                if i < nl {
+                    self.pos += i - self.crit_pos + 1;
+                } else {
+                    let mut j = self.crit_pos;
+                    while j > 0
+                        && eq_byte::<MATCH_CASE, CANON_SEP>(
+                            haystack[self.pos + j - 1],
+                            norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, j - 1)),
+                        )
+                    {
+                        j -= 1;
+                    }
+                    if j == 0 {
+                        let hit = self.pos;
+                        self.pos = hit + 1;
+                        return Some(hit);
+                    }
+                    self.pos += self.long_period;
+                }
+            }
+        }
+        None
+    }
+}
+
 #[inline(never)]
 fn two_way_find<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
     haystack: &[u8],
     needle: &[u8],
 ) -> Option<usize> {
-    let nl = pat_len::<DOT_PREFIX>(needle);
-    let (ms1, p1) = maximal_suffix::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, false);
-    let (ms2, p2) = maximal_suffix::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, true);
-    let (crit_pos, period) = if ms1 >= ms2 { (ms1, p1) } else { (ms2, p2) };
-
-    let is_periodic = period + crit_pos <= nl
-        && (0..crit_pos).all(|k| {
-            norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, k))
-                == norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, period + k))
-        });
-
-    if is_periodic {
-        let mut pos = 0usize;
-        let mut memory = 0usize;
-        while pos + nl <= haystack.len() {
-            let mut i = crit_pos.max(memory);
-            while i < nl
-                && eq_byte::<MATCH_CASE, CANON_SEP>(
-                    haystack[pos + i],
-                    norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, i)),
-                )
-            {
-                i += 1;
-            }
-            if i < nl {
-                pos += i - crit_pos + 1;
-                memory = 0;
-            } else {
-                let mut j = crit_pos;
-                while j > memory
-                    && eq_byte::<MATCH_CASE, CANON_SEP>(
-                        haystack[pos + j - 1],
-                        norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, j - 1)),
-                    )
-                {
-                    j -= 1;
-                }
-                if j <= memory {
-                    return Some(pos);
-                }
-                pos += period;
-                memory = nl - period;
-            }
-        }
-    } else {
-        let long_period = crit_pos.max(nl - crit_pos) + 1;
-        let mut pos = 0usize;
-        while pos + nl <= haystack.len() {
-            let mut i = crit_pos;
-            while i < nl
-                && eq_byte::<MATCH_CASE, CANON_SEP>(
-                    haystack[pos + i],
-                    norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, i)),
-                )
-            {
-                i += 1;
-            }
-            if i < nl {
-                pos += i - crit_pos + 1;
-            } else {
-                let mut j = crit_pos;
-                while j > 0
-                    && eq_byte::<MATCH_CASE, CANON_SEP>(
-                        haystack[pos + j - 1],
-                        norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, j - 1)),
-                    )
-                {
-                    j -= 1;
-                }
-                if j == 0 {
-                    return Some(pos);
-                }
-                pos += long_period;
-            }
-        }
-    }
-    None
+    TwoWayCursor::new::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, 0)
+        .next_at_or_after::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(haystack, needle, 0)
 }
 
 #[inline]
@@ -1785,13 +1831,30 @@ fn find_seg_host_aligned<const MATCH_CASE: bool>(
         }
         return None;
     }
-    let mut search = h_start + s[h_start..h_end].iter().position(|&b| b == b'.')? + 1;
-    while search < h_end {
-        if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, search) {
-            return Some(end_pos);
+    // `has_caret && has_lit_sep`: run a streaming canonical-separator DOT_PREFIX Two-Way
+    // cursor as a sound O(|seg| + |s|) filter before verifying exact literal separators.
+    let mut cursor = TwoWayCursor::new::<MATCH_CASE, true, true>(seg, 0);
+    let mut hint: Option<usize> = None;
+    let hay = &s[h_start..];
+    while let Some(dot_off) = cursor.next_at_or_after::<MATCH_CASE, true, true>(hay, seg, 0) {
+        let pos = h_start + dot_off + 1;
+        if pos >= h_end { break; }
+        if let Some(h) = hint {
+            if !seg_byte_matches::<MATCH_CASE>(seg, h, s, pos + h) { continue; }
         }
-        let rel = s[search..h_end].iter().position(|&b| b == b'.')?;
-        search += rel + 1;
+        match match_seg_at_res::<MATCH_CASE>(seg, s, pos) {
+            Ok(end_pos) => return Some(end_pos),
+            Err(m_idx) => hint = Some(m_idx),
+        }
+    }
+    if seg.ends_with(b"^") {
+        if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p > h_start && p < h_end) {
+            if s[pos - 1] == b'.' {
+                if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
+                    return Some(end_pos);
+                }
+            }
+        }
     }
     None
 }
@@ -1867,6 +1930,45 @@ impl Net {
 #[inline(always)]
 fn separator(c: u8) -> bool { !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%')) }
 
+#[inline(always)]
+fn seg_byte_matches<const MATCH_CASE: bool>(seg: &[u8], idx: usize, s: &[u8], si: usize) -> bool {
+    let c = seg[idx];
+    if c == b'^' {
+        if si < s.len() { separator(s[si]) } else { idx + 1 == seg.len() }
+    } else {
+        si < s.len() && eq_byte::<MATCH_CASE, false>(s[si], c)
+    }
+}
+
+/// Verifies `seg` at `s[at..]` skipping the already-matched literal range `[skip_s..skip_e)`.
+/// Checks `hint` first so repeated literal-separator mismatches fail in O(1).
+#[inline]
+fn match_seg_at_skip<const MATCH_CASE: bool>(
+    seg: &[u8],
+    s: &[u8],
+    at: usize,
+    skip_s: usize,
+    skip_e: usize,
+    hint: Option<usize>,
+) -> Result<usize, usize> {
+    if let Some(h) = hint {
+        if (h < skip_s || h >= skip_e) && !seg_byte_matches::<MATCH_CASE>(seg, h, s, at + h) {
+            return Err(h);
+        }
+    }
+    for idx in 0..skip_s {
+        if !seg_byte_matches::<MATCH_CASE>(seg, idx, s, at + idx) {
+            return Err(idx);
+        }
+    }
+    for idx in skip_e..seg.len() {
+        if !seg_byte_matches::<MATCH_CASE>(seg, idx, s, at + idx) {
+            return Err(idx);
+        }
+    }
+    Ok((at + seg.len()).min(s.len()))
+}
+
 /// Matches a `*`-free segment (may contain `^`) anchored at `s[at..]`.
 /// Only the final `^` of `seg` may match end-of-string; interior `^` require a real separator.
 /// Returns `Ok(end_pos)` on match, or `Err(mismatch_idx)` at the first failing byte in `seg`.
@@ -1925,8 +2027,21 @@ fn find_seg_span<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> O
         return None;
     }
     // `seg` has both `^` and literal separator byte(s) (or UTF-8 bytes).
-    // 1. Anchor with the longest `^`-free literal chunk (one Two-Way scan, handles UTF-8 `é...ü^`
-    //    and long literal runs in O(|s| + |seg|)).
+    // 1. Pre-check canonical-separator Two-Way once: instantly rejects patterns like
+    //    `a/^...^//` vs `a//...` (where `^//` maps to `^^^`) in O(|s| + |seg|).
+    let mut canon_cur = TwoWayCursor::new::<MATCH_CASE, true, false>(seg, from);
+    let first_canon = canon_cur.next_at_or_after::<MATCH_CASE, true, false>(s, seg, from);
+    let Some(mut search) = first_canon else {
+        if seg.ends_with(b"^") {
+            if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= from) {
+                if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
+                    return Some((pos, end_pos));
+                }
+            }
+        }
+        return None;
+    };
+    // 2. Locate longest `^`-free literal anchor and optional distinct trailing chunk.
     let (mut best_s, mut best_e) = (0usize, 0usize);
     let mut i = 0usize;
     while i < seg.len() {
@@ -1939,52 +2054,84 @@ fn find_seg_span<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> O
         }
     }
     let anchor = &seg[best_s..best_e];
-    // 2. Also jump `min_pos` using the trailing `^`-free chunk (kills `/a/^...^?` instantly
-    //    without re-scanning) when distinct from `anchor`.
-    let mut search = from;
-    if best_e > best_s {
+    let tail_range = if best_e > best_s {
         let mut t_end = seg.len();
         while t_end > 0 && seg[t_end - 1] == b'^' { t_end -= 1; }
         let mut t_start = t_end;
         while t_start > 0 && seg[t_start - 1] != b'^' { t_start -= 1; }
-        if t_end > t_start && (t_start != best_s || t_end != best_e) {
-            let tail = &seg[t_start..t_end];
-            let tail_from = from.saturating_add(t_start);
-            if tail_from + tail.len() > s.len() { return None; }
-            let rel = find_bytes::<MATCH_CASE, false>(&s[tail_from..], tail)?;
-            search = search.max(tail_from + rel - t_start);
-        }
-    }
-    // 3. Advance monotonically using mismatch-directed jumps (never re-running Two-Way over `seg`).
+        (t_end > t_start && (t_start != best_s || t_end != best_e)).then_some((t_start, t_end))
+    } else {
+        None
+    };
+    // 3. Intersect monotonic TwoWayCursors (`anchor` and optional `tail`) without ever
+    //    re-factorizing Two-Way or re-scanning `[best_s..best_e)`, with adaptive `hint`
+    //    and mismatch-directed jumps. Zero heap allocations; 100% sound.
+    let mut anchor_cur = (best_e > best_s)
+        .then(|| TwoWayCursor::new::<MATCH_CASE, false, false>(anchor, search.saturating_add(best_s)));
+    let mut tail_cur = tail_range
+        .map(|(ts, te)| (ts, te, TwoWayCursor::new::<MATCH_CASE, false, false>(&seg[ts..te], search.saturating_add(ts))));
+    let mut hint: Option<usize> = None;
     while search <= s.len() {
-        let pos = if best_e > best_s {
+        if let Some(cur) = anchor_cur.as_mut() {
             let a_from = search.saturating_add(best_s);
-            if a_from + anchor.len() > s.len() { return None; }
-            let rel = find_bytes::<MATCH_CASE, false>(&s[a_from..], anchor)?;
-            a_from + rel - best_s
+            if a_from + anchor.len() > s.len() { break; }
+            let Some(hit) = cur.next_at_or_after::<MATCH_CASE, false, false>(s, anchor, a_from) else {
+                break;
+            };
+            let a_pos = hit - best_s;
+            if a_pos > search {
+                search = a_pos;
+            }
+        }
+        if let Some((ts, te, t_cur)) = tail_cur.as_mut() {
+            let tail = &seg[*ts..*te];
+            let t_from = search.saturating_add(*ts);
+            if t_from + tail.len() > s.len() { break; }
+            let Some(hit) = t_cur.next_at_or_after::<MATCH_CASE, false, false>(s, tail, t_from) else {
+                break;
+            };
+            let t_pos = hit - *ts;
+            if t_pos > search {
+                search = t_pos;
+                continue;
+            }
+        }
+        let pos = search;
+        let res = if best_e > best_s {
+            match_seg_at_skip::<MATCH_CASE>(seg, s, pos, best_s, best_e, hint)
         } else {
-            search
+            match_seg_at_res::<MATCH_CASE>(seg, s, pos)
         };
-        match match_seg_at_res::<MATCH_CASE>(seg, s, pos) {
+        match res {
             Ok(end_pos) => return Some((pos, end_pos)),
             Err(m_idx) => {
+                hint = Some(m_idx);
                 let si = pos + m_idx;
-                if si >= s.len() { return None; }
+                if si >= s.len() { break; }
                 if seg[m_idx] == b'^' {
                     match s[si + 1..].iter().position(|&b| separator(b)) {
                         Some(rel) => search = (si + 1 + rel).saturating_sub(m_idx).max(pos + 1),
                         None if m_idx + 1 == seg.len() => {
                             search = s.len().checked_sub(seg.len() - 1)?.max(pos + 1);
                         }
-                        None => return None,
+                        None => break,
                     }
                 } else {
                     let mut m_end = m_idx + 1;
                     while m_end < seg.len() && seg[m_end] != b'^' { m_end += 1; }
                     let chunk = &seg[m_idx..m_end];
-                    let rel = find_bytes::<MATCH_CASE, false>(&s[si + 1..], chunk)?;
+                    let Some(rel) = find_bytes::<MATCH_CASE, false>(&s[si + 1..], chunk) else {
+                        break;
+                    };
                     search = (si + 1 + rel).saturating_sub(m_idx).max(pos + 1);
                 }
+            }
+        }
+    }
+    if seg.ends_with(b"^") {
+        if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= from) {
+            if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
+                return Some((pos, end_pos));
             }
         }
     }

@@ -817,3 +817,66 @@ fn dos_neon_gap_auditor_p1_repros_are_linear() {
     assert!(d_host_xa < strict_host, "host_xa too slow: {:?}", d_host_xa);
     assert!(d_host_dot < strict_host, "host_dot too slow: {:?}", d_host_dot);
 }
+
+#[test]
+fn dos_r2_bypass_abc_host_fallback_and_caret_soundness() {
+    let page = "https://p.com/";
+    let limit = Duration::from_millis(20);
+
+    // Soundness: `^` MUST match any separator including a literal separator present elsewhere in `seg`.
+    let mut e_sound = Engine::new();
+    e_sound.add_list("a^b\na/^b\n/a/^a/^b^");
+    assert!(e_sound.check(&Request { url: "https://x.com/a/b", page, kind: Kind::Other }).blocked());
+    assert!(e_sound.check(&Request { url: "https://x.com/a//b", page, kind: Kind::Other }).blocked());
+    assert!(e_sound.check(&Request { url: "https://x.com/a//a//b", page, kind: Kind::Other }).blocked());
+
+    // Bypass A: `format!("a/{}a^", "aa/".repeat(1_000))` vs `"https://x.com/" + "aa/".repeat(10_000)`
+    let rule_a = format!("a/{}a^", "aa/".repeat(1_000));
+    let url_a = format!("https://x.com/{}", "aa/".repeat(10_000));
+    let mut e_a = Engine::new();
+    e_a.add_list(&rule_a);
+    let t0 = Instant::now();
+    assert_eq!(e_a.check(&Request { url: &url_a, page, kind: Kind::Script }), Verdict::Pass);
+    let d_a = t0.elapsed();
+    let url_a_hit = format!("{}a?", url_a);
+    assert!(e_a.check(&Request { url: &url_a_hit, page, kind: Kind::Script }).blocked());
+
+    // Bypass B: `format!("{}//", "a/^".repeat(1_000))` vs `"https://x.com/" + "a//".repeat(10_000)`
+    let rule_b = format!("{}//", "a/^".repeat(1_000));
+    let url_b = format!("https://x.com/{}", "a//".repeat(10_000));
+    let mut e_b = Engine::new();
+    e_b.add_list(&rule_b);
+    let t1 = Instant::now();
+    assert_eq!(e_b.check(&Request { url: &url_b, page, kind: Kind::Script }), Verdict::Pass);
+    let d_b = t1.elapsed();
+    let url_b_hit = format!("{}//", "a//".repeat(1_000));
+    assert!(e_b.check(&Request { url: &format!("https://x.com/{url_b_hit}"), page, kind: Kind::Script }).blocked());
+
+    // Bypass C: `format!("{}?aa", "/aa^aa".repeat(500))` vs `"https://x.com" + "/aa?aa".repeat(5_000)`
+    let rule_c = format!("{}?aa", "/aa^aa".repeat(500));
+    let url_c = format!("https://x.com{}", "/aa?aa".repeat(5_000));
+    let mut e_c = Engine::new();
+    e_c.add_list(&rule_c);
+    let t2 = Instant::now();
+    assert_eq!(e_c.check(&Request { url: &url_c, page, kind: Kind::Script }), Verdict::Pass);
+    let d_c = t2.elapsed();
+    let url_c_hit = format!("https://x.com{}?aa", "/aa?aa".repeat(500));
+    assert!(e_c.check(&Request { url: &url_c_hit, page, kind: Kind::Script }).blocked());
+
+    // Host fallback: `format!("||{}/^", "a.".repeat(2_000))` vs `"https://" + "a.".repeat(5_000) + "net/"`
+    let rule_h = format!("||{}/^", "a.".repeat(2_000));
+    let url_h = format!("https://{}net/", "a.".repeat(5_000));
+    let mut e_h = Engine::new();
+    e_h.add_list(&rule_h);
+    let t3 = Instant::now();
+    assert_eq!(e_h.check(&Request { url: &url_h, page, kind: Kind::Script }), Verdict::Pass);
+    let d_h = t3.elapsed();
+    let url_h_hit = format!("https://sub.{}/?", "a.".repeat(2_000));
+    assert!(e_h.check(&Request { url: &url_h_hit, page, kind: Kind::Script }).blocked());
+
+    println!("DOS_R2: bypass_a={:?} bypass_b={:?} bypass_c={:?} host_fallback={:?}", d_a, d_b, d_c, d_h);
+    assert!(d_a < limit, "bypass_a too slow: {:?}", d_a);
+    assert!(d_b < limit, "bypass_b too slow: {:?}", d_b);
+    assert!(d_c < limit, "bypass_c too slow: {:?}", d_c);
+    assert!(d_h < limit, "host_fallback too slow: {:?}", d_h);
+}
