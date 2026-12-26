@@ -9,9 +9,9 @@ Why: on the x17 (v671) a Doom frame makes about four submits, and each takes abo
 only 14 to 20 % of the time. A call that arrives while Display draws has to wait for it:
 both have the interactive class by then, and equals don't interrupt each other.
 
-That the waiting for Display is the cause of the 0.4 ms is read from the code, not
-measured yet. The proof is Doom on two x17 images that differ only in this line, with
-`crossdress-vk --gpu-time` and its `empty_call_kcycles`.
+Measured on the x17 with two images that differ only in this line (v671 and v672): a
+submit takes 0.02 to 0.03 ms, and Doom settles at 371 to 375 fps instead of 320. HDMI
+was not tested there (no monitor was plugged in).
 
 The service's interrupts follow by themselves: a vector is aimed at the core of the task
 that unmasks it (`device_irq.rs`).
