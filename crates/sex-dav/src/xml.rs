@@ -9,9 +9,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const MAX_DEPTH: usize = 64;
+pub const MAX_NODES: usize = 262_144;
+pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_NS_LEN: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Syntax, Unbalanced, Doctype, TooDeep }
+pub enum Error { Syntax, Unbalanced, Doctype, TooDeep, TooLarge }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node { Element(Element), Text(String) }
@@ -54,11 +57,24 @@ impl Element {
     }
 }
 
-/// Text with `&`, `<`, `>` and `"` escaped, for element text and attribute values.
+fn is_xml_char(c: char) -> bool {
+    matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+/// Text with `&`, `<`, `>`, `"` and `'` escaped, for element text and attribute values.
+/// Characters disallowed in XML 1.0 (such as NUL and other ASCII control characters) are stripped.
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match c { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), '"' => out.push_str("&quot;"), c => out.push(c) }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if is_xml_char(c) => out.push(c),
+            _ => {}
+        }
     }
     out
 }
@@ -72,8 +88,18 @@ fn decode(raw: &str) -> Result<String, Error> {
         let name = &rest[i + 1..end];
         match name {
             "amp" => out.push('&'), "lt" => out.push('<'), "gt" => out.push('>'), "quot" => out.push('"'), "apos" => out.push('\''),
-            n if n.starts_with("#x") || n.starts_with("#X") => out.push(u32::from_str_radix(&n[2..], 16).ok().and_then(char::from_u32).ok_or(Error::Syntax)?),
-            n if n.starts_with('#') => out.push(n[1..].parse::<u32>().ok().and_then(char::from_u32).ok_or(Error::Syntax)?),
+            n if n.starts_with("#x") || n.starts_with("#X") => {
+                let hex = &n[2..];
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(Error::Syntax); }
+                let ch = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).filter(|&c| is_xml_char(c)).ok_or(Error::Syntax)?;
+                out.push(ch);
+            }
+            n if n.starts_with('#') => {
+                let dec = &n[1..];
+                if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::Syntax); }
+                let ch = dec.parse::<u32>().ok().and_then(char::from_u32).filter(|&c| is_xml_char(c)).ok_or(Error::Syntax)?;
+                out.push(ch);
+            }
             _ => return Err(Error::Syntax),
         }
         rest = &rest[end + 1..];
@@ -95,9 +121,20 @@ fn resolve(scopes: &[Open], extra: &[(String, String)], prefix: &str) -> Option<
 
 fn split(name: &str) -> (&str, &str) { name.split_once(':').unwrap_or(("", name)) }
 
+fn charge(nodes: &mut usize, used: &mut usize, budget: usize, add_nodes: usize, add_bytes: usize) -> Result<(), Error> {
+    *nodes = nodes.saturating_add(add_nodes);
+    *used = used.saturating_add(add_bytes);
+    if *nodes > MAX_NODES || *used > budget { return Err(Error::TooLarge); }
+    Ok(())
+}
+
 /// Reads a document and returns its root element.
 pub fn parse(text: &str) -> Result<Element, Error> {
+    if text.len() > MAX_BYTES { return Err(Error::TooLarge); }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let byte_budget = text.len().saturating_mul(16).max(1 << 20).min(MAX_BYTES);
+    let mut nodes: usize = 0;
+    let mut used_bytes: usize = 0;
     let mut stack: Vec<Open> = Vec::new();
     let mut root: Option<Element> = None;
     let mut i = 0;
@@ -107,7 +144,10 @@ pub fn parse(text: &str) -> Result<Element, Error> {
             let end = text[i..].find('<').map_or(b.len(), |j| i + j);
             let t = decode(&text[i..end])?;
             match stack.last_mut() {
-                Some(o) => if !t.is_empty() { o.children.push(Node::Text(t)) },
+                Some(o) => if !t.is_empty() {
+                    charge(&mut nodes, &mut used_bytes, byte_budget, 1, t.len())?;
+                    o.children.push(Node::Text(t));
+                },
                 None => if !t.trim().is_empty() { return Err(Error::Syntax) },
             }
             i = end;
@@ -115,12 +155,16 @@ pub fn parse(text: &str) -> Result<Element, Error> {
         }
         let rest = &text[i..];
         if rest.starts_with("<?") {
-            i += rest.find("?>").ok_or(Error::Syntax)? + 2;
+            let end = rest[2..].find("?>").ok_or(Error::Syntax)?;
+            i += end + 4;
         } else if rest.starts_with("<!--") {
-            i += rest.find("-->").ok_or(Error::Syntax)? + 3;
+            let end = rest[4..].find("-->").ok_or(Error::Syntax)?;
+            i += end + 7;
         } else if rest.starts_with("<![CDATA[") {
             let end = rest.find("]]>").ok_or(Error::Syntax)?;
-            stack.last_mut().ok_or(Error::Syntax)?.children.push(Node::Text(String::from(&rest[9..end])));
+            let cdata = String::from(&rest[9..end]);
+            charge(&mut nodes, &mut used_bytes, byte_budget, 1, cdata.len())?;
+            stack.last_mut().ok_or(Error::Syntax)?.children.push(Node::Text(cdata));
             i += end + 3;
         } else if rest.starts_with("<!") {
             return Err(Error::Doctype);
@@ -129,7 +173,7 @@ pub fn parse(text: &str) -> Result<Element, Error> {
             let name = rest[2..end].trim();
             let open = stack.pop().ok_or(Error::Unbalanced)?;
             if open.prefixed != name { return Err(Error::Unbalanced); }
-            let e = close(&stack, open)?;
+            let e = close(&stack, open, &mut nodes, &mut used_bytes, byte_budget)?;
             match stack.last_mut() { Some(p) => p.children.push(Node::Element(e)), None => { if root.is_some() { return Err(Error::Syntax); } root = Some(e) } }
             i += end + 1;
         } else {
@@ -153,20 +197,27 @@ pub fn parse(text: &str) -> Result<Element, Error> {
             while !a.is_empty() {
                 let eq = a.find('=').ok_or(Error::Syntax)?;
                 let key = a[..eq].trim();
+                if key.is_empty() { return Err(Error::Syntax); }
                 let v = a[eq + 1..].trim_start();
                 let q = *v.as_bytes().first().ok_or(Error::Syntax)?;
                 if q != b'"' && q != b'\'' { return Err(Error::Syntax); }
                 let close_at = v[1..].find(q as char).ok_or(Error::Syntax)? + 1;
                 let value = decode(&v[1..close_at])?;
-                if key == "xmlns" { scope.push((String::new(), value)); }
-                else if let Some(p) = key.strip_prefix("xmlns:") { scope.push((String::from(p), value)); }
-                else { attrs.push((String::from(key), value)); }
+                if key == "xmlns" {
+                    if value.len() > MAX_NS_LEN { return Err(Error::TooLarge); }
+                    scope.push((String::new(), value));
+                } else if let Some(p) = key.strip_prefix("xmlns:") {
+                    if value.len() > MAX_NS_LEN { return Err(Error::TooLarge); }
+                    scope.push((String::from(p), value));
+                } else {
+                    attrs.push((String::from(key), value));
+                }
                 a = v[close_at + 1..].trim_start();
             }
             if stack.len() >= MAX_DEPTH { return Err(Error::TooDeep); }
             let open = Open { prefixed, attrs, scope, children: Vec::new() };
             if empty {
-                let e = close(&stack, open)?;
+                let e = close(&stack, open, &mut nodes, &mut used_bytes, byte_budget)?;
                 match stack.last_mut() { Some(p) => p.children.push(Node::Element(e)), None => { if root.is_some() { return Err(Error::Syntax); } root = Some(e) } }
             } else {
                 stack.push(open);
@@ -178,9 +229,11 @@ pub fn parse(text: &str) -> Result<Element, Error> {
     root.ok_or(Error::Syntax)
 }
 
-fn close(stack: &[Open], open: Open) -> Result<Element, Error> {
+fn close(stack: &[Open], open: Open, nodes: &mut usize, used: &mut usize, budget: usize) -> Result<Element, Error> {
     let (prefix, name) = split(&open.prefixed);
     let ns = resolve(stack, &open.scope, prefix).ok_or(Error::Syntax)?;
+    let attr_bytes: usize = open.attrs.iter().map(|(k, v)| split(k).1.len() + v.len()).sum();
+    charge(nodes, used, budget, 1, ns.len() + name.len() + attr_bytes)?;
     let attrs = open.attrs.into_iter().map(|(k, v)| (String::from(split(&k).1), v)).collect();
     Ok(Element { ns, name: String::from(name), attrs, children: open.children })
 }
