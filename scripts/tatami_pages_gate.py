@@ -40,8 +40,8 @@ def main():
  try:
   g['wait'](r'\[app.private.retired\] target=41 ',0,120);time.sleep(1)
   g['focus'](153);time.sleep(.5);s=len(t());typ('run tatami');first_start(g,q,t,s);g['wait'](r'\[settings\.open\] generation=\d+',s,120);time.sleep(1)
-  # Startup programs: eight pages back from the first (Bluetooth, Language & Region, Updates and Storage come last). Mesh is the third program.
-  keys('pgup','pgup','pgup','pgup','pgup','pgup','pgup','pgup','down','down')
+  # Startup programs: nine pages back from the first (Privacy, Power & cooling, Bluetooth, Language & Region, Updates and Storage come last). Mesh is the third program.
+  keys('pgup','pgup','pgup','pgup','pgup','pgup','pgup','pgup','pgup','down','down')
   s=len(t());q.key('right');g['wait'](rf'\[settings\.set\] key=33 value={MESH_STARTUP_MASK} status=0',s,30)
   g['wait'](rf'\[files\.config\.set\] caller=\d+ key=33 value={MESH_STARTUP_MASK} status=0',s,30)
   # Shortcuts: the overview is the third row; Left from "default" wraps to Escape.
