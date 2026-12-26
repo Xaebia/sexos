@@ -236,8 +236,7 @@ impl Backlight {
 
 /// Drains brightness requests the desktop queued through the kernel.
 pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::Awcc>, charge: &mut Option<crate::wmi::Charging>,
-                asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>,
-                on_sleep: &mut impl FnMut(bool)) -> bool {
+                asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>) -> bool {
     let mut any = false;
     for _ in 0..8 {
         let r = w::call4(w::FW_CONTROL, 0, 0, 0);
@@ -246,7 +245,16 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
         match r[1] & 0xFF {
             w::CTL_BRIGHTNESS_STEP => light.step(aml, value == 1, "desktop"),
             w::CTL_BRIGHTNESS_SET => light.to_percent(aml, value),
-            w::CTL_SLEEP => on_sleep(value == 1),
+            w::CTL_SLEEP => {
+                sleep(aml, light, value == 1, amd.as_mut());
+                if let Some(a) = asus.as_mut() { a.sleep(aml, value == 1); }
+                // The firmware may drop the fan boosts across sleep: write them again.
+                if let Some(a) = awcc.as_mut() { a.rewrite(); }
+            }
+            w::CTL_FANS => match (awcc.as_mut(), sex_laptop::awcc::Fans::from_u8(value)) {
+                (Some(a), Some(m)) => a.set_fans(aml, m, "desktop"),
+                (_, m) => serial_println!("[sexacpi.awcc.fans] value={} known={} supported={}", value, m.is_some() as u8, awcc.is_some() as u8),
+            },
             // The kernel already set the CPU's preference; the fans follow here.
             w::CTL_CHARGE => match (charge.as_mut(), asus.as_mut()) {
                 (Some(c), _) => c.set(aml, value),

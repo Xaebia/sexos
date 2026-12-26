@@ -18,6 +18,12 @@ use crate::mesh::{Face, Mesh};
 use crate::scene::Scene;
 
 const F: Format = Format::Ply;
+/// Maximum number of items accepted for any single PLY element (or total vertices).
+const MAX_ELEMENTS: usize = 16_000_000;
+/// Maximum length of any single PLY list property (e.g. vertices in one face).
+const MAX_LIST_LEN: usize = 1_000_000;
+/// Cap upfront `Vec::reserve` so a large valid count never over-allocates prematurely.
+const MAX_RESERVE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scalar {
@@ -68,6 +74,40 @@ struct Element {
     props: Vec<(String, Kind)>,
 }
 
+impl Element {
+    /// Minimum number of body bytes required to represent all `self.count` rows
+    /// of this element in `enc`. Returns `None` on overflow or if `count > 0`
+    /// with zero properties (which cannot be bounded by remaining input bytes).
+    fn min_body_bytes(&self, enc: Encoding) -> Option<usize> {
+        if self.count == 0 {
+            return Some(0);
+        }
+        if self.props.is_empty() {
+            return None;
+        }
+        match enc {
+            Encoding::Ascii => {
+                // Every scalar and every list length requires at least one 1-byte
+                // token, and every adjacent pair of tokens requires at least one
+                // whitespace separator: T tokens need at least 2*T - 1 bytes.
+                let tokens = self.count.checked_mul(self.props.len())?;
+                tokens.checked_mul(2)?.checked_sub(1)
+            }
+            Encoding::Little | Encoding::Big => {
+                let mut row_min = 0usize;
+                for &(_, k) in &self.props {
+                    let sz = match k {
+                        Kind::Scalar(t) => t.size(),
+                        Kind::List { count, .. } => count.size(),
+                    };
+                    row_min = row_min.checked_add(sz)?;
+                }
+                self.count.checked_mul(row_min)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Encoding {
     Ascii,
@@ -107,38 +147,43 @@ impl<'a> Body<'a> {
         std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| self.err("invalid text"))
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn read(&mut self, t: Scalar) -> Result<f64, IoError> {
         if self.enc == Encoding::Ascii {
             let tok = self.token()?;
             return tok.parse::<f64>().map_err(|_| self.err(format!("invalid number \"{tok}\"")));
         }
         let n = t.size();
-        let Some(raw) = self.bytes.get(self.pos..self.pos + n) else {
-            return Err(self.err(format!("unexpected end of data at byte {}", self.pos)));
-        };
-        self.pos += n;
-        let mut b = [0u8; 8];
-        b[..n].copy_from_slice(raw);
-        if self.enc == Encoding::Big {
-            b[..n].reverse();
-        }
-        Ok(match t {
-            Scalar::I8 => b[0] as i8 as f64,
-            Scalar::U8 => b[0] as f64,
-            Scalar::I16 => i16::from_le_bytes([b[0], b[1]]) as f64,
-            Scalar::U16 => u16::from_le_bytes([b[0], b[1]]) as f64,
-            Scalar::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-            Scalar::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-            Scalar::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-            Scalar::F64 => f64::from_le_bytes(b),
+        let end = self.pos.checked_add(n).filter(|&e| e <= self.bytes.len()).ok_or_else(|| self.err(format!("unexpected end of data at byte {}", self.pos)))?;
+        let raw = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(match (self.enc, t) {
+            (_, Scalar::I8) => raw[0] as i8 as f64,
+            (_, Scalar::U8) => raw[0] as f64,
+            (Encoding::Little, Scalar::I16) => i16::from_le_bytes([raw[0], raw[1]]) as f64,
+            (Encoding::Big, Scalar::I16) => i16::from_be_bytes([raw[0], raw[1]]) as f64,
+            (Encoding::Little, Scalar::U16) => u16::from_le_bytes([raw[0], raw[1]]) as f64,
+            (Encoding::Big, Scalar::U16) => u16::from_be_bytes([raw[0], raw[1]]) as f64,
+            (Encoding::Little, Scalar::I32) => i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
+            (Encoding::Big, Scalar::I32) => i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
+            (Encoding::Little, Scalar::U32) => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
+            (Encoding::Big, Scalar::U32) => u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
+            (Encoding::Little, Scalar::F32) => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
+            (Encoding::Big, Scalar::F32) => f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
+            (Encoding::Little, Scalar::F64) => f64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+            (Encoding::Big, Scalar::F64) => f64::from_be_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+            (Encoding::Ascii, _) => unreachable!(),
         })
     }
 
-    /// Read a list's length, checked against the bytes left.
+    /// Read a list's length, checked against the bytes left and [`MAX_LIST_LEN`].
     fn list_len(&mut self, count: Scalar, item: Scalar) -> Result<usize, IoError> {
         let n = self.read(count)?;
-        let left = self.bytes.len().saturating_sub(self.pos);
-        let max = if self.enc == Encoding::Ascii { left / 2 + 1 } else { left / item.size() };
+        let left = self.remaining();
+        let max = if self.enc == Encoding::Ascii { left / 2 + 1 } else { left / item.size() }.min(MAX_LIST_LEN);
         if !(0.0..=max as f64).contains(&n) || n.fract() != 0.0 {
             return Err(self.err(format!("invalid list length {n}")));
         }
@@ -148,12 +193,23 @@ impl<'a> Body<'a> {
     fn skip(&mut self, kind: Kind) -> Result<(), IoError> {
         match kind {
             Kind::Scalar(t) => {
-                self.read(t)?;
+                if self.enc == Encoding::Ascii {
+                    self.read(t)?;
+                } else {
+                    let end = self.pos.checked_add(t.size()).filter(|&e| e <= self.bytes.len()).ok_or_else(|| self.err(format!("unexpected end of data at byte {}", self.pos)))?;
+                    self.pos = end;
+                }
             }
             Kind::List { count, item } => {
                 let n = self.list_len(count, item)?;
-                for _ in 0..n {
-                    self.read(item)?;
+                if self.enc == Encoding::Ascii {
+                    for _ in 0..n {
+                        self.read(item)?;
+                    }
+                } else {
+                    let skip_bytes = n.checked_mul(item.size()).ok_or_else(|| self.err("list byte size overflow"))?;
+                    let end = self.pos.checked_add(skip_bytes).filter(|&e| e <= self.bytes.len()).ok_or_else(|| self.err(format!("unexpected end of data at byte {}", self.pos)))?;
+                    self.pos = end;
                 }
             }
         }
@@ -221,8 +277,25 @@ fn parse_header(bytes: &[u8]) -> Result<(Vec<Element>, Encoding, usize, usize), 
 /// Import a PLY file as one mesh object.
 pub fn import_into(scene: &mut Scene, bytes: &[u8]) -> Result<Vec<usize>, IoError> {
     let (elements, enc, start, line) = parse_header(bytes)?;
+    let body_len = bytes.len().saturating_sub(start);
+    let mut total_min_bytes = 0usize;
+    let mut vertex_count = 0usize;
+    for el in &elements {
+        if el.count > MAX_ELEMENTS {
+            return Err(IoError::parse(F, None, format!("element \"{}\" count {} exceeds limit ({MAX_ELEMENTS})", el.name, el.count)));
+        }
+        let min_bytes = el.min_body_bytes(enc).ok_or_else(|| {
+            IoError::parse(F, None, format!("element \"{}\" has invalid count {} for {} properties", el.name, el.count, el.props.len()))
+        })?;
+        total_min_bytes = total_min_bytes.checked_add(min_bytes).ok_or_else(|| IoError::parse(F, None, "header element sizes overflow"))?;
+        if total_min_bytes > body_len {
+            return Err(IoError::parse(F, None, format!("unexpected end of data: header declares at least {total_min_bytes} bytes, file has {body_len}")));
+        }
+        if el.name == "vertex" {
+            vertex_count = vertex_count.checked_add(el.count).filter(|&v| v <= MAX_ELEMENTS).ok_or_else(|| IoError::parse(F, None, "total vertex count exceeds limit"))?;
+        }
+    }
     let mut body = Body { enc, bytes, pos: start, line };
-    let vertex_count = elements.iter().find(|e| e.name == "vertex").map_or(0, |e| e.count);
     let mut mesh = Mesh::new();
     let mut vertex_uvs: Vec<Vec2> = Vec::new();
     let mut corner_uvs = false;
@@ -233,13 +306,39 @@ pub fn import_into(scene: &mut Scene, bytes: &[u8]) -> Result<Vec<usize>, IoErro
         Ok(v as u32)
     };
     for el in &elements {
+        let min_bytes = el.min_body_bytes(enc).unwrap_or(usize::MAX);
+        if min_bytes > body.remaining() {
+            return Err(body.err(format!("unexpected end of data: element \"{}\" needs at least {min_bytes} bytes, {} left", el.name, body.remaining())));
+        }
         let find = |names: &[&str]| el.props.iter().position(|(n, k)| names.contains(&n.as_str()) && matches!(k, Kind::Scalar(_)));
         match el.name.as_str() {
             "vertex" => {
                 let xyz = [find(&["x"]), find(&["y"]), find(&["z"])];
                 let uv = [find(&["s", "u", "texture_u", "texture_s"]), find(&["t", "v", "texture_v", "texture_t"])];
                 let has_uv = uv[0].is_some() && uv[1].is_some();
-                mesh.positions.reserve(el.count);
+                mesh.positions.reserve(el.count.min(MAX_RESERVE));
+                if has_uv {
+                    vertex_uvs.reserve(el.count.min(MAX_RESERVE));
+                }
+                // Fast path for the canonical binary little-endian f32 XYZ layout.
+                if enc == Encoding::Little
+                    && el.props.len() == 3
+                    && el.props[0] == ("x".to_string(), Kind::Scalar(Scalar::F32))
+                    && el.props[1] == ("y".to_string(), Kind::Scalar(Scalar::F32))
+                    && el.props[2] == ("z".to_string(), Kind::Scalar(Scalar::F32))
+                {
+                    let nbytes = el.count * 12;
+                    let end = body.pos.checked_add(nbytes).filter(|&e| e <= body.bytes.len()).ok_or_else(|| body.err(format!("unexpected end of data at byte {}", body.pos)))?;
+                    let slice = &body.bytes[body.pos..end];
+                    body.pos = end;
+                    for c in slice.chunks_exact(12) {
+                        let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        let y = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                        let z = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+                        mesh.positions.push(Vec3::new(x, y, z));
+                    }
+                    continue;
+                }
                 let mut row = vec![0.0f64; el.props.len()];
                 for _ in 0..el.count {
                     for (i, (_, k)) in el.props.iter().enumerate() {
@@ -256,14 +355,14 @@ pub fn import_into(scene: &mut Scene, bytes: &[u8]) -> Result<Vec<usize>, IoErro
                 }
             }
             "face" => {
-                mesh.faces.reserve(el.count);
+                mesh.faces.reserve(el.count.min(MAX_RESERVE));
                 for _ in 0..el.count {
                     let mut face = Face::default();
                     for (name, k) in &el.props {
                         match (name.as_str(), *k) {
                             ("vertex_indices" | "vertex_index", Kind::List { count, item }) => {
                                 let n = body.list_len(count, item)?;
-                                face.verts.reserve(n);
+                                face.verts.reserve(n.min(MAX_RESERVE));
                                 for _ in 0..n {
                                     let v = body.read(item)?;
                                     face.verts.push(check(&body, v)?);
@@ -271,11 +370,17 @@ pub fn import_into(scene: &mut Scene, bytes: &[u8]) -> Result<Vec<usize>, IoErro
                             }
                             ("texcoord", Kind::List { count, item }) => {
                                 let n = body.list_len(count, item)?;
-                                let mut vals = Vec::with_capacity(n);
-                                for _ in 0..n {
-                                    vals.push(body.read(item)? as f32);
+                                let pairs = n / 2;
+                                let mut uvs = Vec::with_capacity(pairs.min(MAX_RESERVE));
+                                for _ in 0..pairs {
+                                    let u = body.read(item)? as f32;
+                                    let v = body.read(item)? as f32;
+                                    uvs.push(Vec2::new(u, v));
                                 }
-                                face.uvs = vals.chunks_exact(2).map(|c| Vec2::new(c[0], c[1])).collect();
+                                if n % 2 != 0 {
+                                    body.read(item)?;
+                                }
+                                face.uvs = uvs;
                                 corner_uvs = true;
                             }
                             (_, kind) => body.skip(kind)?,

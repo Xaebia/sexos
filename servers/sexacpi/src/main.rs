@@ -1393,15 +1393,10 @@ pub extern "C" fn _start() -> ! {
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
-        let mut sleep_req: Option<bool> = None;
-        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd, &mut |enter| {
-            sleep_req = Some(enter);
-        });
-        if let Some(enter) = sleep_req {
-            let tgt = if s3_ready { sleep_state::SleepTarget::S3 } else { sleep_state::SleepTarget::S0ix };
-            run_sleep_cycle(enter, tgt, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
-            refresh = true;
-        }
+        // The Shell's sleep (lid, menu) is already the kernel's: CTL_SLEEP only runs the
+        // firmware's low-power S0 steps here. Committing a second sleep from this loop
+        // would block the service that reads the lid until something woke it.
+        let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd);
         drive_all(aml, &mut parked_gpus);
         for event in laptop::notifications(aml, &devices, &light, hotkeys.as_ref(), &mut asus) {
             match event {

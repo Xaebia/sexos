@@ -9,6 +9,8 @@
 extern crate alloc;
 
 pub mod asset_arena;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod heap;
 pub mod math;
 pub mod transport;
 pub mod wire;

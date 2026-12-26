@@ -256,7 +256,7 @@ fn decode(k: &Control, data: Vec<u8>) -> Result<Image, &'static str> {
     // `S` and `O` pick a part of the data.
     let data = if k.offset != 0 || k.size != 0 {
         let from = (k.offset as usize).min(data.len());
-        let to = if k.size == 0 { data.len() } else { (from + k.size as usize).min(data.len()) };
+        let to = if k.size == 0 { data.len() } else { from.saturating_add(k.size as usize).min(data.len()) };
         data[from..to].to_vec()
     } else { data };
     let (w, h) = (k.s as usize, k.v as usize);

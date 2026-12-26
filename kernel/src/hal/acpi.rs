@@ -1139,7 +1139,8 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
         }
         w::CTL_CHARGE if !w::charge_value_ok(value) => [w::INVALID, 0, 0, 0, 0],
         w::CTL_THERMAL_PROFILE if value > w::THERMAL_GMODE => [w::INVALID, 0, 0, 0, 0],
-        w::CTL_BRIGHTNESS_STEP | w::CTL_BRIGHTNESS_SET | w::CTL_CHARGE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE => queue_control(word),
+        w::CTL_FANS if value > w::FANS_COOL70 => [w::INVALID, 0, 0, 0, 0],
+        w::CTL_BRIGHTNESS_STEP | w::CTL_BRIGHTNESS_SET | w::CTL_CHARGE | w::CTL_THERMAL_PROFILE..=w::CTL_FANS => queue_control(word),
         _ => [w::INVALID, 0, 0, 0, 0],
     }
 }
@@ -1204,7 +1205,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
         }
         w::SENSORS if has(w::SENSE) || has(w::REQUEST) => read_sensors(has(w::REQUEST)),
         w::RAPL => match w::rapl_access(grant.rights) { w::RaplAccess::Full => rapl_read(false), w::RaplAccess::IdleOnly => rapl_idle_only(), w::RaplAccess::Denied => denied },
-        w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_DGPU_USE)) => control(pd.id, arg),
+        w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_FANS)) => control(pd.id, arg),
         w::FW_SLEEP_COMMIT if has(w::FIRMWARE) => sleep_commit(arg, arg2, arg3),
         w::FW_S3_TYP if has(w::FIRMWARE) => {
             if arg != u64::MAX { S3_TYP.store((arg & 7) as u32 | (((arg >> 8) & 7) as u32) << 8, Ordering::Release); }

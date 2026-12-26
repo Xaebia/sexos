@@ -1756,6 +1756,7 @@ static mut PANEL_BATTERY_NEXT: u64 = 0;
 /// Polls the sensors every two seconds; true when the text changed.
 fn panel_battery_poll(scale: u32, now: u64) -> bool {
     unsafe { if now < PANEL_BATTERY_NEXT { return false; } PANEL_BATTERY_NEXT = now + 2000; }
+    intel::rc6_watch(now);
     let Ok(s) = sex_pdx::power::sensors() else { return false };
     let mut text = [0u8; 24];
     let mut n = 0;
@@ -3176,16 +3177,18 @@ fn draw_frame_meter_hud(fb:*mut u32,w:usize,h:usize,total:usize,scene:&scene::Sc
 /// Shell's exclusive program surface, when one is presented: draws its pixel page
 /// edge to edge (unless only the cursor moves) and returns true. Desktop body,
 /// chrome and the program tray are then skipped; overlays still draw on top.
-fn paint_fullscreen(fb:*mut u32,w:usize,total:usize,scene:&scene::SceneSnapshot,cursor_only:bool)->bool{
+fn paint_fullscreen(fb:*mut u32,w:usize,total:usize,span:Option<u8>,scene:&scene::SceneSnapshot,cursor_only:bool)->bool{
     let sid = unsafe { FULLSCREEN_SURFACE };
     if sid == 0 { return false; }
     let Some((surface, k)) = scene.surfaces.iter().find(|s| s.active && s.surface_id == sid)
         .and_then(|s| sex_pdx::pixel_region::index_of(s.owner_pd).map(|k| (s, k))) else { return false };
     if !cursor_only {
         let (pw, ph) = unsafe { PIXEL_SIZE[k] };
+        // One GPU copy (or the game's own image) in place of a CPU copy of every pixel.
+        let gpu = w != 0 && organza_out::fullscreen(fb, w, total / w, span, surface.owner_pd);
         let out = unsafe { core::slice::from_raw_parts_mut(fb, total) };
         unsafe {
-            fullscreen::paint(out, w, pixel_page_base(k) as *const u32, pw, ph);
+            if !gpu { fullscreen::paint(out, w, pixel_page_base(k) as *const u32, pw, ph); }
             APP_PRESENT_BITS |= surface_lifecycle::native_pixel_bit(surface.owner_pd, surface.surface_id);
         }
     }
@@ -3198,7 +3201,7 @@ fn raster_batch(target:&frame_output::Target<'_>,scene: &scene::SceneSnapshot,pl
     if plan.settle_only(){return true;}
     let (fb,w,h,total)=(target.pointer(),target.width(),target.height(),target.len());
     if !plan.is_full(){restore_cursor_under(fb,w,h,total,scene.metrics);}
-    let fullscreen = paint_fullscreen(fb,w,total,scene,plan.cursor_only());
+    let fullscreen = paint_fullscreen(fb,w,total,target.span(),scene,plan.cursor_only());
     if !fullscreen {
         organza_out::begin(fb,w,h);
         let body=match plan.content{
@@ -7209,7 +7212,14 @@ pub extern "C" fn _start() -> ! {
                     if outcome.needs_repaint {
                         needs_surface_redraw = true;
                     }
-                    let _ = sex_pdx::pdx_reply(msg.caller_pd, outcome.status);
+                    // Organza draws this image straight from GPU memory: the program skips
+                    // its copy into the window page (it still shows the page's size).
+                    let status = if outcome.status == vk_swapchain::STATUS_OK && organza_out::composes_image(msg.caller_pd) {
+                        vk_swapchain::STATUS_COMPOSED
+                    } else {
+                        outcome.status
+                    };
+                    let _ = sex_pdx::pdx_reply(msg.caller_pd, status);
                 }
                 sex_pdx::gpu_direct::OP_SWAPCHAIN_DESTROY => {
                     let sid = vk_swapchain::decode_query_surface_id(msg.arg0);

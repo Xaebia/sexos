@@ -64,22 +64,24 @@ impl Tab {
             self.syntax_checkpoints.clear();
             self.syntax_checkpoints.push((0, State::Normal));
         }
+        let target = self.top.min(self.ed.buf.len());
         let (mut at, mut state) = self.syntax_checkpoints.iter().copied()
-            .filter(|(offset, _)| *offset <= self.top).max_by_key(|(offset, _)| *offset)
+            .filter(|(offset, _)| *offset <= target).max_by_key(|(offset, _)| *offset)
             .unwrap_or((0, State::Normal));
         let mut scanned = 0;
         let mut spans = Vec::new();
-        while at < self.top {
+        while at < target {
             let Some(end) = self.syntax_line_end(at) else { self.syntax_pending = false; return SyntaxAt::Unavailable; };
             if scanned > 0 && scanned + end - at > 64 * 1024 { break; }
             let bytes = self.ed.buf.slice(at..end);
             state = highlight::line_state(self.lang, &bytes, state, &mut spans);
             let next = if end < self.ed.buf.len() { end + 1 } else { end };
+            if next <= at { break; }
             scanned += next - at;
             at = next;
         }
         self.remember_syntax(at, state);
-        self.syntax_pending = at < self.top;
+        self.syntax_pending = at < target;
         if self.syntax_pending { SyntaxAt::Pending } else { SyntaxAt::Ready(state) }
     }
     pub fn name(&self) -> &[u8] {

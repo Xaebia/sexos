@@ -80,9 +80,9 @@ impl JitterBuffer {
             self.late_packets += 1;
             return;
         }
-        let top = self.packets.keys().next_back().copied().map_or(next, |t| t + 1).max(next);
+        let top = self.packets.keys().next_back().copied().map_or(next, |t| t.saturating_add(1)).max(next);
         if self.cfg.max_nacks > 0 && s > top {
-            for m in top..s.min(top + 512) {
+            for m in top..s.min(top.saturating_add(512)) {
                 self.missing.insert(m, Missing { last_nack: None, tries: 0 });
             }
         }
@@ -90,7 +90,9 @@ impl JitterBuffer {
         self.packets.insert(s, (p, now_ms));
         while self.packets.len() > self.cfg.capacity {
             let (k, _) = self.packets.pop_first().unwrap();
-            self.next = Some(k + 1);
+            let new_next = k.saturating_add(1);
+            self.next = Some(new_next);
+            self.missing = self.missing.split_off(&new_next);
         }
     }
 
@@ -133,16 +135,22 @@ impl JitterBuffer {
     /// Drop the broken frame at the head: everything up to its marker.
     fn skip_frame(&mut self, n: u64) {
         let first = *self.packets.keys().next().unwrap();
-        let e = if self.cfg.frame_per_packet {
-            first - 1
+        let target_next = if self.cfg.frame_per_packet {
+            first
         } else {
             // Through the broken frame's marker; without one, all we have of it.
-            self.packets.iter().find(|(_, v)| v.0.marker).map(|(k, _)| *k).unwrap_or(*self.packets.keys().next_back().unwrap())
+            let e = self
+                .packets
+                .iter()
+                .find(|(_, v)| v.0.marker)
+                .map(|(k, _)| *k)
+                .unwrap_or(*self.packets.keys().next_back().unwrap());
+            e.saturating_add(1)
         };
-        let keep = self.packets.split_off(&(e + 1));
+        let keep = self.packets.split_off(&target_next);
         self.packets = keep;
-        self.missing = self.missing.split_off(&(e + 1));
-        self.next = Some((e + 1).max(n));
+        self.missing = self.missing.split_off(&target_next);
+        self.next = Some(target_next.max(n));
         self.delivered = true;
         self.lost_frames += 1;
     }
@@ -154,7 +162,7 @@ impl JitterBuffer {
         let (rtt, max) = (self.rtt_ms.max(5), self.cfg.max_nacks);
         let mut v = Vec::new();
         self.missing.retain(|&s, m| {
-            if m.last_nack.map_or(true, |t| now_ms >= t + rtt) {
+            if m.last_nack.map_or(true, |t| now_ms.saturating_sub(t) >= rtt) {
                 if m.tries >= max {
                     return false;
                 }
