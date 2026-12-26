@@ -81,10 +81,10 @@ def main():
   m=step(lambda:ctrl('i'),r'\[files.app.sum\] path=(\S+) bytes=(\d+) sha256=([0-9a-f]{64})',300)
   assert m[1]=='/0gate/dst/big.bin' and int(m[2])==SIZE and m[3]==BIG_SHA,(m[1],m[2],m[3],BIG_SHA)
   # 3. Trash, see it there with where it came from, restore, same checksum.
-  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/dst/big.bin to=/.Trash/big.bin')
+  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/dst/big.bin to=/.Trash/files/big.bin')
   step(trash,r'\[files.app.list\] dir=/.Trash count=1\b')
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'files-trash.ppm')})
-  step(lambda:ctrl('r'),r'\[files.app.restored\] from=/.Trash/big.bin to=/0gate/dst/big.bin')
+  step(lambda:ctrl('r'),r'\[files.app.restored\] from=/.Trash/files/big.bin to=/0gate/dst/big.bin ')
   step(lambda:q.key('backspace'),r'\[files.app.list\] dir=/ count=')
   step(lambda:q.key('ret'),r'\[files.app.list\] dir=/0gate count=2\b')
   step(lambda:q.key('ret'),r'\[files.app.list\] dir=/0gate/dst count=1\b')
@@ -99,11 +99,11 @@ def main():
   # 5. Empty the trash: the source goes there, then Ctrl+E twice.
   step(lambda:q.key('backspace'),r'\[files.app.list\] dir=/0gate count=2\b')
   q.key('down');time.sleep(.3)
-  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/big.bin to=/.Trash/big.bin')
+  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/0gate/big.bin to=/.Trash/files/big.bin')
   step(trash,r'\[files.app.list\] dir=/.Trash count=1\b')
   ctrl('e');time.sleep(.5)
   s=len(t());ctrl('e')
-  g['wait'](r'\[files.app.job.done\] kind=Delete what=the trash ',s,120)
+  g['wait'](r'\[files.app.emptied\] items=1 ',s,120)
   g['wait'](r'\[files.app.list\] dir=/.Trash count=0\b',s,30)
   # 6. Search by a word inside a text file; the second time from the index, in under 1 s.
   expect('mkdir 0gate/notes',r'\[spindle.fs.result\] kind=3 status=0')

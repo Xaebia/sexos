@@ -195,6 +195,7 @@ pub unsafe fn panel_rect() -> (i16, i16, u16, u16) {
 pub unsafe fn open() {
     // A graft or prune since the last look changes which tiles can start.
     crate::config_watch::ask_present();
+    crate::sexport_titles::refresh();
     // Dismiss any open SilkBar dropdown or tray popup before showing Spotlight.
     crate::silkbar_menus_glue::close("spotlight");
     crate::bg_apps_glue::close("spotlight");
@@ -215,6 +216,7 @@ pub unsafe fn open() {
     sync_ctx();
     sync_display();
     crate::meta_hub_glue::sync_visibility();
+    crate::gamepad_glue::refocus();
     sex_pdx::serial_record!("[shell.spotlight] open=1");
 }
 
@@ -223,6 +225,7 @@ pub unsafe fn close(reason: &str) {
     if (*core::ptr::addr_of_mut!(CTRL)).close() {
         sync_display();
         crate::meta_hub_glue::sync_visibility();
+        crate::gamepad_glue::refocus();
         sex_pdx::serial_record!("[shell.spotlight] open=0 reason={}", reason);
     }
 }

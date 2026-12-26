@@ -161,7 +161,7 @@ pub fn page_title(section: &str) -> &str {
         "session" => "Lock & idle", "setup" => "About", "open" => "Default apps",
         "startup" => "Startup programs", "shortcuts" => "Shortcuts", "notifications" => "Notifications",
         "accessibility" => "Accessibility",
-        "privacy" => "Privacy and grants", "bluetooth" => "Bluetooth", "locale" => "Language & Region", "updates" => "Updates", "storage" => "Storage", other => other,
+        "privacy" => "Privacy and grants", "bluetooth" => "Bluetooth", "locale" => "Language & Region", "files" => "Files & Search", "updates" => "Updates", "storage" => "Storage", other => other,
     }
 }
 
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn pages_follow_the_schema() {
         let (p, n) = pages();
-        assert_eq!(&p[..n], &["appearance", "desktop", "display", "keyboard", "pointer", "sound", "time", "session", "accessibility", "setup", "open", "startup", "shortcuts", "notifications", "privacy", "bluetooth", "locale", "updates", "storage"]);
+        assert_eq!(&p[..n], &["appearance", "desktop", "display", "keyboard", "pointer", "sound", "time", "session", "accessibility", "setup", "open", "startup", "shortcuts", "notifications", "privacy", "bluetooth", "locale", "files", "updates", "storage"]);
     }
 
     #[test]
@@ -1098,5 +1098,25 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(arena.epoch(), 200);
+    }
+
+    #[test]
+    fn live_language_switch_leaves_keyboard_layout_untouched() {
+        let mut m = Model::new(Config::new());
+        let initial_layout = m.values.value(id::LAYOUT);
+        go(&mut m, "locale");
+        for _ in 0..16 {
+            if m.selected().is_some_and(|k| k.id == id::LANGUAGE) { break; }
+            m.move_row(true);
+        }
+        assert_eq!(m.selected().unwrap().id, id::LANGUAGE);
+        for _ in 0..5 {
+            assert!(matches!(m.step(true, false), Change::Set(id::LANGUAGE, _)));
+            assert_eq!(
+                m.values.value(id::LAYOUT),
+                initial_layout,
+                "stepping locale.language must never mutate keyboard.layout"
+            );
+        }
     }
 }

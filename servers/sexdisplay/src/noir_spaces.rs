@@ -237,7 +237,7 @@ pub fn apply_slide_to_fb(
     if w == 0 || h == 0 || total_pixels < w * h {
         return;
     }
-    let bar = scene.metrics.bar() as usize;
+    let bar = scene.metrics.bar_pct() as usize;
     if h <= bar {
         return;
     }
@@ -329,7 +329,7 @@ pub fn draw_snap_preview(
         return;
     }
     let s = scene.metrics.scale().clamp(1, 3) as usize;
-    let bar = scene.metrics.bar() as usize;
+    let bar = scene.metrics.bar_pct() as usize;
     let margin = 6 * s;
     let x0 = (st.x as usize).saturating_add(margin).min(w);
     let y0 = (st.y as usize).max(bar).saturating_add(margin).min(h);
@@ -431,7 +431,7 @@ pub fn draw_mission_control(
     }
     let scale = scene.metrics.scale();
     let s = scale.clamp(1, 3) as usize;
-    let bar = scene.metrics.bar() as usize;
+    let bar = scene.metrics.bar_pct() as usize;
     let Some(mc) = MissionControlLayout::new(w, h, bar, scale) else {
         return;
     };
@@ -595,7 +595,7 @@ pub fn quick_layout_bar_pixel(
     }
     let scale = scene.metrics.scale();
     let s = scale.clamp(1, 3) as usize;
-    let bar_h = scene.metrics.bar() as usize;
+    let bar_h = scene.metrics.bar_pct() as usize;
     if y < 3 * s || y + 3 * s >= bar_h || x < 314 * s {
         return None;
     }

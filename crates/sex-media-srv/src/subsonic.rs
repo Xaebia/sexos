@@ -55,12 +55,48 @@ fn err_envelope(code: u32, message: &str) -> HttpResponse {
     HttpResponse::json(200, j.into_string())
 }
 
+fn auth_err_envelope(message: &str) -> HttpResponse {
+    let mut j = JsonBuf::with_capacity(192);
+    j.begin_object();
+    j.field_object("subsonic-response", |j| {
+        j.field_str("status", "failed");
+        j.field_str("version", SUBSONIC_API_VERSION);
+        j.field_str("type", "sex-media-srv");
+        j.field_str("serverVersion", "0.1.0");
+        j.field_bool("openSubsonic", true);
+        j.field_object("error", |j| {
+            j.field_u64("code", 40);
+            j.field_str("message", message);
+        });
+    });
+    j.end_object();
+    HttpResponse::json(401, j.into_string())
+}
+
 /// Dispatch an HTTP request to the OpenSubsonic `/rest/*` router.
 /// Returns `None` if the path does not begin with `/rest/`.
 pub fn handle_request(catalog: &mut Catalog, req: &HttpRequest) -> Option<HttpResponse> {
     let rest = req.path.strip_prefix("/rest/")?;
     let endpoint = rest.strip_suffix(".view").unwrap_or(rest);
-    let uid = resolve_user(catalog, req);
+    if !matches!(
+        endpoint,
+        "ping"
+            | "getLicense"
+            | "getArtists"
+            | "getAlbumList2"
+            | "getAlbum"
+            | "search3"
+            | "scrobble"
+            | "star"
+            | "unstar"
+            | "stream"
+    ) {
+        return None;
+    }
+
+    let Some(uid) = resolve_user(catalog, req) else {
+        return Some(auth_err_envelope("Authentication required"));
+    };
 
     let resp = match endpoint {
         "ping" => ok_envelope(|_| {}),
@@ -78,13 +114,9 @@ pub fn handle_request(catalog: &mut Catalog, req: &HttpRequest) -> Option<HttpRe
     Some(resp)
 }
 
-fn resolve_user(catalog: &Catalog, req: &HttpRequest) -> UserId {
-    if let Some(tok) = req.auth_token() {
-        if let Some(uid) = catalog.user_by_token(&tok) {
-            return uid;
-        }
-    }
-    catalog.default_user_id()
+fn resolve_user(catalog: &Catalog, req: &HttpRequest) -> Option<UserId> {
+    let tok = req.auth_token()?;
+    catalog.user_by_token(&tok)
 }
 
 fn handle_get_license() -> HttpResponse {

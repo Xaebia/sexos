@@ -1,0 +1,68 @@
+# PR 1528: K4 tickless TSC-deadline idle, Intel Gen12 GT RC6 (0x8804_0000 + wake_guard),
+# AcpiPowerGovernor, RAPL telemetry (PLATYPUS PROFILE-gated), and s2idle/S3 suspend-resume.
+#
+# Attended physical x17 validation (cannot run unattended over Tether without stranding):
+#   1. Run s2idle cycle (lid close -> open) and S3 cycle (lid close / power button):
+#      expect `[acpi.sleep.wake] target=(s0ix|s3)`, `[sexdrive.sleep]`, `[sexnet.sleep]`,
+#      `[sexusb.sleep]`, `[sexinput.sleep]`, `[bell.sleep]` with all online cores back.
+#   2. Verify NVMe (`hw sexdrive.nvme.queue`), Wi-Fi (`wifi`), sound (`bell`),
+#      iGPU (`hw intel.rc6.after`), and RTX (`gpu nvidia status`) remain healthy after wake.
+name = "pr-1528"
+about = "K4 tickless TSC-deadline, Intel GT RC6 0x88040000, deep C-states, and NVMe/Wi-Fi/sound/iGPU/RTX health"
+proof = "P3"
+
+[[step]]
+send = "hw timer.init.done"
+wait = 6
+expect = ['mode=tsc_deadline']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw intel.rc6.after"
+wait = 6
+expect = ['ctrl=0x88040000', 'ei_mode=1', 'wake_guard=1']
+forbid = ['ctrl=0x80040000', '(?i)panic', 'fault']
+
+[[step]]
+sleep = 3
+
+[[step]]
+send = "power"
+wait = 6
+expect = ['idle=C[23]\(\d+us,mwait\)', 'thermal:', 'core_c6=[1-9]\d*', 'pkg_c2=\d+']
+forbid = ['idle=C1\(1us,hlt\)', '(?i)panic', 'fault']
+
+[[step]]
+send = "score idle"
+wait = 8
+expect = ['score idle pct_x10=\d+']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "hw sexdrive.nvme.queue"
+wait = 6
+expect = ['\[sexdrive\.nvme\.queue\] qid=1']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "wifi"
+wait = 8
+expect = ['\[wifi\.link\.now4\]']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw bell."
+wait = 6
+expect = ['\[bell\.']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['\[sexacpi\.gpu']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION']

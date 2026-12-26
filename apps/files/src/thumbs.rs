@@ -77,6 +77,10 @@ pub fn kind(name: &[u8], dir: bool) -> Option<&'static str> {
     Some(match &e[..ext.len()] {
         b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" => return None,
         b"pdf" => "PDF",
+        b"docx" => "DOCX",
+        b"xlsx" => "XLSX",
+        b"pptx" => "PPTX",
+        b"odt" | b"ods" | b"odp" => "OFFICE",
         // Camera RAW: Gaze draws the embedded preview.
         b"dng" | b"cr2" | b"cr3" | b"nef" | b"arw" | b"orf" | b"rw2" | b"pef" | b"raf" => "RAW",
         b"mp4" | b"webm" | b"mkv" | b"mov" | b"avi" | b"m4v" => "VIDEO",

@@ -46,6 +46,7 @@ pub mod sculpt;
 pub mod paint;
 pub mod physics;
 pub mod grease_pencil;
+pub mod gpu;
 pub mod sequencer;
 pub mod props;
 pub mod print_prep;

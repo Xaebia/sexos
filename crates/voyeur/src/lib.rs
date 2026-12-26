@@ -13,10 +13,12 @@
 //! static tables the Shell's built-in providers search ([`tables`]).
 //! Nothing here allocates, holds authority or calls PDX.
 #![cfg_attr(not(test), no_std)]
+extern crate alloc;
 
 pub mod abacus;
 pub mod rank;
 pub mod tables;
+pub mod trigram;
 #[cfg(test)]
 mod tests;
 

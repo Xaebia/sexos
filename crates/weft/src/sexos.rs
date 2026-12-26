@@ -75,7 +75,11 @@ impl App {
         let n = word.len().min(first.len());
         for (o, b) in first.iter_mut().zip(word.bytes()) { *o = b.to_ascii_lowercase(); }
         let theme = match core::str::from_utf8(&first[..n]) { Ok(name) if theme.app_accent.is_none() => theme.for_app(name), _ => theme };
-        let theme = match sex_app::settings::appearance() { Ok((t, a)) => theme.with_settings(t, a), Err(_) => theme };
+        let (t, a) = sex_app::settings::appearance().unwrap_or((0, sex_theme::DEFAULT_ACCENT as i32));
+        let hc = sex_app::settings::high_contrast();
+        let font_pct = sex_app::settings::font_scale_pct();
+        let effective_t = if hc { 2 } else { t };
+        let theme = theme.with_settings(effective_t, a).with_font_scale_pct(font_pct);
         sex_icons::set_dark(theme.mode == crate::theme::Mode::Dark);
         let mut ui = Ui::new(w as u32, h as u32, theme, strings);
         // Context menus are the system's (Ruffle): above every window, never clipped.
@@ -83,24 +87,37 @@ impl App {
         App { window, ui, frames: 0, tray: Vec::new(), settings_seen, theme_look: now().saturating_add(THEME_LOOK_MS), menu_token: 0 }
     }
 
-    /// Follows a theme or accent change in Settings, looking at most every
-    /// [`THEME_LOOK_MS`]. True when the theme changed.
+    /// Follows a theme, accent, or language change in Settings, looking at most every
+    /// [`THEME_LOOK_MS`]. True when the theme or language changed.
     fn follow_settings(&mut self) -> bool {
         if now() < self.theme_look { return false; }
         self.theme_look = now().saturating_add(THEME_LOOK_MS);
         let Ok(g) = sex_app::settings::generation() else { return false };
         if self.settings_seen == Some(g) { return false; }
         self.settings_seen = Some(g);
-        if let Ok((t, a)) = sex_app::settings::appearance() {
-            let theme = self.ui.theme().clone().with_settings(t, a);
-            if theme != *self.ui.theme() {
-                sex_pdx::serial_record!("[weft.theme] mode={} accent={:06x}", t, a as u32 & 0xFF_FFFF);
-                sex_icons::set_dark(theme.mode == crate::theme::Mode::Dark);
-                self.ui.set_theme(theme);
-                return true;
+        let mut changed = false;
+        if let Ok(lang_idx) = sex_app::settings::get(sex_app::settings::id::LANGUAGE) {
+            if let Some(&tag) = sex_app::settings::schema::LANGUAGES.get(lang_idx.max(0) as usize) {
+                if self.ui.strings().language != tag {
+                    sex_app::fonts::set_language(tag);
+                    self.ui.set_strings(Strings::system(tag));
+                    changed = true;
+                }
             }
         }
-        false
+        if let Ok((t, a)) = sex_app::settings::appearance() {
+            let hc = sex_app::settings::high_contrast();
+            let font_pct = sex_app::settings::font_scale_pct();
+            let effective_t = if hc { 2 } else { t };
+            let theme = self.ui.theme().clone().with_settings(effective_t, a).with_font_scale_pct(font_pct);
+            if theme != *self.ui.theme() {
+                sex_pdx::serial_record!("[weft.theme] mode={} accent={:06x} hc={} font_pct={}", effective_t, a as u32 & 0xFF_FFFF, hc as u8, font_pct);
+                sex_icons::set_dark(theme.mode == crate::theme::Mode::Dark);
+                self.ui.set_theme(theme);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Paints if anything changed and shows the pixels.
@@ -211,6 +228,53 @@ impl App {
             let bytes = crate::a11y::encode(&u);
             if !sex_app::a11y::send_update(&bytes) { sex_pdx::serial_record!("[weft.a11y.send.failed] bytes={}", bytes.len()); }
         }
+    }
+
+    /// Opens Loom's Open File dialog and validates the returned `@/canonical/path` grant.
+    pub fn open_file(&mut self) -> Option<Vec<u8>> {
+        sex_app::doc::open_target(&mut self.window).ok()
+    }
+
+    /// Opens Loom's Multi-Open FileChooser portal dialog and returns all validated `@/` grants.
+    pub fn open_multiple(&mut self) -> Vec<Vec<u8>> {
+        let Some(seq) = sex_app::files::start_chooser(
+            &self.window,
+            sex_pdx::file_chooser::ChooserMode::OpenMultiple,
+            b"",
+        ) else {
+            return self.open_file().into_iter().collect();
+        };
+        loop {
+            if let Some((rseq, _mode, status, tokens)) = sex_app::files::take_chooser_reply() {
+                if rseq == seq {
+                    if status == sex_pdx::file_chooser::ChooserStatus::Granted {
+                        return tokens.into_iter().map(|t| t.as_bytes().to_vec()).collect();
+                    }
+                    return Vec::new();
+                }
+            }
+            let ev = self.window.next();
+            if matches!(ev, sex_app::Event::Close) {
+                sex_app::files::cancel_chooser(&self.window, seq);
+                return Vec::new();
+            }
+            if matches!(ev, sex_app::Event::Key(k) if k.code == 0x01 && !k.control && !k.alt) {
+                sex_app::files::cancel_chooser(&self.window, seq);
+                return Vec::new();
+            }
+        }
+    }
+
+    /// Opens Loom's Save File dialog with `suggested_name` and validates the returned `@/` grant.
+    pub fn save_file(&mut self, suggested_name: &[u8]) -> Option<Vec<u8>> {
+        sex_app::doc::save_as_target(&mut self.window, suggested_name).ok()
+    }
+
+    /// Opens Loom's Folder Picker dialog and validates the returned `@/` directory grant.
+    pub fn pick_folder(&mut self) -> Option<Vec<u8>> {
+        let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
+        let picked = sex_app::files::pick(&mut self.window, sex_app::files::Pick::Folder, b"", &mut out).ok()?;
+        sex_app::doc::validate_picked_grant(picked, true, true).ok()
     }
 }
 

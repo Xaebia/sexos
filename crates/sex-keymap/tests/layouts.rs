@@ -183,6 +183,8 @@ fn the_languages_sexos_speaks_have_their_letters() {
         ("gr", 0x1E, 'α', 'Α'), ("gr", 0x11, 'ς', 'Σ'),
         ("il", 0x1E, 'ש', 'A'), ("il", 0x12, 'ק', 'E'),
         ("ge", 0x10, 'ქ', 'Q'), ("ge", 0x11, 'წ', 'ჭ'), ("ge", 0x1F, 'ს', 'შ'),
+        ("ara", 0x1E, 'ش', '\u{0650}'), ("ara", 0x23, 'ا', 'أ'), ("ara", 0x22, 'ل', 'أ'),
+        ("jp", 0x1E, 'a', 'A'),
     ] {
         let mut k = kb(name);
         assert_eq!(ch(&mut k, key), Some(plain), "{name} {key:#x}");
@@ -238,4 +240,25 @@ fn out_of_range_scancodes_and_compose_nul_sentinel_are_safe() {
     assert_eq!(sex_keymap::compose::sequence(&['\'', 'e', '\0']), sex_keymap::compose::Seq::Unknown);
     assert_eq!(sex_keymap::compose::sequence(&[]), sex_keymap::compose::Seq::Unknown);
     assert_eq!(sex_keymap::compose::sequence(&['-', '-', '-', '-']), sex_keymap::compose::Seq::Unknown);
+}
+
+#[test]
+fn language_switch_updates_secondary_cycle_without_changing_active_layout() {
+    let mut k = Keyboard::new();
+    // Explicit user choice: "us" stays active even if UI language changes to Arabic, Japanese, or Russian.
+    assert!(k.choose(["us", "us", "gb", "de"]));
+    assert_eq!(k.layout().name, "us");
+    for spoken in ["ara", "jp", "ru", "ko-2set", "fr"] {
+        assert!(k.choose_keeping_active(["us", spoken, "gb", "de"]));
+        assert_eq!(k.layout().name, "us", "language change ({spoken}) must not override explicit active layout");
+    }
+    // If the user explicitly cycled to "gb" via Super+Ctrl+Space, changing UI language keeps "gb" active.
+    while k.layout().name != "gb" {
+        k.next_layout();
+    }
+    assert!(k.choose_keeping_active(["us", "ara", "gb", "de"]));
+    assert_eq!(k.layout().name, "gb");
+    // Only an explicit layout change (`choose`) switches to the newly requested layout.
+    assert!(k.choose(["ara", "ara", "us", "gb"]));
+    assert_eq!(k.layout().name, "ara");
 }

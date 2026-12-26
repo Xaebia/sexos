@@ -16,10 +16,12 @@
 
 mod dict;
 pub mod hangul;
+pub mod japanese;
 pub mod syllables;
 pub mod telex;
 
 pub use dict::lookup;
+pub use japanese::Japanese;
 
 /// Letters a pre-edit may hold.
 pub const PREEDIT_MAX: usize = 48;
@@ -42,6 +44,66 @@ pub enum Outcome {
     Commit,
 }
 
+/// Preedit underline state for an active IME composition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreeditUnderline<'a> {
+    pub text: &'a str,
+    /// Byte range inside `text` that should be underlined.
+    pub underline_start: usize,
+    pub underline_end: usize,
+    /// End byte offset of converted/kana portion before raw pending keystrokes.
+    pub confirmed_end: usize,
+}
+
+/// Fixed-capacity candidate popup slice for a single page (no allocation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidatePopup {
+    buf: [[u8; 48]; PAGE],
+    lens: [u8; PAGE],
+    pub count: usize,
+    pub page: usize,
+    pub selected: usize,
+    pub total: usize,
+    pub has_prev: bool,
+    pub has_next: bool,
+}
+
+impl CandidatePopup {
+    pub const fn empty(page: usize, selected: usize) -> Self {
+        Self {
+            buf: [[0; 48]; PAGE],
+            lens: [0; PAGE],
+            count: 0,
+            page,
+            selected,
+            total: 0,
+            has_prev: false,
+            has_next: false,
+        }
+    }
+
+    pub fn push(&mut self, word: &str) {
+        if self.count >= PAGE {
+            return;
+        }
+        let n = word.len().min(48);
+        self.buf[self.count][..n].copy_from_slice(&word.as_bytes()[..n]);
+        self.lens[self.count] = n as u8;
+        self.count += 1;
+    }
+
+    pub fn get(&self, idx: usize) -> Option<&str> {
+        if idx >= self.count {
+            return None;
+        }
+        core::str::from_utf8(&self.buf[idx][..self.lens[idx] as usize]).ok()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        (0..self.count).filter_map(move |i| self.get(i))
+    }
+}
+
 pub struct Pinyin {
     preedit: [u8; PREEDIT_MAX],
     len: usize,
@@ -56,6 +118,28 @@ impl Pinyin {
     pub fn active(&self) -> bool { self.len != 0 }
     pub fn committed(&self) -> &str { core::str::from_utf8(&self.commit[..self.commit_len]).unwrap_or("") }
     pub fn page(&self) -> usize { self.page }
+
+    pub fn preedit_underline(&self) -> PreeditUnderline<'_> {
+        PreeditUnderline {
+            text: self.preedit(),
+            underline_start: 0,
+            underline_end: self.len,
+            confirmed_end: 0,
+        }
+    }
+
+    pub fn candidate_popup(&self) -> CandidatePopup {
+        let mut popup = CandidatePopup::empty(self.page, 0);
+        let words = self.entry().map_or("", |e| e.0);
+        let total = words.split(' ').filter(|w| !w.is_empty()).count();
+        for w in self.candidates() {
+            popup.push(w);
+        }
+        popup.total = total;
+        popup.has_prev = self.page > 0;
+        popup.has_next = (self.page + 1) * PAGE < total;
+        popup
+    }
 
     /// The dictionary entry the candidates come from: the longest run of leading
     /// syllables (at most two) that has words, and how many letters it covers.

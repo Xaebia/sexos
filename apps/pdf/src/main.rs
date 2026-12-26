@@ -42,6 +42,8 @@ mod thumb;
 #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
 mod render;
 #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
+mod print;
+#[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
 mod search;
 #[cfg_attr(not(target_os = "hermit"), allow(dead_code))]
 mod select;

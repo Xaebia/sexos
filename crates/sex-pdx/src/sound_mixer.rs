@@ -74,7 +74,9 @@ pub const INPUT_HEADSET: u8 = 1;
 pub const INPUT_BUILT_IN: u8 = 2;
 /// A USB microphone or headset.
 pub const INPUT_USB: u8 = 3;
-pub const INPUT_KINDS: u8 = 4;
+/// A Bluetooth HFP headset microphone.
+pub const INPUT_BLUETOOTH: u8 = 4;
+pub const INPUT_KINDS: u8 = 5;
 /// The inputs word: kinds present (bit k for kind k, bits 0..8), the kind recording
 /// now (bits 8..12, `INPUT_AUTO` while nothing records) and the person's choice
 /// (bits 12..16).
@@ -86,7 +88,13 @@ pub const fn inputs_used(word: u64) -> u8 { (word >> 8 & 0xF) as u8 }
 pub const fn inputs_chosen(word: u64) -> u8 { (word >> 12 & 0xF) as u8 }
 /// A short name for an input kind, for menus and command lines.
 pub const fn input_name(kind: u8) -> &'static str {
-    match kind { INPUT_HEADSET => "headset", INPUT_BUILT_IN => "built-in", INPUT_USB => "usb", _ => "auto" }
+    match kind {
+        INPUT_HEADSET => "headset",
+        INPUT_BUILT_IN => "built-in",
+        INPUT_USB => "usb",
+        INPUT_BLUETOOTH => "bluetooth",
+        _ => "auto",
+    }
 }
 /// Set in the outputs word while Bell follows the headphone jack.
 pub const OUTPUTS_AUTO: u64 = 1 << 12;

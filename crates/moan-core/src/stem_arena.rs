@@ -89,9 +89,10 @@ pub const DEFAULT_TRUE_PEAK_CENTI: i16 = -100;
 /// IEEE 802.3 CRC-32 reflected polynomial (`0xEDB8_8320`).
 const CRC32_POLY: u32 = 0xEDB8_8320;
 
-/// Compile-time 256-entry IEEE 802.3 CRC-32 lookup table (pure integer, `+soft-float` safe).
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// Compile-time 8x256-entry IEEE 802.3 CRC-32 slicing-by-8 lookup table
+/// (pure integer, `#![no_std]`, `+soft-float` safe, zero `unsafe`).
+const fn build_crc32_slicing8_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -104,20 +105,49 @@ const CRC32_TABLE: [u32; 256] = {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
-};
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+const CRC32_TABLES: [[u32; 256]; 8] = build_crc32_slicing8_tables();
+
+#[inline(always)]
+fn crc32_step_8(crc: u32, lo: u32, hi: u32) -> u32 {
+    let t = &CRC32_TABLES;
+    // Compute the independent upper 32-bit word lookups first to break dependency on `crc`.
+    let hi_crc = (t[3][(hi & 0xFF) as usize] ^ t[2][((hi >> 8) & 0xFF) as usize])
+        ^ (t[1][((hi >> 16) & 0xFF) as usize] ^ t[0][((hi >> 24) & 0xFF) as usize]);
+    let one = crc ^ lo;
+    let lo_crc = (t[7][(one & 0xFF) as usize] ^ t[6][((one >> 8) & 0xFF) as usize])
+        ^ (t[5][((one >> 16) & 0xFF) as usize] ^ t[4][((one >> 24) & 0xFF) as usize]);
+    lo_crc ^ hi_crc
+}
 
 /// Computes IEEE 802.3 CRC-32 over raw bytes (`crc32_ieee(b"123456789") == 0xCBF4_3926`).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let idx = ((crc ^ (bytes[i] as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        i += 1;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3],
+            chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        crc = crc32_step_8(crc, word as u32, (word >> 32) as u32);
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ (b as u32)) & 0xFF) as usize];
     }
     !crc
 }
@@ -126,15 +156,21 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 /// little-endian wire order (`[L_lo, L_hi, R_lo, R_hi]`) with zero temporary allocation.
 pub fn crc32_pcm_frames(frames: &[Frame]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &[l, r] in frames {
-        for b in l.to_le_bytes() {
-            let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        }
-        for b in r.to_le_bytes() {
-            let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        }
+    let mut chunks = frames.chunks_exact(2);
+    for pair in &mut chunks {
+        let [l0, r0] = pair[0];
+        let [l1, r1] = pair[1];
+        let lo = (l0 as u16 as u32) | ((r0 as u16 as u32) << 16);
+        let hi = (l1 as u16 as u32) | ((r1 as u16 as u32) << 16);
+        crc = crc32_step_8(crc, lo, hi);
+    }
+    for &[l, r] in chunks.remainder() {
+        let one = crc ^ ((l as u16 as u32) | ((r as u16 as u32) << 16));
+        let t = &CRC32_TABLES;
+        crc = t[3][(one & 0xFF) as usize]
+            ^ t[2][((one >> 8) & 0xFF) as usize]
+            ^ t[1][((one >> 16) & 0xFF) as usize]
+            ^ t[0][((one >> 24) & 0xFF) as usize];
     }
     !crc
 }

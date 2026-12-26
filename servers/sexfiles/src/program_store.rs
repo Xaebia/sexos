@@ -66,8 +66,20 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
     let mut ok = true;
     let mut dirty = false;
 
+    if verb == ap::VERB_GET {
+        let rep = ap::encode_reply_full(
+            true,
+            table.effective_network(prog),
+            table.override_of(prog).and_then(|e| e.net).is_some(),
+            default_net,
+            table.effective_cam(prog),
+            table.effective_mic(prog),
+        );
+        return rep;
+    }
+    let default_cam = ap::default_cam(prog);
+    let default_mic = ap::default_mic(prog);
     match verb {
-        ap::VERB_GET => {}
         ap::VERB_SET_NET_OFF => {
             if !default_net {
                 table.clear_net(prog);
@@ -86,6 +98,8 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
         }
         ap::VERB_RESET => {
             table.clear_net(prog);
+            table.clear_cam(prog);
+            table.clear_mic(prog);
             dirty = true;
         }
         ap::VERB_TOGGLE_NET => {
@@ -95,6 +109,22 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
             } else {
                 ok = table.set_net(prog, next);
             }
+            dirty = ok;
+        }
+        ap::VERB_SET_CAM_OFF => {
+            if !default_cam { table.clear_cam(prog); } else { ok = table.set_cam(prog, false); }
+            dirty = ok;
+        }
+        ap::VERB_SET_CAM_ON => {
+            if default_cam { table.clear_cam(prog); } else { ok = table.set_cam(prog, true); }
+            dirty = ok;
+        }
+        ap::VERB_SET_MIC_OFF => {
+            if !default_mic { table.clear_mic(prog); } else { ok = table.set_mic(prog, false); }
+            dirty = ok;
+        }
+        ap::VERB_SET_MIC_ON => {
+            if default_mic { table.clear_mic(prog); } else { ok = table.set_mic(prog, true); }
             dirty = ok;
         }
         _ => {
@@ -120,7 +150,14 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
             ok as u8
         );
     }
-    ap::encode_reply(ok, effective, overridden, default_net)
+    ap::encode_reply_full(
+        ok,
+        effective,
+        overridden,
+        default_net,
+        table.effective_cam(prog),
+        table.effective_mic(prog),
+    )
 }
 
 pub fn load(name: [u64; 2], requester: u32) -> u64 {

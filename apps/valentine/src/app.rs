@@ -17,7 +17,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sex_mail::compose::{self, Answer, File, Mail};
+use sex_mail::contacts::{self, Contact, ContactCache};
 use sex_mail::message::{self, Message};
+use sex_mail::oauth;
 use sex_mail::outbox::{Outbox, State};
 use sex_mail::search::{search, Query};
 use sex_mail::store::{self, flag, Account, Mailstore, Role, SignIn};
@@ -52,6 +54,12 @@ pub enum Do {
     /// Open Settings' Keychain form filled in for this account; the person types the
     /// password there, never here.
     Keychain(Account),
+    /// Start interactive OAuth2 PKCE sign-in for this account.
+    OAuthStart(Account),
+    /// Exchange the pasted OAuth2 redirect URL / code for a token and save it to Keychain.
+    OAuthExchange { account: Account, pasted: String },
+    /// Copy a safe link clicked inside an HTML email.
+    CopyLink(String),
     /// Look again at which keychain entries Valentine may use
     /// ([`Valentine::set_keychain`]).
     CheckKeychain,
@@ -68,9 +76,9 @@ enum Side { Account(String), Folder(String, String), Outbox }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View { Reader, Compose, Setup }
 
-struct Reader { root: Id, subject: Id, from: Id, to: Id, date: Id, note: Id, files: Id, body: Id, file_buttons: Vec<Id> }
-struct Composer { root: Id, from: Id, to: Id, cc: Id, bcc: Id, subject: Id, rich: Id, body: Id, files: Id, problems: Id, send: Id, draft: Id, discard: Id, attach: Id, file_buttons: Vec<Id> }
-struct Setup { root: Id, name: Id, email: Id, imap: Id, imap_port: Id, smtp: Id, smtp_port: Id, labels: [Id; 6], help: Id, key_state: Id, key_button: Id, key_check: Id, problems: Id, add: Id, cancel: Id }
+struct Reader { root: Id, subject: Id, from: Id, to: Id, date: Id, note: Id, files: Id, body: Id, file_buttons: Vec<Id>, link_buttons: Vec<(Id, String)> }
+struct Composer { root: Id, from: Id, to: Id, cc: Id, bcc: Id, suggest_row: Id, suggest_buttons: Vec<(Id, Contact)>, suggest_target: Option<Id>, subject: Id, rich: Id, body: Id, files: Id, problems: Id, send: Id, draft: Id, discard: Id, attach: Id, file_buttons: Vec<Id> }
+struct Setup { root: Id, name: Id, email: Id, imap: Id, imap_port: Id, smtp: Id, smtp_port: Id, labels: [Id; 6], help: Id, key_state: Id, key_button: Id, oauth_button: Id, key_check: Id, oauth_box: Id, oauth_hint: Id, oauth_code: Id, oauth_finish: Id, problems: Id, add: Id, cancel: Id }
 
 /// Colour of a field label whose input is missing.
 const MISSING: Color = Color::hex(0xE5484D);
@@ -102,6 +110,10 @@ pub struct Valentine {
     setup: Setup,
     /// Keychain entries Valentine may use (names only).
     pub keychain: Vec<String>,
+    /// Account IDs that have an OAuth2 token sealed in Valentine's vault.
+    pub oauth_accounts: Vec<String>,
+    /// Learned sender & recipient contacts for composer autocomplete.
+    pub contacts: ContactCache,
     status: Id,
     tool_buttons: Vec<(Id, &'static str)>,
     pub note: String,
@@ -236,7 +248,7 @@ impl Valentine {
         let files = ui.group(rroot, Layout::row().gap(6.0).wrap());
         ui.separator(rroot);
         let body = ui.group(rroot, Layout::column().gap(4.0).fill_width());
-        let reader = Reader { root: rroot, subject, from, to, date, note, files, body, file_buttons: Vec::new() };
+        let reader = Reader { root: rroot, subject, from, to, date, note, files, body, file_buttons: Vec::new(), link_buttons: Vec::new() };
 
         // Writing.
         let croot = ui.group(pane, Layout::column().gap(6.0).padding(14.0).fill());
@@ -244,6 +256,8 @@ impl Valentine {
         let (_, cto) = form_row(ui, croot, "To", |ui, p| ui.field(p, "", "Name <address>, …"));
         let (_, ccc) = form_row(ui, croot, "Cc", |ui, p| ui.field(p, "", ""));
         let (_, cbcc) = form_row(ui, croot, "Bcc", |ui, p| ui.field(p, "", ""));
+        let suggest_row = ui.group(croot, Layout::row().gap(6.0).wrap());
+        ui.set_visible(suggest_row, false);
         let (_, csubject) = form_row(ui, croot, "Subject", |ui, p| ui.field(p, "", ""));
         let tools = ui.group(croot, Layout::row().gap(8.0).fill_width());
         let rich = ui.checkbox(tools, "Rich text (**bold**, *italic*, lists)", true);
@@ -260,14 +274,14 @@ impl Valentine {
         let draft = ui.button(bottom, "Save Draft");
         let send = ui.icon_button(bottom, "send", "Send");
         ui.set_button_style(send, ButtonStyle::Primary);
-        let composer = Composer { root: croot, from: cfrom, to: cto, cc: ccc, bcc: cbcc, subject: csubject, rich, body: cbody, files: cfiles, problems, send, draft, discard, attach, file_buttons: Vec::new() };
+        let composer = Composer { root: croot, from: cfrom, to: cto, cc: ccc, bcc: cbcc, suggest_row, suggest_buttons: Vec::new(), suggest_target: None, subject: csubject, rich, body: cbody, files: cfiles, problems, send, draft, discard, attach, file_buttons: Vec::new() };
 
         // Adding an account.
         let sroot = ui.scroll(pane);
         ui.set_layout(sroot, Layout::column().gap(8.0).padding(20.0).fill());
         let h = ui.text(sroot, "Add a Mail Account", TextStyle::Title);
         let _ = h;
-        let intro = ui.paragraph(sroot, "Valentine reads and sends mail over IMAP and SMTP. Your password goes into the Leeloo keychain, where only Valentine may use it and only with your mail servers. Valentine itself never sees it.");
+        let intro = ui.paragraph(sroot, "Valentine reads and sends mail over IMAP and SMTP (implicit TLS on 993/465 or STARTTLS on 143/587). Your password or OAuth2 token goes into the Leeloo keychain, where only Valentine may use it and only with your mail servers. Valentine itself never holds it.");
         let _ = intro;
         let (l_name, name) = form_row(ui, sroot, "Your name", |ui, p| ui.field(p, "", "Ada Lovelace"));
         let (l_email, email) = form_row(ui, sroot, "Address", |ui, p| ui.field(p, "", "you@example.org"));
@@ -280,21 +294,32 @@ impl Valentine {
         let key_state = ui.label(krow, "");
         ui.set_layout(key_state, Layout::default().grow(1.0));
         let key_button = ui.icon_button(krow, "lock", "Add Password in Keychain…");
+        let oauth_button = ui.button(krow, "Sign in with OAuth2…");
         let key_check = ui.button(krow, "Check Again");
+        let oauth_box = ui.card(sroot, Layout::column().gap(6.0).padding(10.0).fill_width());
+        let oauth_hint = ui.paragraph(oauth_box, "Sign in in Kaleidoscope, then paste the callback URL or authorization code below:");
+        let oauth_row = ui.group(oauth_box, Layout::row().gap(8.0).fill_width());
+        let oauth_code = ui.field(oauth_row, "", "Paste callback URL or code");
+        ui.set_layout(oauth_code, Layout::default().grow(1.0));
+        let oauth_finish = ui.button(oauth_row, "Complete Sign-In");
+        ui.set_button_style(oauth_finish, ButtonStyle::Primary);
+        ui.set_visible(oauth_box, false);
         let problems_s = ui.text(sroot, "", TextStyle::Caption);
         ui.set_color(problems_s, Some(MISSING));
         let brow = ui.group(sroot, Layout::row().gap(8.0));
         let cancel = ui.button(brow, "Cancel");
         let add = ui.button(brow, "Add Account");
         ui.set_button_style(add, ButtonStyle::Primary);
-        let setup = Setup { root: sroot, name, email, imap, imap_port, smtp, smtp_port, labels: [l_name, l_email, l_imap, l_iport, l_smtp, l_sport], help, key_state, key_button, key_check, problems: problems_s, add, cancel };
+        let setup = Setup { root: sroot, name, email, imap, imap_port, smtp, smtp_port, labels: [l_name, l_email, l_imap, l_iport, l_smtp, l_sport], help, key_state, key_button, oauth_button, key_check, oauth_box, oauth_hint, oauth_code, oauth_finish, problems: problems_s, add, cancel };
 
         let status = ui.text(root, "", TextStyle::Caption);
         ui.set_layout(status, Layout::default().fill_width().padding_xy(12.0, 4.0));
         ui.set_label(status, "Status");
+        let mut contacts = ContactCache::new();
+        contacts.ingest_store(&store);
         let mut v = Valentine {
             store, outbox, now: 0, offset_min: 0, view: View::Reader, at: None, in_outbox: false, side, side_rows: Vec::new(), list, list_rows: Vec::new(), search, query: Query::default(),
-            reader, shown: None, message: None, composer, draft: Mail::default(), draft_account: None, setup, keychain: Vec::new(), status, tool_buttons, note: String::new(),
+            reader, shown: None, message: None, composer, draft: Mail::default(), draft_account: None, setup, keychain: Vec::new(), oauth_accounts: Vec::new(), contacts, status, tool_buttons, note: String::new(),
             asking_discard: None, asking_remove: None,
         };
         // The first account's Inbox, or the account form when there is none.
@@ -426,6 +451,7 @@ impl Valentine {
         Some(match name {
             "side" => self.side, "to" => c.to, "cc" => c.cc, "bcc" => c.bcc, "subject" => c.subject, "body" => c.body, "send" => c.send, "problems" => c.problems,
             "name" => s.name, "email" => s.email, "imap" => s.imap, "smtp" => s.smtp, "add" => s.add, "keychain" => s.key_button, "key-state" => s.key_state,
+            "oauth-button" => s.oauth_button, "oauth-code" => s.oauth_code, "oauth-finish" => s.oauth_finish,
             "setup-problems" => s.problems, "reader-subject" => r.subject, "note" => r.note,
             _ => return None,
         })
@@ -445,9 +471,11 @@ impl Valentine {
         ui.set_text(r.to, &to);
         let when = h.get("date").and_then(sex_mail::date::parse).map(|t| sex_mail::date::format(t, self.offset_min)).unwrap_or_default();
         ui.set_text(r.date, &when);
-        let note = if m.text.is_none() && m.html.is_some() {
-            if m.has_remote_content() { "Shown as text. Pictures from the internet are not loaded, so senders can't tell you read it." } else { "Shown as text." }
-        } else if m.has_remote_content() { "Pictures from the internet are not loaded, so senders can't tell you read it." } else { "" };
+        let note = if m.has_remote_content() {
+            "Pictures from the internet are not loaded, so senders can't tell you read it."
+        } else {
+            ""
+        };
         ui.set_text(r.note, note);
         // Attachments: one button each; it saves through Loom.
         ui.clear(self.reader.files);
@@ -458,27 +486,32 @@ impl Valentine {
             ui.set_tooltip(b, "Save…");
             self.reader.file_buttons.push(b);
         }
-        // The text, quoted runs dimmed.
+        // Safe sanitized HTML email rendering via sex-html when available, else plain text with quoted runs dimmed.
         ui.clear(self.reader.body);
-        let text = m.text.clone().or_else(|| m.html.as_deref().map(store::strip_html)).unwrap_or_default();
-        let mut block = String::new();
-        let mut quoted = false;
-        let mut blocks = 0;
-        let flush = |ui: &mut Ui, block: &mut String, quoted: bool, body: Id| {
-            let t = block.trim_end_matches('\n');
-            if !t.is_empty() || !quoted {
-                let p = ui.paragraph(body, t);
-                if quoted { ui.set_color(p, Some(Color::hex(0x8A8580))); }
+        self.reader.link_buttons.clear();
+        if let Some(html) = m.html.as_deref() {
+            self.reader.link_buttons = crate::html_email::render_html_email(html, ui, self.reader.body);
+        } else {
+            let text = m.text.clone().unwrap_or_default();
+            let mut block = String::new();
+            let mut quoted = false;
+            let mut blocks = 0;
+            let flush = |ui: &mut Ui, block: &mut String, quoted: bool, body: Id| {
+                let t = block.trim_end_matches('\n');
+                if !t.is_empty() || !quoted {
+                    let p = ui.paragraph(body, t);
+                    if quoted { ui.set_color(p, Some(Color::hex(0x8A8580))); }
+                }
+                block.clear();
+            };
+            for line in text.replace("\r\n", "\n").split('\n') {
+                let q = line.starts_with('>');
+                if q != quoted && blocks < 200 { flush(ui, &mut block, quoted, self.reader.body); blocks += 1; quoted = q; }
+                block.push_str(line);
+                block.push('\n');
             }
-            block.clear();
-        };
-        for line in text.replace("\r\n", "\n").split('\n') {
-            let q = line.starts_with('>');
-            if q != quoted && blocks < 200 { flush(ui, &mut block, quoted, self.reader.body); blocks += 1; quoted = q; }
-            block.push_str(line);
-            block.push('\n');
+            flush(ui, &mut block, quoted, self.reader.body);
         }
-        flush(ui, &mut block, quoted, self.reader.body);
         let mut out = Vec::new();
         // Reading marks it read, here and on the server.
         if let Some(sum) = self.store.folder_mut(&at.account, &at.folder).and_then(|f| f.get_mut(at.uid)) {
@@ -525,6 +558,7 @@ impl Valentine {
         ui.set_text(c.body, &mail.body);
         ui.set_checked(c.rich, mail.rich || mail.body.is_empty());
         self.draft = mail;
+        self.clear_suggestions(ui);
         self.from_label(ui);
         self.files_row(ui);
         ui.set_text(self.composer.problems, "");
@@ -532,6 +566,32 @@ impl Valentine {
         // The cursor goes where the person writes: To for a new message, the top of the
         // text for a reply.
         if ui.text_of(self.composer.to).is_empty() { ui.focus(Some(self.composer.to)); } else { ui.focus(Some(self.composer.body)); ui.set_field_cursor(self.composer.body, 0); }
+    }
+
+    fn clear_suggestions(&mut self, ui: &mut Ui) {
+        ui.clear(self.composer.suggest_row);
+        self.composer.suggest_buttons.clear();
+        self.composer.suggest_target = None;
+        ui.set_visible(self.composer.suggest_row, false);
+    }
+
+    fn update_suggestions(&mut self, ui: &mut Ui, field_id: Id) {
+        let tok = contacts::active_token(ui.text_of(field_id));
+        let hits: Vec<Contact> = self.contacts.suggest(tok, 4).into_iter().cloned().collect();
+        ui.clear(self.composer.suggest_row);
+        self.composer.suggest_buttons.clear();
+        if hits.is_empty() {
+            self.composer.suggest_target = None;
+            ui.set_visible(self.composer.suggest_row, false);
+            return;
+        }
+        self.composer.suggest_target = Some(field_id);
+        for c in hits {
+            let b = ui.button(self.composer.suggest_row, &c.formatted());
+            ui.set_button_style(b, ButtonStyle::Flat);
+            self.composer.suggest_buttons.push((b, c));
+        }
+        ui.set_visible(self.composer.suggest_row, true);
     }
 
     fn from_label(&mut self, ui: &mut Ui) {
@@ -579,6 +639,9 @@ impl Valentine {
             return Vec::new();
         }
         let Some(account) = self.draft_account.clone() else { return Vec::new() };
+        for r in mail.envelope() {
+            self.contacts.observe_header(&r, self.now);
+        }
         self.close_compose(ui);
         vec![Do::Send { account, mail: Box::new(mail) }]
     }
@@ -603,13 +666,32 @@ impl Valentine {
 
     fn start_setup(&mut self, ui: &mut Ui) {
         let s = &self.setup;
-        for f in [s.name, s.email, s.imap, s.smtp] { ui.set_text(f, ""); }
+        for f in [s.name, s.email, s.imap, s.smtp, s.oauth_code] { ui.set_text(f, ""); }
         ui.set_text(s.imap_port, "993");
         ui.set_text(s.smtp_port, "465");
+        ui.set_visible(s.oauth_box, false);
         ui.set_enabled(s.cancel, !self.store.accounts.is_empty());
         self.set_view(ui, View::Setup);
         self.setup_changed(ui, true);
         ui.focus(Some(self.setup.name));
+    }
+
+    pub fn show_oauth_prompt(&mut self, ui: &mut Ui, auth_url: &str) {
+        ui.set_text(self.setup.oauth_hint, &format!("Sign in in Kaleidoscope (URL copied to clipboard if needed), then paste the callback URL or code below:\n{auth_url}"));
+        ui.set_text(self.setup.oauth_code, "");
+        ui.set_visible(self.setup.oauth_box, true);
+        ui.focus(Some(self.setup.oauth_code));
+    }
+
+    pub fn finish_oauth_prompt(&mut self, ui: &mut Ui, ok: bool, msg: &str) {
+        if ok {
+            ui.set_visible(self.setup.oauth_box, false);
+            ui.set_text(self.setup.oauth_code, "");
+            self.say(ui, msg);
+            self.setup_changed(ui, false);
+        } else {
+            ui.set_text(self.setup.problems, msg);
+        }
     }
 
     /// The account the form describes.
@@ -651,9 +733,9 @@ impl Valentine {
             if derived(ui.text_of(s.smtp)) { ui.set_text(s.smtp, &g.smtp_host); }
         }
         let help = match store::provider_for(&email) {
-            Some(p) if p.sign_in == SignIn::OAuth => format!("{} For now, ask your provider for an app password if it offers one.", p.help),
+            Some(p) if p.sign_in == SignIn::OAuth => format!("{} Click Sign in with OAuth2… or use an app password.", p.help),
             Some(p) => format!("{}.", p.help),
-            None if email.contains('@') => "Your provider's help pages list its IMAP and SMTP servers. Ports 993 and 465 are encrypted from the first byte; Valentine uses nothing else.".into(),
+            None if email.contains('@') => "Your provider's help pages list its IMAP and SMTP servers. Ports 993/465 use implicit TLS; ports 143/587 upgrade via STARTTLS.".into(),
             None => String::new(),
         };
         ui.set_text(self.setup.help, &help);
@@ -661,21 +743,32 @@ impl Valentine {
         for (i, l) in self.setup.labels.iter().enumerate() { ui.set_color(*l, missing.iter().any(|(k, _)| *k == i).then_some(MISSING)); }
         let a = self.setup_account(ui);
         let has_key = self.keychain.iter().any(|k| *k == a.entry);
+        let has_oauth_token = self.oauth_accounts.iter().any(|id| *id == a.id);
+        let ready = has_key || has_oauth_token;
         let key_text = if !compose::valid_address(&a.email) { "Password: type your address first".to_string() }
+            else if has_oauth_token { format!("OAuth2: signed in ({} sealed ✓)", a.id) }
             else if has_key { format!("Password: in the keychain as {} ✓", a.entry) }
             else { format!("Password: not in the keychain yet (it goes in as {})", a.entry) };
         ui.set_text(self.setup.key_state, &key_text);
-        ui.set_color(self.setup.key_state, (!has_key && missing.is_empty()).then_some(MISSING));
+        ui.set_color(self.setup.key_state, (!ready && missing.is_empty()).then_some(MISSING));
         ui.set_enabled(self.setup.key_button, missing.is_empty());
+        let has_oauth = oauth::provider_for_email(&a.email).is_some() || a.sign_in == SignIn::OAuth;
+        ui.set_enabled(self.setup.oauth_button, missing.is_empty() && has_oauth);
         let mut words: Vec<&str> = missing.iter().map(|(_, w)| *w).collect();
-        if missing.is_empty() && !has_key { words.push("Add the password in the keychain, then Check Again"); }
+        if missing.is_empty() && !ready { words.push("Add the password in the keychain, then Check Again"); }
         ui.set_text(self.setup.problems, &words.join(" • "));
-        ui.set_enabled(self.setup.add, missing.is_empty() && has_key);
+        ui.set_enabled(self.setup.add, missing.is_empty() && ready);
     }
 
     /// The keychain entries Valentine may use (from the program).
     pub fn set_keychain(&mut self, ui: &mut Ui, names: Vec<String>) {
         self.keychain = names;
+        if self.view == View::Setup { self.setup_changed(ui, false); }
+    }
+
+    /// Account IDs that currently have sealed OAuth2 tokens (from `oauth.sealed`).
+    pub fn set_oauth_accounts(&mut self, ui: &mut Ui, ids: Vec<String>) {
+        self.oauth_accounts = ids;
         if self.view == View::Setup { self.setup_changed(ui, false); }
     }
 
@@ -722,7 +815,11 @@ impl Valentine {
             }
             Response::Changed(id) if *id == self.setup.email => { self.setup_changed(ui, true); Vec::new() }
             Response::Changed(id) if [self.setup.name, self.setup.imap, self.setup.smtp, self.setup.imap_port, self.setup.smtp_port].contains(id) => { self.setup_changed(ui, false); Vec::new() }
-            Response::Changed(id) if [self.composer.to, self.composer.cc, self.composer.bcc].contains(id) => { ui.set_text(self.composer.problems, ""); Vec::new() }
+            Response::Changed(id) if [self.composer.to, self.composer.cc, self.composer.bcc].contains(id) => {
+                ui.set_text(self.composer.problems, "");
+                self.update_suggestions(ui, *id);
+                Vec::new()
+            }
             Response::Clicked(id) => self.clicked(ui, *id),
             Response::Command(c) => self.command(ui, c),
             Response::Dialog(d, v) => {
@@ -764,7 +861,23 @@ impl Valentine {
     }
 
     fn clicked(&mut self, ui: &mut Ui, id: Id) -> Vec<Do> {
+        if let Some((_, href)) = self.reader.link_buttons.iter().find(|(b, _)| *b == id) {
+            let url = href.clone();
+            self.say(ui, &format!("Copied link: {url}"));
+            return vec![Do::CopyLink(url)];
+        }
         if let Some(i) = self.reader.file_buttons.iter().position(|b| *b == id) { return vec![Do::SaveAttachment(i)]; }
+        if let Some((_, contact)) = self.composer.suggest_buttons.iter().find(|(b, _)| *b == id).cloned() {
+            if let Some(target) = self.composer.suggest_target {
+                let next = contacts::apply_suggestion(ui.text_of(target), &contact);
+                let len = next.chars().count();
+                ui.set_text(target, &next);
+                ui.focus(Some(target));
+                ui.set_field_cursor(target, len);
+            }
+            self.clear_suggestions(ui);
+            return Vec::new();
+        }
         if let Some(i) = self.composer.file_buttons.iter().position(|b| *b == id) {
             self.draft.attachments.remove(i);
             self.files_row(ui);
@@ -785,11 +898,19 @@ impl Valentine {
             return Vec::new();
         }
         if id == s.key_button { return vec![Do::Keychain(self.setup_account(ui))]; }
+        if id == s.oauth_button { return vec![Do::OAuthStart(self.setup_account(ui))]; }
+        if id == s.oauth_finish {
+            let pasted = ui.text_of(s.oauth_code).to_string();
+            return vec![Do::OAuthExchange { account: self.setup_account(ui), pasted }];
+        }
         if id == s.key_check { return vec![Do::CheckKeychain]; }
         if id == s.cancel { self.set_view(ui, View::Reader); return Vec::new(); }
         if id == s.add {
             if !self.setup_missing(ui).is_empty() { self.setup_changed(ui, false); return Vec::new(); }
-            let a = self.setup_account(ui);
+            let mut a = self.setup_account(ui);
+            if self.oauth_accounts.iter().any(|oid| *oid == a.id) {
+                a.sign_in = SignIn::OAuth;
+            }
             let id = a.id.clone();
             self.store.put_account(a);
             self.at = Some((id, "INBOX".into()));
@@ -872,6 +993,7 @@ impl Valentine {
 
     /// After the program moved, deleted or synced: rebuild from the store.
     pub fn changed(&mut self, ui: &mut Ui) {
+        self.contacts.ingest_store(&self.store);
         if let Some(s) = &self.shown { if self.store.folder(&s.account, &s.folder).and_then(|f| f.get(s.uid)).is_none() { self.shown = None; } }
         self.refresh(ui);
         self.set_view(ui, self.view);

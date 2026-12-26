@@ -623,6 +623,8 @@ extern "C" fn flash_main() -> ! {
     let mut usb_decode_errors: u32 = 0;
     let mut usb_vendor: u16 = 0;
     let mut usb_product: u16 = 0;
+    let mut usb_cam_slot: usize = 0;
+    let mut privacy_mode: u64 = 0;
 
     if usb_active {
         if let Some(info) = usb_bank.and_then(|b| b.info()) {
@@ -903,6 +905,26 @@ extern "C" fn flash_main() -> ! {
                                     );
                                     recording = false;
                                 }
+                            }
+                            'c' => {
+                                // Switch physical UVC camera slot or Cabaret virtual camera via SexUVC.
+                                usb_cam_slot = (usb_cam_slot + 1) % (sex_pdx::usb_uvc::MAX_CAMERAS + 1);
+                                let target = if usb_cam_slot == sex_pdx::usb_uvc::MAX_CAMERAS {
+                                    None
+                                } else {
+                                    Some(usb_cam_slot)
+                                };
+                                let ok = sex_pdx::usb_uvc::switch_camera(target);
+                                log!("[flash.uvc.switch] slot={:?} ok={}", target, ok as u8);
+                            }
+                            'p' => {
+                                // Cycle Collar 3A privacy shutter (0=Live, 1=SolidColor, 2=BlurredMask).
+                                privacy_mode = (privacy_mode + 1) % 3;
+                                let ok = sex_pdx::usb_uvc::set_3a_control(
+                                    sex_pdx::usb_uvc::CTRL_PRIVACY_SHUTTER,
+                                    privacy_mode,
+                                );
+                                log!("[flash.uvc.privacy] mode={} ok={}", privacy_mode, ok as u8);
                             }
                             'g' => {
                                 // Open in Gaze

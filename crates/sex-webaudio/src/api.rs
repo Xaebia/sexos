@@ -6,6 +6,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use crate::audio_worklet::WorkletMessage;
 use crate::node::{self, Buffer, Filter, Kind, Mode, Node, Wave};
 use crate::param::{Event, Kind as Ev};
 use crate::{Context, Hub, State, MAX_CHANNELS, MIC};
@@ -65,6 +66,7 @@ impl Hub {
                     "streamsource" => Kind::StreamSource { tap: a.get(3).and_then(|t| t.parse().ok()).unwrap_or(MIC), cursor: None },
                     "streamdestination" => Kind::StreamDestination { tap: 0 },
                     "elementsource" => Kind::ElementSource,
+                    "worklet" => Node::worklet(a.get(3).copied().unwrap_or("default"), rate),
                     _ => return None,
                 };
                 if c.nodes.len() >= 100_000 { return None; }
@@ -158,6 +160,45 @@ impl Hub {
             }
             "reduction" => match &c.nodes.get(idx(a.get(2))?)?.kind { Kind::Compressor(cp) => Some(format!("{}", cp.reduction)), _ => None },
             "count" => Some(format!("{}", c.nodes.len())),
+            "worklet_msg" => {
+                let Kind::Worklet(w) = &mut c.nodes.get_mut(idx(a.get(2))?)?.kind else { return None };
+                let msg = match *a.get(3)? {
+                    "param" => WorkletMessage::SetParam {
+                        id: a.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
+                        value: num(a.get(5)).unwrap_or(1.0) as f32,
+                    },
+                    "event" => WorkletMessage::Event {
+                        code: a.get(4).and_then(|v| v.parse().ok()).unwrap_or(1),
+                        args: [num(a.get(5)).unwrap_or(0.0) as f32, 0.0, 0.0, 0.0],
+                    },
+                    _ => WorkletMessage::from_bytes(a.get(4).copied().unwrap_or("").as_bytes()),
+                };
+                Some(String::from(if w.inner.port_mut().post_to_audio(msg).is_ok() { "1" } else { "0" }))
+            }
+            "worklet_recv" => {
+                let Kind::Worklet(w) = &mut c.nodes.get_mut(idx(a.get(2))?)?.kind else { return None };
+                match w.inner.port_mut().recv_from_audio()? {
+                    WorkletMessage::Telemetry { code, values } => Some(format!("telemetry\t{code}\t{}\t{}\t{}\t{}", values[0], values[1], values[2], values[3])),
+                    WorkletMessage::Bytes { data, len } => Some(String::from_utf8_lossy(&data[..(len as usize).min(32)]).into_owned()),
+                    WorkletMessage::SetParam { id, value } => Some(format!("param\t{id}\t{value}")),
+                    _ => Some(String::from("msg")),
+                }
+            }
+            "worklet_param" => {
+                let Kind::Worklet(w) = &mut c.nodes.get_mut(idx(a.get(2))?)?.kind else { return None };
+                let pi = idx(a.get(3)).unwrap_or(0);
+                let p = w.inner.param_mut(pi)?;
+                let val = num(a.get(5))? as f32;
+                let t = num(a.get(6)).unwrap_or(0.0).max(0.0);
+                match *a.get(4)? {
+                    "value" => p.set_value(val),
+                    "set" => { let _ = p.set_value_at_time(val, t); }
+                    "linear" => { let _ = p.linear_ramp_to_value_at_time(val, t); }
+                    "exp" => { let _ = p.exponential_ramp_to_value_at_time(val, t); }
+                    _ => return None,
+                }
+                Some(String::from("1"))
+            }
             _ => None,
         }
     }
@@ -219,6 +260,25 @@ impl Hub {
                 let r: Vec<(f32, f32)> = hz.iter().map(|h| bq.response(*h as f64, rate)).collect();
                 for (m, _) in &r { put(&mut out, *m); }
                 for (_, p) in &r { put(&mut out, *p); }
+                Some(out)
+            }
+            "worklet_push" => {
+                let Kind::Worklet(w) = &mut n.kind else { return None };
+                let samples = floats(a.get(3)?);
+                let proc = w.inner.processor_mut();
+                for pair in samples.chunks_exact(2) {
+                    if proc.custom_frames.len() < crate::RATE as usize {
+                        proc.custom_frames.push_back([pair[0], pair[1]]);
+                    }
+                }
+                Some(Vec::new())
+            }
+            "worklet_pull" => {
+                let Kind::Worklet(w) = &n.kind else { return None };
+                let q = &w.inner.processor().last_input;
+                let mut out = Vec::with_capacity(crate::QUANTUM * 8);
+                for &s in &q.left { put(&mut out, s); }
+                for &s in &q.right { put(&mut out, s); }
                 Some(out)
             }
             _ => None,

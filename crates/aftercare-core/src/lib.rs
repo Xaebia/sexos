@@ -30,9 +30,13 @@ mod fs;
 mod maint;
 mod model;
 mod pack;
+#[cfg(feature = "remote")]
+mod remote;
 mod repo;
 
 pub use backend::{Backend, FileKind, MemBackend};
+#[cfg(feature = "remote")]
+pub use remote::PlaceBackend;
 pub use backup::{BackupOptions, ParentChoice};
 pub use chunker::{Chunker, ChunkerParams};
 pub use crypto::{KdfParams, Rng};
