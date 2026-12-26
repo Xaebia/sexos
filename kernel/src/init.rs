@@ -17,7 +17,7 @@ fn browser_source_grants(holder:&crate::capability::ProtectionDomain,plan:sex_pd
     assert_eq!(row.lifecycle_slot,plan.lifecycle_slot(),"BOOT_SOURCE_LIFECYCLE_SLOT");
     let consumer=crate::ipc::DOMAIN_REGISTRY.get(plan.target()).expect("BOOT_SOURCE_CONSUMER");
     let(ht,ct)=(browser_source_task(holder),browser_source_task(consumer));
-    assert_eq!(crate::app_resources::status(holder,plan.lifecycle_slot() as u64,1),
+    assert_eq!(crate::app_resources::status(holder,plan.lifecycle_slot() as u64,1,0),
         [0,plan.target() as u64,ct as u64,plan.surface(),3],"BOOT_SOURCE_HELD_CATALOG");
     (sex_pdx::entropy_source::Grant{holder:sex_pdx::entropy_source::Identity{pd:holder.id,task:ht},consumer:sex_pdx::entropy_source::Identity{pd:plan.target(),task:ct},source:sex_pdx::entropy_source::RDSEED},
      sex_pdx::clock_source::Grant{holder:sex_pdx::clock_source::Identity{pd:holder.id,task:ht},consumer:sex_pdx::clock_source::Identity{pd:plan.target(),task:ct},source:sex_pdx::clock_source::CMOS_UTC},

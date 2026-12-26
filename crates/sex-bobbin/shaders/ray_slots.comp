@@ -1,0 +1,55 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// What the ray tracing cores say, word for word: three sessions a ray, each going on with
+// the one before.
+layout(local_size_x = 64) in;
+
+struct Ray {
+    vec3 origin;
+    float tmin;
+    vec3 dir;
+    float tmax;
+    uint flags, mask;
+    uint opacity; // control bits
+    uint pad;
+};
+struct Session { uvec4 hit, leaf, place, on0, on1, on2; };
+layout(std430, set = 0, binding = 0) readonly buffer Rays { Ray rays[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Out { Session said[]; };
+layout(push_constant) uniform Push { uvec2 root; };
+
+// Bobbin puts instructions in their place (`CORE_CALLS`).
+void rtStore(const in uint slot, const in uvec4 v) {}
+void rtTrace(const in bool first) {}
+uvec4 rtLoad(const in uint slot) { return uvec4(slot); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    Ray r = rays[i];
+    uvec4 on0 = uvec4(root.x, root.y | 0x10000000u, 0u, 0u), on1 = uvec4(0u), on2 = uvec4(0u);
+    float far = r.tmax;
+    for (uint k = 0u; k < 3u; k++) {
+        rtStore(0x00u, uvec4(0x00030207u | r.flags & 0x30u | r.mask << 24, 0x50455400u | r.opacity, r.mask << 16, 0u));
+        rtStore(0x04u, floatBitsToUint(vec4(r.origin, r.tmin)));
+        rtStore(0x05u, floatBitsToUint(vec4(r.dir, far)));
+        rtStore(0x08u, uvec4(0x00030407u | r.flags & 0x30u | r.mask << 24, 0x50400400u | r.opacity, r.mask << 16, 0u));
+        rtStore(0x10u, on0);
+        rtStore(0x18u, on1);
+        rtStore(0x19u, on2);
+        rtStore(0x20u, on0);
+        rtTrace(k == 0u);
+        Session s;
+        s.on0 = rtLoad(0x38u);
+        s.on1 = rtLoad(0x3cu);
+        s.on2 = rtLoad(0x3du);
+        s.place = rtLoad(0x32u);
+        s.leaf = rtLoad(0x31u);
+        s.hit = rtLoad(0x30u);
+        said[i * 3u + k] = s;
+        // Nothing left to go on with.
+        if (s.hit.w >> 25 == 0x70u || s.hit.w == ~0u || (s.on0.x | s.on0.y) == 0u) break;
+        on0 = s.on0;
+        on1 = s.on1;
+        on2 = s.on2;
+    }
+}
