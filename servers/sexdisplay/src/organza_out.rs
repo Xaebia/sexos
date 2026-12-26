@@ -72,13 +72,6 @@ fn stat(i: usize, n: u64) { unsafe { (*core::ptr::addr_of_mut!(STATS))[i] += n; 
 pub fn begin(fb: *mut u32, w: usize, h: usize) {
     if !ON { return; }
     let f = frame();
-    // Nothing to hand over while PD53 is away or the link waits: text_run copies at
-    // once, as without Organza (x17 v668: recording for a link that never answered
-    // cost Doom 7-9 %).
-    if !link::enabled() || !link::ready() {
-        f.fb = core::ptr::null_mut();
-        return;
-    }
     f.fb = if w <= u16::MAX as usize && h <= u16::MAX as usize { fb } else { core::ptr::null_mut() };
     f.w = w;
     f.h = h;
@@ -286,7 +279,7 @@ fn cpu_copy(fb: *mut u32, w: usize, sources: &[Source], r: &Run) {
     let src = (s.base as *const u32).wrapping_add(r.sy as usize * s.width + r.sx as usize);
     let out = unsafe { fb.add(r.y as usize * w + r.x0 as usize) };
     for i in 0..r.width() {
-        unsafe { *out.add(i) = *src.add(i) & 0x00FF_FFFF; }
+        unsafe { core::ptr::write(out.add(i), core::ptr::read_volatile(src.add(i)) & 0x00FF_FFFF); }
     }
 }
 
@@ -365,8 +358,6 @@ mod link {
                     Ok(answer) => {
                         sex_pdx::serial_record!("[display.organza] frame refused sequence={} answer={:#x}", sequence, answer);
                         if answer == organza::wire::GPU_LOST { pause("gpu_lost", answer); }
-                        // u64::MAX: the GPU service has no Organza (built without it): stop asking every frame.
-                        if answer == u64::MAX { pause("no_organza", answer); }
                         if answer == organza::wire::UNKNOWN_SOURCE { super::refuse_images(sources); }
                     }
                     Err((why, detail)) => pause(why, detail),
