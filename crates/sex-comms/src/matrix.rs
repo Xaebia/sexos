@@ -207,13 +207,48 @@ pub struct FederationTransaction {
 }
 
 const SHIBARI_MATRIX_OWNER: Owner = Owner(0x4D54_5258); // "MTRX"
+const MAX_LOCALPART_LEN: usize = 200;
+const MAX_ID_LEN: usize = 255;
+const MAX_TOKEN_LEN: usize = 512;
+const MAX_PASSWORD_LEN: usize = 4096;
+
+/// Constant-time byte-slice equality comparison.
+///
+/// Prevents content-dependent short-circuiting and panics via `core::hint::black_box`,
+/// and always returns `false` on length mismatch. Execution time scales with
+/// `min(a.len(), b.len())`, which is appropriate for the fixed-length tokens and
+/// digest strings compared at all authentication call sites in this module.
+#[inline(never)]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: usize = a.len() ^ b.len();
+    let len = a.len().min(b.len());
+    for i in 0..len {
+        diff |= core::hint::black_box(a[i] ^ b[i]) as usize;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn has_ascii_control_or_space(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+fn sso_token_digest(token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sex-comms-sso-lookup-v1:");
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
+}
 
 /// Core Matrix v1.11 + Federation engine parameterized by [`CommsStorage`].
 pub struct MatrixCore<S: CommsStorage> {
     pub config: MatrixConfig,
     pub storage: S,
     shibari: Keeper,
-    pending_sso: BTreeMap<String, PendingSso>,
+    pending_sso: BTreeMap<[u8; 32], PendingSso>,
     /// Ephemeral typing state: `room_id -> (user_id -> expires_at_ms)`.
     typing: BTreeMap<String, BTreeMap<String, u64>>,
     /// Deterministic nonce counter for tokens, IDs, and devices.
@@ -304,9 +339,18 @@ impl<S: CommsStorage> MatrixCore<S> {
         multipass_handle: Option<&str>,
         now_ms: u64,
     ) -> Result<LoginResponse, MatrixError> {
-        let clean = sanitize_localpart(localpart);
-        if clean.is_empty() {
+        if localpart.len() > MAX_ID_LEN {
             return Err(MatrixError::bad_json("invalid username"));
+        }
+        let clean = sanitize_localpart(localpart);
+        if clean.is_empty() || clean.len() > MAX_LOCALPART_LEN {
+            return Err(MatrixError::bad_json("invalid username"));
+        }
+        if password.is_some_and(|p| p.len() > MAX_PASSWORD_LEN) {
+            return Err(MatrixError::bad_json("password too long"));
+        }
+        if multipass_handle.is_some_and(|h| h.len() > MAX_ID_LEN || has_ascii_control(h)) {
+            return Err(MatrixError::bad_json("invalid multipass_handle"));
         }
         let user_id = format!("@{}:{}", clean, self.config.server_name);
         if self.storage.get_user(&user_id).is_some() {
@@ -343,10 +387,19 @@ impl<S: CommsStorage> MatrixCore<S> {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<MultipassSsoTicket, MatrixError> {
-        let clean = sanitize_localpart(localpart);
-        if clean.is_empty() {
+        if localpart.len() > MAX_ID_LEN {
             return Err(MatrixError::bad_json("invalid Multipass localpart"));
         }
+        let clean = sanitize_localpart(localpart);
+        if clean.is_empty() || clean.len() > MAX_LOCALPART_LEN {
+            return Err(MatrixError::bad_json("invalid Multipass localpart"));
+        }
+        if multipass_handle.len() > MAX_ID_LEN || has_ascii_control(multipass_handle) {
+            return Err(MatrixError::bad_json("invalid Multipass handle"));
+        }
+
+        self.prune_expired_sso(now_ms);
+
         let user_id = format!("@{}:{}", clean, self.config.server_name);
         let token = self.next_token("mpx_sso");
         let knot = self
@@ -356,7 +409,7 @@ impl<S: CommsStorage> MatrixCore<S> {
 
         let expires_at_ms = now_ms.saturating_add(ttl_ms.max(10_000));
         self.pending_sso.insert(
-            token.clone(),
+            sso_token_digest(&token),
             PendingSso {
                 user_id: user_id.clone(),
                 multipass_handle: multipass_handle.to_string(),
@@ -382,16 +435,24 @@ impl<S: CommsStorage> MatrixCore<S> {
                     .token
                     .as_deref()
                     .ok_or_else(|| MatrixError::bad_json("missing login token"))?;
+                if token.is_empty()
+                    || token.len() > MAX_TOKEN_LEN
+                    || has_ascii_control_or_space(token)
+                {
+                    return Err(MatrixError::forbidden("invalid or already-used SSO token"));
+                }
+
+                let digest = sso_token_digest(token);
                 let pending = self
                     .pending_sso
-                    .remove(token)
+                    .remove(&digest)
                     .ok_or_else(|| MatrixError::forbidden("invalid or already-used SSO token"))?;
 
-                // Verify secret inside Shibari RAM keeper and wipe it immediately (one-time use).
+                // Verify secret inside Shibari RAM keeper in constant time and wipe immediately.
                 let verified = self
                     .shibari
                     .with(SHIBARI_MATRIX_OWNER, pending.shibari_knot, |bytes| {
-                        bytes == token.as_bytes()
+                        ct_eq(bytes, token.as_bytes())
                     })
                     .unwrap_or(false);
                 let _ = self.shibari.untie(SHIBARI_MATRIX_OWNER, pending.shibari_knot);
@@ -446,15 +507,21 @@ impl<S: CommsStorage> MatrixCore<S> {
                     .password
                     .as_deref()
                     .ok_or_else(|| MatrixError::bad_json("missing password"))?;
+                if raw_user.len() > MAX_ID_LEN || password.len() > MAX_PASSWORD_LEN {
+                    return Err(MatrixError::forbidden("invalid credentials"));
+                }
 
                 let user_id = self.normalize_user_id(raw_user);
                 let expected = self
                     .storage
                     .get_user(&user_id)
-                    .and_then(|u| u.password_hash.clone())
-                    .ok_or_else(|| MatrixError::forbidden("invalid credentials"))?;
-
-                if hash_secret(&user_id, password) != expected {
+                    .and_then(|u| u.password_hash.clone());
+                let candidate = hash_secret(&user_id, password);
+                let valid = match expected.as_deref() {
+                    Some(exp) => ct_eq(candidate.as_bytes(), exp.as_bytes()),
+                    None => false,
+                };
+                if !valid {
                     return Err(MatrixError::forbidden("invalid credentials"));
                 }
 
@@ -473,10 +540,21 @@ impl<S: CommsStorage> MatrixCore<S> {
 
     /// Resolve a Bearer access token into an [`AuthSession`].
     pub fn authenticate(&self, token: &str) -> Result<AuthSession, MatrixError> {
+        if token.is_empty() || token.len() > MAX_TOKEN_LEN || has_ascii_control_or_space(token) {
+            return Err(MatrixError::unknown_token("Unrecognized access token"));
+        }
         let (user_id, device_id) = self
             .storage
             .resolve_token(token)
             .ok_or_else(|| MatrixError::unknown_token("Unrecognized access token"))?;
+        let device = self
+            .storage
+            .get_user(user_id)
+            .and_then(|u| u.devices.get(device_id))
+            .ok_or_else(|| MatrixError::unknown_token("Unrecognized access token"))?;
+        if !ct_eq(device.access_token.as_bytes(), token.as_bytes()) {
+            return Err(MatrixError::unknown_token("Unrecognized access token"));
+        }
         Ok(AuthSession {
             user_id: user_id.to_string(),
             device_id: device_id.to_string(),
@@ -506,11 +584,18 @@ impl<S: CommsStorage> MatrixCore<S> {
             Some("public") | Some("public_chat")
         );
         let is_encrypted = req.enable_e2ee.unwrap_or(!is_public);
-        let canonical_alias = req
-            .room_alias_name
-            .as_deref()
-            .filter(|a| !a.is_empty())
-            .map(|a| format!("#{}:{}", a, self.config.server_name));
+        let canonical_alias = match req.room_alias_name.as_deref().filter(|a| !a.is_empty()) {
+            Some(alias) => {
+                if alias.len() > MAX_LOCALPART_LEN
+                    || alias.contains(':')
+                    || has_ascii_control_or_space(alias)
+                {
+                    return Err(MatrixError::bad_json("invalid room_alias_name"));
+                }
+                Some(format!("#{}:{}", alias, self.config.server_name))
+            }
+            None => None,
+        };
 
         let room = RoomRecord {
             room_id: room_id.clone(),
@@ -1166,7 +1251,7 @@ impl<S: CommsStorage> MatrixCore<S> {
         if !self.config.federation_enabled {
             return Err(MatrixError::forbidden("Federation disabled"));
         }
-        let dedup_key = format!("{}:{}", txn.origin, txn_id);
+        let dedup_key = format!("{}:{}:{}", txn.origin.len(), txn.origin, txn_id);
         let mut results = serde_json::Map::new();
         if !self.storage.mark_federation_txn_seen(dedup_key) {
             return Ok(json!({ "pdus": {} }));
@@ -1219,6 +1304,19 @@ impl<S: CommsStorage> MatrixCore<S> {
 
     // --- Internal helpers ---
 
+    fn prune_expired_sso(&mut self, now_ms: u64) {
+        let mut expired = Vec::new();
+        for (&digest, pending) in &self.pending_sso {
+            if now_ms > pending.expires_at_ms {
+                expired.push((digest, pending.shibari_knot));
+            }
+        }
+        for (digest, knot) in expired {
+            self.pending_sso.remove(&digest);
+            let _ = self.shibari.untie(SHIBARI_MATRIX_OWNER, knot);
+        }
+    }
+
     fn issue_device_session(
         &mut self,
         user_id: &str,
@@ -1226,10 +1324,15 @@ impl<S: CommsStorage> MatrixCore<S> {
         display_name: Option<&str>,
         now_ms: u64,
     ) -> Result<LoginResponse, MatrixError> {
-        let device_id = requested_device_id
-            .filter(|d| !d.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.next_short_id("DEV").to_uppercase());
+        let device_id = match requested_device_id.filter(|d| !d.is_empty()) {
+            Some(d) => {
+                if d.len() > MAX_ID_LEN || has_ascii_control(d) {
+                    return Err(MatrixError::bad_json("invalid device_id"));
+                }
+                d.to_string()
+            }
+            None => self.next_short_id("DEV").to_uppercase(),
+        };
         let access_token = self.next_token("syt_sex");
 
         let device = DeviceRecord {
@@ -1244,7 +1347,9 @@ impl<S: CommsStorage> MatrixCore<S> {
             .storage
             .get_user_mut(user_id)
             .ok_or_else(|| MatrixError::not_found("User not found"))?;
-        user.devices.insert(device_id.clone(), device);
+        if let Some(old) = user.devices.insert(device_id.clone(), device) {
+            self.storage.remove_token(&old.access_token);
+        }
         self.storage
             .index_token(access_token.clone(), user_id.to_string(), device_id.clone());
 
@@ -1478,4 +1583,212 @@ pub fn event_to_client_json(ev: &MatrixEvent) -> Value {
         obj.insert("unsigned".to_string(), u.clone());
     }
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::MemoryCommsStorage;
+
+    fn test_core() -> MatrixCore<MemoryCommsStorage> {
+        MatrixCore::new(MatrixConfig::default(), MemoryCommsStorage::new())
+    }
+
+    #[test]
+    fn ct_eq_correctness_equal_single_bit_length_and_empty() {
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"", b"a"));
+        assert!(!ct_eq(b"a", b""));
+        assert!(ct_eq(b"mpx_sso_secret_token_0123456789", b"mpx_sso_secret_token_0123456789"));
+
+        // Single-bit differences at every byte and bit offset.
+        let base = b"syt_sex_0123456789abcdef_ABCDEF";
+        for idx in 0..base.len() {
+            for bit in 0..8 {
+                let mut mutated = *base;
+                mutated[idx] ^= 1 << bit;
+                assert!(!ct_eq(base, &mutated));
+                assert!(!ct_eq(&mutated, base));
+            }
+        }
+
+        // Prefix and length mismatches.
+        assert!(!ct_eq(b"prefix", b"prefix_extra"));
+        assert!(!ct_eq(b"prefix_extra", b"prefix"));
+    }
+
+    #[test]
+    fn sso_token_verification_accepts_valid_and_rejects_forged_injected_or_expired() {
+        let mut core = test_core();
+
+        for login_type in ["m.login.sso", "m.login.token", "org.sexos.multipass.shibari"] {
+            let ticket = core
+                .create_multipass_sso_token("alice", "alice.sexos.local", Some("Alice"), 30_000, 1_000)
+                .unwrap();
+
+            // Single-bit tampering fails without consuming the valid ticket.
+            let mut tampered = ticket.login_token.clone().into_bytes();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 1;
+            let tampered_str = String::from_utf8(tampered).unwrap_or_else(|_| "bad".to_string());
+            let bad_req = LoginRequest {
+                login_type: login_type.to_string(),
+                user: None,
+                identifier: None,
+                password: None,
+                token: Some(tampered_str),
+                device_id: None,
+                initial_device_display_name: None,
+            };
+            assert_eq!(core.login(&bad_req, 1_100).unwrap_err().errcode, "M_FORBIDDEN");
+
+            // Control/CRLF injection, empty, and oversized tokens fail cleanly.
+            for bad_tok in [
+                String::new(),
+                format!("{}\r\nX-Injected: 1", ticket.login_token),
+                "x".repeat(MAX_TOKEN_LEN + 1),
+            ] {
+                let inj_req = LoginRequest {
+                    login_type: login_type.to_string(),
+                    user: None,
+                    identifier: None,
+                    password: None,
+                    token: Some(bad_tok),
+                    device_id: None,
+                    initial_device_display_name: None,
+                };
+                assert_eq!(core.login(&inj_req, 1_100).unwrap_err().errcode, "M_FORBIDDEN");
+            }
+
+            // Valid token succeeds once, then replay fails.
+            let ok_req = LoginRequest {
+                login_type: login_type.to_string(),
+                user: None,
+                identifier: None,
+                password: None,
+                token: Some(ticket.login_token.clone()),
+                device_id: Some("DEV_OK".to_string()),
+                initial_device_display_name: None,
+            };
+            let resp = core.login(&ok_req, 1_200).unwrap();
+            assert_eq!(resp.user_id, "@alice:comms.sexos.local");
+            assert!(core.authenticate(&resp.access_token).is_ok());
+            assert_eq!(core.login(&ok_req, 1_250).unwrap_err().errcode, "M_FORBIDDEN");
+        }
+
+        // Expired token is rejected and its Shibari knot is wiped.
+        let exp_ticket = core
+            .create_multipass_sso_token("bob", "bob.sexos.local", None, 10_000, 10_000)
+            .unwrap();
+        let exp_req = LoginRequest {
+            login_type: "m.login.sso".to_string(),
+            user: None,
+            identifier: None,
+            password: None,
+            token: Some(exp_ticket.login_token),
+            device_id: None,
+            initial_device_display_name: None,
+        };
+        assert_eq!(core.login(&exp_req, 25_000).unwrap_err().errcode, "M_FORBIDDEN");
+    }
+
+    #[test]
+    fn expired_sso_tickets_prune_and_input_injection_guards_hold() {
+        let mut core = test_core();
+
+        // Mint 4,200 short-lived tickets across advancing timestamps; pruning prevents
+        // Shibari keeper (limit 4096) exhaustion.
+        for i in 0..4_200u64 {
+            core.create_multipass_sso_token(
+                "carol",
+                "carol.sexos.local",
+                None,
+                10_000,
+                i * 20_000,
+            )
+            .unwrap();
+        }
+
+        // Password verification uses CT compare and rejects single-bit/unknown/oversized.
+        let reg = core
+            .register_user("dave", Some("hunter2-secret"), Some("Dave"), None, 100_000)
+            .unwrap();
+        assert!(core.authenticate(&reg.access_token).is_ok());
+        assert!(core.authenticate("bad\r\ntoken").is_err());
+        assert!(core.authenticate(&"a".repeat(MAX_TOKEN_LEN + 1)).is_err());
+
+        let bad_pw = LoginRequest {
+            login_type: "m.login.password".to_string(),
+            user: Some("dave".to_string()),
+            identifier: None,
+            password: Some("hunter2-secreu".to_string()),
+            token: None,
+            device_id: None,
+            initial_device_display_name: None,
+        };
+        assert_eq!(core.login(&bad_pw, 100_100).unwrap_err().errcode, "M_FORBIDDEN");
+
+        let bad_dev = LoginRequest {
+            login_type: "m.login.password".to_string(),
+            user: Some("dave".to_string()),
+            identifier: None,
+            password: Some("hunter2-secret".to_string()),
+            token: None,
+            device_id: Some("BAD\r\nDEV".to_string()),
+            initial_device_display_name: None,
+        };
+        assert_eq!(core.login(&bad_dev, 100_100).unwrap_err().errcode, "M_BAD_JSON");
+
+        let session = core.authenticate(&reg.access_token).unwrap();
+        let bad_alias = CreateRoomRequest {
+            room_alias_name: Some("evil:other.org".to_string()),
+            ..CreateRoomRequest::default()
+        };
+        assert_eq!(
+            core.create_room(&session, &bad_alias, 100_200)
+                .unwrap_err()
+                .errcode,
+            "M_BAD_JSON"
+        );
+    }
+
+    #[test]
+    fn reissuing_same_device_revokes_superseded_token_and_authenticate_fails_closed() {
+        let mut core = test_core();
+        let login1 = core
+            .register_user("erin", Some("secret-pass"), Some("Erin"), None, 1_000)
+            .unwrap();
+        let tok1 = login1.access_token.clone();
+        let dev = login1.device_id.clone();
+
+        // Re-login using the same device_id mints tok2 and revokes tok1.
+        let login2 = core
+            .login(
+                &LoginRequest {
+                    login_type: "m.login.password".to_string(),
+                    user: Some("erin".to_string()),
+                    identifier: None,
+                    password: Some("secret-pass".to_string()),
+                    token: None,
+                    device_id: Some(dev.clone()),
+                    initial_device_display_name: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        let tok2 = login2.access_token.clone();
+        assert_ne!(tok1, tok2);
+        assert!(core.storage.resolve_token(&tok1).is_none());
+        assert_eq!(core.authenticate(&tok1).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
+
+        let sess2 = core.authenticate(&tok2).unwrap();
+        core.logout(&sess2).unwrap();
+
+        // Even if a stale index entry existed after device removal, authenticate fails closed.
+        assert_eq!(core.authenticate(&tok1).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
+        assert_eq!(core.authenticate(&tok2).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
+        core.storage
+            .index_token(tok1.clone(), login1.user_id, dev);
+        assert_eq!(core.authenticate(&tok1).unwrap_err().errcode, "M_UNKNOWN_TOKEN");
+    }
 }
