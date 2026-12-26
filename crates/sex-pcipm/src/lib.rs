@@ -22,7 +22,7 @@ pub mod nhi;
 pub mod pm;
 pub mod revive;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Bdf { pub bus: u8, pub dev: u8, pub func: u8 }
 impl Bdf {
     pub const fn new(bus: u8, dev: u8, func: u8) -> Bdf { Bdf { bus, dev, func } }
@@ -99,21 +99,20 @@ pub mod reg {
     pub const L1SS_CTL1_LTR_THRESHOLD: u32 = 0x3FF << 16 | 0x7 << 29;
 }
 
+fn cap_seen(visited: &mut [u64], at: u16, base: u16) -> bool {
+    let idx = ((at - base) / 4) as usize;
+    let mask = 1u64 << (idx % 64);
+    let seen = visited[idx / 64] & mask != 0;
+    visited[idx / 64] |= mask;
+    seen
+}
+
 /// Offset of a standard capability, or None.
 pub fn find_cap<C: Config + ?Sized>(c: &mut C, f: Bdf, id: u8) -> Option<u16> {
-    if !exists(c, f) { return None; }
-    let cmd = c.read(f, reg::COMMAND);
-    if cmd == u32::MAX || cmd & reg::STATUS_CAP_LIST == 0 { return None; }
-    let ptr = c.read(f, reg::CAP_PTR);
-    if ptr == u32::MAX { return None; }
-    let mut at = (ptr & 0xFC) as u16;
-    let mut visited = 0u64;
-    while at >= 0x40 {
-        let bit = 1u64 << ((at - 0x40) / 4);
-        if visited & bit != 0 { return None; }
-        visited |= bit;
-        let v = c.read(f, at);
-        if v == 0 || v == u32::MAX || (v & 0xFF) == 0xFF { return None; }
+    if !exists(c, f) || read_ok(c, f, reg::COMMAND)? & reg::STATUS_CAP_LIST == 0 { return None; }
+    let (mut at, mut visited) = ((read_ok(c, f, reg::CAP_PTR)? & 0xFC) as u16, [0u64; 1]);
+    while at >= 0x40 && !cap_seen(&mut visited, at, 0x40) {
+        let v = read_ok(c, f, at).filter(|&v| v != 0 && v & 0xFF != 0xFF)?;
         if v & 0xFF == id as u32 { return Some(at); }
         at = ((v >> 8) & 0xFC) as u16;
     }
@@ -123,49 +122,44 @@ pub fn find_cap<C: Config + ?Sized>(c: &mut C, f: Bdf, id: u8) -> Option<u16> {
 /// Offset of an extended capability (needs ECAM), or None.
 pub fn find_ext_cap<C: Config + ?Sized>(c: &mut C, f: Bdf, id: u16) -> Option<u16> {
     if !exists(c, f) { return None; }
-    let mut at = 0x100u16;
-    let mut visited = [0u64; 15];
-    while (0x100..=0xFFC).contains(&at) {
-        let idx = ((at - 0x100) / 4) as usize;
-        let mask = 1u64 << (idx % 64);
-        if visited[idx / 64] & mask != 0 { return None; }
-        visited[idx / 64] |= mask;
-        let v = c.read(f, at);
-        if v == 0 || v == u32::MAX || (v & 0xFFFF) == 0xFFFF { return None; }
+    let (mut at, mut visited) = (0x100u16, [0u64; 15]);
+    while (0x100..=0xFFC).contains(&at) && !cap_seen(&mut visited, at, 0x100) {
+        let v = read_ok(c, f, at).filter(|&v| v != 0 && v & 0xFFFF != 0xFFFF)?;
         if v & 0xFFFF == id as u32 { return Some(at); }
         at = ((v >> 20) & 0xFFC) as u16;
     }
     None
 }
 
-pub fn exists<C: Config + ?Sized>(c: &mut C, f: Bdf) -> bool {
-    let vendor = c.read(f, 0) & 0xFFFF;
-    vendor != 0xFFFF && vendor != 0
+pub fn exists<C: Config + ?Sized>(c: &mut C, f: Bdf) -> bool { !matches!(c.read(f, 0) & 0xFFFF, 0 | 0xFFFF) }
+
+/// Reads a config dword, returning `None` when absent/dead (`u32::MAX`).
+pub(crate) fn read_ok<C: Config + ?Sized>(c: &mut C, f: Bdf, at: u16) -> Option<u32> {
+    let v = c.read(f, at);
+    (v != u32::MAX).then_some(v)
 }
 
 /// The PCIe capability's offset and the Device/Port type, for a PCIe function.
 pub fn pcie<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<(u16, u8)> {
-    let at = find_cap(c, f, reg::CAP_EXP)?;
-    if at > 0xEC { return None; }
-    let v = c.read(f, at);
-    if v == u32::MAX { return None; }
-    Some((at, ((v >> 20) & 0xF) as u8))
+    let at = find_cap(c, f, reg::CAP_EXP).filter(|&a| a <= 0xEC)?;
+    Some((at, ((read_ok(c, f, at)? >> 20) & 0xF) as u8))
 }
 
 /// True when a PCIe capability at `at` is v2+ and its extended v2 registers fit in standard space.
 pub(crate) fn pcie_has_v2<C: Config + ?Sized>(c: &mut C, f: Bdf, at: u16) -> bool {
-    if at > 0xCC { return false; }
-    let v = c.read(f, at);
-    v != u32::MAX && ((v >> 16) & 0xF) >= 2
+    at <= 0xCC && read_ok(c, f, at).is_some_and(|v| (v >> 16) & 0xF >= 2)
 }
 
-/// Read-modify-write of a 16-bit control register that shares its dword with a
-/// status register whose bits are write-one-to-clear: the upper half is written as 0.
-/// Returns `None` without writing when config space reads all ones (dead/absent).
+/// Read-modify-write of a 32-bit register; skips dead (`u32::MAX`) reads without writing.
+pub(crate) fn update32<C: Config + ?Sized>(c: &mut C, f: Bdf, at: u16, clear: u32, set: u32) -> Option<u32> {
+    let v = read_ok(c, f, at)?;
+    c.write(f, at, (v & !clear) | set);
+    Some(v)
+}
+
+/// Read-modify-write of a 16-bit control register sharing its dword with a RW1C status half.
 pub(crate) fn update16<C: Config + ?Sized>(c: &mut C, f: Bdf, at: u16, clear: u32, set: u32) -> Option<(u32, u32)> {
-    let raw = c.read(f, at);
-    if raw == u32::MAX { return None; }
-    let before = raw & 0xFFFF;
+    let before = read_ok(c, f, at)? & 0xFFFF;
     let after = (before & !clear) | set;
     if after != before { c.write(f, at, after); }
     Some((before, after))

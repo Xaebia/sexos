@@ -52,7 +52,7 @@ impl Lease {
     /// Power may be cut only while nobody drives the function.
     pub const fn may_cut_power(&self) -> bool { matches!(self.state, State::Parked) }
 
-    fn bump(&mut self) { self.generation = match self.generation.wrapping_add(1) { 0 => 1, g => g }; }
+    fn bump(&mut self) { self.generation = next_gen(self.generation); }
 
     /// The claimer takes the lease. `seen` is the generation it read before deciding how to
     /// bring the function up. On success the caller maps the view and enables the lease.
@@ -123,6 +123,8 @@ impl Refused {
     }
 }
 
+fn next_gen(g: u32) -> u32 { g.wrapping_add(1).max(1) }
+
 /// One enrolled lease: its owner's domain and slot, the power group it sits in, and
 /// whether the power broker was refused because of its holder (who should release soon).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,11 +172,8 @@ impl<const N: usize> Table<N> {
     pub fn holder_died(&mut self, owner: u32) -> u32 {
         let mut park = 0;
         for (i, r) in self.rows.iter_mut().enumerate() {
-            if let Some(r) = r {
-                if r.owner == owner && r.lease.holder_died() {
-                    r.wanted = false;
-                    if i < 32 { park |= 1u32 << i; }
-                }
+            if let Some(r) = r.as_mut().filter(|r| r.owner == owner) {
+                if r.lease.holder_died() { r.wanted = false; if i < 32 { park |= 1u32 << i; } }
             }
         }
         park
@@ -182,15 +181,15 @@ impl<const N: usize> Table<N> {
     /// The broker asks to cut a group's power. Refused while any lease in it is held (each
     /// such holder is marked wanted); otherwise every lease in it moves to a new generation.
     pub fn power_cut(&mut self, group: u8) -> bool {
-        let mut held = false;
-        for r in self.rows.iter_mut().flatten().filter(|r| r.group == group && !r.lease.may_cut_power()) { (r.wanted, held) = (true, true); }
+        let (mut held, mut top) = (false, 0u32);
+        for r in self.rows.iter_mut().flatten().filter(|r| r.group == group) {
+            if !r.lease.may_cut_power() { (r.wanted, held) = (true, true); }
+            top = top.max(r.lease.generation());
+        }
         if held { return false; }
-        // One new generation for the whole group, past every row's own (a holder's own
-        // reset may have moved one row ahead), so the broker can name it in one word.
-        let top = self.rows.iter().flatten().filter(|r| r.group == group).map(|r| r.lease.generation()).max().unwrap_or(0);
         for r in self.rows.iter_mut().flatten().filter(|r| r.group == group) {
             let _ = r.lease.power_cut();
-            r.lease.generation = match top.wrapping_add(1) { 0 => 1, g => g };
+            r.lease.generation = next_gen(top);
         }
         true
     }

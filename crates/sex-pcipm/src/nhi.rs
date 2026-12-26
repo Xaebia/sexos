@@ -9,7 +9,7 @@
 //! * coming up, force power goes back on and the connection-manager firmware boots
 //!   again until it reports FW_READY. The driver then says DRIVER_READY anew.
 
-use crate::{Bdf, Config};
+use crate::{read_ok, Bdf, Config};
 
 pub const CLASS: u32 = 0x0c_03_40;
 /// FW_READY in bit 31.
@@ -32,12 +32,10 @@ pub const FW_READY_MS: u32 = 500;
 
 /// Sends GO2SX and waits for DONE; Some(milliseconds taken), None on a timeout or dead function.
 pub fn go2sx<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u32> {
-    if c.read(f, VS_CAP_19) == u32::MAX { return None; }
+    read_ok(c, f, VS_CAP_19)?;
     c.write(f, VS_CAP_19, (GO2SX << 1 & 0xfe) | VALID);
     for ms in 0..MAILBOX_MS {
-        let r = c.read(f, VS_CAP_18);
-        if r == u32::MAX { return None; }
-        if r & DONE != 0 { c.write(f, VS_CAP_19, 0); return Some(ms); }
+        if read_ok(c, f, VS_CAP_18)? & DONE != 0 { c.write(f, VS_CAP_19, 0); return Some(ms); }
         c.delay_us(1000);
     }
     c.write(f, VS_CAP_19, 0);
@@ -46,20 +44,15 @@ pub fn go2sx<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u32> {
 
 /// Drops force power in VS_CAP_22 so the integrated TCSS/USB4 power domain can sleep.
 pub fn drop_force_power<C: Config + ?Sized>(c: &mut C, f: Bdf) {
-    let word = c.read(f, VS_CAP_22);
-    if word != u32::MAX {
-        c.write(f, VS_CAP_22, word & !FORCE_POWER);
-    }
+    if let Some(word) = read_ok(c, f, VS_CAP_22) { c.write(f, VS_CAP_22, word & !FORCE_POWER); }
 }
 
 /// Raises force power and waits for FW_READY; Some(milliseconds taken), None on a timeout or dead function.
 pub fn power_up<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u32> {
-    let word = c.read(f, VS_CAP_22);
-    if word == u32::MAX { return None; }
+    let word = read_ok(c, f, VS_CAP_22)?;
     c.write(f, VS_CAP_22, (word & 0x00ff_ffff) | DMA_DELAY | FORCE_POWER);
     for ms in 0..FW_READY_MS {
-        let r = c.read(f, VS_CAP_9);
-        if r != u32::MAX && r & FW_READY != 0 { return Some(ms); }
+        if read_ok(c, f, VS_CAP_9).is_some_and(|r| r & FW_READY != 0) { return Some(ms); }
         c.delay_us(1000);
     }
     None
