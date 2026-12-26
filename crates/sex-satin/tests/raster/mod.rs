@@ -40,6 +40,7 @@ pub fn method(gpu: &mut Gpu, at: u32, v: u32) {
     e.sent.insert(at, v);
     const DATA: u32 = m::LOAD_CONSTANT_BUFFER_OFFSET + 4;
     const DATA_END: u32 = DATA + 60;
+    const REPORT_END: u32 = m::SET_REPORT_SEMAPHORE_A + 12;
     const GROUPS: u32 = m::BIND_GROUP_CONSTANT_BUFFER;
     const GROUPS_END: u32 = GROUPS + 32 * 4;
     match at {
@@ -55,6 +56,8 @@ pub fn method(gpu: &mut Gpu, at: u32, v: u32) {
             assert!(buffer.is_none_or(|b| b.0 % 256 == 0), "a constant buffer's address");
             e.bound[((at - GROUPS) / 32) as usize] = buffer;
         }
+        // The compute engine's lie at the same offsets.
+        m::SET_REPORT_SEMAPHORE_A..=REPORT_END => gpu.method(at, v),
         m::INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI => e.invalidated |= 1,
         m::INVALIDATE_SAMPLER_CACHE_NO_WFI => e.invalidated |= 2,
         m::INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI => e.invalidated |= 4,
@@ -461,6 +464,15 @@ fn triangle(gpu: &mut Gpu, env: &Env, corners: [BTreeMap<u32, u32>; 3]) {
         (all, w)
     };
     let (colors, depth) = (Target::colors(e), Target::depth(e));
+    let compressed = |t: &Target| (gpu.targets.0..gpu.targets.0 + gpu.targets.1).contains(&t.va) as u32;
+    for (i, c) in colors.iter().enumerate() {
+        let to = e.get(m::SET_CT_SELECT) >> (4 + 3 * i) & 7;
+        let one = samples(e).len() == 1;
+        assert_eq!(e.get(m::SET_COLOR_COMPRESSION + 4 * to), c.as_ref().map_or(0, |c| compressed(c) & one as u32), "compression of color {to}");
+    }
+    if let Some(z) = &depth {
+        assert_eq!(e.get(m::SET_Z_COMPRESSION), compressed(z), "compression of depth");
+    }
     let samples = samples(e);
     let scale = if samples.len() == 4 { 2 } else { 1 };
     let bounds = |i: usize| {

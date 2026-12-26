@@ -54,7 +54,7 @@ impl Attachment<'_> {
     fn surface(&self) -> Result<Surface, Error> {
         match self.image.layout {
             Layout::Linear(i) if self.level == 0 && self.layer == 0 => {
-                Ok(Surface { va: i.va, stride: i.pitch, width: i.width, height: i.height, format: i.format, tiled: None })
+                Ok(Surface { va: i.va, stride: i.pitch, width: i.width, height: i.height, format: i.format, tiled: None, compressed: false })
             }
             Layout::Tiled(t) if self.level < t.shape.levels && self.layer < t.shape.layers && t.shape.depth == 1 && t.shape.format.block_side() == 1 => {
                 let l = t.shape.level(self.level);
@@ -65,6 +65,7 @@ impl Attachment<'_> {
                     height: l.height,
                     format: t.shape.format,
                     tiled: Some(l.block_gobs()),
+                    compressed: t.compressed,
                 })
             }
             _ => Err(image::Error::View.into()),
@@ -165,6 +166,7 @@ impl Commands {
         }
         if self.dispatches > 0 {
             self.barrier()?;
+            self.record(4, draw::invalidate)?;
         }
         let mut t = Targets { depth: pass.depth.map(|a| a.surface()).transpose()?, clear_depth: pass.clear_depth, samples: pass.samples, ..Targets::default() };
         if pass.colors.len() > draw::COLORS {
@@ -174,9 +176,10 @@ impl Commands {
             t.colors[i] = Some(c.target.surface()?);
             t.clear_colors[i] = c.clear;
         }
-        self.record(256, |p| draw::begin(p, &t))?;
+        self.record(320, |p| draw::begin(p, &t))?;
         self.pass = Some((pass.colors.len() as u32, t.depth.is_some()));
         self.draws = true;
+        self.on_3d = true;
         Ok(())
     }
 
