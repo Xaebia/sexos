@@ -160,15 +160,17 @@ pub fn parse(doc: &str) -> Result<Element, Error> {
             top.text.push_str(&r[..end]);
             rest = &r[end + 3..];
         } else if let Some(r) = rest.strip_prefix("<?") {
-            let search_len = r.len().min(MAX_TAG_BYTES);
-            let end = r[..search_len].find("?>").ok_or(Error)?;
+            let rb = r.as_bytes();
+            let search_len = rb.len().min(MAX_TAG_BYTES);
+            let end = rb[..search_len].windows(2).position(|w| w == b"?>").ok_or(Error)?;
             rest = &r[end + 2..];
         } else if rest.starts_with("<!") {
             // Reject <!DOCTYPE, <!ENTITY, <!ELEMENT, etc.
             return Err(Error);
         } else if let Some(r) = rest.strip_prefix("</") {
-            let search_len = r.len().min(MAX_TAG_BYTES);
-            let end = r[..search_len].find('>').ok_or(Error)?;
+            let rb = r.as_bytes();
+            let search_len = rb.len().min(MAX_TAG_BYTES);
+            let end = rb[..search_len].iter().position(|&b| b == b'>').ok_or(Error)?;
             let close_name = parse_qname(r[..end].trim()).ok_or(Error)?;
             let e = stack.pop().ok_or(Error)?;
             if e.name != close_name { return Err(Error); }

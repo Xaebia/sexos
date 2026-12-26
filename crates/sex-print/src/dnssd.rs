@@ -142,7 +142,7 @@ fn read_name(b: &[u8], mut at: usize) -> Result<(String, usize), Error> {
                 return Err(Error::BadName);
             }
             let ptr = (u16_at(b, at)? & 0x3FFF) as usize;
-            if ptr >= b.len() || ptr == at {
+            if ptr < 12 || ptr >= at {
                 return Err(Error::BadName);
             }
             if end.is_none() {

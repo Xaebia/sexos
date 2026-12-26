@@ -182,10 +182,10 @@ pub fn parse_response(mut data: &[u8], eof: bool) -> Result<Option<Response>, Er
             if k.is_empty() || !k.bytes().all(is_tchar) {
                 return Err(Error::Malformed);
             }
-            let v_trimmed = v.trim();
-            if !is_valid_header_value(v_trimmed) {
+            if !is_valid_header_value(v) {
                 return Err(Error::Malformed);
             }
+            let v_trimmed = v.trim_matches(|c| c == ' ' || c == '\t');
             headers.push((k.to_string(), v_trimmed.to_string()));
         }
 
@@ -205,13 +205,11 @@ pub fn parse_response(mut data: &[u8], eof: bool) -> Result<Option<Response>, Er
         let mut content_length: Option<usize> = None;
         for (k, v) in &headers {
             if k.eq_ignore_ascii_case("transfer-encoding") {
-                has_te = true;
-                if v.split(',')
-                    .last()
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"))
-                {
-                    is_chunked = true;
+                if has_te || !v.eq_ignore_ascii_case("chunked") {
+                    return Err(Error::Malformed);
                 }
+                has_te = true;
+                is_chunked = true;
             } else if k.eq_ignore_ascii_case("content-length") {
                 if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(Error::Malformed);

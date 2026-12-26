@@ -119,6 +119,18 @@ fn http_chunked_overflow_truncation_and_smuggling_rejected() {
         http::parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999999999999\r\n\r\n", false),
         Err(http::Error::TooLarge)
     );
+
+    // Duplicate Transfer-Encoding and non-single-`chunked` TE lists rejected (RFC 9112 §6.3).
+    for bad_te in [
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\nabc"[..],
+    ] {
+        assert_eq!(http::parse_response(bad_te, true), Err(http::Error::Malformed));
+    }
 }
 
 #[test]
@@ -132,6 +144,11 @@ fn http_status_line_interim_loop_and_header_limits() {
         &b"HTTP/1.1 200 OK\r\n: empty-name\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nBad Header: x\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nX-Foo: a\nb\r\n\r\n"[..],
+        // Bare CR/LF/VT/FF at header-value boundaries must be rejected BEFORE OWS trimming.
+        &b"HTTP/1.1 200 OK\r\nX-Foo: \nbar\r\nContent-Length: 0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nX-Foo: bar\r\r\nContent-Length: 0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nX-Foo: \x0bbar\r\nContent-Length: 0\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nX-Foo: bar\x0c\r\nContent-Length: 0\r\n\r\n"[..],
     ] {
         assert_eq!(http::parse_response(bad, true), Err(http::Error::Malformed));
     }
@@ -329,6 +346,13 @@ fn xml_blocks_billion_laughs_deep_nesting_and_malformed_tags() {
     let big_attr = format!("<a x=\"{}\"/>", "z".repeat(xml::MAX_TAG_BYTES + 128));
     assert!(xml::parse(&big_attr).is_err());
 
+    // Multi-byte UTF-8 char straddling MAX_TAG_BYTES in `<?...?>` and `</...>` must NOT panic!
+    let pad = "a".repeat(xml::MAX_TAG_BYTES - 1);
+    let pi_utf8_boundary = format!("<?{pad}é?><a>ok</a>");
+    assert!(xml::parse(&pi_utf8_boundary).is_err());
+    let close_utf8_boundary = format!("<a></{pad}é>");
+    assert!(xml::parse(&close_utf8_boundary).is_err());
+
     // Unclosed tags, stray roots, stray text, NUL refs, double slashes.
     for bad in [
         "<a>",
@@ -517,6 +541,21 @@ fn dnssd_rejects_truncated_qclass_loops_rdata_overshoot_and_txt_bombs() {
     // 2-node compression pointer cycle (offset 12 <-> offset 14).
     let cycle = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 14, 0xC0, 12, 0, 12, 0, 1];
     assert_eq!(Packet::parse(&cycle), Err(dnssd::Error::BadName));
+
+    // Compression pointer aliasing the 12-byte DNS header (ptr < 12) rejected.
+    let header_alias = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x00, 0, 12, 0, 1];
+    assert_eq!(Packet::parse(&header_alias), Err(dnssd::Error::BadName));
+    let header_alias_11 = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x0B, 0, 12, 0, 1];
+    assert_eq!(Packet::parse(&header_alias_11), Err(dnssd::Error::BadName));
+
+    // Forward compression pointer (ptr > at) rejected per RFC 1035 §4.1.4.
+    let forward_ptr = [
+        0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        0xC0, 18, // at=12 -> forward to 18
+        0, 12, 0, 1, // qtype, qclass
+        1, b'a', 0, // target at offset 18
+    ];
+    assert_eq!(Packet::parse(&forward_ptr), Err(dnssd::Error::BadName));
 
     // Excessive question/record count header DoS.
     let huge_counts = [0, 1, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0];
