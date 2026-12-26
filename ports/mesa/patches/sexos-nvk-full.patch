@@ -138,10 +138,10 @@ index 0000000..4328bbf
 +    }
 +}
 diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
-index 86dc11d..db91a73 100644
+index 3c43dd7..fd4032d 100644
 --- a/src/nouveau/compiler/nak/api.rs
 +++ b/src/nouveau/compiler/nak/api.rs
-@@ -427,6 +427,10 @@ fn nak_compile_shader_internal(
+@@ -433,6 +433,10 @@ fn nak_compile_shader_internal(
  
      s.remove_annotations();
  
@@ -555,10 +555,25 @@ index 178067d..9832dc6 100644
  mod assign_regs;
  mod builder;
 diff --git a/src/nouveau/compiler/nak/sm70.rs b/src/nouveau/compiler/nak/sm70.rs
-index e1a8d78..343a82d 100644
+index e1a8d78..1e63cad 100644
 --- a/src/nouveau/compiler/nak/sm70.rs
 +++ b/src/nouveau/compiler/nak/sm70.rs
-@@ -3391,6 +3391,76 @@ impl SM70Op for OpVote {
+@@ -1926,9 +1926,11 @@ impl SM70Op for OpF2F {
+ impl SM70Op for OpF2FP {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         let gpr = op_gpr(self);
+-        let [src0, src1] = &mut self.srcs;
+-        swap_srcs_if_not_reg(src0, src1, gpr);
+-
++        // F2FP is not commutative: srcs[0] becomes the high half and srcs[1] the low half.
++        // Swapping a constant into the second slot (as 25.0.3 did) swapped the halves, so
++        // pack2x16float(vec2(x, 1.0)) gave (1.0, x). Copy it to a register instead, as
++        // upstream Mesa's sm70_encode.rs does.
++        let [src0, _src1] = &mut self.srcs;
+         b.copy_alu_src_if_not_reg(src0, gpr, SrcType::ALU);
+     }
+ 
+@@ -3391,6 +3393,76 @@ impl SM70Op for OpVote {
      }
  }
  
@@ -635,7 +650,7 @@ index e1a8d78..343a82d 100644
  macro_rules! as_sm70_op_match {
      ($op: expr) => {
          match $op {
-@@ -3475,6 +3545,11 @@ macro_rules! as_sm70_op_match {
+@@ -3475,6 +3547,11 @@ macro_rules! as_sm70_op_match {
              Op::Out(op) => op,
              Op::OutFinal(op) => op,
              Op::Vote(op) => op,
@@ -1183,7 +1198,7 @@ index 0000000..3510ae7
 +
 +#endif
 diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
-index f7a4b50..4c7aad7 100644
+index f7a4b50..6901667 100644
 --- a/src/nouveau/vulkan/meson.build
 +++ b/src/nouveau/vulkan/meson.build
 @@ -50,6 +50,12 @@ nvk_files = files(
@@ -1199,7 +1214,7 @@ index f7a4b50..4c7aad7 100644
    'nvk_physical_device.c',
    'nvk_physical_device.h',
    'nvk_private.h',
-@@ -65,16 +71,38 @@ nvk_files = files(
+@@ -65,16 +71,40 @@ nvk_files = files(
    'nvk_upload_queue.h',
    'nvk_wsi.c',
    'nvk_wsi.h',
@@ -1221,6 +1236,8 @@ index f7a4b50..4c7aad7 100644
 +    'nvkmd/sexos/sexos_nvk_cache.c',
 +    'nvkmd/sexos/sexos_nvk_cache.h',
 +    'nvkmd/sexos/sexos_nvk_ctx.c',
++    'nvkmd/sexos/sexos_nvk_late.c',
++    'nvkmd/sexos/sexos_nvk_late.h',
 +    'nvkmd/sexos/sexos_nvk_mem.c',
 +    'nvkmd/sexos/sexos_nvk_pdx.c',
 +    'nvkmd/sexos/device_info_v2.c',
@@ -1244,7 +1261,7 @@ index f7a4b50..4c7aad7 100644
  nvk_entrypoints = custom_target(
    'nvk_entrypoints',
    input : [vk_entrypoints_gen, vk_api_xml],
-@@ -98,7 +126,6 @@ if host_machine.system() == 'sexos'
+@@ -98,7 +128,6 @@ if host_machine.system() == 'sexos'
                   '-Wl,--build-id=sha1', '-Wl,-T,' + meson.current_source_dir() / 'sexos-build-id.ld'],
      link_depends : [files('sexos-build-id.ld'), meson.get_external_property('sexos_discovery_archive')],
    )
@@ -1252,7 +1269,7 @@ index f7a4b50..4c7aad7 100644
  endif
  
  nvk_deps = [
-@@ -118,18 +145,30 @@ nvk_deps = [
+@@ -118,18 +147,30 @@ nvk_deps = [
  
  nvk_flags = []
  
@@ -1283,7 +1300,7 @@ index f7a4b50..4c7aad7 100644
      sha1_h,
    ],
    include_directories : [
-@@ -137,6 +176,7 @@ libnvk = static_library(
+@@ -137,6 +178,7 @@ libnvk = static_library(
      inc_gallium_aux,
      inc_include,
      inc_src,
@@ -1291,7 +1308,7 @@ index f7a4b50..4c7aad7 100644
    ],
    link_with : [libnouveau_codegen],
    dependencies : [nvk_deps, idep_nouveau_codegen],
-@@ -144,6 +184,53 @@ libnvk = static_library(
+@@ -144,6 +186,54 @@ libnvk = static_library(
    gnu_symbol_visibility : 'hidden',
  )
  
@@ -1323,9 +1340,10 @@ index f7a4b50..4c7aad7 100644
 +  # draw is Stage N3 (3D C797 triangle), window is Stage N4 (live Silk Shell),
 +  # scene is a heavier 3D run, swapchain draws through VkSurfaceKHR/VkSwapchainKHR,
 +  # rayquery traces the Rays House scene with VK_KHR_ray_query, rtpipe runs
-+  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores.
++  # it through a VK_KHR_ray_tracing_pipeline pipeline, ttu probes the RT cores,
++  # late steers queued frames.
 +  foreach check : ['link', 'device', 'compute', 'draw', 'window', 'scene', 'swapchain', 'rayquery',
-+                   'rtpipe', 'ttu', 'speed']
++                   'rtpipe', 'ttu', 'late', 'speed']
 +    executable(
 +      'nvk_sexos_' + check + '_check',
 +      ['nvkmd/sexos/sexos_nvk_' + check + '_check.c'],
@@ -4493,10 +4511,10 @@ index 38643c4..7d7ef10 100644
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.c b/src/nouveau/vulkan/nvk_rt_pipeline.c
 new file mode 100644
-index 0000000..3309527
+index 0000000..745ad7e
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.c
-@@ -0,0 +1,1670 @@
+@@ -0,0 +1,1907 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + *
@@ -4513,8 +4531,12 @@ index 0000000..3309527
 +#include "nvk_nir_ray_tracing.h"
 +#include "bvh/nvk_bvh.h"
 +
++#include "vk_descriptor_set_layout.h"
++#include "vk_physical_device.h"
++#include "vk_pipeline_cache.h"
 +#include "vk_pipeline_layout.h"
 +#include "vk_shader.h"
++#include "util/blob.h"
 +#include "util/u_atomic.h"
 +
 +#include "vk_pipeline.h"
@@ -4527,6 +4549,178 @@ index 0000000..3309527
 +#include "util/mesa-sha1.h"
 +#include "util/simple_mtx.h"
 +
++#define NVK_RT_SHADER_CACHE_KEY_MAGIC 0x4E565254u /* "NVRT" */
++
++/* Key size (24 B) is disjoint from vk_pipeline_precomp_shader (20 B) and
++ * vk_shader_pipeline_cache_key (36 B) in the same VkPipelineCache.
++ */
++struct nvk_rt_shader_cache_key {
++   uint32_t magic;
++   uint8_t sha1[SHA1_DIGEST_LENGTH];
++};
++static_assert(sizeof(struct nvk_rt_shader_cache_key) == 4 + SHA1_DIGEST_LENGTH,
++              "nvk_rt_shader_cache_key must be packed");
++static_assert(sizeof(struct nvk_rt_shader_cache_key) <=
++              sizeof(struct vk_shader_pipeline_cache_key),
++              "nvk_rt_shader_cache_key must fit in vk_shader.pipeline.cache_key");
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops;
++
++static void
++nvk_rt_shader_init_cache_obj(struct vk_device *vk_dev,
++                             struct vk_shader *shader,
++                             const void *key_data,
++                             size_t key_size)
++{
++   assert(key_size == sizeof(struct nvk_rt_shader_cache_key));
++   memcpy(&shader->pipeline.cache_key, key_data, key_size);
++   vk_pipeline_cache_object_init(vk_dev, &shader->pipeline.cache_obj,
++                                 &nvk_rt_shader_cache_ops,
++                                 &shader->pipeline.cache_key,
++                                 key_size);
++}
++
++static bool
++nvk_rt_shader_cache_serialize(struct vk_pipeline_cache_object *object,
++                              struct blob *blob)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   return shader->ops->serialize(shader->base.device, shader, blob);
++}
++
++static struct vk_pipeline_cache_object *
++nvk_rt_shader_cache_deserialize(struct vk_pipeline_cache *cache,
++                                const void *key_data,
++                                size_t key_size,
++                                struct blob_reader *blob)
++{
++   struct vk_device *vk_dev = cache->base.device;
++   const struct vk_device_shader_ops *ops = vk_dev->shader_ops;
++   const uint32_t version = vk_dev->physical->properties.shaderBinaryVersion;
++
++   struct vk_shader *shader = NULL;
++   VkResult result = ops->deserialize(vk_dev, blob, version,
++                                      &vk_dev->alloc, &shader);
++   if (result != VK_SUCCESS)
++      return NULL;
++
++   nvk_rt_shader_init_cache_obj(vk_dev, shader, key_data, key_size);
++   return &shader->pipeline.cache_obj;
++}
++
++static void
++nvk_rt_shader_cache_destroy(struct vk_device *vk_dev,
++                            struct vk_pipeline_cache_object *object)
++{
++   struct vk_shader *shader =
++      container_of(object, struct vk_shader, pipeline.cache_obj);
++   assert(shader->base.device == vk_dev);
++   vk_shader_destroy(vk_dev, shader, &vk_dev->alloc);
++}
++
++static const struct vk_pipeline_cache_object_ops nvk_rt_shader_cache_ops = {
++   .serialize = nvk_rt_shader_cache_serialize,
++   .deserialize = nvk_rt_shader_cache_deserialize,
++   .destroy = nvk_rt_shader_cache_destroy,
++};
++
++static void
++nvk_rt_hash_stage(struct nvk_device *dev,
++                  VkPipelineCreateFlags2KHR flags,
++                  const void *pipeline_pNext,
++                  const VkPipelineShaderStageCreateInfo *stage_info,
++                  uint8_t sha1_out[SHA1_DIGEST_LENGTH])
++{
++   struct vk_pipeline_robustness_state rs;
++   vk_pipeline_robustness_state_fill(&dev->vk, &rs, pipeline_pNext,
++                                     stage_info->pNext);
++
++   uint8_t base_sha1[SHA1_DIGEST_LENGTH];
++   vk_pipeline_hash_shader_stage(flags, stage_info, &rs, base_sha1);
++
++   struct mesa_sha1 ctx;
++   _mesa_sha1_init(&ctx);
++   _mesa_sha1_update(&ctx, base_sha1, sizeof(base_sha1));
++   const uint8_t null_ubo = rs.null_uniform_buffer_descriptor;
++   const uint8_t null_ssbo = rs.null_storage_buffer_descriptor;
++   _mesa_sha1_update(&ctx, &null_ubo, sizeof(null_ubo));
++   _mesa_sha1_update(&ctx, &null_ssbo, sizeof(null_ssbo));
++   _mesa_sha1_final(&ctx, sha1_out);
++}
++
++static void
++nvk_rt_hash_pipeline_key(const struct nvk_rt_pipeline *pipeline,
++                         const VkRayTracingPipelineCreateInfoKHR *create_info,
++                         VkPipelineCreateFlags2KHR flags,
++                         struct nvk_rt_shader_cache_key *key_out)
++{
++   struct nvk_device *dev = pipeline->device;
++   struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   struct mesa_sha1 ctx;
++
++   _mesa_sha1_init(&ctx);
++
++   _mesa_sha1_update(&ctx, pdev->vk.properties.pipelineCacheUUID,
++                     sizeof(pdev->vk.properties.pipelineCacheUUID));
++   _mesa_sha1_update(&ctx, &pdev->vk.properties.shaderBinaryVersion,
++                     sizeof(pdev->vk.properties.shaderBinaryVersion));
++
++   const VkPipelineCreateFlags2KHR relevant_flags =
++      flags & (VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR |
++               VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR |
++               VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR);
++   _mesa_sha1_update(&ctx, &relevant_flags, sizeof(relevant_flags));
++
++   const uint32_t max_recursion = create_info->maxPipelineRayRecursionDepth;
++   _mesa_sha1_update(&ctx, &max_recursion, sizeof(max_recursion));
++
++   const struct vk_pipeline_layout *layout = pipeline->layout;
++   _mesa_sha1_update(&ctx, &layout->set_count, sizeof(layout->set_count));
++   for (uint32_t i = 0; i < layout->set_count; i++) {
++      const uint8_t present = layout->set_layouts[i] != NULL;
++      _mesa_sha1_update(&ctx, &present, sizeof(present));
++      if (present) {
++         _mesa_sha1_update(&ctx, layout->set_layouts[i]->blake3,
++                           sizeof(layout->set_layouts[i]->blake3));
++      }
++   }
++
++   _mesa_sha1_update(&ctx, &pipeline->rt.stage_count,
++                     sizeof(pipeline->rt.stage_count));
++   for (uint32_t i = 0; i < create_info->stageCount; i++) {
++      uint8_t stage_sha1[SHA1_DIGEST_LENGTH];
++      nvk_rt_hash_stage(dev, flags, create_info->pNext,
++                        create_info->pStages + i, stage_sha1);
++      _mesa_sha1_update(&ctx, stage_sha1, sizeof(stage_sha1));
++   }
++   if (create_info->pLibraryInfo) {
++      for (uint32_t i = 0; i < create_info->pLibraryInfo->libraryCount; i++) {
++         VK_FROM_HANDLE(vk_pipeline, vk_library,
++                        create_info->pLibraryInfo->pLibraries[i]);
++         struct nvk_rt_pipeline *library =
++            container_of(vk_library, struct nvk_rt_pipeline, base);
++         for (uint32_t j = 0; j < library->rt.stage_count; j++) {
++            _mesa_sha1_update(&ctx, library->rt.stages[j]->sha1,
++                              sizeof(library->rt.stages[j]->sha1));
++         }
++      }
++   }
++
++   _mesa_sha1_update(&ctx, &pipeline->rt.group_count,
++                     sizeof(pipeline->rt.group_count));
++   for (uint32_t i = 0; i < pipeline->rt.group_count; i++) {
++      const struct nvk_rt_group *g = pipeline->rt.groups + i;
++      _mesa_sha1_update(&ctx, &g->handle.index, sizeof(g->handle.index));
++      _mesa_sha1_update(&ctx, &g->recursive_index, sizeof(g->recursive_index));
++      _mesa_sha1_update(&ctx, &g->ahit_index, sizeof(g->ahit_index));
++      _mesa_sha1_update(&ctx, &g->isec_index, sizeof(g->isec_index));
++   }
++
++   key_out->magic = NVK_RT_SHADER_CACHE_KEY_MAGIC;
++   _mesa_sha1_final(&ctx, key_out->sha1);
++}
++
 +/* Group handle values: unique per process, never 0 (an unset SBT entry). */
 +static uint32_t nvk_rt_group_handle_alloc;
 +
@@ -4534,6 +4728,15 @@ index 0000000..3309527
 +nvk_rt_init_ray_tracing_groups(struct nvk_rt_pipeline *pipeline,
 +                            const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
++   /* Self-contained pipelines assign deterministic 1-based handles so
++    * identical pipelines hit the cache across creations and processes.
++    * Libraries and pipelines linking them keep globally unique handles.
++    */
++   const bool local_handles =
++      !(pipeline->base.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
++      (create_info->pLibraryInfo == NULL ||
++       create_info->pLibraryInfo->libraryCount == 0);
++
 +   uint32_t i = 0;
 +   for (; i < create_info->groupCount; i++) {
 +      const VkRayTracingShaderGroupCreateInfoKHR *group_info = create_info->pGroups + i;
@@ -4572,7 +4775,8 @@ index 0000000..3309527
 +         unreachable("Unimplemented VkRayTracingShaderGroupTypeKHR");
 +      }
 +
-+      dst->handle.index = p_atomic_inc_return(&nvk_rt_group_handle_alloc);
++      dst->handle.index = local_handles ? (i + 1) :
++                          p_atomic_inc_return(&nvk_rt_group_handle_alloc);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -4752,6 +4956,9 @@ index 0000000..3309527
 +         ralloc_free(nir);
 +         return result;
 +      }
++      nvk_rt_hash_stage(pipeline->device, pipeline->base.flags,
++                        create_info->pNext, create_info->pStages + i,
++                        pipeline->rt.stages[i]->sha1);
 +   }
 +
 +   if (!create_info->pLibraryInfo)
@@ -5705,8 +5912,9 @@ index 0000000..3309527
 +
 +static VkResult
 +nvk_rt_compile_ray_tracing_pipeline(struct nvk_rt_pipeline *pipeline,
-+                                    const VkRayTracingPipelineCreateInfoKHR *create_info,
-+                                    const VkAllocationCallbacks *alloc)
++                                    struct vk_pipeline_cache *cache,
++                                    const struct nvk_rt_shader_cache_key *cache_key,
++                                    const VkRayTracingPipelineCreateInfoKHR *create_info)
 +{
 +   struct nvk_device *dev = pipeline->device;
 +   struct nvk_physical_device *pdev = nvk_device_physical(dev);
@@ -5808,8 +6016,7 @@ index 0000000..3309527
 +      MAX2(0, (int)create_info->maxPipelineRayRecursionDepth - 1) * MAX2(compiler.chit_size, compiler.miss_size) +
 +      NVK_RT_CALLABLE_LEVELS * compiler.callable_size;
 +
-+   if (pipeline->layout == NULL)
-+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++   assert(pipeline->layout != NULL);
 +
 +   const VkPushConstantRange push_range = {
 +      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -5829,10 +6036,17 @@ index 0000000..3309527
 +   };
 +
 +   struct vk_shader *shader = NULL;
-+   VkResult result = nvk_compile_shader(dev, &info, NULL, alloc, &shader);
++   VkResult result = nvk_compile_shader(dev, &info, NULL, &dev->vk.alloc, &shader);
 +   if (result != VK_SUCCESS)
 +      return result;
 +
++   nvk_rt_shader_init_cache_obj(&dev->vk, shader, cache_key, sizeof(*cache_key));
++
++   struct vk_pipeline_cache_object *cache_obj = &shader->pipeline.cache_obj;
++   if (cache != NULL)
++      cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
++
++   shader = container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
 +   pipeline->shader = container_of(shader, struct nvk_shader, vk);
 +   return VK_SUCCESS;
 +}
@@ -5853,7 +6067,7 @@ index 0000000..3309527
 +   free(pipeline->rt.groups);
 +
 +   if (pipeline->shader)
-+      vk_shader_destroy(vk_dev, &pipeline->shader->vk, alloc);
++      vk_pipeline_cache_object_unref(vk_dev, &pipeline->shader->vk.pipeline.cache_obj);
 +
 +   if (pipeline->layout)
 +      vk_pipeline_layout_unref(vk_dev, pipeline->layout);
@@ -5956,6 +6170,7 @@ index 0000000..3309527
 +
 +static VkResult
 +nvk_rt_create_ray_tracing_pipeline(struct nvk_device *dev,
++                                   struct vk_pipeline_cache *cache,
 +                                   const VkAllocationCallbacks *allocator,
 +                                   const VkRayTracingPipelineCreateInfoKHR *create_info,
 +                                   VkPipeline *out_pipeline)
@@ -5994,9 +6209,47 @@ index 0000000..3309527
 +      }
 +   }
 +
-+   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   const bool is_library = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
++
 +   pipeline->rt.groups = calloc(MAX2(pipeline->rt.group_count, 1), sizeof(struct nvk_rt_group));
-+   if (!pipeline->rt.stages || !pipeline->rt.groups) {
++   if (!pipeline->rt.groups) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail;
++   }
++
++   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
++
++   struct nvk_rt_shader_cache_key cache_key = {0};
++   if (!is_library) {
++      if (pipeline->layout == NULL) {
++         result = vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
++         goto fail;
++      }
++
++      nvk_rt_hash_pipeline_key(pipeline, create_info, flags, &cache_key);
++      if (cache != NULL) {
++         bool cache_hit = false;
++         struct vk_pipeline_cache_object *cache_obj =
++            vk_pipeline_cache_lookup_object(cache, &cache_key, sizeof(cache_key),
++                                            &nvk_rt_shader_cache_ops, &cache_hit);
++         if (cache_obj != NULL) {
++            struct vk_shader *vk_shader =
++               container_of(cache_obj, struct vk_shader, pipeline.cache_obj);
++            pipeline->shader = container_of(vk_shader, struct nvk_shader, vk);
++            pipeline->rt.stage_count = 0;
++            *out_pipeline = vk_pipeline_to_handle(&pipeline->base);
++            return VK_SUCCESS;
++         }
++      }
++
++      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
++         result = VK_PIPELINE_COMPILE_REQUIRED;
++         goto fail;
++      }
++   }
++
++   pipeline->rt.stages = calloc(MAX2(pipeline->rt.stage_count, 1), sizeof(struct nvk_rt_pipeline_nir *));
++   if (!pipeline->rt.stages) {
 +      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 +      goto fail;
 +   }
@@ -6005,11 +6258,9 @@ index 0000000..3309527
 +   if (result != VK_SUCCESS)
 +      goto fail;
 +
-+   nvk_rt_init_ray_tracing_groups(pipeline, create_info);
-+
-+   if (!(flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
-+      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, create_info,
-+                                                   allocator != NULL ? allocator : &dev->vk.alloc);
++   if (!is_library) {
++      result = nvk_rt_compile_ray_tracing_pipeline(pipeline, cache, &cache_key,
++                                                   create_info);
 +      if (result != VK_SUCCESS)
 +         goto fail;
 +   }
@@ -6034,12 +6285,16 @@ index 0000000..3309527
 +   VkPipeline *pPipelines)
 +{
 +   VK_FROM_HANDLE(nvk_device, dev, _device);
++   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
 +   VkResult result = VK_SUCCESS;
++
++   if (cache == NULL && dev->vk.mem_cache != NULL)
++      cache = dev->vk.mem_cache;
 +
 +   uint32_t i = 0;
 +   for (; i < createInfoCount; i++) {
 +      VkResult tmp_result = nvk_rt_create_ray_tracing_pipeline(
-+         dev, pAllocator, pCreateInfos + i, pPipelines + i);
++         dev, cache, pAllocator, pCreateInfos + i, pPipelines + i);
 +
 +      if (tmp_result != VK_SUCCESS) {
 +         result = tmp_result;
@@ -6169,10 +6424,10 @@ index 0000000..3309527
 +}
 diff --git a/src/nouveau/vulkan/nvk_rt_pipeline.h b/src/nouveau/vulkan/nvk_rt_pipeline.h
 new file mode 100644
-index 0000000..a50b8e1
+index 0000000..f2dfc54
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_rt_pipeline.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,99 @@
 +/*
 + * Copyright © 2024 Valve Corporation
 + * Copyright © 2026 SexOS contributors
@@ -6186,6 +6441,7 @@ index 0000000..a50b8e1
 +#include "vk_pipeline.h"
 +
 +#include "nir.h"
++#include "util/mesa-sha1.h"
 +#include "util/u_atomic.h"
 +
 +/* VK_KHR_ray_tracing_pipeline, in software on top of the ray query BVH
@@ -6222,6 +6478,7 @@ index 0000000..a50b8e1
 +struct nvk_rt_pipeline_nir {
 +   int ref;
 +   nir_shader *nir;
++   uint8_t sha1[SHA1_DIGEST_LENGTH];
 +};
 +
 +static inline struct nvk_rt_pipeline_nir *
@@ -6344,10 +6601,10 @@ index ea5b0ef..1e098ae 100644
  nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
                         const VkAllocationCallbacks *alloc,
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
-index deaecb7..5b0be74 100644
+index deaecb7..84a8882 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
 +++ b/src/nouveau/vulkan/nvk_wsi.c
-@@ -7,6 +7,12 @@
+@@ -7,6 +7,14 @@
  #include "nvkmd/nvkmd.h"
  #include "wsi_common.h"
  
@@ -6355,12 +6612,14 @@ index deaecb7..5b0be74 100644
 +#include "vk_alloc.h"
 +#include "vk_util.h"
 +#include "vulkan/wsi/wsi_common_private.h"
++#include "nvk_device_memory.h"
++#include "nvkmd/sexos/nvkmd_sexos.h"
 +#endif
 +
  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
  {
-@@ -14,6 +20,448 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -14,6 +22,464 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
     return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
  }
  
@@ -6768,6 +7027,22 @@ index deaecb7..5b0be74 100644
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +   }
 +
++   /* Name each image's GPU memory to Display, so the desktop compositor can
++    * read the frame straight from it and the CPU copy at present is skipped.
++    * The bytes are the ones cpu_map shows (the blit buffer when there is one).
++    * An image that can't be named keeps the CPU copy. */
++   for (uint32_t i = 0; i < num_images; i++) {
++      struct wsi_image *img = &chain->images[i];
++      VkDeviceMemory vk_mem =
++         img->blit.memory != VK_NULL_HANDLE ? img->blit.memory : img->memory;
++      VK_FROM_HANDLE(nvk_device_memory, mem, vk_mem);
++      uint64_t bytes = (uint64_t)img->row_pitches[0] * pCreateInfo->imageExtent.height;
++      uint64_t object = 0, object_offset = 0;
++      if (mem != NULL && mem->mem != NULL &&
++          nvkmd_sexos_mem_object(mem->mem, 0, bytes, &object, &object_offset))
++         sexos_nvk_wsi_set_image_object(&chain->wsi_sc, i, object, object_offset);
++   }
++
 +   *swapchain_out = &chain->base;
 +   return VK_SUCCESS;
 +}
@@ -6809,7 +7084,7 @@ index deaecb7..5b0be74 100644
  VkResult
  nvk_init_wsi(struct nvk_physical_device *pdev)
  {
-@@ -31,7 +479,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
+@@ -31,7 +497,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
     if (result != VK_SUCCESS)
        return result;
  
@@ -6839,7 +7114,7 @@ index deaecb7..5b0be74 100644
     pdev->wsi_device.supports_modifiers =
        pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
  
-@@ -44,5 +514,12 @@ void
+@@ -44,5 +532,12 @@ void
  nvk_finish_wsi(struct nvk_physical_device *pdev)
  {
     pdev->vk.wsi_device = NULL;

@@ -77,14 +77,18 @@ pub fn apply_irot(src: &[u32], w: usize, h: usize, irot: u8) -> Result<(usize, u
     }
 
     let (ow, oh) = if mode == 1 || mode == 3 { (h, w) } else { (w, h) };
-    let mut out = alloc_pixels(ow * oh)?;
+    let count = ow.checked_mul(oh).ok_or(Error::TooLarge)?;
+    if src.len() < count {
+        return Err(Error::CorruptData);
+    }
+    let mut out = alloc_pixels(count)?;
 
     for y in 0..h {
         for x in 0..w {
             let (nx, ny) = match mode {
-                1 => (y, ow - 1 - x),             // 90° CCW
-                2 => (w - 1 - x, h - 1 - y),       // 180°
-                _ => (oh - 1 - y, x),             // 270° CCW (90° CW)
+                1 => (y, oh - 1 - x),             // 90° CCW (ow=h, oh=w)
+                2 => (w - 1 - x, h - 1 - y),      // 180°
+                _ => (ow - 1 - y, x),             // 270° CCW / 90° CW (ow=h, oh=w)
             };
             out[ny * ow + nx] = src[y * w + x];
         }
@@ -110,5 +114,28 @@ pub fn apply_imir(pixels: &mut [u32], w: usize, h: usize, axis: u8) {
                 pixels.swap(top_start + x, bot_start + x);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_irot;
+
+    #[test]
+    fn apply_irot_non_square_90_and_270_no_oob() {
+        // 3x2 (w > h): row0=[1,2,3], row1=[4,5,6]
+        let src = [1, 2, 3, 4, 5, 6];
+        // 90° CCW -> 2x3: col0 becomes bottom->top: [[3,6],[2,5],[1,4]]
+        let (ow, oh, rot1) = apply_irot(&src, 3, 2, 1).unwrap();
+        assert_eq!((ow, oh), (2, 3));
+        assert_eq!(rot1, [3, 6, 2, 5, 1, 4]);
+        // 270° CCW (90° CW) -> 2x3: [[4,1],[5,2],[6,3]]
+        let (ow3, oh3, rot3) = apply_irot(&src, 3, 2, 3).unwrap();
+        assert_eq!((ow3, oh3), (2, 3));
+        assert_eq!(rot3, [4, 1, 5, 2, 6, 3]);
+        // 90° CCW then 270° CCW restores original (also tests h > w input)
+        let (rw, rh, back) = apply_irot(&rot1, ow, oh, 3).unwrap();
+        assert_eq!((rw, rh), (3, 2));
+        assert_eq!(back, src);
     }
 }

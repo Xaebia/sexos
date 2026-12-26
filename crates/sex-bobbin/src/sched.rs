@@ -11,13 +11,13 @@
 //!
 //! Instructions are not reordered yet (V3 step 2).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::sm86::{Ctl, Instr, Op, OpR, PT, RZ};
+use crate::sm86::{Ctl, Instr, Op, OpR, Pred, PT, RZ};
 
 /// Cycles until a fixed-latency result may be read by most instructions: the slowest
 /// pair in NVIDIA's Ampere table, as Mesa publishes it (NAK sm80_instr_latencies.rs,
@@ -55,7 +55,7 @@ enum Writer {
 
 fn writer(op: &Op) -> Writer {
     match op {
-        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } => Writer::Fp32,
+        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fswzadd { .. } => Writer::Fp32,
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => Writer::Mma,
         _ => Writer::Other,
     }
@@ -93,7 +93,7 @@ const RD_SBS: [u8; 2] = [4, 5];
 const ALL_SBS: u8 = 0x3f;
 
 fn is_control(op: &Op) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bsync { .. } | OpR::BarSync) || is_fence(op)
+    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync) || is_fence(op)
 }
 
 fn is_fence<R>(op: &OpR<R>) -> bool {
@@ -117,8 +117,8 @@ fn min_stall(op: &Op) -> u8 {
 struct Uses {
     reads: Vec<u8>,
     writes: Vec<u8>,
-    pred_reads: Vec<u8>,
-    pred_writes: Vec<u8>,
+    pred_reads: Vec<Pred>,
+    pred_writes: Vec<Pred>,
 }
 
 fn uses(i: &Instr) -> Uses {
@@ -131,6 +131,10 @@ fn uses(i: &Instr) -> Uses {
             if def { u.writes.push(r + k) } else { u.reads.push(r + k) }
         }
     });
+    // The results have to have landed.
+    if let OpR::ExitWith { results } = i.op {
+        u.reads.extend(0..results);
+    }
     if i.pred != PT {
         u.pred_reads.push(i.pred);
     }
@@ -441,7 +445,7 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
         }
         let mut next = Vec::new();
         match i.op {
-            OpR::Exit if i.pred == PT => {}
+            OpR::Exit | OpR::ExitWith { .. } if i.pred == PT => {}
             OpR::Bra { rel } => {
                 next.push((j as i64 + 1 + rel / 16) as usize);
                 if i.pred != PT {
@@ -470,17 +474,21 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
     Ok(())
 }
 
+/// Cycles a load from global memory is taken to need unless a [`Tuning`](crate::Tuning)
+/// says otherwise.
+pub const LOAD_LATENCY: u32 = 300;
+
 /// Expected cycles until a result can be used, for ordering only (the stalls and
 /// scoreboards [`schedule`] sets are what make the code correct).
-fn expected_latency<R: Copy>(op: &OpR<R>) -> u32 {
+fn expected_latency<R: Copy>(op: &OpR<R>, load: u32) -> u32 {
     match op {
-        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Tex { .. } | OpR::Suld { .. } => 300,
+        OpR::Ldg { .. } | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Tex { .. } | OpR::Suld { .. } | OpR::Suatom { .. } => load,
         OpR::Ldl { .. } => 100,
         OpR::Atoms { .. } | OpR::AtomsCas { .. } => 30,
         OpR::Lds { .. } | OpR::ShflBfly { .. } | OpR::Shfl { .. } => 30,
         OpR::Hmma16816 { .. } | OpR::Imma16832 { .. } => 24,
         o if o.variable_latency() => 20,
-        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } => 4,
+        OpR::Fadd { .. } | OpR::Fmul { .. } | OpR::Ffma { .. } | OpR::Fswzadd { .. } => 4,
         // HADD2.F32 / F2FP.F16.F32: ptxas leaves 6 cycles before the first use.
         OpR::ImadWide { .. }
         | OpR::ImadWideCb { .. }
@@ -498,7 +506,10 @@ fn pinned(i: &Instr) -> bool {
 
 /// Control flow, convergence and barriers never move.
 pub fn pinned_op<R>(op: &OpR<R>) -> bool {
-    matches!(op, OpR::Bra { .. } | OpR::Exit | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::BarSync) || is_fence(op)
+    matches!(
+        op,
+        OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::MovOut { .. } | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync
+    ) || is_fence(op)
 }
 
 /// Global (0) or shared (1) memory, and whether the op writes it.
@@ -514,7 +525,7 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
         OpR::Stl { .. } => Some((2, true)),
         // Image texels may also be a buffer's bytes: one order for all of global memory.
         OpR::Tex { .. } | OpR::Suld { .. } => Some((0, false)),
-        OpR::Sust { .. } => Some((0, true)),
+        OpR::Sust { .. } | OpR::Suatom { .. } => Some((0, true)),
         _ => None,
     }
 }
@@ -524,7 +535,7 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
 /// cycles a dependent chain would stall. Register, predicate and memory order is kept
 /// (physical registers, after allocation). Block boundaries and branches stay put, so
 /// branch offsets do not change.
-pub fn reorder(code: Vec<Instr>) -> Vec<Instr> {
+pub fn reorder(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
     let targets = labels(&code);
     let mut out = Vec::with_capacity(code.len());
     let mut start = 0;
@@ -538,13 +549,13 @@ pub fn reorder(code: Vec<Instr>) -> Vec<Instr> {
         while end < code.len() && !pinned(&code[end]) && !targets.contains(&end) {
             end += 1;
         }
-        out.extend(reorder_block(&code[start..end]));
+        out.extend(reorder_block(&code[start..end], load_latency));
         start = end;
     }
     out
 }
 
-fn reorder_block(b: &[Instr]) -> Vec<Instr> {
+fn reorder_block(b: &[Instr], load_latency: u32) -> Vec<Instr> {
     let g: Vec<Node> = b
         .iter()
         .map(|i| {
@@ -556,7 +567,7 @@ fn reorder_block(b: &[Instr]) -> Vec<Instr> {
                 pred_writes: u.pred_writes.iter().map(|&p| p as u64).collect(),
                 predicated: i.pred != PT,
                 mem: memory(&i.op),
-                lat: expected_latency(&i.op),
+                lat: expected_latency(&i.op, load_latency),
             }
         })
         .collect();
@@ -576,17 +587,35 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new<R: Copy>(op: &OpR<R>) -> Node {
-        Node { reads: Vec::new(), writes: Vec::new(), pred_reads: Vec::new(), pred_writes: Vec::new(), predicated: false, mem: memory(op), lat: expected_latency(op) }
+    pub fn new<R: Copy>(op: &OpR<R>, load_latency: u32) -> Node {
+        Node { reads: Vec::new(), writes: Vec::new(), pred_reads: Vec::new(), pred_writes: Vec::new(), predicated: false, mem: memory(op), lat: expected_latency(op, load_latency) }
     }
 }
 
-/// The issue order for one basic block (a permutation of `0..g.len()`).
-pub fn order(g: &[Node]) -> Vec<usize> {
-    let n = g.len();
-    if n < 2 {
-        return (0..n).collect();
+/// Ampere QMD register count for `high` registers (`R0..R(high-1)` used). Like ptxas
+/// (its "Used N registers" is highest `Rn + 3` on sm_70+: `-maxrregcount 48` gives
+/// `R45` at most), the count names two registers past the last one used; Ampere
+/// allocates in steps of 8, between 16 and 255.
+pub(crate) fn reg_count_for_high(high: usize) -> u32 {
+    (((high as u32).max(1) + 2 + 7) & !7).clamp(16, 255)
+}
+
+/// Computes the Ampere QMD register count directly from emitted instructions so no
+/// emitter can drift out of sync with the hardware `+2` padding invariant.
+pub fn reg_count(code: &[Instr]) -> u32 {
+    let mut high = 0usize;
+    for i in code {
+        i.op.regs(&mut |r, _, w| {
+            if r != RZ {
+                high = high.max(r as usize + w as usize);
+            }
+        });
     }
+    reg_count_for_high(high)
+}
+
+fn build_dag(g: &[Node]) -> (Vec<Vec<(usize, u32)>>, Vec<usize>, Vec<u32>) {
+    let n = g.len();
     // succ[i]: (j, cycles j must wait after i issues).
     let mut succ: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
     let mut preds = vec![0usize; n];
@@ -622,6 +651,16 @@ pub fn order(g: &[Node]) -> Vec<usize> {
     for i in (0..n).rev() {
         height[i] = succ[i].iter().map(|&(j, l)| l + height[j]).max().unwrap_or(0) + 1;
     }
+    (succ, preds, height)
+}
+
+/// The issue order for one basic block (a permutation of `0..g.len()`).
+pub fn order(g: &[Node]) -> Vec<usize> {
+    let n = g.len();
+    if n < 2 {
+        return (0..n).collect();
+    }
+    let (succ, mut preds, height) = build_dag(g);
     let mut earliest = vec![0u32; n];
     let mut done = vec![false; n];
     let mut out = Vec::with_capacity(n);
@@ -638,6 +677,155 @@ pub fn order(g: &[Node]) -> Vec<usize> {
         t = t.max(earliest[pick]) + 1;
         done[pick] = true;
         out.push(pick);
+        for &(j, l) in &succ[pick] {
+            preds[j] -= 1;
+            earliest[j] = earliest[j].max(t - 1 + l);
+        }
+    }
+    out
+}
+
+/// Pressure-aware issue order for one basic block before register/predicate allocation.
+/// Uses the same dependence DAG and latency heights as [`order`], but tracks live
+/// registers and predicates (including values live-out of or live-through the block):
+/// avoids pushing live predicates past `pred_limit` (preventing `demote_pred` bloat)
+/// and, once live registers reach `reg_limit`, prefers pressure-neutral/reducing work
+/// in source order instead of pulling unrelated ops forward across load waits.
+pub fn order_pressured(
+    g: &[Node],
+    reg_limit: usize,
+    pred_limit: usize,
+    live_through_r: usize,
+    live_through_p: usize,
+    live_out_r: &[u64],
+    live_out_p: &[u64],
+) -> Vec<usize> {
+    let n = g.len();
+    if n < 2 {
+        return (0..n).collect();
+    }
+    let (succ, mut preds, height) = build_dag(g);
+    let mut rem_r: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut rem_p: BTreeMap<u64, usize> = BTreeMap::new();
+    for &r in live_out_r {
+        *rem_r.entry(r).or_insert(0) += 1;
+    }
+    for &p in live_out_p {
+        *rem_p.entry(p).or_insert(0) += 1;
+    }
+    for nd in g {
+        for &r in &nd.reads {
+            *rem_r.entry(r).or_insert(0) += 1;
+        }
+        for &p in &nd.pred_reads {
+            *rem_p.entry(p).or_insert(0) += 1;
+        }
+    }
+    // Live entering the block: read here (or live-out) before being written here.
+    let (mut written_r, mut written_p) = (BTreeSet::new(), BTreeSet::new());
+    let (mut cur_r, mut cur_p) = (BTreeSet::new(), BTreeSet::new());
+    for nd in g {
+        for &r in &nd.reads {
+            if !written_r.contains(&r) {
+                cur_r.insert(r);
+            }
+        }
+        for &p in &nd.pred_reads {
+            if !written_p.contains(&p) {
+                cur_p.insert(p);
+            }
+        }
+        for &r in &nd.writes {
+            written_r.insert(r);
+        }
+        for &p in &nd.pred_writes {
+            written_p.insert(p);
+        }
+    }
+    for &r in live_out_r {
+        if !written_r.contains(&r) {
+            cur_r.insert(r);
+        }
+    }
+    for &p in live_out_p {
+        if !written_p.contains(&p) {
+            cur_p.insert(p);
+        }
+    }
+    let delta = |i: usize, cur_r: &BTreeSet<u64>, cur_p: &BTreeSet<u64>, rem_r: &BTreeMap<u64, usize>, rem_p: &BTreeMap<u64, usize>| -> (i32, i32) {
+        let nd = &g[i];
+        let step = |reads: &[u64], writes: &[u64], cur: &BTreeSet<u64>, rem: &BTreeMap<u64, usize>| -> i32 {
+            let mut kill = BTreeSet::new();
+            for &x in reads {
+                let cnt = reads.iter().filter(|&&y| y == x).count();
+                if rem.get(&x).copied().unwrap_or(0) == cnt && cur.contains(&x) {
+                    kill.insert(x);
+                }
+            }
+            let mut add = BTreeSet::new();
+            for &x in writes {
+                if (!cur.contains(&x) || kill.contains(&x)) && rem.get(&x).copied().unwrap_or(0) > 0 {
+                    add.insert(x);
+                }
+            }
+            add.len() as i32 - kill.len() as i32
+        };
+        (
+            step(&nd.reads, &nd.writes, cur_r, rem_r),
+            step(&nd.pred_reads, &nd.pred_writes, cur_p, rem_p),
+        )
+    };
+    let mut earliest = vec![0u32; n];
+    let mut done = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    let mut t = 0u32;
+    while out.len() < n {
+        let tot_r = cur_r.len() + live_through_r;
+        let tot_p = cur_p.len() + live_through_p;
+        let pick = (0..n)
+            .filter(|&i| !done[i] && preds[i] == 0)
+            .min_by_key(|&i| {
+                let (dr, dp) = delta(i, &cur_r, &cur_p, &rem_r, &rem_p);
+                let p_over = dp > 0 && tot_p as i32 + dp > pred_limit as i32;
+                let r_over = dr > 0 && tot_r as i32 + dr > reg_limit as i32;
+                let wait = earliest[i] > t;
+                if tot_r >= reg_limit || r_over || p_over {
+                    (p_over, r_over, dr.max(0), dr, dp, wait, core::cmp::Reverse(0u32), i as u32, i)
+                } else {
+                    (false, false, 0, 0, 0, wait, core::cmp::Reverse(height[i]), earliest[i], i)
+                }
+            })
+            .unwrap();
+        t = t.max(earliest[pick]) + 1;
+        done[pick] = true;
+        out.push(pick);
+        let nd = &g[pick];
+        for &r in &nd.reads {
+            if let Some(c) = rem_r.get_mut(&r) {
+                *c -= 1;
+                if *c == 0 {
+                    cur_r.remove(&r);
+                }
+            }
+        }
+        for &p in &nd.pred_reads {
+            if let Some(c) = rem_p.get_mut(&p) {
+                *c -= 1;
+                if *c == 0 {
+                    cur_p.remove(&p);
+                }
+            }
+        }
+        for &r in &nd.writes {
+            if rem_r.get(&r).copied().unwrap_or(0) > 0 {
+                cur_r.insert(r);
+            }
+        }
+        for &p in &nd.pred_writes {
+            if rem_p.get(&p).copied().unwrap_or(0) > 0 {
+                cur_p.insert(p);
+            }
+        }
         for &(j, l) in &succ[pick] {
             preds[j] -= 1;
             earliest[j] = earliest[j].max(t - 1 + l);

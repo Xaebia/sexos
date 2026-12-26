@@ -40,9 +40,13 @@ kinds 11-16 (Drive, Keys, Text, Point, Button, Scroll; Text carries its length i
 bits 24-31 of word 0). No syscalls, no kernel change.
 
 Host tests: tests/remote_input.rs (in service_custody_host_gate.sh),
-tests/console_remote.rs, scripts/tests/test_tether_host.py. x17 proof owed: focus
-Assuit, `keys ctrl+t` and `keys f7` act, `type` lands text, `click` focuses a window,
-`shot` pulls a PNG, and locking the screen removes TH and refuses further keys.
+tests/console_remote.rs, scripts/tests/test_tether_host.py.
+
+x17 proof, 2026-12-24 (v641, PR 1097's work carried to today's master): in the browser
+`keys ctrl+t`, `type URL --enter`, `keys ctrl+w` and `keys ctrl+l` acted on the focused
+window, and `shot` pulled a 1920x1080 PNG (6 MB, about 5 minutes over the tether).
+In Sexport `click` changed the page and opened a game. Locking the screen was not
+tried in this run.
 
 Not yet: the Tether GUI app's `input_inject` RPC still answers `not_yet_wired` (its
 console lines can run `silk ...`, but the hands follow Spindle's own tether).

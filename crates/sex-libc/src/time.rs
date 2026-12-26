@@ -11,8 +11,13 @@ pub fn set_clock(clock: fn() -> (i64, u64)) {
     unsafe { WALL = Some(clock) };
 }
 
-/// Sets the clock only if the program set none.
+/// Sets the clock only if the program set none. Does nothing in a sex-std program, whose
+/// real clock is already the default: a library's fallback clock (sex-media's, written
+/// for no_std apps) must not replace it, or every C timer already set stops firing.
 pub fn set_clock_default(clock: fn() -> (i64, u64)) {
+    #[cfg(target_os = "hermit")]
+    { let _ = clock; }
+    #[cfg(not(target_os = "hermit"))]
     unsafe { if (*core::ptr::addr_of!(WALL)).is_none() { WALL = Some(clock) } };
 }
 
@@ -284,12 +289,67 @@ pub unsafe extern "C" fn localtime(t: *const i64) -> *mut tm {
     unsafe { localtime_r(t, core::ptr::addr_of_mut!(SHARED_TM)) }
 }
 
+/// `asctime_r`: "Thu Jan  1 00:00:00 1970\n" into a 26-byte buffer.
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn asctime_r(t: *const tm, buf: *mut c_char) -> *mut c_char {
+    const DAYS: [&[u8; 3]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+    const MONTHS: [&[u8; 3]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
+    let t = unsafe { &*t };
+    let year = t.tm_year as i64 + 1900;
+    if !(0..=9999).contains(&year) { crate::set_errno(75); return core::ptr::null_mut(); } // EOVERFLOW
+    let mut out = [0u8; 26];
+    out[..3].copy_from_slice(DAYS[t.tm_wday.rem_euclid(7) as usize]);
+    out[3] = b' ';
+    out[4..7].copy_from_slice(MONTHS[t.tm_mon.rem_euclid(12) as usize]);
+    let two = |v: c_int, pad: u8| { let v = v.clamp(0, 99) as u8; [if v < 10 { pad } else { b'0' + v / 10 }, b'0' + v % 10] };
+    out[7] = b' ';
+    out[8..10].copy_from_slice(&two(t.tm_mday, b' '));
+    out[10] = b' ';
+    out[11..13].copy_from_slice(&two(t.tm_hour, b'0'));
+    out[13] = b':';
+    out[14..16].copy_from_slice(&two(t.tm_min, b'0'));
+    out[16] = b':';
+    out[17..19].copy_from_slice(&two(t.tm_sec, b'0'));
+    out[19] = b' ';
+    for (i, d) in [1000, 100, 10, 1].iter().enumerate() { out[20 + i] = b'0' + (year / d % 10) as u8; }
+    out[24] = b'\n';
+    unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), buf.cast::<u8>(), 26) };
+    buf
+}
+
+static mut ASC: [c_char; 26] = [0; 26];
+
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn asctime(t: *const tm) -> *mut c_char {
+    unsafe { asctime_r(t, core::ptr::addr_of_mut!(ASC).cast()) }
+}
+
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn ctime_r(t: *const i64, buf: *mut c_char) -> *mut c_char {
+    let mut parts = civil(0);
+    if unsafe { localtime_r(t, &mut parts) }.is_null() { return core::ptr::null_mut(); }
+    unsafe { asctime_r(&parts, buf) }
+}
+
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn ctime(t: *const i64) -> *mut c_char {
+    unsafe { ctime_r(t, core::ptr::addr_of_mut!(ASC).cast()) }
+}
+
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub extern "C" fn difftime(end: i64, start: i64) -> f64 { (end - start) as f64 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn asctime_format() {
+        let mut buf = [0 as c_char; 26];
+        let t = civil(1_778_242_000);
+        unsafe { asctime_r(&t, buf.as_mut_ptr()) };
+        let text: alloc::vec::Vec<u8> = buf[..25].iter().map(|&c| c as u8).collect();
+        assert_eq!(&text, b"Fri May  8 12:06:40 2026\n");
+    }
     #[test]
     fn civil_round_trip() {
         let t = civil(1_778_242_000); // 2026-05-08

@@ -5,6 +5,7 @@
 #include "sexos_nvk_pdx.h"
 
 #include "device_info_v2.h"
+#include "sexos_nvk_late.h"
 #include "sexos_nvk_platform.h"
 #include "sexos_nvk_wire.h"
 
@@ -247,6 +248,7 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
          }
          if (waited * UINT64_C(1000000) >= timeout_ns)
             return SEXOS_NVK_WAIT_TIMEOUT;
+         sexos_nvk_late_pump();
          sexos_nvk_platform_yield();
       }
    }

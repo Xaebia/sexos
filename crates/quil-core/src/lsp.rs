@@ -828,11 +828,16 @@ impl<'a> JsonParser<'a> {
             } else {
                 let start = self.pos - 1;
                 let width = match b {
-                    0xC0..=0xDF => 2,
+                    0xC2..=0xDF => 2,
                     0xE0..=0xEF => 3,
-                    _ => 4,
+                    0xF0..=0xF4 => 4,
+                    _ => 1,
                 };
-                let end = (start + width).min(self.bytes.len());
+                let max_end = (start + width).min(self.bytes.len());
+                let mut end = start + 1;
+                while end < max_end && (self.bytes[end] & 0xC0) == 0x80 {
+                    end += 1;
+                }
                 if let Ok(s) = core::str::from_utf8(&self.bytes[start..end]) {
                     out.push_str(s);
                 } else {
@@ -1213,5 +1218,17 @@ mod tests {
         }
         let ambiguous = "fn helper() {}\nfn helper() {}\nhelper();";
         assert_eq!(hover(ambiguous, "rust", ambiguous.len() - 4), None);
+    }
+
+    #[test]
+    fn json_string_parser_survives_invalid_or_truncated_utf8_before_quote() {
+        let msg = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file://a.rs\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0}},\"severity\":1,\"message\":\"bad\x80\"}]}}";
+        let (path, diags) = parse_publish_diagnostics(msg).unwrap();
+        assert_eq!(path, "a.rs");
+        assert_eq!(diags[0].message, "bad\u{FFFD}");
+
+        let msg_trunc = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file://a.rs\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0}},\"severity\":1,\"message\":\"bad\xc3\"}]}}";
+        let (_, diags_trunc) = parse_publish_diagnostics(msg_trunc).unwrap();
+        assert_eq!(diags_trunc[0].message, "bad\u{FFFD}");
     }
 }

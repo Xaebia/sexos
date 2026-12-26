@@ -39,7 +39,7 @@ pub enum State { Idle, Allocating, Allocated, Failed, Closed }
 enum Kind { Allocate, Refresh(u32), Permission(IpAddr), Channel(SocketAddr, u16) }
 
 #[derive(Debug)]
-struct Pending { tid: [u8; 12], kind: Kind, raw: Vec<u8>, sent: u64, rto: u64, tries: u32, stale_retries: u32 }
+struct Pending { tid: [u8; 12], kind: Kind, signed: bool, raw: Vec<u8>, sent: u64, rto: u64, tries: u32, stale_retries: u32 }
 
 #[derive(Debug)]
 struct Permission { ip: IpAddr, refresh_at: u64, ready: bool }
@@ -160,9 +160,17 @@ impl Client {
             return Some((peer, m.get(attr::DATA)?.into()));
         }
         let i = self.pending.iter().position(|p| p.tid == m.transaction)?;
-        // A reply that claims integrity must carry it under our key.
+        // A signed request takes only a signed answer (RFC 8489 section 9.2.5): without that,
+        // anyone on the path could forge a success. Left out are the errors a server sends
+        // when it could not check our signature: bad request, new realm, stale nonce.
         if let Some(k) = self.key {
-            if m.has(attr::MESSAGE_INTEGRITY) && !stun::check_integrity(b, &k) { return None; }
+            if m.has(attr::MESSAGE_INTEGRITY) {
+                if !stun::check_integrity(b, &k) { return None; }
+            } else if self.pending[i].signed {
+                let unsigned_error = m.class == Class::Error
+                    && matches!(m.error_code(), Some((code::BAD_REQUEST | code::UNAUTHORIZED | code::STALE_NONCE, _)));
+                if !unsigned_error { return None; }
+            }
         }
         let p = self.pending.remove(i);
         if m.class == Class::Success { self.succeeded(now, p.kind, &m); } else { self.errored(now, p, &m); }
@@ -279,6 +287,7 @@ impl Client {
             }
         };
         m.add_str(attr::SOFTWARE, "SexOS sex-ice");
+        let signed = self.key.is_some() && self.realm.is_some() && self.nonce.is_some();
         let raw = match (self.key, &self.realm, &self.nonce) {
             (Some(k), Some(realm), Some(nonce)) => {
                 m.add_str(attr::USERNAME, &self.config.username).add_str(attr::REALM, realm).add(attr::NONCE, nonce);
@@ -287,7 +296,7 @@ impl Client {
             _ => m.encode(None, false),
         };
         self.out.push_back(raw.clone());
-        self.pending.push(Pending { tid, kind, raw, sent: now, rto: RTO, tries: 1, stale_retries: 0 });
+        self.pending.push(Pending { tid, kind, signed, raw, sent: now, rto: RTO, tries: 1, stale_retries: 0 });
     }
 
     /// Retransmissions (over UDP), refreshes and timeouts.

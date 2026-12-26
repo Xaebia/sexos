@@ -14,9 +14,28 @@
 //! trip to a CalDAV server and back; [`reply`] writes the METHOD:REPLY answer to an
 //! invitation for the mail program to send.
 use crate::{Attendee, Date, Event, PartStat, Rule};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
+
+/// Defensive bounds for untrusted iCalendar input (CalDAV / mail attachments).
+const MAX_DURATION_LEN: usize = 256;
+const MAX_LINES: usize = 100_000;
+const MAX_RAW_LINES: usize = MAX_LINES * 4;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_PARAMS: usize = 64;
+const MAX_EVENTS: usize = 10_000;
+const MAX_DATES_PER_EVENT: usize = 1_024;
+const MAX_ALARMS_PER_EVENT: usize = 64;
+const MAX_ATTENDEES_PER_EVENT: usize = 512;
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() { return s.len(); }
+    let mut i = max_bytes;
+    while i > 0 && !s.is_char_boundary(i) { i -= 1; }
+    i
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -36,46 +55,82 @@ pub fn parse_when(text: &str) -> Option<When> {
     let date = Date::new(text[..4].parse().ok()?, text[4..6].parse().ok()?, text[6..8].parse().ok()?)?;
     if b.len() == 8 { return Some(When { date, minute: None, utc: false }); }
     if b[8] != b'T' || b.len() < 15 || !b[9..15].iter().all(u8::is_ascii_digit) { return None; }
-    let (h, m): (u16, u16) = (text[9..11].parse().ok()?, text[11..13].parse().ok()?);
-    if h > 23 || m > 59 { return None; }
+    let (h, m, s): (u16, u16, u16) = (text[9..11].parse().ok()?, text[11..13].parse().ok()?, text[13..15].parse().ok()?);
+    if h > 23 || m > 59 || s > 60 { return None; }
     let utc = match &b[15..] { b"" => false, b"Z" => true, _ => return None };
     Some(When { date, minute: Some(h * 60 + m), utc })
 }
 
 /// A DURATION (`-PT15M`, `P1D`, `-P1DT2H`, `PT0S`, `P2W`) in whole minutes, rounded
-/// towards zero.
+/// towards zero. Returns `None` on malformed syntax or integer overflow.
 pub fn parse_duration(text: &str) -> Option<i64> {
     let t = text.trim();
-    let (sign, t) = match t.as_bytes().first()? { b'-' => (-1, &t[1..]), b'+' => (1, &t[1..]), _ => (1, t) };
+    if t.is_empty() || t.len() > MAX_DURATION_LEN { return None; }
+    let (neg, t) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
     let t = t.strip_prefix('P').or_else(|| t.strip_prefix('p'))?;
-    let mut seconds = 0i64;
-    let mut num = String::new();
+    let mut seconds: i64 = 0;
+    let mut num: i64 = 0;
+    let mut has_digits = false;
     let mut in_time = false;
+    let mut time_any = false;
     let mut any = false;
     for c in t.chars() {
         match c.to_ascii_uppercase() {
-            '0'..='9' => num.push(c),
-            'T' => in_time = true,
+            '0'..='9' => {
+                num = num.checked_mul(10)?.checked_add((c as u8 - b'0') as i64)?;
+                has_digits = true;
+            }
+            'T' if !in_time && !has_digits => in_time = true,
             u => {
-                let n: i64 = num.parse().ok()?;
-                num.clear();
+                if !has_digits { return None; }
+                let factor: i64 = match (u, in_time) {
+                    ('W', false) => 604_800,
+                    ('D', false) => 86_400,
+                    ('H', true) => 3_600,
+                    ('M', true) => 60,
+                    ('S', true) => 1,
+                    _ => return None,
+                };
+                let part = num.checked_mul(factor)?;
+                seconds = seconds.checked_add(part)?;
+                num = 0;
+                has_digits = false;
                 any = true;
-                seconds += n * match (u, in_time) { ('W', false) => 604_800, ('D', false) => 86_400, ('H', true) => 3600, ('M', true) => 60, ('S', true) => 1, _ => return None };
+                if in_time { time_any = true; }
             }
         }
     }
-    (any && num.is_empty()).then_some(sign * seconds / 60)
+    if !any || has_digits || (in_time && !time_any) { return None; }
+    let signed = if neg { seconds.checked_neg()? } else { seconds };
+    Some(signed / 60)
 }
 
 /// Joins folded lines: CRLF (or LF) followed by one space or tab is not a line break.
+/// Bounds line count and per-line byte length on untrusted input while preserving
+/// UTF-8 character boundaries.
 pub fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for raw in text.split('\n') {
+    for (raw_idx, raw) in text.split('\n').enumerate() {
+        if raw_idx >= MAX_RAW_LINES { break; }
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         match (line.as_bytes().first(), lines.last_mut()) {
-            (Some(b' ' | b'\t'), Some(last)) => last.push_str(&line[1..]),
+            (Some(b' ' | b'\t'), Some(last)) => {
+                let tail = &line[1..];
+                let room = MAX_LINE_BYTES.saturating_sub(last.len());
+                if room > 0 {
+                    last.push_str(&tail[..floor_char_boundary(tail, room)]);
+                }
+            }
             _ if line.is_empty() => {}
-            _ => lines.push(line.into()),
+            _ => {
+                if lines.len() >= MAX_LINES { break; }
+                let end = floor_char_boundary(line, MAX_LINE_BYTES);
+                lines.push(line[..end].into());
+            }
         }
     }
     lines
@@ -97,9 +152,29 @@ pub fn unescape(value: &str) -> String {
 pub fn split_line(line: &str) -> Option<(String, Vec<(String, String)>, &str)> {
     let mut quoted = false;
     let colon = line.char_indices().find(|&(_, c)| { if c == '"' { quoted = !quoted; } c == ':' && !quoted })?.0;
-    let mut parts = line[..colon].split(';');
-    let name = parts.next()?.trim().to_ascii_uppercase();
-    let params = parts.filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().to_ascii_uppercase(), String::from(v.trim_matches('"')))).collect();
+    let head = &line[..colon];
+    let mut params = Vec::new();
+    let mut name = String::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut first = true;
+    for (i, c) in head.char_indices().chain(core::iter::once((head.len(), ';'))) {
+        if c == '"' { in_quote = !in_quote; }
+        if c == ';' && !in_quote {
+            let part = &head[start..i];
+            start = i + 1;
+            if first {
+                name = part.trim().to_ascii_uppercase();
+                first = false;
+            } else if params.len() < MAX_PARAMS {
+                if let Some((k, v)) = part.split_once('=') {
+                    params.push((k.trim().to_ascii_uppercase(), String::from(v.trim_matches('"'))));
+                }
+            } else {
+                break;
+            }
+        }
+    }
     Some((name, params, &line[colon + 1..]))
 }
 
@@ -119,7 +194,7 @@ pub fn import(text: &str) -> Result<Vec<Event>, Error> {
     let mut events = Vec::new();
     let mut current: Option<Draft> = None;
     // How deep in nested components (VALARM), and whether the innermost is a VALARM.
-    let mut nested = 0;
+    let mut nested: usize = 0;
     let mut in_alarm = false;
     let mut request = false;
     for line in &lines {
@@ -127,22 +202,37 @@ pub fn import(text: &str) -> Result<Vec<Event>, Error> {
         let value_upper = value.trim().to_ascii_uppercase();
         match (name.as_str(), current.as_mut()) {
             ("METHOD", None) => request = value_upper == "REQUEST",
-            ("BEGIN", None) if value_upper == "VEVENT" => current = Some(Draft::default()),
-            ("BEGIN", Some(_)) => { nested += 1; in_alarm = nested == 1 && value_upper == "VALARM"; }
+            ("BEGIN", None) if value_upper == "VEVENT" => {
+                if events.len() < MAX_EVENTS { current = Some(Draft::default()); }
+            }
+            ("BEGIN", Some(_)) => {
+                nested = nested.saturating_add(1);
+                in_alarm = nested == 1 && value_upper == "VALARM";
+            }
             ("END", Some(_)) if nested > 0 => { nested -= 1; in_alarm = false; }
             ("END", Some(_)) if value_upper == "VEVENT" => {
                 let d = current.take().unwrap();
-                if let Some(e) = finish(d) { events.push(e); }
+                if events.len() < MAX_EVENTS {
+                    if let Some(e) = finish(d) { events.push(e); }
+                }
             }
             ("TRIGGER", Some(c)) if in_alarm => {
                 // Relative to the start, or (VALUE=DATE-TIME) a moment of its own.
                 let minutes = match param(&params, "VALUE") {
-                    Some(v) if v.eq_ignore_ascii_case("DATE-TIME") => parse_when(value.trim()).zip(c.start).map(|(at, s)| {
-                        (s.date.days() * 1440 + s.minute.unwrap_or(0) as i64) - (at.date.days() * 1440 + at.minute.unwrap_or(0) as i64)
+                    Some(v) if v.eq_ignore_ascii_case("DATE-TIME") => parse_when(value.trim()).zip(c.start).and_then(|(at, s)| {
+                        let start_min = s.date.days().checked_mul(1440)?.checked_add(s.minute.unwrap_or(0) as i64)?;
+                        let at_min = at.date.days().checked_mul(1440)?.checked_add(at.minute.unwrap_or(0) as i64)?;
+                        start_min.checked_sub(at_min)
                     }),
-                    _ => parse_duration(value).map(|m| -m),
+                    _ => parse_duration(value).and_then(i64::checked_neg),
                 };
-                if let Some(m) = minutes { if param(&params, "RELATED").map_or(true, |r| !r.eq_ignore_ascii_case("END")) { c.event.alarms.push(m.clamp(-100_000, 100_000) as i32); } }
+                if let Some(m) = minutes {
+                    if c.event.alarms.len() < MAX_ALARMS_PER_EVENT
+                        && param(&params, "RELATED").map_or(true, |r| !r.eq_ignore_ascii_case("END"))
+                    {
+                        c.event.alarms.push(m.clamp(-100_000, 100_000) as i32);
+                    }
+                }
             }
             (_, Some(_)) if nested > 0 => {}
             ("DTSTART", Some(c)) => c.start = parse_when(value.trim()),
@@ -152,18 +242,30 @@ pub fn import(text: &str) -> Result<Vec<Event>, Error> {
             ("LOCATION", Some(c)) => c.event.location = unescape(value),
             ("DESCRIPTION", Some(c)) => c.event.description = unescape(value),
             ("UID", Some(c)) => c.event.uid = String::from(value.trim()),
-            ("RRULE", Some(c)) => c.event.rule = Rule::parse(value),
-            ("EXDATE", Some(c)) => c.event.exdates.extend(value.split(',').filter_map(|v| parse_when(v.trim())).map(|w| w.date)),
-            ("RDATE", Some(c)) => c.event.rdates.extend(value.split(',').filter_map(|v| parse_when(v.trim())).map(|w| w.date)),
+            // RFC 5545 RRULE values are strictly ASCII; reject non-ASCII before
+            // calling Rule::parse so BYDAY byte slicing cannot cross a UTF-8 boundary.
+            ("RRULE", Some(c)) => c.event.rule = if value.is_ascii() { Rule::parse(value) } else { None },
+            ("EXDATE", Some(c)) => {
+                let room = MAX_DATES_PER_EVENT.saturating_sub(c.event.exdates.len());
+                c.event.exdates.extend(value.split(',').filter_map(|v| parse_when(v.trim())).map(|w| w.date).take(room));
+            }
+            ("RDATE", Some(c)) => {
+                let room = MAX_DATES_PER_EVENT.saturating_sub(c.event.rdates.len());
+                c.event.rdates.extend(value.split(',').filter_map(|v| parse_when(v.trim())).map(|w| w.date).take(room));
+            }
             ("RECURRENCE-ID", Some(c)) => c.event.recurrence_id = parse_when(value.trim()).map(|w| w.date),
             ("SEQUENCE", Some(c)) => c.event.sequence = value.trim().parse().unwrap_or(0),
             ("ORGANIZER", Some(c)) => c.event.organizer = String::from(value.trim()),
-            ("ATTENDEE", Some(c)) => c.event.attendees.push(Attendee {
-                address: String::from(value.trim()),
-                name: String::from(param(&params, "CN").unwrap_or("")),
-                partstat: PartStat::parse(param(&params, "PARTSTAT").unwrap_or("NEEDS-ACTION")),
-                rsvp: param(&params, "RSVP").is_some_and(|r| r.eq_ignore_ascii_case("TRUE")),
-            }),
+            ("ATTENDEE", Some(c)) => {
+                if c.event.attendees.len() < MAX_ATTENDEES_PER_EVENT {
+                    c.event.attendees.push(Attendee {
+                        address: String::from(value.trim()),
+                        name: String::from(param(&params, "CN").unwrap_or("")),
+                        partstat: PartStat::parse(param(&params, "PARTSTAT").unwrap_or("NEEDS-ACTION")),
+                        rsvp: param(&params, "RSVP").is_some_and(|r| r.eq_ignore_ascii_case("TRUE")),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -171,9 +273,36 @@ pub fn import(text: &str) -> Result<Vec<Event>, Error> {
         for e in &mut events { e.invitation = e.attendees.iter().any(|a| a.partstat == PartStat::NeedsAction); }
     }
     // An occurrence moved or changed elsewhere in the file is not also shown in place.
-    let moved: Vec<(String, Date)> = events.iter().filter_map(|e| e.recurrence_id.map(|r| (e.uid.clone(), r))).collect();
-    for e in events.iter_mut().filter(|e| e.recurrence_id.is_none()) {
-        for (uid, day) in &moved { if *uid == e.uid && !e.exdates.contains(day) { e.exdates.push(*day); } }
+    let mut moved: BTreeMap<String, Vec<Date>> = BTreeMap::new();
+    for e in &events {
+        if let Some(r) = e.recurrence_id {
+            if !e.uid.is_empty() {
+                let entry = moved.entry(e.uid.clone()).or_default();
+                if entry.len() < MAX_DATES_PER_EVENT { entry.push(r); }
+            }
+        }
+    }
+    if !moved.is_empty() {
+        for days in moved.values_mut() {
+            days.sort_unstable();
+            days.dedup();
+        }
+        for e in events.iter_mut().filter(|e| e.recurrence_id.is_none() && !e.uid.is_empty()) {
+            let Some(days) = moved.get(&e.uid) else { continue };
+            if e.exdates.len() >= MAX_DATES_PER_EVENT { continue; }
+            if days.len() > 16 || e.exdates.len() > 16 {
+                let mut seen: BTreeSet<Date> = e.exdates.iter().copied().collect();
+                for &day in days {
+                    if e.exdates.len() >= MAX_DATES_PER_EVENT { break; }
+                    if seen.insert(day) { e.exdates.push(day); }
+                }
+            } else {
+                for &day in days {
+                    if e.exdates.len() >= MAX_DATES_PER_EVENT { break; }
+                    if !e.exdates.contains(&day) { e.exdates.push(day); }
+                }
+            }
+        }
     }
     Ok(events)
 }
@@ -182,15 +311,23 @@ fn finish(d: Draft) -> Option<Event> {
     let start = d.start?;
     let mut e = d.event;
     let first = start.date.days();
+    let max_date = Date { year: 9999, month: 12, day: 31 };
+    let max_days = max_date.days();
     // A DATE end is exclusive (an all-day event on the 15th ends on the 16th); a
     // DATE-TIME end covers its own day unless it is exactly midnight.
     let end = d.end.or_else(|| d.duration.map(|m| {
-        let at = first * 1440 + start.minute.unwrap_or(0) as i64 + m.max(0);
-        When { date: Date::from_days(at.div_euclid(1440)), minute: start.minute.map(|_| at.rem_euclid(1440) as u16), utc: start.utc }
+        let start_min = first.saturating_mul(1440).saturating_add(start.minute.unwrap_or(0) as i64);
+        let at = start_min.saturating_add(m.max(0));
+        let end_days = at.div_euclid(1440);
+        if end_days > max_days {
+            When { date: max_date, minute: start.minute.map(|_| 1439), utc: start.utc }
+        } else {
+            When { date: Date::from_days(end_days), minute: start.minute.map(|_| at.rem_euclid(1440) as u16), utc: start.utc }
+        }
     }));
     let span = match end {
-        Some(e) if e.minute.is_none() || e.minute == Some(0) => e.date.days() - first,
-        Some(e) => e.date.days() - first + 1,
+        Some(e) if e.minute.is_none() || e.minute == Some(0) => e.date.days().saturating_sub(first),
+        Some(e) => e.date.days().saturating_sub(first).saturating_add(1),
         None => 1,
     };
     e.start = start.date;
@@ -201,10 +338,12 @@ fn finish(d: Draft) -> Option<Event> {
     Some(e)
 }
 
-/// Writes one content line, folded at 75 octets on a character boundary.
+/// Writes one content line, folded at 75 octets on a character boundary, stripping any
+/// raw CR/LF so no caller field can inject additional iCalendar lines.
 fn line(out: &mut String, text: &str) {
     let mut width = 0;
     for c in text.chars() {
+        if matches!(c, '\r' | '\n') { continue; }
         if width + c.len_utf8() > 75 { out.push_str("\r\n "); width = 1; }
         out.push(c);
         width += c.len_utf8();
@@ -273,7 +412,7 @@ pub fn write_event(out: &mut String, e: &Event, dtstamp: &str) {
         line(out, "BEGIN:VALARM");
         line(out, "ACTION:DISPLAY");
         line(out, &alloc::format!("DESCRIPTION:{}", text_value(&e.title)));
-        let (sign, m) = if *m >= 0 { ("-", *m) } else { ("", -*m) };
+        let (sign, m) = if *m >= 0 { ("-", *m as u32) } else { ("", m.unsigned_abs()) };
         line(out, &alloc::format!("TRIGGER:{sign}PT{m}M"));
         line(out, "END:VALARM");
     }

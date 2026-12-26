@@ -89,6 +89,10 @@ pub struct Document {
     pub layers: Vec<u32>,
     /// Pointer eligibility from the same computed styles as the current layout.
     pointer_events: Vec<bool>,
+    /// Per-node overflow clip insets, position, and z-index from the current layout styles.
+    hit_meta: Vec<HitMeta>,
+    /// DFS pre-order paint index per node, rebuilt in `set_boxes` for O(1) tie-breaking.
+    paint_order: Vec<u32>,
     /// Supplies the monotonic clock.
     pub clock: fn() -> u64,
     /// Asked while a script runs (from the engine's own clock reads): true ends the
@@ -161,6 +165,35 @@ pub struct Document {
     pub audio_alive: alloc::rc::Rc<()>,
     /// The page's `MediaRecorder`s: calls for the browser and pieces for the page.
     pub recorders: crate::recorder::Recorders,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HitMeta {
+    clip_insets: Option<[i32; 4]>,
+    position: u8,
+    z_index: Option<i32>,
+}
+
+/// Fills `out` with each connected node's DFS pre-order index (including shadow
+/// trees) so `node_at` resolves same-layer paint order in O(1) with no allocations.
+fn fill_paint_order(dom: &Dom, out: &mut Vec<u32>) {
+    let len = dom.nodes.len();
+    out.clear();
+    out.resize(len, u32::MAX);
+    if len == 0 { return; }
+    let mut next = 0u32;
+    let mut stack = alloc::vec![Dom::ROOT];
+    while let Some(n) = stack.pop() {
+        let Some(slot) = out.get_mut(n) else { continue };
+        if *slot != u32::MAX { continue; }
+        *slot = next;
+        next = next.saturating_add(1);
+        if let Some(node) = dom.nodes.get(n) {
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
 }
 
 /// What a page asked of its WebSockets.
@@ -274,7 +307,7 @@ fn rough_measure(font: &str, text: &str) -> i32 {
 
 impl Document {
     pub fn new(dom: Dom, url: &str, viewport: (i32, i32), clock: fn() -> u64) -> Self {
-        Self { canvas_pixels: None, #[cfg(feature = "jit-profile")] query_profile: Vec::new(), #[cfg(feature = "jit-profile")] profile_clock: None, selectors: Vec::new(), resource_owner: NEXT_RESOURCE_OWNER.fetch_add(1, Ordering::Relaxed), source_policies: Default::default(), source_policy_overflow: false, dom, url: String::from(url), history: None, viewport, dirty: false, log: Vec::new(), navigate: None, navigate_post: None, navigate_type: String::new(), referrer: String::new(), parent_origin: None, outbox: Vec::new(), rects: Vec::new(), layers: Vec::new(), pointer_events: Vec::new(), clock, stop: None, canvas_queue: Vec::new(), measure: rough_measure, gl: Default::default(), pictures: Vec::new(), fetches: Vec::new(), fetch_aborts: Vec::new(), classic_scripts: Vec::new(), picture_asks: Vec::new(), bodies: Vec::new(), media: Vec::new(), media_bytes: Vec::new(), mse_trace: Vec::new(), heads: Vec::new(), next_fetch: 0, cookies: None, wall: || 0, clock_epoch_ns: 0, storage: None, ws_asks: Vec::new(), ws_in: Vec::new(), next_ws: 0, modules: Default::default(), modules_wanted: Vec::new(), import_map: Vec::new(), code_cache: None, capture: None, capture_asks: Vec::new(), capture_use: None, rtc: None, screen_use: None, recorders: Default::default(), audio: None, audio_alive: alloc::rc::Rc::new(()), ext_key: String::new(), ext_outbox: Vec::new(), ext_tab: String::new(), wasm: Default::default(), workers: Default::default() }
+        Self { canvas_pixels: None, #[cfg(feature = "jit-profile")] query_profile: Vec::new(), #[cfg(feature = "jit-profile")] profile_clock: None, selectors: Vec::new(), resource_owner: NEXT_RESOURCE_OWNER.fetch_add(1, Ordering::Relaxed), source_policies: Default::default(), source_policy_overflow: false, dom, url: String::from(url), history: None, viewport, dirty: false, log: Vec::new(), navigate: None, navigate_post: None, navigate_type: String::new(), referrer: String::new(), parent_origin: None, outbox: Vec::new(), rects: Vec::new(), layers: Vec::new(), pointer_events: Vec::new(), hit_meta: Vec::new(), paint_order: Vec::new(), clock, stop: None, canvas_queue: Vec::new(), measure: rough_measure, gl: Default::default(), pictures: Vec::new(), fetches: Vec::new(), fetch_aborts: Vec::new(), classic_scripts: Vec::new(), picture_asks: Vec::new(), bodies: Vec::new(), media: Vec::new(), media_bytes: Vec::new(), mse_trace: Vec::new(), heads: Vec::new(), next_fetch: 0, cookies: None, wall: || 0, clock_epoch_ns: 0, storage: None, ws_asks: Vec::new(), ws_in: Vec::new(), next_ws: 0, modules: Default::default(), modules_wanted: Vec::new(), import_map: Vec::new(), code_cache: None, capture: None, capture_asks: Vec::new(), capture_use: None, rtc: None, screen_use: None, recorders: Default::default(), audio: None, audio_alive: alloc::rc::Rc::new(()), ext_key: String::new(), ext_outbox: Vec::new(), ext_tab: String::new(), wasm: Default::default(), workers: Default::default() }
     }
 
     /// Takes each element's laid-out box from the browser's layout, for
@@ -282,11 +315,31 @@ impl Document {
     pub fn set_boxes(&mut self, boxes: &[Option<[i32; 4]>]) {
         self.rects.clear();
         self.rects.extend(boxes.iter().map(|b| b.map(|r| (r[0], r[1], r[2], r[3]))));
+        fill_paint_order(&self.dom, &mut self.paint_order);
     }
     pub fn set_pointer_styles(&mut self, styles: &[Option<sex_html::style::Style>]) {
+        use sex_html::style::{Display, Position, BOTTOM, LEFT, RIGHT, TOP};
         self.pointer_events.clear();
+        self.hit_meta.clear();
         // A visibility:hidden element has a box but takes no clicks.
         self.pointer_events.extend(styles.iter().map(|s| s.as_ref().is_some_and(|s| s.pointer_events && !s.hidden)));
+        self.hit_meta.extend(styles.iter().map(|s| {
+            let Some(s) = s.as_ref() else { return HitMeta::default() };
+            // Non-replaced inline boxes are not clipped by layout::block_inner.
+            let clip_insets = (s.overflow_clip && !matches!(s.display, Display::Inline)).then_some([
+                s.border[LEFT].max(0),
+                s.border[TOP].max(0),
+                s.border[RIGHT].max(0),
+                s.border[BOTTOM].max(0),
+            ]);
+            let position = match s.position {
+                Position::Static => 0,
+                Position::Relative | Position::Sticky => 1,
+                Position::Absolute => 2,
+                Position::Fixed => 3,
+            };
+            HitMeta { clip_insets, position, z_index: s.z_index }
+        }));
     }
     pub fn accepts_pointer(&self, node: NodeId) -> bool {
         self.pointer_events.get(node).copied().unwrap_or(true)
@@ -295,21 +348,183 @@ impl Document {
         self.layers.clear();
         self.layers.extend_from_slice(layers);
     }
-    /// The topmost, then deepest, element whose laid-out box holds the page point
-    /// (`x`, `y`): what a click there lands on. Later elements win ties, as they paint on top.
+    fn layer_key(&self, node: NodeId) -> (i64, u8) {
+        if !self.layers.is_empty() {
+            // Dom::ROOT (index 0) is never positioned, so layout stores flow_rank there.
+            let flow_rank = self.layers.first().copied().unwrap_or(0);
+            return (self.layers.get(node).copied().unwrap_or(flow_rank) as i64, 0);
+        }
+        if self.hit_meta.is_empty() {
+            return (0, 0);
+        }
+        // Fallback when `set_layers` was not called: the outermost positioned
+        // ancestor with an explicit z-index establishes the stacking context.
+        let mut chain = Vec::new();
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if chain.len() > self.dom.nodes.len() { break; }
+            chain.push(n);
+            cur = self.dom.nodes[n].parent;
+        }
+        let mut positioned = false;
+        for &n in chain.iter().rev() {
+            if let Some(meta) = self.hit_meta.get(n) {
+                if meta.position != 0 {
+                    positioned = true;
+                    if let Some(z) = meta.z_index {
+                        return (z as i64, u8::from(z >= 0));
+                    }
+                }
+            }
+        }
+        if positioned { (0, 1) } else { (0, 0) }
+    }
+    fn is_clipped(&self, node: NodeId, x: i32, y: i32) -> bool {
+        if self.hit_meta.is_empty() { return false; }
+        let mut pos = self.hit_meta.get(node).map_or(0, |m| m.position);
+        if pos == 3 { return false; } // Fixed boxes escape non-root overflow clips.
+        let mut cur = self.dom.nodes.get(node).and_then(|n| n.parent);
+        let mut steps = 0;
+        while let Some(q) = cur {
+            if steps > self.dom.nodes.len() { break; }
+            steps += 1;
+            let meta = self.hit_meta.get(q).copied().unwrap_or_default();
+            // Static overflow ancestors do not clip an absolutely positioned descendant
+            // whose containing block lies outside them (matches layout::block_positioned).
+            let skip_static_for_abs = pos == 2 && meta.position == 0;
+            if !skip_static_for_abs && self.dom.tag(q) != Some("html") {
+                if let (Some([bl, bt, br, bb]), Some(Some((rx, ry, rw, rh)))) = (meta.clip_insets, self.rects.get(q)) {
+                    let cx0 = rx.saturating_add(bl);
+                    let cy0 = ry.saturating_add(bt);
+                    let cx1 = rx.saturating_add(*rw).saturating_sub(br);
+                    let cy1 = ry.saturating_add(*rh).saturating_sub(bb);
+                    if x < cx0 || y < cy0 || x >= cx1 || y >= cy1 { return true; }
+                }
+            }
+            if meta.position != 0 {
+                pos = meta.position;
+                if pos == 3 { return false; }
+            }
+            cur = self.dom.nodes.get(q).and_then(|n| n.parent);
+        }
+        false
+    }
+    /// The topmost unclipped element in paint order whose laid-out box holds the
+    /// page point (`x`, `y`): respects stacking (`z-index`/layers), DOM paint order,
+    /// ancestor `overflow` clipping rects, `visibility: hidden`, and `pointer-events: none`.
     pub fn node_at(&self, x: i32, y: i32) -> Option<NodeId> {
-        let mut best: Option<((u32, usize), NodeId)> = None;
+        let mut local_order = Vec::new();
+        let order = if self.paint_order.len() == self.dom.nodes.len() {
+            &self.paint_order
+        } else {
+            fill_paint_order(&self.dom, &mut local_order);
+            &local_order
+        };
+        let order_of = |n: NodeId| order.get(n).copied().unwrap_or(u32::MAX);
+        let mut best: Option<((i64, u8), u32, NodeId)> = None;
         for (n, rect) in self.rects.iter().enumerate() {
             let Some((rx, ry, rw, rh)) = *rect else { continue };
-            if x < rx || y < ry || x >= rx + rw || y >= ry + rh { continue; }
+            if x < rx || y < ry || x >= rx.saturating_add(rw) || y >= ry.saturating_add(rh) { continue; }
             if self.dom.tag(n).is_none() || !self.accepts_pointer(n) { continue; }
-            let mut depth = 0;
-            let mut p = self.dom.nodes[n].parent;
-            while let Some(q) = p { depth += 1; p = self.dom.nodes[q].parent; }
-            let key = (self.layers.get(n).copied().unwrap_or(0), depth);
-            if best.map_or(true, |(d, _)| key >= d) { best = Some((key, n)); }
+            let key = self.layer_key(n);
+            let ord = order_of(n);
+            if let Some((best_key, best_ord, best_n)) = best {
+                if key < best_key { continue; }
+                if key == best_key {
+                    let after = if ord == best_ord {
+                        n > best_n
+                    } else if ord == u32::MAX {
+                        false
+                    } else if best_ord == u32::MAX {
+                        true
+                    } else {
+                        ord > best_ord
+                    };
+                    if !after { continue; }
+                }
+            }
+            if self.is_clipped(n, x, y) { continue; }
+            best = Some((key, ord, n));
         }
-        best.map(|(_, n)| n)
+        best.map(|(_, _, n)| n)
+    }
+    /// Keeps a pre-dispatch release target only while it remains connected to the
+    /// document and present in `links`; otherwise re-hits the current layout.
+    pub fn resolve_release_link(&self, cached: Option<NodeId>, x: i32, y: i32, links: &[sex_html::layout::Link]) -> Option<NodeId> {
+        cached
+            .filter(|&n| links.iter().any(|l| l.node == n) && self.dom.is_inclusive_ancestor(Dom::ROOT, n))
+            .or_else(|| self.pointer_link_at(x, y, links))
+    }
+    fn is_native_interactive(&self, node: NodeId) -> bool {
+        match self.dom.tag(node) {
+            Some("a") => self.dom.attr(node, "href").is_some(),
+            Some("button" | "summary") => true,
+            Some("input") => matches!(
+                self.dom.attr(node, "type").map(|t| t.to_ascii_lowercase()).as_deref(),
+                Some("button" | "submit" | "reset" | "checkbox" | "radio")
+            ),
+            _ => false,
+        }
+    }
+    fn common_ancestor(&self, a: NodeId, b: NodeId) -> Option<NodeId> {
+        if a >= self.dom.nodes.len() || b >= self.dom.nodes.len() { return None; }
+        let mut ancestors = Vec::new();
+        let mut cur = Some(a);
+        while let Some(n) = cur {
+            if ancestors.len() > self.dom.nodes.len() { break; }
+            ancestors.push(n);
+            cur = self.dom.nodes[n].parent;
+        }
+        let mut cur = Some(b);
+        let mut steps = 0;
+        while let Some(n) = cur {
+            if steps > self.dom.nodes.len() { break; }
+            steps += 1;
+            if ancestors.contains(&n) { return Some(n); }
+            cur = self.dom.nodes[n].parent;
+        }
+        None
+    }
+    /// Resolves a left-button press/release pair `(down, up)` to the interactive
+    /// entry index in `links` that should activate.
+    /// Accepts same-node clicks and mismatches within a shared interactive ancestor
+    /// (e.g. `<span>` inside `<a>`/`<button>` or after a hover/JS relayout shifts
+    /// a child), while canceling drags between unrelated elements or distinct
+    /// native controls wrapped in a delegated clickable container.
+    pub fn resolve_click_link(&self, down: NodeId, up: NodeId, links: &[sex_html::layout::Link]) -> Option<usize> {
+        let find_link = |n: NodeId| links.iter().position(|l| l.node == n);
+        if down == up {
+            return find_link(up);
+        }
+        let cca = self.common_ancestor(down, up)?;
+        let mut cur = Some(cca);
+        let mut steps = 0;
+        while let Some(n) = cur {
+            if steps > self.dom.nodes.len() { break; }
+            steps += 1;
+            if let Some(idx) = find_link(n) {
+                if self.is_native_interactive(n) {
+                    return Some(idx);
+                }
+                let has_native_below = |start: NodeId, stop: NodeId| {
+                    let mut c = Some(start);
+                    let mut s = 0;
+                    while let Some(x) = c {
+                        if x == stop || s > self.dom.nodes.len() { break; }
+                        s += 1;
+                        if self.is_native_interactive(x) { return true; }
+                        c = self.dom.nodes[x].parent;
+                    }
+                    false
+                };
+                if has_native_below(down, n) || has_native_below(up, n) {
+                    return None;
+                }
+                return Some(idx);
+            }
+            cur = self.dom.nodes[n].parent;
+        }
+        None
     }
     /// Native default activation follows the same hit target as DOM events. A
     /// clickable descendant can activate an ancestor link excluded from hit testing.
