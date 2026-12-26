@@ -1,0 +1,20 @@
+# Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up.
+name = "pr-rtx-zcull"
+about = "Programs built on the new Mesa (x17-kits/mesa-26) let the RTX drop hidden pixels a block at a time. By hand after this: scene check, Fernbank and Doom from that kit, fps and picture, against the same kit on an image without this change. Then Doom or Fernbank beside a second RTX program. Blocks of missing or wrong pixels count as a failure."
+proof = "P3"
+
+[[step]]
+send = "hw nvidia.nvk.facts"
+wait = 6
+expect = ['ZcullInfo \{']
+forbid = ['step=zcull_info']
+
+[[step]]
+send = "run bobbinsuite"
+wait = 60
+
+[[step]]
+send = "hw bobbinsuite"
+wait = 6
+expect = ['\[bobbinsuite\] complete passed=']
+forbid = ['bobbinsuite\.fatal', '(?i)panic']
