@@ -1,0 +1,2 @@
+change = 17
+reason = "The failed link of the x17's second drive now trains while BOOT loads the services, so BOOT waits 0.03 to 0.08 s for it instead of 0.22 to 0.25 s (x17 v646 and v647). That splits one step in sex-pcipm revive.rs into start and finish (9 lines) and keeps the started ports in the kernel (8 lines). It runs before any service exists, so it cannot be a server. An earlier file for this drive lowered the ceiling by 241."
