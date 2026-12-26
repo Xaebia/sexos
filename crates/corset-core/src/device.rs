@@ -41,6 +41,9 @@ pub trait BlockIo {
             return Ok(());
         }
         let ss = self.sector_size() as u64;
+        if ss == 0 {
+            return Err(CorsetError::UnsupportedSectorSize(0));
+        }
         let mut sector_buf = alloc::vec![0u8; ss as usize];
         let mut done = 0;
         while done < buf.len() {
@@ -70,6 +73,9 @@ pub trait BlockIo {
             return Ok(());
         }
         let ss = self.sector_size() as u64;
+        if ss == 0 {
+            return Err(CorsetError::UnsupportedSectorSize(0));
+        }
         let mut sector_buf = alloc::vec![0u8; ss as usize];
         let mut done = 0;
         while done < buf.len() {
@@ -155,8 +161,10 @@ impl MemBlockDevice {
 
     /// Utility for test verification: corrupt specific byte offsets.
     pub fn corrupt_bytes(&mut self, offset: usize, bytes: &[u8]) {
-        if offset + bytes.len() <= self.data.len() {
-            self.data[offset..offset + bytes.len()].copy_from_slice(bytes);
+        if let Some(end) = offset.checked_add(bytes.len()) {
+            if end <= self.data.len() {
+                self.data[offset..end].copy_from_slice(bytes);
+            }
         }
     }
 }
@@ -402,20 +410,30 @@ impl<'a, D: BlockIo + ?Sized> sex_volumes::Disk for SexVolumesAdapter<'a, D> {
 /// Adapter converting a `BlockIo` into a `sexfs::Device` (which runs on 4096-byte blocks).
 pub struct SexFsAdapter<'a, D: BlockIo + ?Sized>(pub &'a mut D);
 
+impl<'a, D: BlockIo + ?Sized> SexFsAdapter<'a, D> {
+    fn sectors_per_block(&self) -> Result<u64, ()> {
+        let ss = self.0.sector_size() as u64;
+        if ss == 0 || (sexfs::BLOCK as u64) % ss != 0 {
+            return Err(());
+        }
+        Ok((sexfs::BLOCK as u64) / ss)
+    }
+}
+
 impl<'a, D: BlockIo + ?Sized> sexfs::Device for SexFsAdapter<'a, D> {
     fn blocks(&self) -> u64 {
-        let total_bytes = self.0.sector_count() * self.0.sector_size() as u64;
+        let total_bytes = self.0.sector_count().saturating_mul(self.0.sector_size() as u64);
         total_bytes / (sexfs::BLOCK as u64)
     }
 
     fn read(&mut self, block: u64, out: &mut [u8; sexfs::BLOCK]) -> Result<(), ()> {
-        let sectors_per_block = (sexfs::BLOCK as u64) / (self.0.sector_size() as u64);
+        let sectors_per_block = self.sectors_per_block()?;
         let start_lba = block.checked_mul(sectors_per_block).ok_or(())?;
         self.0.read_sectors(start_lba, out).map_err(|_| ())
     }
 
     fn write(&mut self, block: u64, data: &[u8; sexfs::BLOCK]) -> Result<(), ()> {
-        let sectors_per_block = (sexfs::BLOCK as u64) / (self.0.sector_size() as u64);
+        let sectors_per_block = self.sectors_per_block()?;
         let start_lba = block.checked_mul(sectors_per_block).ok_or(())?;
         self.0.write_sectors(start_lba, data).map_err(|_| ())
     }
@@ -429,13 +447,13 @@ impl<'a, D: BlockIo + ?Sized> sexfs::Device for SexFsAdapter<'a, D> {
     }
 
     fn read_run(&mut self, first: u64, out: &mut [u8]) -> Result<(), ()> {
-        let sectors_per_block = (sexfs::BLOCK as u64) / (self.0.sector_size() as u64);
+        let sectors_per_block = self.sectors_per_block()?;
         let start_lba = first.checked_mul(sectors_per_block).ok_or(())?;
         self.0.read_sectors(start_lba, out).map_err(|_| ())
     }
 
     fn write_run(&mut self, first: u64, data: &[u8]) -> Result<(), ()> {
-        let sectors_per_block = (sexfs::BLOCK as u64) / (self.0.sector_size() as u64);
+        let sectors_per_block = self.sectors_per_block()?;
         let start_lba = first.checked_mul(sectors_per_block).ok_or(())?;
         self.0.write_sectors(start_lba, data).map_err(|_| ())
     }

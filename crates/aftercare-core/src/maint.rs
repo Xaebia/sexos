@@ -59,7 +59,7 @@ fn civil(days: i64) -> (i64, i64) {
 }
 
 fn buckets(t: Timestamp, off: i32) -> [i64; 5] {
-    let s = t.secs + off as i64;
+    let s = t.secs.saturating_add(off as i64);
     let day = s.div_euclid(86_400);
     let (y, m) = civil(day);
     // 1970-01-01 was a Thursday: Monday-based weekday is (day + 3) mod 7.
@@ -255,7 +255,7 @@ impl<B: Backend> Repository<B> {
             }
             let f = if live == 0 {
                 Fate::Delete
-            } else if dead * 100 > (live + dead) * opts.max_unused_percent as u64 {
+            } else if (dead as u128) * 100 > ((live + dead) as u128) * (opts.max_unused_percent as u128) {
                 Fate::Repack
             } else {
                 Fate::Keep
@@ -291,12 +291,18 @@ impl<B: Backend> Repository<B> {
             fate.iter().filter(|(_, f)| !matches!(f, Fate::Keep)).map(|(p, _)| *p).chain(orphans).collect();
         sum.packs_deleted = fate.values().filter(|f| matches!(f, Fate::Delete)).count() as u64;
         sum.packs_repacked = fate.values().filter(|f| matches!(f, Fate::Repack)).count() as u64;
-        sum.blobs_removed = packs.values().map(|v| v.len() as u64).sum::<u64>()
-            - new_index.iter().map(|(_, v)| v.len() as u64).sum::<u64>()
-            - copy.len() as u64;
+        sum.blobs_removed = packs
+            .values()
+            .map(|v| v.len() as u64)
+            .sum::<u64>()
+            .saturating_sub(new_index.iter().map(|(_, v)| v.len() as u64).sum::<u64>())
+            .saturating_sub(copy.len() as u64);
         if opts.dry_run {
             let freed: u64 = removable.iter().map(|p| stored.get(p).copied().unwrap_or(0)).sum();
-            sum.bytes_after = sum.bytes_before - freed + copy.iter().map(|(_, e)| e.length as u64).sum::<u64>();
+            sum.bytes_after = sum
+                .bytes_before
+                .saturating_sub(freed)
+                .saturating_add(copy.iter().map(|(_, e)| e.length as u64).sum::<u64>());
             return Ok(sum);
         }
 
@@ -308,8 +314,12 @@ impl<B: Backend> Repository<B> {
                 cur = Some((*pid, self.backend.get(FileKind::Pack, &pid.to_hex())?));
             }
             let bytes = &cur.as_ref().unwrap().1;
+            let start = e.offset as usize;
+            let end = start
+                .checked_add(e.length as usize)
+                .ok_or_else(|| Error::Corrupt(alloc::format!("pack {}: blob range overflow", pid.short())))?;
             let sealed = bytes
-                .get(e.offset as usize..e.offset as usize + e.length as usize)
+                .get(start..end)
                 .ok_or_else(|| Error::Corrupt(alloc::format!("pack {}: blob past end", pid.short())))?;
             let k = (e.kind == BlobKind::Tree) as usize;
             packers[k].add(e.id, e.kind, sealed, e.raw_len, e.compressed);
@@ -433,7 +443,7 @@ impl<B: Backend> Repository<B> {
                 let tree = match self.load_tree(&t) {
                     Ok(t) => t,
                     Err(e) => {
-                        rep.errors.push(alloc::format!("snapshot {}: tree {path}: {e}", &n[..8]));
+                        rep.errors.push(alloc::format!("snapshot {}: tree {path}: {e}", n.get(..8).unwrap_or(&n)));
                         continue;
                     }
                 };
@@ -482,7 +492,11 @@ impl<B: Backend> Repository<B> {
         let (start, sealed) = split_pack(&bytes)?;
         let header = decode_pack_header(&self.key, sealed, start as u64)?;
         for e in &header {
-            let s = &bytes[e.offset as usize..e.offset as usize + e.length as usize];
+            let start = e.offset as usize;
+            let Some(s) = start.checked_add(e.length as usize).and_then(|end| bytes.get(start..end)) else {
+                rep.errors.push(alloc::format!("pack {}: blob {} range past end", pid.short(), e.id.short()));
+                continue;
+            };
             match self.open_blob(e, s) {
                 Ok(_) => rep.blobs_verified += 1,
                 Err(err) => rep.errors.push(alloc::format!("pack {}: {err}", pid.short())),

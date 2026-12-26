@@ -381,6 +381,27 @@ pub(crate) fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+/// Maximum image width or height accepted by [`decode_image`].
+const MAX_IMAGE_DIM: u32 = 16_384;
+/// Maximum total pixel count accepted by [`decode_image`] (16M pixels = 256 MiB as `[f32; 4]`).
+const MAX_IMAGE_PIXELS: usize = 16_777_216;
+/// Maximum internal decoder memory for PNG chunk / inflate buffers.
+const MAX_PNG_DECODER_BYTES: usize = 64 << 20;
+
+fn validate_image_dims(w: u32, h: u32, fmt: &str) -> Result<usize, String> {
+    if w == 0 || h == 0 {
+        return Err(format!("{fmt}: zero image dimensions ({w}x{h})"));
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!("{fmt}: dimensions {w}x{h} exceed limit ({MAX_IMAGE_DIM})"));
+    }
+    let pixels = (w as usize).checked_mul(h as usize).ok_or_else(|| format!("{fmt}: image dimensions overflow"))?;
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(format!("{fmt}: {w}x{h} ({pixels} pixels) exceeds limit ({MAX_IMAGE_PIXELS})"));
+    }
+    Ok(pixels)
+}
+
 /// Decode a PNG or JPEG (detected by signature) into a linear-light image.
 /// Colour channels are treated as sRGB, alpha as linear.
 pub fn decode_image(name: &str, bytes: &[u8]) -> Result<Image, String> {
@@ -391,7 +412,8 @@ pub fn decode_image(name: &str, bytes: &[u8]) -> Result<Image, String> {
     } else {
         return Err("not a PNG or JPEG image".into());
     };
-    let lut: Vec<f32> = (0..256).map(|i| srgb_to_linear(i as f32 / 255.0)).collect();
+    let pixel_count = validate_image_dims(w, h, "image")?;
+    let lut: [f32; 256] = std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0));
     let px = |c: &[u8]| -> [f32; 4] {
         match channels {
             1 => {
@@ -406,30 +428,64 @@ pub fn decode_image(name: &str, bytes: &[u8]) -> Result<Image, String> {
             _ => [lut[c[0] as usize], lut[c[1] as usize], lut[c[2] as usize], c[3] as f32 / 255.0],
         }
     };
-    let pixels: Vec<[f32; 4]> = data.chunks_exact(channels).take(w as usize * h as usize).map(px).collect();
-    if pixels.len() != w as usize * h as usize {
+    let needed = pixel_count.checked_mul(channels).ok_or("image buffer size overflow")?;
+    if data.len() < needed {
         return Err("image data is truncated".into());
     }
+    let mut pixels = Vec::with_capacity(pixel_count);
+    pixels.extend(data[..needed].chunks_exact(channels).map(px));
     Ok(Image { name: name.to_string(), width: w, height: h, pixels })
 }
 
 fn decode_png(bytes: &[u8]) -> Result<(u32, u32, usize, Vec<u8>), String> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    let limits = png::Limits { bytes: MAX_PNG_DECODER_BYTES };
+    let mut dec = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info().map_err(|e| format!("PNG: {e}"))?;
-    let size = reader.output_buffer_size().ok_or("PNG: image too large")?;
-    let mut buf = vec![0u8; size];
-    let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG: {e}"))?;
-    let channels = match info.color_type {
+    let (w, h, interlaced) = {
+        let info = reader.info();
+        (info.width, info.height, info.interlaced)
+    };
+    let pixel_count = validate_image_dims(w, h, "PNG")?;
+    let (out_color, _) = reader.output_color_type();
+    let channels = match out_color {
         png::ColorType::Grayscale => 1,
         png::ColorType::GrayscaleAlpha => 2,
         png::ColorType::Rgb => 3,
         png::ColorType::Rgba => 4,
         png::ColorType::Indexed => return Err("PNG: palette was not expanded".into()),
     };
-    // Rows may be padded; repack to tightly packed pixels.
-    let row = info.width as usize * channels;
-    let mut data = Vec::with_capacity(row * info.height as usize);
+    let row = (w as usize).checked_mul(channels).ok_or("PNG: row size overflow")?;
+    let total_bytes = pixel_count.checked_mul(channels).ok_or("PNG: buffer size overflow")?;
+    if !interlaced {
+        // Stream row-by-row so truncated or bomb PNGs fail on the first row
+        // without pre-allocating tens of MiB.
+        let init_cap = total_bytes.min(bytes.len().saturating_mul(8)).min(1 << 20);
+        let mut data = Vec::with_capacity(init_cap);
+        for _ in 0..h {
+            let r = reader.next_row().map_err(|e| format!("PNG: {e}"))?.ok_or("PNG: truncated image data")?;
+            let line = r.data();
+            if line.len() < row {
+                return Err("PNG: truncated scanline".into());
+            }
+            data.extend_from_slice(&line[..row]);
+        }
+        return Ok((w, h, channels, data));
+    }
+    let size = reader.output_buffer_size().ok_or("PNG: image too large")?;
+    if size > MAX_IMAGE_PIXELS.saturating_mul(4) {
+        return Err("PNG: output buffer exceeds limit".into());
+    }
+    let mut buf = vec![0u8; size];
+    let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG: {e}"))?;
+    if info.line_size < row {
+        return Err("PNG: malformed scanline stride".into());
+    }
+    if info.line_size == row && buf.len() >= total_bytes {
+        buf.truncate(total_bytes);
+        return Ok((info.width, info.height, channels, buf));
+    }
+    let mut data = Vec::with_capacity(total_bytes);
     for r in buf.chunks(info.line_size).take(info.height as usize) {
         data.extend_from_slice(&r[..row.min(r.len())]);
     }
@@ -439,15 +495,22 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, usize, Vec<u8>), String> {
 fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, usize, Vec<u8>), String> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let opts = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .set_max_width(MAX_IMAGE_DIM as usize)
+        .set_max_height(MAX_IMAGE_DIM as usize);
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), opts);
-    let data = dec.decode().map_err(|e| format!("JPEG: {e:?}"))?;
+    dec.decode_headers().map_err(|e| format!("JPEG: {e:?}"))?;
     let (w, h) = dec.dimensions().ok_or("JPEG: no image header")?;
+    let w32 = u32::try_from(w).map_err(|_| "JPEG: width exceeds limit")?;
+    let h32 = u32::try_from(h).map_err(|_| "JPEG: height exceeds limit")?;
+    validate_image_dims(w32, h32, "JPEG")?;
+    let data = dec.decode().map_err(|e| format!("JPEG: {e:?}"))?;
     let channels = dec.output_colorspace().map_or(3, |c| c.num_components());
     if !(1..=4).contains(&channels) {
         return Err("JPEG: unsupported colour space".into());
     }
-    Ok((w as u32, h as u32, channels, data))
+    Ok((w32, h32, channels, data))
 }
 
 /// Encode a linear-light image as an 8-bit sRGB RGBA PNG.
