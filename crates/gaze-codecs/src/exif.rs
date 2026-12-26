@@ -313,7 +313,7 @@ pub(crate) fn jpeg_exif(file: &[u8]) -> Option<&[u8]> {
         if marker == 0xe1 && body.starts_with(EXIF_PREFIX) {
             return Some(&body[EXIF_PREFIX.len()..]);
         }
-        i += 2 + len;
+        i = i.checked_add(2 + len)?;
     }
 }
 
@@ -329,7 +329,7 @@ fn png_exif(file: &[u8]) -> Option<&[u8]> {
             b"IEND" => return None,
             _ => {}
         }
-        i = i + 12 + len;
+        i = i.checked_add(12)?.checked_add(len)?;
     }
     None
 }
@@ -342,7 +342,7 @@ fn webp_exif(file: &[u8]) -> Option<&[u8]> {
         if &file[i..i + 4] == b"EXIF" {
             return Some(strip_prefix(body));
         }
-        i += 8 + len + (len & 1);
+        i = i.checked_add(8)?.checked_add(len)?.checked_add(len & 1)?;
     }
     None
 }

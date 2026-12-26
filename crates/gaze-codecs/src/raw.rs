@@ -15,7 +15,6 @@ pub struct Preview<'a> {
 const COMPRESSION: u16 = 0x0103;
 const STRIP_OFFSETS: u16 = 0x0111;
 const STRIP_BYTE_COUNTS: u16 = 0x0117;
-const SUB_IFDS: u16 = 0x014a;
 const JPEG_OFFSET: u16 = 0x0201;
 const JPEG_LENGTH: u16 = 0x0202;
 /// Panasonic RW2's JpgFromRaw: the preview stored inline in IFD0.
@@ -32,18 +31,7 @@ pub fn extract_preview(file: &[u8]) -> Option<Preview<'_>> {
     }
     let t = Tiff::parse(file)?;
     let mut best: Option<Preview<'_>> = None;
-    for ifd in t.chain() {
-        visit(&ifd, &mut best);
-        // SubIFDs hold the full-size previews of NEF and DNG; DNG may nest once more.
-        for i in 0..8 {
-            let Some(sub) = ifd.sub(SUB_IFDS, i) else { break };
-            visit(&sub, &mut best);
-            for j in 0..4 {
-                let Some(subsub) = sub.sub(SUB_IFDS, j) else { break };
-                visit(&subsub, &mut best);
-            }
-        }
-    }
+    t.walk_ifds(|ifd| visit(&ifd, &mut best));
     best
 }
 
@@ -118,6 +106,6 @@ fn jpeg_frame(j: &[u8]) -> Option<(u16, u16)> {
         if len < 2 {
             return None;
         }
-        i += 2 + len;
+        i = i.checked_add(2 + len)?;
     }
 }

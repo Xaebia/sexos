@@ -46,6 +46,49 @@ const CALLS: [(u16, &str); 25] = [
 ];
 const LAST_WITHOUT_RESULT: u16 = 4476;
 
+/// Ampere's ray tracing cores, as instructions of ours (not SPIR-V's) with a result type
+/// and id: store four words in a slot, trace (from the root where the operand holds), load
+/// a slot of the last trace.
+pub const TRACE_STORE: u16 = 0xffe0;
+pub const TRACE_GO: u16 = 0xffe1;
+pub const TRACE_LOAD: u16 = 0xffe2;
+/// The functions that stand for them in GLSL; their bodies are never used.
+const CORE_CALLS: [(&str, u16); 3] = [("rtStore", TRACE_STORE), ("rtTrace", TRACE_GO), ("rtLoad", TRACE_LOAD)];
+
+fn core_calls(m: &Module) -> BTreeMap<u32, u16> {
+    let named = |i: &[u32]| {
+        let name: Vec<u8> = i[1..].iter().flat_map(|w| w.to_le_bytes()).collect();
+        CORE_CALLS.iter().find(|c| name.strip_prefix(c.0.as_bytes()).is_some_and(|r| r.first() == Some(&b'('))).map(|c| (i[0], c.1))
+    };
+    m.insts().filter(|i| i.op == op::NAME).filter_map(|i| named(i.args)).collect()
+}
+
+/// `words` with its calls of [`CORE_CALLS`] as those instructions, or `None` without any.
+pub fn cores(words: &[u32]) -> Result<Option<Vec<u32>>, Error> {
+    let m = Module::parse(words)?;
+    let calls = core_calls(&m);
+    if calls.is_empty() {
+        return Ok(None);
+    }
+    let mut out = words[..5].to_vec();
+    for i in m.insts() {
+        let (o, a) = core_call(&calls, i.op, i.args.to_vec());
+        out.push((a.len() as u32 + 1) << 16 | u32::from(o));
+        out.extend(a);
+    }
+    Ok(Some(out))
+}
+
+fn core_call(calls: &BTreeMap<u32, u16>, o: u16, mut a: Vec<u32>) -> (u16, Vec<u32>) {
+    match a.get(2).filter(|_| o == op::FUNCTION_CALL).and_then(|f| calls.get(f)) {
+        Some(&core) => {
+            a.remove(2);
+            (core, a)
+        }
+        None => (o, a),
+    }
+}
+
 /// Whether operand `k` of an instruction outside of functions names an id.
 fn names_global(o: u16, a: &[u32], k: usize) -> bool {
     match o {
@@ -68,9 +111,13 @@ struct Library {
 }
 
 /// The library's module, its ids moved up by `base`.
-fn library(base: u32) -> Result<Library, Error> {
+fn library(base: u32, on_cores: bool) -> Result<Library, Error> {
     let bad = Error::Shape("the ray query library");
-    let words = words_from_bytes(include_bytes!("../shaders/lib/rays.spv")).ok_or(bad)?;
+    let words = if on_cores {
+        cores(&words_from_bytes(include_bytes!("../shaders/lib/rays_cores.spv")).ok_or(bad)?)?.ok_or(bad)?
+    } else {
+        words_from_bytes(include_bytes!("../shaders/lib/rays.spv")).ok_or(bad)?
+    };
     let m = Module::parse(&words)?;
     let mut l = Library { bound: m.bound, insts: Vec::new(), functions: BTreeMap::new(), glsl: 0, query: 0, main: 0 };
     let mut pointers = BTreeMap::new();
@@ -120,13 +167,14 @@ fn library(base: u32) -> Result<Library, Error> {
     Ok(l)
 }
 
-/// `words` without its ray queries, or `None` if it has none.
-pub fn link(words: &[u32]) -> Result<Option<Vec<u32>>, Error> {
+/// `words` without its ray queries, or `None` if it has none. `on_cores`: the ray tracing
+/// cores walk the tree, otherwise the shader itself.
+pub fn link(words: &[u32], on_cores: bool) -> Result<Option<Vec<u32>>, Error> {
     let m = Module::parse(words)?;
     if !m.insts().any(|i| matches!(i.op, TYPE_RAY_QUERY | TYPE_ACCELERATION_STRUCTURE)) {
         return Ok(None);
     }
-    let mut lib = library(m.bound)?;
+    let mut lib = library(m.bound, on_cores)?;
     let mut out = words[..5].to_vec();
     out[3] = m.bound + lib.bound;
     let put = |out: &mut Vec<u32>, o: u16, a: &[u32]| {

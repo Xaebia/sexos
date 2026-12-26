@@ -343,7 +343,7 @@ fn stage(gpu: &Gpu, slot: draw::Slot, kind: u32) -> Env {
 fn thread(env: &Env, lane: u32, pixel: Pixel) -> Th {
     let mut p = [false; 8];
     p[7] = true;
-    Th { pixel, r: [0; 256], p, pc: env.prog, tid: [0; 3], lane, at: None, done: false, bars: 0, local: Vec::new() }
+    Th { pixel, r: [0; 256], p, pc: env.prog, tid: [0; 3], lane, at: None, done: false, bars: 0, local: Vec::new(), cores: None }
 }
 
 fn draw_all(gpu: &mut Gpu, indexed: bool) {

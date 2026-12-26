@@ -124,15 +124,15 @@ impl<Q: Queue> Device<Q> {
         match self.program(f) {
             Ok(fragment) => Ok(GraphicsPipeline { vertex, fragment, state }),
             Err(e) => {
-                self.heap.free(vertex.at, vertex.bytes)?;
+                self.destroy_buffer(Buffer { va: vertex.at, bytes: vertex.bytes })?;
                 Err(e)
             }
         }
     }
 
     pub fn destroy_graphics_pipeline(&mut self, p: GraphicsPipeline) -> Result<(), Error> {
-        self.heap.free(p.vertex.at, p.vertex.bytes)?;
-        Ok(self.heap.free(p.fragment.at, p.fragment.bytes)?)
+        self.destroy_buffer(Buffer { va: p.vertex.at, bytes: p.vertex.bytes })?;
+        self.destroy_buffer(Buffer { va: p.fragment.at, bytes: p.fragment.bytes })
     }
 
     pub fn create_resolver(&mut self) -> Result<Resolver, Error> {

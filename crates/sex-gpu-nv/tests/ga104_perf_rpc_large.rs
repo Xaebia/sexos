@@ -9,7 +9,7 @@ use sex_gpu_nv::regs::{self, falcon as F};
 use sex_gpu_nv::rm::{
     self, Session, CLIENT, CMD_INTERNAL_PERF_BOOST_SET_2X, CONTROL_HDR, FN_GSP_RM_CONTROL,
     PERF_BOOST_DURATION_INFINITE, PERF_BOOST_DURATION_MAX, PERF_BOOST_FLAG_BOOST,
-    PERF_BOOST_FLAG_CLEAR, PERF_BOOST_SET_2X_SIZE, SUBDEVICE,
+    PERF_BOOST_FLAG_CLEAR, CLK_DOMAIN_MEMORY, ClockNow, PERF_BOOST_SET_2X_SIZE, SUBDEVICE, CMD_PERF_SET_POWERSTATE,
 };
 use sex_gpu_nv::rpc::{
     self, LargeReply, LargeRpcErr, LargeRpcIo, FN_CONTINUATION_RECORD, RPC_LARGE_MAX_RECORDS,
@@ -192,6 +192,91 @@ fn session_set_perf_boost_sends_exact_rm_control() {
         sim.seen_controls[2],
         (CLIENT, SUBDEVICE, CMD_INTERNAL_PERF_BOOST_SET_2X, vec![2, 0, 0, 0, 30, 0, 0, 0])
     );
+}
+
+#[test]
+fn session_set_power_source_sends_ac_or_battery() {
+    let l = msgq::shared_layout();
+    let sizes = Sizes {
+        booter: PAGE,
+        rm_image: PAGE,
+        radix3_l2: PAGE,
+        signature: PAGE,
+        bootloader: PAGE,
+        shm: l.total,
+        fwsec_max: PAGE,
+    };
+    let mut pool = vec![0u8; sizes.total()];
+    let mut scratch = vec![0u8; 2 * MAX_MSG];
+    let mut mem = Memory::carve(&mut pool, 0x1000_0000, &sizes, &mut scratch).unwrap();
+    msgq::init_shared(&mut mem.shm).unwrap();
+    let mut sim = PerfBoostSim {
+        shm_ptr: mem.shm.cpu.as_mut_ptr(),
+        shm_len: mem.shm.cpu.len(),
+        cmd_read: 0,
+        msg_slot: 0,
+        reply_status: 0,
+        seen_controls: Vec::new(),
+    };
+    let mut clk = NoopClock;
+    let mut s = Session::new(&mut mem, 0, 0);
+    s.polls = 10;
+
+    assert_eq!(CMD_PERF_SET_POWERSTATE, 0x2080_205b);
+    s.set_power_source(&mut sim, &mut clk, true).unwrap();
+    s.set_power_source(&mut sim, &mut clk, false).unwrap();
+    sim.reply_status = 0x56; // NV_ERR_GPU_NOT_FULL_POWER
+    assert_eq!(
+        s.set_power_source(&mut sim, &mut clk, true),
+        Err(Error::Rm { what: CMD_PERF_SET_POWERSTATE, status: 0x56 })
+    );
+    assert_eq!(sim.seen_controls.len(), 3);
+    assert_eq!(sim.seen_controls[0], (CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, vec![0, 0, 0, 0]));
+    assert_eq!(sim.seen_controls[1], (CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, vec![1, 0, 0, 0]));
+}
+
+#[test]
+fn session_reads_clocks_as_nvidia_smi_does() {
+    let l = msgq::shared_layout();
+    let sizes = Sizes {
+        booter: PAGE,
+        rm_image: PAGE,
+        radix3_l2: PAGE,
+        signature: PAGE,
+        bootloader: PAGE,
+        shm: l.total,
+        fwsec_max: PAGE,
+    };
+    let mut pool = vec![0u8; sizes.total()];
+    let mut scratch = vec![0u8; 2 * MAX_MSG];
+    let mut mem = Memory::carve(&mut pool, 0x1000_0000, &sizes, &mut scratch).unwrap();
+    msgq::init_shared(&mut mem.shm).unwrap();
+    let mut sim = PerfBoostSim {
+        shm_ptr: mem.shm.cpu.as_mut_ptr(),
+        shm_len: mem.shm.cpu.len(),
+        cmd_read: 0,
+        msg_slot: 0,
+        reply_status: 0,
+        seen_controls: Vec::new(),
+    };
+    let mut clk = NoopClock;
+    let mut s = Session::new(&mut mem, 0, 0);
+    s.polls = 10;
+
+    // The simulator echoes the request, so words the request leaves zero read back zero.
+    assert_eq!(s.pstate_now(&mut sim, &mut clk), Ok(0));
+    assert_eq!(s.clock_now(&mut sim, &mut clk, CLK_DOMAIN_MEMORY), Ok(ClockNow::default()));
+    assert_eq!(s.temperature_now(&mut sim, &mut clk), Ok(0));
+    assert_eq!(s.limit_times::<4>(&mut sim, &mut clk), Ok([0, 0, 0, 0x3f]));
+    let word = |c: &[u8], i: usize| u32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap());
+    let sent: Vec<_> = sim.seen_controls.iter().map(|c| (c.2, c.3.len(),
+        (0..c.3.len() / 4).filter(|&i| word(&c.3, i) != 0).map(|i| (i, word(&c.3, i))).collect::<Vec<_>>())).collect();
+    assert_eq!(sent, [
+        (0x2080_a068, 4, vec![]),
+        (0x2080_9004, 1544, vec![(1, 1), (3, 0x10)]),
+        (0x2080_8513, 1432, vec![(0, 1), (2, 0x2c), (3, 3), (5, 1), (8, 0x1500)]),
+        (0x2080_a081, 1872, vec![(3, 0x3f)]),
+    ]);
 }
 
 // ---------------------------------------------------------------------------

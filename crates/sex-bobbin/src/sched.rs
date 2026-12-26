@@ -11,13 +11,13 @@
 //!
 //! Instructions are not reordered yet (V3 step 2).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::sm86::{Ctl, Instr, Op, OpR, Pred, PT, RZ};
+use crate::sm86::{Ctl, Instr, Op, OpR, Pred, PT, RZ, TRACE_IN, TRACE_OUT};
 
 /// Cycles until a fixed-latency result may be read by most instructions: the slowest
 /// pair in NVIDIA's Ampere table, as Mesa publishes it (NAK sm80_instr_latencies.rs,
@@ -103,8 +103,10 @@ fn is_fence<R>(op: &OpR<R>) -> bool {
 /// The fewest cycles an instruction holds the issue slot (ptxas: branches, EXIT, BSYNC
 /// and BAR 5; ops that set a scoreboard 2, so the next instruction may wait on it).
 fn min_stall(op: &Op) -> u8 {
-    if matches!(op, OpR::Membar { .. }) {
+    if matches!(op, OpR::Membar { .. } | OpR::TtuOpen { .. }) {
         6
+    } else if matches!(op, OpR::TtuFuse { .. }) {
+        4
     } else if is_control(op) {
         5
     } else if op.variable_latency() {
@@ -194,22 +196,64 @@ fn pad_long_latency(code: Vec<Instr>) -> Vec<Instr> {
         k += 1 + insert_after[j] as usize;
     }
     at[n] = k;
-    let target = |j: usize, rel: i64| (j as i64 + 1 + rel / 16) as usize;
     let mut out = Vec::with_capacity(k);
-    for (j, mut i) in code.into_iter().enumerate() {
-        match &mut i.op {
-            OpR::Bra { rel } | OpR::Bssy { rel, .. } => {
-                let t = target(j, *rel);
-                *rel = (at[t] as i64 - at[j] as i64 - 1) * 16;
-            }
-            _ => {}
-        }
-        out.push(i);
+    for (j, i) in code.iter().enumerate() {
+        out.push(*i);
         if insert_after[j] {
             out.push(Instr::new(OpR::Nop));
         }
     }
+    move_branches(&code, &at, &mut out);
     out
+}
+
+/// Writes out every [`OpR::Trace`] as a session with the ray tracing cores.
+pub fn open_traces(code: Vec<Instr>) -> Vec<Instr> {
+    let mut at = Vec::with_capacity(code.len() + 1);
+    let mut out: Vec<Instr> = Vec::with_capacity(code.len());
+    for i in &code {
+        at.push(out.len());
+        let OpR::Trace { s, d, first } = i.op else {
+            out.push(*i);
+            continue;
+        };
+        let pair = |r: u8| if r == RZ { RZ } else { r + 2 };
+        let start = out.len();
+        out.push(Instr::new(OpR::TtuOpen { dual: s[3] != RZ }));
+        out.push(Instr::new(OpR::Nop));
+        out.push(Instr::new(OpR::TtuFuse { n: 0 }));
+        for (slot, a) in TRACE_IN.into_iter().zip(s).filter(|x| x.1 != RZ) {
+            let (pred, pred_not) = match slot {
+                0x10 | 0x18 | 0x19 => (first.0, !first.1),
+                0x20 => first,
+                _ => (PT, false),
+            };
+            out.push(Instr { pred, pred_not, ..Instr::new(OpR::TtuSt { slot, a, b: pair(a) }) });
+        }
+        out.push(Instr::new(OpR::TtuGo));
+        for (slot, d) in TRACE_OUT.into_iter().zip(d) {
+            let close = slot == 0x30;
+            if d != RZ || close {
+                out.push(Instr::new(OpR::TtuLd { d, d2: pair(d), slot, close }));
+            }
+        }
+        out[start + 2].op = OpR::TtuFuse { n: (out.len() - start - 3) as u8 };
+    }
+    at.push(out.len());
+    move_branches(&code, &at, &mut out);
+    out
+}
+
+/// Points the branches of `code` right again in `out`, where instruction `k` is at `at[k]`.
+fn move_branches(code: &[Instr], at: &[usize], out: &mut [Instr]) {
+    for (j, i) in code.iter().enumerate() {
+        if let OpR::Bra { rel } | OpR::Bssy { rel, .. } = i.op {
+            let to = at[(j as i64 + 1 + rel / 16) as usize];
+            if let OpR::Bra { rel } | OpR::Bssy { rel, .. } = &mut out[at[j]].op {
+                *rel = (to as i64 - at[j] as i64 - 1) * 16;
+            }
+        }
+    }
 }
 
 /// Sets every instruction's control bits. Branch offsets must already be final.
@@ -241,8 +285,9 @@ pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
             need = need.max(max_ready);
             wait = ALL_SBS;
         }
-        if matches!(code[j].op, OpR::CctlIvall) {
-            // As ptxas: only once every earlier access has finished.
+        if matches!(code[j].op, OpR::CctlIvall | OpR::TtuOpen { .. }) {
+            // As ptxas: only once every earlier access has finished. (A session with the
+            // cores starts with everything it stores at hand.)
             wait = ALL_SBS;
         }
         if j > 0 && matches!(code[j - 1].op, OpR::Bra { .. }) {
@@ -386,6 +431,10 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
         let u = uses(i);
         let c = i.ctl;
         let at = |what: &str| format!("{j:#06x}: {what} ({:?})", i.op);
+        if c.wait != 0 && matches!(i.op, OpR::TtuSt { .. } | OpR::TtuGo | OpR::TtuLd { .. }) {
+            // nvdisasm refuses it.
+            return Err(at("waits inside a session with the ray tracing cores"));
+        }
         for m in s.pend_w.iter_mut().chain(s.pend_r.iter_mut()) {
             *m &= !c.wait;
         }
@@ -509,6 +558,7 @@ pub fn pinned_op<R>(op: &OpR<R>) -> bool {
     matches!(
         op,
         OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::MovOut { .. } | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync
+            | OpR::Trace { .. } | OpR::TtuOpen { .. } | OpR::TtuFuse { .. } | OpR::TtuSt { .. } | OpR::TtuGo | OpR::TtuLd { .. }
     ) || is_fence(op)
 }
 
@@ -592,12 +642,30 @@ impl Node {
     }
 }
 
-/// The issue order for one basic block (a permutation of `0..g.len()`).
-pub fn order(g: &[Node]) -> Vec<usize> {
-    let n = g.len();
-    if n < 2 {
-        return (0..n).collect();
+/// Ampere QMD register count for `high` registers (`R0..R(high-1)` used). Like ptxas
+/// (its "Used N registers" is highest `Rn + 3` on sm_70+: `-maxrregcount 48` gives
+/// `R45` at most), the count names two registers past the last one used; Ampere
+/// allocates in steps of 8, between 16 and 255.
+pub(crate) fn reg_count_for_high(high: usize) -> u32 {
+    (((high as u32).max(1) + 2 + 7) & !7).clamp(16, 255)
+}
+
+/// Computes the Ampere QMD register count directly from emitted instructions so no
+/// emitter can drift out of sync with the hardware `+2` padding invariant.
+pub fn reg_count(code: &[Instr]) -> u32 {
+    let mut high = 0usize;
+    for i in code {
+        i.op.regs(&mut |r, _, w| {
+            if r != RZ {
+                high = high.max(r as usize + w as usize);
+            }
+        });
     }
+    reg_count_for_high(high)
+}
+
+fn build_dag(g: &[Node]) -> (Vec<Vec<(usize, u32)>>, Vec<usize>, Vec<u32>) {
+    let n = g.len();
     // succ[i]: (j, cycles j must wait after i issues).
     let mut succ: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
     let mut preds = vec![0usize; n];
@@ -633,6 +701,16 @@ pub fn order(g: &[Node]) -> Vec<usize> {
     for i in (0..n).rev() {
         height[i] = succ[i].iter().map(|&(j, l)| l + height[j]).max().unwrap_or(0) + 1;
     }
+    (succ, preds, height)
+}
+
+/// The issue order for one basic block (a permutation of `0..g.len()`).
+pub fn order(g: &[Node]) -> Vec<usize> {
+    let n = g.len();
+    if n < 2 {
+        return (0..n).collect();
+    }
+    let (succ, mut preds, height) = build_dag(g);
     let mut earliest = vec![0u32; n];
     let mut done = vec![false; n];
     let mut out = Vec::with_capacity(n);
@@ -649,6 +727,155 @@ pub fn order(g: &[Node]) -> Vec<usize> {
         t = t.max(earliest[pick]) + 1;
         done[pick] = true;
         out.push(pick);
+        for &(j, l) in &succ[pick] {
+            preds[j] -= 1;
+            earliest[j] = earliest[j].max(t - 1 + l);
+        }
+    }
+    out
+}
+
+/// Pressure-aware issue order for one basic block before register/predicate allocation.
+/// Uses the same dependence DAG and latency heights as [`order`], but tracks live
+/// registers and predicates (including values live-out of or live-through the block):
+/// avoids pushing live predicates past `pred_limit` (preventing `demote_pred` bloat)
+/// and, once live registers reach `reg_limit`, prefers pressure-neutral/reducing work
+/// in source order instead of pulling unrelated ops forward across load waits.
+pub fn order_pressured(
+    g: &[Node],
+    reg_limit: usize,
+    pred_limit: usize,
+    live_through_r: usize,
+    live_through_p: usize,
+    live_out_r: &[u64],
+    live_out_p: &[u64],
+) -> Vec<usize> {
+    let n = g.len();
+    if n < 2 {
+        return (0..n).collect();
+    }
+    let (succ, mut preds, height) = build_dag(g);
+    let mut rem_r: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut rem_p: BTreeMap<u64, usize> = BTreeMap::new();
+    for &r in live_out_r {
+        *rem_r.entry(r).or_insert(0) += 1;
+    }
+    for &p in live_out_p {
+        *rem_p.entry(p).or_insert(0) += 1;
+    }
+    for nd in g {
+        for &r in &nd.reads {
+            *rem_r.entry(r).or_insert(0) += 1;
+        }
+        for &p in &nd.pred_reads {
+            *rem_p.entry(p).or_insert(0) += 1;
+        }
+    }
+    // Live entering the block: read here (or live-out) before being written here.
+    let (mut written_r, mut written_p) = (BTreeSet::new(), BTreeSet::new());
+    let (mut cur_r, mut cur_p) = (BTreeSet::new(), BTreeSet::new());
+    for nd in g {
+        for &r in &nd.reads {
+            if !written_r.contains(&r) {
+                cur_r.insert(r);
+            }
+        }
+        for &p in &nd.pred_reads {
+            if !written_p.contains(&p) {
+                cur_p.insert(p);
+            }
+        }
+        for &r in &nd.writes {
+            written_r.insert(r);
+        }
+        for &p in &nd.pred_writes {
+            written_p.insert(p);
+        }
+    }
+    for &r in live_out_r {
+        if !written_r.contains(&r) {
+            cur_r.insert(r);
+        }
+    }
+    for &p in live_out_p {
+        if !written_p.contains(&p) {
+            cur_p.insert(p);
+        }
+    }
+    let delta = |i: usize, cur_r: &BTreeSet<u64>, cur_p: &BTreeSet<u64>, rem_r: &BTreeMap<u64, usize>, rem_p: &BTreeMap<u64, usize>| -> (i32, i32) {
+        let nd = &g[i];
+        let step = |reads: &[u64], writes: &[u64], cur: &BTreeSet<u64>, rem: &BTreeMap<u64, usize>| -> i32 {
+            let mut kill = BTreeSet::new();
+            for &x in reads {
+                let cnt = reads.iter().filter(|&&y| y == x).count();
+                if rem.get(&x).copied().unwrap_or(0) == cnt && cur.contains(&x) {
+                    kill.insert(x);
+                }
+            }
+            let mut add = BTreeSet::new();
+            for &x in writes {
+                if (!cur.contains(&x) || kill.contains(&x)) && rem.get(&x).copied().unwrap_or(0) > 0 {
+                    add.insert(x);
+                }
+            }
+            add.len() as i32 - kill.len() as i32
+        };
+        (
+            step(&nd.reads, &nd.writes, cur_r, rem_r),
+            step(&nd.pred_reads, &nd.pred_writes, cur_p, rem_p),
+        )
+    };
+    let mut earliest = vec![0u32; n];
+    let mut done = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    let mut t = 0u32;
+    while out.len() < n {
+        let tot_r = cur_r.len() + live_through_r;
+        let tot_p = cur_p.len() + live_through_p;
+        let pick = (0..n)
+            .filter(|&i| !done[i] && preds[i] == 0)
+            .min_by_key(|&i| {
+                let (dr, dp) = delta(i, &cur_r, &cur_p, &rem_r, &rem_p);
+                let p_over = dp > 0 && tot_p as i32 + dp > pred_limit as i32;
+                let r_over = dr > 0 && tot_r as i32 + dr > reg_limit as i32;
+                let wait = earliest[i] > t;
+                if tot_r >= reg_limit || r_over || p_over {
+                    (p_over, r_over, dr.max(0), dr, dp, wait, core::cmp::Reverse(0u32), i as u32, i)
+                } else {
+                    (false, false, 0, 0, 0, wait, core::cmp::Reverse(height[i]), earliest[i], i)
+                }
+            })
+            .unwrap();
+        t = t.max(earliest[pick]) + 1;
+        done[pick] = true;
+        out.push(pick);
+        let nd = &g[pick];
+        for &r in &nd.reads {
+            if let Some(c) = rem_r.get_mut(&r) {
+                *c -= 1;
+                if *c == 0 {
+                    cur_r.remove(&r);
+                }
+            }
+        }
+        for &p in &nd.pred_reads {
+            if let Some(c) = rem_p.get_mut(&p) {
+                *c -= 1;
+                if *c == 0 {
+                    cur_p.remove(&p);
+                }
+            }
+        }
+        for &r in &nd.writes {
+            if rem_r.get(&r).copied().unwrap_or(0) > 0 {
+                cur_r.insert(r);
+            }
+        }
+        for &p in &nd.pred_writes {
+            if rem_p.get(&p).copied().unwrap_or(0) > 0 {
+                cur_p.insert(p);
+            }
+        }
         for &(j, l) in &succ[pick] {
             preds[j] -= 1;
             earliest[j] = earliest[j].max(t - 1 + l);

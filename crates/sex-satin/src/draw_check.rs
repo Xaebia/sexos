@@ -223,9 +223,9 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     let squares = corners.len() as u32;
     corners.extend(POSTERS.iter().flat_map(|&[x, y, side]| square(x, y, side)));
     let data = words(&corners, size);
-    let vertices = dev.create_buffer(4 * data.len() as u64)?;
+    let vertices = dev.create_local_buffer(4 * data.len() as u64)?;
     dev.write(&vertices, 0, &data)?;
-    let indices = dev.create_buffer(4 * 12)?;
+    let indices = dev.create_local_buffer(4 * 12)?;
     // The second square's come first: `first` must count.
     let order: Vec<u32> = SQUARE.iter().map(|i| i + 4).chain(SQUARE).collect();
     dev.write(&indices, 0, &order)?;
@@ -326,9 +326,9 @@ fn targets<Q: Queue>(dev: &mut Device<Q>) -> Result<usize, Error> {
     }
     let corners = square(8.0, 4.0, 48.0);
     let data = words(&corners, [f64::from(SIDE); 2]);
-    let vertices = dev.create_buffer(4 * data.len() as u64)?;
+    let vertices = dev.create_local_buffer(4 * data.len() as u64)?;
     dev.write(&vertices, 0, &data)?;
-    let indices = dev.create_buffer(16)?;
+    let indices = dev.create_local_buffer(16)?;
     let order = [9, 0, 1, 2, 2, 1, 3, 9];
     dev.write(&indices, 0, &core::array::from_fn::<u32, 4, _>(|k| order[2 * k] | order[2 * k + 1] << 16))?;
     let mut state = State { depth: Some(Compare::LessEqual), ..State::default() };

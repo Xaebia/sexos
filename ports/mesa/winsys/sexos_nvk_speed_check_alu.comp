@@ -1,0 +1,19 @@
+#version 450
+// FP32 FMA throughput: 8 independent fma() chains x 4 unrolled = 32 FMAs per loop pass.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint iters; float seed; } p;
+layout(set = 0, binding = 0, std430) buffer Out { float v[]; } o;
+#define STEP a0 = fma(a0, m, c); a1 = fma(a1, m, c); a2 = fma(a2, m, c); a3 = fma(a3, m, c); \
+             a4 = fma(a4, m, c); a5 = fma(a5, m, c); a6 = fma(a6, m, c); a7 = fma(a7, m, c);
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    float a0 = float(id) * 1e-7 + p.seed;
+    float a1 = a0 + 1.0, a2 = a0 + 2.0, a3 = a0 + 3.0;
+    float a4 = a0 + 4.0, a5 = a0 + 5.0, a6 = a0 + 6.0, a7 = a0 + 7.0;
+    const float m = 0.9999999;
+    const float c = 1e-7;
+    for (uint i = 0u; i < p.iters; i++) {
+        STEP STEP STEP STEP
+    }
+    o.v[id] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}
