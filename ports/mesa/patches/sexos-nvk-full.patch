@@ -8660,7 +8660,7 @@ index 782a78851e47ca9c1b6be3125e3df5de8acb3394..c093ea7f7cd962ca88c9314a752868cc
  nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
                         const VkAllocationCallbacks *alloc,
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
-index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d665bca9b 100644
+index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..6bbb4c932f87b8e4a34e4d101311a955be1e241a 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
 +++ b/src/nouveau/vulkan/nvk_wsi.c
 @@ -7,6 +7,14 @@
@@ -8678,7 +8678,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
  {
-@@ -14,6 +22,464 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -14,6 +22,473 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
     return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
  }
  
@@ -8968,6 +8968,18 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +   return VK_SUCCESS;
 +}
 +
++static bool
++nvk_sexos_image_done(void *user, uint32_t image_index, bool wait)
++{
++   struct nvk_sexos_swapchain *chain = user;
++   if (!chain->base.fences || chain->base.fences[image_index] == VK_NULL_HANDLE)
++      return true;
++   /* A lost device ends the wait too: nothing more will be drawn. */
++   return chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                         &chain->base.fences[image_index],
++                                         VK_TRUE, wait ? UINT64_MAX : 0) != VK_TIMEOUT;
++}
++
 +static VkResult
 +nvk_sexos_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 +                                  uint32_t image_index,
@@ -8979,21 +8991,14 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +   struct nvk_sexos_swapchain *chain = (struct nvk_sexos_swapchain *)wsi_chain;
 +   assert(image_index < chain->base.image_count);
 +
-+   if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
-+      chain->base.wsi->WaitForFences(chain->base.device, 1,
-+                                     &chain->base.fences[image_index],
-+                                     VK_TRUE, UINT64_MAX);
-+   }
-+
 +   uint8_t flags = 0u;
 +   if (chain->wsi_sc.surface && chain->wsi_sc.surface->caps.supports_direct_scanout)
 +      flags |= SEXOS_PRESENT_FLAG_DIRECT_SCANOUT;
 +
-+   struct sexos_present_token tok;
-+   enum sexos_swapchain_status st = sexos_nvk_wsi_present(
-+      &chain->wsi_sc, image_index, flags,
-+      (const uint32_t *)chain->images[image_index].cpu_map,
-+      chain->images[image_index].row_pitches[0], &tok);
++   /* Waits for the image's fence, unless the program said that it comes back
++    * to show finished images (sexos_nvk_wsi_defer_presents). */
++   enum sexos_swapchain_status st =
++      sexos_nvk_wsi_present_drawn(&chain->wsi_sc, image_index, flags);
 +   if (st != SEXOS_SWAPCHAIN_OK)
 +      return VK_ERROR_SURFACE_LOST_KHR;
 +
@@ -9005,6 +9010,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +                            const VkAllocationCallbacks *pAllocator)
 +{
 +   struct nvk_sexos_swapchain *chain = (struct nvk_sexos_swapchain *)wsi_chain;
++   sexos_nvk_wsi_drop_pending(&chain->wsi_sc);
 +   for (uint32_t i = 0; i < chain->base.image_count; i++) {
 +      if (chain->images[i].image != VK_NULL_HANDLE)
 +         wsi_destroy_image(&chain->base, &chain->images[i]);
@@ -9086,6 +9092,9 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +   }
 +
++   chain->wsi_sc.image_done = nvk_sexos_image_done;
++   chain->wsi_sc.image_done_user = chain;
++
 +   /* Name each image's GPU memory to Display, so the desktop compositor can
 +    * read the frame straight from it and the CPU copy at present is skipped.
 +    * The bytes are the ones cpu_map shows (the blit buffer when there is one).
@@ -9143,7 +9152,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
  VkResult
  nvk_init_wsi(struct nvk_physical_device *pdev)
  {
-@@ -34,7 +500,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
+@@ -34,7 +509,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
     if (result != VK_SUCCESS)
        return result;
  
@@ -9173,7 +9182,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
     pdev->wsi_device.supports_modifiers =
        pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
  
-@@ -47,5 +535,12 @@ void
+@@ -47,5 +544,12 @@ void
  nvk_finish_wsi(struct nvk_physical_device *pdev)
  {
     pdev->vk.wsi_device = NULL;

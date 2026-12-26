@@ -206,6 +206,90 @@ test_bound_surface(void)
       assert(sexos_nvk_wsi_bind_surface(100u + i, NULL));
 }
 
+static bool g_drawn[4];
+static unsigned g_waits = 0u;
+
+static bool
+mock_image_done(void *user, uint32_t image, bool wait)
+{
+   assert(user == g_drawn);
+   if (wait && !g_drawn[image]) {
+      g_waits++;
+      g_drawn[image] = true;
+   }
+   return g_drawn[image];
+}
+
+/* A frame on an image the GPU has not finished; returns the image. */
+static uint32_t
+draw_and_present(struct sexos_nvk_wsi_swapchain *sc)
+{
+   uint32_t idx = 9u;
+   assert(sexos_nvk_wsi_acquire(sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   for (unsigned i = 0; i < sc->pending_count; i++)
+      assert(sc->pending[i] != idx); /* never one that is still to be shown */
+   g_drawn[idx] = false;
+   assert(sexos_nvk_wsi_present_drawn(sc, idx, 0u) == SEXOS_SWAPCHAIN_OK);
+   return idx;
+}
+
+static void
+test_deferred_present(uint8_t images)
+{
+   unsigned one = 1u;
+   const struct sexos_nvk_wsi_target target = {
+      .width = 64u, .height = 32u, .present = mock_target_present, .user = &one,
+   };
+   assert(sexos_nvk_wsi_bind_surface(43u, &target));
+   struct sexos_nvk_surface surface;
+   assert(sexos_nvk_wsi_open_surface(43u, 0u, &surface) == SEXOS_SWAPCHAIN_OK);
+   static uint32_t fb[4][64 * 32];
+   uint64_t handles[4] = { 1u, 2u, 3u, 4u };
+   void *ptrs[4];
+   for (unsigned i = 0; i < 4; i++) {
+      ptrs[i] = fb[i];
+      fb[i][64 * 2 + 3] = 0xFF000000u + i;
+   }
+   uint32_t strides[4] = { 256u, 256u, 256u, 256u };
+   struct sexos_nvk_wsi_swapchain sc;
+   assert(sexos_nvk_wsi_create_swapchain(&surface, SEXOS_PRESENT_MODE_MAILBOX,
+                                         SEXOS_SWAPCHAIN_FORMAT_XRGB8888, 64u, 32u, images,
+                                         handles, ptrs, strides, &sc) == SEXOS_SWAPCHAIN_OK);
+   sc.image_done = mock_image_done;
+   sc.image_done_user = g_drawn;
+   g_waits = 0u;
+
+   /* Not asked for: every present waits for its own image and shows it. */
+   unsigned shown = g_target_presents;
+   uint32_t first = draw_and_present(&sc);
+   assert(g_waits == 1u && g_target_presents == shown + 1u);
+   assert(g_target_pixel == 0xFF000000u + first && !sexos_nvk_wsi_show_pending());
+
+   sexos_nvk_wsi_defer_presents(true);
+   shown = g_target_presents;
+   g_waits = 0u;
+   first = draw_and_present(&sc);
+   assert(g_waits == 0u && g_target_presents == shown && sexos_nvk_wsi_show_pending());
+   /* The next one waits for the one before, and shows that one. */
+   uint32_t second = draw_and_present(&sc);
+   assert(second != first && g_waits == 1u && g_target_presents == shown + 1u);
+   assert(g_target_pixel == 0xFF000000u + first);
+   /* Nothing more is presented: the last image still comes, once it is drawn. */
+   assert(sexos_nvk_wsi_show_pending() && g_target_presents == shown + 1u);
+   g_drawn[second] = true;
+   assert(!sexos_nvk_wsi_show_pending() && g_target_presents == shown + 2u);
+   assert(g_target_pixel == 0xFF000000u + second && g_waits == 1u);
+   for (unsigned i = 0; i < 50; i++)
+      draw_and_present(&sc);
+   assert(g_target_presents == shown + 2u + 49u);
+   /* Gone with an image pending: waited for, not shown, not looked at again. */
+   sexos_nvk_wsi_destroy_swapchain(&sc);
+   assert(!sexos_nvk_wsi_show_pending() && g_target_presents == shown + 2u + 49u);
+   sexos_nvk_wsi_defer_presents(false);
+   sexos_nvk_wsi_close_surface(&surface);
+   assert(sexos_nvk_wsi_bind_surface(43u, NULL));
+}
+
 int
 main(void)
 {
@@ -280,6 +364,8 @@ main(void)
    sexos_nvk_wsi_close_surface(&surface);
    assert(g_closed == 1u);
    test_bound_surface();
+   test_deferred_present(2u);
+   test_deferred_present(3u);
    printf("test_wsi PASS: surface/swapchain images + acquire/present + display ops\n");
    test_gpu_object_present();
    return 0;

@@ -72,6 +72,15 @@ struct sexos_nvk_wsi_swapchain {
    /* The present under way is told to Display, which costs a round trip. */
    bool ask_display;
    uint32_t ask_in;
+   /* Whether the GPU has finished an image; `wait`: return only once it has. */
+   bool (*image_done)(void *user, uint32_t image_index, bool wait);
+   void *image_done_user;
+   /* Presented images that are not shown yet, oldest first. */
+   uint8_t pending[SEXOS_SWAPCHAIN_MAX_IMAGES], pending_count;
+   uint8_t pending_flags[SEXOS_SWAPCHAIN_MAX_IMAGES];
+   /* What showing one of them said, for the next present. */
+   enum sexos_swapchain_status pending_status;
+   struct sexos_nvk_wsi_swapchain *next_pending;
 };
 
 void sexos_nvk_wsi_set_ops(const struct sexos_nvk_wsi_ops *ops);
@@ -116,6 +125,27 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
                       const uint32_t *pixels_override,
                       uint32_t stride_bytes,
                       struct sexos_present_token *out_token);
+
+/* Presents an image the GPU may still be drawing. Normally this waits for it
+ * and shows it. A program that called sexos_nvk_wsi_defer_presents gets the
+ * call back at once, so that it makes its next frame while the GPU draws this
+ * one; only one unfinished image is left behind, so the picture is never more
+ * than one frame older. */
+enum sexos_swapchain_status
+sexos_nvk_wsi_present_drawn(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                            uint32_t image_index,
+                            uint8_t flags);
+
+/* For a program with its own bound window that makes all its Vulkan calls from
+ * one thread. It promises to call sexos_nvk_wsi_show_pending from that thread
+ * often, also when it presents nothing more: that shows a finished image. */
+void sexos_nvk_wsi_defer_presents(bool on);
+/* Returns whether images are still waiting. Cheap when there are none. */
+bool sexos_nvk_wsi_show_pending(void);
+
+/* Waits for a swapchain's pending images and forgets them, before the images
+ * or their fences go. */
+void sexos_nvk_wsi_drop_pending(struct sexos_nvk_wsi_swapchain *wsi_sc);
 
 /* Names image `image_index`'s memory by its NVK object id and byte offset (a
  * whole 4 KiB page), so the desktop compositor can read it straight from GPU

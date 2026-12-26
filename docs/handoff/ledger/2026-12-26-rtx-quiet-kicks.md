@@ -16,5 +16,7 @@
 - **Checked on the host:** the driver's tests against a model of the service (service in time,
   behind, inbox full, bind context), the contract tests, and builds of the service with and
   without `organza-service`.
-- **Open:** Doom, the scene check and Fernbank on the x17. The waiting may partly move to the next
-  place where the program needs the RTX, so only the frame rate decides.
+- **x17, v669:** correct (scene check 2,390 fps, swapchain check, `gpufault` beside Doom keeps the
+  fault to its own lane), but Doom is not faster: 318 to 322 fps, against 330 to 335 without. Submit
+  left the list, and the same time came back in `vkQueuePresentKHR` (0.6 ms to 1.2 to 1.4 ms) and
+  `vkWaitSemaphores`. See 2026-12-26-present-behind-the-frame.md for the next step.

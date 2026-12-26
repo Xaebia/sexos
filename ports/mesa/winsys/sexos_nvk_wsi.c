@@ -276,6 +276,106 @@ sexos_nvk_wsi_get_swapchain_images(const struct sexos_nvk_wsi_swapchain *wsi_sc,
    return (n < total) ? SEXOS_SWAPCHAIN_ERR_BUFFER_TOO_SMALL : SEXOS_SWAPCHAIN_OK;
 }
 
+static bool g_defer;
+static struct sexos_nvk_wsi_swapchain *g_pending;
+
+void
+sexos_nvk_wsi_defer_presents(bool on)
+{
+   g_defer = on;
+}
+
+static void
+unlist(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   for (struct sexos_nvk_wsi_swapchain **at = &g_pending; *at; at = &(*at)->next_pending) {
+      if (*at == wsi_sc) {
+         *at = wsi_sc->next_pending;
+         wsi_sc->next_pending = NULL;
+         return;
+      }
+   }
+}
+
+static void
+take_oldest(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   wsi_sc->pending_count--;
+   memmove(wsi_sc->pending, wsi_sc->pending + 1, wsi_sc->pending_count);
+   memmove(wsi_sc->pending_flags, wsi_sc->pending_flags + 1, wsi_sc->pending_count);
+   if (wsi_sc->pending_count == 0u)
+      unlist(wsi_sc);
+}
+
+/* Waits for the oldest pending image and shows it. */
+static void
+show_oldest(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   const uint8_t image = wsi_sc->pending[0], flags = wsi_sc->pending_flags[0];
+   (void)wsi_sc->image_done(wsi_sc->image_done_user, image, true);
+   take_oldest(wsi_sc);
+   struct sexos_present_token tok;
+   const enum sexos_swapchain_status st =
+      sexos_nvk_wsi_present(wsi_sc, image, flags, NULL, 0u, &tok);
+   if (st != SEXOS_SWAPCHAIN_OK)
+      wsi_sc->pending_status = st;
+}
+
+bool
+sexos_nvk_wsi_show_pending(void)
+{
+   struct sexos_nvk_wsi_swapchain *next;
+   for (struct sexos_nvk_wsi_swapchain *w = g_pending; w; w = next) {
+      next = w->next_pending;
+      while (w->pending_count && w->image_done(w->image_done_user, w->pending[0], false))
+         show_oldest(w);
+   }
+   return g_pending != NULL;
+}
+
+void
+sexos_nvk_wsi_drop_pending(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   while (wsi_sc && wsi_sc->pending_count) {
+      (void)wsi_sc->image_done(wsi_sc->image_done_user, wsi_sc->pending[0], true);
+      take_oldest(wsi_sc);
+   }
+}
+
+enum sexos_swapchain_status
+sexos_nvk_wsi_present_drawn(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                            uint32_t image_index,
+                            uint8_t flags)
+{
+   if (!wsi_sc || image_index >= wsi_sc->sc.image_count)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
+
+   if (!wsi_sc->image_done) {
+      struct sexos_present_token tok;
+      return sexos_nvk_wsi_present(wsi_sc, image_index, flags, NULL, 0u, &tok);
+   }
+   for (unsigned i = 0; i < wsi_sc->pending_count; i++) {
+      if (wsi_sc->pending[i] == image_index)
+         return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
+   }
+   if (wsi_sc->pending_count == 0u) {
+      wsi_sc->next_pending = g_pending;
+      g_pending = wsi_sc;
+   }
+   wsi_sc->pending[wsi_sc->pending_count] = (uint8_t)image_index;
+   wsi_sc->pending_flags[wsi_sc->pending_count++] = flags;
+
+   const unsigned leave = g_defer && wsi_sc->surface && wsi_sc->surface->has_target ? 1u : 0u;
+   while (wsi_sc->pending_count > leave)
+      show_oldest(wsi_sc);
+   if (leave)
+      sexos_nvk_wsi_show_pending();
+
+   const enum sexos_swapchain_status st = wsi_sc->pending_status;
+   wsi_sc->pending_status = SEXOS_SWAPCHAIN_OK;
+   return st;
+}
+
 enum sexos_swapchain_status
 sexos_nvk_wsi_acquire(struct sexos_nvk_wsi_swapchain *wsi_sc,
                       uint32_t *out_index)
@@ -285,6 +385,10 @@ sexos_nvk_wsi_acquire(struct sexos_nvk_wsi_swapchain *wsi_sc,
 
    uint8_t idx = 0u;
    enum sexos_swapchain_status st = sexos_nvk_swapchain_acquire(&wsi_sc->sc, &idx);
+   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_IMAGES && wsi_sc->pending_count) {
+      show_oldest(wsi_sc);
+      st = sexos_nvk_swapchain_acquire(&wsi_sc->sc, &idx);
+   }
    if (st == SEXOS_SWAPCHAIN_OK)
       *out_index = idx;
    return st;
@@ -405,5 +509,6 @@ sexos_nvk_wsi_destroy_swapchain(struct sexos_nvk_wsi_swapchain *wsi_sc)
 {
    if (!wsi_sc)
       return;
+   sexos_nvk_wsi_drop_pending(wsi_sc);
    memset(wsi_sc, 0, sizeof(*wsi_sc));
 }

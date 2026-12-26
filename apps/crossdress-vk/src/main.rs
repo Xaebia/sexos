@@ -299,12 +299,18 @@ unsafe extern "C" {
     fn vk_icdNegotiateLoaderICDInterfaceVersion(version: *mut u32) -> i32;
     fn vk_icdGetInstanceProcAddr(instance: u64, name: *const c_char) -> usize;
     fn sexos_nvk_wsi_bind_surface(surface_id: u32, target: *const WsiTarget) -> bool;
+    fn sexos_nvk_wsi_defer_presents(on: bool);
+    fn sexos_nvk_wsi_show_pending() -> bool;
 }
 #[cfg(not(feature = "nvk"))]
 #[allow(non_snake_case)]
 unsafe fn vk_icdGetInstanceProcAddr(_: u64, _: *const c_char) -> usize { 0 }
 #[cfg(not(feature = "nvk"))]
 unsafe fn sexos_nvk_wsi_bind_surface(_: u32, _: *const WsiTarget) -> bool { false }
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_wsi_defer_presents(_: bool) {}
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_wsi_show_pending() -> bool { false }
 
 /// Mesa NVK, linked into this program, as the bridge's driver.
 struct Nvk { window: *mut Window, surfaces: u32 }
@@ -322,6 +328,9 @@ impl Platform for Nvk {
         let id = self.surfaces;
         let target = WsiTarget { width: w as u32, height: h as u32, present, user: self.window as *mut c_void };
         if !unsafe { sexos_nvk_wsi_bind_surface(id, &target) } { return Err(ERROR_INITIALIZATION_FAILED); }
+        // One host thread serves all the cell's threads, so a present that waits for the
+        // GPU stops the whole game. Finished frames are shown from `callback` and `sleep`.
+        unsafe { sexos_nvk_wsi_defer_presents(true); }
         let create = self.proc_addr(instance, c"vkCreateSexosSurfaceSEX");
         if create == 0 { return Err(ERROR_EXTENSION_NOT_PRESENT); }
         let create: unsafe extern "C" fn(u64, *const SurfaceInfo, *const c_void, *mut u64) -> i32 = unsafe { core::mem::transmute(create) };
@@ -427,10 +436,12 @@ impl Host for Program {
     // window's messages are taken first: else every sleep returns early and the program
     // spins while the cell's threads wait.
     fn sleep(&mut self, ms: u32) {
+        let frame_waits = unsafe { sexos_nvk_wsi_show_pending() };
         take_window_events(unsafe { &mut *self.nvk.window });
-        let _ = sex_std::sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64));
+        // A frame the GPU still draws is shown once it is done, not when the game wakes.
+        let _ = sex_std::sex_pdx::sys_wait_self_ticks(if frame_waits { 1 } else { (ms as u64).clamp(1, 64) });
     }
-    fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
+    fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); unsafe { sexos_nvk_wsi_show_pending(); } self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
     // A Vulkan wait that is not over: the cell's other threads run, then it is asked again.
     fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
     // The first long waits of the cell's threads, and one a second after those.
@@ -442,6 +453,7 @@ impl Host for Program {
         log(&format!("[crossdress.vk.wait] n={} thread={:#x} kind={} object={} asked={} ms={} status={:#x} at_ms={}", self.waits.0, w.thread, ["delay", "alert", "objects"][w.kind.min(2) as usize], w.object, w.asked.map_or(-1, |a| a as i64), w.ms, w.status, now));
     }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
+        unsafe { sexos_nvk_wsi_show_pending(); }
         if n == WINDOW_CALLBACK {
             let window = unsafe { &mut *self.nvk.window };
             match args[0] {
