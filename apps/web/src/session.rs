@@ -92,7 +92,8 @@ impl Browser {
             t.history = k.history.clone();
             t.forward = k.forward.clone();
             t.scroll = k.scroll;
-            t.restore = if eager { None } else { Some(k.url.clone()) };
+            // Every tab waits for its first showing; the shown one is opened or shown below.
+            t.restore = Some(k.url.clone());
             t.restore_scroll = (k.scroll > 0).then_some(k.scroll);
             self.tab_isolation.note_tab_origin(t.id, &k.origin, 8 * 1024 * 1024, eager);
             self.tabs.push(t);
