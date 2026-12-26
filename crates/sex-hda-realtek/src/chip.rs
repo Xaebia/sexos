@@ -149,8 +149,7 @@ pub fn init(c: &mut impl Codec, variant: Variant, hp_pin: u8, hp: &mut HpInit, w
     match how {
         Init::Alc225 => alc225_init(c, variant, hp_pin, hp, wake),
         Init::Alc294 => {
-            if !hp.done || wake == Wake::ResumeS4 {
-                alc294_hp_init(c, hp_pin);
+            if (!hp.done || wake == Wake::ResumeS4) && alc294_hp_init(c, hp_pin) {
                 hp.done = true;
             }
             default_init(c, hp_pin);
@@ -177,8 +176,9 @@ fn alc225_init(c: &mut impl Codec, variant: Variant, hp_pin: u8, hp: &mut HpInit
     // Linux's ultra_low_power branch is set only by fixups this crate does not
     // carry (none of the four target chips' common quirks); skipped.
     if variant != Variant::Alc287 && variant != Variant::Alc245
-        && (!hp.done || matches!(wake, Wake::ResumeS3 | Wake::ResumeS4)) {
-        alc285_hp_init(c, hp_pin);
+        && (!hp.done || matches!(wake, Wake::ResumeS3 | Wake::ResumeS4))
+        && alc285_hp_init(c, hp_pin)
+    {
         hp.done = true;
     }
     let hp_pin = if hp_pin == 0 { 0x21 } else { hp_pin };
@@ -200,8 +200,13 @@ fn alc225_init(c: &mut impl Codec, variant: Variant, hp_pin: u8, hp: &mut HpInit
 }
 
 /// alc285_hp_init: the headphone de-pop procedure (coefficient node 0x58).
-fn alc285_hp_init(c: &mut impl Codec, hp_pin: u8) {
-    c.write_coefex(0x58, 0x00, 0x1888); // default value
+/// Returns false if the codec failed to answer at the start (dead bus).
+fn alc285_hp_init(c: &mut impl Codec, hp_pin: u8) -> bool {
+    if !c.write_ok(0x58, verb::SET_COEF_INDEX, 0x00)
+        || !c.write_ok(0x58, verb::SET_PROC_COEF, 0x1888)
+    {
+        return false;
+    }
     c.update_coef(0x4a, 1 << 15, 1 << 15); // reset HP jack detect
     let coef38 = c.coef(0x38); // amp control
     let coef0d = c.coef(0x0d); // digital misc control
@@ -235,12 +240,15 @@ fn alc285_hp_init(c: &mut impl Codec, hp_pin: u8) {
     if let Some(v) = coef36 { c.update_coef(0x36, 3 << 13, v); }
     c.delay_ms(50);
     c.update_coef(0x4a, 1 << 15, 0);
+    true
 }
 
-/// alc294_hp_init.
-fn alc294_hp_init(c: &mut impl Codec, hp_pin: u8) {
-    if hp_pin == 0 { return; }
-    c.write(hp_pin, verb::SET_AMP_GAIN_MUTE, pinctl::AMP_OUT_MUTE);
+/// alc294_hp_init. Returns false if hp_pin is 0 or the codec failed to answer.
+fn alc294_hp_init(c: &mut impl Codec, hp_pin: u8) -> bool {
+    if hp_pin == 0 { return false; }
+    if !c.write_ok(hp_pin, verb::SET_AMP_GAIN_MUTE, pinctl::AMP_OUT_MUTE) {
+        return false;
+    }
     c.delay_ms(100);
     c.write(hp_pin, verb::SET_PIN_WIDGET_CONTROL, 0);
     c.update_coef(0x6f, 0x000f, 0); // HP de-pop manual mode
@@ -254,9 +262,13 @@ fn alc294_hp_init(c: &mut impl Codec, hp_pin: u8) {
     }
     c.update_coef(0x6f, 0x000f, 0x000b); // de-pop auto mode
     c.delay_ms(50);
+    true
 }
 
 /// Read the codec's own subsystem id (verb F20 on the audio function group).
 pub fn codec_ssid(c: &mut impl Codec, afg: u8) -> u32 {
-    c.verb(afg, verb::GET_SUBSYSTEM_ID, 0).unwrap_or(0)
+    match c.verb(afg, verb::GET_SUBSYSTEM_ID, 0) {
+        Some(v) if v != u32::MAX => v,
+        _ => 0,
+    }
 }

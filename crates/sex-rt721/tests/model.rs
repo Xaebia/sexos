@@ -394,3 +394,142 @@ fn a_power_off_sleep_reattaches_and_resume_leaves_the_masks_to_attach() {
     rt.bus_reset();
     assert_eq!(rt.resume(), Err(Error::Bus));
 }
+
+#[test]
+fn second_sleep_without_bus_reset_still_rearms_jack_interrupts() {
+    let mut rt = attached(0x10, true);
+    // Sleep 1: power-off reset + re-attach + resume.
+    rt.suspend().unwrap();
+    rt.bus_reset();
+    rt.attach().unwrap();
+    rt.resume().unwrap();
+    // Sleep 2: clock-stop sleep (no bus_reset, no attach).
+    rt.suspend().unwrap();
+    assert_eq!((rt.bus.regs[&0x5c], rt.bus.regs[&0x5d]), (0, 0));
+    rt.resume().unwrap();
+    assert_eq!((rt.bus.regs[&0x5c], rt.bus.regs[&0x5d]), (1, 1),
+        "unattach_request from sleep 1 must not suppress IRQ re-arm on sleep 2");
+}
+
+#[test]
+fn arithmetic_and_hid_bounds_never_panic_or_overflow() {
+    // Clamped gains/boosts & short button slices must not panic.
+    assert_eq!(dac_gain(0x100, 0x57), 0);
+    assert_eq!(adc_gain(0x100, 0x3f), 0x1e00);
+    assert_eq!(headset_boost(0x100), 0x2800);
+    assert_eq!(button_bits(&[]), 0);
+    assert_eq!(button_bits(&[0x04]), 0);
+    assert_eq!(index(0x61, 0x0010_0005), 0x0610_0005);
+
+    // Out-of-bounds HID message offset must not read past BUF_ADDR_HID2.
+    let mut rt = attached(0x10, true);
+    rt.bus.regs.insert(0x58, 1);
+    rt.interrupt(true).unwrap();
+    rt.bus.regs.insert(ctl(FUNC_JACK, ENT_GE49, CTL_DETECTED_MODE, 0), 0x05);
+    rt.jack_detect().unwrap();
+
+    rt.bus.regs.insert(0x58, 0);
+    rt.bus.regs.insert(0x59, 1);
+    rt.bus.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0), 0);
+    rt.bus.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_MESSAGE_OFFSET, 0), 0x20);
+    rt.interrupt(true).unwrap();
+    let r = rt.jack_detect().unwrap().unwrap();
+    assert_eq!(r.state, JACK_HEADSET);
+    assert_eq!(rt.bus.regs[&ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0)], 1);
+    assert_eq!(rt.button_check(), Err(Error::Unreadable(BUF_ADDR_HID1 + 0x20)));
+}
+
+#[test]
+fn attach_failure_in_ucm_boot_does_not_return_false_ok_on_retry() {
+    struct FailOnceBus {
+        inner: Codec,
+        fail_at: Option<u32>,
+    }
+    impl Bus for FailOnceBus {
+        fn read(&mut self, addr: u32) -> Result<u8, Error> {
+            if self.fail_at == Some(addr) { self.fail_at = None; return Err(Error::Bus); }
+            self.inner.read(addr)
+        }
+        fn write(&mut self, addr: u32, value: u8) -> Result<(), Error> {
+            if self.fail_at == Some(addr) { self.fail_at = None; return Err(Error::Bus); }
+            self.inner.write(addr, value)
+        }
+        fn delay_us(&mut self, us: u32) { self.inner.delay_us(us); }
+    }
+
+    let bus = FailOnceBus {
+        inner: Codec::new(0x10),
+        // Fail during ucm_boot (headset boost write).
+        fail_at: Some(ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_L)),
+    };
+    let mut rt = Rt721::new(bus, true);
+    assert_eq!(rt.attach(), Err(Error::Bus));
+    // Retry must actually complete ucm_boot instead of returning a false Ok(()).
+    rt.attach().unwrap();
+    assert_eq!(rt.bus.inner.get16(ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_L)), Some(0x0000));
+}
+
+#[test]
+fn impedance_sensing_bus_error_does_not_wedge_jack_detect() {
+    struct ImpFailBus {
+        inner: Codec,
+        fail_imp: bool,
+    }
+    impl Bus for ImpFailBus {
+        fn read(&mut self, addr: u32) -> Result<u8, Error> {
+            if self.fail_imp && addr == IMP_SEN_CTRL13 { return Err(Error::Bus); }
+            self.inner.read(addr)
+        }
+        fn write(&mut self, addr: u32, value: u8) -> Result<(), Error> {
+            self.inner.write(addr, value)
+        }
+        fn delay_us(&mut self, us: u32) { self.inner.delay_us(us); }
+    }
+
+    let mut rt = Rt721::new(ImpFailBus { inner: Codec::new(0x00), fail_imp: true }, true);
+    rt.attach().unwrap();
+    rt.bus.inner.set16(index(JD_CTRL, JD_1PIN_GAT_STA1), 1);
+    rt.bus.inner.regs.insert(0x58, 1);
+    rt.interrupt(true).unwrap();
+    assert_eq!(rt.jack_detect(), Err(Error::Bus));
+    // Bus recovers: jack_detect must not be wedged with imp_sensing_ongoing = true.
+    rt.bus.fail_imp = false;
+    rt.bus.inner.set16(IMP_SEN_CTRL13, 0x2000);
+    rt.bus.inner.regs.insert(0x58, 1);
+    assert_eq!(rt.interrupt(true).unwrap(), Some(280));
+    assert_eq!(rt.jack_detect().unwrap(), None);
+    rt.bus.inner.regs.insert(ctl(FUNC_JACK, ENT_GE49, CTL_DETECTED_MODE, 0), 0x03);
+    rt.interrupt(true).unwrap();
+    assert_eq!(rt.jack_detect().unwrap().unwrap().state, JACK_HEADPHONE);
+}
+
+#[test]
+fn dead_bus_all_ones_returns_error_not_false_ok() {
+    struct DeadFfBus;
+    impl Bus for DeadFfBus {
+        fn read(&mut self, _addr: u32) -> Result<u8, Error> { Ok(0xff) }
+        fn write(&mut self, _addr: u32, _value: u8) -> Result<(), Error> { Ok(()) }
+        fn delay_us(&mut self, _us: u32) {}
+    }
+    let mut rt = Rt721::new(DeadFfBus, true);
+    assert_eq!(rt.attach(), Err(Error::Bus));
+    assert_eq!(rt.wf_id, None);
+}
+
+#[test]
+fn pending_jack_stat1_is_preserved_across_superseded_interrupt() {
+    let mut rt = attached(0x10, true);
+    // Interrupt 1: jack plug (SDCA_0), pending 280 ms.
+    rt.bus.regs.insert(0x58, 1);
+    assert_eq!(rt.interrupt(true).unwrap(), Some(280));
+    // Interrupt 2 arrives before jack_detect runs: button press only (SDCA_8, SDCA_0=0).
+    rt.bus.regs.insert(0x58, 0);
+    rt.bus.regs.insert(0x59, 1);
+    rt.bus.regs.insert(ctl(FUNC_JACK, ENT_GE49, CTL_DETECTED_MODE, 0), 0x05);
+    rt.bus.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0), 0);
+    rt.bus.regs.insert(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_MESSAGE_OFFSET, 0), 0);
+    for (i, b) in [0x11u8, 0x04, 0x00].iter().enumerate() { rt.bus.regs.insert(BUF_ADDR_HID1 + i as u32, *b); }
+    assert_eq!(rt.interrupt(true).unwrap(), Some(280));
+    let r = rt.jack_detect().unwrap().unwrap();
+    assert_eq!(r.state, JACK_HEADSET | JACK_BTN_0);
+}

@@ -122,13 +122,14 @@ const CACHE_SLOTS: usize = 384;
 
 /// Linux keeps one maple-tree cache per register map: defaults first, then every
 /// value written or read from a non-volatile register.
-pub struct Cache { slots: [(u32, u16, u8); CACHE_SLOTS], used: usize }
+pub struct Cache { slots: [(u32, u16, u8); CACHE_SLOTS], used: usize, defaults_len: usize }
 
 impl Cache {
     pub fn new() -> Cache {
-        let mut c = Cache { slots: [(0, 0, 0); CACHE_SLOTS], used: 0 };
+        let mut c = Cache { slots: [(0, 0, 0); CACHE_SLOTS], used: 0, defaults_len: 0 };
         for &(a, v) in BYTE_DEFAULTS { c.put(Map::Byte, a, v); }
         for &(a, v) in MBQ_DEFAULTS { c.put(Map::Mbq, a, v); }
+        c.defaults_len = c.used;
         c
     }
     fn tag(m: Map) -> u8 { if m == Map::Byte { 1 } else { 2 } }
@@ -140,7 +141,14 @@ impl Cache {
         if let Some(s) = self.slots[..self.used].iter_mut().find(|s| s.2 == t && s.0 == a) { s.1 = v; return; }
         // The setup sequences touch far fewer registers than there are slots; if
         // one ever runs out, the oldest non-default entry gives way.
-        if self.used == CACHE_SLOTS { self.slots.copy_within(BYTE_DEFAULTS.len() + MBQ_DEFAULTS.len() + 1.., BYTE_DEFAULTS.len() + MBQ_DEFAULTS.len()); self.used -= 1; }
+        if self.used == CACHE_SLOTS {
+            if self.defaults_len < self.used {
+                self.slots.copy_within(self.defaults_len + 1..self.used, self.defaults_len);
+                self.used -= 1;
+            } else {
+                return;
+            }
+        }
         self.slots[self.used] = (a, v, t);
         self.used += 1;
     }
@@ -184,6 +192,7 @@ pub struct Rt721<B: Bus> {
     pub jack: bool,
     first_hw_init: bool,
     hw_init: bool,
+    ucm_boot_done: bool,
     disable_irq: bool,
     // Jack state (`struct rt721_sdca_priv`).
     jack_type: u32,
@@ -199,7 +208,7 @@ pub struct Rt721<B: Bus> {
     fu1e_mixer_mute: [bool; 4],
     fu0f_dapm_mute: bool,
     fu0f_mixer_mute: [bool; 2],
-    elapsed_ms: u32,
+    elapsed_ms: u64,
     // regmap's state per map (byte, MBQ): writes held in the cache only (asleep),
     // the cache holds what the part does not, and whether defaults need no rewrite.
     cache_only: bool,
@@ -214,10 +223,11 @@ impl<B: Bus> Rt721<B> {
     pub fn new(bus: B, jack: bool) -> Rt721<B> {
         Rt721 {
             bus, cache: Cache::new(), wf_id: None, hw_vid: 0, jack, first_hw_init: false, hw_init: false,
-            disable_irq: false, jack_type: 0, imp_sensing_done: false, imp_sensing_ongoing: false, last_real_jd: 0,
-            int_cnt: 0, scp_sdca_stat1: 0, scp_sdca_stat2: 0, jack_work_pending: false, fu1e_dapm_mute: true,
-            fu1e_mixer_mute: [true; 4], fu0f_dapm_mute: true, fu0f_mixer_mute: [true; 2], elapsed_ms: 0,
-            cache_only: false, cache_dirty: [false; 2], no_sync_defaults: [false; 2], unattach_request: false,
+            ucm_boot_done: false, disable_irq: false, jack_type: 0, imp_sensing_done: false,
+            imp_sensing_ongoing: false, last_real_jd: 0, int_cnt: 0, scp_sdca_stat1: 0, scp_sdca_stat2: 0,
+            jack_work_pending: false, fu1e_dapm_mute: true, fu1e_mixer_mute: [true; 4],
+            fu0f_dapm_mute: true, fu0f_mixer_mute: [true; 2], elapsed_ms: 0, cache_only: false,
+            cache_dirty: [false; 2], no_sync_defaults: [false; 2], unattach_request: false,
         }
     }
 
@@ -226,8 +236,8 @@ impl<B: Bus> Rt721<B> {
 
     // ── regmap, as Linux uses it ──
 
-    fn delay_us(&mut self, us: u32) { self.elapsed_ms += us / 1000; self.bus.delay_us(us); }
-    fn delay_ms(&mut self, ms: u32) { self.delay_us(ms * 1000); }
+    fn delay_us(&mut self, us: u32) { self.elapsed_ms = self.elapsed_ms.saturating_add((us / 1000) as u64); self.bus.delay_us(us); }
+    fn delay_ms(&mut self, ms: u32) { self.delay_us(ms.saturating_mul(1000)); }
 
     fn volatile(m: Map, a: u32) -> bool { if m == Map::Byte { byte_volatile(a) } else { mbq_volatile(a) } }
     fn readable(m: Map, a: u32) -> bool { if m == Map::Byte { byte_readable(a) } else { mbq_readable(a) } }
@@ -304,14 +314,24 @@ impl<B: Bus> Rt721<B> {
             self.scp_w(SCP_SDCA_INTMASK2, SDCA_8)?;
         }
         if self.hw_init { return Ok(()); }
-        let first = !self.first_hw_init;
         self.io_init()?;
-        if first { return self.ucm_boot(); }
+        if !self.ucm_boot_done {
+            if let Err(e) = self.ucm_boot() {
+                self.hw_init = false;
+                return Err(e);
+            }
+            self.ucm_boot_done = true;
+            return Ok(());
+        }
         // Linux marks both caches dirty here and syncs them in the resume that
         // follows; Bell syncs at once, so a part that reset on its own gets its
         // mixer back too.
         self.mark_dirty();
-        self.sync()
+        if let Err(e) = self.sync() {
+            self.hw_init = false;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// `regcache_mark_dirty` on both maps: the part reset, so every cached setting
@@ -355,11 +375,13 @@ impl<B: Bus> Rt721<B> {
     pub fn io_init(&mut self) -> Result<(), Error> {
         self.disable_irq = false;
         self.imp_sensing_done = false;
+        self.imp_sensing_ongoing = false;
         self.last_real_jd = -1;
         if self.hw_init { return Ok(()); }
         self.cache_only = false;
         if self.wf_id.is_none() {
             let v = self.mr(index(VENDOR_REG, JD_PRODUCT_NUM))?;
+            if v == u16::MAX { return Err(Error::Bus); }
             self.wf_id = Some(((v >> 4) & 0xf) as u8);
             self.hw_vid = (v & 0xf) as u8;
         }
@@ -437,8 +459,10 @@ impl<B: Bus> Rt721<B> {
     /// nonzero values twice in a row (the loops in `rt721_sdca_jack_preset`).
     fn wait_calibration(&mut self, loops: u32, tmp: &mut (u16, u16)) -> Result<(), Error> {
         for _ in 0..loops {
-            let v = self.mr(0x0581003a)? & 0x1f;
+            let raw = self.mr(0x0581003a)?;
             let v2 = self.mr(0x0581003b)?;
+            if raw == u16::MAX || v2 == u16::MAX { return Err(Error::Bus); }
+            let v = raw & 0x1f;
             if v == 0 || v2 == 0 || v != tmp.0 || v2 != tmp.1 {
                 self.delay_us(10_000);
             } else {
@@ -553,7 +577,9 @@ impl<B: Bus> Rt721<B> {
         self.mw(0x5810100, 0x8006)?;
         // Up to five reads, no wait between them, until bit 15 (busy) clears.
         for _ in 0..5 {
-            if self.mr(0x5810100)? & 0x8000 == 0 { break; }
+            let v = self.mr(0x5810100)?;
+            if v == u16::MAX { return Err(Error::Bus); }
+            if v & 0x8000 == 0 { break; }
         }
         let cbj = if self.hw_vid == U_VB { 0x2205 } else { 0x2e05 };
         self.iw(CBJ_CTRL, CBJ_A0_GAT_CTRL1, cbj)?;
@@ -667,47 +693,51 @@ impl<B: Bus> Rt721<B> {
     /// `FU1E Capture Volume` (built-in mics, 4 channels): like FU0F.
     pub fn set_mics_volume(&mut self, steps: [u32; 4]) -> Result<bool, Error> {
         let vals = steps.map(|s| adc_gain(s.min(0x3f), 0x3f));
-        self.put_quad(ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_VOLUME, 1), vals)
+        self.put_quad(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_VOLUME, vals)
     }
 
     /// `FU15 Boost Volume` (built-in mics): 0..3 steps of +10 dB.
     pub fn set_mics_boost(&mut self, steps: [u32; 4]) -> Result<bool, Error> {
         let vals = steps.map(|s| (s.min(3) * 0x0a00) as u16);
-        self.put_quad(ctl(FUNC_MIC_ARRAY, ENT_FU15, CTL_FU_CH_GAIN, 1), vals)
+        self.put_quad(FUNC_MIC_ARRAY, ENT_FU15, CTL_FU_CH_GAIN, vals)
     }
 
-    fn put_quad(&mut self, base: u32, v: [u16; 4]) -> Result<bool, Error> {
+    fn put_quad(&mut self, fun: u32, ent: u32, c: u32, v: [u16; 4]) -> Result<bool, Error> {
         let mut changed = false;
-        for (i, &x) in v.iter().enumerate() { changed |= self.mr(base + i as u32)? != x; }
+        for (i, &x) in v.iter().enumerate() { changed |= self.mr(ctl(fun, ent, c, 1 + i as u32))? != x; }
         if !changed { return Ok(false); }
-        for (i, &x) in v.iter().enumerate() { self.mw(base + i as u32, x)?; }
+        for (i, &x) in v.iter().enumerate() { self.mw(ctl(fun, ent, c, 1 + i as u32), x)?; }
         Ok(true)
     }
 
     /// `FU1E Capture Switch` (built-in mics, per channel; true = on).
     pub fn set_mics_switch(&mut self, on: [bool; 4]) -> Result<(), Error> {
-        for (m, o) in self.fu1e_mixer_mute.iter_mut().zip(on) { *m = !o; }
-        self.apply_fu1e()
+        let mixer = [!on[0], !on[1], !on[2], !on[3]];
+        self.apply_fu1e_state(self.fu1e_dapm_mute, mixer)
     }
     /// `FU0F Capture Switch` (headset mic, left/right; true = on).
     pub fn set_headset_mic_switch(&mut self, on: [bool; 2]) -> Result<(), Error> {
-        self.fu0f_mixer_mute = [!on[0], !on[1]];
-        self.apply_fu0f()
+        let mixer = [!on[0], !on[1]];
+        self.apply_fu0f_state(self.fu0f_dapm_mute, mixer)
     }
     /// `rt721_sdca_set_fu1e_capture_ctl`.
-    fn apply_fu1e(&mut self) -> Result<(), Error> {
+    fn apply_fu1e_state(&mut self, dapm_mute: bool, mixer_mute: [bool; 4]) -> Result<(), Error> {
         for i in 0..4 {
-            let mute = self.fu1e_dapm_mute || self.fu1e_mixer_mute[i];
-            self.bw(ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, 1) + i as u32, mute as u8)?;
+            let mute = dapm_mute || mixer_mute[i];
+            self.bw(ctl(FUNC_MIC_ARRAY, ENT_USER_FU1E, CTL_FU_MUTE, 1 + i as u32), mute as u8)?;
+            self.fu1e_mixer_mute[i] = mixer_mute[i];
         }
+        self.fu1e_dapm_mute = dapm_mute;
         Ok(())
     }
     /// `rt721_sdca_set_fu0f_capture_ctl`.
-    fn apply_fu0f(&mut self) -> Result<(), Error> {
+    fn apply_fu0f_state(&mut self, dapm_mute: bool, mixer_mute: [bool; 2]) -> Result<(), Error> {
         for (i, ch) in [CH_L, CH_R].into_iter().enumerate() {
-            let mute = self.fu0f_dapm_mute || self.fu0f_mixer_mute[i];
+            let mute = dapm_mute || mixer_mute[i];
             self.bw(ctl(FUNC_JACK, ENT_USER_FU0F, CTL_FU_MUTE, ch), mute as u8)?;
+            self.fu0f_mixer_mute[i] = mixer_mute[i];
         }
+        self.fu0f_dapm_mute = dapm_mute;
         Ok(())
     }
 
@@ -760,13 +790,11 @@ impl<B: Bus> Rt721<B> {
             }
             Path::HeadsetMic => {
                 self.bw(ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0), 0x0)?; // PDE 34
-                self.fu0f_dapm_mute = false; // FU 36
-                self.apply_fu0f()
+                self.apply_fu0f_state(false, self.fu0f_mixer_mute) // FU 36
             }
             Path::Mics => {
                 self.bw(ctl(FUNC_MIC_ARRAY, ENT_PDE2A, CTL_REQ_POWER_STATE, 0), 0x0)?; // PDE 11
-                self.fu1e_dapm_mute = false; // FU 113
-                self.apply_fu1e()
+                self.apply_fu1e_state(false, self.fu1e_mixer_mute) // FU 113
             }
         }
     }
@@ -786,13 +814,11 @@ impl<B: Bus> Rt721<B> {
                 self.bw(ctl(FUNC_JACK, ENT_PDE40, CTL_REQ_POWER_STATE, 0), 0x3)
             }
             Path::HeadsetMic => {
-                self.fu0f_dapm_mute = true;
-                self.apply_fu0f()?;
+                self.apply_fu0f_state(true, self.fu0f_mixer_mute)?;
                 self.bw(ctl(FUNC_JACK, ENT_PDE12, CTL_REQ_POWER_STATE, 0), 0x3)
             }
             Path::Mics => {
-                self.fu1e_dapm_mute = true;
-                self.apply_fu1e()?;
+                self.apply_fu1e_state(true, self.fu1e_mixer_mute)?;
                 self.bw(ctl(FUNC_MIC_ARRAY, ENT_PDE2A, CTL_REQ_POWER_STATE, 0), 0x3)
             }
         }
@@ -804,10 +830,16 @@ impl<B: Bus> Rt721<B> {
     /// SDCA interrupt flags. Returns after how many ms to call
     /// [`Rt721::jack_detect`] when the alert was an SDCA cascade.
     pub fn interrupt(&mut self, sdca_cascade: bool) -> Result<Option<u32>, Error> {
-        // A jack check still pending is superseded; keep its button flag.
-        let carried = if self.jack_work_pending { self.jack_work_pending = false; self.scp_sdca_stat2 } else { 0 };
-        self.scp_sdca_stat1 = self.scp_r(SCP_SDCA_INT1)?;
-        self.scp_sdca_stat2 = self.scp_r(SCP_SDCA_INT2)? | carried;
+        // A jack check still pending is superseded; keep its jack and button flags.
+        let (carried1, carried2) = if self.jack_work_pending {
+            (self.scp_sdca_stat1, self.scp_sdca_stat2)
+        } else {
+            (0, 0)
+        };
+        let s1 = self.scp_r(SCP_SDCA_INT1)?;
+        let s2 = self.scp_r(SCP_SDCA_INT2)?;
+        self.scp_sdca_stat1 = s1 | carried1;
+        self.scp_sdca_stat2 = s2 | carried2;
         for _ in 0..3 {
             let v = self.scp_r(SCP_SDCA_INT1)?;
             if v & SDCA_0 != 0 { let cur = self.scp_r(SCP_SDCA_INT1)?; self.scp_w(SCP_SDCA_INT1, cur | SDCA_0)?; }
@@ -830,6 +862,7 @@ impl<B: Bus> Rt721<B> {
     fn jack_reset_state(&mut self) {
         self.jack_type = 0;
         self.imp_sensing_done = false;
+        self.imp_sensing_ongoing = false;
         self.last_real_jd = 0;
         self.int_cnt = 0;
     }
@@ -839,6 +872,7 @@ impl<B: Bus> Rt721<B> {
         let mut mode = 0;
         for _ in 0..40 {
             mode = self.br(ctl(FUNC_JACK, ENT_GE49, CTL_DETECTED_MODE, 0))?;
+            if mode == u8::MAX { return Err(Error::Bus); }
             if mode != 0 { break; }
             self.delay_us(20_000);
         }
@@ -848,6 +882,7 @@ impl<B: Bus> Rt721<B> {
     /// `rt_sdca_headset_detect`: what is plugged in, confirmed back to the part.
     fn headset_detect(&mut self) -> Result<u32, Error> {
         let mode = self.br(ctl(FUNC_JACK, ENT_GE49, CTL_DETECTED_MODE, 0))?;
+        if mode == u8::MAX { return Err(Error::Bus); }
         let kind = mode_kind(mode);
         if mode != 0 { self.bw(ctl(FUNC_JACK, ENT_GE49, CTL_SELECTED_MODE, 0), mode)?; }
         Ok(kind)
@@ -857,18 +892,20 @@ impl<B: Bus> Rt721<B> {
     /// then hands the buffer back to the part.
     fn button_detect(&mut self) -> Result<u32, Error> {
         let owner_reg = ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_CURRENT_OWNER, 0);
-        let Ok(owner) = self.br(owner_reg) else { return Ok(0) };
-        if owner == 1 { return Ok(0); }
+        let owner = self.br(owner_reg)?;
+        if owner == u8::MAX { return Err(Error::Bus); }
+        if owner != 0 { return Ok(0); }
+        let off = self.br(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_MESSAGE_OFFSET, 0))?;
+        let max_off = BUF_ADDR_HID2 - BUF_ADDR_HID1 - 2;
         let mut btn = 0;
-        if let Ok(off) = self.br(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_MESSAGE_OFFSET, 0)) {
+        if (off as u32) <= max_off {
             let mut buf = [0u8; 3];
-            let mut ok = true;
             for (i, b) in buf.iter_mut().enumerate() {
-                match self.br(BUF_ADDR_HID1 + off as u32 + i as u32) { Ok(v) => *b = v, Err(_) => { ok = false; break } }
+                *b = self.br(BUF_ADDR_HID1 + off as u32 + i as u32)?;
             }
-            if ok && buf[0] == HID_ID { btn = button_bits(&buf[1..]); }
+            if buf[0] == HID_ID { btn = button_bits(&buf[1..]); }
         }
-        if owner == 0 { self.bw(owner_reg, 0x01)?; }
+        self.bw(owner_reg, 0x01)?;
         Ok(btn)
     }
 
@@ -884,7 +921,9 @@ impl<B: Bus> Rt721<B> {
         let (s1, s2) = (self.scp_sdca_stat1 & SDCA_0 != 0, self.scp_sdca_stat2 & SDCA_8 != 0);
         if self.is_s() {
             if self.imp_sensing_ongoing { return Ok(None); }
-            let real_jd = (self.mr(index(JD_CTRL, JD_1PIN_GAT_STA1))? & 1) as i32;
+            let raw_jd = self.mr(index(JD_CTRL, JD_1PIN_GAT_STA1))?;
+            if raw_jd == u16::MAX { return Err(Error::Bus); }
+            let real_jd = (raw_jd & 1) as i32;
             if real_jd == 0 { self.jack_reset_state(); }
             if s1 && !s2 && real_jd == 1 && self.int_cnt == 0 && !self.imp_sensing_done && self.jack_type != 0 {
                 // Back from a resume: keep the old type if the same thing is still plugged in.
@@ -903,9 +942,10 @@ impl<B: Bus> Rt721<B> {
             }
             self.last_real_jd = real_jd;
             if s1 && !s2 && self.int_cnt == 0 && real_jd == 1 && !self.imp_sensing_done {
-                self.imp_sensing_done = true;
-                self.impedance_sensing()?;
+                let res = self.impedance_sensing();
                 self.imp_sensing_ongoing = false;
+                res?;
+                self.imp_sensing_done = true;
                 return Ok(None);
             }
             if s1 && (self.int_cnt == 1 || real_jd == 0) {
@@ -924,9 +964,14 @@ impl<B: Bus> Rt721<B> {
     /// `rt721_sdca_btn_check_handler`: is a button still held?
     pub fn button_check(&mut self) -> Result<JackReport, Error> {
         let mode = self.br(ctl(FUNC_JACK, ENT_GE49, CTL_DETECTED_MODE, 0))?;
+        if mode == u8::MAX { return Err(Error::Bus); }
         let mut btn = 0;
         if mode != 0 {
             let off = self.br(ctl(FUNC_HID, ENT_HID01, CTL_HIDTX_MESSAGE_OFFSET, 0))?;
+            let max_off = BUF_ADDR_HID2 - BUF_ADDR_HID1 - 2;
+            if (off as u32) > max_off {
+                return Err(Error::Unreadable(BUF_ADDR_HID1 + off as u32));
+            }
             let mut buf = [0u8; 3];
             for (i, b) in buf.iter_mut().enumerate() { *b = self.br(BUF_ADDR_HID1 + off as u32 + i as u32)?; }
             if buf[0] == HID_ID { btn = button_bits(&buf[1..]); }
@@ -949,9 +994,11 @@ impl<B: Bus> Rt721<B> {
         let start = self.elapsed_ms;
         let mut spk = false;
         for i in 0..25 {
-            let imp = (self.mr(IMP_SEN_CTRL13)? >> 12) & 0xf;
+            let raw = self.mr(IMP_SEN_CTRL13)?;
+            if raw == u16::MAX { return Err(Error::Bus); }
+            let imp = (raw >> 12) & 0xf;
             if (6..=9).contains(&imp) { spk = true; break; }
-            if imp != 0 || i == 24 || self.elapsed_ms - start > 200 { break; }
+            if imp != 0 || i == 24 || self.elapsed_ms.saturating_sub(start) > 200 { break; }
             self.delay_us(20_000);
         }
         let set = if spk { 0x8c00 } else { 0x8000 };
@@ -969,6 +1016,7 @@ impl<B: Bus> Rt721<B> {
     pub fn suspend(&mut self) -> Result<(), Error> {
         if !self.hw_init { return Ok(()); }
         self.disable_irq = true;
+        self.unattach_request = false;
         // Linux logs a failed mask write and suspends anyway.
         let _ = self.scp_r(SCP_SDCA_INTMASK1).and_then(|m1| self.scp_w(SCP_SDCA_INTMASK1, m1 & !SDCA_0));
         let _ = self.scp_r(SCP_SDCA_INTMASK2).and_then(|m2| self.scp_w(SCP_SDCA_INTMASK2, m2 & !SDCA_8));
@@ -984,14 +1032,16 @@ impl<B: Bus> Rt721<B> {
     /// back yet is an error (Linux waits 5 s for it).
     pub fn resume(&mut self) -> Result<(), Error> {
         if !self.first_hw_init { return Ok(()); }
+        if !self.hw_init { return Err(Error::Bus); }
         if !self.unattach_request && self.disable_irq {
             self.scp_w(SCP_SDCA_INTMASK1, SDCA_0)?;
             self.scp_w(SCP_SDCA_INTMASK2, SDCA_8)?;
             self.disable_irq = false;
         }
-        if !self.hw_init { return Err(Error::Bus); }
         self.cache_only = false;
-        self.sync()
+        self.sync()?;
+        self.unattach_request = false;
+        Ok(())
     }
 
     /// Asleep: register maps cache-only.
@@ -1040,6 +1090,7 @@ pub const fn mode_kind(mode: u8) -> u32 {
 
 /// `rt_sdca_btn_type`: the two message bytes' nibbles name the buttons.
 pub fn button_bits(b: &[u8]) -> u32 {
+    if b.len() < 2 { return 0; }
     let t = (b[0] & 0xf) | (b[0] >> 4) | (b[1] & 0xf) | (b[1] >> 4);
     let mut out = 0;
     if t & 1 != 0 { out |= JACK_BTN_2; }
@@ -1051,8 +1102,21 @@ pub fn button_bits(b: &[u8]) -> u32 {
 
 /// Playback (DAC) gain register for `step` of `max`: 0 dB at the top, 0.75 dB
 /// (0xc0 in 1/256 dB) per step below it.
-pub const fn dac_gain(step: u32, max: u32) -> u16 { (0u32.wrapping_sub((max - step) * 0xc0) & 0xffff) as u16 }
+pub const fn dac_gain(step: u32, max: u32) -> u16 {
+    let s = if step > max { max } else { step };
+    (0u32.wrapping_sub((max - s).saturating_mul(0xc0)) & 0xffff) as u16
+}
 /// Capture (ADC) gain register: +30 dB (0x1e00) at the top, 0.75 dB per step below.
-pub const fn adc_gain(step: u32, max: u32) -> u16 { (0x1e00u32.wrapping_sub((max - step) * 0xc0) & 0xffff) as u16 }
-/// Headset mic boost register: step 0 is 0x8000, otherwise (step-1)*2 dB.
-pub const fn headset_boost(step: u32) -> u16 { if step == 0 { 0x8000 } else { ((step - 1) * 0x200) as u16 } }
+pub const fn adc_gain(step: u32, max: u32) -> u16 {
+    let s = if step > max { max } else { step };
+    (0x1e00u32.wrapping_sub((max - s).saturating_mul(0xc0)) & 0xffff) as u16
+}
+/// Headset mic boost register: step 0 is 0x8000, otherwise (step-1)*2 dB up to step 0x15.
+pub const fn headset_boost(step: u32) -> u16 {
+    if step == 0 {
+        0x8000
+    } else {
+        let s = if step > 0x15 { 0x15 } else { step };
+        ((s - 1) * 0x200) as u16
+    }
+}
