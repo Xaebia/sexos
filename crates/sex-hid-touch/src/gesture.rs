@@ -302,7 +302,7 @@ impl Recognizer {
             let change = ((s as i64 - self.spread_base as i64).abs() * 100 / self.spread_base.max(1) as i64).min(i32::MAX as i64) as i32;
             if self.config.gestures
                 && change >= self.config.pinch_percent / 2
-                && self.spread_base > self.config.tap_slop * 2
+                && self.spread_base > self.config.tap_slop.saturating_mul(2)
                 && ds >= self.config.tap_slop / 2
                 && ds >= dy.abs()
             {
@@ -644,5 +644,26 @@ mod tests {
             (15, frame(&[(1, lo, lo), (2, hi, hi)], false)), (20, frame(&[(1, hi, lo), (2, lo, hi)], false)),
             (25, frame(&[(1, hi, hi), (2, hi, hi), (3, hi, hi), (4, hi, hi), (5, hi, hi)], false)),
             (30, frame(&[(1, lo, lo), (2, lo, lo), (3, lo, lo), (4, lo, lo), (5, lo, lo)], false)), (300, frame(&[], false))]);
+    }
+
+    #[test]
+    fn zero_or_negative_scroll_step_does_not_divide_by_zero() {
+        for bad_step in [0, -1] {
+            let mut r = Recognizer::new(Config { scroll_step: bad_step, tap_slop: 1, ..Config::for_extent(3000) });
+            let ev = run(&mut r, &[
+                (0, frame(&[(1, 1000, 500), (2, 1400, 500)], false)),
+                (10, frame(&[(1, 1000, 520), (2, 1400, 520)], false)),
+                (20, frame(&[(1, 1000, 540), (2, 1400, 540)], false)),
+                (50, frame(&[], false)),
+            ]);
+            assert!(ev.iter().any(|e| matches!(e, Event::Scroll(_))));
+        }
+        // Extreme tap_slop must not overflow tap_slop * 2 in two-finger pinch check or tap check.
+        let mut r_slop = Recognizer::new(Config { tap_slop: i32::MAX, ..Config::for_extent(3000) });
+        let _ = run(&mut r_slop, &[
+            (0, frame(&[(1, 1000, 500), (2, 1400, 500)], false)),
+            (10, frame(&[(1, 1000, 520), (2, 1500, 520)], false)),
+            (50, frame(&[], false)),
+        ]);
     }
 }

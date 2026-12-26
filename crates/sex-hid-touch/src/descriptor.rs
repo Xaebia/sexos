@@ -58,7 +58,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn fields(&self) -> &[Field] { &self.fields[..self.count] }
+    pub fn fields(&self) -> &[Field] { &self.fields[..self.count.min(self.fields.len())] }
     /// The first field of a finger with a usage.
     pub fn finger_field(&self, finger: u8, page: u16, usage: u16) -> Option<&Field> {
         self.fields().iter().find(|f| f.finger == Some(finger) && f.page == page && f.usage == usage && f.report_id == self.touch_report.unwrap_or(0))
@@ -144,6 +144,7 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                                 } else if n_usages > 0 { usages[(k as usize).min(n_usages - 1)] } else { (g.page, 0) };
                                 let bit = (*base as u64).checked_add((k as u64) * (g.size as u64))?;
                                 let bit_u16 = u16::try_from(bit).ok()?;
+                                let _end_u16 = u16::try_from(bit.checked_add(g.size as u64)?).ok()?;
                                 out.fields[out.count] = Field {
                                     report_id: g.id, bit: bit_u16, size: g.size as u8, page, usage,
                                     logical_min: g.lmin, logical_max: g.lmax, physical_max: g.pmax, finger, constant: false,
@@ -431,5 +432,35 @@ pub(crate) mod tests {
         assert_eq!(value(&Field { bit: 0, size: 0, ..Default::default() }, &[0xFF; 4]), None);
         assert_eq!(value(&Field { bit: 0, size: 33, ..Default::default() }, &[0xFF; 8]), None);
         assert_eq!(value(&Field { bit: 0, size: 32, logical_min: -10, logical_max: 10, ..Default::default() }, &(-42i32).to_le_bytes()), Some(-42));
+
+        // Layout::fields() with out-of-bounds count must never panic.
+        let mut oob = l7;
+        oob.count = MAX_FIELDS + 1;
+        assert_eq!(oob.fields().len(), MAX_FIELDS);
+
+        // Field whose bit + size exceeds u16::MAX must be rejected.
+        let mut bit_end_overflow = vec![
+            0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01,
+            0x75, 0x20, 0x96, 0xFC, 0x07, 0x81, 0x03, // 2044 * 32 = 65408 bits padding
+            0x75, 0x10, 0x95, 0x08, 0x09, 0x30, 0x81, 0x02, // field at 65520 + 16 = 65536 > u16::MAX
+            0xC0,
+        ];
+        assert!(parse(&bit_end_overflow).is_none());
+        bit_end_overflow.clear();
+
+        // 73,728 feature bits on valid ptp_descriptor() succeeds without u16 overflow,
+        // while > MAX_TOTAL_REPORT_BITS (1_048_576) fails cleanly.
+        let mut feat_73k = ptp_descriptor();
+        feat_73k.extend_from_slice(&[0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x03, 0x09, 0x52, 0x75, 0x20, 0x96, 0x00, 0x01]);
+        for _ in 0..9 { feat_73k.extend_from_slice(&[0xB1, 0x02]); } // 9 * 8192 = 73,728 bits
+        feat_73k.push(0xC0);
+        let parsed_73k = parse(&feat_73k).expect("73,728 feature bits must succeed without u16 overflow");
+        assert_eq!(parsed_73k.input_mode_bytes, 8);
+
+        let mut feat_over_max = ptp_descriptor();
+        feat_over_max.extend_from_slice(&[0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x03, 0x09, 0x52, 0x75, 0x20, 0x96, 0x00, 0x01]);
+        for _ in 0..129 { feat_over_max.extend_from_slice(&[0xB1, 0x02]); } // 1,056,768 > MAX_TOTAL_REPORT_BITS
+        feat_over_max.push(0xC0);
+        assert!(parse(&feat_over_max).is_none());
     }
 }

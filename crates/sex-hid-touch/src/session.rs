@@ -355,4 +355,23 @@ pub(crate) mod tests {
         assert_eq!(t.reports, 1);
         assert_eq!(t.repeats, 1);
     }
+
+    #[test]
+    fn wake_returns_false_when_set_input_mode_fails() {
+        let mut pad = Pad::new();
+        let t = up(&mut pad);
+        assert!(t.touch_mode);
+
+        struct RejectSetReport(Pad);
+        impl Bus for RejectSetReport {
+            fn transfer(&mut self, write: &[u8], read: &mut [u8]) -> bool {
+                if write.len() >= 4 && (write[3] & 0xF) == hid::OP_SET_REPORT {
+                    return false;
+                }
+                self.0.transfer(write, read)
+            }
+        }
+        let mut wake_bus = RejectSetReport(pad);
+        assert!(!t.wake(&mut wake_bus));
+    }
 }
