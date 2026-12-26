@@ -215,6 +215,15 @@ fn doctype_quotes_and_comments_do_not_break_out() {
     let doc = parse("<!DOCTYPE x [ <!ENTITY a \"]>leak\"> <!ENTITY b \"[\"> <!-- ]> --> ]><ok>1</ok>");
     assert_eq!(doc.child("ok").map(|n| n.text()).as_deref(), Some("1"));
     assert!(!doc.text().contains("leak"), "quoted ]> broke out of DOCTYPE: {:?}", doc.text());
+
+    // Processing instruction containing `]>` must not terminate DOCTYPE early.
+    let doc_pi = parse("<!DOCTYPE x [ <?pi ]>leak?> ]><ok>2</ok>");
+    assert_eq!(doc_pi.child("ok").map(|n| n.text()).as_deref(), Some("2"));
+    assert!(!doc_pi.text().contains("leak"), "PI ]> broke out of DOCTYPE: {:?}", doc_pi.text());
+
+    // Processing instruction containing an unquoted apostrophe must not swallow the document.
+    let doc_apos = parse("<!DOCTYPE x [ <?pi don't ?> ]><ok>3</ok>");
+    assert_eq!(doc_apos.child("ok").map(|n| n.text()).as_deref(), Some("3"));
 }
 
 #[test]
@@ -229,7 +238,7 @@ fn empty_close_tag_does_not_desync_flattened_overflow() {
 
 #[test]
 fn deep_tree_walk_and_drop_are_iterative() {
-    // Run on a constrained 2 MiB stack so recursive Drop/text/find/blocks_of overflow immediately.
+    // Run on a constrained 2 MiB stack so recursive Clone/PartialEq/Debug/Drop/text/find/blocks_of overflow immediately.
     let handle = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
@@ -245,10 +254,16 @@ fn deep_tree_walk_and_drop_are_iterative() {
             let blocks = sex_xml::html::blocks_of(&root);
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks[0].text, "leaf");
+            let cloned = root.clone();
+            assert_eq!(root, cloned);
+            let dbg = format!("{root:?}");
+            assert!(dbg.contains("leaf"));
+            assert!(dbg.starts_with("Node { name: \"\", attrs: [], children: [Element(Node { name: \"a\""));
+            drop(cloned);
             drop(root);
         })
         .expect("spawn");
-    handle.join().expect("deep tree walk/drop must not stack overflow");
+    handle.join().expect("deep tree walk/clone/eq/debug/drop must not stack overflow");
 }
 
 #[test]
@@ -259,4 +274,10 @@ fn text_of_utf16_odd_byte_and_body_encoding_guard() {
     // Body text mentioning encoding="windows-1251" before `?>` must not hijack UTF-8 decoding.
     let body = "<doc encoding=\"windows-1251\">café ?></doc>".as_bytes();
     assert_eq!(sex_xml::text_of(body), "<doc encoding=\"windows-1251\">café ?></doc>");
+    // `<?xml-stylesheet ...` is not an XML declaration.
+    let pi = "<?xml-stylesheet href=\"a.xsl\" encoding=\"windows-1251\"?><doc>café</doc>".as_bytes();
+    assert_eq!(sex_xml::text_of(pi), "<?xml-stylesheet href=\"a.xsl\" encoding=\"windows-1251\"?><doc>café</doc>");
+    // `myencoding=` must not match `encoding=`.
+    let custom = "<?xml version=\"1.0\" myencoding=\"windows-1251\"?><doc>café</doc>".as_bytes();
+    assert_eq!(sex_xml::text_of(custom), "<?xml version=\"1.0\" myencoding=\"windows-1251\"?><doc>café</doc>");
 }

@@ -20,9 +20,10 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// One element.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Default, Eq)]
 pub struct Node {
     /// The name as written, prefix included.
     pub name: String,
@@ -30,10 +31,146 @@ pub struct Node {
     pub children: Vec<Child>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Eq)]
 pub enum Child {
     Element(Node),
     Text(String),
+}
+
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        enum Op<'a> {
+            EnterNode(&'a Node),
+            EnterText(&'a str),
+            Finish { name: &'a str, attrs: &'a [(String, String)], count: usize },
+        }
+        let mut ops: Vec<Op<'_>> = alloc::vec![Op::EnterNode(self)];
+        let mut out: Vec<Child> = Vec::new();
+        while let Some(op) = ops.pop() {
+            match op {
+                Op::EnterText(t) => out.push(Child::Text(String::from(t))),
+                Op::EnterNode(n) => {
+                    ops.push(Op::Finish { name: &n.name, attrs: &n.attrs, count: n.children.len() });
+                    for c in n.children.iter().rev() {
+                        match c {
+                            Child::Element(e) => ops.push(Op::EnterNode(e)),
+                            Child::Text(t) => ops.push(Op::EnterText(t)),
+                        }
+                    }
+                }
+                Op::Finish { name, attrs, count } => {
+                    let children = out.split_off(out.len() - count);
+                    out.push(Child::Element(Node {
+                        name: String::from(name),
+                        attrs: attrs.to_vec(),
+                        children,
+                    }));
+                }
+            }
+        }
+        match out.pop() {
+            Some(Child::Element(n)) => n,
+            _ => unreachable!("root op always yields one Node"),
+        }
+    }
+}
+
+impl Clone for Child {
+    fn clone(&self) -> Self {
+        match self {
+            Child::Element(n) => Child::Element(n.clone()),
+            Child::Text(t) => Child::Text(t.clone()),
+        }
+    }
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = alloc::vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.name != b.name || a.attrs != b.attrs || a.children.len() != b.children.len() {
+                return false;
+            }
+            for (ca, cb) in a.children.iter().zip(&b.children) {
+                match (ca, cb) {
+                    (Child::Text(ta), Child::Text(tb)) if ta == tb => {}
+                    (Child::Element(ea), Child::Element(eb)) => stack.push((ea, eb)),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+
+impl PartialEq for Child {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Child::Element(a), Child::Element(b)) => a == b,
+            (Child::Text(a), Child::Text(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Step<'a> {
+            EnterNode(&'a Node),
+            EnterText(&'a str),
+            Str(&'static str),
+        }
+        let mut stack = alloc::vec![Step::EnterNode(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Str(s) => f.write_str(s)?,
+                Step::EnterText(t) => {
+                    f.write_str("Text(")?;
+                    fmt::Debug::fmt(t, f)?;
+                    f.write_str(")")?;
+                }
+                Step::EnterNode(n) => {
+                    f.write_str("Node { name: ")?;
+                    fmt::Debug::fmt(&n.name, f)?;
+                    f.write_str(", attrs: ")?;
+                    fmt::Debug::fmt(&n.attrs, f)?;
+                    f.write_str(", children: [")?;
+                    stack.push(Step::Str("] }"));
+                    for (idx, c) in n.children.iter().enumerate().rev() {
+                        match c {
+                            Child::Element(e) => {
+                                stack.push(Step::Str(")"));
+                                stack.push(Step::EnterNode(e));
+                                stack.push(Step::Str("Element("));
+                            }
+                            Child::Text(t) => stack.push(Step::EnterText(t)),
+                        }
+                        if idx > 0 {
+                            stack.push(Step::Str(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Child {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Child::Element(n) => {
+                f.write_str("Element(")?;
+                fmt::Debug::fmt(n, f)?;
+                f.write_str(")")
+            }
+            Child::Text(t) => {
+                f.write_str("Text(")?;
+                fmt::Debug::fmt(t, f)?;
+                f.write_str(")")
+            }
+        }
+    }
 }
 
 impl Drop for Node {
@@ -358,6 +495,11 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
                         .map_or(rb.len(), |n| j + 4 + n + 3);
                     continue;
                 }
+                if rb[j..].starts_with(b"<?") {
+                    j = rb[j + 2..].windows(2).position(|w| w == b"?>")
+                        .map_or(rb.len(), |n| j + 2 + n + 2);
+                    continue;
+                }
                 match rb[j] {
                     b'"' | b'\'' => quote = Some(rb[j]),
                     b'[' => depth = depth.saturating_add(1),
@@ -570,18 +712,12 @@ pub fn text_of(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) { return utf16(rest, true); }
     let head = &bytes[..bytes.len().min(200)];
     let trimmed_start = head.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[][..], |p| &head[p..]);
-    let encoding = if trimmed_start.starts_with(b"<?xml") {
+    let encoding = if trimmed_start.starts_with(b"<?xml")
+        && trimmed_start.get(5).is_some_and(u8::is_ascii_whitespace)
+    {
         let decl_end = trimmed_start.windows(2).position(|w| w == b"?>").unwrap_or(0);
         let decl = String::from_utf8_lossy(&trimmed_start[..decl_end]).to_ascii_lowercase();
-        decl.split_once("encoding")
-            .and_then(|(_, rest)| rest.trim_start().strip_prefix('='))
-            .and_then(|rest| {
-                let r = rest.trim_start();
-                let q = r.chars().next().filter(|&c| c == '"' || c == '\'')?;
-                r[1..].split(q).next()
-            })
-            .unwrap_or("")
-            .pipe_encoding()
+        decl_encoding(&decl).pipe_encoding()
     } else {
         Encoding::Utf8
     };
@@ -590,6 +726,24 @@ pub fn text_of(bytes: &[u8]) -> String {
         Encoding::Latin1 => bytes.iter().map(|&b| char::from(b)).collect(),
         Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
     }
+}
+
+fn decl_encoding(decl: &str) -> &str {
+    let mut offset = 0;
+    while let Some(rel) = decl[offset..].find("encoding") {
+        let start = offset + rel;
+        offset = start + "encoding".len();
+        if start == 0 || !decl.as_bytes()[start - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let Some(rest) = decl[offset..].trim_start().strip_prefix('=') else { continue };
+        let r = rest.trim_start();
+        let Some(q) = r.chars().next().filter(|&c| c == '"' || c == '\'') else { continue };
+        if let Some(val) = r[1..].split(q).next() {
+            return val;
+        }
+    }
+    ""
 }
 
 enum Encoding { Utf8, Cp1251, Latin1 }

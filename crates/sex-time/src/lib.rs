@@ -260,8 +260,8 @@ mod tests {
         }
         assert_eq!(days_in_month(2024, 0), 0);
         assert_eq!(days_in_month(2024, 13), 0);
-        assert!(is_leap_year(i64::MIN) || !is_leap_year(i64::MIN));
-        assert!(is_leap_year(i64::MAX) || !is_leap_year(i64::MAX));
+        assert!(is_leap_year(i64::MIN));
+        assert!(!is_leap_year(i64::MAX));
     }
 
     #[test]
