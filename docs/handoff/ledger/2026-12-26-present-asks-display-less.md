@@ -12,4 +12,7 @@
   those frames are copied before it is asked again.
 - **Left for the GPU desktop:** Crossdress windows never use the direct path, because they are
   bound targets. Nothing yet keeps the image Display reads from being drawn into again.
-- **Open:** Doom on the x17 with this build.
+- **x17, v662 with this build:** Doom in a window at a median of 340 fps for 60 s (CPU 62 C at
+  the start, 84 to 90 C in play) and about 337 fps for 110 s. The build installed before gave
+  282 fps in the same image from 57 C. `vkQueuePresentKHR` takes 0.72 ms. No lane fault.
+- **Open:** a window Display draws itself, in an image with `organza-service`.
