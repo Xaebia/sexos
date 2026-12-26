@@ -234,7 +234,7 @@ draw_and_present(struct sexos_nvk_wsi_swapchain *sc)
 }
 
 static void
-test_deferred_present(uint8_t images)
+test_deferred_present(uint8_t images, enum sexos_present_mode mode)
 {
    unsigned one = 1u;
    const struct sexos_nvk_wsi_target target = {
@@ -252,7 +252,7 @@ test_deferred_present(uint8_t images)
    }
    uint32_t strides[4] = { 256u, 256u, 256u, 256u };
    struct sexos_nvk_wsi_swapchain sc;
-   assert(sexos_nvk_wsi_create_swapchain(&surface, SEXOS_PRESENT_MODE_MAILBOX,
+   assert(sexos_nvk_wsi_create_swapchain(&surface, mode,
                                          SEXOS_SWAPCHAIN_FORMAT_XRGB8888, 64u, 32u, images,
                                          handles, ptrs, strides, &sc) == SEXOS_SWAPCHAIN_OK);
    sc.image_done = mock_image_done;
@@ -264,6 +264,7 @@ test_deferred_present(uint8_t images)
    uint32_t first = draw_and_present(&sc);
    assert(g_waits == 1u && g_target_presents == shown + 1u);
    assert(g_target_pixel == 0xFF000000u + first && !sexos_nvk_wsi_show_pending());
+   assert(sexos_nvk_wsi_may_skip() == (mode != SEXOS_PRESENT_MODE_FIFO));
 
    sexos_nvk_wsi_defer_presents(true);
    shown = g_target_presents;
@@ -364,8 +365,9 @@ main(void)
    sexos_nvk_wsi_close_surface(&surface);
    assert(g_closed == 1u);
    test_bound_surface();
-   test_deferred_present(2u);
-   test_deferred_present(3u);
+   test_deferred_present(2u, SEXOS_PRESENT_MODE_MAILBOX);
+   test_deferred_present(3u, SEXOS_PRESENT_MODE_IMMEDIATE);
+   test_deferred_present(3u, SEXOS_PRESENT_MODE_FIFO);
    printf("test_wsi PASS: surface/swapchain images + acquire/present + display ops\n");
    test_gpu_object_present();
    return 0;

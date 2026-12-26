@@ -143,6 +143,10 @@ void sexos_nvk_wsi_defer_presents(bool on);
 /* Returns whether images are still waiting. Cheap when there are none. */
 bool sexos_nvk_wsi_show_pending(void);
 
+/* For a bound window's `present`, while it runs: the program asked for a present
+ * mode in which a newer frame may replace one that was not shown (not FIFO). */
+bool sexos_nvk_wsi_may_skip(void);
+
 /* Waits for a swapchain's pending images and forgets them, before the images
  * or their fences go. */
 void sexos_nvk_wsi_drop_pending(struct sexos_nvk_wsi_swapchain *wsi_sc);

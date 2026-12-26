@@ -277,6 +277,14 @@ sexos_nvk_wsi_get_swapchain_images(const struct sexos_nvk_wsi_swapchain *wsi_sc,
 }
 
 static bool g_defer;
+static bool g_may_skip;
+
+bool
+sexos_nvk_wsi_may_skip(void)
+{
+   return g_may_skip;
+}
+
 static struct sexos_nvk_wsi_swapchain *g_pending;
 
 void
@@ -446,6 +454,7 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
       return SEXOS_SWAPCHAIN_OK;
    }
    if (src && surface && surface->has_target && w > 0u && h > 0u) {
+      g_may_skip = wsi_sc->sc.present_mode != SEXOS_PRESENT_MODE_FIFO;
       if (!surface->target.present(surface->target.user, src, w, h, pitch ? pitch : w * 4u))
          return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
    } else if (src && g_ops.present_bgra && w > 0u && h > 0u) {
