@@ -42,19 +42,25 @@ def ranges(path):
                 yield 'LOAD', int(parts[1], 16), int(parts[4], 16), int(parts[2], 16)
 
 
-def scan(path):
+def scan(path, near=False):
+    """(name, address) of each hit. With `near`, also the bytes around it as hex, the
+    refused ones in brackets: the same at every layout means fixed code, which a new
+    layout cannot move; a displacement holds other bytes each time."""
     data = open(path, 'rb').read()
     found = []
     for name, off, size, va in ranges(path):
-        found += [(name, va + i if va else i) for i in hits(data[off:off + size])]
+        piece = data[off:off + size]
+        for i in hits(piece):
+            around = f'{piece[max(i - 8, 0):i].hex(" ")} [{piece[i:i + 3].hex(" ")}] {piece[i + 3:i + 11].hex(" ")}'.strip()
+            found.append((name, va + i if va else i) + ((around,) if near else ()))
     return found
 
 
 def main():
     bad = False
     for path in sys.argv[1:]:
-        for name, at in scan(path):
-            print(f'{path}: {name} {at:#x}')
+        for name, at, around in scan(path, near=True):
+            print(f'{path}: {name} {at:#x}  {around}')
             bad = True
     sys.exit(1 if bad else 0)
 

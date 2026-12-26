@@ -58,6 +58,17 @@ pub fn hits_in_slice(data: &[u8]) -> Vec<usize> {
 pub struct KeyHit {
     pub region: String,
     pub address_or_offset: u64,
+    /// The bytes around the hit as hex, the refused ones in brackets: up to eight
+    /// before and eight after. They tell fixed code (the same at every layout) from a
+    /// displacement, which a new layout moves.
+    pub near: String,
+}
+
+fn near(bytes: &[u8], at: usize) -> String {
+    let hex = |part: &[u8]| part.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let end = (at + 3).min(bytes.len());
+    let (before, after) = (&bytes[at.saturating_sub(8)..at], &bytes[end..(end + 8).min(bytes.len())]);
+    format!("{} [{}] {}", hex(before), hex(&bytes[at..end]), hex(after)).trim().to_string()
 }
 
 /// Scan an ELF64 file (executable, PIE, kernel, or `.o` relocatable object) for
@@ -111,6 +122,7 @@ pub fn scan_elf_bytes(data: &[u8], strict_elf: bool) -> Result<Vec<KeyHit>, Stri
                     found.push(KeyHit {
                         region: name.clone(),
                         address_or_offset: rel as u64,
+                        near: near(sec_bytes, rel),
                     });
                 }
             }
@@ -143,6 +155,7 @@ pub fn scan_elf_bytes(data: &[u8], strict_elf: bool) -> Result<Vec<KeyHit>, Stri
                     found.push(KeyHit {
                         region: "LOAD".to_string(),
                         address_or_offset: at,
+                        near: near(seg_bytes, rel),
                     });
                 }
             }
@@ -164,10 +177,11 @@ pub fn run_key_bytes_cli(paths: &[impl AsRef<Path>]) -> Result<bool, String> {
         let p = p.as_ref();
         for hit in scan_file(p, true)? {
             println!(
-                "{}: {} {:#x}",
+                "{}: {} {:#x}  {}",
                 p.display(),
                 hit.region,
-                hit.address_or_offset
+                hit.address_or_offset,
+                hit.near
             );
             bad = true;
         }
@@ -428,22 +442,10 @@ mod tests {
             0x401000,
         );
         let hits = scan_elf_bytes(&dirty, true).unwrap();
-        assert_eq!(
-            hits,
-            vec![
-                KeyHit {
-                    region: "LOAD".to_string(),
-                    address_or_offset: 0x401001
-                },
-                KeyHit {
-                    region: "LOAD".to_string(),
-                    address_or_offset: 0x401004
-                },
-                KeyHit {
-                    region: "LOAD".to_string(),
-                    address_or_offset: 0x401007
-                },
-            ]
-        );
+        let found: Vec<_> = hits.iter().map(|h| (h.region.as_str(), h.address_or_offset)).collect();
+        assert_eq!(found, [("LOAD", 0x401001), ("LOAD", 0x401004), ("LOAD", 0x401007)]);
+        // The bytes around each hit, the refused ones in brackets.
+        assert_eq!(hits[0].near, "90 [0f 01 ef] 0f ae 28 0f c7 18");
+        assert_eq!(hits[2].near, "90 0f 01 ef 0f ae 28 [0f c7 18]");
     }
 }
