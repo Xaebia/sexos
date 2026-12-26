@@ -326,3 +326,154 @@ fn alc294_init_runs_depop_once() {
     assert_eq!(m.coefs[&(0x20, 0x6f)] & 0xf, 0xb);
     assert!(hp.done);
 }
+
+/// Codec bus mock that simulates a dead/unresponsive codec (`None` or `u32::MAX`)
+/// or selective verb failure on `SET_COEF_INDEX` / `SET_GPIO_DATA` / `GET_PIN_WIDGET_CONTROL`.
+struct FaultCodec {
+    dead_val: Option<u32>,
+    fail_verb: Option<u32>,
+    log: Vec<(u8, u32, u32)>,
+    slept: u32,
+}
+
+impl FaultCodec {
+    fn dead(val: Option<u32>) -> Self {
+        Self { dead_val: val, fail_verb: None, log: vec![], slept: 0 }
+    }
+    fn failing(verb: u32) -> Self {
+        Self { dead_val: Some(0), fail_verb: Some(verb), log: vec![], slept: 0 }
+    }
+}
+
+impl Codec for FaultCodec {
+    fn verb(&mut self, nid: u8, v: u32, p: u32) -> Option<u32> {
+        self.log.push((nid, v, p));
+        if self.fail_verb == Some(v) { return None; }
+        self.dead_val
+    }
+    fn delay_ms(&mut self, ms: u32) { self.slept += ms; }
+}
+
+#[test]
+fn dead_codec_u32_max_and_none_do_not_corrupt_or_hang() {
+    // 1. u32::MAX must not count as jack present, valid coef, or valid SSID.
+    for resp in [None, Some(u32::MAX)] {
+        let mut c = FaultCodec::dead(resp);
+        assert!(!c.jack_present(0x21));
+        assert_eq!(c.coef(0x0b), None);
+        assert_eq!(chip::codec_ssid(&mut c, 0x01), 0);
+
+        let mut hp = HpInit::default();
+        chip::init(&mut c, Variant::Alc215, 0x21, &mut hp, Wake::Boot);
+        assert!(!hp.done, "dead codec must not mark hp_init done");
+        assert!(c.slept <= 30, "dead codec must not sleep through depop delays, slept={}", c.slept);
+
+        let mut c294 = FaultCodec::dead(resp);
+        let mut hp294 = HpInit::default();
+        chip::init(&mut c294, Variant::Alc294, 0x21, &mut hp294, Wake::Boot);
+        assert!(!hp294.done);
+        assert!(c294.slept <= 30);
+    }
+
+    // 2. Failed SET_COEF_INDEX must not write SET_PROC_COEF to a stale index.
+    let mut c = FaultCodec::failing(verb::SET_COEF_INDEX);
+    c.write_coef(0x10, 0x1234);
+    assert_eq!(c.coef(0x10), None);
+    assert!(!c.log.iter().any(|&(_, v, _)| v == verb::SET_PROC_COEF || v == verb::GET_PROC_COEF));
+
+    // 3. Failed SET_PIN_WIDGET_CONTROL / GET_PIN_WIDGET_CONTROL must not clobber VREF or GPIO shadow state.
+    let f_gpio = FIXUPS.iter().position(|f| matches!(f.kind, Kind::Func(tables::Func::alc285_fixup_hp_gpio_led))).unwrap();
+    let plan_gpio = Plan::new(Some(fixup::Pick { fixup: f_gpio as u16, how: How::PciSsid, name: "t" }));
+    let mut c_gpio = FaultCodec::failing(verb::SET_GPIO_DATA);
+    let mut gpio_data = 0u8;
+    plan_gpio.set_mute_led(&mut c_gpio, 1, &mut gpio_data, true);
+    assert_eq!(gpio_data, 0, "gpio_data must stay unchanged when SET_GPIO_DATA fails");
+
+    let f_vref = FIXUPS.iter().position(|f| matches!(f.kind, Kind::Func(tables::Func::alc269_fixup_hp_mute_led_mic1))).unwrap();
+    let plan_vref = Plan::new(Some(fixup::Pick { fixup: f_vref as u16, how: How::PciSsid, name: "t" }));
+    for resp in [None, Some(u32::MAX)] {
+        let mut c_vref = FaultCodec::dead(resp);
+        let mut d = 0;
+        plan_vref.set_mute_led(&mut c_vref, 1, &mut d, true);
+        assert!(!c_vref.log.iter().any(|&(_, v, _)| v == verb::SET_PIN_WIDGET_CONTROL),
+            "VREF LED must not clobber pin direction when GET_PIN_WIDGET_CONTROL fails");
+    }
+}
+
+#[test]
+fn out_of_bounds_fixup_and_manual_plan_never_panic() {
+    let bad = fixup::Pick { fixup: u16::MAX, how: How::PciSsid, name: "bad" };
+    assert_eq!(bad.fixup_name(), "unknown");
+    let mut walked = 0;
+    fixup::walk(u16::MAX, &mut |_| walked += 1);
+    assert_eq!(walked, 0);
+    let plan = Plan::new(Some(bad));
+    assert!(plan.overflow);
+
+    // Manually over-sized counts must clamp cleanly instead of panicking.
+    let mut manual = Plan::empty();
+    manual.pin_count = 999;
+    manual.verb_count = 999;
+    manual.pinctl_count = 999;
+    manual.conn_count = 999;
+    manual.conns[0] = (0x17, [1, 2, 3, 4], 99);
+    assert_eq!(manual.pins().len(), 24);
+    assert_eq!(manual.verbs().len(), 64);
+    assert_eq!(manual.pinctls().len(), 24);
+    assert_eq!(manual.conn(0x17), Some(&[1u8, 2, 3, 4][..]));
+}
+
+#[test]
+fn port_connectivity_not_connected_ignores_location_upper_bits() {
+    // 0x5111_11f0 has Port Connectivity = 01 (not connected, bits 31:30) and
+    // Location bits 29:28 = 01 (non-zero upper nibble). Must match 0x4000_0000.
+    let ids = Ids { vendor_id: 0x10ec0289, pci_ssid: (0x1028, 0xffff), codec_ssid: 0x1028_ffff };
+    let pins = [(0x12, 0x90a60130), (0x14, 0x90170110), (0x19, 0x511111f0), (0x1b, 0x511111f0), (0x21, 0x04211020)];
+    let p = pick(&ids, &pins).unwrap();
+    assert_eq!((p.fixup_name(), p.how), ("ALC269_FIXUP_DELL4_MIC_NO_PRESENCE", How::PinFallback));
+}
+
+#[test]
+fn apply_probe_skips_proc_coef_when_set_coef_index_fails() {
+    struct FailFirstIndex {
+        inner: Model,
+        failed_once: bool,
+    }
+    impl Codec for FailFirstIndex {
+        fn verb(&mut self, nid: u8, v: u32, p: u32) -> Option<u32> {
+            if v == verb::SET_COEF_INDEX && !self.failed_once {
+                self.failed_once = true;
+                self.inner.log.push((nid, v, p));
+                return None;
+            }
+            self.inner.verb(nid, v, p)
+        }
+        fn delay_ms(&mut self, ms: u32) { self.inner.delay_ms(ms); }
+    }
+
+    let id = fixup_id("ALC269_FIXUP_ASUS_N7601ZM");
+    let plan = Plan::new(Some(fixup::Pick { fixup: id, how: How::PciSsid, name: "test" }));
+    let mut m = FailFirstIndex { inner: Model::default(), failed_once: false };
+    m.inner.index.insert(0x20, 0x99);
+    m.inner.coefs.insert((0x20, 0x99), 0xbeef);
+    plan.apply_probe(&mut m);
+    // First SET_COEF_INDEX (0x62) failed, so 0xa007 must NOT clobber stale index 0x99;
+    // later SET_COEF_INDEX (0x10, 0x0f) succeeded, so their SET_PROC_COEF writes apply.
+    assert_eq!(m.inner.coefs[&(0x20, 0x99)], 0xbeef);
+    assert!(!m.inner.coefs.contains_key(&(0x20, 0x62)));
+    assert_eq!(m.inner.coefs[&(0x20, 0x10)], 0x8420);
+    assert_eq!(m.inner.coefs[&(0x20, 0x0f)], 0x7774);
+}
+
+#[test]
+fn failed_resume_depop_clears_hp_done() {
+    let mut hp225 = HpInit { done: true };
+    let mut dead225 = FaultCodec::dead(None);
+    chip::init(&mut dead225, Variant::Alc215, 0x21, &mut hp225, Wake::ResumeS3);
+    assert!(!hp225.done, "failed S3 resume depop must clear hp.done for Alc225");
+
+    let mut hp294 = HpInit { done: true };
+    let mut dead294 = FaultCodec::dead(Some(u32::MAX));
+    chip::init(&mut dead294, Variant::Alc294, 0x21, &mut hp294, Wake::ResumeS4);
+    assert!(!hp294.done, "failed S4 resume depop must clear hp.done for Alc294");
+}
