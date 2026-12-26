@@ -59,8 +59,8 @@ def main():
   g['wait'](r'\[settings\.facts\] page=setup status=0 slot=\S+ version=\S+ filesystem=- health=- image=(hashing \d+%|[0-9a-f]{64})\n',s,30)
   m=g['wait'](r'\[settings\.facts\] page=setup status=0 slot=(\S+) version=\S+ filesystem=- health=- image=([0-9a-f]{64})\n',s,300);out['image']=m[2]
   out['about_requests']=t()[s:].count('page=setup status=0')
-  # Updates and Storage: eight pages on from About, after Privacy, Bluetooth and Language & Region. Files answers Tatami alone.
-  s=len(t());keys('pgdn','pgdn','pgdn','pgdn','pgdn','pgdn','pgdn','pgdn')
+  # Updates and Storage: nine pages on from About, after Privacy, Power & cooling, Bluetooth and Language & Region. Files answers Tatami alone.
+  s=len(t());keys('pgdn','pgdn','pgdn','pgdn','pgdn','pgdn','pgdn','pgdn','pgdn')
   m=g['wait'](r'\[settings\.facts\] page=updates status=0 slot=(none|a|b) ',s,30);out['slot']=m[1]
   g['wait'](r'\[files\.facts\] topic=1 bytes=\d+',s,5)
   s=len(t());keys('pgdn')
