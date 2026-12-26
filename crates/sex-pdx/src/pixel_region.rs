@@ -59,6 +59,12 @@ pub const fn area_scaled_for_chrome(width: u32, height: u32, ui_scale: u32, top_
     let b = crate::desktop_style::chrome::Metrics::new(ui_scale).body_for_chrome(width, height, top_bar);
     (b.w, b.h)
 }
+/// Fractional percentage counterpart of [`area_scaled_for_chrome`].
+/// Matches `Metrics::from_pct(scale_pct).body_for_chrome_pct` (`title_pct` + `px_pct`).
+pub const fn area_scaled_for_chrome_pct(width: u32, height: u32, scale_pct: u16, top_bar: bool) -> (u32, u32) {
+    let b = crate::desktop_style::chrome::Metrics::from_pct(scale_pct).body_for_chrome_pct(width, height, top_bar);
+    (b.w, b.h)
+}
 /// Shell to program, as an input event (`app_key` opcode 0x202): the window's pixel
 /// area is now `word >> 32` by `word & 0xFFFF_FFFF`.
 pub const RESIZE_CLASS: u64 = 6;

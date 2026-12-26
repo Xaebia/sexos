@@ -15,7 +15,9 @@ pub const D3HOT: u8 = 3;
 const PMCSR: u16 = 4;
 const PMCSR_STATE: u32 = 3;
 const PMCSR_NO_SOFT_RESET: u32 = 1 << 3;
+const PMCSR_PME_EN: u32 = 1 << 8;
 const PMCSR_PME_STATUS: u32 = 1 << 15;
+const PMC_PME_D3HOT: u32 = 1 << 30;
 /// D0 <-> D3hot recovery time (PCI PM 1.2, table 18).
 pub const D3HOT_DELAY_US: u32 = 10_000;
 
@@ -145,4 +147,41 @@ pub fn set_state<C: Config + ?Sized>(c: &mut C, f: Bdf, to: u8, saved: &mut Opti
         if let Some(s) = saved.as_ref() { restore(c, f, s); t.restored = true; }
     }
     Ok(t)
+}
+
+/// True when the function's PMC capability advertises `PME#` generation from D3hot.
+pub fn supports_pme_d3hot<C: Config + ?Sized>(c: &mut C, f: Bdf) -> bool {
+    let Some(at) = find_cap(c, f, reg::CAP_PM) else { return false };
+    c.read(f, at) & PMC_PME_D3HOT != 0
+}
+
+/// Arms or clears `PMCSR.PME_EN` (also clearing any sticky `PME_Status` W1C bit).
+pub fn set_pme<C: Config + ?Sized>(c: &mut C, f: Bdf, enable: bool) -> bool {
+    let Some(at) = find_cap(c, f, reg::CAP_PM) else { return false };
+    let csr = c.read(f, at + PMCSR);
+    let next = if enable { csr | PMCSR_PME_EN } else { csr & !PMCSR_PME_EN } | PMCSR_PME_STATUS;
+    c.write(f, at + PMCSR, next);
+    true
+}
+
+/// Runtime D3hot helper for idle devices: configures `PME_EN` when `pme_wake` is
+/// requested and supported, then moves `f` between D0 and D3hot cleanly.
+pub fn runtime_d3hot<C: Config + ?Sized>(
+    c: &mut C,
+    f: Bdf,
+    enter: bool,
+    pme_wake: bool,
+    saved: &mut Option<Saved>,
+) -> Result<Transition, Error> {
+    if enter {
+        let want_pme = pme_wake && supports_pme_d3hot(c, f);
+        if want_pme {
+            let _ = set_pme(c, f, true);
+        }
+        set_state(c, f, D3HOT, saved)
+    } else {
+        let t = set_state(c, f, D0, saved)?;
+        let _ = set_pme(c, f, false);
+        Ok(t)
+    }
 }

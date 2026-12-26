@@ -34,6 +34,7 @@ mod fs_service;
 mod file_locks;
 mod versions;
 mod versions_plan;
+mod scrub_pace;
 mod page_cache;
 #[allow(dead_code)]
 mod ipc_v2;
@@ -64,6 +65,7 @@ mod account_store;
 mod trousseau_store;
 mod keychain_store;
 mod bt_bonds;
+mod sexport_titles;
 mod wink_adverts;
 mod gate_ping;
 mod gpu_firmware;

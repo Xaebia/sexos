@@ -33,6 +33,7 @@ pub mod particles;
 pub mod props;
 pub mod rigid;
 pub mod settings;
+pub mod whitewater;
 
 use crate::mesh::Mesh;
 use crate::modifiers::{EvalContext, Modifier};

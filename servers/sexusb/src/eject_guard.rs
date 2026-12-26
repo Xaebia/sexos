@@ -15,6 +15,12 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+/// Pure caller authorization check for `usb_disk::{OP_EJECT, OP_DISKS, OP_INFO, OP_READ, OP_WRITE, OP_SYNC}`:
+/// only the authenticated `sexfiles` peer domain owning the transfer region may eject or access disks.
+pub const fn eject_caller_allowed(caller_pd: u32, files_pd: u32, region: u64) -> bool {
+    files_pd != 0 && region != 0 && caller_pd == files_pd
+}
+
 /// Maximum number of removable mass-storage ports tracked simultaneously.
 pub const MAX_STORAGE_PORTS: usize = 16;
 
@@ -435,5 +441,14 @@ mod tests {
         assert!(guard.mount(4, 3));
         assert!(!guard.has_unclean_warning());
         assert_eq!(guard.state(4), Some(PortState::Mounted));
+    }
+
+    #[test]
+    fn eject_caller_guard_rejects_unprivileged_domains() {
+        assert!(!eject_caller_allowed(16, 11, 0x1000));
+        assert!(!eject_caller_allowed(11, 0, 0x1000));
+        assert!(!eject_caller_allowed(11, 11, 0));
+        assert!(!eject_caller_allowed(0, 0, 0x1000));
+        assert!(eject_caller_allowed(11, 11, 0x1000));
     }
 }

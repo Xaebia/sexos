@@ -9,6 +9,22 @@ pub use sex_pdx::config::schema::{self, id, Key, Kind, KEYS};
 pub type Error = u8;
 pub const UNAVAILABLE: Error = 0xFF;
 
+#[path = "settings_cache.rs"]
+mod settings_cache;
+use settings_cache::SettingsCache;
+
+static mut SETTINGS_CACHE: SettingsCache = SettingsCache::new();
+
+fn invalidate_cache() {
+    unsafe {
+        (*core::ptr::addr_of_mut!(SETTINGS_CACHE)).invalidate();
+    }
+}
+
+fn cache_mut() -> &'static mut SettingsCache {
+    unsafe { &mut *core::ptr::addr_of_mut!(SETTINGS_CACHE) }
+}
+
 fn mine(m: &sex_pdx::PdxMessage) -> bool {
     m.type_id == 1 && m.caller_pd == FILES && c::Reply::decode(m.arg0).is_some()
 }
@@ -43,22 +59,53 @@ fn call(verb: u8, key: u16, arg1: u64) -> Result<c::Reply, Error> {
 fn ok(r: c::Reply) -> Result<c::Reply, Error> { if r.status == c::OK { Ok(r) } else { Err(r.status) } }
 
 /// The setting's current value.
-pub fn get(key: u16) -> Result<i32, Error> { ok(call(c::GET, key, 0)?).map(|r| r.value) }
+pub fn get(key: u16) -> Result<i32, Error> {
+    if key == id::LANGUAGE {
+        let gen = generation()?;
+        if let Some(lang) = cache_mut().get_language(gen) {
+            return Ok(lang);
+        }
+        let val = ok(call(c::GET, key, 0)?).map(|r| r.value)?;
+        cache_mut().set_language(gen, val);
+        return Ok(val);
+    }
+    ok(call(c::GET, key, 0)?).map(|r| r.value)
+}
 /// Changes a setting; Files checks the key, the range and that this program may.
 /// `NOT_SAVED` means it holds until restart but could not be written.
-pub fn set(key: u16, value: i32) -> Result<(), Error> { ok(call(c::SET, key, value as u32 as u64)?).map(|_| ()) }
+pub fn set(key: u16, value: i32) -> Result<(), Error> {
+    invalidate_cache();
+    ok(call(c::SET, key, value as u32 as u64)?).map(|_| ())
+}
 /// The settings generation: it grows with every change anyone makes.
 pub fn generation() -> Result<u64, Error> { ok(call(c::GENERATION, 0, 0)?).map(|r| r.value as u32 as u64) }
 /// The appearance settings every program's colours follow:
-/// (`appearance.theme`, `appearance.accent`).
-pub fn appearance() -> Result<(i32, i32), Error> { Ok((get(id::THEME)?, get(id::ACCENT)?)) }
+/// (`appearance.theme`, `appearance.accent`), cached by generation for zero-IPC fast path.
+pub fn appearance() -> Result<(i32, i32), Error> {
+    let gen = generation()?;
+    if let Some(pair) = cache_mut().get_appearance(gen) {
+        return Ok(pair);
+    }
+    let theme = ok(call(c::GET, id::THEME, 0)?).map(|r| r.value)?;
+    let accent = ok(call(c::GET, id::ACCENT, 0)?).map(|r| r.value)?;
+    cache_mut().set_appearance(gen, theme, accent);
+    Ok((theme, accent))
+}
+/// True when `accessibility.high_contrast` is enabled.
+pub fn high_contrast() -> bool { get(id::HIGH_CONTRAST).is_ok_and(|v| v != 0) }
+/// Clamped UI font scale percentage (`75..=200`, default `100`).
+pub fn font_scale_pct() -> u16 { get(id::FONT_SCALE_PCT).map_or(100, |v| v.clamp(75, 200) as u16) }
 
 /// The theme tokens Settings describes (`sex_theme`), or the defaults when Files
 /// cannot be asked. Programs that draw their own pixels take their colours from here,
 /// and look at [`generation`] now and then to follow a change.
 pub fn theme() -> sex_theme::Tokens {
     let (t, a) = appearance().unwrap_or((0, sex_theme::DEFAULT_ACCENT as i32));
-    sex_theme::from_settings(t, a)
+    let eff_t = if high_contrast() { 2 } else { t };
+    let mut tokens = sex_theme::from_settings(eff_t, a);
+    let pct = font_scale_pct() as u32;
+    tokens.font_size = (tokens.font_size * pct + 50) / 100;
+    tokens
 }
 
 /// Every setting, in schema order, as Files holds it now.

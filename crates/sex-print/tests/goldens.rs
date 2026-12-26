@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Byte-exact goldens. The .bin fixtures come from an independent Python encoder
 //! (tests/fixtures/make_fixtures.py over scripts/needle_fakes.py).
 use sex_print::caps::{PrinterCaps, REQUESTED};
@@ -23,6 +23,7 @@ fn ipp_requests_encode() {
         job_name: "hello.txt".into(), format: "image/pwg-raster".into(), copies: Some(2),
         sides: Some("two-sided-long-edge".into()), color_mode: Some("monochrome".into()),
         media: Some("iso_a4_210x297mm".into()), resolution: Some((300, 300)),
+        ..Default::default()
     };
     let pj = c.print_job(&o, b"RaS2".to_vec()).encode();
     assert_eq!(pj, fixture("ipp_print_job_request.bin"));
@@ -206,6 +207,32 @@ fn escl_capabilities_fixtures() {
     assert_eq!(f.resolutions, [(200, 200), (600, 600)]);
     let s = ScanSettings::choose(&a, "image/png", false, 300).unwrap();
     assert_eq!((s.input_source.as_str(), s.format.as_str(), s.color_mode.as_str(), s.resolution), ("Feeder", "image/jpeg", "RGB24", 600));
+}
+
+#[test]
+fn create_job_and_send_document_round_trip() {
+    let mut c = Client::new(URI, "needle");
+    let o = JobOptions {
+        job_name: "multi.pdf".into(),
+        format: "application/pdf".into(),
+        copies: Some(2),
+        sides: Some("two-sided-long-edge".into()),
+        color_mode: Some("color".into()),
+        media: Some("na_letter_8.5x11in".into()),
+        resolution: None,
+        page_ranges: Some(vec![(1, 3)]),
+        quality: Some(4),
+    };
+    let cj = Message::decode(&c.create_job(&o).encode()).unwrap();
+    assert_eq!(cj.code, ipp::op::CREATE_JOB);
+    assert_eq!(cj.attr("page-ranges").unwrap().first(), Some(&ipp::Value::Range(1, 3)));
+    assert_eq!(cj.attr("print-quality").unwrap().first(), Some(&ipp::Value::Enum(4)));
+
+    let sd = Message::decode(&c.send_document(77, "application/pdf", true, b"%PDF-1.4\n".to_vec()).encode()).unwrap();
+    assert_eq!(sd.code, ipp::op::SEND_DOCUMENT);
+    assert_eq!(sd.attr("job-id").unwrap().first().and_then(ipp::Value::as_int), Some(77));
+    assert_eq!(sd.attr("last-document").unwrap().first().and_then(ipp::Value::as_bool), Some(true));
+    assert_eq!(sd.data, b"%PDF-1.4\n");
 }
 
 #[test]

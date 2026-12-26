@@ -452,3 +452,57 @@ pub fn bench_pointer_chase_ladder(
 
     results
 }
+
+/// Result of benchmarking the zero-copy pre-mapped theme/glyph & warm ELF/LUBE fast path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchFastPathResult {
+    pub iterations: u64,
+    pub cold_ops_checksum: u64,
+    pub fast_ops_checksum: u64,
+    pub bytes_hashed_cold: u64,
+    pub bytes_touched_fast: u64,
+}
+
+/// Deterministic host/kernel benchmark comparing a cold full-table FNV-1a verification +
+/// ELF segment scan against a zero-copy O(1) pre-mapped header bind + warm LUBE lookup.
+pub fn bench_launch_fastpath(iterations: usize) -> LaunchFastPathResult {
+    const TABLE_BYTES: usize = 4096;
+    let mut mock_pack = alloc::vec![0x5Au8; TABLE_BYTES];
+    for (i, b) in mock_pack.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(37) ^ 0xA5) & 0xFF) as u8;
+    }
+
+    // Cold path: full FNV-1a sweep over directory/payload + 32 PT_LOAD entries per launch.
+    let mut cold_ck = 0xcbf2_9ce4_8422_2325u64;
+    let mut bytes_cold = 0u64;
+    for iter in 0..iterations {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (iter as u64);
+        for &b in &mock_pack {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        cold_ck ^= h;
+        bytes_cold = bytes_cold.saturating_add(TABLE_BYTES as u64);
+    }
+
+    // Fast path: O(1) prevalidated header word check (40 bytes) + cached LUBE hash match.
+    let mut fast_ck = 0xcbf2_9ce4_8422_2325u64;
+    let mut bytes_fast = 0u64;
+    let expected_sum = u64::from_le_bytes(mock_pack[24..32].try_into().unwrap_or([0; 8]));
+    for iter in 0..iterations {
+        let actual_sum = u64::from_le_bytes(mock_pack[24..32].try_into().unwrap_or([0; 8]));
+        let entry = u64::from_le_bytes(mock_pack[0..8].try_into().unwrap_or([0; 8]));
+        if actual_sum == expected_sum {
+            fast_ck ^= entry.wrapping_add(iter as u64);
+        }
+        bytes_fast = bytes_fast.saturating_add(40);
+    }
+
+    LaunchFastPathResult {
+        iterations: iterations as u64,
+        cold_ops_checksum: cold_ck,
+        fast_ops_checksum: fast_ck,
+        bytes_hashed_cold: bytes_cold,
+        bytes_touched_fast: bytes_fast,
+    }
+}

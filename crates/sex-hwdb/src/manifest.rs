@@ -27,6 +27,8 @@ pub enum Lease {
     Hda,
     /// AHCI SATA: BAR5 (ABAR), command grant; the drive pool is already the drive's.
     Ahci,
+    /// SD Host Controller (`0x08_05_xx`): BAR0, command grant; uses sexdrive's DMA pool.
+    Sdhci,
     /// Modern virtio PCI: the one BAR holding all four register blocks, command grant,
     /// virtio DMA pool.
     Virtio,
@@ -143,12 +145,13 @@ const CLASS: u32 = 0xff_ff00;
 const EXACT: u32 = 0xff_ffff;
 const BASE: u32 = 0xff_0000;
 
-/// sexdrive: every NVMe controller, every AHCI SATA controller, and virtio-blk.
+/// sexdrive: every NVMe controller, every AHCI SATA controller, virtio-blk, and SDHCI card readers.
 pub const DRIVE: Manifest = Manifest {
     service: Service::Drive, max_devices: 0, vectors: 1,
     matches: &[
         Match::class(0x01_08_00, CLASS, Lease::Nvme, 16),
         Match::class(0x01_06_01, EXACT, Lease::Ahci, 21),
+        Match::class(0x08_05_00, CLASS, Lease::Sdhci, 27),
         Match::id(0x1af4, 0x1042, Lease::Virtio, 26),
         Match::id(0x1af4, 0x1001, Lease::Virtio, 26),
     ],

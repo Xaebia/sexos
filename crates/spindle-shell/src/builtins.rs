@@ -234,6 +234,16 @@ pub(crate) fn run(ctx: &mut Ctx, call: &Call, input: Value) -> Result<Value, She
         }
         "seq" => seq(ctx, &a, &input),
         "help" => help(ctx, &a, &input),
+        "table-update" => update(ctx, &a, input, false),
+        "find" => find_cmd(ctx, &a, input),
+        "sort" => sort_cmd(&a, input),
+        "compare" => compare_cmd(ctx, &a, &input),
+        "replace" => replace_cmd(ctx, &a, input),
+        "measure" => measure_cmd(&a, input),
+        "cap ls" => Ok(cap_ls(ctx)),
+        "cap check" => cap_check(ctx, &a, &input),
+        "x9 stat" => x9_stat(ctx, &a, &input),
+        "x9 list" => x9_list(ctx, &a, &input),
         other => Err(ShellError::at(format!("`{}` is not implemented", other), call.head_span, "")),
     }
 }
@@ -1175,4 +1185,405 @@ fn sv(ctx: &mut Ctx, a: &Args, input: &Value) -> Result<Value, ShellError> {
             Ok(Value::String(out))
         }
     }
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_or_substr_match(haystack: &str, pattern: &str, ignore_case: bool) -> bool {
+    let h_owned;
+    let p_owned;
+    let (h, p) = if ignore_case {
+        h_owned = haystack.to_lowercase();
+        p_owned = pattern.to_lowercase();
+        (h_owned.as_str(), p_owned.as_str())
+    } else {
+        (haystack, pattern)
+    };
+    if p.contains('*') || p.contains('?') {
+        glob_match(p, h)
+    } else {
+        h.contains(p)
+    }
+}
+
+fn find_cmd(ctx: &mut Ctx, a: &Args, input: Value) -> Result<Value, ShellError> {
+    let vals = a.all_positional(ctx, &input)?;
+    let Some((pat_val, pat_span)) = vals.first() else {
+        return Err(ShellError::at("`find` needs a pattern", a.call.head_span, "missing pattern"));
+    };
+    let pattern = text_arg(pat_val, *pat_span)?;
+    let mut cols = Vec::new();
+    for (v, sp) in vals.iter().skip(1) {
+        cols.push(text_arg(v, *sp)?);
+    }
+    let ic = a.has("ignore-case");
+    let invert = a.has("invert");
+
+    let matches_val = |v: &Value| -> bool {
+        let hit = match v {
+            Value::Record(r) => {
+                if cols.is_empty() {
+                    r.iter().any(|(_, cell)| glob_or_substr_match(&cell.to_text(), &pattern, ic))
+                } else {
+                    cols.iter().any(|c| r.get(c).is_some_and(|cell| glob_or_substr_match(&cell.to_text(), &pattern, ic)))
+                }
+            }
+            other => glob_or_substr_match(&other.to_text(), &pattern, ic),
+        };
+        if invert { !hit } else { hit }
+    };
+
+    match input {
+        Value::String(s) => {
+            let kept: Vec<Value> = s
+                .lines()
+                .filter(|line| {
+                    let hit = glob_or_substr_match(line, &pattern, ic);
+                    if invert { !hit } else { hit }
+                })
+                .map(|l| Value::String(l.to_string()))
+                .collect();
+            Ok(Value::List(kept))
+        }
+        Value::List(items) => Ok(Value::List(items.into_iter().filter(matches_val).collect())),
+        Value::Nothing => {
+            // Standalone `find <pattern> [dir]`: search directory entries in `dir` (default cwd)
+            let dir = cols.first().map(|d| abs(ctx, d)).unwrap_or_else(|| ctx.host.cwd());
+            let entries = ctx.host.list_dir(&dir).map_err(|e| host_err("can't list", &dir, a.call.head_span, e))?;
+            let kept = entries
+                .into_iter()
+                .filter(|e| {
+                    let hit = glob_or_substr_match(&e.name, &pattern, ic);
+                    if invert { !hit } else { hit }
+                })
+                .map(|e| {
+                    Value::Record(
+                        Record::new()
+                            .with("name", Value::String(e.name))
+                            .with("type", Value::String(e.kind.name().to_string()))
+                            .with("size", Value::Filesize(e.size as i64)),
+                    )
+                })
+                .collect();
+            Ok(Value::List(kept))
+        }
+        other => Err(wrong_input(a.call, "text, a list, a table, or standalone directory search", &other)),
+    }
+}
+
+fn sort_cmd(a: &Args, input: Value) -> Result<Value, ShellError> {
+    let mut items = match input {
+        Value::String(s) => s.lines().map(|l| Value::String(l.to_string())).collect(),
+        other => list_input(other, a.call)?,
+    };
+    let numeric = a.has("numeric");
+    items.sort_by(|x, y| {
+        if numeric {
+            let nx = x.to_text().trim().parse::<f64>().unwrap_or(0.0);
+            let ny = y.to_text().trim().parse::<f64>().unwrap_or(0.0);
+            nx.partial_cmp(&ny).unwrap_or(core::cmp::Ordering::Equal)
+        } else {
+            x.compare(y).unwrap_or(core::cmp::Ordering::Equal)
+        }
+    });
+    if a.has("reverse") {
+        items.reverse();
+    }
+    if a.has("unique") {
+        let mut deduped = Vec::with_capacity(items.len());
+        for item in items {
+            if !deduped.contains(&item) {
+                deduped.push(item);
+            }
+        }
+        items = deduped;
+    }
+    Ok(Value::List(items))
+}
+
+fn compare_cmd(ctx: &mut Ctx, a: &Args, input: &Value) -> Result<Value, ShellError> {
+    let vals = a.all_positional(ctx, input)?;
+    if vals.len() != 2 {
+        return Err(ShellError::at("`compare` needs two files or values", a.call.head_span, "compare <a> <b>"));
+    }
+    let (sa, sb) = match (&vals[0].0, &vals[1].0) {
+        (Value::String(pa), Value::String(pb))
+            if ctx.host.stat(&abs(ctx, pa)).is_ok() && ctx.host.stat(&abs(ctx, pb)).is_ok() =>
+        {
+            let ba = ctx.host.read_file(&abs(ctx, pa)).map_err(|e| host_err("can't open", pa, vals[0].1, e))?;
+            let bb = ctx.host.read_file(&abs(ctx, pb)).map_err(|e| host_err("can't open", pb, vals[1].1, e))?;
+            let ta = core::str::from_utf8(&ba).map_err(|_| ShellError::at("not UTF-8 text", vals[0].1, ""))?;
+            let tb = core::str::from_utf8(&bb).map_err(|_| ShellError::at("not UTF-8 text", vals[1].1, ""))?;
+            (ta.to_string(), tb.to_string())
+        }
+        (va, vb) => (formats::to_json(va, 2), formats::to_json(vb, 2)),
+    };
+    let la: Vec<&str> = sa.lines().collect();
+    let lb: Vec<&str> = sb.lines().collect();
+
+    // Bounded LCS table (falls back to linear lockstep if huge)
+    let mut rows = Vec::new();
+    if la.len().saturating_mul(lb.len()) <= 40_000 {
+        let (m, n) = (la.len(), lb.len());
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if la[i] == lb[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if la[i] == lb[j] {
+                rows.push(diff_row("=", Some(i + 1), Some(j + 1), la[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                rows.push(diff_row("-", Some(i + 1), None, la[i]));
+                i += 1;
+            } else {
+                rows.push(diff_row("+", None, Some(j + 1), lb[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            rows.push(diff_row("-", Some(i + 1), None, la[i]));
+            i += 1;
+        }
+        while j < n {
+            rows.push(diff_row("+", None, Some(j + 1), lb[j]));
+            j += 1;
+        }
+    } else {
+        let max_len = la.len().max(lb.len());
+        for idx in 0..max_len {
+            match (la.get(idx), lb.get(idx)) {
+                (Some(x), Some(y)) if x == y => rows.push(diff_row("=", Some(idx + 1), Some(idx + 1), x)),
+                (Some(x), Some(y)) => {
+                    rows.push(diff_row("-", Some(idx + 1), None, x));
+                    rows.push(diff_row("+", None, Some(idx + 1), y));
+                }
+                (Some(x), None) => rows.push(diff_row("-", Some(idx + 1), None, x)),
+                (None, Some(y)) => rows.push(diff_row("+", None, Some(idx + 1), y)),
+                (None, None) => {}
+            }
+        }
+    }
+    Ok(Value::List(rows))
+}
+
+fn diff_row(kind: &str, line_a: Option<usize>, line_b: Option<usize>, text: &str) -> Value {
+    Value::Record(
+        Record::new()
+            .with("kind", Value::String(kind.to_string()))
+            .with("line_a", line_a.map(|n| Value::Int(n as i64)).unwrap_or(Value::Nothing))
+            .with("line_b", line_b.map(|n| Value::Int(n as i64)).unwrap_or(Value::Nothing))
+            .with("text", Value::String(text.to_string())),
+    )
+}
+
+fn replace_cmd(ctx: &mut Ctx, a: &Args, input: Value) -> Result<Value, ShellError> {
+    let delete = a.has("delete");
+    let vals = a.all_positional(ctx, &input)?;
+    let Some((from_v, from_sp)) = vals.first() else {
+        return Err(ShellError::at("`replace` needs a character set", a.call.head_span, ""));
+    };
+    let from_chars: Vec<char> = text_arg(from_v, *from_sp)?.chars().collect();
+    let to_chars: Vec<char> = if delete {
+        Vec::new()
+    } else {
+        let Some((to_v, to_sp)) = vals.get(1) else {
+            return Err(ShellError::at("`replace` needs a replacement set (or -d)", a.call.head_span, ""));
+        };
+        text_arg(to_v, *to_sp)?.chars().collect()
+    };
+
+    let xform = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            if let Some(idx) = from_chars.iter().position(|&c| c == ch) {
+                if !delete {
+                    if let Some(&rep) = to_chars.get(idx).or_else(|| to_chars.last()) {
+                        out.push(rep);
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    };
+
+    match input {
+        Value::String(s) => Ok(Value::String(xform(&s))),
+        Value::List(items) => Ok(Value::List(
+            items.into_iter().map(|v| Value::String(xform(&v.to_text()))).collect(),
+        )),
+        other => Err(wrong_input(a.call, "text or a list", &other)),
+    }
+}
+
+fn measure_cmd(a: &Args, input: Value) -> Result<Value, ShellError> {
+    let (lines, words, bytes) = match &input {
+        Value::String(s) => (s.lines().count() as i64, s.split_whitespace().count() as i64, s.len() as i64),
+        Value::Binary(b) => {
+            let l = b.iter().filter(|&&x| x == b'\n').count() as i64;
+            (l, 0, b.len() as i64)
+        }
+        Value::List(items) => {
+            let mut w = 0i64;
+            let mut b = 0i64;
+            for item in items {
+                let t = item.to_text();
+                w += t.split_whitespace().count() as i64;
+                b += t.len() as i64 + 1;
+            }
+            (items.len() as i64, w, b)
+        }
+        Value::Nothing => (0, 0, 0),
+        other => return Err(wrong_input(a.call, "text, binary, or a list", other)),
+    };
+    let fl = a.has("lines");
+    let fw = a.has("words");
+    let fb = a.has("bytes");
+    if fl && !fw && !fb {
+        return Ok(Value::Int(lines));
+    }
+    if fw && !fl && !fb {
+        return Ok(Value::Int(words));
+    }
+    if fb && !fl && !fw {
+        return Ok(Value::Int(bytes));
+    }
+    Ok(Value::Record(
+        Record::new()
+            .with("lines", Value::Int(lines))
+            .with("words", Value::Int(words))
+            .with("bytes", Value::Int(bytes)),
+    ))
+}
+
+fn host_caps(ctx: &Ctx) -> Vec<(&'static str, &'static str, bool)> {
+    let has_fs = ctx.host.list_dir("/").is_ok();
+    let has_sys = !matches!(ctx.host.sys_info(), Value::Record(ref r) if r.is_empty());
+    let has_ps = !ctx.host.processes().is_empty();
+    let has_net = ctx.host.is_external("ssh");
+    let has_whorl = ctx.host.is_external("tether") || has_sys;
+    vec![
+        ("fs", "sexfiles:/", has_fs),
+        ("sys", "telemetry", has_sys),
+        ("ps", "process-census", has_ps),
+        ("jobs", "background-yarns", true),
+        ("wasm", "in-process-pty", true),
+        ("net", "RUN_NETWORK", has_net),
+        ("whorl-relay", "+launch", has_whorl),
+    ]
+}
+
+fn cap_ls(ctx: &Ctx) -> Value {
+    Value::List(
+        host_caps(ctx)
+            .into_iter()
+            .map(|(cap, scope, granted)| {
+                Value::Record(
+                    Record::new()
+                        .with("capability", Value::String(cap.to_string()))
+                        .with("scope", Value::String(scope.to_string()))
+                        .with("granted", Value::Bool(granted)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn cap_check(ctx: &mut Ctx, a: &Args, input: &Value) -> Result<Value, ShellError> {
+    let (v, sp) = a.required(ctx, input, 0, "a capability name (e.g. fs, net, wasm)")?;
+    let name = text_arg(&v, sp)?;
+    let granted = host_caps(ctx)
+        .into_iter()
+        .find(|(cap, _, _)| *cap == name.as_str())
+        .map(|(_, _, g)| g)
+        .unwrap_or(false);
+    Ok(Value::Bool(granted))
+}
+
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn x9_stat(ctx: &mut Ctx, a: &Args, input: &Value) -> Result<Value, ShellError> {
+    let (v, sp) = a.required(ctx, input, 0, "a path")?;
+    let raw = text_arg(&v, sp)?;
+    let p = abs(ctx, &raw);
+    let st = ctx.host.stat(&p).map_err(|e| host_err("can't stat", &raw, sp, e))?;
+    let etag = if st.kind == EntryKind::File {
+        ctx.host.read_file(&p).map(|b| fnv1a_hex(&b)).unwrap_or_else(|_| String::from("0000000000000000"))
+    } else {
+        String::from("dir")
+    };
+    let mode = if st.kind == EntryKind::Dir { "rwxr-xr-x" } else { "rw-r--r--" };
+    Ok(Value::Record(
+        Record::new()
+            .with("path", Value::String(p))
+            .with("kind", Value::String(st.kind.name().to_string()))
+            .with("size", Value::Filesize(st.size as i64))
+            .with("mode", Value::String(mode.to_string()))
+            .with("etag", Value::String(etag)),
+    ))
+}
+
+fn x9_list(ctx: &mut Ctx, a: &Args, input: &Value) -> Result<Value, ShellError> {
+    let (raw, sp) = match a.optional(ctx, input, 0)? {
+        Some((v, sp)) => (text_arg(&v, sp)?, sp),
+        None => (ctx.host.cwd(), a.call.head_span),
+    };
+    let p = abs(ctx, &raw);
+    let entries = ctx.host.list_dir(&p).map_err(|e| host_err("can't list", &raw, sp, e))?;
+    Ok(Value::List(
+        entries
+            .into_iter()
+            .map(|e| {
+                let mode = if e.kind == EntryKind::Dir { "rwxr-xr-x" } else { "rw-r--r--" };
+                Value::Record(
+                    Record::new()
+                        .with("name", Value::String(e.name))
+                        .with("kind", Value::String(e.kind.name().to_string()))
+                        .with("size", Value::Filesize(e.size as i64))
+                        .with("mode", Value::String(mode.to_string())),
+                )
+            })
+            .collect(),
+    ))
 }

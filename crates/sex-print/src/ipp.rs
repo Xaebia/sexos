@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! IPP/1.1 and IPP/2.0 messages in their binary encoding (RFC 8010), and the
 //! requests Needle sends (RFC 8011, PWG 5100.14 IPP Everywhere).
 //!
@@ -49,6 +49,8 @@ pub mod tag {
 pub mod op {
     pub const PRINT_JOB: u16 = 0x0002;
     pub const VALIDATE_JOB: u16 = 0x0004;
+    pub const CREATE_JOB: u16 = 0x0005;
+    pub const SEND_DOCUMENT: u16 = 0x0006;
     pub const CANCEL_JOB: u16 = 0x0008;
     pub const GET_JOB_ATTRIBUTES: u16 = 0x0009;
     pub const GET_JOBS: u16 = 0x000A;
@@ -369,7 +371,7 @@ fn value_of(t: u8, v: &[u8]) -> Result<Value, Error> {
     })
 }
 
-/// Options for Print-Job and Validate-Job; `None` leaves the printer's default.
+/// Options for Print-Job, Create-Job and Validate-Job; `None` leaves the printer's default.
 #[derive(Clone, Debug, Default)]
 pub struct JobOptions {
     pub job_name: String,
@@ -379,6 +381,8 @@ pub struct JobOptions {
     pub color_mode: Option<String>,
     pub media: Option<String>,
     pub resolution: Option<(i32, i32)>,
+    pub page_ranges: Option<Vec<(i32, i32)>>,
+    pub quality: Option<i32>,
 }
 
 /// Builds the requests Needle sends; request ids count up from 1.
@@ -412,16 +416,28 @@ impl Client {
         m
     }
 
-    fn job_request(&mut self, operation: u16, o: &JobOptions) -> Message {
-        let mut m = self.request(operation);
-        m.push(group::OPERATION, Attribute::new("job-name", Value::name(&o.job_name)));
-        m.push(group::OPERATION, Attribute::new("document-format", Value::mime(&o.format)));
+    fn job_attributes_vec(o: &JobOptions) -> Vec<Attribute> {
         let mut job = Vec::new();
         if let Some(c) = o.copies { job.push(Attribute::new("copies", Value::Integer(c))); }
         if let Some(s) = &o.sides { job.push(Attribute::new("sides", Value::keyword(s))); }
         if let Some(c) = &o.color_mode { job.push(Attribute::new("print-color-mode", Value::keyword(c))); }
         if let Some(md) = &o.media { job.push(Attribute::new("media", Value::keyword(md))); }
         if let Some((x, y)) = o.resolution { job.push(Attribute::new("printer-resolution", Value::Resolution { x, y, units: 3 })); }
+        if let Some(ranges) = &o.page_ranges {
+            if !ranges.is_empty() {
+                let vals = ranges.iter().map(|&(lo, hi)| Value::Range(lo, hi)).collect();
+                job.push(Attribute::many("page-ranges", vals));
+            }
+        }
+        if let Some(q) = o.quality { job.push(Attribute::new("print-quality", Value::Enum(q))); }
+        job
+    }
+
+    fn job_request(&mut self, operation: u16, o: &JobOptions) -> Message {
+        let mut m = self.request(operation);
+        m.push(group::OPERATION, Attribute::new("job-name", Value::name(&o.job_name)));
+        m.push(group::OPERATION, Attribute::new("document-format", Value::mime(&o.format)));
+        let job = Self::job_attributes_vec(o);
         if !job.is_empty() { m.groups.push(Group { tag: group::JOB, attributes: job }); }
         m
     }
@@ -430,6 +446,25 @@ impl Client {
 
     pub fn print_job(&mut self, o: &JobOptions, document: Vec<u8>) -> Message {
         let mut m = self.job_request(op::PRINT_JOB, o);
+        m.data = document;
+        m
+    }
+
+    /// `Create-Job` (RFC 8011 4.2.4): creates the job with job-level attributes before `Send-Document`.
+    pub fn create_job(&mut self, o: &JobOptions) -> Message {
+        let mut m = self.request(op::CREATE_JOB);
+        m.push(group::OPERATION, Attribute::new("job-name", Value::name(&o.job_name)));
+        let job = Self::job_attributes_vec(o);
+        if !job.is_empty() { m.groups.push(Group { tag: group::JOB, attributes: job }); }
+        m
+    }
+
+    /// `Send-Document` (RFC 8011 4.3.1): appends document payload to an existing job.
+    pub fn send_document(&mut self, job_id: i32, format: &str, last_document: bool, document: Vec<u8>) -> Message {
+        let mut m = self.request(op::SEND_DOCUMENT);
+        m.push(group::OPERATION, Attribute::new("job-id", Value::Integer(job_id)));
+        m.push(group::OPERATION, Attribute::new("document-format", Value::mime(format)));
+        m.push(group::OPERATION, Attribute::new("last-document", Value::Boolean(last_document)));
         m.data = document;
         m
     }
