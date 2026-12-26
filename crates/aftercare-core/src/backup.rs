@@ -208,7 +208,7 @@ impl<B: Backend> Repository<B> {
         entries.dedup_by(|a, b| a.name == b.name);
         let mut nodes = Vec::with_capacity(entries.len());
         for e in entries {
-            if e.name.is_empty() || e.name.contains('/') || e.name == "." || e.name == ".." {
+            if !crate::is_valid_entry_name(&e.name) {
                 continue;
             }
             let child = join(path, &e.name);

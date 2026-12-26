@@ -80,7 +80,7 @@ pub(crate) unsafe fn click_hit_test_and_focus(px: i32, py: i32, buttons_val: u8)
     if buttons_val&1!=0{if let HitTarget::Surface(frame)=target{
         if let Some((_,row))=app_catalog::document_view_frame(frame).filter(|(_,row)|row.app==app_catalog::App::Quil){
             if let Some((x,y,w,h))=get_surface_bounds(frame){
-                let(cx,cy,vw,vh)=if row.shell_surface.is_some(){{let top_bar=frame_for_surface(frame).map_or(true,|fid|frame_has_top_bar(fid));let b=chrome_metrics().body_for_chrome(w,h,top_bar);(x+b.x as i32,y+b.y as i32,b.w,b.h)}}else{(x,y,w,h)};
+                let(cx,cy,vw,vh)=if row.shell_surface.is_some(){{let top_bar=frame_for_surface(frame).map_or(true,|fid|frame_has_top_bar(fid));let b=chrome_metrics().body_for_chrome_pct(w,h,top_bar);(x+b.x as i32,y+b.y as i32,b.w,b.h)}}else{(x,y,w,h)};
                 if let Some(action)=sex_pdx::document_view::Layout::new(row.target,vw,vh).hit(px.saturating_sub(cx)as u32,py.saturating_sub(cy)as u32){
                     if let Some(sequence)=DOCUMENT_POINTER_SEQUENCE.checked_add(1){DOCUMENT_POINTER_SEQUENCE=sequence;if DOCUMENT_POINTER.is_none(){DOCUMENT_POINTER=Some((row.route_slot,row.target,action,sequence));}let _=try_set_focus(frame);return(HitTarget::Surface(frame),true);}
                 }
@@ -483,8 +483,8 @@ pub(crate) unsafe fn click_hit_test_and_focus(px: i32, py: i32, buttons_val: u8)
                         chrome_owned_drag = true;
                         chrome_owned_reason = "modifier_drag";
                     } else {
-                        let rim = if top_bar { frame_rim() } else { (chrome_metrics().px(6) as i32).max(FRAME_RESIZE_ZONE_PX) };
-                        let band_height = if top_bar { frame_height() } else { (chrome_metrics().px(10) as i32).max(10) };
+                        let rim = if top_bar { frame_rim() } else { (chrome_metrics().px_pct(6) as i32).max(FRAME_RESIZE_ZONE_PX) };
+                        let band_height = if top_bar { frame_height() } else { (chrome_metrics().px_pct(10) as i32).max(10) };
                         let tab_exclusion = if top_bar { frame_controls_end() } else { FRAME_TAB_LIGHT_EXCLUSION_PX };
                         let right = sx + sw as i32 - 1;
                         let bottom = sy + sh as i32 - 1;
@@ -678,7 +678,7 @@ pub(crate) unsafe fn recording_stop_hit(px:i32,py:i32)->bool {
     if !DESKTOP_RECORDING.stop_target()||DISPLAY_SCALE.pending()
         ||!(ABS_SEEN_VALID||POINTER_USB_STATE_INIT)||px<0||py<0||py>=desktop_bar_height(){return false;}
     let m=chrome_metrics();let mut bar=DEFAULT_SILK_BAR;
-    if !silkbar_model::reflow_chrome(&mut bar,desktop_width()as usize,m.bar()as usize,m.px(sex_pdx::desktop_style::chrome::TARGET)as usize){return false;}
+    if !silkbar_model::reflow_chrome(&mut bar,desktop_width()as usize,m.bar_pct()as usize,m.px_pct(sex_pdx::desktop_style::chrome::TARGET)as usize){return false;}
     if !matches!(hit_test_action(&bar,px as usize,py as usize),Action::ToggleModule(Module::StatusChip(0))){return false;}
     DESKTOP_RECORDING.stop_now();
     // Do not drop a program's captured release or commit a drag/snap here.
@@ -708,7 +708,7 @@ pub(crate) fn handle_silkbar_click(px: i32, py: i32) -> bool {
     let ux = px as usize;
     let uy = py as usize;
     let m=chrome_metrics();let mut bar=DEFAULT_SILK_BAR;
-    if !silkbar_model::reflow_chrome(&mut bar,desktop_width()as usize,m.bar()as usize,m.px(sex_pdx::desktop_style::chrome::TARGET)as usize){return false;}
+    if !silkbar_model::reflow_chrome(&mut bar,desktop_width()as usize,m.bar_pct()as usize,m.px_pct(sex_pdx::desktop_style::chrome::TARGET)as usize){return false;}
     let action = hit_test_action(&bar, ux, uy);
     match action {
         Action::None => false,

@@ -16,6 +16,8 @@ extern crate alloc;
 
 pub mod html;
 
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -107,45 +109,207 @@ const VOID: &[&str] = &["br", "img", "hr", "input", "area", "base", "col", "embe
 /// the element at this depth, so walking or dropping a tree never recurses further than
 /// this however the input nests (issue #301: unclosed tags overflowed the stack).
 pub const MAX_DEPTH: usize = 256;
+/// Maximum attributes stored per element.
+pub const MAX_ATTRS: usize = 1024;
+/// Maximum child element nodes allocated per parse.
+pub const MAX_NODES: usize = 250_000;
+/// Maximum open flattened tags tracked by name before switching to O(1) depth counting.
+pub const MAX_FLATTENED: usize = 65_536;
+/// Maximum input bytes parsed (truncated cleanly on a UTF-8 char boundary).
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Reads `text` into a tree. The returned node is a nameless root holding the
-/// document's top-level elements (normally one).
-pub fn parse(text: &str) -> Node {
+/// Resource limits enforced by [`parse_with_limits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_depth: usize,
+    pub max_attrs: usize,
+    pub max_nodes: usize,
+    pub max_flattened: usize,
+    pub max_bytes: usize,
+}
+
+impl Limits {
+    pub const DEFAULT: Self = Self {
+        max_depth: MAX_DEPTH,
+        max_attrs: MAX_ATTRS,
+        max_nodes: MAX_NODES,
+        max_flattened: MAX_FLATTENED,
+        max_bytes: MAX_BYTES,
+    };
+}
+
+impl Default for Limits {
+    fn default() -> Self { Self::DEFAULT }
+}
+
+/// Tracks open tag names in nesting order with O(log K) lookup and amortized O(1)
+/// push/pop (K = distinct currently-open tag names). Uses `BTreeMap` for `#![no_std]`
+/// compatibility and immunity to hash-flooding DoS.
+struct TagStack {
+    stack: Vec<u32>,
+    ids: BTreeMap<Rc<str>, u32>,
+    names: Vec<Option<Rc<str>>>,
+    positions: Vec<Vec<usize>>,
+    free_ids: Vec<u32>,
+    scratch: String,
+    overflow: usize,
+    max_tracked: usize,
+}
+
+impl TagStack {
+    fn new(max_tracked: usize) -> Self {
+        Self {
+            stack: Vec::new(),
+            ids: BTreeMap::new(),
+            names: Vec::new(),
+            positions: Vec::new(),
+            free_ids: Vec::new(),
+            scratch: String::new(),
+            overflow: 0,
+            max_tracked: max_tracked.min(u32::MAX as usize),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.stack.clear();
+        self.ids.clear();
+        self.names.clear();
+        self.positions.clear();
+        self.free_ids.clear();
+        self.overflow = 0;
+    }
+
+    fn key_into<'a>(scratch: &'a mut String, name: &'a str) -> &'a str {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return name;
+        }
+        scratch.clear();
+        scratch.reserve(name.len());
+        for c in name.chars() {
+            scratch.push(c.to_ascii_lowercase());
+        }
+        scratch.as_str()
+    }
+
+    fn push(&mut self, name: &str) {
+        if self.stack.len() >= self.max_tracked {
+            self.overflow = self.overflow.saturating_add(1);
+            return;
+        }
+        let key = Self::key_into(&mut self.scratch, name);
+        let id = if let Some(&id) = self.ids.get(key) {
+            id
+        } else {
+            let shared: Rc<str> = Rc::from(key);
+            let id = if let Some(reused) = self.free_ids.pop() {
+                self.names[reused as usize] = Some(Rc::clone(&shared));
+                reused
+            } else {
+                let id = self.names.len() as u32;
+                self.names.push(Some(Rc::clone(&shared)));
+                self.positions.push(Vec::new());
+                id
+            };
+            self.ids.insert(shared, id);
+            id
+        };
+        let pos = self.stack.len();
+        self.stack.push(id);
+        self.positions[id as usize].push(pos);
+    }
+
+    fn close_matching(&mut self, name: &str) -> Option<usize> {
+        if self.overflow > 0 {
+            self.overflow -= 1;
+            return Some(self.stack.len());
+        }
+        if self.stack.is_empty() {
+            return None;
+        }
+        let key = Self::key_into(&mut self.scratch, name);
+        let id = *self.ids.get(key)?;
+        let at = *self.positions[id as usize].last()?;
+        while self.stack.len() > at {
+            let popped = self.stack.pop().unwrap() as usize;
+            self.positions[popped].pop();
+            if self.positions[popped].is_empty() {
+                if let Some(old_name) = self.names[popped].take() {
+                    self.ids.remove(old_name.as_ref());
+                }
+                self.free_ids.push(popped as u32);
+            }
+        }
+        Some(at)
+    }
+}
+
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() { return s.len(); }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) { i -= 1; }
+    i
+}
+
+fn push_text(stack: &mut [Node], t: &str) {
+    if t.is_empty() { return; }
+    let Some(top) = stack.last_mut() else { return; };
+    if let Some(Child::Text(prev)) = top.children.last_mut() {
+        prev.push_str(t);
+    } else {
+        top.children.push(Child::Text(String::from(t)));
+    }
+}
+
+/// Reads `text` into a tree using [`Limits::DEFAULT`]. The returned node is a nameless
+/// root holding the document's top-level elements (normally one).
+pub fn parse(text: &str) -> Node { parse_with_limits(text, Limits::DEFAULT) }
+
+/// Reads `text` into a tree while enforcing `limits`.
+pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
+    let text = &text[..floor_char_boundary(text, limits.max_bytes)];
     let b = text.as_bytes();
     let mut stack: Vec<Node> = Vec::new();
     stack.push(Node::default());
-    // Names of elements opened past MAX_DEPTH, so their end tags close them and not an
-    // ancestor of the same name.
-    let mut flattened: Vec<String> = Vec::new();
+    let mut kept = TagStack::new(limits.max_depth);
+    // Names of elements opened past `limits.max_depth` (or past `limits.max_nodes`),
+    // so their end tags close them and not an ancestor of the same name.
+    let mut flattened = TagStack::new(limits.max_flattened);
+    let mut nodes: usize = 0;
     let mut i = 0;
-    let push_text = |stack: &mut Vec<Node>, t: String| {
-        if t.is_empty() { return; }
-        let top = stack.last_mut().unwrap();
-        if let Some(Child::Text(prev)) = top.children.last_mut() { prev.push_str(&t); } else { top.children.push(Child::Text(t)); }
-    };
     while i < b.len() {
         if b[i] != b'<' {
             let end = memchr(b'<', &b[i..]).map_or(b.len(), |n| i + n);
-            push_text(&mut stack, decode(&text[i..end]));
+            let slice = &text[i..end];
+            if slice.contains('&') {
+                push_text(&mut stack, &decode(slice));
+            } else {
+                push_text(&mut stack, slice);
+            }
             i = end;
             continue;
         }
         let rest = &text[i..];
         if rest.starts_with("<!--") {
-            i = rest.find("-->").map_or(b.len(), |n| i + n + 3);
+            i = rest[4..].find("-->").map_or(b.len(), |n| i + 4 + n + 3);
         } else if rest.starts_with("<![CDATA[") {
-            let end = rest.find("]]>").map_or(rest.len(), |n| n);
-            push_text(&mut stack, String::from(&rest[9..end.max(9)]));
+            let end = rest[9..].find("]]>").map_or(rest.len(), |n| 9 + n);
+            push_text(&mut stack, &rest[9..end]);
             i += (end + 3).min(rest.len());
         } else if rest.starts_with("<?") {
-            i = rest.find("?>").map_or(b.len(), |n| i + n + 2);
+            i = rest[2..].find("?>").map_or(b.len(), |n| i + 2 + n + 2);
         } else if rest.starts_with("<!") {
-            // A doctype, perhaps with an internal subset in brackets.
-            let mut depth = 0i32;
+            // A doctype, perhaps with an internal subset in brackets. Custom entities are
+            // never expanded, so DTD billion-laughs payloads cannot amplify.
+            let mut depth = 0usize;
             let mut j = 2;
             let rb = rest.as_bytes();
             while j < rb.len() {
-                match rb[j] { b'[' => depth += 1, b']' => depth -= 1, b'>' if depth <= 0 => break, _ => {} }
+                match rb[j] {
+                    b'[' => depth = depth.saturating_add(1),
+                    b']' => depth = depth.saturating_sub(1),
+                    b'>' if depth == 0 => break,
+                    _ => {}
+                }
                 j += 1;
             }
             i += (j + 1).min(rest.len());
@@ -153,12 +317,13 @@ pub fn parse(text: &str) -> Node {
             let end = memchr(b'>', &b[i..]).map_or(b.len(), |n| i + n);
             let name = text[i + 2..end].trim();
             i = (end + 1).min(b.len());
-            if let Some(at) = flattened.iter().rposition(|n| n.eq_ignore_ascii_case(name)) {
-                flattened.truncate(at);
+            if flattened.close_matching(name).is_some() {
                 continue;
             }
             // Close up to the matching element, if it is open at all.
-            if let Some(at) = stack.iter().rposition(|n| n.name.eq_ignore_ascii_case(name)).filter(|at| *at > 0) {
+            if let Some(pos) = kept.close_matching(name) {
+                flattened.clear();
+                let at = pos + 1;
                 while stack.len() > at {
                     let done = stack.pop().unwrap();
                     stack.last_mut().unwrap().children.push(Child::Element(done));
@@ -170,11 +335,14 @@ pub fn parse(text: &str) -> Node {
             while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' { j += 1; }
             let name = &text[i + 1..j];
             if name.is_empty() || !(b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_' || b[i + 1] >= 0x80) {
-                push_text(&mut stack, String::from("<"));
+                push_text(&mut stack, "<");
                 i += 1;
                 continue;
             }
+            let lower = local(name);
+            let keep_node = nodes < limits.max_nodes;
             let mut attrs = Vec::new();
+            let mut has_attrs = false;
             let mut empty = false;
             loop {
                 while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
@@ -185,6 +353,7 @@ pub fn parse(text: &str) -> Node {
                 while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'=' && b[j] != b'>' && b[j] != b'/' { j += 1; }
                 let key = &text[k0..j];
                 while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+                let store = keep_node && !key.is_empty() && attrs.len() < limits.max_attrs;
                 let mut value = String::new();
                 if j < b.len() && b[j] == b'=' {
                     j += 1;
@@ -193,44 +362,58 @@ pub fn parse(text: &str) -> Node {
                         let q = b[j];
                         let v0 = j + 1;
                         let v1 = memchr(q, &b[v0..]).map_or(b.len(), |n| v0 + n);
-                        value = decode(&text[v0..v1]);
+                        if store { value = decode(&text[v0..v1]); }
                         j = (v1 + 1).min(b.len());
                     } else {
                         let v0 = j;
                         while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' { j += 1; }
-                        value = decode(&text[v0..j]);
+                        if store { value = decode(&text[v0..j]); }
                     }
                 }
                 if !key.is_empty() {
                     empty = false;
-                    attrs.push((String::from(key), value));
-                } else {
+                    has_attrs = true;
+                    if store { attrs.push((String::from(key), value)); }
+                } else if j < b.len() {
                     // Skip the stray character whole: stepping one byte could land inside
                     // a UTF-8 sequence and the next slice would panic (issue #261).
-                    j += text[j.min(text.len())..].chars().next().map_or(1, char::len_utf8);
+                    j += text[j..].chars().next().map_or(1, char::len_utf8);
+                } else {
+                    break;
                 }
             }
-            i = j;
-            let node = Node { name: String::from(name), attrs, children: Vec::new() };
-            let lower = local(name);
+            i = j.min(b.len());
             let void = VOID.iter().any(|v| v.eq_ignore_ascii_case(lower))
-                || (!node.attrs.is_empty() && (lower.eq_ignore_ascii_case("link") || lower.eq_ignore_ascii_case("meta")));
+                || (has_attrs && (lower.eq_ignore_ascii_case("link") || lower.eq_ignore_ascii_case("meta")));
             if empty || void {
-                stack.last_mut().unwrap().children.push(Child::Element(node));
+                if keep_node {
+                    nodes += 1;
+                    let node = Node { name: String::from(name), attrs, children: Vec::new() };
+                    stack.last_mut().unwrap().children.push(Child::Element(node));
+                }
             } else if lower.eq_ignore_ascii_case("script") || lower.eq_ignore_ascii_case("style") {
                 // Raw text up to the end tag, kept so a caller may look but never parsed.
-                let close = alloc::format!("</{name}");
-                let end = find_ci(&text[i..], &close).map_or(b.len(), |n| i + n);
-                let mut node = node;
-                if end > i { node.children.push(Child::Text(String::from(&text[i..end]))); }
-                stack.last_mut().unwrap().children.push(Child::Element(node));
+                let end = find_raw_end_tag(&text[i..], name).map_or(b.len(), |n| i + n);
+                if keep_node {
+                    nodes += 1;
+                    let mut node = Node { name: String::from(name), attrs, children: Vec::new() };
+                    if end > i { node.children.push(Child::Text(String::from(&text[i..end]))); }
+                    stack.last_mut().unwrap().children.push(Child::Element(node));
+                }
                 i = memchr(b'>', &b[end.min(b.len())..]).map_or(b.len(), |n| end + n + 1);
-            } else if stack.len() > MAX_DEPTH {
-                // Too deep: keep the element, empty, and let its contents join its parent.
-                flattened.push(node.name.clone());
-                stack.last_mut().unwrap().children.push(Child::Element(node));
+            } else if stack.len() > limits.max_depth || !keep_node {
+                // Too deep (or past max_nodes): keep the element empty if budget remains,
+                // and track its name in `flattened` so its close tag balances cleanly.
+                flattened.push(name);
+                if keep_node {
+                    nodes += 1;
+                    let node = Node { name: String::from(name), attrs, children: Vec::new() };
+                    stack.last_mut().unwrap().children.push(Child::Element(node));
+                }
             } else {
-                stack.push(node);
+                nodes += 1;
+                kept.push(name);
+                stack.push(Node { name: String::from(name), attrs, children: Vec::new() });
             }
         }
     }
@@ -242,10 +425,29 @@ pub fn parse(text: &str) -> Node {
 }
 
 fn memchr(c: u8, b: &[u8]) -> Option<usize> { b.iter().position(|x| *x == c) }
-fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    let (h, n) = (hay.as_bytes(), needle.as_bytes());
-    if n.len() > h.len() { return None; }
-    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+fn find_raw_end_tag(hay: &str, name: &str) -> Option<usize> {
+    let h = hay.as_bytes();
+    let n = name.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = memchr(b'<', &h[pos..]) {
+        let start = pos + rel;
+        let after_lt = start + 1;
+        if after_lt >= h.len() { return None; }
+        if h[after_lt] == b'/' {
+            let name_start = after_lt + 1;
+            if let Some(name_end) = name_start.checked_add(n.len()).filter(|&e| e <= h.len()) {
+                if h[name_start..name_end].eq_ignore_ascii_case(n)
+                    && (name_end == h.len()
+                        || matches!(h[name_end], b'>' | b'/')
+                        || h[name_end].is_ascii_whitespace())
+                {
+                    return Some(start);
+                }
+            }
+        }
+        pos = after_lt;
+    }
+    None
 }
 
 /// Entities replaced by their characters; an unknown one stays as written.

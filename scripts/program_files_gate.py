@@ -73,7 +73,7 @@ def main():
   chord('c');time.sleep(.5)
   step(lambda:chord('h'),r'\[files.app.list\] dir=/ count=')
   step(lambda:chord('v'),r'\[files.app.pasted\] from=/media/FLOPPY/HELLO.TXT to=/HELLO.TXT cut=0',60)
-  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/HELLO.TXT to=/.Trash/HELLO.TXT')
+  step(lambda:q.key('delete'),r'\[files.app.trashed\] from=/HELLO.TXT to=/.Trash/files/HELLO.TXT')
   step(lambda:chord('z'),r'\[files.app.undone\] left=1')
   time.sleep(1);q.cmd('screendump',{'filename':str(a.out/'files.ppm')});time.sleep(.5)
   expect('cat /HELLO.TXT',r'\[spindle.fs.cat\] hello from fat12')

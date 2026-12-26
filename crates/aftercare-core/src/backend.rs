@@ -44,7 +44,9 @@ impl FileKind {
     pub fn path(self, name: &str) -> String {
         match self {
             FileKind::Config => "config".to_string(),
-            FileKind::Pack if name.len() >= 2 => alloc::format!("data/{}/{}", &name[..2], name),
+            FileKind::Pack if name.len() >= 2 && name.is_char_boundary(2) => {
+                alloc::format!("data/{}/{}", &name[..2], name)
+            }
             k => alloc::format!("{}/{}", k.dir(), name),
         }
     }
@@ -59,11 +61,15 @@ pub trait Backend {
     /// `len` bytes at `offset`. Stores that can seek should override this.
     fn get_range(&mut self, kind: FileKind, name: &str, offset: u64, len: u32) -> Result<Vec<u8>, Error> {
         let all = self.get(kind, name)?;
-        let (o, l) = (offset as usize, len as usize);
-        if o.checked_add(l).map_or(true, |e| e > all.len()) {
-            return Err(Error::Corrupt(alloc::format!("{kind:?}/{name}: range past end")));
-        }
-        Ok(all[o..o + l].to_vec())
+        let o = usize::try_from(offset)
+            .map_err(|_| Error::Corrupt(alloc::format!("{kind:?}/{name}: range past end")))?;
+        let l = len as usize;
+        let end = o
+            .checked_add(l)
+            .ok_or_else(|| Error::Corrupt(alloc::format!("{kind:?}/{name}: range past end")))?;
+        all.get(o..end)
+            .map(|s| s.to_vec())
+            .ok_or_else(|| Error::Corrupt(alloc::format!("{kind:?}/{name}: range past end")))
     }
     /// Size of a file in bytes.
     fn size(&mut self, kind: FileKind, name: &str) -> Result<u64, Error> {
@@ -126,8 +132,12 @@ impl Backend for MemBackend {
     }
     fn get_range(&mut self, kind: FileKind, name: &str, offset: u64, len: u32) -> Result<Vec<u8>, Error> {
         let f = self.files.get(&(kind, name.to_string())).ok_or_else(|| Error::NotFound(kind.path(name)))?;
-        let (o, l) = (offset as usize, len as usize);
-        f.get(o..o.saturating_add(l))
+        let o = usize::try_from(offset)
+            .map_err(|_| Error::Corrupt(alloc::format!("{}: range past end", kind.path(name))))?;
+        let end = o
+            .checked_add(len as usize)
+            .ok_or_else(|| Error::Corrupt(alloc::format!("{}: range past end", kind.path(name))))?;
+        f.get(o..end)
             .map(|s| s.to_vec())
             .ok_or_else(|| Error::Corrupt(alloc::format!("{}: range past end", kind.path(name))))
     }

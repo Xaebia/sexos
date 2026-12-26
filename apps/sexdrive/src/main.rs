@@ -9,6 +9,7 @@ use sex_pdx::{
     SLOT_DMA_REGION, SLOT_FRAME_REGION, SLOT_BLOCK_BUFFER,
     BLOCK_READ, BLOCK_WRITE, BLOCK_SYNC, BLOCK_CAPACITY, BLOCK_SHUTDOWN,
     BLOCK_RAW_READ, BLOCK_RAW_WRITE, BLOCK_LAYOUT, BLOCK_READ_DEVICE,
+    BLOCK_SD_STATUS, BLOCK_SD_READ, BLOCK_SD_WRITE, BLOCK_SD_SYNC, BLOCK_SD_EJECT,
     BLOCK_ERR_BAD_CMD, BLOCK_ERR_BAD_LEN, BLOCK_ERR_NO_DEVICE,
     BLOCK_SECTOR_SIZE, BLOCK_MAX_XFER, BLOCK_MAX_RUN, BLOCK_CMD_RUN,
 };
@@ -22,6 +23,7 @@ const DEVICE_RUN: u64 = sex_pdx::fs::DEVICE_RUN;
 mod completion_wait;
 mod raid;
 mod ahci;
+mod sdhci;
 mod virtio_blk;
 mod controller_ready;
 mod apst;
@@ -172,6 +174,7 @@ const SEXFS_V0_OBJECT_END_LBA:   u64 = sex_pdx::SEXFS_V0_OBJECT_END_LBA;
 
 struct NvmeIoState {
     ready: bool,
+    sleeping: bool,
     map_va: u64,
     io_sq_va: u64,
     io_cq_va: u64,
@@ -187,6 +190,7 @@ struct NvmeIoState {
 static mut NVME_IO_STATE: NvmeIoState = NvmeIoState {
     sectors: 0,
     ready: false,
+    sleeping: false,
     map_va: 0,
     io_sq_va: 0,
     io_cq_va: 0,
@@ -389,68 +393,144 @@ fn prepare_bounce(write: bool, cid: u16) -> Option<DmaTransfer<'static>> {
 /// Sleeps with no interrupt at all before sexdrive gives up on them and polls.
 const IRQ_SILENT_WAITS:u64=64;
 
-/// The BOOT main-task inventory already sanctions this self-only timed wait.
-/// No inbox receive or new I/O submission occurs while submitted DMA is held.
-fn nvme_wait_completion(cq_va:u64,head:u32,cid:u16,phase:u32)->completion_wait::Report{
-    const QUICK_TURNS:u32=256;
-    let mut quick=0u32;
-    let mut inbox_busy=false;
-    let cqe=(cq_va as *const u8).wrapping_add(head as usize*16)as *const u32;
-    let irq=NVME_IRQ.load(Ordering::Relaxed);
-    let report=completion_wait::wait(cid,phase,||unsafe{
-        // Observe the device's phase/status publication before dependent data.
-        let dw3=core::ptr::read_volatile(cqe.add(3));compiler_fence(Ordering::Acquire);
-        (core::ptr::read_volatile(cqe.add(2)),dw3)
-    },sex_pdx::get_ticks,||{
-        if irq{
-            // Interrupt-driven: sleep until the completion's MSI-X vector sets our bit.
-            // The one-tick deadline only bounds a lost interrupt; it is not a poll rate.
-            if sex_pdx::device::irq_take()!=0{
-                let n=NVME_IRQ_WAKES.fetch_add(1,Ordering::Relaxed)+1;
-                if n==1||n==64||n==4096{sex_pdx::serial_record!("[sexdrive.nvme.irq.wake] n={} sleeps={}",n,NVME_IRQ_WAITS.load(Ordering::Relaxed));}
+/// Wait for one specific command CID on the I/O completion queue.
+fn nvme_wait_completion(cq_va: u64, head: u32, cid: u16, phase: u32) -> completion_wait::Report {
+    nvme_wait_for(cq_va, head, phase, Some(cid), |seen| seen == cid)
+}
+
+/// Shared completion wait for both single commands (`nvme_wait_completion`) and
+/// pipelined batches (`nvme_wait_batch`). The BOOT main-task inventory already
+/// sanctions this self-only timed wait fallback; no inbox receive or new I/O
+/// submission occurs while submitted DMA is held.
+fn nvme_wait_for(
+    cq_va: u64,
+    head: u32,
+    phase: u32,
+    cid_log: Option<u16>,
+    accept: impl Fn(u16) -> bool,
+) -> completion_wait::Report {
+    const QUICK_TURNS: u32 = 256;
+    let mut quick = 0u32;
+    let mut spun = false;
+    let mut inbox_busy = false;
+    let cqe = (cq_va as *const u8).wrapping_add(head as usize * 16) as *const u32;
+    let irq = NVME_IRQ.load(Ordering::Relaxed);
+    let report = completion_wait::wait_for(
+        &accept,
+        phase,
+        || unsafe {
+            // Observe the device's phase/status publication before dependent data.
+            let dw3 = core::ptr::read_volatile(cqe.add(3));
+            compiler_fence(Ordering::Acquire);
+            (core::ptr::read_volatile(cqe.add(2)), dw3)
+        },
+        sex_pdx::get_ticks,
+        || {
+            if irq && sex_pdx::device::irq_take() != 0 {
+                let n = NVME_IRQ_WAKES.fetch_add(1, Ordering::Relaxed) + 1;
+                if cid_log.is_some() && (n == 1 || n == 64 || n == 4096) {
+                    sex_pdx::serial_record!(
+                        "[sexdrive.nvme.irq.wake] n={} sleeps={}",
+                        n,
+                        NVME_IRQ_WAITS.load(Ordering::Relaxed)
+                    );
+                }
                 return Ok(());
             }
-            if inbox_busy{
-                // A queued IPC message keeps sys_wait_self_ticks from parking until this
-                // DMA finishes; yield cleanly instead of spinning in syscall 70.
-                // Only for this turn: the next pause tries a timed sleep again, so a long
-                // command (a flush) waits by time rather than by spinning out its turns.
-                inbox_busy=false;
-                for _ in 0..64{core::hint::spin_loop();}
+            // Adaptive CQ poll-before-sleep: spin once per wait in Ring 3 up to the
+            // bounded TSC/iteration ceiling so fast NVMe completions (~40-250 us)
+            // never pay a 1 ms tick sleep or yield switch. Slow/stalled drives fall
+            // through to the existing timed wait path and never spin forever.
+            if !spun {
+                spun = true;
+                let spin = completion_wait::adaptive_spin(
+                    completion_wait::ADAPTIVE_SPIN_CYCLES,
+                    completion_wait::ADAPTIVE_SPIN_ITERS,
+                    || {
+                        let dw3 = unsafe { core::ptr::read_volatile(cqe.add(3)) };
+                        accept((dw3 & 0xffff) as u16) && (dw3 >> 16) & 1 == phase
+                    },
+                    read_tsc,
+                );
+                if spin.matched {
+                    return Ok(());
+                }
+            }
+            if irq {
+                // Interrupt-driven: sleep until the completion's MSI-X vector sets our bit.
+                // The one-tick deadline only bounds a lost interrupt; it is not a poll rate.
+                if inbox_busy {
+                    // A queued IPC message keeps sys_wait_self_ticks from parking until this
+                    // DMA finishes; yield cleanly instead of spinning in syscall 70.
+                    // Only for this turn: the next pause tries a timed sleep again, so a long
+                    // command (a flush) waits by time rather than by spinning out its turns.
+                    inbox_busy = false;
+                    for _ in 0..64 { core::hint::spin_loop(); }
+                    sex_pdx::sys_yield();
+                    return Ok(());
+                }
+                let before = sex_pdx::get_ticks();
+                sex_pdx::sys_wait_self_ticks(1)?;
+                if sex_pdx::device::irq_take() != 0 {
+                    NVME_IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
+                    let n = NVME_IRQ_WAKES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cid_log.is_some() && (n == 1 || n == 64 || n == 4096) {
+                        sex_pdx::serial_record!(
+                            "[sexdrive.nvme.irq.wake] n={} sleeps={}",
+                            n,
+                            NVME_IRQ_WAITS.load(Ordering::Relaxed)
+                        );
+                    }
+                    return Ok(());
+                }
+                if sex_pdx::get_ticks() != before {
+                    NVME_IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // Returned immediately in the same tick with no IRQ: inbox/reply is pending.
+                    inbox_busy = true;
+                    sex_pdx::sys_yield();
+                }
+                return Ok(());
+            }
+            // A device usually answers within microseconds: give the core away briefly
+            // first, and only then sleep whole ticks, so a command does not cost a tick.
+            if quick < QUICK_TURNS {
+                quick += 1;
                 sex_pdx::sys_yield();
-                return Ok(());
+                Ok(())
+            } else {
+                sex_pdx::sys_wait_self_ticks(1)
             }
-            let before=sex_pdx::get_ticks();
-            sex_pdx::sys_wait_self_ticks(1)?;
-            if sex_pdx::device::irq_take()!=0{
-                NVME_IRQ_WAITS.fetch_add(1,Ordering::Relaxed);
-                let n=NVME_IRQ_WAKES.fetch_add(1,Ordering::Relaxed)+1;
-                if n==1||n==64||n==4096{sex_pdx::serial_record!("[sexdrive.nvme.irq.wake] n={} sleeps={}",n,NVME_IRQ_WAITS.load(Ordering::Relaxed));}
-                return Ok(());
-            }
-            if sex_pdx::get_ticks()!=before{
-                NVME_IRQ_WAITS.fetch_add(1,Ordering::Relaxed);
-            }else{
-                // Returned immediately in the same tick with no IRQ: inbox/reply is pending.
-                inbox_busy=true;
-                sex_pdx::sys_yield();
-            }
-            return Ok(());
-        }
-        // A device usually answers within microseconds: give the core away briefly
-        // first, and only then sleep whole ticks, so a command does not cost a tick.
-        if quick<QUICK_TURNS{quick+=1;sex_pdx::sys_yield();Ok(())}else{sex_pdx::sys_wait_self_ticks(1)}
-    });
-    if irq&&report.result.is_ok(){let _=sex_pdx::device::irq_take();}
+        },
+    );
+    if irq && report.result.is_ok() {
+        let _ = sex_pdx::device::irq_take();
+    }
     // An interrupt that never arrives (a route that does not work on this machine, such
     // as behind Intel VMD) costs a tick per command: after enough of those, poll.
-    if irq&&NVME_IRQ_WAKES.load(Ordering::Relaxed)==0&&NVME_IRQ_WAITS.load(Ordering::Relaxed)>=IRQ_SILENT_WAITS{
-        NVME_IRQ.store(false,Ordering::Relaxed);
-        sex_pdx::serial_record!("[sexdrive.nvme.irq.silent] waits={} wakes=0 polling=1",IRQ_SILENT_WAITS);
+    if irq
+        && NVME_IRQ_WAKES.load(Ordering::Relaxed) == 0
+        && NVME_IRQ_WAITS.load(Ordering::Relaxed) >= IRQ_SILENT_WAITS
+    {
+        NVME_IRQ.store(false, Ordering::Relaxed);
+        sex_pdx::serial_record!(
+            "[sexdrive.nvme.irq.silent] waits={} wakes=0 polling=1",
+            IRQ_SILENT_WAITS
+        );
     }
     // Only slow or failed waits are worth a line; the serial port is slow too.
-    if report.turns>QUICK_TURNS||report.result.is_err(){
-        sex_pdx::serial_record!("[sexdrive.nvme.wait] cid={} head={} phase={} polls={} turns={} elapsed_ticks={} result={:?}",cid,head,phase,report.polls,report.turns,report.elapsed,report.result.map(|_|()));
+    if report.turns > QUICK_TURNS || report.result.is_err() {
+        if let Some(cid) = cid_log {
+            sex_pdx::serial_record!(
+                "[sexdrive.nvme.wait] cid={} head={} phase={} polls={} turns={} elapsed_ticks={} result={:?}",
+                cid, head, phase, report.polls, report.turns, report.elapsed, report.result.map(|_| ())
+            );
+        } else {
+            sex_pdx::serial_record!(
+                "[sexdrive.nvme.wait] batch=1 head={} phase={} polls={} turns={} elapsed_ticks={} result={:?}",
+                head, phase, report.polls, report.turns, report.elapsed, report.result.map(|_| ())
+            );
+        }
     }
     give_up_if_stuck(&report);
     report
@@ -729,7 +809,7 @@ fn readahead_invalidate_all() {
     ra.invalidate_all();
 }
 
-/// Serves sequential reads up to 64 KiB from the bounded read-ahead cache, issuing a
+/// Serves sequential reads up to 256 KiB from the adaptive read-ahead cache, issuing a
 /// single batched multi-sector NVMe read when a sequential LBA stream is detected.
 fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
     if unsafe { RAW }
@@ -738,7 +818,7 @@ fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
         || (raid::serving() && !raid::raw())
         || !unsafe { NVME_IO_STATE.ready }
         || size == 0
-        || size > readahead::READAHEAD_BYTES as u64
+        || size > readahead::ADAPTIVE_MAX_BYTES as u64
         || offset % NVME_LBA_BYTES != 0
         || size % NVME_LBA_BYTES != 0
         || dst_va == 0
@@ -755,14 +835,14 @@ fn readahead_try_read(offset: u64, size: u64, dst_va: u64) -> Option<u64> {
         return Some(0);
     }
     let max_cmd_sectors = (cmd_run() / NVME_LBA_BYTES).max(1);
-    match ra.plan_miss(lba, sectors, device_sectors(), max_cmd_sectors) {
+    match ra.plan_miss_adaptive(lba, sectors, device_sectors(), max_cmd_sectors) {
         readahead::FetchPlan::Direct => None,
         readahead::FetchPlan::Prefetch {
             start_lba,
             fetch_sectors,
             serve_sectors,
         } => {
-            let buf_va = ra.buffer_mut().as_mut_ptr() as u64;
+            let buf_va = ra.adaptive_buffer_mut().as_mut_ptr() as u64;
             let status = nvme_read_into_mapped_va(
                 start_lba * NVME_LBA_BYTES,
                 fetch_sectors * NVME_LBA_BYTES,
@@ -1049,6 +1129,14 @@ fn nvme_batch(write: bool, offset: u64, size: u64, va: u64, loan: u64) -> u64 {
     if offset % NVME_LBA_BYTES != 0 || offset.checked_add(size).is_none() { return BLOCK_ERR_BAD_LEN; }
     nvme_batch_runs(write, 1, |_| (offset, size), size, va, loan)
 }
+#[inline(always)]
+fn read_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::x86_64::_rdtsc() }
+    #[cfg(not(target_arch = "x86_64"))]
+    { 0 }
+}
+
 /// `nvme_batch` over several runs of device bytes (`run(i)`: device byte offset, bytes),
 /// filled into memory one after another: Files' direct read of a file lying in pieces
 /// on the disk keeps the queue full across all of them. Runs are checked by the caller.
@@ -1072,9 +1160,9 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
     let leases = if zero_copy { prp_slot_count() } else { bounce_count() };
     let limit = leases.min(ioq::MAX_IN_FLIGHT).min(depth.saturating_sub(1) as usize);
     if limit == 0 || (loan != 0 && !zero_copy) { return BLOCK_ERR_NO_DEVICE; }
-    let began = unsafe { core::arch::x86_64::_rdtsc() };
+    let began = read_tsc();
     let mut waits = 0u64;
-    let mut batch = ioq::Batch::new(ioq::Ring::idle(depth, sq_tail, cq_head, cq_phase), ioq::run_pieces(runs, &place, run), limit);
+    let mut batch = ioq::Batch::new(ioq::Ring::idle(depth, sq_tail, cq_head, cq_phase), ioq::run_pieces_coalesced(runs, &place, run), limit);
     let mut cursor = ioq::Cursor::new();
     let mut transfers: [Option<DmaTransfer<'static>>; ioq::MAX_IN_FLIGHT] = [const { None }; ioq::MAX_IN_FLIGHT];
     let mut status = 0u64;
@@ -1085,7 +1173,7 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
         let mut count = 0usize;
         while let Some((piece, slot)) = batch.next_submit() {
             let _ = piece;
-            let Some((device, at, len)) = cursor.next(runs, &place, run).filter(|p| p.1 + p.2 <= size) else {
+            let Some((device, at, len)) = cursor.next_coalesced(runs, &place, run).filter(|p| p.1 + p.2 <= size) else {
                 status = BLOCK_ERR_BAD_LEN; batch.stop(); break;
             };
             let cid = unsafe { let c = NVME_IO_STATE.next_cid; NVME_IO_STATE.next_cid = c.wrapping_add(1); c };
@@ -1093,7 +1181,7 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
             let Some(transfer) = batch_command(write, slot, cid, device, len, va + at, piece_loan, io_sq_va, batch.ring.sq_tail) else {
                 status = BLOCK_ERR_NO_DEVICE; batch.stop(); break;
             };
-            if batch.submitted(slot, cid).is_none() { status = BLOCK_ERR_NO_DEVICE; batch.stop(); break; }
+            if batch.submitted_span(slot, cid, at, len).is_none() { status = BLOCK_ERR_NO_DEVICE; batch.stop(); break; }
             transfers[slot] = Some(transfer);
             fresh[count] = slot;
             count += 1;
@@ -1129,8 +1217,12 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
                 serial_println!("[sexdrive.nvme.batch.err] reason=status_fail op={} cid={} sc={} sct={} dw3={:#x}",
                     if write { "WRITE" } else { "READ" }, done.cid, done.status & 0xFF, (done.status >> 8) & 0x7, cqe.1);
             } else if !write && !zero_copy {
-                // The CQE was observed (acquire), so this command's data is complete.
-                let (at, len) = ioq::piece(done.piece, size, run);
+                // The CQE was observed (acquire), so this command's exact submitted
+                // `(at, len)` span in its bounce buffer is complete.
+                let (at, len) = (done.at, done.len);
+                if len == 0 || at.checked_add(len).is_none_or(|end| end > size) {
+                    return BLOCK_ERR_BAD_LEN;
+                }
                 unsafe { core::ptr::copy_nonoverlapping(transfer.buffer.virtual_address as *const u8, (va + at) as *mut u8, len as usize); }
             }
             drop(transfer);
@@ -1158,7 +1250,7 @@ fn nvme_batch_runs(write: bool, runs: usize, place: impl Fn(usize) -> (u64, u64)
         if zero_copy && !ZERO_COPY_SEEN { ZERO_COPY_SEEN = true;
             serial_println!("[sexdrive.read.zero_copy] first=1 device_address={:#x} bytes={} copy=0", loan, size); }
         BATCHES += 1;
-        BATCH_SPENT.0 = BATCH_SPENT.0.wrapping_add(core::arch::x86_64::_rdtsc().wrapping_sub(began));
+        BATCH_SPENT.0 = BATCH_SPENT.0.wrapping_add(read_tsc().wrapping_sub(began));
         BATCH_SPENT.1 += waits;
         BATCH_SPENT.2 += size;
         let n = BATCHES;
@@ -1239,45 +1331,7 @@ fn prp2_in_slot(list: &sex_pdx::dma_pool::DmaBuffer, first: u64, size: u64) -> O
 
 /// `nvme_wait_completion` for a CQ slot that may hold any command of a batch.
 fn nvme_wait_batch(cq_va: u64, head: u32, phase: u32, accept: impl Fn(u16) -> bool) -> completion_wait::Report {
-    const QUICK_TURNS: u32 = 256;
-    let mut quick = 0u32;
-    let mut inbox_busy = false;
-    let cqe = (cq_va as *const u8).wrapping_add(head as usize * 16) as *const u32;
-    let irq = NVME_IRQ.load(Ordering::Relaxed);
-    let report = completion_wait::wait_for(accept, phase, || unsafe {
-        let dw3 = core::ptr::read_volatile(cqe.add(3)); compiler_fence(Ordering::Acquire);
-        (core::ptr::read_volatile(cqe.add(2)), dw3)
-    }, sex_pdx::get_ticks, || {
-        if irq {
-            if sex_pdx::device::irq_take() != 0 { NVME_IRQ_WAKES.fetch_add(1, Ordering::Relaxed); return Ok(()); }
-            if inbox_busy {
-                for _ in 0..64 { core::hint::spin_loop(); }
-                sex_pdx::sys_yield();
-                return Ok(());
-            }
-            let before = sex_pdx::get_ticks();
-            sex_pdx::sys_wait_self_ticks(1)?;
-            if sex_pdx::device::irq_take() != 0 {
-                NVME_IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
-                NVME_IRQ_WAKES.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-            if sex_pdx::get_ticks() != before {
-                NVME_IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
-            } else {
-                inbox_busy = true;
-                sex_pdx::sys_yield();
-            }
-            return Ok(());
-        }
-        if quick < QUICK_TURNS { quick += 1; sex_pdx::sys_yield(); Ok(()) } else { sex_pdx::sys_wait_self_ticks(1) }
-    });
-    if report.turns > QUICK_TURNS || report.result.is_err() {
-        sex_pdx::serial_record!("[sexdrive.nvme.wait] batch=1 head={} phase={} polls={} turns={} elapsed_ticks={} result={:?}",
-            head, phase, report.polls, report.turns, report.elapsed, report.result.map(|_| ()));
-    }
-    give_up_if_stuck(&report);
-    report
+    nvme_wait_for(cq_va, head, phase, None, accept)
 }
 
 /// What the namespace says, or just the original fixed area if it could not say.
@@ -3720,11 +3774,16 @@ fn nvme_probe_bar() {
     // Battery: let the idle SSD drop into its low-power states by itself (APST),
     // from the Identify Controller data still in id_va. The table goes in the
     // namespace page, which is ours and no longer needed.
+    let mut apst_enabled = false;
+    let mut sleep_ps: Option<u8> = None;
     if ns_phys != 0 && ns_phys != u64::MAX && ns_va != 0 && ns_va != u64::MAX {
         let id = unsafe { core::slice::from_raw_parts(id_va as *const u8, PAGE_SIZE as usize) };
         let lease = sex_pdx::device::at_slot(SLOT_NVME_HOST);
         let quirk = lease.is_some_and(|l| apst::skip_deepest(l.vendor, l.device));
-        match apst::parse(id).and_then(|(states, npss)| apst::plan(&states, npss, quirk).map(|p| (p, npss))) {
+        match apst::parse(id).and_then(|(states, npss)| {
+            sleep_ps = apst::sleep_power_state(&states, npss, quirk);
+            apst::plan(&states, npss, quirk).map(|p| (p, npss))
+        }) {
             None => sex_pdx::serial_record!("[sexdrive.nvme.apst] enabled=0 reason={}", if id[apst::ID_APSTA] & 1 == 0 { "unsupported" } else { "no_usable_state" }),
             Some((plan, npss)) => {
                 unsafe { for (i, e) in plan.table.iter().enumerate() { core::ptr::write_volatile((ns_va as *mut u64).add(i), *e); } }
@@ -3756,8 +3815,9 @@ fn nvme_probe_bar() {
                         break;
                     }
                 }
+                apst_enabled = status == 0;
                 sex_pdx::serial_record!("[sexdrive.nvme.apst] enabled={} npss={} deepest=ps{} worst_latency_us={} status={:#x} skip_deepest={}",
-                    (status == 0) as u8, npss, plan.deepest, plan.worst_latency_us, status, quirk as u8);
+                    apst_enabled as u8, npss, plan.deepest, plan.worst_latency_us, status, quirk as u8);
             }
         }
     }
@@ -3792,6 +3852,7 @@ fn nvme_probe_bar() {
         io_entries, cap_mqes, ioq::MAX_IN_FLIGHT.min(io_entries as usize - 1), prp_slot_count());
     unsafe {
         NVME_IO_STATE.ready = true;
+        NVME_IO_STATE.sleeping = false;
         NVME_IO_STATE.sectors = device_size;
         NVME_IO_STATE.map_va = map_va;
         NVME_IO_STATE.io_sq_va = io_sq_va;
@@ -3801,6 +3862,12 @@ fn nvme_probe_bar() {
         NVME_IO_STATE.sq_tail = 0;
         NVME_IO_STATE.cq_head = 0;
         NVME_IO_STATE.cq_phase = 1;
+        NVME_SLEEP_CTX = Some(NvmeSleepCtx {
+            map_va, asq_phys: asq_owned_phys, acq_phys: acq_owned_phys, asq_va: asq_owned_va, acq_va: acq_owned_va,
+            io_sq_phys, io_cq_phys, io_sq_va, io_cq_va, q_entries, io_entries,
+            cq0hdbl, cq_ien, cap_to, apst_phys: if apst_enabled { ns_phys } else { 0 }, sleep_ps,
+            admin_sq_tail, admin_cq_head, admin_cq_phase,
+        });
     }
 
     // Intel RST RAID: a member drive is read only, and when every member of a
@@ -3891,12 +3958,165 @@ fn block_shutdown() -> u64 {
     status
 }
 
-/// Suspend to idle (kernel notice): put every write on the disk, so a battery that
-/// runs out while asleep loses nothing. The idle SSD then sinks into its deepest
-/// APST state with the link in L1.2; waking needs nothing from the drive.
+#[derive(Clone, Copy)]
+struct NvmeSleepCtx {
+    map_va: u64,
+    asq_phys: u64,
+    acq_phys: u64,
+    asq_va: u64,
+    acq_va: u64,
+    io_sq_phys: u64,
+    io_cq_phys: u64,
+    io_sq_va: u64,
+    io_cq_va: u64,
+    q_entries: u32,
+    io_entries: u32,
+    cq0hdbl: u64,
+    cq_ien: u32,
+    cap_to: u32,
+    apst_phys: u64,
+    sleep_ps: Option<u8>,
+    admin_sq_tail: u32,
+    admin_cq_head: u32,
+    admin_cq_phase: u32,
+}
+
+static mut NVME_SLEEP_CTX: Option<NvmeSleepCtx> = None;
+
+fn nvme_sleep_submit_admin(ctx: &NvmeSleepCtx, sq_tail: &mut u32, cq_head: &mut u32, cq_phase: &mut u32,
+                           cid: u16, opc: u32, prp1: u64, cdw10: u32, cdw11: u32) -> bool {
+    let sqe = (ctx.asq_va as *mut u8).wrapping_add((*sq_tail as usize) * 64) as *mut u32;
+    unsafe {
+        for i in 0..16usize { core::ptr::write_volatile(sqe.add(i), 0); }
+        core::ptr::write_volatile(sqe.add(0), opc | ((cid as u32) << 16));
+        core::ptr::write_volatile(sqe.add(6), (prp1 & 0xFFFF_FFFF) as u32);
+        core::ptr::write_volatile(sqe.add(7), (prp1 >> 32) as u32);
+        core::ptr::write_volatile(sqe.add(10), cdw10);
+        core::ptr::write_volatile(sqe.add(11), cdw11);
+    }
+    compiler_fence(Ordering::SeqCst);
+    *sq_tail = (*sq_tail + 1) % ctx.q_entries;
+    unsafe { core::ptr::write_volatile((ctx.map_va + NVME_SQ0TDBL) as *mut u32, *sq_tail); }
+    let start = sex_pdx::get_ticks();
+    let mut poll = 0u64;
+    while admin_patience(poll, start) {
+        poll += 1;
+        let cqe = (ctx.acq_va as *const u8).wrapping_add((*cq_head as usize) * 16) as *const u32;
+        let dw3 = unsafe { core::ptr::read_volatile(cqe.add(3)) };
+        if (dw3 & 0xFFFF) == cid as u32 && ((dw3 >> 16) & 1) == *cq_phase {
+            *cq_head = (*cq_head + 1) % ctx.q_entries;
+            if *cq_head == 0 { *cq_phase ^= 1; }
+            unsafe { core::ptr::write_volatile((ctx.map_va + ctx.cq0hdbl) as *mut u32, *cq_head); }
+            return ((dw3 >> 17) & 0x7FFF) == 0;
+        }
+    }
+    false
+}
+
+/// Suspend/resume handler (`OP_DEVICE_SLEEP`): flushes & powers down NVMe/AHCI on enter,
+/// re-enables controller/IOQ/APST/ALPM on wake, and acknowledges via `OP_SLEEP_ACK`.
 fn device_sleep(asleep: bool) {
-    let flush = if asleep && !powered_down() && (serving_ahci() || serving_virtio() || unsafe { NVME_IO_STATE.ready }) { nvme_flush() } else { 0 };
-    sex_pdx::serial_record!("[sexdrive.sleep] asleep={} flush={:#x}", asleep as u8, flush);
+    if powered_down() {
+        let _ = sex_pdx::device::sleep_ack(asleep, 0);
+        return;
+    }
+    if serving_ahci() || ahci::is_sleeping() {
+        let ok = ahci::sleep(asleep);
+        let _ = sex_pdx::device::sleep_ack(asleep, if ok { 0 } else { 1 });
+        sex_pdx::serial_record!("[sexdrive.sleep] disk=ahci asleep={} ok={}", asleep as u8, ok as u8);
+        return;
+    }
+    if serving_virtio() {
+        let flush = if asleep { nvme_flush() } else { 0 };
+        let _ = sex_pdx::device::sleep_ack(asleep, 0);
+        sex_pdx::serial_record!("[sexdrive.sleep] disk=virtio asleep={} flush={:#x}", asleep as u8, flush);
+        return;
+    }
+    let ctx = unsafe { NVME_SLEEP_CTX };
+    let (ready, sleeping) = unsafe { (NVME_IO_STATE.ready, NVME_IO_STATE.sleeping) };
+    if asleep {
+        if !ready || sleeping {
+            let _ = sex_pdx::device::sleep_ack(true, 0);
+            return;
+        }
+        let flush = nvme_flush();
+        if NVME_IRQ.load(Ordering::Relaxed) { let _ = sex_pdx::device::irq_mask(SLOT_NVME_HOST, 0); }
+        unsafe { NVME_IO_STATE.ready = false; NVME_IO_STATE.sleeping = true; }
+        let mut d3 = false;
+        if let Some(c) = ctx {
+            if let Some(ps) = c.sleep_ps {
+                let (mut sq, mut cq, mut ph) = (c.admin_sq_tail, c.admin_cq_head, c.admin_cq_phase);
+                let _ = nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x100, 0x09, 0, 0x02, ps as u32);
+            }
+            let cc = unsafe { core::ptr::read_volatile((c.map_va + 0x14) as *const u32) };
+            unsafe { core::ptr::write_volatile((c.map_va + 0x14) as *mut u32, (cc & !(3 << 14)) | (1 << 14)); }
+            let limit = controller_ready::shutdown_ticks(NVME_RTD3E_US.load(Ordering::Relaxed));
+            let _ = controller_ready::wait_shutdown(limit,
+                || unsafe { core::ptr::read_volatile((c.map_va + 0x1C) as *const u32) },
+                sex_pdx::get_ticks, || sex_pdx::sys_yield());
+            d3 = sex_pdx::device::set_power(SLOT_NVME_HOST, sex_pdx::device::D3HOT).is_ok();
+        }
+        let _ = sex_pdx::device::sleep_ack(true, 0);
+        sex_pdx::serial_record!("[sexdrive.sleep] disk=nvme asleep=1 flush={:#x} d3hot={}", flush, d3 as u8);
+    } else {
+        if !sleeping {
+            let _ = sex_pdx::device::sleep_ack(false, 0);
+            return;
+        }
+        let mut ok = false;
+        let d0 = sex_pdx::device::set_power(SLOT_NVME_HOST, sex_pdx::device::D0).is_ok();
+        if let Some(c) = ctx {
+            let _ = sex_pdx::device_command(SLOT_NVME_HOST, sex_pdx::pci_command::NIC_BITS as u64, 0);
+            let cc = unsafe { core::ptr::read_volatile((c.map_va + 0x14) as *const u32) };
+            if cc & 1 != 0 {
+                unsafe { core::ptr::write_volatile((c.map_va + 0x14) as *mut u32, cc & !1); }
+                let _ = controller_ready::wait(false, c.cap_to,
+                    || unsafe { core::ptr::read_volatile((c.map_va + 0x1C) as *const u32) },
+                    sex_pdx::get_ticks, || sex_pdx::sys_yield());
+            }
+            unsafe {
+                for va in [c.asq_va, c.acq_va, c.io_sq_va, c.io_cq_va] {
+                    core::ptr::write_bytes(va as *mut u8, 0, PAGE_SIZE as usize);
+                }
+                let aqa = ((c.q_entries - 1) << 16) | (c.q_entries - 1);
+                core::ptr::write_volatile((c.map_va + 0x24) as *mut u32, aqa);
+                core::ptr::write_volatile((c.map_va + 0x28) as *mut u64, c.asq_phys);
+                core::ptr::write_volatile((c.map_va + 0x30) as *mut u64, c.acq_phys);
+                let cc_en = (4u32 << 20) | (6u32 << 16) | 1u32;
+                core::ptr::write_volatile((c.map_va + 0x14) as *mut u32, cc_en);
+            }
+            let rdy = controller_ready::wait(true, c.cap_to,
+                || unsafe { core::ptr::read_volatile((c.map_va + 0x1C) as *const u32) },
+                sex_pdx::get_ticks, || sex_pdx::sys_yield());
+            let (mut sq, mut cq, mut ph) = (0u32, 0u32, 1u32);
+            if rdy.outcome == controller_ready::Outcome::Ready {
+                let qsz = c.io_entries - 1;
+                let cq_ok = nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x101, 0x05, c.io_cq_phys, 1 | (qsz << 16), 1 | c.cq_ien);
+                let sq_ok = cq_ok && nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x102, 0x01, c.io_sq_phys, 1 | (qsz << 16), (1 << 16) | 1);
+                if sq_ok && c.apst_phys != 0 {
+                    let _ = nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x103, 0x09, c.apst_phys, apst::FID_APST, 1);
+                }
+                ok = sq_ok;
+            }
+            if ok {
+                unsafe {
+                    if let Some(ref mut sc) = NVME_SLEEP_CTX {
+                        sc.admin_sq_tail = sq;
+                        sc.admin_cq_head = cq;
+                        sc.admin_cq_phase = ph;
+                    }
+                    NVME_IO_STATE.sq_tail = 0;
+                    NVME_IO_STATE.cq_head = 0;
+                    NVME_IO_STATE.cq_phase = 1;
+                    NVME_IO_STATE.ready = true;
+                }
+                if NVME_IRQ.load(Ordering::Relaxed) { let _ = sex_pdx::device::irq_unmask(SLOT_NVME_HOST, 0); }
+            }
+        }
+        unsafe { NVME_IO_STATE.sleeping = false; }
+        let _ = sex_pdx::device::sleep_ack(false, if ok { 0 } else { 1 });
+        sex_pdx::serial_record!("[sexdrive.sleep] disk=nvme asleep=0 d0={} ok={}", d0 as u8, ok as u8);
+    }
 }
 
 fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
@@ -3934,13 +4154,30 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
 
     // The numeric selector is local to this domain. Its paired peer
     // must match authenticated provenance before any shared byte access.
-    let io = matches!(cmd, BLOCK_READ | BLOCK_WRITE | BLOCK_RAW_READ | BLOCK_RAW_WRITE);
+    let io = matches!(
+        cmd,
+        BLOCK_READ | BLOCK_WRITE | BLOCK_RAW_READ | BLOCK_RAW_WRITE | BLOCK_SD_READ | BLOCK_SD_WRITE
+    );
     let block_view = if io {
         block_buffer_view(msg.caller_pd, _buf_cap, size,
-            if cmd == BLOCK_READ || cmd == BLOCK_RAW_READ { WRITE } else { READ })
+            if matches!(cmd, BLOCK_READ | BLOCK_RAW_READ | BLOCK_SD_READ) { WRITE } else { READ })
     } else { None };
+    // Enforce pure caller authorization across ALL 5 BLOCK_SD_* opcodes (`sexfiles` peer only).
+    let sd_cmd = matches!(
+        cmd,
+        BLOCK_SD_STATUS | BLOCK_SD_READ | BLOCK_SD_WRITE | BLOCK_SD_SYNC | BLOCK_SD_EJECT
+    );
+    let sd_caller_ok = if sd_cmd {
+        let peer = sex_pdx::memory_region_info(SLOT_BLOCK_BUFFER).ok().and_then(|i| i.peer_pd);
+        sdhci::sd_block_caller_allowed(msg.caller_pd, peer)
+    } else {
+        true
+    };
     // [sexblock.abi.request.decode] — dispatch on typed command
-    let reply_val: u64 = if io
+    let reply_val: u64 = if !sd_caller_ok {
+        serial_println!("[sexdrive.sd.refused] caller={} cmd={}", msg.caller_pd, cmd);
+        BLOCK_ERR_NO_DEVICE
+    } else if io
         && (size == 0 || size > BLOCK_MAX_RUN || offset % BLOCK_SECTOR_SIZE != 0) {
         BLOCK_ERR_BAD_LEN
     } else if powered_down() && cmd != BLOCK_CAPACITY {
@@ -4035,6 +4272,41 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
             }
             status
         }
+        BLOCK_SD_STATUS => sdhci::status_word(),
+        BLOCK_SD_READ => {
+            let va = block_view.map(|v| v.virtual_address).unwrap_or(0);
+            if va == 0 || va == u64::MAX {
+                BLOCK_ERR_NO_DEVICE
+            } else {
+                let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
+                match sdhci::read(offset, buf) {
+                    Ok(()) => sex_pdx::BLOCK_OK,
+                    Err(sdhci::SdhciError::BadLength) => BLOCK_ERR_BAD_LEN,
+                    Err(_) => BLOCK_ERR_NO_DEVICE,
+                }
+            }
+        }
+        BLOCK_SD_WRITE => {
+            let va = block_view.map(|v| v.virtual_address).unwrap_or(0);
+            if va == 0 || va == u64::MAX {
+                BLOCK_ERR_NO_DEVICE
+            } else {
+                let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, size as usize) };
+                match sdhci::write(offset, buf) {
+                    Ok(()) => sex_pdx::BLOCK_OK,
+                    Err(sdhci::SdhciError::BadLength) => BLOCK_ERR_BAD_LEN,
+                    Err(_) => BLOCK_ERR_NO_DEVICE,
+                }
+            }
+        }
+        BLOCK_SD_SYNC => match sdhci::sync() {
+            Ok(()) => sex_pdx::BLOCK_OK,
+            Err(_) => BLOCK_ERR_NO_DEVICE,
+        },
+        BLOCK_SD_EJECT => match sdhci::eject() {
+            Ok(()) => sex_pdx::BLOCK_OK,
+            Err(_) => BLOCK_ERR_NO_DEVICE,
+        },
         _ => {
             serial_println!(
                 "[sexdrive.block.typed] cmd={} ERR_BAD_CMD unknown",
@@ -4111,11 +4383,13 @@ pub extern "C" fn _start() -> ! {
         // when no NVMe controller came up. A machine with both serves NVMe.
         if !unsafe { NVME_IO_STATE.ready } && ahci_probe() { storage_selftests(); }
         if !unsafe { NVME_IO_STATE.ready } && !ahci::ready() && virtio_blk_probe() { storage_selftests(); }
+        let sd_ready = sdhci::probe();
         reserve_spare_bounce();
+        let _ = sd_ready;
     }
     else { serial_println!("[sexdrive.dma.region.err] ready=0"); }
     // Boot timing (#309, scripts/boot_time_gate.py): disk up and self-tested.
-    sex_pdx::serial_record!("[sexdrive.boot.storage] nvme={} ahci={} virtio={}", unsafe { NVME_IO_STATE.ready } as u8, ahci::ready() as u8, virtio_blk::ready() as u8);
+    sex_pdx::serial_record!("[sexdrive.boot.storage] nvme={} ahci={} virtio={} sd={}", unsafe { NVME_IO_STATE.ready } as u8, ahci::ready() as u8, virtio_blk::ready() as u8, sdhci::status_word() & 4 != 0);
     xhci_probe_mmio();
     // No spin "for the shell" here (#309): the bind below is a call, so it already
     // waits for the shell, and Files waits on this service.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! The XML eSCL needs: elements, text and the five predefined entities. Namespace
 //! prefixes are dropped (`scan:ColorMode` is `ColorMode`), attributes are skipped,
 //! and declarations, comments and CDATA are handled. Small and strict enough for

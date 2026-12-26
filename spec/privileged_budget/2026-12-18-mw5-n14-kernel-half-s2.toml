@@ -1,0 +1,2 @@
+change = -103
+reason = "Lowered. Kernel half-size Slice 2 (mw5-n14): true ring-0 reductions matching kernel/src (-103 budget, kernel-mode code 39,811 -> 39,707; ceiling 39,810 -> 39,707)."

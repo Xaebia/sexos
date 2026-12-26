@@ -254,7 +254,8 @@ impl Gpu {
         Ok(r)
     }
 
-    /// `pages` of cleared VRAM at the next free GPU address (no CPU access).
+    /// `pages` of cleared VRAM at the next free GPU address (no CPU access). Good for
+    /// textures too, and for `sex_satin::device::Device::add_local`.
     pub fn vram(&mut self, pages: u64) -> Result<Region, &'static str> {
         let bytes = pages.checked_mul(PAGE).ok_or("size")?;
         let va = self.next_va;
@@ -263,7 +264,7 @@ impl Gpu {
             let n = (pages - done).min(PIECE_PAGES);
             let object = call(v3::Call::VramAlloc { epoch: self.epoch, pages: n })?;
             self.pieces += 1;
-            self.bind(va + done * PAGE, object, n * PAGE, 0)?;
+            self.bind(va + done * PAGE, object, n * PAGE, sex_satin::tiled::PTE_KIND)?;
             done += n;
         }
         self.next_va = (va + bytes + 0xffff) & !0xffff;

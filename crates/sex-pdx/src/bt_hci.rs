@@ -78,14 +78,19 @@ const W_HID_LINKS: usize = 44;
 /// SexUSB has selected.
 const W_SCO_WANTED: usize = 48;
 const W_SCO_ALT: usize = 52;
+const W_HID_OUT_PROD: usize = 56;
+const W_HID_OUT_CONS: usize = 60;
 const HID_RING: usize = 512;
 /// HID records the mailbox holds.
 pub const HID_SLOTS: u32 = 32;
-const HID_RECORD: usize = 16;
+const HID_RECORD: usize = 80;
+const HID_OUT_RING: usize = HID_RING + HID_SLOTS as usize * HID_RECORD; // 3072
+pub const HID_OUT_SLOTS: u32 = 8;
+const HID_OUT_RECORD: usize = 80;
 
-/// One input report from a Bluetooth keyboard or mouse, already decoded by Cufflinks.
+/// One input report from a Bluetooth keyboard, mouse, or gamepad, decoded/forwarded by Cufflinks.
 /// `device` names the device (Cufflinks's own small number) so SexUSB keeps each
-/// keyboard's held keys apart and drops them when it goes ([`HidInput::Gone`]).
+/// device's state apart and drops them when it goes ([`HidInput::Gone`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HidInput {
     /// A boot-keyboard snapshot: modifier bits and up to six pressed usage ids (low byte first).
@@ -94,6 +99,38 @@ pub enum HidInput {
     Pointer { device: u8, buttons: u8, dx: i16, dy: i16, wheel: i8 },
     /// The device went away: release whatever it held.
     Gone { device: u8 },
+    /// A Bluetooth HID gamepad attached with its VID:PID:version.
+    GamepadAttach { device: u8, vendor: u16, product: u16, version: u16 },
+    /// Raw Bluetooth HID gamepad input report (e.g. DualSense `0x31`, DS4 `0x11`, Switch Pro `0x30`, Xbox BT `0x01`).
+    GamepadReport { device: u8, len: u8, data: [u8; 64] },
+}
+
+/// Output/rumble report queued by SexUSB for Cufflinks to send over BT HIDP `PSM_INTERRUPT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HidOutput {
+    pub device: u8,
+    pub len: u8,
+    pub data: [u8; 64],
+}
+
+impl HidOutput {
+    fn encode(&self) -> [u8; HID_OUT_RECORD] {
+        let mut r = [0u8; HID_OUT_RECORD];
+        r[0] = 1;
+        r[1] = self.device;
+        let len = (self.len as usize).min(64);
+        r[2] = len as u8;
+        r[8..8 + len].copy_from_slice(&self.data[..len]);
+        r
+    }
+
+    fn decode(r: &[u8; HID_OUT_RECORD]) -> Option<Self> {
+        if r[0] != 1 { return None; }
+        let len = (r[2] as usize).min(64);
+        let mut data = [0u8; 64];
+        data[..len].copy_from_slice(&r[8..8 + len]);
+        Some(Self { device: r[1], len: len as u8, data })
+    }
 }
 
 impl HidInput {
@@ -106,15 +143,35 @@ impl HidInput {
                 r[8..10].copy_from_slice(&dx.to_le_bytes()); r[10..12].copy_from_slice(&dy.to_le_bytes()); r[12] = wheel as u8;
             }
             HidInput::Gone { device } => { r[0] = 3; r[1] = device; }
+            HidInput::GamepadAttach { device, vendor, product, version } => {
+                r[0] = 4; r[1] = device;
+                r[2..4].copy_from_slice(&vendor.to_le_bytes());
+                r[4..6].copy_from_slice(&product.to_le_bytes());
+                r[6..8].copy_from_slice(&version.to_le_bytes());
+            }
+            HidInput::GamepadReport { device, len, data } => {
+                r[0] = 5; r[1] = device;
+                let n = (len as usize).min(64);
+                r[2] = n as u8;
+                r[8..8 + n].copy_from_slice(&data[..n]);
+            }
         }
         r
     }
     fn decode(r: &[u8; HID_RECORD]) -> Option<HidInput> {
         let le16 = |at: usize| i16::from_le_bytes([r[at], r[at + 1]]);
+        let u16_at = |at: usize| u16::from_le_bytes([r[at], r[at + 1]]);
         match r[0] {
             1 => Some(HidInput::Keys { device: r[1], modifiers: r[2], keys: u64::from_le_bytes(r[8..16].try_into().ok()?) & 0xffff_ffff_ffff }),
             2 => Some(HidInput::Pointer { device: r[1], buttons: r[2], dx: le16(8), dy: le16(10), wheel: r[12] as i8 }),
             3 => Some(HidInput::Gone { device: r[1] }),
+            4 => Some(HidInput::GamepadAttach { device: r[1], vendor: u16_at(2), product: u16_at(4), version: u16_at(6) }),
+            5 => {
+                let n = (r[2] as usize).min(64);
+                let mut data = [0u8; 64];
+                data[..n].copy_from_slice(&r[8..8 + n]);
+                Some(HidInput::GamepadReport { device: r[1], len: n as u8, data })
+            }
             _ => None,
         }
     }
@@ -135,7 +192,7 @@ impl Shared {
     /// SexUSB: a controller is ready (`Some((vendor, product))`) or gone (`None`). Rings start empty.
     pub fn set_link(&self, ids: Option<(u16, u16)>) {
         self.store(W_LINK, 0);
-        for w in [W_RX_PROD, W_RX_CONS, W_TX_PROD, W_TX_CONS, W_SCO_WANTED, W_SCO_ALT] { self.store(w, 0); }
+        for w in [W_RX_PROD, W_RX_CONS, W_TX_PROD, W_TX_CONS, W_SCO_WANTED, W_SCO_ALT, W_HID_OUT_PROD, W_HID_OUT_CONS] { self.store(w, 0); }
         if let Some((vendor, product)) = ids {
             self.store(W_IDS, vendor as u32 | (product as u32) << 16);
             self.store(W_GENERATION, self.load(W_GENERATION).wrapping_add(1));
@@ -212,6 +269,28 @@ impl Shared {
             if let Some(i) = HidInput::decode(&r) { return Some(i); }
         }
     }
+    /// SexUSB: queue one BT HID output/rumble report for Cufflinks.
+    pub fn hid_out_push(&self, output: HidOutput) -> bool {
+        let (p, c) = (self.load(W_HID_OUT_PROD), self.load(W_HID_OUT_CONS));
+        if p.wrapping_sub(c) >= HID_OUT_SLOTS { return false; }
+        let at = HID_OUT_RING + (p % HID_OUT_SLOTS) as usize * HID_OUT_RECORD;
+        let r = output.encode();
+        unsafe { core::ptr::copy_nonoverlapping(r.as_ptr(), self.base.add(at), HID_OUT_RECORD); }
+        self.store(W_HID_OUT_PROD, p.wrapping_add(1));
+        true
+    }
+    /// Cufflinks: pop the next BT HID output/rumble report.
+    pub fn hid_out_pop(&self) -> Option<HidOutput> {
+        loop {
+            let (p, c) = (self.load(W_HID_OUT_PROD), self.load(W_HID_OUT_CONS));
+            if p == c { return None; }
+            let at = HID_OUT_RING + (c % HID_OUT_SLOTS) as usize * HID_OUT_RECORD;
+            let mut r = [0u8; HID_OUT_RECORD];
+            unsafe { core::ptr::copy_nonoverlapping(self.base.add(at), r.as_mut_ptr(), HID_OUT_RECORD); }
+            self.store(W_HID_OUT_CONS, c.wrapping_add(1));
+            if let Some(o) = HidOutput::decode(&r) { return Some(o); }
+        }
+    }
     /// Cufflinks: how many HID devices are connected.
     pub fn set_hid_links(&self, n: u32) { self.store(W_HID_LINKS, n); }
     /// SexUSB: whether Bluetooth input may arrive (poll the mailbox often).
@@ -278,5 +357,16 @@ mod tests {
         assert!(s.hid_active());
         // The rings live past the header's mailbox.
         assert!(HID_RING + HID_SLOTS as usize * HID_RECORD <= HEADER);
+        assert!(HID_OUT_RING + HID_OUT_SLOTS as usize * HID_OUT_RECORD <= HEADER);
+        let ga = HidInput::GamepadAttach { device: 4, vendor: 0x054C, product: 0x0CE6, version: 0x0100 };
+        let mut gp_data = [0u8; 64];
+        gp_data[0] = 0x31;
+        gp_data[9] = 0x28;
+        let gr = HidInput::GamepadReport { device: 4, len: 64, data: gp_data };
+        assert!(s.hid_push(ga) && s.hid_push(gr));
+        assert_eq!((s.hid_pop(), s.hid_pop()), (Some(ga), Some(gr)));
+        let go = HidOutput { device: 4, len: 8, data: { let mut d = [0u8; 64]; d[0] = 0x31; d[4] = 0x80; d } };
+        assert!(s.hid_out_push(go));
+        assert_eq!(s.hid_out_pop(), Some(go));
     }
 }

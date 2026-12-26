@@ -13,7 +13,20 @@
 //! `File::sync_all` and `File::set_modified`, which std's Hermit port (this target)
 //! refuses; these use `sex_std::fs` for the first two and leave modified times as
 //! Files sets them.
-use aftercare_core::{Backend, Entry, Error, FileKind, Node, NodeKind, Sink, Source, Timestamp};
+use crate::settings::RemoteDest;
+#[cfg(target_os = "hermit")]
+use crate::settings::{remote_keychain_entry, repo_keychain_entry, RemoteKind};
+use aftercare_core::{
+    Backend, Entry, Error, FileKind, Node, NodeKind, PlaceBackend, Sink, Source, Timestamp,
+};
+use loom_remote::http::Http1;
+use loom_remote::sftp::Sftp;
+#[cfg(target_os = "hermit")]
+use loom_remote::webdav::Auth as DavAuth;
+use loom_remote::webdav::WebDav;
+#[cfg(target_os = "hermit")]
+use loom_remote::Error as RemoteError;
+use loom_remote::{Connect, Result as RemoteResult, Stream};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
@@ -194,6 +207,301 @@ impl Backend for DirStore {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(be(e, &p)),
             _ => Ok(()),
         }
+    }
+}
+
+// ---- unified local + remote (SFTP / WebDAV) backend + Leeloo Keychain ---------------
+
+pub struct BoxConnect(pub Box<dyn Connect>);
+
+impl Connect for BoxConnect {
+    fn connect(&mut self) -> RemoteResult<Box<dyn Stream>> {
+        self.0.connect()
+    }
+}
+
+/// Repository backend spanning local second disks (`/mnt/...`, `/media/...`) and
+/// Zima remote targets (`sftp://`, `dav://`, `davs://`).
+pub enum RepoBackend {
+    Local(DirStore),
+    WebDav(PlaceBackend<WebDav<Http1<BoxConnect>>>),
+    Sftp(PlaceBackend<Sftp<Box<dyn Stream>>>),
+}
+
+impl RepoBackend {
+    pub fn exists_for(dest: &str) -> bool {
+        if RemoteDest::is_remote(dest) {
+            false
+        } else {
+            DirStore::exists(dest)
+        }
+    }
+
+    pub fn exists(&mut self) -> bool {
+        match self {
+            RepoBackend::Local(d) => d.list(FileKind::Config).is_ok_and(|v| !v.is_empty()),
+            RepoBackend::WebDav(p) => p.exists(),
+            RepoBackend::Sftp(p) => p.exists(),
+        }
+    }
+}
+
+impl Backend for RepoBackend {
+    fn put(&mut self, kind: FileKind, name: &str, data: &[u8]) -> Result<(), Error> {
+        match self {
+            RepoBackend::Local(b) => b.put(kind, name, data),
+            RepoBackend::WebDav(b) => b.put(kind, name, data),
+            RepoBackend::Sftp(b) => b.put(kind, name, data),
+        }
+    }
+    fn get(&mut self, kind: FileKind, name: &str) -> Result<Vec<u8>, Error> {
+        match self {
+            RepoBackend::Local(b) => b.get(kind, name),
+            RepoBackend::WebDav(b) => b.get(kind, name),
+            RepoBackend::Sftp(b) => b.get(kind, name),
+        }
+    }
+    fn get_range(&mut self, kind: FileKind, name: &str, offset: u64, len: u32) -> Result<Vec<u8>, Error> {
+        match self {
+            RepoBackend::Local(b) => b.get_range(kind, name, offset, len),
+            RepoBackend::WebDav(b) => b.get_range(kind, name, offset, len),
+            RepoBackend::Sftp(b) => b.get_range(kind, name, offset, len),
+        }
+    }
+    fn size(&mut self, kind: FileKind, name: &str) -> Result<u64, Error> {
+        match self {
+            RepoBackend::Local(b) => b.size(kind, name),
+            RepoBackend::WebDav(b) => b.size(kind, name),
+            RepoBackend::Sftp(b) => b.size(kind, name),
+        }
+    }
+    fn list(&mut self, kind: FileKind) -> Result<Vec<String>, Error> {
+        match self {
+            RepoBackend::Local(b) => b.list(kind),
+            RepoBackend::WebDav(b) => b.list(kind),
+            RepoBackend::Sftp(b) => b.list(kind),
+        }
+    }
+    fn delete(&mut self, kind: FileKind, name: &str) -> Result<(), Error> {
+        match self {
+            RepoBackend::Local(b) => b.delete(kind, name),
+            RepoBackend::WebDav(b) => b.delete(kind, name),
+            RepoBackend::Sftp(b) => b.delete(kind, name),
+        }
+    }
+}
+
+#[cfg(target_os = "hermit")]
+pub fn save_repo_passphrase(dest: &str, passphrase: &str) -> Result<(), String> {
+    let entry = repo_keychain_entry(dest);
+    sex_std::sex_app::keychain::put_own("aftercare", &entry, "password", "localhost", dest, passphrase)
+        .map_err(|e| format!("keychain status {e}"))
+}
+
+#[cfg(target_os = "hermit")]
+pub fn load_repo_passphrase(dest: &str) -> Option<Vec<u8>> {
+    let entry = repo_keychain_entry(dest);
+    sex_std::sex_app::keychain::get_own(&entry).ok()
+}
+
+#[cfg(target_os = "hermit")]
+pub fn save_remote_secret(dest: &str, secret: &str) -> Result<(), String> {
+    let entry = remote_keychain_entry(dest);
+    sex_std::sex_app::keychain::put_own("aftercare", &entry, "password", "localhost", dest, secret)
+        .map_err(|e| format!("keychain status {e}"))
+}
+
+#[cfg(target_os = "hermit")]
+pub fn load_remote_secret(dest: &str) -> Option<Vec<u8>> {
+    let entry = remote_keychain_entry(dest);
+    sex_std::sex_app::keychain::get_own(&entry).ok()
+}
+
+#[cfg(target_os = "hermit")]
+pub mod remote_net {
+    use super::*;
+    use loom_remote::sftp::SshChannel;
+    use rand_core::RngCore;
+    use sex_std::sex_app::net::{self, Duplex};
+    use sex_std::sex_app::Window;
+
+    fn net_err(e: net::Error) -> RemoteError {
+        let msg = core::str::from_utf8(net::message(e)).unwrap_or("network error");
+        RemoteError::Transport(msg.into())
+    }
+
+    pub struct NetStream {
+        win: *mut Window,
+        d: Duplex,
+        got: Vec<u8>,
+        at: usize,
+    }
+
+    impl NetStream {
+        pub fn open(win: *mut Window, host: &str, port: u16, tls: bool) -> RemoteResult<Self> {
+            let w = unsafe { &mut *win };
+            let mut d = Duplex::start(w, host, port, tls, Vec::new()).map_err(net_err)?;
+            let mut got = Vec::new();
+            while !d.ready() {
+                if !d.poll(w, &mut got).map_err(net_err)? {
+                    sex_std::sex_pdx::sys_yield();
+                }
+            }
+            Ok(Self { win, d, got, at: 0 })
+        }
+    }
+
+    impl Stream for NetStream {
+        fn write_all(&mut self, bytes: &[u8]) -> RemoteResult<()> {
+            let w = unsafe { &mut *self.win };
+            self.d.send(w, bytes).map_err(net_err)
+        }
+        fn read(&mut self, buf: &mut [u8]) -> RemoteResult<usize> {
+            let w = unsafe { &mut *self.win };
+            let began = sex_std::sex_pdx::get_ticks();
+            while self.at >= self.got.len() {
+                self.got.clear();
+                self.at = 0;
+                match self.d.poll(w, &mut self.got) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if sex_std::sex_pdx::get_ticks().saturating_sub(began) > 60_000 {
+                            return Err(RemoteError::Transport("remote timeout".into()));
+                        }
+                        sex_std::sex_pdx::sys_yield();
+                    }
+                    Err(net::Error::Failed) => return Ok(0),
+                    Err(e) => return Err(net_err(e)),
+                }
+            }
+            let n = (self.got.len() - self.at).min(buf.len());
+            buf[..n].copy_from_slice(&self.got[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    impl Drop for NetStream {
+        fn drop(&mut self) {
+            let w = unsafe { &mut *self.win };
+            self.d.close(w);
+        }
+    }
+
+    struct NetConnect {
+        win: *mut Window,
+        host: String,
+        port: u16,
+        tls: bool,
+    }
+
+    impl Connect for NetConnect {
+        fn connect(&mut self) -> RemoteResult<Box<dyn Stream>> {
+            Ok(Box::new(NetStream::open(self.win, &self.host, self.port, self.tls)?))
+        }
+    }
+
+    fn verify_known_host(host: &str, port: u16, alg: &str, fp: &str) -> bool {
+        let key = format!("{host}:{port}");
+        let mut lines: Vec<String> = fs::read_to_string("known_hosts")
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect();
+        for l in &lines {
+            let mut p = l.splitn(3, '\t');
+            if let (Some(h), Some(a), Some(f)) = (p.next(), p.next(), p.next()) {
+                if h == key {
+                    return a == alg && f == fp;
+                }
+            }
+        }
+        lines.push(format!("{key}\t{alg}\t{fp}"));
+        let _ = fs::write("known_hosts", lines.join("\n") + "\n");
+        true
+    }
+
+    pub fn open_remote_backend(
+        win: *mut Window,
+        dest: &RemoteDest,
+        mut secret: Option<Vec<u8>>,
+        rng: Option<&mut crate::rng::HwRng>,
+    ) -> Result<RepoBackend, Error> {
+        let pw_str = secret
+            .as_deref()
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or("");
+        let res = match dest.kind {
+            RemoteKind::WebDav { tls } => {
+                let auth = if dest.user.is_empty() {
+                    DavAuth::None
+                } else {
+                    DavAuth::Basic {
+                        user: dest.user.clone(),
+                        password: pw_str.to_string(),
+                    }
+                };
+                let authority = format!("{}:{}", dest.host, dest.port);
+                let http = Http1::new(
+                    BoxConnect(Box::new(NetConnect {
+                        win,
+                        host: dest.host.clone(),
+                        port: dest.port,
+                        tls,
+                    })),
+                    &authority,
+                );
+                let scheme = if tls { "https" } else { "http" };
+                Ok(RepoBackend::WebDav(PlaceBackend::new(WebDav::new(
+                    http,
+                    scheme,
+                    &dest.path,
+                    auth,
+                ))))
+            }
+            RemoteKind::Sftp => {
+                let Some(rng) = rng else {
+                    return Err(Error::Backend("hardware RNG required for SSH/SFTP".into()));
+                };
+                let mut seed = [0u8; 32];
+                rng.fill_bytes(&mut seed);
+                let mut counter = 0u64;
+                let ssh_rng = Box::new(move |out: &mut [u8]| {
+                    for chunk in out.chunks_mut(32) {
+                        counter += 1;
+                        let block: [u8; 32] = Sha256::new()
+                            .chain_update(seed)
+                            .chain_update(counter.to_le_bytes())
+                            .finalize()
+                            .into();
+                        chunk.copy_from_slice(&block[..chunk.len()]);
+                    }
+                });
+                let auths = vec![sex_ssh::Auth::Password(pw_str.to_string())];
+                let client = sex_ssh::Client::new(
+                    &dest.user,
+                    auths,
+                    Some(sex_ssh::Run::Subsystem("sftp".into())),
+                    ssh_rng,
+                );
+                let conn = NetStream::open(win, &dest.host, dest.port, false)
+                    .map_err(|e| Error::Backend(format!("sftp connect: {e:?}")))?;
+                let (h, p) = (dest.host.clone(), dest.port);
+                let chan = SshChannel::open(
+                    client,
+                    conn,
+                    Box::new(move |alg, _blob, fp| verify_known_host(&h, p, alg, fp)),
+                )
+                .map_err(|e| Error::Backend(format!("sftp ssh: {e:?}")))?;
+                let sftp = Sftp::new(Box::new(chan) as Box<dyn Stream>, &dest.path)
+                    .map_err(|e| Error::Backend(format!("sftp init: {e:?}")))?;
+                Ok(RepoBackend::Sftp(PlaceBackend::new(sftp)))
+            }
+        };
+        if let Some(mut s) = secret.take() {
+            leeloo_keychain::wipe(&mut s);
+        }
+        res
     }
 }
 
@@ -384,5 +692,21 @@ mod tests {
         assert!(repo.check(true).unwrap().is_ok());
         assert_eq!(repo.snapshots().unwrap().len(), 2);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn rule1_upgraded_machine_aftercare_conf_preserved() {
+        let legacy_conf = "source=@/home/ann\n\
+            destination=@/media/USB/aftercare\n\
+            keep=last=10 daily=7 weekly=4 monthly=12\n\
+            schedule=21:30\n\
+            last-scheduled-day=20406\n";
+        let s = crate::settings::Settings::parse(legacy_conf);
+        assert_eq!(s.source.as_deref(), Some("@/home/ann"));
+        assert_eq!(s.destination.as_deref(), Some("@/media/USB/aftercare"));
+        assert_eq!(s.schedule, Some(21 * 60 + 30));
+        assert_eq!(s.last_scheduled_day, Some(20_406));
+        assert_eq!(s.format(), legacy_conf);
+        assert!(!legacy_conf.contains("password") && !legacy_conf.contains("secret"));
     }
 }

@@ -25,8 +25,13 @@ pub const ON: bool = cfg!(feature = "organza-desktop");
 const RUNS: usize = 4096;
 
 #[derive(Clone, Copy)]
-struct Source { k: u16, page: u8, base: u64, width: usize, height: usize }
-impl Source { const EMPTY: Source = Source { k: 0, page: 0, base: 0, width: 0, height: 0 }; }
+struct Source { k: u16, page: u8, base: u64, width: usize, height: usize, image: Option<Image> }
+impl Source { const EMPTY: Source = Source { k: 0, page: 0, base: 0, width: 0, height: 0, image: None }; }
+
+/// A program's own GPU image shown in its window instead of its pixel page
+/// (a Vulkan swapchain image): Organza reads it straight from GPU memory.
+#[derive(Clone, Copy)]
+struct Image { program: u32, object: u32, offset: u64, stride: u32, width: u16, height: u16 }
 
 struct Frame {
     fb: *mut u32,
@@ -42,7 +47,7 @@ static mut FRAME: Frame = Frame { fb: core::ptr::null_mut(), w: 0, h: 0, runs: D
 
 /// Counters for `[display.organza]`: frames done by the GPU and by the CPU,
 /// runs recorded, runs refused (copied at once), runs handed back to decor.
-static mut STATS: [u64; 8] = [0; 8];
+static mut STATS: [u64; 9] = [0; 9];
 const S_GPU: usize = 0;
 const S_CPU: usize = 1;
 const S_RUNS: usize = 2;
@@ -53,6 +58,8 @@ const S_TAKEN: usize = 4;
 const S_NOSPAN: usize = 5;
 const S_MANY: usize = 6;
 const S_EMPTY: usize = 7;
+/// Full-screen frames drawn by one GPU copy.
+const S_FULL: usize = 8;
 static mut LOGGED_TICK: u64 = 0;
 /// How often the summary line is written while Display draws.
 const LOG_EVERY_MS: u64 = 60_000;
@@ -91,17 +98,59 @@ pub fn record_program_row(row: *mut u32, y: usize, from: usize, to: usize, src: 
     let off = ((src as u64 - base) / 4) as usize;
     let (sx, sy) = (off % pw, off / pw);
     if sy >= ph || sx + (to - from) > pw { return false; }
-    let Some(source) = source_slot(f, k, page, base, pw, ph) else { stat(S_REFUSED, 1); return false };
+    let image = shown_image(owner_pd, pw, ph);
+    let Some(source) = source_slot(f, k, page, base, pw, ph, image) else { stat(S_REFUSED, 1); return false };
     let run = Run { y: y as u16, x0: from as u16, x1: to as u16, source, sx: sx as u16, sy: sy as u16 };
     if f.runs.push(run) { stat(S_RUNS, 1); true } else { stat(S_REFUSED, 1); false }
 }
 
-fn source_slot(f: &mut Frame, k: usize, page: u8, base: u64, width: usize, height: usize) -> Option<u8> {
+/// The swapchain image `owner_pd` presented last, when the GPU link is up
+/// (else the page, which the program then fills). An image of another size
+/// than the window page is stretched to the page's size by the same GPU copy
+/// (a game rendering below its window size gets upscaled for free).
+fn shown_image(owner_pd: u32, width: usize, height: usize) -> Option<Image> {
+    if !link::enabled() || !link::ready() || width == 0 || height == 0 || no_image(owner_pd) { return None; }
+    let i = unsafe { (*core::ptr::addr_of!(crate::VK_SWAPCHAINS)).shown_image(owner_pd) }?;
+    let fits = i.width != 0 && i.height != 0 && (i.stride_bytes as u64) >= i.width as u64 * 4;
+    // The engine steps the source in 32.32: keep the ratio well inside it.
+    let sane = (i.width as usize) <= width * 16 && (i.height as usize) <= height * 16;
+    (fits && sane && i.stride_bytes % 64 == 0 && i.offset <= u32::MAX as u64)
+        .then_some(Image { program: owner_pd, object: i.object, offset: i.offset, stride: i.stride_bytes,
+            width: i.width, height: i.height })
+}
+
+/// Programs whose images PD53 refused (x17 v645: a program that ended while its window
+/// stayed): their windows go back to the page path, and their presents to the copy
+/// path, until the program's exit is acked (`forget`).
+static mut NO_IMAGE: [u32; 8] = [0; 8];
+fn no_image(pd: u32) -> bool { pd != 0 && unsafe { (*core::ptr::addr_of!(NO_IMAGE)).contains(&pd) } }
+fn refuse_images(sources: &[Source]) {
+    for s in sources {
+        let Some(i) = s.image else { continue };
+        if no_image(i.program) { continue; }
+        let list = unsafe { &mut *core::ptr::addr_of_mut!(NO_IMAGE) };
+        // Full: the oldest entry goes (its program is long gone or retries once).
+        list.rotate_right(1);
+        list[0] = i.program;
+        sex_pdx::serial_record!("[display.organza] images off program={}", i.program);
+    }
+}
+
+/// Whether Organza draws `owner_pd`'s presented image now: the present reply tells
+/// the program it need not copy the image into its window page.
+pub fn composes_image(owner_pd: u32) -> bool {
+    if !ON { return false; }
+    let (w, h) = sex_pdx::pixel_region::index_of(owner_pd)
+        .map_or((0, 0), |k| unsafe { (*core::ptr::addr_of!(crate::PIXEL_SIZE))[k] });
+    (unsafe { CHECKED }) >= CHECK_FRAMES && shown_image(owner_pd, w, h).is_some()
+}
+
+fn source_slot(f: &mut Frame, k: usize, page: u8, base: u64, width: usize, height: usize, image: Option<Image>) -> Option<u8> {
     if let Some(i) = f.sources[..f.nsrc].iter().position(|s| s.k as usize == k && s.page == page && s.base == base) {
         return Some(i as u8);
     }
     if f.nsrc == f.sources.len() { return None; }
-    f.sources[f.nsrc] = Source { k: k as u16, page, base, width, height };
+    f.sources[f.nsrc] = Source { k: k as u16, page, base, width, height, image };
     f.nsrc += 1;
     Some((f.nsrc - 1) as u8)
 }
@@ -125,7 +174,7 @@ pub fn finish(span: Option<u8>) {
     if !f.runs.is_empty() {
         let mut pieces = [Piece::EMPTY; organza::wire::MAX_ITEMS];
         let gpu = match (span, f.runs.pieces(&mut pieces)) {
-            (Some(span), Some(n)) => link::submit(span, f.w, f.h, &f.sources[..f.nsrc], &pieces[..n]),
+            (Some(span), Some(n)) => link::submit(span, f.w, f.h, &f.sources[..f.nsrc], &pieces[..n], None),
             (None, _) => { stat(S_NOSPAN, 1); false }
             (_, None) => { stat(S_MANY, 1); false }
         };
@@ -141,8 +190,13 @@ pub fn finish(span: Option<u8>) {
     }
     f.runs.clear();
     f.fb = core::ptr::null_mut();
+    maybe_log();
+}
+
+/// The stats line every LOG_EVERY_MS of frames (windowed or full screen).
+fn maybe_log() {
     let s = unsafe { *core::ptr::addr_of!(STATS) };
-    let frames = s[S_GPU] + s[S_CPU];
+    let frames = s[S_GPU] + s[S_CPU] + s[S_FULL];
     let now = sex_pdx::get_ticks();
     if (frames == 1 && unsafe { LOGGED_AT } == 0) || now.saturating_sub(unsafe { LOGGED_TICK }) >= LOG_EVERY_MS {
         unsafe { LOGGED_AT = frames.max(1); LOGGED_TICK = now; }
@@ -154,8 +208,30 @@ pub fn finish(span: Option<u8>) {
 pub fn log() {
     if !ON { return; }
     let s = unsafe { *core::ptr::addr_of!(STATS) };
-    sex_pdx::serial_record!("[display.organza] gpu={} cpu={} runs={} refused={} taken={} empty={} nospan={} many={} link={} enabled={}",
-        s[S_GPU], s[S_CPU], s[S_RUNS], s[S_REFUSED], s[S_TAKEN], s[S_EMPTY], s[S_NOSPAN], s[S_MANY], link::ready() as u8, link::enabled() as u8);
+    sex_pdx::serial_record!("[display.organza] gpu={} full={} cpu={} runs={} refused={} taken={} empty={} nospan={} many={} link={} enabled={}",
+        s[S_GPU], s[S_FULL], s[S_CPU], s[S_RUNS], s[S_REFUSED], s[S_TAKEN], s[S_EMPTY], s[S_NOSPAN], s[S_MANY], link::ready() as u8, link::enabled() as u8);
+}
+
+/// A full-screen program: one GPU copy of its page (or its own Vulkan
+/// image) onto the whole frame, stretched when the sizes differ, in place of
+/// Display's CPU copy of every pixel. Only once windowed frames proved the
+/// link. False: nothing drawn, the caller paints on the CPU.
+pub fn fullscreen(fb: *mut u32, w: usize, h: usize, span: Option<u8>, owner_pd: u32) -> bool {
+    if !ON || fb.is_null() || !link::enabled() || !link::ready() || unsafe { CHECKED } < CHECK_FRAMES { return false; }
+    let Some(span) = span else { return false };
+    let Some(k) = sex_pdx::pixel_region::index_of(owner_pd) else { return false };
+    let base = crate::pixel_page_base(k);
+    let (pw, ph) = unsafe { (*core::ptr::addr_of!(crate::PIXEL_SIZE))[k] };
+    let page = unsafe { (*core::ptr::addr_of!(crate::PIXEL_PAGE))[k] } as u8;
+    if base == 0 || pw == 0 || ph == 0 || pw > u16::MAX as usize || (pw * 4) % 64 != 0 { return false; }
+    if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize { return false; }
+    let image = shown_image(owner_pd, pw, ph);
+    let sources = [Source { k: k as u16, page, base, width: pw, height: ph, image }];
+    let pieces = [Piece { source: 0, dst: organza::Rect::new(0, 0, w as i32, h as i32), sx: 0, sy: 0 }];
+    let gpu = link::submit(span, w, h, &sources, &pieces, Some((w as u16, h as u16)));
+    stat(if gpu { S_FULL } else { S_CPU }, 1);
+    maybe_log();
+    gpu
 }
 
 /// GPU frames compared word by word with the CPU copy before the link is trusted.
@@ -169,6 +245,8 @@ fn check(f: &Frame) -> bool {
     let (mut words, mut same_rgb, mut same_all) = (0u64, 0u64, 0u64);
     for r in f.runs.runs() {
         let s = f.sources[r.source as usize];
+        // A program image is not in Display's reach: the window page check covers the link.
+        if s.image.is_some() { continue; }
         let src = (s.base as *const u32).wrapping_add(r.sy as usize * s.width + r.sx as usize);
         let out = unsafe { f.fb.add(r.y as usize * f.w + r.x0 as usize) };
         for i in 0..r.width() {
@@ -188,7 +266,11 @@ fn check(f: &Frame) -> bool {
 pub fn stashed() -> Option<sex_pdx::PdxMessage> { if ON { link::stashed() } else { None } }
 
 /// `program`'s window is gone: the GPU service returns its page loans (before Display acks the exit).
-pub fn forget(program: u32) { if ON { link::forget(program); } }
+pub fn forget(program: u32) {
+    if !ON { return; }
+    unsafe { (*core::ptr::addr_of_mut!(NO_IMAGE)).iter_mut().filter(|p| **p == program).for_each(|p| *p = 0); }
+    link::forget(program);
+}
 
 /// The copy text_run would have made, for one run.
 fn cpu_copy(fb: *mut u32, w: usize, sources: &[Source], r: &Run) {
@@ -222,19 +304,37 @@ mod link {
 
     /// Hands one frame's copies to PD53 and waits until the GPU has done
     /// them. False leaves them to the CPU.
-    pub fn submit(span: u8, w: usize, h: usize, sources: &[super::Source], pieces: &[Piece]) -> bool {
+    /// `shown`: every piece is in an image stretched to this size (the full
+    /// screen); None: pieces are in window-page pixels.
+    pub fn submit(span: u8, w: usize, h: usize, sources: &[super::Source], pieces: &[Piece], shown: Option<(u16, u16)>) -> bool {
         if span > 1 || !enabled() || !ready() { return false; }
-        let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0, program: 0 };
+        let mut wire = [WireSource { kind: SourceKind::AppPage, row: 0, page: 0, opaque: true, width: 0, height: 0, pitch: 0, va: 0, program: 0, offset: 0 };
             organza::wire::MAX_SOURCES];
         for (o, s) in wire.iter_mut().zip(sources) {
+            if let Some(i) = s.image {
+                *o = WireSource { kind: SourceKind::ClientImage, row: s.k, page: 0, opaque: true,
+                    width: i.width, height: i.height, pitch: i.stride, va: i.object as u64,
+                    program: i.program, offset: i.offset as u32 };
+                continue;
+            }
             let Some((program, va)) = offer(s) else { return false };
             *o = WireSource { kind: SourceKind::AppPage, row: s.k, page: s.page, opaque: true,
-                width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va, program };
+                width: s.width as u16, height: s.height as u16, pitch: (s.width * 4) as u32, va, program, offset: 0 };
         }
-        let mut items = [WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 0, 0), sx: 0, sy: 0, color: 0 };
+        let mut items = [WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 0, 0), sx: 0, sy: 0, color: 0, sw: 0, sh: 0 };
             organza::wire::MAX_ITEMS];
         for (o, p) in items.iter_mut().zip(pieces) {
-            *o = WireItem { source: p.source + 1, op: Op::Copy, alpha: 255, dst: p.dst, sx: p.sx, sy: p.sy, color: 0 };
+            // Pieces are in window-page pixels; an image of another size is
+            // stretched to the page (sw/sh), else drawn 1:1.
+            let s = &sources[p.source as usize];
+            let (iw, ih) = s.image.map_or((s.width, s.height), |i| (i.width as usize, i.height as usize));
+            let (sw, sh) = match shown {
+                Some((sw, sh)) if (sw as usize, sh as usize) != (iw, ih) => (sw, sh),
+                Some(_) => (0, 0),
+                None if (iw, ih) != (s.width, s.height) => (s.width as u16, s.height as u16),
+                None => (0, 0),
+            };
+            *o = WireItem { source: p.source + 1, op: Op::Copy, alpha: 255, dst: p.dst, sx: p.sx, sy: p.sy, color: 0, sw, sh };
         }
         let Some(page) = scene_page() else { return false };
         let sequence = unsafe { SEQUENCE = SEQUENCE.wrapping_add(1); SEQUENCE };
@@ -258,6 +358,7 @@ mod link {
                     Ok(answer) => {
                         sex_pdx::serial_record!("[display.organza] frame refused sequence={} answer={:#x}", sequence, answer);
                         if answer == organza::wire::GPU_LOST { pause("gpu_lost", answer); }
+                        if answer == organza::wire::UNKNOWN_SOURCE { super::refuse_images(sources); }
                     }
                     Err((why, detail)) => pause(why, detail),
                 }

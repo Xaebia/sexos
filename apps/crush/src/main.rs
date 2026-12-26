@@ -21,8 +21,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use draw::{clip, Canvas, Face};
 use sex_app::{files, Event, Nav, Window};
-use sex_dav::dav::Kind as DavKind;
-use sex_dav::sync::{self, Collection, Item, State};
 use sex_dav::{DavAccount, DavResponse, DavTransport, FileAccount};
 use sex_pdx::app_pointer::Kind;
 use sex_vcard::{Address, Book, Contact, SyncState, Typed};
@@ -55,9 +53,8 @@ struct Edit { index: Option<usize>, fields: [String; 7], at: usize }
 
 struct App { book: Book, query: String, shown: Vec<usize>, picked: usize, edit: Option<Edit>, status: String, counter: u32 }
 
-/// Requests over plain HTTP(S) with the account file's credentials.
-// TODO(Multipass): a MultipassTransport over sex_pdx::accounts replaces this and dav.txt.
-struct DirectHttp<'a> { window: &'a mut Window, origin: String, auth: Option<String> }
+/// Requests over plain HTTP(S) with the account file's credentials (or Leeloo Keychain `entry=`).
+struct DirectHttp<'a> { window: &'a mut Window, origin: String, auth: Option<String>, keychain_entry: Option<String> }
 
 impl DavTransport for DirectHttp<'_> {
     fn request(&mut self, method: &str, path: &str, content_type: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<DavResponse, sex_dav::Error> {
@@ -66,7 +63,10 @@ impl DavTransport for DirectHttp<'_> {
         if let Some(a) = &self.auth { all.push(("Authorization", a.as_str())); }
         if !content_type.is_empty() { all.push(("Content-Type", content_type)); }
         let req = sex_fetch::Request { method, url: &url, headers: &all, body, trusted_origin: false, referrer: None };
-        let r = sex_app::net::request(self.window, &req, None, 4 << 20).map_err(|e| sex_dav::Error::Transport(e as u32))?;
+        let r = match self.keychain_entry.as_deref() {
+            Some(entry) => sex_app::net::request_secret(self.window, &req, None, 4 << 20, entry),
+            None => sex_app::net::request(self.window, &req, None, 4 << 20),
+        }.map_err(|e| sex_dav::Error::Transport(e as u32))?;
         sex_pdx::serial_record!("[crush.dav.request] method={} path={} status={}", method, path, r.head.status);
         Ok(DavResponse { status: r.head.status, etag: r.head.get("etag").map(String::from), body: r.body })
     }
@@ -213,52 +213,32 @@ impl App {
             return;
         };
         let Some((origin, base)) = sex_dav::split_url(account.base_url()) else { return };
-        let mut t = DirectHttp { window, origin: origin.into(), auth: account.auth_header() };
-        let book = &mut self.book;
-        let result = (|| -> Result<sync::Report, sex_dav::Error> {
-            if book.url.is_empty() {
-                let found = sync::discover(&mut t, base, DavKind::Contacts)?;
-                book.url = found.first().map_or_else(|| String::from(base), |f| f.path.clone());
-                sex_pdx::serial_record!("[crush.sync.found] books={} path={}", found.len(), book.url);
-                // Cards made before there was a server go up.
-                for c in &mut book.contacts { if c.href.is_empty() { c.state = SyncState::New; } }
-            }
-            let mut items: Vec<Item> = book.contacts.iter().map(|c| Item {
-                href: c.href.clone(), etag: c.etag.clone(), uid: c.uid.clone(), data: sex_vcard::export([c]),
-                state: match c.state { SyncState::Clean => State::Clean, SyncState::New => State::New, SyncState::Modified => State::Modified, SyncState::Deleted => State::Deleted },
-            }).collect();
-            let mut col = Collection { path: book.url.clone(), ctag: book.ctag.clone(), sync_token: book.sync_token.clone() };
-            let report = sync::sync(&mut t, DavKind::Contacts, &mut col, &mut items)?;
-            book.ctag = col.ctag;
-            book.sync_token = col.sync_token;
-            if !report.unchanged {
-                book.contacts.clear();
-                for item in &items {
-                    for mut c in sex_vcard::parse(&item.data).unwrap_or_default() {
-                        c.href = item.href.clone();
-                        c.etag = item.etag.clone();
-                        c.state = match item.state { State::Clean => SyncState::Clean, State::New => SyncState::New, State::Modified => SyncState::Modified, State::Deleted => SyncState::Deleted };
-                        book.contacts.push(c);
-                    }
-                }
-                // The server won; our copies stay here as notes, not sent anywhere.
-                for note in &report.conflicts {
-                    for mut c in sex_vcard::parse(note).unwrap_or_default() {
-                        c.name = format!("Conflict: {}", c.display());
-                        c.uid = format!("{}-conflict", c.uid);
-                        book.contacts.push(c);
-                    }
-                }
-            }
-            Ok(report)
-        })();
+        let mut t = DirectHttp {
+            window,
+            origin: origin.into(),
+            auth: account.auth_header(),
+            keychain_entry: account.keychain_entry().map(String::from),
+        };
+        let result = crush::sync::sync_book(&mut t, base, &mut self.book);
+        let queued = crush::sync::pending_queue(&self.book);
         match result {
-            Ok(r) => {
+            Ok(out) => {
+                if let Some(books) = out.discovered_books {
+                    sex_pdx::serial_record!("[crush.sync.found] books={} path={}", books, self.book.url);
+                }
+                let r = out.report;
                 sex_pdx::serial_record!("[crush.sync] unchanged={} incremental={} pulled={} removed={} pushed={} deleted={} conflicts={} failed={} contacts={}",
                     r.unchanged as u8, r.incremental as u8, r.pulled, r.removed, r.pushed, r.deleted, r.conflicts.len(), r.failed, self.book.contacts.len());
                 self.status = format!("Synced: {} from the server, {} to it.", r.pulled + r.removed, r.pushed + r.deleted);
             }
-            Err(e) => { sex_pdx::serial_record!("[crush.sync.failed] error={:?}", e); self.status = format!("Sync failed: {e:?}"); }
+            Err(e) => {
+                sex_pdx::serial_record!("[crush.sync.failed] error={:?} queued={}", e, queued.total());
+                self.status = if queued.total() > 0 {
+                    format!("Sync failed: {e:?} ({} offline change(s) queued)", queued.total())
+                } else {
+                    format!("Sync failed: {e:?}")
+                };
+            }
         }
         self.refresh();
         self.save(window);

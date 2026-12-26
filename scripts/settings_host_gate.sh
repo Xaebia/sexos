@@ -11,8 +11,9 @@ rustc --edition 2021 --crate-type rlib --crate-name sex_config crates/sex-config
 rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config.rlib" apps/settings/src/model.rs -o "$out/settings-model"
 "$out/settings-model" -q
 # Setup's Language step reads sex-l10n's language table (which needs libm): built by cargo.
+TGT_DIR="${CARGO_TARGET_DIR:-target}"
 cargo build -q --locked -p sex-l10n
-rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config.rlib" --extern sex_l10n=target/debug/libsex_l10n.rlib -L dependency=target/debug/deps apps/settings/src/setup.rs -o "$out/settings-setup"
+rustc --edition 2021 --test -A dead_code --extern sex_config="$out/libsex_config.rlib" --extern sex_l10n="$TGT_DIR/debug/libsex_l10n.rlib" -L dependency="$TGT_DIR/debug/deps" apps/settings/src/setup.rs -o "$out/settings-setup"
 "$out/settings-setup" -q
 rustc --edition 2021 --test -A dead_code apps/settings/src/grants.rs -o "$out/settings-grants"
 "$out/settings-grants" -q
@@ -25,6 +26,8 @@ rustc --edition 2021 --test -A dead_code apps/settings/src/facts.rs -o "$out/set
 # Live OTA update index parsing, URL builders and user-configurable dotfiles.conf.
 rustc --edition 2021 --test -A dead_code apps/settings/src/updates.rs -o "$out/settings-updates"
 "$out/settings-updates" -q
+rustc --edition 2021 --test apps/settings/src/a11y_settings.rs -o "$out/settings-a11y"
+"$out/settings-a11y" -q
 # Direct self-update facts/trial/attempts parser & artifact path builders.
 rustc --edition 2021 --test -A dead_code apps/settings/src/updater.rs -o "$out/settings-updater"
 "$out/settings-updater" -q

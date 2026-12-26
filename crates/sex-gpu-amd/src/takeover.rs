@@ -227,6 +227,9 @@ impl Cursor {
     pub fn new(m: &mut impl Mmio, asic: &Asic, chain: &Chain, size: u32, address: u64) -> Option<Cursor> {
         if chain.pipes[1].is_some() { return None; }
         let pipe = chain.pipes[0]?;
+        Self::on_pipe(m, asic, pipe, size, address)
+    }
+    pub fn on_pipe(m: &mut impl Mmio, asic: &Asic, pipe: u32, size: u32, address: u64) -> Option<Cursor> {
         cursor_set(m, asic, pipe, size, address).ok()?;
         Some(Cursor { pipe, size, address, shown: false, x: 0, y: 0 })
     }

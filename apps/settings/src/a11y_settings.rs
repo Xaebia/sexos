@@ -8,8 +8,6 @@
 //! colorblind simulation/compensation filters, cursor scaling, sticky/slow/bounce
 //! keyboard assist timing, and screen-reader verbosity.
 
-#![allow(dead_code)]
-
 #[cfg(test)]
 extern crate alloc;
 
@@ -51,6 +49,8 @@ pub const BOUNCE_KEYS_DEBOUNCE_DEFAULT_MS: u32 = 250;
 pub enum ColorFilterMode {
     #[default]
     None,
+    HighContrast,
+    Inverted,
     Protanopia,
     Deuteranopia,
     Tritanopia,
@@ -58,8 +58,10 @@ pub enum ColorFilterMode {
 }
 
 impl ColorFilterMode {
-    pub const ALL: [ColorFilterMode; 5] = [
+    pub const ALL: [ColorFilterMode; 7] = [
         ColorFilterMode::None,
+        ColorFilterMode::HighContrast,
+        ColorFilterMode::Inverted,
         ColorFilterMode::Protanopia,
         ColorFilterMode::Deuteranopia,
         ColorFilterMode::Tritanopia,
@@ -69,6 +71,8 @@ impl ColorFilterMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             ColorFilterMode::None => "none",
+            ColorFilterMode::HighContrast => "high_contrast",
+            ColorFilterMode::Inverted => "inverted",
             ColorFilterMode::Protanopia => "protanopia",
             ColorFilterMode::Deuteranopia => "deuteranopia",
             ColorFilterMode::Tritanopia => "tritanopia",
@@ -79,6 +83,8 @@ impl ColorFilterMode {
     pub const fn label(self) -> &'static str {
         match self {
             ColorFilterMode::None => "None",
+            ColorFilterMode::HighContrast => "High Contrast",
+            ColorFilterMode::Inverted => "Inverted",
             ColorFilterMode::Protanopia => "Protanopia (Red-Weak)",
             ColorFilterMode::Deuteranopia => "Deuteranopia (Green-Weak)",
             ColorFilterMode::Tritanopia => "Tritanopia (Blue-Weak)",
@@ -90,6 +96,10 @@ impl ColorFilterMode {
         let s = raw.trim();
         if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") {
             Some(ColorFilterMode::None)
+        } else if s.eq_ignore_ascii_case("high_contrast") || s.eq_ignore_ascii_case("high-contrast") {
+            Some(ColorFilterMode::HighContrast)
+        } else if s.eq_ignore_ascii_case("inverted") || s.eq_ignore_ascii_case("invert") {
+            Some(ColorFilterMode::Inverted)
         } else if s.eq_ignore_ascii_case("protanopia") {
             Some(ColorFilterMode::Protanopia)
         } else if s.eq_ignore_ascii_case("deuteranopia") {
@@ -111,7 +121,7 @@ impl ColorFilterMode {
     /// `no_std` colorblind compensation/simulation without libm dependencies.
     pub const fn matrix_permille(self) -> [[i32; 3]; 3] {
         match self {
-            ColorFilterMode::None => [
+            ColorFilterMode::None | ColorFilterMode::HighContrast | ColorFilterMode::Inverted => [
                 [1000, 0, 0],
                 [0, 1000, 0],
                 [0, 0, 1000],
@@ -139,8 +149,14 @@ impl ColorFilterMode {
         }
     }
 
-    /// Applies the filter matrix to an 8-bit RGB triple with clamped integer rounding.
+    /// Applies the filter transform to an 8-bit RGB triple with clamped integer rounding.
     pub const fn apply_rgb(self, r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+        if matches!(self, ColorFilterMode::Inverted) {
+            return (255 - r, 255 - g, 255 - b);
+        }
+        if matches!(self, ColorFilterMode::HighContrast) {
+            return (stretch_u8(r), stretch_u8(g), stretch_u8(b));
+        }
         let m = self.matrix_permille();
         let ri = r as i32;
         let gi = g as i32;
@@ -150,6 +166,10 @@ impl ColorFilterMode {
         let out_b = (m[2][0] * ri + m[2][1] * gi + m[2][2] * bi + 500) / 1000;
         (clamp_u8(out_r), clamp_u8(out_g), clamp_u8(out_b))
     }
+}
+
+const fn stretch_u8(c: u8) -> u8 {
+    clamp_u8((c as i32 - 128) * 3 / 2 + 128)
 }
 
 const fn clamp_u8(v: i32) -> u8 {
@@ -510,6 +530,102 @@ impl A11yConfig {
             _ => false,
         }
     }
+
+    /// Reconstructs and validates [`A11yConfig`] from numeric `sex_config` IDs.
+    pub fn from_config_ids(ids: A11yConfigIds, mut get: impl FnMut(u16) -> i32) -> Self {
+        let mut cfg = Self::standard();
+        cfg.set_font_scale_pct(get(ids.font_scale_pct).max(0) as u16);
+        cfg.set_cursor_scale_pct(get(ids.cursor_scale_pct).max(0) as u16);
+        cfg.high_contrast = get(ids.high_contrast) != 0;
+        cfg.reduced_motion = get(ids.animations) == 0;
+        cfg.color_filter = match get(ids.colour_filter) {
+            1 => ColorFilterMode::HighContrast,
+            2 => ColorFilterMode::Inverted,
+            3 => ColorFilterMode::Monochrome,
+            4 => ColorFilterMode::Deuteranopia,
+            5 => ColorFilterMode::Tritanopia,
+            _ => ColorFilterMode::None,
+        };
+        cfg.set_sticky_keys(
+            get(ids.sticky_keys) != 0,
+            get(ids.sticky_timeout_ms).max(0) as u32,
+        );
+        cfg.set_slow_keys(
+            get(ids.slow_keys) != 0,
+            get(ids.slow_delay_ms).max(0) as u32,
+        );
+        cfg.set_bounce_keys(
+            get(ids.bounce_keys) != 0,
+            get(ids.bounce_ms).max(0) as u32,
+        );
+        let verb_idx = get(ids.reader_verbosity);
+        let sr_on = get(ids.screen_reader) != 0;
+        cfg.screen_reader = if !sr_on {
+            ScreenReaderVerbosity::Off
+        } else if verb_idx > 0 {
+            ScreenReaderVerbosity::ALL
+                .get(verb_idx as usize)
+                .copied()
+                .unwrap_or(ScreenReaderVerbosity::Normal)
+        } else {
+            ScreenReaderVerbosity::Normal
+        };
+        cfg.clamped()
+    }
+
+    /// Exports all 14 persisted `(key_id, value)` pairs for batch config writes.
+    pub fn to_config_pairs(&self, ids: A11yConfigIds) -> [(u16, i32); 14] {
+        let c = self.clamped();
+        let filter_id = match c.color_filter {
+            ColorFilterMode::None => 0,
+            ColorFilterMode::HighContrast => 1,
+            ColorFilterMode::Inverted => 2,
+            ColorFilterMode::Monochrome => 3,
+            ColorFilterMode::Protanopia | ColorFilterMode::Deuteranopia => 4,
+            ColorFilterMode::Tritanopia => 5,
+        };
+        let verb_id = match c.screen_reader {
+            ScreenReaderVerbosity::Off => 0,
+            ScreenReaderVerbosity::Terse => 1,
+            ScreenReaderVerbosity::Normal => 2,
+            ScreenReaderVerbosity::Verbose => 3,
+        };
+        [
+            (ids.font_scale_pct, c.font_scale_pct as i32),
+            (ids.cursor_scale_pct, c.cursor_scale_pct as i32),
+            (ids.high_contrast, c.high_contrast as i32),
+            (ids.reduce_transparency, c.high_contrast as i32),
+            (ids.animations, (!c.reduced_motion) as i32),
+            (ids.colour_filter, filter_id),
+            (ids.screen_reader, c.screen_reader.is_enabled() as i32),
+            (ids.reader_verbosity, verb_id),
+            (ids.sticky_keys, c.keyboard.sticky_keys_enabled as i32),
+            (ids.sticky_timeout_ms, c.keyboard.sticky_latch_timeout_ms as i32),
+            (ids.slow_keys, c.keyboard.slow_keys_enabled as i32),
+            (ids.slow_delay_ms, c.keyboard.slow_keys_delay_ms as i32),
+            (ids.bounce_keys, c.keyboard.bounce_keys_enabled as i32),
+            (ids.bounce_ms, c.keyboard.bounce_keys_debounce_ms as i32),
+        ]
+    }
+}
+
+/// Numeric `sex_config::id` handles mapped cleanly without pulling `sex_config` into unit compiles.
+#[derive(Clone, Copy, Debug)]
+pub struct A11yConfigIds {
+    pub font_scale_pct: u16,
+    pub cursor_scale_pct: u16,
+    pub high_contrast: u16,
+    pub reduce_transparency: u16,
+    pub animations: u16,
+    pub colour_filter: u16,
+    pub screen_reader: u16,
+    pub reader_verbosity: u16,
+    pub sticky_keys: u16,
+    pub sticky_timeout_ms: u16,
+    pub slow_keys: u16,
+    pub slow_delay_ms: u16,
+    pub bounce_keys: u16,
+    pub bounce_ms: u16,
 }
 
 impl Default for A11yConfig {
@@ -614,6 +730,8 @@ mod tests {
         assert_eq!(r, g);
         assert_eq!(g, b);
         assert!(r > 100 && r < 140);
+        assert_eq!(ColorFilterMode::Inverted.apply_rgb(10, 200, 255), (245, 55, 0));
+        assert_eq!(ColorFilterMode::HighContrast.apply_rgb(200, 50, 128), (236, 11, 128));
     }
 
     #[test]
@@ -645,5 +763,67 @@ mod tests {
         assert_eq!(orig.scaled_px(16), 20); // 16 * 125% = 20
         assert!(!parsed.apply_kv("unknown_key", "123"));
         assert!(!parsed.apply_kv("font_scale_pct", "not_a_number"));
+    }
+
+    #[test]
+    fn config_id_pairs_round_trip_all_fields_and_filters() {
+        let ids = A11yConfigIds {
+            font_scale_pct: 71,
+            cursor_scale_pct: 72,
+            high_contrast: 73,
+            reduce_transparency: 63,
+            animations: 52,
+            colour_filter: 41,
+            screen_reader: 42,
+            reader_verbosity: 74,
+            sticky_keys: 43,
+            sticky_timeout_ms: 75,
+            slow_keys: 44,
+            slow_delay_ms: 76,
+            bounce_keys: 45,
+            bounce_ms: 77,
+        };
+        let lookup = |pairs: &[(u16, i32); 14], id: u16| -> i32 {
+            pairs.iter().find(|&&(k, _)| k == id).map_or(0, |&(_, v)| v)
+        };
+
+        // High-contrast preset disables animations (`reduced_motion: true`) and scales font/cursor.
+        let preset = A11yConfig::high_contrast_preset();
+        let pairs = preset.to_config_pairs(ids);
+        assert_eq!(lookup(&pairs, ids.animations), 0);
+        assert_eq!(lookup(&pairs, ids.high_contrast), 1);
+        assert_eq!(lookup(&pairs, ids.slow_delay_ms), SLOW_KEYS_DELAY_DEFAULT_MS as i32);
+        assert_eq!(lookup(&pairs, ids.bounce_ms), BOUNCE_KEYS_DEBOUNCE_DEFAULT_MS as i32);
+        assert_eq!(A11yConfig::from_config_ids(ids, |k| lookup(&pairs, k)), preset);
+
+        // Standard preset restores animations=1 and default keyboard timings.
+        let std_cfg = A11yConfig::standard();
+        let std_pairs = std_cfg.to_config_pairs(ids);
+        assert_eq!(lookup(&std_pairs, ids.animations), 1);
+        assert_eq!(A11yConfig::from_config_ids(ids, |k| lookup(&std_pairs, k)), std_cfg);
+
+        // When screen_reader == 0, non-zero reader_verbosity must still decode as Off.
+        let off_resolved = A11yConfig::from_config_ids(ids, |k| {
+            if k == ids.screen_reader { 0 } else if k == ids.reader_verbosity { 3 } else { lookup(&std_pairs, k) }
+        });
+        assert_eq!(off_resolved.screen_reader, ScreenReaderVerbosity::Off);
+
+        // Colour filters 0..=5 (including 1 HighContrast and 2 Inverted) round-trip cleanly.
+        for (val, expected) in [
+            (0, ColorFilterMode::None),
+            (1, ColorFilterMode::HighContrast),
+            (2, ColorFilterMode::Inverted),
+            (3, ColorFilterMode::Monochrome),
+            (4, ColorFilterMode::Deuteranopia),
+            (5, ColorFilterMode::Tritanopia),
+        ] {
+            let mut custom = A11yConfig::standard();
+            custom.color_filter = expected;
+            custom.set_slow_keys(true, 620);
+            custom.set_bounce_keys(true, 310);
+            let p = custom.to_config_pairs(ids);
+            assert_eq!(lookup(&p, ids.colour_filter), val);
+            assert_eq!(A11yConfig::from_config_ids(ids, |k| lookup(&p, k)), custom);
+        }
     }
 }

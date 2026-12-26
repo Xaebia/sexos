@@ -187,11 +187,11 @@ fn command_palette_selected_accent() -> u32 {
 ///   2: selected row highlight (full-width bright accent)
 ///   3-7: per-row left accent bars for the first five rows only
 fn command_palette_geometry()->sex_pdx::desktop_style::chrome::Rect{
-    chrome_metrics().centered_panel(desktop_width().max(0)as u32,desktop_height().max(0)as u32,COMMAND_PALETTE_BOOT_W,COMMAND_PALETTE_BOOT_H)
+    chrome_metrics().centered_panel_pct(desktop_width().max(0)as u32,desktop_height().max(0)as u32,COMMAND_PALETTE_BOOT_W,COMMAND_PALETTE_BOOT_H)
 }
 pub(crate) unsafe fn palette_render_list() {
     let r=command_palette_geometry();let(w,h)=(r.w,r.h);
-    let m=chrome_metrics();let body=m.body(w,h);
+    let m=chrome_metrics();let body=m.body_pct(w,h);
     let metrics=launcher::ViewMetrics{ui:m.scale(),top:body.y,inset:body.x};
     // Each row borrows its own owned label until text() copies the bytes into
     // the Display outbox. No mutable scratch buffer is shared between rows.
@@ -246,8 +246,8 @@ pub(crate) unsafe fn palette_render_list() {
         else {launcher::text_with_metrics(&shown[..matches],selected,w,h,[core::str::from_utf8(&head[..head_len]).unwrap_or(""),"ARROWS CHOOSE  ENTER OPEN  TAB ACTION  ESC CLEAR"],metrics)};
     let rows=if PALETTE_QUERY.is_empty() {rows} else {let mut r=shown;if matches==0 {r[0]=none[0];} r};
     for index in 0..8 {pdx_call(SLOT_DISPLAY,0xEF,SURFACE_ID_COMMAND_PALETTE,0,(index as u64)<<56);}
-    pdx_call(SLOT_DISPLAY,0xEF,SURFACE_ID_COMMAND_PALETTE,(m.title()as u64)<<32,
-        (0x0022384Au64<<32)|((v.row_y.saturating_sub(m.title()) as u64)<<16)|w as u64);
+    pdx_call(SLOT_DISPLAY,0xEF,SURFACE_ID_COMMAND_PALETTE,(m.title_pct()as u64)<<32,
+        (0x0022384Au64<<32)|((v.row_y.saturating_sub(m.title_pct()) as u64)<<16)|w as u64);
     pdx_call(SLOT_DISPLAY,0xEF,SURFACE_ID_COMMAND_PALETTE,(v.row_y as u64)<<32,
         (1u64<<56)|(0x000C1420u64<<32)|(((v.rows as u32*v.row_h)as u64)<<16)|w as u64);
     for row in 0..v.rows {

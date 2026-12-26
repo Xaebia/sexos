@@ -708,6 +708,36 @@ extern "C" fn app_main() -> ! {
                 viewer.redraw(&mut window, &studio)
             }
             Event::Key(key) => {
+                if let Some(cmd) = sex_app::doc::command(key) {
+                    match cmd {
+                        sex_app::doc::Command::Open => {
+                            if let Ok(picked) = sex_app::doc::open_target(&mut window) {
+                                viewer.slides = None;
+                                viewer.load(&mut window, &studio, &picked);
+                                sex_pdx::serial_record!("[view.portal.open] path={}", core::str::from_utf8(&picked).unwrap_or("?"));
+                            }
+                            continue;
+                        }
+                        sex_app::doc::Command::SaveAs | sex_app::doc::Command::Save if viewer.shown > 0 => {
+                            let base_name = sex_app::doc::file_name(&viewer.current_path);
+                            let mut sugg = Vec::from(base_name.split(|b| *b == b'.').next().unwrap_or(b"image"));
+                            sugg.extend_from_slice(b"-export.png");
+                            if let Ok(dest) = sex_app::doc::save_as_target(&mut window, &sugg) {
+                                let img = viewer.still.clone().or_else(|| sex_image::decode(viewer.bytes(), &SHRINKABLE).ok());
+                                if let Some(img) = img {
+                                    if let Ok(png) = batik_core::encode_rgba_png(&img.pixels, img.width, img.height) {
+                                        if files::write(&mut window, &dest, &png).is_ok() {
+                                            let _ = files::sync(&mut window);
+                                            sex_pdx::serial_record!("[view.portal.save] path={} bytes={}", core::str::from_utf8(&dest).unwrap_or("?"), png.len());
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if key.code == TAB_CODE || (key.code == ESC_CODE && viewer.entered_from_studio) {
                     mode = switch_viewer_to_studio(
                         &mut window,

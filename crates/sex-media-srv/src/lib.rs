@@ -126,7 +126,7 @@ impl MediaServer {
         if let Some(resp) = books::handle_request(&mut self.catalog, &self.config, req) {
             return resp;
         }
-        if let Some(resp) = iptv::handle_request(&mut self.iptv, &self.config, req) {
+        if let Some(resp) = iptv::handle_request(&mut self.iptv, &self.catalog, &self.config, req) {
             return resp;
         }
         HttpResponse::not_found("no matching route in sex-media-srv")

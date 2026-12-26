@@ -90,6 +90,7 @@ backing_from_wire(uint8_t raw, enum sexos_image_backing *out)
    switch (raw) {
    case 1: *out = SEXOS_IMAGE_BACKING_DMA_LEND; return true;
    case 2: *out = SEXOS_IMAGE_BACKING_VRAM_DIRECT; return true;
+   case 3: *out = SEXOS_IMAGE_BACKING_NVK_OBJECT; return true;
    default: return false;
    }
 }
@@ -188,7 +189,8 @@ sexos_swapchain_image_validate(const struct sexos_swapchain_image_desc *desc)
    if (desc->image_index >= SEXOS_SWAPCHAIN_MAX_IMAGES)
       return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
    if (desc->backing != SEXOS_IMAGE_BACKING_DMA_LEND &&
-       desc->backing != SEXOS_IMAGE_BACKING_VRAM_DIRECT)
+       desc->backing != SEXOS_IMAGE_BACKING_VRAM_DIRECT &&
+       desc->backing != SEXOS_IMAGE_BACKING_NVK_OBJECT)
       return SEXOS_SWAPCHAIN_ERR_INVALID_BACKING;
    uint32_t bpp = sexos_swapchain_format_bpp(desc->format);
    if (bpp == 0)
@@ -204,8 +206,12 @@ sexos_swapchain_image_validate(const struct sexos_swapchain_image_desc *desc)
       return SEXOS_SWAPCHAIN_ERR_UNALIGNED_STRIDE;
    if (desc->stride_bytes / SEXOS_SWAPCHAIN_STRIDE_ALIGN > UINT16_MAX)
       return SEXOS_SWAPCHAIN_ERR_UNALIGNED_STRIDE;
-   if (desc->backing_handle == 0 || (desc->backing_handle % SEXOS_SWAPCHAIN_PAGE_BYTES) != 0)
+   if (desc->backing == SEXOS_IMAGE_BACKING_NVK_OBJECT) {
+      if ((desc->backing_handle >> 32) == 0)
+         return SEXOS_SWAPCHAIN_ERR_UNALIGNED_ADDRESS;
+   } else if (desc->backing_handle == 0 || (desc->backing_handle % SEXOS_SWAPCHAIN_PAGE_BYTES) != 0) {
       return SEXOS_SWAPCHAIN_ERR_UNALIGNED_ADDRESS;
+   }
    if (desc->byte_len == 0 || (desc->byte_len % SEXOS_SWAPCHAIN_PAGE_BYTES) != 0)
       return SEXOS_SWAPCHAIN_ERR_UNALIGNED_LENGTH;
    uint64_t required = (uint64_t)desc->stride_bytes * (uint64_t)desc->height;

@@ -167,13 +167,23 @@ fn test_adversarial_smart_parsing() {
 fn test_adversarial_crypt_workflow() {
     let mut dev = MemBlockDevice::new_512(2048).unwrap();
     let salt = [0x5Au8; 32];
+    let master_key: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(3));
 
-    // 1. Empty passphrase rejected cleanly
+    // 1. Empty passphrase and missing master_key rejected cleanly
     assert!(format_encrypted_volume(&mut dev, b"", &salt, None, Some(Cost::SMALL)).is_err());
+    assert!(format_encrypted_volume(&mut dev, b"", &salt, Some(&master_key), Some(Cost::SMALL)).is_err());
+    assert!(format_encrypted_volume(&mut dev, b"SuperSecret123!", &salt, None, Some(Cost::SMALL)).is_err());
 
-    // 2. Valid volume formatting
-    let master = format_encrypted_volume(&mut dev, b"SuperSecret123!", &salt, None, Some(Cost::SMALL)).unwrap();
-    assert_ne!(master, [0u8; 64]);
+    // 2. Valid volume formatting with caller-supplied CSPRNG master key
+    let master = format_encrypted_volume(
+        &mut dev,
+        b"SuperSecret123!",
+        &salt,
+        Some(&master_key),
+        Some(Cost::SMALL),
+    )
+    .unwrap();
+    assert_eq!(master, master_key);
 
     // 3. Out of bounds translation in EncryptedBlockIo
     {
@@ -190,4 +200,76 @@ fn test_adversarial_crypt_workflow() {
     // 4. Header erase wipes cryptographic header
     erase_encrypted_header(&mut dev).unwrap();
     assert!(unlock_encrypted_volume(&mut dev, b"SuperSecret123!").is_err());
+}
+
+#[test]
+fn test_adversarial_twin_cracks_no_panics() {
+    use corset_core::error::CorsetError;
+
+    // 1. GPT grow/shrink with 0 delta on OOB or empty slot must return NotFound, never panic
+    let mut dev = MemBlockDevice::new_512(4096).unwrap();
+    let mut editor = GptEditor::init_blank(&mut dev, None).unwrap();
+    assert!(matches!(editor.grow_partition(999, 0), Err(CorsetError::NotFound(_))));
+    assert!(matches!(editor.shrink_partition(999, 0, 1), Err(CorsetError::NotFound(_))));
+    assert!(matches!(editor.grow_partition(0, 0), Err(CorsetError::NotFound(_))));
+    assert!(matches!(editor.shrink_partition(0, 0, 1), Err(CorsetError::NotFound(_))));
+
+    // 2. Crafted exFAT boot sector with spc_shift = 255 must not shift-overflow panic
+    let mut bad_exfat = [0u8; 512];
+    bad_exfat[3..11].copy_from_slice(b"EXFAT   ");
+    bad_exfat[109] = 255;
+    bad_exfat[510] = 0x55;
+    bad_exfat[511] = 0xAA;
+    let mut exfat_dev = MemBlockDevice::new_512(16).unwrap();
+    exfat_dev.write_sectors(0, &bad_exfat).unwrap();
+    let inspected = inspect_filesystem(&mut exfat_dev).unwrap();
+    assert_eq!(inspected.fs_type, corset_core::format::FilesystemType::ExFat);
+    assert_eq!(inspected.cluster_bytes, None);
+
+    // 3. Zero-sector-size / non-16B-aligned BlockIo must return UnsupportedSectorSize, never div-by-0 or XTS assert panic
+    struct BadSectorDev(u32);
+    impl BlockIo for BadSectorDev {
+        fn sector_size(&self) -> u32 {
+            self.0
+        }
+        fn sector_count(&self) -> u64 {
+            4096
+        }
+        fn read_sectors(&mut self, _lba: u64, _buf: &mut [u8]) -> Result<(), CorsetError> {
+            Ok(())
+        }
+        fn write_sectors(&mut self, _lba: u64, _buf: &[u8]) -> Result<(), CorsetError> {
+            Ok(())
+        }
+    }
+
+    let key: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(7));
+    let salt = [0x42u8; 32];
+    let mut zero_dev = BadSectorDev(0);
+    assert_eq!(
+        zero_dev.read_bytes_at(0, &mut [0u8; 8]),
+        Err(CorsetError::UnsupportedSectorSize(0))
+    );
+    assert_eq!(
+        zero_dev.write_bytes_at(0, &[0u8; 8]),
+        Err(CorsetError::UnsupportedSectorSize(0))
+    );
+    assert_eq!(
+        format_encrypted_volume(&mut zero_dev, b"pw", &salt, Some(&key), Some(Cost::SMALL)),
+        Err(CorsetError::UnsupportedSectorSize(0))
+    );
+    assert_eq!(
+        unlock_encrypted_volume(&mut zero_dev, b"pw").unwrap_err(),
+        CorsetError::UnsupportedSectorSize(0)
+    );
+    assert_eq!(
+        erase_encrypted_header(&mut zero_dev),
+        Err(CorsetError::UnsupportedSectorSize(0))
+    );
+
+    let mut odd_dev = BadSectorDev(500); // Not a multiple of 16 -> would panic inside XTS!
+    assert_eq!(
+        format_encrypted_volume(&mut odd_dev, b"pw", &salt, Some(&key), Some(Cost::SMALL)),
+        Err(CorsetError::UnsupportedSectorSize(500))
+    );
 }

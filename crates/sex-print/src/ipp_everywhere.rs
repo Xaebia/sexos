@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! RFC 8010/8011 IPP Everywhere & AirPrint binary wire codec and mDNS `_ipp._tcp`
 //! TXT-record capability parser.
 //!

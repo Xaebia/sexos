@@ -46,10 +46,28 @@ pub enum BidiClass {
     ET,
     /// Common Number Separator (`,`, `.`, `:`, `/`, NBSP).
     CS,
-    /// Whitespace (` `, `\t`, etc.).
+    /// Nonspacing Mark (`U+0300..=U+036F`, Arabic harakat, Hebrew niqqud, etc.).
+    NSM,
+    /// Boundary Neutral (`BN`, zero-width joiners/controls removed by X9).
+    BN,
+    /// Segment Separator (`S`, e.g. `\t` `U+0009`, `U+000B`, `U+001F`).
+    S,
+    /// Paragraph Separator (`B`, e.g. `\n`, `\r`, `U+2029`).
+    B,
+    /// Whitespace (` `, `\t` excluded as `S`, etc.).
     WS,
     /// Other Neutral (brackets, punctuation, symbols, emoji).
     ON,
+    /// Left-to-Right Embedding (`U+202A`).
+    LRE,
+    /// Right-to-Left Embedding (`U+202B`).
+    RLE,
+    /// Pop Directional Formatting (`U+202C`).
+    PDF,
+    /// Left-to-Right Override (`U+202D`).
+    LRO,
+    /// Right-to-Left Override (`U+202E`).
+    RLO,
     /// Left-to-Right Isolate (`U+2066`).
     LRI,
     /// Right-to-Left Isolate (`U+2067`).
@@ -67,12 +85,28 @@ impl BidiClass {
         matches!(self, BidiClass::LRI | BidiClass::RLI | BidiClass::FSI)
     }
 
+    /// Returns `true` if this class is removed by UAX #9 X9 (`LRE`, `RLE`, `LRO`, `RLO`, `PDF`, `BN`).
+    #[inline]
+    pub const fn is_x9_removed(self) -> bool {
+        matches!(
+            self,
+            BidiClass::LRE
+                | BidiClass::RLE
+                | BidiClass::LRO
+                | BidiClass::RLO
+                | BidiClass::PDF
+                | BidiClass::BN
+        )
+    }
+
     /// Returns `true` if this class is a neutral or isolate formatting type (NI).
     #[inline]
     pub const fn is_neutral_or_isolate(self) -> bool {
         matches!(
             self,
-            BidiClass::WS
+            BidiClass::B
+                | BidiClass::S
+                | BidiClass::WS
                 | BidiClass::ON
                 | BidiClass::LRI
                 | BidiClass::RLI
@@ -117,16 +151,19 @@ impl BidiRun {
     }
 
     /// Returns the visual left-to-right characters for this run, reversing
-    /// character order and mirroring paired brackets (`()[]{}<>`, etc.) when RTL.
+    /// character order and mirroring paired brackets (`()[]{}<>`, etc.) when RTL
+    /// and omitting UAX #9 X9 directional formatting characters.
     pub fn visual_chars(&self, input: &str) -> Vec<char> {
         let s = self.slice(input);
+        let iter = s.chars().filter(|&ch| !classify_char(ch).is_x9_removed());
         if self.is_rtl() {
-            s.chars()
+            iter.collect::<Vec<_>>()
+                .into_iter()
                 .rev()
                 .map(|ch| mirror_bracket(ch).unwrap_or(ch))
                 .collect()
         } else {
-            s.chars().collect()
+            iter.collect()
         }
     }
 }
@@ -135,20 +172,62 @@ impl BidiRun {
 pub const fn classify_char(ch: char) -> BidiClass {
     let cp = ch as u32;
     match cp {
+        // Explicit directional embeddings & overrides (UAX #9 X2-X5, X7)
+        0x202A => BidiClass::LRE,
+        0x202B => BidiClass::RLE,
+        0x202C => BidiClass::PDF,
+        0x202D => BidiClass::LRO,
+        0x202E => BidiClass::RLO,
+
         // Explicit directional isolates
         0x2066 => BidiClass::LRI,
         0x2067 => BidiClass::RLI,
         0x2068 => BidiClass::FSI,
         0x2069 => BidiClass::PDI,
 
+        // Boundary neutrals (BN)
+        0x0000..=0x0008
+        | 0x000E..=0x001B
+        | 0x007F..=0x0084
+        | 0x0086..=0x009F
+        | 0x00AD
+        | 0x200B..=0x200D
+        | 0x2060..=0x2065
+        | 0xFEFF => BidiClass::BN,
+
+        // Nonspacing combining marks (NSM)
+        0x0300..=0x036F
+        | 0x0483..=0x0489
+        | 0x0591..=0x05BD
+        | 0x05BF
+        | 0x05C1..=0x05C2
+        | 0x05C4..=0x05C5
+        | 0x05C7
+        | 0x0610..=0x061A
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x0E31
+        | 0x0E34..=0x0E3A
+        | 0x0E47..=0x0E4E
+        | 0x20D0..=0x20FF
+        | 0xFE00..=0xFE0F
+        | 0xFE20..=0xFE2F => BidiClass::NSM,
+
         // Explicit directional marks
         0x200E => BidiClass::L,
         0x200F => BidiClass::R,
         0x061C => BidiClass::AL,
 
-        // Whitespace & separators
-        0x0009 | 0x000A | 0x000B | 0x000C | 0x000D | 0x001C..=0x001F | 0x0020 | 0x0085
-        | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x205F | 0x3000 => BidiClass::WS,
+        // Segment & Paragraph separators (UAX #9 S, B)
+        0x0009 | 0x000B | 0x001F => BidiClass::S,
+        0x000A | 0x000D | 0x001C..=0x001E | 0x0085 | 0x2029 => BidiClass::B,
+
+        // Whitespace
+        0x000C | 0x0020 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x205F | 0x3000 => BidiClass::WS,
 
         // European Numbers (ASCII digits, Extended Arabic-Indic/Persian digits, superscripts/subscripts)
         0x0030..=0x0039
@@ -183,6 +262,9 @@ pub const fn classify_char(ch: char) -> BidiClass {
         | 0xFB1D..=0xFB4F
         | 0x10800..=0x109FF
         | 0x10A00..=0x10BFF => BidiClass::R,
+
+        // Arabic punctuation that is Other Neutral (ON) per UAX #9
+        0x061B | 0x061F => BidiClass::ON,
 
         // Arabic and Arabic presentation forms (AL)
         0x0600..=0x065F
@@ -236,26 +318,43 @@ pub const fn mirror_bracket(ch: char) -> Option<char> {
         '»' => Some('«'),
         '‹' => Some('›'),
         '›' => Some('‹'),
+        '\u{2329}' => Some('\u{232A}'),
+        '\u{232A}' => Some('\u{2329}'),
+        '\u{3008}' => Some('\u{3009}'),
+        '\u{3009}' => Some('\u{3008}'),
         _ => None,
     }
 }
 
-/// If `ch` is an opening bracket, returns its matching closing bracket.
-const fn opening_to_closing(ch: char) -> Option<char> {
+/// Normalizes canonical-equivalent brackets per UAX #9 BD16 (`U+2329`/`U+3008`, `U+232A`/`U+3009`).
+const fn canonical_bracket(ch: char) -> char {
     match ch {
+        '\u{2329}' => '\u{3008}',
+        '\u{232A}' => '\u{3009}',
+        _ => ch,
+    }
+}
+
+/// If `ch` is an opening bracket, returns its canonical matching closing bracket.
+const fn opening_to_closing(ch: char) -> Option<char> {
+    match canonical_bracket(ch) {
         '(' => Some(')'),
         '[' => Some(']'),
         '{' => Some('}'),
         '<' => Some('>'),
         '«' => Some('»'),
         '‹' => Some('›'),
+        '\u{3008}' => Some('\u{3009}'),
         _ => None,
     }
 }
 
 /// Returns `true` if `ch` is a recognized closing bracket.
 const fn is_closing_bracket(ch: char) -> bool {
-    matches!(ch, ')' | ']' | '}' | '>' | '»' | '›')
+    matches!(
+        canonical_bracket(ch),
+        ')' | ']' | '}' | '>' | '»' | '›' | '\u{3009}'
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +370,7 @@ struct CharInfo {
 #[derive(Clone, Copy)]
 struct StatusEntry {
     level: u8,
+    override_dir: Option<BidiClass>,
     is_isolate: bool,
 }
 
@@ -362,13 +462,15 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
         BaseDirection::Auto => first_strong_level(&classes_snapshot, 0, classes_snapshot.len()),
     };
 
-    // X1–X8: Resolve explicit isolate embedding levels.
+    // X1–X8: Resolve explicit embedding, override, and isolate levels.
     let mut stack: Vec<StatusEntry> = Vec::with_capacity(16);
     stack.push(StatusEntry {
         level: base_level,
+        override_dir: None,
         is_isolate: false,
     });
     let mut overflow_isolate_count: usize = 0;
+    let mut overflow_embedding_count: usize = 0;
     let mut valid_isolate_count: usize = 0;
 
     // Also record matching (initiator_idx -> pdi_idx) pairs for isolating run sequences.
@@ -379,9 +481,49 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
     for i in 0..items.len() {
         let cls = items[i].orig_class;
         match cls {
-            BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
+            BidiClass::RLE | BidiClass::LRE | BidiClass::RLO | BidiClass::LRO => {
+                let is_rtl = matches!(cls, BidiClass::RLE | BidiClass::RLO);
+                let ovr = match cls {
+                    BidiClass::LRO => Some(BidiClass::L),
+                    BidiClass::RLO => Some(BidiClass::R),
+                    _ => None,
+                };
                 let current_level = stack.last().map_or(base_level, |e| e.level);
+                let next_level = if is_rtl {
+                    least_greater_odd(current_level)
+                } else {
+                    least_greater_even(current_level)
+                };
+                if next_level <= MAX_BIDI_DEPTH
+                    && overflow_isolate_count == 0
+                    && overflow_embedding_count == 0
+                {
+                    stack.push(StatusEntry {
+                        level: next_level,
+                        override_dir: ovr,
+                        is_isolate: false,
+                    });
+                } else if overflow_isolate_count == 0 {
+                    overflow_embedding_count += 1;
+                }
                 items[i].level = current_level;
+            }
+            BidiClass::PDF => {
+                if overflow_isolate_count == 0 {
+                    if overflow_embedding_count > 0 {
+                        overflow_embedding_count -= 1;
+                    } else if stack.len() >= 2 && !stack.last().is_some_and(|e| e.is_isolate) {
+                        stack.pop();
+                    }
+                }
+                items[i].level = stack.last().map_or(base_level, |e| e.level);
+            }
+            BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
+                let top = *stack.last().unwrap();
+                items[i].level = top.level;
+                if let Some(d) = top.override_dir {
+                    items[i].class = d;
+                }
 
                 let want_rtl = match cls {
                     BidiClass::LRI => false,
@@ -390,15 +532,19 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                     _ => false,
                 };
                 let next_level = if want_rtl {
-                    least_greater_odd(current_level)
+                    least_greater_odd(top.level)
                 } else {
-                    least_greater_even(current_level)
+                    least_greater_even(top.level)
                 };
 
-                if next_level <= MAX_BIDI_DEPTH && overflow_isolate_count == 0 {
+                if next_level <= MAX_BIDI_DEPTH
+                    && overflow_isolate_count == 0
+                    && overflow_embedding_count == 0
+                {
                     valid_isolate_count += 1;
                     stack.push(StatusEntry {
                         level: next_level,
+                        override_dir: None,
                         is_isolate: true,
                     });
                     isolate_open_stack.push(i);
@@ -410,6 +556,7 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                 if overflow_isolate_count > 0 {
                     overflow_isolate_count -= 1;
                 } else if valid_isolate_count > 0 {
+                    overflow_embedding_count = 0;
                     while let Some(top) = stack.pop() {
                         if top.is_isolate {
                             break;
@@ -421,42 +568,67 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                         matching_initiator[i] = Some(open_idx);
                     }
                 }
-                let current_level = stack.last().map_or(base_level, |e| e.level);
-                items[i].level = current_level;
+                let top = *stack.last().unwrap();
+                items[i].level = top.level;
+                if let Some(d) = top.override_dir {
+                    items[i].class = d;
+                }
+            }
+            BidiClass::BN => {
+                items[i].level = stack.last().map_or(base_level, |e| e.level);
             }
             _ => {
-                let current_level = stack.last().map_or(base_level, |e| e.level);
-                items[i].level = current_level;
+                let top = *stack.last().unwrap();
+                items[i].level = top.level;
+                if let Some(d) = top.override_dir {
+                    items[i].class = d;
+                }
             }
         }
     }
 
-    // Build level runs (maximal contiguous slices with the same level).
+    // X9: Remove LRE, RLE, LRO, RLO, PDF, BN from isolating run sequences and level runs.
+    let active: Vec<usize> = (0..items.len())
+        .filter(|&i| !items[i].orig_class.is_x9_removed())
+        .collect();
+    if active.is_empty() {
+        return vec![BidiRun {
+            byte_range: 0..text.len(),
+            level: base_level,
+        }];
+    }
+
+    // Build level runs over active (non-X9) characters.
     let mut level_runs: Vec<Range<usize>> = Vec::new();
     let mut run_start = 0;
-    for i in 1..items.len() {
-        if items[i].level != items[run_start].level {
-            level_runs.push(run_start..i);
-            run_start = i;
+    for a_i in 1..active.len() {
+        if items[active[a_i]].level != items[active[run_start]].level {
+            level_runs.push(run_start..a_i);
+            run_start = a_i;
         }
     }
-    level_runs.push(run_start..items.len());
+    level_runs.push(run_start..active.len());
 
-    // Map each char index to its level run index.
-    let mut char_to_run: Vec<usize> = vec![0; items.len()];
+    // Map each original char index -> active index, and active index -> level run index.
+    let mut orig_to_active: Vec<Option<usize>> = vec![None; items.len()];
+    let mut active_to_run: Vec<usize> = vec![0; active.len()];
     for (r_idx, range) in level_runs.iter().enumerate() {
-        for idx in range.clone() {
-            char_to_run[idx] = r_idx;
+        for a_idx in range.clone() {
+            orig_to_active[active[a_idx]] = Some(a_idx);
+            active_to_run[a_idx] = r_idx;
         }
     }
 
-    // X10 / BD13: Construct isolating run sequences and resolve W2–W7, N0–N2, I1–I2.
+    // Snapshot explicit levels from X1–X8 before I1/I2 mutates `items[..].level` (UAX #9 X10).
+    let explicit_levels: Vec<u8> = items.iter().map(|it| it.level).collect();
+
+    // X10 / BD13: Construct isolating run sequences and resolve W1–W7, N0–N2, I1–I2.
     let mut visited_run = vec![false; level_runs.len()];
     for r_idx in 0..level_runs.len() {
         if visited_run[r_idx] {
             continue;
         }
-        let first_char = level_runs[r_idx].start;
+        let first_char = active[level_runs[r_idx].start];
         // Skip runs that start with a matched PDI; they will be attached to their initiator's sequence.
         if items[first_char].orig_class == BidiClass::PDI && matching_initiator[first_char].is_some()
         {
@@ -464,20 +636,24 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
         }
 
         let mut seq_indices: Vec<usize> = Vec::new();
+        let mut seq_active_pos: Vec<usize> = Vec::new();
         let mut cur_run = r_idx;
         loop {
             visited_run[cur_run] = true;
             let range = level_runs[cur_run].clone();
-            for idx in range.clone() {
-                seq_indices.push(idx);
+            for a_idx in range.clone() {
+                seq_indices.push(active[a_idx]);
+                seq_active_pos.push(a_idx);
             }
-            let last_char = range.end - 1;
+            let last_char = active[range.end - 1];
             if items[last_char].orig_class.is_isolate_initiator() {
                 if let Some(pdi_idx) = matching_pdi[last_char] {
-                    let next_run = char_to_run[pdi_idx];
-                    if !visited_run[next_run] {
-                        cur_run = next_run;
-                        continue;
+                    if let Some(pdi_active) = orig_to_active[pdi_idx] {
+                        let next_run = active_to_run[pdi_active];
+                        if !visited_run[next_run] {
+                            cur_run = next_run;
+                            continue;
+                        }
                     }
                 }
             }
@@ -488,22 +664,23 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
             continue;
         }
 
-        let seq_level = items[seq_indices[0]].level;
-        let first_idx = seq_indices[0];
-        let last_idx = *seq_indices.last().unwrap();
+        let seq_level = explicit_levels[seq_indices[0]];
+        let first_active = seq_active_pos[0];
+        let last_active = *seq_active_pos.last().unwrap();
+        let last_orig = *seq_indices.last().unwrap();
 
-        let prev_level = if first_idx == 0 {
+        let prev_level = if first_active == 0 {
             base_level
         } else {
-            items[first_idx - 1].level
+            explicit_levels[active[first_active - 1]]
         };
-        let next_level = if last_idx + 1 >= items.len()
-            || (items[last_idx].orig_class.is_isolate_initiator()
-                && matching_pdi[last_idx].is_none())
+        let next_level = if last_active + 1 >= active.len()
+            || (items[last_orig].orig_class.is_isolate_initiator()
+                && matching_pdi[last_orig].is_none())
         {
             base_level
         } else {
-            items[last_idx + 1].level
+            explicit_levels[active[last_active + 1]]
         };
 
         let sos = dir_for_level(prev_level.max(seq_level));
@@ -515,33 +692,41 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
         resolve_implicit_levels(&mut items, &seq_indices, seq_level);
     }
 
-    // L1: Reset trailing whitespace and isolate formatting chars to base_level.
-    for item in items.iter_mut().rev() {
-        if matches!(
-            item.orig_class,
-            BidiClass::WS | BidiClass::LRI | BidiClass::RLI | BidiClass::FSI | BidiClass::PDI
-        ) {
-            item.level = base_level;
+    // L1: Reset S/B and any WS/isolate formatting chars preceding S/B or end of paragraph to base_level.
+    let mut reset_run = true;
+    for &idx in active.iter().rev() {
+        let cls = items[idx].orig_class;
+        if matches!(cls, BidiClass::S | BidiClass::B) {
+            items[idx].level = base_level;
+            reset_run = true;
+        } else if reset_run
+            && matches!(
+                cls,
+                BidiClass::WS | BidiClass::LRI | BidiClass::RLI | BidiClass::FSI | BidiClass::PDI
+            )
+        {
+            items[idx].level = base_level;
         } else {
-            break;
+            reset_run = false;
         }
     }
 
-    // Group consecutive logical characters with identical resolved levels into BidiRuns.
+    // Group consecutive active characters with identical resolved levels into BidiRuns.
+    // Byte ranges cover each non-X9 character slice; any interleaved X9 chars are skipped by visual_chars/visual_byte_ranges.
     let mut runs: Vec<BidiRun> = Vec::new();
-    let mut cur_start = 0;
-    for i in 1..items.len() {
-        if items[i].level != items[cur_start].level {
+    let mut cur_start = 0usize;
+    for a_i in 1..active.len() {
+        if items[active[a_i]].level != items[active[cur_start]].level {
             runs.push(BidiRun {
-                byte_range: items[cur_start].byte_start..items[i - 1].byte_end,
-                level: items[cur_start].level,
+                byte_range: items[active[cur_start]].byte_start..items[active[a_i - 1]].byte_end,
+                level: items[active[cur_start]].level,
             });
-            cur_start = i;
+            cur_start = a_i;
         }
     }
     runs.push(BidiRun {
-        byte_range: items[cur_start].byte_start..items[items.len() - 1].byte_end,
-        level: items[cur_start].level,
+        byte_range: items[active[cur_start]].byte_start..items[*active.last().unwrap()].byte_end,
+        level: items[active[cur_start]].level,
     });
 
     // L2: Reverse contiguous sequences of runs at levels from max_level down to min_odd_level.
@@ -591,8 +776,171 @@ pub fn visual_reorder_text(text: &str, base_dir: BaseDirection) -> String {
     out
 }
 
-/// UAX #9 W2–W7: Weak type resolution on an isolating run sequence.
+/// Shapes Arabic letters contextually (Presentation Forms-B/A + Lam-Alef ligatures)
+/// and applies UAX #9 visual reordering in a single convenience pass.
+pub fn shape_and_reorder_bidi(text: &str, base_dir: BaseDirection) -> String {
+    let shaped = crate::arabic_shaping::shape_arabic(text);
+    visual_reorder_text(&shaped, base_dir)
+}
+
+/// Returns the logical UTF-8 byte range in `text` for each visually-ordered character
+/// left to right across the resolved [`BidiRun`]s (excluding X9 formatting controls).
+pub fn visual_byte_ranges(text: &str, base_dir: BaseDirection) -> Vec<Range<usize>> {
+    let runs = resolve_bidi_runs(text, base_dir);
+    let mut out = Vec::new();
+    for run in &runs {
+        let s = run.slice(text);
+        let base = run.byte_range.start;
+        let ranges = s
+            .char_indices()
+            .filter(|&(_, ch)| !classify_char(ch).is_x9_removed())
+            .map(|(off, ch)| (base + off)..(base + off + ch.len_utf8()));
+        if run.is_rtl() {
+            for r in ranges.collect::<Vec<_>>().into_iter().rev() {
+                out.push(r);
+            }
+        } else {
+            for r in ranges {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// Maps a logical UTF-8 byte offset (`0..=text.len()`) to a visual caret slot (`0..=char_count`)
+/// in left-to-right visual order.
+pub fn logical_to_visual_cursor(text: &str, base_dir: BaseDirection, logical_byte: usize) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut byte = logical_byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    let runs = resolve_bidi_runs(text, base_dir);
+    if runs.is_empty() {
+        return 0;
+    }
+    let base_rtl = (resolve_base_level(text, base_dir) & 1) == 1;
+    let total_chars: usize = runs.iter().map(|r| r.slice(text).chars().count()).sum();
+    if byte == text.len() {
+        return if base_rtl { 0 } else { total_chars };
+    }
+
+    let mut vis_offset = 0usize;
+    for run in &runs {
+        let run_chars = run.slice(text).chars().count();
+        if byte >= run.byte_range.start && byte < run.byte_range.end {
+            let rel = byte - run.byte_range.start;
+            let char_idx = run.slice(text)[..rel.min(run.slice(text).len())]
+                .chars()
+                .count();
+            return if run.is_rtl() {
+                vis_offset + run_chars.saturating_sub(char_idx)
+            } else {
+                vis_offset + char_idx
+            };
+        }
+        vis_offset += run_chars;
+    }
+    if base_rtl { 0 } else { total_chars }
+}
+
+/// Maps a visual caret slot (`0..=char_count` from the left edge) back to a logical
+/// UTF-8 byte offset in `text`.
+pub fn visual_to_logical_cursor(text: &str, base_dir: BaseDirection, visual_char_pos: usize) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let runs = resolve_bidi_runs(text, base_dir);
+    if runs.is_empty() {
+        return 0;
+    }
+    let base_rtl = (resolve_base_level(text, base_dir) & 1) == 1;
+    let total_chars: usize = runs.iter().map(|r| r.slice(text).chars().count()).sum();
+    let vpos = visual_char_pos.min(total_chars);
+
+    let mut vis_offset = 0usize;
+    for (idx, run) in runs.iter().enumerate() {
+        let slice = run.slice(text);
+        let run_chars = slice.chars().count();
+        let is_last = idx + 1 == runs.len();
+        if vpos < vis_offset + run_chars || (is_last && vpos == vis_offset + run_chars) {
+            let local_vis = vpos - vis_offset;
+            let logical_char = if run.is_rtl() {
+                run_chars.saturating_sub(local_vis)
+            } else {
+                local_vis
+            };
+            if logical_char >= run_chars {
+                return run.byte_range.end;
+            }
+            let rel = slice
+                .char_indices()
+                .nth(logical_char)
+                .map_or(slice.len(), |(o, _)| o);
+            return run.byte_range.start + rel;
+        }
+        vis_offset += run_chars;
+    }
+    if base_rtl { 0 } else { text.len() }
+}
+
+/// Shapes Arabic contextual forms + Lam-Alef ligatures on `text`, applies UAX #9 visual
+/// reordering, and maps `logical_byte` in the unshaped `text` to the exact visual char
+/// caret slot (`0..=visual.chars().count()`) in the returned visual string.
+pub fn logical_to_visual_shaped_cursor(
+    text: &str,
+    base_dir: BaseDirection,
+    logical_byte: usize,
+) -> (String, usize) {
+    if text.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut byte = logical_byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    let (shaped, offsets) = crate::arabic_shaping::shape_arabic_with_offsets(text);
+    let shaped_byte = if byte >= text.len() {
+        shaped.len()
+    } else {
+        let mut sbyte = shaped.len();
+        let mut cur = 0usize;
+        for (ch, &off) in shaped.chars().zip(offsets.iter()) {
+            if off >= byte {
+                sbyte = cur;
+                break;
+            }
+            cur += ch.len_utf8();
+        }
+        sbyte
+    };
+    let visual = visual_reorder_text(&shaped, base_dir);
+    let vpos = logical_to_visual_cursor(&shaped, base_dir, shaped_byte);
+    (visual, vpos)
+}
+
+/// UAX #9 W1–W7: Weak type resolution on an isolating run sequence.
 fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
+    // W1: NSM takes the type of the preceding char (or ON if isolate initiator/PDI, or sos at start).
+    let mut prev_w1 = sos;
+    for &idx in seq {
+        let cls = items[idx].class;
+        if cls == BidiClass::NSM {
+            let resolved = if prev_w1.is_isolate_initiator() || prev_w1 == BidiClass::PDI {
+                BidiClass::ON
+            } else {
+                prev_w1
+            };
+            items[idx].class = resolved;
+            prev_w1 = resolved;
+        } else {
+            prev_w1 = cls;
+        }
+    }
+
     // W2: Search backward from each EN until the first strong type (L, R, AL, or sos).
     // If AL is found, change EN to AN.
     let mut last_strong = sos;
@@ -700,7 +1048,7 @@ fn resolve_paired_brackets(items: &mut [CharInfo], seq: &[usize], seq_level: u8,
         if items[idx].class != BidiClass::ON {
             continue;
         }
-        let ch = items[idx].ch;
+        let ch = canonical_bracket(items[idx].ch);
         if let Some(expected_close) = opening_to_closing(ch) {
             if stack.len() >= MAX_BRACKET_STACK {
                 // Per BD16, stop scanning if the bracket stack overflows.
@@ -764,6 +1112,14 @@ fn resolve_paired_brackets(items: &mut [CharInfo], seq: &[usize], seq_level: u8,
         if let Some(dir) = resolved {
             items[seq[open_pos]].class = dir;
             items[seq[close_pos]].class = dir;
+            // N0 bullet c: any NSM immediately following a resolved bracket inherits `dir`.
+            for pos in [open_pos, close_pos] {
+                let mut k = pos + 1;
+                while k < seq.len() && items[seq[k]].orig_class == BidiClass::NSM {
+                    items[seq[k]].class = dir;
+                    k += 1;
+                }
+            }
         }
     }
 }
@@ -960,5 +1316,58 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].level, 0);
         assert_eq!(runs[0].slice("SexOS 2026!"), "SexOS 2026!");
+    }
+
+    #[test]
+    fn logical_and_visual_cursor_mapping_for_rtl_and_mixed() {
+        // Pure RTL: "أبج" (3 chars, 6 bytes)
+        let rtl = "أبج";
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 0), 3);
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 2), 2);
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 4), 1);
+        assert_eq!(logical_to_visual_cursor(rtl, BaseDirection::Rtl, 6), 0);
+
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 3), 0);
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 2), 2);
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 1), 4);
+        assert_eq!(visual_to_logical_cursor(rtl, BaseDirection::Rtl, 0), 6);
+
+        // Mixed RTL with embedded LTR number: "سعر 125 ريال"
+        let mixed = "سعر 125 ريال";
+        let ranges = visual_byte_ranges(mixed, BaseDirection::Rtl);
+        assert_eq!(ranges.len(), mixed.chars().count());
+        let vis_str: String = ranges.iter().map(|r| mixed[r.clone()].chars().next().unwrap()).collect();
+        // Digits "125" stay in LTR order inside the RTL visual string.
+        assert!(vis_str.contains("125"), "vis={vis_str}");
+
+        // Pure LTR round-trip
+        let ltr = "Hello";
+        for i in 0..=ltr.len() {
+            assert_eq!(logical_to_visual_cursor(ltr, BaseDirection::Ltr, i), i);
+            assert_eq!(visual_to_logical_cursor(ltr, BaseDirection::Ltr, i), i);
+        }
+    }
+
+    #[test]
+    fn shapes_and_reorders_arabic_with_lam_alef() {
+        // "سلام 2026" -> shaped Arabic + LTR digits reordered cleanly
+        let out = shape_and_reorder_bidi("سلام 2026", BaseDirection::Auto);
+        assert!(out.contains("2026"), "{out}");
+        // Lam-Alef ligature U+FEFC is present in visual output
+        assert!(out.contains('\u{FEFC}'), "{out:?}");
+
+        // Lam-Alef cursor mapping: "سلام" (8 bytes, 4 logical chars -> 3 shaped glyphs).
+        let salam = "سلام";
+        let (vis0, c0) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 0);
+        let (_, c2) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 2);
+        let (_, c4) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 4);
+        let (_, c6) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 6);
+        let (_, c8) = logical_to_visual_shaped_cursor(salam, BaseDirection::Rtl, 8);
+        assert_eq!(vis0.chars().count(), 3);
+        assert_eq!(c0, 3); // before س (rightmost)
+        assert_eq!(c2, 2); // before لا
+        assert_eq!(c4, 1); // inside لا ligature (maps to same glyph boundary as after لا)
+        assert_eq!(c6, 1); // before م
+        assert_eq!(c8, 0); // end of string (leftmost)
     }
 }

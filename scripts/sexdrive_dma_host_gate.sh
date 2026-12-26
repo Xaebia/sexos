@@ -12,7 +12,7 @@ start = source.index('fn block_buffer_view(')
 end = source.index('\nfn ', start + 1)
 Path(sys.argv[2]).write_text(source[start:end])
 parts = [next(line for line in source.splitlines() if line.startswith('const ' + name + ':')) for name in ('PRP_SLOT_BYTES', 'LOAN_BATCH_RUN')]
-for name in ['disk_sectors','device_sectors','place','cmd_run','loan_cmd_run','note_mdts_split','prp2_for','prp2_for_loan','block_loan','end_block_loan','nvme_wait_completion', 'give_up_if_stuck', 'stop_uncertain_io', 'prepare_bounce', 'nvme_read_into_bounce', 'readahead_invalidate', 'readahead_invalidate_all', 'readahead_try_read', 'typed_read_handoff', 'into_program', 'nvme_read_into_mapped_va', 'nvme_batch', 'nvme_batch_runs', 'batch_lease', 'batch_command', 'prp2_in_slot', 'nvme_wait_batch', 'io_qdepth', 'bounce_count', 'prp_slot_count', 'nvme_write_one_block', 'nvme_flush', 'write_guard_allows']:
+for name in ['disk_sectors','device_sectors','place','cmd_run','loan_cmd_run','note_mdts_split','prp2_for','prp2_for_loan','block_loan','end_block_loan','read_tsc','nvme_wait_completion','nvme_wait_for', 'give_up_if_stuck', 'stop_uncertain_io', 'prepare_bounce', 'nvme_read_into_bounce', 'readahead_invalidate', 'readahead_invalidate_all', 'readahead_try_read', 'typed_read_handoff', 'into_program', 'nvme_read_into_mapped_va', 'nvme_batch', 'nvme_batch_runs', 'batch_lease', 'batch_command', 'prp2_in_slot', 'nvme_wait_batch', 'io_qdepth', 'bounce_count', 'prp_slot_count', 'nvme_write_one_block', 'nvme_flush', 'write_guard_allows']:
     start = source.index('fn ' + name + '(')
     end = source.index('\nfn ', start + 1)
     parts.append(source[start:end])
@@ -64,13 +64,18 @@ assert 'let mut next: Option<sex_pdx::PdxMessage> = None;' in entry and 'loop { 
 assert 'pdx_try_listen_raw'not in s and '0..2_000_000'not in entry
 Path(sys.argv[2]).write_text('\n'.join(parts))
 abi=(Path(sys.argv[1])/'crates/sex-pdx/src/lib.rs').read_text()
-names=['BLOCK_READ','BLOCK_WRITE','BLOCK_SYNC','BLOCK_CAPACITY','BLOCK_RAW_READ','BLOCK_RAW_WRITE','BLOCK_LAYOUT','BLOCK_READ_DEVICE','BLOCK_SHUTDOWN','BLOCK_MAX_XFER','BLOCK_MAX_RUN','BLOCK_SECTOR_SIZE','BLOCK_ERR_BAD_LEN','BLOCK_ERR_NO_DEVICE','BLOCK_ERR_BAD_CMD','SLOT_BLOCK_BUFFER']
+names=['BLOCK_READ','BLOCK_WRITE','BLOCK_SYNC','BLOCK_CAPACITY','BLOCK_RAW_READ','BLOCK_RAW_WRITE','BLOCK_LAYOUT','BLOCK_READ_DEVICE','BLOCK_SHUTDOWN','BLOCK_MAX_XFER','BLOCK_MAX_RUN','BLOCK_SECTOR_SIZE','BLOCK_ERR_BAD_LEN','BLOCK_ERR_NO_DEVICE','BLOCK_ERR_BAD_CMD','SLOT_BLOCK_BUFFER','BLOCK_OK','BLOCK_SD_STATUS','BLOCK_SD_READ','BLOCK_SD_WRITE','BLOCK_SD_SYNC','BLOCK_SD_EJECT']
 constants=[]
 for name in names:
  match=re.search(r'pub const '+name+r'\s*:\s*u64\s*=\s*[^;]+;',abi)
  assert match,name
  constants.append(match.group())
-Path(sys.argv[3]).write_text('\n'.join(constants)+'\n'+(Path(sys.argv[1])/'apps/sexdrive/src/lens.rs').read_text().replace('pub ',''))
+sdhci_src=(Path(sys.argv[1])/'apps/sexdrive/src/sdhci.rs').read_text()
+sd_guard=re.search(r'pub const fn sd_block_caller_allowed[\s\S]*?\n\}',sdhci_src)
+sd_err=re.search(r'(?:#\[derive[^\]]*\]\s*)?pub enum SdhciError\s*\{[^}]*\}',sdhci_src)
+assert sd_guard and sd_err,'sdhci guard or SdhciError missing'
+sd_mod='pub mod sdhci_prod {\n'+sd_guard.group()+'\n'+sd_err.group()+'\n}'
+Path(sys.argv[3]).write_text('\n'.join(constants)+'\n'+sd_mod+'\n'+(Path(sys.argv[1])/'apps/sexdrive/src/lens.rs').read_text().replace('pub ',''))
 PY
 SEXDRIVE_SERVICE_SOURCE="$TEST_DIR/service.rs" SEXDRIVE_SERVICE_ABI_SOURCE="$TEST_DIR/service_abi.rs" rustc --edition=2021 --test "$ROOT_DIR/tests/sexdrive_service_loop.rs" -o "$TEST_DIR/service"
 "$TEST_DIR/service" --test-threads=1

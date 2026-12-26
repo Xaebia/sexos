@@ -1,7 +1,8 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! `ipp://`, `ipps://`, `http://` and `https://` addresses.
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Url {
@@ -31,11 +32,32 @@ fn parse_port(p: &str) -> Option<u16> {
     p.parse::<u16>().ok().filter(|&port| port != 0)
 }
 
+fn has_control_or_ws(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b >= 0x7F)
+}
+
+fn normalize_abs_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') || !raw.bytes().all(is_valid_path_char) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => { parts.pop()?; }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        Some(String::from("/"))
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
 impl Url {
     pub fn parse(s: &str) -> Option<Url> {
-        if s.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
-            return None;
-        }
+        if has_control_or_ws(s) { return None; }
         let (scheme, rest) = s.split_once("://")?;
         let scheme = scheme.to_ascii_lowercase();
         let default = match scheme.as_str() { "ipp" => 631, "ipps" => 631, "http" => 80, "https" => 443, _ => return None };
@@ -62,10 +84,8 @@ impl Url {
             (h, p)
         };
         let port = match port { Some(p) => parse_port(p)?, None => default };
-        if !path.starts_with('/') || !path.bytes().all(is_valid_path_char) {
-            return None;
-        }
-        Some(Url { scheme, host: host.to_string(), port, path: path.to_string() })
+        let norm_path = normalize_abs_path(path)?;
+        Some(Url { scheme, host: host.to_string(), port, path: norm_path })
     }
 
     /// Whether the transport is TLS (ipps/https): not spoken by Needle yet.
@@ -77,16 +97,26 @@ impl Url {
         format!("{h}:{}", self.port)
     }
 
-    /// A path or absolute URL from a `Location:` header, against this URL.
+    /// A path or same-origin URL from a `Location:` header, against this URL.
+    /// Rejects cross-origin redirects (SSRF), control/CRLF injection, and escaping `..` traversal.
     pub fn join(&self, location: &str) -> Option<Url> {
-        if location.is_empty() || location.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+        if location.is_empty() || has_control_or_ws(location) || location.starts_with("//") {
             return None;
         }
-        if location.contains("://") { return Url::parse(location); }
-        if location.starts_with("//") || !location.bytes().all(is_valid_path_char) {
+        if location.contains("://") {
+            let target = Url::parse(location)?;
+            if target.scheme != self.scheme
+                || !target.host.eq_ignore_ascii_case(&self.host)
+                || target.port != self.port
+            {
+                return None;
+            }
+            return Some(target);
+        }
+        if !location.bytes().all(is_valid_path_char) {
             return None;
         }
-        let path = if location.starts_with('/') {
+        let raw_path = if location.starts_with('/') {
             location.to_string()
         } else {
             let base = if self.path.starts_with('/') {
@@ -96,9 +126,7 @@ impl Url {
             };
             format!("{base}{location}")
         };
-        if !path.starts_with('/') || !path.bytes().all(is_valid_path_char) {
-            return None;
-        }
+        let path = normalize_abs_path(&raw_path)?;
         Some(Url { path, ..self.clone() })
     }
 }
@@ -123,6 +151,25 @@ mod tests {
         let e = Url::parse("http://h:9/eSCL").unwrap();
         assert_eq!(e.join("/eSCL/ScanJobs/1").unwrap().path, "/eSCL/ScanJobs/1");
         assert_eq!(e.join("http://h:9/eSCL/ScanJobs/2").unwrap().path, "/eSCL/ScanJobs/2");
+        assert_eq!(e.join("http://H:9/eSCL/ScanJobs/3").unwrap().path, "/eSCL/ScanJobs/3");
         assert!(Url::parse("ftp://x/").is_none());
+    }
+
+    #[test]
+    fn rejects_ssrf_redirects_traversal_and_crlf_injection() {
+        let base = Url::parse("http://scanner.local:80/eSCL").unwrap();
+        // Cross-origin SSRF attempts must be rejected.
+        assert!(base.join("http://127.0.0.1:8080/admin").is_none());
+        assert!(base.join("http://scanner.local:81/eSCL/ScanJobs/1").is_none());
+        assert!(base.join("https://scanner.local:80/eSCL/ScanJobs/1").is_none());
+        assert!(base.join("//127.0.0.1/eSCL/ScanJobs/1").is_none());
+        // Escaping traversal above root must be rejected; bounded dot segments normalized.
+        assert!(base.join("/eSCL/../../etc/passwd").is_none());
+        assert_eq!(base.join("/eSCL/ScanJobs/../ScanJobs/1").unwrap().path, "/eSCL/ScanJobs/1");
+        // CRLF / whitespace / NUL header injection rejected in parse & join.
+        assert!(Url::parse("ipp://printer.local:631/ipp/print\r\nEvil: 1").is_none());
+        assert!(Url::parse("ipp://printer.local\nHost: evil:631/ipp/print").is_none());
+        assert!(Url::parse("http://printer.local:80/a b").is_none());
+        assert!(base.join("/eSCL/ScanJobs/1\r\nX-Injected: yes").is_none());
     }
 }

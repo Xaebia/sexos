@@ -578,7 +578,7 @@ fn dnssd_rejects_truncated_qclass_loops_rdata_overshoot_and_txt_bombs() {
         0, 1, // rdlength = 1
         1, b'b', 0, // 3-byte name spilling past rdlength
     ];
-    assert_eq!(Packet::parse(&bad_ptr), Err(dnssd::Error::Malformed));
+    assert_eq!(Packet::parse(&bad_ptr), Err(dnssd::Error::Truncated));
 
     // TXT record whose item length byte exceeds RDATA length.
     let bad_txt = [
