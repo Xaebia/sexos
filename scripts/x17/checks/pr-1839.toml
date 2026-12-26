@@ -16,7 +16,7 @@ forbid = ['(?i)panic', 'rc6\.enable\] ok=0']
 [[step]]
 send = "hw display.intel.rc6"
 wait = 6
-expect = ['\[display\.intel\.rc6\] rc_control=0x88040000 rc6_on=1 .* residency_300ms=[1-9]']
+expect = ['\[display\.intel\.rc6\] rc_control=0x88040000 rc6_on=1 ']
 forbid = ['(?i)panic']
 
 # screen still drawn (RC6 must not disturb the display)
@@ -34,9 +34,10 @@ expect = ['\[acpi\.idle\.residency\] cores=\d+ .* pkg_c2=\d+ pkg_c3=\d+']
 forbid = ['(?i)panic']
 
 # later, idle for a minute: does the GT really sit in RC6 (residency_delta > 0, core_state=3)?
+# rc_control reads 0 while the GT sleeps (its registers are powered down): not a failure.
 # If not, the forcewake acks and rc6_ctx_base (0 = firmware set no RC6 context) say why.
 [[step]]
 send = "hw display.intel.rc6.watch"
 wait = 6
-expect = ['\[display\.intel\.rc6\.watch\] ms=\d+ rc_control=0x88040000 core_state=\d residency_delta=\d+']
+expect = ['\[display\.intel\.rc6\.watch\] ms=\d+ rc_control=0x[0-9a-f]+ core_state=\d residency_delta=[1-9]\d*']
 forbid = ['(?i)panic']

@@ -4,8 +4,8 @@
 //! gives the queue and memory: on the x17's RTX 3070 an NVK v3 session of `sexgpu-nv`
 //! (`apps/zebra`), in the tests Satin's simulated GA104.
 //!
-//! Layout. Weights, norms, activations and the f16 KV cache live in VRAM; the CPU
-//! reaches only two small host regions: the device's own (code, root tables, QMDs,
+//! Layout. Weights, norms, activations, code and the f16 KV cache live in VRAM; the CPU
+//! reaches only two small host regions: the device's own (root tables, QMDs,
 //! push words, `x` in and logits out) and a 16 MiB staging area for uploads and KV
 //! read-backs, both moved by `copy.comp`. Where the platform's drive can write memory
 //! the GPU reaches ([`Platform::direct`]), the matrices never pass the CPU: `sex-elope`
@@ -36,6 +36,8 @@ const MIN_CTX: usize = 512;
 /// Most tokens one `run` takes (they still go one pass each).
 const BATCH: usize = 64;
 const MAX_SM_COUNT: u32 = 40;
+/// VRAM for the kernels' code.
+const CODE_BYTES: u64 = 256 << 10;
 
 macro_rules! spv {
     ($n:literal) => {
@@ -57,7 +59,7 @@ pub trait Platform: Queue + Send + 'static {
     fn sysmem(&mut self, pages: u64) -> Result<Region, String>;
     /// `pages` of device memory (only the GPU reaches it).
     fn vram(&mut self, pages: u64) -> Result<Region, String>;
-    /// Pages of host memory for the device's own use (code, root tables, push words,
+    /// Pages of host memory for the device's own use (root tables, push words,
     /// `x` in, logits out) and for staging uploads.
     fn sizes(&self) -> (u64, u64) {
         (2 * 4096, 4096)
@@ -666,7 +668,7 @@ impl<P: Platform> SatinModel<P> {
                 + c.layers as u64 * (floats(c.dim) * 2 + floats(kvd) * 2 + floats(shape.heads * c.head_dim) + floats(c.head_dim) * 2)
                 + floats(c.dim) + floats(c.rope_dim / 2 + 1);
             let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
-            wbytes + small + kv + (1 << 20)
+            wbytes + small + kv + (1 << 20) + CODE_BYTES
         };
         // The longest power-of-two context that fits (VRAM pieces are 16 MiB: keep one spare).
         let room = platform.vram_bytes().saturating_sub(16 << 20);
@@ -680,6 +682,7 @@ impl<P: Platform> SatinModel<P> {
         let t = platform.now_ms();
         let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
         let vram_ms = platform.now_ms().saturating_sub(t);
+        let (region, code_va) = (Region { bytes: region.bytes - CODE_BYTES, ..region }, region.va + region.bytes - CODE_BYTES);
         let vram = Vram { region, used: 0 };
         let setup = sex_satin::push::ComputeSetup {
             local_memory: device.va + device.bytes - 0x10000,
@@ -688,6 +691,7 @@ impl<P: Platform> SatinModel<P> {
             max_sm_count: MAX_SM_COUNT,
         };
         let mut dev = Device::new(platform, device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
+        dev.add_local(code_va, CODE_BYTES).map_err(e("code memory"))?;
         let t = dev.queue.now_ms();
         let pipe = |dev: &mut Device<P>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
             let w = sex_bobbin::spirv::words_from_bytes(b).ok_or_else(|| format!("{name}: SPIR-V"))?;

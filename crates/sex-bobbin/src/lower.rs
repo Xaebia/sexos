@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 
 use crate::inline::{Funcs, Inliner, REGION_MERGE};
 use crate::abi;
+use crate::rays::{TRACE_GO, TRACE_LOAD, TRACE_STORE};
 use crate::sched;
 
 #[path = "expand.rs"]
@@ -25,7 +26,7 @@ mod expand;
 mod images;
 pub use images::{ImageKind, ImagePair, ImageSlot};
 use crate::graphics::{self, Io, Spread, Stage, HEADER_WORDS};
-use crate::sm86::{self, Fence, Pred, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
+use crate::sm86::{self, TRACE_IN, TRACE_OUT, Fence, Pred, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
 use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
 /// A virtual register: a value and which 32-bit word of it.
@@ -162,11 +163,13 @@ pub struct Options {
     /// These choices instead of Bobbin's own guess. Every one gives a kernel that
     /// computes the same bits; which is fastest only the GPU can tell (Satin's `tune`).
     pub tuning: Option<Tuning>,
+    /// Ray queries walk their scenes on the GPU's ray tracing cores.
+    pub ray_cores: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_regs: 255, tuning: None }
+        Options { max_regs: 255, tuning: None, ray_cores: false }
     }
 }
 
@@ -320,6 +323,9 @@ struct Lower {
     /// Texture and sampler pairs met so far, and the next free root-table slot.
     pairs: Vec<ImagePair>,
     next_slot: u32,
+    /// What the next trace stores, and where in `code` the last one is.
+    trace_in: [VReg; 8],
+    trace_at: Option<usize>,
 }
 
 impl Lower {
@@ -1319,7 +1325,9 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     // The count names two registers past the last one used (see `allocate`).
     let limit = opts.max_regs.clamp(16, 255) as usize - 2;
     let load_latency = opts.tuning.map_or(sched::LOAD_LATENCY, |t| t.load_latency as u32);
-    let without_rays = crate::rays::link(words)?;
+    let named = crate::rays::cores(words)?;
+    let words = named.as_deref().unwrap_or(words);
+    let without_rays = crate::rays::link(words, opts.ray_cores)?;
     let m = Module::parse(without_rays.as_deref().unwrap_or(words))?;
     let mut l = Lower {
         matrices: BTreeSet::new(),
@@ -1377,6 +1385,8 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         id_ty: BTreeMap::new(),
         pairs: Vec::new(),
         next_slot: 0,
+        trace_in: [VRZ; 8],
+        trace_at: None,
     };
     let mut entry = None;
     let mut in_fn = false;
@@ -2504,7 +2514,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (t, f) = (arg(1)?, arg(2)?);
                 let cur = l.pred;
                 let merge = l.pending_merge.take();
-                let long = |m: u32| body[at..].iter().take(l.long_if + 1).all(|(o, a)| *o != op::LABEL || a.first() != Some(&m));
+                let arms = |m: u32| body[at..].iter().take_while(move |(o, a)| *o != op::LABEL || a.first() != Some(&m));
+                // A session with the ray tracing cores is all of a warp's lanes or none.
+                let long = |m: u32| arms(m).nth(l.long_if).is_some() || arms(m).any(|i| i.0 == TRACE_GO);
                 if let Some(merge) = merge.filter(|&m| !callee && open.len() < 16 && long(m)) {
                     // The lanes of the first arm fall into it, the others jump over it, and
                     // no arm needs a predicate.
@@ -3468,6 +3480,35 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let regs: Vec<VReg> = (0..n).map(|_| (l.val(1), 0)).collect();
                 l.fvars.insert(id, regs);
                 l.vals.insert(id, Val::VarPtr { var: id, comp: ALL });
+            }
+            TRACE_STORE => {
+                let slot = l.consts.get(&arg(2)?).and_then(|s| TRACE_IN.iter().position(|t| u32::from(*t) == *s));
+                let v = l.get(arg(3)?)?;
+                let q = l.val(4);
+                for k in 0..4 {
+                    let s = l.src(Lower::comp(v, k as usize))?;
+                    l.emit(OpR::Mov { d: (q, k), s });
+                }
+                l.trace_in[slot.ok_or(Error::Shape("a slot of the ray tracing cores"))?] = (q, 0);
+            }
+            TRACE_GO => {
+                if l.pred.is_some() {
+                    return Err(Error::Shape("a trace under a condition"));
+                }
+                let first = l.cond(arg(2)?)?;
+                l.trace_at = Some(l.code.len());
+                let s = core::mem::replace(&mut l.trace_in, [VRZ; 8]);
+                l.emit(OpR::Trace { s, d: [VRZ; 6], first });
+            }
+            TRACE_LOAD => {
+                let slot = l.consts.get(&arg(2)?).and_then(|s| TRACE_OUT.iter().position(|t| u32::from(*t) == *s));
+                let bad = Error::Shape("a slot of the ray tracing cores");
+                let (slot, at) = (slot.ok_or(bad)?, l.trace_at.ok_or(bad)?);
+                let q = l.val(4);
+                if let OpR::Trace { d, .. } = &mut l.code[at].op {
+                    d[slot] = (q, 0);
+                }
+                l.vals.insert(arg(1)?, Val::Vec { n: 4, r: [0, 1, 2, 3].map(|k| (q, k)) });
             }
             op::FUNCTION_CALL => {
                 let (id, f) = (arg(1)?, arg(2)?);
@@ -4558,11 +4599,23 @@ fn live_ranges(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, 
             }
         });
     });
-    widths
+    let mut ranges: Vec<Option<(usize, usize)>> = widths
         .iter()
         .zip(&first)
         .map(|(&w, &at)| parts[at..at + w as usize].iter().flatten().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))))
-        .collect()
+        .collect();
+    // No instruction of a session with the ray tracing cores can wait for another, so
+    // what it loads may not land in what it has just stored.
+    for (i, vi) in code.iter().enumerate() {
+        if let OpR::Trace { s, .. } = vi.op {
+            for r in s.into_iter().filter(|&r| r != VRZ) {
+                if let Some((_, last)) = &mut ranges[r.0 as usize] {
+                    *last = (*last).max(i + 1);
+                }
+            }
+        }
+    }
+    ranges
 }
 
 /// How many predicates values may take: those kept for division only where it is used.
@@ -4599,7 +4652,7 @@ fn live_preds(code: &[VInstr], label_at: &BTreeMap<u32, usize>) -> Vec<Option<(u
 /// variable-latency ops (S2R, memory) post scoreboards that the next instruction waits on.
 /// A latency-table scheduler replaces this in stage V3.
 fn schedule(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
-    let mut code = crate::sched::schedule(crate::sched::reorder(code, load_latency));
+    let mut code = crate::sched::schedule(crate::sched::reorder(crate::sched::open_traces(code), load_latency));
     // CUDA's tail: a branch to itself, then NOPs to a 128-byte boundary.
     // Stall 0 with the yield bit set is not a valid encoding (nvdisasm rejects it);
     // CUDA's padding uses stall 0, yield clear.
