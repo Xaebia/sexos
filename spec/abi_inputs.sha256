@@ -162,7 +162,7 @@ cd71bd9c948d16a798c409490f9240553f9bb6392311796ef5c6c7fbcb4cd79b  kernel/src/cap
 
 b262ac3c791a968375c34cc4a38b3dcb513a447fe8bf08ab3700c66bfd6d3392  kernel/src/clock_source.rs
 
-b0ce70258de17deee7621ffaab22043ba868e15ccf4fc86e913ca17073e56eae  kernel/src/crash_log.rs
+85d9f58bbe60dd8396f63d275bd453d8477fcfcf8bf6467e75d3c6acb7874f1a  kernel/src/crash_log.rs
 
 3d4409ab3f2238999dbad3988e56cb19e66cd3fae1d78de035617ca4d0cfafe0  kernel/src/entropy_source.rs
 
