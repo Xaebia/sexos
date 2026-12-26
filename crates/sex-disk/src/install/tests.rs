@@ -671,5 +671,73 @@ fn repair_refuses_to_overwrite_currently_booted_active_slot() {
     assert!(d.0[store_range] == store_snap[..]);
 }
 
+#[test]
+fn hardened_install_guards_overflows_io_errors_and_menu_injection() {
+    struct ZeroDev(u64);
+    impl BlockDev for ZeroDev {
+        fn sectors(&self) -> u64 { self.0 }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
+            if buf.len() % SECTOR != 0 { return Err(Error::Invalid); }
+            let n = (buf.len() / SECTOR) as u64;
+            if lba.checked_add(n).is_none_or(|e| e > self.0) { return Err(Error::Invalid); }
+            buf.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> { Err(Error::Io) }
+    }
+
+    // 1. FreeSpace(Some(u64::MAX)) and near-u64::MAX must return Invalid/NoSpace without panic.
+    let mut blank = ZeroDev(4 * 1024 * 2048); // 4 GiB virtual blank disk
+    assert_eq!(plan(&mut blank, Mode::FreeSpace(Some(u64::MAX)), &seeds(11)).unwrap_err(), Error::Invalid);
+    assert_eq!(
+        plan(&mut blank, Mode::FreeSpace(Some(u64::MAX - ALIGN + 1)), &seeds(11)).unwrap_err(),
+        Error::NoSpace
+    );
+
+    // 2. aligned_inside near u64::MAX returns None without panic.
+    assert_eq!(aligned_inside(u64::MAX, u64::MAX), None);
+    assert_eq!(aligned_inside(u64::MAX - 5, u64::MAX), None);
+
+    // 3. probe_store_sexfs must not truncate upper 32 bits of a future 64-bit version into v2.
+    let store_sectors = STORE_BASE_LBA + 32;
+    let mut store_dev = MemDev(vec![0u8; store_sectors as usize * SECTOR]);
+    let sb_off = STORE_BASE_LBA as usize * SECTOR;
+    let mut sb = [0u8; SECTOR];
+    sb[0..8].copy_from_slice(&SEXFS_MAGIC_SB.to_le_bytes());
+    let future_ver = (1u64 << 32) | (SEXFS_VERSION as u64);
+    sb[8..16].copy_from_slice(&future_ver.to_le_bytes());
+    sb[16..24].copy_from_slice(&7u64.to_le_bytes());
+    let sum = sexfs_checksum(&sb[..56]);
+    sb[56..64].copy_from_slice(&sum.to_le_bytes());
+    store_dev.0[sb_off..sb_off + SECTOR].copy_from_slice(&sb);
+    assert_eq!(
+        probe_store_sexfs(&mut store_dev, Extent { first: 0, sectors: store_sectors }).unwrap(),
+        StoreHealth::TooNew { version: u32::MAX }
+    );
+
+    // 4. Menu generation drops hostile loader paths with newlines/control chars and strips `:` prefix.
+    let img_cfg = "TIMEOUT=3\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=boot:///kernel\n";
+    let slot = Guid::random([9; 16]);
+    let rendered = menu(
+        img_cfg,
+        slot,
+        &[
+            Other { name: String::from("Evil"), loader: String::from("/EFI/A.EFI\n:Injected\n    PROTOCOL=limine") },
+            Other { name: String::from("::Windows"), loader: String::from("/EFI/Microsoft/Boot/bootmgfw.efi") },
+        ],
+    )
+    .unwrap();
+    let text = core::str::from_utf8(&rendered).unwrap();
+    assert!(!text.contains(":Injected"), "injected entry leaked into menu:\n{text}");
+    assert!(text.contains("\n:Windows\n"), "leading colons should be stripped:\n{text}");
+
+    // 5. compose rejects a submenu-only config (no top-level `:` entry).
+    let submenu_only = "TIMEOUT=3\n::Submenu\n    PROTOCOL=limine\n";
+    assert_eq!(
+        compose(submenu_only, slot, &[], &crate::update::State::fresh()).unwrap_err(),
+        Error::Corrupt
+    );
+}
+
 
 

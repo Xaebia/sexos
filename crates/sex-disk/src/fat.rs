@@ -12,7 +12,7 @@
 //! New names are 8.3 short entries only (uppercase, no LFN generation). Lookups match both
 //! long (VFAT) names and short names, case-insensitively (ASCII).
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, vec, vec::Vec};
 
 use crate::{BlockDev, Error, SECTOR};
 
@@ -125,6 +125,7 @@ impl Fat {
         let first_data = reserved as u64 + num_fats as u64 * fat_size as u64 + root_dir_sectors as u64;
         if first_data >= total as u64 { return Err(Error::Corrupt); }
         let cluster_count = ((total as u64 - first_data) / spc as u64) as u32;
+        if cluster_count == 0 { return Err(Error::Corrupt); }
         let kind = if cluster_count < 4085 {
             FatKind::Fat12
         } else if cluster_count < 65525 { FatKind::Fat16 } else { FatKind::Fat32 };
@@ -191,11 +192,13 @@ impl Fat {
         if e.size == 0 { return Ok(Vec::new()); }
         let chain = self.chain(dev, e.first_cluster)?;
         let cb = self.cluster_bytes();
-        if (chain.len() as u64) < (e.size as u64).div_ceil(cb as u64) { return Err(Error::Corrupt); }
-        let mut out = vec![0u8; (e.size as usize).div_ceil(cb) * cb];
+        let need_u64 = (e.size as u64).div_ceil(cb as u64);
+        if (chain.len() as u64) < need_u64 { return Err(Error::Corrupt); }
+        let need = usize::try_from(need_u64).map_err(|_| Error::Corrupt)?;
+        let alloc_len = need.checked_mul(cb).ok_or(Error::Corrupt)?;
+        let mut out = vec![0u8; alloc_len];
         // Read runs of consecutive clusters in one transfer each (bounded by CHUNK sectors).
         let mut i = 0;
-        let need = out.len() / cb;
         while i < need {
             let mut j = i + 1;
             let max_clusters = (CHUNK / self.sectors_per_cluster as usize).max(1);
@@ -225,14 +228,22 @@ impl Fat {
         let mut bounce = vec![0u8; cb];
         let mut done = 0;
         while done < n {
-            let at = offset + done as u64;
-            let (k, within) = ((at / cb as u64) as usize, (at % cb as u64) as usize);
+            let at = offset.checked_add(done as u64).ok_or(Error::Invalid)?;
+            let k = usize::try_from(at / cb as u64).map_err(|_| Error::Corrupt)?;
+            if k >= f.chain.len() { return Err(Error::Corrupt); }
+            let within = (at % cb as u64) as usize;
             let take = (cb - within).min(n - done);
             if within == 0 && take == cb {
                 // Runs of consecutive clusters in one transfer each.
                 let mut j = k + 1;
                 let max_clusters = (CHUNK / self.sectors_per_cluster as usize).max(1);
-                while (j - k + 1) * cb <= n - done && j - k < max_clusters && f.chain[j] == f.chain[j - 1] + 1 { j += 1; }
+                while j < f.chain.len()
+                    && (j - k + 1).checked_mul(cb).is_some_and(|b| b <= n - done)
+                    && j - k < max_clusters
+                    && f.chain[j] == f.chain[j - 1] + 1
+                {
+                    j += 1;
+                }
                 let bytes = (j - k) * cb;
                 dev.read(self.cluster_lba(f.chain[k]), &mut out[done..done + bytes])?;
                 done += bytes;
@@ -310,6 +321,7 @@ impl Fat {
         let (old_chain, short) = match &existing {
             Some(it) if it.ent.is_dir => return Err(Error::Exists),
             Some(it) if it.ent.first_cluster != 0 => (self.chain(dev, it.ent.first_cluster)?, it.short),
+            Some(it) if it.ent.size != 0 => return Err(Error::Corrupt),
             Some(it) => (Vec::new(), it.short),
             None => (Vec::new(), to_short(name)?),
         };
@@ -411,21 +423,35 @@ impl Fat {
     /// The clusters of the chain starting at `first`, refusing cycles, free or bad links and
     /// out-of-range clusters.
     fn chain<D: BlockDev + ?Sized>(&self, dev: &mut D, first: u32) -> Result<Vec<u32>, Error> {
-        let mut seen = vec![0u64; (self.cluster_count as usize + 2).div_ceil(64)];
+        self.chain_bounded(dev, first, self.cluster_count as usize)
+    }
+
+    /// Walks a cluster chain up to `max_clusters` entries, using inline cycle detection for
+    /// short chains and a lazy `BTreeSet` for longer ones (never allocating a full-disk bitmap).
+    fn chain_bounded<D: BlockDev + ?Sized>(&self, dev: &mut D, first: u32, max_clusters: usize) -> Result<Vec<u32>, Error> {
         let mut out = Vec::new();
+        let mut seen_large: Option<BTreeSet<u32>> = None;
         let mut cached = u64::MAX;
         // Two sectors: a packed FAT12 entry can straddle a sector boundary.
         let mut buf = [0u8; 2 * SECTOR];
         let mut c = first;
         loop {
             if !self.valid_cluster(c) { return Err(Error::Corrupt); }
-            let (w, bit) = (c as usize / 64, 1u64 << (c % 64));
-            if seen[w] & bit != 0 { return Err(Error::Corrupt); }
-            seen[w] |= bit;
+            if out.len() >= max_clusters { return Err(Error::Corrupt); }
+            if let Some(ref mut set) = seen_large {
+                if !set.insert(c) { return Err(Error::Corrupt); }
+            } else if out.contains(&c) {
+                return Err(Error::Corrupt);
+            } else if out.len() == 64 {
+                let mut set: BTreeSet<u32> = out.iter().copied().collect();
+                set.insert(c);
+                seen_large = Some(set);
+            }
             out.push(c);
             let (sec, off) = self.entry_pos(c);
             if sec != cached {
                 let k = if self.kind == FatKind::Fat12 && sec + 1 < self.fat_size as u64 { 2 } else { 1 };
+                if k == 1 { buf[SECTOR..].fill(0); }
                 dev.read(self.fat_lba(self.read_copy(), sec), &mut buf[..k * SECTOR])?;
                 cached = sec;
             }
@@ -567,7 +593,8 @@ impl Fat {
         match loc {
             Loc::Root16 => Ok(((0..self.root_dir_sectors as u64).map(|s| self.root_dir_start as u64 + s).collect(), None)),
             Loc::Chain(c) => {
-                let chain = self.chain(dev, c)?;
+                let max_dir_clusters = (MAX_DIR_BYTES as usize).div_ceil(self.cluster_bytes());
+                let chain = self.chain_bounded(dev, c, max_dir_clusters)?;
                 let spc = self.sectors_per_cluster as u64;
                 let secs = chain.iter().flat_map(|&c| (0..spc).map(move |s| self.cluster_lba(c) + s)).collect();
                 Ok((secs, chain.last().copied()))
@@ -656,6 +683,10 @@ struct Lfn { units: Vec<u16>, expect: u8, sum: u8, active: bool }
 impl Lfn {
     fn reset(&mut self) { self.active = false; self.units.clear(); }
     fn push(&mut self, e: &[u8]) {
+        if e[0] & 0xA0 != 0 || e[12] != 0 || le16(e, 26) != 0 {
+            self.reset();
+            return;
+        }
         let ord = e[0] & 0x1F;
         if e[0] & 0x40 != 0 {
             if ord == 0 || ord > 20 { self.reset(); return; }
@@ -694,13 +725,16 @@ fn fsinfo_valid(b: &[u8]) -> bool {
 /// "NAME.EXT" from a short entry, honouring the NT lowercase flags in `case` (byte 12).
 fn short_display(s: &[u8; 11], case: u8) -> String {
     let conv = |b: u8, lower: bool| {
-        let b = if b == 0x05 { 0xE5 } else { b };
         let c = char::from(b);
         if lower { c.to_ascii_lowercase() } else { c }
     };
     let base_len = s[..8].iter().rposition(|&b| b != b' ').map_or(0, |p| p + 1);
     let ext_len = s[8..].iter().rposition(|&b| b != b' ').map_or(0, |p| p + 1);
-    let mut out: String = s[..base_len].iter().map(|&b| conv(b, case & 0x08 != 0)).collect();
+    let mut out: String = s[..base_len]
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| conv(if i == 0 && b == 0x05 { 0xE5 } else { b }, case & 0x08 != 0))
+        .collect();
     if ext_len > 0 {
         out.push('.');
         out.extend(s[8..8 + ext_len].iter().map(|&b| conv(b, case & 0x10 != 0)));
@@ -1236,4 +1270,93 @@ mod tests {
         let _ = std::fs::remove_file(&img);
     }
 
+    #[test]
+    fn hardened_fat_rejects_zero_clusters_oversized_dir_chains_and_bad_lfn() {
+        // 1. BPB with 0 data clusters (total - first_data < spc) must return Corrupt.
+        let mut zero_cc = MemDev(vec![0u8; 16 * SECTOR]);
+        zero_cc.0[0] = 0xEB;
+        zero_cc.0[1] = 0x3C;
+        zero_cc.0[2] = 0x90;
+        put16(&mut zero_cc.0, 11, 512);
+        zero_cc.0[13] = 8; // spc = 8
+        put16(&mut zero_cc.0, 14, 1); // reserved = 1
+        zero_cc.0[16] = 1; // num_fats = 1
+        put16(&mut zero_cc.0, 17, 16); // root_entries = 16 -> 1 sector
+        put16(&mut zero_cc.0, 19, 6); // total = 6 -> first_data = 1 + 1 + 1 = 3, (6-3)/8 = 0 clusters
+        zero_cc.0[21] = 0xF8;
+        put16(&mut zero_cc.0, 22, 1); // fat16_size = 1
+        zero_cc.0[510] = 0x55;
+        zero_cc.0[511] = 0xAA;
+        assert_eq!(Fat::open(&mut zero_cc).err(), Some(Error::Corrupt));
+
+        // 2. Directory cluster chain exceeding MAX_DIR_BYTES is refused instead of unbounded scan.
+        let mut d = fresh(40); // spc = 1 => max_dir_clusters = 4096
+        let fat = Fat::open(&mut d).unwrap();
+        assert_eq!(fat.sectors_per_cluster, 1);
+        let mut chain_ents: Vec<(u32, u32)> = (2..4099u32).map(|c| (c, c + 1)).collect();
+        chain_ents.push((4099, fat.eoc()));
+        fat.set_entries(&mut d, &mut chain_ents).unwrap();
+        assert_eq!(fat.list(&mut d, "/"), Err(Error::Corrupt));
+
+        // 3. read_at with truncated OpenFile chain returns Corrupt instead of panicking.
+        let mut d2 = fresh(40);
+        let fat2 = Fat::open(&mut d2).unwrap();
+        let bad_open = OpenFile { size: 4096, chain: vec![2] };
+        let mut out = [0u8; 4096];
+        assert_eq!(fat2.read_at(&mut d2, &bad_open, 0, &mut out), Err(Error::Corrupt));
+
+        // 4. Corrupt existing entry (first_cluster == 0, size != 0) rejected by write_file.
+        let root_lba = fat2.cluster_lba(fat2.root_cluster) as usize * SECTOR;
+        let bad_ent = short_entry(b"BAD     BIN", ATTR_ARCHIVE, 0, 123);
+        d2.0[root_lba + 32..root_lba + 64].copy_from_slice(&bad_ent);
+        assert_eq!(fat2.write_file(&mut d2, "/BAD.BIN", b"hello"), Err(Error::Corrupt));
+
+        // 5. Invalid LFN entry (non-zero type/cluster/reserved ord bits) ignored safely,
+        // and 0x05 -> 0xE5 only applies to byte 0 of 8.3 name.
+        let mut lfn = Lfn::default();
+        let mut bogus_lfn = [0u8; 32];
+        bogus_lfn[0] = 0x41;
+        bogus_lfn[11] = ATTR_LFN;
+        bogus_lfn[12] = 1; // invalid non-zero LFN type
+        bogus_lfn[13] = lfn_checksum(b"SHORT   TXT");
+        lfn.push(&bogus_lfn);
+        assert_eq!(lfn.take(b"SHORT   TXT"), None);
+        assert_eq!(short_display(b"\x05A\x05     TXT", 0), "\u{00e5}A\x05.TXT");
+    }
+
+    #[test]
+    fn hostile_fat_bpb_and_dir_fuzz_sweep_zero_panics() {
+        let mut seed = 0xFA73_2026_DEAD_BEEFu64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for iter in 0..512u32 {
+            let mut raw = vec![0u8; 256 * SECTOR];
+            for chunk in raw.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&next_u64().to_le_bytes());
+            }
+            if iter % 2 == 0 {
+                // Plant valid boot signatures and plausible sector/cluster fields so deep paths run.
+                raw[0] = if iter % 4 == 0 { 0xEB } else { 0xE9 };
+                put16(&mut raw, 11, 512);
+                raw[13] = 1u8 << (iter % 4);
+                put16(&mut raw, 14, 1 + (iter % 4) as u16);
+                raw[16] = 1 + (iter % 2) as u8;
+                raw[21] = 0xF8;
+                raw[510] = 0x55;
+                raw[511] = 0xAA;
+            }
+            let mut d = MemDev(raw);
+            if let Ok(f) = Fat::open(&mut d) {
+                let _ = f.list(&mut d, "/");
+                let _ = f.find(&mut d, "/A");
+                let _ = f.read_file(&mut d, "/A");
+                let _ = f.open_file(&mut d, "/A");
+                let _ = f.extent(&mut d, "/A");
+            }
+        }
+    }
 }
