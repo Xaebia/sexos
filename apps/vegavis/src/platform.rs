@@ -234,14 +234,113 @@ mod tests {
         assert_eq!(ago(1_795_945_995, 1_795_945_995 + 86_400), "Yesterday");
         assert_eq!(ago(1_700_000_000, 1_795_945_995), "14.11.2023");
     }
+    #[test]
+    fn nvk_capability_epoch_decode() {
+        assert!(decode_nvk_epoch_live(0x4b10_0000_0000_0001));
+        assert!(!decode_nvk_epoch_live(0x4b10_0000_0000_0000));
+        assert!(!decode_nvk_epoch_live(0));
+        assert!(!decode_nvk_epoch_live(u64::MAX));
+    }
 }
 
-/// Whether a model on this computer runs on its processor. On SexOS it does until
-/// Zebra drives the graphics card; a PC's Zebra may use its GPU.
-pub fn models_on_cpu() -> bool {
+/// Tag placed in the upper 16 bits of a valid `NVK_CAPABILITY_OP` reply for `NVK_CAP_SERVICE_EPOCH`.
+const NVK_CAP_EPOCH_TAG: u64 = 0x4b10_0000_0000_0000;
+const NVK_CAP_VALUE_MASK: u64 = 0x0000_ffff_ffff_ffff;
+
+pub(crate) fn decode_nvk_epoch_live(reply: u64) -> bool {
+    (reply & !NVK_CAP_VALUE_MASK) == NVK_CAP_EPOCH_TAG && (reply & NVK_CAP_VALUE_MASK) != 0
+}
+
+/// Probes SexOS's `sexgpu-nv` (PD53) service over the existing `NVK_CAPABILITY_OP`
+/// contract using synchronous `pdx_call_recv` + `sex_app::mailbox` (re-queuing any
+/// unrelated inbox messages for their owners). On non-SexOS hosts, returns `false`
+/// so host runs never falsely claim SexOS RTX hardware verification.
+pub fn probe_rtx_ready() -> bool {
     #[cfg(target_os = "hermit")]
-    return true;
-    // A PC test can say otherwise: VEGAVIS_CPU=1.
+    {
+        use sex_std::sex_app::mailbox;
+        use sex_std::sex_pdx::ipc_recv::{is_peer_restarted, pdx_call_recv};
+        use sex_std::sex_pdx::nvidia_gpu::{
+            GPU_PD, NVK_CAPABILITY_OP, NVK_CAPABILITY_VERSION, NVK_CAP_SERVICE_EPOCH, SWEEP_SLOT,
+        };
+        let mine = |m: &sex_std::sex_pdx::PdxMessage| m.type_id == 1 && m.caller_pd == GPU_PD;
+        let deadline = sex_std::sex_pdx::get_ticks().saturating_add(250);
+        let mut cur = loop {
+            match pdx_call_recv(
+                SWEEP_SLOT,
+                NVK_CAPABILITY_OP,
+                NVK_CAPABILITY_VERSION,
+                NVK_CAP_SERVICE_EPOCH,
+                0,
+            ) {
+                Ok(m) => break m,
+                Err(sex_std::sex_pdx::ERR_SERVICE_NOT_READY)
+                    if sex_std::sex_pdx::get_ticks() <= deadline =>
+                {
+                    sex_std::sex_pdx::sys_yield();
+                }
+                Err(_) => return false,
+            }
+        };
+        loop {
+            if let Some(m) = cur.take() {
+                if mine(&m) {
+                    if is_peer_restarted(&m, GPU_PD) {
+                        return false;
+                    }
+                    return decode_nvk_epoch_live(m.arg0);
+                }
+                // Re-queue unrelated inbox events (Shell input, Files/Net answers) for their owners.
+                mailbox::put(m);
+            }
+            if let Some(m) = mailbox::take(mine) {
+                if is_peer_restarted(&m, GPU_PD) {
+                    return false;
+                }
+                return decode_nvk_epoch_live(m.arg0);
+            }
+            if sex_std::sex_pdx::get_ticks() > deadline {
+                return false;
+            }
+            cur = sex_std::sex_pdx::pdx_try_listen_raw(0);
+            if cur.is_none() {
+                sex_std::sex_pdx::sys_yield();
+            }
+        }
+    }
     #[cfg(not(target_os = "hermit"))]
-    std::env::var_os("VEGAVIS_CPU").is_some()
+    {
+        false
+    }
+}
+
+/// Reads the system-wide `zebra.rtx_backend` preference (`sex_config::id::ZEBRA_RTX_BACKEND`):
+/// `0 = auto`, `1 = rtx`, `2 = cpu`.
+pub fn zebra_rtx_backend_pref() -> i32 {
+    #[cfg(target_os = "hermit")]
+    {
+        sex_std::sex_app::settings::get(sex_std::sex_app::settings::id::ZEBRA_RTX_BACKEND)
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        if std::env::var_os("VEGAVIS_CPU").is_some() { 2 } else { 0 }
+    }
+}
+
+/// Whether a model on this computer runs on its processor given the cached RTX probe
+/// state and user's `zebra_rtx` preference.
+pub fn is_local_cpu(rtx_ready: bool, prefer_rtx: bool) -> bool {
+    if !prefer_rtx {
+        return true;
+    }
+    #[cfg(target_os = "hermit")]
+    {
+        !rtx_ready
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        let _ = rtx_ready;
+        std::env::var_os("VEGAVIS_CPU").is_some()
+    }
 }
