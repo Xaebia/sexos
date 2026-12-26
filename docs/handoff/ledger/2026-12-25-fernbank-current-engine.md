@@ -17,3 +17,13 @@
   (the speed of the core the frame is on).
 
 Proof on the x17:
+
+- v661, kit fernbank-18 (Foreplay 83247d11 with its PR 774; the rev here adds one small change to how
+  the player breathes), full screen, late look off, everybody in sewn clothes: 2,400 frames in 128 s,
+  1,200 frames on the plaza in 72 s (36 to 40 ms a frame once settled), 600 at the harbour (72 ms a
+  frame, while clothes were still being made). No panic, no lane fault, every run closed.
+- Graphics memory stays level: 4,684 to 4,748 MiB over 2,400 frames, of the 6 GiB a program may have.
+  Kit fernbank-17 ran out of it after 720 to 1,170 frames.
+- In the long run a frame went from 40 to 48 to 51 ms with the processor at 100 C. Heat is the likely
+  cause, not a proven one.
+- The first start after a new version takes about 5 minutes.
