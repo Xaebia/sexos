@@ -1,0 +1,2 @@
+change = 20
+reason = "Raised. Restart/off waits (bounded, FIRMWARE_TICKS) for the ACPI service's READY so a running RTX is released (GSP unloaded, bus mastering off) before the reset, as Linux's nv_pci_shutdown does. The wait lives in the kernel's power path, which no server can hold open."
