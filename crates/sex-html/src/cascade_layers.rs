@@ -276,6 +276,34 @@ impl LayerTree {
         best
     }
 
+    /// Merges `other`'s layer hierarchy into `self` in declaration order, returning a
+    /// mapping `map[other_id.0] = merged_id` for all layers in `other`.
+    pub fn merge_from(&mut self, other: &LayerTree) -> Vec<LayerId> {
+        let mut map = vec![LayerId(0); other.nodes.len()];
+        for &root_child in &other.root_children {
+            self.merge_node_recursive(other, None, root_child, &mut map);
+        }
+        map
+    }
+
+    fn merge_node_recursive(
+        &mut self,
+        other: &LayerTree,
+        parent: Option<LayerId>,
+        other_id: LayerId,
+        map: &mut [LayerId],
+    ) {
+        let node = &other.nodes[other_id.0];
+        let my_id = match node.name.as_deref() {
+            Some(seg) => self.declare_in(parent, seg).unwrap_or_else(|| self.declare_anonymous(parent)),
+            None => self.declare_anonymous(parent),
+        };
+        map[other_id.0] = my_id;
+        for &child in &node.children {
+            self.merge_node_recursive(other, Some(my_id), child, map);
+        }
+    }
+
     fn find_child(&self, parent: Option<LayerId>, seg: &str) -> Option<LayerId> {
         let children = match parent {
             None => &self.root_children,

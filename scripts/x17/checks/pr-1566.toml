@@ -1,0 +1,53 @@
+# PR #1566 (Megawave 5 Lane N7): Valentine OAuth2/XOAUTH2, Dreamroot CalDAV, Crush CardDAV, and Aftercare Argon2id encrypted backup
+name = "pr-1566"
+about = "Sync & accounts lane: Valentine, Dreamroot Calendar, Crush Contacts, Aftercare encrypted backup, and Leeloo Keychain boot cleanly on x17 without fatal errors"
+proof = "P3"
+
+[[step]]
+send = "run +net valentine"
+wait = 8
+forbid = ['valentine\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw valentine.ready"
+wait = 6
+expect = ['\[valentine\.ready\]']
+
+[[step]]
+send = "run +net calendar"
+wait = 8
+forbid = ['calendar\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw calendar.ready"
+wait = 6
+expect = ['\[calendar\.ready\]']
+
+[[step]]
+send = "run +net crush"
+wait = 8
+forbid = ['crush\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw crush.ready"
+wait = 6
+expect = ['\[crush\.ready\]']
+
+[[step]]
+send = "run aftercare"
+wait = 8
+forbid = ['aftercare\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# ready lines land in the hw boot log, not the run reply (x17 v522)
+send = "hw aftercare.ready"
+wait = 6
+expect = ['\[aftercare\.ready\].*rng=1']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

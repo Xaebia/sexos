@@ -1,0 +1,2 @@
+change = 10
+reason = "Raised. Crossing: master 14e3a671d (Shell front-program GPU slot in init.rs, power last-end marks in hal/acpi.rs) met the mw5 rollup's compact boot-grant loop and S3 wake code. Both sides kept; the Shell front-slot grant is a separate block after the rollup's loop. No new kernel behaviour beyond what each side already had."

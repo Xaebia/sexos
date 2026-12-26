@@ -40,6 +40,7 @@ impl Pacer {
         self.running = false;
     }
     pub const fn refresh_hz(&self) -> u32 { self.refresh_hz }
+    #[cfg(test)]
     pub const fn step_us(&self) -> u64 { self.step_us }
     /// True when the next animation frame may be drawn at `now` (ms).
     pub fn due(&self, now: u64) -> bool { !self.running || now.saturating_mul(1_000) >= self.next_us }
@@ -149,6 +150,101 @@ impl FrameMeter {
     }
 }
 
+pub const MAX_PACED_OUTPUTS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct OutputSlot {
+    active: bool,
+    monitor_id: u32,
+    pacer: Pacer,
+}
+
+impl OutputSlot {
+    const EMPTY: Self = Self {
+        active: false,
+        monitor_id: 0,
+        pacer: Pacer::new(),
+    };
+}
+
+impl Copy for Pacer {}
+impl Clone for Pacer {
+    fn clone(&self) -> Self { *self }
+}
+
+/// Independent per-monitor vblank pacer (`360 Hz` eDP + `60 Hz` 4K + `144 Hz` QHD).
+pub struct MultiOutputPacer {
+    slots: [OutputSlot; MAX_PACED_OUTPUTS],
+}
+
+impl MultiOutputPacer {
+    pub const fn new() -> Self {
+        Self { slots: [OutputSlot::EMPTY; MAX_PACED_OUTPUTS] }
+    }
+
+    pub fn configure(&mut self, monitor_id: u32, mhz: u32) -> bool {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.active && s.monitor_id == monitor_id) {
+            slot.pacer.set_refresh_mhz(mhz);
+            return true;
+        }
+        if let Some(slot) = self.slots.iter_mut().find(|s| !s.active) {
+            slot.active = true;
+            slot.monitor_id = monitor_id;
+            slot.pacer = Pacer::new();
+            slot.pacer.set_refresh_mhz(mhz);
+            return true;
+        }
+        false
+    }
+
+    pub fn remove(&mut self, monitor_id: u32) -> bool {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.active && s.monitor_id == monitor_id) {
+            *slot = OutputSlot::EMPTY;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub fn active_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.active).count()
+    }
+
+    pub fn refresh_hz(&self, monitor_id: u32) -> Option<u32> {
+        self.slots
+            .iter()
+            .find(|s| s.active && s.monitor_id == monitor_id)
+            .map(|s| s.pacer.refresh_hz())
+    }
+
+    pub fn due(&self, monitor_id: u32, now_ms: u64) -> bool {
+        self.slots
+            .iter()
+            .find(|s| s.active && s.monitor_id == monitor_id)
+            .is_some_and(|s| s.pacer.due(now_ms))
+    }
+
+    pub fn presented(&mut self, monitor_id: u32, now_ms: u64) -> Option<u64> {
+        let slot = self.slots.iter_mut().find(|s| s.active && s.monitor_id == monitor_id)?;
+        slot.pacer.presented(now_ms)
+    }
+
+    #[cfg(test)]
+    pub fn stop(&mut self, monitor_id: u32) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.active && s.monitor_id == monitor_id) {
+            slot.pacer.stop();
+        }
+    }
+
+    pub fn next_wake_ms(&self, now_ms: u64) -> Option<u64> {
+        self.slots
+            .iter()
+            .filter(|s| s.active)
+            .map(|s| s.pacer.wait(now_ms))
+            .min()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +289,41 @@ mod tests {
         let mut buf = [0u16; 4];
         assert_eq!(m.recent(&mut buf), 4);
         assert_eq!(buf, [14, 16, 18, 25]);
+    }
+    #[test]
+    fn multi_output_pacer_mixed_360_60_and_144_and_25_cycle_soak() {
+        let mut mp = MultiOutputPacer::new();
+        assert!(mp.configure(0, 360_000));
+        assert!(mp.configure(0x103, 60_000));
+        assert!(mp.configure(0x104, 144_000));
+        assert_eq!(mp.refresh_hz(0), Some(360));
+        assert_eq!(mp.refresh_hz(0x103), Some(60));
+        assert_eq!(mp.refresh_hz(0x104), Some(144));
+
+        // Present all 3 at t=0ms:
+        assert_eq!(mp.presented(0, 0), None);
+        assert_eq!(mp.presented(0x103, 0), None);
+        assert_eq!(mp.presented(0x104, 0), None);
+
+        // At t=3ms: 360Hz (2.778ms) is due, 144Hz (6.945ms) & 60Hz (16.667ms) are NOT due.
+        assert!(mp.due(0, 3));
+        assert!(!mp.due(0x104, 3));
+        assert!(!mp.due(0x103, 3));
+
+        // At t=7ms: 144Hz is due, 60Hz is still NOT due.
+        assert!(mp.due(0x104, 7));
+        assert!(!mp.due(0x103, 7));
+
+        // At t=17ms: 60Hz is due.
+        assert!(mp.due(0x103, 17));
+
+        // 25x hotplug configure/remove soak: zero leaked slots.
+        for i in 0..25u32 {
+            let id = 0x200 + (i % 3);
+            assert!(mp.configure(id, 144_000));
+            assert_eq!(mp.active_count(), 4);
+            assert!(mp.remove(id));
+            assert_eq!(mp.active_count(), 3);
+        }
     }
 }

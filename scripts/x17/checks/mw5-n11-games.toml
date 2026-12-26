@@ -1,0 +1,33 @@
+# Megawave 5 Lane N11: SDL2 HID/BT gamepads, 60 fps DXVK/NVK swapchain pacing &
+# Sexport launcher discovery/confinement (upgraded-machine safe).
+name = "mw5-n11-games"
+about = "SDL2 gamepads + 60fps DXVK/Vulkan pacing + upgraded-machine Sexport launcher safety"
+proof = "P3"
+
+[[step]]
+send = "hw shell.boot.spindle"
+wait = 6
+expect = ['open=1 program=spindle|open=0 reason=running']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+# Upgraded machine without /games keeps SilkShell Spotlight & desktop clean (0 crashes).
+[[step]]
+send = "hw shell.spotlight"
+wait = 4
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexport\.fatal']
+
+# Probe sdltest Vulkan / swapchain pacing & clean teardown if installed on disk store.
+[[step]]
+send = "run sdltest"
+wait = 10
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw sdl"
+wait = 4
+forbid = ['(?i)panic', 'starved=[1-9]']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

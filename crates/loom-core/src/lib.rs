@@ -22,15 +22,18 @@ extern crate alloc;
 
 pub mod actions;
 pub mod compare;
+pub mod copy;
 pub mod date;
 pub mod dupes;
 pub mod glob;
 pub mod hash;
 pub mod journal;
+pub mod print_dialog;
 pub mod rename;
 pub mod session;
 pub mod tags;
 mod text;
+pub mod trash;
 pub mod usage;
 
 /// Where file contents come from: Loom implements it over its own file calls, tests over memory.

@@ -436,6 +436,7 @@ pub(crate) mod image_cache {
     use crate::program_cache::{budget_for_heap_elastic, ProgramCache, FIXED_HEAP_BYTES};
 
     static mut PROGRAM_CACHE: Option<ProgramCache> = None;
+    static mut PREWARMED: bool = false;
 
     fn ensure_cache() -> &'static mut ProgramCache {
         unsafe {
@@ -478,6 +479,57 @@ pub(crate) mod image_cache {
 
     pub fn get_path(path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
         ensure_cache().get_path(path, out)
+    }
+
+    pub fn warm_meta_path(path: &[u8]) -> Option<crate::program_cache::ElfWarmMeta> {
+        ensure_cache().warm_meta_path(path)
+    }
+
+    /// Pre-warms core frequently-launched `/bin/` binaries into `ProgramCache` once the
+    /// grown service arena has headroom, keeping total pre-warmed bytes <= `max_bytes / 2`.
+    pub fn prewarm_defaults<D: sexfs::Device>(fs: &mut sexfs::Fs<'static, D>, scratch: &mut [u8]) {
+        if unsafe { PREWARMED } || sex_pdx::program_memory::pressure() > 0 {
+            return;
+        }
+        unsafe { PREWARMED = true; }
+        let cache = ensure_cache();
+        let cap = cache.max_bytes() / 2;
+        if cap == 0 || scratch.is_empty() {
+            return;
+        }
+        let mut warmed = 0usize;
+        let mut total_bytes = 0usize;
+        for path in [&b"/bin/jot"[..], &b"/bin/spindle"[..], &b"/bin/climax"[..]] {
+            if cache.warm_meta_path(path).is_some() {
+                continue;
+            }
+            let Ok(st) = fs.open(path) else { continue };
+            if st.kind != sexfs::Kind::File || st.size == 0 || st.size as usize > scratch.len() {
+                continue;
+            }
+            let sz = st.size as usize;
+            if total_bytes + sz > cap {
+                continue;
+            }
+            let mut done = 0usize;
+            let mut ok = true;
+            while done < sz {
+                match fs.read(st.id, done as u64, &mut scratch[done..sz]) {
+                    Ok(0) | Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                    Ok(n) => done += n,
+                }
+            }
+            if ok && cache.put_path(path, &scratch[..sz]) {
+                warmed += 1;
+                total_bytes += sz;
+            }
+        }
+        if warmed > 0 {
+            sex_pdx::serial_record!("[files.program_cache.prewarm] entries={} bytes={}", warmed, total_bytes);
+        }
     }
 
     pub fn put_path(path: &[u8], data: &[u8]) {
@@ -1333,6 +1385,41 @@ static mut LOADED: ([u8; 32], usize) = ([0; 32], 0);
 /// The program last read came from the system: the disk program store or `/bin/NAME`,
 /// never a file elsewhere that merely has the same base name.
 static mut LOADED_SYSTEM: bool = false;
+/// Pending Sexport title ID prepared by SilkShell (`OP_LAUNCH_PREP`) for the
+/// next bound `/data/sexport` run.
+static mut PENDING_SEXPORT_TITLE: ([u8; 24], usize) = ([0; 24], 0);
+/// Sets the pending Sexport title ID for the next `/data/sexport` launch.
+pub fn set_pending_sexport_title(id: &[u8]) -> bool {
+    let Ok(s) = core::str::from_utf8(id) else { return false };
+    if id.is_empty() || id.len() > 24 || !sex_pdx::sexport_titles::valid_game_id(s) {
+        return false;
+    }
+    let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_SEXPORT_TITLE) };
+    pending.0.fill(0);
+    pending.0[..id.len()].copy_from_slice(id);
+    pending.1 = id.len();
+    true
+}
+/// Lists subdirectory names inside Files' own directory `dir` without creating
+/// anything. Returns `0` cleanly when `dir` is absent (Rule 1 safe).
+pub fn list_own_dirs(dir: &[u8], out: &mut [[u8; 64]], lens: &mut [usize]) -> usize {
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return 0 };
+    let Ok(st) = fs.open(dir) else { return 0 };
+    if st.kind != Kind::Dir { return 0; }
+    let (mut cursor, mut count, mut name) = (0u64, 0usize, [0u8; sexfs::NAME_MAX]);
+    while count < out.len() && count < lens.len() {
+        let Ok(Some((len, kind, _, after))) = fs.read_dir(st.id, cursor, &mut name) else { break };
+        cursor = after;
+        if kind == Kind::Dir && len > 0 && len <= 64 {
+            out[count][..len].copy_from_slice(&name[..len]);
+            lens[count] = len;
+            count += 1;
+        }
+    }
+    count
+}
 /// The arguments typed with the program last read.
 static mut LOADED_ARGS: ([u8; w::ARGS_MAX], usize) = ([0; w::ARGS_MAX], 0);
 /// The target of program row `k`.
@@ -1412,6 +1499,23 @@ pub fn bind(target: u32, task: u32) {
     if system && &root[..len] == b"/data/tailor" {
         if let Some(b) = bindings[index].as_mut() {
             let _ = grant_picked(b, b"/");
+        }
+    }
+    if system && &root[..len] == b"/data/sexport" {
+        if let Some(b) = bindings[index].as_mut() {
+            let _ = grant_picked(b, b"/games");
+            let _ = grant_picked(b, b"/store/games");
+            let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_SEXPORT_TITLE) };
+            if pending.1 > 0 && b.args_len == 0 {
+                let prefix = b"run ";
+                let total = prefix.len() + pending.1;
+                if total <= b.args.len() {
+                    b.args[..prefix.len()].copy_from_slice(prefix);
+                    b.args[prefix.len()..total].copy_from_slice(&pending.0[..pending.1]);
+                    b.args_len = total;
+                }
+                pending.1 = 0;
+            }
         }
     }
     let launcher = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(LOADED_LAUNCHER)) };
@@ -1606,9 +1710,20 @@ fn picker(program: Option<usize>, r: w::Request, path: &[u8], data: &mut [u8]) -
             let row = r.offset as usize;
             let Some(pick) = picks.get_mut(row).and_then(|p| p.as_mut()).filter(|p| p.ticket as u64 == r.length && p.answer == Answer::Waiting) else { return (w::NOT_FOUND, 0) };
             if path.is_empty() { pick.answer = Answer::Cancelled; sex_pdx::serial_record!("[files.pick.cancelled] row={}", row); return (w::OK, 0); }
-            // The chosen path: absolute, plain, and one the answering run itself holds.
+            // The chosen path: absolute, non-root, plain, and one the answering run itself holds.
             let abs = if path.first() == Some(&b'@') { &path[1..] } else { path };
-            if abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) { return (w::NAME, 0); }
+            if abs.len() <= 1 || abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) || abs.contains(&b'@') { return (w::NAME, 0); }
+            // Enforce mode (OpenFile = existing file, PickFolder = existing dir, SaveFile = non-dir).
+            if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+                match (pick.mode, fs.open(abs)) {
+                    (w::PICK_OPEN, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    (w::PICK_OPEN, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_FOLDER, Ok(st)) if st.kind != Kind::Dir => return (w::NOT_DIR, 0),
+                    (w::PICK_FOLDER, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_SAVE, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    _ => {}
+                }
+            }
             if let Some(k) = program {
                 let b = bindings[k].unwrap();
                 let mut out = [0u8; w::PATH_BYTES];
@@ -1669,6 +1784,82 @@ pub fn give(ticket: u64, rows: u64, hash: u64) {
     if !grant_picked(b, &path[..n]) { return refuse("full"); }
     remember_binding(t, b);
     sex_pdx::serial_record!("[files.dnd.given] from={} to={} path={}", source, target, core::str::from_utf8(&path[..n]).unwrap_or("?"));
+}
+
+static mut PORTAL_GRANT_ASM: sex_pdx::file_chooser::MultiPathAssembler =
+    sex_pdx::file_chooser::MultiPathAssembler::EMPTY;
+
+/// Buffers a `OP_FILE_CHOOSER_DATA` chunk forwarded by Shell (`caller == 3`).
+pub fn portal_data_chunk(args: [u64; 3]) {
+    unsafe {
+        let _ = (*core::ptr::addr_of_mut!(PORTAL_GRANT_ASM)).push(args);
+    }
+}
+
+/// Registers a Shell-minted `@/canonical/path` Collar portal grant on `target_pd`'s
+/// Files binding so subsequent `fs` reads/writes succeed ONLY for that chosen path.
+pub fn grant_portal_path(target_pd: u32, meta: u64, seq: u64) -> u64 {
+    use sex_pdx::file_chooser::{ChooserMode, MAX_REPLY_GRANTS};
+    let mode_u8 = (meta & 0xFF) as u8;
+    let grant_idx = ((meta >> 8) & 0xFF) as usize;
+    let seq_u32 = seq as u32;
+    let Some(mode) = ChooserMode::from_u8(mode_u8) else {
+        return w::INVALID as u64;
+    };
+    if grant_idx >= MAX_REPLY_GRANTS || seq_u32 == 0 {
+        return w::INVALID as u64;
+    }
+    let asm = unsafe { &*core::ptr::addr_of!(PORTAL_GRANT_ASM) };
+    let Some(token) = asm.slot_bytes(seq_u32, grant_idx) else {
+        return w::NOT_FOUND as u64;
+    };
+    let Some(abs) = token.strip_prefix(b"@") else {
+        return w::NAME as u64;
+    };
+    if abs.len() <= 1
+        || abs.first() != Some(&b'/')
+        || abs.split(|c| *c == b'/').any(|p| p.is_empty() || p == b".." || p == b".")
+        || abs.contains(&b' ')
+        || abs.contains(&0)
+        || abs.contains(&b'@')
+    {
+        return w::NAME as u64;
+    }
+    if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+        match (mode, fs.open(abs)) {
+            (ChooserMode::OpenFile | ChooserMode::OpenMultiple, Ok(st)) if st.kind == Kind::Dir => {
+                return w::IS_DIR as u64;
+            }
+            (ChooserMode::OpenFile | ChooserMode::OpenMultiple, Err(_)) => {
+                return w::NOT_FOUND as u64;
+            }
+            (ChooserMode::PickFolder, Ok(st)) if st.kind != Kind::Dir => {
+                return w::NOT_DIR as u64;
+            }
+            (ChooserMode::PickFolder, Err(_)) => return w::NOT_FOUND as u64,
+            (ChooserMode::SaveFile, Ok(st)) if st.kind == Kind::Dir => return w::IS_DIR as u64,
+            _ => {}
+        }
+    }
+    let Some(row) = program_index(target_pd) else {
+        return w::NOT_FOUND as u64;
+    };
+    let bindings = unsafe { &mut *core::ptr::addr_of_mut!(BINDINGS) };
+    let Some(target) = bindings[row].as_mut() else {
+        return w::NOT_FOUND as u64;
+    };
+    if !grant_picked(target, abs) {
+        return w::NO_SPACE as u64;
+    }
+    remember_binding(row, target);
+    sex_pdx::serial_record!(
+        "[files.portal.granted] row={} target={} mode={:?} path={}",
+        row,
+        target_pd,
+        mode,
+        core::str::from_utf8(abs).unwrap_or("?")
+    );
+    w::OK as u64
 }
 /// The row is running, and running the very run Shell bound: the kernel names its task.
 /// The run holds `+packages`: Spindle put it in the run's arguments for `run +pkg`, and
@@ -2356,10 +2547,18 @@ fn read_program(path: &[u8], image: &mut [u8], remember: bool) -> Program {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if matches!(state, State::Untried) { *state = bring_up(); }
     let State::Ready(fs) = state else { return Program::Absent };
+    image_cache::prewarm_defaults(fs, image);
     match image_cache::get_path(path, image) {
         Some(Ok(size)) => {
+            let meta = image_cache::warm_meta_path(path).unwrap_or_default();
             if remember { loaded(path); }
-            sex_pdx::serial_record!("[files.program.file] bytes={} cached=1", size);
+            sex_pdx::serial_record!(
+                "[files.program.file] bytes={} cached=1 pie={} phnum={} lube={:#x}",
+                size,
+                meta.is_pie as u8,
+                meta.phnum,
+                meta.lube_hash
+            );
             return Program::Loaded(size as u32);
         }
         Some(Err(())) => return Program::Failed(store::TOO_LARGE),
@@ -2667,7 +2866,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             }
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             let want = (r.length as usize).min(data.len()).min(own.len());
-            let n = fs.read(st.id, r.offset, &mut own[..want])?;
+            let mut spans = [sexfs::IoMutSpan { offset: r.offset, data: &mut own[..want] }];
+            let n = fs.read_vectored(st.id, &mut spans)?;
             data[..n].copy_from_slice(&own[..n]);
             Ok(n as u32)
         }
@@ -2680,7 +2880,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
-            Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
+            let spans = [sexfs::IoSpan { offset: r.offset, data: &own[..total] }];
+            Ok(fs.write_vectored(st.id, &spans, now)? as u32)
         }
         w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
         w::SET_TIME => { let st = fs.open_in(base, path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }

@@ -17,6 +17,7 @@ pub mod chrome;
 pub mod cow_arena;
 pub mod dialog;
 pub mod form;
+pub mod preview;
 
 /// The arrow and edit keys a dialog or menu moves with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

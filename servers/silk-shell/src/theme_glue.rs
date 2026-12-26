@@ -16,9 +16,19 @@ static mut SENT: Option<u64> = None;
 /// The theme word for `OP_DESKTOP_LOOK` from the settings the Shell holds.
 /// Unknown modes are light, as in `sex_theme::Mode::from_setting`.
 pub fn word() -> u64 {
-    let mode = match crate::config_watch::value(id::THEME) { 1 => 1, 2 => 2, _ => 0 };
-    let reduce = crate::config_watch::value(id::REDUCE_TRANSPARENCY) != 0;
+    let mode = if crate::config_watch::value(id::HIGH_CONTRAST) != 0 {
+        2
+    } else {
+        match crate::config_watch::value(id::THEME) { 1 => 1, 2 => 2, _ => 0 }
+    };
+    let reduce = crate::config_watch::value(id::REDUCE_TRANSPARENCY) != 0
+        || crate::config_watch::value(id::HIGH_CONTRAST) != 0;
     look::theme_word_reduced(mode, crate::config_watch::value(id::ACCENT) as u32 & 0xFF_FFFF, reduce)
+}
+
+/// Clamped UI font scale percentage (`75..=200`) from settings.
+pub fn font_scale_pct() -> u16 {
+    crate::config_watch::value(id::FONT_SCALE_PCT).clamp(75, 200) as u16
 }
 
 /// After a look went to Display carrying `word`: a receipt when the theme is
@@ -28,8 +38,8 @@ pub fn sent(word: u64, ok: bool) {
     if ok && *last == Some(word) { return; }
     if ok { *last = Some(word); }
     if let Ok(Some((mode, accent))) = look::decode_theme(word) {
-        sex_pdx::serial_record!("[shell.theme] mode={} accent={:06x} status={} reduce_transparency={}", look::theme_name(mode), accent,
-            if ok { "ok" } else { "owed" }, look::reduces_transparency(word) as u8);
+        sex_pdx::serial_record!("[shell.theme] mode={} accent={:06x} status={} reduce_transparency={} font_pct={}", look::theme_name(mode), accent,
+            if ok { "ok" } else { "owed" }, look::reduces_transparency(word) as u8, font_scale_pct());
     }
 }
 

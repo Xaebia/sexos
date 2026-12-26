@@ -71,7 +71,7 @@ impl Server {
         match self.view {
             View::Hidden => {}
             View::Picking { asker } => {
-                let Some(p) = s::Picker::new(w, scene.metrics.bar() as usize, scale) else { return };
+                let Some(p) = s::Picker::new(w, scene.metrics.bar_pct() as usize, scale) else { return };
                 let d = desk_theme::current();
                 fill(p.pill, d.menu);
                 let who = crate::switcher_title(asker);

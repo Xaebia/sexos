@@ -4,8 +4,10 @@ extern crate alloc;
 mod fullscreen_ui;
 #[path = "../../../src/launch.rs"]
 mod launch;
+#[allow(dead_code)]
 #[path = "../../../src/native.rs"]
 mod native;
+#[allow(dead_code)]
 #[path = "../../../src/pipeline.rs"]
 mod pipeline;
 
@@ -254,7 +256,7 @@ fn select_4k60_and_prefer_60fps_over_30fps() {
 
 #[test]
 fn frame_pacer_sub_ms_60fps_zero_drop_and_late_frame_policy() {
-    use pipeline::{FramePacer, PaceDecision};
+    use sex_scanout_pacing::{FramePacer, PaceDecision};
 
     let mut pacer = FramePacer::new(60, 1);
     assert_eq!(pacer.frame_period_us(), 16_666);
@@ -311,7 +313,7 @@ fn frame_pacer_sub_ms_60fps_zero_drop_and_late_frame_policy() {
 
 #[test]
 fn frame_ring_zero_alloc_backpressure_and_av_sync() {
-    use pipeline::FrameRing;
+    use sex_scanout_pacing::FrameRing;
 
     let mut ring = FrameRing::new(320, 180, 4).expect("preallocate 4 slots");
     assert_eq!(ring.capacity(), 4);
@@ -378,9 +380,10 @@ fn chunk_cache_sorted_binary_search_and_pipelined_prefetch() {
 
 #[test]
 fn yuv420p_and_blit_4k60_throughput_benchmark() {
-    use pipeline::{
-        blit_contained_fast, downscale_2x2_bgr0, yuv420p_downscale_2x2_to_bgr0,
-        yuv420p_to_bgr0_fast, FramePacer, FrameRing, PaceDecision,
+    use pipeline::blit_contained_fast;
+    use sex_scanout_pacing::{
+        downscale_2x2_bgr0, yuv420p_downscale_2x2_to_bgr0, yuv420p_to_bgr0_fast, FramePacer,
+        FrameRing, PaceDecision,
     };
     use std::time::Instant;
 
@@ -466,4 +469,80 @@ fn yuv420p_and_blit_4k60_throughput_benchmark() {
             "4K->1080p pipeline too slow: {fps:.1} fps ({ms_per_frame:.2} ms/frame > 16.67 ms)"
         );
     }
+}
+
+#[test]
+fn upgraded_machine_streamtube_config_loads_untouched() {
+    // Rule 1: existing 5-byte Stream Tube `settings` fixtures from prior SexOS builds
+    // must parse identically without migration.
+    let s1 = pipeline::StreamTubeSettings::parse_legacy(b"11061");
+    assert!(s1.sponsorblock);
+    assert!(s1.dearrow);
+    assert!(!s1.audio_only);
+    assert_eq!(s1.quality, 2160);
+    assert!(s1.high_resolution);
+
+    let s2 = pipeline::StreamTubeSettings::parse_legacy(b"0014");
+    assert!(!s2.sponsorblock);
+    assert!(!s2.dearrow);
+    assert!(s2.audio_only);
+    assert_eq!(s2.quality, 1080);
+    assert!(!s2.high_resolution);
+
+    let empty = pipeline::StreamTubeSettings::parse_legacy(b"");
+    assert!(!empty.sponsorblock);
+    assert!(!empty.dearrow);
+    assert!(!empty.audio_only);
+    assert_eq!(empty.quality, 1080);
+    assert!(!empty.high_resolution);
+}
+
+#[test]
+fn shared_present_gate_skips_redraw_on_skip_late_and_drop_busy() {
+    use sex_scanout_pacing::{HwDecodeBackend, PresentAction, SharedPresentGate};
+
+    let mut gate = SharedPresentGate::new(60, 1, HwDecodeBackend::SoftwareFallback);
+    let mut redraws = 0u64;
+    let mut step_draw = |wall_us: i64, late_us: i64, behind: bool, ready: bool| -> PresentAction {
+        let action = gate.evaluate_present(wall_us, late_us, behind, ready);
+        if matches!(action, PresentAction::Present) {
+            redraws += 1;
+        }
+        action
+    };
+
+    assert_eq!(step_draw(16_667, 0, false, true), PresentAction::Present);
+    assert_eq!(step_draw(33_334, 20_000, true, true), PresentAction::SkipLate);
+    assert_eq!(step_draw(50_000, 0, false, false), PresentAction::DropBusy);
+    assert_eq!(step_draw(125_000, 1_000, true, true), PresentAction::Present);
+
+    assert_eq!(redraws, 2);
+    assert_eq!(gate.pacer.telemetry.frames_presented, 2);
+    assert_eq!(gate.pacer.telemetry.frames_dropped_late, 1);
+    assert_eq!(gate.pacer.telemetry.frames_dropped_busy, 1);
+}
+
+#[test]
+fn streamtube_360hz_panel_mode_and_standalone_sw_default_preserved() {
+    use sex_scanout_pacing::{HwDecodeBackend, HwDecodeProbe, SharedPresentGate};
+
+    // Standalone Stream Tube keeps 512 KiB pieces, 48 MiB cache, 24 MiB prefetch (stutter/smear fixes).
+    assert_eq!(pipeline::STREAM_PIECE, 512 * 1024);
+    assert_eq!(pipeline::STREAM_CACHE_BYTES, 48 * 1024 * 1024);
+    assert_eq!(pipeline::STREAM_PREFETCH_BYTES, 24 * 1024 * 1024);
+
+    // Default decode backend is strictly SoftwareFallback.
+    let sw = HwDecodeProbe::default();
+    assert_eq!(sw.backend, HwDecodeBackend::SoftwareFallback);
+    assert!(!sw.hw_available);
+
+    // Active 360 Hz panel mode on x17 updates pacing period to 2,777 us (not hardcoded 60 Hz).
+    let mut gate = SharedPresentGate::with_panel_hz(0, 0, 360, sw.backend);
+    assert_eq!(gate.panel_refresh_hz(), 360);
+    assert_eq!(gate.panel_period_us(), 2_777);
+    assert_eq!(gate.pacer.frame_period_us(), 2_777);
+    let _ = gate.evaluate_present(2_777, 0, false, true);
+    let line = gate.pacer.telemetry.format_media_4k60_line("streamtube", 3840, 2160);
+    assert!(line.contains("backend=software-fallback"), "line={line}");
+    assert!(line.contains("panel_hz=360"), "line={line}");
 }

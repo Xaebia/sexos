@@ -870,109 +870,64 @@ def _compile_sex_image_harness(repo: Path, tmp: Path) -> Path:
     return bin_path
 
 
-def _compile_sex_font_raster(repo: Path, tmp: Path) -> Path:
-    src = repo / "crates" / "sex-font" / "src" / "raster.rs"
-    if not src.is_file():
-        raise BenchError(f"Missing sex-font raster source: {src}")
-    out = tmp / "libsex_font_raster.rlib"
-    _run_tool(
-        [
-            "rustc",
-            "--edition=2021",
-            "-O",
-            "-A",
-            "warnings",
-            "--crate-type=lib",
-            "--crate-name=sex_font_raster",
-            str(src),
-            "-o",
-            str(out),
-        ],
-        "rustc (sex_font_raster)",
-    )
-    return out
-
-
-def _compile_sex_textedit(repo: Path, tmp: Path) -> Path:
-    spell_src = repo / "crates" / "sex-spell" / "src" / "lib.rs"
-    text_src = repo / "crates" / "sex-textedit" / "src" / "lib.rs"
-    if not spell_src.is_file():
-        raise BenchError(f"Missing sex-spell crate entry point: {spell_src}")
-    if not text_src.is_file():
-        raise BenchError(f"Missing sex-textedit crate entry point: {text_src}")
-
-    spell_rlib = tmp / "libsex_spell.rlib"
-    # find::* and highlight::* never invoke sex_spell; opt-level=0 avoids spending
-    # ~7s optimizing the static dictionary while keeping sex_textedit at full -O.
-    _run_tool(
-        [
-            "rustc",
-            "--edition=2021",
-            "-C",
-            "opt-level=0",
-            "-A",
-            "warnings",
-            "--crate-type=lib",
-            "--crate-name=sex_spell",
-            str(spell_src),
-            "-o",
-            str(spell_rlib),
-        ],
-        "rustc (sex_spell)",
-    )
-
-    text_rlib = tmp / "libsex_textedit.rlib"
-    _run_tool(
-        [
-            "rustc",
-            "--edition=2021",
-            "-O",
-            "-A",
-            "warnings",
-            "--crate-type=lib",
-            "--crate-name=sex_textedit",
-            "--extern",
-            f"sex_spell={spell_rlib}",
-            "-L",
-            f"dependency={tmp}",
-            str(text_src),
-            "-o",
-            str(text_rlib),
-        ],
-        "rustc (sex_textedit)",
-    )
-    return text_rlib
-
-
 def _compile_font_text_harness(repo: Path, tmp: Path) -> Path:
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_font = pool.submit(_compile_sex_font_raster, repo, tmp)
-        f_text = pool.submit(_compile_sex_textedit, repo, tmp)
-        font_rlib = f_font.result()
-        text_rlib = f_text.result()
-
-    src = tmp / "font_text_harness.rs"
-    bin_path = tmp / "font_text_harness"
-    src.write_text(FONT_TEXT_HARNESS_RS, encoding="utf-8")
+    """Builds the font/text harness with cargo: sex-textedit needs sex-font (BiDi line
+    helpers), which needs ttf-parser, so plain rustc can't build it any more.
+    sex-font and sex-textedit at opt-level 3; their dependencies (sex-spell's static
+    dictionary, ttf-parser) at 0, which the measured paths never call."""
+    font_dir = repo / "crates" / "sex-font"
+    text_dir = repo / "crates" / "sex-textedit"
+    for d in (font_dir, text_dir):
+        if not (d / "Cargo.toml").is_file():
+            raise BenchError(f"Missing crate manifest: {d / 'Cargo.toml'}")
+    crate_dir = tmp / "font_text_harness"
+    src_dir = crate_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    cargo_toml = (
+        '[package]\n'
+        'name = "pgv-font-text-harness"\n'
+        'version = "0.1.0"\n'
+        'edition = "2021"\n\n'
+        '[dependencies]\n'
+        f'sex-font = {{ path = {json.dumps(str(font_dir))}, default-features = false }}\n'
+        f'sex-textedit = {{ path = {json.dumps(str(text_dir))} }}\n\n'
+        '[profile.release]\n'
+        'opt-level = 3\n'
+        'debug = false\n\n'
+        '[profile.release.package."*"]\n'
+        'opt-level = 0\n\n'
+        '[profile.release.package.sex-font]\n'
+        'opt-level = 3\n\n'
+        '[profile.release.package.sex-textedit]\n'
+        'opt-level = 3\n'
+    )
+    (crate_dir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+    (src_dir / "main.rs").write_text("use sex_font::raster as sex_font_raster;\n" + FONT_TEXT_HARNESS_RS, encoding="utf-8")
+    lockfile = repo / "Cargo.lock"
+    if lockfile.is_file():
+        shutil.copy2(lockfile, crate_dir / "Cargo.lock")
+    target_dir = tmp / "cargo_target_font_text"
+    env = dict(os.environ)
+    env["CARGO_INCREMENTAL"] = "0"
     _run_tool(
         [
-            "rustc",
-            "--edition=2021",
-            "-O",
-            "-A",
-            "warnings",
-            "--extern",
-            f"sex_font_raster={font_rlib}",
-            "--extern",
-            f"sex_textedit={text_rlib}",
-            "-L",
-            f"dependency={tmp}",
-            str(src),
-            "-o",
-            str(bin_path),
+            "cargo",
+            "build",
+            "--release",
+            "--offline",
+            "--quiet",
+            "--manifest-path",
+            str(crate_dir / "Cargo.toml"),
+            "--target-dir",
+            str(target_dir),
         ],
-        "rustc (font_text_harness)",
+        "cargo build (font/text harness)",
+        env=env,
     )
+    bin_name = "pgv-font-text-harness.exe" if os.name == "nt" else "pgv-font-text-harness"
+    bin_path = target_dir / "release" / bin_name
+    if not bin_path.is_file():
+        raise BenchError(f"Expected compiled font/text harness binary missing: {bin_path}")
     return bin_path
 
 

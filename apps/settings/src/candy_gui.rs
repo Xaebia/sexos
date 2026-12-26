@@ -28,6 +28,9 @@ use sex_theme::candy_ui::{
 };
 use sex_theme::Mode;
 
+use crate::a11y_settings::{
+    A11yConfig, A11yValidationError, ColorFilterMode, ScreenReaderVerbosity,
+};
 use crate::about::Facts as KernelFacts;
 use crate::facts;
 use crate::grants;
@@ -919,7 +922,7 @@ impl SidebarView {
             "storage" => return SidebarView::Install,
             "updates" => return SidebarView::Updates,
             "setup" => return SidebarView::About,
-            "privacy" => return SidebarView::Privacy,
+            "privacy" | "files" => return SidebarView::Privacy,
             _ => {}
         }
         KEYS.iter().find(|k| k.section() == sec).and_then(|k| panes::pane_of(k.id)).unwrap_or(SidebarView::SystemPage(idx))
@@ -1234,6 +1237,8 @@ pub enum UiAction {
     StepRow(usize, bool),
     SetGrant(usize, bool),
     ToggleAppNet(usize),
+    ToggleAppCam(usize),
+    ToggleAppMic(usize),
     ResetAppNet(usize),
     StartPassword,
     CancelPassword,
@@ -1271,6 +1276,22 @@ pub enum UiAction {
     /// Keychain card: the next kind (API key, token, password).
     KeychainKind,
     KeychainAdd,
+    /// Keychain card: generate random password or passphrase into the Value field.
+    KeychainGenerate,
+    /// Keychain card: toggle Password vs BIP-39 Passphrase mode.
+    KeychainGenMode,
+    /// Keychain card: edit the entry shown in this row.
+    KeychainEdit(usize),
+    /// Keychain card: cancel editing an existing entry.
+    KeychainCancelEdit,
+    /// Keychain card: copy live 6-digit TOTP code for this row.
+    KeychainCopyTotp(usize),
+    /// Keychain card: export encrypted JSON vault via Loom Save dialog.
+    KeychainExportJson,
+    /// Keychain card: export KDBX-compatible vault via Loom Save dialog.
+    KeychainExportKdbx,
+    /// Keychain card: import encrypted JSON / KDBX / XML vault via Loom Open dialog.
+    KeychainImportVault,
     /// Keychain card: prune the entry shown in this row.
     KeychainPrune(usize),
     RestoreRun,
@@ -1281,6 +1302,19 @@ pub enum UiAction {
     ResetCloseOverrides,
     /// Clear one remembered per-app close override bit (`0..=30`).
     ResetCloseOverride(u8),
+    /// Multi-monitor topology refresh & arrangement (`Display` pane).
+    RefreshMonitors,
+    ArrangeSecondary(u8),
+    /// USB Fingerprint & FIDO2 Security Key actions (`Privacy` pane).
+    RefreshHardwareAuth,
+    EnrollFingerprint,
+    WinkFidoKey,
+    /// Step UI font scale percentage (`FONT_SCALE_PCT`) via `A11yConfig::step_font_scale`.
+    StepA11yFontScale(i16),
+    /// Apply `A11yConfig::high_contrast_preset()` atomically.
+    ApplyA11yHighContrastPreset,
+    /// Reset accessibility settings to `A11yConfig::standard()`.
+    ResetA11yDefaults,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1329,10 +1363,17 @@ pub struct AccountState {
 
 /// A field of the Keychain card's form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyField { Name, Sites, Apps, Value }
+pub enum KeyField { Name, Sites, Apps, Value, Totp, VaultPass }
 impl KeyField {
     pub fn next(self) -> KeyField {
-        match self { KeyField::Name => KeyField::Sites, KeyField::Sites => KeyField::Apps, KeyField::Apps => KeyField::Value, KeyField::Value => KeyField::Name }
+        match self {
+            KeyField::Name => KeyField::Sites,
+            KeyField::Sites => KeyField::Apps,
+            KeyField::Apps => KeyField::Value,
+            KeyField::Value => KeyField::Totp,
+            KeyField::Totp => KeyField::Name,
+            KeyField::VaultPass => KeyField::Name,
+        }
     }
 }
 
@@ -1352,10 +1393,32 @@ impl<const N: usize> Text<N> {
 pub const KEY_KINDS: [(&str, &[u8]); 3] = [("api_key", b"API key"), ("token", b"Token"), ("password", b"Password")];
 pub const KEY_ROWS: usize = 16;
 
-/// One keychain entry as the card shows it (never its value).
+/// One keychain entry as the card shows it (never its password value; live TOTP code when configured).
 #[derive(Clone, Copy)]
-pub struct KeyRow { pub name: Text<64>, pub kind: Text<16>, pub sites: Text<96>, pub apps: Text<64>, pub last_used: u64 }
-impl KeyRow { pub const fn new() -> Self { Self { name: Text::new(), kind: Text::new(), sites: Text::new(), apps: Text::new(), last_used: 0 } } }
+pub struct KeyRow {
+    pub name: Text<64>,
+    pub kind: Text<16>,
+    pub sites: Text<96>,
+    pub apps: Text<64>,
+    pub last_used: u64,
+    pub has_totp: bool,
+    pub totp_code: Text<8>,
+    pub totp_rem: u64,
+}
+impl KeyRow {
+    pub const fn new() -> Self {
+        Self {
+            name: Text::new(),
+            kind: Text::new(),
+            sites: Text::new(),
+            apps: Text::new(),
+            last_used: 0,
+            has_totp: false,
+            totp_code: Text::new(),
+            totp_rem: 0,
+        }
+    }
+}
 
 /// Settings > Users & Accounts > Keychain (`sex_config::keychain`).
 pub struct KeychainState {
@@ -1373,7 +1436,13 @@ pub struct KeychainState {
     pub sites: Text<256>,
     pub apps: Text<128>,
     pub value: Text<512>,
+    pub totp: Text<256>,
+    pub vault_pass: Text<128>,
     pub kind: usize,
+    /// Row index currently being edited, or `None` when adding new.
+    pub editing_row: Option<usize>,
+    /// `false` = random 20-char password, `true` = 5-word BIP-39 passphrase.
+    pub gen_passphrase: bool,
     pub note: &'static [u8],
     pub note_bad: bool,
 }
@@ -1381,7 +1450,8 @@ impl KeychainState {
     pub const fn new() -> Self {
         Self {
             available: false, rows: [KeyRow::new(); KEY_ROWS], count: 0, more: 0, uses: [Text::new(); 3], uses_n: 0,
-            focus: None, name: Text::new(), sites: Text::new(), apps: Text::new(), value: Text::new(), kind: 0, note: b"", note_bad: false,
+            focus: None, name: Text::new(), sites: Text::new(), apps: Text::new(), value: Text::new(), totp: Text::new(), vault_pass: Text::new(),
+            kind: 0, editing_row: None, gen_passphrase: false, note: b"", note_bad: false,
         }
     }
     /// Takes a typed character into the focused field, if that field takes it.
@@ -1391,6 +1461,8 @@ impl KeychainState {
             Some(KeyField::Sites) if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'*' | b',' | b' ') => { self.sites.push(c.to_ascii_lowercase()); }
             Some(KeyField::Apps) if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b',' | b' ') => { self.apps.push(c.to_ascii_lowercase()); }
             Some(KeyField::Value) if (0x20..0x7F).contains(&c) => { self.value.push(c); }
+            Some(KeyField::Totp) if (0x20..0x7F).contains(&c) => { self.totp.push(c); }
+            Some(KeyField::VaultPass) if (0x20..0x7F).contains(&c) => { self.vault_pass.push(c); }
             _ => {}
         }
     }
@@ -1400,6 +1472,8 @@ impl KeychainState {
             Some(KeyField::Sites) => self.sites.pop(),
             Some(KeyField::Apps) => self.apps.pop(),
             Some(KeyField::Value) => self.value.pop(),
+            Some(KeyField::Totp) => self.totp.pop(),
+            Some(KeyField::VaultPass) => self.vault_pass.pop(),
             None => {}
         }
     }
@@ -1410,8 +1484,11 @@ impl KeychainState {
             && self.sites.bytes().iter().any(|c| c.is_ascii_alphanumeric())
             && leeloo_keychain::valid_value(self.value.bytes())
     }
-    /// Empties the form; the typed key is wiped.
-    pub fn clear_form(&mut self) { self.name.wipe(); self.sites.wipe(); self.apps.wipe(); self.value.wipe(); self.focus = None; self.kind = 0; }
+    /// Empties the form; the typed key and TOTP secret are wiped.
+    pub fn clear_form(&mut self) {
+        self.name.wipe(); self.sites.wipe(); self.apps.wipe(); self.value.wipe(); self.totp.wipe();
+        self.focus = None; self.kind = 0; self.editing_row = None;
+    }
 }
 
 /// Room for 24 words of up to 8 letters and the spaces between them.
@@ -1484,6 +1561,7 @@ pub struct Track {
     pub w: i32,
     pub min: i32,
     pub max: i32,
+    pub rtl: bool,
 }
 
 /// Where an open pop-up menu hangs.
@@ -1541,6 +1619,15 @@ pub struct GuiState {
     pub keychain: KeychainState,
     /// "Add your phone" (Wink) while its sheet is open.
     pub wink: Option<WinkSheet>,
+    pub monitor_count: u16,
+    pub monitor_vw: u16,
+    pub monitor_vh: u16,
+    pub monitor_mirror: bool,
+    pub fp_ready: bool,
+    pub fp_enrolled: u8,
+    pub fp_matched: u32,
+    pub fido_present: bool,
+    pub fido_wink: bool,
 }
 
 /// What the Wink sheet shows: the live code and how far the phone has got.
@@ -1594,6 +1681,15 @@ impl GuiState {
             account: AccountState::new(),
             keychain: KeychainState::new(),
             wink: None,
+            monitor_count: 1,
+            monitor_vw: 0,
+            monitor_vh: 0,
+            monitor_mirror: false,
+            fp_ready: false,
+            fp_enrolled: 0,
+            fp_matched: 0,
+            fido_present: false,
+            fido_wink: false,
         }
     }
 
@@ -1689,6 +1785,21 @@ impl GuiState {
         self.clear_hits();
     }
 
+    /// Mirrors hit rectangles, slider tracks, and open menu bounds horizontally
+    /// across `0..wi` to match [`Glyphs::end_mirror`].
+    pub fn mirror_rtl(&mut self, wi: i32) {
+        for hit in self.hits[..self.hit_count].iter_mut().flatten() {
+            hit.x = wi - hit.x - hit.w;
+        }
+        for track in self.tracks[..self.track_count].iter_mut().flatten() {
+            track.x = wi - track.x - track.w;
+            track.rtl = true;
+        }
+        if let Some(ref mut rect) = self.menu_rect {
+            rect.x = wi - rect.x - rect.w;
+        }
+    }
+
     /// The slider track drawn for `key` in the last frame.
     pub fn track(&self, key: u16) -> Option<Track> {
         self.tracks[..self.track_count].iter().flatten().copied().find(|t| t.key == key)
@@ -1762,13 +1873,124 @@ impl GuiState {
     }
 
     pub fn palette(&self, values: &Config) -> CandyPalette {
-        let mode = Mode::from_setting(values.value(id::THEME));
+        let mode = if values.value(id::HIGH_CONTRAST) != 0 {
+            Mode::HighContrast
+        } else {
+            Mode::from_setting(values.value(id::THEME))
+        };
         noir_palette(mode, values.value(id::ACCENT))
     }
 
     pub fn scroll_by(&mut self, delta: i32) {
         self.scroll_y = (self.scroll_y + delta).clamp(0, 2400);
     }
+}
+
+const A11Y_CONFIG_IDS: crate::a11y_settings::A11yConfigIds = crate::a11y_settings::A11yConfigIds {
+    font_scale_pct: id::FONT_SCALE_PCT,
+    cursor_scale_pct: id::CURSOR_SCALE_PCT,
+    high_contrast: id::HIGH_CONTRAST,
+    reduce_transparency: id::REDUCE_TRANSPARENCY,
+    animations: id::ANIMATIONS,
+    colour_filter: id::COLOUR_FILTER,
+    screen_reader: id::SCREEN_READER,
+    reader_verbosity: id::READER_VERBOSITY,
+    sticky_keys: id::STICKY_KEYS,
+    sticky_timeout_ms: id::STICKY_TIMEOUT_MS,
+    slow_keys: id::SLOW_KEYS,
+    slow_delay_ms: id::SLOW_DELAY_MS,
+    bounce_keys: id::BOUNCE_KEYS,
+    bounce_ms: id::BOUNCE_MS,
+};
+
+/// Maps `sex_config` values into a validated [`A11yConfig`].
+pub fn a11y_config_from(values: &Config) -> A11yConfig {
+    let cfg = A11yConfig::from_config_ids(A11Y_CONFIG_IDS, |key| values.value(key));
+    let mut round_trip = A11yConfig::standard();
+    for (k, v) in cfg.to_kv_pairs() {
+        let _ = round_trip.apply_kv(k, &v);
+    }
+    round_trip.clamped()
+}
+
+/// Converts an [`A11yConfig`] into `(key_id, value)` pairs for batch persistence.
+pub fn a11y_config_pairs(cfg: &A11yConfig) -> [(u16, i32); 14] {
+    cfg.to_config_pairs(A11Y_CONFIG_IDS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_a11y_card(
+    buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, m: &Model, pal: &CandyPalette,
+    x: i32, mut y: i32, cw: i32, top: i32, bot: i32,
+) -> i32 {
+    let start = y;
+    let cfg = a11y_config_from(&m.values);
+    draw_sans_bold(buf, w, h, g, x + 4, y, cw, 13, b"Accessibility Presets & Live Preview", pal.text);
+    y += 24;
+    let card_h = 112;
+    if y + card_h >= top - 40 && y <= bot + 40 {
+        draw_noir_card(buf, w, h, x, y, cw, card_h, 12, pal);
+        let body_px = cfg.scaled_px(14);
+        let valid_tag = match cfg.validate() {
+            Ok(()) => alloc::string::String::from("Validated"),
+            Err(errs) => match errs.first() {
+                Some(A11yValidationError::FontScaleOutOfRange(_)) => alloc::string::String::from("Font out of range"),
+                Some(A11yValidationError::CursorScaleOutOfRange(_)) => alloc::string::String::from("Cursor out of range"),
+                Some(A11yValidationError::StickyTimeoutOutOfRange(_)) => alloc::string::String::from("Sticky timeout out of range"),
+                Some(A11yValidationError::SlowKeysDelayOutOfRange(_)) => alloc::string::String::from("Slow delay out of range"),
+                Some(A11yValidationError::BounceKeysDebounceOutOfRange(_)) => alloc::string::String::from("Bounce window out of range"),
+                None => alloc::string::String::from("Clamped"),
+            },
+        };
+        let summary = alloc::format!(
+            "Body 14px -> {}px ({}%)  |  Cursor {}%  |  Whisper: {}  |  {}",
+            body_px,
+            cfg.font_scale_pct,
+            cfg.cursor_scale_pct,
+            cfg.screen_reader.label(),
+            valid_tag
+        );
+        draw_sans(buf, w, h, g, x + 16, y + 14, cw - 32, summary.as_bytes(), pal.text);
+
+        let filter_note = alloc::format!(
+            "Colour filter: {} ({})  |  High contrast: {}",
+            cfg.color_filter.label(),
+            if cfg.color_filter.is_active() { "active" } else { "off" },
+            if cfg.high_contrast { "ON" } else { "off" }
+        );
+        draw_sans_sm(buf, w, h, g, x + 16, y + 36, cw - 120, filter_note.as_bytes(), pal.text_dim);
+
+        // Live color filter preview swatches (R, G, B transformed via ColorFilterMode::apply_rgb).
+        for (idx, (sr, sg, sb)) in [(225u8, 29u8, 72u8), (16, 185, 129), (56, 189, 248)].iter().enumerate() {
+            let (r, gr, b) = cfg.color_filter.apply_rgb(*sr, *sg, *sb);
+            let rgb = ((r as u32) << 16) | ((gr as u32) << 8) | (b as u32);
+            fill_rounded_rect(buf, w, h, x + cw - 82 + idx as i32 * 22, y + 33, 16, 16, 4, rgb);
+        }
+
+        let by = y + 66;
+        let dec_act = UiAction::StepA11yFontScale(-10);
+        draw_candy_button(buf, w, h, x + 16, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(dec_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 28, by + 7, 28, 12, b"A-", pal.text);
+        gui.push_hit(x + 16, by, 44, 28, dec_act);
+
+        let inc_act = UiAction::StepA11yFontScale(10);
+        draw_candy_button(buf, w, h, x + 68, by, 44, 28, 7, ButtonStyle::Normal, gui.btn_state(inc_act), pal);
+        draw_sans_bold(buf, w, h, g, x + 78, by + 7, 28, 12, b"A+", pal.text);
+        gui.push_hit(x + 68, by, 44, 28, inc_act);
+
+        let hc_act = UiAction::ApplyA11yHighContrastPreset;
+        let hc_style = if cfg.high_contrast { ButtonStyle::Primary } else { ButtonStyle::Normal };
+        draw_candy_button(buf, w, h, x + 124, by, 164, 28, 7, hc_style, gui.btn_state(hc_act), pal);
+        draw_sans(buf, w, h, g, x + 136, by + 6, 140, b"High Contrast Preset", button_text_color(hc_style, pal));
+        gui.push_hit(x + 124, by, 164, 28, hc_act);
+
+        let std_act = UiAction::ResetA11yDefaults;
+        draw_candy_button(buf, w, h, x + 298, by, 136, 28, 7, ButtonStyle::Normal, gui.btn_state(std_act), pal);
+        draw_sans(buf, w, h, g, x + 310, by + 6, 112, b"Standard Defaults", pal.text);
+        gui.push_hit(x + 298, by, 136, 28, std_act);
+    }
+    y += card_h + 24;
+    y - start
 }
 
 /// Renders the remembered per-app Close-to-Tray / Quit overrides card under Apps & Notifications.
@@ -1862,7 +2084,14 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         return;
     }
     gui.clear_hits();
-    follow_language(m.values.value(id::LANGUAGE));
+    let lang_val = m.values.value(id::LANGUAGE);
+    follow_language(lang_val);
+    let rtl = sex_l10n::LANGUAGES
+        .get(lang_val.max(0) as usize)
+        .is_some_and(|l| l.direction == sex_l10n::Direction::Rtl);
+    if rtl {
+        g.begin_mirror();
+    }
     let pal = gui.palette(&m.values);
     let (wi, hi) = (w as i32, h as i32);
 
@@ -1991,6 +2220,10 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         let mut used = panes::render_groups(buf, w, h, g, gui, m, &pal, cx, content_y, cw, groups, body_top, body_bottom);
         if gui.view == SidebarView::Apps {
             used += render_close_overrides_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
+        } else if gui.view == SidebarView::Display {
+            used += render_monitors_card(buf, w, h, g, gui, &pal, cx, content_y + used, cw);
+        } else if gui.view == SidebarView::Accessibility {
+            used += render_a11y_card(buf, w, h, g, gui, m, &pal, cx, content_y + used, cw, body_top, body_bottom);
         }
         used
     } else {
@@ -2030,13 +2263,6 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
         gui.push_hit(reset_x, btn_y, reset_w, btn_h, UiAction::ResetDefaults);
     }
 
-    if let Some(ref entry) = m.entry {
-        render_password_modal(buf, w, h, g, gui, entry, m, &pal);
-    }
-    if gui.wink.is_some() {
-        render_wink_sheet(buf, w, h, g, gui, &pal);
-    }
-
     // Status line: what the last change did.
     let status_y = hi - STATUS_H;
     fill_solid(buf, w, h, SIDEBAR_W + 1, status_y, wi - SIDEBAR_W - 1, STATUS_H, pal.bg);
@@ -2045,6 +2271,16 @@ pub fn render_gui(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     }
 
     panes::render_menu(buf, w, h, g, gui, m, &pal);
+    if rtl {
+        g.end_mirror(buf, w, h, 0, wi);
+        gui.mirror_rtl(wi);
+    }
+    if let Some(ref entry) = m.entry {
+        render_password_modal(buf, w, h, g, gui, entry, m, &pal);
+    }
+    if gui.wink.is_some() {
+        render_wink_sheet(buf, w, h, g, gui, &pal);
+    }
 }
 
 /// Helper: draws a setting label + description + toggle switch inside a card row.
@@ -2313,6 +2549,16 @@ fn render_privacy(
     draw_segmented(buf, w, h, g, gui, pal, x + 150, y + 74, cw - 164, &[b"Ask", b"Deny", b"Allow"], mic_v, |i| UiAction::SetSettingValue(id::FIRST_RUN_MICROPHONE, i as i32));
     y += 130;
 
+    // Content Search Indexing & Trash Auto-Empty (files.content_index / files.trash_auto_empty_days).
+    draw_noir_card(buf, w, h, x, y, cw, 118, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Search Index & Trash", pal.text);
+    let idx_v = if m.values.flag(id::CONTENT_INDEX) { 1usize } else { 0usize };
+    let trash_v = if m.values.value(id::TRASH_AUTO_EMPTY_DAYS) > 0 { 1usize } else { 0usize };
+    draw_sans(buf, w, h, g, x + 14, y + 40, 170, b"Home content indexing", pal.text);
+    draw_segmented(buf, w, h, g, gui, pal, x + 190, y + 34, cw - 204, &[b"Off", b"On"], idx_v, |i| UiAction::SetSettingValue(id::CONTENT_INDEX, i as i32));
+    draw_sans(buf, w, h, g, x + 14, y + 80, 170, b"Auto-empty Trash", pal.text);
+    draw_segmented(buf, w, h, g, gui, pal, x + 190, y + 74, cw - 204, &[b"Off (Never)", b"30 Days"], trash_v, |i| UiAction::SetSettingValue(id::TRASH_AUTO_EMPTY_DAYS, if i == 0 { 0 } else { 30 }));
+    y += 130;
     // Opt-in Crash Telemetry Card (strictly OFF by default).
     let telemetry_on = m.values.value(id::TELEMETRY_OPT_IN) != 0;
     draw_noir_card(buf, w, h, x, y, cw, 48, 10, pal);
@@ -2410,10 +2656,26 @@ fn render_privacy(
         draw_sans_bold(buf, w, h, g, x + 174, ry + 12, 86, 11, st_lbl, st_fg);
 
         let toggle_act = UiAction::ToggleAppNet(i);
-        let has_override = net_override.is_some();
+        let has_media = matches!(bin, "kaleidoscope" | "web" | "cabaret");
+        let has_override = net_override.is_some()
+            || (has_media && (gui.app_perms.override_of(bin).and_then(|e| e.cam).is_some() || gui.app_perms.override_of(bin).and_then(|e| e.mic).is_some()));
         let toggle_w = 96;
         let reset_w = 56;
-        let tx = if has_override { x + cw - toggle_w - reset_w - 20 } else { x + cw - toggle_w - 14 };
+        let media_w = if has_media { 98 } else { 0 };
+        let tx = x + cw - toggle_w - (if has_override { reset_w + 6 } else { 0 }) - media_w - 14;
+        if has_media {
+            let cam_on = gui.app_perms.effective_cam(bin);
+            let mic_on = gui.app_perms.effective_mic(bin);
+            let cam_act = UiAction::ToggleAppCam(i);
+            let mic_act = UiAction::ToggleAppMic(i);
+            let cx = tx - 98;
+            draw_candy_button(buf, w, h, cx, ry + 8, 44, 22, 6, if cam_on { ButtonStyle::Active } else { ButtonStyle::Danger }, gui.btn_state(cam_act), pal);
+            draw_sans_sm(buf, w, h, g, cx + 8, ry + 12, 30, b"Cam", pal.text);
+            gui.push_hit(cx, ry + 6, 44, 26, cam_act);
+            draw_candy_button(buf, w, h, cx + 48, ry + 8, 44, 22, 6, if mic_on { ButtonStyle::Active } else { ButtonStyle::Danger }, gui.btn_state(mic_act), pal);
+            draw_sans_sm(buf, w, h, g, cx + 58, ry + 12, 30, b"Mic", pal.text);
+            gui.push_hit(cx + 48, ry + 6, 44, 26, mic_act);
+        }
         let (btn_style, btn_lbl): (ButtonStyle, &[u8]) = if eff_net {
             (ButtonStyle::Active, b"Disable +net")
         } else {
@@ -2432,7 +2694,107 @@ fn render_privacy(
         }
     }
     y += perm_card_h + 12;
+
+    // Hardware Biometrics (Fingerprint) & FIDO2 CTAP2 Security Key card.
+    let auth_h = 128;
+    draw_noir_card(buf, w, h, x, y, cw, auth_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 120, 13, b"Hardware Biometrics & Security Keys", pal.text);
+    let ref_act = UiAction::RefreshHardwareAuth;
+    draw_candy_button(buf, w, h, x + cw - 86, y + 8, 72, 22, 6, ButtonStyle::Normal, gui.btn_state(ref_act), pal);
+    draw_sans_sm(buf, w, h, g, x + cw - 74, y + 12, 54, b"Refresh", pal.text);
+    gui.push_hit(x + cw - 86, y + 8, 72, 22, ref_act);
+
+    let fp_row_y = y + 40;
+    let mut fp_line = [0u8; 64];
+    let fp_len = {
+        let mut idx = 0usize;
+        let msg: &[u8] = if gui.fp_ready { b"Fingerprint sensor ready" } else { b"No USB fingerprint sensor" };
+        let n = msg.len().min(fp_line.len());
+        fp_line[..n].copy_from_slice(&msg[..n]);
+        idx += n;
+        if gui.fp_ready {
+            let suffix = b" (enrolled: ";
+            let k = suffix.len().min(fp_line.len() - idx);
+            fp_line[idx..idx + k].copy_from_slice(&suffix[..k]);
+            idx += k;
+            if idx < fp_line.len() {
+                fp_line[idx] = b'0' + (gui.fp_enrolled % 10);
+                idx += 1;
+            }
+            if idx < fp_line.len() {
+                fp_line[idx] = b')';
+                idx += 1;
+            }
+        }
+        idx
+    };
+    draw_sans(buf, w, h, g, x + 14, fp_row_y + 4, cw - 160, &fp_line[..fp_len], pal.text);
+    let enroll_act = UiAction::EnrollFingerprint;
+    draw_candy_button(
+        buf, w, h, x + cw - 134, fp_row_y, 120, 26, 6,
+        if gui.fp_ready { ButtonStyle::Active } else { ButtonStyle::Normal },
+        gui.btn_state(enroll_act), pal,
+    );
+    draw_sans_sm(buf, w, h, g, x + cw - 122, fp_row_y + 6, 100, b"Enroll Finger", pal.text);
+    gui.push_hit(x + cw - 134, fp_row_y, 120, 26, enroll_act);
+
+    let fido_row_y = y + 82;
+    let fido_msg: &[u8] = if gui.fido_present { b"FIDO2 CTAP2 security key attached" } else { b"No FIDO2 security key attached" };
+    draw_sans(buf, w, h, g, x + 14, fido_row_y + 4, cw - 160, fido_msg, pal.text);
+    let wink_act = UiAction::WinkFidoKey;
+    draw_candy_button(
+        buf, w, h, x + cw - 134, fido_row_y, 120, 26, 6,
+        if gui.fido_present && gui.fido_wink { ButtonStyle::Active } else { ButtonStyle::Normal },
+        gui.btn_state(wink_act), pal,
+    );
+    draw_sans_sm(buf, w, h, g, x + cw - 118, fido_row_y + 6, 96, b"Wink Key", pal.text);
+    gui.push_hit(x + cw - 134, fido_row_y, 120, 26, wink_act);
+
+    y += auth_h + 12;
     y - start_y
+}
+
+fn render_monitors_card(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    g: &mut Glyphs,
+    gui: &mut GuiState,
+    pal: &CandyPalette,
+    x: i32,
+    y: i32,
+    cw: i32,
+) -> i32 {
+    let card_h = 104;
+    draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
+    draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 110, 13, b"Multi-Monitor Arrangement", pal.text);
+    let ref_act = UiAction::RefreshMonitors;
+    draw_candy_button(buf, w, h, x + cw - 86, y + 8, 72, 22, 6, ButtonStyle::Normal, gui.btn_state(ref_act), pal);
+    draw_sans_sm(buf, w, h, g, x + cw - 74, y + 12, 54, b"Refresh", pal.text);
+    gui.push_hit(x + cw - 86, y + 8, 72, 22, ref_act);
+
+    let sub: &[u8] = if gui.monitor_count > 1 {
+        b"Multiple displays connected: choose Extended or Mirror layout"
+    } else {
+        b"Connect an external USB-C/DisplayPort/HDMI monitor to extend"
+    };
+    draw_sans_sm(buf, w, h, g, x + 14, y + 32, cw - 28, sub, pal.text_dim);
+
+    let by = y + 60;
+    let btns: [(&[u8], u8); 3] = [(b"Extend Right", 1), (b"Extend Left", 0), (b"Mirror", 4)];
+    for (idx, (lbl, kind)) in btns.iter().enumerate() {
+        let bx = x + 14 + idx as i32 * 116;
+        let act = UiAction::ArrangeSecondary(*kind);
+        let style = if (*kind == 4 && gui.monitor_mirror) || (*kind == 1 && !gui.monitor_mirror && gui.monitor_count > 1) {
+            ButtonStyle::Active
+        } else {
+            ButtonStyle::Normal
+        };
+        draw_candy_button(buf, w, h, bx, by, 108, 28, 7, style, gui.btn_state(act), pal);
+        draw_sans_sm(buf, w, h, g, bx + 12, by + 7, 90, lbl, pal.text);
+        gui.push_hit(bx, by, 108, 28, act);
+    }
+    card_h + 12
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3606,11 +3968,18 @@ fn draw_key_input(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
     fill_rounded_rect(buf, w, h, x, y, iw, 26, 6, rim);
     fill_rounded_rect(buf, w, h, x + 1, y + 1, iw - 2, 24, 5, pal.control);
     let k = &gui.keychain;
-    let value = match field { KeyField::Name => k.name.bytes(), KeyField::Sites => k.sites.bytes(), KeyField::Apps => k.apps.bytes(), KeyField::Value => k.value.bytes() };
+    let value = match field {
+        KeyField::Name => k.name.bytes(),
+        KeyField::Sites => k.sites.bytes(),
+        KeyField::Apps => k.apps.bytes(),
+        KeyField::Value => k.value.bytes(),
+        KeyField::Totp => k.totp.bytes(),
+        KeyField::VaultPass => k.vault_pass.bytes(),
+    };
     let inner = iw - 20;
     if value.is_empty() && !focused {
         draw_sans(buf, w, h, g, x + 10, y + 5, inner, placeholder, pal.text_dim);
-    } else if field == KeyField::Value {
+    } else if matches!(field, KeyField::Value | KeyField::Totp | KeyField::VaultPass) {
         let dots = value.len().min((inner / 10).max(1) as usize);
         for i in 0..dots { fill_rounded_rect(buf, w, h, x + 10 + i as i32 * 10, y + 11, 5, 5, 2, pal.text); }
         if focused { fill_solid(buf, w, h, x + 12 + dots as i32 * 10, y + 6, 1, 15, pal.accent); }
@@ -3628,14 +3997,19 @@ fn draw_key_input(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut
 /// pruning them, and their latest uses.
 #[allow(clippy::too_many_arguments)]
 fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mut GuiState, pal: &CandyPalette, x: i32, y: i32, cw: i32) -> i32 {
-    let rows_h = if gui.keychain.count == 0 { 30 } else { gui.keychain.count as i32 * 46 + if gui.keychain.more > 0 { 20 } else { 0 } };
+    let mut rows_h = if gui.keychain.count == 0 { 30 } else { 0 };
+    for i in 0..gui.keychain.count {
+        rows_h += if gui.keychain.rows[i].has_totp { 68 } else { 46 };
+    }
+    if gui.keychain.count > 0 && gui.keychain.more > 0 { rows_h += 20; }
     let uses_h = if gui.keychain.uses_n > 0 { 24 + gui.keychain.uses_n as i32 * 18 } else { 0 };
     let note_h = if gui.keychain.note.is_empty() { 0 } else { 22 };
-    let card_h = 36 + 24 + rows_h + 10 + 26 + 4 * 34 + 40 + note_h + uses_h + 6;
+    let vault_h = 14 + 24 + 34 + 34;
+    let card_h = 36 + 24 + rows_h + 10 + 26 + 5 * 34 + 40 + vault_h + note_h + uses_h + 8;
     draw_noir_card(buf, w, h, x, y, cw, card_h, 10, pal);
     draw_sans_bold(buf, w, h, g, x + 14, y + 10, cw - 28, 13, b"Keychain \xE2\x80\xA2 Leeloo Multipass", pal.text);
     let mut ry = y + 36;
-    let intro: &[u8] = if gui.keychain.available { b"Keys and passwords your apps use without ever seeing them." } else { b"The keychain is not available right now." };
+    let intro: &[u8] = if gui.keychain.available { b"Keys, passwords, 2FA TOTP codes, and encrypted vaults." } else { b"The keychain is not available right now." };
     draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, intro, if gui.keychain.available { pal.text_dim } else { pal.accent });
     ry += 24;
 
@@ -3645,8 +4019,9 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     }
     for i in 0..gui.keychain.count {
         let r = gui.keychain.rows[i];
-        fill_rounded_rect(buf, w, h, x + 14, ry, cw - 28, 40, 7, pal.well);
-        draw_sans(buf, w, h, g, x + 24, ry + 4, cw - 160, r.name.bytes(), pal.text);
+        let row_box_h = if r.has_totp { 62 } else { 40 };
+        fill_rounded_rect(buf, w, h, x + 14, ry, cw - 28, row_box_h, 7, pal.well);
+        draw_sans(buf, w, h, g, x + 24, ry + 4, cw - 230, r.name.bytes(), pal.text);
         let mut line = Text::<200>::new();
         let label = KEY_KINDS.iter().find(|k| k.0.as_bytes() == r.kind.bytes()).map_or(r.kind.bytes(), |k| k.1);
         for b in label { line.push(*b); }
@@ -3654,12 +4029,33 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
         for b in r.sites.bytes() { line.push(*b); }
         for b in b" \xE2\x80\xA2 for " { line.push(*b); }
         for b in if r.apps.n == 0 { &b"no apps yet"[..] } else { r.apps.bytes() } { line.push(*b); }
-        draw_sans_sm(buf, w, h, g, x + 24, ry + 22, cw - 160, line.bytes(), pal.text_dim);
+        draw_sans_sm(buf, w, h, g, x + 24, ry + 22, cw - 230, line.bytes(), pal.text_dim);
+        let edit_act = UiAction::KeychainEdit(i);
+        draw_candy_button(buf, w, h, x + cw - 186, ry + 7, 68, 26, 7, ButtonStyle::Normal, gui.btn_state(edit_act), pal);
+        draw_sans_bold(buf, w, h, g, x + cw - 168, ry + 13, 40, 11, b"Edit", button_text_color(ButtonStyle::Normal, pal));
+        gui.push_hit(x + cw - 186, ry + 7, 68, 26, edit_act);
+
         let act = UiAction::KeychainPrune(i);
         draw_candy_button(buf, w, h, x + cw - 110, ry + 7, 86, 26, 7, ButtonStyle::Normal, gui.btn_state(act), pal);
         draw_sans_bold(buf, w, h, g, x + cw - 94, ry + 13, 70, 11, b"Prune", button_text_color(ButtonStyle::Normal, pal));
         gui.push_hit(x + cw - 110, ry + 7, 86, 26, act);
-        ry += 46;
+
+        if r.has_totp {
+            let mut tline = Text::<64>::new();
+            for b in b"2FA TOTP: " { tline.push(*b); }
+            for b in r.totp_code.bytes() { tline.push(*b); }
+            for b in b" (" { tline.push(*b); }
+            let mut rem = r.totp_rem;
+            if rem >= 10 { tline.push(b'0' + (rem / 10) as u8); rem %= 10; }
+            tline.push(b'0' + rem as u8);
+            for b in b"s)" { tline.push(*b); }
+            draw_sans_bold(buf, w, h, g, x + 24, ry + 41, cw - 230, 11, tline.bytes(), pal.mint);
+            let cact = UiAction::KeychainCopyTotp(i);
+            draw_candy_button(buf, w, h, x + cw - 110, ry + 36, 86, 22, 6, ButtonStyle::Normal, gui.btn_state(cact), pal);
+            draw_sans_bold(buf, w, h, g, x + cw - 98, ry + 41, 66, 10, b"Copy 2FA", button_text_color(ButtonStyle::Normal, pal));
+            gui.push_hit(x + cw - 110, ry + 36, 86, 22, cact);
+        }
+        ry += row_box_h + 6;
     }
     if gui.keychain.more > 0 {
         draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, b"More keys are kept than fit here.", pal.text_dim);
@@ -3668,8 +4064,8 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
     ry += 10;
 
-    // Add a key: every field the entry needs, the key itself masked.
-    draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, b"Add a key", pal.text);
+    let form_title: &[u8] = if gui.keychain.editing_row.is_some() { b"Edit key" } else { b"Add a key" };
+    draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, form_title, pal.text);
     ry += 26;
     let label_w = 64;
     let fx = x + 14 + label_w;
@@ -3686,19 +4082,71 @@ fn render_keychain(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Sites, b"api.nexusmods.com, *.example.com");
     ry += 34;
     draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Apps", pal.text_dim);
-    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Apps, b"sexport, vegavis");
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Apps, b"web, valentine, vegavis");
     ry += 34;
     draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Key", pal.text_dim);
-    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Value, b"Paste or type the key");
+    let mode_w = 88;
+    let gen_w = 84;
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw - mode_w - gen_w - 12, KeyField::Value, b"Paste, type, or Generate");
+    let mact = UiAction::KeychainGenMode;
+    draw_candy_button(buf, w, h, fx + fw - mode_w - gen_w - 6, ry, mode_w, 26, 7, ButtonStyle::Normal, gui.btn_state(mact), pal);
+    let mode_lbl: &[u8] = if gui.keychain.gen_passphrase { b"5 Words" } else { b"Pass 20" };
+    draw_sans_bold(buf, w, h, g, fx + fw - mode_w - gen_w + 6, ry + 6, mode_w - 18, 11, mode_lbl, button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + fw - mode_w - gen_w - 6, ry, mode_w, 26, mact);
+    let gact = UiAction::KeychainGenerate;
+    draw_candy_button(buf, w, h, fx + fw - gen_w, ry, gen_w, 26, 7, ButtonStyle::Normal, gui.btn_state(gact), pal);
+    draw_sans_bold(buf, w, h, g, fx + fw - gen_w + 10, ry + 6, gen_w - 16, 11, b"Generate", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + fw - gen_w, ry, gen_w, 26, gact);
     ry += 34;
+
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"2FA", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::Totp, b"Optional TOTP base32 secret or otpauth:// URI");
+    ry += 34;
+
     let ready = gui.keychain.available && gui.keychain.ready();
     let add = UiAction::KeychainAdd;
     let style = if ready { ButtonStyle::Primary } else { ButtonStyle::Disabled };
-    draw_sans_sm(buf, w, h, g, x + 14, ry + 10, cw - 200, b"Only the sites listed ever receive it.", pal.text_dim);
+    let val_str = core::str::from_utf8(gui.keychain.value.bytes()).unwrap_or("");
+    let strength_msg: &[u8] = if val_str.is_empty() {
+        b"Only the sites listed ever receive it."
+    } else {
+        crate::password_manager::strength_label(crate::password_manager::estimate_entropy_bits(val_str))
+    };
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 10, cw - 280, strength_msg, pal.text_dim);
+    if gui.keychain.editing_row.is_some() {
+        let cancel_act = UiAction::KeychainCancelEdit;
+        draw_candy_button(buf, w, h, x + cw - 254, ry + 4, 80, 26, 7, ButtonStyle::Normal, gui.btn_state(cancel_act), pal);
+        draw_sans_bold(buf, w, h, g, x + cw - 238, ry + 10, 56, 11, b"Cancel", button_text_color(ButtonStyle::Normal, pal));
+        gui.push_hit(x + cw - 254, ry + 4, 80, 26, cancel_act);
+    }
+    let save_lbl: &[u8] = if gui.keychain.editing_row.is_some() { b"Save Changes" } else { b"Add to Keychain" };
     draw_candy_button(buf, w, h, x + cw - 166, ry + 4, 152, 26, 7, style, if ready { gui.btn_state(add) } else { ButtonState::Rest }, pal);
-    draw_sans_bold(buf, w, h, g, x + cw - 154, ry + 10, 132, 11, b"Add to Keychain", button_text_color(style, pal));
+    draw_sans_bold(buf, w, h, g, x + cw - 154, ry + 10, 132, 11, save_lbl, button_text_color(style, pal));
     if ready { gui.push_hit(x + cw - 166, ry + 4, 152, 26, add); }
     ry += 40;
+
+    // Encrypted Vault JSON / KDBX Import & Export.
+    fill_solid(buf, w, h, x + 14, ry, cw - 28, 1, pal.hairline);
+    ry += 14;
+    draw_sans(buf, w, h, g, x + 14, ry + 2, cw - 28, b"Encrypted Vault Import / Export", pal.text);
+    ry += 24;
+    draw_sans_sm(buf, w, h, g, x + 14, ry + 6, label_w, b"Vault Key", pal.text_dim);
+    draw_key_input(buf, w, h, g, gui, pal, fx, ry, fw, KeyField::VaultPass, b"Passphrase for encrypted JSON / KDBX");
+    ry += 34;
+    let ej_act = UiAction::KeychainExportJson;
+    let ek_act = UiAction::KeychainExportKdbx;
+    let im_act = UiAction::KeychainImportVault;
+    draw_candy_button(buf, w, h, fx, ry, 112, 26, 7, ButtonStyle::Normal, gui.btn_state(ej_act), pal);
+    draw_sans_bold(buf, w, h, g, fx + 12, ry + 6, 92, 11, b"Export JSON", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx, ry, 112, 26, ej_act);
+    draw_candy_button(buf, w, h, fx + 120, ry, 112, 26, 7, ButtonStyle::Normal, gui.btn_state(ek_act), pal);
+    draw_sans_bold(buf, w, h, g, fx + 132, ry + 6, 92, 11, b"Export KDBX", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + 120, ry, 112, 26, ek_act);
+    draw_candy_button(buf, w, h, fx + 240, ry, 112, 26, 7, ButtonStyle::Normal, gui.btn_state(im_act), pal);
+    draw_sans_bold(buf, w, h, g, fx + 252, ry + 6, 92, 11, b"Import Vault", button_text_color(ButtonStyle::Normal, pal));
+    gui.push_hit(fx + 240, ry, 112, 26, im_act);
+    ry += 34;
+
     if !gui.keychain.note.is_empty() {
         draw_sans_sm(buf, w, h, g, x + 14, ry, cw - 28, gui.keychain.note, if gui.keychain.note_bad { pal.accent } else { pal.mint });
         ry += 22;
@@ -4312,7 +4760,7 @@ fn render_language(buf: &mut [u32], w: usize, h: usize, g: &mut Glyphs, gui: &mu
     let input = match lang.input {
         sex_l10n::Input::Pinyin => "Types with Pinyin input (Super+Ctrl+Space).",
         sex_l10n::Input::Zhuyin => "Zhuyin input is coming; Pinyin works today.",
-        sex_l10n::Input::Japanese => "Japanese input (romaji to kana and kanji) is coming.",
+        sex_l10n::Input::Japanese => "Types Japanese with Japanese (Romaji) input (Super+Ctrl+Space).",
         sex_l10n::Input::Hangul => "Types Korean with the Korean (2-set) keyboard: syllables build as you type.",
         sex_l10n::Input::Vietnamese => "Types Vietnamese with the Vietnamese (Telex) keyboard: aa, ow, dd and the tone keys s f r x j.",
         _ => "",
@@ -5084,13 +5532,25 @@ mod snapshots {
         gui.keychain.rows[0].name.set(b"nexusmods.com");
         gui.keychain.rows[0].kind.set(b"api_key");
         gui.keychain.rows[0].sites.set(b"api.nexusmods.com");
+        gui.keychain.rows[0].has_totp = true;
+        gui.keychain.rows[0].totp_code.set(b"287082");
+        gui.keychain.rows[0].totp_rem = 19;
         let (w, h) = (1280, 2400);
         let mut buf = vec![0u32; w * h];
         render_gui(&mut buf, w, h, &mut g, &mut gui, &m);
         let has = |gui: &GuiState, a: UiAction| gui.hits[..gui.hit_count].iter().flatten().any(|r| r.action == a);
-        for f in [KeyField::Name, KeyField::Sites, KeyField::Apps, KeyField::Value] { assert!(has(&gui, UiAction::KeychainFocus(f)), "{f:?}"); }
+        for f in [KeyField::Name, KeyField::Sites, KeyField::Apps, KeyField::Value, KeyField::Totp, KeyField::VaultPass] {
+            assert!(has(&gui, UiAction::KeychainFocus(f)), "{f:?}");
+        }
         assert!(has(&gui, UiAction::KeychainPrune(0)));
+        assert!(has(&gui, UiAction::KeychainEdit(0)));
+        assert!(has(&gui, UiAction::KeychainCopyTotp(0)));
         assert!(has(&gui, UiAction::KeychainKind));
+        assert!(has(&gui, UiAction::KeychainGenerate));
+        assert!(has(&gui, UiAction::KeychainGenMode));
+        assert!(has(&gui, UiAction::KeychainExportJson));
+        assert!(has(&gui, UiAction::KeychainExportKdbx));
+        assert!(has(&gui, UiAction::KeychainImportVault));
         // Add is offered only once the form holds a whole entry.
         assert!(!has(&gui, UiAction::KeychainAdd));
         let k = &mut gui.keychain;
@@ -5248,5 +5708,56 @@ mod snapshots {
         gui.view = SidebarView::Trackpad;
         render_gui(&mut buf[..sw * sh], sw, sh, &mut g, &mut gui, &m);
         dump("short", &buf[..sw * sh], sw, sh);
+    }
+
+    #[test]
+    fn live_language_switch_en_ar_ja_en_mirrors_rtl_and_restores_ltr() {
+        let (w, h) = (1040, 700);
+        let mut buf = vec![0u32; w * h];
+        let mut g = Glyphs::new();
+        let mut gui = GuiState::new();
+        gui.view = SidebarView::Language;
+
+        let en_idx = sex_config::LANGUAGES.iter().position(|&t| t == "en").unwrap() as i32;
+        let ar_idx = sex_config::LANGUAGES.iter().position(|&t| t == "ar").unwrap() as i32;
+        let ja_idx = sex_config::LANGUAGES.iter().position(|&t| t == "ja").unwrap() as i32;
+
+        // 1. English (LTR): sidebar hit sits on the left half.
+        let mut cfg = Config::new();
+        cfg.set(id::LANGUAGE, en_idx).unwrap();
+        let m_en = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_en);
+        let en_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert!(en_side_x < SIDEBAR_W, "LTR sidebar hit on left: {en_side_x}");
+
+        // 2. Arabic (RTL): sidebar and hits mirror to the right half cleanly.
+        cfg.set(id::LANGUAGE, ar_idx).unwrap();
+        let m_ar = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_ar);
+        let ar_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert!(ar_side_x > (w as i32) - SIDEBAR_W, "RTL sidebar hit mirrored right: {ar_side_x}");
+
+        // 3. Japanese (LTR): sidebar returns to left half.
+        cfg.set(id::LANGUAGE, ja_idx).unwrap();
+        let m_ja = Model::new(cfg.clone());
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_ja);
+        let ja_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert_eq!(ja_side_x, en_side_x);
+
+        // 4. Back to English.
+        cfg.set(id::LANGUAGE, en_idx).unwrap();
+        let m_en2 = Model::new(cfg);
+        render_gui(&mut buf, w, h, &mut g, &mut gui, &m_en2);
+        let en2_side_x = gui.hits[..gui.hit_count].iter().flatten()
+            .find(|hit| hit.action == UiAction::SelectView(SidebarView::Language))
+            .unwrap().x;
+        assert_eq!(en2_side_x, en_side_x);
+        follow_language(0);
     }
 }

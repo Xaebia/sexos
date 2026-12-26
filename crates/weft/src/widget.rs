@@ -189,6 +189,14 @@ pub(crate) struct TabsState {
     pub reveal: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldIme {
+    pub preedit: String,
+    pub underline: (usize, usize),
+    pub candidates: Vec<String>,
+    pub selected: usize,
+}
+
 pub(crate) struct FieldState {
     pub edit: LineEdit,
     pub placeholder: String,
@@ -197,6 +205,7 @@ pub(crate) struct FieldState {
     /// A text area: many lines, wrapped, scrolled up and down (`vscroll`).
     pub multiline: bool,
     pub vscroll: f32,
+    pub ime: FieldIme,
 }
 
 pub(crate) struct MenuRowState {

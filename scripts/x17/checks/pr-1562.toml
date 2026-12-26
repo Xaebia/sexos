@@ -1,0 +1,28 @@
+# PR #1562 (MW5 Lane N3): Multi-monitor external displays, DP-MST, per-monitor scaling,
+# mixed refresh rates, and lid-closed docked mode.
+name = "pr-1562"
+about = "Verify display boot readout, monitor topology query, frame meter pacing, and crash-free display service on x17"
+proof = "P3"
+
+[[step]]
+shot = "pr-1562-displays-desktop.png"
+
+[[step]]
+send = "hw display"
+wait = 8
+expect = [
+  '\[display\.(intel|amd)\]',
+  '\[display\.frame\.meter\].*hz=\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'orphaned=[1-9]']
+
+[[step]]
+send = "monitors query"
+wait = 6
+expect = ['\[spindle\.monitors\.query\] count=\d+ virtual=\d+x\d+']
+forbid = ['monitors: display query timed out', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexdisplay', 'silk-shell']

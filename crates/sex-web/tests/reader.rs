@@ -111,3 +111,36 @@ fn article_data_table_keeps_bounded_row_spans_and_nested_tables() {
     let flat = sex_web::sex_html::parse::parse(&flat);
     assert_eq!(article.words, reader::article(&flat, "https://news.example/survey").unwrap().words);
 }
+
+#[test]
+fn web_a11y_reads_focused_tab_dom_and_stays_local() {
+    use sex_web::sex_html::{A11yTree, FocusWalker};
+
+    // Focused active tab DOM vs unfocused background tab DOM.
+    let active_dom = sex_web::sex_html::parse::parse(
+        "<title>Weather</title><main><button>Refresh forecast</button><a href=\"/radar\">Radar</a></main>",
+    );
+    let background_dom = sex_web::sex_html::parse::parse(
+        "<title>Private Vault</title><main><button>Reveal Account 99441</button><div role=\"alert\">Background alert</div></main>",
+    );
+
+    let active_tree = A11yTree::build_from_nodes(&active_dom, None);
+    let mut active_walker = FocusWalker::new(&active_tree);
+    let active_focus = active_walker.next_wrapping().expect("active button focusable");
+    let active_node = &active_tree.nodes[active_focus];
+    assert_eq!(active_node.name, "Refresh forecast");
+
+    let bg_tree = A11yTree::build_from_nodes(&background_dom, None);
+    assert!(bg_tree.nodes.iter().any(|n| n.name.contains("99441")));
+    assert!(!active_tree.nodes.iter().any(|n| n.name.contains("99441")));
+
+    // Verify browser a11y bridge skips background visiting/iframe tabs and only emits over local IPC (`a11y::send_update`).
+    let bridge_src = include_str!("../../../apps/web/src/a11y.rs");
+    assert!(bridge_src.contains("self.in_frame.is_some() || self.visiting"));
+    assert!(bridge_src.contains("a11y::send_update(&bytes)"));
+    assert!(!bridge_src.contains("sex_fetch") && !bridge_src.contains("sexnet") && !bridge_src.contains("http"));
+    let tabs_src = include_str!("../../../apps/web/src/tabs.rs");
+    let visit_fn = tabs_src.split("pub(super) fn visit<T>").nth(1).expect("visit function present");
+    let visit_head = visit_fn.split("let out = f(self);").next().expect("visit body");
+    assert!(!visit_head.contains("a11y_dirty"), "visiting waiting-half split tab must not dirty a11y");
+}

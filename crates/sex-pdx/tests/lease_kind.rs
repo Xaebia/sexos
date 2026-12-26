@@ -4,9 +4,10 @@
 use sex_pdx::lease_kind::{Kind, CLASS_AHCI, CLASS_HDA, GENERIC};
 use sex_pdx::pci_command as c;
 
-const ALL: [(Kind, u32); 8] = [
+const ALL: [(Kind, u32); 9] = [
     (Kind::Hda, 0x04_03_00),
     (Kind::Ahci, 0x01_06_01),
+    (Kind::Sdhci, 0x08_05_00),
     (Kind::Wifi, 0x02_80_00),
     (Kind::SerialIo, 0x0c_80_00),
     (Kind::Thunderbolt, 0x0c_03_40),

@@ -63,6 +63,8 @@ pub enum Request {
     /// prepared `wasm layout ...` run (24 bits, never 0) and the plugin's key
     /// ([`plugin_key`] of its path or built-in name, never 0).
     Plugin { workspace: u8, ticket: u32, key: u64 },
+    /// Suspend to idle (`enter = true`) or wake (`enter = false`) via Shell's `power::REQUEST`.
+    Sleep { enter: bool },
     // ── Tether's hands (`sex_pdx::remote_input`) ──
     /// Spindle takes (`on`) or gives back the hands grant. `person`: the person
     /// typed `tether input on` at the machine, which lifts a stop made by locking
@@ -97,6 +99,7 @@ const K_TEXT: u64 = 13;
 const K_POINT: u64 = 14;
 const K_BUTTON: u64 = 15;
 const K_SCROLL: u64 = 16;
+const K_SLEEP: u64 = 17;
 
 impl Request {
     /// `tag` names the answer, so a late answer to an earlier request is told apart.
@@ -112,6 +115,7 @@ impl Request {
             Request::Follow { count } => (K_FOLLOW, count as u64, 0),
             Request::Unfollow => (K_UNFOLLOW, 0, 0),
             Request::Plugin { workspace, ticket, key } => (K_PLUGIN, workspace as u64 | (ticket as u64 & TICKET_MAX as u64) << 8, key),
+            Request::Sleep { enter } => (K_SLEEP, enter as u64, 0),
             Request::Drive { on, person } => (K_DRIVE, on as u64, person as u64),
             Request::Keys { usages, mods, phase } => (K_KEYS, usages & 0xFFFF_FFFF_FFFF, mods as u64 | (phase as u64) << 8),
             Request::Text { len, bytes } => {
@@ -158,6 +162,7 @@ impl Request {
             K_UNFOLLOW if w[1] == 0 && w[2] == 0 => Request::Unfollow,
             K_PLUGIN if w[1] >> 32 == 0 && w[1] >> 8 != 0 && w[2] != 0 =>
                 Request::Plugin { workspace: ws(w[1] & 0xFF)?, ticket: (w[1] >> 8) as u32, key: w[2] },
+            K_SLEEP if w[1] <= 1 && w[2] == 0 => Request::Sleep { enter: w[1] != 0 },
             K_DRIVE if w[1] <= 1 && w[2] <= 1 => Request::Drive { on: w[1] == 1, person: w[2] == 1 },
             K_KEYS if w[1] >> 48 == 0 && w[2] >> 16 == 0 && (w[2] >> 8) <= 2 && (w[1] != 0 || w[2] & 0xFF != 0) =>
                 Request::Keys { usages: w[1], mods: w[2] as u8, phase: (w[2] >> 8) as u8 },
@@ -181,6 +186,7 @@ impl Request {
             Request::Follow { .. } => "follow",
             Request::Unfollow => "unfollow",
             Request::Plugin { .. } => "layout",
+            Request::Sleep { .. } => "sleep",
             Request::Drive { .. } => "drive",
             Request::Keys { .. } => "key",
             Request::Text { .. } => "type",
@@ -265,6 +271,11 @@ pub fn parse(args: &[u8]) -> Result<Request, &'static str> {
                 _ => return Err("silk: events follow COUNT (up to 65535)"),
             },
             _ => return Err(""),
+        },
+        b"sleep" if b.is_none() => match a {
+            None | Some(b"on" | b"enter" | b"1") => Request::Sleep { enter: true },
+            Some(b"off" | b"wake" | b"exit" | b"0") => Request::Sleep { enter: false },
+            _ => return Err("silk: sleep [on|off]"),
         },
         _ => return Err(""),
     };

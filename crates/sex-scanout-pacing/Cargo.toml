@@ -1,0 +1,9 @@
+[package]
+name = "sex-scanout-pacing"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later OR MIT"
+description = "Unified 4K60 frame pacing, zero-alloc frame ring, NV12/YUV->RGBA conversion, and [media.4k60] telemetry for Qupid, Stream Tube, and Kaleidoscope"
+
+[lib]
+path = "src/lib.rs"

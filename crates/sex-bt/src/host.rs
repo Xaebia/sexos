@@ -335,7 +335,7 @@ impl Host {
         self.send_command(hci::command(op::CREATE_CONNECTION, &p));
     }
 
-    /// Connect a keyboard or mouse found by scanning, pair if needed and start its input.
+    /// Connect a keyboard, mouse, or gamepad found by scanning, pair if needed and start its input.
     pub fn connect_hid(&mut self, f: &Found) {
         if self.conns.iter().any(|c| c.addr == f.addr) || self.wanted.contains(&f.addr) { return; }
         self.wanted.push(f.addr);
@@ -354,6 +354,19 @@ impl Host {
         self.audio_wanted.push(f.addr);
         if !self.seen.iter().any(|s| s.addr == f.addr) { self.seen.push(f.clone()); }
         self.connect_classic(f.addr);
+    }
+
+    /// Send a raw HID output/rumble report on classic HIDP interrupt channel (`DATA_OUTPUT`).
+    pub fn send_hid_output(&mut self, handle: u16, report: &[u8]) -> bool {
+        if report.is_empty() || report.len() > 128 { return false; }
+        let Some(c) = self.conn(handle) else { return false };
+        let Some(ch) = c.chans.by_psm(hidp::PSM_INTERRUPT).filter(|ch| ch.open) else { return false };
+        let remote = ch.remote;
+        let mut buf = Vec::with_capacity(1 + report.len());
+        buf.push(hidp::DATA_OUTPUT);
+        buf.extend_from_slice(report);
+        self.send_l2cap(handle, remote, &buf);
+        true
     }
 
     /// Whether the device looks like headphones or a speaker: major class Audio/Video
@@ -986,12 +999,15 @@ impl Host {
                         if c.hid_ready { continue; }
                         c.hid_ready = true;
                         let addr = c.addr;
-                        self.send_l2cap(handle, control, &[hidp::SET_PROTOCOL_BOOT]);
                         let class = self.seen.iter().find(|s| s.addr == addr).and_then(|s| s.class);
+                        // Peripheral minor class bits: [5:2] = 1 (joystick) or 2 (gamepad).
+                        let is_gamepad = class.is_some_and(|cl| matches!((cl >> 2) & 0x0F, 1 | 2));
+                        let proto = if is_gamepad { hidp::SET_PROTOCOL_REPORT } else { hidp::SET_PROTOCOL_BOOT };
+                        self.send_l2cap(handle, control, &[proto]);
                         // Minor class: bit 6 keyboard, bit 7 pointing device (both when unknown).
                         let minor = class.map(|c| (c >> 2) as u8 & 0x30).unwrap_or(0x30);
-                        let (keyboard, pointer) = (minor & 0x10 != 0 || minor == 0, minor & 0x20 != 0 || minor == 0);
-                        self.notes.push_back(Note::HidReady { handle, addr, le: false, keyboard, pointer, boot: true });
+                        let (keyboard, pointer) = if is_gamepad { (false, false) } else { (minor & 0x10 != 0 || minor == 0, minor & 0x20 != 0 || minor == 0) };
+                        self.notes.push_back(Note::HidReady { handle, addr, le: false, keyboard, pointer, boot: !is_gamepad });
                     }
                 }
                 ChanEvent::Closed { psm, .. } => {

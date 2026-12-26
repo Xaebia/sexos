@@ -9,7 +9,7 @@ name = "pdf"
 path = "src/main.rs"
 
 [dependencies]
-sex-std = { path = "../../crates/sex-std" }
+sex-print = { path = "../../crates/sex-print" }
 # PDF parsing and rendering in pure Rust (Apache-2.0 OR MIT).
 hayro = "0.9.0"
 # The find bar's and the outline's text, in the system's own monospaced font.
@@ -18,8 +18,11 @@ sex-font = { path = "../../crates/sex-font", default-features = false }
 vellum-edit = { path = "../../crates/vellum-edit" }
 # --thumb's shrinking, shared with Gaze.
 sex-image = { path = "../../crates/sex-image" }
-# The unsaved-changes question, drawn as the office apps draw it.
-sex-office = { path = "../../crates/sex-office" }
 sex-theme = { path = "../../crates/sex-theme" }
 unicode-segmentation = "1"
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }
+# The unsaved-changes question, drawn as the office apps draw it.
+sex-office = { path = "../../crates/sex-office" }

@@ -19,9 +19,9 @@ pub use charts::{
     Canvas,
 };
 pub use kernels::{
-    bench_crypto_arx, bench_dsp_f32, bench_pointer_chase_ladder, bench_sha256,
-    bench_stream, bench_stream_with_quota, bench_tiled_gemm_f32, generate_sattolo_cycle,
-    LatencyStep, StreamResult,
+    bench_crypto_arx, bench_dsp_f32, bench_launch_fastpath, bench_pointer_chase_ladder,
+    bench_sha256, bench_stream, bench_stream_with_quota, bench_tiled_gemm_f32,
+    generate_sattolo_cycle, LatencyStep, LaunchFastPathResult, StreamResult,
 };
 pub use linux_compare::{ChecksumRow, ComparisonRow, LinuxComparisonDoc};
 pub use report::{compute_percentiles, BenchmarkReport, SubsystemScores};

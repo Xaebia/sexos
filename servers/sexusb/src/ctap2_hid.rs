@@ -18,8 +18,6 @@
 //! Pure, dependency-free `#![no_std]` logic so host tests run directly via
 //! `rustc --edition=2021 --test -D warnings servers/sexusb/src/ctap2_hid.rs`.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 /// USB HID packet size for CTAPHID (fixed 64-byte reports).
 pub const PACKET_SIZE: usize = 64;
 

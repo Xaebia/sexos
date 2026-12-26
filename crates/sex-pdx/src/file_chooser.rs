@@ -9,10 +9,14 @@
 
 /// App -> Shell: open a Collar FileChooser portal dialog.
 pub const OP_FILE_CHOOSER: u64 = 0x2F3;
-/// Shell -> App: FileChooser completion carrying status and Shell-minted `@/` grant metadata.
+/// Shell -> App (and Loom -> Shell): FileChooser completion carrying status and Shell-minted `@/` grant metadata.
 pub const OP_FILE_CHOOSER_REPLY: u64 = 0x2F4;
 /// App -> Shell: cancel a pending FileChooser request by sequence.
 pub const OP_FILE_CHOOSER_CANCEL: u64 = 0x2F5;
+/// Register-only 16-byte path/suggestion chunk accompanying `OP_FILE_CHOOSER` or `OP_FILE_CHOOSER_REPLY`.
+pub const OP_FILE_CHOOSER_DATA: u64 = 0x2F6;
+/// Shell -> SexFiles: register a Shell-minted `@/canonical/path` grant on `target_pd`'s Files binding.
+pub const OP_FILE_CHOOSER_GRANT: u64 = 0x2F7;
 
 /// App -> Shell: this run just asked Files for a file (`sex_pdx::fs::PICK`). Shell brings
 /// Loom up as the Save/Open dialog: it focuses the running Loom or starts one.
@@ -711,5 +715,432 @@ impl ChooserReply {
             grants,
             grant_count: grant_count as u8,
         })
+    }
+}
+
+/// Packs up to 16 bytes of a suggested name or `@/canonical/path` into `OP_FILE_CHOOSER_DATA`
+/// tagged with `(sequence, grant_idx, chunk_idx, total_len)`.
+pub fn pack_data_chunk(sequence: u32, chunk_idx: u8, total_len: u16, slice: &[u8]) -> [u64; 3] {
+    pack_multi_data_chunk(sequence, 0, chunk_idx, total_len, slice)
+}
+
+/// Multi-grant variant packing `(grant_idx: 0..15, chunk_idx: 0..15)` into `arg0`.
+pub fn pack_multi_data_chunk(
+    sequence: u32,
+    grant_idx: u8,
+    chunk_idx: u8,
+    total_len: u16,
+    slice: &[u8],
+) -> [u64; 3] {
+    let mut raw = [0u8; 16];
+    let n = slice.len().min(16);
+    raw[..n].copy_from_slice(&slice[..n]);
+    let idx_byte = ((grant_idx & 0x0F) << 4) | (chunk_idx & 0x0F);
+    let arg0 = (sequence as u64) | ((idx_byte as u64) << 32) | ((total_len as u64) << 40);
+    let arg1 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let arg2 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    [arg0, arg1, arg2]
+}
+
+/// Decodes an `OP_FILE_CHOOSER_DATA` packet: `(sequence, grant_idx, chunk_idx, total_len, 16_bytes)`.
+pub fn decode_multi_data_chunk(args: [u64; 3]) -> Option<(u32, u8, u8, u16, [u8; 16])> {
+    if (args[0] >> 56) != 0 {
+        return None;
+    }
+    let sequence = (args[0] & 0xffff_ffff) as u32;
+    let idx_byte = ((args[0] >> 32) & 0xff) as u8;
+    let grant_idx = idx_byte >> 4;
+    let chunk_idx = idx_byte & 0x0F;
+    let total_len = ((args[0] >> 40) & 0xffff) as u16;
+    if sequence == 0
+        || total_len as usize > MAX_GRANT_TOKEN_BYTES
+        || grant_idx as usize >= MAX_REPLY_GRANTS
+    {
+        return None;
+    }
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&args[1].to_le_bytes());
+    raw[8..16].copy_from_slice(&args[2].to_le_bytes());
+    Some((sequence, grant_idx, chunk_idx, total_len, raw))
+}
+
+/// Decodes single-grant `OP_FILE_CHOOSER_DATA` (`(sequence, chunk_idx, total_len, 16_bytes)`).
+pub fn decode_data_chunk(args: [u64; 3]) -> Option<(u32, u8, u16, [u8; 16])> {
+    let (seq, _grant_idx, chunk_idx, total, raw) = decode_multi_data_chunk(args)?;
+    Some((seq, chunk_idx, total, raw))
+}
+
+/// Fixed-buffer reassembler for `OP_FILE_CHOOSER_DATA` chunks.
+#[derive(Clone, Copy, Debug)]
+pub struct PathChunkAssembler {
+    pub sequence: u32,
+    pub total_len: u16,
+    pub received_mask: u16,
+    pub buf: [u8; MAX_GRANT_TOKEN_BYTES],
+}
+
+impl PathChunkAssembler {
+    pub const EMPTY: Self = Self {
+        sequence: 0,
+        total_len: 0,
+        received_mask: 0,
+        buf: [0; MAX_GRANT_TOKEN_BYTES],
+    };
+
+    pub fn reset(&mut self, sequence: u32, total_len: u16) {
+        self.sequence = sequence;
+        self.total_len = total_len;
+        self.received_mask = 0;
+        self.buf.fill(0);
+    }
+
+    pub fn push_slot_chunk(&mut self, seq: u32, idx: u8, total: u16, raw: &[u8; 16]) -> Option<&[u8]> {
+        if total == 0 {
+            return None;
+        }
+        if self.sequence != seq || self.total_len != total {
+            self.reset(seq, total);
+        }
+        let chunks_needed = (total as usize).div_ceil(16);
+        if idx as usize >= chunks_needed || chunks_needed > 16 {
+            return None;
+        }
+        let start = idx as usize * 16;
+        let end = (start + 16).min(total as usize);
+        self.buf[start..end].copy_from_slice(&raw[..(end - start)]);
+        self.received_mask |= 1u16 << idx;
+        if self.is_complete() {
+            Some(&self.buf[..total as usize])
+        } else {
+            None
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        if self.sequence == 0 || self.total_len == 0 {
+            return false;
+        }
+        let chunks_needed = (self.total_len as usize).div_ceil(16);
+        if chunks_needed == 0 || chunks_needed > 16 {
+            return false;
+        }
+        let expected_mask = if chunks_needed == 16 {
+            u16::MAX
+        } else {
+            (1u16 << chunks_needed) - 1
+        };
+        self.received_mask == expected_mask
+    }
+
+    pub fn as_complete_bytes(&self) -> Option<&[u8]> {
+        if self.is_complete() {
+            Some(&self.buf[..self.total_len as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Accepts one chunk. Returns `Some(bytes)` once every chunk up to `total_len` has arrived.
+    pub fn push(&mut self, args: [u64; 3]) -> Option<&[u8]> {
+        let (seq, _grant_idx, idx, total, raw) = decode_multi_data_chunk(args)?;
+        self.push_slot_chunk(seq, idx, total, &raw)
+    }
+}
+
+/// Multi-grant fixed-buffer reassembler supporting up to [`MAX_REPLY_GRANTS`] concurrent paths
+/// (`ChooserMode::OpenMultiple`) without overwriting slot 0.
+#[derive(Clone, Copy, Debug)]
+pub struct MultiPathAssembler {
+    pub sequence: u32,
+    pub slots: [PathChunkAssembler; MAX_REPLY_GRANTS],
+}
+
+impl MultiPathAssembler {
+    pub const EMPTY: Self = Self {
+        sequence: 0,
+        slots: [PathChunkAssembler::EMPTY; MAX_REPLY_GRANTS],
+    };
+
+    pub fn reset(&mut self, sequence: u32) {
+        self.sequence = sequence;
+        for slot in &mut self.slots {
+            slot.reset(sequence, 0);
+        }
+    }
+
+    pub fn push(&mut self, args: [u64; 3]) -> Option<(u8, &[u8])> {
+        let (seq, grant_idx, chunk_idx, total, raw) = decode_multi_data_chunk(args)?;
+        if self.sequence != seq {
+            self.reset(seq);
+        }
+        let slot = self.slots.get_mut(grant_idx as usize)?;
+        slot.push_slot_chunk(seq, chunk_idx, total, &raw)
+            .map(|bytes| (grant_idx, bytes))
+    }
+
+    pub fn slot_bytes(&self, seq: u32, grant_idx: usize) -> Option<&[u8]> {
+        if self.sequence != seq {
+            return None;
+        }
+        let slot = self.slots.get(grant_idx)?;
+        if slot.sequence == seq {
+            slot.as_complete_bytes()
+        } else {
+            None
+        }
+    }
+}
+
+/// Pure Collar grant validator: returns `true` ONLY when `grant` authorizes `requested_abs_path`
+/// for the requested access mode (`write`). Never authorizes `@/` root, `..`, or siblings.
+pub fn validate_grant_access(grant: &CollarGrantToken, requested_abs_path: &[u8], write: bool) -> bool {
+    if write && !grant.writable {
+        return false;
+    }
+    if requested_abs_path.len() <= 1
+        || requested_abs_path.first() != Some(&b'/')
+        || requested_abs_path.iter().any(|&b| b == 0 || b == b' ' || b.is_ascii_control() || b == b'@')
+        || requested_abs_path.ends_with(b"/")
+    {
+        return false;
+    }
+    if requested_abs_path[1..]
+        .split(|&b| b == b'/')
+        .any(|seg| seg.is_empty() || seg == b"." || seg == b"..")
+    {
+        return false;
+    }
+    let granted = grant.path_bytes();
+    if granted.len() <= 1 {
+        return false;
+    }
+    if grant.is_dir {
+        requested_abs_path == granted
+            || (requested_abs_path.starts_with(granted)
+                && requested_abs_path.get(granted.len()) == Some(&b'/'))
+    } else {
+        requested_abs_path == granted
+    }
+}
+
+pub const MAX_PENDING_PORTALS: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct PendingPortal {
+    pub active: bool,
+    pub request: ChooserRequest,
+}
+
+impl PendingPortal {
+    pub const EMPTY: Self = Self {
+        active: false,
+        request: ChooserRequest {
+            sequence: 0,
+            caller_pd: 0,
+            mode: ChooserMode::OpenFile,
+            title: [0; MAX_TITLE_BYTES],
+            title_len: 0,
+            suggested_name: [0; MAX_SUGGESTED_NAME_BYTES],
+            suggested_name_len: 0,
+            filters: [FileFilter::EMPTY; MAX_FILTERS],
+            filter_count: 0,
+            read_only_grant: true,
+        },
+    };
+}
+
+/// Zero-heap Shell-side Collar FileChooser Portal broker enforcing pure caller & grant invariants.
+pub struct PortalBroker {
+    slots: [PendingPortal; MAX_PENDING_PORTALS],
+    next_grant_id: u64,
+}
+
+impl PortalBroker {
+    pub const fn new() -> Self {
+        Self {
+            slots: [PendingPortal::EMPTY; MAX_PENDING_PORTALS],
+            next_grant_id: 1,
+        }
+    }
+
+    /// Registers a `ChooserRequest` only when `msg_caller_pd` matches `req.caller_pd`.
+    pub fn open(&mut self, msg_caller_pd: u32, req: ChooserRequest) -> Result<(), ChooserStatus> {
+        if msg_caller_pd == 0 || msg_caller_pd != req.caller_pd {
+            return Err(ChooserStatus::Denied);
+        }
+        if self
+            .slots
+            .iter()
+            .any(|s| s.active && s.request.caller_pd == req.caller_pd && s.request.sequence == req.sequence)
+        {
+            return Err(ChooserStatus::Invalid);
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| !s.active) else {
+            return Err(ChooserStatus::Busy);
+        };
+        slot.active = true;
+        slot.request = req;
+        Ok(())
+    }
+
+    /// Returns the active pending request for `(caller_pd, sequence)` if any.
+    pub fn find(&self, caller_pd: u32, sequence: u32) -> Option<&ChooserRequest> {
+        self.slots
+            .iter()
+            .find(|s| s.active && s.request.caller_pd == caller_pd && s.request.sequence == sequence)
+            .map(|s| &s.request)
+    }
+
+    /// Returns the oldest active request (e.g. for Loom to display next).
+    pub fn front(&self) -> Option<&ChooserRequest> {
+        self.slots.iter().find(|s| s.active).map(|s| &s.request)
+    }
+
+    /// Cancels an active portal request ONLY when called by the owning `caller_pd`.
+    pub fn cancel(&mut self, msg_caller_pd: u32, sequence: u32, shell_epoch: u64) -> Option<ChooserReply> {
+        let slot = self.slots.iter_mut().find(|s| {
+            s.active && s.request.caller_pd == msg_caller_pd && s.request.sequence == sequence
+        })?;
+        let req = slot.request;
+        slot.active = false;
+        ChooserReply::cancelled(&req, shell_epoch)
+    }
+
+    /// Completes an active portal request with user-selected `@/path` tokens, minting scoped
+    /// `CollarGrantToken`s and rejecting any mismatch with `ChooserMode` or `FileFilter`s.
+    pub fn complete(
+        &mut self,
+        caller_pd: u32,
+        sequence: u32,
+        shell_epoch: u64,
+        tokens: &[&[u8]],
+        is_dirs: &[bool],
+    ) -> Result<ChooserReply, ChooserStatus> {
+        let Some(slot_idx) = self
+            .slots
+            .iter()
+            .position(|s| s.active && s.request.caller_pd == caller_pd && s.request.sequence == sequence)
+        else {
+            return Err(ChooserStatus::Invalid);
+        };
+        let req = self.slots[slot_idx].request;
+        if tokens.is_empty()
+            || tokens.len() != is_dirs.len()
+            || tokens.len() > MAX_REPLY_GRANTS
+            || (!req.mode.allows_multiple() && tokens.len() != 1)
+        {
+            return Err(ChooserStatus::Invalid);
+        }
+
+        let writable = match req.mode {
+            ChooserMode::SaveFile => true,
+            ChooserMode::OpenFile | ChooserMode::OpenMultiple | ChooserMode::PickFolder => {
+                !req.read_only_grant
+            }
+        };
+
+        let mut minted = [CollarGrantToken::EMPTY; MAX_REPLY_GRANTS];
+        for (idx, (&tok, &is_dir)) in tokens.iter().zip(is_dirs.iter()).enumerate() {
+            if matches!(req.mode, ChooserMode::OpenFile | ChooserMode::OpenMultiple)
+                && req.filter_count > 0
+                && !req.filters().iter().any(|f| f.matches_name(tok))
+            {
+                return Err(ChooserStatus::Denied);
+            }
+            let grant_id = self.next_grant_id;
+            self.next_grant_id = self.next_grant_id.saturating_add(1).max(1);
+            let Some(grant) = CollarGrantToken::new(tok, grant_id, writable, is_dir) else {
+                return Err(ChooserStatus::Denied);
+            };
+            minted[idx] = grant;
+        }
+
+        let Some(reply) = ChooserReply::granted(&req, shell_epoch, &minted[..tokens.len()]) else {
+            return Err(ChooserStatus::Denied);
+        };
+        self.slots[slot_idx].active = false;
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_broker_enforces_caller_identity_and_single_grant_isolation() {
+        let mut broker = PortalBroker::new();
+        let pdf_filter = FileFilter::new(b"PDF", &[b"pdf"]).unwrap();
+        let req = ChooserRequest::new(1, 15, ChooserMode::OpenFile)
+            .unwrap()
+            .with_filter(pdf_filter)
+            .unwrap();
+
+        // Forged caller PD is rejected.
+        assert_eq!(broker.open(99, req), Err(ChooserStatus::Denied));
+        assert!(broker.open(15, req).is_ok());
+
+        // Another PD cannot cancel PD 15's dialog.
+        assert!(broker.cancel(99, 1, 7).is_none());
+
+        // Ambient root `@/` and non-matching extension are refused.
+        assert_eq!(broker.complete(15, 1, 7, &[b"@/"], &[false]), Err(ChooserStatus::Denied));
+        assert_eq!(broker.complete(15, 1, 7, &[b"@/home/notes.txt"], &[false]), Err(ChooserStatus::Denied));
+
+        // Chosen PDF grants ONLY that exact file read-only.
+        let reply = broker
+            .complete(15, 1, 7, &[b"@/home/report.pdf"], &[false])
+            .expect("valid open");
+        assert_eq!(reply.grants().len(), 1);
+        let grant = &reply.grants()[0];
+        assert!(validate_grant_access(grant, b"/home/report.pdf", false));
+        assert!(!validate_grant_access(grant, b"/home/report.pdf", true));
+        assert!(!validate_grant_access(grant, b"/home/other.pdf", false));
+        assert!(!validate_grant_access(grant, b"/home", false));
+        assert!(!validate_grant_access(grant, b"/", false));
+    }
+
+    #[test]
+    fn path_chunk_assembler_round_trips_long_grant_token() {
+        let token = b"@/home/alice/projects/megawave5/documents/quarter_report_final_v2.pdf";
+        let chunks = token.len().div_ceil(16);
+        let mut asm = PathChunkAssembler::EMPTY;
+        let mut done = None;
+        for idx in 0..chunks {
+            let start = idx * 16;
+            let end = (start + 16).min(token.len());
+            let pkt = pack_data_chunk(42, idx as u8, token.len() as u16, &token[start..end]);
+            done = asm.push(pkt);
+        }
+        assert_eq!(done, Some(&token[..]));
+    }
+
+    #[test]
+    fn multi_path_assembler_preserves_multiple_grants_without_overwrite() {
+        let paths: [&[u8]; 3] = [
+            b"@/documents/alpha_specification_v1.pdf",
+            b"@/pictures/shot_0001_wide_gamut.png",
+            b"@/notes/summary.md",
+        ];
+        let mut asm = MultiPathAssembler::EMPTY;
+        for (grant_idx, token) in paths.iter().enumerate() {
+            let chunks = token.len().div_ceil(16);
+            for c in 0..chunks {
+                let start = c * 16;
+                let end = (start + 16).min(token.len());
+                let pkt = pack_multi_data_chunk(
+                    77,
+                    grant_idx as u8,
+                    c as u8,
+                    token.len() as u16,
+                    &token[start..end],
+                );
+                let _ = asm.push(pkt);
+            }
+        }
+        for (grant_idx, expected) in paths.iter().enumerate() {
+            assert_eq!(asm.slot_bytes(77, grant_idx), Some(*expected));
+        }
+        assert_eq!(asm.slot_bytes(77, 3), None);
     }
 }
