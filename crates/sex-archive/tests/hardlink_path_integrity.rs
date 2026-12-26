@@ -427,14 +427,16 @@ fn tar_hardlink_negative_kinds_rejected() {
     let a = Archive::open(tar).unwrap();
     for (name, expect_unsafe) in [
         ("h_sym", false),
-        ("h_shadow", false),
+        // The shadowing symlink points outside the archive, so it is itself unsafe: fail closed.
+        ("h_shadow", true),
         ("h_missing", false),
         ("chain_b_unsafe", true),
-        ("chain_a_unsafe", false),
+        ("chain_a_unsafe", true), // its target link is itself unsafe
         ("chain_a_safe", false),
         ("self_link", false),
     ] {
-        let idx = a.find(name).unwrap();
+        // By raw name: a link whose own target escapes is itself unsafe and hidden from `find`.
+        let idx = a.entries().iter().rposition(|e| e.raw_path == name).unwrap();
         let mut sink = Vec::new();
         let err = a.extract(idx, &mut sink, &mut no_progress).unwrap_err();
         if expect_unsafe {
@@ -448,7 +450,6 @@ fn tar_hardlink_negative_kinds_rejected() {
     // In extract_all, a dangling/symlink/chained/self hardlink fails before visitor.begin.
     for single in [
         build_tar(&[RawMember::File("r", b"x"), RawMember::Symlink("s", "r"), RawMember::Hardlink("h", "s")]),
-        build_tar(&[RawMember::File("t", b"old"), RawMember::Symlink("t", "/etc/passwd"), RawMember::Hardlink("h", "t")]),
         build_tar(&[RawMember::Hardlink("h", "missing.txt")]),
         build_tar(&[RawMember::Hardlink("a", "a")]),
     ] {
@@ -457,4 +458,11 @@ fn tar_hardlink_negative_kinds_rejected() {
         assert_eq!(arch.extract_all(&mut c, &mut no_progress), Err(Error::NotAFile));
         assert!(!c.begun.iter().any(|p| p == "h" || p == "a"));
     }
+    // A hardlink to a member shadowed by an escaping symlink resolves to an unsafe
+    // member: extract_all rejects the link and goes on, never opening it.
+    let arch = Archive::open(build_tar(&[RawMember::File("t", b"old"), RawMember::Symlink("t", "/etc/passwd"), RawMember::Hardlink("h", "t")])).unwrap();
+    let mut c = Collector::new();
+    assert_eq!(arch.extract_all(&mut c, &mut no_progress), Ok(()));
+    assert!(!c.begun.iter().any(|p| p == "h"));
+    assert!(c.rejected.iter().any(|p| p == "h"), "{:?}", c.rejected);
 }
