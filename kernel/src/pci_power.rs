@@ -198,6 +198,13 @@ pub fn check_sleep_veto() -> Option<u32> {
 
 /// Rolls back only already-quiesced drivers in exact reverse topological order.
 pub fn rollback_quiesced() -> usize {
+    let resumed = resume_quiesced();
+    serial_println!("[pci.power.sleep.rollback] resumed={}", resumed);
+    resumed
+}
+
+/// Wakes the drivers told to sleep, in reverse order (a veto's rollback, or the wake).
+fn resume_quiesced() -> usize {
     let mut q = SLEEP_QUIESCED.lock();
     let count = q.1;
     let mut resumed = 0;
@@ -208,7 +215,6 @@ pub fn rollback_quiesced() -> usize {
         }
     }
     q.1 = 0;
-    serial_println!("[pci.power.sleep.rollback] resumed={}", resumed);
     resumed
 }
 
@@ -216,8 +222,11 @@ pub fn rollback_quiesced() -> usize {
 /// Tracks per-driver ACK/veto and rolls back on veto.
 pub fn tell_drivers(asleep: bool, tier_order: u64) -> Result<usize, u32> {
     if !asleep {
-        let resumed = rollback_quiesced();
-        if resumed > 0 { return Ok(resumed); }
+        let resumed = resume_quiesced();
+        if resumed > 0 {
+            serial_println!("[pci.power.sleep] asleep=0 drivers_told={}", resumed);
+            return Ok(resumed);
+        }
         let mut holders = crate::device_irq::holders();
         let n = holders.iter().take_while(|&&p| p != 0).count();
         holders[..n].sort_by_key(|&p| core::cmp::Reverse(sex_pdx::power::sleep_tier_of(tier_order, p)));
