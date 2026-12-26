@@ -27,15 +27,17 @@ check:
 .PHONY: check
 
 # The NVKMD back end against Mesa's real headers and a model GPU service.
-#   make check-mesa MESA_SRC=<mesa-25.0.3 tree> MESA_GEN=<build dir with generated headers>
+#   make check-mesa MESA_SRC=<mesa-26.3.3 tree> MESA_GEN=<build dir with generated headers>
 MESA_INC = -Iwinsys -I$(MESA_SRC)/src -I$(MESA_SRC)/include -I$(MESA_SRC)/src/nouveau/vulkan \
-  -I$(MESA_SRC)/src/nouveau/headers -I$(MESA_SRC)/src/vulkan/runtime -I$(MESA_SRC)/src/vulkan/util \
+  -I$(MESA_SRC)/src/nouveau/headers -I$(MESA_SRC)/src/nouveau/headers/nvidia/classes -I$(MESA_SRC)/src/vulkan/runtime -I$(MESA_SRC)/src/vulkan/util \
   -I$(MESA_SRC)/src/util -I$(MESA_GEN)/src/vulkan/runtime -I$(MESA_GEN)/src/vulkan/util \
   -I$(MESA_GEN)/src -I$(MESA_GEN)/src/nouveau/vulkan -I$(MESA_GEN)/src/nouveau/headers
 MESA_DEF = -std=gnu11 -DHAVE_ENDIAN_H -D_GNU_SOURCE -DHAVE_SECURE_GETENV -DHAVE_STRUCT_TIMESPEC \
   -DHAVE_PTHREAD -DHAVE_TIMESPEC_GET -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
 MESA_UTIL = nouveau/vulkan/nvkmd/nvkmd.c util/vma.c util/os_time.c vulkan/runtime/vk_sync.c \
-  util/simple_mtx.c util/u_call_once.c c11/impl/threads_posix.c c11/impl/time.c util/rb_tree.c util/futex.c
+  util/simple_mtx.c util/u_call_once.c c11/impl/threads_posix.c c11/impl/time.c util/rb_tree.c util/futex.c \
+  util/cache_ops_null.c vulkan/runtime/vk_sync_dummy.c vulkan/runtime/vk_sync_binary.c \
+  vulkan/runtime/vk_sync_timeline.c util/cnd_monotonic.c util/u_queue.c util/u_thread.c
 check-mesa:
 	mkdir -p $(OUT)
 	$(CC) $(MESA_DEF) -g -O1 -Wall -Werror -Wno-unused-parameter -Wno-unused-function $(SANITIZE) $(MESA_INC) \
@@ -71,6 +73,15 @@ check-speed-host:
 		winsys/sexos_nvk_speed_check.c -lvulkan -o $(OUT)/speed_host
 	$(OUT)/speed_host 3 32
 .PHONY: check-speed-host
+
+# Scratch memory growing under a running job, on any host Vulkan driver (this checks
+# the program and its numbers; the driver under test is NVK on the x17).
+check-scratch-host:
+	mkdir -p $(OUT)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DSEXOS_NVK_SCRATCH_HOST \
+		winsys/sexos_nvk_scratch_check.c -lvulkan -o $(OUT)/scratch_host
+	$(OUT)/scratch_host 2 50
+.PHONY: check-scratch-host
 
 # Late steering (sexos_nvk_late_check.c) on any host Vulkan driver, with a model of
 # the window: the latch, the pictures and after_submit are real, the times are not.

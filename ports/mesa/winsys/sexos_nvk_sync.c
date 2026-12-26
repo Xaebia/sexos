@@ -34,7 +34,7 @@ sexos_nvk_progress_close(struct sexos_nvk_progress *p)
    const struct sexos_nvk3_status *status = p->status;
    if (!status)
       return;
-   __atomic_store_n(&p->final, sexos_nvk3_load64(&status->completed), __ATOMIC_RELEASE);
+   __atomic_store_n(&p->final, sexos_nvk_progress_completed(p), __ATOMIC_RELEASE);
    __atomic_store_n(&p->lost, sexos_nvk3_load32(&status->lost), __ATOMIC_RELEASE);
    __atomic_store_n(&p->status, NULL, __ATOMIC_RELEASE);
 }
@@ -43,8 +43,11 @@ uint64_t
 sexos_nvk_progress_completed(const struct sexos_nvk_progress *p)
 {
    const struct sexos_nvk3_status *status = __atomic_load_n(&p->status, __ATOMIC_ACQUIRE);
-   return status ? sexos_nvk3_load64(&status->completed)
-                 : __atomic_load_n(&p->final, __ATOMIC_ACQUIRE);
+   if (!status)
+      return __atomic_load_n(&p->final, __ATOMIC_ACQUIRE);
+   const uint64_t completed = sexos_nvk3_load64(&status->completed);
+   const uint64_t done = p->done ? sexos_nvk3_load64(p->done) : 0;
+   return done > completed ? done : completed;
 }
 
 uint32_t

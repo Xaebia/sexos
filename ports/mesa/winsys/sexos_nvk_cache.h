@@ -2,7 +2,7 @@
 /*
  * Persistent VkPipelineCache envelope for Mesa NVK on SexOS.
  *
- * Mesa 25.0.3 requires zlib or zstd to enable its internal on-disk shader
+ * Mesa 26.3.3 requires zlib or zstd to enable its internal on-disk shader
  * cache (-Dshader-cache=enabled fails Meson configure with "Shader Cache
  * requires compression" when -Dzlib=disabled -Dzstd=disabled). Because the
  * SexOS LLVM SDK does not ship zlib/zstd, SexOS Vulkan programs persist

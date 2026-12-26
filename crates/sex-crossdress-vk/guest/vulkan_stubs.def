@@ -14,13 +14,21 @@ EXPORTS
     vkBindBufferMemory
     vkBindBufferMemory2
     vkBindBufferMemory2KHR
+    vkBindDataGraphPipelineSessionMemoryARM
     vkBindImageMemory
     vkBindImageMemory2
     vkBindImageMemory2KHR
     vkBindOpticalFlowSessionImageNV
+    vkBindTensorMemoryARM
     vkBindVideoSessionMemoryKHR
+    vkClearShaderInstrumentationMetricsARM
+    vkCmdBeginConditionalRendering2EXT
     vkCmdBeginConditionalRenderingEXT
+    vkCmdBeginCustomResolveEXT
     vkCmdBeginDebugUtilsLabelEXT
+    vkCmdBeginGpaSampleAMD
+    vkCmdBeginGpaSessionAMD
+    vkCmdBeginPerTileExecutionQCOM
     vkCmdBeginQuery
     vkCmdBeginQueryIndexedEXT
     vkCmdBeginRenderPass
@@ -28,6 +36,8 @@ EXPORTS
     vkCmdBeginRenderPass2KHR
     vkCmdBeginRendering
     vkCmdBeginRenderingKHR
+    vkCmdBeginShaderInstrumentationARM
+    vkCmdBeginTransformFeedback2EXT
     vkCmdBeginTransformFeedbackEXT
     vkCmdBeginVideoCodingKHR
     vkCmdBindDescriptorBufferEmbeddedSamplers2EXT
@@ -39,19 +49,26 @@ EXPORTS
     vkCmdBindIndexBuffer
     vkCmdBindIndexBuffer2
     vkCmdBindIndexBuffer2KHR
+    vkCmdBindIndexBuffer3KHR
     vkCmdBindInvocationMaskHUAWEI
     vkCmdBindPipeline
     vkCmdBindPipelineShaderGroupNV
+    vkCmdBindResourceHeapEXT
+    vkCmdBindSamplerHeapEXT
     vkCmdBindShadersEXT
     vkCmdBindShadingRateImageNV
+    vkCmdBindTileMemoryQCOM
+    vkCmdBindTransformFeedbackBuffers2EXT
     vkCmdBindTransformFeedbackBuffersEXT
     vkCmdBindVertexBuffers
     vkCmdBindVertexBuffers2
     vkCmdBindVertexBuffers2EXT
+    vkCmdBindVertexBuffers3KHR
     vkCmdBlitImage
     vkCmdBlitImage2
     vkCmdBlitImage2KHR
     vkCmdBuildAccelerationStructureNV
+    vkCmdBuildPartitionedAccelerationStructuresNV
     vkCmdClearAttachments
     vkCmdClearColorImage
     vkCmdClearDepthStencilImage
@@ -64,40 +81,60 @@ EXPORTS
     vkCmdCopyBufferToImage
     vkCmdCopyBufferToImage2
     vkCmdCopyBufferToImage2KHR
+    vkCmdCopyGpaSessionResultsAMD
     vkCmdCopyImage
     vkCmdCopyImage2
     vkCmdCopyImage2KHR
     vkCmdCopyImageToBuffer
     vkCmdCopyImageToBuffer2
     vkCmdCopyImageToBuffer2KHR
+    vkCmdCopyImageToMemoryKHR
+    vkCmdCopyMemoryIndirectKHR
     vkCmdCopyMemoryIndirectNV
+    vkCmdCopyMemoryKHR
+    vkCmdCopyMemoryToImageIndirectKHR
     vkCmdCopyMemoryToImageIndirectNV
+    vkCmdCopyMemoryToImageKHR
     vkCmdCopyMicromapEXT
     vkCmdCopyQueryPoolResults
+    vkCmdCopyQueryPoolResultsToMemoryKHR
+    vkCmdCopyTensorARM
     vkCmdDebugMarkerBeginEXT
     vkCmdDebugMarkerEndEXT
     vkCmdDebugMarkerInsertEXT
     vkCmdDecodeVideoKHR
+    vkCmdDecompressMemoryEXT
+    vkCmdDecompressMemoryIndirectCountEXT
     vkCmdDecompressMemoryIndirectCountNV
     vkCmdDecompressMemoryNV
     vkCmdDispatch
     vkCmdDispatchBase
     vkCmdDispatchBaseKHR
+    vkCmdDispatchDataGraphARM
     vkCmdDispatchIndirect
+    vkCmdDispatchIndirect2KHR
+    vkCmdDispatchTileQCOM
     vkCmdDraw
     vkCmdDrawClusterHUAWEI
     vkCmdDrawClusterIndirectHUAWEI
     vkCmdDrawIndexed
     vkCmdDrawIndexedIndirect
+    vkCmdDrawIndexedIndirect2KHR
     vkCmdDrawIndexedIndirectCount
+    vkCmdDrawIndexedIndirectCount2KHR
     vkCmdDrawIndexedIndirectCountAMD
     vkCmdDrawIndexedIndirectCountKHR
     vkCmdDrawIndirect
+    vkCmdDrawIndirect2KHR
+    vkCmdDrawIndirectByteCount2EXT
     vkCmdDrawIndirectByteCountEXT
     vkCmdDrawIndirectCount
+    vkCmdDrawIndirectCount2KHR
     vkCmdDrawIndirectCountAMD
     vkCmdDrawIndirectCountKHR
     vkCmdDrawMeshTasksEXT
+    vkCmdDrawMeshTasksIndirect2EXT
+    vkCmdDrawMeshTasksIndirectCount2EXT
     vkCmdDrawMeshTasksIndirectCountEXT
     vkCmdDrawMeshTasksIndirectCountNV
     vkCmdDrawMeshTasksIndirectEXT
@@ -108,19 +145,27 @@ EXPORTS
     vkCmdEncodeVideoKHR
     vkCmdEndConditionalRenderingEXT
     vkCmdEndDebugUtilsLabelEXT
+    vkCmdEndGpaSampleAMD
+    vkCmdEndGpaSessionAMD
+    vkCmdEndPerTileExecutionQCOM
     vkCmdEndQuery
     vkCmdEndQueryIndexedEXT
     vkCmdEndRenderPass
     vkCmdEndRenderPass2
     vkCmdEndRenderPass2KHR
     vkCmdEndRendering
+    vkCmdEndRendering2EXT
+    vkCmdEndRendering2KHR
     vkCmdEndRenderingKHR
+    vkCmdEndShaderInstrumentationARM
+    vkCmdEndTransformFeedback2EXT
     vkCmdEndTransformFeedbackEXT
     vkCmdEndVideoCodingKHR
     vkCmdExecuteCommands
     vkCmdExecuteGeneratedCommandsEXT
     vkCmdExecuteGeneratedCommandsNV
     vkCmdFillBuffer
+    vkCmdFillMemoryKHR
     vkCmdInsertDebugUtilsLabelEXT
     vkCmdNextSubpass
     vkCmdNextSubpass2
@@ -134,6 +179,7 @@ EXPORTS
     vkCmdPushConstants
     vkCmdPushConstants2
     vkCmdPushConstants2KHR
+    vkCmdPushDataEXT
     vkCmdPushDescriptorSet
     vkCmdPushDescriptorSet2
     vkCmdPushDescriptorSet2KHR
@@ -157,6 +203,7 @@ EXPORTS
     vkCmdSetColorBlendEquationEXT
     vkCmdSetColorWriteEnableEXT
     vkCmdSetColorWriteMaskEXT
+    vkCmdSetComputeOccupancyPriorityNV
     vkCmdSetConservativeRasterizationModeEXT
     vkCmdSetCoverageModulationModeNV
     vkCmdSetCoverageModulationTableEnableNV
@@ -190,6 +237,7 @@ EXPORTS
     vkCmdSetDiscardRectangleEXT
     vkCmdSetDiscardRectangleEnableEXT
     vkCmdSetDiscardRectangleModeEXT
+    vkCmdSetDispatchParametersARM
     vkCmdSetEvent
     vkCmdSetEvent2
     vkCmdSetEvent2KHR
@@ -215,6 +263,7 @@ EXPORTS
     vkCmdSetPolygonModeEXT
     vkCmdSetPrimitiveRestartEnable
     vkCmdSetPrimitiveRestartEnableEXT
+    vkCmdSetPrimitiveRestartIndexEXT
     vkCmdSetPrimitiveTopology
     vkCmdSetPrimitiveTopologyEXT
     vkCmdSetProvokingVertexModeEXT
@@ -256,6 +305,7 @@ EXPORTS
     vkCmdTraceRaysIndirectKHR
     vkCmdTraceRaysKHR
     vkCmdUpdateBuffer
+    vkCmdUpdateMemoryKHR
     vkCmdUpdatePipelineIndirectBufferNV
     vkCmdWaitEvents
     vkCmdWaitEvents2
@@ -264,6 +314,7 @@ EXPORTS
     vkCmdWriteAccelerationStructuresPropertiesNV
     vkCmdWriteBufferMarker2AMD
     vkCmdWriteBufferMarkerAMD
+    vkCmdWriteMarkerToMemoryAMD
     vkCmdWriteMicromapsPropertiesEXT
     vkCmdWriteTimestamp
     vkCmdWriteTimestamp2
@@ -273,6 +324,7 @@ EXPORTS
     vkCopyImageToImage
     vkCopyImageToImageEXT
     vkCopyMicromapEXT
+    vkCreateAccelerationStructure2KHR
     vkCreateAccelerationStructureKHR
     vkCreateAccelerationStructureNV
     vkCreateBuffer
@@ -281,6 +333,8 @@ EXPORTS
     vkCreateComputePipelines
     vkCreateCuFunctionNVX
     vkCreateCuModuleNVX
+    vkCreateDataGraphPipelineSessionARM
+    vkCreateDataGraphPipelinesARM
     vkCreateDeferredOperationKHR
     vkCreateDescriptorPool
     vkCreateDescriptorSetLayout
@@ -290,8 +344,10 @@ EXPORTS
     vkCreateDisplayModeKHR
     vkCreateDisplayPlaneSurfaceKHR
     vkCreateEvent
+    vkCreateExternalComputeQueueNV
     vkCreateFence
     vkCreateFramebuffer
+    vkCreateGpaSessionAMD
     vkCreateGraphicsPipelines
     vkCreateHeadlessSurfaceEXT
     vkCreateImage
@@ -314,10 +370,13 @@ EXPORTS
     vkCreateSamplerYcbcrConversion
     vkCreateSamplerYcbcrConversionKHR
     vkCreateSemaphore
+    vkCreateShaderInstrumentationARM
     vkCreateShaderModule
     vkCreateShadersEXT
     vkCreateSharedSwapchainsKHR
     vkCreateSwapchainKHR
+    vkCreateTensorARM
+    vkCreateTensorViewARM
     vkCreateValidationCacheEXT
     vkCreateVideoSessionKHR
     vkCreateVideoSessionParametersKHR
@@ -333,6 +392,7 @@ EXPORTS
     vkDestroyCommandPool
     vkDestroyCuFunctionNVX
     vkDestroyCuModuleNVX
+    vkDestroyDataGraphPipelineSessionARM
     vkDestroyDebugReportCallbackEXT
     vkDestroyDebugUtilsMessengerEXT
     vkDestroyDeferredOperationKHR
@@ -342,8 +402,10 @@ EXPORTS
     vkDestroyDescriptorUpdateTemplateKHR
     vkDestroyDevice
     vkDestroyEvent
+    vkDestroyExternalComputeQueueNV
     vkDestroyFence
     vkDestroyFramebuffer
+    vkDestroyGpaSessionAMD
     vkDestroyImage
     vkDestroyImageView
     vkDestroyIndirectCommandsLayoutEXT
@@ -365,9 +427,12 @@ EXPORTS
     vkDestroySamplerYcbcrConversionKHR
     vkDestroySemaphore
     vkDestroyShaderEXT
+    vkDestroyShaderInstrumentationARM
     vkDestroyShaderModule
     vkDestroySurfaceKHR
     vkDestroySwapchainKHR
+    vkDestroyTensorARM
+    vkDestroyTensorViewARM
     vkDestroyValidationCacheEXT
     vkDestroyVideoSessionKHR
     vkDestroyVideoSessionParametersKHR
@@ -381,7 +446,9 @@ EXPORTS
     vkEnumerateInstanceVersion
     vkEnumeratePhysicalDeviceGroups
     vkEnumeratePhysicalDeviceGroupsKHR
+    vkEnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM
     vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR
+    vkEnumeratePhysicalDeviceShaderInstrumentationMetricsARM
     vkEnumeratePhysicalDevices
     vkFlushMappedMemoryRanges
     vkFreeCommandBuffers
@@ -400,6 +467,10 @@ EXPORTS
     vkGetBufferOpaqueCaptureAddressKHR
     vkGetCalibratedTimestampsEXT
     vkGetCalibratedTimestampsKHR
+    vkGetDataGraphPipelineAvailablePropertiesARM
+    vkGetDataGraphPipelinePropertiesARM
+    vkGetDataGraphPipelineSessionBindPointRequirementsARM
+    vkGetDataGraphPipelineSessionMemoryRequirementsARM
     vkGetDeferredOperationMaxConcurrencyKHR
     vkGetDeferredOperationResultKHR
     vkGetDescriptorSetLayoutBindingOffsetEXT
@@ -410,6 +481,9 @@ EXPORTS
     vkGetDeviceAccelerationStructureCompatibilityKHR
     vkGetDeviceBufferMemoryRequirements
     vkGetDeviceBufferMemoryRequirementsKHR
+    vkGetDeviceCombinedImageSamplerIndexNVX
+    vkGetDeviceFaultDebugInfoKHR
+    vkGetDeviceFaultReportsKHR
     vkGetDeviceGroupPeerMemoryFeatures
     vkGetDeviceGroupPeerMemoryFeaturesKHR
     vkGetDeviceGroupPresentCapabilitiesKHR
@@ -427,6 +501,7 @@ EXPORTS
     vkGetDeviceQueue
     vkGetDeviceQueue2
     vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI
+    vkGetDeviceTensorMemoryRequirementsARM
     vkGetDisplayModeProperties2KHR
     vkGetDisplayModePropertiesKHR
     vkGetDisplayPlaneCapabilities2KHR
@@ -441,10 +516,14 @@ EXPORTS
     vkGetFramebufferTilePropertiesQCOM
     vkGetGeneratedCommandsMemoryRequirementsEXT
     vkGetGeneratedCommandsMemoryRequirementsNV
+    vkGetGpaDeviceClockInfoAMD
+    vkGetGpaSessionResultsAMD
+    vkGetGpaSessionStatusAMD
     vkGetImageDrmFormatModifierPropertiesEXT
     vkGetImageMemoryRequirements
     vkGetImageMemoryRequirements2
     vkGetImageMemoryRequirements2KHR
+    vkGetImageOpaqueCaptureDataEXT
     vkGetImageSparseMemoryRequirements
     vkGetImageSparseMemoryRequirements2
     vkGetImageSparseMemoryRequirements2KHR
@@ -459,12 +538,17 @@ EXPORTS
     vkGetMemoryFdKHR
     vkGetMemoryFdPropertiesKHR
     vkGetMemoryRemoteAddressNV
+    vkGetPartitionedAccelerationStructuresBuildSizesNV
+    vkGetPastPresentationTimingEXT
     vkGetPastPresentationTimingGOOGLE
     vkGetPhysicalDeviceCalibrateableTimeDomainsEXT
     vkGetPhysicalDeviceCalibrateableTimeDomainsKHR
     vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV
+    vkGetPhysicalDeviceCooperativeMatrixProperties2EXT
     vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR
     vkGetPhysicalDeviceCooperativeMatrixPropertiesNV
+    vkGetPhysicalDeviceCooperativeVectorPropertiesNV
+    vkGetPhysicalDeviceDescriptorSizeEXT
     vkGetPhysicalDeviceDisplayPlaneProperties2KHR
     vkGetPhysicalDeviceDisplayPlanePropertiesKHR
     vkGetPhysicalDeviceDisplayProperties2KHR
@@ -476,6 +560,7 @@ EXPORTS
     vkGetPhysicalDeviceExternalImageFormatPropertiesNV
     vkGetPhysicalDeviceExternalSemaphoreProperties
     vkGetPhysicalDeviceExternalSemaphorePropertiesKHR
+    vkGetPhysicalDeviceExternalTensorPropertiesARM
     vkGetPhysicalDeviceFeatures
     vkGetPhysicalDeviceFeatures2
     vkGetPhysicalDeviceFeatures2KHR
@@ -495,6 +580,9 @@ EXPORTS
     vkGetPhysicalDeviceProperties
     vkGetPhysicalDeviceProperties2
     vkGetPhysicalDeviceProperties2KHR
+    vkGetPhysicalDeviceQueueFamilyDataGraphOpticalFlowImageFormatsARM
+    vkGetPhysicalDeviceQueueFamilyDataGraphProcessingEnginePropertiesARM
+    vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM
     vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR
     vkGetPhysicalDeviceQueueFamilyProperties
     vkGetPhysicalDeviceQueueFamilyProperties2
@@ -542,14 +630,20 @@ EXPORTS
     vkGetShaderInfoAMD
     vkGetShaderModuleCreateInfoIdentifierEXT
     vkGetShaderModuleIdentifierEXT
+    vkGetSleepStatusLegacyNV
     vkGetSwapchainCounterEXT
     vkGetSwapchainImagesKHR
     vkGetSwapchainStatusKHR
+    vkGetSwapchainTimeDomainPropertiesEXT
+    vkGetSwapchainTimingPropertiesEXT
+    vkGetTensorMemoryRequirementsARM
+    vkGetTensorOpaqueCaptureDataARM
     vkGetValidationCacheDataEXT
     vkGetVideoSessionMemoryRequirementsKHR
     vkImportFenceFdKHR
     vkImportSemaphoreFdKHR
     vkInvalidateMappedMemoryRanges
+    vkLatencySleepLegacyNV
     vkLatencySleepNV
     vkMapMemory
     vkMapMemory2
@@ -560,13 +654,16 @@ EXPORTS
     vkQueueBindSparse
     vkQueueEndDebugUtilsLabelEXT
     vkQueueInsertDebugUtilsLabelEXT
+    vkQueueNotifyOutOfBandLegacyNV
     vkQueueNotifyOutOfBandNV
     vkQueuePresentKHR
+    vkQueueSetPerfHintQCOM
     vkQueueSetPerformanceConfigurationINTEL
     vkQueueSubmit
     vkQueueSubmit2
     vkQueueSubmit2KHR
     vkQueueWaitIdle
+    vkRegisterCustomBorderColorEXT
     vkRegisterDeviceEventEXT
     vkRegisterDisplayEventEXT
     vkReleaseCapturedPipelineDataKHR
@@ -574,23 +671,30 @@ EXPORTS
     vkReleasePerformanceConfigurationINTEL
     vkReleaseProfilingLockKHR
     vkReleaseSwapchainImagesEXT
+    vkReleaseSwapchainImagesKHR
     vkResetCommandBuffer
     vkResetCommandPool
     vkResetDescriptorPool
     vkResetEvent
     vkResetFences
+    vkResetGpaSessionAMD
     vkResetQueryPool
     vkResetQueryPoolEXT
     vkSetDebugUtilsObjectNameEXT
     vkSetDebugUtilsObjectTagEXT
     vkSetDeviceMemoryPriorityEXT
     vkSetEvent
+    vkSetGpaDeviceClockModeAMD
     vkSetHdrMetadataEXT
+    vkSetLatencyMarkerLegacyNV
     vkSetLatencyMarkerNV
+    vkSetLatencySleepModeLegacyNV
     vkSetLatencySleepModeNV
     vkSetLocalDimmingAMD
     vkSetPrivateData
     vkSetPrivateDataEXT
+    vkSetSwapchainPresentTimingQueueSizeEXT
+    vkShutdownLatencyDeviceLegacyNV
     vkSignalSemaphore
     vkSignalSemaphoreKHR
     vkSubmitDebugUtilsMessageEXT
@@ -602,6 +706,7 @@ EXPORTS
     vkUnmapMemory
     vkUnmapMemory2
     vkUnmapMemory2KHR
+    vkUnregisterCustomBorderColorEXT
     vkUpdateDescriptorSetWithTemplate
     vkUpdateDescriptorSetWithTemplateKHR
     vkUpdateDescriptorSets
@@ -609,10 +714,12 @@ EXPORTS
     vkUpdateIndirectExecutionSetShaderEXT
     vkUpdateVideoSessionParametersKHR
     vkWaitForFences
+    vkWaitForPresent2KHR
     vkWaitForPresentKHR
     vkWaitSemaphores
     vkWaitSemaphoresKHR
     vkWriteAccelerationStructuresPropertiesKHR
     vkWriteMicromapsPropertiesEXT
+    vkWriteSamplerDescriptorsEXT
     vkGetInstanceProcAddr
     vkGetDeviceProcAddr
