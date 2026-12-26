@@ -1,4 +1,5 @@
 # Weft's own strings, German.
+# status: machine-draft
 weft-ok = OK
 weft-cancel = Abbrechen
 weft-close = Schließen

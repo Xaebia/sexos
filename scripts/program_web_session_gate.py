@@ -82,7 +82,7 @@ def main():
   s=len(t());q.key('f11');g['wait'](rf'\[web.closed\] target={target} task={task}',s,60);time.sleep(2)
   # Started again without an address: the three tabs, B shown and loaded, A and C waiting.
   s,target,task=launch(None)
-  g['wait'](r'\[web.session.restored\] tabs=3 groups=1 shown=1\n',s,60)
+  g['wait'](r'\[web.session.restored\] tabs=3 groups=1 shown=1 pinned=0\n',s,60)
   time.sleep(3);later=t()[s:]
   assert 'vt a ready' not in later and 'vt c ready' not in later and 'vt d ready' not in later,'a waiting tab loaded'
   shot=a.out/'restored.ppm';q.cmd('screendump',{'filename':str(shot)});time.sleep(1)

@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use sex_app::files::Pick;
 use sex_app::Window;
 
-use crate::{actions, archive, compare, diskimg, places, dupes, meta, rename, shown, usage, App, BACKSPACE, ENTER, ESC};
+use crate::{actions, archive, compare, diskimg, dupes, meta, places, print, rename, shown, usage, App, BACKSPACE, ENTER, ESC};
 
 // Letters and digits, PS/2 set 1, used with Ctrl (and Shift).
 pub const KEY_A: u8 = 0x1E;
@@ -30,7 +30,7 @@ pub const KEY_P: u8 = 0x19;
 /// `1`..`5` are 0x02..0x06; `0` is 0x0B.
 const KEY_0: u8 = 0x0B;
 
-pub enum Mode { None, Rename(rename::State), Dupes(dupes::State), Usage(usage::State), Actions(actions::Palette) }
+pub enum Mode { None, Rename(rename::State), Dupes(dupes::State), Usage(usage::State), Actions(actions::Palette), Print(print::PrintModal), Scan(print::ScanModal) }
 pub enum Prompt { Tags(Vec<u8>), Compare }
 
 pub struct Loom {
@@ -85,6 +85,8 @@ impl App {
             Mode::Dupes(_) => { self.dupes_key(window, key); return true; }
             Mode::Usage(_) => { self.usage_key(window, key); return true; }
             Mode::Actions(_) => { self.actions_key(window, key); return true; }
+            Mode::Print(_) => { self.print_key(window, key); return true; }
+            Mode::Scan(_) => { self.scan_key(window, key); return true; }
             Mode::None => {}
         }
         if self.loom.inside.is_some() { return self.archive_key(window, key); }
@@ -110,6 +112,7 @@ impl App {
         }
         if key.control {
             match key.code {
+                KEY_P => self.print_open(window),
                 KEY_U => self.usage_start(),
                 0x02..=0x06 => self.rate(window, key.code - 1),
                 KEY_0 => self.rate(window, 0),
@@ -144,6 +147,8 @@ impl App {
         let (title, text) = match self.loom.mode {
             Mode::Rename(_) => ("Rename All", self.rename_render()),
             Mode::Actions(_) => ("Open With and Actions", self.actions_render()),
+            Mode::Print(_) => ("Print Document", self.print_render()),
+            Mode::Scan(_) => ("Scan Document", self.scan_render()),
             Mode::Dupes(_) => {
                 let mut t = self.dupes_render().unwrap_or_default();
                 t.push_str("\nArrows move  Del moves the selected copy to the trash  Esc back to the folder\n");

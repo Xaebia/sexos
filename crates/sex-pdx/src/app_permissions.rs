@@ -54,6 +54,8 @@ pub const MANAGED_APPS: &[(&str, &str)] = &[
     ("sexport", "SexPort"),
     ("moan-studio", "Moan Studio"),
     ("quil", "Quil"),
+    ("vellum", "Vellum"),
+    ("needle", "Needle"),
     ("loom", "Loom"),
     ("mesh", "Mesh"),
     ("tatami", "Settings"),

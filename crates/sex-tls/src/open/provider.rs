@@ -4,12 +4,14 @@
 //! key exchange on X25519, P-256 and P-384. No client certificates, so no signing.
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{cell::UnsafeCell, marker::PhantomData, sync::atomic::{AtomicBool, Ordering}};
+use aes_gcm::aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes_gcm::aead::{consts::{U12, U16}, generic_array::GenericArray, AeadCore, AeadInPlace, KeyInit};
 use rand_core::{RngCore, SeedableRng};
 use rustls::crypto::{self, cipher::{self, AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, KeyBlockShape, MessageDecrypter, MessageEncrypter,
     OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, Tls12AeadAlgorithm, Tls13AeadAlgorithm, UnsupportedOperationError},
     hash, tls12::PrfUsingHmac, tls13::HkdfUsingHmac, ActiveKeyExchange, CipherSuiteCommon, CryptoProvider, GetRandomFailed, KeyExchangeAlgorithm,
     KeyProvider, SecureRandom, SharedSecret, SupportedKxGroup, WebPkiSupportedAlgorithms};
+use rustls::quic as rquic;
 use rustls::{pki_types::PrivateKeyDer, CipherSuite, ConnectionTrafficSecrets, ContentType, Error, NamedGroup, PeerMisbehaved, ProtocolVersion,
     SignatureScheme, SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite};
 use sha2::{Digest, Sha256, Sha384};
@@ -258,9 +260,178 @@ const fn common(suite: CipherSuite, hash: &'static dyn hash::Hash) -> CipherSuit
     // RFC 9147 limits: about 2^24.5 records for AES-GCM; ChaCha20 has none worth naming.
     CipherSuiteCommon { suite, hash_provider: hash, confidentiality_limit: 1 << 23 }
 }
-static TLS13_AES_128_GCM_SHA256: Tls13CipherSuite = Tls13CipherSuite { common: common(CipherSuite::TLS13_AES_128_GCM_SHA256, &HashSha256), hkdf_provider: &HkdfUsingHmac(&HmacSha256), aead_alg: &AES128, quic: None };
-static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite { common: common(CipherSuite::TLS13_AES_256_GCM_SHA384, &HashSha384), hkdf_provider: &HkdfUsingHmac(&HmacSha384), aead_alg: &AES256, quic: None };
-static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite { common: CipherSuiteCommon { confidentiality_limit: u64::MAX, ..common(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, &HashSha256) }, hkdf_provider: &HkdfUsingHmac(&HmacSha256), aead_alg: &CHACHA, quic: None };
+static TLS13_AES_128_GCM_SHA256: Tls13CipherSuite = Tls13CipherSuite { common: common(CipherSuite::TLS13_AES_128_GCM_SHA256, &HashSha256), hkdf_provider: &HkdfUsingHmac(&HmacSha256), aead_alg: &AES128, quic: Some(&QUIC_AES128) };
+static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite { common: common(CipherSuite::TLS13_AES_256_GCM_SHA384, &HashSha384), hkdf_provider: &HkdfUsingHmac(&HmacSha384), aead_alg: &AES256, quic: Some(&QUIC_AES256) };
+static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite { common: CipherSuiteCommon { confidentiality_limit: u64::MAX, ..common(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, &HashSha256) }, hkdf_provider: &HkdfUsingHmac(&HmacSha256), aead_alg: &CHACHA, quic: Some(&QUIC_CHACHA) };
+
+// ---- QUIC v1 Packet & Header Protection (RFC 9001 Section 5) ----
+
+#[inline]
+pub fn quic_nonce(iv: &[u8; 12], packet_number: u64) -> [u8; 12] {
+    let mut n = *iv;
+    let pn = packet_number.to_be_bytes();
+    for i in 0..8 {
+        n[4 + i] ^= pn[i];
+    }
+    n
+}
+
+#[inline]
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let le32 = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    let init = [
+        0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574,
+        le32(&key[0..4]), le32(&key[4..8]), le32(&key[8..12]), le32(&key[12..16]),
+        le32(&key[16..20]), le32(&key[20..24]), le32(&key[24..28]), le32(&key[28..32]),
+        counter, le32(&nonce[0..4]), le32(&nonce[4..8]), le32(&nonce[8..12]),
+    ];
+    let mut s = init;
+    #[inline(always)]
+    fn qr(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        x[a] = x[a].wrapping_add(x[b]); x[d] ^= x[a]; x[d] = x[d].rotate_left(16);
+        x[c] = x[c].wrapping_add(x[d]); x[b] ^= x[c]; x[b] = x[b].rotate_left(12);
+        x[a] = x[a].wrapping_add(x[b]); x[d] ^= x[a]; x[d] = x[d].rotate_left(8);
+        x[c] = x[c].wrapping_add(x[d]); x[b] ^= x[c]; x[b] = x[b].rotate_left(7);
+    }
+    for _ in 0..10 {
+        qr(&mut s, 0, 4, 8, 12); qr(&mut s, 1, 5, 9, 13); qr(&mut s, 2, 6, 10, 14); qr(&mut s, 3, 7, 11, 15);
+        qr(&mut s, 0, 5, 10, 15); qr(&mut s, 1, 6, 11, 12); qr(&mut s, 2, 7, 8, 13); qr(&mut s, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let w = s[i].wrapping_add(init[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&w);
+    }
+    out
+}
+
+trait QuicHpCipher: Send + Sync + 'static {
+    fn mask(&self, sample: &[u8]) -> Result<[u8; 5], Error>;
+}
+
+struct HpAes128(aes_gcm::aes::Aes128);
+impl QuicHpCipher for HpAes128 {
+    fn mask(&self, sample: &[u8]) -> Result<[u8; 5], Error> {
+        if sample.len() != 16 { return Err(Error::EncryptError); }
+        let mut blk = GenericArray::clone_from_slice(sample);
+        self.0.encrypt_block(&mut blk);
+        Ok([blk[0], blk[1], blk[2], blk[3], blk[4]])
+    }
+}
+
+struct HpAes256(aes_gcm::aes::Aes256);
+impl QuicHpCipher for HpAes256 {
+    fn mask(&self, sample: &[u8]) -> Result<[u8; 5], Error> {
+        if sample.len() != 16 { return Err(Error::EncryptError); }
+        let mut blk = GenericArray::clone_from_slice(sample);
+        self.0.encrypt_block(&mut blk);
+        Ok([blk[0], blk[1], blk[2], blk[3], blk[4]])
+    }
+}
+
+struct HpChaCha([u8; 32]);
+impl QuicHpCipher for HpChaCha {
+    fn mask(&self, sample: &[u8]) -> Result<[u8; 5], Error> {
+        if sample.len() != 16 { return Err(Error::EncryptError); }
+        let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&sample[4..16]);
+        let blk = chacha20_block(&self.0, counter, &nonce);
+        Ok([blk[0], blk[1], blk[2], blk[3], blk[4]])
+    }
+}
+
+struct QuicHp<H>(H);
+impl<H: QuicHpCipher> rquic::HeaderProtectionKey for QuicHp<H> {
+    fn encrypt_in_place(&self, sample: &[u8], first: &mut u8, packet_number: &mut [u8]) -> Result<(), Error> {
+        let pn_len = packet_number.len();
+        if pn_len == 0 || pn_len > 4 { return Err(Error::EncryptError); }
+        let mask = self.0.mask(sample)?;
+        let header_mask = if (*first & 0x80) != 0 { 0x0f } else { 0x1f };
+        *first ^= mask[0] & header_mask;
+        for (b, m) in packet_number.iter_mut().zip(&mask[1..1 + pn_len]) {
+            *b ^= *m;
+        }
+        Ok(())
+    }
+    fn decrypt_in_place(&self, sample: &[u8], first: &mut u8, packet_number: &mut [u8]) -> Result<(), Error> {
+        let mask = self.0.mask(sample).map_err(|_| Error::DecryptError)?;
+        let header_mask = if (*first & 0x80) != 0 { 0x0f } else { 0x1f };
+        *first ^= mask[0] & header_mask;
+        let pn_len = (*first & 0x03) as usize + 1;
+        if packet_number.len() < pn_len { return Err(Error::DecryptError); }
+        for (b, m) in packet_number[..pn_len].iter_mut().zip(&mask[1..1 + pn_len]) {
+            *b ^= *m;
+        }
+        Ok(())
+    }
+    fn sample_len(&self) -> usize { 16 }
+}
+
+struct QuicPkt<A>(A, [u8; 12], u64, u64);
+impl<A: Algorithm> rquic::PacketKey for QuicPkt<A> {
+    fn encrypt_in_place(&self, packet_number: u64, header: &[u8], payload: &mut [u8]) -> Result<rquic::Tag, Error> {
+        let nonce = quic_nonce(&self.1, packet_number);
+        let tag = self.0.encrypt_in_place_detached(GenericArray::from_slice(&nonce), header, payload).map_err(|_| Error::EncryptError)?;
+        Ok(rquic::Tag::from(tag.as_slice()))
+    }
+    fn decrypt_in_place<'a>(&self, packet_number: u64, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], Error> {
+        if payload.len() < TAG { return Err(Error::DecryptError); }
+        let at = payload.len() - TAG;
+        let (body, tag) = payload.split_at_mut(at);
+        let nonce = quic_nonce(&self.1, packet_number);
+        self.0.decrypt_in_place_detached(GenericArray::from_slice(&nonce), header, body, GenericArray::from_slice(tag)).map_err(|_| Error::DecryptError)?;
+        Ok(&payload[..at])
+    }
+    fn tag_len(&self) -> usize { TAG }
+    fn confidentiality_limit(&self) -> u64 { self.2 }
+    fn integrity_limit(&self) -> u64 { self.3 }
+}
+
+struct QuicAlgAes128;
+impl rquic::Algorithm for QuicAlgAes128 {
+    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn rquic::PacketKey> {
+        let mut arr = [0u8; 12]; arr.copy_from_slice(iv.as_ref());
+        Box::new(QuicPkt(cipher::<aes_gcm::Aes128Gcm>(&key), arr, 1 << 23, 1 << 52))
+    }
+    fn header_protection_key(&self, key: AeadKey) -> Box<dyn rquic::HeaderProtectionKey> {
+        Box::new(QuicHp(HpAes128(<aes_gcm::aes::Aes128 as AesKeyInit>::new_from_slice(key.as_ref()).expect("aes128 hp key"))))
+    }
+    fn aead_key_len(&self) -> usize { 16 }
+}
+
+struct QuicAlgAes256;
+impl rquic::Algorithm for QuicAlgAes256 {
+    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn rquic::PacketKey> {
+        let mut arr = [0u8; 12]; arr.copy_from_slice(iv.as_ref());
+        Box::new(QuicPkt(cipher::<aes_gcm::Aes256Gcm>(&key), arr, 1 << 23, 1 << 52))
+    }
+    fn header_protection_key(&self, key: AeadKey) -> Box<dyn rquic::HeaderProtectionKey> {
+        Box::new(QuicHp(HpAes256(<aes_gcm::aes::Aes256 as AesKeyInit>::new_from_slice(key.as_ref()).expect("aes256 hp key"))))
+    }
+    fn aead_key_len(&self) -> usize { 32 }
+}
+
+struct QuicAlgChaCha;
+impl rquic::Algorithm for QuicAlgChaCha {
+    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn rquic::PacketKey> {
+        let mut arr = [0u8; 12]; arr.copy_from_slice(iv.as_ref());
+        Box::new(QuicPkt(cipher::<chacha20poly1305::ChaCha20Poly1305>(&key), arr, u64::MAX, 1 << 36))
+    }
+    fn header_protection_key(&self, key: AeadKey) -> Box<dyn rquic::HeaderProtectionKey> {
+        let mut k = [0u8; 32]; k.copy_from_slice(key.as_ref());
+        Box::new(QuicHp(HpChaCha(k)))
+    }
+    fn aead_key_len(&self) -> usize { 32 }
+}
+
+static QUIC_AES128: QuicAlgAes128 = QuicAlgAes128;
+static QUIC_AES256: QuicAlgAes256 = QuicAlgAes256;
+static QUIC_CHACHA: QuicAlgChaCha = QuicAlgChaCha;
+
+pub fn fill_random_bytes(out: &mut [u8]) -> Result<(), Error> {
+    Random.fill(out).map_err(|_| Error::FailedToGetRandomBytes)
+}
 
 static ECDSA: &[SignatureScheme] = &[SignatureScheme::ECDSA_NISTP256_SHA256, SignatureScheme::ECDSA_NISTP384_SHA384];
 static RSA: &[SignatureScheme] = &[SignatureScheme::RSA_PSS_SHA256, SignatureScheme::RSA_PSS_SHA384, SignatureScheme::RSA_PSS_SHA512,

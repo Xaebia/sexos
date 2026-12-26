@@ -1,0 +1,13 @@
+[package]
+name = "parlor"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[[bin]]
+name = "parlor"
+path = "src/main.rs"
+
+[dependencies]
+sex-std = { path = "../../crates/sex-std" }
+parlor-core = { path = "../../crates/parlor-core" }

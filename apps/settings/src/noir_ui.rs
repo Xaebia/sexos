@@ -220,17 +220,25 @@ const MAX_GLYPH_H: usize = 32;
 const GLYPH_SLOTS: usize = 192;
 const GLYPH_ARENA: usize = 192 * 18 * 20;
 
-/// A line's characters in the order they are shown, left to right: Hebrew and other
-/// right-to-left runs reversed by the Unicode Bidirectional Algorithm (sex-shape,
-/// no heap), with brackets mirrored inside them.
+/// A line's characters in the order they are shown, left to right: Arabic letters
+/// shaped into contextual forms + Lam-Alef ligatures, then Hebrew/Arabic/RTL runs
+/// reordered by the Unicode Bidirectional Algorithm (sex-shape, no heap), with
+/// brackets mirrored inside them.
 struct VisualLine { chars: [char; sex_shape::bidi::MAX], order: [u16; sex_shape::bidi::MAX], levels: [u8; sex_shape::bidi::MAX], n: usize, reordered: bool }
 
 impl VisualLine {
     fn new(s: &str) -> Self {
         let mut v = VisualLine { chars: ['\0'; sex_shape::bidi::MAX], order: [0; sex_shape::bidi::MAX], levels: [0; sex_shape::bidi::MAX], n: 0, reordered: false };
-        for c in s.chars() { if v.n == v.chars.len() { break; } v.chars[v.n] = c; v.n += 1; }
-        if sex_shape::bidi::needs_reorder(s) && s.chars().count() <= v.chars.len() {
-            if let (Some(n), Some(_)) = (sex_shape::bidi::visual_order_into(s, &mut v.order), sex_shape::bidi::levels_into(s, &mut v.levels)) {
+        let shaped;
+        let src = if sex_font::needs_arabic_shaping(s) {
+            shaped = sex_font::shape_arabic(s);
+            shaped.as_str()
+        } else {
+            s
+        };
+        for c in src.chars() { if v.n == v.chars.len() { break; } v.chars[v.n] = c; v.n += 1; }
+        if sex_shape::bidi::needs_reorder(src) && v.n <= v.chars.len() {
+            if let (Some(n), Some(_)) = (sex_shape::bidi::visual_order_into(src, &mut v.order), sex_shape::bidi::levels_into(src, &mut v.levels)) {
                 v.reordered = n == v.n;
             }
         }
@@ -330,6 +338,13 @@ impl Glyphs {
         };
         let Some(primary) = primary else {
             return (text.len() as i32) * (px_h * 6 / 10);
+        };
+        let shaped;
+        let s = if sex_font::needs_arabic_shaping(s) {
+            shaped = sex_font::shape_arabic(s);
+            shaped.as_str()
+        } else {
+            s
         };
         let size = (px_h.max(9) as u32) * 64;
         let mut pen = 0i32;

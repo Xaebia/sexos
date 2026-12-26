@@ -1,6 +1,5 @@
 use crate::capability::ProtectionDomain;
 use crate::ipc::DOMAIN_REGISTRY;
-use crate::loader::elf::ElfLoader;
 use crate::{serial_println, boot_trace};
 use crate::capabilities::engine::CapEngine;
 
@@ -33,8 +32,6 @@ pub fn create_boot_domain(elf_path:&str,requested_id:Option<u32>,layout:u8,domai
     let start_ticks = crate::hal::get_monotonic_counter();
     let mut checkpoint = "create.start";
     boot_trace!("pd: Creating domain for {} (Domain ID {})...", elf_path, domain_id);
-    boot_trace!("pd: checkpoint=post.create.log.1");
-    boot_trace!("pd: checkpoint=post.create.log.2");
 
     // 1. Allocate a unique PD ID
     checkpoint = "pd_id.allocate";
@@ -44,30 +41,24 @@ pub fn create_boot_domain(elf_path:&str,requested_id:Option<u32>,layout:u8,domai
     } else {
         NEXT_PD_ID.fetch_add(1, core::sync::atomic::Ordering::SeqCst) as u32
     };
-    boot_trace!("pd: checkpoint=pd_id.allocate.exit");
     boot_trace!("pd: checkpoint={} after rdseed/id pd_id={}", checkpoint, pd_id);
     
     // 2. Precompute PKU domain mask (Hardware isolation)
     checkpoint = "pkru.precompute";
-    boot_trace!("pd: checkpoint=pkru.precompute.enter");
     let pkru_mask = crate::capability::PkruValue::for_domain(domain_id);
-    boot_trace!("pd: checkpoint=pkru.precompute.exit");
 
     // Raw pointer for ProtectionDomain
     checkpoint = "pd.alloc_struct";
-    boot_trace!("pd: checkpoint=pd.alloc_struct.enter");
     let new_pd = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(ProtectionDomain::new(pd_id, domain_id)));
-    boot_trace!("pd: checkpoint=pd.alloc_struct.post_alloc");
     unsafe { (*new_pd).current_pkru_mask.store(pkru_mask, core::sync::atomic::Ordering::Release); }
-    boot_trace!("pd: checkpoint=pd.alloc_struct.post_store");
 
     // 3. Load ELF via PDX to sexfiles
     checkpoint = "elf.before_load";
     boot_trace!("pd: checkpoint={} path={}", checkpoint, elf_path);
-    let (entry, stack_top) = ElfLoader::load_elf(elf_path, pd_id, layout, domain_id)?;
+    let (entry, stack_top) = crate::elf::load_elf(elf_path, pd_id, layout, domain_id)?;
     checkpoint = "elf.after_load";
     boot_trace!("pd: checkpoint={} entry={:#x}", checkpoint, entry.as_u64());
-    ElfLoader::assert_user_rip_mapped_executable(pd_id, entry)?;
+    crate::elf::assert_user_rip_mapped_executable(pd_id, entry)?;
     pd_watchdog(start_ticks, checkpoint);
 
     // 4. Register with Registry (Lock-free insertion) - Metadata ONLY
@@ -113,7 +104,6 @@ pub fn create_boot_domain(elf_path:&str,requested_id:Option<u32>,layout:u8,domai
 
     // Bootstrap execution identity without placing into runqueue
 
-    checkpoint = "create.done";
     serial_println!(
         "pd: PD {} Spawned (Bootstrap CoreLocal identity initialized). elapsed_ticks={}",
         pd_id,

@@ -135,7 +135,7 @@ pub unsafe fn press(x: i32, y: i32) -> bool {
                 menu_open(frame, sid, x, y);
                 return true;
             }
-            let slop = crate::chrome_metrics().px(decorations::DOUBLE_CLICK_SLOP as u32) as i32;
+            let slop = crate::chrome_metrics().px_pct(decorations::DOUBLE_CLICK_SLOP as u32) as i32;
             if (*core::ptr::addr_of_mut!(DOUBLE)).press(frame, sex_pdx::get_ticks(), x, y, slop) {
                 act(frame, Action::ToggleMaximise, "double_click");
                 return true;
@@ -179,5 +179,5 @@ pub unsafe fn poll() {
     let c = |b: Button| { let (cx, cy) = decorations::button_centre(m, b); (x + cx as i32, y + cy as i32) };
     let (close, max, float) = (c(Button::Close), c(Button::Maximise), c(Button::Float));
     sex_pdx::serial_record!("[shell.decor.frame] frame={} sid={} x={} y={} w={} h={} title_h={} title_x={} close={},{} max={},{} float={},{}",
-        frame, sid, x, y, w, h, m.title(), x + m.title_x() as i32, close.0, close.1, max.0, max.1, float.0, float.1);
+        frame, sid, x, y, w, h, m.title_pct(), x + m.title_x_pct() as i32, close.0, close.1, max.0, max.1, float.0, float.1);
 }

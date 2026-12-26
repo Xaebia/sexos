@@ -31,7 +31,6 @@ path = "src/main.rs"
 [dependencies]
 sex-pdx = { path = "../../crates/sex-pdx" }
 silkbar-model = { path = "../../crates/silkbar-model" }
-sex-app = { path = "../../crates/sex-app" }
 sex-web = { path = "../../crates/sex-web" }
 sex-js = { path = "../../crates/sex-js" }
 sex-media = { path = "../../crates/sex-media" }
@@ -41,12 +40,22 @@ sex-uvc = { path = "../../crates/sex-uvc" }
 sex-image = { path = "../../crates/sex-image" }
 sex-gl = { path = "../../crates/sex-gl", features = ["native-shaders"] }
 sex-fetch = { path = "../../crates/sex-fetch" }
+sex-http = { path = "../../crates/sex-http" }
+sex-tls = { path = "../../crates/sex-tls", features = ["open-web"] }
 sex-shields = { path = "../../crates/sex-shields" }
 sex-cobrowse = { path = "../../crates/sex-cobrowse" }
 sex-extensions = { path = "../../crates/sex-extensions" }
 sex-rtc = { path = "../../crates/sex-rtc" }
 sex-ice = { path = "../../crates/sex-ice" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+sex-std = { path = "../../crates/sex-std" }
+# As a std program Kaleidoscope uses sex-std's allocator, not the SDK's heap.
+sex-app = { path = "../../crates/sex-app", default-features = false }
+
+[target.'cfg(not(target_os = "hermit"))'.dependencies]
+sex-app = { path = "../../crates/sex-app" }
 
 [features]
 gl-profile = ["sex-js/gl-profile"]

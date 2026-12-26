@@ -57,7 +57,9 @@ fn requests() {
     assert!(text.contains("\r\nCookie: YSC=a; PREF=b\r\n") && text.contains("\r\nContent-Length: 15\r\n\r\n{\"videoId\""));
     assert!(!text.contains("evil"), "scripts can't set Host or Origin");
     let o = encode(&Request { headers: &[("Origin", "https://page.example")], trusted_origin: true, ..Request::get("") }, &u, None).unwrap();
-    assert!(core::str::from_utf8(&o).unwrap().contains("\r\nOrigin: https://page.example\r\n"));
+    let o_text = core::str::from_utf8(&o).unwrap();
+    assert!(o_text.contains("\r\nOrigin: https://page.example\r\n"));
+    assert!(o_text.contains("\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"), "{o_text}");
     assert_eq!(encode(&Request { headers: &[("X", "a\r\nInjected: 1")], ..Request::get("") }, &u, None), Err(Error::Header));
     let g = encode(&Request { headers: &[("Sec-GPC", "1"), ("Sec-Fetch-Site", "none")], ..Request::get("") }, &u, None).unwrap();
     let g = core::str::from_utf8(&g).unwrap();
@@ -118,10 +120,92 @@ fn deflate_both_ways() {
         let (h, _) = parse_head(head.as_bytes()).unwrap().unwrap();
         assert_eq!(decode(&h, "GET", data, 1 << 20).unwrap(), plain());
     }
-    let (h, _) = parse_head(b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n\r\n").unwrap().unwrap();
+    let (h, _) = parse_head(b"HTTP/1.1 200 OK\r\nContent-Encoding: unknown-xyz\r\n\r\n").unwrap().unwrap();
     assert_eq!(decode(&h, "GET", b"x", 10), Err(Error::Encoding));
     let (h, _) = parse_head(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n").unwrap().unwrap();
     assert_eq!(decode(&h, "GET", b"not gzip", 10), Err(Error::Corrupt));
+}
+
+fn brotli_uncompressed(data: &[u8]) -> Vec<u8> {
+    // RFC 7932: WBITS=16 (1-bit 0), ISLAST=0, ISLASTEMPTY=0, uncompressed meta-block, then ISLAST=1 empty.
+    let mut out = Vec::new();
+    let len = data.len();
+    assert!(len > 0 && len <= 65535);
+    // Bitstream LSB-first:
+    // bit 0: WBITS=16 -> 0
+    // bit 1: ISLAST=0 -> 0
+    // bits 2..=3: MNIBBLES=4 -> (4-4)=0 -> 00
+    // bits 4..=19: MLEN - 1 (16 bits)
+    // bit 20: ISUNCOMPRESSED=1 -> 1
+    // bits 21..=23: zero padding to byte boundary (3 bits)
+    let mlen_minus_1 = (len - 1) as u32;
+    let hdr: u32 = (mlen_minus_1 << 4) | (1 << 20);
+    out.push((hdr & 0xff) as u8);
+    out.push(((hdr >> 8) & 0xff) as u8);
+    out.push(((hdr >> 16) & 0xff) as u8);
+    out.extend_from_slice(data);
+    // Final empty meta-block: ISLAST=1 (1), ISLASTEMPTY=1 (1) -> 0b11 = 0x03.
+    out.push(0x03);
+    out
+}
+
+fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    out.push(0x20); // Frame_Header_Descriptor: Single_Segment_flag=1, FCS=1 byte
+    out.push(data.len() as u8);
+    // Last_Block=1, Block_Type=0 (Raw), Block_Size=data.len()
+    let bh = 1u32 | ((data.len() as u32) << 3);
+    out.push((bh & 0xff) as u8);
+    out.push(((bh >> 8) & 0xff) as u8);
+    out.push(((bh >> 16) & 0xff) as u8);
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn brotli_and_zstd_decode_and_reject_bombs() {
+    let payload = b"Kaleidoscope HTTP brotli and zstd payload 0123456789!";
+    let br = brotli_uncompressed(payload);
+    let (h_br, _) = parse_head(b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n\r\n").unwrap().unwrap();
+    assert_eq!(decode(&h_br, "GET", &br, 1024).unwrap(), payload);
+    assert_eq!(decode(&h_br, "GET", &br, 16), Err(Error::TooLarge));
+    assert_eq!(decode(&h_br, "GET", b"\xff\xff\xff", 1024), Err(Error::Corrupt));
+
+    let zst = zstd_raw_frame(payload);
+    let (h_zst, _) = parse_head(b"HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\n\r\n").unwrap().unwrap();
+    assert_eq!(decode(&h_zst, "GET", &zst, 1024).unwrap(), payload);
+    assert_eq!(decode(&h_zst, "GET", &zst, 16), Err(Error::TooLarge));
+    assert_eq!(decode(&h_zst, "GET", b"not-zstd", 1024), Err(Error::Corrupt));
+}
+
+#[test]
+fn woff2_unpacks_to_valid_sfnt() {
+    // Minimal 1-table SFNT ('TEST' table -> untransformed WOFF2 known tag 63 literal).
+    let table_data = b"HEADTEST";
+    let comp = brotli_uncompressed(table_data);
+    let mut woff2 = Vec::new();
+    woff2.extend_from_slice(b"wOF2");
+    woff2.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // flavor
+    woff2.extend_from_slice(&0u32.to_be_bytes()); // length placeholder
+    woff2.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    woff2.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    woff2.extend_from_slice(&(12u32 + 16 + 8).to_be_bytes()); // totalSfntSize
+    woff2.extend_from_slice(&(comp.len() as u32).to_be_bytes()); // totalCompressedSize
+    woff2.extend_from_slice(&[0u8; 24]); // version + meta + priv
+    // Table directory entry: flags=63 (literal tag), tag="TEST", origLength=8
+    woff2.push(63);
+    woff2.extend_from_slice(b"TEST");
+    woff2.push(table_data.len() as u8);
+    woff2.extend_from_slice(&comp);
+    while woff2.len() % 4 != 0 { woff2.push(0); }
+    let total_len = woff2.len() as u32;
+    woff2[8..12].copy_from_slice(&total_len.to_be_bytes());
+
+    assert_eq!(crate::woff::kind(&woff2), crate::woff::Kind::Woff2);
+    let sfnt = crate::woff::to_sfnt(&woff2).expect("valid woff2 must decode");
+    assert_eq!(&sfnt[..4], &0x0001_0000u32.to_be_bytes());
+    assert!(sfnt.windows(table_data.len()).any(|w| w == table_data));
 }
 
 #[test]
@@ -290,4 +374,45 @@ fn same_site_is_the_registrable_domain() {
 fn only_named_internet_hosts_are_upgraded() {
     for h in ["example.com", "www.bbc.co.uk", "neverssl.com"] { assert!(crate::upgradable(h), "{h}"); }
     for h in ["10.0.2.2", "127.0.0.1", "[::1]", "localhost", "printer", "nas.local", "router.lan", "x.home.arpa", "example.test", "crash.invalid", "www.example"] { assert!(!crate::upgradable(h), "{h}"); }
+}
+
+#[test]
+fn content_disposition_and_range_headers_parsed_safely() {
+    let head = Head {
+        status: 200,
+        reason: String::from("OK"),
+        headers: vec![
+            (String::from("content-disposition"), String::from("Attachment; filename=\"../../evil.tar.gz\"; filename*=UTF-8''report%20final.pdf")),
+            (String::from("etag"), String::from("\"abc-123\"")),
+        ],
+    };
+    assert!(head.is_attachment());
+    assert_eq!(head.content_disposition_filename().as_deref(), Some("report final.pdf"));
+    assert_eq!(head.if_range_validator(), Some("\"abc-123\""));
+
+    let encoded_trav = Head {
+        status: 200,
+        reason: String::from("OK"),
+        headers: vec![
+            (String::from("content-disposition"), String::from("attachment; filename=\"%2e%2e%2fetc%2fpasswd\"")),
+        ],
+    };
+    assert_eq!(encoded_trav.content_disposition_filename().as_deref(), Some("%2e%2e%2fetc%2fpasswd"));
+
+    let weak = Head {
+        status: 200,
+        reason: String::from("OK"),
+        headers: vec![
+            (String::from("etag"), String::from("W/\"weak\"")),
+            (String::from("last-modified"), String::from("Wed, 21 Oct 2015 07:28:00 GMT")),
+        ],
+    };
+    assert_eq!(weak.if_range_validator(), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+
+    let partial = Head {
+        status: 206,
+        reason: String::from("Partial Content"),
+        headers: vec![(String::from("content-range"), String::from("bytes 512-1023/2048"))],
+    };
+    assert_eq!(partial.content_range_bounds(), Some((512, 1023, Some(2048))));
 }

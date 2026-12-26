@@ -1,0 +1,2 @@
+change = 263
+reason = "master 2026-12-22 merged into the power-suspend lane: the lane's S3/suspend kernel code (kernel/src +1,455 with its own kernel_budget files) now counts 263 more kernel-mode lines against master's new base than its earlier privileged budget files (1,243) cover; no new code in the merge"

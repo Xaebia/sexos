@@ -8,6 +8,7 @@ license = "GPL-2.0-or-later OR MIT"
 path = "src/lib.rs"
 
 [dependencies]
+sex-display-mst = { path = "../sex-display-mst" }
 sex-kms = { path = "../sex-kms", optional = true }
 
 [features]

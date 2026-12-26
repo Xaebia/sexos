@@ -68,7 +68,7 @@ def load_pixel_contract(root):
  browser_publication_binding(root,paths,sources)
  if 'fn surface_text_fg_at_scaled('in sources['renderer']:
   compact=re.sub(r'\s+','',sources['renderer'])
-  if '(sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).title()asusize)+(sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).px(8)asusize)'not in compact:raise ValueError('renderer shared text origin changed')
+  if '(m.title_pct()asusize)+(m.px_pct(8)asusize)'not in compact:raise ValueError('renderer shared text origin changed')
  elif 'FRAME_TOP_BAR_HEIGHT_PX + 8'not in sources['renderer']:raise ValueError('renderer text origin changed')
  return dict(font=font_from_source(sources['renderer']),prefix=ast.literal_eval(prefix[1]),labels=labels,
   status_bytes=number(sources['probe'],r'dns_start=preview\.len\(\)\+(\d+)'),capacity=number(sources['probe'],r'bytes:\[u8;(\d+)\]'),

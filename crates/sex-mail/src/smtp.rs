@@ -66,12 +66,34 @@ impl<C: Conn> Client<C> {
         self.expect(code)
     }
 
-    /// Run by Multipass with the secret from Shibari.
+    /// ESMTP AUTH (`PLAIN` or `XOAUTH2`), supporting initial-response and `334` challenge/response
+    /// (including Gmail/Outlook XOAUTH2 `334 <base64 error>` acknowledgement).
     pub fn authenticate(&mut self, auth: &Auth) -> Result<()> {
         let (mech, ir) = auth.sasl();
         let line = format!("AUTH {mech} {ir}\r\n");
         if auth.is_secret() { self.io.conn.write_secret(line.as_bytes())?; } else { self.io.send(line.as_bytes())?; }
-        self.expect(235).map(|_| ())
+        let r = self.reply()?;
+        match r.code {
+            235 => Ok(()),
+            334 => {
+                let err_detail = r
+                    .lines
+                    .first()
+                    .and_then(|b64| crate::b64::decode(b64.trim().as_bytes()))
+                    .and_then(|raw| String::from_utf8(raw).ok());
+                self.io.send(b"\r\n")?;
+                let fin = self.reply()?;
+                if fin.code == 235 {
+                    return Ok(());
+                }
+                let msg = match err_detail {
+                    Some(e) => format!("{} {} ({e})", fin.code, fin.lines.join(" ")),
+                    None => format!("{} {}", fin.code, fin.lines.join(" ")),
+                };
+                Err(Error::Refused(msg))
+            }
+            _ => Err(Error::Refused(format!("{} {}", r.code, r.lines.join(" ")))),
+        }
     }
 
     /// Send one message. Recipients come from the caller (To, Cc and Bcc), not the headers.

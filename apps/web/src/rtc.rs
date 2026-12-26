@@ -40,6 +40,8 @@ use sex_webaudio::voice_aec_jitter::{
 const MAX_W: usize = crate::media::MAX_W;
 const MAX_H: usize = crate::media::MAX_H;
 const FAR_END_MAX_SAMPLES: usize = 24_000;
+/// 200 ms of 48 kHz microphone sound: the most one tick sends.
+const MIC_MAX_FRAMES: usize = 9_600;
 
 struct Socket { peer: u32, socket: UdpSocket, hosts: Vec<SocketAddr>, sent: u32, unsent: u32, got: u32, dropped: u32 }
 
@@ -75,8 +77,6 @@ struct Remote {
 
 /// At most this many pictures wait for their sound; more are shown at once.
 const MAX_HELD: usize = 30;
-/// At most 200 ms of microphone sound (48 kHz) is encoded per turn.
-const MAX_MIC_FRAMES: usize = 9_600;
 /// How often the `[web.call]` lines go out (ms).
 const CALL_LOG_MS: u64 = 10_000;
 
@@ -156,8 +156,6 @@ pub struct Rtc {
     pub pictures: Vec<(String, Rc<Image>, u32)>,
     /// Remote sound waiting to play, 48 kHz stereo, mixed.
     sound_out: Vec<[i16; 2]>,
-    /// Microphone frames skipped because a turn fell behind, until next logged.
-    mic_dropped: u64,
     speaker: Option<sex_app::sound::Sound>,
     /// Remote sound sources a shown, unmuted element plays.
     pub audible: Vec<String>,
@@ -240,7 +238,7 @@ impl Rtc {
             turn_streams: Vec::new(),
             remotes: Vec::new(),
             pictures: Vec::new(),
-            sound_out: Vec::new(), mic_dropped: 0,
+            sound_out: Vec::new(),
             speaker: None,
             audible: Vec::new(),
             buf: alloc::vec![0; 2048],
@@ -405,17 +403,10 @@ impl Rtc {
                 r.receive_stream(peer, server, &self.buf[..n]);
             }
         }
-        // Real time: after a slow turn only the newest sound is sent. Encoding a backlog
-        // would make the next turn slower still (a CI VM fell 7 s behind this way and
-        // stopped answering its window, Close included).
-        let mic = if mic.len() > MAX_MIC_FRAMES {
-            self.mic_dropped += (mic.len() - MAX_MIC_FRAMES) as u64;
-            if self.mic_dropped >= 48_000 {
-                sex_pdx::serial_record!("[web.rtc.mic.behind] dropped_ms={}", self.mic_dropped / 48);
-                self.mic_dropped = 0;
-            }
-            &mic[mic.len() - MAX_MIC_FRAMES..]
-        } else { mic };
+        // A call wants the newest sound, never a backlog: after a slow tick, only the
+        // last MIC_MAX_FRAMES go through the echo canceller and the encoder (keeping
+        // them all made every tick slower than the sound it carried).
+        let mic = &mic[mic.len().saturating_sub(MIC_MAX_FRAMES)..];
         if !mic.is_empty() {
             let mut dsp = self.dsp.borrow_mut();
             let mut mic_buf = core::mem::take(&mut self.mic_buf);
@@ -547,7 +538,6 @@ impl Rtc {
                     let mut pcm = Vec::new();
                     if d.sound(&f.data, &mut pcm).is_ok() && !pcm.is_empty() {
                         r.frames += 1;
-                        // Same line as G.711 below: the WebRTC gate waits for the first packet.
                         if r.frames == 1 || r.frames.is_power_of_two() && r.frames >= 64 { sex_pdx::serial_record!("[web.rtc.sound] key={} packets={}", key, r.frames); }
                         if let Some(jb) = r.jitter.as_mut() {
                             let mono: Vec<f32> = pcm.iter().map(|&[l, rw]| ((l as f32) + (rw as f32)) * 0.5 / 32768.0).collect();

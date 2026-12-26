@@ -360,6 +360,17 @@ pub extern "C" fn trampoline_main() {
             if caller==3{crate::fs_service::give(msg.arg0,msg.arg1,msg.arg2);}
             continue;
         }
+        if msg.type_id==sex_pdx::file_chooser::OP_FILE_CHOOSER_DATA{
+            if caller==3{crate::fs_service::portal_data_chunk([msg.arg0,msg.arg1,msg.arg2]);}
+            continue;
+        }
+        if msg.type_id==sex_pdx::file_chooser::OP_FILE_CHOOSER_GRANT{
+            if caller==3{
+                let word=crate::fs_service::grant_portal_path(msg.arg0 as u32,msg.arg1,msg.arg2);
+                reply_fast_queued!(caller,word);
+            }
+            continue;
+        }
         if msg.type_id==sex_pdx::program_store::OP_BIND{
             if caller==3{crate::fs_service::bind(msg.arg0 as u32,msg.arg1 as u32);}
             continue;
@@ -374,6 +385,10 @@ pub extern "C" fn trampoline_main() {
             // Any program may read an entry; only Shell changes one. A refusal is still an
             // answer: before x17 v644, other callers got none and waited forever.
             let word=if caller==3||msg.arg2==sex_pdx::app_permissions::VERB_GET{crate::program_store::handle_permissions([msg.arg0,msg.arg1],msg.arg2)}else{sex_pdx::app_permissions::encode_reply(false,false,false,false)};
+            reply_fast_queued!(caller,word);
+            continue;
+        }
+        if let Some(word)=crate::sexport_titles::handle(caller,msg.type_id,msg.arg0,msg.arg1,msg.arg2){
             reply_fast_queued!(caller,word);
             continue;
         }

@@ -49,9 +49,43 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--noto', default='/usr/share/fonts/truetype/noto')
     ap.add_argument('--cjk', default='/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
+    ap.add_argument('--ui-only', action='store_true',
+                    help='Regenerate NotoSansCJK-*-UI.otf from existing Subset/Hangul OTFs')
     a = ap.parse_args()
     noto, cjk = Path(a.noto), Path(a.cjk)
     OUT.mkdir(parents=True, exist_ok=True)
+    punct = ['U+3000-303F', 'U+FF00-FFEF', 'U+2010-2027']
+    words = set()
+    for p in (
+        sorted((ROOT / 'crates/sex-l10n').glob('catalogs/*.ftl'))
+        + sorted((ROOT / 'crates/sex-l10n').glob('src/*.rs'))
+        + sorted((ROOT / 'crates/weft').glob('i18n/*.ftl'))
+        + [ROOT / 'crates/sex-ime/data/japanese.txt']
+    ):
+        words |= set(p.read_text(encoding='utf-8'))
+    is_han = lambda c: 0x2E80 <= ord(c) <= 0x9FFF or 0xF900 <= ord(c) <= 0xFAFF or 0x20000 <= ord(c)
+    is_kana = lambda c: 0x3040 <= ord(c) <= 0x30FF or 0x31F0 <= ord(c) <= 0x31FF
+    is_hangul = lambda c: 0xAC00 <= ord(c) <= 0xD7A3 or 0x1100 <= ord(c) <= 0x11FF or 0x3130 <= ord(c) <= 0x318F
+    han = {c for c in words if is_han(c)}
+    kana = {c for c in words if is_kana(c)}
+    hangul = {c for c in words if is_hangul(c)}
+
+    if a.ui_only:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            for out_name, src_name, chars, uni in [
+                ('NotoSansCJK-SC-UI.otf', 'NotoSansCJK-SC-Subset.otf', han, punct),
+                ('NotoSansCJK-TC-UI.otf', 'NotoSansCJK-TC-Subset.otf', han, punct + ['U+3100-312F']),
+                ('NotoSansCJK-JP-UI.otf', 'NotoSansCJK-JP-Subset.otf', han | kana, punct + ['U+3040-30FF']),
+                ('NotoSansCJK-KR-UI.otf', 'NotoSansCJK-KR-Hangul.otf', hangul, punct + ['U+1100-11FF', 'U+3130-318F']),
+            ]:
+                text = tmp / 'chars.txt'
+                text.write_text(''.join(sorted(chars)), encoding='utf-8')
+                subset(OUT / src_name, OUT / out_name, text, uni)
+        for p in sorted(OUT.glob('*-UI.otf')):
+            print(f'{p.stat().st_size:>9}  {p.name}')
+        return
+
     greek = ['U+0370-03FF', 'U+1F00-1FFF', 'U+0020-007E', 'U+00A0-00FF', 'U+2010-2027', 'U+2030-205E']
     for w in ('Regular', 'Bold'):
         subset(noto / f'NotoSans-{w}.ttf', OUT / f'NotoSansGreek-UI-{w}.ttf', unicodes=greek)
@@ -59,7 +93,6 @@ def main():
     shutil.copyfile(noto / 'NotoSansHebrew-Bold.ttf', OUT / 'NotoSansHebrew-Bold.ttf')
     faces = {f['name'].getDebugName(1) or '': f for f in TTCollection(str(cjk)).fonts}
     hi = list(range(0xA1, 0xFF))
-    punct = ['U+3000-303F', 'U+FF00-FFEF', 'U+2010-2027']
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         def cut(family, chars, unicodes, out):
@@ -73,17 +106,10 @@ def main():
         jis = charset('euc_jp', range(0xA1, 0xF5), hi)
         cut('Noto Sans CJK JP', jis, punct + ['U+3040-30FF', 'U+31F0-31FF'], 'NotoSansCJK-JP-Subset.otf')
         cut('Noto Sans CJK KR', set(), punct + ['U+AC00-D7A3', 'U+1100-11FF', 'U+3130-318F', 'U+A960-A97F', 'U+D7B0-D7FF'], 'NotoSansCJK-KR-Hangul.otf')
-        words = set()
-        for f in sorted((ROOT / 'crates/sex-l10n').glob('catalogs/*.ftl')) + sorted((ROOT / 'crates/sex-l10n').glob('src/*.rs')):
-            words |= set(f.read_text(encoding='utf-8'))
-        is_han = lambda c: 0x2E80 <= ord(c) <= 0x9FFF or 0xF900 <= ord(c) <= 0xFAFF or 0x20000 <= ord(c)
-        is_kana = lambda c: 0x3040 <= ord(c) <= 0x30FF or 0x31F0 <= ord(c) <= 0x31FF
-        is_hangul = lambda c: 0xAC00 <= ord(c) <= 0xD7A3 or 0x1100 <= ord(c) <= 0x11FF or 0x3130 <= ord(c) <= 0x318F
-        han = {c for c in words if is_han(c)}
         cut('Noto Sans CJK SC', han, punct, 'NotoSansCJK-SC-UI.otf')
         cut('Noto Sans CJK TC', han, punct + ['U+3100-312F'], 'NotoSansCJK-TC-UI.otf')
-        cut('Noto Sans CJK JP', han | {c for c in words if is_kana(c)}, punct + ['U+3040-30FF'], 'NotoSansCJK-JP-UI.otf')
-        cut('Noto Sans CJK KR', {c for c in words if is_hangul(c)}, punct + ['U+1100-11FF', 'U+3130-318F'], 'NotoSansCJK-KR-UI.otf')
+        cut('Noto Sans CJK JP', han | kana, punct + ['U+3040-30FF'], 'NotoSansCJK-JP-UI.otf')
+        cut('Noto Sans CJK KR', hangul, punct + ['U+1100-11FF', 'U+3130-318F'], 'NotoSansCJK-KR-UI.otf')
     for p in sorted(OUT.glob('*')):
         print(f'{p.stat().st_size:>9}  {p.name}')
 

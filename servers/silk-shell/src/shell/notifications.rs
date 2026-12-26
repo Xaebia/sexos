@@ -68,6 +68,134 @@ pub(crate) unsafe fn shell_notice(text: &[u8], urgency: u8) {
     if bell_frame_id().is_some() { bell_render_lane_text(); }
 }
 
+static mut PENDING_TB_ROUTE: Option<u64> = None;
+
+pub(crate) unsafe fn tb_approval_receive(msg: &sex_pdx::PdxMessage) -> bool {
+    if msg.type_id != sex_pdx::usb_auth::OP_TBT_PROMPT || msg.caller_pd != sex_pdx::usb_auth::USB_PD {
+        return false;
+    }
+    PENDING_TB_ROUTE = Some(msg.arg0);
+    shell_notice(b"Thunderbolt PCIe device wants access: Super+Y approve, Super+N deny", 2);
+    sex_pdx::serial_record!("[shell.tb.prompt] route={:#x}", msg.arg0);
+    true
+}
+
+pub(crate) unsafe fn tb_approval_key(code: u8) -> bool {
+    let Some(route) = PENDING_TB_ROUTE else { return false };
+    let approve = match code { 0x15 => true, 0x31 => false, _ => return false };
+    PENDING_TB_ROUTE = None;
+    let (status, _) = pdx_call(
+        sex_pdx::boot_routes::SLOT_SHELL_USB,
+        sex_pdx::usb_auth::OP_TBT_APPROVAL,
+        route,
+        approve as u64,
+        0,
+    );
+    sex_pdx::serial_record!("[shell.tb.decision] route={:#x} approve={} status={:#x}", route, approve as u8, status);
+    shell_notice(if approve { b"Thunderbolt device approved" } else { b"Thunderbolt device denied" }, 1);
+    true
+}
+
+#[derive(Clone, Copy)]
+struct PendingUsbAuth {
+    caller_pd: u32,
+    sent_at: u64,
+}
+
+static mut PENDING_USB_AUTH: [Option<PendingUsbAuth>; 8] = [None; 8];
+static mut PENDING_FIDO_STAGER: Option<(u32, u64)> = None;
+
+/// Mediates `OP_USB_FIDO` and `OP_USB_FINGERPRINT` between authorized desktop clients
+/// (`Settings`, `Spindle`, `Web`/`Browser`) and `SexUSB` over `SLOT_SHELL_USB`.
+pub(crate) unsafe fn usb_auth_receive(msg: &sex_pdx::PdxMessage) -> bool {
+    use sex_pdx::app_catalog::{self, App};
+    use sex_pdx::usb_auth::{
+        FIDO_GET_ASSERTION, FIDO_HASH_HI, FIDO_HASH_LO, FIDO_MAKE_CREDENTIAL, FP_STATUS,
+        OP_USB_FIDO, OP_USB_FINGERPRINT, USB_PD,
+    };
+
+    if msg.type_id == 1 && msg.caller_pd == USB_PD {
+        let now = sex_pdx::get_ticks();
+        let queue = &mut *core::ptr::addr_of_mut!(PENDING_USB_AUTH);
+        for slot in queue.iter_mut() {
+            if let Some(p) = *slot {
+                *slot = None;
+                if now.saturating_sub(p.sent_at) < 2_000 {
+                    let _ = pdx_reply(p.caller_pd, msg.arg0);
+                    return true;
+                }
+            }
+        }
+        return true;
+    }
+
+    if msg.type_id != OP_USB_FIDO && msg.type_id != OP_USB_FINGERPRINT {
+        return false;
+    }
+
+    let app = app_catalog::by_target(msg.caller_pd).map(|r| r.app);
+    let allowed = if msg.type_id == OP_USB_FIDO {
+        msg.caller_pd == sex_pdx::shell_ready::SHELL_PD_ID
+            || matches!(app, Some(App::Browser | App::Program | App::Spindle))
+    } else if msg.arg0 == FP_STATUS {
+        msg.caller_pd == sex_pdx::shell_ready::SHELL_PD_ID
+            || matches!(app, Some(App::Program | App::Spindle))
+    } else {
+        matches!(app, Some(App::Program | App::Spindle))
+    };
+
+    if !allowed {
+        sex_pdx::serial_record!(
+            "[shell.usb_auth.refused] caller={} op={:#x} sub={}",
+            msg.caller_pd, msg.type_id, msg.arg0
+        );
+        let _ = pdx_reply(msg.caller_pd, u64::MAX);
+        return true;
+    }
+
+    let now = sex_pdx::get_ticks();
+    if msg.type_id == OP_USB_FIDO
+        && matches!(msg.arg0, FIDO_HASH_LO | FIDO_HASH_HI | FIDO_MAKE_CREDENTIAL | FIDO_GET_ASSERTION)
+    {
+        if let Some((owner, ts)) = PENDING_FIDO_STAGER {
+            if now.saturating_sub(ts) < 2_000 && owner != msg.caller_pd {
+                let _ = pdx_reply(msg.caller_pd, u64::MAX);
+                return true;
+            }
+        }
+        if matches!(msg.arg0, FIDO_HASH_LO | FIDO_HASH_HI) {
+            PENDING_FIDO_STAGER = Some((msg.caller_pd, now));
+        } else {
+            PENDING_FIDO_STAGER = None;
+        }
+    }
+    let queue = &mut *core::ptr::addr_of_mut!(PENDING_USB_AUTH);
+    for slot in queue.iter_mut() {
+        if slot.is_some_and(|p| now.saturating_sub(p.sent_at) >= 2_000) {
+            *slot = None;
+        }
+    }
+    let Some(free_slot) = queue.iter_mut().find(|s| s.is_none()) else {
+        let _ = pdx_reply(msg.caller_pd, u64::MAX);
+        return true;
+    };
+
+    if pdx_call_checked(
+        sex_pdx::boot_routes::SLOT_SHELL_USB,
+        msg.type_id,
+        msg.arg0,
+        msg.arg1,
+        msg.arg2,
+    )
+    .is_ok()
+    {
+        *free_slot = Some(PendingUsbAuth { caller_pd: msg.caller_pd, sent_at: now });
+    } else {
+        let _ = pdx_reply(msg.caller_pd, u64::MAX);
+    }
+    true
+}
+
 pub(crate) unsafe fn notification_receive(msg: &sex_pdx::PdxMessage) -> bool {
     if msg.type_id != sex_pdx::notify::OP_NOTIFICATION { return false; }
     if msg.caller_pd != NOTIFY_BELL_PD {

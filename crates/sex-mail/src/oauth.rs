@@ -393,6 +393,284 @@ impl PkceSession {
             pct_encode(client_id),
         )
     }
+
+    /// Builds the form body for refreshing via Leeloo Keychain (`sexnet` fills
+    /// `{{secret <refresh_entry> url}}` on the checked TLS wire so the refresh token
+    /// never enters the application's request buffer).
+    pub fn refresh_token_keychain_body(client_id: &str, refresh_entry: &str) -> String {
+        format!(
+            "grant_type=refresh_token&refresh_token={{{{secret {} url}}}}&client_id={}",
+            refresh_entry,
+            pct_encode(client_id),
+        )
+    }
+}
+
+/// Sanitized Leeloo Keychain entry name for an account's OAuth2 access token (`<= 64` bytes).
+pub fn access_entry_name(account_id: &str) -> String {
+    keychain_entry("valentine.oauth.access.", account_id)
+}
+
+/// Sanitized Leeloo Keychain entry name for an account's OAuth2 refresh token (`<= 64` bytes).
+pub fn refresh_entry_name(account_id: &str) -> String {
+    keychain_entry("valentine.oauth.refresh.", account_id)
+}
+
+fn keychain_entry(prefix: &str, account_id: &str) -> String {
+    let mut s = String::from(prefix);
+    for b in account_id.bytes() {
+        if s.len() >= 64 {
+            break;
+        }
+        let c = if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            b as char
+        } else {
+            '_'
+        };
+        s.push(c);
+    }
+    s
+}
+
+/// Extracts the HTTPS host from an OAuth token URL (`https://oauth2.googleapis.com/token`
+/// -> `oauth2.googleapis.com`).
+pub fn token_host(token_url: &str) -> Option<&str> {
+    let rest = token_url.strip_prefix("https://")?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+/// Non-secret OAuth2 metadata kept in memory / Leeloo Keychain `note` field (`<= 200` bytes).
+/// Actual `access_token` and `refresh_token` secrets live **only** in Leeloo Keychain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthMeta {
+    pub account_id: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub expires_at_ms: u64,
+    pub has_refresh: bool,
+}
+
+impl OAuthMeta {
+    pub fn to_note(&self) -> String {
+        let mut s = format!(
+            "{}|{}|{}|{}",
+            self.expires_at_ms,
+            self.has_refresh as u8,
+            self.client_id,
+            self.token_url
+        );
+        if s.len() > 200 {
+            s.truncate(200);
+        }
+        s
+    }
+
+    pub fn from_note(account_id: &str, note: &str) -> Option<Self> {
+        let mut p = note.splitn(4, '|');
+        let expires_at_ms = p.next()?.parse::<u64>().ok()?;
+        let has_refresh = p.next()? == "1";
+        let client_id = p.next()?.to_string();
+        let token_url = p.next()?.to_string();
+        if client_id.is_empty() || token_url.is_empty() {
+            return None;
+        }
+        Some(Self {
+            account_id: account_id.into(),
+            token_url,
+            client_id,
+            expires_at_ms,
+            has_refresh,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OAuthMetaStore {
+    pub accounts: Vec<OAuthMeta>,
+}
+
+impl OAuthMetaStore {
+    pub fn get(&self, account_id: &str) -> Option<&OAuthMeta> {
+        self.accounts.iter().find(|a| a.account_id == account_id)
+    }
+
+    pub fn upsert(&mut self, meta: OAuthMeta) {
+        if let Some(cur) = self.accounts.iter_mut().find(|a| a.account_id == meta.account_id) {
+            *cur = meta;
+        } else {
+            self.accounts.push(meta);
+        }
+    }
+
+    pub fn needs_refresh(&self, account_id: &str, now_ms: u64) -> bool {
+        let Some(m) = self.get(account_id) else { return false };
+        m.has_refresh && m.expires_at_ms > 0 && now_ms.saturating_add(60_000) >= m.expires_at_ms
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        self.accounts.iter().map(|a| a.account_id.clone()).collect()
+    }
+}
+
+/// True if an IMAP/SMTP error indicates an expired/rejected XOAUTH2 bearer token.
+pub fn is_xoauth2_auth_error(err: &crate::Error) -> bool {
+    let crate::Error::Refused(msg) = err else { return false };
+    let u = msg.to_ascii_uppercase();
+    u.contains("AUTHENTICATIONFAILED")
+        || u.contains("XOAUTH2")
+        || u.contains("INVALID CREDENTIALS")
+        || u.contains("BEARER")
+        || msg.contains("\"401\"")
+        || msg.contains("\"400\"")
+}
+
+/// Storage and HTTP transport interface for OAuth2 PKCE + refresh-token rotation
+/// backed by Leeloo Keychain (`apps/valentine` on SexOS, in-memory Keychain in host tests).
+pub trait OAuthVault {
+    fn store_secret(&mut self, name: &str, hosts: &str, note: &str, value: &str) -> Result<(), String>;
+    fn post_form(&mut self, url: &str, form_body: &str) -> Result<Vec<u8>, String>;
+    fn post_form_secret(&mut self, url: &str, form_body: &str, secret_entry: &str) -> Result<Vec<u8>, String>;
+}
+
+/// Exchanges an authorization code or rotates a refresh token, persisting secrets ONLY
+/// via `vault` (Leeloo Keychain) and returning only non-secret [`OAuthMeta`].
+pub fn exchange_code_into_vault(
+    vault: &mut dyn OAuthVault,
+    account_id: &str,
+    mail_hosts: &str,
+    sess: &PkceSession,
+    code: &str,
+    now_ms: u64,
+) -> Result<OAuthMeta, String> {
+    let body = sess.token_exchange_body(code);
+    let raw = vault.post_form(&sess.token_url, &body)?;
+    let tok = parse_token_response(&raw).map_err(|e| format!("{e:?}"))?;
+    persist_token_pair(
+        vault,
+        account_id,
+        mail_hosts,
+        &sess.token_url,
+        &sess.client_id,
+        tok,
+        now_ms,
+        false,
+    )
+}
+
+/// Refreshes an expired/expiring access token using the Leeloo Keychain-stored
+/// refresh token (`{{secret <refresh_entry> url}}`) and rotates both entries in Keychain.
+pub fn refresh_into_vault(
+    vault: &mut dyn OAuthVault,
+    meta: &OAuthMeta,
+    mail_hosts: &str,
+    now_ms: u64,
+) -> Result<OAuthMeta, String> {
+    if !meta.has_refresh {
+        return Err(String::from("No refresh token available"));
+    }
+    let refresh_entry = refresh_entry_name(&meta.account_id);
+    let body = PkceSession::refresh_token_keychain_body(&meta.client_id, &refresh_entry);
+    let raw = vault.post_form_secret(&meta.token_url, &body, &refresh_entry)?;
+    let tok = parse_token_response(&raw).map_err(|e| format!("{e:?}"))?;
+    persist_token_pair(
+        vault,
+        &meta.account_id,
+        mail_hosts,
+        &meta.token_url,
+        &meta.client_id,
+        tok,
+        now_ms,
+        meta.has_refresh,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_token_pair(
+    vault: &mut dyn OAuthVault,
+    account_id: &str,
+    mail_hosts: &str,
+    token_url: &str,
+    client_id: &str,
+    tok: TokenResponse,
+    now_ms: u64,
+    had_refresh: bool,
+) -> Result<OAuthMeta, String> {
+    let expires_at_ms = tok
+        .expires_in
+        .map(|s| now_ms.saturating_add(s.saturating_mul(1000)))
+        .unwrap_or(0);
+    let has_refresh = tok.refresh_token.is_some() || had_refresh;
+    let meta = OAuthMeta {
+        account_id: account_id.into(),
+        token_url: token_url.into(),
+        client_id: client_id.into(),
+        expires_at_ms,
+        has_refresh,
+    };
+    let note = meta.to_note();
+    let access_entry = access_entry_name(account_id);
+    vault.store_secret(&access_entry, mail_hosts, &note, &tok.access_token)?;
+    if let Some(rt) = tok.refresh_token.as_deref() {
+        let thost = token_host(token_url).ok_or_else(|| String::from("Invalid OAuth token URL"))?;
+        let refresh_entry = refresh_entry_name(account_id);
+        vault.store_secret(&refresh_entry, thost, &note, rt)?;
+    }
+    Ok(meta)
+}
+
+/// Migrates legacy `oauth.sealed` tokens into Leeloo Keychain via `put_secret`.
+/// Returns `true` ONLY when every token (and any refresh token) was stored cleanly;
+/// callers must NOT delete the legacy sealed file when this returns `false`.
+pub fn migrate_legacy_tokens<F>(
+    legacy: &OAuthTokenStore,
+    store: &mut OAuthMetaStore,
+    mut put_secret: F,
+) -> bool
+where
+    F: FnMut(&str, &str, &str, &str) -> Result<(), String>,
+{
+    let mut all_ok = true;
+    for tok in &legacy.tokens {
+        let hosts = provider_for_email(&tok.account_id)
+            .map(|p| {
+                if p.id == "google" {
+                    "imap.gmail.com,smtp.gmail.com"
+                } else {
+                    "outlook.office365.com,smtp-mail.outlook.com"
+                }
+            })
+            .unwrap_or("localhost");
+        let meta = OAuthMeta {
+            account_id: tok.account_id.clone(),
+            token_url: tok.token_url.clone(),
+            client_id: tok.client_id.clone(),
+            expires_at_ms: tok.expires_at_ms,
+            has_refresh: tok.refresh_token.is_some(),
+        };
+        let note = meta.to_note();
+        let access_ok = put_secret(
+            &access_entry_name(&tok.account_id),
+            hosts,
+            &note,
+            &tok.access_token,
+        )
+        .is_ok();
+        let refresh_ok = match tok.refresh_token.as_deref() {
+            Some(rt) => match token_host(&tok.token_url) {
+                Some(thost) => put_secret(&refresh_entry_name(&tok.account_id), thost, &note, rt).is_ok(),
+                None => false,
+            },
+            None => true,
+        };
+        if access_ok && refresh_ok {
+            store.upsert(meta);
+        } else {
+            all_ok = false;
+        }
+    }
+    all_ok
 }
 
 /// Computes `BASE64URL-ENCODE(SHA256(ASCII(verifier)))` per RFC 7636 §4.2.
@@ -675,5 +953,46 @@ mod tests {
         assert_eq!(got.access_token, "tok_456");
         assert_eq!(got.refresh_token.as_deref(), Some("ref_1"));
         assert_eq!(got.expires_at_ms, 200_000);
+    }
+
+    #[test]
+    fn legacy_migration_preserves_sealed_store_when_keychain_put_fails() {
+        let mut legacy = OAuthTokenStore::default();
+        legacy.upsert(StoredOAuthToken {
+            account_id: "alice@gmail.com".into(),
+            token_url: GOOGLE_OAUTH.token_url.into(),
+            client_id: "cid-1".into(),
+            access_token: "acc-1".into(),
+            refresh_token: Some("ref-1".into()),
+            expires_at_ms: 100_000,
+        });
+        legacy.upsert(StoredOAuthToken {
+            account_id: "bob@outlook.com".into(),
+            token_url: MICROSOFT_OAUTH.token_url.into(),
+            client_id: "cid-2".into(),
+            access_token: "acc-2".into(),
+            refresh_token: Some("ref-2".into()),
+            expires_at_ms: 200_000,
+        });
+
+        // Simulate Keychain rejecting Bob's refresh token (e.g. full keychain / denied).
+        let bob_refresh = refresh_entry_name("bob@outlook.com");
+        let mut meta = OAuthMetaStore::default();
+        let all_ok = migrate_legacy_tokens(&legacy, &mut meta, |name, _, _, _| {
+            if name == bob_refresh {
+                Err(String::from("keychain full"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!all_ok, "caller must NOT delete oauth.sealed on partial failure");
+        assert!(meta.get("alice@gmail.com").is_some());
+        assert!(meta.get("bob@outlook.com").is_none());
+
+        // Succeeds cleanly when Keychain accepts every entry.
+        let mut meta_ok = OAuthMetaStore::default();
+        assert!(migrate_legacy_tokens(&legacy, &mut meta_ok, |_, _, _, _| Ok(())));
+        assert!(meta_ok.get("alice@gmail.com").is_some());
+        assert!(meta_ok.get("bob@outlook.com").is_some());
     }
 }

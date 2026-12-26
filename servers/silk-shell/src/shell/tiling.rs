@@ -6,9 +6,9 @@ pub(crate) fn desktop_width() -> i32 {
     DESKTOP_WIDTH.load(core::sync::atomic::Ordering::Acquire) as i32
 }
 pub(crate) fn chrome_metrics()->sex_pdx::desktop_style::chrome::Metrics {
-    sex_pdx::desktop_style::chrome::Metrics::new(sex_pdx::desktop_style::ui_scale())
+    sex_pdx::desktop_style::chrome::Metrics::from_pct(sex_pdx::desktop_style::ui_scale_pct())
 }
-pub(crate) fn desktop_bar_height()->i32 {chrome_metrics().bar()as i32}
+pub(crate) fn desktop_bar_height()->i32 {chrome_metrics().bar_pct()as i32}
 
 /// Collapsible SilkBar auto-hide state mirrored in `silk-shell` for hit-testing & work area.
 static mut SILKBAR_AUTOHIDE: silkbar_model::AutoHideState = silkbar_model::AutoHideState::new();
@@ -74,9 +74,9 @@ pub(crate) unsafe fn set_silkbar_autohide(enabled: bool) {
     sex_pdx::serial_record!("[shell.silkbar.autohide] enabled={} ok={}", enabled as u8, (status == 0) as u8);
 }
 
-pub(crate) fn frame_height()->i32 {chrome_metrics().title()as i32}
-pub(crate) fn frame_rim()->i32 {chrome_metrics().px(sex_pdx::desktop_style::chrome::RESIZE)as i32}
-pub(crate) fn frame_controls_end()->i32 {chrome_metrics().controls_end()as i32}
+pub(crate) fn frame_height()->i32 {chrome_metrics().title_pct()as i32}
+pub(crate) fn frame_rim()->i32 {chrome_metrics().px_pct(sex_pdx::desktop_style::chrome::RESIZE)as i32}
+pub(crate) fn frame_controls_end()->i32 {chrome_metrics().controls_end_pct()as i32}
 pub(crate) fn desktop_height() -> i32 {
     DESKTOP_HEIGHT.load(core::sync::atomic::Ordering::Acquire) as i32
 }
@@ -99,10 +99,10 @@ pub(crate) fn layout_maximize() -> (i32, i32, u32, u32) {
 /// Clamp surface position to stay within content area.
 /// Uses saturating arithmetic so policy drift never panics.
 pub(crate) fn clamp_position(x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
-    let top = desktop_work_top();
+    let top = desktop_bar_height();
     let max_x = (desktop_width() as u32).saturating_sub(w) as i32;
     let max_y = (desktop_height() as u32).saturating_sub(h).max(top as u32) as i32;
-    (x.clamp(0, max_x), y.clamp(desktop_bar_height(), max_y))
+    (x.clamp(0, max_x), y.clamp(top, max_y))
 }
 
 /// Bottom-right edge position for SnapEnd.

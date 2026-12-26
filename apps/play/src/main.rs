@@ -40,8 +40,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use sex_app::{files, Event, Window};
 use sex_episodes::segments::{from_chapters, skip_at, Chapter, Segment, UpNext, UpNextCard};
+use qupid_player::hud::draw_text as draw_noir_text_u16;
 use sex_media::audio_dsp::{AudioDspConfig, EqPreset};
-use sex_media::{Decoder, Player, Source, Step};
+use sex_media::{Decoder, Player, PresentAction, Source, Step};
 use sex_pdx::pixel_region::{MAX_H, MAX_W};
 
 /// The file, read through Files a piece at a time, so its size is not limited by
@@ -287,78 +288,7 @@ fn draw_noir_text(
     text: &str,
     color: u32,
 ) {
-    use sex_font::raster::{scratch_len, FX};
-    let px_size = px_h.max(10) as usize;
-    let size = (px_size * 64) as u32;
-    let asc = font.ascender(size);
-    let line_h =
-        ((font.ascender(size) - font.descender(size)) / FX + 2).max(px_size as i32) as usize;
-    let limit = (x + max_w).min(bw as i32);
-    let cr = ((color >> 16) & 0xFF) as u32;
-    let cg = ((color >> 8) & 0xFF) as u32;
-    let cb = (color & 0xFF) as u32;
-    let pad = 2usize;
-    let mut pen = x * FX;
-    let mut prev = None;
-    let mut acc = alloc::vec::Vec::new();
-    let mut glyph = alloc::vec::Vec::new();
-    for ch in text.chars() {
-        if pen / FX >= limit - 6 {
-            break;
-        }
-        let Some((gf, id, gn)) = sex_font::stack::pick(&font, ch, false) else {
-            pen += (px_h / 2) * FX;
-            prev = None;
-            continue;
-        };
-        if let Some(p) = prev {
-            pen += (if gn == 0 { gf.kerning(p, id, size) } else { 0 });
-        }
-        let adv = gf.advance(id, size);
-        let gx0 = (pen / FX) - pad as i32;
-        let gw = ((adv / FX).max(0) as usize + 2 * pad + 2).min(64);
-        if gw > 0 && line_h > 0 && line_h <= 64 {
-            let slen = scratch_len(gw, line_h);
-            if acc.len() < slen {
-                acc.resize(slen, 0);
-            }
-            if glyph.len() < gw * line_h {
-                glyph.resize(gw * line_h, 0);
-            }
-            for b in &mut glyph[..gw * line_h] {
-                *b = 0;
-            }
-            let sub = pen - (pen / FX) * FX + pad as i32 * FX;
-            gf.draw(id, size, sub, asc + FX, gw, line_h, &mut acc[..slen], &mut glyph[..gw * line_h]);
-            for row in 0..line_h {
-                let py = y + row as i32;
-                if py < 0 || py >= bh as i32 {
-                    continue;
-                }
-                let row_off = py as usize * bw;
-                for col in 0..gw {
-                    let px = gx0 + col as i32;
-                    if px < 0 || px >= limit {
-                        continue;
-                    }
-                    let a = glyph[row * gw + col] as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    let dst = buf[row_off + px as usize];
-                    let dr = (dst >> 16) & 0xFF;
-                    let dg = (dst >> 8) & 0xFF;
-                    let db = dst & 0xFF;
-                    let inv = 255 - a;
-                    buf[row_off + px as usize] = (((cr * a + dr * inv) / 255) << 16)
-                        | (((cg * a + dg * inv) / 255) << 8)
-                        | ((cb * a + db * inv) / 255);
-                }
-            }
-        }
-        pen += adv;
-        prev = (gn == 0).then_some(id);
-    }
+    draw_noir_text_u16(font, buf, bw, bh, x, y, max_w, px_h.max(10) as u16, text, color);
 }
 
 fn say(window: &mut Window, why: &[u8]) {
@@ -811,20 +741,23 @@ fn keys(window: &mut Window, player: &mut Player, ui: &mut Ui) -> Option<Outcome
 }
 
 /// Pictures per second as shown, and how many were dropped, logged every few seconds
-/// while playing (`[qupid.fps]`) and once at the end (`[qupid.fps.total]`). `late` were
-/// skipped to catch up with the clock, `busy` while Display still read the last one.
-struct Rate { since: u64, drawn_at: u64, shown: u32, late: u32, busy: u32, work_ms: u64, work_max: u64, total: (u32, u32, u32) }
+/// while playing (`[qupid.fps]` + `[media.4k60]`) and once at the end (`[qupid.fps.total]`).
+/// Present pacing & late/busy accounting are driven by `sex_media` / `sex_scanout_pacing`.
+struct Rate { since: u64, shown: u32, late: u32, busy: u32, work_ms: u64, work_max: u64, total: (u32, u32, u32) }
 
 const RATE_EVERY_MS: u64 = 5000;
+/// Video power soak: a late picture is dropped unless the last one drawn is at least
+/// this old, so a decode that never catches up still draws one every 100 ms (#1567 moved
+/// the player's own skip rule into the shared present gate).
 const SKIP_AT_MOST_MS: u64 = 100;
 
 impl Rate {
-    fn new() -> Rate { Rate { since: sex_pdx::get_ticks(), drawn_at: 0, shown: 0, late: 0, busy: 0, work_ms: 0, work_max: 0, total: (0, 0, 0) } }
+    fn new() -> Rate { Rate { since: sex_pdx::get_ticks(), shown: 0, late: 0, busy: 0, work_ms: 0, work_max: 0, total: (0, 0, 0) } }
     fn work(&mut self, ms: u64) { self.work_ms += ms; self.work_max = self.work_max.max(ms); }
     /// Starts a new period (after a report or a pause), keeping the totals.
     fn restart(&mut self) {
         let total = (self.total.0 + self.shown, self.total.1 + self.late, self.total.2 + self.busy);
-        *self = Rate { total, drawn_at: self.drawn_at, ..Rate::new() };
+        *self = Rate { total, ..Rate::new() };
     }
     fn tick(&mut self, player: &mut Player, num: u32, den: u32) {
         if sex_pdx::get_ticks() - self.since >= RATE_EVERY_MS && !player.paused() {
@@ -842,6 +775,7 @@ impl Rate {
                 self.shown as u64 * 100_000 / ms, num as u64 * 100 / den.max(1) as u64, self.shown, self.late, self.busy, ms,
                 self.work_ms, self.work_max, late_ms, at_ms
             );
+            player.emit_4k60_telemetry("qupid");
         }
         if last {
             sex_pdx::serial_record!("[qupid.fps.total] shown={} dropped_late={} dropped_busy={}",
@@ -878,6 +812,8 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
         sex_pdx::serial_record!("[qupid.upnext.armed] from_ms={} label={}", c.from_ms.map_or(-1, |m| m as i64), ui.next_label.as_deref().unwrap_or(""));
     }
     let mut player = Player::new(dec, w, h, true, false);
+    player.set_drop_late(true);
+    player.set_panel_refresh_hz(window.panel_refresh_hz());
     if ui.muted { player.set_muted(true); }
     player.set_sound_effects(ui.effects);
     if info.sample_rate > 0 && !player.has_sound() {
@@ -936,18 +872,16 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
         rate.work(sex_pdx::get_ticks() - before_step);
         match step {
             Step::Picture { n, at_ms } => {
-                // A newer picture is already due: this one is late, so skip drawing it
-                // and catch up rather than show a burst of stale pictures (a player
-                // that never catches up still draws one in every SKIP_AT_MOST_MS).
-                // Display still reads the other page: drop this picture rather than
-                // hold up decoding and sound until it is done.
-                let now = sex_pdx::get_ticks();
-                if player.behind() && now - rate.drawn_at < SKIP_AT_MOST_MS { rate.late += 1; }
-                else if window.ready() {
-                    present(window, &mut player, ui, at_ms);
-                    rate.shown += 1;
-                    rate.drawn_at = now;
-                } else { rate.busy += 1; }
+                // Unified sex-media / sex-scanout-pacing present gate (shared with
+                // qupid-player, Stream Tube, and Kaleidoscope).
+                match player.evaluate_present(window.ready()) {
+                    PresentAction::Present => {
+                        present(window, &mut player, ui, at_ms);
+                        rate.shown += 1;
+                    }
+                    PresentAction::SkipLate => rate.late += 1,
+                    PresentAction::DropBusy => rate.busy += 1,
+                }
                 // A picture that turns bright in the middle is logged with the tick it
                 // was shown at: the A/V sync gate lines these up with its beeps.
                 let mid = player.picture().get((h / 2) * w + w / 2).copied().unwrap_or(0);
@@ -1012,8 +946,8 @@ fn play(window: &mut Window, src: Box<dyn Source>, ui: &mut Ui, start_ms: u64, p
     Ok(Played { pictures: player.shown, sound_frames: player.heard, outcome, at_ms, duration_ms: player.duration_ms() })
 }
 
-/// Where each video was left, in Play's own folder: "ms<TAB>path" lines, newest first.
-const RESUME_FILE: &[u8] = b"qupid-resume.txt";
+/// Where each video was left, shared with `qupid-player`.
+const RESUME_FILE: &[u8] = qupid_player::resume::RESUME_FILE;
 const RESUME_MAX: usize = 64;
 /// Positions this close to either end are not kept: start again from the beginning.
 const RESUME_EDGE_MS: u64 = 3000;
@@ -1267,20 +1201,253 @@ fn listen(window: &mut Window, seconds: u32) {
     sound.listen(false);
 }
 
+struct MemorySource {
+    data: Vec<u8>,
+}
+
+impl Source for MemorySource {
+    fn len(&self) -> Option<u64> { Some(self.data.len() as u64) }
+    fn read_at(&mut self, at: u64, out: &mut [u8]) -> Option<usize> {
+        let pos = at as usize;
+        if pos >= self.data.len() { return Some(0); }
+        let n = out.len().min(self.data.len() - pos);
+        out[..n].copy_from_slice(&self.data[pos..pos + n]);
+        Some(n)
+    }
+}
+
+/// Builds a deterministic 2-second 640x360@30fps Matroska video in memory for `--benchmark-loop`
+/// when no `@FILE` is given on the command line.
+fn build_synthetic_mkv() -> Option<Vec<u8>> {
+    use sex_media::recording::{Config, Drain, Encoder};
+    let (w, h, fps, total_frames) = (640u32, 360u32, 30u32, 60u64);
+    let mut enc = Encoder::new(Config { width: w, height: h, fps }).ok()?;
+    let mut out = Vec::new();
+    let mut pixels = alloc::vec![0u32; (w * h) as usize];
+    let drain_mem = |enc: &mut Encoder, out: &mut Vec<u8>| -> Option<bool> {
+        loop {
+            match enc.output().ok()? {
+                Drain::NeedFrame => return Some(false),
+                Drain::End => return Some(true),
+                Drain::Write(wr) => {
+                    let end = wr.offset as usize + wr.bytes.len();
+                    if out.len() < end { out.resize(end, 0); }
+                    out[wr.offset as usize..end].copy_from_slice(wr.bytes);
+                    enc.acknowledge(wr.token, wr.bytes.len()).ok()?;
+                }
+            }
+        }
+    };
+    drain_mem(&mut enc, &mut out)?;
+    for f in 0..total_frames {
+        let phase = (f * 7) as u32;
+        for y in 0..h {
+            let row = (y * w) as usize;
+            for x in 0..w {
+                let r = ((x + phase) & 0xFF) as u32;
+                let g = ((y * 2 + phase) & 0xFF) as u32;
+                let b = (((x ^ y) + f as u32 * 11) & 0xFF) as u32;
+                pixels[row + x as usize] = (r << 16) | (g << 8) | b;
+            }
+        }
+        enc.frame(&pixels, f * 1000 / fps as u64).ok()?;
+        drain_mem(&mut enc, &mut out)?;
+    }
+    enc.finish().ok()?;
+    if !drain_mem(&mut enc, &mut out)? { return None; }
+    Some(out)
+}
+
+struct BenchmarkOpts<'a> {
+    seconds: u32,
+    headless: bool,
+    target: Option<&'a [u8]>,
+}
+
+fn parse_benchmark_opts<'a>(words: &[&'a [u8]]) -> Option<BenchmarkOpts<'a>> {
+    let mut seconds: Option<u32> = None;
+    let mut headless = false;
+    let mut target: Option<&'a [u8]> = None;
+    let mut i = 0usize;
+    while i < words.len() {
+        let w = words[i];
+        if w == b"--benchmark-loop" {
+            let next = words.get(i + 1).and_then(|s| core::str::from_utf8(s).ok()).and_then(|s| s.parse::<u32>().ok());
+            seconds = Some(next.unwrap_or(30).clamp(1, 3600));
+            if next.is_some() { i += 2; continue; }
+        } else if let Some(rest) = w.strip_prefix(b"--benchmark-loop=") {
+            let parsed = core::str::from_utf8(rest).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(30);
+            seconds = Some(parsed.clamp(1, 3600));
+        } else if w == b"--headless" {
+            headless = true;
+        } else if !w.starts_with(b"--") && target.is_none() {
+            target = Some(w);
+        }
+        i += 1;
+    }
+    seconds.map(|s| BenchmarkOpts { seconds: s, headless, target })
+}
+
+fn run_benchmark_loop(window: Option<&mut Window>, opts: BenchmarkOpts<'_>) -> ! {
+    let t0 = sex_pdx::get_ticks();
+    let deadline = t0.saturating_add(opts.seconds as u64 * 1000);
+    let mut window = window;
+    let (src_opt, mode): (Option<Box<dyn Source>>, &'static str) = match opts.target {
+        Some(path) if path.starts_with(b"http://") || path.starts_with(b"https://") => {
+            if let Some(w) = window.as_deref_mut() {
+                let url = core::str::from_utf8(path).unwrap_or("");
+                match HttpSource::open(w, url) {
+                    Ok(hs) => (Some(Box::new(hs)), "http"),
+                    Err(why) => { fail(w, why.as_bytes()); sex_pdx::task_finish(1); }
+                }
+            } else {
+                (None, "http_nowin")
+            }
+        }
+        Some(path) => {
+            if let Some(w) = window.as_deref_mut() {
+                let open_path = path.strip_prefix(b"@");
+                let sized = match files::size(w, path) {
+                    Ok(len) => Ok((path.to_vec(), len)),
+                    Err(e) => match open_path {
+                        Some(stripped) => files::size(w, stripped).map(|len| (stripped.to_vec(), len)),
+                        None => Err(e),
+                    },
+                };
+                match sized {
+                    Ok((resolved, len)) => {
+                        let wp: *mut Window = w;
+                        (Some(Box::new(FileSource { window: wp, path: resolved, len, cache: Vec::new(), cache_at: 0 })), "file")
+                    }
+                    Err(e) => { fail(w, files::message(e)); sex_pdx::task_finish(1); }
+                }
+            } else {
+                (None, "file_nowin")
+            }
+        }
+        None => match build_synthetic_mkv() {
+            Some(bytes) => (Some(Box::new(MemorySource { data: bytes })), "synthetic_mkv"),
+            None => (None, "synthetic_raster"),
+        },
+    };
+
+    let (mut loops, mut frames, mut dropped_late, mut dropped_busy) = (1u64, 0u64, 0u64, 0u64);
+    if let Some(src) = src_opt {
+        if let Ok(dec) = Decoder::open(src) {
+            let info = dec.info.clone();
+            let (w, h) = sex_media::fit(info.width as usize, info.height as usize, MAX_W, MAX_H);
+            let mut player = Player::new(dec, w.max(64), h.max(64), true, false);
+            let mut ui = Ui {
+                viewport: Default::default(), last_click: None, subs: None, controls: None, controls_until: 0,
+                item: (0, 1), drawn_ms: 0, chapters: Vec::new(), segments: Vec::new(), card: None,
+                chapter_list_until: 0, muted: true, next_label: None, up_next: None, up_next_left: None,
+                sound_menu: None, effects: AudioDspConfig::default(),
+            };
+            player.set_muted(true);
+            let mut drawn_at = 0u64;
+            while sex_pdx::get_ticks() < deadline {
+                if let Some(win) = window.as_deref_mut() {
+                    if let Some(Outcome::Closed) = keys(win, &mut player, &mut ui) { break; }
+                }
+                match player.step() {
+                    Step::Picture { at_ms, .. } => {
+                        let now = sex_pdx::get_ticks();
+                        if player.behind() && now.saturating_sub(drawn_at) < SKIP_AT_MOST_MS {
+                            dropped_late += 1;
+                        } else if opts.headless {
+                            frames += 1;
+                            drawn_at = now;
+                        } else if let Some(win) = window.as_deref_mut() {
+                            if win.ready() {
+                                present(win, &mut player, &mut ui, at_ms);
+                                frames += 1;
+                                drawn_at = now;
+                            } else {
+                                dropped_busy += 1;
+                            }
+                        } else {
+                            frames += 1;
+                            drawn_at = now;
+                        }
+                    }
+                    Step::Wait { ms } => { let _ = sex_pdx::sys_wait_self_ticks(ms.clamp(1, 16)); }
+                    Step::Paused => { let _ = sex_pdx::sys_wait_self_ticks(16); }
+                    Step::Ended => {
+                        if sex_pdx::get_ticks() >= deadline { break; }
+                        player.seek(0);
+                        player.play();
+                        loops += 1;
+                    }
+                }
+            }
+            let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
+            sex_pdx::serial_record!(
+                "[play.benchmark] mode={} headless={} seconds={} loops={} frames={} dropped_late={} dropped_busy={} ms={} fps_x100={}",
+                mode, opts.headless as u8, opts.seconds, loops, frames, dropped_late, dropped_busy, elapsed_ms,
+                frames.saturating_mul(100_000) / elapsed_ms
+            );
+            sex_app::launch::exit(0);
+        }
+    }
+
+    // Fallback deterministic 30 Hz synthetic rasterizer if no FFmpeg codec is available.
+    let (rw, rh) = (640usize, 360usize);
+    let mut scratch = if opts.headless || window.is_none() { alloc::vec![0u32; rw * rh] } else { Vec::new() };
+    while sex_pdx::get_ticks() < deadline {
+        if let Some(win) = window.as_deref_mut() {
+            while let Some(e) = win.poll() {
+                if let Event::Close = e { sex_app::launch::exit(0); }
+            }
+            if !opts.headless {
+                let buf = win.frame(rw, rh);
+                let phase = (frames * 7) as u32;
+                for y in 0..rh {
+                    let row = y * rw;
+                    for x in 0..rw {
+                        buf[row + x] = (((x as u32 + phase) & 0xFF) << 16) | (((y as u32 * 2 + phase) & 0xFF) << 8) | ((x as u32 ^ y as u32) & 0xFF);
+                    }
+                }
+                win.show_frame(rw, rh);
+            } else {
+                scratch.fill((frames as u32).wrapping_mul(0x010101));
+            }
+        } else {
+            scratch.fill((frames as u32).wrapping_mul(0x010101));
+        }
+        frames += 1;
+        let _ = sex_pdx::sys_wait_self_ticks(33);
+    }
+    let elapsed_ms = sex_pdx::get_ticks().saturating_sub(t0).max(1);
+    sex_pdx::serial_record!(
+        "[play.benchmark] mode=synthetic_raster headless={} seconds={} loops=1 frames={} dropped_late=0 dropped_busy=0 ms={} fps_x100={}",
+        opts.headless as u8, opts.seconds, frames, elapsed_ms, frames.saturating_mul(100_000) / elapsed_ms
+    );
+    sex_app::launch::exit(0)
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // `--thumb` runs hidden for Files and Loom: no window, one picture, then the run ends.
+    // `--thumb` and headless `--benchmark-loop` (without `@FILE`) run without opening a window.
     {
         let mut buf = [0u8; sex_pdx::fs::ARGS_MAX];
         let n = sex_app::files::direct::args(&mut buf);
         let words: Vec<&[u8]> = buf[..n].split(|b| *b == b' ').filter(|w| !w.is_empty()).collect();
         if let Some(status) = thumb::run(&words) { sex_app::launch::exit(status); }
+        if let Some(opts) = parse_benchmark_opts(&words) {
+            if opts.headless && opts.target.is_none() {
+                run_benchmark_loop(None, opts);
+            }
+        }
     }
     let mut window = Window::open();
     window.title(b"Qupid");
     let mut args = [0u8; sex_pdx::fs::ARGS_MAX];
     let given = files::args(&mut window, &mut args);
     let words: Vec<&[u8]> = given.split(|b| *b == b' ').filter(|w| !w.is_empty()).collect();
+    if let Some(opts) = parse_benchmark_opts(&words) {
+        sex_pdx::serial_record!("[play.ready] target={} task={}", window.target, window.task);
+        run_benchmark_loop(Some(&mut window), opts);
+    }
     let number = |w: Option<&&[u8]>| w.and_then(|w| core::str::from_utf8(w).ok()).and_then(|t| t.parse::<u32>().ok());
     if words.is_empty() { library::run(&mut window, &[]); }
     if words.first() == Some(&&b"--library"[..]) { library::run(&mut window, &words[1..]); }

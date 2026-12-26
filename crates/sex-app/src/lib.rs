@@ -379,6 +379,26 @@ impl Window {
     /// The width and height of the window's pixel area, as Shell last reported it
     /// (see [`Event::Resize`]). Pixels shown beyond it are cut off.
     pub fn size(&self) -> (usize, usize) { self.size }
+    /// Query the active display panel's real mode refresh rate in Hz from `sexdisplay`
+    /// (e.g. `360` on x17, `240`, `144`, or `60`), never assuming a fixed 60 Hz.
+    pub fn panel_refresh_hz(&self) -> u32 {
+        if let Ok(word) = pdx_call_checked(
+            SLOT_DISPLAY,
+            sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS,
+            self.surface,
+            0,
+            0,
+        ) {
+            // Error codes set bit 63; valid packed caps pack max_refresh_hz in [63:48].
+            if (word & (1u64 << 63)) == 0 {
+                let hz = ((word >> 48) & 0xffff) as u32;
+                if (30..=u32::from(sex_pdx::gpu_direct::MAX_REFRESH_HZ)).contains(&hz) {
+                    return hz;
+                }
+            }
+        }
+        60
+    }
     /// Asks Shell for keys it otherwise keeps (`sex_pdx::app_key::DESKTOP_KEYS`: Tab,
     /// backtick, F1-F10, F12, Scroll Lock, Insert; F11 stays Shell's) and/or numpad marks
     /// (`KEYPAD`: [`Key::keypad`]). Lasts for this run; ask again to change it.
@@ -563,7 +583,19 @@ impl Window {
         if m.type_id == sex_pdx::program_tray::OP_TRAY_EVENT { tray::receive(m); return None; }
         // Voyeur's questions wait for `search::asked` and `search::activated`.
         if sex_pdx::search::shell_opcode(m.type_id) { search::receive(m); return None; }
+        // Collar FileChooser Portal messages for Loom (`OP_FILE_CHOOSER*`).
+        if matches!(
+            m.type_id,
+            sex_pdx::file_chooser::OP_FILE_CHOOSER
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_DATA
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_CANCEL
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_REPLY
+        ) {
+            files::portal_receive(m);
+            return None;
+        }
         if let Some(on) = sex_pdx::a11y::decode_state(m.type_id, m.arg0, m.arg1) { a11y::told(on); return None; }
+        if gamepad::receive(m) { return None; }
         if let Some(kind) = lifecycle::close_request(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) {
             doc::note_close(kind);
             return Some(Event::Close);
@@ -987,6 +1019,58 @@ pub mod a11y {
         if !on() || bytes.len() > wire::MAX_UPDATE { return false; }
         wire::pieces(bytes).all(|[a, b, c]| send(a, b, c))
     }
+
+    /// Minimal accessibility node descriptor for non-Weft apps (e.g. Kaleidoscope Web DOM).
+    #[derive(Clone, Debug)]
+    pub struct WireNode<'a> {
+        pub id: u64,
+        pub role: u8,
+        pub label: &'a str,
+        pub value: &'a str,
+        pub description: &'a str,
+        pub disabled: bool,
+        pub hidden: bool,
+        pub children: &'a [u64],
+    }
+
+    /// Encodes a tree update in `WA11` v1 wire format (`sex_pdx::a11y::scan` compatible).
+    pub fn encode_update(
+        full: bool,
+        root: Option<u64>,
+        focus: u64,
+        nodes: &[WireNode<'_>],
+    ) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(32 + nodes.len() * 48);
+        out.extend_from_slice(wire::MAGIC);
+        out.push(wire::VERSION);
+        out.push(full as u8);
+        if full {
+            out.extend_from_slice(&root.unwrap_or(1).to_le_bytes());
+        }
+        out.extend_from_slice(&focus.to_le_bytes());
+        out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+        let put_str = |buf: &mut alloc::vec::Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for n in nodes {
+            out.extend_from_slice(&n.id.to_le_bytes());
+            out.push(n.role);
+            let flags = (n.disabled as u32) | ((n.hidden as u32) << 1);
+            out.extend_from_slice(&flags.to_le_bytes());
+            put_str(&mut out, n.label);
+            put_str(&mut out, n.value);
+            put_str(&mut out, n.description);
+            put_str(&mut out, "");
+            put_str(&mut out, "");
+            out.extend_from_slice(&[0u8; 16]); // position, set_size, level, actions
+            out.extend_from_slice(&(n.children.len() as u32).to_le_bytes());
+            for &c in n.children {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        out
+    }
     fn send(a: u64, b: u64, c: u64) -> bool {
         for _ in 0..1000 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, wire::OP_A11Y, a, b, c) {
@@ -996,6 +1080,88 @@ pub mod a11y {
             }
         }
         false
+    }
+}
+
+/// Live USB & Bluetooth gamepads forwarded by Shell ([`sex_pdx::gamepad`]).
+pub mod gamepad {
+    use sex_pdx::gamepad as wire;
+    use sex_pdx::PdxMessage;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PadEvent {
+        Attach(wire::AttachInfo),
+        Report { dev_id: i32, len: u8, data: [u8; 64] },
+        Detach(i32),
+    }
+
+    const CAP: usize = 32;
+    static mut QUEUE: [Option<PadEvent>; CAP] = [None; CAP];
+    static mut HEAD: usize = 0;
+    static mut LEN: usize = 0;
+    static mut REASM_ID: i32 = -1;
+    static mut REASM_BUF: [u8; 64] = [0; 64];
+    static mut REASM_LEN: usize = 0;
+
+    fn push(ev: PadEvent) {
+        unsafe {
+            let q = &mut *core::ptr::addr_of_mut!(QUEUE);
+            if LEN == CAP {
+                q[HEAD] = None;
+                HEAD = (HEAD + 1) % CAP;
+                LEN -= 1;
+            }
+            let tail = (HEAD + LEN) % CAP;
+            q[tail] = Some(ev);
+            LEN += 1;
+        }
+    }
+
+    pub fn poll() -> Option<PadEvent> {
+        unsafe {
+            if LEN == 0 { return None; }
+            let q = &mut *core::ptr::addr_of_mut!(QUEUE);
+            let out = q[HEAD].take();
+            HEAD = (HEAD + 1) % CAP;
+            LEN -= 1;
+            out
+        }
+    }
+
+    pub(crate) fn receive(m: &PdxMessage) -> bool {
+        match m.type_id {
+            wire::OP_GAMEPAD_ATTACH => {
+                push(PadEvent::Attach(wire::unpack_attach(m.arg0, m.arg1)));
+                true
+            }
+            wire::OP_GAMEPAD_DETACH => {
+                push(PadEvent::Detach(wire::unpack_detach(m.arg0)));
+                true
+            }
+            wire::OP_GAMEPAD_REPORT => {
+                let Some((dev_id, len, eof, chunk)) = wire::unpack_report_chunk(m.arg0, m.arg1, m.arg2) else {
+                    return true;
+                };
+                unsafe {
+                    if REASM_ID != dev_id {
+                        REASM_ID = dev_id;
+                        REASM_LEN = 0;
+                    }
+                    let take = len.min(64 - REASM_LEN);
+                    REASM_BUF[REASM_LEN..REASM_LEN + take].copy_from_slice(&chunk[..take]);
+                    REASM_LEN += take;
+                    if eof || REASM_LEN >= 64 {
+                        let n = REASM_LEN.min(64) as u8;
+                        let mut data = [0u8; 64];
+                        data[..n as usize].copy_from_slice(&REASM_BUF[..n as usize]);
+                        REASM_LEN = 0;
+                        push(PadEvent::Report { dev_id, len: n, data });
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1686,7 +1852,10 @@ pub mod files {
         /// TSC cycles spent per step of reads, for the one line a long read logs:
         /// offering the buffer, waiting for Files, checking sums, ordinary reads.
         static SPENT: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+        #[cfg(target_arch = "x86_64")]
         fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+        #[cfg(not(target_arch = "x86_64"))]
+        fn tsc() -> u64 { unreachable!("x86_64 rdtsc invoked on non-x86_64 host") }
         fn spent(step: usize, since: u64) { SPENT[step].fetch_add(tsc().wrapping_sub(since), core::sync::atomic::Ordering::Relaxed); }
         /// Shortest read worth a direct read: below it the copies cost less than the loan.
         const DIRECT_MIN: usize = 1 << 20;
@@ -2411,6 +2580,220 @@ pub mod files {
     /// Answers a question with `path` (`@/...`), or cancels it with `None`.
     pub fn answer(window: &mut Window, q: &Question, path: Option<&[u8]>) -> Result<(), Error> {
         request(window, w::ANSWER, path.unwrap_or(b""), q.row as u64, q.ticket as u64).map(|_| ())
+    }
+
+    static PORTAL_SEQ_NEXT: AtomicU32 = AtomicU32::new(1);
+    static mut PORTAL_CHOOSER: Option<sex_pdx::file_chooser::ChooserRequest> = None;
+    static mut LOOM_SUGGEST_ASM: sex_pdx::file_chooser::PathChunkAssembler =
+        sex_pdx::file_chooser::PathChunkAssembler::EMPTY;
+    static mut CALLER_GRANT_ASM: sex_pdx::file_chooser::MultiPathAssembler =
+        sex_pdx::file_chooser::MultiPathAssembler::EMPTY;
+    static mut PORTAL_OUTGOING_SEQ: u32 = 0;
+    static mut PORTAL_REPLY: Option<(
+        u32,
+        sex_pdx::file_chooser::ChooserMode,
+        sex_pdx::file_chooser::ChooserStatus,
+        alloc::vec::Vec<sex_pdx::file_chooser::CollarGrantToken>,
+    )> = None;
+
+    pub(super) fn portal_receive(m: &sex_pdx::PdxMessage) {
+        use sex_pdx::file_chooser::{
+            validate_grant_access, ChooserMode, ChooserReply, ChooserRequest, ChooserStatus,
+            CollarGrantToken, MAX_REPLY_GRANTS, OP_FILE_CHOOSER, OP_FILE_CHOOSER_CANCEL,
+            OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
+        };
+        // Only Shell (`caller_pd == 3`) is trusted to deliver portal requests and replies.
+        if m.caller_pd != super::SHELL {
+            return;
+        }
+        unsafe {
+            match m.type_id {
+                OP_FILE_CHOOSER => {
+                    if let Some((seq, mode, ro, _fcnt, slen, caller_pd)) =
+                        ChooserRequest::decode_open([m.arg0, m.arg1, m.arg2])
+                    {
+                        if let Some(mut req) = ChooserRequest::new(seq, caller_pd, mode)
+                            .and_then(|r| r.with_read_only(ro))
+                        {
+                            let sugg_asm = &mut *core::ptr::addr_of_mut!(LOOM_SUGGEST_ASM);
+                            if slen > 0 && sugg_asm.sequence == seq {
+                                if let Some(sugg) = sugg_asm.as_complete_bytes() {
+                                    if let Some(updated) = req.with_suggested_name(sugg) {
+                                        req = updated;
+                                    }
+                                }
+                            }
+                            sugg_asm.reset(0, 0);
+                            PORTAL_CHOOSER = Some(req);
+                        }
+                    }
+                }
+                OP_FILE_CHOOSER_DATA => {
+                    let raw = [m.arg0, m.arg1, m.arg2];
+                    if let Some((seq, _, _, _, _)) = sex_pdx::file_chooser::decode_multi_data_chunk(raw) {
+                        if PORTAL_OUTGOING_SEQ != 0 && seq == PORTAL_OUTGOING_SEQ {
+                            let _ = (*core::ptr::addr_of_mut!(CALLER_GRANT_ASM)).push(raw);
+                        } else {
+                            let _ = (*core::ptr::addr_of_mut!(LOOM_SUGGEST_ASM)).push(raw);
+                        }
+                    }
+                }
+                OP_FILE_CHOOSER_CANCEL => {
+                    let seq = m.arg0 as u32;
+                    if PORTAL_CHOOSER.is_some_and(|r| r.sequence == seq) {
+                        PORTAL_CHOOSER = None;
+                    }
+                }
+                OP_FILE_CHOOSER_REPLY => {
+                    if let Some((seq, mode, status, count, _pd, _epoch)) =
+                        ChooserReply::decode_summary([m.arg0, m.arg1, m.arg2])
+                    {
+                        let mut tokens = alloc::vec::Vec::new();
+                        if status == ChooserStatus::Granted {
+                            let grant_asm = &mut *core::ptr::addr_of_mut!(CALLER_GRANT_ASM);
+                            if grant_asm.sequence == seq {
+                                let n = (count as usize).min(MAX_REPLY_GRANTS);
+                                let writable = mode.is_save();
+                                let is_dir = mode == ChooserMode::PickFolder;
+                                for idx in 0..n {
+                                    if let Some(bytes) = grant_asm.slot_bytes(seq, idx) {
+                                        if let Some(tok) = CollarGrantToken::new(bytes, seq as u64, writable, is_dir) {
+                                            if validate_grant_access(&tok, tok.path_bytes(), writable) {
+                                                tokens.push(tok);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            grant_asm.reset(0);
+                        }
+                        if PORTAL_OUTGOING_SEQ == seq {
+                            PORTAL_OUTGOING_SEQ = 0;
+                        }
+                        let final_status = if status == ChooserStatus::Granted && tokens.is_empty() {
+                            ChooserStatus::Denied
+                        } else {
+                            status
+                        };
+                        PORTAL_REPLY = Some((seq, mode, final_status, tokens));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Starts a Collar FileChooser portal request with Shell (`OP_FILE_CHOOSER`).
+    pub fn start_chooser(
+        window: &Window,
+        mode: sex_pdx::file_chooser::ChooserMode,
+        suggested_name: &[u8],
+    ) -> Option<u32> {
+        use sex_pdx::file_chooser::{
+            pack_multi_data_chunk, ChooserRequest, OP_FILE_CHOOSER, OP_FILE_CHOOSER_DATA,
+        };
+        let next = PORTAL_SEQ_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let seq = next.max(1);
+        let mut req = ChooserRequest::new(seq, window.target, mode)?;
+        if !suggested_name.is_empty() {
+            if let Some(updated) = req.with_suggested_name(suggested_name) {
+                req = updated;
+            }
+        }
+        unsafe {
+            PORTAL_OUTGOING_SEQ = seq;
+            (*core::ptr::addr_of_mut!(CALLER_GRANT_ASM)).reset(seq);
+        }
+        let sugg = req.suggested_name();
+        if !sugg.is_empty() {
+            let total = sugg.len() as u16;
+            for (idx, chunk) in sugg.chunks(16).enumerate() {
+                let d = pack_multi_data_chunk(seq, 0, idx as u8, total, chunk);
+                let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+            }
+        }
+        let w = req.wire_open();
+        if sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER, w[0], w[1], w[2]).is_ok() {
+            Some(seq)
+        } else {
+            unsafe { PORTAL_OUTGOING_SEQ = 0; }
+            None
+        }
+    }
+
+    /// Cancels an active Collar FileChooser portal request (`OP_FILE_CHOOSER_CANCEL`).
+    pub fn cancel_chooser(window: &Window, seq: u32) {
+        let _ = sex_pdx::pdx_call_checked(
+            sex_pdx::SLOT_SHELL,
+            sex_pdx::file_chooser::OP_FILE_CHOOSER_CANCEL,
+            seq as u64,
+            window.target as u64,
+            0,
+        );
+        unsafe {
+            if PORTAL_OUTGOING_SEQ == seq {
+                PORTAL_OUTGOING_SEQ = 0;
+            }
+        }
+    }
+
+    /// Pending Collar FileChooser request delivered to Loom via Shell (`OP_FILE_CHOOSER`).
+    pub fn take_chooser_request() -> Option<sex_pdx::file_chooser::ChooserRequest> {
+        unsafe { PORTAL_CHOOSER.take() }
+    }
+
+    /// Takes a completed Collar FileChooser reply (`OP_FILE_CHOOSER_REPLY`) for client windows.
+    pub fn take_chooser_reply() -> Option<(
+        u32,
+        sex_pdx::file_chooser::ChooserMode,
+        sex_pdx::file_chooser::ChooserStatus,
+        alloc::vec::Vec<sex_pdx::file_chooser::CollarGrantToken>,
+    )> {
+        unsafe { PORTAL_REPLY.take() }
+    }
+
+    /// Sends Loom's decision (one or more `@/` paths, or empty to cancel) back to Shell.
+    pub fn reply_chooser(
+        req: &sex_pdx::file_chooser::ChooserRequest,
+        granted_paths: &[&[u8]],
+    ) -> bool {
+        use sex_pdx::file_chooser::{
+            pack_multi_data_chunk, ChooserMode, ChooserReply, ChooserStatus, CollarGrantToken,
+            MAX_REPLY_GRANTS, OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
+        };
+        let reply = if !granted_paths.is_empty() {
+            let is_dir = matches!(req.mode, ChooserMode::PickFolder);
+            let mut grants = alloc::vec::Vec::new();
+            for (grant_idx, path) in granted_paths.iter().take(MAX_REPLY_GRANTS).enumerate() {
+                let Some(grant) = CollarGrantToken::new(path, req.sequence as u64, !req.read_only_grant, is_dir) else {
+                    return false;
+                };
+                let tok = grant.as_bytes();
+                let total = tok.len() as u16;
+                for (chunk_idx, chunk) in tok.chunks(16).enumerate() {
+                    let d = pack_multi_data_chunk(req.sequence, grant_idx as u8, chunk_idx as u8, total, chunk);
+                    let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+                }
+                grants.push(grant);
+            }
+            let Some(r) = ChooserReply::granted(req, 1, &grants) else {
+                return false;
+            };
+            r
+        } else {
+            let Some(r) = ChooserReply::non_grant(
+                req.sequence,
+                req.caller_pd,
+                req.mode,
+                ChooserStatus::Cancelled,
+                1,
+            ) else {
+                return false;
+            };
+            r
+        };
+        let w = reply.wire_summary();
+        sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_REPLY, w[0], w[1], w[2]).is_ok()
     }
 
     /// Raw removable disks (`sex_pdx::disks`), for a program that reshapes them. The first
@@ -3338,7 +3721,9 @@ pub mod net {
             if !url.secure { return Err(Error::Keychain); }
             let mut ex = Self::start(window, req, cookie, max)?;
             let head = find(&ex.out, b"\r\n\r\n").map(|n| n + 4).ok_or(Error::Address)?;
-            if head > w::SECRET_SEND_MAX { ex.cancel(window); return Err(Error::Address); }
+            let body_has_secret = find(&ex.out[head..], b"{{secret ").is_some() || find(&ex.out[head..], b"{{secret%20").is_some();
+            let secret_len = if body_has_secret { ex.out.len() } else { head };
+            if secret_len > w::SECRET_SEND_MAX { ex.cancel(window); return Err(Error::Address); }
             ex.secret = Some((alloc::string::String::from(name), false));
             Ok(ex)
         }
@@ -3452,17 +3837,20 @@ pub mod net {
                     _ => return Err(Error::Secure),
                 },
                 Setup::Send { at: 0 } if self.secret.is_some() => {
-                    // The head goes whole, with the key filled in by the network service.
+                    // The head (or full small request when body carries `{{secret ...}}`) goes whole,
+                    // with the key filled in by the network service.
                     let head = find(&self.out, b"\r\n\r\n").map_or(self.out.len(), |n| n + 4);
+                    let body_has_secret = find(&self.out[head..], b"{{secret ").is_some() || find(&self.out[head..], b"{{secret%20").is_some();
+                    let send_len = if body_has_secret { self.out.len() } else { head };
                     if let Some((name, authorized)) = self.secret.as_mut() {
                         if !*authorized {
                             crate::keychain::authorize(flow.0, name).map_err(|_| Error::Keychain)?;
                             *authorized = true;
                         }
                     }
-                    region()?[..head].copy_from_slice(&self.out[..head]);
-                    match call_on(window, flow, w::SEND_SECRET, head as u64)? {
-                        (w::OK, _) => self.setup = Setup::Send { at: head },
+                    region()?[..send_len].copy_from_slice(&self.out[..send_len]);
+                    match call_on(window, flow, w::SEND_SECRET, send_len as u64)? {
+                        (w::OK, _) => self.setup = Setup::Send { at: send_len },
                         (w::WAIT, _) => moved = false,
                         (w::DENIED, _) => return Err(Error::Keychain),
                         r => { ok(r)?; return Err(Error::Failed); }
@@ -3724,12 +4112,21 @@ pub mod net {
         Ok(())
     }
 
+    pub use sex_fetch::Request;
+
     /// Sends one HTTP/1.1 request (any method, headers, body) and reads the reply,
     /// undoing chunked framing and gzip/deflate. `cookie` is the jar's `Cookie` value
     /// for this address. Redirects are the caller's to follow (each hop may set
     /// cookies). Bodies larger than `max` after decoding fail.
     pub fn request(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Response, Error> {
         let mut ex = Exchange::start(window, req, cookie, max)?;
+        wait(window, &mut ex)?;
+        ex.finish()
+    }
+
+    /// As [`request`], filling `{{secret NAME ...}}` from Leeloo Keychain on the wire.
+    pub fn request_secret(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize, name: &str) -> Result<Response, Error> {
+        let mut ex = Exchange::start_secret(window, req, cookie, max, name)?;
         wait(window, &mut ex)?;
         ex.finish()
     }

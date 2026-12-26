@@ -50,6 +50,16 @@ pub const USES: u8 = 10;
 /// TOTP code from the entry stored inside [`STORE_PATH`] without revealing its secret;
 /// value = `code | (remaining_secs << 24)`.
 pub const TOTP: u8 = 11;
+/// Any named program: adds or updates an entry strictly scoped to `<program>.<suffix>`
+/// and `programs == [program]`, so an app can rotate its own OAuth refresh tokens or
+/// store its own local backup key in Leeloo Keychain without touching other apps' entries.
+pub const PUT_OWN: u8 = 12;
+/// Any named program: prunes an entry strictly owned by `<program>.`.
+pub const PRUNE_OWN: u8 = 13;
+/// Any named program: reads back a local-only key (`hosts == ["localhost"]`,
+/// `programs == [program]`, name `<program>.*`) via [`OWN_FILE`] for local encryption
+/// (e.g. Aftercare backup passphrase). Network credentials are always `DENIED`.
+pub const GET_OWN: u8 = 14;
 
 pub const OK: u8 = 0;
 /// No such entry, or not one the caller may use (the same answer, so a program cannot
@@ -78,6 +88,7 @@ pub const USES_MAX: usize = 200;
 /// File names in the caller's own folder.
 pub const LIST_FILE: &str = ".keychain.list";
 pub const USES_FILE: &str = ".keychain.uses";
+pub const OWN_FILE: &str = ".keychain.own";
 /// Bytes of source a STEP takes at most.
 pub const STEP_BYTES: usize = 1024 * 1024;
 pub const SETTINGS: &[u8] = b"tatami";
@@ -343,6 +354,18 @@ mod serve {
                     Some(name) => totp(host, &name),
                     None => (INVALID, 0),
                 }
+                PUT_OWN => match self.take_staged(who.pd, arg1) {
+                    Some(text) => put_own(host, program, text),
+                    None => (INVALID, 0),
+                }
+                PRUNE_OWN => match self.take_staged(who.pd, arg1) {
+                    Some(name) => prune_own(host, program, &name),
+                    None => (INVALID, 0),
+                }
+                GET_OWN => match self.take_staged(who.pd, arg1) {
+                    Some(name) => get_own(host, program, &name),
+                    None => (INVALID, 0),
+                }
                 _ => (INVALID, 0),
             };
             Some(reply(status, value))
@@ -546,6 +569,65 @@ mod serve {
         (OK, (code as u64) | (rem << 24))
     }
 
+    fn owns_prefix(program: &[u8], name: &[u8]) -> bool {
+        name.strip_prefix(program).is_some_and(|rest| rest.starts_with(b"."))
+    }
+
+    fn is_own_entry(e: &lk::Entry, program: &[u8]) -> bool {
+        owns_prefix(program, e.name.as_bytes())
+            && e.programs.len() == 1
+            && e.programs[0].as_bytes() == program
+    }
+
+    fn put_own(host: &mut impl Host, program: &[u8], mut text: Vec<u8>) -> (u8, u64) {
+        let parsed = (|| {
+            let t = core::str::from_utf8(&text).ok()?;
+            let mut l = t.splitn(6, '\n');
+            let (name, kind, hosts, programs, note, value) = (l.next()?, l.next()?, l.next()?, l.next()?, l.next()?, l.next()?);
+            let list = |s: &str| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect::<Vec<_>>();
+            Some(lk::Entry {
+                name: name.into(), kind: lk::Kind::from_word(kind)?, hosts: list(hosts), programs: list(programs),
+                note: note.into(), value: value.as_bytes().to_vec(), created: 0, last_used: 0,
+            })
+        })();
+        lk::wipe(&mut text);
+        let Some(mut e) = parsed else { return (INVALID, 0) };
+        if !is_own_entry(&e, program) { return (DENIED, 0); }
+        e.created = host.now();
+        let mut s = match load(host) { Ok(s) => s, Err(err) => return (err, 0) };
+        if let Some(existing) = s.get(e.name.as_bytes()) {
+            if !is_own_entry(existing, program) { return (DENIED, 0); }
+        }
+        match s.put(e) {
+            Ok(()) => save(host, &s),
+            Err(lk::Invalid::Full) => (FULL, 0),
+            Err(_) => (INVALID, 0),
+        }
+    }
+
+    fn prune_own(host: &mut impl Host, program: &[u8], name: &[u8]) -> (u8, u64) {
+        if !owns_prefix(program, name) { return (DENIED, 0); }
+        let mut s = match load(host) { Ok(s) => s, Err(e) => return (e, 0) };
+        let Some(existing) = s.get(name) else { return (NONE, 0) };
+        if !is_own_entry(existing, program) { return (DENIED, 0); }
+        if s.prune(name) { save(host, &s) } else { (NONE, 0) }
+    }
+
+    fn get_own(host: &mut impl Host, program: &[u8], name: &[u8]) -> (u8, u64) {
+        if !owns_prefix(program, name) { return (DENIED, 0); }
+        let s = match load(host) { Ok(s) => s, Err(e) => return (e, 0) };
+        let Some(e) = s.get(name) else { return (NONE, 0) };
+        // Never allow reading back remote network secrets; only local-only keys (`hosts == ["localhost"]`).
+        if !is_own_entry(e, program) || e.hosts.len() != 1 || e.hosts[0] != "localhost" {
+            return (DENIED, 0);
+        }
+        if host.write(&own(program, OWN_FILE), &e.value) {
+            (OK, e.value.len() as u64)
+        } else {
+            (NOT_SAVED, 0)
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         extern crate std;
@@ -729,6 +811,32 @@ mod serve {
             let expected = leeloo_accounts::totp::code_at(b"12345678901234567890", 1_800_000_000);
             assert_eq!(val & 0xFF_FFFF, expected as u64);
             assert_eq!(val >> 24, 30);
+        }
+
+        #[test]
+        fn put_own_prune_own_and_local_get_own_are_strictly_scoped() {
+            let (mut k, mut h) = with_nexus();
+            // Cannot touch another app's entry or unprefixed name.
+            let foreign = entry_text("nexusmods.com", "token", "localhost", "sexport", "", "hijack");
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, PUT_OWN, 0, foreign.as_bytes()).0, DENIED);
+            let wrong_prog = entry_text("sexport.tok", "token", "localhost", "sexport,loom", "", "v");
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, PUT_OWN, 0, wrong_prog.as_bytes()).0, DENIED);
+
+            // Program can store and rotate its own remote OAuth refresh token, but CANNOT read it back via GET_OWN.
+            let rt = entry_text("sexport.oauth.refresh.1", "token", "oauth2.googleapis.com", "sexport", "rt", "1//ref-abc");
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, PUT_OWN, 0, rt.as_bytes()).0, OK);
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, GET_OWN, 0, b"sexport.oauth.refresh.1").0, DENIED);
+
+            // Program can store and read back its own local-only encryption key (`hosts == ["localhost"]`).
+            let local = entry_text("sexport.repo.main", "password", "localhost", "sexport", "backup", "correct horse");
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, PUT_OWN, 0, local.as_bytes()).0, OK);
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, GET_OWN, 0, b"sexport.repo.main"), (OK, 13));
+            assert_eq!(h.files["/data/sexport/.keychain.own"], b"correct horse".to_vec());
+            // Another app cannot read or prune it.
+            assert_eq!(ask(&mut k, &mut h, 42, GET_OWN, 0, b"sexport.repo.main").0, DENIED);
+            assert_eq!(ask(&mut k, &mut h, 42, PRUNE_OWN, 0, b"sexport.repo.main").0, DENIED);
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, PRUNE_OWN, 0, b"sexport.repo.main").0, OK);
+            assert_eq!(ask(&mut k, &mut h, SEXPORT, GET_OWN, 0, b"sexport.repo.main").0, NONE);
         }
     }
 }

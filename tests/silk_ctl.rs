@@ -294,3 +294,17 @@ fn a_feed_left_behind_catches_up_without_a_new_change() {
     for slot in f.iter_mut() { if let Some(x) = slot.as_mut() { x.sent(6); } }
     assert!(!f.behind(6));
 }
+
+#[test]
+fn sleep_requests_round_trip() {
+    assert_eq!(wire::parse(b"sleep"), Ok(Request::Sleep { enter: true }));
+    assert_eq!(wire::parse(b"sleep on"), Ok(Request::Sleep { enter: true }));
+    assert_eq!(wire::parse(b"sleep off"), Ok(Request::Sleep { enter: false }));
+    assert_eq!(wire::parse(b"sleep wake"), Ok(Request::Sleep { enter: false }));
+    let w = Request::Sleep { enter: true }.wire(42);
+    assert_eq!(Request::decode(w), Some((42, Request::Sleep { enter: true })));
+    let w2 = Request::Sleep { enter: false }.wire(7);
+    assert_eq!(Request::decode(w2), Some((7, Request::Sleep { enter: false })));
+    assert_eq!(check(Request::Sleep { enter: true }, &[], 0), Ok(Act::Sleep { enter: true }));
+    assert_eq!(check(Request::Sleep { enter: false }, &[], 0), Ok(Act::Sleep { enter: false }));
+}
