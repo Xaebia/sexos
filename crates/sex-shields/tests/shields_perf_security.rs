@@ -705,20 +705,23 @@ fn dos_caret_segment_trailing_carets_and_host_anchor_are_linear() {
     host_hit.push_str("b.com/");
     assert!(e3.check(&Request { url: &host_hit, page, kind: Kind::Script }).blocked());
 
-    // 4. Literal separator + caret repeating segment `a/^a/^...^b` vs 3-byte `a//` stride.
+    // 4. Literal separator + caret repeating segment `a/^a/^...^b` (>16 carets & >16 lit_seps)
+    //    must be rejected cleanly at ingestion by the K=16 duality guard.
     let mut lit_caret_rule = String::from("/");
     for _ in 0..700 { lit_caret_rule.push_str("a/^"); }
     lit_caret_rule.push('b');
     let mut lit_caret_url = String::from("https://x.com/");
     for _ in 0..7_000 { lit_caret_url.push_str("a//"); }
     let mut e4 = Engine::new();
-    e4.add_list(&lit_caret_rule);
+    assert!(!e4.add_filter(&lit_caret_rule));
+    assert_eq!(e4.counts().network, 0);
+    assert_eq!(e4.counts().skipped, 1);
     let t3 = Instant::now();
     assert_eq!(e4.check(&Request { url: &lit_caret_url, page, kind: Kind::Script }), Verdict::Pass);
     let d_lit_caret = t3.elapsed();
     let mut lit_caret_hit = lit_caret_url.clone();
     lit_caret_hit.push('b');
-    assert!(e4.check(&Request { url: &lit_caret_hit, page, kind: Kind::Script }).blocked());
+    assert_eq!(e4.check(&Request { url: &lit_caret_hit, page, kind: Kind::Script }), Verdict::Pass);
 
     println!(
         "DOS_MV18D: caret={:?} trail={:?} host={:?} lit_caret={:?}",
@@ -737,21 +740,23 @@ fn dos_neon_gap_auditor_p1_repros_are_linear() {
     let strict_lit = Duration::from_millis(2);
     let strict_host = Duration::from_millis(2);
 
-    // P1-1a: `/a/^...a/^?` vs `a//...` (literal `/` + `^` + tail `?`).
+    // P1-1a: `/a/^...a/^?` (>16 carets & >16 lit_seps) rejected cleanly at ingestion.
     let mut tail_q_rule = String::from("/");
     for _ in 0..700 { tail_q_rule.push_str("a/^"); }
     tail_q_rule.push('?');
     let mut a_slash2_url = String::from("https://x.com/");
     for _ in 0..7_000 { a_slash2_url.push_str("a//"); }
     let mut e1 = Engine::new();
-    e1.add_list(&tail_q_rule);
+    assert!(!e1.add_filter(&tail_q_rule));
+    assert_eq!(e1.counts().network, 0);
+    assert_eq!(e1.counts().skipped, 1);
     let t0 = Instant::now();
     assert_eq!(e1.check(&Request { url: &a_slash2_url, page, kind: Kind::Script }), Verdict::Pass);
     let d_tail_q_miss = t0.elapsed();
     let mut a_slash2_hit = a_slash2_url.clone();
     a_slash2_hit.push('?');
     let t1 = Instant::now();
-    assert!(e1.check(&Request { url: &a_slash2_hit, page, kind: Kind::Script }).blocked());
+    assert_eq!(e1.check(&Request { url: &a_slash2_hit, page, kind: Kind::Script }), Verdict::Pass);
     let d_tail_q_hit = t1.elapsed();
 
     // P1-1b: UTF-8 `é...ü^` vs long `é` URL (UTF-8 bytes satisfy `separator(b)`).
@@ -841,29 +846,27 @@ fn dos_r2_bypass_abc_host_fallback_and_caret_soundness() {
     let url_a_hit = format!("{}a?", url_a);
     assert!(e_a.check(&Request { url: &url_a_hit, page, kind: Kind::Script }).blocked());
 
-    // Bypass B: `format!("{}//", "a/^".repeat(1_000))` vs `"https://x.com/" + "a//".repeat(10_000)`
+    // Bypass B: `format!("{}//", "a/^".repeat(1_000))` (>16 carets & >16 lit_seps) rejected at ingestion.
     let rule_b = format!("{}//", "a/^".repeat(1_000));
     let url_b = format!("https://x.com/{}", "a//".repeat(10_000));
     let mut e_b = Engine::new();
-    e_b.add_list(&rule_b);
+    assert!(!e_b.add_filter(&rule_b));
+    assert_eq!(e_b.counts().skipped, 1);
     let t1 = Instant::now();
     assert_eq!(e_b.check(&Request { url: &url_b, page, kind: Kind::Script }), Verdict::Pass);
     let d_b = t1.elapsed();
-    let url_b_hit = format!("{}//", "a//".repeat(1_000));
-    assert!(e_b.check(&Request { url: &format!("https://x.com/{url_b_hit}"), page, kind: Kind::Script }).blocked());
 
-    // Bypass C: `format!("{}?aa", "/aa^aa".repeat(500))` vs `"https://x.com" + "/aa?aa".repeat(5_000)`
+    // Bypass C: `format!("{}?aa", "/aa^aa".repeat(500))` (>16 carets & >16 lit_seps) rejected at ingestion.
     let rule_c = format!("{}?aa", "/aa^aa".repeat(500));
     let url_c = format!("https://x.com{}", "/aa?aa".repeat(5_000));
     let mut e_c = Engine::new();
-    e_c.add_list(&rule_c);
+    assert!(!e_c.add_filter(&rule_c));
+    assert_eq!(e_c.counts().skipped, 1);
     let t2 = Instant::now();
     assert_eq!(e_c.check(&Request { url: &url_c, page, kind: Kind::Script }), Verdict::Pass);
     let d_c = t2.elapsed();
-    let url_c_hit = format!("https://x.com{}?aa", "/aa?aa".repeat(500));
-    assert!(e_c.check(&Request { url: &url_c_hit, page, kind: Kind::Script }).blocked());
 
-    // Host fallback: `format!("||{}/^", "a.".repeat(2_000))` vs `"https://" + "a.".repeat(5_000) + "net/"`
+    // Host fallback: `format!("||{}/^", "a.".repeat(2_000))` (`n_lit_seps=1, n_carets=1` -> Branch 1!)
     let rule_h = format!("||{}/^", "a.".repeat(2_000));
     let url_h = format!("https://{}net/", "a.".repeat(5_000));
     let mut e_h = Engine::new();
@@ -879,4 +882,48 @@ fn dos_r2_bypass_abc_host_fallback_and_caret_soundness() {
     assert!(d_b < limit, "bypass_b too slow: {:?}", d_b);
     assert!(d_c < limit, "bypass_c too slow: {:?}", d_c);
     assert!(d_h < limit, "host_fallback too slow: {:?}", d_h);
+}
+
+#[test]
+fn dos_r3_duality_k16_ping_pong_repros_are_linear() {
+    let page = "https://p.com/";
+    let limit = Duration::from_millis(20);
+
+    // Ping-Pong A: `n_lit_seps = 2 <= 16`, `n_carets = 1504` -> Branch 1 (`canon_cur` + 2 byte checks).
+    let rule_pp_a = format!("{}aaa^/^aaa^/^aaa", "aaa^^^".repeat(500));
+    let url_pp_a = format!("https://x.com/{}", "aaa???".repeat(5_000));
+    let mut e_a = Engine::new();
+    assert!(e_a.add_filter(&rule_pp_a));
+    assert_eq!(e_a.counts().network, 1);
+    let t0 = Instant::now();
+    assert_eq!(e_a.check(&Request { url: &url_pp_a, page, kind: Kind::Script }), Verdict::Pass);
+    let d_pp_a = t0.elapsed();
+    let url_pp_a_hit = format!("https://x.com/{}aaa?/?aaa?/?aaa", "aaa???".repeat(500));
+    assert!(e_a.check(&Request { url: &url_pp_a_hit, page, kind: Kind::Script }).blocked());
+
+    // Ping-Pong B: `n_lit_seps = 4 <= 16` (UTF-8 `é` bytes), `n_carets = 2000` -> Branch 1 (DOT_PREFIX=true).
+    // Use `~` (authority-valid separator byte; `?` terminates host).
+    let rule_pp_b = format!("||{}é.é", "^^.".repeat(1_000));
+    let url_pp_b = format!("https://{}a.a", "~~.".repeat(5_000));
+    let mut e_b = Engine::new();
+    assert!(e_b.add_filter(&rule_pp_b));
+    assert_eq!(e_b.counts().network, 1);
+    let t1 = Instant::now();
+    assert_eq!(e_b.check(&Request { url: &url_pp_b, page, kind: Kind::Script }), Verdict::Pass);
+    let d_pp_b = t1.elapsed();
+    let url_pp_b_hit = format!("https://sub.{}é.é", "~~.".repeat(1_000));
+    assert!(e_b.check(&Request { url: &url_pp_b_hit, page, kind: Kind::Script }).blocked());
+
+    // Boundary check: exactly 16 carets + 17 lit_seps -> accepted (Branch 2); 17 carets + 17 lit_seps -> skipped (Branch 3).
+    let rule_ok_16 = format!("{}a{}", "a^".repeat(16), "/a".repeat(17));
+    let rule_rej_17 = format!("{}a{}", "a^".repeat(17), "/a".repeat(17));
+    let mut e_bound = Engine::new();
+    assert!(e_bound.add_filter(&rule_ok_16));
+    assert!(!e_bound.add_filter(&rule_rej_17));
+    assert_eq!(e_bound.counts().network, 1);
+    assert_eq!(e_bound.counts().skipped, 1);
+
+    println!("DOS_R3_DUALITY: ping_pong_a={:?} ping_pong_b={:?}", d_pp_a, d_pp_b);
+    assert!(d_pp_a < limit, "ping_pong_a too slow: {:?}", d_pp_a);
+    assert!(d_pp_b < limit, "ping_pong_b too slow: {:?}", d_pp_b);
 }

@@ -191,6 +191,28 @@ const MAX_FILTER_LINE_BYTES: usize = 16 * 1024;
 const MAX_NETWORK_RULES: usize = 1_000_000;
 const MAX_COSMETIC_RULES: usize = 1_000_000;
 const MAX_TEXT_ARENA_BYTES: usize = 64 * 1024 * 1024;
+/// Duality cap: every `*`-free segment must have `<= DUAL_K` `^` wildcards OR `<= DUAL_K`
+/// literal separator bytes, guaranteeing provable O(DUAL_K * (|s| + |seg|)) matching.
+const DUAL_K: usize = 16;
+
+/// Returns `true` if any `*`-separated segment in `pattern` has both `> DUAL_K` `^`
+/// wildcards and `> DUAL_K` literal separator bytes (including UTF-8 bytes >= 0x80).
+fn exceeds_caret_lit_sep_duality(pattern: &[u8]) -> bool {
+    for seg in pattern.split(|&b| b == b'*') {
+        let (mut n_carets, mut n_lit_seps) = (0usize, 0usize);
+        for &b in seg {
+            if b == b'^' {
+                n_carets += 1;
+            } else if separator(b) {
+                n_lit_seps += 1;
+            }
+            if n_carets > DUAL_K && n_lit_seps > DUAL_K {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Byte span inside a contiguous `String` arena.
 #[derive(Clone, Copy, Default)]
@@ -807,6 +829,9 @@ impl Engine {
                 prev_star = false;
                 f.pattern.push(if f.match_case { b } else { b.to_ascii_lowercase() });
             }
+        }
+        if f.pattern.iter().any(|&b| b == b'^') && exceeds_caret_lit_sep_duality(&f.pattern) {
+            return false;
         }
         let anchored_start = f.host_anchor || f.start_anchor;
         let anchored_end = f.end_anchor;
@@ -1656,6 +1681,7 @@ fn find_bytes_impl<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREF
 
 /// Streaming Crochemore-Perrin Two-Way cursor: precomputes factorization once and
 /// advances monotonically through `haystack` with zero heap allocations.
+#[derive(Clone, Copy)]
 struct TwoWayCursor {
     nl: usize,
     crit_pos: usize,
@@ -1791,9 +1817,7 @@ fn matches_pure_substr(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Finds the earliest match of `*`-free `seg` at a host boundary (`h_start` or immediately
 /// after a `.` inside `h_start..h_end`), returning its end offset in `s`.
-/// Guarantees O(|seg| + |s|) worst-case time with zero heap allocations: checks `h_start`
-/// once, then searches for virtual `b'.' + seg` via Two-Way (for `^`-free segments) or
-/// advances strictly to the next `b'.'` boundary inside `h_start..h_end`.
+/// Provably O(DUAL_K * (|seg| + |s|)) with zero heap allocations via the K=16 duality theorem.
 #[inline]
 fn find_seg_host_aligned<const MATCH_CASE: bool>(
     seg: &[u8],
@@ -1805,58 +1829,7 @@ fn find_seg_host_aligned<const MATCH_CASE: bool>(
     if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, h_start) {
         return Some(end_pos);
     }
-    let (mut has_caret, mut has_lit_sep) = (false, false);
-    for &b in seg {
-        if b == b'^' { has_caret = true; }
-        else if separator(b) { has_lit_sep = true; }
-    }
-    if !has_caret {
-        let dot_off = find_bytes_impl::<MATCH_CASE, false, true>(&s[h_start..], seg)?;
-        let pos = h_start + dot_off + 1;
-        return if pos < h_end { Some(pos + seg.len()) } else { None };
-    }
-    if !has_lit_sep {
-        if let Some(dot_off) = find_bytes_impl::<MATCH_CASE, true, true>(&s[h_start..], seg) {
-            let pos = h_start + dot_off + 1;
-            if pos < h_end { return Some(pos + seg.len()); }
-        }
-        if seg.ends_with(b"^") {
-            if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p > h_start && p < h_end) {
-                if s[pos - 1] == b'.' {
-                    if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
-                        return Some(end_pos);
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    // `has_caret && has_lit_sep`: run a streaming canonical-separator DOT_PREFIX Two-Way
-    // cursor as a sound O(|seg| + |s|) filter before verifying exact literal separators.
-    let mut cursor = TwoWayCursor::new::<MATCH_CASE, true, true>(seg, 0);
-    let mut hint: Option<usize> = None;
-    let hay = &s[h_start..];
-    while let Some(dot_off) = cursor.next_at_or_after::<MATCH_CASE, true, true>(hay, seg, 0) {
-        let pos = h_start + dot_off + 1;
-        if pos >= h_end { break; }
-        if let Some(h) = hint {
-            if !seg_byte_matches::<MATCH_CASE>(seg, h, s, pos + h) { continue; }
-        }
-        match match_seg_at_res::<MATCH_CASE>(seg, s, pos) {
-            Ok(end_pos) => return Some(end_pos),
-            Err(m_idx) => hint = Some(m_idx),
-        }
-    }
-    if seg.ends_with(b"^") {
-        if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p > h_start && p < h_end) {
-            if s[pos - 1] == b'.' {
-                if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
-                    return Some(end_pos);
-                }
-            }
-        }
-    }
-    None
+    find_seg_dual::<MATCH_CASE, true>(seg, s, h_start, h_end).map(|(_, end_pos)| end_pos)
 }
 
 /// Checks whether `*`-free `seg` matches starting at a host boundary inside `[h_start, h_end)`
@@ -1940,202 +1913,176 @@ fn seg_byte_matches<const MATCH_CASE: bool>(seg: &[u8], idx: usize, s: &[u8], si
     }
 }
 
-/// Verifies `seg` at `s[at..]` skipping the already-matched literal range `[skip_s..skip_e)`.
-/// Checks `hint` first so repeated literal-separator mismatches fail in O(1).
-#[inline]
-fn match_seg_at_skip<const MATCH_CASE: bool>(
-    seg: &[u8],
-    s: &[u8],
-    at: usize,
-    skip_s: usize,
-    skip_e: usize,
-    hint: Option<usize>,
-) -> Result<usize, usize> {
-    if let Some(h) = hint {
-        if (h < skip_s || h >= skip_e) && !seg_byte_matches::<MATCH_CASE>(seg, h, s, at + h) {
-            return Err(h);
-        }
-    }
-    for idx in 0..skip_s {
-        if !seg_byte_matches::<MATCH_CASE>(seg, idx, s, at + idx) {
-            return Err(idx);
-        }
-    }
-    for idx in skip_e..seg.len() {
-        if !seg_byte_matches::<MATCH_CASE>(seg, idx, s, at + idx) {
-            return Err(idx);
-        }
-    }
-    Ok((at + seg.len()).min(s.len()))
-}
-
-/// Matches a `*`-free segment (may contain `^`) anchored at `s[at..]`.
-/// Only the final `^` of `seg` may match end-of-string; interior `^` require a real separator.
-/// Returns `Ok(end_pos)` on match, or `Err(mismatch_idx)` at the first failing byte in `seg`.
-#[inline]
-fn match_seg_at_res<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], at: usize) -> Result<usize, usize> {
-    let mut si = at;
-    for (idx, &c) in seg.iter().enumerate() {
-        if c == b'^' {
-            if si < s.len() {
-                if !separator(s[si]) { return Err(idx); }
-                si += 1;
-            } else if idx + 1 != seg.len() {
-                return Err(idx);
-            }
-        } else if si < s.len() && eq_byte::<MATCH_CASE, false>(s[si], c) {
-            si += 1;
-        } else {
-            return Err(idx);
-        }
-    }
-    Ok(si)
-}
-
 /// Matches a `*`-free segment (may contain `^`) anchored at `s[at..]`.
 /// Only the final `^` of `seg` may match end-of-string; interior `^` require a real separator.
 /// Returns `Some(end_pos)` on match.
 #[inline]
 fn match_seg_at<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], at: usize) -> Option<usize> {
-    match_seg_at_res::<MATCH_CASE>(seg, s, at).ok()
+    let mut si = at;
+    for (idx, &c) in seg.iter().enumerate() {
+        if c == b'^' {
+            if si < s.len() {
+                if !separator(s[si]) { return None; }
+                si += 1;
+            } else if idx + 1 != seg.len() {
+                return None;
+            }
+        } else if si < s.len() && eq_byte::<MATCH_CASE, false>(s[si], c) {
+            si += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(si)
+}
+
+/// Exact K=16 duality matcher for `*`-free `seg` in `s`, with `pos` in `[from + DOT_PREFIX, max_start)`.
+/// Provably O(DUAL_K * (|s| + |seg|)) worst-case time, zero heap allocations, 100% sound.
+#[inline]
+fn find_seg_dual<const MATCH_CASE: bool, const DOT_PREFIX: bool>(
+    seg: &[u8],
+    s: &[u8],
+    from: usize,
+    max_start: usize,
+) -> Option<(usize, usize)> {
+    let prefix = usize::from(DOT_PREFIX);
+    let mut lit_seps = [0usize; DUAL_K];
+    let mut n_lit_seps = 0usize;
+    let mut carets = [0usize; DUAL_K];
+    let mut n_carets = 0usize;
+    for (i, &b) in seg.iter().enumerate() {
+        if b == b'^' {
+            if n_carets < DUAL_K { carets[n_carets] = i; }
+            n_carets += 1;
+        } else if separator(b) {
+            if n_lit_seps < DUAL_K { lit_seps[n_lit_seps] = i; }
+            n_lit_seps += 1;
+        }
+    }
+
+    // Fast path: no `^` wildcards at all -> single Two-Way scan.
+    if n_carets == 0 {
+        let off = find_bytes_impl::<MATCH_CASE, false, DOT_PREFIX>(&s[from..], seg)?;
+        let pos = from + off + prefix;
+        return if pos < max_start { Some((pos, pos + seg.len())) } else { None };
+    }
+
+    // Branch 1 (`n_lit_seps <= DUAL_K`): stream canonical-separator Two-Way cursor and
+    // verify ONLY the <= DUAL_K literal-separator indices.
+    if n_lit_seps <= DUAL_K {
+        let mut canon_cur = TwoWayCursor::new::<MATCH_CASE, true, DOT_PREFIX>(seg, from);
+        while let Some(hit) = canon_cur.next_at_or_after::<MATCH_CASE, true, DOT_PREFIX>(s, seg, from) {
+            let pos = hit + prefix;
+            if pos >= max_start { break; }
+            if lit_seps[..n_lit_seps]
+                .iter()
+                .all(|&idx| eq_byte::<MATCH_CASE, false>(s[pos + idx], seg[idx]))
+            {
+                return Some((pos, pos + seg.len()));
+            }
+        }
+        if seg.ends_with(b"^") {
+            let min_pos = from.saturating_add(prefix);
+            if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= min_pos && p < max_start) {
+                if !DOT_PREFIX || s[pos - 1] == b'.' {
+                    if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
+                        return Some((pos, end_pos));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // Branch 2 (`n_carets <= DUAL_K`): intersect <= DUAL_K + 1 `^`-free literal-chunk
+    // TwoWayCursors on stack and verify ONLY the <= DUAL_K `^` positions when aligned.
+    if n_carets <= DUAL_K {
+        let mut chunks = [(0usize, 0usize); DUAL_K + 1];
+        let mut n_chunks = 0usize;
+        let mut i = 0usize;
+        while i < seg.len() {
+            while i < seg.len() && seg[i] == b'^' { i += 1; }
+            let st = i;
+            while i < seg.len() && seg[i] != b'^' { i += 1; }
+            if i > st {
+                chunks[n_chunks] = (st, i);
+                n_chunks += 1;
+            }
+        }
+        let dummy = TwoWayCursor {
+            nl: 0, crit_pos: 0, period: 0, long_period: 1, is_periodic: false, pos: 0, memory: 0,
+        };
+        let mut cursors = [dummy; DUAL_K + 1];
+        let min_start = from.saturating_add(prefix);
+        for k in 0..n_chunks {
+            let (cs, ce) = chunks[k];
+            let chunk = &seg[cs..ce];
+            cursors[k] = if k == 0 && DOT_PREFIX && cs == 0 {
+                TwoWayCursor::new::<MATCH_CASE, false, true>(chunk, from)
+            } else {
+                TwoWayCursor::new::<MATCH_CASE, false, false>(chunk, min_start.saturating_add(cs))
+            };
+        }
+
+        let mut search = min_start;
+        let mut skip_k = usize::MAX;
+        while search < max_start {
+            let mut restarted = false;
+            for k in 0..n_chunks {
+                if k == skip_k { continue; }
+                let (cs, ce) = chunks[k];
+                let chunk = &seg[cs..ce];
+                let c_pos = if k == 0 && DOT_PREFIX && cs == 0 {
+                    let hit = cursors[k].next_at_or_after::<MATCH_CASE, false, true>(
+                        s,
+                        chunk,
+                        search.saturating_sub(1),
+                    )?;
+                    hit + 1
+                } else {
+                    let c_from = search.saturating_add(cs);
+                    if c_from + chunk.len() > s.len() { return None; }
+                    let hit = cursors[k].next_at_or_after::<MATCH_CASE, false, false>(s, chunk, c_from)?;
+                    hit - cs
+                };
+                if c_pos >= max_start { return None; }
+                if c_pos > search {
+                    search = c_pos;
+                    skip_k = k;
+                    restarted = true;
+                    break;
+                }
+            }
+            if restarted { continue; }
+            if DOT_PREFIX && chunks[0].0 != 0 && s[search - 1] != b'.' {
+                let rel = s[search..max_start].iter().position(|&b| b == b'.')?;
+                search += rel + 1;
+                skip_k = usize::MAX;
+                continue;
+            }
+            if carets[..n_carets]
+                .iter()
+                .all(|&idx| seg_byte_matches::<MATCH_CASE>(seg, idx, s, search + idx))
+            {
+                return Some((search, (search + seg.len()).min(s.len())));
+            }
+            search += 1;
+            skip_k = usize::MAX;
+        }
+        return None;
+    }
+
+    // Branch 3 (`n_carets > DUAL_K && n_lit_seps > DUAL_K`): rejected at ingestion in `add_network`.
+    debug_assert!(false, "segment exceeding DUAL_K duality must be rejected at ingestion");
+    None
 }
 
 /// Finds the earliest match of `*`-free `seg` at or after `from`, returning `(start, end)`.
 #[inline]
 fn find_seg_span<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> Option<(usize, usize)> {
     if seg.is_empty() { return Some((from, from)); }
-    if !seg.contains(&b'^') {
-        return find_bytes::<MATCH_CASE, false>(&s[from..], seg)
-            .map(|off| (from + off, from + off + seg.len()));
-    }
-    // Check whether `seg` contains any literal separator byte besides the `^` wildcard
-    // (note: UTF-8 continuation/lead bytes also satisfy `separator(b)`).
-    let has_lit_sep = seg.iter().any(|&b| b != b'^' && separator(b));
-    if !has_lit_sep {
-        // Exact bijection: guaranteed O(|s| + |seg|) time, zero heap allocations.
-        if let Some(rel) = find_bytes::<MATCH_CASE, true>(&s[from..], seg) {
-            let pos = from + rel;
-            return Some((pos, pos + seg.len()));
-        }
-        if seg.ends_with(b"^") {
-            if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= from) {
-                if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
-                    return Some((pos, end_pos));
-                }
-            }
-        }
-        return None;
-    }
-    // `seg` has both `^` and literal separator byte(s) (or UTF-8 bytes).
-    // 1. Pre-check canonical-separator Two-Way once: instantly rejects patterns like
-    //    `a/^...^//` vs `a//...` (where `^//` maps to `^^^`) in O(|s| + |seg|).
-    let mut canon_cur = TwoWayCursor::new::<MATCH_CASE, true, false>(seg, from);
-    let first_canon = canon_cur.next_at_or_after::<MATCH_CASE, true, false>(s, seg, from);
-    let Some(mut search) = first_canon else {
-        if seg.ends_with(b"^") {
-            if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= from) {
-                if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
-                    return Some((pos, end_pos));
-                }
-            }
-        }
-        return None;
-    };
-    // 2. Locate longest `^`-free literal anchor and optional distinct trailing chunk.
-    let (mut best_s, mut best_e) = (0usize, 0usize);
-    let mut i = 0usize;
-    while i < seg.len() {
-        while i < seg.len() && seg[i] == b'^' { i += 1; }
-        let st = i;
-        while i < seg.len() && seg[i] != b'^' { i += 1; }
-        if i - st > best_e - best_s {
-            best_s = st;
-            best_e = i;
-        }
-    }
-    let anchor = &seg[best_s..best_e];
-    let tail_range = if best_e > best_s {
-        let mut t_end = seg.len();
-        while t_end > 0 && seg[t_end - 1] == b'^' { t_end -= 1; }
-        let mut t_start = t_end;
-        while t_start > 0 && seg[t_start - 1] != b'^' { t_start -= 1; }
-        (t_end > t_start && (t_start != best_s || t_end != best_e)).then_some((t_start, t_end))
-    } else {
-        None
-    };
-    // 3. Intersect monotonic TwoWayCursors (`anchor` and optional `tail`) without ever
-    //    re-factorizing Two-Way or re-scanning `[best_s..best_e)`, with adaptive `hint`
-    //    and mismatch-directed jumps. Zero heap allocations; 100% sound.
-    let mut anchor_cur = (best_e > best_s)
-        .then(|| TwoWayCursor::new::<MATCH_CASE, false, false>(anchor, search.saturating_add(best_s)));
-    let mut tail_cur = tail_range
-        .map(|(ts, te)| (ts, te, TwoWayCursor::new::<MATCH_CASE, false, false>(&seg[ts..te], search.saturating_add(ts))));
-    let mut hint: Option<usize> = None;
-    while search <= s.len() {
-        if let Some(cur) = anchor_cur.as_mut() {
-            let a_from = search.saturating_add(best_s);
-            if a_from + anchor.len() > s.len() { break; }
-            let Some(hit) = cur.next_at_or_after::<MATCH_CASE, false, false>(s, anchor, a_from) else {
-                break;
-            };
-            let a_pos = hit - best_s;
-            if a_pos > search {
-                search = a_pos;
-            }
-        }
-        if let Some((ts, te, t_cur)) = tail_cur.as_mut() {
-            let tail = &seg[*ts..*te];
-            let t_from = search.saturating_add(*ts);
-            if t_from + tail.len() > s.len() { break; }
-            let Some(hit) = t_cur.next_at_or_after::<MATCH_CASE, false, false>(s, tail, t_from) else {
-                break;
-            };
-            let t_pos = hit - *ts;
-            if t_pos > search {
-                search = t_pos;
-                continue;
-            }
-        }
-        let pos = search;
-        let res = if best_e > best_s {
-            match_seg_at_skip::<MATCH_CASE>(seg, s, pos, best_s, best_e, hint)
-        } else {
-            match_seg_at_res::<MATCH_CASE>(seg, s, pos)
-        };
-        match res {
-            Ok(end_pos) => return Some((pos, end_pos)),
-            Err(m_idx) => {
-                hint = Some(m_idx);
-                let si = pos + m_idx;
-                if si >= s.len() { break; }
-                if seg[m_idx] == b'^' {
-                    match s[si + 1..].iter().position(|&b| separator(b)) {
-                        Some(rel) => search = (si + 1 + rel).saturating_sub(m_idx).max(pos + 1),
-                        None if m_idx + 1 == seg.len() => {
-                            search = s.len().checked_sub(seg.len() - 1)?.max(pos + 1);
-                        }
-                        None => break,
-                    }
-                } else {
-                    let mut m_end = m_idx + 1;
-                    while m_end < seg.len() && seg[m_end] != b'^' { m_end += 1; }
-                    let chunk = &seg[m_idx..m_end];
-                    let Some(rel) = find_bytes::<MATCH_CASE, false>(&s[si + 1..], chunk) else {
-                        break;
-                    };
-                    search = (si + 1 + rel).saturating_sub(m_idx).max(pos + 1);
-                }
-            }
-        }
-    }
-    if seg.ends_with(b"^") {
-        if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= from) {
-            if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
-                return Some((pos, end_pos));
-            }
-        }
-    }
-    None
+    let max_start = s.len().saturating_add(1);
+    find_seg_dual::<MATCH_CASE, false>(seg, s, from, max_start)
 }
 
 /// Finds the earliest match of `*`-free `seg` at or after `from`, returning its end offset.
