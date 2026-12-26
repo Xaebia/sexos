@@ -8660,7 +8660,7 @@ index 782a78851e47ca9c1b6be3125e3df5de8acb3394..c093ea7f7cd962ca88c9314a752868cc
  nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
                         const VkAllocationCallbacks *alloc,
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
-index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d665bca9b 100644
+index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..c0439f9d84f35562f01681a11e9fef8fbe41ac80 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
 +++ b/src/nouveau/vulkan/nvk_wsi.c
 @@ -7,6 +7,14 @@
@@ -8678,7 +8678,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
  {
-@@ -14,6 +22,464 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -14,6 +22,472 @@ nvk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
     return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
  }
  
@@ -8726,6 +8726,8 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +                                   VkSurfaceCapabilitiesKHR *caps)
 +{
 +   struct nvk_sexos_icd_surface *sx = (struct nvk_sexos_icd_surface *)icd_surface;
++   if (sx)
++      sexos_nvk_wsi_sync_surface_size(&sx->sexos);
 +   uint32_t min_imgs = sx ? sx->sexos.caps.min_image_count : SEXOS_SWAPCHAIN_MIN_IMAGES;
 +   uint32_t max_imgs = sx ? sx->sexos.caps.max_image_count : SEXOS_SWAPCHAIN_MAX_IMAGES;
 +   uint32_t cur_w = (sx && sx->sexos.width) ? sx->sexos.width : 1280u;
@@ -8900,6 +8902,8 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +{
 +   (void)wsi_device;
 +   struct nvk_sexos_icd_surface *sx = (struct nvk_sexos_icd_surface *)icd_surface;
++   if (sx)
++      sexos_nvk_wsi_sync_surface_size(&sx->sexos);
 +   uint32_t w = (sx && sx->sexos.width) ? sx->sexos.width : UINT32_MAX;
 +   uint32_t h = (sx && sx->sexos.height) ? sx->sexos.height : UINT32_MAX;
 +   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
@@ -8962,6 +8966,8 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +   enum sexos_swapchain_status st = sexos_nvk_wsi_acquire(&chain->wsi_sc, &idx);
 +   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_IMAGES)
 +      return VK_NOT_READY;
++   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE)
++      return VK_ERROR_OUT_OF_DATE_KHR;
 +   if (st != SEXOS_SWAPCHAIN_OK)
 +      return VK_ERROR_SURFACE_LOST_KHR;
 +   *image_index = idx;
@@ -8994,6 +9000,8 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
 +      &chain->wsi_sc, image_index, flags,
 +      (const uint32_t *)chain->images[image_index].cpu_map,
 +      chain->images[image_index].row_pitches[0], &tok);
++   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE)
++      return VK_ERROR_OUT_OF_DATE_KHR;
 +   if (st != SEXOS_SWAPCHAIN_OK)
 +      return VK_ERROR_SURFACE_LOST_KHR;
 +
@@ -9143,7 +9151,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
  VkResult
  nvk_init_wsi(struct nvk_physical_device *pdev)
  {
-@@ -34,7 +500,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
+@@ -34,7 +508,29 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
     if (result != VK_SUCCESS)
        return result;
  
@@ -9173,7 +9181,7 @@ index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..46aac749276825bcd2860c82600af29d
     pdev->wsi_device.supports_modifiers =
        pdev->vk.supported_extensions.table.EXT_image_drm_format_modifier;
  
-@@ -47,5 +535,12 @@ void
+@@ -47,5 +543,12 @@ void
  nvk_finish_wsi(struct nvk_physical_device *pdev)
  {
     pdev->vk.wsi_device = NULL;

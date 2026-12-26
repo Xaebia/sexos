@@ -171,6 +171,21 @@ sexos_nvk_wsi_open_surface(uint32_t surface_id,
    return sexos_surface_caps_validate(&out_surface->caps);
 }
 
+bool
+sexos_nvk_wsi_sync_surface_size(struct sexos_nvk_surface *surface)
+{
+   if (!surface || !surface->has_target)
+      return false;
+   const struct sexos_nvk_wsi_target *target = wsi_target_for(surface->surface_id);
+   if (!target)
+      return false;
+   bool changed = (target->width != surface->width || target->height != surface->height);
+   surface->target = *target;
+   surface->width = target->width;
+   surface->height = target->height;
+   return changed;
+}
+
 void
 sexos_nvk_wsi_close_surface(struct sexos_nvk_surface *surface)
 {
@@ -283,6 +298,13 @@ sexos_nvk_wsi_acquire(struct sexos_nvk_wsi_swapchain *wsi_sc,
    if (!wsi_sc || !out_index)
       return SEXOS_SWAPCHAIN_ERR_INVALID_SURFACE_ID;
 
+   if (wsi_sc->surface) {
+      sexos_nvk_wsi_sync_surface_size(wsi_sc->surface);
+      if (wsi_sc->surface->width != wsi_sc->sc.width ||
+          wsi_sc->surface->height != wsi_sc->sc.height)
+         return SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE;
+   }
+
    uint8_t idx = 0u;
    enum sexos_swapchain_status st = sexos_nvk_swapchain_acquire(&wsi_sc->sc, &idx);
    if (st == SEXOS_SWAPCHAIN_OK)
@@ -310,6 +332,13 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    if (ready && wsi_sc->ask_in > 0u)
       wsi_sc->ask_in--;
 
+   bool out_of_date = false;
+   if (wsi_sc->surface) {
+      sexos_nvk_wsi_sync_surface_size(wsi_sc->surface);
+      out_of_date = (wsi_sc->surface->width != wsi_sc->sc.width ||
+                     wsi_sc->surface->height != wsi_sc->sc.height);
+   }
+
    enum sexos_swapchain_status st = sexos_nvk_swapchain_present(
       &wsi_sc->sc, (uint8_t)image_index, flags, out_token);
    if (st != SEXOS_SWAPCHAIN_OK)
@@ -324,6 +353,9 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
 
    if (wsi_sc->ask_display && wsi_sc->last_reply != SEXOS_NVK_WSI_PRESENT_COMPOSED)
       wsi_sc->ask_in = SEXOS_NVK_WSI_ASK_AGAIN;
+
+   if (out_of_date)
+      return SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE;
 
    const uint32_t *src = pixels_override
       ? pixels_override
