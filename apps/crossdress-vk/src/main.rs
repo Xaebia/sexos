@@ -279,6 +279,21 @@ fn take_window_events(window: &mut Window) {
                     Kind::Leave => {}
                 }
             }
+            Event::Resize { width, height } => {
+                // sex_app::Window::poll already updated window.size(); Nvk::surface_extent
+                // and HOST_DISPLAY read it directly. Also refresh the bound WSI target for
+                // Mesa builds that sync surface size on query/acquire/present.
+                static LAST_RESIZE: AtomicU64 = AtomicU64::new(0);
+                let packed = ((width as u64) << 32) | (height as u64 & 0xFFFF_FFFF);
+                if LAST_RESIZE.swap(packed, Relaxed) != packed {
+                    log(&format!("[crossdress.vk.resize] size={width}x{height}"));
+                    let id = LAST_SURFACE_ID.load(Relaxed) as u32;
+                    if id != 0 && width > 0 && height > 0 {
+                        let target = WsiTarget { width: width as u32, height: height as u32, present, user: window as *mut Window as *mut c_void };
+                        let _ = unsafe { sexos_nvk_wsi_bind_surface(id, &target) };
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -306,12 +321,21 @@ unsafe fn vk_icdGetInstanceProcAddr(_: u64, _: *const c_char) -> usize { 0 }
 #[cfg(not(feature = "nvk"))]
 unsafe fn sexos_nvk_wsi_bind_surface(_: u32, _: *const WsiTarget) -> bool { false }
 
+/// Last surface id bound to this program's window (for resize updates).
+static LAST_SURFACE_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Mesa NVK, linked into this program, as the bridge's driver.
 struct Nvk { window: *mut Window, surfaces: u32 }
 
 impl Platform for Nvk {
     fn proc_addr(&mut self, instance: u64, name: &CStr) -> usize { unsafe { vk_icdGetInstanceProcAddr(instance, name.as_ptr()) } }
     fn surface_extension(&self) -> Option<&'static CStr> { Some(c"VK_SEXOS_surface") }
+    fn surface_extent(&mut self) -> Option<(u32, u32)> {
+        let window = unsafe { &mut *self.window };
+        take_window_events(window);
+        let (w, h) = window.size();
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
+    }
     /// The Windows program's window is this program's window: one surface at a time
     /// gets its frames (the HWND is not looked at yet; Wine's window stack comes later).
     fn create_surface(&mut self, instance: u64, hinstance: u64, hwnd: u64) -> Result<u64, i32> {
@@ -322,6 +346,7 @@ impl Platform for Nvk {
         let id = self.surfaces;
         let target = WsiTarget { width: w as u32, height: h as u32, present, user: self.window as *mut c_void };
         if !unsafe { sexos_nvk_wsi_bind_surface(id, &target) } { return Err(ERROR_INITIALIZATION_FAILED); }
+        LAST_SURFACE_ID.store(id as u64, Relaxed);
         let create = self.proc_addr(instance, c"vkCreateSexosSurfaceSEX");
         if create == 0 { return Err(ERROR_EXTENSION_NOT_PRESENT); }
         let create: unsafe extern "C" fn(u64, *const SurfaceInfo, *const c_void, *mut u64) -> i32 = unsafe { core::mem::transmute(create) };
