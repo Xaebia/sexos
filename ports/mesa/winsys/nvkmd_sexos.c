@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Mesa NVKMD back end for SexOS.
  *
- * Mirrors src/nouveau/vulkan/nvkmd/nouveau/ (Mesa 25.0.3) operation by
+ * Mirrors src/nouveau/vulkan/nvkmd/nouveau/ (Mesa 26.3.3) operation by
  * operation; where Nouveau issues an ioctl this writes ring records for the
  * GPU service (ports/mesa/NVK_SERVICE_DESIGN.md). */
 #include "nvkmd_sexos.h"
@@ -179,7 +179,8 @@ nvkmd_sexos_ctx_bind(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
       if (binds[i].op == NVKMD_BIND_OP_BIND) {
          s = sexos_nvk_ctx_bind(&ctx->ctx, addr, &nvkmd_sexos_mem(binds[i].mem)->mem,
                                 binds[i].mem_offset_B, binds[i].range_B,
-                                binds[i].va->pte_kind);
+                                binds[i].va->pte_kind,
+                                binds[i].mem->flags & NVKMD_MEM_CLIENT);
       } else {
          s = sexos_nvk_ctx_unbind(&ctx->ctx, addr, binds[i].range_B);
       }
@@ -392,7 +393,8 @@ nvkmd_sexos_va_bind_mem(struct nvkmd_va *_va, struct vk_object_base *log_obj,
    return dev_bind_now(dev, log_obj,
                        sexos_nvk_ctx_bind(&dev->bind->ctx, _va->addr + va_offset_B,
                                           &nvkmd_sexos_mem(_mem)->mem, mem_offset_B,
-                                          range_B, _va->pte_kind));
+                                          range_B, _va->pte_kind,
+                                          _mem->flags & NVKMD_MEM_CLIENT));
 }
 
 static VkResult
@@ -466,6 +468,44 @@ sexos_vram_alloc(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem, uint6
    return SEXOS_NVK_OK;
 }
 
+static void
+wash_mem(void *job, void *global_data, int thread_index)
+{
+   struct nvkmd_sexos_mem *mem = job;
+   memset(mem->mem.map, 0, mem->base.size_B);
+   mem->clean = true;
+}
+
+/* Hands a freed object to the washer. Called with mem_mutex held. */
+static void
+mem_start_washing(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem)
+{
+   mem->clean = false;
+   if (mem->base.size_B < NVKMD_SEXOS_WASH_MIN_B)
+      return;
+   if (dev->washer_state == NVKMD_SEXOS_WASHER_NEW)
+      dev->washer_state = util_queue_init(&dev->washer, "nvkwash", NVKMD_SEXOS_IDLE_MEMS, 1,
+                                          UTIL_QUEUE_INIT_RESIZE_IF_FULL, NULL)
+                             ? NVKMD_SEXOS_WASHER_ON : NVKMD_SEXOS_WASHER_NONE;
+   if (dev->washer_state != NVKMD_SEXOS_WASHER_ON)
+      return;
+   util_queue_fence_init(&mem->washed);
+   mem->washing = true;
+   util_queue_add_job(&dev->washer, mem, &mem->washed, wash_mem, NULL, 0);
+}
+
+/* On return the washer no longer touches the object, and `clean` is final.
+ * A job that has not begun is dropped; one that has is waited for. */
+static void
+mem_stop_washing(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem)
+{
+   if (!mem->washing)
+      return;
+   util_queue_drop_job(&dev->washer, &mem->washed);
+   util_queue_fence_destroy(&mem->washed);
+   mem->washing = false;
+}
+
 static VkResult
 nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
                       uint64_t size_B, uint64_t align_B, enum nvkmd_mem_flags flags,
@@ -486,25 +526,37 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    assert(util_is_power_of_two_or_zero64(align_B));
    const uint64_t va_align_B = MAX2(mem_align_B, align_B);
 
+   /* Every map is the program's own memory, and the GPU snoops the CPU's
+    * caches: NVK must not flush cache lines around it. */
+   flags |= NVKMD_MEM_COHERENT;
+
    /* An idle object of this size and kind: zeroed like new memory, its GPU
     * address already bound. */
    struct nvkmd_sexos_mem *idle = NULL;
+   uint32_t slot = 0;
    simple_mtx_lock(&dev->mem_mutex);
-   for (uint32_t i = 0; i < NVKMD_SEXOS_IDLE_MEMS && !idle; i++) {
+   for (uint32_t i = 0; i < NVKMD_SEXOS_IDLE_MEMS; i++) {
       struct nvkmd_sexos_mem *m = dev->idle[i];
       if (m && m->base.size_B == size_B && m->base.flags == flags &&
           m->base.va->addr % va_align_B == 0) {
          idle = m;
-         dev->idle[i] = NULL;
+         slot = i;
+         /* Best is one the washer is done with. */
+         if (!m->washing || util_queue_fence_is_signalled(&m->washed))
+            break;
       }
    }
+   if (idle)
+      dev->idle[slot] = NULL;
    simple_mtx_unlock(&dev->mem_mutex);
    if (idle) {
+      mem_stop_washing(dev, idle);
       struct nvkmd_va *va = idle->base.va;
       simple_mtx_destroy(&idle->base.map_mutex);
       nvkmd_mem_init(&dev->base, &idle->base, &nvkmd_sexos_mem_ops, flags, size_B, mem_align_B);
       idle->base.va = va;
-      memset(idle->mem.map, 0, size_B);
+      if (!idle->clean)
+         memset(idle->mem.map, 0, size_B);
       *mem_out = &idle->base;
       return VK_SUCCESS;
    }
@@ -598,6 +650,7 @@ nvkmd_sexos_mem_free(struct nvkmd_mem *_mem)
       struct nvkmd_sexos_mem *old = dev->idle[dev->idle_next];
       dev->idle[dev->idle_next] = mem;
       dev->idle_next = (dev->idle_next + 1) % NVKMD_SEXOS_IDLE_MEMS;
+      mem_start_washing(dev, mem);
       simple_mtx_unlock(&dev->mem_mutex);
       if (old)
          mem_destroy(dev, old);
@@ -609,6 +662,7 @@ nvkmd_sexos_mem_free(struct nvkmd_mem *_mem)
 static void
 mem_destroy(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem)
 {
+   mem_stop_washing(dev, mem);
    /* Unbinds first, so the service is free to let the pages go. */
    nvkmd_va_free(mem->base.va);
 
@@ -696,6 +750,8 @@ nvkmd_sexos_dev_destroy(struct nvkmd_dev *_dev)
          mem_destroy(dev, dev->idle[i]);
       dev->idle[i] = NULL;
    }
+   if (dev->washer_state == NVKMD_SEXOS_WASHER_ON)
+      util_queue_destroy(&dev->washer);
    if (dev->bind)
       nvkmd_sexos_ctx_destroy(&dev->bind->base);
    simple_mtx_lock(&dev->mem_mutex);
@@ -815,7 +871,7 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
     * 4 GiB of GPU addresses and real engine classes. */
    const bool usable =
       f->epoch != 0 && f->chipset != 0 && f->cls_copy != 0 && f->cls_eng3d != 0 &&
-      f->cls_compute != 0 && f->sm != 0 && f->gpc_count != 0 && f->tpc_count != 0 &&
+      f->cls_compute != 0 && f->sm == 86 /* the limits below */ && f->gpc_count != 0 && f->tpc_count != 0 &&
       f->va_start >= SEXOS_NVK_PAGE && f->va_end > f->va_start &&
       f->va_end - f->va_start >= (UINT64_C(4) << 30) &&
       f->replay_end >= f->replay_start &&
@@ -846,6 +902,13 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
       .tpc_count = f->tpc_count,
       .mp_per_tpc = f->mp_per_tpc,
       .max_warps_per_mp = f->max_warps_per_mp,
+      /* SM86 (GA10x), as nouveau_device.c has it: 16 workgroups on one SM and
+       * these shared-memory splits. NAK sizes compute work from the list. */
+      .max_blocks_per_mp = 16,
+      .sm_smem_sizes_kB = { 0, 8, 16, 32, 64, 100 },
+      .sm_smem_size_count = 6,
+      .max_smem_per_wg_kB = 100,
+      .nc_atom_size_B = 64,
       .cls_copy = f->cls_copy,
       .cls_eng2d = f->cls_eng2d,
       .cls_eng3d = f->cls_eng3d,
@@ -853,6 +916,19 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
       .cls_compute = f->cls_compute,
       .vram_size_B = f->vram_bytes,
       .bar_size_B = f->bar_bytes,
+      .has_zcull_info = f->has_zcull,
+      .zcull_info = {
+         .width_align_pixels = f->zcull.width_align,
+         .height_align_pixels = f->zcull.height_align,
+         .pixel_squares_by_aliquots = f->zcull.pixel_squares_by_aliquots,
+         .aliquot_total = f->zcull.aliquot_total,
+         .zcull_region_byte_multiplier = f->zcull.region_byte_multiplier,
+         .zcull_region_header_size = f->zcull.region_header_size,
+         .zcull_subregion_header_size = f->zcull.subregion_header_size,
+         .subregion_count = f->zcull.subregion_count,
+         .subregion_width_align_pixels = f->zcull.subregion_width_align,
+         .subregion_height_align_pixels = f->zcull.subregion_height_align,
+      },
    };
    STATIC_ASSERT(sizeof(pdev->base.dev_info.device_name) == sizeof(f->device_name));
    memcpy(pdev->base.dev_info.device_name, f->device_name, sizeof(f->device_name));
@@ -866,6 +942,8 @@ nvkmd_sexos_try_create_pdev(struct vk_object_base *log_obj, enum nvk_debug debug
       .has_alloc_tiled = false,
       .has_map_fixed = false,
       .has_overmap = false,
+      /* Needs compressible page kinds on 64 KiB pages from the service. */
+      .has_compression = false,
    };
    pdev->base.bind_align_B = SEXOS_NVK_PAGE;
 

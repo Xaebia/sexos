@@ -21,6 +21,15 @@ struct sexos_nvk_device_facts {
    uint64_t vram_bytes, bar_bytes;
    /* GPU address ranges this program may use: general and capture/replay. */
    uint64_t va_start, va_end, replay_start, replay_end;
+   /* How the card divides its ZCULL memory, which drops hidden pixels a block at
+    * a time. has_zcull is false on a service that does not say. */
+   bool has_zcull;
+   struct {
+      uint16_t width_align, height_align, subregion_count;
+      uint16_t subregion_width_align, subregion_height_align;
+      uint32_t pixel_squares_by_aliquots, aliquot_total;
+      uint16_t region_byte_multiplier, region_header_size, subregion_header_size;
+   } zcull;
    char device_name[64];
 };
 

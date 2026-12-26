@@ -50,8 +50,11 @@ paged(uint64_t a, uint64_t b)
 
 enum sexos_nvk_status
 sexos_nvk_ctx_bind(struct sexos_nvk_ctx *ctx, uint64_t gpu_va, const struct sexos_nvk_mem *mem,
-                   uint64_t mem_offset, uint64_t bytes, uint32_t pte_kind)
+                   uint64_t mem_offset, uint64_t bytes, uint32_t pte_kind, bool cached)
 {
+   if (cached &&
+       (sexos_nvk3_load32(&ctx->writer.status->flags) & SEXOS_NVK3_STATUS_CACHED_BINDS))
+      pte_kind |= SEXOS_NVK3_BIND_CACHED;
    if (!paged(gpu_va, bytes) || (mem_offset & (SEXOS_NVK_PAGE - 1)) ||
        mem_offset > mem->size || bytes > mem->size - mem_offset)
       return SEXOS_NVK_INVALID;
