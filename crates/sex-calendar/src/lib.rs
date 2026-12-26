@@ -159,14 +159,16 @@ impl Rule {
                     "DAILY" => Freq::Daily, "WEEKLY" => Freq::Weekly, "MONTHLY" => Freq::Monthly, "YEARLY" => Freq::Yearly,
                     _ => return None,
                 }),
-                "INTERVAL" => rule.interval = value.parse().ok().filter(|n| *n > 0)?,
+                // Held to a million: further apart than any calendar, and the arithmetic
+                // on years and months stays inside i32.
+                "INTERVAL" => rule.interval = value.parse().ok().filter(|n: &u32| *n > 0)?.min(1_000_000),
                 "COUNT" => rule.count = Some(value.parse().ok()?),
                 "UNTIL" => rule.until = ics::parse_when(value).map(|w| (w.date, w.minute.unwrap_or(24 * 60 - 1))),
                 "BYDAY" => {
                     for d in value.split(',') {
                         let d = d.trim().to_ascii_uppercase();
-                        if d.len() < 2 { return None; }
-                        let (n, code) = d.split_at(d.len() - 2);
+                        // Not `split_at`: the last two bytes may be the middle of a character.
+                        let (n, code) = d.split_at_checked(d.len().checked_sub(2)?)?;
                         let wd = DAY_CODES.iter().position(|c| *c == code)? as u8;
                         let n: i8 = if n.is_empty() { 0 } else { n.trim_start_matches('+').parse().ok().filter(|n: &i8| (-53..=53).contains(n) && *n != 0)? };
                         rule.by_day.push((n, wd));
@@ -918,5 +920,20 @@ mod tests {
         assert!(until.occurs_on(d(2026, 3, 15)) && !until.occurs_on(d(2026, 3, 22)));
         assert_eq!(Rule::parse("FREQ=WEEKLY;INTERVAL=2;COUNT=5").unwrap().to_string(), "FREQ=WEEKLY;INTERVAL=2;COUNT=5");
         assert_eq!(Rule::parse("INTERVAL=2"), None);
+    }
+    #[test]
+    fn hostile_rules_are_refused_without_panicking() {
+        for day in ["1ä", "€", "1€", "MOé", "😀", "1😀", "ß", "M", ""] {
+            assert_eq!(Rule::parse(&alloc::format!("FREQ=WEEKLY;BYDAY={day}")), None, "{day}");
+        }
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            for interval in ["2147483647", "2147483648", "4294967295"] {
+                let mut e = Event::all_day(d(2026, 1, 5), "Far");
+                e.rule = Rule::parse(&alloc::format!("FREQ={freq};INTERVAL={interval}"));
+                let mut seen = Vec::new();
+                e.starts_between(d(2025, 1, 1), d(2100, 1, 1), |s| seen.push(s));
+                assert_eq!(seen, [d(2026, 1, 5)], "{freq} {interval}");
+            }
+        }
     }
 }

@@ -10,7 +10,7 @@
 //! Features per-session adaptive bitrate (ABR) ladder adaptation and subtitle
 //! burn-in / WebVTT extraction.
 
-use crate::catalog::{Catalog, FileLendRef, ItemId, MediaKind, VideoStreamInfo};
+use crate::catalog::{Catalog, FileLendRef, ItemId, MediaKind, UserId, VideoStreamInfo};
 use crate::http::{HttpRequest, HttpResponse, HwAccelBackend, Method, ServerConfig, StreamDescriptor};
 use crate::jellyfin::{self, ClientProfile, PlayDecision};
 use crate::json::{self, JsonBuf};
@@ -18,6 +18,12 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+/// Maximum concurrent + retained transcode jobs tracked by [`TranscodeScheduler`].
+pub const MAX_TRANSCODE_JOBS: usize = 256;
+
+/// Maximum SRT subtitle body accepted by `/api/v1/transcode/subtitles/vtt` (2 MiB).
+const MAX_SUBTITLE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Pluggable hardware/software codec backend selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +273,7 @@ pub enum TranscodeError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscodeJob {
     pub job_id: u64,
+    pub owner_id: Option<UserId>,
     pub session_id: String,
     pub item_id: ItemId,
     pub source: FileLendRef,
@@ -366,8 +373,12 @@ impl TranscodeScheduler {
         now_epoch: u64,
     ) -> u64 {
         let seg_secs = segment_secs.max(1);
-        let seg_ms = (seg_secs as u64) * 1000;
-        let total_segments = ((runtime_ms.max(seg_ms) + seg_ms - 1) / seg_ms) as u32;
+        let seg_ms = (seg_secs as u64).saturating_mul(1000);
+        let total_segments = (runtime_ms
+            .max(seg_ms)
+            .saturating_add(seg_ms - 1)
+            / seg_ms)
+            .min(u32::MAX as u64) as u32;
 
         let (mut remux_only, mut video_codec, audio_codec, target_height, target_bitrate_kbps, job_backend) =
             match decision {
@@ -425,8 +436,19 @@ impl TranscodeScheduler {
         let job_id = self.next_job_id;
         self.next_job_id += 1;
 
+        if self.jobs.len() >= MAX_TRANSCODE_JOBS {
+            if let Some(pos) = self.jobs.iter().position(|j| {
+                matches!(j.state, TranscodeJobState::Completed | TranscodeJobState::Cancelled)
+            }) {
+                self.jobs.remove(pos);
+            } else {
+                self.jobs.remove(0);
+            }
+        }
+
         self.jobs.push(TranscodeJob {
             job_id,
+            owner_id: None,
             session_id: session_id.into(),
             item_id,
             source,
@@ -491,8 +513,8 @@ impl TranscodeScheduler {
         }
 
         self.cache_misses += 1;
-        let seg_ms = (self.jobs[idx].segment_secs as u64) * 1000;
-        let start_ms = (segment_index as u64) * seg_ms;
+        let seg_ms = (self.jobs[idx].segment_secs as u64).saturating_mul(1000);
+        let start_ms = (segment_index as u64).saturating_mul(seg_ms);
         let duration_ms = self.jobs[idx]
             .runtime_ms
             .saturating_sub(start_ms)
@@ -546,6 +568,21 @@ impl TranscodeScheduler {
         Some(res)
     }
 
+    pub fn set_job_owner(&mut self, job_id: u64, owner: UserId) -> bool {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.job_id == job_id) {
+            job.owner_id = Some(owner);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn prune_finished_jobs(&mut self) {
+        self.jobs.retain(|j| {
+            !matches!(j.state, TranscodeJobState::Completed | TranscodeJobState::Cancelled)
+        });
+    }
+
     pub fn cancel_job(&mut self, job_id: u64) -> bool {
         let Some(job) = self.jobs.iter_mut().find(|j| j.job_id == job_id) else {
             return false;
@@ -578,6 +615,20 @@ impl TranscodeScheduler {
     }
 }
 
+fn forbidden(msg: &str) -> HttpResponse {
+    let mut j = JsonBuf::new();
+    j.begin_object();
+    j.field_str("error", msg);
+    j.end_object();
+    HttpResponse::json(403, j.into_string())
+}
+
+fn require_user(catalog: &Catalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    req.auth_token()
+        .and_then(|t| catalog.user_by_token(&t))
+        .ok_or_else(|| HttpResponse::unauthorized("authentication required"))
+}
+
 /// Dispatch HTTP requests under `/api/v1/transcode/*`.
 pub fn handle_request(
     scheduler: &mut TranscodeScheduler,
@@ -588,16 +639,34 @@ pub fn handle_request(
     let path = req.path.trim_end_matches('/');
 
     if path == "/api/v1/transcode/jobs" && req.method == Method::Get {
-        return Some(handle_list_jobs(scheduler));
+        let caller = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_list_jobs(scheduler, catalog, caller));
     }
     if path == "/api/v1/transcode/jobs" && req.method == Method::Post {
-        return Some(handle_create_job(scheduler, catalog, cfg, req));
+        let caller = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_create_job(scheduler, catalog, cfg, caller, req));
     }
     if let Some(rest) = path.strip_prefix("/api/v1/transcode/jobs/") {
         if req.method == Method::Delete {
+            let caller = match require_user(catalog, req) {
+                Ok(u) => u,
+                Err(resp) => return Some(resp),
+            };
             let Ok(id) = rest.parse::<u64>() else {
                 return Some(HttpResponse::bad_request("invalid job id"));
             };
+            let Some(job) = scheduler.jobs.iter().find(|j| j.job_id == id) else {
+                return Some(HttpResponse::not_found("job not found"));
+            };
+            if !catalog.is_admin(caller) && job.owner_id != Some(caller) {
+                return Some(forbidden("cannot cancel another user's transcode job"));
+            }
             return Some(if scheduler.cancel_job(id) {
                 HttpResponse::no_content()
             } else {
@@ -606,6 +675,12 @@ pub fn handle_request(
         }
     }
     if path == "/api/v1/transcode/subtitles/vtt" && req.method == Method::Post {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
+        if req.body.len() > MAX_SUBTITLE_BODY_BYTES {
+            return Some(HttpResponse::bad_request("subtitle payload too large"));
+        }
         let vtt = extract_webvtt_from_srt(req.body_str());
         return Some(HttpResponse::text(200, "text/vtt; charset=utf-8", vtt));
     }
@@ -613,7 +688,12 @@ pub fn handle_request(
     None
 }
 
-fn handle_list_jobs(scheduler: &TranscodeScheduler) -> HttpResponse {
+fn handle_list_jobs(
+    scheduler: &TranscodeScheduler,
+    catalog: &Catalog,
+    caller: UserId,
+) -> HttpResponse {
+    let is_admin = catalog.is_admin(caller);
     let caps = scheduler.backend.capabilities();
     let mut j = JsonBuf::with_capacity(512);
     j.begin_object();
@@ -627,6 +707,9 @@ fn handle_list_jobs(scheduler: &TranscodeScheduler) -> HttpResponse {
     j.field_u64("cache_misses", scheduler.cache_misses);
     j.field_array("jobs", |j| {
         for job in &scheduler.jobs {
+            if !is_admin && job.owner_id != Some(caller) {
+                continue;
+            }
             j.elem_object(|j| {
                 j.field_u64("job_id", job.job_id);
                 j.field_str("session_id", &job.session_id);
@@ -652,8 +735,15 @@ fn handle_create_job(
     scheduler: &mut TranscodeScheduler,
     catalog: &Catalog,
     cfg: &ServerConfig,
+    caller: UserId,
     req: &HttpRequest,
 ) -> HttpResponse {
+    if scheduler.jobs.len() >= MAX_TRANSCODE_JOBS {
+        scheduler.prune_finished_jobs();
+        if scheduler.jobs.len() >= MAX_TRANSCODE_JOBS {
+            return HttpResponse::service_unavailable("transcode job queue full");
+        }
+    }
     let body = req.body_str();
     let Some(raw_id) = json::extract_u64(body, "item_id") else {
         return HttpResponse::bad_request("missing item_id");
@@ -670,10 +760,10 @@ fn handle_create_job(
 
     let mut profile = ClientProfile::from_request(req, cfg);
     if let Some(kbps) = json::extract_u64(body, "max_bitrate_kbps") {
-        profile.max_bitrate_kbps = (kbps as u32).max(256);
+        profile.max_bitrate_kbps = (kbps.min(u32::MAX as u64) as u32).max(256);
     }
     if let Some(h) = json::extract_u64(body, "max_height") {
-        profile.max_height = (h as u32).max(240);
+        profile.max_height = (h.min(u32::MAX as u64) as u32).max(240);
     }
     let decision = jellyfin::plan_playback(stream, &profile, scheduler.backend.to_hw_accel());
     let sub_mode = match json::extract_str(body, "subtitle_mode").as_deref() {
@@ -689,7 +779,7 @@ fn handle_create_job(
         _ => SubtitleMode::None,
     };
     let session_id = json::extract_str(body, "session_id")
-        .unwrap_or_else(|| format!("tc-sess-{}", item_id.0));
+        .unwrap_or_else(|| format!("tc-sess-{}-{}", caller.0, item_id.0));
     let job_id = scheduler.schedule_from_decision(
         session_id,
         item_id,
@@ -701,6 +791,7 @@ fn handle_create_job(
         sub_mode,
         req.now_epoch,
     );
+    scheduler.set_job_owner(job_id, caller);
 
     let mut j = JsonBuf::new();
     j.begin_object();

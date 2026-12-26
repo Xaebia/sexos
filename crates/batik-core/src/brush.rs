@@ -370,106 +370,94 @@ impl StrokeEngine {
         selection: &SelectionMask,
         sample: PointerSample,
     ) {
-        if !sample.x.is_finite() || !sample.y.is_finite() || !sample.pressure.is_finite() {
+        if self.brush.eraser && raster.alpha_lock {
             return;
         }
-        if raster.width == 0 || raster.height == 0 {
+        let Some(params) = self.prepare_dab_params(raster.width, raster.height, raster.offset_x, raster.offset_y, sample) else {
             return;
-        }
-        let size = self.effective_size(sample.pressure);
-        let radius = size / 2.0;
-        let opacity = self.effective_opacity(sample.pressure);
-        let flow = self.effective_flow(sample.pressure);
-
-        let lx = sample.x - raster.offset_x as f32;
-        let ly = sample.y - raster.offset_y as f32;
-
-        let min_x = libm::floorf(lx - radius).max(0.0) as usize;
-        let max_x = libm::ceilf(lx + radius).min((raster.width.saturating_sub(1)) as f32) as usize;
-        let min_y = libm::floorf(ly - radius).max(0.0) as usize;
-        let max_y = libm::ceilf(ly + radius).min((raster.height.saturating_sub(1)) as f32) as usize;
-
-        if min_x >= raster.width || min_y >= raster.height || min_x > max_x || min_y > max_y {
-            return;
-        }
-
-        let hardness = if self.brush.hardness.is_finite() {
-            self.brush.hardness.clamp(0.0, 1.0)
-        } else {
-            0.8
         };
-        let inner_radius = radius * hardness;
+        let required_len = (params.max_y + 1).saturating_mul(raster.width);
+        if raster.pixels.len() < required_len {
+            return;
+        }
 
-        let is_chisel = self.brush.chisel_ratio < 0.99 && self.brush.chisel_ratio > 0.01;
-        let cos_a = if is_chisel { libm::cosf(self.brush.chisel_angle) } else { 1.0 };
-        let sin_a = if is_chisel { libm::sinf(self.brush.chisel_angle) } else { 0.0 };
+        let brush_color = self.brush.color;
+        let (sa_raw, sr, sg, sb) = split_argb(brush_color);
+        if !self.brush.eraser && !raster.alpha_lock && sa_raw == 0 {
+            return;
+        }
 
-        for py in min_y..=max_y {
-            let dy = py as f32 + 0.5 - ly;
-            let dy2 = dy * dy;
-            let row_offset = py * raster.width;
+        let width = raster.width;
+        let offset_x = raster.offset_x;
+        let offset_y = raster.offset_y;
+        let pixels = &mut raster.pixels;
 
-            for px in min_x..=max_x {
-                let dx = px as f32 + 0.5 - lx;
-                let d = if is_chisel {
-                    let rx = dx * cos_a + dy * sin_a;
-                    let ry = -dx * sin_a + dy * cos_a;
-                    libm::sqrtf(rx * rx + (ry / self.brush.chisel_ratio) * (ry / self.brush.chisel_ratio))
-                } else {
-                    libm::sqrtf(dx * dx + dy2)
-                };
-                if d > radius {
-                    continue;
+        if self.brush.eraser {
+            dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
+                let (da, dr, dg, db) = split_argb(pixels[idx]);
+                let new_a = round_clamp_u8(da as f32 * (1.0 - dab_weight));
+                pixels[idx] = pack_argb(new_a, dr, dg, db);
+            });
+        } else if raster.alpha_lock {
+            let sr_f = sr as f32;
+            let sg_f = sg as f32;
+            let sb_f = sb as f32;
+            dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
+                let (da, dr, dg, db) = split_argb(pixels[idx]);
+                let nr = round_clamp_u8(dr as f32 + dab_weight * (sr_f - dr as f32));
+                let ng = round_clamp_u8(dg as f32 + dab_weight * (sg_f - dg as f32));
+                let nb = round_clamp_u8(db as f32 + dab_weight * (sb_f - db as f32));
+                pixels[idx] = pack_argb(da, nr, ng, nb);
+            });
+        } else {
+            let sa_base = sa_raw as f32 * INV_255;
+            let sr_f = sr as f32;
+            let sg_f = sg as f32;
+            let sb_f = sb as f32;
+            dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
+                let brush_opacity_u8 = round_clamp_u8(dab_weight * 255.0);
+                if brush_opacity_u8 == 0 {
+                    return;
                 }
-
-                let falloff = if hardness >= 1.0 || d <= inner_radius {
-                    1.0
-                } else {
-                    let t = (d - inner_radius) / (radius - inner_radius);
-                    0.5 * (1.0 + libm::cosf(3.14159265 * t))
-                };
-
-                let doc_x = (px as i32 + raster.offset_x).max(0) as usize;
-                let doc_y = (py as i32 + raster.offset_y).max(0) as usize;
-                let mask_factor = selection.sample(doc_x, doc_y) as f32 / 255.0;
-
-                let dab_weight = falloff * opacity * flow * mask_factor;
-                if dab_weight <= 0.0 {
-                    continue;
+                if brush_opacity_u8 == 255 && sa_raw == 255 {
+                    pixels[idx] = brush_color;
+                    return;
                 }
-
-                let idx = row_offset + px;
-                let dest = raster.pixels[idx];
-
-                if self.brush.eraser {
-                    if raster.alpha_lock {
-                        continue;
-                    }
-                    let (da, dr, dg, db) = split_argb(dest);
-                    let new_a = libm::roundf(da as f32 * (1.0 - dab_weight)).clamp(0.0, 255.0) as u8;
-                    raster.pixels[idx] = pack_argb(new_a, dr, dg, db);
-                } else {
-                    let (_sa_raw, sr, sg, sb) = split_argb(self.brush.color);
-                    let (da, dr, dg, db) = split_argb(dest);
-
-                    if raster.alpha_lock {
-                        let eff = dab_weight;
-                        let nr = libm::roundf(dr as f32 + eff * (sr as f32 - dr as f32)).clamp(0.0, 255.0) as u8;
-                        let ng = libm::roundf(dg as f32 + eff * (sg as f32 - dg as f32)).clamp(0.0, 255.0) as u8;
-                        let nb = libm::roundf(db as f32 + eff * (sb as f32 - db as f32)).clamp(0.0, 255.0) as u8;
-                        raster.pixels[idx] = pack_argb(da, nr, ng, nb);
+                let dest = pixels[idx];
+                let (ba_raw, br_raw, bg_raw, bb_raw) = split_argb(dest);
+                if ba_raw == 0 {
+                    let out_a = if sa_raw == 255 {
+                        brush_opacity_u8
                     } else {
-                        let brush_opacity_u8 = libm::roundf(dab_weight * 255.0).clamp(0.0, 255.0) as u8;
-                        raster.pixels[idx] = blend_pixel(
-                            dest,
-                            self.brush.color,
-                            BlendMode::Normal,
-                            brush_opacity_u8,
-                            255,
-                        );
-                    }
+                        round_clamp_u8(sa_raw as f32 * (brush_opacity_u8 as f32 * INV_255))
+                    };
+                    pixels[idx] = pack_argb(out_a, sr, sg, sb);
+                    return;
                 }
-            }
+                let sa = sa_base * (brush_opacity_u8 as f32 * INV_255);
+                if ba_raw == 255 {
+                    let nr = round_clamp_u8(br_raw as f32 + sa * (sr_f - br_raw as f32));
+                    let ng = round_clamp_u8(bg_raw as f32 + sa * (sg_f - bg_raw as f32));
+                    let nb = round_clamp_u8(bb_raw as f32 + sa * (sb_f - bb_raw as f32));
+                    pixels[idx] = pack_argb(255, nr, ng, nb);
+                    return;
+                }
+                let ba = ba_raw as f32 * INV_255;
+                let oma = 1.0 - sa;
+                let ra = sa + ba * oma;
+                if ra <= 0.0 {
+                    pixels[idx] = 0;
+                    return;
+                }
+                let inv_ra = 1.0 / ra;
+                let w_s = sa * inv_ra;
+                let w_b = (oma * ba) * inv_ra;
+                let nr = round_clamp_u8(w_s * sr_f + w_b * (br_raw as f32));
+                let ng = round_clamp_u8(w_s * sg_f + w_b * (bg_raw as f32));
+                let nb = round_clamp_u8(w_s * sb_f + w_b * (bb_raw as f32));
+                let na = round_clamp_u8(ra * 255.0);
+                pixels[idx] = pack_argb(na, nr, ng, nb);
+            });
         }
     }
 
@@ -480,27 +468,63 @@ impl StrokeEngine {
         sample: PointerSample,
         mask_val: u8,
     ) {
-        if !sample.x.is_finite() || !sample.y.is_finite() || !sample.pressure.is_finite() {
+        if raster.mask.is_none() {
             return;
         }
-        if raster.width == 0 || raster.height == 0 || raster.mask.is_none() {
+        let Some(params) = self.prepare_dab_params(raster.width, raster.height, raster.offset_x, raster.offset_y, sample) else {
             return;
+        };
+        let required_len = (params.max_y + 1).saturating_mul(raster.width);
+        let width = raster.width;
+        let offset_x = raster.offset_x;
+        let offset_y = raster.offset_y;
+        let Some(ref mut mask) = raster.mask else {
+            return;
+        };
+        if mask.len() < required_len {
+            return;
+        }
+
+        let target = mask_val as f32;
+        dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
+            let cur = mask[idx] as f32;
+            mask[idx] = round_clamp_u8(cur + dab_weight * (target - cur));
+        });
+    }
+
+    fn prepare_dab_params(
+        &self,
+        width: usize,
+        height: usize,
+        offset_x: i32,
+        offset_y: i32,
+        sample: PointerSample,
+    ) -> Option<DabParams> {
+        if !sample.x.is_finite() || !sample.y.is_finite() || !sample.pressure.is_finite() {
+            return None;
+        }
+        if width == 0 || height == 0 {
+            return None;
         }
         let size = self.effective_size(sample.pressure);
-        let radius = size / 2.0;
+        let radius = size * 0.5;
         let opacity = self.effective_opacity(sample.pressure);
         let flow = self.effective_flow(sample.pressure);
+        let op_flow = opacity * flow;
+        if op_flow <= 0.0 || radius <= 0.0 {
+            return None;
+        }
 
-        let lx = sample.x - raster.offset_x as f32;
-        let ly = sample.y - raster.offset_y as f32;
+        let lx = sample.x - offset_x as f32;
+        let ly = sample.y - offset_y as f32;
 
         let min_x = libm::floorf(lx - radius).max(0.0) as usize;
-        let max_x = libm::ceilf(lx + radius).min((raster.width.saturating_sub(1)) as f32) as usize;
+        let max_x = libm::ceilf(lx + radius).min((width.saturating_sub(1)) as f32) as usize;
         let min_y = libm::floorf(ly - radius).max(0.0) as usize;
-        let max_y = libm::ceilf(ly + radius).min((raster.height.saturating_sub(1)) as f32) as usize;
+        let max_y = libm::ceilf(ly + radius).min((height.saturating_sub(1)) as f32) as usize;
 
-        if min_x >= raster.width || min_y >= raster.height || min_x > max_x || min_y > max_y {
-            return;
+        if min_x >= width || min_y >= height || min_x > max_x || min_y > max_y {
+            return None;
         }
 
         let hardness = if self.brush.hardness.is_finite() {
@@ -509,53 +533,181 @@ impl StrokeEngine {
             0.8
         };
         let inner_radius = radius * hardness;
+        let feather = radius - inner_radius;
+        let hard_only = hardness >= 1.0 || feather <= 0.0;
+        let inv_feather = if hard_only { 0.0 } else { 1.0 / feather };
 
-        let is_chisel = self.brush.chisel_ratio < 0.99 && self.brush.chisel_ratio > 0.01;
-        let cos_a = if is_chisel { libm::cosf(self.brush.chisel_angle) } else { 1.0 };
-        let sin_a = if is_chisel { libm::sinf(self.brush.chisel_angle) } else { 0.0 };
+        let is_chisel = self.brush.chisel_ratio.is_finite()
+            && self.brush.chisel_ratio < 0.99
+            && self.brush.chisel_ratio > 0.01;
+        let (cos_a, sin_a, inv_chisel_ratio) = if is_chisel {
+            let angle = if self.brush.chisel_angle.is_finite() {
+                self.brush.chisel_angle
+            } else {
+                0.0
+            };
+            (
+                libm::cosf(angle),
+                libm::sinf(angle),
+                1.0 / self.brush.chisel_ratio,
+            )
+        } else {
+            (1.0, 0.0, 1.0)
+        };
 
-        for py in min_y..=max_y {
-            let dy = py as f32 + 0.5 - ly;
-            let dy2 = dy * dy;
-            let row_offset = py * raster.width;
+        Some(DabParams {
+            lx,
+            ly,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            radius_sq: radius * radius,
+            inner_radius,
+            inner_radius_sq: inner_radius * inner_radius,
+            inv_feather,
+            hard_only,
+            is_chisel,
+            cos_a,
+            sin_a,
+            inv_chisel_ratio,
+            op_flow,
+        })
+    }
+}
 
-            for px in min_x..=max_x {
-                let dx = px as f32 + 0.5 - lx;
-                let d = if is_chisel {
-                    let rx = dx * cos_a + dy * sin_a;
-                    let ry = -dx * sin_a + dy * cos_a;
-                    libm::sqrtf(rx * rx + (ry / self.brush.chisel_ratio) * (ry / self.brush.chisel_ratio))
-                } else {
-                    libm::sqrtf(dx * dx + dy2)
-                };
-                if d > radius {
-                    continue;
-                }
+const INV_255: f32 = 1.0 / 255.0;
 
-                let falloff = if hardness >= 1.0 || d <= inner_radius {
-                    1.0
-                } else {
-                    let t = (d - inner_radius) / (radius - inner_radius);
-                    0.5 * (1.0 + libm::cosf(3.14159265 * t))
-                };
+struct DabParams {
+    lx: f32,
+    ly: f32,
+    min_x: usize,
+    max_x: usize,
+    min_y: usize,
+    max_y: usize,
+    radius_sq: f32,
+    inner_radius: f32,
+    inner_radius_sq: f32,
+    inv_feather: f32,
+    hard_only: bool,
+    is_chisel: bool,
+    cos_a: f32,
+    sin_a: f32,
+    inv_chisel_ratio: f32,
+    op_flow: f32,
+}
 
-                let doc_x = (px as i32 + raster.offset_x).max(0) as usize;
-                let doc_y = (py as i32 + raster.offset_y).max(0) as usize;
-                let mask_factor = selection.sample(doc_x, doc_y) as f32 / 255.0;
+#[inline(always)]
+fn round_clamp_u8(x: f32) -> u8 {
+    (x + 0.5).clamp(0.0, 255.0) as u8
+}
 
-                let dab_weight = falloff * opacity * flow * mask_factor;
-                if dab_weight <= 0.0 {
-                    continue;
-                }
+#[inline(always)]
+fn cosine_falloff_fast(t: f32) -> f32 {
+    // Half-angle identity: 0.5*(1 + cos(pi*t)) = 1 - sin^2(pi*t/2) for t < 0.5,
+    // and sin^2(pi*(1-t)/2) for t >= 0.5. Eliminates cancellation near t = 1.0
+    // with < 4e-8 max error (< 0.00001 u8).
+    let s = if t >= 0.5 { 1.0 - t } else { t };
+    let s2 = s * s;
+    let sin_val = s * (1.5707963268 + s2 * (-0.6459640975 + s2 * (0.0796926262 + s2 * -0.0046419650)));
+    let sq = sin_val * sin_val;
+    let res = if t >= 0.5 { sq } else { 1.0 - sq };
+    res.clamp(0.0, 1.0)
+}
 
-                let idx = row_offset + px;
-                let target = mask_val as f32;
-                if let Some(ref mut mask) = raster.mask {
-                    let cur = mask[idx] as f32;
-                    let new_m = cur + dab_weight * (target - cur);
-                    mask[idx] = libm::roundf(new_m).clamp(0.0, 255.0) as u8;
-                }
+#[inline(always)]
+fn dispatch_dab_pixels<F>(
+    params: &DabParams,
+    width: usize,
+    offset_x: i32,
+    offset_y: i32,
+    selection: &SelectionMask,
+    apply: F,
+) where
+    F: FnMut(usize, f32),
+{
+    if selection.active {
+        for_each_dab_pixel::<true, F>(params, width, offset_x, offset_y, selection, apply);
+    } else {
+        for_each_dab_pixel::<false, F>(params, width, offset_x, offset_y, selection, apply);
+    }
+}
+
+#[inline(always)]
+fn for_each_dab_pixel<const SEL_ACTIVE: bool, F>(
+    params: &DabParams,
+    width: usize,
+    offset_x: i32,
+    offset_y: i32,
+    selection: &SelectionMask,
+    mut apply: F,
+) where
+    F: FnMut(usize, f32),
+{
+    if SEL_ACTIVE && (selection.width == 0 || selection.height == 0) {
+        return;
+    }
+
+    for py in params.min_y..=params.max_y {
+        let dy = py as f32 + 0.5 - params.ly;
+        let dy2 = dy * dy;
+        if !params.is_chisel && !(dy2 <= params.radius_sq) {
+            continue;
+        }
+
+        let sel_row: &[u8] = if SEL_ACTIVE {
+            let doc_y = (py as i32 + offset_y).max(0) as usize;
+            if doc_y >= selection.height {
+                continue;
             }
+            let start = doc_y * selection.width;
+            &selection.mask[start..start + selection.width]
+        } else {
+            &[]
+        };
+
+        let dy_sin = dy * params.sin_a;
+        let dy_cos = dy * params.cos_a;
+        let row_offset = py * width;
+
+        for px in params.min_x..=params.max_x {
+            let dx = px as f32 + 0.5 - params.lx;
+            let d2 = if params.is_chisel {
+                let rx = dx * params.cos_a + dy_sin;
+                let ry_scaled = (-dx * params.sin_a + dy_cos) * params.inv_chisel_ratio;
+                rx * rx + ry_scaled * ry_scaled
+            } else {
+                dx * dx + dy2
+            };
+            if !(d2 <= params.radius_sq) {
+                continue;
+            }
+
+            let mask_factor = if SEL_ACTIVE {
+                let doc_x = (px as i32 + offset_x).max(0) as usize;
+                let m = if doc_x < sel_row.len() { sel_row[doc_x] } else { 0 };
+                if m == 0 {
+                    continue;
+                }
+                m as f32 * INV_255
+            } else {
+                1.0
+            };
+
+            let falloff = if params.hard_only || d2 <= params.inner_radius_sq {
+                1.0
+            } else {
+                let d = libm::sqrtf(d2);
+                let t = ((d - params.inner_radius) * params.inv_feather).clamp(0.0, 1.0);
+                cosine_falloff_fast(t)
+            };
+
+            let dab_weight = falloff * params.op_flow * mask_factor;
+            if !(dab_weight > 0.0) {
+                continue;
+            }
+
+            apply(row_offset + px, dab_weight);
         }
     }
 }
@@ -767,7 +919,7 @@ pub fn bucket_fill_mask(
                 let cur = mask[idx] as f32;
                 let w = m as f32 / 255.0;
                 let res = cur + w * (fill_val as f32 - cur);
-                mask[idx] = libm::roundf(res).clamp(0.0, 255.0) as u8;
+                mask[idx] = round_clamp_u8(res);
             }
         }
         let next_y = y as isize + dy as isize;

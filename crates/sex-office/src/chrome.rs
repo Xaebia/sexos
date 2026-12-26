@@ -335,7 +335,11 @@ impl Chrome {
     /// Esc closes. `Pass` lets the window take it.
     pub fn key(&mut self, key: Key) -> Hit {
         if self.open.is_none() {
-            if key.code == k::F10 && !key.control && !key.alt { self.open = Some((0, first_item(self.menus[0].1))); return Hit::Took(true); }
+            if key.code == k::F10 && !key.control && !key.alt {
+                if self.menus.is_empty() { return Hit::Pass; }
+                self.open = Some((0, first_item(self.menus[0].1)));
+                return Hit::Took(true);
+            }
             return Hit::Pass;
         }
         let (menu, at) = self.open.unwrap_or((0, None));
@@ -359,6 +363,7 @@ fn first_item(items: &[Item]) -> Option<usize> { items.iter().position(Option::i
 
 fn step(items: &[Item], at: Option<usize>, down: bool) -> Option<usize> {
     let n = items.len();
+    if n == 0 { return None; }
     let mut i = at.unwrap_or(if down { n - 1 } else { 0 });
     for _ in 0..n {
         i = if down { (i + 1) % n } else { (i + n - 1) % n };

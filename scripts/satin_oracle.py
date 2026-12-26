@@ -71,6 +71,8 @@ def main() -> int:
     bad = 0 if a64_probe(tool, bins, d.parent) else 1
     for b in bins:
         ours = [normalise(l) for l in b.with_suffix(".sass").read_text().splitlines() if l.strip()]
+        # nvdisasm checks the ray tracing cores' instructions but does not print them.
+        ours = [l for l in ours if not re.search(r"\bTTU", l)]
         theirs = disassemble(tool, b)
         if theirs is None:
             bad += 1

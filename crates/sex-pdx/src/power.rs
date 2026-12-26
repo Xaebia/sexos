@@ -324,6 +324,17 @@ pub const DGPU_AML: u8 = 3;
 /// to run on the GPU, such as Sexport games) | count << 3
 /// (`sex_laptop::dgpu_policy::use_value`). `PROFILE` right is enough.
 pub const CTL_DGPU_USE: u64 = 9;
+/// How hard the laptop's fans work beyond the firmware's curve, queued for the ACPI
+/// service (`sex_laptop::awcc::Fans`): 0 firmware, 1 low, 2 medium, 3 high (never
+/// silent: a floor), 4 cool70 (aim for about 70 °C; default on Alienware gaming laptops).
+/// Logs `[sexacpi.awcc.fans]`. `PROFILE` right is enough (Spindle's `fans`).
+/// ABI 2026-12-25: new.
+pub const CTL_FANS: u64 = 10;
+pub const FANS_FIRMWARE: u8 = 0;
+pub const FANS_LOW: u8 = 1;
+pub const FANS_MEDIUM: u8 = 2;
+pub const FANS_HIGH: u8 = 3;
+pub const FANS_COOL70: u8 = 4;
 pub const BUTTON_FALLBACK_TICKS: u64 = 10_000;
 pub const fn control_word(command: u64, value: u8) -> u64 { command | (value as u64) << 8 }
 

@@ -49,6 +49,7 @@ pub const COMMANDS: &[&[u8]] = &[
     b"editor",
     b"events",
     b"fan",
+    b"fans",
     b"fastfetch",
     b"faults",
     b"fetch",

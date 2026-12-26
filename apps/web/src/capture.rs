@@ -182,23 +182,10 @@ impl Capture {
         }
         #[cfg(target_os = "none")]
         {
-            let mut bytes = [0u8; 16];
-            let name = b"kaleidoscope";
-            bytes[..name.len()].copy_from_slice(name);
-            let arg0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let arg1 = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            let (status, reply) = sex_pdx::pdx_call_wait(
-                sex_pdx::SLOT_STORAGE,
-                sex_pdx::app_permissions::OP,
-                arg0,
-                arg1,
-                sex_pdx::app_permissions::VERB_GET,
-            );
-            if status == 0 {
-                if let Some(rep) = sex_pdx::app_permissions::decode_reply(reply) {
-                    if rep.ok {
-                        return (rep.effective_cam, rep.effective_mic);
-                    }
+            // Files' tagged answer, with a bounded wait (sex_app::permissions, #1837).
+            if let Some(rep) = sex_app::permissions::get(b"kaleidoscope") {
+                if rep.ok {
+                    return (rep.effective_cam, rep.effective_mic);
                 }
             }
         }

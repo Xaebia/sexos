@@ -9,7 +9,7 @@
 //!
 //! A callee that is a single block stays a call: `run_body` lowers it in place.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -127,6 +127,8 @@ impl<'a> Inliner<'a> {
         // another one (what the phis after them must name).
         let mut values = BTreeMap::new();
         let mut ends = BTreeMap::new();
+        // Phis that came with a call: they name the blocks as they end already.
+        let mut settled = BTreeSet::new();
         // The block being copied: its own label, where it starts, the label it goes by now.
         let (mut own, mut start, mut cur) = (0u32, 0usize, 0u32);
         for (o, a) in body {
@@ -147,7 +149,9 @@ impl<'a> Inliner<'a> {
                     let callee = a.get(2).copied().ok_or(Error::Truncated)?;
                     let inner = self.expand(callee, depth + 1)?;
                     if self.all || labels(&inner) > 1 {
+                        let from = out.len();
                         cur = self.splice(&mut out, a, &inner, cur, &mut values)?;
+                        settled.extend(out[from..].iter().filter(|i| i.0 == op::PHI).map(|i| i.1[1]));
                         if cur != own {
                             ends.insert(own, cur);
                         }
@@ -162,7 +166,9 @@ impl<'a> Inliner<'a> {
             for (o, a) in out.iter_mut() {
                 for k in 0..a.len() {
                     if *o == op::PHI && k >= 2 && k % 2 == 1 {
-                        a[k] = resolve(&ends, a[k]);
+                        if !settled.contains(&a[1]) {
+                            a[k] = resolve(&ends, a[k]);
+                        }
                     } else if names_id(*o, a, k) {
                         a[k] = resolve(&values, a[k]);
                     }

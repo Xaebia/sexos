@@ -6,7 +6,6 @@
 //! SHA-256 integrity footers, WGSL + valid SPIR-V 1.5 compute kernels, `0xC7C0` dispatch
 //! plans, and lossless round-trip CPU reference executors.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -25,15 +24,59 @@ pub const PACK_MAGIC: [u8; 8] = *b"SGPACK01";
 /// Patchwork A/B delta magic header (`SGPATCH1`).
 pub const DELTA_MAGIC: [u8; 8] = *b"SGPATCH1";
 
-/// Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`, bit-by-bit safe `no_std`).
+const CRC32_POLY_IEEE: u32 = 0xEDB8_8320;
+
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ CRC32_POLY_IEEE;
+            } else {
+                c >>= 1;
+            }
+            bit += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+    }
+
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+const CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
+
+/// Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`, portable slicing-by-8 safe `no_std`).
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ b as u32) & 0xFF) as usize];
     }
     !crc
 }
@@ -110,11 +153,13 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
         let seq = u32::from_le_bytes([input[ip], input[ip + 1], input[ip + 2], input[ip + 3]]);
         let h = ((seq.wrapping_mul(2654435761)) >> (32 - HASH_BITS)) as usize;
         let ref_pos = table[h];
-        table[h] = ip as u32;
+        if ip < u32::MAX as usize {
+            table[h] = ip as u32;
+        }
 
         if ref_pos != u32::MAX {
             let rp = ref_pos as usize;
-            let dist = ip - rp;
+            let dist = ip.saturating_sub(rp);
             if dist > 0
                 && dist <= 65_535
                 && input[rp] == input[ip]
@@ -200,7 +245,8 @@ pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Ve
     if expected_len == 0 && compressed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity(expected_len);
+    let init_cap = expected_len.min(compressed.len().saturating_mul(256).max(64));
+    let mut out = Vec::with_capacity(init_cap);
     let mut ip = 0usize;
 
     while ip < compressed.len() {
@@ -215,14 +261,16 @@ pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Ve
                 }
                 let extra = compressed[ip] as usize;
                 ip += 1;
-                lit_len += extra;
+                lit_len = lit_len
+                    .checked_add(extra)
+                    .ok_or(PackError::CorruptLz4Stream)?;
                 if extra != 255 {
                     break;
                 }
             }
         }
 
-        if ip + lit_len > compressed.len() {
+        if lit_len > compressed.len() - ip {
             return Err(PackError::CorruptLz4Stream);
         }
         out.extend_from_slice(&compressed[ip..ip + lit_len]);
@@ -232,7 +280,7 @@ pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Ve
             break;
         }
 
-        if ip + 2 > compressed.len() {
+        if compressed.len() - ip < 2 {
             return Err(PackError::CorruptLz4Stream);
         }
         let offset = u16::from_le_bytes([compressed[ip], compressed[ip + 1]]) as usize;
@@ -249,14 +297,16 @@ pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Ve
                 }
                 let extra = compressed[ip] as usize;
                 ip += 1;
-                match_len += extra;
+                match_len = match_len
+                    .checked_add(extra)
+                    .ok_or(PackError::CorruptLz4Stream)?;
                 if extra != 255 {
                     break;
                 }
             }
         }
 
-        if out.len() + match_len > expected_len {
+        if out.len() > expected_len || match_len > expected_len - out.len() {
             return Err(PackError::CorruptLz4Stream);
         }
         let start = out.len() - offset;
@@ -334,7 +384,10 @@ impl PackedArchive {
         let data_start = table_start
             .checked_add(table_len)
             .ok_or(PackError::TruncatedHeader)?;
-        if bytes.len() < data_start + 36 {
+        let min_len = data_start
+            .checked_add(36)
+            .ok_or(PackError::TruncatedPayload)?;
+        if bytes.len() < min_len {
             return Err(PackError::TruncatedPayload);
         }
 
@@ -432,11 +485,16 @@ pub fn compress_archive_cpu(payload: &[u8]) -> PackedArchive {
 /// Decompresses a [`PackedArchive`] and verifies every per-block CRC32 plus the full
 /// archive CRC32 and SHA-256 integrity footer.
 pub fn decompress_archive_cpu(archive: &PackedArchive) -> Result<Vec<u8>, PackError> {
-    let mut out = Vec::with_capacity(archive.total_uncompressed_len as usize);
+    let safe_cap = usize::try_from(archive.total_uncompressed_len)
+        .unwrap_or(0)
+        .min(archive.blocks.len().saturating_mul(PACK_BLOCK_SIZE));
+    let mut out = Vec::with_capacity(safe_cap);
 
     for (idx, b) in archive.blocks.iter().enumerate() {
         let start = b.compressed_offset as usize;
-        let end = start + b.compressed_len as usize;
+        let end = start
+            .checked_add(b.compressed_len as usize)
+            .ok_or(PackError::TruncatedPayload)?;
         if end > archive.data.len() {
             return Err(PackError::TruncatedPayload);
         }
@@ -467,7 +525,7 @@ pub fn decompress_archive_cpu(archive: &PackedArchive) -> Result<Vec<u8>, PackEr
 
     if out.len() as u64 != archive.total_uncompressed_len {
         return Err(PackError::DecompressedLengthMismatch {
-            expected: archive.total_uncompressed_len as usize,
+            expected: usize::try_from(archive.total_uncompressed_len).unwrap_or(usize::MAX),
             actual: out.len(),
         });
     }
@@ -573,56 +631,305 @@ impl PatchworkDelta {
 
 /// Rolling Adler-32 checksum over a fixed window for `patchwork` A/B binary diffing.
 const ROLLING_WINDOW: usize = 32;
+const ADLER_MOD: u32 = 65_521;
+const DELTA_EMPTY_SLOT: u64 = u64::MAX;
+const DELTA_MULTI_BIT: u64 = 1u64 << 63;
 
+/// Computes `(a, b)` for an exact `ROLLING_WINDOW`-byte window without per-byte modulo.
+///
+/// For `W = 32`, `a <= 1 + 32 * 255 = 8161 < 65_521` and `b <= 134_672 < 3 * 65_521`,
+/// so `a` never overflows `65_521` and `b` reduces with at most one branch.
 #[inline]
-fn adler32_window(slice: &[u8]) -> u32 {
+fn adler32_window_ab(window: &[u8; ROLLING_WINDOW]) -> (u32, u32) {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &byte in slice {
-        a = (a + byte as u32) % 65_521;
-        b = (b + a) % 65_521;
+    let mut k = 0usize;
+    while k < ROLLING_WINDOW {
+        a += window[k] as u32;
+        b += a;
+        k += 1;
     }
-    (b << 16) | a
+    if b >= 2 * ADLER_MOD {
+        b -= 2 * ADLER_MOD;
+    } else if b >= ADLER_MOD {
+        b -= ADLER_MOD;
+    }
+    (a, b)
+}
+
+/// Advances `(a, b)` by one byte over a fixed `ROLLING_WINDOW = 32` window in `O(1)`
+/// without integer division (`% 65_521`).
+#[inline]
+fn adler32_roll_step(a: u32, b: u32, outgoing: u8, incoming: u8) -> (u32, u32) {
+    // Since W = 32, a >= 1 + outgoing and 1 <= next_a <= 8161 < ADLER_MOD.
+    let next_a = a + incoming as u32 - outgoing as u32;
+    let mut bn = (b as i32) + (next_a as i32) - 1 - ((ROLLING_WINDOW as i32) * (outgoing as i32));
+    // bn lies in [-8160, 73680]; branchless two-step correction wraps into [0, ADLER_MOD - 1].
+    let neg_mask = bn >> 31;
+    bn += (ADLER_MOD as i32) & neg_mask;
+    let over_mask = ((ADLER_MOD as i32 - 1) - bn) >> 31;
+    bn -= (ADLER_MOD as i32) & over_mask;
+    (next_a, bn as u32)
+}
+
+#[inline]
+fn mix_adler_hash(mut x: u32) -> usize {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x as usize
+}
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let len = a.len().min(b.len());
+    let mut offset = 0usize;
+    while offset + 8 <= len {
+        let wa = u64::from_le_bytes([
+            a[offset],
+            a[offset + 1],
+            a[offset + 2],
+            a[offset + 3],
+            a[offset + 4],
+            a[offset + 5],
+            a[offset + 6],
+            a[offset + 7],
+        ]);
+        let wb = u64::from_le_bytes([
+            b[offset],
+            b[offset + 1],
+            b[offset + 2],
+            b[offset + 3],
+            b[offset + 4],
+            b[offset + 5],
+            b[offset + 6],
+            b[offset + 7],
+        ]);
+        if wa != wb {
+            return offset + ((wa ^ wb).trailing_zeros() as usize >> 3);
+        }
+        offset += 8;
+    }
+    while offset < len && a[offset] == b[offset] {
+        offset += 1;
+    }
+    offset
+}
+
+#[derive(Clone, Copy)]
+struct DeltaBucket {
+    count: u32,
+    offsets: [u32; 8],
+}
+
+enum DeltaCandidates<'a> {
+    Empty,
+    One(u32),
+    Many(&'a [u32]),
+}
+
+/// Flat open-addressed candidate index preserving exact insertion order and 8-entry cap.
+///
+/// Uses an L1-friendly intra-word 2-bit Bloom filter (`bloom`) to reject ~95% of unmatched
+/// rolling-window probes with a single L1 load, and inlines single-occurrence offsets
+/// directly into `table` as `((pos >> 5) << 32) | hash`.
+struct DeltaIndex {
+    mask: usize,
+    bloom_mask: usize,
+    bloom: Vec<u64>,
+    table: Vec<u64>,
+    buckets: Vec<DeltaBucket>,
+}
+
+impl DeltaIndex {
+    fn build(old: &[u8]) -> Self {
+        let max_windows =
+            (old.len() / ROLLING_WINDOW).min((u32::MAX as usize / ROLLING_WINDOW) + 1);
+        let table_cap = max_windows
+            .saturating_add(max_windows / 2)
+            .saturating_add(1)
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 30);
+        // Target ~8 bits per window (2 bits set per window => ~5% FP), capped at 128 KiB (L1D-sized).
+        let bloom_words = (max_windows / 8)
+            .max(8)
+            .min(16_384)
+            .checked_next_power_of_two()
+            .unwrap_or(16_384);
+        let mut index = Self {
+            mask: table_cap - 1,
+            bloom_mask: bloom_words - 1,
+            bloom: vec![0u64; bloom_words],
+            table: vec![DELTA_EMPTY_SLOT; table_cap],
+            buckets: Vec::new(),
+        };
+        let mut pos = 0u32;
+        for chunk in old.chunks_exact(ROLLING_WINDOW) {
+            if let Ok(win) = <&[u8; ROLLING_WINDOW]>::try_from(chunk) {
+                let (a, b) = adler32_window_ab(win);
+                index.insert((b << 16) | a, pos);
+            }
+            match pos.checked_add(ROLLING_WINDOW as u32) {
+                Some(next) => pos = next,
+                None => break,
+            }
+        }
+        index
+    }
+
+    #[inline]
+    fn bloom_slot(&self, mixed: usize) -> (usize, u64) {
+        let word = (mixed >> 12) & self.bloom_mask;
+        let bbits = (1u64 << (mixed & 63)) | (1u64 << ((mixed >> 6) & 63));
+        (word, bbits)
+    }
+
+    #[inline]
+    fn insert(&mut self, h: u32, pos: u32) {
+        let mixed = mix_adler_hash(h);
+        let (bword, bbits) = self.bloom_slot(mixed);
+        self.bloom[bword] |= bbits;
+
+        let win_idx = (pos >> 5) as u64;
+        let mut slot = mixed & self.mask;
+        loop {
+            let entry = self.table[slot];
+            if entry == DELTA_EMPTY_SLOT {
+                self.table[slot] = (win_idx << 32) | (h as u64);
+                return;
+            }
+            if (entry as u32) == h {
+                if (entry & DELTA_MULTI_BIT) == 0 {
+                    let first_pos = ((entry >> 32) as u32) << 5;
+                    let idx = self.buckets.len();
+                    if idx >= (1usize << 31) - 1 {
+                        return;
+                    }
+                    let mut offsets = [0u32; 8];
+                    offsets[0] = first_pos;
+                    offsets[1] = pos;
+                    self.buckets.push(DeltaBucket { count: 2, offsets });
+                    self.table[slot] = DELTA_MULTI_BIT | ((idx as u64) << 32) | (h as u64);
+                    return;
+                }
+                let idx = ((entry >> 32) & 0x7FFF_FFFF) as usize;
+                let b = &mut self.buckets[idx];
+                let cnt = b.count as usize;
+                if cnt < 8 {
+                    b.offsets[cnt] = pos;
+                    b.count = (cnt + 1) as u32;
+                }
+                return;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, h: u32) -> DeltaCandidates<'_> {
+        let mixed = mix_adler_hash(h);
+        let (bword, bbits) = self.bloom_slot(mixed);
+        if (self.bloom[bword] & bbits) != bbits {
+            return DeltaCandidates::Empty;
+        }
+        let mut slot = mixed & self.mask;
+        loop {
+            let entry = self.table[slot];
+            if entry == DELTA_EMPTY_SLOT {
+                return DeltaCandidates::Empty;
+            }
+            if (entry as u32) == h {
+                if (entry & DELTA_MULTI_BIT) == 0 {
+                    return DeltaCandidates::One(((entry >> 32) as u32) << 5);
+                }
+                let idx = ((entry >> 32) & 0x7FFF_FFFF) as usize;
+                let b = &self.buckets[idx];
+                let cnt = (b.count as usize).min(8);
+                return DeltaCandidates::Many(&b.offsets[..cnt]);
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
+#[inline]
+fn push_copy_op(ops: &mut Vec<DeltaOp>, old_pos: usize, ml: usize) {
+    if let Some(DeltaOp::Copy { old_offset, len }) = ops.last_mut() {
+        if (*old_offset as u64) + (*len as u64) == old_pos as u64
+            && len.checked_add(ml as u32).is_some()
+        {
+            *len += ml as u32;
+            return;
+        }
+    }
+    ops.push(DeltaOp::Copy {
+        old_offset: old_pos as u32,
+        len: ml as u32,
+    });
 }
 
 /// Computes a lossless `patchwork` A/B binary delta from `old` to `new` using rolling-hash
 /// block matching over independent 64 KiB blocks.
 pub fn compute_delta_cpu(old: &[u8], new: &[u8]) -> PatchworkDelta {
-    let mut index: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    if old.len() >= ROLLING_WINDOW {
-        let mut pos = 0usize;
-        while pos + ROLLING_WINDOW <= old.len() {
-            let h = adler32_window(&old[pos..pos + ROLLING_WINDOW]);
-            let bucket = index.entry(h).or_default();
-            if bucket.len() < 8 {
-                bucket.push(pos);
-            }
-            pos += ROLLING_WINDOW;
+    let mut ops: Vec<DeltaOp> = Vec::new();
+
+    if old.len() < ROLLING_WINDOW {
+        if !new.is_empty() {
+            ops.push(DeltaOp::Insert { data: new.to_vec() });
         }
+        return PatchworkDelta {
+            magic: DELTA_MAGIC,
+            old_len: old.len() as u64,
+            new_len: new.len() as u64,
+            old_sha256: sha256(old),
+            new_sha256: sha256(new),
+            new_crc32: crc32_ieee(new),
+            ops,
+        };
     }
 
-    let mut ops: Vec<DeltaOp> = Vec::new();
+    let index = DeltaIndex::build(old);
     let mut pending_insert: Vec<u8> = Vec::new();
+    let mut single_buf = [0u32; 1];
 
     for block in new.chunks(PACK_BLOCK_SIZE) {
+        if block.len() < ROLLING_WINDOW {
+            pending_insert.extend_from_slice(block);
+            continue;
+        }
+
         let mut i = 0usize;
-        while i < block.len() {
+        let first_win: &[u8; ROLLING_WINDOW] = block[..ROLLING_WINDOW].try_into().unwrap();
+        let (mut a, mut b) = adler32_window_ab(first_win);
+
+        while i + ROLLING_WINDOW <= block.len() {
+            let h = (b << 16) | a;
+            let candidates: &[u32] = match index.get(h) {
+                DeltaCandidates::Empty => &[],
+                DeltaCandidates::One(p) => {
+                    single_buf[0] = p;
+                    &single_buf
+                }
+                DeltaCandidates::Many(s) => s,
+            };
+
             let mut best_match: Option<(usize, usize)> = None;
-            if i + ROLLING_WINDOW <= block.len() {
-                let h = adler32_window(&block[i..i + ROLLING_WINDOW]);
-                if let Some(candidates) = index.get(&h) {
-                    for &old_pos in candidates {
-                        if old[old_pos..old_pos + ROLLING_WINDOW] == block[i..i + ROLLING_WINDOW] {
-                            let mut ml = ROLLING_WINDOW;
-                            while i + ml < block.len()
-                                && old_pos + ml < old.len()
-                                && old[old_pos + ml] == block[i + ml]
-                            {
-                                ml += 1;
-                            }
-                            if best_match.map_or(true, |(_, best_len)| ml > best_len) {
-                                best_match = Some((old_pos, ml));
-                            }
+            if !candidates.is_empty() {
+                let target_win = &block[i..i + ROLLING_WINDOW];
+                for &old_pos_u32 in candidates {
+                    let old_pos = old_pos_u32 as usize;
+                    if old[old_pos..old_pos + ROLLING_WINDOW] == *target_win {
+                        let max_ml = (block.len() - i).min(old.len() - old_pos);
+                        let ml = ROLLING_WINDOW
+                            + common_prefix_len(
+                                &old[old_pos + ROLLING_WINDOW..old_pos + max_ml],
+                                &block[i + ROLLING_WINDOW..i + max_ml],
+                            );
+                        if best_match.map_or(true, |(_, best_len)| ml > best_len) {
+                            best_match = Some((old_pos, ml));
                         }
                     }
                 }
@@ -634,27 +941,27 @@ pub fn compute_delta_cpu(old: &[u8], new: &[u8]) -> PatchworkDelta {
                         data: core::mem::take(&mut pending_insert),
                     });
                 }
-                // Coalesce contiguous Copy operations.
-                if let Some(DeltaOp::Copy { old_offset, len }) = ops.last_mut() {
-                    if (*old_offset as usize) + (*len as usize) == old_pos {
-                        *len += ml as u32;
-                    } else {
-                        ops.push(DeltaOp::Copy {
-                            old_offset: old_pos as u32,
-                            len: ml as u32,
-                        });
-                    }
-                } else {
-                    ops.push(DeltaOp::Copy {
-                        old_offset: old_pos as u32,
-                        len: ml as u32,
-                    });
-                }
+                // Coalesce contiguous Copy operations without u32 overflow.
+                push_copy_op(&mut ops, old_pos, ml);
                 i += ml;
+                if i + ROLLING_WINDOW <= block.len() {
+                    let win: &[u8; ROLLING_WINDOW] =
+                        block[i..i + ROLLING_WINDOW].try_into().unwrap();
+                    (a, b) = adler32_window_ab(win);
+                }
             } else {
-                pending_insert.push(block[i]);
+                let outgoing = block[i];
+                pending_insert.push(outgoing);
                 i += 1;
+                if i + ROLLING_WINDOW <= block.len() {
+                    let incoming = block[i - 1 + ROLLING_WINDOW];
+                    (a, b) = adler32_roll_step(a, b, outgoing, incoming);
+                }
             }
+        }
+
+        if i < block.len() {
+            pending_insert.extend_from_slice(&block[i..]);
         }
     }
 
@@ -685,12 +992,19 @@ pub fn apply_delta_cpu(old: &[u8], delta: &PatchworkDelta) -> Result<Vec<u8>, Pa
         return Err(PackError::DeltaSourceHashMismatch);
     }
 
-    let mut out = Vec::with_capacity(delta.new_len as usize);
+    let mut expected_total: u64 = 0;
     for op in &delta.ops {
         match op {
             DeltaOp::Copy { old_offset, len } => {
                 let start = *old_offset as usize;
-                let end = start.saturating_add(*len as usize);
+                let end =
+                    start
+                        .checked_add(*len as usize)
+                        .ok_or(PackError::DeltaCopyOutOfBounds {
+                            offset: *old_offset,
+                            len: *len,
+                            old_len: old.len(),
+                        })?;
                 if end > old.len() {
                     return Err(PackError::DeltaCopyOutOfBounds {
                         offset: *old_offset,
@@ -698,6 +1012,28 @@ pub fn apply_delta_cpu(old: &[u8], delta: &PatchworkDelta) -> Result<Vec<u8>, Pa
                         old_len: old.len(),
                     });
                 }
+                expected_total = expected_total
+                    .checked_add(*len as u64)
+                    .ok_or(PackError::DeltaTargetHashMismatch)?;
+            }
+            DeltaOp::Insert { data } => {
+                expected_total = expected_total
+                    .checked_add(data.len() as u64)
+                    .ok_or(PackError::DeltaTargetHashMismatch)?;
+            }
+        }
+    }
+    if expected_total != delta.new_len {
+        return Err(PackError::DeltaTargetHashMismatch);
+    }
+    let out_cap = usize::try_from(delta.new_len).map_err(|_| PackError::DeltaTargetHashMismatch)?;
+
+    let mut out = Vec::with_capacity(out_cap);
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Copy { old_offset, len } => {
+                let start = *old_offset as usize;
+                let end = start + *len as usize;
                 out.extend_from_slice(&old[start..end]);
             }
             DeltaOp::Insert { data } => {

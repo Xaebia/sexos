@@ -89,6 +89,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -436,6 +437,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.2.17",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -11988,6 +11990,7 @@ dependencies = [
  "ml-kem",
  "sha2 0.10.9",
  "slh-dsa",
+ "subtle",
  "x25519-dalek",
  "zeroize",
 ]
@@ -12305,7 +12308,10 @@ version = "0.1.0"
 name = "sex-js"
 version = "0.1.0"
 dependencies = [
+ "aes 0.8.4",
+ "aes-gcm",
  "base64 0.23.1",
+ "ghash",
  "serde_json",
  "sex-app",
  "sex-fetch",
@@ -12315,7 +12321,7 @@ dependencies = [
  "sex-image",
  "sex-rtc",
  "sex-webaudio",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "wasmi",
  "wasmparser 0.228.0",
 ]
