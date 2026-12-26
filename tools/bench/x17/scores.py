@@ -19,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 BEGIN, END = '<!-- x17-scoreboard:begin -->', '<!-- x17-scoreboard:end -->'
+# Firmware time above this indicates a manual Ventoy/BIOS boot-menu dwell, not OS boot.
+BOOT_MENU_DWELL_MS = 30_000
 
 # key, label, unit, better ('lower'/'higher'), tolerance (fraction), owner (thread), how
 METRICS = [
@@ -71,7 +73,10 @@ def parse_sexos(text):
     out, extra = {}, {}
     boot = re.search(r'score boot firmware_ms=(\d+) kernel_to_desktop_ms=(\d+) desktop_ms=(\d+)', text)
     if boot:
-        extra['firmware_ms'] = int(boot[1])
+        fw_ms = int(boot[1])
+        extra['firmware_ms'] = fw_ms
+        if fw_ms > BOOT_MENU_DWELL_MS:
+            extra['boot_menu_dwell'] = True
         out['boot_os_ms'], out['boot_ms'] = int(boot[2]), int(boot[3])
     launches = [int(m) / 1000 for m in re.findall(r'score launch name=jot us=(\d+)', text)]
     if launches:
@@ -119,6 +124,8 @@ def parse_linux(text):
         out['boot_ms'] = total
         fw = sum(num(rf'\[boot\] {p}_ms=(\d+)', text) or 0 for p in ('firmware', 'loader'))
         extra['firmware_ms'] = fw
+        if fw > BOOT_MENU_DWELL_MS:
+            extra['boot_menu_dwell'] = True
         out['boot_os_ms'] = total - fw
     v = num(r'\[launch\] name=editor median_ms_x10=(\d+)', text)
     if v is not None:
@@ -174,12 +181,34 @@ def ratio(key, s, l):
     return (l / s) if BY_KEY[key][3] == 'lower' else (s / l)
 
 
-def regressions(current, history, window=4):
-    """Metrics more than their tolerance worse than the median of the last `window` runs."""
+def _is_boot_menu_dwell(extra):
+    if not isinstance(extra, dict):
+        return False
+    if extra.get('boot_menu_dwell') is True:
+        return True
+    fw = extra.get('firmware_ms')
+    return isinstance(fw, (int, float)) and not isinstance(fw, bool) and fw > BOOT_MENU_DWELL_MS
+
+
+def regressions(current, history, window=4, extra=None):
+    """Metrics more than their tolerance worse than the median of the last `window` runs.
+
+    When `extra` indicates a manual boot-menu dwell (`boot_menu_dwell=True` or
+    `firmware_ms > BOOT_MENU_DWELL_MS`), `boot_ms` is excluded from alerting because
+    it includes manual Ventoy/BIOS menu wait time; `boot_os_ms` remains gated at 10%.
+    """
+    skip_boot_ms = _is_boot_menu_dwell(extra)
     found = []
     for key, label, unit, better, tol, owner, _ in METRICS:
+        if key == 'boot_ms' and skip_boot_ms:
+            continue
         now = current.get(key)
-        past = [h['metrics'][key] for h in history[-window:] if h.get('metrics', {}).get(key) is not None]
+        past = [
+            h['metrics'][key]
+            for h in history[-window:]
+            if h.get('metrics', {}).get(key) is not None
+            and not (key == 'boot_ms' and _is_boot_menu_dwell(h.get('extra')))
+        ]
         if now is None or not past:
             continue
         base = statistics.median(past)
@@ -251,7 +280,7 @@ def main(argv=None):
             and linux.get('extra', {}).get('mem_total_mib'):
         sexos['metrics']['mem_used_mib'] = linux['extra']['mem_total_mib'] - sexos['extra']['free_mib']
     history = [json.loads(x) for x in a.history.read_text().splitlines() if x.strip()] if a.history.exists() else []
-    found = regressions(sexos['metrics'], history)
+    found = regressions(sexos['metrics'], history, extra=sexos.get('extra'))
     doc = a.scoreboard.read_text() if a.scoreboard.exists() else '# SexOS vs Linux Scoreboard\n'
     a.scoreboard.write_text(splice(doc, table(sexos, linux, sexos.get('when') or '?', sexos.get('image') or '?')))
     if a.record:
@@ -260,6 +289,13 @@ def main(argv=None):
             f.write(json.dumps({k: sexos.get(k) for k in ('when', 'image', 'metrics', 'extra')}) + '\n')
     if a.alerts:
         lines = [f'# x17 scoreboard regressions, {sexos.get("when")} ({sexos.get("image")})', '']
+        if _is_boot_menu_dwell(sexos.get('extra')):
+            fw = sexos.get('extra', {}).get('firmware_ms')
+            lines += [
+                f'> Note: `boot_ms` excluded from regression alerts due to boot-menu dwell '
+                f'(firmware_ms={fw}). `boot_os_ms` remains gated at 10%.',
+                '',
+            ]
         lines += [f'- **{r["label"]}** {fmt(r["now"])} {r["unit"]} vs {fmt(r["base"])} (median of last runs), '
                   f'{r["worse_pct"]}% worse. Owner: {r["owner"]}.' for r in found] or ['None.']
         a.alerts.write_text('\n'.join(lines) + '\n')
