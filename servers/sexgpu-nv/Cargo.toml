@@ -15,7 +15,7 @@ linked_list_allocator = "0.10.5"
 [features]
 # Hybrid graphics + default NVK v3 GPU service: every default NVIDIA build
 # serves NVK v3 programs and gives the RTX back live on RELEASE_OP.
-default = ["gpu-clean-release", "nvk-program-service"]
+default = ["gpu-clean-release", "nvk-program-service", "organza-service"]
 diagnostic-boot-vtd-samples = []
 diagnostic-ga104-flush-page = []
 diagnostic-gsp-empty-start = ["diagnostic-boot-vtd-samples"]
