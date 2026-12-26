@@ -34,6 +34,8 @@ use sex_webaudio::voice_aec_jitter::{
 const MAX_W: usize = crate::media::MAX_W;
 const MAX_H: usize = crate::media::MAX_H;
 const FAR_END_MAX_SAMPLES: usize = 24_000;
+/// 200 ms of 48 kHz microphone sound: the most one tick sends.
+const MIC_MAX_FRAMES: usize = 9_600;
 
 struct Socket { peer: u32, socket: UdpSocket, hosts: Vec<SocketAddr>, sent: u32, unsent: u32, got: u32, dropped: u32 }
 
@@ -337,6 +339,10 @@ impl Rtc {
                 r.receive_stream(peer, server, &self.buf[..n]);
             }
         }
+        // A call wants the newest sound, never a backlog: after a slow tick, only the
+        // last MIC_MAX_FRAMES go through the echo canceller and the encoder (keeping
+        // them all made every tick slower than the sound it carried).
+        let mic = &mic[mic.len().saturating_sub(MIC_MAX_FRAMES)..];
         if !mic.is_empty() {
             let mut dsp = self.dsp.borrow_mut();
             let mut mic_buf = core::mem::take(&mut self.mic_buf);
