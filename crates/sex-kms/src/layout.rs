@@ -34,7 +34,11 @@ impl Desktop {
     pub fn arrange(mut outputs: Vec<Output>) -> Self {
         outputs.sort_by_key(|o| (!o.internal, o.connector));
         let mut x = 0i32;
-        for o in outputs.iter_mut() { o.x = x; o.y = 0; x += o.logical().w as i32; }
+        for o in outputs.iter_mut() {
+            o.x = x;
+            o.y = 0;
+            x = x.saturating_add(o.logical().w.min(i32::MAX as u32) as i32);
+        }
         Self { outputs }
     }
     pub fn bounds(&self) -> Rect {
@@ -42,16 +46,21 @@ impl Desktop {
         let Some(first) = it.next() else { return Rect::default() };
         let (mut l, mut t, mut r, mut b) = (first.x as i64, first.y as i64, first.right(), first.bottom());
         for o in it { l = l.min(o.x as i64); t = t.min(o.y as i64); r = r.max(o.right()); b = b.max(o.bottom()); }
-        Rect::new(l as i32, t as i32, (r - l) as u32, (b - t) as u32)
+        Rect::new(
+            l as i32,
+            t as i32,
+            (r - l).clamp(0, u32::MAX as i64) as u32,
+            (b - t).clamp(0, u32::MAX as i64) as u32,
+        )
     }
     pub fn output_at(&self, x: i32, y: i32) -> Option<usize> {
         self.outputs.iter().position(|o| o.logical().contains_point(x, y))
     }
     /// The output holding most of a window, for "which screen is it on".
     pub fn output_of(&self, r: &Rect) -> Option<usize> {
-        let area = |o: &Rect| {
-            let w = (r.right().min(o.right()) - (r.x as i64).max(o.x as i64)).max(0);
-            let h = (r.bottom().min(o.bottom()) - (r.y as i64).max(o.y as i64)).max(0);
+        let area = |o: &Rect| -> u128 {
+            let w = (r.right().min(o.right()) - (r.x as i64).max(o.x as i64)).max(0) as u128;
+            let h = (r.bottom().min(o.bottom()) - (r.y as i64).max(o.y as i64)).max(0) as u128;
             w * h
         };
         let best = self.outputs.iter().enumerate().map(|(i, o)| (area(&o.logical()), i)).max()?;
@@ -62,11 +71,15 @@ impl Desktop {
     pub fn move_to(&self, r: &Rect, to: usize) -> Option<Rect> {
         let dst = self.outputs.get(to)?.logical();
         let src = self.output_of(r).map(|i| self.outputs[i].logical()).unwrap_or(dst);
-        let rel = |v: i32, o: i32, s: u32, d: u32| -> i64 { if s == 0 { 0 } else { (v - o) as i64 * d as i64 / s as i64 } };
+        let rel = |v: i32, o: i32, s: u32, d: u32| -> i128 {
+            if s == 0 { 0 } else { (v as i128 - o as i128) * d as i128 / s as i128 }
+        };
         let w = r.w.min(dst.w);
         let h = r.h.min(dst.h);
-        let x = (dst.x as i64 + rel(r.x, src.x, src.w, dst.w)).clamp(dst.x as i64, dst.right() - w as i64);
-        let y = (dst.y as i64 + rel(r.y, src.y, src.h, dst.h)).clamp(dst.y as i64, dst.bottom() - h as i64);
+        let x = (dst.x as i128 + rel(r.x, src.x, src.w, dst.w))
+            .clamp(dst.x as i128, (dst.right() - w as i64) as i128);
+        let y = (dst.y as i128 + rel(r.y, src.y, src.h, dst.h))
+            .clamp(dst.y as i128, (dst.bottom() - h as i64) as i128);
         Some(Rect::new(x as i32, y as i32, w, h))
     }
 }

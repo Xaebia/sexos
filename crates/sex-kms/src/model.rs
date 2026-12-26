@@ -116,7 +116,9 @@ pub struct Plane {
 pub struct Framebuffer { pub width: u32, pub height: u32, pub stride: u32, pub format: Format }
 impl Framebuffer {
     pub fn valid(&self) -> bool {
-        self.width > 0 && self.height > 0 && self.stride >= self.width * self.format.bytes()
+        self.width > 0
+            && self.height > 0
+            && self.width.checked_mul(self.format.bytes()).is_some_and(|row| self.stride >= row)
     }
 }
 
@@ -130,10 +132,12 @@ pub struct Device {
 }
 impl Device {
     pub fn primary_plane(&self, crtc: u32) -> Option<usize> {
-        self.planes.iter().position(|p| p.kind == PlaneKind::Primary && p.possible_crtcs & (1 << crtc) != 0)
+        self.plane_of(crtc, PlaneKind::Primary)
     }
     pub fn plane_of(&self, crtc: u32, kind: PlaneKind) -> Option<usize> {
-        self.planes.iter().position(|p| p.kind == kind && p.possible_crtcs & (1 << crtc) != 0)
+        if crtc >= self.crtcs { return None; }
+        let bit = 1u32.checked_shl(crtc)?;
+        self.planes.iter().position(|p| p.kind == kind && p.possible_crtcs & bit != 0)
     }
 }
 
@@ -162,9 +166,14 @@ impl State {
     }
     pub fn add_fb(&mut self, fb: Framebuffer) -> Option<u32> {
         if !fb.valid() { return None; }
-        if let Some(i) = self.fbs.iter().position(|f| f.is_none()) { self.fbs[i] = Some(fb); return Some(i as u32); }
+        if let Some(i) = self.fbs.iter().position(|f| f.is_none()) {
+            let id = u32::try_from(i).ok()?;
+            self.fbs[i] = Some(fb);
+            return Some(id);
+        }
+        let id = u32::try_from(self.fbs.len()).ok()?;
         self.fbs.push(Some(fb));
-        Some(self.fbs.len() as u32 - 1)
+        Some(id)
     }
     /// A framebuffer still shown by a plane cannot be removed.
     pub fn remove_fb(&mut self, id: u32) -> bool {

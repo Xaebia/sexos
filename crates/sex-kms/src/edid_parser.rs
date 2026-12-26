@@ -22,6 +22,8 @@ pub const EDID_MAGIC: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
 
 /// CTA-861 extension block tag (byte 0 of an extension block).
 pub const CTA_EXT_TAG: u8 = 0x02;
+/// VESA DisplayID extension block tag (byte 0 of an extension block).
+pub const DISPLAYID_EXT_TAG: u8 = 0x70;
 
 /// IEEE OUI for HDMI 1.4 Vendor-Specific Data Block.
 pub const OUI_HDMI_14: u32 = 0x00_0C_03;
@@ -91,22 +93,43 @@ impl DetailedTiming {
         self.v_active.saturating_add(self.v_blanking)
     }
 
+    /// Returns `true` if timing intervals are well-formed (non-zero active/sync,
+    /// blanking covers sync offset + pulse, totals fit in `u16`).
+    pub const fn is_valid(&self) -> bool {
+        if self.pixel_clock_khz == 0
+            || self.h_active == 0
+            || self.v_active == 0
+            || self.h_sync_pulse == 0
+            || self.v_sync_pulse == 0
+        {
+            return false;
+        }
+        let h_sync_end = (self.h_sync_offset as u32) + (self.h_sync_pulse as u32);
+        let v_sync_end = (self.v_sync_offset as u32) + (self.v_sync_pulse as u32);
+        let h_total = (self.h_active as u32) + (self.h_blanking as u32);
+        let v_total = (self.v_active as u32) + (self.v_blanking as u32);
+        h_sync_end <= self.h_blanking as u32
+            && v_sync_end <= self.v_blanking as u32
+            && h_total <= u16::MAX as u32
+            && v_total <= u16::MAX as u32
+    }
+
     /// Refresh rate in millihertz (e.g., 60.000 Hz = `60_000`).
     pub fn refresh_mhz(&self) -> u32 {
         let frame_pixels = self.h_total() as u64 * self.v_total() as u64;
         if frame_pixels == 0 || self.pixel_clock_khz == 0 {
             return 0;
         }
-        let mut mhz = (self.pixel_clock_khz as u64 * 1_000_000) / frame_pixels;
+        let mut mhz = (self.pixel_clock_khz as u128 * 1_000_000) / frame_pixels as u128;
         if self.interlaced {
-            mhz *= 2;
+            mhz = mhz.saturating_mul(2);
         }
-        mhz as u32
+        mhz.min(u32::MAX as u128) as u32
     }
 
     /// Refresh rate rounded to the nearest whole hertz.
     pub fn refresh_hz(&self) -> u32 {
-        (self.refresh_mhz() + 500) / 1000
+        ((self.refresh_mhz() as u64 + 500) / 1000) as u32
     }
 
     /// Convert this DTD into a KMS [`Mode`].
@@ -298,7 +321,11 @@ pub struct EdidInfo {
 impl EdidInfo {
     /// Returns the 3-letter PNP manufacturer ID as a UTF-8 string slice.
     pub fn manufacturer_str(&self) -> &str {
-        core::str::from_utf8(&self.manufacturer_id).unwrap_or("???")
+        if self.manufacturer_id.iter().all(|b| b.is_ascii_graphic()) {
+            core::str::from_utf8(&self.manufacturer_id).unwrap_or("???")
+        } else {
+            "???"
+        }
     }
 
     /// Returns the preferred (native) Detailed Timing Descriptor, if present.
@@ -315,7 +342,7 @@ impl EdidInfo {
     /// Returns `None` if no timing or physical size is available.
     pub fn physical_dpi(&self) -> Option<(u32, u32)> {
         let timing = self.preferred_timing()?;
-        if self.width_mm == 0 || self.height_mm == 0 {
+        if timing.h_active == 0 || timing.v_active == 0 || self.width_mm == 0 || self.height_mm == 0 {
             return None;
         }
         // 1 inch = 25.4 mm => dpi = pixels * 254 / (mm * 10), rounded to nearest integer.
@@ -446,8 +473,10 @@ pub fn parse_edid(bytes: &[u8]) -> Result<EdidInfo, EdidParseError> {
     for ext_idx in 1..expected_blocks {
         let start = ext_idx * EDID_BLOCK_SIZE;
         let ext = &bytes[start..start + EDID_BLOCK_SIZE];
-        if ext[0] == CTA_EXT_TAG {
-            parse_cta861_block(ext, &mut info);
+        match ext[0] {
+            CTA_EXT_TAG => parse_cta861_block(ext, &mut info),
+            DISPLAYID_EXT_TAG => parse_displayid_block(ext, &mut info),
+            _ => {}
         }
     }
 
@@ -509,7 +538,7 @@ pub fn parse_dtd(d: &[u8]) -> Option<DetailedTiming> {
     let v_sync_positive = digital_separate && (flags & 0x04) != 0;
     let h_sync_positive = digital_separate && (flags & 0x02) != 0;
 
-    Some(DetailedTiming {
+    let timing = DetailedTiming {
         pixel_clock_khz: pixel_clock_10khz as u32 * 10,
         h_active,
         h_blanking,
@@ -525,15 +554,19 @@ pub fn parse_dtd(d: &[u8]) -> Option<DetailedTiming> {
         h_sync_positive,
         v_sync_positive,
         preferred: false,
-    })
+    };
+    timing.is_valid().then_some(timing)
 }
 
 fn parse_range_limits(d: &[u8], version: (u8, u8)) -> MonitorRangeLimits {
     let offset_flags = if version >= (1, 4) { d[4] } else { 0 };
-    let min_v_hz = d[5] as u16 + if (offset_flags & 0x01) != 0 { 255 } else { 0 };
-    let max_v_hz = d[6] as u16 + if (offset_flags & 0x02) != 0 { 255 } else { 0 };
-    let min_h_khz = d[7] as u16 + if (offset_flags & 0x04) != 0 { 255 } else { 0 };
-    let max_h_khz = d[8] as u16 + if (offset_flags & 0x08) != 0 { 255 } else { 0 };
+    // VESA EDID 1.4 Table 3.25: 0b10 adds 255 to max only; 0b11 adds 255 to both min and max.
+    let v_off = offset_flags & 0x03;
+    let h_off = (offset_flags >> 2) & 0x03;
+    let min_v_hz = d[5] as u16 + if v_off == 0x03 { 255 } else { 0 };
+    let max_v_hz = d[6] as u16 + if v_off >= 0x02 { 255 } else { 0 };
+    let min_h_khz = d[7] as u16 + if h_off == 0x03 { 255 } else { 0 };
+    let max_h_khz = d[8] as u16 + if h_off >= 0x02 { 255 } else { 0 };
     let max_pixel_clock_khz = if d[9] == 0 || d[9] == 0xFF {
         0
     } else {
@@ -564,7 +597,10 @@ fn parse_descriptor_text(raw: &[u8]) -> String {
 
 fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
     let revision = ext[1];
-    let dtd_offset = (ext[2] as usize).min(127);
+    if ext[2] > 127 {
+        return;
+    }
+    let dtd_offset = ext[2] as usize;
 
     if revision >= 2 && (ext[3] & 0x40) != 0 {
         info.basic_audio = true;
@@ -578,13 +614,18 @@ fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
             let tag = (header >> 5) & 0x07;
             let len = (header & 0x1F) as usize;
             let payload_start = idx + 1;
-            let payload_end = payload_start.saturating_add(len).min(dtd_offset);
+            let Some(payload_end) = payload_start.checked_add(len) else {
+                break;
+            };
+            if payload_end > dtd_offset {
+                break;
+            }
             let payload = &ext[payload_start..payload_end];
 
             match tag {
-                // Audio Data Block
+                // Audio Data Block (each Short Audio Descriptor is 3 bytes)
                 1 => {
-                    if !payload.is_empty() {
+                    if payload.len() >= 3 {
                         info.basic_audio = true;
                     }
                 }
@@ -625,8 +666,8 @@ fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
                     let ext_tag = payload[0];
                     let ext_body = &payload[1..];
                     match ext_tag {
-                        // Colorimetry Data Block
-                        0x05 if !ext_body.is_empty() => {
+                        // Colorimetry Data Block (CTA-861-G Section 7.5.5: 2 payload bytes)
+                        0x05 if ext_body.len() >= 2 => {
                             if (ext_body[0] & 0xC0) != 0 {
                                 info.bt2020_supported = true;
                             }
@@ -649,13 +690,18 @@ fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
                                 min_luminance_cv: ext_body.get(4).copied().filter(|&v| v != 0),
                             });
                         }
+                        // HDMI Forum Sink Capability Data Block (HF-SCDB)
+                        0x79 if payload.len() >= 7 => {
+                            info.hdmi_supported = true;
+                            parse_hdmi_forum_vrr(payload, info);
+                        }
                         _ => {}
                     }
                 }
                 _ => {}
             }
 
-            idx = payload_start.saturating_add(len);
+            idx = payload_end;
         }
     }
 
@@ -663,24 +709,78 @@ fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
     if dtd_offset >= 4 {
         let mut off = dtd_offset;
         while off + 18 <= 127 {
-            if let Some(dtd) = parse_dtd(&ext[off..off + 18]) {
-                info.detailed_timings.push(dtd);
-                off += 18;
-            } else {
+            let slot = &ext[off..off + 18];
+            if slot[0] == 0 && slot[1] == 0 {
                 break;
             }
+            if let Some(dtd) = parse_dtd(slot) {
+                info.detailed_timings.push(dtd);
+            }
+            off += 18;
         }
     }
 }
 
+fn parse_displayid_block(ext: &[u8], info: &mut EdidInfo) {
+    let Some(end) = 5usize.checked_add(ext[2] as usize) else {
+        return;
+    };
+    if end >= 127 {
+        return;
+    }
+    if ext[1..=end].iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 {
+        return;
+    }
+    let mut idx = 5usize;
+    while idx + 3 <= end {
+        let tag = ext[idx];
+        let len = ext[idx + 2] as usize;
+        let Some(body_end) = idx.checked_add(3).and_then(|s| s.checked_add(len)) else {
+            break;
+        };
+        if body_end > end {
+            break;
+        }
+        if tag == 0x03 || tag == 0x22 {
+            let clock_mul = if tag == 0x03 { 10u32 } else { 1u32 };
+            for d in ext[idx + 3..body_end].chunks_exact(20) {
+                if let Some(m) = crate::edid::displayid_timing(d, clock_mul) {
+                    let dtd = DetailedTiming {
+                        pixel_clock_khz: m.clock_khz,
+                        h_active: m.hdisplay,
+                        h_blanking: m.htotal - m.hdisplay,
+                        h_sync_offset: m.hsync_start - m.hdisplay,
+                        h_sync_pulse: m.hsync_end - m.hsync_start,
+                        v_active: m.vdisplay,
+                        v_blanking: m.vtotal - m.vdisplay,
+                        v_sync_offset: m.vsync_start - m.vdisplay,
+                        v_sync_pulse: m.vsync_end - m.vsync_start,
+                        width_mm: 0,
+                        height_mm: 0,
+                        interlaced: (m.flags & FLAG_INTERLACED) != 0,
+                        h_sync_positive: (m.flags & FLAG_HSYNC_POSITIVE) != 0,
+                        v_sync_positive: (m.flags & FLAG_VSYNC_POSITIVE) != 0,
+                        preferred: (m.flags & FLAG_PREFERRED) != 0,
+                    };
+                    if dtd.is_valid() {
+                        info.detailed_timings.push(dtd);
+                    }
+                }
+            }
+        }
+        idx = body_end;
+    }
+}
+
 fn parse_hdmi_forum_vrr(payload: &[u8], info: &mut EdidInfo) {
-    // HDMI 2.1 HF-VSDB layout (after 3-byte OUI):
-    // byte 3: version, byte 4: max TMDS, byte 5: flags, byte 6: DC/Y420,
-    // byte 7: max FRL/DSC, byte 8: VRR flags, byte 9: VRRmin + VRRmax[9:8], byte 10: VRRmax[7:0].
-    if payload.len() >= 11 {
-        let vrr_flags = payload[8];
-        let min_hz = (payload[9] & 0x3F) as u16;
-        let max_hz = (((payload[9] >> 6) as u16) << 8) | (payload[10] as u16);
+    // HDMI 2.1 Table 10-6 HF-VSDB / Table 10-8 HF-SCDB layout (payload after header byte):
+    // byte 0..3: OUI (or 0x79, 0, 0), byte 3: version, byte 4: max TMDS, byte 5: SCDC/flags,
+    // byte 6: Max_FRL_Rate / DC_420, byte 7: MDelta(5) | CinemaVRR(4) | ... | ALLM(1),
+    // byte 8: VRRmax[9:8](7:6) | VRRmin[5:0](5:0), byte 9: VRRmax[7:0].
+    if payload.len() >= 10 {
+        let vrr_flags = payload[7];
+        let min_hz = (payload[8] & 0x3F) as u16;
+        let max_hz = (((payload[8] >> 6) as u16) << 8) | (payload[9] as u16);
         if min_hz > 0 && max_hz >= min_hz {
             info.vrr = Some(VrrCapabilities {
                 min_hz,
@@ -1035,20 +1135,19 @@ mod tests {
         let mut cta = [0u8; 128];
         cta[0] = CTA_EXT_TAG;
         cta[1] = 0x03;
-        // HDMI Forum VSDB with 11-byte payload (VRRmin = 40, VRRmax = 240, CinemaVRR + MDelta)
-        cta[4] = (3 << 5) | 11;
+        // HDMI 2.1 Table 10-6 HF-VSDB (10-byte payload: OUI(3), ver, maxTMDS, SCDC, FRL/DC, VRRflags, VRRmin|max_hi, VRRmax_lo)
+        cta[4] = (3 << 5) | 10;
         cta[5] = 0xD8;
         cta[6] = 0x5D;
         cta[7] = 0xC4;
         cta[8] = 0x01; // version
-        cta[9] = 120;
-        cta[10] = 0x00;
-        cta[11] = 0x00;
-        cta[12] = 0x00;
-        cta[13] = 0x30; // MDelta (bit 5) | CinemaVRR (bit 4)
-        cta[14] = 40; // VRRmin = 40, VRRmax high bits = 0
-        cta[15] = 240; // VRRmax low bits = 240
-        cta[2] = 16;
+        cta[9] = 120;  // 600 MHz TMDS
+        cta[10] = 0x80; // SCDC present
+        cta[11] = 0x60; // Max FRL rate 6
+        cta[12] = 0x30; // MDelta (bit 5) | CinemaVRR (bit 4)
+        cta[13] = 40;   // VRRmin = 40, VRRmax high bits = 0
+        cta[14] = 240;  // VRRmax low bits = 240
+        cta[2] = 15;
         finalize_block(&mut cta);
 
         let mut raw = Vec::with_capacity(256);

@@ -99,7 +99,10 @@ impl Edid {
         if !checksum_ok(bytes) { return Err(EdidError::BadChecksum); }
         let b = &bytes[..BLOCK];
         let id = u16::from_be_bytes([b[8], b[9]]);
-        let letter = |s: u16| b'A' - 1 + (s & 0x1f) as u8;
+        let letter = |s: u16| {
+            let v = s & 0x1f;
+            if (1..=26).contains(&v) { b'A' - 1 + v as u8 } else { b'?' }
+        };
         let mut e = Edid {
             vendor: [letter(id >> 10), letter(id >> 5), letter(id)],
             product: u16::from_le_bytes([b[10], b[11]]),
@@ -121,10 +124,14 @@ impl Edid {
                 if i == 0 { m.flags |= FLAG_PREFERRED; }
                 if !sized && wmm > 0 && hmm > 0 { e.width_mm = wmm; e.height_mm = hmm; sized = true; }
                 e.push(m);
-            } else if d[0] == 0 && d[1] == 0 {
+            } else if d[0] == 0 && d[1] == 0 && d[2] == 0 {
                 match d[3] {
                     0xFC => e.name = text(&d[5..18]),
-                    0xFD => e.range = Some(Range { min_hz: d[5], max_hz: d[6], max_clock_khz: d[9] as u32 * 10_000 }),
+                    0xFD => e.range = Some(Range {
+                        min_hz: d[5],
+                        max_hz: d[6],
+                        max_clock_khz: if d[9] == 0 || d[9] == 0xff { 0 } else { d[9] as u32 * 10_000 },
+                    }),
                     _ => {}
                 }
             }
@@ -144,12 +151,21 @@ impl Edid {
             };
             if let Some(m) = cvt_rb(w, h, (s[1] & 0x3f) as u16 + 60) { e.push(m); }
         }
-        let blocks = (bytes.len() / BLOCK).min(1 + e.extensions as usize);
+        let expected_blocks = 1 + e.extensions as usize;
+        let blocks = (bytes.len() / BLOCK).min(expected_blocks);
+        let missing = expected_blocks.saturating_sub(blocks);
+        if missing > 0 {
+            e.bad_extensions = e.bad_extensions.saturating_add(missing.min(u8::MAX as usize) as u8);
+        }
         let mut forum_tmds_clock_khz = None;
         for n in 1..blocks {
             let x = &bytes[n * BLOCK..(n + 1) * BLOCK];
-            if !checksum_ok(x) { e.bad_extensions += 1; continue; }
-            if x[0] == 0x02 { e.cta(x, &mut forum_tmds_clock_khz); }
+            if !checksum_ok(x) { e.bad_extensions = e.bad_extensions.saturating_add(1); continue; }
+            match x[0] {
+                0x02 => e.cta(x, &mut forum_tmds_clock_khz),
+                0x70 => e.displayid(x),
+                _ => {}
+            }
         }
         e.max_tmds_clock_khz = forum_tmds_clock_khz.or(e.max_tmds_clock_khz);
         Ok(e)
@@ -161,17 +177,18 @@ impl Edid {
     }
 
     fn cta(&mut self, x: &[u8], forum_tmds_clock_khz: &mut Option<u32>) {
-        let dtd = (x[2] as usize).min(127);
+        if x[2] > 127 { return; }
+        let dtd = x[2] as usize;
         if x[1] >= 2 && x[3] & 0x40 != 0 { self.audio = true; }
         let mut i = 4;
         while i < dtd {
             let tag = x[i] >> 5;
             let len = (x[i] & 0x1f) as usize;
-            let end = i + 1 + len;
+            let Some(end) = i.checked_add(1).and_then(|s| s.checked_add(len)) else { break; };
             if end > dtd { break; }
             let body = &x[i + 1..end];
             match tag {
-                1 => if !body.is_empty() { self.audio = true; },
+                1 => if body.len() >= 3 { self.audio = true; },
                 2 => for &v in body {
                     let vic = if (129..=192).contains(&v) { v & 0x7f } else { v };
                     if let Some(m) = cta_vic(vic) { self.push(m); }
@@ -180,13 +197,13 @@ impl Edid {
                     let oui = body[0] as u32 | (body[1] as u32) << 8 | (body[2] as u32) << 16;
                     if oui == 0x000C03 {
                         self.hdmi = true;
-                        self.hdmi_rgb_max_bpc = 8;
+                        self.hdmi_rgb_max_bpc = self.hdmi_rgb_max_bpc.max(8);
                         let deep = body.get(5).copied().unwrap_or(0);
                         for (bit, bpc) in [(4, 10), (5, 12), (6, 16)] {
-                            if deep & (1 << bit) != 0 { self.hdmi_rgb_max_bpc = bpc; }
+                            if deep & (1 << bit) != 0 { self.hdmi_rgb_max_bpc = self.hdmi_rgb_max_bpc.max(bpc); }
                         }
                         if deep & (1 << 3) != 0 {
-                            self.hdmi_y444_max_bpc = self.hdmi_rgb_max_bpc;
+                            self.hdmi_y444_max_bpc = self.hdmi_y444_max_bpc.max(self.hdmi_rgb_max_bpc);
                         }
                         if let Some(&rate) = body.get(6).filter(|&&rate| rate != 0) {
                             self.max_tmds_clock_khz = Some(u32::from(rate) * 5_000);
@@ -227,16 +244,46 @@ impl Edid {
         if dtd >= 4 {
             let mut o = dtd;
             while o + 18 <= 127 {
-                match detailed(&x[o..o + 18]) { Some((m, _, _)) => self.push(m), None => break }
+                let slot = &x[o..o + 18];
+                if slot[0] == 0 && slot[1] == 0 { break; }
+                if let Some((m, _, _)) = detailed(slot) { self.push(m); }
                 o += 18;
             }
+        }
+    }
+
+    fn displayid(&mut self, x: &[u8]) {
+        let Some(end) = 5usize.checked_add(x[2] as usize) else { return; };
+        if end >= 127 { return; }
+        if x[1..=end].iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 { return; }
+        let mut i = 5;
+        while i + 3 <= end {
+            let tag = x[i];
+            let len = x[i + 2] as usize;
+            let Some(body_end) = i.checked_add(3).and_then(|s| s.checked_add(len)) else { break; };
+            if body_end > end { break; }
+            if tag == 0x03 || tag == 0x22 {
+                let clock_mul = if tag == 0x03 { 10u32 } else { 1u32 };
+                for d in x[i + 3..body_end].chunks_exact(20) {
+                    if let Some(m) = displayid_timing(d, clock_mul) {
+                        self.push(m);
+                    }
+                }
+            }
+            i = body_end;
         }
     }
 
     pub fn preferred(&self) -> Option<Mode> {
         self.modes.iter().copied().find(|m| m.preferred()).or_else(|| self.modes.first().copied())
     }
-    pub fn vendor_str(&self) -> &str { core::str::from_utf8(&self.vendor).unwrap_or("???") }
+    pub fn vendor_str(&self) -> &str {
+        if self.vendor.iter().all(|b| b.is_ascii_graphic()) {
+            core::str::from_utf8(&self.vendor).unwrap_or("???")
+        } else {
+            "???"
+        }
+    }
 }
 
 fn forum_caps(body: &[u8]) -> HdmiForumCaps {
@@ -286,8 +333,46 @@ pub fn detailed(d: &[u8]) -> Option<(Mode, u16, u16)> {
         if d[17] & 4 != 0 { flags |= FLAG_VSYNC_POSITIVE; }
         if d[17] & 2 != 0 { flags |= FLAG_HSYNC_POSITIVE; }
     }
-    let m = Mode::new(clock, [ha, ha + hso, ha + hso + hsw, ha + hb], [va, va + vso, va + vso + vsw, va + vb], flags);
+    let hsync_start = ha.checked_add(hso)?;
+    let hsync_end = hsync_start.checked_add(hsw)?;
+    let htotal = ha.checked_add(hb)?;
+    let vsync_start = va.checked_add(vso)?;
+    let vsync_end = vsync_start.checked_add(vsw)?;
+    let vtotal = va.checked_add(vb)?;
+    let m = Mode::new(clock, [ha, hsync_start, hsync_end, htotal], [va, vsync_start, vsync_end, vtotal], flags);
+    if !m.valid() { return None; }
     Some((m, wmm, hmm))
+}
+
+/// Decode a 20-byte DisplayID Type I (`clock_mul = 10`) or Type VII (`clock_mul = 1`)
+/// detailed timing descriptor.
+pub(crate) fn displayid_timing(d: &[u8], clock_mul: u32) -> Option<Mode> {
+    if d.len() < 20 { return None; }
+    let raw_clk = (d[0] as u32) | ((d[1] as u32) << 8) | ((d[2] as u32) << 16);
+    let clock = raw_clk.checked_add(1)?.checked_mul(clock_mul)?;
+    let ha = u32::from(u16::from_le_bytes([d[4], d[5]])) + 1;
+    let hb = u32::from(u16::from_le_bytes([d[6], d[7]])) + 1;
+    let hso = u32::from(u16::from_le_bytes([d[8], d[9]]) & 0x7fff) + 1;
+    let hsw = u32::from(u16::from_le_bytes([d[10], d[11]])) + 1;
+    let va = u32::from(u16::from_le_bytes([d[12], d[13]])) + 1;
+    let vb = u32::from(u16::from_le_bytes([d[14], d[15]])) + 1;
+    let vso = u32::from(u16::from_le_bytes([d[16], d[17]]) & 0x7fff) + 1;
+    let vsw = u32::from(u16::from_le_bytes([d[18], d[19]])) + 1;
+    if hso.checked_add(hsw)? > hb || vso.checked_add(vsw)? > vb { return None; }
+    let htotal = u16::try_from(ha.checked_add(hb)?).ok()?;
+    let vtotal = u16::try_from(va.checked_add(vb)?).ok()?;
+    let mut flags = 0u8;
+    if d[3] & 0x10 != 0 { flags |= FLAG_INTERLACED; }
+    if d[3] & 0x80 != 0 { flags |= FLAG_PREFERRED; }
+    if d[9] & 0x80 != 0 { flags |= FLAG_HSYNC_POSITIVE; }
+    if d[17] & 0x80 != 0 { flags |= FLAG_VSYNC_POSITIVE; }
+    let m = Mode::new(
+        clock,
+        [ha as u16, (ha + hso) as u16, (ha + hso + hsw) as u16, htotal],
+        [va as u16, (va + vso) as u16, (va + vso + vsw) as u16, vtotal],
+        flags,
+    );
+    m.valid().then_some(m)
 }
 
 fn text(b: &[u8]) -> String {

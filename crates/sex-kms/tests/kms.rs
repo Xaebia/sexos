@@ -250,3 +250,429 @@ fn wire_round_trip() {
     ];
     for c in changes { assert_eq!(wire::unpack_change(wire::pack_change(&c)), Some(c)); }
 }
+
+#[test]
+fn hostile_edid_dtd_truncation_sanitization_and_displayid() {
+    use sex_kms::edid_parser::{
+        self, parse_dtd, parse_edid, EdidParseError, VrrSource, CTA_EXT_TAG, DISPLAYID_EXT_TAG,
+        EDID_MAGIC,
+    };
+
+    // 1. Hostile DTDs: hblank < hfront + hsync, vblank < vfront + vsync, zero active/sync.
+    let mut bad_hblank = [0u8; 18];
+    bad_hblank[0..2].copy_from_slice(&14850u16.to_le_bytes()); // 148.5 MHz
+    bad_hblank[2] = 0x80; bad_hblank[4] = 0x70; // h_active = 1920, h_blank = 100
+    bad_hblank[3] = 100;
+    bad_hblank[5] = 0x38; bad_hblank[7] = 0x40; // v_active = 1080, v_blank = 45
+    bad_hblank[6] = 45;
+    bad_hblank[8] = 88; bad_hblank[9] = 44; // hso + hsw = 132 > h_blank (100)!
+    bad_hblank[10] = (4 << 4) | 5;
+    assert!(edid::detailed(&bad_hblank).is_none());
+    assert!(parse_dtd(&bad_hblank).is_none());
+
+    let mut bad_vblank = bad_hblank;
+    bad_vblank[3] = 200; // fix hblank >= 132
+    bad_vblank[6] = 8; // v_blank = 8 < vso(4) + vsw(5) = 9
+    assert!(edid::detailed(&bad_vblank).is_none());
+    assert!(parse_dtd(&bad_vblank).is_none());
+
+    let mut zero_active = bad_hblank;
+    zero_active[2] = 0; zero_active[4] = 0x01; // h_active = 0, h_blank = 256
+    zero_active[3] = 0;
+    assert!(edid::detailed(&zero_active).is_none());
+    assert!(parse_dtd(&zero_active).is_none());
+
+    // 2. Hostile monitor name (ANSI ESC + CR/LF + DEL + high bytes) & invalid PNP vendor bits.
+    let mut base = panel_edid();
+    base[8] = 0x00; base[9] = 0x00; // PNP bits = 0,0,0 -> "???"
+    base[90..108].copy_from_slice(&[
+        0, 0, 0, 0xfc, 0,
+        0x1b, b'[', b'3', b'1', b'm', b'O', b'K', 0x7f, 0x80, 0x0d, b'X', 0x0a, 0x20,
+    ]);
+    fixtures::fix(&mut base);
+    let e = Edid::parse(&base).unwrap();
+    assert_eq!(e.vendor_str(), "???");
+    assert_eq!(e.name, "[31mOKX");
+    assert!(e.name.bytes().all(|b| (0x20..0x7f).contains(&b)));
+    let info = parse_edid(&base).unwrap();
+    assert_eq!(info.manufacturer_str(), "???");
+    assert_eq!(info.monitor_name.as_deref(), Some("[31mOKX"));
+
+    // Hand-constructed Edid with control chars in vendor must not leak through vendor_str().
+    let mut poisoned = Edid::default();
+    poisoned.vendor = [0x1b, b'A', 0x0a];
+    assert_eq!(poisoned.vendor_str(), "???");
+
+    // 3. Truncated extension blocks: Edid::parse accounts for missing blocks in bad_extensions;
+    //    edid_parser::parse_edid returns TruncatedExtensions.
+    let mut trunc = panel_edid();
+    trunc[126] = 2; // claims 2 extensions, only base block present
+    fixtures::fix(&mut trunc);
+    let parsed_trunc = Edid::parse(&trunc).unwrap();
+    assert_eq!(parsed_trunc.extensions, 2);
+    assert_eq!(parsed_trunc.bad_extensions, 2);
+    assert_eq!(
+        parse_edid(&trunc),
+        Err(EdidParseError::TruncatedExtensions { expected_blocks: 3, actual_blocks: 1 })
+    );
+
+    // 4. Hostile CTA-861: dtd_offset > 127, truncated data block extending past dtd_offset,
+    //    1-byte audio/colorimetry blocks, and corrupt DTD followed by valid DTD.
+    let mut hostile = tv_edid();
+    {
+        let cta = &mut hostile[128..256];
+        cta.fill(0);
+        cta[0] = CTA_EXT_TAG;
+        cta[1] = 3;
+        cta[2] = 250; // invalid dtd_offset > 127
+        cta[4..11].copy_from_slice(&[0xe6, 0x06, 0x0d, 0x01, 100, 50, 1]);
+        fixtures::fix(cta);
+    }
+    let h1 = Edid::parse(&hostile).unwrap();
+    assert!(h1.hdr_static_metadata.is_none());
+    let h1p = parse_edid(&hostile).unwrap();
+    assert!(h1p.hdr_metadata.is_none());
+
+    // Data block claims len=10 when dtd_offset only leaves 4 payload bytes -> must break, not parse truncated HDR!
+    {
+        let cta = &mut hostile[128..256];
+        cta.fill(0);
+        cta[0] = CTA_EXT_TAG;
+        cta[1] = 3;
+        cta[2] = 9; // bytes 4..9 => header at 4, only 4 payload bytes available
+        cta[4] = (7 << 5) | 10; // claims 10 bytes (> 4 available!)
+        cta[5] = 0x06; cta[6] = 0x0d; cta[7] = 0x01; cta[8] = 138;
+        // Corrupt DTD at offset 9, followed by valid 720p50 DTD at offset 27.
+        cta[9..27].copy_from_slice(&bad_hblank);
+        let m720 = cta_vic(19).unwrap();
+        cta[27..45].copy_from_slice(&fixtures::dtd(&m720, 0, 0));
+        fixtures::fix(cta);
+    }
+    let h2 = Edid::parse(&hostile).unwrap();
+    assert!(h2.hdr_static_metadata.is_none());
+    assert!(h2.modes.iter().any(|m| m.hdisplay == 1280 && m.vdisplay == 720 && m.refresh_hz() == 50));
+    let h2p = parse_edid(&hostile).unwrap();
+    assert!(h2p.hdr_metadata.is_none());
+    assert!(h2p.detailed_timings.iter().any(|t| t.h_active == 1280 && t.v_active == 720));
+
+    // 1-byte Audio DB & 1-byte Colorimetry DB must not grant affirmative audio/BT.2020.
+    {
+        let cta = &mut hostile[128..256];
+        cta.fill(0);
+        cta[0] = CTA_EXT_TAG;
+        cta[1] = 3;
+        cta[3] = 0; // no basic audio flag
+        cta[4] = (1 << 5) | 1; cta[5] = 0x09; // 1-byte truncated SAD
+        cta[6] = (7 << 5) | 2; cta[7] = 0x05; cta[8] = 0xc0; // 1-byte truncated Colorimetry
+        cta[2] = 9;
+        fixtures::fix(cta);
+    }
+    assert!(!Edid::parse(&hostile).unwrap().audio);
+    let h3p = parse_edid(&hostile).unwrap();
+    assert!(!h3p.basic_audio);
+    assert!(!h3p.bt2020_supported);
+
+    // 5. Parity between edid.rs and edid_parser.rs on identical HDMI 2.1 HF-VSDB & HF-SCDB bytes.
+    let mut hdmi21 = tv_edid();
+    {
+        let cta = &mut hdmi21[128..256];
+        cta.fill(0);
+        cta[0] = CTA_EXT_TAG;
+        cta[1] = 3;
+        // HF-VSDB (10-byte payload): VRRmin=40, VRRmax=144, CinemaVRR(0x10)|ALLM(0x02)=0x12
+        cta[4..15].copy_from_slice(&[0x6a, 0xd8, 0x5d, 0xc4, 1, 120, 0x88, 0x61, 0x12, 40, 144]);
+        cta[2] = 15;
+        fixtures::fix(cta);
+    }
+    let e_vrr = Edid::parse(&hdmi21).unwrap().hdmi_forum.unwrap();
+    let p_vrr = parse_edid(&hdmi21).unwrap().vrr.unwrap();
+    assert_eq!(e_vrr.vrr_min_hz, Some(40));
+    assert_eq!(e_vrr.vrr_max_hz, Some(144));
+    assert!(e_vrr.allm && e_vrr.vrr_supported);
+    assert_eq!(p_vrr.source, VrrSource::HdmiVrr);
+    assert_eq!((p_vrr.min_hz, p_vrr.max_hz), (40, 144));
+    assert!(p_vrr.cinema_vrr && !p_vrr.m_delta);
+
+    // 6. DisplayID (0x70) Type I (> 655.35 MHz 5K60!) and bad inner checksum rejection.
+    let mut did_edid = vec![0u8; 256];
+    did_edid[..8].copy_from_slice(&EDID_MAGIC);
+    did_edid[8] = 0x10; did_edid[9] = 0xac; did_edid[18] = 1; did_edid[19] = 4; did_edid[126] = 1;
+    fixtures::fix(&mut did_edid[..128]);
+    {
+        let d = &mut did_edid[128..256];
+        d[0] = DISPLAYID_EXT_TAG;
+        d[1] = 0x12; // DisplayID 1.2
+        d[2] = 23; // section_len: 3-byte block header + 20-byte Type I descriptor
+        d[3] = 0x03; // desktop monitor
+        d[4] = 0x00;
+        d[5] = 0x03; // Type I Detailed Timing Data Block
+        d[6] = 0x00;
+        d[7] = 20;
+        // 5120x2880 @ 60 Hz CVT-RB: clock = 969_250 kHz => raw = 96_924 (0x017A9C)
+        let clk: u32 = 96_925 - 1;
+        let t = &mut d[8..28];
+        t[0] = clk as u8; t[1] = (clk >> 8) as u8; t[2] = (clk >> 16) as u8;
+        t[3] = 0x80; // preferred
+        t[4..6].copy_from_slice(&(5120u16 - 1).to_le_bytes());
+        t[6..8].copy_from_slice(&(160u16 - 1).to_le_bytes());
+        t[8..10].copy_from_slice(&((48u16 - 1) | 0x8000).to_le_bytes()); // +hsync
+        t[10..12].copy_from_slice(&(32u16 - 1).to_le_bytes());
+        t[12..14].copy_from_slice(&(2880u16 - 1).to_le_bytes());
+        t[14..16].copy_from_slice(&(178u16 - 1).to_le_bytes());
+        t[16..18].copy_from_slice(&(3u16 - 1).to_le_bytes()); // -vsync
+        t[18..20].copy_from_slice(&(5u16 - 1).to_le_bytes());
+        // DisplayID inner checksum at byte 5 + 23 = 28 covers bytes 1..=28.
+        let inner_sum = d[1..28].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        d[28] = 0u8.wrapping_sub(inner_sum);
+        fixtures::fix(d);
+    }
+    let e_did = Edid::parse(&did_edid).unwrap();
+    let m5k = e_did.preferred().expect("5K DisplayID timing parsed");
+    assert_eq!((m5k.hdisplay, m5k.vdisplay, m5k.clock_khz), (5120, 2880, 969_250));
+    assert_eq!(m5k.refresh_hz(), 60);
+    let p_did = parse_edid(&did_edid).unwrap();
+    assert_eq!(p_did.detailed_timings.len(), 1);
+    assert_eq!(p_did.detailed_timings[0].pixel_clock_khz, 969_250);
+
+    // Corrupt DisplayID inner checksum (while keeping outer EDID block checksum valid) -> ignored.
+    did_edid[128 + 28] ^= 0x01;
+    fixtures::fix(&mut did_edid[128..256]);
+    assert!(Edid::parse(&did_edid).unwrap().modes.is_empty());
+    assert!(parse_edid(&did_edid).unwrap().detailed_timings.is_empty());
+    let _ = edid_parser::EDID_BLOCK_SIZE;
+}
+
+#[test]
+fn mode_overflow_zero_divisor_link_bandwidth_and_cta_vic_parity() {
+    // 1. Zero-divisor and underflow/overflow guards.
+    let zero = Mode::default();
+    assert_eq!(zero.refresh_mhz(), 0);
+    assert_eq!(zero.refresh_hz(), 0);
+    assert_eq!(zero.frame_us(), 0);
+    assert_eq!(zero.vblank_us(), 0);
+
+    let underflow_vblank = Mode::new(148_500, [1920, 2008, 2052, 2200], [1080, 1084, 1089, 1000], 0);
+    assert_eq!(underflow_vblank.vblank_us(), 0);
+
+    let extreme = Mode::new(u32::MAX, [1, 1, 2, 1], [1, 1, 2, 1], sex_kms::mode::FLAG_INTERLACED);
+    assert_eq!(extreme.refresh_mhz(), u32::MAX);
+    assert_eq!(extreme.refresh_hz(), ((u32::MAX as u64 + 500) / 1000) as u32);
+    assert_eq!(extreme.vblank_us(), 0);
+
+    let meas_max = Mode::from_measured([1, 2, 3, u16::MAX], [1, 2, 3, u16::MAX], 0, u32::MAX);
+    assert_eq!(meas_max.clock_khz, u32::MAX);
+
+    // 2. cvt_rb extreme inputs never truncate vbi or return invalid modes.
+    assert!(cvt_rb(64, 64, 1).is_none()); // clock rounds to 0 -> must return None
+    assert!(cvt_rb(60_000, 60_000, 1000).is_none()); // vbi > u16::MAX -> must return None
+    assert!(cvt_rb(u16::MAX, u16::MAX, 60).is_none());
+    let wqhd144 = cvt_rb(2560, 1440, 144).unwrap();
+    assert!(wqhd144.valid());
+    assert_eq!(wqhd144.refresh_hz(), 144);
+
+    // 3. Link-bandwidth exact precision checks (HDMI TMDS + DP 8b/10b + DP 128b/132b).
+    let m4k60 = cta_vic(97).unwrap();
+    assert_eq!(m4k60.hdmi_tmds_clock_khz(8), Some(594_000));
+    assert_eq!(m4k60.hdmi_tmds_clock_khz(10), Some(742_500));
+    assert_eq!(m4k60.hdmi_tmds_clock_khz(12), Some(891_000));
+    assert!(m4k60.fits_hdmi_tmds(600_000, 8));
+    assert!(!m4k60.fits_hdmi_tmds(600_000, 10)); // 742.5 MHz > 600 MHz
+    assert!(!m4k60.fits_hdmi_tmds(340_000, 8));
+    assert!(!m4k60.fits_hdmi_tmds(600_000, 9)); // invalid bpc
+    // 4K60 24bpp = 14.256 Gbps: fits DP HBR2 4 lanes (17.28 Gbps) but not 2 lanes (8.64 Gbps)
+    assert!(m4k60.fits_dp_8b10b(4, 540_000, 24));
+    assert!(!m4k60.fits_dp_8b10b(2, 540_000, 24));
+    assert!(!m4k60.fits_dp_8b10b(3, 540_000, 24)); // invalid lane count
+    // 4K60 30bpp = 17.82 Gbps: exceeds HBR2 4 lanes (17.28 Gbps), fits HBR3 4 lanes (25.92 Gbps)
+    assert!(!m4k60.fits_dp_8b10b(4, 540_000, 30));
+    assert!(m4k60.fits_dp_8b10b(4, 810_000, 30));
+    // 8K60 24bpp = 57.024 Gbps: fits DP 2.1 UHBR20 4 lanes (~77.57 Gbps), exceeds UHBR13.5 (~52.36 Gbps)
+    let m8k60 = cta_vic(199).unwrap();
+    assert!(m8k60.fits_dp_128b132b(4, 20_000, 24));
+    assert!(!m8k60.fits_dp_128b132b(4, 13_500, 24));
+
+    // 4. CTA-861-G VIC parity check across all 255 codes.
+    let mut supported_vics = 0usize;
+    for vic in 0..=255u8 {
+        if let Some(m) = cta_vic(vic) {
+            supported_vics += 1;
+            assert!(m.valid(), "VIC {vic} must be valid");
+            assert!(m.refresh_hz() >= 24 && m.refresh_hz() <= 120, "VIC {vic} refresh={}", m.refresh_hz());
+        }
+    }
+    assert!(supported_vics >= 90, "expected full modern CTA-861-G parity, got {supported_vics}");
+    assert!(cta_vic(0).is_none());
+    assert!(cta_vic(255).is_none());
+    // Spot-check key modern formats: 1080p24/100/120, 2560x1080@60/120, 4K@24/60/120, DCI 4K@120, 5K2K@60/120, 8K@60/120.
+    for (vic, w, h, hz) in [
+        (5, 1920, 1080, 60), (20, 1920, 1080, 50), (32, 1920, 1080, 24), (64, 1920, 1080, 100),
+        (90, 2560, 1080, 60), (92, 2560, 1080, 120),
+        (93, 3840, 2160, 24), (117, 3840, 2160, 100), (118, 3840, 2160, 120),
+        (102, 4096, 2160, 60), (218, 4096, 2160, 100), (219, 4096, 2160, 120),
+        (121, 5120, 2160, 24), (126, 5120, 2160, 60), (193, 5120, 2160, 120),
+        (194, 7680, 4320, 24), (199, 7680, 4320, 60), (201, 7680, 4320, 120),
+    ] {
+        let m = cta_vic(vic).unwrap_or_else(|| panic!("VIC {vic} missing"));
+        assert_eq!((m.hdisplay, m.vdisplay, m.refresh_hz()), (w, h, hz), "VIC {vic} mismatch");
+    }
+}
+
+#[test]
+fn hostile_state_overflow_and_atomic_modeset_guards() {
+    use sex_kms::atomic_modeset::{
+        AtomicCommit, ConnectorBinding, CrtcState, GammaLut, HardwareCaps, ModesetError,
+        ModesetPlanner, PlaneCaps, PlaneState as AtomicPlaneState,
+    };
+    use sex_kms::edid_parser::{VrrCapabilities, VrrSource};
+
+    // 1. Framebuffer stride*width u32 overflow must return false (no panic/wrap).
+    let evil_fb = Framebuffer { width: 0x4000_0001, height: 1, stride: 4, format: Format::Xrgb8888 };
+    assert!(!evil_fb.valid());
+
+    // 2. Device::primary_plane / plane_of with crtc >= 32 must return None (no shift panic).
+    let (dev, st) = laptop();
+    assert!(dev.primary_plane(32).is_none());
+    assert!(dev.plane_of(u32::MAX, PlaneKind::Overlay).is_none());
+
+    // 3. commit::check with > 64 connectors (twin crack!) & crtcs > 32 & Move on disabled plane.
+    let mut big_dev = dev.clone();
+    big_dev.crtcs = 40;
+    for idx in 2..70u8 {
+        let mut c = Connector::new(ConnectorKind::Virtual, idx, 0b11);
+        c.status = Status::Connected;
+        big_dev.connectors.push(c);
+    }
+    let mut big_st = State::off(&big_dev);
+    big_st.add_fb(Framebuffer { width: 1920, height: 1080, stride: 7680, format: Format::Xrgb8888 }).unwrap();
+    let route68 = [Change::Route { connector: 68, crtc: Some(0) }];
+    assert_eq!(
+        commit::check(&big_dev, &big_st, Commit { changes: &route68, flags: 0 }),
+        Err(CommitError::ModesetNotAllowed)
+    );
+    assert_eq!(
+        commit::check(&big_dev, &big_st, Commit { changes: &[Change::Active { crtc: 35, on: true }], flags: ALLOW_MODESET }),
+        Err(CommitError::NoSuchCrtc(35))
+    );
+    // Change::Move on disabled plane with crtc=Some(0), fb=None must return PlaneDisabled.
+    let mut st_disabled = st.clone();
+    st_disabled.planes[1].crtc = Some(0);
+    st_disabled.planes[1].fb = None;
+    assert_eq!(
+        commit::check(&dev, &st_disabled, Commit { changes: &[Change::Move { plane: 1, x: 10, y: 10 }], flags: 0 }),
+        Err(CommitError::PlaneDisabled(1))
+    );
+
+    // 4. AtomicModeset: PlaneKind spoofing, VRR u16 refresh truncation, u32 bandwidth wrap, GammaLut size > 65537.
+    let lut_large = GammaLut::identity(70_000);
+    assert_eq!(lut_large.len(), 70_000);
+    assert_eq!(lut_large.red[0], 0);
+    assert_eq!(lut_large.red[69_999], u16::MAX);
+
+    let caps = HardwareCaps {
+        crtc_count: 40, // > 32 must not shift-panic
+        max_total_pixel_clock_khz: u32::MAX,
+        gamma_lut_size: 0,
+        planes: vec![
+            PlaneCaps {
+                id: 0, kind: PlaneKind::Primary, possible_crtcs: 0b11,
+                supported_formats: Format::Xrgb8888.bit(),
+                max_width: 4096, max_height: 2160, supports_scaling: false, zpos_min: 0, zpos_max: 0,
+            },
+            PlaneCaps {
+                id: 1, kind: PlaneKind::Overlay, possible_crtcs: 0b11,
+                supported_formats: Format::Xrgb8888.bit(),
+                max_width: 4096, max_height: 2160, supports_scaling: false, zpos_min: 1, zpos_max: 3,
+            },
+            PlaneCaps {
+                id: 2, kind: PlaneKind::Primary, possible_crtcs: 0b10,
+                supported_formats: Format::Xrgb8888.bit(),
+                max_width: 4096, max_height: 2160, supports_scaling: false, zpos_min: 0, zpos_max: 0,
+            },
+        ],
+    };
+    let fast_mode = Mode::new(3_000_000_000, [100, 110, 120, 200], [100, 110, 120, 228], 0);
+    assert!(fast_mode.valid());
+    // refresh_hz ~ 65_789 Hz (would truncate to 253 as u16!)
+    let high_vrr_mode = Mode::new(655_960, [10, 11, 12, 100], [10, 11, 12, 100], 0);
+    assert_eq!(high_vrr_mode.refresh_hz(), 65_596);
+    assert_eq!(high_vrr_mode.refresh_hz() as u16, 60); // classic u16 truncation trap!
+
+    let conns = vec![
+        ConnectorBinding {
+            connector_id: 0, crtc_id: None, connected: true, possible_crtcs: 0b01,
+            max_pixel_clock_khz: 0,
+            vrr: Some(VrrCapabilities { min_hz: 48, max_hz: 144, source: VrrSource::FreeSync, cinema_vrr: false, m_delta: false }),
+            supported_modes: vec![fast_mode, high_vrr_mode], any_mode: false,
+        },
+        ConnectorBinding {
+            connector_id: 1, crtc_id: None, connected: true, possible_crtcs: 0b10,
+            max_pixel_clock_khz: 0, vrr: None,
+            supported_modes: vec![fast_mode], any_mode: false,
+        },
+    ];
+    let planner = ModesetPlanner::new(caps, conns.clone());
+
+    // Spoofing Overlay (id=1) as Cursor must fail with PlaneKindMismatch!
+    let spoof = AtomicCommit::new()
+        .with_allow_modeset(true)
+        .add_plane(AtomicPlaneState::disabled(1, PlaneKind::Cursor));
+    assert_eq!(
+        planner.validate(&spoof),
+        Err(ModesetError::PlaneKindMismatch { plane_id: 1, expected: PlaneKind::Overlay, got: PlaneKind::Cursor })
+    );
+
+    // Disabled plane carrying unknown crtc_id=35 must be rejected!
+    let mut bad_crtc_plane = AtomicPlaneState::disabled(1, PlaneKind::Overlay);
+    bad_crtc_plane.crtc_id = Some(35);
+    assert_eq!(
+        planner.validate(&AtomicCommit::new().add_plane(bad_crtc_plane)),
+        Err(ModesetError::UnknownCrtc(35))
+    );
+
+    // VRR rate 65_596 Hz must NOT truncate to 60 Hz and slip into [48..=144]!
+    let mut c0 = conns[0].clone(); c0.crtc_id = Some(0);
+    let vrr_trap = AtomicCommit::new()
+        .with_allow_modeset(true)
+        .add_crtc(CrtcState { id: 0, active: true, mode: Some(high_vrr_mode), vrr_enabled: true, gamma_lut: None, max_pixel_clock_khz: 0 })
+        .add_connector(c0.clone())
+        .add_plane(AtomicPlaneState {
+            id: 0, kind: PlaneKind::Primary, crtc_id: Some(0), fb_id: Some(1), format: Format::Xrgb8888,
+            fb_width: 10, fb_height: 10, src: Rect::new(0, 0, 10, 10), dst: Rect::new(0, 0, 10, 10), zpos: 0,
+        });
+    assert_eq!(
+        planner.validate(&vrr_trap),
+        Err(ModesetError::VrrRateOutOfRange { crtc_id: 0, mode_hz: u16::MAX, min_hz: 48, max_hz: 144 })
+    );
+
+    // Two 3 GHz CRTCs sum to 6 GHz > u32::MAX -> must trigger AggregateBandwidthExceeded!
+    let mut c1 = conns[1].clone(); c1.crtc_id = Some(1);
+    let bw_overflow = AtomicCommit::new()
+        .with_allow_modeset(true)
+        .add_crtc(CrtcState { id: 0, active: true, mode: Some(fast_mode), vrr_enabled: false, gamma_lut: None, max_pixel_clock_khz: 0 })
+        .add_crtc(CrtcState { id: 1, active: true, mode: Some(fast_mode), vrr_enabled: false, gamma_lut: None, max_pixel_clock_khz: 0 })
+        .add_connector(c0)
+        .add_connector(c1)
+        .add_plane(AtomicPlaneState {
+            id: 0, kind: PlaneKind::Primary, crtc_id: Some(0), fb_id: Some(1), format: Format::Xrgb8888,
+            fb_width: 100, fb_height: 100, src: Rect::new(0, 0, 100, 100), dst: Rect::new(0, 0, 100, 100), zpos: 0,
+        })
+        .add_plane(AtomicPlaneState {
+            id: 2, kind: PlaneKind::Primary, crtc_id: Some(1), fb_id: Some(2), format: Format::Xrgb8888,
+            fb_width: 100, fb_height: 100, src: Rect::new(0, 0, 100, 100), dst: Rect::new(0, 0, 100, 100), zpos: 0,
+        });
+    assert_eq!(
+        planner.validate(&bw_overflow),
+        Err(ModesetError::AggregateBandwidthExceeded { required_khz: u32::MAX, max_khz: u32::MAX })
+    );
+
+    // 5. Desktop layout overflow immunity (arrange, bounds, output_of, move_to).
+    let huge = Desktop::arrange(vec![
+        Output { connector: 0, width: u32::MAX, height: u32::MAX, scale: 1, x: 0, y: 0, internal: true },
+        Output { connector: 1, width: u32::MAX, height: u32::MAX, scale: 1, x: 0, y: 0, internal: false },
+    ]);
+    assert_eq!(huge.outputs[1].x, i32::MAX);
+    let _ = huge.bounds();
+    let big_win = Rect::new(i32::MAX, 0, u32::MAX, u32::MAX);
+    assert!(huge.output_of(&big_win).is_some());
+    assert!(huge.move_to(&big_win, 0).is_some());
+}
