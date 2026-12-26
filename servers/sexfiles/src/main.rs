@@ -34,6 +34,7 @@ mod fs_service;
 mod file_locks;
 mod versions;
 mod versions_plan;
+mod scrub_pace;
 mod page_cache;
 #[allow(dead_code)]
 mod ipc_v2;

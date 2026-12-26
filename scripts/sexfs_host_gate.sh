@@ -16,6 +16,9 @@ rustc --edition=2021 --test -O -C overflow-checks=on -A dead_code -A private_int
 # Files' advisory lock table (fs::LOCK): shared and exclusive holders, ended runs.
 rustc --edition=2021 --test -O "$ROOT_DIR/servers/sexfiles/src/file_locks.rs" -o "$TEST_DIR/file-locks"
 "$TEST_DIR/file-locks"
+# When Files may go on with its own check of the tree: not between two quick requests.
+rustc --edition=2021 --test -O "$ROOT_DIR/servers/sexfiles/src/scrub_pace.rs" -o "$TEST_DIR/scrub-pace"
+"$TEST_DIR/scrub-pace"
 # A volume laid out by the allocator sexfs had before tree blocks moved to the top of
 # the disk (2026-11-19): the same on-disk format, tree blocks between data. Written by
 # this test file built against that allocator, then mounted, read and grown by today's.

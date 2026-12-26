@@ -4,8 +4,9 @@
 //! addresses. The port says so by itself: it has seen link training (Link Bandwidth
 //! Management Status) and still has no active link.
 //!
-//! [`revive`] holds such a port at 2.5 GT/s and trains again, then tries higher speeds
-//! one at a time and goes back when one fails. [`place`] opens the port's memory window
+//! [`start`] holds such a port at 2.5 GT/s and trains again, without waiting, so BOOT does
+//! other work meanwhile; [`finish`] waits for the link, then tries higher speeds one at a
+//! time and goes back when one fails. [`place`] opens the port's memory window
 //! and puts the device's memory BARs into it. The rule for spotting and restarting the
 //! link is Linux's (drivers/pci/quirks.c `pcie_failed_link_retrain`, read only); trying
 //! higher speeds again is ours.
@@ -27,8 +28,6 @@ const NEXT_MS: u32 = 200;
 const BUSY_MS: u32 = 50;
 /// How long a device behind a link that is up may take to answer (Linux's 1 s).
 const ANSWER_MS: u32 = 1000;
-/// PCIe 6.6.1: no config request in the first 100 ms after the link came up.
-const SETTLE_US: u32 = 100_000;
 /// Fastest speed tried again. The x17's drive comes back at 8 GT/s; 16 GT/s fails again
 /// after 200 ms, and BOOT waits for it.
 const FASTEST: u32 = 3;
@@ -63,44 +62,56 @@ fn train<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, gen: u32, ms: u32) -
     wait(c, port, at, TRAINING | ACTIVE, ACTIVE, ms)
 }
 
-fn answers<C: Config + ?Sized>(c: &mut C, child: Bdf) -> bool {
-    for _ in 0..ANSWER_MS / 10 {
-        // 0xffff0001: the device is there and still busy (Configuration Request Retry).
-        if exists(c, child) && c.read(child, 0) & 0xFFFF != 1 { return true; }
-        c.delay_us(10_000);
+/// The device's id once it answers. It left reset at power-on, seconds ago, so the 100 ms
+/// PCIe 6.6.1 asks for after a reset have passed; Linux asks at once here too.
+fn answer<C: Config + ?Sized>(c: &mut C, child: Bdf) -> Option<u32> {
+    for _ in 0..ANSWER_MS {
+        let id = c.read(child, 0);
+        // All ones: not there yet. 0xffff0001: there and still busy (Request Retry).
+        if !matches!(id & 0xFFFF, 0 | 1 | 0xFFFF) { return Some(id); }
+        c.delay_us(1000);
     }
-    false
+    None
 }
 
-/// Brings up the link below `port` if it failed to train. None: nothing to do, or it
-/// stays down (its speed setting is then as it was).
-pub fn revive<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Revived> {
+/// A port [`start`] trains again, and the target speed it had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Started { pub port: Bdf, before: u32 }
+
+/// Trains the link below `port` again if it failed to train. None: nothing to do.
+pub fn start<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Started> {
     let (at, kind) = pcie(c, port)?;
     if kind != reg::TYPE_ROOT_PORT && kind != reg::TYPE_DOWNSTREAM { return None; }
-    let cap = c.read(port, at + reg::EXP_LNKCAP);
     let status = c.read(port, at + reg::EXP_LNKCTL);
-    if cap & LNKCAP_REPORTS_ACTIVE == 0 || status & (TRAINED_BEFORE | ACTIVE) != TRAINED_BEFORE { return None; }
-    let bus = (c.read(port, reg::SECONDARY_BUS) >> 8) as u8;
-    if bus <= port.bus { return None; }
-    let child = Bdf::new(bus, 0, 0);
+    if c.read(port, at + reg::EXP_LNKCAP) & LNKCAP_REPORTS_ACTIVE == 0 || status & (TRAINED_BEFORE | ACTIVE) != TRAINED_BEFORE { return None; }
+    if (c.read(port, reg::SECONDARY_BUS) >> 8) as u8 <= port.bus { return None; }
     let before = c.read(port, at + reg::EXP_LNKCTL2) & 0xF;
-    if !train(c, port, at, 1, FIRST_MS) {
+    update16(c, port, at + reg::EXP_LNKCTL2, 0xF, 1);
+    // A port busy training may miss this: `finish` then asks again.
+    c.write(port, at + reg::EXP_LNKCTL, status & 0xFFFF | RETRAIN | TRAINED_BEFORE);
+    Some(Started { port, before })
+}
+
+/// Waits for the link [`start`] trains and makes it as fast as it can be. None: it stays
+/// down (its speed setting is then as it was).
+pub fn finish<C: Config + ?Sized>(c: &mut C, Started { port, before }: Started) -> Option<Revived> {
+    let (at, _) = pcie(c, port)?;
+    let cap = c.read(port, at + reg::EXP_LNKCAP);
+    let child = Bdf::new((c.read(port, reg::SECONDARY_BUS) >> 8) as u8, 0, 0);
+    if !wait(c, port, at, TRAINING | ACTIVE, ACTIVE, BUSY_MS) && !train(c, port, at, 1, FIRST_MS) {
         train(c, port, at, before, 0);
         return None;
     }
-    c.delay_us(SETTLE_US);
-    if !answers(c, child) { return None; }
-    let id = c.read(child, 0);
+    let id = answer(c, child)?;
     let (mut good, mut failed_gen) = (1, 0);
     for gen in 3..=(cap & 0xF).min(FASTEST) {
         let up = train(c, port, at, gen, NEXT_MS);
         let got = c.read(port, at + reg::EXP_LNKCTL) >> 16 & 0xF;
-        if up && got == gen && c.read(child, 0) == id { good = gen; continue; }
+        if up && got == gen && answer(c, child) == Some(id) { good = gen; continue; }
         failed_gen = gen;
         // The link may have gone down, and the device with it: both start again.
         if !train(c, port, at, good, NEXT_MS) && !train(c, port, at, 1, FIRST_MS) { return None; }
-        c.delay_us(SETTLE_US);
-        if !answers(c, child) { return None; }
+        answer(c, child)?;
         break;
     }
     let status = c.read(port, at + reg::EXP_LNKCTL) >> 16;
