@@ -1459,7 +1459,9 @@ pub extern "C" fn _start() -> ! {
                     dt_ms,
                     temp_mc,
                     on_ac: s.on_ac,
-                    lid_open: s.lid_open,
+                    // The Shell owns the lid (it saves files, honours the lid setting and asks
+                    // for sleep), so the governor never starts a lid sleep of its own.
+                    lid_open: None,
                     battery_percent: s.battery_percent,
                     charging: s.charging,
                     discharging: !s.charging && s.on_ac == Some(false),
