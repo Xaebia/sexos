@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The headset's microphone (Hands-Free): which link has its Service Level Connection
-//! up, the audio link SexUSB has to carry, and the microphone samples.
+//! up, the audio link SexUSB has to carry, and the microphone samples (8 kHz CVSD or
+//! 16 kHz wideband mSBC with H2 framing and packet-loss concealment).
 //!
 //! When an audio link comes up (`Note::VoiceOpen`) Cufflinks asks SexUSB for the
-//! isochronous alternate setting that carries it (setting 2: one 16-bit CVSD channel),
-//! and for setting 0 once it goes. Until Bell takes the samples, they are counted and
-//! their peak is logged once a second.
+//! isochronous alternate setting that carries it (setting 2: 16-bit byte stream used for
+//! CVSD and reassembled transparent mSBC frames), and for setting 0 once it goes. Until
+//! Bell takes the samples, they are counted and their peak, codec, sample rate, PLC count,
+//! and H2 resync count are logged once a second.
 //!
 //! The receipt: the first time a headset's Service Level Connection comes up in a run,
 //! its microphone opens for `RECEIPT` ms and the level is logged, so a boot log shows
-//! the whole path (HFP, eSCO, the isochronous endpoints) works before Bell listens.
+//! the whole path (HFP, eSCO, mSBC/CVSD, the isochronous endpoints) works before Bell listens.
 
 use alloc::vec::Vec;
+use sex_bt::hfp;
 use sex_bt::host::Host;
 use sex_pdx::bt_hci::Shared;
 use sex_pdx::serial_record as log;
 
-/// USB alternate setting for one 16-bit voice channel.
-const ALT_CVSD: u8 = 2;
+/// USB alternate setting for one voice channel (17-byte CVSD packets; also carries
+/// reassembled 60-byte transparent mSBC packets via `sexusb::sco::Reassembly`).
+const ALT_VOICE: u8 = 2;
 /// Ticks (ms) between microphone level lines.
 const REPORT: u64 = 1_000;
 /// How long the receipt keeps the microphone open (ms).
@@ -26,8 +30,8 @@ const RECEIPT: u64 = 3_000;
 pub struct Voice {
     /// Links whose Service Level Connection is up.
     ready: Vec<u16>,
-    /// The link whose audio link is up, and its synchronous handle.
-    open: Option<(u16, u16)>,
+    /// The link whose audio link is up, its synchronous handle, and negotiated codec.
+    open: Option<(u16, u16, u8)>,
     samples: u64,
     peak: i32,
     since: u64,
@@ -56,10 +60,12 @@ impl Voice {
         true
     }
 
-    pub fn open(&mut self, ring: &Shared, handle: u16, sco: u16, now: u64) {
-        self.open = Some((handle, sco));
+    pub fn open(&mut self, ring: &Shared, handle: u16, sco: u16, codec: u8, now: u64) {
+        self.open = Some((handle, sco, codec));
         (self.samples, self.peak, self.since) = (0, 0, now);
-        ring.set_sco_wanted(ALT_CVSD);
+        ring.set_sco_wanted(ALT_VOICE);
+        let (cname, rate) = if codec == hfp::MSBC { ("msbc", 16_000u32) } else { ("cvsd", 8_000u32) };
+        log!("[cufflinks.voice.codec] handle={:#06x} sco={:#06x} codec={} rate={} usb_alt={}", handle, sco, cname, rate, ALT_VOICE);
     }
 
     /// The audio link (or the whole link) went.
@@ -81,10 +87,18 @@ impl Voice {
     pub fn pump(&mut self, ring: &Shared, h: &mut Host, now: u64) -> bool {
         if let Some((handle, _)) = self.receipt.filter(|r| now >= r.1) {
             self.receipt = None;
-            log!("[cufflinks.voice.receipt] handle={:#06x} samples={} peak={} done=1", handle, self.samples, self.peak);
+            let st = h.voice_stats(handle);
+            log!(
+                "[cufflinks.voice.receipt] handle={:#06x} samples={} peak={} plc={} h2_resyncs={} done=1",
+                handle,
+                self.samples,
+                self.peak,
+                st.map_or(0, |s| s.plc_concealed),
+                st.map_or(0, |s| s.h2_resyncs)
+            );
             h.stop_voice(handle);
         }
-        let Some((handle, sco)) = self.open else { return false };
+        let Some((handle, sco, codec)) = self.open else { return false };
         let mut moved = false;
         loop {
             let n = h.mic(handle, &mut self.buf);
@@ -94,7 +108,20 @@ impl Voice {
             for s in &self.buf[..n] { self.peak = self.peak.max((*s as i32).abs()); }
         }
         if now.saturating_sub(self.since) >= REPORT {
-            log!("[cufflinks.voice.mic] handle={:#06x} sco={:#06x} usb_alt={} samples={} peak={}", handle, sco, ring.sco_alt(), self.samples, self.peak);
+            let (cname, rate) = if codec == hfp::MSBC { ("msbc", 16_000u32) } else { ("cvsd", 8_000u32) };
+            let st = h.voice_stats(handle);
+            log!(
+                "[cufflinks.voice.mic] handle={:#06x} sco={:#06x} codec={} rate={} usb_alt={} samples={} peak={} plc={} h2_resyncs={}",
+                handle,
+                sco,
+                cname,
+                rate,
+                ring.sco_alt(),
+                self.samples,
+                self.peak,
+                st.map_or(0, |s| s.plc_concealed),
+                st.map_or(0, |s| s.h2_resyncs)
+            );
             (self.peak, self.since) = (0, now);
         }
         moved

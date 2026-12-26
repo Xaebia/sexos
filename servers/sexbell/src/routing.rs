@@ -15,6 +15,9 @@
 /// Number of output device classes tracked by [`AudioRouter`].
 pub const OUTPUT_COUNT: usize = 5;
 
+/// Number of input (microphone) device classes tracked by [`AudioInputRouter`].
+pub const INPUT_COUNT: usize = 4;
+
 /// Default volume percentage for newly seen output devices.
 pub const DEFAULT_VOLUME: u8 = 100;
 
@@ -322,6 +325,186 @@ impl AudioRouter {
     }
 }
 
+/// Audio input (microphone) classes in strict failover priority order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AudioInput {
+    UsbMic = 0,
+    BluetoothHfp = 1,
+    HeadsetJack = 2,
+    BuiltInMic = 3,
+}
+
+impl AudioInput {
+    /// Deterministic failover priority order, highest priority first.
+    pub const PRIORITY_ORDER: [Self; INPUT_COUNT] = [
+        Self::UsbMic,
+        Self::BluetoothHfp,
+        Self::HeadsetJack,
+        Self::BuiltInMic,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::UsbMic => "usb_mic",
+            Self::BluetoothHfp => "bluetooth_hfp",
+            Self::HeadsetJack => "headset_jack",
+            Self::BuiltInMic => "built_in_mic",
+        }
+    }
+}
+
+/// Result of an input topology or pinning change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRouteChange {
+    pub changed: bool,
+    pub previous: Option<AudioInput>,
+    pub current: Option<AudioInput>,
+    pub pin_cleared: bool,
+    pub fade_triggered: bool,
+    pub gain: u8,
+    pub muted: bool,
+}
+
+/// Zero-heap deterministic audio input router with priority failover, manual pin
+/// auto-clear, per-device mic gain/mute memory, and glitch-free switch fade state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioInputRouter {
+    connected: [bool; INPUT_COUNT],
+    gains: [DeviceVolumeState; INPUT_COUNT],
+    pinned: Option<AudioInput>,
+    active: Option<AudioInput>,
+    fade_frames_remaining: u16,
+}
+
+impl AudioInputRouter {
+    pub const fn new() -> Self {
+        Self {
+            connected: [false; INPUT_COUNT],
+            gains: [DeviceVolumeState::new(); INPUT_COUNT],
+            pinned: None,
+            active: None,
+            fade_frames_remaining: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn active(&self) -> Option<AudioInput> {
+        self.active
+    }
+
+    #[inline]
+    pub const fn pinned(&self) -> Option<AudioInput> {
+        self.pinned
+    }
+
+    #[inline]
+    pub const fn active_gain(&self) -> u8 {
+        match self.active {
+            Some(dev) => self.gains[dev.index()].volume,
+            None => DEFAULT_VOLUME,
+        }
+    }
+
+    #[inline]
+    pub const fn active_muted(&self) -> bool {
+        match self.active {
+            Some(dev) => self.gains[dev.index()].muted,
+            None => false,
+        }
+    }
+
+    #[inline]
+    pub const fn fade_frames_remaining(&self) -> u16 {
+        self.fade_frames_remaining
+    }
+
+    pub fn set_gain(&mut self, dev: AudioInput, gain: u8) {
+        self.gains[dev.index()].volume = gain.min(100);
+    }
+
+    pub fn set_muted(&mut self, dev: AudioInput, muted: bool) {
+        self.gains[dev.index()].muted = muted;
+    }
+
+    /// Apply any pending linear fade-in ramp to captured stereo `i16` frames so
+    /// switching microphones mid-recording or mid-call never clicks.
+    pub fn apply_fade_in_i16(&mut self, frames: &mut [[i16; 2]]) {
+        if self.fade_frames_remaining == 0 {
+            return;
+        }
+        let total = ROUTE_FADE_FRAMES as i32;
+        let done = (ROUTE_FADE_FRAMES - self.fade_frames_remaining) as i32;
+        let n = frames.len().min(self.fade_frames_remaining as usize);
+        for (i, frame) in frames.iter_mut().take(n).enumerate() {
+            let step = done + i as i32 + 1;
+            frame[0] = ((frame[0] as i32 * step) / total) as i16;
+            frame[1] = ((frame[1] as i32 * step) / total) as i16;
+        }
+        self.fade_frames_remaining -= n as u16;
+    }
+
+    pub fn set_connected(&mut self, dev: AudioInput, connected: bool) -> InputRouteChange {
+        self.connected[dev.index()] = connected;
+        let mut pin_cleared = false;
+        if !connected && self.pinned == Some(dev) {
+            self.pinned = None;
+            pin_cleared = true;
+        }
+        self.recompute(pin_cleared)
+    }
+
+    pub fn pin_input(&mut self, dev: AudioInput) -> Result<InputRouteChange, RouteError> {
+        if !self.connected[dev.index()] {
+            return Err(RouteError::NotConnected);
+        }
+        self.pinned = Some(dev);
+        Ok(self.recompute(false))
+    }
+
+    pub fn clear_pin(&mut self) -> InputRouteChange {
+        let had = self.pinned.take().is_some();
+        self.recompute(had)
+    }
+
+    fn highest_priority(&self) -> Option<AudioInput> {
+        for dev in AudioInput::PRIORITY_ORDER {
+            if self.connected[dev.index()] {
+                return Some(dev);
+            }
+        }
+        None
+    }
+
+    fn recompute(&mut self, pin_cleared: bool) -> InputRouteChange {
+        let previous = self.active;
+        let next = match self.pinned {
+            Some(p) if self.connected[p.index()] => Some(p),
+            _ => self.highest_priority(),
+        };
+        let changed = next != previous;
+        self.active = next;
+        let fade_triggered = changed && next.is_some();
+        if fade_triggered {
+            self.fade_frames_remaining = ROUTE_FADE_FRAMES;
+        }
+        InputRouteChange {
+            changed,
+            previous,
+            current: next,
+            pin_cleared,
+            fade_triggered,
+            gain: self.active_gain(),
+            muted: self.active_muted(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +671,45 @@ mod tests {
         assert!(mix[31][0] > mix[0][0] && mix[31][0] < 16_000);
         assert_eq!(mix[63], [16_000, -16_000]);
         assert_eq!(mix[64], [16_000, -16_000]);
+    }
+
+    #[test]
+    fn input_router_failover_pin_and_glitchless_fade() {
+        let mut r = AudioInputRouter::new();
+        assert_eq!(r.active(), None);
+        assert_eq!(r.pin_input(AudioInput::BluetoothHfp), Err(RouteError::NotConnected));
+
+        let c = r.set_connected(AudioInput::BuiltInMic, true);
+        assert_eq!(c.current, Some(AudioInput::BuiltInMic));
+        r.set_gain(AudioInput::BuiltInMic, 70);
+
+        let c = r.set_connected(AudioInput::BluetoothHfp, true);
+        assert!(c.changed && c.fade_triggered);
+        assert_eq!(c.current, Some(AudioInput::BluetoothHfp));
+        r.set_gain(AudioInput::BluetoothHfp, 90);
+
+        let c = r.set_connected(AudioInput::UsbMic, true);
+        assert_eq!(c.current, Some(AudioInput::UsbMic));
+
+        // Pin BluetoothHfp over UsbMic, then unplug BluetoothHfp -> clears pin and falls back to UsbMic.
+        r.pin_input(AudioInput::BluetoothHfp).unwrap();
+        assert_eq!(r.active(), Some(AudioInput::BluetoothHfp));
+        assert_eq!(r.active_gain(), 90);
+        let unplug = r.set_connected(AudioInput::BluetoothHfp, false);
+        assert!(unplug.changed && unplug.pin_cleared && unplug.fade_triggered);
+        assert_eq!(unplug.current, Some(AudioInput::UsbMic));
+
+        // Unplug UsbMic -> falls back to BuiltInMic at remembered gain 70.
+        let c = r.set_connected(AudioInput::UsbMic, false);
+        assert_eq!(c.current, Some(AudioInput::BuiltInMic));
+        assert_eq!(c.gain, 70);
+
+        // Apply fade-in ramp to captured frames.
+        let mut cap = [[12_800i16, -12_800i16]; 80];
+        r.apply_fade_in_i16(&mut cap);
+        assert_eq!(r.fade_frames_remaining(), 0);
+        assert_eq!(cap[0], [200, -200]);
+        assert_eq!(cap[63], [12_800, -12_800]);
+        assert_eq!(cap[79], [12_800, -12_800]);
     }
 }

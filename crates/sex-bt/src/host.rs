@@ -25,8 +25,9 @@
 //! (classic, LE, or one shared pool).
 
 use crate::a2dp;
+use crate::aac::{self, AacFrameEncoder};
 use crate::att;
-use crate::avdtp::{self, Source};
+use crate::avdtp::{self, MediaCodec, Source};
 use crate::avrcp::{self, Remote};
 use crate::sbc;
 use crate::sdp;
@@ -46,7 +47,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod voice;
-pub use voice::{MIC_BUFFER, SCO, SCO_PAYLOAD, VOICE_SETTING_CVSD, VOICE_SETTING_MSBC};
+pub use voice::{MIC_BUFFER, MSBC_MIC_BUFFER, SCO, SCO_PAYLOAD, VOICE_SETTING_CVSD, VOICE_SETTING_MSBC, VoiceStats};
 
 /// HCI codes this module adds to `hci`.
 pub mod code {
@@ -98,6 +99,9 @@ pub enum Note {
     /// A stream is configured and its transport channel open: SBC coding and how many
     /// frames go in one media packet.
     AudioReady { handle: u16, addr: Addr, config: sbc::Config, frames_per_packet: u8 },
+    /// An MPEG-2,4 AAC-LC stream is configured and its transport channel open (only emitted
+    /// when a real `AacFrameEncoder` was attached via `Host::set_aac_encoder`).
+    AudioReadyAac { handle: u16, addr: Addr, config: aac::Config },
     AudioStreaming { handle: u16 },
     AudioSuspended { handle: u16 },
     AudioClosed { handle: u16 },
@@ -140,7 +144,9 @@ struct Audio {
     media: Option<u16>,
     source: Source,
     config: Option<sbc::Config>,
+    aac_config: Option<aac::Config>,
     packets: Option<a2dp::Packetizer>,
+    aac_packets: Option<a2dp::AacPacketizer>,
     /// The signaling channel's outgoing MTU.
     sig_mtu: usize,
     /// Resume A2DP automatically once an HFP voice call/SCO link ends.
@@ -158,7 +164,9 @@ impl Audio {
             media: None,
             source: Source::new(l2cap::DEFAULT_MTU as usize),
             config: None,
+            aac_config: None,
             packets: None,
+            aac_packets: None,
             sig_mtu: l2cap::DEFAULT_MTU as usize,
             resume_after_voice: false,
             suspend_after_start: false,
@@ -225,6 +233,8 @@ pub struct Host {
     le_connecting: Option<Addr>,
     /// Synchronous (SCO) packets for the controller; not flow controlled.
     sco_out: VecDeque<Vec<u8>>,
+    /// Optional real MPEG-2,4 AAC-LC frame encoder. When `None`, `Host` advertises SBC only.
+    aac_encoder: Option<Box<dyn AacFrameEncoder>>,
 }
 
 impl Host {
@@ -232,7 +242,26 @@ impl Host {
     pub fn new(rng: Box<dyn FnMut(&mut [u8])>) -> Host {
         Host { bringup: Bringup::new(), ssp: Ssp::new(smp::io::DISPLAY_YES_NO, 0x03), io: smp::io::DISPLAY_YES_NO,
             auth: smp::AUTH_BONDING | smp::AUTH_MITM, bonds: Bonds::default(), commands: VecDeque::new(), acl: VecDeque::new(), credits: 1, free: [0; 2], audio_wanted: Vec::new(),
-            notes: VecDeque::new(), conns: Vec::new(), seen: Vec::new(), rng, ready_noted: false, wanted: Vec::new(), le_connecting: None, sco_out: VecDeque::new() }
+            notes: VecDeque::new(), conns: Vec::new(), seen: Vec::new(), rng, ready_noted: false, wanted: Vec::new(), le_connecting: None, sco_out: VecDeque::new(),
+            aac_encoder: None }
+    }
+
+    /// Attach or remove a real MPEG-2,4 AAC-LC encoder. Only when attached will `Host`
+    /// advertise `LOCAL_SEID_AAC` and negotiate AAC-LC streams (with automatic SBC fallback).
+    pub fn set_aac_encoder(&mut self, encoder: Option<Box<dyn AacFrameEncoder>>) {
+        let on = encoder.is_some();
+        self.aac_encoder = encoder;
+        for c in &mut self.conns {
+            if let Some(a) = c.audio.as_mut() {
+                a.source.enable_aac(on);
+            }
+        }
+    }
+
+    /// Active negotiated A2DP codec on `handle`, if configured.
+    pub fn audio_codec(&self, handle: u16) -> Option<MediaCodec> {
+        let a = self.conns.iter().find(|c| c.handle == handle)?.audio.as_ref()?;
+        a.aac_config.map(MediaCodec::Aac).or_else(|| a.config.map(MediaCodec::Sbc))
     }
 
     pub fn ready(&self) -> bool { self.bringup.ready() }
@@ -385,17 +414,28 @@ impl Host {
         let mut in_flight = queued + c.outstanding as usize;
         let Some(a) = c.audio.as_mut() else { return 0 };
         if a.source.state != avdtp::State::Streaming { return 0; }
-        let (Some(media), Some(packets)) = (a.media, a.packets.as_mut()) else { return 0 };
+        let Some(media) = a.media else { return 0 };
         let Some(remote) = c.chans.by_local(media).filter(|ch| ch.open).map(|ch| ch.remote) else { return 0 };
         let mut used = 0;
         let mut out = Vec::new();
         let acl_mtu = (self.bringup.info.acl_mtu.max(23) as usize).min(MAX_ACL_DATA);
-        while in_flight < MEDIA_WINDOW {
-            let Some((p, n)) = packets.packet(&pcm[used..]) else { break };
-            used += n;
-            // The ACL packets this media packet (with its L2CAP header) takes.
-            in_flight += (p.len() + 4).div_ceil(acl_mtu);
-            out.push(p);
+        if let (Some(aac_packets), Some(enc)) = (a.aac_packets.as_mut(), self.aac_encoder.as_deref_mut()) {
+            while in_flight < MEDIA_WINDOW {
+                let Some((p, n)) = aac_packets.packet(enc, &pcm[used..]) else { break };
+                used += n;
+                in_flight += (p.len() + 4).div_ceil(acl_mtu);
+                out.push(p);
+            }
+        } else if let Some(packets) = a.packets.as_mut() {
+            while in_flight < MEDIA_WINDOW {
+                let Some((p, n)) = packets.packet(&pcm[used..]) else { break };
+                used += n;
+                // The ACL packets this media packet (with its L2CAP header) takes.
+                in_flight += (p.len() + 4).div_ceil(acl_mtu);
+                out.push(p);
+            }
+        } else {
+            return 0;
         }
         for p in out { self.send_l2cap(handle, remote, &p); }
         used
@@ -420,7 +460,9 @@ impl Host {
         }
         if let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) {
             if let Some(p) = a.packets.as_mut() { p.reset_encoder(); }
+            if let Some(p) = a.aac_packets.as_mut() { p.request_config_resend(); }
         }
+        if let Some(enc) = self.aac_encoder.as_deref_mut() { enc.reset(); }
         self.with_source(handle, |s| s.resume());
     }
     /// Close a link's stream (AVDTP CLOSE).
@@ -505,6 +547,7 @@ impl Host {
                     a.resume_after_voice = false;
                     a.suspend_after_start = false;
                     if let Some(p) = a.packets.as_mut() { p.reset_encoder(); }
+                    if let Some(p) = a.aac_packets.as_mut() { p.request_config_resend(); }
                     a.source.resume()
                 }
                 // Wait for SUSPEND to finish; `avdtp_out(Out::Suspended)` will call us again.
@@ -1002,6 +1045,7 @@ impl Host {
     }
 
     fn audio_chan_open(&mut self, handle: u16, psm: u16, local: u16) {
+        let aac_on = self.aac_encoder.is_some();
         let Some(c) = self.conn(handle) else { return };
         let Some(ch) = c.chans.by_local(local).copied() else { return };
         if psm == sdp::PSM {
@@ -1016,6 +1060,7 @@ impl Host {
             a.signal = Some(local);
             a.sig_mtu = ch.mtu as usize;
             a.source = Source::new(a.sig_mtu);
+            a.source.enable_aac(aac_on);
             let ours = c.central;
             let out = if ours { a.source.start() } else { Vec::new() };
             self.avdtp_out(handle, out);
@@ -1023,11 +1068,36 @@ impl Host {
         }
         // The second is the stream's transport channel.
         a.media = Some(local);
+        if let Some(aac_cfg) = a.aac_config {
+            let addr = c.addr;
+            let control = c.chans.by_psm(avrcp::PSM).is_none().then(|| c.chans.connect(avrcp::PSM));
+            let ready = self.aac_encoder.as_deref_mut().is_some_and(|e| e.configure(aac_cfg));
+            let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) else { return };
+            match (ready, a2dp::AacPacketizer::new(aac_cfg, ch.mtu as usize)) {
+                (true, Some(p)) => {
+                    a.aac_packets = Some(p);
+                    a.packets = None;
+                    let out = a.source.media_opened();
+                    self.notes.push_back(Note::AudioReadyAac { handle, addr, config: aac_cfg });
+                    if let Some(p) = control { self.send_l2cap(handle, l2cap::CID_SIGNALING, &p); }
+                    self.avdtp_out(handle, out);
+                    self.voice_search(handle);
+                    return;
+                }
+                _ => {
+                    let out = a.source.close();
+                    self.notes.push_back(Note::AudioFailed { handle, code: avdtp::error::NO_CONFIGURATION as u16 });
+                    self.avdtp_out(handle, out);
+                    return;
+                }
+            }
+        }
         let Some(config) = a.config else { return };
         match a2dp::Packetizer::new(config, ch.mtu as usize) {
             Some(p) => {
                 let (addr, frames) = (c.addr, p.frames_per_packet() as u8);
                 a.packets = Some(p);
+                a.aac_packets = None;
                 let out = a.source.media_opened();
                 // The headset's buttons and volume: open AVRCP's control channel unless
                 // the headset has (or is opening) one.
@@ -1047,10 +1117,12 @@ impl Host {
     }
 
     fn audio_chan_closed(&mut self, handle: u16, local: u16) {
+        let aac_on = self.aac_encoder.is_some();
         let Some(a) = self.conn(handle).and_then(|c| c.audio.as_mut()) else { return };
         if a.media == Some(local) {
             a.media = None;
             a.packets = None;
+            a.aac_packets = None;
             a.resume_after_voice = false;
             a.suspend_after_start = false;
             if matches!(a.source.state, avdtp::State::Streaming | avdtp::State::Open | avdtp::State::Starting | avdtp::State::Suspending) {
@@ -1064,10 +1136,13 @@ impl Host {
             let media = a.media.take();
             a.signal = None;
             a.packets = None;
+            a.aac_packets = None;
             a.config = None;
+            a.aac_config = None;
             a.resume_after_voice = false;
             a.suspend_after_start = false;
             a.source = Source::new(l2cap::DEFAULT_MTU as usize);
+            a.source.enable_aac(aac_on);
             self.notes.push_back(Note::AudioClosed { handle });
             self.sync_remote_playback(handle, avrcp::PlaybackStatus::Stopped);
             if let Some(m) = media { self.close_chan(handle, m); }
@@ -1149,11 +1224,14 @@ impl Host {
                     let p = c.chans.connect(psm);
                     self.send_l2cap(handle, l2cap::CID_SIGNALING, &p);
                 }
-                avdtp::Out::Configured(config) => a.config = Some(config),
+                avdtp::Out::Configured(config) => { a.config = Some(config); a.aac_config = None; }
+                avdtp::Out::ConfiguredAac(config) => { a.aac_config = Some(config); a.config = None; }
                 avdtp::Out::Streaming => {
                     let defer_suspend = a.suspend_after_start;
                     a.suspend_after_start = false;
                     if let Some(p) = a.packets.as_mut() { p.reset_encoder(); }
+                    if let Some(p) = a.aac_packets.as_mut() { p.request_config_resend(); }
+                    if let Some(enc) = self.aac_encoder.as_deref_mut() { enc.reset(); }
                     self.notes.push_back(Note::AudioStreaming { handle });
                     self.sync_remote_playback(handle, avrcp::PlaybackStatus::Playing);
                     if defer_suspend && self.voice_active(handle) {
@@ -1170,7 +1248,9 @@ impl Host {
                 }
                 avdtp::Out::Closed => {
                     a.config = None;
+                    a.aac_config = None;
                     a.packets = None;
+                    a.aac_packets = None;
                     a.resume_after_voice = false;
                     a.suspend_after_start = false;
                     let media = a.media.take();

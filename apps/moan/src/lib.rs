@@ -11,6 +11,7 @@ pub mod automation_fx;
 pub mod conv_reverb;
 pub mod dsp_simd;
 pub mod europarack_ui;
+pub mod low_latency;
 pub mod lv2_catalog;
 pub mod mastering_chain;
 pub mod meter_history;
@@ -2865,9 +2866,14 @@ impl Studio {
         }
         false
     }
-    /// Same native backend lifecycle as Weft App::next, with document pointer routing.
+    /// Same native backend lifecycle as Weft App::next, with document pointer routing
+    /// and a callback for window visibility (`Shown` / `Hidden`) transitions.
     #[cfg(feature = "sexos")]
-    pub fn next(&mut self, app: &mut weft::sexos::App) -> Vec<Response> {
+    pub fn next_with_visibility(
+        &mut self,
+        app: &mut weft::sexos::App,
+        mut on_visibility: impl FnMut(bool),
+    ) -> Vec<Response> {
         app.present();
         let wait = app.ui.tick(weft::sexos::now());
         let event = match wait {
@@ -2877,16 +2883,37 @@ impl Studio {
         app.ui.tick(weft::sexos::now());
         let mut out = Vec::new();
         if let Some(event) = event {
-            if let Some(ev) = weft::sexos::event(event) { out.extend(self.handle_event(&mut app.ui, ev)); }
+            match event {
+                sex_app::Event::Hidden(_) => on_visibility(false),
+                sex_app::Event::Shown => on_visibility(true),
+                other => {
+                    if let Some(ev) = weft::sexos::event(other) {
+                        out.extend(self.handle_event(&mut app.ui, ev));
+                    }
+                }
+            }
             for _ in 0..64 {
                 let Some(event) = app.window.poll() else {
                     break;
                 };
-                if let Some(ev) = weft::sexos::event(event) { out.extend(self.handle_event(&mut app.ui, ev)); }
+                match event {
+                    sex_app::Event::Hidden(_) => on_visibility(false),
+                    sex_app::Event::Shown => on_visibility(true),
+                    other => {
+                        if let Some(ev) = weft::sexos::event(other) {
+                            out.extend(self.handle_event(&mut app.ui, ev));
+                        }
+                    }
+                }
             }
         }
         app.present();
         out
+    }
+    /// Same native backend lifecycle as Weft App::next, with document pointer routing.
+    #[cfg(feature = "sexos")]
+    pub fn next(&mut self, app: &mut weft::sexos::App) -> Vec<Response> {
+        self.next_with_visibility(app, |_| {})
     }
     fn fields(&mut self, ui: &Ui) -> Result<(), &'static str> {
         fn frames(text: &str) -> Result<usize, &'static str> {
