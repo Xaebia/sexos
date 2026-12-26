@@ -4,10 +4,12 @@
 //! gives the queue and memory: on the x17's RTX 3070 an NVK v3 session of `sexgpu-nv`
 //! (`apps/zebra`), in the tests Satin's simulated GA104.
 //!
-//! Layout. Weights, norms, activations and the f16 KV cache live in VRAM; the CPU
-//! reaches only two small host regions: the device's own (code, root tables, QMDs,
+//! Layout. Weights, norms, activations, code and the f16 KV cache live in VRAM; the CPU
+//! reaches only two small host regions: the device's own (root tables, QMDs,
 //! push words, `x` in and logits out) and a 16 MiB staging area for uploads and KV
-//! read-backs, both moved by `copy.comp`.
+//! read-backs, both moved by `copy.comp`. Where the platform's drive can write memory
+//! the GPU reaches ([`Platform::direct`]), the matrices never pass the CPU: `sex-elope`
+//! brings the file's blocks into VRAM as they lie in the file and the GPU checks them.
 //!
 //! One token per pass: rms_norm, Q/K/V matvecs (+bias), Q/K norm, RoPE, KV store,
 //! attention, output matvec + residual, rms_norm, gate/up matvecs, SiLU*up, down
@@ -18,11 +20,12 @@
 use std::sync::{Arc, Mutex};
 
 use sex_satin::device::{Buffer, Commands, Device, Pipeline};
+use sex_elope::{Elope, Source, BLOCK};
 use sex_satin::device::Queue;
 use zebra::model::{Accel, Ffn, Model};
 use zebra::ops::{Mat, RopeKind};
 use zebra::quant::GgmlType;
-use zebra_cli::GpuBackend;
+use zebra_cli::{GpuBackend, ModelFile};
 
 const PAGE: u64 = 4096;
 /// Most positions a sequence holds. The KV cache is sized once, at load: the longest
@@ -33,6 +36,8 @@ const MIN_CTX: usize = 512;
 /// Most tokens one `run` takes (they still go one pass each).
 const BATCH: usize = 64;
 const MAX_SM_COUNT: u32 = 40;
+/// VRAM for the kernels' code.
+const CODE_BYTES: u64 = 256 << 10;
 
 macro_rules! spv {
     ($n:literal) => {
@@ -54,10 +59,15 @@ pub trait Platform: Queue + Send + 'static {
     fn sysmem(&mut self, pages: u64) -> Result<Region, String>;
     /// `pages` of device memory (only the GPU reaches it).
     fn vram(&mut self, pages: u64) -> Result<Region, String>;
-    /// Pages of host memory for the device's own use (code, root tables, push words,
+    /// Pages of host memory for the device's own use (root tables, push words,
     /// `x` in, logits out) and for staging uploads.
     fn sizes(&self) -> (u64, u64) {
         (2 * 4096, 4096)
+    }
+    /// The model file `path` as the drive hands it to the GPU, where it can. `None`: the
+    /// weights go through the CPU and the staging area.
+    fn direct(&mut self, _path: &str) -> Result<Option<Direct>, String> {
+        Ok(None)
     }
     /// A line for the log (the x17 records it).
     fn log(&self, line: &str) {
@@ -75,6 +85,48 @@ pub trait Platform: Queue + Send + 'static {
     fn vram_bytes(&self) -> u64 {
         2 << 30
     }
+}
+
+/// A file that the drive reads into `slots`: equal pieces of host memory (`sysmem`), whole
+/// blocks each. After the load the first one is the staging area.
+pub struct Direct {
+    pub slots: Vec<Region>,
+    pub source: Box<dyn Source>,
+}
+
+/// A part of the model file that goes to VRAM as it is: whole blocks from `offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    offset: u64,
+    bytes: u64,
+}
+
+/// Unwanted bytes between two matrices that are cheaper to load than to leave out.
+const SPAN_GAP: u64 = 1 << 20;
+
+/// The parts of `file` that hold `mats`, and where each matrix starts in the file. `None`
+/// if a matrix is not a slice of the file at an address a shader can bind.
+fn spans(mats: &[&Mat<'_>], file: &ModelFile<'_>) -> Option<(Vec<Span>, Vec<u64>)> {
+    let len = file.bytes.len() as u64;
+    let starts = mats.iter().map(|m| file.offset(m.data).filter(|at| at % 16 == 0).map(|at| at as u64)).collect::<Option<Vec<u64>>>()?;
+    let mut parts: Vec<(u64, u64)> = mats
+        .iter()
+        .zip(&starts)
+        .map(|(m, &at)| (at / BLOCK * BLOCK, (at + m.data.len() as u64).next_multiple_of(BLOCK).min(len)))
+        .collect();
+    parts.sort_unstable();
+    let mut out: Vec<Span> = Vec::new();
+    for (start, end) in parts {
+        match out.last_mut() {
+            Some(s) if start <= s.offset + s.bytes + SPAN_GAP => s.bytes = s.bytes.max(end - s.offset),
+            _ => out.push(Span { offset: start, bytes: end - start }),
+        }
+    }
+    Some((out, starts))
+}
+
+fn round(bytes: u64) -> u64 {
+    (bytes + 255) & !255
 }
 
 struct Pipes {
@@ -389,6 +441,54 @@ struct Loader<'p> {
 }
 
 impl Loader<'_> {
+    /// The matrices from the drive straight into VRAM, each block checked there. On an
+    /// error nothing is placed.
+    fn direct<P: Platform>(&mut self, dev: &mut Device<P>, from: &mut Direct, mats: &[&Mat<'_>], plan: &(Vec<Span>, Vec<u64>)) -> Result<(), String> {
+        let t = dev.queue.now_ms();
+        let slots: Vec<Buffer> = from.slots.iter().map(|r| Buffer { va: r.va, bytes: r.bytes }).collect();
+        let mut elope = Elope::new(dev, &slots).map_err(e("loader"))?;
+        let mut placed: Vec<(Span, Buffer)> = Vec::new();
+        let (mut sealed, mut pieces, mut again) = (0, 0, 0);
+        let mut done = Ok(());
+        for s in &plan.0 {
+            let r = self.vram.take(s.bytes as usize).and_then(|to| {
+                let r = elope.load(dev, &mut from.source, s.offset, s.bytes, to).map_err(e("load"))?;
+                Ok((to, r))
+            });
+            match r {
+                Ok((to, r)) => {
+                    placed.push((*s, to));
+                    sealed += r.sealed;
+                    pieces += r.pieces;
+                    again += r.again;
+                }
+                Err(x) => {
+                    done = Err(x);
+                    break;
+                }
+            }
+        }
+        let closed = elope.close(dev).map_err(e("loader close"));
+        done.and(closed)?;
+        for (m, &at) in mats.iter().zip(&plan.1) {
+            if self.placed.iter().any(|(p, _)| *p == m.data.as_ptr()) {
+                continue;
+            }
+            let (s, to) = placed.iter().rfind(|(s, _)| s.offset <= at).ok_or("a matrix outside the plan")?;
+            self.placed.push((m.data.as_ptr(), Buffer { va: to.va + (at - s.offset), bytes: m.data.len() as u64 }));
+            self.weight_bytes += m.data.len();
+        }
+        let bytes: u64 = plan.0.iter().map(|s| s.bytes).sum();
+        let ms = dev.queue.now_ms().saturating_sub(t);
+        dev.queue.log(&format!(
+            "[zebra.gpu] drive spans={} mib={} ms={ms} pieces={pieces} gpu_checked_mib={} again={again}",
+            plan.0.len(),
+            bytes >> 20,
+            sealed >> 20
+        ));
+        Ok(())
+    }
+
     fn flush<P: Platform>(&mut self, dev: &mut Device<P>) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
@@ -491,7 +591,18 @@ fn kind(m: &Mat<'_>) -> Result<(), String> {
 impl<P: Platform> SatinModel<P> {
     /// Puts `m` on the GPU `platform` reaches: compiles the kernels, uploads the
     /// weights, and sizes the KV cache for the longest context that fits (see `MAX_CTX`).
-    pub fn new(m: &Model<'_>, mut platform: P) -> Result<Arc<dyn GpuBackend>, String> {
+    pub fn new(m: &Model<'_>, platform: P) -> Result<Arc<dyn GpuBackend>, String> {
+        Self::build(m, None, platform)
+    }
+
+    /// As `new`; the matrices come straight from `file` where the platform can do that,
+    /// so they need not be in memory (`Model::absent`). If that fails they are brought in
+    /// and go the usual way.
+    pub fn from_file(m: &Model<'_>, file: &ModelFile<'_>, platform: P) -> Result<Arc<dyn GpuBackend>, String> {
+        Self::build(m, Some(file), platform)
+    }
+
+    fn build(m: &Model<'_>, file: Option<&ModelFile<'_>>, mut platform: P) -> Result<Arc<dyn GpuBackend>, String> {
         let c = &m.cfg;
         if c.residual_scale != 1.0 || c.logit_scale != 1.0 {
             return Err("scaled residuals or logits are not on the GPU yet".into());
@@ -522,7 +633,18 @@ impl<P: Platform> SatinModel<P> {
         let t0 = platform.now_ms();
         let (device_pages, staging_pages) = platform.sizes();
         let device = platform.sysmem(device_pages).map_err(e("device memory"))?;
-        let staging = platform.sysmem(staging_pages).map_err(e("staging"))?;
+        let plan = file.and_then(|f| spans(&mats, f));
+        let mut direct = match (file, &plan) {
+            (Some(f), Some(_)) => platform.direct(f.path).unwrap_or_else(|why| {
+                platform.log(&format!("[zebra.gpu] drive off why={why}"));
+                None
+            }),
+            _ => None,
+        };
+        let staging = match direct.as_ref().and_then(|d| d.slots.first()) {
+            Some(slot) => *slot,
+            None => platform.sysmem(staging_pages).map_err(e("staging"))?,
+        };
         // The VRAM plan: weights (deduplicated: a tied output is the embedding), norms,
         // activations, the KV cache.
         let wbytes: u64 = {
@@ -531,10 +653,12 @@ impl<P: Platform> SatinModel<P> {
             for w in &mats {
                 if !seen.contains(&w.data.as_ptr()) {
                     seen.push(w.data.as_ptr());
-                    n += (w.data.len() as u64 + 255) & !255;
+                    n += round(w.data.len() as u64);
                 }
             }
-            n
+            // From the drive they come with what lies between them.
+            let direct = plan.as_ref().filter(|_| direct.is_some()).map_or(0, |p| p.0.iter().map(|s| round(s.bytes)).sum());
+            n.max(direct)
         };
         let kvd = shape.kvd();
         let floats = |n: usize| ((n * 4) as u64 + 255) & !255;
@@ -544,7 +668,7 @@ impl<P: Platform> SatinModel<P> {
                 + c.layers as u64 * (floats(c.dim) * 2 + floats(kvd) * 2 + floats(shape.heads * c.head_dim) + floats(c.head_dim) * 2)
                 + floats(c.dim) + floats(c.rope_dim / 2 + 1);
             let kv = 2 * ((c.layers * ctx * kvd * 2) as u64 + 255);
-            wbytes + small + kv + (1 << 20)
+            wbytes + small + kv + (1 << 20) + CODE_BYTES
         };
         // The longest power-of-two context that fits (VRAM pieces are 16 MiB: keep one spare).
         let room = platform.vram_bytes().saturating_sub(16 << 20);
@@ -558,6 +682,7 @@ impl<P: Platform> SatinModel<P> {
         let t = platform.now_ms();
         let region = platform.vram(total.div_ceil(PAGE)).map_err(e("VRAM"))?;
         let vram_ms = platform.now_ms().saturating_sub(t);
+        let (region, code_va) = (Region { bytes: region.bytes - CODE_BYTES, ..region }, region.va + region.bytes - CODE_BYTES);
         let vram = Vram { region, used: 0 };
         let setup = sex_satin::push::ComputeSetup {
             local_memory: device.va + device.bytes - 0x10000,
@@ -566,6 +691,7 @@ impl<P: Platform> SatinModel<P> {
             max_sm_count: MAX_SM_COUNT,
         };
         let mut dev = Device::new(platform, device.va, device.bytes - 0x10000, setup).map_err(e("device"))?;
+        dev.add_local(code_va, CODE_BYTES).map_err(e("code memory"))?;
         let t = dev.queue.now_ms();
         let pipe = |dev: &mut Device<P>, name: &str, b: &[u8]| -> Result<Pipeline, String> {
             let w = sex_bobbin::spirv::words_from_bytes(b).ok_or_else(|| format!("{name}: SPIR-V"))?;
@@ -588,6 +714,17 @@ impl<P: Platform> SatinModel<P> {
         let x_in = dev.create_buffer((c.dim * 4) as u64).map_err(e("x_in"))?;
         let logits_out = dev.create_buffer((c.vocab * 4) as u64).map_err(e("logits_out"))?;
         let mut ld = Loader { pipes: &pipes, vram, staging, pending: Vec::new(), staged: 0, placed: Vec::new(), weight_bytes: 0, staging_ms: 0, gpu_ms: 0 };
+        if let (Some(d), Some(plan)) = (direct.as_mut(), &plan) {
+            if let Err(why) = ld.direct(&mut dev, d, &mats, plan) {
+                dev.queue.log(&format!("[zebra.gpu] drive off why={why}"));
+                ld.vram.used = 0;
+            }
+        }
+        // The staging area is the first slot: the drive is done with it.
+        drop(direct);
+        if ld.placed.is_empty() {
+            m.present();
+        }
         let mut layers = Vec::new();
         for l in &m.layers {
             let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!() };

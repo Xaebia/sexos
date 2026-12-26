@@ -165,6 +165,16 @@ pub fn normalize_path(p: &str) -> Result<String, Error> {
     Ok(s)
 }
 
+/// Validates a single directory entry or store file name: non-empty, not `.` or `..`,
+/// and free of path separators (`/` or `\`), NUL bytes, and control characters.
+pub(crate) fn is_valid_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.bytes().any(|b| b == b'/' || b == b'\\' || b == 0)
+        && !name.chars().any(|c| c.is_control())
+}
+
 pub(crate) fn path_components(p: &str) -> Result<Vec<&str>, Error> {
     if !p.starts_with('/') {
         return Err(Error::Invalid(alloc::format!("path must be absolute: {p}")));
@@ -174,6 +184,9 @@ pub(crate) fn path_components(p: &str) -> Result<Vec<&str>, Error> {
         match c {
             "" | "." => {}
             ".." => return Err(Error::Invalid(alloc::format!("path may not contain ..: {p}"))),
+            c if !is_valid_entry_name(c) => {
+                return Err(Error::Invalid(alloc::format!("invalid path component: {c:?}")));
+            }
             c => v.push(c),
         }
     }

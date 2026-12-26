@@ -10,7 +10,11 @@ use sex_satin::device::Queue;
 use zebra::gguf::Gguf;
 use zebra::model::{Model, State};
 use zebra::ops::Serial;
-use zebra_satin::{Platform, Region, SatinModel};
+use zebra_cli::{GpuBackend, ModelFile};
+use zebra_satin::{Direct, Platform, Region, SatinModel};
+use sex_elope::{Got, Source};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Every memory the back end asks for is a slice of the simulator's one flat range.
 struct Sim {
@@ -264,15 +268,133 @@ fn a_mixed_bit_qwen3_runs_on_the_simulated_gpu_like_the_cpu() {
     same_logits(tiny("qwen3", [id(6, 64, Head::BF16), a4, a4, id(8, 64, Head::BF16), a4, a4, id(3, 32, Head::F16), id(5, 128, Head::F32)]));
 }
 
+/// The simulated GPU with a drive beside it that writes the model file into its memory.
+struct WithDrive {
+    sim: Arc<Mutex<Sim>>,
+    file: Arc<Vec<u8>>,
+    /// Reads the drive still answers.
+    good: usize,
+}
+
+impl Queue for WithDrive {
+    fn write(&mut self, va: u64, words: &[u32]) {
+        self.sim.lock().unwrap().write(va, words)
+    }
+    fn read(&mut self, va: u64, out: &mut [u32]) {
+        self.sim.lock().unwrap().read(va, out)
+    }
+    fn execute(&mut self, va: u64, words: u32) -> Result<(), &'static str> {
+        self.sim.lock().unwrap().execute(va, words)
+    }
+}
+
+const SLOT: u64 = 16 * 4096;
+
+impl Platform for WithDrive {
+    fn sysmem(&mut self, pages: u64) -> Result<Region, String> {
+        self.sim.lock().unwrap().take(pages)
+    }
+    fn vram(&mut self, pages: u64) -> Result<Region, String> {
+        self.sim.lock().unwrap().take(pages)
+    }
+    fn sizes(&self) -> (u64, u64) {
+        (512, 64)
+    }
+    fn direct(&mut self, path: &str) -> Result<Option<Direct>, String> {
+        assert_eq!(path, "tiny.gguf");
+        let slots = vec![self.sysmem(SLOT / 4096)?, self.sysmem(SLOT / 4096)?];
+        let source = Drive { sim: self.sim.clone(), file: self.file.clone(), slots: slots.clone(), good: self.good };
+        Ok(Some(Direct { slots, source: Box::new(source) }))
+    }
+}
+
+struct Drive {
+    sim: Arc<Mutex<Sim>>,
+    file: Arc<Vec<u8>>,
+    slots: Vec<Region>,
+    good: usize,
+}
+
+impl Source for Drive {
+    fn read(&mut self, offset: u64, slot: usize, bytes: u64, raw: bool, sums: &mut [u8]) -> Result<Got, u64> {
+        self.good = self.good.checked_sub(1).ok_or(7u64)?;
+        let from = &self.file[offset as usize..];
+        let from = &from[..from.len().min(bytes as usize)];
+        let words: Vec<u32> = from.chunks(4).map(|c| { let mut b = [0; 4]; b[..c.len()].copy_from_slice(c); u32::from_le_bytes(b) }).collect();
+        self.sim.lock().unwrap().write(self.slots[slot].va, &words);
+        if !raw {
+            return Ok(Got::Checked(from.len() as u64));
+        }
+        for (b, sum) in from.chunks(4096).zip(sums.chunks_mut(8)) {
+            sum.copy_from_slice(&sex_pdx::fs::block_sum(b).to_le_bytes());
+        }
+        Ok(Got::Raw(from.len() as u64))
+    }
+}
+
+/// `bytes` with everything the drive should bring left out of memory (zeroes), run from a
+/// drive that answers `good` reads. How often the matrices were asked into memory.
+fn from_drive(bytes: Vec<u8>, good: usize) -> usize {
+    let mut part = bytes.clone();
+    for t in &Gguf::parse(&bytes).expect("gguf").tensors {
+        if t.n_dims == 2 && t.name != "token_embd.weight" {
+            part[t.start..t.start + t.len].fill(0);
+        }
+    }
+    let part: &'static [u8] = part.leak();
+    let brought = AtomicUsize::new(0);
+    let g = Gguf::parse(part).expect("gguf");
+    let mut m = Model::load(&g).expect("model");
+    let whole = &bytes;
+    m.absent = Some(Box::new(|| {
+        brought.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: leaked memory that nobody reads during this call (one thread).
+        unsafe { core::ptr::copy_nonoverlapping(whole.as_ptr(), part.as_ptr().cast_mut(), part.len()) };
+    }));
+    let sim = Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA };
+    let platform = WithDrive { sim: Arc::new(Mutex::new(sim)), file: Arc::new(bytes.clone()), good };
+    let gpu = SatinModel::from_file(&m, &ModelFile { path: "tiny.gguf", bytes: part }, platform).expect("onto the GPU");
+    let asked = brought.load(Ordering::Relaxed);
+    drop(m);
+    // The CPU's reference has the whole file.
+    let g = Gguf::parse(&bytes).expect("gguf");
+    let m = Model::load(&g).expect("model");
+    agree(&m, gpu);
+    asked
+}
+
+#[test]
+fn the_weights_come_from_the_drive_without_the_cpu() {
+    let types = [Q6_K, Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K];
+    assert_eq!(from_drive(tiny_llama(types), usize::MAX), 0);
+}
+
+#[test]
+fn an_imported_qwen3_comes_from_the_drive_too() {
+    use zebra::quant::{Affine, Head};
+    let a4 = Affine::new(4, 64, Head::BF16).unwrap().id();
+    assert_eq!(from_drive(tiny("qwen3", [a4; 8]), usize::MAX), 0);
+}
+
+#[test]
+fn a_drive_that_fails_midway_leaves_the_usual_way() {
+    let types = [Q6_K, Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K];
+    assert_eq!(from_drive(tiny_llama(types), 3), 1);
+}
+
 fn same_logits(bytes: Vec<u8>) {
-    zebra::cpu::set_exact(true);
     let g = Gguf::parse(&bytes).expect("gguf");
     let m = Model::load(&g).expect("model");
     let gpu = SatinModel::new(&m, Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA }).expect("onto the GPU");
+    agree(&m, gpu);
+}
+
+fn agree(m: &Model<'_>, gpu: Arc<dyn GpuBackend>) {
+    zebra::cpu::set_exact(true);
     let tokens = [1u32, 300, 17, 42, 299, 3, 260, 5, 5, 128];
     let ctx = 32;
-    let mut cpu = State::new(&m, ctx);
-    let mut dev = State::with_accel(&m, ctx, gpu.seq(ctx).expect("sequence"));
+    let mut cpu = State::new(m, ctx);
+    let mut dev = State::with_accel(m, ctx, gpu.seq(ctx).expect("sequence"));
     for (pos, &t) in tokens.iter().enumerate() {
         let want = m.forward(&Serial, &mut cpu, t).to_vec();
         let got = m.forward(&Serial, &mut dev, t).to_vec();

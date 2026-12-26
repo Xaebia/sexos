@@ -15,6 +15,8 @@ pub mod hybrid;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes256, Block};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MAGIC: &[u8; 8] = b"SEXCRYPT";
 pub const VERSION: u32 = 1;
@@ -45,6 +47,7 @@ impl Cost {
 }
 
 /// XTS-AES-256 with a 512-bit key: the first half encrypts, the second makes tweaks.
+/// Dropping it wipes the round keys (the `aes` crate's `zeroize` feature).
 pub struct Xts { data: Aes256, tweak: Aes256 }
 
 impl Xts {
@@ -77,15 +80,18 @@ impl Xts {
     }
 }
 
-fn kek(password: &[u8], salt: &[u8; 32], cost: Cost) -> Result<[u8; KEY], Error> {
+fn kek(password: &[u8], salt: &[u8; 32], cost: Cost) -> Result<Zeroizing<[u8; KEY]>, Error> {
     let params = argon2::Params::new(cost.memory_kib, cost.passes, cost.lanes, Some(KEY)).map_err(|_| Error::Corrupt)?;
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     // Its working memory is asked for, not assumed: a server that can't grow says so.
     let mut blocks: alloc::vec::Vec<argon2::Block> = alloc::vec::Vec::new();
     blocks.try_reserve_exact(cost.memory_kib as usize).map_err(|_| Error::NoMemory)?;
     blocks.resize(cost.memory_kib as usize, argon2::Block::default());
-    let mut out = [0u8; KEY];
-    a.hash_password_into_with_memory(password, salt, &mut out, &mut blocks[..]).map_err(|_| Error::Corrupt)?;
+    let mut out = Zeroizing::new([0u8; KEY]);
+    let done = a.hash_password_into_with_memory(password, salt, &mut out[..], &mut blocks[..]);
+    // The last block written gives the key away: wipe the lot before it goes back to the heap.
+    blocks.iter_mut().for_each(Zeroize::zeroize);
+    done.map_err(|_| Error::Corrupt)?;
     Ok(out)
 }
 fn check(master: &[u8; KEY]) -> [u8; 32] {
@@ -112,9 +118,9 @@ pub fn header_into(h: &mut [u8; HEADER], password: &[u8], salt: &[u8; 32], maste
     h[16..20].copy_from_slice(&cost.passes.to_le_bytes());
     h[20..24].copy_from_slice(&cost.lanes.to_le_bytes());
     h[32..64].copy_from_slice(salt);
-    let mut wrapped = *master;
-    Xts::new(&kek(password, salt, cost)?).encrypt(WRAP_UNIT, &mut wrapped);
-    h[64..128].copy_from_slice(&wrapped);
+    let mut wrapped = Zeroizing::new(*master);
+    Xts::new(&*kek(password, salt, cost)?).encrypt(WRAP_UNIT, &mut wrapped[..]);
+    h[64..128].copy_from_slice(&wrapped[..]);
     h[128..160].copy_from_slice(&check(master));
     Ok(())
 }
@@ -128,18 +134,18 @@ pub fn cost(h: &[u8]) -> Result<Cost, Error> {
     if !(8..=1024 * 1024).contains(&c.memory_kib) || !(1..=16).contains(&c.passes) || !(1..=8).contains(&c.lanes) { return Err(Error::Corrupt); }
     Ok(c)
 }
-/// The volume's key, if `password` is the one it was wrapped with.
+/// The volume's key, if `password` is the one it was wrapped with. The caller's to wipe.
 pub fn unlock(h: &[u8], password: &[u8]) -> Result<[u8; KEY], Error> {
     let cost = cost(h)?;
     let salt: [u8; 32] = h[32..64].try_into().unwrap();
-    let mut master: [u8; KEY] = h[64..128].try_into().unwrap();
-    Xts::new(&kek(password, &salt, cost)?).decrypt(WRAP_UNIT, &mut master);
-    if check(&master)[..] != h[128..160] { return Err(Error::WrongPassword); }
-    Ok(master)
+    let mut master: Zeroizing<[u8; KEY]> = Zeroizing::new(h[64..128].try_into().unwrap());
+    Xts::new(&*kek(password, &salt, cost)?).decrypt(WRAP_UNIT, &mut master[..]);
+    if !bool::from(check(&master)[..].ct_eq(&h[128..160])) { return Err(Error::WrongPassword); }
+    Ok(*master)
 }
 /// The same volume key under a new password (and a new salt).
 pub fn rewrap(h: &[u8], old: &[u8], new: &[u8], salt: &[u8; 32]) -> Result<[u8; HEADER], Error> {
-    let master = unlock(h, old)?;
+    let master = Zeroizing::new(unlock(h, old)?);
     header(new, salt, &master, cost(h)?)
 }
 
@@ -189,5 +195,21 @@ mod tests {
         let mut bad = h;
         bad[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(unlock(&bad, b"hunter2 but longer").unwrap_err(), Error::Corrupt);
+    }
+    /// Compile-time: what is wiped on drop stays so.
+    #[test]
+    fn keys_are_wiped_on_drop() {
+        fn wiped<T: zeroize::ZeroizeOnDrop>() {}
+        wiped::<Aes256>();
+        wiped::<Zeroizing<[u8; KEY]>>();
+        let cost = Cost { memory_kib: 64, passes: 1, lanes: 1 };
+        let _: Zeroizing<[u8; KEY]> = kek(b"pw", &[1; 32], cost).unwrap();
+        // Every byte of the check counts.
+        let h = header(b"pw", &[1; 32], &[3; KEY], cost).unwrap();
+        for at in 128..160 {
+            let mut bad = h;
+            bad[at] ^= 1;
+            assert_eq!(unlock(&bad, b"pw"), Err(Error::WrongPassword));
+        }
     }
 }

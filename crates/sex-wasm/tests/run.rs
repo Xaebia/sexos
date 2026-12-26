@@ -351,3 +351,25 @@ fn a_terminal_host_gets_raw_bytes_and_supplies_input() {
     let (o, h) = run(&wat::parse_str(WASI).unwrap(), &g, Tty::default());
     assert_eq!((o, h.out), (Outcome::Exited(3), b"one".to_vec()));
 }
+
+#[test]
+fn wasi_boundary_pointers_return_efault_without_overflow_panic() {
+    let wat = r#"(module
+        (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "args_get" (func $aget (param i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+        (memory (export "memory") 1)
+        (func (export "_start") (local $r i32)
+            ;; iovs = i32::MAX (0x7fff_ffff), count = 2 -> must return EFAULT (21), never overflow panic.
+            (local.set $r (call $write (i32.const 1) (i32.const 2147483647) (i32.const 2) (i32.const 0)))
+            (if (i32.ne (local.get $r) (i32.const 21)) (then (call $exit (i32.const 10))))
+            ;; iovs = -8 (0xffff_fff8), count = 2 -> must return EFAULT (21), never wrap to 0.
+            (local.set $r (call $write (i32.const 1) (i32.const -8) (i32.const 2) (i32.const 0)))
+            (if (i32.ne (local.get $r) (i32.const 21)) (then (call $exit (i32.const 11))))
+            ;; args_get with ptrs = i32::MAX - 2 -> must return EFAULT (21).
+            (local.set $r (call $aget (i32.const 2147483645) (i32.const 64)))
+            (if (i32.ne (local.get $r) (i32.const 21)) (then (call $exit (i32.const 12))))
+            (call $exit (i32.const 0))))"#;
+    let (o, _) = go(wat, Grants::default(), Rec::default());
+    assert_eq!(o, Outcome::Exited(0));
+}

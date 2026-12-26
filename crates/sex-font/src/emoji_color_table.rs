@@ -22,6 +22,30 @@ use core::ops::Range;
 /// OpenType `COLR` v0 special palette index indicating the caller's foreground color.
 pub const PALETTE_FOREGROUND: u16 = 0xFFFF;
 
+/// Fixed byte size of an OpenType `CPAL` v0 header.
+const CPAL_HEADER_SIZE: usize = 12;
+/// Fixed byte size of a `CPAL` v0 palette start index (`u16`).
+const CPAL_PALETTE_INDEX_SIZE: usize = 2;
+/// Fixed byte size of a `CPAL` v0 BGRA color record.
+const CPAL_COLOR_RECORD_SIZE: usize = 4;
+/// Fixed byte size of an OpenType `COLR` v0 header.
+const COLR_HEADER_SIZE: usize = 14;
+/// Fixed byte size of a `COLR` v0 base glyph record.
+const COLR_BASE_GLYPH_RECORD_SIZE: usize = 6;
+/// Fixed byte size of a `COLR` v0 layer record.
+const COLR_LAYER_RECORD_SIZE: usize = 4;
+
+/// Maximum permitted number of palettes in a `CPAL` v0 table.
+pub const MAX_CPAL_PALETTES: usize = 4_096;
+/// Maximum permitted number of color records in a `CPAL` v0 table (`u16::MAX`).
+pub const MAX_CPAL_COLOR_RECORDS: usize = u16::MAX as usize;
+/// Maximum permitted number of base glyph records in a `COLR` v0 table (`u16::MAX`).
+pub const MAX_COLR_BASE_GLYPHS: usize = u16::MAX as usize;
+/// Maximum permitted number of layer records in a `COLR` v0 table (`u16::MAX`).
+pub const MAX_COLR_LAYERS: usize = u16::MAX as usize;
+/// Upper bound on any single `Vec::with_capacity` pre-allocation from untrusted table headers.
+const MAX_PREALLOC_RECORDS: usize = 4_096;
+
 /// Straight-alpha 8-bit RGBA color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba8 {
@@ -104,7 +128,7 @@ pub struct CpalTable {
 impl CpalTable {
     /// Parses a raw OpenType `CPAL` v0 table with strict bounds validation.
     pub fn parse(data: &[u8]) -> Result<Self, ColorTableError> {
-        if data.len() < 12 {
+        if data.len() < CPAL_HEADER_SIZE {
             return Err(ColorTableError::Truncated);
         }
         let version = read_u16_be(data, 0)?;
@@ -115,24 +139,35 @@ impl CpalTable {
         let num_palette_entries = read_u16_be(data, 2)?;
         let num_palettes = read_u16_be(data, 4)?;
         let num_color_records = read_u16_be(data, 6)?;
-        let color_records_offset = read_u32_be(data, 8)? as usize;
+        let color_records_offset =
+            usize::try_from(read_u32_be(data, 8)?).map_err(|_| ColorTableError::InvalidHeader)?;
 
         if num_palette_entries == 0 || num_palettes == 0 {
             return Err(ColorTableError::InvalidHeader);
         }
+        if (num_palettes as usize) > MAX_CPAL_PALETTES {
+            return Err(ColorTableError::InvalidHeader);
+        }
 
         let indices_bytes = (num_palettes as usize)
-            .checked_mul(2)
+            .checked_mul(CPAL_PALETTE_INDEX_SIZE)
             .ok_or(ColorTableError::InvalidHeader)?;
-        let indices_end = 12usize
+        let indices_end = CPAL_HEADER_SIZE
             .checked_add(indices_bytes)
             .ok_or(ColorTableError::InvalidHeader)?;
         if indices_end > data.len() {
             return Err(ColorTableError::Truncated);
         }
 
+        if (num_color_records as usize) < (num_palette_entries as usize) {
+            return Err(ColorTableError::OutOfBoundsIndex);
+        }
+        if color_records_offset < indices_end {
+            return Err(ColorTableError::InvalidHeader);
+        }
+
         let records_bytes = (num_color_records as usize)
-            .checked_mul(4)
+            .checked_mul(CPAL_COLOR_RECORD_SIZE)
             .ok_or(ColorTableError::InvalidHeader)?;
         let records_end = color_records_offset
             .checked_add(records_bytes)
@@ -141,9 +176,21 @@ impl CpalTable {
             return Err(ColorTableError::Truncated);
         }
 
-        let mut palette_starts = Vec::with_capacity(num_palettes as usize);
-        for p in 0..(num_palettes as usize) {
-            let start = read_u16_be(data, 12 + p * 2)?;
+        let indices_slice = data
+            .get(CPAL_HEADER_SIZE..indices_end)
+            .ok_or(ColorTableError::Truncated)?;
+        let records_slice = data
+            .get(color_records_offset..records_end)
+            .ok_or(ColorTableError::Truncated)?;
+
+        let remaining_palettes =
+            data.len().saturating_sub(CPAL_HEADER_SIZE) / CPAL_PALETTE_INDEX_SIZE;
+        let pal_cap = (num_palettes as usize)
+            .min(remaining_palettes)
+            .min(MAX_CPAL_PALETTES);
+        let mut palette_starts = Vec::with_capacity(pal_cap.min(MAX_PREALLOC_RECORDS));
+        for chunk in indices_slice.chunks_exact(CPAL_PALETTE_INDEX_SIZE) {
+            let start = u16::from_be_bytes([chunk[0], chunk[1]]);
             let end_idx = (start as usize)
                 .checked_add(num_palette_entries as usize)
                 .ok_or(ColorTableError::OutOfBoundsIndex)?;
@@ -153,15 +200,14 @@ impl CpalTable {
             palette_starts.push(start);
         }
 
-        let mut colors = Vec::with_capacity(num_color_records as usize);
-        for i in 0..(num_color_records as usize) {
-            let off = color_records_offset + i * 4;
-            colors.push(Rgba8::from_bgra(
-                data[off],
-                data[off + 1],
-                data[off + 2],
-                data[off + 3],
-            ));
+        let remaining_colors =
+            data.len().saturating_sub(color_records_offset) / CPAL_COLOR_RECORD_SIZE;
+        let color_cap = (num_color_records as usize)
+            .min(remaining_colors)
+            .min(MAX_CPAL_COLOR_RECORDS);
+        let mut colors = Vec::with_capacity(color_cap.min(MAX_PREALLOC_RECORDS));
+        for chunk in records_slice.chunks_exact(CPAL_COLOR_RECORD_SIZE) {
+            colors.push(Rgba8::from_bgra(chunk[0], chunk[1], chunk[2], chunk[3]));
         }
 
         Ok(Self {
@@ -186,7 +232,7 @@ impl CpalTable {
     /// Returns the slice of [`Rgba8`] entries for `palette_index`.
     pub fn palette(&self, palette_index: u16) -> Option<&[Rgba8]> {
         let start = *self.palette_starts.get(palette_index as usize)? as usize;
-        let end = start + self.num_palette_entries as usize;
+        let end = start.checked_add(self.num_palette_entries as usize)?;
         self.colors.get(start..end)
     }
 
@@ -231,7 +277,7 @@ pub struct ColrTable {
 impl ColrTable {
     /// Parses a raw OpenType `COLR` v0 table with strict bounds validation.
     pub fn parse(data: &[u8]) -> Result<Self, ColorTableError> {
-        if data.len() < 14 {
+        if data.len() < COLR_HEADER_SIZE {
             return Err(ColorTableError::Truncated);
         }
         let version = read_u16_be(data, 0)?;
@@ -240,12 +286,23 @@ impl ColrTable {
         }
 
         let num_base_glyphs = read_u16_be(data, 2)? as usize;
-        let base_glyphs_offset = read_u32_be(data, 4)? as usize;
-        let layers_offset = read_u32_be(data, 8)? as usize;
+        let base_glyphs_offset =
+            usize::try_from(read_u32_be(data, 4)?).map_err(|_| ColorTableError::InvalidHeader)?;
+        let layers_offset =
+            usize::try_from(read_u32_be(data, 8)?).map_err(|_| ColorTableError::InvalidHeader)?;
         let num_layers = read_u16_be(data, 12)? as usize;
 
+        if num_base_glyphs > MAX_COLR_BASE_GLYPHS || num_layers > MAX_COLR_LAYERS {
+            return Err(ColorTableError::InvalidHeader);
+        }
+        if (num_base_glyphs > 0 && base_glyphs_offset < COLR_HEADER_SIZE)
+            || (num_layers > 0 && layers_offset < COLR_HEADER_SIZE)
+        {
+            return Err(ColorTableError::InvalidHeader);
+        }
+
         let base_bytes = num_base_glyphs
-            .checked_mul(6)
+            .checked_mul(COLR_BASE_GLYPH_RECORD_SIZE)
             .ok_or(ColorTableError::InvalidHeader)?;
         let base_end = base_glyphs_offset
             .checked_add(base_bytes)
@@ -255,7 +312,7 @@ impl ColrTable {
         }
 
         let layer_bytes = num_layers
-            .checked_mul(4)
+            .checked_mul(COLR_LAYER_RECORD_SIZE)
             .ok_or(ColorTableError::InvalidHeader)?;
         let layer_end = layers_offset
             .checked_add(layer_bytes)
@@ -264,12 +321,23 @@ impl ColrTable {
             return Err(ColorTableError::Truncated);
         }
 
-        let mut base_glyphs = Vec::with_capacity(num_base_glyphs);
-        for i in 0..num_base_glyphs {
-            let off = base_glyphs_offset + i * 6;
-            let glyph_id = read_u16_be(data, off)?;
-            let first_layer_index = read_u16_be(data, off + 2)?;
-            let count = read_u16_be(data, off + 4)?;
+        let base_slice = data
+            .get(base_glyphs_offset..base_end)
+            .ok_or(ColorTableError::Truncated)?;
+        let layer_slice = data
+            .get(layers_offset..layer_end)
+            .ok_or(ColorTableError::Truncated)?;
+
+        let remaining_bases =
+            data.len().saturating_sub(base_glyphs_offset) / COLR_BASE_GLYPH_RECORD_SIZE;
+        let base_cap = num_base_glyphs
+            .min(remaining_bases)
+            .min(MAX_COLR_BASE_GLYPHS);
+        let mut base_glyphs = Vec::with_capacity(base_cap.min(MAX_PREALLOC_RECORDS));
+        for chunk in base_slice.chunks_exact(COLR_BASE_GLYPH_RECORD_SIZE) {
+            let glyph_id = u16::from_be_bytes([chunk[0], chunk[1]]);
+            let first_layer_index = u16::from_be_bytes([chunk[2], chunk[3]]);
+            let count = u16::from_be_bytes([chunk[4], chunk[5]]);
             let end_idx = (first_layer_index as usize)
                 .checked_add(count as usize)
                 .ok_or(ColorTableError::OutOfBoundsIndex)?;
@@ -285,11 +353,13 @@ impl ColrTable {
         // Ensure sorted by glyph_id for O(log N) lookup even if a font left records unsorted.
         base_glyphs.sort_unstable_by_key(|rec| rec.glyph_id);
 
-        let mut layers = Vec::with_capacity(num_layers);
-        for i in 0..num_layers {
-            let off = layers_offset + i * 4;
-            let glyph_id = read_u16_be(data, off)?;
-            let palette_index = read_u16_be(data, off + 2)?;
+        let remaining_layers =
+            data.len().saturating_sub(layers_offset) / COLR_LAYER_RECORD_SIZE;
+        let layer_cap = num_layers.min(remaining_layers).min(MAX_COLR_LAYERS);
+        let mut layers = Vec::with_capacity(layer_cap.min(MAX_PREALLOC_RECORDS));
+        for chunk in layer_slice.chunks_exact(COLR_LAYER_RECORD_SIZE) {
+            let glyph_id = u16::from_be_bytes([chunk[0], chunk[1]]);
+            let palette_index = u16::from_be_bytes([chunk[2], chunk[3]]);
             layers.push(ColorLayer {
                 glyph_id,
                 palette_index,
@@ -322,7 +392,7 @@ impl ColrTable {
             .ok()?;
         let rec = self.base_glyphs[idx];
         let start = rec.first_layer_index as usize;
-        let end = start + rec.num_layers as usize;
+        let end = start.checked_add(rec.num_layers as usize)?;
         self.layers.get(start..end)
     }
 
@@ -336,7 +406,7 @@ impl ColrTable {
         foreground: Rgba8,
     ) -> Option<Vec<ResolvedColorLayer>> {
         let raw_layers = self.layers_for_glyph(glyph_id)?;
-        let mut resolved = Vec::with_capacity(raw_layers.len());
+        let mut resolved = Vec::with_capacity(raw_layers.len().min(MAX_PREALLOC_RECORDS));
         for layer in raw_layers {
             let color = if layer.palette_index == PALETTE_FOREGROUND {
                 foreground
@@ -880,5 +950,36 @@ mod tests {
             ColrTable::parse(&oob_colr),
             Err(ColorTableError::OutOfBoundsIndex)
         );
+    }
+
+    #[test]
+    fn rejects_oom_counts_and_header_aliasing_offsets_in_cpal_and_colr() {
+        // Truncated CPAL claiming u16::MAX palettes & u16::MAX color records.
+        let mut cpal_bomb = Vec::new();
+        cpal_bomb.extend_from_slice(&0u16.to_be_bytes());
+        cpal_bomb.extend_from_slice(&1u16.to_be_bytes());
+        cpal_bomb.extend_from_slice(&u16::MAX.to_be_bytes());
+        cpal_bomb.extend_from_slice(&u16::MAX.to_be_bytes());
+        cpal_bomb.extend_from_slice(&12u32.to_be_bytes());
+        assert_eq!(CpalTable::parse(&cpal_bomb), Err(ColorTableError::InvalidHeader));
+
+        // CPAL color_records_offset aliasing the 12-byte header.
+        let mut cpal_alias = build_cpal_v0(1, &[0], &[Rgba8::WHITE]);
+        cpal_alias[8..12].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(CpalTable::parse(&cpal_alias), Err(ColorTableError::InvalidHeader));
+
+        // Truncated COLR claiming u16::MAX base glyphs & u16::MAX layers.
+        let mut colr_bomb = Vec::new();
+        colr_bomb.extend_from_slice(&0u16.to_be_bytes());
+        colr_bomb.extend_from_slice(&u16::MAX.to_be_bytes());
+        colr_bomb.extend_from_slice(&14u32.to_be_bytes());
+        colr_bomb.extend_from_slice(&14u32.to_be_bytes());
+        colr_bomb.extend_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(ColrTable::parse(&colr_bomb), Err(ColorTableError::Truncated));
+
+        // COLR base_glyphs_offset aliasing the 14-byte header.
+        let mut colr_alias = build_colr_v0(&[(1, 0, 1)], &[(2, 0)]);
+        colr_alias[4..8].copy_from_slice(&2u32.to_be_bytes());
+        assert_eq!(ColrTable::parse(&colr_alias), Err(ColorTableError::InvalidHeader));
     }
 }
