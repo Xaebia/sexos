@@ -525,6 +525,15 @@ fn set_profile(p: u8) -> [u64; 5] {
     [w::OK, (msr != 0) as u64, 0, 0, 0]
 }
 
+/// Computes a bounded future `IA32_TSC_DEADLINE` value for tickless idle entry.
+pub(crate) fn plan_idle_deadline(now_tsc: u64, now_ticks: u64, tsc_hz: u64, next_wake: Option<u64>) -> u64 {
+    let (floor, cpt) = (crate::tsc_deadline::MIN_ARM_CYCLES, tsc_hz / 1_000);
+    let max_h = 64u64.checked_mul(cpt).unwrap_or(u64::MAX).max(floor);
+    let ticks = next_wake.map_or(64, |w| w.saturating_sub(now_ticks).min(64));
+    let d = if cpt == 0 || ticks == 0 { floor } else { ticks.checked_mul(cpt).unwrap_or(max_h).clamp(floor, max_h) };
+    now_tsc.saturating_add(d).clamp(1, u64::MAX - 1)
+}
+
 /// The scheduler's idle: MWAIT into the C-state `sex_idle` picks for the time to the next
 /// tick and this core's recent idle lengths, or HLT (C1). Interrupts wake it.
 pub fn idle() {
@@ -536,11 +545,16 @@ pub fn idle() {
         let v = p.load(Ordering::Relaxed);
         t.add(sex_idle::State { hint: v as u32 & 0xFF, latency_us: (v >> 8) as u32, kind: (v >> 40) as u8 });
     }
+    if crate::tsc_deadline::available() {
+        use crate::tsc_deadline as td;
+        let (tsc, hz) = (td::rdtsc_ordered(), td::STATE.ro.0[3].load(Ordering::Acquire));
+        td::arm_before_idle(plan_idle_deadline(tsc, td::ticks_now(tsc), hz, crate::scheduler::next_wake_tick(core)));
+        if crate::scheduler::core_has_runnable(core) { return td::arm_next_tick(); }
+    }
     let before = crate::apic::until_tick_us();
     let limit = PROFILE_IDLE_LIMIT_US[PROFILE.load(Ordering::Relaxed) as usize % 3];
     let pick = (!t.is_empty()).then(|| sex_idle::choose(&t, &IDLE_HISTORY[core].lock(), before, limit)).flatten();
     IDLE_USAGE[core][pick.map_or(0, |i| i + 1)].fetch_add(1, Ordering::Relaxed);
-    // Phase 3 hook point: `tsc_deadline::arm_before_idle(...)` plugs in cleanly before entry.
     match pick {
         None => x86_64::instructions::interrupts::enable_and_hlt(),
         Some(i) => {
@@ -552,7 +566,7 @@ pub fn idle() {
         }
     }
     let after = crate::apic::until_tick_us();
-    crate::tsc_deadline::ensure_tick_armed();
+    crate::tsc_deadline::wake_from_idle(after, crate::apic::TICK_US);
     let slept = if after > before { before + crate::apic::TICK_US.saturating_sub(after) } else { before - after };
     IDLE_HISTORY[core].lock().record(slept);
     if PHYS_CORE_OF[core].load(Ordering::Relaxed) == u32::MAX { record_phys_core(core); }

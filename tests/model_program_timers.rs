@@ -4,16 +4,18 @@
 #[path = "../crates/sex-kernel-rules/src/self_wait.rs"]
 mod self_wait;
 use self_wait::Deadline;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 struct Task {
     wait_deadline: Deadline,
+    wake_hint: AtomicU64,
     wakes: AtomicUsize,
 }
 impl Task {
     fn new() -> Self {
         Self {
             wait_deadline: Deadline::new(),
+            wake_hint: AtomicU64::new(0),
             wakes: AtomicUsize::new(0),
         }
     }
@@ -26,6 +28,7 @@ mod scheduler {
             (*task).wakes.fetch_add(1, Ordering::Relaxed);
         }
     }
+    pub(super) fn record_wake_tick(_: u64, _: bool) {}
     pub(super) unsafe fn wake_record_if_due(task: *mut Task, now: u64) {
         if (*task).wait_deadline.take_due(now).is_some() {
             unpark_thread(task);
