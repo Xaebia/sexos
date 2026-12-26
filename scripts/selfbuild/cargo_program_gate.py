@@ -71,7 +71,10 @@ WHOLE = os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" and os.environ.get("S
 # take minutes for one large crate).
 QUIET = 900 if os.environ.get("SEXOS_GATE_ACCEL", "tcg") == "kvm" else 3600
 BUILD = ("run sexbuild run cargo build --offline --release --target x86_64-sex-std --manifest-path /sexos/Cargo.toml"
-         + ("" if WHOLE else " -p selfhello -p selfasm"))
+         # The members by name even for the whole workspace: path crates under it are
+         # members too, and building sex-app on its own turns on its `heap` feature,
+         # which sex-std refuses.
+         + (" -p selfhello -p selfstd -p selfasm -p sexinput" if WHOLE else " -p selfhello -p selfasm"))
 # One service, for the bare target the system's own parts are built for (no std; core and
 # alloc come prebuilt in the staged sysroot). It is built and read back, not started: a
 # service runs in a domain the image prepares at boot.
