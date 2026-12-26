@@ -40,10 +40,10 @@ impl Window {
     pub fn is_open(&self) -> bool { self.size != 0 }
     /// Last byte, as a bridge's limit register wants it.
     pub fn limit(&self) -> u64 {
-        if self.size == 0 { 0 } else { self.base.saturating_add(self.size - 1) }
+        self.checked_limit().unwrap_or(if self.size == 0 { 0 } else { u64::MAX })
     }
     fn checked_limit(&self) -> Option<u64> {
-        if self.size == 0 { None } else { self.base.checked_add(self.size - 1) }
+        self.base.checked_add(self.size.checked_sub(1)?)
     }
 }
 
@@ -70,12 +70,7 @@ struct Item { size: u64, align: u64, target: Target }
 struct Planner<'a> { nodes: &'a [Node], pref_window: bool, pref_low: bool }
 
 fn checked_align_up(v: u64, a: u64) -> Option<u64> {
-    if !a.is_power_of_two() { return None; }
-    v.checked_add(a - 1).map(|x| x & !(a - 1))
-}
-
-fn saturating_align_up(v: u64, a: u64) -> u64 {
-    checked_align_up(v, a).unwrap_or(u64::MAX)
+    a.is_power_of_two().then(|| v.checked_add(a - 1).map(|x| x & !(a - 1)))?
 }
 
 impl Planner<'_> {
@@ -113,16 +108,13 @@ impl Planner<'_> {
         let mut items = [Item { size: 0, align: 1, target: Target::Window(0) }; MAX_ITEMS];
         let n = self.items(Some(bridge), pref, &mut items)?;
         if n == 0 { return Ok((0, 0)); }
-        let mut end = 0u64;
-        for it in &items[..n] {
-            end = checked_align_up(end, it.align)
-                .and_then(|s| s.checked_add(it.size))
-                .ok_or(Error::NoRoom { prefetch: pref, need: u64::MAX, have: 0 })?;
-        }
-        let total = checked_align_up(end, BRIDGE_ALIGN)
+        let end = items[..n].iter().try_fold(0u64, |acc, it| {
+            checked_align_up(acc, it.align)?.checked_add(it.size)
+        });
+        let total = end
+            .and_then(|e| checked_align_up(e, BRIDGE_ALIGN))
             .ok_or(Error::NoRoom { prefetch: pref, need: u64::MAX, have: 0 })?;
-        let align = items[0].align.max(BRIDGE_ALIGN);
-        Ok((total, align))
+        Ok((total, items[0].align.max(BRIDGE_ALIGN)))
     }
 
     fn place(&self, parent: Option<u8>, pref: bool, window: Window, out: &mut [Placed]) -> Result<(), Error> {
@@ -132,26 +124,19 @@ impl Planner<'_> {
             other => other,
         })?;
         if n == 0 { return Ok(()); }
-        let Some(limit) = window.checked_limit() else {
-            let mut need = 0u64;
-            for it in &items[..n] {
-                need = saturating_align_up(need, it.align).saturating_add(it.size);
-            }
-            return Err(Error::NoRoom { prefetch: pref, need, have: window.size });
+        let no_room = || {
+            let need = items[..n].iter().fold(0u64, |acc, it| {
+                checked_align_up(acc, it.align).unwrap_or(u64::MAX).saturating_add(it.size)
+            });
+            Error::NoRoom { prefetch: pref, need, have: window.size }
         };
+        let Some(limit) = window.checked_limit() else { return Err(no_room()); };
         let mut cursor = Some(window.base);
         for it in &items[..n] {
-            let start = cursor.and_then(|c| checked_align_up(c, it.align));
-            let last = start.and_then(|s| s.checked_add(it.size - 1));
-            let fits = matches!((start, last), (Some(_), Some(l)) if l <= limit);
-            if !fits {
-                let mut need = 0u64;
-                for it in &items[..n] {
-                    need = saturating_align_up(need, it.align).saturating_add(it.size);
-                }
-                return Err(Error::NoRoom { prefetch: pref, need, have: window.size });
-            }
-            let at = start.unwrap_or(0);
+            let Some(at) = cursor.and_then(|c| checked_align_up(c, it.align)) else {
+                return Err(no_room());
+            };
+            if at.checked_add(it.size - 1).map_or(true, |l| l > limit) { return Err(no_room()); }
             match it.target {
                 Target::Bar(node, bar) => out[node as usize].bars[bar as usize] = at,
                 Target::Window(node) => {
@@ -170,51 +155,36 @@ impl Planner<'_> {
 /// `pref` (`pref.size == 0`: the port has no prefetchable window).
 pub fn plan(nodes: &[Node], mem: Window, pref: Window, out: &mut [Placed]) -> Result<(), Error> {
     if nodes.len() > MAX_NODES || out.len() < nodes.len() { return Err(Error::TooMany); }
-    if (mem.is_open() && mem.checked_limit().is_none()) || (pref.is_open() && pref.checked_limit().is_none()) {
-        return Err(Error::Malformed);
-    }
+    let bad = |w: Window| w.is_open() && w.checked_limit().is_none();
+    if bad(mem) || bad(pref) { return Err(Error::Malformed); }
     for (i, node) in nodes.iter().enumerate() {
-        if let Some(p) = node.parent {
-            // A parent must come before its children, so the tree has no loops.
-            if p as usize >= i || !nodes[p as usize].bridge { return Err(Error::Malformed); }
-        }
-        for bar in &node.bars {
-            if bar.size != 0 && !bar.size.is_power_of_two() { return Err(Error::Malformed); }
+        // A parent must come before its children, so the tree has no loops.
+        if node.parent.map_or(false, |p| p as usize >= i || !nodes[p as usize].bridge)
+            || node.bars.iter().any(|b| b.size != 0 && !b.size.is_power_of_two())
+        {
+            return Err(Error::Malformed);
         }
     }
-    for o in out.iter_mut() { *o = Placed::default(); }
+    out.fill(Placed::default());
     let pref_limit = pref.checked_limit();
-    let planner = Planner {
-        nodes,
-        pref_window: pref_limit.is_some(),
-        pref_low: pref_limit.is_some_and(|l| l < 1 << 32),
-    };
-    if let Err(e) = planner.place(None, false, mem, out) {
-        for o in out.iter_mut() { *o = Placed::default(); }
-        return Err(e);
-    }
-    if pref.is_open() {
-        if let Err(e) = planner.place(None, true, pref, out) {
-            for o in out.iter_mut() { *o = Placed::default(); }
-            return Err(e);
-        }
-    }
-    Ok(())
+    let planner = Planner { nodes, pref_window: pref_limit.is_some(), pref_low: pref_limit.is_some_and(|l| l < 1 << 32) };
+    let res = planner.place(None, false, mem, out)
+        .and_then(|()| if pref.is_open() { planner.place(None, true, pref, out) } else { Ok(()) });
+    if res.is_err() { out.fill(Placed::default()); }
+    res
 }
 
 /// Decode a BAR's size from the value read back after writing all ones.
 /// `low`/`high` are the original words; returns (size, prefetch, wide) or None
 /// for I/O and unimplemented BARs.
 pub fn bar_size(low: u32, mask_low: u32, mask_high: u32) -> Option<Bar> {
-    if low & 1 != 0 { return None; }
     let kind = (low >> 1) & 3;
-    if !matches!(kind, 0 | 2) { return None; }
-    let wide = kind == 2;
-    let mask = if wide { (mask_high as u64) << 32 | (mask_low & !0xf) as u64 } else { 0xffff_ffff_0000_0000 | (mask_low & !0xf) as u64 };
-    if mask_low & !0xf == 0 && (!wide || mask_high == 0) { return None; }
-    let size = (!mask).wrapping_add(1);
-    if size == 0 || !size.is_power_of_two() { return None; }
-    Some(Bar { size, prefetch: low & 8 != 0, wide })
+    if low & 1 != 0 || !matches!(kind, 0 | 2) { return None; }
+    let (wide, ml) = (kind == 2, mask_low & !0xf);
+    if ml == 0 && (!wide || mask_high == 0) { return None; }
+    let hi = if wide { mask_high } else { u32::MAX };
+    let size = (!((hi as u64) << 32 | ml as u64)).wrapping_add(1);
+    size.is_power_of_two().then_some(Bar { size, prefetch: low & 8 != 0, wide })
 }
 
 /// Bridge memory base/limit register (offset 0x20) for a window: 1 MiB units,
@@ -234,16 +204,12 @@ pub fn pref_registers(w: Window) -> (u32, u32, u32) {
 
 /// A bridge's windows from its registers (0x20, 0x24, 0x28, 0x2c).
 pub fn windows(mem: u32, pref: u32, pref_base_hi: u32, pref_limit_hi: u32) -> (Window, Window) {
-    let window = |base: u64, limit: u64| -> Window {
-        let Some(size) = limit.checked_sub(base).and_then(|d| d.checked_add(1)) else {
-            return Window::default();
-        };
-        Window { base, size }
+    let win = |lo: u32, bhi: u32, lhi: u32| {
+        if lo == 0 { return Window::default(); }
+        let base = ((lo & 0xfff0) as u64) << 16 | (bhi as u64) << 32;
+        let limit = ((lo >> 16 & 0xfff0) as u64) << 16 | 0xf_ffff | (lhi as u64) << 32;
+        limit.checked_sub(base).and_then(|d| d.checked_add(1)).map_or(Window::default(), |size| Window { base, size })
     };
-    // All zeros is a register firmware never set, not a window at address 0.
-    let m = if mem == 0 { Window::default() } else { window(((mem & 0xfff0) as u64) << 16, ((mem >> 16 & 0xfff0) as u64) << 16 | 0xf_ffff) };
-    let wide = pref & 0xf == 1;
-    let pb = ((pref & 0xfff0) as u64) << 16 | if wide { (pref_base_hi as u64) << 32 } else { 0 };
-    let pl = ((pref >> 16 & 0xfff0) as u64) << 16 | 0xf_ffff | if wide { (pref_limit_hi as u64) << 32 } else { 0 };
-    (m, if pref == 0 { Window::default() } else { window(pb, pl) })
+    let (bhi, lhi) = if pref & 0xf == 1 { (pref_base_hi, pref_limit_hi) } else { (0, 0) };
+    (win(mem, 0, 0), win(pref, bhi, lhi))
 }
