@@ -213,3 +213,103 @@ fn narrow_prefetchable_bar_stays_below_4g() {
     assert_eq!(out[0].bars[0], 0xc000_0000);
     assert_eq!(out[0].bars[2], 0x40_0000_0000);
 }
+
+#[test]
+fn button_removal_powers_off_and_link_loss_leaves() {
+    let pressed = Look { present: true, link: true, button: true, powered: true };
+    // Card pulled during attention-button window must cut slot power.
+    let mut s = Slot::at_boot(look(true, true), true);
+    s.step(0, pressed);
+    let st = s.step(100, Look { present: false, link: false, button: false, powered: true });
+    assert!(st.left);
+    assert_eq!(st.power, Some(false));
+    assert_eq!(st.led, Some(pcie::control::LED_OFF));
+    assert_eq!(s.state, State::Empty);
+
+    // Surprise link loss during attention-button window (even with simultaneous button)
+    // must tear down immediately instead of cancelling back to Up.
+    let mut s = Slot::at_boot(look(true, true), true);
+    s.step(0, pressed);
+    let st = s.step(100, Look { present: true, link: false, button: true, powered: true });
+    assert!(st.left);
+    assert_eq!(st.power, Some(false));
+    assert_eq!(s.state, State::Empty);
+}
+
+#[test]
+fn flapping_link_cannot_livelock_past_link_timeout() {
+    let mut s = Slot::at_boot(look(false, false), true);
+    s.step(0, look(true, false));
+    s.step(slot::SETTLE_MS, look(true, false));
+    let mut t = slot::SETTLE_MS;
+    let mut failed = false;
+    // Flap link up/down every 50 ms (< LINK_MS) well past LINK_TIMEOUT_MS.
+    for i in 0..40 {
+        t += 50;
+        let st = s.step(t, look(true, i % 2 == 0));
+        if st.failed {
+            failed = true;
+            assert_eq!(st.power, Some(false));
+            assert_eq!(s.state, State::Failed);
+            break;
+        }
+    }
+    assert!(failed, "flapping link must reach Failed at LINK_TIMEOUT_MS");
+}
+
+#[test]
+fn window_limit_and_64bit_top_of_space_no_overflow() {
+    // Empty window limit does not underflow.
+    assert_eq!(Window::default().limit(), 0);
+
+    // Window reaching u64::MAX places cleanly without overflow or wraparound overlap.
+    let top = Window { base: 0xffff_ffff_c000_0000, size: 0x4000_0000 };
+    assert_eq!(top.limit(), u64::MAX);
+    let mut bars = [Bar::default(); 6];
+    bars[0] = pref(0x4000_0000);
+    let nodes = [Node { parent: None, bridge: false, bars }];
+    let mut out = [Placed::default(); 1];
+    plan::plan(&nodes, Window { base: 0x8000_0000, size: 1 << 20 }, top, &mut out).unwrap();
+    assert_eq!(out[0].bars[0], 0xffff_ffff_c000_0000);
+
+    // A second BAR after filling up to u64::MAX must return NoRoom (not wrap to 0).
+    let mut bars2 = [Bar::default(); 6];
+    bars2[0] = pref(0x4000_0000);
+    bars2[2] = pref(4096);
+    let nodes2 = [Node { parent: None, bridge: false, bars: bars2 }];
+    let mut out2 = [Placed::default(); 1];
+    assert!(matches!(
+        plan::plan(&nodes2, Window { base: 0x8000_0000, size: 1 << 20 }, top, &mut out2),
+        Err(Error::NoRoom { prefetch: true, .. })
+    ));
+
+    // Overflowing window rejected as Malformed.
+    assert_eq!(
+        plan::plan(&nodes, Window { base: u64::MAX - 10, size: 100 }, Window::default(), &mut out),
+        Err(Error::Malformed)
+    );
+
+    // Atomic out reset: if mem succeeds and pref fails, out is zeroed.
+    let mut mixed_bars = [Bar::default(); 6];
+    mixed_bars[0] = mem(4096);
+    mixed_bars[1] = pref(64 << 20);
+    let mixed = [Node { parent: None, bridge: false, bars: mixed_bars }];
+    let mut out_mixed = [Placed::default(); 1];
+    let err = plan::plan(
+        &mixed,
+        Window { base: 0x8000_0000, size: 1 << 20 },
+        Window { base: 0x40_0000_0000, size: 1 << 20 },
+        &mut out_mixed,
+    );
+    assert!(matches!(err, Err(Error::NoRoom { prefetch: true, .. })));
+    assert_eq!(out_mixed[0], Placed::default());
+}
+
+#[test]
+fn reserved_bar_type_and_full_range_bridge_window_safe() {
+    assert_eq!(plan::bar_size(0x2, 0xffff_c000, 0), None);
+    assert_eq!(plan::bar_size(0x6, 0xffff_c000, 0), None);
+    // Full 0..=u64::MAX range (size 2^64 unrepresentable in u64) does not panic.
+    let (_, pref) = plan::windows(0, 0xfff1_0001, 0, u32::MAX);
+    assert_eq!(pref, Window::default());
+}

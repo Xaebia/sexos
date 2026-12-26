@@ -43,6 +43,9 @@ pub const SXSX_VERSION: u16 = 1;
 /// Maximum permitted `server_id` byte length for a coordinator `ServerNode` / `SxsxCapsule`.
 pub const MAX_SERVER_ID_BYTES: usize = 4_096;
 
+/// Maximum number of servers tracked by one [`HotswapCoordinator`].
+pub const MAX_SERVERS: usize = 4_096;
+
 /// Default strict upper bound on per-server quiesce duration in microseconds (`< 4 ms`).
 pub const DEFAULT_QUIESCE_BUDGET_US: u64 = 4_000;
 
@@ -559,6 +562,8 @@ pub enum CoordinatorError {
     InvalidServerId,
     /// Attempted to register a server ID that already exists in the DAG.
     DuplicateServerId(String),
+    /// Server registry reached [`MAX_SERVERS`].
+    TooManyServers { max: usize },
     /// A server declared a dependency that is not registered in the DAG.
     UnknownDependency {
         server: String,
@@ -574,6 +579,14 @@ pub enum CoordinatorError {
     DuplicateTransactionTarget(String),
     /// Transaction targeted a server ID not registered in the DAG.
     UnknownTransactionTarget(String),
+    /// Target generation did not strictly advance past current generation (blocks downgrades and `u64::MAX` wraparound).
+    NonMonotonicGeneration {
+        server_id: String,
+        current_generation: u64,
+        target_generation: u64,
+    },
+    /// Target server is already quiesced from an unfinished or failed operation.
+    ServerAlreadyQuiesced(String),
     /// Transaction specified a zero quiesce budget.
     InvalidQuiesceBudget,
     /// A rollback step itself failed while unwinding the journal.
@@ -588,6 +601,7 @@ impl fmt::Display for CoordinatorError {
         match self {
             Self::InvalidServerId => write!(f, "server id must not be empty"),
             Self::DuplicateServerId(id) => write!(f, "duplicate server id: {id}"),
+            Self::TooManyServers { max } => write!(f, "server registry capacity exceeded (max {max})"),
             Self::UnknownDependency {
                 server,
                 missing_dependency,
@@ -604,6 +618,17 @@ impl fmt::Display for CoordinatorError {
             }
             Self::UnknownTransactionTarget(id) => {
                 write!(f, "unknown target server in transaction: {id}")
+            }
+            Self::NonMonotonicGeneration {
+                server_id,
+                current_generation,
+                target_generation,
+            } => write!(
+                f,
+                "non-monotonic target generation {target_generation} for '{server_id}' (current {current_generation})"
+            ),
+            Self::ServerAlreadyQuiesced(id) => {
+                write!(f, "server '{id}' is already quiesced")
             }
             Self::InvalidQuiesceBudget => write!(f, "quiesce budget must be > 0 us"),
             Self::RollbackFailed { server_id, reason } => {
@@ -742,6 +767,9 @@ impl HotswapCoordinator {
         if self.servers.contains_key(&node.id) {
             return Err(CoordinatorError::DuplicateServerId(node.id));
         }
+        if self.servers.len() >= MAX_SERVERS {
+            return Err(CoordinatorError::TooManyServers { max: MAX_SERVERS });
+        }
         self.servers.insert(node.id.clone(), node);
         Ok(())
     }
@@ -847,15 +875,27 @@ impl HotswapCoordinator {
 
         let mut target_set: BTreeSet<&str> = BTreeSet::new();
         for target in &tx.targets {
-            if !self.servers.contains_key(&target.server_id) {
+            let Some(node) = self.servers.get(&target.server_id) else {
                 return Err(CoordinatorError::UnknownTransactionTarget(
                     target.server_id.clone(),
                 ));
-            }
+            };
             if !target_set.insert(target.server_id.as_str()) {
                 return Err(CoordinatorError::DuplicateTransactionTarget(
                     target.server_id.clone(),
                 ));
+            }
+            if node.quiesced {
+                return Err(CoordinatorError::ServerAlreadyQuiesced(
+                    target.server_id.clone(),
+                ));
+            }
+            if target.target_generation <= node.generation {
+                return Err(CoordinatorError::NonMonotonicGeneration {
+                    server_id: target.server_id.clone(),
+                    current_generation: node.generation,
+                    target_generation: target.target_generation,
+                });
             }
         }
 
@@ -938,11 +978,7 @@ impl HotswapCoordinator {
             }
 
             if quiesce_res.dropped_clients > 0 {
-                let _ = backend.resume(server_id);
-                if let Some(node) = self.servers.get_mut(server_id) {
-                    node.quiesced = false;
-                }
-                return self.abort_and_rollback(
+                return self.resume_and_abort(
                     tx.tx_id,
                     server_id.clone(),
                     HotswapFailure::ClientsDropped {
@@ -956,11 +992,7 @@ impl HotswapCoordinator {
             }
 
             if quiesce_res.quiesce_us >= tx.quiesce_budget_us {
-                let _ = backend.resume(server_id);
-                if let Some(node) = self.servers.get_mut(server_id) {
-                    node.quiesced = false;
-                }
-                return self.abort_and_rollback(
+                return self.resume_and_abort(
                     tx.tx_id,
                     server_id.clone(),
                     HotswapFailure::QuiesceBudgetExceeded {
@@ -978,11 +1010,7 @@ impl HotswapCoordinator {
             let capsule = match backend.export_capsule(&prior_snapshot) {
                 Ok(cap) => cap,
                 Err(err) => {
-                    let _ = backend.resume(server_id);
-                    if let Some(node) = self.servers.get_mut(server_id) {
-                        node.quiesced = false;
-                    }
-                    return self.abort_and_rollback(
+                    return self.resume_and_abort(
                         tx.tx_id,
                         server_id.clone(),
                         HotswapFailure::BackendError(err),
@@ -1003,11 +1031,7 @@ impl HotswapCoordinator {
                 )
                 || capsule.active_clients != prior_snapshot.active_clients
             {
-                let _ = backend.resume(server_id);
-                if let Some(node) = self.servers.get_mut(server_id) {
-                    node.quiesced = false;
-                }
-                return self.abort_and_rollback(
+                return self.resume_and_abort(
                     tx.tx_id,
                     server_id.clone(),
                     HotswapFailure::InvalidSxsxCapsule,
@@ -1182,6 +1206,38 @@ impl HotswapCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn resume_and_abort<B: HotswapBackend>(
+        &mut self,
+        tx_id: u64,
+        server_id: String,
+        failure: HotswapFailure,
+        attempted_order: Vec<String>,
+        journal: RollbackJournal,
+        total_dropped_clients: u32,
+        backend: &mut B,
+    ) -> Result<TransactionOutcome, CoordinatorError> {
+        let resume_res = backend.resume(&server_id);
+        if resume_res.is_ok() {
+            if let Some(node) = self.servers.get_mut(&server_id) {
+                node.quiesced = false;
+            }
+        }
+        let outcome = self.abort_and_rollback(
+            tx_id,
+            server_id.clone(),
+            failure,
+            attempted_order,
+            journal,
+            total_dropped_clients,
+            backend,
+        )?;
+        if let Err(reason) = resume_res {
+            return Err(CoordinatorError::RollbackFailed { server_id, reason });
+        }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn abort_and_rollback<B: HotswapBackend>(
         &mut self,
         tx_id: u64,
@@ -1211,13 +1267,14 @@ impl HotswapCoordinator {
                 }
             }
             backend.rollback_server(entry).map_err(&failed)?;
-            backend.resume(&entry.server_id).map_err(&failed)?;
-
             if let Some(node) = self.servers.get_mut(&entry.server_id) {
                 node.generation = entry.prior_generation;
                 node.binary_digest = entry.prior_binary_digest;
                 node.active_clients = entry.prior_capsule.active_clients;
                 node.state_payload = entry.prior_capsule.payload.clone();
+            }
+            backend.resume(&entry.server_id).map_err(&failed)?;
+            if let Some(node) = self.servers.get_mut(&entry.server_id) {
                 node.quiesced = false;
             }
 
@@ -2123,5 +2180,155 @@ mod tests {
             other => panic!("expected RolledBack, got {other:?}"),
         }
         assert_eq!(coord.server("collar").unwrap().generation, 10);
+    }
+
+    #[test]
+    fn test_generation_wraparound_and_downgrade_refused() {
+        let mut coord = build_seven_server_boot_dag();
+        let mut backend = SimulatedHotswapBackend::new();
+
+        // Same-generation and downgrade swaps must be refused before quiescing anything.
+        let same_tx = HotswapTransaction::new(5001)
+            .add_target(ServerSwapTarget::new("collar", 10, digest(0xA1)));
+        assert_eq!(
+            coord.execute_transaction(&same_tx, &mut backend),
+            Err(CoordinatorError::NonMonotonicGeneration {
+                server_id: "collar".to_string(),
+                current_generation: 10,
+                target_generation: 10,
+            })
+        );
+        assert!(backend.event_log.is_empty());
+
+        let downgrade_tx = HotswapTransaction::new(5002)
+            .add_target(ServerSwapTarget::new("collar", 11, digest(0xA1)))
+            .add_target(ServerSwapTarget::new("sexdrive", 9, digest(0xA2)));
+        assert_eq!(
+            coord.execute_transaction(&downgrade_tx, &mut backend),
+            Err(CoordinatorError::NonMonotonicGeneration {
+                server_id: "sexdrive".to_string(),
+                current_generation: 10,
+                target_generation: 9,
+            })
+        );
+        assert!(backend.event_log.is_empty());
+
+        // u64::MAX server retires instead of wrapping around to 0.
+        coord
+            .register_server(ServerNode::new(
+                "retired",
+                vec![],
+                u64::MAX,
+                digest(0x88),
+                1,
+                vec![],
+            ))
+            .unwrap();
+        let wrap_tx = HotswapTransaction::new(5003)
+            .add_target(ServerSwapTarget::new("retired", 0, digest(0x89)));
+        assert_eq!(
+            coord.execute_transaction(&wrap_tx, &mut backend),
+            Err(CoordinatorError::NonMonotonicGeneration {
+                server_id: "retired".to_string(),
+                current_generation: u64::MAX,
+                target_generation: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn test_resume_failure_on_abort_is_not_swallowed_and_unwinds_journal() {
+        struct ResumeFailOnSecondBackend(SimulatedHotswapBackend);
+        impl HotswapBackend for ResumeFailOnSecondBackend {
+            fn quiesce(&mut self, server: &ServerNode) -> Result<QuiesceResult, HotswapStepError> {
+                if server.id == "sexdrive" {
+                    return Ok(QuiesceResult {
+                        quiesce_us: DEFAULT_QUIESCE_BUDGET_US,
+                        dropped_clients: 0,
+                    });
+                }
+                self.0.quiesce(server)
+            }
+            fn resume(&mut self, server_id: &str) -> Result<(), HotswapStepError> {
+                if server_id == "sexdrive" {
+                    return Err(HotswapStepError::ResumeFailed("stuck quiesced"));
+                }
+                self.0.resume(server_id)
+            }
+            fn export_capsule(&mut self, server: &ServerNode) -> Result<SxsxCapsule, HotswapStepError> {
+                self.0.export_capsule(server)
+            }
+            fn swap_binary(
+                &mut self,
+                server_id: &str,
+                new_generation: u64,
+                new_digest: [u8; 32],
+            ) -> Result<(), HotswapStepError> {
+                self.0.swap_binary(server_id, new_generation, new_digest)
+            }
+            fn hydrate(
+                &mut self,
+                server_id: &str,
+                capsule: &SxsxCapsule,
+                target_generation: u64,
+            ) -> Result<HydrateResult, HotswapStepError> {
+                self.0.hydrate(server_id, capsule, target_generation)
+            }
+            fn run_canary_probe(
+                &mut self,
+                server_id: &str,
+                expected_clients: u32,
+            ) -> Result<CanarySample, HotswapStepError> {
+                self.0.run_canary_probe(server_id, expected_clients)
+            }
+            fn rollback_server(&mut self, entry: &RollbackEntry) -> Result<(), HotswapStepError> {
+                self.0.rollback_server(entry)
+            }
+        }
+
+        let mut coord = build_seven_server_boot_dag();
+        let mut backend = ResumeFailOnSecondBackend(SimulatedHotswapBackend::new());
+        let tx = HotswapTransaction::new(5004)
+            .add_target(ServerSwapTarget::new("collar", 11, digest(0xF1)))
+            .add_target(ServerSwapTarget::new("sexdrive", 11, digest(0xF2)));
+
+        let err = coord.execute_transaction(&tx, &mut backend).unwrap_err();
+        assert_eq!(
+            err,
+            CoordinatorError::RollbackFailed {
+                server_id: "sexdrive".to_string(),
+                reason: HotswapStepError::ResumeFailed("stuck quiesced"),
+            }
+        );
+        // Prior swapped server ("collar") was still rolled back cleanly.
+        assert_eq!(coord.server("collar").unwrap().generation, 10);
+        assert!(!coord.server("collar").unwrap().quiesced);
+        // Failed-to-resume server truthfully stays quiesced and cannot be re-entered.
+        assert!(coord.server("sexdrive").unwrap().quiesced);
+        assert_eq!(
+            coord.execute_transaction(&tx, &mut backend),
+            Err(CoordinatorError::ServerAlreadyQuiesced("sexdrive".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_server_registry_capped_at_max_servers() {
+        let mut coord = HotswapCoordinator::new();
+        for i in 0..MAX_SERVERS {
+            coord
+                .register_server(ServerNode::new(
+                    alloc::format!("srv-{i}"),
+                    vec![],
+                    1,
+                    digest(1),
+                    0,
+                    vec![],
+                ))
+                .unwrap();
+        }
+        assert_eq!(
+            coord.register_server(ServerNode::new("overflow", vec![], 1, digest(1), 0, vec![])),
+            Err(CoordinatorError::TooManyServers { max: MAX_SERVERS })
+        );
     }
 }

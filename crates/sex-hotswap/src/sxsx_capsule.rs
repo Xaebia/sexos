@@ -35,7 +35,7 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 /// Four-byte magic prefix for SexOS live-hotswap state capsules.
@@ -68,6 +68,9 @@ pub const DEFAULT_MAX_DRAIN_US: u64 = 2_000;
 
 /// Default bounded capacity of the FIFO held-IPC queue.
 pub const DEFAULT_MAX_HELD_CALLS: usize = 4_096;
+
+/// Hard cap on concurrently tracked in-flight IPC calls to bound memory and lookup cost.
+pub const DEFAULT_MAX_IN_FLIGHT_CALLS: usize = 65_536;
 
 /// Domain separation prefix for canonical capability-set hashing.
 const CAP_HASH_DOMAIN: &[u8] = b"SXSX-CAP-V1\0";
@@ -746,6 +749,10 @@ pub enum GateError {
     GenerationMismatch { expected: u64, actual: u64 },
     /// Generation epoch counter reached `u64::MAX` and cannot advance monotonically.
     GenerationEpochOverflow,
+    /// Held-IPC sequence counter reached `u64::MAX` and retired without wrapping.
+    SequenceOverflow,
+    /// In-flight call tracking reached capacity.
+    InFlightOverflow { capacity: usize },
     /// Replacement ELF attempted capability inflation (mismatched `capability_mask_hash`).
     CapabilityInflationRefused,
     /// Post-swap health check failed; gate transitioned to `RollingBack`.
@@ -774,9 +781,9 @@ pub struct QuiesceGate {
     pending: Option<ServerGeneration>,
     rollback: Option<RollbackSnapshot>,
     last_failure_reason: Option<u32>,
-    in_flight: Vec<u64>,
+    in_flight: BTreeSet<u64>,
     held_queue: VecDeque<HeldIpcCall>,
-    next_seq: u64,
+    next_seq: Option<u64>,
     max_drain_us: u64,
     max_held_calls: usize,
     drain_started_us: u64,
@@ -792,9 +799,9 @@ impl QuiesceGate {
             pending: None,
             rollback: None,
             last_failure_reason: None,
-            in_flight: Vec::new(),
+            in_flight: BTreeSet::new(),
             held_queue: VecDeque::new(),
-            next_seq: 1,
+            next_seq: Some(1),
             max_drain_us,
             max_held_calls,
             drain_started_us: 0,
@@ -857,7 +864,12 @@ impl QuiesceGate {
                 if self.in_flight.contains(&call_id) {
                     return Err(GateError::DuplicateInFlightCall { call_id });
                 }
-                self.in_flight.push(call_id);
+                if self.in_flight.len() >= DEFAULT_MAX_IN_FLIGHT_CALLS {
+                    return Err(GateError::InFlightOverflow {
+                        capacity: DEFAULT_MAX_IN_FLIGHT_CALLS,
+                    });
+                }
+                self.in_flight.insert(call_id);
                 Ok(IpcIngressDecision::DispatchNow {
                     call_id,
                     generation_epoch: self.active.generation_epoch,
@@ -867,6 +879,18 @@ impl QuiesceGate {
             | GatePhase::Quiesced
             | GatePhase::Hydrating
             | GatePhase::RollingBack => {
+                if self.in_flight.contains(&call_id)
+                    || self.held_queue.iter().any(|c| c.call_id == call_id)
+                {
+                    return Err(GateError::DuplicateInFlightCall { call_id });
+                }
+                if self.in_flight.len().saturating_add(self.held_queue.len())
+                    >= DEFAULT_MAX_IN_FLIGHT_CALLS
+                {
+                    return Err(GateError::InFlightOverflow {
+                        capacity: DEFAULT_MAX_IN_FLIGHT_CALLS,
+                    });
+                }
                 if self.held_queue.len() >= self.max_held_calls {
                     self.stats.total_queue_overflows =
                         self.stats.total_queue_overflows.saturating_add(1);
@@ -875,8 +899,8 @@ impl QuiesceGate {
                     });
                 }
 
-                let seq = self.next_seq;
-                self.next_seq = self.next_seq.checked_add(1).unwrap_or(1);
+                let seq = self.next_seq.ok_or(GateError::SequenceOverflow)?;
+                self.next_seq = seq.checked_add(1);
 
                 self.held_queue.push_back(HeldIpcCall {
                     seq,
@@ -906,12 +930,9 @@ impl QuiesceGate {
     /// If the gate is `Draining` and this was the final in-flight request, the
     /// gate automatically transitions to `Quiesced`.
     pub fn on_ipc_complete(&mut self, call_id: u64, now_us: u64) -> Result<GatePhase, GateError> {
-        let pos = self
-            .in_flight
-            .iter()
-            .position(|&id| id == call_id)
-            .ok_or(GateError::UnknownInFlightCall { call_id })?;
-        self.in_flight.swap_remove(pos);
+        if !self.in_flight.remove(&call_id) {
+            return Err(GateError::UnknownInFlightCall { call_id });
+        }
 
         if self.phase == GatePhase::Draining && self.in_flight.is_empty() {
             self.stats.last_drain_duration_us = now_us.saturating_sub(self.drain_started_us);
@@ -1143,9 +1164,7 @@ impl QuiesceGate {
         while let Some(call) = self.held_queue.pop_front() {
             // Replayed calls are dispatched now, so they count as in flight: a
             // later quiesce must wait for them, and their completions must match.
-            if !self.in_flight.contains(&call.call_id) {
-                self.in_flight.push(call.call_id);
-            }
+            self.in_flight.insert(call.call_id);
             out.push(call);
         }
         self.stats.total_calls_replayed = self
@@ -1871,5 +1890,111 @@ mod tests {
             })
         );
         assert_eq!(gate.phase(), GatePhase::Quiesced);
+    }
+
+    #[test]
+    fn quiesce_gate_rejects_duplicate_held_call_id_and_seq_wraparound() {
+        let gen = sample_generation(1, 0x7B);
+        let mut gate = QuiesceGate::with_defaults(gen.clone());
+
+        // In-flight call 10 cannot be enqueued again while Draining.
+        gate.on_ipc_call(1, 10, 1, vec![], 100).unwrap();
+        assert_eq!(gate.begin_quiesce(200).unwrap(), GatePhase::Draining);
+        assert_eq!(
+            gate.on_ipc_call(1, 10, 1, vec![], 210),
+            Err(GateError::DuplicateInFlightCall { call_id: 10 })
+        );
+
+        // Held call 20 cannot be enqueued twice while Draining.
+        gate.on_ipc_call(2, 20, 1, vec![], 220).unwrap();
+        assert_eq!(
+            gate.on_ipc_call(2, 20, 1, vec![], 230),
+            Err(GateError::DuplicateInFlightCall { call_id: 20 })
+        );
+        assert_eq!(gate.held_count(), 1);
+
+        // Sequence counter at u64::MAX issues u64::MAX once, then retires instead of wrapping to 1.
+        gate.next_seq = Some(u64::MAX);
+        assert_eq!(
+            gate.on_ipc_call(3, 30, 1, vec![], 240).unwrap(),
+            IpcIngressDecision::Held {
+                seq: u64::MAX,
+                queue_depth: 2,
+            }
+        );
+        assert_eq!(
+            gate.on_ipc_call(4, 40, 1, vec![], 250),
+            Err(GateError::SequenceOverflow)
+        );
+
+        // Generation epoch u64::MAX cannot wrap around to 0 on hydrate.
+        let mut max_gate = QuiesceGate::with_defaults(sample_generation(u64::MAX, 0x7C));
+        assert_eq!(max_gate.begin_quiesce(100).unwrap(), GatePhase::Quiesced);
+        let wire = encode_capsule(&build_sample_capsule(max_gate.active_generation(), 1)).unwrap();
+        let target = SwapTarget {
+            target_elf_digest: sha256(b"next"),
+            target_schema_ver: 2,
+            target_capability_mask_hash: gen.capability_mask_hash,
+        };
+        assert_eq!(
+            max_gate.begin_hydrate(wire, target),
+            Err(GateError::GenerationEpochOverflow)
+        );
+    }
+
+    #[test]
+    fn quiesce_gate_enforces_in_flight_cap_across_running_and_draining() {
+        let gen = sample_generation(1, 0x7D);
+        let mut gate = QuiesceGate::with_defaults(gen);
+
+        // Fill in_flight to DEFAULT_MAX_IN_FLIGHT_CALLS - 1 in Running.
+        let prefill = (DEFAULT_MAX_IN_FLIGHT_CALLS - 1) as u64;
+        for cid in 1..=prefill {
+            assert!(gate.on_ipc_call(1, cid, 1, vec![], 100).is_ok());
+        }
+        assert_eq!(gate.in_flight_count(), DEFAULT_MAX_IN_FLIGHT_CALLS - 1);
+
+        // One more fills Running to exact capacity; the next returns InFlightOverflow.
+        let cap_cid = DEFAULT_MAX_IN_FLIGHT_CALLS as u64;
+        assert!(gate.on_ipc_call(1, cap_cid, 1, vec![], 101).is_ok());
+        assert_eq!(
+            gate.on_ipc_call(1, cap_cid + 1, 1, vec![], 102),
+            Err(GateError::InFlightOverflow {
+                capacity: DEFAULT_MAX_IN_FLIGHT_CALLS,
+            })
+        );
+        assert_eq!(gate.in_flight_count(), DEFAULT_MAX_IN_FLIGHT_CALLS);
+
+        // Free 1 slot so Draining can hold 1 call, leaving combined total at capacity - 1.
+        assert_eq!(gate.on_ipc_complete(cap_cid, 103).unwrap(), GatePhase::Running);
+        assert_eq!(gate.begin_quiesce(200).unwrap(), GatePhase::Draining);
+
+        // Holding 1 call succeeds (seq = 1, combined = DEFAULT_MAX_IN_FLIGHT_CALLS).
+        assert_eq!(
+            gate.on_ipc_call(2, cap_cid + 2, 1, vec![1], 210).unwrap(),
+            IpcIngressDecision::Held {
+                seq: 1,
+                queue_depth: 1,
+            }
+        );
+
+        // Next held call fails with InFlightOverflow BEFORE QueueOverflow / next_seq mutation.
+        assert_eq!(
+            gate.on_ipc_call(2, cap_cid + 3, 1, vec![2], 220),
+            Err(GateError::InFlightOverflow {
+                capacity: DEFAULT_MAX_IN_FLIGHT_CALLS,
+            })
+        );
+        assert_eq!(gate.next_seq, Some(2));
+        assert_eq!(gate.stats().total_queue_overflows, 0);
+        assert_eq!(gate.held_count(), 1);
+
+        // Abort drain and replay: combined in-flight count equals exact cap, existing calls intact.
+        let replayed = gate.abort_drain_and_replay().unwrap();
+        assert_eq!(gate.phase(), GatePhase::Running);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].call_id, cap_cid + 2);
+        assert_eq!(replayed[0].seq, 1);
+        assert_eq!(gate.in_flight_count(), DEFAULT_MAX_IN_FLIGHT_CALLS);
     }
 }

@@ -32,7 +32,7 @@ pub enum State {
     Empty,
     Settling { since: u64 },
     Linking { since: u64 },
-    LinkUp { since: u64 },
+    LinkUp { since: u64, attempt_since: u64 },
     Up,
     Button { since: u64 },
     /// Let go by the button and powered off; the card may still be in.
@@ -70,9 +70,14 @@ impl Slot {
     }
 
     pub fn step(&mut self, now: u64, look: Look) -> Step {
+        use crate::pcie::control::{LED_BLINK, LED_OFF, LED_ON};
         use State::*;
         let mut out = Step::default();
         let pc = self.power_controller;
+        let mut off = |cut: bool| {
+            if pc && cut { out.power = Some(false); }
+            out.led = Some(LED_OFF);
+        };
         self.state = match self.state {
             Empty | Failed if !look.present => Empty,
             Empty => Settling { since: now },
@@ -80,51 +85,24 @@ impl Slot {
             Settling { .. } if !look.present => Empty,
             Settling { since } if now.saturating_sub(since) >= SETTLE_MS => {
                 if pc && !look.powered { out.power = Some(true); }
-                out.led = Some(crate::pcie::control::LED_BLINK);
+                out.led = Some(LED_BLINK);
                 Linking { since: now }
             }
             s @ Settling { .. } => s,
-            Linking { .. } | LinkUp { .. } if !look.present => {
-                if pc { out.power = Some(false); }
-                out.led = Some(crate::pcie::control::LED_OFF);
-                Empty
-            }
-            Linking { since } if look.link => { let _ = since; LinkUp { since: now } }
-            Linking { since } if now.saturating_sub(since) >= LINK_TIMEOUT_MS => {
-                if pc { out.power = Some(false); }
-                out.led = Some(crate::pcie::control::LED_OFF);
-                out.failed = true;
-                Failed
-            }
+            Linking { .. } | LinkUp { .. } if !look.present => { off(true); Empty }
+            Linking { since } if look.link => LinkUp { since: now, attempt_since: since },
+            Linking { since } | LinkUp { attempt_since: since, .. }
+                if !look.link && now.saturating_sub(since) >= LINK_TIMEOUT_MS => { off(true); out.failed = true; Failed }
             s @ Linking { .. } => s,
-            LinkUp { since } if !look.link => Linking { since },
-            LinkUp { since } if now.saturating_sub(since) >= LINK_MS => {
-                out.arrived = true;
-                out.led = Some(crate::pcie::control::LED_ON);
-                Up
-            }
+            LinkUp { attempt_since, .. } if !look.link => Linking { since: attempt_since },
+            LinkUp { since, .. } if now.saturating_sub(since) >= LINK_MS => { out.arrived = true; out.led = Some(LED_ON); Up }
             s @ LinkUp { .. } => s,
-            Up if !look.present || !look.link => {
-                // Surprise removal: the devices are gone already.
-                out.left = true;
-                if pc && look.powered { out.power = Some(false); }
-                out.led = Some(crate::pcie::control::LED_OFF);
-                Empty
-            }
-            Up if look.button => { out.led = Some(crate::pcie::control::LED_BLINK); Button { since: now } }
+            // Surprise removal: the devices are gone already.
+            Up | Button { .. } if !look.present || !look.link => { out.left = true; off(look.powered); Empty }
+            Up if look.button => { out.led = Some(LED_BLINK); Button { since: now } }
             Up => Up,
-            Button { .. } if !look.present => {
-                out.left = true;
-                out.led = Some(crate::pcie::control::LED_OFF);
-                Empty
-            }
-            Button { .. } if look.button => { out.led = Some(crate::pcie::control::LED_ON); Up }
-            Button { since } if now.saturating_sub(since) >= BUTTON_MS => {
-                out.left = true;
-                if pc { out.power = Some(false); }
-                out.led = Some(crate::pcie::control::LED_OFF);
-                Off
-            }
+            Button { .. } if look.button => { out.led = Some(LED_ON); Up }
+            Button { since } if now.saturating_sub(since) >= BUTTON_MS => { out.left = true; off(true); Off }
             s @ Button { .. } => s,
             Off if !look.present => Empty,
             // Pressed again with the card still in: bring it back.
