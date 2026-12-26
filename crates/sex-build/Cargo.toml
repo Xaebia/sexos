@@ -5,5 +5,14 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "Pure-Rust no_std SexOS self-build orchestrator core: weighted critical-path DAG scheduler with .rmeta pipelining, content-addressed Merkle CoW build cache, sexos_build_spec.toml + SXSX v1 hotswap parser, and SWAR 64-bit WRPKRU/XRSTOR safety scanner"
 
+[features]
+default = ["std"]
+std = []
+
 [lib]
 path = "src/lib.rs"
+
+[[bin]]
+name = "sex-neutralize"
+path = "src/bin/sex-neutralize.rs"
+required-features = ["std"]
