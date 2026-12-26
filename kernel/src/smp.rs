@@ -26,10 +26,12 @@ pub const PREEMPT_VECTOR: u8 = 0xF2;
 /// Files, Storage and the disk driver moved first; the hardware drivers that probe at
 /// boot (USB with its port resets, Bell with its codecs, ACPI with its AML, Cufflinks)
 /// follow, so on 3 or more cores they bring their devices up while core 0 paints the
-/// desktop instead of taking turns with it.
-const MOVED: [u64; 8] = [
+/// desktop instead of taking turns with it. The RTX's service is called several times
+/// a frame by every 3D program, which must not wait for Display's drawing.
+const MOVED: [u64; 9] = [
     13, 11, 8, 2,
     5, 10, sex_pdx::power::ACPI_SERVICE_PD as u64, sex_pdx::bt_hci::CUFFLINKS_PD as u64,
+    sex_pdx::nvidia_gpu::GPU_PD as u64,
 ];
 /// The core a domain's task belongs to.
 pub fn home_core(pd: u64) -> u32 { program_core(logical_home(pd)) }
