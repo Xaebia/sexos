@@ -23,6 +23,9 @@
 #[path = "../../../ports/mesa/service/nvk_platform.rs"]
 mod nvk_platform;
 
+mod bind_cache;
+mod smp_sched;
+
 use drag_vmm::memory::{self, Ram};
 use drag_vmm::vmm::Vcpu;
 use sex_crossdress::cell::Cell;
@@ -33,7 +36,7 @@ use sex_libc as _;
 use sex_std::sex_app::{Event, Window};
 use sex_std::sex_pdx::vm::{self, Exit, State};
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 const DEFAULT_CELL_MIB: usize = 64;
 /// Wine's DLLs, DXVK and its heaps want more.
@@ -97,6 +100,109 @@ impl Vcpu for KernelVcpu {
     fn set_state(&mut self, st: &State) -> Result<(), u64> { vm::set_state(self.vm, self.cpu, st) }
     fn inject(&mut self, vector: u8, kind: u32, error: Option<u32>) -> Result<(), u64> { vm::inject(self.vm, self.cpu, vector, kind, error) }
     fn fx_state(&mut self) -> Option<&mut [u8; 512]> { Some(&mut self.guest_fx.0) }
+}
+
+/// Currently executing guest thread ID and pending TLS/UI pin request observed by
+/// `WINDOW_CALLBACK` op 1 (message loop), so only that specific thread is pinned.
+static ACTIVE_GUEST_TID: AtomicU32 = AtomicU32::new(0);
+static PENDING_TLS_PIN_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Routes guest threads across one or more provisioned `KernelVcpu` handles using
+/// `smp_sched::SmpScheduler`. In default single-vCPU mode (`vcpus.len() == 1`), every
+/// call forwards directly to `vcpus[0]` with zero switching overhead.
+struct SmpVcpuRouter {
+    vcpus: Vec<KernelVcpu>,
+    sched: smp_sched::SmpScheduler,
+    active_idx: usize,
+    active_tid: u32,
+    main_teb: u64,
+    switches: u64,
+}
+
+impl SmpVcpuRouter {
+    fn new(vcpus: Vec<KernelVcpu>, sched: smp_sched::SmpScheduler, initial_idx: usize, main_tid: u32, main_teb: u64) -> Self {
+        ACTIVE_GUEST_TID.store(main_tid, Relaxed);
+        PENDING_TLS_PIN_TID.store(0, Relaxed);
+        Self { vcpus, sched, active_idx: initial_idx, active_tid: main_tid, main_teb, switches: 0 }
+    }
+
+    fn last_exit(&self) -> &Exit {
+        &self.vcpus[self.active_idx].last
+    }
+}
+
+impl Vcpu for SmpVcpuRouter {
+    fn run(&mut self, exit: &mut Exit, load_regs: bool) -> Result<(), u64> {
+        if self.vcpus.len() == 1 {
+            return self.vcpus[0].run(exit, load_regs);
+        }
+        let idx = self.active_idx;
+        if !self.sched.try_acquire_run(idx) {
+            return Err(vm::BUSY);
+        }
+        let _ = self.sched.set_thread_state(self.active_tid, smp_sched::ThreadExecState::Running);
+        let res = self.vcpus[idx].run(exit, load_regs);
+        let _ = self.sched.set_thread_state(self.active_tid, smp_sched::ThreadExecState::Ready);
+        self.sched.release_run(idx);
+        res
+    }
+
+    fn get_state(&mut self, st: &mut State) -> Result<(), u64> {
+        self.vcpus[self.active_idx].get_state(st)
+    }
+
+    fn set_state(&mut self, st: &State) -> Result<(), u64> {
+        if self.vcpus.len() > 1 {
+            // Pin only the specific thread observed calling WINDOW_CALLBACK op 1 (never
+            // unrelated PinKind::Free workers placed on vCPU 0).
+            let pin_tid = PENDING_TLS_PIN_TID.swap(0, Relaxed);
+            if pin_tid != 0 {
+                if let Some(entry) = self.sched.thread_entry(pin_tid) {
+                    if entry.pin == smp_sched::PinKind::Free {
+                        let _ = self.sched.pin_thread(pin_tid, smp_sched::PinKind::TlsBound);
+                    }
+                }
+            }
+            // Mark outgoing thread parked and run any periodic rebalance BEFORE resolving
+            // the incoming TEB's target vCPU so `active_idx` always matches post-rebalance affinity.
+            let _ = self.sched.set_thread_state(self.active_tid, smp_sched::ThreadExecState::Parked);
+            self.switches = self.switches.wrapping_add(1);
+            if self.switches % 4096 == 0 {
+                let _ = self.sched.rebalance();
+            }
+            // Segment 5 is GS; in Windows x64 / Crossdress cells, GS.base holds the thread's TEB.
+            let teb = st.segments[5].base;
+            let target = self.sched.resolve_teb_vcpu(teb, self.main_teb);
+            let next_tid = self.sched.tid_for_teb(teb).unwrap_or(self.active_tid);
+            if target != self.active_idx {
+                // `threads::schedule` swaps FXSAVE into `fx_state()` right before `set_state`;
+                // mirror that buffer onto the destination vCPU so FP/SSE state stays exact.
+                let fx_copy = self.vcpus[self.active_idx].guest_fx.0;
+                self.vcpus[target].guest_fx.0 = fx_copy;
+                let prev_idx = self.active_idx;
+                if let Some(token) = self.sched.park(prev_idx) {
+                    if self.sched.wake_epoch(prev_idx) != token {
+                        let _ = self.sched.wake(prev_idx);
+                    }
+                }
+                if self.sched.vcpu_state(target) == smp_sched::VcpuRunState::Parked {
+                    let _ = self.sched.wake(target);
+                }
+                self.active_idx = target;
+            }
+            self.active_tid = next_tid;
+            ACTIVE_GUEST_TID.store(next_tid, Relaxed);
+        }
+        self.vcpus[self.active_idx].set_state(st)
+    }
+
+    fn inject(&mut self, vector: u8, kind: u32, error: Option<u32>) -> Result<(), u64> {
+        self.vcpus[self.active_idx].inject(vector, kind, error)
+    }
+
+    fn fx_state(&mut self) -> Option<&mut [u8; 512]> {
+        self.vcpus[self.active_idx].fx_state()
+    }
 }
 
 /// Frames the driver presented into the window.
@@ -333,9 +439,95 @@ impl Platform for Nvk {
     }
 }
 
-struct Program { machine: u64, bridge: Bridge, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, swap: (u64, u64, u64), waits: (u64, u64), fine: Option<(u64, std::time::Instant)>, lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
+struct Program { machine: u64, bridge: Bridge, bind_cache: bind_cache::BindCache, nvk: Nvk, line: Vec<u8>, given: u64, given_to: u64, cost: Cost, swap: (u64, u64, u64), waits: (u64, u64), fine: Option<(u64, std::time::Instant)>, lend_error: Option<u64>, t0: u64, sound: Option<sex_std::sex_app::sound::Sound>, sound_rate: u32, sound_dropped: u64 }
 
 impl Program {
+    fn flush_dirty_binds(&mut self, cell: &mut Cell) {
+        let bridge = &mut self.bridge;
+        let nvk = &mut self.nvk;
+        self.bind_cache.flush_dirty_with(|op| {
+            bridge.counters.batched += 1;
+            let refused_before = bridge.counters.refused;
+            let r = bridge.call(&mut CellMem(cell), nvk, op.cmd_index, op.slots_va);
+            (r, bridge.counters.refused != refused_before)
+        });
+    }
+
+    fn dispatch_vulkan(&mut self, cell: &mut Cell, index: u64, slots_va: u64, batch_va: u64, words: u64) -> u64 {
+        if !self.bind_cache.is_enabled() {
+            return self.bridge.call_batched(&mut CellMem(cell), &mut self.nvk, index, slots_va, batch_va, words);
+        }
+        let mut at = 0u64;
+        while at + 2 <= words && words <= sex_crossdress_vk::BATCH_WORDS_MAX {
+            let mut head = [0u8; 16];
+            if cell.read_user(batch_va + at * 8, &mut head).is_none() {
+                self.bridge.counters.refused += 1;
+                break;
+            }
+            let first = u64::from_le_bytes(head[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(head[8..].try_into().unwrap());
+            if len < 2 + (first >> 32) || at.checked_add(len).is_none_or(|end| end > words) {
+                self.bridge.counters.refused += 1;
+                break;
+            }
+            let entry_idx = first & 0xFFFF_FFFF;
+            let entry_slots_va = batch_va + (at + 2) * 8;
+            let entry_name = command_name(entry_idx);
+            if !bind_cache::BindCache::is_stageable_cmd(entry_name) {
+                self.flush_dirty_binds(cell);
+            }
+            let decision = self.bind_cache.inspect_call(entry_name, entry_slots_va, true, &mut |va, dst| {
+                cell.read_user(va, dst).is_some()
+            });
+            match decision {
+                bind_cache::Decision::HitReturnZero => {
+                    self.bridge.counters.calls += 1;
+                    self.bridge.counters.batched += 1;
+                }
+                bind_cache::Decision::Dispatch(Some(commit)) => {
+                    if let Some(key) = bind_cache::BindCache::dirty_key_of(commit) {
+                        let op = bind_cache::DirtyBindOp { key, cmd_index: entry_idx, slots_va: entry_slots_va, commit };
+                        if !self.bind_cache.stage_dirty(op) {
+                            self.flush_dirty_binds(cell);
+                            let _ = self.bind_cache.stage_dirty(op);
+                        }
+                    } else {
+                        self.flush_dirty_binds(cell);
+                        self.bridge.counters.batched += 1;
+                        let refused_before = self.bridge.counters.refused;
+                        let r = self.bridge.call(&mut CellMem(cell), &mut self.nvk, entry_idx, entry_slots_va);
+                        self.bind_cache.commit(Some(commit), r, self.bridge.counters.refused != refused_before);
+                    }
+                }
+                bind_cache::Decision::Dispatch(None) => {
+                    self.flush_dirty_binds(cell);
+                    self.bridge.counters.batched += 1;
+                    let _ = self.bridge.call(&mut CellMem(cell), &mut self.nvk, entry_idx, entry_slots_va);
+                }
+            }
+            at += len;
+        }
+        self.flush_dirty_binds(cell);
+        if index == sex_crossdress_vk::FLUSH {
+            return 0;
+        }
+        let name = command_name(index);
+        match self.bind_cache.inspect_call(name, slots_va, false, &mut |va, dst| {
+            cell.read_user(va, dst).is_some()
+        }) {
+            bind_cache::Decision::HitReturnZero => {
+                self.bridge.counters.calls += 1;
+                0
+            }
+            bind_cache::Decision::Dispatch(pending) => {
+                let refused_before = self.bridge.counters.refused;
+                let r = self.bridge.call(&mut CellMem(cell), &mut self.nvk, index, slots_va);
+                self.bind_cache.commit(pending, r, self.bridge.counters.refused != refused_before);
+                r
+            }
+        }
+    }
+
     fn finish_line(&mut self) {
         let line = core::mem::take(&mut self.line);
         log(&format!("[crossdress.vk.out] {}", String::from_utf8_lossy(&line)));
@@ -482,6 +674,8 @@ impl Host for Program {
                 // The next input message.
                 1 => {
                     HAS_MESSAGE_LOOP.store(1, Relaxed);
+                    let cur_tid = ACTIVE_GUEST_TID.load(Relaxed);
+                    if cur_tid != 0 { PENDING_TLS_PIN_TID.store(cur_tid, Relaxed); }
                     take_window_events(window);
                     let Some((message, wparam, lparam)) = INPUT.lock().ok().and_then(|mut q| q.pop_front()) else { return 0 };
                     let mut m = [0u8; 24];
@@ -510,7 +704,7 @@ impl Host for Program {
         if loud { log(&format!("[crossdress.vk.call] n={n} {} slots={:#x}", command_name(args[0]), args[1])); }
         self.bridge.now_ms = sex_std::sex_pdx::get_ticks().saturating_sub(self.t0);
         let began = std::time::Instant::now();
-        let r = self.bridge.call_batched(&mut CellMem(cell), &mut self.nvk, args[0], args[1], args[2], args[3]);
+        let r = self.dispatch_vulkan(cell, args[0], args[1], args[2], args[3]);
         self.give(cell);
         self.cost.add(args[0], began.elapsed().as_micros() as u64);
         // Why a program builds its swap chain anew: what the last acquire and present
@@ -645,7 +839,7 @@ fn save_game(game: &Game, nt: &sex_crossdress::nt::NtState) {
 }
 
 /// `args`: the program's command line after its name; `env`: more environment variables.
-fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>, args: &str, env: &[(&str, &str)], winver: Option<&str>, cell_mib: usize, window: *mut Window) -> Result<bool, String> {
+fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>, args: &str, env: &[(&str, &str)], winver: Option<&str>, cell_mib: usize, smp_cfg: smp_sched::SmpConfig, window: *mut Window) -> Result<bool, String> {
     stage(1);
     let ram = Ram::new(cell_mib << 20).ok_or("no memory for the cell")?;
     let mut proc = match wine {
@@ -672,7 +866,8 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), fine: None, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, bind_cache: bind_cache::BindCache::from_env(), nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), fine: None, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
+    let mut smp_summary: Option<smp_sched::SmpStats> = None;
     let result = (|| {
         stage(3);
         let pages = proc.cell.ram.len() / memory::PAGE;
@@ -680,18 +875,29 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
             lend_pages(machine, proc.cell.ram.host_address() + first * memory::PAGE, first * memory::PAGE, n, vm::READ | vm::WRITE | vm::EXEC).map_err(|s| format!("lend status={s}"))?;
         }
         stage(4);
-        let cpu = vm::vcpu_create(machine).map_err(|s| format!("vcpu status={s}"))?;
+        let sched = smp_sched::SmpScheduler::new(smp_cfg);
+        let prov = sched.provision_vcpus(|| vm::vcpu_create(machine)).map_err(|s| format!("vcpu status={s}"))?;
+        let main_pin = sched.config().main_pin();
+        let initial_idx = sched.register_thread(sex_crossdress::process::THREAD_ID, sex_crossdress::process::TEB_VA, main_pin).unwrap_or(0);
+        let cpu = prov.vcpu_ids[initial_idx];
         vm::set_state(machine, cpu, &proc.initial_state()).map_err(|s| format!("set_regs status={s}"))?;
-        let mut vcpu = KernelVcpu::new(machine, cpu);
-        log(&format!("[crossdress.vk.run] vm={machine} cpu={cpu} pages={pages} wine={}", wine.is_some() as u8));
+        let vcpus: Vec<KernelVcpu> = prov.vcpu_ids.iter().map(|&id| KernelVcpu::new(machine, id)).collect();
+        let mut router = SmpVcpuRouter::new(vcpus, sched, initial_idx, sex_crossdress::process::THREAD_ID, sex_crossdress::process::TEB_VA);
+        if smp_cfg.enabled || prov.active > 1 {
+            log(&format!("[crossdress.vk.smp] requested={} active={} fallback={} err={:?}",
+                prov.requested, prov.active, prov.cooperative_fallback as u8, prov.last_error));
+        }
+        log(&format!("[crossdress.vk.run] vm={machine} cpu={cpu} vcpus={} pages={pages} wine={}", prov.active, wine.is_some() as u8));
         stage(5);
         // With Wine in the cell its own loader starts the program (and loads DXVK).
-        let stop = if wine.is_some() { sex_crossdress::wine::run(&mut proc, &mut vcpu, &mut p) } else { proc.run(&mut vcpu, &mut p) };
+        let stop = if wine.is_some() { sex_crossdress::wine::run(&mut proc, &mut router, &mut p) } else { proc.run(&mut router, &mut p) };
         if let Stop::Unexpected { reason, rip } = &stop {
-            let e = &vcpu.last;
+            let e = router.last_exit();
             log(&format!("[crossdress.vk.exit] reason={reason:#x} rip={rip:#x} len={} qualification={:#x} port={:#x} io_size={} io_flags={:#x} rax={:#x} rcx={:#x} rdx={:#x} rsp={:#x} info={:#x} interruption={:#x} linear={:#x}",
                 e.instruction_len, e.qualification, e.port, e.io_size, e.io_flags, e.regs.rax, e.regs.rcx, e.regs.rdx, e.regs.rsp, e.instruction_info, e.interruption_info, e.guest_linear));
         }
+        let _ = router.sched.unregister_thread(sex_crossdress::process::THREAD_ID);
+        smp_summary = Some(router.sched.stats());
         Ok::<Stop, String>(stop)
     })();
     // The VM goes before the bridge: its loans of driver memory end with it.
@@ -701,6 +907,16 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     if !p.line.is_empty() { p.finish_line(); }
     let (why, code) = stop_line(&stop);
     let (c, v) = (proc.counters, p.bridge.counters);
+    let bc = p.bind_cache.stats();
+    log(&format!("[crossdress.vk.bindcache] enabled={} lookups={} hits={} misses={} elided_batched={} invalidations={} evictions={} dirty_flushes={} dirty_coalesced={} epoch={} pending={}",
+        p.bind_cache.is_enabled() as u8, bc.lookups, bc.hits, bc.misses, bc.elided_batched, bc.invalidations, bc.evictions, bc.dirty_flushes, bc.dirty_coalesced, p.bind_cache.epoch(), p.bind_cache.pending_dirty_len()));
+    p.bind_cache.invalidate_all();
+    if let Some(s) = smp_summary {
+        if s.enabled || s.active_vcpus > 1 {
+            log(&format!("[crossdress.vk.smp.stop] requested={} active={} fallback={} slices={} parks={} wakes={} migrations={} loads={:?}",
+                s.requested_vcpus, s.active_vcpus, s.cooperative_fallback as u8, s.total_slices, s.total_parks, s.total_wakes, s.migrations, s.per_vcpu_loads));
+        }
+    }
     log(&format!("[crossdress.vk.stop] reason={why} code={code:#x} exits={} calls={} syscalls={} threads={} switches={} vk_calls={} refused={} copied={} nulled={} lent={} frames={} ms={}",
         c.exits, c.calls, c.syscalls, proc.threads.len(), c.switches, v.calls, v.refused, v.copied, v.nulled, p.given, FRAMES.load(Relaxed), sex_std::sex_pdx::get_ticks().saturating_sub(p.t0)));
     if let Some(g) = game { save_game(g, &proc.nt); }
@@ -738,6 +954,8 @@ fn main() {
     let mut game_dir: Option<String> = None;
     let (mut env_list, mut args): (Vec<String>, String) = (Vec::new(), String::new());
     let mut winver: Option<String> = None;
+    let mut cli_smp = false;
+    let mut cli_vcpus: Option<usize> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -749,11 +967,14 @@ fn main() {
             // An environment variable for the Windows program: --env NAME=value.
             "--env" => if let Some(v) = it.next() { env_list.push(v); },
             "--winver" => winver = it.next(),
+            "--smp" => cli_smp = true,
+            "--vcpus" => cli_vcpus = it.next().and_then(|v| v.parse().ok()),
             // The first plain word is the program, the rest are its own arguments.
             _ if path.is_some() => { if !args.is_empty() { args.push(' '); } args.push_str(&a); }
             _ => path = Some(a),
         }
     }
+    let smp_cfg = smp_sched::SmpConfig::from_env().with_cli(cli_smp, cli_vcpus);
     // A game gets more than a small Windows program (DevilutionX needs about 1 GiB).
     if cell_mib == 0 { cell_mib = if game_dir.is_some() { GAME_CELL_MIB } else if wine_dir.is_some() { WINE_CELL_MIB } else { DEFAULT_CELL_MIB }; }
     sex_std::name_window(b"Crossdress");
@@ -812,7 +1033,7 @@ fn main() {
     };
     let window: *mut Window = sex_std::window();
     let env: Vec<(&str, &str)> = env_list.iter().filter_map(|v| v.split_once('=')).collect();
-    match run(exe, &exe_name, wine.as_ref(), game.as_ref(), &args, &env, winver.as_deref(), cell_mib, window) {
+    match run(exe, &exe_name, wine.as_ref(), game.as_ref(), &args, &env, winver.as_deref(), cell_mib, smp_cfg, window) {
         Ok(true) => std::process::exit(0),
         Ok(false) => std::process::exit(1),
         Err(e) => { log(&format!("[crossdress.vk.error] {e}")); std::process::exit(2); }
