@@ -1,0 +1,2 @@
+name = "POWER_CPU_CAP"
+note = "CPU package power cap in watts, 0 = off (default)"

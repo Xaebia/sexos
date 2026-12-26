@@ -60,11 +60,14 @@ def main():
   do('pkg allow chello network',r'\[files\.pkg\.consent\] program=chello answered=1 allowed=1\n')
   m,s=do(f'run chello net 10.0.2.2 {pg.ECHO_PORT}',r'\[spindle\.pkg\.note\] program=chello asked=1 answered=1 allowed=1\n')
   out['allowed_checks']=checks(23,s)
-  # Settings: first-start setup, then Privacy: five pages back from the first
-  # (Bluetooth, Language & Region, then Updates and Storage, the information pages, come after it).
+  # Settings: first-start setup, then Privacy: some pages back from the first (Power & cooling,
+  # Bluetooth, Language & Region, Updates and Storage come after it). Page Up one page at a
+  # time until Privacy asks for its grants, so a new page in between doesn't break this.
   s=len(t());type_line('run tatami');first_start(g,q,t,s);g['wait'](r'\[settings\.open\] generation=\d+',s,120);time.sleep(1)
   s=len(t())
-  for _ in range(5):q.key('pgup');time.sleep(.3)
+  for _ in range(12):
+   q.key('pgup');time.sleep(3)
+   if re.search(r'\[files\.pkg\.settings\] op=15 arg=\n',t()[s:]):break
   g['wait'](r'\[files\.pkg\.settings\] op=15 arg=\n',s,30)
   g['wait'](r'\[settings\.grants\] status=0 rows=1\n',s,30)
   # Two first-run settings and the crash-report opt-in, then chello's network row; Left takes it away.

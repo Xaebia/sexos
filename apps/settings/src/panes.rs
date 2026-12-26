@@ -184,6 +184,10 @@ pub const POWER: &[Group] = &[
         row(id::DIM_AFTER, "Dim the screen after", "", Ctl::Slider("", "", Fmt::Minutes)),
         row(id::BLANK_AFTER, "Turn the screen off after", "", Ctl::Slider("", "", Fmt::Minutes)),
     ] },
+    Group { title: "Cooling", note: "", rows: &[
+        row(id::POWER_FANS, "Fans", "Auto is this laptop's own choice (always on, aiming for 70 °C on Alienware). Low to High never stop", Ctl::Menu),
+        row(id::POWER_CPU_CAP, "CPU power limit", "Off unless you set it. A limit in watts keeps long loads cooler and slower; the fans stay on", Ctl::Slider("Off", "90 W", Fmt::Level)),
+    ] },
 ];
 
 pub const DATE_TIME: &[Group] = &[

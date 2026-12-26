@@ -904,6 +904,7 @@ fn dispatch(line: &[u8], sb: &mut Scrollback, hist: &mut History, ev: &mut Event
         b"powercut"=>{if args!=b"yes"{sb.push(b"powercut yes: cuts the power now, nothing is flushed (unsaved work is lost)");}else{sex_pdx::serial_record!("[spindle.powercut] go=1");let e=sex_pdx::power::cut();sex_pdx::serial_record!("[spindle.powercut] ok=0 status={:#x}",e);sb.push(b"powercut: not allowed");}true},
         b"profile"=>{power_command::profile_command(args,sb);true},
         b"fan"|b"fans"=>{power_command::fan_command(args,sb);true},
+        b"cpucap"=>{power_command::cpucap_command(args,sb);true},
         b"gpu"=>{power_command::gpu_command(args,sb);true},
         b"record"=>{unsafe{record_command::RECORD.start(args,sb);}true},
         b"record-stop"=>{unsafe{record_command::RECORD.stop(args,sb);}true},
