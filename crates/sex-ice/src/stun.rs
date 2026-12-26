@@ -10,6 +10,10 @@ use sha1::Sha1;
 
 pub const MAGIC: u32 = 0x2112_A442;
 pub const HEADER: usize = 20;
+/// Maximum attributes accepted in a single STUN message.
+pub const MAX_ATTRIBUTES: usize = 64;
+/// Maximum buffered bytes in a TURN TCP/TLS stream `Framer` (256 KiB).
+pub const MAX_FRAMER_BUF: usize = 256 * 1024;
 
 pub mod method {
     pub const BINDING: u16 = 0x001;
@@ -70,9 +74,13 @@ pub enum Class { Request, Indication, Success, Error }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Short, NotStun, BadLength, BadAttribute }
 
-/// A first look: two zero bits, the magic cookie, a length that fits.
+/// A first look: two zero bits, the magic cookie, a 4-byte-aligned length that fits.
 pub fn is_stun(b: &[u8]) -> bool {
-    b.len() >= HEADER && b[0] & 0xC0 == 0 && b[4..8] == MAGIC.to_be_bytes()
+    if b.len() < HEADER || b[0] & 0xC0 != 0 || b[4..8] != MAGIC.to_be_bytes() {
+        return false;
+    }
+    let len = u16::from_be_bytes([b[2], b[3]]) as usize;
+    len % 4 == 0 && HEADER + len <= b.len()
 }
 
 /// The 16-byte long-term key: MD5(username ":" realm ":" password) (RFC 8489 9.2.2).
@@ -127,8 +135,14 @@ impl Message {
     pub fn get(&self, t: u16) -> Option<&[u8]> { self.attributes.iter().find(|a| a.0 == t).map(|a| a.1.as_slice()) }
     pub fn has(&self, t: u16) -> bool { self.get(t).is_some() }
     pub fn get_str(&self, t: u16) -> Option<&str> { core::str::from_utf8(self.get(t)?).ok() }
-    pub fn get_u32(&self, t: u16) -> Option<u32> { Some(u32::from_be_bytes(self.get(t)?.get(..4)?.try_into().ok()?)) }
-    pub fn get_u64(&self, t: u16) -> Option<u64> { Some(u64::from_be_bytes(self.get(t)?.get(..8)?.try_into().ok()?)) }
+    pub fn get_u32(&self, t: u16) -> Option<u32> {
+        let v = self.get(t)?;
+        (v.len() == 4).then(|| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+    }
+    pub fn get_u64(&self, t: u16) -> Option<u64> {
+        let v = self.get(t)?;
+        (v.len() == 8).then(|| u64::from_be_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]))
+    }
     pub fn xor_address(&self, t: u16) -> Option<SocketAddr> { self.unxor(self.get(t)?) }
     pub fn address(&self, t: u16) -> Option<SocketAddr> { plain_address(self.get(t)?) }
     /// The XOR-MAPPED-ADDRESS, or the old MAPPED-ADDRESS from a RFC 3489 server.
@@ -136,7 +150,10 @@ impl Message {
     pub fn error_code(&self) -> Option<(u16, String)> {
         let v = self.get(attr::ERROR_CODE)?;
         if v.len() < 4 { return None; }
-        let code = (v[2] & 7) as u16 * 100 + v[3] as u16;
+        let class = (v[2] & 7) as u16;
+        let number = v[3] as u16;
+        if !(3..=6).contains(&class) || number > 99 { return None; }
+        let code = class * 100 + number;
         Some((code, String::from_utf8_lossy(&v[4..]).into()))
     }
 
@@ -155,13 +172,14 @@ impl Message {
         v
     }
     fn unxor(&self, v: &[u8]) -> Option<SocketAddr> {
-        let mut v: Vec<u8> = v.into();
-        if v.len() < 8 { return None; }
-        let port = u16::from_be_bytes([v[2], v[3]]) ^ (MAGIC >> 16) as u16;
-        v[2..4].copy_from_slice(&port.to_be_bytes());
+        if v.len() != 8 && v.len() != 20 { return None; }
+        let mut out = [0u8; 20];
+        out[..v.len()].copy_from_slice(v);
+        let port = u16::from_be_bytes([out[2], out[3]]) ^ (MAGIC >> 16) as u16;
+        out[2..4].copy_from_slice(&port.to_be_bytes());
         let mask = self.mask();
-        for (i, b) in v[4..].iter_mut().enumerate().take(16) { *b ^= mask[i]; }
-        plain_address(&v)
+        for (i, b) in out[4..v.len()].iter_mut().enumerate() { *b ^= mask[i]; }
+        plain_address(&out[..v.len()])
     }
     fn mask(&self) -> [u8; 16] {
         let mut m = [0; 16];
@@ -170,11 +188,20 @@ impl Message {
         m
     }
 
-    /// The wire form. With `integrity`, a MESSAGE-INTEGRITY (HMAC-SHA1) under that key
-    /// (the password for ICE, the long-term key for TURN); with `fingerprint`, a
-    /// FINGERPRINT last.
-    pub fn encode(&self, integrity: Option<&[u8]>, fingerprint: bool) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128);
+    /// Checked wire encoder: rejects attributes or total body exceeding STUN's 16-bit length.
+    pub fn try_encode(&self, integrity: Option<&[u8]>, fingerprint: bool) -> Result<Vec<u8>, Error> {
+        let mut body_len: usize = 0;
+        for (t, v) in &self.attributes {
+            if *t == attr::MESSAGE_INTEGRITY || *t == attr::FINGERPRINT { continue; }
+            if v.len() > u16::MAX as usize { return Err(Error::BadLength); }
+            let padded = (v.len() + 3) & !3;
+            body_len = body_len.checked_add(4 + padded).ok_or(Error::BadLength)?;
+        }
+        if integrity.is_some() { body_len = body_len.checked_add(24).ok_or(Error::BadLength)?; }
+        if fingerprint { body_len = body_len.checked_add(8).ok_or(Error::BadLength)?; }
+        if body_len > u16::MAX as usize { return Err(Error::BadLength); }
+
+        let mut out = Vec::with_capacity(HEADER + body_len);
         out.extend_from_slice(&self.type_word().to_be_bytes());
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(&MAGIC.to_be_bytes());
@@ -205,30 +232,54 @@ impl Message {
             out.extend_from_slice(&crc.to_be_bytes());
         }
         set_len(&mut out, 0);
-        out
+        Ok(out)
+    }
+
+    /// The wire form. With `integrity`, a MESSAGE-INTEGRITY (HMAC-SHA1) under that key
+    /// (the password for ICE, the long-term key for TURN); with `fingerprint`, a
+    /// FINGERPRINT last.
+    pub fn encode(&self, integrity: Option<&[u8]>, fingerprint: bool) -> Vec<u8> {
+        self.try_encode(integrity, fingerprint).expect("STUN message exceeds 65535-byte RFC 8489 limit")
     }
 
     /// Reads a message. Attributes after MESSAGE-INTEGRITY other than FINGERPRINT are
     /// dropped, as RFC 8489 says.
     pub fn decode(b: &[u8]) -> Result<Message, Error> {
         if b.len() < HEADER { return Err(Error::Short); }
-        if !is_stun(b) { return Err(Error::NotStun); }
+        if b[0] & 0xC0 != 0 || b[4..8] != MAGIC.to_be_bytes() { return Err(Error::NotStun); }
         let len = u16::from_be_bytes([b[2], b[3]]) as usize;
-        if len % 4 != 0 || HEADER + len > b.len() { return Err(Error::BadLength); }
-        let b = &b[..HEADER + len];
+        if len % 4 != 0 || HEADER + len != b.len() { return Err(Error::BadLength); }
         let t = u16::from_be_bytes([b[0], b[1]]);
         let method = (t & 0xF) | (t >> 1 & 0x70) | (t >> 2 & 0xF80);
         let class = match (t >> 4 & 1) | (t >> 7 & 2) { 0 => Class::Request, 1 => Class::Indication, 2 => Class::Success, _ => Class::Error };
         let mut m = Message { class, method, transaction: b[8..20].try_into().unwrap(), attributes: Vec::new() };
         let mut i = HEADER;
         let mut after_integrity = false;
-        while i + 4 <= b.len() {
+        let mut saw_fingerprint = false;
+        while i < b.len() {
+            if saw_fingerprint || i + 4 > b.len() || m.attributes.len() >= MAX_ATTRIBUTES {
+                return Err(Error::BadAttribute);
+            }
             let at = u16::from_be_bytes([b[i], b[i + 1]]);
             let al = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
-            let v = b.get(i + 4..i + 4 + al).ok_or(Error::BadAttribute)?;
-            if !after_integrity || at == attr::FINGERPRINT { m.attributes.push((at, v.into())); }
-            if at == attr::MESSAGE_INTEGRITY { after_integrity = true; }
-            i += 4 + (al + 3) / 4 * 4;
+            let val_start = i + 4;
+            let val_end = val_start.checked_add(al).ok_or(Error::BadAttribute)?;
+            let padded = (al + 3) & !3;
+            let next = val_start.checked_add(padded).ok_or(Error::BadAttribute)?;
+            if next > b.len() { return Err(Error::BadAttribute); }
+            let v = &b[val_start..val_end];
+            if at == attr::MESSAGE_INTEGRITY {
+                if after_integrity || al != 20 { return Err(Error::BadAttribute); }
+                m.attributes.push((at, v.into()));
+                after_integrity = true;
+            } else if at == attr::FINGERPRINT {
+                if al != 4 || next != b.len() { return Err(Error::BadAttribute); }
+                m.attributes.push((at, v.into()));
+                saw_fingerprint = true;
+            } else if !after_integrity {
+                m.attributes.push((at, v.into()));
+            }
+            i = next;
         }
         Ok(m)
     }
@@ -243,43 +294,55 @@ impl Message {
     }
 }
 
-/// True when the raw message's MESSAGE-INTEGRITY matches under `key`.
+/// True when the raw message's MESSAGE-INTEGRITY matches under `key` (constant-time).
 pub fn check_integrity(raw: &[u8], key: &[u8]) -> bool {
-    match find(raw, attr::MESSAGE_INTEGRITY) {
-        Some((at, v)) if v.len() == 20 => {
-            let mut head = [0u8; HEADER];
-            head.copy_from_slice(&raw[..HEADER]);
-            head[2..4].copy_from_slice(&((at + 24 - HEADER) as u16).to_be_bytes());
-            let mac = hmac_sha1(key, &[&head, &raw[HEADER..at]]);
-            // Constant time, as a check of a secret should be.
-            mac.iter().zip(v).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
-        }
-        _ => false,
-    }
-}
-
-/// None when there is no FINGERPRINT; else whether it matches.
-pub fn check_fingerprint(raw: &[u8]) -> Option<bool> {
-    let (at, v) = find(raw, attr::FINGERPRINT)?;
-    if v.len() != 4 { return Some(false); }
+    let Some((at, v, _end)) = find(raw, attr::MESSAGE_INTEGRITY) else { return false };
+    if v.len() != 20 { return false; }
+    let Some(mi_len) = at.checked_add(24).and_then(|x| x.checked_sub(HEADER)).and_then(|x| u16::try_from(x).ok()) else {
+        return false;
+    };
     let mut head = [0u8; HEADER];
     head.copy_from_slice(&raw[..HEADER]);
-    head[2..4].copy_from_slice(&((at + 8 - HEADER) as u16).to_be_bytes());
+    head[2..4].copy_from_slice(&mi_len.to_be_bytes());
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key).expect("HMAC takes any key");
+    mac.update(&head);
+    mac.update(&raw[HEADER..at]);
+    mac.verify_slice(v).is_ok()
+}
+
+/// None when there is no FINGERPRINT; else whether it is the final attribute and matches.
+pub fn check_fingerprint(raw: &[u8]) -> Option<bool> {
+    let (at, v, end) = find(raw, attr::FINGERPRINT)?;
+    if v.len() != 4 || at.checked_add(8) != Some(end) { return Some(false); }
+    let Some(fp_len) = at.checked_add(8).and_then(|x| x.checked_sub(HEADER)).and_then(|x| u16::try_from(x).ok()) else {
+        return Some(false);
+    };
+    let mut head = [0u8; HEADER];
+    head.copy_from_slice(&raw[..HEADER]);
+    head[2..4].copy_from_slice(&fp_len.to_be_bytes());
     let crc = crc32(&[&head, &raw[HEADER..at]]) ^ 0x5354_554E;
     Some(crc.to_be_bytes() == v[..4])
 }
 
-/// The offset and value of the first attribute of type `t`.
-fn find(raw: &[u8], t: u16) -> Option<(usize, &[u8])> {
-    if raw.len() < HEADER { return None; }
-    let end = (HEADER + u16::from_be_bytes([raw[2], raw[3]]) as usize).min(raw.len());
+/// The offset, value, and exact message end of the first attribute of type `t`.
+fn find(raw: &[u8], t: u16) -> Option<(usize, &[u8], usize)> {
+    if raw.len() < HEADER || raw[0] & 0xC0 != 0 || raw[4..8] != MAGIC.to_be_bytes() { return None; }
+    let len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+    if len % 4 != 0 || HEADER + len != raw.len() { return None; }
+    let end = HEADER + len;
+    let msg = &raw[..end];
     let mut i = HEADER;
-    while i + 4 <= end {
-        let at = u16::from_be_bytes([raw[i], raw[i + 1]]);
-        let al = u16::from_be_bytes([raw[i + 2], raw[i + 3]]) as usize;
-        let v = raw.get(i + 4..i + 4 + al)?;
-        if at == t { return Some((i, v)); }
-        i += 4 + (al + 3) / 4 * 4;
+    while i < end {
+        if i + 4 > end { return None; }
+        let at = u16::from_be_bytes([msg[i], msg[i + 1]]);
+        let al = u16::from_be_bytes([msg[i + 2], msg[i + 3]]) as usize;
+        let val_start = i + 4;
+        let val_end = val_start.checked_add(al)?;
+        let padded = (al + 3) & !3;
+        let next = val_start.checked_add(padded)?;
+        if next > end { return None; }
+        if at == t { return Some((i, &msg[val_start..val_end], end)); }
+        i = next;
     }
     None
 }
@@ -296,28 +359,39 @@ fn address_bytes(a: SocketAddr) -> Vec<u8> {
 fn plain_address(v: &[u8]) -> Option<SocketAddr> {
     let port = u16::from_be_bytes([*v.get(2)?, *v.get(3)?]);
     match v[1] {
-        1 => Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(v.get(4..8)?).ok()?)), port)),
-        2 => Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(v.get(4..20)?).ok()?)), port)),
+        1 if v.len() == 8 => Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&v[4..8]).ok()?)), port)),
+        2 if v.len() == 20 => Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&v[4..20]).ok()?)), port)),
         _ => None,
     }
 }
 
-/// TURN ChannelData (RFC 8656 12.4): the channel, then the length, then the data. Over
-/// TCP and TLS it is padded to four bytes.
-pub fn channel_data(channel: u16, data: &[u8], pad: bool) -> Vec<u8> {
+/// Checked TURN ChannelData encoder (RFC 8656 12.4).
+pub fn try_channel_data(channel: u16, data: &[u8], pad: bool) -> Option<Vec<u8>> {
+    if !(0x4000..=0x7FFF).contains(&channel) || data.len() > u16::MAX as usize {
+        return None;
+    }
     let mut v = Vec::with_capacity(4 + data.len() + 3);
     v.extend_from_slice(&channel.to_be_bytes());
     v.extend_from_slice(&(data.len() as u16).to_be_bytes());
     v.extend_from_slice(data);
     if pad { while v.len() % 4 != 0 { v.push(0); } }
-    v
+    Some(v)
+}
+
+/// TURN ChannelData (RFC 8656 12.4): the channel, then the length, then the data. Over
+/// TCP and TLS it is padded to four bytes.
+pub fn channel_data(channel: u16, data: &[u8], pad: bool) -> Vec<u8> {
+    try_channel_data(channel, data, pad).expect("invalid TURN ChannelData channel or length")
 }
 pub fn is_channel_data(b: &[u8]) -> bool { b.len() >= 4 && (0x40..=0x4F).contains(&b[0]) }
 /// The channel and data of a ChannelData message.
 pub fn read_channel_data(b: &[u8]) -> Option<(u16, &[u8])> {
     if !is_channel_data(b) { return None; }
     let n = u16::from_be_bytes([b[2], b[3]]) as usize;
-    Some((u16::from_be_bytes([b[0], b[1]]), b.get(4..4 + n)?))
+    let end = 4usize.checked_add(n)?;
+    let max_padded = (end + 3) & !3;
+    if b.len() < end || b.len() > max_padded { return None; }
+    Some((u16::from_be_bytes([b[0], b[1]]), &b[4..end]))
 }
 
 /// Cuts a TCP or TLS byte stream to a TURN server into whole STUN and ChannelData
@@ -325,13 +399,25 @@ pub fn read_channel_data(b: &[u8]) -> Option<(u16, &[u8])> {
 #[derive(Default, Debug)]
 pub struct Framer { buf: Vec<u8> }
 impl Framer {
-    pub fn push(&mut self, bytes: &[u8]) { self.buf.extend_from_slice(bytes); }
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.buf.len().saturating_add(bytes.len()) > MAX_FRAMER_BUF {
+            self.buf.clear();
+            return;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
     /// The next whole message, if the stream holds one.
     pub fn next(&mut self) -> Option<Vec<u8>> {
         if self.buf.len() < 4 { return None; }
         let n = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
         let (take, keep) = match self.buf[0] >> 6 {
-            0 => (HEADER + n, HEADER + n),
+            0 => {
+                if n % 4 != 0 || (self.buf.len() >= 8 && self.buf[4..8] != MAGIC.to_be_bytes()) {
+                    self.buf.clear();
+                    return None;
+                }
+                (HEADER + n, HEADER + n)
+            }
             1 => ((4 + n + 3) / 4 * 4, 4 + n),
             // Not a TURN stream: drop it rather than read garbage forever.
             _ => { self.buf.clear(); return None; }

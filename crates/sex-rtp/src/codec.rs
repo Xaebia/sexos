@@ -201,12 +201,17 @@ pub fn vp9_descriptor(p: &[u8]) -> Option<(usize, bool, bool, bool)> {
         n += if f { 1 } else { 2 };
     }
     if f && pb {
-        // Flexible mode reference indices.
+        // Flexible mode reference indices (RFC 9628 4.2: at most 3 P_DIFF octets).
+        let mut refs = 0usize;
         loop {
             let r = *p.get(n)?;
             n += 1;
+            refs += 1;
             if r & 1 == 0 {
                 break;
+            }
+            if refs >= 3 {
+                return None;
             }
         }
     }
@@ -326,7 +331,7 @@ impl Packetizer for H264 {
             stap.clear();
         };
         for nal in nals {
-            if nal.len() <= mtu.min(u16::MAX as usize) {
+            if nal.len() == 1 || nal.len() <= mtu.min(u16::MAX as usize) {
                 let size = 1 + stap.iter().map(|n| 2 + n.len()).sum::<usize>() + 2 + nal.len();
                 if size > mtu {
                     flush(&mut stap, &mut out);
@@ -410,6 +415,11 @@ impl Depacketizer for H264 {
             }
             28 if p.len() >= 2 => {
                 let (s, e) = (p[1] & 0x80 != 0, p[1] & 0x40 != 0);
+                // RFC 6184 5.8: S and E bits MUST NOT both be set in the same FU-A header.
+                if s && e {
+                    self.fu = None;
+                    return None;
+                }
                 let frag = &p[2..];
                 if s {
                     if 5usize.saturating_add(frag.len()) > MAX_FRAME_BYTES.saturating_sub(self.buf.len()) {
@@ -421,6 +431,10 @@ impl Depacketizer for H264 {
                     v.extend_from_slice(frag);
                     self.fu = Some(v);
                 } else if let Some(v) = self.fu.as_mut() {
+                    if (v[0] & 0x1f) != (p[1] & 0x1f) {
+                        self.fu = None;
+                        return None;
+                    }
                     let used = self.buf.len().saturating_add(4).saturating_add(v.len());
                     if frag.len() > MAX_FRAME_BYTES.saturating_sub(used) {
                         self.reset();
