@@ -40,6 +40,8 @@ static struct {
    uint64_t offer_va, offer_bytes;
    uint64_t pins[8][2];
    unsigned calls, kicks;
+   unsigned posts;
+   bool inbox_full, slow; /* slow: a quiet kick is taken later */
    bool pin_busy;
 } m = { .route = true };
 
@@ -109,6 +111,7 @@ model_v3(uint32_t method, uint64_t a, uint64_t b)
       *c = (struct model_ctx){0};
       return 0;
    }
+   case SEXOS_NVK3_KICK_QUIET:
    case SEXOS_NVK3_KICK: {
       struct model_ctx *c = model_ctx(a);
       if (!c) return SEXOS_NVK3_STALE;
@@ -167,6 +170,18 @@ sexos_nvk_platform_call(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2,
    assert(opcode == SEXOS_NVK3_CALL_OP && a0 >> 32 == SEXOS_NVK3_CALL_VERSION);
    *reply = model_v3((uint32_t)a0, a1, a2);
    return SEXOS_NVK_PLATFORM_OK;
+}
+
+bool
+sexos_nvk_platform_post(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2)
+{
+   assert(opcode == SEXOS_NVK3_CALL_OP && (uint32_t)a0 == SEXOS_NVK3_KICK_QUIET && !a2);
+   if (m.inbox_full)
+      return false;
+   m.posts++;
+   if (!m.slow)
+      model_v3((uint32_t)a0, a1, a2);
+   return true;
 }
 
 uint64_t
@@ -257,6 +272,39 @@ main(void)
    assert(s->wait_point(s->user, 101, 1, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
    assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT); /* ask again */
    assert(s->wait_point(s->user, 555, 1, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
+   /* A service that knows quiet kicks: a queue goes on without an answer, a bind
+    * context still waits for its own. */
+   m.ctx[0].status->flags = m.ctx[1].status->flags = SEXOS_NVK3_STATUS_QUIET_KICK;
+   struct sexos_nvk3_ring *const queue_ring = m.ctx[0].ring;
+   for (unsigned i = 0; i < SEXOS_NVK3_RECORDS; i++)
+      queue_ring->records[i] =
+         (struct sexos_nvk3_record){ .op = SEXOS_NVK3_SEAL, .w = { i + 1 } };
+   before = m.calls;
+   s->kick(s->user, status[1]);
+   assert(m.posts == 0 && m.calls == before + 1);
+   for (unsigned i = 1; i <= 20; i++) {
+      __atomic_store_n(&queue_ring->tail, i, __ATOMIC_SEQ_CST);
+      s->kick(s->user, m.ctx[0].status);
+      assert(m.posts == i && m.ctx[0].status->completed == i);
+   }
+   assert(m.calls == before + 1);
+   /* The service falls behind: the ninth kick waits for it, then quiet ones go on. */
+   m.slow = true;
+   for (unsigned i = 21; i <= 29; i++) {
+      __atomic_store_n(&queue_ring->tail, i, __ATOMIC_SEQ_CST);
+      s->kick(s->user, m.ctx[0].status);
+   }
+   assert(m.posts == 28 && m.calls == before + 2 && m.ctx[0].status->completed == 29);
+   m.slow = false;
+   __atomic_store_n(&queue_ring->tail, 30, __ATOMIC_SEQ_CST);
+   s->kick(s->user, m.ctx[0].status);
+   assert(m.posts == 29 && m.calls == before + 2 && m.ctx[0].status->completed == 30);
+   /* No room in its inbox: an ordinary kick. */
+   m.inbox_full = true;
+   __atomic_store_n(&queue_ring->tail, 31, __ATOMIC_SEQ_CST);
+   s->kick(s->user, m.ctx[0].status);
+   assert(m.posts == 29 && m.calls == before + 3 && m.ctx[0].status->completed == 31);
+   m.inbox_full = false;
    /* A live status page that shows the point answers without a call. */
    m.ctx[1].status->flags = SEXOS_NVK3_STATUS_LIVE;
    m.ctx[1].status->completed = 2;

@@ -24,6 +24,8 @@ pub const VRAM_FREE: u32 = 12;
 pub const VRAM_USED: u32 = 13;
 pub const TELEMETRY: u32 = 14;
 pub const RESET: u32 = 15;
+/// KICK without an answer: only with `nvk_ring::STATUS_QUIET_KICK`.
+pub const KICK_QUIET: u32 = 16;
 /// RESET's one argument, so no stray word ends the service.
 pub const RESET_FORCED: u64 = 0x5245_5345_5446; // "RESETF"
 
@@ -76,6 +78,9 @@ pub enum Call {
     CtxDestroy { context: u64 },
     /// The ring has records and the status page read awake == 0.
     Kick { context: u64 },
+    /// The same without an answer: the caller goes on at once. What goes wrong shows in the
+    /// status page (`lost`). Only with `nvk_ring::STATUS_QUIET_KICK`.
+    KickQuiet { context: u64 },
     /// Held reply: WAIT_DONE once completed >= point, WAIT_AGAIN after the
     /// service's own bound (the caller re-checks its deadline), LOST.
     WaitPoint { context: u64, point: u64 },
@@ -201,6 +206,7 @@ impl Call {
             Call::CtxPage { context, which } => (CTX_PAGE, context, which),
             Call::CtxDestroy { context } => (CTX_DESTROY, context, 0),
             Call::Kick { context } => (KICK, context, 0),
+            Call::KickQuiet { context } => (KICK_QUIET, context, 0),
             Call::WaitPoint { context, point } => (WAIT_POINT, context, point),
             Call::MemPin { epoch, address, pages } => (MEM_PIN, epoch, (address >> 12 << PIN_PAGES_BITS) | pages),
             Call::MemUnpin { epoch, object } => (MEM_UNPIN, epoch, object),
@@ -234,6 +240,7 @@ impl Call {
             CTX_PAGE => if b <= PAGE_STATUS { Ok(Call::CtxPage { context: a, which: b }) } else { Err(INVALID) },
             CTX_DESTROY => zero(Call::CtxDestroy { context: a }),
             KICK => zero(Call::Kick { context: a }),
+            KICK_QUIET => zero(Call::KickQuiet { context: a }),
             WAIT_POINT => if b != 0 { Ok(Call::WaitPoint { context: a, point: b }) } else { Err(INVALID) },
             MEM_PIN => {
                 let pages = b & ((1 << PIN_PAGES_BITS) - 1);
@@ -255,6 +262,12 @@ impl Call {
     }
 }
 
+/// Whether the caller of this message waits for an answer. A quiet kick must get none:
+/// the program would take it for the answer to its next call.
+pub fn wants_answer(opcode: u64, arg0: u64) -> bool {
+    opcode != OP || arg0 != (VERSION << 32) | KICK_QUIET as u64
+}
+
 pub fn is_error(reply: u64) -> bool {
     reply >= ERROR_FLOOR
 }
@@ -262,6 +275,16 @@ pub fn is_error(reply: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_quiet_kick_wants_no_answer() {
+        let wants = |call: Call| { let w = call.wire(); wants_answer(w.opcode, w.args[0]) };
+        assert!(!wants(Call::KickQuiet { context: 1 }));
+        assert!(wants(Call::Kick { context: 1 }) && wants(Call::Open));
+        // The same words under another service's opcode, or in a later version, are answered.
+        assert!(wants_answer(OP + 1, Call::KickQuiet { context: 1 }.wire().args[0]));
+        assert!(wants_answer(OP, (VERSION + 1) << 32 | u64::from(KICK_QUIET)));
+    }
 
     #[test]
     fn calls_round_trip() {
@@ -273,6 +296,7 @@ mod tests {
             Call::CtxPage { context: 0x7_0010_0000, which: PAGE_STATUS },
             Call::CtxDestroy { context: 0x7_0010_0000 },
             Call::Kick { context: 0x7_0010_0000 },
+            Call::KickQuiet { context: 0x7_0010_0000 },
             Call::WaitPoint { context: 0x7_0010_0000, point: u64::MAX },
             Call::MemPin { epoch: 7, address: 0x7fff_f000_0000, pages: PIN_MAX_PAGES },
             Call::MemPin { epoch: 7, address: 0x1000, pages: 1 },
@@ -298,7 +322,7 @@ mod tests {
         assert_eq!(Call::decode(Wire { opcode: OP - 1, args: [(VERSION << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(Wire { opcode: OP, args: [(2 << 32) | 1, 0, 0] }), Err(UNSUPPORTED));
         assert_eq!(Call::decode(w(0, 0, 0)), Err(UNSUPPORTED));
-        assert_eq!(Call::decode(w(16, 0, 0)), Err(UNSUPPORTED));
+        assert_eq!(Call::decode(w(17, 0, 0)), Err(UNSUPPORTED));
         for bad in [
             w(OPEN, 1, 0),
             w(OPEN, 0, 1),

@@ -21,6 +21,10 @@ enum sexos_nvk_platform_result
 sexos_nvk_platform_call(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t timeout_ms, uint64_t *reply);
 
+/* One request that gets no answer (SEXOS_NVK3_KICK_QUIET). Does not wait, not
+ * even for another thread's call. False: not taken, ask with a call instead. */
+bool sexos_nvk_platform_post(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2);
+
 /* Offer `bytes` at `pages` to the GPU service's devices, read and write.
  * Replaces this program's earlier offer to it. Nonzero: refused. */
 uint64_t sexos_nvk_platform_offer(void *pages, uint64_t bytes);

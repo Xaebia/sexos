@@ -107,6 +107,13 @@ pub unsafe extern "C" fn sexos_nvk_platform_call(
     }
 }
 
+/// A request without an answer. It takes no lock: nothing comes back that a call of
+/// another thread could mistake for its own answer.
+#[no_mangle]
+pub extern "C" fn sexos_nvk_platform_post(opcode: u64, a0: u64, a1: u64, a2: u64) -> bool {
+    sex_pdx::pdx_call_checked(SWEEP_SLOT, opcode, a0, a1, a2).is_ok()
+}
+
 /// One message that arrived during a GPU service call, oldest first.
 ///
 /// # Safety

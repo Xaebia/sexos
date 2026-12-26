@@ -62,6 +62,8 @@ enum sexos_nvk3_op {
  * After a long time without progress it still calls: only that call reports a
  * GPU fault. */
 #define SEXOS_NVK3_STATUS_LIVE      UINT32_C(1)
+/* Status page flag: the service knows KICK_QUIET, the kick without an answer. */
+#define SEXOS_NVK3_STATUS_QUIET_KICK UINT32_C(4)
 
 struct sexos_nvk3_record {
    uint32_t op;

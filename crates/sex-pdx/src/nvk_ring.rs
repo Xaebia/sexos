@@ -63,6 +63,8 @@ pub struct Ring {
 pub const STATUS_LIVE: u32 = 1;
 /// `Status::reserved`, bit 1: the service knows [`BIND_CACHED`]. An older one loses the context.
 pub const STATUS_CACHED_BINDS: u32 = 2;
+/// `Status::reserved`, bit 2: the service knows KICK_QUIET, the kick without an answer.
+pub const STATUS_QUIET_KICK: u32 = 4;
 
 /// Service-written page.
 #[repr(C)]

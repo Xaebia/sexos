@@ -26,11 +26,17 @@
  * It keeps the core for about 0.2 ms, then yields between rounds. */
 #define KEEP_CORE_ROUNDS 64u
 #define MAX_CONTEXTS 16u
+/* Quiet kicks the service may still owe a look before one waits for it, so a fast
+ * program cannot fill the service's inbox. */
+#define QUIET_KICKS 8u
 
 struct context_row {
    const struct sexos_nvk3_status *status;
    const uint64_t *done; /* the program's own done word, or NULL */
    uint64_t token, id;
+   const struct sexos_nvk3_ring *ring;
+   bool waits; /* a bind context: its caller waits for the result anyway */
+   uint32_t quiet, quiet_tail; /* quiet kicks not seen taken, the last one's tail */
 };
 
 struct client {
@@ -219,7 +225,9 @@ pdx_ctx_create(void *user, uint32_t engines, struct sexos_nvk3_ring **ring,
       call(SEXOS_NVK3_CTX_DESTROY, token, 0, CALL_TIMEOUT_MS, NULL);
       return s;
    }
-   *row = (struct context_row){ .status = st, .token = token, .id = st->context };
+   *row = (struct context_row){ .status = st, .token = token, .id = st->context,
+                                  .ring = (const void *)(uintptr_t)ring_va,
+                                  .waits = engines & SEXOS_NVK3_ENGINE_BIND };
    *ring = (void *)(uintptr_t)ring_va;
    *status = st;
    return SEXOS_NVK_OK;
@@ -263,8 +271,23 @@ static void
 pdx_kick(void *user, const struct sexos_nvk3_status *status)
 {
    struct context_row *row = row_of_status(user, status);
-   if (row)
-      call(SEXOS_NVK3_KICK, row->token, 0, CALL_TIMEOUT_MS, NULL);
+   if (!row)
+      return;
+   if (!row->waits && (sexos_nvk3_load32(&status->flags) & SEXOS_NVK3_STATUS_QUIET_KICK)) {
+      if ((int32_t)(sexos_nvk3_load32(&status->head) - row->quiet_tail) >= 0)
+         row->quiet = 0;
+      if (row->quiet < QUIET_KICKS) {
+         const struct sexos_nvk3_call c = sexos_nvk3_call(SEXOS_NVK3_KICK_QUIET, row->token, 0);
+         const uint32_t tail = sexos_nvk3_load32(&row->ring->tail);
+         if (sexos_nvk_platform_post(c.opcode, c.args[0], c.args[1], c.args[2])) {
+            row->quiet++;
+            row->quiet_tail = tail;
+            return;
+         }
+      }
+      row->quiet = 0;
+   }
+   call(SEXOS_NVK3_KICK, row->token, 0, CALL_TIMEOUT_MS, NULL);
 }
 
 static enum sexos_nvk_wait
