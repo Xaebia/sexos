@@ -55,9 +55,9 @@ impl<'a> Canvas<'a> {
     /// A one-pixel outline.
     pub fn frame(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         self.fill(x, y, w, 1, color);
-        self.fill(x, y + h - 1, w, 1, color);
+        self.fill(x, y.saturating_add(h).saturating_sub(1), w, 1, color);
         self.fill(x, y, 1, h, color);
-        self.fill(x + w - 1, y, 1, h, color);
+        self.fill(x.saturating_add(w).saturating_sub(1), y, 1, h, color);
     }
     /// Mixes `color` over the part of (`x`, `y`, `w`, `h`) inside the canvas by `alpha`
     /// (0–255): a selection's tint.
@@ -80,7 +80,8 @@ impl<'a> Canvas<'a> {
         for py in 0..h as i32 {
             let sy = y.saturating_add(py);
             if sy < clip.1.max(0) || sy >= clip.1.saturating_add(clip.3).min(self.height as i32) { continue; }
-            let src = py as usize * w + (left - x) as usize;
+            let src_x = (i64::from(left) - i64::from(x)) as usize;
+            let src = py as usize * w + src_x;
             let dst = sy as usize * self.stride + left as usize;
             let n = (right - left) as usize;
             self.px[dst..dst + n].copy_from_slice(&picture[src..src + n]);

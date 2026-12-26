@@ -147,7 +147,9 @@ pub fn decode_with(bytes: &[u8], opt: &Options<'_>) -> Result<Image, Error> {
         #[cfg(feature = "raw")]
         f if f.is_raw() && (opt.raw_develop.is_some() || f == Format::Cr3 || extract_preview(bytes).is_none()) => {
             let image = decode_raw(bytes, limits, opt.raw_develop.unwrap_or(RawSize::Half))?;
-            let orientation = Exif::read(bytes).and_then(|e| e.orientation).or_else(|| raw_orientation(bytes));
+            let orientation = Exif::read(bytes)
+                .and_then(|e| e.orientation)
+                .or_else(|| raw_decode::raw_orientation_with_limit(bytes, limits.max_input_bytes));
             orient(image, orientation)
         }
         f if f.is_raw() => {
@@ -160,11 +162,35 @@ pub fn decode_with(bytes: &[u8], opt: &Options<'_>) -> Result<Image, Error> {
         Format::Jxl => decode_jxl(bytes, limits),
         #[cfg(feature = "svg")]
         Format::Svg => {
-            let (w, h) = svg_size(bytes)?;
-            let scale = (limits.max_width as f32 / w).min(limits.max_height as f32 / h).min(1.0);
-            let scale = scale.min((limits.max_pixels as f32 / (w * h)).sqrt());
-            let side = |v: f32| ((v * scale + 0.5) as u32).clamp(1, SVG_MAX_SIDE);
-            Ok(render_svg(bytes, side(w), side(h), opt.fonts)?)
+            if limits.max_width == 0 || limits.max_height == 0 || limits.max_pixels == 0 {
+                return Err(Error::TooLarge);
+            }
+            let (w, h) = svg::svg_size_with_limit(bytes, limits.max_input_bytes)?;
+            let (wf, hf) = (w as f64, h as f64);
+            let scale = (limits.max_width as f64 / wf)
+                .min(limits.max_height as f64 / hf)
+                .min(1.0)
+                .min((limits.max_pixels as f64 / (wf * hf)).sqrt());
+            let side = |v: f64, max_dim: usize| {
+                ((v * scale + 0.5).floor() as u32)
+                    .clamp(1, SVG_MAX_SIDE)
+                    .min(max_dim.min(u32::MAX as usize) as u32)
+            };
+            let mut out_w = side(wf, limits.max_width);
+            let mut out_h = side(hf, limits.max_height);
+            if (out_w as usize).saturating_mul(out_h as usize) > limits.max_pixels {
+                out_w = ((wf * scale).floor() as u32).clamp(1, limits.max_width.min(SVG_MAX_SIDE as usize) as u32);
+                out_h = ((hf * scale).floor() as u32).clamp(1, limits.max_height.min(SVG_MAX_SIDE as usize) as u32);
+            }
+            if (out_w as usize).saturating_mul(out_h as usize) > limits.max_pixels {
+                if out_w >= out_h {
+                    out_w = (limits.max_pixels / out_h as usize).min(limits.max_width).min(SVG_MAX_SIDE as usize).max(1) as u32;
+                } else {
+                    out_h = (limits.max_pixels / out_w as usize).min(limits.max_height).min(SVG_MAX_SIDE as usize).max(1) as u32;
+                }
+            }
+            admit(limits, out_w as usize, out_h as usize)?;
+            svg::render_svg_with_limit(bytes, out_w, out_h, opt.fonts, limits.max_input_bytes)
         }
         f => Err(Error::NoDecoder(f)),
     }

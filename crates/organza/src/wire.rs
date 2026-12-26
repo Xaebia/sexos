@@ -19,7 +19,7 @@ pub const OP_FRAME: u64 = 0x4f5a_4631;
 /// Display -> PD53: forget source id `arg0` (its offer is about to be withdrawn).
 pub const OP_FORGET: u64 = 0x4f5a_4632;
 pub const MAGIC: u32 = 0x415a_524f; // "ORZA"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const PAGE_BYTES: usize = 8192;
 pub const MAX_SOURCES: usize = 32;
 pub const MAX_ITEMS: usize = 200;
@@ -39,6 +39,11 @@ pub enum SourceKind {
     AppPage = 1,
     /// One of Display's own frame spans (`page` = span 0 or 1).
     FrameSpan = 2,
+    /// A program's own GPU image (a Vulkan swapchain image): `program` = its pd,
+    /// `va` = the NVK object id (MEM_PIN or VRAM_ALLOC answer), `offset` = bytes into
+    /// that object, `row` = Display's image slot. PD53 maps it with the service's
+    /// share call, never through a Display offer.
+    ClientImage = 3,
 }
 
 /// A source image: where its pixels are, in loan terms, and their shape.
@@ -58,6 +63,8 @@ pub struct Source {
     pub va: u64,
     /// The program whose pixels these are (OP_LEND_SELF's client).
     pub program: u32,
+    /// [`SourceKind::ClientImage`]: bytes into the object; 0 otherwise.
+    pub offset: u32,
 }
 
 /// One item: `source == 0` is a fill with `color`; else layer from source
@@ -71,6 +78,11 @@ pub struct WireItem {
     pub sx: i32,
     pub sy: i32,
     pub color: u32,
+    /// Non-zero: the whole source is stretched to `sw` x `sh` and (`sx`, `sy`)
+    /// are positions in the stretched image (free upscaling of a game image
+    /// smaller than its window). Zero: 1:1.
+    pub sw: u16,
+    pub sh: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +140,7 @@ impl Page {
             b[at + 12] = s.opaque as u8;
             b[at + 16..at + 24].copy_from_slice(&s.va.to_le_bytes());
             put32(b, at + 24, s.program);
+            put32(b, at + 28, s.offset);
         }
         for (i, it) in items.iter().enumerate() {
             let at = I_START + i * I_BYTES;
@@ -138,6 +151,8 @@ impl Page {
             put16(b, at + 12, it.sx as i16 as u16);
             put16(b, at + 14, it.sy as i16 as u16);
             put32(b, at + 16, it.color);
+            put16(b, at + 20, it.sw);
+            put16(b, at + 22, it.sh);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         b[8..16].copy_from_slice(&h.sequence.to_le_bytes());
@@ -166,11 +181,15 @@ impl Page {
             *slot = None;
             if i >= ns { continue; }
             let at = H_BYTES + i * S_BYTES;
-            let kind = match b[at] { 1 => SourceKind::AppPage, 2 => SourceKind::FrameSpan, _ => return None };
+            let kind = match b[at] {
+                1 => SourceKind::AppPage, 2 => SourceKind::FrameSpan, 3 => SourceKind::ClientImage, _ => return None,
+            };
             let s = Source { kind, page: b[at + 1], row: get16(b, at + 2), width: get16(b, at + 4),
                 height: get16(b, at + 6), pitch: get32(b, at + 8), opaque: b[at + 12] != 0,
-                va: u64::from_le_bytes(b[at + 16..at + 24].try_into().ok()?), program: get32(b, at + 24) };
+                va: u64::from_le_bytes(b[at + 16..at + 24].try_into().ok()?), program: get32(b, at + 24),
+                offset: get32(b, at + 28) };
             if s.width == 0 || s.height == 0 || (s.pitch as u64) < s.width as u64 * 4 || s.page > 2 { return None; }
+            if s.kind == SourceKind::ClientImage && (s.program == 0 || s.offset % 4 != 0) { return None; }
             *slot = Some(s);
         }
         for (i, slot) in items.iter_mut().enumerate() {
@@ -181,8 +200,10 @@ impl Page {
             if source as usize > ns { return None; }
             let op = match b[at + 1] { 0 => Op::Copy, 1 => Op::Over, _ => return None };
             let it = WireItem { source, op, alpha: b[at + 2], dst: get_rect(b, at + 4),
-                sx: get16(b, at + 12) as i16 as i32, sy: get16(b, at + 14) as i16 as i32, color: get32(b, at + 16) };
+                sx: get16(b, at + 12) as i16 as i32, sy: get16(b, at + 14) as i16 as i32, color: get32(b, at + 16),
+                sw: get16(b, at + 20), sh: get16(b, at + 22) };
             if it.dst.w < 0 || it.dst.h < 0 { return None; }
+            if (it.sw == 0) != (it.sh == 0) || it.sw != 0 && it.source == 0 { return None; }
             *slot = Some(it);
         }
         Some(Header { sequence, target, clip, sources: ns as u8, items: ni as u16 })

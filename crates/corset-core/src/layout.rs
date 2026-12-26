@@ -709,6 +709,9 @@ pub fn read_entries<D: BlockIo + ?Sized>(
 /// Scans the disk layout, verifies MBR and both GPT headers/entry arrays, and builds a `DiskMap`.
 pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, CorsetError> {
     let sector_size = dev.sector_size();
+    if sector_size == 0 || sector_size > 1024 * 1024 {
+        return Err(CorsetError::UnsupportedSectorSize(sector_size));
+    }
     let total_sectors = dev.sector_count();
     if total_sectors < 68 {
         return Err(CorsetError::InvalidParameter("device too small for GPT"));
@@ -874,7 +877,7 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
             kind: DiskRegionKind::Partition(part.clone()),
         });
 
-        cursor = part.last_lba + 1;
+        cursor = cursor.max(part.last_lba.saturating_add(1));
     }
 
     // Trailing free space up to last_usable

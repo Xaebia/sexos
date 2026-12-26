@@ -4,17 +4,28 @@
 //! Validates raw `.ttf`, `.otf`, `.ttc`/`.otc`, and `.zip` bundles in memory
 //! before any bytes are written to disk.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-use sex_archive::{no_progress, Archive, EntryKind, Format};
+use sex_archive::{no_progress, Archive, EntryKind, Format, IoError, Sink};
 use sex_font::{font_collection_count, inspect_font, FontMetadata};
 use sha2::{Digest, Sha256};
 use ttf_parser::Face;
 
 /// Default per-member decompression cap (64 MiB) to guard against malformed archives.
 pub const DEFAULT_MAX_ARCHIVE_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+/// Default cumulative decompressed byte cap across all font members in a bundle (256 MiB).
+pub const DEFAULT_MAX_BUNDLE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of font faces accepted in a single `.ttc`/`.otc` collection.
+pub const MAX_COLLECTION_FACES: u32 = 1024;
+/// Maximum number of SFNT tables accepted in a single face directory.
+pub const MAX_SFNT_TABLES: usize = 512;
+/// Maximum number of font assets accepted from a single `.zip` bundle.
+pub const MAX_BUNDLE_FONTS: usize = 512;
+/// Upper bound for eager per-member `Vec::with_capacity` preallocation (64 KiB).
+const MAX_MEMBER_PREALLOC_BYTES: usize = 64 * 1024;
 
 /// Recognized container / font file formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +148,17 @@ pub fn validate_font_bytes(bytes: &[u8], source_name: &str) -> Result<InstallPre
     let magic = bytes.get(..4).ok_or(ValidationError::UnrecognizedFormat)?;
 
     let (format, face_offsets) = if magic == b"ttcf" {
+        let ttc_header = bytes.get(..12).ok_or(ValidationError::TruncatedTable {
+            face_index: 0,
+            tag: *b"ttcf",
+        })?;
+        let major_version = u16::from_be_bytes([ttc_header[4], ttc_header[5]]);
+        if major_version != 1 && major_version != 2 {
+            return Err(ValidationError::CorruptFont {
+                face_index: 0,
+                reason: format!("unsupported TTC major version {major_version}"),
+            });
+        }
         let num_fonts = font_collection_count(bytes).ok_or(ValidationError::CorruptFont {
             face_index: 0,
             reason: String::from("invalid TTC header"),
@@ -144,23 +166,67 @@ pub fn validate_font_bytes(bytes: &[u8], source_name: &str) -> Result<InstallPre
         if num_fonts == 0 {
             return Err(ValidationError::EmptyCollection);
         }
-        let header_end = 12usize
-            .checked_add((num_fonts as usize).saturating_mul(4))
-            .ok_or(ValidationError::EmptyCollection)?;
-        if bytes.len() < header_end {
+        // Check against remaining bytes via division before any multiplication or allocation.
+        let max_possible_faces = bytes.len().saturating_sub(12) / 4;
+        if (num_fonts as usize) > max_possible_faces {
             return Err(ValidationError::TruncatedTable {
                 face_index: 0,
                 tag: *b"ttcf",
             });
         }
-        let mut offsets = Vec::with_capacity(num_fonts as usize);
-        for i in 0..num_fonts as usize {
-            let pos = 12 + i * 4;
-            let off = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
+        if num_fonts > MAX_COLLECTION_FACES {
+            return Err(ValidationError::CorruptFont {
+                face_index: 0,
+                reason: format!(
+                    "TTC face count {num_fonts} exceeds maximum {MAX_COLLECTION_FACES}"
+                ),
+            });
+        }
+        let face_count = (num_fonts as usize)
+            .min(MAX_COLLECTION_FACES as usize)
+            .min(max_possible_faces);
+        let offset_table_bytes =
+            face_count
+                .checked_mul(4)
+                .ok_or(ValidationError::TruncatedTable {
+                    face_index: 0,
+                    tag: *b"ttcf",
+                })?;
+        let header_end =
+            12usize
+                .checked_add(offset_table_bytes)
+                .ok_or(ValidationError::TruncatedTable {
+                    face_index: 0,
+                    tag: *b"ttcf",
+                })?;
+        let offset_table = bytes
+            .get(12..header_end)
+            .ok_or(ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"ttcf",
+            })?;
+
+        let mut offsets = Vec::with_capacity(face_count);
+        let mut seen_offsets = BTreeSet::new();
+        for (idx, chunk) in offset_table.chunks_exact(4).enumerate() {
+            let off = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            if off < header_end {
+                return Err(ValidationError::CorruptFont {
+                    face_index: idx as u32,
+                    reason: String::from("TTC face offset overlaps collection header"),
+                });
+            }
+            if !seen_offsets.insert(off) {
+                return Err(ValidationError::CorruptFont {
+                    face_index: idx as u32,
+                    reason: String::from("duplicate TTC face offset"),
+                });
+            }
             offsets.push(off);
         }
-        let first_magic = bytes.get(offsets[0]..offsets[0] + 4);
+        let first_magic = offsets[0]
+            .checked_add(4)
+            .and_then(|end| bytes.get(offsets[0]..end));
         let fmt = if first_magic == Some(b"OTTO") {
             InputFormat::Otc
         } else {
@@ -230,13 +296,13 @@ fn validate_sfnt_directory(
             face_index,
             tag: *b"sfnt",
         })?;
-    if bytes.len() < header_end {
-        return Err(ValidationError::TruncatedTable {
+    let header = bytes
+        .get(sfnt_offset..header_end)
+        .ok_or(ValidationError::TruncatedTable {
             face_index,
             tag: *b"sfnt",
-        });
-    }
-    let sfnt_tag = &bytes[sfnt_offset..sfnt_offset + 4];
+        })?;
+    let sfnt_tag = &header[..4];
     let valid_sfnt = sfnt_tag == [0x00, 0x01, 0x00, 0x00]
         || sfnt_tag == b"OTTO"
         || sfnt_tag == b"true"
@@ -248,58 +314,137 @@ fn validate_sfnt_directory(
         });
     }
 
-    let num_tables = u16::from_be_bytes([bytes[sfnt_offset + 4], bytes[sfnt_offset + 5]]) as usize;
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
     if num_tables == 0 {
         return Err(ValidationError::CorruptFont {
             face_index,
             reason: String::from("zero SFNT tables"),
         });
     }
-    let dir_end = header_end
-        .checked_add(num_tables.saturating_mul(16))
-        .ok_or(ValidationError::TruncatedTable {
-            face_index,
-            tag: *b"dir ",
-        })?;
-    if bytes.len() < dir_end {
+    let max_possible_tables = bytes.len().saturating_sub(header_end) / 16;
+    if num_tables > max_possible_tables {
         return Err(ValidationError::TruncatedTable {
             face_index,
             tag: *b"dir ",
         });
     }
+    if num_tables > MAX_SFNT_TABLES {
+        return Err(ValidationError::CorruptFont {
+            face_index,
+            reason: format!(
+                "SFNT table count {num_tables} exceeds maximum {MAX_SFNT_TABLES}"
+            ),
+        });
+    }
+    let dir_bytes_len = num_tables
+        .checked_mul(16)
+        .ok_or(ValidationError::TruncatedTable {
+            face_index,
+            tag: *b"dir ",
+        })?;
+    let dir_end = header_end
+        .checked_add(dir_bytes_len)
+        .ok_or(ValidationError::TruncatedTable {
+            face_index,
+            tag: *b"dir ",
+        })?;
+    let dir_slice = bytes
+        .get(header_end..dir_end)
+        .ok_or(ValidationError::TruncatedTable {
+            face_index,
+            tag: *b"dir ",
+        })?;
 
-    for i in 0..num_tables {
-        let base = header_end + i * 16;
-        let tag = [bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]];
-        let offset =
-            u32::from_be_bytes([bytes[base + 8], bytes[base + 9], bytes[base + 10], bytes[base + 11]])
-                as usize;
-        let length = u32::from_be_bytes([
-            bytes[base + 12],
-            bytes[base + 13],
-            bytes[base + 14],
-            bytes[base + 15],
-        ]) as usize;
+    let mut seen_tags = BTreeSet::new();
+    for rec in dir_slice.chunks_exact(16) {
+        let tag = [rec[0], rec[1], rec[2], rec[3]];
+        if !seen_tags.insert(tag) {
+            let tag_str = core::str::from_utf8(&tag).unwrap_or("????");
+            return Err(ValidationError::CorruptFont {
+                face_index,
+                reason: format!("duplicate SFNT table '{tag_str}'"),
+            });
+        }
+        let offset_u32 = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let length_u32 = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]);
 
+        // Guard both 32-bit SFNT offset space and host usize against wrap/overflow.
+        offset_u32
+            .checked_add(length_u32)
+            .ok_or(ValidationError::TruncatedTable { face_index, tag })?;
+        let offset = offset_u32 as usize;
+        let length = length_u32 as usize;
         let end = offset
             .checked_add(length)
             .ok_or(ValidationError::TruncatedTable { face_index, tag })?;
-        if end > bytes.len() {
-            return Err(ValidationError::TruncatedTable { face_index, tag });
-        }
+        let table_bytes = bytes
+            .get(offset..end)
+            .ok_or(ValidationError::TruncatedTable { face_index, tag })?;
 
-        if &tag == b"maxp" && length >= 6 {
-            let num_glyphs = u16::from_be_bytes([bytes[offset + 4], bytes[offset + 5]]);
+        if &tag == b"maxp" {
+            if table_bytes.len() < 6 {
+                return Err(ValidationError::TruncatedTable { face_index, tag });
+            }
+            let num_glyphs = u16::from_be_bytes([table_bytes[4], table_bytes[5]]);
             if num_glyphs == 0 {
                 return Err(ValidationError::ZeroGlyphFace { face_index });
             }
-        }
-        if &tag == b"head" && length < 54 {
-            return Err(ValidationError::TruncatedTable { face_index, tag });
+        } else if &tag == b"head" {
+            if table_bytes.len() < 54 {
+                return Err(ValidationError::TruncatedTable { face_index, tag });
+            }
+        } else if &tag == b"name" {
+            if table_bytes.len() < 6 {
+                return Err(ValidationError::TruncatedTable { face_index, tag });
+            }
+            let count = u16::from_be_bytes([table_bytes[2], table_bytes[3]]) as usize;
+            let storage_offset = u16::from_be_bytes([table_bytes[4], table_bytes[5]]) as usize;
+            let records_bytes = count
+                .checked_mul(12)
+                .and_then(|n| n.checked_add(6))
+                .ok_or(ValidationError::TruncatedTable { face_index, tag })?;
+            if records_bytes > table_bytes.len() || storage_offset > table_bytes.len() {
+                return Err(ValidationError::TruncatedTable { face_index, tag });
+            }
         }
     }
 
     Ok(())
+}
+
+/// Sink that enforces an in-flight byte cap during archive decompression to stop zip bombs.
+struct BoundedVecSink {
+    buf: Vec<u8>,
+    limit: u64,
+    attempted_bytes: u64,
+    overflowed: bool,
+}
+
+impl BoundedVecSink {
+    fn new(hint_bytes: u64, limit: u64) -> Self {
+        let cap = hint_bytes
+            .min(limit)
+            .min(MAX_MEMBER_PREALLOC_BYTES as u64) as usize;
+        Self {
+            buf: Vec::with_capacity(cap),
+            limit,
+            attempted_bytes: 0,
+            overflowed: false,
+        }
+    }
+}
+
+impl Sink for BoundedVecSink {
+    fn write_all(&mut self, data: &[u8]) -> core::result::Result<(), IoError> {
+        let new_len = (self.buf.len() as u64).saturating_add(data.len() as u64);
+        if new_len > self.limit {
+            self.attempted_bytes = new_len;
+            self.overflowed = true;
+            return Err(IoError("archive member exceeds size limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
 }
 
 /// Validate and extract font files from a `.zip` bundle using `sex-archive`.
@@ -328,14 +473,20 @@ pub fn validate_bundle_with_limit(
         return Err(ValidationError::UnrecognizedFormat);
     }
 
-    // Pass 1: fail closed on ANY unsafe / path-traversal entry before reading payloads.
+    // Pass 1: fail closed on ANY unsafe / path-traversal / link entry before reading payloads.
     for entry in archive.entries() {
-        if !entry.safe || has_unsafe_path_syntax(&entry.raw_path) {
+        if !entry.safe
+            || has_unsafe_path_syntax(&entry.raw_path)
+            || has_unsafe_path_syntax(&entry.path)
+            || matches!(entry.kind, EntryKind::Symlink | EntryKind::Hardlink)
+        {
             return Err(ValidationError::UnsafeArchivePath(entry.raw_path.clone()));
         }
     }
 
-    // Pass 2: extract & validate all font files in memory.
+    // Pass 2: extract & validate all font files in memory under strict per-member and cumulative caps.
+    let max_total_bytes = DEFAULT_MAX_BUNDLE_TOTAL_BYTES.max(max_member_bytes);
+    let mut total_extracted_bytes = 0u64;
     let mut assets = Vec::new();
     for (idx, entry) in archive.entries().iter().enumerate() {
         if entry.kind != EntryKind::File {
@@ -344,25 +495,48 @@ pub fn validate_bundle_with_limit(
         if is_ignored_bundle_metadata(&entry.path) || !is_font_extension(&entry.path) {
             continue;
         }
+        if assets.len() >= MAX_BUNDLE_FONTS {
+            return Err(ValidationError::ArchiveError(format!(
+                "archive exceeds maximum font asset count ({MAX_BUNDLE_FONTS})"
+            )));
+        }
         if entry.size > max_member_bytes {
             return Err(ValidationError::OversizedMember {
                 path: entry.path.clone(),
                 size: entry.size,
             });
         }
-        let mut buf = Vec::with_capacity(entry.size.min(1024 * 1024) as usize);
-        let extracted = archive
-            .extract(idx, &mut buf, &mut no_progress)
-            .map_err(|e| match e {
-                sex_archive::Error::UnsafePath(p) => ValidationError::UnsafeArchivePath(p),
-                other => ValidationError::ArchiveError(format!("{other}")),
-            })?;
+        let remaining_budget = max_total_bytes.saturating_sub(total_extracted_bytes);
+        if entry.size > remaining_budget {
+            return Err(ValidationError::OversizedMember {
+                path: entry.path.clone(),
+                size: total_extracted_bytes.saturating_add(entry.size),
+            });
+        }
+
+        let effective_limit = max_member_bytes.min(remaining_budget);
+        let mut sink = BoundedVecSink::new(entry.size, effective_limit);
+        let extracted = match archive.extract(idx, &mut sink, &mut no_progress) {
+            Ok(meta) => meta,
+            Err(_) if sink.overflowed => {
+                return Err(ValidationError::OversizedMember {
+                    path: entry.path.clone(),
+                    size: sink.attempted_bytes,
+                });
+            }
+            Err(sex_archive::Error::UnsafePath(p)) => {
+                return Err(ValidationError::UnsafeArchivePath(p));
+            }
+            Err(other) => return Err(ValidationError::ArchiveError(format!("{other}"))),
+        };
+        let buf = sink.buf;
         if (buf.len() as u64) > max_member_bytes {
             return Err(ValidationError::OversizedMember {
                 path: extracted.path,
                 size: buf.len() as u64,
             });
         }
+        total_extracted_bytes = total_extracted_bytes.saturating_add(buf.len() as u64);
 
         let preview = validate_font_bytes(&buf, &extracted.path)?;
         assets.push(ValidatedFontAsset { preview, bytes: buf });
@@ -398,7 +572,11 @@ pub fn validate_input(
 }
 
 fn has_unsafe_path_syntax(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains('\0') || raw.starts_with('/') || raw.starts_with('\\') {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.chars().any(|c| c.is_control())
+    {
         return true;
     }
     let bytes = raw.as_bytes();
@@ -409,10 +587,10 @@ fn has_unsafe_path_syntax(raw: &str) -> bool {
 }
 
 fn is_ignored_bundle_metadata(path: &str) -> bool {
-    if path.starts_with("__MACOSX/") || path == "__MACOSX" {
+    if path.starts_with("__MACOSX/") || path.starts_with("__MACOSX\\") || path == "__MACOSX" {
         return true;
     }
-    let base = path.rsplit('/').next().unwrap_or(path);
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     base.starts_with("._")
 }
 
@@ -563,5 +741,215 @@ mod tests {
         ]);
         let err = validate_bundle(&zip, "mixed.zip").unwrap_err();
         assert!(matches!(err, ValidationError::TruncatedTable { .. }));
+    }
+
+    #[test]
+    fn rejects_16_byte_ttc_u32_max_oom_bomb() {
+        // 16-byte TTC claiming u32::MAX faces (must reject before any allocation or overflow).
+        let mut bomb = Vec::with_capacity(16);
+        bomb.extend_from_slice(b"ttcf");
+        bomb.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        bomb.extend_from_slice(&u32::MAX.to_be_bytes());
+        bomb.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(bomb.len(), 16);
+
+        let err = validate_font_bytes(&bomb, "oom-bomb.ttc").unwrap_err();
+        assert_eq!(
+            err,
+            ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"ttcf",
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_ttc_exceeding_max_collection_faces_cap() {
+        let count = MAX_COLLECTION_FACES + 1;
+        let total = 12 + (count as usize) * 4;
+        let mut crafted = alloc::vec![0u8; total];
+        crafted[..4].copy_from_slice(b"ttcf");
+        crafted[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        crafted[8..12].copy_from_slice(&count.to_be_bytes());
+
+        let err = validate_font_bytes(&crafted, "too-many-faces.ttc").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::CorruptFont { face_index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_ttc_duplicate_overlapping_and_overflowing_face_offsets() {
+        // Duplicate face offset aliasing bomb (two faces pointing to the same valid SFNT).
+        let mut dup = build_two_face_ttc(GEIST_SANS, GEIST_MONO);
+        let first_off = [dup[12], dup[13], dup[14], dup[15]];
+        dup[16..20].copy_from_slice(&first_off);
+        let err = validate_font_bytes(&dup, "alias.ttc").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::CorruptFont { face_index: 1, .. }
+        ));
+
+        // Offset overlapping the TTC header itself.
+        let mut overlap = build_two_face_ttc(GEIST_SANS, GEIST_MONO);
+        overlap[12..16].copy_from_slice(&4u32.to_be_bytes());
+        let err = validate_font_bytes(&overlap, "overlap.ttc").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::CorruptFont { face_index: 0, .. }
+        ));
+
+        // Offset = u32::MAX (must not panic on offsets[0] + 4).
+        let mut max_off = Vec::new();
+        max_off.extend_from_slice(b"ttcf");
+        max_off.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        max_off.extend_from_slice(&1u32.to_be_bytes());
+        max_off.extend_from_slice(&u32::MAX.to_be_bytes());
+        let err = validate_font_bytes(&max_off, "max-offset.ttc").unwrap_err();
+        assert_eq!(
+            err,
+            ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"sfnt",
+            }
+        );
+
+        // Truncated 8-byte TTC header, zero-face TTC, and unsupported TTC major version.
+        assert_eq!(
+            validate_font_bytes(b"ttcf\x00\x01\x00\x00", "short.ttc").unwrap_err(),
+            ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"ttcf",
+            }
+        );
+        assert_eq!(
+            validate_font_bytes(b"ttcf\x00\x01\x00\x00\x00\x00\x00\x00", "empty.ttc").unwrap_err(),
+            ValidationError::EmptyCollection
+        );
+        assert!(matches!(
+            validate_font_bytes(b"ttcf\x00\x63\x00\x00\x00\x00\x00\x01\x00\x00\x00\x10", "v99.ttc"),
+            Err(ValidationError::CorruptFont { face_index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_overflowing_sfnt_table_offsets_and_excess_table_counts() {
+        // SFNT table record with offset = u32::MAX, length = 16 (u32 overflow).
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // TTF magic
+        overflow.extend_from_slice(&1u16.to_be_bytes()); // numTables = 1
+        overflow.extend_from_slice(&[0u8; 6]); // searchRange/entrySelector/rangeShift
+        overflow.extend_from_slice(b"head");
+        overflow.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        overflow.extend_from_slice(&u32::MAX.to_be_bytes()); // offset
+        overflow.extend_from_slice(&16u32.to_be_bytes()); // length
+        let err = validate_font_bytes(&overflow, "overflow.ttf").unwrap_err();
+        assert_eq!(
+            err,
+            ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"head",
+            }
+        );
+
+        // SFNT claiming u16::MAX tables in a tiny 16-byte buffer.
+        let mut huge_dir = alloc::vec![0u8; 16];
+        huge_dir[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        huge_dir[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(
+            validate_font_bytes(&huge_dir, "huge-dir.ttf").unwrap_err(),
+            ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"dir ",
+            }
+        );
+
+        // SFNT exceeding MAX_SFNT_TABLES even when padded to full directory size.
+        let excess = (MAX_SFNT_TABLES + 1) as u16;
+        let mut padded_dir = alloc::vec![0u8; 12 + (excess as usize) * 16];
+        padded_dir[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        padded_dir[4..6].copy_from_slice(&excess.to_be_bytes());
+        assert!(matches!(
+            validate_font_bytes(&padded_dir, "excess-tables.ttf"),
+            Err(ValidationError::CorruptFont { face_index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_sfnt_tables_and_truncated_core_tables() {
+        // Duplicate SFNT table tag (`head` listed twice).
+        let mut dup = GEIST_SANS.to_vec();
+        let num_tables = u16::from_be_bytes([dup[4], dup[5]]) as usize;
+        assert!(num_tables >= 2);
+        let first_tag = [dup[12], dup[13], dup[14], dup[15]];
+        dup[28..32].copy_from_slice(&first_tag);
+        let err = validate_font_bytes(&dup, "dup-tag.ttf").unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::CorruptFont { face_index: 0, .. }
+        ));
+
+        // Truncated maxp table (length = 4 < 6).
+        let mut short_maxp = GEIST_SANS.to_vec();
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &short_maxp[rec..rec + 4] == b"maxp" {
+                short_maxp[rec + 12..rec + 16].copy_from_slice(&4u32.to_be_bytes());
+                break;
+            }
+        }
+        assert_eq!(
+            validate_font_bytes(&short_maxp, "short-maxp.ttf").unwrap_err(),
+            ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"maxp",
+            }
+        );
+
+        // Truncated name table claiming more records than fit inside the table slice.
+        let mut bad_name = GEIST_SANS.to_vec();
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &bad_name[rec..rec + 4] == b"name" {
+                let off = u32::from_be_bytes([
+                    bad_name[rec + 8],
+                    bad_name[rec + 9],
+                    bad_name[rec + 10],
+                    bad_name[rec + 11],
+                ]) as usize;
+                bad_name[off + 2..off + 4].copy_from_slice(&u16::MAX.to_be_bytes());
+                break;
+            }
+        }
+        assert_eq!(
+            validate_font_bytes(&bad_name, "bad-name.ttf").unwrap_err(),
+            ValidationError::TruncatedTable {
+                face_index: 0,
+                tag: *b"name",
+            }
+        );
+    }
+
+    #[test]
+    fn enforces_in_flight_zip_size_cap_and_rejects_control_char_paths() {
+        let zip = make_zip(&[("Geist-Regular.ttf", GEIST_SANS)]);
+        let err = validate_bundle_with_limit(&zip, 1024).unwrap_err();
+        assert!(matches!(err, ValidationError::OversizedMember { .. }));
+
+        // Verify BoundedVecSink rejects overflow immediately during write_all without growing past limit.
+        let mut sink = BoundedVecSink::new(1024, 16);
+        assert!(sink.write_all(&[0u8; 12]).is_ok());
+        assert!(sink.write_all(&[0u8; 8]).is_err());
+        assert!(sink.overflowed);
+        assert_eq!(sink.attempted_bytes, 20);
+        assert_eq!(sink.buf.len(), 12);
+
+        // Unsafe path syntax checks including control chars, drive prefixes, and Windows separators.
+        assert!(has_unsafe_path_syntax("font\n.ttf"));
+        assert!(has_unsafe_path_syntax("font\0.ttf"));
+        assert!(has_unsafe_path_syntax("C:\\Fonts\\evil.ttf"));
+        assert!(has_unsafe_path_syntax("dir\\..\\evil.ttf"));
+        assert!(!has_unsafe_path_syntax("Geist/Geist-Regular.ttf"));
     }
 }

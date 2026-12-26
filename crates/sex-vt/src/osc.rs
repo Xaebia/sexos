@@ -212,7 +212,7 @@ impl Screen {
                 if let Some(m) = last { if m.prompt.0 == here.0 && m.output.is_none() { m.prompt = here; return; } }
                 self.ext.commands.push_back(Mark { prompt: here, input: None, output: None, end: None, exit: None });
                 // Bounded like the history it points into.
-                while self.ext.commands.len() > self.history_max + self.rows { self.ext.commands.pop_front(); }
+                while self.ext.commands.len() > self.history_max.saturating_add(self.rows) { self.ext.commands.pop_front(); }
             }
             (b'B', Some(m)) => m.input = Some(here),
             (b'C', Some(m)) => m.output = Some(here),

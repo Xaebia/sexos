@@ -330,3 +330,93 @@ fn agent_auth_collar_lock_strict_known_hosts_and_pty_resize_round_trip() {
     assert_eq!(rejected, Some(Error::HostKeyRejected));
     assert!(c4.closed());
 }
+
+// ---- Messages slipped into the unencrypted part of the connection ----
+
+/// One packet as anyone on the path can write it before the first NEWKEYS.
+fn clear(payload: &[u8]) -> Vec<u8> {
+    let mut pad = 8 - (5 + payload.len()) % 8;
+    if pad < 4 { pad += 8; }
+    let mut pkt = ((1 + payload.len() + pad) as u32).to_be_bytes().to_vec();
+    pkt.push(pad as u8);
+    pkt.extend_from_slice(payload);
+    pkt.extend(vec![0u8; pad]);
+    pkt
+}
+/// Splits off the first line (the version) and the first packet of clear output.
+fn version_and_packet(out: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let line = out.iter().position(|b| *b == b'\n').unwrap() + 1;
+    (out[..line].to_vec(), out[line..].to_vec())
+}
+fn first_packet(b: &[u8]) -> usize { 4 + u32::from_be_bytes(b[..4].try_into().unwrap()) as usize }
+fn client(seed: u64) -> Client { Client::new("andreas", vec![Auth::Password("hunter2".into())], Some(Run::Exec("secret-command".into())), rng(seed)) }
+fn message(kind: u8, text: &[u8]) -> Vec<u8> { let mut w = Writer::new(); w.byte(kind).string(text); w.finish() }
+/// A KEXINIT without the strict KEX marker.
+fn lax_kexinit() -> Vec<u8> {
+    let mut w = Writer::new();
+    w.byte(20).raw(&[0; 16]).string(b"mlkem768x25519-sha256").string(b"ssh-ed25519").string(b"aes256-gcm@openssh.com").string(b"aes256-gcm@openssh.com")
+        .string(b"hmac-sha2-256").string(b"hmac-sha2-256").string(b"none").string(b"none").string(b"").string(b"").byte(0).u32(0);
+    w.finish()
+}
+
+/// A server (or anyone in between) that says "you are logged in" in the clear must not
+/// get the command, let alone run the session without a host key ever being checked.
+#[test]
+fn the_client_takes_no_login_or_channel_message_in_the_clear() {
+    let mut open = Writer::new();
+    open.byte(91).u32(0).u32(0).u32(1 << 20).u32(32768);
+    let open = open.finish();
+    for with_kexinit in [false, true] {
+        for forged in [message(6, b"ssh-userauth"), vec![51], vec![52], message(53, b"hello"), open.clone(), message(94, b"x"), vec![7, 0, 0, 0, 0]] {
+            let mut c = client(20);
+            let mut b = b"SSH-2.0-Evil\r\n".to_vec();
+            if with_kexinit { b.extend(clear(&lax_kexinit())); }
+            b.extend(clear(&forged));
+            assert_eq!(c.receive(&b), Err(Error::Protocol), "message {} kexinit {with_kexinit}", forged[0]);
+            assert!(c.event().is_none());
+            assert!(!c.output().windows(14).any(|w| w == b"secret-command"));
+        }
+    }
+}
+
+#[test]
+fn nothing_but_newkeys_follows_the_key_exchange() {
+    // To the client: a forged login right after the server's genuine KEX reply.
+    let (mut s, mut c) = (Server::new(config(false), rng(21)), client(22));
+    s.receive(&c.output()).unwrap();
+    c.receive(&s.output()).unwrap();
+    s.receive(&c.output()).unwrap();
+    let reply = s.output();
+    let end = first_packet(&reply);
+    c.receive(&reply[..end]).unwrap();
+    assert!(matches!(c.event(), Some(Event::HostKey { .. })));
+    c.receive(&clear(&[52])).unwrap(); // Held until the host key is accepted.
+    assert_eq!(c.accept_host_key(), Err(Error::Protocol));
+    assert!(c.event().is_none());
+
+    // To the server: service and login requests, IGNORE (it is strict) and a second
+    // exchange, all before the client's NEWKEYS.
+    for forged in [message(5, b"ssh-userauth"), message(50, b"andreas"), message(2, b""), message(90, b"session"), lax_kexinit(), message(30, &[0; 32])] {
+        let (mut s, mut c) = (Server::new(config(false), rng(23)), client(24));
+        s.receive(&c.output()).unwrap();
+        c.receive(&s.output()).unwrap();
+        s.receive(&c.output()).unwrap();
+        assert_eq!(s.receive(&clear(&forged)), Err(Error::Protocol), "message {}", forged[0]);
+        assert!(s.closed());
+        assert_eq!(s.event(), Some(ServerEvent::Disconnected));
+    }
+}
+
+/// Terrapin: with strict KEX agreed, a packet put in front of the KEXINIT is fatal.
+#[test]
+fn strict_kex_wants_kexinit_first() {
+    let ignore = clear(&message(2, b""));
+    let (version, kexinit) = version_and_packet(&client(25).output());
+    let mut s = Server::new(config(false), rng(26));
+    assert_eq!(s.receive(&[&version[..], &ignore, &kexinit].concat()), Err(Error::Protocol));
+    let (version, kexinit) = version_and_packet(&Server::new(config(false), rng(27)).output());
+    assert_eq!(client(28).receive(&[&version[..], &ignore, &kexinit].concat()), Err(Error::Protocol));
+    // A peer without strict KEX may still do it (RFC 4253 section 11.2).
+    let mut s = Server::new(config(false), rng(29));
+    s.receive(&[&b"SSH-2.0-Old\r\n"[..], &ignore, &clear(&lax_kexinit())].concat()).unwrap();
+}

@@ -8,7 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 pub use sex_spell::{AutocorrectRevert, SpellEngine, TextMode, WordBuf, WordSpan};
 
-use crate::{next_char, prev_char, Doc, Motion};
+use crate::{floor_char, next_char, Doc, Motion};
 
 /// Modifier key state (normalizes both `Ctrl` and `Super` cleanly).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,7 +288,7 @@ impl RichEditor {
         self.autocorrect.clear();
         self.ghost = None;
         let text = self.doc.text_str();
-        let clamped = byte_idx.min(text.len());
+        let clamped = floor_char(text.as_bytes(), byte_idx.min(text.len()));
         let span = if self.mode != TextMode::Password {
             sex_spell::word_span_at(text, clamped)
         } else {
@@ -826,9 +826,8 @@ impl RichEditor {
 
     /// Moves caret strictly within valid character boundaries (utility for custom renderers).
     pub fn clamp_cursor(&mut self) {
-        let len = self.doc.len();
-        if self.doc.cursor > len {
-            let clamped = prev_char(self.doc.text(), len);
+        let clamped = floor_char(self.doc.text(), self.doc.cursor.min(self.doc.len()));
+        if self.doc.cursor != clamped {
             self.doc.click_at(clamped, false);
         }
     }
