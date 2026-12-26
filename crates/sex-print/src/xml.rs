@@ -36,14 +36,49 @@ impl Element {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error;
 
-fn local(name: &str) -> &str { name.rsplit(':').next().unwrap_or(name) }
+pub const MAX_DOC_BYTES: usize = 1024 * 1024;
+pub const MAX_DEPTH: usize = 64;
+pub const MAX_ELEMENTS: usize = 4096;
+pub const MAX_TAG_BYTES: usize = 16 * 1024;
 
-fn unescape(s: &str, out: &mut String) {
+fn is_valid_name_part(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    let ok_start = |c: char| c.is_alphabetic() || c == '_' || c == '-';
+    let ok_cont = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    ok_start(first) && chars.all(ok_cont)
+}
+
+fn parse_qname(name: &str) -> Option<&str> {
+    if name.is_empty() {
+        return None;
+    }
+    match name.split_once(':') {
+        Some((prefix, local)) => {
+            if is_valid_name_part(prefix) && is_valid_name_part(local) {
+                Some(local)
+            } else {
+                None
+            }
+        }
+        None => is_valid_name_part(name).then_some(name),
+    }
+}
+
+fn is_valid_xml_char(c: char) -> bool {
+    let u = c as u32;
+    matches!(u, 0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+fn unescape(s: &str, out: &mut String) -> Result<(), Error> {
     let mut rest = s;
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let after = &rest[i..];
-        let Some(end) = after.find(';') else { out.push_str(after); return };
+        let Some(end) = after.find(';') else {
+            out.push_str(after);
+            return Ok(());
+        };
         let ent = &after[1..end];
         match ent {
             "amp" => out.push('&'),
@@ -52,73 +87,151 @@ fn unescape(s: &str, out: &mut String) {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ => {
-                let n = ent.strip_prefix("#x").and_then(|h| u32::from_str_radix(h, 16).ok())
-                    .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()));
-                match n.and_then(char::from_u32) { Some(c) => out.push(c), None => out.push_str(&after[..=end]) }
+                if let Some(hex) = ent.strip_prefix("#x") {
+                    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(Error);
+                    }
+                    let c = u32::from_str_radix(hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .filter(|&c| is_valid_xml_char(c))
+                        .ok_or(Error)?;
+                    out.push(c);
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(Error);
+                    }
+                    let c = dec
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .filter(|&c| is_valid_xml_char(c))
+                        .ok_or(Error)?;
+                    out.push(c);
+                } else {
+                    // Never expand custom/DTD entities (prevents Billion Laughs).
+                    out.push_str(&after[..=end]);
+                }
             }
         }
         rest = &after[end + 1..];
     }
     out.push_str(rest);
+    Ok(())
 }
 
 /// The document's root element.
+///
+/// Enforces bounded document size, nesting depth, element count, and tag size,
+/// and rejects DTD / `<!DOCTYPE` / `<!ENTITY` declarations to prevent entity
+/// expansion (Billion Laughs) and stack overflow DoS.
 pub fn parse(doc: &str) -> Result<Element, Error> {
+    if doc.len() > MAX_DOC_BYTES || doc.bytes().any(|b| b == 0) {
+        return Err(Error);
+    }
     let mut stack: Vec<Element> = Vec::new();
-    let mut root = None;
+    let mut root: Option<Element> = None;
+    let mut element_count = 0usize;
     let mut rest = doc;
     while !rest.is_empty() {
         let Some(lt) = rest.find('<') else {
-            if let Some(top) = stack.last_mut() { unescape(rest, &mut top.text); }
+            if let Some(top) = stack.last_mut() {
+                unescape(rest, &mut top.text)?;
+            } else if !rest.trim().is_empty() {
+                return Err(Error);
+            }
             break;
         };
         if lt > 0 {
-            if let Some(top) = stack.last_mut() { unescape(&rest[..lt], &mut top.text); }
+            let chunk = &rest[..lt];
+            if let Some(top) = stack.last_mut() {
+                unescape(chunk, &mut top.text)?;
+            } else if !chunk.trim().is_empty() {
+                return Err(Error);
+            }
         }
         rest = &rest[lt..];
         if let Some(r) = rest.strip_prefix("<!--") {
-            rest = &r[r.find("-->").ok_or(Error)? + 3..];
-        } else if let Some(r) = rest.strip_prefix("<![CDATA[") {
-            let end = r.find("]]>").ok_or(Error)?;
-            if let Some(top) = stack.last_mut() { top.text.push_str(&r[..end]); }
+            let end = r.find("-->").ok_or(Error)?;
             rest = &r[end + 3..];
-        } else if rest.starts_with("<?") || rest.starts_with("<!") {
-            rest = &rest[rest.find('>').ok_or(Error)? + 1..];
+        } else if let Some(r) = rest.strip_prefix("<![CDATA[") {
+            let top = stack.last_mut().ok_or(Error)?;
+            let end = r.find("]]>").ok_or(Error)?;
+            top.text.push_str(&r[..end]);
+            rest = &r[end + 3..];
+        } else if let Some(r) = rest.strip_prefix("<?") {
+            let rb = r.as_bytes();
+            let search_len = rb.len().min(MAX_TAG_BYTES);
+            let end = rb[..search_len].windows(2).position(|w| w == b"?>").ok_or(Error)?;
+            rest = &r[end + 2..];
+        } else if rest.starts_with("<!") {
+            // Reject <!DOCTYPE, <!ENTITY, <!ELEMENT, etc.
+            return Err(Error);
         } else if let Some(r) = rest.strip_prefix("</") {
-            let end = r.find('>').ok_or(Error)?;
+            let rb = r.as_bytes();
+            let search_len = rb.len().min(MAX_TAG_BYTES);
+            let end = rb[..search_len].iter().position(|&b| b == b'>').ok_or(Error)?;
+            let close_name = parse_qname(r[..end].trim()).ok_or(Error)?;
             let e = stack.pop().ok_or(Error)?;
-            if e.name != local(r[..end].trim()) { return Err(Error); }
-            match stack.last_mut() { Some(p) => p.children.push(e), None => root = Some(e) }
+            if e.name != close_name { return Err(Error); }
+            match stack.last_mut() {
+                Some(p) => p.children.push(e),
+                None => {
+                    if root.is_some() { return Err(Error); }
+                    root = Some(e);
+                }
+            }
             rest = &r[end + 1..];
         } else {
+            if stack.is_empty() && root.is_some() {
+                return Err(Error);
+            }
             // A start tag; attribute values may hold '>' inside quotes.
             let b = rest.as_bytes();
+            let limit = b.len().min(MAX_TAG_BYTES);
             let mut i = 1;
             let mut quote = 0u8;
-            while i < b.len() {
+            let mut found = false;
+            while i < limit {
                 match b[i] {
                     q @ (b'"' | b'\'') if quote == 0 => quote = q,
                     q if q == quote => quote = 0,
-                    b'>' if quote == 0 => break,
+                    b'<' if quote == 0 => return Err(Error),
+                    b'>' if quote == 0 => { found = true; break; }
                     _ => {}
                 }
                 i += 1;
             }
-            if i >= b.len() { return Err(Error); }
-            let inner = &rest[1..i];
-            let empty = inner.ends_with('/');
-            let inner = inner.trim_end_matches('/');
-            let name = inner.split(|c: char| c.is_whitespace()).next().unwrap_or("");
-            if name.is_empty() { return Err(Error); }
-            let e = Element { name: local(name).to_string(), ..Default::default() };
+            if !found || quote != 0 { return Err(Error); }
+            let raw_inner = &rest[1..i];
+            let (inner, empty) = match raw_inner.strip_suffix('/') {
+                Some(s) => (s, true),
+                None => (raw_inner, false),
+            };
+            let name_end = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
+            let qname = &inner[..name_end];
+            let local_name = parse_qname(qname).ok_or(Error)?;
+            element_count += 1;
+            if element_count > MAX_ELEMENTS {
+                return Err(Error);
+            }
+            let e = Element { name: local_name.to_string(), ..Default::default() };
             if empty {
-                match stack.last_mut() { Some(p) => p.children.push(e), None => root = Some(e) }
+                match stack.last_mut() {
+                    Some(p) => p.children.push(e),
+                    None => {
+                        if root.is_some() { return Err(Error); }
+                        root = Some(e);
+                    }
+                }
             } else {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(Error);
+                }
                 stack.push(e);
             }
             rest = &rest[i + 1..];
         }
-        if root.is_some() && stack.is_empty() { break; }
     }
     if !stack.is_empty() { return Err(Error); }
     root.ok_or(Error)
