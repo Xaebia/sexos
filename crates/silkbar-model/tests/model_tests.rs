@@ -152,3 +152,59 @@ fn test_civil_clock_state_machine() {
     let res_term = clock.receive(caller, expected, [enc_next.kind as u64, ((enc_next.index as u64) << 32) | enc_next.a as u64, enc_next.b as u64], 10000, 20000, 30);
     assert_eq!(res_term, Err(Reject::Terminal));
 }
+
+#[test]
+fn test_media_capture_tracker_prevents_cross_pd_spoof_and_suppression() {
+    let mut bar = for_desktop_width(1280).unwrap();
+    let mut tracker = MediaCaptureTracker::new();
+    let kind = UpdateKind::SetMediaCapture as u64;
+
+    // Anonymous apply_raw_update must reject SetMediaCapture directly.
+    assert!(!apply_raw_update(&mut bar, UpdateKind::SetMediaCapture as u32, 0, 3, 0));
+    assert_eq!(bar.bell_state.media_capture_mask, 0);
+
+    // Kaleidoscope (PD 7) activates cam (1) + mic (2) -> aggregate 3.
+    assert_eq!(tracker.apply(&mut bar, 7, kind, 3, 0), Ok(true));
+    assert_eq!(bar.bell_state.media_capture_mask, 3);
+    assert_eq!(tracker.owner_mask(7), 3);
+
+    // Unrelated PD 9 tries to clear / suppress the indicator with mask=0 -> rejected/no-op!
+    assert_eq!(tracker.apply(&mut bar, 9, kind, 0, 0), Ok(false));
+    assert_eq!(bar.bell_state.media_capture_mask, 3);
+    assert_eq!(tracker.owner_mask(7), 3);
+
+    // Unrelated PD 9 exits -> retire_owner(9) leaves PD 7's active indicator lit!
+    assert!(!tracker.retire_owner(&mut bar, 9));
+    assert_eq!(bar.bell_state.media_capture_mask, 3);
+
+    // High-word alias, out-of-range mask, nonzero b, or PD 0 must be rejected.
+    assert_eq!(tracker.apply(&mut bar, 7, kind | (1 << 32), 0, 0), Err(()));
+    assert_eq!(tracker.apply(&mut bar, 7, kind, 4, 0), Err(()));
+    assert_eq!(tracker.apply(&mut bar, 7, kind, 0, 1), Err(()));
+    assert_eq!(tracker.apply(&mut bar, 0, kind, 1, 0), Err(()));
+    assert_eq!(bar.bell_state.media_capture_mask, 3);
+
+    // Multi-owner aggregation: PD 7 drops to cam-only (1), PD 12 adds mic (2) -> 3.
+    assert_eq!(tracker.apply(&mut bar, 7, kind, 1, 0), Ok(true));
+    assert_eq!(bar.bell_state.media_capture_mask, 1);
+    assert_eq!(tracker.apply(&mut bar, 12, kind, 2, 0), Ok(true));
+    assert_eq!(bar.bell_state.media_capture_mask, 3);
+
+    // PD 12 clears its own entry -> PD 7 cam-only (1) remains lit!
+    assert_eq!(tracker.apply(&mut bar, 12, kind, 0, 0), Ok(true));
+    assert_eq!(bar.bell_state.media_capture_mask, 1);
+
+    // Fill remaining 15 slots (16 total) and verify 17th caller is rejected safely.
+    for pd in 20..35 {
+        assert!(tracker.apply(&mut bar, pd, kind, 2, 0).is_ok());
+    }
+    assert_eq!(tracker.apply(&mut bar, 99, kind, 1, 0), Err(()));
+
+    // Clean up all remaining PDs -> indicator extinguishes cleanly to 0.
+    assert!(tracker.retire_owner(&mut bar, 7));
+    for pd in 20..35 {
+        let _ = tracker.retire_owner(&mut bar, pd);
+    }
+    assert_eq!(bar.bell_state.media_capture_mask, 0);
+    assert_eq!(tracker.aggregate_mask(), 0);
+}

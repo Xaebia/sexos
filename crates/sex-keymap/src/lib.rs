@@ -140,6 +140,29 @@ impl Keyboard {
         true
     }
 
+    /// Updates the cycle list like [`Self::choose`], but preserves the currently active
+    /// layout if it is still present in `names` (e.g. when only `locale.language` changes).
+    pub fn choose_keeping_active<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> bool {
+        let prev = self.ready.then(|| self.layout().name);
+        let mut chosen = [0u8; MAX_CHOSEN];
+        let mut n = 0;
+        for name in names {
+            if let Some(i) = layouts::by_name(name.trim()) {
+                if n < MAX_CHOSEN && !chosen[..n].contains(&(i as u8)) { chosen[n] = i as u8; n += 1; }
+            }
+        }
+        if n == 0 { return false; }
+        let active_idx = prev
+            .and_then(|name| (0..n).find(|&idx| layouts::ALL[chosen[idx] as usize].name == name))
+            .unwrap_or(0);
+        if !self.load(chosen[active_idx] as usize) { return false; }
+        self.chosen = chosen;
+        self.chosen_len = n;
+        self.active = active_idx;
+        self.ready = true;
+        true
+    }
+
     /// The next chosen layout (wrapping); returns it.
     pub fn next_layout(&mut self) -> &'static layouts::Def {
         self.ready();

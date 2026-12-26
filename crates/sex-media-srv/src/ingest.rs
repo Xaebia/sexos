@@ -12,7 +12,7 @@
 
 use crate::catalog::{
     AudiobookChapter, AudiobookMeta, BookFormat, BookMeta, DocumentMeta, FileLendRef, ItemId,
-    KindTag, MediaCatalog, MediaKind, MovieMeta, PhotoMeta, TrackMeta, VideoStreamInfo,
+    KindTag, MediaCatalog, MediaKind, MovieMeta, PhotoMeta, TrackMeta, UserId, VideoStreamInfo,
 };
 use crate::http::{HttpRequest, HttpResponse, Method};
 use crate::json::{self, JsonBuf};
@@ -429,14 +429,115 @@ pub struct IngestRecord {
     pub ingested_epoch: u64,
 }
 
+/// Default virtual media roots permitted by [`IngestPipeline::new`].
+/// Host daemons MUST override these via [`IngestPipeline::set_allowed_roots`] using
+/// canonicalized operator `--media-dir` paths.
+pub const DEFAULT_ALLOWED_ROOTS: &[&str] = &[
+    "/srv/media",
+    "/srv/tv",
+    "/srv/movies",
+    "/srv/music",
+    "/srv/books",
+    "/srv/audiobooks",
+    "/srv/photos",
+    "/srv/docs",
+];
+
+fn normalize_root(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || !raw.starts_with('/')
+        || raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        // Refuse bare "/" so the root jail cannot be accidentally disabled.
+        return None;
+    }
+    for seg in trimmed[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+    }
+    Some(String::from(trimmed))
+}
+
+/// Strictly validate that `raw` is a clean absolute path without traversal (`..`/`.`),
+/// NUL/control bytes, backslashes, or double slashes, and lies strictly inside one of
+/// `allowed_roots`. Fails closed when `allowed_roots` is empty.
+pub fn validate_jailed_path(raw: &str, allowed_roots: &[String]) -> Result<String, &'static str> {
+    if allowed_roots.is_empty() {
+        return Err("no allowed media roots configured");
+    }
+    if raw.is_empty() {
+        return Err("empty path");
+    }
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err("path contains NUL or control characters");
+    }
+    if raw.contains('\\') {
+        return Err("path contains disallowed backslash");
+    }
+    if !raw.starts_with('/') {
+        return Err("path must be absolute");
+    }
+    if raw.ends_with('/') {
+        return Err("path must refer to a file, not a directory");
+    }
+    let mut seg_count = 0usize;
+    for seg in raw[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("path traversal or empty path segment rejected");
+        }
+        seg_count += 1;
+    }
+    if seg_count == 0 {
+        return Err("path must refer to a file");
+    }
+
+    let contained = allowed_roots.iter().any(|root| {
+        let r = root.trim_end_matches('/');
+        !r.is_empty()
+            && raw.starts_with(r)
+            && raw.as_bytes().get(r.len()) == Some(&b'/')
+    });
+    if !contained {
+        return Err("path escapes allowed media root");
+    }
+    Ok(String::from(raw))
+}
+
+/// Strictly validate a single-component upload filename (no directory separators,
+/// traversal tokens, NUL, or control characters).
+pub fn validate_upload_filename(name: &str) -> Result<&str, &'static str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains("..") {
+        return Err("invalid upload filename");
+    }
+    if name
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+    {
+        return Err("upload filename contains disallowed characters");
+    }
+    Ok(name)
+}
+
 /// Unified Ingest, Classification, Artwork & Library Scanner state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct IngestPipeline {
     next_ingest_id: u64,
     next_synthetic_inode: u64,
+    allowed_roots: Vec<String>,
     indexed_paths: BTreeMap<String, ItemId>,
     artwork_links: BTreeMap<ItemId, String>,
     history: Vec<IngestRecord>,
+}
+
+impl Default for IngestPipeline {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IngestPipeline {
@@ -444,10 +545,41 @@ impl IngestPipeline {
         Self {
             next_ingest_id: 1,
             next_synthetic_inode: 900_000,
+            allowed_roots: DEFAULT_ALLOWED_ROOTS
+                .iter()
+                .map(|&s| String::from(s))
+                .collect(),
             indexed_paths: BTreeMap::new(),
             artwork_links: BTreeMap::new(),
             history: Vec::new(),
         }
+    }
+
+    /// Return the configured media root-jail directories.
+    pub fn allowed_roots(&self) -> &[String] {
+        &self.allowed_roots
+    }
+
+    /// Replace the allowed media root-jail directories. Invalid roots (including `/`,
+    /// relative paths, or paths with `..`/NUL) are silently discarded; passing an empty
+    /// list fails closed for all path-based ingest.
+    pub fn set_allowed_roots(&mut self, roots: Vec<String>) {
+        self.allowed_roots = roots
+            .into_iter()
+            .filter_map(|r| normalize_root(&r))
+            .collect();
+    }
+
+    /// Add one validated root-jail directory. Returns `false` if `root` is invalid.
+    pub fn add_allowed_root(&mut self, root: impl Into<String>) -> bool {
+        let raw = root.into();
+        let Some(norm) = normalize_root(&raw) else {
+            return false;
+        };
+        if !self.allowed_roots.contains(&norm) {
+            self.allowed_roots.push(norm);
+        }
+        true
     }
 
     pub fn history(&self) -> &[IngestRecord] {
@@ -467,13 +599,16 @@ impl IngestPipeline {
         catalog: &mut MediaCatalog,
         path: &str,
         bytes: &[u8],
-        file: FileLendRef,
+        mut file: FileLendRef,
         category_hint: Option<&str>,
         now_epoch: u64,
     ) -> Option<IngestRecord> {
+        let jailed_file_path = validate_jailed_path(&file.path, &self.allowed_roots).ok()?;
+        let jailed_parse_path = validate_jailed_path(path, &self.allowed_roots).ok()?;
+        file.path = jailed_file_path;
         self.ingest_inner(
             catalog,
-            path,
+            &jailed_parse_path,
             bytes,
             file,
             category_hint,
@@ -486,8 +621,10 @@ impl IngestPipeline {
     pub fn ingest_cow_reflink(
         &mut self,
         catalog: &mut MediaCatalog,
-        event: AcquireImportEvent,
+        mut event: AcquireImportEvent,
     ) -> Option<IngestRecord> {
+        let jailed_dest = validate_jailed_path(&event.dest_path, &self.allowed_roots).ok()?;
+        event.dest_path = jailed_dest;
         let cls = classify_media(
             &event.dest_path,
             &event.header_bytes,
@@ -518,19 +655,23 @@ impl IngestPipeline {
         let mut report = ScanReport::default();
         for e in entries {
             report.scanned += 1;
-            if self.indexed_paths.contains_key(&e.path) {
+            let Ok(jailed_path) = validate_jailed_path(&e.path, &self.allowed_roots) else {
+                report.unsupported += 1;
+                continue;
+            };
+            if self.indexed_paths.contains_key(&jailed_path) {
                 report.skipped_existing += 1;
                 continue;
             }
-            let cls = classify_media(&e.path, &e.header_bytes, None);
+            let cls = classify_media(&jailed_path, &e.header_bytes, None);
             if cls.class == MediaClass::Unknown {
                 report.unsupported += 1;
                 continue;
             }
-            let file = FileLendRef::new(e.inode, e.size_bytes, cls.mime, e.path.clone());
+            let file = FileLendRef::new(e.inode, e.size_bytes, cls.mime, jailed_path.clone());
             if let Some(rec) = self.ingest_inner(
                 catalog,
-                &e.path,
+                &jailed_path,
                 &e.header_bytes,
                 file,
                 None,
@@ -1024,6 +1165,28 @@ fn parse_author_title(path: &str) -> (String, String) {
     (author, stem)
 }
 
+fn forbidden(msg: &str) -> HttpResponse {
+    let mut j = JsonBuf::new();
+    j.begin_object();
+    j.field_str("error", msg);
+    j.end_object();
+    HttpResponse::json(403, j.into_string())
+}
+
+fn require_user(catalog: &MediaCatalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    req.auth_token()
+        .and_then(|t| catalog.user_by_token(&t))
+        .ok_or_else(|| HttpResponse::unauthorized("authentication required"))
+}
+
+fn require_admin(catalog: &MediaCatalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    let uid = require_user(catalog, req)?;
+    if !catalog.is_admin(uid) {
+        return Err(forbidden("admin privileges required"));
+    }
+    Ok(uid)
+}
+
 pub fn handle_request(
     pipeline: &mut IngestPipeline,
     catalog: &mut MediaCatalog,
@@ -1032,22 +1195,42 @@ pub fn handle_request(
     let path = req.path.trim_end_matches('/');
 
     if path == "/api/v1/upload" && req.method == Method::Post {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_upload(pipeline, catalog, req));
     }
     if path == "/api/v1/ingest/cow-reflink" && req.method == Method::Post {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_cow_reflink(pipeline, catalog, req));
     }
     if path == "/api/v1/ingest/history" && req.method == Method::Get {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_ingest_history(pipeline));
     }
     if path == "/api/v1/library/summary" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_library_summary(catalog, pipeline));
     }
     if path == "/api/v1/documents" && req.method == Method::Get {
-        return Some(handle_documents(catalog));
+        let uid = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_documents(catalog, catalog.is_admin(uid)));
     }
     if path == "/api/v1/photos" && req.method == Method::Get {
-        return Some(handle_photos(catalog));
+        let uid = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_photos(catalog, catalog.is_admin(uid)));
     }
 
     None
@@ -1065,9 +1248,9 @@ fn handle_upload(
         .unwrap_or(false)
         || body_str.trim_start().starts_with('{');
 
-    let (filename, path, size_bytes, inode, hint, raw_bytes): (
+    let (filename, explicit_path, size_bytes, inode, hint, raw_bytes): (
         String,
-        String,
+        Option<String>,
         u64,
         u64,
         Option<String>,
@@ -1077,7 +1260,7 @@ fn handle_upload(
             .or_else(|| req.header("X-Filename").map(String::from))
             .unwrap_or_default();
         let fpath = json::extract_str(body_str, "path")
-            .unwrap_or_else(|| format!("/srv/media/uploads/{}", fname));
+            .or_else(|| req.header("X-File-Path").map(String::from));
         let size = json::extract_u64(body_str, "size_bytes").unwrap_or(req.body.len() as u64);
         let ino = json::extract_u64(body_str, "inode").unwrap_or_else(|| pipeline.alloc_inode());
         let hint = json::extract_str(body_str, "category")
@@ -1089,10 +1272,7 @@ fn handle_upload(
             .map(String::from)
             .or_else(|| req.query_param("filename"))
             .unwrap_or_default();
-        let fpath = req
-            .header("X-File-Path")
-            .map(String::from)
-            .unwrap_or_else(|| format!("/srv/media/uploads/{}", fname));
+        let fpath = req.header("X-File-Path").map(String::from);
         let size = req.body.len() as u64;
         let ino = pipeline.alloc_inode();
         let hint = req
@@ -1102,12 +1282,38 @@ fn handle_upload(
         (fname, fpath, size, ino, hint, req.body.as_slice())
     };
 
-    if filename.is_empty() && path.ends_with('/') {
-        return HttpResponse::bad_request("missing filename or X-Filename header");
-    }
+    let jailed_path = if let Some(raw_path) = explicit_path {
+        match validate_jailed_path(&raw_path, &pipeline.allowed_roots) {
+            Ok(p) => p,
+            Err(msg) => return forbidden(msg),
+        }
+    } else {
+        if filename.is_empty() {
+            return HttpResponse::bad_request("missing filename or X-Filename header");
+        }
+        let safe_name = match validate_upload_filename(&filename) {
+            Ok(n) => n,
+            Err(msg) => return HttpResponse::bad_request(msg),
+        };
+        let Some(root) = pipeline.allowed_roots.first() else {
+            return forbidden("no allowed media roots configured");
+        };
+        let candidate = format!("{}/uploads/{}", root.trim_end_matches('/'), safe_name);
+        match validate_jailed_path(&candidate, &pipeline.allowed_roots) {
+            Ok(p) => p,
+            Err(msg) => return forbidden(msg),
+        }
+    };
 
-    let file = FileLendRef::new(inode, size_bytes, "application/octet-stream", path.clone());
-    match pipeline.ingest_upload(catalog, &path, raw_bytes, file, hint.as_deref(), req.now_epoch) {
+    let file = FileLendRef::new(inode, size_bytes, "application/octet-stream", jailed_path.clone());
+    match pipeline.ingest_upload(
+        catalog,
+        &jailed_path,
+        raw_bytes,
+        file,
+        hint.as_deref(),
+        req.now_epoch,
+    ) {
         Some(rec) => render_ingest_record_response(201, &rec),
         None => HttpResponse::bad_request("unsupported media container or unknown file type"),
     }
@@ -1119,10 +1325,27 @@ fn handle_cow_reflink(
     req: &HttpRequest,
 ) -> HttpResponse {
     let body = req.body_str();
-    let Some(dest_path) = json::extract_str(body, "dest_path") else {
+    let Some(raw_dest_path) = json::extract_str(body, "dest_path") else {
         return HttpResponse::bad_request("missing dest_path");
     };
-    let source_path = json::extract_str(body, "source_path").unwrap_or_else(|| dest_path.clone());
+    let dest_path = match validate_jailed_path(&raw_dest_path, &pipeline.allowed_roots) {
+        Ok(p) => p,
+        Err(msg) => return forbidden(msg),
+    };
+    let source_path = match json::extract_str(body, "source_path") {
+        Some(src) => {
+            if src.is_empty()
+                || !src.starts_with('/')
+                || src.ends_with('/')
+                || src.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f || b == b'\\')
+                || src[1..].split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
+                return HttpResponse::bad_request("invalid source_path");
+            }
+            src
+        }
+        None => dest_path.clone(),
+    };
     let inode = json::extract_u64(body, "inode").unwrap_or_else(|| pipeline.alloc_inode());
     let size_bytes = json::extract_u64(body, "size_bytes").unwrap_or(0);
     let reflink_cow = json::extract_bool(body, "reflink_cow").unwrap_or(true);
@@ -1206,7 +1429,15 @@ fn handle_library_summary(catalog: &MediaCatalog, pipeline: &IngestPipeline) -> 
     HttpResponse::json(200, j.into_string())
 }
 
-fn handle_documents(catalog: &MediaCatalog) -> HttpResponse {
+fn display_path_for_caller(path: &str, is_admin: bool) -> &str {
+    if is_admin {
+        path
+    } else {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+}
+
+fn handle_documents(catalog: &MediaCatalog, is_admin: bool) -> HttpResponse {
     let mut j = JsonBuf::with_capacity(512);
     j.begin_object();
     j.field_array("documents", |j| {
@@ -1219,7 +1450,7 @@ fn handle_documents(catalog: &MediaCatalog) -> HttpResponse {
                     j.field_str("format", &d.format);
                     j.field_u64("page_count", d.page_count as u64);
                     j.field_u64("size_bytes", d.file.size_bytes);
-                    j.field_str("path", &d.file.path);
+                    j.field_str("path", display_path_for_caller(&d.file.path, is_admin));
                     j.field_array("tags", |j| {
                         for t in &d.tags {
                             j.str_val(t);
@@ -1233,7 +1464,7 @@ fn handle_documents(catalog: &MediaCatalog) -> HttpResponse {
     HttpResponse::json(200, j.into_string())
 }
 
-fn handle_photos(catalog: &MediaCatalog) -> HttpResponse {
+fn handle_photos(catalog: &MediaCatalog, is_admin: bool) -> HttpResponse {
     let mut j = JsonBuf::with_capacity(512);
     j.begin_object();
     j.field_array("photos", |j| {
@@ -1248,7 +1479,7 @@ fn handle_photos(catalog: &MediaCatalog) -> HttpResponse {
                     j.field_u64("taken_epoch", p.taken_epoch);
                     j.field_bool("is_video", p.is_video);
                     j.field_str("camera", &p.camera_model);
-                    j.field_str("path", &p.file.path);
+                    j.field_str("path", display_path_for_caller(&p.file.path, is_admin));
                     if let Some(thumb) = &p.thumbnail_url {
                         j.field_str("thumbnail_url", thumb);
                     }

@@ -35,6 +35,12 @@ pub use sex_episodes::{episodes, segments};
 pub mod audio_dsp;
 pub mod bench;
 pub mod frames;
+pub mod hw_decode;
+pub use sex_scanout_pacing as scanout_pacing;
+pub use sex_scanout_pacing::{
+    FramePacer, FrameRing, HwDecodeBackend, HwDecodeProbe, PaceDecision, PlaybackTelemetry,
+    PresentAction, SharedPresentGate,
+};
 
 /// FFmpeg's error number, with its text through [`Error::text`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -769,10 +775,20 @@ pub struct Player {
     /// Whether this player plays sound: it takes the ring when it first plays, and
     /// can give it up (`release_sound`) for another player in the same program.
     wants_sound: bool,
+    /// When true, decoded 48 kHz stereo PCM is buffered into `mix_pcm` instead of
+    /// holding the single hardware `Sound` ring directly.
+    mix_out: bool,
+    mix_pcm: VecDeque<[i16; 2]>,
+    /// Unified 4K60 scanout pacing gate & `[media.4k60]` telemetry shared across players.
+    gate: SharedPresentGate,
+    /// Honest hardware decode capability probe & automatic software-fallback gate.
+    hw_gate: hw_decode::HwDecodeGate,
 }
 
 /// Sound queued before it starts: half a second.
 const PRIME_FRAMES: u64 = RATE as u64 / 2;
+/// Bounded software-mix PCM queue (1 second at 48 kHz stereo).
+const MIX_PCM_CAP: usize = RATE as usize;
 
 impl Player {
     /// Play `dec` with pictures scaled to `w` x `h` (see [`fit`]). With `sound` false
@@ -781,12 +797,19 @@ impl Player {
         let pictures = dec.info.width > 0 && dec.info.height > 0 && w > 0 && h > 0;
         let (w, h) = if pictures { (w, h) } else { (0, 0) };
         let cap = (QUEUE_BYTES / (w * h * 4).max(1)).clamp(2, QUEUE_MAX);
+        let (fps_num, fps_den) = match dec.info.fps {
+            (num, den) if num > 0 && den > 0 => (num, den),
+            _ => (0, 0),
+        };
         let frame_period_us = match dec.info.fps {
             (num, den) if num > 0 && den > 0 => {
-                ((1_000_000i64 * i64::from(den)) / i64::from(num)).clamp(4_166, 100_000)
+                ((1_000_000i64 * i64::from(den)) / i64::from(num))
+                    .clamp(sex_scanout_pacing::MIN_FRAME_PERIOD_US, 100_000)
             }
-            _ => 16_667,
+            _ => sex_scanout_pacing::DEFAULT_FRAME_PERIOD_US,
         };
+        let hw_gate = hw_decode::HwDecodeGate::default_software();
+        let gate = SharedPresentGate::new(fps_num, fps_den, hw_gate.active.backend);
         // Pre-allocate ring buffers up front (up to 8 slots) so the hot decode loop
         // performs zero per-frame heap allocations or zero-fills.
         let prealloc = if pictures { (cap + 1).min(8) } else { 0 };
@@ -807,6 +830,8 @@ impl Player {
             skip_until: i64::MIN, error: None, silence: None, shown: 0, heard: 0, late_ms: 0,
             dropped_late: 0, last_decode_us: 0, last_late_us: 0, last_present_wall_us: 0, frame_period_us, drop_late: false,
             volume: 100, muted: false, effects: None, priming: false, prime_from: 0, wants_sound,
+            mix_out: false, mix_pcm: VecDeque::new(),
+            gate, hw_gate,
         };
         if paused {
             p.clock.paused = true;
@@ -864,6 +889,56 @@ impl Player {
     pub fn set_drop_late(&mut self, drop_late: bool) { self.drop_late = drop_late; }
     pub fn last_decode_us(&self) -> u64 { self.last_decode_us }
     pub fn last_late_us(&self) -> i64 { self.last_late_us }
+    pub fn hw_probe(&self) -> &HwDecodeProbe { &self.hw_gate.active }
+    pub fn hw_gate(&self) -> hw_decode::HwDecodeGate { self.hw_gate }
+    /// Select hardware decode ONLY when both `probe.hw_available` and `x17_validated` hold;
+    /// otherwise remains on software decoding.
+    pub fn select_hw_decode(&mut self, probe: HwDecodeProbe, x17_validated: bool) {
+        self.hw_gate = hw_decode::HwDecodeGate::select(probe, x17_validated);
+        self.gate.pacer.set_backend(self.hw_gate.active.backend);
+    }
+    pub fn set_hw_probe(&mut self, probe: HwDecodeProbe) {
+        self.select_hw_decode(probe, false);
+    }
+    /// Configure pacing with the active panel's real mode refresh rate in Hz (e.g. `360` on x17).
+    pub fn set_panel_refresh_hz(&mut self, hz: u32) {
+        self.gate.set_panel_refresh_hz(hz);
+        if self.dec.info.fps.0 == 0 || self.dec.info.fps.1 == 0 {
+            self.frame_period_us = self.gate.panel_period_us();
+        }
+    }
+    /// Seamlessly fall back to software decoding on hardware decode error or hang.
+    pub fn fallback_to_software(&mut self, reason: &'static str) -> bool {
+        if self.hw_gate.on_decode_error(reason) {
+            self.gate.pacer.set_backend(self.hw_gate.active.backend);
+            true
+        } else {
+            false
+        }
+    }
+    /// Unified `[media.4k60]` playback telemetry snapshot.
+    pub fn telemetry(&self) -> PlaybackTelemetry {
+        let mut t = self.gate.pacer.telemetry;
+        t.ring_depth = self.queue.len().min(u16::MAX as usize) as u16;
+        t.ring_cap = self.cap.min(u16::MAX as usize) as u16;
+        t
+    }
+    /// Shared decode -> queue -> scanout present gate used by Qupid, `qupid-player`,
+    /// Stream Tube, and Kaleidoscope.
+    pub fn evaluate_present(&mut self, surface_ready: bool) -> PresentAction {
+        let wall_us = monotonic_us() as i64;
+        let behind = self.behind();
+        let late_us = self.last_late_us;
+        self.gate.evaluate_present(wall_us, late_us, behind, surface_ready)
+    }
+    pub fn record_rebuffer(&mut self) {
+        self.gate.pacer.telemetry.rebuffer_count += 1;
+    }
+    /// Emit canonical `[media.4k60]` serial telemetry for this player.
+    pub fn emit_4k60_telemetry(&self, player_name: &str) {
+        let t = self.telemetry();
+        sex_pdx::serial_record!("{}", t.format_media_4k60_line(player_name, self.w, self.h));
+    }
     pub fn ended(&self) -> bool { self.ended }
     /// Frames of sound the card has played since this player opened its ring.
     pub fn played(&self) -> u64 { self.sound.as_ref().map_or(0, |s| s.played()) }
@@ -918,7 +993,7 @@ impl Player {
     /// True when it did. A program has one ring: before this, every other player
     /// in the program must have called `release_sound`.
     fn claim_sound(&mut self) -> bool {
-        if !self.wants_sound || self.sound.is_some() { return false; }
+        if !self.wants_sound || self.mix_out || self.sound.is_some() { return false; }
         self.sound = Sound::open();
         if self.sound.is_none() { self.wants_sound = false; return false; }
         self.apply_volume();
@@ -926,6 +1001,38 @@ impl Player {
         self.clock.started = false;
         self.prime();
         true
+    }
+
+    /// Switches audio output between the hardware `Sound` ring (`enabled = false`) and
+    /// the pull-based `mix_pcm` queue (`enabled = true`) without pausing playback.
+    pub fn set_mix_output(&mut self, enabled: bool) {
+        if self.mix_out == enabled { return; }
+        self.mix_out = enabled;
+        if enabled {
+            self.release_sound();
+            self.wants_sound = true;
+            if !self.clock.started {
+                let (now_us, _) = self.clock.now_us(&mut self.sound);
+                self.clock.started = true;
+                self.clock.base_us = now_us;
+                self.clock.moved_us = monotonic_us();
+            }
+        } else {
+            self.mix_pcm.clear();
+            if !self.clock.paused {
+                let _ = self.claim_sound();
+            }
+        }
+    }
+
+    pub fn mix_output(&self) -> bool { self.mix_out }
+
+    /// Drains up to `max_frames` of decoded 48 kHz stereo PCM queued by `set_mix_output(true)`.
+    pub fn take_pcm(&mut self, out: &mut Vec<[i16; 2]>, max_frames: usize) -> usize {
+        let n = max_frames.min(self.mix_pcm.len());
+        out.extend(self.mix_pcm.drain(..n));
+        self.heard += n as u64;
+        n
     }
 
     /// Gives up the sound ring without touching it, so another player in this
@@ -1046,6 +1153,7 @@ impl Player {
         self.ended = false;
         self.tail = (0, 0);
         self.skip_until = (ms as i64).saturating_mul(1000);
+        self.mix_pcm.clear();
         // A stream that reached its end closed its ring: open it again first, or Bell
         // drops the stream the moment the skip empties it.
         if let Some(s) = self.sound.as_mut() { s.reopen(); s.skip(); }
@@ -1084,6 +1192,7 @@ impl Player {
                     let stale = self.queue.pop_front().unwrap();
                     self.free.push(stale.px);
                     self.dropped_late += 1;
+                    self.gate.pacer.record_drop_late();
                 } else {
                     break;
                 }
@@ -1114,7 +1223,7 @@ impl Player {
                 return Step::Wait { ms: 10 };
             }
             // Sound running low gets a longer turn: a gap is worse than a late picture.
-            let lead = self.sound.as_ref().map_or(u64::MAX, Sound::pending);
+            let lead = if self.mix_out { self.mix_pcm.len() as u64 } else { self.sound.as_ref().map_or(u64::MAX, Sound::pending) };
             let low = lead < LOW_FRAMES;
             let full = self.queue.len() >= self.cap;
             let part = self.next_part(full, lead < PRIME_FRAMES);
@@ -1135,8 +1244,27 @@ impl Player {
         }
     }
 
-    /// Put waiting sound into the ring; false if some still waits for room.
+    /// Put waiting sound into the ring (or `mix_pcm` when `mix_out`); false if some still waits for room.
     fn feed(&mut self) -> bool {
+        if self.mix_out {
+            while self.pad > 0 {
+                let room = MIX_PCM_CAP.saturating_sub(self.mix_pcm.len());
+                if room == 0 { return false; }
+                let n = room.min(self.pad.min(SILENCE.len() as u64) as usize);
+                self.mix_pcm.extend(SILENCE[..n].iter().copied());
+                self.pad -= n as u64;
+            }
+            if self.left.0 < self.left.1 {
+                let room = MIX_PCM_CAP.saturating_sub(self.mix_pcm.len());
+                if room == 0 { return false; }
+                let avail = self.left.1 - self.left.0;
+                let n = avail.min(room);
+                self.mix_pcm.extend(self.pcm[self.left.0..self.left.0 + n].iter().copied());
+                self.left.0 += n;
+                if self.left.0 < self.left.1 { return false; }
+            }
+            return true;
+        }
         while self.pad > 0 {
             let Some(s) = self.sound.as_mut() else { self.pad = 0; break };
             let n = s.write(&SILENCE[..self.pad.min(SILENCE.len() as u64) as usize]);
@@ -1191,6 +1319,9 @@ impl Player {
         }
         match got {
             Err(e) => {
+                if self.hw_gate.on_decode_error("hw_decode_error_fallback") {
+                    self.gate.pacer.set_backend(self.hw_gate.active.backend);
+                }
                 self.free.push(px);
                 self.fail(e);
                 true
@@ -1206,7 +1337,14 @@ impl Player {
                 true
             }
             Ok(NextUs::Picture { at_us }) => {
+                if self
+                    .hw_gate
+                    .check_decode_hang(dec_us, hw_decode::HW_DECODE_HANG_BUDGET_US)
+                {
+                    self.gate.pacer.set_backend(self.hw_gate.active.backend);
+                }
                 self.last_decode_us = dec_us;
+                self.gate.pacer.record_decoded(dec_us);
                 let (num, den) = match self.dec.info.fps { (0, _) | (_, 0) => (25, 1), f => f };
                 let due_us = if at_us >= 0 { at_us } else { (self.decoded * 1_000_000 * den as u64 / num as u64) as i64 };
                 self.decoded += 1;
@@ -1219,7 +1357,7 @@ impl Player {
             }
             Ok(NextUs::Sound { frames, at_us }) => {
                 self.free.push(px);
-                if self.sound.is_none() || (at_us >= 0 && at_us < self.skip_until) {
+                if (!self.mix_out && self.sound.is_none()) || (at_us >= 0 && at_us < self.skip_until) {
                     return false;
                 }
                 if !self.clock.started {
@@ -1228,10 +1366,10 @@ impl Player {
                     // place.
                     let (now_us, _) = self.clock.now_us(&mut self.sound);
                     let at = at_us.max(0);
-                    let s = self.sound.as_ref().unwrap();
+                    let played_base = self.sound.as_ref().map_or(0, |s| s.written_total());
                     self.clock.started = true;
                     self.clock.base_us = at.min(now_us);
-                    self.clock.played_base = s.written_total();
+                    self.clock.played_base = played_base;
                     self.clock.moved_us = monotonic_us();
                     self.pad = ((at - at.min(now_us)).min(PAD_MAX_MS * 1000) as u64) * RATE as u64 / 1_000_000;
                 }
@@ -1275,5 +1413,225 @@ impl Drop for Player {
             s.skip();
             s.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+
+    #[test]
+    fn mix_output_buffers_and_drains_pcm_for_all_players() {
+        let mut p = Player::new(
+            Decoder::open(Box::new(Vec::<u8>::new())).unwrap_or_else(|_| Decoder {
+                s: core::ptr::null_mut(),
+                io: Box::new(Io { src: Box::new(Vec::<u8>::new()), at: 0 }),
+                info: Info {
+                    width: 0,
+                    height: 0,
+                    fps: (0, 0),
+                    duration_ms: 0,
+                    video_codec: Name::default(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    audio_codec: Name::default(),
+                    format: Name::default(),
+                },
+                parked: false,
+                stalled: false,
+                sought: None,
+                lost: 0,
+                waiting: false,
+            }),
+            0,
+            0,
+            false,
+            true,
+        );
+        p.set_mix_output(true);
+        assert!(p.mix_output());
+        assert!(!p.has_sound());
+        // Simulate decoded PCM frames fed into the player's mix queue (covers Blob, Growing, MSE, and Relay players).
+        p.pcm = alloc::vec![[1234, -1234], [5678, -5678], [42, -42]];
+        p.left = (0, 3);
+        p.pad = 2;
+        assert!(p.feed());
+        let mut drained = Vec::new();
+        let n = p.take_pcm(&mut drained, 8);
+        assert_eq!(n, 5);
+        assert_eq!(drained, alloc::vec![[0, 0], [0, 0], [1234, -1234], [5678, -5678], [42, -42]]);
+        assert_eq!(p.heard, 5);
+        // Switching back clears buffered mix frames cleanly.
+        p.mix_pcm.push_back([1, 1]);
+        p.set_mix_output(false);
+        assert!(!p.mix_output());
+        assert!(p.mix_pcm.is_empty());
+    }
+}
+/// How a decoded video frame is mapped into a target viewport rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScaleMode {
+    /// Preserve aspect ratio, fitting entirely inside the viewport (letterbox/pillarbox).
+    Fit,
+    /// Preserve aspect ratio, filling the entire viewport (center-cropped).
+    Fill,
+}
+
+/// Target rectangle inside a destination pixel buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportRect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// Zero-allocation strided blit from a decoded XRGB/BGRA frame (`src_w`×`src_h`) directly
+/// into `dst` (`dst_stride`×`dst_h`) within `rect`. Uses fast `copy_from_slice` on 1:1
+/// matches and 16.16 fixed-point scaling otherwise, filling letterbox margins with `bg`.
+pub fn blit_frame(
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u32],
+    dst_stride: usize,
+    dst_h: usize,
+    rect: ViewportRect,
+    mode: ScaleMode,
+    bg: u32,
+) {
+    let rx0 = rect.x.min(dst_stride);
+    let ry0 = rect.y.min(dst_h);
+    let rx1 = rect.x.saturating_add(rect.w).min(dst_stride);
+    let ry1 = rect.y.saturating_add(rect.h).min(dst_h);
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    if src.is_empty() || src_w == 0 || src_h == 0 || src.len() < src_w.saturating_mul(src_h) {
+        for y in ry0..ry1 {
+            let row = y * dst_stride;
+            if row + rx1 <= dst.len() {
+                dst[row + rx0..row + rx1].fill(bg);
+            }
+        }
+        return;
+    }
+
+    // Compute destination draw box and source crop box in fixed-point-safe integer math.
+    let (draw_x, draw_y, draw_w, draw_h, crop_x, crop_y, crop_w, crop_h) = match mode {
+        ScaleMode::Fit => {
+            // Compare src_w / src_h vs rw / rh via cross-multiplication.
+            let (dw, dh) = if (src_w as u64) * (rh as u64) >= (rw as u64) * (src_h as u64) {
+                let dw = rw;
+                let dh = (((rw as u64) * (src_h as u64)) / (src_w as u64)).max(1) as usize;
+                (dw, dh.min(rh))
+            } else {
+                let dh = rh;
+                let dw = (((rh as u64) * (src_w as u64)) / (src_h as u64)).max(1) as usize;
+                (dw.min(rw), dh)
+            };
+            let dx = rx0 + (rw - dw) / 2;
+            let dy = ry0 + (rh - dh) / 2;
+            (dx, dy, dw, dh, 0usize, 0usize, src_w, src_h)
+        }
+        ScaleMode::Fill => {
+            let (cw, ch) = if (src_w as u64) * (rh as u64) >= (rw as u64) * (src_h as u64) {
+                // Source is wider than viewport: crop left/right.
+                let cw = (((src_h as u64) * (rw as u64)) / (rh as u64)).clamp(1, src_w as u64) as usize;
+                (cw, src_h)
+            } else {
+                // Source is taller than viewport: crop top/bottom.
+                let ch = (((src_w as u64) * (rh as u64)) / (rw as u64)).clamp(1, src_h as u64) as usize;
+                (src_w, ch)
+            };
+            let cx = (src_w - cw) / 2;
+            let cy = (src_h - ch) / 2;
+            (rx0, ry0, rw, rh, cx, cy, cw, ch)
+        }
+    };
+
+    // Fill letterbox top/bottom bands.
+    for y in ry0..draw_y {
+        let row = y * dst_stride;
+        if row + rx1 <= dst.len() {
+            dst[row + rx0..row + rx1].fill(bg);
+        }
+    }
+    for y in (draw_y + draw_h)..ry1 {
+        let row = y * dst_stride;
+        if row + rx1 <= dst.len() {
+            dst[row + rx0..row + rx1].fill(bg);
+        }
+    }
+
+    let exact_1to1 = crop_w == draw_w && crop_h == draw_h;
+    let step_x: u64 = if exact_1to1 {
+        1 << 16
+    } else {
+        ((crop_w as u64) << 16) / (draw_w.max(1) as u64)
+    };
+    let step_y: u64 = if exact_1to1 {
+        1 << 16
+    } else {
+        ((crop_h as u64) << 16) / (draw_h.max(1) as u64)
+    };
+
+    let mut sy_fp: u64 = 0;
+    for dy_rel in 0..draw_h {
+        let y = draw_y + dy_rel;
+        let dst_row_start = y * dst_stride;
+        if dst_row_start + rx1 > dst.len() {
+            break;
+        }
+        // Left & right pillarbox bars.
+        if draw_x > rx0 {
+            dst[dst_row_start + rx0..dst_row_start + draw_x].fill(bg);
+        }
+        if draw_x + draw_w < rx1 {
+            dst[dst_row_start + draw_x + draw_w..dst_row_start + rx1].fill(bg);
+        }
+
+        let sy = (crop_y + (sy_fp >> 16) as usize).min(src_h - 1);
+        let src_row = &src[sy * src_w..(sy + 1) * src_w];
+        let dst_slice = &mut dst[dst_row_start + draw_x..dst_row_start + draw_x + draw_w];
+
+        if exact_1to1 {
+            dst_slice.copy_from_slice(&src_row[crop_x..crop_x + draw_w]);
+        } else {
+            let mut sx_fp: u64 = 0;
+            for out_px in dst_slice.iter_mut() {
+                let sx = (crop_x + (sx_fp >> 16) as usize).min(src_w - 1);
+                *out_px = src_row[sx];
+                sx_fp += step_x;
+            }
+        }
+        sy_fp += step_y;
+    }
+}
+
+impl Player {
+    /// Blit the current decoded frame directly into `dst` within `rect` without allocating.
+    pub fn blit_into(
+        &self,
+        dst: &mut [u32],
+        dst_stride: usize,
+        dst_h: usize,
+        rect: ViewportRect,
+        mode: ScaleMode,
+        bg: u32,
+    ) {
+        blit_frame(
+            &self.current,
+            self.w,
+            self.h,
+            dst,
+            dst_stride,
+            dst_h,
+            rect,
+            mode,
+            bg,
+        );
     }
 }

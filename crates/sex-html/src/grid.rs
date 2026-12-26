@@ -9,8 +9,28 @@
 //! - Sparse and dense auto-placement (`Row`, `Column`, `RowDense`, `ColumnDense`).
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+
+/// Maximum number of tracks allowed along either grid axis after expansion or placement clamping.
+pub const MAX_GRID_TRACKS: usize = 10_000;
+/// Maximum repetition count accepted for a single `repeat(count, ...)` directive.
+pub const MAX_REPEAT_COUNT: usize = 10_000;
+/// Maximum nesting depth for `repeat(...)` inside [`parse_track_list`].
+pub const MAX_REPEAT_DEPTH: usize = 8;
+/// Maximum nesting depth for `minmax(...)` inside track parsing.
+const MAX_MINMAX_DEPTH: usize = 8;
+
+/// Returns `v` when finite and positive, otherwise `0.0`.
+#[inline]
+fn sanitize_non_neg(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
 
 /// Inline `no_std`-safe `f32` minimum (treats NaN conservatively by returning the non-NaN value).
 #[inline]
@@ -30,7 +50,7 @@ fn f32_max(a: f32, b: f32) -> f32 {
     if a > b {
         a
     } else if b.is_nan() {
-        a
+        if a.is_nan() { 0.0 } else { a }
     } else {
         b
     }
@@ -59,10 +79,13 @@ impl TrackSize {
 
     /// Returns the flex factor if this track has a flexible maximum (`Fr` or `MinMax(_, Fr)`).
     pub fn flex_factor(&self) -> Option<f32> {
-        match self {
-            TrackSize::Fr(f) => Some(f32_max(*f, 0.0)),
-            TrackSize::MinMax(_, max) => max.flex_factor(),
-            _ => None,
+        let mut cur = self;
+        loop {
+            match cur {
+                TrackSize::Fr(f) => return Some(sanitize_non_neg(*f)),
+                TrackSize::MinMax(_, max) => cur = max.as_ref(),
+                _ => return None,
+            }
         }
     }
 
@@ -81,39 +104,59 @@ pub enum TrackTemplate {
     Repeat(usize, Vec<TrackSize>),
 }
 
-/// Expands `repeat(count, track)` into a flat `Vec<TrackSize>`.
+/// Expands `repeat(count, track)` into a flat `Vec<TrackSize>`, clamped to [`MAX_REPEAT_COUNT`]
+/// and [`MAX_GRID_TRACKS`].
 pub fn repeat(count: usize, track: TrackSize) -> Vec<TrackSize> {
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
+    let n = count.min(MAX_REPEAT_COUNT).min(MAX_GRID_TRACKS);
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
         out.push(track.clone());
     }
     out
 }
 
-/// Expands `repeat(count, tracks)` for a multi-track pattern into a flat `Vec<TrackSize>`.
+/// Expands `repeat(count, tracks)` for a multi-track pattern into a flat `Vec<TrackSize>`,
+/// clamped to [`MAX_REPEAT_COUNT`] and [`MAX_GRID_TRACKS`].
 pub fn repeat_list(count: usize, tracks: &[TrackSize]) -> Vec<TrackSize> {
-    let mut out = Vec::with_capacity(count.saturating_mul(tracks.len()));
-    for _ in 0..count {
-        for t in tracks {
-            out.push(t.clone());
-        }
-    }
+    let mut out = Vec::new();
+    extend_repeated(&mut out, count, tracks, MAX_GRID_TRACKS);
     out
 }
 
-/// Flattens a slice of [`TrackTemplate`] items into a concrete `Vec<TrackSize>`.
+fn extend_repeated(out: &mut Vec<TrackSize>, count: usize, tracks: &[TrackSize], limit: usize) {
+    if count == 0 || tracks.is_empty() || out.len() >= limit {
+        return;
+    }
+    let remaining = limit - out.len();
+    let total = count
+        .min(MAX_REPEAT_COUNT)
+        .saturating_mul(tracks.len())
+        .min(remaining);
+    out.reserve(total);
+    let mut added = 0usize;
+    let reps = count.min(MAX_REPEAT_COUNT);
+    for _ in 0..reps {
+        for t in tracks {
+            if added >= total {
+                return;
+            }
+            out.push(t.clone());
+            added += 1;
+        }
+    }
+}
+
+/// Flattens a slice of [`TrackTemplate`] items into a concrete `Vec<TrackSize>`, clamped to
+/// [`MAX_REPEAT_COUNT`] per repeat and [`MAX_GRID_TRACKS`] overall.
 pub fn expand_template(defs: &[TrackTemplate]) -> Vec<TrackSize> {
     let mut out = Vec::new();
     for d in defs {
+        if out.len() >= MAX_GRID_TRACKS {
+            break;
+        }
         match d {
             TrackTemplate::Single(t) => out.push(t.clone()),
-            TrackTemplate::Repeat(n, list) => {
-                for _ in 0..*n {
-                    for t in list {
-                        out.push(t.clone());
-                    }
-                }
-            }
+            TrackTemplate::Repeat(n, list) => extend_repeated(&mut out, *n, list, MAX_GRID_TRACKS),
         }
     }
     out
@@ -121,11 +164,20 @@ pub fn expand_template(defs: &[TrackTemplate]) -> Vec<TrackSize> {
 
 /// Parses a CSS `grid-template-columns` / `grid-template-rows` value such as
 /// `"200px repeat(2, 1fr) minmax(80px, 1fr) auto 25%"`.
+///
+/// Enforces [`MAX_REPEAT_COUNT`], [`MAX_REPEAT_DEPTH`], [`MAX_GRID_TRACKS`], and rejects
+/// non-finite lengths and unparseable repeat counts. `auto-fill` / `auto-fit` repetitions are
+/// safely skipped here (container-width-dependent expansion is handled by `style.rs`).
 pub fn parse_track_list(input: &str) -> Vec<TrackSize> {
     let mut out = Vec::new();
+    parse_track_list_inner(input, 0, MAX_GRID_TRACKS, &mut out);
+    out
+}
+
+fn parse_track_list_inner(input: &str, depth: usize, limit: usize, out: &mut Vec<TrackSize>) {
     let bytes = input.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < limit {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -133,14 +185,14 @@ pub fn parse_track_list(input: &str) -> Vec<TrackSize> {
             break;
         }
         let start = i;
-        let mut depth = 0usize;
+        let mut paren_depth = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
             if b == b'(' {
-                depth += 1;
+                paren_depth = paren_depth.saturating_add(1);
             } else if b == b')' {
-                depth = depth.saturating_sub(1);
-            } else if b.is_ascii_whitespace() && depth == 0 {
+                paren_depth = paren_depth.saturating_sub(1);
+            } else if b.is_ascii_whitespace() && paren_depth == 0 {
                 break;
             }
             i += 1;
@@ -150,44 +202,70 @@ pub fn parse_track_list(input: &str) -> Vec<TrackSize> {
             continue;
         }
         if let Some(inner) = strip_func(token, "repeat") {
+            if depth >= MAX_REPEAT_DEPTH {
+                continue;
+            }
             if let Some(comma) = find_top_level_comma(inner) {
                 let count_str = inner[..comma].trim();
+                if count_str.eq_ignore_ascii_case("auto-fill")
+                    || count_str.eq_ignore_ascii_case("auto-fit")
+                {
+                    continue;
+                }
                 let body_str = inner[comma + 1..].trim();
                 if let Ok(count) = count_str.parse::<usize>() {
-                    let pattern = parse_track_list(body_str);
+                    if count == 0 {
+                        continue;
+                    }
+                    let remaining = limit - out.len();
+                    let mut pattern = Vec::new();
+                    parse_track_list_inner(body_str, depth + 1, remaining, &mut pattern);
                     if !pattern.is_empty() {
-                        out.extend(repeat_list(count, &pattern));
+                        extend_repeated(out, count, &pattern, limit);
                     }
                 }
             }
-        } else if let Some(track) = parse_single_track(token) {
+        } else if let Some(track) = parse_single_track(token, 0) {
             out.push(track);
         }
     }
-    out
 }
 
 fn strip_func<'a>(token: &'a str, name: &str) -> Option<&'a str> {
-    if token.len() < name.len() + 2 {
+    let bytes = token.as_bytes();
+    let name_bytes = name.as_bytes();
+    if bytes.len() < name_bytes.len() + 2 {
         return None;
     }
-    let prefix = &token[..name.len()];
-    if !prefix.eq_ignore_ascii_case(name) {
+    if !bytes[..name_bytes.len()].eq_ignore_ascii_case(name_bytes) {
         return None;
     }
-    let rest = &token[name.len()..];
-    if rest.starts_with('(') && rest.ends_with(')') {
-        Some(&rest[1..rest.len() - 1])
-    } else {
-        None
+    if bytes[name_bytes.len()] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return None;
     }
+    // Verify the opening '(' closes at the final ')' so `foo(a)(b)` is rejected.
+    let mut depth = 0usize;
+    for (idx, &b) in bytes[name_bytes.len()..].iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && name_bytes.len() + idx + 1 != bytes.len() {
+                return None;
+            }
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some(&token[name_bytes.len() + 1..bytes.len() - 1])
 }
 
 fn find_top_level_comma(s: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (idx, b) in s.bytes().enumerate() {
         match b {
-            b'(' => depth += 1,
+            b'(' => depth = depth.saturating_add(1),
             b')' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => return Some(idx),
             _ => {}
@@ -196,25 +274,28 @@ fn find_top_level_comma(s: &str) -> Option<usize> {
     None
 }
 
-fn parse_single_track(token: &str) -> Option<TrackSize> {
+fn parse_single_track(token: &str, minmax_depth: usize) -> Option<TrackSize> {
     let t = token.trim();
     if t.eq_ignore_ascii_case("auto") {
         return Some(TrackSize::Auto);
     }
     if let Some(inner) = strip_func(t, "minmax") {
+        if minmax_depth >= MAX_MINMAX_DEPTH {
+            return None;
+        }
         let comma = find_top_level_comma(inner)?;
-        let min = parse_single_track(inner[..comma].trim())?;
-        let max = parse_single_track(inner[comma + 1..].trim())?;
+        let min = parse_single_track(inner[..comma].trim(), minmax_depth + 1)?;
+        let max = parse_single_track(inner[comma + 1..].trim(), minmax_depth + 1)?;
         return Some(TrackSize::minmax(min, max));
     }
     if let Some(num) = strip_suffix_ci(t, "px") {
-        return num.trim().parse::<f32>().ok().map(|v| TrackSize::Px(f32_max(v, 0.0)));
+        return num.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| TrackSize::Px(sanitize_non_neg(v)));
     }
     if let Some(num) = strip_suffix_ci(t, "fr") {
-        return num.trim().parse::<f32>().ok().map(|v| TrackSize::Fr(f32_max(v, 0.0)));
+        return num.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| TrackSize::Fr(sanitize_non_neg(v)));
     }
     if let Some(num) = t.strip_suffix('%') {
-        return num.trim().parse::<f32>().ok().map(|v| TrackSize::Pct(f32_max(v, 0.0)));
+        return num.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| TrackSize::Pct(sanitize_non_neg(v)));
     }
     if let Ok(v) = t.parse::<f32>() {
         if v == 0.0 {
@@ -225,11 +306,13 @@ fn parse_single_track(token: &str) -> Option<TrackSize> {
 }
 
 fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() < suffix.len() {
+    let s_bytes = s.as_bytes();
+    let suf_bytes = suffix.as_bytes();
+    if s_bytes.len() < suf_bytes.len() {
         return None;
     }
-    let split = s.len() - suffix.len();
-    if s[split..].eq_ignore_ascii_case(suffix) {
+    let split = s_bytes.len() - suf_bytes.len();
+    if s_bytes[split..].eq_ignore_ascii_case(suf_bytes) {
         Some(&s[..split])
     } else {
         None
@@ -274,12 +357,26 @@ impl GridPlacement {
 
     /// Auto start with explicit span (`grid-column: span count`).
     pub const fn span(count: usize) -> Self {
-        Self { start: GridLine::Span(if count == 0 { 1 } else { count }), end: GridLine::Auto }
+        let clamped = if count == 0 {
+            1
+        } else if count > MAX_GRID_TRACKS {
+            MAX_GRID_TRACKS
+        } else {
+            count
+        };
+        Self { start: GridLine::Span(clamped), end: GridLine::Auto }
     }
 
     /// Explicit start line with span (`grid-column: start / span count`).
     pub const fn line_span(start: i32, count: usize) -> Self {
-        Self { start: GridLine::Line(start), end: GridLine::Span(if count == 0 { 1 } else { count }) }
+        let clamped = if count == 0 {
+            1
+        } else if count > MAX_GRID_TRACKS {
+            MAX_GRID_TRACKS
+        } else {
+            count
+        };
+        Self { start: GridLine::Line(start), end: GridLine::Span(clamped) }
     }
 
     /// Parses CSS shorthand `grid-column` / `grid-row` syntax (`"1 / 3"`, `"2 / span 2"`,
@@ -293,59 +390,76 @@ impl GridPlacement {
 
     /// Resolves this placement against an explicit track count, returning either a definite
     /// `(start_track_0based, span)` or `Err(span)` when auto-placement is needed.
+    ///
+    /// Grid line indices are clamped to `0..=MAX_GRID_TRACKS` (since a `MAX_GRID_TRACKS`-track
+    /// grid has `MAX_GRID_TRACKS + 1` lines), and resolved track starts/spans are clamped so
+    /// `start < MAX_GRID_TRACKS` and `start + span <= MAX_GRID_TRACKS` without overflow.
     fn resolve(&self, explicit_tracks: usize) -> Result<(usize, usize), usize> {
-        let explicit_lines = (explicit_tracks as i32) + 1;
-        let to_0based = |line: i32| -> Option<usize> {
+        let explicit_lines = (explicit_tracks.min(MAX_GRID_TRACKS) as i64) + 1;
+        let max_line = MAX_GRID_TRACKS as i64;
+        let max_track = MAX_GRID_TRACKS - 1;
+        let to_0based_line = |line: i32| -> Option<usize> {
             if line == 0 {
                 return None;
             }
-            let idx = if line > 0 { line - 1 } else { explicit_lines + line };
-            if idx < 0 { Some(0) } else { Some(idx as usize) }
+            let raw = if line > 0 {
+                (line as i64) - 1
+            } else {
+                explicit_lines + (line as i64)
+            };
+            Some(raw.clamp(0, max_line) as usize)
+        };
+        let clamp_span = |start: usize, sp: usize| -> usize {
+            sp.clamp(1, MAX_GRID_TRACKS.saturating_sub(start).max(1))
         };
 
         match (self.start, self.end) {
             (GridLine::Line(s), GridLine::Line(e)) => {
-                match (to_0based(s), to_0based(e)) {
+                match (to_0based_line(s), to_0based_line(e)) {
                     (Some(a), Some(b)) => {
                         if a == b {
-                            Ok((a, 1))
+                            Ok((a.min(max_track), 1))
                         } else if a < b {
-                            Ok((a, b - a))
+                            let start = a.min(max_track);
+                            Ok((start, clamp_span(start, b - start)))
                         } else {
-                            Ok((b, a - b))
+                            let start = b.min(max_track);
+                            Ok((start, clamp_span(start, a - start)))
                         }
                     }
-                    (Some(a), None) => Ok((a, 1)),
-                    (None, Some(b)) => Ok((b.saturating_sub(1), 1)),
+                    (Some(a), None) => Ok((a.min(max_track), 1)),
+                    (None, Some(b)) => Ok((b.saturating_sub(1).min(max_track), 1)),
                     (None, None) => Err(1),
                 }
             }
-            (GridLine::Line(s), GridLine::Span(sp)) => {
-                let span = sp.max(1);
-                match to_0based(s) {
-                    Some(a) => Ok((a, span)),
-                    None => Err(span),
+            (GridLine::Line(s), GridLine::Span(sp)) => match to_0based_line(s) {
+                Some(a) => {
+                    let start = a.min(max_track);
+                    Ok((start, clamp_span(start, sp)))
                 }
-            }
+                None => Err(sp.clamp(1, MAX_GRID_TRACKS)),
+            },
             (GridLine::Span(sp), GridLine::Line(e)) => {
-                let span = sp.max(1);
-                match to_0based(e) {
-                    Some(b) => Ok((b.saturating_sub(span), span)),
-                    None => Err(span),
+                let capped = sp.clamp(1, MAX_GRID_TRACKS);
+                match to_0based_line(e) {
+                    Some(b) => {
+                        let start = b.saturating_sub(capped).min(max_track);
+                        Ok((start, clamp_span(start, capped)))
+                    }
+                    None => Err(capped),
                 }
             }
-            (GridLine::Line(s), GridLine::Auto) => match to_0based(s) {
-                Some(a) => Ok((a, 1)),
+            (GridLine::Line(s), GridLine::Auto) => match to_0based_line(s) {
+                Some(a) => Ok((a.min(max_track), 1)),
                 None => Err(1),
             },
-            (GridLine::Auto, GridLine::Line(e)) => match to_0based(e) {
-                Some(b) => Ok((b.saturating_sub(1), 1)),
+            (GridLine::Auto, GridLine::Line(e)) => match to_0based_line(e) {
+                Some(b) => Ok((b.saturating_sub(1).min(max_track), 1)),
                 None => Err(1),
             },
-            (GridLine::Span(sp), GridLine::Auto) | (GridLine::Auto, GridLine::Span(sp)) => {
-                Err(sp.max(1))
-            }
-            (GridLine::Span(sp), GridLine::Span(_)) => Err(sp.max(1)),
+            (GridLine::Span(sp), GridLine::Auto)
+            | (GridLine::Auto, GridLine::Span(sp))
+            | (GridLine::Span(sp), GridLine::Span(_)) => Err(sp.clamp(1, MAX_GRID_TRACKS)),
             (GridLine::Auto, GridLine::Auto) => Err(1),
         }
     }
@@ -507,7 +621,7 @@ impl GridContainer {
 
     /// Sets both `col_gap` and `row_gap` to the same pixel distance.
     pub fn with_gap(mut self, gap: f32) -> Self {
-        let g = f32_max(gap, 0.0);
+        let g = sanitize_non_neg(gap);
         self.col_gap = g;
         self.row_gap = g;
         self
@@ -515,8 +629,8 @@ impl GridContainer {
 
     /// Sets independent column and row gaps.
     pub fn with_gaps(mut self, col_gap: f32, row_gap: f32) -> Self {
-        self.col_gap = f32_max(col_gap, 0.0);
-        self.row_gap = f32_max(row_gap, 0.0);
+        self.col_gap = sanitize_non_neg(col_gap);
+        self.row_gap = sanitize_non_neg(row_gap);
         self
     }
 
@@ -586,57 +700,251 @@ pub struct GridLayout {
     pub total_height: f32,
 }
 
-/// Dynamic 2D cell occupancy matrix used during placement.
+/// Contiguous bitset limit (rows) so sparse high rows like `grid-row: 5000` never materialize empty rows.
+const SMALL_ROW_LIMIT: usize = 4_096;
+/// Maximum forward gap allowed when growing `small_rows`.
+const SMALL_ROW_GAP_LIMIT: usize = 16;
+/// Items spanning more than this many rows stay unexpanded in `large_rects` (`O(1)` memory).
+const SPARSE_ROW_EXPAND_LIMIT: usize = 32;
+
+/// Half-open occupied rectangle `[row_start, row_end) × [col_start, col_end)`.
+struct OccRect {
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+}
+
+#[inline]
+fn col_mask(col: usize, col_end: usize) -> u64 {
+    let width = col_end.saturating_sub(col);
+    if width == 0 {
+        0
+    } else if width >= 64 {
+        u64::MAX
+    } else {
+        ((1u64 << width) - 1) << col
+    }
+}
+
+/// Inserts half-open interval `[start, end)` into a sorted, disjoint, non-adjacent interval slice.
+fn insert_interval(intervals: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let first = intervals.partition_point(|&(_, b)| b < start);
+    let last = intervals.partition_point(|&(a, _)| a <= end);
+    if first < last {
+        let new_start = start.min(intervals[first].0);
+        let new_end = end.max(intervals[last - 1].1);
+        intervals.splice(first..last, [(new_start, new_end)]);
+    } else {
+        intervals.insert(first, (start, end));
+    }
+}
+
+#[inline]
+fn find_overlap_end(intervals: &[(usize, usize)], col: usize, col_end: usize) -> Option<usize> {
+    let idx = intervals.partition_point(|&(_, b)| b <= col);
+    if let Some(&(a, b)) = intervals.get(idx) {
+        if a < col_end {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// Hybrid sparse/bitset occupancy matrix using `O(occupied)` memory instead of `O(cols * rows)`.
+///
+/// - Contiguous dense grids up to 64 columns hit the `small_rows: Vec<u64>` bitset fast path.
+/// - Sparse or wide rows (`grid-row: 5000`, `col >= 64`) store merged half-open column intervals.
+/// - Large multi-row spans (`row_span > 32`) stay as unexpanded rectangles (`O(1)` memory each).
 struct OccupancyGrid {
     cols: usize,
     rows: usize,
-    cells: Vec<bool>,
+    small_rows: Vec<u64>,
+    sparse_rows: BTreeMap<usize, Vec<(usize, usize)>>,
+    large_rects: Vec<OccRect>,
 }
 
 impl OccupancyGrid {
     fn new(cols: usize, rows: usize) -> Self {
-        Self { cols, rows, cells: vec![false; cols.saturating_mul(rows)] }
+        Self {
+            cols: cols.min(MAX_GRID_TRACKS),
+            rows: rows.min(MAX_GRID_TRACKS),
+            small_rows: Vec::new(),
+            sparse_rows: BTreeMap::new(),
+            large_rects: Vec::new(),
+        }
     }
 
-    fn ensure_size(&mut self, needed_cols: usize, needed_rows: usize) {
-        if needed_cols <= self.cols && needed_rows <= self.rows {
-            return;
-        }
-        let new_cols = self.cols.max(needed_cols);
-        let new_rows = self.rows.max(needed_rows);
-        let mut next = vec![false; new_cols.saturating_mul(new_rows)];
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                next[r * new_cols + c] = self.cells[r * self.cols + c];
-            }
-        }
-        self.cols = new_cols;
-        self.rows = new_rows;
-        self.cells = next;
-    }
+    /// Returns `Some(next_col)` strictly greater than `col` when `[row..row+row_span) ×
+    /// [col..col+col_span)` is blocked, or `None` when free.
+    fn blocker_col_end(&self, row: usize, col: usize, row_span: usize, col_span: usize) -> Option<usize> {
+        let row_end = row.saturating_add(row_span.max(1));
+        let col_end = col.saturating_add(col_span.max(1));
+        let mut jump: Option<usize> = None;
 
-    fn is_free(&self, row: usize, col: usize, row_span: usize, col_span: usize) -> bool {
-        for r in row..row + row_span {
-            if r >= self.rows {
-                continue;
-            }
-            for c in col..col + col_span {
-                if c >= self.cols {
-                    continue;
-                }
-                if self.cells[r * self.cols + c] {
-                    return false;
+        if col < 64 && !self.small_rows.is_empty() {
+            let mask = col_mask(col, col_end.min(64));
+            let r_limit = row_end.min(self.small_rows.len());
+            for r in row..r_limit {
+                let bits = self.small_rows[r] & mask;
+                if bits != 0 {
+                    let next = 64 - bits.leading_zeros() as usize;
+                    jump = Some(jump.map_or(next, |j| j.max(next)));
                 }
             }
         }
-        true
+
+        if !self.sparse_rows.is_empty() {
+            if row_end == row.saturating_add(1) {
+                if let Some(intervals) = self.sparse_rows.get(&row) {
+                    if let Some(b) = find_overlap_end(intervals, col, col_end) {
+                        jump = Some(jump.map_or(b, |j| j.max(b)));
+                    }
+                }
+            } else {
+                for (_, intervals) in self.sparse_rows.range(row..row_end) {
+                    if let Some(b) = find_overlap_end(intervals, col, col_end) {
+                        jump = Some(jump.map_or(b, |j| j.max(b)));
+                    }
+                }
+            }
+        }
+
+        for rect in &self.large_rects {
+            if rect.row_start < row_end
+                && rect.row_end > row
+                && rect.col_start < col_end
+                && rect.col_end > col
+            {
+                jump = Some(jump.map_or(rect.col_end, |j| j.max(rect.col_end)));
+            }
+        }
+
+        jump
+    }
+
+    /// Returns `Some(next_row)` strictly greater than `row` when `[row..row+row_span) ×
+    /// [col..col+col_span)` is blocked, or `None` when free.
+    fn blocker_row_end(&self, row: usize, col: usize, row_span: usize, col_span: usize) -> Option<usize> {
+        let row_end = row.saturating_add(row_span.max(1));
+        let col_end = col.saturating_add(col_span.max(1));
+        let mut jump: Option<usize> = None;
+
+        if col < 64 && !self.small_rows.is_empty() {
+            let mask = col_mask(col, col_end.min(64));
+            let r_limit = row_end.min(self.small_rows.len());
+            for r in (row..r_limit).rev() {
+                if (self.small_rows[r] & mask) != 0 {
+                    jump = Some(r.saturating_add(1));
+                    break;
+                }
+            }
+        }
+
+        if !self.sparse_rows.is_empty() {
+            if row_end == row.saturating_add(1) {
+                if let Some(intervals) = self.sparse_rows.get(&row) {
+                    if find_overlap_end(intervals, col, col_end).is_some() {
+                        let next = row.saturating_add(1);
+                        jump = Some(jump.map_or(next, |j| j.max(next)));
+                    }
+                }
+            } else {
+                for (&r, intervals) in self.sparse_rows.range(row..row_end).rev() {
+                    if find_overlap_end(intervals, col, col_end).is_some() {
+                        let next = r.saturating_add(1);
+                        jump = Some(jump.map_or(next, |j| j.max(next)));
+                        break;
+                    }
+                }
+            }
+        }
+
+        for rect in &self.large_rects {
+            if rect.row_start < row_end
+                && rect.row_end > row
+                && rect.col_start < col_end
+                && rect.col_end > col
+            {
+                jump = Some(jump.map_or(rect.row_end, |j| j.max(rect.row_end)));
+            }
+        }
+
+        jump
+    }
+
+    /// Fast full-row skip when a single large rectangle covers `[0, grid_cols)` across `row`.
+    #[inline]
+    fn full_row_blocker_end(&self, row: usize, grid_cols: usize) -> Option<usize> {
+        let mut jump: Option<usize> = None;
+        for rect in &self.large_rects {
+            if rect.row_start <= row
+                && rect.row_end > row
+                && rect.col_start == 0
+                && rect.col_end >= grid_cols
+            {
+                jump = Some(jump.map_or(rect.row_end, |j| j.max(rect.row_end)));
+            }
+        }
+        jump
+    }
+
+    /// Fast full-column skip when a single large rectangle covers `[0, grid_rows)` across `col`.
+    #[inline]
+    fn full_col_blocker_end(&self, col: usize, grid_rows: usize) -> Option<usize> {
+        let mut jump: Option<usize> = None;
+        for rect in &self.large_rects {
+            if rect.col_start <= col
+                && rect.col_end > col
+                && rect.row_start == 0
+                && rect.row_end >= grid_rows
+            {
+                jump = Some(jump.map_or(rect.col_end, |j| j.max(rect.col_end)));
+            }
+        }
+        jump
+    }
+
+    /// True if all columns `0..grid_cols` (for `grid_cols <= 64`) in `row` are already occupied
+    /// in the `small_rows` bitset.
+    #[inline]
+    fn is_small_row_full(&self, row: usize, grid_cols: usize) -> bool {
+        grid_cols <= 64
+            && row < self.small_rows.len()
+            && {
+                let mask = col_mask(0, grid_cols);
+                (self.small_rows[row] & mask) == mask
+            }
     }
 
     fn mark(&mut self, row: usize, col: usize, row_span: usize, col_span: usize) {
-        self.ensure_size(col + col_span, row + row_span);
-        for r in row..row + row_span {
-            for c in col..col + col_span {
-                self.cells[r * self.cols + c] = true;
+        let row_start = row.min(MAX_GRID_TRACKS - 1);
+        let col_start = col.min(MAX_GRID_TRACKS - 1);
+        let row_end = row_start.saturating_add(row_span.max(1)).min(MAX_GRID_TRACKS);
+        let col_end = col_start.saturating_add(col_span.max(1)).min(MAX_GRID_TRACKS);
+        self.cols = self.cols.max(col_end);
+        self.rows = self.rows.max(row_end);
+
+        if row_end - row_start > SPARSE_ROW_EXPAND_LIMIT {
+            self.large_rects.push(OccRect { row_start, row_end, col_start, col_end });
+        } else if col_end <= 64
+            && row_end <= SMALL_ROW_LIMIT
+            && (row_end <= self.small_rows.len()
+                || row_start <= self.small_rows.len().saturating_add(SMALL_ROW_GAP_LIMIT))
+        {
+            if row_end > self.small_rows.len() {
+                self.small_rows.resize(row_end, 0);
+            }
+            let mask = col_mask(col_start, col_end);
+            for r in row_start..row_end {
+                self.small_rows[r] |= mask;
+            }
+        } else {
+            for r in row_start..row_end {
+                insert_interval(self.sparse_rows.entry(r).or_default(), col_start, col_end);
             }
         }
     }
@@ -653,11 +961,11 @@ pub fn layout_grid(
     container_width: f32,
     container_height: Option<f32>,
 ) -> GridLayout {
-    let explicit_cols = container.columns.len();
-    let explicit_rows = container.rows.len();
+    let explicit_cols = container.columns.len().min(MAX_GRID_TRACKS);
+    let explicit_rows = container.rows.len().min(MAX_GRID_TRACKS);
     let mut occ = OccupancyGrid::new(explicit_cols.max(1), explicit_rows.max(1));
 
-    // Step 1: Resolve each item's placement constraints.
+    // Step 1: Resolve each item's placement constraints (clamped to MAX_GRID_TRACKS).
     let mut col_res: Vec<Result<(usize, usize), usize>> = Vec::with_capacity(items.len());
     let mut row_res: Vec<Result<(usize, usize), usize>> = Vec::with_capacity(items.len());
     for item in items {
@@ -687,8 +995,12 @@ pub fn layout_grid(
             }
             if let (Err(csp), Ok((rs, rsp))) = (col_res[i], row_res[i]) {
                 let mut c = 0usize;
-                while !occ.is_free(rs, c, rsp, csp) {
-                    c += 1;
+                while let Some(next_c) = occ.blocker_col_end(rs, c, rsp, csp) {
+                    if next_c.saturating_add(csp) > MAX_GRID_TRACKS {
+                        c = MAX_GRID_TRACKS.saturating_sub(csp);
+                        break;
+                    }
+                    c = next_c;
                 }
                 occ.mark(rs, c, rsp, csp);
                 placed[i] = Some((c, csp, rs, rsp));
@@ -701,8 +1013,12 @@ pub fn layout_grid(
             }
             if let (Ok((cs, csp)), Err(rsp)) = (col_res[i], row_res[i]) {
                 let mut r = 0usize;
-                while !occ.is_free(r, cs, rsp, csp) {
-                    r += 1;
+                while let Some(next_r) = occ.blocker_row_end(r, cs, rsp, csp) {
+                    if next_r.saturating_add(rsp) > MAX_GRID_TRACKS {
+                        r = MAX_GRID_TRACKS.saturating_sub(rsp);
+                        break;
+                    }
+                    r = next_r;
                 }
                 occ.mark(r, cs, rsp, csp);
                 placed[i] = Some((cs, csp, r, rsp));
@@ -711,8 +1027,8 @@ pub fn layout_grid(
     }
 
     // Determine implicit wrap width/height for auto-placement.
-    let max_cols_for_row_flow = occ.cols.max(explicit_cols).max(1);
-    let max_rows_for_col_flow = occ.rows.max(explicit_rows).max(1);
+    let max_cols_for_row_flow = occ.cols.max(explicit_cols).clamp(1, MAX_GRID_TRACKS);
+    let max_rows_for_col_flow = occ.rows.max(explicit_rows).clamp(1, MAX_GRID_TRACKS);
 
     // Pass 3: Auto-place remaining items (either fully auto, or locked only on secondary axis).
     let mut cursor_row = 0usize;
@@ -727,36 +1043,63 @@ pub fn layout_grid(
             match (col_res[i], row_res[i]) {
                 (Ok((cs, csp)), Err(rsp)) => {
                     // Locked to a specific column, auto row.
-                    let mut r = if is_dense { 0 } else { cursor_row };
-                    while !occ.is_free(r, cs, rsp, csp) {
-                        r += 1;
+                    let mut r = if is_dense { 0 } else { cursor_row }
+                        .min(MAX_GRID_TRACKS.saturating_sub(rsp));
+                    while let Some(next_r) = occ.blocker_row_end(r, cs, rsp, csp) {
+                        if next_r.saturating_add(rsp) > MAX_GRID_TRACKS {
+                            r = MAX_GRID_TRACKS.saturating_sub(rsp);
+                            break;
+                        }
+                        r = next_r;
                     }
                     occ.mark(r, cs, rsp, csp);
                     placed[i] = Some((cs, csp, r, rsp));
                     if !is_dense {
                         cursor_row = r;
-                        cursor_col = cs + csp;
+                        cursor_col = cs.saturating_add(csp).min(MAX_GRID_TRACKS);
                     }
                 }
                 (Err(csp), Err(rsp)) => {
                     // Fully auto.
-                    let grid_cols = max_cols_for_row_flow.max(csp);
+                    let grid_cols = max_cols_for_row_flow.max(csp).min(MAX_GRID_TRACKS);
                     let (mut r, mut c) = if is_dense { (0, 0) } else { (cursor_row, cursor_col) };
                     loop {
-                        if c + csp > grid_cols {
+                        if c.saturating_add(csp) > grid_cols {
                             c = 0;
-                            r += 1;
+                            r = r.saturating_add(1);
                         }
-                        if occ.is_free(r, c, rsp, csp) {
+                        if r.saturating_add(rsp) > MAX_GRID_TRACKS {
+                            r = MAX_GRID_TRACKS.saturating_sub(rsp);
+                            c = 0;
+                            occ.mark(r, c, rsp, csp);
+                            placed[i] = Some((c, csp, r, rsp));
+                            if !is_dense {
+                                cursor_row = MAX_GRID_TRACKS;
+                                cursor_col = 0;
+                            }
+                            break;
+                        }
+                        if c == 0 {
+                            if let Some(next_r) = occ.full_row_blocker_end(r, grid_cols) {
+                                r = next_r;
+                                continue;
+                            }
+                            if occ.is_small_row_full(r, grid_cols) {
+                                r = r.saturating_add(1);
+                                continue;
+                            }
+                        }
+                        if let Some(next_c) = occ.blocker_col_end(r, c, rsp, csp) {
+                            c = next_c;
+                        } else {
                             occ.mark(r, c, rsp, csp);
                             placed[i] = Some((c, csp, r, rsp));
                             if !is_dense {
                                 cursor_row = r;
-                                cursor_col = c + csp;
+                                cursor_col = c.saturating_add(csp).min(MAX_GRID_TRACKS);
                             }
                             break;
                         }
-                        c += 1;
                     }
                 }
                 _ => {}
@@ -766,36 +1109,59 @@ pub fn layout_grid(
             match (col_res[i], row_res[i]) {
                 (Err(csp), Ok((rs, rsp))) => {
                     // Locked to a specific row, auto column.
-                    let mut c = if is_dense { 0 } else { cursor_col };
-                    while !occ.is_free(rs, c, rsp, csp) {
-                        c += 1;
+                    let mut c = if is_dense { 0 } else { cursor_col }
+                        .min(MAX_GRID_TRACKS.saturating_sub(csp));
+                    while let Some(next_c) = occ.blocker_col_end(rs, c, rsp, csp) {
+                        if next_c.saturating_add(csp) > MAX_GRID_TRACKS {
+                            c = MAX_GRID_TRACKS.saturating_sub(csp);
+                            break;
+                        }
+                        c = next_c;
                     }
                     occ.mark(rs, c, rsp, csp);
                     placed[i] = Some((c, csp, rs, rsp));
                     if !is_dense {
                         cursor_col = c;
-                        cursor_row = rs + rsp;
+                        cursor_row = rs.saturating_add(rsp).min(MAX_GRID_TRACKS);
                     }
                 }
                 (Err(csp), Err(rsp)) => {
                     // Fully auto.
-                    let grid_rows = max_rows_for_col_flow.max(rsp);
+                    let grid_rows = max_rows_for_col_flow.max(rsp).min(MAX_GRID_TRACKS);
                     let (mut r, mut c) = if is_dense { (0, 0) } else { (cursor_row, cursor_col) };
                     loop {
-                        if r + rsp > grid_rows {
+                        if r.saturating_add(rsp) > grid_rows {
                             r = 0;
-                            c += 1;
+                            c = c.saturating_add(1);
                         }
-                        if occ.is_free(r, c, rsp, csp) {
+                        if c.saturating_add(csp) > MAX_GRID_TRACKS {
+                            c = MAX_GRID_TRACKS.saturating_sub(csp);
+                            r = 0;
+                            occ.mark(r, c, rsp, csp);
+                            placed[i] = Some((c, csp, r, rsp));
+                            if !is_dense {
+                                cursor_col = MAX_GRID_TRACKS;
+                                cursor_row = 0;
+                            }
+                            break;
+                        }
+                        if r == 0 {
+                            if let Some(next_c) = occ.full_col_blocker_end(c, grid_rows) {
+                                c = next_c;
+                                continue;
+                            }
+                        }
+                        if let Some(next_r) = occ.blocker_row_end(r, c, rsp, csp) {
+                            r = next_r;
+                        } else {
                             occ.mark(r, c, rsp, csp);
                             placed[i] = Some((c, csp, r, rsp));
                             if !is_dense {
                                 cursor_col = c;
-                                cursor_row = r + rsp;
+                                cursor_row = r.saturating_add(rsp).min(MAX_GRID_TRACKS);
                             }
                             break;
                         }
-                        r += 1;
                     }
                 }
                 _ => {}
@@ -807,55 +1173,49 @@ pub fn layout_grid(
     let mut num_cols = explicit_cols;
     let mut num_rows = explicit_rows;
     for p in placed.iter().flatten() {
-        num_cols = num_cols.max(p.0 + p.1);
-        num_rows = num_rows.max(p.2 + p.3);
+        num_cols = num_cols.max(p.0.saturating_add(p.1)).min(MAX_GRID_TRACKS);
+        num_rows = num_rows.max(p.2.saturating_add(p.3)).min(MAX_GRID_TRACKS);
     }
 
-    // Build concrete track definition lists (explicit + implicit).
-    let mut col_defs = Vec::with_capacity(num_cols);
-    for c in 0..num_cols {
-        if c < container.columns.len() {
-            col_defs.push(container.columns[c].clone());
-        } else {
-            col_defs.push(container.auto_columns.clone());
-        }
-    }
-    let mut row_defs = Vec::with_capacity(num_rows);
-    for r in 0..num_rows {
-        if r < container.rows.len() {
-            row_defs.push(container.rows[r].clone());
-        } else {
-            row_defs.push(container.auto_rows.clone());
-        }
-    }
-
-    // Collect per-axis item spans & intrinsic sizes for track sizing.
+    // Collect per-axis item spans & sanitized intrinsic sizes for track sizing.
     let col_items: Vec<(usize, usize, f32, f32)> = items
         .iter()
         .enumerate()
         .filter_map(|(i, item)| {
-            placed[i].map(|(cs, csp, _, _)| (cs, csp, item.min_width, item.max_width))
+            placed[i].map(|(cs, csp, _, _)| {
+                (cs, csp, sanitize_non_neg(item.min_width), sanitize_non_neg(item.max_width))
+            })
         })
         .collect();
     let row_items: Vec<(usize, usize, f32, f32)> = items
         .iter()
         .enumerate()
         .filter_map(|(i, item)| {
-            placed[i].map(|(_, _, rs, rsp)| (rs, rsp, item.min_height, item.max_height))
+            placed[i].map(|(_, _, rs, rsp)| {
+                (rs, rsp, sanitize_non_neg(item.min_height), sanitize_non_neg(item.max_height))
+            })
         })
         .collect();
 
-    let col_tracks =
-        resolve_axis_tracks(&col_defs, &col_items, Some(f32_max(container_width, 0.0)), container.col_gap);
+    let col_tracks = resolve_axis_tracks(
+        &container.columns[..explicit_cols],
+        &container.auto_columns,
+        num_cols,
+        &col_items,
+        Some(sanitize_non_neg(container_width)),
+        sanitize_non_neg(container.col_gap),
+    );
     let row_tracks = resolve_axis_tracks(
-        &row_defs,
+        &container.rows[..explicit_rows],
+        &container.auto_rows,
+        num_rows,
         &row_items,
-        container_height.map(|h| f32_max(h, 0.0)),
-        container.row_gap,
+        container_height.map(sanitize_non_neg),
+        sanitize_non_neg(container.row_gap),
     );
 
-    let total_width = col_tracks.last().map_or(0.0, |t| t.offset + t.size);
-    let total_height = row_tracks.last().map_or(0.0, |t| t.offset + t.size);
+    let total_width = col_tracks.last().map_or(0.0, |t| sanitize_non_neg(t.offset + t.size));
+    let total_height = row_tracks.last().map_or(0.0, |t| sanitize_non_neg(t.offset + t.size));
 
     // Compute final item rectangles.
     let mut out_items = Vec::with_capacity(items.len());
@@ -883,53 +1243,69 @@ fn span_rect(tracks: &[ResolvedTrack], start: usize, span: usize) -> (f32, f32) 
     if tracks.is_empty() || start >= tracks.len() {
         return (0.0, 0.0);
     }
-    let end_idx = (start + span).saturating_sub(1).min(tracks.len() - 1);
-    let origin = tracks[start].offset;
-    let end = tracks[end_idx].offset + tracks[end_idx].size;
-    (origin, f32_max(end - origin, 0.0))
+    let end_idx = start.saturating_add(span).saturating_sub(1).min(tracks.len() - 1);
+    let origin = sanitize_non_neg(tracks[start].offset);
+    let end = sanitize_non_neg(tracks[end_idx].offset + tracks[end_idx].size);
+    (origin, sanitize_non_neg(end - origin))
 }
+
+const FLAG_AUTO_MIN: u8 = 1 << 0;
+const FLAG_AUTO_MAX: u8 = 1 << 1;
 
 /// Resolves track sizes along a single axis (columns or rows) per CSS Grid Level 1.
 fn resolve_axis_tracks(
-    defs: &[TrackSize],
+    explicit: &[TrackSize],
+    auto_track: &TrackSize,
+    n: usize,
     items: &[(usize, usize, f32, f32)],
     container_size: Option<f32>,
     gap: f32,
 ) -> Vec<ResolvedTrack> {
-    let n = defs.len();
     if n == 0 {
         return Vec::new();
     }
+    let track_def = |i: usize| -> &TrackSize {
+        explicit.get(i).unwrap_or(auto_track)
+    };
 
     let mut base = vec![0.0f32; n];
     let mut limit = vec![f32::INFINITY; n];
-    let mut is_auto_min = vec![false; n];
-    let mut is_auto_max = vec![false; n];
+    let mut flags = vec![0u8; n];
 
     // 1. Initialize base sizes and growth limits from definite track definitions.
-    for (i, def) in defs.iter().enumerate() {
+    for i in 0..n {
+        let mut is_auto_min = false;
+        let mut is_auto_max = false;
         init_track_bounds(
-            def,
+            track_def(i),
             container_size,
             &mut base[i],
             &mut limit[i],
-            &mut is_auto_min[i],
-            &mut is_auto_max[i],
+            &mut is_auto_min,
+            &mut is_auto_max,
         );
+        let mut f = 0u8;
+        if is_auto_min {
+            f |= FLAG_AUTO_MIN;
+        }
+        if is_auto_max {
+            f |= FLAG_AUTO_MAX;
+        }
+        flags[i] = f;
     }
 
     // 2. Resolve intrinsic sizes from items: single-track items first, then multi-track spans.
     for &(start, span, min_c, max_c) in items {
         if span == 1 && start < n {
-            if is_auto_min[start] {
-                base[start] = f32_max(base[start], min_c);
+            if (flags[start] & FLAG_AUTO_MIN) != 0 {
+                base[start] = sanitize_non_neg(f32_max(base[start], min_c));
             }
-            if is_auto_max[start] {
-                let target = f32_max(max_c, min_c);
+            if (flags[start] & FLAG_AUTO_MAX) != 0 {
+                let target = sanitize_non_neg(f32_max(max_c, min_c));
                 if limit[start].is_infinite() {
                     limit[start] = target;
                 } else {
-                    limit[start] = f32_max(limit[start], target);
+                    limit[start] = sanitize_non_neg(f32_max(limit[start], target));
                 }
             }
         }
@@ -940,37 +1316,39 @@ fn resolve_axis_tracks(
         if span <= 1 || start >= n {
             continue;
         }
-        let end = (start + span).min(n);
-        let spanned_gaps = gap * ((end - start).saturating_sub(1) as f32);
+        let end = start.saturating_add(span).min(n);
+        let spanned_gaps = sanitize_non_neg(gap * ((end - start).saturating_sub(1) as f32));
 
         // Distribute min_c deficit to auto-min tracks.
-        let cur_base: f32 = base[start..end].iter().copied().sum::<f32>() + spanned_gaps;
+        let cur_base = sanitize_non_neg(base[start..end].iter().copied().sum::<f32>() + spanned_gaps);
         if min_c > cur_base {
-            let flex_count = (start..end).filter(|&k| is_auto_min[k]).count();
+            let flex_count = (start..end).filter(|&k| (flags[k] & FLAG_AUTO_MIN) != 0).count();
             if flex_count > 0 {
-                let extra = (min_c - cur_base) / (flex_count as f32);
+                let extra = sanitize_non_neg((min_c - cur_base) / (flex_count as f32));
                 for k in start..end {
-                    if is_auto_min[k] {
-                        base[k] += extra;
+                    if (flags[k] & FLAG_AUTO_MIN) != 0 {
+                        base[k] = sanitize_non_neg(base[k] + extra);
                     }
                 }
             }
         }
 
         // Distribute max_c deficit to auto-max tracks.
-        let cur_limit: f32 = (start..end)
-            .map(|k| if limit[k].is_infinite() { base[k] } else { limit[k] })
-            .sum::<f32>()
-            + spanned_gaps;
-        let target_max = f32_max(max_c, min_c);
+        let cur_limit = sanitize_non_neg(
+            (start..end)
+                .map(|k| if limit[k].is_infinite() { base[k] } else { limit[k] })
+                .sum::<f32>()
+                + spanned_gaps,
+        );
+        let target_max = sanitize_non_neg(f32_max(max_c, min_c));
         if target_max > cur_limit {
-            let max_count = (start..end).filter(|&k| is_auto_max[k]).count();
+            let max_count = (start..end).filter(|&k| (flags[k] & FLAG_AUTO_MAX) != 0).count();
             if max_count > 0 {
-                let extra = (target_max - cur_limit) / (max_count as f32);
+                let extra = sanitize_non_neg((target_max - cur_limit) / (max_count as f32));
                 for k in start..end {
-                    if is_auto_max[k] {
+                    if (flags[k] & FLAG_AUTO_MAX) != 0 {
                         let cur = if limit[k].is_infinite() { base[k] } else { limit[k] };
-                        limit[k] = cur + extra;
+                        limit[k] = sanitize_non_neg(cur + extra);
                     }
                 }
             }
@@ -979,13 +1357,13 @@ fn resolve_axis_tracks(
 
     // Clamp base <= limit where limit is finite; resolve Auto tracks to their growth limit if finite.
     for i in 0..n {
-        if defs[i].flex_factor().is_none() {
+        if track_def(i).flex_factor().is_none() {
             if limit[i].is_finite() {
-                if is_auto_max[i] {
-                    base[i] = f32_max(base[i], limit[i]);
+                if (flags[i] & FLAG_AUTO_MAX) != 0 {
+                    base[i] = sanitize_non_neg(f32_max(base[i], limit[i]));
                 } else {
                     // Explicit max bound (e.g. minmax(auto, 120px)): cap base at limit unless min > max.
-                    base[i] = f32_max(base[i], f32_min(limit[i], base[i]));
+                    base[i] = sanitize_non_neg(f32_max(base[i], f32_min(limit[i], base[i])));
                 }
             }
         }
@@ -994,70 +1372,64 @@ fn resolve_axis_tracks(
         }
     }
 
-    // 3. Distribute remaining free space to `fr` tracks (iterative freeze-on-min-violation).
-    let total_gaps = gap * (n.saturating_sub(1) as f32);
-    let mut frozen = vec![false; n];
+    // 3. Distribute remaining free space to `fr` tracks in O(N log N) via descending base/fr order.
+    let total_gaps = (gap as f64) * (n.saturating_sub(1) as f64);
+    let mut used_fixed = total_gaps;
+    let mut sum_fr = 0.0f64;
+    let mut flex: Vec<(f64, usize, f64, f64)> = Vec::new();
     for i in 0..n {
-        if defs[i].flex_factor().is_none() {
-            frozen[i] = true;
+        match track_def(i).flex_factor() {
+            Some(fr) if fr > 0.0 => {
+                let b = base[i] as f64;
+                let f = fr as f64;
+                sum_fr += f;
+                flex.push((b / f, i, b, f));
+            }
+            Some(_) => {
+                // `0fr` track always freezes at its minimum base size.
+                used_fixed += base[i] as f64;
+            }
+            None => {
+                used_fixed += base[i] as f64;
+            }
         }
     }
 
     if let Some(avail) = container_size {
-        loop {
-            let mut used_fixed = total_gaps;
-            let mut sum_fr = 0.0f32;
-            for i in 0..n {
-                if frozen[i] {
-                    used_fixed += base[i];
-                } else if let Some(fr) = defs[i].flex_factor() {
-                    sum_fr += fr;
-                }
+        if !flex.is_empty() {
+            let avail_f64 = sanitize_non_neg(avail) as f64;
+            if flex.len() > 1 {
+                flex.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
             }
-            if sum_fr <= 0.0 {
-                break;
-            }
-            let free = f32_max(avail - used_fixed, 0.0);
-            // Per CSS Grid spec: when sum(fr) < 1, each fr gets free * fr (not free * fr / sum_fr).
-            let unit_fr = if sum_fr < 1.0 { free } else { free / sum_fr };
-
-            let mut any_violated = false;
-            for i in 0..n {
-                if !frozen[i] {
-                    let fr = defs[i].flex_factor().unwrap_or(0.0);
-                    let share = unit_fr * fr;
-                    if share < base[i] {
-                        // Track's minimum bound exceeds its flex share: freeze at base[i].
-                        frozen[i] = true;
-                        any_violated = true;
+            let mut cursor = 0usize;
+            while cursor < flex.len() && sum_fr > 0.0 {
+                let free = (avail_f64 - used_fixed).max(0.0);
+                // Per CSS Grid spec: when sum(fr) < 1, each fr gets free * fr (not free * fr / sum_fr).
+                let unit_fr = if sum_fr < 1.0 { free } else { free / sum_fr };
+                let (_, _, b, fr) = flex[cursor];
+                if unit_fr * fr < b {
+                    used_fixed += b;
+                    sum_fr -= fr;
+                    cursor += 1;
+                } else {
+                    for &(_, idx, _, f) in &flex[cursor..] {
+                        base[idx] = sanitize_non_neg((unit_fr * f) as f32);
                     }
+                    break;
                 }
-            }
-            if !any_violated {
-                for i in 0..n {
-                    if !frozen[i] {
-                        let fr = defs[i].flex_factor().unwrap_or(0.0);
-                        base[i] = unit_fr * fr;
-                    }
-                }
-                break;
             }
         }
-    } else {
+    } else if !flex.is_empty() {
         // Indefinite container: `fr` tracks keep their intrinsic/minimum base size,
         // and if all `fr` tracks have a common hypothetical 1fr size, scale proportionally.
-        let mut hypothetical_1fr = 0.0f32;
-        for i in 0..n {
-            if let Some(fr) = defs[i].flex_factor() {
-                if fr > 0.0 {
-                    hypothetical_1fr = f32_max(hypothetical_1fr, base[i] / fr);
-                }
+        let mut hypothetical_1fr = 0.0f64;
+        for &(ratio, _, _, _) in &flex {
+            if ratio.is_finite() && ratio > hypothetical_1fr {
+                hypothetical_1fr = ratio;
             }
         }
-        for i in 0..n {
-            if let Some(fr) = defs[i].flex_factor() {
-                base[i] = f32_max(base[i], hypothetical_1fr * fr);
-            }
+        for &(_, i, _, fr) in &flex {
+            base[i] = sanitize_non_neg(f32_max(base[i], sanitize_non_neg((hypothetical_1fr * fr) as f32)));
         }
     }
 
@@ -1065,11 +1437,11 @@ fn resolve_axis_tracks(
     let mut out = Vec::with_capacity(n);
     let mut cursor = 0.0f32;
     for i in 0..n {
-        let size = f32_max(base[i], 0.0);
+        let size = sanitize_non_neg(base[i]);
         out.push(ResolvedTrack { offset: cursor, size });
-        cursor += size;
+        cursor = sanitize_non_neg(cursor + size);
         if i + 1 < n {
-            cursor += gap;
+            cursor = sanitize_non_neg(cursor + gap);
         }
     }
     out
@@ -1085,13 +1457,13 @@ fn init_track_bounds(
 ) {
     match def {
         TrackSize::Px(px) => {
-            let v = f32_max(*px, 0.0);
+            let v = sanitize_non_neg(*px);
             *base = v;
             *limit = v;
         }
         TrackSize::Pct(pct) => {
             if let Some(avail) = container_size {
-                let v = f32_max(avail * (*pct / 100.0), 0.0);
+                let v = sanitize_non_neg(avail * (sanitize_non_neg(*pct) / 100.0));
                 *base = v;
                 *limit = v;
             } else {
@@ -1112,55 +1484,41 @@ fn init_track_bounds(
             *is_auto_max = true;
         }
         TrackSize::MinMax(min, max) => {
-            // Min bound determines base size.
-            match min.as_ref() {
-                TrackSize::Px(px) => *base = f32_max(*px, 0.0),
+            // Iteratively unwrap nested MinMax bounds so arbitrary nesting cannot overflow the stack.
+            let mut cur_min = min.as_ref();
+            while let TrackSize::MinMax(inner_min, _) = cur_min {
+                cur_min = inner_min.as_ref();
+            }
+            match cur_min {
+                TrackSize::Px(px) => *base = sanitize_non_neg(*px),
                 TrackSize::Pct(pct) => {
                     if let Some(avail) = container_size {
-                        *base = f32_max(avail * (*pct / 100.0), 0.0);
+                        *base = sanitize_non_neg(avail * (sanitize_non_neg(*pct) / 100.0));
                     } else {
                         *is_auto_min = true;
                     }
                 }
                 TrackSize::Auto => *is_auto_min = true,
                 TrackSize::Fr(_) => *base = 0.0,
-                TrackSize::MinMax(inner_min, _) => {
-                    let mut dummy_lim = f32::INFINITY;
-                    let mut dummy_max = false;
-                    init_track_bounds(
-                        inner_min,
-                        container_size,
-                        base,
-                        &mut dummy_lim,
-                        is_auto_min,
-                        &mut dummy_max,
-                    );
-                }
+                TrackSize::MinMax(_, _) => {}
             }
-            // Max bound determines growth limit.
-            match max.as_ref() {
-                TrackSize::Px(px) => *limit = f32_max(*px, 0.0),
+
+            let mut cur_max = max.as_ref();
+            while let TrackSize::MinMax(_, inner_max) = cur_max {
+                cur_max = inner_max.as_ref();
+            }
+            match cur_max {
+                TrackSize::Px(px) => *limit = sanitize_non_neg(*px),
                 TrackSize::Pct(pct) => {
                     if let Some(avail) = container_size {
-                        *limit = f32_max(avail * (*pct / 100.0), 0.0);
+                        *limit = sanitize_non_neg(avail * (sanitize_non_neg(*pct) / 100.0));
                     } else {
                         *is_auto_max = true;
                     }
                 }
                 TrackSize::Auto => *is_auto_max = true,
                 TrackSize::Fr(_) => *limit = f32::INFINITY,
-                TrackSize::MinMax(_, inner_max) => {
-                    let mut dummy_base = 0.0;
-                    let mut dummy_min = false;
-                    init_track_bounds(
-                        inner_max,
-                        container_size,
-                        &mut dummy_base,
-                        limit,
-                        &mut dummy_min,
-                        is_auto_max,
-                    );
-                }
+                TrackSize::MinMax(_, _) => {}
             }
             if *limit < *base {
                 *limit = *base;

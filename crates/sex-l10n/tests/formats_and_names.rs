@@ -16,6 +16,7 @@ fn numbers_as_each_culture_writes_them() {
     assert_eq!(format::integer(&c("ja"), -98765), "-98,765");
     assert_eq!(format::percent(&c("de"), 0.5, 0), "50\u{a0}%");
     assert_eq!(format::percent(&c("en"), 0.5, 0), "50%");
+    assert_eq!(format::arabic_indic("1234.5"), "١٢٣٤.٥");
 }
 
 #[test]
@@ -35,6 +36,8 @@ fn dates_and_times_as_each_culture_writes_them() {
     assert_eq!(t("el"), "2:05 μ.μ.");
     assert_eq!(t("zh-Hant-TW"), "下午2:05");
     assert_eq!(t("ko"), "오후 2:05");
+    assert_eq!(t("ar"), "2:05 م");
+    assert_eq!(d("ar"), "5/12/2026");
     assert_eq!(format::time(&c("en"), 0, 30), "12:30 AM");
     assert_eq!(format::quote(&c("de"), "Hallo"), "\u{201e}Hallo\u{201c}");
     assert_eq!(format::quote(&c("ja"), "こんにちは"), "「こんにちは」");
@@ -57,6 +60,8 @@ fn app_names_stay_brands_and_search_finds_them_in_any_script() {
     assert!(names::matches(&Strings::system("ko"), loom, &en, "룸"));
     assert!(names::matches(&Strings::system("zh-Hans-CN"), loom, &en, "wenjian"));
     assert!(names::matches(&Strings::system("he"), loom, &en, "לום"));
+    assert!(names::matches(&Strings::system("ar"), loom, &en, "لوم"));
+    assert!(names::matches(&Strings::system("ar"), loom, &en, "ملفات"));
     assert!(names::matches(&Strings::system("ru"), loom, &en, "файл"));
     assert!(names::matches(&Strings::system("el"), loom, &en, "αρχεία"));
     assert!(!names::matches(&Strings::system("de"), loom, &en, "Kalender"));
@@ -71,5 +76,22 @@ fn every_app_is_described_in_every_language() {
         let id = format!("app-{}", app.id);
         assert!(en.has_local(&id) || en.get(&id) != id, "English lacks {id}");
         for tag in sex_l10n::TAGS { assert_ne!(Strings::system(tag).get(&id), id, "{tag} lacks {id}"); }
+    }
+}
+
+#[test]
+fn every_app_brand_remains_latin_across_all_languages() {
+    let en = Strings::system("en");
+    for app in names::APPS {
+        assert!(app.brand.is_ascii() && app.brand.chars().all(|c| c.is_ascii_alphabetic()), "app brand {} must remain Latin", app.brand);
+        for tag in sex_l10n::TAGS {
+            let s = Strings::system(tag);
+            let words = names::search_words(&s, app, &en);
+            assert!(
+                words.iter().any(|w| w == app.brand),
+                "{tag}: app brand {} missing from search words",
+                app.brand
+            );
+        }
     }
 }

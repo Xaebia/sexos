@@ -24,11 +24,24 @@ pub const OP_DISPLAY_SCALE: u64 = 0x2D5;
 /// The interface scale in force in this service: 1, or 2 and 3 on HiDPI
 /// screens. Text sizes, the cursor and window chrome multiply by it.
 static UI_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+/// Fractional interface scale percentage (`100`, `125`, `150`, `175`, `200`, `300`).
+static UI_SCALE_PCT: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(100);
 pub fn ui_scale() -> u32 {
     UI_SCALE.load(core::sync::atomic::Ordering::Relaxed)
 }
 pub fn set_ui_scale(scale: u32) {
-    UI_SCALE.store(chrome::clamp_scale(scale), core::sync::atomic::Ordering::Relaxed);
+    let clamped = chrome::clamp_scale(scale);
+    UI_SCALE.store(clamped, core::sync::atomic::Ordering::Relaxed);
+    UI_SCALE_PCT.store((clamped * 100) as u16, core::sync::atomic::Ordering::Relaxed);
+}
+pub fn ui_scale_pct() -> u16 {
+    UI_SCALE_PCT.load(core::sync::atomic::Ordering::Relaxed).clamp(100, 300)
+}
+pub fn set_ui_scale_pct(pct: u16) {
+    let pct = chrome::clamp_scale_pct(pct);
+    let coarse = chrome::coarse_scale_for_pct(pct);
+    UI_SCALE.store(coarse, core::sync::atomic::Ordering::Relaxed);
+    UI_SCALE_PCT.store(pct, core::sync::atomic::Ordering::Relaxed);
 }
 pub const fn scale(width: u32) -> u32 {
     if width >= 256 {
@@ -52,33 +65,45 @@ pub mod chrome {
     }
     /// One outstanding scale request per Shell. Queue admission never changes
     /// applied geometry. A stale, forged or unrelated reply cannot commit it.
-    pub struct ScaleClient { sequence:u64, pending:Option<(u64,i64,bool)> }
+    pub struct ScaleClient { sequence:u64, pending:Option<(u64,i64,bool)>, pending_pct:Option<u16>, applied_pct:u16 }
     impl ScaleClient {
         pub const fn new()->Self {Self::for_incarnation(0)}
         /// Kernel-owned own-service restart count. A restart keeps task id 3,
         /// so caller_task alone cannot fence an old run's delayed reply.
         pub const fn for_incarnation(restarts:u64)->Self {
-            Self{sequence:if restarts<(1<<14){restarts<<32}else{SEQUENCE_MASK},pending:None}
+            Self{sequence:if restarts<(1<<14){restarts<<32}else{SEQUENCE_MASK},pending:None,pending_pct:None,applied_pct:100}
         }
         pub fn begin(&mut self,step:i64)->bool {
+            self.begin_pct_opt(step, None)
+        }
+        pub fn begin_pct(&mut self,step:i64,pct:u16)->bool {
+            self.begin_pct_opt(step, Some(clamp_scale_pct(pct)))
+        }
+        fn begin_pct_opt(&mut self,step:i64,pct:Option<u16>)->bool {
             if self.pending.is_some(){return false;}
             // Never wrap a sequence into another incarnation or reuse one.
             if self.sequence&0xffff_ffff==0xffff_ffff{return false;}
             self.sequence+=1;
-            self.pending=Some((self.sequence,step,false));true
+            self.pending=Some((self.sequence,step,false));
+            self.pending_pct=pct;
+            true
         }
         pub fn request(&self)->Option<(u64,i64)> {
             self.pending.and_then(|(sequence,step,sent)|if sent{None}else{Some((sequence,step))})
         }
+        pub fn request_pct(&self)->u16 { self.pending_pct.unwrap_or(0) }
+        pub fn applied_pct(&self)->u16 { self.applied_pct }
         pub fn admitted(&mut self){if let Some(p)=self.pending.as_mut(){p.2=true;}}
-        pub fn cancel(&mut self){self.pending=None;}
+        pub fn cancel(&mut self){self.pending=None;self.pending_pct=None;}
         pub fn pending(&self)->bool {self.pending.is_some()}
         pub fn receive(&mut self,caller:u32,display:u32,value:u64)->Option<u32> {
             let (sequence,_,sent)=self.pending?;
             if caller!=display || !sent{return None;}
             let scale=(value&3)as u32;
             if scale_receipt(sequence,scale)!=Some(value){return None;}
-            self.pending=None;Some(scale)
+            self.pending=None;
+            self.applied_pct=self.pending_pct.take().unwrap_or((scale*100)as u16);
+            Some(scale)
         }
     }
     /// Display retains the admitted reply until a complete CPU publication and
@@ -132,6 +157,17 @@ pub mod chrome {
     pub const fn clamp_scale(scale: u32) -> u32 {
         if scale < 1 { 1 } else if scale > MAX_SCALE { MAX_SCALE } else { scale }
     }
+    pub const fn clamp_scale_pct(pct: u16) -> u16 {
+        if pct <= 112 { 100 }
+        else if pct <= 137 { 125 }
+        else if pct <= 162 { 150 }
+        else if pct <= 187 { 175 }
+        else if pct <= 249 { 200 }
+        else { 300 }
+    }
+    pub const fn coarse_scale_for_pct(pct: u16) -> u32 {
+        if pct < 150 { 1 } else if pct < 250 { 2 } else { 3 }
+    }
     /// Reset follows the immutable BOOT scale; nonzero steps move one notch.
     pub const fn step_scale(before: u32, boot: u32, step: i64) -> u32 {
         if step == 0 { return clamp_scale(boot); }
@@ -145,6 +181,13 @@ pub mod chrome {
         while scale>1&&width<min_logical.saturating_mul(scale){scale-=1;}
         scale
     }
+    pub const fn fit_scale_pct(width:u32,requested_pct:u16,min_logical:u32)->u16{
+        let mut pct=clamp_scale_pct(requested_pct);
+        while pct>100&&(width as u64)*100<(min_logical as u64)*(pct as u64){
+            pct=match pct{300=>200,200=>175,175=>150,150=>125,_=>100};
+        }
+        pct
+    }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Rect { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
     impl Rect {
@@ -153,11 +196,57 @@ pub mod chrome {
         }
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Metrics { scale: u32 }
+    pub struct Metrics { scale: u32, pct: u16 }
     impl Metrics {
-        pub const fn new(scale: u32) -> Self { Self { scale: clamp_scale(scale) } }
+        pub const fn new(scale: u32) -> Self {
+            let s = clamp_scale(scale);
+            Self { scale: s, pct: (s * 100) as u16 }
+        }
+        pub const fn from_pct(pct: u16) -> Self {
+            let p = clamp_scale_pct(pct);
+            Self { scale: coarse_scale_for_pct(p), pct: p }
+        }
         pub const fn scale(self) -> u32 { self.scale }
+        pub const fn pct(self) -> u16 { self.pct }
         pub const fn px(self, logical: u32) -> u32 { logical.saturating_mul(self.scale) }
+        pub const fn px_pct(self, logical: u32) -> u32 {
+            let scaled = (logical as u64).saturating_mul(self.pct as u64).saturating_add(50) / 100;
+            if scaled > u32::MAX as u64 { u32::MAX } else { scaled as u32 }
+        }
+        pub const fn bar_pct(self) -> u32 { self.px_pct(BAR) }
+        pub const fn title_pct(self) -> u32 { self.px_pct(TITLE) }
+        pub const fn workarea_pct(self, width: u32, height: u32) -> Rect {
+            let y = if self.bar_pct() < height { self.bar_pct() } else { height };
+            Rect { x: 0, y, w: width, h: height - y }
+        }
+        pub const fn centered_panel_pct(self, width: u32, height: u32, logical_w: u32, logical_h: u32) -> Rect {
+            let area = self.workarea_pct(width, height);
+            let gap = self.px_pct(8);
+            let x = if gap < area.w { gap } else { area.w };
+            let y = if gap < area.h { gap } else { area.h };
+            let aw = area.w.saturating_sub(gap.saturating_mul(2));
+            let ah = area.h.saturating_sub(gap.saturating_mul(2));
+            let wanted_w = self.px_pct(logical_w);
+            let wanted_h = self.px_pct(logical_h);
+            let w = if wanted_w < aw { wanted_w } else { aw };
+            let h = if wanted_h < ah { wanted_h } else { ah };
+            Rect { x: area.x + x + (aw - w) / 2, y: area.y + y + (ah - h) / 2, w, h }
+        }
+        pub const fn body_for_chrome_pct(self, width: u32, height: u32, top_bar: bool) -> Rect {
+            let side = if top_bar { self.px_pct(RESIZE) } else { self.px_pct(COMPACT_BORDER) };
+            let x = if side < width { side } else { width };
+            let top = if top_bar { self.title_pct().saturating_add(side) } else { side };
+            let y = if top < height { top } else { height };
+            Rect {
+                x,
+                y,
+                w: width.saturating_sub(side.saturating_mul(2)),
+                h: height.saturating_sub(top.saturating_add(side)),
+            }
+        }
+        pub const fn body_pct(self, width: u32, height: u32) -> Rect {
+            self.body_for_chrome_pct(width, height, true)
+        }
         pub const fn bar(self) -> u32 { self.px(BAR) }
         pub const fn title(self) -> u32 { self.px(TITLE) }
         pub const fn workarea(self, width: u32, height: u32) -> Rect {
@@ -209,6 +298,20 @@ pub mod chrome {
         pub const fn controls_end(self) -> u32 { self.px(2+CONTROLS*TARGET) }
         /// The window title starts after the controls.
         pub const fn title_x(self) -> u32 { self.px(13+CONTROLS*TARGET) }
+        /// Fractional-scale traffic-light button rect.
+        pub const fn control_pct(self, index: u32) -> Option<Rect> {
+            if index >= CONTROLS { return None; }
+            Some(Rect {
+                x: self.px_pct(1 + index * TARGET),
+                y: self.px_pct(1),
+                w: self.px_pct(TARGET),
+                h: self.px_pct(TARGET),
+            })
+        }
+        /// Fractional-scale tab strip start X.
+        pub const fn controls_end_pct(self) -> u32 { self.px_pct(2 + CONTROLS * TARGET) }
+        /// Fractional-scale window title start X.
+        pub const fn title_x_pct(self) -> u32 { self.px_pct(13 + CONTROLS * TARGET) }
     }
 }
 

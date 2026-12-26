@@ -83,14 +83,35 @@ fn multistatus(t: &mut dyn DavTransport, method: &str, path: &str, depth: &str, 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found { pub path: String, pub name: String, pub color: Option<u32> }
 
-/// The calendars (or address books) at `path` and directly below it (Depth 1).
-pub fn discover(t: &mut dyn DavTransport, path: &str, kind: Kind) -> Result<Vec<Found>, Error> {
+fn collections_at(t: &mut dyn DavTransport, path: &str, kind: Kind) -> Result<Vec<Found>, Error> {
     let ms = multistatus(t, "PROPFIND", path, "1", &dav::propfind_collections())?;
     Ok(ms.responses.into_iter().filter(|r| match kind { Kind::Calendar => r.is_calendar, Kind::Contacts => r.is_addressbook }).map(|r| {
         let path = resolve(path, &r.href);
         let name = r.display_name.filter(|n| !n.is_empty()).unwrap_or_else(|| String::from(path.trim_end_matches('/').rsplit('/').next().unwrap_or("")));
         Found { path, name, color: r.color.as_deref().and_then(dav::parse_color) }
     }).collect())
+}
+
+/// The calendars (or address books) at `path` and directly below it (Depth 1),
+/// falling back to RFC 5397/4791/6352 `current-user-principal` -> home-set discovery.
+pub fn discover(t: &mut dyn DavTransport, path: &str, kind: Kind) -> Result<Vec<Found>, Error> {
+    let direct = collections_at(t, path, kind)?;
+    if !direct.is_empty() {
+        return Ok(direct);
+    }
+    let Ok(p_ms) = multistatus(t, "PROPFIND", path, "0", &dav::propfind_principal()) else {
+        return Ok(direct);
+    };
+    let Some(principal) = p_ms.responses.iter().find_map(|r| r.principal.as_deref()).map(|h| resolve(path, h)) else {
+        return Ok(direct);
+    };
+    let Ok(h_ms) = multistatus(t, "PROPFIND", &principal, "0", &dav::propfind_home_set(kind)) else {
+        return Ok(direct);
+    };
+    let Some(home) = h_ms.responses.iter().find_map(|r| r.home_set.as_deref()).map(|h| resolve(&principal, h)) else {
+        return Ok(direct);
+    };
+    collections_at(t, &home, kind)
 }
 
 fn get(t: &mut dyn DavTransport, href: &str) -> Result<Option<(String, String)>, Error> {
@@ -204,7 +225,10 @@ pub fn sync(t: &mut dyn DavTransport, kind: Kind, col: &mut Collection, items: &
             (State::Deleted, s) if (200..300).contains(&s) || s == 404 || s == 410 => { items.remove(i); report.deleted += 1; continue; }
             (_, s) if (200..300).contains(&s) => {
                 items[i].state = State::Clean;
-                items[i].etag = r.etag.unwrap_or_default();
+                items[i].etag = match r.etag {
+                    Some(e) if !e.is_empty() => e,
+                    _ => get(t, &href).ok().flatten().map(|(e, _)| e).unwrap_or_default(),
+                };
                 report.pushed += 1;
             }
             (State::Modified, 404 | 410) => { let gone = items.remove(i); report.conflicts.push(gone.data); continue; }

@@ -382,9 +382,18 @@ name = "sex-config"
 version = "0.1.0"
 
 [[package]]
+name = "sex-display-mst"
+version = "0.1.0"
+
+[[package]]
+name = "sex-fingerprint"
+version = "0.1.0"
+
+[[package]]
 name = "sex-gpu-intel"
 version = "0.1.0"
 dependencies = [
+ "sex-display-mst",
  "sex-kms",
 ]
 
@@ -502,10 +511,12 @@ dependencies = [
  "harness",
  "libfuzzer-sys",
  "p256",
+ "sex-fingerprint",
  "sex-gpu-intel",
  "sex-gpu-nv",
  "sex-hda-realtek",
  "sex-hid-touch",
+ "sex-hwdb",
  "sex-i2c-dw",
  "sex-imsm",
  "sex-iommu",

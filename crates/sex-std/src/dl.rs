@@ -298,10 +298,12 @@ impl Library {
 thread_local! { static LAST: RefCell<Option<String>> = const { RefCell::new(None) }; }
 fn fail(why: impl core::fmt::Display) { let _ = LAST.try_with(|l| *l.borrow_mut() = Some(why.to_string())); }
 
+const SELF_HANDLE: *mut c_void = 1usize as *mut c_void;
+
 /// Opens the shared object at `path`; a handle, or null (see [`sys_sexos_dlerror`]).
 #[no_mangle]
 pub unsafe extern "C" fn sys_sexos_dlopen(path: *const c_char) -> *mut c_void {
-    if path.is_null() { fail("no path: the program itself cannot be opened as a library"); return core::ptr::null_mut(); }
+    if path.is_null() { return SELF_HANDLE; }
     let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else { fail("the path is not UTF-8"); return core::ptr::null_mut() };
     match Library::open(path) {
         Ok(lib) => Box::into_raw(Box::new(lib)) as *mut c_void,
@@ -311,18 +313,25 @@ pub unsafe extern "C" fn sys_sexos_dlopen(path: *const c_char) -> *mut c_void {
 /// The address of `name` in the library `handle` names, or null.
 #[no_mangle]
 pub unsafe extern "C" fn sys_sexos_dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void {
-    if handle.is_null() || name.is_null() { fail("dlsym needs a library and a name"); return core::ptr::null_mut(); }
+    if name.is_null() { fail("dlsym needs a symbol name"); return core::ptr::null_mut(); }
+    let cname = unsafe { CStr::from_ptr(name) };
+    if handle.is_null() || handle == SELF_HANDLE || handle as usize == usize::MAX {
+        return match import(cname.to_bytes()) {
+            Some(at) => at as *mut c_void,
+            None => { fail(format_args!("program: no symbol {}", cname.to_string_lossy())); core::ptr::null_mut() }
+        };
+    }
     let lib = unsafe { &*(handle as *const Library) };
-    let name = unsafe { CStr::from_ptr(name) };
-    match lib.0.export(name.to_bytes()) {
+    match lib.0.export(cname.to_bytes()) {
         Some(at) => at as *mut c_void,
-        None => { fail(format_args!("{}: no symbol {}", lib.name(), name.to_string_lossy())); core::ptr::null_mut() }
+        None => { fail(format_args!("{}: no symbol {}", lib.name(), cname.to_string_lossy())); core::ptr::null_mut() }
     }
 }
 /// Gives the handle back; the library is unloaded with its last handle.
 #[no_mangle]
 pub unsafe extern "C" fn sys_sexos_dlclose(handle: *mut c_void) -> i32 {
     if handle.is_null() { return -1; }
+    if handle == SELF_HANDLE { return 0; }
     drop(unsafe { Box::from_raw(handle as *mut Library) });
     0
 }

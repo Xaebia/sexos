@@ -179,7 +179,7 @@ pub(crate) unsafe fn is_wm_modifier_drag_press(button: u8, pressed: bool) -> boo
 pub(crate) fn compute_resize_edge(px: i32, py: i32, sx: i32, sy: i32, sw: u32, sh: u32) -> ResizeEdge {
     let right = sx + sw as i32 - 1;
     let bottom = sy + sh as i32 - 1;
-    let rz = (chrome_metrics().px(6) as i32).max(FRAME_RESIZE_ZONE_PX);
+    let rz = (chrome_metrics().px_pct(6) as i32).max(FRAME_RESIZE_ZONE_PX);
     let on_left   = px < sx + rz;
     let on_right  = px > right - rz;
     let on_top    = py < sy + rz;

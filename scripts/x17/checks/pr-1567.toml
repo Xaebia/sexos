@@ -1,0 +1,25 @@
+# PR #1567: Intel Quick Sync VDBox probe/command foundation + shared StreamTube/Qupid 4K60 gating
+# Software decode remains the default unless a physical x17 VDBox probe succeeds.
+name = "pr-1567"
+about = "Verify iGPU VDBox probe, active 360 Hz mode reporting, and standalone software-default media pacing on x17"
+proof = "P3"
+
+[[step]]
+send = "hw timer"
+wait = 6
+expect = ['source=crystal']
+
+[[step]]
+send = "hw vdbox"
+wait = 8
+expect = ['\[display\.intel\.vdbox\] available=(0|1)']
+
+[[step]]
+send = "hw display.intel.pipe"
+wait = 8
+expect = ['refresh_mhz=']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[play\.failed\]', '\[streamtube\.fatal\]']

@@ -224,9 +224,9 @@ pub fn control_button_pixel(
     focused: bool,
 ) -> u32 {
     let scale = m.scale().max(1) as usize;
-    let size = m.px(12) as usize;
+    let size = m.px_pct(12) as usize;
     for index in 0..CONTROLS {
-        let Some(r) = m.control(index) else { continue };
+        let Some(r) = m.control_pct(index) else { continue };
         let left = r.x as usize + (r.w as usize).saturating_sub(size) / 2;
         let top = r.y as usize + (r.h as usize).saturating_sub(size) / 2;
         // Include 1-logical-px halo for hover ring.
@@ -698,9 +698,9 @@ pub const fn bell_icon_pixel(
 #[inline]
 pub const fn frame_border_px(metrics: Metrics, top_bar_active: bool) -> usize {
     if top_bar_active {
-        metrics.px(8) as usize
+        metrics.px_pct(8) as usize
     } else {
-        let b = metrics.px(2) as usize;
+        let b = metrics.px_pct(2) as usize;
         if b < 2 { 2 } else { b }
     }
 }

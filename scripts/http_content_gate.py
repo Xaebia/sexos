@@ -53,7 +53,7 @@ def load_pixel_contract(root):
  slim='fn surface_text_fg_at_scaled('in sources['renderer']
  if slim:
   compact=re.sub(r'\s+','',sources['renderer'])
-  if '(sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).title()asusize)+(sex_pdx::desktop_style::chrome::Metrics::new(ui_scale).px(8)asusize)'not in compact:raise ValueError('renderer shared text origin changed')
+  if '(m.title_pct()asusize)+(m.px_pct(8)asusize)'not in compact:raise ValueError('renderer shared text origin changed')
   for token in ('letborder=chrome_candy::frame_border_px(scene.metrics,top_bar_active);','letrim_bottom=sh.saturating_sub(border);','elseifchrome_candy::in_frame_border(lx,ly,sw,sh,border){','ly>=sh.saturating_sub(border)'):
    if token not in compact:raise ValueError('renderer resize rim content clipping changed')
  else:
@@ -91,7 +91,7 @@ def load_pixel_contract(root):
   if token not in reader:raise ValueError('production finite range/footer contract changed')
  https_reader_footers=[controls[0][0],b'V I',b'I'];reader_footers=[controls[0][1],b'V back',b'V']
  if number('reader',r'const GLYPH_HEIGHT: u32 = (\d+)')!=metrics['glyph_height']:raise ValueError('reader glyph height differs from approved shared metrics')
- renderer_max_columns=number('renderer',r'\(surf\.w\.saturating_sub\(chrome_metrics\(\)\.px\(16\)\) / advance\)\.clamp\(1, (\d+)\)')
+ renderer_max_columns=number('renderer',r'\(surf\.w\.saturating_sub\(chrome_metrics\(\)\.px_pct\(16\)\) / advance\)\.clamp\(1, (\d+)\)')
  if renderer_max_columns!=160:raise ValueError('approved renderer column cap changed')
  return dict(text_raster='source-coverage',content_bottom_inset=metrics['inset']if slim else 0,background=0x303860,reader_encoding='utf-8-scalars',reader_max_rows=number('reader',r'const MAX_ROWS: usize = (\d+)'),reader_tab_cells=1,reader_replacement=0xfffd,reader_max_columns=number('reader',r'pub const MAX_COLUMNS: usize = (\d+)'),reader_controls=controls,reader_https_headers=https_headers,wire_max_body=number('wire',r'pub const MAX_BODY: usize = (\d+)'),wire_max_headers=number('wire',r'pub const MAX_HEADERS: usize = (\d+)'),stream_ring=number('network_abi',r'pub const STREAM_RING_BYTES: usize = (\d+)'),stream_max_wire=number('network_abi',r'pub const MAX_STREAM_BYTES: usize = ([0-9_ +]+);'),stream_total_ticks=number('network_abi',r'pub const STREAM_TOTAL_TICKS: u64 = ([0-9_]+)'),stream_idle_ticks=number('network_abi',r'pub const STREAM_IDLE_TICKS: u64 = ([0-9_]+)'),dynamic_reader_path=dynamic_path,reader_max_path=number('wire',r'pub const MAX_PATH: usize = (\d+)')if dynamic_path else 48,reader_max_ticket=number('network_abi',r'pub const MAX_TICKET: u32 = ([0-9_]+)'),reader_header=reader_header,reader_footers=reader_footers,https_reader_footers=https_reader_footers,reader_path=literal('reader',r'const PATH: &\[u8\] = (b"[^"\n]*")'),reader_capacity=number('reader',r'const CAPACITY: usize = (\d+)'),reader_max_body=number('reader',r'const MAX_BODY: usize = (\d+)'),glyph_height=number('reader',r'const GLYPH_HEIGHT: u32 = (\d+)'),font=font_from_source(sources['renderer']),prefix=literal('preview',r'preview\.append\((b"[^"\n]*")\)'),echo=echo,dns=dns,http=http,
   dns_prefix=literal('compose',r'append\([^;\n]*,(b"\\n\\nControlled DNS: ")\)'),dns_footer=literal('compose',r'append\([^;\n]*,(b"\\nD query  X cancel")\)'),
@@ -180,7 +180,12 @@ def _wheel_shell_contract(source,root):
  geometry="""let fid=frame_for_surface(sid)?; if !frame_accepts_input(fid){return None}
  let(x,y,w,h)=get_surface_bounds(sid)?; let px=POINTER_X as i64;let py=POINTER_Y as i64;
  if px<x as i64+8 || py<y as i64+36 || px>=x as i64+w as i64-8 || py>=y as i64+h as i64-8{return None}"""
- if 'let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'in shell:
+ if 'let body=chrome_metrics().body_for_chrome_pct(w,h,frame_has_top_bar(fid));'in shell:
+  geometry="""let fid=frame_for_surface(sid)?; if !frame_accepts_input(fid){return None}
+   let(x,y,w,h)=get_surface_bounds(sid)?; let px=POINTER_X as i64;let py=POINTER_Y as i64;
+   let body=chrome_metrics().body_for_chrome_pct(w,h,frame_has_top_bar(fid));
+   if px<x as i64+body.x as i64 || py<y as i64+body.y as i64 || px>=x as i64+body.x as i64+body.w as i64 || py>=y as i64+body.y as i64+body.h as i64{return None}"""
+ elif 'let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'in shell:
   geometry="""let fid=frame_for_surface(sid)?; if !frame_accepts_input(fid){return None}
    let(x,y,w,h)=get_surface_bounds(sid)?; let px=POINTER_X as i64;let py=POINTER_Y as i64;
    let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));
@@ -285,7 +290,7 @@ def load_wheel_contract(root):
  root=Path(root);contract=load_pixel_contract(root)
  files=('servers/sexusb/src/main.rs','servers/sexinput/src/main.rs','servers/silk-shell/src/main.rs','servers/silk-shell/src/app_input.rs','crates/sex-pdx/src/app_scroll.rs','crates/sex-pdx/src/lib.rs','servers/sexusb/src/usb.rs')
  source={name:(root/name).read_text()for name in files};source[files[2]]=shell_source.flat(root) # the Shell as one text; hashed per file below
- requirements={files[0]:('wheel: if len >= 6 { buf[5] as i8 } else { 0 }','((report.wheel as u8 as u64) << 40)'),files[6]:('record_device_wheel(slot, r.len() as u32, true, wheel, packed)','((wheel as u8 as u64) << 40)'),files[1]:('req.caller_pd == 5 && req.caller_task == 5','emit(scroll.wire(), 0, EV_WHEEL)','0x0000_ff01_ffff_ffff'),files[2]:('COMMAND_PALETTE_OPEN || ATLAS_MODE_ENABLED','let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'if 'let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'in source[files[2]]else('let body=chrome_metrics().body(w,h);'if 'let body=chrome_metrics().body(w,h);'in source[files[2]]else'px<x as i64+8 || py<y as i64+36'),'item.destination.route,OP_HID_EVENT,scroll.wire(),0,EV_WHEEL','msg.caller_task!=sex_pdx::shell_ready::INPUT_PD_ID'),files[4]:('CLASS: u64 = 5','reserved != 0 || class != CLASS','event.wire() == word')}
+ requirements={files[0]:('wheel: if len >= 6 { buf[5] as i8 } else { 0 }','((report.wheel as u8 as u64) << 40)'),files[6]:('record_device_wheel(slot, r.len() as u32, true, wheel, packed)','((wheel as u8 as u64) << 40)'),files[1]:('req.caller_pd == 5 && req.caller_task == 5','emit(scroll.wire(), 0, EV_WHEEL)','0x0000_ff01_ffff_ffff'),files[2]:('COMMAND_PALETTE_OPEN || ATLAS_MODE_ENABLED','let body=chrome_metrics().body_for_chrome_pct(w,h,frame_has_top_bar(fid));'if 'let body=chrome_metrics().body_for_chrome_pct(w,h,frame_has_top_bar(fid));'in source[files[2]]else('let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'if 'let body=chrome_metrics().body_for_chrome(w,h,frame_has_top_bar(fid));'in source[files[2]]else('let body=chrome_metrics().body(w,h);'if 'let body=chrome_metrics().body(w,h);'in source[files[2]]else'px<x as i64+8 || py<y as i64+36')),'item.destination.route,OP_HID_EVENT,scroll.wire(),0,EV_WHEEL','msg.caller_task!=sex_pdx::shell_ready::INPUT_PD_ID'),files[4]:('CLASS: u64 = 5','reserved != 0 || class != CLASS','event.wire() == word')}
  for name,tokens in requirements.items():
   for token in tokens:
    if token not in source[name]:raise ValueError('wheel source contract changed: '+token)

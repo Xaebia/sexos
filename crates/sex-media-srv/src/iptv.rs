@@ -13,12 +13,25 @@
 //!   - `DELETE /tuners/{lease_id}` (releases an active tuner lease)
 //! - Active tuner stream lease manager with heartbeat renewal and TTL expiration.
 
+use crate::catalog::{Catalog, UserId};
 use crate::http::{HttpRequest, HttpResponse, Method, ServerConfig, StreamDescriptor};
 use crate::json::{self, JsonBuf};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+/// Maximum DVR recordings retained in [`IptvRegistry`].
+pub const MAX_DVR_RECORDINGS: usize = 2048;
+
+/// Maximum DVR series-pass rules retained in [`IptvRegistry`].
+pub const MAX_SERIES_PASS_RULES: usize = 256;
+
+/// Maximum concurrent live-TV timeshift buffers in [`IptvRegistry`].
+pub const MAX_TIMESHIFT_BUFFERS: usize = 64;
+
+/// Maximum per-buffer timeshift capacity (16 GiB).
+const MAX_TIMESHIFT_CAPACITY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// One parsed IPTV channel from an `#EXTM3U` playlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,11 +445,24 @@ impl IptvRegistry {
         post_pad_secs: u64,
         series_rule_id: Option<u64>,
     ) -> u64 {
+        if self.recordings.len() >= MAX_DVR_RECORDINGS {
+            if let Some(pos) = self.recordings.iter().position(|r| {
+                matches!(
+                    r.state,
+                    RecordingState::Completed | RecordingState::Failed | RecordingState::Cancelled
+                )
+            }) {
+                self.recordings.remove(pos);
+            } else {
+                self.recordings.remove(0);
+            }
+        }
         let id = self.next_recording_id;
         self.next_recording_id += 1;
         let title_str = title.into();
         let slug: String = title_str
             .chars()
+            .take(64)
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
         let output_path = format!("/srv/media/dvr/{}_{}_{}.ts", slug, start_epoch, id);
@@ -446,7 +472,7 @@ impl IptvRegistry {
             guide_number: guide_number.into(),
             title: title_str,
             start_epoch,
-            stop_epoch,
+            stop_epoch: stop_epoch.max(start_epoch),
             pre_pad_secs,
             post_pad_secs,
             state: RecordingState::Scheduled,
@@ -535,6 +561,9 @@ impl IptvRegistry {
         post_pad_secs: u64,
         keep_max: u32,
     ) -> u64 {
+        if self.series_rules.len() >= MAX_SERIES_PASS_RULES {
+            self.series_rules.remove(0);
+        }
         let id = self.next_series_rule_id;
         self.next_series_rule_id += 1;
         self.series_rules.push(SeriesPassRule {
@@ -629,6 +658,9 @@ impl IptvRegistry {
         client_id: &str,
         now_epoch: u64,
     ) -> Result<TimeshiftRingBuffer, TunerError> {
+        if self.timeshift_buffers.len() >= MAX_TIMESHIFT_BUFFERS {
+            return Err(TunerError::NoTunerAvailable);
+        }
         let ch = self
             .channel_by_guide_number(guide_number)
             .cloned()
@@ -643,7 +675,7 @@ impl IptvRegistry {
             lease_id: lease.lease_id,
             guide_number: ch.guide_number,
             channel_id: ch.tvg_id,
-            capacity_bytes: capacity_bytes.max(16 * 1024 * 1024),
+            capacity_bytes: capacity_bytes.clamp(16 * 1024 * 1024, MAX_TIMESHIFT_CAPACITY_BYTES),
             max_duration_secs: max_duration_secs.max(60),
             write_offset: 0,
             read_offset: 0,
@@ -657,12 +689,15 @@ impl IptvRegistry {
 
     pub fn advance_timeshift(&mut self, buffer_id: u64, delta_bytes: u64, now_epoch: u64) -> Option<&TimeshiftRingBuffer> {
         let buf = self.timeshift_buffers.iter_mut().find(|b| b.buffer_id == buffer_id)?;
-        buf.write_offset = (buf.write_offset.saturating_add(delta_bytes)) % buf.capacity_bytes;
+        let cap = buf.capacity_bytes.max(1) as u128;
+        buf.write_offset = ((buf.write_offset as u128 + delta_bytes as u128) % cap) as u64;
         if !buf.paused {
             buf.read_offset = buf.write_offset;
         }
-        let elapsed = now_epoch.saturating_sub(buf.started_epoch) as u32;
-        buf.buffered_secs = elapsed.min(buf.max_duration_secs);
+        let elapsed = now_epoch
+            .saturating_sub(buf.started_epoch)
+            .min(buf.max_duration_secs as u64) as u32;
+        buf.buffered_secs = elapsed;
         let _ = self.tuners.renew(buf.lease_id, now_epoch);
         Some(buf)
     }
@@ -678,10 +713,12 @@ impl IptvRegistry {
 
     pub fn seek_timeshift(&mut self, buffer_id: u64, offset_secs_behind_live: u32) -> Option<u64> {
         let buf = self.timeshift_buffers.iter_mut().find(|b| b.buffer_id == buffer_id)?;
-        let clamped = offset_secs_behind_live.min(buf.buffered_secs);
-        let bytes_per_sec = buf.capacity_bytes / (buf.max_duration_secs.max(1) as u64);
-        let delta = (clamped as u64).saturating_mul(bytes_per_sec) % buf.capacity_bytes;
-        buf.read_offset = (buf.write_offset + buf.capacity_bytes - delta) % buf.capacity_bytes;
+        let cap = buf.capacity_bytes.max(1) as u128;
+        let clamped = offset_secs_behind_live.min(buf.buffered_secs) as u128;
+        let bytes_per_sec = cap / (buf.max_duration_secs.max(1) as u128);
+        let write = (buf.write_offset as u128) % cap;
+        let delta = clamped.saturating_mul(bytes_per_sec) % cap;
+        buf.read_offset = ((write + cap - delta) % cap) as u64;
         Some(buf.read_offset)
     }
 
@@ -933,25 +970,60 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+fn forbidden(msg: &str) -> HttpResponse {
+    let mut j = JsonBuf::new();
+    j.begin_object();
+    j.field_str("error", msg);
+    j.end_object();
+    HttpResponse::json(403, j.into_string())
+}
+
+fn require_user(catalog: &Catalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    req.auth_token()
+        .and_then(|t| catalog.user_by_token(&t))
+        .ok_or_else(|| HttpResponse::unauthorized("authentication required"))
+}
+
+fn require_admin(catalog: &Catalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    let uid = require_user(catalog, req)?;
+    if !catalog.is_admin(uid) {
+        return Err(forbidden("admin privileges required"));
+    }
+    Ok(uid)
+}
+
 /// Dispatch an HTTP request to the HDHomeRun / IPTV router.
 /// Returns `None` if the path does not belong to the IPTV namespace.
 pub fn handle_request(
     iptv: &mut IptvRegistry,
+    catalog: &Catalog,
     cfg: &ServerConfig,
     req: &HttpRequest,
 ) -> Option<HttpResponse> {
     let path = req.path.trim_end_matches('/');
 
     if path == "/discover.json" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_discover(iptv, cfg));
     }
     if path == "/lineup_status.json" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_lineup_status());
     }
     if path == "/lineup.json" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_lineup(iptv, cfg));
     }
     if path == "/playlist.m3u" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(HttpResponse::text(
             200,
             "audio/x-mpegurl; charset=utf-8",
@@ -960,11 +1032,18 @@ pub fn handle_request(
     }
     if let Some(guide) = path.strip_prefix("/auto/v") {
         if req.method == Method::Get && !guide.is_empty() {
-            return Some(handle_tune(iptv, guide, req));
+            let uid = match require_user(catalog, req) {
+                Ok(u) => u,
+                Err(resp) => return Some(resp),
+            };
+            return Some(handle_tune(iptv, guide, uid, req));
         }
     }
     if let Some(lease_str) = path.strip_prefix("/tuners/") {
         if req.method == Method::Delete {
+            if let Err(resp) = require_admin(catalog, req) {
+                return Some(resp);
+            }
             let Ok(lease_id) = lease_str.parse::<u64>() else {
                 return Some(HttpResponse::bad_request("invalid lease id"));
             };
@@ -976,17 +1055,29 @@ pub fn handle_request(
     }
 
     if path == "/api/v1/iptv/channels" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_iptv_channels(iptv, cfg, req.now_epoch));
     }
     if path == "/api/v1/iptv/groups" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_iptv_groups(iptv));
     }
     if path == "/api/v1/iptv/groups" && req.method == Method::Post {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_iptv_group_upsert(iptv, req));
     }
     if let Some(rest) = path.strip_prefix("/api/v1/iptv/channels/") {
         if let Some((guide, action)) = rest.split_once('/') {
             if req.method == Method::Post && action == "logo" {
+                if let Err(resp) = require_admin(catalog, req) {
+                    return Some(resp);
+                }
                 let logo = json::extract_str(req.body_str(), "logo_url").unwrap_or_default();
                 return Some(if iptv.set_channel_logo(guide, logo) {
                     HttpResponse::no_content()
@@ -995,6 +1086,9 @@ pub fn handle_request(
                 });
             }
             if req.method == Method::Post && action == "group" {
+                if let Err(resp) = require_admin(catalog, req) {
+                    return Some(resp);
+                }
                 let grp = json::extract_str(req.body_str(), "group").unwrap_or_default();
                 return Some(if iptv.set_channel_group(guide, grp) {
                     HttpResponse::no_content()
@@ -1005,13 +1099,22 @@ pub fn handle_request(
         }
     }
     if path == "/api/v1/dvr/recordings" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_dvr_list_recordings(iptv));
     }
     if path == "/api/v1/dvr/recordings" && req.method == Method::Post {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_dvr_schedule(iptv, req));
     }
     if let Some(id_str) = path.strip_prefix("/api/v1/dvr/recordings/") {
         if req.method == Method::Delete {
+            if let Err(resp) = require_admin(catalog, req) {
+                return Some(resp);
+            }
             let Ok(id) = id_str.parse::<u64>() else {
                 return Some(HttpResponse::bad_request("invalid recording id"));
             };
@@ -1023,13 +1126,22 @@ pub fn handle_request(
         }
     }
     if path == "/api/v1/dvr/series-rules" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_dvr_list_series_rules(iptv));
     }
     if path == "/api/v1/dvr/series-rules" && req.method == Method::Post {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_dvr_add_series_rule(iptv, req));
     }
     if let Some(id_str) = path.strip_prefix("/api/v1/dvr/series-rules/") {
         if req.method == Method::Delete {
+            if let Err(resp) = require_admin(catalog, req) {
+                return Some(resp);
+            }
             let Ok(id) = id_str.parse::<u64>() else {
                 return Some(HttpResponse::bad_request("invalid rule id"));
             };
@@ -1041,13 +1153,22 @@ pub fn handle_request(
         }
     }
     if path == "/api/v1/dvr/timeshift" && req.method == Method::Get {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_timeshift_list(iptv));
     }
     if path == "/api/v1/dvr/timeshift" && req.method == Method::Post {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_timeshift_open(iptv, req));
     }
     if let Some(id_str) = path.strip_prefix("/api/v1/dvr/timeshift/") {
         if req.method == Method::Delete {
+            if let Err(resp) = require_admin(catalog, req) {
+                return Some(resp);
+            }
             let Ok(id) = id_str.parse::<u64>() else {
                 return Some(HttpResponse::bad_request("invalid buffer id"));
             };
@@ -1109,16 +1230,22 @@ fn handle_lineup(iptv: &IptvRegistry, cfg: &ServerConfig) -> HttpResponse {
     HttpResponse::json(200, j.into_string())
 }
 
-fn handle_tune(iptv: &mut IptvRegistry, guide_number: &str, req: &HttpRequest) -> HttpResponse {
+fn handle_tune(
+    iptv: &mut IptvRegistry,
+    guide_number: &str,
+    uid: UserId,
+    req: &HttpRequest,
+) -> HttpResponse {
     let Some(ch) = iptv.channel_by_guide_number(guide_number).cloned() else {
         return HttpResponse::not_found("channel not found");
     };
     let client_id = req
         .header("X-Client-Id")
-        .unwrap_or("anonymous");
+        .map(String::from)
+        .unwrap_or_else(|| format!("user-{}", uid.0));
     match iptv
         .tuners
-        .acquire(&ch.guide_number, &ch.tvg_id, client_id, req.now_epoch)
+        .acquire(&ch.guide_number, &ch.tvg_id, &client_id, req.now_epoch)
     {
         Ok(lease) => HttpResponse::stream(
             "video/mp2t",
@@ -1242,6 +1369,9 @@ fn handle_dvr_list_recordings(iptv: &IptvRegistry) -> HttpResponse {
 }
 
 fn handle_dvr_schedule(iptv: &mut IptvRegistry, req: &HttpRequest) -> HttpResponse {
+    if iptv.recordings.len() >= MAX_DVR_RECORDINGS {
+        return HttpResponse::service_unavailable("maximum DVR recordings reached");
+    }
     let body = req.body_str();
     let guide = json::extract_str(body, "guide_number").unwrap_or_default();
     let channel_id = json::extract_str(body, "channel_id")
@@ -1251,9 +1381,13 @@ fn handle_dvr_schedule(iptv: &mut IptvRegistry, req: &HttpRequest) -> HttpRespon
         return HttpResponse::bad_request("missing title");
     };
     let start_epoch = json::extract_u64(body, "start_epoch").unwrap_or(req.now_epoch);
-    let stop_epoch = json::extract_u64(body, "stop_epoch").unwrap_or(start_epoch + 3600);
-    let pre_pad = json::extract_u64(body, "pre_pad_secs").unwrap_or(60);
-    let post_pad = json::extract_u64(body, "post_pad_secs").unwrap_or(120);
+    let stop_epoch = json::extract_u64(body, "stop_epoch")
+        .unwrap_or_else(|| start_epoch.saturating_add(3600));
+    if stop_epoch < start_epoch {
+        return HttpResponse::bad_request("stop_epoch cannot precede start_epoch");
+    }
+    let pre_pad = json::extract_u64(body, "pre_pad_secs").unwrap_or(60).min(86_400);
+    let post_pad = json::extract_u64(body, "post_pad_secs").unwrap_or(120).min(86_400);
     let id = iptv.schedule_recording(guide, channel_id, title, start_epoch, stop_epoch, pre_pad, post_pad, None);
     let mut j = JsonBuf::new();
     j.begin_object();
@@ -1283,15 +1417,20 @@ fn handle_dvr_list_series_rules(iptv: &IptvRegistry) -> HttpResponse {
 }
 
 fn handle_dvr_add_series_rule(iptv: &mut IptvRegistry, req: &HttpRequest) -> HttpResponse {
+    if iptv.series_rules.len() >= MAX_SERIES_PASS_RULES {
+        return HttpResponse::service_unavailable("maximum DVR series rules reached");
+    }
     let body = req.body_str();
     let Some(title_contains) = json::extract_str(body, "title_contains") else {
         return HttpResponse::bad_request("missing title_contains");
     };
     let channel_id = json::extract_str(body, "channel_id");
     let category = json::extract_str(body, "category");
-    let pre_pad = json::extract_u64(body, "pre_pad_secs").unwrap_or(60);
-    let post_pad = json::extract_u64(body, "post_pad_secs").unwrap_or(120);
-    let keep_max = json::extract_u64(body, "keep_max").unwrap_or(10) as u32;
+    let pre_pad = json::extract_u64(body, "pre_pad_secs").unwrap_or(60).min(86_400);
+    let post_pad = json::extract_u64(body, "post_pad_secs").unwrap_or(120).min(86_400);
+    let keep_max = json::extract_u64(body, "keep_max")
+        .unwrap_or(10)
+        .min(u32::MAX as u64) as u32;
     let id = iptv.add_series_pass(title_contains, channel_id, category, pre_pad, post_pad, keep_max);
     let scheduled = iptv.apply_series_passes(req.now_epoch);
     let mut j = JsonBuf::new();
@@ -1328,8 +1467,12 @@ fn handle_timeshift_open(iptv: &mut IptvRegistry, req: &HttpRequest) -> HttpResp
     let Some(guide) = json::extract_str(body, "guide_number") else {
         return HttpResponse::bad_request("missing guide_number");
     };
-    let max_secs = json::extract_u64(body, "max_duration_secs").unwrap_or(1800) as u32;
-    let cap_bytes = json::extract_u64(body, "capacity_bytes").unwrap_or(512 * 1024 * 1024);
+    let max_secs = json::extract_u64(body, "max_duration_secs")
+        .unwrap_or(1800)
+        .min(86_400) as u32;
+    let cap_bytes = json::extract_u64(body, "capacity_bytes")
+        .unwrap_or(512 * 1024 * 1024)
+        .clamp(16 * 1024 * 1024, MAX_TIMESHIFT_CAPACITY_BYTES);
     let client_id = req.header("X-Client-Id").unwrap_or("timeshift-ui");
     match iptv.open_timeshift(&guide, max_secs, cap_bytes, client_id, req.now_epoch) {
         Ok(b) => {

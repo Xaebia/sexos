@@ -32,7 +32,7 @@ const US_R2: &str = "aA sS dD fF gG hH jJ kK lL ;: '\" \\|";
 const US_R3: &str = "<> zZ xX cC vV bB nN mM ,< .> /?";
 const NORDIC_R3: &str = "<>| zZ xX cC vV bB nN mMµ ,; .: -_";
 
-pub static ALL: [Def; 24] = [
+pub static ALL: [Def; 26] = [
     Def { name: "us", label: "US", title: "English (US)", rows: [US_R0, US_R1, US_R2, US_R3] },
     Def {
         name: "us-intl", label: "USI", title: "English (US, international)",
@@ -224,6 +224,17 @@ pub static ALL: [Def; 24] = [
     // Korean and Vietnamese: the US keys, with Shell's input methods composing.
     Def { name: "ko-2set", label: "KO", title: "Korean (2-set)", rows: [US_R0, US_R1, US_R2, US_R3] },
     Def { name: "vi-telex", label: "VI", title: "Vietnamese (Telex)", rows: [US_R0, US_R1, US_R2, US_R3] },
+    // Arabic (101 standard) and Japanese (Romaji IME).
+    Def {
+        name: "ara", label: "AR", title: "Arabic",
+        rows: [
+            "ذ\u{0651} 1! 2@ 3# 4$ 5% 6^ 7& 8* 9( 0) -_ =+",
+            "ض\u{064e} ص\u{064b} ث\u{064f} ق\u{064c} ف\u{0652} غإ ع‘ ه÷ خ× ح؛ ج< د>",
+            "ش\u{0650} س\u{064d} ي] ب[ لأ اأ ت\u{0640} ن، م/ ك: ط\" \\|",
+            "<> ئ~ ء\u{0652} ؤ} ر{ \u{fefb}\u{fef5} ىآ ة' و, ز. ظ؟",
+        ],
+    },
+    Def { name: "jp", label: "JA", title: "Japanese (Romaji)", rows: [US_R0, US_R1, US_R2, US_R3] },
 ];
 
 /// The key code that types `letter` (a-z) on a US keyboard.

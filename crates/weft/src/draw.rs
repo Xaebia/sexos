@@ -32,6 +32,7 @@ struct Draw<'a> {
     tab_new: &'a [(Id, Rect)],
     titles: &'a [(Id, Vec<Rect>)],
     fields: &'a [(Id, FieldBits)],
+    rtl: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -110,10 +111,11 @@ impl Ui {
         }
 
         let layers: Vec<(Id, LayerKind)> = self.layers.iter().map(|l: &Layer| (l.root, l.kind)).collect();
+        let rtl = self.is_rtl();
         let Ui { nodes, fonts, icons, theme, focus, focus_visible, hover, pressed, drag, now, menus, .. } = self;
         let mut d = Draw {
             nodes, fonts, icons, theme, focus: *focus, focus_visible: *focus_visible, hover: *hover, pressed: *pressed, drag: *drag, now: *now,
-            menus, lists: &lists, bars: &bars, dividers: &dividers, tab_new: &tab_new, titles: &titles, fields: &fields,
+            menus, lists: &lists, bars: &bars, dividers: &dividers, tab_new: &tab_new, titles: &titles, fields: &fields, rtl,
         };
         let mut p = Painter::new(pixels, w, h, s);
         p.push_clip_device(damage);
@@ -147,7 +149,7 @@ impl<'a> Draw<'a> {
         let s = self.theme.scale;
         let (a, de) = self.fonts.metrics(face, size * s);
         let base = y + (h - (a + de) / s) / 2.0 + a / s;
-        p.text(self.fonts, face, size, x, libm::roundf(base * s) / s, text, c)
+        p.text_dir(self.fonts, face, size, x, libm::roundf(base * s) / s, text, c, self.rtl)
     }
 
     fn icon(&self, p: &mut Painter, name: &str, r: Rect, c: Color) { self.icons.draw(p, name, r, c); }
@@ -222,7 +224,10 @@ impl<'a> Draw<'a> {
                 for (i, (a, b)) in lines.iter().enumerate() {
                     let line = text[*a..*b].trim_end_matches('\n');
                     let lw = self.width(face, size, line);
-                    let x = match align { Align::Start => r.x, Align::Center => r.x + (r.w - lw) / 2.0, Align::End => r.right() - lw };
+                    let eff_align = if self.rtl {
+                        match align { Align::Start => Align::End, Align::End => Align::Start, Align::Center => Align::Center }
+                    } else { *align };
+                    let x = match eff_align { Align::Start => r.x, Align::Center => r.x + (r.w - lw) / 2.0, Align::End => r.right() - lw };
                     self.text(p, face, size, x, r.y + i as f32 * lh, lh, line, c);
                 }
             }
@@ -274,27 +279,68 @@ impl<'a> Draw<'a> {
                         let sel = Rect::new(x0 + b.sel.0, r.y + 5.0, b.sel.1 - b.sel.0, r.h - 10.0);
                         p.fill_rect(sel, pal.selection);
                     }
-                    if b.shown.is_empty() {
+                    if b.shown.is_empty() && f.ime.preedit.is_empty() {
                         if !f.placeholder.is_empty() { self.text(p, Face::Sans, body, inner.x, r.y, r.h, &f.placeholder, pal.text_dim); }
-                    } else {
+                    } else if !b.shown.is_empty() {
                         self.text(p, Face::Sans, body, x0, r.y, r.h, &b.shown, fg);
                     }
+                    if focused && !f.ime.preedit.is_empty() {
+                        let px0 = x0 + b.cursor;
+                        let pw = self.text(p, Face::Sans, body, px0, r.y, r.h, &f.ime.preedit, pal.accent);
+                        p.fill_rect(Rect::new(px0, r.bottom() - 5.0, pw.max(8.0), 1.5), pal.accent);
+                    }
                     if focused && n.enabled {
-                        let cx = libm::roundf((x0 + b.cursor) * t.scale) / t.scale;
+                        let caret_x = if !f.ime.preedit.is_empty() {
+                            x0 + b.cursor + self.width(Face::Sans, body, &f.ime.preedit)
+                        } else if self.rtl && !b.shown.is_empty() {
+                            if f.password {
+                                let cur = f.edit.cursor.min(f.edit.text.len());
+                                let chars_before = f.edit.text[..cur].chars().count();
+                                let shown_byte = chars_before * '•'.len_utf8();
+                                let vpos = sex_font::logical_to_visual_cursor(&b.shown, sex_font::BaseDirection::Rtl, shown_byte);
+                                let prefix: String = b.shown.chars().take(vpos).collect();
+                                x0 + self.width(Face::Sans, body, &prefix)
+                            } else {
+                                let (vis, vpos) = sex_font::logical_to_visual_shaped_cursor(
+                                    &b.shown,
+                                    sex_font::BaseDirection::Rtl,
+                                    f.edit.cursor,
+                                );
+                                let prefix: String = vis.chars().take(vpos).collect();
+                                x0 + self.width(Face::Sans, body, &prefix)
+                            }
+                        } else {
+                            x0 + b.cursor
+                        };
+                        let cx = libm::roundf(caret_x * t.scale) / t.scale;
                         p.fill_rect(Rect::new(cx, r.y + 6.0, 1.5, r.h - 12.0), pal.text);
                     }
                 }
                 p.pop_clip();
+                if focused && !f.ime.candidates.is_empty() {
+                    let mut strip = String::new();
+                    for (idx, cand) in f.ime.candidates.iter().take(9).enumerate() {
+                        if idx > 0 { strip.push_str("  "); }
+                        let _ = core::fmt::Write::write_fmt(&mut strip, format_args!("{}.{}", idx + 1, cand));
+                    }
+                    let sw = (self.width(Face::Sans, body, &strip) + 16.0).clamp(120.0, r.w.max(240.0));
+                    let popup = Rect::new(r.x, r.bottom() + 2.0, sw, r.h.max(24.0));
+                    p.fill_round(popup, t.radius, pal.surface);
+                    p.stroke_round(popup, t.radius, 1.0, pal.border);
+                    self.text(p, Face::Sans, body, popup.x + 8.0, popup.y, popup.h, &strip, fg);
+                }
             }
             Kind::Check { text, on, switch } => {
                 let cy = r.y + r.h / 2.0;
+                let cw = self.check_width(n);
+                let ctrl_x = if self.rtl { r.right() - cw } else { r.x };
                 if *switch {
-                    let track = Rect::new(r.x, cy - 10.0, 36.0, 20.0);
+                    let track = Rect::new(ctrl_x, cy - 10.0, 36.0, 20.0);
                     p.fill_round(track, 10.0, if *on { pal.accent } else if hot { pal.text_dim } else { pal.border });
                     let kx = if *on { track.right() - 10.0 } else { track.x + 10.0 };
                     p.fill_circle(kx, cy, 7.0, if *on { pal.on_accent } else { pal.field });
                 } else {
-                    let b = Rect::new(r.x, cy - 9.0, 18.0, 18.0);
+                    let b = Rect::new(ctrl_x, cy - 9.0, 18.0, 18.0);
                     if *on {
                         p.fill_round(b, 4.0, if n.enabled { pal.accent } else { pal.text_disabled });
                         p.line(b.x + 4.0, cy, b.x + 7.5, cy + 3.5, 2.0, pal.on_accent);
@@ -304,11 +350,17 @@ impl<'a> Draw<'a> {
                         p.stroke_round(b, 4.0, t.border_width().max(1.5), if hot { pal.accent } else { pal.text_dim });
                     }
                 }
-                let x = r.x + self.check_width(n) + 8.0;
+                let x = if self.rtl {
+                    let tw = self.width(Face::Sans, body, text);
+                    (ctrl_x - 8.0 - tw).max(r.x)
+                } else {
+                    r.x + cw + 8.0
+                };
                 self.text(p, Face::Sans, body, x, r.y, r.h, text, fg);
             }
             Kind::Radio { text, on, .. } => {
-                let (cx, cy) = (r.x + 9.0, r.y + r.h / 2.0);
+                let cy = r.y + r.h / 2.0;
+                let cx = if self.rtl { r.right() - 9.0 } else { r.x + 9.0 };
                 if *on {
                     p.fill_circle(cx, cy, 9.0, if n.enabled { pal.accent } else { pal.text_disabled });
                     p.fill_circle(cx, cy, 4.0, pal.on_accent);
@@ -316,7 +368,13 @@ impl<'a> Draw<'a> {
                     p.fill_circle(cx, cy, 9.0, if hot { pal.accent } else { pal.text_dim });
                     p.fill_circle(cx, cy, 7.5, pal.field);
                 }
-                self.text(p, Face::Sans, body, r.x + 26.0, r.y, r.h, text, fg);
+                let tx = if self.rtl {
+                    let tw = self.width(Face::Sans, body, text);
+                    (r.right() - 26.0 - tw).max(r.x)
+                } else {
+                    r.x + 26.0
+                };
+                self.text(p, Face::Sans, body, tx, r.y, r.h, text, fg);
             }
             Kind::Slider { value, min, max, .. } => {
                 let f = if max > min { (value - min) / (max - min) } else { 0.0 };

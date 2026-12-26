@@ -1,0 +1,23 @@
+# Physical x17 verification gate for Megawave 5 Lane N10:
+# Run Crossdress Linux ELF cell check + shared clipboard/files/Bell sound smoke on real VT-x/SVM hardware.
+name = "mw5-n10-linux-apps"
+about = "Crossdress Linux ELF cell starts cleanly, prints telemetry, and tears down Bell audio with zero leaks or faults"
+proof = "P3"
+
+[[step]]
+send = "run crossdress linux"
+wait = 10
+
+[[step]]
+send = "hw crossdress"
+wait = 6
+expect = [
+  '\[crossdress\.linux\.loaded\] entry=0x[0-9a-f]+ brk=0x[0-9a-f]+ fs=0x[0-9a-f]+ cell_mib=\d+',
+  '\[crossdress\.linux\.stop\] Exited\(0\)',
+]
+forbid = ['crossdress\.fatal', 'crossdress\.fail', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
