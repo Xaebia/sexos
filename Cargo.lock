@@ -89,6 +89,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -436,6 +437,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.2.17",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -11975,6 +11977,7 @@ dependencies = [
  "ml-kem",
  "sha2 0.10.9",
  "slh-dsa",
+ "subtle",
  "x25519-dalek",
  "zeroize",
 ]

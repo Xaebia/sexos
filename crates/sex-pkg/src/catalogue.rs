@@ -37,6 +37,7 @@ pub const CATALOGUE_FILE: &str = "catalogue.txt";
 pub const CATALOGUE_SIG_FILE: &str = "catalogue.sig";
 pub const CATALOGUE_MAX_BYTES: usize = 256 * 1024;
 pub const CATALOGUE_ENTRIES_MAX: usize = 1024;
+pub const CATALOGUE_SIG_MAX_BYTES: usize = 16 * 1024;
 pub const SIG_PREFIX_ED25519: &str = "ED25519:";
 pub const SIG_PREFIX_HYBRID: &str = "HYBRID1:";
 
@@ -530,6 +531,9 @@ pub fn verify_catalogue(
     if manifest_bytes.len() > CATALOGUE_MAX_BYTES {
         return Err(CatalogueError::TooLarge);
     }
+    if sig_bytes.len() > CATALOGUE_SIG_MAX_BYTES {
+        return Err(CatalogueError::InvalidSignature);
+    }
     let sig_trimmed = sig_bytes.trim_ascii();
     if sig_bytes.is_empty() || (sig_bytes.len() != 64 && sig_trimmed.is_empty()) {
         return Err(CatalogueError::Unsigned);
@@ -573,7 +577,7 @@ pub fn verify_catalogue(
     ed25519_compact::PublicKey::new(manifest.publisher)
         .verify(&msg, &sig)
         .map_err(|_| CatalogueError::InvalidSignature)?;
-    if !policy.trusted_ed25519.contains(&manifest.publisher) {
+    if !crate::ct_contains_key(&policy.trusted_ed25519, &manifest.publisher) {
         return Err(CatalogueError::UntrustedKey);
     }
     enforce_catalogue_policy(manifest, policy)
@@ -682,7 +686,7 @@ pub fn verify_package_for_entry(
         });
     }
     let actual_sha: [u8; 32] = Sha256::digest(pkg_bytes).into();
-    if actual_sha != entry.sha256 {
+    if !crate::ct_eq_32(&actual_sha, &entry.sha256) {
         return Err(CatalogueError::Sha256Mismatch);
     }
     let digest = Blake3CasIndex::verify_bytes_against_uri(&entry.blake3_uri, pkg_bytes)
@@ -707,7 +711,7 @@ pub fn verify_package_for_entry(
 /// Verifies a catalogue icon/picture payload against both SHA-256 and BLAKE3 CAS URI.
 pub fn verify_asset_bytes(bytes: &[u8], asset: &CatalogueAsset) -> Result<Blake3Digest, CatalogueError> {
     let sha: [u8; 32] = Sha256::digest(bytes).into();
-    if sha != asset.sha256 {
+    if !crate::ct_eq_32(&sha, &asset.sha256) {
         return Err(CatalogueError::Sha256Mismatch);
     }
     Blake3CasIndex::verify_bytes_against_uri(&asset.blake3_uri, bytes)

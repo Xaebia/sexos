@@ -166,58 +166,33 @@ pub mod wasm_guest {
         out
     }
 
-    /// Minimal single-threaded WASM page-growing bump allocator for `#![no_std]`
-    /// short-lived Polyamour `.wasm` add-on runs.
+    /// Single-threaded, page-growing WASM allocator for `#![no_std]` Polyamour `.wasm`
+    /// add-ons. Freed blocks are used again (see [`crate::heap`]).
     pub struct WasmBumpAlloc {
-        state: core::cell::UnsafeCell<(usize, usize)>,
+        heap: core::cell::UnsafeCell<crate::heap::Heap>,
     }
 
+    // The guest has one thread.
     unsafe impl Sync for WasmBumpAlloc {}
 
     impl WasmBumpAlloc {
         pub const fn new() -> Self {
-            Self {
-                state: core::cell::UnsafeCell::new((0, 0)),
-            }
+            Self { heap: core::cell::UnsafeCell::new(crate::heap::Heap::new()) }
         }
     }
 
     unsafe impl core::alloc::GlobalAlloc for WasmBumpAlloc {
         unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-            const PAGE: usize = 65_536;
-            let align = layout.align().max(8);
-            let size = layout.size();
-            let (cur, end) = unsafe { &mut *self.state.get() };
-            let aligned = (*cur + align - 1) & !(align - 1);
-            let next = match aligned.checked_add(size) {
-                Some(n) => n,
-                None => return core::ptr::null_mut(),
+            let grow = |pages: usize| {
+                let before = core::arch::wasm32::memory_grow(0, pages);
+                (before != usize::MAX).then(|| before * 65_536)
             };
-            if next > *end {
-                let needed = next - *end;
-                let pages = (needed + PAGE - 1) / PAGE;
-                let prev_pages = core::arch::wasm32::memory_grow(0, pages);
-                if prev_pages == usize::MAX {
-                    return core::ptr::null_mut();
-                }
-                let grown_start = prev_pages * PAGE;
-                if *end == 0 {
-                    *cur = grown_start;
-                }
-                *end = (prev_pages + pages) * PAGE;
-                let aligned_grown = (*cur + align - 1) & !(align - 1);
-                let next_grown = match aligned_grown.checked_add(size) {
-                    Some(n) if n <= *end => n,
-                    _ => return core::ptr::null_mut(),
-                };
-                *cur = next_grown;
-                return aligned_grown as *mut u8;
-            }
-            *cur = next;
-            aligned as *mut u8
+            unsafe { (*self.heap.get()).alloc(layout.size(), layout.align(), grow) as *mut u8 }
         }
 
-        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: core::alloc::Layout) {}
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+            unsafe { (*self.heap.get()).free(ptr as usize, layout.size(), layout.align()) }
+        }
     }
 
     const OPS_PATH: &[u8] = b"ops";

@@ -266,7 +266,11 @@ impl Namespace for CapFiles {
             self.stages.remove(key);
             return Err(fs(e));
         }
-        let have = have + data.len() as u64;
+        let Some(have) = have.checked_add(data.len() as u64) else {
+            files.upload_abort(id);
+            self.stages.remove(key);
+            return Err(NsError::InvalidBody);
+        };
         self.stages.insert(key.to_string(), (id, have));
         Ok(have)
     }
@@ -439,85 +443,89 @@ impl X9Stream {
         Ok(out)
     }
 
-    fn receive_with<F>(&mut self, bytes: &[u8], mut emit: F) -> Result<(), &'static str>
+    fn receive_with<F>(&mut self, mut bytes: &[u8], mut emit: F) -> Result<(), &'static str>
     where
         F: FnMut(&[u8]) -> Result<(), &'static str>,
     {
         let mut slab: Option<SlabLease> = None;
 
-        // Fast path: when no partial frame is buffered, validate & dispatch complete
-        // frames directly from `bytes` without copying into `self.have`.
-        if self.have_head == self.have.len() {
+        // Buffered path: complete the pending partial frame header-first so a
+        // split-header oversized frame is rejected before copying payload bytes.
+        if self.have_head < self.have.len() {
+            if self.have_head > 0 {
+                let unread = self.have.len() - self.have_head;
+                self.have.copy_within(self.have_head.., 0);
+                self.have.truncate(unread);
+                self.have_head = 0;
+            }
+            if self.have.len() < 4 {
+                let take = (4 - self.have.len()).min(bytes.len());
+                self.have.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if self.have.len() < 4 {
+                    return Ok(());
+                }
+            }
+            let len = u32::from_be_bytes([
+                self.have[0],
+                self.have[1],
+                self.have[2],
+                self.have[3],
+            ]) as usize;
+            if len > MAX_REQUEST {
+                self.have.clear();
+                self.have_head = 0;
+                return Err("that request is too long");
+            }
+            let total = 4usize.checked_add(len).ok_or_else(|| {
+                self.have.clear();
+                self.have_head = 0;
+                "that request is too long"
+            })?;
+            let need = total.saturating_sub(self.have.len());
+            if bytes.len() < need {
+                self.have.extend_from_slice(bytes);
+                return Ok(());
+            }
+            self.have.extend_from_slice(&bytes[..need]);
+            bytes = &bytes[need..];
+            let resp = slab.get_or_insert_with(|| X9SlabPool::lease(&self.slab_pool));
+            let res = dispatch_session_frame(
+                &mut self.session,
+                (self.clock)(),
+                &self.have[4..total],
+                resp,
+            );
             self.have_head = 0;
             self.have.clear();
-            let mut rem = bytes;
-            while rem.len() >= 4 {
-                let len = u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]) as usize;
-                if len > MAX_REQUEST {
-                    return Err("that request is too long");
-                }
-                if rem.len() < 4 + len {
-                    break;
-                }
-                let request = &rem[4..4 + len];
-                let resp = slab.get_or_insert_with(|| X9SlabPool::lease(&self.slab_pool));
-                let n = self.dispatch_frame_in_place(request, resp)?;
-                emit(&(n as u32).to_be_bytes())?;
-                emit(&resp[..n])?;
-                rem = &rem[4 + len..];
-            }
-            if !rem.is_empty() {
-                self.have.extend_from_slice(rem);
-            }
-            return Ok(());
-        }
-
-        // Buffered path: compact unread tail if needed, append `bytes`, and process
-        // using a read cursor without `Vec::drain` shifts per frame.
-        if self.have_head > 0
-            && (self.have_head >= 4096
-                || self.have.len().saturating_add(bytes.len()) > self.have.capacity())
-        {
-            let unread = self.have.len() - self.have_head;
-            self.have.copy_within(self.have_head.., 0);
-            self.have.truncate(unread);
+            let n = res?;
+            emit(&(n as u32).to_be_bytes())?;
+            emit(&resp[..n])?;
+        } else {
             self.have_head = 0;
+            self.have.clear();
         }
-        self.have.extend_from_slice(bytes);
 
-        loop {
-            let avail = self.have.len() - self.have_head;
-            if avail < 4 {
-                break;
-            }
-            let h = self.have_head;
-            let len = u32::from_be_bytes([
-                self.have[h],
-                self.have[h + 1],
-                self.have[h + 2],
-                self.have[h + 3],
-            ]) as usize;
+        // Fast path: validate & dispatch complete frames directly from `bytes`
+        // without copying into `self.have`.
+        while bytes.len() >= 4 {
+            let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
             if len > MAX_REQUEST {
                 return Err("that request is too long");
             }
-            if avail < 4 + len {
+            let total = 4usize.checked_add(len).ok_or("that request is too long")?;
+            if bytes.len() < total {
                 break;
             }
+            let request = &bytes[4..total];
             let resp = slab.get_or_insert_with(|| X9SlabPool::lease(&self.slab_pool));
-            let n = dispatch_session_frame(
-                &mut self.session,
-                (self.clock)(),
-                &self.have[h + 4..h + 4 + len],
-                resp,
-            )?;
+            let n = self.dispatch_frame_in_place(request, resp)?;
             emit(&(n as u32).to_be_bytes())?;
             emit(&resp[..n])?;
-            self.have_head += 4 + len;
+            bytes = &bytes[total..];
         }
-
-        if self.have_head == self.have.len() {
-            self.have_head = 0;
-            self.have.clear();
+        if !bytes.is_empty() {
+            self.have.extend_from_slice(bytes);
         }
         Ok(())
     }

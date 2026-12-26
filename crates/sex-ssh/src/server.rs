@@ -90,6 +90,8 @@ pub struct Server {
     deferred: Vec<Vec<u8>>,
     strict: bool,
     first_kex: bool,
+    /// Packets the client has sent, for strict KEX's "KEXINIT comes first".
+    received: u64,
     auth_tries: u32,
     user: String,
     key: Option<usize>,
@@ -106,7 +108,7 @@ impl Server {
     pub fn new(config: Config, rng: alloc::boxed::Box<dyn FnMut(&mut [u8])>) -> Self {
         let mut s = Self {
             config, stage: Stage::Version, out: Vec::new(), input: Vec::new(), events: VecDeque::new(), client_version: Vec::new(),
-            send_keys: None, recv_keys: None, pending_recv: None, session_id: None, kex: None, deferred: Vec::new(), strict: false, first_kex: true,
+            send_keys: None, recv_keys: None, pending_recv: None, session_id: None, kex: None, deferred: Vec::new(), strict: false, first_kex: true, received: 0,
             auth_tries: 0, user: String::new(), key: None, channels: BTreeMap::new(), rng,
         };
         s.out.extend_from_slice(VERSION);
@@ -224,8 +226,8 @@ impl Server {
 
     fn handle(&mut self, p: &[u8]) -> Result<(), Error> {
         let kind = *p.first().ok_or(Error::Protocol)?;
-        // Strict KEX (Terrapin): only KEX messages before the first NEWKEYS.
-        if self.session_id.is_none() && self.recv_keys.is_none() && self.strict && !matches!(kind, 1 | 20 | 21 | 30) { return Err(Error::Protocol); }
+        self.received += 1;
+        if !crate::allowed_during_kex(kind, 30, self.recv_keys.is_none(), self.pending_recv.is_some(), self.strict) { return Err(Error::Protocol); }
         if let Some(k) = self.kex.as_mut() { if k.skip_guess && kind == 30 { k.skip_guess = false; return Ok(()); } }
         let mut r = Reader::new(&p[1..]);
         match kind {
@@ -315,7 +317,11 @@ impl Server {
         let Some(method) = pick_theirs(&names, kex).and_then(Method::from_name) else { return Err(self.no_algorithm()) };
         if !hosts.split(',').any(|h| h == "ssh-ed25519") { return Err(self.no_algorithm()); }
         let Some(cipher) = pick_theirs(CIPHERS, c2s).filter(|c| s2c.split(',').any(|s| s == *c)) else { return Err(self.no_algorithm()) };
-        if self.first_kex && kex.split(',').any(|k| k == "kex-strict-c-v00@openssh.com") { self.strict = true; }
+        if self.first_kex && kex.split(',').any(|k| k == "kex-strict-c-v00@openssh.com") {
+            // Strict KEX: anything slipped in before the KEXINIT ends the connection.
+            if self.received != 1 { return Err(Error::Protocol); }
+            self.strict = true;
+        }
         // A guessed first KEX packet is dropped unless the guess matched (RFC 4253 section 7).
         let guessed_right = kex.split(',').next().and_then(Method::from_name) == Some(method) && hosts.split(',').next() == Some("ssh-ed25519");
         let k = self.kex.as_mut().ok_or(Error::Protocol)?;
