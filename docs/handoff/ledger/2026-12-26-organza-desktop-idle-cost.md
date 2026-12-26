@@ -14,3 +14,7 @@ Changes (servers/sexdisplay/src/organza_out.rs):
 - The CPU fallback copy uses plain reads, so it vectorizes.
 
 Not yet addressed: with the link up, Display still waits for PD53 on frames that carry other windows' runs.
+
+Second step (x17 v673, variant A on the plain image: Doom still 299-311 fps against 330-345 without the change):
+- decor's take-back scan runs only when runs are deferred, and it steps over empty mark words whole;
+- a program whose page the GPU can't read (row pitch) is refused at once for the rest of the frame, without looking it up for every row.

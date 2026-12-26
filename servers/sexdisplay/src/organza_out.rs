@@ -40,10 +40,13 @@ struct Frame {
     runs: Deferred<RUNS>,
     sources: [Source; organza::wire::MAX_SOURCES],
     nsrc: usize,
+    /// A program whose page the GPU can't read (row pitch): its rows are refused
+    /// at once for the rest of this frame, without looking it up again.
+    unusable: u32,
 }
 
 static mut FRAME: Frame = Frame { fb: core::ptr::null_mut(), w: 0, h: 0, runs: Deferred::new(),
-    sources: [Source::EMPTY; organza::wire::MAX_SOURCES], nsrc: 0 };
+    sources: [Source::EMPTY; organza::wire::MAX_SOURCES], nsrc: 0, unusable: 0 };
 
 /// Counters for `[display.organza]`: frames done by the GPU and by the CPU,
 /// runs recorded, runs refused (copied at once), runs handed back to decor.
@@ -84,10 +87,14 @@ pub fn begin(fb: *mut u32, w: usize, h: usize) {
     f.h = h;
     f.runs.clear();
     f.nsrc = 0;
+    f.unusable = 0;
 }
 
 /// Whether runs are being recorded now.
 pub fn active() -> bool { ON && !frame().fb.is_null() }
+
+/// Whether any run is deferred now (decor's take-back has nothing to do otherwise).
+pub fn pending() -> bool { active() && !frame().runs.is_empty() }
 
 /// text_run's program span (`src` in row `k`'s shown page, `from..to` of frame
 /// row `y`, written at `row`): true when it was deferred, false to copy it now.
@@ -95,13 +102,14 @@ pub fn record_program_row(row: *mut u32, y: usize, from: usize, to: usize, src: 
     if !active() { return false; }
     let f = frame();
     // Only straight into the frame: scratch rows (decor's selected row) copy at once.
-    if row != unsafe { f.fb.add(y * f.w) } || to > f.w || from >= to { return false; }
+    if owner_pd == f.unusable || row != unsafe { f.fb.add(y * f.w) } || to > f.w || from >= to { return false; }
     let Some(k) = sex_pdx::pixel_region::index_of(owner_pd) else { return false };
     let base = crate::pixel_page_base(k);
     let (pw, ph) = unsafe { (*core::ptr::addr_of!(crate::PIXEL_SIZE))[k] };
     let page = unsafe { (*core::ptr::addr_of!(crate::PIXEL_PAGE))[k] } as u8;
     // The 2D engine reads pitch-linear rows at a multiple of 64 bytes.
-    if base == 0 || pw == 0 || ph == 0 || pw > u16::MAX as usize || (pw * 4) % 64 != 0 || (src as u64) < base { return false; }
+    if base == 0 || pw == 0 || ph == 0 || pw > u16::MAX as usize || (pw * 4) % 64 != 0 { f.unusable = owner_pd; return false; }
+    if (src as u64) < base { return false; }
     let off = ((src as u64 - base) / 4) as usize;
     let (sx, sy) = (off % pw, off / pw);
     if sy >= ph || sx + (to - from) > pw { return false; }
