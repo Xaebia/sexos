@@ -137,10 +137,205 @@ pub fn docx(pkg: &Package) -> Result<Facts, String> {
         // External link targets are not in `rels` (TargetMode External): note the text.
         push(&mut f, "links", format!("{} -> {}", snip(&text), if target.is_some() { "internal" } else { "external" }));
     }
+    // Also detect HYPERLINK complex fields (`w:fldChar` + `w:instrText HYPERLINK`) outside
+    // `<w:hyperlink>` so a silently dropped hyperlink field is caught in `links`.
+    for p in d.descendants().filter(|n| is(n, W, "p")) {
+        let mut stack: Vec<(String, bool, String)> = Vec::new();
+        for n in p.descendants() {
+            if n.ancestors().any(|a| is(&a, W, "hyperlink")) { continue; }
+            if is(&n, W, "fldChar") {
+                match wattr(&n, W, "fldCharType") {
+                    Some("begin") => stack.push((String::new(), false, String::new())),
+                    Some("separate") => { if let Some(top) = stack.last_mut() { top.1 = true; } }
+                    Some("end") => {
+                        if let Some((instr, _, result)) = stack.pop() {
+                            if instr.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("HYPERLINK")) {
+                                let kind = if instr.contains("\\l ") { "internal" } else { "external" };
+                                push(&mut f, "links", format!("{} -> {kind}", snip(&result)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if is(&n, W, "instrText") {
+                if let Some((instr, false, _)) = stack.last_mut() {
+                    if let Some(t) = n.text() { instr.push_str(t); }
+                }
+            } else if is(&n, W, "t") {
+                if let Some((_, true, result)) = stack.last_mut() {
+                    if let Some(t) = n.text() { result.push_str(t); }
+                }
+            }
+        }
+    }
+    if let Some(sx) = pkg.text("word/settings.xml") {
+        if let Some(sd) = parse(&sx) {
+            if sd.descendants().any(|n| is(&n, W, "trackRevisions") && on(&n)) {
+                push(&mut f, "revisions", String::from("trackRevisions=on"));
+            }
+        }
+    }
+    word_comments(pkg, &d, &rels, &mut f);
     Ok(f)
 }
 
+const W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+
+/// True when `n` is a paragraph-mark revision wrapper (`w:pPr/w:rPr/w:ins` or `w:del`).
+fn is_para_mark_rev(n: &roxmltree::Node) -> bool {
+    n.parent().is_some_and(|p| is(&p, W, "rPr") && p.parent().is_some_and(|pp| is(&pp, W, "pPr")))
+}
+
+/// Collect text owned directly by a revision element without descending into nested revisions.
+fn collect_rev_text(n: &roxmltree::Node, want_del: bool, out: &mut String, has_del_instr: &mut bool) {
+    for c in n.children() {
+        if !c.is_element() { continue; }
+        if is(&c, W, "ins") || is(&c, W, "del") || is(&c, W, "moveTo") || is(&c, W, "moveFrom") {
+            continue;
+        }
+        if want_del && is(&c, W, "delText") {
+            if let Some(t) = c.text() { out.push_str(t); }
+        } else if !want_del && is(&c, W, "t") {
+            if let Some(t) = c.text() { out.push_str(t); }
+        } else if is(&c, W, "tab") {
+            out.push('\t');
+        } else if is(&c, W, "delInstrText") {
+            if !c.text().is_some_and(|t| t.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("HYPERLINK"))) {
+                *has_del_instr = true;
+            }
+        } else {
+            collect_rev_text(&c, want_del, out, has_del_instr);
+        }
+    }
+}
+
+fn word_revisions(d: &roxmltree::Document, f: &mut Facts) {
+    // Document-level structural property changes (outside paragraphs).
+    for n in d.descendants().filter(|n| n.is_element() && n.tag_name().namespace() == Some(W)) {
+        for tag in ["tblPrChange", "trPrChange", "tcPrChange", "sectPrChange"] {
+            if n.tag_name().name() == tag {
+                let author = wattr(&n, W, "author").unwrap_or("").trim();
+                let date = wattr(&n, W, "date").unwrap_or("").trim();
+                if wattr(&n, W, "id").is_none_or(|v| v.trim().is_empty()) {
+                    push(f, "revisions", format!("{tag} missing-id author={author}"));
+                }
+                push(f, "revisions", format!("{tag} author={author} date={date}"));
+            }
+        }
+    }
+    // Tracked revision spans inside paragraphs, coalescing adjacent spans with the same
+    // (kind, author, date) because writers may split or merge runs inside w:ins / w:del.
+    for p in d.descendants().filter(|n| is(n, W, "p")) {
+        let mut merged: Vec<((&'static str, String, String), String)> = Vec::new();
+        let mut prop_changes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for n in p.descendants() {
+            if !n.is_element() { continue; }
+            let kind = match n.tag_name() {
+                t if t.namespace() == Some(W) && t.name() == "ins" => Some(("ins", false)),
+                t if t.namespace() == Some(W) && t.name() == "del" => Some(("del", true)),
+                t if t.namespace() == Some(W) && t.name() == "moveTo" => Some(("moveTo", false)),
+                t if t.namespace() == Some(W) && t.name() == "moveFrom" => Some(("moveFrom", true)),
+                _ => None,
+            };
+            if let Some((k, want_del)) = kind {
+                let author = wattr(&n, W, "author").unwrap_or("").trim().to_string();
+                let date = wattr(&n, W, "date").unwrap_or("").trim().to_string();
+                let id_ok = wattr(&n, W, "id").is_some_and(|v| !v.trim().is_empty());
+                if !id_ok { push(f, "revisions", format!("{k} missing-id author={author}")); }
+                if is_para_mark_rev(&n) {
+                    push(f, "revisions", format!("{k}-mark author={author} date={date}"));
+                    continue;
+                }
+                let mut text = String::new();
+                let mut has_del_instr = false;
+                collect_rev_text(&n, want_del, &mut text, &mut has_del_instr);
+                if has_del_instr {
+                    push(f, "revisions", format!("{k}-instr author={author} date={date}"));
+                }
+                if !text.trim().is_empty() {
+                    let key = (k, author, date);
+                    if let Some((_, last_text)) = merged.last_mut().filter(|(lk, _)| *lk == key) {
+                        last_text.push_str(&text);
+                    } else {
+                        merged.push((key, text));
+                    }
+                }
+                continue;
+            }
+            for tag in ["rPrChange", "pPrChange"] {
+                if is(&n, W, tag) {
+                    let author = wattr(&n, W, "author").unwrap_or("").trim();
+                    let date = wattr(&n, W, "date").unwrap_or("").trim();
+                    if wattr(&n, W, "id").is_none_or(|v| v.trim().is_empty()) {
+                        push(f, "revisions", format!("{tag} missing-id author={author}"));
+                    }
+                    let label = if tag == "rPrChange" && is_para_mark_rev(&n) { "rPrChange-mark" } else { tag };
+                    // Deduplicate identical (kind, author, date) within a paragraph because writers
+                    // merge/split adjacent runs (e.g. HYPERLINK field runs) carrying the same change.
+                    prop_changes.insert(format!("{label} author={author} date={date}"));
+                }
+            }
+        }
+        for pc in prop_changes {
+            push(f, "revisions", pc);
+        }
+        for ((k, author, date), text) in merged {
+            push(f, "revisions", format!("{k} author={author} date={date}: {}", snip(&norm_space(&text))));
+        }
+    }
+}
+
+fn word_comments(pkg: &Package, doc: &roxmltree::Document, rels: &BTreeMap<String, String>, f: &mut Facts) {
+    let Some(cx) = pkg.text("word/comments.xml") else { return };
+    let Some(cd) = parse(&cx) else {
+        push(f, "comments", String::from("comments.xml unparseable"));
+        return;
+    };
+    let rel_wired = rels.values().any(|t| t == "word/comments.xml");
+    let ct_wired = pkg.text("[Content_Types].xml")
+        .and_then(|x| parse(&x).map(|d| d.descendants().any(|n| n.has_tag_name("Override") && n.attribute("PartName") == Some("/word/comments.xml"))))
+        .unwrap_or(false);
+    if rel_wired && ct_wired {
+        push(f, "comments", String::from("package: comments part wired"));
+    }
+    let mut by_id: BTreeMap<String, String> = BTreeMap::new();
+    for c in cd.descendants().filter(|n| is(n, W, "comment")) {
+        let id = wattr(&c, W, "id").unwrap_or("").to_string();
+        let author = wattr(&c, W, "author").unwrap_or("").trim().to_string();
+        let date = wattr(&c, W, "date").unwrap_or("").trim().to_string();
+        let initials = wattr(&c, W, "initials").unwrap_or("").trim().to_string();
+        let text: String = c.descendants().filter(|t| is(t, W, "t") || is(t, W, "tab")).map(|t| if is(&t, W, "tab") { "\t" } else { t.text().unwrap_or("") }).collect();
+        let text = norm_space(&text);
+        let key = format!("author={author} date={date} initials={initials}: {}", snip(&text));
+        push(f, "comments", format!("comment {key}"));
+        if !id.is_empty() { by_id.insert(id, key); }
+    }
+    // Check anchored range markers and references in the main document, matched via comment
+    // metadata so sequential ID renumbering on save does not produce false diffs.
+    for (tag, label) in [("commentRangeStart", "range-start"), ("commentRangeEnd", "range-end"), ("commentReference", "ref")] {
+        for n in doc.descendants().filter(|n| is(n, W, tag)) {
+            let id = wattr(&n, W, "id").unwrap_or("");
+            if let Some(key) = by_id.get(id) {
+                push(f, "comments", format!("{label} {key}"));
+            }
+        }
+    }
+    if let Some(ex) = pkg.text("word/commentsExtended.xml") {
+        if let Some(ed) = parse(&ex) {
+            let mut resolved = 0usize;
+            let mut replies = 0usize;
+            for n in ed.descendants().filter(|n| is(n, W15, "commentEx")) {
+                if matches!(n.attribute((W15, "done")), Some("1" | "true")) { resolved += 1; }
+                if n.attribute((W15, "paraIdParent")).is_some() { replies += 1; }
+            }
+            if resolved > 0 { push(f, "comments", format!("resolved={resolved}")); }
+            if replies > 0 { push(f, "comments", format!("replies={replies}")); }
+        }
+    }
+}
+
 fn word_story(d: &roxmltree::Document, f: &mut Facts, _kind: &str) {
+    word_revisions(d, f);
     for p in d.descendants().filter(|n| is(n, W, "p")) {
         let text: String = p.descendants().filter(|t| is(t, W, "t") || is(t, W, "tab")).map(|t| if is(&t, W, "tab") { "\t" } else { t.text().unwrap_or("") }).collect();
         let text = norm_space(&text);
@@ -184,7 +379,11 @@ fn word_story(d: &roxmltree::Document, f: &mut Facts, _kind: &str) {
         spans.extend(open);
         for (k, t) in spans { let t = snip(&norm_space(&t)); if !t.is_empty() { push(f, "format", format!("{k}: {t}")); } }
         for fld in p.descendants().filter(|n| is(n, W, "instrText")).filter_map(|n| n.text()).chain(p.descendants().filter(|n| is(n, W, "fldSimple")).filter_map(|n| wattr(&n, W, "instr"))) {
-            if let Some(w) = fld.split_whitespace().next() { push(f, "fields", w.to_ascii_uppercase()); }
+            if let Some(w) = fld.split_whitespace().next() {
+                let upper = w.to_ascii_uppercase();
+                // HYPERLINK field codes normalize to <w:hyperlink> elements, checked under `links`.
+                if upper != "HYPERLINK" { push(f, "fields", upper); }
+            }
         }
     }
     for t in d.descendants().filter(|n| is(n, W, "tbl")) {
@@ -443,6 +642,60 @@ mod tests {
         assert_eq!(f["format"], ["Data!B1=bold"]);
         assert_eq!(f["merged"], ["Data!A3:B3"]);
         assert_eq!(f["layout"], ["Data col 1 width 20.0", "Data col 2 width 20.0"]);
+    }
+
+    #[test]
+    fn word_revisions_and_comments_are_fingerprinted_and_losses_caught() {
+        let doc = |del_xml: &str, range_xml: &str| format!(
+            r#"<w:document xmlns:w="{W}" xmlns:r="{R}"><w:body>
+            <w:p>
+              <w:pPr><w:pPrChange w:id="10" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr>
+              <w:commentRangeStart w:id="0"/>
+              <w:r><w:rPr><w:b/><w:rPrChange w:id="11" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>Hello</w:t></w:r>
+              <w:ins w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t> added</w:t></w:r>{del_xml}</w:ins>
+              {range_xml}
+            </w:p>
+            </w:body></w:document>"#
+        );
+        let settings = format!(r#"<w:settings xmlns:w="{W}"><w:trackRevisions/></w:settings>"#);
+        let comments = format!(r#"<w:comments xmlns:w="{W}"><w:comment w:id="0" w:author="Bob" w:date="2026-01-02T00:00:00Z" w:initials="B"><w:p><w:r><w:t>Check &amp; confirm &lt;this&gt;</w:t></w:r></w:p></w:comment></w:comments>"#);
+        let comments_ex = format!(r#"<w15:commentsEx xmlns:w15="{W15}"><w15:commentEx w15:paraId="00000001" w15:done="1"/></w15:commentsEx>"#);
+        let ct = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>"#;
+        let rels = r#"<Relationships><Relationship Id="rId1" Target="comments.xml"/></Relationships>"#;
+        let nested_del = r#"<w:del w:id="2" w:author="Bob" w:date="2026-01-02T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del>"#;
+        let range_end = r#"<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>"#;
+
+        let a = of("rev.docx", &zip_of(&[
+            ("word/document.xml", &doc(nested_del, range_end)),
+            ("word/settings.xml", &settings),
+            ("word/comments.xml", &comments),
+            ("word/commentsExtended.xml", &comments_ex),
+            ("[Content_Types].xml", ct),
+            ("word/_rels/document.xml.rels", rels),
+        ])).unwrap();
+        assert!(a["revisions"].contains(&"trackRevisions=on".to_string()));
+        assert!(a["revisions"].iter().any(|s| s.starts_with("ins author=Alice") && s.contains("added")));
+        assert!(a["revisions"].iter().any(|s| s.starts_with("del author=Bob") && s.contains("gone")));
+        assert!(a["revisions"].iter().any(|s| s.starts_with("rPrChange author=Alice")));
+        assert!(a["revisions"].iter().any(|s| s.starts_with("pPrChange author=Alice")));
+        assert!(a["comments"].contains(&"package: comments part wired".to_string()));
+        assert!(a["comments"].iter().any(|s| s.contains("Check & confirm <this>")));
+        assert!(a["comments"].iter().any(|s| s.starts_with("range-start ")));
+        assert!(a["comments"].iter().any(|s| s.starts_with("range-end ")));
+        assert!(a["comments"].iter().any(|s| s.starts_with("ref ")));
+        assert!(a["comments"].contains(&"resolved=1".to_string()));
+        // Deleted text stays in revisions, never polluting visible paragraph text.
+        assert!(!a["text"].iter().any(|t| t.contains("gone")));
+
+        let b = of("rev.docx", &zip_of(&[
+            ("word/document.xml", &doc("", "")),
+            ("word/settings.xml", &settings),
+            ("[Content_Types].xml", ct),
+            ("word/_rels/document.xml.rels", rels),
+        ])).unwrap();
+        let d = diff(&a, &b);
+        assert!(d["revisions"].1.iter().any(|s| s.contains("gone")));
+        assert!(!d["comments"].1.is_empty());
     }
 
     #[test]

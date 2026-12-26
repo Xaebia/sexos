@@ -6,6 +6,17 @@ pub use sex_office::chrome::*;
 
 /// Act::App: start an empty document (Ctrl+N).
 pub const NEW: u8 = 1;
+/// Act::App: Review menu commands (tracked changes & comments).
+pub const TRACK_CHANGES: u8 = 2;
+pub const NEW_COMMENT: u8 = 3;
+pub const EDIT_COMMENT: u8 = 4;
+pub const DELETE_COMMENT: u8 = 5;
+pub const ACCEPT_CHANGE: u8 = 6;
+pub const REJECT_CHANGE: u8 = 7;
+pub const ACCEPT_ALL_CHANGES: u8 = 8;
+pub const REJECT_ALL_CHANGES: u8 = 9;
+pub const NEXT_CHANGE: u8 = 10;
+pub const PREV_CHANGE: u8 = 11;
 
 const FILE: &[Item] = &[
     Some(("New", "Ctrl+N", Act::App(NEW))),
@@ -72,6 +83,21 @@ const LAYOUT: &[Item] = &[
     Some(("Footnote and Endnote Options…", "Ctrl+Alt+Shift+F", ctrl_alt_shift(k::F))),
     Some(("Convert Notes…", "Ctrl+Alt+Shift+N", ctrl_alt_shift(k::N))),
 ];
+const REVIEW: &[Item] = &[
+    Some(("Track Changes", "", Act::App(TRACK_CHANGES))),
+    None,
+    Some(("New Comment…", "", Act::App(NEW_COMMENT))),
+    Some(("Edit Comment…", "", Act::App(EDIT_COMMENT))),
+    Some(("Delete Comment", "", Act::App(DELETE_COMMENT))),
+    None,
+    Some(("Previous Change", "", Act::App(PREV_CHANGE))),
+    Some(("Next Change", "", Act::App(NEXT_CHANGE))),
+    None,
+    Some(("Accept Change", "", Act::App(ACCEPT_CHANGE))),
+    Some(("Reject Change", "", Act::App(REJECT_CHANGE))),
+    Some(("Accept All Changes", "", Act::App(ACCEPT_ALL_CHANGES))),
+    Some(("Reject All Changes", "", Act::App(REJECT_ALL_CHANGES))),
+];
 const TOOLS: &[Item] = &[
     Some(("Spelling…", "F7", plain(k::F7))),
     Some(("Show Spelling Marks", "Ctrl+Shift+U", ctrl_shift(k::U))),
@@ -92,7 +118,7 @@ const HELP: &[Item] = &[
 
 pub const MENUS: &[Menu] = &[
     ("File", FILE), ("Edit", EDIT), ("Insert", INSERT), ("Format", FORMAT),
-    ("Layout", LAYOUT), ("Tools", TOOLS), ("View", VIEW), ("Help", HELP),
+    ("Layout", LAYOUT), ("Review", REVIEW), ("Tools", TOOLS), ("View", VIEW), ("Help", HELP),
 ];
 
 /// The toolbar: (face, tooltip, action); `None` is a gap.
