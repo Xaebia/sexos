@@ -80,7 +80,7 @@ impl VideoProbeCommitControl {
         if fps == 0 {
             333_333
         } else {
-            10_000_000 / fps
+            (10_000_000 / fps).max(1)
         }
     }
 
@@ -100,8 +100,30 @@ impl VideoProbeCommitControl {
         self.dw_frame_interval = Self::fps_to_interval_100ns(fps);
     }
 
+    /// Returns `true` if any UVC 1.1 / 1.5 extended control field is populated.
+    pub fn has_uvc11_fields(&self) -> bool {
+        self.dw_clock_frequency.is_some()
+            || self.bm_framing_info.is_some()
+            || self.b_prefered_version.is_some()
+            || self.b_min_version.is_some()
+            || self.b_max_version.is_some()
+    }
+
+    /// Validates a negotiated/committed probe-commit control block before streaming.
+    pub fn validate_negotiated(&self) -> Result<(), ControlError> {
+        if self.dw_frame_interval == 0 {
+            return Err(ControlError::InvalidInterval);
+        }
+        if self.dw_max_video_frame_size == 0 || self.dw_max_payload_transfer_size == 0 {
+            return Err(ControlError::InvalidPayloadSize);
+        }
+        Ok(())
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, ControlError> {
-        if bytes.len() < 26 {
+        // UVC 1.0 uses 26 bytes; UVC 1.1 uses 34 bytes; UVC 1.5 uses 48 bytes
+        // (sharing the same 34-byte prefix). Reject truncated 27..33 byte buffers.
+        if bytes.len() < 26 || (bytes.len() > 26 && bytes.len() < 34) {
             return Err(ControlError::BufferTooShort);
         }
 
@@ -114,13 +136,17 @@ impl VideoProbeCommitControl {
         let w_comp_quality = u16::from_le_bytes([bytes[12], bytes[13]]);
         let w_comp_window_size = u16::from_le_bytes([bytes[14], bytes[15]]);
         let w_delay = u16::from_le_bytes([bytes[16], bytes[17]]);
-        let dw_max_video_frame_size = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
-        let dw_max_payload_transfer_size = u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let dw_max_video_frame_size =
+            u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let dw_max_payload_transfer_size =
+            u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
 
         let (dw_clock_frequency, bm_framing_info, b_prefered_version, b_min_version, b_max_version) =
             if bytes.len() >= 34 {
                 (
-                    Some(u32::from_le_bytes([bytes[26], bytes[27], bytes[28], bytes[29]])),
+                    Some(u32::from_le_bytes([
+                        bytes[26], bytes[27], bytes[28], bytes[29],
+                    ])),
                     Some(bytes[30]),
                     Some(bytes[31]),
                     Some(bytes[32]),
@@ -150,18 +176,7 @@ impl VideoProbeCommitControl {
         })
     }
 
-    pub fn encode(&self, is_uvc_11: bool) -> Vec<u8> {
-        let size = if is_uvc_11 { 34 } else { 26 };
-        let mut out = alloc::vec![0u8; size];
-        let _ = self.encode_to(&mut out);
-        out
-    }
-
-    pub fn encode_to(&self, out: &mut [u8]) -> Result<usize, ControlError> {
-        if out.len() < 26 {
-            return Err(ControlError::BufferTooShort);
-        }
-
+    fn write_v10_fields(&self, out: &mut [u8; 26]) {
         out[0..2].copy_from_slice(&self.bm_hint.to_le_bytes());
         out[2] = self.b_format_index;
         out[3] = self.b_frame_index;
@@ -173,13 +188,48 @@ impl VideoProbeCommitControl {
         out[16..18].copy_from_slice(&self.w_delay.to_le_bytes());
         out[18..22].copy_from_slice(&self.dw_max_video_frame_size.to_le_bytes());
         out[22..26].copy_from_slice(&self.dw_max_payload_transfer_size.to_le_bytes());
+    }
 
-        if out.len() >= 34 && self.dw_clock_frequency.is_some() {
-            out[26..30].copy_from_slice(&self.dw_clock_frequency.unwrap_or(0).to_le_bytes());
-            out[30] = self.bm_framing_info.unwrap_or(0);
-            out[31] = self.b_prefered_version.unwrap_or(0);
-            out[32] = self.b_min_version.unwrap_or(0);
-            out[33] = self.b_max_version.unwrap_or(0);
+    fn write_v11_ext_fields(&self, ext: &mut [u8; 8]) {
+        ext[0..4].copy_from_slice(&self.dw_clock_frequency.unwrap_or(0).to_le_bytes());
+        ext[4] = self.bm_framing_info.unwrap_or(0);
+        ext[5] = self.b_prefered_version.unwrap_or(0);
+        ext[6] = self.b_min_version.unwrap_or(0);
+        ext[7] = self.b_max_version.unwrap_or(0);
+    }
+
+    pub fn encode(&self, is_uvc_11: bool) -> Vec<u8> {
+        let mut base = [0u8; 26];
+        self.write_v10_fields(&mut base);
+        if is_uvc_11 {
+            let mut ext = [0u8; 8];
+            self.write_v11_ext_fields(&mut ext);
+            let mut out = Vec::with_capacity(34);
+            out.extend_from_slice(&base);
+            out.extend_from_slice(&ext);
+            out
+        } else {
+            base.to_vec()
+        }
+    }
+
+    pub fn encode_to(&self, out: &mut [u8]) -> Result<usize, ControlError> {
+        if out.len() < 26 {
+            return Err(ControlError::BufferTooShort);
+        }
+        let has_ext = self.has_uvc11_fields();
+        if has_ext && out.len() > 26 && out.len() < 34 {
+            return Err(ControlError::BufferTooShort);
+        }
+
+        let mut base = [0u8; 26];
+        self.write_v10_fields(&mut base);
+        out[0..26].copy_from_slice(&base);
+
+        if out.len() >= 34 && has_ext {
+            let mut ext = [0u8; 8];
+            self.write_v11_ext_fields(&mut ext);
+            out[26..34].copy_from_slice(&ext);
             Ok(34)
         } else {
             Ok(26)

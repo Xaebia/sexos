@@ -151,79 +151,96 @@ const STANDARD_MJPEG_DHT: [u8; 420] = [
 /// injecting standard ITU-T T.81 Annex K Huffman tables (`DHT`) before `SOS` and appending
 /// `EOI` (`0xFF 0xD9`) when omitted by UVC webcams. Returns `(width, height)`.
 pub fn mjpeg_to_argb(mjpeg: &[u8], out: &mut [u32]) -> Result<(usize, usize), PixelError> {
-    if mjpeg.len() >= 4 && mjpeg[0] == 0xFF && mjpeg[1] == 0xD8 {
-        let mut pos = 2usize;
-        let mut has_dht = false;
-        let mut sos_pos: Option<usize> = None;
-
-        while pos + 1 < mjpeg.len() {
-            if mjpeg[pos] != 0xFF {
-                break;
-            }
-            let marker_start = pos;
-            while pos < mjpeg.len() && mjpeg[pos] == 0xFF {
-                pos += 1;
-            }
-            if pos >= mjpeg.len() {
-                break;
-            }
-            let marker = mjpeg[pos];
-            pos += 1;
-            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-                continue;
-            }
-            if marker == 0xD9 {
-                break;
-            }
-            if marker == 0xDA {
-                sos_pos = Some(marker_start);
-                break;
-            }
-            if marker == 0xC4 {
-                has_dht = true;
-            }
-            if pos + 2 > mjpeg.len() {
-                break;
-            }
-            let seg_len = u16::from_be_bytes([mjpeg[pos], mjpeg[pos + 1]]) as usize;
-            if seg_len < 2 || pos + seg_len > mjpeg.len() {
-                break;
-            }
-            pos += seg_len;
-        }
-
-        let has_eoi = mjpeg.len() >= 2
-            && mjpeg[mjpeg.len() - 2] == 0xFF
-            && mjpeg[mjpeg.len() - 1] == 0xD9;
-        let needs_dht = !has_dht && sos_pos.is_some();
-        let needs_eoi = !has_eoi && sos_pos.is_some();
-
-        if needs_dht || needs_eoi {
-            let extra = if needs_dht { STANDARD_MJPEG_DHT.len() } else { 0 }
-                + if needs_eoi { 2 } else { 0 };
-            let mut patched = alloc::vec::Vec::with_capacity(mjpeg.len() + extra);
-            if let Some(sos) = sos_pos {
-                if needs_dht {
-                    patched.extend_from_slice(&mjpeg[..sos]);
-                    patched.extend_from_slice(&STANDARD_MJPEG_DHT);
-                    patched.extend_from_slice(&mjpeg[sos..]);
-                } else {
-                    patched.extend_from_slice(mjpeg);
-                }
-            }
-            if needs_eoi {
-                patched.extend_from_slice(&[0xFF, 0xD9]);
-            }
-            return sex_image::decode_into(&patched, &sex_image::Limits::PHOTO, out).map_err(|e| {
-                match e {
-                    sex_image::Error::TooLarge => PixelError::BufferTooSmall,
-                    _ => PixelError::MjpegDecodeFailed,
-                }
-            });
-        }
+    let limits = sex_image::Limits::PHOTO;
+    // Reject non-JPEG frames (prevent routing PNG/WebP/GIF through the MJPEG path)
+    // and enforce input byte limit before scanning or allocating.
+    if mjpeg.len() < 4 || mjpeg[0] != 0xFF || mjpeg[1] != 0xD8 {
+        return Err(PixelError::MjpegDecodeFailed);
+    }
+    if mjpeg.len() > limits.max_input_bytes {
+        return Err(PixelError::MjpegDecodeFailed);
     }
 
-    sex_image::decode_into(mjpeg, &sex_image::Limits::PHOTO, out).map_err(|e| match e {
+    let mut pos = 2usize;
+    let mut has_dht = false;
+    let mut sos_pos: Option<usize> = None;
+
+    while pos + 1 < mjpeg.len() {
+        if mjpeg[pos] != 0xFF {
+            break;
+        }
+        let marker_start = pos;
+        while pos < mjpeg.len() && mjpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= mjpeg.len() {
+            break;
+        }
+        let marker = mjpeg[pos];
+        pos += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0xDA {
+            sos_pos = Some(marker_start);
+            break;
+        }
+        if marker == 0xC4 {
+            has_dht = true;
+        }
+        if pos.checked_add(2).map_or(true, |end| end > mjpeg.len()) {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([mjpeg[pos], mjpeg[pos + 1]]) as usize;
+        let next_pos = match pos.checked_add(seg_len) {
+            Some(end) if seg_len >= 2 && end <= mjpeg.len() => end,
+            _ => break,
+        };
+        pos = next_pos;
+    }
+
+    let has_eoi = mjpeg.len() >= 2
+        && mjpeg[mjpeg.len() - 2] == 0xFF
+        && mjpeg[mjpeg.len() - 1] == 0xD9;
+    let needs_dht = !has_dht && sos_pos.is_some();
+    let needs_eoi = !has_eoi && sos_pos.is_some();
+
+    if needs_dht || needs_eoi {
+        let extra = if needs_dht { STANDARD_MJPEG_DHT.len() } else { 0 }
+            + if needs_eoi { 2 } else { 0 };
+        let patched_len = mjpeg
+            .len()
+            .checked_add(extra)
+            .ok_or(PixelError::MjpegDecodeFailed)?;
+        if patched_len > limits.max_input_bytes {
+            return Err(PixelError::MjpegDecodeFailed);
+        }
+        let mut patched = alloc::vec::Vec::new();
+        patched
+            .try_reserve_exact(patched_len)
+            .map_err(|_| PixelError::MjpegDecodeFailed)?;
+        if let Some(sos) = sos_pos {
+            if needs_dht {
+                patched.extend_from_slice(&mjpeg[..sos]);
+                patched.extend_from_slice(&STANDARD_MJPEG_DHT);
+                patched.extend_from_slice(&mjpeg[sos..]);
+            } else {
+                patched.extend_from_slice(mjpeg);
+            }
+        }
+        if needs_eoi {
+            patched.extend_from_slice(&[0xFF, 0xD9]);
+        }
+        return sex_image::decode_into(&patched, &limits, out).map_err(|e| match e {
+            sex_image::Error::TooLarge => PixelError::BufferTooSmall,
+            _ => PixelError::MjpegDecodeFailed,
+        });
+    }
+
+    sex_image::decode_into(mjpeg, &limits, out).map_err(|e| match e {
         sex_image::Error::TooLarge => PixelError::BufferTooSmall,
         _ => PixelError::MjpegDecodeFailed,
     })
@@ -243,22 +260,32 @@ pub fn scale_argb_fit(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return (0, 0, 0, 0);
     }
-    if src.len() < src_w.saturating_mul(src_h) || dst.len() < dst_w.saturating_mul(dst_h) {
+    let Some(src_pixels) = src_w.checked_mul(src_h) else {
+        return (0, 0, 0, 0);
+    };
+    let Some(dst_pixels) = dst_w.checked_mul(dst_h) else {
+        return (0, 0, 0, 0);
+    };
+    if src.len() < src_pixels || dst.len() < dst_pixels {
         return (0, 0, 0, 0);
     }
-    let (rw, rh) = if src_w.saturating_mul(dst_h) >= src_h.saturating_mul(dst_w) {
-        (dst_w, (src_h.saturating_mul(dst_w) / src_w).max(1).min(dst_h))
+    let lhs = (src_w as u128) * (dst_h as u128);
+    let rhs = (src_h as u128) * (dst_w as u128);
+    let (rw, rh) = if lhs >= rhs {
+        let fitted_h = ((rhs / src_w as u128) as usize).clamp(1, dst_h);
+        (dst_w, fitted_h)
     } else {
-        ((src_w.saturating_mul(dst_h) / src_h).max(1).min(dst_w), dst_h)
+        let fitted_w = ((lhs / src_h as u128) as usize).clamp(1, dst_w);
+        (fitted_w, dst_h)
     };
     let ox = (dst_w - rw) / 2;
     let oy = (dst_h - rh) / 2;
     for dy in 0..rh {
-        let sy = (dy * src_h) / rh;
+        let sy = ((dy as u128 * src_h as u128) / rh as u128) as usize;
         let src_row = sy * src_w;
         let dst_row = (oy + dy) * dst_w + ox;
         for dx in 0..rw {
-            let sx = (dx * src_w) / rw;
+            let sx = ((dx as u128 * src_w as u128) / rw as u128) as usize;
             dst[dst_row + dx] = src[src_row + sx];
         }
     }

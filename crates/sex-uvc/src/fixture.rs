@@ -46,25 +46,46 @@ pub enum WireMessage {
 }
 
 impl WireMessage {
-    pub fn encode(&self) -> Vec<u8> {
-        let (msg_type, payload) = match self {
+    fn encode_parts(&self) -> (u8, Vec<u8>) {
+        match self {
             WireMessage::Descriptors(data) => (MSG_DESCRIPTORS, data.clone()),
-            WireMessage::ProbeReq(ctrl) => (MSG_PROBE_REQ, ctrl.encode(false)),
-            WireMessage::ProbeResp(ctrl) => (MSG_PROBE_RESP, ctrl.encode(false)),
-            WireMessage::CommitReq(ctrl) => (MSG_COMMIT_REQ, ctrl.encode(false)),
+            WireMessage::ProbeReq(ctrl) => (MSG_PROBE_REQ, ctrl.encode(ctrl.has_uvc11_fields())),
+            WireMessage::ProbeResp(ctrl) => (MSG_PROBE_RESP, ctrl.encode(ctrl.has_uvc11_fields())),
+            WireMessage::CommitReq(ctrl) => (MSG_COMMIT_REQ, ctrl.encode(ctrl.has_uvc11_fields())),
             WireMessage::CommitAck(status) => (MSG_COMMIT_ACK, vec![*status]),
             WireMessage::StartStream => (MSG_START_STREAM, Vec::new()),
             WireMessage::StopStream => (MSG_STOP_STREAM, Vec::new()),
             WireMessage::UvcPacket(pkt) => (MSG_UVC_PACKET, pkt.clone()),
-        };
+        }
+    }
 
-        let len = payload.len() as u16;
-        let mut out = Vec::with_capacity(8 + payload.len());
+    /// Fallibly encodes this wire message, rejecting payloads longer than `u16::MAX`.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        let (msg_type, payload) = self.encode_parts();
+        let len = u16::try_from(payload.len()).map_err(|_| WireError::PayloadLengthExceeded)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(8 + payload.len())
+            .map_err(|_| WireError::PayloadLengthExceeded)?;
         out.extend_from_slice(&WIRE_MAGIC);
         out.push(msg_type);
         out.push(0); // reserved
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    /// Encodes this wire message, clamping oversized payloads to `u16::MAX` so
+    /// the framed length field always matches the emitted payload bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let (msg_type, payload) = self.encode_parts();
+        let bounded_len = payload.len().min(u16::MAX as usize);
+        let len = bounded_len as u16;
+        let mut out = Vec::with_capacity(8 + bounded_len);
+        out.extend_from_slice(&WIRE_MAGIC);
+        out.push(msg_type);
+        out.push(0); // reserved
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&payload[..bounded_len]);
         out
     }
 
@@ -88,23 +109,41 @@ impl WireMessage {
         let msg = match msg_type {
             MSG_DESCRIPTORS => WireMessage::Descriptors(payload.to_vec()),
             MSG_PROBE_REQ => {
-                let ctrl = VideoProbeCommitControl::decode(payload).map_err(|_| WireError::ControlError)?;
+                let ctrl =
+                    VideoProbeCommitControl::decode(payload).map_err(|_| WireError::ControlError)?;
                 WireMessage::ProbeReq(ctrl)
             }
             MSG_PROBE_RESP => {
-                let ctrl = VideoProbeCommitControl::decode(payload).map_err(|_| WireError::ControlError)?;
+                let ctrl =
+                    VideoProbeCommitControl::decode(payload).map_err(|_| WireError::ControlError)?;
                 WireMessage::ProbeResp(ctrl)
             }
             MSG_COMMIT_REQ => {
-                let ctrl = VideoProbeCommitControl::decode(payload).map_err(|_| WireError::ControlError)?;
+                let ctrl =
+                    VideoProbeCommitControl::decode(payload).map_err(|_| WireError::ControlError)?;
                 WireMessage::CommitReq(ctrl)
             }
             MSG_COMMIT_ACK => {
-                let status = payload.first().copied().unwrap_or(0);
-                WireMessage::CommitAck(status)
+                if payload.is_empty() {
+                    return Err(WireError::BufferTooShort);
+                }
+                if payload.len() > 1 {
+                    return Err(WireError::PayloadLengthExceeded);
+                }
+                WireMessage::CommitAck(payload[0])
             }
-            MSG_START_STREAM => WireMessage::StartStream,
-            MSG_STOP_STREAM => WireMessage::StopStream,
+            MSG_START_STREAM => {
+                if !payload.is_empty() {
+                    return Err(WireError::PayloadLengthExceeded);
+                }
+                WireMessage::StartStream
+            }
+            MSG_STOP_STREAM => {
+                if !payload.is_empty() {
+                    return Err(WireError::PayloadLengthExceeded);
+                }
+                WireMessage::StopStream
+            }
             MSG_UVC_PACKET => WireMessage::UvcPacket(payload.to_vec()),
             other => return Err(WireError::UnknownMsgType(other)),
         };
@@ -276,7 +315,14 @@ impl SyntheticUvcDevice {
         // 10. VS Frame Uncompressed Descriptor
         // 26 + 1 interval (4 bytes) = 30 bytes
         let interval_100ns = VideoProbeCommitControl::fps_to_interval_100ns(self.fps);
-        let frame_size = (self.width as u32) * (self.height as u32) * 2;
+        let frame_size_u64 = (self.width as u64)
+            .saturating_mul(self.height as u64)
+            .saturating_mul(2);
+        let frame_size = frame_size_u64.min(u32::MAX as u64) as u32;
+        let bit_rate = frame_size_u64
+            .saturating_mul(self.fps as u64)
+            .saturating_mul(8)
+            .min(u32::MAX as u64) as u32;
         d.extend_from_slice(&[
             0x1E,                 // bLength (30)
             DESC_CS_INTERFACE,    // 0x24
@@ -286,12 +332,12 @@ impl SyntheticUvcDevice {
         ]);
         d.extend_from_slice(&self.width.to_le_bytes());
         d.extend_from_slice(&self.height.to_le_bytes());
-        d.extend_from_slice(&(frame_size * self.fps * 8).to_le_bytes()); // dwMinBitRate
-        d.extend_from_slice(&(frame_size * self.fps * 8).to_le_bytes()); // dwMaxBitRate
-        d.extend_from_slice(&frame_size.to_le_bytes());                  // dwMaxVideoFrameBufferSize
-        d.extend_from_slice(&interval_100ns.to_le_bytes());             // dwDefaultFrameInterval
-        d.push(0x01);                                                   // bFrameIntervalType = 1 discrete
-        d.extend_from_slice(&interval_100ns.to_le_bytes());             // interval 0
+        d.extend_from_slice(&bit_rate.to_le_bytes());       // dwMinBitRate
+        d.extend_from_slice(&bit_rate.to_le_bytes());       // dwMaxBitRate
+        d.extend_from_slice(&frame_size.to_le_bytes());     // dwMaxVideoFrameBufferSize
+        d.extend_from_slice(&interval_100ns.to_le_bytes()); // dwDefaultFrameInterval
+        d.push(0x01);                                       // bFrameIntervalType = 1 discrete
+        d.extend_from_slice(&interval_100ns.to_le_bytes()); // interval 0
 
         // 11. Standard Endpoint Descriptor
         d.extend_from_slice(&[
@@ -312,8 +358,11 @@ impl SyntheticUvcDevice {
         resp.b_format_index = 1;
         resp.b_frame_index = 1;
         resp.dw_frame_interval = VideoProbeCommitControl::fps_to_interval_100ns(self.fps);
-        resp.dw_max_video_frame_size = (self.width as u32) * (self.height as u32) * 2;
-        resp.dw_max_payload_transfer_size = self.packet_size as u32;
+        resp.dw_max_video_frame_size = (self.width as u64)
+            .saturating_mul(self.height as u64)
+            .saturating_mul(2)
+            .min(u32::MAX as u64) as u32;
+        resp.dw_max_payload_transfer_size = self.packet_size.min(u32::MAX as usize) as u32;
         resp
     }
 
@@ -324,23 +373,35 @@ impl SyntheticUvcDevice {
 
     /// Generates a synthetic raw YUY2 frame buffer for the given frame index `n`.
     pub fn generate_raw_yuy2_frame(&self, frame_num: u64) -> Vec<u8> {
-        let total_pixels = (self.width as usize) * (self.height as usize);
-        let mut out = vec![0u8; total_pixels * 2];
+        let Some(total_bytes) = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(2))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if out.try_reserve_exact(total_bytes).is_err() {
+            return Vec::new();
+        }
+        out.resize(total_bytes, 0u8);
 
         // Animate color bars / gradients based on frame_num
-        let shift = (frame_num * 8) as u8;
+        let shift = frame_num.wrapping_mul(8) as u8;
+        let width = self.width as usize;
+        let pairs_per_row = width / 2;
         for y in 0..self.height as usize {
-            for x in 0..self.width as usize / 2 {
-                let idx = (y * (self.width as usize) + x * 2) * 2;
-                let color_idx = ((x * 8) / (self.width as usize / 2).max(1)) as u8;
+            for x in 0..pairs_per_row {
+                let idx = (y * width + x * 2) * 2;
+                let color_idx = ((x * 8) / pairs_per_row.max(1)) as u8;
 
                 // Alternate colors: Red, Green, Blue, White, etc.
-                let (y_val, u_val, v_val): (u8, u8, u8) = match (color_idx + (shift / 32)) % 4 {
-                    0 => (128, 90, 240),  // Reddish
-                    1 => (180, 54, 34),   // Greenish
-                    2 => (80, 240, 110),  // Blueish
-                    _ => (220, 128, 128), // Bright White/Grey
-                };
+                let (y_val, u_val, v_val): (u8, u8, u8) =
+                    match color_idx.wrapping_add(shift / 32) % 4 {
+                        0 => (128, 90, 240),  // Reddish
+                        1 => (180, 54, 34),   // Greenish
+                        2 => (80, 240, 110),  // Blueish
+                        _ => (220, 128, 128), // Bright White/Grey
+                    };
 
                 out[idx] = y_val.wrapping_add((y % 16) as u8);
                 out[idx + 1] = u_val;
