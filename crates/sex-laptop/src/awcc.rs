@@ -237,11 +237,169 @@ pub fn activate(fw: &mut impl Firmware, inv: &Inventory, id: u8) -> bool {
     call(fw, METHOD_THERMAL_CONTROL, args(OP_ACTIVATE_PROFILE, id, 0, 0)).is_some()
 }
 
-/// Extra fan speed on top of the firmware curve (0 = none, 255 = full). Only takes effect
-/// in the custom profile.
+/// Extra fan speed on top of the firmware curve (0 = none, 255 = full). Linux notes that
+/// some machines honour it reliably only in the custom profile; `[sexacpi.awcc.boost]`
+/// lines show whether the x17 does in balanced.
 pub fn set_boost(fw: &mut impl Firmware, inv: &Inventory, fan: u8, boost: u8) -> bool {
     if !inv.fans().iter().any(|f| f.id == fan) { return false; }
     call(fw, METHOD_THERMAL_CONTROL, args(OP_SET_FAN_BOOST, fan, boost, 0)).is_some()
+}
+
+/// When the fans get extra speed on top of the firmware's own curve: none at or below
+/// `start_c`, full (255) from `full_c` up, a straight line between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Steer { pub start_c: u8, pub full_c: u8 }
+
+/// The x17's balanced firmware curve holds the fans near 2,400 to 3,800 rpm with the CPU
+/// at its 100 °C limit (v644, megawave 6). These start the boost well before that, so the
+/// fans are already loud when a game or a start-up burst arrives.
+pub const STEER_CPU: Steer = Steer { start_c: 70, full_c: 90 };
+pub const STEER_GPU: Steer = Steer { start_c: 66, full_c: 84 };
+/// A lower boost waits until the sensor is this much cooler than where it was set, so the
+/// fans don't hunt around one temperature.
+pub const STEER_HYSTERESIS_C: u8 = 4;
+/// Boost moves in steps of this size (fewer firmware writes, no audible wobble).
+pub const STEER_STEP: u8 = 32;
+
+impl Steer {
+    /// The boost for this temperature, rounded up to the next step.
+    pub fn raw(&self, celsius: u8) -> u8 {
+        if celsius <= self.start_c { return 0; }
+        if celsius >= self.full_c { return 255; }
+        let span = (self.full_c - self.start_c) as u32;
+        let v = (celsius - self.start_c) as u32 * 255 / span;
+        let step = STEER_STEP as u32;
+        (v.div_ceil(step) * step).min(255) as u8
+    }
+}
+
+/// The profiles whose firmware curve is too lazy and gets the boost. Quiet, cool and low
+/// power stay as the firmware runs them; performance and G-Mode are loud already.
+pub fn steers(profile: Option<u8>) -> bool {
+    matches!(profile.and_then(kind), Some(Kind::Balanced | Kind::BalancedPerformance))
+}
+
+/// The boost every fan should have now. The firmware stays in charge: a boost only adds
+/// speed above its curve (its own trip points and PROCHOT still act), a missing reading
+/// or another profile means 0 (the firmware alone), and every fan follows the hotter of
+/// the CPU and GPU (they share the x17's heat pipes).
+pub fn steer(inv: &Inventory, r: &Reading, last: &[u8]) -> [u8; MAX_RESOURCES] {
+    let mut out = [0u8; MAX_RESOURCES];
+    if !steers(r.profile) { return out; }
+    let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
+    let want = |c: Option<u8>, s: Steer, hold: u8| -> u8 {
+        let Some(c) = c else { return 0 };
+        let up = s.raw(c);
+        if up >= hold { return up; }
+        // Going down: only once it is cooler by the hysteresis than where `hold` began.
+        s.raw(c.saturating_add(STEER_HYSTERESIS_C)).max(up).min(hold)
+    };
+    for (i, _) in inv.fans().iter().enumerate() {
+        let hold = last.get(i).copied().unwrap_or(0);
+        out[i] = want(temp(0x01), STEER_CPU, hold).max(want(temp(0x06), STEER_GPU, hold));
+    }
+    out
+}
+
+/// Full speed when the boost is not enough. On the x17 a boost of 255 over the balanced
+/// curve reaches about 4,500 rpm while G-Mode's own table runs the same fans at 5,000 to
+/// 5,400 (v646/v647). So when every fan already has the full boost and the hottest of CPU
+/// and GPU stays at [`RESCUE_ENTER_C`] or above for [`RESCUE_READS`] readings in a row, we
+/// lend the fans to the firmware's G-Mode table, and go back to the profile we left once it
+/// is down to [`RESCUE_LEAVE_C`]. Both are the firmware's own profiles, so its protection
+/// stays in charge throughout.
+pub const RESCUE_ENTER_C: u8 = 96;
+pub const RESCUE_LEAVE_C: u8 = 82;
+pub const RESCUE_READS: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rescue { Stay, Enter, Leave, Forget }
+
+/// How hard the fans work beyond the firmware's own curve (`CTL_FANS`, Spindle `fans`).
+/// `Firmware`: the firmware alone, plus the balanced boost from 70 °C. `Low`, `Medium`,
+/// `High`: the fans never stop (a boost floor in every profile the person didn't make quieter
+/// on purpose) and the same boost on top. `Cool70`: aim for about 70 °C: a medium floor,
+/// full boost by 72 °C (CPU) or 70 °C (GPU), and G-Mode's fan table from 75 °C, held at
+/// least a minute and left at 65 °C. Heavy load can still pass 70 °C: on the x17 the cooler,
+/// not the fans, is the limit (v647 run A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fans { Firmware, Low, Medium, High, Cool70 }
+
+pub const FANS_COOL70_CPU: Steer = Steer { start_c: 55, full_c: 72 };
+pub const FANS_COOL70_GPU: Steer = Steer { start_c: 52, full_c: 70 };
+
+impl Fans {
+    pub const ALL: [Fans; 5] = [Fans::Firmware, Fans::Low, Fans::Medium, Fans::High, Fans::Cool70];
+    pub fn from_u8(v: u8) -> Option<Self> { Self::ALL.get(v as usize).copied() }
+    pub fn as_u8(self) -> u8 { self as u8 }
+    pub fn name(self) -> &'static str {
+        match self { Fans::Firmware => "firmware", Fans::Low => "low", Fans::Medium => "medium", Fans::High => "high", Fans::Cool70 => "cool70" }
+    }
+    pub fn from_name(n: &[u8]) -> Option<Self> { Self::ALL.iter().copied().find(|f| f.name().as_bytes() == n) }
+    /// The boost the fans never go below.
+    pub fn floor(self) -> u8 { match self { Fans::Firmware => 0, Fans::Low => 64, Fans::Medium | Fans::Cool70 => 128, Fans::High => 192 } }
+    /// The boost curves for CPU and GPU temperature.
+    pub fn curves(self) -> (Steer, Steer) { if self == Fans::Cool70 { (FANS_COOL70_CPU, FANS_COOL70_GPU) } else { (STEER_CPU, STEER_GPU) } }
+    /// G-Mode rescue: enter at (°C), leave at (°C), hot readings before entering, readings held at least.
+    pub fn rescue_at(self) -> (u8, u8, u8, u16) {
+        if self == Fans::Cool70 { (75, 65, RESCUE_READS, 60) } else { (RESCUE_ENTER_C, RESCUE_LEAVE_C, RESCUE_READS, 0) }
+    }
+}
+
+/// The fan mode an AWCC machine starts with: cool70 with two or more fans (Alienware
+/// gaming laptops such as the x17 R1, whose list has no G-Mode entry), firmware otherwise.
+pub fn default_fans(inv: &Inventory) -> Fans { if inv.fan_count >= 2 { Fans::Cool70 } else { Fans::Firmware } }
+
+/// Profiles the person made quieter on purpose: the fans are left to the firmware there.
+pub fn quiet_on_purpose(profile: Option<u8>) -> bool {
+    matches!(profile.and_then(kind), Some(Kind::Quiet | Kind::Cool | Kind::LowPower))
+}
+
+/// Whether `mode` adds anything in `profile` (an unread profile counts: the loud side is safe).
+fn boosts(mode: Fans, profile: Option<u8>) -> bool {
+    if mode == Fans::Firmware { steers(profile) } else { !quiet_on_purpose(profile) }
+}
+
+/// [`steer`] for a fan mode: the floor, then the mode's curves above it.
+pub fn steer_fans(inv: &Inventory, r: &Reading, last: &[u8], mode: Fans) -> [u8; MAX_RESOURCES] {
+    if mode == Fans::Firmware { return steer(inv, r, last); }
+    let mut out = [0u8; MAX_RESOURCES];
+    if !boosts(mode, r.profile) { return out; }
+    let (cpu, gpu) = mode.curves();
+    let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
+    for (i, _) in inv.fans().iter().enumerate() {
+        let hold = last.get(i).copied().unwrap_or(0);
+        out[i] = curve_with_hold(temp(0x01), cpu, hold).max(curve_with_hold(temp(0x06), gpu, hold)).max(mode.floor());
+    }
+    out
+}
+
+fn curve_with_hold(c: Option<u8>, s: Steer, hold: u8) -> u8 {
+    let Some(c) = c else { return 0 };
+    let up = s.raw(c);
+    if up >= hold { return up; }
+    s.raw(c.saturating_add(STEER_HYSTERESIS_C)).max(up).min(hold)
+}
+
+/// What to do now. `from` is the profile we left for G-Mode (None when not rescuing).
+/// `count` counts hot readings before a rescue and readings spent in G-Mode during one.
+/// `Forget`: someone else changed the profile while we were rescuing; leave it as it is.
+pub fn rescue(inv: &Inventory, r: &Reading, boost: &[u8], from: Option<u8>, count: &mut u16, mode: Fans) -> Rescue {
+    let (enter_c, leave_c, reads, hold) = mode.rescue_at();
+    let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
+    let hottest = temp(0x01).max(temp(0x06));
+    if from.is_some() {
+        if r.profile.and_then(kind) != Some(Kind::GMode) { *count = 0; return Rescue::Forget; }
+        *count = count.saturating_add(1);
+        // A missing reading keeps G-Mode: the loud side is the safe side.
+        if *count > hold && hottest.is_some_and(|c| c <= leave_c) { *count = 0; return Rescue::Leave; }
+        return Rescue::Stay;
+    }
+    let gmode = r.profile.and_then(kind) == Some(Kind::GMode);
+    let full = inv.fan_count > 0 && boost.iter().take(inv.fan_count).all(|b| *b == u8::MAX);
+    if gmode || !boosts(mode, r.profile) || r.profile.is_none() || !full || !hottest.is_some_and(|c| c >= enter_c) { *count = 0; return Rescue::Stay; }
+    *count = count.saturating_add(1);
+    if *count >= reads as u16 { *count = 0; Rescue::Enter } else { Rescue::Stay }
 }
 
 #[cfg(test)]
@@ -372,6 +530,136 @@ mod tests {
         assert_eq!(plausible_celsius(10), Some(10));
         assert_eq!(plausible_celsius(125), Some(125));
         assert_eq!(plausible_celsius(126), None);
+    }
+
+    #[test]
+    fn steer_curve() {
+        assert_eq!(STEER_CPU.raw(60), 0);
+        assert_eq!(STEER_CPU.raw(70), 0);
+        assert_eq!(STEER_CPU.raw(71), 32);
+        assert_eq!(STEER_CPU.raw(80), 128);
+        assert_eq!(STEER_CPU.raw(89), 255);
+        assert_eq!(STEER_CPU.raw(100), 255);
+        for c in 0..=125u8 { assert!(STEER_CPU.raw(c) <= STEER_CPU.raw(c.saturating_add(1))); }
+    }
+
+    #[test]
+    fn rescue_enters_gmode_only_at_full_boost_and_leaves_when_cool() {
+        let mut fw = fake::X17::default();
+        let inv = probe(&mut fw).unwrap();
+        let mut r = read(&mut fw, &inv);
+        let mut n = 0u16;
+        r.celsius[0] = Some(98);
+        // Not every fan at 255 yet: stay.
+        for _ in 0..10 { assert_eq!(rescue(&inv, &r, &[255, 224], None, &mut n, Fans::Firmware), Rescue::Stay); }
+        // Full boost: G-Mode after RESCUE_READS readings, and not before.
+        for _ in 1..RESCUE_READS { assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Firmware), Rescue::Stay); }
+        assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Firmware), Rescue::Enter);
+        // One cool reading in between starts the count again.
+        for _ in 1..RESCUE_READS { rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Firmware); }
+        r.celsius[0] = Some(90);
+        assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Firmware), Rescue::Stay);
+        assert_eq!(n, 0);
+        // In G-Mode: stay while hot or unread, leave at RESCUE_LEAVE_C.
+        r.profile = Some(PROFILE_GMODE);
+        let from = Some(PROFILE_USTT_BALANCED);
+        r.celsius[0] = Some(90);
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n, Fans::Firmware), Rescue::Stay);
+        r.celsius[0] = None; r.celsius[1] = None;
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n, Fans::Firmware), Rescue::Stay);
+        r.celsius[0] = Some(RESCUE_LEAVE_C); r.celsius[1] = Some(60);
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n, Fans::Firmware), Rescue::Leave);
+        // Someone picked quiet meanwhile: forget, don't switch back.
+        r.profile = Some(PROFILE_USTT_QUIET);
+        assert_eq!(rescue(&inv, &r, &[0, 0], from, &mut n, Fans::Firmware), Rescue::Forget);
+        // Quiet itself never rescues.
+        r.celsius[0] = Some(100);
+        for _ in 0..10 { assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Firmware), Rescue::Stay); }
+    }
+
+    #[test]
+    fn fans_floor_curves_and_quiet_profiles() {
+        let mut fw = fake::X17::default();
+        let inv = probe(&mut fw).unwrap();
+        let mut r = read(&mut fw, &inv);
+        r.celsius[0] = Some(40); r.celsius[1] = Some(40);
+        // Never silent: the floor at rest, in balanced, performance and G-Mode.
+        for p in [PROFILE_USTT_BALANCED, PROFILE_USTT_PERFORMANCE, PROFILE_GMODE] {
+            r.profile = Some(p);
+            assert_eq!(&steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[..2], &[128, 128]);
+            assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Low)[0], 64);
+            assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::High)[0], 192);
+        }
+        // Firmware mode is PR 1836's balanced-only boost.
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Firmware)[0], 0);
+        // Quiet on purpose: nothing added.
+        r.profile = Some(PROFILE_USTT_QUIET);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[0], 0);
+        // Cool70 is at full boost by 72 C CPU, 70 C GPU.
+        r.profile = Some(PROFILE_USTT_BALANCED);
+        r.celsius[0] = Some(72);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[0], 255);
+        r.celsius[0] = Some(40); r.celsius[1] = Some(70);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[0], 255);
+        // Missing readings keep the floor.
+        r.celsius[0] = None; r.celsius[1] = None;
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Medium)[0], 128);
+        assert_eq!(Fans::from_name(b"cool70"), Some(Fans::Cool70));
+        assert_eq!(Fans::from_u8(4), Some(Fans::Cool70));
+        assert_eq!(Fans::from_u8(5), None);
+        // The x17's list has no G-Mode entry (v649): two fans are enough.
+        assert_eq!(default_fans(&inv), Fans::Cool70);
+    }
+
+    #[test]
+    fn cool70_rescue_holds_a_minute() {
+        let mut fw = fake::X17::default();
+        let inv = probe(&mut fw).unwrap();
+        let mut r = read(&mut fw, &inv);
+        let mut n = 0u16;
+        r.profile = Some(PROFILE_USTT_PERFORMANCE);
+        r.celsius[0] = Some(76);
+        for _ in 1..RESCUE_READS { assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Cool70), Rescue::Stay); }
+        assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Cool70), Rescue::Enter);
+        r.profile = Some(PROFILE_GMODE);
+        r.celsius[0] = Some(60); r.celsius[1] = Some(50);
+        let from = Some(PROFILE_USTT_PERFORMANCE);
+        for _ in 0..60 { assert_eq!(rescue(&inv, &r, &[128, 128], from, &mut n, Fans::Cool70), Rescue::Stay); }
+        assert_eq!(rescue(&inv, &r, &[128, 128], from, &mut n, Fans::Cool70), Rescue::Leave);
+        // Already in G-Mode by choice: no rescue.
+        r.celsius[0] = Some(90);
+        for _ in 0..10 { assert_eq!(rescue(&inv, &r, &[255, 255], None, &mut n, Fans::Cool70), Rescue::Stay); }
+    }
+
+    #[test]
+    fn steer_balanced_only_and_hysteresis() {
+        let mut fw = fake::X17::default();
+        let inv = probe(&mut fw).unwrap();
+        let mut r = read(&mut fw, &inv);
+        // 61 °C CPU, 48 °C GPU: the firmware alone.
+        assert_eq!(&steer(&inv, &r, &[0, 0])[..2], &[0, 0]);
+        r.celsius[0] = Some(100);
+        let hot = steer(&inv, &r, &[0, 0]);
+        assert_eq!(&hot[..2], &[255, 255]);
+        // Cooling a little keeps the boost; well below drops it.
+        r.celsius[0] = Some(88);
+        assert_eq!(steer(&inv, &r, &hot)[0], 255);
+        r.celsius[0] = Some(80);
+        let mid = steer(&inv, &r, &hot)[0];
+        assert!(mid < 255 && mid >= STEER_CPU.raw(80), "{mid}");
+        r.celsius[0] = Some(50);
+        assert_eq!(steer(&inv, &r, &hot)[0], 0);
+        // A hot GPU alone drives the fans too.
+        r.celsius[1] = Some(84);
+        assert_eq!(steer(&inv, &r, &[0, 0])[0], 255);
+        // Other profiles and missing readings: no boost.
+        r.celsius[0] = Some(100);
+        r.profile = Some(PROFILE_USTT_QUIET);
+        assert_eq!(&steer(&inv, &r, &hot)[..2], &[0, 0]);
+        r.profile = Some(PROFILE_USTT_BALANCED_PERFORMANCE);
+        assert_eq!(steer(&inv, &r, &[0, 0])[0], 255);
+        r.celsius = [None; MAX_RESOURCES];
+        assert_eq!(&steer(&inv, &r, &hot)[..2], &[0, 0]);
     }
 
     #[test]

@@ -365,6 +365,14 @@ fn extract_stage_rustflags(stage: &Table) -> Result<String, String> {
     }
 }
 
+/// The files a `cargo_manifest` stage checks for refused instruction bytes: its
+/// `source_artifact`, then each path in `also_scan` (space-separated), which names the
+/// other programs the same manifest links.
+fn scan_targets(src: &str, stage: &Table) -> Vec<String> {
+    let also = stage.get("also_scan").and_then(Value::as_str).unwrap_or("");
+    std::iter::once(src).chain(also.split_whitespace()).map(str::to_string).collect()
+}
+
 /// Match the shell driver's opt-in Wild policy. The default keeps RUSTFLAGS byte-for-byte
 /// identical; Wild is selected only for groups named by SEXOS_WILD_GROUPS.
 fn apply_linker_hook(root: &Path, group: &str, rustflags: String) -> Result<String, String> {
@@ -695,6 +703,18 @@ fn run_trace_inner(
                 // last clean seed (`<binary>.layout-seed`) is sticky and tried first; only
                 // when it holds a refused byte does the search start from the default layout.
                 let src_path = root.join(src);
+                // Every program this manifest links, not only the one the stage copies:
+                // the others are staged by copy_file and would go unscanned.
+                let scanned = scan_targets(src, stage);
+                let scan_all = || -> Result<Vec<(String, crate::elf_keys::KeyHit)>, String> {
+                    let mut hits = Vec::new();
+                    for path in &scanned {
+                        for hit in scan_file(&root.join(path), false)? {
+                            hits.push((path.clone(), hit));
+                        }
+                    }
+                    Ok(hits)
+                };
                 let seed_file = root.join(format!("{src}.layout-seed"));
                 let saved = std::fs::read_to_string(&seed_file)
                     .ok()
@@ -703,7 +723,7 @@ fn run_trace_inner(
                 let mut done = false;
                 if let Some(saved) = saved {
                     build_at(Some(saved))?;
-                    if scan_file(&src_path, false)?.is_empty() {
+                    if scan_all()?.is_empty() {
                         println!("[layout] {src}: clean at saved SEX_LAYOUT_SEED={saved}");
                         done = true;
                     } else {
@@ -714,12 +734,12 @@ fn run_trace_inner(
                     build_at(None)?;
                     let mut seed = 0u32;
                     loop {
-                        let hits = scan_file(&src_path, false)?;
+                        let hits = scan_all()?;
                         if hits.is_empty() {
                             break;
                         }
-                        for h in &hits {
-                            println!("{src}: {} {:#x}", h.region, h.address_or_offset);
+                        for (path, h) in &hits {
+                            println!("{path}: {} {:#x}", h.region, h.address_or_offset);
                         }
                         seed += 1;
                         if seed > 512 {
@@ -986,6 +1006,37 @@ mod tests {
     /// The shell build (`scripts/entrypoint_build.sh`) and this builder pin the same
     /// ABI inputs, and each one is a file: a kernel file renamed in one list only once
     /// passed every change-scoped run and failed the nightly image build.
+    /// Maze shipped with WRPKRU bytes inside a `lea` displacement (merge group runs
+    /// 51612273617 and 51612283467): only `web` was scanned, the manifest's other
+    /// programs were not. Every program copied out of a build directory must be scanned
+    /// by the stage that links it.
+    #[test]
+    fn a_stage_scans_every_program_its_manifest_links() {
+        let stage = parse_toml(
+            "[[stage]]\nid = \"b\"\nsource_artifact = \"t/web\"\nalso_scan = \"t/maze  t/chess\"\n",
+        )
+        .unwrap();
+        let stage = stage.get("stage").and_then(Value::as_array).unwrap()[0].as_table().unwrap();
+        assert_eq!(scan_targets("t/web", stage), ["t/web", "t/maze", "t/chess"]);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let spec = parse_toml(&fs::read_to_string(root.join("sexos_build_spec.toml")).unwrap()).unwrap();
+        let stages = spec.get("stage").and_then(Value::as_array).unwrap();
+        let text = |stage: &Table, key: &str| stage.get(key).and_then(Value::as_str).map(str::to_string);
+        let mut scanned = BTreeSet::new();
+        for stage in stages.iter().filter_map(Value::as_table) {
+            if let Some(src) = text(stage, "source_artifact") {
+                scanned.extend(scan_targets(&src, stage));
+            }
+        }
+        for stage in stages.iter().filter_map(Value::as_table) {
+            let Some(src) = text(stage, "src") else { continue };
+            let program = text(stage, "dst").is_some_and(|d| d.starts_with("iso_root/programs/") || d.starts_with("iso_root/servers/"));
+            if program && src.starts_with("target/") {
+                assert!(scanned.contains(&src), "{src} is staged but no build stage scans it (also_scan)");
+            }
+        }
+    }
+
     #[test]
     fn abi_inputs_are_the_shell_builds_and_exist() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

@@ -89,6 +89,7 @@ lease +=[block(source,'struct PublishedFrame{'),'#[derive(Clone,Copy)]\n'+block(
 # Vulkan swapchains (vk_swapchain.rs) are released on app cleanup; this proof
 # needs only that call to exist, so the registry is a host double here.
 lease.append('struct VkSwapchainsDouble;impl VkSwapchainsDouble{fn release_owner(&mut self,_pd:u32)->usize{0}}static mut VK_SWAPCHAINS:VkSwapchainsDouble=VkSwapchainsDouble;')
+lease.append('mod organza_out{pub fn forget(_program:u32){}}')
 lease_source='\n'.join(lease);lease_path=out/'lease.rs';lease_path.write_text(lease_source)
 # Re-resolve ordinary module paths from the canonical repository tests folder,
 # even when a temporary proposed fixture is supplied before promotion.

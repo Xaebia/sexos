@@ -1,0 +1,41 @@
+# PR 1836: megawave 6 (x17 v644 findings). Fans boost above the balanced firmware curve;
+# read-only lines for why the package stays in PC2 at idle. Run once with the RTX on
+# (boot once nvidia) and once with it off.
+name = "pr-1836"
+about = "balanced fans boost from 70 C; idle package C-state blockers read out"
+proof = "P3"
+
+# balanced is the profile under test
+[[step]]
+send = "profile balanced"
+wait = 4
+expect = ['profile=balanced']
+forbid = ['(?i)panic']
+
+# a hot start or load sets a boost; rpm on the next readings should climb above the old 2,400-3,800
+[[step]]
+send = "hw sexacpi.awcc"
+wait = 8
+expect = ['\[sexacpi\.awcc\.reading\] rpm=.* boost=\[']
+forbid = ['(?i)panic', 'awcc\.boost\] .* ok=0']
+
+# the Intel GPU's RC6 and display DC state
+[[step]]
+send = "hw display.intel.rc6"
+wait = 6
+expect = ['\[display\.intel\.rc6\] rc_control=0x[0-9a-f]+ rc6_on=\d']
+forbid = ['(?i)panic']
+
+# which end of each PCIe link offers ASPM (the RTX link: lnkctl=0/0 on v644)
+[[step]]
+send = "hw pci.aspm"
+wait = 6
+expect = ['\[pci\.aspm\] link=00:01\.0->01:00\.0 .* lnkcap=\d+/\d+']
+forbid = ['(?i)panic']
+
+# package residency at rest (pkg_c3..pkg_c10 were all 0 on v644)
+[[step]]
+send = "hw acpi.idle.residency"
+wait = 8
+expect = ['\[acpi\.idle\.residency\] cores=\d+ .* pkg_c2=\d+ pkg_c3=\d+']
+forbid = ['(?i)panic']

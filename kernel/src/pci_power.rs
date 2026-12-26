@@ -69,14 +69,18 @@ fn map_ecam(devices: &[PciDevice]) -> usize {
 static REVIVED: spin::Mutex<alloc::vec::Vec<Bdf>> = spin::Mutex::new(alloc::vec::Vec::new());
 pub fn revived(d: &PciDevice) -> bool { d.ecam == 0 && REVIVED.lock().contains(&Bdf::new(d.bus, d.dev, d.func)) }
 
-/// BOOT, before the first bus walk: root ports whose link never came up
-/// (`sex_pcipm::revive`). Firmware gave such a device no addresses, so it gets them here.
+static STARTED: spin::Mutex<alloc::vec::Vec<revive::Started>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// BOOT, first of all: root ports whose link never came up train again
+/// (`sex_pcipm::revive`) while BOOT does other work.
+pub fn start_links() { STARTED.lock().extend((0..=255u8).filter_map(|i| revive::start(&mut Hw, Bdf::new(0, i >> 3, i & 7)))); }
+/// BOOT, before the first bus walk: waits for those links. Firmware gave such a device no
+/// addresses, so it gets them here.
 pub fn revive_links() {
     let t = crate::boot_cost::now();
     let claimed = |base: u64, size: u64| crate::MEMMAP_REQUEST.response().is_none_or(|m| m.entries().iter().any(|e| base < e.base + e.length && e.base < base + size));
-    for i in 0..=255u8 {
-        let port = Bdf::new(0, i >> 3, i & 7);
-        let Some(r) = revive::revive(&mut Hw, port) else { continue };
+    for started in STARTED.lock().drain(..) {
+        let port = started.port;
+        let Some(r) = revive::finish(&mut Hw, started) else { continue };
         let window = revive::free_window(&mut Hw, 0, 1 << 20, claimed);
         let id = Hw.read(r.child, 0);
         let placed = revive::place(&mut Hw, port, r.child, window);
@@ -105,10 +109,12 @@ pub fn boot(devices: &[PciDevice]) {
         // Trained speed (GT/s generation) and width against what the device can do: a
         // link that trained low caps every transfer, whatever the driver does.
         let (cap, sta) = sex_pcipm::pcie(&mut Hw, child).map_or((0, 0), |(at, _)| (Hw.read(child, at + sex_pcipm::reg::EXP_LNKCAP), Hw.read(child, at + sex_pcipm::reg::EXP_LNKCTL) >> 16));
-        serial_println!("[pci.aspm] link={}->{} id={:04x}:{:04x} support={} before={} after={} l12_threshold_us={} skip={} lnkctl={}/{} gen={}/{} width={}/{}",
+        // ASPM each end offers in its LnkCap (bits 11:10, 1 = L0s, 2 = L1): which end holds a link out of L1.
+        let offer = |f: Bdf| sex_pcipm::pcie(&mut Hw, f).map_or(0xFF, |(at, _)| (Hw.read(f, at + sex_pcipm::reg::EXP_LNKCAP) >> 10) & 3);
+        serial_println!("[pci.aspm] link={}->{} id={:04x}:{:04x} support={} before={} after={} l12_threshold_us={} skip={} lnkctl={}/{} lnkcap={}/{} gen={}/{} width={}/{}",
             l.port, child, l.vendor(), l.device(), aspm::describe(l.support, &mut a),
             aspm::describe(l.before, &mut b), aspm::describe(l.after, &mut c), l.threshold_us, l.skip.map_or("none", |s| s.name()),
-            readback(l.port), readback(child), sta & 0xF, cap & 0xF, (sta >> 4) & 0x3F, (cap >> 4) & 0x3F);
+            readback(l.port), readback(child), offer(l.port), offer(child), sta & 0xF, cap & 0xF, (sta >> 4) & 0x3F, (cap >> 4) & 0x3F);
     }
     serial_println!("[pci.aspm.summary] links={} changed={} ltr_enabled={} ltr_already={} ecam_pages={} fadt_no_aspm={} dropped={}",
         r.count, changed, r.ltr_enabled, r.ltr_already, ecam, forbidden as u8, r.dropped);

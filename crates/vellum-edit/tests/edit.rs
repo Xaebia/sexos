@@ -1044,3 +1044,168 @@ fn files_needing_a_password_are_refused() {
     pdf.splice(at..at, b"/Encrypt 4 0 R ".iter().copied());
     assert!(matches!(Editor::open(pdf), Err(vellum_edit::Error::Encrypted)));
 }
+
+/// Adversarial PDFs targeting xref/objstm decompression bombs, predictor overflows,
+/// zero-width `/W`, giant `/N`, self-referential `/XRefStm`, and cyclic `/ObjStm` `/Length`
+/// must be rejected cleanly (or repaired safely) without OOM, panic, or stack overflow.
+#[test]
+fn adversarial_malformed_xref_and_objstm_never_panic_or_oom() {
+    // 1. XRef stream with a 65 MiB Flate zlib bomb (no valid fallback objects -> Err).
+    let zeros = vec![0u8; 65 * 1024 * 1024];
+    let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&zeros, 1);
+    drop(zeros);
+    let mut pdf_bomb = b"%PDF-1.7\n".to_vec();
+    let xref_off = pdf_bomb.len();
+    pdf_bomb.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 1] /Root 99 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+            bomb.len()
+        )
+        .as_bytes(),
+    );
+    pdf_bomb.extend_from_slice(&bomb);
+    pdf_bomb.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF\n").as_bytes());
+    assert!(Editor::open(pdf_bomb).is_err());
+
+    // 2. XRef stream with `/W [0 0 0]` and giant `/Size` (zero-row OOM bomb).
+    let mut pdf_zero_w = b"%PDF-1.7\n".to_vec();
+    let off = pdf_zero_w.len();
+    pdf_zero_w.extend_from_slice(
+        b"1 0 obj\n<< /Type /XRef /Size 2000000000 /W [0 0 0] /Root 99 0 R /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    pdf_zero_w.extend_from_slice(format!("startxref\n{off}\n%%EOF\n").as_bytes());
+    assert!(Editor::open(pdf_zero_w).is_err());
+
+    // 3. XRef stream with `/DecodeParms << /Predictor 12 /Columns 9223372036854775807 >>` overflow.
+    let tiny = miniz_oxide::deflate::compress_to_vec_zlib(&[2, 0, 0, 0, 0], 6);
+    let mut pdf_pred = b"%PDF-1.7\n".to_vec();
+    let off = pdf_pred.len();
+    pdf_pred.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 1] /Root 99 0 R /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 9223372036854775807 >> /Length {} >>\nstream\n",
+            tiny.len()
+        )
+        .as_bytes(),
+    );
+    pdf_pred.extend_from_slice(&tiny);
+    pdf_pred.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{off}\n%%EOF\n").as_bytes());
+    assert!(Editor::open(pdf_pred).is_err());
+
+    // 4. Hybrid xref table whose `/XRefStm` points back to itself (stack overflow trap).
+    let mut pdf_self_xrefstm = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n".to_vec();
+    let xoff = pdf_self_xrefstm.len();
+    pdf_self_xrefstm.extend_from_slice(
+        format!(
+            "xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R /XRefStm {xoff} >>\nstartxref\n{xoff}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let ed = Editor::open(pdf_self_xrefstm).unwrap();
+    assert_eq!(ed.page_count(), 0);
+
+    // 5. ObjStm with negative `/N -1` and giant `/N 1000000000` (capacity overflow / OOM trap)
+    //    plus negative `/First -5`.
+    for bad_header in [
+        "/N -1 /First 0",
+        "/N 1000000000 /First 4",
+        "/N 1 /First -5",
+        "/N 1 /First 999999",
+    ] {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let o1 = pdf.len();
+        pdf.extend_from_slice(
+            format!("1 0 obj\n<< /Type /ObjStm {bad_header} /Length 4 >>\nstream\n2 0 \nendstream\nendobj\n").as_bytes(),
+        );
+        let xref = pdf.len();
+        // XRef stream: obj 1 at o1, obj 2 compressed in objstm 1 idx 0.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff]); // 0 free
+        raw.push(1);
+        raw.extend_from_slice(&(o1 as u32).to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.push(2);
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        pdf.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /XRef /Size 3 /W [1 4 2] /Root 2 0 R /Length {} >>\nstream\n",
+                raw.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&raw);
+        pdf.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        assert!(Editor::open(pdf).is_err(), "expected Err for ObjStm {bad_header}");
+    }
+
+    // 6. Cyclic ObjStm `/Length 2 0 R` where obj 2 is compressed inside ObjStm 1 itself!
+    let mut pdf_cycle = b"%PDF-1.7\n".to_vec();
+    let o1 = pdf_cycle.len();
+    pdf_cycle.extend_from_slice(
+        b"1 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 2 0 R >>\nstream\n2 0 << /Type /Catalog >>\nendstream\nendobj\n",
+    );
+    let xref = pdf_cycle.len();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff]);
+    raw.push(1);
+    raw.extend_from_slice(&(o1 as u32).to_be_bytes());
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    raw.push(2);
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    pdf_cycle.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /XRef /Size 3 /W [1 4 2] /Root 2 0 R /Length {} >>\nstream\n",
+            raw.len()
+        )
+        .as_bytes(),
+    );
+    pdf_cycle.extend_from_slice(&raw);
+    pdf_cycle.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    // Must not stack overflow!
+    let _ = Editor::open(pdf_cycle);
+
+    // 7. XRef stream with `/Index [4294967295 2]` (`u32::MAX + 1` overflow).
+    let mut pdf_u32max = b"%PDF-1.7\n".to_vec();
+    let xref = pdf_u32max.len();
+    let raw = [0u8, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0xff, 0xff];
+    pdf_u32max.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /XRef /Size 2 /Index [4294967295 2] /W [1 4 2] /Root 99 0 R /Length {} >>\nstream\n",
+            raw.len()
+        )
+        .as_bytes(),
+    );
+    pdf_u32max.extend_from_slice(&raw);
+    pdf_u32max.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    assert!(Editor::open(pdf_u32max).is_err());
+
+    // 8. ObjStm with overflowing `first + rel` (`18446744073709551615`).
+    let mut pdf_rel = b"%PDF-1.7\n".to_vec();
+    let o1 = pdf_rel.len();
+    let body = b"2 18446744073709551615 <<>>";
+    pdf_rel.extend_from_slice(
+        format!("1 0 obj\n<< /Type /ObjStm /N 1 /First 23 /Length {} >>\nstream\n", body.len()).as_bytes(),
+    );
+    pdf_rel.extend_from_slice(body);
+    pdf_rel.extend_from_slice(b"\nendstream\nendobj\n");
+    let xref = pdf_rel.len();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[0, 0, 0, 0, 0, 0xff, 0xff]);
+    raw.push(1);
+    raw.extend_from_slice(&(o1 as u32).to_be_bytes());
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    raw.push(2);
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    pdf_rel.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /XRef /Size 3 /W [1 4 2] /Root 2 0 R /Length {} >>\nstream\n",
+            raw.len()
+        )
+        .as_bytes(),
+    );
+    pdf_rel.extend_from_slice(&raw);
+    pdf_rel.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    assert!(Editor::open(pdf_rel).is_err());
+}

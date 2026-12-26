@@ -254,7 +254,9 @@ def main():
             q.cmd('screendump',{'filename':str(out/'linen-restored.ppm')})
             current=text()
             restored_errors=verify_pixels(current,(out/'linen-restored.ppm').read_bytes(),font)
-            if final_view(current)[0]['selected']!=selected:restored_errors.append('selection changed during restore')
+            # The log may end half way through Linen's lines; verify_pixels says so and the
+            # next look reads them whole. Only a complete view has a selection to compare.
+            if not restored_errors and final_view(current)[0]['selected']!=selected:restored_errors.append('selection changed during restore')
             if not restored_errors:break
             time.sleep(.2)
         (out/'minimize-restore.json').write_text(json.dumps({'ok':not restored_errors,'errors':restored_errors,'selected':selected,'scope':'visible glyphs then absent ink then restored complete glyphs'},indent=2)+'\n')
