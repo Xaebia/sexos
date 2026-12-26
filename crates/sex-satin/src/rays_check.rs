@@ -391,7 +391,12 @@ fn judge(placed: &[Placed], r: &Ray, met: &Met, w: &[u32]) -> Option<&'static st
     None
 }
 
-pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
+fn how(on_cores: bool) -> sex_bobbin::Options {
+    sex_bobbin::Options { ray_cores: on_cores, ..Default::default() }
+}
+
+/// `on_cores`: the ray tracing cores walk the scene, not the shader.
+pub fn run<Q: Queue>(dev: &mut Device<Q>, on_cores: bool) -> Result<Wrong, Error> {
     let model = model();
     let placed = placed();
     let shape = |dev: &mut Device<Q>, g: &[Geometry]| dev.create_shape(g);
@@ -420,7 +425,7 @@ pub fn run<Q: Queue>(dev: &mut Device<Q>) -> Result<Wrong, Error> {
     let input = dev.create_buffer((RAYS * RAY_WORDS * 4) as u64)?;
     dev.write(&input, 0, &words)?;
     let output = dev.create_buffer((RAYS * HIT_WORDS * 4) as u64)?;
-    let pipeline = dev.create_pipeline(&sex_bobbin::samples::ray_queries())?;
+    let pipeline = dev.create_pipeline_with(&sex_bobbin::samples::ray_queries(), &how(on_cores))?;
     let mut c = dev.commands();
     c.dispatch_bound(dev, &pipeline, &[&[Bound::Buffer(&scene.buffer), Bound::Buffer(&input), Bound::Buffer(&output)]], &[], [RAYS as u32 / 64, 1, 1])?;
     dev.submit(c)?;
@@ -464,9 +469,11 @@ pub struct Picture {
 const BALL: usize = 16;
 /// Balls on each side of the field.
 const FIELD: usize = 8;
+/// Rays a lane in [`speed`].
+pub const RAYS_EACH: u32 = 8;
 
-/// A field of balls on a floor, with `sky` rays a pixel for the light of the sky.
-pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32) -> Result<Picture, Error> {
+/// A field of balls on a floor.
+fn field<Q: Queue>(dev: &mut Device<Q>) -> Result<(Scene, [RayShape; 2]), Error> {
     // A cube's faces blown up into a ball.
     let mut ball = Vec::new();
     for face in 0..6 {
@@ -501,9 +508,34 @@ pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32) -> Result<Pic
         }
     }
     let scene = dev.create_scene(&instances)?;
+    Ok((scene, [ball, floor]))
+}
+
+/// How long `RAYS_EACH` rays from each of `size` x `size` lanes take, in nanoseconds, and
+/// how many hit something. For the kinds see `ray_speed.comp`.
+pub fn speed<Q: Queue>(dev: &mut Device<Q>, size: u32, kind: u32, on_cores: bool) -> Result<(u64, u64), Error> {
+    let (scene, shapes) = field(dev)?;
     let out = dev.create_buffer(u64::from(size * size) * 4)?;
     let clock = dev.create_buffer(32)?;
-    let pipeline = dev.create_pipeline(&sex_bobbin::samples::ray_picture())?;
+    let pipeline = dev.create_pipeline_with(&sex_bobbin::samples::ray_speed(), &how(on_cores))?;
+    let set = [Bound::Buffer(&scene.buffer), Bound::Buffer(&out)];
+    let groups = size.div_ceil(8);
+    let ns = time(dev, &mut |c, dev, p| c.dispatch_bound(dev, p, &[&set], &[kind, size, RAYS_EACH], [groups, groups, 1]), &pipeline, &clock)?;
+    let mut hits = vec![0u32; (size * size) as usize];
+    dev.read(&out, 0, &mut hits)?;
+    for b in [out, clock, scene.buffer, shapes[0].buffer, shapes[1].buffer] {
+        dev.destroy_buffer(b)?;
+    }
+    dev.destroy_pipeline(pipeline)?;
+    Ok((ns, hits.iter().map(|&h| u64::from(h)).sum()))
+}
+
+/// That field, with `sky` rays a pixel for the light of the sky.
+pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, on_cores: bool) -> Result<Picture, Error> {
+    let (scene, [ball, floor]) = field(dev)?;
+    let out = dev.create_buffer(u64::from(size * size) * 4)?;
+    let clock = dev.create_buffer(32)?;
+    let pipeline = dev.create_pipeline_with(&sex_bobbin::samples::ray_picture(), &how(on_cores))?;
     let (w, s) = (size as f32, sky as f32);
     let push = [0.0, 3.2, -9.5, 1.0, 1.0, 0.0, 0.0, w, 0.0, 0.94, 0.34, w, 0.0, -0.34, 0.94, s].map(f32::to_bits);
     let set = [Bound::Buffer(&scene.buffer), Bound::Buffer(&out)];

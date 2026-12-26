@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-//! `vkCmdDispatch`: one compiled kernel, its root table and its QMD, recorded into a
-//! push buffer. The QMD and root table travel inline in the push buffer (the compute
-//! class copies them to their slots before the launch reads them), so a dispatch needs
-//! no CPU write into GPU memory.
+//! `vkCmdDispatch`: one compiled kernel, its root table and its QMD.
+//!
+//! Where the CPU can write the slots, it puts both there itself ([`build`]) and the push
+//! buffer carries only the launch ([`launch`]), as NVK does. [`record`] sends them inline
+//! in the push buffer for slots the CPU can't reach. On the x17 (v640) 2 of 114 small
+//! dispatches recorded that way did nothing, without a fault, the same two in every run;
+//! why is not known.
 
 use crate::push::{self, Push};
 use crate::qmd::{self, Launch};
@@ -37,7 +40,8 @@ pub struct Slots {
     pub qmd: u64,
 }
 
-pub fn record(p: &mut Push, k: &Kernel, root: &mut Root, s: Slots, groups: [u32; 3], release: Option<(u64, u32)>) -> Result<qmd::Qmd, Error> {
+/// The QMD of one dispatch; `root` gets its group counts.
+pub fn build(k: &Kernel, root: &mut Root, s: Slots, groups: [u32; 3], release: Option<(u64, u32)>) -> Result<qmd::Qmd, Error> {
     root.set_groups(groups);
     let mut q = qmd::build(&Launch {
         program: s.program,
@@ -53,12 +57,24 @@ pub fn record(p: &mut Push, k: &Kernel, root: &mut Root, s: Slots, groups: [u32;
     if k.local_bytes > 0 {
         qmd::set_local_bytes(&mut q, k.local_bytes)?;
     }
-    push::upload_inline(p, s.root, &root.0)?;
-    push::upload_inline(p, s.qmd, &q.0)?;
+    Ok(q)
+}
+
+/// Launches what already lies in its slots.
+pub fn launch(p: &mut Push, k: &Kernel, qmd: u64) -> Result<(), Error> {
     if !k.images.is_empty() {
         push::invalidate_textures(p)?;
     }
-    push::dispatch(p, s.qmd)?;
+    push::dispatch(p, qmd)?;
+    Ok(())
+}
+
+/// [`build`] and [`launch`] with the root table and QMD sent inline.
+pub fn record(p: &mut Push, k: &Kernel, root: &mut Root, s: Slots, groups: [u32; 3], release: Option<(u64, u32)>) -> Result<qmd::Qmd, Error> {
+    let q = build(k, root, s, groups, release)?;
+    push::upload_inline(p, s.root, &root.0)?;
+    push::upload_inline(p, s.qmd, &q.0)?;
+    launch(p, k, s.qmd)?;
     Ok(q)
 }
 

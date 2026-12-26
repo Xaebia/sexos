@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from desktop_focus import focus_surface, _completed, _spindle_arrival
+from desktop_focus import ACTION_SECONDS, focus_surface, _completed, _spindle_arrival
 
 
 def receipt(old, new, code=15, action='AccessFocusNext', release=True):
@@ -54,12 +54,26 @@ class FocusTests(unittest.TestCase):
             focus_surface(153, lambda: stream, key)
         self.assertEqual(keys, ['scroll_lock'])
 
+    def test_slow_runner_focus_after_twenty_seconds_still_counts_without_second_toggle(self):
+        stream = '[shell.focus.set] id=300\n'; keys = []; now = [0]
+        def key(code, pattern):
+            nonlocal stream
+            keys.append(code); stream += receipt(300, 300, 70, 'ToggleSpindle')
+        def sleep(_):
+            nonlocal stream
+            now[0] += 1
+            if now[0] == 20: stream += '[shell.focus.set] id=153\n'
+        with patch('desktop_focus.time.sleep', side_effect=sleep), \
+                patch('desktop_focus.time.monotonic', side_effect=lambda: now[0]):
+            focus_surface(153, lambda: stream, key)
+        self.assertEqual((keys, now[0]), (['scroll_lock'], 20))
+
     def test_missing_eventual_focus_fails_without_retrying_toggle(self):
         stream = '[shell.focus.set] id=300\n'; keys = []
         def key(code, pattern):
             nonlocal stream
             keys.append(code); stream += receipt(300, 300, 70, 'ToggleSpindle')
-        with patch('desktop_focus.time.monotonic', side_effect=[0, 6]):
+        with patch('desktop_focus.time.monotonic', side_effect=[0, ACTION_SECONDS + 1]):
             with self.assertRaisesRegex(RuntimeError, 'missing eventual Spindle'):
                 focus_surface(153, lambda: stream, key)
         self.assertEqual(keys, ['scroll_lock'])
@@ -131,7 +145,7 @@ class FocusTests(unittest.TestCase):
         def key(*args):
             nonlocal stream
             keys.append(args); stream += '[shell.focus.set] id=359\n'
-        with patch('desktop_focus.time.monotonic', side_effect=[0, 6]):
+        with patch('desktop_focus.time.monotonic', side_effect=[0, ACTION_SECONDS + 1]):
             with self.assertRaisesRegex(RuntimeError, 'missing completed keyboard'):
                 focus_surface(359, lambda: stream, key)
         self.assertEqual(len(keys), 1)

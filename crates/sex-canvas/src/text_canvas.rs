@@ -283,15 +283,18 @@ pub fn blit_coverage_glyph(
     let bh = canvas.height();
     let gw = glyph.width;
     let gh = glyph.height;
-    if gw == 0 || gh == 0 || glyph.coverage.len() < gw.saturating_mul(gh) || color.a() == 0 {
+    let Some(glyph_len) = gw.checked_mul(gh) else {
+        return;
+    };
+    if glyph_len == 0 || glyph.coverage.len() < glyph_len || color.a() == 0 {
         return;
     }
 
     let src_premul = color.premultiplied();
     let buf = canvas.pixels_mut();
 
-    let sx0 = (-dst_x).max(0) as usize;
-    let sy0 = (-dst_y).max(0) as usize;
+    let sx0 = if dst_x < 0 { dst_x.unsigned_abs() as usize } else { 0 };
+    let sy0 = if dst_y < 0 { dst_y.unsigned_abs() as usize } else { 0 };
     let dx0 = dst_x.max(0) as usize;
     let dy0 = dst_y.max(0) as usize;
 
@@ -332,7 +335,13 @@ pub fn fill_text(
     color: Color,
 ) -> TextMetrics {
     let metrics = measure_text(text, font_size);
-    if text.is_empty() || font_size <= 0.0 || !font_size.is_finite() || color.a() == 0 {
+    if text.is_empty()
+        || !x.is_finite()
+        || !y.is_finite()
+        || font_size <= 0.0
+        || !font_size.is_finite()
+        || color.a() == 0
+    {
         return metrics;
     }
 

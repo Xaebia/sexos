@@ -423,8 +423,13 @@ impl JournalRecord {
             return Err(StoreError::CorruptJournal { tx_id: tx_id_hint });
         };
         let expected_hex = tail.trim();
-        let actual_hex = blake3(body.as_bytes()).to_hex();
-        if expected_hex != actual_hex {
+        if expected_hex.len() != 64 || expected_hex.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(StoreError::CorruptJournal { tx_id: tx_id_hint });
+        }
+        let expected = Blake3Digest::from_hex(expected_hex)
+            .ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
+        let actual = blake3(body.as_bytes());
+        if !crate::ct_eq_32(&expected.0, &actual.0) {
             return Err(StoreError::CorruptJournal { tx_id: tx_id_hint });
         }
         let mut tx_id = None;
@@ -1345,7 +1350,7 @@ impl<B: StoreBackend> StoreEngine<B> {
             .read(&Self::cas_path(digest))
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         let actual = blake3(&bytes);
-        if actual != *digest {
+        if !crate::ct_eq_32(&actual.0, &digest.0) {
             return Err(StoreError::Catalogue(CatalogueError::Blake3Mismatch));
         }
         Ok(bytes)
@@ -1364,7 +1369,7 @@ impl<B: StoreBackend> StoreEngine<B> {
         let mut restored = BTreeSet::new();
         for (path, digest) in &wal.backup_files {
             let bytes = self.backend.read(&Self::cas_path(digest))?;
-            if blake3(&bytes) != *digest {
+            if !crate::ct_eq_32(&blake3(&bytes).0, &digest.0) {
                 return Err(BackendError::Io(format!("CAS backup digest mismatch for {path}")));
             }
             self.backend.write_atomic(path, &bytes)?;

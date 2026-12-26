@@ -272,9 +272,10 @@ impl Screen {
 
     // ---- Hooks the screen calls as text moves ----
 
-    /// One line left the front of the history: drop placements now wholly gone.
-    pub(crate) fn images_trimmed(&mut self) {
-        self.images.base += 1;
+    /// `n` lines left the front of the history: drop placements now wholly gone.
+    pub(crate) fn images_trimmed_n(&mut self, n: usize) {
+        self.images.base += n as i64;
+        if self.images.placements.is_empty() { return; }
         let base = self.images.base;
         if self.images.placements.iter().any(|p| !p.alt && p.line + (p.rows as i64) <= base) {
             self.drop_placements(|p| !p.alt && p.line + (p.rows as i64) <= base);

@@ -1,0 +1,43 @@
+# PR 1839: Intel GPU render standby (RC6) on, so the package can leave PC2 at idle (x17 v646/v647:
+# rc_control=0, every pkg_c delta 0 at rest). Run once with the RTX on (boot once nvidia)
+# and once with it off; leave the machine untouched for a minute before the residency step.
+name = "pr-1839"
+about = "Intel GT RC6 enabled at boot; residency counts; package C-states deeper than PC2"
+proof = "P3"
+
+# RC6 was programmed (forcewake taken and let go)
+[[step]]
+send = "hw display.intel.rc6.enable"
+wait = 6
+expect = ['\[display\.intel\.rc6\.enable\] ok=1']
+forbid = ['(?i)panic', 'rc6\.enable\] ok=0']
+
+# RC6 on and counting: residency_300ms above 0, core_state=3 when idle
+[[step]]
+send = "hw display.intel.rc6"
+wait = 6
+expect = ['\[display\.intel\.rc6\] rc_control=0x88040000 rc6_on=1 ']
+forbid = ['(?i)panic']
+
+# screen still drawn (RC6 must not disturb the display)
+[[step]]
+send = "hw display.intel"
+wait = 6
+expect = ['\[display\.intel\] device=[0-9a-f]+ .* writes=aux_rc6']
+forbid = ['(?i)panic']
+
+# package residency at rest: want pkg_c3 or deeper above 0 (all 0 before)
+[[step]]
+send = "hw acpi.idle.residency"
+wait = 8
+expect = ['\[acpi\.idle\.residency\] cores=\d+ .* pkg_c2=\d+ pkg_c3=\d+']
+forbid = ['(?i)panic']
+
+# later, idle for a minute: does the GT really sit in RC6 (residency_delta > 0, core_state=3)?
+# rc_control reads 0 while the GT sleeps (its registers are powered down): not a failure.
+# If not, the forcewake acks and rc6_ctx_base (0 = firmware set no RC6 context) say why.
+[[step]]
+send = "hw display.intel.rc6.watch"
+wait = 6
+expect = ['\[display\.intel\.rc6\.watch\] ms=\d+ rc_control=0x[0-9a-f]+ core_state=\d residency_delta=[1-9]\d*']
+forbid = ['(?i)panic']

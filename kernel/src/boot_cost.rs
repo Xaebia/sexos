@@ -6,14 +6,14 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
-pub enum Bucket { Spawn = 0, Zero = 1, Serial = 2, PciWalk = 3, Log = 4, Services = 5, Memory = 6, Grants = 7, Iommu = 8, Devices = 9, Capture = 10, Records = 11, Dgpu = 12, Devmgr = 13, Network = 14 }
+pub enum Bucket { Spawn = 0, Zero = 1, Serial = 2, PciWalk = 3, Log = 4, Services = 5, Memory = 6, Grants = 7, Iommu = 8, Devices = 9, Capture = 10, Records = 11, Dgpu = 12, Devmgr = 13, Network = 14, Revive = 15 }
 /// `log` is every logged line (formatting, the log ring, the screen) and lies inside the
 /// others. The rest are consecutive stretches of `init` (`lap`); what they leave
 /// of the window is the hand-over after the DMA domains.
-const NAMES: [&str; 15] = ["spawn", "zero", "serial", "pci_walk", "log", "services", "memory", "grants", "iommu", "devices",
-    "capture", "records", "dgpu", "devmgr", "network"];
-static CYCLES: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
-static UNITS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+const NAMES: [&str; 16] = ["spawn", "zero", "serial", "pci_walk", "log", "services", "memory", "grants", "iommu", "devices",
+    "capture", "records", "dgpu", "devmgr", "network", "revive"];
+static CYCLES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static UNITS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static START: AtomicU64 = AtomicU64::new(0);
 static LAP: AtomicU64 = AtomicU64::new(0);
 /// Ends a stretch of `init`: the cycles since the stretch before it ended go to `bucket`.

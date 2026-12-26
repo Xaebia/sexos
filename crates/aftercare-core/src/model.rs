@@ -2,7 +2,7 @@
 //! Trees, snapshots, and the traits through which the engine reads files ([`Source`]),
 //! writes restored files ([`Sink`]) and reports progress ([`Observer`]).
 
-use crate::codec::{Dec, Enc};
+use crate::codec::{Dec, Enc, MAX_PREALLOC};
 use crate::{Error, Id};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,7 +24,12 @@ impl Timestamp {
         e.u32(self.nanos);
     }
     fn dec(d: &mut Dec) -> Result<Self, Error> {
-        Ok(Timestamp { secs: d.i64()?, nanos: d.u32()? })
+        let secs = d.i64()?;
+        let nanos = d.u32()?;
+        if nanos >= 1_000_000_000 {
+            return Err(Error::Corrupt("timestamp: nanoseconds out of range".into()));
+        }
+        Ok(Timestamp { secs, nanos })
     }
 }
 
@@ -136,8 +141,9 @@ impl Tree {
 
     pub(crate) fn decode(data: &[u8]) -> Result<Self, Error> {
         let mut d = Dec::new(data, TREE_MAGIC, TREE_VERSION, "tree")?;
-        let n = d.count(30)?;
-        let mut nodes: Vec<Node> = Vec::with_capacity(n);
+        // Each encoded node has at least 34 bytes (5 name + 1 kind + 8 size + 12 mtime + 4 mode + 4 payload).
+        let n = d.count(34)?;
+        let mut nodes: Vec<Node> = Vec::with_capacity(n.min(MAX_PREALLOC));
         for _ in 0..n {
             let name = d.str()?;
             let kind = NodeKind::from_code(d.u8()?)?;
@@ -154,16 +160,24 @@ impl Tree {
             match kind {
                 NodeKind::File => {
                     let c = d.count(32)?;
-                    node.content = (0..c).map(|_| d.id()).collect::<Result<_, _>>()?;
+                    let mut content = Vec::with_capacity(c.min(MAX_PREALLOC));
+                    for _ in 0..c {
+                        content.push(d.id()?);
+                    }
+                    node.content = content;
                 }
                 NodeKind::Dir => node.subtree = Some(d.id()?),
-                NodeKind::Symlink => node.target = d.str()?,
+                NodeKind::Symlink => {
+                    node.target = d.str()?;
+                    if node.target.is_empty() || node.target.bytes().any(|b| b == 0) {
+                        return Err(Error::Corrupt("tree: invalid symlink target".into()));
+                    }
+                }
             }
-            if node.name.is_empty()
-                || node.name.contains('/')
+            if !crate::is_valid_entry_name(&node.name)
                 || nodes.last().is_some_and(|p| p.name >= node.name)
             {
-                return Err(Error::Corrupt("tree: bad or unsorted names".into()));
+                return Err(Error::Corrupt("tree: bad, duplicate, or unsorted names".into()));
             }
             nodes.push(node);
         }
@@ -373,5 +387,86 @@ mod tests {
         let mut v2 = b.clone();
         v2[4] = 2;
         assert!(matches!(Tree::decode(&v2), Err(Error::Unsupported(_))));
+    }
+
+    fn single_file_node(name: &str) -> Node {
+        Node {
+            name: name.into(),
+            kind: NodeKind::File,
+            size: 0,
+            mtime: Timestamp::default(),
+            mode: 0o644,
+            content: Vec::new(),
+            subtree: None,
+            target: String::new(),
+        }
+    }
+
+    #[test]
+    fn tree_decode_rejects_traversal_special_and_duplicate_names() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/etc",
+            "a\\b",
+            "..\\evil",
+            "a\0b",
+            "line\nbreak",
+            "tab\there",
+            "ctrl\x1fchar",
+            "del\x7fchar",
+        ] {
+            let encoded = Tree { nodes: alloc::vec![single_file_node(bad)] }.encode();
+            assert!(
+                matches!(Tree::decode(&encoded), Err(Error::Corrupt(_))),
+                "Tree::decode must reject entry name {bad:?}"
+            );
+        }
+
+        // Duplicate entry names in the same tree must be rejected.
+        let dup = Tree { nodes: alloc::vec![single_file_node("same"), single_file_node("same")] }.encode();
+        assert!(matches!(Tree::decode(&dup), Err(Error::Corrupt(_))));
+
+        // Invalid symlink targets (empty or containing NUL) must be rejected.
+        for bad_target in ["", "ok\0evil"] {
+            let bad_link = Tree {
+                nodes: alloc::vec![Node {
+                    name: "link".into(),
+                    kind: NodeKind::Symlink,
+                    size: 0,
+                    mtime: Timestamp::default(),
+                    mode: 0o777,
+                    content: Vec::new(),
+                    subtree: None,
+                    target: bad_target.into(),
+                }],
+            }
+            .encode();
+            assert!(matches!(Tree::decode(&bad_link), Err(Error::Corrupt(_))));
+        }
+
+        // Out-of-range nanoseconds must be rejected.
+        let mut bad_ts = single_file_node("ok");
+        bad_ts.mtime = Timestamp { secs: 1, nanos: 1_000_000_000 };
+        let bad_ts_enc = Tree { nodes: alloc::vec![bad_ts] }.encode();
+        assert!(matches!(Tree::decode(&bad_ts_enc), Err(Error::Corrupt(_))));
+
+        // OOM bomb: huge declared node count on tiny buffer must fail immediately without OOM.
+        let mut bomb = Enc::new(TREE_MAGIC, TREE_VERSION);
+        bomb.u32(u32::MAX);
+        assert!(matches!(Tree::decode(&bomb.buf), Err(Error::Corrupt(_))));
+
+        // Legitimate names (hidden files, double-dot prefix, spaces, colons, UTF-8) still decode.
+        let good = Tree {
+            nodes: alloc::vec![
+                single_file_node("..notes"),
+                single_file_node(".gitignore"),
+                single_file_node("2026-01-01T12:00:00.log"),
+                single_file_node("café file.txt"),
+            ],
+        };
+        assert_eq!(Tree::decode(&good.encode()).unwrap(), good);
     }
 }
