@@ -161,13 +161,19 @@ impl Media {
             info: None, connections: alloc::vec![Connection::none()], bandwidths: Vec::new(), key: None, attributes: Vec::new(),
         }
     }
-    /// The section's `a=mid`.
-    pub fn mid(&self) -> Option<&str> { self.value("mid") }
+    /// The section's `a=mid` (RFC 8285 caps header extension values at 255 bytes).
+    pub fn mid(&self) -> Option<&str> {
+        self.value("mid").filter(|m| !m.is_empty() && m.len() <= 255)
+    }
     /// Port 0: a section that was rejected or stopped.
     pub fn rejected(&self) -> bool { self.port == 0 }
     /// The payload types as numbers (RTP sections; RFC 3550 restricts payload types to 0..=127).
     pub fn payload_types(&self) -> Vec<u8> {
-        self.formats.iter().filter_map(|f| f.parse::<u8>().ok().filter(|&pt| pt <= 127)).collect()
+        self.formats
+            .iter()
+            .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+            .filter_map(|f| f.parse::<u8>().ok().filter(|&pt| pt <= 127))
+            .collect()
     }
     /// Each payload type with its rtpmap, fmtp and rtcp-fb lines, in `m=` order.
     pub fn codecs(&self) -> Vec<Codec> {
@@ -232,7 +238,9 @@ impl Attributes for Media {
 }
 
 fn num<T: core::str::FromStr>(s: Option<&str>, line: usize, what: &'static str) -> Result<T, Error> {
-    s.and_then(|s| s.parse().ok()).ok_or(Error { line, what })
+    s.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error { line, what })
 }
 
 fn connection(v: &str, line: usize) -> Result<Connection, Error> {
@@ -260,6 +268,30 @@ fn check_unique_attr(existing: &[Attribute], candidate: &Attribute, line: usize)
         && existing.iter().any(|a| a.name == candidate.name)
     {
         return Err(Error { line, what: "duplicate single-valued attribute" });
+    }
+    if candidate.name == "mid" {
+        let ok = candidate
+            .value
+            .as_deref()
+            .is_some_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && t.len() <= 255 && !t.bytes().any(|b| b.is_ascii_whitespace())
+            });
+        if !ok {
+            return Err(Error { line, what: "mid attribute must be a non-empty token <= 255 bytes" });
+        }
+    }
+    if matches!(candidate.name.as_str(), "ice-ufrag" | "ice-pwd") {
+        let ok = candidate
+            .value
+            .as_deref()
+            .is_some_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && t.len() <= 256 && !t.bytes().any(|b| b.is_ascii_whitespace())
+            });
+        if !ok {
+            return Err(Error { line, what: "ICE credential must be a non-empty token <= 256 bytes" });
+        }
     }
     Ok(())
 }

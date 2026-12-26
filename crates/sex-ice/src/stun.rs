@@ -294,10 +294,30 @@ impl Message {
     }
 }
 
-/// True when the raw message's MESSAGE-INTEGRITY matches under `key` (constant-time).
+/// True when the raw message's MESSAGE-INTEGRITY matches under `key` (constant-time),
+/// and any trailing attributes after MESSAGE-INTEGRITY are well-formed (no duplicate
+/// MESSAGE-INTEGRITY and any FINGERPRINT is valid-length and final).
 pub fn check_integrity(raw: &[u8], key: &[u8]) -> bool {
-    let Some((at, v, _end)) = find(raw, attr::MESSAGE_INTEGRITY) else { return false };
+    let Some((at, v, end)) = find(raw, attr::MESSAGE_INTEGRITY) else { return false };
     if v.len() != 20 { return false; }
+    let Some(mut i) = at.checked_add(24) else { return false };
+    if i > end { return false; }
+    let mut saw_fingerprint = false;
+    while i < end {
+        if saw_fingerprint || i + 4 > end { return false; }
+        let at2 = u16::from_be_bytes([raw[i], raw[i + 1]]);
+        let al2 = u16::from_be_bytes([raw[i + 2], raw[i + 3]]) as usize;
+        let val_start = i + 4;
+        let padded = (al2 + 3) & !3;
+        let Some(next) = val_start.checked_add(padded) else { return false };
+        if next > end { return false; }
+        if at2 == attr::MESSAGE_INTEGRITY { return false; }
+        if at2 == attr::FINGERPRINT {
+            if al2 != 4 || next != end { return false; }
+            saw_fingerprint = true;
+        }
+        i = next;
+    }
     let Some(mi_len) = at.checked_add(24).and_then(|x| x.checked_sub(HEADER)).and_then(|x| u16::try_from(x).ok()) else {
         return false;
     };
@@ -365,9 +385,9 @@ fn plain_address(v: &[u8]) -> Option<SocketAddr> {
     }
 }
 
-/// Checked TURN ChannelData encoder (RFC 8656 12.4).
+/// Checked TURN ChannelData encoder (RFC 8656 12 / 12.4: channels 0x4000..=0x4FFF).
 pub fn try_channel_data(channel: u16, data: &[u8], pad: bool) -> Option<Vec<u8>> {
-    if !(0x4000..=0x7FFF).contains(&channel) || data.len() > u16::MAX as usize {
+    if !(0x4000..=0x4FFF).contains(&channel) || data.len() > u16::MAX as usize {
         return None;
     }
     let mut v = Vec::with_capacity(4 + data.len() + 3);
@@ -418,7 +438,13 @@ impl Framer {
                 }
                 (HEADER + n, HEADER + n)
             }
-            1 => ((4 + n + 3) / 4 * 4, 4 + n),
+            1 => {
+                if !(0x40..=0x4F).contains(&self.buf[0]) {
+                    self.buf.clear();
+                    return None;
+                }
+                ((4 + n + 3) / 4 * 4, 4 + n)
+            }
             // Not a TURN stream: drop it rather than read garbage forever.
             _ => { self.buf.clear(); return None; }
         };

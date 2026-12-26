@@ -73,8 +73,12 @@ fn stun_strict_framing_fingerprint_integrity_and_overflow_checks() {
     big.add(attr::DATA, &vec![0u8; 65_540]);
     assert_eq!(big.try_encode(None, false), Err(Error::BadLength));
 
-    // ChannelData checks channel range, length, and trailing garbage.
+    // ChannelData checks channel range (0x4000..=0x4FFF per RFC 8656 12), length, and trailing garbage.
+    assert!(stun::try_channel_data(0x4000, b"x", false).is_some());
+    assert!(stun::try_channel_data(0x4FFF, b"x", false).is_some());
     assert!(stun::try_channel_data(0x3fff, b"x", false).is_none());
+    assert!(stun::try_channel_data(0x5000, b"x", false).is_none());
+    assert!(stun::try_channel_data(0x7FFF, b"x", false).is_none());
     assert!(stun::try_channel_data(0x8000, b"x", false).is_none());
     assert!(stun::try_channel_data(0x4000, &vec![0u8; 65_536], false).is_none());
     let mut cd = stun::channel_data(0x4000, b"hi", false);
@@ -90,7 +94,7 @@ fn stun_strict_framing_fingerprint_integrity_and_overflow_checks() {
     assert_eq!(bad_fields.get_u64(attr::ICE_CONTROLLING), None);
     assert_eq!(bad_fields.error_code(), None);
 
-    // Framer rejects OOM bomb and unaligned/bad-magic STUN frames immediately.
+    // Framer rejects OOM bomb, unaligned/bad-magic STUN frames, and reserved 0x50..=0x7F channel prefixes.
     let mut framer = Framer::default();
     framer.push(&vec![0x00; MAX_FRAMER_BUF + 1]);
     assert!(framer.next().is_none());
@@ -98,6 +102,47 @@ fn stun_strict_framing_fingerprint_integrity_and_overflow_checks() {
     assert!(framer.next().is_none());
     framer.push(&[0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00]); // bad magic cookie
     assert!(framer.next().is_none());
+    framer.push(&[0x50, 0x00, 0x00, 0x04, 1, 2, 3, 4]); // reserved channel 0x5000 > 0x4FFF
+    assert!(framer.next().is_none());
+}
+
+#[test]
+fn check_integrity_rejects_trailing_smuggling_and_agent_oversized_ufrag_no_panic() {
+    let key = b"integrity-test-secret-key";
+    let base = Message::request(method::BINDING, [0x11; 12]).encode(Some(key), false);
+    assert!(stun::check_integrity(&base, key));
+
+    // P1 #4a: Second MESSAGE-INTEGRITY after valid first MESSAGE-INTEGRITY must fail check_integrity.
+    let mut second_mi = base.clone();
+    second_mi.extend_from_slice(&attr::MESSAGE_INTEGRITY.to_be_bytes());
+    second_mi.extend_from_slice(&20u16.to_be_bytes());
+    second_mi.extend_from_slice(&[0u8; 20]);
+    let l = (second_mi.len() - stun::HEADER) as u16;
+    second_mi[2..4].copy_from_slice(&l.to_be_bytes());
+    assert!(!stun::check_integrity(&second_mi, key));
+
+    // P1 #4b: Non-final FINGERPRINT after valid MESSAGE-INTEGRITY must fail check_integrity.
+    let mut non_final_fp = Message::request(method::BINDING, [0x11; 12]).encode(Some(key), true);
+    non_final_fp.extend_from_slice(&[0x80, 0x22, 0x00, 0x00]); // SOFTWARE after FINGERPRINT
+    let l = (non_final_fp.len() - stun::HEADER) as u16;
+    non_final_fp[2..4].copy_from_slice(&l.to_be_bytes());
+    assert!(!stun::check_integrity(&non_final_fp, key));
+
+    // P1 #4c: Truncated/malformed attribute framing after valid MESSAGE-INTEGRITY must fail check_integrity.
+    let mut trunc_tail = base.clone();
+    trunc_tail.extend_from_slice(&[0x80, 0x22, 0x00, 0x10]); // claims 16 bytes of value, 0 present
+    let l = (trunc_tail.len() - stun::HEADER) as u16;
+    trunc_tail[2..4].copy_from_slice(&l.to_be_bytes());
+    assert!(!stun::check_integrity(&trunc_tail, key));
+
+    // P0 #1: Oversized remote_ufrag (>65535 bytes) must NOT panic in Agent::check_request.
+    let mut ag = Agent::new(Config::new(true, [0x22; 32]));
+    ag.add_host(0, addr("10.0.0.1:5000"));
+    ag.set_remote_credentials(&"u".repeat(70_000), "valid-pwd-0123456789abcd");
+    ag.start(0);
+    assert!(ag.add_remote_candidate_line(1, "candidate:1 1 udp 100 10.0.0.2 6000 typ host"));
+    ag.handle_timeout(100);
+    assert!(ag.poll_transmit().is_none());
 }
 
 #[test]

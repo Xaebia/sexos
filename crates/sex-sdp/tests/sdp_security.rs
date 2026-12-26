@@ -171,6 +171,65 @@ fn typed_attrs_enforce_rfc_ranges_and_reject_control_bytes() {
 }
 
 #[test]
+fn extmap_mid_ice_credential_caps_and_plus_sign_rejection() {
+    // P0 #2: Extmap ID must be in 1..=255 (prevents u16 -> u8 truncation to 0 in sex-rtp).
+    assert!(Extmap::parse(Some("255 urn:ietf:params:rtp-hdrext:sdes:mid")).is_some());
+    assert!(Extmap::parse(Some("256 urn:ietf:params:rtp-hdrext:sdes:mid")).is_none());
+    assert!(Extmap::parse(Some("4096 urn:ietf:params:rtp-hdrext:sdes:mid")).is_none());
+
+    // P0 #1: ICE credentials capped at <= 256 bytes (RFC 8839 5.4).
+    let ok256 = "a".repeat(256);
+    let bad257 = "a".repeat(257);
+    assert!(IceUfrag::parse(Some(&ok256)).is_some());
+    assert!(IceUfrag::parse(Some(&bad257)).is_none());
+    assert!(IcePwd::parse(Some(&ok256)).is_some());
+    assert!(IcePwd::parse(Some(&bad257)).is_none());
+    let base_m = format!("{}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n", minimal_sdp());
+    assert!(Session::parse(&format!("{base_m}a=ice-ufrag:{ok256}\r\na=ice-pwd:{ok256}\r\n")).is_ok());
+    assert!(Session::parse(&format!("{base_m}a=ice-ufrag:{bad257}\r\n")).is_err());
+    assert!(Session::parse(&format!("{base_m}a=ice-pwd:{bad257}\r\n")).is_err());
+
+    // P1 #3: Mid capped at <= 255 bytes (RFC 8285 two-byte RTP extension payload max).
+    let ok255 = "m".repeat(255);
+    assert!(Mid::parse(Some(&ok255)).is_some());
+    assert!(Mid::parse(Some(&ok256)).is_none());
+    assert!(Session::parse(&format!("{base_m}a=mid:{ok255}\r\n")).is_ok());
+    assert!(Session::parse(&format!("{base_m}a=mid:{ok256}\r\n")).is_err());
+    let mut manual = Media::new("audio", "UDP/TLS/RTP/SAVPF", &["111"]);
+    manual.attributes.push(Attribute::new("mid", Some(&ok256)));
+    assert_eq!(manual.mid(), None);
+
+    // P1 #6: Reject leading '+' in hex pairs and all unsigned SDP integers.
+    let mut plus_fp = String::from("sha-256 +a");
+    for _ in 1..32 { plus_fp.push_str(":01"); }
+    assert!(Fingerprint::parse(Some(&plus_fp)).is_none());
+    assert!(Session::parse("v=+0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n").is_err());
+    assert!(Session::parse("v=0\r\no=- +1 2 IN IP4 127.0.0.1\r\ns=-\r\n").is_err());
+    assert!(Session::parse(&format!("{}m=audio +9 UDP/TLS/RTP/SAVPF 111\r\n", minimal_sdp())).is_err());
+    assert!(Session::parse(&format!("{}b=AS:+100\r\n", minimal_sdp())).is_err());
+    assert!(Session::parse("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=+0 0\r\n").is_err());
+    let s_plus_pt = Session::parse(&format!("{}m=audio 9 UDP/TLS/RTP/SAVPF +111 96\r\n", minimal_sdp())).unwrap();
+    assert_eq!(s_plus_pt.media[0].payload_types(), vec![96]);
+    assert!(Rtpmap::parse(Some("+111 opus/48000/2")).is_none());
+    assert!(Rtpmap::parse(Some("111 opus/+48000/2")).is_none());
+    assert!(Rtpmap::parse(Some("111 opus/48000/+2")).is_none());
+    assert!(Fmtp::parse(Some("+111 minptime=10")).is_none());
+    assert!(RtcpFb::parse(Some("+96 nack")).is_none());
+    assert!(Extmap::parse(Some("+1 urn:ietf:params:rtp-hdrext:sdes:mid")).is_none());
+    assert!(SctpPort::parse(Some("+5000")).is_none());
+    assert!(MaxMessageSize::parse(Some("+262144")).is_none());
+    assert!(Ptime::parse(Some("+20")).is_none());
+    assert!(MaxPtime::parse(Some("+120")).is_none());
+    assert!(Ssrc::parse(Some("+1234 cname:abc")).is_none());
+    assert!(SsrcGroup::parse(Some("FID +1234 5678")).is_none());
+    assert!(Rtcp::parse(Some("+9 IN IP4 0.0.0.0")).is_none());
+    assert!(Candidate::parse_line("candidate:1 +1 udp 100 192.0.2.1 5000 typ host").is_none());
+    assert!(Candidate::parse_line("candidate:1 1 udp +100 192.0.2.1 5000 typ host").is_none());
+    assert!(Candidate::parse_line("candidate:1 1 udp 100 192.0.2.1 +5000 typ host").is_none());
+    assert!(Candidate::parse_line("candidate:1 1 udp 100 192.0.2.1 5000 typ srflx raddr 0.0.0.0 rport +0").is_none());
+}
+
+#[test]
 fn hostile_sdp_fuzz_sweep_zero_panics() {
     let mut state = 0xd1b5_4a32_d192_ed03u64;
     let mut next_u64 = || {

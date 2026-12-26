@@ -304,8 +304,10 @@ impl Agent {
             let tid = self.rng.transaction();
             let mut m = Message::request(method::BINDING, tid);
             if let Some(sw) = self.software { m.add_str(attr::SOFTWARE, sw); }
-            let raw = m.encode(None, true);
-            self.out.push_back(Transmit { route: Route::Udp { from: h, to: s }, data: raw.clone() });
+            let Ok(raw) = m.try_encode(None, true) else { continue };
+            if self.out.len() < MAX_OUT_QUEUE {
+                self.out.push_back(Transmit { route: Route::Udp { from: h, to: s }, data: raw.clone() });
+            }
             self.gathers.push(Gather { server: s, base: h, tid, raw, sent: now, rto: GATHER_RTO, tries: 1, done: false });
         }
     }
@@ -543,8 +545,9 @@ impl Agent {
         let mut r = m.reply(false);
         r.add_error(code, reason);
         let key = self.local_pwd.clone();
-        let bytes = r.encode(if sign { Some(key.as_bytes()) } else { None }, true);
-        self.send_from(li, to, bytes);
+        if let Ok(bytes) = r.try_encode(if sign { Some(key.as_bytes()) } else { None }, true) {
+            self.send_from(li, to, bytes);
+        }
     }
 
     fn handle_request(&mut self, now: u64, li: usize, from: SocketAddr, raw: &[u8], m: &Message) {
@@ -562,8 +565,10 @@ impl Agent {
             r.add_error(code::UNKNOWN_ATTRIBUTE, "Unknown Attribute");
             let v: Vec<u8> = unknown.iter().flat_map(|t| t.to_be_bytes()).collect();
             r.add(attr::UNKNOWN_ATTRIBUTES, &v);
-            let bytes = r.encode(Some(self.local_pwd.clone().as_bytes()), true);
-            return self.send_from(li, from, bytes);
+            if let Ok(bytes) = r.try_encode(Some(self.local_pwd.clone().as_bytes()), true) {
+                self.send_from(li, from, bytes);
+            }
+            return;
         }
         if m.has(attr::ICE_CONTROLLING) && m.has(attr::ICE_CONTROLLED) {
             return self.reply_error(li, from, m, code::BAD_REQUEST, "Bad Request", true);
@@ -578,8 +583,9 @@ impl Agent {
         }
         let mut r = m.reply(true);
         r.add_xor_address(attr::XOR_MAPPED_ADDRESS, from);
-        let bytes = r.encode(Some(self.local_pwd.clone().as_bytes()), true);
-        self.send_from(li, from, bytes);
+        if let Ok(bytes) = r.try_encode(Some(self.local_pwd.clone().as_bytes()), true) {
+            self.send_from(li, from, bytes);
+        }
 
         // The sender is a remote candidate; one not signalled yet is peer-reflexive.
         if !is_valid_candidate_addr(from) { return; }
@@ -699,7 +705,7 @@ impl Agent {
         } else {
             m.add_u64(attr::ICE_CONTROLLED, self.tie_breaker);
         }
-        (tid, m.encode(Some(rp.as_bytes()), true))
+        (tid, m.try_encode(Some(rp.as_bytes()), true).unwrap_or_default())
     }
 
     fn start_check(&mut self, now: u64, pi: usize, nominate: bool) {

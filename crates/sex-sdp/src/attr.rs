@@ -19,8 +19,14 @@ fn strip_ctrl(s: &str) -> String {
     }
     s.chars().filter(|&c| c != '\0' && c != '\r' && c != '\n').collect()
 }
+fn parse_uint<T: core::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
 fn parse_pt(s: &str) -> Option<u8> {
-    let pt: u8 = s.parse().ok()?;
+    let pt: u8 = parse_uint(s)?;
     (pt <= 127).then_some(pt)
 }
 
@@ -34,7 +40,7 @@ pub trait Attr: Sized {
 }
 
 macro_rules! text_attr {
-    ($(#[$m:meta])* $t:ident, $name:literal) => {
+    ($(#[$m:meta])* $t:ident, $name:literal, $max_len:expr) => {
         $(#[$m])*
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub struct $t(pub String);
@@ -44,18 +50,18 @@ macro_rules! text_attr {
                 let raw = v?;
                 if !no_ctrl(raw) { return None; }
                 let trimmed = raw.trim();
-                is_token(trimmed).then(|| $t(trimmed.into()))
+                (is_token(trimmed) && trimmed.len() <= $max_len).then(|| $t(trimmed.into()))
             }
             fn value(&self) -> Option<String> { Some(self.0.clone()) }
         }
     };
 }
-text_attr!(/// `a=mid:0`.
-    Mid, "mid");
-text_attr!(/// `a=ice-ufrag:`.
-    IceUfrag, "ice-ufrag");
-text_attr!(/// `a=ice-pwd:`.
-    IcePwd, "ice-pwd");
+text_attr!(/// `a=mid:0` (RFC 8285 caps two-byte RTP header extension payloads at 255 bytes).
+    Mid, "mid", 255);
+text_attr!(/// `a=ice-ufrag:` (RFC 8839 §5.4 caps at 256 characters).
+    IceUfrag, "ice-ufrag", 256);
+text_attr!(/// `a=ice-pwd:` (RFC 8839 §5.4 caps at 256 characters).
+    IcePwd, "ice-pwd", 256);
 
 macro_rules! num_attr {
     ($(#[$m:meta])* $t:ident, $ty:ty, $name:literal) => {
@@ -67,7 +73,7 @@ macro_rules! num_attr {
             fn parse(v: Option<&str>) -> Option<Self> {
                 let raw = v?;
                 if !no_ctrl(raw) { return None; }
-                raw.trim().parse().ok().map($t)
+                parse_uint(raw.trim()).map($t)
             }
             fn value(&self) -> Option<String> { Some(self.0.to_string()) }
         }
@@ -142,7 +148,9 @@ impl Attr for Fingerprint {
         if w.next().is_some() { return None; }
         let mut bytes = Vec::new();
         for pair in hex.split(':') {
-            if pair.len() != 2 || bytes.len() >= 64 { return None; }
+            if pair.len() != 2 || !pair.bytes().all(|b| b.is_ascii_hexdigit()) || bytes.len() >= 64 {
+                return None;
+            }
             bytes.push(u8::from_str_radix(pair, 16).ok()?);
         }
         if bytes.is_empty() { return None; }
@@ -213,11 +221,11 @@ impl Attr for Rtpmap {
         let mut p = rest.trim().split('/');
         let encoding = p.next()?;
         if !is_token(encoding) { return None; }
-        let clock: u32 = p.next()?.parse().ok()?;
+        let clock: u32 = parse_uint(p.next()?)?;
         if clock == 0 { return None; }
         let channels = match p.next() {
             Some(c) => {
-                let ch: u16 = c.parse().ok()?;
+                let ch: u16 = parse_uint(c)?;
                 if ch == 0 { return None; }
                 Some(ch)
             }
@@ -283,8 +291,8 @@ impl Attr for Extmap {
         let mut w = checked_words(v)?;
         let head = w.next()?;
         let (id, direction) = match head.split_once('/') { Some((i, d)) => (i, Some(Direction::from_name(d)?)), None => (head, None) };
-        let id: u16 = id.parse().ok()?;
-        if id == 0 { return None; }
+        let id: u16 = parse_uint(id)?;
+        if id == 0 || id > 255 { return None; }
         let uri = w.next()?.into();
         let rest: Vec<&str> = w.collect();
         Some(Extmap { id, direction, uri, attributes: if rest.is_empty() { None } else { Some(rest.join(" ")) } })
@@ -310,7 +318,7 @@ impl Attr for Ssrc {
         let rest = rest.trim_start();
         let (attribute, value) = match rest.split_once(':') { Some((a, b)) => (a, Some(b)), None => (rest, None) };
         if !is_token(attribute) { return None; }
-        Some(Ssrc { ssrc: id.parse().ok()?, attribute: attribute.into(), value: value.map(Into::into) })
+        Some(Ssrc { ssrc: parse_uint(id)?, attribute: attribute.into(), value: value.map(Into::into) })
     }
     fn value(&self) -> Option<String> {
         Some(match &self.value { Some(v) => format!("{} {}:{}", self.ssrc, self.attribute, v), None => format!("{} {}", self.ssrc, self.attribute) })
@@ -325,7 +333,7 @@ impl Attr for SsrcGroup {
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
         let semantics = w.next()?.into();
-        let ssrcs = w.map(|s| s.parse().ok()).collect::<Option<Vec<u32>>>()?;
+        let ssrcs = w.map(parse_uint).collect::<Option<Vec<u32>>>()?;
         if ssrcs.is_empty() { return None; }
         Some(SsrcGroup { semantics, ssrcs })
     }
@@ -439,7 +447,7 @@ impl Attr for Rtcp {
         if !no_ctrl(raw) { return None; }
         let v = raw.trim();
         let (port, rest) = v.split_once(' ').unwrap_or((v, ""));
-        Some(Rtcp { port: port.parse().ok()?, address: if rest.is_empty() { None } else { Some(rest.into()) } })
+        Some(Rtcp { port: parse_uint(port)?, address: if rest.is_empty() { None } else { Some(rest.into()) } })
     }
     fn value(&self) -> Option<String> {
         Some(match &self.address { Some(a) => format!("{} {}", self.port, a), None => self.port.to_string() })
@@ -514,13 +522,13 @@ impl Attr for Candidate {
         let w: Vec<&str> = checked_words(v)?.collect();
         if w.len() < 8 || w[6] != "typ" || (w.len() - 8) % 2 != 0 { return None; }
         if w[0].is_empty() || w[0].len() > 32 { return None; }
-        let component: u16 = w[1].parse().ok()?;
+        let component: u16 = parse_uint(w[1])?;
         if component == 0 || component > 256 { return None; }
-        let priority: u32 = w[3].parse().ok()?;
+        let priority: u32 = parse_uint(w[3])?;
         if priority == 0 { return None; }
         let mut c = Candidate {
             foundation: w[0].into(), component, transport: w[2].to_ascii_lowercase(),
-            priority, address: w[4].into(), port: w[5].parse().ok()?,
+            priority, address: w[4].into(), port: parse_uint(w[5])?,
             kind: CandidateType::from_str(w[7])?, related: None, tcptype: None, extensions: Vec::new(),
         };
         let mut raddr = None;
@@ -533,7 +541,7 @@ impl Attr for Candidate {
                 }
                 "rport" => {
                     let addr = raddr.take()?;
-                    let p = w[i + 1].parse().ok()?;
+                    let p = parse_uint(w[i + 1])?;
                     c.related = Some((addr.into(), p));
                 }
                 "tcptype" => {
