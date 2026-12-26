@@ -32,6 +32,16 @@ const fn shared_rows() -> usize {
 /// before it had an arena, whose spans join at `claim_regions`.
 struct Row { spans: Vec<u64>, owned: Vec<(u64, u64)>, boot: Vec<PrivatePage> }
 static POOL: Mutex<[Row; ROWS]> = Mutex::new([const { Row { spans: Vec::new(), owned: Vec::new(), boot: Vec::new() } }; ROWS]);
+/// Acquire `POOL` safely under `IF=0`: pump pending TLB shootdowns in the pre-acquire
+/// spin loop so a holder waiting on a shootdown (e.g. `views::close`) never deadlocks
+/// with a contending core. Never call `smp::tlb::service()` while holding the guard.
+fn lock_pool() -> spin::MutexGuard<'static, [Row; ROWS]> {
+    loop {
+        if let Some(held) = POOL.try_lock() { return held; }
+        crate::smp::tlb::service();
+        core::hint::spin_loop();
+    }
+}
 
 /// By target: the row's view, 1 + its place among the shared rows, or 0.
 static VIEW_OF: [u8; 256] = view_table();
@@ -64,7 +74,7 @@ fn note(row: &mut Row, view: usize, va: u64) -> bool {
 /// `f` on the row's pool entry; a span it opened reaches cores via lazy view epoch.
 fn with_row(target: u32, f: impl FnOnce(&mut Row, usize) -> bool) {
     let Some(view) = view_of(target) else { return };
-    let flush = f(&mut POOL.lock()[view - 1], view);
+    let flush = f(&mut lock_pool()[view - 1], view);
     if flush { crate::views::flush_open(view); }
 }
 /// At BOOT: the row's arena, which no one else maps into.
@@ -76,7 +86,7 @@ pub fn arena(target: u32, base: u64, bytes: u64) {
 /// view at once if views exist (BOOT reserves successors after `claim_regions`).
 pub fn boot_pages(target: u32, pages: &[PrivatePage]) {
     let Some(view) = view_of(target) else { return };
-    let mut pool = POOL.lock();
+    let mut pool = lock_pool();
     pool[view - 1].boot.extend_from_slice(pages);
     if crate::views::ready() && claim_boot(&mut pool, view) != 0 { drop(pool); crate::views::flush_open(view); }
 }
@@ -108,7 +118,7 @@ fn boot_span_alone(pool: &[Row], me: usize, span: u64) -> bool {
 /// closed everywhere but in its own view.
 pub fn claim_regions() {
     views::init();
-    let mut pool = POOL.lock();
+    let mut pool = lock_pool();
     for (target, view) in INCARNATIONS.iter().filter_map(|r| view_of(r.target).map(|v| (r.target, v))) {
         let pd = crate::ipc::DOMAIN_REGISTRY.get(target).expect("PROGRAM_POOL_DOMAIN");
         let (mut pages, mut owned) = (0, Vec::new());
