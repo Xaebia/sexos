@@ -85,8 +85,8 @@ impl Outbox {
         let mut out = String::from("# Valentine outbox 1\n");
         for q in &self.items {
             let state = match &q.state { State::Refused(_) => "refused", _ => "waiting" };
-            let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-            out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", q.id, q.account, q.from, q.rcpt.join(","), clean(&q.subject), q.tries, state, clean(&q.last_error)));
+            let clean = |s: &str| s.replace(['\t', '\n', '\r', '\0'], " ");
+            out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", clean(&q.id), clean(&q.account), clean(&q.from), clean(&q.rcpt.join(",")), clean(&q.subject), q.tries, state, clean(&q.last_error)));
         }
         out
     }
