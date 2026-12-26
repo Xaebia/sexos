@@ -14,7 +14,7 @@
 //! `hw fernbank` finds them): `[fpkit.start]`, `[fpkit.nvk]`, `[fpkit.stage]`,
 //! `[fpkit.ready]` (with `ray_query=` and `water_rt=`), `[fpkit.frame]` (first four, then every 30th),
 //! `[fpkit.closed] frames=N`; `[fpkit.alive]` every 5 s from a watch thread
-//! (stage, frames, heap asked for); `[fpkit.late]` compares the age of the mouse sample
+//! (stage, frames, heap asked for); `[fpkit.load]` at frame 60 (what the start did, and when); `[fpkit.late]` compares the age of the mouse sample
 //! a frame began with and of the one the GPU took last (`--late-test`: without a mouse,
 //! `--env FP_LATE_LOOK=0`: late look off); on failure `[fpkit.panic]`, `[fpkit.oom]`,
 //! `[fpkit.novulkan]` or `[fpkit.error]`.
@@ -36,6 +36,26 @@ use std::time::{Duration, Instant};
 /// One serial line, tagged so `hw fernbank` finds it.
 fn log(line: &str) {
     sex_std::record(&format!("{line} app=fernbank"));
+}
+
+/// How fast this core is right now: 40 pieces of 100,000 steps that each wait for the one
+/// before (one core cycle a step), timed in TSC cycles. The quickest piece gives the clock,
+/// the sum over the quickest says how much of the time others had this core. Takes a
+/// millisecond or two, so it is only asked for with `--env FP_GPU_TIMES=1`.
+fn core_speed() -> String {
+    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let core_at = |i: u32| sex_pdx::mesh_stats::core(i).map_or(0, |c| c.running);
+    let (mut best, mut worst, all) = (u64::MAX, 0, tsc());
+    for _ in 0..40 {
+        let from = tsc();
+        // SAFETY: only counts down a register.
+        unsafe { core::arch::asm!("2:", "dec {n}", "jnz 2b", n = inout(reg) 100_000u64 => _, options(nomem, nostack)) };
+        let took = tsc() - from;
+        (best, worst) = (best.min(took), worst.max(took));
+    }
+    let all = tsc() - all;
+    let busy: Vec<String> = (0..16).map(|i| core_at(i).to_string()).collect();
+    format!("[fpkit.core] best={best} worst={worst} all={all} cores={}", busy.join(","))
 }
 
 /// Where the run is, for the watch thread: an index into `STAGES`.
@@ -151,6 +171,7 @@ fn main() {
     let mut frames_limit: Option<u64> = None;
     let mut fixed_dt: Option<f64> = None;
     let mut no_copy = false;
+    let mut pause = Duration::ZERO;
     let mut fullscreen = false;
     let mut late_test = false;
     let mut it = std::env::args().skip(1);
@@ -168,6 +189,9 @@ fn main() {
             // `--fixed-dt S`: step the game by S seconds a frame instead of wall time
             // (0 = render only, no simulation ticks; 0.008333 = one 120 Hz tick).
             "--fixed-dt" => fixed_dt = it.next().and_then(|v| v.parse().ok()),
+            // `--pause-ms N`: do nothing for N ms before every frame. If the GPU works meanwhile,
+            // `wait_ms` in [fpkit.time] falls by as much.
+            "--pause-ms" => pause = Duration::from_millis(it.next().and_then(|v| v.parse().ok()).unwrap_or(0)),
             // Still render, submit and wait, but don't copy the pixels out (black screen).
             "--no-readback-copy" => no_copy = true,
             // `--env KEY=VALUE` (repeatable): set an engine switch for this run, e.g.
@@ -177,18 +201,33 @@ fn main() {
             "--env" => {
                 if let Some((k, v)) = it.next().as_deref().and_then(|kv| kv.split_once('=')) {
                     unsafe { std::env::set_var(k, v) };
+                    // Mesa's C code reads its own table (NVK_DEBUG), not Rust std's.
+                    if let (Ok(k), Ok(v)) = (std::ffi::CString::new(k), std::ffi::CString::new(v)) {
+                        unsafe { sex_libc::setenv(k.as_ptr(), v.as_ptr(), 1) };
+                    }
                     log(&format!("[fpkit.env] {k}={v}"));
                 }
             }
             _ => args.push(a),
         }
     }
+    // What takes long to build (cliffs, cave, clusters) is kept in this program's own folder.
+    if std::env::var_os("FP_CACHE_DIR").is_none() {
+        // SAFETY: still single-threaded here.
+        unsafe { std::env::set_var("FP_CACHE_DIR", "cache") };
+    }
+    if std::env::var_os("WGPU_PIPELINE_FILE").is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("WGPU_PIPELINE_FILE", "cache/pipelines.bin") };
+    }
     sex_std::name_window(b"Fernbank Island");
     log(&format!("[fpkit.start] args={:?} frames_limit={frames_limit:?}", args));
     // A panic aborts (panic = "abort") with its message only in the console:
     // put it on the serial record too.
     std::panic::set_hook(Box::new(|info| {
-        log(&format!("[fpkit.panic] stage={} {info}", STAGES[STAGE.load(Relaxed)]));
+        // on one line: `hw fpkit` shows only the line with the tag
+        let why = info.to_string().replace('\n', " ");
+        log(&format!("[fpkit.panic] stage={} {why}", STAGES[STAGE.load(Relaxed)]));
     }));
     // A watch thread, so a long load or a hang still says where it is.
     let started = Instant::now();
@@ -197,6 +236,39 @@ fn main() {
         log(&format!("[fpkit.alive] stage={} frames={} heap_mb={} t={}s",
             STAGES[STAGE.load(Relaxed)], FRAMES.load(Relaxed), HEAP_BYTES.load(Relaxed) >> 20,
             started.elapsed().as_secs()));
+    });
+
+    // A second one that looks often: when the picture stands still, it says which step the
+    // frame is in and what every core runs. `late_ms` is how long this thread itself was
+    // kept waiting beyond its sleep.
+    let _ = std::thread::Builder::new().name("fpkit-freeze".into()).spawn(|| {
+        use foreplay_showcase::steps;
+        let mut seen = (0, (0, 0));
+        let mut since = Instant::now();
+        let mut said = 0u32;
+        loop {
+            let asleep = Instant::now();
+            std::thread::sleep(Duration::from_millis(50));
+            let late_ms = asleep.elapsed().as_millis().saturating_sub(50);
+            let now = (FRAMES.load(Relaxed), steps::parts());
+            if now != seen || now.0 == 0 {
+                if said > 0 {
+                    log(&format!("[fpkit.freeze] over n={} after {}ms", now.0, since.elapsed().as_millis()));
+                }
+                (seen, since, said) = (now, Instant::now(), 0);
+                continue;
+            }
+            let still = since.elapsed().as_millis() as u32;
+            if still >= 300 << said && said < 5 {
+                said += 1;
+                let cores: Vec<String> = (0..32)
+                    .map_while(sex_pdx::mesh_stats::core)
+                    .map(|c| c.running.to_string())
+                    .collect();
+                log(&format!("[fpkit.freeze] n={} still={still}ms step={} parts={:?} late_ms={late_ms} cores={}",
+                    now.0, steps::now(), now.1, cores.join(",")));
+            }
+        }
     });
 
     if cfg!(not(feature = "nvk")) {
@@ -303,6 +375,9 @@ fn main() {
         let (fw, fh) = session.size();
         // Where the frame goes: game step + render + readback (session.frame), copy
         // into the window page (blit), hand the page to the compositor (show).
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
         let t0 = Instant::now();
         let t_before = session.time();
         session.frame(fixed_dt.unwrap_or(dt));
@@ -319,7 +394,7 @@ fn main() {
         }
         n += 1;
         FRAMES.store(n, Relaxed);
-        if n <= 4 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
+        if n <= 4 || dt > 0.5 || n % 30 == 0 || (n <= 120 && n % 10 == 0) {
             let ticks = ((session.time() - t_before) * 120.0).round() as u32;
             log(&format!(
                 "[fpkit.frame] n={n} t={:.2} {:.1}ms ticks={ticks} session_ms={:.1} blit_ms={:.1} show_ms={:.1} events_ms={events_ms:.1} audio_ms={audio_ms:.1}",
@@ -332,6 +407,20 @@ fn main() {
             // the renderer's split, on its own line (long lines get cut in the log)
             log(&format!("[fpkit.time] n={n} {}", session.timing()));
             log(&format!("[fpkit.gpu] n={n} {}", session.gpu_times()));
+            if std::env::var_os("FP_GPU_TIMES").is_some() {
+                log(&format!("{} n={n}", core_speed()));
+            }
+        }
+        // memory on the card by name; making the list takes a moment
+        if n % 240 == 0 {
+            log(&format!("[fpkit.vram] n={n} {}", session.gpu_memory(12)));
+        }
+        // the log may have rolled past the start by now, so what it did comes again here, and later
+        // what the game builds while it runs
+        if n >= 60 && n % 60 == 0 {
+            for line in foreplay_showcase::load_log::take().iter().filter(|l| !l.contains("[riviera]")) {
+                log(&format!("[fpkit.load] {line}"));
+            }
         }
         let ta = Instant::now();
         if let Some(s) = sound.as_mut() {

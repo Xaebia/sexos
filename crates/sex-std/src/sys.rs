@@ -511,10 +511,24 @@ pub(crate) mod watch {
 static THREADS: Mutex<Vec<(Tid, sex_app::thread::JoinHandle)>> = Mutex::new(Vec::new());
 static NEXT_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
+/// How long a new thread waits for a free worker, and how often it looks.
+const FULL_WAIT_MS: u64 = 20_000;
+const FULL_STEP_MS: u64 = 2;
+
 #[no_mangle]
 pub extern "C" fn sys_spawn2(func: extern "C" fn(usize), arg: usize, _prio: u8, stack_size: usize, _core: isize) -> Tid {
-    let job = move || func(arg);
-    match sex_app::thread::spawn_with_stack(stack_size.max(64 * 1024), job) {
+    let stack = stack_size.max(64 * 1024);
+    let mut started = sex_app::thread::spawn_with_stack(stack, move || func(arg));
+    // A run has MAX_WORKERS workers at once. A burst of short threads (one per picture to
+    // decode, say) goes over that for a moment; std would panic, so wait for one to end.
+    // Not forever: threads that all wait for each other never end.
+    let mut waited = 0;
+    while waited < FULL_WAIT_MS && matches!(started, Err(sex_app::thread::Error::Refused(sex_pdx::program_threads::FULL))) {
+        std::thread::sleep(core::time::Duration::from_millis(FULL_STEP_MS));
+        waited += FULL_STEP_MS;
+        started = sex_app::thread::spawn_with_stack(stack, move || func(arg));
+    }
+    match started {
         Ok(handle) => {
             let tid = NEXT_TID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
             let mut all = THREADS.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,7 +540,10 @@ pub extern "C" fn sys_spawn2(func: extern "C" fn(usize), arg: usize, _prio: u8, 
             all.push((tid, handle));
             tid
         }
-        Err(_) => 0,
+        Err(e) => {
+            sex_pdx::serial_record!("[std.thread.refused] error={:?} waited_ms={} stack={}", e, waited, stack);
+            0
+        }
     }
 }
 #[no_mangle]
