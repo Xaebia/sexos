@@ -126,6 +126,8 @@ pub struct Client {
     kex: Option<Kex>,
     strict: bool,
     first_kex: bool,
+    /// Packets the server has sent, for strict KEX's "KEXINIT comes first".
+    received: u64,
     user: String,
     auth: Vec<Auth>,
     run: Option<Run>,
@@ -144,6 +146,23 @@ pub struct Client {
 }
 
 fn hash(parts: &[&[u8]]) -> [u8; 32] { let mut h = Sha256::new(); for p in parts { h.update(p); } h.finalize().into() }
+/// Whether message `kind` may arrive now, as far as key exchange goes. `exchange` is the
+/// peer's own KEX message (30 from a client, 31 from a server).
+///
+/// Until the peer's first NEWKEYS its packets are neither encrypted nor authenticated
+/// (`clear`), so anyone on the path can write them: only the transport's own messages
+/// count, never a login or channel message. Once the new keys are `agreed`, NEWKEYS is
+/// all that is left of the exchange. Strict KEX (the Terrapin fix) also refuses IGNORE,
+/// UNIMPLEMENTED and DEBUG while in the clear.
+fn allowed_during_kex(kind: u8, exchange: u8, clear: bool, agreed: bool, strict: bool) -> bool {
+    match kind {
+        1 | 21 => true,
+        2..=4 => !(clear && strict),
+        _ if agreed => false,
+        _ if clear => kind == 20 || kind == exchange,
+        _ => true,
+    }
+}
 fn pick(ours: &[&'static str], theirs: &str) -> Option<&'static str> { ours.iter().copied().find(|a| theirs.split(',').any(|t| t == *a)) }
 
 impl Client {
@@ -152,7 +171,7 @@ impl Client {
     pub fn new(user: &str, auth: Vec<Auth>, run: Option<Run>, rng: alloc::boxed::Box<dyn FnMut(&mut [u8])>) -> Self {
         let mut c = Self {
             stage: Stage::Version, out: Vec::new(), input: Vec::new(), events: VecDeque::new(), server_version: Vec::new(),
-            send_keys: None, recv_keys: None, pending_send: None, pending_recv: None, session_id: None, kex: None, strict: false, first_kex: true,
+            send_keys: None, recv_keys: None, pending_send: None, pending_recv: None, session_id: None, kex: None, strict: false, first_kex: true, received: 0,
             user: user.into(), auth, run, rng, remote_channel: 0, our_window: WINDOW, their_window: 0, their_max: 0, held: Vec::new(), eof_sent: false, eof_wanted: false, host_key_ok: None, last_pty_size: None,
         };
         c.out.extend_from_slice(VERSION);
@@ -199,6 +218,7 @@ impl Client {
 
     /// Takes bytes from the server.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if self.host_key_ok == Some(false) { return Err(Error::HostKeyRejected); }
         self.input.extend_from_slice(bytes);
         if self.stage == Stage::Version {
             // Lines before the version line are allowed (RFC 4253 section 4.2).
@@ -245,8 +265,16 @@ impl Client {
 
     fn handle(&mut self, p: &[u8]) -> Result<(), Error> {
         let kind = *p.first().ok_or(Error::Protocol)?;
-        // Strict KEX (Terrapin): nothing but KEX messages during the first exchange.
-        if self.strict && self.session_id.is_none() && !matches!(kind, 20 | 21 | 31 | 1) { return Err(Error::Protocol); }
+        self.received += 1;
+        if !allowed_during_kex(kind, 31, self.recv_keys.is_none(), self.pending_recv.is_some(), self.strict) { return Err(Error::Protocol); }
+        // Login answers belong to the login, channel messages to an open channel.
+        let in_place = match kind {
+            6 | 51..=53 => self.stage == Stage::Auth,
+            91 | 92 => self.stage == Stage::Open,
+            93..=100 => matches!(self.stage, Stage::Session | Stage::Done),
+            _ => true,
+        };
+        if !in_place { return Err(Error::Protocol); }
         let mut r = Reader::new(&p[1..]);
         match kind {
             1 => { let code = r.u32()?; return Err(Error::Disconnected(code)); }
@@ -329,6 +357,7 @@ impl Client {
     }
 
     fn server_kexinit(&mut self, p: &[u8]) -> Result<(), Error> {
+        if self.kex.as_ref().is_some_and(|k| !k.theirs.is_empty()) { return Err(Error::Protocol); }
         // A KEXINIT after login is the server renewing keys: answer with ours.
         if self.kex.is_none() { self.send_kexinit(); }
         // Message number and 16-byte cookie first; a shorter KEXINIT is malformed.
@@ -343,7 +372,11 @@ impl Client {
         let method = pick(KEX, kex).and_then(hybrid::Method::from_name).ok_or(Error::NoAlgorithm)?;
         let host_alg = pick(HOST_KEYS, hosts).ok_or(Error::NoAlgorithm)?;
         let cipher = pick(CIPHERS, c2s).filter(|c| s2c.split(',').any(|s| s == *c)).ok_or(Error::NoAlgorithm)?;
-        if self.first_kex && kex.split(',').any(|k| k == "kex-strict-s-v00@openssh.com") { self.strict = true; }
+        if self.first_kex && kex.split(',').any(|k| k == "kex-strict-s-v00@openssh.com") {
+            // Strict KEX: anything slipped in before the KEXINIT ends the connection.
+            if self.received != 1 { return Err(Error::Protocol); }
+            self.strict = true;
+        }
         let (secret, q_c) = hybrid::client_init(method, &mut *self.rng)?;
         let k = self.kex.as_mut().ok_or(Error::Protocol)?;
         k.theirs = p.to_vec();

@@ -248,7 +248,13 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
             w::CTL_SLEEP => {
                 sleep(aml, light, value == 1, amd.as_mut());
                 if let Some(a) = asus.as_mut() { a.sleep(aml, value == 1); }
+                // The firmware may drop the fan boosts across sleep: write them again.
+                if let Some(a) = awcc.as_mut() { a.rewrite(); }
             }
+            w::CTL_FANS => match (awcc.as_mut(), sex_laptop::awcc::Fans::from_u8(value)) {
+                (Some(a), Some(m)) => a.set_fans(aml, m, "desktop"),
+                (_, m) => serial_println!("[sexacpi.awcc.fans] value={} known={} supported={}", value, m.is_some() as u8, awcc.is_some() as u8),
+            },
             // The kernel already set the CPU's preference; the fans follow here.
             w::CTL_CHARGE => match (charge.as_mut(), asus.as_mut()) {
                 (Some(c), _) => c.set(aml, value),

@@ -14,7 +14,9 @@ sexos = ["dep:sex-app", "dep:sex-satin-v3"]
 
 [dependencies]
 sex-satin = { path = "../sex-satin" }
-sex-app = { path = "../sex-app", optional = true }
+# Without its #[global_allocator]: the program says which heap it has. A std program
+# brings its own, and two heaps would hand out the same memory.
+sex-app = { path = "../sex-app", default-features = false, optional = true }
 sex-satin-v3 = { path = "../sex-satin-v3", optional = true }
 
 [dev-dependencies]

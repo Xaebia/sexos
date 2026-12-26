@@ -132,6 +132,23 @@ impl<'a> Tiff<'a> {
             Some(ifd)
         })
     }
+
+    /// Visits every IFD in the main chain, its SubIFDs (up to 8 per IFD), and
+    /// nested SubIFDs (up to 4 per SubIFD), loop-safe.
+    pub fn walk_ifds(&self, mut f: impl FnMut(Ifd<'a>)) {
+        const SUB_IFDS: u16 = 0x014a;
+        for ifd in self.chain() {
+            f(ifd);
+            for i in 0..8 {
+                let Some(sub) = ifd.sub(SUB_IFDS, i) else { break };
+                f(sub);
+                for j in 0..4 {
+                    let Some(subsub) = sub.sub(SUB_IFDS, j) else { break };
+                    f(subsub);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

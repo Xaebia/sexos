@@ -28,7 +28,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::f64::consts::{FRAC_PI_2, PI, TAU};
+use core::f64::consts::{FRAC_PI_2, TAU};
 
 /// Maximum `<use>` instantiation nesting depth before lowering refuses with an error.
 pub const MAX_USE_DEPTH: usize = 16;
@@ -56,55 +56,34 @@ fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
 #[inline]
 fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
 #[inline]
-fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
-
-#[inline]
-fn floor_f64(x: f64) -> f64 {
-    let i = x as i64 as f64;
-    if x < i { i - 1.0 } else { i }
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v > lo) {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
 }
 
 #[inline]
-fn floor_f32(x: f32) -> f32 { floor_f64(x as f64) as f32 }
+fn floor_f64(x: f64) -> f64 { libm::floor(x) }
 
 #[inline]
-fn round_u8(x: f32) -> u8 { (clamp_f32(x, 0.0, 255.0) + 0.5) as u8 }
-
-/// Pure `no_std` IEEE-754 `f64` square root via bit-level initial guess + Newton-Raphson.
-fn sqrt_f64(x: f64) -> f64 {
-    if x <= 0.0 || !x.is_finite() {
-        return if x == 0.0 { 0.0 } else { f64::NAN };
-    }
-    let guess_bits = (x.to_bits() >> 1) + (0x3ff0_0000_0000_0000_u64 >> 1);
-    let mut y = f64::from_bits(guess_bits);
-    for _ in 0..6 {
-        y = 0.5 * (y + x / y);
-    }
-    y
-}
+fn floor_f32(x: f32) -> f32 { libm::floorf(x) }
 
 #[inline]
-fn sqrt_f32(x: f32) -> f32 { sqrt_f64(x as f64) as f32 }
+fn sqrt_f64(x: f64) -> f64 { libm::sqrt(x) }
 
-/// Pure `no_std` `sin`/`cos` in `f64` using range reduction to `[-PI/2, PI/2]` and
-/// Horner-form Taylor polynomials (error < 1e-12).
+#[inline]
+fn sqrt_f32(x: f32) -> f32 { libm::sqrtf(x) }
+
+#[inline]
 fn sin_cos_f64(angle: f64) -> (f64, f64) {
     if !angle.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    let mut x = angle - floor_f64((angle + PI) / TAU) * TAU;
-    let mut cos_sign = 1.0;
-    if x > FRAC_PI_2 {
-        x = PI - x;
-        cos_sign = -1.0;
-    } else if x < -FRAC_PI_2 {
-        x = -PI - x;
-        cos_sign = -1.0;
-    }
-    let x2 = x * x;
-    let s = x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0 * (1.0 - x2 / 156.0))))));
-    let c = cos_sign * (1.0 - x2 / 2.0 * (1.0 - x2 / 12.0 * (1.0 - x2 / 30.0 * (1.0 - x2 / 56.0 * (1.0 - x2 / 90.0 * (1.0 - x2 / 132.0))))));
-    (s, c)
+    libm::sincos(angle)
 }
 
 #[inline]
@@ -114,42 +93,13 @@ fn sin_cos_f32(angle: f32) -> (f32, f32) {
 }
 
 #[inline]
-fn tan_f64(angle: f64) -> f64 {
-    let (s, c) = sin_cos_f64(angle);
-    s / c
-}
-
-/// Pure `no_std` `atan(z)` for `|z| <= 1` using half-angle reduction and Taylor series.
-fn atan_unit_f64(z: f64) -> f64 {
-    let u = z / (1.0 + sqrt_f64(1.0 + z * z));
-    let u2 = u * u;
-    let (mut term, mut sum, mut denom) = (u, u, 1.0);
-    for _ in 0..10 {
-        term = -term * u2;
-        denom += 2.0;
-        sum += term / denom;
-    }
-    2.0 * sum
-}
-
-/// Pure `no_std` `atan2(y, x)` in `f64`.
-fn atan2_f64(y: f64, x: f64) -> f64 {
-    if x == 0.0 {
-        return if y > 0.0 { FRAC_PI_2 } else if y < 0.0 { -FRAC_PI_2 } else { 0.0 };
-    }
-    let (ax, ay) = (abs_f64(x), abs_f64(y));
-    let base = if ay <= ax { atan_unit_f64(ay / ax) } else { FRAC_PI_2 - atan_unit_f64(ax / ay) };
-    if x > 0.0 {
-        if y >= 0.0 { base } else { -base }
-    } else if y >= 0.0 {
-        PI - base
-    } else {
-        -(PI - base)
-    }
-}
+fn tan_f64(angle: f64) -> f64 { libm::tan(angle) }
 
 #[inline]
-fn atan2_f32(y: f32, x: f32) -> f32 { atan2_f64(y as f64, x as f64) as f32 }
+fn atan2_f64(y: f64, x: f64) -> f64 { libm::atan2(y, x) }
+
+#[inline]
+fn atan2_f32(y: f32, x: f32) -> f32 { libm::atan2f(y, x) }
 
 // ===========================================================================
 // Errors
@@ -508,15 +458,23 @@ impl Path2D {
         if abs_f64(sweep) < 1e-12 {
             sweep = 0.0;
         } else if counterclockwise {
-            if sweep <= -TAU { sweep = -TAU; } else {
-                while sweep >= 0.0 { sweep -= TAU; }
-                if sweep < -TAU { sweep = -TAU; }
+            if sweep <= -TAU {
+                sweep = -TAU;
+            } else if sweep >= 0.0 {
+                // O(1) modular reduction into [-TAU, 0) to avoid infinite loops on huge angles.
+                sweep = (sweep - floor_f64(sweep / TAU) * TAU) - TAU;
+                if sweep >= 0.0 || sweep < -TAU {
+                    sweep = -TAU;
+                }
             }
         } else if sweep >= TAU {
             sweep = TAU;
-        } else {
-            while sweep <= 0.0 { sweep += TAU; }
-            if sweep > TAU { sweep = TAU; }
+        } else if sweep <= 0.0 {
+            // O(1) modular reduction into (0, TAU] to avoid infinite loops on huge angles.
+            sweep = sweep - floor_f64(sweep / TAU) * TAU;
+            if sweep <= 0.0 || sweep > TAU {
+                sweep = TAU;
+            }
         }
 
         let (sx, sy) = pt(start_angle as f64);
@@ -693,10 +651,12 @@ impl Path2D {
                 }
                 PathOp::BezierCurveTo { cp1x, cp1y, cp2x, cp2y, x, y } => {
                     include(x, y);
-                    for t in cubic_extrema_1d(cur.0, cp1x, cp2x, x) {
+                    let (x_roots, x_len) = cubic_extrema_1d(cur.0, cp1x, cp2x, x);
+                    for &t in &x_roots[..x_len] {
                         include(eval_cubic_1d(cur.0, cp1x, cp2x, x, t), eval_cubic_1d(cur.1, cp1y, cp2y, y, t));
                     }
-                    for t in cubic_extrema_1d(cur.1, cp1y, cp2y, y) {
+                    let (y_roots, y_len) = cubic_extrema_1d(cur.1, cp1y, cp2y, y);
+                    for &t in &y_roots[..y_len] {
                         include(eval_cubic_1d(cur.0, cp1x, cp2x, x, t), eval_cubic_1d(cur.1, cp1y, cp2y, y, t));
                     }
                     cur = (x, y);
@@ -774,30 +734,41 @@ fn quad_extrema_1d(p0: f32, p1: f32, p2: f32) -> Option<f32> {
     if t > 0.0 && t < 1.0 { Some(t) } else { None }
 }
 
-fn cubic_extrema_1d(p0: f32, p1: f32, p2: f32, p3: f32) -> Vec<f32> {
-    let mut roots = Vec::new();
+fn cubic_extrema_1d(p0: f32, p1: f32, p2: f32, p3: f32) -> ([f32; 2], usize) {
+    let mut roots = [0.0f32; 2];
+    let mut len = 0usize;
     let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3;
     let b = 2.0 * (p0 - 2.0 * p1 + p2);
     let c = p1 - p0;
     if abs_f32(a) < 1e-12 {
         if abs_f32(b) > 1e-12 {
             let t = -c / b;
-            if t > 0.0 && t < 1.0 { roots.push(t); }
+            if t > 0.0 && t < 1.0 {
+                roots[0] = t;
+                len = 1;
+            }
         }
-        return roots;
+        return (roots, len);
     }
     let disc = b * b - 4.0 * a * c;
-    if disc < 0.0 { return roots; }
+    if disc < 0.0 { return (roots, 0); }
     let sd = sqrt_f32(disc);
     let (t1, t2) = ((-b - sd) / (2.0 * a), (-b + sd) / (2.0 * a));
-    if t1 > 0.0 && t1 < 1.0 { roots.push(t1); }
-    if t2 > 0.0 && t2 < 1.0 && abs_f32(t2 - t1) > 1e-7 { roots.push(t2); }
-    roots
+    if t1 > 0.0 && t1 < 1.0 {
+        roots[len] = t1;
+        len += 1;
+    }
+    if t2 > 0.0 && t2 < 1.0 && abs_f32(t2 - t1) > 1e-7 {
+        roots[len] = t2;
+        len += 1;
+    }
+    (roots, len)
 }
 
 fn flatten_quad_recursive(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), tol: f32, depth: u8, out: &mut Vec<(f32, f32)>) {
     let (dx, dy) = (0.5 * (p0.0 + p2.0) - p1.0, 0.5 * (p0.1 + p2.1) - p1.1);
-    if 0.25 * (dx * dx + dy * dy) <= tol * tol || depth >= MAX_FLATTEN_DEPTH {
+    let err = 0.25 * (dx * dx + dy * dy);
+    if !err.is_finite() || err <= tol * tol || depth >= MAX_FLATTEN_DEPTH {
         out.push(p2);
         return;
     }
@@ -814,7 +785,16 @@ fn flatten_cubic_recursive(
 ) {
     let (ux, uy) = (3.0 * p1.0 - 2.0 * p0.0 - p3.0, 3.0 * p1.1 - 2.0 * p0.1 - p3.1);
     let (vx, vy) = (3.0 * p2.0 - 2.0 * p3.0 - p0.0, 3.0 * p2.1 - 2.0 * p3.1 - p0.1);
-    if max_f32(ux * ux, vx * vx) + max_f32(uy * uy, vy * vy) <= 16.0 * tol * tol || depth >= MAX_FLATTEN_DEPTH {
+    let (ux2, uy2, vx2, vy2) = (ux * ux, uy * uy, vx * vx, vy * vy);
+    let err = max_f32(ux2, vx2) + max_f32(uy2, vy2);
+    if !ux2.is_finite()
+        || !uy2.is_finite()
+        || !vx2.is_finite()
+        || !vy2.is_finite()
+        || !err.is_finite()
+        || err <= 16.0 * tol * tol
+        || depth >= MAX_FLATTEN_DEPTH
+    {
         out.push(p3);
         return;
     }
@@ -850,14 +830,15 @@ impl Rgba {
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self { Self::new(r, g, b, 255) }
 
     /// Linearly interpolates each RGBA channel between `self` (`t = 0.0`) and `other` (`t = 1.0`).
+    #[inline]
     pub fn lerp(self, other: Rgba, t: f32) -> Rgba {
         let k = clamp_f32(t, 0.0, 1.0);
         let inv = 1.0 - k;
         Rgba {
-            r: round_u8(self.r as f32 * inv + other.r as f32 * k),
-            g: round_u8(self.g as f32 * inv + other.g as f32 * k),
-            b: round_u8(self.b as f32 * inv + other.b as f32 * k),
-            a: round_u8(self.a as f32 * inv + other.a as f32 * k),
+            r: (self.r as f32 * inv + other.r as f32 * k + 0.5) as u8,
+            g: (self.g as f32 * inv + other.g as f32 * k + 0.5) as u8,
+            b: (self.b as f32 * inv + other.b as f32 * k + 0.5) as u8,
+            a: (self.a as f32 * inv + other.a as f32 * k + 0.5) as u8,
         }
     }
 }
@@ -874,6 +855,8 @@ impl ColorStop {
         if !offset.is_finite() || !(0.0..=1.0).contains(&offset) {
             return Err(CanvasError::InvalidColorStopOffset(offset));
         }
+        // Normalize `-0.0` to `+0.0` so `<=` and `f32::total_cmp` always agree.
+        let offset = if offset == 0.0 { 0.0 } else { offset };
         Ok(Self { offset, color })
     }
 }
@@ -887,38 +870,161 @@ pub enum GradientSpread {
     Reflect,
 }
 
-/// Evaluates gradient [`ColorStop`]s at parameter `t` with clamping/spread and linear RGBA lerp.
-pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread) -> Rgba {
-    if stops.is_empty() { return Rgba::TRANSPARENT; }
-    if stops.len() == 1 { return stops[0].color; }
-
-    let u = if !t.is_finite() {
-        0.0
-    } else {
-        match spread {
-            GradientSpread::Pad => clamp_f32(t, 0.0, 1.0),
-            GradientSpread::Repeat => clamp_f32(t - floor_f32(t), 0.0, 1.0),
-            GradientSpread::Reflect => {
-                let p = t - 2.0 * floor_f32(t * 0.5);
-                clamp_f32(if p <= 1.0 { p } else { 2.0 - p }, 0.0, 1.0)
-            }
+#[inline]
+fn spread_t(t: f32, spread: GradientSpread) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    match spread {
+        GradientSpread::Pad => clamp_f32(t, 0.0, 1.0),
+        GradientSpread::Repeat => clamp_f32(t - floor_f32(t), 0.0, 1.0),
+        GradientSpread::Reflect => {
+            let p = t - 2.0 * floor_f32(t * 0.5);
+            clamp_f32(if p <= 1.0 { p } else { 2.0 - p }, 0.0, 1.0)
         }
-    };
+    }
+}
 
-    let mut sorted: Vec<ColorStop> = stops.to_vec();
-    sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
-    if u <= sorted[0].offset { return sorted[0].color; }
+#[inline]
+fn eval_stop_pair(s0: ColorStop, s1: ColorStop, u: f32) -> Rgba {
+    let span = s1.offset - s0.offset;
+    if span <= 1e-7 {
+        s1.color
+    } else {
+        s0.color.lerp(s1.color, (u - s0.offset) / span)
+    }
+}
+
+#[inline]
+fn eval_sorted_slice(sorted: &[ColorStop], u: f32) -> Rgba {
+    if u <= sorted[0].offset {
+        return sorted[0].color;
+    }
     let last = sorted[sorted.len() - 1];
-    if u >= last.offset { return last.color; }
-
+    if u >= last.offset {
+        return last.color;
+    }
     for pair in sorted.windows(2) {
         let (s0, s1) = (pair[0], pair[1]);
         if u >= s0.offset && u <= s1.offset {
-            let span = s1.offset - s0.offset;
-            return if span <= 1e-7 { s1.color } else { s0.color.lerp(s1.color, (u - s0.offset) / span) };
+            return eval_stop_pair(s0, s1, u);
         }
     }
     last.color
+}
+
+/// Cold defensive fallback when a caller passes unsorted or non-finite stops.
+/// Uses a stack buffer for `<= 32` stops so even unsorted small gradients stay
+/// zero-allocation.
+#[cold]
+fn sample_unsorted_stops(stops: &[ColorStop], u: f32) -> Rgba {
+    const STACK_CAP: usize = 32;
+    if stops.len() <= STACK_CAP {
+        let mut buf = [ColorStop { offset: 0.0, color: Rgba::TRANSPARENT }; STACK_CAP];
+        let slice = &mut buf[..stops.len()];
+        slice.copy_from_slice(stops);
+        slice.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        return eval_sorted_slice(slice, u);
+    }
+    let mut sorted: Vec<ColorStop> = stops.to_vec();
+    sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    eval_sorted_slice(&sorted, u)
+}
+
+/// Evaluates gradient [`ColorStop`]s at parameter `t` with clamping/spread and linear RGBA lerp.
+///
+/// Operates directly over `&[ColorStop]` with zero per-sample heap allocations
+/// when `stops` is already sorted (the invariant maintained by `add_color_stop`),
+/// and defensively handles unsorted slices with exact parity.
+#[inline]
+pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread) -> Rgba {
+    let len = stops.len();
+    if len == 0 { return Rgba::TRANSPARENT; }
+    if len == 1 { return stops[0].color; }
+
+    let u = spread_t(t, spread);
+
+    if len == 2 {
+        let (a, b) = (stops[0], stops[1]);
+        let (s0, s1) = if a.offset < b.offset
+            || (a.offset == b.offset
+                && !(a.offset == 0.0 && a.offset.is_sign_positive() && b.offset.is_sign_negative()))
+        {
+            (a, b)
+        } else if b.offset <= a.offset {
+            (b, a)
+        } else {
+            return sample_unsorted_stops(stops, u);
+        };
+        if u <= s0.offset { return s0.color; }
+        if u >= s1.offset { return s1.color; }
+        return eval_stop_pair(s0, s1, u);
+    }
+
+    // Single-pass branchless scan: if endpoints are finite and `prev <= cur`
+    // (agreeing with `total_cmp` on `-0.0` vs `+0.0`) holds at every step,
+    // every intermediate stop is finite and sorted, and `lo` tracks the last
+    // stop strictly below `u`.
+    let first = stops[0];
+    let last = stops[len - 1];
+    if !first.offset.is_finite() || !last.offset.is_finite() {
+        return sample_unsorted_stops(stops, u);
+    }
+    let mut prev = first.offset;
+    let mut lo: usize = 0;
+    for (i, stop) in stops.iter().enumerate().skip(1) {
+        let cur = stop.offset;
+        if !(prev <= cur)
+            || (prev == 0.0 && cur == 0.0 && prev.is_sign_positive() && cur.is_sign_negative())
+        {
+            return sample_unsorted_stops(stops, u);
+        }
+        if cur < u {
+            lo = i;
+        }
+        prev = cur;
+    }
+
+    if u <= first.offset { return first.color; }
+    if u >= last.offset { return last.color; }
+    eval_stop_pair(stops[lo], stops[lo + 1], u)
+}
+
+/// Pre-baked 256-entry gradient lookup table for O(1) per-pixel sampling in
+/// hot rasterization loops (eliminates stop scanning and division per pixel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GradientLut256 {
+    entries: [Rgba; 256],
+    spread: GradientSpread,
+}
+
+impl GradientLut256 {
+    /// Bakes `stops` into a 256-entry LUT (exact at stop boundaries / `k/255`).
+    pub fn from_stops(stops: &[ColorStop], spread: GradientSpread) -> Self {
+        let mut entries = [Rgba::TRANSPARENT; 256];
+        if stops.is_empty() {
+            return Self { entries, spread };
+        }
+        if stops.len() == 1 {
+            entries.fill(stops[0].color);
+            return Self { entries, spread };
+        }
+        let mut sorted: Vec<ColorStop> = stops.to_vec();
+        sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        for (i, slot) in entries.iter_mut().enumerate() {
+            let u = (i as f32) * (1.0 / 255.0);
+            *slot = eval_sorted_slice(&sorted, u);
+        }
+        Self { entries, spread }
+    }
+
+    /// Samples the pre-baked LUT in O(1) time (single array lookup).
+    #[inline]
+    pub fn sample(&self, t: f32) -> Rgba {
+        let u = spread_t(t, self.spread);
+        let idx = ((u * 255.0 + 0.5) as usize).min(255);
+        self.entries[idx]
+    }
 }
 
 /// Linear gradient paint from `(x0, y0)` to `(x1, y1)`.
@@ -938,11 +1044,15 @@ impl LinearGradient {
         self.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
         Ok(())
     }
+    #[inline]
     pub fn sample_gradient(&self, t: f32) -> Rgba { sample_gradient_stops(&self.stops, t, self.spread) }
+    /// Pre-bakes this gradient's stops into a 256-entry O(1) lookup table.
+    pub fn bake_lut(&self) -> GradientLut256 { GradientLut256::from_stops(&self.stops, self.spread) }
+    #[inline]
     pub fn sample_at(&self, x: f32, y: f32) -> Rgba {
         let (dx, dy) = (self.x1 - self.x0, self.y1 - self.y0);
         let len_sq = dx * dx + dy * dy;
-        if len_sq <= 1e-12 { return self.sample_gradient(0.0); }
+        if !len_sq.is_finite() || len_sq <= 1e-12 { return self.sample_gradient(0.0); }
         self.sample_gradient(((x - self.x0) * dx + (y - self.y0) * dy) / len_sq)
     }
 }
@@ -967,11 +1077,15 @@ impl RadialGradient {
         self.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
         Ok(())
     }
+    #[inline]
     pub fn sample_gradient(&self, t: f32) -> Rgba { sample_gradient_stops(&self.stops, t, self.spread) }
+    /// Pre-bakes this gradient's stops into a 256-entry O(1) lookup table.
+    pub fn bake_lut(&self) -> GradientLut256 { GradientLut256::from_stops(&self.stops, self.spread) }
+    #[inline]
     pub fn sample_at(&self, x: f32, y: f32) -> Rgba {
         let dist = sqrt_f32((x - self.x1) * (x - self.x1) + (y - self.y1) * (y - self.y1));
         let span = self.r1 - self.r0;
-        if abs_f32(span) <= 1e-12 {
+        if !span.is_finite() || abs_f32(span) <= 1e-12 {
             return self.sample_gradient(if dist <= self.r0 { 0.0 } else { 1.0 });
         }
         self.sample_gradient((dist - self.r0) / span)
@@ -995,7 +1109,11 @@ impl ConicGradient {
         self.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
         Ok(())
     }
+    #[inline]
     pub fn sample_gradient(&self, t: f32) -> Rgba { sample_gradient_stops(&self.stops, t, self.spread) }
+    /// Pre-bakes this gradient's stops into a 256-entry O(1) lookup table.
+    pub fn bake_lut(&self) -> GradientLut256 { GradientLut256::from_stops(&self.stops, self.spread) }
+    #[inline]
     pub fn sample_at(&self, x: f32, y: f32) -> Rgba {
         let angle = atan2_f32(y - self.cy, x - self.cx) - self.start_angle;
         let tau = TAU as f32;
@@ -1237,8 +1355,8 @@ pub struct Canvas2dContext {
 impl Canvas2dContext {
     pub fn new(width: f32, height: f32) -> Self {
         Self {
-            width: max_f32(0.0, width),
-            height: max_f32(0.0, height),
+            width: if width.is_finite() && width > 0.0 { width } else { 0.0 },
+            height: if height.is_finite() && height > 0.0 { height } else { 0.0 },
             state: Canvas2dState::default(),
             stack: Vec::new(),
             commands: Vec::new(),
@@ -1533,10 +1651,19 @@ impl Svg2Document {
 
     /// Computes the `viewBox` -> `(width, height)` viewport affine transform matrix.
     pub fn viewbox_transform(&self) -> Transform2D {
-        let Some(vb) = self.view_box.filter(|v| v.width > 0.0 && v.height > 0.0) else {
+        let Some(vb) = self.view_box.filter(|v| {
+            v.min_x.is_finite()
+                && v.min_y.is_finite()
+                && v.width.is_finite()
+                && v.height.is_finite()
+                && v.width > 0.0
+                && v.height > 0.0
+        }) else {
             return Transform2D::identity();
         };
-        if self.width <= 0.0 || self.height <= 0.0 { return Transform2D::identity(); }
+        if !self.width.is_finite() || !self.height.is_finite() || self.width <= 0.0 || self.height <= 0.0 {
+            return Transform2D::identity();
+        }
         let (sx, sy) = (self.width / vb.width, self.height / vb.height);
         match self.preserve_aspect_ratio {
             PreserveAspectRatio::None => {

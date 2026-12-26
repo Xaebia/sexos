@@ -195,6 +195,26 @@ pub fn parse_entry_head(b: &[u8]) -> Result<(usize, u64), Error> {
     Ok((n, size))
 }
 
+/// Constant-time equality comparison for 32-byte digests.
+#[inline]
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// Checks whether `key` is present in `trusted` without early exit on match.
+#[inline]
+pub(crate) fn ct_contains_key(trusted: &[[u8; 32]], key: &[u8; 32]) -> bool {
+    let mut found = 0u8;
+    for candidate in trusted {
+        found |= u8::from(ct_eq_32(candidate, key));
+    }
+    core::hint::black_box(found) != 0
+}
+
 /// The signature check, fed the file in order: everything before the trailer, then the trailer.
 pub struct Verifier(Sha256);
 impl Default for Verifier { fn default() -> Self { Self::new() } }
@@ -209,7 +229,7 @@ impl Verifier {
         let sig: [u8; 64] = trailer[36..100].try_into().unwrap();
         let digest = self.0.finalize();
         ed25519_compact::PublicKey::new(key).verify(digest, &ed25519_compact::Signature::new(sig)).map_err(|_| Error::Signature)?;
-        if !trusted.contains(&key) { return Err(Error::Untrusted); }
+        if !ct_contains_key(trusted, &key) { return Err(Error::Untrusted); }
         Ok(key)
     }
 }
@@ -238,12 +258,12 @@ pub fn layout<E>(total: u64, mut read: impl FnMut(u64, &mut [u8]) -> Result<(), 
     let mut entries: Vec<Entry> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for _ in 0..count {
-        if at + ENTRY_HEAD as u64 > body { return Err(Ok(Error::Short)); }
+        if at.checked_add(ENTRY_HEAD as u64).is_none_or(|end| end > body) { return Err(Ok(Error::Short)); }
         let mut eh = [0u8; ENTRY_HEAD];
         read(at, &mut eh).map_err(Err)?;
         let (nlen, size) = parse_entry_head(&eh).map_err(Ok)?;
         at += ENTRY_HEAD as u64;
-        if at + nlen as u64 > body { return Err(Ok(Error::Short)); }
+        if at.checked_add(nlen as u64).is_none_or(|end| end > body) { return Err(Ok(Error::Short)); }
         let mut name = alloc::vec![0u8; nlen];
         read(at, &mut name).map_err(Err)?;
         at += nlen as u64;
@@ -274,8 +294,9 @@ pub fn verify(bytes: &[u8], trusted: &[[u8; 32]]) -> Result<(Layout, [u8; 32]), 
     if bytes.len() < HEAD + TRAILER { return Err(Error::Short); }
     let (body, trailer) = bytes.split_at(bytes.len() - TRAILER);
     let layout = layout::<()>(bytes.len() as u64, |off, buf| {
-        let s = off as usize;
-        buf.copy_from_slice(bytes.get(s..s + buf.len()).ok_or(())?);
+        let s = usize::try_from(off).map_err(|_| ())?;
+        let end = s.checked_add(buf.len()).ok_or(())?;
+        buf.copy_from_slice(bytes.get(s..end).ok_or(())?);
         Ok(())
     }).map_err(|e| e.unwrap_or(Error::Short))?;
     let mut v = Verifier::new();
@@ -287,6 +308,12 @@ pub fn verify(bytes: &[u8], trusted: &[[u8; 32]]) -> Result<(Layout, [u8; 32]), 
 /// Builds and signs a package. `files` are (entry name, bytes).
 pub fn build(manifest: &Manifest, files: &[(&str, &[u8])], seed: [u8; 32]) -> Result<Vec<u8>, Error> {
     let text = manifest.to_text();
+    if text.is_empty() || text.len() > MANIFEST_MAX {
+        return Err(Error::Manifest("The manifest is empty or over 4 KiB."));
+    }
+    if files.is_empty() || files.len() > ENTRIES_MAX as usize {
+        return Err(Error::Entry("A package holds 1 to 4096 files."));
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&(text.len() as u32).to_le_bytes());
@@ -294,6 +321,12 @@ pub fn build(manifest: &Manifest, files: &[(&str, &[u8])], seed: [u8; 32]) -> Re
     out.extend_from_slice(text.as_bytes());
     for (name, data) in files {
         target(name, manifest)?;
+        if name.is_empty() || name.len() > ENTRY_NAME_MAX + 5 {
+            return Err(Error::Entry("A file name in the package is empty or too long."));
+        }
+        if (data.len() as u64) > FILE_MAX {
+            return Err(Error::TooLarge);
+        }
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&(data.len() as u64).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
