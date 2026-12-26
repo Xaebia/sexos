@@ -27,6 +27,7 @@ mod fs_service;
 mod file_locks;
 mod versions;
 mod versions_plan;
+mod scrub_pace;
 pub mod page_cache;
 pub mod ipc_v2;
 mod organize;

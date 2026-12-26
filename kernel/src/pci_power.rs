@@ -69,14 +69,18 @@ fn map_ecam(devices: &[PciDevice]) -> usize {
 static REVIVED: spin::Mutex<alloc::vec::Vec<Bdf>> = spin::Mutex::new(alloc::vec::Vec::new());
 pub fn revived(d: &PciDevice) -> bool { d.ecam == 0 && REVIVED.lock().contains(&Bdf::new(d.bus, d.dev, d.func)) }
 
-/// BOOT, before the first bus walk: root ports whose link never came up
-/// (`sex_pcipm::revive`). Firmware gave such a device no addresses, so it gets them here.
+static STARTED: spin::Mutex<alloc::vec::Vec<revive::Started>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// BOOT, first of all: root ports whose link never came up train again
+/// (`sex_pcipm::revive`) while BOOT does other work.
+pub fn start_links() { STARTED.lock().extend((0..=255u8).filter_map(|i| revive::start(&mut Hw, Bdf::new(0, i >> 3, i & 7)))); }
+/// BOOT, before the first bus walk: waits for those links. Firmware gave such a device no
+/// addresses, so it gets them here.
 pub fn revive_links() {
     let t = crate::boot_cost::now();
     let claimed = |base: u64, size: u64| crate::MEMMAP_REQUEST.response().is_none_or(|m| m.entries().iter().any(|e| base < e.base + e.length && e.base < base + size));
-    for i in 0..=255u8 {
-        let port = Bdf::new(0, i >> 3, i & 7);
-        let Some(r) = revive::revive(&mut Hw, port) else { continue };
+    for started in STARTED.lock().drain(..) {
+        let port = started.port;
+        let Some(r) = revive::finish(&mut Hw, started) else { continue };
         let window = revive::free_window(&mut Hw, 0, 1 << 20, claimed);
         let id = Hw.read(r.child, 0);
         let placed = revive::place(&mut Hw, port, r.child, window);

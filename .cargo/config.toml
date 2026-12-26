@@ -1,6 +1,12 @@
 [target.x86_64-sex]
 rustflags = ["-C", "target-cpu=generic"]
 
+# Enable ARMv8 AES/PMULL backends on non-bare-metal AArch64 hosts (macOS/Linux);
+# aes 0.8.4 and polyval 0.6.2 runtime-detect via cpufeatures (sysctlbyname/getauxval)
+# and fall back to soft backends on CPUs without ARMv8 Crypto Extensions.
+[target.'cfg(all(target_arch = "aarch64", not(target_os = "none")))']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+
 [env]
 PKG_CONFIG_ALLOW_CROSS = "1"
 # C and C++ inside Rust programs (cc-rs in -sys crates, tree-sitter grammars...): the
