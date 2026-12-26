@@ -149,8 +149,8 @@ pub fn init(c: &mut impl Codec, variant: Variant, hp_pin: u8, hp: &mut HpInit, w
     match how {
         Init::Alc225 => alc225_init(c, variant, hp_pin, hp, wake),
         Init::Alc294 => {
-            if (!hp.done || wake == Wake::ResumeS4) && alc294_hp_init(c, hp_pin) {
-                hp.done = true;
+            if !hp.done || wake == Wake::ResumeS4 {
+                hp.done = alc294_hp_init(c, hp_pin);
             }
             default_init(c, hp_pin);
         }
@@ -177,9 +177,8 @@ fn alc225_init(c: &mut impl Codec, variant: Variant, hp_pin: u8, hp: &mut HpInit
     // carry (none of the four target chips' common quirks); skipped.
     if variant != Variant::Alc287 && variant != Variant::Alc245
         && (!hp.done || matches!(wake, Wake::ResumeS3 | Wake::ResumeS4))
-        && alc285_hp_init(c, hp_pin)
     {
-        hp.done = true;
+        hp.done = alc285_hp_init(c, hp_pin);
     }
     let hp_pin = if hp_pin == 0 { 0x21 } else { hp_pin };
     c.delay_ms(30);

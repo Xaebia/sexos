@@ -261,11 +261,16 @@ impl<B: Bus> Rt721<B> {
         Ok(v)
     }
     fn write(&mut self, m: Map, a: u32, v: u16) -> Result<(), Error> {
-        if !Self::volatile(m, a) { self.cache.put(m, a, v); }
         // Asleep: the value waits in the cache (a volatile one is dropped) and the
         // map is synced on resume.
-        if self.cache_only { self.cache_dirty[m as usize] = true; return Ok(()); }
-        self.hw_write(m, a, v)
+        if self.cache_only {
+            if !Self::volatile(m, a) { self.cache.put(m, a, v); }
+            self.cache_dirty[m as usize] = true;
+            return Ok(());
+        }
+        self.hw_write(m, a, v)?;
+        if !Self::volatile(m, a) { self.cache.put(m, a, v); }
+        Ok(())
     }
     /// `regmap_update_bits`: written only when the value changes.
     fn update(&mut self, m: Map, a: u32, mask: u16, v: u16) -> Result<(), Error> {

@@ -457,16 +457,22 @@ fn attach_failure_in_ucm_boot_does_not_return_false_ok_on_retry() {
         fn delay_us(&mut self, us: u32) { self.inner.delay_us(us); }
     }
 
-    let bus = FailOnceBus {
-        inner: Codec::new(0x10),
-        // Fail during ucm_boot (headset boost write).
-        fail_at: Some(ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_L)),
-    };
-    let mut rt = Rt721::new(bus, true);
-    assert_eq!(rt.attach(), Err(Error::Bus));
-    // Retry must actually complete ucm_boot instead of returning a false Ok(()).
-    rt.attach().unwrap();
-    assert_eq!(rt.bus.inner.get16(ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_L)), Some(0x0000));
+    for fail_addr in [
+        ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_L),
+        ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_R),
+    ] {
+        let bus = FailOnceBus {
+            inner: Codec::new(0x10),
+            // Fail during ucm_boot (headset boost write on CH_L or CH_R).
+            fail_at: Some(fail_addr),
+        };
+        let mut rt = Rt721::new(bus, true);
+        assert_eq!(rt.attach(), Err(Error::Bus));
+        // Retry must actually write hardware (cache must not be poisoned by the failed write).
+        rt.attach().unwrap();
+        assert_eq!(rt.bus.inner.get16(ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_L)), Some(0x0000));
+        assert_eq!(rt.bus.inner.get16(ctl(FUNC_JACK, ENT_PLATFORM_FU44, CTL_FU_CH_GAIN, CH_R)), Some(0x0000));
+    }
 }
 
 #[test]

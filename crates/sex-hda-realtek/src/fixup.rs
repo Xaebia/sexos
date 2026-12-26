@@ -334,7 +334,26 @@ impl Plan {
 
     /// Linux HDA_FIXUP_ACT_PROBE: fixup verbs and pin controls.
     pub fn apply_probe(&self, c: &mut impl Codec) {
-        for &(nid, v, p) in self.verbs() { c.write(nid, v as u32, p as u32); }
+        let mut coef_nids = [(0u8, false); 8];
+        let mut coef_count = 0usize;
+        for &(nid, v, p) in self.verbs() {
+            let v32 = v as u32;
+            if v32 == verb::SET_COEF_INDEX {
+                let ok = c.write_ok(nid, v32, p as u32);
+                if let Some(slot) = coef_nids[..coef_count].iter_mut().find(|s| s.0 == nid) {
+                    slot.1 = ok;
+                } else if coef_count < coef_nids.len() {
+                    coef_nids[coef_count] = (nid, ok);
+                    coef_count += 1;
+                }
+            } else if v32 == verb::SET_PROC_COEF {
+                if coef_nids[..coef_count].iter().find(|s| s.0 == nid).is_none_or(|s| s.1) {
+                    c.write(nid, v32, p as u32);
+                }
+            } else {
+                c.write(nid, v32, p as u32);
+            }
+        }
         for &(nid, ctl) in self.pinctls() { c.write(nid, verb::SET_PIN_WIDGET_CONTROL, ctl as u32); }
     }
 

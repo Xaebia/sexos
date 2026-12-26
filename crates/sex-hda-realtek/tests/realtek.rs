@@ -432,3 +432,48 @@ fn port_connectivity_not_connected_ignores_location_upper_bits() {
     let p = pick(&ids, &pins).unwrap();
     assert_eq!((p.fixup_name(), p.how), ("ALC269_FIXUP_DELL4_MIC_NO_PRESENCE", How::PinFallback));
 }
+
+#[test]
+fn apply_probe_skips_proc_coef_when_set_coef_index_fails() {
+    struct FailFirstIndex {
+        inner: Model,
+        failed_once: bool,
+    }
+    impl Codec for FailFirstIndex {
+        fn verb(&mut self, nid: u8, v: u32, p: u32) -> Option<u32> {
+            if v == verb::SET_COEF_INDEX && !self.failed_once {
+                self.failed_once = true;
+                self.inner.log.push((nid, v, p));
+                return None;
+            }
+            self.inner.verb(nid, v, p)
+        }
+        fn delay_ms(&mut self, ms: u32) { self.inner.delay_ms(ms); }
+    }
+
+    let id = fixup_id("ALC269_FIXUP_ASUS_N7601ZM");
+    let plan = Plan::new(Some(fixup::Pick { fixup: id, how: How::PciSsid, name: "test" }));
+    let mut m = FailFirstIndex { inner: Model::default(), failed_once: false };
+    m.inner.index.insert(0x20, 0x99);
+    m.inner.coefs.insert((0x20, 0x99), 0xbeef);
+    plan.apply_probe(&mut m);
+    // First SET_COEF_INDEX (0x62) failed, so 0xa007 must NOT clobber stale index 0x99;
+    // later SET_COEF_INDEX (0x10, 0x0f) succeeded, so their SET_PROC_COEF writes apply.
+    assert_eq!(m.inner.coefs[&(0x20, 0x99)], 0xbeef);
+    assert!(!m.inner.coefs.contains_key(&(0x20, 0x62)));
+    assert_eq!(m.inner.coefs[&(0x20, 0x10)], 0x8420);
+    assert_eq!(m.inner.coefs[&(0x20, 0x0f)], 0x7774);
+}
+
+#[test]
+fn failed_resume_depop_clears_hp_done() {
+    let mut hp225 = HpInit { done: true };
+    let mut dead225 = FaultCodec::dead(None);
+    chip::init(&mut dead225, Variant::Alc215, 0x21, &mut hp225, Wake::ResumeS3);
+    assert!(!hp225.done, "failed S3 resume depop must clear hp.done for Alc225");
+
+    let mut hp294 = HpInit { done: true };
+    let mut dead294 = FaultCodec::dead(Some(u32::MAX));
+    chip::init(&mut dead294, Variant::Alc294, 0x21, &mut hp294, Wake::ResumeS4);
+    assert!(!hp294.done, "failed S4 resume depop must clear hp.done for Alc294");
+}
