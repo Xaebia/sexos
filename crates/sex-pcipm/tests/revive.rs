@@ -191,3 +191,11 @@ fn a_drive_without_room_is_let_go() {
         assert_eq!(m.get(PORT, 0x04) & 7, 0);
     }
 }
+
+#[test]
+fn free_window_rejects_zero_and_non_power_of_two_sizes() {
+    let mut m = X17::new(4, SEEN);
+    assert_eq!(free_window(&mut m, 0, 0, |_, _| false), None);
+    assert_eq!(free_window(&mut m, 0, 3000, |_, _| false), None);
+    assert_eq!(free_window(&mut m, 0, 1u64 << 33, |_, _| false), None);
+}

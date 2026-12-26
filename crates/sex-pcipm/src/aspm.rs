@@ -13,7 +13,7 @@
 //!   latency messages are what keep L1.2 from hurting a busy device).
 //! * Order (PCIe 5.5.4, 7.8.3.3): L1 off while L1 substates change, substates on in
 //!   the upstream port first, then ASPM enables upstream first.
-use crate::{find_ext_cap, pcie, reg, update16, Bdf, Config};
+use crate::{find_ext_cap, pcie, pcie_has_v2, reg, update16, Bdf, Config};
 
 pub const L0S: u8 = 1 << 0;
 pub const L1: u8 = 1 << 1;
@@ -88,7 +88,7 @@ pub struct Link {
     l1_dw_ns: u32,
 }
 impl Link {
-    pub fn children(&self) -> &[Bdf] { &self.children[..self.count as usize] }
+    pub fn children(&self) -> &[Bdf] { &self.children[..(self.count as usize).min(MAX_CHILDREN)] }
     pub fn vendor(&self) -> u16 { self.id as u16 }
     pub fn device(&self) -> u16 { (self.id >> 16) as u16 }
 }
@@ -105,7 +105,7 @@ pub struct Report {
     pub dropped: u16,
 }
 impl Report {
-    pub fn iter(&self) -> impl Iterator<Item = &Link> { self.links[..self.count].iter().flatten() }
+    pub fn iter(&self) -> impl Iterator<Item = &Link> { self.links[..self.count.min(MAX_LINKS)].iter().flatten() }
 }
 
 /// States a device must never be given, by vendor/device id (and class for families).
@@ -132,7 +132,7 @@ fn l1_acceptable_ns(devcap: u32) -> u32 { match (devcap >> 9) & 7 { 7 => u32::MA
 
 /// T_POWER_ON in microseconds from a scale (2/10/100 us) and value.
 pub fn power_on_us(scale: u32, value: u32) -> u32 {
-    match scale { 0 => value * 2, 1 => value * 10, 2 => value * 100, _ => 0 }
+    match scale { 0 => value.saturating_mul(2), 1 => value.saturating_mul(10), 2 => value.saturating_mul(100), _ => 0 }
 }
 
 /// LTR_L1.2_THRESHOLD as (scale, value) for a time in microseconds.
@@ -151,11 +151,15 @@ pub fn encode_threshold(us: u32) -> (u32, u32) {
 /// (PCIe 5.5.3.3.1: T_POWER_OFF at most 2 us, T_L1.2 at least 4 us).
 pub fn l12_timing(port_cap: u32, child_cap: u32) -> (u32, u32, u32) {
     let common_mode = ((port_cap >> 8) & 0xFF).max((child_cap >> 8) & 0xFF);
-    let (ps, pv) = ((port_cap >> 16) & 3, (port_cap >> 19) & 0x1F);
-    let (cs, cv) = ((child_cap >> 16) & 3, (child_cap >> 19) & 0x1F);
+    let norm = |cap: u32| {
+        let (s, v) = ((cap >> 16) & 3, (cap >> 19) & 0x1F);
+        if s >= 3 { (0, 0) } else { (s, v) }
+    };
+    let (ps, pv) = norm(port_cap);
+    let (cs, cv) = norm(child_cap);
     let (scale, value) = if power_on_us(ps, pv) > power_on_us(cs, cv) { (ps, pv) } else { (cs, cv) };
     let power_on = power_on_us(scale, value);
-    let threshold = 2 + 4 + common_mode + power_on;
+    let threshold = 6u32.saturating_add(common_mode).saturating_add(power_on);
     let (ts, tv) = encode_threshold(threshold);
     (common_mode << 8 | tv << 16 | ts << 29, scale | value << 3, threshold)
 }
@@ -187,24 +191,33 @@ impl LtrPath {
 /// Turns LTR on in `f` if it supports it and `upstream_on` (always for a root port).
 fn ltr<C: Config + ?Sized>(c: &mut C, f: Bdf, upstream_on: bool, path: &mut LtrPath, r: &mut Report) {
     let Some((at, _)) = pcie(c, f) else { return };
-    if c.read(f, at + reg::EXP_DEVCAP2) & reg::DEVCAP2_LTR == 0 || !upstream_on { return; }
-    let (before, _) = update16(c, f, at + reg::EXP_DEVCTL2, 0, reg::DEVCTL2_LTR);
+    if !pcie_has_v2(c, f, at) { return; }
+    let devcap2 = c.read(f, at + reg::EXP_DEVCAP2);
+    if devcap2 == u32::MAX || devcap2 & reg::DEVCAP2_LTR == 0 || !upstream_on { return; }
+    let Some((before, _)) = update16(c, f, at + reg::EXP_DEVCTL2, 0, reg::DEVCTL2_LTR) else { return };
     if before & reg::DEVCTL2_LTR != 0 { r.ltr_already += 1 } else { r.ltr_enabled += 1 }
     path.add(f);
 }
 
 /// The bridge whose secondary bus is `bus` (the upstream bridge of anything on it).
 fn bridge_to(c: &mut impl Config, functions: &[Bdf], bus: u8) -> Option<Bdf> {
-    functions.iter().copied().find(|b| c.read(*b, reg::HEADER) >> 16 & 0x7F == 1 && (c.read(*b, reg::SECONDARY_BUS) >> 8) as u8 == bus)
+    functions.iter().copied().find(|b| {
+        let hdr = c.read(*b, reg::HEADER);
+        let sec = c.read(*b, reg::SECONDARY_BUS);
+        hdr != u32::MAX && sec != u32::MAX && (hdr >> 16) & 0x7F == 1 && (sec >> 8) as u8 == bus
+    })
 }
 
 /// Finds every link among `functions` (all of segment 0's functions, in bus order).
 pub fn discover<C: Config>(c: &mut C, functions: &[Bdf], r: &mut Report) {
     for &port in functions {
+        if r.links[..r.count.min(MAX_LINKS)].iter().flatten().any(|l| l.port == port) { continue; }
         let Some((port_exp, kind)) = pcie(c, port) else { continue };
         if kind != reg::TYPE_ROOT_PORT && kind != reg::TYPE_DOWNSTREAM { continue; }
-        if c.read(port, reg::HEADER) >> 16 & 0x7F != 1 { continue; }
-        let secondary = (c.read(port, reg::SECONDARY_BUS) >> 8) as u8;
+        let hdr = c.read(port, reg::HEADER);
+        let sec_reg = c.read(port, reg::SECONDARY_BUS);
+        if hdr == u32::MAX || sec_reg == u32::MAX || (hdr >> 16) & 0x7F != 1 { continue; }
+        let secondary = (sec_reg >> 8) as u8;
         if secondary == 0 || secondary <= port.bus { continue; }
         let mut link = Link {
             port, children: [Bdf::new(0, 0, 0); MAX_CHILDREN], count: 0, parent: None, id: 0, support: 0, capable: 0,
@@ -212,7 +225,8 @@ pub fn discover<C: Config>(c: &mut C, functions: &[Bdf], r: &mut Report) {
             port_l1ss: 0, child_l1ss: 0, l0s_up_ns: 0, l0s_dw_ns: 0, l1_up_ns: 0, l1_dw_ns: 0,
         };
         for &f in functions.iter().filter(|f| f.bus == secondary && f.dev == 0) {
-            if (link.count as usize) < MAX_CHILDREN { link.children[link.count as usize] = f; link.count += 1; }
+            let n = link.count as usize;
+            if n < MAX_CHILDREN && !link.children[..n].contains(&f) { link.children[n] = f; link.count += 1; }
         }
         if r.count >= MAX_LINKS { r.dropped += 1; continue; }
         r.links[r.count] = Some(link);
@@ -220,42 +234,62 @@ pub fn discover<C: Config>(c: &mut C, functions: &[Bdf], r: &mut Report) {
     }
     // Parents: a switch downstream port sits behind an upstream port that is the
     // child of another link.
-    for i in 0..r.count {
+    let count = r.count.min(MAX_LINKS);
+    for i in 0..count {
         let Some(l) = r.links[i] else { continue };
         let Some(up) = bridge_to(c, functions, l.port.bus) else { continue };
-        let parent = (0..r.count).find(|&j| r.links[j].is_some_and(|p| p.children().contains(&up)));
+        let parent = (0..count).find(|&j| j != i && r.links[j].is_some_and(|p| p.children().contains(&up)));
         if let Some(link) = r.links[i].as_mut() { link.parent = parent.map(|p| p as u8); }
     }
 }
 
 fn depth(r: &Report, i: usize) -> usize {
     let mut d = 0;
-    let mut at = r.links[i].and_then(|l| l.parent);
-    while let Some(p) = at { d += 1; if d > MAX_LINKS { break; } at = r.links[p as usize].and_then(|l| l.parent); }
+    let mut visited = if i < MAX_LINKS { 1u64 << i } else { 0 };
+    let mut at = r.links.get(i).and_then(|l| l.and_then(|l| l.parent));
+    while let Some(p) = at {
+        let idx = p as usize;
+        if idx >= MAX_LINKS || visited & (1u64 << idx) != 0 { break; }
+        visited |= 1u64 << idx;
+        d += 1;
+        at = r.links[idx].and_then(|l| l.parent);
+    }
     d
 }
 
 /// Reads each link's support, current state and latencies; marks links to leave alone.
 fn survey<C: Config>(c: &mut C, r: &mut Report, forbidden: bool) {
-    for i in 0..r.count {
+    for i in 0..r.count.min(MAX_LINKS) {
         let Some(mut l) = r.links[i] else { continue };
         if l.count == 0 { l.skip = Some(Skip::Empty); r.links[i] = Some(l); continue; }
         let port_cap = c.read(l.port, l.port_exp + reg::EXP_LNKCAP);
         let port_ctl = c.read(l.port, l.port_exp + reg::EXP_LNKCTL);
-        l.own[0] = (l.port, (port_ctl & 3) as u8);
         l.id = c.read(l.children[0], 0);
+        if port_cap == u32::MAX || port_ctl == u32::MAX || l.id == u32::MAX || l.id & 0xFFFF == 0xFFFF || l.id & 0xFFFF == 0 {
+            l.skip = Some(Skip::Empty);
+            r.links[i] = Some(l);
+            continue;
+        }
+        l.own[0] = (l.port, (port_ctl & 3) as u8);
         let mut support = ((port_cap >> 10) & 3) as u8;
         let mut clkpm_support = true;
         let mut clkpm_on = true;
         let mut children_aspm = 0xFFu8;
-        for k in 0..l.count as usize {
+        let mut dead = false;
+        for k in 0..l.children().len() {
             let f = l.children[k];
             let Some((at, kind)) = pcie(c, f) else { l.skip = Some(Skip::PciBridge); break };
             l.child_exp[k] = at;
             if kind == reg::TYPE_PCIE_TO_PCI { l.skip = Some(Skip::PciBridge); }
-            if c.read(f, at + reg::EXP_DEVCAP) & reg::DEVCAP_RBER == 0 && l.skip.is_none() { l.skip = Some(Skip::PreSpec11); }
+            let devcap = c.read(f, at + reg::EXP_DEVCAP);
             let cap = c.read(f, at + reg::EXP_LNKCAP);
             let ctl = c.read(f, at + reg::EXP_LNKCTL);
+            if devcap == u32::MAX || cap == u32::MAX || ctl == u32::MAX {
+                l.skip = Some(Skip::Empty);
+                dead = true;
+                break;
+            }
+            if devcap & reg::DEVCAP_RBER == 0 && l.skip.is_none() { l.skip = Some(Skip::PreSpec11); }
             support &= ((cap >> 10) & 3) as u8;
             clkpm_support &= cap & reg::LNKCAP_CLKPM != 0;
             clkpm_on &= ctl & reg::LNKCTL_CLKPM != 0;
@@ -266,22 +300,29 @@ fn survey<C: Config>(c: &mut C, r: &mut Report, forbidden: bool) {
                 l.l1_up_ns = l1_exit_ns(cap);
             }
         }
+        if dead { r.links[i] = Some(l); continue; }
         l.l0s_dw_ns = l0s_exit_ns(port_cap);
         l.l1_dw_ns = l1_exit_ns(port_cap);
         if clkpm_support { support |= CLKPM; }
         l.before = (port_ctl as u8 & 3) & children_aspm | if clkpm_on { CLKPM } else { 0 };
         // L1 substates: both ends, through ECAM.
         if let (Some(pa), Some(ca)) = (find_ext_cap(c, l.port, reg::EXT_L1SS), find_ext_cap(c, l.children[0], reg::EXT_L1SS)) {
-            let (pc, cc) = (c.read(l.port, pa + reg::L1SS_CAP), c.read(l.children[0], ca + reg::L1SS_CAP));
-            if pc & cc & reg::L1SS_CAP_SUBSTATES != 0 && support & L1 != 0 {
-                support |= l1ss_bits_from_ctl(pc & cc);
+            if pa <= 0xFF0 && ca <= 0xFF0 {
+                let (pc, cc) = (c.read(l.port, pa + reg::L1SS_CAP), c.read(l.children[0], ca + reg::L1SS_CAP));
+                let (pctl, cctl) = (c.read(l.port, pa + reg::L1SS_CTL1), c.read(l.children[0], ca + reg::L1SS_CTL1));
+                if pc != u32::MAX && cc != u32::MAX && pctl != u32::MAX && cctl != u32::MAX {
+                    if pc & cc & reg::L1SS_CAP_SUBSTATES != 0 && support & L1 != 0 {
+                        support |= l1ss_bits_from_ctl(pc & cc);
+                    }
+                    l.port_l1ss = pa;
+                    l.child_l1ss = ca;
+                    l.before |= l1ss_bits_from_ctl(pctl & cctl);
+                }
             }
-            l.port_l1ss = pa;
-            l.child_l1ss = ca;
-            l.before |= l1ss_bits_from_ctl(c.read(l.port, pa + reg::L1SS_CTL1) & c.read(l.children[0], ca + reg::L1SS_CTL1));
         }
         if forbidden { l.skip = Some(Skip::Forbidden); }
-        let class = c.read(l.children[0], 0x08) >> 8;
+        let class_reg = c.read(l.children[0], 0x08);
+        let class = if class_reg == u32::MAX { 0 } else { class_reg >> 8 };
         l.support = support;
         l.capable = support & !quirk(l.vendor(), l.device(), class);
         r.links[i] = Some(l);
@@ -290,26 +331,27 @@ fn survey<C: Config>(c: &mut C, r: &mut Report, forbidden: bool) {
 
 /// Removes states whose exit latency an endpoint below does not accept.
 fn check_latency<C: Config>(c: &mut C, r: &mut Report) {
-    for i in 0..r.count {
+    for i in 0..r.count.min(MAX_LINKS) {
         let Some(l) = r.links[i] else { continue };
-        for k in 0..l.count as usize {
+        for k in 0..l.children().len() {
             let f = l.children[k];
             let Some((at, kind)) = pcie(c, f) else { continue };
             if kind != reg::TYPE_ENDPOINT && kind != reg::TYPE_LEGACY_ENDPOINT { continue; }
             let devcap = c.read(f, at + reg::EXP_DEVCAP);
+            if devcap == u32::MAX { continue; }
             let (acc_l0s, acc_l1) = (l0s_acceptable_ns(devcap), l1_acceptable_ns(devcap));
             let mut switch_l1 = 0u32;
             let mut at_link = Some(i);
-            let mut hops = 0;
+            let mut visited = 0u64;
             while let Some(j) = at_link {
+                if j >= MAX_LINKS || visited & (1u64 << j) != 0 { break; }
+                visited |= 1u64 << j;
                 let Some(mut up) = r.links[j] else { break };
                 if up.l0s_up_ns > acc_l0s || up.l0s_dw_ns > acc_l0s { up.capable &= !L0S; }
                 if up.l1_up_ns.max(up.l1_dw_ns).saturating_add(switch_l1) > acc_l1 { up.capable &= !(L1 | L1SS); }
-                switch_l1 += 1_000;
+                switch_l1 = switch_l1.saturating_add(1_000);
                 r.links[j] = Some(up);
                 at_link = up.parent.map(|p| p as usize);
-                hops += 1;
-                if hops > MAX_LINKS { break; }
             }
         }
     }
@@ -320,34 +362,49 @@ fn apply<C: Config>(c: &mut C, l: &Link) -> u32 {
     let add = l.after & !l.before;
     if add == 0 { return 0; }
     let mut threshold = 0;
-    if add & L1SS != 0 && l.port_l1ss != 0 {
+    if add & L1SS != 0 && (0x100..=0xFF0).contains(&l.port_l1ss) && (0x100..=0xFF0).contains(&l.child_l1ss) {
         let (pa, ca, child) = (l.port_l1ss, l.child_l1ss, l.children[0]);
-        // ASPM L1 off (downstream first) while the substates change.
-        for k in 0..l.count as usize { update16(c, l.children[k], l.child_exp[k] + reg::EXP_LNKCTL, reg::LNKCTL_ASPM_L1, 0); }
-        update16(c, l.port, l.port_exp + reg::EXP_LNKCTL, reg::LNKCTL_ASPM_L1, 0);
-        if l.after & (ASPM_L1_2 | PCIPM_L1_2) != 0 {
-            let (ctl1, ctl2, us) = l12_timing(c.read(l.port, pa + reg::L1SS_CAP), c.read(child, ca + reg::L1SS_CAP));
-            threshold = us;
+        let (pcap, ccap) = (c.read(l.port, pa + reg::L1SS_CAP), c.read(child, ca + reg::L1SS_CAP));
+        if pcap != u32::MAX && ccap != u32::MAX {
+            // ASPM L1 off (downstream first) while the substates change.
+            for k in 0..l.children().len() {
+                if l.child_exp[k] != 0 {
+                    update16(c, l.children[k], l.child_exp[k] + reg::EXP_LNKCTL, reg::LNKCTL_ASPM_L1, 0);
+                }
+            }
+            update16(c, l.port, l.port_exp + reg::EXP_LNKCTL, reg::LNKCTL_ASPM_L1, 0);
+            if l.after & (ASPM_L1_2 | PCIPM_L1_2) != 0 {
+                let (ctl1, ctl2, us) = l12_timing(pcap, ccap);
+                threshold = us;
+                for (f, at) in [(l.port, pa), (child, ca)] {
+                    let v = c.read(f, at + reg::L1SS_CTL1);
+                    if v != u32::MAX { c.write(f, at + reg::L1SS_CTL1, v & !reg::L1SS_ENABLES); }
+                }
+                c.write(l.port, pa + reg::L1SS_CTL2, ctl2);
+                c.write(child, ca + reg::L1SS_CTL2, ctl2);
+                // Common mode restore time goes to the upstream port only; the threshold to both.
+                let v = c.read(l.port, pa + reg::L1SS_CTL1);
+                if v != u32::MAX {
+                    c.write(l.port, pa + reg::L1SS_CTL1, (v & !(reg::L1SS_CTL1_CM_RESTORE | reg::L1SS_CTL1_LTR_THRESHOLD)) | ctl1);
+                }
+                let v = c.read(child, ca + reg::L1SS_CTL1);
+                if v != u32::MAX {
+                    c.write(child, ca + reg::L1SS_CTL1, (v & !reg::L1SS_CTL1_LTR_THRESHOLD) | (ctl1 & reg::L1SS_CTL1_LTR_THRESHOLD));
+                }
+            }
+            let enables = ctl_from_l1ss_bits(l.after & L1SS);
             for (f, at) in [(l.port, pa), (child, ca)] {
                 let v = c.read(f, at + reg::L1SS_CTL1);
-                c.write(f, at + reg::L1SS_CTL1, v & !reg::L1SS_ENABLES);
+                if v != u32::MAX { c.write(f, at + reg::L1SS_CTL1, (v & !reg::L1SS_ENABLES) | enables); }
             }
-            c.write(l.port, pa + reg::L1SS_CTL2, ctl2);
-            c.write(child, ca + reg::L1SS_CTL2, ctl2);
-            // Common mode restore time goes to the upstream port only; the threshold to both.
-            let v = c.read(l.port, pa + reg::L1SS_CTL1);
-            c.write(l.port, pa + reg::L1SS_CTL1, (v & !(reg::L1SS_CTL1_CM_RESTORE | reg::L1SS_CTL1_LTR_THRESHOLD)) | ctl1);
-            let v = c.read(child, ca + reg::L1SS_CTL1);
-            c.write(child, ca + reg::L1SS_CTL1, (v & !reg::L1SS_CTL1_LTR_THRESHOLD) | (ctl1 & reg::L1SS_CTL1_LTR_THRESHOLD));
-        }
-        let enables = ctl_from_l1ss_bits(l.after & L1SS);
-        for (f, at) in [(l.port, pa), (child, ca)] {
-            let v = c.read(f, at + reg::L1SS_CTL1);
-            c.write(f, at + reg::L1SS_CTL1, (v & !reg::L1SS_ENABLES) | enables);
         }
     }
     if add & CLKPM != 0 {
-        for k in 0..l.count as usize { update16(c, l.children[k], l.child_exp[k] + reg::EXP_LNKCTL, 0, reg::LNKCTL_CLKPM); }
+        for k in 0..l.children().len() {
+            if l.child_exp[k] != 0 {
+                update16(c, l.children[k], l.child_exp[k] + reg::EXP_LNKCTL, 0, reg::LNKCTL_CLKPM);
+            }
+        }
     }
     // ASPM: the upstream port first, then every function below (all functions of a
     // device take the same setting).
@@ -356,7 +413,12 @@ fn apply<C: Config>(c: &mut C, l: &Link) -> u32 {
     let aspm = (l.after & (L0S | L1)) as u32;
     let own = |f: Bdf| (l.own.iter().find(|o| o.0 == f).map_or(0, |o| o.1)) as u32;
     update16(c, l.port, l.port_exp + reg::EXP_LNKCTL, 3, aspm | own(l.port));
-    for k in 0..l.count as usize { let f = l.children[k]; update16(c, f, l.child_exp[k] + reg::EXP_LNKCTL, 3, aspm | own(f)); }
+    for k in 0..l.children().len() {
+        if l.child_exp[k] != 0 {
+            let f = l.children[k];
+            update16(c, f, l.child_exp[k] + reg::EXP_LNKCTL, 3, aspm | own(f));
+        }
+    }
     threshold
 }
 

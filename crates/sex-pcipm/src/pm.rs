@@ -7,7 +7,7 @@
 //! configuration, so [`save`] keeps what Linux's pci_save_state keeps (the header,
 //! PCIe control registers, MSI, MSI-X control, L1 substates and LTR) and
 //! [`set_state`] puts it back. Transition times: 10 ms after D3hot entry and exit.
-use crate::{find_cap, find_ext_cap, pcie, reg, Bdf, Config};
+use crate::{exists, find_cap, find_ext_cap, pcie, pcie_has_v2, reg, Bdf, Config};
 
 pub const D0: u8 = 0;
 pub const D3HOT: u8 = 3;
@@ -37,6 +37,7 @@ pub struct Saved {
     pub header: [u32; 16],
     exp_at: u16,
     exp: [u32; 4],
+    exp_v2: bool,
     msi_at: u16,
     msi: [u32; 6],
     msi_len: u8,
@@ -52,24 +53,49 @@ const EXP_SAVED: [u16; 4] = [reg::EXP_DEVCTL, reg::EXP_LNKCTL, reg::EXP_DEVCTL2,
 
 pub fn save<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Saved {
     let mut s = Saved::default();
+    if !exists(c, f) { return s; }
     for (i, w) in s.header.iter_mut().enumerate() { *w = c.read(f, i as u16 * 4); }
     if let Some((at, _)) = pcie(c, f) {
-        s.exp_at = at;
-        for (i, off) in EXP_SAVED.iter().enumerate() { s.exp[i] = c.read(f, at + off) & 0xFFFF; }
+        let v2 = pcie_has_v2(c, f, at);
+        let count = if v2 { 4 } else { 2 };
+        if at as usize + EXP_SAVED[count - 1] as usize <= 0xFC {
+            s.exp_at = at;
+            s.exp_v2 = v2;
+            for (i, off) in EXP_SAVED[..count].iter().enumerate() { s.exp[i] = c.read(f, at + off) & 0xFFFF; }
+        }
     }
     if let Some(at) = find_cap(c, f, reg::CAP_MSI) {
-        s.msi_at = at;
-        let control = c.read(f, at) >> 16;
-        // Header, address (two dwords when 64-bit), data, then mask and pending bits.
-        s.msi_len = 3 + (control >> 7 & 1) as u8 + if control >> 8 & 1 != 0 { 2 } else { 0 };
-        for i in 0..s.msi_len as usize { s.msi[i] = c.read(f, at + i as u16 * 4); }
+        let hdr = c.read(f, at);
+        if hdr != u32::MAX {
+            let control = hdr >> 16;
+            // Header, address (two dwords when 64-bit), data, then mask and pending bits.
+            let msi_len = 3 + (control >> 7 & 1) as u8 + if control >> 8 & 1 != 0 { 2 } else { 0 };
+            if msi_len <= 6 && at as usize + (msi_len as usize) * 4 <= 256 {
+                s.msi_at = at;
+                s.msi_len = msi_len;
+                for i in 0..msi_len as usize { s.msi[i] = c.read(f, at + i as u16 * 4); }
+            }
+        }
     }
-    if let Some(at) = find_cap(c, f, reg::CAP_MSIX) { s.msix_at = at; s.msix = c.read(f, at); }
+    if let Some(at) = find_cap(c, f, reg::CAP_MSIX) {
+        let v = c.read(f, at);
+        if v != u32::MAX { s.msix_at = at; s.msix = v; }
+    }
     if let Some(at) = find_ext_cap(c, f, reg::EXT_L1SS) {
-        s.l1ss_at = at;
-        s.l1ss = [c.read(f, at + reg::L1SS_CTL1), c.read(f, at + reg::L1SS_CTL2)];
+        if at <= 0xFF0 {
+            let (c1, c2) = (c.read(f, at + reg::L1SS_CTL1), c.read(f, at + reg::L1SS_CTL2));
+            if c1 != u32::MAX && c2 != u32::MAX {
+                s.l1ss_at = at;
+                s.l1ss = [c1, c2];
+            }
+        }
     }
-    if let Some(at) = find_ext_cap(c, f, reg::EXT_LTR) { s.ltr_at = at; s.ltr = c.read(f, at + 4); }
+    if let Some(at) = find_ext_cap(c, f, reg::EXT_LTR) {
+        if at <= 0xFF8 {
+            let v = c.read(f, at + 4);
+            if v != u32::MAX { s.ltr_at = at; s.ltr = v; }
+        }
+    }
     s
 }
 
@@ -77,6 +103,7 @@ pub fn save<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Saved {
 /// command register last, then PCIe controls, LTR, L1 substates (enables last), MSI
 /// (enable last), MSI-X control.
 pub fn restore<C: Config + ?Sized>(c: &mut C, f: Bdf, s: &Saved) {
+    if !exists(c, f) { return; }
     for i in (2..16).rev() {
         let at = i as u16 * 4;
         if c.read(f, at) != s.header[i] { c.write(f, at, s.header[i]); }
@@ -86,32 +113,39 @@ pub fn restore<C: Config + ?Sized>(c: &mut C, f: Bdf, s: &Saved) {
     // Link states stay off until the L1 substate timing is back (PCIe 5.5.4): the link
     // control goes in without its ASPM bits first and whole after the substates.
     let lnkctl = EXP_SAVED.iter().position(|o| *o == reg::EXP_LNKCTL).unwrap_or(1);
-    if s.exp_at != 0 {
-        for (i, off) in EXP_SAVED.iter().enumerate() {
+    let exp_count = if s.exp_v2 { 4 } else { 2 };
+    if s.exp_at >= 0x40 && s.exp_at as usize + EXP_SAVED[exp_count - 1] as usize <= 0xFC {
+        for (i, off) in EXP_SAVED[..exp_count].iter().enumerate() {
             let v = if i == lnkctl { s.exp[i] & !(reg::LNKCTL_ASPM_L0S | reg::LNKCTL_ASPM_L1) } else { s.exp[i] };
             c.write(f, s.exp_at + off, v);
         }
     }
-    if s.ltr_at != 0 { c.write(f, s.ltr_at + 4, s.ltr); }
-    if s.l1ss_at != 0 {
+    if (0x100..=0xFF8).contains(&s.ltr_at) { c.write(f, s.ltr_at + 4, s.ltr); }
+    if (0x100..=0xFF0).contains(&s.l1ss_at) {
         c.write(f, s.l1ss_at + reg::L1SS_CTL2, s.l1ss[1]);
         c.write(f, s.l1ss_at + reg::L1SS_CTL1, s.l1ss[0] & !reg::L1SS_ENABLES);
         c.write(f, s.l1ss_at + reg::L1SS_CTL1, s.l1ss[0]);
     }
-    if s.exp_at != 0 { c.write(f, s.exp_at + reg::EXP_LNKCTL, s.exp[lnkctl]); }
-    if s.msi_at != 0 {
+    if s.exp_at >= 0x40 && s.exp_at as usize + reg::EXP_LNKCTL as usize <= 0xFC {
+        c.write(f, s.exp_at + reg::EXP_LNKCTL, s.exp[lnkctl]);
+    }
+    let msi_len = (s.msi_len as usize).min(s.msi.len());
+    if s.msi_at >= 0x40 && msi_len >= 3 && s.msi_at as usize + msi_len * 4 <= 256 {
         let control = s.msi[0] & 0xFFFF_0000;
         c.write(f, s.msi_at, control & !(1 << 16));
-        for i in 1..s.msi_len as usize { c.write(f, s.msi_at + i as u16 * 4, s.msi[i]); }
+        for i in 1..msi_len { c.write(f, s.msi_at + i as u16 * 4, s.msi[i]); }
         c.write(f, s.msi_at, control);
     }
-    if s.msix_at != 0 { c.write(f, s.msix_at, s.msix & 0xFFFF_0000); }
+    if (0x40..=0xFC).contains(&s.msix_at) { c.write(f, s.msix_at, s.msix & 0xFFFF_0000); }
 }
 
 /// The current D-state (0..3), or None without a PM capability.
 pub fn state<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u8> {
     let at = find_cap(c, f, reg::CAP_PM)?;
-    Some((c.read(f, at + PMCSR) & PMCSR_STATE) as u8)
+    if at > 0xF8 { return None; }
+    let csr = c.read(f, at + PMCSR);
+    if csr == u32::MAX { return None; }
+    Some((csr & PMCSR_STATE) as u8)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,18 +162,21 @@ pub struct Transition {
 /// when the function was reset.
 pub fn set_state<C: Config + ?Sized>(c: &mut C, f: Bdf, to: u8, saved: &mut Option<Saved>) -> Result<Transition, Error> {
     if to != D0 && to != D3HOT { return Err(Error::BadState); }
-    if c.read(f, 0) & 0xFFFF == 0xFFFF { return Err(Error::Absent); }
-    let at = find_cap(c, f, reg::CAP_PM).ok_or(Error::NoPm)?;
+    if !exists(c, f) { return Err(Error::Absent); }
+    let at = find_cap(c, f, reg::CAP_PM).filter(|&a| a <= 0xF8).ok_or(Error::NoPm)?;
     let csr = c.read(f, at + PMCSR);
+    if csr == u32::MAX { return Err(Error::Absent); }
     let from = (csr & PMCSR_STATE) as u8;
     let no_soft_reset = csr & PMCSR_NO_SOFT_RESET != 0;
     let mut t = Transition { from, to, no_soft_reset, restored: false };
     if from == to { return Ok(t); }
-    if to == D3HOT && from == D0 { *saved = Some(save(c, f)); }
+    if to == D3HOT && from != D3HOT { *saved = Some(save(c, f)); }
     // PME status is write-one-to-clear: never write it back.
     c.write(f, at + PMCSR, (csr & !(PMCSR_STATE | PMCSR_PME_STATUS)) | to as u32);
     c.delay_us(D3HOT_DELAY_US);
-    let now = (c.read(f, at + PMCSR) & PMCSR_STATE) as u8;
+    let after = c.read(f, at + PMCSR);
+    if after == u32::MAX { return Err(Error::Absent); }
+    let now = (after & PMCSR_STATE) as u8;
     if now != to { return Err(Error::Stuck(now)); }
     if to == D0 && !no_soft_reset {
         if let Some(s) = saved.as_ref() { restore(c, f, s); t.restored = true; }

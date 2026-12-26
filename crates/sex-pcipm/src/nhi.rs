@@ -30,12 +30,14 @@ pub const GO2SX: u32 = 0x02;
 pub const MAILBOX_MS: u32 = 500;
 pub const FW_READY_MS: u32 = 500;
 
-/// Sends GO2SX and waits for DONE; Some(milliseconds taken), None on a timeout.
+/// Sends GO2SX and waits for DONE; Some(milliseconds taken), None on a timeout or dead function.
 pub fn go2sx<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u32> {
+    if c.read(f, VS_CAP_19) == u32::MAX { return None; }
     c.write(f, VS_CAP_19, (GO2SX << 1 & 0xfe) | VALID);
     for ms in 0..MAILBOX_MS {
         let r = c.read(f, VS_CAP_18);
-        if r != u32::MAX && r & DONE != 0 { c.write(f, VS_CAP_19, 0); return Some(ms); }
+        if r == u32::MAX { return None; }
+        if r & DONE != 0 { c.write(f, VS_CAP_19, 0); return Some(ms); }
         c.delay_us(1000);
     }
     c.write(f, VS_CAP_19, 0);
@@ -50,9 +52,10 @@ pub fn drop_force_power<C: Config + ?Sized>(c: &mut C, f: Bdf) {
     }
 }
 
-/// Raises force power and waits for FW_READY; Some(milliseconds taken), None on a timeout.
+/// Raises force power and waits for FW_READY; Some(milliseconds taken), None on a timeout or dead function.
 pub fn power_up<C: Config + ?Sized>(c: &mut C, f: Bdf) -> Option<u32> {
     let word = c.read(f, VS_CAP_22);
+    if word == u32::MAX { return None; }
     c.write(f, VS_CAP_22, (word & 0x00ff_ffff) | DMA_DELAY | FORCE_POWER);
     for ms in 0..FW_READY_MS {
         let r = c.read(f, VS_CAP_9);
@@ -125,5 +128,9 @@ mod tests {
         gone.words[(VS_CAP_22 / 4) as usize] = 0xdead_beef;
         drop_force_power(&mut gone, F);
         assert_eq!(gone.words[(VS_CAP_22 / 4) as usize], 0xdead_beef);
+
+        assert_eq!(power_up(&mut gone, F), None);
+        assert_eq!(gone.words[(VS_CAP_22 / 4) as usize], 0xdead_beef, "power_up must not write dead config");
+        assert_eq!(gone.delayed, 0, "power_up must not busy-wait on a dead NHI");
     }
 }

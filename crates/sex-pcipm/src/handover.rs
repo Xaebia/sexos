@@ -137,7 +137,9 @@ impl<const N: usize> Table<N> {
     pub const fn new() -> Self { Table { rows: [None; N] } }
 
     /// BOOT: held when the driver boots the function, parked (`powered` or not) otherwise.
+    /// Rejects duplicate `(owner, slot)` registrations.
     pub fn enroll(&mut self, owner: u32, slot: u32, group: u8, held: bool, powered: bool) -> Option<usize> {
+        if self.find(owner, slot).is_some() { return None; }
         let at = self.rows.iter().position(|r| r.is_none())?;
         let lease = if held { Lease::held_from_boot() } else { Lease::prepared(powered) };
         self.rows[at] = Some(Row { owner, slot, group, lease, wanted: false });
@@ -168,7 +170,12 @@ impl<const N: usize> Table<N> {
     pub fn holder_died(&mut self, owner: u32) -> u32 {
         let mut park = 0;
         for (i, r) in self.rows.iter_mut().enumerate() {
-            if let Some(r) = r { if r.owner == owner && r.lease.holder_died() { r.wanted = false; park |= 1 << i; } }
+            if let Some(r) = r {
+                if r.owner == owner && r.lease.holder_died() {
+                    r.wanted = false;
+                    if i < 32 { park |= 1u32 << i; }
+                }
+            }
         }
         park
     }
@@ -362,6 +369,12 @@ mod tests {
         let mut t: Table<1> = Table::new();
         assert_eq!(t.enroll(1, 1, 0, true, true), Some(0));
         assert_eq!(t.enroll(1, 2, 0, true, true), None);
+        let mut dup: Table<4> = Table::new();
+        assert_eq!(dup.enroll(1, 1, 0, true, true), Some(0));
+        assert_eq!(dup.enroll(1, 1, 0, true, true), None, "duplicate (owner, slot) rejected");
+        let mut big: Table<40> = Table::new();
+        for s in 0..40u32 { big.enroll(7, s, 0, true, true).unwrap(); }
+        assert_eq!(big.holder_died(7), u32::MAX);
     }
 
     #[test]
