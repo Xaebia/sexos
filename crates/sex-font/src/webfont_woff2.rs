@@ -24,6 +24,14 @@ use crate::shared_pool::{family_hash, fnv1a_64, SharedFontPool};
 pub const MAX_SFNT_BYTES: u32 = 16 * 1024 * 1024;
 /// Maximum permitted table count inside a WOFF1/WOFF2 container.
 pub const MAX_WOFF_TABLES: u16 = 256;
+/// Minimum encoded byte size of a single WOFF2 table directory entry
+/// (1-byte flags + at least 1-byte `UIntBase128` `origLength`).
+pub const WOFF2_MIN_TABLE_ENTRY_SIZE: usize = 2;
+/// Maximum spec-valid `loca` table byte size (`(u16::MAX + 1) * 4 = 262,144` bytes
+/// for long 32-bit offsets covering the maximum 65,535 TrueType glyphs).
+pub const MAX_WOFF2_LOCA_BYTES: u32 = (u16::MAX as u32 + 1) * 4;
+/// Upper bound on upfront CSS comment-stripping buffer pre-allocation.
+const MAX_CSS_PREALLOC_BYTES: usize = 64 * 1024;
 
 /// WOFF1 file signature (`b"wOFF"` = `0x774F4646`).
 pub const WOFF1_MAGIC: u32 = 0x774F_4646;
@@ -205,18 +213,22 @@ impl FontWeightRange {
 
     /// Parses a CSS `font-weight` descriptor (`normal`, `bold`, `400`, or `100 900`).
     pub fn parse(value: &str) -> Option<Self> {
-        let tokens: Vec<&str> = value.split_whitespace().collect();
-        match tokens.as_slice() {
-            [single] => {
-                let w = parse_single_weight(single)?;
+        let mut parts = value.split_whitespace();
+        let first = parts.next()?;
+        let second = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        match second {
+            None => {
+                let w = parse_single_weight(first)?;
                 Self::new(w, w)
             }
-            [lo, hi] => {
-                let min = parse_single_weight(lo)?;
+            Some(hi) => {
+                let min = parse_single_weight(first)?;
                 let max = parse_single_weight(hi)?;
                 Self::new(min, max)
             }
-            _ => None,
         }
     }
 }
@@ -527,7 +539,7 @@ impl FontFaceRule {
 fn strip_css_comments(input: &str) -> String {
     // Bytes, not chars: comment markers are ASCII, so whatever is kept is still
     // whole UTF-8 sequences, and pushing `b as char` would re-encode each byte.
-    let mut out: Vec<u8> = Vec::with_capacity(input.len());
+    let mut out: Vec<u8> = Vec::with_capacity(input.len().min(MAX_CSS_PREALLOC_BYTES));
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut quote: Option<u8> = None;
@@ -880,10 +892,9 @@ pub fn decode_255_uint16(data: &[u8]) -> Result<(u16, usize), WoffError> {
     let &code = data.first().ok_or(WoffError::InvalidVarInt)?;
     match code {
         WORD_CODE => {
-            if data.len() < 3 {
-                return Err(WoffError::InvalidVarInt);
-            }
-            let val = u16::from_be_bytes([data[1], data[2]]);
+            let &b1 = data.get(1).ok_or(WoffError::InvalidVarInt)?;
+            let &b2 = data.get(2).ok_or(WoffError::InvalidVarInt)?;
+            let val = u16::from_be_bytes([b1, b2]);
             Ok((val, 3))
         }
         ONE_MORE_BYTE_CODE1 => {
@@ -923,7 +934,7 @@ impl WoffContainer {
         if data.len() < 4 {
             return Err(WoffError::BufferTooSmall);
         }
-        let magic = read_u32_be(data, 0);
+        let magic = read_u32_be(data, 0)?;
         match magic {
             WOFF1_MAGIC => Self::parse_woff1(data),
             WOFF2_MAGIC => Self::parse_woff2(data),
@@ -936,47 +947,47 @@ impl WoffContainer {
         if data.len() < WOFF1_HEADER_SIZE {
             return Err(WoffError::BufferTooSmall);
         }
-        let magic = read_u32_be(data, 0);
+        let magic = read_u32_be(data, 0)?;
         if magic != WOFF1_MAGIC {
             return Err(WoffError::InvalidMagic(magic));
         }
-        let flavor_raw = read_u32_be(data, 4);
+        let flavor_raw = read_u32_be(data, 4)?;
         let flavor = SfntFlavor::from_u32(flavor_raw)
             .filter(|f| !matches!(f, SfntFlavor::Collection))
             .ok_or(WoffError::UnsupportedFlavor(flavor_raw))?;
 
-        let length = read_u32_be(data, 8);
-        if length as usize != data.len() {
+        let length = read_u32_be(data, 8)?;
+        if usize::try_from(length).ok() != Some(data.len()) {
             return Err(WoffError::InvalidLength {
                 declared: length,
                 actual: data.len(),
             });
         }
-        let num_tables = read_u16_be(data, 12);
+        let num_tables = read_u16_be(data, 12)?;
         if num_tables == 0 {
             return Err(WoffError::ZeroTables);
         }
         if num_tables > MAX_WOFF_TABLES {
             return Err(WoffError::TooManyTables(num_tables));
         }
-        let reserved = read_u16_be(data, 14);
+        let reserved = read_u16_be(data, 14)?;
         if reserved != 0 {
             return Err(WoffError::InvalidReservedField);
         }
-        let total_sfnt_size = read_u32_be(data, 16);
+        let total_sfnt_size = read_u32_be(data, 16)?;
         if total_sfnt_size > MAX_SFNT_BYTES {
             return Err(WoffError::SfntBombDetected {
                 total_sfnt_size,
                 max_allowed: MAX_SFNT_BYTES,
             });
         }
-        let major_version = read_u16_be(data, 20);
-        let minor_version = read_u16_be(data, 22);
-        let meta_offset = read_u32_be(data, 24);
-        let meta_length = read_u32_be(data, 28);
-        let meta_orig_length = read_u32_be(data, 32);
-        let priv_offset = read_u32_be(data, 36);
-        let priv_length = read_u32_be(data, 40);
+        let major_version = read_u16_be(data, 20)?;
+        let minor_version = read_u16_be(data, 22)?;
+        let meta_offset = read_u32_be(data, 24)?;
+        let meta_length = read_u32_be(data, 28)?;
+        let meta_orig_length = read_u32_be(data, 32)?;
+        let priv_offset = read_u32_be(data, 36)?;
+        let priv_length = read_u32_be(data, 40)?;
 
         let dir_bytes = (num_tables as usize)
             .checked_mul(WOFF1_TABLE_ENTRY_SIZE)
@@ -988,45 +999,44 @@ impl WoffContainer {
             return Err(WoffError::TruncatedTableDirectory);
         }
 
-        validate_optional_block(
-            meta_offset,
-            meta_length,
-            Some(meta_orig_length),
-            dir_end,
-            data.len(),
-            WoffError::InvalidMetadataBounds,
-        )?;
-        validate_optional_block(
-            priv_offset,
-            priv_length,
-            None,
-            dir_end,
-            data.len(),
-            WoffError::InvalidPrivateDataBounds,
-        )?;
-
-        let mut tables = Vec::with_capacity(num_tables as usize);
+        let dir_slice = data
+            .get(WOFF1_HEADER_SIZE..dir_end)
+            .ok_or(WoffError::TruncatedTableDirectory)?;
+        let remaining_tables =
+            data.len().saturating_sub(WOFF1_HEADER_SIZE) / WOFF1_TABLE_ENTRY_SIZE;
+        let table_cap = (num_tables as usize).min(remaining_tables);
+        let mut tables = Vec::with_capacity(table_cap.min(MAX_WOFF_TABLES as usize));
         let mut total_compressed_size: u32 = 0;
-        let mut sfnt_accum: u32 = 12u32
-            .checked_add(u32::from(num_tables) * 16)
+        let dir_sfnt_bytes = u32::from(num_tables)
+            .checked_mul(16)
             .ok_or(WoffError::Overflow)?;
+        let mut sfnt_accum: u32 = 12u32
+            .checked_add(dir_sfnt_bytes)
+            .ok_or(WoffError::Overflow)?;
+        let mut max_table_end = dir_end;
 
-        for i in 0..num_tables as usize {
-            let off = WOFF1_HEADER_SIZE + i * WOFF1_TABLE_ENTRY_SIZE;
-            let tag = [data[off], data[off + 1], data[off + 2], data[off + 3]];
-            let tbl_offset = read_u32_be(data, off + 4);
-            let comp_length = read_u32_be(data, off + 8);
-            let orig_length = read_u32_be(data, off + 12);
-            let orig_checksum = read_u32_be(data, off + 16);
+        for entry in dir_slice.chunks_exact(WOFF1_TABLE_ENTRY_SIZE) {
+            let tag = [entry[0], entry[1], entry[2], entry[3]];
+            let tbl_offset = read_u32_be(entry, 4)?;
+            let comp_length = read_u32_be(entry, 8)?;
+            let orig_length = read_u32_be(entry, 12)?;
+            let orig_checksum = read_u32_be(entry, 16)?;
 
             if comp_length > orig_length {
                 return Err(WoffError::CompressedLargerThanOriginal { tag });
             }
-            let end = (tbl_offset as usize)
-                .checked_add(comp_length as usize)
+            let tbl_offset_usize =
+                usize::try_from(tbl_offset).map_err(|_| WoffError::Overflow)?;
+            let comp_length_usize =
+                usize::try_from(comp_length).map_err(|_| WoffError::Overflow)?;
+            let end = tbl_offset_usize
+                .checked_add(comp_length_usize)
                 .ok_or(WoffError::Overflow)?;
-            if (tbl_offset as usize) < dir_end || end > data.len() {
+            if tbl_offset_usize < dir_end || end > data.len() {
                 return Err(WoffError::TableOutOfBounds { tag });
+            }
+            if end > max_table_end {
+                max_table_end = end;
             }
 
             let padded_orig = align4_u32(orig_length).ok_or(WoffError::Overflow)?;
@@ -1061,6 +1071,24 @@ impl WoffContainer {
             });
         }
 
+        let meta_range = validate_optional_block(
+            meta_offset,
+            meta_length,
+            Some(meta_orig_length),
+            max_table_end,
+            data.len(),
+            WoffError::InvalidMetadataBounds,
+        )?;
+        let priv_range = validate_optional_block(
+            priv_offset,
+            priv_length,
+            None,
+            max_table_end,
+            data.len(),
+            WoffError::InvalidPrivateDataBounds,
+        )?;
+        validate_optional_blocks_non_overlapping(meta_range, priv_range)?;
+
         Ok(Self {
             format: WoffFormat::Woff1,
             flavor,
@@ -1084,89 +1112,122 @@ impl WoffContainer {
         if data.len() < WOFF2_HEADER_SIZE {
             return Err(WoffError::BufferTooSmall);
         }
-        let magic = read_u32_be(data, 0);
+        let magic = read_u32_be(data, 0)?;
         if magic != WOFF2_MAGIC {
             return Err(WoffError::InvalidMagic(magic));
         }
-        let flavor_raw = read_u32_be(data, 4);
+        let flavor_raw = read_u32_be(data, 4)?;
         let flavor =
             SfntFlavor::from_u32(flavor_raw).ok_or(WoffError::UnsupportedFlavor(flavor_raw))?;
 
-        let length = read_u32_be(data, 8);
-        if length as usize != data.len() {
+        let length = read_u32_be(data, 8)?;
+        if usize::try_from(length).ok() != Some(data.len()) {
             return Err(WoffError::InvalidLength {
                 declared: length,
                 actual: data.len(),
             });
         }
-        let num_tables = read_u16_be(data, 12);
+        let num_tables = read_u16_be(data, 12)?;
         if num_tables == 0 {
             return Err(WoffError::ZeroTables);
         }
         if num_tables > MAX_WOFF_TABLES {
             return Err(WoffError::TooManyTables(num_tables));
         }
-        let reserved = read_u16_be(data, 14);
+        let reserved = read_u16_be(data, 14)?;
         if reserved != 0 {
             return Err(WoffError::InvalidReservedField);
         }
-        let total_sfnt_size = read_u32_be(data, 16);
+        let total_sfnt_size = read_u32_be(data, 16)?;
         if total_sfnt_size > MAX_SFNT_BYTES {
             return Err(WoffError::SfntBombDetected {
                 total_sfnt_size,
                 max_allowed: MAX_SFNT_BYTES,
             });
         }
-        let total_compressed_size = read_u32_be(data, 20);
+        let total_compressed_size = read_u32_be(data, 20)?;
         if total_compressed_size == 0 {
             return Err(WoffError::InvalidCompressedSize);
         }
-        let major_version = read_u16_be(data, 24);
-        let minor_version = read_u16_be(data, 26);
-        let meta_offset = read_u32_be(data, 28);
-        let meta_length = read_u32_be(data, 32);
-        let meta_orig_length = read_u32_be(data, 36);
-        let priv_offset = read_u32_be(data, 40);
-        let priv_length = read_u32_be(data, 44);
+        let major_version = read_u16_be(data, 24)?;
+        let minor_version = read_u16_be(data, 26)?;
+        let meta_offset = read_u32_be(data, 28)?;
+        let meta_length = read_u32_be(data, 32)?;
+        let meta_orig_length = read_u32_be(data, 36)?;
+        let priv_offset = read_u32_be(data, 40)?;
+        let priv_length = read_u32_be(data, 44)?;
+
+        // Verify remaining bytes can hold at least the minimum table directory + compressed stream
+        // before allocating any table storage.
+        let min_dir_bytes = (num_tables as usize)
+            .checked_mul(WOFF2_MIN_TABLE_ENTRY_SIZE)
+            .ok_or(WoffError::Overflow)?;
+        let min_dir_end = WOFF2_HEADER_SIZE
+            .checked_add(min_dir_bytes)
+            .ok_or(WoffError::Overflow)?;
+        if min_dir_end > data.len() {
+            return Err(WoffError::TruncatedTableDirectory);
+        }
+        let total_compressed_usize =
+            usize::try_from(total_compressed_size).map_err(|_| WoffError::Overflow)?;
+        let min_stream_end = min_dir_end
+            .checked_add(total_compressed_usize)
+            .ok_or(WoffError::Overflow)?;
+        if min_stream_end > data.len() {
+            return Err(WoffError::InvalidCompressedSize);
+        }
 
         let mut cursor = WOFF2_HEADER_SIZE;
-        let mut tables = Vec::with_capacity(num_tables as usize);
-        let mut orig_sum: u32 = 0;
+        let remaining_tables = data
+            .len()
+            .saturating_sub(WOFF2_HEADER_SIZE)
+            .saturating_sub(total_compressed_usize)
+            / WOFF2_MIN_TABLE_ENTRY_SIZE;
+        let table_cap = (num_tables as usize).min(remaining_tables);
+        let mut tables = Vec::with_capacity(table_cap.min(MAX_WOFF_TABLES as usize));
+        let dir_sfnt_bytes = u32::from(num_tables)
+            .checked_mul(16)
+            .ok_or(WoffError::Overflow)?;
+        let mut sfnt_accum: u32 = 12u32
+            .checked_add(dir_sfnt_bytes)
+            .ok_or(WoffError::Overflow)?;
+        let mut transformed_sum: u32 = 0;
+        let mut has_transformed_glyf = false;
+        let mut has_transformed_loca = false;
 
         for _ in 0..num_tables {
             let &flags = data
                 .get(cursor)
                 .ok_or(WoffError::TruncatedTableDirectory)?;
-            cursor += 1;
+            cursor = cursor.checked_add(1).ok_or(WoffError::Overflow)?;
 
             let known_idx = flags & 0x3F;
             let transform_version = (flags >> 6) & 0x03;
 
             let tag = if known_idx == 63 {
-                if cursor + 4 > data.len() {
-                    return Err(WoffError::TruncatedTableDirectory);
-                }
-                let t = [
-                    data[cursor],
-                    data[cursor + 1],
-                    data[cursor + 2],
-                    data[cursor + 3],
-                ];
-                cursor += 4;
-                t
+                let tag_end = cursor.checked_add(4).ok_or(WoffError::Overflow)?;
+                let tag_bytes = data
+                    .get(cursor..tag_end)
+                    .ok_or(WoffError::TruncatedTableDirectory)?;
+                cursor = tag_end;
+                [tag_bytes[0], tag_bytes[1], tag_bytes[2], tag_bytes[3]]
             } else if let Some(&known) = WOFF2_KNOWN_TAGS.get(known_idx as usize) {
                 known
             } else {
                 return Err(WoffError::InvalidKnownTagIndex(known_idx));
             };
 
-            let (orig_length, used) = decode_uint_base128(&data[cursor..])?;
-            cursor += used;
+            let tail = data
+                .get(cursor..)
+                .ok_or(WoffError::TruncatedTableDirectory)?;
+            let (orig_length, used) = decode_uint_base128(tail)?;
+            cursor = cursor.checked_add(used).ok_or(WoffError::Overflow)?;
 
             // Per WOFF2 §5.1: glyf/loca are transformed at version 0 and null-transformed at 3;
             // all other tables are untransformed at version 0 and transformed at non-zero versions.
-            let is_glyf_or_loca = tag == *b"glyf" || tag == *b"loca";
-            let transformed = if is_glyf_or_loca {
+            let is_glyf = tag == *b"glyf";
+            let is_loca = tag == *b"loca";
+            let transformed = if is_glyf || is_loca {
                 match transform_version {
                     0 => true,
                     3 => false,
@@ -1179,19 +1240,55 @@ impl WoffContainer {
             };
 
             let comp_length = if transformed {
-                let (xform_len, used_x) = decode_uint_base128(&data[cursor..])?;
-                cursor += used_x;
+                let xform_tail = data
+                    .get(cursor..)
+                    .ok_or(WoffError::TruncatedTableDirectory)?;
+                let (xform_len, used_x) = decode_uint_base128(xform_tail)?;
+                cursor = cursor.checked_add(used_x).ok_or(WoffError::Overflow)?;
                 xform_len
             } else {
                 orig_length
             };
 
-            orig_sum = orig_sum
-                .checked_add(orig_length)
+            // Enforce WOFF2 §5.1 transformed glyf/loca invariants and reconstruction OOM caps.
+            if is_glyf && transformed {
+                has_transformed_glyf = true;
+            }
+            if is_loca {
+                if orig_length > MAX_WOFF2_LOCA_BYTES {
+                    return Err(WoffError::SfntBombDetected {
+                        total_sfnt_size: orig_length,
+                        max_allowed: MAX_WOFF2_LOCA_BYTES,
+                    });
+                }
+                if transformed {
+                    has_transformed_loca = true;
+                    // Per W3C WOFF2 §5.1, transformed `loca` carries 0 bytes in the Brotli stream.
+                    if comp_length != 0 {
+                        return Err(WoffError::InvalidCompressedSize);
+                    }
+                }
+            }
+
+            // Cap the total Brotli-decompressed stream length (`sum(comp_length)`), preventing
+            // transformLength OOM bombs where `orig_length` is tiny but `transformLength` is huge.
+            transformed_sum = transformed_sum
+                .checked_add(comp_length)
                 .ok_or(WoffError::Overflow)?;
-            if orig_sum > MAX_SFNT_BYTES {
+            if transformed_sum > MAX_SFNT_BYTES {
                 return Err(WoffError::SfntBombDetected {
-                    total_sfnt_size: orig_sum,
+                    total_sfnt_size: transformed_sum,
+                    max_allowed: MAX_SFNT_BYTES,
+                });
+            }
+
+            let padded_orig = align4_u32(orig_length).ok_or(WoffError::Overflow)?;
+            sfnt_accum = sfnt_accum
+                .checked_add(padded_orig)
+                .ok_or(WoffError::Overflow)?;
+            if sfnt_accum > MAX_SFNT_BYTES {
+                return Err(WoffError::SfntBombDetected {
+                    total_sfnt_size: sfnt_accum,
                     max_allowed: MAX_SFNT_BYTES,
                 });
             }
@@ -1207,15 +1304,32 @@ impl WoffContainer {
             });
         }
 
+        // Per W3C WOFF2 §5.1, transformed `glyf` and transformed `loca` must be paired.
+        if has_transformed_glyf != has_transformed_loca {
+            let tag = if has_transformed_glyf {
+                *b"glyf"
+            } else {
+                *b"loca"
+            };
+            return Err(WoffError::InvalidTransformVersion { tag, version: 0 });
+        }
+
+        if total_sfnt_size < sfnt_accum {
+            return Err(WoffError::InvalidLength {
+                declared: total_sfnt_size,
+                actual: sfnt_accum as usize,
+            });
+        }
+
         // Verify the compressed data stream fits within the container after the table directory.
         let compressed_end = cursor
-            .checked_add(total_compressed_size as usize)
+            .checked_add(total_compressed_usize)
             .ok_or(WoffError::Overflow)?;
         if compressed_end > data.len() {
             return Err(WoffError::InvalidCompressedSize);
         }
 
-        validate_optional_block(
+        let meta_range = validate_optional_block(
             meta_offset,
             meta_length,
             Some(meta_orig_length),
@@ -1223,7 +1337,7 @@ impl WoffContainer {
             data.len(),
             WoffError::InvalidMetadataBounds,
         )?;
-        validate_optional_block(
+        let priv_range = validate_optional_block(
             priv_offset,
             priv_length,
             None,
@@ -1231,6 +1345,7 @@ impl WoffContainer {
             data.len(),
             WoffError::InvalidPrivateDataBounds,
         )?;
+        validate_optional_blocks_non_overlapping(meta_range, priv_range)?;
 
         Ok(Self {
             format: WoffFormat::Woff2,
@@ -1278,17 +1393,20 @@ fn validate_optional_block(
     min_offset: usize,
     total_len: usize,
     err: WoffError,
-) -> Result<(), WoffError> {
+) -> Result<Option<(usize, usize)>, WoffError> {
     if offset == 0 && length == 0 {
         if orig_length.unwrap_or(0) != 0 {
             return Err(err);
         }
-        return Ok(());
+        return Ok(None);
     }
     if offset == 0 || length == 0 {
         return Err(err);
     }
     if let Some(orig) = orig_length {
+        if orig == 0 {
+            return Err(err);
+        }
         if orig > MAX_SFNT_BYTES {
             return Err(WoffError::SfntBombDetected {
                 total_sfnt_size: orig,
@@ -1296,10 +1414,23 @@ fn validate_optional_block(
             });
         }
     }
-    let start = offset as usize;
-    let end = start.checked_add(length as usize).ok_or(WoffError::Overflow)?;
+    let start = usize::try_from(offset).map_err(|_| WoffError::Overflow)?;
+    let len = usize::try_from(length).map_err(|_| WoffError::Overflow)?;
+    let end = start.checked_add(len).ok_or(WoffError::Overflow)?;
     if start < min_offset || end > total_len {
         return Err(err);
+    }
+    Ok(Some((start, end)))
+}
+
+fn validate_optional_blocks_non_overlapping(
+    meta: Option<(usize, usize)>,
+    priv_data: Option<(usize, usize)>,
+) -> Result<(), WoffError> {
+    if let (Some((meta_start, meta_end)), Some((priv_start, priv_end))) = (meta, priv_data) {
+        if meta_start < priv_end && priv_start < meta_end {
+            return Err(WoffError::InvalidPrivateDataBounds);
+        }
     }
     Ok(())
 }
@@ -1315,13 +1446,17 @@ fn align4_u32(val: u32) -> Option<u32> {
 }
 
 #[inline]
-fn read_u16_be(src: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([src[off], src[off + 1]])
+fn read_u16_be(src: &[u8], off: usize) -> Result<u16, WoffError> {
+    let end = off.checked_add(2).ok_or(WoffError::Overflow)?;
+    let bytes = src.get(off..end).ok_or(WoffError::BufferTooSmall)?;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
 #[inline]
-fn read_u32_be(src: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+fn read_u32_be(src: &[u8], off: usize) -> Result<u32, WoffError> {
+    let end = off.checked_add(4).ok_or(WoffError::Overflow)?;
+    let bytes = src.get(off..end).ok_or(WoffError::BufferTooSmall)?;
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 // ============================================================================
@@ -1481,7 +1616,7 @@ impl WebFontRegistry {
     /// Registers a parsed `@font-face` rule scoped to `origin`.
     pub fn register_rule(&mut self, origin: &str, rule: FontFaceRule) -> WebFontId {
         let id = WebFontId(self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         let origin_hash = origin_key(origin);
         self.entries.push(RegisteredWebFont {
             id,
@@ -1586,7 +1721,11 @@ impl WebFontRegistry {
         let origin_hash = self.entries[idx].origin_hash;
 
         // 1. Enforce per-origin cap with deterministic LRU eviction.
-        while self.origin_bytes_by_hash(origin_hash) + new_size > self.config.max_origin_bytes {
+        while self
+            .origin_bytes_by_hash(origin_hash)
+            .saturating_add(new_size)
+            > self.config.max_origin_bytes
+        {
             let Some(victim) = self.find_lru_victim(Some(origin_hash), id) else {
                 return Err(WebFontError::PayloadTooLarge {
                     size: new_size,
@@ -1595,12 +1734,12 @@ impl WebFontRegistry {
             };
             self.drop_payload_at(victim);
             self.entries[victim].state = FontLoadState::Unloaded;
-            self.evictions += 1;
-            self.origin_evictions += 1;
+            self.evictions = self.evictions.saturating_add(1);
+            self.origin_evictions = self.origin_evictions.saturating_add(1);
         }
 
         // 2. Enforce global cap with deterministic LRU eviction across all origins.
-        while self.total_bytes + new_size > self.config.max_total_bytes {
+        while self.total_bytes.saturating_add(new_size) > self.config.max_total_bytes {
             let Some(victim) = self.find_lru_victim(None, id) else {
                 return Err(WebFontError::PayloadTooLarge {
                     size: new_size,
@@ -1609,8 +1748,8 @@ impl WebFontRegistry {
             };
             self.drop_payload_at(victim);
             self.entries[victim].state = FontLoadState::Unloaded;
-            self.evictions += 1;
-            self.global_evictions += 1;
+            self.evictions = self.evictions.saturating_add(1);
+            self.global_evictions = self.global_evictions.saturating_add(1);
         }
 
         let tick = self.next_tick();
@@ -1625,8 +1764,9 @@ impl WebFontRegistry {
         entry.load_elapsed_ms = elapsed;
         entry.state = FontLoadState::Loaded;
 
-        self.total_bytes += new_size;
-        *self.origin_usage.entry(origin_hash).or_insert(0) += new_size;
+        self.total_bytes = self.total_bytes.saturating_add(new_size);
+        let origin_total = self.origin_usage.entry(origin_hash).or_insert(0);
+        *origin_total = origin_total.saturating_add(new_size);
         Ok(())
     }
 
@@ -1730,11 +1870,11 @@ impl WebFontRegistry {
         let mut freed = 0usize;
         for idx in 0..self.entries.len() {
             if self.entries[idx].origin_hash == origin_hash && self.entries[idx].byte_size > 0 {
-                freed += self.entries[idx].byte_size;
+                freed = freed.saturating_add(self.entries[idx].byte_size);
                 self.drop_payload_at(idx);
                 self.entries[idx].state = FontLoadState::Unloaded;
-                self.evictions += 1;
-                self.origin_evictions += 1;
+                self.evictions = self.evictions.saturating_add(1);
+                self.origin_evictions = self.origin_evictions.saturating_add(1);
             }
         }
         freed
@@ -1859,7 +1999,7 @@ mod tests {
         }
 
         let total_len = (dir_end + body.len()) as u32;
-        let mut out = Vec::with_capacity(total_len as usize);
+        let mut out = Vec::with_capacity((total_len as usize).min(MAX_SFNT_BYTES as usize));
         out.extend_from_slice(&WOFF1_MAGIC.to_be_bytes());
         out.extend_from_slice(&flavor.to_be_bytes());
         out.extend_from_slice(&total_len.to_be_bytes());
@@ -1906,7 +2046,7 @@ mod tests {
         }
 
         let total_len = (WOFF2_HEADER_SIZE + dir.len() + compressed_payload.len()) as u32;
-        let mut out = Vec::with_capacity(total_len as usize);
+        let mut out = Vec::with_capacity((total_len as usize).min(MAX_SFNT_BYTES as usize));
         out.extend_from_slice(&WOFF2_MAGIC.to_be_bytes());
         out.extend_from_slice(&flavor.to_be_bytes());
         out.extend_from_slice(&total_len.to_be_bytes());
@@ -2484,5 +2624,69 @@ mod tests {
         assert_eq!(reg.total_bytes(), 256);
         assert_eq!(reg.state(a), Some(FontLoadState::Unloaded));
         assert_eq!(reg.state(b), Some(FontLoadState::Loaded));
+    }
+
+    #[test]
+    fn woff2_rejects_transform_oom_bomb_and_unpaired_glyf_loca() {
+        // Transform length bomb (u32::MAX) on glyf with tiny orig_length.
+        let bomb = build_woff2(
+            SFNT_FLAVOR_TRUETYPE,
+            1024,
+            &[0u8; 16],
+            &[
+                (10, 0, None, 64, Some(u32::MAX)),
+                (11, 0, None, 16, Some(0)),
+            ],
+        );
+        assert_eq!(
+            WoffContainer::parse(&bomb),
+            Err(WoffError::SfntBombDetected {
+                total_sfnt_size: u32::MAX,
+                max_allowed: MAX_SFNT_BYTES,
+            })
+        );
+
+        // Transformed loca with non-zero transformLength.
+        let bad_loca = build_woff2(
+            SFNT_FLAVOR_TRUETYPE,
+            1024,
+            &[0u8; 16],
+            &[
+                (10, 0, None, 64, Some(32)),
+                (11, 0, None, 16, Some(128)),
+            ],
+        );
+        assert_eq!(
+            WoffContainer::parse(&bad_loca),
+            Err(WoffError::InvalidCompressedSize)
+        );
+
+        // Unpaired transformed glyf without loca.
+        let orphan_glyf = build_woff2(
+            SFNT_FLAVOR_TRUETYPE,
+            1024,
+            &[0u8; 16],
+            &[(10, 0, None, 64, Some(32))],
+        );
+        assert_eq!(
+            WoffContainer::parse(&orphan_glyf),
+            Err(WoffError::InvalidTransformVersion {
+                tag: *b"glyf",
+                version: 0,
+            })
+        );
+
+        // Truncated 48-byte WOFF2 header claiming MAX_WOFF_TABLES.
+        let mut trunc = vec![0u8; WOFF2_HEADER_SIZE];
+        trunc[0..4].copy_from_slice(&WOFF2_MAGIC.to_be_bytes());
+        trunc[4..8].copy_from_slice(&SFNT_FLAVOR_TRUETYPE.to_be_bytes());
+        trunc[8..12].copy_from_slice(&(WOFF2_HEADER_SIZE as u32).to_be_bytes());
+        trunc[12..14].copy_from_slice(&MAX_WOFF_TABLES.to_be_bytes());
+        trunc[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        trunc[20..24].copy_from_slice(&16u32.to_be_bytes());
+        assert_eq!(
+            WoffContainer::parse(&trunc),
+            Err(WoffError::TruncatedTableDirectory)
+        );
     }
 }

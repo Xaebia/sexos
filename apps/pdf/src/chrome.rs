@@ -15,6 +15,8 @@ const FILE: &[Item] = &[
     None,
     Some(("Save", "Ctrl+S", ctrl(k::S))),
     Some(("Save As…", "Ctrl+Shift+S", ctrl_shift(k::S))),
+    None,
+    Some(("Print…", "Ctrl+P", ctrl(k::P))),
 ];
 const EDIT: &[Item] = &[
     Some(("Undo", "Ctrl+Z", ctrl(k::Z))),
@@ -70,6 +72,7 @@ pub const MENUS: &[Menu] = &[
 pub const BUTTONS: &[Button] = &[
     Some((Face::Icon("folder-open"), "Open (Ctrl+O)", ctrl(k::O))),
     Some((Face::Icon("save"), "Save (Ctrl+S)", ctrl(k::S))),
+    Some((Face::Icon("send"), "Print (Ctrl+P)", ctrl(k::P))),
     None,
     Some((Face::Icon("undo"), "Undo (Ctrl+Z)", ctrl(k::Z))),
     Some((Face::Icon("redo"), "Redo (Ctrl+Shift+Z)", ctrl_shift(k::Z))),

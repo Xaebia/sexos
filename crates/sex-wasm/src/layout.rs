@@ -84,7 +84,10 @@ impl LayoutPlugin {
         if ptr < 0 { return Err(LayoutError::BadResult); }
         let data = memory.data(&store);
         let start = ptr as usize;
-        let end = start.checked_add(n as usize * RECT_BYTES).ok_or(LayoutError::BadResult)?;
+        let total_bytes = (n as usize)
+            .checked_mul(RECT_BYTES)
+            .ok_or(LayoutError::BadResult)?;
+        let end = start.checked_add(total_bytes).ok_or(LayoutError::BadResult)?;
         let bytes = data.get(start..end).ok_or(LayoutError::BadResult)?;
         let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
         Ok((0..n as usize)

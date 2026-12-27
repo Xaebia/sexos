@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Textures and samplers bound apart, in two descriptor sets, and put together here.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer Out { uvec4 o[]; };
+// Slots 1 and 2 hold the texels.
+layout(set = 0, binding = 3) uniform texture2D bytes_tex;
+layout(set = 0, binding = 4) uniform texture2D float_tex;
+layout(set = 1, binding = 0) uniform sampler border_sampler;
+layout(set = 1, binding = 1) uniform sampler mirror_sampler;
+layout(set = 1, binding = 2) uniform utexture2D words_tex;
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    vec2 pos = vec2(float(i % 16u) - 4.0, float(i / 16u) * 2.0 - 2.0);
+    vec4 b = textureLod(sampler2D(bytes_tex, border_sampler), (pos + 0.5) * vec2(0.125, 0.25), 0.0);
+    vec4 m = textureLod(sampler2D(float_tex, mirror_sampler), (pos + 0.25) * vec2(0.125, 0.25), 0.0);
+    vec4 n = textureLod(sampler2D(float_tex, border_sampler), (pos + 0.375) * vec2(0.125, 0.25), 0.0);
+    o[i * 4u + 0u] = uvec4(b * 255.0 + 0.5);
+    o[i * 4u + 1u] = floatBitsToUint(m);
+    o[i * 4u + 2u] = floatBitsToUint(n);
+    o[i * 4u + 3u] = texelFetch(words_tex, ivec2(i & 7u, (i >> 3u) & 3u), 0);
+}

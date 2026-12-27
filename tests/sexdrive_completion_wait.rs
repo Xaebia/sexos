@@ -2,8 +2,27 @@
 //! Actual completion policy with finite host CQ/clock/wait callbacks. These
 //! tests do not execute device DMA or prove native scheduling authority.
 #[path="../apps/sexdrive/src/completion_wait.rs"]mod completion_wait;
-use completion_wait::{wait,Failure,MAX_TICKS,MAX_TURNS,POLL_QUANTUM};
+use completion_wait::{adaptive_spin,wait,Failure,ADAPTIVE_SPIN_CYCLES,ADAPTIVE_SPIN_ITERS,MAX_TICKS,MAX_TURNS,POLL_QUANTUM};
 use std::cell::Cell;
+#[test]fn adaptive_spin_defaults_are_nonzero_and_bounded(){
+ assert!(ADAPTIVE_SPIN_CYCLES>=100_000&&ADAPTIVE_SPIN_CYCLES<=2_000_000);
+ assert!(ADAPTIVE_SPIN_ITERS>=1_024&&ADAPTIVE_SPIN_ITERS<=65_536);
+}
+#[test]fn adaptive_spin_matches_within_budget_without_hitting_ceiling(){
+ let polls=Cell::new(0u32);let clock=Cell::new(100u64);
+ let out=adaptive_spin(500,100,||{polls.set(polls.get()+1);polls.get()==5},||{let t=clock.get();clock.set(t+10);t});
+ assert!(out.matched);assert_eq!(out.polls,5);assert!(out.cycles<500);
+}
+#[test]fn adaptive_spin_stops_at_tsc_ceiling_and_handles_wraparound(){
+ let clock=Cell::new(u64::MAX-200);
+ let out=adaptive_spin(500,100_000,||false,||{let t=clock.get();clock.set(t.wrapping_add(100));t});
+ assert!(!out.matched);assert_eq!(out.polls,5);assert_eq!(out.cycles,500);
+}
+#[test]fn adaptive_spin_stops_at_iter_ceiling_when_tsc_stalls(){
+ let calls=Cell::new(0u32);
+ let out=adaptive_spin(750_000,32,||{calls.set(calls.get()+1);false},||42);
+ assert!(!out.matched);assert_eq!(out.polls,32);assert_eq!(calls.get(),32);assert_eq!(out.cycles,0);
+}
 #[test]fn stale_f_record_becomes_exact_completion_only_after_cooperative_wait(){
  let cqe=Cell::new(1329u32);let ticks=Cell::new(7);let waits=Cell::new(0);
  let report=wait(1345,1,||(0x10002,cqe.get()),||ticks.get(),||{waits.set(waits.get()+1);ticks.set(ticks.get()+1);if waits.get()==3{cqe.set(1345|(1<<16));}Ok(())});

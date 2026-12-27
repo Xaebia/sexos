@@ -5,8 +5,11 @@
 //! [`Value::encode`] writes maps in the order given; CTAP2 wants canonical order (integer
 //! keys ascending, then text keys shorter first), so builders here list keys that way.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use crate::{Error, Result};
 
@@ -96,7 +99,7 @@ impl Value {
 
     /// Decodes one value from the front of `bytes`; returns it and what follows.
     pub fn decode_prefix(bytes: &[u8]) -> Result<(Value, &[u8])> {
-        let mut r = Reader { b: bytes, at: 0 };
+        let mut r = Reader::new(bytes);
         let v = r.value(0)?;
         Ok((v, &bytes[r.at..]))
     }
@@ -111,9 +114,257 @@ fn head(out: &mut Vec<u8>, major: u8, v: u64) {
     else { out.push(m | 27); out.extend_from_slice(&v.to_be_bytes()) }
 }
 
-struct Reader<'a> { b: &'a [u8], at: usize }
+const LINEAR_DUP_LIMIT: usize = 16;
+const MAX_HASH_PROBES: usize = 128;
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_bytes(h: &mut u64, tag: u8, bytes: &[u8]) {
+    *h = mix64(*h ^ tag as u64);
+    *h = mix64(*h ^ (bytes.len() as u64));
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        *h = mix64(*h ^ u64::from_le_bytes(c.try_into().unwrap()));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        *h = mix64(*h ^ u64::from_le_bytes(tail));
+    }
+}
+
+fn hash_into(v: &Value, h: &mut u64) {
+    match v {
+        Value::Uint(x) => {
+            *h = mix64(*h ^ 0x11);
+            *h = mix64(*h ^ *x);
+        }
+        Value::Neg(x) => {
+            *h = mix64(*h ^ 0x22);
+            *h = mix64(*h ^ *x);
+        }
+        Value::Bytes(b) => hash_bytes(h, 0x33, b),
+        Value::Text(s) => hash_bytes(h, 0x44, s.as_bytes()),
+        Value::Array(a) => {
+            *h = mix64(*h ^ 0x55);
+            *h = mix64(*h ^ (a.len() as u64));
+            for x in a {
+                hash_into(x, h);
+            }
+        }
+        Value::Map(m) => {
+            *h = mix64(*h ^ 0x66);
+            *h = mix64(*h ^ (m.len() as u64));
+            for (k, val) in m {
+                hash_into(k, h);
+                hash_into(val, h);
+            }
+        }
+        Value::Bool(b) => {
+            *h = mix64(*h ^ 0x77);
+            *h = mix64(*h ^ (*b as u64));
+        }
+        Value::Null => *h = mix64(*h ^ 0x88),
+    }
+}
+
+fn hash_value(v: &Value, seed: u64) -> u64 {
+    let mut h = seed;
+    hash_into(v, &mut h);
+    mix64(h)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OrdValue(Value);
+
+impl Ord for OrdValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_value(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for OrdValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn value_rank(v: &Value) -> u8 {
+    match v {
+        Value::Uint(_) => 0,
+        Value::Neg(_) => 1,
+        Value::Bytes(_) => 2,
+        Value::Text(_) => 3,
+        Value::Array(_) => 4,
+        Value::Map(_) => 5,
+        Value::Bool(_) => 6,
+        Value::Null => 7,
+    }
+}
+
+fn cmp_value(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Uint(x), Value::Uint(y)) => x.cmp(y),
+        (Value::Neg(x), Value::Neg(y)) => x.cmp(y),
+        (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Array(x), Value::Array(y)) => {
+            for (ax, by) in x.iter().zip(y.iter()) {
+                let c = cmp_value(ax, by);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            for ((ak, av), (bk, bv)) in x.iter().zip(y.iter()) {
+                let ck = cmp_value(ak, bk);
+                if ck != Ordering::Equal {
+                    return ck;
+                }
+                let cv = cmp_value(av, bv);
+                if cv != Ordering::Equal {
+                    return cv;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Null, Value::Null) => Ordering::Equal,
+        _ => value_rank(a).cmp(&value_rank(b)),
+    }
+}
+
+enum MapDupGuard {
+    Linear { seed: u64 },
+    Hashed { seed: u64, slots: Vec<u32>, hashes: Vec<u64> },
+    Tree(BTreeSet<OrdValue>),
+}
+
+fn probe_empty(slots: &[u32], hash: u64) -> usize {
+    let mask = slots.len() - 1;
+    let mut pos = (hash as usize) & mask;
+    while slots[pos] != u32::MAX {
+        pos = (pos + 1) & mask;
+    }
+    pos
+}
+
+impl MapDupGuard {
+    fn new(seed: u64) -> Self {
+        MapDupGuard::Linear { seed }
+    }
+
+    fn upgrade_to_tree(&mut self, m: &[(Value, Value)]) {
+        let mut set = BTreeSet::new();
+        for (old_k, _) in m {
+            set.insert(OrdValue(old_k.clone()));
+        }
+        *self = MapDupGuard::Tree(set);
+    }
+
+    fn check_unique(&mut self, m: &[(Value, Value)], k: &Value) -> Result<u64> {
+        match self {
+            MapDupGuard::Linear { .. } => {
+                if m.iter().any(|(old, _)| *old == *k) {
+                    return Err(Error::Malformed);
+                }
+                Ok(0)
+            }
+            MapDupGuard::Hashed { seed, slots, hashes } => {
+                let h = hash_value(k, *seed);
+                let mask = slots.len() - 1;
+                let mut pos = (h as usize) & mask;
+                let mut probes = 0usize;
+                loop {
+                    let slot = slots[pos];
+                    if slot == u32::MAX {
+                        return Ok(h);
+                    }
+                    let idx = slot as usize;
+                    if hashes[idx] == h && m[idx].0 == *k {
+                        return Err(Error::Malformed);
+                    }
+                    probes += 1;
+                    if probes > MAX_HASH_PROBES {
+                        self.upgrade_to_tree(m);
+                        if let MapDupGuard::Tree(set) = self {
+                            if set.contains(&OrdValue(k.clone())) {
+                                return Err(Error::Malformed);
+                            }
+                        }
+                        return Ok(0);
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            MapDupGuard::Tree(set) => {
+                if set.contains(&OrdValue(k.clone())) {
+                    return Err(Error::Malformed);
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    fn record(&mut self, idx: usize, m: &[(Value, Value)], h: u64) {
+        match self {
+            MapDupGuard::Linear { seed } => {
+                if m.len() >= LINEAR_DUP_LIMIT {
+                    let seed = *seed;
+                    let mut slots = vec![u32::MAX; 64];
+                    let mut hashes = Vec::with_capacity(64);
+                    for (i, (old_k, _)) in m.iter().enumerate() {
+                        let kh = hash_value(old_k, seed);
+                        hashes.push(kh);
+                        let pos = probe_empty(&slots, kh);
+                        slots[pos] = i as u32;
+                    }
+                    *self = MapDupGuard::Hashed { seed, slots, hashes };
+                }
+            }
+            MapDupGuard::Hashed { slots, hashes, .. } => {
+                if idx >= u32::MAX as usize {
+                    self.upgrade_to_tree(m);
+                    return;
+                }
+                if (hashes.len() + 1) * 2 >= slots.len() {
+                    let mut new_slots = vec![u32::MAX; slots.len() * 2];
+                    for (i, &kh) in hashes.iter().enumerate() {
+                        let pos = probe_empty(&new_slots, kh);
+                        new_slots[pos] = i as u32;
+                    }
+                    *slots = new_slots;
+                }
+                hashes.push(h);
+                let pos = probe_empty(slots, h);
+                slots[pos] = idx as u32;
+            }
+            MapDupGuard::Tree(set) => {
+                set.insert(OrdValue(m[idx].0.clone()));
+            }
+        }
+    }
+}
+
+struct Reader<'a> { b: &'a [u8], at: usize, seed: u64 }
 
 impl<'a> Reader<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        let stack_salt = (&b as *const &[u8] as usize) as u64;
+        let ptr_salt = (b.as_ptr() as usize) as u64;
+        let seed = mix64(stack_salt ^ ptr_salt.rotate_left(13) ^ (b.len() as u64));
+        Reader { b, at: 0, seed }
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.at.checked_add(n).ok_or(Error::Malformed)?;
         let s = self.b.get(self.at..end).ok_or(Error::Malformed)?;
@@ -131,10 +382,11 @@ impl<'a> Reader<'a> {
             _ => return Err(Error::Malformed), // indefinite lengths and reserved values
         })
     }
-    fn len(&mut self, info: u8) -> Result<usize> {
+    fn len(&mut self, info: u8, min_bytes_per_elem: u64) -> Result<usize> {
         let n = self.arg(info)?;
-        // Every element takes at least one byte, so a count beyond what is left is a lie.
-        if n > (self.b.len() - self.at) as u64 { return Err(Error::Malformed) }
+        let rem = (self.b.len() - self.at) as u64;
+        // Every entry requires at least `min_bytes_per_elem` bytes (1 for arrays/strings, 2 for maps).
+        if n > rem / min_bytes_per_elem { return Err(Error::Malformed) }
         Ok(n as usize)
     }
     fn value(&mut self, depth: usize) -> Result<Value> {
@@ -144,26 +396,29 @@ impl<'a> Reader<'a> {
         Ok(match major {
             0 => Value::Uint(self.arg(info)?),
             1 => Value::Neg(self.arg(info)?),
-            2 => { let n = self.len(info)?; Value::Bytes(self.take(n)?.to_vec()) }
+            2 => { let n = self.len(info, 1)?; Value::Bytes(self.take(n)?.to_vec()) }
             3 => {
-                let n = self.len(info)?;
+                let n = self.len(info, 1)?;
                 let s = core::str::from_utf8(self.take(n)?).map_err(|_| Error::Malformed)?;
                 Value::Text(String::from(s))
             }
             4 => {
-                let n = self.len(info)?;
-                let mut a = Vec::with_capacity(n);
+                let n = self.len(info, 1)?;
+                let mut a = Vec::with_capacity(n.min(64));
                 for _ in 0..n { a.push(self.value(depth + 1)?) }
                 Value::Array(a)
             }
             5 => {
-                let n = self.len(info)?;
-                let mut m = Vec::with_capacity(n);
+                let n = self.len(info, 2)?;
+                let mut m = Vec::with_capacity(n.min(64));
+                let mut dup = MapDupGuard::new(self.seed ^ (depth as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 for _ in 0..n {
                     let k = self.value(depth + 1)?;
+                    let h = dup.check_unique(&m, &k)?;
                     let v = self.value(depth + 1)?;
-                    if m.iter().any(|(old, _)| *old == k) { return Err(Error::Malformed) }
+                    let idx = m.len();
                     m.push((k, v));
+                    dup.record(idx, &m, h);
                 }
                 Value::Map(m)
             }
@@ -205,5 +460,68 @@ mod tests {
         assert!(Value::decode(&[0xa2, 0x01, 0x02, 0x01, 0x03]).is_err());
         assert!(Value::decode(&[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
         assert!(Value::decode(&[0x01, 0x01]).is_err());
+    }
+
+    #[test]
+    fn variant_tag_separation_and_tree_fallback_reject_duplicates() {
+        // Variant tag must be mixed independently of payload so Uint(0x00) != Neg(0x33) for all seeds.
+        for seed in [0u64, 1, 0x9e37_79b9_7f4a_7c15, u64::MAX] {
+            assert_ne!(hash_value(&Value::Uint(0x00), seed), hash_value(&Value::Neg(0x33), seed));
+            assert_ne!(hash_value(&Value::Bool(false), seed), hash_value(&Value::Uint(0x77 ^ 0x11), seed));
+        }
+
+        // Exercise MapDupGuard::Hashed -> Tree fallback when probes exceed MAX_HASH_PROBES.
+        let mut m: Vec<(Value, Value)> = (0..130u64).map(|i| (Value::Uint(i), Value::Null)).collect();
+        let seed = 0x1234_5678u64;
+        let k_new = Value::Uint(999);
+        let h_target = hash_value(&k_new, seed);
+        let mask = 255usize;
+        let start = (h_target as usize) & mask;
+        let mut slots = vec![u32::MAX; 256];
+        let mut hashes = vec![0u64; 130];
+        // Pack 130 consecutive slots starting at `k_new`'s bucket with distinct hashes to force >128 probes.
+        for offset in 0..130usize {
+            let pos = (start + offset) & mask;
+            slots[pos] = offset as u32;
+            hashes[offset] = h_target.wrapping_add(offset as u64 + 1);
+        }
+        let mut guard = MapDupGuard::Hashed { seed, slots, hashes };
+
+        // New key exceeds MAX_HASH_PROBES, triggers upgrade to MapDupGuard::Tree, and is accepted.
+        let h = guard.check_unique(&m, &k_new).unwrap();
+        assert!(matches!(guard, MapDupGuard::Tree(_)));
+        let idx = m.len();
+        m.push((k_new.clone(), Value::Null));
+        guard.record(idx, &m, h);
+
+        // Once in Tree mode, both earlier keys and the newly inserted key are rejected as duplicates.
+        assert_eq!(guard.check_unique(&m, &Value::Uint(0)), Err(Error::Malformed));
+        assert_eq!(guard.check_unique(&m, &k_new), Err(Error::Malformed));
+        let k_other = Value::Array(vec![Value::Uint(1), Value::Text(String::from("x"))]);
+        assert!(guard.check_unique(&m, &k_other).is_ok());
+
+        // Verify OrdValue total order matches Value::PartialEq across all variants.
+        let all = [
+            Value::Uint(0),
+            Value::Uint(1),
+            Value::Neg(0),
+            Value::Neg(1),
+            Value::Bytes(vec![]),
+            Value::Bytes(vec![1]),
+            Value::text(""),
+            Value::text("a"),
+            Value::Array(vec![]),
+            Value::Array(vec![Value::Uint(1)]),
+            Value::Map(vec![]),
+            Value::Map(vec![(Value::Uint(1), Value::Null)]),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Null,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(OrdValue(a.clone()).cmp(&OrdValue(b.clone())), i.cmp(&j));
+            }
+        }
     }
 }

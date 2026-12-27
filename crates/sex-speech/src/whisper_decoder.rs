@@ -112,7 +112,33 @@ pub trait TokenVocab {
 }
 
 /// Simple slice-backed `(token_id, text)` vocabulary table.
+///
+/// [`TokenVocab::token_text`] performs a linear scan so unsorted, sparse tables work
+/// out of the box. When the caller guarantees ordering or dense indexing, prefer
+/// [`Self::token_text_sorted`] (`O(log V)`) or [`Self::token_text_direct`] (`O(1)`).
 pub struct SliceVocab<'a>(pub &'a [(u32, &'a str)]);
+
+impl<'a> SliceVocab<'a> {
+    /// `O(log V)` binary-search lookup when the backing slice is sorted ascending by `token_id`.
+    #[inline]
+    pub fn token_text_sorted(&self, token_id: u32) -> Option<&'a str> {
+        self.0
+            .binary_search_by_key(&token_id, |&(id, _)| id)
+            .ok()
+            .map(|idx| self.0[idx].1)
+    }
+
+    /// `O(1)` direct-index lookup when `token_id` matches its slice position.
+    ///
+    /// Falls back to `None` safely if the index is out of bounds or holds a different id.
+    #[inline]
+    pub fn token_text_direct(&self, token_id: u32) -> Option<&'a str> {
+        self.0
+            .get(token_id as usize)
+            .filter(|&&(id, _)| id == token_id)
+            .map(|&(_, s)| s)
+    }
+}
 
 impl<'a> TokenVocab for SliceVocab<'a> {
     fn token_text(&self, token_id: u32) -> Option<&str> {
@@ -239,39 +265,154 @@ fn projected_ngram_repeats(text_tokens: &[u32], candidate: u32, window: usize) -
     max_reps
 }
 
-/// Numerically stable log-softmax over sparse `(token_id, logit)` candidates.
-fn sparse_log_softmax(logits: &[(u32, f32)]) -> Vec<(u32, f32, f32)> {
-    if logits.is_empty() {
-        return Vec::new();
-    }
-    let mut max_logit = f32::NEG_INFINITY;
-    for &(_, l) in logits {
-        if l.is_finite() && l > max_logit {
-            max_logit = l;
+/// Raw finite candidate produced by [`sparse_log_softmax_into`].
+#[derive(Clone, Copy)]
+struct ScoredCand {
+    tok: u32,
+    lp: f32,
+    orig_idx: usize,
+}
+
+/// Accepted top-`beam_size` candidate for one hypothesis before child materialization.
+#[derive(Clone, Copy)]
+struct AcceptedCand {
+    tok: u32,
+    adj_lp: f32,
+    raw_lp: f32,
+    orig_idx: usize,
+    penalized: bool,
+}
+
+/// Deferred child hypothesis awaiting final top-`beam_size` pruning.
+#[derive(Clone, Copy)]
+enum PendingChild {
+    /// Keep an existing finished (or terminated) beam as-is.
+    Keep {
+        parent_idx: usize,
+        norm_score: f32,
+        mark_finished: bool,
+        mark_suppressed: bool,
+    },
+    /// Extend an active beam with one accepted token.
+    Extend {
+        parent_idx: usize,
+        tok: u32,
+        adj_lp: f32,
+        raw_lp: f32,
+        suppressed: bool,
+        norm_score: f32,
+    },
+}
+
+impl PendingChild {
+    #[inline]
+    fn norm_score(&self) -> f32 {
+        match *self {
+            PendingChild::Keep { norm_score, .. } | PendingChild::Extend { norm_score, .. } => {
+                norm_score
+            }
         }
     }
-    if !max_logit.is_finite() {
-        return Vec::new();
+
+    #[inline]
+    fn parent_idx(&self) -> usize {
+        match *self {
+            PendingChild::Keep { parent_idx, .. } | PendingChild::Extend { parent_idx, .. } => {
+                parent_idx
+            }
+        }
+    }
+}
+
+#[inline]
+fn normalized_score_for(sum_logprob: f32, gen_len: usize, length_penalty: f32) -> f32 {
+    let len = gen_len.max(1) as f64;
+    let denom = if (length_penalty - 1.0).abs() < 1.0e-6 {
+        len
+    } else if length_penalty <= 0.0 {
+        1.0
+    } else {
+        exp_f64((length_penalty as f64) * ln_f64(len))
+    };
+    (sum_logprob as f64 / denom) as f32
+}
+
+/// Numerically stable log-softmax into a caller-owned scratch buffer.
+///
+/// Stores raw finite `(tok, logit, orig_idx)` entries without a third rewrite pass over
+/// the whole vocab; callers compute `lp = (logit as f64 - log_z) as f32` and
+/// `prob = exp_f64(lp)` only for the small top-K prefix actually inspected.
+/// Returns `Some((log_z, top_raw_tok, first_max_idx))`.
+fn sparse_log_softmax_into(
+    logits: &[(u32, f32)],
+    out: &mut Vec<ScoredCand>,
+) -> Option<(f64, u32, usize)> {
+    out.clear();
+    if logits.is_empty() {
+        return None;
+    }
+
+    out.reserve(logits.len());
+    let mut max_logit = f32::NEG_INFINITY;
+    let mut first_max_idx = 0usize;
+    let mut top_raw_tok = 0u32;
+    let mut orig_idx = 0usize;
+    for &(tok, l) in logits {
+        if l.is_finite() {
+            if l > max_logit {
+                max_logit = l;
+                first_max_idx = orig_idx;
+                top_raw_tok = tok;
+            } else if l == max_logit {
+                // Match Iterator::max_by last-element tie behavior.
+                top_raw_tok = tok;
+            }
+            out.push(ScoredCand { tok, lp: l, orig_idx });
+            orig_idx += 1;
+        }
+    }
+    if out.is_empty() || !max_logit.is_finite() {
+        out.clear();
+        return None;
     }
 
     let mut sum_exp = 0.0_f64;
-    for &(_, l) in logits {
-        if l.is_finite() {
-            sum_exp += exp_f64((l - max_logit) as f64);
-        }
+    let max_d = max_logit as f64;
+    for c in out.iter() {
+        sum_exp += exp_f64(c.lp as f64 - max_d);
     }
-    let log_z = (max_logit as f64) + ln_f64(sum_exp.max(1.0e-30));
+    let log_z = max_d + ln_f64(sum_exp.max(1.0e-30));
 
-    let mut out = Vec::with_capacity(logits.len());
-    for &(tok, l) in logits {
-        if !l.is_finite() {
-            continue;
-        }
-        let lp = (l as f64 - log_z) as f32;
-        let prob = exp_f64(lp as f64).clamp(0.0, 1.0) as f32;
-        out.push((tok, lp, prob));
+    Some((log_z, top_raw_tok, first_max_idx))
+}
+
+#[inline]
+fn cmp_scored_desc(a: &ScoredCand, b: &ScoredCand) -> core::cmp::Ordering {
+    b.lp.total_cmp(&a.lp).then_with(|| a.orig_idx.cmp(&b.orig_idx))
+}
+
+#[inline]
+fn cmp_accepted_desc(adj_a: f32, idx_a: usize, adj_b: f32, idx_b: usize) -> core::cmp::Ordering {
+    adj_b.total_cmp(&adj_a).then_with(|| idx_a.cmp(&idx_b))
+}
+
+#[inline]
+fn insert_accepted(accepted: &mut Vec<AcceptedCand>, cand: AcceptedCand, beam_size: usize) {
+    let mut pos = accepted.len();
+    while pos > 0
+        && cmp_accepted_desc(cand.adj_lp, cand.orig_idx, accepted[pos - 1].adj_lp, accepted[pos - 1].orig_idx)
+            == core::cmp::Ordering::Less
+    {
+        pos -= 1;
     }
-    out
+    if pos < beam_size {
+        if accepted.len() < beam_size {
+            accepted.insert(pos, cand);
+        } else {
+            accepted.pop();
+            accepted.insert(pos, cand);
+        }
+    }
 }
 
 /// Whisper-compatible greedy and bounded beam-search STT decoder.
@@ -323,6 +464,12 @@ impl BeamDecoder {
         F: FnMut(&[u32]) -> Vec<(u32, f32)>,
     {
         let beam_size = self.config.beam_size;
+        let lp_exp = self.config.length_penalty;
+        let suppress_reps = self.config.suppress_repetition_loops;
+        let rep_window = self.config.repetition_window;
+        let max_ngram_repeat = self.config.max_ngram_repeat;
+        let rep_penalty = self.config.repetition_penalty;
+
         let mut any_repetition_suppressed = false;
         let mut beams = vec![Hypothesis {
             full_tokens: prompt.to_vec(),
@@ -335,115 +482,294 @@ impl BeamDecoder {
             repetition_suppressed: false,
         }];
 
+        // Reused scratch buffers across all beam steps.
+        let mut scored: Vec<ScoredCand> = Vec::new();
+        let mut accepted: Vec<AcceptedCand> = Vec::with_capacity(beam_size);
+        let mut pending: Vec<PendingChild> = Vec::with_capacity(beam_size * beam_size);
+        let mut next_beams: Vec<Hypothesis> = Vec::with_capacity(beam_size);
+        let mut parent_uses: Vec<usize> = Vec::with_capacity(beam_size);
+
         for _step in 0..self.config.max_tokens {
             if beams.iter().all(|b| b.finished) {
                 break;
             }
 
-            let mut next_beams: Vec<Hypothesis> = Vec::with_capacity(beam_size * 4);
+            pending.clear();
 
-            for hyp in &beams {
+            for (parent_idx, hyp) in beams.iter().enumerate() {
                 if hyp.finished {
-                    next_beams.push(hyp.clone());
+                    pending.push(PendingChild::Keep {
+                        parent_idx,
+                        norm_score: hyp.normalized_score(lp_exp),
+                        mark_finished: false,
+                        mark_suppressed: false,
+                    });
                     continue;
                 }
 
                 let raw = next_logits(&hyp.full_tokens);
-                let mut scored = sparse_log_softmax(&raw);
-                if scored.is_empty() {
-                    let mut done = hyp.clone();
-                    done.finished = true;
-                    next_beams.push(done);
+                let Some((log_z, top_raw_tok, first_max_idx)) =
+                    sparse_log_softmax_into(&raw, &mut scored)
+                else {
+                    pending.push(PendingChild::Keep {
+                        parent_idx,
+                        norm_score: hyp.normalized_score(lp_exp),
+                        mark_finished: true,
+                        mark_suppressed: false,
+                    });
                     continue;
-                }
+                };
 
-                // Identify the model's unpenalized top-1 choice for repetition telemetry.
-                let top_raw_tok = scored
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|&(t, _, _)| t);
-
-                // Filter/penalize candidates according to timestamp monotonicity and repetition guard.
-                let mut valid: Vec<(u32, f32, f32, bool)> = Vec::with_capacity(scored.len());
+                // Check whether the model's unpenalized top-1 choice triggers hard suppression,
+                // preserving exact telemetry even if a tie fills the beam earlier.
                 let mut suppressed_any = false;
-
-                for (tok, mut lp, prob) in scored.drain(..) {
-                    if let Some(ts_ms) = timestamp_token_to_ms(tok) {
-                        if let Some(prev_ms) = hyp.last_timestamp_ms {
-                            if ts_ms < prev_ms {
-                                continue;
-                            }
-                        }
-                        valid.push((tok, lp, prob, false));
-                    } else if tok == TOKEN_EOT || tok == TOKEN_SOT || tok == TOKEN_NO_TIMESTAMPS {
-                        valid.push((tok, lp, prob, false));
-                    } else if self.config.suppress_repetition_loops {
-                        let reps = projected_ngram_repeats(
-                            &hyp.text_tokens,
-                            tok,
-                            self.config.repetition_window,
-                        );
-                        if reps > self.config.max_ngram_repeat {
-                            // Hard-suppress runaway repetition loops.
-                            if Some(tok) == top_raw_tok {
-                                suppressed_any = true;
-                                any_repetition_suppressed = true;
-                            }
-                            continue;
-                        } else if reps >= 2 {
-                            lp -= self.config.repetition_penalty * (reps - 1) as f32;
-                            valid.push((tok, lp, prob, true));
-                        } else {
-                            valid.push((tok, lp, prob, false));
-                        }
-                    } else {
-                        valid.push((tok, lp, prob, false));
+                if suppress_reps
+                    && timestamp_token_to_ms(top_raw_tok).is_none()
+                    && top_raw_tok != TOKEN_EOT
+                    && top_raw_tok != TOKEN_SOT
+                    && top_raw_tok != TOKEN_NO_TIMESTAMPS
+                {
+                    let reps = projected_ngram_repeats(&hyp.text_tokens, top_raw_tok, rep_window);
+                    if reps > max_ngram_repeat {
+                        suppressed_any = true;
+                        any_repetition_suppressed = true;
                     }
                 }
 
-                if valid.is_empty() {
-                    // All candidates were suppressed (e.g. model stuck in a loop): terminate cleanly.
-                    let mut done = hyp.clone();
-                    done.finished = true;
-                    done.repetition_suppressed = true;
-                    next_beams.push(done);
+                accepted.clear();
+
+                // Fast path for greedy decoding: evaluate only the single highest-raw-lp token first.
+                let mut greedy_done = false;
+                if beam_size == 1 {
+                    let cand = scored[first_max_idx];
+                    let cand_lp = (cand.lp as f64 - log_z) as f32;
+                    if let Some(ts_ms) = timestamp_token_to_ms(cand.tok) {
+                        if hyp.last_timestamp_ms.map_or(true, |prev| ts_ms >= prev) {
+                            accepted.push(AcceptedCand {
+                                tok: cand.tok,
+                                adj_lp: cand_lp,
+                                raw_lp: cand_lp,
+                                orig_idx: cand.orig_idx,
+                                penalized: false,
+                            });
+                            greedy_done = true;
+                        }
+                    } else if cand.tok == TOKEN_EOT
+                        || cand.tok == TOKEN_SOT
+                        || cand.tok == TOKEN_NO_TIMESTAMPS
+                        || !suppress_reps
+                    {
+                        accepted.push(AcceptedCand {
+                            tok: cand.tok,
+                            adj_lp: cand_lp,
+                            raw_lp: cand_lp,
+                            orig_idx: cand.orig_idx,
+                            penalized: false,
+                        });
+                        greedy_done = true;
+                    } else {
+                        let reps = projected_ngram_repeats(&hyp.text_tokens, cand.tok, rep_window);
+                        if reps < 2 {
+                            accepted.push(AcceptedCand {
+                                tok: cand.tok,
+                                adj_lp: cand_lp,
+                                raw_lp: cand_lp,
+                                orig_idx: cand.orig_idx,
+                                penalized: false,
+                            });
+                            greedy_done = true;
+                        }
+                    }
+                }
+
+                if !greedy_done {
+                    // Chunked partial selection in descending raw logit order (monotonic with
+                    // log-probability). Compute `lp = (logit - log_z) as f32` only for the
+                    // inspected prefix, and stop once raw_lp drops below the beam_size-th
+                    // adjusted score.
+                    let total = scored.len();
+                    let mut pos = 0usize;
+                    let mut window = (beam_size * 4).max(16);
+
+                    'scan: while pos < total {
+                        let rem = total - pos;
+                        let take = window.min(rem);
+                        if take < rem {
+                            scored[pos..].select_nth_unstable_by(take - 1, cmp_scored_desc);
+                        }
+                        let chunk = &mut scored[pos..pos + take];
+                        for c in chunk.iter_mut() {
+                            c.lp = (c.lp as f64 - log_z) as f32;
+                        }
+                        chunk.sort_unstable_by(cmp_scored_desc);
+
+                        for &cand in chunk.iter() {
+                            if accepted.len() == beam_size {
+                                let kth = accepted[beam_size - 1];
+                                if cand.lp < kth.adj_lp {
+                                    break 'scan;
+                                }
+                            }
+
+                            let tok = cand.tok;
+                            if let Some(ts_ms) = timestamp_token_to_ms(tok) {
+                                if let Some(prev_ms) = hyp.last_timestamp_ms {
+                                    if ts_ms < prev_ms {
+                                        continue;
+                                    }
+                                }
+                                insert_accepted(
+                                    &mut accepted,
+                                    AcceptedCand {
+                                        tok,
+                                        adj_lp: cand.lp,
+                                        raw_lp: cand.lp,
+                                        orig_idx: cand.orig_idx,
+                                        penalized: false,
+                                    },
+                                    beam_size,
+                                );
+                            } else if tok == TOKEN_EOT
+                                || tok == TOKEN_SOT
+                                || tok == TOKEN_NO_TIMESTAMPS
+                                || !suppress_reps
+                            {
+                                insert_accepted(
+                                    &mut accepted,
+                                    AcceptedCand {
+                                        tok,
+                                        adj_lp: cand.lp,
+                                        raw_lp: cand.lp,
+                                        orig_idx: cand.orig_idx,
+                                        penalized: false,
+                                    },
+                                    beam_size,
+                                );
+                            } else {
+                                let reps = projected_ngram_repeats(&hyp.text_tokens, tok, rep_window);
+                                if reps > max_ngram_repeat {
+                                    continue;
+                                }
+                                let (adj_lp, penalized) = if reps >= 2 {
+                                    (cand.lp - rep_penalty * (reps - 1) as f32, true)
+                                } else {
+                                    (cand.lp, false)
+                                };
+                                insert_accepted(
+                                    &mut accepted,
+                                    AcceptedCand {
+                                        tok,
+                                        adj_lp,
+                                        raw_lp: cand.lp,
+                                        orig_idx: cand.orig_idx,
+                                        penalized,
+                                    },
+                                    beam_size,
+                                );
+                            }
+                        }
+
+                        pos += take;
+                        window = window.saturating_mul(2);
+                    }
+                }
+
+                if accepted.is_empty() {
+                    pending.push(PendingChild::Keep {
+                        parent_idx,
+                        norm_score: hyp.normalized_score(lp_exp),
+                        mark_finished: true,
+                        mark_suppressed: true,
+                    });
                     continue;
                 }
 
-                // Sort candidates descending by adjusted logprob.
-                valid.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-                for &(tok, lp, prob, penalized) in valid.iter().take(beam_size) {
-                    let mut child = hyp.clone();
-                    child.full_tokens.push(tok);
-                    child.gen_tokens.push(tok);
-                    child.gen_probs.push(prob);
-                    child.sum_logprob += lp;
-                    child.repetition_suppressed |= suppressed_any || penalized;
-
-                    if tok == TOKEN_EOT {
-                        child.finished = true;
-                    } else if let Some(ts_ms) = timestamp_token_to_ms(tok) {
-                        child.last_timestamp_ms = Some(ts_ms);
-                    } else if tok != TOKEN_SOT && tok != TOKEN_NO_TIMESTAMPS {
-                        child.text_tokens.push(tok);
-                    }
-                    next_beams.push(child);
+                let next_gen_len = hyp.gen_tokens.len() + 1;
+                for &acc in &accepted {
+                    let sum_lp = hyp.sum_logprob + acc.adj_lp;
+                    pending.push(PendingChild::Extend {
+                        parent_idx,
+                        tok: acc.tok,
+                        adj_lp: acc.adj_lp,
+                        raw_lp: acc.raw_lp,
+                        suppressed: suppressed_any || acc.penalized,
+                        norm_score: normalized_score_for(sum_lp, next_gen_len, lp_exp),
+                    });
                 }
             }
 
-            // Prune to top `beam_size` hypotheses by length-normalized score.
-            let lp_exp = self.config.length_penalty;
-            next_beams.sort_by(|a, b| {
-                b.normalized_score(lp_exp)
-                    .total_cmp(&a.normalized_score(lp_exp))
-            });
-            next_beams.truncate(beam_size);
-            beams = next_beams;
+            // Prune to top `beam_size` pending children BEFORE materializing/cloning any Vecs.
+            pending.sort_by(|a, b| b.norm_score().total_cmp(&a.norm_score()));
+            pending.truncate(beam_size);
+
+            // Count surviving children per parent so the last child moves the parent
+            // directly (zero clones for unshared parents, k-1 clones for k siblings).
+            parent_uses.clear();
+            parent_uses.resize(beams.len(), 0);
+            for item in &pending {
+                parent_uses[item.parent_idx()] += 1;
+            }
+            next_beams.clear();
+
+            for &item in &pending {
+                let p_idx = item.parent_idx();
+                parent_uses[p_idx] -= 1;
+                let mut child = if parent_uses[p_idx] == 0 {
+                    core::mem::replace(
+                        &mut beams[p_idx],
+                        Hypothesis {
+                            full_tokens: Vec::new(),
+                            gen_tokens: Vec::new(),
+                            gen_probs: Vec::new(),
+                            text_tokens: Vec::new(),
+                            sum_logprob: 0.0,
+                            last_timestamp_ms: None,
+                            finished: false,
+                            repetition_suppressed: false,
+                        },
+                    )
+                } else {
+                    beams[p_idx].clone()
+                };
+
+                match item {
+                    PendingChild::Keep {
+                        mark_finished,
+                        mark_suppressed,
+                        ..
+                    } => {
+                        child.finished |= mark_finished;
+                        child.repetition_suppressed |= mark_suppressed;
+                    }
+                    PendingChild::Extend {
+                        tok,
+                        adj_lp,
+                        raw_lp,
+                        suppressed,
+                        ..
+                    } => {
+                        let prob = exp_f64(raw_lp as f64).clamp(0.0, 1.0) as f32;
+                        child.full_tokens.push(tok);
+                        child.gen_tokens.push(tok);
+                        child.gen_probs.push(prob);
+                        child.sum_logprob += adj_lp;
+                        child.repetition_suppressed |= suppressed;
+                        if tok == TOKEN_EOT {
+                            child.finished = true;
+                        } else if let Some(ts_ms) = timestamp_token_to_ms(tok) {
+                            child.last_timestamp_ms = Some(ts_ms);
+                        } else if tok != TOKEN_SOT && tok != TOKEN_NO_TIMESTAMPS {
+                            child.text_tokens.push(tok);
+                        }
+                    }
+                }
+                next_beams.push(child);
+            }
+
+            core::mem::swap(&mut beams, &mut next_beams);
         }
 
         // Prefer the best finished hypothesis if one exists, else the best active hypothesis.
-        let lp_exp = self.config.length_penalty;
         let best = beams
             .iter()
             .filter(|b| b.finished)

@@ -26,6 +26,18 @@ use crate::Color;
 /// switching to the O(1)-per-pixel 3-pass separable box blur approximation.
 const EXACT_GAUSSIAN_MAX_SIGMA: f32 = 16.0;
 
+/// Minimum `sigma` below which a Gaussian kernel is indistinguishable from an
+/// identity delta on 8-bit channels (and `sigma * sigma` risks underflowing to
+/// zero in `f32`).
+const MIN_BLUR_SIGMA: f32 = 1.0e-3;
+
+/// Upper bound on `sigma` for the 3-pass box blur approximation so huge finite
+/// radii (e.g. `1e9`) cannot overflow `f32` squaring or `usize` diameter math.
+const MAX_BLUR_SIGMA: f32 = 4096.0;
+
+/// Maximum per-pass box-blur radius corresponding to [`MAX_BLUR_SIGMA`].
+const MAX_BLUR_RADIUS: usize = 4096;
+
 /// Errors returned by [`parse_css_filter_list`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterParseError {
@@ -118,12 +130,12 @@ impl ColorMatrix {
         const EPS: f32 = 1.0e-5;
         let id = Self::identity();
         for i in 0..9 {
-            if libm::fabsf(self.m[i] - id.m[i]) > EPS {
+            if !(libm::fabsf(self.m[i] - id.m[i]) <= EPS) {
                 return false;
             }
         }
         for i in 0..3 {
-            if libm::fabsf(self.bias[i]) > EPS {
+            if !(libm::fabsf(self.bias[i]) <= EPS) {
                 return false;
             }
         }
@@ -173,6 +185,9 @@ impl ColorMatrix {
     pub fn from_filter(filter: CanvasFilter) -> Option<Self> {
         match filter {
             CanvasFilter::Brightness(amount) => {
+                if !amount.is_finite() {
+                    return Some(Self::identity());
+                }
                 let s = amount.max(0.0);
                 Some(Self {
                     m: [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s],
@@ -181,6 +196,9 @@ impl ColorMatrix {
                 })
             }
             CanvasFilter::Contrast(amount) => {
+                if !amount.is_finite() {
+                    return Some(Self::identity());
+                }
                 let c = amount.max(0.0);
                 let b = 0.5 * (1.0 - c);
                 Some(Self {
@@ -190,6 +208,9 @@ impl ColorMatrix {
                 })
             }
             CanvasFilter::Grayscale(amount) => {
+                if !amount.is_finite() {
+                    return Some(Self::identity());
+                }
                 let k = 1.0 - amount.clamp(0.0, 1.0);
                 Some(Self {
                     m: [
@@ -208,6 +229,9 @@ impl ColorMatrix {
                 })
             }
             CanvasFilter::Saturate(amount) => {
+                if !amount.is_finite() {
+                    return Some(Self::identity());
+                }
                 let s = amount.max(0.0);
                 Some(Self {
                     m: [
@@ -226,6 +250,9 @@ impl ColorMatrix {
                 })
             }
             CanvasFilter::Sepia(amount) => {
+                if !amount.is_finite() {
+                    return Some(Self::identity());
+                }
                 let k = 1.0 - amount.clamp(0.0, 1.0);
                 Some(Self {
                     m: [
@@ -244,6 +271,9 @@ impl ColorMatrix {
                 })
             }
             CanvasFilter::HueRotate(degrees) => {
+                if !degrees.is_finite() {
+                    return Some(Self::identity());
+                }
                 let rad = degrees * (PI / 180.0);
                 let c = cosf(rad);
                 let s = sinf(rad);
@@ -264,6 +294,9 @@ impl ColorMatrix {
                 })
             }
             CanvasFilter::Invert(amount) => {
+                if !amount.is_finite() {
+                    return Some(Self::identity());
+                }
                 let t = amount.clamp(0.0, 1.0);
                 let scale = 1.0 - 2.0 * t;
                 Some(Self {
@@ -272,11 +305,16 @@ impl ColorMatrix {
                     alpha_scale: 1.0,
                 })
             }
-            CanvasFilter::Opacity(amount) => Some(Self {
-                m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                bias: [0.0, 0.0, 0.0],
-                alpha_scale: amount.clamp(0.0, 1.0),
-            }),
+            CanvasFilter::Opacity(amount) => {
+                if !amount.is_finite() {
+                    return Some(Self::identity());
+                }
+                Some(Self {
+                    m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    bias: [0.0, 0.0, 0.0],
+                    alpha_scale: amount.clamp(0.0, 1.0),
+                })
+            }
             CanvasFilter::Blur(_) | CanvasFilter::DropShadow { .. } => None,
         }
     }
@@ -887,93 +925,181 @@ fn gaussian_blur_exact(
     }
 }
 
-fn box_blur_pass(
-    src: &[u32],
-    dst: &mut [u32],
+fn box_blur_pass_inplace(
+    buf: &mut [u32],
+    tmp: &mut [u32],
+    col_acc: &mut [[u64; 4]],
     width: usize,
     height: usize,
     radius: usize,
     edge: EdgeMode,
 ) {
-    let mut tmp = vec![0u32; width * height];
-    let diam = (radius * 2 + 1) as u32;
+    let radius = radius.clamp(1, MAX_BLUR_RADIUS);
+    let diam = (radius as u64) * 2 + 1;
     let half = diam / 2;
-    let r_i = radius as isize;
+    let r_u64 = radius as u64;
 
-    // Horizontal sliding window
+    // Horizontal sliding window (buf -> tmp): O(min(radius, width)) init + O(width) slide.
+    let h_inside_end = (radius + 1).min(width);
+    let h_right_pad = (radius + 1).saturating_sub(width) as u64;
     for y in 0..height {
-        let row = y * width;
-        let sample_h = |ix: isize| -> u32 {
-            match edge {
-                EdgeMode::Clamp => src[row + ix.clamp(0, (width - 1) as isize) as usize],
-                EdgeMode::Zero => {
-                    if ix < 0 || ix >= width as isize {
-                        0
-                    } else {
-                        src[row + ix as usize]
-                    }
-                }
-            }
-        };
-        let (mut sa, mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32, 0u32);
-        for k in -r_i..=r_i {
-            let px = sample_h(k);
-            sa += (px >> 24) & 0xFF;
-            sr += (px >> 16) & 0xFF;
-            sg += (px >> 8) & 0xFF;
-            sb += px & 0xFF;
-        }
-        for x in 0..width {
-            let oa = ((sa + half) / diam).min(255);
-            let or = ((sr + half) / diam).min(oa);
-            let og = ((sg + half) / diam).min(oa);
-            let ob = ((sb + half) / diam).min(oa);
-            tmp[row + x] = (oa << 24) | (or << 16) | (og << 8) | ob;
+        let row_off = y * width;
+        let src_row = &buf[row_off..row_off + width];
+        let out_row = &mut tmp[row_off..row_off + width];
+        let first_px = src_row[0];
+        let last_px = src_row[width - 1];
 
-            let out_px = sample_h(x as isize - r_i);
-            let in_px = sample_h(x as isize + r_i + 1);
-            sa = sa + ((in_px >> 24) & 0xFF) - ((out_px >> 24) & 0xFF);
-            sr = sr + ((in_px >> 16) & 0xFF) - ((out_px >> 16) & 0xFF);
-            sg = sg + ((in_px >> 8) & 0xFF) - ((out_px >> 8) & 0xFF);
-            sb = sb + (in_px & 0xFF) - (out_px & 0xFF);
+        let (mut sa, mut sr, mut sg, mut sb) = match edge {
+            EdgeMode::Clamp => (
+                r_u64 * (((first_px >> 24) & 0xFF) as u64)
+                    + h_right_pad * (((last_px >> 24) & 0xFF) as u64),
+                r_u64 * (((first_px >> 16) & 0xFF) as u64)
+                    + h_right_pad * (((last_px >> 16) & 0xFF) as u64),
+                r_u64 * (((first_px >> 8) & 0xFF) as u64)
+                    + h_right_pad * (((last_px >> 8) & 0xFF) as u64),
+                r_u64 * ((first_px & 0xFF) as u64) + h_right_pad * ((last_px & 0xFF) as u64),
+            ),
+            EdgeMode::Zero => (0u64, 0u64, 0u64, 0u64),
+        };
+
+        for &px in &src_row[..h_inside_end] {
+            sa += ((px >> 24) & 0xFF) as u64;
+            sr += ((px >> 16) & 0xFF) as u64;
+            sg += ((px >> 8) & 0xFF) as u64;
+            sb += (px & 0xFF) as u64;
+        }
+
+        for x in 0..width {
+            let oa = ((sa + half) / diam).min(255) as u32;
+            let or = ((sr + half) / diam).min(oa as u64) as u32;
+            let og = ((sg + half) / diam).min(oa as u64) as u32;
+            let ob = ((sb + half) / diam).min(oa as u64) as u32;
+            out_row[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+            if x + 1 < width {
+                let out_px = if x >= radius {
+                    src_row[x - radius]
+                } else {
+                    match edge {
+                        EdgeMode::Clamp => first_px,
+                        EdgeMode::Zero => 0,
+                    }
+                };
+                let in_x = x.saturating_add(radius + 1);
+                let in_px = if in_x < width {
+                    src_row[in_x]
+                } else {
+                    match edge {
+                        EdgeMode::Clamp => last_px,
+                        EdgeMode::Zero => 0,
+                    }
+                };
+                sa = sa + (((in_px >> 24) & 0xFF) as u64) - (((out_px >> 24) & 0xFF) as u64);
+                sr = sr + (((in_px >> 16) & 0xFF) as u64) - (((out_px >> 16) & 0xFF) as u64);
+                sg = sg + (((in_px >> 8) & 0xFF) as u64) - (((out_px >> 8) & 0xFF) as u64);
+                sb = sb + ((in_px & 0xFF) as u64) - ((out_px & 0xFF) as u64);
+            }
         }
     }
 
-    // Vertical sliding window
-    for x in 0..width {
-        let sample_v = |iy: isize| -> u32 {
-            match edge {
-                EdgeMode::Clamp => tmp[iy.clamp(0, (height - 1) as isize) as usize * width + x],
-                EdgeMode::Zero => {
-                    if iy < 0 || iy >= height as isize {
-                        0
-                    } else {
-                        tmp[iy as usize * width + x]
+    // Row-major vertical sliding window (tmp -> buf): cache-friendly, O(min(radius, height)) init.
+    let v_inside_end = (radius + 1).min(height);
+    let v_bot_pad = (radius + 1).saturating_sub(height) as u64;
+    let first_row = &tmp[..width];
+    let last_row = &tmp[(height - 1) * width..height * width];
+
+    match edge {
+        EdgeMode::Clamp => {
+            for x in 0..width {
+                let fp = first_row[x];
+                let lp = last_row[x];
+                col_acc[x] = [
+                    r_u64 * (((fp >> 24) & 0xFF) as u64)
+                        + v_bot_pad * (((lp >> 24) & 0xFF) as u64),
+                    r_u64 * (((fp >> 16) & 0xFF) as u64)
+                        + v_bot_pad * (((lp >> 16) & 0xFF) as u64),
+                    r_u64 * (((fp >> 8) & 0xFF) as u64) + v_bot_pad * (((lp >> 8) & 0xFF) as u64),
+                    r_u64 * ((fp & 0xFF) as u64) + v_bot_pad * ((lp & 0xFF) as u64),
+                ];
+            }
+        }
+        EdgeMode::Zero => {
+            for acc in col_acc.iter_mut() {
+                *acc = [0, 0, 0, 0];
+            }
+        }
+    }
+
+    for k in 0..v_inside_end {
+        let src_row = &tmp[k * width..(k + 1) * width];
+        for (acc, &px) in col_acc.iter_mut().zip(src_row.iter()) {
+            acc[0] += ((px >> 24) & 0xFF) as u64;
+            acc[1] += ((px >> 16) & 0xFF) as u64;
+            acc[2] += ((px >> 8) & 0xFF) as u64;
+            acc[3] += (px & 0xFF) as u64;
+        }
+    }
+
+    for y in 0..height {
+        let dst_row = &mut buf[y * width..(y + 1) * width];
+        for (dst_px, acc) in dst_row.iter_mut().zip(col_acc.iter()) {
+            let oa = ((acc[0] + half) / diam).min(255) as u32;
+            let or = ((acc[1] + half) / diam).min(oa as u64) as u32;
+            let og = ((acc[2] + half) / diam).min(oa as u64) as u32;
+            let ob = ((acc[3] + half) / diam).min(oa as u64) as u32;
+            *dst_px = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+
+        if y + 1 < height {
+            let out_row = if y >= radius {
+                Some(&tmp[(y - radius) * width..(y - radius + 1) * width])
+            } else {
+                match edge {
+                    EdgeMode::Clamp => Some(first_row),
+                    EdgeMode::Zero => None,
+                }
+            };
+            let in_y = y.saturating_add(radius + 1);
+            let in_row = if in_y < height {
+                Some(&tmp[in_y * width..(in_y + 1) * width])
+            } else {
+                match edge {
+                    EdgeMode::Clamp => Some(last_row),
+                    EdgeMode::Zero => None,
+                }
+            };
+            match (in_row, out_row) {
+                (Some(ir), Some(or)) => {
+                    for ((acc, &in_px), &out_px) in
+                        col_acc.iter_mut().zip(ir.iter()).zip(or.iter())
+                    {
+                        acc[0] = acc[0] + (((in_px >> 24) & 0xFF) as u64)
+                            - (((out_px >> 24) & 0xFF) as u64);
+                        acc[1] = acc[1] + (((in_px >> 16) & 0xFF) as u64)
+                            - (((out_px >> 16) & 0xFF) as u64);
+                        acc[2] = acc[2] + (((in_px >> 8) & 0xFF) as u64)
+                            - (((out_px >> 8) & 0xFF) as u64);
+                        acc[3] = acc[3] + ((in_px & 0xFF) as u64) - ((out_px & 0xFF) as u64);
                     }
                 }
+                (Some(ir), None) => {
+                    for (acc, &in_px) in col_acc.iter_mut().zip(ir.iter()) {
+                        acc[0] += ((in_px >> 24) & 0xFF) as u64;
+                        acc[1] += ((in_px >> 16) & 0xFF) as u64;
+                        acc[2] += ((in_px >> 8) & 0xFF) as u64;
+                        acc[3] += (in_px & 0xFF) as u64;
+                    }
+                }
+                (None, Some(or)) => {
+                    for (acc, &out_px) in col_acc.iter_mut().zip(or.iter()) {
+                        acc[0] -= ((out_px >> 24) & 0xFF) as u64;
+                        acc[1] -= ((out_px >> 16) & 0xFF) as u64;
+                        acc[2] -= ((out_px >> 8) & 0xFF) as u64;
+                        acc[3] -= (out_px & 0xFF) as u64;
+                    }
+                }
+                (None, None) => {}
             }
-        };
-        let (mut sa, mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32, 0u32);
-        for k in -r_i..=r_i {
-            let px = sample_v(k);
-            sa += (px >> 24) & 0xFF;
-            sr += (px >> 16) & 0xFF;
-            sg += (px >> 8) & 0xFF;
-            sb += px & 0xFF;
-        }
-        for y in 0..height {
-            let oa = ((sa + half) / diam).min(255);
-            let or = ((sr + half) / diam).min(oa);
-            let og = ((sg + half) / diam).min(oa);
-            let ob = ((sb + half) / diam).min(oa);
-            dst[y * width + x] = (oa << 24) | (or << 16) | (og << 8) | ob;
-
-            let out_px = sample_v(y as isize - r_i);
-            let in_px = sample_v(y as isize + r_i + 1);
-            sa = sa + ((in_px >> 24) & 0xFF) - ((out_px >> 24) & 0xFF);
-            sr = sr + ((in_px >> 16) & 0xFF) - ((out_px >> 16) & 0xFF);
-            sg = sg + ((in_px >> 8) & 0xFF) - ((out_px >> 8) & 0xFF);
-            sb = sb + (in_px & 0xFF) - (out_px & 0xFF);
         }
     }
 }
@@ -981,17 +1107,19 @@ fn box_blur_pass(
 fn gaussian_blur_box3(buf: &mut [u32], width: usize, height: usize, sigma: f32, edge: EdgeMode) {
     // 3-pass box blur radius approximating Gaussian std dev `sigma`:
     // W_ideal = sqrt(12 * sigma^2 / 3 + 1) = sqrt(4 * sigma^2 + 1).
-    let w_ideal = sqrtf(4.0 * sigma * sigma + 1.0);
+    let clamped_sigma = sigma.clamp(EXACT_GAUSSIAN_MAX_SIGMA, MAX_BLUR_SIGMA);
+    let w_ideal = sqrtf(4.0 * clamped_sigma * clamped_sigma + 1.0);
     let mut wl = floorf(w_ideal) as usize;
     if wl % 2 == 0 {
         wl = wl.saturating_sub(1);
     }
-    let radius = (wl / 2).max(1);
-    let mut scratch = vec![0u32; width * height];
-    box_blur_pass(buf, &mut scratch, width, height, radius, edge);
-    box_blur_pass(&scratch, buf, width, height, radius, edge);
-    box_blur_pass(buf, &mut scratch, width, height, radius, edge);
-    buf[..width * height].copy_from_slice(&scratch);
+    let radius = (wl / 2).clamp(1, MAX_BLUR_RADIUS);
+    let len = width * height;
+    let mut tmp = vec![0u32; len];
+    let mut col_acc = vec![[0u64; 4]; width];
+    box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
+    box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
+    box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
 }
 
 fn gaussian_blur_with_edge(
@@ -1001,7 +1129,10 @@ fn gaussian_blur_with_edge(
     sigma: f32,
     edge: EdgeMode,
 ) {
-    if width == 0 || height == 0 || buf.len() < width * height || !(sigma > 0.0) {
+    let Some(len) = width.checked_mul(height) else {
+        return;
+    };
+    if len == 0 || buf.len() < len || !sigma.is_finite() || sigma < MIN_BLUR_SIGMA {
         return;
     }
     if sigma <= EXACT_GAUSSIAN_MAX_SIGMA {
@@ -1047,25 +1178,38 @@ fn apply_drop_shadow(
     blur_radius: f32,
     color: Color,
 ) {
-    let len = width * height;
-    if len == 0 || buf.len() < len || color.a() == 0 {
+    let Some(len) = width.checked_mul(height) else {
+        return;
+    };
+    if len == 0
+        || buf.len() < len
+        || color.a() == 0
+        || !offset_x.is_finite()
+        || !offset_y.is_finite()
+    {
         return;
     }
-    let dx = floorf(offset_x + 0.5) as isize;
-    let dy = floorf(offset_y + 0.5) as isize;
+    let dx_f = floorf(offset_x + 0.5);
+    let dy_f = floorf(offset_y + 0.5);
+    if libm::fabsf(dx_f) >= width as f32 || libm::fabsf(dy_f) >= height as f32 {
+        // Entire shadow is shifted outside the canvas buffer; no pixels change.
+        return;
+    }
+    let dx = dx_f as i64;
+    let dy = dy_f as i64;
 
     // 1. Offset source alpha into shadow buffer (stored in alpha byte).
     let mut shadow = vec![0u32; len];
     for y in 0..height {
-        let sy = y as isize - dy;
-        if sy < 0 || sy >= height as isize {
+        let sy = y as i64 - dy;
+        if sy < 0 || sy >= height as i64 {
             continue;
         }
         let srow = sy as usize * width;
         let drow = y * width;
         for x in 0..width {
-            let sx = x as isize - dx;
-            if sx < 0 || sx >= width as isize {
+            let sx = x as i64 - dx;
+            if sx < 0 || sx >= width as i64 {
                 continue;
             }
             let a = (buf[srow + sx as usize] >> 24) & 0xFF;
@@ -1074,7 +1218,7 @@ fn apply_drop_shadow(
     }
 
     // 2. Blur the shadow alpha mask with zero-padding outside bounds.
-    if blur_radius > 0.0 {
+    if blur_radius.is_finite() && blur_radius > 0.0 {
         gaussian_blur_with_edge(&mut shadow, width, height, blur_radius, EdgeMode::Zero);
     }
 

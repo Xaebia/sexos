@@ -183,11 +183,16 @@ run_stage() {
       # changes a binary, so searching from 0 every run paid every failed layout again
       # (and for services a rebuild of every crate under other RUSTFLAGS). Same cache
       # lineage, same seed, so version-to-version diffs stay meaningful.
+      # Every program this manifest links, not only the one the stage copies (also_scan,
+      # space-separated): the others are staged by copy_file and would go unscanned.
+      local also_scan f
+      also_scan="$(rg -n '^also_scan\s*=\s*"[^"]+"' "$stage" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+      layout_clean() { for f in "$src" $also_scan; do python3 scripts/key_bytes.py "$f" || return 1; done; }
       local seed=0 seedfile="$src.layout-seed" saved=""
       saved="$(cat "$seedfile" 2>/dev/null || true)"
       if [[ $saved =~ ^[1-9][0-9]*$ ]]; then
         layout_build "$saved"
-        if python3 scripts/key_bytes.py "$src" >/dev/null; then
+        if layout_clean >/dev/null; then
           echo "[layout] $src: clean at saved SEX_LAYOUT_SEED=$saved"
           seed=-1
         else
@@ -196,7 +201,7 @@ run_stage() {
       fi
       if [[ $seed -eq 0 ]]; then
         layout_build ""
-        while ! python3 scripts/key_bytes.py "$src"; do
+        while ! layout_clean; do
           seed=$((seed + 1))
           [[ $seed -le 512 ]] || { echo "[FAIL] $src holds a refused instruction at every layout tried"; exit 1; }
           echo "[layout] $src: linking again with SEX_LAYOUT_SEED=$seed"

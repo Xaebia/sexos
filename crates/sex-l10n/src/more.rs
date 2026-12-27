@@ -82,8 +82,7 @@ pub const MORE: &[Language] = &[
     l("so", "Somali", "Soomaali", Script::Latin, &["us"], "Africa/Mogadishu", Conventions { am: "GH", pm: "GD", ..c('.', ',', 1, Dmy, "/", "", true, false, Monday, Q66, false) }),
     // Armenian.
     l("hy", "Armenian", "Հայերեն", Script::Armenian, &["am", "us"], "Asia/Yerevan", c(',', NB, 1, Dmy, ".", "", true, true, Monday, GUIL, false)),
-    // Arabic script, right to left.
-    l("ar", "Arabic", "العربية", Script::Arabic, &["ara", "us"], "Africa/Cairo", Conventions { am: "ص", pm: "م", ..c('.', ',', 1, Dmy, "/", "", false, false, Saturday, ("\u{201d}", "\u{201c}"), false) }),
+    // Arabic script, right to left (`ar` was promoted to `crate::LANGUAGES`).
     l("fa", "Persian", "فارسی", Script::Arabic, &["ir", "us"], "Asia/Tehran", Conventions { digits: PERS, ..c('\u{66b}', '\u{66c}', 1, Ymd, "/", "", false, true, Saturday, GUIL, false) }),
     l("ur", "Urdu", "اردو", Script::Arabic, &["pk", "us"], "Asia/Karachi", c('.', ',', 1, Dmy, "/", "", false, false, Sunday, ("\u{201d}", "\u{201c}"), false)),
     l("ps", "Pashto", "پښتو", Script::Arabic, &["af", "us"], "Asia/Kabul", Conventions { digits: PERS, ..c('\u{66b}', '\u{66c}', 1, Ymd, "/", "", false, true, Saturday, Q66, false) }),

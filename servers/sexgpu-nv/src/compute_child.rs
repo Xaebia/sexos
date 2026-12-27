@@ -43,13 +43,13 @@ const CONTROL_IDLE_WAIT_MS: u64 = 250;
 static mut ZERO_PAGE: [u8; 4096] = [0; 4096];
 
 pub(super) fn command_spans(dma: &Dma<'_>) -> Result<[MappedExtent; 8], Error> {
-    if dma.bus == 0 || dma.bus % 4096 != 0 || dma.len() != 8 * 4096 {
-        return Err(Error::Gsp("invalid private GR command DMA"));
-    }
+    let invalid = Error::Gsp("invalid private GR command DMA");
+    if dma.bus == 0 || dma.bus % 4096 != 0 { return Err(invalid); }
+    let ring = sex_gpu_nv::gr_child_dma::ring_pages(dma.len()).ok_or(invalid)? as u64 * 4096;
     Ok(core::array::from_fn(|index| {
         let bus = dma.bus + (index * 4096) as u64;
         MappedExtent { gpu_va: COMMAND_VA + (index * 4096) as u64,
-            backing: bus..bus + 4096, aperture: Aperture::CoherentSystem,
+            backing: bus..bus + if index == 7 { ring } else { 4096 }, aperture: Aperture::CoherentSystem,
             access: if matches!(index, 2 | 3 | 4 | 6 | 7) {
                 Access::ReadWrite } else { Access::ReadOnly }, privileged: false }
     }))

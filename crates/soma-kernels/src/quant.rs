@@ -249,6 +249,90 @@ impl BlockQ4K {
         }
         acc
     }
+
+    /// Compute four fused `Q4_K` dot products against the same `x` block simultaneously,
+    /// amortizing `x` loads and shared sub-block input sums (`sx_lo`, `sx_hi`) 4×.
+    #[inline]
+    pub fn dot_f32_4x(
+        b0: &Self,
+        b1: &Self,
+        b2: &Self,
+        b3: &Self,
+        x: &[f32; QK_K],
+    ) -> [f32; 4] {
+        let d0 = f16_to_f32(b0.d);
+        let m0 = f16_to_f32(b0.dmin);
+        let d1 = f16_to_f32(b1.d);
+        let m1 = f16_to_f32(b1.dmin);
+        let d2 = f16_to_f32(b2.d);
+        let m2 = f16_to_f32(b2.dmin);
+        let d3 = f16_to_f32(b3.d);
+        let m3 = f16_to_f32(b3.dmin);
+
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut acc2 = 0.0f32;
+        let mut acc3 = 0.0f32;
+
+        for j in 0..4 {
+            let x_lo_s = &x[64 * j..64 * j + 32];
+            let x_hi_s = &x[64 * j + 32..64 * j + 64];
+            let q0 = &b0.qs[32 * j..32 * j + 32];
+            let q1 = &b1.qs[32 * j..32 * j + 32];
+            let q2 = &b2.qs[32 * j..32 * j + 32];
+            let q3 = &b3.qs[32 * j..32 * j + 32];
+
+            let mut sx_lo = 0.0f32;
+            let mut sx_hi = 0.0f32;
+            let (mut s0_lo, mut s0_hi) = (0.0f32, 0.0f32);
+            let (mut s1_lo, mut s1_hi) = (0.0f32, 0.0f32);
+            let (mut s2_lo, mut s2_hi) = (0.0f32, 0.0f32);
+            let (mut s3_lo, mut s3_hi) = (0.0f32, 0.0f32);
+
+            for l in 0..32 {
+                let x_lo = x_lo_s[l];
+                let x_hi = x_hi_s[l];
+                sx_lo += x_lo;
+                sx_hi += x_hi;
+
+                let qb0 = q0[l];
+                let qb1 = q1[l];
+                let qb2 = q2[l];
+                let qb3 = q3[l];
+
+                s0_lo += ((qb0 & 0x0f) as f32) * x_lo;
+                s0_hi += ((qb0 >> 4) as f32) * x_hi;
+                s1_lo += ((qb1 & 0x0f) as f32) * x_lo;
+                s1_hi += ((qb1 >> 4) as f32) * x_hi;
+                s2_lo += ((qb2 & 0x0f) as f32) * x_lo;
+                s2_hi += ((qb2 >> 4) as f32) * x_hi;
+                s3_lo += ((qb3 & 0x0f) as f32) * x_lo;
+                s3_hi += ((qb3 >> 4) as f32) * x_hi;
+            }
+
+            let (sc0l, mn0l) = b0.unpack_scale_min(2 * j);
+            let (sc0h, mn0h) = b0.unpack_scale_min(2 * j + 1);
+            acc0 += (d0 * (sc0l as f32) * s0_lo - m0 * (mn0l as f32) * sx_lo)
+                + (d0 * (sc0h as f32) * s0_hi - m0 * (mn0h as f32) * sx_hi);
+
+            let (sc1l, mn1l) = b1.unpack_scale_min(2 * j);
+            let (sc1h, mn1h) = b1.unpack_scale_min(2 * j + 1);
+            acc1 += (d1 * (sc1l as f32) * s1_lo - m1 * (mn1l as f32) * sx_lo)
+                + (d1 * (sc1h as f32) * s1_hi - m1 * (mn1h as f32) * sx_hi);
+
+            let (sc2l, mn2l) = b2.unpack_scale_min(2 * j);
+            let (sc2h, mn2h) = b2.unpack_scale_min(2 * j + 1);
+            acc2 += (d2 * (sc2l as f32) * s2_lo - m2 * (mn2l as f32) * sx_lo)
+                + (d2 * (sc2h as f32) * s2_hi - m2 * (mn2h as f32) * sx_hi);
+
+            let (sc3l, mn3l) = b3.unpack_scale_min(2 * j);
+            let (sc3h, mn3h) = b3.unpack_scale_min(2 * j + 1);
+            acc3 += (d3 * (sc3l as f32) * s3_lo - m3 * (mn3l as f32) * sx_lo)
+                + (d3 * (sc3h as f32) * s3_hi - m3 * (mn3h as f32) * sx_hi);
+        }
+
+        [acc0, acc1, acc2, acc3]
+    }
 }
 
 /// Pack a slice of `BlockQ4K` blocks into a contiguous `u32` word buffer for GPU SSBO binding.
@@ -282,15 +366,39 @@ pub fn gemv_q4k(
         return Err(KernelError::DimensionMismatch);
     }
 
-    for row in 0..rows {
+    let mut row = 0usize;
+    while row + 4 <= rows {
+        let r0 = &weights[row * blocks_per_row..(row + 1) * blocks_per_row];
+        let r1 = &weights[(row + 1) * blocks_per_row..(row + 2) * blocks_per_row];
+        let r2 = &weights[(row + 2) * blocks_per_row..(row + 3) * blocks_per_row];
+        let r3 = &weights[(row + 3) * blocks_per_row..(row + 4) * blocks_per_row];
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        for (b, chunk) in x.chunks_exact(QK_K).enumerate() {
+            let x_blk: &[f32; QK_K] = chunk.try_into().unwrap();
+            let [d0, d1, d2, d3] = BlockQ4K::dot_f32_4x(&r0[b], &r1[b], &r2[b], &r3[b], x_blk);
+            a0 += d0;
+            a1 += d1;
+            a2 += d2;
+            a3 += d3;
+        }
+        out[row] = a0;
+        out[row + 1] = a1;
+        out[row + 2] = a2;
+        out[row + 3] = a3;
+        row += 4;
+    }
+    while row < rows {
         let mut acc = 0.0f32;
         let row_blocks = &weights[row * blocks_per_row..(row + 1) * blocks_per_row];
-        for (b, blk) in row_blocks.iter().enumerate() {
-            let mut x_blk = [0.0f32; QK_K];
-            x_blk.copy_from_slice(&x[b * QK_K..(b + 1) * QK_K]);
-            acc += blk.dot_f32(&x_blk);
+        for (blk, chunk) in row_blocks.iter().zip(x.chunks_exact(QK_K)) {
+            let x_blk: &[f32; QK_K] = chunk.try_into().unwrap();
+            acc += blk.dot_f32(x_blk);
         }
         out[row] = acc;
+        row += 1;
     }
     Ok(())
 }
@@ -519,6 +627,20 @@ impl BlockQ6K {
         }
         acc
     }
+
+    /// Compute four fused `Q6_K` dot products against the same zero-copy `x` block,
+    /// keeping `x` hot in L1 across all 4 rows while preserving straight-line
+    /// inner-loop vectorization.
+    #[inline]
+    pub fn dot_f32_4x(
+        b0: &Self,
+        b1: &Self,
+        b2: &Self,
+        b3: &Self,
+        x: &[f32; QK_K],
+    ) -> [f32; 4] {
+        [b0.dot_f32(x), b1.dot_f32(x), b2.dot_f32(x), b3.dot_f32(x)]
+    }
 }
 
 /// Pack a slice of `BlockQ6K` blocks into contiguous 53-word padded GPU SSBO words.
@@ -549,15 +671,39 @@ pub fn gemv_q6k(
         return Err(KernelError::DimensionMismatch);
     }
 
-    for row in 0..rows {
+    let mut row = 0usize;
+    while row + 4 <= rows {
+        let r0 = &weights[row * blocks_per_row..(row + 1) * blocks_per_row];
+        let r1 = &weights[(row + 1) * blocks_per_row..(row + 2) * blocks_per_row];
+        let r2 = &weights[(row + 2) * blocks_per_row..(row + 3) * blocks_per_row];
+        let r3 = &weights[(row + 3) * blocks_per_row..(row + 4) * blocks_per_row];
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        for (b, chunk) in x.chunks_exact(QK_K).enumerate() {
+            let x_blk: &[f32; QK_K] = chunk.try_into().unwrap();
+            let [d0, d1, d2, d3] = BlockQ6K::dot_f32_4x(&r0[b], &r1[b], &r2[b], &r3[b], x_blk);
+            a0 += d0;
+            a1 += d1;
+            a2 += d2;
+            a3 += d3;
+        }
+        out[row] = a0;
+        out[row + 1] = a1;
+        out[row + 2] = a2;
+        out[row + 3] = a3;
+        row += 4;
+    }
+    while row < rows {
         let mut acc = 0.0f32;
         let row_blocks = &weights[row * blocks_per_row..(row + 1) * blocks_per_row];
-        for (b, blk) in row_blocks.iter().enumerate() {
-            let mut x_blk = [0.0f32; QK_K];
-            x_blk.copy_from_slice(&x[b * QK_K..(b + 1) * QK_K]);
-            acc += blk.dot_f32(&x_blk);
+        for (blk, chunk) in row_blocks.iter().zip(x.chunks_exact(QK_K)) {
+            let x_blk: &[f32; QK_K] = chunk.try_into().unwrap();
+            acc += blk.dot_f32(x_blk);
         }
         out[row] = acc;
+        row += 1;
     }
     Ok(())
 }

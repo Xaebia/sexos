@@ -39,7 +39,7 @@ static mut LAST_LOOK: u64 = 0;
 /// The smallest window a plugin may make, as for a window the person resizes.
 fn min_size() -> (u32, u32) {
     let m = crate::chrome_metrics();
-    (m.px(crate::P.min_width), m.px(crate::P.min_height))
+    (m.px_pct(crate::P.min_width), m.px_pct(crate::P.min_height))
 }
 
 /// Whether the Shell may start a run now (no other run is being read or started).

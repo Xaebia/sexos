@@ -42,6 +42,7 @@ fn bytes(d: &Dict, k: &[u8]) -> Vec<u8> {
 }
 
 fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    if key.is_empty() { return data.to_vec(); }
     let mut s: [u8; 256] = core::array::from_fn(|i| i as u8);
     let mut j = 0u8;
     for i in 0..256 {

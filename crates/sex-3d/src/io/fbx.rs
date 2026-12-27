@@ -208,33 +208,59 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Read a layer element's per-corner values: `stride` numbers each, for
-/// polygon corners `corner_vert` (control point of each corner) and polygon
-/// of each corner `corner_poly`.
-fn layer_values(le: &Node, data_name: &str, index_name: &str, stride: usize, corner_vert: &[u32], corner_poly: &[u32], nverts: usize) -> Option<Vec<Vec<f64>>> {
+/// Read a layer element's per-corner values as a flat `corner_vert.len() * stride`
+/// vector of numbers, for polygon corners `corner_vert` (control point of each
+/// corner) and polygon of each corner `corner_poly`.
+fn layer_values(le: &Node, data_name: &str, index_name: &str, stride: usize, corner_vert: &[u32], corner_poly: &[u32], nverts: usize) -> Option<Vec<f64>> {
     let data = le.child_f64s(data_name)?;
     let mapping = le.child_str("MappingInformationType").unwrap_or("ByPolygonVertex");
     let reference = le.child_str("ReferenceInformationType").unwrap_or("Direct");
     let index = if reference == "IndexToDirect" || reference == "Index" { le.child_i64s(index_name) } else { None };
     let n = data.len() / stride;
-    let get = |i: usize| -> Vec<f64> {
+    let total = corner_vert.len().checked_mul(stride)?;
+    let mut out = Vec::with_capacity(total);
+    let push_at = |out: &mut Vec<f64>, i: usize| {
         let j = match &index {
             Some(ix) => ix.get(i).copied().unwrap_or(-1),
             None => i as i64,
         };
         if j >= 0 && (j as usize) < n {
-            data[j as usize * stride..j as usize * stride + stride].to_vec()
+            let base = j as usize * stride;
+            out.extend_from_slice(&data[base..base + stride]);
         } else {
-            vec![0.0; stride]
+            out.extend(std::iter::repeat_n(0.0, stride));
         }
     };
-    Some(match mapping {
-        "ByPolygonVertex" => (0..corner_vert.len()).map(get).collect(),
-        "ByVertice" | "ByVertex" | "ByControlPoint" => corner_vert.iter().map(|&v| if (v as usize) < nverts { get(v as usize) } else { vec![0.0; stride] }).collect(),
-        "ByPolygon" => corner_poly.iter().map(|&p| get(p as usize)).collect(),
-        "AllSame" => vec![get(0); corner_vert.len()],
+    match mapping {
+        "ByPolygonVertex" => {
+            for i in 0..corner_vert.len() {
+                push_at(&mut out, i);
+            }
+        }
+        "ByVertice" | "ByVertex" | "ByControlPoint" => {
+            for &v in corner_vert {
+                if (v as usize) < nverts {
+                    push_at(&mut out, v as usize);
+                } else {
+                    out.extend(std::iter::repeat_n(0.0, stride));
+                }
+            }
+        }
+        "ByPolygon" => {
+            for &p in corner_poly {
+                push_at(&mut out, p as usize);
+            }
+        }
+        "AllSame" => {
+            let mut single = Vec::with_capacity(stride);
+            push_at(&mut single, 0);
+            for _ in 0..corner_vert.len() {
+                out.extend_from_slice(&single);
+            }
+        }
         _ => return None,
-    })
+    }
+    Some(out)
 }
 
 /// A geometry converted to a mesh in file axes (the caller transforms it).
@@ -250,7 +276,8 @@ fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
     let mut corner_poly = Vec::with_capacity(pvi.len());
     let mut start = 0;
     for (i, &raw) in pvi.iter().enumerate() {
-        let (v, end) = if raw < 0 { (-raw - 1, true) } else { (raw, false) };
+        // Two's complement `!raw` equals `-raw - 1` without overflowing on `i64::MIN`.
+        let (v, end) = if raw < 0 { (!raw, true) } else { (raw, false) };
         if v as usize >= nverts {
             return Err(perr(format!("{}: polygon vertex {v} out of range", object_name(g.str(1).unwrap_or("Geometry")))));
         }
@@ -287,7 +314,7 @@ fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
         }
         let mut f = Face::new(corner_vert[r.clone()].to_vec());
         if let Some(uv) = &uvs {
-            f.uvs = r.clone().map(|c| Vec2::new(uv[c][0] as f32, uv[c][1] as f32)).collect();
+            f.uvs = r.clone().map(|c| Vec2::new(uv[c * 2] as f32, uv[c * 2 + 1] as f32)).collect();
         }
         if let Some(m) = &mats {
             f.material = m.get(pi).copied().unwrap_or(0).clamp(0, u16::MAX as i64) as u16;
@@ -330,7 +357,7 @@ fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
                 for (k, r) in face_corners.iter().enumerate() {
                     let fnorm = mesh.face_normal(k);
                     mesh.faces[k].smooth = r.clone().any(|c| {
-                        let v = Vec3::new(n[c][0] as f32, n[c][1] as f32, n[c][2] as f32);
+                        let v = Vec3::new(n[c * 3] as f32, n[c * 3 + 1] as f32, n[c * 3 + 2] as f32);
                         v.length() > 1e-6 && v.normalize().dot(fnorm) < 0.9999
                     });
                 }
@@ -338,7 +365,11 @@ fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
         }
     }
     if let Some(c) = colors {
-        let data: Vec<[f32; 4]> = face_corners.iter().flat_map(|r| r.clone()).map(|i| [c[i][0] as f32, c[i][1] as f32, c[i][2] as f32, c[i][3] as f32]).collect();
+        let data: Vec<[f32; 4]> = face_corners
+            .iter()
+            .flat_map(|r| r.clone())
+            .map(|i| [c[i * 4] as f32, c[i * 4 + 1] as f32, c[i * 4 + 2] as f32, c[i * 4 + 3] as f32])
+            .collect();
         mesh.color_attributes.push(ColorAttribute { name: "Col".into(), domain: AttrDomain::Corner, data, byte: true });
     }
     Ok(mesh)

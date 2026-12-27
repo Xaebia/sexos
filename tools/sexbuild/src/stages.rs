@@ -174,7 +174,10 @@ pub fn run(root: &Path, only: &[String], backend: Option<&str>, sysroot: Option<
             Some(sysroot) => format!("--sysroot {} {}", sysroot.display(), line.rustflags),
             None => line.rustflags.clone(),
         };
-        let mut envs: Vec<(&str, &str)> = vec![("RUSTFLAGS", rustflags.as_str())];
+        // As `sexbuild run` does: the tools share this program's folder on SexOS and
+        // say what they wait for; other systems ignore both.
+        let mut envs: Vec<(&str, &str)> =
+            vec![("RUSTFLAGS", rustflags.as_str()), ("SEXOS_SHARE_FOLDER", "1"), ("SEXOS_STD_WATCH", "1")];
         let target_path = target_folder.display().to_string();
         if sysroot.is_some() {
             envs.push(("RUST_TARGET_PATH", target_path.as_str()));

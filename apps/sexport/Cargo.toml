@@ -19,6 +19,7 @@ sexos = ["dep:sex-pdx", "dep:sex-app", "weft/sexos"]
 # [patch."https://github.com/Xaebia/sexos"].
 sexport-ui = { git = "https://github.com/xirtus/sexport", rev = "d1b17dc03ecd28935ff6faa2e989ded446ca1d65" }
 weft = { path = "../../crates/weft" }
+sex-fpkit = { path = "../../crates/sex-fpkit" }
 sex-fetch = { path = "../../crates/sex-fetch" }
 sex-image = { path = "../../crates/sex-image" }
 sex-pdx = { path = "../../crates/sex-pdx", optional = true }

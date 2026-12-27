@@ -40,6 +40,16 @@ pub const MAX_HEIGHT: u32 = 40;
 /// SHA-256 of `data`.
 pub fn sha256(data: &[u8]) -> Hash { Sha256::digest(data).into() }
 
+/// Constant-time byte-slice equality (no early exit on mismatch).
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    core::hint::black_box(diff) == 0
+}
+
 /// The parent of two nodes.
 pub fn hash_pair(l: &Hash, r: &Hash) -> Hash {
     let mut h = Sha256::new();
@@ -98,11 +108,14 @@ pub fn root_of_layer(nodes: &[Hash], height: u32) -> Hash {
 /// Like [`root_of_layer`], but the layer is padded to exactly `width` nodes (a power of
 /// two, at least `nodes.len()`), e.g. the last piece of a file padded to a whole piece.
 pub fn root_padded(nodes: &[Hash], height: u32, width: usize) -> Hash {
-    let mut w = nodes.len().max(1).next_power_of_two();
+    let mut w = nodes.len().max(1).checked_next_power_of_two().unwrap_or(1usize << (usize::BITS - 1));
     let mut h = root_of_layer(nodes, height);
     while w < width {
-        h = hash_pair(&h, &pad_hash(height + w.trailing_zeros()));
-        w *= 2;
+        h = hash_pair(&h, &pad_hash(height.saturating_add(w.trailing_zeros())));
+        match w.checked_mul(2) {
+            Some(next) => w = next,
+            None => break,
+        }
     }
     h
 }
@@ -115,7 +128,7 @@ pub fn file_root(data: &[u8]) -> Option<Hash> {
 /// The piece layer from a file's leaf hashes: one hash per piece, the last piece padded
 /// to a whole piece of zero leaves. `None` if `piece_length` is not valid for v2.
 pub fn piece_layer(leaves: &[Hash], piece_length: u64) -> Option<Vec<Hash>> {
-    let bpp = 1usize << piece_height(piece_length)?;
+    let bpp = 1usize.checked_shl(piece_height(piece_length)?)?;
     Some(leaves.chunks(bpp).map(|c| root_padded(c, 0, bpp)).collect())
 }
 
@@ -127,7 +140,7 @@ pub fn root_from_piece_layer(layer: &[Hash], piece_length: u64) -> Option<Hash> 
 /// The v2 hash of one piece's bytes, in a file of `file_length` bytes. For a file no
 /// larger than a piece this is the file root; otherwise it is the piece layer entry.
 pub fn piece_hash(piece: &[u8], piece_length: u64, file_length: u64) -> Option<Hash> {
-    let bpp = 1usize << piece_height(piece_length)?;
+    let bpp = 1usize.checked_shl(piece_height(piece_length)?)?;
     let leaves = leaf_hashes(piece);
     if leaves.len() > bpp { return None; }
     Some(if file_length <= piece_length { root_of_layer(&leaves, 0) } else { root_padded(&leaves, 0, bpp) })
@@ -136,14 +149,23 @@ pub fn piece_hash(piece: &[u8], piece_length: u64, file_length: u64) -> Option<H
 /// Splits concatenated 32-byte hashes (a `piece layers` value), refusing a ragged tail.
 pub fn split_hashes(bytes: &[u8]) -> Option<Vec<Hash>> {
     if bytes.len() % 32 != 0 { return None; }
-    Some(bytes.chunks_exact(32).map(|c| { let mut h = ZERO; h.copy_from_slice(c); h }).collect())
+    let count = bytes.len() / 32;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
+    for c in bytes.chunks_exact(32) {
+        let mut h = ZERO;
+        h.copy_from_slice(c);
+        out.push(h);
+    }
+    Some(out)
 }
 
 /// Checks a piece layer for a file of `file_length` bytes against its root: the right
 /// number of hashes (one per piece), and they hash up to `root`.
 pub fn verify_piece_layer(layer: &[Hash], piece_length: u64, file_length: u64, root: &Hash) -> bool {
-    if file_length <= piece_length || piece_height(piece_length).is_none() { return false; }
-    layer.len() as u64 == file_length.div_ceil(piece_length) && root_from_piece_layer(layer, piece_length).as_ref() == Some(root)
+    if file_length <= piece_length || tree_height(file_length) > MAX_HEIGHT || piece_height(piece_length).is_none() { return false; }
+    layer.len() as u64 == file_length.div_ceil(piece_length)
+        && root_from_piece_layer(layer, piece_length).is_some_and(|got| ct_eq(&got, root))
 }
 
 /// What [`FileHasher::finish`] gives.
@@ -171,8 +193,10 @@ pub struct FileHasher {
 impl FileHasher {
     /// `None` if `piece_length` is not a power of two of at least 16 KiB.
     pub fn new(piece_length: u64) -> Option<FileHasher> {
-        let bpp = 1usize << piece_height(piece_length)?;
-        Some(FileHasher { piece_length, bpp, block: Vec::with_capacity(BLOCK_SIZE as usize), leaves: Vec::new(), pieces: Vec::new(), len: 0 })
+        let bpp = 1usize.checked_shl(piece_height(piece_length)?)?;
+        let mut block = Vec::new();
+        block.try_reserve_exact(BLOCK_SIZE as usize).ok()?;
+        Some(FileHasher { piece_length, bpp, block, leaves: Vec::new(), pieces: Vec::new(), len: 0 })
     }
 
     /// Bytes fed so far.
@@ -269,7 +293,7 @@ impl HashRequest {
     /// `log2(length) - 1` layers implied by the hashes themselves).
     pub fn uncle_count(&self) -> u32 {
         let k = self.length.max(1).trailing_zeros();
-        (self.proof_layers + 1).saturating_sub(k)
+        self.proof_layers.saturating_add(1).saturating_sub(k)
     }
 
     /// Whether this request is well formed for a file of `file_length` bytes: length a
@@ -280,9 +304,10 @@ impl HashRequest {
         if self.index % self.length != 0 { return false; }
         let h = tree_height(file_length);
         if h > MAX_HEIGHT || self.base_layer >= h { return false; }
-        let layer_size = num_leaves(file_length) >> self.base_layer;
-        if self.index as u64 + self.length as u64 > layer_size { return false; }
-        self.proof_layers < h - self.base_layer
+        let Some(layer_size) = num_leaves(file_length).checked_shr(self.base_layer) else { return false; };
+        let Some(end) = u64::from(self.index).checked_add(u64::from(self.length)) else { return false; };
+        if end > layer_size { return false; }
+        self.proof_layers < h.saturating_sub(self.base_layer)
     }
 }
 
@@ -296,17 +321,18 @@ pub struct Hashes {
 
 impl Hashes {
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(48 + 32 * self.hashes.len());
+        let extra = self.hashes.len().saturating_mul(32);
+        let mut v = Vec::with_capacity(HashRequest::LEN.saturating_add(extra));
         v.extend_from_slice(&self.request.encode());
         for h in &self.hashes { v.extend_from_slice(h); }
         v
     }
 
-    /// Parses a payload; the hash count is capped at 512 + 64.
+    /// Parses a payload; the hash count is capped at `MAX_REQUEST_HASHES + MAX_HEIGHT`.
     pub fn parse(p: &[u8]) -> Option<Hashes> {
         let request = HashRequest::parse_prefix(p)?;
         let rest = p.get(HashRequest::LEN..)?;
-        if rest.len() > 32 * (MAX_REQUEST_HASHES as usize + 64) { return None; }
+        if rest.len() > 32 * (MAX_REQUEST_HASHES as usize + MAX_HEIGHT as usize) { return None; }
         Some(Hashes { request, hashes: split_hashes(rest)? })
     }
 
@@ -323,17 +349,20 @@ impl Hashes {
 pub fn climb(h: &Hashes, file_length: u64) -> Option<(u32, u64, Hash)> {
     let r = &h.request;
     if !r.is_valid_for(file_length) { return None; }
-    let uncles = r.uncle_count() as usize;
-    if h.hashes.len() != r.length as usize + uncles { return None; }
+    let uncles = usize::try_from(r.uncle_count()).ok()?;
+    let expected = usize::try_from(r.length).ok()?.checked_add(uncles)?;
+    if h.hashes.len() != expected { return None; }
+    let height = tree_height(file_length);
     let k = r.length.trailing_zeros();
-    let node = root_of_layer(h.base(), r.base_layer);
-    let mut layer = r.base_layer + k;
-    let mut index = (r.index / r.length) as u64;
-    let mut node = node;
+    let mut layer = r.base_layer.checked_add(k)?;
+    if layer > height { return None; }
+    let mut index = u64::from(r.index / r.length);
+    let mut node = root_of_layer(h.base(), r.base_layer);
     for u in h.uncles() {
+        if layer >= height { return None; }
         node = if index % 2 == 0 { hash_pair(&node, u) } else { hash_pair(u, &node) };
         index /= 2;
-        layer += 1;
+        layer = layer.checked_add(1)?;
     }
     Some((layer, index, node))
 }
@@ -341,7 +370,7 @@ pub fn climb(h: &Hashes, file_length: u64) -> Option<(u32, u64, Hash)> {
 /// Verifies a `hashes` message that proves all the way to the file root.
 pub fn verify_hashes(h: &Hashes, file_length: u64, root: &Hash) -> bool {
     match climb(h, file_length) {
-        Some((layer, 0, node)) => layer == tree_height(file_length) && node == *root,
+        Some((layer, 0, node)) => layer == tree_height(file_length) && ct_eq(&node, root),
         _ => false,
     }
 }
@@ -365,14 +394,14 @@ pub struct MerkleTree {
 impl MerkleTree {
     /// From all leaf hashes of a file of `file_length` bytes.
     pub fn from_leaves(leaves: Vec<Hash>, file_length: u64) -> Option<MerkleTree> {
-        if file_length == 0 || leaves.len() as u64 != num_blocks(file_length) { return None; }
+        if file_length == 0 || tree_height(file_length) > MAX_HEIGHT || leaves.len() as u64 != num_blocks(file_length) { return None; }
         Some(Self::build(leaves, 0, file_length))
     }
 
     /// From a file's piece layer (files larger than one piece).
     pub fn from_piece_layer(layer: Vec<Hash>, piece_length: u64, file_length: u64) -> Option<MerkleTree> {
         let ph = piece_height(piece_length)?;
-        if file_length <= piece_length || layer.len() as u64 != file_length.div_ceil(piece_length) { return None; }
+        if file_length <= piece_length || tree_height(file_length) > MAX_HEIGHT || layer.len() as u64 != file_length.div_ceil(piece_length) { return None; }
         Some(Self::build(layer, ph, file_length))
     }
 
@@ -381,7 +410,7 @@ impl MerkleTree {
         let mut layers = vec![base];
         let mut l = lowest;
         while l < height {
-            let below = &layers[layers.len() - 1];
+            let Some(below) = layers.last() else { break };
             let pad = pad_hash(l);
             let up: Vec<Hash> = below.chunks(2).map(|c| hash_pair(&c[0], c.get(1).unwrap_or(&pad))).collect();
             layers.push(up);
@@ -394,22 +423,31 @@ impl MerkleTree {
 
     /// A node, padding included; `None` below the lowest known layer or past the layer.
     pub fn node(&self, layer: u32, index: u64) -> Option<Hash> {
-        let nodes = self.layers.get(layer.checked_sub(self.lowest)? as usize)?;
-        if index >= num_leaves(self.file_length) >> layer { return None; }
+        let nodes = self.layers.get(usize::try_from(layer.checked_sub(self.lowest)?).ok()?)?;
+        if index >= num_leaves(self.file_length).checked_shr(layer)? { return None; }
         Some(nodes.get(usize::try_from(index).ok()?).copied().unwrap_or_else(|| pad_hash(layer)))
     }
 
     /// Answers a request for this file, or `None` (send `hash reject`).
     pub fn answer(&self, r: &HashRequest) -> Option<Hashes> {
-        if r.pieces_root != self.root() || !r.is_valid_for(self.file_length) { return None; }
-        let mut hashes = Vec::with_capacity(r.length as usize + r.uncle_count() as usize);
-        for i in 0..r.length as u64 { hashes.push(self.node(r.base_layer, r.index as u64 + i)?); }
-        let mut layer = r.base_layer + r.length.trailing_zeros();
-        let mut index = (r.index / r.length) as u64;
-        for _ in 0..r.uncle_count() {
+        if !ct_eq(&r.pieces_root, &self.root()) || !r.is_valid_for(self.file_length) { return None; }
+        let uncle_count = r.uncle_count();
+        if uncle_count > MAX_HEIGHT { return None; }
+        let base_len = usize::try_from(r.length).ok()?;
+        let total = base_len.checked_add(usize::try_from(uncle_count).ok()?)?;
+        if total > MAX_REQUEST_HASHES as usize + MAX_HEIGHT as usize { return None; }
+        let mut hashes = Vec::new();
+        hashes.try_reserve_exact(total).ok()?;
+        let base_idx = u64::from(r.index);
+        for i in 0..u64::from(r.length) {
+            hashes.push(self.node(r.base_layer, base_idx.checked_add(i)?)?);
+        }
+        let mut layer = r.base_layer.checked_add(r.length.trailing_zeros())?;
+        let mut index = u64::from(r.index / r.length);
+        for _ in 0..uncle_count {
             hashes.push(self.node(layer, index ^ 1)?);
             index /= 2;
-            layer += 1;
+            layer = layer.checked_add(1)?;
         }
         Some(Hashes { request: *r, hashes })
     }

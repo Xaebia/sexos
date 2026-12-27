@@ -304,7 +304,7 @@ impl RegistryMirrorPool {
             match fetcher(mirror, artifact_path) {
                 Ok(payload) => {
                     let actual = sha256(&payload);
-                    if actual == expected_digest {
+                    if crate::ct_eq_32(&actual, &expected_digest) {
                         mirror.status = MirrorStatus::Healthy;
                         mirror.verified_fetches += 1;
                         mirror.bytes_fetched =
@@ -711,7 +711,8 @@ impl ResolvedLockfile {
 
     /// Verifies that `lockfile_sha256` matches the current package entries.
     pub fn verify_integrity(&self) -> bool {
-        compute_lockfile_digest(self.schema_version, &self.packages) == self.lockfile_sha256
+        let computed = compute_lockfile_digest(self.schema_version, &self.packages);
+        crate::ct_eq_32(&computed, &self.lockfile_sha256)
     }
 
     /// Looks up a resolved package by name.
@@ -1077,8 +1078,31 @@ fn dfs_cycle<'a>(
 // Offline Air-Gapped Bundle (AirGapBundle)
 // ============================================================================
 
-/// Magic header identifying a SexOS offline air-gapped package bundle.
+/// Magic header identifying an unsigned integrity-only SexOS air-gapped bundle.
 pub const AIRGAP_MAGIC: [u8; 8] = *b"SEXAIR01";
+/// Magic header identifying an Ed25519-authenticated SexOS air-gapped bundle.
+pub const AIRGAP_SIGNED_MAGIC: [u8; 8] = *b"SEXAIR02";
+/// Domain separator for Ed25519 signatures over `SEXAIR02` offline bundles.
+pub const AIRGAP_DOMAIN: &[u8] = b"SexPkg airgap bundle v1\0";
+/// Trailer tag introducing the 100-byte signature trailer (`SIG1 || pk(32) || sig(64)`).
+pub const AIRGAP_SIG_TAG: [u8; 4] = crate::TRAILER_TAG;
+/// Exact byte length of the `SEXAIR02` Ed25519 trailer.
+pub const AIRGAP_SIG_TRAILER: usize = crate::TRAILER;
+
+/// Maximum packages permitted inside a single [`AirGapBundle`].
+pub const AIRGAP_MAX_PACKAGES: usize = crate::ENTRIES_MAX as usize;
+/// Maximum direct dependencies permitted per package entry inside an [`AirGapBundle`].
+pub const AIRGAP_MAX_DEPS_PER_PACKAGE: usize = 1024;
+/// Maximum byte length permitted for package or dependency identifiers inside an [`AirGapBundle`].
+pub const AIRGAP_MAX_STR_LEN: usize = 256;
+/// Maximum byte length permitted for a single package blob inside an [`AirGapBundle`].
+pub const AIRGAP_MAX_BLOB_BYTES: u64 = crate::FILE_MAX;
+
+/// Minimum wire size of one valid package record (u16 len + >=1B name + 3*u32 ver +
+/// u16 len + >=1B artifact_path + 32B sha256 + u16 dep_count + u64 payload_len).
+const AIRGAP_MIN_PACKAGE_BYTES: usize = 2 + 1 + 12 + 2 + 1 + 32 + 2 + 8;
+/// Minimum wire size of one valid dependency record (u16 len + >=1B dep_name + 3*u32 ver).
+const AIRGAP_MIN_DEP_BYTES: usize = 2 + 1 + 12;
 
 /// Errors returned during [`AirGapBundle`] export, verification, or import.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1087,7 +1111,15 @@ pub enum AirGapError {
     Truncated,
     TrailingBytes,
     InvalidUtf8,
+    LimitExceeded,
+    InvalidPackageName(String),
+    InvalidArtifactPath(String),
+    DuplicatePackage(String),
     LockfileIntegrityFailed,
+    SignatureRequired,
+    Unsigned,
+    InvalidSignature,
+    UntrustedPublisher,
     MissingBlob {
         package: String,
     },
@@ -1103,10 +1135,14 @@ pub enum AirGapError {
     UnsupportedSchemaVersion(u32),
 }
 
-/// Self-contained, SHA-256-verified package bundle for offline air-gapped SexOS deployments.
+/// Self-contained, SHA-256-verified (and optionally Ed25519-authenticated) package bundle
+/// for offline air-gapped SexOS deployments.
 ///
 /// Bundles a [`ResolvedLockfile`] together with every pinned package blob so an offline
 /// machine can verify and `graft` or `hotswap` packages with zero network access.
+/// Untrusted callers MUST prefer [`AirGapBundle::from_signed_bytes`] (or
+/// [`AirGapBundle::import_signed_into_store`]), which enforce Ed25519 authentication
+/// against trusted publisher keys and fail closed on unsigned `SEXAIR01` bundles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AirGapBundle {
     pub lockfile: ResolvedLockfile,
@@ -1119,8 +1155,8 @@ pub struct AirGapBundle {
 impl AirGapBundle {
     /// Exports a verified offline bundle from a [`ResolvedLockfile`] and its package blobs.
     ///
-    /// Rejects missing blobs, corrupted lockfiles, or any blob whose SHA-256 digest does not
-    /// match the lockfile's pinned digest.
+    /// Rejects missing blobs, corrupted lockfiles, invalid names/paths, duplicate packages,
+    /// wire-limit overflows, or any blob whose SHA-256 digest does not match the lockfile.
     pub fn export(
         lockfile: ResolvedLockfile,
         blobs: &BTreeMap<String, Vec<u8>>,
@@ -1128,6 +1164,7 @@ impl AirGapBundle {
         if !lockfile.verify_integrity() {
             return Err(AirGapError::LockfileIntegrityFailed);
         }
+        validate_airgap_lockfile(&lockfile)?;
 
         let mut verified_blobs = BTreeMap::new();
         for pkg in &lockfile.packages {
@@ -1136,8 +1173,11 @@ impl AirGapBundle {
                     package: pkg.name.clone(),
                 });
             };
+            if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
+                return Err(AirGapError::LimitExceeded);
+            }
             let actual = sha256(payload);
-            if actual != pkg.sha256 {
+            if !crate::ct_eq_32(&actual, &pkg.sha256) {
                 return Err(AirGapError::BlobDigestMismatch {
                     package: pkg.name.clone(),
                     expected: pkg.sha256,
@@ -1147,7 +1187,7 @@ impl AirGapBundle {
             verified_blobs.insert(pkg.name.clone(), payload.clone());
         }
 
-        let body = encode_airgap_body(&lockfile, &verified_blobs);
+        let body = try_encode_airgap_body(AIRGAP_MAGIC, &lockfile, &verified_blobs)?;
         let bundle_sha256 = sha256(&body);
         Ok(Self {
             lockfile,
@@ -1156,18 +1196,51 @@ impl AirGapBundle {
         })
     }
 
-    /// Serializes this bundle into a self-contained binary archive with trailing SHA-256.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = encode_airgap_body(&self.lockfile, &self.blobs);
+    /// Serializes this bundle into an unsigned `SEXAIR01` binary archive with trailing SHA-256.
+    ///
+    /// Fails if the bundle was mutated past wire limits.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, AirGapError> {
+        validate_airgap_lockfile(&self.lockfile)?;
+        let mut bytes = try_encode_airgap_body(AIRGAP_MAGIC, &self.lockfile, &self.blobs)?;
         bytes.extend_from_slice(&self.bundle_sha256);
-        bytes
+        Ok(bytes)
     }
 
-    /// Deserializes and cryptographically verifies an offline air-gapped bundle from bytes.
+    /// Serializes this bundle into an unsigned `SEXAIR01` binary archive with trailing SHA-256.
+    ///
+    /// Panics if callers manually mutated fields past wire limits; prefer [`Self::try_to_bytes`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes()
+            .expect("AirGapBundle exceeds wire limits; use try_to_bytes")
+    }
+
+    /// Serializes and signs this bundle as an Ed25519-authenticated `SEXAIR02` archive.
+    ///
+    /// Covers `SHA-256(AIRGAP_DOMAIN || body)` with `SIG1 || pk(32) || sig(64)`.
+    pub fn to_signed_bytes(&self, seed: [u8; 32]) -> Result<Vec<u8>, AirGapError> {
+        self.verify()?;
+        let mut body = try_encode_airgap_body(AIRGAP_SIGNED_MAGIC, &self.lockfile, &self.blobs)?;
+        let digest = airgap_signing_digest(&body);
+        let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed));
+        let sig = kp.sk.sign(digest, None);
+        body.extend_from_slice(&AIRGAP_SIG_TAG);
+        body.extend_from_slice(kp.pk.as_ref());
+        body.extend_from_slice(sig.as_ref());
+        Ok(body)
+    }
+
+    /// Deserializes and integrity-verifies an unsigned `SEXAIR01` offline bundle from bytes.
+    ///
+    /// Refuses signed `SEXAIR02` bundles with [`AirGapError::SignatureRequired`] so callers
+    /// cannot silently downgrade authentication. For untrusted media, use
+    /// [`Self::from_signed_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AirGapError> {
         // Minimum size: magic (8) + schema (4) + lockfile_sha (32) + count (4) + trailer (32)
         if bytes.len() < 8 + 4 + 32 + 4 + 32 {
             return Err(AirGapError::Truncated);
+        }
+        if bytes[..8] == AIRGAP_SIGNED_MAGIC {
+            return Err(AirGapError::SignatureRequired);
         }
         if bytes[..8] != AIRGAP_MAGIC {
             return Err(AirGapError::InvalidMagic);
@@ -1177,78 +1250,14 @@ impl AirGapBundle {
         let mut expected_bundle_sha = [0u8; 32];
         expected_bundle_sha.copy_from_slice(trailer);
         let actual_bundle_sha = sha256(body);
-        if actual_bundle_sha != expected_bundle_sha {
+        if !crate::ct_eq_32(&actual_bundle_sha, &expected_bundle_sha) {
             return Err(AirGapError::BundleDigestMismatch {
                 expected: expected_bundle_sha,
                 actual: actual_bundle_sha,
             });
         }
 
-        let mut cur = ByteCursor::new(&body[8..]);
-        let schema_version = cur.read_u32()?;
-        if schema_version != 1 {
-            return Err(AirGapError::UnsupportedSchemaVersion(schema_version));
-        }
-        let lockfile_sha256 = cur.read_array::<32>()?;
-        let pkg_count = cur.read_u32()? as usize;
-
-        let mut packages = Vec::with_capacity(pkg_count);
-        let mut blobs = BTreeMap::new();
-
-        for _ in 0..pkg_count {
-            let name = cur.read_str_u16()?;
-            let major = cur.read_u32()?;
-            let minor = cur.read_u32()?;
-            let patch = cur.read_u32()?;
-            let version = SemVer::new(major, minor, patch);
-            let artifact_path = cur.read_str_u16()?;
-            let pkg_sha = cur.read_array::<32>()?;
-
-            let dep_count = cur.read_u16()? as usize;
-            let mut dependencies = Vec::with_capacity(dep_count);
-            for _ in 0..dep_count {
-                let dep_name = cur.read_str_u16()?;
-                let d_maj = cur.read_u32()?;
-                let d_min = cur.read_u32()?;
-                let d_pat = cur.read_u32()?;
-                dependencies.push((dep_name, SemVer::new(d_maj, d_min, d_pat)));
-            }
-
-            let payload_len = cur.read_u64()? as usize;
-            let payload = cur.read_slice(payload_len)?.to_vec();
-
-            let actual_pkg_sha = sha256(&payload);
-            if actual_pkg_sha != pkg_sha {
-                return Err(AirGapError::BlobDigestMismatch {
-                    package: name,
-                    expected: pkg_sha,
-                    actual: actual_pkg_sha,
-                });
-            }
-
-            blobs.insert(name.clone(), payload);
-            packages.push(LockedPackage {
-                name,
-                version,
-                sha256: pkg_sha,
-                artifact_path,
-                dependencies,
-            });
-        }
-
-        if !cur.is_empty() {
-            return Err(AirGapError::TrailingBytes);
-        }
-
-        let lockfile = ResolvedLockfile {
-            schema_version,
-            packages,
-            lockfile_sha256,
-        };
-        if !lockfile.verify_integrity() {
-            return Err(AirGapError::LockfileIntegrityFailed);
-        }
-
+        let (lockfile, blobs) = parse_airgap_body(&body[8..])?;
         Ok(Self {
             lockfile,
             blobs,
@@ -1256,10 +1265,66 @@ impl AirGapBundle {
         })
     }
 
-    /// Re-verifies lockfile integrity, every contained blob digest, and the whole-bundle digest.
+    /// Deserializes and cryptographically authenticates a signed `SEXAIR02` offline bundle.
+    ///
+    /// Fails closed on unsigned `SEXAIR01` bundles, invalid Ed25519 signatures, and untrusted
+    /// publisher keys — checking the signature over the raw body BEFORE parsing any untrusted
+    /// counts, lengths, or UTF-8 strings. Returns `(bundle, publisher_pubkey)`.
+    pub fn from_signed_bytes(
+        bytes: &[u8],
+        trusted: &[[u8; 32]],
+    ) -> Result<(Self, [u8; 32]), AirGapError> {
+        // Minimum size: magic (8) + schema (4) + lockfile_sha (32) + count (4) + trailer (100)
+        if bytes.len() < 8 + 4 + 32 + 4 + AIRGAP_SIG_TRAILER {
+            return Err(AirGapError::Truncated);
+        }
+        if bytes[..8] == AIRGAP_MAGIC {
+            return Err(AirGapError::Unsigned);
+        }
+        if bytes[..8] != AIRGAP_SIGNED_MAGIC {
+            return Err(AirGapError::InvalidMagic);
+        }
+
+        let (body, trailer) = bytes.split_at(bytes.len() - AIRGAP_SIG_TRAILER);
+        if trailer[..4] != AIRGAP_SIG_TAG {
+            return Err(AirGapError::InvalidSignature);
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&trailer[4..36]);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&trailer[36..100]);
+
+        let digest = airgap_signing_digest(body);
+        ed25519_compact::PublicKey::new(key)
+            .verify(digest, &ed25519_compact::Signature::new(sig))
+            .map_err(|_| AirGapError::InvalidSignature)?;
+        if !crate::ct_contains_key(trusted, &key) {
+            return Err(AirGapError::UntrustedPublisher);
+        }
+
+        let (lockfile, blobs) = parse_airgap_body(&body[8..])?;
+        let unsigned_body = try_encode_airgap_body(AIRGAP_MAGIC, &lockfile, &blobs)?;
+        let bundle_sha256 = sha256(&unsigned_body);
+
+        Ok((
+            Self {
+                lockfile,
+                blobs,
+                bundle_sha256,
+            },
+            key,
+        ))
+    }
+
+    /// Re-verifies lockfile integrity, bounds, every contained blob digest, and the
+    /// whole-bundle digest. Rejects extra unreferenced blobs.
     pub fn verify(&self) -> Result<(), AirGapError> {
         if !self.lockfile.verify_integrity() {
             return Err(AirGapError::LockfileIntegrityFailed);
+        }
+        validate_airgap_lockfile(&self.lockfile)?;
+        if self.blobs.len() != self.lockfile.packages.len() {
+            return Err(AirGapError::TrailingBytes);
         }
         for pkg in &self.lockfile.packages {
             let Some(payload) = self.blobs.get(&pkg.name) else {
@@ -1267,8 +1332,11 @@ impl AirGapBundle {
                     package: pkg.name.clone(),
                 });
             };
+            if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
+                return Err(AirGapError::LimitExceeded);
+            }
             let actual = sha256(payload);
-            if actual != pkg.sha256 {
+            if !crate::ct_eq_32(&actual, &pkg.sha256) {
                 return Err(AirGapError::BlobDigestMismatch {
                     package: pkg.name.clone(),
                     expected: pkg.sha256,
@@ -1276,9 +1344,9 @@ impl AirGapBundle {
                 });
             }
         }
-        let body = encode_airgap_body(&self.lockfile, &self.blobs);
+        let body = try_encode_airgap_body(AIRGAP_MAGIC, &self.lockfile, &self.blobs)?;
         let actual_bundle = sha256(&body);
-        if actual_bundle != self.bundle_sha256 {
+        if !crate::ct_eq_32(&actual_bundle, &self.bundle_sha256) {
             return Err(AirGapError::BundleDigestMismatch {
                 expected: self.bundle_sha256,
                 actual: actual_bundle,
@@ -1299,46 +1367,224 @@ impl AirGapBundle {
         }
         Ok(store)
     }
+
+    /// Authenticates a signed `SEXAIR02` bundle against `trusted` keys and returns a
+    /// content-addressed `sha256 -> blob` store map plus the verified publisher key.
+    pub fn import_signed_into_store(
+        bytes: &[u8],
+        trusted: &[[u8; 32]],
+    ) -> Result<(BTreeMap<[u8; 32], Vec<u8>>, [u8; 32]), AirGapError> {
+        let (bundle, signer) = Self::from_signed_bytes(bytes, trusted)?;
+        let store = bundle.import_into_store()?;
+        Ok((store, signer))
+    }
 }
 
-fn encode_airgap_body(
+fn airgap_signing_digest(body: &[u8]) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(AIRGAP_DOMAIN);
+    h.update(body);
+    h.finalize()
+}
+
+fn is_valid_airgap_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= AIRGAP_MAX_STR_LEN
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b.is_ascii_control())
+}
+
+fn validate_airgap_lockfile(lockfile: &ResolvedLockfile) -> Result<(), AirGapError> {
+    if lockfile.packages.len() > AIRGAP_MAX_PACKAGES {
+        return Err(AirGapError::LimitExceeded);
+    }
+    let mut seen = BTreeSet::new();
+    for pkg in &lockfile.packages {
+        if !is_valid_airgap_ident(&pkg.name) {
+            return Err(AirGapError::InvalidPackageName(pkg.name.clone()));
+        }
+        if !seen.insert(pkg.name.as_str()) {
+            return Err(AirGapError::DuplicatePackage(pkg.name.clone()));
+        }
+        if !crate::valid_rel(&pkg.artifact_path) {
+            return Err(AirGapError::InvalidArtifactPath(pkg.artifact_path.clone()));
+        }
+        if pkg.dependencies.len() > AIRGAP_MAX_DEPS_PER_PACKAGE {
+            return Err(AirGapError::LimitExceeded);
+        }
+        for (dep_name, _) in &pkg.dependencies {
+            if !is_valid_airgap_ident(dep_name) {
+                return Err(AirGapError::InvalidPackageName(dep_name.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_airgap_body(
+    body_after_magic: &[u8],
+) -> Result<(ResolvedLockfile, BTreeMap<String, Vec<u8>>), AirGapError> {
+    let mut cur = ByteCursor::new(body_after_magic);
+    let schema_version = cur.read_u32()?;
+    if schema_version != 1 {
+        return Err(AirGapError::UnsupportedSchemaVersion(schema_version));
+    }
+    let lockfile_sha256 = cur.read_array::<32>()?;
+    let pkg_count = cur.read_u32()? as usize;
+
+    // Enforce both a hard cap and exact remaining-byte minimum BEFORE any allocation.
+    if pkg_count > AIRGAP_MAX_PACKAGES {
+        return Err(AirGapError::LimitExceeded);
+    }
+    if pkg_count > cur.remaining() / AIRGAP_MIN_PACKAGE_BYTES {
+        return Err(AirGapError::Truncated);
+    }
+
+    let mut packages = Vec::with_capacity(pkg_count.min(256));
+    let mut blobs = BTreeMap::new();
+
+    for _ in 0..pkg_count {
+        let name = cur.read_str_u16_bounded(AIRGAP_MAX_STR_LEN)?;
+        if !is_valid_airgap_ident(&name) {
+            return Err(AirGapError::InvalidPackageName(name));
+        }
+        if blobs.contains_key(&name) {
+            return Err(AirGapError::DuplicatePackage(name));
+        }
+        let major = cur.read_u32()?;
+        let minor = cur.read_u32()?;
+        let patch = cur.read_u32()?;
+        let version = SemVer::new(major, minor, patch);
+        let artifact_path = cur.read_str_u16_bounded(crate::ENTRY_NAME_MAX)?;
+        if !crate::valid_rel(&artifact_path) {
+            return Err(AirGapError::InvalidArtifactPath(artifact_path));
+        }
+        let pkg_sha = cur.read_array::<32>()?;
+
+        let dep_count = cur.read_u16()? as usize;
+        if dep_count > AIRGAP_MAX_DEPS_PER_PACKAGE {
+            return Err(AirGapError::LimitExceeded);
+        }
+        if dep_count > cur.remaining() / AIRGAP_MIN_DEP_BYTES {
+            return Err(AirGapError::Truncated);
+        }
+        let mut dependencies = Vec::with_capacity(dep_count.min(64));
+        for _ in 0..dep_count {
+            let dep_name = cur.read_str_u16_bounded(AIRGAP_MAX_STR_LEN)?;
+            if !is_valid_airgap_ident(&dep_name) {
+                return Err(AirGapError::InvalidPackageName(dep_name));
+            }
+            let d_maj = cur.read_u32()?;
+            let d_min = cur.read_u32()?;
+            let d_pat = cur.read_u32()?;
+            dependencies.push((dep_name, SemVer::new(d_maj, d_min, d_pat)));
+        }
+
+        let payload_len_u64 = cur.read_u64()?;
+        if payload_len_u64 > AIRGAP_MAX_BLOB_BYTES {
+            return Err(AirGapError::LimitExceeded);
+        }
+        if payload_len_u64 > cur.remaining() as u64 {
+            return Err(AirGapError::Truncated);
+        }
+        let payload_len =
+            usize::try_from(payload_len_u64).map_err(|_| AirGapError::LimitExceeded)?;
+        let payload_slice = cur.read_slice(payload_len)?;
+
+        let actual_pkg_sha = sha256(payload_slice);
+        if !crate::ct_eq_32(&actual_pkg_sha, &pkg_sha) {
+            return Err(AirGapError::BlobDigestMismatch {
+                package: name,
+                expected: pkg_sha,
+                actual: actual_pkg_sha,
+            });
+        }
+
+        blobs.insert(name.clone(), payload_slice.to_vec());
+        packages.push(LockedPackage {
+            name,
+            version,
+            sha256: pkg_sha,
+            artifact_path,
+            dependencies,
+        });
+    }
+
+    if !cur.is_empty() {
+        return Err(AirGapError::TrailingBytes);
+    }
+
+    let lockfile = ResolvedLockfile {
+        schema_version,
+        packages,
+        lockfile_sha256,
+    };
+    if !lockfile.verify_integrity() {
+        return Err(AirGapError::LockfileIntegrityFailed);
+    }
+
+    Ok((lockfile, blobs))
+}
+
+fn try_encode_airgap_body(
+    magic: [u8; 8],
     lockfile: &ResolvedLockfile,
     blobs: &BTreeMap<String, Vec<u8>>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, AirGapError> {
+    if lockfile.packages.len() > AIRGAP_MAX_PACKAGES {
+        return Err(AirGapError::LimitExceeded);
+    }
+    let pkg_count = u32::try_from(lockfile.packages.len()).map_err(|_| AirGapError::LimitExceeded)?;
     let mut out = Vec::new();
-    out.extend_from_slice(&AIRGAP_MAGIC);
+    out.extend_from_slice(&magic);
     out.extend_from_slice(&lockfile.schema_version.to_le_bytes());
     out.extend_from_slice(&lockfile.lockfile_sha256);
-    out.extend_from_slice(&(lockfile.packages.len() as u32).to_le_bytes());
+    out.extend_from_slice(&pkg_count.to_le_bytes());
 
     for pkg in &lockfile.packages {
-        push_str_u16(&mut out, &pkg.name);
+        try_push_str_u16(&mut out, &pkg.name, AIRGAP_MAX_STR_LEN)?;
         out.extend_from_slice(&pkg.version.major.to_le_bytes());
         out.extend_from_slice(&pkg.version.minor.to_le_bytes());
         out.extend_from_slice(&pkg.version.patch.to_le_bytes());
-        push_str_u16(&mut out, &pkg.artifact_path);
+        try_push_str_u16(&mut out, &pkg.artifact_path, crate::ENTRY_NAME_MAX)?;
         out.extend_from_slice(&pkg.sha256);
 
-        out.extend_from_slice(&(pkg.dependencies.len() as u16).to_le_bytes());
+        if pkg.dependencies.len() > AIRGAP_MAX_DEPS_PER_PACKAGE {
+            return Err(AirGapError::LimitExceeded);
+        }
+        let dep_count =
+            u16::try_from(pkg.dependencies.len()).map_err(|_| AirGapError::LimitExceeded)?;
+        out.extend_from_slice(&dep_count.to_le_bytes());
         for (dep_name, dep_ver) in &pkg.dependencies {
-            push_str_u16(&mut out, dep_name);
+            try_push_str_u16(&mut out, dep_name, AIRGAP_MAX_STR_LEN)?;
             out.extend_from_slice(&dep_ver.major.to_le_bytes());
             out.extend_from_slice(&dep_ver.minor.to_le_bytes());
             out.extend_from_slice(&dep_ver.patch.to_le_bytes());
         }
 
-        let payload = blobs.get(&pkg.name).map(Vec::as_slice).unwrap_or(&[]);
+        let payload = blobs.get(&pkg.name).ok_or_else(|| AirGapError::MissingBlob {
+            package: pkg.name.clone(),
+        })?;
+        if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
+            return Err(AirGapError::LimitExceeded);
+        }
         out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         out.extend_from_slice(payload);
     }
 
-    out
+    Ok(out)
 }
 
-fn push_str_u16(out: &mut Vec<u8>, s: &str) {
+fn try_push_str_u16(out: &mut Vec<u8>, s: &str, max_len: usize) -> Result<(), AirGapError> {
     let bytes = s.as_bytes();
-    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    if bytes.len() > max_len {
+        return Err(AirGapError::LimitExceeded);
+    }
+    let len = u16::try_from(bytes.len()).map_err(|_| AirGapError::LimitExceeded)?;
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(bytes);
+    Ok(())
 }
 
 struct ByteCursor<'a> {
@@ -1353,6 +1599,10 @@ impl<'a> ByteCursor<'a> {
 
     fn is_empty(&self) -> bool {
         self.pos == self.data.len()
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], AirGapError> {
@@ -1384,8 +1634,11 @@ impl<'a> ByteCursor<'a> {
         Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
 
-    fn read_str_u16(&mut self) -> Result<String, AirGapError> {
+    fn read_str_u16_bounded(&mut self, max_len: usize) -> Result<String, AirGapError> {
         let len = self.read_u16()? as usize;
+        if len > max_len {
+            return Err(AirGapError::LimitExceeded);
+        }
         let bytes = self.read_slice(len)?;
         core::str::from_utf8(bytes)
             .map(ToString::to_string)
@@ -1854,5 +2107,257 @@ mod tests {
             AirGapBundle::from_bytes(&corrupted_wire),
             Err(AirGapError::BundleDigestMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn airgap_bundle_rejects_oom_bomb_pkg_count() {
+        // 80-byte hostile wire input: valid magic, schema=1, dummy lockfile_sha256,
+        // pkg_count = u32::MAX, and a valid trailing SHA-256 self-hash over the 48-byte body.
+        let mut body = Vec::with_capacity(48);
+        body.extend_from_slice(&AIRGAP_MAGIC);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&[0x42u8; 32]);
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        let trailer = sha256(&body);
+        let mut bomb = body;
+        bomb.extend_from_slice(&trailer);
+        assert_eq!(bomb.len(), 80);
+
+        assert_eq!(
+            AirGapBundle::from_bytes(&bomb),
+            Err(AirGapError::LimitExceeded)
+        );
+
+        // Count within AIRGAP_MAX_PACKAGES but impossible for remaining bytes must fail
+        // BEFORE allocating any package entries.
+        let mut body2 = Vec::with_capacity(48);
+        body2.extend_from_slice(&AIRGAP_MAGIC);
+        body2.extend_from_slice(&1u32.to_le_bytes());
+        body2.extend_from_slice(&[0x42u8; 32]);
+        body2.extend_from_slice(&(AIRGAP_MAX_PACKAGES as u32).to_le_bytes());
+        let mut bomb2 = body2.clone();
+        bomb2.extend_from_slice(&sha256(&body2));
+        assert_eq!(
+            AirGapBundle::from_bytes(&bomb2),
+            Err(AirGapError::Truncated)
+        );
+    }
+
+    #[test]
+    fn airgap_bundle_rejects_dep_count_bomb_overflow_len_duplicates_and_path_traversal() {
+        let wrap = |body: Vec<u8>| {
+            let sig = sha256(&body);
+            let mut out = body;
+            out.extend_from_slice(&sig);
+            out
+        };
+        let push_pkg_prefix = |body: &mut Vec<u8>, name: &str, artifact_path: &str, payload: &[u8]| {
+            body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&(artifact_path.len() as u16).to_le_bytes());
+            body.extend_from_slice(artifact_path.as_bytes());
+            body.extend_from_slice(&sha256(payload));
+        };
+
+        // 1. dep_count = u16::MAX bomb (exceeds AIRGAP_MAX_DEPS_PER_PACKAGE).
+        let mut b = Vec::new();
+        b.extend_from_slice(&AIRGAP_MAGIC);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 32]);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        push_pkg_prefix(&mut b, "app", "packages/app-1.0.0.sexpkg", b"ok");
+        b.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            AirGapBundle::from_bytes(&wrap(b)),
+            Err(AirGapError::LimitExceeded)
+        );
+
+        // 2. dep_count within cap but impossible for remaining bytes.
+        let mut b = Vec::new();
+        b.extend_from_slice(&AIRGAP_MAGIC);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 32]);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        push_pkg_prefix(&mut b, "app", "packages/app-1.0.0.sexpkg", b"ok");
+        b.extend_from_slice(&50u16.to_le_bytes());
+        assert_eq!(
+            AirGapBundle::from_bytes(&wrap(b)),
+            Err(AirGapError::Truncated)
+        );
+
+        // 3. u64 payload_len > u32::MAX (would silently truncate to 2 on 32-bit targets).
+        let mut b = Vec::new();
+        b.extend_from_slice(&AIRGAP_MAGIC);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 32]);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        push_pkg_prefix(&mut b, "app", "packages/app-1.0.0.sexpkg", b"ok");
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&(((1u64 << 32) + 2)).to_le_bytes());
+        b.extend_from_slice(b"ok");
+        assert_eq!(
+            AirGapBundle::from_bytes(&wrap(b)),
+            Err(AirGapError::LimitExceeded)
+        );
+
+        // 4. Path traversal in artifact_path rejected on both export and from_bytes.
+        let payload = b"evil-path".to_vec();
+        let pkg_bad_path = LockedPackage {
+            name: String::from("app"),
+            version: SemVer::new(1, 0, 0),
+            sha256: sha256(&payload),
+            artifact_path: String::from("../../etc/passwd"),
+            dependencies: Vec::new(),
+        };
+        let lf_bad = ResolvedLockfile::from_packages(vec![pkg_bad_path]);
+        let mut blobs = BTreeMap::new();
+        blobs.insert(String::from("app"), payload.clone());
+        assert!(matches!(
+            AirGapBundle::export(lf_bad.clone(), &blobs),
+            Err(AirGapError::InvalidArtifactPath(_))
+        ));
+
+        let mut b = Vec::new();
+        b.extend_from_slice(&AIRGAP_MAGIC);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&lf_bad.lockfile_sha256);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        push_pkg_prefix(&mut b, "app", "../../etc/passwd", &payload);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        b.extend_from_slice(&payload);
+        assert!(matches!(
+            AirGapBundle::from_bytes(&wrap(b)),
+            Err(AirGapError::InvalidArtifactPath(_))
+        ));
+
+        // 5. Duplicate package names rejected instead of silently overwriting blobs.
+        let p1 = b"first".to_vec();
+        let p2 = b"second".to_vec();
+        let lf_dup = ResolvedLockfile::from_packages(vec![
+            LockedPackage {
+                name: String::from("dup"),
+                version: SemVer::new(1, 0, 0),
+                sha256: sha256(&p1),
+                artifact_path: String::from("packages/dup-1.0.0.sexpkg"),
+                dependencies: Vec::new(),
+            },
+            LockedPackage {
+                name: String::from("dup"),
+                version: SemVer::new(2, 0, 0),
+                sha256: sha256(&p2),
+                artifact_path: String::from("packages/dup-2.0.0.sexpkg"),
+                dependencies: Vec::new(),
+            },
+        ]);
+        let mut dup_blobs = BTreeMap::new();
+        dup_blobs.insert(String::from("dup"), p1.clone());
+        assert!(matches!(
+            AirGapBundle::export(lf_dup.clone(), &dup_blobs),
+            Err(AirGapError::DuplicatePackage(_))
+        ));
+
+        let mut b = Vec::new();
+        b.extend_from_slice(&AIRGAP_MAGIC);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&lf_dup.lockfile_sha256);
+        b.extend_from_slice(&2u32.to_le_bytes());
+        push_pkg_prefix(&mut b, "dup", "packages/dup-1.0.0.sexpkg", &p1);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&(p1.len() as u64).to_le_bytes());
+        b.extend_from_slice(&p1);
+        push_pkg_prefix(&mut b, "dup", "packages/dup-2.0.0.sexpkg", &p2);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&(p2.len() as u64).to_le_bytes());
+        b.extend_from_slice(&p2);
+        assert!(matches!(
+            AirGapBundle::from_bytes(&wrap(b)),
+            Err(AirGapError::DuplicatePackage(_))
+        ));
+
+        // 6. Extra unreferenced blob inserted into AirGapBundle::blobs fails verify().
+        let good = b"good-pkg".to_vec();
+        let lf_good = ResolvedLockfile::from_packages(vec![LockedPackage {
+            name: String::from("ok"),
+            version: SemVer::new(1, 0, 0),
+            sha256: sha256(&good),
+            artifact_path: String::from("packages/ok-1.0.0.sexpkg"),
+            dependencies: Vec::new(),
+        }]);
+        let mut good_blobs = BTreeMap::new();
+        good_blobs.insert(String::from("ok"), good);
+        let mut bundle = AirGapBundle::export(lf_good, &good_blobs).unwrap();
+        bundle.blobs.insert(String::from("smuggled"), b"evil".to_vec());
+        assert_eq!(bundle.verify(), Err(AirGapError::TrailingBytes));
+    }
+
+    #[test]
+    fn airgap_bundle_signed_ed25519_round_trip_and_fail_closed_checks() {
+        let seed = [0x5Au8; 32];
+        let other_seed = [0x99u8; 32];
+        let pk = crate::public_key(seed);
+        let other_pk = crate::public_key(other_seed);
+
+        let blob = b"SEXPKG01-authenticated-offline-payload".to_vec();
+        let mut idx = RegistryIndex::new();
+        idx.publish(PackageManifest::new(
+            "kernel-patch",
+            SemVer::new(3, 2, 1),
+            sha256(&blob),
+        ));
+        let lockfile = idx
+            .resolve(&[DependencySpec::parse("kernel-patch", "=3.2.1").unwrap()])
+            .unwrap();
+        let mut blobs = BTreeMap::new();
+        blobs.insert(String::from("kernel-patch"), blob.clone());
+
+        let bundle = AirGapBundle::export(lockfile, &blobs).unwrap();
+        let unsigned = bundle.to_bytes();
+        let signed = bundle.to_signed_bytes(seed).unwrap();
+
+        // Valid signed bundle authenticates and round-trips identically.
+        let (imported, signer) = AirGapBundle::from_signed_bytes(&signed, &[pk]).unwrap();
+        assert_eq!(signer, pk);
+        assert_eq!(imported, bundle);
+        let (store, store_signer) = AirGapBundle::import_signed_into_store(&signed, &[pk]).unwrap();
+        assert_eq!(store_signer, pk);
+        assert_eq!(store.get(&sha256(&blob)), Some(&blob));
+
+        // Unsigned SEXAIR01 bundle MUST fail closed in signed verifier.
+        assert_eq!(
+            AirGapBundle::from_signed_bytes(&unsigned, &[pk]),
+            Err(AirGapError::Unsigned)
+        );
+        // Signed SEXAIR02 bundle MUST NOT silently downgrade through unsigned from_bytes.
+        assert_eq!(
+            AirGapBundle::from_bytes(&signed),
+            Err(AirGapError::SignatureRequired)
+        );
+        // Valid signature from untrusted publisher MUST be rejected.
+        assert_eq!(
+            AirGapBundle::from_signed_bytes(&signed, &[other_pk]),
+            Err(AirGapError::UntrustedPublisher)
+        );
+        assert_eq!(
+            AirGapBundle::from_signed_bytes(&signed, &[]),
+            Err(AirGapError::UntrustedPublisher)
+        );
+        // Any single-bit flip in body or signature fails BEFORE body parsing.
+        let mut tampered_body = signed.clone();
+        tampered_body[20] ^= 0x01;
+        assert_eq!(
+            AirGapBundle::from_signed_bytes(&tampered_body, &[pk]),
+            Err(AirGapError::InvalidSignature)
+        );
+        let mut tampered_sig = signed.clone();
+        let last = tampered_sig.len() - 1;
+        tampered_sig[last] ^= 0x80;
+        assert_eq!(
+            AirGapBundle::from_signed_bytes(&tampered_sig, &[pk]),
+            Err(AirGapError::InvalidSignature)
+        );
     }
 }
