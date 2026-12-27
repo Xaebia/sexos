@@ -1199,9 +1199,19 @@ fn compute_mdct_800(buf: &[f32; FRAME_SAMPLES * 2]) -> Vec<f32> {
     for k in 0..800 {
         let mut acc = 0.0f64;
         let freq = PI * (k as f64 + 0.5) / (n as f64);
-        // Full precision over all active bins (800 x 960 = 768k MACs -> ~0.3ms in release).
-        for m in 0..n {
-            acc += (folded[m] as f64) * cos_approx(freq * (m as f64 + 0.5));
+        // cos(freq * (m + 0.5)) by rotation: one sine and cosine per bin instead of one
+        // per sample. The direct form evaluated 768k cosines a frame and took about half
+        // a core for one 48 kHz stream, which a slower CPU could not keep up with.
+        // The polynomial sine is off by up to ~2e-4, so both rotations are scaled to unit
+        // length; otherwise 960 steps would shrink (or grow) the cosine by ~15 %.
+        let unit = |c: f64, s: f64| { let r = sqrt_approx(c * c + s * s); (c / r, s / r) };
+        let (step_c, step_s) = unit(cos_approx(freq), sin_approx(freq));
+        let (mut c, mut s) = unit(cos_approx(freq * 0.5), sin_approx(freq * 0.5));
+        for &x in folded.iter() {
+            acc += (x as f64) * c;
+            let next_c = c * step_c - s * step_s;
+            s = s * step_c + c * step_s;
+            c = next_c;
         }
         out[k] = (acc * scale) as f32;
     }
@@ -1300,6 +1310,27 @@ mod tests {
         let p_tone = enc.encode_20ms(&tone);
         assert_eq!(p_tone[0], 0xF8);
         assert_eq!(p_tone.len(), ACTIVE_PACKET_BYTES);
+    }
+
+    #[test]
+    fn mdct_by_rotation_matches_the_direct_sum() {
+        let mut buf = [0.0f32; FRAME_SAMPLES * 2];
+        for (i, v) in buf.iter_mut().enumerate() {
+            *v = ((i as f64 * 0.037).sin() * 0.6 + (i as f64 * 0.41).cos() * 0.3) as f32;
+        }
+        let fast = compute_mdct_800(&buf);
+        let n = FRAME_SAMPLES;
+        let n2 = n / 2;
+        let mut folded = [0.0f64; FRAME_SAMPLES];
+        for i in 0..n2 {
+            folded[i] = -(buf[3 * n2 - 1 - i] as f64) - buf[3 * n2 + i] as f64;
+            folded[n2 + i] = buf[i] as f64 - buf[n - 1 - i] as f64;
+        }
+        for k in (0..800).step_by(37) {
+            let freq = PI * (k as f64 + 0.5) / n as f64;
+            let direct: f64 = folded.iter().enumerate().map(|(m, x)| x * (freq * (m as f64 + 0.5)).cos()).sum::<f64>() * 2.0 / n as f64;
+            assert!((fast[k] as f64 - direct).abs() < 1e-3, "bin {k}: {} vs {direct}", fast[k]);
+        }
     }
 
     #[test]
