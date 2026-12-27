@@ -92,6 +92,14 @@ mod console_relay {
 mod fs_service {
     pub fn replace_own(_path: &[u8], _data: &[u8]) -> bool { false }
     pub mod image_cache {
+        #[derive(Clone, Copy, Default)]
+        pub struct WarmMeta {
+            pub is_pie: bool,
+            pub phnum: u16,
+            pub lube_hash: u64,
+        }
+        pub fn prewarm_defaults<T>(_fs: &mut T, _scratch: &mut [u8]) {}
+        pub fn warm_meta_path(_path: &[u8]) -> Option<WarmMeta> { None }
         pub fn get_path(_path: &[u8], _out: &mut [u8]) -> Option<Result<usize, ()>> { None }
         pub fn put_path(_path: &[u8], _data: &[u8]) {}
         pub fn get_store(_name: [u64; 2], _len: u32, _hash: u64, _out: &mut [u8]) -> Option<Result<usize, ()>> { None }

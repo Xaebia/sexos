@@ -198,3 +198,55 @@ fn a_long_scrolled_list_never_fills_the_tree() {
     let last = Tree::MAX_NODES as u64 + 499;
     assert!(focused(&t).starts_with(&format!("Row {last}")), "{}", focused(&t));
 }
+
+#[test]
+fn live_alert_speaks_without_stealing_focus() {
+    let mut t = Tree::new();
+    // Initial full tree with focus on button 2.
+    assert_eq!(t.apply(&update(true, 2, &[(1, 104, "Page", ""), (2, 18, "Submit", "")])), Applied::Same);
+    let mut buf = [0u8; 128];
+    assert_eq!(t.take_alert_text(2, &mut buf), 0);
+
+    // Live region alert arrives while keyboard focus stays on button 2 (Applied::Same).
+    assert_eq!(
+        t.apply(&update(true, 2, &[(1, 104, "Page", ""), (2, 18, "Submit", ""), (99, 44, "Connection restored", "")])),
+        Applied::Same
+    );
+    assert_eq!(t.focus(), 2);
+    let n = t.take_alert_text(2, &mut buf);
+    assert_eq!(&buf[..n], b"Connection restored alert");
+
+    // Duplicate rebuild with same alert does not repeat.
+    assert_eq!(
+        t.apply(&update(true, 2, &[(1, 104, "Page", ""), (2, 18, "Submit", ""), (99, 44, "Connection restored", "")])),
+        Applied::Same
+    );
+    assert_eq!(t.take_alert_text(2, &mut buf), 0);
+
+    // Once cleared, a new occurrence can speak again.
+    assert_eq!(t.apply(&update(true, 2, &[(1, 104, "Page", ""), (2, 18, "Submit", "")])), Applied::Same);
+    assert_eq!(
+        t.apply(&update(true, 2, &[(1, 104, "Page", ""), (2, 18, "Submit", ""), (99, 44, "Connection restored", "")])),
+        Applied::Same
+    );
+    let n2 = t.take_alert_text(2, &mut buf);
+    assert_eq!(&buf[..n2], b"Connection restored alert");
+}
+
+#[test]
+fn focused_web_tab_only_and_local_ipc_only() {
+    // Only the focused tab emits WA11 updates; background tab DOM never leaves or mixes with focused tab.
+    let mut focused_tab = Tree::new();
+    assert_eq!(
+        focused_tab.apply(&update(true, 2, &[(1, 104, "Active Weather", ""), (2, 18, "Refresh forecast", "")])),
+        Applied::Same
+    );
+    assert_eq!(focused(&focused_tab), "Refresh forecast button");
+    assert!(!focused(&focused_tab).contains("99441"));
+
+    // Verify Kaleidoscope a11y bridge only emits locally via OP_A11Y (`a11y::send_update`), never network crates.
+    let web_a11y = include_str!("../apps/web/src/a11y.rs");
+    assert!(web_a11y.contains("a11y::send_update(&bytes)"));
+    assert!(web_a11y.contains("self.in_frame.is_some() || self.visiting"));
+    assert!(!web_a11y.contains("sex_fetch") && !web_a11y.contains("sexnet"));
+}

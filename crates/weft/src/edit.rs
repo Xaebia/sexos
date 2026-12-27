@@ -17,6 +17,9 @@ pub struct LineEdit {
     pub max_len: Option<usize>,
     /// Keeps line breaks typed or pasted (a text area); a field drops them.
     pub multiline: bool,
+    /// Active IME preedit text and underline byte span `(start, end)` within `preedit`.
+    pub ime_preedit: String,
+    pub ime_underline: (usize, usize),
 }
 
 fn prev(s: &str, at: usize) -> usize { s[..at].char_indices().next_back().map_or(0, |(i, _)| i) }
@@ -32,6 +35,15 @@ fn is_word(c: char) -> bool { c.is_alphanumeric() || c == '_' }
 
 impl LineEdit {
     pub fn new(text: &str) -> LineEdit { LineEdit { text: text.into(), cursor: text.len(), anchor: text.len(), ..Default::default() } }
+    pub fn set_ime_preedit(&mut self, preedit: &str, underline: (usize, usize)) {
+        self.ime_preedit.clear();
+        self.ime_preedit.push_str(preedit);
+        self.ime_underline = (underline.0.min(preedit.len()), underline.1.min(preedit.len()));
+    }
+    pub fn clear_ime_preedit(&mut self) {
+        self.ime_preedit.clear();
+        self.ime_underline = (0, 0);
+    }
     pub fn selection(&self) -> (usize, usize) { (self.cursor.min(self.anchor), self.cursor.max(self.anchor)) }
     pub fn has_selection(&self) -> bool { self.cursor != self.anchor }
     pub fn selected(&self) -> &str { let (a, b) = self.selection(); &self.text[a..b] }

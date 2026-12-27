@@ -130,6 +130,11 @@ pub(crate) unsafe fn launcher_focus_discard(){
 unsafe fn launcher_focus_current(p:LauncherFocus,now:u64)->bool{launcher_focus_stale(p,now).is_none()}
 /// Why a queued focus no longer applies, if it does not.
 unsafe fn launcher_focus_stale(p:LauncherFocus,now:u64)->Option<&'static str>{
+    // How long a window brought back may take to have its content drawn before its focus
+    // is given up. With 30 windows open and no GPU one frame took 1.9 s, so 2 s dropped the
+    // focus of a window that had just become ready. A person's own focus, workspace switch
+    // or minimize cancels it at once, whatever is left of this.
+    const TICKS:u64=10_000;
     if !APP_CUSTODY.iter().flatten().any(|e|e.target==p.target&&e.task==p.task
         &&e.shell_surface().unwrap_or(e.surface)==p.frame&&!e.dead&&!e.retired&&!e.close_pending){return Some("subject")}
     if ACTIVE_SCENE_IDX!=p.to{return Some("workspace")}
@@ -137,7 +142,7 @@ unsafe fn launcher_focus_stale(p:LauncherFocus,now:u64)->Option<&'static str>{
     if !frame_for_surface(p.frame).is_some_and(|fid|!frame_is_minimized(fid)){return Some("minimized")}
     if !matches!(lifecycle_state(p.frame),Some(LifecycleState::Visible)){return Some("not_visible")}
     if now<p.last{return Some("clock")}
-    if now.saturating_sub(p.start)>=2000{return Some("deadline")}
+    if now.saturating_sub(p.start)>=TICKS{return Some("deadline")}
     if p.turns>=4096{return Some("stalled_clock")}
     None
 }

@@ -24,6 +24,7 @@ const GHC_AE: u32 = 1 << 31;
 const GHC_IE: u32 = 1 << 1;
 const CAP_S64A: u32 = 1 << 31;
 const CAP_SSS: u32 = 1 << 27;
+const CAP_SALP: u32 = 1 << 26;
 const CAP2_BOH: u32 = 1 << 0;
 const BOHC_BOS: u32 = 1 << 0;
 const BOHC_OOS: u32 = 1 << 1;
@@ -51,6 +52,11 @@ const CMD_POD: u32 = 1 << 2;
 const CMD_FRE: u32 = 1 << 4;
 const CMD_FR: u32 = 1 << 14;
 const CMD_CR: u32 = 1 << 15;
+const CMD_ALPE: u32 = 1 << 26;
+const CMD_ASP: u32 = 1 << 27;
+const CMD_ICC_MASK: u32 = 0xF << 28;
+const CMD_ICC_ACTIVE: u32 = 0x1 << 28;
+const CMD_ICC_SLUMBER: u32 = 0x6 << 28;
 const IS_TFES: u32 = 1 << 30;
 const TFD_BSY: u32 = 0x80;
 const TFD_DRQ: u32 = 0x08;
@@ -94,16 +100,18 @@ pub enum Failure { NotReady, BadArgs, Deadline, TaskFile(u32, u32) }
 
 struct Port {
     ready: bool,
+    sleeping: bool,
     regs: u64,
     port: u32,
     ctl_va: u64,
     ctl_phys: u64,
     sectors: u64,
+    cap: u32,
     /// Without CAP.S64A every DMA address the HBA sees must be below 4 GiB.
     s64a: bool,
 }
 
-static mut PORT: Port = Port { ready: false, regs: 0, port: 0, ctl_va: 0, ctl_phys: 0, sectors: 0, s64a: false };
+static mut PORT: Port = Port { ready: false, sleeping: false, regs: 0, port: 0, ctl_va: 0, ctl_phys: 0, sectors: 0, cap: 0, s64a: false };
 
 fn rd(addr: u64) -> u32 { unsafe { core::ptr::read_volatile(addr as *const u32) } }
 fn wr(addr: u64, value: u32) { unsafe { core::ptr::write_volatile(addr as *mut u32, value) } }
@@ -202,7 +210,7 @@ pub fn probe(reserve: impl FnOnce() -> Option<(u64, u64)>) -> bool {
             sex_pdx::serial_record!("[sexdrive.ahci.port.skip] port={} sig={:#x} reason=not_a_disk", n, sig); continue;
         }
         unsafe {
-            PORT = Port { ready: false, regs, port: n, ctl_va, ctl_phys, sectors: 0, s64a: cap & CAP_S64A != 0 };
+            PORT = Port { ready: false, sleeping: false, regs, port: n, ctl_va, ctl_phys, sectors: 0, cap, s64a: cap & CAP_S64A != 0 };
         }
         if !start_port(regs, ctl_va, ctl_phys, cap) {
             // The control page is shared by every candidate: never leave a
@@ -389,3 +397,43 @@ pub fn flush() -> Result<(), Failure> {
 }
 
 pub fn port() -> u32 { unsafe { PORT.port } }
+pub fn is_sleeping() -> bool { unsafe { PORT.sleeping } }
+
+/// Enters AHCI ALPM Slumber + PCI D3hot on sleep and restores D0 + port engines on resume.
+pub fn sleep(asleep: bool) -> bool {
+    let (ready, sleeping, regs, ctl_va, ctl_phys, cap) = unsafe {
+        (PORT.ready, PORT.sleeping, PORT.regs, PORT.ctl_va, PORT.ctl_phys, PORT.cap)
+    };
+    if asleep {
+        if !ready || sleeping { return true; }
+        let _ = flush();
+        unsafe { PORT.ready = false; }
+        let stopped = stop_engines(regs);
+        if cap & CAP_SALP != 0 {
+            let cmd = rd(regs + P_CMD);
+            wr(regs + P_CMD, (cmd & !CMD_ICC_MASK) | CMD_ALPE | CMD_ASP | CMD_ICC_SLUMBER);
+            let _ = wait_until(20, || (rd(regs + P_SSTS) & 0xF00) == 0x600);
+        }
+        let d3 = sex_pdx::device::set_power(SLOT_AHCI_HOST, sex_pdx::device::D3HOT).is_ok();
+        unsafe { PORT.sleeping = true; }
+        sex_pdx::serial_record!("[sexdrive.ahci.sleep] asleep=1 stopped={} salp={} d3hot={}",
+            stopped as u8, (cap & CAP_SALP != 0) as u8, d3 as u8);
+        true
+    } else {
+        if !sleeping { return true; }
+        let d0 = sex_pdx::device::set_power(SLOT_AHCI_HOST, sex_pdx::device::D0).is_ok();
+        let _ = sex_pdx::device_command(SLOT_AHCI_HOST, NIC_BITS as u64, 0);
+        if cap & CAP_SALP != 0 {
+            let cmd = rd(regs + P_CMD);
+            wr(regs + P_CMD, (cmd & !CMD_ICC_MASK) | CMD_ICC_ACTIVE);
+            let _ = wait_until(LINK_TICKS, || rd(regs + P_SSTS) & 0xF == 3);
+        }
+        let started = start_port(regs, ctl_va, ctl_phys, cap);
+        unsafe {
+            PORT.sleeping = false;
+            PORT.ready = started;
+        }
+        sex_pdx::serial_record!("[sexdrive.ahci.sleep] asleep=0 d0={} started={}", d0 as u8, started as u8);
+        started
+    }
+}

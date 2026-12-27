@@ -342,6 +342,18 @@ impl Theme {
     }
     pub fn with_accent(mut self, accent: Color) -> Theme { self.accent = accent; self.palette = palette(self.mode, accent); self }
     pub fn with_scale(mut self, scale: f32) -> Theme { self.scale = scale.clamp(0.5, 4.0); self }
+    pub fn with_font_scale_pct(mut self, pct: u16) -> Theme {
+        let clamped = pct.clamp(75, 200) as f32;
+        self.font_size = 14.0 * clamped / 100.0;
+        self
+    }
+    pub fn with_a11y(mut self, high_contrast: bool, font_scale_pct: u16) -> Theme {
+        if high_contrast {
+            self.mode = Mode::HighContrast;
+            self.palette = palette(Mode::HighContrast, self.accent);
+        }
+        self.with_font_scale_pct(font_scale_pct)
+    }
     pub fn with_density(mut self, density: Density) -> Theme { self.density = density; self }
 
     /// Height of buttons, fields and list rows, in layout units.
@@ -532,5 +544,19 @@ mod tests {
         t.apply_settings("preset = tokyo-night\n");
         assert_eq!(t.palette, ThemePreset::TokyoNight.palette());
         assert_eq!(t.mode, Mode::Dark);
+    }
+
+    #[test]
+    fn high_contrast_and_font_scale_pct_apply_semantically() {
+        let t = Theme::light().with_a11y(true, 150);
+        assert_eq!(t.mode, Mode::HighContrast);
+        assert_eq!(t.palette, Theme::high_contrast().palette);
+        assert_eq!(t.border_width(), 2.0);
+        assert_eq!(t.font_size, 21.0);
+
+        let clamped_lo = Theme::dark().with_font_scale_pct(10);
+        assert_eq!(clamped_lo.font_size, 10.5);
+        let clamped_hi = Theme::dark().with_font_scale_pct(500);
+        assert_eq!(clamped_hi.font_size, 28.0);
     }
 }

@@ -29,13 +29,32 @@ impl Surface {
 /// firmware's other control bits (gamma, CSC, pipe bottom colour). SURF is
 /// written last because it arms the update.
 pub fn set_primary(m: &mut impl Mmio, p: u32, s: &Surface, x: u32, y: u32) -> Result<(), Error> {
-    if !s.valid() { return Err(Error::BadArgument); }
+    set_primary_viewport(m, p, s, x, y, 0, 0, s.width, s.height)
+}
+
+/// Program the primary plane to scan a `(src_x, src_y, view_w, view_h)` viewport
+/// from `s` at plane position `(pos_x, pos_y)`. SURF is written last to arm.
+#[allow(clippy::too_many_arguments)]
+pub fn set_primary_viewport(
+    m: &mut impl Mmio,
+    p: u32,
+    s: &Surface,
+    pos_x: u32,
+    pos_y: u32,
+    src_x: u32,
+    src_y: u32,
+    view_w: u32,
+    view_h: u32,
+) -> Result<(), Error> {
+    if !s.valid() || view_w == 0 || view_h == 0 || src_x + view_w > s.width || src_y + view_h > s.height {
+        return Err(Error::BadArgument);
+    }
     let ctl = m.read(plane(p, 1, PLANE_CTL));
     m.write(plane(p, 1, PLANE_CTL), (ctl & !(PLANE_FORMAT_MASK | PLANE_TILED_MASK)) | PLANE_ENABLE | PLANE_FORMAT_XRGB8888 | PLANE_TILED_LINEAR);
     m.write(plane(p, 1, PLANE_STRIDE), s.stride_bytes / STRIDE_UNIT);
-    m.write(plane(p, 1, PLANE_POS), y << 16 | x);
-    m.write(plane(p, 1, PLANE_SIZE), (s.height - 1) << 16 | (s.width - 1));
-    m.write(plane(p, 1, PLANE_OFFSET), 0);
+    m.write(plane(p, 1, PLANE_POS), pos_y << 16 | pos_x);
+    m.write(plane(p, 1, PLANE_SIZE), (view_h - 1) << 16 | (view_w - 1));
+    m.write(plane(p, 1, PLANE_OFFSET), src_y << 16 | src_x);
     m.write(plane(p, 1, PLANE_SURF), s.ggtt);
     Ok(())
 }
