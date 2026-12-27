@@ -127,11 +127,20 @@ pub fn init(shell:u32){
     crate::serial_println!("[boot.records] capacity={} pool_bytes={} blocks={} free_bytes={} kstack={} key={}",count,pool_bytes,blocks,free,KSTACK_BYTES,RECORD_KEY);
 }
 
-pub fn pool_take()->Option<u64>{
+/// Zero-cost linear capability for an unzeroed physical frame from `POOL`.
+/// No public raw address getter exists: callers must overwrite all 4 KiB via
+/// [`Self::zero_with`] or [`Self::copy_from`] to receive the physical address.
+#[repr(transparent)]
+pub struct UnzeroedFrame(u64);
+impl UnzeroedFrame {
+    #[inline] pub fn zero_with(self, z: impl FnOnce(u64)) -> u64 { z(self.0); self.0 }
+    #[inline] pub fn copy_from(self, s: u64, c: impl FnOnce(u64, u64)) -> u64 { c(s, self.0); self.0 }
+}
+pub fn pool_take()->Option<UnzeroedFrame>{
     let free=POOL_FREE.load(Ordering::Relaxed);
     if free==0{return None}
     POOL_FREE.store(free-1,Ordering::Relaxed);
-    Some(unsafe{*POOL.add(free-1)} as u64*PAGE)
+    Some(UnzeroedFrame(unsafe{*POOL.add(free-1)} as u64*PAGE))
 }
 /// The records lock is held. A table stays linked for good, so none comes back.
 fn table_take()->Option<u64>{
@@ -200,8 +209,7 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
     let key=(RECORD_KEY as u64)<<59;
     for segment in &image.segments[..image.count]{
         for page in (segment.window/PAGE)..(segment.window+segment.memory).div_ceil(PAGE){
-            let frame=pool_take().expect("RECORD_POOL_COUNTED");
-            crate::boot_memory::zero_frame(frame);
+            let frame=pool_take().expect("RECORD_POOL_COUNTED").zero_with(crate::boot_memory::zero_frame);
             let mut value=frame|4|key;
             if segment.writable{value|=2}
             if !segment.executable{value|=1<<63}
@@ -209,8 +217,7 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
         }
     }
     for page in STACK_FIRST..STACK_FIRST+STACK_PAGES{
-        let frame=pool_take().expect("RECORD_POOL_COUNTED");
-        crate::boot_memory::zero_frame(frame);
+        let frame=pool_take().expect("RECORD_POOL_COUNTED").zero_with(crate::boot_memory::zero_frame);
         unsafe{core::ptr::write_volatile(leaf(rec,page),frame|4|2|key|(1<<63));}
     }
     let frame=|page:u64|unsafe{core::ptr::read_volatile(leaf(rec,page as usize))}&PTE_FRAME;
