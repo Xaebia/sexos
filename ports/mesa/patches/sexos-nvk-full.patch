@@ -8660,7 +8660,7 @@ index 782a78851e47ca9c1b6be3125e3df5de8acb3394..c093ea7f7cd962ca88c9314a752868cc
  nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
                         const VkAllocationCallbacks *alloc,
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
-index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..0000000000000000000000000000000000000000 100644
+index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..c0439f9d84f35562f01681a11e9fef8fbe41ac80 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
 +++ b/src/nouveau/vulkan/nvk_wsi.c
 @@ -7,6 +7,14 @@
