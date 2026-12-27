@@ -474,7 +474,9 @@ impl HandleMap {
         (k == expected).then_some(h)
     }
 
-    pub fn remove_dispatchable(&mut self, guest: u64) -> Option<u64> {
+    pub fn remove_dispatchable(&mut self, guest: u64, expected: HandleKind) -> Option<u64> {
+        let &(k, _) = self.disp_g2h.get(&guest)?;
+        if k != expected { return None; }
         let (k, h) = self.disp_g2h.remove(&guest)?;
         self.disp_h2g.remove(&(k, h));
         Some(h)
@@ -499,7 +501,9 @@ impl HandleMap {
         (k == expected).then_some(h)
     }
 
-    pub fn remove_non_dispatchable(&mut self, guest: u64) -> Option<u64> {
+    pub fn remove_non_dispatchable(&mut self, guest: u64, expected: HandleKind) -> Option<u64> {
+        let &(k, _) = self.non_g2h.get(&guest)?;
+        if k != expected { return None; }
         let (k, h) = self.non_g2h.remove(&guest)?;
         self.non_h2g.remove(&(k, h));
         Some(h)
@@ -1240,7 +1244,7 @@ fn dispatch_with_backend(
             }
         }
         "vkDestroyInstance" => {
-            if let Some(h) = vk.handles.remove_dispatchable(a(0)) {
+            if let Some(h) = vk.handles.remove_dispatchable(a(0), HandleKind::Instance) {
                 backend.destroy_instance(h);
             }
             0
@@ -1388,7 +1392,7 @@ fn dispatch_with_backend(
             }
         }
         "vkDestroyDevice" => {
-            if let Some(h) = vk.handles.remove_dispatchable(a(0)) {
+            if let Some(h) = vk.handles.remove_dispatchable(a(0), HandleKind::Device) {
                 backend.destroy_device(h);
             }
             0
@@ -1459,7 +1463,7 @@ fn dispatch_with_backend(
         "vkDestroySurfaceKHR" => {
             if let (Some(inst), Some(surf)) = (
                 vk.handles.get_dispatchable(a(0), HandleKind::Instance),
-                vk.handles.remove_non_dispatchable(a(1)),
+                vk.handles.remove_non_dispatchable(a(1), HandleKind::Surface),
             ) {
                 backend.destroy_surface(inst, surf);
             }
@@ -1585,7 +1589,7 @@ fn dispatch_with_backend(
         "vkDestroySwapchainKHR" => {
             if let (Some(dev), Some(sc)) = (
                 vk.handles.get_dispatchable(a(0), HandleKind::Device),
-                vk.handles.remove_non_dispatchable(a(1)),
+                vk.handles.remove_non_dispatchable(a(1), HandleKind::Swapchain),
             ) {
                 backend.destroy_swapchain(dev, sc);
             }
@@ -1681,14 +1685,17 @@ fn dispatch_with_backend(
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
             let size = read_u64(cell, a(1) + 16).unwrap_or(4096);
-            let h = backend.alloc_object(HandleKind::DeviceMemory, dev, size).unwrap();
+            let h = match backend.alloc_object(HandleKind::DeviceMemory, dev, size) {
+                Ok(h) => h,
+                Err(e) => return e as i64 as u64,
+            };
             vk.mem_sizes.insert(h, size);
             let g = vk.handles.alloc_non_dispatchable(HandleKind::DeviceMemory, h);
             write_u64(cell, a(3), g);
             VK_SUCCESS as i64
         }
         "vkFreeMemory" => {
-            if let Some(h) = vk.handles.remove_non_dispatchable(a(1)) {
+            if let Some(h) = vk.handles.remove_non_dispatchable(a(1), HandleKind::DeviceMemory) {
                 vk.mem_sizes.remove(&h);
                 vk.mapped_mem.remove(&h);
                 backend.destroy_object(HandleKind::DeviceMemory, h);
@@ -1774,7 +1781,10 @@ fn dispatch_with_backend(
                 "vkCreateCommandPool" => HandleKind::CommandPool,
                 _ => HandleKind::QueryPool,
             };
-            let h = backend.alloc_object(kind, dev, 0).unwrap();
+            let h = match backend.alloc_object(kind, dev, 0) {
+                Ok(h) => h,
+                Err(e) => return e as i64 as u64,
+            };
             let g = vk.handles.alloc_non_dispatchable(kind, h);
             write_u64(cell, a(3), g);
             VK_SUCCESS as i64
@@ -1800,7 +1810,7 @@ fn dispatch_with_backend(
                 "vkDestroyFence" => HandleKind::Fence,
                 _ => HandleKind::Semaphore,
             };
-            if let Some(h) = vk.handles.remove_non_dispatchable(a(1)) {
+            if let Some(h) = vk.handles.remove_non_dispatchable(a(1), kind) {
                 backend.destroy_object(kind, h);
             }
             0
@@ -1817,7 +1827,10 @@ fn dispatch_with_backend(
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
             let flags = read_u32(cell, a(1) + 16).unwrap_or(0);
-            let h = backend.alloc_object(HandleKind::Fence, dev, (flags & 1) as u64).unwrap();
+            let h = match backend.alloc_object(HandleKind::Fence, dev, (flags & 1) as u64) {
+                Ok(h) => h,
+                Err(e) => return e as i64 as u64,
+            };
             let g = vk.handles.alloc_non_dispatchable(HandleKind::Fence, h);
             write_u64(cell, a(3), g);
             VK_SUCCESS as i64
@@ -1844,7 +1857,10 @@ fn dispatch_with_backend(
             let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let h = backend.alloc_object(HandleKind::Semaphore, dev, 0).unwrap();
+            let h = match backend.alloc_object(HandleKind::Semaphore, dev, 0) {
+                Ok(h) => h,
+                Err(e) => return e as i64 as u64,
+            };
             let g = vk.handles.alloc_non_dispatchable(HandleKind::Semaphore, h);
             write_u64(cell, a(3), g);
             VK_SUCCESS as i64
@@ -1874,7 +1890,10 @@ fn dispatch_with_backend(
             let count = read_u32(cell, a(1) + 28).unwrap_or(1).min(64);
             let out_va = a(2);
             for i in 0..count as u64 {
-                let h = backend.alloc_object(HandleKind::CommandBuffer, dev, 0).unwrap();
+                let h = match backend.alloc_object(HandleKind::CommandBuffer, dev, 0) {
+                    Ok(h) => h,
+                    Err(e) => return e as i64 as u64,
+                };
                 let g = vk
                     .handles
                     .alloc_dispatchable(cell, HandleKind::CommandBuffer, h, &mut vk.handles_mapped)
@@ -1890,7 +1909,10 @@ fn dispatch_with_backend(
             let count = read_u32(cell, a(1) + 24).unwrap_or(1).min(64);
             let out_va = a(2);
             for i in 0..count as u64 {
-                let h = backend.alloc_object(HandleKind::DescriptorSet, dev, 0).unwrap();
+                let h = match backend.alloc_object(HandleKind::DescriptorSet, dev, 0) {
+                    Ok(h) => h,
+                    Err(e) => return e as i64 as u64,
+                };
                 let g = vk.handles.alloc_non_dispatchable(HandleKind::DescriptorSet, h);
                 write_u64(cell, out_va + i * 8, g);
             }
@@ -1903,7 +1925,10 @@ fn dispatch_with_backend(
             let count = (a(2) as u32).min(64);
             let out_va = a(5);
             for i in 0..count as u64 {
-                let h = backend.alloc_object(HandleKind::Pipeline, dev, 0).unwrap();
+                let h = match backend.alloc_object(HandleKind::Pipeline, dev, 0) {
+                    Ok(h) => h,
+                    Err(e) => return e as i64 as u64,
+                };
                 let g = vk.handles.alloc_non_dispatchable(HandleKind::Pipeline, h);
                 write_u64(cell, out_va + i * 8, g);
             }
@@ -2246,7 +2271,9 @@ impl<T: PdxVulkanTransport> SexosLiveVulkanBackend<T> {
         let Some(dev) = self.devices.get_mut(&dev_h) else {
             return false;
         };
-        if dev.ring_va == 0 {
+        if dev.ring_va == 0
+            || dev.ring_va % (core::mem::align_of::<sex_pdx::nvidia_gpu::ring_v3::Ring>() as u64) != 0
+        {
             return false;
         }
         let slot = (dev.ring_tail as usize) % sex_pdx::nvidia_gpu::ring_v3::RECORDS;

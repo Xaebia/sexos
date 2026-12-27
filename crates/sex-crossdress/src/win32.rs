@@ -260,18 +260,32 @@ pub(crate) fn virtual_alloc(p: &mut WinProcess, address: u64, size: u64, kind: u
     let reserve = kind & MEM_RESERVE != 0;
     let (start, bytes) = if address == 0 {
         if !reserve { return fail(p, ERROR_INVALID_ADDRESS); }
-        let bytes = size.next_multiple_of(process::ALLOCATION_GRANULARITY);
-        let mut at = p.next_alloc;
-        while p.cell.is_taken(at, bytes) { at += process::ALLOCATION_GRANULARITY; }
-        p.next_alloc = at + bytes;
-        (at, bytes)
+        let Some(bytes) = size.checked_next_multiple_of(process::ALLOCATION_GRANULARITY) else { return fail(p, ERROR_INVALID_PARAMETER) };
+        let Some(at) = p.cell.find_free_va(p.next_alloc, bytes) else { return fail(p, ERROR_NOT_ENOUGH_MEMORY) };
+        let at = (at + process::ALLOCATION_GRANULARITY - 1) & !(process::ALLOCATION_GRANULARITY - 1);
+        if p.cell.is_taken(at, bytes) {
+            let Some(aligned) = p.cell.find_free_va(at, bytes.saturating_add(process::ALLOCATION_GRANULARITY)) else {
+                return fail(p, ERROR_NOT_ENOUGH_MEMORY);
+            };
+            let aligned = (aligned + process::ALLOCATION_GRANULARITY - 1) & !(process::ALLOCATION_GRANULARITY - 1);
+            if p.cell.is_taken(aligned, bytes) { return fail(p, ERROR_NOT_ENOUGH_MEMORY); }
+            p.next_alloc = aligned.saturating_add(bytes);
+            (aligned, bytes)
+        } else {
+            p.next_alloc = at.saturating_add(bytes);
+            (at, bytes)
+        }
     } else if reserve {
         let start = address & !(process::ALLOCATION_GRANULARITY - 1);
-        (start, (address + size).next_multiple_of(PAGE) - start)
+        let Some(raw_end) = address.checked_add(size) else { return fail(p, ERROR_INVALID_PARAMETER) };
+        let Some(end) = raw_end.checked_next_multiple_of(PAGE) else { return fail(p, ERROR_INVALID_PARAMETER) };
+        (start, end - start)
     } else {
         // Commit inside an earlier reservation.
         let start = address & !(PAGE - 1);
-        let bytes = (address + size).next_multiple_of(PAGE) - start;
+        let Some(raw_end) = address.checked_add(size) else { return fail(p, ERROR_INVALID_PARAMETER) };
+        let Some(end) = raw_end.checked_next_multiple_of(PAGE) else { return fail(p, ERROR_INVALID_PARAMETER) };
+        let bytes = end - start;
         if !p.cell.in_reservation(start, bytes) { return fail(p, ERROR_INVALID_ADDRESS); }
         (start, bytes)
     };
