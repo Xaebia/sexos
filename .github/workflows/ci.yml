@@ -2186,7 +2186,9 @@ jobs:
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',input-payload-proof,')
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    # 150 instead of 90: passing runs took 71m (#1587) and 78m (#1946), and #1962/#1955/#1964
+    # were all cancelled at 90m while still compiling (cargo/rustc/clang), not hung.
+    timeout-minutes: 150
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
