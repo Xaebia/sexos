@@ -162,13 +162,19 @@ pub fn enable(dev: &PciDevice) {
     let _ = mmio.read(GEN6_RC_CONTROL);
 
     mmio.write(FORCEWAKE_GT_GEN9, FORCEWAKE_GT_CLEAR);
-    let _ = mmio.read(FORCEWAKE_ACK_GT_GEN9);
-    stall_us(50_000);
+    // Poll forcewake release ACK (bounded to 500 us) instead of a blind 50 ms boot stall.
+    let mut fw_gt_after = mmio.read(FORCEWAKE_ACK_GT_GEN9);
+    for _ in 0..50 {
+        if fw_gt_after != u32::MAX && (fw_gt_after & FORCEWAKE_ACK_BIT) == 0 {
+            break;
+        }
+        stall_us(10);
+        fw_gt_after = mmio.read(FORCEWAKE_ACK_GT_GEN9);
+    }
 
     let ctrl_after = mmio.read(GEN6_RC_CONTROL);
     let state_after = mmio.read(GEN6_RC_STATE);
     let gt_status_after = mmio.read(GEN6_GT_CORE_STATUS);
-    let fw_gt_after = mmio.read(FORCEWAKE_ACK_GT_GEN9);
     let wake_guard_ok = (ctrl_after & GEN12_RC_CONTROL_ENABLE) == GEN12_RC_CONTROL_ENABLE
         && (fw_gt_after & FORCEWAKE_ACK_BIT) == 0;
     serial_println!(
