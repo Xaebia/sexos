@@ -457,14 +457,14 @@ impl Cores {
         match self.seen[i].iter_mut().find(|s| s.0 == pd) { Some(s) => s.1 += 1, None => self.seen[i].push((pd, 1)) }
     }
     /// `core:percent/domain` for every core busy at least 3 % of the time.
-    fn text(&self) -> String {
+    fn busy(&self) -> Vec<String> {
         self.began.iter().enumerate().filter_map(|(i, a)| {
             let b = mesh_stats::core(i as u32)?;
             let whole = b.tsc.saturating_sub(a.tsc).max(1);
             let busy = 100 - (b.idle_cycles.saturating_sub(a.idle_cycles) * 100 / whole).min(100);
             let pd = self.seen[i].iter().max_by_key(|s| s.1).map_or(0, |s| s.0);
             (busy >= 3).then(|| format!("{i}:{busy}/{pd}"))
-        }).collect::<Vec<_>>().join("+")
+        }).collect()
     }
 }
 
@@ -498,8 +498,10 @@ impl Cost {
         let mut top: Vec<usize> = (0..self.by.len()).filter(|&i| self.by[i].0 != 0).collect();
         top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
         let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
-        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={} replaced={} may_skip={} apic={} cores={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed), REPLACED.swap(0, Relaxed), unsafe { sexos_nvk_wsi_may_skip() } as u8,
-            self.on.iter().enumerate().filter(|c| *c.1 != 0).map(|(id, n)| format!("{id}:{n}")).collect::<Vec<_>>().join("+"), self.cores.text()));
+        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={} replaced={} may_skip={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed), REPLACED.swap(0, Relaxed), unsafe { sexos_nvk_wsi_may_skip() } as u8));
+        // On lines of their own: the log cuts a line at about 290 characters.
+        let on = self.on.iter().enumerate().filter(|c| *c.1 != 0).map(|(id, n)| format!("{id}:{n}")).collect::<Vec<_>>().join("+");
+        for part in self.cores.busy().chunks(16) { log(&format!("[crossdress.vk.cores] apic={on} cores={}", part.join("+"))); }
         if GPU_TIME.load(Relaxed) {
             let mut g = GpuTrace::default();
             unsafe { sexos_nvk_gpu_trace_take(&mut g); }
