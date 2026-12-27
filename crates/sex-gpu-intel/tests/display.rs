@@ -358,3 +358,15 @@ fn scanout_rejects_aliasing_and_wrapped_allocations_before_programming() {
     assert!(edge.valid());
     assert!(!plane::Surface { width: u32::MAX, ..edge }.valid());
 }
+
+#[test]
+fn set_primary_viewport_sets_offset_and_size() {
+    let mut f = gop_lit();
+    let s = plane::Surface { ggtt: 0x1000_0000, width: 1920, height: 1080, stride_bytes: 1920 * 4 };
+    plane::set_primary_viewport(&mut f, 1, &s, 0, 0, 640, 120, 1280, 720).unwrap();
+    assert_eq!(f.get(plane(1, 1, PLANE_SIZE)), (719 << 16) | 1279);
+    assert_eq!(f.get(plane(1, 1, PLANE_OFFSET)), (120 << 16) | 640);
+    assert_eq!(f.get(plane(1, 1, PLANE_STRIDE)), (1920 * 4) / 64);
+    assert_eq!(f.get(plane(1, 1, PLANE_SURF)), 0x1000_0000);
+    assert!(plane::set_primary_viewport(&mut f, 1, &s, 0, 0, 640, 0, 1281, 720).is_err());
+}

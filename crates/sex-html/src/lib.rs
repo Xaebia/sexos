@@ -155,6 +155,8 @@ pub struct Timeline {
     last_web_fonts_gen: u64,
     last_node_count: usize,
     last_root_font: i32,
+    /// The last full styling saw shadow trees (incremental restyle then defers to a full one).
+    last_had_shadows: bool,
     last_has_inline_non_inherited_inherit: bool,
     last_extra_sigs: Vec<SheetSig>,
     last_adopted_sigs: Vec<(dom::NodeId, SheetSig)>,
@@ -234,6 +236,7 @@ impl Timeline {
                 rules: base.rules.clone(),
                 keyframes: base.keyframes.clone(),
                 font_faces: base.font_faces.clone(),
+                layers: base.layers.clone(),
             })
         } else {
             let mut parsed = css::parse_sheet(text, width);
@@ -389,10 +392,11 @@ impl Timeline {
             let Some((_, idx)) = &self.cached_index else {
                 return self.full_restyle(dom, extra_css, width, height, now_ms, styles, invalidation, false);
             };
-            (idx.has_transitions, idx.pseudo_flags)
+            (idx.has_transitions || idx.has_container_queries, idx.pseudo_flags)
         };
 
-        if has_transitions || !self.starts.is_empty() {
+        // Container queries and shadow trees need a full styling (container sizes, scoped matching).
+        if has_transitions || self.last_had_shadows || !self.starts.is_empty() {
             return self.full_restyle(dom, extra_css, width, height, now_ms, styles, invalidation, false);
         }
         if old_target == new_target {
@@ -597,6 +601,7 @@ impl Timeline {
                             zoom_pct,
                             bloom,
                             node_scope,
+                            None,
                             &mut scratch,
                         )
                     };
@@ -786,6 +791,8 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
                 let media_sig = media_attr.map(sheet_sig);
                 let media_ok = media_attr.map_or(true, |m| css::media_matches(m, width));
                 if media_ok {
+                    // A `<style>` inside a shadow tree styles only that tree.
+                    let scope = match dom.style_scope(id) { Dom::ROOT => None, r => Some(r) };
                     let children = &dom.nodes[id].children;
                     if children.len() == 1 {
                         if let Kind::Text(s) = &dom.nodes[children[0]].kind {
@@ -797,7 +804,7 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
                                 content_sig: Some((h, s.len())),
                                 multi_child: false,
                             });
-                            all_rcs.push(timeline.sheet_with_hash(s, h, width, None, &mut kept));
+                            all_rcs.push(timeline.sheet_with_hash(s, h, width, scope, &mut kept));
                             continue;
                         }
                     }
@@ -809,7 +816,7 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
                             content_sig: None,
                             multi_child: false,
                         });
-                        all_rcs.push(timeline.sheet("", width, None, &mut kept));
+                        all_rcs.push(timeline.sheet("", width, scope, &mut kept));
                     } else {
                         let text = dom.text_content(id);
                         let h = sheet_hash(&text);
@@ -820,7 +827,7 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
                             content_sig: Some((h, text.len())),
                             multi_child: true,
                         });
-                        all_rcs.push(timeline.sheet_with_hash(&text, h, width, None, &mut kept));
+                        all_rcs.push(timeline.sheet_with_hash(&text, h, width, scope, &mut kept));
                     }
                 } else {
                     timeline.last_style_nodes.push(StyleNodeMeta {
@@ -866,7 +873,7 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
         }
     };
 
-    let mut cascade = style::Cascade::with_rc_index(&all_rcs, &index);
+    let mut cascade = style::Cascade::with_rc_index(&all_rcs, &index).with_shadows(dom);
     cascade.now_ms = now_ms;
     cascade.start_default = timeline.begun.take().unwrap_or(now_ms);
     cascade.starts = core::cell::RefCell::new(core::mem::take(&mut timeline.starts));
@@ -886,19 +893,26 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
         bloom: [u64; 2],
         scope: dom::NodeId,
         parent_hidden: bool,
+        /// The container-query context the element's rules are evaluated in.
+        cq: alloc::rc::Rc<container_queries::ContainerContext>,
     }
+    let root_ctx = alloc::rc::Rc::new(container_queries::ContainerContext::new(
+        container_queries::ContainerType::InlineSize,
+        width.max(1) as f32,
+        height.max(1) as f32,
+    ));
     let mut stack: Vec<Frame> = Vec::with_capacity(64);
     for &c in dom.nodes[Dom::ROOT].children.iter().rev() {
         if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
-            stack.push(Frame { id: c, bloom: [0, 0], scope: Dom::ROOT, parent_hidden: false });
+            stack.push(Frame { id: c, bloom: [0, 0], scope: Dom::ROOT, parent_hidden: false, cq: root_ctx.clone() });
         }
     }
 
-    while let Some(Frame { id, bloom, scope, parent_hidden }) = stack.pop() {
+    while let Some(Frame { id, bloom, scope, parent_hidden, cq }) = stack.pop() {
         let Kind::Element { tag, attrs } = &dom.nodes[id].kind else {
             for &c in dom.nodes[id].children.iter().rev() {
                 if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
-                    stack.push(Frame { id: c, bloom, scope, parent_hidden });
+                    stack.push(Frame { id: c, bloom, scope, parent_hidden, cq: cq.clone() });
                 }
             }
             continue;
@@ -914,7 +928,7 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
             out[id] = Some(s);
             for &c in dom.nodes[id].children.iter().rev() {
                 if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
-                    stack.push(Frame { id: c, bloom, scope, parent_hidden: true });
+                    stack.push(Frame { id: c, bloom, scope, parent_hidden: true, cq: cq.clone() });
                 }
             }
             continue;
@@ -931,11 +945,27 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
             zoom_pct,
             bloom,
             node_scope,
+            Some(&cq),
             &mut scratch,
         );
         if parent_hidden { s.display = style::Display::None; }
         if tag == "html" { root_font = s.font_size; }
         let child_hidden = s.display == style::Display::None;
+        // A container (or a box of another size) starts a new container-query context.
+        let eff_w = s.width.resolve(cq.width as i32).unwrap_or(cq.width as i32).max(0) as f32;
+        let eff_h = s.height.resolve(cq.height as i32).unwrap_or(cq.height as i32).max(0) as f32;
+        let is_container = s.container_type != container_queries::ContainerType::Normal || !s.container_names.is_empty();
+        let child_cq = if is_container || (eff_w - cq.width).abs() > 0.5 || (eff_h - cq.height).abs() > 0.5 {
+            let mut next_cq = container_queries::ContainerContext::new(s.container_type, eff_w, eff_h)
+                .with_font_sizes(s.font_size as f32, root_font as f32)
+                .with_parent(cq.clone());
+            if !s.container_names.is_empty() {
+                next_cq.names = s.container_names.clone();
+            }
+            alloc::rc::Rc::new(next_cq)
+        } else {
+            cq.clone()
+        };
         out[id] = Some(s);
 
         let children = &dom.nodes[id].children;
@@ -953,7 +983,7 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
 
         for &c in children.iter().rev() {
             if !matches!(dom.nodes[c].kind, Kind::Text(_)) {
-                stack.push(Frame { id: c, bloom: child_bloom, scope: node_scope, parent_hidden: child_hidden });
+                stack.push(Frame { id: c, bloom: child_bloom, scope: node_scope, parent_hidden: child_hidden, cq: child_cq.clone() });
             }
         }
     }
@@ -963,16 +993,23 @@ pub fn styles_at(dom: &Dom, extra_css: &[&str], width: i32, height: i32, now_ms:
     timeline.last_web_fonts_gen = web_fonts_gen;
     timeline.last_node_count = dom.nodes.len();
     timeline.last_root_font = root_font;
+    timeline.last_had_shadows = cascade.has_shadows();
     timeline.last_has_inline_non_inherited_inherit = timeline.scratch_core.saw_inline_non_inherited_inherit;
     timeline.starts = cascade.seen.take();
     timeline.transitions = cascade.transitions_after.take();
     (out, cascade.animating.get())
 }
 
-/// `<style>` contents with their `media` attribute.
-fn page_styles(dom: &Dom) -> Vec<(alloc::string::String, Option<alloc::string::String>)> {
+/// `<style>` contents with their `media` attribute and optional shadow scope.
+fn page_styles(dom: &Dom) -> Vec<(alloc::string::String, Option<alloc::string::String>, Option<dom::NodeId>)> {
     dom.descendants(Dom::ROOT).into_iter().filter(|&i| dom.tag(i) == Some("style"))
-        .map(|i| (dom.text_content(i), dom.attr(i, "media").map(alloc::string::String::from))).collect()
+        .map(|i| {
+            let scope = match dom.style_scope(i) {
+                Dom::ROOT => None,
+                r => Some(r),
+            };
+            (dom.text_content(i), dom.attr(i, "media").map(alloc::string::String::from), scope)
+        }).collect()
 }
 
 /// The `@font-face` rules of a style sheet's text (for the caller to fetch the fonts).
@@ -980,7 +1017,7 @@ pub fn font_faces(css_text: &str, width: i32) -> Vec<css::FontFace> { css::parse
 
 /// The `@font-face` rules in the page's own `<style>` elements.
 pub fn page_font_faces(dom: &Dom, width: i32) -> Vec<css::FontFace> {
-    page_styles(dom).into_iter().flat_map(|(t, _)| font_faces(&t, width)).collect()
+    page_styles(dom).into_iter().flat_map(|(t, _, _)| font_faces(&t, width)).collect()
 }
 
 /// `<link rel=stylesheet href=...>` addresses, in document order, for the caller to fetch.

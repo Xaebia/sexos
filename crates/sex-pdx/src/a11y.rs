@@ -141,13 +141,18 @@ pub fn role_name(role: u8) -> &'static str {
         29 => "switch",
         30 => "menu",
         40 => "password field",
+        44 => "alert",
         45 | 66 => "dialog",
         56 | 57 => "combo box",
+        80 => "heading",
         87 => "list",         // ListBox
+        89 => "main",
         93 => "menu bar",
         94 => "check menu item",
         95 => "radio menu item",
+        98 => "navigation",
         101 => "progress bar",
+        109 => "search",
         113 => "slider",
         114 => "spin button",
         116 => "status",
@@ -176,4 +181,38 @@ pub fn speak(node: &NodeText, out: &mut [u8]) -> usize {
     put(value);
     if node.disabled { put(b"dimmed"); }
     n
+}
+
+/// Speaks a node honoring screen-reader verbosity: `1` terse (name only when present),
+/// `2` or `0` normal (`speak`), `3` verbose (name, role, value, state).
+pub fn speak_with_verbosity(node: &NodeText, verbosity: u8, out: &mut [u8]) -> usize {
+    if verbosity == 1 {
+        let mut n = 0;
+        let mut put = |s: &[u8]| {
+            if s.is_empty() { return; }
+            if n > 0 && n < out.len() { out[n] = b' '; n += 1; }
+            let t = s.len().min(out.len() - n);
+            out[n..n + t].copy_from_slice(&s[..t]);
+            n += t;
+        };
+        let text = if node.label.is_empty() { node.value } else { node.label };
+        if text.is_empty() {
+            put(role_name(node.role).as_bytes());
+        } else {
+            put(text);
+        }
+        if node.disabled { put(b"dimmed"); }
+        return n;
+    }
+    if verbosity == 3 {
+        let mut n = speak(node, out);
+        if node.hidden && n < out.len() {
+            let suffix = b" hidden";
+            let t = suffix.len().min(out.len() - n);
+            out[n..n + t].copy_from_slice(&suffix[..t]);
+            n += t;
+        }
+        return n;
+    }
+    speak(node, out)
 }

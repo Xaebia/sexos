@@ -29,9 +29,8 @@
 
 extern crate alloc;
 
-pub mod caldav_sync;
+use calendar::dav;
 mod chrome;
-mod dav;
 mod dialogs;
 mod draw;
 pub mod rrule;
@@ -308,14 +307,19 @@ impl App {
         self.history.clear();
         self.undo_order.retain(|e| !*e);
         self.redo_order.retain(|e| !*e);
+        let queued = dav::pending_queue(&self.cal, None);
         match result {
             Ok((pulled, pushed, conflicts)) => {
                 sex_pdx::serial_record!("[date.sync.done] events={} pulled={} pushed={} conflicts={}", self.cal.events.len(), pulled, pushed, conflicts);
                 self.status = format!("Synced: {pulled} from the server, {pushed} to it{}.", if conflicts > 0 { format!(", {conflicts} conflict(s) kept as notes") } else { String::new() });
             }
             Err(e) => {
-                sex_pdx::serial_record!("[date.sync.failed] error={:?}", e);
-                self.status = format!("Sync failed: {e:?}");
+                sex_pdx::serial_record!("[date.sync.failed] error={:?} queued={}", e, queued.total());
+                self.status = if queued.total() > 0 {
+                    format!("Sync failed: {e:?} ({} offline change(s) queued)", queued.total())
+                } else {
+                    format!("Sync failed: {e:?}")
+                };
             }
         }
         self.save(window);

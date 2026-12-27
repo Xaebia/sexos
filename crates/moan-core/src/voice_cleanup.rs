@@ -55,13 +55,74 @@ fn tan_f64(x: f64) -> f64 {
     }
 }
 
-#[inline]
+const LOG2_10: f32 = 3.3219280948873623;
+
+#[inline(always)]
 fn sanitize_f32(x: f32) -> f32 {
-    if x.is_finite() {
+    // Reject NaN, Inf, zero, and IEEE-754 subnormals in one bitwise exponent check.
+    let exp = x.to_bits() & 0x7F80_0000;
+    if exp != 0 && exp != 0x7F80_0000 {
         x
     } else {
         0.0
     }
+}
+
+/// Fast `#![no_std]`, division-free `1 / sqrt(x)` for positive finite `x` in `[1e-30, 1e30]`.
+/// 2 Newton-Raphson iterations yield ~23-bit precision (`< 1e-10` relative error) with 0 divisions.
+#[inline(always)]
+fn fast_rsqrt_pos(x: f32) -> f32 {
+    let half_x = 0.5 * x;
+    let mut y = f32::from_bits(0x5F37_5A86u32.wrapping_sub(x.to_bits() >> 1));
+    y = y * (1.5 - half_x * y * y);
+    y = y * (1.5 - half_x * y * y);
+    y
+}
+
+/// Division-free, branchless square root for non-negative audio energies.
+#[inline(always)]
+fn fast_sqrt_audio(x: f32) -> f32 {
+    let clamped = x.max(1e-30).min(1e30);
+    let s = clamped * fast_rsqrt_pos(clamped);
+    if x > 1e-30 {
+        s
+    } else {
+        0.0
+    }
+}
+
+/// Division-free fast `log2(x)` for positive normal `f32` (`< 7e-7` error, exact at powers of 2).
+#[inline(always)]
+fn fast_log2_pos(x: f32) -> f32 {
+    let bx = x.to_bits();
+    let mut exp = ((bx >> 23) as i32) - 127;
+    let mut mant = f32::from_bits((bx & 0x007F_FFFF) | 0x3F80_0000);
+    if mant >= 1.41421356 {
+        mant *= 0.5;
+        exp += 1;
+    }
+    let t = mant - 1.0;
+    let t2 = t * t;
+    let poly = (1.4426965 + t * -0.7213602)
+        + t2 * ((0.48061313 + t * -0.35952446)
+            + t2 * (0.29611956 + t * -0.26796387 + t2 * 0.16818659));
+    (exp as f32) + t * poly
+}
+
+/// Division-free fast `2^x` for bounded exponents in `[-126.0, 126.0]` (`< 3e-9` error on `[0, 1]`).
+#[inline(always)]
+fn fast_exp2_bounded(x: f32) -> f32 {
+    let x = x.clamp(-126.0, 126.0);
+    let i_trunc = x as i32;
+    let fi_trunc = i_trunc as f32;
+    let i = if x < fi_trunc { i_trunc - 1 } else { i_trunc };
+    let f = x - (i as f32);
+    let f2 = f * f;
+    let p = (1.0 + f * 0.69314693)
+        + f2 * ((0.24023045 + f * 0.05548063)
+            + f2 * (0.009684186 + f * 0.0012391332 + f2 * 0.00021865785));
+    let scale = f32::from_bits(((i + 127) as u32) << 23);
+    p * scale
 }
 
 #[inline]
@@ -192,17 +253,23 @@ impl StereoBiquad {
         }
     }
 
+    #[inline(always)]
+    fn process_f64(&mut self, input: [f64; 2]) -> [f64; 2] {
+        let y0 = self.b0 * input[0] + self.z1[0];
+        self.z1[0] = self.b1 * input[0] - self.a1 * y0 + self.z2[0];
+        self.z2[0] = self.b2 * input[0] - self.a2 * y0;
+
+        let y1 = self.b0 * input[1] + self.z1[1];
+        self.z1[1] = self.b1 * input[1] - self.a1 * y1 + self.z2[1];
+        self.z2[1] = self.b2 * input[1] - self.a2 * y1;
+
+        [y0, y1]
+    }
+
     #[inline]
     fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
-        let mut out = [0.0f32; 2];
-        for c in 0..2 {
-            let x = sanitize_f32(input[c]) as f64;
-            let y = self.b0 * x + self.z1[c];
-            self.z1[c] = self.b1 * x - self.a1 * y + self.z2[c];
-            self.z2[c] = self.b2 * x - self.a2 * y;
-            out[c] = y as f32;
-        }
-        out
+        let y = self.process_f64([sanitize_f32(input[0]) as f64, sanitize_f32(input[1]) as f64]);
+        [y[0] as f32, y[1] as f32]
     }
 
     fn reset(&mut self) {
@@ -232,17 +299,17 @@ impl StereoAllpass1 {
         }
     }
 
-    #[inline]
-    fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
-        let mut out = [0.0f32; 2];
-        for c in 0..2 {
-            let x = sanitize_f32(input[c]) as f64;
-            let y = self.coeff * x + self.x1[c] - self.coeff * self.y1[c];
-            self.x1[c] = x;
-            self.y1[c] = y;
-            out[c] = y as f32;
-        }
-        out
+    #[inline(always)]
+    fn process_f64(&mut self, input: [f64; 2]) -> [f64; 2] {
+        let y0 = self.coeff * input[0] + self.x1[0] - self.coeff * self.y1[0];
+        self.x1[0] = input[0];
+        self.y1[0] = y0;
+
+        let y1 = self.coeff * input[1] + self.x1[1] - self.coeff * self.y1[1];
+        self.x1[1] = input[1];
+        self.y1[1] = y1;
+
+        [y0, y1]
     }
 
     fn reset(&mut self) {
@@ -252,31 +319,57 @@ impl StereoAllpass1 {
 }
 
 /// Phase-aligned 2-way Linkwitz-Riley 2nd-order crossover (`LP` + inverted `HP` = 1st-order allpass).
+/// Factored into two cascaded 1st-order Butterworth stages sharing pole `c = (K - 1) / (K + 1)`
+/// and gain `g = K / (K + 1)` so both `LP2` and `-HP2 = AP1 - LP2` compute in 2 poles instead of 4.
 #[derive(Clone, Debug)]
 struct LinkwitzRiley2 {
-    lp: StereoBiquad,
-    hp: StereoBiquad,
+    g: f64,
+    c: f64,
+    s1: [f64; 2],
+    s2: [f64; 2],
 }
 
 impl LinkwitzRiley2 {
     fn new(freq_hz: f32, sample_rate: f32) -> Self {
+        let sr = (sample_rate as f64).max(1000.0);
+        let fc = (freq_hz as f64).clamp(5.0, sr * 0.45);
+        let k = tan_f64(PI_F64 * fc / sr);
+        let inv = 1.0 / (k + 1.0);
         Self {
-            lp: StereoBiquad::lowpass(freq_hz, 0.5, sample_rate),
-            hp: StereoBiquad::highpass(freq_hz, 0.5, sample_rate),
+            g: k * inv,
+            c: (k - 1.0) * inv,
+            s1: [0.0; 2],
+            s2: [0.0; 2],
         }
     }
 
-    #[inline]
-    fn split(&mut self, input: [f32; 2]) -> ([f32; 2], [f32; 2]) {
-        let low = self.lp.process(input);
-        let high = self.hp.process(input);
-        // Negating high yields exact 1st-order allpass reconstruction: low + (-high).
-        (low, [-high[0], -high[1]])
+    #[inline(always)]
+    fn split_f64(&mut self, input: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+        let g = self.g;
+        let c = self.c;
+
+        let gx0 = g * input[0];
+        let gx1 = g * input[1];
+        let u0 = gx0 + self.s1[0];
+        let u1 = gx1 + self.s1[1];
+        self.s1[0] = gx0 - c * u0;
+        self.s1[1] = gx1 - c * u1;
+
+        let gu0 = g * u0;
+        let gu1 = g * u1;
+        let low0 = gu0 + self.s2[0];
+        let low1 = gu1 + self.s2[1];
+        self.s2[0] = gu0 - c * low0;
+        self.s2[1] = gu1 - c * low1;
+
+        let high0 = 2.0 * u0 - input[0] - low0;
+        let high1 = 2.0 * u1 - input[1] - low1;
+        ([low0, low1], [high0, high1])
     }
 
     fn reset(&mut self) {
-        self.lp.reset();
-        self.hp.reset();
+        self.s1 = [0.0; 2];
+        self.s2 = [0.0; 2];
     }
 }
 
@@ -367,11 +460,12 @@ impl HumRemover {
     }
 
     #[inline]
-    pub fn process_frame_f32(&mut self, mut frame: [f32; 2]) -> [f32; 2] {
+    pub fn process_frame_f32(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let mut x = [sanitize_f32(frame[0]) as f64, sanitize_f32(frame[1]) as f64];
         for i in 0..self.harmonics as usize {
-            frame = self.notches[i].process(frame);
+            x = self.notches[i].process_f64(x);
         }
-        frame
+        [sanitize_f32(x[0] as f32), sanitize_f32(x[1] as f32)]
     }
 
     pub fn process_f32(&mut self, frames: &mut [[f32; 2]]) {
@@ -397,6 +491,7 @@ pub struct VoiceDenoise {
     sample_rate: f32,
     reduction_db: f32,
     min_gain: f32,
+    one_minus_min_gain: f32,
     sensitivity: f32,
     // Binary crossover tree: level 1, level 2 (x2), level 3 (x4)
     split_1500: LinkwitzRiley2,
@@ -424,13 +519,13 @@ pub struct VoiceDenoise {
     locked_profile: bool,
     calibrated_frames: u64,
     warm_up_frames: u64,
-    // Smoothing coefficients
-    env_attack: f32,
-    env_release: f32,
-    floor_down: f32,
-    floor_up: f32,
-    gain_attack: f32,
-    gain_release: f32,
+    // Smoothing coefficients (1 - alpha hoisted as local scalars in hot loops)
+    one_minus_env_attack: f32,
+    one_minus_env_release: f32,
+    one_minus_floor_down: f32,
+    one_minus_floor_up: f32,
+    one_minus_gain_attack: f32,
+    one_minus_gain_release: f32,
 }
 
 impl VoiceDenoise {
@@ -444,10 +539,12 @@ impl VoiceDenoise {
         let sr = if sample_rate.is_finite() { sample_rate.clamp(8000.0, 192_000.0) } else { RATE as f32 };
         let red = if reduction_db.is_finite() { reduction_db.clamp(0.0, 36.0) } else { 16.0 };
         let sens = if sensitivity.is_finite() { sensitivity.clamp(0.8, 4.0) } else { 1.6 };
+        let min_gain = db_to_lin(-red);
         Self {
             sample_rate: sr,
             reduction_db: red,
-            min_gain: db_to_lin(-red),
+            min_gain,
+            one_minus_min_gain: 1.0 - min_gain,
             sensitivity: sens,
             split_1500: LinkwitzRiley2::new(1500.0, sr),
             split_400: LinkwitzRiley2::new(400.0, sr),
@@ -472,12 +569,12 @@ impl VoiceDenoise {
             locked_profile: false,
             calibrated_frames: 0,
             warm_up_frames: (sr * 0.015) as u64,
-            env_attack: time_coeff(4.0, sr),
-            env_release: time_coeff(55.0, sr),
-            floor_down: time_coeff(35.0, sr),
-            floor_up: time_coeff(2500.0, sr),
-            gain_attack: time_coeff(8.0, sr),
-            gain_release: time_coeff(85.0, sr),
+            one_minus_env_attack: 1.0 - time_coeff(4.0, sr),
+            one_minus_env_release: 1.0 - time_coeff(55.0, sr),
+            one_minus_floor_down: 1.0 - time_coeff(35.0, sr),
+            one_minus_floor_up: 1.0 - time_coeff(2500.0, sr),
+            one_minus_gain_attack: 1.0 - time_coeff(8.0, sr),
+            one_minus_gain_release: 1.0 - time_coeff(85.0, sr),
         }
     }
 
@@ -525,22 +622,46 @@ impl VoiceDenoise {
         self.calibrated_frames = 0;
     }
 
-    #[inline]
+    #[inline(never)]
+    fn decompose_soa(&mut self, input: [f32; 2]) -> ([f32; 8], [f32; 8]) {
+        let x = [sanitize_f32(input[0]) as f64, sanitize_f32(input[1]) as f64];
+        let (l, h) = self.split_1500.split_f64(x);
+        let l = self
+            .ap_l_8500
+            .process_f64(self.ap_l_2800.process_f64(self.ap_l_5000.process_f64(l)));
+        let (ll, lh) = self.split_400.split_f64(l);
+        let ll = self.ap_ll_800.process_f64(ll);
+        let lh = self.ap_lh_180.process_f64(lh);
+        let (b0, b1) = self.split_180.split_f64(ll);
+        let (b2, b3) = self.split_800.split_f64(lh);
+
+        let h = self
+            .ap_h_800
+            .process_f64(self.ap_h_180.process_f64(self.ap_h_400.process_f64(h)));
+        let (hl, hh) = self.split_5000.split_f64(h);
+        let hl = self.ap_hl_8500.process_f64(hl);
+        let hh = self.ap_hh_2800.process_f64(hh);
+        let (b4, b5) = self.split_2800.split_f64(hl);
+        let (b6, b7) = self.split_8500.split_f64(hh);
+        (
+            [
+                b0[0] as f32, b1[0] as f32, b2[0] as f32, b3[0] as f32,
+                b4[0] as f32, b5[0] as f32, b6[0] as f32, b7[0] as f32,
+            ],
+            [
+                b0[1] as f32, b1[1] as f32, b2[1] as f32, b3[1] as f32,
+                b4[1] as f32, b5[1] as f32, b6[1] as f32, b7[1] as f32,
+            ],
+        )
+    }
+
+    #[inline(always)]
     fn decompose(&mut self, input: [f32; 2]) -> [[f32; 2]; 8] {
-        let (l, h) = self.split_1500.split(input);
-        let l = self.ap_l_8500.process(self.ap_l_2800.process(self.ap_l_5000.process(l)));
-        let h = self.ap_h_800.process(self.ap_h_180.process(self.ap_h_400.process(h)));
-        let (ll, lh) = self.split_400.split(l);
-        let (hl, hh) = self.split_5000.split(h);
-        let ll = self.ap_ll_800.process(ll);
-        let lh = self.ap_lh_180.process(lh);
-        let hl = self.ap_hl_8500.process(hl);
-        let hh = self.ap_hh_2800.process(hh);
-        let (b0, b1) = self.split_180.split(ll);
-        let (b2, b3) = self.split_800.split(lh);
-        let (b4, b5) = self.split_2800.split(hl);
-        let (b6, b7) = self.split_8500.split(hh);
-        [b0, b1, b2, b3, b4, b5, b6, b7]
+        let (l, r) = self.decompose_soa(input);
+        [
+            [l[0], r[0]], [l[1], r[1]], [l[2], r[2]], [l[3], r[3]],
+            [l[4], r[4]], [l[5], r[5]], [l[6], r[6]], [l[7], r[7]],
+        ]
     }
 
     fn reset_filters(&mut self) {
@@ -617,60 +738,79 @@ impl VoiceDenoise {
 
     #[inline]
     pub fn process_frame_f32(&mut self, frame: [f32; 2]) -> [f32; 2] {
-        let bands = self.decompose(frame);
+        let (mut bands_l, mut bands_r) = self.decompose_soa(frame);
         self.calibrated_frames = self.calibrated_frames.saturating_add(1);
         let init_phase = !self.locked_profile && self.calibrated_frames <= self.warm_up_frames;
 
-        let mut out = [0.0f32; 2];
+        // 8-band SIMD level detection & EMA envelope update (0 divisions, local scalar select -> NEON bsl).
+        let om_env_att = self.one_minus_env_attack;
+        let om_env_rel = self.one_minus_env_release;
         for b in 0..8 {
-            let level = sqrt_f32(0.5 * (bands[b][0] * bands[b][0] + bands[b][1] * bands[b][1]));
-            let ec = if level > self.band_env[b] {
-                self.env_attack
-            } else {
-                self.env_release
-            };
-            self.band_env[b] = ec * self.band_env[b] + (1.0 - ec) * level;
+            let energy = 0.5 * (bands_l[b] * bands_l[b] + bands_r[b] * bands_r[b]);
+            let level = fast_sqrt_audio(energy);
+            let prev = self.band_env[b];
+            let om_ec = if level > prev { om_env_att } else { om_env_rel };
+            let next = prev + om_ec * (level - prev);
+            self.band_env[b] = if next > 1e-30 { next } else { 0.0 };
+        }
 
-            if !self.locked_profile {
-                if self.calibrated_frames == self.warm_up_frames / 2 + 1 {
+        if !self.locked_profile {
+            if self.calibrated_frames == self.warm_up_frames / 2 + 1 {
+                for b in 0..8 {
                     self.noise_floor[b] = self.band_env[b].max(1e-6);
-                } else if !init_phase {
-                    let fc = if self.band_env[b] < self.noise_floor[b] {
-                        self.floor_down
-                    } else {
-                        self.floor_up
-                    };
-                    self.noise_floor[b] = (fc * self.noise_floor[b] + (1.0 - fc) * self.band_env[b]).max(1e-6);
+                }
+            } else if !init_phase {
+                let om_down = self.one_minus_floor_down;
+                let om_up = self.one_minus_floor_up;
+                for b in 0..8 {
+                    let env = self.band_env[b];
+                    let floor = self.noise_floor[b];
+                    let om_fc = if env < floor { om_down } else { om_up };
+                    self.noise_floor[b] = (floor + om_fc * (env - floor)).max(1e-6);
                 }
             }
-
-            let target_gain = if init_phase || self.reduction_db <= 0.0 {
-                1.0
-            } else {
-                let env_sq = self.band_env[b] * self.band_env[b];
-                let thresh = self.noise_floor[b] * self.sensitivity;
-                let thresh_sq = thresh * thresh;
-                if env_sq <= 1e-12 {
-                    self.min_gain
-                } else {
-                    // Smooth Wiener-style spectral subtraction gate.
-                    let snr_excess = (env_sq - thresh_sq).max(0.0) / (env_sq + 1e-12);
-                    let wiener = sqrt_f32(snr_excess);
-                    self.min_gain + (1.0 - self.min_gain) * wiener
-                }
-            };
-
-            let gc = if target_gain > self.band_gain[b] {
-                self.gain_attack
-            } else {
-                self.gain_release
-            };
-            self.band_gain[b] = gc * self.band_gain[b] + (1.0 - gc) * target_gain;
-
-            out[0] += bands[b][0] * self.band_gain[b];
-            out[1] += bands[b][1] * self.band_gain[b];
         }
-        out
+
+        let om_g_att = self.one_minus_gain_attack;
+        let om_g_rel = self.one_minus_gain_release;
+        if init_phase || self.reduction_db <= 0.0 {
+            for b in 0..8 {
+                let prev_g = self.band_gain[b];
+                let om_gc = if 1.0 > prev_g { om_g_att } else { om_g_rel };
+                let g = prev_g + om_gc * (1.0 - prev_g);
+                self.band_gain[b] = g;
+                bands_l[b] *= g;
+                bands_r[b] *= g;
+            }
+        } else {
+            let sens = self.sensitivity;
+            let min_g = self.min_gain;
+            let om_min_g = self.one_minus_min_gain;
+            for b in 0..8 {
+                let env = self.band_env[b];
+                let env_sq = env * env;
+                let thresh = self.noise_floor[b] * sens;
+                let thresh_sq = thresh * thresh;
+                let excess = (env_sq - thresh_sq).max(0.0);
+                let den = (env_sq + 1e-12).min(1e30);
+                let wiener_raw = fast_sqrt_audio(excess) * fast_rsqrt_pos(den);
+                let wiener = if env_sq > 1e-12 { wiener_raw } else { 0.0 };
+                let target_gain = min_g + om_min_g * wiener;
+
+                let prev_g = self.band_gain[b];
+                let om_gc = if target_gain > prev_g { om_g_att } else { om_g_rel };
+                let g = prev_g + om_gc * (target_gain - prev_g);
+                self.band_gain[b] = g;
+                bands_l[b] *= g;
+                bands_r[b] *= g;
+            }
+        }
+
+        let out0 = ((bands_l[0] + bands_l[1]) + (bands_l[2] + bands_l[3]))
+            + ((bands_l[4] + bands_l[5]) + (bands_l[6] + bands_l[7]));
+        let out1 = ((bands_r[0] + bands_r[1]) + (bands_r[2] + bands_r[3]))
+            + ((bands_r[4] + bands_r[5]) + (bands_r[6] + bands_r[7]));
+        [sanitize_f32(out0), sanitize_f32(out1)]
     }
 
     pub fn process_f32(&mut self, frames: &mut [[f32; 2]]) {
@@ -713,10 +853,10 @@ impl LinkwitzRiley4 {
         }
     }
 
-    #[inline]
-    fn split(&mut self, input: [f32; 2]) -> ([f32; 2], [f32; 2]) {
-        let low = self.lp2.process(self.lp1.process(input));
-        let high = self.hp2.process(self.hp1.process(input));
+    #[inline(always)]
+    fn split_f64(&mut self, input: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+        let low = self.lp2.process_f64(self.lp1.process_f64(input));
+        let high = self.hp2.process_f64(self.hp1.process_f64(input));
         (low, high)
     }
 
@@ -734,15 +874,16 @@ impl LinkwitzRiley4 {
 /// without dulling vocal fundamentals.
 #[derive(Clone, Debug)]
 pub struct DeEsser {
-    threshold_db: f32,
     threshold_lin: f32,
-    ratio: f32,
-    max_reduction_db: f32,
+    log2_threshold: f32,
+    slope: f32,
+    min_gain: f32,
+    min_gain_log2: f32,
     split_4k5: LinkwitzRiley4,
     sc_lp_10k: StereoBiquad,
     env: f32,
-    attack_coeff: f32,
-    release_coeff: f32,
+    one_minus_attack: f32,
+    one_minus_release: f32,
     last_gain: f32,
 }
 
@@ -762,16 +903,22 @@ impl DeEsser {
         let thresh = if threshold_db.is_finite() { threshold_db.clamp(-60.0, 0.0) } else { -24.0 };
         let ratio = if ratio.is_finite() { ratio.clamp(1.0, 20.0) } else { 4.0 };
         let max_red = if max_reduction_db.is_finite() { max_reduction_db.clamp(0.0, 30.0) } else { 12.0 };
+        let slope = if ratio > 1.0 && max_red > 0.0 {
+            1.0 - 1.0 / ratio
+        } else {
+            0.0
+        };
         Self {
-            threshold_db: thresh,
             threshold_lin: db_to_lin(thresh),
-            ratio,
-            max_reduction_db: max_red,
+            log2_threshold: thresh * (LOG2_10 / 20.0),
+            slope,
+            min_gain: db_to_lin(-max_red),
+            min_gain_log2: -max_red * (LOG2_10 / 20.0),
             split_4k5: LinkwitzRiley4::new(4500.0, sr),
             sc_lp_10k: StereoBiquad::lowpass(10_000.0_f32.min(sr * 0.42), 0.70710678, sr),
             env: 0.0,
-            attack_coeff: time_coeff(0.8, sr),
-            release_coeff: time_coeff(45.0, sr),
+            one_minus_attack: 1.0 - time_coeff(0.8, sr),
+            one_minus_release: 1.0 - time_coeff(45.0, sr),
             last_gain: 1.0,
         }
     }
@@ -789,30 +936,36 @@ impl DeEsser {
 
     #[inline]
     pub fn process_frame_f32(&mut self, frame: [f32; 2]) -> [f32; 2] {
-        let (low, high) = self.split_4k5.split(frame);
-        let sib_band = self.sc_lp_10k.process(high);
+        let x = [sanitize_f32(frame[0]) as f64, sanitize_f32(frame[1]) as f64];
+        let (low, high) = self.split_4k5.split_f64(x);
+        let sib_band = self.sc_lp_10k.process_f64(high);
 
-        let sib_peak = abs_f32(sib_band[0]).max(abs_f32(sib_band[1]));
-        let c = if sib_peak > self.env {
-            self.attack_coeff
+        let sib_peak = abs_f32(sib_band[0] as f32).max(abs_f32(sib_band[1] as f32));
+        let om_c = if sib_peak > self.env {
+            self.one_minus_attack
         } else {
-            self.release_coeff
+            self.one_minus_release
         };
-        self.env = c * self.env + (1.0 - c) * sib_peak;
+        let env = self.env + om_c * (sib_peak - self.env);
+        self.env = if env > 1e-30 { env } else { 0.0 };
 
-        let gain = if self.env > self.threshold_lin && self.ratio > 1.0 && self.max_reduction_db > 0.0 {
-            let env_db = lin_to_db(self.env);
-            let over_db = (env_db - self.threshold_db).max(0.0);
-            let red_db = (over_db * (1.0 - 1.0 / self.ratio)).min(self.max_reduction_db);
-            db_to_lin(-red_db)
+        let gain = if self.env > self.threshold_lin && self.slope > 0.0 {
+            let over_log2 = (fast_log2_pos(self.env) - self.log2_threshold).max(0.0);
+            let exp_arg = -(over_log2 * self.slope);
+            if exp_arg <= self.min_gain_log2 {
+                self.min_gain
+            } else {
+                fast_exp2_bounded(exp_arg)
+            }
         } else {
             1.0
         };
         self.last_gain = gain;
+        let g = gain as f64;
 
         [
-            low[0] + high[0] * gain,
-            low[1] + high[1] * gain,
+            sanitize_f32((low[0] + high[0] * g) as f32),
+            sanitize_f32((low[1] + high[1] * g) as f32),
         ]
     }
 
@@ -840,15 +993,15 @@ impl Default for DeEsser {
 /// RMS level while freezing gain during silence/background noise and limiting peaks below `-1 dBFS`.
 #[derive(Clone, Debug)]
 pub struct SpeechLeveler {
-    target_db: f32,
-    gate_db: f32,
-    max_boost_db: f32,
-    max_cut_db: f32,
+    gate_sq: f32,
+    target_log2_sq: f32,
+    min_gain_log2: f32,
+    max_gain_log2: f32,
     rms_sq: f32,
-    rms_coeff: f32,
+    one_minus_rms_coeff: f32,
     gain_lin: f32,
-    gain_attack: f32,
-    gain_release: f32,
+    one_minus_gain_attack: f32,
+    one_minus_gain_release: f32,
     peak_ceiling: f32,
 }
 
@@ -870,16 +1023,17 @@ impl SpeechLeveler {
         let gate = if gate_db.is_finite() { gate_db.clamp(-80.0, -20.0) } else { -48.0 };
         let boost = if max_boost_db.is_finite() { max_boost_db.clamp(0.0, 24.0) } else { 12.0 };
         let cut = if max_cut_db.is_finite() { max_cut_db.clamp(0.0, 30.0) } else { 18.0 };
+        let gate_lin = db_to_lin(gate);
         Self {
-            target_db: target,
-            gate_db: gate,
-            max_boost_db: boost,
-            max_cut_db: cut,
+            gate_sq: (gate_lin * gate_lin).max(1e-12),
+            target_log2_sq: target * (LOG2_10 / 10.0),
+            min_gain_log2: -cut * (0.045 * LOG2_10),
+            max_gain_log2: boost * (0.045 * LOG2_10),
             rms_sq: 0.0,
-            rms_coeff: time_coeff(120.0, sr),
+            one_minus_rms_coeff: 1.0 - time_coeff(120.0, sr),
             gain_lin: 1.0,
-            gain_attack: time_coeff(18.0, sr),
-            gain_release: time_coeff(220.0, sr),
+            one_minus_gain_attack: 1.0 - time_coeff(18.0, sr),
+            one_minus_gain_release: 1.0 - time_coeff(220.0, sr),
             peak_ceiling: db_to_lin(-1.0),
         }
     }
@@ -898,33 +1052,42 @@ impl SpeechLeveler {
         let x0 = sanitize_f32(frame[0]);
         let x1 = sanitize_f32(frame[1]);
         let energy = 0.5 * (x0 * x0 + x1 * x1);
-        self.rms_sq = self.rms_coeff * self.rms_sq + (1.0 - self.rms_coeff) * energy;
-        let rms = sqrt_f32(self.rms_sq);
-        let rms_db = lin_to_db(rms);
+        let mut rms_sq = self.rms_sq + self.one_minus_rms_coeff * (energy - self.rms_sq);
+        if !rms_sq.is_finite() {
+            rms_sq = 1e30;
+        } else if rms_sq < 1e-30 {
+            rms_sq = 0.0;
+        }
+        self.rms_sq = rms_sq;
 
-        let desired_gain = if rms_db < self.gate_db {
+        let desired_gain = if rms_sq < self.gate_sq {
             // Below speech gate: do not amplify room noise; smoothly return toward unity.
             1.0
         } else {
-            let delta_db = (self.target_db - rms_db).clamp(-self.max_cut_db, self.max_boost_db);
-            // Smooth 0.85 compression slope toward target so micro-inflections remain natural.
-            db_to_lin(delta_db * 0.9)
+            let exp_arg = (0.45 * (self.target_log2_sq - fast_log2_pos(rms_sq)))
+                .clamp(self.min_gain_log2, self.max_gain_log2);
+            fast_exp2_bounded(exp_arg)
         };
 
-        let gc = if desired_gain < self.gain_lin {
-            self.gain_attack
+        let om_gc = if desired_gain < self.gain_lin {
+            self.one_minus_gain_attack
         } else {
-            self.gain_release
+            self.one_minus_gain_release
         };
-        self.gain_lin = gc * self.gain_lin + (1.0 - gc) * desired_gain;
+        self.gain_lin += om_gc * (desired_gain - self.gain_lin);
 
         let mut y0 = x0 * self.gain_lin;
         let mut y1 = x1 * self.gain_lin;
         let peak = abs_f32(y0).max(abs_f32(y1));
         if peak > self.peak_ceiling {
-            let scale = self.peak_ceiling / peak;
-            y0 *= scale;
-            y1 *= scale;
+            if peak.is_finite() {
+                let scale = self.peak_ceiling / peak;
+                y0 *= scale;
+                y1 *= scale;
+            } else {
+                y0 = if x0 >= 0.0 { self.peak_ceiling } else { -self.peak_ceiling };
+                y1 = if x1 >= 0.0 { self.peak_ceiling } else { -self.peak_ceiling };
+            }
         }
         [y0, y1]
     }

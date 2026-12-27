@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! eSCL (AirScan, Mopria eSCL 2.x): driverless scanning over HTTP.
 //!
 //! The flow: `GET {root}/ScannerCapabilities` (read with [`Capabilities::parse`]),
 //! `POST {root}/ScanJobs` with a ScanSettings document ([`ScanSettings::to_xml`]),
 //! which answers `201 Created` with a `Location:` for the job; then
-//! `GET {location}/NextDocument` once per page until it answers 404.
+//! `GET {location}/NextDocument` once per page until it answers 404/410,
+//! followed by `DELETE {location}`.
 use crate::xml::{self, Element};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -36,6 +37,23 @@ pub struct Capabilities {
     pub uuid: String,
     pub platen: Option<InputCaps>,
     pub adf: Option<InputCaps>,
+    pub adf_duplex: Option<InputCaps>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InputSourcePref {
+    #[default]
+    Auto,
+    Platen,
+    Feeder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EsclError {
+    NoInputAvailable,
+    SourceUnavailable,
+    DuplexUnsupported,
+    NoSupportedFormat,
 }
 
 fn num(e: &Element, name: &str) -> u32 { e.text_of(name).and_then(|t| t.parse().ok()).unwrap_or(0) }
@@ -72,12 +90,38 @@ impl Capabilities {
         };
         c.platen = root.path(&["Platen", "PlatenInputCaps"]).map(input_caps);
         c.adf = root.path(&["Adf", "AdfSimplexInputCaps"]).map(input_caps);
+        c.adf_duplex = root.path(&["Adf", "AdfDuplexInputCaps"]).map(input_caps);
         Ok(c)
     }
+
+    pub fn supports_duplex(&self) -> bool { self.adf_duplex.is_some() }
 
     /// The input to scan from: the platen if there is one, else the feeder.
     pub fn input(&self) -> Option<(&'static str, &InputCaps)> {
         self.platen.as_ref().map(|p| ("Platen", p)).or_else(|| self.adf.as_ref().map(|a| ("Feeder", a)))
+    }
+
+    pub fn select_input(&self, pref: InputSourcePref, duplex: bool) -> Result<(&'static str, &InputCaps, bool), EsclError> {
+        match pref {
+            InputSourcePref::Platen => {
+                if duplex { return Err(EsclError::DuplexUnsupported); }
+                self.platen.as_ref().map(|p| ("Platen", p, false)).ok_or(EsclError::SourceUnavailable)
+            }
+            InputSourcePref::Feeder => {
+                if duplex {
+                    self.adf_duplex.as_ref().map(|a| ("Feeder", a, true)).ok_or(EsclError::DuplexUnsupported)
+                } else {
+                    self.adf.as_ref().or(self.adf_duplex.as_ref()).map(|a| ("Feeder", a, false)).ok_or(EsclError::SourceUnavailable)
+                }
+            }
+            InputSourcePref::Auto => {
+                if duplex {
+                    self.adf_duplex.as_ref().map(|a| ("Feeder", a, true)).ok_or(EsclError::DuplexUnsupported)
+                } else {
+                    self.input().map(|(s, c)| (s, c, false)).ok_or(EsclError::NoInputAvailable)
+                }
+            }
+        }
     }
 }
 
@@ -86,6 +130,7 @@ pub struct ScanSettings {
     pub version: String,
     /// "Platen" or "Feeder".
     pub input_source: String,
+    pub duplex: bool,
     pub color_mode: String,
     pub format: String,
     pub resolution: u32,
@@ -100,26 +145,50 @@ impl ScanSettings {
     /// Settings for a whole page from `caps`: `want_format` if offered (else PNG,
     /// JPEG, PDF, whatever is first), the lowest resolution at or above `min_dpi`.
     pub fn choose(caps: &Capabilities, want_format: &str, gray: bool, min_dpi: u32) -> Option<Self> {
-        let (source, input) = caps.input()?;
+        Self::choose_with(caps, InputSourcePref::Auto, false, want_format, gray, min_dpi).ok()
+    }
+
+    /// Negotiate scan settings for a preferred source (`Platen`/`Feeder`/`Auto`), simplex or duplex,
+    /// color mode (`RGB24`/`Grayscale8`), format (`image/png`/`image/jpeg`/`application/pdf`), and DPI.
+    pub fn choose_with(
+        caps: &Capabilities,
+        source_pref: InputSourcePref,
+        duplex: bool,
+        want_format: &str,
+        gray: bool,
+        min_dpi: u32,
+    ) -> Result<Self, EsclError> {
+        let (source, input, actual_duplex) = caps.select_input(source_pref, duplex)?;
         let has = |f: &str| input.formats.iter().any(|x| x.eq_ignore_ascii_case(f));
         let format = [want_format, "image/png", "image/jpeg", "application/pdf"].iter().find(|f| has(f)).map(|s| s.to_string())
-            .or_else(|| input.formats.first().cloned())?;
+            .or_else(|| input.formats.first().cloned())
+            .ok_or(EsclError::NoSupportedFormat)?;
         let modes = if gray { ["Grayscale8", "RGB24"] } else { ["RGB24", "Grayscale8"] };
         let color_mode = modes.iter().find(|m| input.color_modes.iter().any(|x| x == *m)).map(|s| s.to_string())
             .or_else(|| input.color_modes.first().cloned()).unwrap_or_else(|| "RGB24".into());
         let mut dpis: Vec<u32> = input.resolutions.iter().filter(|r| r.0 == r.1).map(|r| r.0).collect();
         dpis.sort_unstable();
         let resolution = dpis.iter().copied().find(|d| *d >= min_dpi).or_else(|| dpis.last().copied()).unwrap_or(300);
-        Some(ScanSettings {
+        Ok(ScanSettings {
             version: if caps.version.is_empty() { "2.0".into() } else { caps.version.clone() },
-            input_source: source.into(), color_mode, format, resolution,
-            x_offset: 0, y_offset: 0,
+            input_source: source.into(),
+            duplex: actual_duplex,
+            color_mode,
+            format,
+            resolution,
+            x_offset: 0,
+            y_offset: 0,
             width: if input.max_width > 0 { input.max_width } else { 2550 },
             height: if input.max_height > 0 { input.max_height } else { 3300 },
         })
     }
 
     pub fn to_xml(&self) -> String {
+        let duplex_line = if self.input_source == "Feeder" {
+            format!("  <scan:Duplex>{}</scan:Duplex>\n", if self.duplex { "true" } else { "false" })
+        } else {
+            String::new()
+        };
         format!(concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
             "<scan:ScanSettings xmlns:scan=\"{}\" xmlns:pwg=\"{}\">\n",
@@ -134,6 +203,7 @@ impl ScanSettings {
             "    </pwg:ScanRegion>\n",
             "  </pwg:ScanRegions>\n",
             "  <pwg:InputSource>{}</pwg:InputSource>\n",
+            "{}",
             "  <scan:ColorMode>{}</scan:ColorMode>\n",
             "  <pwg:DocumentFormat>{}</pwg:DocumentFormat>\n",
             "  <scan:DocumentFormatExt>{}</scan:DocumentFormatExt>\n",
@@ -141,8 +211,22 @@ impl ScanSettings {
             "  <scan:YResolution>{}</scan:YResolution>\n",
             "</scan:ScanSettings>\n"),
             NS_SCAN, NS_PWG, xml::escape(&self.version), self.x_offset, self.y_offset, self.width, self.height,
-            xml::escape(&self.input_source), xml::escape(&self.color_mode), xml::escape(&self.format), xml::escape(&self.format),
-            self.resolution, self.resolution)
+            xml::escape(&self.input_source), duplex_line, xml::escape(&self.color_mode),
+            xml::escape(&self.format), xml::escape(&self.format), self.resolution, self.resolution)
+    }
+}
+
+/// Basic header check for scanned PNG, JPEG, or PDF payloads.
+pub fn is_valid_image_or_pdf(format: &str, data: &[u8]) -> bool {
+    let lower = format.to_ascii_lowercase();
+    if lower.contains("png") {
+        data.starts_with(b"\x89PNG\r\n\x1a\n")
+    } else if lower.contains("jpeg") || lower.contains("jpg") {
+        data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+    } else if lower.contains("pdf") {
+        crate::pdf::is_pdf(data)
+    } else {
+        !data.is_empty()
     }
 }
 
@@ -156,4 +240,6 @@ pub fn scanner_state(doc: &str) -> Option<String> {
 pub fn capabilities_path(root: &str) -> String { format!("{}/ScannerCapabilities", root.trim_end_matches('/')) }
 pub fn status_path(root: &str) -> String { format!("{}/ScannerStatus", root.trim_end_matches('/')) }
 pub fn jobs_path(root: &str) -> String { format!("{}/ScanJobs", root.trim_end_matches('/')) }
+pub fn job_path(job: &str) -> String { job.trim_end_matches('/').to_string() }
 pub fn next_document_path(job: &str) -> String { format!("{}/NextDocument", job.trim_end_matches('/')) }
+pub fn delete_job_path(job: &str) -> String { job_path(job) }

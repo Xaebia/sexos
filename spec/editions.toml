@@ -54,7 +54,10 @@ menu_drop = ["SexOS with NVIDIA GPU"]
 # 1586, 1599 (+1581) measured 133.4 MiB (133.6 with 1581) while master passed at <= 132. No
 # single entry stands out (several add a little to boot services and shared programs), so the
 # headroom goes back to ~2.5 MiB. compose_edition.py now lists the largest files when over.
-budget_mib = 136
+# 136 -> 142 (2026-12-25, mw5 rollup #1675): fifteen daily-driver lanes in one PR (files,
+# languages with full BiDi, accessibility, displays, WebAuthn, Settings pages) grew Lite to
+# 138.3 MiB in its queue group; largest files are Kaleidoscope 28.4, Qupid 12.8, Spindle 12.7.
+budget_mib = 142
 
 [edition.lean]
 name = "NVK Lean"
@@ -104,4 +107,6 @@ menu_drop = ["SexOS with NVIDIA GPU"]
 # 64 -> 68 (2026-12-17, #1315): the boot reader Kaleidoscope runs its scripts on
 # sex-js (QuickJS) instead of its own interpreter, +4.5 MiB of boot services. One
 # build serves every edition, so it cannot leave sex-js out for Server alone.
-budget_mib = 68
+# 68 -> 70 (2026-12-25, mw5 rollup #1675): shared boot services grew with the fifteen
+# lanes (sexdisplay fractional scale, sexfiles, Kaleidoscope); Server measured 68.4 MiB.
+budget_mib = 70

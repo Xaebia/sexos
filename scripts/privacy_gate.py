@@ -61,7 +61,7 @@ def main():
   m,s=do(f'run chello net 10.0.2.2 {pg.ECHO_PORT}',r'\[spindle\.pkg\.note\] program=chello asked=1 answered=1 allowed=1\n')
   out['allowed_checks']=checks(23,s)
   # Settings: first-start setup, then Privacy: some pages back from the first (Power & cooling,
-  # Bluetooth, Language & Region, Updates and Storage come after it). Page Up one page at a
+  # Bluetooth, Language & Region, Files & Search, Updates and Storage come after it). Page Up one page at a
   # time until Privacy asks for its grants, so a new page in between doesn't break this.
   s=len(t());type_line('run tatami');first_start(g,q,t,s);g['wait'](r'\[settings\.open\] generation=\d+',s,120);time.sleep(1)
   s=len(t())

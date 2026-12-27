@@ -223,7 +223,8 @@ fn kernel_source_preserves_sync_close_lazy_open_mag_and_steal_guards() {
     assert!(frames.contains("LOW_WATER: u64 = FLOOR * 2"), "magazine low-mem threshold must be FLOOR * 2");
     assert!(frames.contains("CACHED_STATE: u8 = 2"), "magazine must track global PageMetadata::state");
     assert!(frames.contains("PROGRAM_FRAME_DOUBLE_FREE"), "magazine must enforce global double-free guard");
-    assert!(sched.contains("App::Program") && sched.contains("if d < 2"), "steal must restrict to App::Program and depth >= 2");
+    assert!(sched.contains("App::Program") && sched.contains("if d == 0 || (d == 1 && !(idle && v.runs_ready()))"), "steal must restrict to App::Program, and only an idle core takes a last task, from behind a ready one");
+    assert!(sched.contains("core >= 2 && !INTERACTIVE_DOMAINS.contains(&pd) &&"), "the focused program's threads must be able to move");
     assert!(sched.contains("crate::views::enter(0);"), "idle_core should clear active view bit via views::enter(0)");
 }
 
@@ -649,12 +650,14 @@ fn stealable_pd(app: AppKind, is_interactive: bool, deadline_us: u64, home_core:
 struct MockCore {
     queue: Vec<(u32, u32)>, // (task_id, view)
     steal_view: u32,
+    runs_ready: bool,
 }
 
 fn mock_attempt_steal(
     thief_core: u32,
     thief_view: u32,
     spare: u32,
+    idle: bool,
     cores: &mut [MockCore],
 ) -> Option<(u32, u32)> {
     if spare < 2 || thief_core < 2 || thief_core >= 2 + spare {
@@ -665,7 +668,7 @@ fn mock_attempt_steal(
         let c = (2 + i) as usize;
         if c as u32 == thief_core { continue; }
         let d = cores[c].queue.len();
-        if d < 2 { continue; }
+        if d == 0 || (d == 1 && !(idle && cores[c].runs_ready)) { continue; }
         if cores[c].steal_view == thief_view {
             return cores[c].queue.pop();
         } else if best.is_none_or(|(_, bd)| d > bd) {
@@ -684,14 +687,14 @@ fn steal_eligibility_excludes_services_records_interactive_deadline_and_cores_0_
     assert!(!stealable_pd(AppKind::KernelOrService, false, 0, 2), "services stay pinned");
     assert!(!stealable_pd(AppKind::Record, false, 0, 2), "program records stay pinned");
     assert!(!stealable_pd(AppKind::Browser, false, 0, 2), "non-Program apps stay pinned");
-    assert!(!stealable_pd(AppKind::Program, true, 0, 2), "interactive/hinted stays pinned");
+    assert!(!stealable_pd(AppKind::Program, true, 0, 2), "interactive services stay pinned");
     assert!(!stealable_pd(AppKind::Program, false, 1000, 2), "deadline tasks stay pinned");
 }
 
 #[test]
 fn view_aware_stealing_prefers_matching_view_and_respects_depth_ge_2() {
     let mut cores: Vec<MockCore> = (0..6)
-        .map(|_| MockCore { queue: Vec::new(), steal_view: 0 })
+        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, runs_ready: false })
         .collect();
     // Core 2 has 4 tasks in view 9; core 3 has 2 tasks in view 5 (same view as thief core 4!).
     cores[2].queue = vec![(1, 9), (2, 9), (3, 9), (4, 9)];
@@ -700,15 +703,86 @@ fn view_aware_stealing_prefers_matching_view_and_respects_depth_ge_2() {
     cores[3].steal_view = 5;
 
     // Core 0 and core 1 MUST never steal.
-    assert_eq!(mock_attempt_steal(0, 5, 4, &mut cores), None);
-    assert_eq!(mock_attempt_steal(1, 5, 4, &mut cores), None);
+    assert_eq!(mock_attempt_steal(0, 5, 4, false, &mut cores), None);
+    assert_eq!(mock_attempt_steal(1, 5, 4, false, &mut cores), None);
 
     // Core 4 in view 5 steals from core 3 (same view 5!) even though core 2 is deeper!
-    assert_eq!(mock_attempt_steal(4, 5, 4, &mut cores), Some((11, 5)));
+    assert_eq!(mock_attempt_steal(4, 5, 4, false, &mut cores), Some((11, 5)));
     assert_eq!(cores[3].queue.len(), 1);
 
     // Now core 3 has depth 1 (< 2): MUST NOT steal core 3's last task; falls back to deepest core 2!
-    assert_eq!(mock_attempt_steal(4, 5, 4, &mut cores), Some((4, 9)));
+    assert_eq!(mock_attempt_steal(4, 5, 4, false, &mut cores), Some((4, 9)));
     assert_eq!(cores[3].queue.len(), 1, "victim's last task must preserve cache affinity");
     assert_eq!(cores[2].queue.len(), 3);
+}
+
+#[test]
+fn an_idle_core_takes_a_last_task_that_waits_behind_a_ready_one() {
+    let mut cores: Vec<MockCore> = (0..6)
+        .map(|_| MockCore { queue: Vec::new(), steal_view: 0, runs_ready: false })
+        .collect();
+    cores[3].queue = vec![(10, 5)];
+    assert_eq!(mock_attempt_steal(4, 5, 4, true, &mut cores), None, "core 3 is about to run it itself");
+    cores[3].runs_ready = true;
+    assert_eq!(mock_attempt_steal(4, 5, 4, false, &mut cores), None, "a core with work of its own leaves it");
+    assert_eq!(mock_attempt_steal(4, 5, 4, true, &mut cores), Some((10, 5)));
+}
+
+/// Two threads that never sleep begin on core 2 while cores 3 to 5 are idle. Each tick every
+/// core runs one task and puts it back at its home. Returns the ticks each of them ran.
+fn two_busy_threads(idle_core_takes_the_last: bool) -> [usize; 2] {
+    let mut home = [2usize; 2];
+    let mut ran = [0; 2];
+    let mut queue: [std::collections::VecDeque<usize>; 6] = Default::default();
+    queue[2].extend([0, 1]);
+    for _ in 0..1000 {
+        let mut running = [None; 6];
+        for core in 2..6 { running[core] = queue[core].pop_front(); }
+        for core in 2..6 {
+            if running[core].is_some() || !idle_core_takes_the_last { continue; }
+            let Some(victim) = (2..6).find(|&v| running[v].is_some() && !queue[v].is_empty()) else { continue };
+            running[core] = queue[victim].pop_front();
+            home[running[core].unwrap()] = core;
+        }
+        for task in running.into_iter().flatten() { ran[task] += 1; queue[home[task]].push_back(task); }
+    }
+    ran
+}
+
+#[test]
+fn two_busy_threads_of_one_program_part_for_good() {
+    assert_eq!(two_busy_threads(false), [500, 500], "half a core each, beside three idle ones");
+    assert_eq!(two_busy_threads(true), [1000, 1000]);
+}
+
+/// `Scheduler::take_queued` for the two normal queues: a service that computes goes back to
+/// `runqueue` at every tick. Returns the longest wait of the program beside it, in ticks.
+fn longest_wait(take_turns: bool) -> usize {
+    use std::collections::VecDeque;
+    let (mut runqueue, mut stealable) = (VecDeque::from(["service"]), VecDeque::from(["program"]));
+    let (mut program_turn, mut waited, mut worst) = (false, 0, 0);
+    for _ in 0..2000 {
+        let program_first = take_turns && program_turn;
+        program_turn = !program_turn;
+        let next = if program_first {
+            stealable.pop_front().or_else(|| runqueue.pop_front())
+        } else {
+            runqueue.pop_front().or_else(|| stealable.pop_front())
+        };
+        match next {
+            Some("program") => { waited = 0; stealable.push_back("program"); }
+            Some(service) => { waited += 1; runqueue.push_back(service); }
+            None => unreachable!(),
+        }
+        worst = worst.max(waited);
+    }
+    worst
+}
+
+#[test]
+fn a_computing_service_and_a_program_take_turns() {
+    assert_eq!(longest_wait(false), 2000, "in a fixed order the program never runs");
+    assert_eq!(longest_wait(true), 1);
+    let sched = std::fs::read_to_string("kernel/src/scheduler.rs").expect("read scheduler.rs");
+    assert!(sched.contains("self.program_turn.fetch_xor(true, R)"), "take_queued must alternate between its normal queues");
 }

@@ -9,9 +9,10 @@
 //! follows the pointer proportionally: the pointer stays where it is on the
 //! glass, and moving it to a screen edge shows that edge of the desktop.
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 
-/// Shell -> Display. arg0 = zoom in quarters (4 = 1x .. 32 = 8x), arg1 = filter.
+/// Shell -> Display. arg0 = zoom in quarters (4 = 1x .. 32 = 8x), arg1 = filter,
+/// arg2 = cursor scale percentage (0 = keep current, 100..=400 = explicit %).
 pub const OP_ACCESS_VIEW: u64 = 0x2DD;
 
 /// Zoom is kept in quarter steps.
@@ -53,6 +54,7 @@ impl Filter {
 
 static ZOOM: AtomicU8 = AtomicU8::new(ZOOM_ONE);
 static FILTER: AtomicU8 = AtomicU8::new(0);
+static CURSOR_SCALE_PCT: AtomicU16 = AtomicU16::new(100);
 /// What the frame on screen was drawn with: zoom, filter, pointer x, y.
 static PUBLISHED: AtomicU32 = AtomicU32::new(ZOOM_ONE as u32);
 static POINTER: AtomicU32 = AtomicU32::new(0);
@@ -64,6 +66,13 @@ pub fn set(zoom: u64, filter: u64) -> bool {
     FILTER.store(filter as u8, Ordering::Relaxed);
     true
 }
+/// Sets cursor scale percentage (`100..=400`); false when out of range.
+pub fn set_cursor_scale(pct: u64) -> bool {
+    if !(100..=400).contains(&pct) { return false; }
+    CURSOR_SCALE_PCT.store(pct as u16, Ordering::Relaxed);
+    true
+}
+pub fn cursor_scale() -> u16 { CURSOR_SCALE_PCT.load(Ordering::Relaxed).clamp(100, 400) }
 pub fn zoom() -> u8 { ZOOM.load(Ordering::Relaxed) }
 pub fn filter() -> Filter { Filter::from_index(FILTER.load(Ordering::Relaxed) as u64).unwrap_or(Filter::None) }
 /// True while the output is not a plain copy of the frame.
@@ -124,43 +133,134 @@ fn pack(r: i32, g: i32, b: i32) -> u32 {
 #[inline]
 fn luma(r: i32, g: i32, b: i32) -> i32 { (r * 54 + g * 183 + b * 19) >> 8 }
 
+#[inline(always)]
+fn apply_high_contrast_rgb(r: i32, g: i32, b: i32) -> u32 {
+    // Contrast x2 around mid grey, then saturation x1.5 around luma.
+    let s = |c: i32| (c - 128) * 2 + 128;
+    let (r, g, b) = (s(r).clamp(0, 255), s(g).clamp(0, 255), s(b).clamp(0, 255));
+    let y = luma(r, g, b);
+    let t = |c: i32| y + ((c - y) * 3 >> 1);
+    pack(t(r), t(g), t(b))
+}
+
+#[inline(always)]
+fn apply_inverted_rgb(r: i32, g: i32, b: i32) -> u32 {
+    // Fast bitwise involution when neutral gray (ir == ig == ib => y == ir => 2*y - ir == 255 - r).
+    if r == g && g == b {
+        let inv = (255 - r) as u32;
+        return (inv << 16) | (inv << 8) | inv;
+    }
+    // Invert lightness, keep hue: invert, then rotate hue 180 degrees
+    // by reflecting each channel about the pixel's grey level.
+    let (ir, ig, ib) = (255 - r, 255 - g, 255 - b);
+    let y = luma(ir, ig, ib);
+    pack(2 * y - ir, 2 * y - ig, 2 * y - ib)
+}
+
+#[inline(always)]
+fn apply_grayscale_rgb(r: i32, g: i32, b: i32) -> u32 {
+    let y = luma(r, g, b) as u32;
+    (y << 16) | (y << 8) | y
+}
+
+#[inline(always)]
+fn apply_red_green_rgb(r: i32, g: i32, b: i32) -> u32 {
+    // Simulate deuteranopia (Viénot 1999, LMS-free approximation),
+    // then move the lost difference into lightness and blue.
+    let sim_r = (r * 160 + g * 96) >> 8;
+    let sim_g = (r * 179 + g * 77) >> 8;
+    let (er, eg) = (r - sim_r, g - sim_g);
+    pack(r, g + (er * 179 >> 8), b + ((er * 179 + eg * 179) >> 8))
+}
+
+#[inline(always)]
+fn apply_blue_yellow_rgb(r: i32, g: i32, b: i32) -> u32 {
+    // Simulate tritanopia, then move the lost difference into red and green.
+    let sim_g = (g * 179 + b * 77) >> 8;
+    let sim_b = (g * 120 + b * 136) >> 8;
+    let (eg, eb) = (g - sim_g, b - sim_b);
+    pack(r + ((eg * 179 + eb * 179) >> 8), g + (eb * 179 >> 8), b)
+}
+
 /// One XRGB pixel through `filter`.
 #[inline]
 pub fn apply(pixel: u32, filter: Filter) -> u32 {
     let (r, g, b) = channels(pixel);
     match filter {
         Filter::None => pixel & 0x00FF_FFFF,
-        Filter::HighContrast => {
-            // Contrast x2 around mid grey, then saturation x1.5 around luma.
-            let s = |c: i32| (c - 128) * 2 + 128;
-            let (r, g, b) = (s(r).clamp(0, 255), s(g).clamp(0, 255), s(b).clamp(0, 255));
-            let y = luma(r, g, b);
-            let t = |c: i32| y + ((c - y) * 3 >> 1);
-            pack(t(r), t(g), t(b))
+        Filter::HighContrast => apply_high_contrast_rgb(r, g, b),
+        Filter::Inverted => apply_inverted_rgb(r, g, b),
+        Filter::Grayscale => apply_grayscale_rgb(r, g, b),
+        Filter::RedGreen => apply_red_green_rgb(r, g, b),
+        Filter::BlueYellow => apply_blue_yellow_rgb(r, g, b),
+    }
+}
+
+#[inline(always)]
+fn transform_span_with<const PRESERVE_ALPHA: bool>(pixels: &mut [u32], mut f: impl FnMut(i32, i32, i32) -> u32) {
+    for px in pixels.iter_mut() {
+        let a = if PRESERVE_ALPHA { *px & 0xFF00_0000 } else { 0 };
+        let (r, g, b) = channels(*px);
+        *px = a | f(r, g, b);
+    }
+}
+
+#[inline(always)]
+fn apply_span_inner<const PRESERVE_ALPHA: bool>(pixels: &mut [u32], filter: Filter) {
+    match filter {
+        Filter::None => {
+            if !PRESERVE_ALPHA {
+                for px in pixels.iter_mut() {
+                    *px &= 0x00FF_FFFF;
+                }
+            }
         }
+        Filter::HighContrast => transform_span_with::<PRESERVE_ALPHA>(pixels, apply_high_contrast_rgb),
         Filter::Inverted => {
-            // Invert lightness, keep hue: invert, then rotate hue 180 degrees
-            // by reflecting each channel about the pixel's grey level.
-            let (ir, ig, ib) = (255 - r, 255 - g, 255 - b);
-            let y = luma(ir, ig, ib);
-            pack(2 * y - ir, 2 * y - ig, 2 * y - ib)
+            for px in pixels.iter_mut() {
+                let p = *px;
+                let a = if PRESERVE_ALPHA { p & 0xFF00_0000 } else { 0 };
+                let (r, g, b) = channels(p);
+                let rgb = if r == g && g == b {
+                    (p ^ 0x00FF_FFFF) & 0x00FF_FFFF
+                } else {
+                    apply_inverted_rgb(r, g, b)
+                };
+                *px = a | rgb;
+            }
         }
-        Filter::Grayscale => { let y = luma(r, g, b); pack(y, y, y) }
-        Filter::RedGreen => {
-            // Simulate deuteranopia (Viénot 1999, LMS-free approximation),
-            // then move the lost difference into lightness and blue.
-            let sim_r = (r * 160 + g * 96) >> 8;
-            let sim_g = (r * 179 + g * 77) >> 8;
-            let (er, eg) = (r - sim_r, g - sim_g);
-            pack(r, g + (er * 179 >> 8), b + ((er * 179 + eg * 179) >> 8))
+        Filter::Grayscale => transform_span_with::<PRESERVE_ALPHA>(pixels, apply_grayscale_rgb),
+        Filter::RedGreen => transform_span_with::<PRESERVE_ALPHA>(pixels, apply_red_green_rgb),
+        Filter::BlueYellow => transform_span_with::<PRESERVE_ALPHA>(pixels, apply_blue_yellow_rgb),
+    }
+}
+
+/// Applies `filter` in-place across a scanline of XRGB pixels (filter dispatched once per span).
+#[inline]
+pub fn apply_span(pixels: &mut [u32], filter: Filter) {
+    apply_span_inner::<false>(pixels, filter);
+}
+
+/// Applies `filter` in-place across a scanline while preserving the upper 8 alpha/X bits.
+#[inline]
+pub fn apply_span_argb(pixels: &mut [u32], filter: Filter) {
+    apply_span_inner::<true>(pixels, filter);
+}
+
+/// Applies `filter` in-place over `(x, y, w, h)` in a strided XRGB framebuffer.
+pub fn apply_rect(fb: &mut [u32], stride: usize, x: usize, y: usize, w: usize, h: usize, filter: Filter) {
+    if stride == 0 || w == 0 || h == 0 || x >= stride {
+        return;
+    }
+    let span_w = w.min(stride - x);
+    for dy in 0..h {
+        let Some(row_start) = y.checked_add(dy).and_then(|ry| ry.checked_mul(stride)) else { break };
+        let Some(start) = row_start.checked_add(x) else { break };
+        let Some(end) = start.checked_add(span_w) else { break };
+        if end > fb.len() {
+            break;
         }
-        Filter::BlueYellow => {
-            // Simulate tritanopia, then move the lost difference into red and green.
-            let sim_g = (g * 179 + b * 77) >> 8;
-            let sim_b = (g * 120 + b * 136) >> 8;
-            let (eg, eb) = (g - sim_g, b - sim_b);
-            pack(r + ((eg * 179 + eb * 179) >> 8), g + (eb * 179 >> 8), b)
-        }
+        apply_span(&mut fb[start..end], filter);
     }
 }
 
@@ -170,7 +270,9 @@ pub fn row(frame: &[u32], w: usize, h: usize, y: usize, view: &View, filter: Fil
     let sy = view.source_y(y).min(h - 1);
     let src = &frame[sy * w..(sy + 1) * w];
     if view.step == 1 << 16 {
-        for (o, p) in out.iter_mut().zip(src) { *o = apply(*p, filter); }
+        let n = out.len().min(src.len());
+        out[..n].copy_from_slice(&src[..n]);
+        apply_span(&mut out[..n], filter);
         return;
     }
     // Runs of output pixels share one source pixel: transform it once per run.

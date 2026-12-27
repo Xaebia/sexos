@@ -6,7 +6,7 @@ use crate::{channel::{HostChannelReservation, PARAM_BYTES},
     compute_owned::{ExternalAddOne, ExternalAddOneLaunch, ShaderLaunch, ScratchPages, PAGE},
     compute_channel::GrChannel, compute_probe::{self, Windows},
     copy_vm::Mapping, display_vram::GrVramReservation, external_vas::ExternalVas,
-    gr_child_dma::ChannelBacking, gr_compute_control::{ComputeControl, ControlKind, GrControl},
+    gr_child_dma::{self, ChannelBacking}, gr_compute_control::{ComputeControl, ControlKind, GrControl},
     graphics_offscreen::GraphicsObjectReceipt,
     copy_userd::{self, CopyUserd},
     gr_context::{self, ContextRequirements, PromoteEntry, PromotionKind},
@@ -309,7 +309,7 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
         {
             return Err(Error::Gsp("GR channel mapping overlaps reserved R535 VAS"));
         }
-        if self.plan.spans.iter().any(|span| span.gpu_va < base + 8 * 4096
+        if self.plan.spans.iter().any(|span| span.gpu_va < base + command_dma.len() as u64
             && base < span.gpu_va + span.backing.end - span.backing.start)
         {
             return Err(Error::Gsp("GR channel command and context GPU pages overlap"));
@@ -449,21 +449,22 @@ impl<'golden, 'epoch, 'dma> ChannelContextOwner<'golden, 'epoch, 'dma> {
             output: page(4)..page(5), push: page(5)..page(6),
             fence: page(6)..page(7),
         };
-        let mappings: [Mapping; 8] = core::array::from_fn(|index| {
+        let pages = command.len() / 4096;
+        let mappings: [Mapping; MAX_COMMAND_PAGES] = core::array::from_fn(|index| {
             let bus = command.bus + index as u64 * 4096;
             Mapping { va: page(index as u64),
                 aperture: Aperture::CoherentSystem,
                 backing: bus..bus + 4096, page: bus,
-                access: if matches!(index, 2 | 3 | 4 | 6 | 7) {
+                access: if matches!(index, 2..=4 | 6..) {
                     Access::ReadWrite } else { Access::ReadOnly },
             }
         });
         GrChannel { channel_id: reservation.id, runqueue: 0,
-            ring_va: page(7)..page(8), aperture: Aperture::CoherentSystem,
+            ring_va: page(7)..page(pages as u64), aperture: Aperture::CoherentSystem,
             instance: backing.instance_range(), userd_page: backing.userd_range(),
             method_dma: backing.method_range(),
             reported_method_bytes: backing.method_bytes(),
-        }.encode_for_vas(vas, reservation, route, &mappings, &windows)
+        }.encode_for_vas(vas, reservation, route, &mappings[..pages], &windows)
     }
 
     /// Read this acknowledged fresh child's coherent USERD without creating
@@ -823,17 +824,22 @@ fn control_doorbell(reservation: &HostChannelReservation, route: &GrRoute, chann
     Ok(token)
 }
 
+/// Command pages of a channel with the longest ring.
+const MAX_COMMAND_PAGES: usize = gr_child_dma::COMMAND_BYTES / 4096 - 1 + gr_child_dma::LANE_RING_PAGES;
+
 fn command_base(owned: &Dma<'_>, command: &[MappedExtent; 8]) -> Result<u64, Error> {
     let owned_end = owned.bus.checked_add(owned.len() as u64)
         .ok_or(Error::Gsp("GR command DMA extent overflow"))?;
     let command_base = command[0].gpu_va;
-    if owned.bus == 0 || owned.bus % 4096 != 0 || owned.len() < 8 * 4096
+    let ring = gr_child_dma::ring_pages(owned.len())
+        .ok_or(Error::Gsp("GR command DMA has no whole ring"))? as u64 * 4096;
+    if owned.bus == 0 || owned.bus % 4096 != 0
         || command_base == 0 || command_base % (1 << 21) != 0
-        || command_base > (1u64 << 40) - 8 * 4096
+        || command_base > (1u64 << 40) - owned.len() as u64
         || command.iter().enumerate().any(|(index, span)| {
             let physical = owned.bus + index as u64 * 4096;
             span.gpu_va != command_base + index as u64 * 4096
-                || span.backing != (physical..physical + 4096)
+                || span.backing != (physical..physical + if index == 7 { ring } else { 4096 })
                 || span.aperture != Aperture::CoherentSystem
                 || span.access != if matches!(index, 2 | 3 | 4 | 6 | 7) {
                     Access::ReadWrite } else { Access::ReadOnly }

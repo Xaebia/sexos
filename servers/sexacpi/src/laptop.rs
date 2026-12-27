@@ -320,6 +320,11 @@ fn dsm_mask(aml: &Aml, dev: &AmlName, uuid: &[u8; 16], revision: u64) -> u64 {
 
 static SLEEP_SAVED: Single<u8> = Single(RefCell::new(None));
 
+/// Whether the firmware has a low-power S0 device (Modern Standby).
+pub(crate) fn has_lps0(aml: &Aml) -> bool {
+    crate::acpi_devices(aml).iter().any(|p| crate::ids_of(aml, p).iter().any(|i| i == "INT33A1" || i == "PNP0D80"))
+}
+
 /// The low-power S0 `_DSM`s on machines without `crate::amd` (Intel, QEMU).
 fn lps0(aml: &Aml, enter: bool) -> (Option<AmlName>, alloc::string::String) {
     let all = crate::acpi_devices(aml);
@@ -339,7 +344,7 @@ fn lps0(aml: &Aml, enter: bool) -> (Option<AmlName>, alloc::string::String) {
     (dev, ran)
 }
 
-fn sleep(aml: &Aml, light: &mut Backlight, enter: bool, amd: Option<&mut crate::amd::Amd>) {
+pub(crate) fn sleep(aml: &Aml, light: &mut Backlight, enter: bool, amd: Option<&mut crate::amd::Amd>) {
     // An AMD machine runs AMD's and Microsoft's _DSMs in Linux's AMD order with the SMU's
     // S0i3 hint between them (`crate::amd`); everything else keeps `lps0` as it was.
     let (dev, ran) = match amd { Some(a) => a.sleep(aml, enter), None => lps0(aml, enter) };
@@ -367,13 +372,13 @@ static LID_DIAG_LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 
 static BAT_RATE_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The battery's own draw (`_BST` rate, summed) every tenth read while discharging, for
-/// Spindle's `score power` (the x17 scoreboard's idle power). Assumes the firmware reports
-/// power units (mW / mWh, as Dell's do); a mA battery would show its current here.
+/// The battery's own draw (`_BST` rate, summed) every second read (~2 s) while discharging,
+/// for Spindle's `score power` active sampling window. Assumes the firmware reports power
+/// units (mW / mWh, as Dell's do); a mA battery would show its current here.
 fn battery_rate_line(raws: &[battery::Raw]) {
     let discharging = raws.iter().any(|r| r.state & battery::DISCHARGING != 0);
     if !discharging { return; }
-    if BAT_RATE_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 10 != 0 { return; }
+    if BAT_RATE_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 2 != 0 { return; }
     let known = |v: u64| if v == battery::UNKNOWN { 0 } else { v };
     let mw: u64 = raws.iter().map(|r| known(r.rate)).sum();
     let mwh: u64 = raws.iter().map(|r| known(r.remaining)).sum();
@@ -381,7 +386,14 @@ fn battery_rate_line(raws: &[battery::Raw]) {
     serial_println!("[sexacpi.battery.rate] mw={} mwh={} state={}", mw, mwh, state);
 }
 
-pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi::Awcc>) -> w::Sensors {
+#[derive(Clone, Copy, Default)]
+pub struct BatteryTelemetry {
+    pub rate_mw: u64,
+    pub remaining_mwh: u64,
+    pub full_mwh: u64,
+}
+
+pub fn read_with_telemetry(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi::Awcc>) -> (w::Sensors, BatteryTelemetry) {
     let mut s = w::Sensors::default();
     let mut raws = Vec::new();
     for b in d.batteries.iter() {
@@ -407,6 +419,12 @@ pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi:
         }
     }
     battery_rate_line(&raws);
+    let known = |v: u64| if v == battery::UNKNOWN { 0 } else { v };
+    let tel = BatteryTelemetry {
+        rate_mw: raws.iter().map(|r| known(r.rate)).sum(),
+        remaining_mwh: raws.iter().map(|r| known(r.remaining)).sum(),
+        full_mwh: raws.iter().map(|r| known(r.last_full).max(known(r.design))).sum(),
+    };
     if let Some(ac) = d.ac.first() { s.on_ac = eval_int(aml, ac, "_PSR").map(|v| v != 0); }
     if let Some(r) = battery::combine(&raws) {
         s.battery_percent = Some(r.percent);
@@ -439,5 +457,5 @@ pub fn read(aml: &Aml, d: &Devices, light: &Backlight, awcc: Option<&crate::wmi:
         if s.hottest_decikelvin.map_or(true, |h| t > h) { s.hottest_decikelvin = Some(t); }
     }
     s.brightness = light.current;
-    s
+    (s, tel)
 }
