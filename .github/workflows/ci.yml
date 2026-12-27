@@ -1868,7 +1868,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.scope == 'full'
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    # 210 like the image job: its image build alone took 114 min on 12-27 and the job was
+    # cancelled at 120 in queue groups again and again (1870, 1940); one run passed at 87.
+    timeout-minutes: 210
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup

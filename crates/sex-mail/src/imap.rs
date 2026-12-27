@@ -14,6 +14,12 @@ pub const MAX_RESPONSE_TOTAL: usize = 64 << 20;
 /// Untagged responses kept for one command. Each response is bounded above,
 /// but a server could otherwise stream them without end before its tagged reply.
 pub const MAX_COMMAND_TOTAL: usize = 128 << 20;
+/// Maximum parenthesized list nesting depth in an IMAP server response.
+const MAX_PARSE_DEPTH: usize = 64;
+/// Maximum unmatched/unexpected responses before aborting a command loop.
+const MAX_IGNORED_RESPONSES: usize = 1024;
+/// Maximum SASL `+` continuation rounds during `AUTHENTICATE`.
+const MAX_AUTH_CONTINUATIONS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token { Atom(String), Str(Vec<u8>), List(Vec<Token>), Nil }
@@ -51,12 +57,97 @@ pub enum Event { Exists(u32), Expunge(u32), Flags(u32) }
 
 pub struct Client<C: Conn> { io: Lines<C>, tag: u32, pub capabilities: Vec<String>, pub authenticated: bool }
 
-/// Quote a string as an IMAP quoted string.
+fn has_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Quote a string as an IMAP quoted string (RFC 3501 `QUOTED-CHAR`), stripping
+/// any forbidden control characters (`CR`, `LF`, `NUL`, `< 0x20`, `0x7f`).
 pub fn quote(s: &str) -> String {
     let mut o = String::from("\"");
-    for c in s.chars() { if c == '"' || c == '\\' { o.push('\\'); } o.push(c); }
+    for c in s.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if c == '"' || c == '\\' {
+            o.push('\\');
+        }
+        o.push(c);
+    }
     o.push('"');
     o
+}
+
+fn quote_mailbox(mailbox: &str) -> Result<String> {
+    if mailbox.is_empty() || has_ctl(mailbox) {
+        return Err(Error::Protocol("invalid IMAP mailbox name".into()));
+    }
+    Ok(quote(mailbox))
+}
+
+fn validate_sequence_set(set: &str) -> Result<()> {
+    if set.is_empty() {
+        return Err(Error::Protocol("empty IMAP sequence set".into()));
+    }
+    let valid_num = |part: &str| {
+        part == "*"
+            || (!part.is_empty()
+                && !part.starts_with('0')
+                && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    for item in set.split(',') {
+        if item.is_empty() {
+            return Err(Error::Protocol("invalid IMAP sequence set".into()));
+        }
+        match item.split_once(':') {
+            Some((a, b)) => {
+                if b.contains(':') || !valid_num(a) || !valid_num(b) {
+                    return Err(Error::Protocol("invalid IMAP sequence set".into()));
+                }
+            }
+            None => {
+                if !valid_num(item) {
+                    return Err(Error::Protocol("invalid IMAP sequence set".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_flag(flag: &str) -> Result<()> {
+    if flag.is_empty() {
+        return Err(Error::Protocol("empty IMAP flag".into()));
+    }
+    let rest = flag.strip_prefix('\\').unwrap_or(flag);
+    if rest.is_empty()
+        || rest.bytes().any(|b| {
+            !(0x21..=0x7e).contains(&b)
+                || matches!(b, b'(' | b')' | b'{' | b'}' | b'"' | b'%' | b'*' | b'\\')
+        })
+    {
+        return Err(Error::Protocol("invalid IMAP flag".into()));
+    }
+    Ok(())
+}
+
+fn validate_flags(flags: &[&str]) -> Result<String> {
+    for f in flags {
+        validate_flag(f)?;
+    }
+    Ok(flags.join(" "))
+}
+
+fn validate_tag(tag: &str) -> Result<()> {
+    if tag.is_empty()
+        || tag.bytes().any(|b| {
+            !(0x21..=0x7e).contains(&b)
+                || matches!(b, b'+' | b'*' | b'(' | b')' | b'{' | b'"' | b'%' | b'\\')
+        })
+    {
+        return Err(Error::Protocol("invalid IMAP tag".into()));
+    }
+    Ok(())
 }
 
 impl<C: Conn> Client<C> {
@@ -67,11 +158,19 @@ impl<C: Conn> Client<C> {
         if g.word(0).as_deref() == Some("OK") {
             if let Some(Token::Atom(code)) = g.tokens.get(1) {
                 if code.eq_ignore_ascii_case("[CAPABILITY") {
-                    c.capabilities = g.tokens[2..]
-                        .iter()
-                        .filter_map(Token::text)
-                        .map(|s| s.trim_end_matches(']').to_ascii_uppercase())
-                        .collect();
+                    let mut parsed = Vec::new();
+                    for tok in &g.tokens[2..] {
+                        let Some(raw) = tok.text() else { break };
+                        let ended = raw.ends_with(']');
+                        let cap = raw.trim_end_matches(']').to_ascii_uppercase();
+                        if !cap.is_empty() {
+                            parsed.push(cap);
+                        }
+                        if ended {
+                            break;
+                        }
+                    }
+                    c.capabilities = parsed;
                 }
             }
         } else if g.word(0).as_deref() == Some("PREAUTH") {
@@ -107,47 +206,27 @@ impl<C: Conn> Client<C> {
     /// One response and the wire bytes it took (lines plus literals), refused
     /// before reading past [`MAX_RESPONSE_TEXT`] / [`MAX_RESPONSE_TOTAL`].
     fn read_sized(&mut self) -> Result<(Response, usize)> {
-        let mut data = Vec::new();
-        let mut literals: Vec<Vec<u8>> = Vec::new();
-        let mut total = 0usize;
-        loop {
-            let line = self.io.line()?;
-            let lit = literal_len(&line);
-            let text_len = data.len().checked_add(line.len()).and_then(|n| n.checked_add(usize::from(lit.is_some())))
-                .ok_or_else(|| Error::Protocol("IMAP response too large".into()))?;
-            total = total.checked_add(line.len()).and_then(|n| n.checked_add(lit.unwrap_or(0)))
-                .ok_or_else(|| Error::Protocol("IMAP response too large".into()))?;
-            if text_len > MAX_RESPONSE_TEXT || total > MAX_RESPONSE_TOTAL {
-                return Err(Error::Protocol("IMAP response too large".into()));
-            }
-            data.extend_from_slice(&line);
-            match lit {
-                Some(n) => {
-                    literals.push(self.io.bytes(n)?);
-                    data.extend_from_slice(b"\x00"); // marks where the literal goes
-                }
-                None => break,
-            }
-        }
-        let mut lits = literals.into_iter();
-        let (tag, rest) = match data.iter().position(|&b| b == b' ') { Some(i) => (&data[..i], &data[i + 1..]), None => (&data[..], &[][..]) };
-        let mut p = Parser { s: rest, i: 0 };
-        let tokens = p.list_until(None, &mut lits);
-        Ok((Response { tag: String::from_utf8_lossy(tag).into_owned(), tokens }, total))
+        let first = self.io.line()?;
+        self.finish_response_from_first_line(first)
     }
 
     fn next_tag(&mut self) -> String { self.tag += 1; format!("v{}", self.tag) }
 
     /// Send a command; collect untagged responses until its tagged reply.
     pub fn command(&mut self, cmd: &str) -> Result<Vec<Response>> {
+        if cmd.is_empty() || has_ctl(cmd) {
+            return Err(Error::Protocol("invalid IMAP command".into()));
+        }
         let tag = self.next_tag();
         self.io.send(format!("{tag} {cmd}\r\n").as_bytes())?;
         self.finish(&tag)
     }
 
     fn finish(&mut self, tag: &str) -> Result<Vec<Response>> {
+        validate_tag(tag)?;
         let mut untagged = Vec::new();
         let mut kept = 0usize;
+        let mut ignored = 0usize;
         loop {
             let (r, size) = self.read_sized()?;
             if r.tag == tag {
@@ -155,9 +234,14 @@ impl<C: Conn> Client<C> {
             }
             if r.tag == "*" {
                 if r.word(0).as_deref() == Some("CAPABILITY") { self.capabilities = caps(&r); }
-                kept = kept.saturating_add(size);
+                kept = kept.saturating_add(size.max(64));
                 if kept > MAX_COMMAND_TOTAL { return Err(Error::Protocol("IMAP command response too large".into())); }
                 untagged.push(r);
+            } else {
+                ignored += 1;
+                if ignored > MAX_IGNORED_RESPONSES {
+                    return Err(Error::Protocol("too many unexpected IMAP responses".into()));
+                }
             }
         }
     }
@@ -170,7 +254,10 @@ impl<C: Conn> Client<C> {
     /// SASL authentication (`PLAIN` or `XOAUTH2`), supporting both `SASL-IR` (RFC 4959)
     /// and two-step `+` challenge/response (including Gmail/Outlook XOAUTH2 error challenges).
     pub fn authenticate(&mut self, auth: &Auth) -> Result<()> {
-        let (mech, ir) = auth.sasl();
+        let (mech, ir) = auth.sasl()?;
+        if has_ctl(mech) || has_ctl(&ir) {
+            return Err(Error::Protocol("invalid IMAP AUTHENTICATE payload".into()));
+        }
         let tag = self.next_tag();
         let use_ir = auth.is_secret() || self.capabilities.is_empty() || self.has("SASL-IR");
         let mut sent_ir = false;
@@ -182,6 +269,8 @@ impl<C: Conn> Client<C> {
             self.io.send(format!("{tag} AUTHENTICATE {mech}\r\n").as_bytes())?;
         }
         let mut challenge_err: Option<String> = None;
+        let mut continuations = 0usize;
+        let mut untagged = 0usize;
         loop {
             let (r, _) = self.read_sized()?;
             if r.tag == tag {
@@ -200,6 +289,10 @@ impl<C: Conn> Client<C> {
                 };
             }
             if r.tag == "+" {
+                continuations += 1;
+                if continuations > MAX_AUTH_CONTINUATIONS {
+                    return Err(Error::Protocol("too many IMAP AUTHENTICATE continuations".into()));
+                }
                 if !sent_ir {
                     let line = format!("{ir}\r\n");
                     if auth.is_secret() { self.io.conn.write_secret(line.as_bytes())?; } else { self.io.send(line.as_bytes())?; }
@@ -215,8 +308,14 @@ impl<C: Conn> Client<C> {
                     }
                     self.io.send(b"\r\n")?;
                 }
-            } else if r.tag == "*" && r.word(0).as_deref() == Some("CAPABILITY") {
-                self.capabilities = caps(&r);
+            } else {
+                untagged += 1;
+                if untagged > MAX_IGNORED_RESPONSES {
+                    return Err(Error::Protocol("too many responses during IMAP AUTHENTICATE".into()));
+                }
+                if r.tag == "*" && r.word(0).as_deref() == Some("CAPABILITY") {
+                    self.capabilities = caps(&r);
+                }
             }
         }
     }
@@ -225,6 +324,7 @@ impl<C: Conn> Client<C> {
 
     /// Flags of the messages in `set`, without their bodies: (uid, flags).
     pub fn uid_fetch_flags(&mut self, set: &str) -> Result<Vec<(u32, Vec<String>)>> {
+        validate_sequence_set(set)?;
         let rs = self.command(&format!("UID FETCH {set} (UID FLAGS)"))?;
         Ok(rs.iter().filter(|r| r.word(1).as_deref() == Some("FETCH")).filter_map(|r| {
             let Token::List(items) = r.tokens.get(2)? else { return None };
@@ -243,18 +343,24 @@ impl<C: Conn> Client<C> {
     /// Moves messages to another mailbox: MOVE (RFC 6851) where the server has it,
     /// else COPY, mark deleted and expunge.
     pub fn uid_move(&mut self, set: &str, to: &str) -> Result<()> {
-        if self.has("MOVE") { return self.command(&format!("UID MOVE {set} {}", quote(to))).map(|_| ()); }
-        self.command(&format!("UID COPY {set} {}", quote(to)))?;
+        validate_sequence_set(set)?;
+        let qto = quote_mailbox(to)?;
+        if self.has("MOVE") { return self.command(&format!("UID MOVE {set} {qto}")).map(|_| ()); }
+        self.command(&format!("UID COPY {set} {qto}"))?;
         self.uid_store(set, "+FLAGS", &["\\Deleted"])?;
         self.uid_expunge(set)
     }
 
     /// Removes the messages in `set` marked deleted (UIDPLUS), or all marked ones.
     pub fn uid_expunge(&mut self, set: &str) -> Result<()> {
+        validate_sequence_set(set)?;
         if self.has("UIDPLUS") { self.command(&format!("UID EXPUNGE {set}")).map(|_| ()) } else { self.command("EXPUNGE").map(|_| ()) }
     }
 
-    pub fn create(&mut self, mailbox: &str) -> Result<()> { self.command(&format!("CREATE {}", quote(mailbox))).map(|_| ()) }
+    pub fn create(&mut self, mailbox: &str) -> Result<()> {
+        let q = quote_mailbox(mailbox)?;
+        self.command(&format!("CREATE {q}")).map(|_| ())
+    }
 
     pub fn noop(&mut self) -> Result<()> { self.command("NOOP").map(|_| ()) }
 
@@ -268,7 +374,8 @@ impl<C: Conn> Client<C> {
     }
 
     pub fn select(&mut self, mailbox: &str) -> Result<Selected> {
-        let rs = self.command(&format!("SELECT {}", quote(mailbox)))?;
+        let q = quote_mailbox(mailbox)?;
+        let rs = self.command(&format!("SELECT {q}"))?;
         let mut s = Selected::default();
         for r in &rs {
             if r.word(1).as_deref() == Some("EXISTS") { s.exists = r.tokens[0].num().unwrap_or(0); }
@@ -283,12 +390,16 @@ impl<C: Conn> Client<C> {
     }
 
     pub fn uid_search(&mut self, criteria: &str) -> Result<Vec<u32>> {
+        if criteria.trim().is_empty() || has_ctl(criteria) {
+            return Err(Error::Protocol("invalid IMAP SEARCH criteria".into()));
+        }
         let rs = self.command(&format!("UID SEARCH {criteria}"))?;
         Ok(rs.iter().filter(|r| r.word(0).as_deref() == Some("SEARCH")).flat_map(|r| r.tokens[1..].iter().filter_map(Token::num)).collect())
     }
 
     /// Fetch whole messages without setting \Seen.
     pub fn uid_fetch(&mut self, set: &str) -> Result<Vec<Fetched>> {
+        validate_sequence_set(set)?;
         let rs = self.command(&format!("UID FETCH {set} (UID FLAGS RFC822.SIZE BODY.PEEK[])"))?;
         Ok(rs.iter().filter(|r| r.word(1).as_deref() == Some("FETCH")).filter_map(|r| {
             let Token::List(items) = r.tokens.get(2)? else { return None };
@@ -311,13 +422,29 @@ impl<C: Conn> Client<C> {
 
     /// `op` is `+FLAGS`, `-FLAGS` or `FLAGS`.
     pub fn uid_store(&mut self, set: &str, op: &str, flags: &[&str]) -> Result<()> {
-        self.command(&format!("UID STORE {set} {op}.SILENT ({})", flags.join(" "))).map(|_| ())
+        validate_sequence_set(set)?;
+        let op_norm = if op.eq_ignore_ascii_case("+FLAGS") {
+            "+FLAGS"
+        } else if op.eq_ignore_ascii_case("-FLAGS") {
+            "-FLAGS"
+        } else if op.eq_ignore_ascii_case("FLAGS") {
+            "FLAGS"
+        } else {
+            return Err(Error::Protocol("invalid IMAP STORE operation".into()));
+        };
+        let fl = validate_flags(flags)?;
+        self.command(&format!("UID STORE {set} {op_norm}.SILENT ({fl})")).map(|_| ())
     }
 
     /// Store a message (a sent copy, a draft).
     pub fn append(&mut self, mailbox: &str, flags: &[&str], message: &[u8]) -> Result<()> {
+        let q = quote_mailbox(mailbox)?;
+        let fl = validate_flags(flags)?;
+        if message.contains(&0) {
+            return Err(Error::Protocol("IMAP APPEND message contains NUL byte".into()));
+        }
         let tag = self.next_tag();
-        self.io.send(format!("{tag} APPEND {} ({}) {{{}}}\r\n", quote(mailbox), flags.join(" "), message.len()).as_bytes())?;
+        self.io.send(format!("{tag} APPEND {q} ({fl}) {{{}}}\r\n", message.len()).as_bytes())?;
         let cont = self.read_response()?;
         if cont.tag != "+" { return Err(Error::Refused(cont.rest())); }
         self.io.send(message)?;
@@ -353,7 +480,7 @@ impl<C: Conn> Client<C> {
         loop {
             let Some(line) = self.io.try_line()? else { return Ok(None); };
             // An IDLE push line can carry a literal in rare cases; handle synchronously once line arrives.
-            let r = self.finish_response_from_first_line(line)?;
+            let (r, _) = self.finish_response_from_first_line(line)?;
             if r.tag != "*" { continue; }
             let n = r.tokens.first().and_then(Token::num).unwrap_or(0);
             match r.word(1).as_deref() {
@@ -366,11 +493,12 @@ impl<C: Conn> Client<C> {
     }
 
     pub fn idle_done(&mut self, tag: &str) -> Result<()> {
+        validate_tag(tag)?;
         self.io.send(b"DONE\r\n")?;
         self.finish(tag).map(|_| ())
     }
 
-    fn finish_response_from_first_line(&mut self, first: Vec<u8>) -> Result<Response> {
+    fn finish_response_from_first_line(&mut self, first: Vec<u8>) -> Result<(Response, usize)> {
         let mut data = Vec::new();
         let mut literals: Vec<Vec<u8>> = Vec::new();
         let mut total = 0usize;
@@ -397,8 +525,8 @@ impl<C: Conn> Client<C> {
         let mut lits = literals.into_iter();
         let (tag, rest) = match data.iter().position(|&b| b == b' ') { Some(i) => (&data[..i], &data[i + 1..]), None => (&data[..], &[][..]) };
         let mut p = Parser { s: rest, i: 0 };
-        let tokens = p.list_until(None, &mut lits);
-        Ok(Response { tag: String::from_utf8_lossy(tag).into_owned(), tokens })
+        let tokens = p.list_until(None, &mut lits, 0)?;
+        Ok((Response { tag: String::from_utf8_lossy(tag).into_owned(), tokens }, total))
     }
 
     pub fn logout(&mut self) -> Result<()> { self.command("LOGOUT").map(|_| ()) }
@@ -416,14 +544,17 @@ pub fn literal_len(line: &[u8]) -> Option<usize> {
 struct Parser<'a> { s: &'a [u8], i: usize }
 
 impl Parser<'_> {
-    fn list_until(&mut self, close: Option<u8>, lits: &mut impl Iterator<Item = Vec<u8>>) -> Vec<Token> {
+    fn list_until(&mut self, close: Option<u8>, lits: &mut impl Iterator<Item = Vec<u8>>, depth: usize) -> Result<Vec<Token>> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err(Error::Protocol("IMAP response nesting too deep".into()));
+        }
         let mut out = Vec::new();
         while self.i < self.s.len() {
             let c = self.s[self.i];
-            if Some(c) == close { self.i += 1; return out; }
+            if Some(c) == close { self.i += 1; return Ok(out); }
             match c {
                 b' ' => self.i += 1,
-                b'(' => { self.i += 1; out.push(Token::List(self.list_until(Some(b')'), lits))); }
+                b'(' => { self.i += 1; out.push(Token::List(self.list_until(Some(b')'), lits, depth + 1)?)); }
                 b'"' => {
                     self.i += 1;
                     let mut v = Vec::new();
@@ -431,22 +562,22 @@ impl Parser<'_> {
                         if self.s[self.i] == b'\\' && self.i + 1 < self.s.len() { self.i += 1; }
                         v.push(self.s[self.i]); self.i += 1;
                     }
-                    self.i += 1;
+                    if self.i < self.s.len() { self.i += 1; }
                     out.push(Token::Str(v));
                 }
                 b'{' => {
                     while self.i < self.s.len() && self.s[self.i] != 0 { self.i += 1; }
-                    self.i += 1;
+                    if self.i < self.s.len() { self.i += 1; }
                     out.push(Token::Str(lits.next().unwrap_or_default()));
                 }
                 _ => {
                     let start = self.i;
-                    let mut depth = 0;
+                    let mut bracket_depth = 0;
                     while self.i < self.s.len() {
                         let b = self.s[self.i];
                         // `BODY[HEADER.FIELDS (A B)]` is one atom; a response code `[UIDNEXT 4]` is not.
-                        if b == b'[' && self.i > start { depth += 1; } else if b == b']' && depth > 0 { depth -= 1; }
-                        if depth == 0 && (b == b' ' || Some(b) == close || b == b')') { break; }
+                        if b == b'[' && self.i > start { bracket_depth += 1; } else if b == b']' && bracket_depth > 0 { bracket_depth -= 1; }
+                        if bracket_depth == 0 && (b == b' ' || Some(b) == close) { break; }
                         self.i += 1;
                     }
                     let a = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
@@ -454,6 +585,6 @@ impl Parser<'_> {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }

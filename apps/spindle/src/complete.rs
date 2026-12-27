@@ -37,6 +37,7 @@ pub const COMMANDS: &[&[u8]] = &[
     b"close",
     b"collar-grants",
     b"collar-status",
+    b"cpucap",
     b"daily",
     b"df",
     b"disk",

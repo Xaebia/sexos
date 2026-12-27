@@ -155,3 +155,90 @@ fn sealed_files_open_only_whole_and_with_the_same_key() {
     assert_eq!(open_all(&key, &header), Err(SealError::Damaged));
     assert_eq!(open_all(&key, b"not sealed at all, just some bytes"), Err(SealError::Damaged));
 }
+
+#[test]
+fn host_matches_rejects_wildcard_request_hosts() {
+    // Concrete request hosts must never contain wildcards; previously `valid_pattern(host)`
+    // allowed `*.x.y` and `*.api.stripe.com` to match `*.x.y` / `*.stripe.com`.
+    assert!(!host_matches(b"*.x.y", b"*.x.y"));
+    assert!(!host_matches(b"*.stripe.com", b"*.stripe.com"));
+    assert!(!host_matches(b"*.stripe.com", b"*.api.stripe.com"));
+    assert!(!host_matches(b"*.stripe.com", b"a.*.stripe.com"));
+    assert!(!host_matches(b"*.stripe.com", b"api.stripe.com."));
+    assert!(!host_matches(b"*.stripe.com", b"-api.stripe.com"));
+    assert!(!host_matches(b"*.stripe.com", b"a..stripe.com"));
+    assert!(!host_list_matches(b"*.stripe.com,github.com", b"*.stripe.com"));
+    assert!(!entry("k", &["*.stripe.com"], &[], "v").allows_host(b"*.stripe.com"));
+    // Concrete hosts below the wildcard still match case-insensitively.
+    assert!(host_matches(b"*.x.y", b"a.x.y"));
+    assert!(host_matches(b"*.stripe.com", b"API.STRIPE.COM"));
+}
+
+#[test]
+fn store_encoded_len_is_exact_and_put_preserves_state_on_full() {
+    let mut s = Store::new([0x42; 32]);
+    assert_eq!(s.encoded_len(), s.encode().len());
+    let encoded_empty = s.encode();
+    assert_eq!(encoded_empty.capacity(), encoded_empty.len());
+
+    let long = "x".repeat(VALUE_MAX);
+    let mut i = 0usize;
+    while s.put(entry(&alloc::format!("k{i}"), &["api.example.com"], &["sexport"], &long)).is_ok() {
+        let enc = s.encode();
+        assert_eq!(s.encoded_len(), enc.len());
+        // Exact pre-allocation prevents reallocating and abandoning unwiped secret buffers.
+        assert_eq!(enc.capacity(), enc.len());
+        i += 1;
+    }
+    assert!(i > 10 && i < ENTRIES_MAX);
+    // Replacing an entry with a smaller value succeeds and keeps created timestamp.
+    let mut small = entry("k0", &["api.example.com"], &["sexport"], "short");
+    small.created = 1;
+    assert_eq!(s.put(small), Ok(()));
+    assert_eq!(s.get(b"k0").unwrap().value, b"short");
+    assert_eq!(s.get(b"k0").unwrap().created, 1_700_000_000);
+    // Filling remaining room and attempting an oversized replacement must restore the old entry.
+    let mut almost = Store::new([0x11; 32]);
+    let mut idx = 0usize;
+    while almost.put(entry(&alloc::format!("e{idx}"), &["a.com"], &[], &long)).is_ok() {
+        idx += 1;
+    }
+    let small_tail = entry("tail", &["a.com"], &[], "tiny");
+    if almost.put(small_tail).is_ok() {
+        let oversized = entry("tail", &["a.com"], &["sexport"], &long);
+        assert_eq!(almost.put(oversized), Err(Invalid::Full));
+        assert_eq!(almost.get(b"tail").unwrap().value, b"tiny");
+    }
+}
+
+#[test]
+fn fill_handles_long_sasl_url_and_max_bounds() {
+    let user = "u".repeat(254);
+    assert!(valid_user(user.as_bytes()));
+    let req = alloc::format!("AUTH PLAIN {{{{secret mail plain {user}}}}}\r\n");
+    let filled = fill(req.as_bytes(), b"mail", b"secret-pw-123", usize::MAX).unwrap();
+    let expected_raw = alloc::format!("\0{user}\0secret-pw-123");
+    let expected_b64 = base64(expected_raw.as_bytes());
+    let mut expected = b"AUTH PLAIN ".to_vec();
+    expected.extend_from_slice(&expected_b64);
+    expected.extend_from_slice(b"\r\n");
+    assert_eq!(filled, expected);
+
+    // Percent-encoding in address form and error paths.
+    assert_eq!(
+        fill(b"GET /?t={{secret%20rt%20url}} HTTP/1.1", b"rt", b"a+b/c=d&e", 128).unwrap(),
+        b"GET /?t=a%2Bb%2Fc%3Dd%26e HTTP/1.1".to_vec()
+    );
+    assert_eq!(fill(b"{{secret a base64}}{{secret b}}", b"a", b"secret", 1024), Err(FillError::Other));
+    assert_eq!(fill(b"{{secret a url}}", b"a", b"///", 8), Err(FillError::TooLong));
+}
+
+#[test]
+fn store_decode_rejects_truncated_entry_value_and_trailing_bytes() {
+    let mut s = Store::new([9; 32]);
+    s.put(entry("tok", &["a.com"], &["app"], "secret-value")).unwrap();
+    let enc = s.encode();
+    // Truncating right after `value` (missing created/last_used u64s) must fail cleanly.
+    assert_eq!(Store::decode(&enc[..enc.len() - 12]), Err(Invalid::Damaged));
+    assert_eq!(Store::decode(&enc[..enc.len() - 4]), Err(Invalid::Damaged));
+}
