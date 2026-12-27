@@ -755,6 +755,26 @@ fn two_busy_threads_of_one_program_part_for_good() {
     assert_eq!(two_busy_threads(true), [1000, 1000]);
 }
 
+/// Which idle core takes the thread that waits on core 3, when each core looks in turn from
+/// `first` on. Eight physical cores of two threads (`c` and `c + 8`), desktop on 0, and a
+/// busy thread of the same program on 5, as in Doom on the x17.
+fn who_takes_the_waiting_thread(whole_core_first: bool, first: usize) -> usize {
+    let busy = |c: usize| [0, 3, 5].contains(&c);
+    let twin = |c: usize| (c + 8) % 16;
+    (0..14).map(|i| 2 + (first + i) % 14).filter(|&c| !busy(c))
+        .find(|&c| !(whole_core_first && busy(twin(c)) && (2..16).any(|o| !busy(o) && !busy(twin(o)))))
+        .unwrap()
+}
+
+#[test]
+fn a_waiting_thread_goes_to_a_physical_core_that_is_idle_as_a_whole() {
+    let shares = |rule| (0..14).filter(|&first| [8, 11, 13].contains(&who_takes_the_waiting_thread(rule, first))).count();
+    assert_eq!(shares(false), 3, "three of fourteen starts end beside a busy thread");
+    assert_eq!(shares(true), 0);
+    let sched = std::fs::read_to_string("kernel/src/scheduler.rs").unwrap();
+    assert!(sched.contains("else if self.twin_runs() && (2..2 + spare).any("), "the kernel follows this rule");
+}
+
 /// `Scheduler::take_queued` for the two normal queues: a service that computes goes back to
 /// `runqueue` at every tick. Returns the longest wait of the program beside it, in ticks.
 fn longest_wait(take_turns: bool) -> usize {

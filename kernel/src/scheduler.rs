@@ -610,6 +610,9 @@ impl Scheduler {
         let cur = self.current_task.load(A);
         !cur.is_null() && { let st = unsafe { (*cur).state.snapshot() }; !st.blocked && !st.exited }
     }
+    /// The other thread of this physical core runs a ready task, so one here gets little more
+    /// than half of the core's speed.
+    fn twin_runs(&self) -> bool { pair::twin(self.core_id).is_some_and(|c| SCHEDULERS[c as usize].runs_ready()) }
     /// An interactive task waits while a normal one runs.
     pub fn should_preempt(&self) -> bool {
         (!self.deadline.is_empty() && !self.budget.running() && !self.budget.exhausted())
@@ -642,7 +645,8 @@ impl Scheduler {
     /// cores `2..2+spare`, preserving pinned services and avoiding priority inversion when
     /// this core runs an interactive or deadline task. A core with work of its own takes only
     /// from a queue of two or more (cache affinity). An idle one also takes a last task that
-    /// waits behind a ready one, and becomes its home, so two busy threads part for good.
+    /// waits behind a ready one, and becomes its home, so two busy threads part for good. It
+    /// leaves that to a core whose physical core is idle as a whole, while there is one.
     fn attempt_steal(&self) -> *mut Task {
         let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
         if spare < 2 || self.core_id < 2 || self.core_id >= 2 + spare { return ptr::null_mut(); }
@@ -650,6 +654,8 @@ impl Scheduler {
         if !idle {
             let cur = self.current_task.load(A);
             if class_of(unsafe { (*cur).context.pd_id }) != CLASS_NORMAL || unsafe { (*cur).deadline_us.load(R) } != 0 { return ptr::null_mut(); }
+        } else if self.twin_runs() && (2..2 + spare).any(|c| { let s = &SCHEDULERS[c as usize]; !s.runs_ready() && !s.twin_runs() }) {
+            return ptr::null_mut();
         }
         let take = |v: &Scheduler| {
             let t = v.stealable.steal();

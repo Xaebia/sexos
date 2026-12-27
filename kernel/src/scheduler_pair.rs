@@ -26,6 +26,24 @@ const LOGGED_MOVES: u64 = 32;
 /// many answers in a row came from it (low 24 bits).
 static STREAKS: [AtomicU32; crate::ipc::MAX_DOMAINS] = [const { AtomicU32::new(0) }; crate::ipc::MAX_DOMAINS];
 
+/// Per core: 0 = not looked up, 1 = alone, else 2 + the other thread of its physical core.
+static TWINS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// The core that is the other thread of `core`'s physical core. Asked once per core, when
+/// all are online: the APIC ids of two threads differ only below CPUID 0xB's first shift.
+pub fn twin(core: u32) -> Option<u32> {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let slot = TWINS.get(core as usize)?;
+    if slot.load(Ordering::Relaxed) == 0 {
+        let level = __cpuid_count(0xB, 0);
+        let shift = if __cpuid(0).eax >= 0xB && level.ebx & 0xFFFF > 1 { level.eax & 31 } else { 0 };
+        let physical = |c: u32| crate::smp::local_apic_of(c).map(|id| id >> shift);
+        let other = (0..crate::smp::ONLINE.load(Ordering::Acquire)).find(|&c| c != core && shift != 0 && physical(c) == physical(core));
+        slot.store(other.map_or(1, |c| c + 2), Ordering::Relaxed);
+    }
+    slot.load(Ordering::Relaxed).checked_sub(2)
+}
+
 fn home_of(task: &Task) -> u32 {
     match task.home.load(Ordering::Acquire) { u32::MAX => crate::smp::home_core(task.context.pd_id), core => core }
 }
