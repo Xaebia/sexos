@@ -1,0 +1,25 @@
+# PR 1544: synchronized power scoreboard window (battery _BST + Intel/AMD RAPL)
+# and cursor-based crash ring polling (`crashes since <seq>`).
+# Assumes the x17 is unplugged (on battery) for `score power 30`.
+# Long-run 24h soak (`scripts/x17_24h_soak.py`) is intentionally excluded from per-PR checks.
+name = "pr-1544"
+about = "score power 30 prints both RAPL and battery watts on battery; crashes since <seq> emits cursor header"
+proof = "P3"
+
+[[step]]
+send = "score power 30"
+wait = 45
+expect = [
+  'score power mw=\d+ samples=[1-9]\d* remaining_mwh=\d+ on_battery=1',
+  '\[score\.power\] idle_mw=\d+ rapl_mw=\d+ samples=[1-9]\d* bright=(\d+|na) dgpu=\S+ epp=\S+',
+  '\[score\.power\.wifi\] wifi_ps=\S+',
+]
+forbid = ['rapl_mw=na', 'on_battery=0', 'score power unknown', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes since 0"
+wait = 8
+expect = [
+  '\[spindle\.crashes\.since\] cursor=0 count=\d+ boot=0x[0-9a-f]+ matched=\d+ last_seq=\d+',
+]
+forbid = ['Usage: crashes', '(?i)panic', 'KERNEL PAGE FAULT']

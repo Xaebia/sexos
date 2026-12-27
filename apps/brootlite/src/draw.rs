@@ -207,7 +207,7 @@ impl TextPainter {
                 continue;
             };
             if let Some(p) = prev {
-                pen += (if gn == 0 { gf.kerning(p, id, size) } else { 0 });
+                pen += if gn == 0 { gf.kerning(p, id, size) } else { 0 };
             }
             pen += gf.advance(id, size);
             prev = (gn == 0).then_some(id);
@@ -262,7 +262,7 @@ impl TextPainter {
                 continue;
             };
             if let Some(p) = prev {
-                pen += (if gn == 0 { gf.kerning(p, id, size) } else { 0 });
+                pen += if gn == 0 { gf.kerning(p, id, size) } else { 0 };
             }
             let adv = gf.advance(id, size);
             let gx0 = (pen / FX) - pad as i32;

@@ -36,6 +36,17 @@ pub fn propfind_collections() -> String {
     alloc::format!("{HEAD}<D:propfind xmlns:D=\"DAV:\" xmlns:CS=\"{CS}\" xmlns:A=\"{APPLE}\"><D:prop><D:resourcetype/><D:displayname/><A:calendar-color/><CS:getctag/></D:prop></D:propfind>")
 }
 
+/// PROPFIND (Depth 0) for RFC 5397 `current-user-principal`.
+pub fn propfind_principal() -> String {
+    alloc::format!("{HEAD}<D:propfind xmlns:D=\"DAV:\"><D:prop><D:current-user-principal/></D:prop></D:propfind>")
+}
+
+/// PROPFIND (Depth 0 on the principal URL) for `calendar-home-set` or `addressbook-home-set`.
+pub fn propfind_home_set(kind: Kind) -> String {
+    let tag = match kind { Kind::Calendar => "calendar-home-set", Kind::Contacts => "addressbook-home-set" };
+    alloc::format!("{HEAD}<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"{}\"><D:prop><C:{tag}/></D:prop></D:propfind>", kind.ns())
+}
+
 /// REPORT calendar-query for every VEVENT, or addressbook-query for every vCard,
 /// with each resource's etag and data (Depth 1).
 pub fn query(kind: Kind) -> String {
@@ -66,6 +77,8 @@ pub struct Response {
     pub color: Option<String>,
     /// Calendar data or address data.
     pub data: Option<String>,
+    pub principal: Option<String>,
+    pub home_set: Option<String>,
     pub is_calendar: bool,
     pub is_addressbook: bool,
     pub is_collection: bool,
@@ -109,6 +122,12 @@ fn read_props(prop: &Element, r: &mut Response) {
             (APPLE, "calendar-color") => r.color = Some(text(p)),
             // Data keeps its own line breaks: only the XML around it is trimmed.
             (CALDAV, "calendar-data") | (CARDDAV, "address-data") => r.data = Some(String::from(p.text().trim_start_matches(['\r', '\n', ' ']))),
+            (DAV, "current-user-principal") => {
+                if let Some(h) = p.child(DAV, "href") { r.principal = Some(unpercent(h.text().trim())); }
+            }
+            (CALDAV, "calendar-home-set") | (CARDDAV, "addressbook-home-set") => {
+                if let Some(h) = p.child(DAV, "href") { r.home_set = Some(unpercent(h.text().trim())); }
+            }
             (DAV, "resourcetype") => {
                 r.is_collection = p.child(DAV, "collection").is_some();
                 r.is_calendar = p.child(CALDAV, "calendar").is_some();

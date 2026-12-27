@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! What an IPP Everywhere (PWG 5100.14) or AirPrint printer says it can do, read
 //! from a Get-Printer-Attributes response, and the choices Needle makes from it.
 use crate::ipp::{self, Message, Value};
@@ -94,13 +94,23 @@ impl PrinterCaps {
     pub fn duplex(&self) -> bool { self.sides.iter().any(|s| s.starts_with("two-sided")) }
     pub fn state_name(&self) -> &'static str { ipp::printer_state_name(self.state) }
 
+    pub fn supports_op(&self, op_code: u16) -> bool {
+        self.operations.is_empty() || self.operations.contains(&(op_code as i32))
+    }
+    pub fn supports_print_job(&self) -> bool { self.supports_op(ipp::op::PRINT_JOB) }
+    pub fn supports_validate_job(&self) -> bool { self.supports_op(ipp::op::VALIDATE_JOB) }
+    pub fn supports_create_job(&self) -> bool {
+        self.operations.contains(&(ipp::op::CREATE_JOB as i32))
+            && self.operations.contains(&(ipp::op::SEND_DOCUMENT as i32))
+    }
+    pub fn supports_cancel_job(&self) -> bool { self.supports_op(ipp::op::CANCEL_JOB) }
+
     /// The page encoding Needle renders to: PWG raster first, then Apple URF.
     pub fn raster_format(&self) -> Option<&'static str> {
         if self.supports("image/pwg-raster") { Some("image/pwg-raster") } else if self.supports("image/urf") { Some("image/urf") } else { None }
     }
 
-    /// The lowest resolution the raster format accepts (smallest job; enough for text).
-    pub fn raster_dpi(&self) -> u32 {
+    fn raster_dpi_list(&self) -> Vec<i32> {
         let from_urf = self.urf.iter().find_map(|k| k.strip_prefix("RS")).map(|r| {
             r.split('-').filter_map(|n| n.parse::<i32>().ok()).map(|n| (n, n)).collect::<Vec<_>>()
         });
@@ -109,7 +119,29 @@ impl PrinterCaps {
         } else {
             from_urf.unwrap_or_default()
         };
-        list.iter().filter(|r| r.0 == r.1).map(|r| r.0).min().unwrap_or(300) as u32
+        let mut dpis: Vec<i32> = list.into_iter().filter(|r| r.0 == r.1 && r.0 > 0).map(|r| r.0).collect();
+        dpis.sort_unstable();
+        dpis.dedup();
+        dpis
+    }
+
+    /// The lowest resolution the raster format accepts (smallest job; enough for text).
+    pub fn raster_dpi(&self) -> u32 {
+        self.raster_dpi_list().into_iter().min().unwrap_or(300) as u32
+    }
+
+    /// Pick a supported raster DPI closest to or above `target_dpi`, or the highest available.
+    pub fn raster_dpi_for(&self, target_dpi: Option<u32>) -> u32 {
+        let list = self.raster_dpi_list();
+        match target_dpi {
+            None => list.first().copied().unwrap_or(300) as u32,
+            Some(want) => list
+                .iter()
+                .copied()
+                .find(|&d| d as u32 >= want)
+                .or_else(|| list.last().copied())
+                .unwrap_or(300) as u32,
+        }
     }
 
     /// Whether raster pages may be sent in colour (`srgb_8` / URF `SRGB24`).

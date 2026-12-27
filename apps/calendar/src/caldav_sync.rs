@@ -2,10 +2,6 @@
 //! Pure-Rust RFC 5545 iCalendar (`VEVENT` / `VTODO`) parser & serializer and
 //! ETag-based 3-way `CalDavSyncEngine` with deterministic conflict resolution
 //! for Dreamroot Calendar (`apps/calendar`).
-#![allow(dead_code)]
-
-#[cfg(test)]
-extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::format;

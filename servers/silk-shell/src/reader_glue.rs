@@ -29,6 +29,7 @@ enum Voice {
 }
 
 static mut ON: bool = false;
+static mut VERBOSITY: u8 = 2;
 static mut VOICE_STATE: Voice = Voice::Off { tries: 0 };
 static mut SPEECH: Speech = Speech::new();
 static mut WATCH: Watch = Watch::new();
@@ -39,6 +40,11 @@ static mut TREES: Vec<(u32, u32, Tree)> = Vec::new();
 /// Titles programs gave their windows (`OP_APP_TITLE`, as Display gets them):
 /// (surface, row, task, sixteen bytes, length).
 static mut TITLES: [(u64, u32, u32, [u8; 16], u8); 16] = [(0, 0, 0, [0; 16], 0); 16];
+
+/// Sets screen reader speech verbosity (`0..=3`: 0/2 normal, 1 terse, 3 verbose).
+pub unsafe fn set_verbosity(v: u8) {
+    VERBOSITY = v.min(3);
+}
 
 /// Super+Alt+R: the reader on or off.
 pub unsafe fn set(on: bool) {
@@ -298,10 +304,29 @@ pub unsafe fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             let tree = &mut trees[i].2;
             let Some(applied) = tree.piece(&piece) else { return true };
             sex_pdx::serial_record!("[shell.reader.tree] pd={} applied={:?} nodes={} focus={}", pd, applied, tree.len(), tree.focus());
-            if applied == Applied::FocusMoved && owner(crate::FOCUSED_SURFACE_ID) == Some(pd) {
-                let mut text = [0u8; 256];
-                let n = tree.focused_text(&mut text);
-                say(&text[..n]);
+            if owner(crate::FOCUSED_SURFACE_ID) == Some(pd) {
+                let v = *core::ptr::addr_of!(VERBOSITY);
+                let mut combined = [0u8; 320];
+                let mut len = 0usize;
+                if applied == Applied::FocusMoved {
+                    let n = tree.focused_text_with_verbosity(v, &mut combined);
+                    len = n;
+                }
+                let mut alert = [0u8; 256];
+                let an = tree.take_alert_text(v, &mut alert);
+                if an > 0 {
+                    if len > 0 && len + 2 < combined.len() {
+                        combined[len] = b'.';
+                        combined[len + 1] = b' ';
+                        len += 2;
+                    }
+                    let copy = an.min(combined.len() - len);
+                    combined[len..len + copy].copy_from_slice(&alert[..copy]);
+                    len += copy;
+                }
+                if len > 0 {
+                    say(&combined[..len]);
+                }
             }
         }
         _ => {}

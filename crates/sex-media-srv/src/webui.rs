@@ -15,11 +15,17 @@
 //!
 //! Includes Multipass SSO user badge and Watch-Party link generator (`POST /api/v1/watch-party`).
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, UserId};
 use crate::http::{HttpRequest, HttpResponse, Method, ServerConfig};
 use crate::json::{self, JsonBuf};
 use alloc::format;
 use alloc::string::String;
+
+fn require_user(catalog: &Catalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    req.auth_token()
+        .and_then(|t| catalog.user_by_token(&t))
+        .ok_or_else(|| HttpResponse::unauthorized("authentication required"))
+}
 
 /// Dispatch WebUI and helper API routes (`/`, `/ui`, `/app`, `/api/v1/watch-party`, `/api/v1/koito/scrobbles`).
 pub fn handle_request(
@@ -40,11 +46,19 @@ pub fn handle_request(
     }
 
     if path == "/api/v1/watch-party" && req.method == Method::Post {
-        return Some(handle_create_watch_party(catalog, cfg, req));
+        let uid = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_create_watch_party(catalog, cfg, uid, req));
     }
 
     if path == "/api/v1/koito/scrobbles" && req.method == Method::Get {
-        return Some(handle_koito_scrobbles(catalog));
+        let uid = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_koito_scrobbles(catalog, uid));
     }
 
     None
@@ -53,17 +67,17 @@ pub fn handle_request(
 fn handle_create_watch_party(
     catalog: &Catalog,
     cfg: &ServerConfig,
+    caller_uid: UserId,
     req: &HttpRequest,
 ) -> HttpResponse {
     let body = req.body_str();
     let item_id = json::extract_u64(body, "item_id").unwrap_or(0);
     let start_secs = json::extract_u64(body, "start_secs").unwrap_or(0);
-    let host = json::extract_str(body, "host")
-        .or_else(|| {
-            let uid = catalog.default_user_id();
-            catalog.user(uid).map(|u| u.username.clone())
-        })
-        .unwrap_or_else(|| String::from("multipass-user"));
+    // Bind Watch-Party host strictly to the authenticated caller (never default_user_id()).
+    let host = catalog
+        .user(caller_uid)
+        .map(|u| u.username.clone())
+        .unwrap_or_else(|| format!("user-{}", caller_uid.0));
 
     let hash = fnv1a_32(host.as_bytes()) ^ (req.now_epoch as u32) ^ ((item_id as u32).wrapping_mul(2654435761));
     let room_id = format!("wp-{:08x}", hash);
@@ -82,12 +96,18 @@ fn handle_create_watch_party(
     HttpResponse::json(201, j.into_string())
 }
 
-fn handle_koito_scrobbles(catalog: &Catalog) -> HttpResponse {
+fn handle_koito_scrobbles(catalog: &Catalog, caller_uid: UserId) -> HttpResponse {
+    let is_admin = catalog.is_admin(caller_uid);
+    let visible: alloc::vec::Vec<_> = catalog
+        .scrobble_history()
+        .iter()
+        .filter(|s| is_admin || s.user_id == caller_uid)
+        .collect();
     let mut j = JsonBuf::with_capacity(512);
     j.begin_object();
-    j.field_u64("total", catalog.scrobble_history().len() as u64);
+    j.field_u64("total", visible.len() as u64);
     j.field_array("scrobbles", |j| {
-        for s in catalog.scrobble_history().iter().rev().take(50) {
+        for s in visible.iter().rev().take(50) {
             j.elem_object(|j| {
                 j.field_u64("user_id", s.user_id.0);
                 j.field_u64("track_id", s.track_id.0);
@@ -113,14 +133,31 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
     h
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Render the self-contained Brootlite / Qupid Media Cloud HTML5/CSS/JS SPA.
 pub fn render_webui_html(cfg: &ServerConfig) -> String {
+    let safe_name = escape_html(&cfg.server_name);
+    let safe_version = escape_html(cfg.version);
     let mut html = String::with_capacity(WEBUI_TEMPLATE.len() + 128);
     html.push_str(
         &WEBUI_TEMPLATE
-            .replace("{{SERVER_NAME}}", &cfg.server_name)
+            .replace("{{SERVER_NAME}}", &safe_name)
             .replace("{{HW_ACCEL}}", cfg.hw_accel.as_str())
-            .replace("{{VERSION}}", cfg.version),
+            .replace("{{VERSION}}", &safe_version),
     );
     html
 }
