@@ -79,38 +79,138 @@ pub fn huffman_encode(out: &mut Vec<u8>, bytes: &[u8]) {
 
 fn huffman_len(bytes: &[u8]) -> usize { (bytes.iter().map(|b| CODES[*b as usize].1 as usize).sum::<usize>() + 7) / 8 }
 
+const FAST_BITS: u32 = 10;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+
+/// Compile-time RFC 7541 Appendix B canonical Huffman decoder:
+/// 10-bit O(1) lookup table for common codes + monotonic canonical dispatch for 11..=30 bits.
+struct CanonicalDecode {
+    fast: [u16; FAST_SIZE],
+    first_code: [u32; 31],
+    end30: [u32; 31],
+    offset: [u16; 31],
+    symbols: [u16; 257],
+}
+
+const fn build_canonical_decode() -> CanonicalDecode {
+    let mut fast = [0u16; FAST_SIZE];
+    let mut first_code = [u32::MAX; 31];
+    let mut count = [0u16; 31];
+    let mut end30 = [0u32; 31];
+    let mut offset = [0u16; 31];
+    let mut symbols = [0u16; 257];
+
+    let mut sym = 0usize;
+    while sym < 257 {
+        let (code, len) = CODES[sym];
+        let l = len as usize;
+        count[l] += 1;
+        if code < first_code[l] {
+            first_code[l] = code;
+        }
+        if (len as u32) <= FAST_BITS {
+            let shift = FAST_BITS - len as u32;
+            let mut idx = (code << shift) as usize;
+            let end = ((code + 1) << shift) as usize;
+            let entry = ((sym as u16) << 4) | (len as u16);
+            while idx < end {
+                fast[idx] = entry;
+                idx += 1;
+            }
+        }
+        sym += 1;
+    }
+
+    let mut running = 0u16;
+    let mut l = 0usize;
+    while l <= 30 {
+        offset[l] = running;
+        if count[l] > 0 {
+            end30[l] = (first_code[l] + count[l] as u32) << (30 - l as u32);
+        }
+        running += count[l];
+        l += 1;
+    }
+
+    sym = 0;
+    while sym < 257 {
+        let (code, len) = CODES[sym];
+        let l = len as usize;
+        let slot = offset[l] as usize + (code - first_code[l]) as usize;
+        symbols[slot] = sym as u16;
+        sym += 1;
+    }
+
+    CanonicalDecode { fast, first_code, end30, offset, symbols }
+}
+
+static DECODE_TABLE: CanonicalDecode = build_canonical_decode();
+
 pub fn huffman_decode(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len().saturating_add(input.len() / 2).min(limit));
     let (mut acc, mut bits) = (0u64, 0u32);
-    for b in input {
-        acc = (acc << 8) | *b as u64;
-        bits += 8;
-        // Codes are 5 to 30 bits: match the shortest code that fits the next bits.
-        'next: while bits >= 5 {
-            for len in 5..=30u32.min(bits) {
-                let code = ((acc >> (bits - len)) & ((1u64 << len) - 1)) as u32;
-                if let Some(sym) = lookup(code, len as u8) {
+    let mut i = 0usize;
+    while i < input.len() {
+        while bits <= 56 && i < input.len() {
+            acc = (acc << 8) | input[i] as u64;
+            bits += 8;
+            i += 1;
+        }
+        // Codes are 5..=30 bits: O(1) 10-bit table handles common symbols directly.
+        while bits >= FAST_BITS {
+            let idx = ((acc >> (bits - FAST_BITS)) & ((FAST_SIZE - 1) as u64)) as usize;
+            let entry = DECODE_TABLE.fast[idx];
+            if entry != 0 {
+                let len = (entry & 0x0f) as u32;
+                if out.len() >= limit { return Err(Error::TooLarge); }
+                out.push((entry >> 4) as u8);
+                bits -= len;
+                continue;
+            }
+            if bits < 11 { break; }
+            let top30 = if bits >= 30 {
+                ((acc >> (bits - 30)) & 0x3fff_ffff) as u32
+            } else {
+                ((acc << (30 - bits)) & 0x3fff_ffff) as u32
+            };
+            let mut matched = false;
+            for len in 11..=30u32 {
+                if top30 < DECODE_TABLE.end30[len as usize] {
+                    if len > bits { break; }
+                    let code = top30 >> (30 - len);
+                    let first = DECODE_TABLE.first_code[len as usize];
+                    let slot = DECODE_TABLE.offset[len as usize] as usize + (code - first) as usize;
+                    let sym = DECODE_TABLE.symbols[slot];
                     if sym == 256 { return Err(Error::Huffman); }
                     if out.len() >= limit { return Err(Error::TooLarge); }
                     out.push(sym as u8);
                     bits -= len;
-                    continue 'next;
+                    matched = true;
+                    break;
                 }
             }
-            if bits >= 30 { return Err(Error::Huffman); }
-            break;
+            if !matched {
+                if bits >= 30 { return Err(Error::Huffman); }
+                break;
+            }
         }
+        acc &= (1u64 << bits) - 1;
+    }
+    // Drain any final 5..=9-bit symbols at EOF (when bits >= FAST_BITS, a longer code is incomplete).
+    while bits >= 5 && bits < FAST_BITS {
+        let idx = ((acc << (FAST_BITS - bits)) & ((FAST_SIZE - 1) as u64)) as usize;
+        let entry = DECODE_TABLE.fast[idx];
+        if entry == 0 { break; }
+        let len = (entry & 0x0f) as u32;
+        if len > bits { break; }
+        if out.len() >= limit { return Err(Error::TooLarge); }
+        out.push((entry >> 4) as u8);
+        bits -= len;
         acc &= (1u64 << bits) - 1;
     }
     // At most 7 bits of padding, all ones (section 5.2).
     if bits > 7 || acc != (1u64 << bits) - 1 { return Err(Error::Huffman); }
     Ok(out)
-}
-
-fn lookup(code: u32, len: u8) -> Option<u16> {
-    // Codes of one length are consecutive in canonical order; a small table per call
-    // would cost more than this scan of 257 entries for short header values.
-    CODES.iter().position(|(c, l)| *l == len && *c == code).map(|i| i as u16)
 }
 
 fn read_string(input: &[u8], at: &mut usize, limit: usize) -> Result<Vec<u8>, Error> {
@@ -163,6 +263,12 @@ impl Decoder {
             let header = if b & 0x80 != 0 {
                 let i = decode_integer(input, &mut at, 7)?;
                 let (n, v) = self.get(i)?;
+                let entry_size = n.len()
+                    .checked_add(v.len())
+                    .and_then(|s| s.checked_add(ENTRY_OVERHEAD))
+                    .ok_or(Error::TooLarge)?;
+                total = total.checked_add(entry_size).ok_or(Error::TooLarge)?;
+                if total > self.list_limit { return Err(Error::TooLarge); }
                 (n.to_vec(), v.to_vec())
             } else if b & 0xe0 == 0x20 {
                 // Size updates come only at the start of a block (section 4.2).
@@ -175,19 +281,37 @@ impl Decoder {
             } else {
                 let (prefix, index) = if b & 0x40 != 0 { (6, true) } else { (4, false) };
                 let i = decode_integer(input, &mut at, prefix)?;
-                let name = if i == 0 { read_string(input, &mut at, self.list_limit)? } else { self.get(i)?.0.to_vec() };
-                let value = read_string(input, &mut at, self.list_limit)?;
+                // Enforce the remaining header-list budget before allocating name/value or indexing.
+                let remaining = self.list_limit
+                    .checked_sub(total)
+                    .and_then(|r| r.checked_sub(ENTRY_OVERHEAD))
+                    .ok_or(Error::TooLarge)?;
+                let name = if i == 0 {
+                    read_string(input, &mut at, remaining)?
+                } else {
+                    let n = self.get(i)?.0;
+                    if n.len() > remaining { return Err(Error::TooLarge); }
+                    n.to_vec()
+                };
+                let value = read_string(input, &mut at, remaining - name.len())?;
+                let entry_size = name.len() + value.len() + ENTRY_OVERHEAD;
+                total += entry_size;
                 if index {
-                    let size = name.len() + value.len() + ENTRY_OVERHEAD;
-                    self.table.push_front((name.clone(), value.clone()));
-                    self.size += size;
-                    self.evict();
+                    if entry_size > self.current_max {
+                        self.table.clear();
+                        self.size = 0;
+                    } else {
+                        while self.size > self.current_max - entry_size {
+                            let Some((n, v)) = self.table.pop_back() else { break };
+                            self.size -= n.len() + v.len() + ENTRY_OVERHEAD;
+                        }
+                        self.table.push_front((name.clone(), value.clone()));
+                        self.size += entry_size;
+                    }
                 }
                 (name, value)
             };
             first = false;
-            total += header.0.len() + header.1.len() + ENTRY_OVERHEAD;
-            if total > self.list_limit { return Err(Error::TooLarge); }
             out.push(header);
         }
         Ok(out)

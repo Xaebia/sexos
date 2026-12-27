@@ -55,6 +55,9 @@ pub(crate) struct Dec<'a> {
     what: &'static str,
 }
 
+/// Cap initial `Vec::with_capacity` reservations when decoding untrusted inputs.
+pub(crate) const MAX_PREALLOC: usize = 4096;
+
 impl<'a> Dec<'a> {
     /// Checks magic and version (1..=`max_version`).
     pub fn new(data: &'a [u8], magic: &[u8; 4], max_version: u16, what: &'static str) -> Result<Self, Error> {
@@ -108,14 +111,19 @@ impl<'a> Dec<'a> {
     /// An element count that must fit in the remaining bytes at `min_each` bytes apiece.
     pub fn count(&mut self, min_each: usize) -> Result<usize, Error> {
         let n = self.u32()? as usize;
-        if n.saturating_mul(min_each.max(1)) > self.data.len() - self.pos {
+        let rem = self.data.len() - self.pos;
+        if n.checked_mul(min_each.max(1)).map_or(true, |need| need > rem) {
             return Err(self.err());
         }
         Ok(n)
     }
     pub fn strs(&mut self) -> Result<Vec<String>, Error> {
         let n = self.count(4)?;
-        (0..n).map(|_| self.str()).collect()
+        let mut out = Vec::with_capacity(n.min(MAX_PREALLOC));
+        for _ in 0..n {
+            out.push(self.str()?);
+        }
+        Ok(out)
     }
     pub fn finish(&self) -> Result<(), Error> {
         if self.pos != self.data.len() {

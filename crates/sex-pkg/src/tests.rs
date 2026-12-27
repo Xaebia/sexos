@@ -303,6 +303,56 @@ fn rollback_moves() {
     assert_eq!(data_files(b"a\n../b\n\nc/d\n"), vec!["a", "c/d"]);
 }
 
+#[test]
+fn foreplay_manifest_and_catalog_round_trip() {
+    let manifest_text = "\
+name=fernbank
+version=0.1.0
+program=fernbank
+summary=Fernbank Island open-world Foreplay sandbox
+license=GPL-3.0-only
+engine=foreplay
+fpkit_level=fernbank-island
+fpkit_project=Game.fpproject
+fpkit_plugins=island-world,jetpack,neptune-water
+fpkit_fullscreen=1
+fpkit_gamepad=1
+category=games
+";
+    let m = Manifest::parse(manifest_text).expect("sex-pkg must accept fpkit extension keys");
+    assert_eq!(m.name, "fernbank");
+    assert_eq!(m.program, "fernbank");
+    assert_eq!(m.version, Version([0, 1, 0, 0]));
+    assert_eq!(m.license, "GPL-3.0-only");
+    assert_eq!(m.grants, 0, "unknown fpkit_* keys must never grant ambient authority");
+
+    let pkg = build(
+        &m,
+        &[
+            ("bin/fernbank", b"\x7fELF fernbank"),
+            ("data/Game.fpproject", br#"{"name":"Fernbank Island","launch":{"level":"fernbank-island"}}"#),
+            ("data/controls.cfg", b"profile=fernbank-default\n"),
+        ],
+        SEED,
+    )
+    .expect("build foreplay sexpkg");
+    let (layout, _) = verify(&pkg, &[public_key(SEED)]).expect("verify foreplay sexpkg");
+    assert_eq!(layout.manifest, m);
+    assert_eq!(layout.entries.len(), 3);
+
+    let digest = hex(Sha256::digest(&pkg).as_slice());
+    let catalog_line = format!(
+        "name=fernbank version=0.1.0 file=fernbank-0.1.0.sexpkg bytes={} sha256={} grants=none category=games featured=1 summary=Fernbank Island open-world Foreplay sandbox",
+        pkg.len(),
+        digest
+    );
+    let items = index::parse(&catalog_line).expect("parse foreplay catalog item");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "fernbank");
+    assert_eq!(items[0].category(), "games");
+    assert!(items[0].featured);
+}
+
 mod catalogue_and_journal_tests {
     use super::*;
     use crate::blake3_cas::blake3;

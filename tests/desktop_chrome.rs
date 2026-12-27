@@ -43,6 +43,27 @@ fn tiny_frame_and_workarea_never_underflow_or_escape() {
     assert_eq!(Metrics::new(99).px(u32::MAX),u32::MAX);
 }
 #[test]
+fn fractional_scale_pct_produces_distinct_layout_sizes() {
+    let m100 = Metrics::from_pct(100);
+    let m125 = Metrics::from_pct(125);
+    let m150 = Metrics::from_pct(150);
+    let m175 = Metrics::from_pct(175);
+    let m200 = Metrics::from_pct(200);
+    assert_eq!((m100.pct(), m125.pct(), m150.pct(), m175.pct(), m200.pct()), (100, 125, 150, 175, 200));
+    assert_eq!((m100.bar_pct(), m125.bar_pct(), m150.bar_pct(), m175.bar_pct(), m200.bar_pct()), (28, 35, 42, 49, 56));
+    assert_eq!((m100.title_pct(), m125.title_pct(), m150.title_pct(), m175.title_pct(), m200.title_pct()), (26, 33, 39, 46, 52));
+    assert_eq!(m125.workarea_pct(1280, 800), Rect { x: 0, y: 35, w: 1280, h: 765 });
+    assert_eq!(m150.workarea_pct(1280, 800), Rect { x: 0, y: 42, w: 1280, h: 758 });
+    assert_eq!(m175.workarea_pct(1280, 800), Rect { x: 0, y: 49, w: 1280, h: 751 });
+    assert_ne!(m125.body_pct(640, 480), m150.body_pct(640, 480));
+    assert_ne!(m150.body_pct(640, 480), m175.body_pct(640, 480));
+    assert_eq!((m125.controls_end_pct(), m150.controls_end_pct(), m175.controls_end_pct()), (123, 147, 172));
+    assert_eq!((m125.title_x_pct(), m150.title_x_pct(), m175.title_x_pct()), (136, 164, 191));
+    assert_ne!(m125.control_pct(1), m150.control_pct(1));
+    assert_ne!(m150.control_pct(1), m175.control_pct(1));
+    assert_eq!(m175.px_pct(u32::MAX), u32::MAX);
+}
+#[test]
 fn steps_are_bounded_even_for_adversarial_payloads_and_reset_is_boot_owned() {
     assert_eq!([step_scale(1,2,-1),step_scale(1,2,1),step_scale(3,1,1),step_scale(3,2,0)],[1,2,3,2]);
     assert_eq!([step_scale(0,0,i64::MIN),step_scale(u32::MAX,99,i64::MAX),step_scale(1,0,0)],[1,3,1]);

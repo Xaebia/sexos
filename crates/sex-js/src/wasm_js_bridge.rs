@@ -29,7 +29,6 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
@@ -55,6 +54,27 @@ pub const MAX_TABLE_ELEMENTS: u32 = 10_000_000;
 
 /// Hard cap on `SharedArrayBuffer` byte length (1 GiB).
 pub const MAX_SAB_BYTE_LENGTH: usize = 1024 * 1024 * 1024;
+
+// Internal parser & execution safety caps matching standard browser engines.
+const MAX_WASM_NAME_LEN: usize = 100_000;
+const MAX_WASM_TYPES: usize = 1_000_000;
+const MAX_WASM_FUNC_PARAMS: usize = 1_000;
+const MAX_WASM_FUNC_RESULTS: usize = 1_000;
+const MAX_WASM_IMPORTS: usize = 100_000;
+const MAX_WASM_FUNCTIONS: usize = 1_000_000;
+const MAX_WASM_TABLES: usize = 1_000;
+const MAX_WASM_MEMORIES: usize = 64;
+const MAX_INSTANCE_MEMORY_PAGES: u64 = 4_096; // 256 MiB aggregate across defined memories
+const MAX_INSTANCE_TABLE_ELEMENTS: u64 = 1_000_000; // aggregate across defined tables
+const MAX_WASM_GLOBALS: usize = 1_000_000;
+const MAX_WASM_EXPORTS: usize = 1_000_000;
+const MAX_WASM_ELEMENT_SEGMENTS: usize = 100_000;
+const MAX_WASM_DATA_SEGMENTS: usize = 100_000;
+const MAX_WASM_LOCALS: usize = 50_000;
+const MAX_WASM_ACTIVE_LOCALS: usize = 200_000;
+const MAX_WASM_OPERAND_STACK: usize = 10_000;
+const MAX_WASM_CALL_DEPTH: usize = 1_024;
+const MAX_WASM_INSTRUCTIONS: u64 = 10_000_000;
 
 // ---------------------------------------------------------------------------
 // Error Types
@@ -392,12 +412,12 @@ struct DefinedGlobal {
     init: InitExpr,
 }
 
-/// Defined function body in a [`WasmModule`].
+/// Defined function body in a [`WasmModule`], with run-length encoded locals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DefinedFunction {
     type_index: u32,
-    locals: Vec<WasmValType>,
-    body: Vec<u8>,
+    locals: Rc<[(u32, WasmValType)]>,
+    body: Rc<[u8]>,
 }
 
 /// Active data segment in a [`WasmModule`].
@@ -460,9 +480,14 @@ impl<'a> BinaryReader<'a> {
         for _ in 0..5 {
             let byte = self.read_byte()?;
             let low = (byte & 0x7F) as u32;
-            if shift == 28 && (byte & 0x70) != 0 {
+            if shift == 28 && (byte & 0xF0) != 0 {
                 return Err(WasmError::CompileError(
-                    "u32 LEB128 integer overflow".to_string(),
+                    if (byte & 0x80) != 0 {
+                        "u32 LEB128 representation too long"
+                    } else {
+                        "u32 LEB128 integer overflow"
+                    }
+                    .to_string(),
                 ));
             }
             result |= low << shift;
@@ -488,8 +513,8 @@ impl<'a> BinaryReader<'a> {
                     result |= !0i64 << shift;
                 }
                 if shift == 35 {
-                    let sign_bits = byte & 0x70;
-                    if sign_bits != 0x00 && sign_bits != 0x70 {
+                    let sign_and_unused = byte & 0x78;
+                    if sign_and_unused != 0x00 && sign_and_unused != 0x78 {
                         return Err(WasmError::CompileError(
                             "i32 LEB128 signed overflow".to_string(),
                         ));
@@ -515,18 +540,18 @@ impl<'a> BinaryReader<'a> {
         for _ in 0..10 {
             let byte = self.read_byte()?;
             if shift == 63 {
-                let sign_bits = byte & 0x7E;
-                if sign_bits != 0x00 && sign_bits != 0x7E {
-                    return Err(WasmError::CompileError(
-                        "i64 LEB128 signed overflow".to_string(),
-                    ));
-                }
-                result |= ((byte & 0x01) as i64) << 63;
                 if (byte & 0x80) != 0 {
                     return Err(WasmError::CompileError(
                         "i64 LEB128 representation too long".to_string(),
                     ));
                 }
+                let sign_and_unused = byte & 0x7F;
+                if sign_and_unused != 0x00 && sign_and_unused != 0x7F {
+                    return Err(WasmError::CompileError(
+                        "i64 LEB128 signed overflow".to_string(),
+                    ));
+                }
+                result |= ((byte & 0x01) as i64) << 63;
                 return Ok(result);
             }
             result |= ((byte & 0x7F) as i64) << shift;
@@ -543,6 +568,30 @@ impl<'a> BinaryReader<'a> {
         ))
     }
 
+    fn read_vec_count(
+        &mut self,
+        min_elem_bytes: usize,
+        max_count: usize,
+        kind: &str,
+    ) -> Result<usize, WasmError> {
+        let count = self.read_u32_leb128()? as usize;
+        if count > max_count {
+            return Err(WasmError::CompileError(format!(
+                "{kind} count {count} exceeds maximum {max_count}"
+            )));
+        }
+        let min_bytes = count.checked_mul(min_elem_bytes).ok_or_else(|| {
+            WasmError::CompileError(format!("{kind} count {count} overflows byte size"))
+        })?;
+        if min_bytes > self.remaining() {
+            return Err(WasmError::CompileError(format!(
+                "{kind} count {count} requires at least {min_bytes} bytes, only {} left",
+                self.remaining()
+            )));
+        }
+        Ok(count)
+    }
+
     fn read_f32_le(&mut self) -> Result<f32, WasmError> {
         let bytes = self.read_bytes(4)?;
         Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -556,7 +605,7 @@ impl<'a> BinaryReader<'a> {
     }
 
     fn read_name(&mut self) -> Result<String, WasmError> {
-        let len = self.read_u32_leb128()? as usize;
+        let len = self.read_vec_count(1, MAX_WASM_NAME_LEN, "name length")?;
         let raw = self.read_bytes(len)?;
         let s = core::str::from_utf8(raw).map_err(|_| {
             WasmError::CompileError("invalid UTF-8 in WebAssembly name".to_string())
@@ -647,6 +696,47 @@ impl<'a> BinaryReader<'a> {
         }
         Ok(expr)
     }
+
+    fn validate_elem_expr(
+        &mut self,
+        total_funcs: u32,
+        total_globals: u32,
+    ) -> Result<(), WasmError> {
+        let opcode = self.read_byte()?;
+        match opcode {
+            0xD0 => {
+                let _refty = TableElementType::from_byte(self.read_byte()?)?;
+            }
+            0xD2 => {
+                let func_idx = self.read_u32_leb128()?;
+                if func_idx >= total_funcs {
+                    return Err(WasmError::CompileError(format!(
+                        "element expression references out-of-bounds function index {func_idx}"
+                    )));
+                }
+            }
+            0x23 => {
+                let global_idx = self.read_u32_leb128()?;
+                if global_idx >= total_globals {
+                    return Err(WasmError::CompileError(format!(
+                        "element expression global.get references out-of-bounds index {global_idx}"
+                    )));
+                }
+            }
+            other => {
+                return Err(WasmError::CompileError(format!(
+                    "unsupported element initializer opcode 0x{other:02X}"
+                )));
+            }
+        }
+        let end = self.read_byte()?;
+        if end != 0x0B {
+            return Err(WasmError::CompileError(format!(
+                "expected 0x0B end opcode after element expression, got 0x{end:02X}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -710,6 +800,7 @@ impl WasmModule {
         let mut defined_functions: Vec<DefinedFunction> = Vec::new();
         let mut data_segments: Vec<ActiveDataSegment> = Vec::new();
         let mut expected_data_count: Option<u32> = None;
+        let mut saw_data_section = false;
 
         while !reader.is_eof() {
             let section_offset = 8 + reader.pos;
@@ -737,7 +828,10 @@ impl WasmModule {
                     custom_name = Some(sec.read_name()?);
                 }
                 SectionId::Type => {
-                    let count = sec.read_u32_leb128()?;
+                    let count = sec.read_vec_count(3, MAX_WASM_TYPES, "type")?;
+                    types.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate type section".to_string())
+                    })?;
                     for _ in 0..count {
                         let tag = sec.read_byte()?;
                         if tag != 0x60 {
@@ -745,13 +839,15 @@ impl WasmModule {
                                 "expected 0x60 functype tag, got 0x{tag:02X}"
                             )));
                         }
-                        let param_count = sec.read_u32_leb128()?;
-                        let mut params = Vec::with_capacity(param_count as usize);
+                        let param_count =
+                            sec.read_vec_count(1, MAX_WASM_FUNC_PARAMS, "function parameter")?;
+                        let mut params = Vec::with_capacity(param_count);
                         for _ in 0..param_count {
                             params.push(WasmValType::from_byte(sec.read_byte()?)?);
                         }
-                        let result_count = sec.read_u32_leb128()?;
-                        let mut results = Vec::with_capacity(result_count as usize);
+                        let result_count =
+                            sec.read_vec_count(1, MAX_WASM_FUNC_RESULTS, "function result")?;
+                        let mut results = Vec::with_capacity(result_count);
                         for _ in 0..result_count {
                             results.push(WasmValType::from_byte(sec.read_byte()?)?);
                         }
@@ -760,7 +856,10 @@ impl WasmModule {
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Import => {
-                    let count = sec.read_u32_leb128()?;
+                    let count = sec.read_vec_count(4, MAX_WASM_IMPORTS, "import")?;
+                    imports.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate import section".to_string())
+                    })?;
                     for _ in 0..count {
                         let module = sec.read_name()?;
                         let name = sec.read_name()?;
@@ -773,19 +872,23 @@ impl WasmModule {
                                         "import function references invalid type index {type_idx}"
                                     ))
                                 })?;
-                                imported_func_count += 1;
+                                imported_func_count =
+                                    checked_inc(imported_func_count, MAX_WASM_FUNCTIONS, "function")?;
                                 ImportTypeDesc::Function(ft)
                             }
                             ExternKind::Table => {
-                                imported_table_count += 1;
+                                imported_table_count =
+                                    checked_inc(imported_table_count, MAX_WASM_TABLES, "table")?;
                                 ImportTypeDesc::Table(sec.read_table_type()?)
                             }
                             ExternKind::Memory => {
-                                imported_memory_count += 1;
+                                imported_memory_count =
+                                    checked_inc(imported_memory_count, MAX_WASM_MEMORIES, "memory")?;
                                 ImportTypeDesc::Memory(sec.read_memory_type()?)
                             }
                             ExternKind::Global => {
-                                imported_global_count += 1;
+                                imported_global_count =
+                                    checked_inc(imported_global_count, MAX_WASM_GLOBALS, "global")?;
                                 ImportTypeDesc::Global(sec.read_global_type()?)
                             }
                         };
@@ -799,7 +902,11 @@ impl WasmModule {
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Function => {
-                    let count = sec.read_u32_leb128()?;
+                    let count = sec.read_vec_count(1, MAX_WASM_FUNCTIONS, "function")?;
+                    let _ = total_count(imported_func_count, count, "function", MAX_WASM_FUNCTIONS)?;
+                    defined_func_type_indices.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate function section".to_string())
+                    })?;
                     for _ in 0..count {
                         let type_idx = sec.read_u32_leb128()?;
                         if (type_idx as usize) >= types.len() {
@@ -812,21 +919,61 @@ impl WasmModule {
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Table => {
-                    let count = sec.read_u32_leb128()?;
+                    let count = sec.read_vec_count(3, MAX_WASM_TABLES, "table")?;
+                    let _ = total_count(imported_table_count, count, "table", MAX_WASM_TABLES)?;
+                    defined_tables.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate table section".to_string())
+                    })?;
+                    let mut total_elems: u64 = 0;
                     for _ in 0..count {
-                        defined_tables.push(sec.read_table_type()?);
+                        let tab = sec.read_table_type()?;
+                        total_elems = total_elems
+                            .checked_add(tab.limits.initial as u64)
+                            .ok_or_else(|| {
+                                WasmError::CompileError(
+                                    "aggregate table elements overflow".to_string(),
+                                )
+                            })?;
+                        if total_elems > MAX_INSTANCE_TABLE_ELEMENTS {
+                            return Err(WasmError::CompileError(format!(
+                                "aggregate table initial elements {total_elems} exceeds maximum {MAX_INSTANCE_TABLE_ELEMENTS}"
+                            )));
+                        }
+                        defined_tables.push(tab);
                     }
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Memory => {
-                    let count = sec.read_u32_leb128()?;
+                    let count = sec.read_vec_count(2, MAX_WASM_MEMORIES, "memory")?;
+                    let _ = total_count(imported_memory_count, count, "memory", MAX_WASM_MEMORIES)?;
+                    defined_memories.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate memory section".to_string())
+                    })?;
+                    let mut total_pages: u64 = 0;
                     for _ in 0..count {
-                        defined_memories.push(sec.read_memory_type()?);
+                        let mem = sec.read_memory_type()?;
+                        total_pages = total_pages
+                            .checked_add(mem.limits.initial as u64)
+                            .ok_or_else(|| {
+                                WasmError::CompileError(
+                                    "aggregate memory pages overflow".to_string(),
+                                )
+                            })?;
+                        if total_pages > MAX_INSTANCE_MEMORY_PAGES {
+                            return Err(WasmError::CompileError(format!(
+                                "aggregate memory initial pages {total_pages} exceeds maximum {MAX_INSTANCE_MEMORY_PAGES}"
+                            )));
+                        }
+                        defined_memories.push(mem);
                     }
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Global => {
-                    let count = sec.read_u32_leb128()?;
+                    let count = sec.read_vec_count(4, MAX_WASM_GLOBALS, "global")?;
+                    let _ = total_count(imported_global_count, count, "global", MAX_WASM_GLOBALS)?;
+                    defined_globals.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate global section".to_string())
+                    })?;
                     for _ in 0..count {
                         let ty = sec.read_global_type()?;
                         let init = sec.read_init_expr()?;
@@ -844,12 +991,35 @@ impl WasmModule {
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Export => {
-                    let count = sec.read_u32_leb128()?;
+                    let count = sec.read_vec_count(3, MAX_WASM_EXPORTS, "export")?;
+                    exports.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate export section".to_string())
+                    })?;
                     let mut seen_names = BTreeSet::new();
-                    let total_funcs = imported_func_count + defined_func_type_indices.len() as u32;
-                    let total_tables = imported_table_count + defined_tables.len() as u32;
-                    let total_mems = imported_memory_count + defined_memories.len() as u32;
-                    let total_globals = imported_global_count + defined_globals.len() as u32;
+                    let total_funcs = total_count(
+                        imported_func_count,
+                        defined_func_type_indices.len(),
+                        "function",
+                        MAX_WASM_FUNCTIONS,
+                    )?;
+                    let total_tables = total_count(
+                        imported_table_count,
+                        defined_tables.len(),
+                        "table",
+                        MAX_WASM_TABLES,
+                    )?;
+                    let total_mems = total_count(
+                        imported_memory_count,
+                        defined_memories.len(),
+                        "memory",
+                        MAX_WASM_MEMORIES,
+                    )?;
+                    let total_globals = total_count(
+                        imported_global_count,
+                        defined_globals.len(),
+                        "global",
+                        MAX_WASM_GLOBALS,
+                    )?;
 
                     for _ in 0..count {
                         let name = sec.read_name()?;
@@ -878,7 +1048,12 @@ impl WasmModule {
                 }
                 SectionId::Start => {
                     let func_idx = sec.read_u32_leb128()?;
-                    let total_funcs = imported_func_count + defined_func_type_indices.len() as u32;
+                    let total_funcs = total_count(
+                        imported_func_count,
+                        defined_func_type_indices.len(),
+                        "function",
+                        MAX_WASM_FUNCTIONS,
+                    )?;
                     if func_idx >= total_funcs {
                         return Err(WasmError::CompileError(format!(
                             "start section references out-of-bounds function index {func_idx}"
@@ -899,32 +1074,131 @@ impl WasmModule {
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Element => {
-                    // Validate element segment count header is well-formed.
-                    let _count = sec.read_u32_leb128()?;
+                    let count =
+                        sec.read_vec_count(3, MAX_WASM_ELEMENT_SEGMENTS, "element segment")?;
+                    let total_funcs = total_count(
+                        imported_func_count,
+                        defined_func_type_indices.len(),
+                        "function",
+                        MAX_WASM_FUNCTIONS,
+                    )?;
+                    let total_tables = total_count(
+                        imported_table_count,
+                        defined_tables.len(),
+                        "table",
+                        MAX_WASM_TABLES,
+                    )?;
+                    let total_globals = total_count(
+                        imported_global_count,
+                        defined_globals.len(),
+                        "global",
+                        MAX_WASM_GLOBALS,
+                    )?;
+                    for _ in 0..count {
+                        let flags = sec.read_u32_leb128()?;
+                        if flags > 7 {
+                            return Err(WasmError::CompileError(format!(
+                                "invalid element segment flags {flags}"
+                            )));
+                        }
+                        let is_passive_or_decl = (flags & 0x01) != 0;
+                        let has_table_idx = (flags & 0x02) != 0 && !is_passive_or_decl;
+                        let uses_exprs = (flags & 0x04) != 0;
+
+                        if !is_passive_or_decl {
+                            let table_idx = if has_table_idx {
+                                sec.read_u32_leb128()?
+                            } else {
+                                0
+                            };
+                            if table_idx >= total_tables {
+                                return Err(WasmError::CompileError(format!(
+                                    "active element segment references invalid table {table_idx}"
+                                )));
+                            }
+                            let _offset = sec.read_init_expr()?;
+                        }
+                        if flags != 0 && flags != 4 {
+                            if uses_exprs {
+                                let _refty = TableElementType::from_byte(sec.read_byte()?)?;
+                            } else {
+                                let elemkind = sec.read_byte()?;
+                                if elemkind != 0x00 {
+                                    return Err(WasmError::CompileError(format!(
+                                        "invalid element kind byte 0x{elemkind:02X}"
+                                    )));
+                                }
+                            }
+                        }
+                        if uses_exprs {
+                            let n = sec.read_vec_count(
+                                3,
+                                MAX_TABLE_ELEMENTS as usize,
+                                "element expression",
+                            )?;
+                            for _ in 0..n {
+                                sec.validate_elem_expr(total_funcs, total_globals)?;
+                            }
+                        } else {
+                            let n = sec.read_vec_count(
+                                1,
+                                MAX_TABLE_ELEMENTS as usize,
+                                "element index",
+                            )?;
+                            for _ in 0..n {
+                                let func_idx = sec.read_u32_leb128()?;
+                                if func_idx >= total_funcs {
+                                    return Err(WasmError::CompileError(format!(
+                                        "element segment references out-of-bounds function index {func_idx}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::DataCount => {
-                    expected_data_count = Some(sec.read_u32_leb128()?);
+                    let count = sec.read_u32_leb128()?;
+                    if (count as usize) > MAX_WASM_DATA_SEGMENTS {
+                        return Err(WasmError::CompileError(format!(
+                            "datacount {count} exceeds maximum {MAX_WASM_DATA_SEGMENTS}"
+                        )));
+                    }
+                    expected_data_count = Some(count);
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Code => {
-                    let count = sec.read_u32_leb128()?;
-                    if count as usize != defined_func_type_indices.len() {
+                    let count = sec.read_vec_count(3, MAX_WASM_FUNCTIONS, "code body")?;
+                    if count != defined_func_type_indices.len() {
                         return Err(WasmError::CompileError(format!(
                             "code section count ({count}) does not match function section count ({})",
                             defined_func_type_indices.len()
                         )));
                     }
-                    for i in 0..count as usize {
+                    defined_functions.try_reserve(count).map_err(|_| {
+                        WasmError::CompileError("unable to allocate code section".to_string())
+                    })?;
+                    for &type_index in &defined_func_type_indices {
                         let body_size = sec.read_u32_leb128()? as usize;
                         let body_bytes = sec.read_bytes(body_size)?;
                         let mut br = BinaryReader::new(body_bytes);
-                        let local_decl_count = br.read_u32_leb128()?;
+                        let local_decl_count =
+                            br.read_vec_count(2, MAX_WASM_LOCALS, "local declaration")?;
+                        let mut total_locals: usize = 0;
                         let mut locals = Vec::new();
                         for _ in 0..local_decl_count {
                             let n = br.read_u32_leb128()?;
                             let ty = WasmValType::from_byte(br.read_byte()?)?;
-                            for _ in 0..n {
-                                locals.push(ty);
+                            total_locals = total_locals.checked_add(n as usize).ok_or_else(|| {
+                                WasmError::CompileError("function local count overflow".to_string())
+                            })?;
+                            if total_locals > MAX_WASM_LOCALS {
+                                return Err(WasmError::CompileError(format!(
+                                    "function local count {total_locals} exceeds maximum {MAX_WASM_LOCALS}"
+                                )));
+                            }
+                            if n > 0 {
+                                locals.push((n, ty));
                             }
                         }
                         let expr_bytes = br.read_bytes(br.remaining())?;
@@ -934,23 +1208,29 @@ impl WasmModule {
                             ));
                         }
                         defined_functions.push(DefinedFunction {
-                            type_index: defined_func_type_indices[i],
-                            locals,
-                            body: expr_bytes.to_vec(),
+                            type_index,
+                            locals: Rc::from(locals),
+                            body: Rc::from(expr_bytes),
                         });
                     }
                     ensure_section_consumed(&sec, id)?;
                 }
                 SectionId::Data => {
-                    let count = sec.read_u32_leb128()?;
+                    saw_data_section = true;
+                    let count = sec.read_vec_count(2, MAX_WASM_DATA_SEGMENTS, "data segment")?;
                     if let Some(expected) = expected_data_count {
-                        if expected != count {
+                        if (expected as usize) != count {
                             return Err(WasmError::CompileError(format!(
                                 "data section count ({count}) does not match datacount ({expected})"
                             )));
                         }
                     }
-                    let total_mems = imported_memory_count + defined_memories.len() as u32;
+                    let total_mems = total_count(
+                        imported_memory_count,
+                        defined_memories.len(),
+                        "memory",
+                        MAX_WASM_MEMORIES,
+                    )?;
                     for _ in 0..count {
                         let mode = sec.read_u32_leb128()?;
                         match mode {
@@ -1008,6 +1288,14 @@ impl WasmModule {
                 size,
                 custom_name,
             });
+        }
+
+        if let Some(expected) = expected_data_count {
+            if expected > 0 && !saw_data_section {
+                return Err(WasmError::CompileError(format!(
+                    "datacount ({expected}) declared but data section is missing"
+                )));
+            }
         }
 
         if defined_functions.len() != defined_func_type_indices.len() {
@@ -1084,6 +1372,38 @@ impl WasmModule {
     }
 }
 
+fn checked_inc(current: u32, max_count: usize, kind: &str) -> Result<u32, WasmError> {
+    let next = current.checked_add(1).ok_or_else(|| {
+        WasmError::CompileError(format!("{kind} count overflow"))
+    })?;
+    if (next as usize) > max_count {
+        return Err(WasmError::CompileError(format!(
+            "{kind} count {next} exceeds maximum {max_count}"
+        )));
+    }
+    Ok(next)
+}
+
+fn total_count(
+    imported: u32,
+    defined: usize,
+    kind: &str,
+    max_count: usize,
+) -> Result<u32, WasmError> {
+    let defined_u32 = u32::try_from(defined).map_err(|_| {
+        WasmError::CompileError(format!("defined {kind} count {defined} overflows u32"))
+    })?;
+    let total = imported.checked_add(defined_u32).ok_or_else(|| {
+        WasmError::CompileError(format!("total {kind} count overflow"))
+    })?;
+    if (total as usize) > max_count {
+        return Err(WasmError::CompileError(format!(
+            "total {kind} count {total} exceeds maximum {max_count}"
+        )));
+    }
+    Ok(total)
+}
+
 fn ensure_section_consumed(sec: &BinaryReader<'_>, id: SectionId) -> Result<(), WasmError> {
     if !sec.is_eof() {
         return Err(WasmError::CompileError(format!(
@@ -1110,7 +1430,10 @@ fn resolve_func_type<'a>(
             imported_funcs += 1;
         }
     }
-    let local_idx = (func_idx - imported_funcs) as usize;
+    let local_idx = func_idx
+        .checked_sub(imported_funcs)
+        .ok_or_else(|| WasmError::CompileError(format!("invalid function index {func_idx}")))?
+        as usize;
     let type_idx = *defined_func_type_indices.get(local_idx).ok_or_else(|| {
         WasmError::CompileError(format!("invalid function index {func_idx}"))
     })?;
@@ -1321,10 +1644,18 @@ impl WasmTable {
             }
         }
         let null_val = descriptor.element.null_value();
+        let initial = descriptor.initial as usize;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(initial).map_err(|_| {
+            WasmError::RangeError(format!(
+                "unable to allocate {initial} entries for WasmTable"
+            ))
+        })?;
+        entries.resize(initial, null_val);
         Ok(Self {
             element: descriptor.element,
             maximum: descriptor.maximum,
-            entries: vec![null_val; descriptor.initial as usize],
+            entries,
         })
     }
 
@@ -1398,6 +1729,9 @@ impl WasmTable {
                 )));
             }
         }
+        self.entries.try_reserve(delta as usize).map_err(|_| {
+            WasmError::RangeError("allocation failed during WebAssembly.Table.grow".to_string())
+        })?;
         self.entries.resize(new_len as usize, fill_val);
         Ok(prev)
     }
@@ -1591,10 +1925,18 @@ impl ImportObject {
 enum InstanceFunction {
     Imported(HostFunction),
     Defined {
-        signature: FuncType,
-        locals: Vec<WasmValType>,
-        body: Vec<u8>,
+        signature: Rc<FuncType>,
+        locals: Rc<[(u32, WasmValType)]>,
+        body: Rc<[u8]>,
     },
+}
+
+struct CallFrame {
+    sig: Rc<FuncType>,
+    locals: Vec<WasmValue>,
+    body: Rc<[u8]>,
+    ip: usize,
+    stack: Vec<WasmValue>,
 }
 
 impl InstanceFunction {
@@ -1750,10 +2092,34 @@ impl WasmInstance {
                 .cloned()
                 .ok_or_else(|| WasmError::CompileError("invalid function type index".to_string()))?;
             functions.push(InstanceFunction::Defined {
-                signature,
-                locals: def_fn.locals.clone(),
-                body: def_fn.body.clone(),
+                signature: Rc::new(signature),
+                locals: Rc::clone(&def_fn.locals),
+                body: Rc::clone(&def_fn.body),
             });
+        }
+
+        // Enforce aggregate defined table & memory budgets before allocating any resource.
+        let mut total_defined_table_elems: u64 = 0;
+        for def_tab in &module.defined_tables {
+            total_defined_table_elems = total_defined_table_elems
+                .checked_add(def_tab.limits.initial as u64)
+                .ok_or_else(|| WasmError::RangeError("aggregate table elements overflow".to_string()))?;
+            if total_defined_table_elems > MAX_INSTANCE_TABLE_ELEMENTS {
+                return Err(WasmError::RangeError(format!(
+                    "aggregate table initial elements {total_defined_table_elems} exceeds MAX_INSTANCE_TABLE_ELEMENTS ({MAX_INSTANCE_TABLE_ELEMENTS})"
+                )));
+            }
+        }
+        let mut total_defined_mem_pages: u64 = 0;
+        for def_mem in &module.defined_memories {
+            total_defined_mem_pages = total_defined_mem_pages
+                .checked_add(def_mem.limits.initial as u64)
+                .ok_or_else(|| WasmError::RangeError("aggregate memory pages overflow".to_string()))?;
+            if total_defined_mem_pages > MAX_INSTANCE_MEMORY_PAGES {
+                return Err(WasmError::RangeError(format!(
+                    "aggregate memory initial pages {total_defined_mem_pages} exceeds MAX_INSTANCE_MEMORY_PAGES ({MAX_INSTANCE_MEMORY_PAGES})"
+                )));
+            }
         }
 
         for def_tab in &module.defined_tables {
@@ -1814,9 +2180,30 @@ impl WasmInstance {
                     index: exp.index,
                     signature: module.func_type_for_index(exp.index)?.clone(),
                 },
-                ExternKind::Memory => ExportedValue::Memory(Rc::clone(&memories[exp.index as usize])),
-                ExternKind::Table => ExportedValue::Table(Rc::clone(&tables[exp.index as usize])),
-                ExternKind::Global => ExportedValue::Global(Rc::clone(&globals[exp.index as usize])),
+                ExternKind::Memory => ExportedValue::Memory(Rc::clone(
+                    memories.get(exp.index as usize).ok_or_else(|| {
+                        WasmError::CompileError(format!(
+                            "export '{}' references out-of-bounds memory index {}",
+                            exp.name, exp.index
+                        ))
+                    })?,
+                )),
+                ExternKind::Table => ExportedValue::Table(Rc::clone(
+                    tables.get(exp.index as usize).ok_or_else(|| {
+                        WasmError::CompileError(format!(
+                            "export '{}' references out-of-bounds table index {}",
+                            exp.name, exp.index
+                        ))
+                    })?,
+                )),
+                ExternKind::Global => ExportedValue::Global(Rc::clone(
+                    globals.get(exp.index as usize).ok_or_else(|| {
+                        WasmError::CompileError(format!(
+                            "export '{}' references out-of-bounds global index {}",
+                            exp.name, exp.index
+                        ))
+                    })?,
+                )),
             };
             exports.insert(exp.name.clone(), val);
         }
@@ -1897,15 +2284,31 @@ impl WasmInstance {
         func_idx: u32,
         args: &[WasmValue],
     ) -> Result<Vec<WasmValue>, WasmError> {
-        let func = self
-            .functions
-            .get(func_idx as usize)
-            .cloned()
-            .ok_or_else(|| {
-                WasmError::RuntimeError(format!("function index {func_idx} out of bounds"))
-            })?;
+        let mut remaining_steps = MAX_WASM_INSTRUCTIONS;
+        let mut active_locals: usize = 0;
+        let mut frames: Vec<CallFrame> = Vec::new();
 
-        let sig = func.signature().clone();
+        let initial = self.prepare_call(func_idx, args, &mut remaining_steps, &mut active_locals)?;
+        match initial {
+            PreparedCall::Done(results) => Ok(results),
+            PreparedCall::Frame(frame) => {
+                frames.push(frame);
+                self.run_frames(&mut frames, &mut remaining_steps, &mut active_locals)
+            }
+        }
+    }
+
+    fn prepare_call(
+        &self,
+        func_idx: u32,
+        args: &[WasmValue],
+        remaining_steps: &mut u64,
+        active_locals: &mut usize,
+    ) -> Result<PreparedCall, WasmError> {
+        let func = self.functions.get(func_idx as usize).ok_or_else(|| {
+            WasmError::RuntimeError(format!("function index {func_idx} out of bounds"))
+        })?;
+        let sig = func.signature();
         if args.len() != sig.params.len() {
             return Err(WasmError::TypeError(format!(
                 "expected {} arguments, got {}",
@@ -1923,244 +2326,372 @@ impl WasmInstance {
             }
         }
 
-        let results = match func {
-            InstanceFunction::Imported(hf) => (hf.callback)(args)?,
+        match func {
+            InstanceFunction::Imported(hf) => {
+                let step_cost = 1u64.saturating_add(args.len() as u64);
+                *remaining_steps = remaining_steps.checked_sub(step_cost).ok_or_else(|| {
+                    WasmError::RuntimeError("wasm trap: instruction budget exceeded".to_string())
+                })?;
+                let results = (hf.callback)(args)?;
+                validate_results(&results, &hf.signature)?;
+                Ok(PreparedCall::Done(results))
+            }
             InstanceFunction::Defined {
                 signature,
-                locals,
+                locals: declared_locals,
                 body,
-            } => self.exec_defined(&signature, &locals, &body, args)?,
-        };
+            } => {
+                let mut declared_count: usize = 0;
+                for &(n, _) in declared_locals.iter() {
+                    declared_count = declared_count.checked_add(n as usize).ok_or_else(|| {
+                        WasmError::RuntimeError("function local count overflow".to_string())
+                    })?;
+                    if declared_count > MAX_WASM_LOCALS {
+                        return Err(WasmError::RuntimeError(format!(
+                            "function local count {declared_count} exceeds maximum {MAX_WASM_LOCALS}"
+                        )));
+                    }
+                }
+                let frame_locals = args.len().checked_add(declared_count).ok_or_else(|| {
+                    WasmError::RuntimeError("frame local count overflow".to_string())
+                })?;
+                let next_active_locals =
+                    active_locals.checked_add(frame_locals).ok_or_else(|| {
+                        WasmError::RuntimeError("active local count overflow".to_string())
+                    })?;
+                if next_active_locals > MAX_WASM_ACTIVE_LOCALS {
+                    return Err(WasmError::RuntimeError(
+                        "wasm trap: local memory budget exhausted".to_string(),
+                    ));
+                }
 
-        if results.len() != sig.results.len() {
+                // Charge instruction budget for frame setup & zero-initialization BEFORE allocating.
+                let step_cost = 1u64.saturating_add(frame_locals as u64);
+                *remaining_steps = remaining_steps.checked_sub(step_cost).ok_or_else(|| {
+                    WasmError::RuntimeError("wasm trap: instruction budget exceeded".to_string())
+                })?;
+
+                let mut locals = Vec::new();
+                locals.try_reserve_exact(frame_locals).map_err(|_| {
+                    WasmError::RuntimeError("unable to allocate function locals".to_string())
+                })?;
+                locals.extend_from_slice(args);
+                for &(n, ty) in declared_locals.iter() {
+                    let new_len = locals.len() + n as usize;
+                    locals.resize(new_len, WasmValue::default_for(ty));
+                }
+                *active_locals = next_active_locals;
+
+                Ok(PreparedCall::Frame(CallFrame {
+                    sig: Rc::clone(signature),
+                    locals,
+                    body: Rc::clone(body),
+                    ip: 0,
+                    stack: Vec::new(),
+                }))
+            }
+        }
+    }
+
+    fn run_frames(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        remaining_steps: &mut u64,
+        active_locals: &mut usize,
+    ) -> Result<Vec<WasmValue>, WasmError> {
+        loop {
+            let Some(frame) = frames.last_mut() else {
+                return Err(WasmError::RuntimeError("empty call stack".to_string()));
+            };
+
+            let mut reader = BinaryReader {
+                bytes: &frame.body,
+                pos: frame.ip,
+            };
+            let mut next_call: Option<u32> = None;
+
+            while !reader.is_eof() {
+                if *remaining_steps == 0 {
+                    return Err(WasmError::RuntimeError(
+                        "wasm trap: instruction budget exceeded".to_string(),
+                    ));
+                }
+                *remaining_steps -= 1;
+
+                let op = reader.read_byte()?;
+                match op {
+                    0x00 => {
+                        return Err(WasmError::RuntimeError("wasm trap: unreachable".to_string()));
+                    }
+                    0x01 => {} // nop
+                    0x0B | 0x0F => break, // end / return
+                    0x10 => {
+                        // call funcidx
+                        let callee = reader.read_u32_leb128()?;
+                        frame.ip = reader.pos;
+                        next_call = Some(callee);
+                        break;
+                    }
+                    0x1A => {
+                        // drop
+                        frame.stack.pop().ok_or_else(|| {
+                            WasmError::RuntimeError("operand stack underflow on drop".to_string())
+                        })?;
+                    }
+                    0x20 => {
+                        // local.get
+                        let idx = reader.read_u32_leb128()? as usize;
+                        let v = *frame.locals.get(idx).ok_or_else(|| {
+                            WasmError::RuntimeError(format!("local.get index {idx} out of bounds"))
+                        })?;
+                        push_stack(&mut frame.stack, v)?;
+                    }
+                    0x21 => {
+                        // local.set
+                        let idx = reader.read_u32_leb128()? as usize;
+                        let v = frame.stack.pop().ok_or_else(|| {
+                            WasmError::RuntimeError(
+                                "operand stack underflow on local.set".to_string(),
+                            )
+                        })?;
+                        let slot = frame.locals.get_mut(idx).ok_or_else(|| {
+                            WasmError::RuntimeError(format!("local.set index {idx} out of bounds"))
+                        })?;
+                        *slot = v;
+                    }
+                    0x22 => {
+                        // local.tee
+                        let idx = reader.read_u32_leb128()? as usize;
+                        let v = *frame.stack.last().ok_or_else(|| {
+                            WasmError::RuntimeError(
+                                "operand stack underflow on local.tee".to_string(),
+                            )
+                        })?;
+                        let slot = frame.locals.get_mut(idx).ok_or_else(|| {
+                            WasmError::RuntimeError(format!("local.tee index {idx} out of bounds"))
+                        })?;
+                        *slot = v;
+                    }
+                    0x23 => {
+                        // global.get
+                        let idx = reader.read_u32_leb128()? as usize;
+                        let g = self.globals.get(idx).ok_or_else(|| {
+                            WasmError::RuntimeError(format!("global.get index {idx} out of bounds"))
+                        })?;
+                        push_stack(&mut frame.stack, g.borrow().value())?;
+                    }
+                    0x24 => {
+                        // global.set
+                        let idx = reader.read_u32_leb128()? as usize;
+                        let v = frame.stack.pop().ok_or_else(|| {
+                            WasmError::RuntimeError(
+                                "operand stack underflow on global.set".to_string(),
+                            )
+                        })?;
+                        let g = self.globals.get(idx).ok_or_else(|| {
+                            WasmError::RuntimeError(format!("global.set index {idx} out of bounds"))
+                        })?;
+                        g.borrow_mut().set_value(v)?;
+                    }
+                    0x28 => {
+                        // i32.load
+                        let _align = reader.read_u32_leb128()?;
+                        let offset = reader.read_u32_leb128()? as usize;
+                        let base = pop_i32(&mut frame.stack)? as u32 as usize;
+                        let addr = base.checked_add(offset).ok_or_else(|| {
+                            WasmError::RuntimeError("i32.load address overflow".to_string())
+                        })?;
+                        let mem = self.memories.first().ok_or_else(|| {
+                            WasmError::RuntimeError("i32.load without linear memory".to_string())
+                        })?;
+                        let val = mem.borrow().read_u32_le(addr)? as i32;
+                        push_stack(&mut frame.stack, WasmValue::I32(val))?;
+                    }
+                    0x36 => {
+                        // i32.store
+                        let _align = reader.read_u32_leb128()?;
+                        let offset = reader.read_u32_leb128()? as usize;
+                        let val = pop_i32(&mut frame.stack)? as u32;
+                        let base = pop_i32(&mut frame.stack)? as u32 as usize;
+                        let addr = base.checked_add(offset).ok_or_else(|| {
+                            WasmError::RuntimeError("i32.store address overflow".to_string())
+                        })?;
+                        let mem = self.memories.first().ok_or_else(|| {
+                            WasmError::RuntimeError("i32.store without linear memory".to_string())
+                        })?;
+                        mem.borrow_mut().write_u32_le(addr, val)?;
+                    }
+                    0x41 => {
+                        push_stack(&mut frame.stack, WasmValue::I32(reader.read_i32_leb128()?))?
+                    }
+                    0x42 => {
+                        push_stack(&mut frame.stack, WasmValue::I64(reader.read_i64_leb128()?))?
+                    }
+                    0x43 => push_stack(&mut frame.stack, WasmValue::F32(reader.read_f32_le()?))?,
+                    0x44 => push_stack(&mut frame.stack, WasmValue::F64(reader.read_f64_le()?))?,
+                    0x6A => {
+                        let b = pop_i32(&mut frame.stack)?;
+                        let a = pop_i32(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I32(a.wrapping_add(b)))?;
+                    }
+                    0x6B => {
+                        let b = pop_i32(&mut frame.stack)?;
+                        let a = pop_i32(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I32(a.wrapping_sub(b)))?;
+                    }
+                    0x6C => {
+                        let b = pop_i32(&mut frame.stack)?;
+                        let a = pop_i32(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I32(a.wrapping_mul(b)))?;
+                    }
+                    0x6D => {
+                        let b = pop_i32(&mut frame.stack)?;
+                        let a = pop_i32(&mut frame.stack)?;
+                        if b == 0 {
+                            return Err(WasmError::RuntimeError(
+                                "wasm trap: integer divide by zero".to_string(),
+                            ));
+                        }
+                        if a == i32::MIN && b == -1 {
+                            return Err(WasmError::RuntimeError(
+                                "wasm trap: integer overflow".to_string(),
+                            ));
+                        }
+                        push_stack(&mut frame.stack, WasmValue::I32(a / b))?;
+                    }
+                    0x71 => {
+                        let b = pop_i32(&mut frame.stack)?;
+                        let a = pop_i32(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I32(a & b))?;
+                    }
+                    0x72 => {
+                        let b = pop_i32(&mut frame.stack)?;
+                        let a = pop_i32(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I32(a | b))?;
+                    }
+                    0x73 => {
+                        let b = pop_i32(&mut frame.stack)?;
+                        let a = pop_i32(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I32(a ^ b))?;
+                    }
+                    0x7C => {
+                        let b = pop_i64(&mut frame.stack)?;
+                        let a = pop_i64(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I64(a.wrapping_add(b)))?;
+                    }
+                    0x7D => {
+                        let b = pop_i64(&mut frame.stack)?;
+                        let a = pop_i64(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I64(a.wrapping_sub(b)))?;
+                    }
+                    0x7E => {
+                        let b = pop_i64(&mut frame.stack)?;
+                        let a = pop_i64(&mut frame.stack)?;
+                        push_stack(&mut frame.stack, WasmValue::I64(a.wrapping_mul(b)))?;
+                    }
+                    other => {
+                        return Err(WasmError::RuntimeError(format!(
+                            "unsupported wasm opcode 0x{other:02X}"
+                        )));
+                    }
+                }
+            }
+
+            if let Some(callee) = next_call {
+                let n_params = self
+                    .functions
+                    .get(callee as usize)
+                    .ok_or_else(|| {
+                        WasmError::RuntimeError(format!("call to invalid function {callee}"))
+                    })?
+                    .signature()
+                    .params
+                    .len();
+                if frame.stack.len() < n_params {
+                    return Err(WasmError::RuntimeError(
+                        "operand stack underflow on call".to_string(),
+                    ));
+                }
+                let split_at = frame.stack.len() - n_params;
+                let call_args: Vec<WasmValue> = frame.stack.drain(split_at..).collect();
+                if frames.len() >= MAX_WASM_CALL_DEPTH {
+                    return Err(WasmError::RuntimeError(
+                        "wasm trap: call stack exhausted".to_string(),
+                    ));
+                }
+                match self.prepare_call(callee, &call_args, remaining_steps, active_locals)? {
+                    PreparedCall::Done(results) => {
+                        if let Some(caller) = frames.last_mut() {
+                            for v in results {
+                                push_stack(&mut caller.stack, v)?;
+                            }
+                        }
+                    }
+                    PreparedCall::Frame(new_frame) => {
+                        frames.push(new_frame);
+                    }
+                }
+                continue;
+            }
+
+            // Frame returned.
+            let mut finished = frames.pop().ok_or_else(|| {
+                WasmError::RuntimeError("empty call stack on return".to_string())
+            })?;
+            *active_locals = active_locals.saturating_sub(finished.locals.len());
+            let n_res = finished.sig.results.len();
+            if finished.stack.len() < n_res {
+                return Err(WasmError::RuntimeError(
+                    "function exited with insufficient values on stack".to_string(),
+                ));
+            }
+            let split_at = finished.stack.len() - n_res;
+            let results: Vec<WasmValue> = finished.stack.drain(split_at..).collect();
+            validate_results(&results, &finished.sig)?;
+            if let Some(caller) = frames.last_mut() {
+                for v in results {
+                    push_stack(&mut caller.stack, v)?;
+                }
+            } else {
+                return Ok(results);
+            }
+        }
+    }
+}
+
+enum PreparedCall {
+    Done(Vec<WasmValue>),
+    Frame(CallFrame),
+}
+
+fn validate_results(results: &[WasmValue], sig: &FuncType) -> Result<(), WasmError> {
+    if results.len() != sig.results.len() {
+        return Err(WasmError::RuntimeError(format!(
+            "function returned {} values, expected {}",
+            results.len(),
+            sig.results.len()
+        )));
+    }
+    for (res, expected) in results.iter().zip(sig.results.iter()) {
+        if res.val_type() != *expected {
             return Err(WasmError::RuntimeError(format!(
-                "function returned {} values, expected {}",
-                results.len(),
-                sig.results.len()
+                "function return type mismatch: expected {:?}, got {:?}",
+                expected,
+                res.val_type()
             )));
         }
-        for (res, expected) in results.iter().zip(sig.results.iter()) {
-            if res.val_type() != *expected {
-                return Err(WasmError::RuntimeError(format!(
-                    "function return type mismatch: expected {:?}, got {:?}",
-                    expected,
-                    res.val_type()
-                )));
-            }
-        }
-        Ok(results)
     }
+    Ok(())
+}
 
-    fn exec_defined(
-        &mut self,
-        sig: &FuncType,
-        declared_locals: &[WasmValType],
-        body: &[u8],
-        args: &[WasmValue],
-    ) -> Result<Vec<WasmValue>, WasmError> {
-        let mut locals = Vec::with_capacity(args.len() + declared_locals.len());
-        locals.extend_from_slice(args);
-        for &ty in declared_locals {
-            locals.push(WasmValue::default_for(ty));
-        }
-
-        let mut stack: Vec<WasmValue> = Vec::new();
-        let mut reader = BinaryReader::new(body);
-
-        while !reader.is_eof() {
-            let op = reader.read_byte()?;
-            match op {
-                0x00 => {
-                    return Err(WasmError::RuntimeError("wasm trap: unreachable".to_string()));
-                }
-                0x01 => {} // nop
-                0x0B | 0x0F => break, // end / return
-                0x10 => {
-                    // call funcidx
-                    let callee = reader.read_u32_leb128()?;
-                    let callee_sig = self
-                        .functions
-                        .get(callee as usize)
-                        .ok_or_else(|| {
-                            WasmError::RuntimeError(format!("call to invalid function {callee}"))
-                        })?
-                        .signature()
-                        .clone();
-                    let n_params = callee_sig.params.len();
-                    if stack.len() < n_params {
-                        return Err(WasmError::RuntimeError(
-                            "operand stack underflow on call".to_string(),
-                        ));
-                    }
-                    let split_at = stack.len() - n_params;
-                    let call_args: Vec<WasmValue> = stack.drain(split_at..).collect();
-                    let ret = self.call_func_index(callee, &call_args)?;
-                    stack.extend(ret);
-                }
-                0x1A => {
-                    // drop
-                    stack.pop().ok_or_else(|| {
-                        WasmError::RuntimeError("operand stack underflow on drop".to_string())
-                    })?;
-                }
-                0x20 => {
-                    // local.get
-                    let idx = reader.read_u32_leb128()? as usize;
-                    let v = *locals.get(idx).ok_or_else(|| {
-                        WasmError::RuntimeError(format!("local.get index {idx} out of bounds"))
-                    })?;
-                    stack.push(v);
-                }
-                0x21 => {
-                    // local.set
-                    let idx = reader.read_u32_leb128()? as usize;
-                    let v = stack.pop().ok_or_else(|| {
-                        WasmError::RuntimeError("operand stack underflow on local.set".to_string())
-                    })?;
-                    let slot = locals.get_mut(idx).ok_or_else(|| {
-                        WasmError::RuntimeError(format!("local.set index {idx} out of bounds"))
-                    })?;
-                    *slot = v;
-                }
-                0x22 => {
-                    // local.tee
-                    let idx = reader.read_u32_leb128()? as usize;
-                    let v = *stack.last().ok_or_else(|| {
-                        WasmError::RuntimeError("operand stack underflow on local.tee".to_string())
-                    })?;
-                    let slot = locals.get_mut(idx).ok_or_else(|| {
-                        WasmError::RuntimeError(format!("local.tee index {idx} out of bounds"))
-                    })?;
-                    *slot = v;
-                }
-                0x23 => {
-                    // global.get
-                    let idx = reader.read_u32_leb128()? as usize;
-                    let g = self.globals.get(idx).ok_or_else(|| {
-                        WasmError::RuntimeError(format!("global.get index {idx} out of bounds"))
-                    })?;
-                    stack.push(g.borrow().value());
-                }
-                0x24 => {
-                    // global.set
-                    let idx = reader.read_u32_leb128()? as usize;
-                    let v = stack.pop().ok_or_else(|| {
-                        WasmError::RuntimeError("operand stack underflow on global.set".to_string())
-                    })?;
-                    let g = self.globals.get(idx).ok_or_else(|| {
-                        WasmError::RuntimeError(format!("global.set index {idx} out of bounds"))
-                    })?;
-                    g.borrow_mut().set_value(v)?;
-                }
-                0x28 => {
-                    // i32.load
-                    let _align = reader.read_u32_leb128()?;
-                    let offset = reader.read_u32_leb128()? as usize;
-                    let base = pop_i32(&mut stack)? as u32 as usize;
-                    let addr = base.checked_add(offset).ok_or_else(|| {
-                        WasmError::RuntimeError("i32.load address overflow".to_string())
-                    })?;
-                    let mem = self.memories.first().ok_or_else(|| {
-                        WasmError::RuntimeError("i32.load without linear memory".to_string())
-                    })?;
-                    let val = mem.borrow().read_u32_le(addr)? as i32;
-                    stack.push(WasmValue::I32(val));
-                }
-                0x36 => {
-                    // i32.store
-                    let _align = reader.read_u32_leb128()?;
-                    let offset = reader.read_u32_leb128()? as usize;
-                    let val = pop_i32(&mut stack)? as u32;
-                    let base = pop_i32(&mut stack)? as u32 as usize;
-                    let addr = base.checked_add(offset).ok_or_else(|| {
-                        WasmError::RuntimeError("i32.store address overflow".to_string())
-                    })?;
-                    let mem = self.memories.first().ok_or_else(|| {
-                        WasmError::RuntimeError("i32.store without linear memory".to_string())
-                    })?;
-                    mem.borrow_mut().write_u32_le(addr, val)?;
-                }
-                0x41 => stack.push(WasmValue::I32(reader.read_i32_leb128()?)),
-                0x42 => stack.push(WasmValue::I64(reader.read_i64_leb128()?)),
-                0x43 => stack.push(WasmValue::F32(reader.read_f32_le()?)),
-                0x44 => stack.push(WasmValue::F64(reader.read_f64_le()?)),
-                0x6A => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    stack.push(WasmValue::I32(a.wrapping_add(b)));
-                }
-                0x6B => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    stack.push(WasmValue::I32(a.wrapping_sub(b)));
-                }
-                0x6C => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    stack.push(WasmValue::I32(a.wrapping_mul(b)));
-                }
-                0x6D => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    if b == 0 {
-                        return Err(WasmError::RuntimeError(
-                            "wasm trap: integer divide by zero".to_string(),
-                        ));
-                    }
-                    if a == i32::MIN && b == -1 {
-                        return Err(WasmError::RuntimeError(
-                            "wasm trap: integer overflow".to_string(),
-                        ));
-                    }
-                    stack.push(WasmValue::I32(a / b));
-                }
-                0x71 => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    stack.push(WasmValue::I32(a & b));
-                }
-                0x72 => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    stack.push(WasmValue::I32(a | b));
-                }
-                0x73 => {
-                    let b = pop_i32(&mut stack)?;
-                    let a = pop_i32(&mut stack)?;
-                    stack.push(WasmValue::I32(a ^ b));
-                }
-                0x7C => {
-                    let b = pop_i64(&mut stack)?;
-                    let a = pop_i64(&mut stack)?;
-                    stack.push(WasmValue::I64(a.wrapping_add(b)));
-                }
-                0x7D => {
-                    let b = pop_i64(&mut stack)?;
-                    let a = pop_i64(&mut stack)?;
-                    stack.push(WasmValue::I64(a.wrapping_sub(b)));
-                }
-                0x7E => {
-                    let b = pop_i64(&mut stack)?;
-                    let a = pop_i64(&mut stack)?;
-                    stack.push(WasmValue::I64(a.wrapping_mul(b)));
-                }
-                other => {
-                    return Err(WasmError::RuntimeError(format!(
-                        "unsupported wasm opcode 0x{other:02X}"
-                    )));
-                }
-            }
-        }
-
-        let n_res = sig.results.len();
-        if stack.len() < n_res {
-            return Err(WasmError::RuntimeError(
-                "function exited with insufficient values on stack".to_string(),
-            ));
-        }
-        let split_at = stack.len() - n_res;
-        Ok(stack.drain(split_at..).collect())
+fn push_stack(stack: &mut Vec<WasmValue>, value: WasmValue) -> Result<(), WasmError> {
+    if stack.len() >= MAX_WASM_OPERAND_STACK {
+        return Err(WasmError::RuntimeError(
+            "wasm trap: operand stack exhausted".to_string(),
+        ));
     }
+    stack.push(value);
+    Ok(())
 }
 
 fn eval_init_expr(
@@ -2277,8 +2808,14 @@ impl WebAssembly {
                 "WebAssembly.instantiateStreaming requires MIME type 'application/wasm', got '{mime_type}'"
             )));
         }
-        let total_len: usize = chunks.iter().map(|c| c.len()).sum();
-        let mut assembled = Vec::with_capacity(total_len);
+        let total_len: usize = chunks
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.len()))
+            .ok_or_else(|| WasmError::RangeError("streaming wasm size overflow".to_string()))?;
+        let mut assembled = Vec::new();
+        assembled.try_reserve_exact(total_len).map_err(|_| {
+            WasmError::RangeError("unable to allocate streaming wasm buffer".to_string())
+        })?;
         for chunk in chunks {
             assembled.extend_from_slice(chunk);
         }
@@ -2599,7 +3136,9 @@ impl Atomics {
             return Ok(WaitTicket::NotEqual);
         }
         let id = inner.next_waiter_id;
-        inner.next_waiter_id += 1;
+        inner.next_waiter_id = id.checked_add(1).ok_or_else(|| {
+            WasmError::RangeError("Atomics waiter ID overflow".to_string())
+        })?;
         inner.wait_queues.entry(off).or_default().push_back(id);
         inner.waiter_states.insert(id, WaiterStatus::Waiting);
         Ok(WaitTicket::Waiting(id))
@@ -2698,6 +3237,7 @@ impl Atomics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     // -- Helpers for building spec-compliant minimal .wasm binaries --
 

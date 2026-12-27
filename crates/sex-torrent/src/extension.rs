@@ -21,6 +21,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::bencode::{self, dict, Item};
+use crate::merkle::ct_eq;
 use crate::peer::PeerKey;
 use crate::{InfoHashes, Ip, Millis, PeerAddr};
 
@@ -38,6 +39,8 @@ pub const OURS: [(&str, u8); 4] = [("ut_metadata", UT_METADATA), ("ut_pex", UT_P
 const MAX_M_ENTRIES: usize = 64;
 const MAX_NAME: usize = 64;
 const MAX_CLIENT: usize = 128;
+const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
+const MAX_PEX_BYTES: usize = 64 * 1024;
 
 /// The BEP 10 extended handshake.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -97,14 +100,18 @@ impl ExtHandshake {
     /// Decodes tolerantly: unknown keys and badly typed values are ignored, but the
     /// payload must be a dictionary.
     pub fn decode(payload: &[u8]) -> Option<ExtHandshake> {
+        if payload.len() > MAX_HANDSHAKE_BYTES { return None; }
         let v = bencode::decode(payload).ok()?;
         v.dict()?;
         let mut h = ExtHandshake::default();
         if let Some(m) = v.get(b"m").and_then(|m| m.dict()) {
             for (k, val) in m.iter().take(MAX_M_ENTRIES) {
                 let (Ok(name), Some(id)) = (core::str::from_utf8(k), val.int()) else { continue };
-                if name.len() > MAX_NAME || !(0..=255).contains(&id) { continue; }
-                h.m.push((String::from(name), id as u8));
+                if name.is_empty() || name.len() > MAX_NAME || !(0..=255).contains(&id) { continue; }
+                // First entry wins, matching bencode::Value::get and ExtHandshake::id_of.
+                if !h.m.iter().any(|(n, _)| n == name) {
+                    h.m.push((String::from(name), id as u8));
+                }
             }
         }
         h.client = v.get(b"v").and_then(|x| x.bytes()).map(|b| String::from_utf8_lossy(&b[..b.len().min(MAX_CLIENT)]).into_owned());
@@ -148,6 +155,19 @@ impl RemoteExt {
 pub const METADATA_PIECE: u32 = 16 * 1024;
 /// We refuse info dictionaries larger than this.
 pub const MAX_METADATA: u32 = 64 << 20;
+/// Maximum number of metadata pieces for an info dictionary of at most [`MAX_METADATA`] bytes.
+const MAX_METADATA_PIECES: u32 = MAX_METADATA.div_ceil(METADATA_PIECE);
+/// Maximum wire size of a single `ut_metadata` message (header dict + one piece).
+const MAX_METADATA_MSG_BYTES: usize = METADATA_PIECE as usize + 4096;
+
+/// Expected byte length of `piece` for an info dictionary of `total_size` bytes.
+fn metadata_piece_len(total_size: u32, piece: u32) -> Option<usize> {
+    if total_size == 0 || total_size > MAX_METADATA { return None; }
+    let start = piece.checked_mul(METADATA_PIECE)?;
+    let remaining = total_size.checked_sub(start)?;
+    if remaining == 0 { return None; }
+    Some(remaining.min(METADATA_PIECE) as usize)
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MetadataMsg {
@@ -169,17 +189,25 @@ impl MetadataMsg {
         }
     }
     pub fn decode(payload: &[u8]) -> Option<MetadataMsg> {
+        if payload.len() > MAX_METADATA_MSG_BYTES { return None; }
         let (v, used) = bencode::decode_prefix(payload).ok()?;
-        let piece = v.get(b"piece")?.int().filter(|p| (0..=(MAX_METADATA / METADATA_PIECE) as i64).contains(p))? as u32;
+        let piece = v.get(b"piece")?.int().filter(|p| (0..MAX_METADATA_PIECES as i64).contains(p))? as u32;
         match v.get(b"msg_type")?.int()? {
-            0 => Some(MetadataMsg::Request(piece)),
+            0 => {
+                if used != payload.len() { return None; }
+                Some(MetadataMsg::Request(piece))
+            }
             1 => {
                 let total = v.get(b"total_size")?.int().filter(|s| *s > 0 && *s <= MAX_METADATA as i64)? as u32;
+                let expected = metadata_piece_len(total, piece)?;
                 let data = payload.get(used..)?;
-                if data.len() > METADATA_PIECE as usize { return None; }
+                if data.len() != expected { return None; }
                 Some(MetadataMsg::Data { piece, total_size: total, data: data.to_vec() })
             }
-            2 => Some(MetadataMsg::Reject(piece)),
+            2 => {
+                if used != payload.len() { return None; }
+                Some(MetadataMsg::Reject(piece))
+            }
             _ => None,
         }
     }
@@ -187,17 +215,20 @@ impl MetadataMsg {
 
 /// The answer to a metadata request when we have the info dictionary.
 pub fn metadata_piece(info: &[u8], piece: u32) -> MetadataMsg {
-    let start = piece as usize * METADATA_PIECE as usize;
-    match info.get(start..(start + METADATA_PIECE as usize).min(info.len())) {
-        Some(d) if !d.is_empty() => MetadataMsg::Data { piece, total_size: info.len() as u32, data: d.to_vec() },
+    let Ok(total_size) = u32::try_from(info.len()) else { return MetadataMsg::Reject(piece) };
+    if metadata_piece_len(total_size, piece).is_none() { return MetadataMsg::Reject(piece); }
+    let Some(start) = (piece as usize).checked_mul(METADATA_PIECE as usize) else { return MetadataMsg::Reject(piece) };
+    let end = start.saturating_add(METADATA_PIECE as usize).min(info.len());
+    match info.get(start..end) {
+        Some(d) if !d.is_empty() => MetadataMsg::Data { piece, total_size, data: d.to_vec() },
         _ => MetadataMsg::Reject(piece),
     }
 }
 
 /// Checks an info dictionary against every hash the torrent is named by.
 pub fn verify_info(hashes: &InfoHashes, info: &[u8]) -> bool {
-    let v1 = hashes.v1().map(|h| Sha1::digest(info).as_slice() == h.0);
-    let v2 = hashes.v2().map(|h| Sha256::digest(info).as_slice() == h.0);
+    let v1 = hashes.v1().map(|h| ct_eq(Sha1::digest(info).as_slice(), &h.0));
+    let v2 = hashes.v2().map(|h| ct_eq(Sha256::digest(info).as_slice(), &h.0));
     v1.unwrap_or(true) && v2.unwrap_or(true) && (v1.is_some() || v2.is_some())
 }
 
@@ -228,22 +259,30 @@ impl MetadataAssembler {
     pub fn set_size(&mut self, size: u32) -> bool {
         if self.size != 0 { return self.size == size; }
         if size == 0 || size > MAX_METADATA { return false; }
-        self.size = size;
         let n = size.div_ceil(METADATA_PIECE) as usize;
-        self.pieces = alloc::vec![None; n];
-        self.requested = alloc::vec![None; n];
+        if n == 0 || n > MAX_METADATA_PIECES as usize { return false; }
+        let mut pieces = Vec::new();
+        let mut requested = Vec::new();
+        if pieces.try_reserve_exact(n).is_err() || requested.try_reserve_exact(n).is_err() {
+            return false;
+        }
+        pieces.resize(n, None);
+        requested.resize(n, None);
+        self.size = size;
+        self.pieces = pieces;
+        self.requested = requested;
         true
     }
-    fn piece_len(&self, p: u32) -> usize { (self.size - p * METADATA_PIECE).min(METADATA_PIECE) as usize }
+    fn piece_len(&self, p: u32) -> Option<usize> { metadata_piece_len(self.size, p) }
     /// The next piece to ask `peer` for: a missing one not requested, or requested from
     /// someone else longer than `timeout` ago.
     pub fn next_request(&mut self, peer: PeerKey, now: Millis, timeout: Millis) -> Option<u32> {
-        let i = (0..self.pieces.len()).find(|&i| self.pieces[i].is_none() && match self.requested[i] {
+        let i = (0..self.pieces.len()).find(|&i| self.pieces[i].is_none() && match self.requested.get(i).copied().flatten() {
             None => true,
             Some((p, at)) => p != peer && now.saturating_sub(at) > timeout,
         })?;
-        self.requested[i] = Some((peer, now));
-        Some(i as u32)
+        *self.requested.get_mut(i)? = Some((peer, now));
+        u32::try_from(i).ok()
     }
     /// How many pieces are requested from `peer` right now.
     pub fn outstanding(&self, peer: PeerKey) -> usize {
@@ -256,14 +295,44 @@ impl MetadataAssembler {
         for r in self.requested.iter_mut() { if r.is_some_and(|(k, _)| k == peer) { *r = None; } }
     }
     pub fn on_data(&mut self, peer: PeerKey, piece: u32, total_size: u32, data: &[u8]) -> MetadataProgress {
-        if self.size == 0 { self.set_size(total_size); }
-        if total_size != self.size || piece as usize >= self.pieces.len() || data.len() != self.piece_len(piece) { return MetadataProgress::Incomplete; }
+        // Validate piece bounds and payload length before committing self.size or allocating.
+        let Some(expected) = metadata_piece_len(total_size, piece) else { return MetadataProgress::Incomplete; };
+        if data.len() != expected { return MetadataProgress::Incomplete; }
+        if self.size == 0 && !self.set_size(total_size) { return MetadataProgress::Incomplete; }
+        if total_size != self.size || piece as usize >= self.pieces.len() || self.piece_len(piece) != Some(data.len()) {
+            return MetadataProgress::Incomplete;
+        }
         let slot = &mut self.pieces[piece as usize];
         if slot.is_none() { *slot = Some((data.to_vec(), peer)); }
         if self.pieces.iter().any(|p| p.is_none()) { return MetadataProgress::Incomplete; }
-        let mut info = Vec::with_capacity(self.size as usize);
+        let total = self.size as usize;
+        if total == 0 || total > MAX_METADATA as usize {
+            *self = MetadataAssembler::new(self.hashes);
+            return MetadataProgress::Failed(Vec::new());
+        }
+        let mut sum = 0usize;
         let mut who = Vec::new();
-        for (d, k) in self.pieces.iter().flatten() { info.extend_from_slice(d); if !who.contains(k) { who.push(*k); } }
+        let mut seen = BTreeSet::new();
+        for (d, k) in self.pieces.iter().flatten() {
+            match sum.checked_add(d.len()) {
+                Some(s) if s <= MAX_METADATA as usize => sum = s,
+                _ => {
+                    *self = MetadataAssembler::new(self.hashes);
+                    return MetadataProgress::Failed(who);
+                }
+            }
+            if seen.insert(*k) { who.push(*k); }
+        }
+        if sum != total {
+            *self = MetadataAssembler::new(self.hashes);
+            return MetadataProgress::Failed(who);
+        }
+        let mut info = Vec::new();
+        if info.try_reserve_exact(total).is_err() {
+            *self = MetadataAssembler::new(self.hashes);
+            return MetadataProgress::Failed(who);
+        }
+        for (d, _) in core::mem::take(&mut self.pieces).into_iter().flatten() { info.extend_from_slice(&d); }
         if verify_info(&self.hashes, &info) { return MetadataProgress::Done(info); }
         *self = MetadataAssembler::new(self.hashes);
         MetadataProgress::Failed(who)
@@ -302,6 +371,7 @@ impl PexMsg {
     }
     /// Decodes tolerantly (missing keys are empty lists), keeping at most 200 of each.
     pub fn decode(payload: &[u8]) -> Option<PexMsg> {
+        if payload.len() > MAX_PEX_BYTES { return None; }
         let v = bencode::decode(payload).ok()?;
         v.dict()?;
         let list = |key: &[u8], six: bool| -> Vec<PeerAddr> {
@@ -309,7 +379,7 @@ impl PexMsg {
             let b = v.get(key).and_then(|x| x.bytes()).unwrap_or(&[]);
             PeerAddr::parse_compact(&b[..b.len().min(PEX_MAX_IN * n)], six)
         };
-        let flags = |key: &[u8]| v.get(key).and_then(|x| x.bytes()).unwrap_or(&[]).to_vec();
+        let flags = |key: &[u8]| v.get(key).and_then(|x| x.bytes()).unwrap_or(&[]);
         let mut m = PexMsg::default();
         for (key, fkey, six) in [(&b"added"[..], &b"added.f"[..], false), (b"added6", b"added6.f", true)] {
             let f = flags(fkey);
@@ -350,7 +420,12 @@ pub fn encode_donthave(piece: u32) -> [u8; 4] { piece.to_be_bytes() }
 pub fn decode_donthave(payload: &[u8]) -> Option<u32> { Some(u32::from_be_bytes(payload.try_into().ok()?)) }
 /// `upload_only` message (libtorrent's form of BEP 21): one byte, nonzero = upload only.
 pub fn encode_upload_only(yes: bool) -> [u8; 1] { [yes as u8] }
-pub fn decode_upload_only(payload: &[u8]) -> Option<bool> { payload.first().map(|b| *b != 0) }
+pub fn decode_upload_only(payload: &[u8]) -> Option<bool> {
+    match payload {
+        [b] => Some(*b != 0),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {

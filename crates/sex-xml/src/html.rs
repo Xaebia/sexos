@@ -48,29 +48,35 @@ impl Walk {
         }
     }
     fn node(&mut self, n: &Node) {
-        let name = crate::local(&n.name).to_ascii_lowercase();
-        let name = name.as_str();
-        if SKIP.contains(&name) { return; }
-        let kind = match name {
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some(Kind::Heading(name.as_bytes()[1] - b'0')),
-            "li" => Some(Kind::Item),
-            "blockquote" => Some(Kind::Quote),
-            "pre" => Some(Kind::Pre),
-            _ if BLOCK.contains(&name) => Some(Kind::Para),
-            _ => None,
+        let name = crate::local(&n.name);
+        if SKIP.iter().any(|s| s.eq_ignore_ascii_case(name)) { return; }
+        let kind = if name.len() == 2
+            && matches!(name.as_bytes()[0], b'h' | b'H')
+            && (b'1'..=b'6').contains(&name.as_bytes()[1])
+        {
+            Some(Kind::Heading(name.as_bytes()[1] - b'0'))
+        } else if name.eq_ignore_ascii_case("li") {
+            Some(Kind::Item)
+        } else if name.eq_ignore_ascii_case("blockquote") {
+            Some(Kind::Quote)
+        } else if name.eq_ignore_ascii_case("pre") {
+            Some(Kind::Pre)
+        } else if BLOCK.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            Some(Kind::Para)
+        } else {
+            None
         };
-        match name {
-            "br" => { self.flush(); return; }
-            "img" | "image" => {
-                if let Some(alt) = n.attr("alt").filter(|a| !a.trim().is_empty()) {
-                    self.space = true;
-                    self.text("[");
-                    self.cur.push_str(alt.trim());
-                    self.cur.push(']');
-                }
-                return;
+        if name.eq_ignore_ascii_case("br") {
+            self.flush();
+            return;
+        } else if name.eq_ignore_ascii_case("img") || name.eq_ignore_ascii_case("image") {
+            if let Some(alt) = n.attr("alt").filter(|a| !a.trim().is_empty()) {
+                self.space = true;
+                self.text("[");
+                self.cur.push_str(alt.trim());
+                self.cur.push(']');
             }
-            _ => {}
+            return;
         }
         let outer = self.kind;
         if let Some(k) = kind {
@@ -78,7 +84,9 @@ impl Walk {
             // A paragraph inside a quote or list item stays a quote or item.
             self.kind = if k == Kind::Para && outer != Kind::Para { outer } else { k };
         }
-        if matches!(name, "td" | "th") && !self.cur.is_empty() { self.cur.push_str("  "); }
+        if (name.eq_ignore_ascii_case("td") || name.eq_ignore_ascii_case("th")) && !self.cur.is_empty() {
+            self.cur.push_str("  ");
+        }
         for c in &n.children {
             match c { Child::Text(t) => self.text(t), Child::Element(e) => self.node(e) }
         }

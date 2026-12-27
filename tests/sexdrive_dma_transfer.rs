@@ -722,6 +722,84 @@ mod driver_read {
         assert_eq!(typed_read_handoff(0,4096,17,Some(RegionView{virtual_address:u64::MAX-511,..view})),BLOCK_ERR_NO_DEVICE);
     }
     #[test]
+    fn adaptive_poll_completes_fast_batch_with_zero_sleeps_and_falls_back_when_slow() {
+        let _lock = LOCK.lock().unwrap();
+        let mut cq = [0u32; 64];
+        let db = [1u32, 0u32];
+        let cq_ptr = cq.as_mut_ptr();
+        // (a) Fast completion arriving right after initial POLL_QUANTUM misses (still with irq_take()==0)
+        // must complete inside the adaptive spin window with 0 sleeps.
+        NVME_IRQ.store(true, Ordering::SeqCst);
+        crate::device::PENDING.store(0, Ordering::SeqCst);
+        NVME_IRQ_WAKES.store(0, Ordering::SeqCst);
+        NVME_IRQ_WAITS.store(0, Ordering::SeqCst);
+        cq[3] = 26;
+        unsafe {
+            NOW = 10; WAITS = 0; DELAY = 0; CLOCK_MODE = 0; BATCH_WAIT = true;
+            CQ_PTR = cq_ptr; DOORBELLS = db.as_ptr(); DEST_PTR = core::ptr::null(); DEST_LEN = 0;
+            NVME_IO_STATE.ready = true;
+            NVME_IO_STATE.cq_head = 0;
+        }
+        let checks = std::cell::Cell::new(0u32);
+        let fast = nvme_wait_batch(cq.as_ptr() as u64, 0, 1, |cid| {
+            let n = checks.get() + 1;
+            checks.set(n);
+            if n == completion_wait::POLL_QUANTUM + 1 {
+                unsafe { core::ptr::write_volatile(cq_ptr.add(3), 42 | (1 << 16)); }
+            }
+            cid == 42
+        });
+        assert_eq!(fast.result.unwrap().dw3, 42 | (1 << 16));
+        assert_eq!(unsafe { WAITS }, 0, "fast NVMe completion must not sleep");
+        assert_eq!(NVME_IRQ_WAITS.load(Ordering::SeqCst), 0);
+
+        // (b) Slow completion past the spin ceiling falls back cleanly to
+        // sys_wait_self_ticks(1) and spins only once per wait call.
+        cq[3] = 26;
+        unsafe {
+            NOW = 10; WAITS = 0; DELAY = 3; COMPLETION = 42 | (1 << 16);
+            BATCH_WAIT = false; CLOCK_MODE = 0;
+        }
+        let before_sleep_checks = std::cell::Cell::new(0u32);
+        let slow_checks = std::cell::Cell::new(0u32);
+        let slow = nvme_wait_batch(cq.as_ptr() as u64, 0, 1, |cid| {
+            let n = slow_checks.get() + 1;
+            slow_checks.set(n);
+            if unsafe { WAITS } == 0 {
+                before_sleep_checks.set(n);
+            }
+            cid == 42
+        });
+        assert_eq!(slow.result.unwrap().dw3, 42 | (1 << 16));
+        assert_eq!(unsafe { WAITS }, 3, "slow completion must fall back to timed wait");
+        // Verify we spun past POLL_QUANTUM before the first sleep,
+        // and did NOT repeat the spin window on subsequent 1 ms sleep turns.
+        assert!(before_sleep_checks.get() > completion_wait::POLL_QUANTUM,
+            "expected adaptive spin before first sleep, got {} checks", before_sleep_checks.get());
+        assert!(before_sleep_checks.get() <= completion_wait::POLL_QUANTUM + completion_wait::ADAPTIVE_SPIN_ITERS,
+            "adaptive spin exceeded iteration backstop: {}", before_sleep_checks.get());
+        assert_eq!(
+            slow_checks.get() - before_sleep_checks.get(),
+            completion_wait::POLL_QUANTUM * 2 + 1,
+            "adaptive spin must run only once per wait call"
+        );
+
+        // (c) Stalled/dead drive past the spin ceiling still hits Deadline cleanly (no hang).
+        cq[3] = 26;
+        crate::device::PENDING.store(0, Ordering::SeqCst);
+        unsafe { NOW = 10; WAITS = 0; DELAY = 0; BATCH_WAIT = true; CLOCK_MODE = 0; }
+        let stalled = nvme_wait_batch(cq.as_ptr() as u64, 0, 1, |cid| cid == 42);
+        assert_eq!(stalled.result, Err(completion_wait::Failure::Deadline));
+        assert_eq!(unsafe { WAITS }, 1);
+
+        unsafe {
+            BATCH_WAIT = false; DELAY = 0;
+            CQ_PTR = core::ptr::null_mut(); DOORBELLS = core::ptr::null(); NVME_IO_STATE.ready = false;
+        }
+        NVME_IRQ.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
     fn production_bulk_guard_checks_whole_pool_interval_and_legacy_limits(){
         for size in [1024,2048,4096]{
             assert!(write_guard_allows(400*512,size,17));

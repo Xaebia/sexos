@@ -1,0 +1,2 @@
+change = 43
+reason = "Program pool OPEN/CLOSE/LIST (PR 1525) crossed with three days of master merges: the pool rules (sex-program-rules) and the kernel arm together are 43 kernel-mode lines, more than the room left under the ceiling. The arm reads per-row kernel facts (task alive, pages released) under the program table lock, so it cannot be a server; the decisions are already in the rules crate."

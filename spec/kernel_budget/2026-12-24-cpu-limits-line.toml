@@ -1,0 +1,2 @@
+change = 5
+reason = "Raised for one log line. It reads five CPU registers (heat and power limit state, package energy) that only kernel mode can read, beside the idle counters the same call already logs."

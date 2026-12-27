@@ -1,0 +1,516 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// What GLSL's ray queries become (`src/rays.rs` puts these functions in place of the
+// `OpRayQuery*` instructions). `sex-satin/src/rays.rs` builds the trees they walk.
+//
+// A tree is a binary one; every node holds the boxes of its two children. The walk keeps
+// no stack, so a query fits in registers and can be left at any candidate and gone on
+// with: `trail` has one bit per level for "the other child is still to do", `side` one
+// for which child was first, and nodes know their parent (after Áfra and Szirmay-Kalos,
+// "Stackless Multi-BVH Traversal", 2014).
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+layout(local_size_x = 1) in;
+
+const uint RAY_OPAQUE = 1u, RAY_NO_OPAQUE = 2u, RAY_FIRST_HIT = 4u, RAY_CULL_BACK = 16u, RAY_CULL_FRONT = 32u;
+const uint RAY_CULL_OPAQUE = 64u, RAY_CULL_NO_OPAQUE = 128u, RAY_SKIP_TRIANGLES = 256u, RAY_SKIP_BOXES = 512u;
+const uint INST_NO_FACE_CULL = 1u, INST_FLIP = 2u, INST_OPAQUE = 4u, INST_NO_OPAQUE = 8u;
+const uint ITEM_OPAQUE = 1u << 31, ITEM_BOX = 1u << 30, LEAF = 1u << 31;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Node {
+    vec4 a; // box 0: min x y z, max x
+    vec4 b; // box 0: max y z; box 1: min x y
+    vec4 c; // box 1: min z, max x y z
+    uvec4 links; // child 0, child 1, parent, where the items start (from node 0)
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Item {
+    vec4 a; // a corner, or a box's least one; the primitive's number
+    vec4 b; // the next, or its greatest; the geometry's number and ITEM bits
+    vec4 c;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Instance {
+    vec4 to_object[3]; // rows
+    vec4 to_world[3];
+    uint64_t tree;
+    uint custom_mask;
+    uint sbt_flags;
+    uint id;
+};
+
+#ifdef CORES
+// The ray tracing cores walk the tree, one of their own after the software's in the same
+// buffer (the root's `links.z` says where; its lowest bit, that opacity, faces and boxes
+// are for the shader to look at). A query keeps the three slots they go on with.
+//
+// Bobbin puts instructions in place of these three; see `CORE_CALLS`.
+void rtStore(const in uint slot, const in uvec4 v) {}
+void rtTrace(const in bool first) {}
+uvec4 rtLoad(const in uint slot) { return uvec4(slot); }
+
+struct Query {
+    vec3 o, d;
+    float tmin, t;
+    uint flags, mask;
+    uint64_t top;
+    uvec4 at0, at1, at2;
+    bool first, plain, over;
+    uint sessions;
+    // The candidate, and the hit committed so far: instance and item by their numbers.
+    uint kind, inst, item;
+    float hit_t;
+    vec2 uv;
+    bool front;
+    uint c_kind, c_inst, c_item;
+    vec2 c_uv;
+    bool c_front;
+};
+
+Instance placed(const in uint64_t top, const in uint k) {
+    return Instance(top + uint64_t(Node(top).links.w) + uint64_t(k * 128u));
+}
+Item item(const in uint64_t top, const in uint inst, const in uint k) {
+    uint64_t tree = placed(top, inst).tree;
+    return Item(tree + uint64_t(Node(tree).links.w) + uint64_t(k * 48u));
+}
+
+void rqInit(inout Query q, const in uint64_t top, const in uint flags, const in uint mask, const in vec3 o, const in float tmin, const in vec3 d, const in float tmax) {
+    q.o = o;
+    q.d = d;
+    q.tmin = tmin;
+    q.t = tmax;
+    q.flags = flags;
+    q.mask = mask & 0xffu;
+    q.top = top;
+    q.over = top == 0ul || (mask & 0xffu) == 0u;
+    q.at0 = uvec4(0u);
+    q.plain = true;
+    if (top != 0ul) {
+        uint k = Node(top).links.z;
+        uvec2 root = unpackUint2x32(top + uint64_t(k & ~127u));
+        q.at0 = uvec4(root.x, root.y | 0x10000000u, 0u, 0u);
+        q.plain = ((k & 1u) | flags & ~(RAY_OPAQUE | RAY_FIRST_HIT | RAY_CULL_BACK | RAY_CULL_FRONT)) == 0u;
+    }
+    q.at1 = uvec4(0u);
+    q.at2 = uvec4(0u);
+    q.first = true;
+    q.sessions = 0u;
+    q.kind = 0u;
+    q.inst = 0u;
+    q.item = 0u;
+    q.hit_t = 0.0;
+    q.uv = vec2(0.0);
+    q.front = false;
+    q.c_kind = 0u;
+    q.c_inst = 0u;
+    q.c_item = 0u;
+    q.c_uv = vec2(0.0);
+    q.c_front = false;
+}
+
+void rqTerminate(inout Query q) {
+    q.over = true;
+}
+
+// Text, not a function: a function that changes a query copies all of it in and out.
+#define CONFIRM(q) q.t = q.hit_t; q.c_kind = 1u; q.c_inst = q.inst; q.c_item = q.item; \
+    q.c_uv = q.uv; q.c_front = q.front; if ((q.flags & RAY_FIRST_HIT) != 0u) q.over = true
+void rqConfirm(inout Query q) { CONFIRM(q); }
+
+void rqGenerate(inout Query q, const in float t) {
+    q.t = t;
+    q.c_kind = 2u;
+    q.c_inst = q.inst;
+    q.c_item = q.item;
+    if ((q.flags & RAY_FIRST_HIT) != 0u) q.over = true;
+}
+
+bool rqProceed(inout Query q) {
+    if (q.over) return false;
+    bool found = false;
+    // The cores commit triangles themselves in a plain scene; in others they hand over
+    // every one, and this decides.
+    uint how = q.plain ? 0x20u : 0x02u;
+    uint ends = q.plain ? ((q.flags & RAY_FIRST_HIT) != 0u ? 0x80u : 0u) | q.flags & (RAY_CULL_BACK | RAY_CULL_FRONT) : 0u;
+    ends |= q.mask << 24;
+    for (;;) {
+        rtStore(0x00u, uvec4(0x00030207u | ends, 0x50455400u | how, q.mask << 16, 0u));
+        rtStore(0x04u, floatBitsToUint(vec4(q.o, q.tmin)));
+        rtStore(0x05u, floatBitsToUint(vec4(q.d, q.t)));
+        rtStore(0x08u, uvec4(0x00030407u | ends, 0x50400400u | how, q.mask << 16, 0u));
+        rtStore(0x10u, q.at0);
+        rtStore(0x18u, q.at1);
+        rtStore(0x19u, q.at2);
+        rtStore(0x20u, q.at0);
+        rtTrace(q.first);
+        q.at0 = rtLoad(0x38u);
+        q.at1 = rtLoad(0x3cu);
+        q.at2 = rtLoad(0x3du);
+        uvec4 place = rtLoad(0x32u), hit = rtLoad(0x30u);
+        q.first = false;
+        uint what = hit.w >> 25;
+        // The last: a lane that the cores answer for ever would hang the GPU.
+        if (what == 0x70u || hit.w == ~0u && q.at0.y == 0u || ++q.sessions == 65536u) {
+            q.over = true;
+            break;
+        }
+        if (what < 0x40u || what == 0x51u) {
+            q.kind = 0u;
+            q.inst = place.y - 1u;
+            q.item = hit.x & 0xfffffffu;
+            q.hit_t = uintBitsToFloat(hit.y & 0x7fffffffu);
+            q.uv = uintBitsToFloat(uvec2(hit.z & 0x7fffffffu, hit.w));
+            q.front = hit.z >> 31 == 0u;
+            bool take = true;
+            if (!q.plain) {
+                Instance n = placed(q.top, q.inst);
+                uint inst = n.sbt_flags >> 24;
+                uint geom = floatBitsToUint(item(q.top, q.inst, q.item).b.w);
+                q.front = q.front != ((inst & INST_FLIP) != 0u);
+                bool opaque = (inst & INST_OPAQUE) != 0u || (geom & ITEM_OPAQUE) != 0u && (inst & INST_NO_OPAQUE) == 0u;
+                opaque = (q.flags & RAY_OPAQUE) != 0u || opaque && (q.flags & RAY_NO_OPAQUE) == 0u;
+                take = (q.flags & (opaque ? RAY_CULL_OPAQUE : RAY_CULL_NO_OPAQUE)) == 0u && (q.flags & RAY_SKIP_TRIANGLES) == 0u && (n.custom_mask >> 24 & q.mask) != 0u;
+                take = take && ((q.flags & (q.front ? RAY_CULL_FRONT : RAY_CULL_BACK)) == 0u || (inst & INST_NO_FACE_CULL) != 0u);
+                if (take && !opaque) {
+                    found = true;
+                    break;
+                }
+            }
+            if (take) {
+                CONFIRM(q);
+            }
+            // Nothing left to go on with: that was the nearest.
+            if (q.over || (q.at0.x | q.at0.y) == 0u) {
+                q.over = true;
+                break;
+            }
+        } else if (what == 0x50u && (hit.w & 0x3fu) != 0u) {
+            // Where in the shape's list of boxes, in units of eight bytes.
+            uint64_t list = packUint2x32(uvec2(hit.x << 3, (hit.y << 3 | hit.x >> 29) & 0x1ffffu));
+            q.inst = place.y - 1u;
+            q.item = floatBitsToUint(Item(list).a.x);
+            Instance n = placed(q.top, q.inst);
+            Item it = item(q.top, q.inst, q.item);
+            uint inst = n.sbt_flags >> 24;
+            bool opaque = (inst & INST_OPAQUE) != 0u || (floatBitsToUint(it.b.w) & ITEM_OPAQUE) != 0u && (inst & INST_NO_OPAQUE) == 0u;
+            opaque = (q.flags & RAY_OPAQUE) != 0u || opaque && (q.flags & RAY_NO_OPAQUE) == 0u;
+            vec4 x = n.to_object[0], y = n.to_object[1], z = n.to_object[2];
+            vec3 o = vec3(dot(x.xyz, q.o) + x.w, dot(y.xyz, q.o) + y.w, dot(z.xyz, q.o) + z.w);
+            vec3 inv = 1.0 / vec3(dot(x.xyz, q.d), dot(y.xyz, q.d), dot(z.xyz, q.d));
+            vec3 u = (it.a.xyz - o) * inv, v = (it.b.xyz - o) * inv;
+            vec3 near = min(u, v), far = max(u, v);
+            float t0 = max(max(near.x, near.y), max(near.z, q.tmin));
+            float t1 = min(min(far.x, far.y), min(far.z, q.t));
+            q.kind = opaque ? 3u : 1u;
+            if (t0 <= t1 && (n.custom_mask >> 24 & q.mask) != 0u && (q.flags & (RAY_SKIP_BOXES | (opaque ? RAY_CULL_OPAQUE : RAY_CULL_NO_OPAQUE))) == 0u) {
+                found = true;
+                break;
+            }
+        }
+    }
+    return found;
+}
+
+#define OF(q, which) placed(q.top, which != 0 ? q.c_inst : q.inst)
+#define HIT(q, which) item(q.top, which != 0 ? q.c_inst : q.inst, which != 0 ? q.c_item : q.item)
+int rqGeometry(inout Query q, const in int which) { return int(floatBitsToUint(HIT(q, which).b.w) & 0xffffffu); }
+int rqPrimitive(inout Query q, const in int which) { return floatBitsToInt(HIT(q, which).a.w); }
+#else
+struct Query {
+    vec3 o, d; // in the world
+    vec3 oo, od, inv; // in the tree being walked; 1 / od
+    float tmin, t;
+    uint flags, mask;
+    uint64_t top, tree;
+    uint64_t inst; // the instance being walked, or 0
+    uint node, trail, side; // where the walk is
+    bool visit, over;
+    uint item, left; // items of a leaf still to do
+    uint top_node, top_trail, top_side; // where it goes on after this instance
+    // The candidate.
+    uint kind, prim, geom;
+    float hit_t;
+    vec2 uv;
+    bool front;
+    // The hit committed so far.
+    uint c_kind, c_prim, c_geom;
+    vec2 c_uv;
+    bool c_front;
+    uint64_t c_inst;
+};
+
+void rqInit(inout Query q, const in uint64_t top, const in uint flags, const in uint mask, const in vec3 o, const in float tmin, const in vec3 d, const in float tmax) {
+    q.o = o;
+    q.d = d;
+    q.oo = o;
+    q.od = d;
+    q.inv = 1.0 / d;
+    q.tmin = tmin;
+    q.t = tmax;
+    q.flags = flags;
+    q.mask = mask;
+    q.top = top;
+    q.tree = top;
+    q.inst = 0ul;
+    q.node = 0u;
+    q.trail = 0u;
+    q.side = 0u;
+    q.visit = true;
+    q.over = top == 0ul;
+    q.item = 0u;
+    q.left = 0u;
+    q.top_node = 0u;
+    q.top_trail = 0u;
+    q.top_side = 0u;
+    q.kind = 0u;
+    q.prim = 0u;
+    q.geom = 0u;
+    q.hit_t = 0.0;
+    q.uv = vec2(0.0);
+    q.front = false;
+    q.c_kind = 0u;
+    q.c_prim = 0u;
+    q.c_geom = 0u;
+    q.c_uv = vec2(0.0);
+    q.c_front = false;
+    q.c_inst = 0ul;
+}
+
+void rqTerminate(inout Query q) {
+    q.over = true;
+}
+
+void rqConfirm(inout Query q) {
+    q.t = q.hit_t;
+    q.c_kind = 1u;
+    q.c_prim = q.prim;
+    q.c_geom = q.geom;
+    q.c_uv = q.uv;
+    q.c_front = q.front;
+    q.c_inst = q.inst;
+    if ((q.flags & RAY_FIRST_HIT) != 0u) q.over = true;
+}
+
+void rqGenerate(inout Query q, const in float t) {
+    q.t = t;
+    q.c_kind = 2u;
+    q.c_prim = q.prim;
+    q.c_geom = q.geom;
+    q.c_inst = q.inst;
+    if ((q.flags & RAY_FIRST_HIT) != 0u) q.over = true;
+}
+
+bool rqProceed(inout Query q) {
+    if (q.over) return false;
+    bool found = false;
+    for (;;) {
+        uint go = 0u; // where to go down to, if `down`
+        bool down = false;
+        if (q.left != 0u) {
+            uint k = q.item;
+            q.item++;
+            q.left--;
+            uint64_t items = q.tree + uint64_t(Node(q.tree).links.w);
+            if (q.inst == 0ul) {
+                Instance n = Instance(items + uint64_t(k * 128u));
+                uint64_t tree = n.tree;
+                if ((n.custom_mask >> 24 & q.mask) != 0u && tree != 0ul) {
+                    vec4 x = n.to_object[0], y = n.to_object[1], z = n.to_object[2];
+                    q.oo = vec3(dot(x.xyz, q.o) + x.w, dot(y.xyz, q.o) + y.w, dot(z.xyz, q.o) + z.w);
+                    q.od = vec3(dot(x.xyz, q.d), dot(y.xyz, q.d), dot(z.xyz, q.d));
+                    q.inv = 1.0 / q.od;
+                    q.top_node = q.node;
+                    q.top_trail = q.trail;
+                    q.top_side = q.side;
+                    q.inst = uint64_t(n);
+                    q.tree = tree;
+                    q.node = 0u;
+                    q.trail = 0u;
+                    q.side = 0u;
+                    q.visit = true;
+                }
+            } else {
+                Item it = Item(items + uint64_t(k * 48u));
+                vec4 a = it.a, b = it.b;
+                uint geom = floatBitsToUint(b.w);
+                uint flags = Instance(q.inst).sbt_flags >> 24;
+                bool opaque = (geom & ITEM_OPAQUE) != 0u;
+                opaque = (flags & INST_OPAQUE) != 0u || opaque && (flags & INST_NO_OPAQUE) == 0u;
+                opaque = (q.flags & RAY_OPAQUE) != 0u || opaque && (q.flags & RAY_NO_OPAQUE) == 0u;
+                bool box = (geom & ITEM_BOX) != 0u;
+                bool wanted = (q.flags & (opaque ? RAY_CULL_OPAQUE : RAY_CULL_NO_OPAQUE)) == 0u;
+                wanted = wanted && (q.flags & (box ? RAY_SKIP_BOXES : RAY_SKIP_TRIANGLES)) == 0u;
+                if (wanted && box) {
+                    vec3 u = (a.xyz - q.oo) * q.inv, v = (b.xyz - q.oo) * q.inv;
+                    vec3 near = min(u, v), far = max(u, v);
+                    float t0 = max(max(near.x, near.y), max(near.z, q.tmin));
+                    float t1 = min(min(far.x, far.y), min(far.z, q.t));
+                    if (t0 <= t1) {
+                        // The shader says where, and whether.
+                        q.kind = opaque ? 3u : 1u;
+                        q.prim = floatBitsToUint(a.w);
+                        q.geom = geom & 0xffffffu;
+                        found = true;
+                        break;
+                    }
+                } else if (wanted) {
+                    // Woop, Benthin and Wald, "Watertight Ray/Triangle Intersection", 2013:
+                    // sheared so that the ray runs along z. `precise` keeps the products of
+                    // an edge the same for both triangles that share it.
+                    vec3 c = it.c.xyz;
+                    precise vec3 p = a.xyz - q.oo, r = b.xyz - q.oo, s = c - q.oo;
+                    vec3 d = q.od, i = q.inv, m = abs(d);
+                    if (m.x >= m.y && m.x >= m.z) {
+                        p = p.yzx; r = r.yzx; s = s.yzx; d = d.yzx; i.z = i.x;
+                    } else if (m.y >= m.z) {
+                        p = p.zxy; r = r.zxy; s = s.zxy; d = d.zxy; i.z = i.y;
+                    }
+                    precise vec2 h = d.xy * i.z;
+                    precise vec2 A = p.xy - h * p.z, B = r.xy - h * r.z, C = s.xy - h * s.z;
+                    precise float u = C.x * B.y - C.y * B.x;
+                    precise float v = A.x * C.y - A.y * C.x;
+                    precise float w = B.x * A.y - B.y * A.x;
+                    float det = u + v + w;
+                    bool in_tri = min(u, min(v, w)) >= 0.0 || max(u, max(v, w)) <= 0.0;
+                    if (in_tri && det != 0.0) {
+                        float over = 1.0 / det;
+                        float t = (u * p.z + v * r.z + w * s.z) * i.z * over;
+                        bool front = det > 0.0 != d.z < 0.0 != ((flags & INST_FLIP) != 0u);
+                        bool culled = (q.flags & (front ? RAY_CULL_FRONT : RAY_CULL_BACK)) != 0u && (flags & INST_NO_FACE_CULL) == 0u;
+                        if (t > q.tmin && t < q.t && !culled) {
+                            q.kind = 0u;
+                            q.hit_t = t;
+                            q.prim = floatBitsToUint(a.w);
+                            q.geom = geom & 0xffffffu;
+                            q.uv = vec2(v, w) * over;
+                            q.front = front;
+                            if (!opaque) {
+                                found = true;
+                                break;
+                            }
+                            q.t = t;
+                            q.c_kind = 1u;
+                            q.c_prim = q.prim;
+                            q.c_geom = q.geom;
+                            q.c_uv = q.uv;
+                            q.c_front = front;
+                            q.c_inst = q.inst;
+                            if ((q.flags & RAY_FIRST_HIT) != 0u) {
+                                q.over = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (q.visit) {
+            Node n = Node(q.tree + uint64_t(q.node * 64u));
+            vec4 a = n.a, b = n.b, c = n.c;
+            uvec2 kids = n.links.xy;
+            vec3 u0 = (a.xyz - q.oo) * q.inv, v0 = (vec3(a.w, b.xy) - q.oo) * q.inv;
+            vec3 u1 = (vec3(b.zw, c.x) - q.oo) * q.inv, v1 = (c.yzw - q.oo) * q.inv;
+            vec3 n0 = min(u0, v0), f0 = max(u0, v0), n1 = min(u1, v1), f1 = max(u1, v1);
+            float s0 = max(max(n0.x, n0.y), max(n0.z, q.tmin));
+            float s1 = max(max(n1.x, n1.y), max(n1.z, q.tmin));
+            // A little further than computed, for the rounding.
+            float e0 = min(min(f0.x, f0.y) * 1.0000006, min(f0.z * 1.0000006, q.t));
+            float e1 = min(min(f1.x, f1.y) * 1.0000006, min(f1.z * 1.0000006, q.t));
+            bool h0 = s0 <= e0 && kids.x != ~0u, h1 = s1 <= e1 && kids.y != ~0u;
+            bool second = h1 && (!h0 || s1 < s0);
+            q.visit = false;
+            q.trail = q.trail & ~1u | (h0 && h1 ? 1u : 0u);
+            q.side = q.side & ~1u | (second ? 1u : 0u);
+            go = second ? kids.y : kids.x;
+            down = h0 || h1;
+        } else {
+            uvec4 links = Node(q.tree + uint64_t(q.node * 64u)).links;
+            if ((q.trail & 1u) != 0u) {
+                q.trail ^= 1u;
+                go = (q.side & 1u) != 0u ? links.x : links.y;
+                down = true;
+            } else if (q.node != 0u) {
+                q.node = links.z;
+                q.trail >>= 1;
+                q.side >>= 1;
+            } else if (q.inst != 0ul) {
+                q.inst = 0ul;
+                q.tree = q.top;
+                q.node = q.top_node;
+                q.trail = q.top_trail;
+                q.side = q.top_side;
+                q.oo = q.o;
+                q.od = q.d;
+                q.inv = 1.0 / q.d;
+            } else {
+                q.over = true;
+                break;
+            }
+        }
+        if (down) {
+            if ((go & LEAF) != 0u) {
+                q.item = go & 0xfffffffu;
+                q.left = (go >> 28 & 7u) + 1u;
+            } else {
+                q.node = go;
+                q.trail <<= 1;
+                q.side <<= 1;
+                q.visit = true;
+            }
+        }
+    }
+    return found;
+}
+
+#define OF(q, which) Instance(which != 0 ? q.c_inst : q.inst)
+int rqGeometry(inout Query q, const in int which) { return int(which != 0 ? q.c_geom : q.geom); }
+int rqPrimitive(inout Query q, const in int which) { return int(which != 0 ? q.c_prim : q.prim); }
+#endif
+
+// `which` is 1 for the committed hit, 0 for the candidate.
+uint rqKind(inout Query q, const in int which) { return which != 0 ? q.c_kind : q.kind & 1u; }
+float rqTmin(inout Query q) { return q.tmin; }
+uint rqFlags(inout Query q) { return q.flags; }
+float rqT(inout Query q, const in int which) { return which != 0 ? q.t : q.hit_t; }
+int rqCustom(inout Query q, const in int which) { return int(OF(q, which).custom_mask & 0xffffffu); }
+int rqInstance(inout Query q, const in int which) { return int(OF(q, which).id); }
+uint rqSbt(inout Query q, const in int which) { return OF(q, which).sbt_flags & 0xffffffu; }
+vec2 rqBary(inout Query q, const in int which) { return which != 0 ? q.c_uv : q.uv; }
+bool rqFront(inout Query q, const in int which) { return which != 0 ? q.c_front : q.front; }
+bool rqBoxOpaque(inout Query q) { return q.kind == 3u; }
+vec3 rqDir(inout Query q) { return q.d; }
+vec3 rqOrigin(inout Query q) { return q.o; }
+vec3 turn(vec4 x, vec4 y, vec4 z, vec4 v) { return vec3(dot(x, v), dot(y, v), dot(z, v)); }
+vec3 rqObjectDir(inout Query q, const in int which) {
+    Instance n = OF(q, which);
+    return turn(n.to_object[0], n.to_object[1], n.to_object[2], vec4(q.d, 0.0));
+}
+vec3 rqObjectOrigin(inout Query q, const in int which) {
+    Instance n = OF(q, which);
+    return turn(n.to_object[0], n.to_object[1], n.to_object[2], vec4(q.o, 1.0));
+}
+mat4x3 columns(vec4 x, vec4 y, vec4 z) {
+    return mat4x3(vec3(x.x, y.x, z.x), vec3(x.y, y.y, z.y), vec3(x.z, y.z, z.z), vec3(x.w, y.w, z.w));
+}
+mat4x3 rqToWorld(inout Query q, const in int which) {
+    Instance n = OF(q, which);
+    return columns(n.to_world[0], n.to_world[1], n.to_world[2]);
+}
+mat4x3 rqToObject(inout Query q, const in int which) {
+    Instance n = OF(q, which);
+    return columns(n.to_object[0], n.to_object[1], n.to_object[2]);
+}
+
+// Calls every function, so that the module has them all.
+layout(std430, binding = 0) buffer Out { vec4 o; uint64_t at; };
+void main() {
+    Query q;
+    rqInit(q, at, 0u, 0u, o.xyz, o.w, o.yzw, o.x);
+    bool b = rqProceed(q);
+    rqConfirm(q);
+    rqGenerate(q, o.x);
+    rqTerminate(q);
+    uint n = rqKind(q, 1) + rqFlags(q) + rqSbt(q, 1);
+    int i = rqCustom(q, 1) + rqInstance(q, 1) + rqGeometry(q, 1) + rqPrimitive(q, 1);
+    b = b && rqFront(q, 1) && rqBoxOpaque(q);
+    vec3 v = rqDir(q) + rqOrigin(q) + rqObjectDir(q, 1) + rqObjectOrigin(q, 1) + rqToWorld(q, 1)[0] + rqToObject(q, 1)[0];
+    o = vec4(v + float(n) + float(i) + (b ? rqTmin(q) : rqT(q, 1)), rqBary(q, 1).x);
+}

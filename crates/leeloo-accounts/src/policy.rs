@@ -40,7 +40,9 @@ pub fn wait_after(failures: u32) -> u64 {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct SignIn {
+    account_id: [u8; 16],
     occasion: Occasion,
     step: Step,
     failures: u32,
@@ -51,10 +53,16 @@ impl SignIn {
     pub fn new(account: &Account, occasion: Occasion) -> SignIn {
         let password = account.password.is_some();
         let phone = !account.devices.is_empty();
-        // No password and no phone: the account is open, as the lock screen is today
-        // without a password.
-        let step = if password || phone { Step::First { phone, password } } else { Step::Done };
-        SignIn { occasion, step, failures: 0, not_before: 0 }
+        // No password, no phone, and no required 2-step: the account is open, as the
+        // lock screen is today without a password.
+        let step = if password || phone {
+            Step::First { phone, password }
+        } else if occasion == Occasion::Start && account.totp.is_some() {
+            Step::Code
+        } else {
+            Step::Done
+        };
+        SignIn { account_id: account.id, occasion, step, failures: 0, not_before: 0 }
     }
 
     pub fn step(&self) -> Step { self.step }
@@ -63,47 +71,76 @@ impl SignIn {
     pub fn wait(&self, now: u64) -> u64 { self.not_before.saturating_sub(now) }
 
     fn fail(&mut self, now: u64) -> Step {
-        self.failures += 1;
-        self.not_before = now + wait_after(self.failures);
+        self.failures = self.failures.saturating_add(1);
+        self.not_before = now.saturating_add(wait_after(self.failures));
         self.step
     }
 
     fn passed_first(&mut self, account: &Account) -> Step {
         self.failures = 0;
+        self.not_before = 0;
         self.step = if self.occasion == Occasion::Start && account.totp.is_some() { Step::Code } else { Step::Done };
         self.step
     }
 
     /// Files said whether the password was right.
     pub fn password(&mut self, account: &Account, right: bool, now: u64) -> Step {
-        if self.wait(now) > 0 || !matches!(self.step, Step::First { password: true, .. }) { return self.step }
+        if account.id != self.account_id
+            || self.wait(now) > 0
+            || !matches!(self.step, Step::First { password: true, .. })
+        {
+            return self.step;
+        }
         if right { self.passed_first(account) } else { self.fail(now) }
     }
 
     /// The 6-digit code from the authenticator app.
     pub fn code(&mut self, account: &mut Account, typed: &str, now: u64) -> Step {
-        if self.wait(now) > 0 || self.step != Step::Code { return self.step }
+        if account.id != self.account_id || self.wait(now) > 0 || self.step != Step::Code {
+            return self.step;
+        }
         let Some((secret, last)) = account.totp.as_mut() else { return self.step };
         match totp::verify(secret, typed, now, *last) {
-            Some(step) => { *last = step; self.failures = 0; self.step = Step::Done; self.step }
+            Some(step) => {
+                *last = step;
+                self.failures = 0;
+                self.not_before = 0;
+                self.step = Step::Done;
+                self.step
+            }
             None => self.fail(now),
         }
     }
 
     /// A recovery code in place of the 6-digit code; it is used up.
     pub fn recovery_code(&mut self, account: &mut Account, typed: &str, now: u64) -> Step {
-        if self.wait(now) > 0 || self.step != Step::Code { return self.step }
-        if recovery::redeem(&mut account.recovery, typed) { self.failures = 0; self.step = Step::Done; self.step } else { self.fail(now) }
+        if account.id != self.account_id || self.wait(now) > 0 || self.step != Step::Code {
+            return self.step;
+        }
+        if recovery::redeem(&mut account.recovery, typed) {
+            self.failures = 0;
+            self.not_before = 0;
+            self.step = Step::Done;
+            self.step
+        } else {
+            self.fail(now)
+        }
     }
 
     /// A Wink assertion already checked by [`webauthn::verify_assertion`] against this
     /// account's passkeys: the phone (something you have) plus Face ID or a fingerprint on
     /// it (something you are) is two steps at once. Saves the new signature counter.
     pub fn phone(&mut self, account: &mut Account, device: usize, signed: &webauthn::SignIn) -> Step {
-        if !matches!(self.step, Step::First { phone: true, .. }) { return self.step }
+        if account.id != self.account_id || !matches!(self.step, Step::First { phone: true, .. }) {
+            return self.step;
+        }
         let Some(d) = account.devices.get_mut(device) else { return self.step };
+        if (signed.sign_count != 0 || d.passkey.sign_count != 0) && signed.sign_count <= d.passkey.sign_count {
+            return self.step;
+        }
         d.passkey.sign_count = signed.sign_count;
         self.failures = 0;
+        self.not_before = 0;
         self.step = Step::Done;
         self.step
     }
@@ -174,5 +211,62 @@ mod tests {
     fn an_account_without_password_or_phone_is_open() {
         let a = Account::new([2; 16], "guest", "Guest", Role::Guest, 0).unwrap();
         assert_eq!(SignIn::new(&a, Occasion::Start).step(), Step::Done);
+    }
+
+    #[test]
+    fn lockout_is_overflow_safe_and_session_is_account_bound() {
+        // Near u64::MAX: failure backoff saturates instead of panicking or wrapping to 0.
+        let a = account();
+        let mut s = SignIn::new(&a, Occasion::Unlock);
+        let near_max = u64::MAX - 5;
+        for _ in 0..5 {
+            s.password(&a, false, near_max);
+        }
+        assert_eq!(s.wait(near_max), 5);
+        assert_eq!(s.password(&a, true, near_max), Step::First { phone: false, password: true });
+
+        // Saturated failure counter never wraps back to 0 free tries.
+        s.failures = u32::MAX;
+        s.not_before = 0;
+        s.password(&a, false, 100);
+        assert_eq!(s.failures, u32::MAX);
+        assert_eq!(s.wait(100), 900);
+
+        // Account with TOTP only still requires Step::Code on Start.
+        let mut totp_only = Account::new([9; 16], "totp", "Totp", Role::Person, 0).unwrap();
+        totp_only.totp = Some((b"12345678901234567890".to_vec(), 0));
+        assert_eq!(SignIn::new(&totp_only, Occasion::Start).step(), Step::Code);
+
+        // Empty TOTP secret cannot pass Step::Code.
+        let mut empty_totp = account();
+        empty_totp.totp = Some((alloc::vec![], 0));
+        let mut s_empty = SignIn::new(&empty_totp, Occasion::Start);
+        assert_eq!(s_empty.password(&empty_totp, true, 59), Step::Code);
+        let bogus = alloc::format!("{:06}", totp::code_at(&[], 59));
+        assert_eq!(s_empty.code(&mut empty_totp, &bogus, 59), Step::Code);
+
+        // Cross-account confusion is rejected.
+        let mut other = Account::new([7; 16], "other", "Other", Role::Person, 0).unwrap();
+        other.password = Some("argon2id$...".into());
+        let mut s_alice = SignIn::new(&a, Occasion::Unlock);
+        assert_eq!(s_alice.password(&other, true, 10), Step::First { phone: false, password: true });
+
+        // Passkey sign_count rollback / replay is rejected by SignIn::phone.
+        let mut with_phone = account();
+        with_phone.devices.push(Device {
+            passkey: Passkey {
+                credential_id: alloc::vec![1],
+                public_key: PublicKey::Ed25519([0; 32]),
+                sign_count: 10,
+                backed_up: true,
+                prf: false,
+            },
+            name: "Phone".into(),
+            added: 0,
+        });
+        let mut s_phone = SignIn::new(&with_phone, Occasion::Start);
+        assert_eq!(s_phone.phone(&mut with_phone, 0, &webauthn::SignIn { sign_count: 10, prf: None }), Step::First { phone: true, password: true });
+        assert_eq!(s_phone.phone(&mut with_phone, 0, &webauthn::SignIn { sign_count: 9, prf: None }), Step::First { phone: true, password: true });
+        assert_eq!(s_phone.phone(&mut with_phone, 0, &webauthn::SignIn { sign_count: 11, prf: None }), Step::Done);
     }
 }

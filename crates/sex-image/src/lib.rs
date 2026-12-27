@@ -142,40 +142,569 @@ impl Image {
         } else {
             ((self.width * max_height / self.height).max(1), max_height)
         };
-        let mut out = Vec::new();
-        out.try_reserve_exact(w * h).map_err(|_| Error::OutOfMemory)?;
+        let mut out = reserve_pixels(w * h)?;
+        let src_w = self.width;
+        let src_h = self.height;
+
+        // Precompute horizontal span boundaries once (`w <= src_w`, so every span
+        // `[x_bounds[ox]..x_bounds[ox + 1])` has width `q` or `q + 1`, with `q >= 1`).
+        let mut x_bounds = Vec::new();
+        x_bounds.try_reserve_exact(w + 1).map_err(|_| Error::OutOfMemory)?;
+        for ox in 0..=w {
+            x_bounds.push(ox * src_w / w);
+        }
+
+        let q = src_w / w;
+        let uniform_bw = src_w % w == 0;
+        let max_bw = if uniform_bw { q } else { q + 1 };
+        let max_bh = (src_h + h - 1) / h;
+        let max_box_n = (max_bw as u64).saturating_mul(max_bh as u64);
+
+        // Extreme downscales (> 16M pixels per output box) use `u64` strips so
+        // accumulators can never overflow.
+        if max_box_n > MAX_OPAQUE_U32_BOX {
+            fit_within_u64_strips(&self.pixels, src_w, src_h, w, h, &x_bounds, &mut out)?;
+            return Ok(Image { width: w, height: h, pixels: out });
+        }
+
+        let mut strip_r = reserve_pixels(w)?;
+        let mut strip_g = reserve_pixels(w)?;
+        let mut strip_b = reserve_pixels(w)?;
+        // Lazily allocated only if any strip contains non-opaque pixels.
+        let mut strip_a: Vec<u32> = Vec::new();
+        let mut strip64_a: Vec<u64> = Vec::new();
+        let mut strip64_r: Vec<u64> = Vec::new();
+        let mut strip64_g: Vec<u64> = Vec::new();
+        let mut strip64_b: Vec<u64> = Vec::new();
+        let mut saw_alpha = false;
+
         for oy in 0..h {
-            let y0 = oy * self.height / h;
-            let y1 = ((oy + 1) * self.height / h).max(y0 + 1);
-            for ox in 0..w {
-                let x0 = ox * self.width / w;
-                let x1 = ((ox + 1) * self.width / w).max(x0 + 1);
-                let (mut a, mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let y0 = oy * src_h / h;
+            let y1 = ((oy + 1) * src_h / h).max(y0 + 1);
+            let bh = (y1 - y0) as u64;
+            let out_row = &mut out[oy * w..(oy + 1) * w];
+
+            let mut try_opaque = true;
+            if saw_alpha {
+                // Once alpha has been seen, early-exit row scan skips wasted
+                // opaque accumulation on transparent/alpha strips (~2 ns exit).
                 for y in y0..y1 {
-                    let row = &self.pixels[y * self.width..(y + 1) * self.width];
-                    for &p in &row[x0..x1] {
-                        let pa = (p >> 24) as u64;
-                        a += pa;
-                        r += pa * ((p >> 16) & 0xff) as u64;
-                        g += pa * ((p >> 8) & 0xff) as u64;
-                        b += pa * (p & 0xff) as u64;
-                        n += 1;
+                    let row = &self.pixels[y * src_w..(y + 1) * src_w];
+                    if !simd::row_is_opaque(row) {
+                        try_opaque = false;
+                        break;
                     }
                 }
-                let pixel = if a == 0 {
-                    0
+            }
+
+            if try_opaque {
+                strip_r.fill(0);
+                strip_g.fill(0);
+                strip_b.fill(0);
+                let mut all_opaque = true;
+                for y in y0..y1 {
+                    let row = &self.pixels[y * src_w..(y + 1) * src_w];
+                    let row_ok = if uniform_bw && q == 4 {
+                        simd::accum_opaque_row_x4(row, &mut strip_r, &mut strip_g, &mut strip_b)
+                    } else if uniform_bw && q == 2 {
+                        simd::accum_opaque_row_x2(row, &mut strip_r, &mut strip_g, &mut strip_b)
+                    } else {
+                        accum_opaque_row_spans(
+                            row,
+                            &x_bounds,
+                            max_bw,
+                            &mut strip_r,
+                            &mut strip_g,
+                            &mut strip_b,
+                        )
+                    };
+                    if !row_ok {
+                        all_opaque = false;
+                        break;
+                    }
+                }
+                if all_opaque {
+                    finalize_opaque_row(
+                        out_row,
+                        &strip_r,
+                        &strip_g,
+                        &strip_b,
+                        &x_bounds,
+                        bh,
+                        q as u64,
+                        uniform_bw,
+                    );
+                    continue;
+                }
+                saw_alpha = true;
+            }
+
+            // Alpha-weighted strip path.
+            if max_box_n <= MAX_ALPHA_U32_BOX {
+                if strip_a.is_empty() {
+                    strip_a = reserve_pixels(w)?;
                 } else {
-                    let ca = (a + n / 2) / n;
-                    let cr = (r + a / 2) / a;
-                    let cg = (g + a / 2) / a;
-                    let cb = (b + a / 2) / a;
-                    ((ca as u32) << 24) | ((cr as u32) << 16) | ((cg as u32) << 8) | cb as u32
-                };
-                out.push(pixel);
+                    strip_a.fill(0);
+                }
+                strip_r.fill(0);
+                strip_g.fill(0);
+                strip_b.fill(0);
+                for y in y0..y1 {
+                    let row = &self.pixels[y * src_w..(y + 1) * src_w];
+                    if uniform_bw && q == 4 {
+                        simd::accum_alpha_row_x4(
+                            row,
+                            &mut strip_a,
+                            &mut strip_r,
+                            &mut strip_g,
+                            &mut strip_b,
+                        );
+                    } else if uniform_bw && q == 2 {
+                        simd::accum_alpha_row_x2(
+                            row,
+                            &mut strip_a,
+                            &mut strip_r,
+                            &mut strip_g,
+                            &mut strip_b,
+                        );
+                    } else {
+                        accum_alpha_row_spans(
+                            row,
+                            &x_bounds,
+                            max_bw,
+                            &mut strip_a,
+                            &mut strip_r,
+                            &mut strip_g,
+                            &mut strip_b,
+                        );
+                    }
+                }
+                finalize_alpha_row_u32(
+                    out_row,
+                    &strip_a,
+                    &strip_r,
+                    &strip_g,
+                    &strip_b,
+                    &x_bounds,
+                    bh,
+                    q as u64,
+                    uniform_bw,
+                );
+            } else {
+                if strip64_a.is_empty() {
+                    strip64_a = reserve_u64s(w)?;
+                    strip64_r = reserve_u64s(w)?;
+                    strip64_g = reserve_u64s(w)?;
+                    strip64_b = reserve_u64s(w)?;
+                } else {
+                    strip64_a.fill(0);
+                    strip64_r.fill(0);
+                    strip64_g.fill(0);
+                    strip64_b.fill(0);
+                }
+                accum_alpha_strip_u64(
+                    &self.pixels,
+                    src_w,
+                    y0,
+                    y1,
+                    &x_bounds,
+                    &mut strip64_a,
+                    &mut strip64_r,
+                    &mut strip64_g,
+                    &mut strip64_b,
+                );
+                finalize_alpha_row_u64(
+                    out_row,
+                    &strip64_a,
+                    &strip64_r,
+                    &strip64_g,
+                    &strip64_b,
+                    &x_bounds,
+                    bh,
+                );
             }
         }
         Ok(Image { width: w, height: h, pixels: out })
     }
+}
+
+/// Shift for ceiling-reciprocal fixed-point division: `ceil(2^52 / d)`.
+/// Bit-exact for `((num * recip) >> 52) == num / d` whenever `1 <= d <= 2^22`
+/// and `0 <= num <= 255 * d + d / 2`.
+const RECIP_SHIFT: u32 = 52;
+const MAX_RECIP_DENOM: u64 = 1 << 22;
+/// Max pixels per box where opaque `u32` sums (`<= 255 * n`) cannot overflow.
+const MAX_OPAQUE_U32_BOX: u64 = 16_000_000;
+/// Max pixels per box where alpha-weighted `u32` sums (`<= 65025 * n`) cannot overflow.
+const MAX_ALPHA_U32_BOX: u64 = 65_536;
+
+#[inline(always)]
+fn ceil_recip(d: u64) -> u64 {
+    ((1u64 << RECIP_SHIFT) + d - 1) / d
+}
+
+fn reserve_u64s(count: usize) -> Result<Vec<u64>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
+    v.resize(count, 0);
+    Ok(v)
+}
+
+#[inline]
+fn accum_opaque_row_spans(
+    row: &[u32],
+    x_bounds: &[usize],
+    max_bw: usize,
+    strip_r: &mut [u32],
+    strip_g: &mut [u32],
+    strip_b: &mut [u32],
+) -> bool {
+    let mut all_a = 0xFF00_0000u32;
+    let w = strip_r.len();
+    if max_bw == 2 {
+        // Every span has width 1 or 2 (`1 < src_w / w < 2`, e.g. 1200->800, 1920->1280).
+        // Branchless 2nd-pixel mask eliminates inner loop & branch mispredictions.
+        for ox in 0..w {
+            let x0 = x_bounds[ox];
+            let x1 = x_bounds[ox + 1];
+            let p0 = row[x0];
+            let p1 = row[x1 - 1];
+            let mask = ((x1 - x0 - 1) as u32).wrapping_neg();
+            all_a &= p0 & (p1 | !mask);
+            let p1_m = p1 & mask;
+            let rb = (p0 & 0x00FF_00FF) + (p1_m & 0x00FF_00FF);
+            let g = ((p0 >> 8) & 0xFF) + ((p1_m >> 8) & 0xFF);
+            strip_r[ox] += rb >> 16;
+            strip_g[ox] += g;
+            strip_b[ox] += rb & 0xFFFF;
+        }
+    } else if max_bw <= 256 {
+        // Max `256 * 255 = 65280 <= 65535`: B never carries into R inside `rb`.
+        for ox in 0..w {
+            let x0 = x_bounds[ox];
+            let x1 = x_bounds[ox + 1];
+            let (mut rb, mut g) = (0u32, 0u32);
+            for &p in &row[x0..x1] {
+                all_a &= p;
+                rb += p & 0x00FF_00FF;
+                g += (p >> 8) & 0xFF;
+            }
+            strip_r[ox] += rb >> 16;
+            strip_g[ox] += g;
+            strip_b[ox] += rb & 0xFFFF;
+        }
+    } else {
+        for ox in 0..w {
+            let x0 = x_bounds[ox];
+            let x1 = x_bounds[ox + 1];
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for &p in &row[x0..x1] {
+                all_a &= p;
+                r += (p >> 16) & 0xFF;
+                g += (p >> 8) & 0xFF;
+                b += p & 0xFF;
+            }
+            strip_r[ox] += r;
+            strip_g[ox] += g;
+            strip_b[ox] += b;
+        }
+    }
+    (all_a >> 24) == 0xFF
+}
+
+#[inline]
+fn accum_alpha_row_spans(
+    row: &[u32],
+    x_bounds: &[usize],
+    max_bw: usize,
+    strip_a: &mut [u32],
+    strip_r: &mut [u32],
+    strip_g: &mut [u32],
+    strip_b: &mut [u32],
+) {
+    let w = strip_a.len();
+    if max_bw == 2 {
+        for ox in 0..w {
+            let x0 = x_bounds[ox];
+            let x1 = x_bounds[ox + 1];
+            let p0 = row[x0];
+            let a0 = p0 >> 24;
+            let rb0 = (p0 & 0x00FF_00FF) * a0;
+            let p1 = row[x1 - 1];
+            let mask = ((x1 - x0 - 1) as u32).wrapping_neg();
+            let a1 = (p1 >> 24) & mask;
+            let rb1 = (p1 & 0x00FF_00FF) * a1;
+            strip_a[ox] += a0 + a1;
+            strip_r[ox] += (rb0 >> 16) + (rb1 >> 16);
+            strip_g[ox] += ((p0 >> 8) & 0xFF) * a0 + ((p1 >> 8) & 0xFF) * a1;
+            strip_b[ox] += (rb0 & 0xFFFF) + (rb1 & 0xFFFF);
+        }
+        return;
+    }
+    for ox in 0..w {
+        let x0 = x_bounds[ox];
+        let x1 = x_bounds[ox + 1];
+        let (mut sa, mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32, 0u32);
+        for &p in &row[x0..x1] {
+            let pa = p >> 24;
+            // `255 * 255 = 65025 <= 65535`, so R*A and B*A never collide.
+            let rb_a = (p & 0x00FF_00FF) * pa;
+            sa += pa;
+            sr += rb_a >> 16;
+            sg += ((p >> 8) & 0xFF) * pa;
+            sb += rb_a & 0xFFFF;
+        }
+        strip_a[ox] += sa;
+        strip_r[ox] += sr;
+        strip_g[ox] += sg;
+        strip_b[ox] += sb;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn finalize_opaque_row(
+    out_row: &mut [u32],
+    strip_r: &[u32],
+    strip_g: &[u32],
+    strip_b: &[u32],
+    x_bounds: &[usize],
+    bh: u64,
+    q: u64,
+    uniform_bw: bool,
+) {
+    let w = out_row.len();
+    if uniform_bw {
+        let n = bh * q;
+        if n.is_power_of_two() {
+            let shift = n.trailing_zeros();
+            let half = (n >> 1) as u32;
+            for ox in 0..w {
+                let cr = (strip_r[ox] + half) >> shift;
+                let cg = (strip_g[ox] + half) >> shift;
+                let cb = (strip_b[ox] + half) >> shift;
+                out_row[ox] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+            }
+        } else if n <= MAX_RECIP_DENOM {
+            let half = n >> 1;
+            let recip = ceil_recip(n);
+            for ox in 0..w {
+                let cr = (((strip_r[ox] as u64 + half) * recip) >> RECIP_SHIFT) as u32;
+                let cg = (((strip_g[ox] as u64 + half) * recip) >> RECIP_SHIFT) as u32;
+                let cb = (((strip_b[ox] as u64 + half) * recip) >> RECIP_SHIFT) as u32;
+                out_row[ox] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+            }
+        } else {
+            let half = n >> 1;
+            for ox in 0..w {
+                let cr = ((strip_r[ox] as u64 + half) / n) as u32;
+                let cg = ((strip_g[ox] as u64 + half) / n) as u32;
+                let cb = ((strip_b[ox] as u64 + half) / n) as u32;
+                out_row[ox] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+            }
+        }
+        return;
+    }
+
+    let n_lo = bh * q;
+    let n_hi = bh * (q + 1);
+    if n_hi <= MAX_RECIP_DENOM {
+        let half_lo = n_lo >> 1;
+        let recip_lo = ceil_recip(n_lo);
+        let half_hi = n_hi >> 1;
+        let recip_hi = ceil_recip(n_hi);
+        let q_usize = q as usize;
+        for ox in 0..w {
+            let (half, recip) = if x_bounds[ox + 1] - x_bounds[ox] == q_usize {
+                (half_lo, recip_lo)
+            } else {
+                (half_hi, recip_hi)
+            };
+            let cr = (((strip_r[ox] as u64 + half) * recip) >> RECIP_SHIFT) as u32;
+            let cg = (((strip_g[ox] as u64 + half) * recip) >> RECIP_SHIFT) as u32;
+            let cb = (((strip_b[ox] as u64 + half) * recip) >> RECIP_SHIFT) as u32;
+            out_row[ox] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+        }
+    } else {
+        for ox in 0..w {
+            let n = bh * (x_bounds[ox + 1] - x_bounds[ox]) as u64;
+            let half = n >> 1;
+            let cr = ((strip_r[ox] as u64 + half) / n) as u32;
+            let cg = ((strip_g[ox] as u64 + half) / n) as u32;
+            let cb = ((strip_b[ox] as u64 + half) / n) as u32;
+            out_row[ox] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn finalize_alpha_row_u32(
+    out_row: &mut [u32],
+    strip_a: &[u32],
+    strip_r: &[u32],
+    strip_g: &[u32],
+    strip_b: &[u32],
+    x_bounds: &[usize],
+    bh: u64,
+    q: u64,
+    uniform_bw: bool,
+) {
+    let w = out_row.len();
+    let n_lo = bh * q;
+    let half_lo = n_lo >> 1;
+    let recip_lo = ceil_recip(n_lo);
+    let a_full_lo = 255 * n_lo;
+    let recip_full_lo = if a_full_lo <= MAX_RECIP_DENOM { ceil_recip(a_full_lo) } else { 0 };
+
+    let n_hi = bh * (q + 1);
+    let half_hi = n_hi >> 1;
+    let recip_hi = if uniform_bw { recip_lo } else { ceil_recip(n_hi) };
+    let a_full_hi = 255 * n_hi;
+    let recip_full_hi = if !uniform_bw && a_full_hi <= MAX_RECIP_DENOM {
+        ceil_recip(a_full_hi)
+    } else {
+        0
+    };
+    let q_usize = q as usize;
+
+    for ox in 0..w {
+        let a = strip_a[ox] as u64;
+        if a == 0 {
+            out_row[ox] = 0;
+            continue;
+        }
+        let (half_n, recip_n, a_full, recip_full) = if uniform_bw || x_bounds[ox + 1] - x_bounds[ox] == q_usize {
+            (half_lo, recip_lo, a_full_lo, recip_full_lo)
+        } else {
+            (half_hi, recip_hi, a_full_hi, recip_full_hi)
+        };
+        let ca = (((a + half_n) * recip_n) >> RECIP_SHIFT) as u32;
+        let half_a = a >> 1;
+        let (cr, cg, cb) = if a == a_full && recip_full != 0 {
+            (
+                (((strip_r[ox] as u64 + half_a) * recip_full) >> RECIP_SHIFT) as u32,
+                (((strip_g[ox] as u64 + half_a) * recip_full) >> RECIP_SHIFT) as u32,
+                (((strip_b[ox] as u64 + half_a) * recip_full) >> RECIP_SHIFT) as u32,
+            )
+        } else if a <= MAX_RECIP_DENOM {
+            let recip_a = ceil_recip(a);
+            (
+                (((strip_r[ox] as u64 + half_a) * recip_a) >> RECIP_SHIFT) as u32,
+                (((strip_g[ox] as u64 + half_a) * recip_a) >> RECIP_SHIFT) as u32,
+                (((strip_b[ox] as u64 + half_a) * recip_a) >> RECIP_SHIFT) as u32,
+            )
+        } else {
+            (
+                ((strip_r[ox] as u64 + half_a) / a) as u32,
+                ((strip_g[ox] as u64 + half_a) / a) as u32,
+                ((strip_b[ox] as u64 + half_a) / a) as u32,
+            )
+        };
+        out_row[ox] = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accum_alpha_strip_u64(
+    pixels: &[u32],
+    src_w: usize,
+    y0: usize,
+    y1: usize,
+    x_bounds: &[usize],
+    strip_a: &mut [u64],
+    strip_r: &mut [u64],
+    strip_g: &mut [u64],
+    strip_b: &mut [u64],
+) {
+    let w = strip_a.len();
+    for y in y0..y1 {
+        let row = &pixels[y * src_w..(y + 1) * src_w];
+        for ox in 0..w {
+            let x0 = x_bounds[ox];
+            let x1 = x_bounds[ox + 1];
+            let (mut sa, mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64, 0u64);
+            for &p in &row[x0..x1] {
+                let pa = (p >> 24) as u64;
+                sa += pa;
+                sr += pa * ((p >> 16) & 0xff) as u64;
+                sg += pa * ((p >> 8) & 0xff) as u64;
+                sb += pa * (p & 0xff) as u64;
+            }
+            strip_a[ox] += sa;
+            strip_r[ox] += sr;
+            strip_g[ox] += sg;
+            strip_b[ox] += sb;
+        }
+    }
+}
+
+fn finalize_alpha_row_u64(
+    out_row: &mut [u32],
+    strip_a: &[u64],
+    strip_r: &[u64],
+    strip_g: &[u64],
+    strip_b: &[u64],
+    x_bounds: &[usize],
+    bh: u64,
+) {
+    for ox in 0..out_row.len() {
+        let a = strip_a[ox];
+        if a == 0 {
+            out_row[ox] = 0;
+        } else {
+            let n = bh * (x_bounds[ox + 1] - x_bounds[ox]) as u64;
+            let ca = ((a + n / 2) / n) as u32;
+            let cr = ((strip_r[ox] + a / 2) / a) as u32;
+            let cg = ((strip_g[ox] + a / 2) / a) as u32;
+            let cb = ((strip_b[ox] + a / 2) / a) as u32;
+            out_row[ox] = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+        }
+    }
+}
+
+fn fit_within_u64_strips(
+    pixels: &[u32],
+    src_w: usize,
+    src_h: usize,
+    w: usize,
+    h: usize,
+    x_bounds: &[usize],
+    out: &mut [u32],
+) -> Result<(), Error> {
+    let mut strip_a = reserve_u64s(w)?;
+    let mut strip_r = reserve_u64s(w)?;
+    let mut strip_g = reserve_u64s(w)?;
+    let mut strip_b = reserve_u64s(w)?;
+    for oy in 0..h {
+        let y0 = oy * src_h / h;
+        let y1 = ((oy + 1) * src_h / h).max(y0 + 1);
+        strip_a.fill(0);
+        strip_r.fill(0);
+        strip_g.fill(0);
+        strip_b.fill(0);
+        accum_alpha_strip_u64(
+            pixels,
+            src_w,
+            y0,
+            y1,
+            x_bounds,
+            &mut strip_a,
+            &mut strip_r,
+            &mut strip_g,
+            &mut strip_b,
+        );
+        finalize_alpha_row_u64(
+            &mut out[oy * w..(oy + 1) * w],
+            &strip_a,
+            &strip_r,
+            &strip_g,
+            &strip_b,
+            x_bounds,
+            (y1 - y0) as u64,
+        );
+    }
+    Ok(())
 }
 
 /// Recognises a file by its leading signature bytes.

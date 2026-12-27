@@ -24,14 +24,14 @@ unsafe fn screen() -> Option<Screen> {
     use silkbar_model::ModuleSlot;
     let m = crate::chrome_metrics();
     let (w, h) = (crate::desktop_width().max(0) as usize, crate::desktop_height().max(0) as usize);
-    let target = m.px(sex_pdx::desktop_style::chrome::TARGET) as usize;
+    let target = m.px_pct(sex_pdx::desktop_style::chrome::TARGET) as usize;
     let mut bar = silkbar_model::DEFAULT_SILK_BAR;
-    if !silkbar_model::reflow_chrome(&mut bar, w, m.bar() as usize, target) { return None; }
+    if !silkbar_model::reflow_chrome(&mut bar, w, m.bar_pct() as usize, target) { return None; }
     let s = m.scale().max(1) as usize;
     let chips = &bar.layout[ModuleSlot::Chip0 as usize];
     let left = bar.layout[1..1 + silkbar_model::WORKSPACE_COUNT].iter().filter(|b| b.w > 0).map(|b| b.x + b.w).max().unwrap_or(0) + 8 * s;
     let right = crate::bg_apps_glue::tray_right_edge(chips.x, s);
-    Some(Screen { width: w, height: h, bar: m.bar() as usize, scale: s, right, left, y: chips.y, size: target, gap: 4 * s })
+    Some(Screen { width: w, height: h, bar: m.bar_pct() as usize, scale: s, right, left, y: chips.y, size: target, gap: 4 * s })
 }
 
 fn alive(pd: u32, task: u32) -> bool { crate::running_task(pd) == Some(task) }
@@ -259,4 +259,19 @@ unsafe fn view_receipt(s: &Screen, v: &pt::View, section: Section) {
         },
         _ => {}
     }
+}
+
+/// An item the Shell itself keeps for a program run (Tether's hands indicator):
+/// shown in the panel like the program's own, gone with the run. True when shown.
+pub unsafe fn shell_item(pd: u32, task: u32, id: u8, label: &[u8], colour: u32, tip: &[u8], rows: &[&[u8]]) -> bool {
+    let ok = pt::item_calls(id, label, colour, tip, rows, |w| ItemMsg::decode(w[0], w[1], w[2]).is_some_and(|m| tray().item_msg(pd, task, m)));
+    flush();
+    ok
+}
+
+/// Whether the Shell's item `id` for this run is in the panel.
+pub unsafe fn has_item(pd: u32, task: u32, id: u8) -> bool { tray().items().any(|i| i.pd == pd && i.task == task && i.id == id && i.ready) }
+
+pub unsafe fn remove_shell_item(pd: u32, task: u32, id: u8) {
+    if tray().item_msg(pd, task, ItemMsg::Remove { id }) { flush(); }
 }

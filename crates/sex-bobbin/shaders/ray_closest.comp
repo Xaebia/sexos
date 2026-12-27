@@ -1,0 +1,47 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// The nearest hit of each ray, taking every candidate: the same shader asks the ray
+// tracing cores and walks by itself (`Options::ray_cores`), and `sex-satin`'s
+// `cores_check.rs` compares the two.
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 64) in;
+
+struct Ray {
+    vec3 origin;
+    float tmin;
+    vec3 dir;
+    float tmax;
+    uint flags, mask, pad0, pad1;
+};
+struct Hit {
+    uint kind;
+    float t;
+    int instance, primitive;
+    vec2 uv;
+    uint front, candidates;
+};
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(std430, set = 0, binding = 1) readonly buffer Rays { Ray rays[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Hits { Hit hits[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    Ray r = rays[i];
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, r.flags, r.mask, r.origin, r.tmin, r.dir, r.tmax);
+    uint n = 0u;
+    // Never for ever, whatever the cores say.
+    while (n < 1000u && rayQueryProceedEXT(q)) {
+        n++;
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) rayQueryConfirmIntersectionEXT(q);
+    }
+    Hit h = Hit(rayQueryGetIntersectionTypeEXT(q, true), 0.0, -1, -1, vec2(0.0), 0u, n);
+    if (h.kind != 0u) {
+        h.t = rayQueryGetIntersectionTEXT(q, true);
+        h.instance = rayQueryGetIntersectionInstanceIdEXT(q, true);
+        h.primitive = rayQueryGetIntersectionPrimitiveIndexEXT(q, true);
+        h.uv = rayQueryGetIntersectionBarycentricsEXT(q, true);
+        h.front = rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u;
+    }
+    hits[i] = h;
+}

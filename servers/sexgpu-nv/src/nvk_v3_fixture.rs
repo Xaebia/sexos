@@ -54,6 +54,21 @@ const LABEL: &str = "[nvidia.nvk.v3]";
 const WAIT_BOUND_MS: u64 = 200;
 /// A departed or closing owner's sealed work gets this long before teardown.
 const EXIT_DRAIN_MS: u64 = 1_000;
+/// Address ranges remembered after they were taken off a lane.
+const UNBOUND_KEPT: usize = 128;
+
+struct Unbound {
+    ranges: [(u64, u64, u64); UNBOUND_KEPT],
+    next: usize,
+}
+
+impl Unbound {
+    fn note(&mut self, start: u64, end: u64) {
+        self.ranges[self.next % UNBOUND_KEPT] = (start, end, sex_pdx::get_ticks());
+        self.next = self.next.wrapping_add(1);
+    }
+}
+
 /// Maximum number of concurrent independent Vulkan client sessions.
 const MAX_CLIENTS: usize = 8;
 
@@ -68,6 +83,13 @@ pub const BIND_PAGES: u64 = (LEGACY_BIND_END - LEGACY_BIND_START) / PAGE;
 static PAGES: AtomicU64 = AtomicU64::new(0);
 /// Service lanes (one program channel + VAS each) sharing this arena.
 pub(super) const MAX_LANES: usize = 7;
+/// The service itself as a client: Organza composing for Display on a lane no
+/// program is given. Its ring and status pages stay in PD53.
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+pub(super) const INTERNAL: u32 = n::GPU_PD;
+/// A frame that was not lent but may be partly in reach: the lane has to go.
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+pub(super) const FRAME_STUCK: &str = "frame_stuck";
 const ARENA_PAGES: u64 = 2 * (MAX_CONTEXTS * MAX_LANES) as u64;
 
 /// Client sessions on all lanes holding the GSP performance boost: the clocks
@@ -167,6 +189,9 @@ pub(super) struct Service<'a> {
     park_since: u64,
     pins: alloc::boxed::Box<PinTable>,
     vas: alloc::boxed::Box<DynamicVas>,
+    /// The program has bound memory with [`ring::BIND_CACHED`], so its batches are wrapped
+    /// in L2 cache operations and pages it gives back leave that cache first.
+    caching: bool,
     /// Engines the channel's objects serve (v3::ENGINE_* bits).
     hardware: u64,
     /// Last release payload staged on each context index `k`, across sessions.
@@ -207,6 +232,27 @@ pub(super) struct Service<'a> {
     time_kicks: u64,
     /// TSC ticks spent answering kicks, start to end.
     time_kick_tsc: u64,
+    /// ms with a batch handed to the GPU and not finished, and since when that has been so.
+    time_gpu_ms: u64,
+    gpu_since: Option<u64>,
+    /// ms of that with entries on the ring that the GPU had not fetched, and the longest
+    /// time between two finished batches while one was owed.
+    time_unfetched_ms: u64,
+    unfetched: bool,
+    time_batch_ms: u64,
+    /// ms with a batch begun that stood still at a full ring, how often one stopped there,
+    /// and the most entries the GPU still had to fetch.
+    time_parked_ms: u64,
+    parked_since: Option<u64>,
+    time_parks: u64,
+    most_pending: u32,
+    /// Parks because no slot for the service's own methods was free.
+    time_no_slot: u64,
+    trace: Trace,
+    /// Batches finished at the last pass, and since when.
+    batch_at: (u64, u64),
+    /// The newest address ranges taken off this lane (start, end, tick), for a fault's line.
+    unbound: Unbound,
     time_wait_ms: u64,
     time_waits: u64,
     time_late_wakes: u64,
@@ -264,6 +310,9 @@ struct ServiceGpu<'s, 'a, 'x, 'y> {
     published: [bool; MAX_CONTEXTS],
     /// Milliseconds this kick spent waiting in room() for the GPU to fetch.
     room_ms: u64,
+    /// See [`Service::caching`].
+    caching: &'s mut bool,
+    unbound: &'s mut Unbound,
     /// The serve loop resumes parked batches (`resume_parked`).
     may_park: bool,
 }
@@ -350,6 +399,41 @@ impl ServiceGpu<'_, '_, '_, '_> {
     }
 }
 
+/// Events of [`Trace`]: about two of Fernbank's frames.
+const TRACE_KEPT: usize = 48;
+
+/// The newest events of a lane, for one line a second: `s` a batch handed over whole and
+/// `d` a batch seen done (with the count of both), `p` a batch stopped at a full ring and
+/// `g` it went on (with the entries the GPU still had to fetch).
+struct Trace {
+    events: [(u64, char, u64); TRACE_KEPT],
+    next: usize,
+}
+
+impl Trace {
+    fn add(&mut self, tick: u64, what: char, value: u64) {
+        self.events[self.next % TRACE_KEPT] = (tick, what, value);
+        self.next = self.next.wrapping_add(1);
+    }
+
+    fn oldest_first(&self) -> impl DoubleEndedIterator<Item = &(u64, char, u64)> {
+        let (new, old) = self.events.split_at(self.next % TRACE_KEPT);
+        old.iter().chain(new).filter(|event| event.1 != ' ')
+    }
+
+    fn last_park(&self) -> char {
+        self.oldest_first().rev().map(|event| event.1).find(|what| matches!(what, 'p' | 'g')).unwrap_or('g')
+    }
+
+    fn line(&self, now: u64) -> alloc::string::String {
+        let mut line = alloc::string::String::new();
+        for (tick, what, value) in self.oldest_first() {
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" {}:{}{}", now.wrapping_sub(*tick), what, value));
+        }
+        line
+    }
+}
+
 /// How long a full ring may go without the GPU fetching an entry before the
 /// batch's context is lost (restarts whenever GPFIFO get moves).
 const ROOM_MS: u64 = 10_000;
@@ -364,15 +448,24 @@ const PROBE_MS: u64 = 1_000;
 const WAIT_SLEEP_MS: u64 = 2;
 
 impl Gpu for ServiceGpu<'_, '_, '_, '_> {
-    /// One entry and the batch's release fit. If not, what is staged goes to the GPU so
+    /// One entry and what goes around a batch fit. If not, what is staged goes to the GPU so
     /// that it makes room, and the batch goes on when the serve loop comes round again:
     /// the other programs' calls are not kept waiting for this one's full ring.
     fn has_room(&mut self) -> bool {
-        if !self.may_park || !matches!(self.channel.has_room(self.bar0, 2), Ok(false)) {
+        if !self.may_park || !matches!(self.channel.has_room(self.bar0, 4), Ok(false)) {
             return true; // room, or an error that room() reports
         }
         // SAFETY: as in `room`.
         unsafe { self.channel.publish(self.bar0) }.is_err()
+    }
+
+    fn begin(&mut self) -> Result<(), ()> {
+        if *self.caching {
+            // The program wrote its data before it handed the batch over.
+            self.room()?;
+            self.channel.stage_service(self.bar0, &push::forget_cpu_memory()).map_err(|_| ())?;
+        }
+        Ok(())
     }
 
     fn exec(&mut self, _: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()> {
@@ -412,6 +505,10 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
         let va = self.channel.release_va_for(k).ok_or(())?;
         let payload = ctx.base.wrapping_add(point as u32);
         let words = push::release(va, u64::from(payload)).ok_or(())?;
+        if *self.caching {
+            self.room()?;
+            self.channel.stage_service(self.bar0, &push::write_back()).map_err(|_| ())?;
+        }
         self.room()?;
         self.channel.stage_service(self.bar0, &words).map_err(|_| ())?;
         // SAFETY: every staged entry names mapped pages whose bindings stay
@@ -452,7 +549,8 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
     }
 
     fn bind(&mut self, va: u64, object: u64, offset: u64, bytes: u64, kind: u32) -> Result<(), ()> {
-        let kind = u8::try_from(kind).map_err(|_| ())?;
+        let cached = kind & ring::BIND_CACHED != 0;
+        let kind = u8::try_from(kind & !ring::BIND_CACHED).map_err(|_| ())?;
         let pin = self
             .pins
             .get(object)
@@ -476,6 +574,19 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
                     kind,
                 )
             }
+        } else if cached {
+            *self.caching = true;
+            unsafe {
+                self.vas.map_cached(
+                    self.bar0,
+                    self.clock,
+                    va,
+                    bytes / PAGE,
+                    pin.device_address + offset,
+                    owned,
+                    kind,
+                )
+            }
         } else {
             unsafe {
                 self.vas.map_coherent(
@@ -490,13 +601,14 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             }
         };
         log!(
-            "{} phase=bind object={} va={:#x} bytes={:#x} kind={} aperture={} addr={:#x} result={:?}",
+            "{} phase=bind object={} va={:#x} bytes={:#x} kind={} aperture={} cached={} addr={:#x} result={:?}",
             LABEL,
             object,
             va,
             bytes,
             kind,
             if pin.is_vram { "vram" } else { "sysmem" },
+            (cached && !pin.is_vram) as u8,
             pin.device_address + offset,
             result
         );
@@ -512,6 +624,7 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             log!("{} phase=unbind_refused va={:#x} bytes={:#x} mappings={}", LABEL, va, bytes, self.pins.mapping_count());
             return Err(());
         }
+        self.unbound.note(va, va + bytes);
         let pins = &self.pins;
         let result = unsafe {
             self.vas
@@ -524,7 +637,11 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             bytes,
             result
         );
-        result.map_err(|_| ())
+        result.map_err(|_| ())?;
+        if *self.caching {
+            super::program_channel::empty_l2(self.bar0, self.clock).map_err(|_| ())?;
+        }
+        Ok(())
     }
 
     fn sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
@@ -611,6 +728,7 @@ impl<'a> Service<'a> {
             irq,
             vram: None,
             wash: None,
+            caching: false,
             slot: None,
             dead: false,
             stopped: false,
@@ -628,6 +746,19 @@ impl<'a> Service<'a> {
             time_room_ms: 0,
             time_kicks: 0,
             time_kick_tsc: 0,
+            time_gpu_ms: 0,
+            gpu_since: None,
+            time_unfetched_ms: 0,
+            unfetched: false,
+            time_batch_ms: 0,
+            time_parked_ms: 0,
+            parked_since: None,
+            time_parks: 0,
+            most_pending: 0,
+            time_no_slot: 0,
+            trace: Trace { events: [(0, ' ', 0); TRACE_KEPT], next: 0 },
+            batch_at: (0, 0),
+            unbound: Unbound { ranges: [(0, 0, 0); UNBOUND_KEPT], next: 0 },
             waiters: [None; MAX_CLIENTS],
             live: false,
             slept_out: false,
@@ -716,6 +847,49 @@ impl<'a> Service<'a> {
                 !c.is_bind && self.completed(k) < self.queues.sealed(c.slot).unwrap_or(0)
             })
         })
+    }
+
+    /// [`Self::refresh_status`], and adds up how long the GPU has owed this lane work. A
+    /// program that waits long while `gpu_ms` stays well below the window's length leaves
+    /// the GPU idle between its batches.
+    ///
+    /// `unfetched_ms` is the part of it in which the GPU had not even fetched all entries:
+    /// near `gpu_ms` with short batches means that it did not hear the doorbell.
+    pub(super) fn count_gpu_time(&mut self, bar0: &mut Bar0) -> bool {
+        let owes = self.refresh_status();
+        let now = sex_pdx::get_ticks();
+        let done = (0..MAX_CONTEXTS).fold(0u64, |sum, k| sum.wrapping_add(self.completed(k)));
+        if let Some(since) = self.gpu_since {
+            let ms = now.wrapping_sub(since);
+            self.time_gpu_ms += ms;
+            if self.unfetched {
+                self.time_unfetched_ms += ms;
+            }
+            self.time_batch_ms = self.time_batch_ms.max(now.wrapping_sub(self.batch_at.1));
+        }
+        if done != self.batch_at.0 {
+            self.trace.add(now, 'd', done);
+        }
+        if done != self.batch_at.0 || self.gpu_since.is_none() {
+            self.batch_at = (done, now);
+        }
+        if let Some(since) = self.parked_since {
+            self.time_parked_ms += now.wrapping_sub(since);
+        }
+        self.parked_since = self.queues.midway().map(|_| now);
+        self.gpu_since = owes.then_some(now);
+        self.unfetched = owes && self.fifo(bar0).is_some_and(|(get, put, _)| get != put);
+        owes
+    }
+
+    /// What this lane knows about the address a fault names: whether it is mapped, and how
+    /// long ago it was taken off, if that is among the last [`UNBOUND_KEPT`] times.
+    #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
+    pub(super) fn say_address(&self, va: u64) {
+        let page = va & !(PAGE - 1);
+        let ago = self.unbound.ranges.iter().filter(|(start, end, _)| (*start..*end).contains(&page))
+            .map(|(.., tick)| sex_pdx::get_ticks().wrapping_sub(*tick)).min();
+        log!("{} phase=fault_at va={:#x} mapped={} unbound_ms_ago={:?}", LABEL, va, self.pins.is_mapped(page) as u8, ago);
     }
 
     /// Called once by a serve loop that runs [`Self::finish_waits`] and
@@ -911,8 +1085,10 @@ impl<'a> Service<'a> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
     }
 
+    /// App clients only: PD53's own internal session (Organza) never keeps the GPU
+    /// wanted or a release busy (x17 v530: every off refused with holds=1).
     pub(super) fn active_client_count(&self) -> usize {
-        self.clients.iter().flatten().count()
+        self.clients.iter().flatten().filter(|c| c.pd != INTERNAL).count()
     }
 
     fn context_for(&self, m: &PdxMessage, token: u64) -> Option<(usize, Context)> {
@@ -927,6 +1103,10 @@ impl<'a> Service<'a> {
     }
 
     fn ensure_watch(&mut self, caller: u32) -> Result<Option<u32>, u64> {
+        // The service's own session (Organza for Display) has no run to watch.
+        if caller == INTERNAL && self.client_idx(caller).is_some() {
+            return Ok(None);
+        }
         let Some(idx) = self.client_idx(caller) else {
             return Err(v3::STALE);
         };
@@ -940,7 +1120,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn max_pin_pages(&self) -> u64 {
+    pub(super) fn max_pin_pages(&self) -> u64 {
         if self.vas.has_dynamic_pool() {
             MAX_PIN_PAGES
         } else {
@@ -1018,6 +1198,21 @@ impl<'a> Service<'a> {
                         let already_boosted = self.clients[idx].is_some_and(|c| c.boosted);
                         if !already_boosted {
                             let ok = if BOOSTS.load(Ordering::Relaxed) == 0 {
+                                // NVIDIA's driver tells GSP-RM AC or battery at init on
+                                // laptops; GSP picks its clock and power policy from it.
+                                // The ACPI service reports it (POWER_SOURCE_OP). Not told
+                                // yet: leave GSP's own default.
+                                let source = crate::POWER_SOURCE.load(core::sync::atomic::Ordering::Relaxed);
+                                if source != crate::POWER_UNKNOWN {
+                                    let on_ac = source == crate::POWER_AC;
+                                    let src = session.set_power_source(bar0, clock, on_ac);
+                                    log!(
+                                        "{} phase=power_source ac={} caller={} result={:?}",
+                                        LABEL, on_ac as u8, m.caller_pd, src
+                                    );
+                                } else {
+                                    log!("{} phase=power_source unknown caller={}", LABEL, m.caller_pd);
+                                }
                                 let res = session.set_perf_boost(
                                     bar0,
                                     clock,
@@ -1194,11 +1389,14 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).version).write_volatile(ring::VERSION);
             addr_of_mut!((*s).epoch).write_volatile(self.epoch);
             addr_of_mut!((*s).context).write_volatile(token);
-            addr_of_mut!((*s).reserved).write_volatile(if self.live { ring::STATUS_LIVE } else { 0 });
+            addr_of_mut!((*s).reserved).write_volatile(ring::STATUS_CACHED_BINDS | if self.live { ring::STATUS_LIVE } else { 0 });
             addr_of_mut!((*s).release_va).write_volatile(release_va);
         }
         use sex_pdx::app_lifecycle as life;
         let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
+            if caller == INTERNAL {
+                return Ok((task, ring_page(page) as u64, status_page(page) as u64));
+            }
             let ring_va = life::lend(caller, ring_page(page) as u64, true).map_err(|e| ("lend_ring", e))?;
             let status_va = life::lend(caller, status_page(page) as u64, false).map_err(|e| {
                 take_page_back(caller, ring_va);
@@ -1500,17 +1698,24 @@ impl<'a> Service<'a> {
         // 106 for 60 s, 4.3 million kicks) is lost after STALL_MS rather than waited
         // on for good; the line names the entry it is stuck behind.
         let now = sex_pdx::get_ticks();
+        self.count_gpu_time(bar0);
         if now.wrapping_sub(self.probe_at) >= PROBE_MS {
             if self.time_kicks != 0 {
                 log!(
-                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={}",
+                    "{} phase=time window_ms={} bind_ms={} queue_ms={} room_ms={} kicks={} kick_us={} wait_ms={} waits={} late_wakes={} gpu_ms={} unfetched_ms={} longest_batch_ms={} parked_ms={} parks={} no_slot={} most_entries={}/{}",
                     LABEL, now.wrapping_sub(self.probe_at), self.time_bind_ms, self.time_queue_ms,
                     self.time_room_ms, self.time_kicks,
                     self.time_kick_tsc / super::TSC_PER_US.load(super::Ordering::Relaxed).max(1),
-                    self.time_wait_ms, self.time_waits, self.time_late_wakes
+                    self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_gpu_ms,
+                    self.time_unfetched_ms, self.time_batch_ms, self.time_parked_ms, self.time_parks,
+                    self.time_no_slot, self.most_pending, self.channel.entries()
                 );
                 (self.time_bind_ms, self.time_queue_ms, self.time_room_ms, self.time_kicks) = (0, 0, 0, 0);
                 (self.time_wait_ms, self.time_waits, self.time_late_wakes, self.time_kick_tsc) = (0, 0, 0, 0);
+                (self.time_gpu_ms, self.time_unfetched_ms, self.time_batch_ms) = (0, 0, 0);
+                log!("{} phase=trace ms_ago:event={}", LABEL, self.trace.line(now).as_str());
+                (self.time_parked_ms, self.time_parks, self.most_pending) = (0, 0, 0);
+                self.time_no_slot = 0;
             }
             self.probe_at = now;
             // A program lane is judged by `watch_stalls`, which tells its programs through
@@ -1555,7 +1760,7 @@ impl<'a> Service<'a> {
                 self.kick_count
             );
         }
-        self.publish_status();
+        self.count_gpu_time(bar0);
         match drained {
             Drain::Lost(_) => v3::LOST,
             _ => 0,
@@ -1591,6 +1796,8 @@ impl<'a> Service<'a> {
             sealed,
             published: [false; MAX_CONTEXTS],
             room_ms: 0,
+            caching: &mut self.caching,
+            unbound: &mut self.unbound,
             may_park: self.live,
         };
         let started = sex_pdx::get_ticks();
@@ -1611,6 +1818,25 @@ impl<'a> Service<'a> {
                 }
                 any_published = true;
             }
+        }
+        // The GPU starts on a long batch while its program still writes the rest of it.
+        if self.live && gpu.channel.has_staged() {
+            // SAFETY: as in `room`.
+            let _ = unsafe { gpu.channel.publish(gpu.bar0) };
+        }
+        self.most_pending = self.most_pending.max(gpu.channel.pending(gpu.bar0).unwrap_or(0));
+        let no_slot = gpu.channel.lacks_slot(gpu.bar0);
+        let parked = matches!(drained, Drain::Parked);
+        self.time_parks += u64::from(parked);
+        self.time_no_slot += u64::from(parked && no_slot);
+        let now = sex_pdx::get_ticks();
+        if any_published {
+            let sealed = self.contexts.iter().flatten()
+                .fold(0u64, |sum, c| sum.wrapping_add(self.queues.sealed(c.slot).unwrap_or(0)));
+            self.trace.add(now, 's', sealed);
+        }
+        if parked != (self.trace.last_park() == 'p') {
+            self.trace.add(now, if parked { 'p' } else { 'g' }, u64::from(gpu.channel.pending(gpu.bar0).unwrap_or(0)));
         }
         // Resume any parked bind contexts belonging to this client.
         for k in 0..MAX_CONTEXTS {
@@ -1824,6 +2050,10 @@ impl<'a> Service<'a> {
         );
 
         let mut unmap_ok = all_drained;
+        #[cfg(feature = "organza-service")]
+        if all_drained {
+            unmap_ok = self.end_frames(bar0, clock);
+        }
         if all_drained {
             while let Some((start, end)) = self.pins.pop_caller_sparse(caller) {
                 let pins = &self.pins;
@@ -1860,12 +2090,23 @@ impl<'a> Service<'a> {
                     "{} phase=unbind va={:#x} bytes={:#x} caller={} result={:?} why={}",
                     LABEL, start, end - start, caller, result, why
                 );
+                self.unbound.note(start, end);
                 if result.is_err() {
                     unmap_ok = false;
                 }
             }
         }
 
+        if unmap_ok && self.caching {
+            // Another program may get these pages next.
+            match super::program_channel::empty_l2(bar0, clock) {
+                Ok(()) => self.caching = false,
+                Err(error) => {
+                    log!("{} phase=l2_kept caller={} reason={:?}", LABEL, caller, error);
+                    unmap_ok = false;
+                }
+            }
+        }
         if unmap_ok {
             // The caller still counts. Its work has drained and its mappings are gone.
             if self.active_client_count() <= 1 {
@@ -1874,13 +2115,8 @@ impl<'a> Service<'a> {
                     log!("{} phase=tables_kept caller={} reason={}", LABEL, caller, error);
                 }
             }
-            let mut objects = [0u64; sex_gpu_nv::vas_map::MAX_PINS];
-            let mut count = 0;
-            for p in self.pins.caller_pins(caller) {
-                objects[count] = p.object;
-                count += 1;
-            }
-            for &obj in &objects[..count] {
+            let objects: alloc::vec::Vec<u64> = self.pins.caller_pins(caller).map(|p| p.object).collect();
+            for obj in objects {
                 if let Some(pin) = self.pins.get(obj) {
                     if pin.is_vram {
                         if let Some((pool, slot)) = self.vram.as_ref() {
@@ -2091,5 +2327,188 @@ pub(super) fn serve(
         queue.wait_for_activity();
         #[cfg(not(feature = "nvk-submit-service"))]
         sex_pdx::sys_wait_self();
+    }
+}
+
+/// A context of the service's own session: its index and queue token.
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InternalCtx {
+    k: usize,
+    token: u64,
+}
+
+#[cfg_attr(not(feature = "organza-service"), allow(dead_code))]
+impl Service<'_> {
+    /// Opens the service's own session on this lane with a context for
+    /// `engines` and a bind context. None when the lane is in use.
+    pub(super) fn open_internal(&mut self, engines: u64) -> Option<(InternalCtx, InternalCtx)> {
+        if self.client_idx(INTERNAL).is_none() {
+            let idx = self.clients.iter().position(Option::is_none)?;
+            self.clients[idx] = Some(ClientSession { pd: INTERNAL, task: None, active_contexts: 0, boosted: false });
+        }
+        let make = |s: &mut Self, engines: u64, is_bind: bool| -> Option<InternalCtx> {
+            let k = s.contexts.iter().position(Option::is_none)?;
+            let token = s.create_context(INTERNAL, k, engines, is_bind);
+            (!v3::is_error(token)).then_some(InternalCtx { k, token })
+        };
+        let draw = make(self, engines, false)?;
+        let bind = make(self, v3::ENGINE_BIND, true)?;
+        log!("{} phase=internal_open draw={:#x} bind={:#x} engines={:#x}", LABEL, draw.token, bind.token, engines);
+        Some((draw, bind))
+    }
+
+    /// Makes `pages` at `device_address`, memory PD53's devices already reach
+    /// (its DMA pool, an OP_LEND or OP_LEND_SELF result), a BIND object.
+    pub(super) fn pin_device(&mut self, device_address: u64, pages: u64) -> Option<u64> {
+        if pages == 0 || pages > self.max_pin_pages() || self.pins.pin_count() >= sex_gpu_nv::vas_map::MAX_PINS {
+            return None;
+        }
+        self.pins.insert(INTERNAL, 0, device_address, pages)
+    }
+
+    #[allow(dead_code)]
+    /// Forgets a [`Service::pin_device`] object once it is unbound; the caller
+    /// gives the loan back itself.
+    pub(super) fn unpin_device(&mut self, object: u64) -> bool {
+        self.pins.remove_if_unbound(object).is_ok()
+    }
+
+    /// Zeroed DEVICE_LOCAL VRAM from this lane's pool.
+    pub(super) fn vram_internal(&mut self, bar0: &mut Bar0, pages: u64) -> Option<u64> {
+        let object = self.vram_alloc(bar0, INTERNAL, pages);
+        (!v3::is_error(object)).then_some(object)
+    }
+
+    /// Queues `records` and a seal on `c`, runs them, returns the seal point.
+    pub(super) fn submit_internal(
+        &mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+        c: InternalCtx, records: &[ring::Record],
+    ) -> Option<u64> {
+        let ctx = self.contexts[c.k].filter(|x| x.token == c.token)?;
+        let page = self.page_base + c.k;
+        let r = ring_page(page);
+        let point = self.queues.sealed(ctx.slot).unwrap_or(0) + 1;
+        // SAFETY: the service's own ring page; no program holds a loan of it.
+        unsafe {
+            let tail = addr_of!((*r).tail).read_volatile();
+            let head = self.queues.head(ctx.slot).unwrap_or(tail);
+            if tail.wrapping_sub(head) as usize + records.len() + 1 > ring::RECORDS {
+                return None;
+            }
+            let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
+            for (i, rec) in records.iter().chain(core::iter::once(&seal)).enumerate() {
+                addr_of_mut!((*r).records[(tail as usize + i) % ring::RECORDS]).write_volatile(*rec);
+            }
+            addr_of_mut!((*r).tail).write_volatile(tail.wrapping_add(records.len() as u32 + 1));
+        }
+        if self.kick(session, bar0, clock, INTERNAL, ctx.slot) != 0 {
+            return None;
+        }
+        Some(point)
+    }
+
+    /// Waits until `c` has passed `point`, at most `max_ms`.
+    pub(super) fn wait_internal(
+        &mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, clock: &mut GuardClock,
+        c: InternalCtx, point: u64, max_ms: u64,
+    ) -> bool {
+        let started = sex_pdx::get_ticks();
+        loop {
+            match self.wait(session, bar0, clock, c.k, point) {
+                v3::WAIT_DONE => return true,
+                v3::WAIT_AGAIN if sex_pdx::get_ticks().wrapping_sub(started) < max_ms => {}
+                _ => return false,
+            }
+        }
+    }
+
+    /// `pd`'s object by the number the service gave it.
+    pub(super) fn pin_of(&self, pd: u32, object: u64) -> Option<sex_gpu_nv::vas_map::Pin> {
+        self.pins.get(object).filter(|pin| pin.caller == pd)
+    }
+
+    /// Whether `point` of `pd`'s context is done; None when the context is gone or lost.
+    pub(super) fn rendered(&self, pd: u32, token: u64, point: u64) -> Option<bool> {
+        let (k, slot) = (0..MAX_CONTEXTS).find_map(|k| {
+            self.contexts[k].filter(|c| c.token == token && c.owner_pd == pd).map(|c| (k, c.slot))
+        })?;
+        if self.dead || self.queues.lost(slot).unwrap_or(1) != 0 {
+            return None;
+        }
+        Some(self.completed(k) >= point)
+    }
+
+    /// Lets this lane's program draw into `memory`, a loan PD53 holds (Display's frame
+    /// spans), at `va`, an address the program left free. The answer names it for
+    /// [`Self::frame_back`]; PD53 keeps the loan until [`Self::frame_lent`] is false.
+    pub(super) fn lend_frame(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, pd: u32, va: u64,
+        memory: core::ops::Range<u64>) -> Result<u64, &'static str> {
+        if self.dead || !self.serves(pd) {
+            return Err("no_program");
+        }
+        let bytes = memory.end.checked_sub(memory.start).ok_or("range")?;
+        self.pins.free_for_frame(va, bytes)?;
+        let object = self.pins.insert(INTERNAL, va, memory.start, bytes / PAGE).ok_or("full")?;
+        if self.pins.record_bind(va, bytes, object).is_err() {
+            let _ = self.pins.remove_if_unbound(object);
+            return Err("full");
+        }
+        // SAFETY: the serve loop owns PRAMIN; the loan stays until the frame is back.
+        let mapped = unsafe { self.vas.map_coherent(bar0, clock, va, bytes / PAGE, memory.start, memory, 0) };
+        if let Err(error) = mapped {
+            // Part of it may be mapped. If that can't be undone, the frame stays lent.
+            let undone = self.frame_back(bar0, clock, object);
+            log!("{} phase=frame_refused pd={} va={:#x} reason={} undone={:?}", LABEL, pd, va, error, undone);
+            return Err(if undone.is_ok() { error } else { FRAME_STUCK });
+        }
+        Ok(object)
+    }
+
+    /// Takes a frame out of the program's address space. Only once the program's work on
+    /// it is done ([`Self::rendered`]): a later write faults this lane, and only this one.
+    pub(super) fn frame_back(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, object: u64)
+        -> Result<(), &'static str> {
+        let Some(pin) = self.lent_frame(object) else { return Ok(()) };
+        let bytes = pin.pages * PAGE;
+        let pins = &self.pins;
+        // SAFETY: the serve loop owns PRAMIN; the invalidate ends before the loan does.
+        unsafe { self.vas.unmap_range(bar0, clock, pin.address, pin.pages, |page| pins.is_sparse(page)) }?;
+        self.pins.record_unbind_for(INTERNAL, pin.address, bytes).map_err(|()| "table")?;
+        self.pins.remove_if_unbound(object).map(|_| ()).map_err(|_| "bound")
+    }
+
+    pub(super) fn frame_lent(&self, object: u64) -> bool {
+        self.lent_frame(object).is_some()
+    }
+
+    fn lent_frame(&self, object: u64) -> Option<sex_gpu_nv::vas_map::Pin> {
+        self.pin_of(INTERNAL, object).filter(|pin| pin.address != 0)
+    }
+
+    /// The program is leaving and its work has drained: every frame comes back.
+    fn end_frames(&mut self, bar0: &mut Bar0, clock: &mut GuardClock) -> bool {
+        loop {
+            let Some(pin) = self.pins.caller_pins(INTERNAL).find(|pin| pin.address != 0) else { return true };
+            if let Err(error) = self.frame_back(bar0, clock, pin.object) {
+                log!("{} phase=frame_kept object={} va={:#x} reason={}", LABEL, pin.object, pin.address, error);
+                return false;
+            }
+        }
+    }
+
+    /// Maps memory another lane's program owns, read only. The caller keeps the list and
+    /// unmaps it before that memory goes back.
+    pub(super) fn map_shared(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, va: u64,
+        memory: core::ops::Range<u64>, vram: bool, kind: u8) -> Result<(), &'static str> {
+        let pages = (memory.end - memory.start) / PAGE;
+        // SAFETY: the serve loop owns PRAMIN; the memory stays the program's until unmapped.
+        unsafe { self.vas.map_read_only(bar0, clock, va, pages, memory.start, memory, vram, kind) }
+    }
+
+    pub(super) fn unmap_shared(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, va: u64, bytes: u64)
+        -> Result<(), &'static str> {
+        // SAFETY: the desktop waits for each of its submits, so none reads this now.
+        unsafe { self.vas.unmap_range(bar0, clock, va, bytes / PAGE, |_| false) }
     }
 }

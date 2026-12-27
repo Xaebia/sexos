@@ -137,7 +137,9 @@ impl<'a> Parser<'a> {
             if is_white(b) || is_delim(b) { break; }
             self.pos += 1;
             if b == b'#' {
-                let h = self.data.get(self.pos..self.pos + 2).and_then(|h| std::str::from_utf8(h).ok())
+                let h = self.pos.checked_add(2)
+                    .and_then(|end| self.data.get(self.pos..end))
+                    .and_then(|h| std::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok());
                 if let Some(v) = h { out.push(v); self.pos += 2; continue; }
             }
@@ -274,9 +276,11 @@ pub fn parse_number(w: &[u8]) -> Option<Object> {
 }
 
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() { return Some(0); }
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
 pub fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() { return Some(hay.len()); }
     hay.windows(needle.len()).rposition(|w| w == needle)
 }

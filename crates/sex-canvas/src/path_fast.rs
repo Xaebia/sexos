@@ -167,7 +167,7 @@ impl Affine2D {
     /// Computes the inverse transform, or `None` if singular.
     pub fn invert(&self) -> Option<Self> {
         let det = self.determinant();
-        if fabsf(det) <= 1.0e-12 {
+        if !det.is_finite() || fabsf(det) <= 1.0e-12 {
             return None;
         }
         let inv = 1.0 / det;
@@ -681,7 +681,11 @@ pub fn flatten_quadratic(
     tolerance: f32,
     out: &mut Vec<Point2D>,
 ) {
-    let tol = tolerance.max(1.0e-3);
+    let tol = if tolerance.is_finite() {
+        tolerance.max(1.0e-3)
+    } else {
+        DEFAULT_FLATNESS_TOLERANCE
+    };
     // Midpoint deviation of quadratic Bezier from its chord is |(p0 + p2)/2 - p1| / 2.
     // Checking |p0 - 2*p1 + p2|^2 <= (4 * tol)^2 avoids sqrt in the hot loop.
     let tol_sq = (4.0 * tol) * (4.0 * tol);
@@ -698,7 +702,8 @@ fn flatten_quad_rec(
 ) {
     let dx = p0.x - 2.0 * p1.x + p2.x;
     let dy = p0.y - 2.0 * p1.y + p2.y;
-    if depth == 0 || (dx * dx + dy * dy) <= tol_sq {
+    let err_sq = dx * dx + dy * dy;
+    if depth == 0 || !err_sq.is_finite() || err_sq <= tol_sq {
         out.push(p2);
         return;
     }
@@ -719,7 +724,11 @@ pub fn flatten_cubic(
     tolerance: f32,
     out: &mut Vec<Point2D>,
 ) {
-    let tol = tolerance.max(1.0e-3);
+    let tol = if tolerance.is_finite() {
+        tolerance.max(1.0e-3)
+    } else {
+        DEFAULT_FLATNESS_TOLERANCE
+    };
     // Standard cubic flatness bound: max(|3*p1 - 2*p0 - p3|^2, |3*p2 - p0 - 2*p3|^2) <= 16 * tol^2.
     let tol_sq = 16.0 * tol * tol;
     flatten_cubic_rec(p0, p1, p2, p3, tol_sq, MAX_SUBDIV_DEPTH, out);
@@ -738,8 +747,9 @@ fn flatten_cubic_rec(
     let uy = 3.0 * p1.y - 2.0 * p0.y - p3.y;
     let vx = 3.0 * p2.x - p0.x - 2.0 * p3.x;
     let vy = 3.0 * p2.y - p0.y - 2.0 * p3.y;
-    let err_sq = (ux * ux + uy * uy).max(vx * vx + vy * vy);
-    if depth == 0 || err_sq <= tol_sq {
+    let u_sq = ux * ux + uy * uy;
+    let v_sq = vx * vx + vy * vy;
+    if depth == 0 || !u_sq.is_finite() || !v_sq.is_finite() || u_sq.max(v_sq) <= tol_sq {
         out.push(p3);
         return;
     }
@@ -983,7 +993,10 @@ pub fn fill_polygons(
     mode: FillMode,
     paint: PaintSource<'_>,
 ) {
-    if width == 0 || height == 0 || buf.len() < width * height {
+    let Some(len) = width.checked_mul(height) else {
+        return;
+    };
+    if len == 0 || buf.len() < len {
         return;
     }
 
@@ -998,8 +1011,15 @@ pub fn fill_polygons(
         for i in 0..poly.len() {
             let p0 = poly[i];
             let p1 = poly[(i + 1) % poly.len()];
+            if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() {
+                continue;
+            }
             let dy = p1.y - p0.y;
             if fabsf(dy) <= 1.0e-6 {
+                continue;
+            }
+            let dx_dy = (p1.x - p0.x) / dy;
+            if !dx_dy.is_finite() {
                 continue;
             }
             let (y_min, y_max, x_at_ymin, dir) = if p1.y > p0.y {
@@ -1020,7 +1040,7 @@ pub fn fill_polygons(
                 y_min,
                 y_max,
                 x_at_ymin,
-                dx_dy: (p1.x - p0.x) / dy,
+                dx_dy,
                 dir,
             });
         }
@@ -1214,7 +1234,9 @@ impl<'a> Canvas2DFast<'a> {
 
     #[inline]
     pub fn set_tolerance(&mut self, tolerance: f32) {
-        self.tolerance = tolerance.max(1.0e-3);
+        if tolerance.is_finite() {
+            self.tolerance = tolerance.max(1.0e-3);
+        }
     }
 
     #[inline]

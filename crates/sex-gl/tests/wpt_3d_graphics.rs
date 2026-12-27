@@ -716,7 +716,7 @@ fn wpt_webgl2_vao_instancing_ubo_std140_and_mip_cubemap() {
     assert!(vaos.active_mut().set_divisor(1, 2)); // advance every 2 instances
 
     let draw = InstancedDrawCall::arrays(0x0004, 0, 36, 4).with_base_instance(2);
-    let schedule = draw.plan_all_instances(vaos.active());
+    let schedule: Vec<_> = draw.plan_all_instances(vaos.active()).collect();
     assert_eq!(schedule.len(), 4);
     // effective_instance = 2, 3, 4, 5 -> step = 1, 1, 2, 2 -> byte_offset = 64, 64, 128, 128
     assert_eq!(schedule[0][0].byte_offset, 64);

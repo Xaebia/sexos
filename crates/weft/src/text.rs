@@ -179,7 +179,45 @@ impl Fonts {
     }
 
     /// The advance of each character of `text` in pixels, kerning included.
+    /// Shapes Arabic contextual forms and Lam-Alef ligatures so advances match
+    /// rendered glyphs, while keeping `out.len() == text.chars().count()`.
     pub fn advances(&self, face: Face, px: f32, text: &str, out: &mut Vec<f32>) {
+        if sex_font::needs_arabic_shaping(text) {
+            let (shaped, offsets) = sex_font::shape_arabic_with_offsets(text);
+            let s = Self::units(px);
+            let mut prev: Option<(u8, GlyphId)> = None;
+            let mut shaped_adv = Vec::with_capacity(offsets.len());
+            for c in shaped.chars() {
+                let r = self.resolve(face, c);
+                let mut adv = match r {
+                    _ if Self::invisible(c) => 0,
+                    Some((id, g)) => self.font(id).map_or(0, |f| f.advance_synthetic(g, s, Self::synth(id, face))),
+                    None if self.is_emoji(face, c) => ((Self::emoji_side(px) as f32 + px * 0.1) * 256.0) as i32,
+                    None => (px * 0.6 * 256.0) as i32,
+                };
+                if let (Some((pi, pg)), Some((id, g))) = (prev, r) {
+                    if pi == id { if let Some(f) = self.font(id) { adv += f.kerning(pg, g, s); } }
+                }
+                shaped_adv.push(adv as f32 / 256.0);
+                prev = r;
+            }
+            // Map back to 1 advance per logical char (Lam-Alef assigns ligature width to Lam, 0 to Alef).
+            let mut si = 0usize;
+            for (byte_idx, _) in text.char_indices() {
+                let mut sum = 0.0;
+                while si < offsets.len() && offsets[si] == byte_idx {
+                    sum += shaped_adv[si];
+                    si += 1;
+                }
+                out.push(sum);
+            }
+            return;
+        }
+        self.advances_raw(face, px, text, out);
+    }
+
+    /// Raw advances for an already-shaped / visual string.
+    pub fn advances_raw(&self, face: Face, px: f32, text: &str, out: &mut Vec<f32>) {
         let s = Self::units(px);
         let mut prev: Option<(u8, GlyphId)> = None;
         for c in text.chars() {
@@ -301,6 +339,19 @@ impl Fonts {
         }
         Some(text.len())
     }
+}
+
+/// Shapes Arabic contextual forms + Lam-Alef ligatures and reorders visual runs via UAX #9.
+pub fn visual_line(text: &str, base_rtl: bool) -> alloc::string::String {
+    if text.is_ascii() {
+        return alloc::string::String::from(text);
+    }
+    let dir = if base_rtl {
+        sex_font::BaseDirection::Rtl
+    } else {
+        sex_font::BaseDirection::Auto
+    };
+    sex_font::shape_and_reorder_bidi(text, dir)
 }
 
 /// Paragraphs of `text` (split at `\n`) with their byte offsets.

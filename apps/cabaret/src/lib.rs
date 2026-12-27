@@ -84,6 +84,7 @@ pub mod sexos_runtime {
         pub virtual_cam_ring: VirtualCamRing,
         pub window_capture_flags: Option<WindowCaptureFlagsReq>,
         pub session_spec: StudioSessionSpec,
+        pub last_virtual_cam_active: bool,
     }
 
     impl SexosBroadcastRuntime {
@@ -125,6 +126,7 @@ pub mod sexos_runtime {
                 virtual_cam_ring,
                 window_capture_flags,
                 session_spec,
+                last_virtual_cam_active: studio.virtual_cam.active,
             }
         }
 
@@ -137,6 +139,17 @@ pub mod sexos_runtime {
                 || studio.recording.state == RecordingState::Recording
                 || studio.virtual_cam.active;
             self.session_spec.tally_active = tally;
+
+            if studio.virtual_cam.active != self.last_virtual_cam_active {
+                self.last_virtual_cam_active = studio.virtual_cam.active;
+                #[cfg(target_os = "none")]
+                let _ = sex_pdx::usb_uvc::set_virtual_cam(
+                    studio.virtual_cam.active,
+                    UI_PREVIEW_W as u16,
+                    UI_PREVIEW_H as u16,
+                    60,
+                );
+            }
 
             if studio.virtual_cam.active {
                 let fb = render_program_frame(studio, UI_PREVIEW_W, UI_PREVIEW_H);
