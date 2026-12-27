@@ -350,6 +350,7 @@ impl Sim {
 
     fn answer(&mut self, function: u32, mut body: Vec<u8>) {
         match function {
+            FN_READ_BUT_NEVER_ANSWERED => {}
             sex_gpu_nv::memory_list::FUNCTION => {
                 assert_eq!(body.len(), 120);
                 assert_eq!(r32(&body, 0), rm::CLIENT);
@@ -1676,6 +1677,40 @@ fn uncertain_rpc_blocks_late_same_function_reply() {
         assert_eq!(sim.doorbells, bells);
     });
     r.unwrap();
+}
+
+/// A request the simulated firmware takes from the queue and says nothing to.
+const FN_READ_BUT_NEVER_ANSWERED: u32 = 0xffff_5111;
+
+/// One test, because the last timeout is kept in statics that all sessions share.
+#[test]
+fn an_unanswered_rpc_says_why() {
+    let ask = |lost: bool, deaf: bool| {
+        let mut waited = 0;
+        let mut seen = None;
+        let (r, _, _, _) = run_then(0, false, true, |sim, t, mem, rep| {
+            let mut s = rm::Session::new(mem, rep.cmdq_seq, rep.app_version);
+            if lost { sim.regs.insert(regs::PMC_BOOT_0, u32::MAX); }
+            if deaf { sim.shm = 0; }
+            let before = t.0;
+            let error = s.call(sim, t, FN_READ_BUT_NEVER_ANSWERED, &[]).unwrap_err();
+            waited = t.0 - before;
+            seen = Some((error, rm::last_stall(), rm::last_timeout().0));
+            // Nobody may take a later answer for this one's.
+            assert_eq!(s.call(sim, t, 1, &[]), Err(Error::Gsp("previous RPC reply remains outstanding")));
+        });
+        r.unwrap();
+        (seen.unwrap(), waited)
+    };
+    let timeout = Error::Gsp("timed out waiting for an RPC reply");
+    let ((error, why, function), waited) = ask(false, false);
+    assert_eq!((error, why, function), (timeout, rm::Stall::ReadNoReply, FN_READ_BUT_NEVER_ANSWERED));
+    assert_eq!(waited, u64::from(rm::DEFAULT_POLLS) * 10);
+    assert_eq!(ask(false, true).0.1, rm::Stall::NotRead);
+    // A card that is gone is noticed within 10 ms, not after the 2 s wait.
+    let ((error, why, _), waited) = ask(true, false);
+    assert_eq!((error, why), (Error::Gsp("the GPU left the bus during an RPC"), rm::Stall::GpuGone));
+    assert!(waited <= 10_000, "{waited} us");
 }
 
 #[test]

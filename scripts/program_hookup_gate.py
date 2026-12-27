@@ -8,7 +8,9 @@ with `y`. The peer then sends a notification, its clipboard and a media player, 
 shares a 150 KB file that must land in Hookup's received/ folder with the same bytes
 (Hookup reads it back from disk). Space sends play/pause to the phone's player and
 `s` offers note.txt, which the peer fetches and compares. On a second run the device
-is still trusted: it links already paired."""
+is still on Hookup's trusted list, but a plain TCP link only carries the phone's own
+claim of who it is, so it does not inherit that trust: it links unpaired and is asked
+to pair again (crates/sex-kdeconnect/src/net.rs, PeerAuth)."""
 import argparse,os,re,shutil,socket,sys,threading,time,http.server
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -97,9 +99,13 @@ def main():
   name,data=phone['file'];assert name=='note.txt' and data==NOTE,(name,len(data))
   assert 'kdeconnect.share.request' in phone['hook']['incomingCapabilities'],phone['hook']
   close(target,task,sid)
-  # Trusted is kept in Hookup's folder: the next run links already paired.
+  # The next run: the phone is still on the trusted list, but a plaintext link can't
+  # prove who it is, so it links unpaired and must be accepted again.
   target,task,sid,s,th=start(False)
-  g['wait'](r'\[hookup.linked\] device=peer0phone0test0device0id0000001 name=Test Phone type=phone protocol=7 incoming=1 encrypted=0 paired=1 ',s,300)
+  g['wait'](r'\[hookup.linked\] device=peer0phone0test0device0id0000001 name=Test Phone type=phone protocol=7 incoming=1 encrypted=0 paired=0 ',s,300)
+  g['wait'](r'\[hookup.pair.asked\] device=peer0phone0test0device0id0000001 name=Test Phone\n',s,120)
+  time.sleep(1);g['focus'](sid);time.sleep(.5);q.key('y')
+  g['wait'](r'\[hookup.paired\] device=peer0phone0test0device0id0000001 name=Test Phone\n',s,60)
   th.join(120);assert phone.get('ok') and phone['paired'],phone
   close(target,task,sid)
   text=t();assert 'KERNEL PANIC' not in text and '[hookup.fatal]' not in text and 'panicked' not in text

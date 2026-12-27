@@ -10,6 +10,7 @@ RIP-relative displacement that happens to hold them.
 
   key_bytes.py FILE...    prints each hit; exits 1 if any file has one
 """
+import shutil
 import subprocess, sys
 
 
@@ -22,12 +23,16 @@ def hits(data):
     return [i for i in range(len(data) - 2) if data[i] == 0x0F and refused(data[i + 1], data[i + 2])]
 
 
+# llvm-readelf prints GNU readelf's layout; runners without LLVM have binutils' readelf.
+READELF = shutil.which('llvm-readelf') or shutil.which('readelf') or 'llvm-readelf'
+
+
 def ranges(path):
     """(name, file offset, size, address) of each executable piece."""
     data = open(path, 'rb').read(18)
     kind = int.from_bytes(data[16:18], 'little')
     if kind == 1:  # relocatable object: executable sections
-        out = subprocess.run(['llvm-readelf', '-SW', path], capture_output=True, text=True, check=True).stdout
+        out = subprocess.run([READELF, '-SW', path], capture_output=True, text=True, check=True).stdout
         for line in out.splitlines():
             if ']' not in line:
                 continue
@@ -35,26 +40,32 @@ def ranges(path):
             if len(parts) >= 7 and parts[1] == 'PROGBITS' and 'X' in parts[6]:
                 yield parts[0], int(parts[3], 16), int(parts[4], 16), 0
     else:  # program: executable LOAD segments
-        out = subprocess.run(['llvm-readelf', '-lW', path], capture_output=True, text=True, check=True).stdout
+        out = subprocess.run([READELF, '-lW', path], capture_output=True, text=True, check=True).stdout
         for line in out.splitlines():
             parts = line.split()
             if parts and parts[0] == 'LOAD' and 'E' in parts[-2]:
                 yield 'LOAD', int(parts[1], 16), int(parts[4], 16), int(parts[2], 16)
 
 
-def scan(path):
+def scan(path, near=False):
+    """(name, address) of each hit. With `near`, also the bytes around it as hex, the
+    refused ones in brackets: the same at every layout means fixed code, which a new
+    layout cannot move; a displacement holds other bytes each time."""
     data = open(path, 'rb').read()
     found = []
     for name, off, size, va in ranges(path):
-        found += [(name, va + i if va else i) for i in hits(data[off:off + size])]
+        piece = data[off:off + size]
+        for i in hits(piece):
+            around = f'{piece[max(i - 8, 0):i].hex(" ")} [{piece[i:i + 3].hex(" ")}] {piece[i + 3:i + 11].hex(" ")}'.strip()
+            found.append((name, va + i if va else i) + ((around,) if near else ()))
     return found
 
 
 def main():
     bad = False
     for path in sys.argv[1:]:
-        for name, at in scan(path):
-            print(f'{path}: {name} {at:#x}')
+        for name, at, around in scan(path, near=True):
+            print(f'{path}: {name} {at:#x}  {around}')
             bad = True
     sys.exit(1 if bad else 0)
 

@@ -27,6 +27,7 @@ mod damage {
 }
 mod organza_out {
     pub fn active() -> bool { false }
+    pub fn pending() -> bool { false }
     pub fn take(_: usize, _: usize, _: usize) {}
 }
 mod wallpaper_mark {

@@ -45,6 +45,7 @@ pub struct Client {
     pub minor: u8,
     password: Option<Vec<u8>>,
     input: Vec<u8>,
+    input_pos: usize,
     output: Vec<u8>,
     events: VecDeque<Event>,
     pub fb: Framebuffer,
@@ -70,7 +71,7 @@ impl Client {
 
     pub fn with_encodings(password: Option<&[u8]>, encodings: &[i32]) -> Client {
         Client {
-            state: State::Version, minor: 0, password: password.map(|p| p.to_vec()), input: Vec::new(), output: Vec::new(),
+            state: State::Version, minor: 0, password: password.map(|p| p.to_vec()), input: Vec::new(), input_pos: 0, output: Vec::new(),
             events: VecDeque::new(), fb: Framebuffer::default(), name: Vec::new(), server_format: None, cursor: None, security: 0,
             encodings: encodings.to_vec(), rects_left: 0, rects: 0, damage: None, zlib: None, zbuf: Vec::new(), updates: 0,
         }
@@ -80,7 +81,26 @@ impl Client {
     pub fn connected(&self) -> bool { self.state == State::Normal }
 
     /// Bytes that came from the server.
-    pub fn feed(&mut self, bytes: &[u8]) { self.input.extend_from_slice(bytes); }
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        } else if self.input_pos >= 4096 && self.input_pos >= self.input.len() - self.input_pos {
+            self.input.drain(..self.input_pos);
+            self.input_pos = 0;
+        }
+        self.input.extend_from_slice(bytes);
+    }
+
+    fn compact_input(&mut self) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        } else if self.input_pos > 0 {
+            self.input.drain(..self.input_pos);
+            self.input_pos = 0;
+        }
+    }
 
     /// The bytes to send to the server, taken.
     pub fn take_output(&mut self) -> Vec<u8> { core::mem::take(&mut self.output) }
@@ -90,15 +110,25 @@ impl Client {
     pub fn next_event(&mut self) -> Result<Option<Event>, Error> {
         loop {
             if let Some(e) = self.events.pop_front() { return Ok(Some(e)); }
+            let start = self.input_pos;
             let input = core::mem::take(&mut self.input);
-            let mut r = Reader::new(&input);
+            let mut r = Reader::new(&input[start..]);
             let step = self.step(&mut r);
             let used = r.at;
             self.input = input;
             match step {
-                None => return Ok(None),
+                None => {
+                    self.compact_input();
+                    return Ok(None);
+                }
                 Some(Err(e)) => return Err(e),
-                Some(Ok(())) => { self.input.drain(..used); }
+                Some(Ok(())) => {
+                    self.input_pos += used;
+                    if self.input_pos == self.input.len() {
+                        self.input.clear();
+                        self.input_pos = 0;
+                    }
+                }
             }
         }
     }
@@ -268,28 +298,30 @@ impl Client {
         let mut changed = true;
         match enc {
             encoding::RAW => {
-                let px = r.bytes(uw * uh * 4)?;
-                if !inside { return outside; }
+                if uw > MAX_SIDE || uh > MAX_SIDE || !inside { return outside; }
+                let byte_len = uw.checked_mul(uh).and_then(|n| n.checked_mul(4))?;
+                let px = r.bytes(byte_len)?;
+                let row_bytes = uw * 4;
                 for row in 0..uh {
                     let line = &mut self.fb.pixels[(uy + row) * self.fb.width + ux..][..uw];
-                    for (d, s) in line.iter_mut().zip(px[row * uw * 4..].chunks_exact(4)) {
-                        *d = u32::from_le_bytes(s.try_into().unwrap()) & 0x00FF_FFFF;
+                    for (d, s) in line.iter_mut().zip(px[row * row_bytes..][..row_bytes].chunks_exact(4)) {
+                        *d = u32::from_le_bytes([s[0], s[1], s[2], 0]);
                     }
                 }
             }
             encoding::COPY_RECT => {
                 let (sx, sy) = (r.u16()? as usize, r.u16()? as usize);
-                if !inside || !self.fb.contains(sx, sy, uw, uh) { return outside; }
+                if uw > MAX_SIDE || uh > MAX_SIDE || !inside || !self.fb.contains(sx, sy, uw, uh) { return outside; }
                 self.fb.copy(sx, sy, ux, uy, uw, uh);
             }
             encoding::RRE => {
+                if uw > MAX_SIDE || uh > MAX_SIDE || !inside { return outside; }
                 let n = r.u32()? as usize;
                 let bg = r.pixel()?;
                 let subs = r.bytes(n.checked_mul(12)?)?;
-                if !inside { return outside; }
                 self.fb.fill(ux, uy, uw, uh, bg);
                 for s in subs.chunks_exact(12) {
-                    let c = u32::from_le_bytes(s[..4].try_into().unwrap()) & 0x00FF_FFFF;
+                    let c = u32::from_le_bytes([s[0], s[1], s[2], 0]);
                     let v = |i: usize| u16::from_be_bytes([s[4 + 2 * i], s[5 + 2 * i]]) as usize;
                     let (sx, sy, sw, sh) = (v(0), v(1), v(2), v(3));
                     if sx + sw > uw || sy + sh > uh { return Some(Err(Error::Protocol("RRE subrectangle"))); }
@@ -297,29 +329,38 @@ impl Client {
                 }
             }
             encoding::HEXTILE => {
-                if !inside { return outside; }
+                if uw > MAX_SIDE || uh > MAX_SIDE || !inside { return outside; }
                 // Measure first, so a half-arrived rectangle paints nothing.
                 let mut probe = Reader { buf: r.buf, at: r.at };
                 if let Err(e) = hextile(&mut probe, None, ux, uy, uw, uh)? { return Some(Err(e)); }
                 hextile(r, Some(&mut self.fb), ux, uy, uw, uh)?.ok()?;
             }
             encoding::ZRLE => {
+                if uw > MAX_SIDE || uh > MAX_SIDE || !inside { return outside; }
                 let n = r.u32()? as usize;
                 let data = r.bytes(n)?;
-                if !inside { return outside; }
+                let Some(max_bytes) = zrle_max_bytes(uw, uh) else { return Some(Err(Error::TooLarge)); };
                 let state = self.zlib.get_or_insert_with(|| InflateState::new_boxed(DataFormat::Zlib));
-                if let Err(e) = inflate_all(state, data, &mut self.zbuf) { return Some(Err(e)); }
+                if let Err(e) = inflate_all(state, data, &mut self.zbuf, max_bytes) { return Some(Err(e)); }
                 if let Err(e) = zrle::decode(&self.zbuf, &mut self.fb, ux, uy, uw, uh) { return Some(Err(e)); }
             }
             encoding::CURSOR => {
-                let px = r.bytes(uw * uh * 4)?;
-                let mask = r.bytes(uw.div_ceil(8) * uh)?;
-                let mut pixels = Vec::with_capacity(uw * uh);
+                if uw > MAX_SIDE || uh > MAX_SIDE { return Some(Err(Error::TooLarge)); }
+                let Some(count) = uw.checked_mul(uh) else { return Some(Err(Error::TooLarge)); };
+                let Some(px_len) = count.checked_mul(4) else { return Some(Err(Error::TooLarge)); };
+                let mask_row = uw.div_ceil(8);
+                let Some(mask_len) = mask_row.checked_mul(uh) else { return Some(Err(Error::TooLarge)); };
+                let px = r.bytes(px_len)?;
+                let mask = r.bytes(mask_len)?;
+                let mut pixels = Vec::new();
+                if pixels.try_reserve_exact(count).is_err() { return Some(Err(Error::TooLarge)); }
+                let row_bytes = uw * 4;
                 for row in 0..uh {
-                    for col in 0..uw {
-                        let i = row * uw + col;
-                        let c = u32::from_le_bytes(px[i * 4..i * 4 + 4].try_into().unwrap()) & 0x00FF_FFFF;
-                        let on = mask[row * uw.div_ceil(8) + col / 8] & (0x80 >> (col % 8)) != 0;
+                    let row_px = &px[row * row_bytes..][..row_bytes];
+                    let row_mask = &mask[row * mask_row..][..mask_row];
+                    for (col, s) in row_px.chunks_exact(4).enumerate() {
+                        let c = u32::from_le_bytes([s[0], s[1], s[2], 0]);
+                        let on = row_mask[col / 8] & (0x80 >> (col % 8)) != 0;
                         pixels.push(if on { c | 0xFF00_0000 } else { 0 });
                     }
                 }
@@ -380,25 +421,81 @@ fn hextile(r: &mut Reader, mut fb: Option<&mut Framebuffer>, x: usize, y: usize,
     Some(Ok(()))
 }
 
-/// Inflates all of `input` (one rectangle's share of the connection's zlib stream).
-fn inflate_all(state: &mut InflateState, mut input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+/// Exact RFC 6143 section 7.7.6 upper bound on decompressed bytes for one ZRLE tile
+/// with 3-byte CPIXELs: max(plain RLE 1 + 4*px, 127-colour palette RLE 382 + 2*px).
+fn zrle_tile_max_bytes(tw: usize, th: usize) -> Option<usize> {
+    let px = tw.checked_mul(th)?;
+    let plain_rle = px.checked_mul(4)?.checked_add(1)?;
+    let palette_rle = px.checked_mul(2)?.checked_add(382)?;
+    Some(plain_rle.max(palette_rle))
+}
+
+/// Exact upper bound on decompressed ZRLE bytes for a `w` by `h` rectangle.
+fn zrle_max_bytes(w: usize, h: usize) -> Option<usize> {
+    let (full_x, rem_x) = (w / 64, w % 64);
+    let (full_y, rem_y) = (h / 64, h % 64);
+    let mut total = 0usize;
+    if full_x > 0 && full_y > 0 {
+        let tiles = full_x.checked_mul(full_y)?;
+        total = total.checked_add(tiles.checked_mul(zrle_tile_max_bytes(64, 64)?)?)?;
+    }
+    if rem_x > 0 && full_y > 0 {
+        total = total.checked_add(full_y.checked_mul(zrle_tile_max_bytes(rem_x, 64)?)?)?;
+    }
+    if full_x > 0 && rem_y > 0 {
+        total = total.checked_add(full_x.checked_mul(zrle_tile_max_bytes(64, rem_y)?)?)?;
+    }
+    if rem_x > 0 && rem_y > 0 {
+        total = total.checked_add(zrle_tile_max_bytes(rem_x, rem_y)?)?;
+    }
+    Some(total)
+}
+
+/// Inflates all of `input` (one rectangle's share of the connection's zlib stream),
+/// strictly capped at `max_bytes` so a tiny rectangle cannot trigger a zlib bomb.
+fn inflate_all(state: &mut InflateState, mut input: &[u8], out: &mut Vec<u8>, max_bytes: usize) -> Result<(), Error> {
     const STEP: usize = 64 * 1024;
-    const LIMIT: usize = MAX_SIDE * MAX_SIDE * 4 + MAX_SIDE * MAX_SIDE / 64;
-    let bad = Error::Protocol("ZRLE zlib stream");
+    const BAD: Error = Error::Protocol("ZRLE zlib stream");
     out.clear();
+    if max_bytes == 0 {
+        if input.is_empty() { return Ok(()); }
+        let mut overflow = [0u8; 1];
+        let r = inflate(state, input, &mut overflow, MZFlush::None);
+        if r.bytes_written > 0 || !matches!(r.status, Ok(MZStatus::Ok) | Err(MZError::Buf)) || r.bytes_consumed != input.len() {
+            return Err(BAD);
+        }
+        return Ok(());
+    }
     loop {
         let at = out.len();
-        if at > LIMIT { return Err(bad); }
-        out.resize(at + STEP, 0);
+        let rem = max_bytes.saturating_sub(at);
+        if rem == 0 {
+            let mut overflow = [0u8; 1];
+            let r = inflate(state, input, &mut overflow, MZFlush::None);
+            if r.bytes_written > 0 { return Err(BAD); }
+            match r.status {
+                Ok(MZStatus::StreamEnd) => return Ok(()),
+                Ok(MZStatus::Ok) | Err(MZError::Buf) => {
+                    input = &input[r.bytes_consumed..];
+                    if input.is_empty() { return Ok(()); }
+                    if r.bytes_consumed == 0 { return Err(BAD); }
+                }
+                Ok(MZStatus::NeedDict) | Err(_) => return Err(BAD),
+            }
+            continue;
+        }
+        let chunk = rem.min(STEP);
+        out.try_reserve(chunk).map_err(|_| BAD)?;
+        out.resize(at + chunk, 0);
         let r = inflate(state, input, &mut out[at..], MZFlush::None);
         input = &input[r.bytes_consumed..];
         out.truncate(at + r.bytes_written);
         match r.status {
             Ok(MZStatus::StreamEnd) => return Ok(()),
-            Ok(_) | Err(MZError::Buf) => {}
-            Err(_) => return Err(bad),
+            Ok(MZStatus::Ok) | Err(MZError::Buf) => {}
+            Ok(MZStatus::NeedDict) | Err(_) => return Err(BAD),
         }
-        if input.is_empty() && r.bytes_written < STEP { return Ok(()); }
-        if r.bytes_consumed == 0 && r.bytes_written == 0 { return Err(bad); }
+        if input.is_empty() && r.bytes_written < chunk { return Ok(()); }
+        if r.bytes_consumed == 0 && r.bytes_written == 0 { return Err(BAD); }
     }
 }

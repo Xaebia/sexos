@@ -31,6 +31,7 @@ pub mod discovery;
 pub mod hpd;
 pub mod infoframe;
 pub mod modeset;
+pub mod mst;
 pub mod pipe;
 pub mod plane;
 pub mod readout;

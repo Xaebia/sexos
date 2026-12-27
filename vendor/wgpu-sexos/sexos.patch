@@ -1,6 +1,6 @@
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/build.rs vendor/wgpu-sexos/wgpu-30.0.2/build.rs
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-30.0.2/build.rs	2026-12-18 23:14:34.675094476 +0000
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/build.rs vendor/wgpu-sexos/wgpu-30.0.2/build.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/build.rs	2026-12-23 07:53:19.445341316 +0000
 @@ -17,6 +17,8 @@
          vulkan: { any(
              // The `vulkan` feature enables the Vulkan backend only on "native Vulkan" platforms, i.e. Windows/Linux/Android
@@ -10,9 +10,9 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2
              // On Apple platforms, however, we require the `vulkan-portability` feature
              // to explicitly opt-in to Vulkan since it's meant to be used with MoltenVK.
              all(target_vendor = "apple", feature = "vulkan-portability")
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/api/adapter.rs vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/api/adapter.rs	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs	2026-12-22 22:22:41.076718956 +0000
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/api/adapter.rs vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/api/adapter.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs	2026-12-23 07:53:19.445624123 +0000
 @@ -63,7 +63,19 @@
          async move {
              device
@@ -34,9 +34,9 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2
          }
      }
  
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/util/device.rs vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2/src/util/device.rs	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs	2026-12-22 22:20:28.201062920 +0000
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/util/device.rs vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/util/device.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs	2026-12-23 07:53:19.450548553 +0000
 @@ -69,7 +69,14 @@
  
              buffer
@@ -53,9 +53,9 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-30.0.2
                  .slice(..unpadded_size as usize)
                  .copy_from_slice(descriptor.contents);
              buffer.unmap();
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml	2026-12-18 23:14:34.678763840 +0000
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml	2026-12-23 07:53:19.450821890 +0000
 @@ -216,6 +216,10 @@
  version = "30.0.0"
  optional = true
@@ -67,9 +67,9 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-3
  [target.'cfg(not(target_has_atomic = "64"))'.dependencies.portable-atomic]
  version = "1.10"
  optional = true
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/build.rs vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs	2026-12-18 23:14:34.678811065 +0000
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/build.rs vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs	2026-12-23 07:53:19.450821890 +0000
 @@ -18,6 +18,7 @@
          ) },
          vulkan: { any(
@@ -78,9 +78,9 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-core-3
              all(target_vendor = "apple", feature = "vulkan-portability") // Vulkan Portability on Apple
          ) },
          drm: { all(
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml	2026-12-18 23:14:34.680688227 +0000
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml	2026-12-23 07:53:19.456802963 +0000
 @@ -325,10 +325,17 @@
  ]
  default-features = false
@@ -100,9 +100,54 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30
  [target.'cfg(not(target_arch = "wasm32"))'.dependencies.gpu-allocator]
  version = "0.28"
  features = ["hashbrown"]
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/instance.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/instance.rs	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs	2026-12-19 15:38:18.268094493 +0000
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/device.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/device.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/device.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/device.rs	2026-12-25 04:24:29.299816003 +0000
+@@ -16,6 +16,14 @@
+ use crate::TlasInstance;
+ 
+ impl super::DeviceShared {
++    /// SexOS keeps pipelines that bring no cache in a file, see `pipeline_file`.
++    fn spare_pipeline_cache(&self) -> vk::PipelineCache {
++        #[cfg(target_os = "hermit")]
++        return super::pipeline_file::cache_for(&self.raw);
++        #[cfg(not(target_os = "hermit"))]
++        vk::PipelineCache::null()
++    }
++
+     /// Set the name of `object` to `name`.
+     ///
+     /// If `name` contains an interior null byte, then the name set will be truncated to that byte.
+@@ -2164,7 +2172,7 @@
+         let pipeline_cache = desc
+             .cache
+             .map(|it| it.raw)
+-            .unwrap_or(vk::PipelineCache::null());
++            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
+ 
+         let mut raw_vec = {
+             profiling::scope!("vkCreateGraphicsPipelines");
+@@ -2247,7 +2255,7 @@
+         let pipeline_cache = desc
+             .cache
+             .map(|it| it.raw)
+-            .unwrap_or(vk::PipelineCache::null());
++            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
+ 
+         let mut raw_vec = {
+             profiling::scope!("vkCreateComputePipelines");
+@@ -2379,7 +2387,7 @@
+         let pipeline_cache = desc
+             .cache
+             .map(|it| it.raw)
+-            .unwrap_or(vk::PipelineCache::null());
++            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
+ 
+         let fns = self
+             .shared
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/instance.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/instance.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs	2026-12-23 07:53:19.462552647 +0000
 @@ -579,7 +579,14 @@
              // a new release can happen.
              #[cfg(target_env = "ohos")]
@@ -119,10 +164,15 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30
              let loaded = ash::Entry::load();
              loaded
          }
-diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/mod.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs
---- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30.0.2/src/vulkan/mod.rs	2006-07-24 01:21:28.000000000 +0000
-+++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs	2026-12-19 15:38:18.267854036 +0000
-@@ -34,6 +34,52 @@
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/mod.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/mod.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs	2026-12-25 04:24:29.303678896 +0000
+@@ -31,9 +31,57 @@
+ mod device;
+ mod drm;
+ mod instance;
++#[cfg(target_os = "hermit")]
++mod pipeline_file;
  mod sampler;
  mod semaphore_list;
  mod swapchain;
@@ -175,3 +225,136 @@ diff -ru /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f//wgpu-hal-30
  
  pub use adapter::PhysicalDeviceFeatures;
  
+@@ -545,6 +593,8 @@
+             self.raw
+                 .destroy_descriptor_set_layout(self.empty_descriptor_set_layout, None)
+         };
++        #[cfg(target_os = "hermit")]
++        pipeline_file::close(&self.raw);
+         if self.drop_guard.is_none() {
+             unsafe { self.raw.destroy_device(None) };
+         }
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs	1970-01-01 00:00:00.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs	2026-12-25 04:24:29.275516987 +0000
+@@ -0,0 +1,120 @@
++//! SexOS: compiled pipelines are kept in a file between starts of a program.
++//!
++//! Every pipeline made without a cache of its own goes through one `VkPipelineCache`. It starts
++//! from the file that `WGPU_PIPELINE_FILE` names and is written back a few seconds after the last
++//! new pipeline. The driver refuses data of another driver build by itself (the UUID in the
++//! data's header), so an old file only means that everything is compiled once more.
++
++extern crate std;
++
++use alloc::{format, string::String, vec::Vec};
++use ash::vk;
++use std::{
++    sync::{Mutex, MutexGuard},
++    time::Duration,
++};
++
++struct Open {
++    device: ash::Device,
++    cache: vk::PipelineCache,
++    path: String,
++    /// How many pipelines were asked for, and the bytes in the file.
++    asked: usize,
++    in_file: usize,
++}
++
++static OPEN: Mutex<Option<Open>> = Mutex::new(None);
++
++fn open() -> MutexGuard<'static, Option<Open>> {
++    OPEN.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The cache for a pipeline that brings none; null when no file is named.
++pub(super) fn cache_for(device: &ash::Device) -> vk::PipelineCache {
++    let mut open = open();
++    if let Some(o) = open.as_mut() {
++        if o.device.handle() != device.handle() {
++            return vk::PipelineCache::null();
++        }
++        o.asked += 1;
++        return o.cache;
++    }
++    let Ok(path) = std::env::var("WGPU_PIPELINE_FILE") else {
++        return vk::PipelineCache::null();
++    };
++    let data = std::fs::read(&path).unwrap_or_default();
++    let make = |data: &[u8]| {
++        let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
++        // SAFETY: the device lives until `close`; the driver checks the data's header.
++        unsafe { device.create_pipeline_cache(&info, None) }
++    };
++    let Ok(cache) = make(&data).or_else(|_| make(&[])) else {
++        return vk::PipelineCache::null();
++    };
++    std::eprintln!("[pipelines] {} bytes from {path}", data.len());
++    *open = Some(Open {
++        device: device.clone(),
++        cache,
++        path,
++        asked: 1,
++        in_file: data.len(),
++    });
++    let _ = std::thread::Builder::new()
++        .name("pipelines".into())
++        .spawn(|| {
++            let (mut seen, mut kept) = (0, 0);
++            loop {
++                std::thread::sleep(Duration::from_secs(5));
++                let mut open = self::open();
++                let Some(o) = open.as_mut() else { return };
++                // quiet for a while: write what is new
++                if o.asked == seen && o.asked != kept {
++                    kept = o.asked;
++                    o.save();
++                }
++                seen = o.asked;
++            }
++        });
++    cache
++}
++
++/// Before the device goes.
++pub(super) fn close(device: &ash::Device) {
++    let mut open = open();
++    if open.as_ref().is_some_and(|o| o.device.handle() == device.handle()) {
++        if let Some(o) = open.take() {
++            // SAFETY: nothing else holds the cache once it is out of `OPEN`.
++            unsafe { o.device.destroy_pipeline_cache(o.cache, None) };
++        }
++    }
++}
++
++impl Open {
++    fn save(&mut self) {
++        // SAFETY: the cache is alive while it is in `OPEN`, and the driver locks it itself.
++        let data: Vec<u8> = match unsafe { self.device.get_pipeline_cache_data(self.cache) } {
++            Ok(data) => data,
++            Err(e) => {
++                std::eprintln!("[pipelines] not kept: {e}");
++                return;
++            }
++        };
++        if data.len() == self.in_file {
++            return;
++        }
++        // a half-written file must never get the real name
++        let new = format!("{}.new", self.path);
++        let written = std::path::Path::new(&self.path)
++            .parent()
++            .map_or(Ok(()), std::fs::create_dir_all)
++            .and_then(|()| std::fs::write(&new, &data))
++            .and_then(|()| std::fs::rename(&new, &self.path));
++        match written {
++            Ok(()) => {
++                std::eprintln!("[pipelines] {} asked for, {} bytes kept", self.asked, data.len());
++                self.in_file = data.len();
++            }
++            Err(e) => std::eprintln!("[pipelines] not kept: {e}"),
++        }
++    }
++}
