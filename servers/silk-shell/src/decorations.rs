@@ -26,9 +26,9 @@ pub enum TitleHit { Button(Button), Title, Outside }
 
 /// (lx, ly) relative to the top-left corner of a `w` x `h` window with a title bar.
 pub fn title_hit(m: Metrics, w: u32, h: u32, lx: i32, ly: i32) -> TitleHit {
-    if lx < 0 || ly < 0 || lx as u32 >= w || ly as u32 >= h || ly as u32 >= m.title() { return TitleHit::Outside; }
+    if lx < 0 || ly < 0 || lx as u32 >= w || ly as u32 >= h || ly as u32 >= m.title_pct() { return TitleHit::Outside; }
     for (i, b) in Button::ALL.iter().enumerate() {
-        if let Some(r) = m.control(i as u32) {
+        if let Some(r) = m.control_pct(i as u32) {
             // A button cut off by a narrow window is not there.
             if r.x + r.w <= w && r.contains(lx as u32, ly as u32) { return TitleHit::Button(*b); }
         }
@@ -39,7 +39,7 @@ pub fn title_hit(m: Metrics, w: u32, h: u32, lx: i32, ly: i32) -> TitleHit {
 /// The centre of a button, relative to the window's top-left corner.
 pub fn button_centre(m: Metrics, b: Button) -> (u32, u32) {
     let i = Button::ALL.iter().position(|x| *x == b).unwrap_or(0) as u32;
-    let r = m.control(i).unwrap_or(sex_pdx::desktop_style::chrome::Rect { x: 0, y: 0, w: 0, h: 0 });
+    let r = m.control_pct(i).unwrap_or(sex_pdx::desktop_style::chrome::Rect { x: 0, y: 0, w: 0, h: 0 });
     (r.x + r.w / 2, r.y + r.h / 2)
 }
 

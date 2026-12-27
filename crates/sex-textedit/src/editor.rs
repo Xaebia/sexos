@@ -8,7 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 pub use sex_spell::{AutocorrectRevert, SpellEngine, TextMode, WordBuf, WordSpan};
 
-use crate::{next_char, prev_char, Doc, Motion};
+use crate::{floor_char, next_char, Doc, Motion};
 
 /// Modifier key state (normalizes both `Ctrl` and `Super` cleanly).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +91,30 @@ pub struct ContextMenu {
     pub divider_after: Option<usize>,
 }
 
+/// Active CJK/Vietnamese IME preedit composition & candidate popup state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImeComposition {
+    pub preedit: String,
+    pub underline: (usize, usize),
+    pub candidates: Vec<String>,
+    pub selected: usize,
+    pub page: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpellCacheKey {
+    doc_edits: u64,
+    doc_len: usize,
+    doc_ptr: usize,
+    doc_gen: u64,
+    mode: TextMode,
+    spellcheck_active: bool,
+    learned_len: usize,
+    ignored_len: usize,
+    spell_gen: u64,
+    spell_full_sig: u64,
+}
+
 /// Shared high-level text controller backing single-line and multi-line text fields.
 pub struct RichEditor {
     pub doc: Doc,
@@ -102,7 +126,13 @@ pub struct RichEditor {
     pub spell: SpellEngine,
     pub autocorrect: AutocorrectRevert,
     pub context_menu: Option<ContextMenu>,
+    pub ime: Option<ImeComposition>,
+    raw_misspelled: Vec<WordSpan>,
     misspelled: Vec<WordSpan>,
+    spell_cache_key: Option<SpellCacheKey>,
+    filtered_ghost_cursor: Option<usize>,
+    doc_gen: u64,
+    spell_gen: u64,
     ghost: Option<(usize, WordBuf)>,
     drag_anchor: Option<(usize, usize)>,
     drag_granularity: u8,
@@ -121,7 +151,13 @@ impl RichEditor {
             spell: SpellEngine::new(),
             autocorrect: AutocorrectRevert::new(),
             context_menu: None,
+            ime: None,
+            raw_misspelled: Vec::new(),
             misspelled: Vec::new(),
+            spell_cache_key: None,
+            filtered_ghost_cursor: None,
+            doc_gen: 0,
+            spell_gen: 0,
             ghost: None,
             drag_anchor: None,
             drag_granularity: 0,
@@ -145,6 +181,7 @@ impl RichEditor {
         }
         let cursor = self.doc.cursor.min(text.len());
         self.doc = Doc::new(text.as_bytes().to_vec());
+        self.doc_gen = self.doc_gen.wrapping_add(1);
         self.doc.move_to(Motion::To(cursor), false);
         self.autocorrect.clear();
         self.context_menu = None;
@@ -263,7 +300,7 @@ impl RichEditor {
         self.autocorrect.clear();
         self.ghost = None;
         let text = self.doc.text_str();
-        let clamped = byte_idx.min(text.len());
+        let clamped = floor_char(text.as_bytes(), byte_idx.min(text.len()));
         let span = if self.mode != TextMode::Password {
             sex_spell::word_span_at(text, clamped)
         } else {
@@ -388,10 +425,12 @@ impl RichEditor {
             }
             ContextAction::IgnoreWord(w) => {
                 self.spell.ignore_word(&w);
+                self.spell_gen = self.spell_gen.wrapping_add(1);
                 self.refresh_analysis();
             }
             ContextAction::LearnWord(w) => {
                 self.spell.learn_word(&w);
+                self.spell_gen = self.spell_gen.wrapping_add(1);
                 self.refresh_analysis();
             }
             ContextAction::Cut => {
@@ -710,6 +749,60 @@ impl RichEditor {
         self.refresh_analysis();
     }
 
+    fn current_spell_cache_key(&self) -> SpellCacheKey {
+        let learned_len = self.spell.learned.len();
+        let ignored_len = self.spell.ignored.len();
+        // Hash ring-buffer contents whenever non-empty so direct clear+reinsert or wrap-around
+        // mutations on `ed.spell.learned`/`ignored` always invalidate the cache (0 ns when empty).
+        let spell_full_sig = if learned_len > 0 || ignored_len > 0 {
+            let mut h = 0xcbf29ce484222325u64;
+            for w in self.spell.learned.iter() {
+                for &b in w.as_bytes() {
+                    h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+                }
+                h = (h ^ 0xff).wrapping_mul(0x100000001b3);
+            }
+            h = (h ^ 0xfe).wrapping_mul(0x100000001b3);
+            for w in self.spell.ignored.iter() {
+                for &b in w.as_bytes() {
+                    h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+                }
+                h = (h ^ 0xff).wrapping_mul(0x100000001b3);
+            }
+            h
+        } else {
+            0
+        };
+        SpellCacheKey {
+            doc_edits: self.doc.edits(),
+            doc_len: self.doc.len(),
+            doc_ptr: self.doc.text().as_ptr() as usize,
+            doc_gen: self.doc_gen,
+            mode: self.mode,
+            spellcheck_active: self.spellcheck_active(),
+            learned_len,
+            ignored_len,
+            spell_gen: self.spell_gen,
+            spell_full_sig,
+        }
+    }
+
+    fn rebuild_filtered_misspelled(&mut self, active_ghost_cursor: Option<usize>) {
+        self.misspelled.clear();
+        match active_ghost_cursor {
+            None => self.misspelled.extend_from_slice(&self.raw_misspelled),
+            Some(at) => {
+                for &span in &self.raw_misspelled {
+                    // Avoid flashing a red underline under an active word currently displaying ghost text.
+                    if span.end != at {
+                        self.misspelled.push(span);
+                    }
+                }
+            }
+        }
+        self.filtered_ghost_cursor = active_ghost_cursor;
+    }
+
     /// Recomputes cached misspelled spans and inline ghost completion after buffer/cursor changes.
     pub fn refresh_analysis(&mut self) {
         self.ghost = None;
@@ -721,29 +814,82 @@ impl RichEditor {
             }
         }
 
-        self.misspelled.clear();
-        if !self.spellcheck_active() {
-            return;
-        }
-        let text = self.doc.text_str();
         let active_ghost_cursor = self.ghost.as_ref().map(|(at, _)| *at);
-        let spans = &mut self.misspelled;
-        self.spell.scan_misspelled(text, self.mode, |span| {
-            // Avoid flashing a red underline under an active word currently displaying ghost text.
-            if active_ghost_cursor == Some(span.end) {
-                return;
+        let key = self.current_spell_cache_key();
+        if self.spell_cache_key != Some(key) {
+            self.raw_misspelled.clear();
+            if key.spellcheck_active {
+                let text = self.doc.text_str();
+                let raw = &mut self.raw_misspelled;
+                self.spell.scan_misspelled(text, self.mode, |span| {
+                    raw.push(span);
+                });
             }
-            spans.push(span);
-        });
+            self.spell_cache_key = Some(key);
+            self.rebuild_filtered_misspelled(active_ghost_cursor);
+        } else if self.filtered_ghost_cursor != active_ghost_cursor {
+            if !self.raw_misspelled.is_empty() {
+                self.rebuild_filtered_misspelled(active_ghost_cursor);
+            } else {
+                self.filtered_ghost_cursor = active_ghost_cursor;
+            }
+        }
     }
 
     /// Moves caret strictly within valid character boundaries (utility for custom renderers).
     pub fn clamp_cursor(&mut self) {
-        let len = self.doc.len();
-        if self.doc.cursor > len {
-            let clamped = prev_char(self.doc.text(), len);
+        let clamped = floor_char(self.doc.text(), self.doc.cursor.min(self.doc.len()));
+        if self.doc.cursor != clamped {
             self.doc.click_at(clamped, false);
         }
+    }
+
+    /// Sets active IME preedit underline and candidate popup state.
+    pub fn set_ime_composition(&mut self, preedit: &str, underline: (usize, usize), candidates: &[&str], selected: usize, page: usize) {
+        if preedit.is_empty() && candidates.is_empty() {
+            self.ime = None;
+            return;
+        }
+        self.ime = Some(ImeComposition {
+            preedit: String::from(preedit),
+            underline: (underline.0.min(preedit.len()), underline.1.min(preedit.len())),
+            candidates: candidates.iter().map(|s| String::from(*s)).collect(),
+            selected,
+            page,
+        });
+    }
+
+    /// Commits IME text at the cursor and clears the preedit composition.
+    pub fn commit_ime_composition(&mut self, text: &str) {
+        self.ime = None;
+        if !text.is_empty() && !self.read_only {
+            self.doc.insert(text.as_bytes());
+            self.doc.seal();
+            self.refresh_analysis();
+        }
+    }
+
+    /// Cancels active IME preedit composition without inserting text.
+    pub fn clear_ime_composition(&mut self) {
+        self.ime = None;
+    }
+
+    /// Shapes Arabic and reorders `line` visually via UAX #9 BiDi.
+    pub fn visual_line_text(line: &str, base_rtl: bool) -> String {
+        let dir = if base_rtl { sex_font::BaseDirection::Rtl } else { sex_font::BaseDirection::Auto };
+        sex_font::shape_and_reorder_bidi(line, dir)
+    }
+
+    /// Maps a logical byte offset inside `line` to its visual caret slot (`0..=chars`).
+    pub fn visual_cursor_in_line(line: &str, base_rtl: bool, logical_byte: usize) -> usize {
+        let dir = if base_rtl { sex_font::BaseDirection::Rtl } else { sex_font::BaseDirection::Auto };
+        sex_font::logical_to_visual_cursor(line, dir, logical_byte)
+    }
+
+    /// Maps a visual caret slot inside `line` back to its logical UTF-8 byte offset.
+    pub fn logical_cursor_in_line(line: &str, base_rtl: bool, visual_col: usize) -> usize {
+        let dir = if base_rtl { sex_font::BaseDirection::Rtl } else { sex_font::BaseDirection::Auto };
+        sex_font::visual_to_logical_cursor(line, dir, visual_col)
     }
 }
 

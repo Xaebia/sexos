@@ -24,9 +24,10 @@ pub fn score(pattern: &str, cand: &[u8]) -> Option<(i32, Vec<usize>)> {
     let name_at = cand.iter().rposition(|b| *b == b'/').map_or(0, |i| i + 1);
     // Dynamic programming over (pattern index, candidate index): best score ending there.
     let (n, m) = (pat.len(), cand.len());
+    let dp_len = n.checked_mul(m)?;
     const NEG: i32 = i32::MIN / 4;
-    let mut best = alloc::vec![NEG; n * m];
-    let mut from = alloc::vec![usize::MAX; n * m];
+    let mut best = alloc::vec![NEG; dp_len];
+    let mut from = alloc::vec![usize::MAX; dp_len];
     for i in 0..n {
         // Best score of the previous row at any earlier position, less one per byte skipped.
         let mut gap = NEG;

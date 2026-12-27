@@ -388,6 +388,76 @@
       ],
       "signature_hash": "541f94309b7a0069439a721ac8d17479f3feb3be2e62aabf4997c89e4d20b80c"
     },
+    "late_input::Page": {
+      "file": "crates/sex-pdx/src/late_input.rs",
+      "repr": "repr(C, align(4096))",
+      "fields": [
+        [
+          "magic",
+          "u32"
+        ],
+        [
+          "version",
+          "u32"
+        ],
+        [
+          "head",
+          "AtomicU32"
+        ],
+        [
+          "reserved",
+          "u32"
+        ],
+        [
+          "run",
+          "u64"
+        ],
+        [
+          "reserved2",
+          "[u64; 5]"
+        ],
+        [
+          "samples",
+          "[Sample; SAMPLES]"
+        ]
+      ],
+      "signature_hash": "c34f8eeeab3e4865586148cd345f98e4f2aa0809d6b06498642f91c950106193"
+    },
+    "late_input::Sample": {
+      "file": "crates/sex-pdx/src/late_input.rs",
+      "repr": "repr(C)",
+      "fields": [
+        [
+          "seq",
+          "u32"
+        ],
+        [
+          "buttons",
+          "u32"
+        ],
+        [
+          "dx",
+          "i32"
+        ],
+        [
+          "dy",
+          "i32"
+        ],
+        [
+          "wheel",
+          "i32"
+        ],
+        [
+          "at",
+          "u32"
+        ],
+        [
+          "tsc",
+          "u64"
+        ]
+      ],
+      "signature_hash": "60d76d948bc429afaa5c3e7235327ce2a9f14b883436ca276bcc45866ab0d3fd"
+    },
     "nvidia_desktop_strip::Frame": {
       "file": "crates/sex-pdx/src/nvidia_desktop_strip.rs",
       "repr": "repr(C)",

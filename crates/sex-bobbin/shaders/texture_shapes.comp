@@ -1,0 +1,70 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Sampled textures of every shape, with mip levels: filtering, fetches, gathers, texel
+// offsets, gradients, cube faces and size queries. Every position is a whole number of
+// eighths of a texel at the level it is read from, so the answers are exact.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { vec4 o[]; };
+layout(binding = 1) uniform sampler1D line;         // 32, 6 levels
+layout(binding = 2) uniform sampler1DArray lines;   // 16, 3 layers, 2 levels
+layout(binding = 3) uniform sampler2D plane;        // 64 x 128, 8 levels
+layout(binding = 4) uniform sampler2DArray planes;  // 32 x 16, 5 layers, 3 levels
+layout(binding = 5) uniform sampler3D solid;        // 32 x 16 x 8, 4 levels
+layout(binding = 6) uniform samplerCube cube;       // 16, 5 levels
+layout(binding = 7) uniform samplerCubeArray cubes; // 8, 2 cubes, 2 levels
+
+// The direction through point (s, t) of a face, both from -1 to 1. Its longest side is
+// not 1.
+vec3 toward(int face, vec2 p) {
+    bool x = face < 2, y = (face & 6) == 2, z = face > 3;
+    float side = (face & 1) == 0 ? 1.0 : -1.0;
+    float x1 = mix(p.x, side * p.x, z), z1 = mix(-side * p.x, side * p.y, y);
+    vec3 d = vec3(mix(x1, side, x), mix(-p.y, side, y), mix(z1, side, z));
+    return d * 4.0;
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    uint r = uint(i) * 2654435769u;
+    ivec3 e = ivec3(r >> 24, (r >> 16) & 255u, (r >> 8) & 255u);
+    int m = i % 7;
+    int n = i * 20;
+    vec3 p = vec3(e) * 0.125;
+    // 1D
+    o[n + 0] = textureLod(line, p.x * 0.03125, 0.0);
+    o[n + 1] = texelFetch(line, e.x & (31 >> (m % 6)), m % 6);
+    int layer = e.z % 3;
+    o[n + 2] = textureLod(lines, vec2(p.x * 0.0625, float(layer) + 0.25), 0.0);
+    o[n + 3] = texelFetch(lines, ivec2(e.x & 7, layer), 1);
+    // 2D, levels 0 to 6
+    vec2 texel = vec2(float(1 << m)) * vec2(0.015625, 0.0078125);
+    o[n + 4] = textureLod(plane, p.xy * texel, float(m));
+    o[n + 5] = texelFetch(plane, ivec2(e.x & (63 >> m), e.y & (127 >> m)), m);
+    o[n + 6] = textureGrad(plane, p.xy * texel, vec2(texel.x, 0.0), vec2(0.0, texel.y));
+    // 2D array
+    layer = e.z % 5;
+    vec3 where = vec3(p.xy * vec2(0.03125, 0.0625), float(layer) - 0.25);
+    o[n + 7] = textureLod(planes, where, 0.0);
+    o[n + 8] = textureLodOffset(planes, vec3(where.xy * 2.0, where.z), 1.0, ivec2(-3, 2));
+    o[n + 9] = texelFetchOffset(planes, ivec3(1 + (e.x & 3), 1 + (e.y & 1), layer), 2, ivec2(1, -1));
+    o[n + 10] = textureGatherOffset(planes, where + vec3(0.001953125, 0.00390625, 0.0), ivec2(5, -6), 2);
+    // 3D
+    int l = m & 3;
+    vec3 room = p * vec3(0.03125, 0.0625, 0.125) * float(1 << l);
+    o[n + 11] = textureLod(solid, room, float(l));
+    o[n + 12] = textureLod(solid, room, min(float(l), 2.0) + 0.5);
+    o[n + 13] = texelFetch(solid, ivec3(e.x & (31 >> l), e.y & (15 >> l), e.z & (7 >> l)), l);
+    // Cubes: texel centres of levels 0 to 4, then of level 1 of each cube, then the
+    // corner between four texels.
+    l = m % 5;
+    int face = e.z % 6;
+    vec2 c = vec2(e.xy & (15 >> l)) * 2.0 + 1.0;
+    o[n + 14] = textureLod(cube, toward(face, c * (0.0625 * float(1 << l)) - 1.0), float(l));
+    c = vec2(e.xy & 3) * 2.0 + 1.0;
+    o[n + 15] = textureLod(cubes, vec4(toward(face, c * 0.25 - 1.0), float(i & 1)), 1.0);
+    c = vec2(e.xy % 15) * 2.0 + 2.0;
+    o[n + 16] = textureGather(cube, toward(face, c * 0.0625 - 1.0), 0);
+    o[n + 17] = vec4(textureSize(planes, 1), textureQueryLevels(plane));
+    o[n + 18] = vec4(textureSize(cubes, 0), textureSize(line, 2));
+    o[n + 19] = vec4(textureSize(solid, 1), textureSize(lines, 0).y);
+}

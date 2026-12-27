@@ -163,3 +163,37 @@ pub fn add(name: &str, kind: &str, hosts: &str, programs: &str, note: &str, valu
 }
 /// Settings' Keychain page: prunes an entry.
 pub fn prune(name: &str) -> Result<(), Error> { ok(call(name.as_bytes(), k::PRUNE, 0, name.len() as u64)?).map(|_| ()) }
+
+/// Settings' Keychain page: computes `(6-digit code, seconds remaining)` for a stored
+/// Base32 TOTP entry inside `sex_config::keychain` without exposing the secret.
+pub fn totp(name: &str) -> Result<(u32, u64), Error> {
+    let v = ok(call(name.as_bytes(), k::TOTP, 0, name.len() as u64)?)?;
+    Ok(((v & 0xFF_FFFF) as u32, v >> 24))
+}
+
+/// Stores or rotates an entry owned exclusively by this program (`name` must start with
+/// `<program>.`, and `programs` is set to this program automatically by Files).
+pub fn put_own(program: &str, name: &str, kind: &str, hosts: &str, note: &str, value: &str) -> Result<(), Error> {
+    let t = k::entry_text(name, kind, hosts, program, note, value);
+    if t.over() { return Err(k::INVALID); }
+    ok(call(t.as_bytes(), k::PUT_OWN, 0, t.as_bytes().len() as u64)?).map(|_| ())
+}
+
+/// Removes an entry owned exclusively by this program (`<program>.*`).
+pub fn prune_own(name: &str) -> Result<(), Error> {
+    ok(call(name.as_bytes(), k::PRUNE_OWN, 0, name.len() as u64)?).map(|_| ())
+}
+
+/// Reads a local-only key (`hosts == ["localhost"]`, `<program>.*`) from the keychain
+/// and immediately wipes & removes the temporary handoff file.
+pub fn get_own(name: &str) -> Result<Vec<u8>, Error> {
+    let n = ok(call(name.as_bytes(), k::GET_OWN, 0, name.len() as u64)?)? as usize;
+    let buf = own_file(k::OWN_FILE, n.max(1).min(k::STAGE_BYTES))?;
+    let mut path = Vec::from(&b"/"[..]);
+    path.extend_from_slice(k::OWN_FILE.as_bytes());
+    let zeros = alloc::vec![0u8; buf.len()];
+    let _ = super::files::direct::write_at(&path, 0, &zeros);
+    let _ = super::files::direct::truncate(&path, 0);
+    let _ = super::files::direct::remove(&path);
+    Ok(buf)
+}

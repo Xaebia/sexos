@@ -1,0 +1,2 @@
+change = -241
+reason = "Lowered. A drive whose PCIe link failed to train at power-on (the x17's Samsung 9100 PRO) is brought up at BOOT: about 220 lines of rules in sex-pcipm revive.rs with host tests, 35 in the kernel. It runs before the one bus walk that the IOMMU, the leases and the drive service are built from, when no service exists yet. The crate's 497 lines of tests moved out of src, where they counted as kernel-mode code."

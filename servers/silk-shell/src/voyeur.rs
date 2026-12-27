@@ -27,20 +27,21 @@ const TEXT: usize = 48;
 const STATUS: usize = 96;
 
 /// Built-in providers in tie order, then programs.
-const NAMES: [&str; 6] = ["abacus", "apps", "windows", "settings", "clipboard", "emoji"];
+const NAMES: [&str; 7] = ["abacus", "apps", "windows", "settings", "clipboard", "emoji", "games"];
 const ABACUS: u8 = 0;
 const APPS: u8 = 1;
 const WINDOWS: u8 = 2;
 const SETTINGS: u8 = 3;
 const CLIPS: u8 = 4;
 const EMOJI: u8 = 5;
-const FIRST_PROGRAM: u8 = 6;
+const GAMES: u8 = 6;
+const FIRST_PROGRAM: u8 = 7;
 /// Percent each provider's matches count with.
-const WEIGHTS: [u8; 6] = [100, 100, 60, 90, 60, 50];
+const WEIGHTS: [u8; 7] = [100, 100, 60, 90, 60, 50, 95];
 const PROGRAM_WEIGHT: u8 = 80;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Payload { None, Command(u8), Window(u64), Clip(u8), Emoji(u8), Setting(u8), CatalogApp(u8), QuickControl(sex_pdx::meta_hub::QuickCommand), Answer, Program { slot: u8, index: u8, key: u64 } }
+enum Payload { None, Command(u8), Window(u64), Clip(u8), Emoji(u8), Setting(u8), CatalogApp(u8), SexportTitle(u8), QuickControl(sex_pdx::meta_hub::QuickCommand), Answer, Program { slot: u8, index: u8, key: u64 } }
 
 #[derive(Clone, Copy)]
 struct Hit { title: [u8; TEXT], tlen: u8, provider: u8, kind: u8, action: u8, score: u32, payload: Payload, status: [u8; STATUS], slen: u8 }
@@ -191,6 +192,15 @@ unsafe fn merge() {
     for (i, item) in COMMAND_LIST.iter().enumerate() {
         push!(cand(APPS, Kind::App, item.name, crate::command_words(item.command)), Payload::Command(i as u8));
     }
+    // Sexport recompiled game titles discovered under /games or /store/games (0 when absent).
+    for idx in 0..crate::sexport_titles::count() {
+        if let Some(game) = crate::sexport_titles::get(idx) {
+            push!(
+                cand(GAMES, Kind::App, game.title_str(), game.controller_profile_str()),
+                Payload::SexportTitle(idx as u8)
+            );
+        }
+    }
     // Canonical human alias -> Spotlight catalog app when an alias is typed.
     let trimmed = query.trim();
     let resolved = sex_pdx::spotlight::resolve_program_alias(trimmed);
@@ -304,6 +314,7 @@ pub unsafe fn rows<'a, const N: usize>(apps: &[launcher::Row<'a>], out: &mut [la
                 Payload::Window(_) => "WINDOW / ENTER FOCUSES",
                 Payload::Setting(_) => "SETTINGS PAGE",
                 Payload::CatalogApp(_) => "APP / ENTER OPENS",
+                Payload::SexportTitle(_) => "GAME / ENTER PLAYS",
                 Payload::QuickControl(_) => "CONTROL / ENTER APPLIES",
                 Payload::Clip(_) => "CLIPBOARD / ENTER RESTORES",
                 Payload::Emoji(_) => "EMOJI",
@@ -350,6 +361,13 @@ pub unsafe fn spotlight_rows(out: &mut [SpotRow]) -> usize {
             Payload::Answer => "Calculator  -  Enter shows the answer",
             Payload::Window(_) => "Open window  -  Enter switches to it",
             Payload::Setting(_) => "Settings page",
+            Payload::SexportTitle(idx) => {
+                if let Some(g) = crate::sexport_titles::get(idx as usize) {
+                    g.controller_profile_str()
+                } else {
+                    "Sexport game"
+                }
+            }
             Payload::QuickControl(_) => "Quick control  -  Enter applies it",
             Payload::Clip(_) => "Clipboard  -  Enter restores it",
             Payload::Emoji(_) => "Emoji",
@@ -359,6 +377,7 @@ pub unsafe fn spotlight_rows(out: &mut [SpotRow]) -> usize {
         row.slen = ascii_into(sub.as_bytes(), &mut row.sub);
         let badge: &[u8; 2] = match hit.payload {
             Payload::Answer => b"=?", Payload::Window(_) => b"WN", Payload::Setting(_) => b"ST",
+            Payload::SexportTitle(_) => b"GM",
             Payload::QuickControl(_) => b"QC", Payload::Clip(_) => b"CB", Payload::Emoji(_) => b"EM",
             _ => match Kind::decode(hit.kind) {
                 Some(Kind::File) | Some(Kind::Content) => b"FL", Some(Kind::History) => b"HI",
@@ -476,6 +495,10 @@ pub unsafe fn enter() -> Enter {
         Payload::QuickControl(qcmd) => {
             let ok = crate::meta_hub_glue::execute_quick_command(qcmd);
             (ok, "quick_control")
+        }
+        Payload::SexportTitle(idx) => {
+            let ok = crate::sexport_titles::launch(idx as usize);
+            (ok, "sexport_title")
         }
         Payload::Window(sid) => (crate::try_set_focus(sid), "focus"),
         Payload::Clip(u8::MAX) => { put(b"Already on the clipboard"); (true, "current") }

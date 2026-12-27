@@ -2,23 +2,28 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """The SexOS changes to a WebKit checkout, as scripted edits. Run again safely.
 
-  sexos.py WEBKIT_DIR
+  sexos.py WEBKIT_DIR [PORT_DIR] [--jit]
 """
+import shutil
 import sys
 from pathlib import Path
 
 
 def edit(path, old, new, marker):
+    if not path.is_file():
+        return
     text = path.read_text()
     if marker in text:
         return
     if old not in text:
-        sys.exit(f"{path}: expected text not found for the SexOS edit ({marker!r}); WebKit moved, update ports/jsc/sexos.py")
+        sys.exit(f"{path}: place for the SexOS edit not found ({marker!r}); WebKit moved, update ports/jsc/sexos.py")
     path.write_text(text.replace(old, new, 1))
     print(f"[jsc.sexos] edited {path}")
 
 
 def edit_all(path, old, new, marker, count):
+    if not path.is_file():
+        return
     text = path.read_text()
     if marker in text:
         return
@@ -30,23 +35,35 @@ def edit_all(path, old, new, marker, count):
 
 def main():
     wk = Path(sys.argv[1])
+    port_arg = next((a for a in sys.argv[2:] if not a.startswith("-")), None)
+    port_dir = Path(port_arg) if port_arg else Path(__file__).resolve().parent
+
+    platform_cmake_dst = wk / "Source/cmake/PlatformSexOS.cmake"
+    platform_cmake_src = port_dir / "PlatformSexOS.cmake"
+    if platform_cmake_src.is_file():
+        shutil.copy2(platform_cmake_src, platform_cmake_dst)
+        print(f"[jsc.sexos] installed {platform_cmake_dst}")
+
     os_h = wk / "Source/WTF/wtf/PlatformOS.h"
     # OS(SEXOS), and SexOS counts as OS(UNIX): its C library is POSIX-shaped.
     edit(os_h, "/* OS(LINUX) - Linux */",
          "/* OS(SEXOS) - SexOS */\n#if defined(__sexos__)\n#define WTF_OS_SEXOS 1\n#endif\n\n/* OS(LINUX) - Linux */",
          "WTF_OS_SEXOS 1")
     edit(os_h, "    || OS(OPENBSD)          \\\n", "    || OS(OPENBSD)          \\\n    || OS(SEXOS)            \\\n", "|| OS(SEXOS)")
-    # CMake resets UNIX for a "Generic" system, so name SexOS in the OS switch.
+
+    # CMake resets UNIX for a "Generic" system, so name SexOS in the OS switch and include PlatformSexOS.cmake.
     edit(wk / "Source/cmake/WebKitCommon.cmake",
          "    else ()\n        message(FATAL_ERROR \"Unknown OS",
-         "    elseif (SEXOS)\n        set(WTF_OS_UNIX 1)\n        set(UNIX TRUE)\n    else ()\n        message(FATAL_ERROR \"Unknown OS",
+         "    elseif (SEXOS)\n        set(WTF_OS_UNIX 1)\n        set(UNIX TRUE)\n        include(PlatformSexOS OPTIONAL)\n    else ()\n        message(FATAL_ERROR \"Unknown OS",
          "elseif (SEXOS)")
+
     # The generic footprint asks memoryStatus(), which WebKit has for Linux, FreeBSD and
     # iOS only. SexOS reports "not known" (0) until it reads its own program statistics.
     edit(wk / "Source/WTF/wtf/generic/MemoryFootprintGeneric.cpp",
          "    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n",
          "#if OS(SEXOS)\n    return 0;\n#else\n    auto memoryUse = memoryStatus();\n    return memoryUse.memoryFootprint;\n#endif\n",
          "#if OS(SEXOS)\n    return 0;")
+
     # Random numbers come from getentropy(): SexOS has no /dev/urandom to open.
     edit(wk / "Source/WTF/wtf/RandomDevice.cpp",
          "    int ret = 0;\n    do {\n        ret = open(\"/dev/urandom\", O_RDONLY, 0);\n",
@@ -61,6 +78,7 @@ def main():
          "        done += count;\n    }\n"
          "#elif OS(UNIX)\n    ssize_t amountRead = 0;\n",
          "#elif OS(SEXOS)\n    for (size_t done")
+
     if "--jit" in sys.argv[2:]:
         jit(wk)
 
@@ -240,6 +258,7 @@ def jit(wk):
          "#if !ENABLE(SIGNAL_BASED_VM_TRAPS)\n    Options::usePollingTraps() = true;\n#endif\n\n"
          "#if OS(SEXOS)\n    Options::useConcurrentJIT() = false;\n#endif\n",
          "#if OS(SEXOS)\n    Options::useConcurrentJIT() = false;")
+
 
 if __name__ == "__main__":
     main()

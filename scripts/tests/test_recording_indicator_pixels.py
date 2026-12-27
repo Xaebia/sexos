@@ -34,7 +34,7 @@ extern crate self as sex_pdx;
 #[path="{ROOT}/crates/sex-pdx/src/desktop_style.rs"]pub mod desktop_style;
 #[path="{ROOT}/servers/sexdisplay/src/recording_indicator.rs"]mod recording_indicator;
 // The cursor code reports its position for the magnifier; that does not matter here.
-pub mod access_view {{ pub fn set_pointer<X,Y>(_:X,_:Y){{}} }}
+pub mod access_view {{ pub fn set_pointer<X,Y>(_:X,_:Y){{}} pub fn cursor_scale() -> u16 {{ 100 }} }}
 ''' + cursor + r'''
 const CURSOR_SURFACE_ID:u64=0x90;
 // No Intel cursor plane in the fixture: the pointer is drawn into the frame.

@@ -30,6 +30,8 @@ const MAX_PACKET: usize = 256 << 10;
 const MAX_READ: usize = 64 << 10;
 /// Early (out-of-order) write bytes held per channel, over all its uploads, before giving up.
 const MAX_EARLY: usize = 16 << 20;
+/// Maximum number of out-of-order write chunks held per channel (prevents 0-byte/1-byte map bloat).
+const MAX_EARLY_CHUNKS: usize = 1024;
 const MAX_HANDLES: usize = 64;
 const DIR_BATCH: usize = 100;
 
@@ -75,16 +77,44 @@ impl Sftp {
     pub fn output(&mut self) -> Vec<u8> { std::mem::take(&mut self.out) }
 
     /// Takes bytes from the client. `Err` means the stream is broken; close the channel.
-    pub fn receive(&mut self, bytes: &[u8], files: &mut dyn Files, caps: &CapSet, now: u64) -> Result<(), ()> {
-        self.input.extend_from_slice(bytes);
-        loop {
-            if self.input.len() < 4 { return Ok(()); }
-            let len = u32::from_be_bytes(self.input[..4].try_into().unwrap()) as usize;
-            if len == 0 || len > MAX_PACKET { return Err(()); }
-            if self.input.len() < 4 + len { return Ok(()); }
-            let pkt: Vec<u8> = self.input.drain(..4 + len).skip(4).collect();
-            self.handle(&pkt, files, caps, now)?;
+    pub fn receive(&mut self, mut bytes: &[u8], files: &mut dyn Files, caps: &CapSet, now: u64) -> Result<(), ()> {
+        if !self.input.is_empty() {
+            if self.input.len() < 4 {
+                let take = (4 - self.input.len()).min(bytes.len());
+                self.input.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if self.input.len() < 4 { return Ok(()); }
+            }
+            let len = u32::from_be_bytes([self.input[0], self.input[1], self.input[2], self.input[3]]) as usize;
+            if len == 0 || len > MAX_PACKET { self.input.clear(); return Err(()); }
+            let total = 4usize.checked_add(len).ok_or_else(|| { self.input.clear(); })?;
+            let need = total.saturating_sub(self.input.len());
+            if bytes.len() < need {
+                self.input.extend_from_slice(bytes);
+                return Ok(());
+            }
+            self.input.extend_from_slice(&bytes[..need]);
+            bytes = &bytes[need..];
+            let pkt = std::mem::take(&mut self.input);
+            self.handle(&pkt[4..total], files, caps, now)?;
         }
+
+        while !bytes.is_empty() {
+            if bytes.len() < 4 {
+                self.input.extend_from_slice(bytes);
+                return Ok(());
+            }
+            let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            if len == 0 || len > MAX_PACKET { return Err(()); }
+            let total = 4usize.checked_add(len).ok_or(())?;
+            if bytes.len() < total {
+                self.input.extend_from_slice(bytes);
+                return Ok(());
+            }
+            self.handle(&bytes[4..total], files, caps, now)?;
+            bytes = &bytes[total..];
+        }
+        Ok(())
     }
 
     /// The channel closed: abandon unfinished uploads.
@@ -105,8 +135,11 @@ impl Sftp {
     }
     fn new_handle(&mut self, id: u32, h: Handle) {
         if self.handles.len() >= MAX_HANDLES { return self.status(id, FAILURE); }
-        let n = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        let mut n = self.next_handle;
+        while self.handles.contains_key(&n) {
+            n = n.wrapping_add(1).max(1);
+        }
+        self.next_handle = n.wrapping_add(1).max(1);
         self.handles.insert(n, h);
         let mut w = Writer::new();
         w.byte(HANDLE).u32(id).string(&n.to_be_bytes());
@@ -225,18 +258,44 @@ impl Sftp {
                 let (Some(h), Some(off), Ok(data)) = (Self::handle_arg(&mut r), u64r(&mut r), r.string()) else { self.status(id, BAD_MESSAGE); return Ok(()) };
                 // Early chunks held over every handle of the channel, not per handle:
                 // 64 handles would otherwise hold 1 GiB.
-                let held: usize = self.handles.values().map(|h| if let Handle::Write { early_bytes, .. } = h { *early_bytes } else { 0 }).sum();
+                let (held, held_chunks): (usize, usize) = self.handles.values().fold((0usize, 0usize), |(b, c), h| {
+                    if let Handle::Write { early, early_bytes, .. } = h {
+                        (b.saturating_add(*early_bytes), c.saturating_add(early.len()))
+                    } else {
+                        (b, c)
+                    }
+                });
                 let Some(Handle::Write { upload, next, early, early_bytes, failed, .. }) = self.handles.get_mut(&h) else { self.status(id, FAILURE); return Ok(()) };
-                let code = if *failed { FAILURE } else if off < *next { UNSUPPORTED } else if off > *next {
-                    if held + data.len() > MAX_EARLY || early.contains_key(&off) { *failed = true; FAILURE } else { *early_bytes += data.len(); early.insert(off, data.to_vec()); OK }
+                let code = if *failed {
+                    FAILURE
+                } else if off < *next {
+                    UNSUPPORTED
+                } else if off.checked_add(data.len() as u64).is_none() {
+                    *failed = true;
+                    FAILURE
+                } else if off > *next {
+                    let over_bytes = held.checked_add(data.len()).is_none_or(|n| n > MAX_EARLY);
+                    if data.is_empty() || over_bytes || held_chunks >= MAX_EARLY_CHUNKS || early.contains_key(&off) {
+                        *failed = true;
+                        FAILURE
+                    } else {
+                        *early_bytes += data.len();
+                        early.insert(off, data.to_vec());
+                        OK
+                    }
                 } else {
                     let mut ok = files.upload_append(*upload, data).is_ok();
-                    *next += data.len() as u64;
+                    if ok {
+                        *next = off + data.len() as u64;
+                    }
                     while ok {
                         let Some(d) = early.remove(next) else { break };
-                        *early_bytes -= d.len();
+                        *early_bytes = early_bytes.saturating_sub(d.len());
+                        let Some(new_next) = next.checked_add(d.len() as u64) else { ok = false; break };
                         ok = files.upload_append(*upload, &d).is_ok();
-                        *next += d.len() as u64;
+                        if ok {
+                            *next = new_next;
+                        }
                     }
                     if ok { OK } else { *failed = true; FAILURE }
                 };

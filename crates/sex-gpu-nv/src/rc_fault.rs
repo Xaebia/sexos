@@ -100,9 +100,30 @@ pub fn clear_faulted_bit_params(engine_type: u32, v_chid: u32, fault_type: u32) 
     out
 }
 
+/// The GPU address in GSP-RM's text for an MMU fault, such as `faulted @ 0x3f_fffd6000.`
+/// (x17 v648).
+pub fn address(text: &str) -> Option<u64> {
+    let digits = text.split_once("faulted @ 0x")?.1;
+    let mut found = None;
+    for c in digits.chars().filter(|&c| c != '_') {
+        let Some(digit) = c.to_digit(16) else { break };
+        found = Some((found.unwrap_or(0u64) << 4) | u64::from(digit));
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_is_read_from_the_fault_text() {
+        let text = "MMU Fault: ENGINE GRAPHICS HUBCLIENT_SCC faulted @ 0x3f_fffd6000. Fault is of type FAULT_PTE";
+        assert_eq!(address(text), Some(0x3f_fffd_6000));
+        assert_eq!(address("Graphics Exception: ESR 0x404600"), None);
+        assert_eq!(address("faulted @ 0x"), None);
+    }
+
 
     /// The exact notice text captured on the x17 on 2026-12-20
     /// (`session-20261220-004329.log`, the `--wide-blas --stop-sorthist` run).

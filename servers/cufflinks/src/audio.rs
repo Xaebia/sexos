@@ -26,7 +26,7 @@ const LEAD: u64 = 4_800;
 /// Frames per millisecond.
 const PER_MS: u64 = bt_audio::RATE as u64 / 1000;
 /// Bell may be this far ahead of the headset before the oldest frames are dropped.
-const MAX_BACKLOG: u32 = 36_000;
+const MAX_BACKLOG: u32 = 24_000;
 /// Silence long enough to suspend the stream, in ms.
 const IDLE_SUSPEND: u64 = 3_000;
 /// Frames looked at per pass.
@@ -88,6 +88,7 @@ impl Audio {
     }
 
     pub fn handle(&self) -> Option<u16> { self.handle }
+    pub fn shared(&self) -> Option<Shared> { self.ring }
     /// True while an A2DP stream is actively streaming or playing the start chime (needs 1 ms pacing).
     pub fn is_streaming(&self, h: &Host) -> bool {
         self.handle.is_some_and(|handle| {

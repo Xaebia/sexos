@@ -56,6 +56,8 @@ pub use sex_program_rules::app_resource_state;
 #[cfg(target_arch = "x86_64")]
 pub use sex_program_rules::app_catalog_state;
 #[cfg(target_arch = "x86_64")]
+pub use sex_program_rules::program_pool as program_pool_state;
+#[cfg(target_arch = "x86_64")]
 pub use sex_program_rules::lazy as lazy_state;
 #[cfg(target_arch = "x86_64")]
 pub mod app_resources;
@@ -106,11 +108,6 @@ pub mod world_snapshot;
 #[cfg(target_arch = "x86_64")]
 pub mod elf;
 #[cfg(target_arch = "x86_64")]
-#[cfg(target_arch = "x86_64")]
-pub mod loader;
-#[cfg(target_arch = "x86_64")]
-pub mod drivers;
-#[cfg(target_arch = "x86_64")]
 pub mod pd;
 #[cfg(target_arch = "x86_64")]
 pub mod syscalls;
@@ -122,6 +119,8 @@ pub mod init;
 pub mod graphics;
 #[cfg(target_arch = "x86_64")]
 pub mod devmgr;
+#[cfg(target_arch = "x86_64")]
+pub mod intel_rc6;
 pub mod pci_power;
 pub mod hotplug;
 pub mod iommu;
@@ -339,10 +338,6 @@ pub fn kernel_init() {
                         (*next_ctx_ptr).rsp,
                         (*next_ctx_ptr).rflags
                     );
-                    crate::scheduler::debug_dump_iret_frame(next_ctx_ptr);
-                    crate::scheduler::debug_dump_user_entry_bytes(next_ctx_ptr);
-                    crate::gdt::debug_dump_user_selectors();
-                    serial_println!("tss.rsp0={:#x}", crate::gdt::debug_tss_rsp0());
                     serial_println!("context_switch.begin");
                     // Display has the framebuffer from its first instruction.
                     console::release();

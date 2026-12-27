@@ -216,7 +216,7 @@ impl Vim {
         let mut count = 0usize;
         while let Some(VKey::Char(c @ '0'..='9')) = keys.get(i) {
             if *c == '0' && count == 0 { break; }
-            count = count * 10 + (*c as usize - '0' as usize);
+            count = count.saturating_mul(10).saturating_add(*c as usize - '0' as usize).min(1_000_000);
             i += 1;
         }
         let Some(&k) = keys.get(i) else { return Parse::Need };
@@ -231,10 +231,10 @@ impl Vim {
             let mut count2 = 0usize;
             while let Some(VKey::Char(c @ '0'..='9')) = keys.get(i) {
                 if *c == '0' && count2 == 0 { break; }
-                count2 = count2 * 10 + (*c as usize - '0' as usize);
+                count2 = count2.saturating_mul(10).saturating_add(*c as usize - '0' as usize).min(1_000_000);
                 i += 1;
             }
-            let total = if count == 0 && count2 == 0 { 0 } else { n * count2.max(1) };
+            let total = if count == 0 && count2 == 0 { 0 } else { n.saturating_mul(count2.max(1)).min(1_000_000) };
             let Some(&m) = keys.get(i) else { return Parse::Need };
             i += 1;
             if m == VKey::Char(op) {

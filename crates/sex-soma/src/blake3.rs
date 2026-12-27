@@ -34,180 +34,207 @@ const IV: [u32; 8] = [
     0x5BE0_CD19,
 ];
 
-const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
-#[inline]
-fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
-    state[d] = (state[d] ^ state[a]).rotate_right(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(12);
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
-    state[d] = (state[d] ^ state[a]).rotate_right(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(7);
+macro_rules! g {
+    ($v0:ident, $v1:ident, $v2:ident, $v3:ident, $mx:expr, $my:expr) => {
+        $v0 = $v0.wrapping_add($v1).wrapping_add($mx);
+        $v3 = ($v3 ^ $v0).rotate_right(16);
+        $v2 = $v2.wrapping_add($v3);
+        $v1 = ($v1 ^ $v2).rotate_right(12);
+        $v0 = $v0.wrapping_add($v1).wrapping_add($my);
+        $v3 = ($v3 ^ $v0).rotate_right(8);
+        $v2 = $v2.wrapping_add($v3);
+        $v1 = ($v1 ^ $v2).rotate_right(7);
+    };
 }
 
-fn round(state: &mut [u32; 16], m: &[u32; 16]) {
-    g(state, 0, 4, 8, 12, m[0], m[1]);
-    g(state, 1, 5, 9, 13, m[2], m[3]);
-    g(state, 2, 6, 10, 14, m[4], m[5]);
-    g(state, 3, 7, 11, 15, m[6], m[7]);
-    g(state, 0, 5, 10, 15, m[8], m[9]);
-    g(state, 1, 6, 11, 12, m[10], m[11]);
-    g(state, 2, 7, 8, 13, m[12], m[13]);
-    g(state, 3, 4, 9, 14, m[14], m[15]);
+macro_rules! round_msg {
+    (
+        $v0:ident, $v1:ident, $v2:ident, $v3:ident,
+        $v4:ident, $v5:ident, $v6:ident, $v7:ident,
+        $v8:ident, $v9:ident, $v10:ident, $v11:ident,
+        $v12:ident, $v13:ident, $v14:ident, $v15:ident,
+        $m0:expr, $m1:expr, $m2:expr, $m3:expr,
+        $m4:expr, $m5:expr, $m6:expr, $m7:expr,
+        $m8:expr, $m9:expr, $m10:expr, $m11:expr,
+        $m12:expr, $m13:expr, $m14:expr, $m15:expr
+    ) => {
+        g!($v0, $v4, $v8, $v12, $m0, $m1);
+        g!($v1, $v5, $v9, $v13, $m2, $m3);
+        g!($v2, $v6, $v10, $v14, $m4, $m5);
+        g!($v3, $v7, $v11, $v15, $m6, $m7);
+        g!($v0, $v5, $v10, $v15, $m8, $m9);
+        g!($v1, $v6, $v11, $v12, $m10, $m11);
+        g!($v2, $v7, $v8, $v13, $m12, $m13);
+        g!($v3, $v4, $v9, $v14, $m14, $m15);
+    };
 }
 
-fn permute(m: &mut [u32; 16]) {
-    let mut permuted = [0u32; 16];
-    let mut i = 0;
-    while i < 16 {
-        permuted[i] = m[MSG_PERMUTATION[i]];
-        i += 1;
-    }
-    *m = permuted;
-}
-
-fn words_from_le_bytes_64(bytes: &[u8]) -> [u32; 16] {
-    let mut words = [0u32; 16];
-    let mut i = 0;
-    while i < 16 {
-        let off = i * 4;
-        words[i] = u32::from_le_bytes([
-            bytes[off],
-            bytes[off + 1],
-            bytes[off + 2],
-            bytes[off + 3],
-        ]);
-        i += 1;
-    }
-    words
-}
-
-fn compress(
-    chaining_value: &[u32; 8],
-    block_words: &[u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
-    let mut state = [
-        chaining_value[0],
-        chaining_value[1],
-        chaining_value[2],
-        chaining_value[3],
-        chaining_value[4],
-        chaining_value[5],
-        chaining_value[6],
-        chaining_value[7],
-        IV[0],
-        IV[1],
-        IV[2],
-        IV[3],
-        counter as u32,
-        (counter >> 32) as u32,
-        block_len,
-        flags,
-    ];
-    let mut block = *block_words;
-
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-    permute(&mut block);
-    round(&mut state, &block);
-
-    let mut i = 0;
-    while i < 8 {
-        state[i] ^= state[i + 8];
-        state[i + 8] ^= chaining_value[i];
-        i += 1;
-    }
-    state
-}
-
-fn first_8_words(out: [u32; 16]) -> [u32; 8] {
+#[inline(always)]
+fn words_from_le_bytes_64(b: &[u8; BLOCK_LEN]) -> [u32; 16] {
     [
-        out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+        u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
+        u32::from_le_bytes([b[24], b[25], b[26], b[27]]),
+        u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
+        u32::from_le_bytes([b[32], b[33], b[34], b[35]]),
+        u32::from_le_bytes([b[36], b[37], b[38], b[39]]),
+        u32::from_le_bytes([b[40], b[41], b[42], b[43]]),
+        u32::from_le_bytes([b[44], b[45], b[46], b[47]]),
+        u32::from_le_bytes([b[48], b[49], b[50], b[51]]),
+        u32::from_le_bytes([b[52], b[53], b[54], b[55]]),
+        u32::from_le_bytes([b[56], b[57], b[58], b[59]]),
+        u32::from_le_bytes([b[60], b[61], b[62], b[63]]),
     ]
 }
 
-#[derive(Clone)]
-struct Output {
-    input_chaining_value: [u32; 8],
-    block_words: [u32; 16],
+#[inline(always)]
+fn digest_from_words(words: [u32; 8]) -> [u8; DIGEST_LEN] {
+    let mut out = [0u8; DIGEST_LEN];
+    let mut i = 0;
+    while i < 8 {
+        let le = words[i].to_le_bytes();
+        let off = i * 4;
+        out[off] = le[0];
+        out[off + 1] = le[1];
+        out[off + 2] = le[2];
+        out[off + 3] = le[3];
+        i += 1;
+    }
+    out
+}
+
+/// Core BLAKE3 compression returning only the first 8 words (chaining value / 256-bit root).
+/// Fully unrolls the 7 rounds using the fixed message permutation `[2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]`,
+/// keeping state and message words in registers without stack copies or dead `state[8..16] ^= cv`.
+#[inline]
+fn compress8(
+    cv: [u32; 8],
+    m: [u32; 16],
     counter: u64,
     block_len: u32,
     flags: u32,
+) -> [u32; 8] {
+    let mut v0 = cv[0];
+    let mut v1 = cv[1];
+    let mut v2 = cv[2];
+    let mut v3 = cv[3];
+    let mut v4 = cv[4];
+    let mut v5 = cv[5];
+    let mut v6 = cv[6];
+    let mut v7 = cv[7];
+    let mut v8 = IV[0];
+    let mut v9 = IV[1];
+    let mut v10 = IV[2];
+    let mut v11 = IV[3];
+    let mut v12 = counter as u32;
+    let mut v13 = (counter >> 32) as u32;
+    let mut v14 = block_len;
+    let mut v15 = flags;
+
+    let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = m;
+
+    // Round 0
+    round_msg!(
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+    );
+    // Round 1: [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+    round_msg!(
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8
+    );
+    // Round 2: [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1]
+    round_msg!(
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        m3, m4, m10, m12, m13, m2, m7, m14, m6, m5, m9, m0, m11, m15, m8, m1
+    );
+    // Round 3: [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6]
+    round_msg!(
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        m10, m7, m12, m9, m14, m3, m13, m15, m4, m0, m11, m2, m5, m8, m1, m6
+    );
+    // Round 4: [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4]
+    round_msg!(
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        m12, m13, m9, m11, m15, m10, m14, m8, m7, m2, m5, m3, m0, m1, m6, m4
+    );
+    // Round 5: [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7]
+    round_msg!(
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        m9, m14, m11, m5, m8, m12, m15, m1, m13, m3, m0, m10, m2, m6, m4, m7
+    );
+    // Round 6: [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13]
+    round_msg!(
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15,
+        m11, m15, m5, m0, m1, m9, m8, m6, m14, m10, m2, m12, m3, m4, m7, m13
+    );
+
+    [
+        v0 ^ v8,
+        v1 ^ v9,
+        v2 ^ v10,
+        v3 ^ v11,
+        v4 ^ v12,
+        v5 ^ v13,
+        v6 ^ v14,
+        v7 ^ v15,
+    ]
 }
 
-impl Output {
-    fn chaining_value(&self) -> [u32; 8] {
-        first_8_words(compress(
-            &self.input_chaining_value,
-            &self.block_words,
-            self.counter,
-            self.block_len,
-            self.flags,
-        ))
-    }
-
-    fn root_hash_256(&self) -> [u8; DIGEST_LEN] {
-        let words = compress(
-            &self.input_chaining_value,
-            &self.block_words,
-            0,
-            self.block_len,
-            self.flags | ROOT,
-        );
-        let mut out = [0u8; DIGEST_LEN];
-        let mut i = 0;
-        while i < 8 {
-            let le = words[i].to_le_bytes();
-            let off = i * 4;
-            out[off] = le[0];
-            out[off + 1] = le[1];
-            out[off + 2] = le[2];
-            out[off + 3] = le[3];
-            i += 1;
-        }
-        out
-    }
-}
-
-fn parent_output(
-    left_cv: [u32; 8],
-    right_cv: [u32; 8],
+#[inline]
+fn compress_chunk_cv(
     key_words: [u32; 8],
+    chunk_counter: u64,
     flags: u32,
-) -> Output {
-    let mut block_words = [0u32; 16];
-    let mut i = 0;
-    while i < 8 {
-        block_words[i] = left_cv[i];
-        block_words[i + 8] = right_cv[i];
-        i += 1;
+    chunk: &[u8],
+) -> [u32; 8] {
+    debug_assert!(chunk.len() == CHUNK_LEN);
+    let mut cv = key_words;
+    let mut off = 0usize;
+    let mut b = 0usize;
+    while b < 16 {
+        let block: &[u8; BLOCK_LEN] = chunk[off..off + BLOCK_LEN]
+            .try_into()
+            .expect("chunk is CHUNK_LEN bytes");
+        let block_flags = flags
+            | if b == 0 { CHUNK_START } else { 0 }
+            | if b == 15 { CHUNK_END } else { 0 };
+        cv = compress8(
+            cv,
+            words_from_le_bytes_64(block),
+            chunk_counter,
+            BLOCK_LEN as u32,
+            block_flags,
+        );
+        off += BLOCK_LEN;
+        b += 1;
     }
-    Output {
-        input_chaining_value: key_words,
-        block_words,
-        counter: 0,
-        block_len: BLOCK_LEN as u32,
-        flags: flags | PARENT,
-    }
+    cv
 }
 
+#[inline]
+fn parent_words(left_cv: [u32; 8], right_cv: [u32; 8]) -> [u32; 16] {
+    [
+        left_cv[0], left_cv[1], left_cv[2], left_cv[3],
+        left_cv[4], left_cv[5], left_cv[6], left_cv[7],
+        right_cv[0], right_cv[1], right_cv[2], right_cv[3],
+        right_cv[4], right_cv[5], right_cv[6], right_cv[7],
+    ]
+}
+
+#[inline]
 fn parent_cv(left_cv: [u32; 8], right_cv: [u32; 8], key_words: [u32; 8], flags: u32) -> [u32; 8] {
-    parent_output(left_cv, right_cv, key_words, flags).chaining_value()
+    compress8(
+        key_words,
+        parent_words(left_cv, right_cv),
+        0,
+        BLOCK_LEN as u32,
+        flags | PARENT,
+    )
 }
 
 struct ChunkState {
@@ -220,6 +247,7 @@ struct ChunkState {
 }
 
 impl ChunkState {
+    #[inline]
     fn new(key_words: [u32; 8], chunk_counter: u64, flags: u32) -> Self {
         Self {
             chaining_value: key_words,
@@ -231,10 +259,12 @@ impl ChunkState {
         }
     }
 
+    #[inline]
     fn len(&self) -> usize {
         BLOCK_LEN * (self.blocks_compressed as usize) + (self.block_len as usize)
     }
 
+    #[inline]
     fn start_flag(&self) -> u32 {
         if self.blocks_compressed == 0 {
             CHUNK_START
@@ -244,42 +274,60 @@ impl ChunkState {
     }
 
     fn update(&mut self, mut input: &[u8]) {
+        // Flush a pending full block before accepting more bytes.
         while !input.is_empty() {
             if self.block_len as usize == BLOCK_LEN {
-                let block_words = words_from_le_bytes_64(&self.block);
-                self.chaining_value = first_8_words(compress(
-                    &self.chaining_value,
-                    &block_words,
+                self.chaining_value = compress8(
+                    self.chaining_value,
+                    words_from_le_bytes_64(&self.block),
                     self.chunk_counter,
                     BLOCK_LEN as u32,
                     self.flags | self.start_flag(),
-                ));
+                );
                 self.blocks_compressed += 1;
-                self.block = [0u8; BLOCK_LEN];
                 self.block_len = 0;
             }
+            // Fast path: compress full non-final blocks directly from `input`.
+            // Using strictly `>` guarantees at least 1 byte remains for the chunk's final block.
+            if self.block_len == 0 {
+                while input.len() > BLOCK_LEN {
+                    let block: &[u8; BLOCK_LEN] = input[..BLOCK_LEN]
+                        .try_into()
+                        .expect("slice len > BLOCK_LEN");
+                    self.chaining_value = compress8(
+                        self.chaining_value,
+                        words_from_le_bytes_64(block),
+                        self.chunk_counter,
+                        BLOCK_LEN as u32,
+                        self.flags | self.start_flag(),
+                    );
+                    self.blocks_compressed += 1;
+                    input = &input[BLOCK_LEN..];
+                }
+            }
             let want = BLOCK_LEN - (self.block_len as usize);
-            let take = if input.len() < want {
-                input.len()
-            } else {
-                want
-            };
-            self.block[self.block_len as usize..self.block_len as usize + take]
-                .copy_from_slice(&input[..take]);
+            let take = input.len().min(want);
+            let start = self.block_len as usize;
+            self.block[start..start + take].copy_from_slice(&input[..take]);
             self.block_len += take as u8;
             input = &input[take..];
         }
     }
 
-    fn output(&self) -> Output {
-        let block_words = words_from_le_bytes_64(&self.block);
-        Output {
-            input_chaining_value: self.chaining_value,
-            block_words,
-            counter: self.chunk_counter,
-            block_len: self.block_len as u32,
-            flags: self.flags | self.start_flag() | CHUNK_END,
+    #[inline]
+    fn output_cv(&self, extra_flags: u32) -> [u32; 8] {
+        let mut last_block = self.block;
+        let len = self.block_len as usize;
+        if len < BLOCK_LEN {
+            last_block[len..].fill(0);
         }
+        compress8(
+            self.chaining_value,
+            words_from_le_bytes_64(&last_block),
+            self.chunk_counter,
+            self.block_len as u32,
+            self.flags | self.start_flag() | CHUNK_END | extra_flags,
+        )
     }
 }
 
@@ -310,16 +358,19 @@ impl Blake3Hasher {
         }
     }
 
+    #[inline]
     fn push_stack(&mut self, cv: [u32; 8]) {
         self.cv_stack[self.cv_stack_len as usize] = cv;
         self.cv_stack_len += 1;
     }
 
+    #[inline]
     fn pop_stack(&mut self) -> [u32; 8] {
         self.cv_stack_len -= 1;
         self.cv_stack[self.cv_stack_len as usize]
     }
 
+    #[inline]
     fn add_chunk_chaining_value(&mut self, mut new_cv: [u32; 8], mut total_chunks: u64) {
         while total_chunks & 1 == 0 {
             let left = self.pop_stack();
@@ -333,17 +384,29 @@ impl Blake3Hasher {
     pub fn update(&mut self, mut input: &[u8]) {
         while !input.is_empty() {
             if self.chunk_state.len() == CHUNK_LEN {
-                let chunk_cv = self.chunk_state.output().chaining_value();
+                let chunk_cv = self.chunk_state.output_cv(0);
                 let total_chunks = self.chunk_state.chunk_counter + 1;
                 self.add_chunk_chaining_value(chunk_cv, total_chunks);
                 self.chunk_state = ChunkState::new(self.key_words, total_chunks, self.flags);
             }
+            // Fast path: compress full non-final chunks directly from `input`.
+            // Strictly `>` guarantees at least 1 byte follows so this chunk is never ROOT.
+            if self.chunk_state.len() == 0 {
+                while input.len() > CHUNK_LEN {
+                    let chunk_cv = compress_chunk_cv(
+                        self.key_words,
+                        self.chunk_state.chunk_counter,
+                        self.flags,
+                        &input[..CHUNK_LEN],
+                    );
+                    let total_chunks = self.chunk_state.chunk_counter + 1;
+                    self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                    self.chunk_state.chunk_counter = total_chunks;
+                    input = &input[CHUNK_LEN..];
+                }
+            }
             let want = CHUNK_LEN - self.chunk_state.len();
-            let take = if input.len() < want {
-                input.len()
-            } else {
-                want
-            };
+            let take = input.len().min(want);
             self.chunk_state.update(&input[..take]);
             input = &input[take..];
         }
@@ -351,38 +414,132 @@ impl Blake3Hasher {
 
     /// Finalizes and returns the 32-byte BLAKE3-256 digest.
     pub fn finalize(&self) -> [u8; DIGEST_LEN] {
-        let mut output = self.chunk_state.output();
         let mut remaining = self.cv_stack_len as usize;
-        while remaining > 0 {
-            remaining -= 1;
-            output = parent_output(
-                self.cv_stack[remaining],
-                output.chaining_value(),
-                self.key_words,
-                self.flags,
-            );
+        if remaining == 0 {
+            return digest_from_words(self.chunk_state.output_cv(ROOT));
         }
-        output.root_hash_256()
+        let mut right_cv = self.chunk_state.output_cv(0);
+        while remaining > 1 {
+            remaining -= 1;
+            right_cv = parent_cv(self.cv_stack[remaining], right_cv, self.key_words, self.flags);
+        }
+        let root_words = compress8(
+            self.key_words,
+            parent_words(self.cv_stack[0], right_cv),
+            0,
+            BLOCK_LEN as u32,
+            self.flags | PARENT | ROOT,
+        );
+        digest_from_words(root_words)
     }
 }
 
 /// Computes the 32-byte BLAKE3-256 digest of `bytes`.
 pub fn hash_raw(bytes: &[u8]) -> [u8; DIGEST_LEN] {
-    let mut h = Blake3Hasher::new();
-    h.update(bytes);
-    h.finalize()
+    if bytes.len() <= CHUNK_LEN {
+        // Single-chunk fast path: avoids allocating and zeroing the 1,728-byte Merkle `cv_stack`.
+        let mut cv = IV;
+        let mut off = 0usize;
+        let mut blocks_compressed = 0u32;
+        while bytes.len() - off > BLOCK_LEN {
+            let block: &[u8; BLOCK_LEN] = bytes[off..off + BLOCK_LEN]
+                .try_into()
+                .expect("remaining len > BLOCK_LEN");
+            let flags = if blocks_compressed == 0 { CHUNK_START } else { 0 };
+            cv = compress8(cv, words_from_le_bytes_64(block), 0, BLOCK_LEN as u32, flags);
+            off += BLOCK_LEN;
+            blocks_compressed += 1;
+        }
+        let rem = bytes.len() - off;
+        let mut last = [0u8; BLOCK_LEN];
+        last[..rem].copy_from_slice(&bytes[off..]);
+        let flags = (if blocks_compressed == 0 { CHUNK_START } else { 0 }) | CHUNK_END | ROOT;
+        return digest_from_words(compress8(
+            cv,
+            words_from_le_bytes_64(&last),
+            0,
+            rem as u32,
+            flags,
+        ));
+    }
+
+    let mut cv_stack = [[0u32; 8]; MAX_TREE_DEPTH];
+    let mut cv_stack_len = 0usize;
+    let mut chunk_counter = 0u64;
+    let mut off = 0usize;
+
+    while bytes.len() - off > CHUNK_LEN {
+        let mut new_cv = compress_chunk_cv(IV, chunk_counter, 0, &bytes[off..off + CHUNK_LEN]);
+        off += CHUNK_LEN;
+        chunk_counter += 1;
+        let mut total = chunk_counter;
+        while total & 1 == 0 {
+            cv_stack_len -= 1;
+            new_cv = parent_cv(cv_stack[cv_stack_len], new_cv, IV, 0);
+            total >>= 1;
+        }
+        cv_stack[cv_stack_len] = new_cv;
+        cv_stack_len += 1;
+    }
+
+    // Final non-empty chunk (1..=CHUNK_LEN bytes).
+    let mut tail = &bytes[off..];
+    let mut cv = IV;
+    let mut blocks_compressed = 0u32;
+    while tail.len() > BLOCK_LEN {
+        let block: &[u8; BLOCK_LEN] = tail[..BLOCK_LEN]
+            .try_into()
+            .expect("tail len > BLOCK_LEN");
+        let flags = if blocks_compressed == 0 { CHUNK_START } else { 0 };
+        cv = compress8(
+            cv,
+            words_from_le_bytes_64(block),
+            chunk_counter,
+            BLOCK_LEN as u32,
+            flags,
+        );
+        tail = &tail[BLOCK_LEN..];
+        blocks_compressed += 1;
+    }
+    let mut last = [0u8; BLOCK_LEN];
+    last[..tail.len()].copy_from_slice(tail);
+    let last_flags = (if blocks_compressed == 0 { CHUNK_START } else { 0 }) | CHUNK_END;
+    let mut right_cv = compress8(
+        cv,
+        words_from_le_bytes_64(&last),
+        chunk_counter,
+        tail.len() as u32,
+        last_flags,
+    );
+
+    while cv_stack_len > 1 {
+        cv_stack_len -= 1;
+        right_cv = parent_cv(cv_stack[cv_stack_len], right_cv, IV, 0);
+    }
+    let root_words = compress8(
+        IV,
+        parent_words(cv_stack[0], right_cv),
+        0,
+        BLOCK_LEN as u32,
+        PARENT | ROOT,
+    );
+    digest_from_words(root_words)
 }
 
 /// Encodes a 32-byte digest as `"blake3:<64 lowercase hex>"`.
 pub fn format_blake3(digest: &[u8; DIGEST_LEN]) -> String {
-    let mut out = String::with_capacity(HASH_PREFIX.len() + DIGEST_LEN * 2);
-    out.push_str(HASH_PREFIX);
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    let mut buf = [0u8; 7 + DIGEST_LEN * 2];
+    buf[..7].copy_from_slice(HASH_PREFIX.as_bytes());
+    let mut i = 0;
+    while i < DIGEST_LEN {
+        let b = digest[i];
+        buf[7 + i * 2] = HEX[(b >> 4) as usize];
+        buf[7 + i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        i += 1;
     }
-    out
+    let s = core::str::from_utf8(&buf).expect("ASCII hex is valid UTF-8");
+    String::from(s)
 }
 
 /// Computes `"blake3:<64 lowercase hex>"` over `bytes`.
@@ -460,7 +617,9 @@ pub fn tree_hash_entries(entries: &[TreeFileEntry]) -> Result<String, SomaError>
         if e.path.is_empty()
             || e.path.starts_with('/')
             || e.path.contains('\\')
-            || e.path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.'))
+            || e.path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.'))
         {
             return Err(SomaError::InvalidField {
                 path: format!("tree:{}", e.path),

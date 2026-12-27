@@ -942,52 +942,45 @@ pub fn plan_sm86_tile(m: u32, n: u32, k: u32, quant: QuantFormat, limits: &Sm86L
 /// - `HMMA.16816.F32` tensor-core MMA across the warp's `(wm/16) x (wn/8) x (bk/16)` micro-tiles
 /// - `STG.E` epilogue store of the FP32 accumulator + `EXIT` + CUDA 128-byte aligned tail.
 pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
-    // Register map (4-aligned blocks for HMMA):
-    //   R0..R3:   FP32 accumulator C/D fragment (4-aligned)
+    // Register map (4-aligned blocks for HMMA, maxR=19 -> 24 regs with Ampere's +2 rule):
+    //   R0..R3:   shared byte offset (R0, dead after LDS) -> FP32 accumulator C/D (4-aligned)
     //   R4..R7:   FP16x2 A fragment (4-aligned)
     //   R8..R9:   FP16x2 B fragment (2-aligned)
     //   R10..R11: 64-bit A global address
     //   R12..R13: 64-bit B global address
     //   R14..R15: 64-bit D global address
-    //   R16..R19: 128-bit LDG staging registers (4-aligned)
-    //   R20:      tid.x
-    //   R21:      ctaid.x
-    //   R22:      linear byte offset / shared offset
-    //   R23:      stride constant (16)
+    //   R16..R19: prologue tid.x / ctaid.x / offset / stride(16) -> 128-bit LDG/LDS staging (4-aligned)
     let mut raw: Vec<Instr> = Vec::new();
     let mut push = |op: Op| raw.push(Instr::new(op));
 
     // 1. Thread and CTA coordinates.
-    push(Op::S2r { d: 20, sr: sm86::SR_TID_X });
-    push(Op::S2r { d: 21, sr: sm86::SR_CTAID_X });
-    push(Op::Imad { d: 22, a: 21, b: Src::Imm(plan.threads_per_cta), c: 20, signed: false });
-    push(Op::Mov { d: 23, s: Src::Imm(16) });
+    push(Op::S2r { d: 16, sr: sm86::SR_TID_X });
+    push(Op::S2r { d: 17, sr: sm86::SR_CTAID_X });
+    push(Op::Imad { d: 18, a: 17, b: Src::Imm(plan.threads_per_cta), c: 16, signed: false });
+    push(Op::Mov { d: 19, s: Src::Imm(16) });
 
     // 2. Compute 64-bit global addresses for A (binding 0), B (binding 1), D (binding 2).
-    push(Op::ImadWideCb { d: 10, a: 22, b: 23, off: abi::BUFFERS, signed: false });
-    push(Op::ImadWideCb { d: 12, a: 22, b: 23, off: abi::BUFFERS + 8, signed: false });
-    push(Op::ImadWideCb { d: 14, a: 22, b: 23, off: abi::BUFFERS + 16, signed: false });
+    push(Op::ImadWideCb { d: 10, a: 18, b: 19, off: abi::BUFFERS, signed: false });
+    push(Op::ImadWideCb { d: 12, a: 18, b: 19, off: abi::BUFFERS + 8, signed: false });
+    push(Op::ImadWideCb { d: 14, a: 18, b: 19, off: abi::BUFFERS + 16, signed: false });
 
-    // 3. Zero FP32 accumulator fragment R0..R3.
-    for r in 0..4u8 {
-        push(Op::Mov { d: r, s: Src::Imm(0) });
-    }
+    // 3. Shared byte offset in R0 (reused for accumulator C/D after LDS).
+    push(Op::Imad { d: 0, a: 16, b: Src::Imm(4), c: RZ, signed: false });
 
     // 4. Vectorized 128-bit global load -> shared memory staging -> BAR.SYNC.
     push(Op::Ldg { d: 16, addr: 10, off: 0, mem: Mem::B128 });
-    push(Op::Imad { d: 22, a: 20, b: Src::Imm(4), c: RZ, signed: false });
-    push(Op::Sts { addr: 22, data: 16, off: 0 });
-    push(Op::Sts { addr: 22, data: 17, off: 128 });
+    push(Op::Sts { addr: 0, data: 16, off: 0 });
+    push(Op::Sts { addr: 0, data: 17, off: 128 });
     push(Op::Ldg { d: 16, addr: 12, off: 0, mem: Mem::B128 });
-    push(Op::Sts { addr: 22, data: 16, off: 256 });
-    push(Op::Sts { addr: 22, data: 17, off: 384 });
+    push(Op::Sts { addr: 0, data: 16, off: 256 });
+    push(Op::Sts { addr: 0, data: 17, off: 384 });
     push(Op::BarSync);
 
     // 5. Load FP32 dequantized elements from SMEM and pack into FP16x2 HMMA fragments.
-    push(Op::Lds { d: 16, addr: 22, off: 0 });
-    push(Op::Lds { d: 17, addr: 22, off: 128 });
-    push(Op::Lds { d: 18, addr: 22, off: 256 });
-    push(Op::Lds { d: 19, addr: 22, off: 384 });
+    push(Op::Lds { d: 16, addr: 0, off: 0 });
+    push(Op::Lds { d: 17, addr: 0, off: 128 });
+    push(Op::Lds { d: 18, addr: 0, off: 256 });
+    push(Op::Lds { d: 19, addr: 0, off: 384 });
     // Pack A fragment (R4..R7) and B fragment (R8..R9).
     push(Op::F2fpF16 { d: 4, lo: 16, hi: 17 });
     push(Op::F2fpF16 { d: 5, lo: 17, hi: 16 });
@@ -996,7 +989,10 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
     push(Op::F2fpF16 { d: 8, lo: 18, hi: 19 });
     push(Op::F2fpF16 { d: 9, lo: 19, hi: 18 });
 
-    // 6. Issue warp-level HMMA.16816.F32 instructions for one K-tile (capped at 8 unrolled ops).
+    // 6. Zero FP32 accumulator fragment R0..R3, then issue warp-level HMMA.16816.F32.
+    for r in 0..4u8 {
+        push(Op::Mov { d: r, s: Src::Imm(0) });
+    }
     let unrolled_hmma = plan.hmma_per_warp_per_ktile.clamp(1, 8);
     for _ in 0..unrolled_hmma {
         push(Op::Hmma16816 { d: 0, a: 4, b: 8, c: 0 });
@@ -1008,6 +1004,7 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
 
     // Schedule scoreboards and fixed-latency stalls, then add CUDA's 128-byte aligned tail.
     let mut code = sched::schedule(raw);
+    let regs = sched::reg_count(&code);
     // CUDA's tail: a branch to itself, then NOPs to 128 bytes, stall 0 with yield clear.
     let pad = sm86::Ctl { yield_: false, ..sm86::Ctl::fixed(0) };
     for op in core::iter::once(Op::Bra { rel: -16 }).chain(core::iter::repeat(Op::Nop)) {
@@ -1020,9 +1017,12 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
     }
     let bytes = sm86::assemble(&code);
     Kernel {
+        stage: Default::default(),
+        io: Default::default(),
+        header: Default::default(),
         code,
         bytes,
-        regs: 24,
+        regs,
         local_size: [plan.threads_per_cta, 1, 1],
         bindings: vec![0, 1, 2],
         images: Vec::new(),

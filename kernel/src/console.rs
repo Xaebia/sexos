@@ -147,6 +147,15 @@ impl Screen {
             self.cells[row * MAX_COLS + col] = *text.get(col).unwrap_or(&b' ');
         }
     }
+    fn paint_row(&mut self, fb: &Fb, row: usize, offset: usize, text: &[u8], fg: u32, bg: u32, full_bg: bool) {
+        let mut cells = [b' '; MAX_COLS];
+        let at = offset.min(MAX_COLS);
+        let n = text.len().min(MAX_COLS.saturating_sub(at));
+        cells[at..at + n].copy_from_slice(&text[..n]);
+        self.put_row_text(row, &cells);
+        if full_bg { fb.fill(0, 4 + row as u32 * self.cell_h(), fb.width, self.cell_h(), bg); }
+        self.draw_row(fb, row, fg, bg);
+    }
     fn newline(&mut self) {
         self.col = 0;
         self.row += 1;
@@ -202,11 +211,7 @@ pub fn init(fb: &limine::framebuffer::Framebuffer) {
     f.fill(0, 0, f.width, 4 + header_h, BAR_BG);
     for (row, text, fg) in [(0, &b""[..], BAR_FG), (1, &b"SexOS is starting."[..], BAR_FG),
         (2, &b"Each line below is a step; if it stops, the last line says where."[..], BAR_DIM), (3, &b""[..], BAR_FG)] {
-        let mut line = [b' '; MAX_COLS];
-        let n = text.len().min(MAX_COLS.saturating_sub(text_col));
-        line[text_col.min(MAX_COLS)..text_col.min(MAX_COLS) + n].copy_from_slice(&text[..n]);
-        s.put_row_text(row, &line);
-        s.draw_row(&f, row, fg, BAR_BG);
+        s.paint_row(&f, row, text_col, text, fg, BAR_BG, false);
     }
     sex_pdx::brand::draw(mark_w, sex_pdx::brand::Tone::Rich, |_, _| BAR_BG,
         |x, y, c| f.fill(mark_x + x, mark_y + y, 1, 1, c & 0x00ff_ffff));
@@ -225,14 +230,7 @@ pub fn pin_note(lines: &[&[u8]]) {
     let start = s.top;
     let n = lines.len().min(s.rows.saturating_sub(start + 4));
     for (i, line) in lines[..n].iter().enumerate() {
-        let mut text = [b' '; MAX_COLS];
-        text[0] = b' ';
-        let len = line.len().min(MAX_COLS - 1);
-        text[1..1 + len].copy_from_slice(&line[..len]);
-        s.put_row_text(start + i, &text);
-        let y = 4 + (start + i) as u32 * s.cell_h();
-        fb.fill(0, y, fb.width, s.cell_h(), NOTE_BG);
-        s.draw_row(&fb, start + i, BAR_FG, NOTE_BG);
+        s.paint_row(&fb, start + i, 1, line, BAR_FG, NOTE_BG, true);
     }
     s.top = start + n;
     if s.row < s.top { s.row = s.top; s.col = 0; }
@@ -348,7 +346,7 @@ pub fn stop(what: fmt::Arguments) -> ! {
     draw_stop(message.as_bytes(), core, pd, restart_in);
     countdown(restart_in);
     crate::serial::write_stopped(b"[console.stop.restart]\n");
-    restart();
+    crate::hal::acpi::restart();
 }
 
 impl Log {
@@ -375,10 +373,7 @@ fn draw_stop(message: &[u8], core: u32, pd: u32, restart_in: u32) {
         loop {
             if *row >= rows.saturating_sub(2) { return; }
             let take = rest.len().min(cols.saturating_sub(2));
-            let mut cells = [b' '; MAX_COLS];
-            cells[1..1 + take].copy_from_slice(&rest[..take]);
-            s.put_row_text(*row, &cells);
-            s.draw_row(&fb, *row, fg, STOP_BG);
+            s.paint_row(&fb, *row, 1, &rest[..take], fg, STOP_BG, false);
             *row += 1;
             rest = &rest[take..];
             if rest.is_empty() { return; }
@@ -414,11 +409,7 @@ fn footer(seconds: u32) {
     let mut text: Text<160> = Text::new();
     let _ = write!(text, " Restarting in {} s. Press any key to restart now.", seconds);
     let row = s.rows - 1;
-    let mut cells = [b' '; MAX_COLS];
-    let n = text.len.min(MAX_COLS);
-    cells[..n].copy_from_slice(&text.bytes[..n]);
-    s.put_row_text(row, &cells);
-    s.draw_row(&fb, row, STOP_FG, BAR_BG);
+    s.paint_row(&fb, row, 0, text.as_bytes(), STOP_FG, BAR_BG, false);
 }
 
 /// Waits `seconds`, redrawing the footer each second; a key on a PS/2 port (or the
@@ -451,55 +442,15 @@ fn wait_10ms() {
     if per == 0 {
         if let Some(hz) = crate::apic::cpu_clocks().tsc_hz { TSC_PER_10MS.store(hz / 100, Ordering::Relaxed); return wait_10ms(); }
         let start = rdtsc();
-        per = if pit_10ms() { (rdtsc() - start).max(1) } else { 20_000_000 };
+        per = if crate::apic::pit_wait(10) { (rdtsc() - start).max(1) } else { 20_000_000 };
         TSC_PER_10MS.store(per, Ordering::Relaxed);
         return;
     }
     let start = rdtsc();
     while rdtsc().wrapping_sub(start) < per { core::hint::spin_loop(); }
 }
-fn pit_10ms() -> bool {
-    use x86_64::instructions::port::Port;
-    let mut cmd: Port<u8> = Port::new(0x43);
-    let mut ch2: Port<u8> = Port::new(0x42);
-    let mut gate: Port<u8> = Port::new(0x61);
-    let count: u16 = 11932;
-    unsafe {
-        let g = gate.read();
-        gate.write((g & !0x02) | 0x01);
-        cmd.write(0xB0);
-        ch2.write((count & 0xff) as u8);
-        ch2.write((count >> 8) as u8);
-        for _ in 0..50_000_000u64 {
-            if gate.read() & 0x20 != 0 { return true; }
-            core::hint::spin_loop();
-        }
-    }
-    false
-}
 
 /// Holds the boot screen still so a person can read it.
 pub fn pause_seconds(seconds: u32) {
     for _ in 0..seconds * 100 { wait_10ms(); }
-}
-
-/// Restarts the machine: the keyboard controller's reset line, then the chipset's reset
-/// register, then a triple fault.
-pub fn restart() -> ! {
-    use x86_64::instructions::port::Port;
-    unsafe {
-        let mut kbc: Port<u8> = Port::new(0x64);
-        for _ in 0..1000 { if kbc.read() & 2 == 0 { break; } }
-        kbc.write(0xFE);
-        for _ in 0..20 { wait_10ms(); }
-        let mut cf9: Port<u8> = Port::new(0xCF9);
-        cf9.write(0x02);
-        cf9.write(0x06);
-        for _ in 0..20 { wait_10ms(); }
-        // No IDT: the next exception cannot be delivered, and the CPU resets.
-        let empty = x86_64::structures::DescriptorTablePointer { limit: 0, base: x86_64::VirtAddr::new(0) };
-        x86_64::instructions::tables::lidt(&empty);
-        core::arch::asm!("int3");
-    }
-    loop { x86_64::instructions::hlt(); }
 }

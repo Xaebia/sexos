@@ -25,8 +25,13 @@ pub enum Pseudo { FirstChild, LastChild, OnlyChild, Link, Root, Empty, NthChild(
     Scope,
     /// `:has()`: some element, reached from this one by the combinator, matches.
     Has(Vec<(Combinator, Selector)>),
-    /// Under the pointer (or an ancestor of what is).
-    Hover, Focus, FocusWithin, Checked, Disabled, Enabled }
+    /// Hover, focus, checked, disabled/enabled.
+    Hover, Focus, FocusWithin, Checked, Disabled, Enabled,
+    /// Shadow DOM `:host` / `:host(...)`, `:host-context(...)`, and `::slotted(...)`.
+    Host(Option<Vec<Selector>>),
+    HostContext(Vec<Selector>),
+    Slotted(Vec<Selector>),
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Compound {
@@ -52,12 +57,120 @@ pub struct Selector {
     pub parts: Vec<Compound>,
     pub links: Vec<Combinator>,
     pub specificity: u32,
+    /// Precomputed 128-bit bloom mask of required ancestor tag/id/class tokens for
+    /// compounds strictly left of a `Descendant` or `Child` combinator.
+    pub(crate) ancestor_bloom: [u64; 2],
+}
+
+/// Summary of how dynamic user-action pseudo-classes (`:hover`, `:focus`, `:focus-within`)
+/// appear across a set of stylesheets, used by incremental restyle to pick the narrowest
+/// sound invalidation scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PseudoStateFlags {
+    pub has_hover: bool,
+    pub has_focus: bool,
+    pub hover_left_descendant: bool,
+    pub hover_sibling_or_has: bool,
+    pub focus_left_descendant: bool,
+    pub focus_sibling_or_has: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PseudoPos {
+    Subject,
+    Ancestor,
+    SiblingOrHas,
+}
+
+pub(crate) fn collect_selector_pseudo_flags(sel: &Selector, flags: &mut PseudoStateFlags) {
+    analyze_selector_pseudo(sel, PseudoPos::Subject, flags);
+}
+
+fn analyze_selector_pseudo(sel: &Selector, outer: PseudoPos, flags: &mut PseudoStateFlags) {
+    let len = sel.parts.len();
+    for (idx, part) in sel.parts.iter().enumerate() {
+        let pos = if outer == PseudoPos::SiblingOrHas {
+            PseudoPos::SiblingOrHas
+        } else if idx + 1 == len {
+            outer
+        } else if sel.links[idx..].iter().any(|c| matches!(c, Combinator::Next | Combinator::Subsequent)) {
+            PseudoPos::SiblingOrHas
+        } else {
+            PseudoPos::Ancestor
+        };
+        analyze_compound_pseudo(part, pos, flags);
+    }
+}
+
+fn analyze_compound_pseudo(c: &Compound, pos: PseudoPos, flags: &mut PseudoStateFlags) {
+    for p in &c.pseudo {
+        match p {
+            Pseudo::Hover => {
+                flags.has_hover = true;
+                match pos {
+                    PseudoPos::Subject => {}
+                    PseudoPos::Ancestor => flags.hover_left_descendant = true,
+                    PseudoPos::SiblingOrHas => flags.hover_sibling_or_has = true,
+                }
+            }
+            Pseudo::Focus | Pseudo::FocusWithin => {
+                flags.has_focus = true;
+                match pos {
+                    PseudoPos::Subject => {}
+                    PseudoPos::Ancestor => flags.focus_left_descendant = true,
+                    PseudoPos::SiblingOrHas => flags.focus_sibling_or_has = true,
+                }
+            }
+            Pseudo::Not(inner) | Pseudo::Is(inner) | Pseudo::Where(inner) => {
+                for s in inner {
+                    analyze_selector_pseudo(s, pos, flags);
+                }
+            }
+            Pseudo::Has(inner) => {
+                for (_, s) in inner {
+                    analyze_selector_pseudo(s, PseudoPos::SiblingOrHas, flags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Hash a token `(kind, text)` into two bit positions of a 128-bit ancestor bloom filter.
+/// `kind` separates token namespaces: `b't'` (tag), `b'#'` (id), `b'.'` (class).
+#[inline]
+fn bloom_bits(kind: u8, text: &str) -> (u64, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (kind as u64);
+    for &b in text.as_bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (1u64 << (h & 63), 1u64 << ((h >> 6) & 63))
+}
+
+#[inline]
+pub(crate) fn bloom_add(bits: &mut [u64; 2], kind: u8, text: &str) {
+    let (b0, b1) = bloom_bits(kind, text);
+    bits[0] |= b0;
+    bits[1] |= b1;
+}
+
+#[inline]
+pub(crate) fn bloom_contains(bits: [u64; 2], kind: u8, text: &str) -> bool {
+    let (b0, b1) = bloom_bits(kind, text);
+    (bits[0] & b0) != 0 && (bits[1] & b1) != 0
 }
 
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
+    pub layer: Option<crate::cascade_layers::LayerId>,
+    pub container_queries: Vec<crate::container_queries::ContainerQuery>,
 }
 
 #[derive(Default, Debug)]
@@ -69,6 +182,8 @@ pub struct Sheet {
     pub keyframes: Vec<(String, Vec<(i32, Vec<Declaration>)>)>,
     /// `@font-face` rules, in order.
     pub font_faces: Vec<FontFace>,
+    /// CSS Cascade Level 5 `@layer` hierarchy for rules in this sheet.
+    pub layers: crate::cascade_layers::LayerTree,
 }
 
 /// One `@font-face`: the family it names, its sources (addresses, as written, with
@@ -167,13 +282,20 @@ fn prelude_end(b: &[u8], mut i: usize) -> usize {
 
 pub fn parse_sheet(css: &str, viewport_width: i32) -> Sheet {
     let mut sheet = Sheet::default();
-    parse_rules(css, viewport_width, &mut sheet, 0);
+    parse_rules(css, viewport_width, &mut sheet, 0, None, &[]);
     sheet
 }
 
 const MAX_CSS_NESTING: usize = 32;
 
-fn parse_rules(css: &str, vw: i32, sheet: &mut Sheet, depth: usize) {
+fn parse_rules(
+    css: &str,
+    vw: i32,
+    sheet: &mut Sheet,
+    depth: usize,
+    active_layer: Option<crate::cascade_layers::LayerId>,
+    active_cqs: &[crate::container_queries::ContainerQuery],
+) {
     if depth >= MAX_CSS_NESTING { return; }
     let b = css.as_bytes();
     let mut i = 0;
@@ -183,15 +305,36 @@ fn parse_rules(css: &str, vw: i32, sheet: &mut Sheet, depth: usize) {
         let end = prelude_end(b, i);
         let prelude = css[i..end].trim();
         if end >= b.len() { break; }
-        if b[end] == b';' { i = end + 1; continue; }
+        if b[end] == b';' {
+            if let Some(at) = prelude.strip_prefix('@') {
+                let name = at.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_lowercase();
+                if name == "layer" {
+                    let _ = sheet.layers.register_at_layer(active_layer, prelude);
+                }
+            }
+            i = end + 1;
+            continue;
+        }
         let close = block_end(b, end);
         let inner = &css[end + 1..inner_end(b, end, close)];
         if let Some(at) = prelude.strip_prefix('@') {
             let name = at.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_lowercase();
             match name.as_str() {
-                "media" => if media_matches(&at[5..], vw) { parse_rules(inner, vw, sheet, depth + 1) },
-                "supports" => if supports_matches(&at[8..]) { parse_rules(inner, vw, sheet, depth + 1) },
-                "layer" | "document" | "-moz-document" | "container" => parse_rules(inner, vw, sheet, depth + 1),
+                "media" => if media_matches(&at[5..], vw) { parse_rules(inner, vw, sheet, depth + 1, active_layer, active_cqs) },
+                "supports" => if supports_matches(&at[8..]) { parse_rules(inner, vw, sheet, depth + 1, active_layer, active_cqs) },
+                "layer" => {
+                    let ids = sheet.layers.register_at_layer(active_layer, prelude);
+                    let next_layer = ids.last().copied().or(active_layer);
+                    parse_rules(inner, vw, sheet, depth + 1, next_layer, active_cqs);
+                }
+                "container" => {
+                    if let Ok(cq) = crate::container_queries::ContainerQuery::parse(&at[9..]) {
+                        let mut next_cqs = active_cqs.to_vec();
+                        next_cqs.push(cq);
+                        parse_rules(inner, vw, sheet, depth + 1, active_layer, &next_cqs);
+                    }
+                }
+                "document" | "-moz-document" => parse_rules(inner, vw, sheet, depth + 1, active_layer, active_cqs),
                 "keyframes" | "-webkit-keyframes" | "-moz-keyframes" => {
                     let name = at[name.len()..].trim().trim_matches(|c| c == '"' || c == '\'');
                     sheet.keyframes.push((String::from(name), parse_frames(inner)));
@@ -203,7 +346,14 @@ fn parse_rules(css: &str, vw: i32, sheet: &mut Sheet, depth: usize) {
             let selectors = parse_selector_list(prelude);
             if !selectors.is_empty() {
                 let declarations = parse_declarations(inner);
-                if !declarations.is_empty() { sheet.rules.push(Rule { selectors, declarations }); }
+                if !declarations.is_empty() {
+                    sheet.rules.push(Rule {
+                        selectors,
+                        declarations,
+                        layer: active_layer,
+                        container_queries: active_cqs.to_vec(),
+                    });
+                }
             }
         }
         i = close;
@@ -475,7 +625,20 @@ fn parse_selector_depth(text: &str, nesting: usize) -> Option<Selector> {
     }
     if parts.is_empty() || pending.is_some() { return None; }
     let specificity = parts.iter().map(compound_specificity).sum();
-    Some(Selector { parts, links, specificity })
+    // Every compound `parts[idx]` whose outgoing link `links[idx]` is `Child` or `Descendant`
+    // is mathematically guaranteed to match a strict ancestor of the matched element (sibling
+    // combinators preserve the ancestor set). Never include tokens from `:not/:is/:where/:has`
+    // or from sibling-only compounds.
+    let mut ancestor_bloom = [0u64; 2];
+    for (idx, &link) in links.iter().enumerate() {
+        if matches!(link, Combinator::Descendant | Combinator::Child) {
+            let p = &parts[idx];
+            if let Some(tag) = &p.tag { bloom_add(&mut ancestor_bloom, b't', tag); }
+            if let Some(id) = &p.id { bloom_add(&mut ancestor_bloom, b'#', id); }
+            for cls in &p.classes { bloom_add(&mut ancestor_bloom, b'.', cls); }
+        }
+    }
+    Some(Selector { parts, links, specificity, ancestor_bloom })
 }
 
 fn compound_specificity(c: &Compound) -> u32 {
@@ -484,9 +647,12 @@ fn compound_specificity(c: &Compound) -> u32 {
     s += (c.classes.len() as u32 + c.attrs.len() as u32) << 8;
     for p in &c.pseudo {
         s += match p {
-            Pseudo::Not(inner) | Pseudo::Is(inner) => inner.iter().map(|s| s.specificity).max().unwrap_or(0),
+            Pseudo::Not(inner) | Pseudo::Is(inner) | Pseudo::HostContext(inner) => inner.iter().map(|s| s.specificity).max().unwrap_or(0),
+            Pseudo::Host(Some(inner)) => (1 << 8) + inner.iter().map(|s| s.specificity).max().unwrap_or(0),
+            Pseudo::Slotted(inner) => 1 + inner.iter().map(|s| s.specificity).max().unwrap_or(0),
             Pseudo::Has(inner) => inner.iter().map(|(_, s)| s.specificity).max().unwrap_or(0),
-            Pseudo::Where(_) => 0, _ => 1 << 8,
+            Pseudo::Where(_) => 0,
+            _ => 1 << 8,
         };
     }
     if c.tag.is_some() { s += 1; }
@@ -532,8 +698,31 @@ fn parse_compound(text: &str, mut i: usize, nesting: usize) -> Option<(Compound,
                     c.generated = Some(if name == "before" { Generated::Before } else { Generated::After });
                     break;
                 }
-                if element { c.never = true; continue; }
+                if element {
+                    if name == "slotted" && !arg.is_empty() {
+                        let inner: Vec<Selector> = split_top(arg, ',').into_iter().filter_map(|p| parse_selector_depth(p.trim(), nesting + 1)).collect();
+                        if inner.is_empty() { return None; }
+                        c.pseudo.push(Pseudo::Slotted(inner));
+                        continue;
+                    }
+                    c.never = true;
+                    continue;
+                }
                 match name.as_str() {
+                    "host" => {
+                        if arg.is_empty() {
+                            c.pseudo.push(Pseudo::Host(None));
+                        } else {
+                            let inner: Vec<Selector> = split_top(arg, ',').into_iter().filter_map(|p| parse_selector_depth(p.trim(), nesting + 1)).collect();
+                            if inner.is_empty() { return None; }
+                            c.pseudo.push(Pseudo::Host(Some(inner)));
+                        }
+                    }
+                    "host-context" => {
+                        let inner: Vec<Selector> = split_top(arg, ',').into_iter().filter_map(|p| parse_selector_depth(p.trim(), nesting + 1)).collect();
+                        if inner.is_empty() { return None; }
+                        c.pseudo.push(Pseudo::HostContext(inner));
+                    }
                     "first-child" => c.pseudo.push(Pseudo::FirstChild),
                     "last-child" => c.pseudo.push(Pseudo::LastChild),
                     "only-child" => c.pseudo.push(Pseudo::OnlyChild),
@@ -641,7 +830,37 @@ pub fn matches(dom: &Dom, node: NodeId, sel: &Selector) -> bool {
 }
 
 pub(crate) fn matches_element(dom: &Dom, node: NodeId, sel: &Selector) -> bool {
-    matches_from(dom, node, sel, sel.parts.len() - 1, None)
+    matches_from(dom, node, sel, sel.parts.len() - 1, None, None, true)
+}
+
+/// Shadow-DOM-aware selector match respecting CSS Scoping Level 1 (`:host`,
+/// `:host(...)`, `:host-context(...)`, `::slotted(...)`, and tree-of-trees isolation).
+pub(crate) fn matches_element_in_scope(
+    dom: &Dom,
+    shadows: &crate::shadow_dom::ShadowDom,
+    rule_scope: NodeId,
+    node: NodeId,
+    sel: &Selector,
+) -> bool {
+    let last = &sel.parts[sel.parts.len() - 1];
+    let scoping = if last.pseudo.iter().any(|p| matches!(p, Pseudo::Slotted(_))) {
+        crate::shadow_dom::ScopingSelector::Slotted(String::new())
+    } else if last.pseudo.iter().any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_))) {
+        crate::shadow_dom::ScopingSelector::Host(None)
+    } else {
+        crate::shadow_dom::ScopingSelector::Normal(String::new())
+    };
+    if !crate::shadow_dom::can_style_match(dom, shadows, rule_scope, node, &scoping) {
+        return false;
+    }
+    matches_from(dom, node, sel, sel.parts.len() - 1, None, Some((shadows, rule_scope)), true)
+}
+
+/// Fast path used by `style::Cascade` when the 128-bit ancestor bloom filter has already
+/// been checked (so `dom.match_index` is not built and `dom.no_ancestor_has` can be skipped).
+#[inline]
+pub(crate) fn matches_element_no_dom_index(dom: &Dom, node: NodeId, sel: &Selector) -> bool {
+    matches_from(dom, node, sel, sel.parts.len() - 1, None, None, false)
 }
 
 /// [`matches`] with `:scope` being `scope` (a script's `element.matches()`).
@@ -654,28 +873,46 @@ pub fn matches_scoped(dom: &Dom, node: NodeId, sel: &Selector, scope: NodeId) ->
 
 /// `anchor` is a relative selector's start (`:has()`): its leftmost compound must stand
 /// in that relation to that element.
-fn matches_from(dom: &Dom, node: NodeId, sel: &Selector, at: usize, anchor: Option<(Combinator, NodeId)>) -> bool {
-    if !matches_compound(dom, node, &sel.parts[at]) { return false; }
+fn matches_from(
+    dom: &Dom,
+    node: NodeId,
+    sel: &Selector,
+    at: usize,
+    anchor: Option<(Combinator, NodeId)>,
+    shadow: Option<(&crate::shadow_dom::ShadowDom, NodeId)>,
+    check_dom_index: bool,
+) -> bool {
+    if !matches_compound_in(dom, node, &sel.parts[at], shadow) { return false; }
     if at == 0 { return anchor.is_none_or(|(c, a)| related(dom, a, c, node)); }
     if matches!(sel.links[at - 1], Combinator::Child | Combinator::Descendant) {
         let up = &sel.parts[at - 1];
-        if up.never || dom.no_ancestor_has(node, up.tag.as_deref(), up.id.as_deref(), &up.classes) { return false; }
+        if up.never || (check_dom_index && dom.no_ancestor_has(node, up.tag.as_deref(), up.id.as_deref(), &up.classes)) { return false; }
     }
+    let parent_step = |n: NodeId| -> Option<NodeId> {
+        let p = dom.nodes[n].parent?;
+        if shadow.is_some() && dom.tag(p) == Some("sx-shadow") {
+            parent_element(dom, p)
+        } else if matches!(dom.nodes[p].kind, Kind::Element { .. }) {
+            Some(p)
+        } else {
+            None
+        }
+    };
     match sel.links[at - 1] {
-        Combinator::Child => parent_element(dom, node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor)),
+        Combinator::Child => parent_step(node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor, shadow, check_dom_index)),
         Combinator::Descendant => {
-            let mut p = parent_element(dom, node);
+            let mut p = parent_step(node);
             while let Some(n) = p {
-                if matches_from(dom, n, sel, at - 1, anchor) { return true; }
-                p = parent_element(dom, n);
+                if matches_from(dom, n, sel, at - 1, anchor, shadow, check_dom_index) { return true; }
+                p = parent_step(n);
             }
             false
         }
-        Combinator::Next => dom.prev_element(node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor)),
+        Combinator::Next => dom.prev_element(node).map_or(false, |p| matches_from(dom, p, sel, at - 1, anchor, shadow, check_dom_index)),
         Combinator::Subsequent => {
             let mut p = dom.prev_element(node);
             while let Some(n) = p {
-                if matches_from(dom, n, sel, at - 1, anchor) { return true; }
+                if matches_from(dom, n, sel, at - 1, anchor, shadow, check_dom_index) { return true; }
                 p = dom.prev_element(n);
             }
             false
@@ -708,7 +945,7 @@ fn has(dom: &Dom, node: NodeId, inner: &[(Combinator, Selector)]) -> bool {
         // Only the subtree is searched; past its end the relation can't hold.
         let mut stack: Vec<NodeId> = dom.nodes[within].children.iter().rev().copied().collect();
         while let Some(n) = stack.pop() {
-            if matches_from(dom, n, sel, sel.parts.len() - 1, Some((*c, node))) { return true; }
+            if matches_from(dom, n, sel, sel.parts.len() - 1, Some((*c, node)), None, false) { return true; }
             stack.extend(dom.nodes[n].children.iter().rev().copied());
         }
         false
@@ -743,13 +980,28 @@ fn matches_nth(position: i64, a: i32, b: i32) -> bool {
 }
 
 pub fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
+    matches_compound_in(dom, node, c, None)
+}
+
+fn matches_compound_in(
+    dom: &Dom,
+    node: NodeId,
+    c: &Compound,
+    shadow: Option<(&crate::shadow_dom::ShadowDom, NodeId)>,
+) -> bool {
     if c.never { return false; }
-    let Kind::Element { tag, .. } = &dom.nodes[node].kind else { return false };
+    let Kind::Element { tag, attrs } = &dom.nodes[node].kind else { return false };
     if let Some(t) = &c.tag { if t != tag { return false; } }
-    if let Some(id) = &c.id { if dom.attr(node, "id") != Some(id.as_str()) { return false; } }
-    if !c.classes.iter().all(|k| dom.has_class(node, k)) { return false; }
+    if let Some(id) = &c.id {
+        if attrs.iter().find(|(n, _)| n == "id").map(|(_, v)| v.as_str()) != Some(id.as_str()) { return false; }
+    }
+    if !c.classes.is_empty() {
+        let Some((_, class_val)) = attrs.iter().find(|(n, _)| n == "class") else { return false };
+        if !c.classes.iter().all(|k| class_val.split_ascii_whitespace().any(|w| w == k)) { return false; }
+    }
     for (name, op) in &c.attrs {
-        let Some(v) = dom.attr(node, name) else { return false };
+        let Some((_, v)) = attrs.iter().find(|(n, _)| n == name) else { return false };
+        let v = v.as_str();
         let ok = match op {
             AttrOp::Exists => true,
             AttrOp::Equals(x) => v == x,
@@ -783,6 +1035,33 @@ pub fn matches_compound(dom: &Dom, node: NodeId, c: &Compound) -> bool {
             Pseudo::Checked => dom.attr(node, "checked").is_some() || (tag == "option" && dom.attr(node, "selected").is_some()),
             Pseudo::Disabled => matches!(tag.as_str(), "input" | "button" | "select" | "textarea" | "option" | "fieldset") && dom.attr(node, "disabled").is_some(),
             Pseudo::Enabled => matches!(tag.as_str(), "input" | "button" | "select" | "textarea" | "option" | "fieldset") && dom.attr(node, "disabled").is_none(),
+            Pseudo::Host(inner) => match shadow {
+                Some((sh, rule_scope)) if sh.host_of_shadow_root(rule_scope) == Some(node) => {
+                    inner.as_ref().map_or(true, |sels| sels.iter().any(|s| matches_element(dom, node, s)))
+                }
+                _ => false,
+            },
+            Pseudo::HostContext(inner) => match shadow {
+                Some((sh, rule_scope)) if sh.host_of_shadow_root(rule_scope) == Some(node) => {
+                    let mut cur = Some(node);
+                    let mut matched = false;
+                    while let Some(anc) = cur {
+                        if inner.iter().any(|s| matches_element(dom, anc, s)) { matched = true; break; }
+                        cur = parent_element(dom, anc);
+                    }
+                    matched
+                }
+                _ => false,
+            },
+            Pseudo::Slotted(inner) => match shadow {
+                Some((sh, rule_scope)) if rule_scope != Dom::ROOT => {
+                    let ok_slotted = crate::shadow_dom::can_style_match(
+                        dom, sh, rule_scope, node, &crate::shadow_dom::ScopingSelector::Slotted(String::new())
+                    );
+                    ok_slotted && inner.iter().any(|s| matches_element(dom, node, s))
+                }
+                _ => false,
+            },
         };
         if !ok { return false; }
     }

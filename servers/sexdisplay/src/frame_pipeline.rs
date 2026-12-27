@@ -15,7 +15,7 @@
 //!    — Runtime-dispatched AVX2 / SSE2 / NEON fills, opaque blits, premultiplied
 //!    and straight-alpha blends, and uniform glass-tint mixes.
 //! 4. **Night Shift & Accessibility Post-Processing** (`color_temp::ColorTempLut` +
-//!    `a11y_filter::VisionFilter`)
+//!    `sex_pdx::access_view::Filter`)
 //!    — Fused row-by-row in L1 cache with zero-cost early-exit when neutral
 //!    (`6500K` + `VisionFilter::None`).
 //! 5. **SIMD Row-Diff VRAM Scanout Flush** (`simd_blit::find_changed_span`)
@@ -24,13 +24,13 @@
 //!    to VRAM / scanout memory, skipping 95%+ of unchanged bandwidth on
 //!    interactive desktop frames.
 
-use crate::{a11y_filter, color_temp, frame_pace, scene_graph, simd_blit};
+use crate::{color_temp, frame_pace, scene_graph, simd_blit};
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 #[allow(unused_imports)]
-pub use a11y_filter::VisionFilter;
+pub use sex_pdx::access_view::Filter as VisionFilter;
 #[allow(unused_imports)]
 pub use color_temp::ColorTempLut;
 #[allow(unused_imports)]
@@ -757,7 +757,7 @@ impl FramePipeline {
         let w = self.width;
         let h = self.height;
         let apply_ct = !self.color_temp.is_identity();
-        let apply_vf = !self.vision_filter.is_identity();
+        let apply_vf = self.vision_filter != VisionFilter::None;
         let has_prev = self.has_prev_frame;
 
         let mut rows_written = 0usize;
@@ -772,7 +772,7 @@ impl FramePipeline {
                 self.color_temp.apply_span(row);
             }
             if apply_vf {
-                self.vision_filter.apply_span(row);
+                sex_pdx::access_view::apply_span_argb(row, self.vision_filter);
             }
 
             let prev_row = &mut self.prev_buf[off..off + w];
@@ -826,7 +826,7 @@ impl FramePipeline {
         let w = self.width;
         let h = self.height;
         let apply_ct = !self.color_temp.is_identity();
-        let apply_vf = !self.vision_filter.is_identity();
+        let apply_vf = self.vision_filter != VisionFilter::None;
         let has_prev = self.has_prev_frame;
 
         let mut rows_written = 0usize;
@@ -841,7 +841,7 @@ impl FramePipeline {
                 self.color_temp.apply_span(row);
             }
             if apply_vf {
-                self.vision_filter.apply_span(row);
+                sex_pdx::access_view::apply_span_argb(row, self.vision_filter);
             }
 
             let prev_row = &mut self.prev_buf[off..off + w];
@@ -1127,11 +1127,14 @@ mod tests {
         assert_eq!(gr, gg);
         assert_eq!(gg, gb);
 
-        // Frame 6: neutral 6500K + Invert -> exact bitwise XOR of RGB
+        // Frame 6: neutral 6500K + Inverted -> delegates to sex_pdx::access_view::apply
         pipe.set_color_temp_kelvin(6500);
-        pipe.set_vision_filter(VisionFilter::Invert);
+        pipe.set_vision_filter(VisionFilter::Inverted);
         let _ = pipe.render_frame(&resolver, &mut vram, w);
-        assert_eq!(vram[0], 0xFF80_A0E0 ^ 0x00FF_FFFF);
+        assert_eq!(
+            vram[0],
+            0xFF00_0000 | (sex_pdx::access_view::apply(0xFF80_A0E0, VisionFilter::Inverted) & 0x00FF_FFFF)
+        );
     }
 
     #[test]

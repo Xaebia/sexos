@@ -355,35 +355,62 @@ fn add_ecc_and_interleave(data: &[u8], ver: usize, ecc: Ecc) -> Vec<u8> {
     let raw = raw_data_modules(ver) / 8;
     let short_blocks = blocks - raw % blocks;
     let short_len = raw / blocks;
+    let data_col = short_len - ecc_len;
+    let stride = short_len + 1;
     let divisor = rs_divisor(ecc_len);
 
-    let mut all: Vec<Vec<u8>> = Vec::with_capacity(blocks);
+    // Single flat block grid (each row holds data_len bytes, optional gap at data_col, then ecc_len).
+    let mut grid = vec![0u8; blocks * stride];
     let mut k = 0;
     for i in 0..blocks {
-        let len = short_len - ecc_len + usize::from(i >= short_blocks);
-        let mut block = data[k..k + len].to_vec();
+        let len = data_col + usize::from(i >= short_blocks);
+        let row = &mut grid[i * stride..(i + 1) * stride];
+        row[..len].copy_from_slice(&data[k..k + len]);
         k += len;
-        let rem = rs_remainder(&block, &divisor);
-        if i < short_blocks { block.push(0) } // placeholder so all blocks line up
-        block.extend_from_slice(&rem);
-        all.push(block);
+        let (msg, rem) = row.split_at_mut(data_col + 1);
+        rs_remainder_into(&msg[..len], &divisor, rem);
     }
+
     let mut out = Vec::with_capacity(raw);
-    for i in 0..all[0].len() {
-        for (j, b) in all.iter().enumerate() {
-            if i != short_len - ecc_len || j >= short_blocks { out.push(b[i]) }
+    for col in 0..stride {
+        for i in 0..blocks {
+            if col != data_col || i >= short_blocks {
+                out.push(grid[i * stride + col]);
+            }
         }
     }
     out
 }
 
-fn gf_mul(x: u8, y: u8) -> u8 {
-    let mut z: u32 = 0;
-    for i in (0..8).rev() {
-        z = (z << 1) ^ ((z >> 7) * 0x11D);
-        z ^= ((y as u32 >> i) & 1) * x as u32;
+/// GF(256) anti-log (doubled to 512 bytes to avoid modulo on sum of logs) and log tables
+/// for QR Code's irreducible polynomial x^8 + x^4 + x^3 + x^2 + 1 (`0x11D`).
+const GF_TABLES: ([u8; 512], [u8; 256]) = {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x: u16 = 1;
+    let mut i = 0;
+    while i < 255 {
+        exp[i] = x as u8;
+        exp[i + 255] = x as u8;
+        log[x as usize] = i as u8;
+        x <<= 1;
+        if x & 0x100 != 0 {
+            x ^= 0x11D;
+        }
+        i += 1;
     }
-    z as u8
+    exp[510] = exp[0];
+    exp[511] = exp[1];
+    (exp, log)
+};
+
+const GF_EXP: &[u8; 512] = &GF_TABLES.0;
+const GF_LOG: &[u8; 256] = &GF_TABLES.1;
+
+#[inline(always)]
+const fn gf_mul(x: u8, y: u8) -> u8 {
+    let nz = ((x != 0) & (y != 0)) as u8;
+    nz.wrapping_neg() & GF_EXP[GF_LOG[x as usize] as usize + GF_LOG[y as usize] as usize]
 }
 
 fn rs_divisor(degree: usize) -> Vec<u8> {
@@ -400,13 +427,43 @@ fn rs_divisor(degree: usize) -> Vec<u8> {
     r
 }
 
+#[inline(always)]
+fn xor_gf_scaled(dst: &mut [u8], coeffs: &[u8], log_f: usize) {
+    for (slot, &y) in dst.iter_mut().zip(coeffs) {
+        let nz = ((y != 0) as u8).wrapping_neg();
+        *slot ^= nz & GF_EXP[GF_LOG[y as usize] as usize + log_f];
+    }
+}
+
+fn rs_remainder_into(data: &[u8], divisor: &[u8], r: &mut [u8]) {
+    let deg = divisor.len();
+    debug_assert_eq!(r.len(), deg);
+    r.fill(0);
+    if deg == 0 {
+        return;
+    }
+    let mut head = 0usize;
+    for &b in data {
+        let factor = b ^ r[head];
+        r[head] = 0;
+        head += 1;
+        if head == deg {
+            head = 0;
+        }
+        if factor != 0 {
+            let log_f = GF_LOG[factor as usize] as usize;
+            let split = deg - head;
+            xor_gf_scaled(&mut r[head..], &divisor[..split], log_f);
+            xor_gf_scaled(&mut r[..head], &divisor[split..], log_f);
+        }
+    }
+    r.rotate_left(head);
+}
+
+#[cfg(test)]
 fn rs_remainder(data: &[u8], divisor: &[u8]) -> Vec<u8> {
     let mut r = vec![0u8; divisor.len()];
-    for &b in data {
-        let factor = b ^ r.remove(0);
-        r.push(0);
-        for (x, &y) in r.iter_mut().zip(divisor) { *x ^= gf_mul(y, factor) }
-    }
+    rs_remainder_into(data, divisor, &mut r);
     r
 }
 
@@ -456,5 +513,98 @@ mod tests {
         assert!(Segment::numeric("12a").is_err());
         assert!(Segment::alphanumeric("lower").is_err());
         assert!(QrCode::encode_text(&"9".repeat(8000), Ecc::Low).is_err());
+    }
+
+    fn gf_mul_bitwise(x: u8, y: u8) -> u8 {
+        let mut z: u32 = 0;
+        for i in (0..8).rev() {
+            z = (z << 1) ^ ((z >> 7) * 0x11D);
+            z ^= ((y as u32 >> i) & 1) * x as u32;
+        }
+        z as u8
+    }
+
+    #[test]
+    fn gf_lut_exact_parity_across_all_256x256_pairs() {
+        for x in 0..=255u8 {
+            for y in 0..=255u8 {
+                assert_eq!(gf_mul(x, y), gf_mul_bitwise(x, y), "mismatch at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn rs_remainder_matches_naive_across_degrees_and_lengths() {
+        fn rs_remainder_ref(data: &[u8], divisor: &[u8]) -> Vec<u8> {
+            let mut r = vec![0u8; divisor.len()];
+            for &b in data {
+                let factor = b ^ r.remove(0);
+                r.push(0);
+                for (x, &y) in r.iter_mut().zip(divisor) {
+                    *x ^= gf_mul_bitwise(y, factor);
+                }
+            }
+            r
+        }
+
+        for degree in [1, 2, 7, 10, 15, 18, 22, 26, 28, 30] {
+            let divisor = rs_divisor(degree);
+            for len in [0, 1, 7, 31, 122] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 73 + degree * 19 + 5) as u8).collect();
+                assert_eq!(rs_remainder(&data, &divisor), rs_remainder_ref(&data, &divisor), "deg={degree} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn add_ecc_and_interleave_matches_reference_all_versions() {
+        fn ref_ecc(data: &[u8], ver: usize, ecc: Ecc) -> Vec<u8> {
+            let blocks = BLOCKS[ecc.idx()][ver] as usize;
+            let ecc_len = ECC_PER_BLOCK[ecc.idx()][ver] as usize;
+            let raw = raw_data_modules(ver) / 8;
+            let short_blocks = blocks - raw % blocks;
+            let short_len = raw / blocks;
+            let mut divisor = vec![0u8; ecc_len];
+            divisor[ecc_len - 1] = 1;
+            let mut root = 1u8;
+            for _ in 0..ecc_len {
+                for j in 0..ecc_len {
+                    divisor[j] = gf_mul_bitwise(divisor[j], root);
+                    if j + 1 < ecc_len { divisor[j] ^= divisor[j + 1] }
+                }
+                root = gf_mul_bitwise(root, 0x02);
+            }
+            let mut all: Vec<Vec<u8>> = Vec::with_capacity(blocks);
+            let mut k = 0;
+            for i in 0..blocks {
+                let len = short_len - ecc_len + usize::from(i >= short_blocks);
+                let mut block = data[k..k + len].to_vec();
+                k += len;
+                let mut rem = vec![0u8; ecc_len];
+                for &b in &block {
+                    let factor = b ^ rem.remove(0);
+                    rem.push(0);
+                    for (x, &y) in rem.iter_mut().zip(&divisor) { *x ^= gf_mul_bitwise(y, factor) }
+                }
+                if i < short_blocks { block.push(0) }
+                block.extend_from_slice(&rem);
+                all.push(block);
+            }
+            let mut out = Vec::with_capacity(raw);
+            for i in 0..all[0].len() {
+                for (j, b) in all.iter().enumerate() {
+                    if i != short_len - ecc_len || j >= short_blocks { out.push(b[i]) }
+                }
+            }
+            out
+        }
+
+        for ver in 1..=40 {
+            for ecc in [Ecc::Low, Ecc::Medium, Ecc::Quartile, Ecc::High] {
+                let n = data_codewords(ver, ecc);
+                let data: Vec<u8> = (0..n).map(|i| ((i * 131 + ver * 17 + ecc.idx()) & 0xFF) as u8).collect();
+                assert_eq!(add_ecc_and_interleave(&data, ver, ecc), ref_ecc(&data, ver, ecc), "ver={ver} ecc={ecc:?}");
+            }
+        }
     }
 }

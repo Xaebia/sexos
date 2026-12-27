@@ -39,15 +39,70 @@ mock_close_window(void)
    g_closed++;
 }
 
+/* Display's answer to presents, and the backing of the last registration. */
+static uint64_t g_present_reply = 0u;
+static uint64_t g_registered_handle = 0u;
+static unsigned g_shown_only = 0u;
+
 static bool
 mock_display_call(void *user, uint64_t opcode, const uint64_t words[3], uint64_t *out_reply)
 {
    (void)user;
-   (void)words;
    g_last_display_op = opcode;
+   if (opcode == SEXOS_SWAPCHAIN_OP_REGISTER_IMAGE && ((words[2] >> 44) & 0xFu) == SEXOS_IMAGE_BACKING_NVK_OBJECT)
+      g_registered_handle = words[1];
    if (out_reply)
-      *out_reply = 0u;
+      *out_reply = opcode == SEXOS_SWAPCHAIN_OP_PRESENT ? g_present_reply : 0u;
    return true;
+}
+
+static bool
+mock_show_only(uint32_t w, uint32_t h)
+{
+   g_shown_only++;
+   g_last_w = w;
+   g_last_h = h;
+   return true;
+}
+
+/* An image named by its NVK object is drawn by Display straight from GPU
+ * memory when Display answers COMPOSED: the window is shown without a copy.
+ * Any other answer keeps the copy path. */
+static void
+test_gpu_object_present(void)
+{
+   struct sexos_nvk_surface surface;
+   assert(sexos_nvk_wsi_open_surface(9u, 0u, &surface) == SEXOS_SWAPCHAIN_OK);
+   static uint32_t fb[2][64 * 32];
+   uint64_t handles[2] = { 0x3001u, 0x3002u };
+   void *ptrs[2] = { fb[0], fb[1] };
+   uint32_t strides[2] = { 64u * 4u, 64u * 4u };
+   struct sexos_nvk_wsi_swapchain sc;
+   assert(sexos_nvk_wsi_create_swapchain(&surface, SEXOS_PRESENT_MODE_FIFO,
+                                         SEXOS_SWAPCHAIN_FORMAT_XRGB8888, 64u, 32u, 2u,
+                                         handles, ptrs, strides, &sc) == SEXOS_SWAPCHAIN_OK);
+   assert(!sexos_nvk_wsi_set_image_object(&sc, 0u, 0u, 0u));
+   assert(!sexos_nvk_wsi_set_image_object(&sc, 0u, 0x51u, 100u));
+   assert(sexos_nvk_wsi_set_image_object(&sc, 0u, 0x51u, 2u * 4096u));
+   assert(g_registered_handle == ((UINT64_C(0x51) << 32) | 2u));
+   assert(sexos_nvk_wsi_set_image_object(&sc, 1u, 0x52u, 0u));
+
+   uint32_t idx = 0u;
+   struct sexos_present_token tok;
+   unsigned copies = g_presented, shown = g_shown_only;
+   g_present_reply = SEXOS_NVK_WSI_PRESENT_COMPOSED;
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   assert(g_shown_only == shown + 1u && g_presented == copies);
+   assert(g_last_w == 64u && g_last_h == 32u);
+
+   g_present_reply = 0u;
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   assert(g_shown_only == shown + 1u && g_presented == copies + 1u);
+
+   sexos_nvk_wsi_destroy_swapchain(&sc);
+   sexos_nvk_wsi_close_surface(&surface);
 }
 
 static unsigned g_target_presents;
@@ -128,6 +183,7 @@ main(void)
       .close_window = mock_close_window,
       .display_call = mock_display_call,
       .user = NULL,
+      .show_only = mock_show_only,
    };
    sexos_nvk_wsi_set_ops(&ops);
 
@@ -191,5 +247,6 @@ main(void)
    assert(g_closed == 1u);
    test_bound_surface();
    printf("test_wsi PASS: surface/swapchain images + acquire/present + display ops\n");
+   test_gpu_object_present();
    return 0;
 }
