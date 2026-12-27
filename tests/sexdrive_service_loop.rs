@@ -6,7 +6,7 @@ use std::sync::{Mutex,mpsc};
 macro_rules! serial_println{($($t:tt)*)=>{}}
 include!(env!("SEXDRIVE_SERVICE_ABI_SOURCE"));
 pub mod power{pub const OP_DEVICE_SLEEP:u64=0x50F3;}
-pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;pub const BLOCK_SECOND:u64=11;pub const BLOCK_SECOND_READ:u64=12;pub const BLOCK_SECOND_READ_RUNS:u64=13;}
+pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;pub const BLOCK_SECOND:u64=16;pub const BLOCK_SECOND_READ:u64=17;pub const BLOCK_SECOND_READ_RUNS:u64=18;}
 const SLOT_NVME_HOST:u64=0;const NVME_LBA_BYTES:u64=BLOCK_SECTOR_SIZE;const WRITE_PROOF_LBA:u64=2047;
 #[derive(Clone,Copy)]struct RegionView{virtual_address:u64}
 const READ:u8=1;const WRITE:u8=2;
@@ -26,7 +26,7 @@ mod raid{
  use super::{fs,EFFECTS};
  pub fn second_drive(bring_up:bool)->u64{if bring_up{4096}else{1}}
  pub fn second_drive_read_runs(_:usize,_:&dyn Fn(usize)->(u64,u64),_:u64,_:u64)->u64{0}
- pub fn second_drive_read(offset:u64,size:u64,va:u64)->u64{assert_eq!(va,0x400000);EFFECTS.lock().unwrap().device.push((fs::BLOCK_SECOND_READ,offset,size));0}
+ pub fn second_drive_read(offset:u64,size:u64,va:u64)->u64{assert_eq!(va,core::ptr::addr_of!(super::HOST_BLOCK_BUF) as u64);EFFECTS.lock().unwrap().device.push((fs::BLOCK_SECOND_READ,offset,size));0}
  pub fn second_asleep(){}
 }
 mod ipc_recv{pub(crate) fn pdx_reply_recv(caller:u32,value:u64)->Result<Option<super::Message>,()>{super::pdx_reply(caller,value);Ok(None)}}

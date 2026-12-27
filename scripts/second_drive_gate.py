@@ -109,11 +109,11 @@ def main():
         s = len(t())
         palette_select(g['key'], 'Sleep', palette_commands(ROOT))
         q.key('ret')
-        g['wait'](r'\[sexdrive\.sleep\] asleep=1 flush=0x0', s, 60)
+        g['wait'](r'\[sexdrive\.sleep\] disk=nvme asleep=1 flush=0x0', s, 60)
         time.sleep(3)
         s = len(t())
         q.cmd('system_powerdown')
-        g['wait'](r'\[sexdrive\.sleep\] asleep=0 ', s, 60)
+        g['wait'](r'\[sexdrive\.sleep\] disk=nvme asleep=0 d0=1 ok=1', s, 60)
         q.key('esc')  # the launcher is still open
         time.sleep(2)
         s = len(t())
