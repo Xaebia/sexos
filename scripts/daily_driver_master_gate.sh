@@ -30,7 +30,7 @@ has() {
 count() {
     local pattern="$1"
     local n
-    n="$(grep -cE "$pattern" "$LOG" 2>/dev/null || echo 0)"
+    n="$(grep -cE -- "$pattern" "$LOG" 2>/dev/null)" || n=0
     echo "${n//$'\n'/}"
 }
 
@@ -2565,13 +2565,13 @@ fi
 
 # ---- SEXNET_ICMP_HOST_PING_GATE_V1 ----
 HOST_PING_LOG="/tmp/sexnet_phase_d_host_ping.log"
-if [ -f "$HOST_PING_LOG" ] && [ "$(grep -c 'sexnet\.phaseD\.host_ping\.pass' "$HOST_PING_LOG" 2>/dev/null || echo 0)" -gt 0 ]; then
+if [ -f "$HOST_PING_LOG" ] && grep -q -- 'sexnet\.phaseD\.host_ping\.pass' "$HOST_PING_LOG" 2>/dev/null; then
     gate_sexnet_icmp_host_ping_observe="PASS"
     print_row "sexnet_icmp_host_ping_observe" "PASS" "host ping reply observed from 10.0.2.15"
-elif [ -f "$HOST_PING_LOG" ] && [ "$(grep -c 'sexnet\.phaseD\.host_ping\.fail' "$HOST_PING_LOG" 2>/dev/null || echo 0)" -gt 0 ]; then
+elif [ -f "$HOST_PING_LOG" ] && grep -q -- 'sexnet\.phaseD\.host_ping\.fail' "$HOST_PING_LOG" 2>/dev/null; then
     gate_sexnet_icmp_host_ping_observe="FAIL"
     print_row "sexnet_icmp_host_ping_observe" "FAIL" "host ping sent but no reply observed"
-elif [ -f "$HOST_PING_LOG" ] && [ "$(grep -c 'sexnet\.phaseD\.host_ping\.skip' "$HOST_PING_LOG" 2>/dev/null || echo 0)" -gt 0 ]; then
+elif [ -f "$HOST_PING_LOG" ] && grep -q -- 'sexnet\.phaseD\.host_ping\.skip' "$HOST_PING_LOG" 2>/dev/null; then
     gate_sexnet_icmp_host_ping_observe="SKIP"
     print_row "sexnet_icmp_host_ping_observe" "SKIP" "host ping probe skipped (env constraint)"
 elif [ "$gate_sexnet_icmp_echo_reply" = "PASS" ]; then
@@ -2609,13 +2609,13 @@ fi
 # ---- SEXNET_UDP_HOST_OBSERVE_GATE_V1 ----
 # Gate: sexnet_udp_host_observe — host-side UDP echo observe
 HOST_UDP_LOG="/tmp/sexnet_phase_e_host_udp.log"
-if [ -f "$HOST_UDP_LOG" ] && [ "$(grep -c 'sexnet\.phaseE\.host_udp\.pass' "$HOST_UDP_LOG" 2>/dev/null || echo 0)" -gt 0 ]; then
+if [ -f "$HOST_UDP_LOG" ] && grep -q -- 'sexnet\.phaseE\.host_udp\.pass' "$HOST_UDP_LOG" 2>/dev/null; then
     gate_sexnet_udp_host_observe="PASS"
     print_row "sexnet_udp_host_observe" "PASS" "host UDP echo reply observed from 10.0.2.15"
-elif [ -f "$HOST_UDP_LOG" ] && [ "$(grep -c 'sexnet\.phaseE\.host_udp\.fail' "$HOST_UDP_LOG" 2>/dev/null || echo 0)" -gt 0 ]; then
+elif [ -f "$HOST_UDP_LOG" ] && grep -q -- 'sexnet\.phaseE\.host_udp\.fail' "$HOST_UDP_LOG" 2>/dev/null; then
     gate_sexnet_udp_host_observe="FAIL"
     print_row "sexnet_udp_host_observe" "FAIL" "host UDP sent but no echo reply observed"
-elif [ -f "$HOST_UDP_LOG" ] && [ "$(grep -c 'sexnet\.phaseE\.host_udp\.skip' "$HOST_UDP_LOG" 2>/dev/null || echo 0)" -gt 0 ]; then
+elif [ -f "$HOST_UDP_LOG" ] && grep -q -- 'sexnet\.phaseE\.host_udp\.skip' "$HOST_UDP_LOG" 2>/dev/null; then
     gate_sexnet_udp_host_observe="SKIP"
     print_row "sexnet_udp_host_observe" "SKIP" "host UDP probe skipped (env constraint)"
 elif [ "$gate_sexnet_udp_echo_reply" = "PASS" ]; then
