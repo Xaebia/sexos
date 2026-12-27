@@ -3,11 +3,19 @@
 //! programs do it today and the way `sex-elope` does, and says how long each took. It
 //! only reads the file and writes nothing to the disk. RTX entry only.
 //!
+//! Given a folder (`@/media/NAME`), it takes the largest file it finds below it and says
+//! only its size, never its name.
+//!
+//! Before the GPU is opened, `drive` reads up to 64 MiB into the heap in one go and compares
+//! them with the same bytes read in short pieces, which take the ordinary way. That part
+//! runs on any entry.
+//!
 //! Every way loads the same bytes (at most 512 MiB) into the same video memory:
 //! - `today`: a read into the heap with the checksums worked out by the CPU, a CPU copy
 //!   into pinned memory, a GPU copy, one after another.
 //! - `elope`: `sex_elope` with different slot sizes and counts.
-//! - `seal`: one flipped bit on the way must be seen by the GPU and read again.
+//! - `seal`: one flipped bit on the way must be seen by the GPU and read again. Only for
+//!   files with block checksums (SexOS's own filesystem).
 //! Before each way the target is filled with a pattern, and after it the first, middle
 //! and last MiB are copied back and compared with an ordinary read of the file.
 //! Receipts: `[elopetest] ...`.
@@ -82,6 +90,65 @@ struct Bench<'a> {
     per_ms: u64,
     failed: u32,
     passed: u32,
+    /// The file has checksums the GPU looked at.
+    sealed: bool,
+}
+
+/// Reads in pieces too short for a direct read.
+fn read_ordinary(path: &[u8], offset: u64, out: &mut [u8]) -> bool {
+    let mut at = offset;
+    out.chunks_mut(256 << 10).all(|c| {
+        let ok = direct::read_at(path, at, c) == Ok(c.len());
+        at += c.len() as u64;
+        ok
+    })
+}
+
+/// The largest file below `folder`, looking into at most 300 folders.
+fn largest(folder: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let mut folders = alloc::vec![folder.to_vec()];
+    let mut best: Option<(Vec<u8>, u64)> = None;
+    let mut next = 0;
+    while next < folders.len().min(300) {
+        let here = folders[next].clone();
+        next += 1;
+        for e in direct::list(&here).unwrap_or_default() {
+            let mut path = here.clone();
+            path.push(b'/');
+            path.extend_from_slice(&e.name);
+            if e.dir {
+                folders.push(path);
+            } else if best.as_ref().is_none_or(|b| e.size > b.1) {
+                best = Some((path, e.size));
+            }
+        }
+    }
+    best
+}
+
+/// One read as long as `bytes`, against the same bytes read the ordinary way.
+fn drive(path: &[u8], bytes: u64) {
+    let bytes = bytes.min(64 * MIB) as usize;
+    let mut long: Vec<u8> = Vec::new();
+    let mut short: Vec<u8> = Vec::new();
+    if long.try_reserve_exact(bytes + 4096).is_err() || short.try_reserve_exact(bytes).is_err() {
+        stop("drive", "memory");
+    }
+    long.resize(bytes + 4096, 0);
+    short.resize(bytes, 0);
+    let skip = long.as_ptr().align_offset(4096);
+    let long = &mut long[skip..skip + bytes];
+    let k0 = sex_pdx::get_ticks();
+    let got = direct::read_at(path, 0, long);
+    let k1 = sex_pdx::get_ticks();
+    let ordinary = read_ordinary(path, 0, &mut short);
+    let k2 = sex_pdx::get_ticks();
+    let same = got == Ok(bytes) && ordinary && long == &short[..];
+    sex_pdx::serial_record!("[elopetest] drive kib={} long_ms={} short_ms={} same={} result={}",
+        bytes / 1024, k1 - k0, k2 - k1, same as u32, if same { "pass" } else { "fail" });
+    if !same {
+        sex_pdx::task_finish(1);
+    }
 }
 
 fn words(b: &[u8]) -> Vec<u32> {
@@ -113,9 +180,8 @@ impl Bench<'_> {
         let mut want: Vec<u8> = Vec::new();
         want.resize(MIB as usize, 0);
         for at in [0, self.bytes / 2 & !(MIB - 1), self.bytes - MIB] {
-            let n = direct::read_at(self.path, at, &mut want).map_err(|_| "read back")?;
-            if n != want.len() {
-                return Err("read back short");
+            if !read_ordinary(self.path, at, &mut want) {
+                return Err("read back");
             }
             let s = self.slots[0];
             let back = Buffer { va: s.va, bytes: MIB };
@@ -178,6 +244,7 @@ impl Bench<'_> {
             Ok((r, same)) => {
                 let ms = |c: u64| c / self.per_ms.max(1);
                 let ok = same && r.again == again;
+                self.sealed |= r.sealed != 0;
                 sex_pdx::serial_record!(
                     "[elopetest] way={} slot_mib={} slots={} ms={} mib_s={} read_ms={} gpu_wait_ms={} pieces={} sealed_mib={} again={} same={} result={}",
                     name, slot / MIB, count, ms(r.total), (r.bytes / MIB) * 1000 / ms(r.total).max(1), ms(r.reading), ms(r.waiting),
@@ -201,12 +268,20 @@ pub extern "C" fn _start() -> ! {
     if path.is_empty() {
         stop("args", "name a file of 8 MiB or more, as @/models/x.gguf");
     }
-    let size = match direct::stat(path) {
-        Ok(s) if !s.dir => s.size,
+    let found;
+    let (path, size) = match direct::stat(path) {
+        Ok(s) if !s.dir => (path, s.size),
+        Ok(_) => {
+            found = largest(path).unwrap_or_else(|| stop("find", "no file in this folder"));
+            (&found.0[..], found.1)
+        }
         _ => stop("stat", "no such file"),
     };
     // Whole blocks; the loader's tests cover a partial last one.
     let bytes = size.min(MOST) & !4095;
+    if bytes >= MIB {
+        drive(path, bytes);
+    }
     if bytes < 8 * MIB {
         stop("stat", "the file is smaller than 8 MiB");
     }
@@ -223,13 +298,15 @@ pub extern "C" fn _start() -> ! {
     let per_ms = (tsc() - t0) / (sex_pdx::get_ticks() - k0).max(1);
     sex_pdx::serial_record!("[elopetest] file_mib={} load_mib={} vram_ms={} cycles_per_ms={}", size / MIB, bytes / MIB, vram_ms, per_ms);
     let to = Buffer { va: to.va, bytes: to.bytes };
-    let mut b = Bench { dev, copy, fill, path, slots: &slots, to, bytes, per_ms, failed: 0, passed: 0 };
+    let mut b = Bench { dev, copy, fill, path, slots: &slots, to, bytes, per_ms, failed: 0, passed: 0, sealed: false };
     // `today` first and last: the drive may keep some of the file in its own memory.
     b.way("today", SLOT, 1, 0, |b| b.today());
     for (count, slot) in [(2, 32 * MIB), (3, 32 * MIB), (2, 16 * MIB), (3, 8 * MIB), (1, 32 * MIB)] {
         b.way("elope", slot, count, 0, |b| b.elope(count, slot, 0));
     }
-    b.way("seal", 32 * MIB, 2, 1, |b| b.elope(2, 32 * MIB, 1));
+    if b.sealed {
+        b.way("seal", 32 * MIB, 2, 1, |b| b.elope(2, 32 * MIB, 1));
+    }
     b.way("today", SLOT, 1, 0, |b| b.today());
     sex_pdx::serial_record!("[elopetest] complete passed={} failed={}", b.passed, b.failed);
     sex_pdx::task_finish((b.failed != 0) as u64)

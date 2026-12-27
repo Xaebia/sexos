@@ -1,0 +1,53 @@
+# RTX entry, second NVMe drive mounted under /media. Reads one big file and writes nothing.
+name = "pr-1968"
+about = "A file goes from the 4 TB Samsung into the RTX's memory without a CPU copy. elopetest picks the largest file below the folder and never logs its name."
+proof = "P3"
+
+[[step]]
+send = "gpu nvidia status"
+wait = 6
+expect = ['driver_held|rm\.ready']
+
+[[step]]
+send = "run elopetest @/media/SteamGames"
+wait = 120
+
+[[step]]
+send = "run elopetest @/media/SteamGames"
+wait = 120
+
+[[step]]
+send = "run elopetest @/media/SteamGames"
+wait = 120
+
+[[step]]
+send = "run elopetest @/media/SteamGames"
+wait = 120
+
+[[step]]
+send = "hw elopetest"
+wait = 6
+expect = ['\[elopetest\] drive kib=65536 .*result=pass', '\[elopetest\] way=elope slot_mib=32 slots=2 .*result=pass', '\[elopetest\] complete passed=7 failed=0']
+forbid = ['elopetest\.fatal', '\[elopetest\] stopped', 'result=fail']
+
+[[step]]
+send = "hw direct"
+wait = 6
+expect = ['\[files\.direct\.volume\] reads=', '\[sexdrive\.nvme2\.direct\] reads=']
+forbid = ['volume\.fallback', 'app\.direct\.off']
+
+# A stall is now repaired by itself, so the runs above can pass although one happened.
+[[step]]
+send = "hw sexdrive.nvme2."
+wait = 6
+expect = ['nvme2\.direct\]']
+forbid = ['nvme2\.(runs|read)\.err']
+
+[[step]]
+send = "hw iommu.fault"
+wait = 6
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
