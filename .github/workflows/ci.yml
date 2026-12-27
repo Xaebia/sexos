@@ -1310,7 +1310,9 @@ jobs:
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
     # 120: on 2026-12-18 (runners full, cache 1 h old) views and app-resource hit 80.
-    timeout-minutes: 120
+    # 180 instead of 120: #1955 lost both drivers (08:18->10:19Z) and app-resource
+    # (08:15->10:16Z) at the 120-minute cap under queue contention on 2026-12-27.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
