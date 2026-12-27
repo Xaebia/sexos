@@ -196,7 +196,8 @@ static S5: AtomicU32 = AtomicU32::new(u32::MAX);
 static S3_TYP: AtomicU32 = AtomicU32::new(u32::MAX);
 static FACS_PHYS: AtomicU64 = AtomicU64::new(0);
 static S3_WAKE_PHYS: AtomicU64 = AtomicU64::new(0);
-static WAKE_MASK: AtomicU8 = AtomicU8::new(w::WAKE_ALL as u8);
+/// What may end `sleep_commit`'s wait; 0 while it isn't waiting.
+static WAKE_MASK: AtomicU8 = AtomicU8::new(0);
 #[repr(align(64))]
 struct WakeLine(AtomicU64);
 static WAKE_LINE: WakeLine = WakeLine(AtomicU64::new(0));
@@ -977,10 +978,8 @@ pub fn sci() {
     let status = pm1_status_read(f);
     if status & PM1_PWRBTN != 0 {
         pm1_status_clear(f, PM1_PWRBTN);
-        if SLEEPING.load(Ordering::Acquire) {
-            note_wake(w::WAKE_PWRBTN as u8);
-            return;
-        }
+        // Under CTL_SLEEP nobody waits in `sleep_commit`: the press wakes the desktop below.
+        if WAKE_MASK.load(Ordering::Acquire) != 0 { return note_wake(w::WAKE_PWRBTN as u8); }
         // The desktop shows its power dialog; a press it never took shuts down anyway.
         let to_desktop = BUTTON_CLAIMED.load(Ordering::Acquire) && !BUTTON_PRESSED.swap(true, Ordering::AcqRel);
         serial_println!("[acpi.power_button] pressed=1 to_desktop={}", to_desktop as u8);
@@ -1310,6 +1309,7 @@ fn sleep_commit(target: u64, wake_mask: u64, tier_order: u64) -> [u64; 5] {
     cpu_init_local();
     crate::apic::resume_local_timer();
     if !resumed_via_s3 { crate::smp::unpark_aps(); }
+    WAKE_MASK.store(0, Ordering::Release);
     SLEEPING.store(false, Ordering::Release);
     PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
     profile_apply_local();
