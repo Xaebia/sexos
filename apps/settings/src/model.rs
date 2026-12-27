@@ -139,7 +139,7 @@ impl TrackpadProfile {
     }
 }
 pub const QUERY_MAX: usize = 24;
-pub const PAGE_MAX: usize = 20;
+pub const PAGE_MAX: usize = 24;
 /// The Privacy page's program rows as text, one line each (`grants.rs` writes them).
 pub const EXTRA_MAX: usize = 2048;
 /// The page that shows program rows after its settings.
