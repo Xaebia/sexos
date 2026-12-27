@@ -790,6 +790,7 @@ fn convert_shm_buffer(raw: &[u8], buf: &ShmBuffer) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use crate::bridge::{ClipboardBridge, MemoryHostClipboard};
 
     fn wl_msg(obj: u32, op: u16, payload: &[u8]) -> Vec<u8> {
