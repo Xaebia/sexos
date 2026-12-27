@@ -133,7 +133,7 @@ pub(crate) unsafe fn tray_publish() {
 pub(crate) unsafe fn tray_refresh() {
     use sex_pdx::sound_mixer as mixer;
     TRAY_REFRESHED = Some(sex_pdx::get_ticks());
-    if let Ok(p) = sex_pdx::power::sensors() { TRAY.battery = p.battery_percent; TRAY.charging = p.charging; TRAY.on_ac = p.on_ac; }
+    if let Ok(p) = power_now() { TRAY.battery = p.battery_percent; TRAY.charging = p.charging; TRAY.on_ac = p.on_ac; }
     TRAY_WIFI_DUE = true; TRAY_WIFI_LOST = 0;
     // Bell first; its answer asks sexnet (tray_volume).
     if !MEDIA_ASKS.pending() && pdx_call(SLOT_BELL, mixer::OP_MIXER, mixer::STATE, 0, 0).0 == 0 { MEDIA_ASKS.push(media_keys::Ask::Tray); }
