@@ -134,11 +134,21 @@ fn starts_with(s: &[char], i: usize, p: &str) -> bool {
 
 /// Drops sentence punctuation and closing brackets that do not belong to the match.
 fn trim_end(s: &[char], start: usize, mut end: usize) -> usize {
-    loop {
-        let Some(&c) = s.get(end.wrapping_sub(1)).filter(|_| end > start) else { return end };
-        let unbalanced = |open: char, close: char| c == close && s[start..end].iter().filter(|&&x| x == open).count() < s[start..end].iter().filter(|&&x| x == close).count();
-        if ".,;:!?'\"".contains(c) || unbalanced('(', ')') || unbalanced('[', ']') || unbalanced('{', '}') { end -= 1; } else { return end; }
+    let (mut p, mut b, mut c) = (0isize, 0isize, 0isize);
+    for &ch in &s[start..end] {
+        match ch { '(' => p += 1, ')' => p -= 1, '[' => b += 1, ']' => b -= 1, '{' => c += 1, '}' => c -= 1, _ => {} }
     }
+    while end > start {
+        let ch = s[end - 1];
+        match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => end -= 1,
+            ')' if p < 0 => { p += 1; end -= 1; }
+            ']' if b < 0 => { b += 1; end -= 1; }
+            '}' if c < 0 => { c += 1; end -= 1; }
+            _ => break,
+        }
+    }
+    end
 }
 
 fn url(s: &[char], i: usize) -> Option<usize> {

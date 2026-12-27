@@ -106,7 +106,7 @@ pub struct ImageStore {
     next_key: u64,
     seq: u64,
     bytes: usize,
-    cap: usize,
+    pub(crate) cap: usize,
     next_id: u32,
     /// The painter's cell size, which sizes placements given in pixels.
     cell: Cell<(u16, u16)>,
@@ -235,14 +235,26 @@ impl Screen {
         let sw = if spec.src.2 == 0 { iw - sx } else { spec.src.2.min(iw - sx) }.max(1);
         let sh = if spec.src.3 == 0 { ih - sy } else { spec.src.3.min(ih - sy) }.max(1);
         let (ox, oy) = (spec.offset.0.min(cw - 1), spec.offset.1.min(ch - 1));
-        let (pw, ph) = match (spec.cols, spec.rows) {
-            (Some(c), Some(r)) => (c * cw, r * ch),
-            (Some(c), None) => (c * cw, (c * cw * sh).div_ceil(sw)),
-            (None, Some(r)) => ((r * ch * sw).div_ceil(sh), r * ch),
+        let max_cols = self.cols.max(1) * 4;
+        let max_rows = self.rows.max(1) * 4;
+        let cap_c = spec.cols.map(|c| c.min(max_cols).max(1));
+        let cap_r = spec.rows.map(|r| r.min(max_rows).max(1));
+        let (pw, ph) = match (cap_c, cap_r) {
+            (Some(c), Some(r)) => (c.saturating_mul(cw), r.saturating_mul(ch)),
+            (Some(c), None) => {
+                let wpx = c.saturating_mul(cw);
+                let hpx = ((wpx as u128).saturating_mul(sh as u128).div_ceil(sw as u128)).min((max_rows.saturating_mul(ch)) as u128) as usize;
+                (wpx, hpx.max(1))
+            }
+            (None, Some(r)) => {
+                let hpx = r.saturating_mul(ch);
+                let wpx = ((hpx as u128).saturating_mul(sw as u128).div_ceil(sh as u128)).min((max_cols.saturating_mul(cw)) as u128) as usize;
+                (wpx.max(1), hpx)
+            }
             (None, None) => (sw, sh),
         };
-        let cols = spec.cols.unwrap_or_else(|| (ox + pw).div_ceil(cw)).max(1);
-        let rows = spec.rows.unwrap_or_else(|| (oy + ph).div_ceil(ch)).max(1);
+        let cols = cap_c.unwrap_or_else(|| ox.saturating_add(pw).div_ceil(cw)).clamp(1, max_cols);
+        let rows = cap_r.unwrap_or_else(|| oy.saturating_add(ph).div_ceil(ch)).clamp(1, max_rows);
         let (x, y) = (self.x.min(self.cols - 1), self.y);
         let alt = self.alternate();
         if spec.placement_id != 0 {
@@ -333,7 +345,7 @@ impl Screen {
             16 => alloc::format!("\x1b[6;{};{}t", ch, cw),
             _ => return,
         };
-        self.replies.extend_from_slice(r.as_bytes());
+        self.push_reply(r.as_bytes());
     }
     /// XTSMGRAPHICS (`CSI ? Pi ; Pa ; Pv S`): colour registers and sixel geometry.
     pub(crate) fn xtsmgraphics(&mut self, params: &vte::Params) {
@@ -345,7 +357,7 @@ impl Screen {
             2 => alloc::format!("\x1b[?2;0;{};{}S", (self.cols * cw).min(crate::sixel::MAX_SIDE), (self.rows * ch).min(crate::sixel::MAX_SIDE)),
             n => alloc::format!("\x1b[?{};1;0S", n),
         };
-        self.replies.extend_from_slice(r.as_bytes());
+        self.push_reply(r.as_bytes());
     }
 }
 
@@ -362,13 +374,14 @@ pub fn composite(screen: &Screen, cell_w: usize, cell_h: usize, drawn: &[bool], 
     let mut bgs: Vec<u32> = Vec::new();
     for p in order {
         let Some(img) = screen.images.get(p.key) else { continue };
-        let (rcw, rch) = (p.cell_ref.0.max(1) as i64, p.cell_ref.1.max(1) as i64);
+        let (rcw, rch) = (p.cell_ref.0.max(1) as i128, p.cell_ref.1.max(1) as i128);
+        let (cw, ch) = (cell_w as i128, cell_h as i128);
+        let dw = ((p.px.0 as i128 * cw) / rcw).clamp(1, (pane_w as i128).saturating_mul(4)) as i64;
+        let dh = ((p.px.1 as i128 * ch) / rch).clamp(1, (pane_h as i128).saturating_mul(4)) as i64;
         let (cw, ch) = (cell_w as i64, cell_h as i64);
-        let dw = (p.px.0 as i64 * cw / rcw).max(1);
-        let dh = (p.px.1 as i64 * ch / rch).max(1);
         let srow = p.line - screen.screen_line() + screen.view_offset() as i64;
-        let x0 = p.col as i64 * cw + p.offset.0 as i64 * cw / rcw;
-        let y0 = srow * ch + p.offset.1 as i64 * ch / rch;
+        let x0 = p.col as i64 * cw + (p.offset.0 as i128 * cw as i128 / rcw) as i64;
+        let y0 = srow * ch + (p.offset.1 as i128 * ch as i128 / rch) as i64;
         let (sx, sy, sw, sh) = (p.src.0 as i64, p.src.1 as i64, p.src.2 as i64, p.src.3 as i64);
         let (xa, xb) = (x0.max(0), (x0 + dw).min(pane_w));
         if xa >= xb { continue; }
