@@ -92,3 +92,29 @@ fn crossings(x: &[i32]) -> usize { x.windows(2).filter(|w| w[0] < 0 && w[1] >= 0
     }
     assert_eq!(out, convert(&input, 192_000, 64));
 }
+
+#[test] fn mix_into_ramped_steps_per_sample_without_instant_jump() {
+    let input = vec![[16_384i16, -16_384i16]; 128];
+    let mut mix = vec![[0i32; 2]; 80];
+    let mut cur_gain = 0i64;
+    let step_per_sample = 65_536 / 64; // 1024 per output frame
+    let n = outputs(input.len(), 0, step(44_100), mix.len());
+    assert_eq!(n, 80);
+    let (_used, _frac) = mix_into_ramped(
+        &mut mix,
+        n,
+        input.len(),
+        0,
+        step(44_100),
+        &mut cur_gain,
+        65_536,
+        step_per_sample,
+        |i| input[i],
+    );
+    // Output 0 starts at 1024/65536 = 1/64 of amplitude (256), never full scale!
+    assert_eq!(mix[0][0], 256);
+    assert_eq!(mix[31][0], 8_192);
+    assert_eq!(mix[63][0], 16_384);
+    assert_eq!(mix[79][0], 16_384);
+    assert_eq!(cur_gain, 65_536);
+}
