@@ -12093,6 +12093,7 @@ dependencies = [
  "sex-config",
  "sex-fetch",
  "sex-font",
+ "sex-http",
  "sex-pdx",
  "sex-scene-gpu",
  "sex-spell",
