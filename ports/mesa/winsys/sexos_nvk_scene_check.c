@@ -16,7 +16,8 @@
  *           texture upload and sampling),
  *   cover   some pixels outside the plate show cubes (the grid was drawn).
  *
- * Output: "[nvk.scene] frames= ms= fps= draws= tris= pixel_ok=" then
+ * Output: "[nvk.scene] early_ms .. steady_fps=" (steady: the frames after the first
+ * 200), "[nvk.scene] frames= ms= fps= draws= tris= pixel_ok=" then
  * "[nvk.scene] complete". Exit: 0 pass, 10 no GPU offered, other values name
  * the failing step.
  *
@@ -245,6 +246,7 @@ static const uint32_t scene_frag_spv[] = {
 #define SCENE_ROWS 48u
 #define SCENE_INSTANCES (1u + SCENE_COLS * SCENE_ROWS)
 #define SCENE_FRAMES 600u
+#define SCENE_PART_FRAMES 200u
 #define SCENE_TEX 256u
 #define SCENE_CLEAR UINT32_C(0xff112233)
 /* The middle of the texture, as the B8G8R8A8 target stores it. */
@@ -396,9 +398,9 @@ struct buffer {
     void *map;
 };
 
-/* A buffer the CPU can write and read. */
+/* A buffer the CPU can write and read, or one in video memory only (`map` stays NULL). */
 static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryProperties *mem_props,
-                            VkDeviceSize size, VkBufferUsageFlags usage, struct buffer *out)
+                            VkDeviceSize size, VkBufferUsageFlags usage, int local, struct buffer *out)
 {
     VkBufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -414,15 +416,16 @@ static VkResult make_buffer(VkDevice device, const VkPhysicalDeviceMemoryPropert
     VkMemoryAllocateInfo alloc = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size,
-        .memoryTypeIndex = find_memory_type(mem_props, req.memoryTypeBits,
-                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0),
+        .memoryTypeIndex = local ? local_memory_type(mem_props, req.memoryTypeBits)
+                                 : find_memory_type(mem_props, req.memoryTypeBits,
+                                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0),
     };
     r = vkAllocateMemory(device, &alloc, NULL, &out->memory);
     if (r != VK_SUCCESS)
         return r;
     r = vkBindBufferMemory(device, out->buffer, out->memory, 0);
-    if (r != VK_SUCCESS)
+    if (r != VK_SUCCESS || local)
         return r;
     return vkMapMemory(device, out->memory, 0, VK_WHOLE_SIZE, 0, &out->map);
 }
@@ -527,19 +530,23 @@ int main(void)
     if (r != VK_SUCCESS)
         STOP(6, "texture_image", r);
 
-    struct buffer vertices = {0}, upload = {0}, readback = {0};
+    struct buffer vertices = {0}, local_vertices = {0}, upload = {0}, readback = {0};
     r = make_buffer(device, &mem_props, 36u * sizeof(struct vertex),
-                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vertices);
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, &vertices);
+    if (r == VK_SUCCESS)
+        r = make_buffer(device, &mem_props, 36u * sizeof(struct vertex),
+                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
+                        &local_vertices);
     if (r != VK_SUCCESS)
         STOP(7, "vertex_buffer", r);
     cube(vertices.map);
     r = make_buffer(device, &mem_props, (VkDeviceSize)SCENE_TEX * SCENE_TEX * 4u,
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &upload);
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, &upload);
     if (r != VK_SUCCESS)
         STOP(8, "upload_buffer", r);
     texture(upload.map);
     r = make_buffer(device, &mem_props, (VkDeviceSize)SCENE_W * SCENE_H * 4u,
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback);
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, &readback);
     if (r != VK_SUCCESS)
         STOP(9, "readback_buffer", r);
     memset(readback.map, 0xaa, (size_t)SCENE_W * SCENE_H * 4u);
@@ -779,6 +786,12 @@ int main(void)
     r = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp_info, NULL, &pipeline);
     if (r != VK_SUCCESS)
         STOP(19, "pipeline", r);
+    /* The same drawing with every pixel but one cut off, to time the cubes alone. */
+    sc.extent = (VkExtent2D){ 1, 1 };
+    VkPipeline no_pixels = VK_NULL_HANDLE;
+    r = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp_info, NULL, &no_pixels);
+    if (r != VK_SUCCESS)
+        STOP(19, "pipeline_no_pixels", r);
 
     VkCommandPoolCreateInfo cp_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -825,6 +838,15 @@ int main(void)
     barrier(cmd, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    VkBufferCopy whole = { .size = 36u * sizeof(struct vertex) };
+    vkCmdCopyBuffer(cmd, vertices.buffer, local_vertices.buffer, 1, &whole);
+    VkMemoryBarrier copied = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                         0, 1, &copied, 0, NULL, 0, NULL);
     r = vkEndCommandBuffer(cmd);
     if (r == VK_SUCCESS)
         r = run(device, queue, cmd, fence);
@@ -852,6 +874,11 @@ int main(void)
     };
     VkDeviceSize zero = 0;
 
+    /* When each hundredth frame was done: a slow start (clocks, page tables)
+     * looks different from slow frames. */
+    uint32_t hundreds[SCENE_FRAMES / 100u];
+    uint32_t early[7] = { 0 }; /* after frames 1, 2, 4 .. 64 */
+    uint32_t last_ms = 0, worst_ms = 0, worst_frame = 0;
     const uint64_t t0 = now_ms();
     for (uint32_t f = 0; f < SCENE_FRAMES; f++) {
         r = vkBeginCommandBuffer(cmd, &begin);
@@ -880,8 +907,141 @@ int main(void)
             printf("[nvk.scene] stopped step=frame frame=%u result=%d\n", f, (int)r);
             return 26;
         }
+        const uint32_t done_ms = (uint32_t)(now_ms() - t0);
+        if (done_ms - last_ms > worst_ms) {
+            worst_ms = done_ms - last_ms;
+            worst_frame = f + 1u;
+        }
+        last_ms = done_ms;
+        for (uint32_t e = 0; e < 7u; e++)
+            if (f + 1u == 1u << e)
+                early[e] = done_ms;
+        if ((f + 1u) % 100u == 0)
+            hundreds[f / 100u] = done_ms;
     }
     const uint64_t ms_total = now_ms() - t0;
+
+#ifdef SEXOS_NVK_SCENE_HOST
+    /* SCENE_LOOP_S=20 [SCENE_DRAWS=40]: draws for that long, each frame the scene
+     * SCENE_DRAWS times in one pass, and says when a frame took far longer than
+     * usual. For watching what another program's fault does to this one. */
+    if (getenv("SCENE_LOOP_S")) {
+        const uint64_t loop_ms = strtoull(getenv("SCENE_LOOP_S"), NULL, 10) * 1000u;
+        const uint32_t loop_draws = getenv("SCENE_DRAWS") ? (uint32_t)atoi(getenv("SCENE_DRAWS")) : 1u;
+        const uint64_t start = now_ms();
+        uint64_t last = start, second = start, worst = 0;
+        uint32_t in_second = 0;
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        while (last - start < loop_ms) {
+            r = vkBeginCommandBuffer(cmd, &begin);
+            vkCmdBeginRenderPass(cmd, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, NULL);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &zero);
+            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            for (uint32_t d = 0; d < loop_draws; d++)
+                vkCmdDraw(cmd, 36, SCENE_INSTANCES, 0, 0);
+            vkCmdEndRenderPass(cmd);
+            if (r == VK_SUCCESS)
+                r = vkEndCommandBuffer(cmd);
+            if (r == VK_SUCCESS)
+                r = run(device, queue, cmd, fence);
+            const uint64_t now = now_ms();
+            if (now - last > worst)
+                worst = now - last;
+            in_second++;
+            if (r != VK_SUCCESS || now - second >= 1000u) {
+                printf("[nvk.scene] loop mono_ms=%" PRIu64 " frames=%u ms=%" PRIu64 " worst_ms=%" PRIu64 " result=%d\n",
+                       now, in_second, now - second, worst, (int)r);
+                second = now;
+                in_second = 0;
+                worst = 0;
+            }
+            last = now;
+            if (r != VK_SUCCESS)
+                return 30;
+        }
+        printf("[nvk.scene] loop done\n");
+        return 0;
+    }
+#endif
+
+    printf("[nvk.scene] done_ms");
+    for (uint32_t h = 0; h < SCENE_FRAMES / 100u; h++)
+        printf(" %u=%" PRIu32, (h + 1u) * 100u, hundreds[h]);
+    printf("\n[nvk.scene] early_ms");
+    for (uint32_t e = 0; e < 7u; e++)
+        printf(" %u=%" PRIu32, 1u << e, early[e]);
+    const uint32_t steady_ms = hundreds[SCENE_FRAMES / 100u - 1u] - hundreds[1];
+    printf(" worst_frame=%" PRIu32 " worst_ms=%" PRIu32 " steady_fps=%" PRIu32 "\n", worst_frame, worst_ms,
+           steady_ms ? (SCENE_FRAMES - 200u) * 1000u / steady_ms : 0);
+
+    /* Where a frame's time goes: the GPU's own time and the whole round trip,
+     * for only the clears, one cube, and all of them; then all of them with the
+     * cube's corners in video memory instead of the CPU's, and without pixels. */
+    VkPhysicalDeviceProperties dev_props;
+    vkGetPhysicalDeviceProperties(gpu, &dev_props);
+    VkQueryPoolCreateInfo qp_info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    VkQueryPool stamps = VK_NULL_HANDLE;
+    r = vkCreateQueryPool(device, &qp_info, NULL, &stamps);
+    if (r != VK_SUCCESS)
+        STOP(27, "query_pool", r);
+    static const struct {
+        uint32_t instances;
+        int local, pixels;
+    } parts[] = {
+        { 0u, 0, 1 },
+        { 1u, 0, 1 },
+        { SCENE_INSTANCES / 4u, 0, 1 },
+        { SCENE_INSTANCES, 0, 1 },
+        { SCENE_INSTANCES, 1, 1 },
+        { SCENE_INSTANCES, 0, 0 },
+        { SCENE_INSTANCES, 1, 0 },
+    };
+    for (uint32_t p = 0; p < sizeof(parts) / sizeof(parts[0]); p++) {
+        const uint32_t instances = parts[p].instances;
+        uint64_t gpu_ticks = 0;
+        const uint64_t part_start = now_ms();
+        for (uint32_t f = 0; f < SCENE_PART_FRAMES; f++) {
+            r = vkBeginCommandBuffer(cmd, &begin);
+            if (r != VK_SUCCESS)
+                STOP(28, "part_begin", r);
+            vkCmdResetQueryPool(cmd, stamps, 0, 2);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamps, 0);
+            vkCmdBeginRenderPass(cmd, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              parts[p].pixels ? pipeline : no_pixels);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, NULL);
+            vkCmdBindVertexBuffers(cmd, 0, 1,
+                                   parts[p].local ? &local_vertices.buffer : &vertices.buffer, &zero);
+            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            if (instances != 0)
+                vkCmdDraw(cmd, 36, instances, 0, 0);
+            vkCmdEndRenderPass(cmd);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 1);
+            r = vkEndCommandBuffer(cmd);
+            if (r == VK_SUCCESS)
+                r = run(device, queue, cmd, fence);
+            uint64_t t[2] = {0};
+            if (r == VK_SUCCESS)
+                r = vkGetQueryPoolResults(device, stamps, 0, 2, sizeof(t), t, sizeof(t[0]),
+                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (r != VK_SUCCESS)
+                STOP(29, "part_frame", r);
+            gpu_ticks += t[1] - t[0];
+        }
+        const uint64_t part_us = (now_ms() - part_start) * 1000u / SCENE_PART_FRAMES;
+        const uint64_t gpu_us =
+            (uint64_t)((double)gpu_ticks * dev_props.limits.timestampPeriod / 1000.0) / SCENE_PART_FRAMES;
+        printf("[nvk.scene] part instances=%u vertices=%s pixels=%d frames=%u gpu_us=%" PRIu64
+               " frame_us=%" PRIu64 "\n",
+               instances, parts[p].local ? "vram" : "cpu", parts[p].pixels, SCENE_PART_FRAMES, gpu_us, part_us);
+    }
+    vkDestroyQueryPool(device, stamps, NULL);
 
     const uint32_t *px = readback.map;
     const uint32_t corner = px[0];
@@ -919,6 +1079,7 @@ int main(void)
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, cmd_pool, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
+    vkDestroyPipeline(device, no_pixels, NULL);
     vkDestroyShaderModule(device, fs, NULL);
     vkDestroyShaderModule(device, vs, NULL);
     vkDestroyPipelineLayout(device, pl, NULL);
@@ -927,9 +1088,10 @@ int main(void)
     vkDestroyFramebuffer(device, fb, NULL);
     vkDestroyRenderPass(device, rp, NULL);
     vkDestroySampler(device, sampler, NULL);
-    struct buffer *buffers[3] = { &vertices, &upload, &readback };
-    for (int i = 0; i < 3; i++) {
-        vkUnmapMemory(device, buffers[i]->memory);
+    struct buffer *buffers[4] = { &vertices, &local_vertices, &upload, &readback };
+    for (int i = 0; i < 4; i++) {
+        if (buffers[i]->map != NULL)
+            vkUnmapMemory(device, buffers[i]->memory);
         vkDestroyBuffer(device, buffers[i]->buffer, NULL);
         vkFreeMemory(device, buffers[i]->memory, NULL);
     }
