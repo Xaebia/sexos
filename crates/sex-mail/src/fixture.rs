@@ -455,15 +455,35 @@ fn angle(line: &str) -> String {
     match (line.find('<'), line.rfind('>')) { (Some(s), Some(e)) if s < e => line[s + 1..e].to_string(), _ => String::new() }
 }
 
-fn unquote(s: &str) -> String { s.trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\") }
+fn unquote(s: &str) -> String {
+    let inner = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(s);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// Split IMAP arguments, keeping quoted strings and parenthesised groups whole.
 fn split_args(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let (mut quoted, mut depth) = (false, 0);
+    let (mut quoted, mut escaped, mut depth) = (false, false, 0);
     for c in line.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
         match c {
+            '\\' if quoted => { escaped = true; cur.push(c); }
             '"' => { quoted = !quoted; cur.push(c); }
             '(' if !quoted => { depth += 1; cur.push(c); }
             ')' if !quoted => { depth -= 1; cur.push(c); }

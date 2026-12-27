@@ -196,7 +196,8 @@ static S5: AtomicU32 = AtomicU32::new(u32::MAX);
 static S3_TYP: AtomicU32 = AtomicU32::new(u32::MAX);
 static FACS_PHYS: AtomicU64 = AtomicU64::new(0);
 static S3_WAKE_PHYS: AtomicU64 = AtomicU64::new(0);
-static WAKE_MASK: AtomicU8 = AtomicU8::new(w::WAKE_ALL as u8);
+/// What may end `sleep_commit`'s wait; 0 while it isn't waiting.
+static WAKE_MASK: AtomicU8 = AtomicU8::new(0);
 #[repr(align(64))]
 struct WakeLine(AtomicU64);
 static WAKE_LINE: WakeLine = WakeLine(AtomicU64::new(0));
@@ -977,10 +978,8 @@ pub fn sci() {
     let status = pm1_status_read(f);
     if status & PM1_PWRBTN != 0 {
         pm1_status_clear(f, PM1_PWRBTN);
-        if SLEEPING.load(Ordering::Acquire) {
-            note_wake(w::WAKE_PWRBTN as u8);
-            return;
-        }
+        // Under CTL_SLEEP nobody waits in `sleep_commit`: the press wakes the desktop below.
+        if WAKE_MASK.load(Ordering::Acquire) != 0 { return note_wake(w::WAKE_PWRBTN as u8); }
         // The desktop shows its power dialog; a press it never took shuts down anyway.
         let to_desktop = BUTTON_CLAIMED.load(Ordering::Acquire) && !BUTTON_PRESSED.swap(true, Ordering::AcqRel);
         serial_println!("[acpi.power_button] pressed=1 to_desktop={}", to_desktop as u8);
@@ -1071,6 +1070,7 @@ pub fn restart() -> ! {
 // ── Sensors ────────────────────────────────────────────────────────────────
 
 fn read_sensors(take_button: bool) -> [u64; 5] {
+    cap_hold();
     let mut r = match *SENSOR_WORDS.lock() {
         Some(words) => [w::OK, words[0], words[1], words[2], 0],
         None => w::Sensors::default().encode(),
@@ -1140,9 +1140,47 @@ fn control(caller: u32, word: u64) -> [u64; 5] {
         w::CTL_CHARGE if !w::charge_value_ok(value) => [w::INVALID, 0, 0, 0, 0],
         w::CTL_THERMAL_PROFILE if value > w::THERMAL_GMODE => [w::INVALID, 0, 0, 0, 0],
         w::CTL_FANS if value > w::FANS_COOL70 => [w::INVALID, 0, 0, 0, 0],
+        w::CTL_CPU_CAP => cpu_cap(value),
         w::CTL_BRIGHTNESS_STEP | w::CTL_BRIGHTNESS_SET | w::CTL_CHARGE | w::CTL_THERMAL_PROFILE..=w::CTL_FANS => queue_control(word),
         _ => [w::INVALID, 0, 0, 0, 0],
     }
+}
+/// `CTL_CPU_CAP`: the package's long and short power limits (MSR 0x610 PL1, PL2) set to
+/// `watts`, or the firmware's own values again for 0. Intel only; refused when the firmware
+/// locked the register. Lowering is all it can do: the firmware's MMIO limit still applies.
+static CAP_FIRMWARE: AtomicU64 = AtomicU64::new(0);
+/// The value we wrote (0 = no cap) and how often the firmware wrote over it.
+static CAP_WANT: AtomicU64 = AtomicU64::new(0);
+static CAP_REWRITES: AtomicU64 = AtomicU64::new(0);
+/// The x17's firmware puts 165 W back within seconds (v649, likely during its own SMM work):
+/// on every sensor read (Display asks every 2 s) a cap that was undone is written again.
+fn cap_hold() {
+    let want = CAP_WANT.load(Ordering::Acquire);
+    if want == 0 { return; }
+    let now = unsafe { rdmsr(0x610) };
+    const WATTS: u64 = 0x7FFF | 0x7FFF << 32;
+    if now & WATTS == want & WATTS { return; }
+    unsafe { wrmsr(0x610, want) };
+    let n = CAP_REWRITES.fetch_add(1, Ordering::AcqRel);
+    if n < 4 || n % 64 == 0 { serial_println!("[acpi.cpu.cap.restore] count={} found={:#x} wrote={:#x}", n + 1, now, want); }
+}
+fn cpu_cap(watts: u8) -> [u64; 5] {
+    if cpuid(0, 0).ebx != 0x756e_6547 { return [w::INVALID, 0, 0, 0, 0]; } // "Genu"
+    let now = unsafe { rdmsr(0x610) };
+    if now >> 63 != 0 { return [w::DENIED, now, 0, 0, 0]; }
+    let _ = CAP_FIRMWARE.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+    let fw = CAP_FIRMWARE.load(Ordering::Acquire);
+    let unit = unsafe { rdmsr(0x606) } & 0xF; // 1/2^unit W
+    let lim = |w: u64| (w << unit).min(0x7FFF);
+    let v = if watts == 0 { fw } else {
+        // Keep the firmware's time windows and clamp bits; replace the watts, enable both.
+        (fw & !(0x7FFF | 0x7FFF << 32)) | lim(watts as u64) | 1 << 15 | (lim(watts as u64) | 1 << 15) << 32
+    };
+    unsafe { wrmsr(0x610, v) };
+    CAP_WANT.store(if watts == 0 { 0 } else { v }, Ordering::Release);
+    let after = unsafe { rdmsr(0x610) };
+    serial_println!("[acpi.cpu.cap] watts={} before={:#x} after={:#x} firmware={:#x} unit={}", watts, now, after, fw, unit);
+    [w::OK, after, 0, 0, 0]
 }
 /// Hands a desktop request to the ACPI service (it drains them with `FW_CONTROL`).
 fn queue_control(word: u64) -> [u64; 5] {
@@ -1205,7 +1243,7 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
         }
         w::SENSORS if has(w::SENSE) || has(w::REQUEST) => read_sensors(has(w::REQUEST)),
         w::RAPL => match w::rapl_access(grant.rights) { w::RaplAccess::Full => rapl_read(false), w::RaplAccess::IdleOnly => rapl_idle_only(), w::RaplAccess::Denied => denied },
-        w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_FANS)) => control(pd.id, arg),
+        w::CONTROL if has(w::REQUEST) || (has(w::PROFILE) && matches!(arg & 0xFF, w::CTL_PROFILE | w::CTL_THERMAL_PROFILE..=w::CTL_CPU_CAP)) => control(pd.id, arg),
         w::FW_SLEEP_COMMIT if has(w::FIRMWARE) => sleep_commit(arg, arg2, arg3),
         w::FW_S3_TYP if has(w::FIRMWARE) => {
             if arg != u64::MAX { S3_TYP.store((arg & 7) as u32 | (((arg >> 8) & 7) as u32) << 8, Ordering::Release); }
@@ -1271,6 +1309,7 @@ fn sleep_commit(target: u64, wake_mask: u64, tier_order: u64) -> [u64; 5] {
     cpu_init_local();
     crate::apic::resume_local_timer();
     if !resumed_via_s3 { crate::smp::unpark_aps(); }
+    WAKE_MASK.store(0, Ordering::Release);
     SLEEPING.store(false, Ordering::Release);
     PROFILE_EPOCH.fetch_add(1, Ordering::AcqRel);
     profile_apply_local();
