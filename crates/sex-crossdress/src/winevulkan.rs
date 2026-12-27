@@ -1889,16 +1889,22 @@ fn dispatch_with_backend(
             };
             let count = read_u32(cell, a(1) + 28).unwrap_or(1).min(64);
             let out_va = a(2);
-            for i in 0..count as u64 {
-                let h = match backend.alloc_object(HandleKind::CommandBuffer, dev, 0) {
-                    Ok(h) => h,
-                    Err(e) => return e as i64 as u64,
-                };
+            let mut allocated = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                match backend.alloc_object(HandleKind::CommandBuffer, dev, 0) {
+                    Ok(h) => allocated.push(h),
+                    Err(e) => {
+                        for old in allocated { backend.destroy_object(HandleKind::CommandBuffer, old); }
+                        return e as i64 as u64;
+                    }
+                }
+            }
+            for (i, h) in allocated.into_iter().enumerate() {
                 let g = vk
                     .handles
                     .alloc_dispatchable(cell, HandleKind::CommandBuffer, h, &mut vk.handles_mapped)
                     .unwrap_or(0);
-                write_u64(cell, out_va + i * 8, g);
+                write_u64(cell, out_va + i as u64 * 8, g);
             }
             VK_SUCCESS as i64
         }
@@ -1908,13 +1914,19 @@ fn dispatch_with_backend(
             };
             let count = read_u32(cell, a(1) + 24).unwrap_or(1).min(64);
             let out_va = a(2);
-            for i in 0..count as u64 {
-                let h = match backend.alloc_object(HandleKind::DescriptorSet, dev, 0) {
-                    Ok(h) => h,
-                    Err(e) => return e as i64 as u64,
-                };
+            let mut allocated = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                match backend.alloc_object(HandleKind::DescriptorSet, dev, 0) {
+                    Ok(h) => allocated.push(h),
+                    Err(e) => {
+                        for old in allocated { backend.destroy_object(HandleKind::DescriptorSet, old); }
+                        return e as i64 as u64;
+                    }
+                }
+            }
+            for (i, h) in allocated.into_iter().enumerate() {
                 let g = vk.handles.alloc_non_dispatchable(HandleKind::DescriptorSet, h);
-                write_u64(cell, out_va + i * 8, g);
+                write_u64(cell, out_va + i as u64 * 8, g);
             }
             VK_SUCCESS as i64
         }
@@ -1924,13 +1936,19 @@ fn dispatch_with_backend(
             };
             let count = (a(2) as u32).min(64);
             let out_va = a(5);
-            for i in 0..count as u64 {
-                let h = match backend.alloc_object(HandleKind::Pipeline, dev, 0) {
-                    Ok(h) => h,
-                    Err(e) => return e as i64 as u64,
-                };
+            let mut allocated = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                match backend.alloc_object(HandleKind::Pipeline, dev, 0) {
+                    Ok(h) => allocated.push(h),
+                    Err(e) => {
+                        for old in allocated { backend.destroy_object(HandleKind::Pipeline, old); }
+                        return e as i64 as u64;
+                    }
+                }
+            }
+            for (i, h) in allocated.into_iter().enumerate() {
                 let g = vk.handles.alloc_non_dispatchable(HandleKind::Pipeline, h);
-                write_u64(cell, out_va + i * 8, g);
+                write_u64(cell, out_va + i as u64 * 8, g);
             }
             VK_SUCCESS as i64
         }

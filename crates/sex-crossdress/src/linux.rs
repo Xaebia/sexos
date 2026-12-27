@@ -1139,7 +1139,7 @@ impl LinuxProcess {
                 let ch = rx_buf[6].max(1).min(2);
                 let rate = u32::from_le_bytes([rx_buf[8], rx_buf[9], rx_buf[10], rx_buf[11]]).max(8000);
                 let len = u32::from_le_bytes([rx_buf[12], rx_buf[13], rx_buf[14], rx_buf[15]]) as usize;
-                if len > MAX_AUDIO_RX {
+                if len > MAX_AUDIO_RX - 16 {
                     rx_buf.clear();
                     return EINVAL;
                 }

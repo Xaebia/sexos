@@ -34,6 +34,15 @@ fn cell_unmap_rejects_lent_overlap_and_skips_unmapped_page_tables() {
     cell.unmap(0x0000_0000_2000_0000, 1).unwrap();
     assert!(cell.is_mapped(0x0000_0000_2000_0000 + PAGE, PAGE));
     assert!(!cell.is_mapped(0x0000_0000_2000_0000, PAGE));
+
+    // Lent region overlap must be rejected by unmap().
+    let lent_va = cell.lend(0x1000, 1, true).unwrap();
+    assert!(cell.unmap(lent_va, 1).is_err());
+
+    // find_free_va_aligned honors 64 KiB granularity after an unaligned 4 KiB mapping.
+    cell.map(0x0000_0001_8000_0000, 1, Access::USER_RW).unwrap();
+    let aligned = cell.find_free_va_aligned(0x0000_0001_8000_0000, PAGE, 0x1_0000).unwrap();
+    assert_eq!(aligned % 0x1_0000, 0);
 }
 
 #[test]
@@ -86,4 +95,8 @@ fn pe_exports_checks_num_functions_and_skips_forwarders() {
     mem[0x1060..0x1062].copy_from_slice(&5u16.to_le_bytes()); // OOB ordinal 5 >= 1!
     mem[0x1070..0x1074].copy_from_slice(b"foo\0");
     assert!(img.exports(&mem).is_err());
+
+    // Valid ordinal pointing inside [d, d + dir.size) is a forwarder and must be skipped.
+    mem[0x1060..0x1062].copy_from_slice(&0u16.to_le_bytes());
+    assert!(img.exports(&mem).unwrap().is_empty());
 }

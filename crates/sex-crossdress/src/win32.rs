@@ -261,20 +261,11 @@ pub(crate) fn virtual_alloc(p: &mut WinProcess, address: u64, size: u64, kind: u
     let (start, bytes) = if address == 0 {
         if !reserve { return fail(p, ERROR_INVALID_ADDRESS); }
         let Some(bytes) = size.checked_next_multiple_of(process::ALLOCATION_GRANULARITY) else { return fail(p, ERROR_INVALID_PARAMETER) };
-        let Some(at) = p.cell.find_free_va(p.next_alloc, bytes) else { return fail(p, ERROR_NOT_ENOUGH_MEMORY) };
-        let at = (at + process::ALLOCATION_GRANULARITY - 1) & !(process::ALLOCATION_GRANULARITY - 1);
-        if p.cell.is_taken(at, bytes) {
-            let Some(aligned) = p.cell.find_free_va(at, bytes.saturating_add(process::ALLOCATION_GRANULARITY)) else {
-                return fail(p, ERROR_NOT_ENOUGH_MEMORY);
-            };
-            let aligned = (aligned + process::ALLOCATION_GRANULARITY - 1) & !(process::ALLOCATION_GRANULARITY - 1);
-            if p.cell.is_taken(aligned, bytes) { return fail(p, ERROR_NOT_ENOUGH_MEMORY); }
-            p.next_alloc = aligned.saturating_add(bytes);
-            (aligned, bytes)
-        } else {
-            p.next_alloc = at.saturating_add(bytes);
-            (at, bytes)
-        }
+        let Some(at) = p.cell.find_free_va_aligned(p.next_alloc, bytes, process::ALLOCATION_GRANULARITY) else {
+            return fail(p, ERROR_NOT_ENOUGH_MEMORY);
+        };
+        p.next_alloc = at.saturating_add(bytes);
+        (at, bytes)
     } else if reserve {
         let start = address & !(process::ALLOCATION_GRANULARITY - 1);
         let Some(raw_end) = address.checked_add(size) else { return fail(p, ERROR_INVALID_PARAMETER) };

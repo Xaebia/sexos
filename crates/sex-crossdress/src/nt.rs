@@ -500,7 +500,9 @@ fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, offse
     }
     let mut base = img.preferred_base;
     if p.cell.is_taken(base, size) {
-        let Some(found) = p.cell.find_free_va(0x0000_0001_8000_0000, size) else { return STATUS_NO_MEMORY };
+        let Some(found) = p.cell.find_free_va_aligned(0x0000_0001_8000_0000, size, process::ALLOCATION_GRANULARITY) else {
+            return STATUS_NO_MEMORY;
+        };
         base = found;
     }
     if p.map_image(&data, base).is_err() { return STATUS_NO_MEMORY; }
