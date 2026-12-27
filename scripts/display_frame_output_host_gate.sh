@@ -105,20 +105,21 @@ parent+=[fn(main,n)for n in ['chrome_metrics','frame_height','frame_rim','surfac
 parent+=[fn(main,'scene_bar_blur_rows').replace('fn scene_bar_blur_rows(', 'fn actual_scene_bar_blur_rows(',1)]
 parent_path=out/'actual-scene-parent.rs';parent_path.write_text('\n\n'.join(parent))
 acquire_path=out/'actual-sdk-acquisition.rs';acquire_path.write_text('pub '+fn(sdk,'display_frame_backing')+'\n');(out/'main-source.rs').write_text(main)
-def normalize(text):
-    return re.sub(r'#\[path\s*=\s*"([^\"]+)"\]',lambda m: '#[path='+json.dumps(str((root/'tests'/m[1]).resolve(strict=True)))+']',text)
+def normalize(text,base=None):
+    base=root/'tests' if base is None else base
+    return re.sub(r'#\[path\s*=\s*"([^\"]+)"\]',lambda m: '#[path='+json.dumps(str((base/m[1]).resolve(strict=True)))+']',text)
 def invoke(cmd,name,env=None):
     r=subprocess.run(cmd,text=True,capture_output=True,env=env,timeout=120)
     (out/(name+'.log')).write_text('$ '+' '.join(map(str,cmd))+'\n'+r.stdout+r.stderr)
     return r
-inputs=[Path(os.environ['OUTPUT_GATE_PATH']).resolve(strict=True),main_path,sdk_path,fixture,root/'tests/display_frames.rs',root/'tests/display_frame_output.rs',root/'crates/sex-kernel-rules/src/va_allocator.rs',root/'servers/sexdisplay/src/frame_output.rs',root/'servers/sexdisplay/src/damage.rs',root/'crates/sex-pdx/src/display_frames.rs',root/'crates/sex-pdx/src/memory_region.rs']+sorted((root/'crates/silkbar-model/src').rglob('*.rs'))
+inputs=[Path(os.environ['OUTPUT_GATE_PATH']).resolve(strict=True),main_path,sdk_path,fixture,root/'tests/display_frames.rs',root/'tests/display_frame_output.rs',root/'crates/sex-kernel-rules/src/va_allocator.rs',root/'crates/sex-kernel-rules/tests/unit/va_allocator.rs',root/'servers/sexdisplay/src/frame_output.rs',root/'servers/sexdisplay/src/damage.rs',root/'crates/sex-pdx/src/display_frames.rs',root/'crates/sex-pdx/src/memory_region.rs']+sorted((root/'crates/silkbar-model/src').rglob('*.rs'))
 inputs += [root/n for n in ['servers/sexdisplay/src/text_transaction.rs','crates/sex-pdx/src/text_batch.rs','crates/sex-pdx/src/text_encoding.rs']]
 inputs += [root/n for n in ['tests/display_paint_batch.rs','servers/sexdisplay/src/paint_batch.rs','servers/sexdisplay/src/scene.rs','servers/sexdisplay/src/surface_lifecycle.rs','servers/sexdisplay/src/surface_groups.rs','servers/sexdisplay/src/bitmap_binding.rs','servers/sexdisplay/src/bitmap_transaction.rs','servers/sexdisplay/src/bitmap_stores.rs','crates/sex-pdx/src/app_catalog.rs','crates/sex-pdx/src/app_lifecycle.rs','crates/sex-pdx/src/bitmap_batch.rs','crates/sex-pdx/src/desktop_style.rs','crates/sex-pdx/src/spindle_view.rs']]
 inputs += [root/'crates/sex-pdx/src/screen_capture.rs',root/'servers/sexdisplay/src/screen_capture.rs',root/'crates/sex-pdx/src/desktop_recording.rs',root/'crates/sex-pdx/src/desktop_recording_capture.rs',root/'servers/sexdisplay/src/recording_capture.rs',root/'servers/sexdisplay/src/recording_indicator.rs']
 input_hashes={str(v):hashlib.sha256(v.read_bytes()).hexdigest()for v in inputs}
 lib=out/'libsilkbar_model.rlib';r=invoke(['rustc','--edition=2021','--crate-name','silkbar_model','--crate-type','rlib',str(root/'crates/silkbar-model/src/lib.rs'),'-o',str(lib)],'model.compile');assert r.returncode==0,r.stderr
-def compile_test(name,text,pipeline=production_path,case=None,expect_failure=False,count=None,paint=None):
-    path=out/(name+'.rs');normalized=normalize(text)
+def compile_test(name,text,pipeline=production_path,case=None,expect_failure=False,count=None,paint=None,base=None):
+    path=out/(name+'.rs');normalized=normalize(text,base)
     if paint:normalized=normalized.replace(json.dumps(str(root/'servers/sexdisplay/src/paint_batch.rs')),json.dumps(str(paint)))
     path.write_text(normalized);binary=out/name
     env=dict(os.environ,DISPLAY_FRAME_MAIN=str(pipeline),DISPLAY_FRAME_ACQUIRE=str(acquire_path),DISPLAY_FRAME_SCENE_PARENT=str(parent_path))
@@ -135,7 +136,7 @@ def compile_test(name,text,pipeline=production_path,case=None,expect_failure=Fal
         return int(match[1])
 counts={}
 for name,file,expected in [('layout','tests/display_frames.rs',7),('store','tests/display_frame_output.rs',10),('va','crates/sex-kernel-rules/src/va_allocator.rs',6),('paint_batch','tests/display_paint_batch.rs',14)]:
-    counts[name]=compile_test(name,(root/file).read_text(),count=expected)
+    counts[name]=compile_test(name,(root/file).read_text(),count=expected,base=(root/file).parent)
 fixture_text=fixture.read_text();counts['pipeline']=compile_test('pipeline',fixture_text,count=13)
 # Unforgeable ownership discipline is a type property, not a native authority
 # test. Require the intended diagnostic, never arbitrary compiler failure.
