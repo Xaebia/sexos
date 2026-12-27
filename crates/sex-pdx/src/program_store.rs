@@ -8,6 +8,27 @@ pub const OP: u64 = 0x4E;
 pub const DIRECTORY_LBA: u64 = 2048;
 pub const MAGIC: [u8; 8] = *b"SEXPROG1";
 pub const SECTOR: usize = 512;
+/// Capacity of the legacy disk program store (`DIRECTORY_LBA .. fs::BASE_LBA` = 63 MiB).
+pub const LEGACY_STORE_SECTORS: u64 = crate::fs::BASE_LBA - DIRECTORY_LBA;
+/// Capacity of the expanded disk program store in bytes: 128 MiB.
+pub const STORE_BYTES: usize = 128 * 1024 * 1024;
+/// Capacity of the expanded disk program store in 512-byte sectors (262,144).
+pub const STORE_SECTORS: u64 = (STORE_BYTES / SECTOR) as u64;
+/// First filesystem sector for disks using the expanded 128 MiB program store
+/// (`DIRECTORY_LBA + STORE_SECTORS` = 264,192, 129 MiB offset, 4 KiB-aligned).
+pub const EXPANDED_FS_BASE_LBA: u64 = DIRECTORY_LBA + STORE_SECTORS;
+/// Minimum filesystem payload sectors (`fs::MIN_SECTORS - fs::BASE_LBA` = 128 MiB).
+pub const MIN_FS_SECTORS: u64 = crate::fs::MIN_SECTORS - crate::fs::BASE_LBA;
+/// Minimum disk size in sectors for the expanded 128 MiB store plus filesystem (257 MiB).
+pub const EXPANDED_MIN_SECTORS: u64 = EXPANDED_FS_BASE_LBA + MIN_FS_SECTORS;
+const _: () = assert!(
+    LEGACY_STORE_SECTORS == 63 * 1024 * 1024 / SECTOR as u64
+        && STORE_SECTORS == 262_144
+        && EXPANDED_FS_BASE_LBA == 264_192
+        && EXPANDED_FS_BASE_LBA > crate::fs::BASE_LBA
+        && EXPANDED_FS_BASE_LBA % 8 == 0
+        && MIN_FS_SECTORS == 262_144
+);
 pub const ENTRY_BYTES: usize = 32;
 /// Directory: 8 byte magic, a u32 count of directory sectors (0 means 1), 4 reserved,
 /// then entries of name[16], lba u32, len u32, hash u64. Every further directory sector
@@ -162,6 +183,47 @@ pub fn find(directory: &[u8], name: [u64; 2]) -> Option<Entry> {
         return Some(Entry { lba: word(16) as u64, len: word(20), hash });
     }
     None
+}
+/// Highest exclusive LBA occupied by a valid program store directory and its entries,
+/// or `None` if the directory header, sector magic, or any entry span is invalid.
+pub fn directory_end_lba(directory: &[u8]) -> Option<u64> {
+    let sectors = directory_sectors(directory)?;
+    if directory.len() < sectors * SECTOR { return None; }
+    let data_start = DIRECTORY_LBA.checked_add(sectors as u64)?;
+    let mut end_lba = data_start;
+    for sector in directory[..sectors * SECTOR].chunks_exact(SECTOR) {
+        if sector[..8] != MAGIC { return None; }
+        for raw in sector[16..16 + MAX_ENTRIES * ENTRY_BYTES].chunks_exact(ENTRY_BYTES) {
+            if raw[..16] == [0u8; 16] { continue; }
+            let word = |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+            let (lba, len) = (word(16) as u64, word(20) as u64);
+            if len == 0 { continue; }
+            if lba < data_start { return None; }
+            let entry_end = lba.checked_add(len.div_ceil(SECTOR as u64))?;
+            end_lba = end_lba.max(entry_end);
+        }
+    }
+    Some(end_lba)
+}
+/// Selects the safe initial SexFS base LBA for a disk with `total_sectors` and a
+/// program store ending at `store_end_lba` (`0` when no store directory is present).
+///
+/// - Stores ending at or below `fs::BASE_LBA` keep `fs::BASE_LBA` eligible so existing
+///   volumes (including the x17 R1 store) mount unchanged.
+/// - Stores extending past `fs::BASE_LBA` up to `EXPANDED_FS_BASE_LBA` require
+///   `EXPANDED_FS_BASE_LBA` and enough sectors for the minimum filesystem payload.
+/// - Stores exceeding `EXPANDED_FS_BASE_LBA` fail closed (`None`).
+pub const fn fs_base_for_store(total_sectors: u64, store_end_lba: u64) -> Option<u64> {
+    if total_sectors < crate::fs::MIN_SECTORS || store_end_lba > EXPANDED_FS_BASE_LBA {
+        return None;
+    }
+    if store_end_lba > crate::fs::BASE_LBA {
+        if total_sectors >= EXPANDED_MIN_SECTORS {
+            return Some(EXPANDED_FS_BASE_LBA);
+        }
+        return None;
+    }
+    Some(crate::fs::BASE_LBA)
 }
 
 /// Program records: small background programs, made at BOOT from one template.

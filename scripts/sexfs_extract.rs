@@ -6,7 +6,10 @@ use sexfs::{Device, BLOCK};
 #[allow(dead_code)]
 mod program_pool;
 #[path = "../crates/sex-pdx/src/fs.rs"]
-mod file_protocol;
+mod fs;
+#[path = "../crates/sex-pdx/src/program_store.rs"]
+#[allow(dead_code)]
+mod program_store;
 mod app_catalog {
     pub const SPINDLE_TARGETS: [u32; 0] = [];
 }
@@ -42,25 +45,41 @@ impl Device for Disk {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     assert_eq!(a.len(), 4, "DISK GUEST_PATH OUTPUT");
-    let file = File::open(&a[1]).expect("image read-only");
-    let base = file_protocol::BASE_LBA * 512;
-    let bytes = file.metadata().unwrap().len();
-    assert!(bytes > base);
-    let blocks = (bytes - base) / BLOCK as u64;
-    assert!(blocks <= 16 * 1024 * 1024, "bounded extraction image");
-    let mut cache = vec![[0; BLOCK]; 128];
-    let mut slots = vec![sexfs::Slot::EMPTY; 128];
-    let mut used = vec![0; (blocks as usize + 63) / 64];
-    let mut pending = vec![0; used.len()];
-    let mut scratch = [0; BLOCK];
-    let memory = sexfs::Memory {
-        cache: &mut cache,
-        slots: &mut slots,
-        used: &mut used,
-        pending: &mut pending,
-        scratch: &mut scratch,
-    };
-    let mut fs = sexfs::Fs::mount(Disk { file, base, blocks }, memory).expect("mount SexFS");
+    let bytes = File::open(&a[1]).expect("image read-only").metadata().unwrap().len();
+    let mut last_err = None;
+    let mut mounted = None;
+    for base_lba in [program_store::EXPANDED_FS_BASE_LBA, fs::BASE_LBA] {
+        let base = base_lba * 512;
+        if bytes <= base {
+            continue;
+        }
+        let blocks = (bytes - base) / BLOCK as u64;
+        assert!(blocks <= 16 * 1024 * 1024, "bounded extraction image");
+        let file = File::open(&a[1]).expect("image read-only");
+        let mut cache = vec![[0; BLOCK]; 128];
+        let mut slots = vec![sexfs::Slot::EMPTY; 128];
+        let mut used = vec![0; (blocks as usize + 63) / 64];
+        let mut pending = vec![0; used.len()];
+        let mut scratch = [0; BLOCK];
+        let memory = sexfs::Memory {
+            cache: &mut cache,
+            slots: &mut slots,
+            used: &mut used,
+            pending: &mut pending,
+            scratch: &mut scratch,
+        };
+        match sexfs::Fs::mount(Disk { file, base, blocks }, memory) {
+            Ok(fs) => {
+                mounted = Some(fs);
+                break;
+            }
+            Err(sexfs::Error::Unformatted) => {
+                last_err = Some(sexfs::Error::Unformatted);
+            }
+            Err(e) => panic!("mount SexFS at LBA {base_lba}: {e:?}"),
+        }
+    }
+    let mut fs = mounted.unwrap_or_else(|| panic!("mount SexFS: {last_err:?}"));
     let stat = fs.open(a[2].as_bytes()).expect("guest file");
     assert_eq!(stat.kind, sexfs::Kind::File);
     assert!(stat.size <= 32 * 1024 * 1024, "bounded output");

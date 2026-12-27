@@ -3,9 +3,13 @@
 import argparse,re,struct
 from pathlib import Path
 DIRECTORY_LBA=2048;SECTOR=512;
-# Files' file system starts here (sex_pdx::fs::BASE_LBA): the store must end before it, or
-# the file system's first writes overwrite the last programs' sectors.
-END_LBA=int(re.search(r'pub const BASE_LBA: u64 = (\d+);',(Path(__file__).resolve().parents[1]/'crates/sex-pdx/src/fs.rs').read_text())[1]);MAGIC=b'SEXPROG1';ENTRY=32;PER_SECTOR=(SECTOR-16)//ENTRY;MAX_SECTORS=64;MAX=PER_SECTOR*MAX_SECTORS
+_PDX=Path(__file__).resolve().parents[1]/'crates/sex-pdx/src'
+# Legacy SexFS starts at fs::BASE_LBA (63 MiB store); expanded disks reserve
+# program_store::STORE_BYTES (128 MiB store) before EXPANDED_FS_BASE_LBA.
+LEGACY_END_LBA=int(re.search(r'pub const BASE_LBA: u64 = (\d+);',(_PDX/'fs.rs').read_text())[1])
+_STORE_RS=(_PDX/'program_store.rs').read_text()
+STORE_BYTES=int(re.search(r'pub const STORE_BYTES: usize = (\d+) \* 1024 \* 1024;',_STORE_RS)[1])*1024*1024
+END_LBA=DIRECTORY_LBA+STORE_BYTES//SECTOR;MAGIC=b'SEXPROG1';ENTRY=32;PER_SECTOR=(SECTOR-16)//ENTRY;MAX_SECTORS=64;MAX=PER_SECTOR*MAX_SECTORS
 def fnv(data):
  h=0xcbf29ce484222325
  for b in data:h=((h^b)*0x100000001b3)&(2**64-1)
@@ -27,7 +31,7 @@ def install(disk,programs):
   for i,program in enumerate(programs):
    name,data=program[0].encode(),program[1];stored=program[2] if len(program)>2 else fnv(data)
    assert 0<len(name)<=16,'name'
-   assert data and len(data)<=64*1024*1024,'size'
+   assert data and len(data)<=STORE_BYTES,'size'
    at=(i//PER_SECTOR)*SECTOR+16+(i%PER_SECTOR)*ENTRY
    directory[at:at+ENTRY]=name.ljust(16,b'\0')+struct.pack('<IIQ',lba,len(data),stored)
    f.seek(lba*SECTOR);f.write(data.ljust((len(data)+SECTOR-1)//SECTOR*SECTOR,b'\0'))

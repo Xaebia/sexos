@@ -2,6 +2,7 @@
 //! a region the client can still write, so they are copied before use.
 use crate::backends::diskfs::DiskFs;
 use sex_pdx::fs as w;
+use sex_pdx::program_store as store;
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::SLOT_BUF_LEND;
 use sexfs::{Device, Error, Fs, Kind, Memory, Slot, BLOCK};
@@ -26,6 +27,16 @@ static mut SCRATCH: [u8; BLOCK] = [0; BLOCK];
 /// Files' own copy of one request's data.
 static mut OWN: [u8; w::DATA_MAX] = [0; w::DATA_MAX];
 static mut STATE: State = State::Untried;
+/// First sector of the active SexFS volume (`w::BASE_LBA` or `store::EXPANDED_FS_BASE_LBA`).
+static mut FS_BASE_LBA: u64 = w::BASE_LBA;
+pub(crate) fn fs_base_lba() -> u64 { unsafe { FS_BASE_LBA } }
+/// Upper exclusive LBA bound for disk program store reads so they never overlap a mounted volume.
+pub(crate) fn store_limit_lba() -> u64 {
+    match unsafe { &*core::ptr::addr_of!(STATE) } {
+        State::Ready(_) => fs_base_lba(),
+        _ => store::EXPANDED_FS_BASE_LBA,
+    }
+}
 /// Writes and small changes (create, remove, rename, truncate, set time, new folder) are
 /// not committed one request at a time (each commit costs two device flushes, and a save
 /// is four or five requests). They are committed together on SYNC, before any larger
@@ -353,7 +364,7 @@ pub(crate) mod ahead {
         if size == 0 {
             return;
         }
-        let base_bytes = w::BASE_LBA.saturating_mul(512);
+        let base_bytes = super::fs_base_lba().saturating_mul(512);
         let end_bytes = offset.saturating_add(size);
         if end_bytes <= base_bytes {
             return;
@@ -864,7 +875,7 @@ impl Disk {
         if va == 0 || va == u64::MAX || len < BLOCK { return Err(()); }
         Ok(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) })
     }
-    fn offset(block: u64) -> u64 { (w::BASE_LBA + block * SECTORS) * 512 }
+    fn offset(block: u64) -> u64 { (fs_base_lba() + block * SECTORS) * 512 }
     /// `out` from the blocks a sequential reader keeps in the buffer, when all are there.
     fn from_held(buf: &[u8], first: u64, out: &mut [u8]) -> bool {
         let Some(at) = held::find(Self::offset(first), out.len() as u64) else { return false };
@@ -1061,12 +1072,42 @@ const DEVICE_MIN_SECTORS: u64 = 2048;
 fn bring_up_on(sectors: u64) -> State {
     ahead::forget();
     if sectors < w::MIN_SECTORS {
+        unsafe { FS_BASE_LBA = w::BASE_LBA; }
         sex_pdx::serial_record!("[files.fs.absent] sectors={}", sectors);
         return State::Absent;
     }
-    let blocks = (sectors - w::BASE_LBA) / SECTORS;
+    let store_end = match crate::program_store::store_end_lba() {
+        Ok(end) => end,
+        Err(store::CORRUPT) => {
+            sex_pdx::serial_record!("[files.fs.store.overflow] end_lba=corrupt max={}", store::EXPANDED_FS_BASE_LBA);
+            return State::Absent;
+        }
+        Err(_) => {
+            sex_pdx::serial_record!("[files.fs.store.probe_failed]");
+            return State::Absent;
+        }
+    };
+    let Some(base) = store::fs_base_for_store(sectors, store_end) else {
+        sex_pdx::serial_record!("[files.fs.store.overflow] end_lba={} max={} sectors={}",
+            store_end, store::EXPANDED_FS_BASE_LBA, sectors);
+        return State::Absent;
+    };
+    unsafe { FS_BASE_LBA = base; }
+    let blocks = (sectors - base) / SECTORS;
     place(blocks);
-    match Fs::mount(Disk { blocks }, memory()) {
+    let (base, blocks, mount_res) = match Fs::mount(Disk { blocks }, memory()) {
+        Err(Error::Unformatted)
+            if base == w::BASE_LBA && sectors >= store::EXPANDED_MIN_SECTORS =>
+        {
+            let expanded = store::EXPANDED_FS_BASE_LBA;
+            let expanded_blocks = (sectors - expanded) / SECTORS;
+            unsafe { FS_BASE_LBA = expanded; }
+            (expanded, expanded_blocks, Fs::mount(Disk { blocks: expanded_blocks }, memory()))
+        }
+        res => (base, blocks, res),
+    };
+    sex_pdx::serial_record!("[files.fs.base] lba={} blocks={} store_end={}", base, blocks, store_end);
+    match mount_res {
         Ok(mut fs) => {
             let s = fs.statfs();
             sex_pdx::serial_record!("[files.fs.mounted] total={} free={} generation={} misplaced={} format={}", s.total, s.free, s.generation, fs.misplaced(), fs.version());
