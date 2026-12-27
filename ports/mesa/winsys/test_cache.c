@@ -257,6 +257,9 @@ int main(void)
    free(l2);
    printf("[nvk_cache.bench] size_mib=16 crc32_ms=%.2f crc32_gbs=%.2f full_load_ms=%.2f crc=%08x sink=%08x\n",
           crc_ms, crc_gbs, load_ms, (unsigned)expected_crc, (unsigned)sink);
+   free(loaded);
+   loaded = NULL;
+   loaded_len = 0;
    /* Reject unseekable special files cleanly instead of bypassing size checks. */
    const char *fifo_path = "/tmp/sexos-nvk-cache-test/sub/nvk_fifo";
    (void)remove(fifo_path);
