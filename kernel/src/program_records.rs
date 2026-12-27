@@ -87,15 +87,18 @@ pub fn init(shell:u32){
     let (count,pool_bytes)=sex_program_rules::record_pool::sizing(free,CAPACITY);
     // The pool is a stack of frames, so it need not be one block: a 2 GiB machine may have
     // no 512 MiB block left whole. Take the largest blocks there are, each a BOOT region.
+    // Frames are reserved unzeroed because `start_one` zeroes every page before mapping
+    // and `world_snapshot::handle_cow` overwrites every copied page before mapping.
     let frames=(pool_bytes/PAGE) as usize;
     let mut pool=alloc::vec::Vec::<u32>::with_capacity(frames);
     let (mut chunk,mut blocks)=(pool_bytes,0);
     while pool.len()<frames{
         let want=chunk.min((frames-pool.len()) as u64*PAGE);
-        let Some(p)=crate::boot_memory::try_backing(want) else{
+        let Some(p)=try_reserve_unzeroed(want) else{
             assert!(chunk>2*1024*1024,"RECORDS_POOL_NO_FRAMES");chunk/=2;continue};
         blocks+=1;
-        for i in 0..want/PAGE{pool.push(((p+i*PAGE)/PAGE) as u32);}
+        let first_frame=(p/PAGE) as u32;
+        pool.extend(first_frame..first_frame+(want/PAGE) as u32);
     }
     unsafe{POOL=pool.leak().as_mut_ptr();}
     POOL_FREE.store(frames,Ordering::Release);POOL_TOTAL.store(frames,Ordering::Release);
@@ -338,4 +341,18 @@ fn note_kernel_stack(rec:&Record){
     let bytes=unsafe{core::slice::from_raw_parts(low as *const u8,KSTACK_BYTES)};
     let untouched=bytes.iter().take_while(|b|**b==0).count();
     KSTACK_PEAK.fetch_max(KSTACK_BYTES-untouched,Ordering::Relaxed);
+}
+/// Reserves contiguous BOOT frames for the record pool without zeroing them upfront.
+/// Every consumer of `pool_take()` overwrites the entire frame before publication:
+/// `start_one` calls `zero_frame` on every segment and stack page, and
+/// `world_snapshot::handle_cow` overwrites all 4 KiB via `copy_frame`.
+fn try_reserve_unzeroed(length: u64) -> Option<u64> {
+    assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire), crate::ipc::BootPhase::RegistryBuild as u8, "BOOT_MEMORY_AFTER_GENESIS");
+    assert!(length > 0 && length % PAGE == 0);
+    let pages = (length / PAGE).next_power_of_two();
+    let physical = crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(pages.trailing_zeros() as usize)?;
+    crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
+        .frame_allocator.reserve_boot_region(physical, pages * PAGE)
+        .expect("BOOT_REGION_FRAME_OWNERSHIP_COLLISION");
+    Some(physical)
 }
