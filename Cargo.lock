@@ -19807,12 +19807,12 @@ checksum = "c6e61e59a957b7ccee15d2049f86e8bfd6f66968fcd88f018950662d9b86e675"
 [[package]]
 name = "zebra"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=3053e4dde44d82895bd4994b7375fac97d08ed5f#3053e4dde44d82895bd4994b7375fac97d08ed5f"
+source = "git+https://github.com/xirtus/Zebra?rev=dedef28d5c695899e577b8824c27f85fe7f561ef#dedef28d5c695899e577b8824c27f85fe7f561ef"
 
 [[package]]
 name = "zebra-cli"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=3053e4dde44d82895bd4994b7375fac97d08ed5f#3053e4dde44d82895bd4994b7375fac97d08ed5f"
+source = "git+https://github.com/xirtus/Zebra?rev=dedef28d5c695899e577b8824c27f85fe7f561ef#dedef28d5c695899e577b8824c27f85fe7f561ef"
 dependencies = [
  "zebra",
  "zebra-metal",
@@ -19821,7 +19821,7 @@ dependencies = [
 [[package]]
 name = "zebra-metal"
 version = "0.1.0"
-source = "git+https://github.com/xirtus/Zebra?rev=3053e4dde44d82895bd4994b7375fac97d08ed5f#3053e4dde44d82895bd4994b7375fac97d08ed5f"
+source = "git+https://github.com/xirtus/Zebra?rev=dedef28d5c695899e577b8824c27f85fe7f561ef#dedef28d5c695899e577b8824c27f85fe7f561ef"
 dependencies = [
  "zebra",
 ]
