@@ -60,7 +60,9 @@ fn expanded_store_layout_and_selection() {
     bad_sec[SECTOR..SECTOR + 8].fill(0);
     assert_eq!(directory_end_lba(&bad_sec), None);
     assert_eq!(directory_end_lba(&dir_with_entries(1, &[(DIRECTORY_LBA as u32, 16, 1)])), None);
-    assert_eq!(directory_end_lba(&dir_with_entries(1, &[(u32::MAX, 1024, 1)])), None);
+    let past_u32 = directory_end_lba(&dir_with_entries(1, &[(u32::MAX, 1024, 1)])).unwrap();
+    assert_eq!(past_u32, u32::MAX as u64 + 2);
+    assert_eq!(fs_base_for_store(1 << 21, past_u32), None);
 
     // Legacy store stays eligible for legacy BASE_LBA (existing x17 disks untouched).
     let legacy = dir_with_entries(1, &[(2049, 10 * 1024 * 1024, 1)]);
