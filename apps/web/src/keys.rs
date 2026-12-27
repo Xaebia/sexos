@@ -32,6 +32,8 @@ impl Browser {
             // Ctrl+T: a new tab; from a private tab it is private too, from a container
             // tab it is an ordinary one (as in Firefox).
             0x14 => { let b = if self.jarbox == Jarbox::Private { Jarbox::Private } else { Jarbox::Own }; self.new_tab(None, b) }
+            // Ctrl+Alt+P: pin or unpin the active tab.
+            0x19 if key.alt && !key.shift => self.toggle_pin_tab(),
             // Ctrl+Shift+P: a private tab. Ctrl+Shift+1..4: a tab in that container.
             0x19 if key.shift => self.new_tab(None, Jarbox::Private),
             0x02..=0x05 if key.shift => self.new_tab(None, Jarbox::Container((key.code - 0x01) as u8)),
@@ -105,6 +107,10 @@ impl Browser {
             0x13 => { let u = self.url.clone(); self.open(&u, false); }
             0x24 if key.alt => self.clear_download_history(),
             0x24 => self.open("about:downloads", true),
+            // Ctrl+O: Open a file via Loom FileChooser portal.
+            0x18 if !key.shift && !key.alt => self.begin_portal_open(),
+            // Ctrl+S: Save current page via Loom FileChooser portal.
+            0x1F if !key.shift && !key.alt => self.begin_portal_save(),
             // Ctrl+Shift+S: Shields down for this site, or up again; the page reloads.
             0x1F if key.shift => {
                 let url = super::site_settings::target(&self.url).unwrap_or_else(|| self.url.clone());
@@ -203,8 +209,14 @@ impl Browser {
 
     /// Saves the profile and ends the program.
     pub(super) fn quit(&mut self) -> ! {
+        // Each step's start time, to find a slow close (the Shell forces a program out
+        // after about 5 s).
+        let t0 = sex_pdx::get_ticks();
+        sex_pdx::serial_record!("[web.closing] step=profile tick={}", t0);
         self.profile.save(&mut self.window, super::wall(), true);
+        sex_pdx::serial_record!("[web.closing] step=capture ms={}", sex_pdx::get_ticks().saturating_sub(t0));
         self.capture.stop();
+        sex_pdx::serial_record!("[web.closing] step=code ms={}", sex_pdx::get_ticks().saturating_sub(t0));
         self.code_store.save(&mut self.window, &mut self.code_cache.borrow_mut());
         sex_pdx::serial_record!("[web.closed] target={} task={}", self.window.target, self.window.task);
         sex_pdx::task_finish(0)

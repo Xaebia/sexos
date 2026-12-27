@@ -1,0 +1,30 @@
+# P17 slice 1: night light carries its schedule flag from Shell to Display. Four presses
+# of Super+Shift+N cycle Off -> Warm -> Amber -> Deep and back to where it was.
+# Evenings mode itself is step 8 of docs/plans/desktop-finish-p17.md (Settings clicks).
+name = "pr-1596"
+about = "night light cycles through Shell and Display with the new schedule field"
+proof = "P3"
+
+[[step]]
+keys = "super+shift+n"
+[[step]]
+grep = '\[shell\.look\] wallpaper=\d+ name=\S+ night=\d ok=1 scheduled=[01]'
+within = 5
+[[step]]
+grep = '\[display\.look\] wallpaper=\d+ night=\d scheduled=[01] now=\d'
+within = 5
+[[step]]
+keys = "super+shift+n"
+[[step]]
+keys = "super+shift+n"
+[[step]]
+keys = "super+shift+n"
+[[step]]
+sleep = 1
+[[step]]
+shot = "night-light-back.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

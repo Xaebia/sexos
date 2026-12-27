@@ -44,8 +44,10 @@ pub fn decode(bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), PngError> {
     while at + 8 <= bytes.len() {
         let len = be32(&bytes[at..]);
         let kind = &bytes[at + 4..at + 8];
-        let body = bytes.get(at + 8..at + 8 + len).ok_or(PngError::Data)?;
-        at += 12 + len; // length, type, body, CRC (not checked: the stream is local)
+        let body_start = at.checked_add(8).ok_or(PngError::Data)?;
+        let body_end = body_start.checked_add(len).ok_or(PngError::Data)?;
+        let body = bytes.get(body_start..body_end).ok_or(PngError::Data)?;
+        at = body_end.checked_add(4).ok_or(PngError::Data)?; // CRC (not checked: the stream is local)
         match kind {
             b"IHDR" => {
                 if body.len() < 13 { return Err(PngError::Header); }

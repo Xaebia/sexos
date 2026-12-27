@@ -550,6 +550,7 @@ pub extern "C" fn _start() -> ! {
     let mut transport:Option<sex_net::Engine<'static>>=None;
     let mut wifi_transport=false;
     let mut wired_asleep=false;
+    let mut system_asleep=false;
     let mut transport_changes=0u64;
     let mut transfer_changes=0u64;
     let mut timed_waits=0u64;
@@ -675,7 +676,7 @@ pub extern "C" fn _start() -> ! {
                 let _=sex_pdx::device::irq_mask(sex_pdx::SLOT_NIC,0);net_irq.reset();
                 sex_pdx::serial_record!("[sexnet.irq] armed=0 reason=link_gone polling=1");
             }
-        } else if !wired_asleep && net_irq.may_arm() {
+        } else if !wired_asleep && !system_asleep && net_irq.may_arm() {
             if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()&&l.phase()==ethernet::Phase::Running){
                 use sex_pdx::device::Mode;
                 match sex_pdx::device::at_slot(sex_pdx::SLOT_NIC).filter(|l|l.vectors>0&&l.mode!=Mode::None){
@@ -716,7 +717,7 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         }
-        let mut burst=0u32;let mut burst_full=false;let mut wifi_active=false;
+        let mut burst=0u32;let mut burst_full=false;let mut wifi_active=false;let mut wifi_soon_timer=false;
         loop {
             let mut progressed=false;
             if wifi_transport { if let (Some(w),Some(engine))=(wifi.as_mut(),transport.as_mut()) {
@@ -753,7 +754,17 @@ pub extern "C" fn _start() -> ! {
                     if w.link_send(&packet.bytes[..packet.length]){progressed=true;}else{pending_packet=Some(packet);link_tx_full+=1;break;}
                 }
                 wifi::note_turn(wifi::tsc().wrapping_sub(turn_began));
-                wifi_active=progressed||pending_packet.is_some()||w.has_rx_queued()||engine.has_frame()||outbound.owner().is_some()||dns.owner().is_some();
+                wifi_soon_timer=engine.poll_within_ms(now,irq_wait::QUIET_TICKS);
+                wifi_active=irq_wait::wifi_is_active(
+                    progressed,
+                    pending_packet.is_some(),
+                    w.has_rx_queued(),
+                    engine.has_frame(),
+                    outbound.owner().is_some(),
+                    dns.owner().is_some(),
+                    web.active(engine,now),
+                    wifi_soon_timer,
+                );
                 polling|=wifi_active;
             }}
             if let Some(driver)=ethernet.as_mut().filter(|_|!wifi_transport) {
@@ -887,13 +898,7 @@ pub extern "C" fn _start() -> ! {
                     // or IPC, and safe slow fallback if wakes == 0 or IRQ is silent); sleep 10 ticks
                     // when active with IRQ armed. Never 2-tick poll an idle Wi-Fi link.
                     if wifi_transport&&!restriction.pending()&&!preparing&&!reply_pending&&!seed.busy(){
-                        let sleep_ticks = if !wifi_active {
-                            Some(irq_wait::WIFI_IDLE_TICKS)
-                        } else if wifi_irq.armed {
-                            Some(irq_wait::QUIET_TICKS)
-                        } else {
-                            None
-                        };
+                        let sleep_ticks = irq_wait::wifi_sleep_ticks(wifi_active, wifi_irq.armed, wifi_soon_timer);
                         if let Some(ticks) = sleep_ticks {
                             sex_pdx::sys_wait_self_ticks(ticks).expect("BOOT_SELF_WAIT_AUTHORITY");
                             if wifi_irq.armed || net_irq.armed {
@@ -924,7 +929,36 @@ pub extern "C" fn _start() -> ! {
                 None => { let _ = sex_pdx::sys_wait_self_ticks(100); continue; }
             }
         } else { unsafe { pdx_listen_raw(0) } };
-        if req.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&req.caller_pd==0{sex_pdx::serial_record!("[sexnet.sleep] asleep={}",req.arg0);continue;}
+        if req.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&req.caller_pd==0{
+            let asleep=req.arg0==1;
+            if asleep {
+                system_asleep=true;
+                if net_irq.armed {
+                    let _=sex_pdx::device::irq_mask(sex_pdx::SLOT_NIC,0);
+                    net_irq.reset();
+                }
+                if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){ d.disarm_interrupts(); }
+                pending_packet=None;
+                let mut d3_ok=false;
+                if !wired_asleep && matches!(ethernet,Some(link::Link::Pci(_))) {
+                    d3_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D3HOT|sex_pdx::device::PME_WAKE).is_ok();
+                    if d3_ok { wired_asleep=true; }
+                }
+                let _=sex_pdx::device::sleep_ack(true,0);
+                sex_pdx::serial_record!("[sexnet.sleep] asleep=1 d3hot={}",d3_ok as u8);
+            } else {
+                system_asleep=false;
+                let mut d0_ok=false;
+                if !wifi_transport && wired_asleep {
+                    d0_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D0|sex_pdx::device::PME_WAKE).is_ok();
+                    if d0_ok { wired_asleep=false; }
+                }
+                net_irq.reset();
+                let _=sex_pdx::device::sleep_ack(false,0);
+                sex_pdx::serial_record!("[sexnet.sleep] asleep=0 d0={}",d0_ok as u8);
+            }
+            continue;
+        }
         if restriction.message(sex_pdx::restricted_helper_provider::Message{caller:sex_pdx::restricted_helper::Subject{pd:req.caller_pd,task:req.caller_task},opcode:req.type_id,words:[req.arg0,req.arg1,req.arg2]},&restricted::JOURNAL,&mut restricted::Kernel){restricted::publish(&restriction);continue;}
         if restricted::denied(req.caller_pd){
             if req.type_id==sex_pdx::web::OP{let _=pdx_reply(req.caller_pd,sex_pdx::web::reply((req.arg0&0xff_ffff) as u32,sex_pdx::web::DENIED,0));}

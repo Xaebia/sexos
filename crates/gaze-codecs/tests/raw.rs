@@ -163,4 +163,12 @@ fn sniff_every_format() {
     assert_eq!(Format::Heic.media_type(), "image/heic");
     assert_eq!(decode(&heif(b"avif", &[]), &Limits::PHOTO), Err(Error::NoDecoder(Format::Avif)));
     assert_eq!(decode(b"nope", &Limits::PHOTO), Err(Error::UnknownFormat));
+
+    // Input byte and preview dimension limits are enforced across decode().
+    let tiny_bytes = Limits { max_input_bytes: 16, ..Limits::PHOTO };
+    assert_eq!(decode(SMALL_JPEG, &tiny_bytes), Err(Error::InputTooLarge));
+    let nef_file = nef(1);
+    assert_eq!(decode(&nef_file, &tiny_bytes), Err(Error::InputTooLarge));
+    let tiny_px = Limits { max_width: 32, max_height: 32, max_pixels: 1024, max_input_bytes: 1 << 20 };
+    assert_eq!(decode(&nef_file, &tiny_px), Err(Error::Image(sex_image::Error::TooLarge)));
 }

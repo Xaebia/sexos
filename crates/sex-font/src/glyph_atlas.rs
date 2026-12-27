@@ -10,7 +10,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -160,12 +159,185 @@ struct Shelf {
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     region: AtlasRegion,
-    /// Shelf index, or `usize::MAX` for zero-area entries (e.g. space).
+    /// Shelf index, or `NO_SHELF` for zero-area entries (e.g. space).
     shelf_idx: usize,
+    /// Monotonic timestamp (`>= 1` for live entries; `0` marks an empty slot).
     last_used: u64,
 }
 
 const NO_SHELF: usize = usize::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct AtlasSlot {
+    key: AtlasKey,
+    entry: Entry,
+}
+
+impl AtlasSlot {
+    const EMPTY: Self = Self {
+        key: AtlasKey::new(0, 0, 0, 0),
+        entry: Entry {
+            region: AtlasRegion::new(0, 0, 0, 0),
+            shelf_idx: NO_SHELF,
+            last_used: 0,
+        },
+    };
+
+    #[inline(always)]
+    const fn is_empty(&self) -> bool {
+        self.entry.last_used == 0
+    }
+}
+
+/// Safe, flat open-addressed power-of-2 map from [`AtlasKey`] to [`Entry`].
+/// Uses `entry.last_used == 0` as the empty sentinel and Knuth backward-shift
+/// deletion (zero tombstones, single-probe L1-friendly lookups).
+struct AtlasMap {
+    slots: Vec<AtlasSlot>,
+    len: usize,
+}
+
+impl AtlasMap {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_key(k: AtlasKey) -> usize {
+        let x = ((k.font_id as u64) << 32)
+            ^ ((k.px_size_q6 as u64) << 17)
+            ^ ((k.glyph_id as u64) << 3)
+            ^ (k.subpixel_bin as u64);
+        let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h ^ (h >> 32)) as usize
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill(AtlasSlot::EMPTY);
+        self.len = 0;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len().saturating_mul(2)).max(64);
+        let mut new_slots = vec![AtlasSlot::EMPTY; new_cap];
+        let mask = new_cap - 1;
+        for &slot in &self.slots {
+            if !slot.is_empty() {
+                let mut idx = Self::hash_key(slot.key) & mask;
+                while !new_slots[idx].is_empty() {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = slot;
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline]
+    fn get(&self, key: AtlasKey) -> Option<&Entry> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            let slot = &self.slots[idx];
+            if slot.is_empty() {
+                return None;
+            }
+            if slot.key == key {
+                return Some(&slot.entry);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: AtlasKey) -> Option<&mut Entry> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            if self.slots[idx].is_empty() {
+                return None;
+            }
+            if self.slots[idx].key == key {
+                return Some(&mut self.slots[idx].entry);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: AtlasKey, entry: Entry) {
+        debug_assert!(entry.last_used != 0);
+        if self.slots.is_empty() || (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.is_empty() {
+                *slot = AtlasSlot { key, entry };
+                self.len += 1;
+                return;
+            }
+            if slot.key == key {
+                slot.entry = entry;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn remove(&mut self, key: AtlasKey) -> Option<Entry> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            if self.slots[idx].is_empty() {
+                return None;
+            }
+            if self.slots[idx].key == key {
+                let removed = self.slots[idx].entry;
+                self.len -= 1;
+                let mut hole = idx;
+                let mut next = (hole + 1) & mask;
+                loop {
+                    let next_slot = self.slots[next];
+                    if next_slot.is_empty() {
+                        self.slots[hole] = AtlasSlot::EMPTY;
+                        return Some(removed);
+                    }
+                    let home = Self::hash_key(next_slot.key) & mask;
+                    if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
+                        self.slots[hole] = next_slot;
+                        hole = next;
+                    }
+                    next = (next + 1) & mask;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
 
 /// Contiguous 8-bit coverage texture atlas using 2D shelf packing and LRU eviction.
 pub struct GlyphAtlas {
@@ -175,7 +347,11 @@ pub struct GlyphAtlas {
     pixels: Vec<u8>,
     shelves: Vec<Shelf>,
     next_y: u32,
-    entries: BTreeMap<AtlasKey, Entry>,
+    entries: AtlasMap,
+    /// Reusable rasterization staging buffer for `get_or_insert_with` (zero per-miss alloc).
+    scratch: Vec<u8>,
+    /// Reusable key list for `evict_shelf` (zero per-eviction alloc).
+    evict_keys: Vec<AtlasKey>,
     dirty_rect: Option<AtlasRegion>,
     stamp: u64,
     hits: u64,
@@ -206,7 +382,9 @@ impl GlyphAtlas {
             pixels: vec![0u8; len],
             shelves: Vec::new(),
             next_y: 0,
-            entries: BTreeMap::new(),
+            entries: AtlasMap::new(),
+            scratch: Vec::new(),
+            evict_keys: Vec::new(),
             dirty_rect: None,
             stamp: 0,
             hits: 0,
@@ -266,13 +444,15 @@ impl GlyphAtlas {
     }
 
     /// Looks up `key` without modifying hit/miss counters or LRU recency.
+    #[inline]
     pub fn peek(&self, key: AtlasKey) -> Option<AtlasRegion> {
-        self.entries.get(&key).map(|e| e.region)
+        self.entries.get(key).map(|e| e.region)
     }
 
     /// Looks up `key`, updating hit/miss counters and touching LRU recency on hit.
+    #[inline]
     pub fn get(&mut self, key: AtlasKey) -> Option<AtlasRegion> {
-        if let Some(entry) = self.entries.get_mut(&key) {
+        if let Some(entry) = self.entries.get_mut(key) {
             self.hits = self.hits.saturating_add(1);
             self.stamp = self.stamp.saturating_add(1);
             entry.last_used = self.stamp;
@@ -336,7 +516,7 @@ impl GlyphAtlas {
         }
 
         // Fast path: key already exists with identical dimensions -> overwrite in place.
-        if let Some(existing) = self.entries.get_mut(&key) {
+        if let Some(existing) = self.entries.get_mut(key) {
             if existing.region.w == w && existing.region.h == h {
                 self.stamp = self.stamp.saturating_add(1);
                 existing.last_used = self.stamp;
@@ -347,7 +527,7 @@ impl GlyphAtlas {
                         shelf.last_used = self.stamp;
                     }
                 }
-                self.blit(region, bitmap);
+                Self::blit_into(&mut self.pixels, self.width, region, bitmap);
                 self.mark_dirty(region);
                 return Ok(region);
             }
@@ -357,7 +537,7 @@ impl GlyphAtlas {
         self.remove_existing_entry(key);
 
         let (shelf_idx, region) = self.allocate_region(w, h);
-        self.blit(region, bitmap);
+        Self::blit_into(&mut self.pixels, self.width, region, bitmap);
         self.mark_dirty(region);
 
         self.stamp = self.stamp.saturating_add(1);
@@ -377,6 +557,9 @@ impl GlyphAtlas {
 
     /// Cache-aside helper: returns the cached region on hit, or calls `rasterize`
     /// to fill an 8-bit coverage buffer of length `w * h` and inserts it on miss.
+    ///
+    /// Reuses an internal staging buffer so repeated misses incur zero heap
+    /// allocations once warmed up.
     pub fn get_or_insert_with<F>(
         &mut self,
         key: AtlasKey,
@@ -398,12 +581,44 @@ impl GlyphAtlas {
                 atlas_h: self.height,
             });
         }
-        let len = (w as usize).saturating_mul(h as usize);
-        let mut buf = vec![0u8; len];
-        if len > 0 {
-            rasterize(&mut buf);
+        if w == 0 || h == 0 {
+            self.stamp = self.stamp.saturating_add(1);
+            let region = AtlasRegion::new(0, 0, 0, 0);
+            self.entries.insert(
+                key,
+                Entry {
+                    region,
+                    shelf_idx: NO_SHELF,
+                    last_used: self.stamp,
+                },
+            );
+            return Ok(region);
         }
-        self.insert(key, w, h, &buf)
+
+        let len = (w as usize).saturating_mul(h as usize);
+        if self.scratch.len() < len {
+            self.scratch.resize(len, 0);
+        }
+        self.scratch[..len].fill(0);
+        rasterize(&mut self.scratch[..len]);
+
+        let (shelf_idx, region) = self.allocate_region(w, h);
+        Self::blit_into(&mut self.pixels, self.width, region, &self.scratch[..len]);
+        self.mark_dirty(region);
+
+        self.stamp = self.stamp.saturating_add(1);
+        self.shelves[shelf_idx].last_used = self.stamp;
+        self.shelves[shelf_idx].live_entries += 1;
+        self.used_pixels = self.used_pixels.saturating_add(region.area());
+        self.entries.insert(
+            key,
+            Entry {
+                region,
+                shelf_idx,
+                last_used: self.stamp,
+            },
+        );
+        Ok(region)
     }
 
     /// Copies the packed texels of `region` row-by-row into `dst`.
@@ -478,7 +693,7 @@ impl GlyphAtlas {
     }
 
     fn remove_existing_entry(&mut self, key: AtlasKey) {
-        if let Some(old) = self.entries.remove(&key) {
+        if let Some(old) = self.entries.remove(key) {
             self.used_pixels = self.used_pixels.saturating_sub(old.region.area());
             if old.shelf_idx != NO_SHELF {
                 if let Some(shelf) = self.shelves.get_mut(old.shelf_idx) {
@@ -498,14 +713,14 @@ impl GlyphAtlas {
         });
     }
 
-    fn blit(&mut self, region: AtlasRegion, bitmap: &[u8]) {
+    #[inline]
+    fn blit_into(pixels: &mut [u8], atlas_width: u32, region: AtlasRegion, bitmap: &[u8]) {
         let w = region.w as usize;
-        let stride = self.width as usize;
+        let stride = atlas_width as usize;
         for row in 0..region.h as usize {
             let dst_start = (region.y as usize + row) * stride + region.x as usize;
             let src_start = row * w;
-            self.pixels[dst_start..dst_start + w]
-                .copy_from_slice(&bitmap[src_start..src_start + w]);
+            pixels[dst_start..dst_start + w].copy_from_slice(&bitmap[src_start..src_start + w]);
         }
     }
 
@@ -621,14 +836,15 @@ impl GlyphAtlas {
     }
 
     fn evict_shelf(&mut self, shelf_idx: usize) {
-        let mut removed_keys = Vec::new();
-        for (&k, e) in &self.entries {
-            if e.shelf_idx == shelf_idx {
-                removed_keys.push(k);
+        self.evict_keys.clear();
+        for slot in &self.entries.slots {
+            if !slot.is_empty() && slot.entry.shelf_idx == shelf_idx {
+                self.evict_keys.push(slot.key);
             }
         }
-        for k in removed_keys {
-            if let Some(old) = self.entries.remove(&k) {
+        for i in 0..self.evict_keys.len() {
+            let k = self.evict_keys[i];
+            if let Some(old) = self.entries.remove(k) {
                 self.used_pixels = self.used_pixels.saturating_sub(old.region.area());
                 self.evictions = self.evictions.saturating_add(1);
             }
@@ -650,21 +866,29 @@ impl GlyphAtlas {
     fn repack_for_height(&mut self, reserve_h: u32) {
         self.repacks = self.repacks.saturating_add(1);
 
-        // Snapshot all resident entries with their pixel payloads.
-        let mut snapshots: Vec<(AtlasKey, Entry, Vec<u8>)> = Vec::with_capacity(self.entries.len());
+        // Snapshot all resident entries into a single contiguous pixel arena.
+        let mut snapshots: Vec<(AtlasKey, Entry, usize, usize)> =
+            Vec::with_capacity(self.entries.len());
+        let mut snapshot_pixels: Vec<u8> = Vec::with_capacity(self.used_pixels as usize);
         let mut zero_entries: Vec<(AtlasKey, Entry)> = Vec::new();
-        for (&key, &entry) in &self.entries {
-            if entry.region.is_empty() {
-                zero_entries.push((key, entry));
+        for &slot in &self.entries.slots {
+            if slot.is_empty() {
+                continue;
+            }
+            if slot.entry.region.is_empty() {
+                zero_entries.push((slot.key, slot.entry));
             } else {
-                let mut buf = vec![0u8; (entry.region.w as usize) * (entry.region.h as usize)];
-                self.copy_region(entry.region, &mut buf);
-                snapshots.push((key, entry, buf));
+                let r = slot.entry.region;
+                let byte_len = (r.w as usize) * (r.h as usize);
+                let offset = snapshot_pixels.len();
+                snapshot_pixels.resize(offset + byte_len, 0);
+                self.copy_region(r, &mut snapshot_pixels[offset..offset + byte_len]);
+                snapshots.push((slot.key, slot.entry, offset, byte_len));
             }
         }
 
-        // Keep the most recently used entries first.
-        snapshots.sort_by(|a, b| b.1.last_used.cmp(&a.1.last_used));
+        // Keep the most recently used entries first (deterministic tie-break on key).
+        snapshots.sort_by(|a, b| b.1.last_used.cmp(&a.1.last_used).then_with(|| a.0.cmp(&b.0)));
 
         let budget_h = self
             .height
@@ -684,7 +908,7 @@ impl GlyphAtlas {
         }
 
         // Re-pack hot entries into `[0 .. budget_h)`.
-        for (key, entry, buf) in snapshots {
+        for (key, entry, offset, byte_len) in snapshots {
             let w = entry.region.w;
             let h = entry.region.h;
             let max_shelf_h = h.saturating_add((h / 2).max(8));
@@ -712,7 +936,12 @@ impl GlyphAtlas {
             };
 
             if let Some((shelf_idx, region)) = placed {
-                self.blit(region, &buf);
+                Self::blit_into(
+                    &mut self.pixels,
+                    self.width,
+                    region,
+                    &snapshot_pixels[offset..offset + byte_len],
+                );
                 let shelf = &mut self.shelves[shelf_idx];
                 shelf.live_entries += 1;
                 if entry.last_used > shelf.last_used {

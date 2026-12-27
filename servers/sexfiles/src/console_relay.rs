@@ -265,7 +265,7 @@ fn desk_ask(id: usize, op: u64, r: w::Request, data: &mut [u8]) -> u64 {
 pub fn console_desk(r: w::Request, slot: u64) -> u64 {
     let Ok(view) = sex_pdx::memory_region_view(slot, 0, w::REGION_BYTES as u64, QUERY_VIEW | READ | WRITE) else { return w::reply(r.seq, w::IO, 0) };
     let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
-    let data = &mut region[w::PATH_BYTES..w::CACHE_AT];
+    let data = &mut region[w::PATH_BYTES..w::HISTORY_AT];
     let d = desk();
     match r.offset {
         c::DESK_NEXT => {

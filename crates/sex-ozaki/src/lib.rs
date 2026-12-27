@@ -16,6 +16,7 @@
 //! modular technique" (arXiv:2504.08009). The paper Gemini cited
 //! (arXiv:2609.37693) is unverified.
 #![no_std]
+#![forbid(unsafe_code)]
 
 mod error;
 pub use error::Error;
@@ -323,6 +324,25 @@ impl U256 {
         }
     }
 
+    /// Fused `self + rhs * factor` without an intermediate `U256` temporary.
+    /// Exact in `u128`: `(2^64-1) + (2^64-1)^2 + (2^64-1) = 2^128 - 1 = u128::MAX`.
+    #[inline]
+    fn checked_add_mul_u64(self, rhs: Self, factor: u64) -> Option<Self> {
+        let f = factor as u128;
+        let mut out = [0u64; 4];
+        let mut carry: u128 = 0;
+        for i in 0..4 {
+            let sum = (self.limbs[i] as u128) + (rhs.limbs[i] as u128) * f + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        if carry != 0 {
+            None
+        } else {
+            Some(Self { limbs: out })
+        }
+    }
+
     pub fn div_rem_u64(self, d: u64) -> (Self, u64) {
         let d128 = d as u128;
         let mut q = [0u64; 4];
@@ -333,6 +353,30 @@ impl U256 {
             rem = cur % d128;
         }
         (Self { limbs: q }, rem as u64)
+    }
+
+    /// Exact zero-division remainder `self % entry.m` for any `m in 2..=255`.
+    #[inline]
+    fn rem_u8_entry(self, entry: &ModU8) -> u64 {
+        let p64 = entry.pow64_mod as u32;
+        let mut rem = if self.limbs[3] != 0 {
+            let r = rem_u64_entry(self.limbs[3], entry);
+            let r = rem_u32_entry(r * p64 + rem_u64_entry(self.limbs[2], entry), entry);
+            let r = rem_u32_entry(r * p64 + rem_u64_entry(self.limbs[1], entry), entry);
+            rem_u32_entry(r * p64 + rem_u64_entry(self.limbs[0], entry), entry)
+        } else if self.limbs[2] != 0 {
+            let r = rem_u64_entry(self.limbs[2], entry);
+            let r = rem_u32_entry(r * p64 + rem_u64_entry(self.limbs[1], entry), entry);
+            rem_u32_entry(r * p64 + rem_u64_entry(self.limbs[0], entry), entry)
+        } else if self.limbs[1] != 0 {
+            let r = rem_u64_entry(self.limbs[1], entry);
+            rem_u32_entry(r * p64 + rem_u64_entry(self.limbs[0], entry), entry)
+        } else {
+            rem_u64_entry(self.limbs[0], entry)
+        };
+        // Defensive clamp-free guarantee: rem is already in 0..entry.m.
+        let _ = &mut rem;
+        rem as u64
     }
 
     fn shl1(self) -> Option<Self> {
@@ -953,6 +997,170 @@ fn exact_coprime_subset(
 }
 
 // ---------------------------------------------------------------------------
+// Zero-Division Const Barrett Table (`MOD_U8_TABLE`) for Moduli `2..=255`
+// ---------------------------------------------------------------------------
+
+/// 16-byte precomputed zero-division reduction constants for a single `u8` modulus.
+///
+/// Exactness proofs (for every `m in 2..=255`):
+/// - `magic32 = floor(2^32 / m)`: write `magic32 * m = 2^32 - d` with `0 <= d < m`.
+///   For any `x <= 2^32 + 253`, `x * magic32 <= (2^32 + 253) * 2^31 < 2^64` and
+///   `0 <= x * d < m * 2^32`, so `q = (x * magic32) >> 32` satisfies
+///   `floor(x / m) - 1 <= q <= floor(x / m)`. Thus `r = x - q * m` lies in `0..2*m`
+///   and a single conditional subtraction `if r >= m { r -= m }` yields exact `x % m`.
+/// - `magic64 = floor(2^64 / m)`: identically, for any `x: u64`,
+///   `q = ((x as u128 * magic64 as u128) >> 64) as u64` satisfies
+///   `floor(x / m) - 1 <= q <= floor(x / m)`, so one conditional subtract yields exact `x % m`.
+/// - `bias_off = (m - (2^31 % m)) % m`: `bias = 2^31 + bias_off` is divisible by `m` and
+///   maps every `val: i32` to `x = (val as i64 + bias as i64) as u64 in 0..=2^32 + m - 2`.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct ModU8 {
+    magic64: u64,
+    magic32: u32,
+    m: u8,
+    half: u8,
+    pow64_mod: u8,
+    bias_off: u8,
+}
+
+const fn build_mod_u8_table() -> [ModU8; 256] {
+    let mut table = [ModU8 {
+        magic64: 0,
+        magic32: 0,
+        m: 0,
+        half: 0,
+        pow64_mod: 0,
+        bias_off: 0,
+    }; 256];
+    let mut m = 2usize;
+    while m < 256 {
+        let m64 = m as u64;
+        let m128 = m as u128;
+        let magic32 = ((1u64 << 32) / m64) as u32;
+        let magic64 = ((1u128 << 64) / m128) as u64;
+        let pow64_mod = ((1u128 << 64) % m128) as u8;
+        let rem_2p31 = ((1u64 << 31) % m64) as u8;
+        let bias_off = if rem_2p31 == 0 {
+            0
+        } else {
+            (m as u8) - rem_2p31
+        };
+        table[m] = ModU8 {
+            magic64,
+            magic32,
+            m: m as u8,
+            half: (m / 2) as u8,
+            pow64_mod,
+            bias_off,
+        };
+        m += 1;
+    }
+    table
+}
+
+static MOD_U8_TABLE: [ModU8; 256] = build_mod_u8_table();
+
+/// Exact zero-division `x % entry.m` for any `x: u32` and `entry.m in 2..=255`.
+#[inline(always)]
+fn rem_u32_entry(x: u32, entry: &ModU8) -> u32 {
+    let m = entry.m as u32;
+    let q = (((x as u64) * (entry.magic32 as u64)) >> 32) as u32;
+    let mut r = x.wrapping_sub(q.wrapping_mul(m));
+    if r >= m {
+        r -= m;
+    }
+    r
+}
+
+/// Exact zero-division `x % entry.m` for any `x: u64` and `entry.m in 2..=255`.
+#[inline(always)]
+fn rem_u64_entry(x: u64, entry: &ModU8) -> u32 {
+    let m = entry.m as u64;
+    let q = (((x as u128) * (entry.magic64 as u128)) >> 64) as u64;
+    let mut r = (x.wrapping_sub(q.wrapping_mul(m))) as u32;
+    let m32 = entry.m as u32;
+    if r >= m32 {
+        r -= m32;
+    }
+    r
+}
+
+/// Exact zero-division `val.rem_euclid(entry.m as i32)` for any `val: i32` and `entry.m in 2..=255`.
+#[inline(always)]
+fn rem_euclid_i32_entry(val: i32, entry: &ModU8) -> u32 {
+    let bias = 0x8000_0000i64 + (entry.bias_off as i64);
+    let x = ((val as i64) + bias) as u64;
+    let m = entry.m as u32;
+    let q = ((x * (entry.magic32 as u64)) >> 32) as u32;
+    let mut r = (x as u32).wrapping_sub(q.wrapping_mul(m));
+    if r >= m {
+        r -= m;
+    }
+    r
+}
+
+/// Exact zero-division centered residue for any `val: i32` and `entry.m in 2..=255`.
+#[inline(always)]
+fn center_mod_i8_entry(val: i32, entry: &ModU8) -> i8 {
+    let mut r = rem_euclid_i32_entry(val, entry);
+    if r > entry.half as u32 {
+        r = r.wrapping_sub(entry.m as u32);
+    }
+    r as i8
+}
+
+/// Exact zero-division centered residue from pre-split `|val| = (hi << 64) | lo` and sign.
+#[inline(always)]
+fn center_mod_u64_signed_entry(lo: u64, is_neg: bool, entry: &ModU8) -> i8 {
+    let r_mag = rem_u64_entry(lo, entry);
+    let m = entry.m as u32;
+    let mut r = if is_neg && r_mag != 0 {
+        m - r_mag
+    } else {
+        r_mag
+    };
+    if r > entry.half as u32 {
+        r = r.wrapping_sub(m);
+    }
+    r as i8
+}
+
+/// Exact zero-division centered residue for any `val: i128` and `entry.m in 2..=255`.
+#[inline(always)]
+fn center_mod_i128_entry(val: i128, entry: &ModU8) -> i8 {
+    let mag = val.unsigned_abs();
+    let hi = (mag >> 64) as u64;
+    let lo = mag as u64;
+    let r_mag = if hi == 0 {
+        rem_u64_entry(lo, entry)
+    } else {
+        let r_hi = rem_u64_entry(hi, entry);
+        let r_lo = rem_u64_entry(lo, entry);
+        rem_u32_entry(r_hi * (entry.pow64_mod as u32) + r_lo, entry)
+    };
+    let m = entry.m as u32;
+    let mut r = if val < 0 && r_mag != 0 {
+        m - r_mag
+    } else {
+        r_mag
+    };
+    if r > entry.half as u32 {
+        r = r.wrapping_sub(m);
+    }
+    r as i8
+}
+
+/// Branchless Euclidean remainder `(r as i32).rem_euclid(m as i32)` when `m >= 128`.
+/// Since `-128 <= r <= 127` and `m >= 128`, `r < 0` implies `0 <= r + m < m`.
+#[inline(always)]
+fn i8_rem_euclid_ge128(r: i8, m: u8) -> u64 {
+    let ri = r as i32;
+    let mask = ri >> 31;
+    (ri + ((m as i32) & mask)) as u64
+}
+
+// ---------------------------------------------------------------------------
 // Pure-Integer IEEE-754 f64 Scaling, Residue Encoding, & IMMA Modular GEMM
 // ---------------------------------------------------------------------------
 
@@ -960,24 +1168,27 @@ fn exact_coprime_subset(
 /// with `|r| <= floor(modulus / 2)`.
 #[inline]
 pub fn center_mod_i8(val: i32, modulus: u8) -> i8 {
-    let m = modulus as i32;
-    let mut r = val.rem_euclid(m);
-    if r > m / 2 {
-        r -= m;
+    if modulus <= 1 {
+        if modulus == 1 {
+            return 0;
+        }
+        // Preserve identical divide-by-zero panic semantics for modulus == 0.
+        return val.rem_euclid(0) as i8;
     }
-    r as i8
+    center_mod_i8_entry(val, &MOD_U8_TABLE[modulus as usize])
 }
 
 /// Reduce a signed `i128` into symmetric centered INT8 residue `r in [-127, 127]`
 /// with `|r| <= floor(modulus / 2)`.
 #[inline]
 pub fn center_mod_i128(val: i128, modulus: u8) -> i8 {
-    let m = modulus as i128;
-    let mut r = val.rem_euclid(m);
-    if r > m / 2 {
-        r -= m;
+    if modulus <= 1 {
+        if modulus == 1 {
+            return 0;
+        }
+        return val.rem_euclid(0) as i8;
     }
-    r as i8
+    center_mod_i128_entry(val, &MOD_U8_TABLE[modulus as usize])
 }
 
 #[derive(Clone, Copy)]
@@ -1226,10 +1437,10 @@ pub fn encode_i128_slices(
     }
     let n_elem = values.len();
     for s in 0..active_slices {
-        let m = schedule.moduli[s];
+        let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
         let dst = &mut out_slices[s * n_elem..(s + 1) * n_elem];
         for (idx, &v) in values.iter().enumerate() {
-            dst[idx] = center_mod_i128(v, m);
+            dst[idx] = center_mod_i128_entry(v, entry);
         }
     }
     Ok(())
@@ -1267,11 +1478,24 @@ pub fn encode_f64_row_scaled_slices(
 
     for i in 0..m {
         let sh = row_shifts[i];
+        let row_base = i * k;
         for t in 0..k {
-            let idx = i * k + t;
+            let idx = row_base + t;
             let scaled = f64_to_scaled_i128(a[idx], sh)?;
-            for s in 0..active_slices {
-                slices_out[s * elems + idx] = center_mod_i128(scaled, schedule.moduli[s]);
+            let mag = scaled.unsigned_abs();
+            let hi = (mag >> 64) as u64;
+            let lo = mag as u64;
+            let is_neg = scaled < 0;
+            if hi == 0 {
+                for s in 0..active_slices {
+                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                    slices_out[s * elems + idx] = center_mod_u64_signed_entry(lo, is_neg, entry);
+                }
+            } else {
+                for s in 0..active_slices {
+                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                    slices_out[s * elems + idx] = center_mod_i128_entry(scaled, entry);
+                }
             }
         }
     }
@@ -1309,11 +1533,24 @@ pub fn encode_f64_col_scaled_slices(
     }
 
     for t in 0..k {
+        let row_base = t * n;
         for j in 0..n {
-            let idx = t * n + j;
+            let idx = row_base + j;
             let scaled = f64_to_scaled_i128(b[idx], col_shifts[j])?;
-            for s in 0..active_slices {
-                slices_out[s * elems + idx] = center_mod_i128(scaled, schedule.moduli[s]);
+            let mag = scaled.unsigned_abs();
+            let hi = (mag >> 64) as u64;
+            let lo = mag as u64;
+            let is_neg = scaled < 0;
+            if hi == 0 {
+                for s in 0..active_slices {
+                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                    slices_out[s * elems + idx] = center_mod_u64_signed_entry(lo, is_neg, entry);
+                }
+            } else {
+                for s in 0..active_slices {
+                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                    slices_out[s * elems + idx] = center_mod_i128_entry(scaled, entry);
+                }
             }
         }
     }
@@ -1340,8 +1577,465 @@ pub fn encode_f64_global_scaled_slices(
     }
     for (idx, &v) in mat.iter().enumerate() {
         let scaled = f64_to_scaled_i128(v, global_shift)?;
-        for s in 0..active_slices {
-            slices_out[s * elems + idx] = center_mod_i128(scaled, schedule.moduli[s]);
+        let mag = scaled.unsigned_abs();
+        let hi = (mag >> 64) as u64;
+        let lo = mag as u64;
+        let is_neg = scaled < 0;
+        if hi == 0 {
+            for s in 0..active_slices {
+                let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                slices_out[s * elems + idx] = center_mod_u64_signed_entry(lo, is_neg, entry);
+            }
+        } else {
+            for s in 0..active_slices {
+                let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                slices_out[s * elems + idx] = center_mod_i128_entry(scaled, entry);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Cache-Blocked Packed-B SDOT-Autovectorizable INT8 Modular GEMM Kernel
+// ---------------------------------------------------------------------------
+
+const GEMM_MC: usize = 64;
+const GEMM_NC: usize = 16;
+const GEMM_KC: usize = 256;
+
+/// Maximum inner dimension `k` where the sum of `k` arbitrary `i8 * i8` products
+/// (`|prod| <= 128 * 128 = 16_384`) cannot overflow `i32` in any accumulation order.
+const SAFE_ANY_I8_K: usize = (i32::MAX as usize) / (128 * 128);
+
+/// Pack `B[kb..kb+k_len, jb..jb+n_len]` transposed into `b_pack[0..n_pad][0..k_len]`,
+/// zero-padding `n_len..n_pad` (next multiple of 4) so all micro-kernels process full 4-col groups.
+fn pack_b_panel(
+    b: &[i8],
+    n: usize,
+    kb: usize,
+    k_len: usize,
+    jb: usize,
+    n_len: usize,
+    b_pack: &mut [[i8; GEMM_KC]; GEMM_NC],
+) {
+    let n_pad = (n_len + 3) & !3;
+
+    if n_len == GEMM_NC {
+        for t in 0..k_len {
+            let src: &[i8; GEMM_NC] = b[(kb + t) * n + jb..(kb + t) * n + jb + GEMM_NC]
+                .try_into()
+                .unwrap();
+            b_pack[0][t] = src[0];
+            b_pack[1][t] = src[1];
+            b_pack[2][t] = src[2];
+            b_pack[3][t] = src[3];
+            b_pack[4][t] = src[4];
+            b_pack[5][t] = src[5];
+            b_pack[6][t] = src[6];
+            b_pack[7][t] = src[7];
+            b_pack[8][t] = src[8];
+            b_pack[9][t] = src[9];
+            b_pack[10][t] = src[10];
+            b_pack[11][t] = src[11];
+            b_pack[12][t] = src[12];
+            b_pack[13][t] = src[13];
+            b_pack[14][t] = src[14];
+            b_pack[15][t] = src[15];
+        }
+    } else {
+        for t in 0..k_len {
+            let src = &b[(kb + t) * n + jb..(kb + t) * n + jb + n_len];
+            for jc in 0..n_len {
+                b_pack[jc][t] = src[jc];
+            }
+        }
+        for jc in n_len..n_pad {
+            b_pack[jc][..k_len].fill(0);
+        }
+    }
+}
+
+/// `4x4` SDOT-autovectorizable dot-product micro-kernel: computes 4 contiguous rows of `A`
+/// against 4 contiguous packed columns of `B` over `len` elements.
+///
+/// The clean equal-length `0..len` wrapping-add reduction lowers on AArch64 (`+dotprod`)
+/// directly into 8×`ldr q` + 16×`sdot.4s` per 16-byte K-step with zero register spills.
+#[inline]
+fn dot_4x4(
+    a0: &[i8],
+    a1: &[i8],
+    a2: &[i8],
+    a3: &[i8],
+    b4: &[[i8; GEMM_KC]; 4],
+    len: usize,
+) -> [[i32; 4]; 4] {
+    let a0 = &a0[..len];
+    let a1 = &a1[..len];
+    let a2 = &a2[..len];
+    let a3 = &a3[..len];
+    let b0 = &b4[0][..len];
+    let b1 = &b4[1][..len];
+    let b2 = &b4[2][..len];
+    let b3 = &b4[3][..len];
+
+    let (mut c00, mut c01, mut c02, mut c03) = (0i32, 0i32, 0i32, 0i32);
+    let (mut c10, mut c11, mut c12, mut c13) = (0i32, 0i32, 0i32, 0i32);
+    let (mut c20, mut c21, mut c22, mut c23) = (0i32, 0i32, 0i32, 0i32);
+    let (mut c30, mut c31, mut c32, mut c33) = (0i32, 0i32, 0i32, 0i32);
+
+    for t in 0..len {
+        let x0 = a0[t] as i32;
+        let x1 = a1[t] as i32;
+        let x2 = a2[t] as i32;
+        let x3 = a3[t] as i32;
+        let y0 = b0[t] as i32;
+        let y1 = b1[t] as i32;
+        let y2 = b2[t] as i32;
+        let y3 = b3[t] as i32;
+
+        c00 = c00.wrapping_add(x0 * y0);
+        c01 = c01.wrapping_add(x0 * y1);
+        c02 = c02.wrapping_add(x0 * y2);
+        c03 = c03.wrapping_add(x0 * y3);
+
+        c10 = c10.wrapping_add(x1 * y0);
+        c11 = c11.wrapping_add(x1 * y1);
+        c12 = c12.wrapping_add(x1 * y2);
+        c13 = c13.wrapping_add(x1 * y3);
+
+        c20 = c20.wrapping_add(x2 * y0);
+        c21 = c21.wrapping_add(x2 * y1);
+        c22 = c22.wrapping_add(x2 * y2);
+        c23 = c23.wrapping_add(x2 * y3);
+
+        c30 = c30.wrapping_add(x3 * y0);
+        c31 = c31.wrapping_add(x3 * y1);
+        c32 = c32.wrapping_add(x3 * y2);
+        c33 = c33.wrapping_add(x3 * y3);
+    }
+
+    [
+        [c00, c01, c02, c03],
+        [c10, c11, c12, c13],
+        [c20, c21, c22, c23],
+        [c30, c31, c32, c33],
+    ]
+}
+
+/// `2x4` SDOT-autovectorizable dot-product micro-kernel for `m % 4` row tails.
+#[inline]
+fn dot_2x4(
+    a0: &[i8],
+    a1: &[i8],
+    b4: &[[i8; GEMM_KC]; 4],
+    len: usize,
+) -> [[i32; 4]; 2] {
+    let a0 = &a0[..len];
+    let a1 = &a1[..len];
+    let b0 = &b4[0][..len];
+    let b1 = &b4[1][..len];
+    let b2 = &b4[2][..len];
+    let b3 = &b4[3][..len];
+
+    let (mut c00, mut c01, mut c02, mut c03) = (0i32, 0i32, 0i32, 0i32);
+    let (mut c10, mut c11, mut c12, mut c13) = (0i32, 0i32, 0i32, 0i32);
+
+    for t in 0..len {
+        let x0 = a0[t] as i32;
+        let x1 = a1[t] as i32;
+        let y0 = b0[t] as i32;
+        let y1 = b1[t] as i32;
+        let y2 = b2[t] as i32;
+        let y3 = b3[t] as i32;
+
+        c00 = c00.wrapping_add(x0 * y0);
+        c01 = c01.wrapping_add(x0 * y1);
+        c02 = c02.wrapping_add(x0 * y2);
+        c03 = c03.wrapping_add(x0 * y3);
+
+        c10 = c10.wrapping_add(x1 * y0);
+        c11 = c11.wrapping_add(x1 * y1);
+        c12 = c12.wrapping_add(x1 * y2);
+        c13 = c13.wrapping_add(x1 * y3);
+    }
+
+    [[c00, c01, c02, c03], [c10, c11, c12, c13]]
+}
+
+/// `1x4` SDOT-autovectorizable dot-product micro-kernel for odd `m % 2` row tail.
+#[inline]
+fn dot_1x4(a0: &[i8], b4: &[[i8; GEMM_KC]; 4], len: usize) -> [i32; 4] {
+    let a0 = &a0[..len];
+    let b0 = &b4[0][..len];
+    let b1 = &b4[1][..len];
+    let b2 = &b4[2][..len];
+    let b3 = &b4[3][..len];
+
+    let (mut c00, mut c01, mut c02, mut c03) = (0i32, 0i32, 0i32, 0i32);
+
+    for t in 0..len {
+        let x0 = a0[t] as i32;
+        let y0 = b0[t] as i32;
+        let y1 = b1[t] as i32;
+        let y2 = b2[t] as i32;
+        let y3 = b3[t] as i32;
+
+        c00 = c00.wrapping_add(x0 * y0);
+        c01 = c01.wrapping_add(x0 * y1);
+        c02 = c02.wrapping_add(x0 * y2);
+        c03 = c03.wrapping_add(x0 * y3);
+    }
+
+    [c00, c01, c02, c03]
+}
+
+/// Fast path when `k <= GEMM_KC`: packs each `B` panel once across all `m` rows and
+/// reduces micro-kernel accumulators directly to `c_out` without an intermediate `c_acc` tile.
+#[inline(never)]
+fn int8_mod_gemm_slice_single_k(
+    entry: &ModU8,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[i8],
+    b: &[i8],
+    c_out: &mut [i8],
+) {
+    let mut b_pack = [[0i8; GEMM_KC]; GEMM_NC];
+
+    let mut jb = 0usize;
+    while jb < n {
+        let n_len = (n - jb).min(GEMM_NC);
+        let n_pad = (n_len + 3) & !3;
+        pack_b_panel(b, n, 0, k, jb, n_len, &mut b_pack);
+
+        let mut i = 0usize;
+        while i + 4 <= m {
+            let a0 = &a[i * k..(i + 1) * k];
+            let a1 = &a[(i + 1) * k..(i + 2) * k];
+            let a2 = &a[(i + 2) * k..(i + 3) * k];
+            let a3 = &a[(i + 3) * k..(i + 4) * k];
+
+            let mut jc = 0usize;
+            while jc < n_pad {
+                let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
+                let acc = dot_4x4(a0, a1, a2, a3, b4, k);
+                let col_base = jb + jc;
+                if jc + 4 <= n_len {
+                    for r in 0..4 {
+                        let dst = &mut c_out[(i + r) * n + col_base..(i + r) * n + col_base + 4];
+                        dst[0] = center_mod_i8_entry(acc[r][0], entry);
+                        dst[1] = center_mod_i8_entry(acc[r][1], entry);
+                        dst[2] = center_mod_i8_entry(acc[r][2], entry);
+                        dst[3] = center_mod_i8_entry(acc[r][3], entry);
+                    }
+                } else {
+                    let cols = n_len - jc;
+                    for r in 0..4 {
+                        let dst = &mut c_out[(i + r) * n + col_base..(i + r) * n + col_base + cols];
+                        for c in 0..cols {
+                            dst[c] = center_mod_i8_entry(acc[r][c], entry);
+                        }
+                    }
+                }
+                jc += 4;
+            }
+            i += 4;
+        }
+
+        if i + 2 <= m {
+            let a0 = &a[i * k..(i + 1) * k];
+            let a1 = &a[(i + 1) * k..(i + 2) * k];
+
+            let mut jc = 0usize;
+            while jc < n_pad {
+                let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
+                let acc = dot_2x4(a0, a1, b4, k);
+                let cols = (n_len - jc).min(4);
+                let col_base = jb + jc;
+                for r in 0..2 {
+                    let dst = &mut c_out[(i + r) * n + col_base..(i + r) * n + col_base + cols];
+                    for c in 0..cols {
+                        dst[c] = center_mod_i8_entry(acc[r][c], entry);
+                    }
+                }
+                jc += 4;
+            }
+            i += 2;
+        }
+
+        if i < m {
+            let a0 = &a[i * k..(i + 1) * k];
+
+            let mut jc = 0usize;
+            while jc < n_pad {
+                let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
+                let acc = dot_1x4(a0, b4, k);
+                let cols = (n_len - jc).min(4);
+                let col_base = jb + jc;
+                let dst = &mut c_out[i * n + col_base..i * n + col_base + cols];
+                for c in 0..cols {
+                    dst[c] = center_mod_i8_entry(acc[c], entry);
+                }
+                jc += 4;
+            }
+        }
+
+        jb += GEMM_NC;
+    }
+}
+
+/// Cache-blocked `MC=64, NC=16, KC=256` kernel for `k > GEMM_KC` using 8 KiB stack tiles.
+#[inline(never)]
+fn int8_mod_gemm_slice_multi_k(
+    entry: &ModU8,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[i8],
+    b: &[i8],
+    c_out: &mut [i8],
+) {
+    let mut b_pack = [[0i8; GEMM_KC]; GEMM_NC];
+    let mut c_acc = [[0i32; GEMM_NC]; GEMM_MC];
+
+    let mut ib = 0usize;
+    while ib < m {
+        let m_len = (m - ib).min(GEMM_MC);
+
+        let mut jb = 0usize;
+        while jb < n {
+            let n_len = (n - jb).min(GEMM_NC);
+            let n_pad = (n_len + 3) & !3;
+
+            for row in &mut c_acc[..m_len] {
+                row[..n_pad].fill(0);
+            }
+
+            let mut kb = 0usize;
+            while kb < k {
+                let k_len = (k - kb).min(GEMM_KC);
+                pack_b_panel(b, n, kb, k_len, jb, n_len, &mut b_pack);
+
+                let mut ir = 0usize;
+                while ir + 4 <= m_len {
+                    let row_i = ib + ir;
+                    let a0 = &a[row_i * k + kb..row_i * k + kb + k_len];
+                    let a1 = &a[(row_i + 1) * k + kb..(row_i + 1) * k + kb + k_len];
+                    let a2 = &a[(row_i + 2) * k + kb..(row_i + 2) * k + kb + k_len];
+                    let a3 = &a[(row_i + 3) * k + kb..(row_i + 3) * k + kb + k_len];
+
+                    let mut jc = 0usize;
+                    while jc < n_pad {
+                        let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
+                        let d = dot_4x4(a0, a1, a2, a3, b4, k_len);
+                        for r in 0..4 {
+                            let acc_row = &mut c_acc[ir + r][jc..jc + 4];
+                            acc_row[0] = acc_row[0].wrapping_add(d[r][0]);
+                            acc_row[1] = acc_row[1].wrapping_add(d[r][1]);
+                            acc_row[2] = acc_row[2].wrapping_add(d[r][2]);
+                            acc_row[3] = acc_row[3].wrapping_add(d[r][3]);
+                        }
+                        jc += 4;
+                    }
+                    ir += 4;
+                }
+
+                if ir + 2 <= m_len {
+                    let row_i = ib + ir;
+                    let a0 = &a[row_i * k + kb..row_i * k + kb + k_len];
+                    let a1 = &a[(row_i + 1) * k + kb..(row_i + 1) * k + kb + k_len];
+
+                    let mut jc = 0usize;
+                    while jc < n_pad {
+                        let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
+                        let d = dot_2x4(a0, a1, b4, k_len);
+                        for r in 0..2 {
+                            let acc_row = &mut c_acc[ir + r][jc..jc + 4];
+                            acc_row[0] = acc_row[0].wrapping_add(d[r][0]);
+                            acc_row[1] = acc_row[1].wrapping_add(d[r][1]);
+                            acc_row[2] = acc_row[2].wrapping_add(d[r][2]);
+                            acc_row[3] = acc_row[3].wrapping_add(d[r][3]);
+                        }
+                        jc += 4;
+                    }
+                    ir += 2;
+                }
+
+                if ir < m_len {
+                    let row_i = ib + ir;
+                    let a0 = &a[row_i * k + kb..row_i * k + kb + k_len];
+
+                    let mut jc = 0usize;
+                    while jc < n_pad {
+                        let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
+                        let d = dot_1x4(a0, b4, k_len);
+                        let acc_row = &mut c_acc[ir][jc..jc + 4];
+                        acc_row[0] = acc_row[0].wrapping_add(d[0]);
+                        acc_row[1] = acc_row[1].wrapping_add(d[1]);
+                        acc_row[2] = acc_row[2].wrapping_add(d[2]);
+                        acc_row[3] = acc_row[3].wrapping_add(d[3]);
+                        jc += 4;
+                    }
+                }
+
+                kb += GEMM_KC;
+            }
+
+            // Epilogue: zero-division Barrett centered reduction into output slice.
+            for ir in 0..m_len {
+                let dst = &mut c_out[(ib + ir) * n + jb..(ib + ir) * n + jb + n_len];
+                let src = &c_acc[ir][..n_len];
+                for jc in 0..n_len {
+                    dst[jc] = center_mod_i8_entry(src[jc], entry);
+                }
+            }
+
+            jb += GEMM_NC;
+        }
+
+        ib += GEMM_MC;
+    }
+}
+
+#[inline]
+fn max_unsigned_abs(slice: &[i8]) -> u8 {
+    let mut best = 0u8;
+    for &v in slice {
+        let a = v.unsigned_abs();
+        if a > best {
+            best = a;
+        }
+    }
+    best
+}
+
+/// Exact left-to-right `checked_add` scalar fallback for `k > SAFE_ANY_I8_K` when
+/// unreduced inputs could theoretically overflow `i32`.
+#[cold]
+#[inline(never)]
+fn int8_mod_gemm_slice_checked_scalar(
+    entry: &ModU8,
+    m: usize,
+    n: usize,
+    k: usize,
+    a_slice: &[i8],
+    b_slice: &[i8],
+    c_slice_out: &mut [i8],
+) -> Result<(), Error> {
+    for i in 0..m {
+        let a_row = &a_slice[i * k..(i + 1) * k];
+        let c_row = &mut c_slice_out[i * n..(i + 1) * n];
+        for j in 0..n {
+            let mut acc: i32 = 0;
+            for t in 0..k {
+                let prod = (a_row[t] as i32) * (b_slice[t * n + j] as i32);
+                acc = acc
+                    .checked_add(prod)
+                    .ok_or(Error::Invalid("ozaki_rns: i32 accumulator overflow"))?;
+            }
+            c_row[j] = center_mod_i8_entry(acc, entry);
         }
     }
     Ok(())
@@ -1378,18 +2072,35 @@ pub fn int8_mod_gemm_slice(
     if c_slice_out.len() < c_need {
         return Err(Error::BufferTooSmall { need: c_need, have: c_slice_out.len() });
     }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        c_slice_out[..c_need].fill(0);
+        return Ok(());
+    }
 
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc: i32 = 0;
-            for t in 0..k {
-                let prod = (a_slice[i * k + t] as i32) * (b_slice[t * n + j] as i32);
-                acc = acc
-                    .checked_add(prod)
-                    .ok_or(Error::Invalid("ozaki_rns: i32 accumulator overflow"))?;
-            }
-            c_slice_out[i * n + j] = center_mod_i8(acc, modulus);
-        }
+    let entry = &MOD_U8_TABLE[modulus as usize];
+    let a_used = &a_slice[..a_need];
+    let b_used = &b_slice[..b_need];
+    let c_used = &mut c_slice_out[..c_need];
+
+    let overflow_free = if k <= SAFE_ANY_I8_K {
+        true
+    } else {
+        let max_a = max_unsigned_abs(a_used) as u128;
+        let max_b = max_unsigned_abs(b_used) as u128;
+        (k as u128) * max_a * max_b <= i32::MAX as u128
+    };
+
+    if !overflow_free {
+        return int8_mod_gemm_slice_checked_scalar(entry, m, n, k, a_used, b_used, c_used);
+    }
+
+    if k <= GEMM_KC {
+        int8_mod_gemm_slice_single_k(entry, m, n, k, a_used, b_used, c_used);
+    } else {
+        int8_mod_gemm_slice_multi_k(entry, m, n, k, a_used, b_used, c_used);
     }
     Ok(())
 }
@@ -1483,46 +2194,81 @@ fn garner_reconstruct_centered(
     }
 
     let fast_prefix = skip_a.is_none() && skip_b.is_none();
-    let mut x = U256::ZERO;
-    let mut prod = U256::ONE;
-    let mut first = true;
-
-    for i in 0..count {
-        if Some(i) == skip_a || Some(i) == skip_b {
-            continue;
-        }
-        let m = schedule.moduli[i];
-        let r = (residues[i] as i32).rem_euclid(m as i32) as u64;
-        if first {
-            x = U256::from_u64(r);
-            prod = U256::from_u64(m as u64);
-            first = false;
+    let (x, prod) = if fast_prefix {
+        let m0 = schedule.moduli[0];
+        let r0 = if m0 >= 128 {
+            i8_rem_euclid_ge128(residues[0], m0)
         } else {
-            let x_mod = x.div_rem_u64(m as u64).1;
-            let inv = if fast_prefix {
-                schedule.garner_inv[i] as u64
+            rem_euclid_i32_entry(residues[0] as i32, &MOD_U8_TABLE[m0 as usize]) as u64
+        };
+        let mut x = U256::from_u64(r0);
+        for i in 1..count {
+            let m = schedule.moduli[i];
+            let entry = &MOD_U8_TABLE[m as usize];
+            let r = if m >= 128 {
+                i8_rem_euclid_ge128(residues[i], m)
             } else {
-                let prod_mod = prod.div_rem_u64(m as u64).1;
-                mod_inverse_i128(prod_mod as i128, m as i128)? as u64
+                rem_euclid_i32_entry(residues[i] as i32, entry) as u64
             };
+            let x_mod = x.rem_u8_entry(entry);
             let m64 = m as u64;
-            let diff = (r + m64 - x_mod) % m64;
-            let v = (diff * inv) % m64;
-            let term = prod
-                .checked_mul_u64(v)
-                .ok_or(Error::Invalid("ozaki_rns: Garner accumulation overflow"))?;
-            x = x
-                .checked_add(term)
-                .ok_or(Error::Invalid("ozaki_rns: Garner sum overflow"))?;
-            prod = prod
-                .checked_mul_u64(m64)
-                .ok_or(Error::Invalid("ozaki_rns: modulus product overflow"))?;
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            if diff != 0 {
+                let inv = schedule.garner_inv[i] as u64;
+                let v = rem_u32_entry((diff * inv) as u32, entry) as u64;
+                if v != 0 {
+                    x = x
+                        .checked_add_mul_u64(schedule.prefix_products[i - 1], v)
+                        .ok_or(Error::Invalid("ozaki_rns: Garner sum overflow"))?;
+                }
+            }
         }
-    }
+        (x, schedule.prefix_products[count - 1])
+    } else {
+        let mut x = U256::ZERO;
+        let mut prod = U256::ONE;
+        let mut first = true;
 
-    if first {
-        return Err(Error::Invalid("ozaki_rns: no active moduli remaining"));
-    }
+        for i in 0..count {
+            if Some(i) == skip_a || Some(i) == skip_b {
+                continue;
+            }
+            let m = schedule.moduli[i];
+            let entry = &MOD_U8_TABLE[m as usize];
+            let r = if m >= 128 {
+                i8_rem_euclid_ge128(residues[i], m)
+            } else {
+                rem_euclid_i32_entry(residues[i] as i32, entry) as u64
+            };
+            if first {
+                x = U256::from_u64(r);
+                prod = U256::from_u64(m as u64);
+                first = false;
+            } else {
+                let x_mod = x.rem_u8_entry(entry);
+                let prod_mod = prod.rem_u8_entry(entry);
+                let inv = mod_inverse_i128(prod_mod as i128, m as i128)? as u64;
+                let m64 = m as u64;
+                let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+                if diff != 0 {
+                    let v = rem_u32_entry((diff * inv) as u32, entry) as u64;
+                    if v != 0 {
+                        x = x
+                            .checked_add_mul_u64(prod, v)
+                            .ok_or(Error::Invalid("ozaki_rns: Garner sum overflow"))?;
+                    }
+                }
+                prod = prod
+                    .checked_mul_u64(m64)
+                    .ok_or(Error::Invalid("ozaki_rns: modulus product overflow"))?;
+            }
+        }
+
+        if first {
+            return Err(Error::Invalid("ozaki_rns: no active moduli remaining"));
+        }
+        (x, prod)
+    };
 
     let two_x = x
         .shl1()

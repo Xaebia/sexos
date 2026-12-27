@@ -639,3 +639,38 @@ fn bad_parameters_are_refused() {
     ));
     assert!(normalize_path("/a//b/./c/").unwrap() == "/a/b/c");
 }
+
+#[test]
+fn restore_roundtrips_byte_identical_and_wrong_passphrase_fails_cleanly() {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5e_c0_de_ad);
+    let mut tree = Tree::default();
+    let payload: Vec<u8> = (0..192_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    tree.file("/home/ann/docs/readme.txt", b"Aftercare byte-identical restore check\n".to_vec());
+    tree.file("/home/ann/docs/empty.bin", Vec::new());
+    tree.file("/home/ann/photos/img.raw", payload);
+    tree.nodes.insert("/home/ann/latest".into(), F::Link("docs/readme.txt".into()));
+
+    let store = Shared(Default::default());
+    let mut repo = Repository::init(store.clone(), b"correct-vault-passphrase", &mut rng, &opts()).unwrap();
+    let (id, s) = repo
+        .backup(&mut Src { t: &tree, reads: 0 }, &["/home"], &bopts(1_766_100_000), &mut rng, &mut Quiet)
+        .unwrap();
+    assert_eq!(s.summary.files_new, 3);
+    drop(repo);
+
+    // Wrong / empty passphrases must fail closed with Error::WrongPassword.
+    assert!(matches!(Repository::open(store.clone(), b"wrong-vault-passphrase"), Err(Error::WrongPassword)));
+    assert!(matches!(Repository::open(store.clone(), b""), Err(Error::WrongPassword)));
+
+    // Re-opening with the correct passphrase restores every node byte-identical.
+    let mut repo = Repository::open(store, b"correct-vault-passphrase").unwrap();
+    let mut sink = Sk::default();
+    let summary = repo.restore(&id, "/home/ann", &mut sink, &mut Quiet).unwrap();
+    assert_eq!(summary.files, 3);
+    assert_eq!(summary.symlinks, 1);
+
+    let expected = tree.under("/home");
+    assert_eq!(sink.out, expected);
+}

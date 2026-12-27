@@ -504,7 +504,7 @@ pub unsafe fn wheel_steps(steps: i8) -> bool {
         &mut model,
         w as usize,
         bar as usize,
-        m.px(sex_pdx::desktop_style::chrome::TARGET) as usize,
+        m.px_pct(sex_pdx::desktop_style::chrome::TARGET) as usize,
     ) {
         return false;
     }
@@ -665,7 +665,7 @@ pub unsafe fn handle_silkbar_click(px: i32, py: i32) -> bool {
         &mut model,
         w as usize,
         bar as usize,
-        m.px(sex_pdx::desktop_style::chrome::TARGET) as usize,
+        m.px_pct(sex_pdx::desktop_style::chrome::TARGET) as usize,
     ) {
         return false;
     }
@@ -725,7 +725,7 @@ pub unsafe fn carry_drag_to_space(target_space: u8) -> bool {
     if let Some((_, _, bw, bh)) = saved_bounds {
         let (sw, sh, bar, _) = screen_dims();
         let rx = (crate::POINTER_X - bw as i32 / 2).clamp(0, (sw - bw as i32).max(0));
-        let ry = (crate::POINTER_Y - crate::chrome_metrics().title() as i32 / 2)
+        let ry = (crate::POINTER_Y - crate::chrome_metrics().title_pct() as i32 / 2)
             .clamp(bar, (sh - bh as i32).max(bar));
         crate::apply_window_geometry(surface_id, rx, ry, bw, bh);
     }
@@ -771,7 +771,7 @@ pub unsafe fn maybe_unsnap_on_drag_move(sid: u64, px: i32, py: i32) -> bool {
         crate::set_frame_zoomed(fid, false);
     }
     crate::set_frame_floating(fid, true);
-    let title_mid = (crate::chrome_metrics().title() as i32 / 2).max(12);
+    let title_mid = (crate::chrome_metrics().title_pct() as i32 / 2).max(12);
     let nx = (px - nw as i32 / 2).clamp(0, (sw - nw as i32).max(0));
     let ny = (py - title_mid).clamp(bar, (sh - nh as i32).max(bar));
     crate::apply_window_geometry(sid, nx, ny, nw, nh);

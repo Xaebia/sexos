@@ -132,19 +132,25 @@ fn misplaced_pending() -> bool {
 pub fn heal_pending() -> bool {
     misplaced_pending() || matches!(unsafe { &*core::ptr::addr_of!(STATE) }, State::Ready(fs) if !fs.scrubbed())
 }
-static mut SCRUB_STEPS: u64 = 0;
-/// Between requests, after any heal: the next few leaves of the tree read and checked
+static mut SCRUB_PACE: crate::scrub_pace::Pace = crate::scrub_pace::Pace::new();
+/// A request was taken: the check of the tree stands back while they keep coming.
+pub fn request_taken() {
+    if heal_pending() { unsafe { (*core::ptr::addr_of_mut!(SCRUB_PACE)).request(sex_pdx::get_ticks()) } }
+}
+/// Once requests rest (`scrub_pace`), after any heal: the next few leaves of the tree read and checked
 /// (what mounting a format 1 disk did all at once). Damage found here is logged and
 /// committed as "walk me": the next start walks the tree, meets it and repairs.
 fn scrub_idle(fs: &mut Fs<'static, Disk>) {
-    let steps = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_STEPS) };
-    *steps += 1;
-    match fs.scrub_step(16) {
-        Ok(false) => {}
-        Ok(true) => sex_pdx::serial_record!("[files.fs.scrubbed] steps={}", *steps),
+    let pace = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PACE) };
+    let now = sex_pdx::get_ticks();
+    if !pace.due(now) { return; }
+    let (steps, ticks) = (pace.steps(), now.saturating_sub(pace.first));
+    match fs.scrub_step(crate::scrub_pace::LEAVES) {
+        Ok(false) => if steps >= 1024 && steps.is_power_of_two() { sex_pdx::serial_record!("[files.fs.scrub.progress] steps={} quiet={} shared={} ticks={}", steps, pace.quiet, pace.shared, ticks); },
+        Ok(true) => sex_pdx::serial_record!("[files.fs.scrubbed] steps={} quiet={} shared={} ticks={}", steps, pace.quiet, pace.shared, ticks),
         Err(e) => {
             let saved = fs.commit();
-            sex_pdx::serial_record!("[files.fs.scrub.damaged] steps={} error={:?} repair=next_start saved={}", *steps, e, saved.is_ok() as u8);
+            sex_pdx::serial_record!("[files.fs.scrub.damaged] steps={} error={:?} repair=next_start saved={}", steps, e, saved.is_ok() as u8);
         }
     }
 }
@@ -303,9 +309,11 @@ pub(crate) mod ahead {
                 };
                 let cache = PageCache::new_for_budget(budget);
                 let cap = cache.capacity();
+                let es = cache.elastic_stats();
                 sex_pdx::serial_record!(
-                    "[files.page_cache.init] capacity_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    "[files.page_cache.init] capacity_blocks={} ceiling_blocks={} bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
                     cap,
+                    es.current_ceiling,
                     cap * BLOCK_SIZE,
                     arena_grown as u8,
                     usage.total,
@@ -315,6 +323,15 @@ pub(crate) mod ahead {
                 *slot = Some(cache);
             }
             slot.as_mut().unwrap()
+        }
+    }
+
+    /// Polls memory pressure on an already-initialized page cache (never triggers lazy alloc).
+    pub fn poll_pressure() {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PAGE_CACHE)).as_mut() {
+                cache.poll_pressure();
+            }
         }
     }
 
@@ -416,9 +433,10 @@ pub(crate) mod ahead {
 /// disk program store). Sized from `sexfiles`'s grown service arena so it never
 /// allocates on the 128 KiB fixed ELF heap or under memory pressure.
 pub(crate) mod image_cache {
-    use crate::program_cache::{budget_for_heap, ProgramCache};
+    use crate::program_cache::{budget_for_heap_elastic, ProgramCache, FIXED_HEAP_BYTES};
 
     static mut PROGRAM_CACHE: Option<ProgramCache> = None;
+    static mut PREWARMED: bool = false;
 
     fn ensure_cache() -> &'static mut ProgramCache {
         unsafe {
@@ -427,11 +445,19 @@ pub(crate) mod image_cache {
                 let usage = sex_rt::heap_usage();
                 let arena_grown = super::HEAP_GROWN;
                 let pressure = sex_pdx::program_memory::pressure();
-                let max_bytes = budget_for_heap(usage.total, usage.free, arena_grown, pressure);
-                let cache = ProgramCache::new(max_bytes);
+                let (max_slots, max_bytes) =
+                    budget_for_heap_elastic(usage.total, usage.free, arena_grown, pressure);
+                let cache = if arena_grown && usage.total > FIXED_HEAP_BYTES {
+                    ProgramCache::new_elastic(max_slots, max_bytes)
+                } else {
+                    ProgramCache::new(max_bytes)
+                };
+                let es = cache.elastic_stats();
                 sex_pdx::serial_record!(
-                    "[files.program_cache.init] max_bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    "[files.program_cache.init] max_slots={} max_bytes={} ceiling_bytes={} arena_grown={} heap_total={} heap_free={} pressure={}",
+                    max_slots,
                     max_bytes,
+                    es.current_ceiling,
                     arena_grown as u8,
                     usage.total,
                     usage.free,
@@ -443,16 +469,80 @@ pub(crate) mod image_cache {
         }
     }
 
+    pub fn poll_pressure() {
+        unsafe {
+            if let Some(cache) = (*core::ptr::addr_of_mut!(PROGRAM_CACHE)).as_mut() {
+                cache.poll_pressure();
+            }
+        }
+    }
+
     pub fn get_path(path: &[u8], out: &mut [u8]) -> Option<Result<usize, ()>> {
         ensure_cache().get_path(path, out)
     }
 
+    pub fn warm_meta_path(path: &[u8]) -> Option<crate::program_cache::ElfWarmMeta> {
+        ensure_cache().warm_meta_path(path)
+    }
+
+    /// Pre-warms core frequently-launched `/bin/` binaries into `ProgramCache` once the
+    /// grown service arena has headroom, keeping total pre-warmed bytes <= `max_bytes / 2`.
+    pub fn prewarm_defaults<D: sexfs::Device>(fs: &mut sexfs::Fs<'static, D>, scratch: &mut [u8]) {
+        if unsafe { PREWARMED } || sex_pdx::program_memory::pressure() > 0 {
+            return;
+        }
+        unsafe { PREWARMED = true; }
+        let cache = ensure_cache();
+        let cap = cache.max_bytes() / 2;
+        if cap == 0 || scratch.is_empty() {
+            return;
+        }
+        let mut warmed = 0usize;
+        let mut total_bytes = 0usize;
+        for path in [&b"/bin/jot"[..], &b"/bin/spindle"[..], &b"/bin/climax"[..]] {
+            if cache.warm_meta_path(path).is_some() {
+                continue;
+            }
+            let Ok(st) = fs.open(path) else { continue };
+            if st.kind != sexfs::Kind::File || st.size == 0 || st.size as usize > scratch.len() {
+                continue;
+            }
+            let sz = st.size as usize;
+            if total_bytes + sz > cap {
+                continue;
+            }
+            let mut done = 0usize;
+            let mut ok = true;
+            while done < sz {
+                match fs.read(st.id, done as u64, &mut scratch[done..sz]) {
+                    Ok(0) | Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                    Ok(n) => done += n,
+                }
+            }
+            if ok && cache.put_path(path, &scratch[..sz]) {
+                warmed += 1;
+                total_bytes += sz;
+            }
+        }
+        if warmed > 0 {
+            sex_pdx::serial_record!("[files.program_cache.prewarm] entries={} bytes={}", warmed, total_bytes);
+        }
+    }
+
     pub fn put_path(path: &[u8], data: &[u8]) {
-        if sex_pdx::program_memory::pressure() > 0 {
+        let p = sex_pdx::program_memory::pressure();
+        if p >= sex_pdx::program_memory::PRESSURE_CRITICAL {
             clear();
             return;
         }
-        let _ = ensure_cache().put_path(path, data);
+        let cache = ensure_cache();
+        if p > 0 {
+            cache.poll_pressure();
+        }
+        let _ = cache.put_path(path, data);
     }
 
     pub fn get_store(
@@ -465,11 +555,16 @@ pub(crate) mod image_cache {
     }
 
     pub fn put_store(name: [u64; 2], hash: u64, data: &[u8]) {
-        if sex_pdx::program_memory::pressure() > 0 {
+        let p = sex_pdx::program_memory::pressure();
+        if p >= sex_pdx::program_memory::PRESSURE_CRITICAL {
             clear();
             return;
         }
-        let _ = ensure_cache().put_store(name, hash, data);
+        let cache = ensure_cache();
+        if p > 0 {
+            cache.poll_pressure();
+        }
+        let _ = cache.put_store(name, hash, data);
     }
 
     /// Invalidates any cached VFS program image at `path` (or nested under `path/`).
@@ -491,6 +586,12 @@ pub(crate) mod image_cache {
             }
         }
     }
+}
+
+/// Polls memory pressure on already-initialized page/program caches (never allocates lazily).
+pub fn poll_cache_pressure() {
+    ahead::poll_pressure();
+    image_cache::poll_pressure();
 }
 /// File data a sequential reader keeps in the block buffer: one long device read (up to
 /// the whole 4 MiB buffer, SexDrive's full batch of commands in flight) serves the
@@ -1096,19 +1197,20 @@ pub fn status(e: Error) -> u8 {
 }
 /// A client's reply slot may hold another service's answer, so ours waits its turn.
 /// Each client has one request in flight, so one entry per caller is all it takes.
-static mut REPLIES: [(u32, u64); 64] = [(0, 0); 64];
-/// Queues a reply. Several may be owed to one caller at once (Shell's settings poll and a
-/// program load both answer as tagged replies), so a new one never replaces an older one:
-/// that lost the program load's answer and left a spawn waiting forever.
+static mut REPLIES: crate::reply_queue::Replies = crate::reply_queue::Replies::new();
+/// Queues a reply, behind any other owed to the same caller.
 pub fn reply_later(caller: u32, word: u64) {
-    let replies = unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) };
-    // Kept packed in arrival order: the first empty slot is after every queued reply.
-    match replies.iter_mut().find(|r| r.0 == 0) {
-        Some(entry) => *entry = (caller, word),
-        None => sex_pdx::serial_record!("[files.fs.reply.lost] caller={}", caller),
+    if !unsafe { (*core::ptr::addr_of_mut!(REPLIES)).push(caller, word) } {
+        sex_pdx::serial_record!("[files.fs.reply.lost] caller={}", caller);
     }
 }
-pub fn replies_pending() -> bool { (unsafe { (*core::ptr::addr_of!(REPLIES)).iter().any(|r| r.0 != 0) }) || crate::recording_runtime::pending() }
+/// `caller`'s run ended: the row's next run must not be handed what this one was owed.
+/// Called before Files acknowledges the exit, which is before the row can run again.
+pub fn forget_replies(caller: u32) {
+    let gone = unsafe { (*core::ptr::addr_of_mut!(REPLIES)).forget(caller) };
+    if gone != 0 { sex_pdx::serial_record!("[files.fs.reply.forgotten] target={} replies={}", caller, gone); }
+}
+pub fn replies_pending() -> bool { (unsafe { !(*core::ptr::addr_of!(REPLIES)).is_empty() }) || crate::recording_runtime::pending() }
 /// Said when the server has polled for half a minute with no request arriving, and then
 /// every minute: what it still owes, so a wait that never ends names its cause.
 pub fn spin_note(heard: bool) {
@@ -1118,33 +1220,21 @@ pub fn spin_note(heard: bool) {
     unsafe {
         if heard || SINCE == 0 { SINCE = now; return; }
         if now.saturating_sub(SINCE) < 30_000 || now.saturating_sub(SAID) < 60_000 { return; }
-        let replies = &*core::ptr::addr_of!(REPLIES);
-        let owed = replies.iter().filter(|r| r.0 != 0).count();
+        let (owed, first, second) = (*core::ptr::addr_of!(REPLIES)).owed();
         if owed == 0 && UNCOMMITTED == 0 { return; }
         SAID = now;
         sex_pdx::serial_record!("[files.spin] for_ms={} replies_owed={} first_to={} second_to={} writes={} deferred_empty={}",
-            now - SINCE, owed, replies[0].0, replies[1].0, UNCOMMITTED, crate::pdx::defer_empty());
+            now - SINCE, owed, first, second, UNCOMMITTED, crate::pdx::defer_empty());
     }
 }
 pub fn poll_replies() {
-    let replies = unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) };
-    // A caller's replies go in the order they were queued: once one waits, its later ones wait too.
-    let mut waiting = [0u32; 8];
-    let mut waits = 0;
-    for entry in replies.iter_mut().filter(|r| r.0 != 0) {
-        if sex_pdx::desktop_recording::ENABLED&&entry.0==sex_pdx::desktop_recording::TARGET{
-            sex_pdx::serial_record!("[record.reply.unscoped.drop] target={}",entry.0);*entry=(0,0);continue;
+    unsafe { &mut *core::ptr::addr_of_mut!(REPLIES) }.poll(|to, word| {
+        if sex_pdx::desktop_recording::ENABLED && to == sex_pdx::desktop_recording::TARGET {
+            sex_pdx::serial_record!("[record.reply.unscoped.drop] target={}", to);
+            return true;
         }
-        if waiting[..waits].contains(&entry.0) { continue; }
-        if sex_pdx::pdx_reply(entry.0, entry.1) == 0 { *entry = (0, 0); }
-        else if waits < waiting.len() { waiting[waits] = entry.0; waits += 1; }
-        else { break; }
-    }
-    // Close the gaps, keeping the order.
-    let mut kept = 0;
-    for i in 0..replies.len() {
-        if replies[i].0 != 0 { replies[kept] = replies[i]; if kept != i { replies[i] = (0, 0); } kept += 1; }
-    }
+        sex_pdx::pdx_reply(to, word) == 0
+    });
     crate::recording_runtime::poll();
 }
 /// Each program row's current run and the folder it may use. A run Shell never bound,
@@ -1295,6 +1385,41 @@ static mut LOADED: ([u8; 32], usize) = ([0; 32], 0);
 /// The program last read came from the system: the disk program store or `/bin/NAME`,
 /// never a file elsewhere that merely has the same base name.
 static mut LOADED_SYSTEM: bool = false;
+/// Pending Sexport title ID prepared by SilkShell (`OP_LAUNCH_PREP`) for the
+/// next bound `/data/sexport` run.
+static mut PENDING_SEXPORT_TITLE: ([u8; 24], usize) = ([0; 24], 0);
+/// Sets the pending Sexport title ID for the next `/data/sexport` launch.
+pub fn set_pending_sexport_title(id: &[u8]) -> bool {
+    let Ok(s) = core::str::from_utf8(id) else { return false };
+    if id.is_empty() || id.len() > 24 || !sex_pdx::sexport_titles::valid_game_id(s) {
+        return false;
+    }
+    let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_SEXPORT_TITLE) };
+    pending.0.fill(0);
+    pending.0[..id.len()].copy_from_slice(id);
+    pending.1 = id.len();
+    true
+}
+/// Lists subdirectory names inside Files' own directory `dir` without creating
+/// anything. Returns `0` cleanly when `dir` is absent (Rule 1 safe).
+pub fn list_own_dirs(dir: &[u8], out: &mut [[u8; 64]], lens: &mut [usize]) -> usize {
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
+    if matches!(state, State::Untried) { *state = bring_up(); }
+    let State::Ready(fs) = state else { return 0 };
+    let Ok(st) = fs.open(dir) else { return 0 };
+    if st.kind != Kind::Dir { return 0; }
+    let (mut cursor, mut count, mut name) = (0u64, 0usize, [0u8; sexfs::NAME_MAX]);
+    while count < out.len() && count < lens.len() {
+        let Ok(Some((len, kind, _, after))) = fs.read_dir(st.id, cursor, &mut name) else { break };
+        cursor = after;
+        if kind == Kind::Dir && len > 0 && len <= 64 {
+            out[count][..len].copy_from_slice(&name[..len]);
+            lens[count] = len;
+            count += 1;
+        }
+    }
+    count
+}
 /// The arguments typed with the program last read.
 static mut LOADED_ARGS: ([u8; w::ARGS_MAX], usize) = ([0; w::ARGS_MAX], 0);
 /// The target of program row `k`.
@@ -1374,6 +1499,23 @@ pub fn bind(target: u32, task: u32) {
     if system && &root[..len] == b"/data/tailor" {
         if let Some(b) = bindings[index].as_mut() {
             let _ = grant_picked(b, b"/");
+        }
+    }
+    if system && &root[..len] == b"/data/sexport" {
+        if let Some(b) = bindings[index].as_mut() {
+            let _ = grant_picked(b, b"/games");
+            let _ = grant_picked(b, b"/store/games");
+            let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_SEXPORT_TITLE) };
+            if pending.1 > 0 && b.args_len == 0 {
+                let prefix = b"run ";
+                let total = prefix.len() + pending.1;
+                if total <= b.args.len() {
+                    b.args[..prefix.len()].copy_from_slice(prefix);
+                    b.args[prefix.len()..total].copy_from_slice(&pending.0[..pending.1]);
+                    b.args_len = total;
+                }
+                pending.1 = 0;
+            }
         }
     }
     let launcher = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(LOADED_LAUNCHER)) };
@@ -1568,9 +1710,20 @@ fn picker(program: Option<usize>, r: w::Request, path: &[u8], data: &mut [u8]) -
             let row = r.offset as usize;
             let Some(pick) = picks.get_mut(row).and_then(|p| p.as_mut()).filter(|p| p.ticket as u64 == r.length && p.answer == Answer::Waiting) else { return (w::NOT_FOUND, 0) };
             if path.is_empty() { pick.answer = Answer::Cancelled; sex_pdx::serial_record!("[files.pick.cancelled] row={}", row); return (w::OK, 0); }
-            // The chosen path: absolute, plain, and one the answering run itself holds.
+            // The chosen path: absolute, non-root, plain, and one the answering run itself holds.
             let abs = if path.first() == Some(&b'@') { &path[1..] } else { path };
-            if abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) { return (w::NAME, 0); }
+            if abs.len() <= 1 || abs.first() != Some(&b'/') || abs.split(|c| *c == b'/').any(|p| p == b".." || p == b".") || abs.contains(&b' ') || abs.contains(&0) || abs.contains(&b'@') { return (w::NAME, 0); }
+            // Enforce mode (OpenFile = existing file, PickFolder = existing dir, SaveFile = non-dir).
+            if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+                match (pick.mode, fs.open(abs)) {
+                    (w::PICK_OPEN, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    (w::PICK_OPEN, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_FOLDER, Ok(st)) if st.kind != Kind::Dir => return (w::NOT_DIR, 0),
+                    (w::PICK_FOLDER, Err(_)) => return (w::NOT_FOUND, 0),
+                    (w::PICK_SAVE, Ok(st)) if st.kind == Kind::Dir => return (w::IS_DIR, 0),
+                    _ => {}
+                }
+            }
             if let Some(k) = program {
                 let b = bindings[k].unwrap();
                 let mut out = [0u8; w::PATH_BYTES];
@@ -1631,6 +1784,82 @@ pub fn give(ticket: u64, rows: u64, hash: u64) {
     if !grant_picked(b, &path[..n]) { return refuse("full"); }
     remember_binding(t, b);
     sex_pdx::serial_record!("[files.dnd.given] from={} to={} path={}", source, target, core::str::from_utf8(&path[..n]).unwrap_or("?"));
+}
+
+static mut PORTAL_GRANT_ASM: sex_pdx::file_chooser::MultiPathAssembler =
+    sex_pdx::file_chooser::MultiPathAssembler::EMPTY;
+
+/// Buffers a `OP_FILE_CHOOSER_DATA` chunk forwarded by Shell (`caller == 3`).
+pub fn portal_data_chunk(args: [u64; 3]) {
+    unsafe {
+        let _ = (*core::ptr::addr_of_mut!(PORTAL_GRANT_ASM)).push(args);
+    }
+}
+
+/// Registers a Shell-minted `@/canonical/path` Collar portal grant on `target_pd`'s
+/// Files binding so subsequent `fs` reads/writes succeed ONLY for that chosen path.
+pub fn grant_portal_path(target_pd: u32, meta: u64, seq: u64) -> u64 {
+    use sex_pdx::file_chooser::{ChooserMode, MAX_REPLY_GRANTS};
+    let mode_u8 = (meta & 0xFF) as u8;
+    let grant_idx = ((meta >> 8) & 0xFF) as usize;
+    let seq_u32 = seq as u32;
+    let Some(mode) = ChooserMode::from_u8(mode_u8) else {
+        return w::INVALID as u64;
+    };
+    if grant_idx >= MAX_REPLY_GRANTS || seq_u32 == 0 {
+        return w::INVALID as u64;
+    }
+    let asm = unsafe { &*core::ptr::addr_of!(PORTAL_GRANT_ASM) };
+    let Some(token) = asm.slot_bytes(seq_u32, grant_idx) else {
+        return w::NOT_FOUND as u64;
+    };
+    let Some(abs) = token.strip_prefix(b"@") else {
+        return w::NAME as u64;
+    };
+    if abs.len() <= 1
+        || abs.first() != Some(&b'/')
+        || abs.split(|c| *c == b'/').any(|p| p.is_empty() || p == b".." || p == b".")
+        || abs.contains(&b' ')
+        || abs.contains(&0)
+        || abs.contains(&b'@')
+    {
+        return w::NAME as u64;
+    }
+    if let State::Ready(fs) = unsafe { &mut *core::ptr::addr_of_mut!(STATE) } {
+        match (mode, fs.open(abs)) {
+            (ChooserMode::OpenFile | ChooserMode::OpenMultiple, Ok(st)) if st.kind == Kind::Dir => {
+                return w::IS_DIR as u64;
+            }
+            (ChooserMode::OpenFile | ChooserMode::OpenMultiple, Err(_)) => {
+                return w::NOT_FOUND as u64;
+            }
+            (ChooserMode::PickFolder, Ok(st)) if st.kind != Kind::Dir => {
+                return w::NOT_DIR as u64;
+            }
+            (ChooserMode::PickFolder, Err(_)) => return w::NOT_FOUND as u64,
+            (ChooserMode::SaveFile, Ok(st)) if st.kind == Kind::Dir => return w::IS_DIR as u64,
+            _ => {}
+        }
+    }
+    let Some(row) = program_index(target_pd) else {
+        return w::NOT_FOUND as u64;
+    };
+    let bindings = unsafe { &mut *core::ptr::addr_of_mut!(BINDINGS) };
+    let Some(target) = bindings[row].as_mut() else {
+        return w::NOT_FOUND as u64;
+    };
+    if !grant_picked(target, abs) {
+        return w::NO_SPACE as u64;
+    }
+    remember_binding(row, target);
+    sex_pdx::serial_record!(
+        "[files.portal.granted] row={} target={} mode={:?} path={}",
+        row,
+        target_pd,
+        mode,
+        core::str::from_utf8(abs).unwrap_or("?")
+    );
+    w::OK as u64
 }
 /// The row is running, and running the very run Shell bound: the kernel names its task.
 /// The run holds `+packages`: Spindle put it in the run's arguments for `run +pkg`, and
@@ -1843,12 +2072,12 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     let region = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, w::REGION_BYTES) };
     if r.kind == w::READ_IO_STATS {
         if r.path_len != 0 || r.offset != 0 || r.length != 0 { return w::reply(r.seq, w::INVALID, 0); }
-        unsafe { READ_IO[index] }.encode(&mut region[w::PATH_BYTES..]).unwrap();
+        unsafe { READ_IO[index] }.encode(&mut region[w::PATH_BYTES..w::data_end(index)]).unwrap();
         return w::reply(r.seq, w::OK, w::ReadIoStats::BYTES as u32);
     }
     if r.kind == w::RUNS {
         if r.path_len != 0 || r.offset != 0 || r.length != 0 { return w::reply(r.seq, w::INVALID, 0); }
-        let n = runs_view(program, &mut region[w::PATH_BYTES..w::CACHE_AT]);
+        let n = runs_view(program, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, w::OK, n as u32);
     }
     // A client found now may have been absent when Files last looked: keep it, so its
@@ -1868,7 +2097,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
             && matches!(r.offset, sex_pdx::facts::UPDATES | sex_pdx::facts::ABOUT);
         if !terminal && (program.is_none() || !program_is(caller, sex_pdx::facts::PROGRAM)) { return w::reply(r.seq, w::DENIED, 0); }
         let fs = match state { State::Ready(fs) => Some(fs), _ => None };
-        let (st, n) = crate::facts::answer(fs, r.offset, &mut region[w::PATH_BYTES..w::CACHE_AT]);
+        let (st, n) = crate::facts::answer(fs, r.offset, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, st, n);
     }
     if r.kind == w::INSTALL {
@@ -1880,7 +2109,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let go = (flags & w::INSTALL_GO != 0) && (flags & w::INSTALL_LIST == 0);
         if go && writes_pending() { if let State::Ready(fs) = state { commit_writes(fs); } }
         let fs = match state { State::Ready(fs) => Some(fs), _ => None };
-        let result = crate::installer::run(fs, &path[..path_len], r.offset, flags, &mut region[w::PATH_BYTES..]);
+        let result = crate::installer::run(fs, &path[..path_len], r.offset, flags, &mut region[w::PATH_BYTES..w::data_end(index)]);
         // Once the installer has written raw, the driver stops this system's writes and the
         // layout under the mounted filesystem may have changed: drop it until restart.
         if go && DiskFs::diskfs_block_call(sex_pdx::BLOCK_LAYOUT, 0, 0, 0) & 0xFF == sex_pdx::BLOCK_LAYOUT_LOCKED { *state = State::Absent; crate::organize::unmounted(); }
@@ -1935,7 +2164,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
             _ if is_rollback || is_once => None,
             _ => return w::reply(r.seq, w::UNAVAILABLE, 0),
         };
-        let result = crate::updater::run(fs, run_paths, &mut region[w::PATH_BYTES..]);
+        let result = crate::updater::run(fs, run_paths, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return match result { Ok((st, n)) => w::reply(r.seq, st, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == sex_pdx::package::KIND {
@@ -1954,7 +2183,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
             Some(b) => match program_package(b, r, &path[..path_len], &mut own) { Some(n) => &own[..n], None => return w::reply(r.seq, w::DENIED, 0) },
         };
         let folder = binding.as_ref().map(|b| &b.root[..b.len]);
-        let (st, n) = crate::packages::handle(fs, r.offset, arg, r.length, &mut region[w::PATH_BYTES..w::CACHE_AT], folder);
+        let (st, n) = crate::packages::handle(fs, r.offset, arg, r.length, &mut region[w::PATH_BYTES..w::data_end(index)], folder);
         return w::reply(r.seq, st, n);
     }
     let fs = match state { State::Ready(fs) => Some(fs), _ => None };
@@ -1970,11 +2199,11 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     if r.kind == w::OFFER {
         let Some(k) = program else { return w::reply(r.seq, w::DENIED, 0) };
         let binding = unsafe { (*core::ptr::addr_of!(BINDINGS))[k] }.unwrap();
-        let (status, value) = offer(k, &binding, &path[..path_len], &mut region[w::PATH_BYTES..]);
+        let (status, value) = offer(k, &binding, &path[..path_len], &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, status, value);
     }
     if matches!(r.kind, w::PICK | w::PICKED | w::PICKS | w::ANSWER) {
-        let (status, value) = picker(program, r, &path[..path_len], &mut region[w::PATH_BYTES..]);
+        let (status, value) = picker(program, r, &path[..path_len], &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, status, value);
     }
     if (sex_pdx::disks::DISKS..=sex_pdx::disks::DISK_ANSWER).contains(&r.kind) {
@@ -1983,7 +2212,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let run = program.and_then(|k| bindings[k].map(|b| (k, program_target(k), b.task)));
         let whole = program.is_none_or(|k| bindings[k].is_some_and(|b| b.args[..b.args_len].split(|c| *c == b' ').any(|t| t == b"@/")));
         let name = |k: usize| bindings.get(k).copied().flatten().map_or(alloc::vec::Vec::new(), |b| b.root[sex_pdx::program_store::DATA.len().min(b.len)..b.len].to_vec());
-        let (status, value) = crate::fs_disks::handle(fs, run, whole, &name, r, &mut region[w::PATH_BYTES..w::CACHE_AT]);
+        let (status, value) = crate::fs_disks::handle(fs, run, whole, &name, r, &mut region[w::PATH_BYTES..w::data_end(index)]);
         return w::reply(r.seq, status, value);
     }
     if matches!(r.kind, sex_pdx::home_lock::SETUP | sex_pdx::home_lock::UNLOCK | sex_pdx::home_lock::LOCK | sex_pdx::home_lock::STATE | sex_pdx::home_lock::CHANGE) {
@@ -2094,7 +2323,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     let spelled_len = (r.path_len as usize).min(w::PATH_BYTES);
     spelled[..spelled_len].copy_from_slice(&region[..spelled_len]);
     let (head, cache) = region.split_at_mut(w::CACHE_AT);
-    let data = &mut head[w::PATH_BYTES..];
+    let data = &mut head[w::PATH_BYTES..w::data_end(index)];
     let Some(fs) = fs else {
         // No SexOS filesystem on this disk: only its own volumes under /media, read only,
         // plus read-only PREPARE for `/bin/<name>` served from `/media/<vol>/programs/<name>`.
@@ -2318,10 +2547,18 @@ fn read_program(path: &[u8], image: &mut [u8], remember: bool) -> Program {
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if matches!(state, State::Untried) { *state = bring_up(); }
     let State::Ready(fs) = state else { return Program::Absent };
+    image_cache::prewarm_defaults(fs, image);
     match image_cache::get_path(path, image) {
         Some(Ok(size)) => {
+            let meta = image_cache::warm_meta_path(path).unwrap_or_default();
             if remember { loaded(path); }
-            sex_pdx::serial_record!("[files.program.file] bytes={} cached=1", size);
+            sex_pdx::serial_record!(
+                "[files.program.file] bytes={} cached=1 pie={} phnum={} lube={:#x}",
+                size,
+                meta.is_pie as u8,
+                meta.phnum,
+                meta.lube_hash
+            );
             return Program::Loaded(size as u32);
         }
         Some(Err(())) => return Program::Failed(store::TOO_LARGE),
@@ -2629,7 +2866,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             }
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             let want = (r.length as usize).min(data.len()).min(own.len());
-            let n = fs.read(st.id, r.offset, &mut own[..want])?;
+            let mut spans = [sexfs::IoMutSpan { offset: r.offset, data: &mut own[..want] }];
+            let n = fs.read_vectored(st.id, &mut spans)?;
             data[..n].copy_from_slice(&own[..n]);
             Ok(n as u32)
         }
@@ -2642,7 +2880,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
             // prefix commits with the rest.
-            Ok(fs.write(st.id, r.offset, &own[..total], now)? as u32)
+            let spans = [sexfs::IoSpan { offset: r.offset, data: &own[..total] }];
+            Ok(fs.write_vectored(st.id, &spans, now)? as u32)
         }
         w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
         w::SET_TIME => { let st = fs.open_in(base, path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
@@ -2829,7 +3068,7 @@ pub fn quarantine_program(target:u32)->bool {
         let offers=&mut *core::ptr::addr_of_mut!(OFFERS);
         if let Some((_,data,n))=offers[index].as_mut(){wipe_restricted_bytes(data);*n=0;}
         offers[index]=None;
-        for entry in (&mut *core::ptr::addr_of_mut!(REPLIES)).iter_mut(){if entry.0==target{*entry=(0,0);}}
+        (*core::ptr::addr_of_mut!(REPLIES)).forget(target);
         if PREPARED_OWNER.is_some_and(|owner|owner.target==target)||PREPARED_LAUNCHER.1==Some(index){
             let prepared=&mut *core::ptr::addr_of_mut!(PREPARED);
             wipe_restricted_bytes(&mut prepared.0);prepared.1=0;

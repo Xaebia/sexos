@@ -264,8 +264,8 @@ pub fn composite_buffer(
     let dst_h = dst_height.min(rows as u32);
     let dst_w = dst_width.min(dst_stride);
 
-    let sx0 = (-dx).max(0) as u32;
-    let sy0 = (-dy).max(0) as u32;
+    let sx0 = if dx < 0 { dx.unsigned_abs() } else { 0 };
+    let sy0 = if dy < 0 { dy.unsigned_abs() } else { 0 };
     let dx0 = dx.max(0) as u32;
     let dy0 = dy.max(0) as u32;
     if sx0 >= src_width || sy0 >= src_height || dx0 >= dst_w || dy0 >= dst_h {
@@ -274,11 +274,15 @@ pub fn composite_buffer(
 
     let w = (src_width - sx0).min(dst_w - dx0) as usize;
     let h = (src_height - sy0).min(dst_h - dy0);
-    let alpha = global_alpha.clamp(0.0, 1.0);
+    let alpha = if global_alpha.is_finite() {
+        global_alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     for row in 0..h {
-        let s_off = ((sy0 + row) * src_width + sx0) as usize;
-        let d_off = ((dy0 + row) * dst_stride + dx0) as usize;
+        let s_off = (sy0 + row) as usize * src_width as usize + sx0 as usize;
+        let d_off = (dy0 + row) as usize * dst_stride as usize + dx0 as usize;
         for col in 0..w {
             let s_px = scale_premul_alpha(src[s_off + col], alpha);
             let d_slot = &mut dst[d_off + col];
@@ -528,10 +532,10 @@ impl OffscreenCanvas {
 
         if self.filter.is_empty() {
             let src_px = scale_premul_alpha(color.premultiplied(), alpha);
-            let x0 = x.max(0) as u32;
-            let y0 = y.max(0) as u32;
-            let x1 = (x.saturating_add(w)).max(0).min(self.width as i32) as u32;
-            let y1 = (y.saturating_add(h)).max(0).min(self.height as i32) as u32;
+            let x0 = (x as i64).clamp(0, self.width as i64) as u32;
+            let y0 = (y as i64).clamp(0, self.height as i64) as u32;
+            let x1 = (x as i64 + w as i64).clamp(0, self.width as i64) as u32;
+            let y1 = (y as i64 + h as i64).clamp(0, self.height as i64) as u32;
             // Operators such as `copy`, `source-in` and `destination-in` change pixels
             // where the source is transparent, so outside the rectangle they must be
             // composited with a transparent source too (as the filtered path does).
@@ -559,10 +563,10 @@ impl OffscreenCanvas {
         let cw = self.width as usize;
         let ch = self.height as usize;
         let mut scratch = vec![0u32; cw * ch];
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x.saturating_add(w)).max(0).min(self.width as i32) as usize;
-        let y1 = (y.saturating_add(h)).max(0).min(self.height as i32) as usize;
+        let x0 = (x as i64).clamp(0, self.width as i64) as usize;
+        let y0 = (y as i64).clamp(0, self.height as i64) as usize;
+        let x1 = (x as i64 + w as i64).clamp(0, self.width as i64) as usize;
+        let y1 = (y as i64 + h as i64).clamp(0, self.height as i64) as usize;
         let fill_px = color.premultiplied();
         for py in y0..y1 {
             let row = py * cw;

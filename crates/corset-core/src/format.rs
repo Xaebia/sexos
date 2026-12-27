@@ -607,8 +607,13 @@ impl SexFsMemStore {
 
 /// Formats `dev` with a clean SexFS copy-on-write filesystem tree.
 pub fn format_sexfs<D: BlockIo + ?Sized>(dev: &mut D) -> Result<(), CorsetError> {
-    let total_bytes = dev.sector_count() * dev.sector_size() as u64;
-    let total_blocks = (total_bytes / sexfs::BLOCK as u64) as usize;
+    let total_bytes = dev
+        .sector_count()
+        .checked_mul(dev.sector_size() as u64)
+        .ok_or(CorsetError::InvalidParameter("device capacity overflow"))?;
+    let total_blocks_u64 = total_bytes / (sexfs::BLOCK as u64);
+    let total_blocks = usize::try_from(total_blocks_u64)
+        .map_err(|_| CorsetError::InvalidParameter("device too large for SexFS formatter"))?;
     if total_blocks < 512 {
         return Err(CorsetError::NoSpace("device too small for SexFS (needs >= 512 4KiB blocks)"));
     }
@@ -647,8 +652,7 @@ pub fn inspect_filesystem<D: BlockIo + ?Sized>(dev: &mut D) -> Result<Filesystem
 
     // 2. Check for exFAT
     if boot.len() >= 11 && &boot[3..11] == b"EXFAT   " && boot.len() >= 512 && boot[510..512] == [0x55, 0xAA] {
-        let spc = boot[109] as u64;
-        let cluster_bytes = (sector_size as u64) << spc;
+        let cluster_bytes = (sector_size as u64).checked_shl(boot[109] as u32);
         let mut adapter = SexVolumesAdapter(dev);
         let label = if let Ok(vol) = ExFat::mount(&mut adapter) {
             use sex_volumes::Volume;
@@ -661,7 +665,7 @@ pub fn inspect_filesystem<D: BlockIo + ?Sized>(dev: &mut D) -> Result<Filesystem
             label,
             sector_size,
             total_sectors,
-            cluster_bytes: Some(cluster_bytes),
+            cluster_bytes,
         });
     }
 

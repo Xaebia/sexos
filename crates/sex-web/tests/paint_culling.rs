@@ -19,6 +19,7 @@ fn blank_page(w: i32, h: i32) -> Page {
         item_sticky: Vec::new(),
         transforms: Vec::new(),
         item_transform: Vec::new(),
+        a11y: Default::default(),
     }
 }
 

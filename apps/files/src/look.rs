@@ -93,7 +93,7 @@ pub enum Cmd {
     Compress, Extract, Tags, Rate(u8), Restore, EmptyTrash, Eject, ShowHidden, SelectAll,
     Disks, Network, BatchRename, Duplicates, Usage, Compare, Reload, Undo, LockHome, Find,
     ViewAs(View), Allow, Deny, PickHere, PickCancel, Ok, Cancel, Confirm, Keep, Stop,
-    NewTab, CloseTab, ReopenTab, Split, CompressAs, OpenInTab,
+    NewTab, CloseTab, ReopenTab, Split, CompressAs, OpenInTab, Print, Scan,
 }
 
 pub struct Row<'a> {
@@ -1053,7 +1053,8 @@ impl Painter {
             y += 20 * k;
         }
         if !p.note.trim().is_empty() {
-            for line in self.wrap(p.note.trim(), 12 * k, inner.w, 3) {
+            for line in self.wrap(p.note.trim(), 12 * k, inner.w, 16) {
+                if y + 18 * k > r.y + r.h - 6 * k { break; }
                 self.text(c, inner.x, y, 12 * k, false, DIM, &line, inner);
                 y += 18 * k;
             }

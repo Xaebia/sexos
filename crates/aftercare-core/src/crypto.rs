@@ -21,12 +21,18 @@ pub(crate) struct MasterKey {
     mac: [u8; 32],
 }
 
+fn zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, mutable reference within `buf`.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for MasterKey {
     fn drop(&mut self) {
-        // Best effort; volatile so the stores are kept.
-        for b in self.enc.iter_mut().chain(self.mac.iter_mut()) {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        zeroize(&mut self.enc);
+        zeroize(&mut self.mac);
     }
 }
 
@@ -55,6 +61,13 @@ impl MasterKey {
         let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.mac).expect("hmac key");
         m.update(data);
         Id(m.finalize().into_bytes().into())
+    }
+
+    /// Constant-time verification of a keyed blob id: HMAC-SHA256(mac key, plaintext) == expected.
+    pub fn verify_blob_id(&self, data: &[u8], expected: &Id) -> bool {
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.mac).expect("hmac key");
+        m.update(data);
+        m.verify_slice(&expected.0).is_ok()
     }
 }
 
@@ -144,8 +157,8 @@ pub(crate) fn wrap_key(
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut nonce);
     let sealed = seal_with(&kek, &nonce, &header, &plain);
-    plain.fill(0);
-    kek.fill(0);
+    zeroize(&mut plain);
+    zeroize(&mut kek);
     let mut out = header;
     out.extend_from_slice(&sealed);
     Ok(out)
@@ -163,16 +176,20 @@ pub(crate) fn unwrap_key(file: &[u8], password: &[u8]) -> Result<MasterKey, Erro
     }
     let salt = d.take(SALT_LEN)?;
     let header_len = 4 + 2 + 1 + 12 + SALT_LEN;
+    if file.len() < header_len + OVERHEAD {
+        return Err(Error::Corrupt("key file: truncated ciphertext".into()));
+    }
     let mut kek = derive(password, salt, params)?;
     let plain = open_with(&kek, &file[..header_len], &file[header_len..]);
-    kek.fill(0);
+    zeroize(&mut kek);
     let mut plain = plain.ok_or(Error::WrongPassword)?;
     if plain.len() != 64 {
+        zeroize(&mut plain);
         return Err(Error::Corrupt("key file: wrong key length".into()));
     }
     let mut k = MasterKey { enc: [0; 32], mac: [0; 32] };
     k.enc.copy_from_slice(&plain[..32]);
     k.mac.copy_from_slice(&plain[32..]);
-    plain.fill(0);
+    zeroize(&mut plain);
     Ok(k)
 }

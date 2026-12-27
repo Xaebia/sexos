@@ -306,7 +306,7 @@ unsafe fn pressed_in(sid: u64) -> bool {
 /// Top-left of `sid`'s pixel area on screen.
 unsafe fn body_origin(sid: u64) -> Option<(i32, i32)> {
     let (x, y, w, h) = crate::get_surface_bounds(sid)?;
-    let body = crate::chrome_metrics().body(w, h);
+    let body = crate::chrome_metrics().body_pct(w, h);
     Some((x + body.x as i32, y + body.y as i32))
 }
 

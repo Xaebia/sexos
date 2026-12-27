@@ -49,6 +49,13 @@ fn ingest_magic_classifier_cow_reflink_and_idempotent_scan() {
 
     // 2. Full pipeline: upload + CoW-reflink + library scan
     let mut srv = MediaServer::default();
+    assert!(srv.catalog.seed_entropy([0x5a; 32]));
+    srv.catalog.add_user("admin", "test-admin-pw", true);
+    let (_, admin_tok) = srv
+        .catalog
+        .authenticate("admin", "test-admin-pw")
+        .expect("admin auth token");
+    let auth_hdr = format!("Bearer {}", admin_tok);
     let rec_flac = srv
         .ingest
         .ingest_upload(
@@ -123,21 +130,29 @@ fn ingest_magic_classifier_cow_reflink_and_idempotent_scan() {
     assert_eq!(rep.indexed, 2);
 
     // HTTP endpoints: POST /api/v1/upload, POST /api/v1/ingest/cow-reflink, GET /api/v1/library/summary
-    let up = srv.handle(&HttpRequest::post(
-        "/api/v1/upload",
-        r#"{"filename":"Tax_2026.pdf","category":"document","size_bytes":12000}"#,
-    ));
+    let up = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/upload",
+            r#"{"filename":"Tax_2026.pdf","category":"document","size_bytes":12000}"#,
+        )
+        .with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(up.status, 201);
     assert!(up.body_str().unwrap().contains("\"class\":\"document\""));
 
-    let cow_http = srv.handle(&HttpRequest::post(
-        "/api/v1/ingest/cow-reflink",
-        r#"{"dest_path":"/srv/tv/Andor.S02E01.1080p.WEB-DL.mkv","inode":404,"size_bytes":3500000000,"reflink_cow":true}"#,
-    ));
+    let cow_http = srv.handle(
+        &HttpRequest::post(
+            "/api/v1/ingest/cow-reflink",
+            r#"{"dest_path":"/srv/tv/Andor.S02E01.1080p.WEB-DL.mkv","inode":404,"size_bytes":3500000000,"reflink_cow":true}"#,
+        )
+        .with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(cow_http.status, 201);
     assert!(cow_http.body_str().unwrap().contains("\"class\":\"episode\""));
 
-    let summary = srv.handle(&HttpRequest::get("/api/v1/library/summary"));
+    let summary = srv.handle(
+        &HttpRequest::get("/api/v1/library/summary").with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(summary.status, 200);
     let s = summary.body_str().unwrap();
     assert!(s.contains("\"movies\":1"));
@@ -146,11 +161,15 @@ fn ingest_magic_classifier_cow_reflink_and_idempotent_scan() {
     assert!(s.contains("\"documents\":2"));
     assert!(s.contains("\"photos\":1"));
 
-    let docs = srv.handle(&HttpRequest::get("/api/v1/documents"));
+    let docs = srv.handle(
+        &HttpRequest::get("/api/v1/documents").with_header("Authorization", auth_hdr.clone()),
+    );
     assert_eq!(docs.status, 200);
     assert!(docs.body_str().unwrap().contains("Tax 2026"));
 
-    let photos = srv.handle(&HttpRequest::get("/api/v1/photos"));
+    let photos = srv.handle(
+        &HttpRequest::get("/api/v1/photos").with_header("Authorization", auth_hdr),
+    );
     assert_eq!(photos.status, 200);
     assert!(photos.body_str().unwrap().contains("Sunset"));
 }
@@ -216,11 +235,22 @@ fn dvr_series_pass_timeshift_and_dispatcharr_groups() {
     assert_eq!(srv.iptv.recordings[0].state, RecordingState::Completed);
 
     // HTTP endpoints for IPTV/DVR
-    let ch_resp = srv.handle(&HttpRequest::get("/api/v1/iptv/channels").with_now(start_epoch + 10));
+    assert!(srv.catalog.seed_entropy([0x5b; 32]));
+    srv.catalog.add_user("admin", "pw", true);
+    let (_, tok) = srv.catalog.authenticate("admin", "pw").unwrap();
+    let auth = format!("Bearer {}", tok);
+
+    let ch_resp = srv.handle(
+        &HttpRequest::get("/api/v1/iptv/channels")
+            .with_header("Authorization", auth.clone())
+            .with_now(start_epoch + 10),
+    );
     assert_eq!(ch_resp.status, 200);
     assert!(ch_resp.body_str().unwrap().contains("Star Trek: Strange New Worlds"));
 
-    let rec_resp = srv.handle(&HttpRequest::get("/api/v1/dvr/recordings"));
+    let rec_resp = srv.handle(
+        &HttpRequest::get("/api/v1/dvr/recordings").with_header("Authorization", auth),
+    );
     assert_eq!(rec_resp.status, 200);
     assert!(rec_resp.body_str().unwrap().contains("\"state\":\"completed\""));
 }
@@ -228,8 +258,11 @@ fn dvr_series_pass_timeshift_and_dispatcharr_groups() {
 #[test]
 fn tracearr_analytics_sessions_bandwidth_and_leaderboards() {
     let mut srv = MediaServer::default();
+    assert!(srv.catalog.seed_entropy([0x5c; 32]));
     let u1 = srv.catalog.add_user("alice", "pw", true);
     let u2 = srv.catalog.add_user("bob", "pw", false);
+    let (_, alice_tok) = srv.catalog.authenticate("alice", "pw").unwrap();
+    let alice_auth = format!("Bearer {}", alice_tok);
 
     let m1 = srv.catalog.add_movie(
         "Blade Runner 2049",
@@ -292,7 +325,10 @@ fn tracearr_analytics_sessions_bandwidth_and_leaderboards() {
     });
 
     // GET /api/v1/analytics/sessions
-    let sess_resp = srv.handle(&HttpRequest::get("/api/v1/analytics/sessions"));
+    let sess_resp = srv.handle(
+        &HttpRequest::get("/api/v1/analytics/sessions")
+            .with_header("Authorization", alice_auth.clone()),
+    );
     assert_eq!(sess_resp.status, 200);
     let body = sess_resp.body_str().unwrap();
     assert!(body.contains("\"active_count\":2"));
@@ -301,13 +337,21 @@ fn tracearr_analytics_sessions_bandwidth_and_leaderboards() {
     assert!(body.contains("transcode_qsv_vaapi"));
 
     // Stop Alice's session -> archived to watch history
-    let stop_resp = srv.handle(&HttpRequest::delete("/api/v1/analytics/sessions/s-alice").with_now(4600));
+    let stop_resp = srv.handle(
+        &HttpRequest::delete("/api/v1/analytics/sessions/s-alice")
+            .with_header("Authorization", alice_auth.clone())
+            .with_now(4600),
+    );
     assert_eq!(stop_resp.status, 200);
     assert_eq!(srv.analytics.active_sessions().len(), 1);
     assert_eq!(srv.analytics.history().len(), 1);
 
     // GET /api/v1/analytics/history with leaderboard
-    let hist_resp = srv.handle(&HttpRequest::get("/api/v1/analytics/history").with_now(4700));
+    let hist_resp = srv.handle(
+        &HttpRequest::get("/api/v1/analytics/history")
+            .with_header("Authorization", alice_auth)
+            .with_now(4700),
+    );
     assert_eq!(hist_resp.status, 200);
     let hbody = hist_resp.body_str().unwrap();
     assert!(hbody.contains("\"leaderboard\""));
@@ -396,7 +440,13 @@ fn transcode_scheduler_segment_cache_abr_and_webvtt() {
     assert!(vtt.starts_with("WEBVTT\n\n"));
     assert!(vtt.contains("00:00:01.250 --> 00:00:04.500"));
 
-    let jobs_resp = srv.handle(&HttpRequest::get("/api/v1/transcode/jobs"));
+    assert!(srv.catalog.seed_entropy([0x5d; 32]));
+    srv.catalog.add_user("admin", "pw", true);
+    let (_, tok) = srv.catalog.authenticate("admin", "pw").unwrap();
+    let jobs_resp = srv.handle(
+        &HttpRequest::get("/api/v1/transcode/jobs")
+            .with_header("Authorization", format!("Bearer {}", tok)),
+    );
     assert_eq!(jobs_resp.status, 200);
     assert!(jobs_resp.body_str().unwrap().contains("\"backend\":\"nvenc-nvdec\""));
 }
@@ -404,7 +454,10 @@ fn transcode_scheduler_segment_cache_abr_and_webvtt() {
 #[test]
 fn webui_dark_mode_tabs_watch_party_and_koito_endpoint() {
     let mut srv = MediaServer::default();
+    assert!(srv.catalog.seed_entropy([0x5e; 32]));
     srv.catalog.add_user("admin", "sexos", true);
+    let (_, tok) = srv.catalog.authenticate("admin", "sexos").unwrap();
+    let auth = format!("Bearer {}", tok);
 
     let ui = srv.handle(&HttpRequest::get("/"));
     assert_eq!(ui.status, 200);
@@ -420,6 +473,7 @@ fn webui_dark_mode_tabs_watch_party_and_koito_endpoint() {
 
     let wp = srv.handle(
         &HttpRequest::post("/api/v1/watch-party", r#"{"item_id":42,"start_secs":120,"host":"admin"}"#)
+            .with_header("Authorization", auth.clone())
             .with_now(1_700_000_500),
     );
     assert_eq!(wp.status, 201);
@@ -427,7 +481,9 @@ fn webui_dark_mode_tabs_watch_party_and_koito_endpoint() {
     assert!(wp_body.contains("\"room_id\":\"wp-"));
     assert!(wp_body.contains("item=42&t=120"));
 
-    let koito = srv.handle(&HttpRequest::get("/api/v1/koito/scrobbles"));
+    let koito = srv.handle(
+        &HttpRequest::get("/api/v1/koito/scrobbles").with_header("Authorization", auth),
+    );
     assert_eq!(koito.status, 200);
     assert!(koito.body_str().unwrap().contains("\"scrobbles\":[]"));
 

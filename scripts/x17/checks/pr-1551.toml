@@ -1,0 +1,41 @@
+# PR 1551: Daily apps — Valentine mail, Kaleidoscope about:meet WebRTC, and Tatami Leeloo Keychain.
+name = "pr-1551"
+about = "Valentine mail, Kaleidoscope about:meet WebRTC call room, and Tatami Keychain launch cleanly on x17 without faults"
+proof = "P3"
+
+[[step]]
+send = "run kaleidoscope about:meet"
+wait = 12
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', '\[web\.fatal\]']
+
+[[step]]
+shot = "pr-1551-meet.png"
+
+[[step]]
+send = "run valentine"
+wait = 10
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'valentine\.fatal']
+
+[[step]]
+grep = '\[valentine\.ready\]'
+within = 12
+
+[[step]]
+shot = "pr-1551-valentine.png"
+
+[[step]]
+send = "run tatami"
+wait = 10
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'settings\.fatal']
+
+[[step]]
+grep = '\[settings\.load\]'
+within = 12
+
+[[step]]
+shot = "pr-1551-settings.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'kaleidoscope', 'valentine', 'tatami']

@@ -32,7 +32,7 @@ pub struct A11yNode {
 }
 
 /// The Accessibility Tree built from a [`Dom`] and optional computed [`Style`]s.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct A11yTree {
     pub nodes: Vec<A11yNode>,
 }
