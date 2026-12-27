@@ -44,7 +44,14 @@ else
   echo "[drag.host.gate] WARN could not fetch Wine's PE DLLs: the CW3 Wine tests SKIP this run"
   unset CROSSDRESS_WINE_DIR
 fi
-(cd "$ROOT_DIR" && cargo test --locked -p sex-crossdress -- --nocapture 2>&1 | grep -E '^\[crossdress|^test result|FAILED|panicked' ; exit "${PIPESTATUS[0]}")
+if (cd "$ROOT_DIR" && cargo test --locked -p sex-crossdress -- --nocapture >"$TEST_DIR/crossdress.log" 2>&1); then
+  grep -E '^\[crossdress|^test result|FAILED|panicked' "$TEST_DIR/crossdress.log" || true
+else
+  rc=$?
+  echo "[drag.host.gate] FAIL sex-crossdress tests exited $rc (tail of full output):"
+  tail -n 120 "$TEST_DIR/crossdress.log"
+  exit "$rc"
+fi
 CROSS="$ROOT_DIR/crates/sex-crossdress/test"
 if command -v clang >/dev/null && command -v lld-link >/dev/null && command -v llvm-dlltool >/dev/null; then
   bash "$CROSS/build.sh" "$TEST_DIR/hello.exe"
@@ -78,7 +85,14 @@ if command -v clang >/dev/null && command -v lld-link >/dev/null && command -v l
     echo "[drag.host.gate] crossdress MSVC C-runtime test plugin matches its source"
   else
     echo "[drag.host.gate] crossdress test program rebuilt with LLVM $llvm_major (checked in: LLVM $(cat "$CROSS/LLVM_MAJOR")); running the rebuild"
-    (cd "$ROOT_DIR" && CROSSDRESS_EXE="$TEST_DIR/hello.exe" CROSSDRESS_CLAP="$TEST_DIR/gain.clap" CROSSDRESS_WINE_EXE="$TEST_DIR/wine_hello.exe" CROSSDRESS_CRT_EXE="$TEST_DIR/wine_crt.exe" CROSSDRESS_MSVC_EXE="$TEST_DIR/wine_msvc.exe" cargo test --locked -p sex-crossdress --test kvm -- --nocapture 2>&1 | grep -E '^\[crossdress\.kvm(\.clap|\.wine|\.crt|\.msvc|\.wineclap|\.msvcclap)?\] (stop|SKIP|exe|plugin|ok)|^test result|FAILED|panicked' ; exit "${PIPESTATUS[0]}")
+    if (cd "$ROOT_DIR" && CROSSDRESS_EXE="$TEST_DIR/hello.exe" CROSSDRESS_CLAP="$TEST_DIR/gain.clap" CROSSDRESS_WINE_EXE="$TEST_DIR/wine_hello.exe" CROSSDRESS_CRT_EXE="$TEST_DIR/wine_crt.exe" CROSSDRESS_MSVC_EXE="$TEST_DIR/wine_msvc.exe" cargo test --locked -p sex-crossdress --test kvm -- --nocapture >"$TEST_DIR/kvm.log" 2>&1); then
+      grep -E '^\[crossdress\.kvm(\.clap|\.wine|\.crt|\.msvc|\.wineclap|\.msvcclap)?\] (stop|SKIP|exe|plugin|ok)|^test result|FAILED|panicked' "$TEST_DIR/kvm.log" || true
+    else
+      rc=$?
+      echo "[drag.host.gate] FAIL sex-crossdress kvm test exited $rc (tail of full output):"
+      tail -n 120 "$TEST_DIR/kvm.log"
+      exit "$rc"
+    fi
   fi
 else
   echo "[drag.host.gate] SKIP no clang/lld-link: crossdress test program not rebuilt"
