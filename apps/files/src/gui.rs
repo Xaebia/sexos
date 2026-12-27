@@ -65,7 +65,7 @@ pub struct Gui {
     layout: Layout,
     pub view: View,
     sidebar: bool,
-    preview: bool,
+    pub(crate) preview: bool,
     pub hidden: bool,
     pub sort: (Sort, bool),
     pub(crate) back: Vec<Vec<u8>>,
@@ -140,6 +140,8 @@ fn menu_icon(cmd: Cmd) -> u8 {
         Cmd::Reload => icon::REFRESH,
         Cmd::Find => icon::SEARCH,
         Cmd::Network => icon::GLOBE,
+        Cmd::Print => icon::UPLOAD,
+        Cmd::Scan => icon::DOWNLOAD,
         Cmd::LockHome => icon::LOCK,
         Cmd::Disks => icon::SAVE,
         _ => icon::NONE,
@@ -174,7 +176,7 @@ impl Gui {
     }
     /// Items still waiting their turn (several pasted, trashed or deleted).
     pub fn queued(&self) -> bool { !self.queue.is_empty() }
-    fn save_look(&self, window: &mut Window) {
+    pub(crate) fn save_look(&self, window: &mut Window) {
         let v = match self.view { View::Icons => 0, View::Details => 1, View::Columns => 2 };
         let s = match self.sort.0 { Sort::Name => 0, Sort::Size => 1, Sort::Kind => 2, Sort::Modified => 3 };
         let _ = files::write(window, LOOK_FILE, &[v, self.sidebar as u8, self.preview as u8, self.hidden as u8, s, self.sort.1 as u8]);
@@ -372,6 +374,8 @@ impl App {
         match cmd {
             Cmd::Open => self.key(window, key(ENTER, false, false)),
             Cmd::OpenWith => self.key(window, key(crate::loom::KEY_O, true, true)),
+            Cmd::Print => self.print_open(window),
+            Cmd::Scan => self.scan_open(window),
             Cmd::Cut | Cmd::Copy => {
                 let cut = cmd == Cmd::Cut;
                 if multi {
@@ -452,10 +456,14 @@ impl App {
             Cmd::ViewAs(v) => self.set_view(window, v),
             Cmd::Allow => self.key(window, key(crate::KEY_Y, false, false)),
             Cmd::Deny => self.key(window, key(crate::KEY_N, false, false)),
-            Cmd::PickHere => match self.question.as_ref().map(|q| q.mode) {
-                Some(Pick::Open) => self.key(window, key(ENTER, false, false)),
-                Some(_) => self.key(window, key(crate::KEY_S, false, true)),
-                None => {}
+            Cmd::PickHere => match (self.question.as_ref().map(|q| q.mode), self.chooser.as_ref().map(|c| c.mode)) {
+                (Some(Pick::Open), _) => self.key(window, key(ENTER, false, false)),
+                (Some(_), _) => self.key(window, key(crate::KEY_S, false, true)),
+                (_, Some(sex_pdx::file_chooser::ChooserMode::OpenFile | sex_pdx::file_chooser::ChooserMode::OpenMultiple)) => {
+                    self.key(window, key(ENTER, false, false));
+                }
+                (_, Some(_)) => self.key(window, key(crate::KEY_S, false, true)),
+                (None, None) => {}
             },
             Cmd::PickCancel | Cmd::Cancel | Cmd::Stop => self.key(window, key(ESC, false, false)),
             Cmd::Ok => self.key(window, key(ENTER, false, false)),
@@ -607,7 +615,7 @@ impl App {
             }
         }
         // Type-ahead: letters jump to the first name that starts with them.
-        if !k.control && !k.alt && self.question.is_none() && self.confirm.is_none() && self.disk_ask.is_none() {
+        if !k.control && !k.alt && self.question.is_none() && self.chooser.is_none() && self.confirm.is_none() && self.disk_ask.is_none() {
             if let Some(ch) = sex_app::text(k).filter(|c| !c.is_control() && *c != ' ') {
                 let now = sex_pdx::get_ticks();
                 if now.saturating_sub(self.gui.typed.1) > 1000 { self.gui.typed.0.clear(); }
@@ -791,7 +799,12 @@ impl App {
             }
             Hit::PathBar => if !self.virtual_view() { self.input = Some((Input::Location, self.cwd.clone())); },
             Hit::View(v) => self.set_view(window, v),
-            Hit::Preview => { self.gui.preview = !self.gui.preview; self.gui.save_look(window); }
+            Hit::Preview => {
+                self.gui.preview = !self.gui.preview;
+                self.quicklook.open = self.gui.preview;
+                self.quicklook.invalidate();
+                self.gui.save_look(window);
+            }
             Hit::Sidebar => { self.gui.sidebar = !self.gui.sidebar; self.gui.save_look(window); }
             Hit::Search => if self.input.is_none() { self.key(window, key(crate::KEY_F, false, true)); },
             Hit::More => {
@@ -922,7 +935,10 @@ impl App {
                 let n = self.gui.sel.len();
                 let archive = !e.dir && crate::archive::is_archive(&e.name);
                 rows.push((if e.dir { "Open".into() } else { "Open".into() }, "Enter", Some(Cmd::Open), n == 1, false));
-                if !e.dir && !virt { rows.push(("Open With\u{2026}".into(), "Ctrl+Shift+O", Some(Cmd::OpenWith), n == 1, false)); }
+                if !e.dir && !virt {
+                    rows.push(("Open With\u{2026}".into(), "Ctrl+Shift+O", Some(Cmd::OpenWith), n == 1, false));
+                    rows.push(("Print\u{2026}".into(), "Ctrl+P", Some(Cmd::Print), n == 1, false));
+                }
                 if e.dir && !virt { rows.push(("Open in New Tab".into(), "Middle click", Some(Cmd::OpenInTab), n == 1, false)); }
                 sep(&mut rows);
                 if in_trash {
@@ -983,6 +999,7 @@ impl App {
                 sep(&mut rows);
                 rows.push(("Disks".into(), "Ctrl+D", Some(Cmd::Disks), !busy, false));
                 if self.portal { rows.push(("Network Places".into(), "Ctrl+Shift+P", Some(Cmd::Network), !busy, false)); }
+                if !virt && self.portal { rows.push(("Scan Document\u{2026}".into(), "", Some(Cmd::Scan), !busy, false)); }
                 if disk_root(&self.cwd) != b"/" && !in_trash { rows.push(("Eject This Disk".into(), "Ctrl+E", Some(Cmd::Eject), !busy, false)); }
                 if in_trash { rows.push(("Empty Trash".into(), "Ctrl+E", Some(Cmd::EmptyTrash), !busy && !self.entries.is_empty(), true)); }
                 if self.portal { rows.push(("Lock or Encrypt Home\u{2026}".into(), "Ctrl+K", Some(Cmd::LockHome), !busy, false)); }
@@ -1080,6 +1097,8 @@ impl App {
                 }
             }
         }
+        self.quicklook.open = self.gui.preview;
+        self.refresh_quicklook(window);
         let tool = self.loom_tool();
         let notes: Vec<String> = self.entries.iter().enumerate().map(|(i, e)| {
             let mut s = match self.origins.get(i) { Some(Some(o)) => format!("from {}", shown(o)), _ => String::new() };
@@ -1124,7 +1143,7 @@ impl App {
         let (sheet_title, sheet_msg, sheet_ok, sheet_hint): (String, String, &str, &'static str) = match (&self.input, &self.loom.prompt) {
             (Some((Input::Rename(p), _)), _) => ("Rename".into(), format!("A new name for \u{201c}{}\u{201d}.", shown(base(p))), "Rename", ""),
             (Some((Input::NewFolder, _)), _) => ("New Folder".into(), format!("Make a folder in {}.", shown(base(&self.cwd)).trim().is_empty().then_some("this folder").unwrap_or(shown(base(&self.cwd)))), "Create", "Untitled folder"),
-            (Some((Input::SaveAs, _)), _) => ("Save As".into(), format!("{} will save the file here, in {}.", self.question.as_ref().map_or("The program", |q| shown(&q.program)), shown(&self.cwd)), "Save", "File name"),
+            (Some((Input::SaveAs, _)), _) => ("Save As".into(), format!("{} will save the file here, in {}.", self.question.as_ref().map_or(if self.chooser.is_some() { "The application" } else { "The program" }, |q| shown(&q.program)), shown(&self.cwd)), "Save", "File name"),
             (Some((Input::Password(sec), _)), _) => match sec {
                 Secret::Unlock => ("Unlock Home".into(), "Type the password of your encrypted home.".into(), "Unlock", "Password"),
                 Secret::New => ("Encrypt Home".into(), self.status.clone(), "Continue", "8 or more characters"),
@@ -1167,6 +1186,23 @@ impl App {
             };
             banner_text = Some(t);
             Some(Banner { text: banner_text.as_deref().unwrap_or(""), buttons: vec![Button { label: "Cancel", cmd: Cmd::PickCancel, style: Style::Plain }, Button { label: ok, cmd: Cmd::PickHere, style: Style::Primary }] })
+        } else if let Some(c) = &self.chooser {
+            let (t, ok) = match c.mode {
+                sex_pdx::file_chooser::ChooserMode::OpenFile | sex_pdx::file_chooser::ChooserMode::OpenMultiple => (
+                    format!("Portal request #{}: choose a file to open.", c.sequence),
+                    "Open",
+                ),
+                sex_pdx::file_chooser::ChooserMode::SaveFile => (
+                    format!("Portal request #{}: choose where to save.", c.sequence),
+                    "Save Here\u{2026}",
+                ),
+                sex_pdx::file_chooser::ChooserMode::PickFolder => (
+                    format!("Portal request #{}: choose a folder.", c.sequence),
+                    "Choose This Folder",
+                ),
+            };
+            banner_text = Some(t);
+            Some(Banner { text: banner_text.as_deref().unwrap_or(""), buttons: vec![Button { label: "Cancel", cmd: Cmd::PickCancel, style: Style::Plain }, Button { label: ok, cmd: Cmd::PickHere, style: Style::Primary }] })
         } else { banner_text = None; let _ = &banner_text; None };
         let menu = self.gui.menu.as_ref().map(|m| Menu { x: m.x, y: m.y, rows: m.rows.iter().map(|r| MenuRow { label: &r.0, keys: r.1, enabled: r.3, danger: r.4 }).collect() });
         let n = self.entries.len();
@@ -1181,10 +1217,31 @@ impl App {
             _ => None,
         };
         let cursor_entry = self.entries.get(self.cursor);
+        let ql_note = if self.gui.preview {
+            self.quicklook.preview.as_ref().map(|ql| {
+                let mut combined = notes.get(self.cursor).cloned().unwrap_or_default();
+                let summary = ql.summary_note();
+                if !summary.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&summary);
+                }
+                combined
+            })
+        } else {
+            None
+        };
+        let ql_thumb = if self.gui.preview {
+            self.quicklook.preview.as_ref().and_then(|ql| ql.thumb_pixels())
+        } else {
+            None
+        };
         let preview = cursor_entry.filter(|_| self.gui.preview).map(|e| look::Preview {
             name: shown(&e.name), kind: sex_icons::file_for(&e.name, e.dir), kind_label: look::kind_label(sex_icons::file_for(&e.name, e.dir), e.dir),
             dir: e.dir, size: e.size, modified: self.gui.mtimes.get(&e.name).copied().filter(|m| *m > 1_000_000_000),
-            thumb: thumbs.picture(&join(cwd, &e.name)), note: notes.get(self.cursor).map_or("", |s| s.as_str()),
+            thumb: thumbs.picture(&join(cwd, &e.name)).or(ql_thumb),
+            note: ql_note.as_deref().unwrap_or_else(|| notes.get(self.cursor).map_or("", |s| s.as_str())),
         });
         let empty = if self.found.is_some() { "Nothing found" } else if base(&self.cwd) == TRASH { "The Trash is empty" } else { "This folder is empty" };
         let follow = self.gui.follow.then_some(self.cursor);

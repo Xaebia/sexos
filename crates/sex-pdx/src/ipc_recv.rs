@@ -37,6 +37,12 @@ pub fn pdx_call_recv(slot: u64, opcode: u64, arg0: u64, arg1: u64, arg2: u64) ->
     Ok(event(t, from, a0, a1, a2))
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub fn pdx_call_recv(_slot: u64, _opcode: u64, _arg0: u64, _arg1: u64, _arg2: u64) -> Result<Option<PdxMessage>, u64> {
+    Err(crate::ERR_CAP_INVALID)
+}
+
 /// `pdx_reply_wait`, and the next inbox event (usually the next request) in registers.
 /// `Err(())`: the reply was refused and nothing waited, as `pdx_reply_wait` returning 1.
 #[cfg(target_arch = "x86_64")]

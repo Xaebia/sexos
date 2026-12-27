@@ -10,7 +10,10 @@ name = "aftercare"
 path = "src/main.rs"
 
 [dependencies]
-aftercare-core = { path = "../../crates/aftercare-core" }
+aftercare-core = { path = "../../crates/aftercare-core", features = ["remote"] }
+leeloo-keychain = { path = "../../crates/leeloo-keychain" }
+loom-remote = { path = "../../crates/loom-remote" }
+sex-ssh = { path = "../../crates/sex-ssh" }
 # rust-random, MIT/Apache-2.0: the engine takes a rand_core 0.6 CryptoRng.
 rand_core = { version = "=0.6.4", default-features = false }
 # RustCrypto, MIT/Apache-2.0: the random pool, and the hashes restore reports.

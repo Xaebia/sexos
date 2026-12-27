@@ -1,0 +1,2 @@
+change = 169
+reason = "Crossing PRs (#1514 program pool slice 1 + virtio-blk lease + power-suspend merge): origin/master 98df38201 added crates/sex-program-rules/src/program_pool.rs and kernel virtio-blk/program-pool lines without a matching spec/privileged_budget/ raise; kernel/src stays within budget and this brings the combined privileged ceiling to measured 40,335."

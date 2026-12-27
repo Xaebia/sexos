@@ -46,6 +46,17 @@ pub fn run(browser: &mut Browser, include_net: bool) -> (String, Summary) {
     // Test 3: Audio/Video decode, pixel hash, seek accuracy & sexbell PCM playback
     results.push(run_media_av_sexbell_test());
 
+    // Test 3b: WebKit JSC + PAL bridge probe (honestly skips when built without SEXOS_JSC_LIB_DIR)
+    if crate::webkit_backend::JscSession::is_linked() {
+        let t0 = sex_pdx::get_ticks();
+        match browser.jsc_smoke() {
+            Ok(detail) => results.push(CaseResult::pass("jsc_bridge", sex_pdx::get_ticks().saturating_sub(t0), detail)),
+            Err(err) => results.push(CaseResult::fail("jsc_bridge", sex_pdx::get_ticks().saturating_sub(t0), err)),
+        }
+    } else {
+        results.push(CaseResult::skip("jsc_bridge", 0, "JSC not linked in this build"));
+    }
+
     // Test 4: Live YouTube HTTPS/TLS 1.3 + /oembed + watch DASH/MSE probe (when --selftest-net)
     if include_net {
         results.push(run_youtube_net_probe(browser));

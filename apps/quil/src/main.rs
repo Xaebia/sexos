@@ -62,7 +62,8 @@ impl Host for Sys<'_> {
     fn pick(&mut self, kind: Pick, name: &[u8]) -> Option<Vec<u8>> {
         let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
         let mode = match kind { Pick::Open => files::Pick::Open, Pick::Save => files::Pick::Save, Pick::Folder => files::Pick::Folder };
-        files::pick(self.window, mode, name, &mut out).ok().map(|p| p.to_vec())
+        let picked = files::pick(self.window, mode, name, &mut out).ok()?;
+        sex_app::doc::validate_picked_grant(picked, true, kind == Pick::Folder).ok()
     }
     fn copy(&mut self, text: &str) { let _ = clipboard::copy(self.window, text); }
     fn paste(&mut self) -> Option<String> { clipboard::paste(self.window).ok().map(String::from) }

@@ -10,11 +10,14 @@ Runs existing in-house fast gates and simulates merging `--head` onto `--base`
   - `scripts/self_wait_pin.py check` (review pin guard)
   - `ports/mesa/check_wire.py` (Rust/C NVK & swapchain wire constant guard)
   - `scripts/x17/checks/pr-<N>.toml` (existence & TOML parse check when `--pr N`)
+  - `scripts/check_tls_platform.py` (path-triggered when TLS/crypto files touched)
   - `git merge-tree --write-tree` against `--base`
   - `git merge-tree --write-tree` against live `mergeQueue(branch: ...)` (`--mq`)
-  - Optional path-matched bench hooks (`--run-benches`):
+  - `scripts/ci/pr_overlap_radar.py` against changed files (`--overlap`)
+  - Optional path-matched bench hooks (`--run-benches` / `--benches`):
     - `hyperion` (`scripts/hyperion_bench.py`)
     - `pixel_glyph` (`scripts/pixel_glyph_bench.py`)
+    - `core_perf` (`scripts/core_perf_bench.py`, optional when absent unless requested)
 
 Pure Python 3 stdlib (zero external dependencies). Exit 0 on PASS/WARN, 1 on
 FAIL/CONFLICT.
@@ -39,9 +42,32 @@ from typing import Any
 
 DEFAULT_SLACK_WARN = 10
 SUBPROCESS_TIMEOUT_S = 30
+TLS_TIMEOUT_S = 75
+OVERLAP_TIMEOUT_S = 30.0
 BENCH_TIMEOUT_S = 120
 GH_TIMEOUT_S = 15
 FETCH_TIMEOUT_S = 20
+
+# Path triggers for `scripts/check_tls_platform.py` (directory prefixes end with `/`).
+TLS_TRIGGER_PATHS: tuple[str, ...] = (
+    "crates/sex-tls/",
+    "crates/sex-trust-config/",
+    "crates/sex-http/",
+    "crates/sex-net/",
+    "crates/sex-net-config/",
+    "crates/sex-dtls/",
+    "crates/sex-crypt/",
+    "crates/kaleidoscope/",
+    "apps/kaleidoscope/",
+    "crates/sexnet/",
+    "servers/sexnet/",
+    "vendor/embedded-tls-0.19.0/",
+    "Cargo.toml",
+    "Cargo.lock",
+    "sexos_build_spec.toml",
+    "x86_64-sex.json",
+    "scripts/check_tls_platform.py",
+)
 
 # Grounded in this repo's crate layout: CSS/DOM/layout live in crates/sex-html/,
 # text shaping in crates/sex-shape/, and canvas/SVG rasterization in crates/sex-canvas/.
@@ -77,7 +103,35 @@ BENCH_HOOKS: tuple[dict[str, Any], ...] = (
             "docs/perf/pixel_glyph_baseline.json",
         ),
     },
+    {
+        "name": "core_perf",
+        "script": "scripts/core_perf_bench.py",
+        "baseline": "docs/perf/core_perf_baseline.json",
+        "baseline_optional": True,
+        "paths": (
+            "crates/climax-core/",
+            "crates/gaze-core/",
+            "crates/moan-core/",
+            "crates/tailor-core/",
+            "crates/sexgate-core/",
+            "crates/sex-pdx/",
+            "crates/sex-io-ring/",
+            "crates/sex-std/",
+            "crates/sex-codecs/",
+            "crates/sex-splice/",
+            "crates/sex-media/",
+            "crates/sex-app/",
+            "crates/sex-memmap2/",
+            "kernel/",
+            "apps/bench/",
+            "tools/bench/",
+            "scripts/core_perf_bench.py",
+            "docs/perf/core_perf_baseline.json",
+        ),
+    },
 )
+
+VALID_BENCH_NAMES: tuple[str, ...] = tuple(h["name"] for h in BENCH_HOOKS)
 
 _BENCH_JSON_METRIC_CONTAINERS = frozenset({"metrics", "results", "deltas", "timings"})
 _METRIC_STR_META_KEYS = frozenset({"unit", "direction", "label", "host_caveat"})
@@ -195,7 +249,7 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     try:
         proc.communicate(timeout=5)
     except subprocess.TimeoutExpired:
-        for pipe in (proc.stdout, proc.stderr):
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None:
                 pipe.close()
         try:
@@ -209,6 +263,7 @@ def _run(
     cwd: Path,
     timeout: float = SUBPROCESS_TIMEOUT_S,
     env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> tuple[int, str, str, str | None]:
     """Run subprocess safely, killing its process group on timeout."""
     try:
@@ -216,6 +271,7 @@ def _run(
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd),
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -226,7 +282,7 @@ def _run(
                 start_new_session=True,
             )
             try:
-                out, err = proc.communicate(timeout=timeout)
+                out, err = proc.communicate(input=stdin_text, timeout=timeout)
             except subprocess.TimeoutExpired:
                 _kill_process_group(proc)
                 return -1, "", "", f"timed out after {timeout}s"
@@ -242,6 +298,7 @@ def _run(
             timeout=timeout,
             env=env,
             check=False,
+            **({"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}),
         )
         return proc_res.returncode, proc_res.stdout, proc_res.stderr, None
     except subprocess.TimeoutExpired:
@@ -367,10 +424,10 @@ def check_abi_freeze(repo_root: Path) -> dict[str, Any]:
     report: dict[str, Any] = {}
     if out.strip():
         try:
-            loaded = json.loads(out)
+            loaded = _strict_json_loads(out)
             if isinstance(loaded, dict):
                 report = loaded
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             report = {}
 
     if rc == 0:
@@ -775,8 +832,8 @@ def check_merge_queue(
         return _result("merge_queue", "SKIPPED", start, f"gh api graphql failed: {detail}")
 
     try:
-        payload = json.loads(out)
-    except json.JSONDecodeError as exc:
+        payload = _strict_json_loads(out)
+    except (json.JSONDecodeError, ValueError) as exc:
         return _result("merge_queue", "SKIPPED", start, f"invalid gh GraphQL JSON: {exc}")
 
     if not isinstance(payload, dict):
@@ -1044,7 +1101,7 @@ def normalize_repo_path(path: str) -> str:
     return norm
 
 
-def matches_bench_paths(changed_paths: list[str], patterns: tuple[str, ...]) -> list[str]:
+def matches_path_patterns(changed_paths: list[str], patterns: tuple[str, ...]) -> list[str]:
     """Return sorted unique changed paths matching dir prefixes (`dir/`) or exact files."""
     matched: set[str] = set()
     for raw in changed_paths:
@@ -1060,6 +1117,11 @@ def matches_bench_paths(changed_paths: list[str], patterns: tuple[str, ...]) -> 
                 matched.add(norm)
                 break
     return sorted(matched)
+
+
+def matches_bench_paths(changed_paths: list[str], patterns: tuple[str, ...]) -> list[str]:
+    """Return sorted unique changed paths matching bench dir prefixes (`dir/`) or exact files."""
+    return matches_path_patterns(changed_paths, patterns)
 
 
 def _list_changed_files(
@@ -1093,6 +1155,24 @@ def _list_changed_files(
 
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _strict_json_loads(text: str) -> Any:
+    """Parse JSON strictly, rejecting NaN/Infinity constants and duplicate object keys."""
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_no_duplicate_json_keys,
+    )
 
 
 def _validate_numeric_tree(
@@ -1226,7 +1306,7 @@ def validate_bench_json(
         return None, None, None
 
     try:
-        loaded = json.loads(stripped, parse_constant=_reject_json_constant)
+        loaded = _strict_json_loads(stripped)
     except (json.JSONDecodeError, ValueError) as exc:
         return None, f"malformed bench JSON output: {exc}", None
 
@@ -1299,14 +1379,544 @@ def validate_bench_json(
     return loaded, None, status_override
 
 
+def check_tls_platform(
+    repo_root: Path,
+    base_oid: str | None,
+    head_oid: str | None,
+    changed_paths: list[str] | None = None,
+    diff_err: str | None = None,
+    timeout: float = TLS_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Run scripts/check_tls_platform.py automatically when TLS/crypto paths are touched."""
+    start = _now_ms()
+    if changed_paths is None and diff_err is None:
+        if not base_oid or not head_oid:
+            return _result(
+                "tls_platform",
+                "SKIPPED",
+                start,
+                "base or head commit unresolved",
+                {"matched_paths": [], "reason": "base or head commit unresolved"},
+            )
+        changed_paths, diff_err = _list_changed_files(repo_root, base_oid, head_oid)
+
+    if diff_err is not None or changed_paths is None:
+        return _result(
+            "tls_platform",
+            "FAIL",
+            start,
+            diff_err or "git diff failed",
+            {"reason": "git diff failed"},
+        )
+
+    matched = matches_path_patterns(changed_paths, TLS_TRIGGER_PATHS)
+    if not matched:
+        return _result(
+            "tls_platform",
+            "SKIPPED",
+            start,
+            "no TLS/crypto paths touched",
+            {"matched_paths": []},
+        )
+
+    script_rel = "scripts/check_tls_platform.py"
+    script = repo_root / script_rel
+    if script.is_symlink() and not script.is_file():
+        return _result(
+            "tls_platform",
+            "FAIL",
+            start,
+            f"broken tls_platform script symlink: {script_rel}",
+            {"script": script_rel, "matched_paths": matched, "reason": "broken symlink"},
+        )
+    if script.exists() and not script.is_file():
+        return _result(
+            "tls_platform",
+            "FAIL",
+            start,
+            f"tls_platform script is not a regular file: {script_rel}",
+            {"script": script_rel, "matched_paths": matched, "reason": "not a file"},
+        )
+    if not script.exists():
+        return _result(
+            "tls_platform",
+            "FAIL",
+            start,
+            f"missing tls_platform script: {script_rel}",
+            {"script": script_rel, "matched_paths": matched, "reason": "missing script"},
+        )
+
+    rc, out, err, run_err = _run(
+        [sys.executable, str(script), "--root", str(repo_root)],
+        repo_root,
+        timeout=timeout,
+    )
+    if run_err is not None:
+        return _result(
+            "tls_platform",
+            "FAIL",
+            start,
+            f"exec error: {run_err}",
+            {"script": script_rel, "matched_paths": matched, "reason": "exec error", "error": run_err},
+        )
+
+    report: dict[str, Any] | None = None
+    json_err: str | None = None
+    if out.strip():
+        try:
+            loaded = _strict_json_loads(out)
+            if isinstance(loaded, dict):
+                report = loaded
+            else:
+                json_err = "malformed check_tls_platform JSON: root must be an object"
+        except (json.JSONDecodeError, ValueError) as exc:
+            json_err = f"malformed check_tls_platform JSON: {exc}"
+    else:
+        json_err = "empty output from check_tls_platform.py"
+
+    details: dict[str, Any] = {
+        "script": script_rel,
+        "matched_paths": matched,
+        "returncode": rc,
+    }
+    if report is not None:
+        details["report"] = report
+
+    if json_err is not None:
+        detail = _tail(err) or _tail(out) or json_err
+        summary = f"exit {rc}: {detail}" if rc != 0 else json_err
+        details["reason"] = "tls policy failed" if rc != 0 else "invalid json"
+        return _result("tls_platform", "FAIL", start, summary, details)
+
+    assert report is not None
+    ok_val = report.get("ok")
+    if not isinstance(ok_val, bool):
+        details["reason"] = "invalid json"
+        return _result(
+            "tls_platform",
+            "FAIL",
+            start,
+            "malformed check_tls_platform JSON: 'ok' must be a boolean",
+            details,
+        )
+
+    raw_errors = report.get("errors")
+    if raw_errors is not None and not isinstance(raw_errors, list):
+        details["reason"] = "invalid json"
+        return _result(
+            "tls_platform",
+            "FAIL",
+            start,
+            "malformed check_tls_platform JSON: 'errors' must be a list",
+            details,
+        )
+    errors = raw_errors or []
+
+    if rc != 0 or ok_val is False or errors:
+        if errors:
+            msgs = [str(e) for e in errors[:3]]
+            summary = f"{len(errors)} violation(s): " + "; ".join(msgs)
+        else:
+            summary = f"exit {rc}: {_tail(err) or _tail(out) or 'TLS platform policy failed'}"
+        details["reason"] = "tls policy violated"
+        return _result("tls_platform", "FAIL", start, summary, details)
+
+    packages = report.get("packages")
+    graph_sha = report.get("graph_sha256")
+    summary = f"{len(matched)} TLS path(s) touched; TLS policy verified"
+    if isinstance(packages, dict):
+        summary += f" ({len(packages)} graph pkg(s))"
+    if isinstance(graph_sha, str) and graph_sha:
+        summary += f" [sha256:{graph_sha[:12]}]"
+    return _result("tls_platform", "PASS", start, summary, details)
+
+
+def check_overlap(
+    repo_root: Path,
+    base_ref: str,
+    head_ref: str,
+    enabled: bool = False,
+    overlap_base: str | None = None,
+    base_oid: str | None = None,
+    head_oid: str | None = None,
+    pr: int | None = None,
+    overlap_timeout: float = OVERLAP_TIMEOUT_S,
+    changed_paths: list[str] | None = None,
+    diff_err: str | None = None,
+) -> dict[str, Any]:
+    """Run scripts/ci/pr_overlap_radar.py against changed files when --overlap is enabled."""
+    start = _now_ms()
+    if not enabled:
+        return _result("pr_overlap", "SKIPPED", start, "--overlap not specified")
+
+    timeout = _valid_bench_timeout(overlap_timeout)
+    if timeout is None:
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            f"invalid overlap timeout: {overlap_timeout!r}",
+            {"reason": "invalid timeout"},
+        )
+
+    script_rel = "scripts/ci/pr_overlap_radar.py"
+    script = repo_root / script_rel
+    if script.is_symlink() and not script.is_file():
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            f"broken overlap script symlink: {script_rel}",
+            {"script": script_rel, "reason": "broken symlink"},
+        )
+    if not script.is_file():
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            f"missing overlap script: {script_rel}",
+            {"script": script_rel, "reason": "missing script"},
+        )
+
+    eff_base_ref = overlap_base if overlap_base is not None else base_ref
+    if overlap_base is not None:
+        stripped = overlap_base.strip() if isinstance(overlap_base, str) else ""
+        if not stripped or stripped.startswith("-"):
+            return _result(
+                "pr_overlap",
+                "FAIL",
+                start,
+                f"invalid --overlap-base ref: {overlap_base!r}",
+                {"overlap_base": overlap_base, "reason": "invalid overlap_base"},
+            )
+        eff_base_oid, base_err = _resolve_commit(repo_root, stripped)
+        if eff_base_oid is None:
+            return _result(
+                "pr_overlap",
+                "FAIL",
+                start,
+                f"cannot resolve --overlap-base '{stripped}': {base_err}",
+                {"overlap_base": stripped, "reason": "invalid overlap_base"},
+            )
+        if head_oid is None:
+            head_oid, head_err = _resolve_commit(repo_root, head_ref)
+            if head_oid is None:
+                return _result(
+                    "pr_overlap",
+                    "FAIL",
+                    start,
+                    f"cannot resolve head '{head_ref}': {head_err}",
+                    {"head": head_ref, "reason": "invalid head"},
+                )
+        paths, d_err = _list_changed_files(repo_root, eff_base_oid, head_oid)
+    else:
+        if base_oid is None:
+            base_oid, base_err = _resolve_commit(repo_root, base_ref)
+            if base_oid is None:
+                return _result(
+                    "pr_overlap",
+                    "FAIL",
+                    start,
+                    f"cannot resolve base '{base_ref}': {base_err}",
+                    {"base": base_ref, "reason": "invalid base"},
+                )
+        if head_oid is None:
+            head_oid, head_err = _resolve_commit(repo_root, head_ref)
+            if head_oid is None:
+                return _result(
+                    "pr_overlap",
+                    "FAIL",
+                    start,
+                    f"cannot resolve head '{head_ref}': {head_err}",
+                    {"head": head_ref, "reason": "invalid head"},
+                )
+        if changed_paths is not None or diff_err is not None:
+            paths, d_err = changed_paths, diff_err
+        else:
+            paths, d_err = _list_changed_files(repo_root, base_oid, head_oid)
+
+    if d_err is not None or paths is None:
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            d_err or "git diff failed",
+            {"base": eff_base_ref, "reason": "git diff failed"},
+        )
+
+    if not paths:
+        return _result(
+            "pr_overlap",
+            "SKIPPED",
+            start,
+            f"no changed files between {eff_base_ref} and {head_ref}",
+            {
+                "base": eff_base_ref,
+                "head": head_ref,
+                "changed_paths": [],
+                "reason": "no changed paths",
+            },
+        )
+
+    cmd = [
+        sys.executable,
+        str(script),
+        "check-paths",
+        "--repo-root",
+        str(repo_root),
+        "--paths-file",
+        "-",
+        "--timeout",
+        f"{max(0.1, timeout):g}",
+        "--json",
+    ]
+    valid_pr = _valid_pr_number(pr)
+    if valid_pr is not None:
+        cmd.extend(["--exclude-pr", str(valid_pr)])
+
+    rc, out, err, run_err = _run(
+        cmd,
+        repo_root,
+        timeout=timeout,
+        stdin_text="\n".join(paths) + "\n",
+    )
+    if run_err is not None:
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            f"exec error: {run_err}",
+            {
+                "script": script_rel,
+                "base": eff_base_ref,
+                "changed_paths": paths,
+                "reason": "exec error",
+                "error": run_err,
+            },
+        )
+
+    report: dict[str, Any] | None = None
+    json_err: str | None = None
+    if out.strip():
+        try:
+            loaded = _strict_json_loads(out)
+            if isinstance(loaded, dict):
+                report = loaded
+            else:
+                json_err = "malformed overlap JSON: root must be an object"
+        except (json.JSONDecodeError, ValueError) as exc:
+            json_err = f"malformed overlap JSON: {exc}"
+    else:
+        json_err = "empty output from pr_overlap_radar.py"
+
+    details: dict[str, Any] = {
+        "script": script_rel,
+        "base": eff_base_ref,
+        "head": head_ref,
+        "changed_paths": paths,
+        "returncode": rc,
+    }
+    if report is not None:
+        details["radar"] = report
+
+    if json_err is not None or report is None:
+        detail = _tail(err) or _tail(out) or json_err or "invalid overlap output"
+        summary = f"overlap check failed (exit {rc}): {detail}" if rc != 0 else json_err or detail
+        details["reason"] = "invalid overlap output"
+        return _result("pr_overlap", "FAIL", start, summary, details)
+
+    radar_ok = report.get("ok")
+    radar_status = report.get("status")
+    overlaps = report.get("overlaps")
+    summary_obj = report.get("summary")
+    raw_warnings = report.get("warnings")
+
+    if radar_ok is not None and not isinstance(radar_ok, bool):
+        details["reason"] = "invalid overlap output"
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            "malformed overlap JSON: 'ok' must be a boolean",
+            details,
+        )
+    if overlaps is not None and not isinstance(overlaps, list):
+        details["reason"] = "invalid overlap output"
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            "malformed overlap JSON: 'overlaps' must be a list",
+            details,
+        )
+    if raw_warnings is not None and (
+        not isinstance(raw_warnings, list) or not all(isinstance(w, str) for w in raw_warnings)
+    ):
+        details["reason"] = "invalid overlap output"
+        return _result(
+            "pr_overlap",
+            "FAIL",
+            start,
+            "malformed overlap JSON: 'warnings' must be a list of strings",
+            details,
+        )
+    warnings = list(raw_warnings or [])
+
+    if rc == 0:
+        if radar_ok is False or radar_status in {"CONFLICT", "ERROR"}:
+            details["reason"] = "contradictory overlap status"
+            return _result(
+                "pr_overlap",
+                "FAIL",
+                start,
+                f"overlap check contradiction: exit 0 with ok={radar_ok} status={radar_status}",
+                details,
+                warnings,
+            )
+        if radar_status not in {"DISJOINT", "WARN_STALE_ONLY"} or radar_ok is not True:
+            details["reason"] = "unexpected overlap status"
+            return _result(
+                "pr_overlap",
+                "FAIL",
+                start,
+                f"malformed overlap JSON: unexpected status={radar_status!r} ok={radar_ok!r}",
+                details,
+                warnings,
+            )
+        scanned = summary_obj.get("open_prs_scanned", "?") if isinstance(summary_obj, dict) else "?"
+        if radar_status == "WARN_STALE_ONLY":
+            warn_prs = summary_obj.get("warning_prs", []) if isinstance(summary_obj, dict) else []
+            pr_txt = (
+                ", ".join(f"#{p}" for p in warn_prs[:5])
+                if isinstance(warn_prs, list) and warn_prs
+                else "open PR(s)"
+            )
+            return _result(
+                "pr_overlap",
+                "WARN",
+                start,
+                f"stale/draft overlap with {pr_txt} ({len(paths)} path(s) checked)",
+                details,
+                warnings,
+            )
+        return _result(
+            "pr_overlap",
+            "PASS",
+            start,
+            f"disjoint across {scanned} open PR(s) ({len(paths)} path(s) checked)",
+            details,
+            warnings,
+        )
+
+    if rc == 1 and radar_status == "CONFLICT":
+        ov_list = [o for o in (overlaps or []) if isinstance(o, dict)]
+        blocking = [o for o in ov_list if o.get("blocking", True)] or ov_list
+        details["overlaps"] = ov_list
+        parts: list[str] = []
+        for ov in blocking[:4]:
+            pr_num = ov.get("pr", "?")
+            ov_paths = [
+                m["pr_path"]
+                for m in ov.get("overlapping_paths", [])
+                if isinstance(m, dict) and isinstance(m.get("pr_path"), str)
+            ]
+            path_txt = ", ".join(ov_paths[:3])
+            if len(ov_paths) > 3:
+                path_txt += f", +{len(ov_paths) - 3} more"
+            parts.append(f"PR #{pr_num}" + (f" ({path_txt})" if path_txt else ""))
+        if len(blocking) > 4:
+            parts.append(f"+{len(blocking) - 4} more")
+        summary = f"conflict with {len(blocking) or '?'} open PR(s): " + (
+            "; ".join(parts) if parts else "overlap detected"
+        )
+        details["reason"] = "pr overlap conflict"
+        return _result("pr_overlap", "CONFLICT", start, summary, details, warnings)
+
+    err_msg = (
+        report.get("error")
+        if isinstance(report.get("error"), str) and report.get("error")
+        else (_tail(err) or _tail(out) or f"exit {rc}")
+    )
+    details["reason"] = "overlap check failed"
+    return _result(
+        "pr_overlap",
+        "FAIL",
+        start,
+        f"overlap check failed (exit {rc}): {err_msg}",
+        details,
+        warnings,
+    )
+
+
+def parse_bench_allowlist(
+    raw_benches: str | list[str] | tuple[str, ...] | None,
+    valid_names: tuple[str, ...] = VALID_BENCH_NAMES,
+) -> tuple[str, ...] | None:
+    """Validate and normalize `--benches` suite selection."""
+    if raw_benches is None:
+        return None
+    if isinstance(raw_benches, str):
+        entries: list[str] = [raw_benches]
+    elif isinstance(raw_benches, (list, tuple)):
+        entries = list(raw_benches)
+    else:
+        raise ValueError(f"invalid --benches value: {raw_benches!r}")
+
+    if not entries:
+        raise ValueError("--benches must name at least one benchmark suite")
+
+    valid_set = set(valid_names)
+    selected: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError(f"invalid --benches entry: {entry!r}")
+        for part in entry.split(","):
+            token = part.strip()
+            if not token:
+                raise ValueError("--benches contains an empty benchmark suite name")
+            if token not in valid_set:
+                raise ValueError(
+                    f"unknown bench suite {token!r}; valid: {', '.join(valid_names)}"
+                )
+            if token not in seen:
+                seen.add(token)
+                selected.append(token)
+    return tuple(selected)
+
+
 def check_bench_hooks(
     repo_root: Path,
     base_oid: str | None,
     head_oid: str | None,
     bench_timeout: float = BENCH_TIMEOUT_S,
     hooks: tuple[dict[str, Any], ...] = BENCH_HOOKS,
+    benches: str | list[str] | tuple[str, ...] | None = None,
+    changed_paths: list[str] | None = None,
+    diff_err: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run path-matched bench hooks sequentially, failing closed on errors/regressions."""
+    valid_names = tuple(h["name"] for h in hooks)
+    try:
+        selected_names = parse_bench_allowlist(benches, valid_names=valid_names)
+    except ValueError as exc:
+        return [
+            _result(
+                "benches",
+                "FAIL",
+                _now_ms(),
+                str(exc),
+                {"reason": "invalid bench allowlist", "error": str(exc)},
+            )
+        ]
+
+    explicit_names = set(selected_names) if selected_names is not None else set()
+    active_hooks = (
+        tuple(h for h in hooks if h["name"] in explicit_names)
+        if selected_names is not None
+        else hooks
+    )
+
     timeout = _valid_bench_timeout(bench_timeout)
     if timeout is None:
         start = _now_ms()
@@ -1318,11 +1928,57 @@ def check_bench_hooks(
                 f"invalid bench timeout: {bench_timeout!r}",
                 {"bench": hook["name"], "script": hook["script"], "reason": "invalid timeout"},
             )
-            for hook in hooks
+            for hook in active_hooks
         ]
 
     if not base_oid or not head_oid:
         start = _now_ms()
+        if explicit_names:
+            results_unresolved: list[dict[str, Any]] = []
+            for hook in active_hooks:
+                script_rel = hook["script"]
+                script_path = repo_root / script_rel
+                if script_path.is_symlink() and not script_path.is_file():
+                    results_unresolved.append(
+                        _result(
+                            f"bench_{hook['name']}",
+                            "FAIL",
+                            start,
+                            f"broken bench script symlink: {script_rel}",
+                            {"bench": hook["name"], "script": script_rel, "reason": "broken symlink"},
+                        )
+                    )
+                elif not script_path.is_file():
+                    results_unresolved.append(
+                        _result(
+                            f"bench_{hook['name']}",
+                            "FAIL",
+                            start,
+                            f"requested bench script not present: {script_rel}",
+                            {
+                                "bench": hook["name"],
+                                "script": script_rel,
+                                "reason": "requested bench script not present",
+                                "matched_paths": [],
+                            },
+                        )
+                    )
+                else:
+                    results_unresolved.append(
+                        _result(
+                            f"bench_{hook['name']}",
+                            "SKIPPED",
+                            start,
+                            "base or head commit unresolved",
+                            {
+                                "bench": hook["name"],
+                                "script": script_rel,
+                                "reason": "base or head commit unresolved",
+                                "matched_paths": [],
+                            },
+                        )
+                    )
+            return results_unresolved
         return [
             _result(
                 f"bench_{hook['name']}",
@@ -1336,10 +1992,11 @@ def check_bench_hooks(
                     "matched_paths": [],
                 },
             )
-            for hook in hooks
+            for hook in active_hooks
         ]
 
-    changed_paths, diff_err = _list_changed_files(repo_root, base_oid, head_oid)
+    if changed_paths is None and diff_err is None:
+        changed_paths, diff_err = _list_changed_files(repo_root, base_oid, head_oid)
     if diff_err is not None or changed_paths is None:
         start = _now_ms()
         msg = diff_err or "git diff failed"
@@ -1351,16 +2008,53 @@ def check_bench_hooks(
                 msg,
                 {"bench": hook["name"], "script": hook["script"], "reason": "git diff failed"},
             )
-            for hook in hooks
+            for hook in active_hooks
         ]
 
     results: list[dict[str, Any]] = []
-    for hook in hooks:
+    for hook in active_hooks:
         start = _now_ms()
         name = hook["name"]
         script_rel = hook["script"]
         check_name = f"bench_{name}"
-        matched = matches_bench_paths(changed_paths, hook["paths"])
+        script_path = repo_root / script_rel
+        explicit = name in explicit_names
+        matched = matches_path_patterns(changed_paths, hook["paths"])
+
+        if script_path.is_symlink() and not script_path.is_file():
+            results.append(
+                _result(
+                    check_name,
+                    "FAIL",
+                    start,
+                    f"broken bench script symlink: {script_rel}",
+                    {
+                        "bench": name,
+                        "script": script_rel,
+                        "reason": "broken symlink",
+                        "matched_paths": matched,
+                    },
+                )
+            )
+            continue
+
+        if explicit and not script_path.is_file():
+            results.append(
+                _result(
+                    check_name,
+                    "FAIL",
+                    start,
+                    f"requested bench script not present: {script_rel}",
+                    {
+                        "bench": name,
+                        "script": script_rel,
+                        "reason": "requested bench script not present",
+                        "matched_paths": matched,
+                    },
+                )
+            )
+            continue
+
         if not matched:
             results.append(
                 _result(
@@ -1378,23 +2072,6 @@ def check_bench_hooks(
             )
             continue
 
-        script_path = repo_root / script_rel
-        if script_path.is_symlink() and not script_path.is_file():
-            results.append(
-                _result(
-                    check_name,
-                    "FAIL",
-                    start,
-                    f"broken bench script symlink: {script_rel}",
-                    {
-                        "bench": name,
-                        "script": script_rel,
-                        "reason": "broken symlink",
-                        "matched_paths": matched,
-                    },
-                )
-            )
-            continue
         if not script_path.is_file():
             results.append(
                 _result(
@@ -1433,6 +2110,11 @@ def check_bench_hooks(
             continue
 
         baseline_used = baseline_path is not None and baseline_path.is_file()
+        baseline_missing = (
+            baseline_rel is not None
+            and not baseline_used
+            and not bool(hook.get("baseline_optional", False))
+        )
         cmd = [sys.executable, str(script_path), "--json"]
         if baseline_used and baseline_path is not None:
             cmd.extend(["--compare", str(baseline_path)])
@@ -1450,7 +2132,7 @@ def check_bench_hooks(
                         "script": script_rel,
                         "baseline": baseline_rel,
                         "baseline_used": baseline_used,
-                        "baseline_missing": baseline_rel is not None and not baseline_used,
+                        "baseline_missing": baseline_missing,
                         "reason": "exec error",
                         "error": run_err,
                         "matched_paths": matched,
@@ -1465,7 +2147,7 @@ def check_bench_hooks(
             "script": script_rel,
             "baseline": baseline_rel,
             "baseline_used": baseline_used,
-            "baseline_missing": baseline_rel is not None and not baseline_used,
+            "baseline_missing": baseline_missing,
             "returncode": rc,
             "matched_paths": matched,
         }
@@ -1522,6 +2204,20 @@ def format_human(report: dict[str, Any]) -> str:
                         f"          -> pos {entry['position']} PR #{entry['pr']}: "
                         f"files=[{all_files}] introduced=[{intro}]"
                     )
+        if c["name"] == "pr_overlap" and c["status"] == "CONFLICT":
+            for ov in c["details"].get("overlaps", []):
+                if not isinstance(ov, dict) or not ov.get("blocking", True):
+                    continue
+                ov_paths = [
+                    m.get("pr_path", "")
+                    for m in ov.get("overlapping_paths", [])
+                    if isinstance(m, dict)
+                ]
+                title = ov.get("title", "")
+                lines.append(
+                    f"          -> PR #{ov.get('pr', '?')} [{ov.get('classification', '?')}] "
+                    f"{title}: files=[{', '.join(ov_paths[:6])}]"
+                )
         for warn in c.get("warnings", []):
             lines.append(f"          WARN: {warn}")
     counts = report["counts"]
@@ -1543,11 +2239,16 @@ def run_gates(
     run_benches: bool = False,
     bench_timeout: float = BENCH_TIMEOUT_S,
     bench_json_out: Path | None = None,
+    benches: str | list[str] | tuple[str, ...] | None = None,
+    overlap: bool = False,
+    overlap_base: str | None = None,
+    overlap_timeout: float = OVERLAP_TIMEOUT_S,
 ) -> dict[str, Any]:
     total_start = _now_ms()
     repo_root = repo_root.resolve()
+    benches_enabled = run_benches or (benches is not None)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         f_ksize = pool.submit(check_kernel_size, repo_root, slack_warn)
         f_abi = pool.submit(check_abi_freeze, repo_root)
         f_swp = pool.submit(check_self_wait_pin, repo_root)
@@ -1556,30 +2257,77 @@ def run_gates(
         f_base = pool.submit(check_merge_base, repo_root, base_ref, head_ref)
 
         base_res, base_oid, head_oid = f_base.result()
-        mq_res = check_merge_queue(repo_root, base_ref, head_oid, mq, pr)
+        changed_paths: list[str] | None = None
+        diff_err: str | None = None
+        if base_oid and head_oid:
+            changed_paths, diff_err = _list_changed_files(repo_root, base_oid, head_oid)
+
+        f_tls = pool.submit(
+            check_tls_platform,
+            repo_root,
+            base_oid,
+            head_oid,
+            changed_paths=changed_paths,
+            diff_err=diff_err,
+        )
+        f_overlap = pool.submit(
+            check_overlap,
+            repo_root,
+            base_ref,
+            head_ref,
+            enabled=overlap,
+            overlap_base=overlap_base,
+            base_oid=base_oid,
+            head_oid=head_oid,
+            pr=pr,
+            overlap_timeout=overlap_timeout,
+            changed_paths=changed_paths,
+            diff_err=diff_err,
+        )
+        f_mq = pool.submit(check_merge_queue, repo_root, base_ref, head_oid, mq, pr)
+
         checks = [
             f_ksize.result(),
             f_abi.result(),
             f_swp.result(),
             f_wire.result(),
             f_pr.result(),
+            f_tls.result(),
             base_res,
-            mq_res,
+            f_mq.result(),
+            f_overlap.result(),
         ]
 
     bench_checks: list[dict[str, Any]] = []
-    if run_benches:
-        bench_checks = check_bench_hooks(repo_root, base_oid, head_oid, bench_timeout=bench_timeout)
+    if benches_enabled:
+        bench_checks = check_bench_hooks(
+            repo_root,
+            base_oid,
+            head_oid,
+            bench_timeout=bench_timeout,
+            benches=benches,
+            changed_paths=changed_paths,
+            diff_err=diff_err,
+        )
         checks.extend(bench_checks)
 
-    if run_benches and bench_json_out is not None:
+    if benches_enabled and bench_json_out is not None:
         write_start = _now_ms()
+        selected_benches_meta: list[str]
+        if benches is not None:
+            try:
+                selected_benches_meta = list(parse_bench_allowlist(benches) or VALID_BENCH_NAMES)
+            except ValueError:
+                selected_benches_meta = []
+        else:
+            selected_benches_meta = list(VALID_BENCH_NAMES)
         bench_payload = {
             "ok": all(c["status"] in {"PASS", "WARN", "SKIPPED"} for c in bench_checks),
             "repo_root": str(repo_root),
             "base": base_ref,
             "head": head_ref,
             "bench_timeout_s": _valid_bench_timeout(bench_timeout),
+            "selected_benches": selected_benches_meta,
             "benches": bench_checks,
         }
         try:
@@ -1624,6 +2372,7 @@ def run_gates(
         "head": head_ref,
         "pr": pr,
         "mq_enabled": mq,
+        "overlap_enabled": overlap,
         "duration_ms": max(0, _now_ms() - total_start),
         "counts": counts,
         "warnings": warnings,
@@ -1651,10 +2400,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Query live GitHub mergeQueue for --base branch and simulate conflicts",
     )
     parser.add_argument(
+        "--overlap",
+        action="store_true",
+        help="Run scripts/ci/pr_overlap_radar.py against changed files",
+    )
+    parser.add_argument(
+        "--overlap-base",
+        default=None,
+        help="Base ref to diff changed files against for --overlap (default: --base)",
+    )
+    parser.add_argument(
+        "--overlap-timeout",
+        type=float,
+        default=OVERLAP_TIMEOUT_S,
+        help=f"Timeout in seconds for --overlap check (default: {OVERLAP_TIMEOUT_S:g})",
+    )
+    parser.add_argument(
         "--pr",
         type=int,
         default=None,
-        help="Validate scripts/x17/checks/pr-<N>.toml and skip self in --mq",
+        help="Validate scripts/x17/checks/pr-<N>.toml and skip self in --mq/--overlap",
     )
     parser.add_argument(
         "--json",
@@ -1677,13 +2442,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--run-benches",
         action="store_true",
-        help="Run path-matched optional benchmark hooks (hyperion, pixel_glyph)",
+        help="Run path-matched optional benchmark hooks (hyperion, pixel_glyph, core_perf)",
+    )
+    parser.add_argument(
+        "--benches",
+        action="append",
+        default=None,
+        help=(
+            "Comma-separated or repeated benchmark allowlist "
+            f"({', '.join(VALID_BENCH_NAMES)}); implies running selected benches"
+        ),
     )
     parser.add_argument(
         "--bench-timeout",
         type=float,
         default=BENCH_TIMEOUT_S,
-        help=f"Per-bench timeout in seconds when --run-benches is set (default: {BENCH_TIMEOUT_S})",
+        help=f"Per-bench timeout in seconds when benches are enabled (default: {BENCH_TIMEOUT_S})",
     )
     parser.add_argument(
         "--bench-json-out",
@@ -1693,10 +2467,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.bench_json_out is not None and not args.run_benches:
-        parser.error("--bench-json-out requires --run-benches")
-    if args.run_benches and _valid_bench_timeout(args.bench_timeout) is None:
+    if args.benches is not None:
+        try:
+            parse_bench_allowlist(args.benches)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    benches_enabled = args.run_benches or (args.benches is not None)
+    if args.bench_json_out is not None and not benches_enabled:
+        parser.error("--bench-json-out requires --run-benches or --benches")
+    if benches_enabled and _valid_bench_timeout(args.bench_timeout) is None:
         parser.error("--bench-timeout must be a positive finite number")
+    if args.overlap_base is not None and not args.overlap:
+        parser.error("--overlap-base requires --overlap")
+    if args.overlap and args.overlap_base is not None:
+        stripped_ob = args.overlap_base.strip()
+        if not stripped_ob or stripped_ob.startswith("-"):
+            parser.error("--overlap-base must be a valid non-flag git ref")
+    if args.overlap and _valid_bench_timeout(args.overlap_timeout) is None:
+        parser.error("--overlap-timeout must be a positive finite number")
 
     report = run_gates(
         repo_root=args.repo_root,
@@ -1708,9 +2497,13 @@ def main(argv: list[str] | None = None) -> int:
         run_benches=args.run_benches,
         bench_timeout=args.bench_timeout,
         bench_json_out=args.bench_json_out,
+        benches=args.benches,
+        overlap=args.overlap,
+        overlap_base=args.overlap_base,
+        overlap_timeout=args.overlap_timeout,
     )
     if args.json_output:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
     else:
         print(format_human(report))
     return 0 if report["ok"] else 1

@@ -3,6 +3,8 @@
 extern crate alloc;
 
 pub mod g711;
+pub mod opus;
+pub mod sctp;
 pub mod vp8;
 mod vp8_tables;
 pub mod host;
@@ -29,8 +31,8 @@ impl Codec {
     pub fn clock(self) -> u32 { match self { Codec::Opus => 48_000, Codec::Pcmu | Codec::Pcma => 8_000, _ => 90_000 } }
     pub fn channels(self) -> Option<u16> { (self == Codec::Opus).then_some(2) }
     pub fn is_audio(self) -> bool { matches!(self, Codec::Opus | Codec::Pcmu | Codec::Pcma) }
-    /// Kaleidoscope can send it (its own VP8 encoder and G.711).
-    pub fn encodable(self) -> bool { matches!(self, Codec::Vp8 | Codec::Pcmu | Codec::Pcma) }
+    /// Kaleidoscope can send it (its own VP8 encoder, Opus encoder, and G.711).
+    pub fn encodable(self) -> bool { matches!(self, Codec::Vp8 | Codec::Opus | Codec::Pcmu | Codec::Pcma) }
     pub fn from_rtpmap(name: &str, clock: u32) -> Option<Codec> {
         let c = match name.to_ascii_lowercase().as_str() {
             "opus" => Codec::Opus, "pcmu" => Codec::Pcmu, "pcma" => Codec::Pcma, "vp8" => Codec::Vp8, "vp9" => Codec::Vp9, "h264" => Codec::H264,

@@ -95,14 +95,15 @@ pub const DEVICE_RUN: u64 = DIRECT_MAX;
 /// The runs are (device byte offset, bytes) pairs of little-endian u64 at the start of
 /// the block buffer, filled into the lent memory one after another.
 pub const BLOCK_READ_DEVICE_RUNS: u64 = 10;
+// 11 to 15 are the SD card's (`BLOCK_SD_*` in lib.rs).
 /// The second drive (Files only, read only: SexDrive has no way to write to it).
 /// arg0 = 0: replies 1 when there is one that is no part of a RAID volume; the drive is
 /// not touched. arg0 = 1: brings it up and replies with its sectors, 0 if it won't.
-pub const BLOCK_SECOND: u64 = 11;
+pub const BLOCK_SECOND: u64 = 16;
 /// BLOCK_READ, of the second drive.
-pub const BLOCK_SECOND_READ: u64 = 12;
+pub const BLOCK_SECOND_READ: u64 = 17;
 /// BLOCK_READ_DEVICE_RUNS, of the second drive (one run is fine too).
-pub const BLOCK_SECOND_READ_RUNS: u64 = 13;
+pub const BLOCK_SECOND_READ_RUNS: u64 = 18;
 /// Most runs one BLOCK_READ_DEVICE_RUNS names: one per block of a DEVICE_RUN read.
 pub const DEVICE_RUNS_MAX: u64 = DEVICE_RUN / 4096;
 #[inline]

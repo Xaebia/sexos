@@ -7,7 +7,7 @@ same way, so its files reach video memory without the CPU copying them.
 - `sex_volumes::Volume::extents`: where a file's bytes lie on the disk. btrfs only so far. It ends
   at a hole, a compressed or inline piece, or reserved space; those bytes, and every other
   filesystem, take the ordinary way.
-- `BLOCK_SECOND_READ_RUNS` (13): SexDrive reads a run list from the second drive into memory Files
+- `BLOCK_SECOND_READ_RUNS` (18): SexDrive reads a run list from the second drive into memory Files
   lent it, 16 commands in flight. The controller still has no write command. Its PRP lists are its
   own page.
 - `fs::DIRECT_PLAIN`: a program built from now on says it also takes bytes without block sums, and
