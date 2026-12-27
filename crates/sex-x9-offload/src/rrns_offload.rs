@@ -81,6 +81,185 @@ const fn build_is_prime() -> [bool; 256] {
 const PRIME_MASKS: [u64; 256] = build_prime_masks();
 const IS_PRIME: [bool; 256] = build_is_prime();
 
+/// Precomputed exact division & chunk-folding constants for every `u8` modulus `2..=255`.
+///
+/// Enables zero-division Barrett reduction for:
+/// - `i32` centered residues (`center_mod_i8`) via `magic32 = ceil(2^32 / m)`
+/// - unsigned `u32 < 2^24` exact remainders via `magic32`
+/// - `u64`, `u128`, and full `U256` exact remainders via 32-bit chunk folding + `magic64 = ceil(2^64 / m)`
+#[derive(Clone, Copy)]
+struct ModU8Info {
+    /// `ceil(2^64 / m)`. For any `x < 2^56`, `((x as u128 * magic64 as u128) >> 64) as u64 == x / m`.
+    magic64: u64,
+    /// `ceil(2^32 / m)`. Exact quotient for `u32 < 2^24` and 1-step centered Barrett for all `i32`.
+    magic32: u32,
+    /// `2^(32 * (k + 1)) mod m` for `k = 0..7` (powers `2^32, 2^64, ..., 2^224 mod m`).
+    pow32: [u8; 7],
+}
+
+const fn build_mod_u8_table() -> [ModU8Info; 256] {
+    let mut table = [ModU8Info {
+        magic64: 0,
+        magic32: 0,
+        pow32: [0; 7],
+    }; 256];
+    let mut m = 2usize;
+    while m < 256 {
+        let m128 = m as u128;
+        let magic64 = (((1u128 << 64) + m128 - 1) / m128) as u64;
+        let magic32 = (((1u64 << 32) + (m as u64) - 1) / (m as u64)) as u32;
+        let p32 = ((1u64 << 32) % (m as u64)) as u64;
+        let mut pow32 = [0u8; 7];
+        let mut cur = p32;
+        let mut k = 0usize;
+        while k < 7 {
+            pow32[k] = cur as u8;
+            cur = (cur * p32) % (m as u64);
+            k += 1;
+        }
+        table[m] = ModU8Info {
+            magic64,
+            magic32,
+            pow32,
+        };
+        m += 1;
+    }
+    table
+}
+
+const MOD_U8_TABLE: [ModU8Info; 256] = build_mod_u8_table();
+
+/// Exact `x % m` for any `x < 2^24` and `m in 2..=255`, with zero hardware division.
+#[inline(always)]
+fn fast_rem_u32_small_u8(x: u32, m: u8) -> u32 {
+    let magic32 = MOD_U8_TABLE[m as usize].magic32 as u64;
+    let q = ((x as u64 * magic32) >> 32) as u32;
+    x - q * (m as u32)
+}
+
+/// Exact `x % m` for any `x < 2^56` and `m in 2..=255`, with zero hardware division
+/// and zero 32-bit chunk folding (single `umulh` + `msub`).
+#[inline(always)]
+fn fast_rem_u56_u8(x: u64, m: u8, magic64: u64) -> u64 {
+    let q = ((x as u128 * magic64 as u128) >> 64) as u64;
+    x - q * (m as u64)
+}
+
+/// Exact `x % m` for any `x < 2^24` and `m in 2..=255`, using preloaded `magic32`.
+#[inline(always)]
+fn fast_rem_u32_precomp(x: u32, m: u32, magic32: u64) -> u32 {
+    let q = ((x as u64 * magic32) >> 32) as u32;
+    x - q * m
+}
+
+/// Exact `x % m` for any `x: u64` and `m in 2..=255`, with zero hardware division.
+#[inline(always)]
+fn fast_rem_u64_u8(x: u64, m: u8) -> u64 {
+    let info = &MOD_U8_TABLE[m as usize];
+    let sum = ((x as u32) as u64) + (x >> 32) * (info.pow32[0] as u64);
+    let q = ((sum as u128 * info.magic64 as u128) >> 64) as u64;
+    sum - q * (m as u64)
+}
+
+/// Exact `x % m` for any `x: u128` and `m in 2..=255`, using preloaded constants.
+#[inline(always)]
+fn fast_rem_u128_precomp(
+    x: u128,
+    m64: u64,
+    magic64: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) -> u64 {
+    let lo = x as u64;
+    let hi = (x >> 64) as u64;
+    let sum = ((lo as u32) as u64)
+        + (lo >> 32) * p1
+        + ((hi as u32) as u64) * p2
+        + (hi >> 32) * p3;
+    let q = ((sum as u128 * magic64 as u128) >> 64) as u64;
+    sum - q * m64
+}
+
+/// Exact `x % m` for any `x: u128` and `m in 2..=255`, with zero hardware division.
+#[inline(always)]
+fn fast_rem_u128_u8(x: u128, m: u8) -> u64 {
+    let info = &MOD_U8_TABLE[m as usize];
+    let p = info.pow32;
+    fast_rem_u128_precomp(x, m as u64, info.magic64, p[0] as u64, p[1] as u64, p[2] as u64)
+}
+
+/// Branchless Euclidean `val.rem_euclid(m)` when `m >= 128` (true for all FP32/FP64 RRNS moduli).
+#[inline(always)]
+fn i8_rem_euclid_ge128(val: i8, m64: u64) -> u64 {
+    let v = val as i64;
+    if v < 0 {
+        (v + (m64 as i64)) as u64
+    } else {
+        v as u64
+    }
+}
+
+/// Exact Euclidean `val.rem_euclid(m)` for `val: i8` and `m in 2..=255`, zero hardware division.
+#[inline(always)]
+fn i8_rem_euclid_u8(val: i8, m: u8) -> u64 {
+    let v = val as i32;
+    let mi = m as i32;
+    if v >= 0 && v < mi {
+        return v as u64;
+    }
+    if v < 0 && v >= -mi {
+        return (v + mi) as u64;
+    }
+    let u = (v + 256 * mi) as u32;
+    fast_rem_u32_small_u8(u, m) as u64
+}
+
+/// Centered `i32` modulo `m in 2..=255` using preloaded Barrett constants (zero division).
+///
+/// Proven mathematically exact for all `val: i32` and all `m in 2..=255`:
+/// `magic32 * m = 2^32 + eps` (`0 <= eps < m`), so `-(m-1)/2 <= val - q*m < 3m/2`.
+#[inline(always)]
+fn center_mod_i8_precomp(val: i32, m_i64: i64, half_i64: i64, magic32_i64: i64) -> i8 {
+    let v = val as i64;
+    let q = (v * magic32_i64) >> 32;
+    let mut r = v - q * m_i64;
+    if r > half_i64 {
+        r -= m_i64;
+    }
+    r as i8
+}
+
+/// Centered `i128` modulo `m in 2..=255` using preloaded chunk-folding + Barrett constants.
+#[inline(always)]
+fn center_mod_i128_precomp(
+    val: i128,
+    m64: u64,
+    half: u64,
+    magic64: u128,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) -> i8 {
+    let neg = val < 0;
+    let abs_v = val.unsigned_abs();
+    let lo = abs_v as u64;
+    let hi = (abs_v >> 64) as u64;
+    let sum = ((lo as u32) as u64)
+        + (lo >> 32) * p1
+        + ((hi as u32) as u64) * p2
+        + (hi >> 32) * p3;
+    let q = ((sum as u128 * magic64) >> 64) as u64;
+    let r_abs = sum - q * m64;
+    let r = if neg && r_abs != 0 { m64 - r_abs } else { r_abs };
+    let centered = if r > half {
+        (r as i64) - (m64 as i64)
+    } else {
+        r as i64
+    };
+    centered as i8
+}
+
 /// Precomputed combinatorially optimal RRNS schedules in `[2, 255]` with `r = 2`
 /// check moduli (`k_info = 1..=18`, total `n = k_info + 2`).
 const OPT_255_R2: [[u8; MAX_MODULI]; MAX_MODULI - 2] = [
@@ -335,11 +514,79 @@ impl U256 {
         let mut q = [0u64; 4];
         let mut rem: u128 = 0;
         for i in (0..4).rev() {
-            let cur = (rem << 64) | (self.limbs[i] as u128);
+            let limb = self.limbs[i];
+            if rem == 0 && limb == 0 {
+                continue;
+            }
+            let cur = (rem << 64) | (limb as u128);
             q[i] = (cur / d128) as u64;
             rem = cur % d128;
         }
         (Self { limbs: q }, rem as u64)
+    }
+
+    /// Exact `self % m` for any `m in 2..=255` with zero hardware/software division.
+    #[inline(always)]
+    fn rem_u8(self, m: u8) -> u64 {
+        let info = &MOD_U8_TABLE[m as usize];
+        let l0 = self.limbs[0];
+        let l1 = self.limbs[1];
+        let l2 = self.limbs[2];
+        let l3 = self.limbs[3];
+        let p = info.pow32;
+        let s0 = ((l0 as u32) as u64)
+            + (l0 >> 32) * (p[0] as u64)
+            + ((l1 as u32) as u64) * (p[1] as u64)
+            + (l1 >> 32) * (p[2] as u64);
+        let s1 = ((l2 as u32) as u64) * (p[3] as u64)
+            + (l2 >> 32) * (p[4] as u64)
+            + ((l3 as u32) as u64) * (p[5] as u64)
+            + (l3 >> 32) * (p[6] as u64);
+        let sum = s0 + s1;
+        let q = ((sum as u128 * info.magic64 as u128) >> 64) as u64;
+        sum - q * (m as u64)
+    }
+
+    /// Fast `self % m` for 3-limb `U256` (`limbs[3] == 0`, always true for `<= 20` `u8` moduli).
+    #[inline(always)]
+    fn rem_u8_3limb(self, m: u8) -> u64 {
+        let info = &MOD_U8_TABLE[m as usize];
+        let l0 = self.limbs[0];
+        let l1 = self.limbs[1];
+        let l2 = self.limbs[2];
+        let p = info.pow32;
+        let s0 = ((l0 as u32) as u64)
+            + (l0 >> 32) * (p[0] as u64)
+            + ((l1 as u32) as u64) * (p[1] as u64);
+        let s1 = (l1 >> 32) * (p[2] as u64)
+            + ((l2 as u32) as u64) * (p[3] as u64)
+            + (l2 >> 32) * (p[4] as u64);
+        let sum = s0 + s1;
+        let q = ((sum as u128 * info.magic64 as u128) >> 64) as u64;
+        sum - q * (m as u64)
+    }
+
+    /// Compute `self + rhs * v` for 3-limb values where no overflow past 256 bits is possible.
+    #[inline(always)]
+    fn add_mul_u64_3limb(self, rhs: Self, v: u64) -> Self {
+        let v128 = v as u128;
+        let p0 = (self.limbs[0] as u128) + (rhs.limbs[0] as u128) * v128;
+        let p1 = (self.limbs[1] as u128) + (rhs.limbs[1] as u128) * v128 + (p0 >> 64);
+        let p2 = (self.limbs[2] as u128) + (rhs.limbs[2] as u128) * v128 + (p1 >> 64);
+        Self {
+            limbs: [p0 as u64, p1 as u64, p2 as u64, (p2 >> 64) as u64],
+        }
+    }
+
+    /// Compute `ceil(self / 2) = (self >> 1) + (self & 1)`, so `2 * a < self` iff `a < half_ceil`.
+    #[inline]
+    fn half_ceil(self) -> Self {
+        let half = self.shr(1);
+        if (self.limbs[0] & 1) != 0 {
+            half.checked_add(Self::ONE).unwrap_or(half)
+        } else {
+            half
+        }
     }
 
     #[inline]
@@ -578,22 +825,41 @@ pub fn compute_row_shifts_f64_bits(
         });
     }
     let p_target = (precision_bits as i32) - 1;
-    for i in 0..m {
-        let mut max_exp: Option<i32> = None;
-        for &bits in &a_bits[i * k..(i + 1) * k] {
-            if let Some(parts) = extract_f64_bits(bits)? {
-                max_exp = Some(match max_exp {
-                    Some(e) => e.max(parts.exp),
-                    None => parts.exp,
-                });
+    for (row_idx, out_slot) in shifts_out.iter_mut().enumerate().take(m) {
+        let row = &a_bits[row_idx * k..(row_idx + 1) * k];
+        let mut max_exp = i32::MIN;
+        for &bits in row {
+            if let Some(exp) = extract_f64_exp(bits)? {
+                if exp > max_exp {
+                    max_exp = exp;
+                }
             }
         }
-        shifts_out[i] = match max_exp {
-            Some(e) => p_target - e,
-            None => 0,
+        *out_slot = if max_exp == i32::MIN {
+            0
+        } else {
+            p_target - max_exp
         };
     }
     Ok(())
+}
+
+/// Extract unbiased binary exponent from IEEE-754 `f64` bit pattern (returns `None` for ±0.0).
+#[inline(always)]
+fn extract_f64_exp(bits: u64) -> Result<Option<i32>, RrnsError> {
+    let biased_exp = ((bits >> 52) & 0x7ff) as u32;
+    if biased_exp == 0x7ff {
+        return Err(RrnsError::NonFiniteFloatBits);
+    }
+    if biased_exp == 0 {
+        let frac = bits & ((1u64 << 52) - 1);
+        if frac == 0 {
+            return Ok(None);
+        }
+        let lz = frac.leading_zeros() - 11;
+        return Ok(Some(-1022 - (lz as i32)));
+    }
+    Ok(Some((biased_exp as i32) - 1023))
 }
 
 /// Compute per-column binary exponent shifts from raw IEEE-754 `f64` bit patterns.
@@ -621,19 +887,25 @@ pub fn compute_col_shifts_f64_bits(
         });
     }
     let p_target = (precision_bits as i32) - 1;
-    for j in 0..n {
-        let mut max_exp: Option<i32> = None;
-        for t in 0..k {
-            if let Some(parts) = extract_f64_bits(b_bits[t * n + j])? {
-                max_exp = Some(match max_exp {
-                    Some(e) => e.max(parts.exp),
-                    None => parts.exp,
-                });
+    // Row-major scan (`t` outer, `j` inner) eliminates stride-`n` cache thrashing.
+    // Every finite f64 exponent lies in `[-1074, 1023]`, so `i32::MIN` is an exact empty sentinel.
+    let out = &mut shifts_out[..n];
+    out.fill(i32::MIN);
+    for t in 0..k {
+        let row = &b_bits[t * n..(t + 1) * n];
+        for (max_slot, &bits) in out.iter_mut().zip(row.iter()) {
+            if let Some(exp) = extract_f64_exp(bits)? {
+                if exp > *max_slot {
+                    *max_slot = exp;
+                }
             }
         }
-        shifts_out[j] = match max_exp {
-            Some(e) => p_target - e,
-            None => 0,
+    }
+    for slot in out.iter_mut() {
+        *slot = if *slot == i32::MIN {
+            0
+        } else {
+            p_target - *slot
         };
     }
     Ok(())
@@ -665,6 +937,337 @@ pub enum ShardRole {
     Info,
 }
 
+/// Precomputed Garner CRT table for an arbitrary active subset of moduli in a [`RrnsOffloadPlan`].
+///
+/// Built once per matrix (or embedded for the info moduli inside [`RrnsOffloadPlan`]), eliminating
+/// all per-element `mod_inverse_u64`, `U256::div_rem_u64`, indirect modulus LUT loads, and
+/// running-product multiplications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubsetGarnerTable {
+    count: usize,
+    all_ge_128: bool,
+    indices: [u8; MAX_MODULI],
+    moduli: [u8; MAX_MODULI],
+    garner_inv: [u8; MAX_MODULI],
+    magic64: [u64; MAX_MODULI],
+    magic32: [u32; MAX_MODULI],
+    pow32: [[u8; 5]; MAX_MODULI],
+    prefix_u64: [u64; 8],
+    prefix_u128: [u128; 16],
+    prefix_u256: [U256; MAX_MODULI],
+    total_prod: U256,
+    half_prod: U256,
+}
+
+impl SubsetGarnerTable {
+    const EMPTY: Self = Self {
+        count: 0,
+        all_ge_128: true,
+        indices: [0; MAX_MODULI],
+        moduli: [0; MAX_MODULI],
+        garner_inv: [0; MAX_MODULI],
+        magic64: [0; MAX_MODULI],
+        magic32: [0; MAX_MODULI],
+        pow32: [[0; 5]; MAX_MODULI],
+        prefix_u64: [0; 8],
+        prefix_u128: [0; 16],
+        prefix_u256: [U256::ZERO; MAX_MODULI],
+        total_prod: U256::ONE,
+        half_prod: U256::ZERO,
+    };
+
+    /// Build a Garner table for the moduli in `mask` (excluding optional `skip_idx`)
+    /// using the exact erasure-compensation identity:
+    /// `(prod_{j<i, j in S} m_j)^{-1} == garner_inv[i] * prod_{e<i, e not in S} m_e (mod m_i)`.
+    /// Zero `mod_inverse_u64` and zero `U256` division!
+    fn from_plan_mask(
+        plan: &RrnsOffloadPlan,
+        mask: u32,
+        skip_idx: Option<usize>,
+    ) -> Result<Self, RrnsError> {
+        let active_mask = match skip_idx {
+            Some(s) => mask & !(1u32 << s),
+            None => mask,
+        };
+        let full_mask = (1u32 << plan.len) - 1;
+        let erased_mask = full_mask & !active_mask;
+
+        let mut tbl = Self::EMPTY;
+        let mut count = 0usize;
+        let mut all_ge_128 = true;
+        for i in 0..plan.len {
+            if ((active_mask >> i) & 1) == 0 {
+                continue;
+            }
+            let m = plan.moduli[i];
+            if m < 128 {
+                all_ge_128 = false;
+            }
+            let info = &MOD_U8_TABLE[m as usize];
+            tbl.indices[count] = i as u8;
+            tbl.moduli[count] = m;
+            tbl.magic64[count] = info.magic64;
+            tbl.magic32[count] = info.magic32;
+            tbl.pow32[count] = [
+                info.pow32[0],
+                info.pow32[1],
+                info.pow32[2],
+                info.pow32[3],
+                info.pow32[4],
+            ];
+            let m64 = m as u64;
+            if count == 0 {
+                tbl.garner_inv[0] = 1;
+                tbl.prefix_u64[0] = m64;
+                tbl.prefix_u128[0] = m64 as u128;
+                tbl.prefix_u256[0] = U256::from_u64(m64);
+            } else {
+                let mut inv = plan.garner_inv[i] as u32;
+                let mut em = erased_mask & ((1u32 << i) - 1);
+                while em != 0 {
+                    let e = em.trailing_zeros() as usize;
+                    em &= em - 1;
+                    inv = fast_rem_u32_precomp(
+                        inv * (plan.moduli[e] as u32),
+                        m as u32,
+                        info.magic32 as u64,
+                    );
+                }
+                tbl.garner_inv[count] = inv as u8;
+                if count < 8 {
+                    let p = tbl.prefix_u64[count - 1] * m64;
+                    tbl.prefix_u64[count] = p;
+                    tbl.prefix_u128[count] = p as u128;
+                    tbl.prefix_u256[count] = U256::from_u64(p);
+                } else if count < 16 {
+                    let p = tbl.prefix_u128[count - 1] * (m64 as u128);
+                    tbl.prefix_u128[count] = p;
+                    tbl.prefix_u256[count] = U256::from_u128(p);
+                } else {
+                    tbl.prefix_u256[count] = tbl.prefix_u256[count - 1]
+                        .checked_mul_u64(m64)
+                        .ok_or(RrnsError::Overflow256)?;
+                }
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: 0,
+                required_shards: plan.k_info(),
+            });
+        }
+        tbl.count = count;
+        tbl.all_ge_128 = all_ge_128;
+        tbl.total_prod = tbl.prefix_u256[count - 1];
+        tbl.half_prod = tbl.total_prod.shr(1);
+        Ok(tbl)
+    }
+
+    #[inline(always)]
+    fn reorder_slices<'a>(&self, raw: &[&'a [i8]; MAX_MODULI]) -> [&'a [i8]; MAX_MODULI] {
+        const EMPTY: &[i8] = &[];
+        let mut out = [EMPTY; MAX_MODULI];
+        for step in 0..self.count {
+            out[step] = raw[self.indices[step] as usize];
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn step_res_u64<F: Fn(usize) -> i8>(&self, get_step: &F, step: usize, m: u8) -> u64 {
+        let raw = get_step(step);
+        if self.all_ge_128 {
+            i8_rem_euclid_ge128(raw, m as u64)
+        } else {
+            i8_rem_euclid_u8(raw, m)
+        }
+    }
+
+    /// Core pure-`u64` Garner evaluation (`count <= 8`, `prod <= 255^8 < 2^64`).
+    #[inline(always)]
+    fn eval_u64_step<F: Fn(usize) -> i8>(&self, get_step: F) -> (bool, u64) {
+        let count = self.count;
+        let mut x64 = self.step_res_u64(&get_step, 0, self.moduli[0]);
+
+        for step in 1..count {
+            let m = self.moduli[step];
+            let m64 = m as u64;
+            let r = self.step_res_u64(&get_step, step, m);
+            // Before step <= 7, `x64 < 255^7 < 2^56`, so single `umulh` + `msub` is exact.
+            let x_mod = fast_rem_u56_u8(x64, m, self.magic64[step]);
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * (self.garner_inv[step] as u32),
+                m as u32,
+                self.magic32[step] as u64,
+            ) as u64;
+            x64 += self.prefix_u64[step - 1] * v;
+        }
+
+        let prod64 = self.total_prod.limbs[0];
+        if x64 > (prod64 >> 1) {
+            (true, prod64 - x64)
+        } else {
+            (false, x64)
+        }
+    }
+
+    /// Core tiered `u64 -> u128` Garner evaluation (`9 <= count <= 16`, `prod <= 255^16 < 2^128`).
+    #[inline(always)]
+    fn eval_u128_step<F: Fn(usize) -> i8>(&self, get_step: F) -> (bool, u128) {
+        let count = self.count;
+        let mut x64 = self.step_res_u64(&get_step, 0, self.moduli[0]);
+
+        for step in 1..8 {
+            let m = self.moduli[step];
+            let m64 = m as u64;
+            let r = self.step_res_u64(&get_step, step, m);
+            let x_mod = fast_rem_u56_u8(x64, m, self.magic64[step]);
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * (self.garner_inv[step] as u32),
+                m as u32,
+                self.magic32[step] as u64,
+            ) as u64;
+            x64 += self.prefix_u64[step - 1] * v;
+        }
+
+        let mut x128 = x64 as u128;
+        for step in 8..count {
+            let m = self.moduli[step];
+            let m64 = m as u64;
+            let r = self.step_res_u64(&get_step, step, m);
+            let p = self.pow32[step];
+            let x_mod = fast_rem_u128_precomp(
+                x128,
+                m64,
+                self.magic64[step],
+                p[0] as u64,
+                p[1] as u64,
+                p[2] as u64,
+            );
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * (self.garner_inv[step] as u32),
+                m as u32,
+                self.magic32[step] as u64,
+            ) as u128;
+            x128 += self.prefix_u128[step - 1] * v;
+        }
+
+        let prod128 = (self.total_prod.limbs[0] as u128)
+            | ((self.total_prod.limbs[1] as u128) << 64);
+        if x128 > (prod128 >> 1) {
+            (true, prod128 - x128)
+        } else {
+            (false, x128)
+        }
+    }
+
+    /// Core tiered `u64 -> u128 -> 3-limb U256` Garner evaluation (`17 <= count <= 20`).
+    #[inline(always)]
+    fn eval_u256_step<F: Fn(usize) -> i8>(&self, get_step: F) -> (bool, U256) {
+        let count = self.count;
+        let mut x64 = self.step_res_u64(&get_step, 0, self.moduli[0]);
+        for step in 1..8 {
+            let m = self.moduli[step];
+            let m64 = m as u64;
+            let r = self.step_res_u64(&get_step, step, m);
+            let x_mod = fast_rem_u56_u8(x64, m, self.magic64[step]);
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * (self.garner_inv[step] as u32),
+                m as u32,
+                self.magic32[step] as u64,
+            ) as u64;
+            x64 += self.prefix_u64[step - 1] * v;
+        }
+        let mut x128 = x64 as u128;
+        for step in 8..16 {
+            let m = self.moduli[step];
+            let m64 = m as u64;
+            let r = self.step_res_u64(&get_step, step, m);
+            let p = self.pow32[step];
+            let x_mod = fast_rem_u128_precomp(
+                x128,
+                m64,
+                self.magic64[step],
+                p[0] as u64,
+                p[1] as u64,
+                p[2] as u64,
+            );
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * (self.garner_inv[step] as u32),
+                m as u32,
+                self.magic32[step] as u64,
+            ) as u128;
+            x128 += self.prefix_u128[step - 1] * v;
+        }
+        let mut x = U256::from_u128(x128);
+        for step in 16..count {
+            let m = self.moduli[step];
+            let m64 = m as u64;
+            let r = self.step_res_u64(&get_step, step, m);
+            let l0 = x.limbs[0];
+            let l1 = x.limbs[1];
+            let l2 = x.limbs[2];
+            let p = self.pow32[step];
+            let s0 = ((l0 as u32) as u64)
+                + (l0 >> 32) * (p[0] as u64)
+                + ((l1 as u32) as u64) * (p[1] as u64);
+            let s1 = (l1 >> 32) * (p[2] as u64)
+                + ((l2 as u32) as u64) * (p[3] as u64)
+                + (l2 >> 32) * (p[4] as u64);
+            let x_mod = fast_rem_u56_u8(s0 + s1, m, self.magic64[step]);
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * (self.garner_inv[step] as u32),
+                m as u32,
+                self.magic32[step] as u64,
+            ) as u64;
+            x = x.add_mul_u64_3limb(self.prefix_u256[step - 1], v);
+        }
+        if x > self.half_prod {
+            let mag = self.total_prod.checked_sub(x).unwrap_or(U256::ZERO);
+            (true, mag)
+        } else {
+            (false, x)
+        }
+    }
+
+    #[inline(always)]
+    fn eval_u64_ordered(&self, slices: &[&[i8]; MAX_MODULI], elem_idx: usize) -> (bool, u64) {
+        self.eval_u64_step(|step| slices[step][elem_idx])
+    }
+
+    #[inline(always)]
+    fn eval_u128_ordered(&self, slices: &[&[i8]; MAX_MODULI], elem_idx: usize) -> (bool, u128) {
+        self.eval_u128_step(|step| slices[step][elem_idx])
+    }
+
+    #[inline(always)]
+    fn eval_u256_ordered(&self, slices: &[&[i8]; MAX_MODULI], elem_idx: usize) -> (bool, U256) {
+        self.eval_u256_step(|step| slices[step][elem_idx])
+    }
+
+    /// Evaluate centered signed `U256` from residues supplied by `get_res(shard_idx)`.
+    #[inline(always)]
+    fn eval_with<F: Fn(usize) -> i8>(&self, get_res: F) -> (bool, U256) {
+        let count = self.count;
+        if count <= 8 {
+            let (neg, mag) = self.eval_u64_step(|step| get_res(self.indices[step] as usize));
+            (neg, U256::from_u64(mag))
+        } else if count <= 16 {
+            let (neg, mag) = self.eval_u128_step(|step| get_res(self.indices[step] as usize));
+            (neg, U256::from_u128(mag))
+        } else {
+            self.eval_u256_step(|step| get_res(self.indices[step] as usize))
+        }
+    }
+}
+
 /// Certified RRNS modulus schedule, Garner/CRT constants, and syndrome tables.
 ///
 /// Moduli are strictly descending `[m_0, ..., m_{n-1}]` with `2 <= m_i <= 255`:
@@ -683,6 +1286,9 @@ pub struct RrnsOffloadPlan {
     crt_cofactors: [U256; MAX_MODULI],
     prefix_products: [U256; MAX_MODULI],
     info_product: U256,
+    info_half_ceil: U256,
+    info_signed_bits_val: u32,
+    info_garner_table: SubsetGarnerTable,
     info_cofactors: [U256; MAX_MODULI],
     info_cofactor_mod_check: [[u8; MAX_CHECK_MODULI]; MAX_MODULI],
     syndrome_inv: [[u8; MAX_CHECK_MODULI]; MAX_MODULI],
@@ -768,7 +1374,7 @@ impl RrnsOffloadPlan {
             if i == 0 {
                 garner_inv[i] = 1;
             } else {
-                let (_, rem) = running.div_rem_u64(m as u64);
+                let rem = running.rem_u8(m);
                 garner_inv[i] = mod_inverse_u64(rem, m as u64)? as u8;
             }
             running = running
@@ -779,30 +1385,76 @@ impl RrnsOffloadPlan {
 
         let total = prefix_products[len - 1];
         for i in 0..len {
-            let m = mod_arr[i] as u64;
-            let (cofactor, rem) = total.div_rem_u64(m);
+            let m = mod_arr[i];
+            let (cofactor, rem) = total.div_rem_u64(m as u64);
             if rem != 0 {
                 return Err(RrnsError::ModuliNotPairwiseCoprime);
             }
             crt_cofactors[i] = cofactor;
-            let (_, cof_mod_m) = cofactor.div_rem_u64(m);
-            crt_inv[i] = mod_inverse_u64(cof_mod_m, m)? as u8;
+            let cof_mod_m = cofactor.rem_u8(m);
+            crt_inv[i] = mod_inverse_u64(cof_mod_m, m as u64)? as u8;
         }
 
         let mut info_running = U256::ONE;
-        for i in redundant_count..len {
-            let m = mod_arr[i] as u64;
-            if i == redundant_count {
+        let mut info_garner_table = SubsetGarnerTable::EMPTY;
+        let k_info = len - redundant_count;
+        let mut info_all_ge_128 = true;
+        for step in 0..k_info {
+            let i = redundant_count + step;
+            let m = mod_arr[i];
+            if m < 128 {
+                info_all_ge_128 = false;
+            }
+            let info = &MOD_U8_TABLE[m as usize];
+            let m64 = m as u64;
+            info_garner_table.indices[step] = i as u8;
+            info_garner_table.moduli[step] = m;
+            info_garner_table.magic64[step] = info.magic64;
+            info_garner_table.magic32[step] = info.magic32;
+            info_garner_table.pow32[step] = [
+                info.pow32[0],
+                info.pow32[1],
+                info.pow32[2],
+                info.pow32[3],
+                info.pow32[4],
+            ];
+            if step == 0 {
                 info_garner_inv[i] = 1;
+                info_garner_table.garner_inv[0] = 1;
+                info_garner_table.prefix_u64[0] = m64;
+                info_garner_table.prefix_u128[0] = m64 as u128;
+                info_garner_table.prefix_u256[0] = U256::from_u64(m64);
             } else {
-                let (_, rem) = info_running.div_rem_u64(m);
-                info_garner_inv[i] = mod_inverse_u64(rem, m)? as u8;
+                let rem = info_running.rem_u8(m);
+                let inv = mod_inverse_u64(rem, m64)? as u8;
+                info_garner_inv[i] = inv;
+                info_garner_table.garner_inv[step] = inv;
+                if step < 8 {
+                    let p = info_garner_table.prefix_u64[step - 1] * m64;
+                    info_garner_table.prefix_u64[step] = p;
+                    info_garner_table.prefix_u128[step] = p as u128;
+                    info_garner_table.prefix_u256[step] = U256::from_u64(p);
+                } else if step < 16 {
+                    let p = info_garner_table.prefix_u128[step - 1] * (m64 as u128);
+                    info_garner_table.prefix_u128[step] = p;
+                    info_garner_table.prefix_u256[step] = U256::from_u128(p);
+                } else {
+                    info_garner_table.prefix_u256[step] = info_garner_table.prefix_u256[step - 1]
+                        .checked_mul_u64(m64)
+                        .ok_or(RrnsError::Overflow256)?;
+                }
             }
             info_running = info_running
-                .checked_mul_u64(m)
+                .checked_mul_u64(m64)
                 .ok_or(RrnsError::Overflow256)?;
         }
         let info_product = info_running;
+        info_garner_table.count = k_info;
+        info_garner_table.all_ge_128 = info_all_ge_128;
+        info_garner_table.total_prod = info_product;
+        info_garner_table.half_prod = info_product.shr(1);
+        let info_half_ceil = info_product.half_ceil();
+        let info_signed_bits_val = signed_bits_of_product(info_product);
 
         // Precompute single-modulus error-correction syndrome tables for info moduli.
         let mut info_cofactors = [U256::ZERO; MAX_MODULI];
@@ -817,10 +1469,10 @@ impl RrnsOffloadPlan {
             }
             info_cofactors[i] = u_i;
             for c in 0..redundant_count {
-                let m_c = mod_arr[c] as u64;
-                let (_, u_mod_c) = u_i.div_rem_u64(m_c);
+                let m_c = mod_arr[c];
+                let u_mod_c = u_i.rem_u8(m_c);
                 info_cofactor_mod_check[i][c] = u_mod_c as u8;
-                syndrome_inv[i][c] = mod_inverse_u64(u_mod_c, m_c)? as u8;
+                syndrome_inv[i][c] = mod_inverse_u64(u_mod_c, m_c as u64)? as u8;
             }
         }
 
@@ -836,6 +1488,9 @@ impl RrnsOffloadPlan {
             crt_cofactors,
             prefix_products,
             info_product,
+            info_half_ceil,
+            info_signed_bits_val,
+            info_garner_table,
             info_cofactors,
             info_cofactor_mod_check,
             syndrome_inv,
@@ -983,8 +1638,9 @@ impl RrnsOffloadPlan {
     }
 
     /// Certified signed integer dynamic-range bits (`b` with `2 * 2^b < M_info`).
+    #[inline]
     pub fn info_signed_bits(&self) -> u32 {
-        signed_bits_of_product(self.info_product)
+        self.info_signed_bits_val
     }
 
     /// Certified operand mantissa bits `p` at `k_dim` (`2 * k_dim * (2^p)^2 < M_info`).
@@ -1043,7 +1699,7 @@ impl RrnsOffloadPlan {
         Ok(syndromes)
     }
 
-    #[inline]
+    #[inline(always)]
     fn check_syndrome_for_x_info(
         &self,
         c: usize,
@@ -1051,38 +1707,37 @@ impl RrnsOffloadPlan {
         x_info_neg: bool,
         x_info_abs: U256,
     ) -> u8 {
-        let m_c = self.moduli[c] as u64;
-        let r_u = (r_c as i32).rem_euclid(m_c as i32) as u64;
-        let (_, abs_mod) = x_info_abs.div_rem_u64(m_c);
+        let m_c_u8 = self.moduli[c];
+        let m_c = m_c_u8 as u64;
+        let r_u = i8_rem_euclid_u8(r_c, m_c_u8);
+        let abs_mod = if x_info_abs.limbs[1] == 0
+            && x_info_abs.limbs[2] == 0
+            && x_info_abs.limbs[3] == 0
+        {
+            fast_rem_u64_u8(x_info_abs.limbs[0], m_c_u8)
+        } else if x_info_abs.limbs[2] == 0 && x_info_abs.limbs[3] == 0 {
+            let v128 = (x_info_abs.limbs[0] as u128) | ((x_info_abs.limbs[1] as u128) << 64);
+            fast_rem_u128_u8(v128, m_c_u8)
+        } else {
+            x_info_abs.rem_u8(m_c_u8)
+        };
         let x_mod = if x_info_neg && abs_mod != 0 {
             m_c - abs_mod
         } else {
             abs_mod
         };
-        ((r_u + m_c - x_mod) % m_c) as u8
+        let diff = if r_u >= x_mod {
+            r_u - x_mod
+        } else {
+            r_u + m_c - x_mod
+        };
+        diff as u8
     }
 
+    #[inline(always)]
     fn reconstruct_info_u256(&self, residues: &[i8]) -> Result<(bool, U256, U256), RrnsError> {
-        let mut x = U256::ZERO;
-        let mut prod = U256::ONE;
-        let r = self.redundant_count;
-        for i in r..self.len {
-            let m = self.moduli[i] as u64;
-            let res = (residues[i] as i32).rem_euclid(m as i32) as u64;
-            if i == r {
-                x = U256::from_u64(res);
-                prod = U256::from_u64(m);
-            } else {
-                let x_mod = x.div_rem_u64(m).1;
-                let inv = self.info_garner_inv[i] as u64;
-                let diff = (res + m - x_mod) % m;
-                let v = (diff * inv) % m;
-                let term = prod.checked_mul_u64(v).ok_or(RrnsError::Overflow256)?;
-                x = x.checked_add(term).ok_or(RrnsError::Overflow256)?;
-                prod = prod.checked_mul_u64(m).ok_or(RrnsError::Overflow256)?;
-            }
-        }
-        center_u256_in_prod(x, prod)
+        let (is_neg, abs_val) = self.info_garner_table.eval_with(|idx| residues[idx]);
+        Ok((is_neg, abs_val, self.info_product))
     }
 
     /// Reconstruct a single element from partial or potentially faulty shard residues.
@@ -1102,7 +1757,7 @@ impl RrnsOffloadPlan {
             value,
             status: rec_u256.status,
             achieved_bits: rec_u256.achieved_bits,
-            target_bits: self.info_signed_bits(),
+            target_bits: self.info_signed_bits_val,
         })
     }
 
@@ -1144,7 +1799,7 @@ impl RrnsOffloadPlan {
             let achieved_bits = signed_bits_of_product(prod);
             let degraded = DegradedPrecision {
                 achieved_bits,
-                target_bits: self.info_signed_bits(),
+                target_bits: self.info_signed_bits_val,
                 achieved_operand_bits: operand_bits_of_product(prod, self.k_max).unwrap_or(0),
                 surviving_shards: present_count,
                 required_shards: k_info,
@@ -1160,92 +1815,33 @@ impl RrnsOffloadPlan {
             });
         }
 
+        let target_bits = self.info_signed_bits_val;
+
         // Case 2: All `n` moduli present -> fast O(k_info) info CRT + precomputed syndrome table!
         if present_count == self.len {
-            let (x_info_neg, x_info_abs, _) = self.reconstruct_info_u256(&dense_vals)?;
-            let mut syndromes = [0u8; MAX_CHECK_MODULI];
-            let mut nonzero_checks = 0usize;
-            let mut last_nonzero_check = 0usize;
-            for (c, syn_slot) in syndromes.iter_mut().enumerate().take(self.redundant_count) {
-                let s = self.check_syndrome_for_x_info(
-                    c,
-                    dense_vals[c],
-                    x_info_neg,
-                    x_info_abs,
-                );
-                *syn_slot = s;
-                if s != 0 {
-                    nonzero_checks += 1;
-                    last_nonzero_check = c;
-                }
-            }
-
-            let target_bits = self.info_signed_bits();
-
-            if nonzero_checks == 0 {
-                // Verify strict range 2 * |X_info| < M_info (protects against even-M_info boundary).
-                if fits_strict_half_range(x_info_abs, self.info_product) {
-                    return Ok(ElementRecoveryU256 {
-                        is_neg: x_info_neg,
-                        abs_val: x_info_abs,
-                        status: RecoveryStatus::Clean,
-                        achieved_bits: target_bits,
-                    });
-                }
-                return Err(RrnsError::UncorrectableFault {
-                    surviving_shards: self.len,
-                    required_shards: k_info,
-                });
-            }
-
-            // Single check-modulus fault (`nonzero_checks == 1`): no single info fault can leave
-            // any check syndrome zero because m_c > m_i => c * (M_info / m_i) > M_info.
-            if nonzero_checks == 1 {
-                if fits_strict_half_range(x_info_abs, self.info_product) {
-                    return Ok(ElementRecoveryU256 {
-                        is_neg: x_info_neg,
-                        abs_val: x_info_abs,
-                        status: RecoveryStatus::CorrectedSingleFault {
-                            modulus_idx: last_nonzero_check,
-                            modulus: self.moduli[last_nonzero_check],
-                        },
-                        achieved_bits: target_bits,
-                    });
-                }
-                return Err(RrnsError::UncorrectableFault {
-                    surviving_shards: self.len,
-                    required_shards: k_info,
-                });
-            }
-
-            // Single info-modulus fault search using precomputed `syndrome_inv[i][c]`.
-            if let Some((cand_neg, cand_abs, bad_idx)) =
-                self.syndrome_recover_info_fault(x_info_neg, x_info_abs, &syndromes)
-            {
-                return Ok(ElementRecoveryU256 {
-                    is_neg: cand_neg,
-                    abs_val: cand_abs,
-                    status: RecoveryStatus::CorrectedSingleFault {
-                        modulus_idx: bad_idx,
-                        modulus: self.moduli[bad_idx],
-                    },
-                    achieved_bits: target_bits,
-                });
-            }
-
-            return Err(RrnsError::UncorrectableFault {
-                surviving_shards: self.len,
-                required_shards: k_info,
-            });
+            let (x_info_neg, x_info_abs) =
+                self.info_garner_table.eval_with(|idx| dense_vals[idx]);
+            return self.finalize_all_present(
+                x_info_neg,
+                x_info_abs,
+                |c| dense_vals[c],
+                target_bits,
+            );
         }
 
         // Case 3: `1..=r` erasures (`k_info <= present_count < len`).
         let erasures = self.len - present_count;
-        let target_bits = self.info_signed_bits();
-        let (x_neg, x_abs, _) = self.garner_subset_u256(&dense_vals, present_mask, None)?;
+        let all_info_mask = ((1u32 << k_info) - 1) << self.redundant_count;
+        let all_info_present = (present_mask & all_info_mask) == all_info_mask;
 
         if present_count == k_info {
             // Exactly k_info shards left: exact reconstruction (0 redundant checks remaining).
+            let (x_neg, x_abs) = if all_info_present {
+                self.info_garner_table.eval_with(|idx| dense_vals[idx])
+            } else {
+                let (n, a, _) = self.garner_subset_u256(&dense_vals, present_mask, None)?;
+                (n, a)
+            };
             return Ok(ElementRecoveryU256 {
                 is_neg: x_neg,
                 abs_val: x_abs,
@@ -1257,8 +1853,26 @@ impl RrnsOffloadPlan {
             });
         }
 
-        // `k_info + 1 <= present_count < len`: at least 1 check parity remains.
-        if fits_strict_half_range(x_abs, self.info_product) {
+        // Fast path when all info shards survived (only check shards were erased):
+        // O(k_info) info Garner + surviving check syndromes (avoids full subset Garner + O(n^2) skip loop!).
+        if all_info_present {
+            let (x_info_neg, x_info_abs) =
+                self.info_garner_table.eval_with(|idx| dense_vals[idx]);
+            return self.finalize_check_erasures_all_info(
+                present_mask,
+                present_count,
+                erasures,
+                x_info_neg,
+                x_info_abs,
+                |c| dense_vals[c],
+                target_bits,
+            );
+        }
+
+        // General erasure path (at least one info shard was erased):
+        let (x_neg, x_abs, _) = self.garner_subset_u256(&dense_vals, present_mask, None)?;
+
+        if x_abs < self.info_half_ceil {
             return Ok(ElementRecoveryU256 {
                 is_neg: x_neg,
                 abs_val: x_abs,
@@ -1279,7 +1893,7 @@ impl RrnsOffloadPlan {
                 }
                 let (c_neg, c_abs, _) =
                     self.garner_subset_u256(&dense_vals, present_mask, Some(idx))?;
-                if fits_strict_half_range(c_abs, self.info_product) {
+                if c_abs < self.info_half_ceil {
                     if found.is_some() {
                         return Err(RrnsError::UncorrectableFault {
                             surviving_shards: present_count,
@@ -1309,22 +1923,208 @@ impl RrnsOffloadPlan {
         })
     }
 
-    fn syndrome_recover_info_fault(
+    #[inline(always)]
+    fn finalize_all_present<F: Fn(usize) -> i8>(
+        &self,
+        x_info_neg: bool,
+        x_info_abs: U256,
+        get_check: F,
+        target_bits: u32,
+    ) -> Result<ElementRecoveryU256, RrnsError> {
+        let r = self.redundant_count;
+        let k_info = self.k_info();
+        let mut syndromes = [0u8; MAX_CHECK_MODULI];
+        let mut nonzero_checks = 0usize;
+        let mut last_nonzero_check = 0usize;
+        for c in 0..r {
+            let s = self.check_syndrome_for_x_info(c, get_check(c), x_info_neg, x_info_abs);
+            syndromes[c] = s;
+            if s != 0 {
+                nonzero_checks += 1;
+                last_nonzero_check = c;
+            }
+        }
+
+        if nonzero_checks == 0 {
+            if x_info_abs < self.info_half_ceil {
+                return Ok(ElementRecoveryU256 {
+                    is_neg: x_info_neg,
+                    abs_val: x_info_abs,
+                    status: RecoveryStatus::Clean,
+                    achieved_bits: target_bits,
+                });
+            }
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: self.len,
+                required_shards: k_info,
+            });
+        }
+
+        if nonzero_checks == 1 {
+            if x_info_abs < self.info_half_ceil {
+                return Ok(ElementRecoveryU256 {
+                    is_neg: x_info_neg,
+                    abs_val: x_info_abs,
+                    status: RecoveryStatus::CorrectedSingleFault {
+                        modulus_idx: last_nonzero_check,
+                        modulus: self.moduli[last_nonzero_check],
+                    },
+                    achieved_bits: target_bits,
+                });
+            }
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: self.len,
+                required_shards: k_info,
+            });
+        }
+
+        const ALL_CHECKS: [usize; MAX_CHECK_MODULI] = [0, 1, 2, 3, 4, 5, 6, 7];
+        if let Some((cand_neg, cand_abs, bad_idx)) = self.syndrome_recover_info_fault_checks(
+            x_info_neg,
+            x_info_abs,
+            &syndromes,
+            &ALL_CHECKS[..r],
+        ) {
+            return Ok(ElementRecoveryU256 {
+                is_neg: cand_neg,
+                abs_val: cand_abs,
+                status: RecoveryStatus::CorrectedSingleFault {
+                    modulus_idx: bad_idx,
+                    modulus: self.moduli[bad_idx],
+                },
+                achieved_bits: target_bits,
+            });
+        }
+
+        Err(RrnsError::UncorrectableFault {
+            surviving_shards: self.len,
+            required_shards: k_info,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn finalize_check_erasures_all_info<F: Fn(usize) -> i8>(
+        &self,
+        present_mask: u32,
+        present_count: usize,
+        erasures: usize,
+        x_info_neg: bool,
+        x_info_abs: U256,
+        get_check: F,
+        target_bits: u32,
+    ) -> Result<ElementRecoveryU256, RrnsError> {
+        let r = self.redundant_count;
+        let k_info = self.k_info();
+        let mut syndromes = [0u8; MAX_CHECK_MODULI];
+        let mut surv_checks = [0usize; MAX_CHECK_MODULI];
+        let mut surv_check_len = 0usize;
+        let mut nonzero_checks = 0usize;
+        let mut last_nonzero_check = 0usize;
+
+        for c in 0..r {
+            if ((present_mask >> c) & 1) == 0 {
+                continue;
+            }
+            surv_checks[surv_check_len] = c;
+            surv_check_len += 1;
+            let s = self.check_syndrome_for_x_info(c, get_check(c), x_info_neg, x_info_abs);
+            syndromes[c] = s;
+            if s != 0 {
+                nonzero_checks += 1;
+                last_nonzero_check = c;
+            }
+        }
+
+        if nonzero_checks == 0 {
+            if x_info_abs < self.info_half_ceil {
+                return Ok(ElementRecoveryU256 {
+                    is_neg: x_info_neg,
+                    abs_val: x_info_abs,
+                    status: RecoveryStatus::RecoveredErasures {
+                        erased_shards: erasures,
+                        parity_checked: true,
+                    },
+                    achieved_bits: target_bits,
+                });
+            }
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: present_count,
+                required_shards: k_info,
+            });
+        }
+
+        // At least 2 surviving checks are required to isolate 1 silent fault alongside erasures.
+        if surv_check_len >= 2 {
+            if nonzero_checks == 1 {
+                if x_info_abs < self.info_half_ceil {
+                    return Ok(ElementRecoveryU256 {
+                        is_neg: x_info_neg,
+                        abs_val: x_info_abs,
+                        status: RecoveryStatus::RecoveredErasuresAndFault {
+                            erased_shards: erasures,
+                            modulus_idx: last_nonzero_check,
+                            modulus: self.moduli[last_nonzero_check],
+                        },
+                        achieved_bits: target_bits,
+                    });
+                }
+                return Err(RrnsError::UncorrectableFault {
+                    surviving_shards: present_count,
+                    required_shards: k_info,
+                });
+            }
+
+            if let Some((cand_neg, cand_abs, bad_idx)) = self.syndrome_recover_info_fault_checks(
+                x_info_neg,
+                x_info_abs,
+                &syndromes,
+                &surv_checks[..surv_check_len],
+            ) {
+                return Ok(ElementRecoveryU256 {
+                    is_neg: cand_neg,
+                    abs_val: cand_abs,
+                    status: RecoveryStatus::RecoveredErasuresAndFault {
+                        erased_shards: erasures,
+                        modulus_idx: bad_idx,
+                        modulus: self.moduli[bad_idx],
+                    },
+                    achieved_bits: target_bits,
+                });
+            }
+        }
+
+        Err(RrnsError::UncorrectableFault {
+            surviving_shards: present_count,
+            required_shards: k_info,
+        })
+    }
+
+    fn syndrome_recover_info_fault_checks(
         &self,
         x_info_neg: bool,
         x_info_abs: U256,
         syndromes: &[u8; MAX_CHECK_MODULI],
+        check_indices: &[usize],
     ) -> Option<(bool, U256, usize)> {
-        let r = self.redundant_count;
-        let m_c0 = self.moduli[0] as u64;
-        let s0 = syndromes[0] as u64;
-        let neg_s0 = (m_c0 - s0) % m_c0;
+        let c0 = check_indices[0];
+        let m_c0_u8 = self.moduli[c0];
+        let m_c0 = m_c0_u8 as u64;
+        let s0 = syndromes[c0] as u64;
+        let neg_s0 = if s0 == 0 { 0 } else { m_c0 - s0 };
+        if neg_s0 == 0 {
+            return None;
+        }
 
+        let r = self.redundant_count;
         let mut unique: Option<(bool, U256, usize)> = None;
 
         for i in r..self.len {
             let m_i = self.moduli[i] as u64;
-            let a0 = (neg_s0 * (self.syndrome_inv[i][0] as u64)) % m_c0;
+            let a0 = fast_rem_u32_small_u8(
+                (neg_s0 as u32) * (self.syndrome_inv[i][c0] as u32),
+                m_c0_u8,
+            ) as u64;
             if a0 == 0 {
                 continue;
             }
@@ -1344,12 +2144,19 @@ impl RrnsOffloadPlan {
 
             for &k_i in &k_candidates[..k_len] {
                 let mut all_checks_ok = true;
-                for c in 1..r {
-                    let m_c = self.moduli[c] as i64;
-                    let target = ((m_c - (syndromes[c] as i64)) % m_c) as u64;
-                    let k_mod = k_i.rem_euclid(m_c) as u64;
-                    let u_mod = self.info_cofactor_mod_check[i][c] as u64;
-                    if (k_mod * u_mod) % (m_c as u64) != target {
+                for &c in &check_indices[1..] {
+                    let m_c_u8 = self.moduli[c];
+                    let m_c = m_c_u8 as i64;
+                    let sc = syndromes[c] as u64;
+                    let target = if sc == 0 { 0 } else { (m_c_u8 as u64) - sc };
+                    // Strictly descending moduli guarantee |k_i| < m_i < m_c.
+                    let k_mod = if k_i < 0 {
+                        (k_i + m_c) as u32
+                    } else {
+                        k_i as u32
+                    };
+                    let u_mod = self.info_cofactor_mod_check[i][c] as u32;
+                    if fast_rem_u32_small_u8(k_mod * u_mod, m_c_u8) as u64 != target {
                         all_checks_ok = false;
                         break;
                     }
@@ -1371,7 +2178,7 @@ impl RrnsOffloadPlan {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
-                if fits_strict_half_range(cand_abs, self.info_product) {
+                if cand_abs < self.info_half_ceil {
                     if unique.is_some() {
                         return None;
                     }
@@ -1383,49 +2190,167 @@ impl RrnsOffloadPlan {
         unique
     }
 
+    /// Single-element register-only subset Garner (zero `SubsetGarnerTable` memset/copy,
+    /// zero `mod_inverse_u64` via erasure-compensated `self.garner_inv[i]`, tiered `u64`/`u128`/`U256`).
     fn garner_subset_u256(
         &self,
         dense_vals: &[i8; MAX_MODULI],
         mask: u32,
         skip_idx: Option<usize>,
     ) -> Result<(bool, U256, U256), RrnsError> {
-        let mut x = U256::ZERO;
-        let mut prod = U256::ONE;
-        let mut first = true;
-
-        for (i, &val_i8) in dense_vals.iter().enumerate().take(self.len) {
-            if ((mask >> i) & 1) == 0 || Some(i) == skip_idx {
-                continue;
-            }
-            let m = self.moduli[i] as u64;
-            let r = (val_i8 as i32).rem_euclid(m as i32) as u64;
-            if first {
-                x = U256::from_u64(r);
-                prod = U256::from_u64(m);
-                first = false;
-            } else {
-                let x_mod = x.div_rem_u64(m).1;
-                let prod_mod = prod.div_rem_u64(m).1;
-                let inv = mod_inverse_u64(prod_mod, m)?;
-                let diff = (r + m - x_mod) % m;
-                let v = (diff * inv) % m;
-                let term = prod.checked_mul_u64(v).ok_or(RrnsError::Overflow256)?;
-                x = x.checked_add(term).ok_or(RrnsError::Overflow256)?;
-                prod = prod.checked_mul_u64(m).ok_or(RrnsError::Overflow256)?;
-            }
-        }
-
-        if first {
+        let active_mask = match skip_idx {
+            Some(s) => mask & !(1u32 << s),
+            None => mask,
+        };
+        if active_mask == 0 {
             return Err(RrnsError::UncorrectableFault {
                 surviving_shards: 0,
                 required_shards: self.k_info(),
             });
         }
-        center_u256_in_prod(x, prod)
+        let full_mask = (1u32 << self.len) - 1;
+        let erased_mask = full_mask & !active_mask;
+
+        let mut rem_active = active_mask;
+        let i0 = rem_active.trailing_zeros() as usize;
+        rem_active &= rem_active - 1;
+
+        let m0 = self.moduli[i0];
+        let mut x64 = i8_rem_euclid_u8(dense_vals[i0], m0);
+        let mut prod64 = m0 as u64;
+        let mut step = 1usize;
+
+        while rem_active != 0 && step < 8 {
+            let i = rem_active.trailing_zeros() as usize;
+            rem_active &= rem_active - 1;
+            let m = self.moduli[i];
+            let m64 = m as u64;
+            let info = &MOD_U8_TABLE[m as usize];
+            let r = i8_rem_euclid_u8(dense_vals[i], m);
+            let x_mod = fast_rem_u56_u8(x64, m, info.magic64);
+            let mut inv = self.garner_inv[i] as u32;
+            let mut em = erased_mask & ((1u32 << i) - 1);
+            while em != 0 {
+                let e = em.trailing_zeros() as usize;
+                em &= em - 1;
+                inv = fast_rem_u32_precomp(
+                    inv * (self.moduli[e] as u32),
+                    m as u32,
+                    info.magic32 as u64,
+                );
+            }
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * inv,
+                m as u32,
+                info.magic32 as u64,
+            ) as u64;
+            x64 += prod64 * v;
+            prod64 *= m64;
+            step += 1;
+        }
+
+        if rem_active == 0 {
+            let prod_u256 = U256::from_u64(prod64);
+            return if x64 > (prod64 >> 1) {
+                Ok((true, U256::from_u64(prod64 - x64), prod_u256))
+            } else {
+                Ok((false, U256::from_u64(x64), prod_u256))
+            };
+        }
+
+        let mut x128 = x64 as u128;
+        let mut prod128 = prod64 as u128;
+        while rem_active != 0 && step < 16 {
+            let i = rem_active.trailing_zeros() as usize;
+            rem_active &= rem_active - 1;
+            let m = self.moduli[i];
+            let m64 = m as u64;
+            let info = &MOD_U8_TABLE[m as usize];
+            let p = info.pow32;
+            let r = i8_rem_euclid_u8(dense_vals[i], m);
+            let x_mod = fast_rem_u128_precomp(
+                x128,
+                m64,
+                info.magic64,
+                p[0] as u64,
+                p[1] as u64,
+                p[2] as u64,
+            );
+            let mut inv = self.garner_inv[i] as u32;
+            let mut em = erased_mask & ((1u32 << i) - 1);
+            while em != 0 {
+                let e = em.trailing_zeros() as usize;
+                em &= em - 1;
+                inv = fast_rem_u32_precomp(
+                    inv * (self.moduli[e] as u32),
+                    m as u32,
+                    info.magic32 as u64,
+                );
+            }
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * inv,
+                m as u32,
+                info.magic32 as u64,
+            ) as u128;
+            x128 += prod128 * v;
+            prod128 *= m64 as u128;
+            step += 1;
+        }
+
+        if rem_active == 0 {
+            let prod_u256 = U256::from_u128(prod128);
+            return if x128 > (prod128 >> 1) {
+                Ok((true, U256::from_u128(prod128 - x128), prod_u256))
+            } else {
+                Ok((false, U256::from_u128(x128), prod_u256))
+            };
+        }
+
+        let mut x = U256::from_u128(x128);
+        let mut prod = U256::from_u128(prod128);
+        while rem_active != 0 {
+            let i = rem_active.trailing_zeros() as usize;
+            rem_active &= rem_active - 1;
+            let m = self.moduli[i];
+            let m64 = m as u64;
+            let info = &MOD_U8_TABLE[m as usize];
+            let r = i8_rem_euclid_u8(dense_vals[i], m);
+            let x_mod = x.rem_u8_3limb(m);
+            let mut inv = self.garner_inv[i] as u32;
+            let mut em = erased_mask & ((1u32 << i) - 1);
+            while em != 0 {
+                let e = em.trailing_zeros() as usize;
+                em &= em - 1;
+                inv = fast_rem_u32_precomp(
+                    inv * (self.moduli[e] as u32),
+                    m as u32,
+                    info.magic32 as u64,
+                );
+            }
+            let diff = if r >= x_mod { r - x_mod } else { r + m64 - x_mod };
+            let v = fast_rem_u32_precomp(
+                (diff as u32) * inv,
+                m as u32,
+                info.magic32 as u64,
+            ) as u64;
+            x = x.add_mul_u64_3limb(prod, v);
+            prod = prod.checked_mul_u64(m64).ok_or(RrnsError::Overflow256)?;
+        }
+
+        let half = prod.shr(1);
+        if x > half {
+            let mag = prod.checked_sub(x).ok_or(RrnsError::Overflow256)?;
+            Ok((true, mag, prod))
+        } else {
+            Ok((false, x, prod))
+        }
     }
 }
 
 #[inline]
+#[allow(dead_code)]
 fn fits_strict_half_range(abs_val: U256, modulus_prod: U256) -> bool {
     match abs_val.shl1() {
         Some(two_abs) => two_abs < modulus_prod,
@@ -1433,6 +2358,7 @@ fn fits_strict_half_range(abs_val: U256, modulus_prod: U256) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn center_u256_in_prod(x: U256, prod: U256) -> Result<(bool, U256, U256), RrnsError> {
     let two_x = x.shl1().ok_or(RrnsError::Overflow256)?;
     if two_x > prod {
@@ -1735,23 +2661,38 @@ fn exact_coprime_subset(
 /// Reduce signed `i32` into symmetric centered `i8` residue `[-floor(m/2), floor(m/2)]`.
 #[inline]
 pub fn center_mod_i8(val: i32, modulus: u8) -> i8 {
-    let m = modulus as i32;
-    let mut r = val.rem_euclid(m);
-    if r > m / 2 {
-        r -= m;
+    assert!(
+        modulus != 0,
+        "attempt to calculate the remainder with a divisor of zero"
+    );
+    if modulus == 1 {
+        return 0;
     }
-    r as i8
+    let magic32 = MOD_U8_TABLE[modulus as usize].magic32 as i64;
+    center_mod_i8_precomp(val, modulus as i64, (modulus >> 1) as i64, magic32)
 }
 
 /// Reduce signed `i128` into symmetric centered `i8` residue `[-floor(m/2), floor(m/2)]`.
 #[inline]
 pub fn center_mod_i128(val: i128, modulus: u8) -> i8 {
-    let m = modulus as i128;
-    let mut r = val.rem_euclid(m);
-    if r > m / 2 {
-        r -= m;
+    assert!(
+        modulus != 0,
+        "attempt to calculate the remainder with a divisor of zero"
+    );
+    if modulus == 1 {
+        return 0;
     }
-    r as i8
+    let info = &MOD_U8_TABLE[modulus as usize];
+    let m64 = modulus as u64;
+    center_mod_i128_precomp(
+        val,
+        m64,
+        m64 >> 1,
+        info.magic64 as u128,
+        info.pow32[0] as u64,
+        info.pow32[1] as u64,
+        info.pow32[2] as u64,
+    )
 }
 
 /// Encode signed `i128` matrix/vector entries into one centered `i8` residue shard for `modulus`.
@@ -1769,8 +2710,15 @@ pub fn encode_i128_shard(
             have: out_shard.len(),
         });
     }
-    for (idx, &v) in values.iter().enumerate() {
-        out_shard[idx] = center_mod_i128(v, modulus);
+    let info = &MOD_U8_TABLE[modulus as usize];
+    let m64 = modulus as u64;
+    let half = m64 >> 1;
+    let magic64 = info.magic64 as u128;
+    let p1 = info.pow32[0] as u64;
+    let p2 = info.pow32[1] as u64;
+    let p3 = info.pow32[2] as u64;
+    for (dst, &v) in out_shard.iter_mut().zip(values.iter()) {
+        *dst = center_mod_i128_precomp(v, m64, half, magic64, p1, p2, p3);
     }
     Ok(())
 }
@@ -1826,12 +2774,20 @@ pub fn encode_f64_bits_row_scaled_shard(
             have: out_shard.len(),
         });
     }
+    let info = &MOD_U8_TABLE[modulus as usize];
+    let m64 = modulus as u64;
+    let half = m64 >> 1;
+    let magic64 = info.magic64 as u128;
+    let p1 = info.pow32[0] as u64;
+    let p2 = info.pow32[1] as u64;
+    let p3 = info.pow32[2] as u64;
     for i in 0..m {
         let sh = row_shifts[i];
-        for t in 0..k {
-            let idx = i * k + t;
-            let scaled = f64_bits_to_scaled_i128(a_bits[idx], sh)?;
-            out_shard[idx] = center_mod_i128(scaled, modulus);
+        let a_row = &a_bits[i * k..(i + 1) * k];
+        let out_row = &mut out_shard[i * k..(i + 1) * k];
+        for (dst, &bits) in out_row.iter_mut().zip(a_row.iter()) {
+            let scaled = f64_bits_to_scaled_i128(bits, sh)?;
+            *dst = center_mod_i128_precomp(scaled, m64, half, magic64, p1, p2, p3);
         }
     }
     Ok(())
@@ -1868,14 +2824,246 @@ pub fn encode_f64_bits_col_scaled_shard(
             have: out_shard.len(),
         });
     }
+    let info = &MOD_U8_TABLE[modulus as usize];
+    let m64 = modulus as u64;
+    let half = m64 >> 1;
+    let magic64 = info.magic64 as u128;
+    let p1 = info.pow32[0] as u64;
+    let p2 = info.pow32[1] as u64;
+    let p3 = info.pow32[2] as u64;
+    let shifts = &col_shifts[..n];
     for t in 0..k {
-        for j in 0..n {
-            let idx = t * n + j;
-            let scaled = f64_bits_to_scaled_i128(b_bits[idx], col_shifts[j])?;
-            out_shard[idx] = center_mod_i128(scaled, modulus);
+        let b_row = &b_bits[t * n..(t + 1) * n];
+        let out_row = &mut out_shard[t * n..(t + 1) * n];
+        for ((dst, &bits), &sh) in out_row.iter_mut().zip(b_row.iter()).zip(shifts.iter()) {
+            let scaled = f64_bits_to_scaled_i128(bits, sh)?;
+            *dst = center_mod_i128_precomp(scaled, m64, half, magic64, p1, p2, p3);
         }
     }
     Ok(())
+}
+
+/// Contiguous `4 x 4` INT8 dot-product micro-kernel over stride-1 `A` rows and transposed
+/// `B` columns (`a[0..len]`, `b[0..len]`).
+///
+/// 16 `i32` accumulators + 8 input vectors fit in 32 ARM64 NEON registers, doubling
+/// arithmetic intensity (`16 SDOT / 8 loads`) vs `2 x 4`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn gemm_dot_4x4(
+    a0: &[i8],
+    a1: &[i8],
+    a2: &[i8],
+    a3: &[i8],
+    b0: &[i8],
+    b1: &[i8],
+    b2: &[i8],
+    b3: &[i8],
+    c0: &mut [i32],
+    c1: &mut [i32],
+    c2: &mut [i32],
+    c3: &mut [i32],
+) {
+    let len = a0.len();
+    let a0 = &a0[..len];
+    let a1 = &a1[..len];
+    let a2 = &a2[..len];
+    let a3 = &a3[..len];
+    let b0 = &b0[..len];
+    let b1 = &b1[..len];
+    let b2 = &b2[..len];
+    let b3 = &b3[..len];
+
+    let (mut c00, mut c01, mut c02, mut c03) = (0i32, 0i32, 0i32, 0i32);
+    let (mut c10, mut c11, mut c12, mut c13) = (0i32, 0i32, 0i32, 0i32);
+    let (mut c20, mut c21, mut c22, mut c23) = (0i32, 0i32, 0i32, 0i32);
+    let (mut c30, mut c31, mut c32, mut c33) = (0i32, 0i32, 0i32, 0i32);
+
+    for t in 0..len {
+        let x0 = a0[t] as i32;
+        let x1 = a1[t] as i32;
+        let x2 = a2[t] as i32;
+        let x3 = a3[t] as i32;
+        let y0 = b0[t] as i32;
+        let y1 = b1[t] as i32;
+        let y2 = b2[t] as i32;
+        let y3 = b3[t] as i32;
+
+        c00 = c00.wrapping_add(x0.wrapping_mul(y0));
+        c01 = c01.wrapping_add(x0.wrapping_mul(y1));
+        c02 = c02.wrapping_add(x0.wrapping_mul(y2));
+        c03 = c03.wrapping_add(x0.wrapping_mul(y3));
+
+        c10 = c10.wrapping_add(x1.wrapping_mul(y0));
+        c11 = c11.wrapping_add(x1.wrapping_mul(y1));
+        c12 = c12.wrapping_add(x1.wrapping_mul(y2));
+        c13 = c13.wrapping_add(x1.wrapping_mul(y3));
+
+        c20 = c20.wrapping_add(x2.wrapping_mul(y0));
+        c21 = c21.wrapping_add(x2.wrapping_mul(y1));
+        c22 = c22.wrapping_add(x2.wrapping_mul(y2));
+        c23 = c23.wrapping_add(x2.wrapping_mul(y3));
+
+        c30 = c30.wrapping_add(x3.wrapping_mul(y0));
+        c31 = c31.wrapping_add(x3.wrapping_mul(y1));
+        c32 = c32.wrapping_add(x3.wrapping_mul(y2));
+        c33 = c33.wrapping_add(x3.wrapping_mul(y3));
+    }
+
+    c0[0] = c0[0].wrapping_add(c00);
+    c0[1] = c0[1].wrapping_add(c01);
+    c0[2] = c0[2].wrapping_add(c02);
+    c0[3] = c0[3].wrapping_add(c03);
+
+    c1[0] = c1[0].wrapping_add(c10);
+    c1[1] = c1[1].wrapping_add(c11);
+    c1[2] = c1[2].wrapping_add(c12);
+    c1[3] = c1[3].wrapping_add(c13);
+
+    c2[0] = c2[0].wrapping_add(c20);
+    c2[1] = c2[1].wrapping_add(c21);
+    c2[2] = c2[2].wrapping_add(c22);
+    c2[3] = c2[3].wrapping_add(c23);
+
+    c3[0] = c3[0].wrapping_add(c30);
+    c3[1] = c3[1].wrapping_add(c31);
+    c3[2] = c3[2].wrapping_add(c32);
+    c3[3] = c3[3].wrapping_add(c33);
+}
+
+/// Contiguous `2 x 4` INT8 dot-product micro-kernel over stride-1 `A` rows and transposed
+/// `B` columns (`a[0..len]`, `b[0..len]`).
+///
+/// Using 8 `i32` accumulators with contiguous stride-1 slices keeps register pressure well
+/// below 32 NEON / 16 AVX2 registers so LLVM's Loop Vectorizer emits pure vector `ldr q` +
+/// `smull`/`smlal`/`sadalp` (or `sdot`/VNNI) with zero byte-gather `ld1.b` and zero spills.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn gemm_dot_2x4(
+    a0: &[i8],
+    a1: &[i8],
+    b0: &[i8],
+    b1: &[i8],
+    b2: &[i8],
+    b3: &[i8],
+    c0: &mut [i32],
+    c1: &mut [i32],
+) {
+    let len = a0.len();
+    let a0 = &a0[..len];
+    let a1 = &a1[..len];
+    let b0 = &b0[..len];
+    let b1 = &b1[..len];
+    let b2 = &b2[..len];
+    let b3 = &b3[..len];
+
+    let mut c00 = 0i32;
+    let mut c01 = 0i32;
+    let mut c02 = 0i32;
+    let mut c03 = 0i32;
+    let mut c10 = 0i32;
+    let mut c11 = 0i32;
+    let mut c12 = 0i32;
+    let mut c13 = 0i32;
+
+    for t in 0..len {
+        let x0 = a0[t] as i32;
+        let x1 = a1[t] as i32;
+        let y0 = b0[t] as i32;
+        let y1 = b1[t] as i32;
+        let y2 = b2[t] as i32;
+        let y3 = b3[t] as i32;
+        c00 = c00.wrapping_add(x0.wrapping_mul(y0));
+        c01 = c01.wrapping_add(x0.wrapping_mul(y1));
+        c02 = c02.wrapping_add(x0.wrapping_mul(y2));
+        c03 = c03.wrapping_add(x0.wrapping_mul(y3));
+        c10 = c10.wrapping_add(x1.wrapping_mul(y0));
+        c11 = c11.wrapping_add(x1.wrapping_mul(y1));
+        c12 = c12.wrapping_add(x1.wrapping_mul(y2));
+        c13 = c13.wrapping_add(x1.wrapping_mul(y3));
+    }
+
+    c0[0] = c0[0].wrapping_add(c00);
+    c0[1] = c0[1].wrapping_add(c01);
+    c0[2] = c0[2].wrapping_add(c02);
+    c0[3] = c0[3].wrapping_add(c03);
+    c1[0] = c1[0].wrapping_add(c10);
+    c1[1] = c1[1].wrapping_add(c11);
+    c1[2] = c1[2].wrapping_add(c12);
+    c1[3] = c1[3].wrapping_add(c13);
+}
+
+#[inline(always)]
+fn gemm_dot_1x4(
+    a0: &[i8],
+    b0: &[i8],
+    b1: &[i8],
+    b2: &[i8],
+    b3: &[i8],
+    c0: &mut [i32],
+) {
+    let len = a0.len();
+    let a0 = &a0[..len];
+    let b0 = &b0[..len];
+    let b1 = &b1[..len];
+    let b2 = &b2[..len];
+    let b3 = &b3[..len];
+
+    let mut c00 = 0i32;
+    let mut c01 = 0i32;
+    let mut c02 = 0i32;
+    let mut c03 = 0i32;
+
+    for t in 0..len {
+        let x0 = a0[t] as i32;
+        c00 = c00.wrapping_add(x0.wrapping_mul(b0[t] as i32));
+        c01 = c01.wrapping_add(x0.wrapping_mul(b1[t] as i32));
+        c02 = c02.wrapping_add(x0.wrapping_mul(b2[t] as i32));
+        c03 = c03.wrapping_add(x0.wrapping_mul(b3[t] as i32));
+    }
+
+    c0[0] = c0[0].wrapping_add(c00);
+    c0[1] = c0[1].wrapping_add(c01);
+    c0[2] = c0[2].wrapping_add(c02);
+    c0[3] = c0[3].wrapping_add(c03);
+}
+
+/// Cache-friendly sequential `ikj` path for skinny `m < 2` or tiny GEMMs (zero B-packing overhead).
+#[allow(clippy::too_many_arguments)]
+fn gemm_ikj_small(
+    m: usize,
+    n: usize,
+    k: usize,
+    a_shard: &[i8],
+    b_shard: &[i8],
+    c_out: &mut [i8],
+    m_i64: i64,
+    half_i64: i64,
+    magic32_i64: i64,
+) {
+    const JTILE: usize = 64;
+    let mut acc = [0i32; JTILE];
+    for i in 0..m {
+        let a_row = &a_shard[i * k..(i + 1) * k];
+        let c_row = &mut c_out[i * n..(i + 1) * n];
+        let mut j0 = 0usize;
+        while j0 < n {
+            let jlen = (n - j0).min(JTILE);
+            let acc_slice = &mut acc[..jlen];
+            acc_slice.fill(0);
+            for (t, &a_val) in a_row.iter().enumerate() {
+                let av = a_val as i32;
+                let b_row = &b_shard[t * n + j0..t * n + j0 + jlen];
+                for (a_slot, &bv) in acc_slice.iter_mut().zip(b_row.iter()) {
+                    *a_slot = a_slot.wrapping_add(av.wrapping_mul(bv as i32));
+                }
+            }
+            for (c_slot, &v) in c_row[j0..j0 + jlen].iter_mut().zip(acc_slice.iter()) {
+                *c_slot = center_mod_i8_precomp(v, m_i64, half_i64, magic32_i64);
+            }
+            j0 += jlen;
+        }
+    }
 }
 
 /// Single-modulus INT8 GEMM (`A[m,k] * B[k,n] mod* modulus`) modeling `IMMA` / AVX-VNNI
@@ -1917,16 +3105,197 @@ pub fn int8_mod_gemm_shard(
             have: c_out.len(),
         });
     }
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc: i32 = 0;
-            for t in 0..k {
-                let prod = (a_shard[i * k + t] as i32) * (b_shard[t * n + j] as i32);
-                acc = acc.checked_add(prod).ok_or(RrnsError::ModulusExceedsI32Bound)?;
+
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        c_out[..c_need].fill(0);
+        return Ok(());
+    }
+
+    let m_i64 = modulus as i64;
+    let half_i64 = (modulus >> 1) as i64;
+    let magic32_i64 = MOD_U8_TABLE[modulus as usize].magic32 as i64;
+
+    // For `k <= 131_071`, `k * 128 * 128 = 2_147_467_264 <= i32::MAX`, so NO partial or total
+    // sum of ANY `i8 * i8` terms can ever overflow `i32`. For larger `k`, verify actual operand
+    // bounds once in O(mk + kn) and fall back to checked scalar only on out-of-range inputs.
+    const SAFE_ANY_I8_K: usize = (i32::MAX as usize) / (128 * 128);
+    if k > SAFE_ANY_I8_K {
+        let mut max_a = 0u32;
+        for &v in &a_shard[..a_need] {
+            let av = v.unsigned_abs() as u32;
+            if av > max_a {
+                max_a = av;
             }
-            c_out[i * n + j] = center_mod_i8(acc, modulus);
+        }
+        let mut max_b = 0u32;
+        for &v in &b_shard[..b_need] {
+            let bv = v.unsigned_abs() as u32;
+            if bv > max_b {
+                max_b = bv;
+            }
+        }
+        if (k as u128) * (max_a as u128) * (max_b as u128) > i32::MAX as u128 {
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc: i32 = 0;
+                    for t in 0..k {
+                        let prod = (a_shard[i * k + t] as i32) * (b_shard[t * n + j] as i32);
+                        acc = acc.checked_add(prod).ok_or(RrnsError::ModulusExceedsI32Bound)?;
+                    }
+                    c_out[i * n + j] = center_mod_i8_precomp(acc, m_i64, half_i64, magic32_i64);
+                }
+            }
+            return Ok(());
         }
     }
+
+    if m < 2 || k < 16 || m.saturating_mul(n).saturating_mul(k) < 2048 {
+        gemm_ikj_small(
+            m,
+            n,
+            k,
+            a_shard,
+            b_shard,
+            c_out,
+            m_i64,
+            half_i64,
+            magic32_i64,
+        );
+        return Ok(());
+    }
+
+    // Stack-only cache-blocked GEMM (`~8 KiB` stack, zero heap allocations):
+    // B panels are transposed to `[NC][KC]` so both A rows and B columns stream contiguously
+    // along `k` (stride-1 SIMD loads -> `smlal`/`sdot` vectorization with zero spills).
+    const MC: usize = 64;
+    const NC: usize = 16;
+    const KC: usize = 256;
+
+    let mut c_acc = [[0i32; NC]; MC];
+    let mut b_pack = [[0i8; KC]; NC];
+
+    let mut i0 = 0usize;
+    while i0 < m {
+        let mc = (m - i0).min(MC);
+        let mut j0 = 0usize;
+        while j0 < n {
+            let nc = (n - j0).min(NC);
+            let nc_pad = (nc + 3) & !3;
+
+            for row in &mut c_acc[..mc] {
+                row[..nc_pad].fill(0);
+            }
+
+            let mut k0 = 0usize;
+            while k0 < k {
+                let kc = (k - k0).min(KC);
+
+                // Transpose B[k0..k0+kc, j0..j0+nc] into b_pack[0..nc][0..kc].
+                if nc == NC {
+                    for t in 0..kc {
+                        let b_src: &[i8; NC] = b_shard[(k0 + t) * n + j0..(k0 + t) * n + j0 + NC]
+                            .try_into()
+                            .unwrap();
+                        for jj in 0..NC {
+                            b_pack[jj][t] = b_src[jj];
+                        }
+                    }
+                } else {
+                    for t in 0..kc {
+                        let b_src = &b_shard[(k0 + t) * n + j0..(k0 + t) * n + j0 + nc];
+                        for jj in 0..nc {
+                            b_pack[jj][t] = b_src[jj];
+                        }
+                    }
+                    for b_col in &mut b_pack[nc..nc_pad] {
+                        b_col[..kc].fill(0);
+                    }
+                }
+
+                let mut ii = 0usize;
+                while ii + 4 <= mc {
+                    let a0 = &a_shard[(i0 + ii) * k + k0..(i0 + ii) * k + k0 + kc];
+                    let a1 = &a_shard[(i0 + ii + 1) * k + k0..(i0 + ii + 1) * k + k0 + kc];
+                    let a2 = &a_shard[(i0 + ii + 2) * k + k0..(i0 + ii + 2) * k + k0 + kc];
+                    let a3 = &a_shard[(i0 + ii + 3) * k + k0..(i0 + ii + 3) * k + k0 + kc];
+                    let (r0, rest) = c_acc[ii..ii + 4].split_at_mut(1);
+                    let (r1, rest) = rest.split_at_mut(1);
+                    let (r2, r3) = rest.split_at_mut(1);
+                    let mut jj = 0usize;
+                    while jj < nc_pad {
+                        gemm_dot_4x4(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            &b_pack[jj][..kc],
+                            &b_pack[jj + 1][..kc],
+                            &b_pack[jj + 2][..kc],
+                            &b_pack[jj + 3][..kc],
+                            &mut r0[0][jj..jj + 4],
+                            &mut r1[0][jj..jj + 4],
+                            &mut r2[0][jj..jj + 4],
+                            &mut r3[0][jj..jj + 4],
+                        );
+                        jj += 4;
+                    }
+                    ii += 4;
+                }
+                while ii + 2 <= mc {
+                    let a0 = &a_shard[(i0 + ii) * k + k0..(i0 + ii) * k + k0 + kc];
+                    let a1 = &a_shard[(i0 + ii + 1) * k + k0..(i0 + ii + 1) * k + k0 + kc];
+                    let (r0, r1) = c_acc[ii..ii + 2].split_at_mut(1);
+                    let mut jj = 0usize;
+                    while jj < nc_pad {
+                        gemm_dot_2x4(
+                            a0,
+                            a1,
+                            &b_pack[jj][..kc],
+                            &b_pack[jj + 1][..kc],
+                            &b_pack[jj + 2][..kc],
+                            &b_pack[jj + 3][..kc],
+                            &mut r0[0][jj..jj + 4],
+                            &mut r1[0][jj..jj + 4],
+                        );
+                        jj += 4;
+                    }
+                    ii += 2;
+                }
+                if ii < mc {
+                    let a0 = &a_shard[(i0 + ii) * k + k0..(i0 + ii) * k + k0 + kc];
+                    let mut jj = 0usize;
+                    while jj < nc_pad {
+                        gemm_dot_1x4(
+                            a0,
+                            &b_pack[jj][..kc],
+                            &b_pack[jj + 1][..kc],
+                            &b_pack[jj + 2][..kc],
+                            &b_pack[jj + 3][..kc],
+                            &mut c_acc[ii][jj..jj + 4],
+                        );
+                        jj += 4;
+                    }
+                }
+
+                k0 += kc;
+            }
+
+            // Reduce accumulated i32 tile once into c_out via division-free Barrett reduction.
+            for (ii, acc_row) in c_acc.iter().enumerate().take(mc) {
+                let c_row = &mut c_out[(i0 + ii) * n + j0..(i0 + ii) * n + j0 + nc];
+                for (dst, &val) in c_row.iter_mut().zip(acc_row[..nc].iter()) {
+                    *dst = center_mod_i8_precomp(val, m_i64, half_i64, magic32_i64);
+                }
+            }
+
+            j0 += nc;
+        }
+        i0 += mc;
+    }
+
     Ok(())
 }
 
@@ -2134,13 +3503,25 @@ impl RrnsShardBatch {
         now_us: u64,
     ) -> Vec<FallbackAction> {
         let actions = sched.prune_expired_leases(now_us);
-        let expired_jobs: BTreeSet<u64> = actions
-            .iter()
-            .map(|&FallbackAction::RequeueLocal(job_id)| job_id)
-            .collect();
-        for shard in &mut self.shards {
-            if shard.state == ShardState::Assigned && expired_jobs.contains(&shard.job_id) {
-                shard.state = ShardState::Dropped(DropReason::LeaseExpired);
+        if actions.len() <= 32 {
+            for shard in &mut self.shards {
+                if shard.state == ShardState::Assigned
+                    && actions
+                        .iter()
+                        .any(|&FallbackAction::RequeueLocal(job_id)| job_id == shard.job_id)
+                {
+                    shard.state = ShardState::Dropped(DropReason::LeaseExpired);
+                }
+            }
+        } else {
+            let expired_jobs: BTreeSet<u64> = actions
+                .iter()
+                .map(|&FallbackAction::RequeueLocal(job_id)| job_id)
+                .collect();
+            for shard in &mut self.shards {
+                if shard.state == ShardState::Assigned && expired_jobs.contains(&shard.job_id) {
+                    shard.state = ShardState::Dropped(DropReason::LeaseExpired);
+                }
             }
         }
         actions
@@ -2271,35 +3652,43 @@ impl RrnsShardScheduler {
             };
 
             let bulk_end = n_shards - local_tail_count;
-            let mut assigned_counts: Vec<(PeerId, usize)> = Vec::new();
+            let mut assigned_counts = [(0u64, 0usize); MAX_MODULI];
+            let mut assigned_len = 0usize;
 
             // When local cannot take the tail info shard, assign the smallest info modulus
             // (`n_shards - 1`) first so it lands on the lowest-RTT fastest peer before bulk spread.
-            let assign_order: Vec<usize> = if local_tail_count == 0 && bulk_end >= 2 {
-                let mut order = Vec::with_capacity(bulk_end);
-                order.push(bulk_end - 1);
-                order.extend(0..(bulk_end - 1));
-                order
+            let mut assign_order = [0usize; MAX_MODULI];
+            if local_tail_count == 0 && bulk_end >= 2 {
+                assign_order[0] = bulk_end - 1;
+                for (pos, slot) in assign_order.iter_mut().enumerate().take(bulk_end).skip(1) {
+                    *slot = pos - 1;
+                }
             } else {
-                (0..bulk_end).collect()
-            };
+                for (pos, slot) in assign_order.iter_mut().enumerate().take(bulk_end) {
+                    *slot = pos;
+                }
+            }
 
             // Assign bulk shards across eligible LAN peers while temporarily updating peer
             // VRAM/queue state so subsequent shards balance accurately.
-            for idx in assign_order {
+            for &idx in assign_order.iter().take(bulk_end) {
                 let chosen = self.pick_best_peer_for_shard(
                     sched,
                     shard_workload,
                     local_cost,
                     cfg.fault_spread,
-                    &assigned_counts,
+                    &assigned_counts[..assigned_len],
                 );
                 if let Some(peer_id) = chosen {
                     targets[idx] = ExecutionTarget::RemotePeer(peer_id);
-                    if let Some(entry) = assigned_counts.iter_mut().find(|(id, _)| *id == peer_id) {
+                    if let Some(entry) = assigned_counts[..assigned_len]
+                        .iter_mut()
+                        .find(|(id, _)| *id == peer_id)
+                    {
                         entry.1 += 1;
                     } else {
-                        assigned_counts.push((peer_id, 1));
+                        assigned_counts[assigned_len] = (peer_id, 1);
+                        assigned_len += 1;
                     }
                     if let Some(peer) = sched.peers.get_mut(&peer_id) {
                         peer.free_vram_mb = peer.free_vram_mb.saturating_sub(req_vram);
@@ -2312,7 +3701,7 @@ impl RrnsShardScheduler {
 
             // Revert the temporary capacity preview before issuing real leases in index order 0..n
             // so `job_id` and `generation` stay monotonically ordered by `shard_idx`.
-            for (peer_id, count) in assigned_counts {
+            for &(peer_id, count) in &assigned_counts[..assigned_len] {
                 if let Some(peer) = sched.peers.get_mut(&peer_id) {
                     peer.free_vram_mb = peer
                         .free_vram_mb
@@ -2458,14 +3847,11 @@ impl RrnsShardScheduler {
         shard_outputs: &[Option<&[i8]>],
         out_values: &mut [i128],
     ) -> Result<RecoveryReport, RrnsError> {
-        let mut out_u256 = Vec::with_capacity(out_values.len());
-        out_u256.resize(out_values.len(), (false, U256::ZERO));
-        let report =
-            self.reconstruct_u256_matrix_with_recovery(sched, batch, shard_outputs, &mut out_u256)?;
-        for (dst, &(is_neg, abs_val)) in out_values.iter_mut().zip(out_u256.iter()) {
-            *dst = signed_u256_to_i128(is_neg, abs_val)?;
-        }
-        Ok(report)
+        let elems = out_values.len();
+        self.reconstruct_matrix_core(sched, batch, shard_outputs, elems, |idx, is_neg, abs_val| {
+            out_values[idx] = signed_u256_to_i128(is_neg, abs_val)?;
+            Ok(())
+        })
     }
 
     /// Matrix recovery into IEEE-754 `f64` bit patterns (`+soft-float` safe pure integer).
@@ -2501,19 +3887,20 @@ impl RrnsShardScheduler {
             });
         }
 
-        let mut out_u256 = Vec::with_capacity(elems);
-        out_u256.resize(elems, (false, U256::ZERO));
-        let report =
-            self.reconstruct_u256_matrix_with_recovery(sched, batch, shard_outputs, &mut out_u256)?;
-        for i in 0..m {
-            for j in 0..n {
-                let idx = i * n + j;
-                let (is_neg, abs_val) = out_u256[idx];
-                out_f64_bits[idx] =
-                    u256_to_f64_bits(is_neg, abs_val, row_shifts[i] + col_shifts[j]);
+        let rsh = &row_shifts[..m];
+        let csh = &col_shifts[..n];
+        let mut row = 0usize;
+        let mut col = 0usize;
+        self.reconstruct_matrix_core(sched, batch, shard_outputs, elems, |idx, is_neg, abs_val| {
+            let shift_sum = rsh[row] + csh[col];
+            out_f64_bits[idx] = u256_to_f64_bits(is_neg, abs_val, shift_sum);
+            col += 1;
+            if col == n {
+                col = 0;
+                row += 1;
             }
-        }
-        Ok(report)
+            Ok(())
+        })
     }
 
     /// Matrix recovery into `f64` values via `f64::from_bits` (zero FPU arithmetic).
@@ -2536,32 +3923,50 @@ impl RrnsShardScheduler {
                 have: out_f64.len(),
             });
         }
-        let mut bits_buf = Vec::with_capacity(elems);
-        bits_buf.resize(elems, 0u64);
-        let report = self.reconstruct_f64_bits_with_recovery(
-            sched,
-            batch,
-            shard_outputs,
-            m,
-            n,
-            row_shifts,
-            col_shifts,
-            &mut bits_buf,
-        )?;
-        for (dst, &bits) in out_f64.iter_mut().zip(bits_buf.iter()) {
-            *dst = f64::from_bits(bits);
+        if row_shifts.len() < m {
+            return Err(RrnsError::BufferTooSmall {
+                need: m,
+                have: row_shifts.len(),
+            });
         }
-        Ok(report)
+        if col_shifts.len() < n {
+            return Err(RrnsError::BufferTooSmall {
+                need: n,
+                have: col_shifts.len(),
+            });
+        }
+
+        let rsh = &row_shifts[..m];
+        let csh = &col_shifts[..n];
+        let mut row = 0usize;
+        let mut col = 0usize;
+        self.reconstruct_matrix_core(sched, batch, shard_outputs, elems, |idx, is_neg, abs_val| {
+            let shift_sum = rsh[row] + csh[col];
+            out_f64[idx] = f64::from_bits(u256_to_f64_bits(is_neg, abs_val, shift_sum));
+            col += 1;
+            if col == n {
+                col = 0;
+                row += 1;
+            }
+            Ok(())
+        })
     }
 
-    fn reconstruct_u256_matrix_with_recovery(
+    /// Zero-allocation hoisted matrix reconstruction core: builds subset Garner tables
+    /// once per matrix (instead of per element) and streams outputs directly into `emit`.
+    fn reconstruct_matrix_core<F>(
         &mut self,
         sched: &mut X9OffloadScheduler,
         batch: &mut RrnsShardBatch,
         shard_outputs: &[Option<&[i8]>],
-        out_u256: &mut [(bool, U256)],
-    ) -> Result<RecoveryReport, RrnsError> {
-        let n_shards = batch.plan.len();
+        elems: usize,
+        mut emit: F,
+    ) -> Result<RecoveryReport, RrnsError>
+    where
+        F: FnMut(usize, bool, U256) -> Result<(), RrnsError>,
+    {
+        let plan = batch.plan;
+        let n_shards = plan.len();
         if batch.shards.len() != n_shards {
             return Err(RrnsError::MismatchedPlan);
         }
@@ -2572,11 +3977,16 @@ impl RrnsShardScheduler {
             });
         }
 
-        let elems = out_u256.len();
         if elems == 0 {
             return Err(RrnsError::InvalidDimension);
         }
+
+        const EMPTY_SLICE: &[i8] = &[];
+        let mut slices = [EMPTY_SLICE; MAX_MODULI];
+        let mut present_mask = 0u32;
+        let mut present_count = 0usize;
         let mut erased_shards = 0usize;
+
         for (s, shard_opt) in shard_outputs.iter().enumerate().take(n_shards) {
             match shard_opt {
                 Some(slice) => {
@@ -2586,6 +3996,9 @@ impl RrnsShardScheduler {
                             have: slice.len(),
                         });
                     }
+                    slices[s] = &slice[..elems];
+                    present_mask |= 1u32 << s;
+                    present_count += 1;
                     if batch.shards[s].state == ShardState::Assigned {
                         if let Some(lease) = batch.shards[s].lease {
                             let _ = sched.complete_lease(lease.job_id, lease.generation);
@@ -2602,29 +4015,318 @@ impl RrnsShardScheduler {
             }
         }
 
+        let k_info = plan.k_info();
+        if present_count == 0 {
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: 0,
+                required_shards: k_info,
+            });
+        }
+
+        let target_bits = plan.info_signed_bits_val;
         let mut fault_shard_mask = 0u32;
         let mut corrected_elements = 0usize;
         let mut degraded: Option<DegradedPrecision> = None;
-        let mut elem_residues = [None; MAX_MODULI];
 
-        for (elem_idx, out_slot) in out_u256.iter_mut().enumerate() {
-            for s in 0..n_shards {
-                elem_residues[s] = shard_outputs[s].map(|slice| slice[elem_idx]);
-            }
-            let rec = batch
-                .plan
-                .reconstruct_u256_with_recovery(&elem_residues[..n_shards])?;
-            *out_slot = (rec.is_neg, rec.abs_val);
-
-            match rec.status {
-                RecoveryStatus::Clean | RecoveryStatus::RecoveredErasures { .. } => {}
-                RecoveryStatus::CorrectedSingleFault { modulus_idx, .. }
-                | RecoveryStatus::RecoveredErasuresAndFault { modulus_idx, .. } => {
-                    fault_shard_mask |= 1u32 << modulus_idx;
-                    corrected_elements += 1;
+        if present_count < k_info {
+            // Case 1 (Degraded): hoist SubsetGarnerTable + DegradedPrecision metadata ONCE.
+            let table = SubsetGarnerTable::from_plan_mask(&plan, present_mask, None)?;
+            let ordered = table.reorder_slices(&slices);
+            let prod = table.total_prod;
+            let achieved_bits = signed_bits_of_product(prod);
+            degraded = Some(DegradedPrecision {
+                achieved_bits,
+                target_bits,
+                achieved_operand_bits: operand_bits_of_product(prod, plan.k_max).unwrap_or(0),
+                surviving_shards: present_count,
+                required_shards: k_info,
+                dropped_shards: n_shards - present_count,
+                surviving_mask: present_mask,
+                achieved_product: prod,
+            });
+            if table.count <= 8 {
+                for elem_idx in 0..elems {
+                    let (is_neg, mag) = table.eval_u64_ordered(&ordered, elem_idx);
+                    emit(elem_idx, is_neg, U256::from_u64(mag))?;
                 }
-                RecoveryStatus::Degraded(deg) => {
-                    degraded = Some(deg);
+            } else if table.count <= 16 {
+                for elem_idx in 0..elems {
+                    let (is_neg, mag) = table.eval_u128_ordered(&ordered, elem_idx);
+                    emit(elem_idx, is_neg, U256::from_u128(mag))?;
+                }
+            } else {
+                for elem_idx in 0..elems {
+                    let (is_neg, abs_val) = table.eval_u256_ordered(&ordered, elem_idx);
+                    emit(elem_idx, is_neg, abs_val)?;
+                }
+            }
+        } else if present_count == n_shards {
+            // Case 2 (All shards present): precomputed info Garner + preloaded check constants!
+            let r = plan.redundant_count;
+            let info_tbl = &plan.info_garner_table;
+            let info_ordered = info_tbl.reorder_slices(&slices);
+            let mut chk_m = [0u8; MAX_CHECK_MODULI];
+            let mut chk_magic64 = [0u64; MAX_CHECK_MODULI];
+            let mut chk_p1 = [0u64; MAX_CHECK_MODULI];
+            let mut chk_p2 = [0u64; MAX_CHECK_MODULI];
+            let mut chk_p3 = [0u64; MAX_CHECK_MODULI];
+            let mut chk_all_ge128 = true;
+            for c in 0..r {
+                let m = plan.moduli[c];
+                if m < 128 {
+                    chk_all_ge128 = false;
+                }
+                let info = &MOD_U8_TABLE[m as usize];
+                chk_m[c] = m;
+                chk_magic64[c] = info.magic64;
+                chk_p1[c] = info.pow32[0] as u64;
+                chk_p2[c] = info.pow32[1] as u64;
+                chk_p3[c] = info.pow32[2] as u64;
+            }
+
+            if k_info <= 8 {
+                let half_ceil64 = plan.info_half_ceil.limbs[0];
+                for elem_idx in 0..elems {
+                    let (x_neg, x_u64) = info_tbl.eval_u64_ordered(&info_ordered, elem_idx);
+                    let mut all_zero = x_u64 < half_ceil64;
+                    if all_zero {
+                        let lo = (x_u64 as u32) as u64;
+                        let hi = x_u64 >> 32;
+                        for c in 0..r {
+                            let m_u8 = chk_m[c];
+                            let m64 = m_u8 as u64;
+                            let r_u = if chk_all_ge128 {
+                                i8_rem_euclid_ge128(slices[c][elem_idx], m64)
+                            } else {
+                                i8_rem_euclid_u8(slices[c][elem_idx], m_u8)
+                            };
+                            let sum = lo + hi * chk_p1[c];
+                            let abs_mod = fast_rem_u56_u8(sum, m_u8, chk_magic64[c]);
+                            let x_mod = if x_neg && abs_mod != 0 { m64 - abs_mod } else { abs_mod };
+                            if r_u != x_mod {
+                                all_zero = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_zero {
+                        emit(elem_idx, x_neg, U256::from_u64(x_u64))?;
+                    } else {
+                        let rec = plan.finalize_all_present(
+                            x_neg,
+                            U256::from_u64(x_u64),
+                            |c| slices[c][elem_idx],
+                            target_bits,
+                        )?;
+                        if let RecoveryStatus::CorrectedSingleFault { modulus_idx, .. } = rec.status
+                        {
+                            fault_shard_mask |= 1u32 << modulus_idx;
+                            corrected_elements += 1;
+                        }
+                        emit(elem_idx, rec.is_neg, rec.abs_val)?;
+                    }
+                }
+            } else if k_info <= 16 {
+                let half_ceil128 = (plan.info_half_ceil.limbs[0] as u128)
+                    | ((plan.info_half_ceil.limbs[1] as u128) << 64);
+                for elem_idx in 0..elems {
+                    let (x_neg, x_u128) = info_tbl.eval_u128_ordered(&info_ordered, elem_idx);
+                    let mut all_zero = x_u128 < half_ceil128;
+                    if all_zero {
+                        let lo = x_u128 as u64;
+                        let hi = (x_u128 >> 64) as u64;
+                        let c0 = (lo as u32) as u64;
+                        let c1 = lo >> 32;
+                        let c2 = (hi as u32) as u64;
+                        let c3 = hi >> 32;
+                        for c in 0..r {
+                            let m_u8 = chk_m[c];
+                            let m64 = m_u8 as u64;
+                            let r_u = if chk_all_ge128 {
+                                i8_rem_euclid_ge128(slices[c][elem_idx], m64)
+                            } else {
+                                i8_rem_euclid_u8(slices[c][elem_idx], m_u8)
+                            };
+                            let sum = c0 + c1 * chk_p1[c] + c2 * chk_p2[c] + c3 * chk_p3[c];
+                            let abs_mod = fast_rem_u56_u8(sum, m_u8, chk_magic64[c]);
+                            let x_mod = if x_neg && abs_mod != 0 { m64 - abs_mod } else { abs_mod };
+                            if r_u != x_mod {
+                                all_zero = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_zero {
+                        emit(elem_idx, x_neg, U256::from_u128(x_u128))?;
+                    } else {
+                        let rec = plan.finalize_all_present(
+                            x_neg,
+                            U256::from_u128(x_u128),
+                            |c| slices[c][elem_idx],
+                            target_bits,
+                        )?;
+                        if let RecoveryStatus::CorrectedSingleFault { modulus_idx, .. } = rec.status
+                        {
+                            fault_shard_mask |= 1u32 << modulus_idx;
+                            corrected_elements += 1;
+                        }
+                        emit(elem_idx, rec.is_neg, rec.abs_val)?;
+                    }
+                }
+            } else {
+                for elem_idx in 0..elems {
+                    let (x_info_neg, x_info_abs) =
+                        info_tbl.eval_u256_ordered(&info_ordered, elem_idx);
+                    let rec = plan.finalize_all_present(
+                        x_info_neg,
+                        x_info_abs,
+                        |c| slices[c][elem_idx],
+                        target_bits,
+                    )?;
+                    if let RecoveryStatus::CorrectedSingleFault { modulus_idx, .. } = rec.status {
+                        fault_shard_mask |= 1u32 << modulus_idx;
+                        corrected_elements += 1;
+                    }
+                    emit(elem_idx, rec.is_neg, rec.abs_val)?;
+                }
+            }
+        } else {
+            // Case 3 (`1..=r` erasures): hoist subset Garner table(s) ONCE for the whole matrix.
+            let all_info_mask = ((1u32 << k_info) - 1) << plan.redundant_count;
+            let all_info_present = (present_mask & all_info_mask) == all_info_mask;
+
+            if present_count == k_info {
+                let table = if all_info_present {
+                    plan.info_garner_table
+                } else {
+                    SubsetGarnerTable::from_plan_mask(&plan, present_mask, None)?
+                };
+                let ordered = table.reorder_slices(&slices);
+                if table.count <= 8 {
+                    for elem_idx in 0..elems {
+                        let (is_neg, mag) = table.eval_u64_ordered(&ordered, elem_idx);
+                        emit(elem_idx, is_neg, U256::from_u64(mag))?;
+                    }
+                } else if table.count <= 16 {
+                    for elem_idx in 0..elems {
+                        let (is_neg, mag) = table.eval_u128_ordered(&ordered, elem_idx);
+                        emit(elem_idx, is_neg, U256::from_u128(mag))?;
+                    }
+                } else {
+                    for elem_idx in 0..elems {
+                        let (is_neg, abs_val) = table.eval_u256_ordered(&ordered, elem_idx);
+                        emit(elem_idx, is_neg, abs_val)?;
+                    }
+                }
+            } else if all_info_present {
+                // Only check shards erased: O(k_info) info Garner + surviving check syndromes.
+                let info_tbl = &plan.info_garner_table;
+                let info_ordered = info_tbl.reorder_slices(&slices);
+                for elem_idx in 0..elems {
+                    let (x_info_neg, x_info_abs) = if k_info <= 8 {
+                        let (n, m) = info_tbl.eval_u64_ordered(&info_ordered, elem_idx);
+                        (n, U256::from_u64(m))
+                    } else if k_info <= 16 {
+                        let (n, m) = info_tbl.eval_u128_ordered(&info_ordered, elem_idx);
+                        (n, U256::from_u128(m))
+                    } else {
+                        info_tbl.eval_u256_ordered(&info_ordered, elem_idx)
+                    };
+                    let rec = plan.finalize_check_erasures_all_info(
+                        present_mask,
+                        present_count,
+                        erased_shards,
+                        x_info_neg,
+                        x_info_abs,
+                        |c| slices[c][elem_idx],
+                        target_bits,
+                    )?;
+                    if let RecoveryStatus::RecoveredErasuresAndFault { modulus_idx, .. } =
+                        rec.status
+                    {
+                        fault_shard_mask |= 1u32 << modulus_idx;
+                        corrected_elements += 1;
+                    }
+                    emit(elem_idx, rec.is_neg, rec.abs_val)?;
+                }
+            } else {
+                // Info shard(s) erased with >= 1 parity shard remaining.
+                let table = SubsetGarnerTable::from_plan_mask(&plan, present_mask, None)?;
+                let ordered = table.reorder_slices(&slices);
+                let mut skip_tables: [SubsetGarnerTable; MAX_MODULI] =
+                    [SubsetGarnerTable::EMPTY; MAX_MODULI];
+                let mut skip_ordered: [[&[i8]; MAX_MODULI]; MAX_MODULI] =
+                    [[EMPTY_SLICE; MAX_MODULI]; MAX_MODULI];
+                let mut skip_tables_ready = false;
+
+                for elem_idx in 0..elems {
+                    let (x_neg, x_abs) = if table.count <= 8 {
+                        let (n, m) = table.eval_u64_ordered(&ordered, elem_idx);
+                        (n, U256::from_u64(m))
+                    } else if table.count <= 16 {
+                        let (n, m) = table.eval_u128_ordered(&ordered, elem_idx);
+                        (n, U256::from_u128(m))
+                    } else {
+                        table.eval_u256_ordered(&ordered, elem_idx)
+                    };
+                    if x_abs < plan.info_half_ceil {
+                        emit(elem_idx, x_neg, x_abs)?;
+                        continue;
+                    }
+                    if present_count < k_info + 2 {
+                        return Err(RrnsError::UncorrectableFault {
+                            surviving_shards: present_count,
+                            required_shards: k_info,
+                        });
+                    }
+                    if !skip_tables_ready {
+                        for idx in 0..n_shards {
+                            if ((present_mask >> idx) & 1) != 0 {
+                                let st = SubsetGarnerTable::from_plan_mask(
+                                    &plan,
+                                    present_mask,
+                                    Some(idx),
+                                )?;
+                                skip_ordered[idx] = st.reorder_slices(&slices);
+                                skip_tables[idx] = st;
+                            }
+                        }
+                        skip_tables_ready = true;
+                    }
+                    let mut found: Option<(bool, U256, usize)> = None;
+                    for idx in 0..n_shards {
+                        if ((present_mask >> idx) & 1) == 0 {
+                            continue;
+                        }
+                        let st = &skip_tables[idx];
+                        let (c_neg, c_abs) = if st.count <= 8 {
+                            let (n, m) = st.eval_u64_ordered(&skip_ordered[idx], elem_idx);
+                            (n, U256::from_u64(m))
+                        } else if st.count <= 16 {
+                            let (n, m) = st.eval_u128_ordered(&skip_ordered[idx], elem_idx);
+                            (n, U256::from_u128(m))
+                        } else {
+                            st.eval_u256_ordered(&skip_ordered[idx], elem_idx)
+                        };
+                        if c_abs < plan.info_half_ceil {
+                            if found.is_some() {
+                                return Err(RrnsError::UncorrectableFault {
+                                    surviving_shards: present_count,
+                                    required_shards: k_info,
+                                });
+                            }
+                            found = Some((c_neg, c_abs, idx));
+                        }
+                    }
+                    let Some((c_neg, c_abs, bad_idx)) = found else {
+                        return Err(RrnsError::UncorrectableFault {
+                            surviving_shards: present_count,
+                            required_shards: k_info,
+                        });
+                    };
+                    fault_shard_mask |= 1u32 << bad_idx;
+                    corrected_elements += 1;
+                    emit(elem_idx, c_neg, c_abs)?;
                 }
             }
         }
@@ -2738,31 +4440,58 @@ fn isqrt_u64(n: u64) -> u64 {
     }
 }
 
+/// Extended-GCD modular inverse `a^{-1} mod m` using pure 32-bit/64-bit integer
+/// arithmetic (zero `i128` software divisions, overflow-safe up to `m == u64::MAX`).
 fn mod_inverse_u64(a: u64, m: u64) -> Result<u64, RrnsError> {
     if m <= 1 {
         return Err(RrnsError::ModuliNotPairwiseCoprime);
     }
-    let m128 = m as i128;
-    let mut t: i128 = 0;
-    let mut new_t: i128 = 1;
-    let mut r: i128 = m128;
-    let mut new_r: i128 = (a % m) as i128;
+    if m <= (i32::MAX as u64) {
+        let m32 = m as i32;
+        let mut t: i32 = 0;
+        let mut new_t: i32 = 1;
+        let mut r: i32 = m32;
+        let mut new_r: i32 = if a < m { a as i32 } else { (a % m) as i32 };
+        while new_r != 0 {
+            let q = r / new_r;
+            let tmp_t = t - q * new_t;
+            t = new_t;
+            new_t = tmp_t;
+            let tmp_r = r - q * new_r;
+            r = new_r;
+            new_r = tmp_r;
+        }
+        if r != 1 {
+            return Err(RrnsError::ModuliNotPairwiseCoprime);
+        }
+        if t < 0 {
+            t += m32;
+        }
+        return Ok(t as u64);
+    }
+
+    // Unsigned alternating-sign Extended GCD: `|t_k| <= m <= u64::MAX` at every step.
+    let mut t: u64 = 0;
+    let mut new_t: u64 = 1;
+    let mut r: u64 = m;
+    let mut new_r: u64 = if a < m { a } else { a % m };
+    let mut odd_iter = false;
     while new_r != 0 {
         let q = r / new_r;
-        let tmp_t = t - q * new_t;
-        t = new_t;
-        new_t = tmp_t;
-        let tmp_r = r - q * new_r;
+        let next_r = r - q * new_r;
+        let next_t = t.wrapping_add(q.wrapping_mul(new_t));
         r = new_r;
-        new_r = tmp_r;
+        new_r = next_r;
+        t = new_t;
+        new_t = next_t;
+        odd_iter = !odd_iter;
     }
     if r != 1 {
         return Err(RrnsError::ModuliNotPairwiseCoprime);
     }
-    if t < 0 {
-        t += m128;
-    }
-    Ok(t as u64)
+    // Invariant: after `iter` iterations, `r ≡ (-1)^(iter + 1) * t * a (mod m)`.
+    // So when `odd_iter` is true (odd `iter`), sign is `+1` (`t`); else `-1` (`m - t`).
+    Ok(if odd_iter { t } else { m - t })
 }
 
 // ---------------------------------------------------------------------------
@@ -3606,5 +5335,997 @@ mod tests {
         assert!(report.exact_recovery);
         assert_eq!(report.erased_shards, 1);
         assert_eq!(recovered, secret_val);
+    }
+
+    // -----------------------------------------------------------------------
+    // Bit-Exact Scalar Reference Verification Suite (MV18-W2-4)
+    // -----------------------------------------------------------------------
+
+    fn ref_lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state
+    }
+
+    fn ref_scalar_center_mod_i8(val: i32, modulus: u8) -> i8 {
+        let m = modulus as i32;
+        let mut r = val.rem_euclid(m);
+        if r > m / 2 {
+            r -= m;
+        }
+        r as i8
+    }
+
+    fn ref_scalar_center_mod_i128(val: i128, modulus: u8) -> i8 {
+        let m = modulus as i128;
+        let mut r = val.rem_euclid(m);
+        if r > m / 2 {
+            r -= m;
+        }
+        r as i8
+    }
+
+    fn ref_scalar_mod_inverse_u64(a: u64, m: u64) -> Result<u64, RrnsError> {
+        if m <= 1 {
+            return Err(RrnsError::ModuliNotPairwiseCoprime);
+        }
+        let m128 = m as i128;
+        let mut t: i128 = 0;
+        let mut new_t: i128 = 1;
+        let mut r: i128 = m128;
+        let mut new_r: i128 = (a % m) as i128;
+        while new_r != 0 {
+            let q = r / new_r;
+            let tmp_t = t - q * new_t;
+            t = new_t;
+            new_t = tmp_t;
+            let tmp_r = r - q * new_r;
+            r = new_r;
+            new_r = tmp_r;
+        }
+        if r != 1 {
+            return Err(RrnsError::ModuliNotPairwiseCoprime);
+        }
+        if t < 0 {
+            t += m128;
+        }
+        Ok(t as u64)
+    }
+
+    fn ref_scalar_int8_mod_gemm_shard(
+        modulus: u8,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_shard: &[i8],
+        b_shard: &[i8],
+        c_out: &mut [i8],
+    ) -> Result<(), RrnsError> {
+        if modulus < 2 {
+            return Err(RrnsError::ModulusExceedsI32Bound);
+        }
+        let r_bound = (modulus as u128) / 2;
+        if (k as u128) * r_bound * r_bound > i32::MAX as u128 {
+            return Err(RrnsError::ModulusExceedsI32Bound);
+        }
+        let a_need = m.checked_mul(k).ok_or(RrnsError::InvalidDimension)?;
+        let b_need = k.checked_mul(n).ok_or(RrnsError::InvalidDimension)?;
+        let c_need = m.checked_mul(n).ok_or(RrnsError::InvalidDimension)?;
+        if a_shard.len() < a_need {
+            return Err(RrnsError::BufferTooSmall {
+                need: a_need,
+                have: a_shard.len(),
+            });
+        }
+        if b_shard.len() < b_need {
+            return Err(RrnsError::BufferTooSmall {
+                need: b_need,
+                have: b_shard.len(),
+            });
+        }
+        if c_out.len() < c_need {
+            return Err(RrnsError::BufferTooSmall {
+                need: c_need,
+                have: c_out.len(),
+            });
+        }
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc: i32 = 0;
+                for t in 0..k {
+                    let prod = (a_shard[i * k + t] as i32) * (b_shard[t * n + j] as i32);
+                    acc = acc.checked_add(prod).ok_or(RrnsError::ModulusExceedsI32Bound)?;
+                }
+                c_out[i * n + j] = ref_scalar_center_mod_i8(acc, modulus);
+            }
+        }
+        Ok(())
+    }
+
+    fn ref_scalar_garner_subset(
+        plan: &RrnsOffloadPlan,
+        dense_vals: &[i8; MAX_MODULI],
+        mask: u32,
+        skip_idx: Option<usize>,
+    ) -> Result<(bool, U256, U256), RrnsError> {
+        let mut x = U256::ZERO;
+        let mut prod = U256::ONE;
+        let mut first = true;
+        for (i, &val_i8) in dense_vals.iter().enumerate().take(plan.len()) {
+            if ((mask >> i) & 1) == 0 || Some(i) == skip_idx {
+                continue;
+            }
+            let m = plan.moduli()[i] as u64;
+            let r = (val_i8 as i32).rem_euclid(m as i32) as u64;
+            if first {
+                x = U256::from_u64(r);
+                prod = U256::from_u64(m);
+                first = false;
+            } else {
+                let x_mod = x.div_rem_u64(m).1;
+                let prod_mod = prod.div_rem_u64(m).1;
+                let inv = ref_scalar_mod_inverse_u64(prod_mod, m)?;
+                let diff = (r + m - x_mod) % m;
+                let v = (diff * inv) % m;
+                let term = prod.checked_mul_u64(v).ok_or(RrnsError::Overflow256)?;
+                x = x.checked_add(term).ok_or(RrnsError::Overflow256)?;
+                prod = prod.checked_mul_u64(m).ok_or(RrnsError::Overflow256)?;
+            }
+        }
+        if first {
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: 0,
+                required_shards: plan.k_info(),
+            });
+        }
+        center_u256_in_prod(x, prod)
+    }
+
+    fn ref_scalar_reconstruct_u256(
+        plan: &RrnsOffloadPlan,
+        residues: &[Option<i8>],
+    ) -> Result<ElementRecoveryU256, RrnsError> {
+        if residues.len() < plan.len() {
+            return Err(RrnsError::BufferTooSmall {
+                need: plan.len(),
+                have: residues.len(),
+            });
+        }
+        let mut present_mask = 0u32;
+        let mut present_count = 0usize;
+        let mut dense_vals = [0i8; MAX_MODULI];
+        for (i, slot) in residues.iter().enumerate().take(plan.len()) {
+            if let Some(v) = *slot {
+                present_mask |= 1u32 << i;
+                present_count += 1;
+                dense_vals[i] = v;
+            }
+        }
+        let k_info = plan.k_info();
+        if present_count == 0 {
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: 0,
+                required_shards: k_info,
+            });
+        }
+        if present_count < k_info {
+            let (is_neg, abs_val, prod) =
+                ref_scalar_garner_subset(plan, &dense_vals, present_mask, None)?;
+            let achieved_bits = signed_bits_of_product(prod);
+            let degraded = DegradedPrecision {
+                achieved_bits,
+                target_bits: signed_bits_of_product(plan.info_product()),
+                achieved_operand_bits: operand_bits_of_product(prod, plan.k_max()).unwrap_or(0),
+                surviving_shards: present_count,
+                required_shards: k_info,
+                dropped_shards: plan.len() - present_count,
+                surviving_mask: present_mask,
+                achieved_product: prod,
+            };
+            return Ok(ElementRecoveryU256 {
+                is_neg,
+                abs_val,
+                status: RecoveryStatus::Degraded(degraded),
+                achieved_bits,
+            });
+        }
+        let target_bits = signed_bits_of_product(plan.info_product());
+        let (x_neg, x_abs, _) = ref_scalar_garner_subset(plan, &dense_vals, present_mask, None)?;
+        if present_count == plan.len() {
+            if fits_strict_half_range(x_abs, plan.info_product()) {
+                return Ok(ElementRecoveryU256 {
+                    is_neg: x_neg,
+                    abs_val: x_abs,
+                    status: RecoveryStatus::Clean,
+                    achieved_bits: target_bits,
+                });
+            }
+            let mut found: Option<(bool, U256, usize)> = None;
+            for idx in 0..plan.len() {
+                let (c_neg, c_abs, _) =
+                    ref_scalar_garner_subset(plan, &dense_vals, present_mask, Some(idx))?;
+                if fits_strict_half_range(c_abs, plan.info_product()) {
+                    if found.is_some() {
+                        return Err(RrnsError::UncorrectableFault {
+                            surviving_shards: plan.len(),
+                            required_shards: k_info,
+                        });
+                    }
+                    found = Some((c_neg, c_abs, idx));
+                }
+            }
+            if let Some((c_neg, c_abs, bad_idx)) = found {
+                return Ok(ElementRecoveryU256 {
+                    is_neg: c_neg,
+                    abs_val: c_abs,
+                    status: RecoveryStatus::CorrectedSingleFault {
+                        modulus_idx: bad_idx,
+                        modulus: plan.moduli()[bad_idx],
+                    },
+                    achieved_bits: target_bits,
+                });
+            }
+            return Err(RrnsError::UncorrectableFault {
+                surviving_shards: plan.len(),
+                required_shards: k_info,
+            });
+        }
+        let erasures = plan.len() - present_count;
+        if present_count == k_info {
+            return Ok(ElementRecoveryU256 {
+                is_neg: x_neg,
+                abs_val: x_abs,
+                status: RecoveryStatus::RecoveredErasures {
+                    erased_shards: erasures,
+                    parity_checked: false,
+                },
+                achieved_bits: target_bits,
+            });
+        }
+        if fits_strict_half_range(x_abs, plan.info_product()) {
+            return Ok(ElementRecoveryU256 {
+                is_neg: x_neg,
+                abs_val: x_abs,
+                status: RecoveryStatus::RecoveredErasures {
+                    erased_shards: erasures,
+                    parity_checked: true,
+                },
+                achieved_bits: target_bits,
+            });
+        }
+        if present_count >= k_info + 2 {
+            let mut found: Option<(bool, U256, usize)> = None;
+            for idx in 0..plan.len() {
+                if ((present_mask >> idx) & 1) == 0 {
+                    continue;
+                }
+                let (c_neg, c_abs, _) =
+                    ref_scalar_garner_subset(plan, &dense_vals, present_mask, Some(idx))?;
+                if fits_strict_half_range(c_abs, plan.info_product()) {
+                    if found.is_some() {
+                        return Err(RrnsError::UncorrectableFault {
+                            surviving_shards: present_count,
+                            required_shards: k_info,
+                        });
+                    }
+                    found = Some((c_neg, c_abs, idx));
+                }
+            }
+            if let Some((c_neg, c_abs, bad_idx)) = found {
+                return Ok(ElementRecoveryU256 {
+                    is_neg: c_neg,
+                    abs_val: c_abs,
+                    status: RecoveryStatus::RecoveredErasuresAndFault {
+                        erased_shards: erasures,
+                        modulus_idx: bad_idx,
+                        modulus: plan.moduli()[bad_idx],
+                    },
+                    achieved_bits: target_bits,
+                });
+            }
+        }
+        Err(RrnsError::UncorrectableFault {
+            surviving_shards: present_count,
+            required_shards: k_info,
+        })
+    }
+
+    #[test]
+    fn bit_exact_barrett_center_mod_and_u256_rem_all_moduli() {
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for m in 1u8..=255 {
+            // Edge i32 values around i32::MIN, 0, i32::MAX, and exact half-modulus boundaries.
+            let mut probes_i32 = vec![
+                i32::MIN,
+                i32::MIN + 1,
+                i32::MIN + 2,
+                i32::MAX - 2,
+                i32::MAX - 1,
+                i32::MAX,
+                0,
+                1,
+                -1,
+            ];
+            for delta in -260i32..=260 {
+                probes_i32.push(delta);
+                if let Some(v) = i32::MIN.checked_add(delta) {
+                    probes_i32.push(v);
+                }
+                if let Some(v) = i32::MAX.checked_add(delta) {
+                    probes_i32.push(v);
+                }
+            }
+            for _ in 0..256 {
+                probes_i32.push(ref_lcg(&mut rng) as i32);
+            }
+            for &v in &probes_i32 {
+                assert_eq!(
+                    center_mod_i8(v, m),
+                    ref_scalar_center_mod_i8(v, m),
+                    "center_mod_i8 mismatch for val={} m={}",
+                    v,
+                    m
+                );
+            }
+
+            // Edge & randomized i128 values for center_mod_i128.
+            let mut probes_i128 = vec![
+                i128::MIN,
+                i128::MIN + 1,
+                i128::MAX - 1,
+                i128::MAX,
+                0,
+                1,
+                -1,
+                1i128 << 64,
+                -(1i128 << 64),
+                1i128 << 96,
+                -(1i128 << 96),
+                (1i128 << 126) - 1,
+                -((1i128 << 126) - 1),
+            ];
+            for delta in -130i128..=130 {
+                probes_i128.push(delta);
+            }
+            for _ in 0..128 {
+                let lo = ref_lcg(&mut rng) as u128;
+                let hi = ref_lcg(&mut rng) as u128;
+                probes_i128.push(((hi << 64) | lo) as i128);
+            }
+            for &v in &probes_i128 {
+                assert_eq!(
+                    center_mod_i128(v, m),
+                    ref_scalar_center_mod_i128(v, m),
+                    "center_mod_i128 mismatch for val={} m={}",
+                    v,
+                    m
+                );
+            }
+
+            if m >= 2 {
+                // Verify U256::rem_u8, rem_u8_3limb, fast_rem_u64_u8, fast_rem_u128_u8, i8_rem_euclid_u8.
+                for val_i8 in i8::MIN..=i8::MAX {
+                    assert_eq!(
+                        i8_rem_euclid_u8(val_i8, m),
+                        (val_i8 as i32).rem_euclid(m as i32) as u64
+                    );
+                    if m >= 128 {
+                        assert_eq!(
+                            i8_rem_euclid_ge128(val_i8, m as u64),
+                            (val_i8 as i32).rem_euclid(m as i32) as u64
+                        );
+                    }
+                }
+                for _ in 0..32 {
+                    let l0 = ref_lcg(&mut rng);
+                    let l1 = ref_lcg(&mut rng);
+                    let l2 = ref_lcg(&mut rng);
+                    let l3 = ref_lcg(&mut rng);
+                    let u_full = U256 {
+                        limbs: [l0, l1, l2, l3],
+                    };
+                    assert_eq!(u_full.rem_u8(m), u_full.div_rem_u64(m as u64).1);
+                    let u_3 = U256 {
+                        limbs: [l0, l1, l2, 0],
+                    };
+                    assert_eq!(u_3.rem_u8_3limb(m), u_3.div_rem_u64(m as u64).1);
+                    assert_eq!(fast_rem_u64_u8(l0, m), l0 % (m as u64));
+                    let v128 = (l0 as u128) | ((l1 as u128) << 64);
+                    assert_eq!(fast_rem_u128_u8(v128, m), (v128 % (m as u128)) as u64);
+                }
+                let u_max = U256 {
+                    limbs: [u64::MAX; 4],
+                };
+                assert_eq!(u_max.rem_u8(m), u_max.div_rem_u64(m as u64).1);
+                assert_eq!(fast_rem_u64_u8(u64::MAX, m), u64::MAX % (m as u64));
+                assert_eq!(fast_rem_u128_u8(u128::MAX, m), (u128::MAX % (m as u128)) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn bit_exact_mod_inverse_u64_edge_cases_and_large_moduli() {
+        assert_eq!(mod_inverse_u64(1, 0), Err(RrnsError::ModuliNotPairwiseCoprime));
+        assert_eq!(mod_inverse_u64(1, 1), Err(RrnsError::ModuliNotPairwiseCoprime));
+        assert_eq!(mod_inverse_u64(0, 7), Err(RrnsError::ModuliNotPairwiseCoprime));
+        assert_eq!(mod_inverse_u64(7, 7), Err(RrnsError::ModuliNotPairwiseCoprime));
+        assert_eq!(mod_inverse_u64(6, 9), Err(RrnsError::ModuliNotPairwiseCoprime));
+
+        for m in 2u64..=64 {
+            for a in 0u64..=130 {
+                let got = mod_inverse_u64(a, m);
+                let expected = ref_scalar_mod_inverse_u64(a, m);
+                assert_eq!(got, expected, "a={} m={}", a, m);
+                if let Ok(inv) = got {
+                    assert_eq!(((a as u128) * (inv as u128)) % (m as u128), 1);
+                }
+            }
+        }
+
+        // Test crossing i32::MAX, u32::MAX, i64::MAX, and u64::MAX boundaries.
+        let large_moduli = [
+            (i32::MAX as u64) - 1,
+            i32::MAX as u64,
+            (i32::MAX as u64) + 1,
+            (i32::MAX as u64) + 2,
+            u32::MAX as u64,
+            (u32::MAX as u64) + 15,
+            1_000_000_007,
+            (i64::MAX as u64) - 24,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1,
+            u64::MAX - 58, // largest 64-bit prime
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut rng = 0xCAFE_BABE_1111_2222u64;
+        for &m in &large_moduli {
+            let test_as = [0u64, 1, 2, 3, m - 2, m - 1, m, u64::MAX];
+            for &a in &test_as {
+                let got = mod_inverse_u64(a, m);
+                let expected = ref_scalar_mod_inverse_u64(a, m);
+                assert_eq!(got, expected, "large a={} m={}", a, m);
+            }
+            for _ in 0..64 {
+                let a = ref_lcg(&mut rng);
+                let got = mod_inverse_u64(a, m);
+                let expected = ref_scalar_mod_inverse_u64(a, m);
+                assert_eq!(got, expected, "rand a={} m={}", a, m);
+                if let Ok(inv) = got {
+                    assert_eq!(((a as u128) * (inv as u128)) % (m as u128), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_exact_int8_mod_gemm_shard_shapes_moduli_and_edge_cases() {
+        // Invalid moduli
+        for bad_m in [0u8, 1u8] {
+            assert_eq!(
+                int8_mod_gemm_shard(bad_m, 2, 2, 2, &[0; 4], &[0; 4], &mut [0; 4]),
+                Err(RrnsError::ModulusExceedsI32Bound)
+            );
+        }
+
+        // Zero dimensions: m=0, n=0, k=0, 0x0x0
+        assert_eq!(int8_mod_gemm_shard(251, 0, 5, 7, &[], &[1; 35], &mut []), Ok(()));
+        assert_eq!(int8_mod_gemm_shard(251, 5, 0, 7, &[1; 35], &[], &mut []), Ok(()));
+        assert_eq!(int8_mod_gemm_shard(251, 0, 0, 0, &[], &[], &mut []), Ok(()));
+        let mut c_zero_k = [99i8; 35];
+        assert_eq!(int8_mod_gemm_shard(251, 5, 7, 0, &[], &[], &mut c_zero_k), Ok(()));
+        assert_eq!(c_zero_k, [0i8; 35]);
+
+        // Buffer size validation parity
+        assert_eq!(
+            int8_mod_gemm_shard(251, 4, 4, 4, &[0; 15], &[0; 16], &mut [0; 16]),
+            Err(RrnsError::BufferTooSmall { need: 16, have: 15 })
+        );
+        assert_eq!(
+            int8_mod_gemm_shard(251, 4, 4, 4, &[0; 16], &[0; 15], &mut [0; 16]),
+            Err(RrnsError::BufferTooSmall { need: 16, have: 15 })
+        );
+        assert_eq!(
+            int8_mod_gemm_shard(251, 4, 4, 4, &[0; 16], &[0; 16], &mut [0; 15]),
+            Err(RrnsError::BufferTooSmall { need: 16, have: 15 })
+        );
+
+        let shapes: &[(usize, usize, usize)] = &[
+            (1, 1, 1),
+            (1, 17, 33),
+            (2, 19, 15),
+            (3, 33, 65),
+            (4, 4, 16),
+            (4, 15, 17),
+            (5, 16, 31),
+            (6, 17, 32),
+            (7, 18, 33),
+            (9, 5, 260),
+            (15, 31, 63),
+            (16, 16, 16),
+            (17, 19, 23),
+            (31, 33, 129),
+            (64, 64, 64),
+            (65, 17, 257),
+            (67, 35, 260),
+            (73, 117, 95),
+        ];
+        let moduli: &[u8] = &[2, 3, 4, 5, 7, 16, 17, 63, 64, 127, 128, 129, 179, 241, 251, 253, 254, 255];
+
+        let mut rng = 0xFEED_FACE_DEAD_BEEFu64;
+        for (si, &(m, n, k)) in shapes.iter().enumerate() {
+            let modulus = moduli[si % moduli.len()];
+            let half = (modulus / 2) as i32;
+            // Alternate valid centered residues and arbitrary full-range i8 (including -128, 127).
+            let full_i8 = si % 3 == 0;
+            let a: Vec<i8> = (0..m * k)
+                .map(|idx| {
+                    if full_i8 {
+                        if idx % 17 == 0 {
+                            i8::MIN
+                        } else if idx % 19 == 0 {
+                            i8::MAX
+                        } else {
+                            (ref_lcg(&mut rng) >> 56) as i8
+                        }
+                    } else {
+                        (((ref_lcg(&mut rng) >> 32) % (modulus as u64)) as i32 - half) as i8
+                    }
+                })
+                .collect();
+            let b: Vec<i8> = (0..k * n)
+                .map(|idx| {
+                    if full_i8 {
+                        if idx % 13 == 0 {
+                            i8::MIN
+                        } else if idx % 23 == 0 {
+                            i8::MAX
+                        } else {
+                            (ref_lcg(&mut rng) >> 56) as i8
+                        }
+                    } else {
+                        (((ref_lcg(&mut rng) >> 32) % (modulus as u64)) as i32 - half) as i8
+                    }
+                })
+                .collect();
+
+            let mut c_got = vec![0i8; m * n];
+            let mut c_ref = vec![0i8; m * n];
+            int8_mod_gemm_shard(modulus, m, n, k, &a, &b, &mut c_got).unwrap();
+            ref_scalar_int8_mod_gemm_shard(modulus, m, n, k, &a, &b, &mut c_ref).unwrap();
+            assert_eq!(
+                c_got, c_ref,
+                "GEMM mismatch on shape {}x{}x{} mod {} full_i8={}",
+                m, n, k, modulus, full_i8
+            );
+        }
+
+        // Large k > SAFE_ANY_I8_K (131_071): valid residues succeed bit-exact; adversarial -128 errors.
+        let k_big = 131_072usize;
+        let a_valid = vec![127i8; 2 * k_big];
+        let b_valid = vec![-127i8; k_big * 2];
+        let mut c_got = [0i8; 4];
+        let mut c_ref = [0i8; 4];
+        int8_mod_gemm_shard(255, 2, 2, k_big, &a_valid, &b_valid, &mut c_got).unwrap();
+        ref_scalar_int8_mod_gemm_shard(255, 2, 2, k_big, &a_valid, &b_valid, &mut c_ref).unwrap();
+        assert_eq!(c_got, c_ref);
+
+        let a_adv = vec![-128i8; k_big];
+        let b_adv = vec![-128i8; k_big];
+        let mut c_adv = [0i8; 1];
+        assert_eq!(
+            int8_mod_gemm_shard(255, 1, 1, k_big, &a_adv, &b_adv, &mut c_adv),
+            Err(RrnsError::ModulusExceedsI32Bound)
+        );
+    }
+
+    #[test]
+    fn bit_exact_reconstruction_all_tiers_erasures_faults_and_even_modulus() {
+        // Test across ALL width tiers & special plans:
+        // 1. Small moduli < 128 (`!all_ge_128`, k_info = 4, r = 2)
+        // 2. Even M_info (`248` in info moduli -> tests exact ±M_info/2 boundary!)
+        // 3. FP32 plan (`k_info = 8, r = 2`)
+        // 4. FP64 plan (`k_info = 16, r = 2`)
+        // 5. 20-modulus plan (`k_info = 18, r = 2`, > 128-bit 3-limb U256 path!)
+        // 6. r = 3 plan (`k_info = 8, r = 3`) & r = 4 plan (`k_info = 6, r = 4`)
+        let plan_small = RrnsOffloadPlan::from_moduli(&[113, 109, 107, 103, 101, 97], 64, 2).unwrap();
+        let plan_even_info =
+            RrnsOffloadPlan::from_moduli(&[255, 253, 251, 248, 247, 241], 64, 2).unwrap();
+        let plan_fp32 = RrnsOffloadPlan::for_mantissa(FP32_MANTISSA_BITS, 1024, 2).unwrap();
+        let plan_fp64 = RrnsOffloadPlan::for_mantissa(FP64_MANTISSA_BITS, 4096, 2).unwrap();
+        let plan_20 = RrnsOffloadPlan::from_moduli(&OPT_255_R2[17], 64, 2).unwrap();
+        let plan_r3 = RrnsOffloadPlan::for_mantissa(FP32_MANTISSA_BITS, 64, 3).unwrap();
+        let plan_r4 = RrnsOffloadPlan::plan(PrecisionTarget::DynamicRangeBits(40), 64, 4).unwrap();
+
+        let plans = [
+            &plan_small,
+            &plan_even_info,
+            &plan_fp32,
+            &plan_fp64,
+            &plan_20,
+            &plan_r3,
+            &plan_r4,
+        ];
+
+        // Even M_info exact boundary test: x = M_info / 2 MUST fail strict half-range;
+        // x = ±(M_info / 2 - 1) MUST succeed clean and under check erasure!
+        {
+            let half_even = plan_even_info.info_product().shr(1);
+            let n = plan_even_info.len();
+            let mut opts_boundary = [None; MAX_MODULI];
+            for s in 0..n {
+                let m = plan_even_info.moduli()[s];
+                let r = half_even.rem_u8(m) as i32;
+                opts_boundary[s] = Some(center_mod_i8(r, m));
+            }
+            assert_eq!(
+                plan_even_info.reconstruct_u256_with_recovery(&opts_boundary[..n]),
+                ref_scalar_reconstruct_u256(&plan_even_info, &opts_boundary[..n])
+            );
+            assert!(matches!(
+                plan_even_info.reconstruct_u256_with_recovery(&opts_boundary[..n]),
+                Err(RrnsError::UncorrectableFault { .. })
+            ));
+            // Also with check shard 0 erased
+            let mut opts_b_erased = opts_boundary;
+            opts_b_erased[0] = None;
+            assert_eq!(
+                plan_even_info.reconstruct_u256_with_recovery(&opts_b_erased[..n]),
+                ref_scalar_reconstruct_u256(&plan_even_info, &opts_b_erased[..n])
+            );
+
+            // Now test ±(M_info / 2 - 1)
+            let max_ok = half_even.checked_sub(U256::ONE).unwrap();
+            for &is_neg in &[false, true] {
+                let mut opts_ok = [None; MAX_MODULI];
+                for s in 0..n {
+                    let m = plan_even_info.moduli()[s];
+                    let rem = max_ok.rem_u8(m) as i32;
+                    let signed_rem = if is_neg { -rem } else { rem };
+                    opts_ok[s] = Some(center_mod_i8(signed_rem, m));
+                }
+                let got = plan_even_info.reconstruct_u256_with_recovery(&opts_ok[..n]);
+                let expected = ref_scalar_reconstruct_u256(&plan_even_info, &opts_ok[..n]);
+                assert_eq!(got, expected);
+                let ok_rec = got.unwrap();
+                assert_eq!(ok_rec.is_neg, is_neg);
+                assert_eq!(ok_rec.abs_val, max_ok);
+            }
+        }
+
+        let mut rng = 0xA1B2_C3D4_E5F6_0718u64;
+        for plan in plans {
+            let n = plan.len();
+            let r = plan.redundant_count();
+            let k_info = plan.k_info();
+            let max_bits = plan.info_signed_bits().min(140);
+
+            // Generate 16 values in (-M_info/2, M_info/2) including > 128-bit U256 for plan_20!
+            let mut vals_u256: Vec<(bool, U256)> = Vec::new();
+            vals_u256.push((false, U256::ZERO));
+            vals_u256.push((true, U256::ONE));
+            vals_u256.push((false, U256::ONE));
+            for _ in 0..13 {
+                let neg = (ref_lcg(&mut rng) & 1) != 0;
+                let shift = (ref_lcg(&mut rng) as u32) % max_bits.max(1);
+                let raw = U256 {
+                    limbs: [
+                        ref_lcg(&mut rng),
+                        ref_lcg(&mut rng),
+                        ref_lcg(&mut rng) & 0xFFFF_FFFF,
+                        0,
+                    ],
+                };
+                let masked = raw.shr(256 - shift.max(1));
+                let mag = if masked < plan.info_half_ceil {
+                    masked
+                } else {
+                    U256::from_u64(ref_lcg(&mut rng) & 0xFFFF_FFFF)
+                };
+                vals_u256.push((if mag.is_zero() { false } else { neg }, mag));
+            }
+
+            // Build shard matrix for both scalar and matrix reconstruction tests
+            let elems = vals_u256.len();
+            let mut shards = vec![0i8; n * elems];
+            for (elem_idx, &(neg, mag)) in vals_u256.iter().enumerate() {
+                for s in 0..n {
+                    let m = plan.moduli()[s];
+                    let rem = mag.rem_u8(m) as i32;
+                    let signed = if neg { -rem } else { rem };
+                    shards[s * elems + elem_idx] = center_mod_i8(signed, m);
+                }
+            }
+
+            // Compare scalar reconstruct_u256_with_recovery against ref_scalar_reconstruct_u256
+            // on: clean, 1 check fault, 1 info fault, 2 faults, 1 check erasure, 1 info erasure,
+            // 1 check erasure + 1 info fault, 1 info erasure + 1 fault, r erasures, >r degraded!
+            for elem_idx in 0..elems {
+                let mut base = [None; MAX_MODULI];
+                for s in 0..n {
+                    base[s] = Some(shards[s * elems + elem_idx]);
+                }
+                // Clean
+                assert_eq!(
+                    plan.reconstruct_u256_with_recovery(&base[..n]),
+                    ref_scalar_reconstruct_u256(plan, &base[..n])
+                );
+
+                // Single fault at check 0, check r-1, info r, info n-1
+                for bad in [0usize, r - 1, r, n - 1] {
+                    let mut opts = base;
+                    let orig = opts[bad].unwrap() as i32;
+                    opts[bad] = Some(center_mod_i8(orig + 19, plan.moduli()[bad]));
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts[..n]),
+                        "single fault mismatch plan len={} bad={}",
+                        n,
+                        bad
+                    );
+                }
+
+                // Double fault (uncorrectable)
+                {
+                    let mut opts = base;
+                    opts[0] = Some(center_mod_i8(opts[0].unwrap() as i32 + 11, plan.moduli()[0]));
+                    opts[r] = Some(center_mod_i8(opts[r].unwrap() as i32 + 13, plan.moduli()[r]));
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts[..n])
+                    );
+                }
+
+                // 1 check erasure (clean + fault on check + fault on info)
+                {
+                    let mut opts = base;
+                    opts[0] = None;
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts[..n])
+                    );
+                    let mut opts_f_chk = opts;
+                    opts_f_chk[1] =
+                        Some(center_mod_i8(opts_f_chk[1].unwrap() as i32 + 7, plan.moduli()[1]));
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts_f_chk[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts_f_chk[..n])
+                    );
+                    let mut opts_f_inf = opts;
+                    opts_f_inf[r] =
+                        Some(center_mod_i8(opts_f_inf[r].unwrap() as i32 + 21, plan.moduli()[r]));
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts_f_inf[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts_f_inf[..n])
+                    );
+                }
+
+                // 1 info erasure (clean + fault on check + fault on other info)
+                {
+                    let mut opts = base;
+                    opts[r] = None;
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts[..n])
+                    );
+                    let mut opts_f = opts;
+                    opts_f[n - 1] = Some(center_mod_i8(
+                        opts_f[n - 1].unwrap() as i32 + 17,
+                        plan.moduli()[n - 1],
+                    ));
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts_f[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts_f[..n])
+                    );
+                }
+
+                // Exactly r erasures (all checks erased, and mixed check+info erased)
+                {
+                    let mut opts_all_chk = base;
+                    for slot in opts_all_chk.iter_mut().take(r) {
+                        *slot = None;
+                    }
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts_all_chk[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts_all_chk[..n])
+                    );
+                    let mut opts_mixed = base;
+                    for s in 0..r {
+                        opts_mixed[s * 2 % n] = None;
+                    }
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts_mixed[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts_mixed[..n])
+                    );
+                }
+
+                // Degraded (> r erasures: leave k_info - 1 surviving)
+                if k_info > 1 {
+                    let mut opts_deg = base;
+                    for slot in opts_deg.iter_mut().take(r + 1) {
+                        *slot = None;
+                    }
+                    assert_eq!(
+                        plan.reconstruct_u256_with_recovery(&opts_deg[..n]),
+                        ref_scalar_reconstruct_u256(plan, &opts_deg[..n])
+                    );
+                }
+            }
+
+            // Matrix-level verification through RrnsShardScheduler::reconstruct_matrix_core
+            // for every scenario (clean, 1 fault, 1 check erasure, 1 info erasure, 1 info erasure + fault on r>=3, degraded)
+            let mut x9 =
+                X9OffloadScheduler::new(LocalNodeProfile::thin_client(), OffloadPolicy::LocalOnly);
+            let mut rrns = RrnsShardScheduler::new();
+            let cfg = RrnsDispatchConfig::new(
+                ComputeWorkload::ZebraLlmInference {
+                    vram_mb: 512,
+                    tokens: 1024,
+                },
+                0,
+                10_000_000,
+            );
+
+            // Helper comparing matrix output against scalar reference for each element
+            let check_matrix = |label: &str,
+                                shards_data: &[i8],
+                                drop_mask: u32,
+                                x9: &mut X9OffloadScheduler,
+                                rrns: &mut RrnsShardScheduler| {
+                let mut batch = rrns.dispatch(x9, plan, &cfg).unwrap();
+                let mut outs: Vec<Option<&[i8]>> = Vec::with_capacity(n);
+                for s in 0..n {
+                    if ((drop_mask >> s) & 1) != 0 {
+                        outs.push(None);
+                    } else {
+                        outs.push(Some(&shards_data[s * elems..(s + 1) * elems]));
+                    }
+                }
+                let mut got_u256 = vec![(false, U256::ZERO); elems];
+                let rep = rrns
+                    .reconstruct_matrix_core(x9, &mut batch, &outs, elems, |idx, neg, abs| {
+                        got_u256[idx] = (neg, abs);
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut ref_fault_mask = 0u32;
+                let mut ref_corrected = 0usize;
+                let mut ref_degraded = None;
+                for elem_idx in 0..elems {
+                    let mut opts = [None; MAX_MODULI];
+                    for s in 0..n {
+                        opts[s] = outs[s].map(|sl| sl[elem_idx]);
+                    }
+                    let r_ref = ref_scalar_reconstruct_u256(plan, &opts[..n]).unwrap();
+                    assert_eq!(
+                        got_u256[elem_idx],
+                        (r_ref.is_neg, r_ref.abs_val),
+                        "matrix mismatch {} plan len={} elem={}",
+                        label,
+                        n,
+                        elem_idx
+                    );
+                    match r_ref.status {
+                        RecoveryStatus::CorrectedSingleFault { modulus_idx, .. }
+                        | RecoveryStatus::RecoveredErasuresAndFault { modulus_idx, .. } => {
+                            ref_fault_mask |= 1u32 << modulus_idx;
+                            ref_corrected += 1;
+                        }
+                        RecoveryStatus::Degraded(d) => ref_degraded = Some(d),
+                        _ => {}
+                    }
+                }
+                assert_eq!(rep.fault_shard_mask, ref_fault_mask, "fault_mask {}", label);
+                assert_eq!(rep.corrected_elements, ref_corrected, "corrected {}", label);
+                assert_eq!(rep.degraded, ref_degraded, "degraded {}", label);
+            };
+
+            check_matrix("clean", &shards, 0, &mut x9, &mut rrns);
+            check_matrix("drop_check0", &shards, 1u32 << 0, &mut x9, &mut rrns);
+            check_matrix("drop_info0", &shards, 1u32 << r, &mut x9, &mut rrns);
+            check_matrix("drop_all_checks", &shards, (1u32 << r) - 1, &mut x9, &mut rrns);
+            if k_info > 1 {
+                check_matrix("degraded", &shards, (1u32 << (r + 1)) - 1, &mut x9, &mut rrns);
+            }
+            let mut corrupted_info = shards.clone();
+            for elem_idx in 0..elems {
+                corrupted_info[r * elems + elem_idx] = center_mod_i8(
+                    corrupted_info[r * elems + elem_idx] as i32 + 29,
+                    plan.moduli()[r],
+                );
+            }
+            check_matrix("fault_info0", &corrupted_info, 0, &mut x9, &mut rrns);
+            if r >= 3 {
+                check_matrix("drop_check0_fault_info0", &corrupted_info, 1u32 << 0, &mut x9, &mut rrns);
+                check_matrix(
+                    "drop_info_last_fault_info0",
+                    &corrupted_info,
+                    1u32 << (n - 1),
+                    &mut x9,
+                    &mut rrns,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bit_exact_f64_shifts_and_encoding_edge_cases() {
+        // Test subnormals, ±0.0, normal values, NaN/Inf error, zero dims, row & col shifts + encode.
+        let vals: [f64; 12] = [
+            0.0,
+            -0.0,
+            f64::from_bits(1),                  // smallest subnormal
+            f64::from_bits((1u64 << 63) | 42),  // negative subnormal
+            1.5,
+            -2.25,
+            1e-10,
+            -1e10,
+            3.141592653589793,
+            -2.718281828459045,
+            0.0,
+            -0.0,
+        ];
+        let bits: [u64; 12] = vals.map(f64::to_bits);
+        let mut rsh = [0i32; 3];
+        let mut csh = [0i32; 4];
+        compute_row_shifts_f64_bits(&bits, 3, 4, FP32_MANTISSA_BITS, &mut rsh).unwrap();
+        compute_col_shifts_f64_bits(&bits, 3, 4, FP32_MANTISSA_BITS, &mut csh).unwrap();
+
+        // Reference col shift computation
+        let p_target = (FP32_MANTISSA_BITS as i32) - 1;
+        let mut ref_csh = [0i32; 4];
+        for j in 0..4 {
+            let mut max_exp: Option<i32> = None;
+            for t in 0..3 {
+                if let Some(p) = extract_f64_bits(bits[t * 4 + j]).unwrap() {
+                    max_exp = Some(match max_exp {
+                        Some(e) => e.max(p.exp),
+                        None => p.exp,
+                    });
+                }
+            }
+            ref_csh[j] = match max_exp {
+                Some(e) => p_target - e,
+                None => 0,
+            };
+        }
+        assert_eq!(csh, ref_csh);
+
+        // Zero k / zero n / zero m
+        let mut z = [77i32; 4];
+        compute_col_shifts_f64_bits(&[], 0, 4, FP32_MANTISSA_BITS, &mut z).unwrap();
+        assert_eq!(z, [0; 4]);
+        compute_row_shifts_f64_bits(&[], 4, 0, FP32_MANTISSA_BITS, &mut z).unwrap();
+        assert_eq!(z, [0; 4]);
+        compute_col_shifts_f64_bits(&[], 5, 0, FP32_MANTISSA_BITS, &mut []).unwrap();
+
+        // Non-finite rejection
+        let bad_bits = [0.0f64.to_bits(), f64::NAN.to_bits(), 1.0f64.to_bits(), f64::INFINITY.to_bits()];
+        assert_eq!(
+            compute_col_shifts_f64_bits(&bad_bits, 2, 2, FP32_MANTISSA_BITS, &mut [0; 2]),
+            Err(RrnsError::NonFiniteFloatBits)
+        );
+        assert_eq!(
+            compute_row_shifts_f64_bits(&bad_bits, 2, 2, FP32_MANTISSA_BITS, &mut [0; 2]),
+            Err(RrnsError::NonFiniteFloatBits)
+        );
+
+        // Compare encode_f64_bits_row_scaled_shard & col_scaled_shard against scalar center_mod_i128
+        for &m in &[2u8, 17, 128, 251, 254, 255] {
+            let mut row_enc = [0i8; 12];
+            let mut col_enc = [0i8; 12];
+            encode_f64_bits_row_scaled_shard(m, &bits, 3, 4, &rsh, &mut row_enc).unwrap();
+            encode_f64_bits_col_scaled_shard(m, &bits, 3, 4, &csh, &mut col_enc).unwrap();
+            for i in 0..3 {
+                for j in 0..4 {
+                    let idx = i * 4 + j;
+                    let s_row = f64_bits_to_scaled_i128(bits[idx], rsh[i]).unwrap();
+                    let s_col = f64_bits_to_scaled_i128(bits[idx], csh[j]).unwrap();
+                    assert_eq!(row_enc[idx], ref_scalar_center_mod_i128(s_row, m));
+                    assert_eq!(col_enc[idx], ref_scalar_center_mod_i128(s_col, m));
+                }
+            }
+        }
     }
 }

@@ -23,7 +23,7 @@ pub(crate) unsafe fn wm_restore_scene_focus() {
 }
 pub(crate) unsafe fn wm_tiling() -> wm::Tiling {
     let mut t=WM_TILING[(ACTIVE_SCENE_IDX as usize).min(ATLAS_MAX_SCENES - 1)];
-    t.gap_inner=chrome_metrics().px(t.gap_inner);t.gap_outer=chrome_metrics().px(t.gap_outer);t
+    t.gap_inner=chrome_metrics().px_pct(t.gap_inner);t.gap_outer=chrome_metrics().px_pct(t.gap_outer);t
 }
 pub(crate) unsafe fn wm_tiling_mut() -> &'static mut wm::Tiling { &mut WM_TILING[(ACTIVE_SCENE_IDX as usize).min(ATLAS_MAX_SCENES - 1)] }
 /// The desktop below the panel (or full screen when SilkBar auto-hide is on).
@@ -192,6 +192,10 @@ pub(crate) unsafe fn key_repeat_poll() {
     if !delivered{KEY_REPEAT.cancel();}
 }
 pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
+    // Shift, Ctrl and Alt are tracked on every edge, before anything below can take the
+    // key: a Ctrl press that a workspace slide or a panel took left the Shell thinking Ctrl
+    // was up, so the next Ctrl+N reached the program as a plain N (Tether, x17 v332).
+    {let m=if CAPS_AS_CTRL && code==0x3a {0x1d} else {code};if matches!(m,0x2a|0x36|0x1d|0x61|0x38){APP_MODIFIERS.observe(m,value);}}
     if fullscreen::escape(code,value) {return true;}
     // Accessibility first: magnifier/filter chords, sticky, slow and bounce keys.
     if access_glue::key(code,value){return true;}
@@ -202,6 +206,10 @@ pub(crate) unsafe fn desktop_shortcut(code:u8,value:u64)->bool {
     // other press stops the repeat until it reaches a program itself.
     if value==0 {KEY_REPEAT.release(code);}
     else if !KEY_REPEATING {if KEY_REPEAT.is_held(code){return true;}KEY_REPEAT.cancel();}
+    if value == 1 && WM_CHORDS.super_held() && tb_approval_key(code) {
+        WM_CHORDS.mark_super_used();
+        return true;
+    }
     match WM_CHORDS.event(code,value) {
         wm::Chord::Pass=>{}
         wm::Chord::Consume=>return true,

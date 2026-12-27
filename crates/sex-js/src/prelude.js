@@ -30,7 +30,7 @@
   delete globalThis.__host;
   const OP = { LOG: 1, BY_ID: 2, QUERY: 3, INFO: 4, GET_ATTR: 5, SET_ATTR: 6, REMOVE_ATTR: 7, GET_TEXT: 8, SET_TEXT: 9,
     GET_HTML: 10, SET_HTML: 11, CREATE_ELEMENT: 12, CREATE_TEXT: 13, INSERT: 14, DETACH: 15, PARENT: 16, CHILDREN: 17,
-    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_ABORT: 97, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, MSE_TRACE: 92, CANVAS_PIXELS: 93, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, HISTORY: 43, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91, BASE64_DECODE: 95, GL_FRAME_START: 98, GL_FRAME_END: 99, BITMAP_DECODE: 100, DECOMPRESS: 101, TO_FIXED: 102 };
+    ATTR_NAMES: 18, VIEWPORT: 19, NAVIGATE: 20, CLICKABLE: 21, RECT: 22, LOCATION: 23, CANVAS: 24, MEASURE: 25, HIT: 26, VALUE: 27, CARET: 28, MEDIA: 48, GL: 64, GL_QUERY: 65, FETCH: 66, FETCH_BODY: 67, FETCH_ABORT: 97, FETCH_HEAD: 68, COOKIE: 69, MEDIA_APPEND: 70, MSE_TRACE: 92, CANVAS_PIXELS: 93, CLASSIC_SCRIPT: 71, FRAME: 31, POST_MESSAGE: 32, STORAGE: 33, IDB: 34, CAPTURE: 40, RECORDER: 80, PICTURE: 81, RTC: 42, AUDIO: 41, AUDIO_DATA: 77, ADOPTED_STYLES: 35, MATCHES: 36, SVG_CONTEXT: 37, POSITION: 38, HISTORY: 43, FILE_PICK: 44, SERVICE_WORKER: 45, CREDENTIALS: 46, WEBTRANSPORT: 47, WS: 73, WS_TAKE: 74, UTF8_DECODE: 90, UTF8_ENCODE: 91, BASE64_DECODE: 95, GL_FRAME_START: 98, GL_FRAME_END: 99, BITMAP_DECODE: 100, DECOMPRESS: 101, TO_FIXED: 102, FILE_BYTES: 103, WEBTRANSPORT_BYTES: 104, WEBAUTHN: 105 };
   // ECMA-262 §21.1.3.3 Number.prototype.toFixed: musl snprintf in quickjs.wasm
   // rounds exact binary ties (e.g. 2.5) to even instead of half-away-from-zero.
   {
@@ -381,11 +381,12 @@
   }
   // Records for a change that replaces all of `n`'s children (innerHTML, textContent).
   function replacingChildren(n, change) {
-    if (!mutWatched()) return change();
+    if (!mutWatched()) { change(); ioDirty(); return; }
     const removedNodes = n.childNodes;
     change();
     const addedNodes = n.childNodes;
     if (removedNodes.length || addedNodes.length) mutation('childList', n, { addedNodes, removedNodes });
+    ioDirty();
   }
   // A custom element's callbacks as it leaves the page.
   function disconnected(root) {
@@ -442,6 +443,7 @@
         const old = mutWatched() ? H(OP.GET_TEXT, this._id) : null;
         H(OP.SET_TEXT, this._id, v);
         mutation('characterData', this, { oldValue: old });
+        ioDirty();
         return;
       }
       if (customByName.size) for (const c of this.childNodes) disconnected(c);
@@ -464,6 +466,7 @@
       if (old && (watched || customByName.size)) nodeRemove.call(old, c);
       const prev = watched ? (ref ? ref.previousSibling : this.lastChild) : null;
       check(H(OP.INSERT, this._id, c._id, ref ? ref._id : ''));
+      ioDirty();
       if (customByName.size && c.nodeType === 1 && c.isConnected) connected(c);
       mutation('childList', this, { addedNodes: [c], previousSibling: prev, nextSibling: ref });
       if (freshScripts && c.nodeType === 1 && c.isConnected) for (const sc of c.localName === 'script' ? [c] : c.querySelectorAll('script')) if (sc._sxFresh) runScript(sc);
@@ -474,6 +477,7 @@
       const r = mutWatched() ? { removedNodes: [c], previousSibling: c.previousSibling, nextSibling: c.nextSibling } : null;
       const was = customByName.size && c.isConnected;
       H(OP.DETACH, c._id);
+      ioDirty();
       if (was) disconnected(c);
       if (r) mutation('childList', this, r);
       return c;
@@ -678,6 +682,7 @@
       const watched = mutWatched() || customByName.size;
       const old = watched ? this.getAttribute(n) : null;
       check(H(OP.SET_ATTR, this._id, n, v));
+      ioDirty();
       if (watched) { mutation('attributes', this, { attributeName: n, oldValue: old }); attributeChanged(this, n, old, v); }
       if (this instanceof HTMLImageElement && n.toLowerCase() === 'src') pictureAsked(this, v);
     }
@@ -686,6 +691,7 @@
       const watched = mutWatched() || customByName.size;
       const old = watched ? this.getAttribute(n) : null;
       H(OP.REMOVE_ATTR, this._id, n);
+      ioDirty();
       if (watched && old !== null) { mutation('attributes', this, { attributeName: n, oldValue: old }); attributeChanged(this, n, old, null); }
     }
     setAttributeNS(ns, n, v) { this.setAttribute(String(n).replace(/^\w+:/, ''), v); }
@@ -1111,6 +1117,28 @@
     set disabled(v) { this.toggleAttribute('disabled', !!v); }
     get type() { return (this.getAttribute('type') || 'text').toLowerCase(); }
     set type(v) { this.setAttribute('type', v); }
+    get files() { return this._files || (this._files = makeFileList([])); }
+    set files(v) { this._files = makeFileList(v || []); }
+    _pickFile() {
+      const r = H(OP.FILE_PICK, this.multiple ? '1' : '0', this.getAttribute('accept') || '');
+      if (!r) return;
+      const picked = [];
+      for (const line of String(r).split('\n')) {
+        if (!line) continue;
+        const [fid, name, sz] = line.split('\t');
+        picked.push(new PickedFile(+fid, name || 'file', +sz || 0));
+      }
+      if (!picked.length) return;
+      this._files = makeFileList(picked);
+      this.value = 'C:\\fakepath\\' + picked[0].name;
+      fire(this, 'input', InputEvent);
+      fire(this, 'change');
+    }
+    click() {
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 });
+      this.dispatchEvent(ev);
+      if (!ev.defaultPrevented && this.type === 'file' && !this.disabled) this._pickFile();
+    }
   }
   reflect(HTMLInputElement, ['name', 'placeholder', 'min', 'max', 'step', 'pattern', 'autocomplete']);
   for (const p of ['required', 'readOnly', 'multiple', 'autofocus']) Object.defineProperty(HTMLInputElement.prototype, p, { get() { return this.hasAttribute(p.toLowerCase()); }, set(v) { this.toggleAttribute(p.toLowerCase(), !!v); }, configurable: true });
@@ -1671,9 +1699,16 @@
       if (this.kind === 'video') return { deviceId: this._dev, groupId: GROUP, width: { min: 1, max: s.width || 0 }, height: { min: 1, max: s.height || 0 },
         aspectRatio: { min: 0.001, max: s.width || 1 }, frameRate: { min: 1, max: s.frameRate || 30 }, facingMode: ['user'], resizeMode: ['none'] };
       return { deviceId: this._dev, groupId: GROUP, sampleRate: { min: 48000, max: 48000 }, sampleSize: { min: 16, max: 16 }, channelCount: { min: 1, max: 2 },
-        echoCancellation: [false], autoGainControl: [false], noiseSuppression: [false], latency: { min: 0.01, max: 0.01 } };
+        echoCancellation: [true, false], autoGainControl: [false], noiseSuppression: [true, false], latency: { min: 0.01, max: 0.01 } };
     }
-    applyConstraints(c) { this._c = Object.assign({}, c && typeof c === 'object' ? c : {}); return Promise.resolve(); }
+    applyConstraints(c) {
+      this._c = Object.assign({}, c && typeof c === 'object' ? c : {});
+      if (this.kind === 'audio' && this._c.echoCancellation !== undefined) {
+        const on = typeof this._c.echoCancellation === 'object' ? this._c.echoCancellation.exact !== false && this._c.echoCancellation.ideal !== false : !!this._c.echoCancellation;
+        try { rtcCall('aec', on ? '1' : '0'); } catch (e) {}
+      }
+      return Promise.resolve();
+    }
     // The browser ended it (device gone, permission taken back, page hid it).
     _end() {
       if (this.readyState === 'ended') return;
@@ -1808,8 +1843,7 @@
   // The browser runs ICE, DTLS-SRTP, RTP and the codecs (sex-rtc); the page holds the
   // objects and their state, and hears what happens as `rtc\tID\t...` dispatches.
   // A remote track's pictures are the live source `rtc:ID:N`, which a <video> shows.
-  // Data channels need SCTP, which is not here yet: createDataChannel gives a channel
-  // that stays 'connecting'.
+  // Data channels are backed by sex-rtc SCTP (included in the next offer/answer).
   const peers = new Map();
   function rtcCall(...a) {
     const r = H(OP.RTC, ...a.map(x => x === undefined || x === null ? '' : String(x)));
@@ -1954,16 +1988,40 @@
       rtcCall('prefs', this._pc._id, this._i, list.map(c => c.mimeType).join(','));
     }
   }
+  function hexFromBytes(u8) {
+    let out = '';
+    for (let i = 0; i < u8.length; i++) out += u8[i].toString(16).padStart(2, '0');
+    return out;
+  }
+  function bytesFromHex(h) {
+    const out = new Uint8Array(h.length >> 1);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0;
+    return out;
+  }
   class RTCDataChannel extends EventTarget {
-    constructor(label, o) {
+    constructor(label, o, pc, dcId) {
       super(); o = o || {};
+      this._pc = pc || null; this._dc = dcId || 0;
       this.label = String(label); this.ordered = o.ordered !== false; this.maxPacketLifeTime = o.maxPacketLifeTime ?? null; this.maxRetransmits = o.maxRetransmits ?? null;
       this.protocol = o.protocol || ''; this.negotiated = !!o.negotiated; this.id = o.id ?? null; this.readyState = 'connecting';
       this.bufferedAmount = 0; this.bufferedAmountLowThreshold = 0; this.binaryType = 'arraybuffer';
       this.onopen = this.onclose = this.onclosing = this.onerror = this.onmessage = this.onbufferedamountlow = null;
     }
-    send() { throw domError("Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'", 'InvalidStateError'); }
-    close() { if (this.readyState === 'closed') return; this.readyState = 'closed'; setTimeout(() => this.dispatchEvent(new Event('close')), 0); }
+    send(data) {
+      if (this.readyState !== 'open' || !this._pc || !this._dc) throw domError("Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'", 'InvalidStateError');
+      if (typeof data === 'string') {
+        rtcCall('dcsend', this._pc._id, this._dc, 'str', data);
+      } else {
+        const u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(0);
+        rtcCall('dcsend', this._pc._id, this._dc, 'bin', hexFromBytes(u8));
+      }
+    }
+    close() {
+      if (this.readyState === 'closed') return;
+      this.readyState = 'closed';
+      if (this._pc && this._dc) { try { rtcCall('dcclose', this._pc._id, this._dc); } catch (e) {} }
+      setTimeout(() => this.dispatchEvent(new Event('close')), 0);
+    }
   }
   const RTC_EVENTS = ['icecandidate', 'icecandidateerror', 'icegatheringstatechange', 'iceconnectionstatechange', 'connectionstatechange', 'signalingstatechange', 'negotiationneeded', 'track', 'datachannel'];
   class RTCPeerConnection extends EventTarget {
@@ -1981,7 +2039,7 @@
       const r = rtcCall('new', servers.join('\n'), config.iceTransportPolicy === 'relay' ? 'relay' : 'all');
       this._id = r.id; this._fp = r.fingerprint;
       this._cfg = Object.assign({ iceServers: [], iceTransportPolicy: 'all', bundlePolicy: 'balanced', rtcpMuxPolicy: 'require', iceCandidatePoolSize: 0 }, config);
-      this._tr = []; this._st = { sig: 'stable', ice: 'new', gather: 'new', conn: 'new' }; this._closed = false; this._neg = false; this._streams = new Map();
+      this._tr = []; this._dcs = new Map(); this._st = { sig: 'stable', ice: 'new', gather: 'new', conn: 'new' }; this._closed = false; this._neg = false; this._streams = new Map();
       for (const e of RTC_EVENTS) this['on' + e] = null;
       this.canTrickleIceCandidates = true; this.sctp = null;
       peers.set(this._id, this);
@@ -2134,14 +2192,25 @@
     }
     createDataChannel(label, o) {
       this._live();
-      if (o && o.id !== undefined && (o.id < 0 || o.id > 65534)) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit.id is out of range.");
-      if (o && o.maxPacketLifeTime !== undefined && o.maxRetransmits !== undefined) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit can not have both maxPacketLifeTime and maxRetransmits set.");
-      return new RTCDataChannel(label === undefined ? '' : label, o);
+      o = o || {};
+      if (o.id !== undefined && (o.id < 0 || o.id > 65534)) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit.id is out of range.");
+      if (o.maxPacketLifeTime !== undefined && o.maxRetransmits !== undefined) throw new TypeError("Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannelInit can not have both maxPacketLifeTime and maxRetransmits set.");
+      const lbl = label === undefined ? '' : String(label);
+      const res = rtcCall('createdc', this._id, lbl, o.ordered === false ? '0' : '1', o.maxRetransmits ?? '', o.maxPacketLifeTime ?? '', o.protocol || '', o.negotiated ? '1' : '0', o.id ?? '');
+      const dc = new RTCDataChannel(lbl, Object.assign({}, o, { id: res.id }), this, res.dc);
+      this._dcs.set(res.dc, dc);
+      return dc;
     }
     restartIce() { if (!this._closed) { rtcCall('restart', this._id); this._needed(); } }
     getStats(selector) {
       return rtcTry(() => {
         const list = this._closed ? [] : rtcCall('stats', this._id).stats;
+        if (!this._closed) {
+          try {
+            const aec = rtcCall('aec');
+            list.push({ id: 'AEC0', type: 'media-source', kind: 'audio', echoReturnLossEnhancement: aec.erleDb, aecEnabled: aec.enabled, doubleTalk: aec.doubleTalk, voiceActivity: aec.speech, noiseFloor: aec.noiseFloor });
+          } catch (e) {}
+        }
         const now = performance.now();
         return new RTCStatsReport(list.map(s => { s.timestamp = now; return [s.id, s]; }));
       });
@@ -2164,6 +2233,36 @@
       case 'ice': pc._set('ice', f[3], 'iceconnectionstatechange'); break;
       case 'connection': pc._set('conn', f[3], 'connectionstatechange'); break;
       case 'unmute': { const tr = pc._tr[+f[3]]; if (tr) { tr.receiver.track._mute(false); for (const el of liveElements) el._live(); } break; }
+      case 'dc-open': {
+        const dc = pc._dcs.get(+f[3]);
+        if (dc) { dc.id = +f[4]; if (dc.readyState !== 'open') { dc.readyState = 'open'; dc.dispatchEvent(new Event('open')); } }
+        break;
+      }
+      case 'dc-new': {
+        const dcId = +f[3], streamId = +f[4], ordered = f[5] !== '0';
+        const maxRetransmits = f[6] ? +f[6] : null, maxPacketLifeTime = f[7] ? +f[7] : null;
+        const label = new TextDecoder().decode(bytesFromHex(f[8] || ''));
+        const protocol = new TextDecoder().decode(bytesFromHex(f[9] || ''));
+        const dc = new RTCDataChannel(label, { ordered, maxRetransmits, maxPacketLifeTime, protocol, id: streamId }, pc, dcId);
+        dc.readyState = 'open';
+        pc._dcs.set(dcId, dc);
+        pc.dispatchEvent(new RTCDataChannelEvent('datachannel', { channel: dc }));
+        break;
+      }
+      case 'dc-msg': {
+        const dc = pc._dcs.get(+f[3]);
+        if (dc && dc.readyState === 'open') {
+          const raw = bytesFromHex(f[5] || '');
+          const data = f[4] === '1' ? raw.buffer : new TextDecoder().decode(raw);
+          dc.dispatchEvent(new MessageEvent('message', { data }));
+        }
+        break;
+      }
+      case 'dc-close': {
+        const dc = pc._dcs.get(+f[3]);
+        if (dc && dc.readyState !== 'closed') { dc.readyState = 'closed'; dc.dispatchEvent(new Event('close')); }
+        break;
+      }
     }
   }
   // ---- Web Audio ----
@@ -2599,6 +2698,83 @@
     createMediaElementSource(el) { return new MediaElementAudioSourceNode(this, { mediaElement: el }); }
     createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
   }
+  Object.defineProperty(BaseAudioContext.prototype, 'audioWorklet', {
+    get() { return this._worklet || (this._worklet = new AudioWorklet(this)); },
+    configurable: true,
+  });
+  class AudioWorklet {
+    constructor(ctx) { this._ctx = ctx; this._defs = new Map(); }
+    addModule(url) {
+      return fetch(url).then(r => {
+        if (!r.ok) throw domError('Failed to load AudioWorklet module: ' + url, 'AbortError');
+        return r.text();
+      }).then(code => {
+        const defs = this._defs, sr = this._ctx.sampleRate;
+        const registerProcessor = (name, ctor) => { defs.set(String(name), ctor); };
+        try {
+          new Function('registerProcessor', 'sampleRate', 'currentFrame', 'currentTime', code)(
+            registerProcessor, sr, Math.floor(this._ctx.currentTime * sr), this._ctx.currentTime
+          );
+        } catch (e) { report(e); throw e; }
+      });
+    }
+  }
+  class AudioWorkletNode extends AudioNode {
+    constructor(ctx, name, opts) {
+      super(ctx, 'worklet', String(name || 'default'), 1, 1, 2, 'max', 'speakers');
+      this._name = String(name || 'default');
+      this._opts(opts);
+      const gainParam = new AudioParam(this, 0, opts?.parameterData?.gain ?? 1, -1000, 1000);
+      gainParam._worklet = true;
+      const setWorklet = gainParam._set;
+      gainParam._set = (verb, v, t, tau) => {
+        AH('worklet_param', this._ctx._id, this._id, 0, verb, v, t || 0);
+        return setWorklet(verb, v, t, tau);
+      };
+      this.parameters = new Map([['gain', gainParam]]);
+      const mc = new MessageChannel();
+      this.port = mc.port1;
+      const innerPort = mc.port2;
+      innerPort.start();
+      const origPost = this.port.postMessage.bind(this.port);
+      this.port.postMessage = (data, transfer) => {
+        if (data && typeof data === 'object' && 'gain' in data) {
+          AH('worklet_msg', this._ctx._id, this._id, 'param', 0, +data.gain);
+        } else if (data && typeof data === 'object' && 'event' in data) {
+          AH('worklet_msg', this._ctx._id, this._id, 'event', data.event | 0, +(data.arg || 0));
+        } else {
+          AH('worklet_msg', this._ctx._id, this._id, 'bytes', typeof data === 'string' ? data : JSON.stringify(data));
+        }
+        origPost(data, transfer);
+      };
+      this.port._poll = () => {
+        const rep = AH('worklet_recv', this._ctx._id, this._id);
+        if (rep !== null) innerPort.postMessage(rep);
+      };
+      const ctor = ctx.audioWorklet && ctx.audioWorklet._defs.get(this._name);
+      if (typeof ctor === 'function') {
+        try {
+          const proc = new ctor(opts || {});
+          if (typeof proc.process === 'function') {
+            this._jsTimer = setInterval(() => {
+              if (ctx.state === 'closed') { clearInterval(this._jsTimer); return; }
+              const rawIn = AB('worklet_pull', ctx._id, this._id);
+              const inL = rawIn ? new Float32Array(rawIn, 0, 128) : new Float32Array(128);
+              const inR = rawIn ? new Float32Array(rawIn, 512, 128) : new Float32Array(128);
+              const outL = new Float32Array(128), outR = new Float32Array(128);
+              try {
+                const keep = proc.process([[inL, inR]], [[outL, outR]], { gain: new Float32Array([gainParam.value]) });
+                const inter = new Float32Array(256);
+                for (let k = 0; k < 128; k++) { inter[k * 2] = outL[k]; inter[k * 2 + 1] = outR[k]; }
+                AB('worklet_push', ctx._id, this._id, inter.buffer);
+                if (keep === false) clearInterval(this._jsTimer);
+              } catch (e) { report(e); clearInterval(this._jsTimer); }
+            }, 3);
+          }
+        } catch (e) { report(e); }
+      }
+    }
+  }
   class OfflineAudioCompletionEvent extends Event {
     constructor(type, init) { super(type, init); this.renderedBuffer = init && init.renderedBuffer || null; }
   }
@@ -2987,6 +3163,7 @@
       for (const sheet of list) sheetState.get(sheet).roots.delete(root);
       list.splice(0, list.length, ...next);
       for (const sheet of list) sheetState.get(sheet).roots.add(root);
+      ioDirty();
     }
     const methods = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'reverse', 'sort', 'fill', 'copyWithin']);
     let proxy;
@@ -3041,6 +3218,7 @@
       if (!o || o.localName !== 'style') return;
       if (this._base === undefined) this._base = o.textContent;
       H(OP.SET_TEXT, o._id, this._base + '\n' + this.cssRules.map(r => r.cssText).join('\n'));
+      ioDirty();
     }
   }
   class HTMLStyleElement extends HTMLElement {
@@ -3558,6 +3736,7 @@
       H(OP.GL, this.canvas._id, q, all.buffer);
     }
     _ask(what, ...a) { this._flush(); return H(OP.GL_QUERY, this.canvas._id, what, ...a.map(String)); }
+    _askBytes(what, ...a) { this._flush(); return H(OP.GL_QUERY | 0x10000, this.canvas._id, what, ...a.map(String)); }
     _resize(w, h) { this._c('rz', w, h); this._s.viewport = [0, 0, w, h]; }
     getContextAttributes() { return Object.assign({}, this._attrs); }
     isContextLost() { return false; }
@@ -4064,6 +4243,8 @@
   let timerSeq = 0;
   const timers = new Map();
   const frames = new Map();
+  const FRAME_MS = 16;
+  let lastFrameAt = -Infinity;
   let inAnimationFrame = false, graphicsStartupRequested = false, graphicsStartupActive = false;
   function addTimer(fn, ms, args, repeat) {
     const id = ++timerSeq;
@@ -4073,18 +4254,21 @@
   }
   function runTimers(now) {
     // Each timer due now runs once per tick, in due order.
-    const due = [...timers.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
-    let ran = 0;
-    for (const [id, t] of due) {
-      if (!timers.has(id)) continue;
-      // Yield between callbacks so a busy timer queue cannot hold up the next
-      // network poll, frame or audio buffer. Unrun timers retain their due time.
-      if (ran && (ran >= 16 || performance.now() - now >= 4)) break;
-      ran++;
-      if (t.every) t.due = Math.max(t.due + t.every, now); else timers.delete(id);
-      try { typeof t.fn === 'function' ? t.fn(...t.args) : (0, eval)(String(t.fn)); } catch (e) { report(e); }
+    if (timers.size) {
+      const due = [...timers.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+      let ran = 0;
+      for (const [id, t] of due) {
+        if (!timers.has(id)) continue;
+        // Yield between callbacks so a busy timer queue cannot hold up the next
+        // network poll, frame or audio buffer. Unrun timers retain their due time.
+        if (ran && (ran >= 16 || performance.now() - now >= 4)) break;
+        ran++;
+        if (t.every) t.due = Math.max(t.due + t.every, now); else timers.delete(id);
+        try { typeof t.fn === 'function' ? t.fn(...t.args) : (0, eval)(String(t.fn)); } catch (e) { report(e); }
+      }
     }
-    if (frames.size) {
+    if (frames.size && now - lastFrameAt >= FRAME_MS) {
+      lastFrameAt = now;
       // Snapshot handles so callbacks can cancel siblings and queue the next frame.
       for (const id of [...frames.keys()]) {
         if (!frames.has(id)) continue;
@@ -4105,7 +4289,10 @@
     const now = performance.now();
     for (const t of timers.values()) { const w = Math.max(0, Math.ceil(t.due - now)); if (next < 0 || w < next) next = w; }
     if (rejectionHead) next = 0;
-    if (frames.size) next = next < 0 ? 16 : Math.min(next, 16);
+    if (frames.size) {
+      const fw = lastFrameAt === -Infinity ? 0 : Math.max(0, Math.ceil(FRAME_MS - (now - lastFrameAt)));
+      next = next < 0 ? fw : Math.min(next, fw);
+    }
     return next;
   }
 
@@ -4165,7 +4352,20 @@
       for (const [ab, off] of this._maps || []) this._bytes.set(new Uint8Array(ab), off);
       this._maps = null; this._ver++; this.mapState = 'unmapped';
     }
-    mapAsync() { this.mapState = 'mapped'; return Promise.resolve(); }
+    mapAsync() {
+      const gl = this._dirtyRead;
+      if (gl) {
+        this._dirtyRead = null;
+        gl._flush();
+        const raw = gl._askBytes('read-buf', this._id);
+        if (raw) {
+          const u = new Uint8Array(raw);
+          this._bytes.set(u.subarray(0, this._bytes.length));
+        }
+      }
+      this.mapState = 'mapped';
+      return Promise.resolve();
+    }
     destroy() {}
     _upload(gl) {
       if (this._in.get(gl) === this._ver) return;
@@ -4345,11 +4545,53 @@
     end() {}
   }
   class GPUCommandBuffer extends GPUObjectBase {}
+  class GPUComputePipeline extends GPUObjectBase {
+    constructor(d) {
+      super(d);
+      this._in = new Set();
+      this._cs = (d && d.compute && d.compute.module && d.compute.module._code) || '';
+      this._entry = (d && d.compute && d.compute.entryPoint) || 'main';
+    }
+    getBindGroupLayout() { return new GPUBindGroupLayout(); }
+    _program(gl) {
+      if (this._in.has(gl)) return;
+      this._in.add(gl);
+      const enc = new TextEncoderLite();
+      const [co, cl] = gl._data(enc.encode(this._cs));
+      gl._c('gcp', this._id, co, cl, this._entry);
+      const st = gl._ask('compute-status', this._id).split('\x1f');
+      if (st[0] !== '1') console.error('WebGPU compute pipeline:', st[1]);
+    }
+  }
+  class GPUComputePassEncoder extends GPUObjectBase {
+    constructor(enc, d) {
+      super(d);
+      this._cmds = [];
+      enc._passes.push({ compute: true, cmds: this._cmds });
+    }
+    setPipeline(p) { this._cmds.push(['pipe', p]); }
+    setBindGroup(i, g) { this._cmds.push(['bg', i | 0, g]); }
+    dispatchWorkgroups(x, y = 1, z = 1) { this._cmds.push(['dispatch', x >>> 0, y >>> 0, z >>> 0]); }
+    dispatchWorkgroupsIndirect() {}
+    pushDebugGroup() {} popDebugGroup() {} insertDebugMarker() {}
+    end() {}
+  }
   class GPUCommandEncoder extends GPUObjectBase {
     constructor(d) { super(d); this._passes = []; }
     beginRenderPass(d) { return new GPURenderPassEncoder(this, d); }
-    beginComputePass() { return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }; }
-    copyBufferToBuffer(src, so, dst, doff, size) { this._passes.push({ copy: () => { dst._bytes.set(src._bytes.subarray(so, so + size), doff); dst._ver++; } }); }
+    beginComputePass(d) { return new GPUComputePassEncoder(this, d); }
+    copyBufferToBuffer(src, so, dst, doff, size) {
+      this._passes.push({ copy: (gl) => {
+        if (src._dirtyRead === gl) {
+          gl._flush();
+          const raw = gl._askBytes('read-buf', src._id);
+          if (raw) src._bytes.set(new Uint8Array(raw).subarray(0, src._bytes.length));
+          src._dirtyRead = null;
+        }
+        dst._bytes.set(src._bytes.subarray(so, so + size), doff);
+        dst._ver++;
+      } });
+    }
     copyTextureToTexture() {} copyBufferToTexture() {} copyTextureToBuffer() {} clearBuffer() {} resolveQuerySet() {}
     pushDebugGroup() {} popDebugGroup() {} insertDebugMarker() {}
     finish() { const b = new GPUCommandBuffer(); b._passes = this._passes; return b; }
@@ -4472,6 +4714,35 @@
     }
   }
 
+  function gpuRunComputePass(pass, queue) {
+    const gl = queue._renderContext();
+    if (!gl) return;
+    let pipe = null;
+    const groups = [];
+    for (const c of pass.cmds) {
+      if (c[0] === 'pipe') { pipe = c[1]; }
+      else if (c[0] === 'bg') { groups[c[1]] = c[2]; }
+      else if (c[0] === 'dispatch' && pipe) {
+        pipe._program(gl);
+        const flat = [];
+        groups.forEach((g, gi) => {
+          if (!g) return;
+          for (const e of g._entries) {
+            const r = e.resource, buf = r && (r.buffer || r);
+            if (buf instanceof GPUBuffer) {
+              buf._upload(gl);
+              buf._dirtyRead = gl;
+              const off = (r.offset | 0);
+              const sz = r.size === undefined ? buf.size - off : (r.size | 0);
+              flat.push(gi, e.binding | 0, buf._id, off, sz);
+            }
+          }
+        });
+        gl._c('gcd', pipe._id, c[1], c[2], c[3], ...flat);
+        gl._flush();
+      }
+    }
+  }
   class GPUQueue extends GPUObjectBase {
     _renderContext() {
       if (!this._gl) {
@@ -4482,7 +4753,12 @@
       return this._gl;
     }
     submit(buffers) {
-      for (const b of buffers || []) for (const p of b._passes || []) { if (p.copy) p.copy(); else gpuRunPass(p, this); }
+      const gl = this._renderContext();
+      for (const b of buffers || []) for (const p of b._passes || []) {
+        if (p.copy) p.copy(gl);
+        else if (p.compute) gpuRunComputePass(p, this);
+        else gpuRunPass(p, this);
+      }
     }
     writeBuffer(buf, offset, data, dataOffset = 0, size) {
       const src = bytesOf(data);
@@ -4585,7 +4861,7 @@
     createBindGroup(d) { return new GPUBindGroup(d); }
     createRenderPipeline(d) { return new GPURenderPipeline(d); }
     createRenderPipelineAsync(d) { return Promise.resolve(new GPURenderPipeline(d)); }
-    createComputePipeline(d) { return { label: '', getBindGroupLayout: () => new GPUBindGroupLayout() }; }
+    createComputePipeline(d) { return new GPUComputePipeline(d); }
     createComputePipelineAsync(d) { return Promise.resolve(this.createComputePipeline(d)); }
     createRenderBundleEncoder(d) { return new GPURenderBundleEncoder(d); }
     createCommandEncoder(d) { return new GPUCommandEncoder(d); }
@@ -4596,8 +4872,19 @@
   }
   class GPUAdapter {
     constructor() {
-      this.features = new Set(); this.limits = Object.assign({}, GPU_LIMITS); this.isFallbackAdapter = true;
+      this.features = new Set(); this.limits = Object.assign({}, GPU_LIMITS);
       this.info = { vendor: 'SexOS', architecture: 'sex-gl', device: 'software', description: 'SexOS software renderer' };
+      this.isFallbackAdapter = true;
+      try {
+        const c = document.createElement('canvas'); c.width = 1; c.height = 1;
+        const gl = new WebGLRenderingContext(c);
+        const raw = gl._ask('gpu-info');
+        if (raw) {
+          const [mode, drv, dev] = raw.split('\x1f');
+          this.isFallbackAdapter = mode !== 'mesa-nvk';
+          this.info = { vendor: mode === 'mesa-nvk' ? 'NVIDIA / Mesa NVK' : 'SexOS', architecture: mode, device: dev || 'GPU', description: drv || mode };
+        }
+      } catch (_) {}
     }
     requestDevice() { return Promise.resolve(new GPUDevice(this)); }
     requestAdapterInfo() { return Promise.resolve(this.info); }
@@ -5308,6 +5595,8 @@
             signal.addEventListener('abort', abort);
             response.cleanup = () => signal.removeEventListener('abort', abort);
           }
+        } else if (status !== 204 && status !== 205 && status !== 304) {
+          r.body;
         }
         r.redirected = head.url !== url && !url.startsWith('/') && url.indexOf('://') > 0;
         resolve(r);
@@ -6242,25 +6531,267 @@
     slice(a, b, type) { const x = new Blob([], { type }); x._b = this._b.slice(a, b); return x; }
   }
   class File extends Blob { constructor(parts, name, opts) { super(parts, opts); this.name = String(name); this.lastModified = Date.now(); } }
+  class PickedFile extends File {
+    constructor(fid, name, size) {
+      super([], name);
+      this._fid = fid;
+      this._diskSize = size;
+      this._loaded = false;
+    }
+    _ensure() {
+      if (!this._loaded) {
+        const raw = H(OP.FILE_BYTES | 0x10000, '' + this._fid);
+        this._b = raw ? new Uint8Array(raw) : new Uint8Array(0);
+        this._loaded = true;
+      }
+      return this._b;
+    }
+    get size() { return this._loaded ? this._b.length : this._diskSize; }
+    arrayBuffer() { return Promise.resolve(this._ensure().slice().buffer); }
+    bytes() { return Promise.resolve(this._ensure().slice()); }
+    text() { return Promise.resolve(new TextDecoder().decode(this._ensure())); }
+    slice(a, b, type) { this._ensure(); return super.slice(a, b, type); }
+  }
+  function makeFileList(files) {
+    const arr = Array.from(files);
+    arr.item = i => arr[i] || null;
+    return arr;
+  }
+  function showOpenFilePicker(opts) {
+    const mult = !!(opts && opts.multiple);
+    const r = H(OP.FILE_PICK, mult ? '1' : '0', '');
+    if (!r) return Promise.reject(domError('The user aborted a file request.', 'AbortError'));
+    const handles = [];
+    for (const line of String(r).split('\n')) {
+      if (!line) continue;
+      const [fid, name, sz] = line.split('\t');
+      const f = new PickedFile(+fid, name || 'file', +sz || 0);
+      handles.push({ kind: 'file', name: f.name, getFile: () => Promise.resolve(f) });
+    }
+    return handles.length ? Promise.resolve(handles) : Promise.reject(domError('No file selected.', 'AbortError'));
+  }
+
+  class EventSource extends EventTarget {
+    constructor(url, init) {
+      super();
+      this.url = resolveUrl(String(url));
+      this.withCredentials = !!(init && init.withCredentials);
+      this.readyState = 0;
+      this.onopen = this.onmessage = this.onerror = null;
+      this._lastEventId = '';
+      this._retryMs = 3000;
+      this._ctrl = null;
+      this._connect();
+    }
+    _connect() {
+      if (this.readyState === 2) return;
+      this._ctrl = new AbortController();
+      const hdrs = { Accept: 'text/event-stream' };
+      if (this._lastEventId) hdrs['Last-Event-ID'] = this._lastEventId;
+      fetch(this.url, {
+        headers: hdrs,
+        credentials: this.withCredentials ? 'include' : 'same-origin',
+        signal: this._ctrl.signal,
+      }).then(resp => {
+        if (!resp.ok || !resp.body) throw new Error('EventSource status ' + resp.status);
+        this.readyState = 1;
+        this.dispatchEvent(new Event('open'));
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '', evType = 'message', dataLines = [], evId = this._lastEventId;
+        const dispatch = () => {
+          if (!dataLines.length) { evType = 'message'; return; }
+          this._lastEventId = evId;
+          const ev = new MessageEvent(evType, {
+            data: dataLines.join('\n'),
+            origin: new URL(this.url).origin,
+            lastEventId: evId,
+          });
+          evType = 'message'; dataLines = [];
+          this.dispatchEvent(ev);
+        };
+        const pump = () => reader.read().then(({ done, value }) => {
+          if (this.readyState === 2) return;
+          if (value) buf += dec.decode(value);
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            let line = buf.slice(0, nl);
+            if (line.endsWith('\r')) line = line.slice(0, -1);
+            buf = buf.slice(nl + 1);
+            if (line === '') { dispatch(); continue; }
+            if (line[0] === ':') continue;
+            const c = line.indexOf(':');
+            const field = c < 0 ? line : line.slice(0, c);
+            let val = c < 0 ? '' : line.slice(c + 1);
+            if (val[0] === ' ') val = val.slice(1);
+            if (field === 'event') evType = val || 'message';
+            else if (field === 'data') dataLines.push(val);
+            else if (field === 'id' && !val.includes('\0')) evId = val;
+            else if (field === 'retry' && /^\d+$/.test(val)) this._retryMs = Math.max(100, +val);
+          }
+          if (done) { dispatch(); if (this.readyState !== 2) { this.readyState = 0; setTimeout(() => this._connect(), this._retryMs); } }
+          else return pump();
+        });
+        return pump();
+      }).catch(() => {
+        if (this.readyState === 2) return;
+        this.readyState = 0;
+        this.dispatchEvent(new Event('error'));
+        setTimeout(() => this._connect(), this._retryMs);
+      });
+    }
+    close() {
+      this.readyState = 2;
+      if (this._ctrl) try { this._ctrl.abort(); } catch (_) {}
+    }
+  }
+
+  class WebTransport {
+    constructor(url) {
+      this._url = String(url);
+      this._id = H(OP.WEBTRANSPORT, 'open', this._url);
+      let okReady, noReady, okClosed;
+      this.ready = new Promise((res, rej) => { okReady = res; noReady = rej; });
+      this.closed = new Promise(res => { okClosed = res; });
+      this._okClosed = okClosed;
+      if (this._id === null) noReady(domError('WebTransport connection failed', 'NetworkError'));
+      else setTimeout(() => okReady(), 0);
+      const id = this._id;
+      this.datagrams = {
+        writable: new WritableStream({
+          write(chunk) { if (id !== null) H(OP.WEBTRANSPORT_BYTES, 'dgram-send', '' + id, wholeBuffer(bytesOf(chunk) || new Uint8Array(0))); },
+        }),
+        readable: new ReadableStream({
+          pull(c) {
+            if (id === null) { c.close(); return; }
+            const d = H(OP.WEBTRANSPORT_BYTES | 0x10000, 'dgram-recv', '' + id);
+            if (d && d.byteLength) c.enqueue(new Uint8Array(d));
+            else c.close();
+          },
+        }),
+      };
+    }
+    createBidirectionalStream() {
+      const id = this._id;
+      if (id === null) return Promise.reject(domError('WebTransport closed', 'InvalidStateError'));
+      const sid = H(OP.WEBTRANSPORT, 'bidi', '' + id) || '1';
+      return Promise.resolve({
+        writable: new WritableStream({
+          write(chunk) { H(OP.WEBTRANSPORT_BYTES, 'send', '' + id, sid, wholeBuffer(bytesOf(chunk) || new Uint8Array(0))); },
+          close() { H(OP.WEBTRANSPORT, 'fin', '' + id, sid); },
+        }),
+        readable: new ReadableStream({
+          pull(c) {
+            const d = H(OP.WEBTRANSPORT_BYTES | 0x10000, 'recv', '' + id, sid);
+            if (d && d.byteLength) c.enqueue(new Uint8Array(d));
+            else c.close();
+          },
+        }),
+      });
+    }
+    close(info) {
+      if (this._id !== null) H(OP.WEBTRANSPORT, 'close', '' + this._id, String(info?.closeCode || 0));
+      if (this._okClosed) this._okClosed(info || { closeCode: 0, reason: '' });
+    }
+  }
+
+  class ServiceWorkerRegistration extends EventTarget {
+    constructor(scope, scriptUrl) {
+      super();
+      this.scope = scope;
+      this.active = { scriptURL: scriptUrl, state: 'activated', postMessage: (msg) => H(OP.SERVICE_WORKER, 'post', scope, JSON.stringify(msg)) };
+      this.installing = null;
+      this.waiting = null;
+    }
+    update() { return Promise.resolve(this); }
+    unregister() { H(OP.SERVICE_WORKER, 'unregister', this.scope); return Promise.resolve(true); }
+  }
+  const serviceWorker = Object.assign(new EventTarget(), {
+    controller: null,
+    ready: Promise.resolve(new ServiceWorkerRegistration(location.origin + '/', '')),
+    register(url, opts) {
+      const scriptUrl = resolveUrl(String(url));
+      const scope = opts && opts.scope ? resolveUrl(String(opts.scope)) : location.origin + '/';
+      const ok = H(OP.SERVICE_WORKER, 'register', scope, scriptUrl);
+      if (ok === '!') return Promise.reject(domError('ServiceWorker registration rejected', 'SecurityError'));
+      const reg = new ServiceWorkerRegistration(scope, scriptUrl);
+      this.controller = reg.active;
+      this.ready = Promise.resolve(reg);
+      return Promise.resolve(reg);
+    },
+    getRegistration(scope) {
+      const sc = scope ? resolveUrl(String(scope)) : location.href;
+      const url = H(OP.SERVICE_WORKER, 'get', sc);
+      return Promise.resolve(url ? new ServiceWorkerRegistration(sc, url) : undefined);
+    },
+    getRegistrations() {
+      const url = H(OP.SERVICE_WORKER, 'get', location.href);
+      return Promise.resolve(url ? [new ServiceWorkerRegistration(location.origin + '/', url)] : []);
+    },
+  });
+  // Service-worker realms call this once during bootstrap before any user sw.js runs,
+  // and the host only authorizes callers whose Document::service_worker answers '1' to 'realm_check'.
+  globalThis.__initServiceWorkerRealm = function() {
+    delete globalThis.__initServiceWorkerRealm;
+    if (H(OP.SERVICE_WORKER, 'realm_check') !== '1') return undefined;
+    return (verb, a, b, c) => H(OP.SERVICE_WORKER, verb, a == null ? '' : String(a), b == null ? '' : String(b), c == null ? '' : String(c));
+  };
+
+  // navigator.credentials: publicKey goes to the security key over WEBAUTHN (Shell -> SexUSB,
+  // real clientDataHash) when the host wires that hook; everything else, and publicKey on a host
+  // without it, goes to the browser's CREDENTIALS service (passkeys, FedCM, autofill).
+  function webauthnAsk(verb, pk) {
+    const rpId = String((verb === 'create' ? pk.rp && pk.rp.id : pk.rpId) || location.hostname || '');
+    const chBytes = pk.challenge ? decodeView(pk.challenge) : new Uint8Array(0);
+    const chB64 = chBytes.length ? btoa(latin1(chBytes, chBytes.length)) : '';
+    let uidB64 = '';
+    if (verb === 'create') {
+      const uidBytes = (pk.user && pk.user.id) ? decodeView(pk.user.id) : new Uint8Array([1]);
+      uidB64 = uidBytes.length ? btoa(latin1(uidBytes, uidBytes.length)) : '';
+    }
+    return H(OP.WEBAUTHN, verb, rpId, String(location.origin || ''), chB64, uidB64);
+  }
+  function credentialsCall(verb, opts, failText) {
+    const pk = opts && opts.publicKey;
+    if (pk) {
+      const r = webauthnAsk(verb, pk);
+      if (r && r[0] === '!') return Promise.reject(domError(r.slice(1) || 'Authenticator unavailable', 'NotAllowedError'));
+      if (r) return Promise.resolve({ type: 'public-key', id: r, rawId: new Uint8Array(0).buffer, response: {} });
+    }
+    const r = H(OP.CREDENTIALS, verb, JSON.stringify(opts || {}));
+    if (!r || r.startsWith('!')) return Promise.reject(domError(r ? r.slice(1) : failText, 'NotAllowedError'));
+    try { return Promise.resolve(JSON.parse(r)); } catch (e) { return Promise.reject(e); }
+  }
+  const credentials = {
+    create(opts) { return credentialsCall('create', opts, 'WebAuthn create failed'); },
+    get(opts) { return credentialsCall('get', opts, 'Credentials get failed'); },
+  };
   // Observers: everything counts as on screen and at its laid-out size, once, soon after
   // it is observed (pages use them to start lazy loading and animations).
-  // Watched elements are checked against the viewport after layouts (every 100 ms while
-  // any are watched): an entry goes out when one first has a box and whenever it moves
-  // in or out of view. Pages act only on entries with a real size: YouTube's
-  // thumbnails ask for intersectionRect.height > 0 before they set a src, so the old
-  // "everything intersects at once, before layout" answer left them empty.
-  const ioAll = new Set(), ioSince = new WeakMap();
-  let ioTimer = null;
+  // Watched elements are checked against the viewport on observe, scroll, resize,
+  // DOM mutation, and picture arrival (not on a permanent 100 ms loop). Only elements
+  // still awaiting their first layout retry up to 1 s before firing.
+  var ioAll = new Set(), ioSince = new WeakMap(), ioTimer = null, ioTimerAt = Infinity;
   function ioMargin(m, w, h) {
     const p = String(m || '0px').trim().split(/\s+/).map((v, i) => { const n = parseFloat(v) || 0; return /%$/.test(v) ? n / 100 * (i % 2 ? w : h) : n; });
     const [t, r = t, b = t, l = r] = p;
     return { t, r, b, l };
   }
+  function ioSchedule(ms) {
+    const due = performance.now() + ms;
+    if (ioTimer !== null && ioTimerAt <= due) return;
+    if (ioTimer !== null) timers.delete(ioTimer);
+    ioTimerAt = due;
+    ioTimer = addTimer(ioSweep, ms, [], false);
+  }
   function ioSweep() {
     ioTimer = null;
+    ioTimerAt = Infinity;
+    if (!ioAll.size) return;
     const vw = view(), W = +vw[0] || 0, Hh = +vw[1] || 0;
     // Before any layout (or without one, as in tests) entries go out at once.
     const de = document.documentElement, laidOut = !!de && de.getBoundingClientRect().height > 0;
+    let pending = false, pendingWait = 100;
     for (const io of ioAll) {
       const m = ioMargin(io.rootMargin, W, Hh);
       const rootR = io.root && io.root.getBoundingClientRect ? io.root.getBoundingClientRect() : { left: 0, top: 0, right: W, bottom: Hh, width: W, height: Hh };
@@ -6269,7 +6800,10 @@
         if (!el.isConnected) continue;
         const r = el.getBoundingClientRect();
         // Not laid out yet: wait for a layout (up to a second) before the first entry.
-        if (was === undefined && r.width === 0 && r.height === 0 && laidOut && performance.now() - (ioSince.get(el) || 0) < 1000) continue;
+        if (was === undefined && r.width === 0 && r.height === 0 && laidOut) {
+          const left = 1000 - (performance.now() - (ioSince.get(el) || 0));
+          if (left > 0) { pending = true; pendingWait = Math.min(pendingWait, Math.ceil(left)); continue; }
+        }
         const L = Math.max(r.left, rootR.left - m.l), T = Math.max(r.top, rootR.top - m.t);
         const R = Math.min(r.right, rootR.right + m.r), B = Math.min(r.bottom, rootR.bottom + m.b);
         const iw = Math.max(0, R - L), ih = Math.max(0, B - T);
@@ -6285,7 +6819,7 @@
       }
       if (out.length) { try { io._cb(out, io); } catch (e) { log(2, [e]); } }
     }
-    if (ioAll.size && !ioTimer) ioTimer = setTimeout(ioSweep, 100);
+    if (pending) ioSchedule(pendingWait);
   }
   // Pages test 'isIntersecting' in IntersectionObserverEntry.prototype; without it
   // YouTube loads a polyfill that measures with documentElement.clientHeight and
@@ -6301,7 +6835,9 @@
     get time() { return this._i.time; }
     get isVisible() { return !!this._i.isVisible; }
   }
-  function ioSoon() { if (!ioTimer) ioTimer = setTimeout(ioSweep, 0); }
+  function ioSoon() { ioSchedule(0); }
+  function ioDirty() { if (ioAll && ioAll.size) { ioSoon(); return true; } return false; }
+  function ioCancelIfEmpty() { if (!ioAll.size && ioTimer !== null) { timers.delete(ioTimer); ioTimer = null; ioTimerAt = Infinity; } }
   class IntersectionObserver {
     constructor(cb, opts) { this._cb = cb; this._els = new Map(); this.root = (opts && opts.root) || null; this.rootMargin = (opts && opts.rootMargin) || '0px'; this.thresholds = [].concat((opts && opts.threshold) || 0); }
     observe(el) {
@@ -6311,8 +6847,8 @@
       ioAll.add(this);
       ioSoon();
     }
-    unobserve(el) { this._els.delete(el); if (!this._els.size) ioAll.delete(this); }
-    disconnect() { this._els.clear(); ioAll.delete(this); }
+    unobserve(el) { this._els.delete(el); if (!this._els.size) { ioAll.delete(this); ioCancelIfEmpty(); } }
+    disconnect() { this._els.clear(); ioAll.delete(this); ioCancelIfEmpty(); }
     takeRecords() { return []; }
   }
   class ResizeObserver {
@@ -6469,6 +7005,7 @@
       vendor: '', vendorSub: '', language: 'en-US', languages: ['en-US', 'en'], platform: 'SexOS', onLine: true, cookieEnabled: true, doNotTrack: null, globalPrivacyControl: true,
       hardwareConcurrency: 4, maxTouchPoints: 0, pdfViewerEnabled: false, webdriver: false, plugins: [], mimeTypes: [], javaEnabled: () => false,
       mediaCapabilities, sendBeacon, gpu: new GPU(),
+      serviceWorker, credentials,
       mediaDevices, permissions: { query: permissionQuery } },
     screen: { get width() { return view()[0]; }, get height() { return view()[1]; } },
     history,
@@ -6495,7 +7032,8 @@
     BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, OfflineAudioCompletionEvent, AudioNode, AudioParam,
     AudioDestinationNode, AudioScheduledSourceNode, AudioBuffer, AudioBufferSourceNode, AudioListener, GainNode, OscillatorNode, PeriodicWave,
     ConstantSourceNode, BiquadFilterNode, DelayNode, StereoPannerNode, ChannelSplitterNode, ChannelMergerNode, DynamicsCompressorNode,
-    AnalyserNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode, MediaStreamAudioDestinationNode,
+    AnalyserNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode, MediaStreamAudioDestinationNode, AudioWorklet, AudioWorkletNode,
+    EventSource, WebTransport, ServiceWorkerRegistration, showOpenFilePicker,
     RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDataChannel,
     RTCPeerConnectionIceEvent, RTCPeerConnectionIceErrorEvent, RTCTrackEvent, RTCDataChannelEvent, RTCStatsReport, RTCCertificate,
     webkitRTCPeerConnection: RTCPeerConnection,
@@ -6505,7 +7043,7 @@
     WebGLRenderbuffer, WebGLVertexArrayObject, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat,
     WebGLQuery, WebGLSampler, WebGLSync, WebGLTransformFeedback,
     GPU, GPUAdapter, GPUDevice, GPUBuffer, GPUTexture, GPUTextureView, GPUSampler, GPUShaderModule, GPUBindGroup,
-    GPUBindGroupLayout, GPUPipelineLayout, GPURenderPipeline, GPUCommandEncoder, GPUCommandBuffer, GPURenderPassEncoder, GPURenderBundleEncoder, GPURenderBundle,
+    GPUBindGroupLayout, GPUPipelineLayout, GPURenderPipeline, GPUComputePipeline, GPUCommandEncoder, GPUCommandBuffer, GPURenderPassEncoder, GPUComputePassEncoder, GPURenderBundleEncoder, GPURenderBundle,
     GPUQueue, GPUCanvasContext, GPUBufferUsage, GPUTextureUsage, GPUShaderStage, GPUMapMode, GPUColorWrite,
     ImageBitmap, createImageBitmap,
     fetch, Request, Response, Headers, ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController,
@@ -6662,7 +7200,7 @@
   }
   let extEvent = null;
   function dispatch(msg, detail) {
-    if (String(msg).startsWith('pictures\n')) { picturesLanded(String(msg).split('\n').slice(1)); return 0; }
+    if (String(msg).startsWith('pictures\n')) { picturesLanded(String(msg).split('\n').slice(1)); ioDirty(); return 0; }
     const f = String(msg).split('\t');
     switch (f[0]) {
       case 'mouse': return mouseInput(f);
@@ -6677,6 +7215,7 @@
       case 'flush': return 0;
       case 'tick': return runTimers(performance.now());
       case 'next-timer': return nextTimer();
+      case 'layout': return ioDirty() ? 1 : 0;
       case 'script-error': report(detail); return 0;
       case 'script-error-muted': log(2, ['Script error.']); notifyError(null, 'Script error.'); return 0;
       case 'fetchstart': fetchStart(+f[1], +f[2]); return 0;
@@ -6728,8 +7267,8 @@
       case 'script': document.currentScript = f[1] ? wrap(f[1]) : null; return 0;
       case 'scriptload': { const el = wrap(f[1]); if (el) el.dispatchEvent(new Event('load')); return 0; }
       case 'scriptend': { const el = wrap(f[1]); if (el) setTimeout(() => el.dispatchEvent(new Event(f[2] === '1' ? 'load' : 'error')), 0); return 0; }
-      case 'scroll': window.scrollY = window.pageYOffset = +f[1] || 0; return 0;
-      case 'resize': window.dispatchEvent(new Event('resize')); return 0;
+      case 'scroll': window.scrollY = window.pageYOffset = +f[1] || 0; ioDirty(); return 0;
+      case 'resize': window.dispatchEvent(new Event('resize')); ioDirty(); return 0;
       case 'click': {
         const el = wrap(f[1]);
         if (!el) return 0;
@@ -6797,6 +7336,15 @@
           return 1;
         }
         return 0;
+      }
+      case 'autofill': {
+        if (ISOLATED) return 0;
+        const el = wrap(f[1]);
+        if (!el || el.nodeType !== 1 || disabledControl(el)) return 0;
+        if (edit.el === el) { edit.caret = Array.from(el.value).length; edit.start = el.value; showCaret(); }
+        fire(el, 'input', InputEvent, { inputType: 'insertReplacementText' });
+        fire(el, 'change');
+        return 1;
       }
       case 'ready': {
         document.readyState = 'interactive';

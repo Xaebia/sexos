@@ -18,6 +18,10 @@ use crate::limits::admit;
 
 use super::obu::{parse_obu_header, parse_sequence_header, SequenceHeader};
 
+/// Hard upper bound on the number of `dimg` tiles admitted in a MIAF `grid` item.
+/// Prevents 256×256 (65,536-tile) amplification bombs on small canvases.
+pub const MAX_MIAF_GRID_TILES: usize = 1024;
+
 /// Quick probe for AVIF files without decoding full pixel buffers.
 pub fn probe_avif(bytes: &[u8]) -> Result<Probe, Error> {
     let meta = MiafMeta::parse(bytes)?;
@@ -178,6 +182,11 @@ fn decode_av1_item_inner(
         return Err(Error::CorruptData);
     }
 
+    // Reject oversized items declared via `ispe` before invoking the AV1 decoder.
+    if let (Some(w), Some(h)) = (props.width, props.height) {
+        let _ = admit(limits, w as usize, h as usize)?;
+    }
+
     // Reject bitstreams that lack a valid AV1 Sequence Header before invoking the decoder.
     let _ = find_sequence_header(data)?;
 
@@ -290,12 +299,55 @@ fn decode_miaf_grid(
     };
 
     let count = admit(limits, output_w, output_h)?;
-    let mut canvas = alloc_pixels(count)?;
 
-    let dimg = meta.references.iter().find(|r| &r.ref_type == b"dimg" && r.from_item_id == grid_item_id).ok_or(Error::CorruptData)?;
-    if dimg.to_item_ids.len() != rows * cols {
+    // Cap tile count and grid geometry BEFORE allocating canvas or decoding any tiles.
+    // Every tile is at least 1x1, and ISO/IEC 23008-12 §6.6.2.3.1 requires
+    // (cols - 1) * tile_w < output_w and (rows - 1) * tile_h < output_h,
+    // which guarantees rows <= output_h and cols <= output_w for all valid grids.
+    let tile_count = rows.checked_mul(cols).ok_or(Error::TooLarge)?;
+    if tile_count > MAX_MIAF_GRID_TILES
+        || tile_count > limits.max_pixels
+        || rows > output_h
+        || cols > output_w
+    {
+        return Err(Error::TooLarge);
+    }
+
+    let dimg = meta
+        .references
+        .iter()
+        .find(|r| &r.ref_type == b"dimg" && r.from_item_id == grid_item_id)
+        .ok_or(Error::CorruptData)?;
+    if dimg.to_item_ids.len() != tile_count {
         return Err(Error::CorruptData);
     }
+
+    // Pre-flight check declared `ispe` tile dimensions against limits & cumulative work budget
+    // before allocating the output canvas or launching any AV1 decoder.
+    let mut preflight_pixels = 0usize;
+    for &tile_id in &dimg.to_item_ids {
+        let tile_props = meta.get_properties_for(tile_id);
+        if let (Some(w), Some(h)) = (tile_props.width, tile_props.height) {
+            let tw = w as usize;
+            let th = h as usize;
+            let tp = admit(limits, tw, th)?;
+            if (cols > 1 && (cols - 1).checked_mul(tw).map_or(true, |x| x >= output_w))
+                || (rows > 1 && (rows - 1).checked_mul(th).map_or(true, |y| y >= output_h))
+            {
+                return Err(Error::TooLarge);
+            }
+            preflight_pixels = preflight_pixels.checked_add(tp).ok_or(Error::TooLarge)?;
+            if preflight_pixels > limits.max_pixels {
+                return Err(Error::TooLarge);
+            }
+        }
+    }
+
+    let mut canvas = alloc_pixels(count)?;
+    let mut tile_data = Vec::new();
+    let mut cumulative_decoded_pixels = 0usize;
+    let mut cumulative_tile_bytes = 0usize;
+    let mut expected_tile_dims: Option<(usize, usize)> = None;
 
     let mut tile_idx = 0;
     for r in 0..rows {
@@ -303,22 +355,56 @@ fn decode_miaf_grid(
             let tile_id = dimg.to_item_ids[tile_idx];
             tile_idx += 1;
 
-            let mut tile_data = Vec::new();
+            tile_data.clear();
             meta.get_item_bytes(bytes, tile_id, &mut tile_data)?;
-            let tile_props = meta.get_properties_for(tile_id);
+            cumulative_tile_bytes = cumulative_tile_bytes
+                .checked_add(tile_data.len())
+                .ok_or(Error::InputTooLarge)?;
+            if cumulative_tile_bytes > limits.max_input_bytes {
+                return Err(Error::InputTooLarge);
+            }
 
+            let tile_props = meta.get_properties_for(tile_id);
             let (tw, th, tpix) = decode_av1_item(&tile_data, &tile_props, limits)?;
-            let start_x = c * tw;
-            let start_y = r * th;
+
+            // Enforce uniform tile geometry and MIAF §6.6.2.3.1 coverage invariants.
+            match expected_tile_dims {
+                Some((ew, eh)) if (ew, eh) != (tw, th) => return Err(Error::CorruptData),
+                None => {
+                    if (cols > 1 && (cols - 1).checked_mul(tw).map_or(true, |x| x >= output_w))
+                        || (rows > 1 && (rows - 1).checked_mul(th).map_or(true, |y| y >= output_h))
+                    {
+                        return Err(Error::TooLarge);
+                    }
+                    expected_tile_dims = Some((tw, th));
+                }
+                _ => {}
+            }
+
+            // Cap cumulative decoded tile pixels against `limits.max_pixels`.
+            let tile_pixels = tw.checked_mul(th).ok_or(Error::TooLarge)?;
+            cumulative_decoded_pixels = cumulative_decoded_pixels
+                .checked_add(tile_pixels)
+                .ok_or(Error::TooLarge)?;
+            if cumulative_decoded_pixels > limits.max_pixels {
+                return Err(Error::TooLarge);
+            }
+
+            let start_x = c.checked_mul(tw).ok_or(Error::TooLarge)?;
+            let start_y = r.checked_mul(th).ok_or(Error::TooLarge)?;
 
             for ty in 0..th {
-                let cy = start_y + ty;
-                if cy >= output_h { break; }
+                let cy = match start_y.checked_add(ty) {
+                    Some(v) if v < output_h => v,
+                    _ => break,
+                };
                 let crow = cy * output_w;
                 let trow = ty * tw;
                 for tx in 0..tw {
-                    let cx = start_x + tx;
-                    if cx >= output_w { break; }
+                    let cx = match start_x.checked_add(tx) {
+                        Some(v) if v < output_w => v,
+                        _ => break,
+                    };
                     canvas[crow + cx] = tpix[trow + tx];
                 }
             }

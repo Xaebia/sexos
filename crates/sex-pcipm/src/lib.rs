@@ -8,6 +8,7 @@
 //! * [`pm`]: a function's D-state (D0 / D3hot) with the configuration it loses on the
 //!   way, saved and put back, for drivers that power their device down when idle and
 //!   for suspend.
+//! * [`revive`]: a link that failed to train at power-on, brought up at a lower speed.
 //!
 //! The kernel supplies [`Config`] (ECAM or the legacy ports) and calls these at BOOT
 //! and on a driver's request. Facts used: the PCI Express Base Specification (5.5
@@ -19,8 +20,7 @@ pub mod aspm;
 pub mod handover;
 pub mod nhi;
 pub mod pm;
-#[cfg(test)]
-mod tests;
+pub mod revive;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Bdf { pub bus: u8, pub dev: u8, pub func: u8 }

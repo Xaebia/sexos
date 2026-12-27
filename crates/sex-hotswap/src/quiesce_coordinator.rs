@@ -40,6 +40,9 @@ pub const SXSX_MAGIC: [u8; 4] = *b"SXSX";
 /// Current `SXSX` capsule wire-format version.
 pub const SXSX_VERSION: u16 = 1;
 
+/// Maximum permitted `server_id` byte length for a coordinator `ServerNode` / `SxsxCapsule`.
+pub const MAX_SERVER_ID_BYTES: usize = 4_096;
+
 /// Default strict upper bound on per-server quiesce duration in microseconds (`< 4 ms`).
 pub const DEFAULT_QUIESCE_BUDGET_US: u64 = 4_000;
 
@@ -64,6 +67,12 @@ fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
     let mut h = crc32fast::Hasher::new_with_initial(!crc);
     h.update(bytes);
     !h.finalize()
+}
+
+/// Constant-time comparison of two 32-bit digests/checksums.
+#[inline(never)]
+fn ct_eq_u32(a: u32, b: u32) -> bool {
+    core::hint::black_box(a ^ b) == 0
 }
 
 /// Serialized live-state handoff capsule (`SXSX`) exported during quiesce and
@@ -142,9 +151,15 @@ impl SxsxCapsule {
         !crc
     }
 
-    /// Verifies the capsule magic, version, and CRC-32 checksum.
+    /// Verifies the capsule magic, version, bounds, and CRC-32 checksum.
     pub fn verify(&self) -> bool {
         if self.magic != SXSX_MAGIC || self.version != SXSX_VERSION {
+            return false;
+        }
+        if self.server_id.is_empty()
+            || self.server_id.len() > MAX_SERVER_ID_BYTES
+            || self.payload.len() > crate::sxsx_capsule::MAX_CAPSULE_BYTES
+        {
             return false;
         }
         let expected = Self::compute_checksum(
@@ -156,13 +171,15 @@ impl SxsxCapsule {
             self.active_clients,
             &self.payload,
         );
-        self.checksum == expected
+        ct_eq_u32(self.checksum, expected)
     }
 
     /// Approximate serialized wire size in bytes (header + server ID + payload).
     pub fn wire_bytes(&self) -> usize {
         // 4 (magic) + 2 (version) + 8 (generation) + 32 (digest) + 4 (clients) + 4 (checksum)
-        54 + self.server_id.len() + self.payload.len()
+        54usize
+            .saturating_add(self.server_id.len())
+            .saturating_add(self.payload.len())
     }
 }
 
@@ -717,9 +734,9 @@ impl HotswapCoordinator {
 
     /// Registers a [`ServerNode`] in the dependency DAG.
     ///
-    /// Rejects empty IDs and duplicate server IDs.
+    /// Rejects empty, oversized, and duplicate server IDs.
     pub fn register_server(&mut self, node: ServerNode) -> Result<(), CoordinatorError> {
-        if node.id.is_empty() {
+        if node.id.is_empty() || node.id.len() > MAX_SERVER_ID_BYTES {
             return Err(CoordinatorError::InvalidServerId);
         }
         if self.servers.contains_key(&node.id) {
@@ -980,6 +997,10 @@ impl HotswapCoordinator {
             if !capsule.verify()
                 || capsule.server_id != prior_snapshot.id
                 || capsule.generation != prior_snapshot.generation
+                || !crate::sxsx_capsule::ct_eq_32(
+                    &capsule.binary_digest,
+                    &prior_snapshot.binary_digest,
+                )
                 || capsule.active_clients != prior_snapshot.active_clients
             {
                 let _ = backend.resume(server_id);
@@ -2011,5 +2032,96 @@ mod tests {
             }
             other => panic!("expected Committed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_sxsx_capsule_rejects_unbounded_payload_and_mismatched_binary_digest() {
+        // Empty server_id rejected by verify().
+        let empty_id = SxsxCapsule::new("", 1, digest(1), 0, vec![1, 2]);
+        assert!(!empty_id.verify());
+
+        // Oversized payload (> MAX_CAPSULE_BYTES) rejected by verify().
+        let oversized = SxsxCapsule::new(
+            "collar",
+            1,
+            digest(1),
+            0,
+            vec![0u8; crate::sxsx_capsule::MAX_CAPSULE_BYTES + 1],
+        );
+        assert!(!oversized.verify());
+
+        // Mismatched binary_digest in exported capsule triggers clean rollback.
+        struct SpoofedDigestBackend(SimulatedHotswapBackend);
+        impl HotswapBackend for SpoofedDigestBackend {
+            fn quiesce(&mut self, server: &ServerNode) -> Result<QuiesceResult, HotswapStepError> {
+                self.0.quiesce(server)
+            }
+            fn resume(&mut self, server_id: &str) -> Result<(), HotswapStepError> {
+                self.0.resume(server_id)
+            }
+            fn export_capsule(
+                &mut self,
+                server: &ServerNode,
+            ) -> Result<SxsxCapsule, HotswapStepError> {
+                if server.id == "sexdrive" {
+                    Ok(SxsxCapsule::new(
+                        server.id.clone(),
+                        server.generation,
+                        digest(0xFE), // wrong binary digest!
+                        server.active_clients,
+                        server.state_payload.clone(),
+                    ))
+                } else {
+                    self.0.export_capsule(server)
+                }
+            }
+            fn swap_binary(
+                &mut self,
+                server_id: &str,
+                new_generation: u64,
+                new_digest: [u8; 32],
+            ) -> Result<(), HotswapStepError> {
+                self.0.swap_binary(server_id, new_generation, new_digest)
+            }
+            fn hydrate(
+                &mut self,
+                server_id: &str,
+                capsule: &SxsxCapsule,
+                target_generation: u64,
+            ) -> Result<HydrateResult, HotswapStepError> {
+                self.0.hydrate(server_id, capsule, target_generation)
+            }
+            fn run_canary_probe(
+                &mut self,
+                server_id: &str,
+                expected_clients: u32,
+            ) -> Result<CanarySample, HotswapStepError> {
+                self.0.run_canary_probe(server_id, expected_clients)
+            }
+            fn rollback_server(&mut self, entry: &RollbackEntry) -> Result<(), HotswapStepError> {
+                self.0.rollback_server(entry)
+            }
+        }
+
+        let mut coord = build_seven_server_boot_dag();
+        let mut backend = SpoofedDigestBackend(SimulatedHotswapBackend::new());
+        let tx = HotswapTransaction::new(4007)
+            .add_target(ServerSwapTarget::new("collar", 11, digest(0xF1)))
+            .add_target(ServerSwapTarget::new("sexdrive", 11, digest(0xF2)));
+        let outcome = coord.execute_transaction(&tx, &mut backend).unwrap();
+        match outcome {
+            TransactionOutcome::RolledBack {
+                failed_server,
+                failure,
+                rollback_order,
+                ..
+            } => {
+                assert_eq!(failed_server, "sexdrive");
+                assert_eq!(failure, HotswapFailure::InvalidSxsxCapsule);
+                assert_eq!(rollback_order, vec!["collar"]);
+            }
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+        assert_eq!(coord.server("collar").unwrap().generation, 10);
     }
 }

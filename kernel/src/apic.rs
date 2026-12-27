@@ -174,7 +174,7 @@ unsafe fn lapic_counts_over(p: *mut u32, wait: impl FnOnce() -> bool) -> Option<
     (ok && rem < u32::MAX - 1).then(|| u32::MAX.wrapping_sub(rem).wrapping_add(1))
 }
 
-fn pit_wait(ms: u64) -> bool {
+pub(crate) fn pit_wait(ms: u64) -> bool {
     let count = ((1_193_182 * ms) / 1000).min(65535) as u16;
     let mut spk = Port::<u8>::new(0x61);
     unsafe {
@@ -218,6 +218,32 @@ pub fn start_local_timer() {
     unsafe { wr(p, 0x3E0, 0x3); wr(p, 0x320, 0x20020); wr(p, 0x380, TIMER_COUNT.load(O::Acquire)); }
 }
 
+/// Masks and disarms this core's LAPIC timer before it parks or sleeps.
+pub fn stop_local_timer() {
+    let p = lapic();
+    if p.is_null() { return; }
+    unsafe { wr(p, 0x320, 0x10020); }
+    if td::available() { td::disarm(); } else { unsafe { wr(p, 0x380, 0); } }
+}
+pub fn resume_local_timer() { start_local_timer(); }
+
+// Tickless idle and power code (mw5) asks for the clock through these; they sit on `tsc_deadline`.
+pub fn is_tsc_deadline() -> bool { td::available() }
+/// `TICKS`, caught up from the TSC when the deadline timer is on.
+pub fn sync_ticks() -> u64 {
+    if !td::available() { return crate::interrupts::TICKS.load(O::Relaxed); }
+    let t = td::ticks_now(td::rdtsc_ordered());
+    crate::interrupts::TICKS.fetch_max(t, O::AcqRel).max(t)
+}
+fn tsc_hz() -> u64 { td::STATE.ro.0[3].load(O::Acquire) }
+/// Arms this core's deadline `ms` milliseconds from now (deadline mode only).
+pub fn arm_oneshot_ms(ms: u64) {
+    if !td::available() { return; }
+    let cycles = ms.max(1).saturating_mul(tsc_hz() / 1_000);
+    td::arm_before_idle(td::rdtsc_ordered().saturating_add(cycles));
+}
+pub fn tsc_to_us(delta: u64) -> u32 { td::cycles_to_unit(delta, tsc_hz(), 1_000_000).min(u32::MAX as u64) as u32 }
+
 pub fn enable_local() {
     let p = lapic();
     assert!(!p.is_null(), "SMP_NO_LAPIC");
@@ -240,4 +266,35 @@ pub fn stop_others() { unsafe { send_icr(1_000_000, None, (0b11 << 18) | (1 << 1
 pub fn send_to_core(core: u32, vector: u8) {
     let Some(id) = crate::smp::local_apic_of(core) else { return };
     x86_64::instructions::interrupts::without_interrupts(|| unsafe { send_icr(u32::MAX, Some(id << 24), (1 << 14) | vector as u32); });
+}
+
+/// Saves or restores up to 24 RTEs per IOAPIC across ACPI S3.
+pub unsafe fn ioapic_snapshot(hhdm: u64, save: bool, buf: &mut [[u64; 24]; 4]) {
+    let io_apics = IO_APICS.lock();
+    for (idx, io) in io_apics.iter().take(4).enumerate() {
+        let ptr = (hhdm + io.address as u64) as *mut u32;
+        ptr.write_volatile(1);
+        let entries = ((ptr.offset(4).read_volatile() >> 16) & 0xFF).min(23) + 1;
+        for i in 0..entries {
+            let (lo, hi) = (0x10 + i * 2, 0x11 + i * 2);
+            if save {
+                ptr.write_volatile(lo);
+                let l = ptr.offset(4).read_volatile() as u64;
+                ptr.write_volatile(hi);
+                let h = ptr.offset(4).read_volatile() as u64;
+                buf[idx][i as usize] = l | (h << 32);
+            } else {
+                let v = buf[idx][i as usize];
+                ptr.write_volatile(hi);
+                ptr.offset(4).write_volatile((v >> 32) as u32);
+                ptr.write_volatile(lo);
+                ptr.offset(4).write_volatile(v as u32);
+            }
+        }
+    }
+}
+
+/// Masks or restores a single ISA IRQ on the IOAPIC (e.g. PS/2 IRQ 1 or RTC IRQ 8 for wake).
+pub unsafe fn set_isa_irq_wake(irq: u8, vector: u8, unmask: bool, hhdm: u64) {
+    if unmask { map_irq(irq, vector, local_id() as u8, VirtAddr::new(hhdm)); }
 }

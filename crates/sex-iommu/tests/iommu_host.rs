@@ -257,15 +257,47 @@ fn table_amdvi_entry_bits() {
     assert_eq!(t.translate(&mut m, 0x4000_0010), Some((0x7010, READ)));
 }
 
-struct Mem { tables: HashMap<u64, [u64; 512]>, next: u64, budget: usize }
-impl Mem { fn new(budget: usize) -> Self { Self { tables: HashMap::new(), next: 0x10_0000, budget } } }
+/// One page, and a run of consecutive frames, for the tests below.
+trait Map {
+    fn map(&self, m: &mut Mem, iova: u64, frame: u64, rights: u8, grow: bool) -> Result<(), MapError>;
+    fn map_range(&self, m: &mut Mem, iova: u64, frame: u64, length: u64, rights: u8) -> Result<(), MapError>;
+}
+impl Map for Table {
+    fn map(&self, m: &mut Mem, iova: u64, frame: u64, rights: u8, grow: bool) -> Result<(), MapError> { self.map_pages(m, iova, PAGE, rights, grow, |_| frame) }
+    fn map_range(&self, m: &mut Mem, iova: u64, frame: u64, length: u64, rights: u8) -> Result<(), MapError> { self.map_pages(m, iova, length, rights, true, |n| frame + n * PAGE) }
+}
+
+/// `tables` is what the CPU wrote, `seen` what a page walker that does not snoop
+/// CPU caches reads: only `sync` carries lines from one to the other.
+struct Mem { tables: HashMap<u64, [u64; 512]>, seen: HashMap<u64, [u64; 512]>, lines: Vec<(u64, usize)>, next: u64, budget: usize }
+impl Mem {
+    fn new(budget: usize) -> Self { Self { tables: HashMap::new(), seen: HashMap::new(), lines: Vec::new(), next: 0x10_0000, budget } }
+    /// The walker sees every write; returns the lines flushed since the last call, none of them twice.
+    fn settled(&mut self) -> usize {
+        assert!(self.tables == self.seen, "a written entry was never synced");
+        let mut lines = std::mem::take(&mut self.lines);
+        let flushed = lines.len();
+        lines.sort();
+        lines.dedup();
+        assert_eq!(lines.len(), flushed, "a line was flushed twice in one call");
+        flushed
+    }
+}
 impl Frames for Mem {
     fn alloc(&mut self) -> Option<u64> {
         if self.tables.len() >= self.budget { return None; }
-        let f = self.next; self.next += PAGE; self.tables.insert(f, [0; 512]); Some(f)
+        let f = self.next; self.next += PAGE; self.tables.insert(f, [0; 512]); self.seen.insert(f, [0; 512]); Some(f)
     }
     fn read(&self, t: u64, i: usize) -> u64 { self.tables[&t][i] }
     fn write(&mut self, t: u64, i: usize, v: u64) { self.tables.get_mut(&t).unwrap()[i] = v; }
+    fn sync(&mut self, t: u64, first: usize, last: usize) {
+        assert!(first <= last && last < 512);
+        for line in first / 8..=last / 8 {
+            self.lines.push((t, line));
+            let range = line * 8..line * 8 + 8;
+            self.seen.get_mut(&t).unwrap()[range.clone()].copy_from_slice(&self.tables[&t][range]);
+        }
+    }
 }
 
 #[test]
@@ -281,9 +313,9 @@ fn table_maps_translates_and_unmaps() {
         assert_eq!(t.translate(&mut m, 0x4000_0008), Some((0x1234_5008, READ)));
         assert_eq!(t.map(&mut m, 0x4000_0000, 0x9999_9000, READ, true), Err(MapError::Present));
         assert_eq!(t.translate(&mut m, 0x5000_0000), None);
-        assert_eq!(t.unmap(&mut m, 0x4000_0000), Some(0x1234_5000));
+        assert_eq!(t.unmap(&mut m, 0x4000_0000, PAGE), 1);
         assert_eq!(t.translate(&mut m, 0x4000_0000), None);
-        assert_eq!(t.unmap(&mut m, 0x4000_0000), None);
+        assert_eq!(t.unmap(&mut m, 0x4000_0000, PAGE), 0);
         assert_eq!(t.map(&mut m, t.limit(), 0x1000, READ, true), Err(MapError::Range));
         assert_eq!(t.map(&mut m, 0x1001, 0x1000, READ, true), Err(MapError::Unaligned));
         assert_eq!(t.map(&mut m, 0x1000, 0x1000, 0, true), Err(MapError::Rights));
@@ -319,6 +351,48 @@ fn table_prepared_window_never_allocates() {
     let t2 = Table::new(&mut small, 4, Format::Vtd).unwrap();
     assert_eq!(t2.map_range(&mut small, 0x1ff000, 0x1000, 2 * PAGE, READ), Err(MapError::NoFrames));
     assert_eq!(t2.translate(&mut small, 0x1ff000), None);
+}
+
+#[test]
+fn table_changes_reach_the_walker_once_per_line() {
+    for (levels, format) in [(3, Format::Vtd), (4, Format::Vtd), (4, Format::AmdVi)] {
+        let mut m = Mem::new(16);
+        let t = Table::new(&mut m, levels, format).unwrap();
+        let base = 0x4000_0000;
+        t.prepare(&mut m, base, 6 << 20).unwrap(); // three leaf tables
+        assert!(m.tables == m.seen);
+        m.lines.clear();
+        let frame = |n: u64| 0x8000_0000 + (n * 7919 % 4096) * PAGE;
+        // Page counts and starts on and off line and table edges.
+        for (start, pages) in [(0, 512), (0, 1), (7, 2), (3, 8), (505, 14), (511, 514), (1, 1500), (0, 1536)] {
+            let at = base + start * PAGE;
+            t.map_pages(&mut m, at, pages * PAGE, WRITE, false, frame).unwrap();
+            // Whole tables: 64 lines for 512 pages, where one flush per entry is 512.
+            let lines = ((start + pages - 1) / 8 - start / 8 + 1) as usize;
+            assert_eq!(m.settled(), lines);
+            for n in 0..pages { assert_eq!(t.translate(&mut m, at + n * PAGE), Some((frame(n), WRITE))); }
+            assert_eq!(t.translate(&mut m, at + pages * PAGE), None);
+            // An ended run's loan: every page reaches the spare page, and nothing else changes.
+            assert_eq!(t.redirect(&mut m, at, pages * PAGE, 0x7000, WRITE), pages);
+            assert_eq!(m.settled(), lines);
+            for n in 0..pages { assert_eq!(t.translate(&mut m, at + n * PAGE), Some((0x7000, WRITE))); }
+            assert_eq!(t.translate(&mut m, at + pages * PAGE), None);
+            assert_eq!(t.unmap(&mut m, at, pages * PAGE), pages);
+            assert_eq!(m.settled(), lines);
+            for n in 0..pages { assert_eq!(t.translate(&mut m, at + n * PAGE), None); }
+            // Nothing there: nothing written, nothing flushed, nothing redirected into being.
+            assert_eq!((t.unmap(&mut m, at, pages * PAGE), t.redirect(&mut m, at, pages * PAGE, 0x7000, WRITE)), (0, 0));
+            assert_eq!(m.settled(), 0);
+        }
+        // All or nothing: page 600 is taken, so none of the 600 before it is ever written.
+        t.map(&mut m, base + 600 * PAGE, 0x9000, READ, false).unwrap();
+        m.settled();
+        assert_eq!(t.map_pages(&mut m, base, 700 * PAGE, WRITE, false, frame), Err(MapError::Present));
+        assert_eq!(t.map_pages(&mut m, base, 5 * PAGE, WRITE, false, |n| if n == 4 { 0x1001 } else { 0x1000 }), Err(MapError::Unaligned));
+        assert_eq!(t.map_pages(&mut m, base + (6 << 20) - PAGE, 2 * PAGE, WRITE, false, frame), Err(MapError::NoTable));
+        assert_eq!(m.settled(), 0);
+        for n in 0..1536 { assert_eq!(t.translate(&mut m, base + n * PAGE), (n == 600).then_some((0x9000, READ))); }
+    }
 }
 
 #[test]

@@ -6,6 +6,8 @@
 use crate::device::BlockIo;
 use crate::error::{CorsetError, IoError, IoErrorKind};
 use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 
 pub use sex_crypt::Cost;
 
@@ -14,8 +16,166 @@ pub const CRYPT_HEADER_BYTES: usize = sex_crypt::HEADER; // 4096 bytes
 /// Size of the XTS-AES-256 master key (512 bits / 64 bytes).
 pub const MASTER_KEY_BYTES: usize = sex_crypt::KEY; // 64 bytes
 
+const MIN_ARGON2_MEMORY_KIB: u32 = 8;
+const MAX_ARGON2_MEMORY_KIB: u32 = 1024 * 1024;
+const MIN_ARGON2_PASSES: u32 = 1;
+const MAX_ARGON2_PASSES: u32 = 16;
+const MIN_ARGON2_LANES: u32 = 1;
+const MAX_ARGON2_LANES: u32 = 8;
+
+/// Zeroizes `buf` with an optimization barrier (`black_box`) so LLVM cannot
+/// elide the wipe under `#![forbid(unsafe_code)]`.
+#[inline(never)]
+fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(buf);
+}
+
+/// Fixed-size stack buffer that wipes itself on drop (including early `?` error returns).
+struct WipeArray<const N: usize>([u8; N]);
+
+impl<const N: usize> WipeArray<N> {
+    fn new(buf: [u8; N]) -> Self {
+        Self(buf)
+    }
+
+    fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+}
+
+impl<const N: usize> Deref for WipeArray<N> {
+    type Target = [u8; N];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const N: usize> DerefMut for WipeArray<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> Drop for WipeArray<N> {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
+}
+
+/// Heap buffer that wipes itself on drop.
+struct WipeVec(Vec<u8>);
+
+impl Deref for WipeVec {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for WipeVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for WipeVec {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
+}
+
+fn validate_xts_sector_size(sector_size: u32) -> Result<(), CorsetError> {
+    if sector_size == 0 || sector_size % 16 != 0 {
+        return Err(CorsetError::UnsupportedSectorSize(sector_size));
+    }
+    Ok(())
+}
+
+fn validate_salt(salt: &[u8; 32]) -> Result<(), CorsetError> {
+    if salt.iter().all(|&b| b == 0) {
+        return Err(CorsetError::InvalidParameter("salt cannot be all zeros"));
+    }
+    Ok(())
+}
+
+/// Validates an IEEE 1619 / NIST SP 800-38E XTS-AES-256 512-bit master key.
+/// Rejects identical data/tweak halves (`K1 == K2`, which also rejects all-zero
+/// and constant-byte keys) as well as either half being all zeros.
+fn validate_master_key(key: &[u8; MASTER_KEY_BYTES]) -> Result<(), CorsetError> {
+    let (k1, k2) = key.split_at(32);
+    if k1 == k2 {
+        return Err(CorsetError::InvalidParameter(
+            "XTS master key halves must be distinct",
+        ));
+    }
+    if k1.iter().all(|&b| b == 0) || k2.iter().all(|&b| b == 0) {
+        return Err(CorsetError::InvalidParameter(
+            "XTS master key half cannot be all zeros",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates Argon2id cost parameters against `sex_crypt::cost` unlock bounds
+/// so formatting can never produce an un-unlockable header.
+fn validate_cost(cost: Cost) -> Result<(), CorsetError> {
+    if !(MIN_ARGON2_MEMORY_KIB..=MAX_ARGON2_MEMORY_KIB).contains(&cost.memory_kib)
+        || !(MIN_ARGON2_PASSES..=MAX_ARGON2_PASSES).contains(&cost.passes)
+        || !(MIN_ARGON2_LANES..=MAX_ARGON2_LANES).contains(&cost.lanes)
+        || cost.memory_kib < 8 * cost.lanes
+    {
+        return Err(CorsetError::InvalidParameter(
+            "Argon2id cost parameters out of supported bounds",
+        ));
+    }
+    Ok(())
+}
+
+/// Formats and enrolls a new BDSM encrypted volume header on `dev` using an
+/// explicit caller-supplied CSPRNG `master_key` and `salt`.
+///
+/// Writes the 4096-byte `sex-crypt` header at LBA 0 of the partition.
+pub fn format_encrypted_volume_with_key<D: BlockIo + ?Sized>(
+    dev: &mut D,
+    passphrase: &[u8],
+    salt: &[u8; 32],
+    master_key: &[u8; MASTER_KEY_BYTES],
+    cost: Option<Cost>,
+) -> Result<(), CorsetError> {
+    if passphrase.is_empty() {
+        return Err(CorsetError::InvalidParameter("passphrase cannot be empty"));
+    }
+    validate_salt(salt)?;
+    validate_master_key(master_key)?;
+
+    let sector_size = dev.sector_size();
+    validate_xts_sector_size(sector_size)?;
+    let header_sectors = (CRYPT_HEADER_BYTES as u64).div_ceil(sector_size as u64);
+    if dev.sector_count() <= header_sectors {
+        return Err(CorsetError::NoSpace(
+            "device too small to hold encrypted volume header and data",
+        ));
+    }
+
+    let cost = cost.unwrap_or(Cost::SMALL);
+    validate_cost(cost)?;
+
+    let header_bytes = WipeArray::new(sex_crypt::header(passphrase, salt, master_key, cost)?);
+
+    // Write 4096-byte header to LBA 0
+    dev.write_bytes_at(0, &header_bytes[..])?;
+    dev.flush()?;
+    Ok(())
+}
+
 /// Formats and enrolls a new BDSM encrypted volume header on `dev`.
 /// Writes the 4096-byte `sex-crypt` header at LBA 0 of the partition.
+///
+/// Because `corset-core` is `#![no_std]` with no platform CSPRNG, `master_key`
+/// MUST be supplied as `Some(&key)` generated from a cryptographic RNG (and
+/// `salt` must be fresh CSPRNG bytes). Passing `None` is rejected to prevent
+/// deterministic or low-entropy master keys.
 pub fn format_encrypted_volume<D: BlockIo + ?Sized>(
     dev: &mut D,
     passphrase: &[u8],
@@ -26,37 +186,11 @@ pub fn format_encrypted_volume<D: BlockIo + ?Sized>(
     if passphrase.is_empty() {
         return Err(CorsetError::InvalidParameter("passphrase cannot be empty"));
     }
-    let sector_size = dev.sector_size();
-    let header_sectors = (CRYPT_HEADER_BYTES as u64).div_ceil(sector_size as u64);
-    if dev.sector_count() <= header_sectors {
-        return Err(CorsetError::NoSpace("device too small to hold encrypted volume header and data"));
-    }
-
-    let default_cost = Cost::SMALL;
-    let cost = cost.unwrap_or(default_cost);
-
-    let master = match master_key {
-        Some(k) => *k,
-        None => {
-            // Generate deterministic key from passphrase and salt
-            let mut key = [0u8; MASTER_KEY_BYTES];
-            for (i, b) in key.iter_mut().enumerate() {
-                let p = passphrase.get(i % passphrase.len()).copied().unwrap_or(0);
-                let s = salt[i % 32];
-                *b = (i as u8).wrapping_mul(37) ^ p ^ s;
-            }
-            key
-        }
-    };
-
-    let mut header_bytes = sex_crypt::header(passphrase, salt, &master, cost)?;
-
-    // Write 4096-byte header to LBA 0
-    dev.write_bytes_at(0, &header_bytes)?;
-    dev.flush()?;
-    header_bytes.fill(0);
-
-    Ok(master)
+    let master = master_key.ok_or(CorsetError::InvalidParameter(
+        "master_key is required and must be supplied from a CSPRNG",
+    ))?;
+    format_encrypted_volume_with_key(dev, passphrase, salt, master, cost)?;
+    Ok(*master)
 }
 
 /// Unlocks an existing BDSM encrypted volume using `passphrase`.
@@ -65,14 +199,13 @@ pub fn unlock_encrypted_volume<'a, D: BlockIo + ?Sized>(
     dev: &'a mut D,
     passphrase: &[u8],
 ) -> Result<EncryptedBlockIo<'a, D>, CorsetError> {
-    let mut header_buf = [0u8; CRYPT_HEADER_BYTES];
-    dev.read_bytes_at(0, &mut header_buf)?;
+    validate_xts_sector_size(dev.sector_size())?;
+    let mut header_buf = WipeArray::<CRYPT_HEADER_BYTES>::zeroed();
+    dev.read_bytes_at(0, &mut header_buf[..])?;
 
-    let mut master_key = sex_crypt::unlock(&header_buf, passphrase)?;
-    header_buf.fill(0);
-    let res = EncryptedBlockIo::new(dev, &master_key);
-    master_key.fill(0);
-    res
+    let master_key = WipeArray::new(sex_crypt::unlock(&header_buf[..], passphrase)?);
+    drop(header_buf);
+    EncryptedBlockIo::new(dev, &master_key)
 }
 
 /// Changes the passphrase on an encrypted volume by rewrapping the master key in place.
@@ -82,22 +215,40 @@ pub fn rewrap_passphrase<D: BlockIo + ?Sized>(
     new_passphrase: &[u8],
     new_salt: &[u8; 32],
 ) -> Result<(), CorsetError> {
-    let mut header_buf = [0u8; CRYPT_HEADER_BYTES];
-    dev.read_bytes_at(0, &mut header_buf)?;
+    if new_passphrase.is_empty() {
+        return Err(CorsetError::InvalidParameter("new passphrase cannot be empty"));
+    }
+    validate_salt(new_salt)?;
+    validate_xts_sector_size(dev.sector_size())?;
 
-    let mut new_header = sex_crypt::rewrap(&header_buf, old_passphrase, new_passphrase, new_salt)?;
-    header_buf.fill(0);
-    dev.write_bytes_at(0, &new_header)?;
+    let mut header_buf = WipeArray::<CRYPT_HEADER_BYTES>::zeroed();
+    dev.read_bytes_at(0, &mut header_buf[..])?;
+
+    if &header_buf[..8] == sex_crypt::MAGIC && &header_buf[32..64] == new_salt {
+        return Err(CorsetError::InvalidParameter(
+            "new_salt must differ from existing header salt",
+        ));
+    }
+
+    let new_header = WipeArray::new(sex_crypt::rewrap(
+        &header_buf[..],
+        old_passphrase,
+        new_passphrase,
+        new_salt,
+    )?);
+    drop(header_buf);
+    dev.write_bytes_at(0, &new_header[..])?;
     dev.flush()?;
-    new_header.fill(0);
     Ok(())
 }
 
 /// Cryptographically erases the encrypted volume header by overwriting it with zeros.
 /// Guarantees that subsequent unlock attempts will fail with `CryptNotEncrypted`.
 pub fn erase_encrypted_header<D: BlockIo + ?Sized>(dev: &mut D) -> Result<(), CorsetError> {
-    let mut wipe_buf = [0u8; CRYPT_HEADER_BYTES];
-    wipe_buf.fill(0);
+    if dev.sector_size() == 0 {
+        return Err(CorsetError::UnsupportedSectorSize(0));
+    }
+    let wipe_buf = [0u8; CRYPT_HEADER_BYTES];
     dev.write_bytes_at(0, &wipe_buf)?;
     dev.flush()?;
     Ok(())
@@ -115,7 +266,9 @@ pub struct EncryptedBlockIo<'a, D: BlockIo + ?Sized> {
 
 impl<'a, D: BlockIo + ?Sized> EncryptedBlockIo<'a, D> {
     pub fn new(dev: &'a mut D, master_key: &[u8; MASTER_KEY_BYTES]) -> Result<Self, CorsetError> {
+        validate_master_key(master_key)?;
         let sector_size = dev.sector_size();
+        validate_xts_sector_size(sector_size)?;
         let header_sectors = (CRYPT_HEADER_BYTES as u64).div_ceil(sector_size as u64);
         let total = dev.sector_count();
         if total <= header_sectors {
@@ -254,8 +407,8 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for EncryptedBlockIo<'a, D> {
             }));
         }
 
-        // Buffer and encrypt each sector with XTS-AES-256
-        let mut encrypted = vec![0u8; buf.len()];
+        // Buffer and encrypt each sector with XTS-AES-256 (wiped on drop even on I/O error)
+        let mut encrypted = WipeVec(vec![0u8; buf.len()]);
         encrypted.copy_from_slice(buf);
         for (i, chunk) in encrypted.chunks_exact_mut(ss).enumerate() {
             let unit = lba.checked_add(i as u64).ok_or(CorsetError::Io(IoError {
@@ -267,7 +420,6 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for EncryptedBlockIo<'a, D> {
         }
 
         self.dev.write_sectors(physical_lba, &encrypted)?;
-        encrypted.fill(0);
 
         Ok(())
     }

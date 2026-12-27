@@ -66,6 +66,20 @@ pub fn compose_pixel(items: &[Item], bounds: &Rect, x: i32, y: i32, under: u32,
                     }
                 }
             }
+            Item::Scaled(sc) => {
+                if let Some((r, ox, oy)) = sc.placed(bounds) {
+                    if r.contains(x, y) {
+                        // Nearest source pixel under the destination pixel's
+                        // centre; the engine filters bilinearly, so checks
+                        // compare scaled items within a tolerance.
+                        let (du, dv) = sc.steps();
+                        let u = ((2 * (ox + x - r.x) as u64 + 1) * du / 2) >> 32;
+                        let v = ((2 * (oy + y - r.y) as u64 + 1) * dv / 2) >> 32;
+                        let s = read(sc.src.format, fetch(&sc.src, u as i32, v as i32));
+                        px = apply(px, s, sc.op, sc.alpha);
+                    }
+                }
+            }
         }
     }
     px

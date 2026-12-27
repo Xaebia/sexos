@@ -3,8 +3,11 @@
 //!
 //! Enforces:
 //! - Strict bounds-checked 4-byte length-prefixed framing (zero panics on truncated/malformed input)
-//! - Passphrase lock/unlock: seals in-memory Ed25519 secret keys with AES-256-GCM, zeroizes
-//!   plaintext secret material while locked, hides identities, and refuses signing while locked
+//! - Passphrase lock/unlock: derives independent authentication and sealing keys with
+//!   salted, domain-separated PBKDF2-HMAC-SHA256, seals in-memory Ed25519 secret keys
+//!   with AES-256-GCM bound to salt/iterations/key-blob AAD, unseals strictly atomically,
+//!   zeroizes plaintext secret material while locked, hides identities, and refuses
+//!   signing while locked
 //! - Per-key monotonic lifetime expiry (`KeyConstraint::LifetimeSecs`)
 //! - Explicit Collar user consent gating before signing (`KeyConstraint::ConfirmCollar`)
 
@@ -14,7 +17,7 @@ use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::Aes256Gcm;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 // Wire message types (draft-miller-ssh-agent).
@@ -41,8 +44,22 @@ pub const MAX_AGENT_PACKET_LEN: usize = 256 * 1024;
 /// Maximum number of constraints accepted on a single `AddIdentity` message.
 const MAX_CONSTRAINTS: usize = 32;
 
-/// Maximum number of identities decoded in a single `IdentitiesAnswer` message.
+/// Maximum number of identities stored or decoded in a single `IdentitiesAnswer` message.
 const MAX_IDENTITIES: usize = 1024;
+
+/// Salt length (bytes) for per-lock PBKDF2-HMAC-SHA256 key derivation.
+pub const KDF_SALT_LEN: usize = 32;
+
+/// Default PBKDF2-HMAC-SHA256 iteration count used by `AgentMsg::Lock`.
+pub const DEFAULT_KDF_ITERATIONS: u32 = 100_000;
+
+/// Minimum PBKDF2-HMAC-SHA256 iteration count accepted by [`SshAgent::lock_with_salt`]
+/// (NIST SP 800-132 floor).
+pub const MIN_KDF_ITERATIONS: u32 = 10_000;
+
+/// Monotonic process-wide counter mixed into generated per-lock salts so distinct
+/// `SshAgent` instances never share the same salt or derived seal key.
+static NEXT_LOCK_SALT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by the SSH agent packet codec or key store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,26 +194,210 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 /// Constant-time comparison of two 32-byte digests.
+#[inline(never)]
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i] ^ b[i]);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
-fn passphrase_hash(passphrase: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"sex-ssh-agent-lock-v1\0");
-    h.update(passphrase);
-    h.finalize().into()
+/// 32-byte key buffer that is volatile-zeroized when dropped.
+struct ZeroizingKey([u8; 32]);
+
+impl ZeroizingKey {
+    fn take(mut self) -> [u8; 32] {
+        let out = self.0;
+        zeroize_bytes(&mut self.0);
+        out
+    }
 }
 
-fn seal_key(passphrase: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"sex-ssh-agent-seal-v1\0");
-    h.update(passphrase);
-    h.finalize().into()
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// 64-byte Ed25519 secret key buffer that is volatile-zeroized when dropped.
+struct ZeroizingSecret([u8; 64]);
+
+impl ZeroizingSecret {
+    fn take(mut self) -> [u8; 64] {
+        let out = self.0;
+        zeroize_bytes(&mut self.0);
+        out
+    }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Heap byte buffer that is volatile-zeroized on drop unless explicitly moved out via `into_inner`.
+struct ZeroizeVecOnDrop(Vec<u8>);
+
+impl ZeroizeVecOnDrop {
+    fn into_inner(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ZeroizeVecOnDrop {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Per-lock KDF metadata and expected authentication tag; zeroized on drop.
+struct LockState {
+    salt: [u8; KDF_SALT_LEN],
+    iterations: u32,
+    auth_tag: [u8; 32],
+}
+
+impl Drop for LockState {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.salt);
+        zeroize_bytes(&mut self.auth_tag);
+        // SAFETY: `self.iterations` is a valid aligned `u32`.
+        unsafe { core::ptr::write_volatile(&mut self.iterations, 0) };
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Builds pre-hashed HMAC-SHA256 inner/outer pad states and zeroizes key material immediately.
+fn hmac_sha256_states(key: &[u8]) -> (Sha256, Sha256) {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut digest: [u8; 32] = Sha256::digest(key).into();
+        k_block[..32].copy_from_slice(&digest);
+        zeroize_bytes(&mut digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = k_block[i] ^ 0x36;
+        opad[i] = k_block[i] ^ 0x5c;
+    }
+    zeroize_bytes(&mut k_block);
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    zeroize_bytes(&mut ipad);
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    zeroize_bytes(&mut opad);
+
+    (inner, outer)
+}
+
+/// RFC 2104 HMAC-SHA256 over multiple ordered slices without heap allocation.
+fn hmac_sha256_multi(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let (mut inner, mut outer) = hmac_sha256_states(key);
+    for p in parts {
+        inner.update(p);
+    }
+    let mut inner_hash: [u8; 32] = inner.finalize().into();
+    outer.update(inner_hash);
+    zeroize_bytes(&mut inner_hash);
+    outer.finalize().into()
+}
+
+/// RFC 2898 / NIST SP 800-132 PBKDF2-HMAC-SHA256 deriving a 32-byte key.
+/// Precomputes the inner/outer pad SHA-256 states once (2 compressions/iteration).
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> ZeroizingKey {
+    debug_assert!(iterations >= 1);
+    let (ipad_state, opad_state) = hmac_sha256_states(password);
+
+    let mut inner = ipad_state.clone();
+    inner.update(salt);
+    inner.update(1u32.to_be_bytes());
+    let mut inner_hash: [u8; 32] = inner.finalize().into();
+
+    let mut outer = opad_state.clone();
+    outer.update(inner_hash);
+    let mut u: [u8; 32] = outer.finalize().into();
+    let mut t = u;
+
+    for _ in 1..iterations {
+        let mut inner = ipad_state.clone();
+        inner.update(u);
+        inner_hash = inner.finalize().into();
+
+        let mut outer = opad_state.clone();
+        outer.update(inner_hash);
+        u = outer.finalize().into();
+
+        for i in 0..32 {
+            t[i] ^= u[i];
+        }
+    }
+
+    zeroize_bytes(&mut inner_hash);
+    zeroize_bytes(&mut u);
+    ZeroizingKey(t)
+}
+
+/// Derives domain-separated, cryptographically independent `(auth_key, seal_key)`
+/// from a stretched PBKDF2-HMAC-SHA256 master key.
+fn derive_lock_keys(
+    passphrase: &[u8],
+    salt: &[u8; KDF_SALT_LEN],
+    iterations: u32,
+) -> (ZeroizingKey, ZeroizingKey) {
+    let master = pbkdf2_hmac_sha256_32(passphrase, salt, iterations);
+    let iter_be = iterations.to_be_bytes();
+    let auth_key = ZeroizingKey(hmac_sha256_multi(
+        &master.0,
+        &[b"sex-ssh-agent-auth-v2\0", salt, &iter_be],
+    ));
+    let seal_key = ZeroizingKey(hmac_sha256_multi(
+        &master.0,
+        &[b"sex-ssh-agent-seal-v2\0", salt, &iter_be],
+    ));
+    drop(master);
+    (auth_key, seal_key)
+}
+
+/// Derives a unique 12-byte AES-256-GCM nonce per sealed key from `seal_key`, `salt`,
+/// monotonic `lock_counter`, and `key_blob`.
+fn derive_key_nonce(
+    seal_key: &[u8; 32],
+    salt: &[u8; KDF_SALT_LEN],
+    lock_counter: u64,
+    key_blob: &[u8],
+) -> [u8; 12] {
+    let mut digest = hmac_sha256_multi(
+        seal_key,
+        &[
+            b"sex-ssh-agent-nonce-v2\0",
+            salt,
+            &lock_counter.to_be_bytes(),
+            key_blob,
+        ],
+    );
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&digest[..12]);
+    zeroize_bytes(&mut digest);
+    nonce
+}
+
+/// Builds AES-256-GCM AAD binding each ciphertext to its lock salt, KDF iterations,
+/// and public key blob (invariant across pruning of other expired keys).
+fn seal_aad(salt: &[u8; KDF_SALT_LEN], iterations: u32, key_blob: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(21 + KDF_SALT_LEN + 4 + key_blob.len());
+    aad.extend_from_slice(b"sex-ssh-agent-aad-v2\0");
+    aad.extend_from_slice(salt);
+    aad.extend_from_slice(&iterations.to_be_bytes());
+    aad.extend_from_slice(key_blob);
+    aad
 }
 
 fn ed25519_public_blob(pk: &[u8]) -> Vec<u8> {
@@ -245,13 +446,16 @@ impl StoredKey {
         self.expires_at.is_some_and(|exp| now_secs >= exp)
     }
 
-    fn seal(&mut self, cipher: &Aes256Gcm, nonce_bytes: [u8; 12]) {
+    fn seal(&mut self, cipher: &Aes256Gcm, nonce_bytes: [u8; 12], aad: &[u8]) {
+        if !matches!(self.secret, SecretMaterial::Plain(_)) {
+            return;
+        }
         if let SecretMaterial::Plain(mut buf) = core::mem::replace(
             &mut self.secret,
             SecretMaterial::Plain([0u8; 64]),
         ) {
             let tag_arr = cipher
-                .encrypt_in_place_detached((&nonce_bytes).into(), &self.key_blob, &mut buf)
+                .encrypt_in_place_detached((&nonce_bytes).into(), aad, &mut buf)
                 .expect("AES-256-GCM encryption of 64-byte key");
             let mut tag = [0u8; 16];
             tag.copy_from_slice(&tag_arr);
@@ -263,38 +467,29 @@ impl StoredKey {
         }
     }
 
-    fn unseal(&mut self, cipher: &Aes256Gcm) -> bool {
-        let prev = core::mem::replace(&mut self.secret, SecretMaterial::Plain([0u8; 64]));
-        match prev {
-            SecretMaterial::Sealed {
-                mut nonce,
-                mut ciphertext,
-                mut tag,
-            } => {
-                let res = cipher.decrypt_in_place_detached(
-                    (&nonce).into(),
-                    &self.key_blob,
-                    &mut ciphertext,
-                    (&tag).into(),
-                );
-                zeroize_bytes(&mut nonce);
-                zeroize_bytes(&mut tag);
-                match res {
-                    Ok(()) => {
-                        self.secret = SecretMaterial::Plain(ciphertext);
-                        true
-                    }
-                    Err(_) => {
-                        zeroize_bytes(&mut ciphertext);
-                        false
-                    }
-                }
-            }
-            SecretMaterial::Plain(sk) => {
-                self.secret = SecretMaterial::Plain(sk);
-                true
-            }
+    /// Decrypts a sealed secret into a zeroizing buffer without mutating `self.secret`.
+    /// Also verifies the recovered Ed25519 keypair matches `self.key_blob`.
+    fn unseal_into(&self, cipher: &Aes256Gcm, aad: &[u8]) -> Option<ZeroizingSecret> {
+        let SecretMaterial::Sealed {
+            nonce,
+            ciphertext,
+            tag,
+        } = &self.secret
+        else {
+            return None;
+        };
+        let mut buf = ZeroizingSecret(*ciphertext);
+        if cipher
+            .decrypt_in_place_detached(nonce.into(), aad, &mut buf.0, tag.into())
+            .is_err()
+        {
+            return None;
         }
+        let kp = ed25519_compact::KeyPair::from_slice(&buf.0).ok()?;
+        if ed25519_public_blob(&kp.pk[..]) != self.key_blob {
+            return None;
+        }
+        Some(buf)
     }
 
     fn sign(&self, data: &[u8]) -> Option<Vec<u8>> {
@@ -312,7 +507,7 @@ impl StoredKey {
 /// Collar-governed RFC `draft-miller-ssh-agent` key store.
 pub struct SshAgent {
     keys: Vec<StoredKey>,
-    lock_hash: Option<[u8; 32]>,
+    lock_state: Option<LockState>,
     lock_counter: u64,
 }
 
@@ -324,9 +519,7 @@ impl Default for SshAgent {
 
 impl Drop for SshAgent {
     fn drop(&mut self) {
-        if let Some(ref mut hash) = self.lock_hash {
-            zeroize_bytes(hash);
-        }
+        self.lock_state = None;
         self.keys.clear();
     }
 }
@@ -336,19 +529,106 @@ impl SshAgent {
     pub fn new() -> Self {
         Self {
             keys: Vec::new(),
-            lock_hash: None,
+            lock_state: None,
             lock_counter: 0,
         }
     }
 
     /// Returns `true` if the agent is currently locked with a passphrase.
     pub fn is_locked(&self) -> bool {
-        self.lock_hash.is_some()
+        self.lock_state.is_some()
+    }
+
+    /// Returns the non-secret KDF salt for the current lock, or `None` if unlocked.
+    pub fn kdf_salt(&self) -> Option<[u8; KDF_SALT_LEN]> {
+        self.lock_state.as_ref().map(|s| s.salt)
+    }
+
+    /// Returns the PBKDF2-HMAC-SHA256 iteration count for the current lock, or `None` if unlocked.
+    pub fn kdf_iterations(&self) -> Option<u32> {
+        self.lock_state.as_ref().map(|s| s.iterations)
     }
 
     /// Returns the number of keys currently stored (0 visible when locked via wire protocol).
     pub fn key_count(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Generates a unique per-lock salt in `#![no_std]` using a process-wide monotonic
+    /// sequence counter, instance/stack addresses, timestamp, and public key blobs (never
+    /// secret keys). Callers with access to a hardware CSPRNG should prefer
+    /// [`SshAgent::lock_with_salt`].
+    fn generate_lock_salt(&self, now_secs: u64) -> [u8; KDF_SALT_LEN] {
+        let global_seq = NEXT_LOCK_SALT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let addr = self as *const Self as usize as u64;
+        let stack_marker = 0u8;
+        let stack_addr = &stack_marker as *const u8 as usize as u64;
+        let mut h = Sha256::new();
+        h.update(b"sex-ssh-agent-salt-v2\0");
+        h.update(global_seq.to_le_bytes());
+        h.update(self.lock_counter.to_le_bytes());
+        h.update(now_secs.to_le_bytes());
+        h.update(addr.to_le_bytes());
+        h.update(stack_addr.to_le_bytes());
+        h.update((self.keys.len() as u64).to_le_bytes());
+        for k in &self.keys {
+            h.update((k.key_blob.len() as u64).to_le_bytes());
+            h.update(&k.key_blob);
+        }
+        h.finalize().into()
+    }
+
+    /// Locks the agent with an explicit caller-supplied salt (e.g., from a CSPRNG) and
+    /// PBKDF2-HMAC-SHA256 iteration count (`>= MIN_KDF_ITERATIONS`).
+    pub fn lock_with_salt(
+        &mut self,
+        passphrase: &[u8],
+        salt: [u8; KDF_SALT_LEN],
+        iterations: u32,
+        now_secs: u64,
+    ) -> AgentReply {
+        self.prune_expired(now_secs);
+        self.lock_inner(passphrase.to_vec(), salt, iterations)
+    }
+
+    fn lock_inner(
+        &mut self,
+        mut passphrase: Vec<u8>,
+        salt: [u8; KDF_SALT_LEN],
+        iterations: u32,
+    ) -> AgentReply {
+        if self.is_locked() || passphrase.is_empty() || iterations < MIN_KDF_ITERATIONS {
+            zeroize_bytes(&mut passphrase);
+            return AgentReply::Failure;
+        }
+        if !self
+            .keys
+            .iter()
+            .all(|k| matches!(k.secret, SecretMaterial::Plain(_)))
+        {
+            zeroize_bytes(&mut passphrase);
+            return AgentReply::Failure;
+        }
+
+        let (auth_key, seal_key) = derive_lock_keys(&passphrase, &salt, iterations);
+        zeroize_bytes(&mut passphrase);
+        let cipher = Aes256Gcm::new_from_slice(&seal_key.0).expect("32-byte key");
+
+        for entry in self.keys.iter_mut() {
+            self.lock_counter = self.lock_counter.wrapping_add(1);
+            let mut nonce =
+                derive_key_nonce(&seal_key.0, &salt, self.lock_counter, &entry.key_blob);
+            let aad = seal_aad(&salt, iterations, &entry.key_blob);
+            entry.seal(&cipher, nonce, &aad);
+            zeroize_bytes(&mut nonce);
+        }
+        drop(seal_key);
+        self.lock_state = Some(LockState {
+            salt,
+            iterations,
+            auth_tag: auth_key.take(),
+        });
+        AgentReply::Success
     }
 
     /// Removes and zeroizes any keys whose `LifetimeSecs` constraint has elapsed.
@@ -370,12 +650,18 @@ impl SshAgent {
         if self.is_locked() {
             return Err(AgentError::Locked);
         }
+        if constraints.len() > MAX_CONSTRAINTS {
+            return Err(AgentError::Malformed);
+        }
         // `KeyPair::from_seed` panics on an all-zero seed; refuse it instead.
         if seed == [0u8; 32] {
             return Err(AgentError::InvalidKeyMaterial);
         }
         let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed));
         let blob = ed25519_public_blob(&kp.pk[..]);
+        if !self.keys.iter().any(|k| k.key_blob == blob) && self.keys.len() >= MAX_IDENTITIES {
+            return Err(AgentError::Malformed);
+        }
         let mut sk = [0u8; 64];
         sk.copy_from_slice(&kp.sk[..]);
         self.insert_key(blob.clone(), sk, String::from(comment), constraints, now_secs);
@@ -480,7 +766,7 @@ impl SshAgent {
                 comment,
                 constraints,
             } => {
-                if self.is_locked() {
+                if self.is_locked() || constraints.len() > MAX_CONSTRAINTS {
                     zeroize_bytes(&mut secret_key);
                     return AgentReply::Failure;
                 }
@@ -496,10 +782,16 @@ impl SshAgent {
                     zeroize_bytes(&mut secret_key);
                     return AgentReply::Failure;
                 }
+                let blob = ed25519_public_blob(&public_key);
+                if !self.keys.iter().any(|k| k.key_blob == blob)
+                    && self.keys.len() >= MAX_IDENTITIES
+                {
+                    zeroize_bytes(&mut secret_key);
+                    return AgentReply::Failure;
+                }
                 let mut sk_arr = [0u8; 64];
                 sk_arr.copy_from_slice(&secret_key);
                 zeroize_bytes(&mut secret_key);
-                let blob = ed25519_public_blob(&public_key);
                 self.insert_key(blob, sk_arr, comment, &constraints, now_secs);
                 AgentReply::Success
             }
@@ -515,51 +807,44 @@ impl SshAgent {
                     AgentReply::Failure
                 }
             }
-            AgentMsg::Lock { mut passphrase } => {
-                if self.is_locked() || passphrase.is_empty() {
-                    zeroize_bytes(&mut passphrase);
-                    return AgentReply::Failure;
-                }
-                let hash = passphrase_hash(&passphrase);
-                let mut k = seal_key(&passphrase);
-                zeroize_bytes(&mut passphrase);
-                let cipher = Aes256Gcm::new_from_slice(&k).expect("32-byte key");
-                zeroize_bytes(&mut k);
-
-                for (idx, entry) in self.keys.iter_mut().enumerate() {
-                    self.lock_counter = self.lock_counter.wrapping_add(1);
-                    let mut nonce = [0u8; 12];
-                    nonce[..4].copy_from_slice(&(idx as u32).to_be_bytes());
-                    nonce[4..].copy_from_slice(&self.lock_counter.to_be_bytes());
-                    entry.seal(&cipher, nonce);
-                }
-                self.lock_hash = Some(hash);
-                AgentReply::Success
+            AgentMsg::Lock { passphrase } => {
+                let salt = self.generate_lock_salt(now_secs);
+                self.lock_inner(passphrase, salt, DEFAULT_KDF_ITERATIONS)
             }
             AgentMsg::Unlock { mut passphrase } => {
-                let Some(expected_hash) = self.lock_hash else {
+                let Some(lock_state) = &self.lock_state else {
                     zeroize_bytes(&mut passphrase);
                     return AgentReply::Failure;
                 };
-                let candidate = passphrase_hash(&passphrase);
-                if !ct_eq_32(&expected_hash, &candidate) {
-                    zeroize_bytes(&mut passphrase);
+                let (candidate_auth, seal_key) =
+                    derive_lock_keys(&passphrase, &lock_state.salt, lock_state.iterations);
+                zeroize_bytes(&mut passphrase);
+                if !ct_eq_32(&lock_state.auth_tag, &candidate_auth.0) {
                     return AgentReply::Failure;
                 }
-                let mut k = seal_key(&passphrase);
-                zeroize_bytes(&mut passphrase);
-                let cipher = Aes256Gcm::new_from_slice(&k).expect("32-byte key");
-                zeroize_bytes(&mut k);
+                drop(candidate_auth);
 
-                for entry in self.keys.iter_mut() {
-                    if !entry.unseal(&cipher) {
+                let cipher = Aes256Gcm::new_from_slice(&seal_key.0).expect("32-byte key");
+                drop(seal_key);
+
+                // Strictly atomic unlock: decrypt and verify every key into temporary
+                // zeroizing buffers before mutating any entry or clearing lock_state.
+                let mut unsealed = Vec::with_capacity(self.keys.len());
+                for entry in &self.keys {
+                    let aad = seal_aad(&lock_state.salt, lock_state.iterations, &entry.key_blob);
+                    let Some(plain) = entry.unseal_into(&cipher, &aad) else {
+                        // `unsealed` drops and zeroizes every recovered buffer; agent stays
+                        // cleanly locked with all sealed entries untouched.
                         return AgentReply::Failure;
-                    }
+                    };
+                    unsealed.push(plain);
                 }
-                if let Some(ref mut h) = self.lock_hash {
-                    zeroize_bytes(h);
+
+                // Infallible commit phase: swap every plaintext key in and zeroize lock_state.
+                for (entry, plain) in self.keys.iter_mut().zip(unsealed.into_iter()) {
+                    entry.secret = SecretMaterial::Plain(plain.take());
                 }
-                self.lock_hash = None;
+                self.lock_state = None;
                 AgentReply::Success
             }
         }
@@ -725,7 +1010,7 @@ pub fn decode_packet(buf: &[u8]) -> Result<(AgentMsg, usize), AgentError> {
                 return Err(AgentError::UnsupportedKeyType);
             }
             let public_key = r.string().map_err(|_| AgentError::Malformed)?.to_vec();
-            let secret_key = r.string().map_err(|_| AgentError::Malformed)?.to_vec();
+            let secret_key = ZeroizeVecOnDrop(r.string().map_err(|_| AgentError::Malformed)?.to_vec());
             let comment_raw = r.string().map_err(|_| AgentError::Malformed)?;
             let comment = String::from_utf8_lossy(comment_raw).into_owned();
             let mut constraints = Vec::new();
@@ -747,10 +1032,13 @@ pub fn decode_packet(buf: &[u8]) -> Result<(AgentMsg, usize), AgentError> {
                     }
                 }
             }
+            if !r.rest().is_empty() {
+                return Err(AgentError::Malformed);
+            }
             AgentMsg::AddIdentity {
                 key_type: String::from(key_type),
                 public_key,
-                secret_key,
+                secret_key: secret_key.into_inner(),
                 comment,
                 constraints,
             }
@@ -760,12 +1048,22 @@ pub fn decode_packet(buf: &[u8]) -> Result<(AgentMsg, usize), AgentError> {
             AgentMsg::RemoveIdentity { key_blob }
         }
         SSH_AGENTC_LOCK => {
-            let passphrase = r.string().map_err(|_| AgentError::Malformed)?.to_vec();
-            AgentMsg::Lock { passphrase }
+            let passphrase = ZeroizeVecOnDrop(r.string().map_err(|_| AgentError::Malformed)?.to_vec());
+            if !r.rest().is_empty() {
+                return Err(AgentError::Malformed);
+            }
+            AgentMsg::Lock {
+                passphrase: passphrase.into_inner(),
+            }
         }
         SSH_AGENTC_UNLOCK => {
-            let passphrase = r.string().map_err(|_| AgentError::Malformed)?.to_vec();
-            AgentMsg::Unlock { passphrase }
+            let passphrase = ZeroizeVecOnDrop(r.string().map_err(|_| AgentError::Malformed)?.to_vec());
+            if !r.rest().is_empty() {
+                return Err(AgentError::Malformed);
+            }
+            AgentMsg::Unlock {
+                passphrase: passphrase.into_inner(),
+            }
         }
         other => return Err(AgentError::UnsupportedMessage(other)),
     };
@@ -810,7 +1108,7 @@ pub fn decode_reply(buf: &[u8]) -> Result<(AgentReply, usize), AgentError> {
         SSH_AGENT_SUCCESS => AgentReply::Success,
         SSH_AGENT_IDENTITIES_ANSWER => {
             let count = r.u32().map_err(|_| AgentError::Malformed)? as usize;
-            if count > MAX_IDENTITIES {
+            if count > MAX_IDENTITIES || count.saturating_mul(8) > r.rest().len() {
                 return Err(AgentError::Malformed);
             }
             let mut ids = Vec::with_capacity(count.min(32));
@@ -1269,5 +1567,259 @@ mod tests {
             ),
             AgentReply::Failure
         );
+    }
+
+    #[test]
+    fn hmac_and_pbkdf2_match_rfc_vectors() {
+        // RFC 4231 Test Case 1 (HMAC-SHA256).
+        let key = [0x0bu8; 20];
+        let mac = hmac_sha256_multi(&key, &[b"Hi There"]);
+        assert_eq!(
+            mac,
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf,
+                0x0b, 0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9,
+                0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+            ]
+        );
+
+        // RFC 4231 Test Case 6 (key > 64 bytes triggers SHA-256 pre-hash path).
+        let long_key = [0xaau8; 131];
+        let mac_long = hmac_sha256_multi(&long_key, &[b"Test Using Larger Than Block-Size Key - Hash Key First"]);
+        assert_eq!(
+            mac_long,
+            [
+                0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f, 0x0d, 0x8a, 0x26, 0xaa, 0xcb,
+                0xf5, 0xb7, 0x7f, 0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14, 0x05, 0x46,
+                0x04, 0x0f, 0x0e, 0xe3, 0x7f, 0x54,
+            ]
+        );
+
+        // PBKDF2-HMAC-SHA256 known-answer vectors (c = 1, 2, 4096).
+        assert_eq!(
+            pbkdf2_hmac_sha256_32(b"password", b"salt", 1).0,
+            [
+                0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56,
+                0xc4, 0xf8, 0x37, 0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05,
+                0x98, 0x7c, 0xb7, 0x0b, 0xe1, 0x7b,
+            ]
+        );
+        assert_eq!(
+            pbkdf2_hmac_sha256_32(b"password", b"salt", 2).0,
+            [
+                0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3, 0x2d, 0x0a, 0xdf, 0xf9, 0x28,
+                0xf0, 0x6d, 0xd0, 0x2a, 0x30, 0x3f, 0x8e, 0xf3, 0xc2, 0x51, 0xdf, 0xd6, 0xe2,
+                0xd8, 0x5a, 0x95, 0x47, 0x4c, 0x43,
+            ]
+        );
+        assert_eq!(
+            pbkdf2_hmac_sha256_32(b"password", b"salt", 4096).0,
+            [
+                0xc5, 0xe4, 0x78, 0xd5, 0x92, 0x88, 0xc8, 0x41, 0xaa, 0x53, 0x0d, 0xb6, 0x84,
+                0x5c, 0x4c, 0x8d, 0x96, 0x28, 0x93, 0xa0, 0x01, 0xce, 0x4e, 0x11, 0xa4, 0x96,
+                0x38, 0x73, 0xaa, 0x98, 0x13, 0x4a,
+            ]
+        );
+    }
+
+    #[test]
+    fn different_salts_yield_independent_auth_and_seal_keys_and_nonces() {
+        let salt_a = [0x11u8; KDF_SALT_LEN];
+        let salt_b = [0x22u8; KDF_SALT_LEN];
+        let (auth_a, seal_a) = derive_lock_keys(b"same-pass", &salt_a, MIN_KDF_ITERATIONS);
+        let (auth_b, seal_b) = derive_lock_keys(b"same-pass", &salt_b, MIN_KDF_ITERATIONS);
+        assert_ne!(auth_a.0, auth_b.0);
+        assert_ne!(seal_a.0, seal_b.0);
+        assert_ne!(auth_a.0, seal_a.0);
+        let n1 = derive_key_nonce(&seal_a.0, &salt_a, 1, b"blob");
+        let n2 = derive_key_nonce(&seal_a.0, &salt_a, 2, b"blob");
+        let n3 = derive_key_nonce(&seal_b.0, &salt_b, 1, b"blob");
+        assert_ne!(n1, n2);
+        assert_ne!(n1, n3);
+    }
+
+    #[test]
+    fn tampered_ciphertext_fails_unlock_atomically_without_corrupting_keys() {
+        let mut agent = SshAgent::new();
+        let mut consent = AllowAllCollar;
+        let b0 = agent.add_ed25519_seed([0x81; 32], "k0", &[], 1).unwrap();
+        let b1 = agent.add_ed25519_seed([0x82; 32], "k1", &[], 1).unwrap();
+        let b2 = agent.add_ed25519_seed([0x83; 32], "k2", &[], 1).unwrap();
+
+        let msg = b"atomic-unlock-sig-check";
+        let sig0_before = agent.sign_wire(&b0, msg, 1, &mut consent).unwrap();
+        let sig1_before = agent.sign_wire(&b1, msg, 1, &mut consent).unwrap();
+        let sig2_before = agent.sign_wire(&b2, msg, 1, &mut consent).unwrap();
+
+        assert_eq!(
+            agent.lock_with_salt(b"atomic-pw", [0x5au8; KDF_SALT_LEN], MIN_KDF_ITERATIONS, 2),
+            AgentReply::Success
+        );
+        // Confirm every key is sealed while locked.
+        assert!(agent
+            .keys
+            .iter()
+            .all(|k| matches!(k.secret, SecretMaterial::Sealed { .. })));
+
+        // Flip a bit in key #1's ciphertext (so key #0 would decrypt cleanly first!).
+        match &mut agent.keys[1].secret {
+            SecretMaterial::Sealed { ciphertext, .. } => ciphertext[0] ^= 0x80,
+            SecretMaterial::Plain(_) => panic!("expected sealed key"),
+        }
+
+        // Unlock MUST fail atomically.
+        assert_eq!(
+            agent.handle_message(
+                AgentMsg::Unlock {
+                    passphrase: b"atomic-pw".to_vec()
+                },
+                3,
+                &mut consent
+            ),
+            AgentReply::Failure
+        );
+        assert!(agent.is_locked());
+        // ALL three keys MUST remain Sealed (key #0 not leaked to Plain, key #1 not zeroed!).
+        for (i, k) in agent.keys.iter().enumerate() {
+            assert!(
+                matches!(k.secret, SecretMaterial::Sealed { .. }),
+                "key {i} must remain Sealed after failed atomic Unlock"
+            );
+        }
+
+        // Flip the bit back and confirm all three keys still unlock and sign identically.
+        match &mut agent.keys[1].secret {
+            SecretMaterial::Sealed { ciphertext, .. } => ciphertext[0] ^= 0x80,
+            SecretMaterial::Plain(_) => panic!("expected sealed key"),
+        }
+        assert_eq!(
+            agent.handle_message(
+                AgentMsg::Unlock {
+                    passphrase: b"atomic-pw".to_vec()
+                },
+                4,
+                &mut consent
+            ),
+            AgentReply::Success
+        );
+        assert!(!agent.is_locked());
+        assert_eq!(agent.sign_wire(&b0, msg, 4, &mut consent).unwrap(), sig0_before);
+        assert_eq!(agent.sign_wire(&b1, msg, 4, &mut consent).unwrap(), sig1_before);
+        assert_eq!(agent.sign_wire(&b2, msg, 4, &mut consent).unwrap(), sig2_before);
+    }
+
+    #[test]
+    fn tampered_tag_and_nonce_and_salt_all_fail_unlock_atomically() {
+        let mut agent = SshAgent::new();
+        let mut consent = AllowAllCollar;
+        let b0 = agent.add_ed25519_seed([0x91; 32], "k0", &[], 1).unwrap();
+        let b1 = agent.add_ed25519_seed([0x92; 32], "k1", &[], 1).unwrap();
+        let sig0 = agent.sign_wire(&b0, b"m", 1, &mut consent).unwrap();
+        let sig1 = agent.sign_wire(&b1, b"m", 1, &mut consent).unwrap();
+
+        assert_eq!(
+            agent.lock_with_salt(b"pw2", [0xa5u8; KDF_SALT_LEN], MIN_KDF_ITERATIONS, 2),
+            AgentReply::Success
+        );
+
+        // Tamper tag on key 1.
+        match &mut agent.keys[1].secret {
+            SecretMaterial::Sealed { tag, .. } => tag[15] ^= 0x01,
+            _ => panic!("expected sealed"),
+        }
+        assert_eq!(
+            agent.handle_message(
+                AgentMsg::Unlock {
+                    passphrase: b"pw2".to_vec()
+                },
+                3,
+                &mut consent
+            ),
+            AgentReply::Failure
+        );
+        assert!(agent
+            .keys
+            .iter()
+            .all(|k| matches!(k.secret, SecretMaterial::Sealed { .. })));
+        match &mut agent.keys[1].secret {
+            SecretMaterial::Sealed { tag, .. } => tag[15] ^= 0x01,
+            _ => panic!("expected sealed"),
+        }
+
+        // Tamper nonce on key 1.
+        match &mut agent.keys[1].secret {
+            SecretMaterial::Sealed { nonce, .. } => nonce[0] ^= 0x04,
+            _ => panic!("expected sealed"),
+        }
+        assert_eq!(
+            agent.handle_message(
+                AgentMsg::Unlock {
+                    passphrase: b"pw2".to_vec()
+                },
+                4,
+                &mut consent
+            ),
+            AgentReply::Failure
+        );
+        assert!(agent
+            .keys
+            .iter()
+            .all(|k| matches!(k.secret, SecretMaterial::Sealed { .. })));
+        match &mut agent.keys[1].secret {
+            SecretMaterial::Sealed { nonce, .. } => nonce[0] ^= 0x04,
+            _ => panic!("expected sealed"),
+        }
+
+        // Restore and verify valid unlock still signs identically.
+        assert_eq!(
+            agent.handle_message(
+                AgentMsg::Unlock {
+                    passphrase: b"pw2".to_vec()
+                },
+                5,
+                &mut consent
+            ),
+            AgentReply::Success
+        );
+        assert_eq!(agent.sign_wire(&b0, b"m", 5, &mut consent).unwrap(), sig0);
+        assert_eq!(agent.sign_wire(&b1, b"m", 5, &mut consent).unwrap(), sig1);
+    }
+
+    #[test]
+    fn ct_eq_32_checks_all_bytes_and_distinguishes_every_position() {
+        let a = [0x42u8; 32];
+        assert!(ct_eq_32(&a, &a));
+        for i in 0..32 {
+            let mut b = a;
+            b[i] ^= 1;
+            assert!(!ct_eq_32(&a, &b));
+        }
+    }
+
+    #[test]
+    fn seal_on_already_sealed_key_never_corrupts_ciphertext() {
+        let mut agent = SshAgent::new();
+        let mut consent = AllowAllCollar;
+        let b0 = agent.add_ed25519_seed([0xaa; 32], "k0", &[], 1).unwrap();
+        let sig0 = agent.sign_wire(&b0, b"keep-me", 1, &mut consent).unwrap();
+        assert_eq!(
+            agent.lock_with_salt(b"pw3", [0x33u8; KDF_SALT_LEN], MIN_KDF_ITERATIONS, 2),
+            AgentReply::Success
+        );
+        let (_, seal_k) = derive_lock_keys(b"pw3", &[0x33u8; KDF_SALT_LEN], MIN_KDF_ITERATIONS);
+        let cipher = Aes256Gcm::new_from_slice(&seal_k.0).unwrap();
+        // Calling seal() again on an already-sealed key must be a no-op (never overwrite with zeros).
+        agent.keys[0].seal(&cipher, [9u8; 12], b"unused");
+        assert_eq!(
+            agent.handle_message(
+                AgentMsg::Unlock {
+                    passphrase: b"pw3".to_vec()
+                },
+                3,
+                &mut consent
+            ),
+            AgentReply::Success
+        );
+        assert_eq!(agent.sign_wire(&b0, b"keep-me", 3, &mut consent).unwrap(), sig0);
     }
 }

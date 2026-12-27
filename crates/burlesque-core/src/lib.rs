@@ -21,6 +21,7 @@ pub mod command;
 pub mod cow_journal;
 pub mod deck;
 pub mod elements;
+mod glyph_cache;
 pub mod hash;
 pub mod keynote;
 pub mod layout;

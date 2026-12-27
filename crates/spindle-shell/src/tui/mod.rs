@@ -5,7 +5,13 @@
 
 pub mod bars;
 pub mod btop;
+pub mod captop;
+pub mod hexview;
+pub mod matrix;
+pub mod tableview;
+pub mod weathr;
 pub mod widgets;
+pub mod x9explore;
 pub mod yazi;
 
 use alloc::string::String;
@@ -13,6 +19,12 @@ use crate::host::Host;
 
 pub use bars::{BarsApp, BarsMode};
 pub use btop::BtopApp;
+pub use captop::CaptopApp;
+pub use hexview::HexViewApp;
+pub use matrix::MatrixApp;
+pub use tableview::TableViewApp;
+pub use weathr::WeathrApp;
+pub use x9explore::X9ExploreApp;
 pub use yazi::YaziApp;
 
 /// Normalized key events understood by interactive TUI views.
@@ -67,6 +79,12 @@ pub enum ActiveTui {
     Bars(BarsApp),
     Btop(BtopApp),
     Yazi(YaziApp),
+    Captop(CaptopApp),
+    X9Explore(X9ExploreApp),
+    HexView(HexViewApp),
+    TableView(TableViewApp),
+    Matrix(MatrixApp),
+    Weathr(WeathrApp),
 }
 
 impl ActiveTui {
@@ -75,6 +93,12 @@ impl ActiveTui {
             ActiveTui::Bars(b) => b.name(),
             ActiveTui::Btop(_) => "btop",
             ActiveTui::Yazi(_) => "yazi",
+            ActiveTui::Captop(_) => "captop",
+            ActiveTui::X9Explore(_) => "x9-i",
+            ActiveTui::HexView(_) => "hex",
+            ActiveTui::TableView(_) => "tableview",
+            ActiveTui::Matrix(_) => "matrix",
+            ActiveTui::Weathr(_) => "weathr",
         }
     }
 
@@ -87,6 +111,12 @@ impl ActiveTui {
             ActiveTui::Bars(b) => b.init(cols, now_ms),
             ActiveTui::Btop(b) => b.init(host, cols, rows, now_ms),
             ActiveTui::Yazi(y) => y.init(cols, rows),
+            ActiveTui::Captop(c) => c.init(host, cols, rows, now_ms),
+            ActiveTui::X9Explore(x) => x.init(cols, rows),
+            ActiveTui::HexView(h) => h.init(cols, rows),
+            ActiveTui::TableView(t) => t.init(cols, rows),
+            ActiveTui::Matrix(m) => m.init(cols, rows, now_ms),
+            ActiveTui::Weathr(w) => w.init(cols, rows, now_ms),
         }
     }
 
@@ -95,6 +125,10 @@ impl ActiveTui {
             ActiveTui::Bars(b) => b.tick(cols, now_ms),
             ActiveTui::Btop(b) => b.tick(host, cols, rows, now_ms),
             ActiveTui::Yazi(y) => y.tick(cols, rows, now_ms),
+            ActiveTui::Captop(c) => c.tick(host, cols, rows, now_ms),
+            ActiveTui::Matrix(m) => m.tick(cols, rows, now_ms),
+            ActiveTui::Weathr(w) => w.tick(cols, rows, now_ms),
+            ActiveTui::X9Explore(_) | ActiveTui::HexView(_) | ActiveTui::TableView(_) => TuiOutput::none(),
         }
     }
 
@@ -103,6 +137,12 @@ impl ActiveTui {
             ActiveTui::Bars(b) => b.key(key, cols),
             ActiveTui::Btop(b) => b.key(key, host, cols, rows, now_ms),
             ActiveTui::Yazi(y) => y.key(key, host, cols, rows),
+            ActiveTui::Captop(c) => c.key(key, host, cols, rows, now_ms),
+            ActiveTui::X9Explore(x) => x.key(key, host, cols, rows),
+            ActiveTui::HexView(h) => h.key(key, cols, rows),
+            ActiveTui::TableView(t) => t.key(key, cols, rows),
+            ActiveTui::Matrix(m) => m.key(key, cols, rows),
+            ActiveTui::Weathr(w) => w.key(key, cols, rows),
         }
     }
 
@@ -111,6 +151,12 @@ impl ActiveTui {
             ActiveTui::Bars(b) => b.redraw(cols),
             ActiveTui::Btop(b) => TuiOutput::frame(b.render(host, cols, rows, now_ms)),
             ActiveTui::Yazi(y) => TuiOutput::frame(y.render(cols, rows)),
+            ActiveTui::Captop(c) => TuiOutput::frame(c.render(host, cols, rows, now_ms)),
+            ActiveTui::X9Explore(x) => TuiOutput::frame(x.render(cols, rows)),
+            ActiveTui::HexView(h) => TuiOutput::frame(h.render(cols, rows)),
+            ActiveTui::TableView(t) => TuiOutput::frame(t.render(cols, rows)),
+            ActiveTui::Matrix(m) => TuiOutput::frame(m.render(cols, rows)),
+            ActiveTui::Weathr(w) => TuiOutput::frame(w.render(cols, rows)),
         }
     }
 }

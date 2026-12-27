@@ -300,9 +300,18 @@ impl Ui {
                 Some(Nav::Enter) if multiline => { e.insert("\n"); }
                 Some(Nav::Enter) => submit = true,
                 Some(Nav::Space) if !k.control => { e.insert(" "); }
+                Some(Nav::Escape) if !f.ime.preedit.is_empty() => {
+                    self.clear_field_ime(id);
+                    return true;
+                }
                 Some(_) => return false,
                 None => match k.insert() {
-                    Some(c) => { let mut b = [0u8; 4]; e.insert(c.encode_utf8(&mut b)); }
+                    Some(c) => {
+                        let mut b = [0u8; 4];
+                        e.insert(c.encode_utf8(&mut b));
+                        e.clear_ime_preedit();
+                        f.ime = Default::default();
+                    }
                     None => return false,
                 },
             }

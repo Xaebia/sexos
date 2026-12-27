@@ -19,7 +19,7 @@
 //! same cell runs in the CI harness (tests/kvm.rs). EAX says what the call is.
 use alloc::vec::Vec;
 use drag_vmm::memory::Ram;
-use sex_pdx::vm::{Segment, State};
+use sex_pdx::vm::{Segment, State, SyscallMsrs};
 
 pub const PAGE: u64 = 4096;
 
@@ -40,6 +40,12 @@ pub const CALL_RETURN: u32 = 0x7F00_0002;
 pub const CALLBACK: u32 = 0x7D00_0000;
 /// EAX of the NT system call dispatcher thunk (the call number is in R11).
 pub const SYSCALL: u32 = 0x7B00_0000;
+/// EAX of a guest->host Vulkan thunk (`VK_CALL | entry_id`).
+pub const VK_CALL: u32 = 0x7A00_0000;
+/// EAX of a Linux x86_64 `syscall` ring-0 trampoline exit (nr saved at [`LINUX_SYSCALL_NR_VA`],
+/// or inline in low 16 bits when bit 16 is set: `0x7801_0000 | nr`).
+pub const LINUX_SYSCALL: u32 = 0x7800_0000;
+pub const LINUX_SYSCALL_INLINE: u32 = 0x7801_0000;
 /// EAX of the Unix call dispatcher thunk.
 pub const UNIX_CALL: u32 = 0x7F00_0003;
 pub const MAGIC_MASK: u32 = 0xFF00_0000;
@@ -51,6 +57,10 @@ const SYS_IDT: u64 = SYS_VA + PAGE;
 const SYS_TSS: u64 = SYS_VA + 2 * PAGE;
 const SYS_STUBS: u64 = SYS_VA + 3 * PAGE;
 const SYS_STACK: u64 = SYS_VA + 4 * PAGE;
+/// Scratch word at the bottom of the ring-0 exception page holding the Linux syscall number.
+pub const LINUX_SYSCALL_NR_VA: u64 = SYS_STACK;
+/// Ring-0 LSTAR entry point for Linux `syscall` instructions inside the cell.
+pub const LINUX_SYSCALL_STUB_VA: u64 = SYS_STUBS + 32 * STUB_SIZE;
 const SYS_STACK_PAGES: u64 = 4;
 /// Top of the ring-0 exception stack (IST1 and RSP0).
 pub const SYS_STACK_TOP: u64 = SYS_STACK + SYS_STACK_PAGES * PAGE;
@@ -134,9 +144,13 @@ pub struct Cell {
     /// Host memory lent into the cell, and where the next loan goes.
     lent: Vec<Lent>,
     next_lend: (u64, u64),
-    /// Loans taken back: (host, pages, gpa, write). The same host memory lent again
-    /// gets its old guest-physical address, which the host's VM still maps.
-    unlent: Vec<(u64, u64, u64, bool)>,
+    /// Loans taken back: (host, pages, gpa, write, va). The same host memory lent again
+    /// gets its old guest-physical address, which the host's VM still maps, and its old
+    /// guest address, whose page tables exist already: a buffer mapped anew for every
+    /// frame would otherwise use up the cell's RAM with page tables.
+    unlent: Vec<(u64, u64, u64, bool, u64)>,
+    /// Guest address ranges of forgotten loans, for loans of the same size: (va, pages).
+    free_lend: Vec<(u64, u64)>,
 }
 
 fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool { a < b + blen && b < a + alen }
@@ -145,7 +159,7 @@ impl Cell {
     /// A cell over `ram`, with the ring-0 pieces in place.
     pub fn new(ram: Ram) -> Result<Cell, Error> {
         let lend_gpa = LEND_GPA.max(ram.len().next_multiple_of(1 << 30));
-        let mut c = Cell { ram, next_gpa: PAGE, guest_root: 0, maps: Vec::new(), reserved: Vec::new(), lent: Vec::new(), next_lend: (LEND_VA, lend_gpa), unlent: Vec::new() };
+        let mut c = Cell { ram, next_gpa: PAGE, guest_root: 0, maps: Vec::new(), reserved: Vec::new(), lent: Vec::new(), next_lend: (LEND_VA, lend_gpa), unlent: Vec::new(), free_lend: Vec::new() };
         c.guest_root = c.page()?;
         c.build_system()?;
         Ok(c)
@@ -247,10 +261,71 @@ impl Cell {
         Ok(old.unwrap_or(access))
     }
 
+    /// Unmaps `[va, va + pages * PAGE)` user pages, splitting partial overlaps and clearing PTEs.
+    pub fn unmap(&mut self, va: u64, pages: u64) -> Result<(), Error> {
+        let bytes = pages.checked_mul(PAGE).ok_or(Error::BadRange)?;
+        let end = va.checked_add(bytes).ok_or(Error::BadRange)?;
+        if pages == 0 || va % PAGE != 0 || end > USER_TOP + 1 {
+            return Err(Error::BadRange);
+        }
+        let mut out = Vec::with_capacity(self.maps.len() + 2);
+        for m in core::mem::take(&mut self.maps) {
+            let m_end = m.va + m.pages * PAGE;
+            let lo = m.va.max(va);
+            let hi = m_end.min(end);
+            if !m.access.user || lo >= hi {
+                out.push(m);
+                continue;
+            }
+            let piece = |from: u64, to: u64| Map {
+                va: from,
+                pages: (to - from) / PAGE,
+                gpa: m.gpa + (from - m.va),
+                access: m.access,
+            };
+            if m.va < lo {
+                out.push(piece(m.va, lo));
+            }
+            if hi < m_end {
+                out.push(piece(hi, m_end));
+            }
+        }
+        self.maps = out;
+        for i in 0..pages {
+            let slot = self.pte(va + i * PAGE)?;
+            self.ram.write_u64(slot, 0).map_err(|_| Error::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
+    /// Finds an unmapped/unreserved page-aligned range of `bytes` starting at or above `hint`.
+    pub fn find_free_va(&self, hint: u64, bytes: u64) -> Option<u64> {
+        let aligned_len = bytes.max(PAGE).next_multiple_of(PAGE);
+        let mut candidate = hint.max(0x0000_0001_0000_0000).next_multiple_of(PAGE);
+        while candidate.checked_add(aligned_len)? <= USER_TOP + 1 {
+            if !self.is_taken(candidate, aligned_len) {
+                return Some(candidate);
+            }
+            // Jump past the overlapping mapping or reservation.
+            let next_m = self.maps.iter()
+                .filter(|m| overlaps(candidate, aligned_len, m.va, m.pages * PAGE))
+                .map(|m| (m.va + m.pages * PAGE).next_multiple_of(PAGE))
+                .max();
+            let next_r = self.reserved.iter()
+                .filter(|&&(r, n)| overlaps(candidate, aligned_len, r, n))
+                .map(|&(r, n)| (r + n).next_multiple_of(PAGE))
+                .max();
+            let jump = next_m.into_iter().chain(next_r).max().unwrap_or(candidate + PAGE);
+            candidate = jump.max(candidate + PAGE);
+        }
+        None
+    }
+
     /// Lets user code in the cell reach `pages` pages of the host program at `host`
     /// (page-aligned; memory outside the cell's RAM, such as a buffer a host driver
     /// mapped). Returns the guest address. The pages get a guest-physical address above
-    /// the RAM and a guest address of their own; neither is used again. The program that
+    /// the RAM and a guest address of their own; the same memory lent again gets both
+    /// back. The program that
     /// runs the cell must lend the pages to the VM at `Lent::gpa` before the next entry
     /// (`lent` lists them; on SexOS `vm::lend`, on KVM a memory region). The cell's own
     /// `read` and `write` do not reach lent memory: the host has it at `Lent::host`.
@@ -260,8 +335,19 @@ impl Cell {
         if pages == 0 || host % PAGE != 0 { return Err(Error::BadRange); }
         // Memory that was lent before (a buffer mapped again each frame) keeps its
         // guest-physical address: the host has nothing new to give its VM.
-        let again = self.unlent.iter().position(|&(h, n, _, w)| h == host && n == pages && w == write);
-        if let Some(i) = again { gpa = self.unlent.swap_remove(i).2; }
+        let again = self.unlent.iter().position(|&(h, n, _, w, _)| h == host && n == pages && w == write);
+        // Its old guest address too, or one a forgotten loan of this size had, if the
+        // program was given nothing there in the meantime.
+        let mut old_va = None;
+        if let Some(i) = again {
+            let u = self.unlent.swap_remove(i);
+            gpa = u.2;
+            old_va = Some(u.4);
+        } else if let Some(i) = self.free_lend.iter().position(|&(_, n)| n == pages) {
+            old_va = Some(self.free_lend.swap_remove(i).0);
+        }
+        let reused = old_va.filter(|&v| !self.is_taken(v, bytes));
+        if let Some(v) = reused { va = v; }
         // The range above LEND_VA is the loans' by convention only: step over anything
         // the program was given there in the meantime.
         while va.checked_add(bytes).is_some_and(|end| end <= USER_TOP + 1) && self.is_taken(va, bytes) { va += 16 * PAGE; }
@@ -274,7 +360,7 @@ impl Cell {
         }
         self.lent.push(Lent { va, pages, gpa, host, write });
         // A guard page between loans, in both address spaces.
-        self.next_lend = (end + PAGE, if again.is_some() { self.next_lend.1 } else { gpa + bytes + PAGE });
+        self.next_lend = (if reused.is_some() { self.next_lend.0 } else { end + PAGE }, if again.is_some() { self.next_lend.1 } else { gpa + bytes + PAGE });
         Ok(va)
     }
 
@@ -286,10 +372,13 @@ impl Cell {
         for p in 0..l.pages {
             if let Ok(slot) = self.pte(l.va + p * PAGE) { let _ = self.ram.write_u64(slot, 0); }
         }
-        // Remembered for `lend`; past a bound the oldest is forgotten (its address is
-        // then never used again).
-        if self.unlent.len() == 4096 { self.unlent.remove(0); }
-        self.unlent.push((l.host, l.pages, l.gpa, l.write));
+        // Remembered for `lend`; past a bound the oldest is forgotten, and its guest
+        // address serves a later loan of the same size.
+        if self.unlent.len() == 4096 {
+            let old = self.unlent.remove(0);
+            if self.free_lend.len() < 4096 { self.free_lend.push((old.4, old.1)); }
+        }
+        self.unlent.push((l.host, l.pages, l.gpa, l.write, l.va));
         Some(l)
     }
 
@@ -417,6 +506,41 @@ impl Cell {
             idtr_base: SYS_IDT, idtr_limit: IDT_LIMIT,
             interruptibility: 0, activity: 0,
         }
+    }
+
+    /// The vCPU state for ring-3 64-bit Linux ELF code at `rip`, stack `rsp`, `%fs` TLS `fs_base`.
+    pub fn linux_state(&self, rip: u64, rsp: u64, fs_base: u64) -> State {
+        let mut st = self.user_state(rip, rsp, 0);
+        st.efer |= 1; // EFER.SCE (enable SYSCALL/SYSRET)
+        st.segments[4].base = fs_base; // FS: Linux x86_64 TLS
+        st
+    }
+
+    /// Installs the ring-0 `LSTAR` trampoline for Linux `syscall` instructions and returns
+    /// the [`SyscallMsrs`] to load on the vCPU (`SYS_VM` `OP_VCPU_MSRS`).
+    pub fn install_linux_syscall_trampoline(&mut self) -> Result<SyscallMsrs, Error> {
+        // Stub at LINUX_SYSCALL_STUB_VA:
+        //   mov [rip + disp32], rax   (48 89 05 disp32) -> saves Linux syscall nr at LINUX_SYSCALL_NR_VA
+        //   mov eax, LINUX_SYSCALL    (B8 00 00 00 78)
+        //   out 0xE0, eax             (E7 E0)
+        //   sysretq                   (48 0F 07)
+        let next_rip = LINUX_SYSCALL_STUB_VA + 7;
+        let disp = (LINUX_SYSCALL_NR_VA as i64 - next_rip as i64) as i32;
+        let mut code = [0xCCu8; 20];
+        code[0..3].copy_from_slice(&[0x48, 0x89, 0x05]);
+        code[3..7].copy_from_slice(&disp.to_le_bytes());
+        code[7] = 0xB8;
+        code[8..12].copy_from_slice(&LINUX_SYSCALL.to_le_bytes());
+        code[12..14].copy_from_slice(&[0xE7, HYPERCALL_PORT]);
+        code[14..17].copy_from_slice(&[0x48, 0x0F, 0x07]);
+        self.write(LINUX_SYSCALL_STUB_VA, &code).ok_or(Error::OutOfMemory)?;
+        Ok(SyscallMsrs {
+            star: (0x20u64 << 48) | ((KERNEL_CS as u64) << 32),
+            lstar: LINUX_SYSCALL_STUB_VA,
+            cstar: LINUX_SYSCALL_STUB_VA,
+            sfmask: 0x0300, // clear TF/IF on syscall entry; R11 restores user RFLAGS on sysretq
+            kernel_gs_base: 0,
+        })
     }
 }
 
@@ -575,6 +699,39 @@ mod tests {
         assert_eq!(port[0], 0xFF, "bitmap terminator");
     }
 
+    // A game maps a 20 MiB buffer anew for every frame: after 27,000 frames the page
+    // tables for ever new guest addresses had used up the cell's RAM (Doom on the x17).
+    #[test]
+    fn lending_the_same_memory_over_and_over_uses_no_more_of_the_cells_ram() {
+        let mut c = cell();
+        let first = c.lend(0x7000_0000, 5120, true).unwrap();
+        assert!(c.unlend(first).is_some());
+        let free = c.free_bytes();
+        for _ in 0..3_000 {
+            let va = c.lend(0x7000_0000, 5120, true).unwrap();
+            assert_eq!(va, first);
+            assert!(c.unlend(va).is_some());
+        }
+        assert_eq!(c.free_bytes(), free);
+        // Forgotten loans (more than the list remembers) leave their addresses to
+        // later loans of their size.
+        for i in 0..10_000u64 {
+            let va = c.lend(0x1_0000_0000 + i * 0x10_0000, 16, false).unwrap();
+            assert!(c.unlend(va).is_some());
+        }
+        let free = c.free_bytes();
+        for i in 10_000..30_000u64 {
+            let va = c.lend(0x1_0000_0000 + i * 0x10_0000, 16, false).unwrap();
+            assert!(c.unlend(va).is_some());
+        }
+        assert_eq!(c.free_bytes(), free);
+        // An address the program was given in the meantime is not handed out again.
+        let va = c.lend(0x7000_0000, 5120, true).unwrap();
+        assert!(c.unlend(va).is_some());
+        c.reserve(va, PAGE).unwrap();
+        assert_ne!(c.lend(0x7000_0000, 5120, true).unwrap(), va);
+    }
+
     #[test]
     fn memory_lent_again_keeps_its_guest_physical_address() {
         let mut c = cell();
@@ -583,7 +740,7 @@ mod tests {
         assert!(c.unlend(a).is_some() && c.lent().is_empty());
         let other = c.lend(0x7100_0000, 4, true).unwrap();
         let again = c.lend(0x7000_0000, 4, true).unwrap();
-        assert!(again != a && again != other, "a new guest address each time");
+        assert!(again == a && again != other, "the same memory: the guest address it had");
         assert!(c.lent()[0].gpa > first, "other memory: a new guest-physical address");
         assert_eq!(c.lent()[1].gpa, first, "the same memory: the one it had");
         // A different size or right is a different loan.
@@ -600,5 +757,25 @@ mod tests {
         assert_eq!(&s[..3], &[0x6A, 0x00, 0x50], "no CPU error code: push a zero");
         // The stubs must not hold the key bytes the SexOS loader refuses (WRPKRU 0F 01 EF).
         for v in 0..32 { assert!(!stub_code(v).windows(3).any(|w| w == [0x0F, 0x01, 0xEF])); }
+    }
+
+    #[test]
+    fn linux_syscall_trampoline_and_unmap_work() {
+        let mut c = cell();
+        let msrs = c.install_linux_syscall_trampoline().unwrap();
+        assert!(msrs.valid());
+        assert_eq!(msrs.lstar, LINUX_SYSCALL_STUB_VA);
+        assert_eq!((msrs.star >> 48) as u16, 0x20);
+        assert_eq!((msrs.star >> 32) as u16, KERNEL_CS);
+        let st = c.linux_state(0x40_1000, 0x7000_0000, 0x7000_8000);
+        assert_eq!(st.efer & 1, 1);
+        assert_eq!(st.segments[4].base, 0x7000_8000);
+
+        let va = c.find_free_va(0x2000_0000, 3 * PAGE).unwrap();
+        c.map(va, 3, Access::USER_RW).unwrap();
+        c.unmap(va + PAGE, 1).unwrap();
+        assert!(c.access_at(va).is_some());
+        assert!(c.access_at(va + PAGE).is_none());
+        assert!(c.access_at(va + 2 * PAGE).is_some());
     }
 }

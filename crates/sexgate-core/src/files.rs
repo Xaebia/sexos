@@ -105,7 +105,8 @@ impl StdFiles {
         if let Some(parent) = p.parent().filter(|_| p != self.root) {
             let canon = (self.platform.canonicalize)(parent).map_err(err)?;
             if !canon.starts_with(&self.root) { return Err(FsErr::Denied); }
-            let p = canon.join(p.file_name().unwrap());
+            let Some(name) = p.file_name() else { return Err(FsErr::Denied) };
+            let p = canon.join(name);
             if self.platform.symlinks && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) { return Err(FsErr::Denied); }
             return Ok(p);
         }
@@ -136,7 +137,7 @@ impl Files for StdFiles {
     fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, FsErr> {
         let mut f = fs::File::open(self.host(path)?).map_err(err)?;
         f.seek(SeekFrom::Start(offset)).map_err(err)?;
-        let mut buf = Vec::with_capacity(len.min(1 << 20));
+        let mut buf = Vec::with_capacity(len.min(64 << 10));
         f.take(len as u64).read_to_end(&mut buf).map_err(err)?;
         Ok(buf)
     }
@@ -163,7 +164,7 @@ impl Files for StdFiles {
         let target = self.host(path)?;
         if target.is_dir() { return Err(FsErr::Exists); }
         let id = self.next;
-        self.next += 1;
+        self.next = self.next.checked_add(1).ok_or(FsErr::Failed)?;
         let part = target.with_file_name(format!("{PART}{}", NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let f = fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(err)?;
         self.uploads.push((id, part, target, f));

@@ -9,6 +9,7 @@
 //! are in the class from boot.
 
 /// Puts the calling task in the deadline class with this period, or takes it out with 0.
+#[cfg(target_arch = "x86_64")]
 pub fn deadline(period_us: u64) -> bool {
     let ret: u64;
     unsafe {
@@ -18,9 +19,13 @@ pub fn deadline(period_us: u64) -> bool {
     ret == 0
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub fn deadline(_period_us: u64) -> bool { false }
+
 /// Nominates one domain (`domain_id`, or 0 to clear) for interactive scheduler priority.
 /// Mechanism-only hint: only interactive-class domains may set it, and existing streak
 /// limits prevent starvation.
+#[cfg(target_arch = "x86_64")]
 pub fn set_priority_hint(domain_id: u64) -> bool {
     let ret: u64;
     unsafe {
@@ -29,3 +34,6 @@ pub fn set_priority_hint(domain_id: u64) -> bool {
     }
     ret == 0
 }
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_priority_hint(_domain_id: u64) -> bool { false }

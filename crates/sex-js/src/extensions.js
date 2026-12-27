@@ -65,11 +65,15 @@
   const done = () => undefined;
 
   function storageArea(r, name) {
+    const requireStorage = () => {
+      if (!r.hasPerm('storage')) throw new Error("Permission 'storage' is required");
+    };
     const S = (verb, k, v) => H(EXT, 'store', r.id, verb, name + ':' + (k == null ? '' : k), v == null ? '' : v);
     const names = () => { const t = S('keys'); return t ? t.split('\n') : []; };
     const read = k => { const v = S('get', k); if (v == null) return undefined; try { return parse(v); } catch (e) { return undefined; } };
     const area = {
       get: api(keys => {
+        requireStorage();
         const out = {};
         if (keys == null) { for (const k of names()) { const v = read(k); if (v !== undefined) out[k] = v; } return out; }
         const want = typeof keys === 'string' ? { [keys]: undefined } : Array.isArray(keys) ? Object.fromEntries(keys.map(k => [k, undefined])) : keys;
@@ -77,6 +81,7 @@
         return out;
       }),
       set: api(items => {
+        requireStorage();
         const changes = {};
         for (const k of Object.keys(items || {})) {
           const old = read(k), v = items[k];
@@ -87,16 +92,18 @@
         changed(r, name, changes, true);
       }),
       remove: api(keys => {
+        requireStorage();
         const changes = {};
         for (const k of typeof keys === 'string' ? [keys] : keys || []) { const old = read(k); if (old !== undefined) { S('remove', k); changes[k] = { oldValue: old }; } }
         changed(r, name, changes, true);
       }),
       clear: api(() => {
+        requireStorage();
         const changes = {};
         for (const k of names()) { changes[k] = { oldValue: read(k) }; S('remove', k); }
         changed(r, name, changes, true);
       }),
-      getBytesInUse: api(() => names().reduce((n, k) => n + k.length + (S('get', k) || '').length, 0)),
+      getBytesInUse: api(() => { requireStorage(); return names().reduce((n, k) => n + k.length + (S('get', k) || '').length, 0); }),
       setAccessLevel: api(done),
       onChanged: event(),
       QUOTA_BYTES: 10485760,
@@ -113,8 +120,20 @@
   function make(id, manifest, messages, where) {
     const r = create(null);
     r.id = id; r.where = where;
+    const perms = Array.isArray(manifest.permissions) ? manifest.permissions : [];
+    const hosts = Array.isArray(manifest.host_permissions) ? manifest.host_permissions : perms.filter(p => p === '<all_urls>' || String(p).includes('://'));
+    r.hasPerm = p => perms.includes(p);
     const url = p => 'kaleidoscope-extension://' + id + '/' + String(p).replace(/^\//, '');
-    const tab = () => { try { return parse(H(EXT, 'tab') || 'null'); } catch (e) { return null; } };
+    const tab = () => {
+      try {
+        const t = parse(H(EXT, 'tab') || 'null');
+        if (t && !r.hasPerm('tabs') && !hosts.includes('<all_urls>') && !hosts.includes('*://*/*')) {
+          delete t.url;
+          delete t.title;
+        }
+        return t;
+      } catch (e) { return null; }
+    };
     const runtime = {
       id,
       getURL: url,
@@ -163,11 +182,11 @@
     };
     const results = () => [{ frameId: 0, documentId: '0', result: null }];
     const scripting = {
-      executeScript: api(o => after(ask({ t: 'exec', id, files: o.files || [], code: o.func ? '(' + String(o.func) + ')(...' + stringify(o.args || []) + ')' : '' }), results)),
-      insertCSS: api(o => ask({ t: 'css', id, files: o.files || [], css: o.css || '' })),
+      executeScript: api(o => { if (!r.hasPerm('scripting')) throw new Error("Permission 'scripting' is required"); return after(ask({ t: 'exec', id, files: o.files || [], code: o.func ? '(' + String(o.func) + ')(...' + stringify(o.args || []) + ')' : '' }), results); }),
+      insertCSS: api(o => { if (!r.hasPerm('scripting')) throw new Error("Permission 'scripting' is required"); return ask({ t: 'css', id, files: o.files || [], css: o.css || '' }); }),
       removeCSS: api(done),
-      registerContentScripts: api(list => ask({ t: 'register', id, scripts: list || [] })),
-      updateContentScripts: api(list => ask({ t: 'register', id, scripts: list || [] })),
+      registerContentScripts: api(list => { if (!r.hasPerm('scripting')) throw new Error("Permission 'scripting' is required"); return ask({ t: 'register', id, scripts: list || [] }); }),
+      updateContentScripts: api(list => { if (!r.hasPerm('scripting')) throw new Error("Permission 'scripting' is required"); return ask({ t: 'register', id, scripts: list || [] }); }),
       unregisterContentScripts: api(f => ask({ t: 'unregister', id, ids: f && f.ids || null })),
       getRegisteredContentScripts: api(f => ask({ t: 'registered', id, ids: f && f.ids || null })),
     };
@@ -209,8 +228,14 @@
       browserAction: action, pageAction: action,
       extension: { getURL: url, inIncognitoContext: false, isAllowedIncognitoAccess: api(() => false), getBackgroundPage: () => (where === 'bg' ? globalThis : null), getViews: () => [] },
       permissions: {
-        contains: api(() => true), request: api(() => true), remove: api(() => false),
-        getAll: api(() => ({ permissions: manifest.permissions || [], origins: manifest.host_permissions || [] })),
+        contains: api(q => {
+          const wantP = (q && q.permissions) || [];
+          const wantO = (q && q.origins) || [];
+          return wantP.every(p => r.hasPerm(p)) && wantO.every(o => hosts.includes(o) || hosts.includes('<all_urls>'));
+        }),
+        request: api(() => false),
+        remove: api(() => false),
+        getAll: api(() => ({ permissions: perms.slice(), origins: hosts.slice() })),
         onAdded: event(), onRemoved: event(),
       },
       alarms: {

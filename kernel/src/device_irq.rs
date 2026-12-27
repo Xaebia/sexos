@@ -643,6 +643,7 @@ pub fn syscall(regs: &mut crate::interrupts::SyscallRegs) -> u64 {
         OP_POWER => find(pd, a).map_or(ERR_CAP_INVALID, |r| {
             crate::pci_power::set_power(&r.lease, r.table, b)
         }),
+        OP_SLEEP_ACK => crate::pci_power::sleep_ack(pd, a != 0, b),
         _ => ERR_CAP_INVALID,
     }
 }
@@ -678,6 +679,13 @@ fn fire(index: usize) {
     if let FireOutcome::Pending { pd, bit, first } =
         ROUTER.dispatch(index, crate::ipc_v2::syscall::signal_bound)
     {
+        let wake_bit = if matches!(pd, 4 | 5 | 53) {
+            crate::hal::acpi::note_input_activity();
+            sex_pdx::power::WAKE_HID as u8
+        } else {
+            sex_pdx::power::WAKE_PME as u8
+        };
+        crate::hal::acpi::note_wake(wake_bit);
         if first {
             serial_println!(
                 "[device.irq.first] vector={:#x} pd={} bit={}",

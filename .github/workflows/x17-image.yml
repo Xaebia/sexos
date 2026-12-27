@@ -28,6 +28,10 @@ jobs:
     - uses: ./.github/actions/setup
     - name: Build and boot via single entrypoint
       run: GATE_DIR="$RUNNER_TEMP/sexos-runtime" bash scripts/master_runtime_gate.sh --probe 60 --keep-log
+    - name: Build Fernbank Island for the x17 (Foreplay over NVK, mw6 P13)
+      # Its own workspace, linked against the NVK archive on the fork's vendor/nvk-lib-*
+      # branch; lands in iso_root/programs, which the x17 release writes to /bin.
+      run: bash scripts/build_fernbank.sh
     - name: Pack the image
       run: |
         mkdir -p "$RUNNER_TEMP/sexos-image"

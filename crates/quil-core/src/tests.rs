@@ -948,3 +948,164 @@ fn rust_lifetimes_string_continuations_and_multibyte_columns_work() {
     assert_eq!(&line[s..e], "mut ");
     assert_eq!(rep, "");
 }
+
+#[test]
+fn highlight_handles_invalid_utf8_truncated_empty_and_giant_lines_without_panic() {
+    let all_langs = [
+        Lang::Plain, Lang::Rust, Lang::C, Lang::Js, Lang::Python,
+        Lang::Shell, Lang::Toml, Lang::Markdown, Lang::Go, Lang::Zig,
+    ];
+    let mut out = Vec::new();
+
+    // Every single invalid byte 0x80..=0xFF alone, prefixed, suffixed, and with call/macro markers.
+    for b in 0x80u8..=0xFF {
+        let samples: [&[u8]; 6] = [
+            &[b],
+            &[b, b'a', b'b'],
+            &[b'M', b'y', b'T', b'y', b'p', b'e', b],
+            &[b, b'('],
+            &[b, b'!'],
+            &[b'f', b'"', b'{', b, b'}', b'"'],
+        ];
+        for lang in all_langs {
+            for state in [highlight::State::Normal, highlight::State::BlockComment, highlight::State::RustRawString(1)] {
+                for sample in samples {
+                    let _ = highlight::line_state(lang, sample, state, &mut out);
+                }
+            }
+        }
+    }
+
+    // Truncated multi-byte UTF-8 sequences (2-, 3-, 4-byte prefixes without full continuations).
+    let truncated: [&[u8]; 6] = [
+        b"\xc3",
+        b"\xe2\x82",
+        b"\xf0\x9f\xa6",
+        b"fn \xf0\x9f() {}",
+        b"let Type\xc3 = r#\"\x80\"#;",
+        b"const s = `${\xff}`;",
+    ];
+    for lang in all_langs {
+        for sample in truncated {
+            let _ = highlight::line_state(lang, sample, highlight::State::Normal, &mut out);
+        }
+    }
+
+    // Empty lines and giant lines across languages.
+    for lang in all_langs {
+        let st = highlight::line_state(lang, b"", highlight::State::Normal, &mut out);
+        assert_eq!(st, highlight::State::Normal);
+        assert!(out.is_empty());
+    }
+    let giant = b"fn alpha(x: MyType) { let v = \"str\"; /* comment */ }\n".repeat(1000);
+    for lang in all_langs {
+        let _ = highlight::line_state(lang, &giant, highlight::State::Normal, &mut out);
+    }
+}
+
+#[test]
+fn highlight_exact_parity_across_languages() {
+    let mut out = Vec::new();
+    // Rust: keywords, types, functions, macros, lifetimes, raw strings, numbers, punct.
+    let line = b"pub fn foo<'a>(x: MyType) -> usize { bar(); println!(\"hi\"); 42_u64 }";
+    let span = |tok: &[u8]| -> (usize, usize) {
+        let s = line.windows(tok.len()).position(|w| w == tok).unwrap();
+        (s, s + tok.len())
+    };
+    highlight::line_state(Lang::Rust, line, highlight::State::Normal, &mut out);
+    assert!(out.contains(&(span(b"pub").0, span(b"pub").1, Kind::Keyword)));
+    assert!(out.contains(&(span(b"fn").0, span(b"fn").1, Kind::Keyword)));
+    assert!(out.contains(&(span(b"foo").0, span(b"foo").1, Kind::Plain)));
+    assert!(out.contains(&(span(b"'a").0, span(b"'a").1, Kind::Type)));
+    assert!(out.contains(&(span(b"MyType").0, span(b"MyType").1, Kind::Type)));
+    assert!(out.contains(&(span(b"usize").0, span(b"usize").1, Kind::Plain)));
+    assert!(out.contains(&(span(b"bar").0, span(b"bar").1, Kind::Function)));
+    assert!(out.contains(&(span(b"println!").0, span(b"println!").1, Kind::Function)));
+    assert!(out.contains(&(span(b"\"hi\"").0, span(b"\"hi\"").1, Kind::String)));
+    assert!(out.contains(&(span(b"42_u64").0, span(b"42_u64").1, Kind::Number)));
+
+    // C/C++ preprocessor & keywords
+    highlight::line_state(Lang::C, b"#include <stdio.h>\nint main() { return 0; }", highlight::State::Normal, &mut out);
+    assert!(out.contains(&(0, 8, Kind::Keyword)));   // #include
+    assert!(out.contains(&(19, 22, Kind::Keyword))); // int
+    assert!(out.contains(&(23, 27, Kind::Function))); // main
+    assert!(out.contains(&(32, 38, Kind::Keyword))); // return
+
+    // Go / Zig / Shell / Toml / Markdown
+    highlight::line_state(Lang::Go, b"func Main() { defer close() }", highlight::State::Normal, &mut out);
+    assert!(out.contains(&(0, 4, Kind::Keyword)));
+    assert!(out.contains(&(5, 9, Kind::Type)));
+    assert!(out.contains(&(14, 19, Kind::Keyword)));
+    assert!(out.contains(&(20, 25, Kind::Function)));
+
+    highlight::line_state(Lang::Zig, b"pub fn build() void { errdefer free(); }", highlight::State::Normal, &mut out);
+    assert!(out.contains(&(0, 3, Kind::Keyword)));
+    assert!(out.contains(&(4, 6, Kind::Keyword)));
+    assert!(out.contains(&(7, 12, Kind::Function)));
+    assert!(out.contains(&(22, 30, Kind::Keyword)));
+
+    highlight::line_state(Lang::Shell, b"if true; then export X=1; fi # done", highlight::State::Normal, &mut out);
+    assert!(out.contains(&(0, 2, Kind::Keyword)));
+    assert!(out.contains(&(9, 13, Kind::Keyword)));
+    assert!(out.contains(&(14, 20, Kind::Keyword)));
+    assert!(out.contains(&(26, 28, Kind::Keyword)));
+    assert!(out.contains(&(29, 35, Kind::Comment)));
+
+    highlight::line_state(Lang::Toml, b"enabled = true # flag", highlight::State::Normal, &mut out);
+    assert!(out.contains(&(10, 14, Kind::Keyword)));
+    assert!(out.contains(&(15, 21, Kind::Comment)));
+
+    highlight::line_state(Lang::Markdown, b"# Title", highlight::State::Normal, &mut out);
+    assert_eq!(out, [(0, 7, Kind::Keyword)]);
+    highlight::line_state(Lang::Markdown, b"> quote", highlight::State::Normal, &mut out);
+    assert_eq!(out, [(0, 7, Kind::Comment)]);
+    highlight::line_state(Lang::Markdown, b"```rust", highlight::State::Normal, &mut out);
+    assert_eq!(out, [(0, 7, Kind::String)]);
+}
+
+#[test]
+fn syntax_state_at_top_clamps_stale_top_and_vim_huge_count_does_not_overflow() {
+    // Twin crack 1: Tab::syntax_state_at_top hung forever if top > buf.len() after edits.
+    let mut tab = Tab::new(b"a.rs", Editor::from_bytes(b"fn a() {}\n"));
+    tab.top = 10_000;
+    assert_eq!(tab.syntax_state_at_top(), crate::workspace::SyntaxAt::Ready(highlight::State::Normal));
+    assert!(!tab.syntax_pending);
+
+    // Twin crack 2: Vim huge numeric count must not overflow or hang.
+    let mut ed = Editor::from_bytes(b"one\ntwo");
+    let mut v = Vim::new();
+    for ch in "99999999999999999999999j".chars() {
+        v.key(&mut ed, VKey::Char(ch));
+    }
+    assert_eq!(ed.buf.line_of(ed.cursor()), Some(1));
+
+    // Twin crack 3: Buffer::rfind with before=usize::MAX must not overflow.
+    let buf = Buffer::from_bytes(b"abc def abc");
+    assert_eq!(buf.rfind(b"abc", usize::MAX, false), Some(8));
+
+    // BlockComment + max-hash RustRawString + Python/JS inline template Type/Keyword parity.
+    let mut out = Vec::new();
+    let st = highlight::line_state(Lang::Rust, b"/* open", highlight::State::Normal, &mut out);
+    assert_eq!(st, highlight::State::BlockComment);
+    let st = highlight::line_state(Lang::Rust, b"still comment */ fn ok()", st, &mut out);
+    assert_eq!(st, highlight::State::Normal);
+    assert_eq!(out[0], (0, 16, Kind::Comment));
+    assert_eq!(out[1], (17, 19, Kind::Keyword));
+    assert_eq!(out[2], (20, 22, Kind::Function));
+
+    let hashes = "#".repeat(255);
+    let raw_line = format!("let x = r{hashes}\"body\"{hashes};");
+    let st = highlight::line_state(Lang::Rust, raw_line.as_bytes(), highlight::State::Normal, &mut out);
+    assert_eq!(st, highlight::State::Normal);
+    assert!(out.iter().any(|&(_, _, k)| k == Kind::String));
+
+    highlight::line_state(Lang::Python, b"f\"{MyType} {True} {val}\"", highlight::State::Normal, &mut out);
+    assert!(out.contains(&(3, 9, Kind::Type)));
+    assert!(out.contains(&(12, 16, Kind::Keyword)));
+    assert!(out.contains(&(19, 22, Kind::Plain)));
+
+    highlight::line_state(Lang::Js, b"`${MyType} ${this} ${val}`", highlight::State::Normal, &mut out);
+    assert!(out.contains(&(3, 9, Kind::Type)));
+    assert!(out.contains(&(13, 17, Kind::Keyword)));
+    assert!(out.contains(&(21, 24, Kind::Plain)));
+}
