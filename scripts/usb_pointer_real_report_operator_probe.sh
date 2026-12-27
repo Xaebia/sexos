@@ -40,6 +40,7 @@ QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 PROBE_SECONDS="${USB_POINTER_PROBE_SECONDS:-45}"
 QMP_SOCK="/tmp/sexos_usbptr_probe.sock"
 QEMU_PID=""
+GATE_LOG=""
 
 die() { echo "FATAL: $*" >&2; exit 2; }
 
@@ -49,6 +50,9 @@ cleanup() {
         wait "$QEMU_PID" 2>/dev/null || true
     fi
     rm -f "$QMP_SOCK"
+    if [ -n "${GATE_LOG:-}" ]; then
+        rm -f "$GATE_LOG"
+    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -265,9 +269,25 @@ echo " GATE SCAN"
 echo "============================================"
 echo ""
 
+# Capture combined stdout+stderr to a log so failures never lose errors behind a grep filter.
+run_gate_logged() {
+    local log="$1" pattern="$2"
+    shift 2
+    local rc=0
+    if "$@" >"$log" 2>&1; then
+        grep -E -- "$pattern" "$log" || true
+    else
+        rc=$?
+        grep -E -- "$pattern" "$log" || true
+        echo "[probe] FAIL gate scan exited $rc (tail of full output):" >&2
+        tail -n 120 "$log" >&2
+        return "$rc"
+    fi
+}
+
+GATE_LOG="$(mktemp "${TMPDIR:-/tmp}/sexos-usbptr-gate.XXXXXX")"
 GATE_RESULT=0
-"$GATE_SCRIPT" "$LOG" 2>&1 | grep -E "usb_pointer|usb_mouse|FINAL|PASS gates|FAIL gates|SKIP gates" || true
-GATE_RESULT=${PIPESTATUS[0]}
+run_gate_logged "$GATE_LOG" 'usb_pointer|usb_mouse|FINAL|PASS gates|FAIL gates|SKIP gates' "$GATE_SCRIPT" "$LOG" || GATE_RESULT=$?
 
 echo ""
 if [ "$FAULTS_FOUND" -eq 0 ] && [ "$GATE_RESULT" -eq 0 ]; then
