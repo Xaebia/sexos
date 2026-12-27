@@ -8,7 +8,7 @@ Doom through Crossdress on the x17 (v675) runs at 551 to 595 fps in some runs an
 464 in others, with the same programs and the same heat. `[crossdress.vk.cores]` shows why the
 runs differ: a second thread of the same program keeps core 5 busy 40 to 50 % of the time, and
 in the slow runs the game's thread sits on core 13, the other thread of the same physical
-core. In the fast runs it sits on 12, 14 or 15. Six runs with the core known, three of them
+core. In the fast runs it sits on 12, 14 or 15. Nine runs with the core known, three of them
 slow, all three on 13.
 
 The game's thread starts on core 3 and is taken over from there in the first second by
