@@ -33,6 +33,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use qupid_player::{DisplayMode, PlayerAction, QupidPlayer, SessionConfig};
 use sex_app::{clipboard, files, launch, Event, Window};
 use sex_kodi::manager::{Manager as KodiManager, Net as KodiNet, Store as KodiStore};
 use sex_pdx::app_pointer::Kind as PtrKind;
@@ -241,6 +242,10 @@ struct App {
     library_files: Vec<LocalMedia>,
     library_scanned: bool,
 
+    // Embedded Qupid player (Theater / Borderless Fullscreen / PiP)
+    player: Option<QupidPlayer>,
+    player_popout_url: Option<String>,
+
     // Interaction & status
     mouse_x: i32,
     mouse_y: i32,
@@ -299,6 +304,8 @@ impl App {
             kodi_status,
             library_files: Vec::new(),
             library_scanned: false,
+            player: None,
+            player_popout_url: None,
             mouse_x: -1,
             mouse_y: -1,
             hits: Vec::new(),
@@ -564,39 +571,119 @@ impl App {
         launch::run(b"qupid", url.as_bytes(), true, cookie)
     }
 
+    fn close_player(&mut self, window: &mut Window) {
+        if let Some(mut p) = self.player.take() {
+            p.shutdown(window);
+        }
+        self.player_popout_url = None;
+        self.stop_active_swingers();
+        self.dirty = true;
+    }
+
+    fn open_inline_url(&mut self, window: &mut Window, url: &str, title: &str, live: bool) {
+        if let Some(mut prev) = self.player.take() {
+            prev.shutdown(window);
+        }
+        let (bw, bh) = window.size();
+        let cfg = SessionConfig {
+            title: String::from(title),
+            key: String::from(url),
+            show_back: true,
+            show_popout: true,
+            live,
+            max_w: bw.max(960),
+            max_h: bh.max(540),
+        };
+        self.player = Some(QupidPlayer::open_url(window, url, cfg));
+        self.player_popout_url = Some(String::from(url));
+        self.status_toast = format!("Playing inline · {}", truncate(title, 44));
+        self.dirty = true;
+    }
+
+    fn open_inline_file(&mut self, window: &mut Window, path: &str, title: &str) {
+        if let Some(mut prev) = self.player.take() {
+            prev.shutdown(window);
+        }
+        let (bw, bh) = window.size();
+        let cfg = SessionConfig {
+            title: String::from(title),
+            key: String::from(path),
+            show_back: true,
+            show_popout: true,
+            live: false,
+            max_w: bw.max(960),
+            max_h: bh.max(540),
+        };
+        match QupidPlayer::open_file(window, path.as_bytes(), cfg) {
+            Ok(p) => {
+                self.player = Some(p);
+                self.player_popout_url = Some(format!("@{}", path));
+                self.status_toast = format!("Playing local · {}", truncate(title, 44));
+            }
+            Err(err) => {
+                self.status_toast = format!("Open failed: {}", truncate(&err, 48));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn apply_player_action(&mut self, window: &mut Window, action: PlayerAction) {
+        match action {
+            PlayerAction::None => {}
+            PlayerAction::Redraw | PlayerAction::ModeChanged(_) => {
+                self.dirty = true;
+            }
+            PlayerAction::Close => {
+                self.player = None;
+                self.player_popout_url = None;
+                self.stop_active_swingers();
+                self.dirty = true;
+            }
+            PlayerAction::PopOut => {
+                if let Some(url) = self.player_popout_url.clone() {
+                    if let Some(mut p) = self.player.take() {
+                        p.shutdown(window);
+                    }
+                    self.launch_cookie = self.launch_cookie.wrapping_add(1);
+                    let cookie = self.launch_cookie;
+                    let _ = Self::launch_qupid_url(window, &url, cookie);
+                    self.status_toast = format!("Popped out to Qupid · {}", truncate(&url, 40));
+                    self.dirty = true;
+                }
+            }
+            PlayerAction::Ended => {
+                self.status_toast = String::from("Playback finished");
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn tick_player(&mut self, window: &mut Window) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        let action = p.tick(window);
+        self.apply_player_action(window, action);
+    }
+
     fn launch_playback(&mut self, window: &mut Window, stream: &StreamItem) {
         self.launch_cookie = self.launch_cookie.wrapping_add(1);
         let cookie = self.launch_cookie;
         if stream.is_direct && !stream.url.is_empty() {
-            let copied = clipboard::copy(window, &stream.url).is_ok();
-            let use_qupid = !stream.is_external || is_media_stream_url(&stream.url);
-            let prog_label = if use_qupid { "Qupid" } else { "Kaleidoscope" };
-            let launched = if use_qupid {
-                Self::launch_qupid_url(window, &stream.url, cookie)
+            let _ = clipboard::copy(window, &stream.url);
+            let use_inline = !stream.is_external || is_media_stream_url(&stream.url);
+            if use_inline {
+                self.stop_active_swingers();
+                let title = stream.display_title();
+                self.open_inline_url(window, &stream.url, &title, false);
             } else {
-                launch::run(b"kaleidoscope", stream.url.as_bytes(), true, cookie)
-            };
-            match launched {
-                Ok(()) => {
-                    self.status_toast = if copied {
-                        format!(
-                            "Launched {} -> {} (copied)",
-                            prog_label,
-                            truncate(&stream.url, 40)
-                        )
-                    } else {
-                        format!("Launched {} -> {}", prog_label, truncate(&stream.url, 44))
-                    };
-                }
-                Err(e) => {
-                    self.status_toast = if copied {
-                        format!(
-                            "Launch {} failed ({:?}) · URL copied to clipboard",
-                            prog_label, e
-                        )
-                    } else {
-                        format!("Launch {} failed ({:?})", prog_label, e)
-                    };
+                match launch::run(b"kaleidoscope", stream.url.as_bytes(), true, cookie) {
+                    Ok(()) => {
+                        self.status_toast = format!("Launched Kaleidoscope -> {}", truncate(&stream.url, 44));
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Launch Kaleidoscope failed ({:?})", e);
+                    }
                 }
             }
         } else if !stream.info_hash.is_empty() || !stream.magnet_uri.is_empty() {
@@ -618,31 +705,12 @@ impl App {
             match launch::run(b"swingers", args.as_bytes(), true, cookie) {
                 Ok(()) => {
                     self.active_swingers_cookie = Some(cookie);
-                    self.launch_cookie = self.launch_cookie.wrapping_add(1);
-                    let qupid_cookie = self.launch_cookie;
-                    let qupid_ok = launch::run(
-                        b"qupid",
-                        b"http://127.0.0.1:8990/stream",
-                        true,
-                        qupid_cookie,
-                    )
-                    .is_ok();
-                    self.status_toast = if qupid_ok {
-                        format!(
-                            "Streaming via Swingers -> Qupid · {}",
-                            truncate(&stream.display_title(), 34)
-                        )
-                    } else if copied {
-                        format!(
-                            "Swingers stream ready -> {} (copied)",
-                            truncate(&stream.display_title(), 34)
-                        )
-                    } else {
-                        format!(
-                            "Swingers stream ready -> {}",
-                            truncate(&stream.display_title(), 38)
-                        )
-                    };
+                    let title = stream.display_title();
+                    self.open_inline_url(window, "http://127.0.0.1:8990/stream", &title, true);
+                    self.status_toast = format!(
+                        "Streaming inline via Swingers · {}",
+                        truncate(&title, 34)
+                    );
                 }
                 Err(e) => {
                     self.status_toast = if copied {
@@ -674,28 +742,11 @@ impl App {
             match launch::run(b"swingers", args.as_bytes(), true, cookie) {
                 Ok(()) => {
                     self.active_swingers_cookie = Some(cookie);
-                    self.launch_cookie = self.launch_cookie.wrapping_add(1);
-                    let qupid_cookie = self.launch_cookie;
-                    let qupid_ok = launch::run(
-                        b"qupid",
-                        b"http://127.0.0.1:8990/stream",
-                        true,
-                        qupid_cookie,
-                    )
-                    .is_ok();
-                    self.status_toast = if qupid_ok {
-                        format!(
-                            "Streaming via Swingers -> Qupid · {}",
-                            truncate(&res.title, 34)
-                        )
-                    } else if copied {
-                        format!(
-                            "Swingers stream ready -> {} (copied)",
-                            truncate(&res.title, 34)
-                        )
-                    } else {
-                        format!("Swingers stream ready -> {}", truncate(&res.title, 38))
-                    };
+                    self.open_inline_url(window, "http://127.0.0.1:8990/stream", &res.title, true);
+                    self.status_toast = format!(
+                        "Streaming inline via Swingers · {}",
+                        truncate(&res.title, 34)
+                    );
                 }
                 Err(e) => {
                     self.status_toast = if copied {
@@ -706,35 +757,18 @@ impl App {
                 }
             }
         } else if res.has_direct() {
-            let copied = clipboard::copy(window, &res.direct_url).is_ok();
-            let use_qupid = res.is_direct_media_stream();
-            let prog_label = if use_qupid { "Qupid" } else { "Kaleidoscope" };
-            let launched = if use_qupid {
-                Self::launch_qupid_url(window, &res.direct_url, cookie)
+            let _ = clipboard::copy(window, &res.direct_url);
+            if res.is_direct_media_stream() {
+                self.stop_active_swingers();
+                self.open_inline_url(window, &res.direct_url, &res.title, false);
             } else {
-                launch::run(b"kaleidoscope", res.direct_url.as_bytes(), true, cookie)
-            };
-            match launched {
-                Ok(()) => {
-                    self.status_toast = if copied {
-                        format!(
-                            "Launched {} -> {} (copied)",
-                            prog_label,
-                            truncate(&res.title, 36)
-                        )
-                    } else {
-                        format!("Launched {} -> {}", prog_label, truncate(&res.title, 40))
-                    };
-                }
-                Err(e) => {
-                    self.status_toast = if copied {
-                        format!(
-                            "Launch {} failed ({:?}) · URL copied to clipboard",
-                            prog_label, e
-                        )
-                    } else {
-                        format!("Launch {} failed ({:?})", prog_label, e)
-                    };
+                match launch::run(b"kaleidoscope", res.direct_url.as_bytes(), true, cookie) {
+                    Ok(()) => {
+                        self.status_toast = format!("Launched Kaleidoscope -> {}", truncate(&res.title, 40));
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Launch Kaleidoscope failed ({:?})", e);
+                    }
                 }
             }
         } else {
@@ -757,6 +791,18 @@ impl App {
     }
 
     fn handle_click(&mut self, window: &mut Window, x: i32, y: i32) {
+        // Route click to embedded player when in Inline/Fullscreen, or when clicking inside PiP card.
+        let (bw, bh) = window.size();
+        let route_to_player = self.player.as_ref().is_some_and(|p| {
+            p.mode != DisplayMode::PiP || p.pip_contains(bw, bh, x, y)
+        });
+        if route_to_player {
+            if let Some(p) = self.player.as_mut() {
+                let action = p.handle_click(window, x, y);
+                self.apply_player_action(window, action);
+            }
+            return;
+        }
         // Check hit zones in reverse order so top-most overlays win.
         let action = self
             .hits
@@ -857,8 +903,7 @@ impl App {
             }
             HitAction::PlayLibraryFile(idx) => {
                 if let Some(f) = self.library_files.get(idx).cloned() {
-                    let arg = format!("@{}", f.path);
-                    self.launch_url_or_file(b"qupid", &arg, &f.name);
+                    self.open_inline_file(window, &f.path, &f.name);
                 }
             }
             HitAction::RescanLibrary => {
@@ -880,6 +925,23 @@ impl App {
     }
 
     fn handle_key(&mut self, window: &mut Window, key: sex_pdx::app_key::Key) {
+        // Route keyboard input to embedded player in Inline / Borderless Fullscreen mode,
+        // and always route OS hardware media keys even while in PiP mode.
+        let is_media_key = matches!(
+            key.code,
+            sex_pdx::app_key::KEY_PLAY_PAUSE | sex_pdx::app_key::KEY_STOP
+        );
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.mode != DisplayMode::PiP || is_media_key)
+        {
+            if let Some(p) = self.player.as_mut() {
+                let action = p.handle_key(window, key);
+                self.apply_player_action(window, action);
+            }
+            return;
+        }
         // Esc closes detail overlay.
         if key.code == 0x01 && self.detail.is_some() {
             self.detail = None;
@@ -972,6 +1034,26 @@ impl App {
         self.hits.clear();
         self.visible_poster_urls.clear();
 
+        // Full-stage embedded player (Inline Theater or OS-level Borderless Fullscreen).
+        if self.player.as_ref().is_some_and(|p| p.mode != DisplayMode::PiP) {
+            if let Some(p) = self.player.as_mut() {
+                p.render_into(
+                    buf,
+                    bw,
+                    bh,
+                    sex_media::ViewportRect {
+                        x: 0,
+                        y: 0,
+                        w: bw,
+                        h: bh,
+                    },
+                );
+            }
+            window.show_frame(bw, bh);
+            self.dirty = false;
+            return;
+        }
+
         // Fill Xirtus Dark-Glass canvas.
         fill_rect(buf, bw, bh, 0, 0, bw as i32, bh as i32, BG_CANVAS);
 
@@ -1034,6 +1116,23 @@ impl App {
         // Detail & Stream Picker modal overlay on top.
         if self.detail.is_some() {
             self.render_detail_overlay(buf, bw, bh);
+        }
+
+        // Floating PiP mini-player overlay (bottom-right corner over gallery/search/swarm).
+        if self.player.as_ref().is_some_and(|p| p.mode == DisplayMode::PiP) {
+            if let Some(p) = self.player.as_mut() {
+                p.render_into(
+                    buf,
+                    bw,
+                    bh,
+                    sex_media::ViewportRect {
+                        x: 0,
+                        y: 0,
+                        w: bw,
+                        h: bh,
+                    },
+                );
+            }
         }
 
         window.show_frame(bw, bh);
@@ -2812,6 +2911,7 @@ extern "C" fn app_main() -> ! {
         while let Some(ev) = window.poll() {
             match ev {
                 Event::Close => {
+                    app.close_player(&mut window);
                     sex_pdx::serial_record!(
                         "[brootlite.closed] target={} task={}",
                         window.target,
@@ -2828,12 +2928,21 @@ extern "C" fn app_main() -> ! {
                     app.mouse_y = p.y as i32;
                     match p.kind {
                         PtrKind::Move => {
+                            if let Some(p) = app.player.as_mut() {
+                                let act = p.handle_pointer_move(app.mouse_x, app.mouse_y);
+                                app.apply_player_action(&mut window, act);
+                            }
                             if prev != (app.mouse_x, app.mouse_y) {
                                 app.dirty = true;
                             }
                         }
                         PtrKind::Down { button: 0 } => {
                             app.handle_click(&mut window, app.mouse_x, app.mouse_y);
+                        }
+                        PtrKind::Up { button: 0 } => {
+                            if let Some(p) = app.player.as_mut() {
+                                p.handle_pointer_up();
+                            }
                         }
                         PtrKind::Wheel { steps } => {
                             app.handle_wheel(steps);
@@ -2853,13 +2962,26 @@ extern "C" fn app_main() -> ! {
             }
         }
 
+        if app.player.is_some() {
+            app.tick_player(&mut window);
+        }
+
         if app.dirty {
             app.render(&mut window);
         }
 
-        // Stream in 1 visible uncached poster thumbnail per idle tick.
-        if !app.pump_one_poster(&mut window) {
-            let _ = sex_pdx::sys_wait_self_ticks(16);
+        // Stream in 1 visible uncached poster thumbnail per idle tick (skip while full-stage video plays).
+        let full_stage = app.player.as_ref().is_some_and(|p| p.mode != DisplayMode::PiP);
+        if full_stage {
+            let wait = app.player.as_mut().map_or(4, |p| p.next_wake_ms());
+            if wait > 0 {
+                let _ = sex_pdx::sys_wait_self_ticks(wait);
+            }
+        } else if !app.pump_one_poster(&mut window) {
+            let wait = app.player.as_mut().map_or(16, |p| p.next_wake_ms());
+            if wait > 0 {
+                let _ = sex_pdx::sys_wait_self_ticks(wait);
+            }
         }
     }
 }

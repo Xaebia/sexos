@@ -68,6 +68,73 @@ pub fn fill(vault: &Vault, page_url: &str, chosen: EntryId) -> Option<Fill> {
     Some(Fill { origin: Origin::parse(page_url)?, username: d.summary.username.clone(), password: d.password })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    InvalidOrigin,
+    InsecureOrigin,
+    EmptyPassword,
+    ControlChars,
+    AlreadyStored,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveAction {
+    NewEntry,
+    UpdateEntry(EntryId),
+}
+
+/// Ephemeral submit-capture proposal validated against exact origin and secure context.
+/// Password bytes are wrapped in `Zeroizing<String>` and never `Clone`/`Debug`.
+pub struct SubmitProposal {
+    pub origin: Origin,
+    pub username: String,
+    pub password: Zeroizing<String>,
+    pub action: SaveAction,
+}
+
+fn is_secure_origin(o: &Origin) -> bool {
+    o.scheme == "https" || (o.scheme == "http" && (o.host == "localhost" || o.host == "127.0.0.1"))
+}
+
+/// Validates a submitted form credential against `page_url` and an optional unlocked `Vault`.
+pub fn prepare_save_proposal(
+    vault: Option<&Vault>,
+    page_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<SubmitProposal, SaveError> {
+    let origin = Origin::parse(page_url).ok_or(SaveError::InvalidOrigin)?;
+    if !is_secure_origin(&origin) {
+        return Err(SaveError::InsecureOrigin);
+    }
+    if password.is_empty() {
+        return Err(SaveError::EmptyPassword);
+    }
+    if username.chars().any(char::is_control) || password.chars().any(char::is_control) {
+        return Err(SaveError::ControlChars);
+    }
+    let mut action = SaveAction::NewEntry;
+    if let Some(v) = vault {
+        for cand in candidates(v, page_url) {
+            if cand.username == username {
+                if let Some(detail) = v.detail(cand.id) {
+                    if detail.password.as_str() == password {
+                        return Err(SaveError::AlreadyStored);
+                    }
+                    action = SaveAction::UpdateEntry(cand.id);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(SubmitProposal {
+        origin,
+        username: String::from(username),
+        password: Zeroizing::new(String::from(password)),
+        action,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +161,31 @@ mod tests {
         let f = fill(&v, page, mail).unwrap();
         assert_eq!((f.username.as_str(), f.password.as_str(), f.origin.host.as_str()), ("me", "pw", "mail.example.org"));
         assert!(fill(&v, page, other).is_none(), "an entry for another origin is refused");
+    }
+
+    #[test]
+    fn submit_capture_enforces_secure_origin_and_detects_existing_entries() {
+        let mut v = Vault::create("v", &mut "p".to_string(), Kdf::TEST_ONLY);
+        let id = v.add(NewEntry {
+            title: "Mail".into(),
+            username: "me".into(),
+            password: Zeroizing::new("pw1".into()),
+            url: "https://mail.example.org/".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            prepare_save_proposal(Some(&v), "http://mail.example.org/login", "me", "pw2").err(),
+            Some(SaveError::InsecureOrigin)
+        );
+        assert_eq!(
+            prepare_save_proposal(Some(&v), "https://mail.example.org/login", "me", "pw1").err(),
+            Some(SaveError::AlreadyStored)
+        );
+        let upd = prepare_save_proposal(Some(&v), "https://mail.example.org/login", "me", "pw2").unwrap();
+        assert_eq!(upd.action, SaveAction::UpdateEntry(id));
+        assert_eq!(upd.password.as_str(), "pw2");
+
+        let new_p = prepare_save_proposal(Some(&v), "http://localhost:8080/login", "dev", "pw3").unwrap();
+        assert_eq!(new_p.action, SaveAction::NewEntry);
     }
 }

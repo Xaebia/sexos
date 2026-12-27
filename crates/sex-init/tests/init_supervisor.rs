@@ -7,10 +7,11 @@
 //! - `sv` CLI command parser, executor, critical-service guards, and tabular status output
 
 use sex_init::{
-    default_sexos_table, execute, parse_command, plan_boot_waves, validate_table, Doctor,
-    IssueKind, RestartPolicy, ServiceEntry, ServiceKind, ServiceState, ServiceTable, Severity,
-    Supervisor, SupervisorAction, SvCommand, SvError, ValidationError, DEFAULT_BACKOFF_MS,
-    HEALTHY_UPTIME_RESET_MS, MAX_BACKOFF_MS,
+    default_sexos_table, execute, parse_command, plan_boot_waves, validate_table, BootStage,
+    Doctor, IssueKind, RestartPolicy, ServiceEntry, ServiceKind, ServiceState, ServiceTable,
+    Severity, Supervisor, SupervisorAction, SvCommand, SvError, TantalizeScheduler,
+    ValidationError, DEFAULT_BACKOFF_MS, HEALTHY_UPTIME_RESET_MS, MAX_BACKOFF_MS,
+    POST_DESKTOP_FALLBACK_MS,
 };
 
 #[test]
@@ -400,4 +401,285 @@ fn sv_cli_operations_and_critical_guards() {
     let fix_out = execute(&mut table, &mut sup, parse_command("sv fix").unwrap(), 65_100, true).unwrap();
     assert!(fix_out.contains("[FIXED] quil"));
     assert!(!table.get("quil").unwrap().enabled);
+}
+
+#[test]
+fn tantalize_parallel_boot_prewarms_display_launches_spindle_early_and_defers_post_desktop() {
+    let mut table = default_sexos_table();
+    table.set_enabled("tether", true);
+    let mut sched = TantalizeScheduler::from_table(&table, 0).expect("valid schedule");
+
+    // Prewarm stage contains Display, Drive, Input; Essential contains Files, Shell, Bar, Spindle.
+    assert_eq!(sched.stage_of("sexdisplay"), Some(BootStage::Prewarm));
+    assert_eq!(sched.stage_of("sexdrive"), Some(BootStage::Prewarm));
+    assert_eq!(sched.stage_of("sexinput"), Some(BootStage::Prewarm));
+    assert_eq!(sched.stage_of("spindle"), Some(BootStage::Essential));
+    assert_eq!(sched.stage_of("denim"), Some(BootStage::PostDesktop));
+    assert_eq!(sched.stage_of("tether"), Some(BootStage::PostDesktop));
+
+    // Wave 0 launches Prewarm services concurrently with sexdisplay first; PostDesktop stays deferred!
+    let w0 = sched.poll_ready(10);
+    let names0: Vec<&str> = w0.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names0, vec!["sexdisplay", "sexdrive", "sexinput"]);
+    assert!(!names0.contains(&"denim"));
+    assert!(!names0.contains(&"sexnet"));
+
+    // Drive finishes -> sexfiles unlocks immediately even before sexdisplay/sexinput finish.
+    sched.mark_ready("sexdrive", 20);
+    let w1 = sched.poll_ready(20);
+    assert_eq!(w1.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["sexfiles"]);
+
+    // Display + Input + Files finish -> silk-shell unlocks.
+    sched.mark_ready("sexdisplay", 25);
+    sched.mark_ready("sexinput", 28);
+    sched.mark_ready("sexfiles", 35);
+    let w2 = sched.poll_ready(35);
+    assert_eq!(w2.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["silk-shell"]);
+
+    // Shell finishes -> spindle launches right alongside silkbar (spindle prioritized first!).
+    sched.mark_ready("silk-shell", 50);
+    let w3 = sched.poll_ready(50);
+    assert_eq!(
+        w3.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        vec!["spindle", "silkbar"]
+    );
+    sched.mark_ready("silkbar", 60);
+    sched.mark_ready("spindle", 65);
+
+    // Before `[boot.desktop.shown]` (and before fallback), PostDesktop stays held.
+    assert!(sched.poll_ready(70).is_empty());
+
+    // `[boot.desktop.shown]` arrives -> PostDesktop services release concurrently in DAG order!
+    assert!(sched.on_desktop_shown(75));
+    let post0 = sched.poll_ready(75);
+    let post0_names: Vec<&str> = post0.iter().map(|l| l.name.as_str()).collect();
+    assert!(post0_names.contains(&"sexnet"));
+    assert!(post0_names.contains(&"sexusb"));
+    assert!(post0_names.contains(&"denim"));
+    assert!(post0_names.contains(&"saddle"));
+    // Tether still waits on sexnet (exact dependency order preserved).
+    assert!(!post0_names.contains(&"tether"));
+    sched.mark_ready("sexnet", 90);
+    let post1 = sched.poll_ready(90);
+    assert!(post1.iter().any(|l| l.name == "tether"));
+}
+
+#[test]
+fn tantalize_deterministic_host_timing_beats_sequential_without_blocking_spindle_or_tether() {
+    let mut table = default_sexos_table();
+    table.set_enabled("tether", true);
+    let sched = TantalizeScheduler::from_table(&table, 0).expect("valid schedule");
+
+    let mut costs = std::collections::BTreeMap::new();
+    costs.insert("sexdisplay", 40);
+    costs.insert("sexdrive", 35);
+    costs.insert("sexinput", 20);
+    costs.insert("sexfiles", 45);
+    costs.insert("silk-shell", 60);
+    costs.insert("silkbar", 25);
+    costs.insert("spindle", 30);
+    costs.insert("sexnet", 50);
+    costs.insert("sexusb", 40);
+    costs.insert("sexacpi", 30);
+    costs.insert("denim", 25);
+    costs.insert("saddle", 20);
+    costs.insert("sexbell", 20);
+    costs.insert("cufflinks", 20);
+    costs.insert("tether", 35);
+
+    let report = sched.simulate_parallel_boot(&costs);
+    // Critical path to desktop: max(sexdisplay=40, sexdrive=35+sexfiles=45, sexinput=20)=80 + silk-shell(60) + silkbar(25) = 165ms
+    // vs sequential sum (~480ms)!
+    assert!(
+        report.parallel_desktop_ms < report.sequential_desktop_ms / 2,
+        "parallel desktop {}ms must beat half of sequential {}ms",
+        report.parallel_desktop_ms,
+        report.sequential_desktop_ms
+    );
+    assert!(report.desktop_speedup_x100 >= 250);
+    // Spindle becomes ready as soon as silk-shell + spindle complete (80 + 60 + 30 = 170ms), never blocked by PostDesktop!
+    assert_eq!(report.parallel_spindle_ms, 170);
+    assert_eq!(report.launch_order[0], "sexdisplay");
+
+    // Also verify safety fallback unlocks PostDesktop if desktop_shown never fires.
+    let mut headless = TantalizeScheduler::from_table(&table, 1_000).unwrap();
+    let _ = headless.poll_ready(1_000);
+    assert!(headless.poll_ready(1_000 + POST_DESKTOP_FALLBACK_MS - 1).is_empty());
+    assert!(!headless.poll_ready(1_000 + POST_DESKTOP_FALLBACK_MS).is_empty());
+}
+
+#[test]
+fn upgraded_machine_fixture_preserves_dependency_order_and_existing_settings() {
+    // Rule 1: Simulate an upgraded machine with an older `/system/sv.cfg` (no stage fields,
+    // custom user app, tether enabled, and a custom dependency from sexfiles -> sexacpi).
+    let legacy_cfg = "\
+# Existing machine /system/sv.cfg from prior SexOS release
+sexdisplay kind=service enabled=1 restart=always after=- max_restarts=8 backoff_ms=250
+sexdrive kind=service enabled=1 restart=always after=- max_restarts=8 backoff_ms=250
+sexinput kind=service enabled=1 restart=always after=- max_restarts=8 backoff_ms=250
+sexacpi kind=service enabled=1 restart=always after=- max_restarts=5 backoff_ms=500
+sexfiles kind=service enabled=1 restart=always after=sexdrive,sexacpi max_restarts=8 backoff_ms=250
+silk-shell kind=service enabled=1 restart=always after=sexdisplay,sexfiles,sexinput max_restarts=8 backoff_ms=250
+silkbar kind=service enabled=1 restart=always after=sexdisplay,silk-shell max_restarts=8 backoff_ms=500
+spindle kind=app enabled=1 restart=on-failure after=silk-shell max_restarts=3 backoff_ms=500
+sexnet kind=service enabled=1 restart=always after=- max_restarts=8 backoff_ms=500
+tether kind=app enabled=1 restart=on-failure after=silk-shell,sexnet max_restarts=3 backoff_ms=1000
+my-editor kind=app enabled=1 restart=never after=sexfiles,silk-shell max_restarts=0 backoff_ms=0
+quil kind=app enabled=0 restart=never after=silk-shell,sexfiles max_restarts=0 backoff_ms=0
+";
+    let mut table = ServiceTable::parse(legacy_cfg).expect("legacy /system/sv.cfg must parse");
+    let mut sup = Supervisor::from_table(&table);
+    let report = Doctor::fix(&mut table, &mut sup, true);
+    assert!(report.parse_warnings.is_empty());
+
+    // Existing settings preserved intact: tether & my-editor stay enabled, quil stays disabled.
+    assert!(table.get("tether").unwrap().enabled);
+    assert!(table.get("my-editor").unwrap().enabled);
+    assert!(!table.get("quil").unwrap().enabled);
+
+    let mut sched = TantalizeScheduler::from_table(&table, 0).expect("upgraded table valid");
+    // Because sexfiles (Essential) depends on sexacpi, Tantalize MUST promote sexacpi out of PostDesktop
+    // so early boot never deadlocks!
+    assert_eq!(sched.stage_of("sexacpi"), Some(BootStage::Essential));
+
+    let w0: Vec<String> = sched.poll_ready(0).into_iter().map(|l| l.name).collect();
+    assert!(w0.contains(&"sexdisplay".to_string()));
+    assert!(w0.contains(&"sexdrive".to_string()));
+    assert!(w0.contains(&"sexacpi".to_string()));
+    assert!(!w0.contains(&"sexfiles".to_string()), "sexfiles must wait for sexdrive + sexacpi");
+    assert!(!w0.contains(&"tether".to_string()), "tether stays PostDesktop");
+
+    // Only sexdrive ready -> sexfiles still blocked on sexacpi!
+    sched.mark_ready("sexdrive", 10);
+    assert!(sched.poll_ready(10).is_empty());
+
+    // sexacpi ready -> sexfiles unlocks!
+    sched.mark_ready("sexacpi", 20);
+    let w1: Vec<String> = sched.poll_ready(20).into_iter().map(|l| l.name).collect();
+    assert_eq!(w1, vec!["sexfiles"]);
+
+    // Verify exact dependency order across full simulated boot.
+    let sim = sched.simulate_parallel_boot(&std::collections::BTreeMap::new());
+    let pos = |name: &str| sim.launch_order.iter().position(|n| n == name).unwrap();
+    assert!(pos("sexdrive") < pos("sexfiles"));
+    assert!(pos("sexacpi") < pos("sexfiles"));
+    assert!(pos("sexfiles") < pos("silk-shell"));
+    assert!(pos("silk-shell") < pos("spindle"));
+    assert!(pos("sexnet") < pos("tether"));
+    assert!(pos("silk-shell") < pos("my-editor"));
+}
+
+#[test]
+fn tantalize_caller_authorization_rejects_unprivileged_and_wrong_senders() {
+    use sex_init::{
+        authorize_control_op, pack_tantalize_stats, unpack_tantalize_stats, OP_DESKTOP_SHOWN,
+        OP_DOCTOR, OP_FIX, OP_PING, OP_REPORT_EXIT, OP_RESTART, OP_TANTALIZE_STATS,
+        OP_UNQUARANTINE, PD_DISPLAY, PD_SHELL, PD_SPINDLE_VIEWS,
+    };
+
+    // OP_DESKTOP_SHOWN: ONLY sexdisplay (PD 1). Shell, Spindle, kernel, and apps must be denied.
+    assert!(authorize_control_op(PD_DISPLAY, OP_DESKTOP_SHOWN));
+    for denied in [0, PD_SHELL, 11, PD_SPINDLE_VIEWS[0], 15, 32, 99] {
+        assert!(
+            !authorize_control_op(denied, OP_DESKTOP_SHOWN),
+            "caller {} must not authorize OP_DESKTOP_SHOWN",
+            denied
+        );
+    }
+
+    // OP_TANTALIZE_STATS: ONLY silk-shell (PD 3) and Spindle ([12, 28, 29]).
+    assert!(authorize_control_op(PD_SHELL, OP_TANTALIZE_STATS));
+    for sp in PD_SPINDLE_VIEWS {
+        assert!(authorize_control_op(sp, OP_TANTALIZE_STATS));
+    }
+    for denied in [0, PD_DISPLAY, 11, 15, 32, 50, 99] {
+        assert!(
+            !authorize_control_op(denied, OP_TANTALIZE_STATS),
+            "caller {} must not read OP_TANTALIZE_STATS",
+            denied
+        );
+    }
+
+    // Mutating supervisor operations: ONLY kernel (0), silk-shell (3), or Spindle ([12, 28, 29]).
+    for op in [OP_FIX, OP_REPORT_EXIT, OP_RESTART, OP_UNQUARANTINE] {
+        assert!(authorize_control_op(0, op));
+        assert!(authorize_control_op(PD_SHELL, op));
+        assert!(authorize_control_op(PD_SPINDLE_VIEWS[0], op));
+        assert!(!authorize_control_op(PD_DISPLAY, op));
+        assert!(!authorize_control_op(15, op));
+        assert!(!authorize_control_op(40, op));
+    }
+
+    // Read-only ping/doctor allowed for core system services, denied for arbitrary apps (e.g. 15, 35).
+    assert!(authorize_control_op(PD_SHELL, OP_PING));
+    assert!(authorize_control_op(PD_SPINDLE_VIEWS[0], OP_DOCTOR));
+    assert!(!authorize_control_op(15, OP_PING));
+    assert!(!authorize_control_op(35, OP_DOCTOR));
+
+    // Stats wire packing round-trips pre/ess/post/shown cleanly and rejects untagged words.
+    let packed = pack_tantalize_stats(3, 4, 9, true);
+    assert_eq!(unpack_tantalize_stats(packed), Some((3, 4, 9, true)));
+    let packed_unshown = pack_tantalize_stats(3, 4, 9, false);
+    assert_eq!(unpack_tantalize_stats(packed_unshown), Some((3, 4, 9, false)));
+    assert_eq!(unpack_tantalize_stats(0), None);
+}
+
+#[test]
+fn spindle_and_tether_still_start_when_optional_services_fail_or_hang() {
+    use sex_init::{default_sexos_table, Supervisor, SupervisorAction, TantalizeScheduler};
+
+    let mut table = default_sexos_table();
+    table.set_enabled("tether", true);
+    let mut sched = TantalizeScheduler::from_table(&table, 0).expect("valid schedule");
+    let mut sup = Supervisor::from_table(&table);
+
+    // Launch Prewarm Wave 0 (sexdisplay, sexdrive, sexinput) and bring up core critical path.
+    let w0 = sched.poll_ready(10);
+    assert!(w0.iter().any(|l| l.name == "sexdisplay"));
+    sched.mark_ready("sexdisplay", 20);
+    sched.mark_ready("sexdrive", 25);
+    sched.mark_ready("sexinput", 30);
+
+    // Essential sexfiles unlocks and finishes.
+    let w1 = sched.poll_ready(35);
+    assert_eq!(w1.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["sexfiles"]);
+    sched.mark_ready("sexfiles", 45);
+
+    // Essential silk-shell unlocks and finishes -> Spindle MUST launch even though
+    // optional services (sexacpi, denim, saddle, sexusb, sexbell, cufflinks) have NOT started or failed!
+    let w2 = sched.poll_ready(50);
+    assert_eq!(w2.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["silk-shell"]);
+    sched.mark_ready("silk-shell", 60);
+
+    let w3: Vec<String> = sched.poll_ready(65).into_iter().map(|l| l.name).collect();
+    assert!(w3.contains(&"spindle".to_string()), "Spindle must launch without optional services");
+    assert_eq!(w3[0], "spindle", "Spindle keeps top Essential priority");
+    sched.mark_ready("silkbar", 70);
+    sched.mark_ready("spindle", 72);
+
+    // Optional services fail / crash-loop into quarantine or hang forever without calling mark_ready.
+    for opt in ["sexacpi", "denim", "saddle"] {
+        let entry = table.get(opt).unwrap().clone();
+        for attempt in 0..=entry.max_restarts {
+            let act = sup.report_exit(&entry, -1, 75 + attempt as u64);
+            if attempt == entry.max_restarts {
+                assert!(matches!(act, Some(SupervisorAction::Quarantined { .. })));
+            }
+        }
+    }
+    // `sexusb` stays hung forever (never mark_ready), blocking only `sexbell` and `cufflinks`.
+
+    // Desktop painted -> PostDesktop unlocks; Tether depends ONLY on `silk-shell` + `sexnet`.
+    assert!(sched.on_desktop_shown(80));
+    let post0: Vec<String> = sched.poll_ready(80).into_iter().map(|l| l.name).collect();
+    assert!(post0.contains(&"sexnet".to_string()));
+    sched.mark_ready("sexnet", 95);
+
+    // Even with sexacpi/denim/saddle quarantined and sexusb hung, Tether MUST launch once sexnet is ready!
+    let post1: Vec<String> = sched.poll_ready(100).into_iter().map(|l| l.name).collect();
+    assert!(
+        post1.contains(&"tether".to_string()),
+        "Tether must still start when optional services fail or hang: got {:?}",
+        post1
+    );
 }

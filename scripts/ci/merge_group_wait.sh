@@ -24,6 +24,11 @@
 #     when it passes, the entries ahead of it and itself merge while the deeper ones are
 #     still testing, so one bad PR deep in the line no longer holds back the front
 #     (2026-12-22: nothing landed for 15 hours while the two deepest groups failed in turn).
+#   * a run that has waited MQ_MAX_WAIT minutes (default 120) runs every gate itself: when
+#     the deeper groups keep being rebuilt (dequeues, jumps), a waiter never sees a deeper
+#     result, hits the job time limit untested and GitHub drops its PR as CI_FAILURE
+#     (2026-12-26: #1865 waited 5 hours at the front of the queue and was removed).
+#     120 minutes of waiting plus a full run (~3 hours) stays inside the queue's 360.
 #
 # Env: GH_TOKEN (checks: read, actions: write), REPO, RUN_ID, REF (the group branch),
 # POLL (seconds, default 60). Writes MQ_MIRROR=1 to $GITHUB_ENV when a deeper entry passed.
@@ -31,6 +36,8 @@ set -euo pipefail
 POLL="${POLL:-60}"
 MQ_RUNNERS="${MQ_RUNNERS:-2}"
 MQ_ANCHOR="${MQ_ANCHOR:-4}"
+MQ_MAX_WAIT="${MQ_MAX_WAIT:-120}"
+started="$(date +%s)"
 me="refs/heads/$REF"
 cancel() {
   echo "[merge-group] $1: cancelling this run"
@@ -76,6 +83,11 @@ while :; do
   # instead of after GitHub removes the failed entry (minutes to an hour later).
   if [ -n "$failed" ] && [ "$alive" -lt "$MQ_RUNNERS" ]; then
     echo "[merge-group] ${failed#refs/heads/} holds $REF and its build failed ($alive deeper still running): running every gate now"
+    exit 0
+  fi
+  waited=$(( ($(date +%s) - started) / 60 ))
+  if [ "$waited" -ge "$MQ_MAX_WAIT" ]; then
+    echo "[merge-group] $REF waited ${waited} min (limit $MQ_MAX_WAIT) without a deeper result: running every gate"
     exit 0
   fi
   [ "$first" = 0 ] || echo "[merge-group] $REF waits: ${deeper#refs/heads/} holds it and runs the gates"

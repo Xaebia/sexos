@@ -105,7 +105,9 @@ pub(crate) unsafe fn shell_close_poll() {
 }
 const _: () = assert!(app_custody::CLOSE_ASK==sex_pdx::app_lifecycle::CLOSE_ASK
     && app_custody::CLOSE_CONFIRMED==sex_pdx::app_lifecycle::CLOSE_CONFIRMED
-    && app_custody::DECLINE_UNSAVED==sex_pdx::app_lifecycle::DECLINE_UNSAVED);
+    && app_custody::DECLINE_UNSAVED==sex_pdx::app_lifecycle::DECLINE_UNSAVED
+    && 0x348==sex_pdx::usb_auth::OP_USB_FIDO
+    && 0x349==sex_pdx::usb_auth::OP_USB_FINGERPRINT);
 /// Ends a program row now. Its pages are gone, but a program waiting for an event would
 /// not run to notice: a confirmed Close wakes it, it faults, and its run is retired.
 pub(crate) unsafe fn force_end_and_wake(e:&app_custody::Entry)->bool {

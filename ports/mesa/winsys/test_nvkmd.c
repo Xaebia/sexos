@@ -466,6 +466,7 @@ int main(void)
     * zeroed, at the same GPU address, without a call to the service. */
    struct nvkmd_mem *again;
    assert(nvkmd_dev_alloc_mem(dev, NULL, 1u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &again) == VK_SUCCESS);
+   assert(!again->zeroed);
    void *again_map;
    assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
    memset(again_map, 0x5a, 1u << 20);
@@ -474,7 +475,7 @@ int main(void)
    nvkmd_mem_unref(again);
    assert(map_count == maps_with);
    assert(nvkmd_dev_alloc_mem(dev, NULL, 1u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &again) == VK_SUCCESS);
-   assert(again->va->addr == again_addr && map_count == maps_with);
+   assert(again->va->addr == again_addr && map_count == maps_with && again->zeroed);
    assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
    assert(((const uint8_t *)again_map)[0] == 0 && ((const uint8_t *)again_map)[(1u << 20) - 1] == 0);
    nvkmd_mem_unref(again);

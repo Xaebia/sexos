@@ -307,3 +307,21 @@ fn periodic_wave_plays_its_harmonic() {
     t.quanta(40);
     assert_eq!(loudest(&mut t, &c, &a).0, 56); // 1320 * 2048 / 48000 = 56.3
 }
+
+#[test]
+fn worklet_node_processes_params_and_messages() {
+    let mut t = T::new();
+    let c = t.offline(2, 512, 48_000);
+    let osc = t.node(&c, "oscillator", "");
+    let w = t.call(&["node", &c, "worklet", "gain-proc"]).unwrap();
+    t.connect(&c, &osc, &w);
+    t.connect(&c, &w, "0");
+    t.call(&["worklet_param", &c, &w, "0", "value", "0.25"]).unwrap();
+    t.call(&["worklet_msg", &c, &w, "event", "1", "42"]).unwrap();
+    t.call(&["start", &c, &osc, "0"]).unwrap();
+    let s = t.render(&c);
+    assert_eq!(s.len(), 1024);
+    assert!(s.iter().any(|&v| v.abs() > 0.05 && v.abs() < 0.35), "worklet attenuated signal");
+    let reply = t.call(&["worklet_recv", &c, &w]).expect("telemetry reply");
+    assert!(reply.starts_with("telemetry\t1\t"), "{reply}");
+}

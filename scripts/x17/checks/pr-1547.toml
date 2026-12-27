@@ -1,0 +1,33 @@
+# PR 1547: Hardware Breadth (multi-monitor topology, USB FIDO2/fingerprint PDX gates,
+# multi-cam SexUVC, and BT HFP/AAC) on the Alienware x17 R1 (x17 integrated UVC 0x0c45:0x6d18).
+name = "pr-1547"
+about = "Multi-monitor query, USB FIDO2/fingerprint routes, SexUVC health, zero driver crashes"
+proof = "P3"
+
+[[step]]
+send = "monitors"
+wait = 6
+expect = ['monitors: count=\d+ virtual=\d+x\d+']
+forbid = ['timed out', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "fido"
+wait = 6
+expect = ['fido: (present=|no CTAP2 security key attached)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "fp"
+wait = 6
+expect = ['fp: (ready=|no USB fingerprint sensor attached)']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw sexuvc"
+wait = 6
+forbid = ['sexuvc\.panic', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexusb', 'sexuvc', 'cufflinks', 'sexdisplay']

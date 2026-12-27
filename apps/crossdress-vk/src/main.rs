@@ -314,6 +314,21 @@ fn take_window_events(window: &mut Window) {
                     Kind::Leave => {}
                 }
             }
+            Event::Resize { width, height } => {
+                // sex_app::Window::poll already updated window.size(); Nvk::surface_extent
+                // and HOST_DISPLAY read it directly. Also refresh the bound WSI target for
+                // Mesa builds that sync surface size on query/acquire/present.
+                static LAST_RESIZE: AtomicU64 = AtomicU64::new(0);
+                let packed = ((width as u64) << 32) | (height as u64 & 0xFFFF_FFFF);
+                if LAST_RESIZE.swap(packed, Relaxed) != packed {
+                    log(&format!("[crossdress.vk.resize] size={width}x{height}"));
+                    let id = LAST_SURFACE_ID.load(Relaxed) as u32;
+                    if id != 0 && width > 0 && height > 0 {
+                        let target = WsiTarget { width: width as u32, height: height as u32, present, user: window as *mut Window as *mut c_void };
+                        let _ = unsafe { sexos_nvk_wsi_bind_surface(id, &target) };
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -339,11 +354,18 @@ unsafe extern "C" {
     fn sexos_nvk_wsi_may_skip() -> bool;
     fn sexos_nvk_gpu_trace_on();
     fn sexos_nvk_gpu_trace_take(out: *mut GpuTrace);
+    fn sexos_nvk_memory_trace_take(out: *mut MemoryTrace);
 }
 /// Batches counted, then nanoseconds: the RTX worked, had nothing handed over, had not begun.
 #[repr(C)]
 #[derive(Default)]
 struct GpuTrace { batches: u64, busy_ns: u64, cpu_ns: u64, start_ns: u64, call_tsc: [u64; 3] }
+/// What keeping the game's freed memory for its next allocation costs.
+#[repr(C)]
+#[derive(Default)]
+struct MemoryTrace { washes: u64, wash_bytes: u64, wash_ns: u64, reused: u64, cleared_bytes: u64, fresh: u64 }
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_memory_trace_take(_: *mut MemoryTrace) {}
 /// `--present-wait`: a present waits for its frame, to compare with the early one.
 static PRESENT_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--display-wait`: a frame waits until Display has a page for it, to compare.
@@ -366,12 +388,21 @@ unsafe fn sexos_nvk_wsi_show_pending() -> bool { false }
 #[cfg(not(feature = "nvk"))]
 unsafe fn sexos_nvk_wsi_may_skip() -> bool { false }
 
+/// Last surface id bound to this program's window (for resize updates).
+static LAST_SURFACE_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Mesa NVK, linked into this program, as the bridge's driver.
 struct Nvk { window: *mut Window, surfaces: u32 }
 
 impl Platform for Nvk {
     fn proc_addr(&mut self, instance: u64, name: &CStr) -> usize { unsafe { vk_icdGetInstanceProcAddr(instance, name.as_ptr()) } }
     fn surface_extension(&self) -> Option<&'static CStr> { Some(c"VK_SEXOS_surface") }
+    fn surface_extent(&mut self) -> Option<(u32, u32)> {
+        let window = unsafe { &mut *self.window };
+        take_window_events(window);
+        let (w, h) = window.size();
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
+    }
     /// The Windows program's window is this program's window: one surface at a time
     /// gets its frames (the HWND is not looked at yet; Wine's window stack comes later).
     fn create_surface(&mut self, instance: u64, hinstance: u64, hwnd: u64) -> Result<u64, i32> {
@@ -385,6 +416,7 @@ impl Platform for Nvk {
         // One host thread serves all the cell's threads, so a present that waits for the
         // GPU stops the whole game. Finished frames are shown from `callback` and `sleep`.
         unsafe { sexos_nvk_wsi_defer_presents(!PRESENT_WAITS.load(Relaxed)); }
+        LAST_SURFACE_ID.store(id as u64, Relaxed);
         let create = self.proc_addr(instance, c"vkCreateSexosSurfaceSEX");
         if create == 0 { return Err(ERROR_EXTENSION_NOT_PRESENT); }
         let create: unsafe extern "C" fn(u64, *const SurfaceInfo, *const c_void, *mut u64) -> i32 = unsafe { core::mem::transmute(create) };
@@ -502,6 +534,9 @@ impl Cost {
         // On lines of their own: the log cuts a line at about 290 characters.
         let on = self.on.iter().enumerate().filter(|c| *c.1 != 0).map(|(id, n)| format!("{id}:{n}")).collect::<Vec<_>>().join("+");
         for part in self.cores.busy().chunks(16) { log(&format!("[crossdress.vk.cores] apic={on} cores={}", part.join("+"))); }
+        let mut m = MemoryTrace::default();
+        unsafe { sexos_nvk_memory_trace_take(&mut m); }
+        log(&format!("[crossdress.vk.memory] washes={} wash_mib={} wash_us={} reused={} cleared_mib={} fresh={}", m.washes, m.wash_bytes >> 20, m.wash_ns / 1000, m.reused, m.cleared_bytes >> 20, m.fresh));
         if GPU_TIME.load(Relaxed) {
             let mut g = GpuTrace::default();
             unsafe { sexos_nvk_gpu_trace_take(&mut g); }

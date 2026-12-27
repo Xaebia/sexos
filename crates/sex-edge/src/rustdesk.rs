@@ -79,6 +79,8 @@ pub enum RustDeskError {
     PeerNotFound,
     PeerOffline,
     UnauthorizedKey,
+    MissingServerKey,
+    InvalidServerKey,
     SessionNotFound,
     SessionAlreadyPaired,
     SessionNotPaired,
@@ -223,31 +225,69 @@ pub struct HbbsServer {
     pub limits: RustDeskLimits,
     pub relay_host: String,
     pub relay_port: u16,
-    /// Optional 32-byte server key (`-k` key-only mode). When set, `PunchHole` / `RequestRelay`
-    /// must supply a matching key.
+    /// Required 32-byte server key (`-k` key-only mode). When `None` or all-zero,
+    /// `PunchHole` and `RequestRelay` fail closed (`MissingServerKey` / `InvalidServerKey`)
+    /// rather than falling back to any static secret.
     pub server_key: Option<[u8; 32]>,
     peers: BTreeMap<String, RegisteredPeer>,
     next_relay_seq: u64,
-    ticket_secret: [u8; 32],
 }
 
 impl HbbsServer {
+    /// Creates an `HbbsServer` with an explicit non-zero 32-byte server key.
+    ///
+    /// Rejects all-zero keys with [`RustDeskError::InvalidServerKey`].
+    pub fn new_with_key(
+        relay_host: impl Into<String>,
+        relay_port: u16,
+        limits: RustDeskLimits,
+        server_key: [u8; 32],
+    ) -> Result<Self, RustDeskError> {
+        if server_key == [0u8; 32] {
+            return Err(RustDeskError::InvalidServerKey);
+        }
+        Ok(Self {
+            limits,
+            relay_host: relay_host.into(),
+            relay_port,
+            server_key: Some(server_key),
+            peers: BTreeMap::new(),
+            next_relay_seq: 1,
+        })
+    }
+
+    /// Creates an `HbbsServer`. If `server_key` is `None` or all-zero, no static fallback
+    /// key is installed and `PunchHole` / `RequestRelay` fail closed until a valid key is
+    /// configured via [`Self::set_server_key`].
     pub fn new(
         relay_host: impl Into<String>,
         relay_port: u16,
         limits: RustDeskLimits,
         server_key: Option<[u8; 32]>,
     ) -> Self {
-        let secret = server_key.unwrap_or([0x5a; 32]);
+        let valid_key = server_key.filter(|k| *k != [0u8; 32]);
         Self {
             limits,
             relay_host: relay_host.into(),
             relay_port,
-            server_key,
+            server_key: valid_key,
             peers: BTreeMap::new(),
             next_relay_seq: 1,
-            ticket_secret: secret,
         }
+    }
+
+    /// Returns `true` when a valid non-zero server/ticket key is configured.
+    pub fn has_server_key(&self) -> bool {
+        self.active_key().is_ok()
+    }
+
+    /// Configures or rotates the 32-byte server/ticket key, rejecting all-zero keys.
+    pub fn set_server_key(&mut self, server_key: [u8; 32]) -> Result<(), RustDeskError> {
+        if server_key == [0u8; 32] {
+            return Err(RustDeskError::InvalidServerKey);
+        }
+        self.server_key = Some(server_key);
+        Ok(())
     }
 
     pub fn peer_count(&self) -> usize {
@@ -344,10 +384,10 @@ impl HbbsServer {
                 nat_type,
                 access_key,
             } => {
-                if !self.check_key(access_key) {
+                if let Err(err) = self.check_key(access_key) {
                     return vec![HbbsAction::Reply {
                         to: from_addr,
-                        response: HbbsResponse::Error(RustDeskError::UnauthorizedKey),
+                        response: HbbsResponse::Error(err),
                     }];
                 }
                 let Some(target) = self.peers.get(&target_id).cloned() else {
@@ -371,7 +411,16 @@ impl HbbsServer {
                 let needs_relay =
                     nat_type == NatType::Symmetric || target.nat_type == NatType::Symmetric;
                 let relay_fallback = if needs_relay {
-                    Some(self.mint_relay_ticket(&requester_id, &target_id, target.public_key, now_ms))
+                    match self.mint_relay_ticket(&requester_id, &target_id, target.public_key, now_ms)
+                    {
+                        Ok(ticket) => Some(ticket),
+                        Err(err) => {
+                            return vec![HbbsAction::Reply {
+                                to: from_addr,
+                                response: HbbsResponse::Error(err),
+                            }];
+                        }
+                    }
                 } else {
                     None
                 };
@@ -411,10 +460,10 @@ impl HbbsServer {
                 target_id,
                 access_key,
             } => {
-                if !self.check_key(access_key) {
+                if let Err(err) = self.check_key(access_key) {
                     return vec![HbbsAction::Reply {
                         to: from_addr,
-                        response: HbbsResponse::Error(RustDeskError::UnauthorizedKey),
+                        response: HbbsResponse::Error(err),
                     }];
                 }
                 let Some(target) = self.peers.get(&target_id).cloned() else {
@@ -430,7 +479,16 @@ impl HbbsServer {
                     }];
                 }
                 let ticket =
-                    self.mint_relay_ticket(&requester_id, &target_id, target.public_key, now_ms);
+                    match self.mint_relay_ticket(&requester_id, &target_id, target.public_key, now_ms)
+                    {
+                        Ok(t) => t,
+                        Err(err) => {
+                            return vec![HbbsAction::Reply {
+                                to: from_addr,
+                                response: HbbsResponse::Error(err),
+                            }];
+                        }
+                    };
                 vec![
                     HbbsAction::Reply {
                         to: from_addr,
@@ -477,10 +535,20 @@ impl HbbsServer {
         before.saturating_sub(self.peers.len())
     }
 
-    fn check_key(&self, provided: Option<[u8; 32]>) -> bool {
-        match self.server_key {
-            None => true,
-            Some(expected) => provided.is_some_and(|k| ct_eq(&k, &expected)),
+    fn active_key(&self) -> Result<[u8; 32], RustDeskError> {
+        let key = self.server_key.ok_or(RustDeskError::MissingServerKey)?;
+        if key == [0u8; 32] {
+            return Err(RustDeskError::InvalidServerKey);
+        }
+        Ok(key)
+    }
+
+    fn check_key(&self, provided: Option<[u8; 32]>) -> Result<(), RustDeskError> {
+        let expected = self.active_key()?;
+        if provided.is_some_and(|k| ct_eq(&k, &expected)) {
+            Ok(())
+        } else {
+            Err(RustDeskError::UnauthorizedKey)
         }
     }
 
@@ -490,21 +558,22 @@ impl HbbsServer {
         target_id: &str,
         target_pk: [u8; 32],
         now_ms: u64,
-    ) -> RelayTicket {
+    ) -> Result<RelayTicket, RustDeskError> {
+        let secret = self.active_key()?;
         let seq = self.next_relay_seq;
         self.next_relay_seq = self.next_relay_seq.saturating_add(1);
         let seed = format!("{requester_id}|{target_id}|{now_ms}|{seq}");
-        let mac = hmac_sha256(&self.ticket_secret, seed.as_bytes());
+        let mac = hmac_sha256(&secret, seed.as_bytes());
         let mut relay_id = String::with_capacity(24);
         for b in &mac[..12] {
             relay_id.push_str(&format!("{b:02x}"));
         }
-        RelayTicket {
+        Ok(RelayTicket {
             relay_id,
             relay_server: self.relay_host.clone(),
             relay_port: self.relay_port,
             target_pk,
-        }
+        })
     }
 }
 
@@ -753,7 +822,24 @@ pub struct RustDeskEngine {
 }
 
 impl RustDeskEngine {
+    /// Creates a `RustDeskEngine` with an explicit non-zero 32-byte server/ticket key
+    /// using `narwal`'s preset caps and standard ports (`21115–21119`).
+    pub fn new_with_key(
+        relay_host: impl Into<String>,
+        server_key: [u8; 32],
+    ) -> Result<Self, RustDeskError> {
+        let limits = RustDeskLimits::narwal_preset();
+        Ok(Self {
+            hbbs: HbbsServer::new_with_key(relay_host, RUSTDESK_RELAY_PORT, limits, server_key)?,
+            hbbr: HbbrRelay::new(limits),
+        })
+    }
+
     /// Creates a `RustDeskEngine` using `narwal`'s preset caps and standard ports (`21115–21119`).
+    ///
+    /// When `server_key` is `None` or all-zero, no static fallback secret is installed and
+    /// `hbbs` fails closed on `PunchHole` / `RequestRelay` until configured via
+    /// [`HbbsServer::set_server_key`].
     pub fn narwal_default(relay_host: impl Into<String>, server_key: Option<[u8; 32]>) -> Self {
         let limits = RustDeskLimits::narwal_preset();
         Self {

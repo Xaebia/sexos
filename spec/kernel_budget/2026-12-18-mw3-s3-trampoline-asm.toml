@@ -1,0 +1,2 @@
+change = 7
+reason = "Raised. S3 wake trampoline: two label-offset instructions in 32-bit mode written as bytes and two 16-bit pushes in AT&T syntax, because LLVM refused the original lines (cannot run in a server: real-mode wake code)."
