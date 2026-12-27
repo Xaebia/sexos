@@ -4,6 +4,7 @@ Since #1675 the power button did nothing after Sleep from the launcher, so with 
 machine stayed dark. The interrupt handler handed every press during sleep to `sleep_commit`'s wait
 loop, but the desktop's own Sleep (`CTL_SLEEP`) never enters that loop, so nobody took the press.
 `WAKE_MASK` is now 0 unless `sleep_commit` is waiting, and a press goes to the desktop then, as before.
+A `sleep_commit` caller that passes a wake mask of 0 also sends the press to the desktop now; before, it was dropped.
 
 The kernel also tells only one read about a press, and the Shell read the power state in three places
 (the tray battery and each launcher row too), which dropped a press that came while the launcher was
