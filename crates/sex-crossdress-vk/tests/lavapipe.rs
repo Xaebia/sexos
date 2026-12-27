@@ -96,6 +96,6 @@ fn windows_triangle_through_the_bridge() {
         // Wild pointers Vulkan ignores: pQueueFamilyIndices, pImmutableSamplers, two in
         // the viewport state, pTessellationState, two in the descriptor write, pInheritanceInfo.
         assert!(c.nulled >= 3, "ignored pointers were passed as NULL, not followed");
-        if headless { assert_eq!(world.host.surfaces, 1); }
+        if headless { assert_eq!(world.host.surfaces, 1); assert_eq!(world.host.window, (0x1_4000_0000, 0x10042), "the Windows handles reach the host as given"); }
     }
 }

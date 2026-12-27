@@ -37,7 +37,7 @@ depends_on = []
 hardware = []
 assertions = ["tether", "serial", "screenshot"]
 proof_goal = "8 h desktop on the RTX, 50 live switches, 0 hangs, one forced GPU reset recovered"
-status_note = "On-device smoke gate; full 8 h soak, 50 live switches, and forced reset require x17 soak receipt."
+status_note = "On-device smoke gate (#1673/#1679/#1686/#1687 merged for RTX reset recovery); full 8 h soak, 50 live switches, and forced reset require x17 soak receipt (#1726 open)."
 
 [[lane]]
 id = "P2"
@@ -50,7 +50,7 @@ depends_on = []
 hardware = []
 assertions = ["tether", "serial"]
 proof_goal = "Every device in docs/HARDWARE.md green, each with a hardware-replay trace"
-status_note = "Checks intel_display/hda replay traces and ACPI tables; remaining peripherals tracked in docs/HARDWARE.md."
+status_note = "Checks intel_display/hda replay traces and ACPI tables (#1411/#1586 merged, microSD hotplug); remaining peripherals tracked in docs/HARDWARE.md and docs/x17/R1_DEVICES.md (#1727 open)."
 
 [[lane]]
 id = "P3"
@@ -89,7 +89,7 @@ depends_on = ["P2"]
 hardware = []
 assertions = ["tether", "serial"]
 proof_goal = "7-day soak log and 100x power-cut log with 0 lost files"
-status_note = "On-device telemetry baseline; full 7-day soak and 100x power-cut logs require external soak receipts."
+status_note = "On-device telemetry baseline (#1589 merged with powercut_loop.py, #1652/#1682 merged); full 7-day soak and 100x power-cut logs require external soak receipts (#1729/#1563 open)."
 
 # --- Category B: Andreas can do his work ---
 
@@ -104,7 +104,7 @@ depends_on = ["P1"]
 hardware = []
 assertions = ["tether", "serial", "screenshot"]
 proof_goal = "Top-50 sites render; Gmail, GitHub, YouTube and Google Docs usable"
-status_note = "Checks Kaleidoscope load, [web.pace], and screenshot; full top-50 WebKit matrix awaits #1546/#1553/#1570."
+status_note = "Checks Kaleidoscope load, [web.pace], and screenshot; #1553 merged (JSC/WTF stack + statvfs); full top-50 WebKit matrix awaits #1585/#1671 (and open #1546/#1570)."
 
 [[lane]]
 id = "P7"
@@ -169,7 +169,7 @@ depends_on = ["P1"]
 hardware = []
 assertions = ["tether", "serial"]
 proof_goal = "Vegavis answers a question at a measured tokens per second, logged"
-status_note = "Runs Bobbin vector_add RTX check (pr-1512); full Vegavis tokens/s proof awaits #1550/#1574."
+status_note = "Runs Bobbin vector_add RTX check (pr-1512); #1574 and #1601 merged (Zebra/Vegavis on RTX); full measured tokens/s proof receipt awaits #1728/#1720 and x17 run."
 
 # --- Category C: Play ---
 
@@ -184,7 +184,7 @@ depends_on = ["P1"]
 hardware = []
 assertions = ["tether", "serial", "screenshot"]
 proof_goal = "Three Windows games at 60 fps, frame times logged"
-status_note = "Checks RTX status and Sexport launcher; 3-game 60 fps NVK/DXVK frame-time logs await #1538/#1541/#1571."
+status_note = "Checks RTX status and Sexport launcher; #1541 (NVK swapchain) and #1672 (Crossdress Vulkan bridge) merged; 3-game 60 fps frame-time logs await #1710/#1724 (and open #1538/#1571)."
 
 [[lane]]
 id = "P13"
@@ -197,7 +197,7 @@ depends_on = ["P1"]
 hardware = ["gamepad"]
 assertions = ["tether", "serial", "screenshot"]
 proof_goal = "Fernbank Island runs on the x17 from the launcher"
-status_note = "Requires external HID/BT gamepad for full input proof; smoke-checks Sexport launcher readiness."
+status_note = "Requires external HID/BT gamepad for full input proof; smoke-checks Sexport launcher readiness (#1683 merged for Fernbank first frame; Foreplay runtime in #1579/#1594)."
 
 # --- Category D: The release ---
 
@@ -212,7 +212,7 @@ depends_on = ["P5"]
 hardware = ["usb_installer"]
 assertions = ["tether", "serial"]
 proof_goal = "Fresh install from USB on the x17, then 10 updates and 1 rollback"
-status_note = "Requires blank USB installer and target disk; #1527 self-update stays isolated until 20x loop passes."
+status_note = "Requires blank USB installer and target disk; #1527 closed and superseded by merged #1543/#1593/#1595/#1592; awaits x17 10/20x update+rollback soak receipt (pre-Files early-boot tick pending per pr-1527.toml)."
 
 [[lane]]
 id = "P15"
@@ -264,7 +264,7 @@ depends_on = ["P2"]
 hardware = []
 assertions = ["tether", "serial"]
 proof_goal = "Scoreboard rows all at or better than Linux"
-status_note = "Collects live boot/mem/idle/launch/frame/spaced-syscalls/power scoreboard rows; score power requires battery _BST samples (unplug AC)."
+status_note = "Collects live boot/mem/idle/launch/frame/spaced-syscalls/power scoreboard rows (#1590/#1598/#1669/#1711 merged); score power requires battery _BST samples (unplug AC) and fresh x17+Linux baseline runs."
 
 [[lane]]
 id = "P19"

@@ -532,25 +532,26 @@ impl ActiveManifest {
 
     /// Deactivate all faces belonging to `family` (case-insensitive canonical matching).
     pub fn deactivate_family(&mut self, family: &str) {
-        let canon = canonical_family_name(family);
-        if !canon.is_empty() {
-            self.deactivated_families.insert(canon);
+        let canon = canonical_family_slice(family);
+        if canon.is_empty() {
+            return;
+        }
+        if !self
+            .deactivated_families
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(canon))
+        {
+            self.deactivated_families.insert(String::from(canon));
         }
     }
 
     /// Reactivate `family`. Returns `true` if it was previously deactivated.
     pub fn reactivate_family(&mut self, family: &str) -> bool {
-        let canon = canonical_family_name(family);
-        let key = self
-            .deactivated_families
-            .iter()
-            .find(|f| f.eq_ignore_ascii_case(&canon) || f.eq_ignore_ascii_case(family))
-            .cloned();
-        if let Some(k) = key {
-            self.deactivated_families.remove(&k)
-        } else {
-            false
-        }
+        let canon = canonical_family_slice(family);
+        let before = self.deactivated_families.len();
+        self.deactivated_families
+            .retain(|f| !(f.eq_ignore_ascii_case(canon) || f.eq_ignore_ascii_case(family)));
+        self.deactivated_families.len() != before
     }
 
     /// Deactivate a specific face identifier (`id`, `sha256_hex`, or `path`).
@@ -568,9 +569,9 @@ impl ActiveManifest {
 
     /// Whether `entry` is currently active under this manifest.
     pub fn is_entry_active(&self, entry: &FontEntry) -> bool {
-        let canon = entry.canonical_family();
+        let canon = canonical_family_slice(&entry.metadata.family);
         let family_off = self.deactivated_families.iter().any(|f| {
-            f.eq_ignore_ascii_case(&canon) || f.eq_ignore_ascii_case(&entry.metadata.family)
+            f.eq_ignore_ascii_case(canon) || f.eq_ignore_ascii_case(&entry.metadata.family)
         });
         if family_off {
             return false;
@@ -583,8 +584,29 @@ impl ActiveManifest {
 
     /// Apply activation states to `entries` in place without mutating files.
     pub fn apply(&self, entries: &mut [FontEntry]) {
+        if self.deactivated_families.len() <= 4 {
+            for entry in entries {
+                entry.active = self.is_entry_active(entry);
+            }
+            return;
+        }
+        let lowered_families: BTreeSet<String> = self
+            .deactivated_families
+            .iter()
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
         for entry in entries {
-            entry.active = self.is_entry_active(entry);
+            let canon_lower = canonical_family_slice(&entry.metadata.family).to_ascii_lowercase();
+            let raw_lower = entry.metadata.family.to_ascii_lowercase();
+            let family_off =
+                lowered_families.contains(&canon_lower) || lowered_families.contains(&raw_lower);
+            if family_off {
+                entry.active = false;
+                continue;
+            }
+            entry.active = !(self.deactivated_faces.contains(&entry.id)
+                || self.deactivated_faces.contains(&entry.sha256_hex)
+                || self.deactivated_faces.contains(&entry.path));
         }
     }
 
@@ -700,6 +722,9 @@ fn emit_toml_array(out: &mut String, key: &str, items: &BTreeSet<String>) {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
                 c => out.push(c),
             }
         }
@@ -797,6 +822,25 @@ fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, Manife
                     'n' => s.push('\n'),
                     'r' => s.push('\r'),
                     't' => s.push('\t'),
+                    'u' => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            let hex = chars.next().ok_or_else(|| ManifestError {
+                                line,
+                                message: String::from("truncated \\uXXXX escape"),
+                            })?;
+                            let digit = hex.to_digit(16).ok_or_else(|| ManifestError {
+                                line,
+                                message: format!("invalid hex digit '{hex}' in \\uXXXX escape"),
+                            })?;
+                            code = (code << 4) | digit;
+                        }
+                        let decoded = char::from_u32(code).ok_or_else(|| ManifestError {
+                            line,
+                            message: format!("invalid Unicode scalar U+{code:04X}"),
+                        })?;
+                        s.push(decoded);
+                    }
                     other => s.push(other),
                 }
             } else {
@@ -1168,5 +1212,38 @@ mod tests {
         heavy.weight_min = Some(650);
         heavy.weight_max = Some(800);
         assert_eq!(cat.eval_smart(&heavy).len(), 1);
+    }
+
+    #[test]
+    fn active_manifest_case_dedup_reactivate_all_and_control_char_roundtrip() {
+        let mut manifest = ActiveManifest::new();
+        manifest.deactivate_family("Geist");
+        manifest.deactivate_family("geist");
+        assert_eq!(manifest.deactivated_families.len(), 1);
+
+        // Even if hand-edited active.toml lists multiple casings, reactivate_family clears all.
+        let multi_case = "version = 1\ndeactivated_families = [\"Geist\", \"GEIST\", \"A\", \"B\", \"C\", \"D\"]\ndeactivated_faces = []\n";
+        let mut parsed = ActiveManifest::parse_toml(multi_case).expect("parse multi-case");
+        let mut entries = alloc::vec![
+            FontEntry::from_bytes("/system/fonts/Geist-Regular.ttf", 0, GEIST_SANS).unwrap(),
+            FontEntry::from_bytes("/system/fonts/GeistMono-Regular.ttf", 0, GEIST_MONO).unwrap(),
+        ];
+        parsed.apply(&mut entries);
+        assert!(!entries[0].active);
+        assert!(entries[1].active);
+
+        assert!(parsed.reactivate_family("geist"));
+        parsed.apply(&mut entries);
+        assert!(entries[0].active);
+        assert!(entries[1].active);
+
+        // Control characters survive TOML serialization/parsing via \uXXXX escapes.
+        let mut ctrl = ActiveManifest::new();
+        ctrl.deactivate_face("weird\x1bname\x07");
+        let toml = ctrl.to_toml();
+        assert!(toml.contains("\\u001b"));
+        assert!(toml.contains("\\u0007"));
+        let roundtrip = ActiveManifest::parse_toml(&toml).expect("roundtrip control escapes");
+        assert_eq!(roundtrip, ctrl);
     }
 }

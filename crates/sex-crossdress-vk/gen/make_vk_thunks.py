@@ -38,6 +38,15 @@ C_SIZES = {
 }
 
 # Commands the host serves with code of its own (src/lib.rs), whatever their arguments.
+# Extensions the Windows program does not see although the bridge could forward them.
+# VK_KHR_present_wait: the SexOS surface's swap chain has no wait for a present, and
+# Mesa 25.0.3 asserts in vkWaitForPresentKHR (wsi_common.c) where NVK offers the
+# extension all the same. DXVK used it on the x17 and the program aborted.
+HIDE_EXT = {"VK_KHR_present_wait"}
+
+# Commands that wait for the device with a timeout the program gives.
+WAITS = {"vkWaitForFences", "vkWaitSemaphores", "vkWaitSemaphoresKHR", "vkAcquireNextImageKHR"}
+
 SPECIAL = {
     "vkCreateInstance", "vkDestroyInstance", "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
     "vkCreateWin32SurfaceKHR", "vkGetPhysicalDeviceWin32PresentationSupportKHR",
@@ -152,6 +161,7 @@ class Registry:
         self.wanted = {}      # command name -> extension name or None (core)
         self.ext_commands = {}
         self.ext_types = {}
+        self.ext_depends = {}
         self.core_types = set()
         for f in self.root.findall("feature"):
             if API not in f.get("api", "").split(","):
@@ -172,6 +182,7 @@ class Registry:
                 continue
             self.ext_commands[name] = []
             self.ext_types[name] = []
+            self.ext_depends[name] = x.get("depends", "")
             for req in x.findall("require"):
                 if not api_ok(req):
                     continue
@@ -587,8 +598,35 @@ def main():
             r = reg.resolve(t)
             if r in bad_structs:
                 ok = False
-        if ok:
+        if ok and x not in HIDE_EXT:
             good_ext.append(x)
+    # An extension that needs a hidden one is hidden too (VK_KHR_ray_query without
+    # VK_KHR_acceleration_structure made a game enable both). `depends` is an expression:
+    # `+` and, `,` or, parentheses; a core version or a name vk.xml does not offer here
+    # counts as there.
+    def depends_ok(text, good):
+        toks = re.findall(r"[A-Za-z0-9_:]+|[+,()]", text)
+        pos = [0]
+        def atom():
+            t = toks[pos[0]]; pos[0] += 1
+            if t == "(":
+                v = expr(); pos[0] += 1
+                return v
+            t = t.split("::")[0]
+            return t in good or t not in reg.ext_commands
+        def expr():
+            v = atom()
+            while pos[0] < len(toks) and toks[pos[0]] in "+,":
+                op = toks[pos[0]]; pos[0] += 1
+                r = atom()
+                v = (v and r) if op == "+" else (v or r)
+            return v
+        return expr() if toks else True
+    while True:
+        keep = [x for x in good_ext if depends_ok(reg.ext_depends[x], set(good_ext))]
+        if len(keep) == len(good_ext):
+            break
+        good_ext = keep
 
     if a.report:
         print("commands: %d plain, %d special, %d unsupported" % (
@@ -673,6 +711,44 @@ def main():
         w.append("#include \"vulkan_guest.h\"")
         w.append("")
         live = [c for c in cmds if c["kind"] in ("plain", "special")]
+
+        def deferred(c):
+            """For a command the guest may record instead of sending at once: its pointer
+            arguments as (slot, bytes expression). None when it must go at once.
+            Recordable: a plain vkCmd* that returns nothing and whose pointers are inputs of
+            a size the arguments give, to data without pointers of its own."""
+            ps = c["params"]
+            if c["kind"] != "plain" or not c["name"].startswith("vkCmd") or c["ret"] != 0 or "Multi" in c["name"]:
+                return None
+            if not ps or ps[0]["kind"] != ("Val",):
+                return None
+            out = []
+            for k, r in enumerate(ps):
+                kind = r["kind"]
+                if kind[0] in ("Val", "F32"):
+                    continue
+                if kind[0] == "InData":
+                    size = kind[1]
+                elif kind[0] == "InStruct":
+                    st = reg.struct(kind[1])
+                    if st["fixups"]:
+                        return None
+                    size = st["layout"][0]
+                else:
+                    return None
+                n = r["len"]
+                if n[0] == "One":
+                    count = "1"
+                elif n[0] == "Const":
+                    count = str(n[1])
+                elif n[0] == "Param" and ps[n[1]]["kind"] == ("Val",):
+                    count = "(uint64_t)a%d" % n[1] if (n[2], n[3]) == (0, 1) else "((uint64_t)a%d + %d) / %d" % (n[1], n[2], n[3])
+                else:
+                    return None
+                out.append((k, "%dull * (%s)" % (size, count)))
+            return out
+
+        deferred_count = 0
         for c in live:
             i = cmds.index(c)
             args = []
@@ -686,7 +762,19 @@ def main():
                     stores.append("(uint64_t)a%d" % k)
             ret = ctype[c["ret"]]
             body = "uint64_t s[%d] = {%s}; " % (max(1, len(stores)), ", ".join(stores) or "0")
-            call = "crossdress_vk_call(%d, s)" % i
+            copies = deferred(c)
+            if copies is not None:
+                # Recorded in the guest and sent with the next call that is not (one exit
+                # for many commands). The data its pointers name is copied now.
+                deferred_count += 1
+                if copies:
+                    body += "const struct crossdress_vk_copy c[%d] = {%s}; " % (len(copies), ", ".join("{%d, %s}" % x for x in copies))
+                body += "crossdress_vk_defer(%d, s, %d, %s, %d);" % (i, len(stores), "c" if copies else "0", len(copies))
+                w.append("CROSSDRESS_VK_EXPORT %s CROSSDRESS_VK_CALL %s(%s) { %s }" % (ret, c["name"], ", ".join(args) or "void", body))
+                continue
+            # A command that waits is called without the list's lock (the host may let
+            # other threads of the cell run while it waits, see Bridge::retry_ms).
+            call = "%s(%d, s)" % ("crossdress_vk_wait" if c["name"] in WAITS else "crossdress_vk_call", i)
             body += ("%s;" % call) if c["ret"] == 0 else ("return (%s)%s;" % (ret, call))
             w.append("CROSSDRESS_VK_EXPORT %s CROSSDRESS_VK_CALL %s(%s) { %s }" % (ret, c["name"], ", ".join(args) or "void", body))
         w.append("")
@@ -695,6 +783,8 @@ def main():
             w.append("    {\"%s\", %d, (void (*)(void))%s}," % (c["name"], cmds.index(c), c["name"]))
         w.append("};")
         w.append("const uint32_t crossdress_vk_name_count = %d;" % len(live))
+        if a.report:
+            print("guest: %d of %d commands recorded and sent in batches" % (deferred_count, len(live)))
         open(a.guest, "w").write("\n".join(w) + "\n")
         open(a.guest.rsplit(".", 1)[0] + ".def", "w").write(
             "LIBRARY vulkan-1.dll\nEXPORTS\n" + "".join("    %s\n" % c["name"] for c in live) + "    vkGetInstanceProcAddr\n    vkGetDeviceProcAddr\n")

@@ -131,13 +131,17 @@ int main(void)
    assert((uintptr_t)big.map % (2u << 20) == 0 && big.count == 2);
    sexos_nvk_mem_free(&heap, &big);
 
-   /* A second slab appears when the first is full and goes away when empty. */
+   /* A second slab appears when the first is full; empty, it stays as the one
+    * spare (alloc and free at the edge of a full slab must not pin each time). */
    struct sexos_nvk_mem fill[5];
    for (int i = 0; i < 5; i++)
       assert(sexos_nvk_mem_alloc(&heap, 4u << 20, 4096, &fill[i]) == SEXOS_NVK_OK);
    assert(live_pins == 2);
    for (int i = 0; i < 5; i++) sexos_nvk_mem_free(&heap, &fill[i]);
-   assert(live_pins == 1);
+   assert(live_pins == 2);
+   assert(sexos_nvk_mem_alloc(&heap, 4u << 20, 4096, &fill[0]) == SEXOS_NVK_OK && live_pins == 2);
+   sexos_nvk_mem_free(&heap, &fill[0]);
+   assert(live_pins == 2);
 
    for (int i = 0; i < 7; i++) sexos_nvk_mem_free(&heap, &m[i]);
    assert(sexos_nvk_heap_finish(&heap) && live_pins == 0 && program_bytes == 0 && heap.pinned_bytes == 0);

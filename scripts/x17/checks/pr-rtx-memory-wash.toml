@@ -1,0 +1,31 @@
+# Needs the NVIDIA entry (`boot once nvidia`) and the GPU service up.
+name = "pr-rtx-memory-wash"
+about = "The copy engine clears free video memory in the background: the whole pool after boot, then what programs free. Allocations find clean memory. By hand: Zebra's model load (34 s before, of which about 26 s clearing)."
+proof = "P3"
+
+[[step]]
+send = "hw phase=wash"
+wait = 6
+expect = ['phase=washed batches=\d+ mib=\d+']
+forbid = ['phase=wash_stopped', 'phase=wash_skipped']
+
+[[step]]
+send = "run bobbinsuite"
+wait = 60
+
+[[step]]
+send = "hw bobbinsuite"
+wait = 6
+expect = ['\[bobbinsuite\] complete passed=']
+forbid = ['bobbinsuite\.fatal', '(?i)panic']
+
+[[step]]
+send = "hw phase=vram_alloc"
+wait = 6
+expect = ['clear=before']
+forbid = ['clear=pramin']
+
+[[step]]
+send = "hw phase=wash"
+wait = 6
+forbid = ['phase=wash_stopped']

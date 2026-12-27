@@ -44,6 +44,12 @@
 #include "sexos_nvk_rtpipe_check_data.h"
 #include "sexos_nvk_rtpipe_check_expect.h"
 
+#if !defined(SEXOS_NVK_RQ_HOST) || defined(SEXOS_NVK_RTPIPE_CACHE)
+#define RTPIPE_USE_CACHE 1
+#include "sexos_nvk_cache.h"
+#define RTPIPE_CACHE_PATH "/data/cache/nvk_rtpipe_pipeline.bin"
+#endif
+
 #ifdef SEXOS_NVK_RQ_HOST
 #include <time.h>
 static uint64_t now_ms(void)
@@ -474,6 +480,7 @@ static VkResult build_scene(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
 enum { SH_RAYGEN, SH_MISS, SH_SHADOW_MISS, SH_HIT, SH_ALPHA, SH_SPHERE, SH_TAG, SH_COUNT };
 
 static VkResult make_pipeline(VkDevice device, VkPipelineLayout pl,
+                              VkPipelineCache pipeline_cache,
                               const VkShaderModule modules[SH_COUNT], int alpha,
                               VkPipeline *out)
 {
@@ -528,8 +535,41 @@ static VkResult make_pipeline(VkDevice device, VkPipelineLayout pl,
         .maxPipelineRayRecursionDepth = 2,
         .layout = pl,
     };
-    return create_rt_pipelines(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, NULL, out);
+    return create_rt_pipelines(device, VK_NULL_HANDLE, pipeline_cache, 1, &info, NULL, out);
 }
+
+#ifdef RTPIPE_USE_CACHE
+static void save_pipeline_cache(VkDevice device, VkPipelineCache pipeline_cache,
+                                const char *cache_path,
+                                const struct sexos_nvk_cache_identity *cache_id,
+                                bool cache_hit, size_t cache_blob_size,
+                                uint64_t load_ms, bool allow_save)
+{
+    size_t saved_bytes = 0;
+    uint64_t save_ms = 0;
+    if (allow_save && pipeline_cache != VK_NULL_HANDLE) {
+        size_t out_size = 0;
+        if (vkGetPipelineCacheData(device, pipeline_cache, &out_size, NULL) == VK_SUCCESS &&
+            out_size > 0 && out_size <= SEXOS_NVK_CACHE_MAX_BYTES &&
+            (!cache_hit || out_size != cache_blob_size)) {
+            uint64_t t0 = now_ms();
+            void *out_buf = malloc(out_size);
+            if (out_buf != NULL) {
+                if (vkGetPipelineCacheData(device, pipeline_cache, &out_size, out_buf) == VK_SUCCESS &&
+                    out_size > 0 && out_size <= SEXOS_NVK_CACHE_MAX_BYTES &&
+                    sexos_nvk_cache_save(cache_path, cache_id, out_buf, out_size)) {
+                    saved_bytes = out_size;
+                }
+                free(out_buf);
+            }
+            save_ms = now_ms() - t0;
+        }
+    }
+    const size_t report_bytes = saved_bytes != 0 ? saved_bytes : cache_blob_size;
+    printf("[nvk.rtpipe] cache hit=%d bytes=%zu load_ms=%" PRIu64 " save_ms=%" PRIu64 "\n",
+           cache_hit ? 1 : 0, report_bytes, load_ms, save_ms);
+}
+#endif
 
 /* Shader binding table: raygen | miss x2 | hit x2 | callable, each region
  * starting on shaderGroupBaseAlignment. */
@@ -816,14 +856,57 @@ int main(void)
         CHECK(7, "shader", vkCreateShaderModule(device, &sminfo, NULL, &modules[i]));
     }
 
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+#ifdef RTPIPE_USE_CACHE
+    struct sexos_nvk_cache_identity cache_id = {
+        .vendor_id = props2.properties.vendorID,
+        .device_id = props2.properties.deviceID,
+    };
+    memcpy(cache_id.pipeline_cache_uuid, props2.properties.pipelineCacheUUID,
+           SEXOS_NVK_CACHE_UUID_SIZE);
+    const char *env_cache = env("RTPIPE_CACHE_PATH");
+    const char *cache_path = (env_cache != NULL && env_cache[0] != '\0') ? env_cache
+                                                                         : RTPIPE_CACHE_PATH;
+    void *cache_blob = NULL;
+    size_t cache_blob_size = 0;
+    uint64_t cache_load_t0 = now_ms();
+    bool cache_hit = sexos_nvk_cache_load(cache_path, &cache_id, &cache_blob, &cache_blob_size);
+    VkPipelineCacheCreateInfo pc_info = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = cache_blob_size,
+        .pInitialData = cache_blob,
+    };
+    if (vkCreatePipelineCache(device, &pc_info, NULL, &pipeline_cache) != VK_SUCCESS) {
+        if (cache_hit) {
+            /* Driver rejected cached payload; fall back cleanly to a cold cache. */
+            cache_hit = false;
+            cache_blob_size = 0;
+            pc_info.initialDataSize = 0;
+            pc_info.pInitialData = NULL;
+            if (vkCreatePipelineCache(device, &pc_info, NULL, &pipeline_cache) != VK_SUCCESS)
+                pipeline_cache = VK_NULL_HANDLE;
+        } else {
+            pipeline_cache = VK_NULL_HANDLE;
+        }
+    }
+    free(cache_blob);
+    uint64_t cache_load_ms = now_ms() - cache_load_t0;
+#endif
+
     VkPipeline pipelines[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
     for (int p = 0; p < 2; p++) {
         uint64_t t0 = now_ms();
         CHECK(8, p == 0 ? "pipeline_opaque" : "pipeline_alpha",
-              make_pipeline(device, pl, modules, p == 1, &pipelines[p]));
+              make_pipeline(device, pl, pipeline_cache, modules, p == 1, &pipelines[p]));
         printf("[nvk.rtpipe] pipeline=%d ms=%" PRIu64 "\n", p + 1, now_ms() - t0);
     }
     if (env("RTPIPE_COMPILE_ONLY") != NULL) {
+#ifdef RTPIPE_USE_CACHE
+        save_pipeline_cache(device, pipeline_cache, cache_path, &cache_id,
+                            cache_hit, cache_blob_size, cache_load_ms, true);
+#endif
+        if (pipeline_cache != VK_NULL_HANDLE)
+            vkDestroyPipelineCache(device, pipeline_cache, NULL);
         printf("[nvk.rtpipe] compile only: pipelines made, nothing traced\n");
         return 0;
     }
@@ -1000,6 +1083,13 @@ int main(void)
     }
     if (expect_out != NULL)
         fclose(expect_out);
+
+#ifdef RTPIPE_USE_CACHE
+    save_pipeline_cache(device, pipeline_cache, cache_path, &cache_id,
+                        cache_hit, cache_blob_size, cache_load_ms, failed == 0);
+#endif
+    if (pipeline_cache != VK_NULL_HANDLE)
+        vkDestroyPipelineCache(device, pipeline_cache, NULL);
 
     printf("[nvk.rtpipe] %s\n", failed ? "FAILED" : "complete");
     return failed ? 30 : 0;

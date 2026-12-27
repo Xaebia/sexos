@@ -1,0 +1,2 @@
+change = 35
+reason = "Raised. crates/sex-iommu/src/table.rs maps, unmaps and redirects whole ranges and says once per table which entries changed (Frames::sync), so no caller can forget the cache flush: +30 there, +5 in kernel/src. It edits the IOMMU page tables, which only the kernel may do."

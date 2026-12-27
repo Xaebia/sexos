@@ -178,6 +178,10 @@ impl Image {
         if base != self.preferred_base {
             if self.fixed() { return Err(Error::Relocation); }
             self.relocate(&mut mem, base.wrapping_sub(self.preferred_base))?;
+            // The header names the base the image now has, as Windows leaves it. Wine's
+            // loader relocates by (where the image is) - (this field): zero, so not twice.
+            let nt = u32::from_le_bytes(mem.get(0x3C..0x40).ok_or(Error::Bounds)?.try_into().unwrap()) as usize;
+            mem.get_mut(nt + 24 + 24..nt + 24 + 32).ok_or(Error::Bounds)?.copy_from_slice(&base.to_le_bytes());
         }
         Ok(mem)
     }

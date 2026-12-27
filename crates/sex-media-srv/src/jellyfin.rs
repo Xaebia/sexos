@@ -292,6 +292,32 @@ fn hls_codecs(vcodec: &str, acodec: &str) -> String {
     format!("{},{}", v, a)
 }
 
+fn forbidden(msg: &str) -> HttpResponse {
+    let mut j = JsonBuf::new();
+    j.begin_object();
+    j.field_str("error", msg);
+    j.end_object();
+    HttpResponse::json(403, j.into_string())
+}
+
+fn require_user(catalog: &Catalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    req.auth_token()
+        .and_then(|t| catalog.user_by_token(&t))
+        .ok_or_else(|| HttpResponse::unauthorized("authentication required"))
+}
+
+fn authorize_user_scope(
+    catalog: &Catalog,
+    caller: UserId,
+    target: UserId,
+) -> Result<(), HttpResponse> {
+    if caller == target || catalog.is_admin(caller) {
+        Ok(())
+    } else {
+        Err(forbidden("forbidden: cannot access another user's library state"))
+    }
+}
+
 /// Dispatch an HTTP request to the Jellyfin / Emby REST router.
 /// Returns `None` if the path does not belong to the Jellyfin namespace.
 pub fn handle_request(
@@ -301,27 +327,38 @@ pub fn handle_request(
 ) -> Option<HttpResponse> {
     let path = req.path.trim_end_matches('/');
 
-    // 1. GET /System/Info/Public
+    // 1. GET /System/Info/Public (intentionally unauthenticated discovery info)
     if path.eq_ignore_ascii_case("/System/Info/Public") && req.method == Method::Get {
         return Some(handle_system_info_public(cfg));
     }
 
-    // 2. POST /Users/AuthenticateByName
+    // 2. POST /Users/AuthenticateByName (login endpoint)
     if path.eq_ignore_ascii_case("/Users/AuthenticateByName") && req.method == Method::Post {
         return Some(handle_authenticate(catalog, cfg, req));
     }
 
-    // 3. POST /Sessions/Playing/Progress
+    // 3. POST /Sessions/Playing/Progress (authenticated)
     if path.eq_ignore_ascii_case("/Sessions/Playing/Progress") && req.method == Method::Post {
-        return Some(handle_playing_progress(catalog, req));
+        let uid = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_playing_progress(catalog, uid, req));
     }
 
-    // 4. /Users/{id}/Items and /Users/{id}/Items/Resume
+    // 4. /Users/{id}/Items and /Users/{id}/Items/Resume (authenticated + user-ownership check)
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() == 3 && segs[0].eq_ignore_ascii_case("Users") && segs[2].eq_ignore_ascii_case("Items") {
+        let caller = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
         let Some(uid) = UserId::parse(segs[1]) else {
             return Some(HttpResponse::bad_request("invalid user id"));
         };
+        if let Err(resp) = authorize_user_scope(catalog, caller, uid) {
+            return Some(resp);
+        }
         return Some(handle_user_items(catalog, uid, req));
     }
     if segs.len() == 4
@@ -329,44 +366,63 @@ pub fn handle_request(
         && segs[2].eq_ignore_ascii_case("Items")
         && segs[3].eq_ignore_ascii_case("Resume")
     {
+        let caller = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
         let Some(uid) = UserId::parse(segs[1]) else {
             return Some(HttpResponse::bad_request("invalid user id"));
         };
+        if let Err(resp) = authorize_user_scope(catalog, caller, uid) {
+            return Some(resp);
+        }
         return Some(handle_user_resume(catalog, uid, req));
     }
 
-    // 5. /Items/{id}/PlaybackInfo
+    // 5. /Items/{id}/PlaybackInfo (authenticated)
     if segs.len() == 3
         && segs[0].eq_ignore_ascii_case("Items")
         && segs[2].eq_ignore_ascii_case("PlaybackInfo")
     {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         let Some(item_id) = ItemId::parse(segs[1]) else {
             return Some(HttpResponse::bad_request("invalid item id"));
         };
         return Some(handle_playback_info(catalog, cfg, item_id, req));
     }
 
-    // 6. /MediaSegments/{id}
+    // 6. /MediaSegments/{id} (authenticated)
     if segs.len() == 2 && segs[0].eq_ignore_ascii_case("MediaSegments") {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         let Some(item_id) = ItemId::parse(segs[1]) else {
             return Some(HttpResponse::bad_request("invalid item id"));
         };
         return Some(handle_media_segments(catalog, item_id));
     }
 
-    // 7. /Videos/{id}/master.m3u8
+    // 7. /Videos/{id}/master.m3u8 (authenticated)
     if segs.len() == 3
         && segs[0].eq_ignore_ascii_case("Videos")
         && segs[2].eq_ignore_ascii_case("master.m3u8")
     {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         let Some(item_id) = ItemId::parse(segs[1]) else {
             return Some(HttpResponse::bad_request("invalid item id"));
         };
         return Some(handle_hls_master(catalog, cfg, item_id, req));
     }
 
-    // 8. /Videos/{id}/hls/variant.m3u8 and /Videos/{id}/hls/{seg}.ts
+    // 8. /Videos/{id}/hls/variant.m3u8 and /Videos/{id}/hls/{seg}.ts (authenticated)
     if segs.len() == 4 && segs[0].eq_ignore_ascii_case("Videos") && segs[2].eq_ignore_ascii_case("hls") {
+        if let Err(resp) = require_user(catalog, req) {
+            return Some(resp);
+        }
         let Some(item_id) = ItemId::parse(segs[1]) else {
             return Some(HttpResponse::bad_request("invalid item id"));
         };
@@ -399,6 +455,9 @@ fn handle_system_info_public(cfg: &ServerConfig) -> HttpResponse {
 }
 
 fn handle_authenticate(catalog: &mut Catalog, cfg: &ServerConfig, req: &HttpRequest) -> HttpResponse {
+    if !catalog.is_entropy_seeded() {
+        return HttpResponse::service_unavailable("authentication entropy unavailable");
+    }
     let body = req.body_str();
     let username = json::extract_str(body, "Username").unwrap_or_default();
     let password = json::extract_str(body, "Pw").unwrap_or_default();
@@ -406,12 +465,16 @@ fn handle_authenticate(catalog: &mut Catalog, cfg: &ServerConfig, req: &HttpRequ
     let Some((uid, token)) = catalog.authenticate(&username, &password) else {
         return HttpResponse::unauthorized("invalid username or password");
     };
-    let is_admin = catalog.user(uid).is_some_and(|u| u.is_admin);
+    let canonical_name = catalog
+        .user(uid)
+        .map(|u| u.username.as_str())
+        .unwrap_or(&username);
+    let is_admin = catalog.is_admin(uid);
 
     let mut j = JsonBuf::new();
     j.begin_object();
     j.field_object("User", |j| {
-        j.field_str("Name", &username);
+        j.field_str("Name", canonical_name);
         j.field_str("ServerId", &cfg.server_id);
         j.field_str("Id", &uid.to_id_string());
         j.field_object("Policy", |j| {
@@ -698,7 +761,7 @@ fn handle_hls_segment(
         return HttpResponse::bad_request("item is not a video");
     };
     let seg_ms = (cfg.hls_segment_secs.max(1) as u64) * 1000;
-    let start_ms = (seg_idx as u64) * seg_ms;
+    let start_ms = (seg_idx as u64).saturating_mul(seg_ms);
     if runtime_ms > 0 && start_ms >= runtime_ms {
         return HttpResponse::not_found("segment out of range");
     }
@@ -764,7 +827,7 @@ fn handle_hls_segment(
     )
 }
 
-fn handle_playing_progress(catalog: &mut Catalog, req: &HttpRequest) -> HttpResponse {
+fn handle_playing_progress(catalog: &mut Catalog, uid: UserId, req: &HttpRequest) -> HttpResponse {
     let body = req.body_str();
     let item_id = json::extract_str(body, "ItemId")
         .and_then(|s| ItemId::parse(&s))
@@ -774,10 +837,6 @@ fn handle_playing_progress(catalog: &mut Catalog, req: &HttpRequest) -> HttpResp
     };
     let pos_ticks = json::extract_u64(body, "PositionTicks").unwrap_or(0);
     let pos_ms = pos_ticks / TICKS_PER_MS;
-    let uid = req
-        .auth_token()
-        .and_then(|t| catalog.user_by_token(&t))
-        .unwrap_or_else(|| catalog.default_user_id());
 
     if catalog
         .update_progress(uid, item_id, pos_ms, 0, None, req.now_epoch)

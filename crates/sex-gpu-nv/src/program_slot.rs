@@ -47,6 +47,14 @@ impl ProgramSlot {
     }
 }
 
+/// The lane a new program gets: the first one that serves nobody. Lanes are never
+/// shared: every program lays out its own GPU addresses from the same start, so two in
+/// one address space map over each other (x17 v621: Doom started beside Fernbank, page
+/// fault every time). `loads[i]` is None for a lane that is dead or was never opened.
+pub fn lane_for_new(loads: &[Option<usize>]) -> Option<usize> {
+    loads.iter().position(|load| *load == Some(0))
+}
+
 /// Clients allowed to own an ordinary (non-golden) GR channel VAS.
 pub fn is_ordinary_client(client: u32) -> bool {
     client == crate::rm_tree::CHILD_CLIENT || ProgramSlot::from_client(client).is_some()
@@ -55,6 +63,16 @@ pub fn is_ordinary_client(client: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_program_gets_an_empty_live_lane_and_never_shares() {
+        assert_eq!(lane_for_new(&[Some(0), Some(0), Some(0)]), Some(0));
+        assert_eq!(lane_for_new(&[Some(1), Some(0), Some(0)]), Some(1));
+        assert_eq!(lane_for_new(&[Some(1), Some(1), Some(1)]), None);
+        // A faulted lane is never handed out, however empty it is.
+        assert_eq!(lane_for_new(&[Some(1), None, Some(0)]), Some(2));
+        assert_eq!(lane_for_new(&[None, None]), None);
+    }
     use crate::rm_tree::{CHILD_CLIENT, FRESH_CLIENT};
 
     #[test]

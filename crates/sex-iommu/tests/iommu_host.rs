@@ -257,15 +257,47 @@ fn table_amdvi_entry_bits() {
     assert_eq!(t.translate(&mut m, 0x4000_0010), Some((0x7010, READ)));
 }
 
-struct Mem { tables: HashMap<u64, [u64; 512]>, next: u64, budget: usize }
-impl Mem { fn new(budget: usize) -> Self { Self { tables: HashMap::new(), next: 0x10_0000, budget } } }
+/// One page, and a run of consecutive frames, for the tests below.
+trait Map {
+    fn map(&self, m: &mut Mem, iova: u64, frame: u64, rights: u8, grow: bool) -> Result<(), MapError>;
+    fn map_range(&self, m: &mut Mem, iova: u64, frame: u64, length: u64, rights: u8) -> Result<(), MapError>;
+}
+impl Map for Table {
+    fn map(&self, m: &mut Mem, iova: u64, frame: u64, rights: u8, grow: bool) -> Result<(), MapError> { self.map_pages(m, iova, PAGE, rights, grow, |_| frame) }
+    fn map_range(&self, m: &mut Mem, iova: u64, frame: u64, length: u64, rights: u8) -> Result<(), MapError> { self.map_pages(m, iova, length, rights, true, |n| frame + n * PAGE) }
+}
+
+/// `tables` is what the CPU wrote, `seen` what a page walker that does not snoop
+/// CPU caches reads: only `sync` carries lines from one to the other.
+struct Mem { tables: HashMap<u64, [u64; 512]>, seen: HashMap<u64, [u64; 512]>, lines: Vec<(u64, usize)>, next: u64, budget: usize }
+impl Mem {
+    fn new(budget: usize) -> Self { Self { tables: HashMap::new(), seen: HashMap::new(), lines: Vec::new(), next: 0x10_0000, budget } }
+    /// The walker sees every write; returns the lines flushed since the last call, none of them twice.
+    fn settled(&mut self) -> usize {
+        assert!(self.tables == self.seen, "a written entry was never synced");
+        let mut lines = std::mem::take(&mut self.lines);
+        let flushed = lines.len();
+        lines.sort();
+        lines.dedup();
+        assert_eq!(lines.len(), flushed, "a line was flushed twice in one call");
+        flushed
+    }
+}
 impl Frames for Mem {
     fn alloc(&mut self) -> Option<u64> {
         if self.tables.len() >= self.budget { return None; }
-        let f = self.next; self.next += PAGE; self.tables.insert(f, [0; 512]); Some(f)
+        let f = self.next; self.next += PAGE; self.tables.insert(f, [0; 512]); self.seen.insert(f, [0; 512]); Some(f)
     }
     fn read(&self, t: u64, i: usize) -> u64 { self.tables[&t][i] }
     fn write(&mut self, t: u64, i: usize, v: u64) { self.tables.get_mut(&t).unwrap()[i] = v; }
+    fn sync(&mut self, t: u64, first: usize, last: usize) {
+        assert!(first <= last && last < 512);
+        for line in first / 8..=last / 8 {
+            self.lines.push((t, line));
+            let range = line * 8..line * 8 + 8;
+            self.seen.get_mut(&t).unwrap()[range.clone()].copy_from_slice(&self.tables[&t][range]);
+        }
+    }
 }
 
 #[test]
@@ -281,9 +313,9 @@ fn table_maps_translates_and_unmaps() {
         assert_eq!(t.translate(&mut m, 0x4000_0008), Some((0x1234_5008, READ)));
         assert_eq!(t.map(&mut m, 0x4000_0000, 0x9999_9000, READ, true), Err(MapError::Present));
         assert_eq!(t.translate(&mut m, 0x5000_0000), None);
-        assert_eq!(t.unmap(&mut m, 0x4000_0000), Some(0x1234_5000));
+        assert_eq!(t.unmap(&mut m, 0x4000_0000, PAGE), 1);
         assert_eq!(t.translate(&mut m, 0x4000_0000), None);
-        assert_eq!(t.unmap(&mut m, 0x4000_0000), None);
+        assert_eq!(t.unmap(&mut m, 0x4000_0000, PAGE), 0);
         assert_eq!(t.map(&mut m, t.limit(), 0x1000, READ, true), Err(MapError::Range));
         assert_eq!(t.map(&mut m, 0x1001, 0x1000, READ, true), Err(MapError::Unaligned));
         assert_eq!(t.map(&mut m, 0x1000, 0x1000, 0, true), Err(MapError::Rights));
@@ -319,6 +351,48 @@ fn table_prepared_window_never_allocates() {
     let t2 = Table::new(&mut small, 4, Format::Vtd).unwrap();
     assert_eq!(t2.map_range(&mut small, 0x1ff000, 0x1000, 2 * PAGE, READ), Err(MapError::NoFrames));
     assert_eq!(t2.translate(&mut small, 0x1ff000), None);
+}
+
+#[test]
+fn table_changes_reach_the_walker_once_per_line() {
+    for (levels, format) in [(3, Format::Vtd), (4, Format::Vtd), (4, Format::AmdVi)] {
+        let mut m = Mem::new(16);
+        let t = Table::new(&mut m, levels, format).unwrap();
+        let base = 0x4000_0000;
+        t.prepare(&mut m, base, 6 << 20).unwrap(); // three leaf tables
+        assert!(m.tables == m.seen);
+        m.lines.clear();
+        let frame = |n: u64| 0x8000_0000 + (n * 7919 % 4096) * PAGE;
+        // Page counts and starts on and off line and table edges.
+        for (start, pages) in [(0, 512), (0, 1), (7, 2), (3, 8), (505, 14), (511, 514), (1, 1500), (0, 1536)] {
+            let at = base + start * PAGE;
+            t.map_pages(&mut m, at, pages * PAGE, WRITE, false, frame).unwrap();
+            // Whole tables: 64 lines for 512 pages, where one flush per entry is 512.
+            let lines = ((start + pages - 1) / 8 - start / 8 + 1) as usize;
+            assert_eq!(m.settled(), lines);
+            for n in 0..pages { assert_eq!(t.translate(&mut m, at + n * PAGE), Some((frame(n), WRITE))); }
+            assert_eq!(t.translate(&mut m, at + pages * PAGE), None);
+            // An ended run's loan: every page reaches the spare page, and nothing else changes.
+            assert_eq!(t.redirect(&mut m, at, pages * PAGE, 0x7000, WRITE), pages);
+            assert_eq!(m.settled(), lines);
+            for n in 0..pages { assert_eq!(t.translate(&mut m, at + n * PAGE), Some((0x7000, WRITE))); }
+            assert_eq!(t.translate(&mut m, at + pages * PAGE), None);
+            assert_eq!(t.unmap(&mut m, at, pages * PAGE), pages);
+            assert_eq!(m.settled(), lines);
+            for n in 0..pages { assert_eq!(t.translate(&mut m, at + n * PAGE), None); }
+            // Nothing there: nothing written, nothing flushed, nothing redirected into being.
+            assert_eq!((t.unmap(&mut m, at, pages * PAGE), t.redirect(&mut m, at, pages * PAGE, 0x7000, WRITE)), (0, 0));
+            assert_eq!(m.settled(), 0);
+        }
+        // All or nothing: page 600 is taken, so none of the 600 before it is ever written.
+        t.map(&mut m, base + 600 * PAGE, 0x9000, READ, false).unwrap();
+        m.settled();
+        assert_eq!(t.map_pages(&mut m, base, 700 * PAGE, WRITE, false, frame), Err(MapError::Present));
+        assert_eq!(t.map_pages(&mut m, base, 5 * PAGE, WRITE, false, |n| if n == 4 { 0x1001 } else { 0x1000 }), Err(MapError::Unaligned));
+        assert_eq!(t.map_pages(&mut m, base + (6 << 20) - PAGE, 2 * PAGE, WRITE, false, frame), Err(MapError::NoTable));
+        assert_eq!(m.settled(), 0);
+        for n in 0..1536 { assert_eq!(t.translate(&mut m, base + n * PAGE), (n == 600).then_some((0x9000, READ))); }
+    }
 }
 
 #[test]
@@ -379,9 +453,9 @@ fn offers_name_their_lender_and_shrink_from_the_front() {
     use sex_iommu::offer::{Offer, Offers};
     const R: u64 = 1; const W: u64 = 2;
     let mut t: Offers<3> = Offers::new();
-    let gpu = |va, bytes, access| Offer { client: 41, va, bytes, lender: 53, access };
+    let gpu = |va, bytes, access| Offer { client: 41, va, bytes, lender: 53, access, by: 0 };
     assert!(t.put(gpu(0x10000, 64 * PAGE, R | W), 1 << 32, R | W));
-    assert!(t.put(Offer { client: 41, va: 0x90000, bytes: 4 * PAGE, lender: 0, access: W }, 128 << 20, R | W));
+    assert!(t.put(Offer { client: 41, va: 0x90000, bytes: 4 * PAGE, lender: 0, access: W, by: 0 }, 128 << 20, R | W));
     // Only the named lender, only from the front, only what was offered.
     assert_eq!(t.find(41, 7, 0x10000, PAGE, R), None);
     assert_eq!(t.find(42, 53, 0x10000, PAGE, R), None);
@@ -411,12 +485,12 @@ fn offers_name_their_lender_and_shrink_from_the_front() {
     assert!(!t.put(gpu(0x20000, 2 * PAGE, R), PAGE, R | W));
     assert!(!t.put(gpu(0x20000, PAGE, 0), 1 << 32, R | W));
     assert!(!t.put(gpu(0x20000, PAGE, R), 1 << 32, 0));
-    for client in 1..=3 { assert!(t.put(Offer { client, va: 0x1000, bytes: PAGE, lender: 53, access: R }, 1 << 32, R | W)); }
-    assert!(!t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R }, 1 << 32, R | W));
+    for client in 1..=3 { assert!(t.put(Offer { client, va: 0x1000, bytes: PAGE, lender: 53, access: R, by: 0 }, 1 << 32, R | W)); }
+    assert!(!t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R, by: 0 }, 1 << 32, R | W));
     // A run that ends takes its offers with it and frees the row.
     t.end(2);
     assert_eq!(t.find(2, 53, 0x1000, PAGE, R), None);
-    assert!(t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R }, 1 << 32, R | W));
+    assert!(t.put(Offer { client: 9, va: 0x1000, bytes: PAGE, lender: 53, access: R, by: 0 }, 1 << 32, R | W));
 }
 
 #[test]
@@ -426,4 +500,50 @@ fn only_a_blocked_read_of_address_zero_is_a_page_zero_read() {
     assert!(!vtd::is_page_zero_read(f(0, 0x05, true)), "write");
     assert!(!vtd::is_page_zero_read(f(0x1000, 0x06, false)), "other page");
     assert!(!vtd::is_page_zero_read(f(0, 0x02, false)), "other reason");
+}
+
+/// The service that shows a program's pixels offers pages of its own view for the
+/// device to read. The offer is the program's (it ends with its run), stands beside
+/// the program's own offer to the same lender, and never reaches past the view.
+#[test]
+fn a_shown_offer_stays_inside_the_view_and_beside_the_programs_own() {
+    use sex_iommu::offer::{Offer, Offers};
+    const R: u64 = 1;
+    const W: u64 = 2;
+    let view = (0x7000_0000u64, 8 * PAGE, Some(41u32));
+    let shown = |at, bytes| Offer::shown(20, view, at, bytes, 53, R);
+    assert_eq!(shown(2 * PAGE, 4 * PAGE), Some(Offer { client: 41, va: 0x7000_2000, bytes: 4 * PAGE, lender: 53, access: R, by: 20 }));
+    assert_eq!(shown(0, 8 * PAGE).map(|o| o.bytes), Some(8 * PAGE));
+    assert_eq!(shown(0, 9 * PAGE), None);
+    assert_eq!(shown(8 * PAGE, PAGE), None);
+    assert_eq!(shown(u64::MAX, PAGE), None);
+    // A view BOOT paired with nobody names no program.
+    assert_eq!(Offer::shown(20, (0x7000_0000, 8 * PAGE, None), 0, PAGE, 53, R), None);
+
+    let mut t = Offers::<8>::new();
+    let own = Offer::own(41, 0x9000_0000, 4 * PAGE, 53, R | W);
+    assert_eq!(own.by, 0);
+    assert!(t.put(own, 1 << 32, R | W));
+    assert!(t.put(shown(0, 4 * PAGE).unwrap(), 1 << 32, R | W));
+    // Both stand; each loan finds its own offer and says who made it.
+    assert_eq!(t.by(41, 53, 0x9000_0000, PAGE, R | W), 0);
+    assert_eq!(t.by(41, 53, 0x7000_0000, PAGE, R), 20);
+    // The shown offer gives the device no write, and nobody but the named lender anything.
+    assert_eq!(t.find(41, 53, 0x7000_0000, PAGE, W), None);
+    assert_eq!(t.find(41, 52, 0x7000_0000, PAGE, R), None);
+    assert_eq!(t.by(41, 53, 0x7000_0000, PAGE, W), 0);
+    // A new shown offer (a resized window) replaces the old one and leaves the program's own.
+    assert!(t.put(shown(4 * PAGE, 2 * PAGE).unwrap(), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x7000_0000, PAGE, R), None);
+    assert!(t.find(41, 53, 0x7000_4000, 2 * PAGE, R).is_some());
+    assert!(t.find(41, 53, 0x9000_0000, PAGE, R).is_some());
+    // Withdrawing it (0 bytes) leaves the program's own offer too.
+    assert!(t.put(shown(0, 0).unwrap(), 1 << 32, R | W));
+    assert_eq!(t.find(41, 53, 0x7000_4000, PAGE, R), None);
+    assert!(t.find(41, 53, 0x9000_0000, PAGE, R).is_some());
+    // The run's end takes both.
+    assert!(t.put(shown(0, PAGE).unwrap(), 1 << 32, R | W));
+    t.end(41);
+    assert_eq!(t.find(41, 53, 0x7000_0000, PAGE, R), None);
+    assert_eq!(t.find(41, 53, 0x9000_0000, PAGE, R), None);
 }

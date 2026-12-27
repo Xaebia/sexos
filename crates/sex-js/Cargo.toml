@@ -18,7 +18,10 @@ sex-gl = { path = "../sex-gl" }
 sex-image = { path = "../sex-image" }
 sex-fetch = { path = "../sex-fetch" }
 sex-webaudio = { path = "../sex-webaudio" }
-sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+sha2 = { version = "=0.11.1", default-features = false }
+aes = { version = "=0.8.4", default-features = false }
+ghash = { version = "=0.5.1", default-features = false }
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
 
 [features]
 gl-profile = []

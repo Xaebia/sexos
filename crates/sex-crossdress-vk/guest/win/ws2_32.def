@@ -1,0 +1,5 @@
+LIBRARY WS2_32.dll
+EXPORTS
+WSAStartup @115
+WSACleanup @116
+WSAGetLastError @111

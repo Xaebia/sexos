@@ -65,6 +65,100 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row { pub path: Vec<u8>, pub status: Status, pub left: Option<Entry>, pub right: Option<Entry> }
 
+/// Compares two paths with `'/'` ordered before every other byte (including `0x00`, `'-'`, `'.'`),
+/// so every descendant of a path `dir` immediately follows `dir` as a contiguous slice.
+fn cmp_slash_first(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if x != y {
+            if x == b'/' { return core::cmp::Ordering::Less; }
+            if y == b'/' { return core::cmp::Ordering::Greater; }
+            return x.cmp(&y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Tracks paths whose subtrees are already covered without cloning paths or scanning all entries.
+struct CoveredSet<'a> {
+    paths: BTreeSet<&'a [u8]>,
+    has_empty: bool,
+    has_trailing_slash: bool,
+}
+
+impl<'a> CoveredSet<'a> {
+    fn new() -> Self {
+        Self { paths: BTreeSet::new(), has_empty: false, has_trailing_slash: false }
+    }
+
+    fn insert(&mut self, path: &'a [u8]) {
+        if path.is_empty() {
+            self.has_empty = true;
+        } else if path.ends_with(b"/") {
+            self.has_trailing_slash = true;
+        }
+        self.paths.insert(path);
+    }
+
+    /// True when `path` lies strictly beneath a path already inserted (matches
+    /// `covered.iter().any(|c| is_within(path, c) && c.len() < path.len())`).
+    fn covers_strict(&self, path: &[u8]) -> bool {
+        if self.paths.is_empty() || path.is_empty() {
+            return false;
+        }
+        if self.has_empty {
+            return true;
+        }
+        for (i, &b) in path.iter().enumerate() {
+            if b == b'/' {
+                if i > 0 && self.paths.contains(&path[..i]) {
+                    return true;
+                }
+                if self.has_trailing_slash && i + 1 < path.len() && self.paths.contains(&path[..=i]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Removes any delete strictly shadowed by a parent directory delete on the same side,
+/// returning the remaining deletes deepest-first (descending byte path order).
+fn filter_shadowed_deletes(deletes: &mut Vec<(Side, Vec<u8>)>) {
+    if deletes.len() <= 1 {
+        return;
+    }
+    let mut idx: Vec<usize> = (0..deletes.len()).collect();
+    idx.sort_unstable_by(|&a, &b| {
+        deletes[a]
+            .0
+            .cmp(&deletes[b].0)
+            .then_with(|| cmp_slash_first(&deletes[a].1, &deletes[b].1))
+    });
+    let mut keep = alloc::vec![false; deletes.len()];
+    let mut last_side: Option<Side> = None;
+    let mut last_kept: Option<&[u8]> = None;
+    for i in idx {
+        let (side, path) = &deletes[i];
+        if last_side != Some(*side) {
+            last_side = Some(*side);
+            last_kept = None;
+        }
+        if last_kept.is_some_and(|q| q.len() < path.len() && is_within(path, q)) {
+            continue;
+        }
+        keep[i] = true;
+        last_kept = Some(path.as_slice());
+    }
+    let mut k = 0;
+    deletes.retain(|_| {
+        let v = keep[k];
+        k += 1;
+        v
+    });
+    deletes.sort_by(|a, b| b.1.cmp(&a.1));
+}
+
 /// Compares two listings (paths relative to their tops, in any order). Rows come sorted by path.
 pub fn compare(left: &[Entry], right: &[Entry], method: Method, contents: Option<&mut dyn Contents>) -> Vec<Row> {
     let mut all: BTreeMap<Vec<u8>, (Option<Entry>, Option<Entry>)> = BTreeMap::new();
@@ -75,12 +169,14 @@ pub fn compare(left: &[Entry], right: &[Entry], method: Method, contents: Option
     let newer = |l: &Entry, r: &Entry, otherwise: Status| {
         if l.mtime > r.mtime.saturating_add(tol) { Status::NewerLeft } else if r.mtime > l.mtime.saturating_add(tol) { Status::NewerRight } else { otherwise }
     };
+    let mut has_dir_both = false;
+    let mut has_diff = false;
     let mut rows: Vec<Row> = all.into_iter().map(|(path, (l, r))| {
         let status = match (&l, &r) {
             (Some(_), None) => Status::LeftOnly,
             (None, Some(_)) => Status::RightOnly,
             (Some(a), Some(b)) if a.dir != b.dir => Status::Kinds,
-            (Some(a), Some(_)) if a.dir => Status::Same, // settled from its contents below
+            (Some(a), Some(_)) if a.dir => { has_dir_both = true; Status::Same }, // settled from its contents below
             (Some(a), Some(b)) => match method {
                 Method::SizeTime { .. } => if a.size == b.size { newer(a, b, Status::Same) } else { newer(a, b, Status::Differs) },
                 Method::Content => {
@@ -96,15 +192,31 @@ pub fn compare(left: &[Entry], right: &[Entry], method: Method, contents: Option
             },
             (None, None) => Status::Same,
         };
+        if status != Status::Same { has_diff = true; }
         Row { path, status, left: l, right: r }
     }).collect();
     // A folder on both sides is the same only if everything in it is.
-    for i in 0..rows.len() {
-        let is_dir_both = rows[i].left.as_ref().is_some_and(|e| e.dir) && rows[i].right.as_ref().is_some_and(|e| e.dir);
-        if !is_dir_both { continue; }
-        let p = rows[i].path.clone();
-        let differs = rows[i + 1..].iter().take_while(|r| is_within(&r.path, &p)).any(|r| r.status != Status::Same);
-        if differs { rows[i].status = Status::Differs; }
+    // Sweep in slash-first order so siblings like "a-b" never break the scan before "a/c".
+    if has_dir_both && has_diff {
+        let mut idx: Vec<usize> = (0..rows.len()).collect();
+        idx.sort_unstable_by(|&a, &b| cmp_slash_first(&rows[a].path, &rows[b].path));
+        let mut open_dirs: Vec<usize> = Vec::new();
+        for i in idx {
+            while let Some(&top) = open_dirs.last() {
+                if is_within(&rows[i].path, &rows[top].path) { break; }
+                open_dirs.pop();
+            }
+            if rows[i].status != Status::Same {
+                for d in open_dirs.drain(..) {
+                    rows[d].status = Status::Differs;
+                }
+            }
+            let is_dir_both = rows[i].left.as_ref().is_some_and(|e| e.dir)
+                && rows[i].right.as_ref().is_some_and(|e| e.dir);
+            if is_dir_both && rows[i].status == Status::Same {
+                open_dirs.push(i);
+            }
+        }
     }
     rows
 }
@@ -189,14 +301,14 @@ pub fn plan(rows: &[Row], mode: Mode, baseline: Option<&Baseline>, tolerance: u6
     let mut conflicts = Vec::new();
     let mut bytes = 0u64;
     // Paths whose whole folder is already being deleted or copied over need nothing more.
-    let mut covered: BTreeSet<(Side, Vec<u8>)> = BTreeSet::new();
-    let under_covered = |covered: &BTreeSet<(Side, Vec<u8>)>, side: Side, p: &[u8]| covered.iter().any(|(s, c)| *s == side && is_within(p, c) && c.len() < p.len());
+    let mut covered_left = CoveredSet::new();
+    let mut covered_right = CoveredSet::new();
 
     // Make `from`'s entry exist on `to`: a folder (with everything in it, row by row) or a file.
     let push = |to: Side, row: &Row, creates: &mut Vec<Action>, bytes: &mut u64| {
         let src = if to == Side::Right { row.left.as_ref() } else { row.right.as_ref() };
         if let Some(e) = src {
-            if e.dir { creates.push(Action::MakeDir(to, row.path.clone())); } else { creates.push(Action::CopyTo(to, row.path.clone())); *bytes += e.size; }
+            if e.dir { creates.push(Action::MakeDir(to, row.path.clone())); } else { creates.push(Action::CopyTo(to, row.path.clone())); *bytes = bytes.saturating_add(e.size); }
         }
     };
 
@@ -247,24 +359,22 @@ pub fn plan(rows: &[Row], mode: Mode, baseline: Option<&Baseline>, tolerance: u6
         };
         let Some((winner, delete_first)) = choice else { continue };
         let to = other(winner);
-        if under_covered(&covered, to, &row.path) { continue; }
+        let covered = match to { Side::Left => &mut covered_left, Side::Right => &mut covered_right };
+        if covered.covers_strict(&row.path) { continue; }
         let winner_entry = if winner == Side::Left { l } else { r };
         if delete_first {
             deletes.push((to, row.path.clone()));
             // What was under it is gone, unless a folder takes its place and fills again.
-            if !winner_entry.is_some_and(|e| e.dir) { covered.insert((to, row.path.clone())); }
+            if !winner_entry.is_some_and(|e| e.dir) { covered.insert(&row.path); }
         }
         // Folders on both sides only need their contents synced.
         let both_dirs = l.is_some_and(|e| e.dir) && r.is_some_and(|e| e.dir);
         if winner_entry.is_some() && !both_dirs { push(to, row, &mut creates, &mut bytes); }
     }
     // Deepest first, so a folder's contents go before it; but a deleted folder covers its contents.
-    deletes.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut actions: Vec<Action> = Vec::new();
-    for (i, (s, p)) in deletes.iter().enumerate() {
-        if deletes.iter().enumerate().any(|(j, (s2, q))| j != i && s2 == s && q.len() < p.len() && is_within(p, q)) { continue; }
-        actions.push(Action::Delete(*s, p.clone()));
-    }
+    filter_shadowed_deletes(&mut deletes);
+    let mut actions: Vec<Action> = Vec::with_capacity(deletes.len() + creates.len());
+    actions.extend(deletes.into_iter().map(|(s, p)| Action::Delete(s, p)));
     actions.extend(creates);
     Plan { actions, conflicts, bytes }
 }
@@ -503,5 +613,297 @@ mod tests {
         assert_eq!(p[1].path, b"bin");
         assert_eq!(parse_sums(b"abc  file\n"), Err(SumError { line: 1 }));
         assert_eq!(parse_sums(b"\nzz5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be  x\n"), Err(SumError { line: 2 }));
+    }
+
+    fn oracle_filter_shadowed_deletes(deletes: &[(Side, Vec<u8>)]) -> Vec<(Side, Vec<u8>)> {
+        let mut sorted = deletes.to_vec();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut out = Vec::new();
+        for (i, (s, p)) in sorted.iter().enumerate() {
+            if sorted
+                .iter()
+                .enumerate()
+                .any(|(j, (s2, q))| j != i && s2 == s && q.len() < p.len() && is_within(p, q))
+            {
+                continue;
+            }
+            out.push((*s, p.clone()));
+        }
+        out
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn gen_random_deletes(n: usize, seed: u64) -> Vec<(Side, Vec<u8>)> {
+        const SEGS: [&str; 12] = [
+            "a", "a-b", "a.txt", "ab", "foo", "foobar", "dir", "sub-1", "sub.2", "café", "日本語", "x_y",
+        ];
+        let mut rng = seed;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let side = if (xorshift64(&mut rng) & 1) == 0 { Side::Left } else { Side::Right };
+            let depth = 1 + (xorshift64(&mut rng) as usize % 5);
+            let mut path = alloc::string::String::new();
+            if (xorshift64(&mut rng) & 31) == 0 {
+                path.push('/');
+            }
+            for d in 0..depth {
+                if d > 0 {
+                    path.push('/');
+                }
+                let seg = SEGS[xorshift64(&mut rng) as usize % SEGS.len()];
+                path.push_str(seg);
+                if d + 1 == depth && (xorshift64(&mut rng) & 3) == 0 {
+                    path.push_str(alloc::format!("{i}").as_str());
+                }
+            }
+            if (xorshift64(&mut rng) & 15) == 0 {
+                path.push('/');
+            }
+            out.push((side, path.into_bytes()));
+        }
+        out
+    }
+
+    #[test]
+    fn shadowed_deletes_matches_quadratic_oracle() {
+        let edge_paths: &[&[u8]] = &[
+            b"",
+            b"/",
+            b"//",
+            b"a",
+            b"a/",
+            b"a//",
+            b"a-b",
+            b"a.txt",
+            b"a\x00x",
+            b"a/c",
+            b"a/c/d",
+            b"a/c-d",
+            b"a/c/d/e",
+            b"ab",
+            b"ab/c",
+            b"foo",
+            b"foobar",
+            b"foobar/x",
+            b"foo/bar",
+            b"foo/bar/",
+            b"foo/bar/baz",
+            "café".as_bytes(),
+            "café-noir".as_bytes(),
+            "café.md".as_bytes(),
+            "café/latte".as_bytes(),
+            "日本語".as_bytes(),
+            "日本語-2".as_bytes(),
+            "日本語/ファイル".as_bytes(),
+        ];
+
+        // Edge cases without empty root (so non-empty edge cases actually exercise shadowing).
+        let mut edge_no_root: Vec<(Side, Vec<u8>)> = Vec::new();
+        for &p in edge_paths {
+            if p.is_empty() { continue; }
+            edge_no_root.push((Side::Left, p.to_vec()));
+            edge_no_root.push((Side::Right, p.to_vec()));
+        }
+        // Include duplicate on same side to verify equal-length retention parity.
+        edge_no_root.push((Side::Left, b"a".to_vec()));
+        let expected = oracle_filter_shadowed_deletes(&edge_no_root);
+        let mut actual = edge_no_root.clone();
+        filter_shadowed_deletes(&mut actual);
+        assert_eq!(actual, expected, "edge-case deletes without empty root must match oracle");
+
+        // Edge cases with empty root on Left only (Right must be unaffected).
+        let mut edge_with_root = edge_no_root.clone();
+        edge_with_root.push((Side::Left, Vec::new()));
+        let expected_root = oracle_filter_shadowed_deletes(&edge_with_root);
+        let mut actual_root = edge_with_root.clone();
+        filter_shadowed_deletes(&mut actual_root);
+        assert_eq!(actual_root, expected_root, "empty-root delete on Left must shadow only Left");
+
+        // Targeted ASCII ordering trap: "a" < "a-b" < "a.txt" < "a/c".
+        let trap = vec![
+            (Side::Right, b"a".to_vec()),
+            (Side::Right, b"a-b".to_vec()),
+            (Side::Right, b"a.txt".to_vec()),
+            (Side::Right, b"a/c".to_vec()),
+            (Side::Right, b"a/c/d".to_vec()),
+            (Side::Right, b"ab/c".to_vec()),
+            (Side::Right, b"foo".to_vec()),
+            (Side::Right, b"foobar".to_vec()),
+        ];
+        let expected_trap = oracle_filter_shadowed_deletes(&trap);
+        let mut actual_trap = trap.clone();
+        filter_shadowed_deletes(&mut actual_trap);
+        assert_eq!(actual_trap, expected_trap);
+        assert_eq!(
+            actual_trap,
+            vec![
+                (Side::Right, b"foobar".to_vec()),
+                (Side::Right, b"foo".to_vec()),
+                (Side::Right, b"ab/c".to_vec()),
+                (Side::Right, b"a.txt".to_vec()),
+                (Side::Right, b"a-b".to_vec()),
+                (Side::Right, b"a".to_vec()),
+            ]
+        );
+
+        // Trailing slash without bare parent.
+        let slash_case = vec![
+            (Side::Left, b"a/".to_vec()),
+            (Side::Left, b"a-b".to_vec()),
+            (Side::Left, b"a/c".to_vec()),
+            (Side::Left, b"a//d".to_vec()),
+            (Side::Left, b"ab/c".to_vec()),
+        ];
+        let expected_slash = oracle_filter_shadowed_deletes(&slash_case);
+        let mut actual_slash = slash_case.clone();
+        filter_shadowed_deletes(&mut actual_slash);
+        assert_eq!(actual_slash, expected_slash);
+
+        // 5,000+ randomized nested deletes verified against exact O(N^2) oracle.
+        let random_cases = gen_random_deletes(5_200, 0xC5_1004_C02E_5EED);
+        let expected_rand = oracle_filter_shadowed_deletes(&random_cases);
+        let mut actual_rand = random_cases;
+        filter_shadowed_deletes(&mut actual_rand);
+        assert_eq!(actual_rand, expected_rand, "5,200 randomized nested deletes must match oracle identically");
+    }
+
+    #[test]
+    fn covered_set_matches_quadratic_oracle() {
+        let candidates: &[&[u8]] = &[
+            b"", b"/", b"//", b"a", b"a/", b"a//", b"a-b", b"a.txt", b"a/c", b"a/c/d",
+            b"ab", b"ab/c", b"foo", b"foobar", b"foobar/z", b"foo/bar", b"foo/bar/",
+            "café".as_bytes(), "café-noir".as_bytes(), "café/latte".as_bytes(),
+        ];
+        let mut set = CoveredSet::new();
+        let mut oracle: BTreeSet<&[u8]> = BTreeSet::new();
+        for &ins in candidates {
+            for &q in candidates {
+                let expected = oracle.iter().any(|c| is_within(q, c) && c.len() < q.len());
+                assert_eq!(set.covers_strict(q), expected, "mismatch querying {:?} after {:?}", q, ins);
+            }
+            if ins.is_empty() { continue; }
+            set.insert(ins);
+            oracle.insert(ins);
+        }
+        // Check empty root last.
+        set.insert(b"");
+        oracle.insert(b"");
+        for &q in candidates {
+            let expected = oracle.iter().any(|c| is_within(q, c) && c.len() < q.len());
+            assert_eq!(set.covers_strict(q), expected, "mismatch querying {:?} with empty root", q);
+        }
+        // Randomized sequence of 2,000 inserts/queries.
+        let ops = gen_random_deletes(2_000, 0xC0DE_CAFE_1234_5678);
+        let mut rset = CoveredSet::new();
+        let mut roracle: Vec<Vec<u8>> = Vec::new();
+        for (i, (_, p)) in ops.iter().enumerate() {
+            let expected = roracle.iter().any(|c| is_within(p, c) && c.len() < p.len());
+            assert_eq!(rset.covers_strict(p), expected, "random mismatch at {i} for {:?}", p);
+            if i % 3 == 0 {
+                rset.insert(p);
+                roracle.push(p.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn compare_propagates_differs_past_ascii_dash_and_dot_siblings() {
+        let left = vec![
+            Entry::dir(b"a"),
+            Entry::file(b"a-b", 10, 100),
+            Entry::file(b"a.txt", 10, 100),
+            Entry::dir(b"a/c"),
+            Entry::file(b"a/c/d", 5, 200),
+            Entry::dir(b"ab"),
+            Entry::file(b"ab/c", 1, 100),
+            Entry::dir(b"foo"),
+            Entry::dir(b"foobar"),
+            Entry::file(b"foobar/x", 1, 100),
+            Entry::dir("café".as_bytes()),
+            Entry::file("café-noir".as_bytes(), 1, 100),
+            Entry::file("café/latte".as_bytes(), 2, 100),
+        ];
+        let mut right = left.clone();
+        // Change a/c/d and café/latte; leave a-b, a.txt, ab/c, foobar/x, café-noir identical.
+        right.iter_mut().find(|e| e.path == b"a/c/d").unwrap().size = 99;
+        right.iter_mut().find(|e| e.path == "café/latte".as_bytes()).unwrap().size = 99;
+        // Also change foobar/x to prove "foo" is NOT falsely marked Differs.
+        right.iter_mut().find(|e| e.path == b"foobar/x").unwrap().size = 99;
+
+        let rows = compare(&left, &right, Method::SizeTime { tolerance: 0 }, None);
+        let status_of = |p: &[u8]| rows.iter().find(|r| r.path == p).unwrap().status;
+
+        assert_eq!(status_of(b"a"), Status::Differs, "a-b and a.txt must not hide a/c/d");
+        assert_eq!(status_of(b"a/c"), Status::Differs);
+        assert_eq!(status_of(b"a-b"), Status::Same);
+        assert_eq!(status_of(b"a.txt"), Status::Same);
+        assert_eq!(status_of(b"ab"), Status::Same);
+        assert_eq!(status_of(b"foo"), Status::Same, "foobar/x must not dirty foo");
+        assert_eq!(status_of(b"foobar"), Status::Differs);
+        assert_eq!(status_of("café".as_bytes()), Status::Differs);
+
+        // Verify against full O(N^2) propagation oracle.
+        for r in &rows {
+            let is_dir_both = r.left.as_ref().is_some_and(|e| e.dir) && r.right.as_ref().is_some_and(|e| e.dir);
+            if is_dir_both {
+                let expected_differs = rows
+                    .iter()
+                    .any(|o| o.path != r.path && is_within(&o.path, &r.path) && o.status != Status::Same);
+                assert_eq!(r.status == Status::Differs, expected_differs, "dir {:?}", r.path);
+            }
+        }
+    }
+
+    #[test]
+    fn bench_shadowed_deletes_and_plan_print_only() {
+        let n = 5_000usize;
+        let mut deletes = Vec::with_capacity(n);
+        for i in 0..n {
+            // Mostly distinct top-level entries interleaved with dash/dot siblings (worst case for O(N^2)).
+            let p = alloc::format!("item-{i:05}/file-{i:05}.bin");
+            deletes.push((Side::Right, p.into_bytes()));
+        }
+        let t0 = std::time::Instant::now();
+        let before = oracle_filter_shadowed_deletes(core::hint::black_box(&deletes));
+        let dt_before = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut after = deletes.clone();
+        filter_shadowed_deletes(core::hint::black_box(&mut after));
+        let dt_after = t1.elapsed();
+
+        assert_eq!(after, before);
+
+        // End-to-end compare + plan benchmark with 5,000 extra right-side files under dirs.
+        let mut left = Vec::with_capacity(1);
+        left.push(Entry::dir(b"root"));
+        let mut right = Vec::with_capacity(n + 1);
+        right.push(Entry::dir(b"root"));
+        for i in 0..n {
+            let p = alloc::format!("root/d{i:05}/f.bin");
+            right.push(Entry::dir(alloc::format!("root/d{i:05}").as_bytes()));
+            right.push(Entry::file(p.as_bytes(), 1024, 100));
+        }
+        let t2 = std::time::Instant::now();
+        let rows = compare(core::hint::black_box(&left), core::hint::black_box(&right), Method::SizeTime { tolerance: 0 }, None);
+        let dt_compare = t2.elapsed();
+
+        let t3 = std::time::Instant::now();
+        let p = plan(core::hint::black_box(&rows), Mode::MirrorLeftToRight, None, 0);
+        let dt_plan = t3.elapsed();
+        assert_eq!(p.actions.len(), n);
+
+        let speedup = dt_before.as_secs_f64() / dt_after.as_secs_f64().max(1e-9);
+        std::println!(
+            "BENCH loom-core compare (N={n}): shadowed_deletes BEFORE={dt_before:?} AFTER={dt_after:?} ({speedup:.1}x) | compare={dt_compare:?} | plan={dt_plan:?}"
+        );
     }
 }

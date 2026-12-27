@@ -10,9 +10,10 @@
 //!   `s_waitcnt lgkmcnt(0)` + `s_barrier`, and `subgroupAdd` uses a 5-step
 //!   `ds_swizzle_b32` butterfly.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use crate::abi;
 use crate::gfx1151::{
@@ -1453,51 +1454,272 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
     Ok(None)
 }
 
-/// Linear scan over virtual intervals `(first, last)` in `slots` physical registers.
-fn linear_scan(
-    ranges: &[Option<(usize, usize)>],
-    widths: &[u8],
-    slots: usize,
-    len: usize,
-) -> Result<(Vec<u8>, u32), Error> {
-    let mut starts: Vec<Vec<usize>> = vec![Vec::new(); len + 1];
-    for (v, r) in ranges.iter().enumerate() {
-        if let Some((a, _)) = r {
-            starts[*a].push(v);
+/// Bitset tracking free physical register slots with an inline 256-slot fast path
+/// (covers all 255 VGPRs and 104 SGPRs on RDNA 3.5 with zero heap allocation).
+enum FreeWords {
+    Inline([u64; 4], usize),
+    Heap(Vec<u64>),
+}
+
+impl FreeWords {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(arr, n) => &arr[..*n],
+            Self::Heap(v) => v.as_slice(),
         }
     }
-    let mut phys = vec![0u8; ranges.len()];
-    let mut owner: Vec<Option<usize>> = vec![None; slots];
-    let mut high = 0usize;
-    for (i, st) in starts.iter().enumerate() {
-        for o in owner.iter_mut() {
-            if let Some(v) = *o {
-                if ranges[v].map_or(true, |r| r.1 <= i && r.0 != i) {
-                    *o = None;
-                }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(arr, n) => &mut arr[..*n],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+struct FreeSet {
+    words: FreeWords,
+    slots: usize,
+    /// Lower bound: every word strictly below `hint` is known to be `0` (all occupied).
+    hint: usize,
+}
+
+impl FreeSet {
+    fn new(slots: usize) -> Self {
+        let nwords = slots.div_ceil(64);
+        let mut words = if nwords <= 4 {
+            FreeWords::Inline([u64::MAX; 4], nwords)
+        } else {
+            FreeWords::Heap(vec![u64::MAX; nwords])
+        };
+        if nwords > 0 {
+            let rem = slots & 63;
+            if rem != 0 {
+                words.as_mut_slice()[nwords - 1] = (1u64 << rem) - 1;
             }
         }
-        for &v in st {
-            let w = widths[v] as usize;
-            let align = if w >= 2 { w.min(4) } else { 1 };
-            let mut r = 0;
-            let mut found = None;
-            while r + w <= slots {
-                if (r..r + w).all(|x| owner[x].is_none()) {
-                    found = Some(r);
-                    break;
+        Self { words, slots, hint: 0 }
+    }
+
+    #[inline]
+    fn find_aligned(&mut self, w: usize, align: usize) -> Option<usize> {
+        let words = self.words.as_slice();
+        match w {
+            1 => {
+                for (off, &m) in words[self.hint..].iter().enumerate() {
+                    if m != 0 {
+                        let wi = self.hint + off;
+                        self.hint = wi;
+                        return Some((wi << 6) + m.trailing_zeros() as usize);
+                    }
                 }
-                r += align;
+                self.hint = words.len();
+                None
             }
-            let r = found.ok_or(Error::Shape("out of registers"))?;
-            for x in r..r + w {
-                owner[x] = Some(v);
+            2 => {
+                for (off, &m) in words[self.hint..].iter().enumerate() {
+                    let pairs = m & (m >> 1) & 0x5555_5555_5555_5555;
+                    if pairs != 0 {
+                        return Some(((self.hint + off) << 6) + pairs.trailing_zeros() as usize);
+                    }
+                }
+                None
             }
+            4 => {
+                for (off, &m) in words[self.hint..].iter().enumerate() {
+                    let p2 = m & (m >> 1);
+                    let quads = p2 & (p2 >> 2) & 0x1111_1111_1111_1111;
+                    if quads != 0 {
+                        return Some(((self.hint + off) << 6) + quads.trailing_zeros() as usize);
+                    }
+                }
+                None
+            }
+            _ => {
+                let start = self.hint << 6;
+                let mut r = start.div_ceil(align) * align;
+                while r + w <= self.slots {
+                    if self.is_range_free(r, w) {
+                        return Some(r);
+                    }
+                    r += align;
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn is_range_free(&self, r: usize, w: usize) -> bool {
+        let words = self.words.as_slice();
+        let mut rem = w;
+        let mut pos = r;
+        while rem > 0 {
+            let wi = pos >> 6;
+            let bit = pos & 63;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            if (words[wi] & mask) != mask {
+                return false;
+            }
+            pos += take;
+            rem -= take;
+        }
+        true
+    }
+
+    #[inline]
+    fn mark_used(&mut self, r: usize, w: usize) {
+        let words = self.words.as_mut_slice();
+        if w == 1 {
+            words[r >> 6] &= !(1u64 << (r & 63));
+            return;
+        }
+        if w == 2 && (r & 63) <= 62 {
+            words[r >> 6] &= !(0b11u64 << (r & 63));
+            return;
+        }
+        if w == 4 && (r & 63) <= 60 {
+            words[r >> 6] &= !(0b1111u64 << (r & 63));
+            return;
+        }
+        let mut rem = w;
+        let mut pos = r;
+        while rem > 0 {
+            let wi = pos >> 6;
+            let bit = pos & 63;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            words[wi] &= !mask;
+            pos += take;
+            rem -= take;
+        }
+    }
+
+    #[inline]
+    fn mark_free(&mut self, r: usize, w: usize) {
+        let wi0 = r >> 6;
+        if wi0 < self.hint {
+            self.hint = wi0;
+        }
+        let words = self.words.as_mut_slice();
+        if w == 1 {
+            words[wi0] |= 1u64 << (r & 63);
+            return;
+        }
+        if w == 2 && (r & 63) <= 62 {
+            words[wi0] |= 0b11u64 << (r & 63);
+            return;
+        }
+        if w == 4 && (r & 63) <= 60 {
+            words[wi0] |= 0b1111u64 << (r & 63);
+            return;
+        }
+        let mut rem = w;
+        let mut pos = r;
+        while rem > 0 {
+            let wi = pos >> 6;
+            let bit = pos & 63;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            words[wi] |= mask;
+            pos += take;
+            rem -= take;
+        }
+    }
+}
+
+/// Unified linear scan over virtual intervals `(first, last)` in `slots` physical registers.
+///
+/// Uses a flat intrusive start list (`head` + `next`, 2 contiguous allocations total),
+/// a `BinaryHeap<Reverse<(expire_pc, reg, width)>>` for expiration, and an inline-256-slot
+/// bitset (`FreeSet`) for lowest-aligned-free-slot lookup with exact parity to the
+/// original `owner` sweep. Passing `widths: None` treats every interval as width `1`.
+fn linear_scan_inner(
+    ranges: &[Option<(usize, usize)>],
+    widths: Option<&[u8]>,
+    slots: usize,
+    len: usize,
+    reserved: Option<(usize, usize, usize)>,
+    oom_msg: &'static str,
+) -> Result<(Vec<u8>, u32), Error> {
+    const NONE: u32 = u32::MAX;
+    let n = ranges.len();
+    assert!(n < NONE as usize, "too many virtual registers");
+
+    let mut high = 0usize;
+    let mut free = FreeSet::new(slots);
+    let mut expire: BinaryHeap<Reverse<(usize, usize, u8)>> =
+        BinaryHeap::with_capacity(slots.min(n.saturating_add(1)));
+
+    if let Some((reg, _, end)) = reserved {
+        if end > 0 {
+            assert!(reg < slots, "reserved register out of bounds");
+            free.mark_used(reg, 1);
+            expire.push(Reverse((end, reg, 1u8)));
+            high = reg + 1;
+        }
+    }
+
+    if n == 0 {
+        return Ok((Vec::new(), high as u32));
+    }
+
+    let mut head = vec![NONE; len + 1];
+    let mut next = vec![NONE; n];
+    // Push in reverse so walking `head[pc]` via `next[v]` visits virtual regs in ascending order.
+    for v in (0..n).rev() {
+        if let Some((a, _)) = ranges[v] {
+            next[v] = head[a];
+            head[a] = v as u32;
+        }
+    }
+
+    let mut phys = vec![0u8; n];
+    for (i, &h) in head.iter().enumerate() {
+        if h == NONE {
+            continue;
+        }
+        while let Some(&Reverse((exp, r, w))) = expire.peek() {
+            if exp > i {
+                break;
+            }
+            expire.pop();
+            free.mark_free(r, w as usize);
+        }
+        let mut cur = h;
+        while cur != NONE {
+            let v = cur as usize;
+            cur = next[v];
+            let w_u8 = widths.map_or(1, |ws| ws[v]);
+            let w = w_u8 as usize;
+            if w == 0 {
+                continue;
+            }
+            let align = if w >= 2 { w.min(4) } else { 1 };
+            let r = free.find_aligned(w, align).ok_or(Error::Shape(oom_msg))?;
+            free.mark_used(r, w);
+            let (a, b) = ranges[v].unwrap();
+            let expire_pc = b.max(a.saturating_add(1));
+            expire.push(Reverse((expire_pc, r, w_u8)));
             phys[v] = r as u8;
             high = high.max(r + w);
         }
     }
     Ok((phys, high as u32))
+}
+
+/// Linear scan over virtual intervals `(first, last)` in `slots` physical registers.
+#[doc(hidden)]
+pub fn linear_scan(
+    ranges: &[Option<(usize, usize)>],
+    widths: &[u8],
+    slots: usize,
+    len: usize,
+) -> Result<(Vec<u8>, u32), Error> {
+    linear_scan_inner(ranges, Some(widths), slots, len, None, "out of registers")
 }
 
 fn collect_refs(
@@ -2036,7 +2258,8 @@ pub fn compile_gfx1151(words: &[u32]) -> Result<RadeonKernel, Error> {
 
     let s_base = l.next_fixed_sgpr as usize;
     let s_slots = 104usize.saturating_sub(s_base);
-    let (s_map_rel, s_high_rel) = linear_scan(&s_ranges, &vec![1u8; l.next_vs as usize], s_slots, all_code.len())?;
+    let (s_map_rel, s_high_rel) =
+        linear_scan_inner(&s_ranges, None, s_slots, all_code.len(), None, "out of registers")?;
     let sgprs = (s_base as u32 + s_high_rel).max(2);
     let vgprs = v_high.max(1);
 
@@ -2429,63 +2652,13 @@ impl EmitState {
     }
 }
 
-fn allocate_with_reserved(
+#[doc(hidden)]
+pub fn allocate_with_reserved(
     ranges: &[Option<(usize, usize)>],
     widths: &[u8],
     slots: usize,
     len: usize,
     reserved: Option<(usize, usize, usize)>,
 ) -> Result<(Vec<u8>, u32), Error> {
-    let mut starts: Vec<Vec<usize>> = vec![Vec::new(); len + 1];
-    for (v, r) in ranges.iter().enumerate() {
-        if let Some((a, _)) = r {
-            starts[*a].push(v);
-        }
-    }
-    let mut phys = vec![0u8; ranges.len()];
-    let mut owner: Vec<Option<usize>> = vec![None; slots];
-    let mut high = if let Some((reg, _, end)) = reserved {
-        if end > 0 {
-            owner[reg] = Some(usize::MAX);
-            reg + 1
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    for (i, st) in starts.iter().enumerate() {
-        if let Some((reg, _, end)) = reserved {
-            if i >= end && owner[reg] == Some(usize::MAX) {
-                owner[reg] = None;
-            }
-        }
-        for o in owner.iter_mut() {
-            if let Some(v) = *o {
-                if v != usize::MAX && ranges[v].map_or(true, |r| r.1 <= i && r.0 != i) {
-                    *o = None;
-                }
-            }
-        }
-        for &v in st {
-            let w = widths[v] as usize;
-            let align = if w >= 2 { w.min(4) } else { 1 };
-            let mut r = 0;
-            let mut found = None;
-            while r + w <= slots {
-                if (r..r + w).all(|x| owner[x].is_none()) {
-                    found = Some(r);
-                    break;
-                }
-                r += align;
-            }
-            let r = found.ok_or(Error::Shape("out of VGPRs"))?;
-            for x in r..r + w {
-                owner[x] = Some(v);
-            }
-            phys[v] = r as u8;
-            high = high.max(r + w);
-        }
-    }
-    Ok((phys, high as u32))
+    linear_scan_inner(ranges, Some(widths), slots, len, reserved, "out of VGPRs")
 }

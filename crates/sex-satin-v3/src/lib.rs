@@ -26,6 +26,8 @@ use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
 /// First GPU address handed out: the bottom of the v3 usable range.
 pub const VA_START: u64 = 0x1_2000_0000;
 const PAGE: u64 = 4096;
+/// The RTX's largest page.
+const LARGE: u64 = 2 << 20;
 /// Pages one MemPin or VramAlloc takes (16 MiB).
 const PIECE_PAGES: u64 = v3::PIN_MAX_PAGES;
 /// How long one service reply may take (VRAM clears are the slow ones).
@@ -212,13 +214,18 @@ impl Gpu {
         Ok(Gpu { epoch, compute, bind, next_va: VA_START, sysmem: Vec::new(), pieces: 0 })
     }
 
+    /// Ends the session: the service takes everything back, a lost queue's lane too.
+    pub fn close(self) -> Result<(), &'static str> {
+        call(v3::Call::Close { epoch: self.epoch }).map(|_| ())
+    }
+
     /// 16 MiB pieces (pins and VRAM allocations) the session holds.
     pub fn pieces(&self) -> usize {
         self.pieces
     }
 
-    fn bind(&mut self, va: u64, object: u64, bytes: u64) -> Result<(), &'static str> {
-        let r = ring::Record { op: ring::OP_BIND, flags: 0, w: [va, object, 0, bytes, 0, 0, 0] };
+    fn bind(&mut self, va: u64, object: u64, bytes: u64, kind: u32) -> Result<(), &'static str> {
+        let r = ring::Record { op: ring::OP_BIND, flags: kind, w: [va, object, 0, bytes, 0, 0, 0] };
         self.bind.run(&[r])
     }
 
@@ -240,7 +247,7 @@ impl Gpu {
             let n = (pages - done).min(PIECE_PAGES);
             let object = call(v3::Call::MemPin { epoch: self.epoch, address: cpu + done * PAGE, pages: n })?;
             self.pieces += 1;
-            self.bind(va + done * PAGE, object, n * PAGE)?;
+            self.bind(va + done * PAGE, object, n * PAGE, sex_satin::tiled::PTE_KIND)?;
             done += n;
         }
         self.next_va = (va + bytes + 0xffff) & !0xffff;
@@ -249,16 +256,28 @@ impl Gpu {
         Ok(r)
     }
 
-    /// `pages` of cleared VRAM at the next free GPU address (no CPU access).
+    /// `pages` of cleared VRAM at the next free GPU address (no CPU access). Good for
+    /// textures too, and for `sex_satin::device::Device::add_local`.
     pub fn vram(&mut self, pages: u64) -> Result<Region, &'static str> {
+        self.vram_as(pages, sex_satin::tiled::PTE_KIND)
+    }
+
+    /// The same for `sex_satin::device::Device::add_targets`: pictures drawn there are kept
+    /// compressed. Needs a GPU service that maps VRAM in pages of 64 KiB and more.
+    pub fn vram_for_targets(&mut self, pages: u64) -> Result<Region, &'static str> {
+        self.vram_as(pages.next_multiple_of(sex_satin::tiled::COMPRESSED_PAGE / PAGE), sex_satin::tiled::COMPRESSED_KIND)
+    }
+
+    fn vram_as(&mut self, pages: u64, kind: u32) -> Result<Region, &'static str> {
         let bytes = pages.checked_mul(PAGE).ok_or("size")?;
-        let va = self.next_va;
+        // The service lays large pages where the address and the memory are aligned alike.
+        let va = self.next_va.next_multiple_of(LARGE);
         let mut done = 0;
         while done < pages {
             let n = (pages - done).min(PIECE_PAGES);
             let object = call(v3::Call::VramAlloc { epoch: self.epoch, pages: n })?;
             self.pieces += 1;
-            self.bind(va + done * PAGE, object, n * PAGE)?;
+            self.bind(va + done * PAGE, object, n * PAGE, kind)?;
             done += n;
         }
         self.next_va = (va + bytes + 0xffff) & !0xffff;
@@ -301,10 +320,9 @@ pub struct Queue(pub Gpu);
 impl sex_satin::device::Queue for Queue {
     fn write(&mut self, va: u64, words: &[u32]) {
         let at = self.0.cpu(va, words.len() as u64 * 4).expect("write outside sysmem");
-        // SAFETY: inside one of this session's zeroed, pinned host regions.
-        for (i, w) in words.iter().enumerate() {
-            unsafe { at.add(i).write_volatile(*w) };
-        }
+        // SAFETY: inside one of this session's zeroed, pinned host regions, which `words`
+        // is no part of. `exec` and `start` fence before the GPU is told to look.
+        unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), at, words.len()) };
     }
     fn read(&mut self, va: u64, out: &mut [u32]) {
         let at = self.0.cpu(va, out.len() as u64 * 4).expect("read outside sysmem");

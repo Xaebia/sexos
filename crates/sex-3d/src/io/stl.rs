@@ -14,6 +14,7 @@ use crate::scene::Scene;
 use std::fmt::Write as _;
 
 const F: Format = Format::Stl;
+const MAX_STL_TRIANGLES: usize = 16_000_000;
 
 /// True when `bytes` has exactly the size a binary STL with its declared
 /// triangle count has.
@@ -28,7 +29,7 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 /// Import an STL file (ASCII or binary).
 pub fn import_into(scene: &mut Scene, bytes: &[u8]) -> Result<Vec<usize>, IoError> {
     let solids = if is_binary(bytes) {
-        vec![read_binary(bytes)]
+        vec![read_binary(bytes)?]
     } else if super::trim_ascii_start(bytes).starts_with(b"solid") && !bytes.iter().take(1024).any(|&b| b == 0) {
         // Text without NUL bytes; a truncated binary file with a "solid"
         // header almost always has some in its triangle count or data.
@@ -47,21 +48,24 @@ pub fn import_into(scene: &mut Scene, bytes: &[u8]) -> Result<Vec<usize>, IoErro
     Ok(added)
 }
 
-fn read_binary(b: &[u8]) -> (String, Mesh) {
+fn read_binary(b: &[u8]) -> Result<(String, Mesh), IoError> {
     let n = u32::from_le_bytes([b[80], b[81], b[82], b[83]]) as usize;
-    let mut m = Mesh { positions: Vec::with_capacity(n * 3), faces: Vec::with_capacity(n), ..Default::default() };
-    let f = |o: usize| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-    for t in 0..n {
-        let base = 84 + 50 * t + 12; // skip the stored normal
+    if n > MAX_STL_TRIANGLES {
+        return Err(IoError::parse(F, None, format!("binary STL triangle count {n} exceeds limit ({MAX_STL_TRIANGLES})")));
+    }
+    let vcap = n.checked_mul(3).ok_or_else(|| IoError::parse(F, None, "binary STL vertex count overflow"))?;
+    let mut m = Mesh { positions: Vec::with_capacity(vcap), faces: Vec::with_capacity(n), ..Default::default() };
+    let f = |s: &[u8], o: usize| f32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]);
+    for tri in b[84..].chunks_exact(50).take(n) {
+        // bytes 0..12: stored normal (skipped); 12..48: three Vec3 vertices
         let i = m.positions.len() as u32;
-        for c in 0..3 {
-            let o = base + c * 12;
-            m.positions.push(Vec3::new(f(o), f(o + 4), f(o + 8)));
-        }
+        m.positions.push(Vec3::new(f(tri, 12), f(tri, 16), f(tri, 20)));
+        m.positions.push(Vec3::new(f(tri, 24), f(tri, 28), f(tri, 32)));
+        m.positions.push(Vec3::new(f(tri, 36), f(tri, 40), f(tri, 44)));
         m.faces.push(Face::new(vec![i, i + 1, i + 2]));
     }
     // The 80-byte header is free text (often junk), so it is not used as a name.
-    ("STL".to_string(), m)
+    Ok(("STL".to_string(), m))
 }
 
 fn read_ascii(text: &str) -> Result<Vec<(String, Mesh)>, IoError> {

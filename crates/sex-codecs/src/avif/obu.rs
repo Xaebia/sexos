@@ -4,18 +4,22 @@
 use crate::Error;
 use crate::image::MatrixCoefficients;
 
-/// Reads an unsigned LEB128 integer from `data` at `offset`.
+/// Reads an unsigned LEB128 integer from `data` at `offset` (AV1 §4.10.5: max 8 bytes, value < 2^32).
 pub fn read_leb128(data: &[u8], offset: &mut usize) -> Result<usize, Error> {
-    let mut value = 0usize;
-    let mut shift = 0;
-    while *offset < data.len() && shift < 64 {
+    let mut value = 0u64;
+    for i in 0..8 {
+        if *offset >= data.len() {
+            return Err(Error::CorruptData);
+        }
         let byte = data[*offset];
         *offset += 1;
-        value |= ((byte & 0x7f) as usize) << shift;
+        value |= ((byte & 0x7f) as u64) << (i * 7);
         if (byte & 0x80) == 0 {
-            return Ok(value);
+            if value > u32::MAX as u64 {
+                return Err(Error::CorruptData);
+            }
+            return usize::try_from(value).map_err(|_| Error::CorruptData);
         }
-        shift += 7;
     }
     Err(Error::CorruptData)
 }

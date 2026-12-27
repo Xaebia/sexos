@@ -1,9 +1,12 @@
 //! Bounded service protocol over existing BOOT storage edges. Handles are
 //! SexFiles leases, never new kernel capabilities or inherited identities.
 pub const OP:u64=0x4B;
+/// WRITE and READ move the whole snapshot through the history page of the caller's Files
+/// window (`fs::HISTORY_AT`) and answer its length. 5 was STAT, which READ's answer replaced.
 pub const OPEN_SAVE:u8=1; pub const OPEN_LOAD:u8=2; pub const WRITE:u8=3;
-pub const COMMIT:u8=4; pub const STAT:u8=5; pub const READ:u8=6; pub const CLOSE:u8=7; pub const ABORT:u8=8;
+pub const COMMIT:u8=4; pub const READ:u8=6; pub const CLOSE:u8=7; pub const ABORT:u8=8;
 pub const MAX:usize=4096; pub const HEADER:usize=24; pub const SEQ_MAX:u32=0xFF_FFFF;
+pub type Page=[u8;MAX];
 pub const INVALID:u32=1; pub const DENIED:u32=2; pub const STALE:u32=3; pub const MISSING:u32=4; pub const BUSY:u32=5; pub const CORRUPT:u32=6;
 const OK:u64=0x53;const ERROR:u64=0xE3;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Request{pub seq:u32,pub kind:u8,pub a:u64,pub b:u64}

@@ -200,6 +200,8 @@ impl<const N: usize> Table<N> {
         let mut rows = self.rows.iter().flatten().filter(|r| r.owner == owner).peekable();
         rows.peek().is_some() && rows.all(|r| r.lease.state() == State::Parked && !r.lease.dirty())
     }
+    /// Some lease is held: a driver owns its device (the restart path records this).
+    pub fn any_held(&self) -> bool { self.rows.iter().flatten().any(|r| r.lease.state() == State::Held) }
     /// (a lease is enrolled in the group, one of them is held).
     pub fn group_state(&self, group: u8) -> (bool, bool) {
         self.rows.iter().flatten().filter(|r| r.group == group).fold((false, false), |s, r| (true, s.1 || r.lease.state() == State::Held))
@@ -360,5 +362,17 @@ mod tests {
         let mut t: Table<1> = Table::new();
         assert_eq!(t.enroll(1, 1, 0, true, true), Some(0));
         assert_eq!(t.enroll(1, 2, 0, true, true), None);
+    }
+
+    #[test]
+    fn any_held_follows_every_row() {
+        let mut t: Table<4> = Table::new();
+        assert!(!t.any_held());
+        t.enroll(53, 1, 1, false, true).unwrap();
+        assert!(!t.any_held());
+        t.enroll(54, 2, 1, true, true).unwrap();
+        assert!(t.any_held());
+        t.release(54, 2).unwrap();
+        assert!(!t.any_held());
     }
 }

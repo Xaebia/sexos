@@ -60,3 +60,37 @@ impl NetIrq {
     /// The card went away or stopped: forget the arming, allow a later card to arm.
     pub fn reset(&mut self) { *self = NetIrq { gave_up: self.gave_up, ..NetIrq::default() }; }
 }
+
+/// Whether the Wi-Fi service has active transport work, including open-internet
+/// web flows (both TLS and plain HTTP) and protocol timers due before `QUIET_TICKS`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn wifi_is_active(
+    progressed: bool,
+    pending_packet: bool,
+    rx_queued: bool,
+    tx_queued: bool,
+    outbound_active: bool,
+    dns_active: bool,
+    web_active: bool,
+    soon_timer: bool,
+) -> bool {
+    progressed || pending_packet || rx_queued || tx_queued
+        || outbound_active || dns_active || web_active || soon_timer
+}
+
+/// Sleep interval for the Wi-Fi transport loop: `None` falls through to the
+/// 2-tick poll (when a short protocol timer like TCP delayed ACK is due or when
+/// interrupts are not armed on an active link); `QUIET_TICKS` when active with
+/// IRQ armed and no short timer; `WIFI_IDLE_TICKS` when genuinely idle.
+#[allow(dead_code)]
+pub fn wifi_sleep_ticks(wifi_active: bool, irq_armed: bool, soon_timer: bool) -> Option<u64> {
+    if soon_timer {
+        None
+    } else if !wifi_active {
+        Some(WIFI_IDLE_TICKS)
+    } else if irq_armed {
+        Some(QUIET_TICKS)
+    } else {
+        None
+    }
+}

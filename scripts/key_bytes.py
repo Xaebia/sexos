@@ -10,6 +10,7 @@ RIP-relative displacement that happens to hold them.
 
   key_bytes.py FILE...    prints each hit; exits 1 if any file has one
 """
+import shutil
 import subprocess, sys
 
 
@@ -22,12 +23,16 @@ def hits(data):
     return [i for i in range(len(data) - 2) if data[i] == 0x0F and refused(data[i + 1], data[i + 2])]
 
 
+# llvm-readelf prints GNU readelf's layout; runners without LLVM have binutils' readelf.
+READELF = shutil.which('llvm-readelf') or shutil.which('readelf') or 'llvm-readelf'
+
+
 def ranges(path):
     """(name, file offset, size, address) of each executable piece."""
     data = open(path, 'rb').read(18)
     kind = int.from_bytes(data[16:18], 'little')
     if kind == 1:  # relocatable object: executable sections
-        out = subprocess.run(['llvm-readelf', '-SW', path], capture_output=True, text=True, check=True).stdout
+        out = subprocess.run([READELF, '-SW', path], capture_output=True, text=True, check=True).stdout
         for line in out.splitlines():
             if ']' not in line:
                 continue
@@ -35,7 +40,7 @@ def ranges(path):
             if len(parts) >= 7 and parts[1] == 'PROGBITS' and 'X' in parts[6]:
                 yield parts[0], int(parts[3], 16), int(parts[4], 16), 0
     else:  # program: executable LOAD segments
-        out = subprocess.run(['llvm-readelf', '-lW', path], capture_output=True, text=True, check=True).stdout
+        out = subprocess.run([READELF, '-lW', path], capture_output=True, text=True, check=True).stdout
         for line in out.splitlines():
             parts = line.split()
             if parts and parts[0] == 'LOAD' and 'E' in parts[-2]:

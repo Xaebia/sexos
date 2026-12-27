@@ -5,6 +5,7 @@
 #include "sexos_nvk_pdx.h"
 
 #include "device_info_v2.h"
+#include "sexos_nvk_late.h"
 #include "sexos_nvk_platform.h"
 #include "sexos_nvk_wire.h"
 
@@ -15,6 +16,8 @@
 #define CALL_TIMEOUT_MS 4000u
 /* A held WaitPoint may legitimately take the service's own bound to answer. */
 #define WAIT_TIMEOUT_MS 10000u
+/* How long a wait watches a live status page before it asks the service. */
+#define WATCH_MS 1000u
 #define MAX_CONTEXTS 16u
 
 struct context_row {
@@ -24,6 +27,7 @@ struct context_row {
 
 struct client {
    uint64_t epoch;
+   uint32_t opens; /* Vulkan instances that hold the session */
    struct context_row contexts[MAX_CONTEXTS];
 };
 
@@ -113,8 +117,14 @@ static enum sexos_nvk_status
 pdx_open(void *user, struct sexos_nvk_device_facts *facts)
 {
    struct client *c = user;
-   if (c->epoch)
-      return SEXOS_NVK_BUSY; /* one session per program */
+   /* One session per program, shared by all its Vulkan instances: a program
+    * with Direct3D layers has one for DXGI and one for the device at once. */
+   if (c->epoch) {
+      if (!read_facts(c->epoch, facts))
+         return SEXOS_NVK_INVALID;
+      c->opens++;
+      return SEXOS_NVK_OK;
+   }
    uint64_t epoch;
    enum sexos_nvk_status s = call(SEXOS_NVK3_OPEN, 0, 0, CALL_TIMEOUT_MS, &epoch);
    if (s != SEXOS_NVK_OK)
@@ -124,6 +134,7 @@ pdx_open(void *user, struct sexos_nvk_device_facts *facts)
       return SEXOS_NVK_INVALID;
    }
    c->epoch = epoch;
+   c->opens = 1;
    return SEXOS_NVK_OK;
 }
 
@@ -131,6 +142,12 @@ static void
 pdx_close(void *user)
 {
    struct client *c = user;
+   /* Each holder destroys its own contexts before it closes. */
+   if (c->opens > 1) {
+      c->opens--;
+      return;
+   }
+   c->opens = 0;
    if (c->epoch)
       call(SEXOS_NVK3_CLOSE, c->epoch, 0, CALL_TIMEOUT_MS, NULL);
    c->epoch = 0;
@@ -216,6 +233,25 @@ pdx_wait_point(void *user, uint64_t context, uint64_t point, uint64_t timeout_ns
       return SEXOS_NVK_WAIT_DONE;
    if (timeout_ns == 0)
       return SEXOS_NVK_WAIT_TIMEOUT;
+   /* A live status page shows the point by itself. Watching it takes no call and
+    * no lock, so this program's other threads can submit meanwhile. */
+   if (sexos_nvk3_load32(&row->status->flags) & SEXOS_NVK3_STATUS_LIVE) {
+      const uint64_t start = sexos_nvk_platform_now_ms();
+      uint64_t waited;
+      while ((waited = sexos_nvk_platform_now_ms() - start) < WATCH_MS) {
+         for (unsigned i = 0; i < 64; i++) {
+            if (sexos_nvk3_load64(&row->status->completed) >= point)
+               return SEXOS_NVK_WAIT_DONE;
+            if (sexos_nvk3_load32(&row->status->lost))
+               return SEXOS_NVK_WAIT_LOST;
+            __builtin_ia32_pause();
+         }
+         if (waited * UINT64_C(1000000) >= timeout_ns)
+            return SEXOS_NVK_WAIT_TIMEOUT;
+         sexos_nvk_late_pump();
+         sexos_nvk_platform_yield();
+      }
+   }
    /* One held call; the back end re-checks its own deadline and asks again. */
    uint64_t answer;
    enum sexos_nvk_status s = call(SEXOS_NVK3_WAIT_POINT, row->token, point, WAIT_TIMEOUT_MS, &answer);

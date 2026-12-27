@@ -12,7 +12,16 @@
 use crate::boot::Memory;
 use crate::falcon::GSP;
 use crate::msgq::{self, Queues};
+use crate::program_slot::ProgramSlot;
 use crate::{regs, rd32, rd64, rpc, sequencer, wr32, Clock, Error, Mmio};
+
+/// `NVA06F_CTRL_CMD_SET_INTERLEAVE_LEVEL` (535.113.01 `ctrla06fgpfifo.h`): one level word.
+pub const CTRL_SET_INTERLEAVE_LEVEL: u32 = 0xa06f_0109;
+/// `NVA06C_CTRL_INTERLEAVE_LEVEL_*` (`ctrla06c.h`). A new channel is at medium
+/// (`kernel_channel_group_api.c`).
+pub const INTERLEAVE_LOW: u32 = 0;
+pub const INTERLEAVE_MEDIUM: u32 = 1;
+pub const INTERLEAVE_HIGH: u32 = 2;
 
 pub const FN_FREE: u32 = 10;
 pub const FN_GET_GSP_STATIC_INFO: u32 = 65;
@@ -53,6 +62,35 @@ pub const PERF_BOOST_FLAG_CUDA: u32 = 0x10;
 /// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
 pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
 pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+/// `NV2080_CTRL_CMD_PERF_SET_POWERSTATE` (public 2080 control, 4 B:
+/// `NV2080_CTRL_PERF_POWERSTATE_PARAMS.powerState`). NVIDIA's own driver sends it
+/// on laptops at init and on every AC/battery change (`RmPowerSourceChangeEvent`,
+/// osinit.c / osapi.c, 535.113.01); GSP-RM picks its clock and power policy from it.
+pub const CMD_PERF_SET_POWERSTATE: u32 = 0x2080_205b;
+/// `NV2080_CTRL_PERF_POWER_SOURCE_AC` / `_BATTERY`.
+pub const POWER_SOURCE_AC: u32 = 0;
+pub const POWER_SOURCE_BATTERY: u32 = 1;
+
+// The next four are not in NVIDIA's public headers. They are what nvidia-smi sends to
+// this same firmware (535.113.01) on the x17; layouts were read off that trace by
+// matching the answers with nvidia-smi's own output. All are reads.
+/// P-state now, one word: bit n is Pn (0x1 P0 under load, 0x100 P8 idle).
+pub const CMD_PERF_PSTATE_NOW: u32 = 0x2080_a068;
+/// One clock domain: word 1 = 1, word 3 = domain; answers in kHz in words 4, 5 and 7.
+pub const CMD_CLK_DOMAIN_NOW: u32 = 0x2080_9004;
+pub const CLK_DOMAIN_BYTES: usize = 1544;
+pub const CLK_DOMAIN_GRAPHICS: u32 = 0x1;
+pub const CLK_DOMAIN_MEMORY: u32 = 0x10;
+/// One thermal sensor: GPU temperature in degrees C in word 10.
+pub const CMD_THERMAL_NOW: u32 = 0x2080_8513;
+pub const THERMAL_BYTES: usize = 1432;
+/// Time spent in each performance limit since start (counters in ns, layout only partly known).
+pub const CMD_PERF_LIMIT_TIMES: u32 = 0x2080_a081;
+pub const LIMIT_TIMES_BYTES: usize = 1872;
+
+/// What the firmware says about one clock domain, in kHz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockNow { pub target: u32, pub effective: u32, pub measured: u32 }
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` on the application's RM device.
 pub const CTRL_GPU_GET_CLASSLIST_V2: u32 = 0x0080_0292;
@@ -279,6 +317,8 @@ pub struct Session<'m, 'a> {
     pub other_events: u32,
     first_fault: Option<FaultNotice>,
     first_error_log: Option<ErrorLog>,
+    /// One bit per program slot whose fault is already being dealt with.
+    settled: u8,
 }
 
 impl<'m, 'a> Session<'m, 'a> {
@@ -298,7 +338,7 @@ impl<'m, 'a> Session<'m, 'a> {
         let resume = sequencer::Resume { libos_bus: mem.libos.bus, app_version };
         let mut q = Queues::new(msgq::shared_layout());
         q.seq = cmdq_seq;
-        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, first_fault: None, first_error_log: None }
+        Session { mem, q, resume, saved: [0; 8], awaiting_reply: false, polls: DEFAULT_POLLS, other_events: 0, first_fault: None, first_error_log: None, settled: 0 }
     }
 
     /// This sticky record spans this Session only. No drain or health check is
@@ -318,6 +358,9 @@ impl<'m, 'a> Session<'m, 'a> {
     /// call on the quarantined lane itself; every other caller may then let a
     /// new `poll_events` surface the next notice.
     pub fn take_first_fault(&mut self) -> Option<FaultNotice> { self.first_fault.take() }
+
+    /// Forget the first firmware error log too, so the next fault's text is kept.
+    pub fn take_first_error_log(&mut self) -> Option<ErrorLog> { self.first_error_log.take() }
 
     /// Service a bounded number of unsolicited GSP messages between RPCs.
     /// Reaching `limit` makes no claim about the rest of the queue. A timeout
@@ -347,19 +390,44 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(limit)
     }
 
+    fn latch(&mut self, notice: Option<FaultNotice>) {
+        if matches!(self.first_fault, None | Some(FaultNotice::MmuFaultQueued))
+            && !notice.is_some_and(|notice| self.is_settled(&notice))
+        {
+            self.first_fault = notice.or(self.first_fault);
+        }
+    }
+
+    fn is_settled(&self, notice: &FaultNotice) -> bool {
+        matches!(*notice, FaultNotice::Recovery { chid, .. }
+            if ProgramSlot::from_chid(chid).is_some_and(|slot| self.settled & (1 << slot.index()) != 0))
+    }
+
+    /// While `on`, further notices that name `slot`'s channel are repeats of a fault that
+    /// is being repaired and are dropped, so that they can neither fail the repair nor
+    /// hide another channel's fault (x17 v623: a repeat retired the lane, 2 of 2).
+    pub fn settle_slot(&mut self, slot: ProgramSlot, on: bool) {
+        let bit = 1u8 << slot.index();
+        if on { self.settled |= bit } else { self.settled &= !bit }
+        if self.first_fault.is_some_and(|notice| self.is_settled(&notice)) {
+            self.first_fault = None;
+        }
+    }
+
     fn observe_event(&mut self, m: &mut impl Mmio, c: &mut impl Clock, message: msgq::Rpc,
                      half: usize) -> Result<(), Error> {
         let payload = &self.mem.scratch[half..half + message.len];
         self.other_events = self.other_events.saturating_add(1);
-        if self.first_fault.is_none() {
-            self.first_fault = FaultNotice::decode(message.function, message.result, payload);
-        }
+        // A page fault arrives as an empty MMU notice and then the robust-channel
+        // notice that names the channel: the one with the name is kept.
+        let notice = FaultNotice::decode(message.function, message.result, payload);
         if self.first_error_log.is_none() {
             self.first_error_log = ErrorLog::decode(message.function, payload);
         }
         if message.function == rpc::EV_GSP_RUN_CPU_SEQUENCER {
             sequencer::run(m, c, payload, &self.resume, &mut self.saved)?;
         }
+        self.latch(notice);
         Ok(())
     }
 
@@ -742,6 +810,13 @@ impl<'m, 'a> Session<'m, 'a> {
             Some(status) => Err(Error::Rm { what: cmd, status }),
             None => Err(Error::Gsp("RM_CONTROL reply too short")),
         }
+    }
+
+    /// How often a live channel's turn comes round (`INTERLEAVE_*`). May change while the
+    /// channel runs.
+    pub fn set_interleave_level(&mut self, m: &mut impl Mmio, c: &mut impl Clock, client: u32, channel: u32,
+        level: u32) -> Result<(), Error> {
+        self.control(m, c, client, channel, CTRL_SET_INTERLEAVE_LEVEL, &level.to_le_bytes()).map(|_| ())
     }
 
     /// Inventory the dedicated R535 NV40_I2C object's physical ports. This
@@ -1148,6 +1223,52 @@ impl<'m, 'a> Session<'m, 'a> {
         Ok(())
     }
 
+    /// Tell GSP-RM whether the laptop runs on AC or battery
+    /// (`NV2080_CTRL_CMD_PERF_SET_POWERSTATE` on the opened subdevice).
+    pub fn set_power_source(&mut self, m: &mut impl Mmio, c: &mut impl Clock, on_ac: bool) -> Result<(), Error> {
+        let source = if on_ac { POWER_SOURCE_AC } else { POWER_SOURCE_BATTERY };
+        self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_SET_POWERSTATE, &source.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// The P-state mask now (`CMD_PERF_PSTATE_NOW`). Read only.
+    pub fn pstate_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<u32, Error> {
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_PSTATE_NOW, &[0u8; 4])?;
+        rd32(r, 0).ok_or(Error::Gsp("P-state reply too short"))
+    }
+
+    /// One clock domain's clocks now (`CLK_DOMAIN_*`). Read only.
+    pub fn clock_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock, domain: u32) -> Result<ClockNow, Error> {
+        let mut p = [0u8; CLK_DOMAIN_BYTES];
+        wr32(&mut p, 4, 1);
+        wr32(&mut p, 12, domain);
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_CLK_DOMAIN_NOW, &p)?;
+        let word = |i: usize| rd32(r, 4 * i).ok_or(Error::Gsp("clock reply too short"));
+        Ok(ClockNow { target: word(4)?, effective: word(5)?, measured: word(7)? })
+    }
+
+    /// GPU temperature in degrees C. Read only.
+    pub fn temperature_now(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<u32, Error> {
+        let mut p = [0u8; THERMAL_BYTES];
+        for (word, value) in [(0, 1), (2, 0x2c), (3, 3), (5, 1), (8, 0x1500)] {
+            wr32(&mut p, 4 * word, value);
+        }
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_THERMAL_NOW, &p)?;
+        rd32(r, 40).ok_or(Error::Gsp("temperature reply too short"))
+    }
+
+    /// The first `N` words of the per-limit time counters. Read only.
+    pub fn limit_times<const N: usize>(&mut self, m: &mut impl Mmio, c: &mut impl Clock) -> Result<[u32; N], Error> {
+        let mut p = [0u8; LIMIT_TIMES_BYTES];
+        wr32(&mut p, 12, 0x3f);
+        let r = self.control(m, c, CLIENT, SUBDEVICE, CMD_PERF_LIMIT_TIMES, &p)?;
+        let mut out = [0u32; N];
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = rd32(r, 4 * i).ok_or(Error::Gsp("limit times reply too short"))?;
+        }
+        Ok(out)
+    }
+
     pub fn fifo_devices(&mut self, m: &mut impl Mmio, c: &mut impl Clock,
                         s: &StaticInfo, base: u32) -> Result<crate::fifo::DevicePage<'_>, Error> {
         use crate::fifo::{DevicePage, DEVICE_TABLE_BYTES, DEVICE_TABLE_ENTRIES, DEVICE_TABLE_LIMIT};
@@ -1306,7 +1427,43 @@ mod fault_take_tests {
         assert_eq!(session.take_first_fault(), None);
         assert!(session.awaiting_reply);
     }
-}
+
+    #[test]
+    fn repeats_of_a_settled_fault_never_latch_or_hide_another_channel() {
+        extern crate std;
+        let scratch: &'static mut [u8] =
+            std::boxed::Box::leak(std::vec![0u8; 0].into_boxed_slice());
+        let mut mem = Memory {
+            fwsec: empty_dma(), booter: empty_dma(), rm_image: empty_dma(),
+            radix3_l0: empty_dma(), radix3_l1: empty_dma(), radix3_l2: empty_dma(),
+            signature: empty_dma(), bootloader: empty_dma(), wpr_meta: empty_dma(),
+            libos: empty_dma(), loginit: empty_dma(), logintr: empty_dma(),
+            logrm: empty_dma(), rmargs: empty_dma(), shm: empty_dma(), scratch,
+        };
+        let mut session = Session::new(&mut mem, 0, 0);
+        let fault = |slot: u8| FaultNotice::Recovery {
+            engine: 1, chid: u32::from(ProgramSlot::new(slot).unwrap().chid()),
+            exception: 31, scope: 1, partition: 233,
+        };
+        let one = ProgramSlot::new(1).unwrap();
+        session.latch(Some(fault(1)));
+        session.settle_slot(one, true);
+        assert_eq!(session.first_fault(), None);
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), None);
+        // The repeat's announcement is kept until a name or the serve loop clears it.
+        session.latch(Some(FaultNotice::MmuFaultQueued));
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), Some(FaultNotice::MmuFaultQueued));
+        session.latch(Some(fault(2)));
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), Some(fault(2)));
+        // A rebuilt channel's own fault counts again.
+        let _ = session.take_first_fault();
+        session.settle_slot(one, false);
+        session.latch(Some(fault(1)));
+        assert_eq!(session.first_fault(), Some(fault(1)));
+    }}
 
 /// Ampere hardware video decode engine (`NVC7B0_VIDEO_DECODER`).
 pub const AMPERE_NVDEC: u32 = 0xc7b0;

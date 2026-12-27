@@ -24,6 +24,21 @@ pub const SLOT_FIRMWARE: u64 = 24;
 /// BOOT grants Spindle the control route when the NVIDIA service is present.
 pub const SWEEP_SLOT: u64 = 265;
 pub const SWEEP_OP: u64 = 0x4e56_5301;
+/// Shell -> GPU service: `arg0` is the domain of the program the person is using, 0 for
+/// none; the other arguments are zero. Sent when it changes. There is no reply. That
+/// program's GPU queue gets turns between those of all the others.
+pub const FRONT_OP: u64 = 0x4e56_4601;
+/// The Shell's route to the GPU service, for [`FRONT_OP`] only. The Shell can't use
+/// [`SWEEP_SLOT`]: in its table 265 is the first program row's close slot (`program_pool`).
+pub const SHELL_FRONT_SLOT: u64 = 899;
+/// The Shell's BOOT domain (`shell_ready::SHELL_PD_ID`), the only sender of [`FRONT_OP`].
+pub const SHELL_PD: u32 = 3;
+/// The domain [`FRONT_OP`] names, or None when the message is not a valid one. Only the
+/// Shell may send it: a program must not be able to put itself in front.
+pub fn front_program(op: u64, args: [u64; 3], caller_pd: u32) -> Option<u32> {
+    (op == FRONT_OP && caller_pd == SHELL_PD && args[1] == 0 && args[2] == 0)
+        .then(|| u32::try_from(args[0]).ok()).flatten()
+}
 /// Version-one observed PCI/BOOT0 identity query. Arguments are (1, 0, 0).
 pub const NVK_IDENTITY_OP: u64 = 0x4e56_4901;
 /// Native NVK service inventory v1. arg0 = 1, arg1 = selector, arg2 = 0.
@@ -99,6 +114,15 @@ pub const RELEASE_OP: u64 = 0x4e56_524c;
 pub const RELEASE_VERSION: u64 = 1;
 pub const RELEASED: u64 = 0;
 pub const RELEASE_BUSY: u64 = u64::MAX - 3;
+/// ACPI service -> PD53: the laptop's power source, sent when it changes and again
+/// every minute (PD53 may start after it). arg0 = POWER_SOURCE_VERSION, arg1 =
+/// POWER_SOURCE_AC or POWER_SOURCE_BATTERY, arg2 = 0. PD53 keeps it and tells GSP-RM
+/// (`NV2080_CTRL_CMD_PERF_SET_POWERSTATE`), which picks its clock and power policy from
+/// it; it answers one word (type 1 message): 0 told, 1 kept for the next GSP session.
+pub const POWER_SOURCE_OP: u64 = 0x4e56_5053;
+pub const POWER_SOURCE_VERSION: u64 = 1;
+pub const POWER_SOURCE_BATTERY: u64 = 0;
+pub const POWER_SOURCE_AC: u64 = 1;
 /// A sequence occupies 47 bits of a status receipt, below the reply tag.
 pub const SWEEP_MAX_SEQUENCE: u64 = (1 << 47) - 1;
 const SWEEP_STATUS_TAG: u64 = 1 << 63;

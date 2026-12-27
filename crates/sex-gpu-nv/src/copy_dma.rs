@@ -275,6 +275,13 @@ pub const CE2_REMAP_COMPONENTS_ZERO_4B: u32 =
 pub const CE2_LAUNCH_DMA_INLINE_ZERO: u32 =
     2 | (1 << 2) | (1 << 3) | (1 << 7) | (1 << 8) | (1 << 10) | (1 << 26);
 
+/// Binds the `0xC7B5` copy class to its subchannel; once per channel, before the first
+/// [`ce2_inline_zero`].
+pub fn ce2_select() -> [u32; 2] {
+    use sex_satin::push;
+    [push::header(1, push::SUBC_COPY, push::method::SET_OBJECT, 1), push::AMPERE_DMA_COPY_B]
+}
+
 /// Encode a 15-word `AMPERE_DMA_COPY_B` (`0xC7B5`) push-buffer descriptor that
 /// zeroes `bytes` (4-byte aligned, non-empty) at GPU VA `dst` using
 /// `SET_REMAP_CONST_A = 0` + `REMAP_ENABLE = 1`, then releases a one-word
@@ -397,6 +404,7 @@ mod tests {
 
         // Subchannel 4 (SUBC_COPY), SEC_OP_INC_METHOD = 1.
         let hdr = |m: u32, c: u32| (1 << 29) | (c << 16) | (4 << 13) | (m >> 2);
+        assert_eq!(ce2_select(), [hdr(0, 1), 0xc7b5]);
         assert_eq!(words[0], hdr(0x0240, 3));
         assert_eq!(words[1], 0x0);
         assert_eq!(words[2], 0x0070_0000);

@@ -1,0 +1,2 @@
+change = 5
+reason = "Raised. The IOMMU table frames flush each changed cache line once (KernelFrames::sync, called by sex-iommu's table code) instead of once per 8-byte entry, and a new table's zeroes are flushed too. The loops over pages left the kernel for crates/sex-iommu, so this is +5 net. Cache flushes of the IOMMU's own tables cannot be a server's work."

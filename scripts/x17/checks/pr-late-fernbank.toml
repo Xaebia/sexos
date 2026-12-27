@@ -1,0 +1,30 @@
+# Late look in Fernbank Island. Needs the NVIDIA entry (`boot once nvidia`), an image with
+# PR 1702 and this branch's `fernbank`. `--late-test` swings the camera by itself, so no
+# hand on the mouse; the second run is the same with late look off.
+name = "pr-late-fernbank"
+about = "Fernbank turns each picture to the newest mouse sample at the end of its GPU work: the sample shown is much younger than the one the frame began with, at the same frame time."
+proof = "P3"
+
+[[step]]
+send = "run fernbank --late-test --frames 600"
+wait = 90
+
+[[step]]
+send = "hw fpkit"
+wait = 6
+expect = ['\[fpkit\.late\] on=1 page=1 test=1', '\[fpkit\.late\] source=swing pictures=\d+ newer=[1-9]']
+forbid = ['fpkit\.panic', 'fpkit\.error']
+
+[[step]]
+send = "run fernbank --late-test --frames 600 --env FP_LATE_LOOK=0"
+wait = 90
+
+[[step]]
+send = "hw fpkit.late"
+wait = 6
+expect = ['\[fpkit\.late\] on=0']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

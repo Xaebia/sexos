@@ -8,7 +8,7 @@ use crate::{channel::CopyChannel, chip::Chip, pramin, pte::Aperture, regs, Dma, 
 const GP_GET: u64 = 0x88;
 const GP_PUT: u64 = 0x8c;
 const USERD_BYTES: u64 = 512;
-const RING_ENTRIES: u32 = 512;
+pub(crate) const RING_ENTRIES: u32 = 512;
 // Nouveau ga100_vfn uses PF BAR0 base 0xb80000 + user window 0x30000.
 // NOTIFY_CHANNEL_PENDING is the inherited usermode method at 0x90.
 const NOTIFY_CHANNEL_PENDING: u32 = 0xbb0090;
@@ -39,6 +39,8 @@ pub struct CopyUserd<'a> {
     backing: Backing<'a>,
     token: u32,
     uncertain: bool,
+    /// Entries of this channel's GPFIFO ring.
+    entries: u32,
 }
 
 impl<'a> CopyUserd<'a> {
@@ -52,7 +54,7 @@ impl<'a> CopyUserd<'a> {
             return Err(Error::Gsp("copy USERD page is not local VRAM"));
         }
         let slot = plan.userd_page.start + u64::from(plan.channel_id % 8) * USERD_BYTES;
-        Ok(Self { backing: Backing::Local(slot), token, uncertain: false })
+        Ok(Self { backing: Backing::Local(slot), token, uncertain: false, entries: RING_ENTRIES })
     }
 
     /// # Safety
@@ -68,7 +70,7 @@ impl<'a> CopyUserd<'a> {
             return Err(Error::Gsp("copy USERD backing does not match coherent descriptor"));
         }
         let slot = coherent_slot(plan.channel_id);
-        Ok(Self { backing: Backing::Coherent { page, slot }, token, uncertain: false })
+        Ok(Self { backing: Backing::Coherent { page, slot }, token, uncertain: false, entries: RING_ENTRIES })
     }
 
     /// Borrow the coherent USERD page of an already admitted channel.
@@ -84,7 +86,13 @@ impl<'a> CopyUserd<'a> {
         }
         let slot = coherent_slot(chid);
         let page = ManuallyDrop::new(Dma::new(page.cpu, page.bus));
-        Ok(Self { backing: Backing::Coherent { page, slot }, token, uncertain: false })
+        Ok(Self { backing: Backing::Coherent { page, slot }, token, uncertain: false, entries: RING_ENTRIES })
+    }
+
+    /// The channel was allocated with a ring of `entries` instead of [`RING_ENTRIES`].
+    pub(crate) fn with_entries(mut self, entries: u32) -> Self {
+        self.entries = entries;
+        self
     }
 
     fn indices(&self, mmio: &mut impl Mmio) -> Result<(u32, u32), Error> {
@@ -169,7 +177,7 @@ impl<'a> CopyUserd<'a> {
     /// following publication, retain every mapping until independently stopped.
     pub unsafe fn publish_and_notify(&mut self, mmio: &mut impl Mmio, put: u32) -> Result<(), Error> {
         if self.uncertain { return Err(Error::Gsp("copy notification is uncertain")); }
-        if put >= RING_ENTRIES { return Err(Error::Gsp("invalid copy GP_PUT")); }
+        if put >= self.entries { return Err(Error::Gsp("invalid copy GP_PUT")); }
         require_ga104(mmio)?;
         self.uncertain = true;
         match &mut self.backing {

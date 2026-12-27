@@ -140,5 +140,5 @@ fn fresh_full(cursor:(i32,i32),menu:u32)->Vec<u32>{
 }
 #[test]fn cleanup_scrubs_all_saved_words_and_coordinates(){unsafe{
  reset();CURSOR_UNDER_SAVED.fill(0xaabbccdd);CURSOR_UNDER_X=23;CURSOR_UNDER_Y=82;CURSOR_UNDER_VALID=true;
- scrub_cursor_under();assert!(CURSOR_UNDER_SAVED.iter().all(|&p|p==0));assert_eq!(CURSOR_UNDER_SAVED.len(),128*9);assert_eq!((CURSOR_UNDER_X,CURSOR_UNDER_Y,CURSOR_UNDER_VALID),(0,0,false));
+ scrub_cursor_under();assert!(CURSOR_UNDER_SAVED.iter().all(|&p|p==0));assert_eq!(CURSOR_UNDER_SAVED.len(),128*16);assert_eq!((CURSOR_UNDER_X,CURSOR_UNDER_Y,CURSOR_UNDER_VALID),(0,0,false));
 }}
