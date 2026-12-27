@@ -795,12 +795,17 @@ impl<B: StoreBackend> StoreEngine<B> {
             };
             let tx_id = stem
                 .parse::<u64>()
-                .map_err(|_| StoreError::CorruptJournal { tx_id: 0 })?;
+                .ok()
+                .filter(|&id| stem == id.to_string())
+                .ok_or(StoreError::CorruptJournal { tx_id: 0 })?;
             let bytes = self
                 .backend
                 .read(&p)
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
             let wal = JournalRecord::decode(tx_id, &bytes)?;
+            if wal.tx_id != tx_id {
+                return Err(StoreError::CorruptJournal { tx_id });
+            }
             for (_, d) in wal.backup_files {
                 live.insert(d);
             }
@@ -1388,7 +1393,7 @@ impl<B: StoreBackend> StoreEngine<B> {
             let Some(stem) = p.strip_prefix("journal/").and_then(|s| s.strip_suffix(".wal")) else {
                 continue;
             };
-            let Ok(tx_id) = stem.parse::<u64>() else {
+            let Some(tx_id) = stem.parse::<u64>().ok().filter(|&id| stem == id.to_string()) else {
                 report.corrupt.push(0);
                 continue;
             };

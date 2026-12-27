@@ -197,13 +197,35 @@ fn gc_orphans_fails_closed_on_corrupt_meta_and_wal() {
         store.backend().exists(&cas_key),
         "recover_pending must not GC when corrupt WALs exist"
     );
+    // Non-canonical WAL stem ("01.wal") is also rejected as corrupt.
+    let _ = store.backend_mut().remove("journal/notnum.wal");
+    let wal1 = JournalRecord {
+        tx_id: 1,
+        kind: TxKind::Install,
+        state: TxState::Prepared,
+        program: "demo".into(),
+        name: "demo".into(),
+        touched_paths: Vec::new(),
+        backup_files: Vec::new(),
+        added_blobs: Vec::new(),
+    };
+    store
+        .backend_mut()
+        .write_atomic("journal/01.wal", &wal1.encode())
+        .unwrap();
+    assert!(store.gc_orphans().is_err());
+    let rep2 = store.recover_pending().unwrap();
+    assert!(!rep2.corrupt.is_empty());
 }
 
 #[test]
 fn spdx_blocks_deep_nesting_unbalanced_and_trailing_or() {
     let policy = LicensePolicy::default_permissive();
     assert!(policy.is_allowed("MIT OR GPL-3.0-only"));
+    assert!(!policy.is_allowed("()"));
     assert!(!policy.is_allowed("MIT OR"));
+    assert!(!policy.is_allowed("MIT OR ()"));
+    assert!(!policy.is_allowed("MIT OR (GPL-3.0-only AND)"));
     assert!(!policy.is_allowed("MIT /"));
     assert!(!policy.is_allowed("MIT AND"));
     assert!(!policy.is_allowed("MIT OR (GPL-3.0-only"));
