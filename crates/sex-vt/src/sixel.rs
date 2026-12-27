@@ -117,8 +117,11 @@ impl Decoder {
         nw = nw.max(w);
         nh = nh.max(h);
         if nw.checked_mul(nh).and_then(|px| px.checked_mul(4)).is_none_or(|b| b > self.cap) {
-            nw = w;
-            nh = h;
+            nw = w.max(self.bw);
+            nh = h.max(self.bh);
+            if nw.checked_mul(nh).and_then(|px| px.checked_mul(4)).is_none_or(|b| b > self.cap) {
+                return false;
+            }
         }
         let mut next: Vec<u32> = Vec::new();
         let Some(total) = nw.checked_mul(nh) else { return false };

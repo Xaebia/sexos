@@ -186,7 +186,9 @@ impl Screen {
         // Most links are written once, right after one another: look at the newest few.
         if let Some(i) = self.ext.links.iter().rev().take(32).position(same) { return (self.ext.links.len() - i) as u16; }
         if id.is_some() { if let Some(i) = self.ext.links.iter().position(same) { return i as u16 + 1; } }
-        if !self.ext.links.iter().any(Option::is_none) && self.ext.links.len() >= self.ext.link_gc_at.max(256) { self.collect_links(); }
+        if !self.ext.links.iter().any(Option::is_none) && (self.ext.links.len() >= self.ext.link_gc_at.max(256) || self.ext.links.len() >= MAX_LINKS) {
+            self.collect_links();
+        }
         let entry = Some(Link { uri, id });
         if let Some(i) = self.ext.links.iter().position(Option::is_none) { self.ext.links[i] = entry; return i as u16 + 1; }
         if self.ext.links.len() >= MAX_LINKS { return 0; }
@@ -207,7 +209,7 @@ impl Screen {
             if live[i + 1] { kept += 1; } else { *l = None; }
         }
         while self.ext.links.last().is_some_and(Option::is_none) { self.ext.links.pop(); }
-        self.ext.link_gc_at = (kept * 2).max(256);
+        self.ext.link_gc_at = (kept * 2).clamp(256, MAX_LINKS);
     }
     /// The URI of a link table index, as cells carry it.
     pub fn link(&self, id: u16) -> Option<&str> {

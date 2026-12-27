@@ -371,6 +371,7 @@ pub fn composite(screen: &Screen, cell_w: usize, cell_h: usize, drawn: &[bool], 
     order.sort_by_key(|p| (p.z, p.seq));
     let pane_w = (screen.cols() * cell_w).min(stride) as i64;
     let pane_h = (screen.rows() * cell_h).min(pixels.len() / stride) as i64;
+    if pane_w <= 0 || pane_h <= 0 { return; }
     let mut bgs: Vec<u32> = Vec::new();
     for p in order {
         let Some(img) = screen.images.get(p.key) else { continue };

@@ -830,7 +830,8 @@ impl vte::Perform for Performer<'_> {
                 let (x, y, cols, blank) = (s.x.min(s.cols - 1), s.y, s.cols, Cell::erased(&s.pen));
                 let n = a(0, 1).min(cols - x);
                 if n > 0 {
-                    s.split_wide(y, x);
+                    // Only split when shifting inserts inside a wide pair; lead WIDE shifts intact.
+                    if s.lines[y].cells[x].ch == SPACER { s.split_wide(y, x); }
                     let row = &mut s.lines[y].cells;
                     row[x..].rotate_right(n);
                     row[x..x + n].fill(blank);
