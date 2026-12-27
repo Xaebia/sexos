@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! The PDF path: sniffing a PDF to pass it straight to a printer that takes
 //! `application/pdf`, and writing plain text as a small PDF (Courier, one font, no
 //! compression) for printers that take PDF but not raster.

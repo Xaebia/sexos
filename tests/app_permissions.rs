@@ -71,8 +71,24 @@ fn spotlight_right_click_permission_reply_round_trip() {
             effective_net: true,
             overridden: true,
             default_net: false,
+            effective_cam: false,
+            effective_mic: false,
         })
     );
+    let wf = encode_reply_full(true, true, false, true, true, false);
+    assert_eq!(
+        decode_reply(wf),
+        Some(PermissionReply {
+            ok: true,
+            effective_net: true,
+            overridden: false,
+            default_net: true,
+            effective_cam: true,
+            effective_mic: false,
+        })
+    );
+    assert!(default_cam("kaleidoscope") && default_mic("kaleidoscope"));
+    assert!(!default_cam("jot") && !default_mic("jot"));
     // Reject wrong tag or reserved bits.
     assert_eq!(decode_reply(0), None);
     assert_eq!(decode_reply(w | (1 << 12)), None);
@@ -81,6 +97,8 @@ fn spotlight_right_click_permission_reply_round_trip() {
 #[test]
 fn startup_network_defaults_grant_tether_and_deny_offline_apps() {
     assert!(default_network("tether"));
+    assert!(default_network("needle"));
+    assert!(!default_network("vellum"));
     assert!(!default_network("mesh"));
     assert!(!default_network("jot"));
     // Explicit override in `/system/app-permissions.cfg` still revokes tether's +net.
@@ -91,4 +109,12 @@ fn startup_network_defaults_grant_tether_and_deny_offline_apps() {
         table.override_of("tether").and_then(|e| e.net),
     );
     assert_eq!(program_store::decode_reply_net_override(reply), Some(false));
+
+    // Per-app isolation: revoking needle does not affect streamtube; enabling vellum keeps loom false.
+    assert!(table.set_net("needle", false));
+    assert!(!table.effective_network("needle"));
+    assert!(table.effective_network("streamtube"));
+    assert!(table.set_net("vellum", true));
+    assert!(table.effective_network("vellum"));
+    assert!(!table.effective_network("loom"));
 }

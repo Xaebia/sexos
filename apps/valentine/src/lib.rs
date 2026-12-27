@@ -12,5 +12,6 @@
 extern crate alloc;
 
 pub mod app;
+pub mod html_email;
 
 pub use app::{Do, Ref, Valentine, View};

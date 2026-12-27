@@ -54,7 +54,6 @@ mod unix_shims {
     use super::*;
 
     const EINVAL: c_int = 22;
-    const ENOSYS: c_int = 38;
     const ESRCH: c_int = 3;
 
     unsafe fn set_errno(e: c_int) {
@@ -127,17 +126,7 @@ mod unix_shims {
         0
     }
 
-    #[no_mangle]
-    pub unsafe extern "C" fn pipe(_pipefd: *mut c_int) -> c_int {
-        unsafe { set_errno(ENOSYS) };
-        -1
-    }
-
-    #[no_mangle]
-    pub unsafe extern "C" fn pipe2(_pipefd: *mut c_int, _flags: c_int) -> c_int {
-        unsafe { set_errno(ENOSYS) };
-        -1
-    }
+    // `pipe` and `pipe2` come from sex-libc (real in-process pipes).
 
     // ---- String / error / dlopen / C++ thread-exit shims ---------------------------------
 
@@ -218,8 +207,8 @@ mod unix_shims {
             ^ (posix_fallocate as *const () as usize)
             ^ (sex_libc::posix::flock as *const () as usize)
             ^ (lockf as *const () as usize)
-            ^ (pipe as *const () as usize)
-            ^ (pipe2 as *const () as usize)
+            ^ (sex_libc::posix::pipe as *const () as usize)
+            ^ (sex_libc::posix::pipe2 as *const () as usize)
             ^ (sex_libc::string::strerror_r as *const () as usize)
             ^ (__xpg_strerror_r as *const () as usize)
             ^ (sex_libc::posix::dlopen as *const () as usize)

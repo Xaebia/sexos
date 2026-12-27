@@ -61,11 +61,10 @@ class KernelTruthCrossCheckTest(unittest.TestCase):
         captured_pds = set()
         for match in re.finditer(r'service_restart::capture\([^,]+,\s*([0-9]+)\)', init_src):
             captured_pds.add(int(match.group(1)))
-        for match in re.finditer(r'\([a-z_]+,\s*([0-9]+)\)', init_src):
-            if f'({match.group(0)[1:-1]})' in init_src and 'service_restart::capture(id, dom)' in init_src:
-                pd = int(match.group(1))
-                if pd in (50, 52, 53):
-                    captured_pds.add(pd)
+        # Table form: `for (id, dom) in [(sexnet_id, 13), ...] { crate::service_restart::capture(id, dom); }`.
+        for table in re.finditer(r'for \(id, dom\) in \[(.*?)\]\s*\{\s*crate::service_restart::capture\(id, dom\);', init_src, re.S):
+            for match in re.finditer(r'\([a-z_]+,\s*([0-9]+)\)', table.group(1)):
+                captured_pds.add(int(match.group(1)))
         if 'DENIM_PD' in init_src:
             captured_pds.add(51)
         if 'SADDLE_PD' in init_src:

@@ -83,7 +83,7 @@ pub(crate) unsafe fn laptop_poll() {
 /// off, then sleep entry), the panel goes dark, the CPUs prefer saving energy. The lid
 /// opening or the power button wakes the desktop.
 static mut LAPTOP_SLEEPING: bool = false;
-unsafe fn sleep_enter(by: &str) -> bool {
+pub(crate) unsafe fn sleep_enter(by: &str) -> bool {
     if LAPTOP_SLEEPING { return true; }
     if COMMAND_PALETTE_OPEN { toggle_command_palette(); }
     let r = sex_pdx::power::control(sex_pdx::power::CTL_SLEEP, 1);
@@ -91,18 +91,36 @@ unsafe fn sleep_enter(by: &str) -> bool {
     sex_pdx::serial_record!("[shell.sleep] enter=1 by={} ok={}", by, r.is_ok() as u8);
     r.is_ok()
 }
-unsafe fn sleep_exit(by: &str) {
+pub(crate) unsafe fn sleep_exit(by: &str) {
     if !LAPTOP_SLEEPING { return; }
     let r = sex_pdx::power::control(sex_pdx::power::CTL_SLEEP, 0);
     LAPTOP_SLEEPING = false;
     sex_pdx::serial_record!("[shell.sleep] enter=0 by={} ok={}", by, r.is_ok() as u8);
 }
-/// The lid closed or opened. A lock screen (when there is one) locks here; until then the
-/// launcher closes so nothing typed blind runs, and the change is logged.
+#[path = "../lid_policy.rs"]
+mod lid_policy;
+
+/// The lid closed or opened. When an external monitor is active on lid close, SexDisplay
+/// parks the internal eDP without blanking the external output and Shell stays awake
+/// (lid-closed docked mode). Otherwise Shell enters/exits sleep as normal.
 unsafe fn lid_changed(open: bool) {
     let closed_launcher = !open && COMMAND_PALETTE_OPEN && toggle_command_palette();
     sex_pdx::serial_record!("[shell.lid] open={} launcher_closed={}", open as u8, closed_launcher as u8);
-    if open { sleep_exit("lid"); } else { sleep_enter("lid"); }
+    let docked = sex_pdx::display_monitors::notify_lid_state(open);
+    let mut sleeping = LAPTOP_SLEEPING;
+    let (action, _sleep_ctl) = lid_policy::apply_lid_transition(open, docked, &mut sleeping);
+    match action {
+        lid_policy::LidAction::DockedStayAwake => {
+            sex_pdx::serial_record!("[shell.lid.docked] open=0 eDP_parked=1 sleeping=0");
+        }
+        lid_policy::LidAction::EnterSleep => {
+            sleep_enter("lid");
+        }
+        lid_policy::LidAction::WakeAndRestore => {
+            sleep_exit("lid");
+        }
+        lid_policy::LidAction::RestoreOnly => {}
+    }
 }
 /// The power dialog: the launcher opens with Shut Down selected (Restart is the next row);
 /// Enter shuts down, Esc closes it.
