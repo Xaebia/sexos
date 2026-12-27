@@ -336,7 +336,7 @@ impl WinProcess {
         if self.threads.len() >= MAX_THREADS { return STATUS_NO_MEMORY; }
         // Never under 1 MiB: Wine's thread start clears the 0xF0000 bytes below its first
         // frame whatever size was asked for (its own Unix half has the same minimum).
-        let stack = reserve.next_multiple_of(0x1_0000).clamp(DEFAULT_STACK, MAX_STACK);
+        let stack = reserve.checked_next_multiple_of(0x1_0000).unwrap_or(MAX_STACK).clamp(DEFAULT_STACK, MAX_STACK);
         let bytes = stack + TEB_PAGES * PAGE + 0x1_0000;
         let mut base = THREAD_AREA;
         while self.cell.is_taken(base, bytes) { base += 0x10_0000; if base >= process::STACK_TOP - (256 << 20) { return STATUS_NO_MEMORY; } }

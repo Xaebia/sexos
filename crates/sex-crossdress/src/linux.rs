@@ -1127,6 +1127,10 @@ impl LinuxProcess {
             _ => return EBADF,
         };
 
+        const MAX_AUDIO_RX: usize = 4 << 20;
+        if rx_buf.len().saturating_add(data.len()) > MAX_AUDIO_RX {
+            return EAGAIN;
+        }
         rx_buf.extend_from_slice(data);
         if rx_buf.starts_with(b"BELL") {
             while rx_buf.len() >= 16 && rx_buf.starts_with(b"BELL") {
@@ -1135,6 +1139,10 @@ impl LinuxProcess {
                 let ch = rx_buf[6].max(1).min(2);
                 let rate = u32::from_le_bytes([rx_buf[8], rx_buf[9], rx_buf[10], rx_buf[11]]).max(8000);
                 let len = u32::from_le_bytes([rx_buf[12], rx_buf[13], rx_buf[14], rx_buf[15]]) as usize;
+                if len > MAX_AUDIO_RX - 16 {
+                    rx_buf.clear();
+                    return EINVAL;
+                }
                 if rx_buf.len() < 16 + len {
                     break;
                 }
@@ -1990,8 +1998,12 @@ impl LinuxProcess {
         let Ok(iovs) = self.read_iovecs(iov_va, iovlen) else {
             return EFAULT;
         };
+        const MAX_IOVEC_TOTAL: usize = 16 << 20;
         let mut payload = Vec::new();
         for (base, len) in iovs {
+            if payload.len().saturating_add(len) > MAX_IOVEC_TOTAL {
+                return EINVAL;
+            }
             let Ok(piece) = self.read_user_vec(base, len) else {
                 return EFAULT;
             };

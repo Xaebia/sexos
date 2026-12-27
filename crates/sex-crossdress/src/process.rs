@@ -670,10 +670,10 @@ impl WinProcess {
             return Err(Stop::Unhandled { code, address });
         }
         // Lay out, below the thread's stack: CONTEXT, EXCEPTION_RECORD, EXCEPTION_POINTERS.
-        let top = (regs.rsp - 128) & !0xF;
-        let context = (top - win32::CONTEXT_SIZE) & !0xF;
-        let record = (context - win32::RECORD_SIZE) & !0xF;
-        let pointers = record - 16;
+        let top = regs.rsp.checked_sub(128).ok_or(Stop::Unhandled { code, address })? & !0xF;
+        let context = top.checked_sub(win32::CONTEXT_SIZE).ok_or(Stop::Unhandled { code, address })? & !0xF;
+        let record = context.checked_sub(win32::RECORD_SIZE).ok_or(Stop::Unhandled { code, address })? & !0xF;
+        let pointers = record.checked_sub(16).ok_or(Stop::Unhandled { code, address })?;
         let mut c = [0u8; win32::CONTEXT_SIZE as usize];
         win32::write_context(&mut c, regs);
         let mut r = [0u8; win32::RECORD_SIZE as usize];
@@ -696,7 +696,7 @@ impl WinProcess {
         };
         d.next_handler += 1;
         // A call: 32 bytes of home space above the return address, RSP = 8 mod 16.
-        let rsp = d.pointers - 0x30 - 8;
+        let Some(rsp) = d.pointers.checked_sub(0x30 + 8) else { return Err(Stop::Unhandled { code: d.code, address: d.address }); };
         if self.cell.write_user(rsp, &THUNK_VA.to_le_bytes()).is_none() { return Err(Stop::Unhandled { code: d.code, address: d.address }); }
         regs.rsp = rsp;
         regs.rcx = d.pointers;
