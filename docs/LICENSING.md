@@ -54,3 +54,11 @@ PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS 
 FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+## Third-party notices
+
+`crates/sex-gpu-nv` (`Stall` in `src/rm.rs`) takes its classes from Gemini's port of
+[nvdriver](https://github.com/nvdriver/nvdriver) (PR 1928), which is under the MIT licence
+above with this copyright line:
+
+    Copyright (c) 2026 QuixiAI / Eric Hartford

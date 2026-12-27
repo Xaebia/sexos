@@ -257,9 +257,17 @@ pub enum FaultNotice {
     Malformed { event: u32, bytes: usize, result: u32 },
 }
 
+/// `ROBUST_CHANNEL_FAST_PATH_ERROR` (535.113.01 `nverror.h`; 580 renumbered it to 141).
+/// With this number GSP-RM says that the notices before it were handled. It is no fault and
+/// names no channel (`kernel_gsp.c` `_kgspRpcRCTriggered` answers it and returns). The answer
+/// concerns ECC notifiers, which this driver does not use, so none is sent.
+const RC_FAST_PATH: u32 = 139;
+
 impl FaultNotice {
     fn decode(event: u32, result: u32, body: &[u8]) -> Option<Self> {
         match event {
+            rpc::EV_RC_TRIGGERED if result == 0 && body.len() == 20
+                && rd32(body, 8) == Some(RC_FAST_PATH) => None,
             rpc::EV_RC_TRIGGERED if result == 0 && body.len() == 20 => Some(Self::Recovery {
                 engine: rd32(body, 0)?, chid: rd32(body, 4)?, exception: rd32(body, 8)?,
                 scope: rd32(body, 12)?, partition: crate::rd16(body, 16)?,
@@ -274,18 +282,22 @@ impl FaultNotice {
 
 /// First `rpc_os_error_log_v17_00` of this Session (open-gpu-kernel-modules
 /// 535.113.01 g_rpc-structures.h: NvU32 exceptType, runlistId, chid, then
-/// char errString[0x100]). `text` keeps the start of errString.
+/// char errString[0x100]). `text` keeps all of errString: a page fault's text ends with
+/// the kind of access, past its first 120 bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ErrorLog { pub exception: u32, pub runlist: u32, pub chid: u32, pub text: [u8; 120], pub text_len: u8 }
+pub struct ErrorLog { pub exception: u32, pub runlist: u32, pub chid: u32, pub text: [u8; ERROR_TEXT], pub text_len: u16 }
+
+/// Bytes of `rpc_os_error_log_v17_00.errString`.
+pub const ERROR_TEXT: usize = 0x100;
 
 impl ErrorLog {
     fn decode(event: u32, body: &[u8]) -> Option<Self> {
         if event != rpc::EV_OS_ERROR_LOG || body.len() < 12 { return None; }
         let tail = &body[12..];
-        let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len()).min(120);
-        let mut text = [0; 120];
+        let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len()).min(ERROR_TEXT);
+        let mut text = [0; ERROR_TEXT];
         text[..len].copy_from_slice(&tail[..len]);
-        Some(Self { exception: rd32(body, 0)?, runlist: rd32(body, 4)?, chid: rd32(body, 8)?, text, text_len: len as u8 })
+        Some(Self { exception: rd32(body, 0)?, runlist: rd32(body, 4)?, chid: rd32(body, 8)?, text, text_len: len as u16 })
     }
 
     /// The printable start of errString; non-ASCII bytes end it.
@@ -459,7 +471,7 @@ impl<'m, 'a> Session<'m, 'a> {
         }
         self.awaiting_reply = true;
         GSP.wr(m, regs::falcon::QUEUE_HEAD0, 0);
-        for _ in 0..self.polls.max(1) {
+        for poll in 0..self.polls.max(1) {
             let rx = &mut self.mem.scratch[half..];
             match self.q.recv(self.mem.shm.cpu, rx)? {
                 Some(msg) if msg.function == function => {
@@ -472,9 +484,23 @@ impl<'m, 'a> Session<'m, 'a> {
                     c.checkpoint()?;
                     self.observe_event(m, c, msg, half)?;
                 }
+                // A card that left the bus reads as all ones and will never answer.
+                None if poll % GONE_CHECK_POLLS == GONE_CHECK_POLLS - 1
+                    && m.read(regs::PMC_BOOT_0) == u32::MAX =>
+                {
+                    self.note_unanswered(function, half, Stall::GpuGone);
+                    return Err(Error::Gsp("the GPU left the bus during an RPC"));
+                }
                 None => c.delay_us(10),
             }
         }
+        let stall = Stall::of(self.q.indices(self.mem.shm.cpu));
+        self.note_unanswered(function, half, stall);
+        Err(Error::Gsp("timed out waiting for an RPC reply"))
+    }
+
+    /// Keep for [`last_timeout`] and [`last_stall`] which request got no answer, and why.
+    fn note_unanswered(&self, function: u32, half: usize, stall: Stall) {
         // Name what GSP never answered: the function, and for an RM control its
         // client, object and command (rpc_gsp_rm_control_v03_00 words 0..2).
         let tx = &self.mem.scratch[..half];
@@ -485,7 +511,7 @@ impl<'m, 'a> Session<'m, 'a> {
         for i in 0..3 {
             LAST_TIMEOUT[i + 1].store(word(body / 4 + i), core::sync::atomic::Ordering::Relaxed);
         }
-        Err(Error::Gsp("timed out waiting for an RPC reply"))
+        LAST_STALL.store(stall as u32, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// End this command session after its owner has drained clients and GPU work.
@@ -2238,7 +2264,7 @@ mod error_log_tests {
         assert!(ErrorLog::decode(rpc::EV_RC_TRIGGERED, &body).is_none());
         assert!(ErrorLog::decode(rpc::EV_OS_ERROR_LOG, &body[..8]).is_none());
         let unterminated = [0x41u8; 12 + 0x100];
-        assert_eq!(ErrorLog::decode(rpc::EV_OS_ERROR_LOG, &unterminated).unwrap().text().len(), 120);
+        assert_eq!(ErrorLog::decode(rpc::EV_OS_ERROR_LOG, &unterminated).unwrap().text().len(), ERROR_TEXT);
     }
 }
 
@@ -2281,4 +2307,85 @@ pub static LAST_TIMEOUT: [core::sync::atomic::AtomicU32; 4] = [
 pub fn last_timeout() -> (u32, u32, u32, u32) {
     let w = |i: usize| LAST_TIMEOUT[i].load(core::sync::atomic::Ordering::Relaxed);
     (w(0), w(1), w(2), w(3))
+}
+
+/// How many empty 10 us polls pass between two looks at whether the GPU is still there.
+const GONE_CHECK_POLLS: u32 = 1_000;
+
+/// Why a request to GSP-RM got no answer, from the queue indices when the wait ended.
+///
+/// The classes follow Gemini's `StallDiagnosis` (PR 1928), which it wrote on top of the
+/// MIT licensed nvdriver project; see `docs/LICENSING.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Stall {
+    /// No request has gone unanswered yet.
+    None = 0,
+    /// The request still lies in the command queue: the firmware does not read it.
+    NotRead = 1,
+    /// The firmware took the request and wrote nothing: it hangs inside it, or dropped it.
+    ReadNoReply = 2,
+    /// The request is unread and a message to us is not complete.
+    BothWaiting = 3,
+    /// The request was read and a message to us is not complete.
+    ReplyIncomplete = 4,
+    /// An index lies outside its ring.
+    BadIndices = 5,
+    /// The card reads as all ones: it lost power or its link.
+    GpuGone = 6,
+}
+
+impl Stall {
+    /// From [`Queues::indices`]: command PUT and GET, then message PUT and GET.
+    fn of(indices: Result<[u32; 4], Error>) -> Self {
+        match indices {
+            Err(_) => Self::BadIndices,
+            Ok([put, get, reply_put, reply_get]) => match (put != get, reply_put != reply_get) {
+                (true, false) => Self::NotRead,
+                (false, false) => Self::ReadNoReply,
+                (true, true) => Self::BothWaiting,
+                (false, true) => Self::ReplyIncomplete,
+            },
+        }
+    }
+}
+
+static LAST_STALL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Why the request named by [`last_timeout`] got no answer.
+pub fn last_stall() -> Stall {
+    match LAST_STALL.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => Stall::NotRead,
+        2 => Stall::ReadNoReply,
+        3 => Stall::BothWaiting,
+        4 => Stall::ReplyIncomplete,
+        5 => Stall::BadIndices,
+        6 => Stall::GpuGone,
+        _ => Stall::None,
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    #[test]
+    fn queue_indices_say_why_no_answer_came() {
+        assert_eq!(Stall::of(Ok([5, 4, 7, 7])), Stall::NotRead);
+        assert_eq!(Stall::of(Ok([5, 5, 7, 7])), Stall::ReadNoReply);
+        assert_eq!(Stall::of(Ok([0, 62, 0, 62])), Stall::BothWaiting);
+        assert_eq!(Stall::of(Ok([5, 5, 8, 7])), Stall::ReplyIncomplete);
+        assert_eq!(Stall::of(Err(Error::Gsp("shared queue index outside ring"))), Stall::BadIndices);
+    }
+
+    #[test]
+    fn the_fast_path_acknowledgement_is_no_fault() {
+        let mut body = [0u8; 20];
+        body[8..12].copy_from_slice(&RC_FAST_PATH.to_le_bytes());
+        assert_eq!(FaultNotice::decode(rpc::EV_RC_TRIGGERED, 0, &body), None);
+        // 580's number for it is an ordinary exception to this firmware.
+        body[8..12].copy_from_slice(&141u32.to_le_bytes());
+        assert!(matches!(FaultNotice::decode(rpc::EV_RC_TRIGGERED, 0, &body),
+            Some(FaultNotice::Recovery { exception: 141, .. })));
+    }
 }
