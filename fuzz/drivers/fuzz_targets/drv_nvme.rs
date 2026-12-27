@@ -39,7 +39,7 @@ fn run(d: &[u8]) {
     let phase = (mode >> 1) as u32 & 1;
     let r = completion_wait::wait(7, phase, cqe, ticks, || { tick(); Ok(()) });
     let _ = (r.polls, r.turns, r.elapsed, r.last_dw3);
-    let _ = completion_wait::wait_for(|cid| cid & 3 == 1, phase ^ 1, cqe, ticks, || { tick(); if src.borrow_mut().u8() == 0xee { Err(5) } else { Ok(()) } });
+    let _ = completion_wait::wait_for(if mode & 0x80 != 0 { 5_000 } else { completion_wait::MAX_TICKS }, |cid| cid & 3 == 1, phase ^ 1, cqe, ticks, || { tick(); if src.borrow_mut().u8() == 0xee { Err(5) } else { Ok(()) } });
 }
 
 fn seeds() -> Vec<Vec<u8>> {

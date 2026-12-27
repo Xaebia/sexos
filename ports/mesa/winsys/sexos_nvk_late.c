@@ -60,6 +60,12 @@ sexos_nvk_late_attach(struct sexos_nvk_late_page *mirror)
    return page != NULL;
 }
 
+bool
+sexos_nvk_late_attached(void)
+{
+   return atomic_load_explicit(&to, memory_order_relaxed) != NULL;
+}
+
 void
 sexos_nvk_late_pump(void)
 {

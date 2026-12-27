@@ -6,7 +6,7 @@ use std::sync::{Mutex,mpsc};
 macro_rules! serial_println{($($t:tt)*)=>{}}
 include!(env!("SEXDRIVE_SERVICE_ABI_SOURCE"));
 pub mod power{pub const OP_DEVICE_SLEEP:u64=0x50F3;}
-pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;}
+pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;pub const BLOCK_SECOND:u64=16;pub const BLOCK_SECOND_READ:u64=17;pub const BLOCK_SECOND_READ_RUNS:u64=18;}
 const SLOT_NVME_HOST:u64=0;const NVME_LBA_BYTES:u64=BLOCK_SECTOR_SIZE;const WRITE_PROOF_LBA:u64=2047;
 #[derive(Clone,Copy)]struct RegionView{virtual_address:u64}
 const READ:u8=1;const WRITE:u8=2;
@@ -22,7 +22,13 @@ fn pdx_listen_raw(slot:u64)->Message{assert_eq!(slot,0);INBOX.lock().unwrap().as
 fn pdx_reply(caller:u32,value:u64){EFFECTS.lock().unwrap().replies.push((caller,value));}
 // Reply-and-receive (syscall 103) double: the reply lands, nothing waits, so the next turn listens.
 type PdxMessage=Message;
-mod raid{pub fn look_due()->bool{false}}
+mod raid{
+ use super::{fs,EFFECTS};
+ pub fn second_drive(bring_up:bool)->u64{if bring_up{4096}else{1}}
+ pub fn second_drive_read_runs(_:usize,_:&dyn Fn(usize)->(u64,u64),_:u64,_:u64)->u64{0}
+ pub fn second_drive_read(offset:u64,size:u64,va:u64)->u64{assert_eq!(va,core::ptr::addr_of!(super::HOST_BLOCK_BUF) as u64);EFFECTS.lock().unwrap().device.push((fs::BLOCK_SECOND_READ,offset,size));0}
+ pub fn second_asleep(){}
+}
 mod ipc_recv{pub(crate) fn pdx_reply_recv(caller:u32,value:u64)->Result<Option<super::Message>,()>{super::pdx_reply(caller,value);Ok(None)}}
 pub struct MemoryRegionInfo{pub peer_pd:Option<u32>}
 pub fn memory_region_info(slot:u64)->Result<MemoryRegionInfo,u64>{
@@ -50,6 +56,7 @@ const PAGE_SIZE:u64=4096;
 fn device_read(offset:u64,size:u64,address:u64)->u64{EFFECTS.lock().unwrap().device.push((BLOCK_READ_DEVICE,offset,size));0}
 // A direct read of a file in pieces: the run count and total bytes; the list is in the block buffer.
 fn device_read_runs(caller:u32,runs:u64,size:u64,address:u64)->u64{EFFECTS.lock().unwrap().device.push((fs::BLOCK_READ_DEVICE_RUNS,runs,size));0}
+fn with_runs(_:u32,_:u64,_:u64,_:u64,_:impl FnOnce(usize,&dyn Fn(usize)->(u64,u64))->u64)->u64{panic!("no run lists in these tests")}
 fn write_guard_allows(offset:u64,size:u64,slot:u64)->bool{slot==17&&size==512&&offset==400*512}
 fn nvme_write_one_block(offset:u64,size:u64,_src:u64)->u64{EFFECTS.lock().unwrap().device.push((BLOCK_WRITE,offset,size));0}
 fn nvme_write_readback_proof(_:u64,_:u64,_:u64)->u64{panic!("not a proof request")}
@@ -101,6 +108,12 @@ fn msg(op:u64)->Message{Message{type_id:op,caller_pd:27,arg0:400*512,arg1:512,ar
  for _ in 0..4{service_next_request(&mut None);}
  let e=EFFECTS.lock().unwrap();assert_eq!(e.device,[(BLOCK_READ,400*512,512),(BLOCK_WRITE,400*512,512),(BLOCK_SYNC,0,0)]);
  assert_eq!(e.replies,[(27,0),(27,0),(27,0),(27,BLOCK_ERR_BAD_CMD)]);
+}
+#[test]fn the_second_drive_is_found_then_read_and_only_by_the_buffers_peer(){
+ let _guard=TEST_LOCK.lock().unwrap();let tx=setup();
+ for m in [Message{arg0:0,..msg(fs::BLOCK_SECOND)},Message{arg0:1,..msg(fs::BLOCK_SECOND)},msg(fs::BLOCK_SECOND_READ),Message{caller_pd:9,..msg(fs::BLOCK_SECOND_READ)},Message{arg0:1,..msg(fs::BLOCK_SECOND_READ)}]{tx.send(m).unwrap();service_next_request(&mut None);}
+ let e=EFFECTS.lock().unwrap();assert_eq!(e.device,[(fs::BLOCK_SECOND_READ,400*512,512)]);
+ assert_eq!(e.replies,[(27,1),(27,4096),(27,0),(9,BLOCK_ERR_NO_DEVICE),(27,BLOCK_ERR_BAD_LEN)]);
 }
 #[test]fn a_run_list_read_reaches_the_driver_whole(){
  let _guard=TEST_LOCK.lock().unwrap();let tx=setup();

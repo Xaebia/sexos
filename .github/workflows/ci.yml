@@ -1122,6 +1122,10 @@ jobs:
       run: python3 scripts/pcie_hotplug_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-usb.img" --out "$RUNNER_TEMP/sexos-pcie-hotplug"
     - name: Intel RAID 0 on two NVMe drives, read only
       run: python3 scripts/raid_gate.py --out "$RUNNER_TEMP/sexos-raid"
+    - name: A second NVMe drive under /media, read only (its bytes unchanged)
+      run: python3 scripts/second_drive_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-usb.img" --out "$RUNNER_TEMP/sexos-second-drive"
+    - name: A second NVMe drive writes straight into a program's memory (btrfs, behind the IOMMU)
+      run: python3 scripts/second_drive_direct_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-usb.img" --out "$RUNNER_TEMP/sexos-second-direct"
     - name: NVMe drives as real laptops have them (64 KiB per command; 4 KiB sectors refused)
       run: python3 scripts/nvme_real_drive_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-usb.img" --out "$RUNNER_TEMP/sexos-nvme-real"
     - name: Power off and restart through ACPI
@@ -1312,7 +1316,9 @@ jobs:
     # A Cargo.lock change (crates added or removed) misses the exact build cache and
     # rebuilds cold, which takes ~45 minutes here; 40 left such PRs no way to pass.
     # 120: on 2026-12-18 (runners full, cache 1 h old) views and app-resource hit 80.
-    timeout-minutes: 120
+    # 180 instead of 120: #1955 lost both drivers (08:18->10:19Z) and app-resource
+    # (08:15->10:16Z) at the 120-minute cap under queue contention on 2026-12-27.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -2188,7 +2194,9 @@ jobs:
     # Skipped on pull requests that change only apps it does not launch (scripts/ci_paths.conf).
     if: needs.changes.outputs.scope == 'full' && !contains(needs.changes.outputs.skip, ',input-payload-proof,')
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    # 150 instead of 90: passing runs took 71m (#1587) and 78m (#1946), and #1962/#1955/#1964
+    # were all cancelled at 90m while still compiling (cargo/rustc/clang), not hung.
+    timeout-minutes: 150
     steps:
     - uses: actions/checkout@v4
     - uses: ./.github/actions/setup
