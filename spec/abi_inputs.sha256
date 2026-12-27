@@ -132,7 +132,7 @@ d37be13730d592b0f5f97d7b3d59e0098bf77b0c303592cfe6eb7541e7ee996c  crates/sex-pdx
 
 d78da4ae8ba5ffddb25707bf435c8213a59347386af8c07a5344c5ba24476c24  crates/sex-pdx/src/web.rs
 
-a3682fba0ce100662815b9786c5efe8f737e6e0ae9a8d2742ee8fdb55a65aafb  crates/sex-pdx/src/world_snapshot.rs
+277d402b6a523b9c7e9111edbe144c274acf3e2e8d172664bd6e6c72a988378f  crates/sex-pdx/src/world_snapshot.rs
 
 a947e57a405316312fe334d17fdfdb2d3e6b59e708b4d61f416a4db6275ee4cb  crates/sex-program-rules/src/app_catalog_state.rs
 
