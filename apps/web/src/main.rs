@@ -95,7 +95,12 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("about:chess-engine.js", include_str!("games/chess-engine.js")),
     ("about:three.cjs", include_str!("games/three.cjs")),
 ];
-fn built_in(url: &str) -> Option<&'static str> { BUILT_IN.iter().find(|(a, _)| *a == url).map(|(_, p)| *p) }
+/// The built-in page at `url`; a `#fragment` names a place in it, not another page
+/// (`about:meet#auto` is about:meet, with `location.hash` "#auto").
+fn built_in(url: &str) -> Option<&'static str> {
+    let page = url.split('#').next().unwrap_or(url);
+    BUILT_IN.iter().find(|(a, _)| *a == page).map(|(_, p)| *p)
+}
 /// The page a run without arguments opens: this program is also built as `solitaire`
 /// `chess`, `maze`, `chess3d` and `pinball`, which start on their game.
 fn first_page() -> &'static str {
@@ -1986,11 +1991,22 @@ impl Browser {
                 Event::Pointer(p) if matches!(p.kind, sex_pdx::app_pointer::Kind::Move) => false,
                 _ => true,
             };
-            if keep && self.backlog.len() < 64 { self.backlog.push(event); }
+            if keep { self.keep_for_later(event); }
             if stop { break; }
         }
         if stop { sex_pdx::serial_record!("[web.stop] script=1 kept={}", self.backlog.len()); }
         stop
+    }
+
+    /// Keeps an event for the main loop. The backlog is bounded, but a close request is
+    /// never dropped: with a call running, scripts can fill the backlog for seconds and the
+    /// Shell then forces the program out instead of letting it save and close.
+    fn keep_for_later(&mut self, event: Event) {
+        if self.backlog.len() < 64 || matches!(event, Event::Close) {
+            self.backlog.push(event);
+        } else {
+            sex_pdx::serial_record!("[web.backlog.full] dropped=1 kept={}", self.backlog.len());
+        }
     }
 
     fn stop_asked(&mut self) -> bool {
@@ -2016,7 +2032,7 @@ impl Browser {
                 Event::Pointer(p) if matches!(p.kind, sex_pdx::app_pointer::Kind::Move) => (false, false),
                 _ => (false, true),
             };
-            if keep && self.backlog.len() < 64 { self.backlog.push(event); }
+            if keep { self.keep_for_later(event); }
             if stop {
                 self.stop = true;
                 web_record!("[web.stop] kept={}", self.backlog.len());
@@ -5515,6 +5531,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
     b.extensions = extensions::Extensions::load(&mut b.window);
     let flag = |f: &str| given.split_ascii_whitespace().any(|a| a == f);
     b.capture = capture::Capture::new(&mut b.window, flag("--fake-media"), flag("--fake-screen"), b.jarbox == profile::Jarbox::Private);
+    b.capture.auto_grant = flag("--grant-media");
     b.capture.mic_tap = Some(b.webaudio.hub.clone());
     let first_tab = tabs::Tab::blank(&b);
     b.tabs.push(first_tab);
@@ -5573,7 +5590,15 @@ fn run_browser(mut window: BrowserWindow) -> ! {
     // after each key so the next key is taken at once, not behind page work
     // (for at most a second in a row, so the page is never starved).
     let (mut bar_until, mut bar_since) = (0u64, 0u64);
+    let mut loop_top = sex_pdx::get_ticks();
     loop {
+        // A turn of this loop that takes over a second means window events (Close too)
+        // waited that long: say how long and how much was waiting.
+        let top = sex_pdx::get_ticks();
+        if top.saturating_sub(loop_top) > 1000 {
+            sex_pdx::serial_record!("[web.slow.loop] ms={} backlog={}", top - loop_top, b.backlog.len());
+        }
+        loop_top = top;
         b.stop = false;
         SCRIPT_STOP.store(false, core::sync::atomic::Ordering::Relaxed);
         b.settle();
@@ -5604,7 +5629,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
         } };
         let began = sex_pdx::get_ticks();
         match event {
-            Event::Close => b.quit(),
+            Event::Close => { sex_pdx::serial_record!("[web.close.event] tick={}", sex_pdx::get_ticks()); b.quit() }
             Event::Key(key) => b.key(key),
             Event::Resize { .. } => {
                 b.sync_fullscreen();
