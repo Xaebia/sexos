@@ -610,7 +610,7 @@ impl DisplayBridge {
                     let wid = u32::from_le_bytes(req[4..8].try_into().unwrap());
                     let w = u16::from_le_bytes([req[16], req[17]]) as u32;
                     let h = u16::from_le_bytes([req[18], req[19]]) as u32;
-                    if w > 0 && h > 0 && w <= MAX_SURFACE_DIM && h <= MAX_SURFACE_DIM && self.committed.len() < 64 {
+                    if w > 0 && h > 0 && w <= MAX_SURFACE_DIM && h <= MAX_SURFACE_DIM && (self.committed.len() < 64 || self.committed.contains_key(&wid)) {
                         let Some(px_len) = (w as usize).checked_mul(h as usize) else { continue };
                         let mut pixels = Vec::new();
                         if pixels.try_reserve_exact(px_len).is_ok() {

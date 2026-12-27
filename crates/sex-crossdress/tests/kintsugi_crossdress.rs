@@ -70,6 +70,7 @@ fn pe_exports_checks_num_functions_and_skips_forwarders() {
     img_bytes[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader
     let opt = 0x98;
     img_bytes[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+    img_bytes[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
     img_bytes[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
     img_bytes[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
     img_bytes[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
