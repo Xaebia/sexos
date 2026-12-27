@@ -4,7 +4,8 @@ use sex_pdx::fs;
 use sex_pdx::program_store::{
     directory_end_lba, fs_base_for_store, image_bytes, DIRECTORY_LBA, ENTRY_BYTES,
     EXPANDED_FS_BASE_LBA, EXPANDED_MIN_SECTORS, IMAGE_BYTES, IMAGE_BYTES_MAX,
-    LEGACY_STORE_SECTORS, MAGIC, MIN_FS_SECTORS, SECTOR, STORE_BYTES, STORE_SECTORS,
+    LEGACY_FS_BASE_LBA, LEGACY_STORE_SECTORS, MAGIC, MIN_FS_SECTORS, SECTOR, STORE_BYTES,
+    STORE_SECTORS,
 };
 
 #[test]
@@ -43,6 +44,8 @@ fn dir_with_entries(sectors: usize, entries: &[(u32, u32, u64)]) -> Vec<u8> {
 
 #[test]
 fn expanded_store_layout_and_selection() {
+    assert_eq!(LEGACY_FS_BASE_LBA, fs::BASE_LBA);
+    assert_eq!(MIN_FS_SECTORS, fs::MIN_SECTORS - fs::BASE_LBA);
     assert_eq!(LEGACY_STORE_SECTORS * SECTOR as u64, 63 * 1024 * 1024);
     assert_eq!(STORE_BYTES, 128 * 1024 * 1024);
     assert_eq!(STORE_SECTORS * SECTOR as u64, STORE_BYTES as u64);

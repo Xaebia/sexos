@@ -8,8 +8,12 @@ pub const OP: u64 = 0x4E;
 pub const DIRECTORY_LBA: u64 = 2048;
 pub const MAGIC: [u8; 8] = *b"SEXPROG1";
 pub const SECTOR: usize = 512;
-/// Capacity of the legacy disk program store (`DIRECTORY_LBA .. fs::BASE_LBA` = 63 MiB).
-pub const LEGACY_STORE_SECTORS: u64 = crate::fs::BASE_LBA - DIRECTORY_LBA;
+/// Legacy SexFS base LBA (`sex_pdx::fs::BASE_LBA`); kept self-contained so standalone
+/// `#[path = ".../program_store.rs"]` host tests compile without `mod fs`. Cross-checked
+/// against `sex_pdx::fs` in `servers/sexfiles` and `crates/sex-pdx/tests/program_image.rs`.
+pub const LEGACY_FS_BASE_LBA: u64 = 131_072;
+/// Capacity of the legacy disk program store (`DIRECTORY_LBA .. LEGACY_FS_BASE_LBA` = 63 MiB).
+pub const LEGACY_STORE_SECTORS: u64 = LEGACY_FS_BASE_LBA - DIRECTORY_LBA;
 /// Capacity of the expanded disk program store in bytes: 128 MiB.
 pub const STORE_BYTES: usize = 128 * 1024 * 1024;
 /// Capacity of the expanded disk program store in 512-byte sectors (262,144).
@@ -17,15 +21,15 @@ pub const STORE_SECTORS: u64 = (STORE_BYTES / SECTOR) as u64;
 /// First filesystem sector for disks using the expanded 128 MiB program store
 /// (`DIRECTORY_LBA + STORE_SECTORS` = 264,192, 129 MiB offset, 4 KiB-aligned).
 pub const EXPANDED_FS_BASE_LBA: u64 = DIRECTORY_LBA + STORE_SECTORS;
-/// Minimum filesystem payload sectors (`fs::MIN_SECTORS - fs::BASE_LBA` = 128 MiB).
-pub const MIN_FS_SECTORS: u64 = crate::fs::MIN_SECTORS - crate::fs::BASE_LBA;
+/// Minimum filesystem payload sectors (`sex_pdx::fs::MIN_SECTORS - BASE_LBA` = 128 MiB).
+pub const MIN_FS_SECTORS: u64 = 262_144;
 /// Minimum disk size in sectors for the expanded 128 MiB store plus filesystem (257 MiB).
 pub const EXPANDED_MIN_SECTORS: u64 = EXPANDED_FS_BASE_LBA + MIN_FS_SECTORS;
 const _: () = assert!(
     LEGACY_STORE_SECTORS == 63 * 1024 * 1024 / SECTOR as u64
         && STORE_SECTORS == 262_144
         && EXPANDED_FS_BASE_LBA == 264_192
-        && EXPANDED_FS_BASE_LBA > crate::fs::BASE_LBA
+        && EXPANDED_FS_BASE_LBA > LEGACY_FS_BASE_LBA
         && EXPANDED_FS_BASE_LBA % 8 == 0
         && MIN_FS_SECTORS == 262_144
 );
@@ -214,16 +218,16 @@ pub fn directory_end_lba(directory: &[u8]) -> Option<u64> {
 ///   `EXPANDED_FS_BASE_LBA` and enough sectors for the minimum filesystem payload.
 /// - Stores exceeding `EXPANDED_FS_BASE_LBA` fail closed (`None`).
 pub const fn fs_base_for_store(total_sectors: u64, store_end_lba: u64) -> Option<u64> {
-    if total_sectors < crate::fs::MIN_SECTORS || store_end_lba > EXPANDED_FS_BASE_LBA {
+    if total_sectors < LEGACY_FS_BASE_LBA + MIN_FS_SECTORS || store_end_lba > EXPANDED_FS_BASE_LBA {
         return None;
     }
-    if store_end_lba > crate::fs::BASE_LBA {
+    if store_end_lba > LEGACY_FS_BASE_LBA {
         if total_sectors >= EXPANDED_MIN_SECTORS {
             return Some(EXPANDED_FS_BASE_LBA);
         }
         return None;
     }
-    Some(crate::fs::BASE_LBA)
+    Some(LEGACY_FS_BASE_LBA)
 }
 
 /// Program records: small background programs, made at BOOT from one template.

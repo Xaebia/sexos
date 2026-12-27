@@ -29,6 +29,10 @@ static mut OWN: [u8; w::DATA_MAX] = [0; w::DATA_MAX];
 static mut STATE: State = State::Untried;
 /// First sector of the active SexFS volume (`w::BASE_LBA` or `store::EXPANDED_FS_BASE_LBA`).
 static mut FS_BASE_LBA: u64 = w::BASE_LBA;
+const _: () = assert!(
+    store::LEGACY_FS_BASE_LBA == w::BASE_LBA
+        && store::MIN_FS_SECTORS == w::MIN_SECTORS - w::BASE_LBA
+);
 pub(crate) fn fs_base_lba() -> u64 { unsafe { FS_BASE_LBA } }
 /// Upper exclusive LBA bound for disk program store reads so they never overlap a mounted volume.
 pub(crate) fn store_limit_lba() -> u64 {
