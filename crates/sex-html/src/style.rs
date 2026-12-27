@@ -152,8 +152,13 @@ pub struct Style {
     /// `overflow` other than `visible`: the box contains its floats.
     pub overflow_clip: bool,
     pub flex_column: bool,
+    pub flex_reverse: bool,
     pub flex_wrap: bool,
+    pub flex_wrap_reverse: bool,
     pub flex_grow: i32,
+    /// `flex-shrink` in hundredths (default 100 = 1.0).
+    pub flex_shrink: i32,
+    pub flex_order: i32,
     /// `flex-basis`; `Auto` means the content size.
     pub flex_basis: Len,
     pub border_collapse: bool,
@@ -161,12 +166,22 @@ pub struct Style {
     pub border_spacing: Option<i32>,
     pub justify: Justify,
     pub align_center: bool,
+    pub align_items: crate::flexbox_layout::AlignItems,
+    pub align_self: crate::flexbox_layout::AlignSelf,
+    pub align_content: crate::flexbox_layout::AlignContent,
     pub gap: i32,
     pub row_gap: i32,
     pub grid_columns: Vec<Track>,
+    pub grid_rows: Vec<Track>,
     /// `repeat(auto-fill | auto-fit, track)`: the track, and whether empty tracks collapse.
     pub grid_auto: Option<(Track, bool)>,
+    pub grid_auto_rows: Track,
+    pub grid_auto_columns: Track,
+    pub grid_auto_flow: crate::grid::AutoFlow,
     pub grid_column: GridPlace,
+    pub grid_row: GridPlace,
+    pub container_type: crate::container_queries::ContainerType,
+    pub container_names: Vec<String>,
     /// `grid-template-areas` of a grid container: each named area's cells as
     /// (name, first row, first column, rows, columns), 0-based.
     pub grid_areas: Vec<(String, [usize; 4])>,
@@ -244,18 +259,32 @@ impl Style {
             clear: 0,
             overflow_clip: false,
             flex_column: false,
+            flex_reverse: false,
             flex_wrap: false,
+            flex_wrap_reverse: false,
             flex_grow: 0,
+            flex_shrink: 100,
+            flex_order: 0,
             flex_basis: Len::Auto,
             border_collapse: false,
             border_spacing: None,
             justify: Justify::Start,
             align_center: false,
+            align_items: crate::flexbox_layout::AlignItems::Stretch,
+            align_self: crate::flexbox_layout::AlignSelf::Auto,
+            align_content: crate::flexbox_layout::AlignContent::Stretch,
             gap: 0,
             row_gap: 0,
             grid_columns: Vec::new(),
+            grid_rows: Vec::new(),
             grid_auto: None,
+            grid_auto_rows: Track::Auto,
+            grid_auto_columns: Track::Auto,
+            grid_auto_flow: crate::grid::AutoFlow::Row,
             grid_column: GridPlace::default(),
+            grid_row: GridPlace::default(),
+            container_type: crate::container_queries::ContainerType::Normal,
+            container_names: Vec::new(),
             grid_areas: Vec::new(),
             grid_area: None,
             box_sizing_border: false,
@@ -313,18 +342,32 @@ impl Style {
             clear: 0,
             overflow_clip: false,
             flex_column: false,
+            flex_reverse: false,
             flex_wrap: false,
+            flex_wrap_reverse: false,
             flex_grow: 0,
+            flex_shrink: 100,
+            flex_order: 0,
             flex_basis: Len::Auto,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
             justify: Justify::Start,
             align_center: false,
+            align_items: crate::flexbox_layout::AlignItems::Stretch,
+            align_self: crate::flexbox_layout::AlignSelf::Auto,
+            align_content: crate::flexbox_layout::AlignContent::Stretch,
             gap: 0,
             row_gap: 0,
             grid_columns: Vec::new(),
+            grid_rows: Vec::new(),
             grid_auto: None,
+            grid_auto_rows: Track::Auto,
+            grid_auto_columns: Track::Auto,
+            grid_auto_flow: crate::grid::AutoFlow::Row,
             grid_column: GridPlace::default(),
+            grid_row: GridPlace::default(),
+            container_type: crate::container_queries::ContainerType::Normal,
+            container_names: Vec::new(),
             grid_areas: Vec::new(),
             grid_area: None,
             box_sizing_border: false,
@@ -406,7 +449,22 @@ summary { font-weight: bold }
 "#;
 
 #[derive(Clone, Copy)]
-struct Applied { key: u64, gid: u32 }
+struct Applied {
+    key: u64,
+    gid: u32,
+    /// `@layer` rank of the rule among all page layers (`u32::MAX` = unlayered).
+    layer: u32,
+}
+
+impl Applied {
+    /// Normal cascade order: origin, then `@layer` (unlayered last), then specificity and order.
+    #[inline]
+    fn normal_order(&self) -> (u64, u32, u64, u32) { (self.key >> 62, self.layer, self.key, self.gid) }
+    /// `!important` order (CSS Cascade 5): author before user agent, layers reversed
+    /// (unlayered first), then specificity and order. Later entries win.
+    #[inline]
+    fn important_order(&self) -> (bool, u32, u64, u32) { (self.key >> 62 == 0, u32::MAX - self.layer, self.key, self.gid) }
+}
 
 const FLAG_TRIVIAL: u8 = 1 << 0;
 const FLAG_CUSTOM_PROP: u8 = 1 << 1;
@@ -414,6 +472,8 @@ const FLAG_VAR_REF: u8 = 1 << 2;
 const FLAG_FONT_SIZE: u8 = 1 << 3;
 const FLAG_BG_CLIP: u8 = 1 << 4;
 const FLAG_IMPORTANT: u8 = 1 << 5;
+/// The rule sits inside `@container`: it applies only where its queries hold.
+const FLAG_CONTAINER: u8 = 1 << 6;
 
 #[derive(Clone, Copy)]
 struct RuleMeta {
@@ -423,6 +483,8 @@ struct RuleMeta {
     scope: usize,
     /// Global rule index across all sheets in `CascadeIndex`.
     gid: u32,
+    /// `@layer` rank among all the page's layers (`u32::MAX` = unlayered).
+    layer: u32,
     si: u16,
     xi: u16,
     ri: u32,
@@ -620,14 +682,14 @@ enum ParsedDecl {
     Clear(u8),
     OverflowClip(bool),
     Float(Float),
-    FlexColumn(bool),
-    FlexWrap(bool),
-    FlexFlow { column: bool, wrap: bool },
+    FlexDirection { column: bool, reverse: bool },
+    FlexWrap { wrap: bool, reverse: bool },
+    FlexFlow { column: bool, reverse: bool, wrap: bool, wrap_reverse: bool },
     FlexGrow(i32),
-    Flex { grow: i32, basis: RawLen },
+    Flex { grow: i32, shrink: i32, basis: RawLen },
     BorderCollapse(bool),
     Justify(Justify),
-    AlignCenter(bool),
+    AlignItems(crate::flexbox_layout::AlignItems),
     Gap { set_row: bool, row: RawLen, col: RawLen },
     Opacity(u8),
     BoxSizingBorder(bool),
@@ -1013,6 +1075,8 @@ pub(crate) struct CascadeIndex {
     rule_sheet_idx: Vec<(u16, u32)>,
     rule_flags: Vec<u8>,
     pub(crate) has_transitions: bool,
+    /// Some rule sits inside `@container` (styling then needs each element's container).
+    pub(crate) has_container_queries: bool,
     pub(crate) pseudo_flags: css::PseudoStateFlags,
     pub(crate) has_non_inherited_inherit: bool,
     /// Subject-key bloom filters for `:hover` and `:focus`/`:focus-within` rules so
@@ -1124,6 +1188,8 @@ impl CascadeIndex {
         let mut focus_key_bloom = [0u64; 2];
         let mut focus_subject_catchall = false;
         let mut lower_buf = String::new();
+        let mut has_container_queries = false;
+        let ranks = layer_ranks(sheets);
 
         for (si, sheet) in sheets.iter().enumerate() {
             let scope = sheet.scope.unwrap_or(usize::MAX);
@@ -1150,7 +1216,14 @@ impl CascadeIndex {
                     parsed_decls.push(pd);
                     decl_important.push(d.important as u8);
                 }
+                if !rule.container_queries.is_empty() {
+                    rule_flags |= FLAG_CONTAINER;
+                    has_container_queries = true;
+                }
                 rule_flags_vec.push(rule_flags);
+                let layer = rule.layer
+                    .and_then(|lid| ranks[si].get(lid.0).copied())
+                    .map_or(u32::MAX, |r| r.min(u32::MAX as usize - 1) as u32);
 
                 for (xi, sel) in rule.selectors.iter().enumerate() {
                     // Dead selector: any compound with `never` can never match.
@@ -1174,6 +1247,7 @@ impl CascadeIndex {
                             sort_key,
                             scope,
                             gid,
+                            layer,
                             si: si as u16,
                             xi: xi as u16,
                             ri: ri as u32,
@@ -1269,6 +1343,7 @@ impl CascadeIndex {
             rule_sheet_idx,
             rule_flags: rule_flags_vec,
             has_transitions,
+            has_container_queries,
             pseudo_flags,
             has_non_inherited_inherit,
             hover_key_bloom,
@@ -1277,6 +1352,28 @@ impl CascadeIndex {
             focus_subject_catchall,
         }
     }
+}
+
+/// Each sheet's local `@layer` ids mapped to their rank among all the page's layers
+/// (the user-agent sheet and unlayered sheets get an empty map).
+fn layer_ranks(sheets: &[&Sheet]) -> Vec<Vec<usize>> {
+    if sheets.iter().skip(1).all(|sh| sh.layers.ordered_layers().is_empty()) {
+        return alloc::vec![Vec::new(); sheets.len()];
+    }
+    let mut global_layers = crate::cascade_layers::LayerTree::new();
+    let mut layer_maps: Vec<Vec<crate::cascade_layers::LayerId>> = Vec::with_capacity(sheets.len());
+    for (si, sh) in sheets.iter().enumerate() {
+        if si == 0 || sh.layers.ordered_layers().is_empty() {
+            layer_maps.push(Vec::new());
+        } else {
+            layer_maps.push(global_layers.merge_from(&sh.layers));
+        }
+    }
+    let ordered = global_layers.ordered_layers();
+    layer_maps
+        .into_iter()
+        .map(|m| m.into_iter().map(|gid| ordered.iter().position(|&id| id == gid).unwrap_or(usize::MAX)).collect())
+        .collect()
 }
 
 enum CascadeIndexRef<'a> {
@@ -1298,6 +1395,8 @@ impl<'a> CascadeIndexRef<'a> {
 #[derive(Default)]
 pub(crate) struct StyleScratchCore {
     found: [Vec<Applied>; 3],
+    /// The `!important` rules of `found[0]`, in `!important` cascade order.
+    imp: Vec<Applied>,
     lower_buf: String,
     var_buf: String,
     key_buf: String,
@@ -1374,11 +1473,14 @@ impl<'a> CascadeSheets<'a> {
     }
 }
 
-/// Every applicable declaration, ordered: user agent, then author (by specificity,
-/// then order), then `!important` author, then the element's `style` attribute.
+/// Every applicable declaration, ordered: user agent, then author (by `@layer`, specificity,
+/// then order), then `!important` (with reversed `@layer` order), then the element's `style` attribute.
 pub struct Cascade<'a> {
     sheets: CascadeSheets<'a>,
     index: CascadeIndexRef<'a>,
+    /// The page's shadow trees (empty when it has none: author rules then take the
+    /// bloom fast path).
+    shadows: crate::shadow_dom::ShadowDom,
     /// The time now in milliseconds, for animations.
     pub now_ms: u64,
     /// When each element's animation started (by element and animation name); an
@@ -1398,12 +1500,13 @@ pub struct Cascade<'a> {
 
 impl<'a> Cascade<'a> {
     /// `sheets[0]` is the user-agent sheet; the rest are the page's, in document order.
-    pub fn new(sheets: Vec<&'a Sheet>) -> Self {
+    pub fn new(dom: &Dom, sheets: Vec<&'a Sheet>) -> Self {
         let idx = CascadeIndex::build(&sheets);
         let has_transitions = idx.has_transitions;
         Cascade {
             sheets: CascadeSheets::Refs(sheets),
             index: CascadeIndexRef::Owned(idx),
+            shadows: crate::shadow_dom::ShadowDom::from_dom(dom),
             now_ms: 0,
             starts: Default::default(),
             start_default: 0,
@@ -1419,6 +1522,7 @@ impl<'a> Cascade<'a> {
         Cascade {
             sheets: CascadeSheets::Rcs(sheets),
             index: CascadeIndexRef::Shared(index),
+            shadows: crate::shadow_dom::ShadowDom::new(),
             now_ms: 0,
             starts: Default::default(),
             start_default: 0,
@@ -1430,6 +1534,15 @@ impl<'a> Cascade<'a> {
         }
     }
 
+    /// The page's shadow trees, for `:host`, `::slotted` and tree-scoped matching.
+    pub(crate) fn with_shadows(mut self, dom: &Dom) -> Self {
+        self.shadows = crate::shadow_dom::ShadowDom::from_dom(dom);
+        self
+    }
+
+    /// The page has shadow trees (incremental restyle then defers to a full one).
+    pub(crate) fn has_shadows(&self) -> bool { !self.shadows.is_empty() }
+
     /// Populates `scratch.core.found[0]` (and `gen_normal`/`gen_important` for `::before`/`::after`)
     /// in cascade order without allocating. Also returns `(elem_rule_flags, inline_style, has_pres_hint)`
     /// collected in the same single pass over `attrs`.
@@ -1439,6 +1552,7 @@ impl<'a> Cascade<'a> {
         node: NodeId,
         ancestor_bloom: Option<[u64; 2]>,
         scope_hint: Option<NodeId>,
+        container_ctx: Option<&crate::container_queries::ContainerContext>,
         scratch: &mut StyleScratch<'a, '_>,
     ) -> (u8, Option<&'d str>, bool) where 'd: 'a {
         scratch.clear();
@@ -1450,44 +1564,50 @@ impl<'a> Cascade<'a> {
         let inv0 = !bloom[0];
         let inv1 = !bloom[1];
         let sheets = &self.sheets;
+        let shadows = &self.shadows;
+        // Shadow trees in the page: author rules then go through the scoped matcher
+        // (`:host`, `::slotted`, tree-of-trees isolation) instead of the bloom fast path.
+        let shadowed = !shadows.is_empty();
         let mut elem_flags = 0u8;
 
         let scan_range = |blooms: &[[u64; 2]], metas: &[RuleMeta], start: usize, end: usize, check_scope: Option<usize>, found: &mut [Vec<Applied>; 3], elem_flags: &mut u8| {
-            if has_bloom {
-                for i in start..end {
-                    let b = blooms[i];
-                    if ((b[0] & inv0) | (b[1] & inv1)) != 0 {
-                        continue;
+            for i in start..end {
+                let m = metas[i];
+                // Author rules in a page with shadow trees: the scoped matcher decides.
+                let scoped = shadowed && m.si != 0;
+                if !scoped {
+                    if has_bloom {
+                        let b = blooms[i];
+                        if ((b[0] & inv0) | (b[1] & inv1)) != 0 { continue; }
                     }
-                    let m = metas[i];
                     if let Some(sc) = check_scope {
                         if m.scope != usize::MAX && m.scope != sc { continue; }
-                    }
-                    if (m.flags & FLAG_TRIVIAL) != 0
-                        || css::matches_element_no_dom_index(dom, node, &sheets.get(m.si as usize).rules[m.ri as usize].selectors[m.xi as usize])
-                    {
-                        if m.bucket == 0 { *elem_flags |= m.flags; }
-                        found[m.bucket as usize].push(Applied { key: m.sort_key, gid: m.gid });
                     }
                 }
-            } else {
-                for i in start..end {
-                    let m = metas[i];
-                    if let Some(sc) = check_scope {
-                        if m.scope != usize::MAX && m.scope != sc { continue; }
-                    }
-                    if (m.flags & FLAG_TRIVIAL) != 0
+                if (m.flags & FLAG_CONTAINER) != 0 {
+                    let rule = &sheets.get(m.si as usize).rules[m.ri as usize];
+                    if !container_ctx.is_some_and(|ctx| rule.container_queries.iter().all(|q| ctx.evaluate(q))) { continue; }
+                }
+                let matched = if scoped {
+                    let rule_scope = if m.scope == usize::MAX { Dom::ROOT } else { m.scope };
+                    css::matches_element_in_scope(dom, shadows, rule_scope, node, &sheets.get(m.si as usize).rules[m.ri as usize].selectors[m.xi as usize])
+                } else {
+                    (m.flags & FLAG_TRIVIAL) != 0
                         || css::matches_element_no_dom_index(dom, node, &sheets.get(m.si as usize).rules[m.ri as usize].selectors[m.xi as usize])
-                    {
-                        if m.bucket == 0 { *elem_flags |= m.flags; }
-                        found[m.bucket as usize].push(Applied { key: m.sort_key, gid: m.gid });
-                    }
+                };
+                if matched {
+                    if m.bucket == 0 { *elem_flags |= m.flags; }
+                    found[m.bucket as usize].push(Applied { key: m.sort_key, gid: m.gid, layer: m.layer });
                 }
             }
         };
 
         let mut consider_slot = |map: &FlatBucketMap, slot: Option<(usize, usize, usize, usize)>, found: &mut [Vec<Applied>; 3], elem_flags: &mut u8| {
             let Some((start, unscoped_end, light_end, total_end)) = slot else { return };
+            if shadowed {
+                scan_range(&map.blooms, &map.metas, start, total_end, None, found, elem_flags);
+                return;
+            }
             if unscoped_end == total_end {
                 scan_range(&map.blooms, &map.metas, start, unscoped_end, None, found, elem_flags);
                 return;
@@ -1579,14 +1699,23 @@ impl<'a> Cascade<'a> {
             if f.len() == 2 {
                 let a = f[0];
                 let b = f[1];
-                match a.key.cmp(&b.key).then(a.gid.cmp(&b.gid)) {
+                match a.normal_order().cmp(&b.normal_order()) {
                     core::cmp::Ordering::Greater => { f[0] = b; f[1] = a; }
                     core::cmp::Ordering::Equal => { f.pop(); }
                     core::cmp::Ordering::Less => {}
                 }
             } else if f.len() > 2 {
-                f.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.gid.cmp(&b.gid)));
+                f.sort_unstable_by_key(Applied::normal_order);
                 f.dedup_by(|a, b| a.key == b.key && a.gid == b.gid);
+            }
+        }
+        // `!important` rules in their own order (layers reversed, user agent last).
+        {
+            let core = &mut *scratch.core;
+            core.imp.clear();
+            if (elem_flags & FLAG_IMPORTANT) != 0 {
+                core.imp.extend(core.found[0].iter().filter(|a| (index.rule_flags[a.gid as usize] & FLAG_IMPORTANT) != 0));
+                if core.imp.len() > 1 { core.imp.sort_unstable_by_key(Applied::important_order); }
             }
         }
 
@@ -1595,14 +1724,24 @@ impl<'a> Cascade<'a> {
             let f = &mut scratch.core.found[b];
             if f.is_empty() { continue; }
             if f.len() > 1 {
-                f.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.gid.cmp(&b.gid)));
+                f.sort_unstable_by_key(Applied::normal_order);
                 f.dedup_by(|a, b| a.key == b.key && a.gid == b.gid);
             }
             let gb = b - 1;
+            let mut any_important = false;
             for a in f.iter() {
                 let (si, ri) = index.rule_sheet_idx[a.gid as usize];
                 for d in &sheets.get(si as usize).rules[ri as usize].declarations {
-                    if d.important { scratch.gen_important[gb].push(d) } else { scratch.gen_normal[gb].push(d) }
+                    if d.important { any_important = true } else { scratch.gen_normal[gb].push(d) }
+                }
+            }
+            if any_important {
+                if f.len() > 1 { f.sort_unstable_by_key(Applied::important_order); }
+                for a in f.iter() {
+                    let (si, ri) = index.rule_sheet_idx[a.gid as usize];
+                    for d in &sheets.get(si as usize).rules[ri as usize].declarations {
+                        if d.important { scratch.gen_important[gb].push(d) }
+                    }
                 }
             }
         }
@@ -1659,9 +1798,21 @@ fn generated_block(normal: &[&Declaration], important: &[&Declaration], parent: 
 }
 
 pub fn compute(dom: &Dom, cascade: &Cascade, node: NodeId, parent: &Style, root_font: i32, viewport: (i32, i32)) -> Style {
+    compute_in_container(dom, cascade, node, parent, root_font, viewport, None)
+}
+
+pub fn compute_in_container(
+    dom: &Dom,
+    cascade: &Cascade,
+    node: NodeId,
+    parent: &Style,
+    root_font: i32,
+    viewport: (i32, i32),
+    container_ctx: Option<&crate::container_queries::ContainerContext>,
+) -> Style {
     let mut core = StyleScratchCore::default();
     let mut scratch = StyleScratch::new(&mut core);
-    compute_inner(dom, cascade, node, parent, root_font, viewport, zoom(), None, None, &mut scratch)
+    compute_inner(dom, cascade, node, parent, root_font, viewport, zoom(), None, None, container_ctx, &mut scratch)
 }
 
 #[inline]
@@ -1675,9 +1826,10 @@ pub(crate) fn compute_with_scratch<'a, 'd: 'a>(
     zoom_pct: u32,
     ancestor_bloom: [u64; 2],
     scope: NodeId,
+    container_ctx: Option<&crate::container_queries::ContainerContext>,
     scratch: &mut StyleScratch<'a, '_>,
 ) -> Style {
-    compute_inner(dom, cascade, node, parent, root_font, viewport, zoom_pct, Some(ancestor_bloom), Some(scope), scratch)
+    compute_inner(dom, cascade, node, parent, root_font, viewport, zoom_pct, Some(ancestor_bloom), Some(scope), container_ctx, scratch)
 }
 
 #[inline]
@@ -1733,11 +1885,12 @@ fn compute_inner<'a, 'd: 'a>(
     zoom_pct: u32,
     ancestor_bloom: Option<[u64; 2]>,
     scope_hint: Option<NodeId>,
+    container_ctx: Option<&crate::container_queries::ContainerContext>,
     scratch: &mut StyleScratch<'a, '_>,
 ) -> Style {
     let mut style = Style::inherit(parent);
     let Kind::Element { .. } = &dom.nodes[node].kind else { return style };
-    let (mut flags, inline_attr, has_pres_hint) = cascade.collect_declarations(dom, node, ancestor_bloom, scope_hint, scratch);
+    let (mut flags, inline_attr, has_pres_hint) = cascade.collect_declarations(dom, node, ancestor_bloom, scope_hint, container_ctx, scratch);
     let inline: Vec<Declaration> = match inline_attr {
         Some(s) => css::parse_declarations(s),
         None => Vec::new(),
@@ -1766,8 +1919,10 @@ fn compute_inner<'a, 'd: 'a>(
     let has_inline = !inline.is_empty();
 
     let StyleScratch { core, gen_normal, gen_important, .. } = scratch;
-    let StyleScratchCore { found, lower_buf, var_buf, key_buf, .. } = *core;
+    let StyleScratchCore { found, imp, lower_buf, var_buf, key_buf, .. } = *core;
     let matched = &found[0];
+    // `!important` rules in their own cascade order (reversed `@layer`s, user agent last).
+    let matched_imp = &imp[..];
 
     // Custom properties first (in exact cascade order: normal rules, normal inline,
     // !important rules, !important inline), then var() references in every other value.
@@ -1797,7 +1952,7 @@ fn compute_inner<'a, 'd: 'a>(
             }
         }
         if has_rule_imp {
-            for a in matched.iter() {
+            for a in matched_imp.iter() {
                 let gid = a.gid as usize;
                 if (index.rule_flags[gid] & (FLAG_CUSTOM_PROP | FLAG_IMPORTANT)) != (FLAG_CUSTOM_PROP | FLAG_IMPORTANT) { continue; }
                 let start = index.rule_decl_offsets[gid] as usize;
@@ -1852,7 +2007,7 @@ fn compute_inner<'a, 'd: 'a>(
             }
         }
         if has_rule_imp {
-            for a in matched.iter() {
+            for a in matched_imp.iter() {
                 let gid = a.gid as usize;
                 if (index.rule_flags[gid] & (FLAG_FONT_SIZE | FLAG_IMPORTANT)) != (FLAG_FONT_SIZE | FLAG_IMPORTANT) { continue; }
                 let start = index.rule_decl_offsets[gid] as usize;
@@ -1907,7 +2062,7 @@ fn compute_inner<'a, 'd: 'a>(
             }
         }
         if has_rule_imp {
-            for a in matched.iter() {
+            for a in matched_imp.iter() {
                 let gid = a.gid as usize;
                 if (index.rule_flags[gid] & FLAG_IMPORTANT) == 0 { continue; }
                 let start = index.rule_decl_offsets[gid] as usize;
@@ -1954,7 +2109,7 @@ fn compute_inner<'a, 'd: 'a>(
                 }
             }
             if has_rule_imp {
-                for a in matched.iter().rev() {
+                for a in matched_imp.iter().rev() {
                     let gid = a.gid as usize;
                     if (index.rule_flags[gid] & FLAG_IMPORTANT) == 0 { continue; }
                     let (si, ri) = index.rule_sheet_idx[gid];
@@ -2014,7 +2169,7 @@ fn compute_inner<'a, 'd: 'a>(
             // Both sit below !important declarations.
             let mut dummy = false;
             if has_rule_imp {
-                for a in matched.iter() {
+                for a in matched_imp.iter() {
                     let gid = a.gid as usize;
                     if (index.rule_flags[gid] & FLAG_IMPORTANT) == 0 { continue; }
                     let start = index.rule_decl_offsets[gid] as usize;
@@ -2732,23 +2887,32 @@ fn parse_decl(d: &Declaration, lower_buf: &mut String) -> ParsedDecl {
         "clear" => ParsedDecl::Clear(match lv { "left" | "inline-start" => 1, "right" | "inline-end" => 2, "both" => 3, _ => 0 }),
         "overflow" | "overflow-x" | "overflow-y" => ParsedDecl::OverflowClip(lv.split_ascii_whitespace().any(|w| matches!(w, "hidden" | "auto" | "scroll" | "clip"))),
         "float" => ParsedDecl::Float(match lv { "left" => Float::Left, "right" => Float::Right, _ => Float::None }),
-        "flex-direction" => ParsedDecl::FlexColumn(lv.starts_with("column")),
-        "flex-wrap" => ParsedDecl::FlexWrap(lv == "wrap" || lv == "wrap-reverse"),
-        "flex-flow" => ParsedDecl::FlexFlow { column: lv.contains("column"), wrap: lv.contains("wrap") && !lv.contains("nowrap") },
+        "flex-direction" => ParsedDecl::FlexDirection { column: lv.starts_with("column"), reverse: lv.ends_with("-reverse") },
+        "flex-wrap" => ParsedDecl::FlexWrap { wrap: lv == "wrap" || lv == "wrap-reverse", reverse: lv == "wrap-reverse" },
+        "flex-flow" => ParsedDecl::FlexFlow {
+            column: lv.contains("column"),
+            reverse: lv.contains("-reverse"),
+            wrap: lv.contains("wrap") && !lv.contains("nowrap"),
+            wrap_reverse: lv.contains("wrap-reverse"),
+        },
         "flex" => match lv {
-            "none" | "initial" => ParsedDecl::Flex { grow: 0, basis: RawLen::AUTO },
-            "auto" => ParsedDecl::Flex { grow: 100, basis: RawLen::AUTO },
+            "none" | "initial" => ParsedDecl::Flex { grow: 0, shrink: 100, basis: RawLen::AUTO },
+            "auto" => ParsedDecl::Flex { grow: 100, shrink: 100, basis: RawLen::AUTO },
             _ if lv.contains('(') => ParsedDecl::Raw,
             _ => {
+                // `<grow> [<shrink>] [<basis>]`; `flex: 1` means a zero basis.
                 let mut iter = lv.split_ascii_whitespace();
                 let grow = iter.next().and_then(css::parse_number).unwrap_or(0);
+                let mut shrink = 100;
                 let mut basis = RawLen::ZERO_PX;
-                for w in iter {
-                    if css::parse_number(w).is_none() {
-                        if let Some(l) = parse_raw_len(w) { basis = l; }
-                    }
+                if let Some(second) = iter.next() {
+                    if let Some(sh) = css::parse_number(second) { shrink = sh; }
+                    else if let Some(l) = parse_raw_len(second) { basis = l; }
                 }
-                ParsedDecl::Flex { grow, basis }
+                if let Some(third) = iter.next() {
+                    if let Some(l) = parse_raw_len(third) { basis = l; }
+                }
+                ParsedDecl::Flex { grow, shrink, basis }
             }
         },
         "flex-basis" => single_len(SingleLenTarget::FlexBasis),
@@ -2771,7 +2935,13 @@ fn parse_decl(d: &Declaration, lower_buf: &mut String) -> ParsedDecl {
             "space-evenly" => Justify::SpaceEvenly,
             _ => Justify::Start,
         }),
-        "align-items" => ParsedDecl::AlignCenter(lv == "center"),
+        "align-items" => ParsedDecl::AlignItems(match lv {
+            "flex-start" | "start" => crate::flexbox_layout::AlignItems::FlexStart,
+            "flex-end" | "end" => crate::flexbox_layout::AlignItems::FlexEnd,
+            "center" => crate::flexbox_layout::AlignItems::Center,
+            "baseline" => crate::flexbox_layout::AlignItems::Baseline,
+            _ => crate::flexbox_layout::AlignItems::Stretch,
+        }),
         "gap" | "column-gap" | "grid-gap" | "grid-column-gap" => {
             if v.contains('(') { return ParsedDecl::Raw; }
             let set_row = matches!(name, "gap" | "grid-gap");
@@ -2822,7 +2992,11 @@ fn parse_decl(d: &Declaration, lower_buf: &mut String) -> ParsedDecl {
         | "animation-iteration-count" | "animation-direction" | "animation-timing-function" | "animation-fill-mode"
         | "transition" | "transition-property" | "transition-duration" | "transition-delay" | "transition-timing-function"
         | "grid-template-columns" | "grid-template" | "grid-template-areas"
-        | "grid-area" | "grid-column" | "grid-column-start" | "grid-column-end" => ParsedDecl::Raw,
+        | "grid-area" | "grid-column" | "grid-column-start" | "grid-column-end"
+        | "grid-template-rows" | "grid-auto-rows" | "grid-auto-columns" | "grid-auto-flow"
+        | "grid-row" | "grid-row-start" | "grid-row-end"
+        | "flex-shrink" | "order" | "align-self" | "align-content"
+        | "container-type" | "container-name" | "container" => ParsedDecl::Raw,
         _ => ParsedDecl::Noop,
     }
 }
@@ -3061,17 +3235,26 @@ fn apply_parsed(
         ParsedDecl::Clear(c) => s.clear = c,
         ParsedDecl::OverflowClip(c) => s.overflow_clip = c,
         ParsedDecl::Float(f) => s.float = f,
-        ParsedDecl::FlexColumn(c) => s.flex_column = c,
-        ParsedDecl::FlexWrap(w) => s.flex_wrap = w,
-        ParsedDecl::FlexFlow { column, wrap } => { s.flex_column = column; s.flex_wrap = wrap; }
+        ParsedDecl::FlexDirection { column, reverse } => { s.flex_column = column; s.flex_reverse = reverse; }
+        ParsedDecl::FlexWrap { wrap, reverse } => { s.flex_wrap = wrap; s.flex_wrap_reverse = reverse; }
+        ParsedDecl::FlexFlow { column, reverse, wrap, wrap_reverse } => {
+            s.flex_column = column;
+            s.flex_reverse = reverse;
+            s.flex_wrap = wrap;
+            s.flex_wrap_reverse = wrap_reverse;
+        }
         ParsedDecl::FlexGrow(g) => s.flex_grow = g,
-        ParsedDecl::Flex { grow, basis } => {
+        ParsedDecl::Flex { grow, shrink, basis } => {
             s.flex_grow = grow;
+            s.flex_shrink = shrink;
             s.flex_basis = resolve_raw_len(basis, s.font_size, ctx);
         }
         ParsedDecl::BorderCollapse(c) => s.border_collapse = c,
         ParsedDecl::Justify(j) => s.justify = j,
-        ParsedDecl::AlignCenter(a) => s.align_center = a,
+        ParsedDecl::AlignItems(a) => {
+            s.align_center = a == crate::flexbox_layout::AlignItems::Center;
+            s.align_items = a;
+        }
         ParsedDecl::Gap { set_row, row, col } => {
             let fs = s.font_size;
             if col.unit != LenUnit::Auto {
@@ -4038,20 +4221,36 @@ fn apply_name_val(s: &mut Style, name: &str, v: &str, ctx: &Ctx, font_only: bool
         "clear" => s.clear = match lv { "left" | "inline-start" => 1, "right" | "inline-end" => 2, "both" => 3, _ => 0 },
         "overflow" | "overflow-x" | "overflow-y" => s.overflow_clip = lv.split_ascii_whitespace().any(|w| matches!(w, "hidden" | "auto" | "scroll" | "clip")),
         "float" => s.float = match lv { "left" => Float::Left, "right" => Float::Right, _ => Float::None },
-        "flex-direction" => s.flex_column = lv.starts_with("column"),
-        "flex-wrap" => s.flex_wrap = lv == "wrap" || lv == "wrap-reverse",
-        "flex-flow" => { s.flex_column = lv.contains("column"); s.flex_wrap = lv.contains("wrap") && !lv.contains("nowrap"); }
+        "flex-direction" => {
+            s.flex_column = lv.starts_with("column");
+            s.flex_reverse = lv.ends_with("-reverse");
+        }
+        "flex-wrap" => {
+            s.flex_wrap = lv == "wrap" || lv == "wrap-reverse";
+            s.flex_wrap_reverse = lv == "wrap-reverse";
+        }
+        "flex-flow" => {
+            s.flex_column = lv.contains("column");
+            s.flex_reverse = lv.contains("-reverse");
+            s.flex_wrap = lv.contains("wrap") && !lv.contains("nowrap");
+            s.flex_wrap_reverse = lv.contains("wrap-reverse");
+        }
         "flex" => {
             match lv {
-                "none" | "initial" => { s.flex_grow = 0; s.flex_basis = Len::Auto; }
-                "auto" => { s.flex_grow = 100; s.flex_basis = Len::Auto; }
+                "none" | "initial" => { s.flex_grow = 0; s.flex_shrink = 100; s.flex_basis = Len::Auto; }
+                "auto" => { s.flex_grow = 100; s.flex_shrink = 100; s.flex_basis = Len::Auto; }
                 _ => {
                     let ws = words(lv);
                     s.flex_grow = ws.first().and_then(|w| css::parse_number(w)).unwrap_or(0);
-                    // `flex: 1` means a zero basis; a length among the values is the basis.
+                    // `flex: 1` means a zero basis; `<grow> <shrink> <basis>` supported.
+                    s.flex_shrink = 100;
                     s.flex_basis = Len::Px(0);
-                    for w in ws.iter().skip(1) {
-                        if css::parse_number(w).is_none() { if let Some(l) = parse_len(w, s, ctx) { s.flex_basis = l; } }
+                    if let Some(second) = ws.get(1) {
+                        if let Some(sh) = css::parse_number(second) { s.flex_shrink = sh; }
+                        else if let Some(l) = parse_len(second, s, ctx) { s.flex_basis = l; }
+                    }
+                    if let Some(third) = ws.get(2) {
+                        if let Some(l) = parse_len(third, s, ctx) { s.flex_basis = l; }
                     }
                 }
             }
@@ -4060,11 +4259,42 @@ fn apply_name_val(s: &mut Style, name: &str, v: &str, ctx: &Ctx, font_only: bool
         "border-collapse" => s.border_collapse = lv == "collapse",
         "border-spacing" => if let Some(Len::Px(p)) = words(v).first().and_then(|w| parse_len(w, s, ctx)) { s.border_spacing = Some(p) },
         "flex-grow" => s.flex_grow = css::parse_number(lv).unwrap_or(0),
+        "flex-shrink" => s.flex_shrink = css::parse_number(lv).unwrap_or(100),
+        "order" => if let Ok(ord) = lv.trim().parse::<i32>() { s.flex_order = ord; },
         "justify-content" => s.justify = match lv {
             "center" => Justify::Center, "flex-end" | "end" | "right" => Justify::End, "space-between" => Justify::SpaceBetween,
             "space-around" => Justify::SpaceAround, "space-evenly" => Justify::SpaceEvenly, _ => Justify::Start,
         },
-        "align-items" => s.align_center = lv == "center",
+        "align-items" => {
+            s.align_center = lv == "center";
+            s.align_items = match lv {
+                "flex-start" | "start" => crate::flexbox_layout::AlignItems::FlexStart,
+                "flex-end" | "end" => crate::flexbox_layout::AlignItems::FlexEnd,
+                "center" => crate::flexbox_layout::AlignItems::Center,
+                "baseline" => crate::flexbox_layout::AlignItems::Baseline,
+                _ => crate::flexbox_layout::AlignItems::Stretch,
+            };
+        }
+        "align-self" => {
+            s.align_self = match lv {
+                "flex-start" | "start" => crate::flexbox_layout::AlignSelf::FlexStart,
+                "flex-end" | "end" => crate::flexbox_layout::AlignSelf::FlexEnd,
+                "center" => crate::flexbox_layout::AlignSelf::Center,
+                "baseline" => crate::flexbox_layout::AlignSelf::Baseline,
+                "stretch" => crate::flexbox_layout::AlignSelf::Stretch,
+                _ => crate::flexbox_layout::AlignSelf::Auto,
+            };
+        }
+        "align-content" => {
+            s.align_content = match lv {
+                "flex-start" | "start" => crate::flexbox_layout::AlignContent::FlexStart,
+                "flex-end" | "end" => crate::flexbox_layout::AlignContent::FlexEnd,
+                "center" => crate::flexbox_layout::AlignContent::Center,
+                "space-between" => crate::flexbox_layout::AlignContent::SpaceBetween,
+                "space-around" => crate::flexbox_layout::AlignContent::SpaceAround,
+                _ => crate::flexbox_layout::AlignContent::Stretch,
+            };
+        }
         "gap" | "column-gap" | "grid-gap" | "grid-column-gap" => {
             let w = words(v);
             if let Some(Len::Px(p)) = w.last().and_then(|w| parse_len(w, s, ctx)) { s.gap = p }
@@ -4217,25 +4447,68 @@ fn apply_name_val(s: &mut Style, name: &str, v: &str, ctx: &Ctx, font_only: bool
         }
         "row-gap" | "grid-row-gap" => if let Some(Len::Px(p)) = parse_len(v, s, ctx) { s.row_gap = p },
         "grid-template-columns" => { let (t, a) = grid_tracks(v, s, ctx); s.grid_columns = t; s.grid_auto = a; }
-        "grid-template" => if let Some((_, cols)) = v.split_once('/') { let (t, a) = grid_tracks(cols, s, ctx); s.grid_columns = t; s.grid_auto = a; },
+        "grid-template-rows" => { let (t, _) = grid_tracks(v, s, ctx); s.grid_rows = t; }
+        "grid-template" => if let Some((rows, cols)) = v.split_once('/') {
+            let (rt, _) = grid_tracks(rows, s, ctx); s.grid_rows = rt;
+            let (t, a) = grid_tracks(cols, s, ctx); s.grid_columns = t; s.grid_auto = a;
+        },
+        "grid-auto-rows" => { let (t, _) = grid_tracks(v, s, ctx); s.grid_auto_rows = t.into_iter().next().unwrap_or(Track::Auto); }
+        "grid-auto-columns" => { let (t, _) = grid_tracks(v, s, ctx); s.grid_auto_columns = t.into_iter().next().unwrap_or(Track::Auto); }
+        "grid-auto-flow" => {
+            s.grid_auto_flow = match (lv.contains("column"), lv.contains("dense")) {
+                (false, false) => crate::grid::AutoFlow::Row,
+                (true, false) => crate::grid::AutoFlow::Column,
+                (false, true) => crate::grid::AutoFlow::RowDense,
+                (true, true) => crate::grid::AutoFlow::ColumnDense,
+            };
+        }
         "grid-template-areas" => s.grid_areas = grid_areas(v),
         "grid-area" if !v.contains('/') && !v.trim().is_empty() && !v.trim().starts_with(|c: char| c.is_ascii_digit() || c == '-') && !v.trim().starts_with("span ") => {
             // A named area of the container's `grid-template-areas`.
             s.grid_area = (lv != "auto").then(|| String::from(v.trim()));
             s.grid_column = GridPlace::default();
+            s.grid_row = GridPlace::default();
         }
-        "grid-column" | "grid-area" => {
+        "grid-column" | "grid-row" | "grid-area" => {
             if name == "grid-area" { s.grid_area = None; }
-            // grid-area is row-start / column-start / row-end / column-end.
             let parts: Vec<&str> = v.split('/').map(str::trim).collect();
-            let (a, b) = if name == "grid-area" { (parts.get(1).copied().unwrap_or(""), parts.get(3).copied().unwrap_or("")) } else { (parts[0], parts.get(1).copied().unwrap_or("")) };
-            let mut g = GridPlace::default();
-            grid_line(a, &mut g, true);
-            grid_line(b, &mut g, false);
-            s.grid_column = g;
+            if name == "grid-row" {
+                let mut r = GridPlace::default();
+                grid_line(parts[0], &mut r, true);
+                grid_line(parts.get(1).copied().unwrap_or(""), &mut r, false);
+                s.grid_row = r;
+            } else if name == "grid-area" {
+                let mut r = GridPlace::default();
+                grid_line(parts[0], &mut r, true);
+                grid_line(parts.get(2).copied().unwrap_or(""), &mut r, false);
+                s.grid_row = r;
+                let mut g = GridPlace::default();
+                grid_line(parts.get(1).copied().unwrap_or(""), &mut g, true);
+                grid_line(parts.get(3).copied().unwrap_or(""), &mut g, false);
+                s.grid_column = g;
+            } else {
+                let mut g = GridPlace::default();
+                grid_line(parts[0], &mut g, true);
+                grid_line(parts.get(1).copied().unwrap_or(""), &mut g, false);
+                s.grid_column = g;
+            }
         }
         "grid-column-start" => grid_line(lv, &mut s.grid_column, true),
         "grid-column-end" => grid_line(lv, &mut s.grid_column, false),
+        "grid-row-start" => grid_line(lv, &mut s.grid_row, true),
+        "grid-row-end" => grid_line(lv, &mut s.grid_row, false),
+        "container-type" => {
+            if let Some(ct) = crate::container_queries::ContainerType::parse(lv) { s.container_type = ct; }
+        }
+        "container-name" => s.container_names = crate::container_queries::parse_container_names(v),
+        "container" => {
+            if let Some((names, ctype)) = v.split_once('/') {
+                s.container_names = crate::container_queries::parse_container_names(names);
+                if let Some(ct) = crate::container_queries::ContainerType::parse(ctype) { s.container_type = ct; }
+            } else {
+                s.container_names = crate::container_queries::parse_container_names(v);
+            }
+        }
         "box-sizing" => s.box_sizing_border = lv == "border-box",
         "letter-spacing" => s.letter_spacing = match len(s) { Some(Len::Px(p)) => p, _ => 0 },
         "vertical-align" => s.vertical_super = match lv { "super" | "text-top" => 1, "sub" | "text-bottom" => -1, _ => 0 },

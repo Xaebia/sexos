@@ -8,8 +8,8 @@ use crate::noir::{
     ROSE_BG, ROSE_BORDER, SKY, SKY_BG, SKY_BORDER, TEXT, WELL,
 };
 use crate::rng::HwRng;
-use crate::settings::{self, Settings};
-use crate::store::{self, DirSink, DirSource, DirStore};
+use crate::settings::{self, RemoteDest, Settings};
+use crate::store::{self, DirSink, DirSource, DirStore, RepoBackend};
 use aftercare_core::{
     Error, ForgetPlan, Id, InitOptions, KdfParams, Node, NodeKind, Observer, Progress,
     PruneOptions, Repository, Snapshot, Timestamp,
@@ -24,8 +24,8 @@ const ENTER: u8 = 0x1C;
 const BACKSPACE: u8 = 0x0E;
 const ROWS: usize = 16;
 
-/// Argon2id cost for repositories this app creates: 24 MiB, 2 passes, 1 lane.
-pub const KDF: KdfParams = KdfParams { m_cost_kib: 24 * 1024, t_cost: 2, p_cost: 1 };
+/// Argon2id cost for repositories this app creates: 64 MiB, 3 passes, 1 lane (RFC 9106 / MW5 Rule 4).
+pub const KDF: KdfParams = KdfParams { m_cost_kib: 64 * 1024, t_cost: 3, p_cost: 1 };
 
 fn rec(line: &str) {
     sex_std::record(line);
@@ -67,6 +67,8 @@ enum Prompt {
     Keep,
     Schedule,
     NewFolder,
+    RemoteDestUrl,
+    RemoteDestSecret(String),
     ConfirmForget(ForgetPlan),
     ConfirmDelete(Id),
 }
@@ -80,12 +82,20 @@ impl Prompt {
             Prompt::Keep => "keep",
             Prompt::Schedule => "schedule",
             Prompt::NewFolder => "new-folder",
+            Prompt::RemoteDestUrl => "remote-dest-url",
+            Prompt::RemoteDestSecret(_) => "remote-dest-secret",
             Prompt::ConfirmForget(_) => "confirm-forget",
             Prompt::ConfirmDelete(_) => "confirm-delete",
         }
     }
     fn secret(&self) -> bool {
-        matches!(self, Prompt::Unlock | Prompt::NewPassword | Prompt::ConfirmPassword(_))
+        matches!(
+            self,
+            Prompt::Unlock
+                | Prompt::NewPassword
+                | Prompt::ConfirmPassword(_)
+                | Prompt::RemoteDestSecret(_)
+        )
     }
     fn takes_text(&self) -> bool {
         !matches!(self, Prompt::ConfirmForget(_) | Prompt::ConfirmDelete(_))
@@ -98,6 +108,8 @@ impl Prompt {
             Prompt::Keep => "Keep (last= hourly= daily= weekly= monthly= yearly=)".into(),
             Prompt::Schedule => "Daily backup at HH:MM UTC, or off".into(),
             Prompt::NewFolder => "New folder name".into(),
+            Prompt::RemoteDestUrl => "Zima destination (sftp://user@host[:port]/path or dav(s)://user@host/path)".into(),
+            Prompt::RemoteDestSecret(_) => "Remote Zima password (stored only in Leeloo Keychain; empty if none)".into(),
             Prompt::ConfirmForget(p) => format!(
                 "Forget {} snapshot(s), keep {}, then prune unused data? Enter: yes, Esc: no",
                 p.remove.len(),
@@ -130,6 +142,7 @@ enum HitAction {
     ChooseUp,
     ChooseNewFolder,
     ChooseAskFiles,
+    ChooseRemote,
     BrowseUp,
     RestoreHere,
     RestoreToOther,
@@ -302,7 +315,7 @@ struct App {
     settings: Settings,
     /// Folders this run was given (`@/...`).
     granted: Vec<String>,
-    repo: Option<Repository<DirStore>>,
+    repo: Option<Repository<RepoBackend>>,
     rng: Option<HwRng>,
     screen: Screen,
     prompt: Option<(Prompt, String)>,
@@ -491,7 +504,7 @@ impl App {
                 }
                 let ub_lbl = if self.repo.is_some() {
                     "Unlocked"
-                } else if self.settings.destination.as_deref().is_some_and(DirStore::exists) {
+                } else if self.settings.destination.as_deref().is_some_and(RepoBackend::exists_for) {
                     "Unlock (U)"
                 } else {
                     "Create Repo (U)"
@@ -561,7 +574,7 @@ impl App {
                         hy + 114,
                         hw - 32,
                         11,
-                        &format!("Logical: {} · Argon2id 24 MiB", settings::bytes(total_logical)),
+                        &format!("Logical: {} · Argon2id 64 MiB", settings::bytes(total_logical)),
                         DIM,
                     );
                     if let Some((id, snap)) = self.snaps.last() {
@@ -672,6 +685,8 @@ impl App {
                 btn!(34, by, 96, 26, "Up (Bksp)", ButtonStyle::Normal, HitAction::ChooseUp);
                 if c.at.is_some() {
                     btn!(138, by, 122, 26, "New Folder (N)", ButtonStyle::Normal, HitAction::ChooseNewFolder);
+                } else if matches!(c.purpose, Purpose::Destination) {
+                    btn!(138, by, 134, 26, "Zima Remote (Z)", ButtonStyle::Normal, HitAction::ChooseRemote);
                 }
                 btn!(iw - 230, by, 110, 26, "Ask Files (P)", ButtonStyle::Normal, HitAction::ChooseAskFiles);
                 btn!(iw - 112, by, 80, 26, "Back", ButtonStyle::Subtle, HitAction::Home);
@@ -922,6 +937,15 @@ impl App {
 
     // ---- repository ---------------------------------------------------------------
 
+    fn open_backend(&mut self, dest: &str) -> Result<RepoBackend, Error> {
+        if let Some(remote) = RemoteDest::parse(dest) {
+            let secret = store::load_remote_secret(dest);
+            store::remote_net::open_remote_backend(self.window, &remote, secret, self.rng.as_mut())
+        } else {
+            Ok(RepoBackend::Local(DirStore::new(dest)))
+        }
+    }
+
     fn unlock(&mut self) {
         let Some(dest) = self.settings.destination.clone() else {
             self.status = "Choose a destination first (D).".into();
@@ -931,20 +955,57 @@ impl App {
             self.status = "The repository is already unlocked.".into();
             return;
         }
-        if DirStore::exists(&dest) {
-            self.prompt = Some((Prompt::Unlock, String::new()));
-        } else if self.rng.is_none() {
-            self.status = "This computer has no hardware random generator: Aftercare can't make keys here.".into();
-        } else {
+        let is_remote = RemoteDest::is_remote(&dest);
+        if !is_remote && !DirStore::exists(&dest) {
+            if self.rng.is_none() {
+                self.status = "This computer has no hardware random generator: Aftercare can't make keys here.".into();
+                return;
+            }
             if let Err(e) = std::fs::metadata(&dest) {
                 self.status = format!("Can't use {dest}: {e}");
                 return;
             }
             self.prompt = Some((Prompt::NewPassword, String::new()));
+            return;
+        }
+        let mut backend = match self.open_backend(&dest) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("Can't reach {dest}: {e}");
+                return;
+            }
+        };
+        if backend.exists() {
+            if let Some(mut saved_pw) = store::load_repo_passphrase(&dest) {
+                render_busy_modal(&mut self.painter, self.window, "Decrypting", "Unlocking Encrypted Repository (Keychain)", &dest);
+                let t = Instant::now();
+                let opened = Repository::open(backend, &saved_pw);
+                leeloo_keychain::wipe(&mut saved_pw);
+                match opened {
+                    Ok(repo) => {
+                        rec(&format!("[aftercare.unlock] result=ok keychain=1 ms={}", t.elapsed().as_millis()));
+                        self.status = "Unlocked from Leeloo Keychain.".into();
+                        self.opened(repo);
+                        return;
+                    }
+                    Err(Error::WrongPassword) => {
+                        self.status = "Saved Keychain passphrase did not match; enter password.".into();
+                    }
+                    Err(e) => {
+                        self.status = format!("Can't open the repository: {e}");
+                        return;
+                    }
+                }
+            }
+            self.prompt = Some((Prompt::Unlock, String::new()));
+        } else if self.rng.is_none() {
+            self.status = "This computer has no hardware random generator: Aftercare can't make keys here.".into();
+        } else {
+            self.prompt = Some((Prompt::NewPassword, String::new()));
         }
     }
 
-    fn opened(&mut self, repo: Repository<DirStore>) {
+    fn opened(&mut self, repo: Repository<RepoBackend>) {
         let mut repo = repo;
         repo.set_host("sexos");
         self.repo = Some(repo);
@@ -963,24 +1024,40 @@ impl App {
         }
     }
 
-    fn submit(&mut self, prompt: Prompt, text: String) {
+    fn submit(&mut self, prompt: Prompt, mut text: String) {
         match prompt {
             Prompt::Unlock => {
                 let dest = self.settings.destination.clone().unwrap_or_default();
+                let backend = match self.open_backend(&dest) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
+                        self.status = format!("Can't reach {dest}: {e}");
+                        return;
+                    }
+                };
                 render_busy_modal(&mut self.painter, self.window, "Decrypting", "Unlocking Encrypted Repository", &dest);
                 let t = Instant::now();
-                match Repository::open(DirStore::new(&dest), text.as_bytes()) {
+                let res = Repository::open(backend, text.as_bytes());
+                match res {
                     Ok(repo) => {
+                        let kc_err = store::save_repo_passphrase(&dest, &text).err();
+                        unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
                         rec(&format!("[aftercare.unlock] result=ok ms={}", t.elapsed().as_millis()));
-                        self.status = "Unlocked.".into();
+                        self.status = match kc_err {
+                            None => "Unlocked (passphrase saved in Leeloo Keychain).".into(),
+                            Some(e) => format!("Unlocked (warning: Leeloo Keychain save failed: {e})."),
+                        };
                         self.opened(repo);
                     }
                     Err(Error::WrongPassword) => {
+                        unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
                         rec(&format!("[aftercare.unlock] result=wrong-password ms={}", t.elapsed().as_millis()));
                         self.status = "Wrong password. Try again, or Esc.".into();
                         self.prompt = Some((Prompt::Unlock, String::new()));
                     }
                     Err(e) => {
+                        unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
                         rec(&format!("[aftercare.unlock] result=error error={e}"));
                         self.status = format!("Can't open the repository: {e}");
                     }
@@ -994,30 +1071,88 @@ impl App {
                     self.prompt = Some((Prompt::ConfirmPassword(text), String::new()));
                 }
             }
-            Prompt::ConfirmPassword(first) => {
+            Prompt::ConfirmPassword(mut first) => {
                 if first != text {
+                    unsafe {
+                        leeloo_keychain::wipe(first.as_bytes_mut());
+                        leeloo_keychain::wipe(text.as_bytes_mut());
+                    }
                     self.status = "The passwords differ. Choose one again.".into();
                     self.prompt = Some((Prompt::NewPassword, String::new()));
                     return;
                 }
+                unsafe { leeloo_keychain::wipe(first.as_bytes_mut()) };
                 let dest = self.settings.destination.clone().unwrap_or_default();
-                let Some(rng) = self.rng.as_mut() else { return };
+                let backend = match self.open_backend(&dest) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
+                        self.status = format!("Can't reach {dest}: {e}");
+                        return;
+                    }
+                };
+                let Some(rng) = self.rng.as_mut() else {
+                    unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
+                    return;
+                };
                 render_busy_modal(&mut self.painter, self.window, "Initializing", "Creating Encrypted Repository", &dest);
                 let t = Instant::now();
                 let opts = InitOptions { kdf: KDF, ..Default::default() };
-                match Repository::init(DirStore::new(&dest), text.as_bytes(), rng, &opts) {
+                let res = Repository::init(backend, text.as_bytes(), rng, &opts);
+                match res {
                     Ok(repo) => {
+                        let kc_err = store::save_repo_passphrase(&dest, &text).err();
+                        unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
                         rec(&format!(
                             "[aftercare.repo.init] path={dest} kdf_kib={} kdf_passes={} ms={}",
                             KDF.m_cost_kib,
                             KDF.t_cost,
                             t.elapsed().as_millis()
                         ));
-                        self.status = format!("Created a repository in {dest}. Keep the password safe: without it the backups can't be read.");
+                        self.status = match kc_err {
+                            None => format!("Created encrypted repository in {dest} (key stored in Leeloo Keychain)."),
+                            Some(e) => format!("Created encrypted repository in {dest} (warning: Leeloo Keychain save failed: {e})."),
+                        };
                         self.opened(repo);
                     }
-                    Err(e) => self.status = format!("Can't create the repository: {e}"),
+                    Err(e) => {
+                        unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
+                        self.status = format!("Can't create the repository: {e}");
+                    }
                 }
+            }
+            Prompt::RemoteDestUrl => {
+                if RemoteDest::parse(text.trim()).is_none() {
+                    self.status = "Invalid URL (use sftp://user@host[:port]/path or dav(s)://user@host/path without embedded password).".into();
+                    self.prompt = Some((Prompt::RemoteDestUrl, text));
+                    return;
+                }
+                self.prompt = Some((Prompt::RemoteDestSecret(text.trim().to_string()), String::new()));
+            }
+            Prompt::RemoteDestSecret(url) => {
+                let has_secret = !text.is_empty();
+                let mut kc_err = None;
+                if has_secret {
+                    kc_err = store::save_remote_secret(&url, &text).err();
+                    unsafe { leeloo_keychain::wipe(text.as_bytes_mut()) };
+                }
+                if let Some(e) = kc_err {
+                    self.status = format!("Failed to save credentials in Leeloo Keychain: {e}");
+                    self.prompt = Some((Prompt::RemoteDestSecret(url), String::new()));
+                    return;
+                }
+                if self.settings.destination.as_deref() != Some(&url) {
+                    self.repo = None;
+                    self.snaps.clear();
+                }
+                self.settings.destination = Some(url.clone());
+                self.save();
+                self.go(Screen::Home);
+                self.status = if has_secret {
+                    format!("Remote destination {url} saved (credentials in Leeloo Keychain). U unlocks or creates.")
+                } else {
+                    format!("Remote destination {url} saved (anonymous/key auth). U unlocks or creates.")
+                };
             }
             Prompt::Keep => match settings::parse_keep(&text) {
                 Ok(p) => {
@@ -1415,6 +1550,7 @@ impl App {
             }
             HitAction::ChooseNewFolder => self.prompt = Some((Prompt::NewFolder, String::new())),
             HitAction::ChooseAskFiles => self.pick_with_files(),
+            HitAction::ChooseRemote => self.prompt = Some((Prompt::RemoteDestUrl, String::new())),
             HitAction::BrowseUp => {
                 if let Screen::Browse(i, path, _) = &self.screen {
                     let (i, path) = (*i, path.clone());
@@ -1585,6 +1721,9 @@ impl App {
                         None => {}
                     },
                     (_, Some(b'n')) if at.is_some() => self.prompt = Some((Prompt::NewFolder, String::new())),
+                    (_, Some(b'z')) if at.is_none() && matches!(purpose, Purpose::Destination) => {
+                        self.prompt = Some((Prompt::RemoteDestUrl, String::new()));
+                    }
                     (_, Some(b'p')) => self.pick_with_files(),
                     _ => {}
                 }
@@ -1688,10 +1827,10 @@ pub fn main() {
         hovered: None,
     };
     if app.granted.is_empty() {
-        app.status = "Give Aftercare folders on launch (e.g. run aftercare @/home/ann @/media/USB) or Ask Files when choosing.".into();
+        app.status = "Give Aftercare folders on launch (e.g. run aftercare @/home/ann @/mnt/backup) or Ask Files when choosing.".into();
     } else if let Some(d) = app.settings.destination.clone() {
-        if DirStore::exists(&d) {
-            app.status = format!("{d} holds a repository: U unlocks it.");
+        if RepoBackend::exists_for(&d) || RemoteDest::is_remote(&d) {
+            app.status = format!("{d} configured: U unlocks (or checks Leeloo Keychain).");
         }
     }
     app.draw();

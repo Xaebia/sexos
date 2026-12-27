@@ -36,6 +36,7 @@ pub const RECOVER_BUDGET_PCT: u32 = 55;
 pub enum RefreshTarget {
     Hz60 = 60,
     Hz120 = 120,
+    Hz144 = 144,
     Hz165 = 165,
     Hz240 = 240,
     Hz360 = 360,
@@ -43,9 +44,10 @@ pub enum RefreshTarget {
 
 impl RefreshTarget {
     /// All supported refresh targets in ascending order.
-    pub const ALL: [RefreshTarget; 5] = [
+    pub const ALL: [RefreshTarget; 6] = [
         RefreshTarget::Hz60,
         RefreshTarget::Hz120,
+        RefreshTarget::Hz144,
         RefreshTarget::Hz165,
         RefreshTarget::Hz240,
         RefreshTarget::Hz360,
@@ -82,6 +84,7 @@ impl RefreshTarget {
         match hz {
             60 => Some(Self::Hz60),
             120 => Some(Self::Hz120),
+            144 => Some(Self::Hz144),
             165 => Some(Self::Hz165),
             240 => Some(Self::Hz240),
             360 => Some(Self::Hz360),
@@ -94,8 +97,10 @@ impl RefreshTarget {
     pub const fn from_hz_nearest(hz: u32) -> Self {
         if hz < 90 {
             Self::Hz60
-        } else if hz < 143 {
+        } else if hz < 132 {
             Self::Hz120
+        } else if hz < 155 {
+            Self::Hz144
         } else if hz < 203 {
             Self::Hz165
         } else if hz < 300 {
@@ -541,6 +546,7 @@ mod tests {
     fn refresh_target_budgets_and_thresholds() {
         assert_eq!(RefreshTarget::Hz60.budget_us(), 16_667);
         assert_eq!(RefreshTarget::Hz120.budget_us(), 8_333);
+        assert_eq!(RefreshTarget::Hz144.budget_us(), 6_944);
         assert_eq!(RefreshTarget::Hz165.budget_us(), 6_061);
         assert_eq!(RefreshTarget::Hz240.budget_us(), 4_167);
         assert_eq!(RefreshTarget::Hz360.budget_us(), 2_778);
@@ -555,8 +561,9 @@ mod tests {
         }
 
         assert_eq!(RefreshTarget::from_hz(75), None);
+        assert_eq!(RefreshTarget::from_hz(144), Some(RefreshTarget::Hz144));
         assert_eq!(RefreshTarget::from_hz_nearest(59), RefreshTarget::Hz60);
-        assert_eq!(RefreshTarget::from_hz_nearest(144), RefreshTarget::Hz165);
+        assert_eq!(RefreshTarget::from_hz_nearest(144), RefreshTarget::Hz144);
         assert_eq!(RefreshTarget::from_hz_nearest(360), RefreshTarget::Hz360);
     }
 

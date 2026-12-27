@@ -8,12 +8,14 @@
 
 use super::*;
 use core::ops::Range;
-use sex_gpu_nv::{copy_dma, program_vram::CE2_MAX_CHUNK_BYTES, Error};
+use sex_gpu_nv::{copy_dma, program_vram::{CE2_MAX_CHUNK_BYTES, CHUNK, MAX_CHUNKS}, Error};
 
 /// Where the pool is mapped in the washing lane.
 const WINDOW_VA: u64 = 2 << 32;
 /// Mapped piece by piece on first use: one page table each.
 const BLOCK: u64 = 2 << 20;
+/// One bit for each block of the largest pool.
+const MAPPED_WORDS: usize = (MAX_CHUNKS as u64 * CHUNK / BLOCK).div_ceil(64) as usize;
 /// What one batch clears. Bounds the page table writes of one serve pass at boot.
 const BATCH_BYTES: u64 = 32 << 20;
 /// A batch takes well under a millisecond at GDDR6 speed.
@@ -21,7 +23,7 @@ const LATE_MS: u64 = 500;
 const FENCE: usize = 0;
 
 pub(super) struct Wash {
-    mapped: [u64; 32],
+    mapped: [u64; MAPPED_WORDS],
     in_flight: Option<Range<u64>>,
     since: u64,
     point: u32,
@@ -34,7 +36,7 @@ impl Service<'_> {
     pub(in super::super) fn start_washing(&mut self, bar0: &mut Bar0) -> Result<(), Error> {
         self.channel.reset_release_word(FENCE);
         self.channel.stage_service(bar0, &copy_dma::ce2_select())?;
-        self.wash = Some(Wash { mapped: [0; 32], in_flight: None, since: 0, point: 0, batches: 0, bytes: 0 });
+        self.wash = Some(Wash { mapped: [0; MAPPED_WORDS], in_flight: None, since: 0, point: 0, batches: 0, bytes: 0 });
         Ok(())
     }
 

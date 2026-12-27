@@ -83,7 +83,7 @@ impl SceneSnapshot {
         }
         self.groups=*groups;self.metrics=groups.metrics();self.bar=*bar;self.tokens=tokens;
         let reveal = unsafe { (*core::ptr::addr_of!(crate::SILKBAR_ANIM)).snapshot().bar_reveal };
-        self.bar_visible_h = crate::silkbar_anim::visible_bar_height(self.metrics.bar() as usize, reveal);
+        self.bar_visible_h = crate::silkbar_anim::visible_bar_height(self.metrics.bar_pct() as usize, reveal);
         self.focus=focus;self.frame=frame;self.width=width;self.height=height;
         self.valid=true;true
     }

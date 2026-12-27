@@ -37,7 +37,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
    return self.send(200,f'<!doctype html><title>Inbox (3) - Webmail</title><style>body{{font:14px sans-serif;margin:0}}header{{background:#2b5797;color:#fff;padding:8px}}table{{border-collapse:collapse;width:100%}}td{{border-bottom:1px solid #ddd;padding:6px}}</style><header>Webmail · signed in as {logins[-1] if logins else "?"}</header><h2 style="margin:8px">Inbox</h2><table>{rows}</table>'.encode())
   if path.startswith('/fonts/'):
    f=SITES.parent/'fonts'/path.removeprefix('/fonts/')
-   return self.send(200,f.read_bytes(),'font/woff') if f.is_file() and f.suffix=='.woff' else self.send(404)
+   if f.is_file() and f.suffix in ('.woff','.woff2'):
+    return self.send(200,f.read_bytes(),'font/woff2' if f.suffix=='.woff2' else 'font/woff')
+   return self.send(404)
   f=SITES/path.removeprefix('/sites/') if path.startswith('/sites/') else None
   if f is None or not f.is_file() or f.suffix!='.html':return self.send(404)
   self.send(200,f.read_bytes())
@@ -114,7 +116,7 @@ def main():
     s=go(url);stats=loaded(s)
    time.sleep(1.5)
    if name=='news' and not a.live:
-    # The masthead's web font (WOFF; the WOFF2 source is skipped).
+    # The masthead's web font; its preferred source is WOFF2.
     g['wait'](r'\[web.font\] family=Ledger Display loaded=1 ',s,60)
    found=find(text,least)
    stats['jit_startup_receipts']=re.findall(r'\[web.jit\] ([^\r\n]+)',t()[s:])

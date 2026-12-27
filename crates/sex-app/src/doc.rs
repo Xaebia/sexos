@@ -79,16 +79,25 @@ pub fn save_target(window: &mut Window, current: Option<&[u8]>, suggestion: &[u8
 }
 
 /// Ctrl+Shift+S: Loom's Save As dialog, with `suggestion` (a name, no folder) filled in.
-/// The answer is a path this run may now write (`@/...`). Err when cancelled.
+/// The answer is a path this run may now write (`@/...`). Err when cancelled or invalid grant.
 pub fn save_as_target(window: &mut Window, suggestion: &[u8]) -> Result<Vec<u8>, files::Error> {
     let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
-    files::pick(window, files::Pick::Save, suggestion, &mut out).map(|p| p.to_vec())
+    let picked = files::pick(window, files::Pick::Save, suggestion, &mut out)?;
+    validate_picked_grant(picked, true, false)
 }
 
 /// Ctrl+O: Loom's Open dialog. The answer is a path this run may now read and write.
 pub fn open_target(window: &mut Window) -> Result<Vec<u8>, files::Error> {
     let mut out = [0u8; sex_pdx::fs::PATH_BYTES];
-    files::pick(window, files::Pick::Open, b"", &mut out).map(|p| p.to_vec())
+    let picked = files::pick(window, files::Pick::Open, b"", &mut out)?;
+    validate_picked_grant(picked, true, false)
+}
+
+/// Validates a Collar `@/canonical/path` grant returned by Loom's FileChooser portal.
+pub fn validate_picked_grant(token: &[u8], writable: bool, is_dir: bool) -> Result<Vec<u8>, files::Error> {
+    sex_pdx::file_chooser::CollarGrantToken::new(token, 1, writable, is_dir)
+        .map(|g| g.as_bytes().to_vec())
+        .ok_or(sex_pdx::fs::DENIED)
 }
 
 /// The last part of a path, for titles and the Save As suggestion.

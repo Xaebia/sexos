@@ -42,7 +42,7 @@ wait_for_local_resume_or_switch: interrupts::disable state.resume_attached
 wait_for_message: interrupts::disable state.park ParkResult::WakeConsumed ParkResult::Blocked yield_and_switch ParkResult::Exited yield_and_switch ParkResult::NotOwner
 park_current_unless: interrupts::disable state.park ParkResult::WakeConsumed ParkResult::Blocked yield_and_switch ParkResult::Exited yield_and_switch ParkResult::NotOwner
 wait_for_message_ticks: interrupts::disable SELF_WAIT_TASKS.contains wait_deadline.cancel wait_deadline.arm state.park ParkResult::WakeConsumed wait_deadline.cancel ParkResult::Blocked yield_and_switch ParkResult::Exited wait_deadline.cancel yield_and_switch ParkResult::NotOwner wait_deadline.cancel
-poll_self_wait_deadlines: SELF_WAIT_TASKS.visit wait_deadline.take_due wake_owned_thread
+poll_self_wait_deadlines: SELF_WAIT_TASKS.visit wait_deadline.take_due wake_owned_thread wait_deadline.peek
 wake_record: wait_deadline.cancel wake_owned_thread
 wake_record_if_due: wait_deadline.take_due wake_owned_thread
 park_current_thread: state.park

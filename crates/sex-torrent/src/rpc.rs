@@ -23,9 +23,11 @@
 //! (the fields Transmission clients actually read) and carries out adds, actions and
 //! settings; this module does all of the JSON. The [`json`] submodule is a small bounded
 //! parser and encoder (depth limit, strict UTF-8, `\u` escapes with surrogate pairs).
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use sha2::{Digest, Sha256};
 
 /// A small JSON value type, parser and encoder.
 pub mod json {
@@ -313,6 +315,9 @@ impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
+    fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
 }
 
 /// Why bytes are not (yet) a request.
@@ -321,66 +326,220 @@ pub enum HttpError { Incomplete, BadRequest, TooLarge }
 
 fn find(b: &[u8], pat: &[u8]) -> Option<usize> { b.windows(pat.len()).position(|w| w == pat) }
 
+/// Trims RFC 9112 optional whitespace (SP and HTAB only).
+fn trim_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+/// RFC 9110 §5.6.2 `tchar`.
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+                | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_token_byte)
+}
+
+/// Rejects control bytes disallowed in HTTP field values / chunk extensions.
+fn has_bad_ctl(s: &str) -> bool {
+    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+fn parse_header_line(line: &str) -> Result<(&str, &str), HttpError> {
+    let (k, v) = line.split_once(':').ok_or(HttpError::BadRequest)?;
+    if !is_token(k) || has_bad_ctl(v) {
+        return Err(HttpError::BadRequest);
+    }
+    Ok((k, trim_ows(v)))
+}
+
+/// Parses RFC 9110 `Content-Length = 1*DIGIT` without sign, whitespace, underscore, or non-ASCII.
+fn parse_decimal_len(s: &str) -> Result<usize, HttpError> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpError::BadRequest);
+    }
+    let mut n: usize = 0;
+    for b in s.bytes() {
+        n = n
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as usize))
+            .ok_or(HttpError::TooLarge)?;
+        if n > MAX_BODY {
+            return Err(HttpError::TooLarge);
+        }
+    }
+    Ok(n)
+}
+
+/// Parses RFC 9112 §7.1 `chunk-size [ BWS ";" chunk-ext ]` strictly.
+fn parse_chunk_size_line(line: &str) -> Result<usize, HttpError> {
+    let size_part = match line.split_once(';') {
+        Some((sz, ext)) => {
+            if has_bad_ctl(ext) {
+                return Err(HttpError::BadRequest);
+            }
+            sz.trim_end_matches(|c| c == ' ' || c == '\t')
+        }
+        None => line,
+    };
+    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HttpError::BadRequest);
+    }
+    let mut n: usize = 0;
+    for b in size_part.bytes() {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return Err(HttpError::BadRequest),
+        };
+        n = n
+            .checked_mul(16)
+            .and_then(|v| v.checked_add(d))
+            .ok_or(HttpError::TooLarge)?;
+        if n > MAX_BODY {
+            return Err(HttpError::TooLarge);
+        }
+    }
+    Ok(n)
+}
+
+fn is_forbidden_trailer(name: &str) -> bool {
+    name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-transmission-session-id")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("expect")
+        || name.eq_ignore_ascii_case("upgrade")
+}
+
 /// Parses one request from the front of `buf`; returns it and the bytes it used.
 pub fn parse_request(buf: &[u8]) -> Result<(Request, usize), HttpError> {
     let head_end = match find(&buf[..buf.len().min(MAX_HEAD + 4)], b"\r\n\r\n") {
         Some(p) => p,
-        None => return Err(if buf.len() > MAX_HEAD { HttpError::TooLarge } else { HttpError::Incomplete }),
+        None => return Err(if buf.len() >= MAX_HEAD + 4 { HttpError::TooLarge } else { HttpError::Incomplete }),
     };
     let head = core::str::from_utf8(&buf[..head_end]).map_err(|_| HttpError::BadRequest)?;
     let mut lines = head.split("\r\n");
     let mut rl = lines.next().ok_or(HttpError::BadRequest)?.split(' ');
     let (method, target, version) = (rl.next().unwrap_or(""), rl.next().unwrap_or(""), rl.next().unwrap_or(""));
-    if method.is_empty() || !method.bytes().all(|c| c.is_ascii_uppercase()) || !target.starts_with('/') || !version.starts_with("HTTP/1.") || rl.next().is_some() {
+    let version_ok = matches!(version, "HTTP/1.0" | "HTTP/1.1");
+    let target_ok = target.starts_with('/') && target.bytes().all(|c| c > 0x20 && c != 0x7f);
+    if method.is_empty() || !method.bytes().all(|c| c.is_ascii_uppercase()) || !target_ok || !version_ok || rl.next().is_some() {
         return Err(HttpError::BadRequest);
     }
-    let mut req = Request { method: String::from(method), close: version == "HTTP/1.0", http10: version == "HTTP/1.0", ..Request::default() };
+    let http10 = version == "HTTP/1.0";
+    let mut req = Request { method: String::from(method), close: http10, http10, ..Request::default() };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     req.path = String::from(path);
     req.query = String::from(query);
     for line in lines {
-        let (k, v) = line.split_once(':').ok_or(HttpError::BadRequest)?;
-        if k.is_empty() || k.contains(' ') { return Err(HttpError::BadRequest); }
+        let (k, v) = parse_header_line(line)?;
         if req.headers.len() >= MAX_HEADERS { return Err(HttpError::TooLarge); }
-        req.headers.push((String::from(k), String::from(v.trim())));
+        req.headers.push((String::from(k), String::from(v)));
     }
-    match req.header("Connection").map(|c| c.to_ascii_lowercase()) {
-        Some(c) if c == "close" => req.close = true,
-        Some(c) if c == "keep-alive" => req.close = false,
-        _ => {}
+    // RFC 9112 §3.2: HTTP/1.1 requires exactly one Host; HTTP/1.0 allows zero or one.
+    {
+        let mut hosts = req.header_values("Host");
+        match (hosts.next(), hosts.next()) {
+            (None, _) if !req.http10 => return Err(HttpError::BadRequest),
+            (Some(_), Some(_)) => return Err(HttpError::BadRequest),
+            _ => {}
+        }
     }
+
+    // RFC 9112 §9.6: inspect all Connection headers and comma-separated token lists; `close` wins.
+    let (mut saw_close, mut saw_keep_alive) = (false, false);
+    for raw in req.header_values("Connection") {
+        for tok in raw.split(',') {
+            let tok = trim_ows(tok);
+            if tok.eq_ignore_ascii_case("close") { saw_close = true; }
+            else if tok.eq_ignore_ascii_case("keep-alive") { saw_keep_alive = true; }
+        }
+    }
+    if saw_close { req.close = true; }
+    else if saw_keep_alive { req.close = false; }
+
+    // RFC 9112 §6.1 / §6.3: reject TE+CL conflicts, duplicate CL, and non-`chunked` TE.
+    let mut te_count = 0usize;
+    let mut te_tokens = 0usize;
+    let mut te_all_valid_chunked = true;
+    for raw in req.header_values("Transfer-Encoding") {
+        te_count += 1;
+        for tok in raw.split(',') {
+            let tok = trim_ows(tok);
+            if tok.is_empty() || !tok.eq_ignore_ascii_case("chunked") {
+                te_all_valid_chunked = false;
+            }
+            te_tokens += 1;
+        }
+    }
+    let cl_len: Option<Result<usize, HttpError>> = {
+        let mut cl_iter = req.header_values("Content-Length");
+        match (cl_iter.next(), cl_iter.next()) {
+            (None, _) => None,
+            (Some(_), Some(_)) => Some(Err(HttpError::BadRequest)),
+            (Some(cl), None) => Some(parse_decimal_len(cl)),
+        }
+    };
+
     let mut at = head_end + 4;
-    if req.header("Transfer-Encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+    if te_count > 0 {
+        if cl_len.is_some() || req.http10 || !te_all_valid_chunked || te_tokens != 1 {
+            return Err(HttpError::BadRequest);
+        }
         loop {
             let rest = &buf[at..];
             let le = find(&rest[..rest.len().min(64)], b"\r\n").ok_or(if rest.len() >= 64 { HttpError::BadRequest } else { HttpError::Incomplete })?;
             let size_s = core::str::from_utf8(&rest[..le]).map_err(|_| HttpError::BadRequest)?;
-            let size = usize::from_str_radix(size_s.split(';').next().unwrap_or("").trim(), 16).map_err(|_| HttpError::BadRequest)?;
-            if size > MAX_BODY || req.body.len() + size > MAX_BODY { return Err(HttpError::TooLarge); }
-            at += le + 2;
+            let size = parse_chunk_size_line(size_s)?;
+            if req.body.len().checked_add(size).is_none_or(|n| n > MAX_BODY) { return Err(HttpError::TooLarge); }
+            at = at.checked_add(le).and_then(|v| v.checked_add(2)).ok_or(HttpError::TooLarge)?;
             if size == 0 {
-                // Trailers until an empty line; with the head they get MAX_HEAD bytes in all.
-                let (start, budget) = (at, MAX_HEAD.saturating_sub(head_end + 4));
+                // Trailers until an empty line; with the head they get MAX_HEAD bytes (at least 2 for final CRLF) and MAX_HEADERS entries in all.
+                let (start, budget) = (at, MAX_HEAD.saturating_sub(head_end + 4).max(2));
+                let mut trailer_count = 0usize;
                 loop {
                     let room = budget.saturating_sub(at - start);
                     let rest = &buf[at..];
                     let le = find(&rest[..rest.len().min(room)], b"\r\n").ok_or(if rest.len() >= room { HttpError::TooLarge } else { HttpError::Incomplete })?;
+                    if le == 0 {
+                        at += 2;
+                        break;
+                    }
+                    let tline = core::str::from_utf8(&rest[..le]).map_err(|_| HttpError::BadRequest)?;
+                    let (tk, _tv) = parse_header_line(tline)?;
+                    if is_forbidden_trailer(tk) { return Err(HttpError::BadRequest); }
+                    trailer_count += 1;
+                    if req.headers.len() + trailer_count > MAX_HEADERS { return Err(HttpError::TooLarge); }
                     at += le + 2;
-                    if le == 0 { break; }
                 }
                 break;
             }
-            if buf.len() < at + size + 2 { return Err(HttpError::Incomplete); }
-            req.body.extend_from_slice(&buf[at..at + size]);
-            if &buf[at + size..at + size + 2] != b"\r\n" { return Err(HttpError::BadRequest); }
-            at += size + 2;
+            let end = at.checked_add(size).ok_or(HttpError::TooLarge)?;
+            let next = end.checked_add(2).ok_or(HttpError::TooLarge)?;
+            if buf.len() < next { return Err(HttpError::Incomplete); }
+            if &buf[end..next] != b"\r\n" { return Err(HttpError::BadRequest); }
+            req.body.extend_from_slice(&buf[at..end]);
+            at = next;
         }
-    } else if let Some(cl) = req.header("Content-Length") {
-        let n: usize = cl.trim().parse().map_err(|_| HttpError::BadRequest)?;
-        if n > MAX_BODY { return Err(HttpError::TooLarge); }
-        if buf.len() < at + n { return Err(HttpError::Incomplete); }
-        req.body = buf[at..at + n].to_vec();
-        at += n;
+    } else if let Some(cl) = cl_len {
+        let n = cl?;
+        let end = at.checked_add(n).ok_or(HttpError::TooLarge)?;
+        if buf.len() < end { return Err(HttpError::Incomplete); }
+        req.body = buf[at..end].to_vec();
+        at = end;
     }
     Ok((req, at))
 }
@@ -419,8 +578,9 @@ impl Response {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut h = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
         for (k, v) in &self.headers {
-            // Header injection guard: values never contain line breaks.
-            let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            // Header injection guard: names and values never contain line breaks or NUL.
+            let k: String = k.chars().filter(|c| !matches!(*c, '\r' | '\n' | '\0')).collect();
+            let v: String = v.chars().filter(|c| !matches!(*c, '\r' | '\n' | '\0')).collect();
             h.push_str(&format!("{}: {}\r\n", k, v));
         }
         h.push_str(&format!("Content-Length: {}\r\n\r\n", self.body.len()));
@@ -634,10 +794,22 @@ impl Field for Vec<String> {
 /// Normalizes a key: lower case without `-` and `_`.
 fn nk(k: &str) -> String { k.chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_lowercase()).collect() }
 
+/// Compares two keys ignoring ASCII case, `-` and `_`, without allocating.
+fn nk_eq(a: &str, b: &str) -> bool {
+    let mut ai = a.chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_lowercase());
+    let mut bi = b.chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_lowercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => continue,
+            _ => return false,
+        }
+    }
+}
+
 /// An argument by key, ignoring case, `-` and `_`.
 fn arg<'a>(args: &'a Json, key: &str) -> Option<&'a Json> {
-    let want = nk(key);
-    args.as_obj()?.iter().find(|(k, _)| nk(k) == want).map(|(_, v)| v)
+    args.as_obj()?.iter().find(|(k, _)| nk_eq(k, key)).map(|(_, v)| v)
 }
 
 macro_rules! settings {
@@ -835,8 +1007,7 @@ pub const TORRENT_FIELDS: &[&str] = &[
 const DETAIL_FIELDS: &[&str] = &["files", "fileStats", "priorities", "wanted", "peers", "peersFrom", "pieces", "trackers", "trackerStats", "trackerList", "webseeds"];
 
 fn canonical(name: &str) -> Option<&'static str> {
-    let n = nk(name);
-    TORRENT_FIELDS.iter().copied().find(|f| nk(f) == n)
+    TORRENT_FIELDS.iter().copied().find(|f| nk_eq(f, name))
 }
 
 fn strs(v: &[String]) -> Json { Json::Arr(v.iter().map(|s| Json::from(s.as_str())).collect()) }
@@ -991,20 +1162,176 @@ pub const SERVER_VERSION: &str = "4.0.6 (Swingers 0.1.0)";
 pub struct RpcServer {
     pub config: RpcConfig,
     session_id: String,
+    hash_key: (u64, u64),
 }
 
 const SID_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+const MAX_IDS: usize = 100_000;
+
+fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+fn siphash24(k0: u64, k1: u64, data: &[u8]) -> u64 {
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+    let mut chunks = data.chunks_exact(8);
+    for ch in &mut chunks {
+        let m = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        v3 ^= m;
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+    let rem = chunks.remainder();
+    let mut b = (data.len() as u64) << 56;
+    for (i, &byte) in rem.iter().enumerate() {
+        b |= (byte as u64) << (i * 8);
+    }
+    v3 ^= b;
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+    v2 ^= 0xff;
+    for _ in 0..4 {
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// Keyed O(1) lowercase-hash -> first-seen torrent id table (HashDoS-resistant, no_std).
+struct StrIdMap {
+    k0: u64,
+    k1: u64,
+    entries: Vec<(String, u64)>,
+    slots: Vec<usize>,
+    max_hash_len: usize,
+}
+
+impl StrIdMap {
+    fn from_torrents(k0: u64, k1: u64, torrents: Vec<TorrentInfo>) -> Self {
+        let cap = torrents.len().saturating_mul(2).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut entries: Vec<(String, u64)> = Vec::with_capacity(torrents.len());
+        let mut slots = alloc::vec![usize::MAX; cap];
+        let mut max_hash_len = 0usize;
+        for t in torrents {
+            let h = t.hash_string.to_ascii_lowercase();
+            let mut idx = siphash24(k0, k1, h.as_bytes()) as usize & mask;
+            loop {
+                let slot = slots[idx];
+                if slot == usize::MAX {
+                    max_hash_len = max_hash_len.max(h.len());
+                    slots[idx] = entries.len();
+                    entries.push((h, t.id));
+                    break;
+                }
+                // Preserve first-match semantics if two torrents share a hash string.
+                if entries[slot].0 == h {
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        Self { k0, k1, entries, slots, max_hash_len }
+    }
+
+    fn get(&self, s: &str, scratch: &mut String) -> Option<u64> {
+        if self.entries.is_empty() || s.len() > self.max_hash_len {
+            return None;
+        }
+        let key = if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            scratch.clear();
+            scratch.push_str(s);
+            scratch.make_ascii_lowercase();
+            scratch.as_str()
+        } else {
+            s
+        };
+        let mask = self.slots.len() - 1;
+        let mut idx = siphash24(self.k0, self.k1, key.as_bytes()) as usize & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot == usize::MAX {
+                return None;
+            }
+            if self.entries[slot].0 == key {
+                return Some(self.entries[slot].1);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+/// Keyed O(1) open-addressed set for deduplicating resolved torrent ids.
+struct SeenIds {
+    k0: u64,
+    k1: u64,
+    slots: Vec<Option<u64>>,
+    len: usize,
+}
+
+impl SeenIds {
+    fn new(k0: u64, k1: u64) -> Self {
+        Self { k0, k1, slots: alloc::vec![None; 16], len: 0 }
+    }
+
+    fn insert(&mut self, id: u64) -> bool {
+        if self.len * 2 >= self.slots.len() {
+            let new_cap = self.slots.len().checked_mul(2).unwrap_or(self.slots.len());
+            if new_cap > self.slots.len() {
+                let old = core::mem::replace(&mut self.slots, alloc::vec![None; new_cap]);
+                let mask = new_cap - 1;
+                for existing in old.into_iter().flatten() {
+                    let mut idx = siphash24(self.k0, self.k1, &existing.to_le_bytes()) as usize & mask;
+                    while self.slots[idx].is_some() {
+                        idx = (idx + 1) & mask;
+                    }
+                    self.slots[idx] = Some(existing);
+                }
+            }
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = siphash24(self.k0, self.k1, &id.to_le_bytes()) as usize & mask;
+        loop {
+            match self.slots[idx] {
+                Some(v) if v == id => return false,
+                None => {
+                    self.slots[idx] = Some(id);
+                    self.len += 1;
+                    return true;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+            }
+        }
+    }
+}
 
 /// The DNS-rebinding guard: a browser tricked into calling us carries the attacker's
 /// name in `Host`. We take exactly one `Host` (HTTP/1.0 may omit it), a strict optional
 /// port, and accept localhost, IP literals (which cannot be rebound) or the whitelist.
 fn host_ok(cfg: &RpcConfig, req: &Request) -> bool {
-    if !cfg.host_whitelist_enabled { return true; }
-    let mut hosts = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("Host")).map(|(_, v)| v.trim());
+    let mut hosts = req.header_values("Host").map(trim_ows);
     let h = match (hosts.next(), hosts.next()) { (None, _) => return req.http10, (Some(h), None) => h, _ => return false };
     let port_ok = |p: Option<&str>| match p {
         None => true,
-        Some(p) => (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n)),
+        Some(p) => (1..=5).contains(&p.len()) && !p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n)),
     };
     if let Some(rest) = h.strip_prefix('[') {
         let Some((inner, after)) = rest.split_once(']') else { return false };
@@ -1012,7 +1339,8 @@ fn host_ok(cfg: &RpcConfig, req: &Request) -> bool {
         return port_ok(port) && matches!(crate::tracker::parse_ip(inner), Some(crate::Ip::V6(_)));
     }
     let (name, port) = match h.rsplit_once(':') { Some((n, p)) => (n, Some(p)), None => (h, None) };
-    if !port_ok(port) || name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') { return false; }
+    if !port_ok(port) || name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') { return false; }
+    if !cfg.host_whitelist_enabled { return true; }
     let name = name.to_ascii_lowercase();
     if name == "localhost" || name.ends_with(".localhost") { return true; }
     if matches!(crate::tracker::parse_ip(&name), Some(crate::Ip::V4(_))) { return true; }
@@ -1040,9 +1368,15 @@ fn snake_keys(j: Json, depth: usize) -> Json {
 }
 
 impl RpcServer {
-    /// A server with a fresh session id from `random`.
+    /// A server with a fresh session id and private SipHash key from `random`.
     pub fn new(config: RpcConfig, random: &mut dyn FnMut(&mut [u8])) -> RpcServer {
-        let mut s = RpcServer { config, session_id: String::new() };
+        let mut kb = [0u8; 16];
+        random(&mut kb);
+        let hash_key = (
+            u64::from_le_bytes([kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7]]),
+            u64::from_le_bytes([kb[8], kb[9], kb[10], kb[11], kb[12], kb[13], kb[14], kb[15]]),
+        );
+        let mut s = RpcServer { config, session_id: String::new(), hash_key };
         s.rotate_session_id(random);
         s
     }
@@ -1081,7 +1415,11 @@ impl RpcServer {
         }
         let path = req.path.trim_end_matches('/');
         if path == self.config.rpc_path.trim_end_matches('/') {
-            let sid_ok = req.header("X-Transmission-Session-Id").is_some_and(|s| ct_eq(s.as_bytes(), self.session_id.as_bytes()));
+            let mut sids = req.header_values("X-Transmission-Session-Id");
+            let sid_ok = match (sids.next(), sids.next()) {
+                (Some(s), None) => ct_eq(s.as_bytes(), self.session_id.as_bytes()),
+                _ => false,
+            };
             if !sid_ok {
                 return Response::message(409, "Your request had an invalid session-id header. To fix this, retry with the X-Transmission-Session-Id header from this response.")
                     .with("X-Transmission-Session-Id", &self.session_id);
@@ -1099,12 +1437,24 @@ impl RpcServer {
     }
 
     fn authorized(&self, req: &Request) -> bool {
-        let Some(h) = req.header("Authorization") else { return false };
-        let Some(b64) = h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic ")) else { return false };
-        let Some(raw) = base64_decode(b64.trim().as_bytes()) else { return false };
-        let (u, p) = match raw.iter().position(|&c| c == b':') { Some(i) => (&raw[..i], &raw[i + 1..]), None => (&raw[..], &b""[..]) };
-        let a = ct_eq(u, self.config.username.as_bytes());
-        let b = ct_eq(p, self.config.password.as_bytes());
+        use base64::Engine;
+        let mut auths = req.header_values("Authorization");
+        let h = match (auths.next(), auths.next()) {
+            (Some(h), None) => h,
+            _ => return false,
+        };
+        let Some((scheme, rest)) = h.split_once(|c| c == ' ' || c == '\t') else { return false };
+        if !scheme.eq_ignore_ascii_case("basic") { return false; }
+        let b64 = trim_ows(rest);
+        if b64.is_empty() { return false; }
+        // Strict canonical RFC 4648 base64: rejects missing/excess padding, non-zero trailing bits, and whitespace.
+        let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) else { return false };
+        // RFC 7617 §2 requires the ':' separator between userid and password.
+        let Some(i) = raw.iter().position(|&c| c == b':') else { return false };
+        let (u, p) = (&raw[..i], &raw[i + 1..]);
+        // Compare fixed-size SHA-256 digests in constant time to avoid leaking secret lengths.
+        let a = ct_eq(&Sha256::digest(u), &Sha256::digest(self.config.username.as_bytes()));
+        let b = ct_eq(&Sha256::digest(p), &Sha256::digest(self.config.password.as_bytes()));
         a & b
     }
 
@@ -1135,22 +1485,40 @@ impl RpcServer {
     }
 
     fn resolve_args(&self, args: &Json, backend: &dyn RpcBackend) -> Result<Option<Vec<u64>>, String> {
-        // Hash strings are looked up against the backend's list.
+        // Hash strings are looked up in O(1) via a keyed hash table built lazily from the backend's list.
         let Some(v) = arg(args, "ids") else { return Ok(None) };
         if v.as_str().is_some_and(|s| s == "recently-active" || s == "recently_active") { return Ok(Some(backend.recently_active())); }
-        let items: Vec<&Json> = match v { Json::Arr(a) => a.iter().take(100_000).collect(), v => alloc::vec![v] };
+        let items: &[Json] = match v {
+            Json::Arr(a) => {
+                if a.len() > MAX_IDS { return Err(String::from("too many ids")); }
+                a.as_slice()
+            }
+            v => core::slice::from_ref(v),
+        };
+        let (k0, k1) = self.hash_key;
         let mut out = Vec::new();
-        let mut index: Option<Vec<(u64, String)>> = None;
+        let mut seen = SeenIds::new(k0, k1);
+        let mut index: Option<StrIdMap> = None;
+        let mut scratch = String::new();
         for it in items {
-            match it {
-                Json::Num(_) => out.push(it.as_u64().ok_or_else(|| String::from("invalid ids"))?),
+            let resolved = match it {
+                Json::Num(_) => Some(it.as_u64().ok_or_else(|| String::from("invalid ids"))?),
                 Json::Str(s) => {
-                    let idx = index.get_or_insert_with(|| backend.torrents(None, false).into_iter().map(|t| (t.id, t.hash_string.to_ascii_lowercase())).collect());
-                    let s = s.to_ascii_lowercase();
-                    if let Some((id, _)) = idx.iter().find(|(_, h)| *h == s) { out.push(*id); }
-                    else if let Ok(n) = s.parse::<u64>() { out.push(n); }
+                    let idx = index.get_or_insert_with(|| StrIdMap::from_torrents(k0, k1, backend.torrents(None, false)));
+                    if let Some(id) = idx.get(s, &mut scratch) {
+                        Some(id)
+                    } else if s.len() <= 20 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                        s.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
                 }
                 _ => return Err(String::from("invalid ids")),
+            };
+            if let Some(id) = resolved {
+                if seen.insert(id) {
+                    out.push(id);
+                }
             }
         }
         Ok(Some(out))
@@ -1175,7 +1543,7 @@ impl RpcServer {
                     ("memory-bytes", 1024u64.into()),
                 ])));
                 if let Some(fields) = arg(args, "fields").and_then(|f| f.as_arr()) {
-                    let want: Vec<String> = fields.iter().filter_map(|f| f.as_str()).map(nk).collect();
+                    let want: BTreeSet<String> = fields.iter().filter_map(|f| f.as_str()).filter(|f| f.len() <= 64).map(nk).collect();
                     pairs.retain(|(k, _)| want.contains(&nk(k)));
                 }
                 Ok(pairs)
@@ -1203,7 +1571,13 @@ impl RpcServer {
                 let recent = arg(args, "ids").and_then(|v| v.as_str()).is_some_and(|s| s == "recently-active" || s == "recently_active");
                 let ids = self.resolve_args(args, b)?;
                 let fields: Vec<&'static str> = match arg(args, "fields").and_then(|f| f.as_arr()) {
-                    Some(f) => { let mut v: Vec<&'static str> = f.iter().filter_map(|x| x.as_str()).filter_map(canonical).collect(); v.dedup(); v }
+                    Some(f) => {
+                        let mut v: Vec<&'static str> = Vec::new();
+                        for f in f.iter().filter_map(|x| x.as_str()).filter_map(canonical) {
+                            if !v.contains(&f) { v.push(f); }
+                        }
+                        v
+                    }
                     None => TORRENT_FIELDS.to_vec(),
                 };
                 let detail = fields.iter().any(|f| DETAIL_FIELDS.contains(f));
@@ -1434,24 +1808,24 @@ mod tests {
         assert_eq!((r.method.as_str(), r.path.as_str(), r.query.as_str(), r.body.as_slice(), r.close), ("POST", "/transmission/rpc", "x=1", &b"{}"[..], false));
         let (r2, n2) = parse_request(&req[n..]).unwrap();
         assert_eq!((r2.method.as_str(), r2.close, n + n2), ("GET", true, req.len()));
-        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab"), Err(HttpError::Incomplete));
+        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nab"), Err(HttpError::Incomplete));
         assert_eq!(parse_request(b"POST / HTTP/1.1\r\nHost"), Err(HttpError::Incomplete));
         // Fuzz round 5 (#336): chunk trailers count against MAX_HEAD, complete or not.
-        let mut big = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n".to_vec();
+        let mut big = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n".to_vec();
         for i in 0..800 { big.extend_from_slice(format!("X-T{i}: aaaaaaaaaaaaaaaaaaaa\r\n").as_bytes()); }
         assert_eq!(parse_request(&big), Err(HttpError::TooLarge));
         big.extend_from_slice(b"\r\n");
         assert_eq!(parse_request(&big), Err(HttpError::TooLarge));
-        assert!(parse_request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\r\n\r\n").is_ok());
-        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n"), Err(HttpError::TooLarge));
+        assert!(parse_request(b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\r\n\r\n").is_ok());
+        assert_eq!(parse_request(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999999\r\n\r\n"), Err(HttpError::TooLarge));
         assert_eq!(parse_request(b"GARBAGE\r\n\r\n"), Err(HttpError::BadRequest));
         assert_eq!(parse_request(b"GET / HTTP/1.1\r\nNoColon\r\n\r\n"), Err(HttpError::BadRequest));
         assert_eq!(parse_request(&[b'a'; MAX_HEAD + 10]), Err(HttpError::TooLarge));
-        let chunked = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-T: y\r\n\r\n";
+        let chunked = b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-T: y\r\n\r\n";
         let (r, n) = parse_request(chunked).unwrap();
         assert_eq!((r.body.as_slice(), n), (&b"Wikipedia"[..], chunked.len()));
         assert_eq!(parse_request(&chunked[..chunked.len() - 3]), Err(HttpError::Incomplete));
-        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), Err(HttpError::BadRequest));
+        assert_eq!(parse_request(b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), Err(HttpError::BadRequest));
         let resp = Response::new(200, "text/plain", b"hi".to_vec()).with("X-Evil", "a\r\nSet-Cookie: x").to_bytes();
         assert_eq!(resp, b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Evil: aSet-Cookie: x\r\nContent-Length: 2\r\n\r\nhi".to_vec());
     }
@@ -1510,13 +1884,25 @@ mod tests {
         assert_eq!(status(&mut s, &mut m, mk(Some("admin:s3cret"), "[::1]:9091")), "200");
         assert_eq!(status(&mut s, &mut m, mk(Some("admin:s3cret"), "evil.example:9091")), "421");
         // Fuzz round 5 (#336): every way around the rebinding guard is refused.
-        for bad in ["[attacker.example]:9091", "[]attacker.example", "127.0.0.1:attacker.example", "localhost:9g0091", "localhost:0", "localhost:99999", "localhost\u{0}:9091", "::1", "[::1]x"] {
+        for bad in ["[attacker.example]:9091", "[]attacker.example", "127.0.0.1:attacker.example", "localhost:9g0091", "localhost:0", "localhost:99999", "::1", "[::1]x"] {
             assert_eq!(status(&mut s, &mut m, mk(Some("admin:s3cret"), bad)), "421", "{bad}");
         }
+        // RFC 9112 §5.5: NUL in Host is rejected at HTTP framing (400), and also refused by host_ok (421) directly.
+        assert_eq!(status(&mut s, &mut m, mk(Some("admin:s3cret"), "localhost\u{0}:9091")), "400");
+        let nul_req = Request {
+            method: String::from("GET"),
+            path: String::from("/swingers/"),
+            headers: vec![
+                (String::from("Host"), String::from("localhost\u{0}:9091")),
+                (String::from("Authorization"), format!("Basic {}", base64_encode(b"admin:s3cret"))),
+            ],
+            ..Request::default()
+        };
+        assert_eq!(s.handle(&nul_req, &mut m).status, 421);
         let two = mk(Some("admin:s3cret"), "localhost").replace("\r\n\r\n", "\r\nHost: attacker.example\r\n\r\n");
-        assert_eq!(status(&mut s, &mut m, two), "421");
+        assert_eq!(status(&mut s, &mut m, two), "400");
         let none = mk(Some("admin:s3cret"), "localhost").replace("Host: localhost\r\n", "");
-        assert_eq!(status(&mut s, &mut m, none.clone()), "421");
+        assert_eq!(status(&mut s, &mut m, none.clone()), "400");
         assert_eq!(status(&mut s, &mut m, none.replace("HTTP/1.1", "HTTP/1.0")), "200");
         s.config.host_whitelist = vec![String::from("*.home.arpa")];
         assert_eq!(status(&mut s, &mut m, mk(Some("admin:s3cret"), "nas.home.arpa")), "200");
@@ -1650,5 +2036,49 @@ mod tests {
         assert!(bytes.starts_with(b"HTTP/1.1 200") && bytes.windows(8).any(|w| w == b"Swingers"));
         let HttpOutcome::Reply { close, consumed, .. } = s.handle_http(b"BAD\r\n\r\nmore", &mut m) else { panic!() };
         assert!(close && consumed == 11);
+    }
+
+    #[test]
+    fn siphash24_reference_vectors_and_private_hash_key() {
+        // Aumasson & Bernstein SipHash-2-4 test vectors (key = 0x00..=0x0f).
+        let k0 = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
+        let k1 = u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]);
+        let vectors: &[(usize, u64)] = &[
+            (0, 0x726f_db47_dd0e_0e31),
+            (1, 0x74f8_39c5_93dc_67fd),
+            (7, 0xab02_00f5_8b01_d137),
+            (8, 0x93f5_f579_9a93_2462),
+            (15, 0xa129_ca61_49be_45e5),
+            (16, 0x3f2a_cc7f_57c2_9bdb),
+            (63, 0x958a_324c_eb06_4572),
+        ];
+        for &(len, expected) in vectors {
+            let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            assert_eq!(siphash24(k0, k1, &msg), expected, "len={len}");
+        }
+
+        // Private hash_key must be drawn from random independently of public session_id.
+        let sid_digest_key = |sid: &str| {
+            let d = Sha256::digest(sid.as_bytes());
+            (
+                u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]),
+                u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]),
+            )
+        };
+        let mut s1 = RpcServer::new(RpcConfig::default(), &mut |b| {
+            if b.len() == 16 { b.fill(0x11); } else { b.fill(0x42); }
+        });
+        let s2 = RpcServer::new(RpcConfig::default(), &mut |b| {
+            if b.len() == 16 { b.fill(0x99); } else { b.fill(0x42); }
+        });
+        assert_eq!(s1.session_id(), s2.session_id());
+        assert_ne!(s1.hash_key, s2.hash_key);
+        assert_ne!(s1.hash_key, sid_digest_key(s1.session_id()));
+        let key_before = s1.hash_key;
+        let sid_before = String::from(s1.session_id());
+        s1.rotate_session_id(&mut |b| b.fill(0x77));
+        assert_ne!(s1.session_id(), sid_before);
+        assert_eq!(s1.hash_key, key_before);
+        assert_ne!(s1.hash_key, sid_digest_key(s1.session_id()));
     }
 }
