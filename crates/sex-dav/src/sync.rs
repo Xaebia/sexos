@@ -14,7 +14,8 @@
 //! mismatch on pull, or 412 Precondition Failed on push), the server's copy replaces
 //! it and ours comes back in [`Report::conflicts`] for the program to keep as a note.
 use crate::dav::{self, Kind, Multistatus};
-use crate::{resolve, resource_name, unpercent, DavTransport, Error};
+use crate::{is_safe_header_value, is_safe_path, resolve, resource_name, unpercent, DavTransport, Error};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -71,9 +72,30 @@ pub fn find_uid(data: &str) -> String {
     String::new()
 }
 
-fn same(a: &str, b: &str) -> bool { unpercent(a).trim_end_matches('/') == unpercent(b).trim_end_matches('/') }
+fn normalize_href(href: &str) -> String {
+    let mut s = unpercent(href);
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+fn clean_etag(etag: Option<String>) -> String {
+    match etag {
+        Some(e) => {
+            let trimmed = e.trim();
+            if !trimmed.is_empty() && is_safe_header_value(trimmed) {
+                String::from(trimmed)
+            } else {
+                String::new()
+            }
+        }
+        None => String::new(),
+    }
+}
 
 fn multistatus(t: &mut dyn DavTransport, method: &str, path: &str, depth: &str, body: &str) -> Result<Multistatus, Error> {
+    if !is_safe_path(path) { return Err(Error::Address); }
     let r = t.request(method, path, "application/xml; charset=utf-8", &[("Depth", depth)], body.as_bytes())?;
     if r.status != 207 { return Err(Error::Status(r.status)); }
     dav::parse_multistatus(&String::from_utf8_lossy(&r.body))
@@ -85,11 +107,16 @@ pub struct Found { pub path: String, pub name: String, pub color: Option<u32> }
 
 fn collections_at(t: &mut dyn DavTransport, path: &str, kind: Kind) -> Result<Vec<Found>, Error> {
     let ms = multistatus(t, "PROPFIND", path, "1", &dav::propfind_collections())?;
-    Ok(ms.responses.into_iter().filter(|r| match kind { Kind::Calendar => r.is_calendar, Kind::Contacts => r.is_addressbook }).map(|r| {
-        let path = resolve(path, &r.href);
-        let name = r.display_name.filter(|n| !n.is_empty()).unwrap_or_else(|| String::from(path.trim_end_matches('/').rsplit('/').next().unwrap_or("")));
-        Found { path, name, color: r.color.as_deref().and_then(dav::parse_color) }
-    }).collect())
+    let mut out = Vec::new();
+    for r in ms.responses {
+        let matches = match kind { Kind::Calendar => r.is_calendar, Kind::Contacts => r.is_addressbook };
+        if !matches { continue; }
+        let found_path = resolve(path, &r.href);
+        if !is_safe_path(&found_path) { return Err(Error::Address); }
+        let name = r.display_name.filter(|n| !n.is_empty()).unwrap_or_else(|| String::from(found_path.trim_end_matches('/').rsplit('/').next().unwrap_or("")));
+        out.push(Found { path: found_path, name, color: r.color.as_deref().and_then(dav::parse_color) });
+    }
+    Ok(out)
 }
 
 /// The calendars (or address books) at `path` and directly below it (Depth 1),
@@ -102,21 +129,28 @@ pub fn discover(t: &mut dyn DavTransport, path: &str, kind: Kind) -> Result<Vec<
     let Ok(p_ms) = multistatus(t, "PROPFIND", path, "0", &dav::propfind_principal()) else {
         return Ok(direct);
     };
-    let Some(principal) = p_ms.responses.iter().find_map(|r| r.principal.as_deref()).map(|h| resolve(path, h)) else {
+    let Some(principal) = p_ms.responses.iter().find_map(|r| r.principal.as_deref().filter(|h| !h.is_empty())).map(|h| resolve(path, h)) else {
         return Ok(direct);
     };
+    if !is_safe_path(&principal) {
+        return Err(Error::Address);
+    }
     let Ok(h_ms) = multistatus(t, "PROPFIND", &principal, "0", &dav::propfind_home_set(kind)) else {
         return Ok(direct);
     };
-    let Some(home) = h_ms.responses.iter().find_map(|r| r.home_set.as_deref()).map(|h| resolve(&principal, h)) else {
+    let Some(home) = h_ms.responses.iter().find_map(|r| r.home_set.as_deref().filter(|h| !h.is_empty())).map(|h| resolve(&principal, h)) else {
         return Ok(direct);
     };
+    if !is_safe_path(&home) {
+        return Err(Error::Address);
+    }
     collections_at(t, &home, kind)
 }
 
 fn get(t: &mut dyn DavTransport, href: &str) -> Result<Option<(String, String)>, Error> {
+    if !is_safe_path(href) { return Err(Error::Address); }
     let r = t.request("GET", href, "", &[], b"")?;
-    Ok((200..300).contains(&r.status).then(|| (r.etag.unwrap_or_default(), String::from_utf8_lossy(&r.body).into_owned())))
+    Ok((200..300).contains(&r.status).then(|| (clean_etag(r.etag), String::from_utf8_lossy(&r.body).into_owned())))
 }
 
 /// Puts the server's copy in place of ours, noting ours if it had changed.
@@ -135,7 +169,8 @@ fn take_server(items: &mut Vec<Item>, at: Option<usize>, href: &str, etag: Strin
 pub fn sync(t: &mut dyn DavTransport, kind: Kind, col: &mut Collection, items: &mut Vec<Item>) -> Result<Report, Error> {
     let mut report = Report::default();
     let state = multistatus(t, "PROPFIND", &col.path, "0", &dav::propfind_state())?;
-    let me = state.responses.iter().find(|r| same(&resolve(&col.path, &r.href), &col.path)).or(state.responses.first());
+    let col_key = normalize_href(&resolve("/", &col.path));
+    let me = state.responses.iter().find(|r| normalize_href(&resolve(&col.path, &r.href)) == col_key).or(state.responses.first());
     let ctag = me.and_then(|r| r.ctag.clone()).unwrap_or_default();
     let token = me.and_then(|r| r.sync_token.clone()).unwrap_or_default();
     let local = items.iter().any(|i| i.state != State::Clean);
@@ -159,94 +194,174 @@ pub fn sync(t: &mut dyn DavTransport, kind: Kind, col: &mut Collection, items: &
         report.incremental = incremental.is_some();
         let full = incremental.is_none();
         let ms = match incremental { Some(ms) => ms, None => multistatus(t, "REPORT", &col.path, "1", &dav::query(kind))? };
-        let mut seen: Vec<String> = Vec::new();
-        for r in &ms.responses {
-            let href = resolve(&col.path, &r.href);
-            if same(&href, &col.path) { continue; }
-            let at = items.iter().position(|i| !i.href.is_empty() && same(&i.href, &href));
-            if r.status == 404 {
-                if let Some(i) = at {
-                    let gone = items.remove(i);
-                    if gone.state == State::Modified { report.conflicts.push(gone.data); }
-                    report.removed += 1;
+
+        // Pre-normalize local item hrefs once into a deterministic BTreeMap index
+        // preserving exact first-match (.position()) semantics even with duplicates.
+        let mut alive = alloc::vec![true; items.len()];
+        let mut keys: Vec<String> = Vec::with_capacity(items.len());
+        let mut index: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            if item.href.is_empty() {
+                keys.push(String::new());
+            } else {
+                let key = normalize_href(&item.href);
+                index.entry(key.clone()).or_default().push_back(idx);
+                keys.push(key);
+            }
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+
+        let pull_result: Result<(), Error> = (|| {
+            for r in &ms.responses {
+                let href = resolve(&col.path, &r.href);
+                if !is_safe_path(&href) { return Err(Error::Address); }
+                let key = normalize_href(&href);
+                if key == col_key { continue; }
+                let at = index.get(&key).and_then(|q| q.front().copied());
+                if r.status == 404 || r.status == 410 {
+                    if let Some(idx) = at {
+                        if let Some(q) = index.get_mut(&key) {
+                            q.pop_front();
+                            if q.is_empty() { index.remove(&key); }
+                        }
+                        alive[idx] = false;
+                        if items[idx].state == State::Modified {
+                            report.conflicts.push(core::mem::take(&mut items[idx].data));
+                        }
+                        report.removed += 1;
+                    }
+                    continue;
                 }
+                if !(200..300).contains(&r.status) {
+                    if full { seen.insert(key); }
+                    continue;
+                }
+                if full { seen.insert(key.clone()); }
+                let etag = clean_etag(r.etag.clone());
+                if let Some(idx) = at { if !etag.is_empty() && items[idx].etag == etag { continue; } }
+                let (etag, data) = match &r.data {
+                    Some(d) if !d.trim().is_empty() => (etag, d.clone()),
+                    _ => match get(t, &href)? {
+                        Some((e, d)) => (if e.is_empty() { etag } else { e }, d),
+                        None => continue,
+                    },
+                };
+                let pushed_new = at.is_none();
+                take_server(items, at, &href, etag, data, &mut report);
+                if pushed_new {
+                    let new_idx = items.len() - 1;
+                    alive.push(true);
+                    keys.push(key.clone());
+                    index.entry(key).or_default().push_back(new_idx);
+                }
+                report.pulled += 1;
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = pull_result {
+            let mut alive_it = alive.into_iter();
+            items.retain(|_| alive_it.next().unwrap_or(true));
+            return Err(e);
+        }
+
+        // Compact tombstoned items and (on full sync) items no longer listed by the server
+        // in one pass, preserving exact order.
+        let mut kept = Vec::with_capacity(items.len());
+        for ((item, is_alive), key) in items.drain(..).zip(alive).zip(keys) {
+            if !is_alive { continue; }
+            if !full || item.href.is_empty() || item.state == State::New || seen.contains(&key) {
+                kept.push(item);
                 continue;
             }
-            seen.push(href.clone());
-            let etag = r.etag.clone().unwrap_or_default();
-            if let Some(i) = at { if !etag.is_empty() && items[i].etag == etag { continue; } }
-            let (etag, data) = match &r.data {
-                Some(d) if !d.trim().is_empty() => (etag, d.clone()),
-                _ => match get(t, &href)? { Some((e, d)) => (if etag.is_empty() { e } else { etag }, d), None => continue },
-            };
-            take_server(items, at, &href, etag, data, &mut report);
-            report.pulled += 1;
+            if item.state == State::Modified { report.conflicts.push(item.data); }
+            report.removed += 1;
         }
-        if full {
-            // What we hold from the server and it no longer lists is gone.
-            let before = items.len();
-            let mut kept = Vec::with_capacity(before);
-            for i in items.drain(..) {
-                if i.href.is_empty() || i.state == State::New || seen.iter().any(|s| same(s, &i.href)) { kept.push(i); continue; }
-                if i.state == State::Modified { report.conflicts.push(i.data); }
-                report.removed += 1;
-            }
-            *items = kept;
-        }
+        *items = kept;
         col.sync_token = ms.sync_token.filter(|t| !t.is_empty()).unwrap_or(token);
     }
 
-    // Push.
-    let mut i = 0;
-    while i < items.len() {
-        let state = items[i].state;
-        if state == State::Clean { i += 1; continue; }
-        if items[i].href.is_empty() {
+    // Push (in-place O(N) compaction, preserving exact order and remaining items on error).
+    let mut write = 0usize;
+    for read in 0..items.len() {
+        let state = items[read].state;
+        if state == State::Clean {
+            if write != read { items.swap(write, read); }
+            write += 1;
+            continue;
+        }
+        if items[read].href.is_empty() {
             let mut path = String::from(&col.path);
             if !path.ends_with('/') { path.push('/'); }
-            path.push_str(&resource_name(&items[i].uid, kind.extension()));
-            items[i].href = path;
+            path.push_str(&resource_name(&items[read].uid, kind.extension()));
+            items[read].href = path;
         }
-        let href = items[i].href.clone();
-        let etag = items[i].etag.clone();
-        let r = match state {
+        let href = items[read].href.clone();
+        let etag = items[read].etag.clone();
+        if !is_safe_path(&href) || (!etag.is_empty() && !is_safe_header_value(&etag)) {
+            items.drain(write..read);
+            return Err(Error::Address);
+        }
+        let res = match state {
             State::Deleted => {
                 let h: &[(&str, &str)] = if etag.is_empty() { &[] } else { &[("If-Match", etag.as_str())] };
-                t.request("DELETE", &href, "", h, b"")?
+                t.request("DELETE", &href, "", h, b"")
             }
             _ => {
                 let h: [(&str, &str); 1] = if state == State::New || etag.is_empty() { [("If-None-Match", "*")] } else { [("If-Match", etag.as_str())] };
                 // A changed item we hold no etag for is overwritten.
                 let h: &[(&str, &str)] = if state == State::Modified && etag.is_empty() { &[] } else { &h };
-                t.request("PUT", &href, kind.content_type(), h, items[i].data.as_bytes())?
+                t.request("PUT", &href, kind.content_type(), h, items[read].data.as_bytes())
             }
         };
+        let r = match res {
+            Ok(r) => r,
+            Err(e) => { items.drain(write..read); return Err(e); }
+        };
+        let mut keep = true;
         match (state, r.status) {
-            (State::Deleted, s) if (200..300).contains(&s) || s == 404 || s == 410 => { items.remove(i); report.deleted += 1; continue; }
+            (State::Deleted, s) if (200..300).contains(&s) || s == 404 || s == 410 => {
+                keep = false;
+                report.deleted += 1;
+            }
             (_, s) if (200..300).contains(&s) => {
-                items[i].state = State::Clean;
-                items[i].etag = match r.etag {
-                    Some(e) if !e.is_empty() => e,
-                    _ => get(t, &href).ok().flatten().map(|(e, _)| e).unwrap_or_default(),
+                items[read].state = State::Clean;
+                let new_etag = clean_etag(r.etag);
+                items[read].etag = if !new_etag.is_empty() {
+                    new_etag
+                } else {
+                    get(t, &href).ok().flatten().map(|(e, _)| e).unwrap_or_default()
                 };
                 report.pushed += 1;
             }
-            (State::Modified, 404 | 410) => { let gone = items.remove(i); report.conflicts.push(gone.data); continue; }
+            (State::Modified, 404 | 410) => {
+                report.conflicts.push(core::mem::take(&mut items[read].data));
+                keep = false;
+            }
             (_, 412) => {
                 // Changed on the server meanwhile: its copy wins.
-                match get(t, &href)? {
-                    Some((e, d)) => {
-                        let at = Some(i);
-                        if state == State::Deleted { items[i].state = State::Clean; }
-                        take_server(items, at, &href, e, d, &mut report);
+                match get(t, &href) {
+                    Ok(Some((e, d))) => {
+                        if state == State::Deleted { items[read].state = State::Clean; }
+                        take_server(items, Some(read), &href, e, d, &mut report);
                     }
-                    None => { let gone = items.remove(i); if state != State::Deleted { report.conflicts.push(gone.data); } continue; }
+                    Ok(None) => {
+                        if state != State::Deleted {
+                            report.conflicts.push(core::mem::take(&mut items[read].data));
+                        }
+                        keep = false;
+                    }
+                    Err(e) => { items.drain(write..read); return Err(e); }
                 }
             }
             _ => report.failed += 1,
         }
-        i += 1;
+        if keep {
+            if write != read { items.swap(write, read); }
+            write += 1;
+        }
     }
+    items.truncate(write);
     // Our own writes changed the ctag: look again next time rather than trust it.
     col.ctag = if report.pushed + report.deleted > 0 { String::new() } else { ctag };
     Ok(report)
