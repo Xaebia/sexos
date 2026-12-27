@@ -154,8 +154,8 @@ pub unsafe fn open_or_toggle_top(kind: MenuKind, anchor_x: i32) {
 unsafe fn bluetooth_icon_at(ux: usize, uy: usize) -> bool {
     let m = crate::chrome_metrics();
     let mut bar = DEFAULT_SILK_BAR;
-    if !silkbar_model::reflow_chrome(&mut bar, crate::desktop_width().max(0) as usize, m.bar() as usize,
-        m.px(sex_pdx::desktop_style::chrome::TARGET) as usize) { return false; }
+    if !silkbar_model::reflow_chrome(&mut bar, crate::desktop_width().max(0) as usize, m.bar_pct() as usize,
+        m.px_pct(sex_pdx::desktop_style::chrome::TARGET) as usize) { return false; }
     let c = &bar.layout[ModuleSlot::Chip0 as usize];
     crate::bt_panel::icon_hit((c.x, c.y, c.w, c.h), ux, uy)
 }
@@ -163,7 +163,7 @@ unsafe fn bluetooth_icon_at(ux: usize, uy: usize) -> bool {
 /// Computes which top-bar menu trigger (if any) is under `(ux, uy)`.
 unsafe fn top_bar_trigger_at(ux: usize, uy: usize) -> Option<(TopBarTrigger, i32)> {
     let m = crate::chrome_metrics();
-    let bar_h = m.bar() as usize;
+    let bar_h = m.bar_pct() as usize;
     if uy >= bar_h {
         return None;
     }
@@ -172,7 +172,7 @@ unsafe fn top_bar_trigger_at(ux: usize, uy: usize) -> Option<(TopBarTrigger, i32
         &mut bar,
         crate::desktop_width().max(0) as usize,
         bar_h,
-        m.px(sex_pdx::desktop_style::chrome::TARGET) as usize,
+        m.px_pct(sex_pdx::desktop_style::chrome::TARGET) as usize,
     ) {
         return None;
     }

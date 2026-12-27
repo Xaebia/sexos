@@ -370,7 +370,7 @@ fn cascade_perf_youtube_scale_benchmark() {
     let t_idx = Instant::now();
     let mut all_sh: Vec<&css::Sheet> = vec![&ua, &s1, &s2, &sp];
     for sh in &ad { all_sh.push(sh); }
-    let _casc = style::Cascade::new(all_sh);
+    let _casc = style::Cascade::new(&dom, all_sh);
     let dt_idx = t_idx.elapsed().as_micros();
     eprintln!(
         "[CASCADE_PERF] nodes={total_nodes} elements={element_nodes} hidden={hidden_cnt} adopted={} | parse={dt_parse}us idx={dt_idx}us | COLD us min={cmin} p50={cp50} p99={cp99} | WARM us min={wmin} p50={wp50} p99={wp99}",
@@ -530,7 +530,7 @@ fn cascade_adversarial_equivalence_complex_selectors() {
     for sh in &adopted_sheets {
         all_sheets.push(sh);
     }
-    let cascade = style::Cascade::new(all_sheets.clone());
+    let cascade = style::Cascade::new(&dom, all_sheets.clone());
     let root_style = style::Style::initial();
     let order = dom.descendants(Dom::ROOT);
     let mut ref_styles: Vec<Option<style::Style>> = vec![None; dom.nodes.len()];

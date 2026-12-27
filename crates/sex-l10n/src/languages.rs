@@ -185,11 +185,14 @@ pub const LANGUAGES: &[Language] = &[
     Language { tag: "uk", english: "Ukrainian", native: "Українська", script: Script::Cyrillic, direction: Direction::Ltr, input: Input::Keys,
         keyboards: &["ua", "us"], zone: "Europe/Kyiv",
         conventions: c(',', '\u{a0}', 1, Dmy, ".", "", true, true, Monday, ("\u{ab}", "\u{bb}"), false), review: Review::MachineDraft },
+    Language { tag: "ar", english: "Arabic", native: "العربية", script: Script::Arabic, direction: Direction::Rtl, input: Input::Keys,
+        keyboards: &["ara", "us"], zone: "Africa/Cairo",
+        conventions: Conventions { am: "ص", pm: "م", ..c('.', ',', 1, Dmy, "/", "", false, false, Saturday, ("\u{201d}", "\u{201c}"), false) }, review: Review::MachineDraft },
 ];
 
 /// Every tag, in [`LANGUAGES`] order: the choice list of `locale.language`.
 pub const TAGS: &[&str] = &[
-    "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk",
+    "en", "es", "pt-BR", "fr", "de", "it", "sh-Latn", "sh-Cyrl", "ru", "ka", "el", "he", "pl", "tr", "ja", "vi", "zh-Hans-CN", "zh-Hant-TW", "ko", "uk", "ar",
 ];
 
 /// The language with tag `tag`, or the closest one (`pt` finds `pt-BR`, `zh-TW` finds
