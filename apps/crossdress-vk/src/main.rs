@@ -430,13 +430,18 @@ impl Program {
 /// Vulkan calls made, the time inside them, the three commands that took most (count,
 /// total and longest call in microseconds), and the memory lent to the cell.
 #[derive(Default)]
-struct Cost { window: Option<std::time::Instant>, calls: u64, us: u64, by: Vec<(u32, u64, u64)>, lends: u64, lend_pages: u64, lend_us: u64, frame: Option<std::time::Instant>, frame_calls: u64, frame_us: u64, frame_worst: (u64, u64), spikes: u64 }
+struct Cost { window: Option<std::time::Instant>, calls: u64, us: u64, by: Vec<(u32, u64, u64)>, lends: u64, lend_pages: u64, lend_us: u64, frame: Option<std::time::Instant>, frame_calls: u64, frame_us: u64, frame_worst: (u64, u64), spikes: u64, on: [u32; 32] }
+
+/// The local APIC id of the core this runs on: the x17's core n is 2n, from core 8 on
+/// 2(n - 8) + 1, the second thread of core n - 8. CPUID, as TSC_AUX names the task.
+fn apic() -> usize { (core::arch::x86_64::__cpuid_count(0xB, 0).edx & 31) as usize }
 
 impl Cost {
     fn add(&mut self, index: u64, us: u64) {
         if self.by.is_empty() { self.by = vec![(0, 0, 0); sex_crossdress_vk::tables::COMMANDS.len()]; }
         self.calls += 1;
         self.us += us;
+        if self.calls % 16 == 0 { self.on[apic()] += 1; }
         if let Some(c) = self.by.get_mut(index as usize) { c.0 += 1; c.1 += us; c.2 = c.2.max(us); }
         // A frame much longer than a 60 Hz refresh says where its time went: inside
         // Vulkan calls (and the longest of them) or outside (the program, the cell).
@@ -460,7 +465,8 @@ impl Cost {
         let mut top: Vec<usize> = (0..self.by.len()).filter(|&i| self.by[i].0 != 0).collect();
         top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
         let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
-        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={} replaced={} may_skip={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed), REPLACED.swap(0, Relaxed), unsafe { sexos_nvk_wsi_may_skip() } as u8));
+        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={} replaced={} may_skip={} apic={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed), REPLACED.swap(0, Relaxed), unsafe { sexos_nvk_wsi_may_skip() } as u8,
+            self.on.iter().enumerate().filter(|c| *c.1 != 0).map(|(id, n)| format!("{id}:{n}")).collect::<Vec<_>>().join("+")));
         if GPU_TIME.load(Relaxed) {
             let mut g = GpuTrace::default();
             unsafe { sexos_nvk_gpu_trace_take(&mut g); }
