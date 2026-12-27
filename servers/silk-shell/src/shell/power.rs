@@ -12,7 +12,7 @@ pub(crate) fn power_launcher_status(cmd: Command) -> (bool, &'static str, &'stat
 /// Brightness and power profiles: offered where the firmware has ACPI backlight, and where
 /// the CPU takes an energy-performance preference (HWP or CPPC).
 pub(crate) fn laptop_launcher_status(cmd: Command) -> (bool, &'static str, &'static str) {
-    let s = sex_pdx::power::sensors().unwrap_or_default();
+    let s = power_now().unwrap_or_default();
     let flags = sex_pdx::power::info().map_or(0, |i| i.flags);
     match cmd {
         Command::Sleep => if s.sleeping { (true, "ASLEEP", "sleeping") } else { (true, "SCREEN OFF, WAKE WITH LID OR POWER", "sleep_available") },
@@ -49,6 +49,15 @@ pub(crate) fn laptop_command(cmd: Command) -> bool {
 static mut LAPTOP_CLAIMED: bool = false;
 static mut LAPTOP_LID: Option<bool> = None;
 static mut LAPTOP_MIC_MUTE_EVENTS: Option<u8> = None;
+/// A press of the power button `laptop_poll` hasn't acted on yet.
+static mut LAPTOP_BUTTON: bool = false;
+/// The power readings. The kernel reports a press of the power button to one read only, so
+/// every read in the Shell goes through here and keeps it for `laptop_poll`.
+pub(crate) fn power_now() -> Result<sex_pdx::power::Sensors, u64> {
+    let read = sex_pdx::power::sensors();
+    if read.is_ok_and(|s| s.button_pressed) { unsafe { LAPTOP_BUTTON = true; } }
+    read
+}
 pub(crate) unsafe fn laptop_poll() {
     let now = sex_pdx::get_ticks();
     if now < LAPTOP_NEXT_POLL { return; }
@@ -58,7 +67,7 @@ pub(crate) unsafe fn laptop_poll() {
         let r = sex_pdx::power::control(sex_pdx::power::CTL_CLAIM_BUTTON, 0);
         sex_pdx::serial_record!("[shell.power.button.claim] ok={}", r.is_ok() as u8);
     }
-    let Ok(s) = sex_pdx::power::sensors() else { return };
+    let Ok(s) = power_now() else { return };
     if s.lid_open != LAPTOP_LID {
         if let (Some(was), Some(open)) = (LAPTOP_LID, s.lid_open) {
             if was != open { lid_changed(open); }
@@ -74,7 +83,7 @@ pub(crate) unsafe fn laptop_poll() {
         }
         Some(_) => {}
     }
-    if s.button_pressed {
+    if core::mem::take(&mut LAPTOP_BUTTON) {
         if LAPTOP_SLEEPING { sleep_exit("power_button"); } else { power_button_dialog(); }
     }
 }
