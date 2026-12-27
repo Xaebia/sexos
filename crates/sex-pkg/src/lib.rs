@@ -145,10 +145,11 @@ impl Manifest {
         Ok(Manifest { name, version, summary, program, grants, license })
     }
     pub fn to_text(&self) -> String {
+        let clean = |v: &str| -> String { v.chars().filter(|c| !c.is_control()).collect() };
         let mut s = String::new();
-        let _ = write!(s, "name={}\nversion={}\nprogram={}\n", self.name, self.version, self.program);
-        if !self.summary.is_empty() { let _ = writeln!(s, "summary={}", self.summary); }
-        if !self.license.is_empty() { let _ = writeln!(s, "license={}", self.license); }
+        let _ = write!(s, "name={}\nversion={}\nprogram={}\n", clean(&self.name), self.version, clean(&self.program));
+        if !self.summary.is_empty() { let _ = writeln!(s, "summary={}", clean(&self.summary)); }
+        if !self.license.is_empty() { let _ = writeln!(s, "license={}", clean(&self.license)); }
         for (bit, word) in GRANTS { if self.grants & bit != 0 { let _ = writeln!(s, "grant={word}"); } }
         s
     }
