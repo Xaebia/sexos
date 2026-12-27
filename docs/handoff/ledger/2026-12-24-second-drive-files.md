@@ -15,3 +15,7 @@
 - Test: `scripts/second_drive_gate.py` (ext4 with an unfinished journal on a GPT partition: read, five
   kinds of write refused, image byte for byte unchanged), run in CI after the RAID gate.
 - Not yet: writing to it.
+
+**Sleep:** the gate also puts the machine to sleep and wakes it. The drive's queues are set up again
+by the first read after it, and a file not read before is read. On the x17 itself sleep with this
+drive is not tested yet: the one lid test (2026-12-25) ended in a restart and its log is lost.

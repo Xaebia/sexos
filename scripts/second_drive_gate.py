@@ -4,10 +4,12 @@
 The drive has a GPT with one ext4 partition made by Linux, unmounted badly: the last
 change is only in its journal. SexOS must find the volume by itself, show the file as the
 journal has it (replayed in memory), refuse to write, make a folder, rename or remove, and
-leave the drive's image byte for byte as it was."""
+leave the drive's image byte for byte as it was. After the machine slept and woke, a file
+nobody has read yet must still come from the drive."""
 import argparse, hashlib, os, shutil, struct, subprocess, time, uuid, zlib
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
 KEYS = {' ': 'spc', '/': 'slash', '.': 'dot', '-': 'minus'}
 SECTOR, FIRST, SECTORS = 512, 2048, 64 * 2048
 
@@ -51,6 +53,7 @@ def main():
     seed, part, second = a.out / 'seed', a.out / 'ext4.img', a.out / 'second.img'
     (seed / 'Games').mkdir(parents=True)
     (seed / 'linux.txt').write_bytes(b'written by linux\n')
+    (seed / 'later.txt').write_bytes(b'read after sleep\n')
     (seed / 'journalled.txt').write_bytes(b'o' * 4096)
     (seed / 'Games' / 'big.bin').write_bytes(os.urandom(9_000_000))
     subprocess.run(['truncate', '-s', str(SECTORS * SECTOR), str(part)], check=True)
@@ -71,6 +74,7 @@ def main():
     os.environ['SEXOS_GATE_DEVICES'] = f'-drive if=none,id=second,file={second},format=raw -device nvme,serial=SECOND,drive=second'
     os.environ.setdefault('SEXOS_GATE_BOUND', '600')
     from quil_autosave_gate import boot
+    from quil_workflow_gate import palette_commands, palette_select
     g = boot(a.iso, disk, a.out, 'second', a.resolution)
     t, q = g['text'], g['q']
 
@@ -100,10 +104,25 @@ def main():
         expect('mv /media/GAMES/linux.txt /media/GAMES/moved.txt', refused)
         expect('rm /media/GAMES/linux.txt', refused)
         expect('cat /media/GAMES/linux.txt', r'\[spindle.fs.cat\] written by linux')
+        # Sleep from the launcher, wake by the power button. The drive is set up again by
+        # the first read after it.
+        s = len(t())
+        palette_select(g['key'], 'Sleep', palette_commands(ROOT))
+        q.key('ret')
+        g['wait'](r'\[sexdrive\.sleep\] asleep=1 flush=0x0', s, 60)
+        time.sleep(3)
+        s = len(t())
+        q.cmd('system_powerdown')
+        g['wait'](r'\[sexdrive\.sleep\] asleep=0 ', s, 60)
+        q.key('esc')  # the launcher is still open
+        time.sleep(2)
+        s = len(t())
+        expect('cat /media/GAMES/later.txt', r'\[spindle.fs.cat\] read after sleep')
+        g['wait'](r'\[sexdrive\.nvme2\.up\] ', s, 5)
     finally:
         g['stop']()
     assert sha(second) == before, 'the second drive was written to'
-    print('[gate.second_drive.result] PASS mounted=1 journal=in_memory writes_refused=5 drive_unchanged=1')
+    print('[gate.second_drive.result] PASS mounted=1 journal=in_memory writes_refused=5 slept=1 drive_unchanged=1')
 
 
 if __name__ == '__main__':

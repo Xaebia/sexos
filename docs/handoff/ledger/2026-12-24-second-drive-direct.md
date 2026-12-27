@@ -37,6 +37,7 @@ flight, and stayed lost until a restart. Two changes:
   takes the first drive's queue down with it.
 
 **x17 with both changes, v648:** 9.5 GB in four runs at 3,220 MiB/s against 1,233 the ordinary way, same
-bytes, no drive error. Images v651 to v659 loaded from it without one too.
+bytes, no drive error. Images v651 to v659 loaded from it without one too. v674 (this
+branch on the master of 2026-12-26): 3,220 MiB/s against 1,257, same bytes, no drive or IOMMU error.
 
 The gate makes the emulated drive stall in the middle of a direct read and checks the bytes.
