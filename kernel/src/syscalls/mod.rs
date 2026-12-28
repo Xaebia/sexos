@@ -144,9 +144,9 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
             // The hang probe: this service is stuck mid-request until the hang watch ends
             // it. Each wake runs the same syscall instruction again (it is 2 bytes long).
             if crate::service_restart::frozen(pd) {
-                // The user RIP a resume returns to is the entry stub's saved rcx (see
-                // `scheduler::yield_and_switch`: SyscallRegs + 72 + 112).
-                unsafe { *((regs as *mut _ as *mut u8).add(184) as *mut u64) -= 2; }
+                // `regs` is the in-place `SyscallRegs` inside `syscall_entry`'s frame;
+                // `regs.rcx` is the saved user RIP that resume returns to.
+                regs.rcx -= 2;
                 loop { unsafe { crate::scheduler::park_current_unless(regs as *const _, || false); } }
             }
         }

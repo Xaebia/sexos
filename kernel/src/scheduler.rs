@@ -1206,19 +1206,20 @@ pub unsafe fn yield_and_switch(regs_ptr: *const crate::interrupts::SyscallRegs) 
     let current = sched.current_task.load(Ordering::Acquire);
     if !current.is_null() {
         let ctx = &mut (*current).context;
-        // LAYOUT DEPENDENCY: base = regs_ptr + 72 = rbp in syscall_entry's frame.
-        // User RSP is at base+128 (f[16]), SS is 0x23, CS is 0x2B.
-        let f = *((regs_ptr as u64 + 72u64) as *const [u64; 17]);
-        let (rax, rip, rfl, rsp) = ((*regs_ptr).rax, f[14], f[15], f[16]);
+        // LAYOUT DEPENDENCY: base = regs_ptr - 56 = rbp in syscall_entry's frame.
+        // f[0..6] = r15..rbp, f[6] = pkru, f[7..16] = SyscallRegs (rax,rdi,rsi,rdx,r10,r8,r9,rcx,r11),
+        // f[16] = user RSP (base+128). SS is 0x23, CS is 0x2B.
+        let f = *((regs_ptr as u64).wrapping_sub(56u64) as *const [u64; 17]);
+        let (rax, rip, rfl, rsp) = (f[7], f[14], f[15], f[16]);
         // (*current).kstack_top = fixed alloc top (not ctx.kstack_top which drifts).
         let ksp_base = (*current).kstack_top.wrapping_sub(168);
         let p = ksp_base as *mut u64;
-        *(p as *mut [u64; 8]) = [rax, f[4], rip, f[10], f[5], f[11], f[12], f[8]];
-        *(p.add(8) as *mut [u64; 8]) = [f[7], f[9], rfl, f[3], f[2], f[1], f[0], 0];
+        *(p as *mut [u64; 8]) = [rax, f[4], rip, f[10], f[5], f[9], f[8], f[12]];
+        *(p.add(8) as *mut [u64; 8]) = [f[13], f[11], rfl, f[3], f[2], f[1], f[0], 0];
         *(p.add(16) as *mut [u64; 5]) = [rip, 0x2B, rfl, rsp, 0x23];
         let c = ctx as *mut TaskContext as *mut u64;
-        *(c as *mut [u64; 8]) = [f[0], f[1], f[2], f[3], rfl, f[9], f[7], f[8]];
-        *(c.add(8) as *mut [u64; 9]) = [f[12], f[11], f[5], f[10], rip, f[4], rax, 0, f[6]];
+        *(c as *mut [u64; 8]) = [f[0], f[1], f[2], f[3], rfl, f[11], f[13], f[12]];
+        *(c.add(8) as *mut [u64; 9]) = [f[8], f[9], f[5], f[10], rip, f[4], rax, 0, f[6]];
         *(c.add(18) as *mut [u64; 5]) = [rip, 0x2B, rfl, rsp, 0x23];
         ctx.kstack_top = ksp_base;
         let yield_n = SCHED_YIELD_SAVED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
