@@ -93,8 +93,14 @@ pub fn paste(text: &[u8], bracketed: bool) -> Vec<u8> {
     if bracketed { out.extend_from_slice(b"\x1b[200~"); }
     let mut i = 0;
     while i < text.len() {
-        if text[i..].starts_with(b"\x1b[201~") { i += 6; continue; }
-        match text[i] { b'\r' if text.get(i + 1) == Some(&b'\n') => {} b'\n' => out.push(b'\r'), b => out.push(b) }
+        match text[i] {
+            b'\r' if text.get(i + 1) == Some(&b'\n') => {}
+            b'\n' => out.push(b'\r'),
+            b => out.push(b),
+        }
+        if bracketed && out.len() >= 12 && out.ends_with(b"\x1b[201~") {
+            out.truncate(out.len() - 6);
+        }
         i += 1;
     }
     if bracketed { out.extend_from_slice(b"\x1b[201~"); }
