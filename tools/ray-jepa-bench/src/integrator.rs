@@ -22,6 +22,7 @@ pub const INDIRECT_DIFFUSE_CLAMP: f32 = 8.0;
 pub struct PathSample {
     pub radiance: Vec3,
     pub raw_luminance: f32,
+    pub clamped_energy_loss: f32,
     pub albedo: Vec3,
     pub normal: Vec3,
     pub depth: f32,
@@ -100,23 +101,28 @@ pub fn trace_pixel_sample(
             } else {
                 light.emission * 0.25
             };
-            if seen_diffuse {
-                let m = emit.max_component();
-                if m > INDIRECT_DIFFUSE_CLAMP {
-                    let scaled = emit * (INDIRECT_DIFFUSE_CLAMP / m);
-                    clamped_energy_loss += throughput.hadamard(emit - scaled).luminance().max(0.0);
-                    emit = scaled;
-                }
-            }
-            if prev_was_specular {
-                radiance += throughput.hadamard(emit);
+            let weight = if prev_was_specular {
+                1.0
             } else {
                 let cos_l = (-ray.dir).dot(hit.normal).max(0.0);
                 if cos_l > 1e-5 {
                     let pdf_l = (hit.t * hit.t) / (light.area * cos_l).max(1e-6);
-                    let w = mis_power_heuristic(prev_bsdf_pdf, pdf_l);
-                    radiance += throughput.hadamard(emit) * w;
+                    mis_power_heuristic(prev_bsdf_pdf, pdf_l)
+                } else {
+                    0.0
                 }
+            };
+            if weight > 0.0 {
+                if seen_diffuse {
+                    let m = emit.max_component();
+                    if m > INDIRECT_DIFFUSE_CLAMP {
+                        let scaled = emit * (INDIRECT_DIFFUSE_CLAMP / m);
+                        clamped_energy_loss +=
+                            throughput.hadamard(emit - scaled).luminance().max(0.0) * weight;
+                        emit = scaled;
+                    }
+                }
+                radiance += throughput.hadamard(emit) * weight;
             }
             break;
         }
@@ -224,15 +230,18 @@ pub fn trace_pixel_sample(
     }
     let raw_luminance = radiance.luminance();
     let max_c = radiance.max_component();
-    let mut clamped = clamped_energy_loss > 5.0;
+    let mut clamped = clamped_energy_loss > 0.0;
     if max_c > FIREFLY_CLAMP {
-        radiance = radiance * (FIREFLY_CLAMP / max_c);
+        let scaled = radiance * (FIREFLY_CLAMP / max_c);
+        clamped_energy_loss += (radiance - scaled).luminance().max(0.0);
+        radiance = scaled;
         clamped = true;
     }
 
     PathSample {
         radiance,
         raw_luminance,
+        clamped_energy_loss,
         albedo: primary_albedo,
         normal: primary_normal,
         depth: primary_depth,

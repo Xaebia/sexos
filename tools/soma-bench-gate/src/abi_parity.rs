@@ -8,7 +8,6 @@
 
 use crate::json;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 const EXPECTED_DOMAINS: &[(&str, u32)] = &[
@@ -53,6 +52,22 @@ const EXPECTED_DVFS_PHASE: &[(&str, u32)] = &[
     ("BURST", 3),
 ];
 
+const EXPECTED_SURPRISE_OFFSETS: &[(&str, u32)] = &[
+    ("epoch", 0),
+    ("domain", 8),
+    ("tile_or_id", 10),
+    ("surprise_q16", 12),
+    ("energy_budget", 16),
+    ("confidence_q16", 20),
+    ("verifier_flags", 22),
+    ("hyp_fp16", 24),
+    ("pad", 26),
+    ("reserved", 28),
+    ("latent_hash", 32),
+    ("telepathy", 40),
+    ("tail_reserved", 56),
+];
+
 const EXPECTED_ADVISORY_OFFSETS: &[(&str, u32)] = &[
     ("epoch", 0),
     ("prefetch_lba", 8),
@@ -70,6 +85,8 @@ const EXPECTED_ADVISORY_OFFSETS: &[(&str, u32)] = &[
 
 const EXPECTED_ADVISORY_ALIGN: &[(&str, u32)] = &[("AdvisoryPolicySlot", 64)];
 
+const MAX_EXPR_DEPTH: usize = 64;
+
 #[derive(Clone, Debug)]
 pub struct ParsedAbi {
     pub label: String,
@@ -79,9 +96,12 @@ pub struct ParsedAbi {
     pub struct_aligns: BTreeMap<String, u32>,
     pub burst_classes: BTreeMap<String, u32>,
     pub dvfs_phases: BTreeMap<String, u32>,
+    pub surprise_offsets: BTreeMap<String, u32>,
+    pub surprise_layout_offsets: BTreeMap<String, u32>,
     pub advisory_offsets: BTreeMap<String, u32>,
     pub advisory_layout_offsets: BTreeMap<String, u32>,
     pub has_full_abi_items: bool,
+    pub has_surprise_struct: bool,
     pub has_advisory_struct: bool,
     pub uses_kernel_advisory_alias: bool,
     pub has_domain_enum: bool,
@@ -128,8 +148,8 @@ pub fn check_abi_parity_with_options(
     skip_missing_mirrors: bool,
 ) -> Result<ParityReport, String> {
     let rust_src = load_rust_abi_with_sibling_policy(rust_abi_path)?;
-    let c_src = fs::read_to_string(c_header_path)
-        .map_err(|e| format!("failed to read C header {}: {e}", c_header_path.display()))?;
+    let c_src = crate::read_file_bounded(c_header_path, crate::MAX_INPUT_BYTES)
+        .map_err(|e| format!("failed to read C header: {e}"))?;
 
     let rust_parsed = parse_rust_abi("rust-abi", &rust_src);
     let c_parsed = parse_c_header("c-header", &c_src);
@@ -138,23 +158,49 @@ pub fn check_abi_parity_with_options(
     let mut checked_sources = vec![rust_parsed.label.clone(), c_parsed.label.clone()];
     let mut skipped_sources = Vec::new();
 
-    // Rust ABI and C11 header are ALWAYS strictly checked for full ABI parity.
+    // Rust ABI and C11 header are ALWAYS strictly checked for full ABI parity,
+    // including TelepathyPacket/SurpriseEvent sizes, alignment, and field offsets.
     for src in [&rust_parsed, &c_parsed] {
         compare_map(&src.label, "JepaDomain", EXPECTED_DOMAINS, &src.domains, &mut mismatches);
         compare_map(&src.label, "VERIFY_*", EXPECTED_VERIFY, &src.verify_flags, &mut mismatches);
         compare_map(&src.label, "struct size", EXPECTED_SIZES, &src.struct_sizes, &mut mismatches);
+        check_expected_key(
+            &src.label,
+            "struct align",
+            "SurpriseEvent",
+            64,
+            &src.struct_aligns,
+            &mut mismatches,
+        );
+        compare_map(
+            &src.label,
+            "SurpriseEvent layout offset",
+            EXPECTED_SURPRISE_OFFSETS,
+            &src.surprise_layout_offsets,
+            &mut mismatches,
+        );
+        if !src.surprise_offsets.is_empty() {
+            compare_map(
+                &src.label,
+                "SurpriseEvent offset_of!",
+                EXPECTED_SURPRISE_OFFSETS,
+                &src.surprise_offsets,
+                &mut mismatches,
+            );
+        }
     }
 
     // Validate AdvisoryPolicySlot alignment & field offsets on Rust ABI and C11 header
     // whenever the struct definition is present (always true for sex-soma-abi + sex_soma_abi.h).
     if rust_parsed.has_advisory_struct
-        || !rust_parsed.struct_aligns.is_empty()
+        || rust_parsed.struct_aligns.contains_key("AdvisoryPolicySlot")
         || !rust_parsed.advisory_layout_offsets.is_empty()
     {
-        compare_map(
+        check_expected_key(
             &rust_parsed.label,
             "struct align",
-            EXPECTED_ADVISORY_ALIGN,
+            "AdvisoryPolicySlot",
+            64,
             &rust_parsed.struct_aligns,
             &mut mismatches,
         );
@@ -187,13 +233,14 @@ pub fn check_abi_parity_with_options(
     }
 
     if c_parsed.has_advisory_struct
-        || !c_parsed.struct_aligns.is_empty()
+        || c_parsed.struct_aligns.contains_key("AdvisoryPolicySlot")
         || !c_parsed.advisory_layout_offsets.is_empty()
     {
-        compare_map(
+        check_expected_key(
             &c_parsed.label,
             "struct align",
-            EXPECTED_ADVISORY_ALIGN,
+            "AdvisoryPolicySlot",
+            64,
             &c_parsed.struct_aligns,
             &mut mismatches,
         );
@@ -204,6 +251,15 @@ pub fn check_abi_parity_with_options(
             &c_parsed.advisory_layout_offsets,
             &mut mismatches,
         );
+        if !c_parsed.advisory_offsets.is_empty() {
+            compare_map(
+                &c_parsed.label,
+                "AdvisoryPolicySlot offsetof",
+                EXPECTED_ADVISORY_OFFSETS,
+                &c_parsed.advisory_offsets,
+                &mut mismatches,
+            );
+        }
     }
 
     if let Some(kpath) = kernel_advisory_path {
@@ -211,10 +267,9 @@ pub fn check_abi_parity_with_options(
             skipped_sources.push(format!("kernel-advisory ({})", kpath.display()));
             None
         } else {
-            Some(fs::read_to_string(kpath).map_err(|e| {
+            Some(crate::read_file_bounded(kpath, crate::MAX_INPUT_BYTES).map_err(|e| {
                 format!(
-                    "missing or unreadable kernel-advisory {}: {e} (pass --skip-kernel-advisory or --skip-missing-mirrors if not yet created)",
-                    kpath.display()
+                    "missing or unreadable kernel-advisory: {e} (pass --skip-kernel-advisory or --skip-missing-mirrors if not yet created)"
                 )
             })?)
         };
@@ -366,9 +421,8 @@ pub fn check_abi_parity_with_options(
             ));
             continue;
         }
-        let msrc = fs::read_to_string(mpath).map_err(|e| {
-            format!("missing or unreadable extra-mirror {}: {e}", mpath.display())
-        })?;
+        let msrc = crate::read_file_bounded(mpath, crate::MAX_INPUT_BYTES)
+            .map_err(|e| format!("missing or unreadable extra-mirror: {e}"))?;
         let base_label = format!(
             "extra-mirror:{}",
             mpath
@@ -446,9 +500,111 @@ pub fn check_abi_parity_with_options(
             );
         }
 
+        if m_parsed.struct_sizes.contains_key("TelepathyPacket") {
+            matched_any = true;
+            check_expected_key(
+                &label,
+                "struct size",
+                "TelepathyPacket",
+                16,
+                &m_parsed.struct_sizes,
+                &mut mismatches,
+            );
+        }
+
+        if m_parsed.has_surprise_struct
+            || m_parsed.struct_sizes.contains_key("SurpriseEvent")
+            || m_parsed.struct_aligns.contains_key("SurpriseEvent")
+            || !m_parsed.surprise_offsets.is_empty()
+            || !m_parsed.surprise_layout_offsets.is_empty()
+        {
+            matched_any = true;
+            check_expected_key(
+                &label,
+                "struct size",
+                "SurpriseEvent",
+                64,
+                &m_parsed.struct_sizes,
+                &mut mismatches,
+            );
+            check_expected_key(
+                &label,
+                "struct align",
+                "SurpriseEvent",
+                64,
+                &m_parsed.struct_aligns,
+                &mut mismatches,
+            );
+            if m_parsed.has_surprise_struct || !m_parsed.surprise_layout_offsets.is_empty() {
+                compare_map(
+                    &label,
+                    "SurpriseEvent layout offset",
+                    EXPECTED_SURPRISE_OFFSETS,
+                    &m_parsed.surprise_layout_offsets,
+                    &mut mismatches,
+                );
+            }
+            if !m_parsed.surprise_offsets.is_empty() {
+                compare_map(
+                    &label,
+                    "SurpriseEvent offset_of!",
+                    EXPECTED_SURPRISE_OFFSETS,
+                    &m_parsed.surprise_offsets,
+                    &mut mismatches,
+                );
+            }
+        }
+
+        if m_parsed.has_advisory_struct
+            || m_parsed.struct_sizes.contains_key("AdvisoryPolicySlot")
+            || m_parsed.struct_aligns.contains_key("AdvisoryPolicySlot")
+            || !m_parsed.advisory_offsets.is_empty()
+            || !m_parsed.advisory_layout_offsets.is_empty()
+        {
+            matched_any = true;
+            check_expected_key(
+                &label,
+                "struct size",
+                "AdvisoryPolicySlot",
+                64,
+                &m_parsed.struct_sizes,
+                &mut mismatches,
+            );
+            if m_parsed.has_advisory_struct
+                || m_parsed.struct_aligns.contains_key("AdvisoryPolicySlot")
+            {
+                check_expected_key(
+                    &label,
+                    "struct align",
+                    "AdvisoryPolicySlot",
+                    64,
+                    &m_parsed.struct_aligns,
+                    &mut mismatches,
+                );
+            }
+            if m_parsed.has_advisory_struct || !m_parsed.advisory_layout_offsets.is_empty() {
+                compare_map(
+                    &label,
+                    "AdvisoryPolicySlot layout offset",
+                    EXPECTED_ADVISORY_OFFSETS,
+                    &m_parsed.advisory_layout_offsets,
+                    &mut mismatches,
+                );
+            }
+            if !m_parsed.advisory_offsets.is_empty() {
+                compare_map(
+                    &label,
+                    "AdvisoryPolicySlot offset_of!",
+                    EXPECTED_ADVISORY_OFFSETS,
+                    &m_parsed.advisory_offsets,
+                    &mut mismatches,
+                );
+            }
+        }
+
         if !matched_any {
             mismatches.push(format!(
-                "[{label}] no recognized ABI constants (JepaDomain, VERIFY_*, BurstClass, DvfsPhase) found"
+                "[{label}] no recognized ABI constants (JepaDomain, VERIFY_*, BurstClass, DvfsPhase, TelepathyPacket, SurpriseEvent, AdvisoryPolicySlot) found"
             ));
         }
     }
@@ -476,24 +632,37 @@ fn unique_source_label(existing: &[String], base: String) -> String {
 }
 
 fn load_rust_abi_with_sibling_policy(rust_abi_path: &Path) -> Result<String, String> {
-    let mut text = fs::read_to_string(rust_abi_path)
-        .map_err(|e| format!("failed to read rust-abi {}: {e}", rust_abi_path.display()))?;
+    let mut text = crate::read_file_bounded(rust_abi_path, crate::MAX_INPUT_BYTES)
+        .map_err(|e| format!("failed to read rust-abi: {e}"))?;
     if !text.contains("size_of::<AdvisoryPolicySlot>") {
         if let Some(parent) = rust_abi_path.parent() {
             let policy_path = parent.join("policy.rs");
             if policy_path.is_file() {
-                let policy_text = fs::read_to_string(&policy_path).map_err(|e| {
-                    format!(
-                        "failed to read sibling policy.rs {}: {e}",
-                        policy_path.display()
-                    )
-                })?;
+                let policy_text = crate::read_file_bounded(&policy_path, crate::MAX_INPUT_BYTES)
+                    .map_err(|e| format!("failed to read sibling policy.rs: {e}"))?;
                 text.push('\n');
                 text.push_str(&policy_text);
             }
         }
     }
     Ok(text)
+}
+
+fn check_expected_key(
+    label: &str,
+    kind: &str,
+    key: &str,
+    want: u32,
+    actual: &BTreeMap<String, u32>,
+    mismatches: &mut Vec<String>,
+) {
+    match actual.get(key) {
+        Some(&got) if got == want => {}
+        Some(&got) => mismatches.push(format!(
+            "[{label}] {kind} `{key}` value mismatch: expected {want}, found {got}"
+        )),
+        None => mismatches.push(format!("[{label}] missing {kind} `{key}` (expected {want})")),
+    }
 }
 
 fn compare_map(
@@ -542,13 +711,15 @@ fn compare_subset(
 }
 
 pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
-    let cleaned = strip_c_style_comments(src);
+    let cleaned = strip_c_style_comments(src, true);
     let mut domains = BTreeMap::new();
     let mut verify_flags = BTreeMap::new();
     let mut struct_sizes = BTreeMap::new();
     let mut struct_aligns = BTreeMap::new();
     let mut burst_classes = BTreeMap::new();
     let mut dvfs_phases = BTreeMap::new();
+    let mut surprise_offsets = BTreeMap::new();
+    let mut surprise_layout_offsets = BTreeMap::new();
     let mut advisory_offsets = BTreeMap::new();
     let mut advisory_layout_offsets = BTreeMap::new();
 
@@ -559,20 +730,14 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
         parse_rust_enum_variants(body, &mut domains);
     } else {
         // Fallback: allow constant mirrors `pub const DOMAIN_OS_KERNEL: u16 = 1;`
-        // or `pub const JEPA_DOMAIN_RAY_HOUSE: u16 = 6;`.
-        for line in cleaned.lines() {
-            let t = line.trim();
-            let rest = t
-                .strip_prefix("pub const JEPA_DOMAIN_")
-                .or_else(|| t.strip_prefix("const JEPA_DOMAIN_"))
-                .or_else(|| t.strip_prefix("pub const DOMAIN_"))
-                .or_else(|| t.strip_prefix("const DOMAIN_"));
-            if let Some(rest) = rest {
-                if let Some((lhs, rhs)) = rest.split_once('=') {
-                    let name = lhs.split(':').next().unwrap_or("").trim().to_ascii_uppercase();
-                    if let Some(val) = eval_u32_expr(rhs.trim_end_matches(';')) {
-                        domains.insert(name, val);
-                    }
+        // or `pub const JEPA_DOMAIN_RAY_HOUSE: u16 = 6;` across newlines.
+        for (name, expr) in iter_rust_const_decls(&cleaned) {
+            if let Some(rest) = name
+                .strip_prefix("JEPA_DOMAIN_")
+                .or_else(|| name.strip_prefix("DOMAIN_"))
+            {
+                if let Some(val) = eval_u32_expr(expr) {
+                    domains.insert(rest.to_ascii_uppercase(), val);
                 }
             }
         }
@@ -589,36 +754,36 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
         parse_rust_enum_variants(body, &mut dvfs_phases);
     }
 
-    // Parse `pub const VERIFY_*: ... = <expr>;`.
-    for line in cleaned.lines() {
-        let t = line.trim();
-        let rest = t
-            .strip_prefix("pub const VERIFY_")
-            .or_else(|| t.strip_prefix("const VERIFY_"));
-        if let Some(r) = rest {
-            if let Some((lhs, rhs)) = r.split_once('=') {
-                let raw_name = lhs.split(':').next().unwrap_or("").trim();
-                let key = format!("VERIFY_{raw_name}");
-                if let Some(val) = eval_u32_expr(rhs.trim_end_matches(';')) {
-                    verify_flags.insert(key, val);
-                }
+    // Parse `const VERIFY_*: ... = <expr>;` across newlines.
+    let mut consts = BTreeMap::new();
+    for (name, expr) in iter_rust_const_decls(&cleaned) {
+        if let Some(val) = eval_u32_expr(expr) {
+            if name.starts_with("VERIFY_") {
+                verify_flags.insert(name.to_string(), val);
             }
+            consts.insert(name.to_string(), val);
         }
     }
 
     let compact: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
-    let consts = parse_rust_consts(&cleaned);
     let uses_kernel_advisory_alias = cleaned.contains("struct AdvisorySlot")
         || compact.contains("size_of::<AdvisorySlot>")
         || compact.contains("align_of::<AdvisorySlot>")
         || compact.contains("offset_of!(AdvisorySlot,");
 
     // Parse `size_of::<StructName>() == N` and `assert_eq!(size_of::<StructName>(), N)`.
-    parse_rust_metric_asserts(&compact, "size_of::<", &consts, &mut struct_sizes, true);
+    parse_rust_metric_asserts(&compact, "size_of::<", &consts, &mut struct_sizes, true, true);
     // Parse `align_of::<StructName>() == N` and `assert_eq!(align_of::<StructName>(), N)`.
-    parse_rust_metric_asserts(&compact, "align_of::<", &consts, &mut struct_aligns, false);
-    // Parse `offset_of!(AdvisorySlot|AdvisoryPolicySlot, field) == N` (and `assert_eq!` form).
-    parse_rust_offset_of_asserts(&compact, &consts, &mut advisory_offsets);
+    parse_rust_metric_asserts(&compact, "align_of::<", &consts, &mut struct_aligns, false, true);
+    // Parse `offset_of!(AdvisorySlot|AdvisoryPolicySlot|SurpriseEvent, field) == N`.
+    parse_rust_offset_of_asserts(&compact, &consts, &mut advisory_offsets, &mut surprise_offsets);
+
+    // Compute layout offsets from `struct SurpriseEvent`.
+    let surprise_body = extract_brace_block(&cleaned, "struct SurpriseEvent");
+    let has_surprise_struct = surprise_body.is_some();
+    if let Some(body) = surprise_body {
+        compute_rust_struct_offsets(body, &mut surprise_layout_offsets);
+    }
 
     // Compute layout offsets from `struct AdvisorySlot` / `struct AdvisoryPolicySlot`.
     let advisory_body = extract_brace_block(&cleaned, "struct AdvisorySlot")
@@ -645,15 +810,106 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
         struct_aligns,
         burst_classes,
         dvfs_phases,
+        surprise_offsets,
+        surprise_layout_offsets,
         advisory_offsets,
         advisory_layout_offsets,
         has_full_abi_items,
+        has_surprise_struct,
         has_advisory_struct,
         uses_kernel_advisory_alias,
         has_domain_enum,
         has_burst_enum,
         has_dvfs_enum,
     }
+}
+
+/// Yield `(NAME, expr_str)` for Rust `const NAME: T = expr;` items spanning arbitrary lines,
+/// ignoring string literals.
+fn iter_rust_const_decls(cleaned: &str) -> Vec<(&str, &str)> {
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip raw string literals.
+        if let Some((plen, hashes)) = match_rust_raw_string_prefix(bytes, i) {
+            i += plen;
+            while i < bytes.len() {
+                if bytes[i] == b'"'
+                    && i + 1 + hashes <= bytes.len()
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip normal double-quoted string literals.
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Match `const` keyword on word boundary followed by whitespace.
+        if cleaned[i..].starts_with("const") {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_kw = i + 5;
+            if left_ok && after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
+                let mut j = after_kw;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let name_start = j;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let name = &cleaned[name_start..j];
+                if !name.is_empty() && name != "_" {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    // Allow optional `: Type` before `=`.
+                    if bytes.get(j) == Some(&b':') {
+                        j += 1;
+                        while j < bytes.len() && bytes[j] != b'=' && bytes[j] != b';' {
+                            j += 1;
+                        }
+                    }
+                    if bytes.get(j) == Some(&b'=') {
+                        let expr_start = j + 1;
+                        let mut k = expr_start;
+                        while k < bytes.len() && bytes[k] != b';' {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b';' {
+                            let expr = cleaned[expr_start..k].trim();
+                            out.push((name, expr));
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ch) = cleaned[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn parse_rust_enum_variants(body: &str, out: &mut BTreeMap<String, u32>) {
@@ -671,38 +927,17 @@ fn parse_rust_enum_variants(body: &str, out: &mut BTreeMap<String, u32>) {
     }
 }
 
-fn canonical_rust_struct(type_name: &str, include_non_advisory: bool) -> Option<&'static str> {
+fn canonical_rust_struct(
+    type_name: &str,
+    include_telepathy: bool,
+    include_surprise: bool,
+) -> Option<&'static str> {
     match type_name {
         "AdvisoryPolicySlot" | "AdvisorySlot" => Some("AdvisoryPolicySlot"),
-        "TelepathyPacket" if include_non_advisory => Some("TelepathyPacket"),
-        "SurpriseEvent" if include_non_advisory => Some("SurpriseEvent"),
+        "TelepathyPacket" if include_telepathy => Some("TelepathyPacket"),
+        "SurpriseEvent" if include_surprise => Some("SurpriseEvent"),
         _ => None,
     }
-}
-
-fn parse_rust_consts(cleaned: &str) -> BTreeMap<String, u32> {
-    let mut consts = BTreeMap::new();
-    for line in cleaned.lines() {
-        let t = line.trim();
-        let rest = t
-            .strip_prefix("pub const ")
-            .or_else(|| t.strip_prefix("const "));
-        if let Some(r) = rest {
-            if let Some((lhs, rhs)) = r.split_once('=') {
-                let name = lhs.split(':').next().unwrap_or("").trim();
-                if name.is_empty()
-                    || name == "_"
-                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    continue;
-                }
-                if let Some(val) = eval_u32_expr(rhs.trim_end_matches(';')) {
-                    consts.insert(name.to_string(), val);
-                }
-            }
-        }
-    }
-    consts
 }
 
 fn parse_rust_metric_asserts(
@@ -710,7 +945,8 @@ fn parse_rust_metric_asserts(
     needle: &str,
     consts: &BTreeMap<String, u32>,
     out: &mut BTreeMap<String, u32>,
-    include_non_advisory: bool,
+    include_telepathy: bool,
+    include_surprise: bool,
 ) {
     let mut start = 0usize;
     while let Some(rel) = compact[start..].find(needle) {
@@ -732,7 +968,9 @@ fn parse_rust_metric_asserts(
                 .unwrap_or(compact.len());
             let rhs = &compact[num_start..expr_end];
             if let Some(sz) = eval_u32_expr(rhs).or_else(|| consts.get(rhs).copied()) {
-                if let Some(canon) = canonical_rust_struct(type_name, include_non_advisory) {
+                if let Some(canon) =
+                    canonical_rust_struct(type_name, include_telepathy, include_surprise)
+                {
                     out.insert(canon.to_string(), sz);
                 }
             }
@@ -746,7 +984,8 @@ fn parse_rust_metric_asserts(
 fn parse_rust_offset_of_asserts(
     compact: &str,
     consts: &BTreeMap<String, u32>,
-    out: &mut BTreeMap<String, u32>,
+    advisory_out: &mut BTreeMap<String, u32>,
+    surprise_out: &mut BTreeMap<String, u32>,
 ) {
     let needle = "offset_of!(";
     let mut start = 0usize;
@@ -769,9 +1008,15 @@ fn parse_rust_offset_of_asserts(
                 .unwrap_or(compact.len());
             let rhs = &compact[val_start..expr_end];
             if let Some((ty, field)) = inside.split_once(',') {
-                if matches!(ty, "AdvisorySlot" | "AdvisoryPolicySlot") {
-                    if let Some(val) = eval_u32_expr(rhs).or_else(|| consts.get(rhs).copied()) {
-                        out.insert(field.to_string(), val);
+                if let Some(val) = eval_u32_expr(rhs).or_else(|| consts.get(rhs).copied()) {
+                    match ty {
+                        "AdvisorySlot" | "AdvisoryPolicySlot" => {
+                            advisory_out.insert(field.to_string(), val);
+                        }
+                        "SurpriseEvent" => {
+                            surprise_out.insert(field.to_string(), val);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -875,11 +1120,14 @@ fn compute_rust_struct_offsets(body: &str, out: &mut BTreeMap<String, u32>) {
 }
 
 pub fn parse_c_header(label: &str, src: &str) -> ParsedAbi {
-    let cleaned = strip_c_style_comments(src);
+    let cleaned = strip_c_style_comments(src, false);
     let mut domains = BTreeMap::new();
     let mut verify_flags = BTreeMap::new();
     let mut struct_sizes = BTreeMap::new();
     let mut struct_aligns = BTreeMap::new();
+    let mut surprise_offsets = BTreeMap::new();
+    let mut surprise_layout_offsets = BTreeMap::new();
+    let mut advisory_offsets = BTreeMap::new();
     let mut advisory_layout_offsets = BTreeMap::new();
     let mut align_macros = BTreeMap::new();
 
@@ -924,10 +1172,28 @@ pub fn parse_c_header(label: &str, src: &str) -> ParsedAbi {
         }
     }
 
+    let surprise_body = extract_brace_block(&cleaned, "struct sex_soma_surprise_event");
+    let has_surprise_struct = surprise_body.is_some();
+    if let Some(body) = surprise_body {
+        parse_c_struct_layout(
+            body,
+            &align_macros,
+            "SurpriseEvent",
+            &mut struct_aligns,
+            &mut surprise_layout_offsets,
+        );
+    }
+
     let advisory_body = extract_brace_block(&cleaned, "struct sex_soma_advisory_policy_slot");
     let has_advisory_struct = advisory_body.is_some();
     if let Some(body) = advisory_body {
-        parse_c_advisory_struct(body, &align_macros, &mut struct_aligns, &mut advisory_layout_offsets);
+        parse_c_struct_layout(
+            body,
+            &align_macros,
+            "AdvisoryPolicySlot",
+            &mut struct_aligns,
+            &mut advisory_layout_offsets,
+        );
     }
 
     let compact: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
@@ -978,11 +1244,46 @@ pub fn parse_c_header(label: &str, src: &str) -> ParsedAbi {
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
             if let Ok(al) = digits.parse::<u32>() {
-                if matches!(
-                    c_name,
-                    "sex_soma_advisory_policy_slot_t" | "structsex_soma_advisory_policy_slot"
-                ) {
-                    struct_aligns.insert("AdvisoryPolicySlot".to_string(), al);
+                let canonical = match c_name {
+                    "sex_soma_surprise_event_t" | "structsex_soma_surprise_event" => {
+                        Some("SurpriseEvent")
+                    }
+                    "sex_soma_advisory_policy_slot_t" | "structsex_soma_advisory_policy_slot" => {
+                        Some("AdvisoryPolicySlot")
+                    }
+                    _ => None,
+                };
+                if let Some(canon) = canonical {
+                    struct_aligns.insert(canon.to_string(), al);
+                }
+            }
+            start = num_start;
+        } else {
+            break;
+        }
+    }
+
+    // Parse C11 `offsetof(type, field) == N` static assertions.
+    let off_needle = "offsetof(";
+    let mut start = 0usize;
+    while let Some(rel) = compact[start..].find(off_needle) {
+        let s = start + rel + off_needle.len();
+        if let Some(end_eq) = compact[s..].find(")==") {
+            let inside = &compact[s..s + end_eq];
+            let num_start = s + end_eq + ")==".len();
+            let digits: String = compact[num_start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let (Some((ty, field)), Ok(off)) = (inside.split_once(','), digits.parse::<u32>()) {
+                match ty {
+                    "sex_soma_surprise_event_t" | "structsex_soma_surprise_event" => {
+                        surprise_offsets.insert(field.to_string(), off);
+                    }
+                    "sex_soma_advisory_policy_slot_t" | "structsex_soma_advisory_policy_slot" => {
+                        advisory_offsets.insert(field.to_string(), off);
+                    }
+                    _ => {}
                 }
             }
             start = num_start;
@@ -1001,9 +1302,12 @@ pub fn parse_c_header(label: &str, src: &str) -> ParsedAbi {
         struct_aligns,
         burst_classes: BTreeMap::new(),
         dvfs_phases: BTreeMap::new(),
-        advisory_offsets: BTreeMap::new(),
+        surprise_offsets,
+        surprise_layout_offsets,
+        advisory_offsets,
         advisory_layout_offsets,
         has_full_abi_items,
+        has_surprise_struct,
         has_advisory_struct,
         uses_kernel_advisory_alias: false,
         has_domain_enum: false,
@@ -1022,9 +1326,10 @@ fn c_type_size_align(ty: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn parse_c_advisory_struct(
+fn parse_c_struct_layout(
     body: &str,
     align_macros: &BTreeMap<String, u32>,
+    struct_key: &str,
     struct_aligns: &mut BTreeMap<String, u32>,
     offsets: &mut BTreeMap<String, u32>,
 ) {
@@ -1053,8 +1358,8 @@ fn parse_c_advisory_struct(
             }
         }
         if let Some(al) = explicit_align {
-            let cur = struct_aligns.get("AdvisoryPolicySlot").copied().unwrap_or(1);
-            struct_aligns.insert("AdvisoryPolicySlot".to_string(), cur.max(al));
+            let cur = struct_aligns.get(struct_key).copied().unwrap_or(1);
+            struct_aligns.insert(struct_key.to_string(), cur.max(al));
         }
         if tokens.len() < 2 {
             continue;
@@ -1115,7 +1420,7 @@ fn match_rust_raw_string_prefix(bytes: &[u8], i: usize) -> Option<(usize, usize)
     }
 }
 
-fn strip_c_style_comments(src: &str) -> String {
+fn strip_c_style_comments(src: &str, nested: bool) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
@@ -1128,16 +1433,24 @@ fn strip_c_style_comments(src: &str) -> String {
             }
             continue;
         }
-        // Block comment `/* ... */`
+        // Block comment `/* ... */` (nested in Rust, flat in C11).
         if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
+            while i < bytes.len() && depth > 0 {
+                if nested && bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
-            i = (i + 2).min(bytes.len());
             continue;
         }
         // Raw string literal (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) preserved verbatim.
@@ -1218,20 +1531,32 @@ fn strip_c_style_comments(src: &str) -> String {
 }
 
 fn extract_brace_block<'a>(src: &'a str, marker: &str) -> Option<&'a str> {
-    let idx = src.find(marker)?;
-    let open = src[idx..].find('{')? + idx;
-    let mut depth = 0usize;
-    for (off, ch) in src[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&src[open + 1..open + off]);
+    let bytes = src.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = src[search..].find(marker) {
+        let idx = search + rel;
+        let end = idx + marker.len();
+        let left_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            let open = src[end..].find('{')? + end;
+            let mut depth = 0usize;
+            for (off, ch) in src[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(&src[open + 1..open + off]);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
+            return None;
         }
+        search = idx + 1;
     }
     None
 }
@@ -1260,11 +1585,13 @@ fn camel_to_screaming_snake(name: &str) -> String {
 }
 
 /// Evaluate constant unsigned integer expressions supporting literals (`0`, `0u`, `0x10`,
-/// `0b101`), parentheses, `+`, `<<`, and `|` with C/Rust operator precedence.
+/// `0b101`), parentheses (up to [`MAX_EXPR_DEPTH`]), `+`, `<<`, and `|` with C/Rust operator
+/// precedence.
 pub fn eval_u32_expr(expr: &str) -> Option<u32> {
     let mut p = ExprParser {
         bytes: expr.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_bitor()?;
     p.skip_ws();
@@ -1278,6 +1605,7 @@ pub fn eval_u32_expr(expr: &str) -> Option<u32> {
 struct ExprParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> ExprParser<'a> {
@@ -1342,8 +1670,13 @@ impl<'a> ExprParser<'a> {
     fn parse_atom(&mut self) -> Option<u32> {
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b'(') {
+            if self.depth >= MAX_EXPR_DEPTH {
+                return None;
+            }
+            self.depth += 1;
             self.pos += 1;
             let val = self.parse_bitor()?;
+            self.depth -= 1;
             self.skip_ws();
             if self.bytes.get(self.pos) != Some(&b')') {
                 return None;

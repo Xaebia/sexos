@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use crate::json::{self, Value};
-use std::fs;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
@@ -40,8 +39,8 @@ pub struct ReportCheck {
 }
 
 pub fn check_report_file(path: &Path, criteria: &ReportCriteria) -> Result<ReportCheck, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read report {}: {e}", path.display()))?;
+    let text = crate::read_file_bounded(path, crate::MAX_INPUT_BYTES)
+        .map_err(|e| format!("failed to read report: {e}"))?;
     check_report_json(&text, criteria)
 }
 
@@ -67,14 +66,10 @@ pub fn check_report_json(input: &str, criteria: &ReportCriteria) -> Result<Repor
         _ => failures.push("missing required non-empty field `host_arch`".into()),
     }
 
-    // 2. target_arch + host_prototype_only flag
+    // 2. target_arch + independent require_target validation + host_prototype_only flag
     let report_target = find_string(&root, &["target_arch"])
         .or_else(|| find_nested_string(&root, "env", &["target_arch"]))
         .or_else(|| find_nested_string(&root, "environment", &["target_arch"]));
-    let effective_target = criteria
-        .require_target
-        .clone()
-        .or_else(|| report_target.clone());
 
     let host_proto_val = root
         .get("host_prototype_only")
@@ -86,23 +81,49 @@ pub fn check_report_json(input: &str, criteria: &ReportCriteria) -> Result<Repor
         failures.push("anti-theater violation: `host_prototype_only` must be a boolean".into());
     }
 
-    let arch_mismatch = match (&host_arch, &effective_target) {
+    let host_vs_report_mismatch = match (&host_arch, &report_target) {
         (Some(h), Some(t)) => normalize_arch(h) != normalize_arch(t),
         _ => false,
     };
-    let host_prototype_only = host_proto_flag == Some(true) || arch_mismatch;
+    let mut req_mismatch = false;
+    if let Some(req) = &criteria.require_target {
+        match &report_target {
+            Some(t) if normalize_arch(t) != normalize_arch(req) => {
+                req_mismatch = true;
+                failures.push(format!(
+                    "anti-theater violation: report target_arch={t} != --require-target={req}"
+                ));
+            }
+            None => {
+                req_mismatch = true;
+                failures.push(format!(
+                    "anti-theater violation: --require-target={req} requested but report lacks `target_arch`"
+                ));
+            }
+            Some(_) => {}
+        }
+        if let Some(h) = &host_arch {
+            if normalize_arch(h) != normalize_arch(req) {
+                req_mismatch = true;
+                failures.push(format!(
+                    "anti-theater violation: host_arch={h} != --require-target={req}"
+                ));
+            }
+        }
+    }
+    let host_prototype_only = host_proto_flag == Some(true) || host_vs_report_mismatch || req_mismatch;
 
     if host_proto_flag == Some(true) {
         warnings.push(format!(
             "HOST_PROTOTYPE_ONLY: host_prototype_only=true (host_arch={}, target_arch={})",
             host_arch.as_deref().unwrap_or("<missing>"),
-            effective_target.as_deref().unwrap_or("<omitted>")
+            report_target.as_deref().unwrap_or("<omitted>")
         ));
-    } else if arch_mismatch {
+    } else if host_vs_report_mismatch {
         warnings.push(format!(
             "HOST_PROTOTYPE_ONLY: host_arch={} != target_arch={}",
             host_arch.as_deref().unwrap_or("<missing>"),
-            effective_target.as_deref().unwrap_or("<unspecified>")
+            report_target.as_deref().unwrap_or("<unspecified>")
         ));
     }
 
@@ -234,6 +255,16 @@ pub fn check_report_json(input: &str, criteria: &ReportCriteria) -> Result<Repor
         .or_else(|| find_nested_number(&root, "metrics", &["mj_per_token"]))
         .or_else(|| j_per_token.map(|j| j * 1_000.0));
 
+    if let Some(v) = p99_ns {
+        if v < 0.0 {
+            failures.push("`p99_ns` must be non-negative".into());
+        }
+    }
+    if let Some(v) = energy_mj_raw {
+        if v < 0.0 {
+            failures.push("`energy_mj` must be non-negative".into());
+        }
+    }
     if let Some(v) = energy_uj {
         if v < 0.0 {
             failures.push("`energy_uj` must be non-negative".into());
@@ -298,7 +329,7 @@ pub fn check_report_json(input: &str, criteria: &ReportCriteria) -> Result<Repor
 
     if let Some(limit) = criteria.max_p99_ns {
         match p99_ns {
-            Some(v) if v < 0.0 => failures.push("`p99_ns` must be non-negative".into()),
+            Some(v) if v < 0.0 => {}
             Some(v) if v > limit => failures.push(format!(
                 "kill criterion FAIL: p99_ns={v:.2} > max_p99_ns={limit:.2}"
             )),
@@ -327,7 +358,7 @@ pub fn check_report_json(input: &str, criteria: &ReportCriteria) -> Result<Repor
 
     if let Some(max_e) = criteria.max_energy_mj {
         match energy_mj {
-            Some(v) if v < 0.0 => failures.push("`energy_mj` must be non-negative".into()),
+            Some(v) if v < 0.0 => {}
             Some(v) if v > max_e => failures.push(format!(
                 "kill criterion FAIL: energy_mj={v:.3} > max_energy_mj={max_e:.3}"
             )),
@@ -352,13 +383,13 @@ pub fn check_report_json(input: &str, criteria: &ReportCriteria) -> Result<Repor
     }
 
     let passed = failures.is_empty();
-    let target_verified = passed && !host_prototype_only && effective_target.is_some();
+    let target_verified = passed && !host_prototype_only && report_target.is_some();
 
     Ok(ReportCheck {
         name,
         passed,
         host_arch,
-        target_arch: effective_target,
+        target_arch: report_target,
         host_prototype_only,
         target_verified,
         opt_level,

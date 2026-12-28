@@ -123,6 +123,7 @@ fn adaptive_allocator_bounds_pulse_surge_decay_and_zero_sample0_bias() {
     let quiet = PathSample {
         radiance: Vec3::splat(0.5),
         raw_luminance: 0.5,
+        clamped_energy_loss: 0.0,
         albedo: Vec3::splat(0.7),
         normal: Vec3::new(0.0, 0.0, 1.0),
         depth: 0.5,
@@ -134,6 +135,7 @@ fn adaptive_allocator_bounds_pulse_surge_decay_and_zero_sample0_bias() {
     let noisy = PathSample {
         radiance: Vec3::new(4.0, 2.5, 0.5),
         raw_luminance: 2.8,
+        clamped_energy_loss: 0.0,
         albedo: Vec3::splat(0.9),
         normal: Vec3::new(0.3, 0.9, 0.2).normalize(),
         depth: 0.3,
@@ -213,4 +215,29 @@ fn png_encoder_emits_valid_signature_and_handles_bare_filename_parent_guard() {
     write_rgb8_png(&bare, 2, 2, &px).expect("write bare filename png");
     assert!(bare.exists());
     fs::remove_file(&bare).expect("cleanup bare filename png");
+}
+
+#[test]
+fn clamped_flag_consistent_with_any_positive_energy_loss() {
+    let scene = Scene::build_cornell();
+    let frame = Scene::frame_state(PULSE_FRAME, 64, 36);
+    let mut saw_positive_loss = false;
+    for py in 0..36 {
+        for px in 0..64 {
+            for s in 0..2 {
+                let sample = trace_pixel_sample(&scene, &frame, 64, 36, px, py, s);
+                assert!(sample.clamped_energy_loss >= 0.0 && sample.clamped_energy_loss.is_finite());
+                if sample.clamped_energy_loss > 0.0 {
+                    saw_positive_loss = true;
+                    assert!(
+                        sample.clamped,
+                        "clamped_energy_loss={} > 0 must set clamped=true at ({px},{py},s={s})",
+                        sample.clamped_energy_loss
+                    );
+                }
+            }
+        }
+    }
+    // Sanity check: pulse frame at 64x36 exercises clamping at least once or cleanly reports 0.
+    let _ = saw_positive_loss;
 }

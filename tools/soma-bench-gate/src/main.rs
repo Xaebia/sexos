@@ -143,6 +143,7 @@ fn cmd_check_abi_parity(args: &[String]) -> Result<ExitCode, String> {
     let mut extra_mirrors: Vec<PathBuf> = Vec::new();
     let mut skip_kernel = false;
     let mut skip_missing_mirrors = false;
+    let mut strict_mirrors = false;
     let mut json_out = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -169,6 +170,7 @@ fn cmd_check_abi_parity(args: &[String]) -> Result<ExitCode, String> {
             }
             "--skip-kernel-advisory" => skip_kernel = true,
             "--skip-missing-mirrors" => skip_missing_mirrors = true,
+            "--strict-mirrors" => strict_mirrors = true,
             "--json" => json_out = true,
             other => return Err(format!("unknown flag `{other}`")),
         }
@@ -201,13 +203,20 @@ fn cmd_check_abi_parity(args: &[String]) -> Result<ExitCode, String> {
     };
     let mirror_refs: Vec<&std::path::Path> = extra_mirrors.iter().map(|p| p.as_path()).collect();
 
-    let res = abi_parity::check_abi_parity_with_options(
+    let mut res = abi_parity::check_abi_parity_with_options(
         &r,
         &c,
         k.as_deref(),
         &mirror_refs,
         skip_missing_mirrors,
     )?;
+    if strict_mirrors && !res.skipped_sources.is_empty() {
+        res.passed = false;
+        res.mismatches.push(format!(
+            "--strict-mirrors: {} mirror source(s) skipped",
+            res.skipped_sources.len()
+        ));
+    }
     if json_out {
         println!("{}", abi_parity::format_json(&res));
     } else {
@@ -244,12 +253,16 @@ soma-bench-gate — zero-dependency SexOS/Soma anti-theater, IP-firewall & ABI-p
 USAGE:
   soma-bench-gate check-report <path.json> [--require-target <arch>] [--max-p99-ns <N>] [--min-psnr-db <F>] [--max-energy-mj <F>] [--min-surprise-per-mj <F>] [--json]
   soma-bench-gate check-ip-firewall --ursula <dir> --pms <dir> [--scope runtime|all] [--json]
-  soma-bench-gate check-abi-parity [--abi-crate <dir>] [--rust-abi <path> --c-header <path>] [--kernel-advisory <path> | --skip-kernel-advisory] [--skip-missing-mirrors] [--extra-mirror <path>]... [--json]
+  soma-bench-gate check-abi-parity [--abi-crate <dir>] [--rust-abi <path> --c-header <path>] [--kernel-advisory <path> | --skip-kernel-advisory] [--skip-missing-mirrors] [--strict-mirrors] [--extra-mirror <path>]... [--json]
   soma-bench-gate self-test
 
+NOTES:
+  --skip-missing-mirrors returns exit 0 (PARTIAL pass) when skipped > 0.
+  --strict-mirrors fails (exit 1) whenever any mirror source is skipped (skipped > 0).
+
 EXIT CODES:
-  0  PASS
-  1  Gate FAIL (anti-theater, kill criterion, IP leak, or ABI mismatch)
+  0  PASS (or PARTIAL pass with --skip-missing-mirrors when --strict-mirrors is not set)
+  1  Gate FAIL (anti-theater, kill criterion, IP leak, read error, or ABI mismatch)
   2  CLI, I/O, or malformed input error"
     );
 }

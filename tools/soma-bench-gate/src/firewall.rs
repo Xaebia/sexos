@@ -12,8 +12,14 @@ const SKIP_DIRS: &[&str] = &["target", ".git", "docs", ".worktrees"];
 const URSULA_FORBIDDEN: &[&str] = &[
     "pms-education",
     "pms_education",
+    "sex-pms",
+    "sex_pms",
     "pms::",
     "pms_crate",
+    "use pms;",
+    "mod pms;",
+    "extern crate pms;",
+    "path = \"../pms\"",
     "Moan",
     "symp-chimera",
     "symp_chimera",
@@ -21,6 +27,8 @@ const URSULA_FORBIDDEN: &[&str] = &[
 ];
 
 const PMS_FORBIDDEN: &[&str] = &["ursula"];
+
+const MOAN_BENIGN_WORDS: &[&str] = &["moaning", "bemoan", "bemoaned", "bemoaning", "bemoans"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanSide {
@@ -78,6 +86,7 @@ pub struct FirewallReport {
     pub scope: ScanScope,
     pub scanned_files: usize,
     pub skipped_symlinks: usize,
+    pub read_errors: Vec<String>,
     pub leaks: Vec<Finding>,
     pub info_mentions: Vec<Finding>,
 }
@@ -109,13 +118,14 @@ pub fn check_firewall_with_scope(
         scope,
         scanned_files: 0,
         skipped_symlinks: 0,
+        read_errors: Vec::new(),
         leaks: Vec::new(),
         info_mentions: Vec::new(),
     };
 
     walk_dir(ursula_dir, ScanSide::Ursula, scope, &mut report)?;
     walk_dir(pms_dir, ScanSide::Pms, scope, &mut report)?;
-    report.passed = report.leaks.is_empty();
+    report.passed = report.leaks.is_empty() && report.read_errors.is_empty();
     Ok(report)
 }
 
@@ -139,7 +149,13 @@ fn walk_dir(
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
-    let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!("failed to read directory entry in {}: {e}", dir.display())
+        })?;
+        paths.push(entry.path());
+    }
     paths.sort();
 
     for path in paths {
@@ -179,10 +195,14 @@ fn walk_dir(
             continue;
         }
 
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue, // skip non-UTF-8 files cleanly
+        let bytes = match crate::read_bytes_bounded(&path, crate::MAX_INPUT_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                report.read_errors.push(e);
+                continue;
+            }
         };
+        let content = String::from_utf8_lossy(&bytes);
         let path_str = path.display().to_string();
 
         if is_doc_md {
@@ -600,14 +620,15 @@ fn find_tokens(haystack: &str, side: ScanSide) -> Vec<&'static str> {
     };
     let mut hits = Vec::new();
     for &pat in patterns {
-        let matched = if pat == "Moan" {
-            contains_word_ci(haystack, "moan")
-        } else if pat == "ursula" {
-            contains_word_ci(haystack, "ursula")
-        } else if pat == "pms::" {
-            contains_left_word_ci(haystack, "pms::")
-        } else {
-            contains_ci(haystack, pat)
+        let matched = match pat {
+            "Moan" => contains_substr_ci_except(haystack, "moan", MOAN_BENIGN_WORDS),
+            "ursula" => contains_ci(haystack, "ursula"),
+            "pms::" => contains_left_word_ci(haystack, "pms::"),
+            "use pms;" => contains_stmt_pms(haystack, "use"),
+            "mod pms;" => contains_stmt_pms(haystack, "mod"),
+            "extern crate pms;" => contains_extern_crate_pms(haystack),
+            "path = \"../pms\"" => contains_pms_path_dep(haystack),
+            _ => contains_ci(haystack, pat),
         };
         if matched {
             hits.push(pat);
@@ -637,20 +658,25 @@ fn contains_left_word_ci(haystack: &str, needle_lower: &str) -> bool {
     false
 }
 
-fn contains_word_ci(haystack: &str, needle_lower: &str) -> bool {
+/// Match `needle_lower` case-insensitively as a substring (catching CamelCase identifiers like
+/// `MoanSynth` and `loadMoan`), ignoring only exact benign English tokens in `allowlist`.
+fn contains_substr_ci_except(haystack: &str, needle_lower: &str, allowlist: &[&str]) -> bool {
     let h = haystack.to_ascii_lowercase();
     let hb = h.as_bytes();
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() || hb.len() < nb.len() {
-        return false;
-    }
     let mut start = 0usize;
     while let Some(rel) = h[start..].find(needle_lower) {
         let idx = start + rel;
-        let end = idx + nb.len();
-        let left_ok = idx == 0 || !is_word_byte(hb[idx - 1]);
-        let right_ok = end == hb.len() || !is_word_byte(hb[end]);
-        if left_ok && right_ok {
+        let end = idx + needle_lower.len();
+        let mut ws = idx;
+        while ws > 0 && is_ident_byte(hb[ws - 1]) {
+            ws -= 1;
+        }
+        let mut we = end;
+        while we < hb.len() && is_ident_byte(hb[we]) {
+            we += 1;
+        }
+        let token = &h[ws..we];
+        if !allowlist.contains(&token) {
             return true;
         }
         start = idx + 1;
@@ -658,8 +684,111 @@ fn contains_word_ci(haystack: &str, needle_lower: &str) -> bool {
     false
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_stmt_pms(haystack: &str, keyword: &str) -> bool {
+    let h = haystack.to_ascii_lowercase();
+    let hb = h.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = h[start..].find(keyword) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_ident_byte(hb[idx - 1]);
+        let after_kw = idx + keyword.len();
+        if left_ok && after_kw < hb.len() && hb[after_kw].is_ascii_whitespace() {
+            let mut j = after_kw;
+            while j < hb.len() && hb[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if h[j..].starts_with("pms") {
+                let mut k = j + 3;
+                while k < hb.len() && hb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < hb.len() && (hb[k] == b';' || hb[k] == b':' || hb[k] == b',') {
+                    return true;
+                }
+                if h[k..].starts_with("as")
+                    && (k + 2 == hb.len() || !is_ident_byte(hb[k + 2]))
+                {
+                    return true;
+                }
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_extern_crate_pms(haystack: &str) -> bool {
+    let h = haystack.to_ascii_lowercase();
+    let hb = h.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = h[start..].find("extern") {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_ident_byte(hb[idx - 1]);
+        let mut j = idx + "extern".len();
+        if left_ok && j < hb.len() && hb[j].is_ascii_whitespace() {
+            while j < hb.len() && hb[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if h[j..].starts_with("crate") {
+                let mut k = j + "crate".len();
+                if k < hb.len() && hb[k].is_ascii_whitespace() {
+                    while k < hb.len() && hb[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if h[k..].starts_with("pms") {
+                        let m = k + 3;
+                        if m == hb.len() || !is_ident_byte(hb[m]) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_pms_path_dep(haystack: &str) -> bool {
+    let h = haystack.to_ascii_lowercase();
+    let hb = h.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = h[start..].find("path") {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !is_ident_byte(hb[idx - 1]);
+        let mut j = idx + "path".len();
+        if left_ok {
+            while j < hb.len() && hb[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if hb.get(j) == Some(&b'=') {
+                j += 1;
+                while j < hb.len() && hb[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if matches!(hb.get(j), Some(b'"' | b'\'')) {
+                    let quote = hb[j];
+                    j += 1;
+                    if let Some(end_rel) = h[j..].find(quote as char) {
+                        let val = &h[j..j + end_rel];
+                        if val.contains("../pms")
+                            && val
+                                .split("../")
+                                .any(|seg| seg == "pms" || seg.starts_with("pms/"))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 fn clip_line(line: &str) -> String {
@@ -677,13 +806,17 @@ pub fn format_text(r: &FirewallReport) -> String {
     let mut out = String::new();
     let status = if r.passed { "PASS" } else { "FAIL" };
     out.push_str(&format!(
-        "IP-FIREWALL {status}: scope={} scanned_files={} leaks={} info_mentions={} skipped_symlinks={}\n",
+        "IP-FIREWALL {status}: scope={} scanned_files={} leaks={} read_errors={} info_mentions={} skipped_symlinks={}\n",
         r.scope.as_str(),
         r.scanned_files,
         r.leaks.len(),
+        r.read_errors.len(),
         r.info_mentions.len(),
         r.skipped_symlinks
     ));
+    for e in &r.read_errors {
+        out.push_str(&format!("ERROR: {e}\n"));
+    }
     for f in &r.leaks {
         out.push_str(&format!(
             "LEAK [{}] {}:{} matched `{}` | {}\n",
@@ -716,12 +849,14 @@ pub fn format_json(r: &FirewallReport) -> String {
             .collect::<Vec<_>>()
             .join(",")
     };
+    let read_errors: Vec<String> = r.read_errors.iter().map(|s| json::quote(s)).collect();
     format!(
-        "{{\"passed\":{},\"scope\":{},\"scanned_files\":{},\"skipped_symlinks\":{},\"leaks\":[{}],\"info_mentions\":[{}]}}",
+        "{{\"passed\":{},\"scope\":{},\"scanned_files\":{},\"skipped_symlinks\":{},\"read_errors\":[{}],\"leaks\":[{}],\"info_mentions\":[{}]}}",
         r.passed,
         json::quote(r.scope.as_str()),
         r.scanned_files,
         r.skipped_symlinks,
+        read_errors.join(","),
         fmt_list(&r.leaks),
         fmt_list(&r.info_mentions),
     )

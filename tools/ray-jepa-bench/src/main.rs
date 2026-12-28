@@ -20,8 +20,8 @@ use ray_jepa_bench::scene::{FrameState, Scene, NUM_FRAMES, PULSE_FRAME};
 use std::env;
 use std::fs;
 use std::hint::black_box;
-use std::path::PathBuf;
-use std::process;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::thread;
 use std::time::Instant;
 
@@ -66,38 +66,50 @@ struct FrameRender {
     telemetry_sample: Vec<SurpriseEventTelemetry>,
 }
 
-fn parse_out_dir() -> PathBuf {
+fn parse_out_dir_from(args: impl IntoIterator<Item = String>) -> Result<Option<PathBuf>, String> {
     let mut out_dir = PathBuf::from("./out");
-    let mut args = env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out-dir" => {
-                let val = args.next().unwrap_or_else(|| {
-                    eprintln!("error: --out-dir requires a path argument");
-                    process::exit(2);
-                });
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--out-dir requires a path argument".to_string())?;
+                if val.is_empty() {
+                    return Err("--out-dir requires a non-empty path".into());
+                }
                 out_dir = PathBuf::from(val);
             }
             "--help" | "-h" => {
                 println!("Usage: ray-jepa-bench [--out-dir <path>]");
                 println!("  --out-dir <path>  Output directory for PNGs and ray_jepa_metrics.json (default: ./out)");
-                process::exit(0);
+                return Ok(None);
             }
             other => {
                 if let Some(val) = other.strip_prefix("--out-dir=") {
                     if val.is_empty() {
-                        eprintln!("error: --out-dir= requires a non-empty path");
-                        process::exit(2);
+                        return Err("--out-dir= requires a non-empty path".into());
                     }
                     out_dir = PathBuf::from(val);
                 } else {
-                    eprintln!("error: unknown argument `{other}` (use --help)");
-                    process::exit(2);
+                    return Err(format!("unknown argument `{other}` (use --help)"));
                 }
             }
         }
     }
-    out_dir
+    Ok(Some(out_dir))
+}
+
+fn ensure_out_dir(out_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create output directory {}: {e}", out_dir.display()))?;
+    if !out_dir.is_dir() {
+        return Err(format!(
+            "output path is not a directory: {}",
+            out_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn render_uniform(
@@ -763,9 +775,21 @@ fn agg_summary(
     (avg_spp, total_rays, ray_red, ms_per_frame, psnr, rmse, drift, max_tile, pred_ms)
 }
 
-fn main() {
-    let out_dir = parse_out_dir();
-    fs::create_dir_all(&out_dir).expect("create output directory");
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let Some(out_dir) = parse_out_dir_from(env::args().skip(1))? else {
+        return Ok(());
+    };
+    ensure_out_dir(&out_dir)?;
 
     let num_threads = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let wall_t0 = Instant::now();
@@ -817,10 +841,14 @@ fn main() {
     let (_, _, p_ad) = upscale_nn(WIDTH, HEIGHT, &to_srgb_image(&adap_frames[PULSE_FRAME].rgb), UPSCALE);
     let (hw, hh, p_hm) = render_heatmap_image(&adap_frames[PULSE_FRAME].spp_per_tile, UPSCALE);
 
-    write_rgb8_png(out_dir.join("ray_jepa_ref32.png"), w_out, h_out, &p_ref).expect("write ref32 png");
-    write_rgb8_png(out_dir.join("ray_jepa_uniform4.png"), w_out, h_out, &p_u4).expect("write uniform4 png");
-    write_rgb8_png(out_dir.join("ray_jepa_adaptive.png"), w_out, h_out, &p_ad).expect("write adaptive png");
-    write_rgb8_png(out_dir.join("ray_jepa_heatmap.png"), hw, hh, &p_hm).expect("write heatmap png");
+    write_rgb8_png(out_dir.join("ray_jepa_ref32.png"), w_out, h_out, &p_ref)
+        .map_err(|e| format!("failed to write ray_jepa_ref32.png: {e}"))?;
+    write_rgb8_png(out_dir.join("ray_jepa_uniform4.png"), w_out, h_out, &p_u4)
+        .map_err(|e| format!("failed to write ray_jepa_uniform4.png: {e}"))?;
+    write_rgb8_png(out_dir.join("ray_jepa_adaptive.png"), w_out, h_out, &p_ad)
+        .map_err(|e| format!("failed to write ray_jepa_adaptive.png: {e}"))?;
+    write_rgb8_png(out_dir.join("ray_jepa_heatmap.png"), hw, hh, &p_hm)
+        .map_err(|e| format!("failed to write ray_jepa_heatmap.png: {e}"))?;
 
     let u16_total_rays: u64 = u16_frames.iter().map(|r| r.total_rays).sum();
     let s_ref = agg_summary(&ref32_frames, &ref32_errs, u16_total_rays);
@@ -995,7 +1023,8 @@ fn main() {
     json.push_str("}\n");
 
     let metrics_path = out_dir.join("ray_jepa_metrics.json");
-    fs::write(&metrics_path, &json).expect("write metrics json");
+    fs::write(&metrics_path, &json)
+        .map_err(|e| format!("failed to write {}: {e}", metrics_path.display()))?;
 
     println!("ray-jepa-bench complete in {total_wall_s:.2}s (arch={host_arch}, opt_level={opt_level}, host_prototype_only=true)");
     println!("  Uniform 32 (ref)    : avg_spp={:.2}, ms/f={:.2}", s_ref.0, s_ref.3);
@@ -1032,4 +1061,31 @@ fn main() {
         umat_errs[9].psnr_aces_srgb_db,
     );
     println!("  Wrote: {}", metrics_path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_out_dir_handles_valid_and_invalid_flags() {
+        assert_eq!(parse_out_dir_from(Vec::<String>::new()).unwrap(), Some(PathBuf::from("./out")));
+        assert_eq!(
+            parse_out_dir_from(vec!["--out-dir".into(), "/tmp/x".into()]).unwrap(),
+            Some(PathBuf::from("/tmp/x"))
+        );
+        assert_eq!(
+            parse_out_dir_from(vec!["--out-dir=/tmp/y".into()]).unwrap(),
+            Some(PathBuf::from("/tmp/y"))
+        );
+        assert!(parse_out_dir_from(vec!["--out-dir".into()]).is_err());
+        assert!(parse_out_dir_from(vec!["--out-dir=".into()]).is_err());
+        assert!(parse_out_dir_from(vec!["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn ensure_out_dir_rejects_invalid_path_without_panic() {
+        assert!(ensure_out_dir(Path::new("/dev/null/sub")).is_err());
+    }
 }

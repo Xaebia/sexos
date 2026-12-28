@@ -11,6 +11,64 @@ pub mod firewall;
 pub mod json;
 pub mod report;
 
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+/// Maximum input file size accepted by `soma-bench-gate` (16 MiB).
+pub const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read up to `max_bytes` from a regular file, rejecting non-regular files and oversized inputs
+/// before allocating or reading the entire file into memory.
+pub fn read_bytes_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("refusing to read non-regular file {}", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file {} ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect opened file {}: {e}", path.display()))?;
+    if !opened_meta.is_file() {
+        return Err(format!("refusing to read non-regular file {}", path.display()));
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(format!(
+            "file {} ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display(),
+            opened_meta.len()
+        ));
+    }
+    let cap = opened_meta.len().min(max_bytes).min(1024 * 1024) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "file {} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Read a UTF-8 regular file with a strict byte ceiling (`max_bytes`).
+pub fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let bytes = read_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("file {} is not valid UTF-8: {e}", path.display()))
+}
+
 /// Run built-in invariant self-tests across all modules.
 pub fn run_self_tests() -> Result<usize, String> {
     let mut checks = 0usize;

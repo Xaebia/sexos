@@ -514,6 +514,22 @@ pub enum DvfsPhase {
     Burst = 3,
 }
 #[repr(C, align(64))]
+pub struct SurpriseEvent {
+    pub epoch: u64,
+    pub domain: u16,
+    pub tile_or_id: u16,
+    pub surprise_q16: u32,
+    pub energy_budget: u32,
+    pub confidence_q16: u16,
+    pub verifier_flags: u16,
+    pub hyp_fp16: u16,
+    pub pad: u16,
+    pub reserved: [u8; 4],
+    pub latent_hash: [u8; 8],
+    pub telepathy: [u8; 16],
+    pub tail_reserved: [u8; 8],
+}
+#[repr(C, align(64))]
 pub struct AdvisoryPolicySlot {
     pub epoch: u64,
     pub prefetch_lba: u64,
@@ -530,6 +546,7 @@ pub struct AdvisoryPolicySlot {
 }
 const _: () = assert!(core::mem::size_of::<TelepathyPacket>() == 16);
 const _: () = assert!(core::mem::size_of::<SurpriseEvent>() == 64);
+const _: () = assert!(core::mem::align_of::<SurpriseEvent>() == 64);
 const _: () = assert!(core::mem::size_of::<AdvisoryPolicySlot>() == 64);
 const _: () = assert!(core::mem::align_of::<AdvisoryPolicySlot>() == 64);
 "#,
@@ -562,7 +579,21 @@ enum sex_soma_domain {
 #define SOMA_VERIFY_SCHED_DEADLINE      (1u << 4)
 #define SOMA_VERIFY_PKU_BOUNDS          (1u << 5)
 typedef struct sex_soma_telepathy_packet { uint8_t bytes[16]; } sex_soma_telepathy_packet_t;
-typedef struct sex_soma_surprise_event { SOMA_ALIGN64 uint64_t epoch; uint8_t rest[56]; } sex_soma_surprise_event_t;
+typedef struct sex_soma_surprise_event {
+    SOMA_ALIGN64 uint64_t epoch;
+    uint16_t domain;
+    uint16_t tile_or_id;
+    uint32_t surprise_q16;
+    uint32_t energy_budget;
+    uint16_t confidence_q16;
+    uint16_t verifier_flags;
+    uint16_t hyp_fp16;
+    uint16_t pad;
+    uint8_t  reserved[4];
+    uint8_t  latent_hash[8];
+    uint8_t  telepathy[16];
+    uint8_t  tail_reserved[8];
+} sex_soma_surprise_event_t;
 typedef struct sex_soma_advisory_policy_slot {
     SOMA_ALIGN64 uint64_t epoch;
     uint64_t prefetch_lba;
@@ -1194,4 +1225,282 @@ fn self_test_subcommand_passes() {
         .expect("run self-test");
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("SELF-TEST PASS"));
+}
+
+#[test]
+fn g3_bounded_reads_reject_oversized_and_non_regular_files() {
+    let tmp = TempDir::new("bounded-read");
+    let small = tmp.write("small.txt", "hello");
+    assert_eq!(
+        soma_bench_gate::read_file_bounded(&small, 5).expect("exact limit"),
+        "hello"
+    );
+    let err = soma_bench_gate::read_file_bounded(&small, 4).unwrap_err();
+    assert!(err.contains("exceeds maximum allowed size"), "err={err}");
+
+    // Sparse file exceeding MAX_INPUT_BYTES rejected before reading full content.
+    let big = tmp.path().join("huge.json");
+    let f = fs::File::create(&big).expect("create huge sparse file");
+    f.set_len(soma_bench_gate::MAX_INPUT_BYTES + 1).expect("set_len");
+    drop(f);
+    let rerr = report::check_report_file(&big, &report::ReportCriteria::default()).unwrap_err();
+    assert!(rerr.contains("exceeds maximum allowed size"), "rerr={rerr}");
+
+    // Non-regular directory path rejected cleanly.
+    let derr = soma_bench_gate::read_bytes_bounded(tmp.path(), 1024).unwrap_err();
+    assert!(derr.contains("non-regular file"), "derr={derr}");
+}
+
+#[test]
+fn g4_require_target_never_overwrites_report_target_arch() {
+    // Spoofing attempt: report says host=aarch64, target=x86_64, caller passes --require-target aarch64.
+    let spoof = report::check_report_json(
+        r#"{"host_arch":"aarch64","target_arch":"x86_64","opt_level":"3","p50_ns":50,"black_box":true}"#,
+        &report::ReportCriteria {
+            require_target: Some("aarch64".into()),
+            ..Default::default()
+        },
+    )
+    .expect("parse spoof");
+    assert!(!spoof.passed, "spoofed --require-target must fail");
+    assert_eq!(spoof.target_arch.as_deref(), Some("x86_64"), "must preserve report target_arch");
+    assert!(spoof.host_prototype_only);
+    assert!(!spoof.target_verified);
+    assert!(
+        spoof.failures.iter().any(|f| f.contains("report target_arch=x86_64")),
+        "failures={:?}",
+        spoof.failures
+    );
+
+    // Matching host=aarch64, target=aarch64, require=aarch64 passes cleanly.
+    let ok = report::check_report_json(
+        r#"{"host_arch":"arm64","target_arch":"aarch64","opt_level":"3","p50_ns":50,"black_box":true}"#,
+        &report::ReportCriteria {
+            require_target: Some("aarch64".into()),
+            ..Default::default()
+        },
+    )
+    .expect("parse matching");
+    assert!(ok.passed, "failures={:?}", ok.failures);
+    assert!(!ok.host_prototype_only);
+    assert!(ok.target_verified);
+    assert_eq!(ok.target_arch.as_deref(), Some("aarch64"));
+
+    // Cross-host claim: host=aarch64, target=x86_64, require=x86_64 fails.
+    let cross = report::check_report_json(
+        r#"{"host_arch":"aarch64","target_arch":"x86_64","opt_level":"3","p50_ns":50,"black_box":true}"#,
+        &report::ReportCriteria {
+            require_target: Some("x86_64".into()),
+            ..Default::default()
+        },
+    )
+    .expect("parse cross");
+    assert!(!cross.passed);
+    assert!(cross.host_prototype_only);
+    assert!(!cross.target_verified);
+}
+
+#[test]
+fn g8_negative_p99_and_energy_mj_rejected_unconditionally() {
+    let neg_p99 = report::check_report_json(
+        r#"{"host_arch":"x86_64","opt_level":"3","p50_ns":10,"p99_ns":-5,"black_box":true}"#,
+        &report::ReportCriteria::default(),
+    )
+    .expect("parse neg p99");
+    assert!(!neg_p99.passed);
+    assert!(neg_p99.failures.iter().any(|f| f.contains("p99_ns")));
+
+    let neg_e = report::check_report_json(
+        r#"{"host_arch":"x86_64","opt_level":"3","p50_ns":10,"energy_mj":-0.1,"black_box":true}"#,
+        &report::ReportCriteria::default(),
+    )
+    .expect("parse neg energy");
+    assert!(!neg_e.passed);
+    assert!(neg_e.failures.iter().any(|f| f.contains("energy_mj")));
+}
+
+#[test]
+fn g5_g6_firewall_camelcase_pms_imports_and_non_utf8_files() {
+    let (u_leaks, _) = firewall::scan_source_text(
+        "leak.rs",
+        concat!(
+            "struct MoanSynth;\n",
+            "use pms;\n",
+            "mod pms;\n",
+            "extern crate pms;\n",
+            "let a = \"sex-pms\";\n",
+            "let b = \"sex_pms\";\n",
+            "let c = \"path = \\\"../pms\\\"\";\n",
+            "let ok = \"moaning\";\n",
+        ),
+        firewall::ScanSide::Ursula,
+    );
+    assert!(u_leaks.iter().any(|f| f.line == 1 && f.token == "Moan"), "{u_leaks:?}");
+    assert!(u_leaks.iter().any(|f| f.line == 2 && f.token == "use pms;"), "{u_leaks:?}");
+    assert!(u_leaks.iter().any(|f| f.line == 3 && f.token == "mod pms;"), "{u_leaks:?}");
+    assert!(u_leaks.iter().any(|f| f.line == 4 && f.token == "extern crate pms;"), "{u_leaks:?}");
+    assert!(u_leaks.iter().any(|f| f.line == 5 && f.token == "sex-pms"), "{u_leaks:?}");
+    assert!(u_leaks.iter().any(|f| f.line == 6 && f.token == "sex_pms"), "{u_leaks:?}");
+    assert!(!u_leaks.iter().any(|f| f.line == 8), "benign moaning must not leak: {u_leaks:?}");
+
+    let (toml_leaks, _) = firewall::scan_source_text(
+        "Cargo.toml",
+        "dep = { path = \"../pms\" }\n",
+        firewall::ScanSide::Ursula,
+    );
+    assert!(
+        toml_leaks.iter().any(|f| f.token == "path = \"../pms\""),
+        "{toml_leaks:?}"
+    );
+
+    let (p_leaks, _) = firewall::scan_source_text(
+        "voice.rs",
+        "struct UrsulaVoice;\nfn loadUrsula() {}\n",
+        firewall::ScanSide::Pms,
+    );
+    assert!(p_leaks.iter().any(|f| f.line == 1 && f.token == "ursula"), "{p_leaks:?}");
+    assert!(p_leaks.iter().any(|f| f.line == 2 && f.token == "ursula"), "{p_leaks:?}");
+
+    // G6: Non-UTF-8 .rs file containing `pms_education` MUST still be scanned and caught!
+    let tmp = TempDir::new("fw-non-utf8");
+    let u = tmp.path().join("ursula");
+    let p = tmp.path().join("pms");
+    fs::create_dir_all(&u).unwrap();
+    fs::create_dir_all(&p).unwrap();
+    fs::write(u.join("bad_utf8.rs"), b"\xff\xfe use pms_education::secret;\n").unwrap();
+    fs::write(p.join("clean.rs"), "pub fn ok() {}\n").unwrap();
+    let res = firewall::check_firewall(&u, &p).expect("non-utf8 firewall");
+    assert!(!res.passed, "non-UTF-8 file with leak must fail");
+    assert!(
+        res.leaks.iter().any(|f| f.token == "pms_education"),
+        "expected pms_education leak in non-UTF-8 file, got {:?}",
+        res.leaks
+    );
+}
+
+#[test]
+fn g7_g12_surprise_offsets_expr_depth_nested_comments_and_multiline_verify() {
+    // G12: Deeply nested parens must return None cleanly instead of overflowing stack.
+    let deep_ok = format!("{}{}{}", "(".repeat(64), "1", ")".repeat(64));
+    assert_eq!(abi_parity::eval_u32_expr(&deep_ok), Some(1));
+    let deep_bad = format!("{}{}{}", "(".repeat(65), "1", ")".repeat(65));
+    assert_eq!(abi_parity::eval_u32_expr(&deep_bad), None);
+    let huge_bad = format!("{}{}{}", "(".repeat(5000), "1", ")".repeat(5000));
+    assert_eq!(abi_parity::eval_u32_expr(&huge_bad), None);
+
+    // G12: Nested block comments & multi-line VERIFY_* const declarations in Rust.
+    let rust_src = r#"
+/* outer /* inner */ pub const VERIFY_PKU_BOUNDS: u16 = 999; */
+pub const VERIFY_NONE: u16 =
+    0;
+pub const VERIFY_PKU_BOUNDS: u16 =
+    1u16 << 5;
+"#;
+    let parsed = abi_parity::parse_rust_abi("rust-nested", rust_src);
+    assert_eq!(parsed.verify_flags.get("VERIFY_NONE"), Some(&0));
+    assert_eq!(parsed.verify_flags.get("VERIFY_PKU_BOUNDS"), Some(&32));
+
+    // G7: SurpriseEvent layout drift caught in rust-abi, c-header, AND extra_mirrors.
+    let tmp = TempDir::new("abi-g7");
+    let (rust_abi, c_header, k_adv, _, _) = synthetic_abi_fixtures(&tmp);
+    let fixed_k = tmp.write(
+        "advisory_ok.rs",
+        &fs::read_to_string(&k_adv)
+            .unwrap()
+            .replace("offset_of!(AdvisorySlot, flags) == 30", "offset_of!(AdvisorySlot, flags) == 28"),
+    );
+
+    // Swapping two u16 fields in SurpriseEvent keeps size=64 but breaks offsets!
+    let bad_rust_abi = tmp.write(
+        "bad_rust/src/lib.rs",
+        &fs::read_to_string(&rust_abi)
+            .unwrap()
+            .replace(
+                "pub domain: u16,\n    pub tile_or_id: u16,",
+                "pub tile_or_id: u16,\n    pub domain: u16,",
+            ),
+    );
+    let r_drift = abi_parity::check_abi_parity(&bad_rust_abi, &c_header, Some(&fixed_k))
+        .expect("rust surprise drift");
+    assert!(!r_drift.passed);
+    assert!(
+        r_drift.mismatches.iter().any(|m| m.contains("SurpriseEvent layout offset") && m.contains("domain")),
+        "{:?}",
+        r_drift.mismatches
+    );
+
+    // C header SurpriseEvent alignment drift caught.
+    let bad_c = tmp.write(
+        "bad_c.h",
+        &fs::read_to_string(&c_header)
+            .unwrap()
+            .replace(
+                "typedef struct sex_soma_surprise_event {\n    SOMA_ALIGN64 uint64_t epoch;",
+                "typedef struct sex_soma_surprise_event {\n    uint64_t epoch;",
+            ),
+    );
+    let c_drift = abi_parity::check_abi_parity(&rust_abi, &bad_c, Some(&fixed_k))
+        .expect("c surprise align drift");
+    assert!(!c_drift.passed);
+    assert!(
+        c_drift.mismatches.iter().any(|m| m.contains("c-header") && m.contains("SurpriseEvent") && m.contains("align")),
+        "{:?}",
+        c_drift.mismatches
+    );
+
+    // Live `tools/ray-jepa-bench/src/abi.rs` passes as an extra_mirror, and mutation fails!
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.parent().unwrap().parent().unwrap();
+    let jepa_abi = root.join("tools/ray-jepa-bench/src/abi.rs");
+    let ok_extra = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&jepa_abi],
+    )
+    .expect("extra mirror ray-jepa-bench/src/abi.rs");
+    assert!(ok_extra.passed, "mismatches={:?}", ok_extra.mismatches);
+
+    let mut_extra = tmp.write(
+        "bad_abi.rs",
+        &fs::read_to_string(&jepa_abi)
+            .unwrap()
+            .replace("pub pad: u16,\n    pub reserved: [u8; 4],", "pub reserved: [u8; 4],\n    pub pad: u16,"),
+    );
+    let bad_extra = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&mut_extra],
+    )
+    .expect("mutated extra mirror");
+    assert!(!bad_extra.passed);
+    assert!(
+        bad_extra.mismatches.iter().any(|m| m.contains("SurpriseEvent layout offset")),
+        "{:?}",
+        bad_extra.mismatches
+    );
+}
+
+#[test]
+fn g9_strict_mirrors_fails_when_skipped_sources_nonzero() {
+    let tmp = TempDir::new("abi-strict");
+    synthetic_abi_fixtures(&tmp);
+    let absent_k = tmp.path().join("absent_advisory.rs");
+    let out = Command::new(bin())
+        .args([
+            "check-abi-parity",
+            "--abi-crate",
+            tmp.path().join("sex-soma-abi").to_str().unwrap(),
+            "--kernel-advisory",
+            absent_k.to_str().unwrap(),
+            "--skip-missing-mirrors",
+            "--strict-mirrors",
+            "--json",
+        ])
+        .output()
+        .expect("run strict mirrors");
+    assert_eq!(out.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let parsed = json::parse(std::str::from_utf8(&out.stdout).unwrap()).expect("valid json");
+    assert_eq!(parsed.get("passed").and_then(|v| v.as_bool()), Some(false));
 }
