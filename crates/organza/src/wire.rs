@@ -189,7 +189,14 @@ impl Page {
                 va: u64::from_le_bytes(b[at + 16..at + 24].try_into().ok()?), program: get32(b, at + 24),
                 offset: get32(b, at + 28) };
             if s.width == 0 || s.height == 0 || (s.pitch as u64) < s.width as u64 * 4 || s.page > 2 { return None; }
-            if s.kind == SourceKind::ClientImage && (s.program == 0 || s.offset % 4 != 0) { return None; }
+            if s.kind == SourceKind::ClientImage {
+                let bytes = (s.pitch as u64).checked_mul(s.height as u64)?;
+                if s.program == 0 || s.va == 0 || s.offset % 4096 != 0 || s.pitch % 64 != 0
+                    || (s.offset as u64).checked_add(bytes).is_none()
+                {
+                    return None;
+                }
+            }
             *slot = Some(s);
         }
         for (i, slot) in items.iter_mut().enumerate() {

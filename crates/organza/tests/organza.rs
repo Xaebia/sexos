@@ -175,10 +175,16 @@ fn wire_client_image_roundtrip_and_checks() {
     assert!(Page::encode(&mut page, &h, &[img], &items));
     assert_eq!(Page::decode(&page, 1920, 1080, &mut s, &mut it).unwrap().sources, 1);
     assert_eq!(s[0], Some(img));
-    // A client image must name its program and a 4-byte aligned offset.
+    // A client image must name its program and object, stay 4 KiB offset & 64 B pitch aligned, and not overflow.
     assert!(Page::encode(&mut page, &h, &[Source { program: 0, ..img }], &items));
     assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
-    assert!(Page::encode(&mut page, &h, &[Source { offset: 2, ..img }], &items));
+    assert!(Page::encode(&mut page, &h, &[Source { va: 0, ..img }], &items));
+    assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
+    assert!(Page::encode(&mut page, &h, &[Source { offset: 4, ..img }], &items));
+    assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
+    assert!(Page::encode(&mut page, &h, &[Source { pitch: 5124, ..img }], &items));
+    assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
+    assert!(Page::encode(&mut page, &h, &[Source { pitch: u32::MAX, ..img }], &items));
     assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
 }
 
