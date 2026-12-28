@@ -253,7 +253,8 @@ impl CatalogueEntry {
         if self.min_epoch > 0 {
             let _ = write!(s, " min_epoch={}", self.min_epoch);
         }
-        let _ = write!(s, " summary={}\n", self.summary);
+        let summary: String = self.summary.chars().filter(|c| !c.is_control()).collect();
+        let _ = write!(s, " summary={}\n", summary);
         s
     }
 
@@ -436,13 +437,20 @@ impl CatalogueManifest {
                         if epoch.is_some() {
                             return Err(CatalogueError::Malformed("Duplicate catalogue 'epoch' header."));
                         }
-                        epoch = v.trim().parse::<u64>().ok();
+                        epoch = Some(
+                            v.trim()
+                                .parse::<u64>()
+                                .map_err(|_| CatalogueError::Malformed("Catalogue 'epoch' header is not a valid u64."))?,
+                        );
                     }
                     "publisher" => {
                         if publisher.is_some() {
                             return Err(CatalogueError::Malformed("Duplicate catalogue 'publisher' header."));
                         }
-                        publisher = unhex::<32>(v.trim().as_bytes());
+                        publisher = Some(
+                            unhex::<32>(v.trim().as_bytes())
+                                .ok_or(CatalogueError::Malformed("Catalogue 'publisher' header is not 64 hex chars."))?,
+                        );
                     }
                     _ => return Err(CatalogueError::Malformed("Catalogue has an unknown header field.")),
                 }
@@ -606,17 +614,20 @@ fn verify_hybrid_catalogue(
     let mut saw_matching_key = false;
     let mut verified = false;
     for vk_bytes in &policy.trusted_hybrid {
+        let Ok(pk_half): Result<[u8; 32], _> = vk_bytes.get(..32).unwrap_or(&[]).try_into() else {
+            continue;
+        };
+        if vk_bytes.len() != sex_crypt::hybrid::HYBRID_VK_LEN
+            || !crate::ct_eq_32(&pk_half, &manifest.publisher)
+        {
+            continue;
+        }
+        saw_matching_key = true;
         let vk = match sex_crypt::hybrid::HybridVerifyKey::from_bytes(vk_bytes) {
             Ok(v) => v,
             Err(_) => continue,
         };
-        if vk_bytes.len() >= 32 && vk_bytes[..32] == manifest.publisher {
-            saw_matching_key = true;
-        }
-        if vk.verify(CATALOGUE_HYBRID_DOMAIN, manifest_bytes, &sig).is_ok()
-            && vk_bytes.len() >= 32
-            && vk_bytes[..32] == manifest.publisher
-        {
+        if vk.verify(CATALOGUE_HYBRID_DOMAIN, manifest_bytes, &sig).is_ok() {
             verified = true;
             break;
         }

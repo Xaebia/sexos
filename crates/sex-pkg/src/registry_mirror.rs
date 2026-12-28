@@ -1187,8 +1187,7 @@ impl AirGapBundle {
             verified_blobs.insert(pkg.name.clone(), payload.clone());
         }
 
-        let body = try_encode_airgap_body(AIRGAP_MAGIC, &lockfile, &verified_blobs)?;
-        let bundle_sha256 = sha256(&body);
+        let bundle_sha256 = hash_airgap_body(AIRGAP_MAGIC, &lockfile, &verified_blobs)?;
         Ok(Self {
             lockfile,
             blobs: verified_blobs,
@@ -1303,8 +1302,7 @@ impl AirGapBundle {
         }
 
         let (lockfile, blobs) = parse_airgap_body(&body[8..])?;
-        let unsigned_body = try_encode_airgap_body(AIRGAP_MAGIC, &lockfile, &blobs)?;
-        let bundle_sha256 = sha256(&unsigned_body);
+        let bundle_sha256 = hash_airgap_body(AIRGAP_MAGIC, &lockfile, &blobs)?;
 
         Ok((
             Self {
@@ -1344,8 +1342,7 @@ impl AirGapBundle {
                 });
             }
         }
-        let body = try_encode_airgap_body(AIRGAP_MAGIC, &self.lockfile, &self.blobs)?;
-        let actual_bundle = sha256(&body);
+        let actual_bundle = hash_airgap_body(AIRGAP_MAGIC, &self.lockfile, &self.blobs)?;
         if !crate::ct_eq_32(&actual_bundle, &self.bundle_sha256) {
             return Err(AirGapError::BundleDigestMismatch {
                 expected: self.bundle_sha256,
@@ -1389,6 +1386,8 @@ fn airgap_signing_digest(body: &[u8]) -> [u8; 32] {
 
 fn is_valid_airgap_ident(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name.len() <= AIRGAP_MAX_STR_LEN
         && !name.contains('/')
         && !name.contains('\\')
@@ -1525,6 +1524,60 @@ fn parse_airgap_body(
     }
 
     Ok((lockfile, blobs))
+}
+
+fn hash_airgap_body(
+    magic: [u8; 8],
+    lockfile: &ResolvedLockfile,
+    blobs: &BTreeMap<String, Vec<u8>>,
+) -> Result<[u8; 32], AirGapError> {
+    if lockfile.packages.len() > AIRGAP_MAX_PACKAGES {
+        return Err(AirGapError::LimitExceeded);
+    }
+    let pkg_count = u32::try_from(lockfile.packages.len()).map_err(|_| AirGapError::LimitExceeded)?;
+    let mut h = Sha256Hasher::new();
+    h.update(&magic);
+    h.update(&lockfile.schema_version.to_le_bytes());
+    h.update(&lockfile.lockfile_sha256);
+    h.update(&pkg_count.to_le_bytes());
+    fn hash_str(h: &mut Sha256Hasher, s: &str, max_len: usize) -> Result<(), AirGapError> {
+        let bytes = s.as_bytes();
+        if bytes.len() > max_len {
+            return Err(AirGapError::LimitExceeded);
+        }
+        let len = u16::try_from(bytes.len()).map_err(|_| AirGapError::LimitExceeded)?;
+        h.update(&len.to_le_bytes());
+        h.update(bytes);
+        Ok(())
+    }
+    for pkg in &lockfile.packages {
+        hash_str(&mut h, &pkg.name, AIRGAP_MAX_STR_LEN)?;
+        h.update(&pkg.version.major.to_le_bytes());
+        h.update(&pkg.version.minor.to_le_bytes());
+        h.update(&pkg.version.patch.to_le_bytes());
+        hash_str(&mut h, &pkg.artifact_path, crate::ENTRY_NAME_MAX)?;
+        h.update(&pkg.sha256);
+        if pkg.dependencies.len() > AIRGAP_MAX_DEPS_PER_PACKAGE {
+            return Err(AirGapError::LimitExceeded);
+        }
+        let dep_count = u16::try_from(pkg.dependencies.len()).map_err(|_| AirGapError::LimitExceeded)?;
+        h.update(&dep_count.to_le_bytes());
+        for (dep_name, dep_ver) in &pkg.dependencies {
+            hash_str(&mut h, dep_name, AIRGAP_MAX_STR_LEN)?;
+            h.update(&dep_ver.major.to_le_bytes());
+            h.update(&dep_ver.minor.to_le_bytes());
+            h.update(&dep_ver.patch.to_le_bytes());
+        }
+        let payload = blobs.get(&pkg.name).ok_or_else(|| AirGapError::MissingBlob {
+            package: pkg.name.clone(),
+        })?;
+        if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
+            return Err(AirGapError::LimitExceeded);
+        }
+        h.update(&(payload.len() as u64).to_le_bytes());
+        h.update(payload);
+    }
+    Ok(h.finalize())
 }
 
 fn try_encode_airgap_body(
