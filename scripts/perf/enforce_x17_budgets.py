@@ -36,7 +36,7 @@ FORBID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("score boot unknown", re.compile(r"score boot unknown\b")),
     ("score idle unknown", re.compile(r"score idle unknown\b")),
     ("kernel page fault", re.compile(r"KERNEL PAGE FAULT")),
-    ("panic", re.compile(r"(?i)\bpanic\b")),
+    ("panic", re.compile(r"(?i)panic")),
     ("pdx102 timeout/refused", re.compile(r"pdx102\s+Files PING timed out or refused")),
     ("pdx102 skipped", re.compile(r"pdx102\s+skipped\b")),
 )
@@ -213,11 +213,15 @@ def _parse_sweep_p50_ns(text: str, label: str, tsc_mhz: int | None) -> tuple[flo
     paren_ns = m.group("paren_ns")
     if paren_ns is not None:
         ns_val = float(paren_ns)
+        if p50_val <= 0.0 and ns_val <= 0.0:
+            return None, f"{label} reported dead zero counter p50={p50_val:g} ({ns_val:g}ns)"
         if ns_val == 0.0 and p50_val > 0.0:
             if tsc_mhz and tsc_mhz > 0:
                 return round((p50_val * 1000.0) / float(tsc_mhz), 2), None
             return None, f"{label} reported uncalibrated 0ns with p50={p50_val:g} cycles and no tsc_mhz"
         return ns_val, None
+    if p50_val <= 0.0:
+        return None, f"{label} reported dead zero counter p50={p50_val:g}"
     return p50_val, None
 
 

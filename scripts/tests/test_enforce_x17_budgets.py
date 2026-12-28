@@ -224,15 +224,79 @@ class TestEnforceX17Budgets(unittest.TestCase):
             self.assertTrue(any(f.startswith("null_syscall_ns:") for f in payload["failures"]))
 
     def test_forbid_pattern_in_serial_log_fails_closed(self) -> None:
-        panicked = VALID_LIVE_SERIAL_LOG + "\nKERNEL PAGE FAULT at rip=0xffffffff80001234\n"
+        cases = [
+            ("page_fault.log", "KERNEL PAGE FAULT at rip=0xffffffff80001234"),
+            ("rust_panicked.log", "thread 'main' panicked at apps/spindle/src/main.rs:42:9"),
+        ]
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "panic.log"
-            path.write_text(panicked, encoding="utf-8")
+            for name, line in cases:
+                with self.subTest(case=name):
+                    path = Path(tmp) / name
+                    path.write_text(VALID_LIVE_SERIAL_LOG + "\n" + line + "\n", encoding="utf-8")
+                    proc = _run_cli("--serial-log", str(path), "--json")
+                    self.assertEqual(proc.returncode, 1)
+                    payload = json.loads(proc.stdout)
+                    self.assertEqual(payload["status"], "FAIL")
+                    self.assertEqual(len(payload["forbid_hits"]), 1)
+
+    def test_dead_zero_counter_fails_closed(self) -> None:
+        cases = [
+            (
+                "live_zero.log",
+                VALID_LIVE_SERIAL_LOG.replace(
+                    "null_sys   p50=   175 (   76ns)",
+                    "null_sys   p50=     0 (    0ns)",
+                ),
+            ),
+            (
+                "compact_zero.log",
+                VALID_COMPACT_SERIAL_LOG.replace("null_sys p50=76", "null_sys p50=0"),
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, transcript in cases:
+                with self.subTest(case=name):
+                    path = Path(tmp) / name
+                    path.write_text(transcript, encoding="utf-8")
+                    proc = _run_cli("--serial-log", str(path), "--json")
+                    self.assertEqual(proc.returncode, 1)
+                    payload = json.loads(proc.stdout)
+                    self.assertEqual(payload["status"], "FAIL")
+                    self.assertEqual(payload["missing_count"], 1)
+                    self.assertTrue(
+                        any("dead zero counter" in hit for hit in payload["forbid_hits"]),
+                        msg=payload["forbid_hits"],
+                    )
+
+    def test_uncalibrated_zero_ns_without_tsc_mhz_fails_closed(self) -> None:
+        no_tsc = VALID_LIVE_SERIAL_LOG.replace(" tsc_mhz=2304", "").replace(
+            "null_sys   p50=   175 (   76ns)",
+            "null_sys   p50=   410 (    0ns)",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "uncal_no_tsc.log"
+            path.write_text(no_tsc, encoding="utf-8")
             proc = _run_cli("--serial-log", str(path), "--json")
             self.assertEqual(proc.returncode, 1)
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["status"], "FAIL")
-            self.assertEqual(len(payload["forbid_hits"]), 1)
+            self.assertTrue(
+                any("no tsc_mhz" in hit for hit in payload["forbid_hits"]),
+                msg=payload["forbid_hits"],
+            )
+
+    def test_gate_input_error_returns_exit_code_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does_not_exist.jsonl"
+            proc_missing = _run_cli("--history", str(missing), "--json")
+            self.assertEqual(proc_missing.returncode, 2)
+            self.assertEqual(json.loads(proc_missing.stdout)["status"], "ERROR")
+
+            malformed = Path(tmp) / "bad.jsonl"
+            malformed.write_text("{not valid json\n", encoding="utf-8")
+            proc_bad = _run_cli("--history", str(malformed))
+            self.assertEqual(proc_bad.returncode, 2)
+            self.assertIn("x17 perf gate ERROR:", proc_bad.stderr)
 
     def test_compare_baseline_delta_printout(self) -> None:
         history_lines = [ln for ln in HISTORY_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
