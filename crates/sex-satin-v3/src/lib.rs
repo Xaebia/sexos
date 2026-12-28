@@ -149,13 +149,35 @@ unsafe fn push_sealed_records(
     records: &[ring::Record],
     point: u64,
 ) -> Result<(), &'static str> {
+    const _: () = assert!(ring::RECORDS <= 64);
     let tail = core::ptr::addr_of!((*ring).tail).read_volatile();
     let head = core::ptr::addr_of!((*status).head).read_volatile();
+    fence(Ordering::Acquire);
+    let used = tail.wrapping_sub(head) as usize;
     let Some(count) = records.len().checked_add(1) else {
         return Err("ring_full");
     };
-    if (tail.wrapping_sub(head) as usize).saturating_add(count) > ring::RECORDS {
+    if used.saturating_add(count) > ring::RECORDS {
         return Err("ring_full");
+    }
+    let new_tail = tail.wrapping_add(count as u32);
+    // `ring::RECORDS` (63) does not divide `2^32` (`2^32 % 63 == 4`), so indices
+    // `0xffff_fffc..=0xffff_ffff` alias slots `0..=3` across `u32::MAX -> 0`.
+    // On the rare wrap-crossing cold path, reject any write that would collide with an
+    // unconsumed slot in `[head, tail)` or self-clobber an earlier slot in this batch.
+    if tail < head || new_tail < tail {
+        let mut occupied = 0u64;
+        for j in 0..used {
+            let slot = head.wrapping_add(j as u32) as usize % ring::RECORDS;
+            occupied |= 1u64 << slot;
+        }
+        for i in 0..count {
+            let slot = tail.wrapping_add(i as u32) as usize % ring::RECORDS;
+            if (occupied & (1u64 << slot)) != 0 {
+                return Err("ring_full");
+            }
+            occupied |= 1u64 << slot;
+        }
     }
     let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
     for (i, r) in records.iter().chain(core::iter::once(&seal)).enumerate() {
@@ -163,7 +185,7 @@ unsafe fn push_sealed_records(
         core::ptr::addr_of_mut!((*ring).records[slot]).write_volatile(*r);
     }
     fence(Ordering::Release);
-    core::ptr::addr_of_mut!((*ring).tail).write_volatile(tail.wrapping_add(count as u32));
+    core::ptr::addr_of_mut!((*ring).tail).write_volatile(new_tail);
     Ok(())
 }
 
@@ -663,38 +685,75 @@ mod tests {
         let status_cell = status_with(0, 0, start);
         let r0 = ring::Record { op: ring::OP_EXEC, flags: 0, w: [0x1_2000_0000, 16, 0, 0, 0, 0, 0] };
         let r1 = ring::Record { op: ring::OP_EXEC, flags: 0, w: [0x1_2000_1000, 32, 0, 0, 0, 0, 0] };
+        let r2 = ring::Record { op: ring::OP_EXEC, flags: 0, w: [0x1_2000_2000, 64, 0, 0, 0, 0, 0] };
+        let seal42 = ring::Record { op: ring::OP_SEAL, flags: 0, w: [42, 0, 0, 0, 0, 0, 0] };
 
+        // Push 1: indices [0xffff_fffe, 0xffff_ffff, 0] -> slots [2, 3, 0], tail -> 1.
         let res = unsafe {
             push_sealed_records(ring_cell.get(), status_cell.get() as *const ring::Status, &[r0, r1], 42)
         };
         assert_eq!(res, Ok(()));
-
         {
             let ring_ref = unsafe { &*ring_cell.get() };
             assert_eq!(ring_ref.tail, 1);
-            assert_eq!(ring_ref.records[start as usize % ring::RECORDS], r0);
-            assert_eq!(ring_ref.records[u32::MAX as usize % ring::RECORDS], r1);
-            assert_eq!(
-                ring_ref.records[0],
-                ring::Record { op: ring::OP_SEAL, flags: 0, w: [42, 0, 0, 0, 0, 0, 0] }
-            );
+            assert_eq!(ring_ref.records[2], r0);
+            assert_eq!(ring_ref.records[3], r1);
+            assert_eq!(ring_ref.records[0], seal42);
         }
 
-        // 3 slots are occupied across the u32::MAX -> 0 boundary; 60 slots remain.
-        let too_many = [r0; ring::RECORDS - 3];
-        let full = unsafe {
-            push_sealed_records(ring_cell.get(), status_cell.get() as *const ring::Status, &too_many, 43)
+        // Push 2 while head is still u32::MAX - 1: writing indices [1, 2] would alias
+        // unconsumed slot 2 (`0xffff_fffe % 63 == 2`), so it must fail without clobbering.
+        let collide = unsafe {
+            push_sealed_records(ring_cell.get(), status_cell.get() as *const ring::Status, &[r2], 43)
         };
-        assert_eq!(full, Err("ring_full"));
-        assert_eq!(unsafe { (*ring_cell.get()).tail }, 1);
+        assert_eq!(collide, Err("ring_full"));
+        {
+            let ring_ref = unsafe { &*ring_cell.get() };
+            assert_eq!(ring_ref.tail, 1);
+            assert_eq!(ring_ref.records[2], r0);
+            assert_eq!(ring_ref.records[3], r1);
+            assert_eq!(ring_ref.records[0], seal42);
+        }
 
-        // Exactly filling the remaining 60 slots (59 records + 1 seal) succeeds.
-        let exact = [r0; ring::RECORDS - 4];
+        // Once head advances past u32::MAX to 1, [2, 3, 0] are consumed and Push 2 succeeds.
+        unsafe { core::ptr::addr_of_mut!((*status_cell.get()).head).write_volatile(1) };
         let ok = unsafe {
-            push_sealed_records(ring_cell.get(), status_cell.get() as *const ring::Status, &exact, 43)
+            push_sealed_records(ring_cell.get(), status_cell.get() as *const ring::Status, &[r2], 43)
         };
         assert_eq!(ok, Ok(()));
-        assert_eq!(unsafe { (*ring_cell.get()).tail }, 61);
-        assert_eq!(61u32.wrapping_sub(start) as usize, ring::RECORDS);
+        {
+            let ring_ref = unsafe { &*ring_cell.get() };
+            assert_eq!(ring_ref.tail, 3);
+            assert_eq!(ring_ref.records[1], r2);
+            assert_eq!(ring_ref.records[2], ring::Record { op: ring::OP_SEAL, flags: 0, w: [43, 0, 0, 0, 0, 0, 0] });
+        }
+
+        // Single batch of >= 5 records crossing 0xffff_fffc -> 0 self-clobbers slot 0
+        // (`0xffff_fffc % 63 == 0` and `0 % 63 == 0`) and must be rejected cleanly.
+        let wrap_cell = zero_ring(0xffff_fffc);
+        let wrap_status = status_with(0, 0, 0xffff_fffc);
+        let self_clobber = unsafe {
+            push_sealed_records(wrap_cell.get(), wrap_status.get() as *const ring::Status, &[r0; 4], 99)
+        };
+        assert_eq!(self_clobber, Err("ring_full"));
+        assert_eq!(unsafe { (*wrap_cell.get()).tail }, 0xffff_fffc);
+
+        // A 4-record batch at 0xffff_fffc..=0xffff_ffff touches distinct slots [0, 1, 2, 3].
+        let four = unsafe {
+            push_sealed_records(wrap_cell.get(), wrap_status.get() as *const ring::Status, &[r0; 3], 100)
+        };
+        assert_eq!(four, Ok(()));
+        assert_eq!(unsafe { (*wrap_cell.get()).tail }, 0);
+        // Next record at index 0 aliases unconsumed slot 0 until head advances past 0xffff_fffc.
+        let blocked = unsafe {
+            push_sealed_records(wrap_cell.get(), wrap_status.get() as *const ring::Status, &[], 101)
+        };
+        assert_eq!(blocked, Err("ring_full"));
+        unsafe { core::ptr::addr_of_mut!((*wrap_status.get()).head).write_volatile(0xffff_fffd) };
+        let unblocked = unsafe {
+            push_sealed_records(wrap_cell.get(), wrap_status.get() as *const ring::Status, &[], 101)
+        };
+        assert_eq!(unblocked, Ok(()));
+        assert_eq!(unsafe { (*wrap_cell.get()).tail }, 1);
     }
 }
