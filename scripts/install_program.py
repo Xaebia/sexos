@@ -17,7 +17,7 @@ def fnv(data):
 def sectors_for(programs):
  """Store sectors (directory and files) that `programs` (name, bytes) take."""
  return max(1,(len(programs)+PER_SECTOR-1)//PER_SECTOR)+sum((len(p[1])+SECTOR-1)//SECTOR for p in programs)
-def fits(programs):return DIRECTORY_LBA+sectors_for(programs)<=END_LBA
+def fits(programs,end_lba=END_LBA):return DIRECTORY_LBA+sectors_for(programs)<=end_lba
 def install(disk,programs):
  """programs: (name, bytes[, stored hash]). The disk grows to fit; DiskFS sectors stay untouched.
  The directory takes as many sectors as the programs need (15 per sector, up to 64)."""

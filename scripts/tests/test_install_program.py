@@ -25,6 +25,10 @@ class InstallProgramStoreTests(unittest.TestCase):
         self.assertTrue(install_program.fits([('a', SizedBytes(70 * 1024 * 1024))]))
         self.assertTrue(install_program.fits([('a', SizedBytes(cap - install_program.SECTOR))]))
         self.assertFalse(install_program.fits([('a', SizedBytes(cap - install_program.SECTOR + 1))]))
+        self.assertFalse(install_program.fits(
+            [('a', SizedBytes(50 * 1024 * 1024)), ('b', SizedBytes(20 * 1024 * 1024))],
+            end_lba=install_program.LEGACY_END_LBA,
+        ))
 
     def test_install_accepts_over_63_mib_and_rejects_over_128_mib(self):
         with tempfile.TemporaryDirectory() as tmp:
