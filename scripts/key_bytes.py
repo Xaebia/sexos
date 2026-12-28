@@ -20,7 +20,18 @@ def refused(b1, b2):
 
 
 def hits(data):
-    return [i for i in range(len(data) - 2) if data[i] == 0x0F and refused(data[i + 1], data[i + 2])]
+    out = []
+    limit = len(data) - 2
+    find = data.find
+    pos = find(b'\x0f', 0, limit)
+    while pos != -1:
+        b1, b2 = data[pos + 1], data[pos + 2]
+        if ((b1 == 0x01 and b2 == 0xEF)
+                or (b1 == 0xAE and (b2 & 0x38) == 0x28 and b2 < 0xC0)
+                or (b1 == 0xC7 and (b2 & 0x38) == 0x18 and b2 < 0xC0)):
+            out.append(pos)
+        pos = find(b'\x0f', pos + 1, limit)
+    return out
 
 
 # llvm-readelf prints GNU readelf's layout; runners without LLVM have binutils' readelf.

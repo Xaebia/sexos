@@ -188,7 +188,7 @@ class TestCiPathsScopedPlanner(unittest.TestCase):
         self.assertEqual(default_skips,explicit_off)
         # Legacy mode does not narrow server changes; all 20 QEMU gates stay unskipped.
         self.assertEqual(default_skips & self.SCOPED_QEMU_GATES,set())
-        self.assertEqual(default_skips,{'llvm-sexos','native-cargo','native-rustc'})
+        self.assertEqual(default_skips,{'llvm-sexos','native-cargo','native-rustc','wild-linker'})
         self.assertEqual(self.run_raw('web','pull_request').stdout.strip(),'true')
 
     def test_scoped_planner_single_app_skips_unrelated_gates(self):
