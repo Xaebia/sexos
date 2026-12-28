@@ -191,3 +191,32 @@ fn a_drive_without_room_is_let_go() {
         assert_eq!(m.get(PORT, 0x04) & 7, 0);
     }
 }
+
+#[test]
+fn free_window_rejects_zero_and_non_power_of_two_sizes() {
+    let mut m = X17::new(4, SEEN);
+    assert_eq!(free_window(&mut m, 0, 0, |_, _| false), None);
+    assert_eq!(free_window(&mut m, 0, 3000, |_, _| false), None);
+    assert_eq!(free_window(&mut m, 0, 1u64 << 33, |_, _| false), None);
+}
+
+#[test]
+fn train_aborts_when_lnkctl2_reads_all_ones() {
+    struct DeadCtl2(X17, bool, usize);
+    impl Config for DeadCtl2 {
+        fn read(&mut self, f: Bdf, at: u16) -> u32 {
+            if self.1 && f == PORT && at == 0x70 { return u32::MAX; }
+            self.0.read(f, at)
+        }
+        fn write(&mut self, f: Bdf, at: u16, v: u32) {
+            if self.1 && f == PORT && (at == 0x50 || at == 0x70) { self.2 += 1; }
+            self.0.write(f, at, v);
+        }
+        fn delay_us(&mut self, us: u32) { self.0.delay_us(us); }
+    }
+    let mut d = DeadCtl2(X17::new(4, SEEN), false, 0);
+    let started = start(&mut d, PORT).unwrap();
+    d.1 = true;
+    assert_eq!(finish(&mut d, started), None);
+    assert_eq!(d.2, 0, "train must not write when EXP_LNKCTL2 reads all ones");
+}
