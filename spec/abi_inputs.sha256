@@ -144,7 +144,7 @@ f9bf5f1c92e000b7ed9072fe3e6343e3738ca61ce544f649ec02829e35b1142a  crates/sex-pro
 
 c831a1da5b8baecb3311f58cf6afb8c4d1d60a27c4de5af875661b2a4bd2efe1  crates/silkbar-model/src/lib.rs
 
-7ae543ba616162b8e0518b10945cb7aa2454247683c44dcd8319149ec8e10220  kernel/src/app_resources.rs
+c889dc72e4d53bd331bcc35ff6d6396a3219f128bb3effe6473ee6d05384563f  kernel/src/app_resources.rs
 
 f6246b2ba9d3c3aa8354736e5a1f51f9b55972b078efa2008a9e3d0e259125b3  kernel/src/boot_display_state.rs
 
