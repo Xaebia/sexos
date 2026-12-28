@@ -5,7 +5,7 @@ Boot 1: the power button (QMP system_powerdown raises the SCI) opens the Shell's
 dialog; Enter on it starts a shut down; Files flushes and answers; the kernel enters S5 and
 QEMU ends by itself (no -no-shutdown).
 Boot 2: Restart from the desktop launcher; Files flushes, the kernel resets through the
-FADT reset register and the machine boots again; then Shut Down from the launcher ends it.
+full 0xCF9 reset (stage 0x45) and the machine boots again; then Shut Down from the launcher ends it.
 """
 import argparse,os,re,shutil,subprocess,sys,time
 from pathlib import Path
@@ -88,9 +88,10 @@ def main():
   s=len(g['text']());palette_select(key,'Restart',commands);g['q'].key('ret')
   g['wait'](r'\[shell\.power\.request\] op=restart ok=1',s,30)
   g['wait'](r'\[files\.power\.flush\] op=3 flushed=\d document_saves_done=1',s,30)
-  g['wait'](r'\[acpi\.power\.restart\] method=fadt_reset_register',s,30)
-  # The same QEMU process boots again.
-  again=g['wait'](r'\[acpi\.power\] s5=1 ',s+1,180).start()+s+1
+  g['wait'](r'\[acpi\.power\.restart\] method=port_cf9_full',s,30)
+  # The same QEMU process boots again and reports the full-reset stage mark.
+  mark=g['wait'](r'\[power\.last_end\] stage=0x45\b',s+1,180)
+  again=g['wait'](r'\[acpi\.power\] s5=1 ',s+1+mark.end(),180).start()+s+1+mark.end()
   if len(re.findall(r'\[acpi\.power\] s5=1 ',g['text']()))!=boots+1:raise RuntimeError('restart did not boot again')
   desktop(g,again)
   s=len(g['text']());palette_select(key,'ShutDown',commands);t0=time.monotonic();g['q'].key('ret')
