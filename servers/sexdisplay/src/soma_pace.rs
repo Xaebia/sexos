@@ -549,6 +549,7 @@ impl Default for FrameBudgetPredictor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SomaPaceHook {
     switch: AdvisorySwitch,
+    last_mode_byte: u8,
     predictor: FrameBudgetPredictor,
     gate: O2FrameShadowGate,
     has_pending: bool,
@@ -567,6 +568,7 @@ impl SomaPaceHook {
     pub const fn new() -> Self {
         Self {
             switch: AdvisorySwitch::Off,
+            last_mode_byte: 0,
             predictor: FrameBudgetPredictor::new(),
             gate: O2FrameShadowGate::new(),
             has_pending: false,
@@ -594,12 +596,23 @@ impl SomaPaceHook {
     }
 
     /// Sets mode using fail-closed byte decoding, immediately enforcing any
-    /// latched auto-kill state.
+    /// latched auto-kill state and clearing stale predictor/pending state on
+    /// any transition into or out of [`AdvisorySwitch::Off`].
     #[inline]
     pub fn set_mode_byte(&mut self, mode: u8) -> u8 {
+        let prev_switch_active = self.switch.is_active();
         self.switch = AdvisorySwitch::from_u8(mode);
         self.gate.enforce_switch(&mut self.switch);
-        self.switch.as_u8()
+        let next = self.switch.as_u8();
+        if next == 0 {
+            if self.last_mode_byte != 0 || prev_switch_active || self.has_pending {
+                self.reset_predictor();
+            }
+        } else if self.last_mode_byte == 0 || !prev_switch_active {
+            self.reset_predictor();
+        }
+        self.last_mode_byte = next;
+        next
     }
 
     /// Clears dynamic predictor and pending counterfactual state while
@@ -611,9 +624,11 @@ impl SomaPaceHook {
         self.pending_step_down = false;
     }
 
-    /// Resets the shadow gate (clears `auto_killed`) and counterfactual counters.
+    /// Resets the shadow gate (clears `auto_killed`), predictor/pending state,
+    /// and counterfactual counters.
     pub fn reset_gate(&mut self) {
         self.gate.reset();
+        self.reset_predictor();
         self.shadow_evaluations = 0;
         self.true_positives = 0;
         self.false_positives = 0;
@@ -623,10 +638,15 @@ impl SomaPaceHook {
     }
 
     /// Enforces auto-kill reversion on the embedded switch. Returns `true` if
-    /// the switch reverted to `Off`.
+    /// the switch reverted to `Off` (also wiping stale predictor/pending state).
     #[inline]
     pub fn enforce_switch(&mut self) -> bool {
-        self.gate.enforce_switch(&mut self.switch)
+        let reverted = self.gate.enforce_switch(&mut self.switch);
+        if reverted {
+            self.reset_predictor();
+            self.last_mode_byte = AdvisorySwitch::Off.as_u8();
+        }
+        reverted
     }
 
     /// Records a paired `stock` vs `soma` outcome into the shadow gate and
@@ -641,7 +661,7 @@ impl SomaPaceHook {
     ) -> bool {
         self.gate
             .record_pair(stock_us, soma_us, stock_dropped, soma_dropped);
-        self.gate.enforce_switch(&mut self.switch)
+        self.enforce_switch()
     }
 
     /// Observes one completed frame when the hook is `Shadow` or `On`.
@@ -650,12 +670,23 @@ impl SomaPaceHook {
     /// predictor recommends a proactive `GlassQuality` step-down before a
     /// missed VSync deadline.
     pub fn observe_frame(&mut self, duration_us: u32, budget_us: u32) -> bool {
-        if self.switch == AdvisorySwitch::Off {
+        let mode = self.switch.as_u8();
+        if mode == 0 {
+            if self.last_mode_byte != 0 {
+                self.reset_predictor();
+                self.last_mode_byte = 0;
+            }
             return false;
         }
         if self.gate.enforce_switch(&mut self.switch) {
+            self.reset_predictor();
+            self.last_mode_byte = 0;
             return false;
         }
+        if self.last_mode_byte == 0 {
+            self.reset_predictor();
+        }
+        self.last_mode_byte = mode;
 
         // Score the previous frame's counterfactual prediction against reality.
         if self.has_pending {
@@ -895,6 +926,112 @@ mod tests {
         assert_eq!(fn_cnt, 0);
         assert_eq!(hook.shadow_evaluations(), 3);
         assert!(hook.abs_err_sum_us() > 0);
+    }
+
+    #[test]
+    fn shadow_off_shadow_transition_clears_stale_predictor_and_pending() {
+        let budget = 16_667u32;
+        let mut hook = SomaPaceHook::new();
+
+        // Warm up predictor and pending state in Shadow with a low rising pair.
+        assert_eq!(hook.set_mode_byte(1), 1);
+        assert!(!hook.observe_frame(4_000, budget));
+        assert!(!hook.observe_frame(6_000, budget));
+        assert!(hook.has_pending);
+        assert!(hook.predictor.initialized);
+        assert!(hook.predictor.slope_us() > 0);
+        assert_eq!(hook.shadow_evaluations(), 1);
+
+        // Leaving Shadow -> Off must immediately wipe predictor and pending state.
+        assert_eq!(hook.set_mode_byte(0), 0);
+        assert!(!hook.has_pending);
+        assert_eq!(hook.pending_predicted_us(), 0);
+        assert!(!hook.pending_step_down());
+        assert!(!hook.predictor.initialized);
+        assert_eq!(hook.predictor.ewma_us(), 0);
+        assert_eq!(hook.predictor.slope_us(), 0);
+
+        // Re-entering Shadow and observing a much larger frame must NOT produce
+        // a bogus positive delta_q8 slope, false step-down, or stale evaluation.
+        assert_eq!(hook.set_mode_byte(1), 1);
+        assert!(!hook.observe_frame(16_000, budget));
+        assert_eq!(hook.predictor.ewma_us(), 16_000);
+        assert_eq!(hook.predictor.slope_us(), 0);
+        assert_eq!(hook.pending_predicted_us(), 16_000);
+        assert!(!hook.pending_step_down());
+        assert_eq!(hook.shadow_evaluations(), 1);
+
+        // Same invariant if Off happens via auto-kill instead of set_mode_byte.
+        assert!(!hook.observe_frame(16_500, budget));
+        assert!(hook.has_pending);
+        assert!(hook.predictor.slope_us() > 0);
+        for _ in 0..7 {
+            assert!(!hook.record_paired(10_000, 11_000, false, false));
+        }
+        assert!(hook.record_paired(10_000, 11_000, false, false));
+        assert_eq!(hook.mode_byte(), 0);
+        assert!(!hook.has_pending);
+        assert!(!hook.predictor.initialized);
+        assert_eq!(hook.predictor.slope_us(), 0);
+    }
+
+    #[test]
+    fn direct_switch_toggle_through_off_resets_on_next_observe() {
+        let budget = 16_667u32;
+        let mut hook = SomaPaceHook::new();
+
+        assert_eq!(hook.set_mode_byte(1), 1);
+        assert!(!hook.observe_frame(4_000, budget));
+        assert!(!hook.observe_frame(6_000, budget));
+        assert!(hook.has_pending);
+        assert!(hook.predictor.slope_us() > 0);
+
+        // Simulate direct field transition to Off bypassing set_mode_byte.
+        hook.switch = AdvisorySwitch::Off;
+        assert!(!hook.observe_frame(16_000, budget));
+        assert!(!hook.has_pending);
+        assert!(!hook.predictor.initialized);
+        assert_eq!(hook.predictor.slope_us(), 0);
+
+        // Now re-enter Shadow directly and confirm clean baseline (no bogus delta_q8).
+        hook.switch = AdvisorySwitch::Shadow;
+        assert!(!hook.observe_frame(16_000, budget));
+        assert_eq!(hook.predictor.ewma_us(), 16_000);
+        assert_eq!(hook.predictor.slope_us(), 0);
+        assert!(!hook.pending_step_down());
+        assert_eq!(hook.shadow_evaluations(), 1);
+    }
+
+    #[test]
+    fn reset_gate_clears_has_pending_and_predictor() {
+        let budget = 16_667u32;
+        let mut hook = SomaPaceHook::new();
+        assert_eq!(hook.set_mode_byte(1), 1);
+        assert!(!hook.observe_frame(8_000, budget));
+        assert!(!hook.observe_frame(12_000, budget));
+        assert!(!hook.observe_frame(16_000, budget));
+        assert!(hook.has_pending);
+        assert!(hook.pending_step_down());
+        assert!(hook.predictor.initialized);
+        assert!(hook.predictor.slope_us() > 0);
+        assert!(hook.shadow_evaluations() > 0);
+
+        hook.reset_gate();
+        assert!(!hook.has_pending);
+        assert_eq!(hook.pending_predicted_us(), 0);
+        assert!(!hook.pending_step_down());
+        assert!(!hook.predictor.initialized);
+        assert_eq!(hook.predictor.ewma_us(), 0);
+        assert_eq!(hook.predictor.slope_us(), 0);
+        assert_eq!(hook.shadow_evaluations(), 0);
+        assert_eq!(hook.confusion_counts(), (0, 0, 0, 0));
+        assert_eq!(hook.abs_err_sum_us(), 0);
+
+        // First frame after reset_gate initializes cleanly with zero slope.
+        assert!(!hook.observe_frame(16_000, budget));
+        assert_eq!(hook.predictor.ewma_us(), 16_000);
+        assert_eq!(hook.predictor.slope_us(), 0);
+        assert_eq!(hook.shadow_evaluations(), 0);
     }
 
     #[test]

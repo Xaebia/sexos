@@ -14,6 +14,10 @@
 
 // Share the exact zero-dep advisory implementation while keeping `frame_pace.rs`
 // directly host-testable via `rustc --edition=2021 --test`.
+#[cfg(not(test))]
+use crate::soma_pace;
+
+#[cfg(test)]
 #[allow(dead_code)]
 #[path = "soma_pace.rs"]
 mod soma_pace;
@@ -429,6 +433,7 @@ impl FramePacer {
     /// dropped-frame telemetry and the automatic glass-blur quality governor,
     /// and returns the active [`GlassQuality`].
     pub fn record_frame(&mut self, duration_us: u32) -> GlassQuality {
+        let quality_before = self.quality;
         let idx = self.sample_write % SAMPLE_WINDOW;
         self.samples[idx] = duration_us;
         self.sample_write = self.sample_write.wrapping_add(1);
@@ -494,11 +499,14 @@ impl FramePacer {
         if self.soma_hook.mode_byte() == 0 {
             return self.quality;
         }
-        if self.soma_hook.observe_frame(duration_us, budget)
+        let want_proactive = self.soma_hook.observe_frame(duration_us, budget);
+        if want_proactive
+            && self.quality == quality_before
             && !self.soma_hook.gate().auto_killed()
             && self.quality != GlassQuality::FastFlat
         {
-            // Proactive step-down strictly within GlassQuality bounds.
+            // Proactive step-down strictly within GlassQuality bounds and never
+            // stacked on top of a reactive transition in the same frame.
             let next = self.quality.step_down();
             if next != self.quality {
                 self.quality = next;
@@ -926,6 +934,61 @@ mod tests {
         p.soma_reset_gate();
         assert!(!p.soma_auto_killed());
         assert_eq!(p.set_soma_mode(2), 2);
+    }
+
+    #[test]
+    fn soma_hook_shadow_off_shadow_and_reset_gate_clear_stale_state() {
+        let mut p = FramePacer::new(RefreshTarget::Hz60);
+        assert_eq!(p.set_soma_mode(1), 1);
+        p.record_frame(4_000);
+        p.record_frame(6_000);
+        assert_eq!(p.soma_shadow_evaluations(), 1);
+        assert!(p.soma_predicted_us() > 0);
+
+        // Shadow -> Off -> Shadow clears pending prediction & predictor baseline.
+        assert_eq!(p.set_soma_mode(0), 0);
+        assert_eq!(p.soma_predicted_us(), 0);
+        assert!(!p.soma_last_would_step_down());
+        assert_eq!(p.set_soma_mode(1), 1);
+        p.record_frame(16_000);
+        assert_eq!(p.soma_predicted_us(), 16_000);
+        assert!(!p.soma_last_would_step_down());
+        assert_eq!(p.soma_shadow_evaluations(), 1);
+
+        // soma_reset_gate clears pending prediction, predictor, and counters.
+        p.soma_reset_gate();
+        assert_eq!(p.soma_predicted_us(), 0);
+        assert!(!p.soma_last_would_step_down());
+        assert_eq!(p.soma_shadow_evaluations(), 0);
+        p.record_frame(16_000);
+        assert_eq!(p.soma_predicted_us(), 16_000);
+        assert_eq!(p.soma_shadow_evaluations(), 0);
+    }
+
+    #[test]
+    fn soma_hook_reactive_and_proactive_same_frame_drop_at_most_one_tier() {
+        let mut p = FramePacer::new(RefreshTarget::Hz60);
+        assert_eq!(p.set_soma_mode(2), 2);
+        assert_eq!(p.quality(), GlassQuality::Full);
+
+        // 46 hot frames (> 85% = 14_166 us, <= 16_667 us) fill 2 hot windows
+        // and 14 frames of window 3 with flat slope (zero proactive step-down).
+        for _ in 0..46 {
+            assert_eq!(p.record_frame(14_200), GlassQuality::Full);
+        }
+        assert_eq!(p.hot_windows(), 2);
+
+        // Frame 46 (rising_streak == 1): still Full, no proactive step-down yet.
+        assert_eq!(p.record_frame(15_300), GlassQuality::Full);
+        assert!(!p.soma_last_would_step_down());
+
+        // Frame 47 completes hot window 3 (reactive: Full -> Reduced) AND
+        // triggers proactive predictor advice (recommend_step_down == true).
+        // Must NOT stack both step-downs on the same frame!
+        let q = p.record_frame(16_400);
+        assert!(p.soma_last_would_step_down());
+        assert_eq!(q, GlassQuality::Reduced);
+        assert_eq!(p.step_down_count(), 1);
     }
 
     #[test]
