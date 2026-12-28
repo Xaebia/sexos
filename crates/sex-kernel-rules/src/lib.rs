@@ -11,6 +11,7 @@
 pub mod boot_fb_inventory;
 pub mod boot_frame_reservations;
 pub mod console_font;
+pub mod device_irq_rules;
 pub mod fault_transaction;
 pub mod ipc_ring;
 pub mod ipc_v2;
