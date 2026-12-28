@@ -1,0 +1,71 @@
+# Soma x17 paired A/B check: captures every X17_BENCH.md metric needed by
+# tools/bench/x17/soma_ab.py on real Alienware x17 R1 hardware and forbids panics/faults.
+name = "soma-ab"
+about = "Soma A/B check: score boot/mem/idle/power/launch jot, sweep sched/ipc, display.frame.meter"
+proof = "P3"
+
+[[step]]
+send = "score boot"
+wait = 10
+expect = [
+  'score boot firmware_ms=\d+ kernel_to_desktop_ms=\d+ desktop_ms=\d+ tsc_mhz=\d+',
+]
+forbid = ['score boot unknown', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "sweep sched"
+wait = 20
+expect = [
+  'null_sys\s+p50=\s*\d+',
+  'sys_yield\s+p50=\s*\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "sweep ipc"
+wait = 20
+expect = [
+  'pdx102\s+p50=\s*\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score mem"
+wait = 8
+expect = [
+  'score mem free_mib=\d+ kernel_heap_kib=\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score idle"
+wait = 15
+expect = [
+  'score idle pct_x10=\d+ cores=\d+',
+]
+forbid = ['score idle unknown', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score power 30"
+wait = 45
+expect = [
+  'score power (mw=\d+ samples=\d+ remaining_mwh=\d+ on_battery=\d|unknown)',
+  '\[score\.power\] idle_mw=\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "score launch jot [jot.ready]"
+wait = 20
+expect = [
+  'score launch name=jot us=\d+ ms=\d+',
+]
+forbid = ['score launch name=jot (failed=|timeout_ms=)', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw display.frame.meter"
+wait = 8
+expect = [
+  '\[display\.frame\.meter\] frames=\d+[^\n]*p50=\d+[^\n]*p99=\d+',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
