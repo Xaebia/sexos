@@ -277,6 +277,72 @@ pub fn class_of(pd: u64) -> usize {
 }
 /// Interactive tasks may run this many times in a row ahead of a waiting normal one.
 const URGENT_STREAK: u32 = 16;
+pub use sex_kernel_rules::advisory;
+const _: () = assert!(advisory::MAX_ADVISORY_STREAK == URGENT_STREAK);
+/// Default-`Off` runtime kill-switch for optional Soma advisory scheduling hints.
+/// Strictly zero-AI, zero-float, zero-alloc, zero-SSE; when `Off`, `tick()` and
+/// `take_queued()` execute the unchanged baseline path after one `Acquire` load.
+pub static SCHED_ADVISORY_SWITCH: advisory::AdvisorySwitch = advisory::AdvisorySwitch::off();
+struct SchedAdvisoryState {
+    slot: advisory::AdvisorySlot,
+    consumer: advisory::AdvisoryConsumer,
+    predictor: advisory::ShadowBurstPredictor,
+    gate: advisory::ShadowRegretTracker,
+    last_tick: u64,
+    last_task_id: u64,
+    has_last: bool,
+}
+impl SchedAdvisoryState {
+    const fn new() -> Self {
+        Self {
+            slot: advisory::AdvisorySlot::disabled(),
+            consumer: advisory::AdvisoryConsumer::with_defaults(task_ownership::MAX_CORES as u16),
+            predictor: advisory::ShadowBurstPredictor::new(advisory::DEFAULT_COOLDOWN_EPOCHS),
+            gate: advisory::ShadowRegretTracker::new(advisory::ShadowGateConfig::sched_default()),
+            last_tick: 0,
+            last_task_id: 0,
+            has_last: false,
+        }
+    }
+}
+static SCHED_ADVISORY_STATE: spin::Mutex<SchedAdvisoryState> = spin::Mutex::new(SchedAdvisoryState::new());
+#[cold]
+fn advisory_urgent_limit_on() -> u32 {
+    let Some(mut st) = SCHED_ADVISORY_STATE.try_lock() else { return URGENT_STREAK; };
+    let SchedAdvisoryState { ref slot, ref mut consumer, ref predictor, ref gate, .. } = *st;
+    if gate.enforce_switch(&SCHED_ADVISORY_SWITCH) { return URGENT_STREAK; }
+    let now_tick = crate::interrupts::TICKS.load(R);
+    match consumer.evaluate_guarded(slot, now_tick, predictor) {
+        Ok(_) => advisory::MAX_ADVISORY_STREAK,
+        Err(advisory::FallbackReason::StarvationGuard) => 0,
+        Err(_) => URGENT_STREAK,
+    }
+}
+#[cold]
+fn record_advisory_tick(mode: advisory::AdvisoryMode, next_task: &Task, sliced: bool) {
+    let Some(mut st) = SCHED_ADVISORY_STATE.try_lock() else { return; };
+    let now_tick = crate::interrupts::TICKS.load(R);
+    let SchedAdvisoryState { ref slot, ref mut consumer, ref mut predictor, ref gate, ref mut last_tick, ref mut last_task_id, ref mut has_last } = *st;
+    if *has_last {
+        let burst = now_tick.wrapping_sub(*last_tick);
+        let prev = *last_task_id;
+        let _ = predictor.observe(prev, burst, next_task.context.pd_id, now_tick);
+    }
+    *last_tick = now_tick;
+    *last_task_id = next_task.id as u64;
+    *has_last = true;
+    let _ = sliced;
+    match mode {
+        advisory::AdvisoryMode::Off => {}
+        advisory::AdvisoryMode::Shadow => {
+            // Counterfactual evaluation only; scheduling decision is untouched.
+            let _ = consumer.evaluate_guarded(slot, now_tick, predictor);
+        }
+        advisory::AdvisoryMode::On => {
+            let _ = gate.enforce_switch(&SCHED_ADVISORY_SWITCH);
+        }
+    }
+}
 /// An interactive task whose time ran out keeps its class this many turns in a row,
 /// then waits behind the normal queue once: a long repaint gets most of its core, and
 /// services still get a fair share while the desktop draws (boot, busy screens).
@@ -465,6 +531,10 @@ impl Scheduler {
             }
             return ScheduleDecision::NoRunnable;
         }
+        let adv_mode = SCHED_ADVISORY_SWITCH.mode();
+        if adv_mode != advisory::AdvisoryMode::Off {
+            record_advisory_tick(adv_mode, unsafe { &*next_task }, self.sliced.load(R));
+        }
         note_latency(unsafe { &*next_task });
         let pd = unsafe { (*next_task).context.pd_id };
         crate::cpu_account::switch(self.core_id, Some(pd as u32));
@@ -500,7 +570,11 @@ impl Scheduler {
 
 
     fn take_queued(&self) -> *mut Task {
-        if self.urgent_streak.load(R) < URGENT_STREAK {
+        let urgent_limit = match SCHED_ADVISORY_SWITCH.mode() {
+            advisory::AdvisoryMode::On => advisory_urgent_limit_on(),
+            advisory::AdvisoryMode::Off | advisory::AdvisoryMode::Shadow => URGENT_STREAK,
+        };
+        if self.urgent_streak.load(R) < urgent_limit {
             let t = self.urgent.steal();
             if !t.is_null() { self.urgent_streak.fetch_add(1, R); return t; }
         }
