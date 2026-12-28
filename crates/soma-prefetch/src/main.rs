@@ -40,12 +40,48 @@ fn flag_value(args: &[String], flag: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+const MAX_TRACE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 fn load_trace(path: &str) -> Result<Vec<u32>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-    parse_trace_text(&text)
+    use std::io::{BufRead, BufReader};
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("failed to stat {path}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("trace path {path} must be a regular non-symlink file"));
+    }
+    if meta.len() > MAX_TRACE_FILE_BYTES {
+        return Err(format!(
+            "trace file {path} is {} bytes (exceeds cap of {MAX_TRACE_FILE_BYTES})",
+            meta.len()
+        ));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("failed to open {path}: {e}"))?;
+    let mut reader = BufReader::new(file);
+    let mut buf = String::new();
+    let mut out = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .read_line(&mut buf)
+            .map_err(|e| format!("failed reading {path}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.extend(parse_trace_text(&buf)?);
+    }
+    Ok(out)
 }
 
 fn load_oracle(path: &str) -> Result<PrefetchOracle4K, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("failed to stat {path}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("oracle path {path} must be a regular non-symlink file"));
+    }
+    if meta.len() != ORACLE_SIZE_BYTES as u64 {
+        return Err(format!(
+            "oracle file {path} has size {} bytes (expected exactly {ORACLE_SIZE_BYTES})",
+            meta.len()
+        ));
+    }
     let bytes = fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
     let arr: &[u8; ORACLE_SIZE_BYTES] = bytes.as_slice().try_into().map_err(|_| {
         format!(

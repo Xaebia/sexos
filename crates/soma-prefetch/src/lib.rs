@@ -174,6 +174,7 @@ pub enum OracleError {
     BadMagic([u8; 4]),
     UnsupportedVersion(u8),
     InvalidMinConf(u8),
+    CorruptHeader,
 }
 
 /// Snapshot of oracle occupancy and adaptive waste-throttle telemetry.
@@ -562,15 +563,22 @@ impl PrefetchOracle4K {
         if min_conf == 0 || min_conf > MAX_MIN_CONF {
             return Err(OracleError::InvalidMinConf(min_conf));
         }
+        let backoff_level = bytes[6];
+        let active_probe = bytes[7];
+        let rolling_used = get_u16_le(bytes, 8);
+        let rolling_total = get_u16_le(bytes, 10);
+        if backoff_level > MAX_BACKOFF_LEVEL || active_probe > 1 || rolling_used > rolling_total {
+            return Err(OracleError::CorruptHeader);
+        }
 
         let header = OracleHeader {
             magic,
             version,
             min_conf,
-            backoff_level: bytes[6],
-            active_probe: bytes[7],
-            rolling_used: get_u16_le(bytes, 8),
-            rolling_total: get_u16_le(bytes, 10),
+            backoff_level,
+            active_probe,
+            rolling_used,
+            rolling_total,
             cooldown: get_u16_le(bytes, 12),
             epoch: get_u16_le(bytes, 14),
         };
