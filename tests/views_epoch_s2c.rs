@@ -84,9 +84,8 @@ impl ViewEpochModel {
         }
         let ep = self.view_epoch[view].load(Ordering::SeqCst);
         let epoch_stale = self.local_epoch[core][view].load(Ordering::Relaxed) != ep;
-        let now = self.cr3_val[core].load(Ordering::Relaxed);
         let root = self.roots[view];
-        if now == cr3(root, view, true, true) && !epoch_stale {
+        if !epoch_stale && (cur == view || (cur >= VIEWS && view == 0)) {
             return (false, false);
         }
         let stale_bit =
@@ -124,6 +123,20 @@ impl ViewEpochModel {
                 self.local_epoch[caller_core][view].store(ep, Ordering::Relaxed);
             }
             false
+        }
+    }
+
+    /// Mirrors `views::s3_reset_core()` after S3 trampoline loads `ROOT[0]` with `CR4.PCID = 0`.
+    fn s3_reset_core(&self, core: usize) {
+        self.cr3_val[core].store(self.roots[0], Ordering::Relaxed);
+        let old = self.active_view[core].swap(u8::MAX, Ordering::Relaxed) as usize;
+        if old < VIEWS {
+            self.view_active_cores[old][core / 64]
+                .fetch_and(!(1u64 << (core & 63)), Ordering::Release);
+        }
+        self.stale_bits[core].store(!0, Ordering::Release);
+        for slot in &self.local_epoch[core] {
+            slot.store(0, Ordering::Relaxed);
         }
     }
 
@@ -226,6 +239,47 @@ fn kernel_source_preserves_sync_close_lazy_open_mag_and_steal_guards() {
     assert!(sched.contains("App::Program") && sched.contains("if d == 0 || (d == 1 && !(idle && v.runs_ready()))"), "steal must restrict to App::Program, and only an idle core takes a last task, from behind a ready one");
     assert!(sched.contains("core >= 2 && !INTERACTIVE_DOMAINS.contains(&pd) &&"), "the focused program's threads must be able to move");
     assert!(sched.contains("crate::views::enter(0);"), "idle_core should clear active view bit via views::enter(0)");
+}
+
+#[test]
+fn s3_reset_core_forces_slow_path_reload_and_pcid0_entered_bit_set() {
+    let m = ViewEpochModel::new();
+    // Core 2 enters view 5, then fast-paths a repeat entry.
+    assert_eq!(m.enter(2, 5), (true, true));
+    assert_eq!(m.cr3_val[2].load(Ordering::Relaxed), cr3(m.roots[5], 5, true, true));
+    assert_eq!(m.enter(2, 5), (false, false));
+    assert!(m.is_core_active_in(5, 2));
+
+    // S3 wake: trampoline loads ROOT[0] with CR4.PCID=0 and calls s3_reset_core().
+    m.s3_reset_core(2);
+    assert!(!m.is_core_active_in(5, 2), "s3_reset_core must clear old VIEW_ACTIVE_CORES bit");
+    assert_eq!(m.active_view[2].load(Ordering::Relaxed), u8::MAX);
+    assert_eq!(m.cr3_val[2].load(Ordering::Relaxed), m.roots[0]);
+
+    // Next enter(5) MUST take slow path, reload ROOT[5] | 5, and flush TLB.
+    assert_eq!(m.enter(2, 5), (true, true));
+    assert_eq!(m.cr3_val[2].load(Ordering::Relaxed), cr3(m.roots[5], 5, true, true));
+    assert_eq!(m.enter(2, 5), (false, false));
+
+    // Also cover S3 wake -> idle enter(0) -> enter(5): must still reload ROOT[5] | 5 and flush.
+    m.s3_reset_core(2);
+    assert_eq!(m.enter(2, 0), (false, false));
+    assert_eq!(m.enter(2, 5), (true, true));
+    assert_eq!(m.cr3_val[2].load(Ordering::Relaxed), cr3(m.roots[5], 5, true, true));
+
+    // P1 INVPCID check: entered initialized to 1 (bit 0) so PCID 0 is always invalidated when in view != 0.
+    assert_eq!(views_rules::invpcid_views(1 | (1 << 5), 5), 1);
+
+    // Source wiring checks for S3 reset (AP + BSP) and PCID-0 entered init.
+    let views = std::fs::read_to_string("kernel/src/views.rs").expect("read views.rs");
+    let smp = std::fs::read_to_string("kernel/src/smp.rs").expect("read smp.rs");
+    let acpi = std::fs::read_to_string("kernel/src/hal/acpi.rs").expect("read acpi.rs");
+    assert!(views.contains("entered: AtomicU64::new(1)"), "CoreState::entered must initialize bit 0");
+    assert!(views.contains("pub fn s3_reset_core()"), "views::s3_reset_core() must exist");
+    let ap_s3 = smp.split("fn ap_s3_entry(").nth(1).unwrap().split("pub fn s3_reset_aps(").next().unwrap();
+    assert!(ap_s3.contains("crate::views::s3_reset_core();"), "ap_s3_entry must reset per-core view state");
+    let bsp_s3 = acpi.split("fn s3_enter_and_resume(").nth(1).unwrap().split("core::arch::global_asm!").next().unwrap();
+    assert!(bsp_s3.contains("Cr4::write(saved_cr4)"), "BSP S3 resume must restore pre-sleep CR4 (with PCID)");
 }
 
 #[test]

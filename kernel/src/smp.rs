@@ -336,6 +336,7 @@ extern "C" fn ap_s3_entry(core: u64) -> ! {
     crate::apic::enable_local();
     crate::apic::start_local_timer();
     crate::hal::acpi::cpu_init_local();
+    crate::views::s3_reset_core();
     AP_S3_ACK.store(core as u32, Ordering::Release);
     ap_park_or_resume()
 }

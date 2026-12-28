@@ -1401,6 +1401,7 @@ fn s3_enter_and_resume() -> bool {
 
     let (saved_frame, saved_cr3_flags) = x86_64::registers::control::Cr3::read_raw();
     let saved_cr3 = saved_frame.start_address().as_u64() | (saved_cr3_flags as u64 & 0xFFF);
+    let saved_cr4 = x86_64::registers::control::Cr4::read();
     let root_cr3 = crate::views::root_table();
     let trans_cr3 = if root_cr3 < (1u64 << 32) { root_cr3 } else { crate::smp::saved_cr_regs().1 };
     if trans_cr3 == 0 || trans_cr3 >= (1u64 << 32) { return false; }
@@ -1442,12 +1443,12 @@ fn s3_enter_and_resume() -> bool {
 
     // Returned from S3 waking vector: restore BSP CPU/MSRs/GsBase/GDT/IDT/LAPIC/IOAPIC.
     unsafe {
-        let (cr0, _, cr4, efer, xcr0) = crate::smp::saved_cr_regs();
-        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+        let (cr0, _, _, efer, xcr0) = crate::smp::saved_cr_regs();
+        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4};
         use x86_64::registers::model_specific::{Efer, EferFlags};
         if efer != 0 { Efer::write(EferFlags::from_bits_truncate(efer)); }
         if cr0 != 0 { Cr0::write(Cr0Flags::from_bits_truncate(cr0)); }
-        if cr4 != 0 { Cr4::write(Cr4Flags::from_bits_truncate(cr4)); }
+        Cr4::write(saved_cr4);
         if xcr0 != 0 {
             x86_64::registers::xcontrol::XCr0::write(x86_64::registers::xcontrol::XCr0Flags::from_bits_truncate(xcr0));
         }
