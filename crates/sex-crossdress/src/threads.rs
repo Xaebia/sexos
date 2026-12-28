@@ -47,7 +47,13 @@ pub enum Wait {
     Delay { deadline: u64 },
     /// NtWaitForAlertByThreadId.
     Alert { deadline: Option<u64> },
+    /// Only the host can end it (`Host::callback_again`): the thread asks again at
+    /// `deadline`, or at once when no other thread can run.
+    Host { deadline: u64 },
 }
+
+/// How long a thread keeps asking the host without sleeping in between.
+const ASK_AT_ONCE_MS: u64 = 8;
 
 /// A wait that took `LONG_WAIT_MS` or longer: which thread, what kind (0 a delay, 1 an
 /// alert, 2 objects; `object` is the first one's index), the time limit asked for, how
@@ -72,6 +78,8 @@ pub struct Thread {
     pub alerted: bool,
     /// When the thread's wait began, in the host's milliseconds.
     pub wait_since: u64,
+    /// Since when the thread asks the host for the end of the same call.
+    pub asking_since: Option<u64>,
     /// The sync object that says "this thread has ended".
     pub object: usize,
 }
@@ -98,7 +106,7 @@ fn fresh_fx() -> Box<[u8; 512]> {
 /// The first thread: the one the process was loaded with.
 pub fn main_thread(nt: &mut nt::NtState) -> Thread {
     nt.sync.push(Sync::Thread { id: process::THREAD_ID, done: false });
-    Thread { id: process::THREAD_ID, teb: process::TEB_VA, regs: Regs::default(), fx: fresh_fx(), run: Run::Running, exit_code: 0, suspended: 0, alerted: false, wait_since: 0, object: nt.sync.len() - 1 }
+    Thread { id: process::THREAD_ID, teb: process::TEB_VA, regs: Regs::default(), fx: fresh_fx(), run: Run::Running, exit_code: 0, suspended: 0, alerted: false, wait_since: 0, asking_since: None, object: nt.sync.len() - 1 }
 }
 
 /// Fills a fresh TEB: the fields Windows code reads directly and those Wine's Unix half
@@ -188,7 +196,7 @@ impl WinProcess {
         let tid = self.threads[t].id;
         let Run::Waiting(wait) = self.threads[t].run.clone() else { return None };
         match wait {
-            Wait::Delay { deadline } => (now >= deadline).then_some(STATUS_SUCCESS),
+            Wait::Delay { deadline } | Wait::Host { deadline } => (now >= deadline).then_some(STATUS_SUCCESS),
             Wait::Alert { deadline } => {
                 if core::mem::take(&mut self.threads[t].alerted) { return Some(STATUS_ALERTED); }
                 deadline.is_some_and(|d| now >= d).then_some(STATUS_TIMEOUT)
@@ -267,9 +275,16 @@ impl WinProcess {
             // Round robin, starting after the thread that ran.
             if let Some(t) = (1..=n).map(|i| (from + i) % n).find(|&t| self.threads[t].run == Run::Ready && self.threads[t].suspended == 0) { break t; }
             if self.live_threads() == 0 { return Err(Stop::Exited(self.threads[from].exit_code)); }
+            // The next thread that waits for the host asks again now: a sleep would round
+            // its wait up to a whole millisecond.
+            if let Some(t) = (1..=n).map(|i| (from + i) % n).find(|&t| self.asks_at_once(t, now)) {
+                if !host.keep_going() { return Err(Stop::Host); }
+                self.threads[t].regs.rax = STATUS_SUCCESS;
+                break t;
+            }
             // Every thread waits. Without a timeout among them nothing can end the wait.
             let soonest = self.threads.iter().filter(|t| t.suspended == 0).filter_map(|t| match &t.run {
-                Run::Waiting(Wait::Delay { deadline }) => Some(*deadline),
+                Run::Waiting(Wait::Delay { deadline } | Wait::Host { deadline }) => Some(*deadline),
                 Run::Waiting(Wait::Alert { deadline }) | Run::Waiting(Wait::Objects { deadline, .. }) => *deadline,
                 _ => None,
             }).chain(self.next_timer()).min();
@@ -294,13 +309,33 @@ impl WinProcess {
         Ok(())
     }
 
-    /// The running thread sleeps `ms` and the others run (its registers stay as they are,
-    /// but for RAX).
+    fn asks_at_once(&self, t: usize, now: u64) -> bool {
+        let t = &self.threads[t];
+        t.suspended == 0 && matches!(t.run, Run::Waiting(Wait::Host { .. }))
+            && t.asking_since.is_some_and(|since| now.saturating_sub(since) < ASK_AT_ONCE_MS)
+    }
+
+    /// Whether another thread could run now, or waits for the host too: then a host call
+    /// of the running thread must not wait.
+    pub(crate) fn others_want_to_run(&self, now: u64) -> bool {
+        self.threads.iter().enumerate().any(|(i, t)| i != self.current && t.suspended == 0 && match &t.run {
+            Run::Ready | Run::Waiting(Wait::Host { .. }) => true,
+            Run::Waiting(Wait::Delay { deadline }) => now >= *deadline,
+            Run::Waiting(Wait::Alert { deadline }) => t.alerted || deadline.is_some_and(|d| now >= d),
+            Run::Waiting(Wait::Objects { objects, all, deadline }) => deadline.is_some_and(|d| now >= d)
+                || if *all { objects.iter().all(|&o| self.ready(o, t.id)) } else { objects.iter().any(|&o| self.ready(o, t.id)) },
+            Run::Running | Run::Done => false,
+        })
+    }
+
+    /// The running thread asks the host again after `ms`, or sooner when no other thread
+    /// can run (its registers stay as they are, but for RAX).
     pub(crate) fn pause(&mut self, ms: u32, cpu: &mut impl Vcpu, host: &mut impl Host, regs: &mut Regs) -> Result<(), Stop> {
         let t = self.current;
         let now = host.now_ms();
         self.threads[t].wait_since = now;
-        self.threads[t].run = Run::Waiting(Wait::Delay { deadline: now + ms as u64 });
+        self.threads[t].asking_since.get_or_insert(now);
+        self.threads[t].run = Run::Waiting(Wait::Host { deadline: now + ms as u64 });
         self.schedule(cpu, host, regs)
     }
 
@@ -311,7 +346,7 @@ impl WinProcess {
         let cur = self.current;
         let other = (0..self.threads.len()).any(|t| t != cur && self.threads[t].suspended == 0 && match &self.threads[t].run {
             Run::Ready => true,
-            Run::Waiting(Wait::Delay { deadline }) => now >= *deadline,
+            Run::Waiting(Wait::Delay { deadline } | Wait::Host { deadline }) => now >= *deadline,
             Run::Waiting(Wait::Alert { deadline }) | Run::Waiting(Wait::Objects { deadline, .. }) => deadline.is_some_and(|d| now >= d),
             _ => false,
         });
@@ -384,7 +419,7 @@ impl WinProcess {
             }
         }
         const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u64 = 1;
-        self.threads.push(Thread { id: tid, teb, regs, fx: fresh_fx(), run: Run::Ready, exit_code: 0x103, suspended: (flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED != 0) as u32, alerted: false, wait_since: 0, object });
+        self.threads.push(Thread { id: tid, teb, regs, fx: fresh_fx(), run: Run::Ready, exit_code: 0x103, suspended: (flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED != 0) as u32, alerted: false, wait_since: 0, asking_since: None, object });
         STATUS_SUCCESS
     }
 
