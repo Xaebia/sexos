@@ -666,7 +666,8 @@ fn shadow_regret_tracker_overflow_safe_and_auto_kill() {
         regret_sum_hi: i64::MIN,
         consecutive_regressions: 0,
         kill_tripped: 0,
-        reserved: [0; 3],
+        regret_overflowed: 0,
+        reserved: [0; 2],
     };
     assert_eq!(huge_margin.regret_sum(), i128::MIN);
     assert_eq!(
@@ -702,9 +703,165 @@ fn shadow_regret_tracker_overflow_safe_and_auto_kill() {
     assert!(hib.promote_ready());
     assert_eq!(hib.mean_regret(), Some(-6));
 
-    // Layout checks matching sex-soma-abi.
+    // Layout checks matching sex-soma-abi (exact 80-byte ABI preserved).
     assert_eq!(size_of::<ShadowGateConfig>(), 24);
     assert_eq!(size_of::<ShadowRegretTracker>(), 80);
+    assert_eq!(offset_of!(ShadowRegretTracker, kill_tripped), 76);
+    assert_eq!(offset_of!(ShadowRegretTracker, regret_overflowed), 77);
+    assert_eq!(offset_of!(ShadowRegretTracker, reserved), 78);
+}
+
+#[test]
+fn shadow_regret_tracker_overflow_latch_fails_closed() {
+    // Negative overflow: regret_sum near i128::MIN minus huge winning regret must latch
+    // regret_overflowed = 1 and remain permanently fail-closed even after huge regressions.
+    let mut neg = ShadowRegretTracker {
+        config: ShadowGateConfig::new(4, 1, 5),
+        pairs: 64,
+        wins: 64,
+        regressions: 0,
+        soma_violations: 0,
+        regret_sum_lo: 1,
+        regret_sum_hi: i64::MIN,
+        consecutive_regressions: 0,
+        kill_tripped: 0,
+        regret_overflowed: 0,
+        reserved: [0; 2],
+    };
+    assert_eq!(neg.regret_sum(), i128::MIN + 1);
+    assert_eq!(neg.promote_check(), Ok(()));
+    assert_eq!(neg.regret_overflowed, 0);
+
+    // Trigger checked_add overflow in the negative direction.
+    neg.record(i64::MAX, i64::MIN, false);
+    assert_eq!(neg.regret_overflowed, 1);
+    assert_eq!(neg.regret_sum(), i128::MIN);
+    assert_eq!(neg.promote_check(), Err(PromoteBlock::InsufficientMargin));
+    assert!(!neg.promote_ready());
+    assert_eq!(neg.mean_regret(), None);
+
+    // Subsequent opposite-sign regression must NOT clear the overflow latch.
+    neg.record(i64::MIN, i64::MAX, false);
+    assert_eq!(neg.regret_overflowed, 1);
+    assert_eq!(neg.promote_check(), Err(PromoteBlock::InsufficientMargin));
+    assert_eq!(neg.mean_regret(), None);
+
+    // enforce_switch fails closed in On mode when regret_overflowed is latched.
+    let sw = AdvisorySwitch::new(AdvisoryMode::On);
+    assert!(neg.enforce_switch(&sw));
+    assert_eq!(sw.mode(), AdvisoryMode::Off);
+
+    // reset() clears the overflow latch.
+    neg.reset();
+    assert_eq!(neg.regret_overflowed, 0);
+    assert_eq!(neg.promote_check(), Err(PromoteBlock::Underpowered));
+
+    // Positive overflow also latches and fails closed.
+    let mut pos = ShadowRegretTracker {
+        config: ShadowGateConfig::new(4, 1, 5),
+        pairs: 64,
+        wins: 0,
+        regressions: 64,
+        soma_violations: 0,
+        regret_sum_lo: u64::MAX - 1,
+        regret_sum_hi: i64::MAX,
+        consecutive_regressions: 0,
+        kill_tripped: 0,
+        regret_overflowed: 0,
+        reserved: [0; 2],
+    };
+    pos.record(i64::MIN, i64::MAX, false);
+    assert_eq!(pos.regret_overflowed, 1);
+    assert_eq!(pos.regret_sum(), i128::MAX);
+    assert_eq!(pos.promote_check(), Err(PromoteBlock::InsufficientMargin));
+    assert_eq!(pos.mean_regret(), None);
+}
+
+#[test]
+fn shadow_regret_tracker_violation_auto_kills_on_mode() {
+    let mut t = ShadowRegretTracker::new(ShadowGateConfig::new(2, 1, 5));
+    let sw_shadow = AdvisorySwitch::new(AdvisoryMode::Shadow);
+    t.record(100, 10, true);
+    assert_eq!(t.soma_violations, 1);
+    assert_eq!(t.promote_check(), Err(PromoteBlock::SomaViolation));
+    // In Shadow mode, a single violation blocks promotion without halting telemetry.
+    assert!(!t.enforce_switch(&sw_shadow));
+    assert_eq!(sw_shadow.mode(), AdvisoryMode::Shadow);
+
+    // In On mode, a single violation immediately fails closed to Off.
+    let sw_on = AdvisorySwitch::new(AdvisoryMode::On);
+    assert!(t.enforce_switch(&sw_on));
+    assert_eq!(sw_on.mode(), AdvisoryMode::Off);
+
+    // Latching kill_tripped ensures even re-arming On fails closed immediately.
+    t.trip_kill();
+    assert!(t.should_kill());
+    sw_on.set_mode(AdvisoryMode::On);
+    assert!(t.enforce_switch(&sw_on));
+    assert_eq!(sw_on.mode(), AdvisoryMode::Off);
+    assert_eq!(t.promote_check(), Err(PromoteBlock::SomaViolation));
+}
+
+#[test]
+fn smp_per_core_predictors_do_not_cross_contaminate() {
+    // Reproduces the cross-core last_tick bug vs independent per-core state.
+    let mut shared_pred = ShadowBurstPredictor::new(DEFAULT_COOLDOWN_EPOCHS);
+    let mut shared_last_tick = 0u64;
+    let mut shared_has_last = false;
+
+    let mut c0_pred = ShadowBurstPredictor::new(DEFAULT_COOLDOWN_EPOCHS);
+    let mut c0_last_tick = 0u64;
+    let mut c0_has_last = false;
+
+    let mut c1_pred = ShadowBurstPredictor::new(DEFAULT_COOLDOWN_EPOCHS);
+    let mut c1_last_tick = 0u64;
+    let mut c1_has_last = false;
+
+    const TASK_INTERACTIVE: u64 = 11;
+    const TASK_BATCH: u64 = 22;
+
+    // Interleave core 0 (steady 1-tick interactive bursts) and core 1 (steady 64-tick batch bursts).
+    for i in 0..40u64 {
+        let t0 = 10 + i;
+        let t1 = 100 + i * 64;
+
+        // Per-core independent updates (matches fixed Scheduler): page = 0 honestly.
+        if c0_has_last {
+            let _ = c0_pred.observe(TASK_INTERACTIVE, t0.wrapping_sub(c0_last_tick), 0, t0);
+        }
+        c0_last_tick = t0;
+        c0_has_last = true;
+
+        if c1_has_last {
+            let _ = c1_pred.observe(TASK_BATCH, t1.wrapping_sub(c1_last_tick), 0, t1);
+        }
+        c1_last_tick = t1;
+        c1_has_last = true;
+
+        // Shared global state (old buggy design): alternating ticks corrupt bursts.
+        if shared_has_last {
+            let _ = shared_pred.observe(TASK_INTERACTIVE, t0.wrapping_sub(shared_last_tick), 0, t0);
+        }
+        shared_last_tick = t0;
+        shared_has_last = true;
+        let _ = shared_pred.observe(TASK_BATCH, t1.wrapping_sub(shared_last_tick), 0, t1);
+        shared_last_tick = t1;
+    }
+
+    // Per-core predictors stay exact, healthy, and free of bogus page strides.
+    assert!(!c0_pred.is_tripped());
+    assert!(!c1_pred.is_tripped());
+    let p0 = c0_pred.predict(TASK_INTERACTIVE);
+    let p1 = c1_pred.predict(TASK_BATCH);
+    assert_eq!(p0.class, BurstClass::Interactive);
+    assert_eq!(p0.ewma_burst_q8, 1 << 8);
+    assert_eq!(p0.ewma_stride_q8, 0);
+    assert_eq!(p1.class, BurstClass::BatchCompute);
+    assert_eq!(p1.ewma_burst_q8, 64 << 8);
+    assert_eq!(p1.ewma_stride_q8, 0);
+
+    // By contrast, the shared state saw garbage cross-core deltas and misclassified TASK_INTERACTIVE.
+    assert_ne!(shared_pred.predict(TASK_INTERACTIVE).class, BurstClass::Interactive);
 }
 
 #[test]

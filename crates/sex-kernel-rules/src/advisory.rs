@@ -1177,7 +1177,9 @@ pub struct ShadowRegretTracker {
     pub consecutive_regressions: u32,
     /// Latched kill-switch flag (`0` = healthy, `1` = tripped).
     pub kill_tripped: u8,
-    pub reserved: [u8; 3],
+    /// Latched overflow flag (`0` = exact, `1` = cumulative regret overflowed `i128`).
+    pub regret_overflowed: u8,
+    pub reserved: [u8; 2],
 }
 
 const _: () = assert!(size_of::<ShadowRegretTracker>() == 80);
@@ -1190,7 +1192,8 @@ const _: () = assert!(offset_of!(ShadowRegretTracker, regret_sum_lo) == 56);
 const _: () = assert!(offset_of!(ShadowRegretTracker, regret_sum_hi) == 64);
 const _: () = assert!(offset_of!(ShadowRegretTracker, consecutive_regressions) == 72);
 const _: () = assert!(offset_of!(ShadowRegretTracker, kill_tripped) == 76);
-const _: () = assert!(offset_of!(ShadowRegretTracker, reserved) == 77);
+const _: () = assert!(offset_of!(ShadowRegretTracker, regret_overflowed) == 77);
+const _: () = assert!(offset_of!(ShadowRegretTracker, reserved) == 78);
 
 impl ShadowRegretTracker {
     /// Construct a fresh tracker with zeroed counters.
@@ -1206,7 +1209,8 @@ impl ShadowRegretTracker {
             regret_sum_hi: 0,
             consecutive_regressions: 0,
             kill_tripped: 0,
-            reserved: [0; 3],
+            regret_overflowed: 0,
+            reserved: [0; 2],
         }
     }
 
@@ -1241,10 +1245,22 @@ impl ShadowRegretTracker {
     #[inline]
     fn record_regret_i128(&mut self, regret: i128, violation: bool) {
         self.pairs = self.pairs.saturating_add(1);
-        let total = self.regret_sum().saturating_add(regret);
-        let bits = total as u128;
-        self.regret_sum_lo = bits as u64;
-        self.regret_sum_hi = (bits >> 64) as i64;
+        match self.regret_sum().checked_add(regret) {
+            Some(total) => {
+                let bits = total as u128;
+                self.regret_sum_lo = bits as u64;
+                self.regret_sum_hi = (bits >> 64) as i64;
+            }
+            None => {
+                // Latch overflow permanently until reset() so subsequent opposite-sign
+                // observations can never mask a saturated sum and pass promote_check().
+                self.regret_overflowed = 1;
+                let sat = if regret < 0 { i128::MIN } else { i128::MAX };
+                let bits = sat as u128;
+                self.regret_sum_lo = bits as u64;
+                self.regret_sum_hi = (bits >> 64) as i64;
+            }
+        }
 
         if violation {
             self.soma_violations = self.soma_violations.saturating_add(1);
@@ -1269,26 +1285,40 @@ impl ShadowRegretTracker {
     }
 
     /// Truncated mean regret `(soma_cost - stock_cost)` for telemetry/logging.
+    /// Returns `None` if no pairs have been recorded or cumulative regret overflowed `i128`.
     #[inline]
     pub fn mean_regret(&self) -> Option<i64> {
-        if self.pairs == 0 {
+        if self.pairs == 0 || self.regret_overflowed != 0 {
             return None;
         }
         let m = self.regret_sum() / (self.pairs as i128);
         Some(m.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     }
 
-    /// True once consecutive regressions have hit `config.max_consecutive_regressions`.
+    /// Manually latch the kill-switch (e.g. after a safety violation while in `On` mode).
+    #[inline]
+    pub fn trip_kill(&mut self) {
+        self.kill_tripped = 1;
+    }
+
+    /// True once consecutive regressions (or an explicit kill latch) tripped the switch.
     #[inline]
     pub const fn should_kill(&self) -> bool {
         self.kill_tripped != 0
     }
 
-    /// Enforce [`Self::should_kill`] against `switch`, flipping it to `Off` if tripped.
-    /// Returns `true` when the kill-switch was tripped and `switch` is forced `Off`.
+    /// Enforce [`Self::should_kill`], zero-tolerance safety violations in `On` mode, and
+    /// regret-overflow fail-closed safety against `switch`, flipping it to `Off` if tripped.
+    ///
+    /// In `Shadow` mode a single violation blocks promotion (`SomaViolation`) without
+    /// disabling counterfactual telemetry; in `On` mode a single violation or overflowed
+    /// regret accumulator immediately forces `switch` to `Off`.
+    /// Returns `true` when `switch` was forced `Off`.
     #[inline]
     pub fn enforce_switch(&self, switch: &AdvisorySwitch) -> bool {
-        if self.should_kill() {
+        let fail_closed_on =
+            switch.is_on() && (self.soma_violations > 0 || self.regret_overflowed != 0);
+        if self.should_kill() || fail_closed_on {
             switch.kill();
             true
         } else {
@@ -1298,14 +1328,18 @@ impl ShadowRegretTracker {
 
     /// Fail-closed promotion gate check returning the exact blocker when refused.
     /// Uses exact `u128` magnitude comparison so `required_margin * pairs` and
-    /// `total.unsigned_abs()` can never overflow `i128`.
+    /// `total.unsigned_abs()` can never overflow `i128`. Fails closed when
+    /// `regret_overflowed != 0`.
     #[inline]
     pub const fn promote_check(&self) -> Result<(), PromoteBlock> {
+        if self.soma_violations > 0 {
+            return Err(PromoteBlock::SomaViolation);
+        }
         if self.should_kill() {
             return Err(PromoteBlock::KilledByRegressions);
         }
-        if self.soma_violations > 0 {
-            return Err(PromoteBlock::SomaViolation);
+        if self.regret_overflowed != 0 {
+            return Err(PromoteBlock::InsufficientMargin);
         }
         if self.pairs < self.config.min_pairs || self.pairs == 0 {
             return Err(PromoteBlock::Underpowered);
