@@ -56,7 +56,7 @@ struct CoreState {
 static CORE: [CoreState; CORES] = [const { CoreState {
     active: AtomicU8::new(u8::MAX),
     stale: AtomicU64::new(!0),
-    entered: AtomicU64::new(0),
+    entered: AtomicU64::new(1),
     n: [const { AtomicU64::new(0) }; 2],
     epoch: [const { AtomicU64::new(0) }; COUNT],
 } }; CORES];
@@ -232,9 +232,23 @@ pub fn enter(view: usize) {
         unsafe { set_cr3(rules::cr3(root, view, pcid, stale)); }
         st.epoch[view].store(ep, R);
         if st.entered.fetch_or(vbit, L) & vbit == 0 { crate::serial_println!("[views.first] view={} core={}", view, core); }
-        let n = st.n[0].fetch_add(1, R) + 1;
-        let fl = st.n[1].fetch_add((stale || !pcid) as u64, R) + (stale || !pcid) as u64;
+        let n = st.n[0].fetch_add(1, R).wrapping_add(1);
+        let fl = st.n[1].fetch_add((stale || !pcid) as u64, R).wrapping_add((stale || !pcid) as u64);
         if n.is_power_of_two() { crate::serial_println!("[views.switch] switches={} flushed={} view={} core={} pcid={}", n, fl, view, core, pcid as u8); }
+    });
+}
+
+/// Reset this core's view bookkeeping after ACPI S3 wake (trampoline loaded `ROOT[0]`
+/// with `CR4.PCID = 0`), forcing the next `enter(view)` to reload `CR3` and re-enable PCID.
+pub fn s3_reset_core() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let core = core_id();
+        let st = &CORE[core];
+        let old = st.active.swap(u8::MAX, R) as usize;
+        if old < COUNT { VIEW_ACTIVE_CORES[old].0[core / 64].fetch_and(!(1u64 << (core & 63)), L); }
+        st.stale.store(!0, L);
+        st.entered.store(1, L);
+        for slot in &st.epoch { slot.store(0, R); }
     });
 }
 
@@ -271,4 +285,6 @@ pub fn invalidate(va: u64) {
     st.stale.fetch_or(rules::stale_after_invalidate(current), AR);
 }
 
-pub fn census() -> (u64, u64) { CORE.iter().fold((0, 0), |a, c| (a.0 + c.n[0].load(R), a.1 + c.n[1].load(R))) }
+pub fn census() -> (u64, u64) {
+    CORE.iter().fold((0u64, 0u64), |a, c| (a.0.wrapping_add(c.n[0].load(R)), a.1.wrapping_add(c.n[1].load(R))))
+}
