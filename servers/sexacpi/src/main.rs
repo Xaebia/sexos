@@ -49,6 +49,8 @@ mod power_profile;
 mod residency;
 #[allow(dead_code)]
 mod sleep_state;
+// Runtime ACPI `_BST` hook point: `laptop::read_with_telemetry` feeds real paired
+// power telemetry into `power_governor::AcpiPowerGovernor::record_soma_power_pair`.
 #[allow(dead_code)]
 mod soma_hook;
 mod touchpad;

@@ -521,8 +521,36 @@ impl AcpiPowerGovernor {
     pub fn set_soma_advisory(&mut self, advisory: Option<SomaAdvisoryInput>) {
         self.pending_soma_advisory = advisory;
         if advisory.is_none() {
+            self.last_soma_shadow = None;
             self.last_soma_hint = None;
         }
+    }
+
+    /// Records one **real paired power measurement** (e.g., from ACPI `_BST`,
+    /// RAPL, or `score power`) into [`O3PowerShadowGate`] and enforces
+    /// kill-switch reversion against [`AdvisorySwitch`].
+    ///
+    /// Clears cached shadow/applied state if enforcement reverts to `Off`.
+    pub fn record_soma_power_pair(
+        &mut self,
+        stock_mw: i64,
+        soma_mw: i64,
+        thermal_violation: bool,
+    ) -> AdvisoryMode {
+        let killed = self.soma_gate.record_and_enforce(
+            stock_mw,
+            soma_mw,
+            thermal_violation,
+            &self.soma_switch,
+        );
+        let mode = self.soma_switch.mode();
+        if killed || mode == AdvisoryMode::Off {
+            self.last_soma_shadow = None;
+            self.last_soma_hint = None;
+        } else if mode != AdvisoryMode::On {
+            self.last_soma_hint = None;
+        }
+        mode
     }
 
     pub const fn last_soma_shadow(&self) -> Option<SomaShadowSample> {
@@ -773,7 +801,7 @@ impl AcpiPowerGovernor {
         }
 
         // 5. Default-Off Soma thermal/DVFS hook (zero change when Off or Shadow).
-        self.apply_soma_hook(&mut fan_update);
+        self.apply_soma_hook(&mut fan_update, input.temp_mc);
 
         let snapshot = self.snapshot();
         GovernorTick {
@@ -783,7 +811,7 @@ impl AcpiPowerGovernor {
         }
     }
 
-    fn apply_soma_hook(&mut self, fan_update: &mut FanUpdate) {
+    fn apply_soma_hook(&mut self, fan_update: &mut FanUpdate, input_temp_mc: i32) {
         let mode = self.soma_switch.mode();
         if mode == AdvisoryMode::Off {
             self.last_soma_shadow = None;
@@ -791,19 +819,39 @@ impl AcpiPowerGovernor {
             return;
         }
         let Some(advisory) = self.pending_soma_advisory else {
+            self.last_soma_shadow = None;
             self.last_soma_hint = None;
             return;
         };
 
         let stock_snap = self.stock_snapshot();
-        let directive = self.soma_hook.evaluate(advisory);
+        let raw_sensor_fault = !soma_hook::is_plausible_mc(advisory.sample.cpu_mc)
+            || !soma_hook::is_plausible_mc(advisory.sample.gpu_mc)
+            || !soma_hook::is_plausible_mc(input_temp_mc);
+        // Cross-check advisory CPU temp against the live governor sensor so a stale
+        // advisory.sample below 95°C can never mask a real sensor spike, while
+        // preserving implausible readings so sensor-fault safety checks still trip.
+        let effective_cpu_mc = if !soma_hook::is_plausible_mc(advisory.sample.cpu_mc) {
+            advisory.sample.cpu_mc
+        } else if !soma_hook::is_plausible_mc(input_temp_mc) {
+            input_temp_mc
+        } else {
+            advisory.sample.cpu_mc.max(input_temp_mc)
+        };
+        let effective_advisory = SomaAdvisoryInput {
+            sample: soma_hook::ThermalSample {
+                cpu_mc: effective_cpu_mc,
+                gpu_mc: advisory.sample.gpu_mc,
+            },
+            ..advisory
+        };
+
+        let directive = self.soma_hook.evaluate(effective_advisory);
         let stock_mw = stock_snap.thermal_budget_mw as i64;
-        let sensor_fault = !soma_hook::is_plausible_mc(advisory.sample.cpu_mc)
-            || !soma_hook::is_plausible_mc(advisory.sample.gpu_mc);
         let thermal_violation = stock_snap.thermal_critical_override
             || self.critical_battery_active
             || directive.emergency_stepdown
-            || sensor_fault;
+            || raw_sensor_fault;
         let safety_override = thermal_violation
             || self.low_battery_saver_active
             || self.sleep.state() != PowerState::Working;
@@ -823,16 +871,22 @@ impl AcpiPowerGovernor {
                 / (stock_snap.cpu_pstate_cap_pct.max(1) as u64)) as u32
         };
         let bounded_fan_floor = directive.fan_floor_pct.min(100);
-        let gate_killed = self.soma_gate.record_and_enforce(
-            stock_mw,
-            bounded_budget_mw as i64,
-            thermal_violation,
-            &self.soma_switch,
-        );
+
+        // Do NOT feed synthetic linearly-scaled stock_mw/soma_mw into soma_gate:
+        // only record_soma_power_pair() accepts real paired power measurements.
+        let gate_killed = if thermal_violation {
+            self.soma_gate.record_thermal_violation(&self.soma_switch)
+        } else {
+            self.soma_gate.enforce_switch(&self.soma_switch)
+        };
 
         match mode {
             AdvisoryMode::Shadow => {
                 self.last_soma_hint = None;
+                if gate_killed {
+                    self.last_soma_shadow = None;
+                    return;
+                }
                 self.last_soma_shadow = Some(SomaShadowSample {
                     stock_mw,
                     soma_mw: bounded_budget_mw as i64,
@@ -846,7 +900,12 @@ impl AcpiPowerGovernor {
                 });
             }
             AdvisoryMode::On => {
-                if gate_killed || !directive.advisory_valid || safety_override {
+                if gate_killed {
+                    self.last_soma_shadow = None;
+                    self.last_soma_hint = None;
+                    return;
+                }
+                if !directive.advisory_valid || safety_override {
                     self.last_soma_hint = None;
                     return;
                 }
@@ -1534,8 +1593,9 @@ mod tests {
         assert_eq!(sample.advisory_pstate_cap_pct, 69); // 72% * 97% thermal scale at 86C (9C headroom)
         assert!(sample.advisory_fan_floor_pct > shadow_tick.fan_update.duty_pct);
         assert!(!sample.thermal_violation);
-        assert_eq!(shadow_gov.soma_gate().pairs, 1);
-        assert_eq!(shadow_gov.soma_gate().wins, 1);
+        assert_eq!(shadow_gov.soma_gate().pairs, 0);
+        assert_eq!(shadow_gov.soma_gate().wins, 0);
+        assert!(!shadow_gov.soma_gate().promote_ready());
 
         // 3. On applies bounded P-state cap / power budget / fan pre-chill floor.
         let mut on_gov = sample_governor();
@@ -1579,6 +1639,9 @@ mod tests {
         assert!(!hot_tick.snapshot.cpu_turbo_enabled);
         assert_eq!(hot_tick.snapshot.cpu_pstate_cap_pct, DEFAULT_THERMAL_THROTTLE_CAP_PCT);
         assert!(on_gov.last_soma_hint().is_none());
+        assert!(on_gov.last_soma_shadow().is_none());
+        assert_eq!(on_gov.soma_mode(), AdvisoryMode::Off);
+        assert!(on_gov.soma_gate().should_kill());
         assert_eq!(on_gov.soma_gate().thermal_violations, 1);
 
         // 6. Critical 3% low-battery discharging ALWAYS wins over Soma (triggers S4).
@@ -1609,6 +1672,152 @@ mod tests {
             }
         );
         assert!(bat_gov.last_soma_hint().is_none());
+        assert!(bat_gov.last_soma_shadow().is_none());
+        assert_eq!(bat_gov.soma_mode(), AdvisoryMode::Off);
+        assert!(bat_gov.soma_gate().should_kill());
         assert_eq!(bat_gov.soma_gate().thermal_violations, 1);
+    }
+
+    #[test]
+    fn soma_shadow_100_ticks_without_measured_pairs_never_promotes() {
+        let mut gov = sample_governor();
+        gov.set_soma_mode(AdvisoryMode::Shadow);
+
+        // 100 ticks alternating Idle (0) and Decode (1) with zero real power pairs.
+        for i in 0..100u64 {
+            let phase = (i % 2) as u8;
+            gov.set_soma_advisory(Some(SomaAdvisoryInput {
+                dvfs_phase_byte: phase,
+                advisory_epoch: i,
+                current_epoch: i,
+                max_staleness: 5,
+                sample: soma_hook::ThermalSample {
+                    cpu_mc: 60_000,
+                    gpu_mc: 50_000,
+                },
+                on_ac: true,
+                tbt_slo_ms: 30,
+                j_per_token_mj: 150,
+                upcoming_phase: soma_hook::WorkloadPhase::Decode,
+            }));
+            let _ = gov.update(
+                GovernorInput {
+                    now_ms: (i + 1) * 1_000,
+                    dt_ms: 1_000,
+                    temp_mc: 55 * MC_PER_C,
+                    ..GovernorInput::default()
+                },
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            );
+            assert!(gov.last_soma_shadow().is_some());
+        }
+
+        // Synthetic advisory proposals MUST NOT populate soma_gate or allow promotion.
+        assert_eq!(gov.soma_gate().pairs, 0);
+        assert_eq!(gov.soma_gate().wins, 0);
+        assert_eq!(gov.soma_gate().regressions, 0);
+        assert!(!gov.soma_gate().promote_ready());
+
+        // Real paired measurements via record_soma_power_pair advance the gate.
+        for _ in 0..64 {
+            assert_eq!(
+                gov.record_soma_power_pair(28_000, 27_900, false),
+                AdvisoryMode::Shadow
+            );
+        }
+        assert_eq!(gov.soma_gate().pairs, 64);
+        assert!(gov.soma_gate().promote_ready());
+
+        // Switching to On and hitting a real thermal violation pair kills & clears caches.
+        gov.set_soma_mode(AdvisoryMode::On);
+        assert_eq!(
+            gov.record_soma_power_pair(28_000, 27_900, true),
+            AdvisoryMode::Off
+        );
+        assert!(gov.soma_gate().should_kill());
+        assert!(gov.last_soma_shadow().is_none());
+        assert!(gov.last_soma_hint().is_none());
+    }
+
+    #[test]
+    fn soma_cross_checks_input_temp_and_clears_stale_shadow() {
+        let cool_advisory = SomaAdvisoryInput {
+            dvfs_phase_byte: 1, // Decode
+            advisory_epoch: 1,
+            current_epoch: 1,
+            max_staleness: 5,
+            sample: soma_hook::ThermalSample {
+                cpu_mc: 55_000, // stale cool reading
+                gpu_mc: 50_000,
+            },
+            on_ac: true,
+            tbt_slo_ms: 30,
+            j_per_token_mj: 150,
+            upcoming_phase: soma_hook::WorkloadPhase::Burst,
+        };
+
+        // 1. Stale cool advisory in Shadow cannot mask a 90°C input.temp_mc spike.
+        let mut gov = sample_governor();
+        gov.set_soma_mode(AdvisoryMode::Shadow);
+        gov.set_soma_advisory(Some(cool_advisory));
+        let _ = gov.update(
+            GovernorInput {
+                now_ms: 1_000,
+                temp_mc: 90 * MC_PER_C,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        let shadow = gov.last_soma_shadow().expect("shadow sample");
+        // At 90°C CPU (5°C headroom), thermal_scale_pct = 85% -> clock_cap = 72*85/100 = 61%.
+        assert_eq!(shadow.advisory_pstate_cap_pct, 61);
+        assert_eq!(shadow.advisory_fan_floor_pct, 100);
+        assert!(!shadow.thermal_violation);
+
+        // Clearing pending_soma_advisory clears last_soma_shadow immediately.
+        gov.set_soma_advisory(None);
+        assert!(gov.last_soma_shadow().is_none());
+
+        // 2. Real 95°C input.temp_mc spike with stale 55°C advisory trips kill in On mode.
+        gov.set_soma_mode(AdvisoryMode::On);
+        gov.set_soma_advisory(Some(cool_advisory));
+        let hot_tick = gov.update(
+            GovernorInput {
+                now_ms: 2_000,
+                temp_mc: 95 * MC_PER_C,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert!(hot_tick.snapshot.thermal_critical_override);
+        assert_eq!(hot_tick.fan_update.duty_pct, 100);
+        assert_eq!(gov.soma_mode(), AdvisoryMode::Off);
+        assert!(gov.soma_gate().should_kill());
+        assert_eq!(gov.soma_gate().pairs, 0);
+        assert_eq!(gov.soma_gate().thermal_violations, 1);
+        assert!(gov.last_soma_shadow().is_none());
+        assert!(gov.last_soma_hint().is_none());
+
+        // 3. Implausible input.temp_mc sensor fault with cool advisory also trips kill in On mode.
+        let mut fault_gov = sample_governor();
+        fault_gov.set_soma_mode(AdvisoryMode::On);
+        fault_gov.set_soma_advisory(Some(cool_advisory));
+        let _ = fault_gov.update(
+            GovernorInput {
+                now_ms: 3_000,
+                temp_mc: -50_000,
+                ..GovernorInput::default()
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        );
+        assert_eq!(fault_gov.soma_mode(), AdvisoryMode::Off);
+        assert!(fault_gov.soma_gate().should_kill());
+        assert_eq!(fault_gov.soma_gate().thermal_violations, 1);
+        assert!(fault_gov.last_soma_shadow().is_none());
+        assert!(fault_gov.last_soma_hint().is_none());
     }
 }

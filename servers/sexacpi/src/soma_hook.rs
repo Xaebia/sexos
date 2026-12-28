@@ -357,6 +357,14 @@ impl O3PowerShadowGate {
         }
     }
 
+    /// Trip the thermal-safety counter and immediately enforce kill-switch reversion
+    /// against `switch` without recording a synthetic power pair into `pairs`.
+    #[inline]
+    pub fn record_thermal_violation(&mut self, switch: &AdvisorySwitch) -> bool {
+        self.thermal_violations = self.thermal_violations.saturating_add(1);
+        self.enforce_switch(switch)
+    }
+
     /// Record an observation and immediately enforce auto-kill against `switch`.
     /// Returns `true` if `switch` was forced to [`AdvisoryMode::Off`].
     #[inline]
@@ -388,8 +396,15 @@ impl O3PowerShadowGate {
     }
 
     /// Enforce [`Self::should_kill`] against `switch`, flipping it to `Off` if tripped.
+    ///
+    /// When any thermal safety violation has been recorded while `switch` is
+    /// [`AdvisoryMode::On`], latches `kill_tripped = 1` and fails closed to `Off`
+    /// immediately.
     #[inline]
-    pub fn enforce_switch(&self, switch: &AdvisorySwitch) -> bool {
+    pub fn enforce_switch(&mut self, switch: &AdvisorySwitch) -> bool {
+        if self.thermal_violations > 0 && switch.is_on() {
+            self.kill_tripped = 1;
+        }
         if self.should_kill() {
             switch.kill();
             true
@@ -413,11 +428,11 @@ impl O3PowerShadowGate {
     /// Fail-closed promotion gate check returning the exact blocker when refused.
     #[inline]
     pub const fn promote_check(&self) -> Result<(), PromoteBlock> {
-        if self.should_kill() {
-            return Err(PromoteBlock::KilledByRegressions);
-        }
         if self.thermal_violations > 0 {
             return Err(PromoteBlock::ThermalViolation);
+        }
+        if self.should_kill() {
+            return Err(PromoteBlock::KilledByRegressions);
         }
         if self.regret_overflowed != 0 {
             return Err(PromoteBlock::InsufficientMargin);
@@ -1305,5 +1320,38 @@ mod tests {
         let derate = hook.evaluate(input(2, 2, 2, 5, 90_000, 60_000, true, 0, WorkloadPhase::Prefill));
         assert!(!derate.emergency_stepdown);
         assert_eq!(derate.envelope.target_mw, 97_750);
+    }
+
+    #[test]
+    fn thermal_violation_in_on_mode_immediately_kills_switch() {
+        // 1. record_and_enforce with thermal_violation == true while On fails closed immediately.
+        let mut gate = O3PowerShadowGate::with_defaults();
+        let sw = AdvisorySwitch::new(AdvisoryMode::On);
+        assert!(gate.record_and_enforce(28_000, 20_000, true, &sw));
+        assert!(gate.should_kill());
+        assert_eq!(gate.thermal_violations, 1);
+        assert_eq!(gate.pairs, 1);
+        assert_eq!(sw.mode(), AdvisoryMode::Off);
+        assert_eq!(gate.promote_check(), Err(PromoteBlock::ThermalViolation));
+
+        // 2. record(..., true) followed by enforce_switch while On also trips kill_tripped.
+        let mut gate2 = O3PowerShadowGate::with_defaults();
+        let sw2 = AdvisorySwitch::new(AdvisoryMode::On);
+        gate2.record(28_000, 20_000, true);
+        assert!(!gate2.should_kill());
+        assert!(gate2.enforce_switch(&sw2));
+        assert!(gate2.should_kill());
+        assert_eq!(sw2.mode(), AdvisoryMode::Off);
+        assert_eq!(gate2.promote_check(), Err(PromoteBlock::ThermalViolation));
+
+        // 3. record_thermal_violation while On trips kill_tripped without forging power pairs.
+        let mut gate3 = O3PowerShadowGate::with_defaults();
+        let sw3 = AdvisorySwitch::new(AdvisoryMode::On);
+        assert!(gate3.record_thermal_violation(&sw3));
+        assert!(gate3.should_kill());
+        assert_eq!(gate3.pairs, 0);
+        assert_eq!(gate3.thermal_violations, 1);
+        assert_eq!(sw3.mode(), AdvisoryMode::Off);
+        assert_eq!(gate3.promote_check(), Err(PromoteBlock::ThermalViolation));
     }
 }
