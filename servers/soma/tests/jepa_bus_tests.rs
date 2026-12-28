@@ -10,6 +10,7 @@ use soma::abi_layout::{
     FAULT_SERVICE, VERIFY_AUDIO_ECHOGRAM, VERIFY_AUDIO_PHASE_PLV, VERIFY_COMPILER_OR_KANI,
     VERIFY_NONE, VERIFY_PKU_BOUNDS, VERIFY_RAY_ENERGY_CONSERVED, VERIFY_SCHED_DEADLINE,
 };
+use soma::jepa_bus::{default_domain_mandatory_verifier, DEFAULT_MAX_EPOCH_JUMP};
 use soma::{
     derive_domain_salt, dvfs_phase_from_thermal, AcpiPowerProfile, AcpiThermalTelemetry,
     AdvisoryHint, CompartmentSandbox, DispatchOutcome, JepaBusDispatcher, NightlyThermalPolicy,
@@ -265,7 +266,12 @@ fn acl_deny_mask_domain_isolation_anchor_and_energy_budget() {
             VERIFY_NONE,
             1
         )),
-        DispatchOutcome::FastCommit { route_port: 9, .. }
+        DispatchOutcome::NeedsVerifier {
+            domain: JepaDomain::CodeAst,
+            flags: VERIFY_COMPILER_OR_KANI,
+            route_port: 9,
+            ..
+        }
     ));
     let pkt_req_net = make_packet(JepaDomain::CodeAst, 2, CAP_NET as u8, 0x1, TEST_SALT);
     assert!(matches!(
@@ -416,8 +422,17 @@ fn universal_hybrid_loss_law_never_bypasses_verifier() {
         (1u16 << 15, VerifierPriority::High),
     ];
 
-    for (flag, expected_priority) in cases {
-        let ev = make_event(10, JepaDomain::RayHouse, pkt, 0x7777, 0, u16::MAX, flag, 100);
+    for (idx, (flag, expected_priority)) in cases.into_iter().enumerate() {
+        let ev = make_event(
+            10 + idx as u64,
+            JepaDomain::RayHouse,
+            pkt,
+            0x7777,
+            0,
+            u16::MAX,
+            flag,
+            100,
+        );
         assert_eq!(
             d.dispatch_event(&ev),
             DispatchOutcome::NeedsVerifier {
@@ -436,7 +451,7 @@ fn universal_hybrid_loss_law_never_bypasses_verifier() {
     let audio_pkt = make_packet(JepaDomain::AudioPms, SVC_AUDIO, ro, 0x1111, TEST_SALT);
     assert_eq!(
         d.dispatch_event(&make_event(
-            11,
+            20,
             JepaDomain::AudioPms,
             audio_pkt,
             0x1111,
@@ -458,7 +473,7 @@ fn universal_hybrid_loss_law_never_bypasses_verifier() {
     // Exact threshold boundary fast-commits; threshold + 1 escalates; 2x threshold is Critical.
     assert!(matches!(
         d.dispatch_event(&make_event(
-            12,
+            21,
             JepaDomain::RayHouse,
             pkt,
             0x7777,
@@ -476,7 +491,7 @@ fn universal_hybrid_loss_law_never_bypasses_verifier() {
     ));
     assert_eq!(
         d.dispatch_event(&make_event(
-            13,
+            22,
             JepaDomain::RayHouse,
             pkt,
             0x7777,
@@ -496,7 +511,7 @@ fn universal_hybrid_loss_law_never_bypasses_verifier() {
     );
     assert_eq!(
         d.dispatch_event(&make_event(
-            13,
+            23,
             JepaDomain::RayHouse,
             pkt,
             0x7777,
@@ -516,7 +531,7 @@ fn universal_hybrid_loss_law_never_bypasses_verifier() {
     );
     assert_eq!(
         d.dispatch_event(&make_event(
-            14,
+            24,
             JepaDomain::RayHouse,
             pkt,
             0x7777,
@@ -746,8 +761,8 @@ fn bench_s1_jepa_bus_100k_events() {
     let mut d = make_dispatcher();
     let ro = CAP_BASE_WEIGHTS_READ as u8;
     let pkt = make_packet(JepaDomain::RayHouse, SVC_RAY, ro, 0x55AA, TEST_SALT);
-    let fast_ev = make_event(1, JepaDomain::RayHouse, pkt, 0x55AA, 400, 62_000, VERIFY_NONE, 100);
-    let ver_ev = make_event(
+    let mut fast_ev = make_event(1, JepaDomain::RayHouse, pkt, 0x55AA, 400, 62_000, VERIFY_NONE, 100);
+    let mut ver_ev = make_event(
         2,
         JepaDomain::RayHouse,
         pkt,
@@ -758,16 +773,31 @@ fn bench_s1_jepa_bus_100k_events() {
         100,
     );
 
-    // Warmup.
+    // Warmup (monotonic epochs through the real anti-replay window).
+    let mut epoch = 1u64;
     for i in 0..1_000u64 {
-        let ev = if i & 3 == 0 { &ver_ev } else { &fast_ev };
+        let ev = if i & 3 == 0 {
+            ver_ev.epoch = epoch;
+            &ver_ev
+        } else {
+            fast_ev.epoch = epoch;
+            &fast_ev
+        };
+        epoch += 1;
         black_box(d.dispatch_event(black_box(ev)));
     }
 
     const N: usize = 100_000;
     let start = Instant::now();
     for i in 0..N {
-        let ev = if i & 3 == 0 { &ver_ev } else { &fast_ev };
+        let ev = if i & 3 == 0 {
+            ver_ev.epoch = epoch;
+            &ver_ev
+        } else {
+            fast_ev.epoch = epoch;
+            &fast_ev
+        };
+        epoch += 1;
         black_box(d.dispatch_event(black_box(ev)));
     }
     let elapsed = start.elapsed();
@@ -876,7 +906,9 @@ fn domain_stats_tracks_surprise_per_mj_watermark_safely() {
     assert_eq!(st0.max_surprise_q16, 900);
     assert_eq!(st0.max_surprise_per_mj_q16, 0);
 
-    // Normal integer ratio: 1000 / 4 == 250; then 800 / 2 == 400 updates watermark.
+    // Normal Q16.16 ratios:
+    //   1000 / 4 == 250.0  -> 250 << 16 (16_384_000)
+    //    800 / 2 == 400.0  -> 400 << 16 (26_214_400)
     let _ = d.dispatch_event(&make_event(
         2,
         JepaDomain::RayHouse,
@@ -887,7 +919,10 @@ fn domain_stats_tracks_surprise_per_mj_watermark_safely() {
         VERIFY_NONE,
         4,
     ));
-    assert_eq!(d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16, 250);
+    assert_eq!(
+        d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16,
+        250 << 16
+    );
 
     let _ = d.dispatch_event(&make_event(
         3,
@@ -899,7 +934,10 @@ fn domain_stats_tracks_surprise_per_mj_watermark_safely() {
         VERIFY_NONE,
         2,
     ));
-    assert_eq!(d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16, 400);
+    assert_eq!(
+        d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16,
+        400 << 16
+    );
 
     // Rejected event must not poison watermark.
     let mut bad_pkt = pkt;
@@ -919,6 +957,262 @@ fn domain_stats_tracks_surprise_per_mj_watermark_safely() {
             domain: JepaDomain::RayHouse
         }
     );
-    assert_eq!(d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16, 400);
-    assert_eq!(d.total_stats().max_surprise_per_mj_q16, 400);
+    assert_eq!(
+        d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16,
+        400 << 16
+    );
+    assert_eq!(d.total_stats().max_surprise_per_mj_q16, 400 << 16);
+
+    // G15: small fractional ratio (surprise_q16 < energy_budget) must preserve Q16.16 precision
+    // instead of truncating to 0: (1 << 16) / 4 == 16_384 (0.25 in Q16.16).
+    let mut frac_d = make_dispatcher();
+    assert!(matches!(
+        frac_d.dispatch_event(&make_event(1, JepaDomain::RayHouse, pkt, 0x2468, 1, 65_535, VERIFY_NONE, 4)),
+        DispatchOutcome::FastCommit { .. }
+    ));
+    assert_eq!(
+        frac_d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16,
+        16_384
+    );
+
+    // G15: huge ratio saturates cleanly to u32::MAX instead of wrapping/overflowing.
+    assert!(matches!(
+        frac_d.dispatch_event(&make_event(
+            2,
+            JepaDomain::RayHouse,
+            pkt,
+            0x2468,
+            u32::MAX,
+            65_535,
+            VERIFY_NONE,
+            1
+        )),
+        DispatchOutcome::NeedsVerifier { .. }
+    ));
+    assert_eq!(
+        frac_d.domain_stats(JepaDomain::RayHouse).max_surprise_per_mj_q16,
+        u32::MAX
+    );
+}
+
+#[test]
+fn g1_anti_replay_and_max_epoch_poisoning_protection() {
+    let mut d = make_dispatcher();
+    let ro = CAP_BASE_WEIGHTS_READ as u8;
+    let pkt = make_packet(JepaDomain::RayHouse, SVC_RAY, ro, 0x1357, TEST_SALT);
+
+    // Poisoning attempt with u64::MAX as the VERY first event must be rejected without
+    // poisoning max_epoch_seen or locking out subsequent normal epochs.
+    assert_eq!(
+        d.dispatch_event(&make_event(
+            u64::MAX,
+            JepaDomain::RayHouse,
+            pkt,
+            0x1357,
+            100,
+            65_535,
+            VERIFY_NONE,
+            10
+        )),
+        DispatchOutcome::RejectedGate {
+            domain: JepaDomain::RayHouse,
+            fault_bits: FAULT_ANCHOR,
+        }
+    );
+    assert_eq!(d.max_epoch_seen(), 0);
+    assert_eq!(d.domain_stats(JepaDomain::RayHouse).accepted, 0);
+    assert_eq!(d.domain_stats(JepaDomain::RayHouse).rejected_gate, 1);
+
+    // Valid initial epoch (100) succeeds after poisoning attempt.
+    assert!(matches!(
+        d.dispatch_event(&make_event(100, JepaDomain::RayHouse, pkt, 0x1357, 100, 65_535, VERIFY_NONE, 10)),
+        DispatchOutcome::FastCommit { .. }
+    ));
+    assert_eq!(d.max_epoch_seen(), 100);
+
+    // Duplicate replay of epoch 100 is rejected.
+    assert_eq!(
+        d.dispatch_event(&make_event(100, JepaDomain::RayHouse, pkt, 0x1357, 100, 65_535, VERIFY_NONE, 10)),
+        DispatchOutcome::RejectedGate {
+            domain: JepaDomain::RayHouse,
+            fault_bits: FAULT_ANCHOR,
+        }
+    );
+
+    // Advance to epoch 200; unseen out-of-order epoch 137 (diff=63) is accepted once then rejected.
+    assert!(matches!(
+        d.dispatch_event(&make_event(200, JepaDomain::RayHouse, pkt, 0x1357, 100, 65_535, VERIFY_NONE, 10)),
+        DispatchOutcome::FastCommit { .. }
+    ));
+    assert!(matches!(
+        d.dispatch_event(&make_event(137, JepaDomain::RayHouse, pkt, 0x1357, 100, 65_535, VERIFY_NONE, 10)),
+        DispatchOutcome::FastCommit { .. }
+    ));
+    assert_eq!(
+        d.dispatch_event(&make_event(137, JepaDomain::RayHouse, pkt, 0x1357, 100, 65_535, VERIFY_NONE, 10)),
+        DispatchOutcome::RejectedGate {
+            domain: JepaDomain::RayHouse,
+            fault_bits: FAULT_ANCHOR,
+        }
+    );
+
+    // Stale epoch 136 (diff=64 >= REPLAY_WINDOW_BITS) is rejected.
+    assert_eq!(
+        d.dispatch_event(&make_event(136, JepaDomain::RayHouse, pkt, 0x1357, 100, 65_535, VERIFY_NONE, 10)),
+        DispatchOutcome::RejectedGate {
+            domain: JepaDomain::RayHouse,
+            fault_bits: FAULT_ANCHOR,
+        }
+    );
+
+    // Out-of-window forward jump (u64::MAX and 200 + DEFAULT_MAX_EPOCH_JUMP + 1) cannot poison state.
+    for poisoned in [u64::MAX, 200 + DEFAULT_MAX_EPOCH_JUMP + 1] {
+        assert_eq!(
+            d.dispatch_event(&make_event(
+                poisoned,
+                JepaDomain::RayHouse,
+                pkt,
+                0x1357,
+                100,
+                65_535,
+                VERIFY_NONE,
+                10
+            )),
+            DispatchOutcome::RejectedGate {
+                domain: JepaDomain::RayHouse,
+                fault_bits: FAULT_ANCHOR,
+            }
+        );
+    }
+    assert_eq!(d.max_epoch_seen(), 200);
+
+    // Next valid epoch 201 still commits cleanly.
+    assert!(matches!(
+        d.dispatch_event(&make_event(201, JepaDomain::RayHouse, pkt, 0x1357, 100, 65_535, VERIFY_NONE, 10)),
+        DispatchOutcome::FastCommit { .. }
+    ));
+    assert_eq!(d.max_epoch_seen(), 201);
+
+    // Explicit expected_epoch window admits high starting epochs (e.g. timestamp) while
+    // rejecting jumps past max_epoch_jump and replays.
+    let sandbox = CompartmentSandbox::isolated(1, 2).expect("sandbox");
+    let mut win_d = JepaBusDispatcher::new_isolated_staging(TEST_SALT, 1000, &sandbox)
+        .expect("dispatcher")
+        .with_epoch_window(1_000_000, 32);
+    win_d.register_service(SVC_RAY, PORT_RAY, ro);
+    assert!(matches!(
+        win_d.dispatch_event(&make_event(1_000_000, JepaDomain::RayHouse, pkt, 0x1357, 10, 65_535, VERIFY_NONE, 1)),
+        DispatchOutcome::FastCommit { .. }
+    ));
+    assert_eq!(
+        win_d.dispatch_event(&make_event(1_000_033, JepaDomain::RayHouse, pkt, 0x1357, 10, 65_535, VERIFY_NONE, 1)),
+        DispatchOutcome::RejectedGate {
+            domain: JepaDomain::RayHouse,
+            fault_bits: FAULT_ANCHOR,
+        }
+    );
+    assert_eq!(
+        win_d.dispatch_event(&make_event(1_000_000 - 64, JepaDomain::RayHouse, pkt, 0x1357, 10, 65_535, VERIFY_NONE, 1)),
+        DispatchOutcome::RejectedGate {
+            domain: JepaDomain::RayHouse,
+            fault_bits: FAULT_ANCHOR,
+        }
+    );
+    win_d.set_expected_epoch(1_000_040);
+    assert!(matches!(
+        win_d.dispatch_event(&make_event(1_000_040, JepaDomain::RayHouse, pkt, 0x1357, 10, 65_535, VERIFY_NONE, 1)),
+        DispatchOutcome::FastCommit { .. }
+    ));
+
+    // Multi-packet drain_telepathy_ring assigns sequential epochs so batch drain never self-replays.
+    let t_ring: TelepathyRing<4> = TelepathyRing::new();
+    assert!(t_ring.try_push(pkt));
+    assert!(t_ring.try_push(pkt));
+    assert!(t_ring.try_push(pkt));
+    let mut batch_outcomes = Vec::new();
+    let drained = d.drain_telepathy_ring(
+        &t_ring,
+        JepaDomain::RayHouse,
+        300,
+        VERIFY_NONE,
+        4,
+        |o| batch_outcomes.push(o),
+    );
+    assert_eq!(drained, 3);
+    assert!(batch_outcomes
+        .iter()
+        .all(|o| matches!(o, DispatchOutcome::FastCommit { .. })));
+    assert_eq!(d.max_epoch_seen(), 302);
+}
+
+#[test]
+fn g2_tampered_zero_verifier_flags_cannot_bypass_domain_mandatory_verifier() {
+    let mut d = make_dispatcher();
+    let ro = CAP_BASE_WEIGHTS_READ as u8;
+    let rw = (CAP_BASE_WEIGHTS_READ | CAP_STAGING_SCRATCH_RW) as u8;
+
+    // Register services for all 5 high-integrity domains (OsKernel, CodeAst, AudioPms,
+    // VoiceUrsula, ThermalDvfs) and verify default_domain_mandatory_verifier is non-zero
+    // and tampering ev.verifier_flags = 0 / ev.surprise_q16 = 0 cannot downgrade to FastCommit.
+    let high_integrity: [(JepaDomain, u8, u8, u8); 5] = [
+        (JepaDomain::OsKernel, SVC_KERNEL, PORT_KERNEL, rw),
+        (JepaDomain::CodeAst, 20, 20, ro),
+        (JepaDomain::AudioPms, SVC_AUDIO, PORT_AUDIO, ro),
+        (JepaDomain::VoiceUrsula, SVC_VOICE, PORT_VOICE, ro),
+        (JepaDomain::ThermalDvfs, 21, 21, ro),
+    ];
+    d.register_domain_service(20, JepaDomain::CodeAst, 20, ro);
+    d.register_domain_service(21, JepaDomain::ThermalDvfs, 21, ro);
+
+    for (idx, (domain, svc, port, caps)) in high_integrity.into_iter().enumerate() {
+        let want_flags = default_domain_mandatory_verifier(domain);
+        assert_ne!(want_flags, VERIFY_NONE, "{domain:?} must fail closed by default");
+        let pkt = make_packet(domain, svc, caps, 0xABCD, TEST_SALT);
+        let tampered_ev = make_event(
+            10 + idx as u64,
+            domain,
+            pkt,
+            0xABCD,
+            0,         // attacker zeroed outer surprise_q16
+            u16::MAX,  // attacker maxed outer confidence_q16
+            VERIFY_NONE, // attacker zeroed outer verifier_flags
+            1,
+        );
+        match d.dispatch_event(&tampered_ev) {
+            DispatchOutcome::NeedsVerifier {
+                domain: got_dom,
+                flags,
+                route_port,
+                ..
+            } => {
+                assert_eq!(got_dom, domain);
+                assert_eq!(route_port, port);
+                assert_ne!(flags & want_flags, 0);
+                assert_eq!(flags, want_flags);
+            }
+            other => panic!("high-integrity domain {domain:?} downgraded: {other:?}"),
+        }
+    }
+
+    // Even on RayHouse (no default mandatory verifier), registering domain_mandatory_verifier
+    // prevents zeroed outer ev.verifier_flags / ev.surprise_q16 from downgrading to FastCommit.
+    d.set_domain_mandatory_verifier(JepaDomain::RayHouse, VERIFY_RAY_ENERGY_CONSERVED);
+    let ray_pkt = make_packet(JepaDomain::RayHouse, SVC_RAY, ro, 0xDEAD, TEST_SALT);
+    assert!(matches!(
+        d.dispatch_event(&make_event(
+            50,
+            JepaDomain::RayHouse,
+            ray_pkt,
+            0xDEAD,
+            0,
+            u16::MAX,
+            VERIFY_NONE,
+            1
+        )),
+        DispatchOutcome::NeedsVerifier {
+            domain: JepaDomain::RayHouse,
+            flags: VERIFY_RAY_ENERGY_CONSERVED,
+            ..
+        }
+    ));
 }

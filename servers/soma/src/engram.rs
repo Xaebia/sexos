@@ -899,7 +899,13 @@ impl HolographicEngramBank {
     /// Run `iters` passes of iterative orthogonal projection cleanup across all active
     /// (non-`Archived`) entries in every block, sharpening positive recall targets and
     /// suppressing contrastive traps under heavy shared-block superposition.
+    ///
+    /// No-op when metadata `entries` is empty (e.g., on a weights-only bank restored via
+    /// [`Self::from_bytes`]) so restored holographic blocks are never wiped silently.
     pub fn cleanup(&mut self, iters: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
         for block_idx in 0..NUM_BLOCKS {
             self.rebuild_block(block_idx, iters);
         }
@@ -1126,7 +1132,16 @@ impl HolographicEngramBank {
     /// Reconstruct a bank bit-for-bit from an exact `16,384`-byte little-endian payload.
     /// Metadata starts empty; [`Self::query_score`], [`Self::recall`], and cached queries
     /// operate directly on the restored holographic weights and recomputed block spectra.
+    ///
+    /// Corrupted blocks containing non-finite values (`NaN`/`±Inf`) or sub-threshold energy
+    /// (`norm_sq <= 1e-12`) are zeroed cleanly so `blocks`, `block_scales`, and `block_ffts`
+    /// remain consistent. Extreme finite blocks whose magnitude could overflow `f32` squared
+    /// sums during FFT/Parseval scoring (`max |v| > 1e15`) are normalized to unit L2 norm.
     pub fn from_bytes(bytes: &[u8; ENGRAM_PAYLOAD_BYTES]) -> Self {
+        /// Safe per-element magnitude threshold ensuring `(BLOCK_DIM * max_abs)^2 << f32::MAX`
+        /// (`(256 * 1e15)^2 = 6.55e34 < 3.40e38`) so FFT/Parseval `f32` `norm_sum` cannot overflow.
+        const F32_SAFE_MAX_ABS: f64 = 1.0e15;
+
         let mut blocks = boxed_zeroed_blocks();
         for (i, dst) in blocks.iter_mut().enumerate() {
             let off = i * 4;
@@ -1143,13 +1158,36 @@ impl HolographicEngramBank {
         for b in 0..NUM_BLOCKS {
             let base = b * BLOCK_DIM;
             let mut norm_sq = 0.0_f64;
+            let mut max_abs = 0.0_f64;
+            let mut all_finite = true;
             let mut block = [0.0_f32; BLOCK_DIM];
             block.copy_from_slice(&blocks[base..base + BLOCK_DIM]);
             for &v in &block {
+                if !v.is_finite() {
+                    all_finite = false;
+                    break;
+                }
                 let vf = v as f64;
+                let a = if vf < 0.0 { -vf } else { vf };
+                if a > max_abs {
+                    max_abs = a;
+                }
                 norm_sq += vf * vf;
             }
-            if norm_sq > 1.0e-12 && norm_sq.is_finite() {
+            if !all_finite || norm_sq <= 1.0e-12 || !norm_sq.is_finite() {
+                blocks[base..base + BLOCK_DIM].fill(0.0);
+                continue;
+            }
+            if max_abs > F32_SAFE_MAX_ABS {
+                let norm = sqrt_f64(norm_sq);
+                let inv = 1.0 / norm;
+                for d in 0..BLOCK_DIM {
+                    block[d] = ((block[d] as f64) * inv) as f32;
+                }
+                blocks[base..base + BLOCK_DIM].copy_from_slice(&block);
+                block_scales[b] = 1.0;
+                block_ffts[b] = rfft_256_f32(&block);
+            } else {
                 block_scales[b] = sqrt_f64(norm_sq);
                 block_ffts[b] = rfft_256_f32(&block);
             }

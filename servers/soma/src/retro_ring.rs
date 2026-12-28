@@ -114,8 +114,11 @@ impl RetroactiveLoopRing {
 
     /// Append a latent estimate into the rolling window, overwriting the oldest entry when full.
     ///
-    /// Atomically rejects `NaN`, `±Inf`, zero, or negative `variance`, and any non-finite
-    /// coordinate in `z_est` without mutating the ring or allocating on the happy path.
+    /// Enforces strictly increasing `epoch` values relative to the latest retained entry so every
+    /// active window slot has a unique epoch and [`Self::get`], [`Self::close_loop`], and eviction
+    /// detection stay strictly consistent. Atomically rejects duplicate or non-monotonic epochs,
+    /// `NaN`, `±Inf`, zero, or negative `variance`, and any non-finite coordinate in `z_est`
+    /// without mutating the ring or allocating on the happy path.
     #[inline]
     pub fn push(
         &mut self,
@@ -133,6 +136,14 @@ impl RetroactiveLoopRing {
             return Err(SomaDaemonError::CraftConflict(String::from(
                 "retro ring z_est contains non-finite coordinate",
             )));
+        }
+        if let Some(last) = self.latest() {
+            if epoch <= last.epoch {
+                return Err(SomaDaemonError::CraftConflict(format!(
+                    "retro ring epoch must be strictly increasing (got {epoch}, latest {})",
+                    last.epoch
+                )));
+            }
         }
         let slot = self.head;
         self.entries[slot] = RetroEntry {
@@ -201,7 +212,8 @@ impl RetroactiveLoopRing {
 
     /// Perform a precision-weighted retroactive RTS correction across `[anchor..=now]`.
     ///
-    /// Resolves `anchor_idx_or_epoch` to the earliest matching `epoch` in the active window. If
+    /// Resolves `anchor_idx_or_epoch` by scanning newest-to-oldest (matching [`Self::get`];
+    /// [`Self::push`] also enforces strictly increasing epochs so active epochs are unique). If
     /// `anchor_idx_or_epoch` is strictly older than the oldest retained slot (evicted by rolling
     /// overwrite), falls back to the oldest retained slot and sets
     /// [`LoopClosureReport::anchor_evicted`] to `true`. Unknown epochs inside or newer than the
@@ -241,8 +253,9 @@ impl RetroactiveLoopRing {
         let oldest = self.oldest_slot();
         let newest = (self.head + RETRO_RING_CAP - 1) & RING_MASK;
 
+        // Scan newest-to-oldest to stay aligned with `Self::get` (`push` enforces strict monotonicity).
         let mut found_offset: Option<usize> = None;
-        for off in 0..self.len {
+        for off in (0..self.len).rev() {
             let slot = (oldest + off) & RING_MASK;
             if self.entries[slot].epoch == anchor_idx_or_epoch {
                 found_offset = Some(off);

@@ -9,10 +9,12 @@
 use crate::abi_layout::{
     blake3_single_block, AdvisoryPolicySlot, AtomicPolicySlot, BurstClass, CsrRegluGate,
     DecodedTelepathy, DvfsPhase, GateFrame, JepaDomain, SurpriseEvent, SurpriseRing,
-    TelepathyPacket, TelepathyRing, FAULT_CAPS, FAULT_SERVICE, VERIFY_COMPILER_OR_KANI,
-    VERIFY_NONE, VERIFY_PKU_BOUNDS, VERIFY_SCHED_DEADLINE,
+    TelepathyPacket, TelepathyRing, FAULT_ANCHOR, FAULT_CAPS, FAULT_SERVICE,
+    VERIFY_AUDIO_ECHOGRAM, VERIFY_AUDIO_PHASE_PLV, VERIFY_COMPILER_OR_KANI, VERIFY_NONE,
+    VERIFY_PKU_BOUNDS, VERIFY_SCHED_DEADLINE,
 };
 
+use crate::cluster::{AntiReplayWindow, REPLAY_WINDOW_BITS};
 use crate::error::SomaDaemonError;
 use crate::staging::{
     CompartmentSandbox, CAP_BASE_WEIGHTS_WRITE, CAP_IDENTITY_WRITE, CAP_NET,
@@ -25,6 +27,10 @@ pub const MAX_DOMAIN_SALT_LEN: usize = 52;
 
 /// Number of [`JepaDomain`] variants (`0..=7`).
 pub const DOMAIN_COUNT: usize = 8;
+
+/// Default maximum forward epoch jump accepted relative to the active replay anchor
+/// (either an explicit `expected_epoch` or the domain's highest accepted epoch).
+pub const DEFAULT_MAX_EPOCH_JUMP: u64 = 1024;
 
 /// Fixed domain-separation prefix for [`derive_domain_salt`].
 /// `9 + 2 (domain u16 LE) + 1 (salt len u8) + MAX_DOMAIN_SALT_LEN (52) == 64` (single BLAKE3 block).
@@ -66,12 +72,41 @@ pub fn derive_domain_salt(master_salt: &[u8], domain: JepaDomain) -> Option<[u8;
     blake3_single_block(&buf[..pos])
 }
 
+/// Scale `surprise_q16 / energy_budget` into Q16.16 fixed-point using non-overflowing
+/// `u64` math (`u32::MAX << 16` fits in 48 bits), saturating at `u32::MAX`.
+/// Events with `energy_budget == 0` return `0` without dividing by zero.
 #[inline]
 const fn surprise_per_mj_q16(surprise_q16: u32, energy_budget: u32) -> u32 {
     if energy_budget == 0 {
         0
     } else {
-        surprise_q16 / energy_budget
+        let scaled = ((surprise_q16 as u64) << 16) / (energy_budget as u64);
+        if scaled > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            scaled as u32
+        }
+    }
+}
+
+/// Fail-closed default mandatory verifier flags per [`JepaDomain`].
+///
+/// # Trust Boundary
+/// [`TelepathyPacket`]'s 4-byte BLAKE3-32 tag authenticates ONLY `telepathy[0..12]`
+/// together with the per-domain derived salt; it does **not** cover outer [`SurpriseEvent`]
+/// envelope fields (`epoch`, `tile_or_id`, `surprise_q16`, `energy_budget`, `confidence_q16`,
+/// `verifier_flags`, `latent_hash`, `tail_reserved`). High-integrity domains therefore carry
+/// non-zero mandatory verifier flags by default so zeroing `ev.verifier_flags` or
+/// `ev.surprise_q16` cannot downgrade them to [`DispatchOutcome::FastCommit`].
+#[inline]
+pub const fn default_domain_mandatory_verifier(domain: JepaDomain) -> u16 {
+    match domain {
+        JepaDomain::OsKernel => VERIFY_PKU_BOUNDS | VERIFY_SCHED_DEADLINE,
+        JepaDomain::CodeAst => VERIFY_COMPILER_OR_KANI,
+        JepaDomain::AudioPms => VERIFY_AUDIO_ECHOGRAM,
+        JepaDomain::VoiceUrsula => VERIFY_AUDIO_PHASE_PLV,
+        JepaDomain::ThermalDvfs => VERIFY_SCHED_DEADLINE,
+        JepaDomain::RayHouse | JepaDomain::FaceGenny | JepaDomain::Unknown => VERIFY_NONE,
     }
 }
 
@@ -144,8 +179,9 @@ pub struct DomainStats {
     pub fast_commits: u64,
     pub verifier_escalations: u64,
     pub max_surprise_q16: u32,
-    /// Maximum integer-scaled `surprise_q16 / energy_budget` watermark (events with
-    /// `energy_budget == 0` yield `0` without dividing by zero).
+    /// Maximum Q16.16-scaled `((surprise_q16 << 16) / energy_budget)` watermark,
+    /// saturated at `u32::MAX` (events with `energy_budget == 0` yield `0` without
+    /// dividing by zero).
     pub max_surprise_per_mj_q16: u32,
 }
 
@@ -177,6 +213,10 @@ pub struct JepaBusDispatcher {
     max_energy_budget: [u32; 256],
     service_domain: [u8; 256], // 0xFF = any valid domain, else JepaDomain discriminant
     domain_mandatory_verifier: [u16; DOMAIN_COUNT],
+    replay_windows: [AntiReplayWindow; DOMAIN_COUNT],
+    domain_max_epoch: [u64; DOMAIN_COUNT],
+    expected_epoch: Option<u64>,
+    max_epoch_jump: u64,
     stats: [DomainStats; DOMAIN_COUNT],
     max_epoch_seen: u64,
 }
@@ -210,6 +250,13 @@ impl JepaBusDispatcher {
             domain_salts[dom as usize] = derived;
             i += 1;
         }
+        let mut domain_mandatory_verifier = [VERIFY_NONE; DOMAIN_COUNT];
+        let mut d = 0;
+        while d < DOMAIN_COUNT {
+            let dom = ALL_DOMAINS[d];
+            domain_mandatory_verifier[dom as usize] = default_domain_mandatory_verifier(dom);
+            d += 1;
+        }
         Ok(Self {
             domain_salts,
             deny_mask,
@@ -219,7 +266,11 @@ impl JepaBusDispatcher {
             required_caps: [0u8; 256],
             max_energy_budget: [u32::MAX; 256],
             service_domain: [0xFFu8; 256],
-            domain_mandatory_verifier: [VERIFY_NONE; DOMAIN_COUNT],
+            domain_mandatory_verifier,
+            replay_windows: core::array::from_fn(|_| AntiReplayWindow::new()),
+            domain_max_epoch: [0u64; DOMAIN_COUNT],
+            expected_epoch: None,
+            max_epoch_jump: DEFAULT_MAX_EPOCH_JUMP,
             stats: [DomainStats::default(); DOMAIN_COUNT],
             max_epoch_seen: 0,
         })
@@ -247,6 +298,30 @@ impl JepaBusDispatcher {
     pub fn with_strict_deny_caps(mut self, strict: bool) -> Self {
         self.strict_deny_caps = strict;
         self
+    }
+
+    /// Configure an explicit expected epoch anchor and maximum forward epoch jump bound.
+    ///
+    /// Events strictly ahead of `expected_epoch.saturating_add(max_epoch_jump)` or older than
+    /// `REPLAY_WINDOW_BITS` behind `expected_epoch` are rejected before updating replay state
+    /// or `max_epoch_seen`.
+    #[inline]
+    pub fn with_epoch_window(mut self, expected_epoch: u64, max_epoch_jump: u64) -> Self {
+        self.expected_epoch = Some(expected_epoch);
+        self.max_epoch_jump = max_epoch_jump;
+        self
+    }
+
+    /// Update the explicit expected epoch anchor without clearing per-domain replay bitmaps.
+    #[inline]
+    pub fn set_expected_epoch(&mut self, expected_epoch: u64) {
+        self.expected_epoch = Some(expected_epoch);
+    }
+
+    /// Update the maximum forward epoch jump accepted relative to the active replay anchor.
+    #[inline]
+    pub fn set_max_epoch_jump(&mut self, max_epoch_jump: u64) {
+        self.max_epoch_jump = max_epoch_jump;
     }
 
     /// Register or update a service route (`route_port == 0xFF` disables the service).
@@ -407,7 +482,29 @@ impl JepaBusDispatcher {
             return DispatchOutcome::RejectedGate { domain, fault_bits };
         }
 
-        // Only authenticated, gate-accepted events may advance telemetry watermarks.
+        // Enforce bounded monotonic epoch window + per-domain 64-bit sliding anti-replay
+        // BEFORE mutating `max_epoch_seen` or telemetry so a tampered `u64::MAX` outer epoch
+        // cannot poison the dispatcher and duplicate/stale epochs are rejected fail-closed.
+        let anchor = self.expected_epoch.unwrap_or(self.domain_max_epoch[domain_idx]);
+        let too_far_ahead = epoch > anchor.saturating_add(self.max_epoch_jump);
+        let too_stale = match self.expected_epoch {
+            Some(exp) => exp.saturating_sub(epoch) >= REPLAY_WINDOW_BITS,
+            None => false,
+        };
+        if too_far_ahead || too_stale || self.replay_windows[domain_idx].accept(epoch).is_err() {
+            self.stats[domain_idx].rejected_gate =
+                self.stats[domain_idx].rejected_gate.saturating_add(1);
+            return DispatchOutcome::RejectedGate {
+                domain,
+                fault_bits: FAULT_ANCHOR,
+            };
+        }
+
+        // Only authenticated, gate-accepted, non-replayed, in-window events may advance
+        // epoch and telemetry watermarks.
+        if epoch > self.domain_max_epoch[domain_idx] {
+            self.domain_max_epoch[domain_idx] = epoch;
+        }
         if epoch > self.max_epoch_seen {
             self.max_epoch_seen = epoch;
         }
@@ -451,6 +548,19 @@ impl JepaBusDispatcher {
     }
 
     /// Authenticate, gate, and dispatch a 64-byte [`SurpriseEvent`].
+    ///
+    /// # Trust Boundary
+    /// [`TelepathyPacket`]'s 4-byte BLAKE3-32 tag authenticates `telepathy[0..12] || domain_salt`
+    /// only. It does **not** authenticate outer [`SurpriseEvent`] envelope fields (`epoch`,
+    /// `tile_or_id`, `surprise_q16`, `energy_budget`, `confidence_q16`, `verifier_flags`,
+    /// `latent_hash`, `tail_reserved`). Consequently:
+    /// - `ev.hyp_fp16` is cross-checked against the authenticated `decoded.hyp_fp16`.
+    /// - `ev.epoch` is bounded by `expected_epoch` / `max_epoch_jump` and checked against the
+    ///   per-domain 64-bit [`AntiReplayWindow`].
+    /// - `domain_mandatory_verifier` (fail-closed non-zero by default for `OsKernel`, `CodeAst`,
+    ///   `AudioPms`, `VoiceUrsula`, and `ThermalDvfs`) is unconditionally OR'd onto `flags` so
+    ///   tampering `ev.verifier_flags = 0` or `ev.surprise_q16 = 0` cannot downgrade those domains
+    ///   to [`DispatchOutcome::FastCommit`].
     pub fn dispatch_event(&mut self, ev: &SurpriseEvent) -> DispatchOutcome {
         let Some(domain) = JepaDomain::from_u16(ev.domain) else {
             let s = &mut self.stats[JepaDomain::Unknown as usize];
@@ -469,13 +579,13 @@ impl JepaBusDispatcher {
         };
 
         let hyp_anchor_mismatch = ev.hyp_fp16 != decoded.hyp_fp16;
-        // Explicitly consult `ev.requires_verifier()` alongside domain mandatory bits inside
-        // `route_authenticated` so any non-zero verifier flag is unbypassable.
+        // Explicitly consult `ev.requires_verifier()` and unconditionally OR the domain's
+        // mandatory verifier mask so zeroing `ev.verifier_flags` can never bypass verification.
         let flags = if ev.requires_verifier() {
             ev.verifier_flags
         } else {
             VERIFY_NONE
-        };
+        } | self.domain_mandatory_verifier[domain as usize];
 
         self.route_authenticated(
             domain,
@@ -540,6 +650,9 @@ impl JepaBusDispatcher {
     }
 
     /// Drain up to `max_items` packets from a lock-free [`TelepathyRing`] with zero heap allocs.
+    ///
+    /// Assigns sequential epochs starting at `epoch` (`epoch.saturating_add(index)`) so multi-packet
+    /// drains advance monotonically through the per-domain anti-replay window.
     pub fn drain_telepathy_ring<const N: usize, F>(
         &mut self,
         ring: &TelepathyRing<N>,
@@ -557,10 +670,11 @@ impl JepaBusDispatcher {
             let Some(pkt) = ring.try_pop() else {
                 break;
             };
+            let pkt_epoch = epoch.saturating_add(count as u64);
             on_outcome(self.dispatch_telepathy(
                 pkt,
                 domain,
-                epoch,
+                pkt_epoch,
                 0,
                 0,
                 0,

@@ -415,3 +415,33 @@ fn g33_extreme_finite_state_overflow_aborts_close_loop_atomically() {
     assert!(all_ring.close_loop(0, &[2.0e38; RETRO_DIM], 0.01).is_err());
     assert_ring_bit_exact(&all_ring, &all_snap);
 }
+
+#[test]
+fn g11_rejects_duplicate_and_non_monotonic_epochs_atomically() {
+    let mut ring = RetroactiveLoopRing::new();
+    ring.push(10, [1.0; RETRO_DIM], 0.5, 0xA1).unwrap();
+    ring.push(20, [2.0; RETRO_DIM], 0.5, 0xA2).unwrap();
+    let snap = ring.clone();
+
+    // Duplicate epoch must be rejected without mutating the ring.
+    assert!(ring.push(20, [9.0; RETRO_DIM], 0.5, 0xBAD).is_err());
+    assert_ring_bit_exact(&ring, &snap);
+
+    // Decreasing (non-monotonic) epoch must be rejected without mutating the ring.
+    assert!(ring.push(15, [9.0; RETRO_DIM], 0.5, 0xBAD).is_err());
+    assert!(ring.push(10, [9.0; RETRO_DIM], 0.5, 0xBAD).is_err());
+    assert!(ring.push(0, [9.0; RETRO_DIM], 0.5, 0xBAD).is_err());
+    assert_ring_bit_exact(&ring, &snap);
+
+    // Strictly greater epoch still succeeds, and `get()` + `close_loop()` agree unambiguously.
+    ring.push(25, [3.0; RETRO_DIM], 0.5, 0xA3).unwrap();
+    assert_eq!(ring.get(20).unwrap().z_est[0], 2.0);
+    let rep = ring.close_loop(20, &[2.0; RETRO_DIM], 0.1).expect("close on unique epoch 20");
+    assert!(!rep.anchor_evicted);
+    assert_eq!(rep.span_len, 2);
+
+    // After clear(), a fresh epoch sequence starting from 0 is accepted cleanly.
+    ring.clear();
+    assert!(ring.is_empty());
+    assert!(ring.push(0, [0.5; RETRO_DIM], 0.5, 0).is_ok());
+}

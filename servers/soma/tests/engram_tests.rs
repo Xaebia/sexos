@@ -602,3 +602,87 @@ fn reinsert_reconsolidates_crystallized_to_labile_and_preserves_fail_count() {
         Some(EngramLifecycle::Crystallized)
     );
 }
+
+#[test]
+fn g10_cleanup_preserves_from_bytes_and_sanitizes_extreme_or_nonfinite_blocks() {
+    let mut bank = HolographicEngramBank::new();
+    let cue = "cue:g10_persisted";
+    let val = "val:g10_expected";
+    let trap = "val:g10_rejected";
+    bank.insert_fact(cue, val, Some(trap), DEFAULT_CONTRASTIVE_ALPHA);
+    bank.cleanup(DEFAULT_CLEANUP_ITERS);
+
+    let orig_bytes = bank.to_bytes();
+    let orig_score = bank.query_score(cue, val);
+    let mut restored = HolographicEngramBank::from_bytes(&orig_bytes);
+    assert!(restored.is_empty());
+
+    // Calling cleanup() on a weights-only restored bank must NOT wipe its blocks.
+    restored.cleanup(DEFAULT_CLEANUP_ITERS);
+    assert_eq!(restored.to_bytes(), orig_bytes);
+    assert_eq!(restored.query_score(cue, val).to_bits(), orig_score.to_bits());
+    assert_eq!(restored.recall(cue, &[trap, val]).map(|(c, _)| c), Some(val));
+
+    // Extreme finite block (1.0e20 * 1.0e20 overflows f32 norm_sum to Inf) must be normalized
+    // cleanly to unit L2 norm so query_score/recall remain finite and accurate.
+    let mut extreme_bytes = orig_bytes;
+    let target_block = block_for_cue("cue:g10_extreme_block");
+    let healthy_block = block_for_cue(cue);
+    let extreme_block = if target_block == healthy_block {
+        (target_block + 1) % NUM_BLOCKS
+    } else {
+        target_block
+    };
+    let pattern = seed_block_vec("val:g10_extreme_dir");
+    for d in 0..BLOCK_DIM {
+        let off = (extreme_block * BLOCK_DIM + d) * 4;
+        extreme_bytes[off..off + 4].copy_from_slice(&(pattern[d] * 1.0e20_f32).to_le_bytes());
+    }
+    let nan_block = (extreme_block + 1) % NUM_BLOCKS;
+    let nan_block = if nan_block == healthy_block {
+        (nan_block + 1) % NUM_BLOCKS
+    } else {
+        nan_block
+    };
+    let nan_off = nan_block * BLOCK_DIM * 4;
+    extreme_bytes[nan_off..nan_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+
+    let inf_block = (nan_block + 1) % NUM_BLOCKS;
+    let inf_block = if inf_block == healthy_block {
+        (inf_block + 1) % NUM_BLOCKS
+    } else {
+        inf_block
+    };
+    let inf_off = inf_block * BLOCK_DIM * 4;
+    extreme_bytes[inf_off..inf_off + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+
+    let sanitized = HolographicEngramBank::from_bytes(&extreme_bytes);
+    // Healthy sibling block is untouched.
+    assert_eq!(sanitized.query_score(cue, val).to_bits(), orig_score.to_bits());
+    // Extreme block was normalized to unit L2 norm and produces finite scores.
+    let ex_slice = &sanitized.blocks()[extreme_block * BLOCK_DIM..(extreme_block + 1) * BLOCK_DIM];
+    let ex_norm_sq: f64 = ex_slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    assert!((ex_norm_sq - 1.0).abs() < 1.0e-5, "extreme block norm_sq={ex_norm_sq}");
+    assert!(ex_slice.iter().all(|v| v.is_finite()));
+    let ex_score = sanitized.query_score("cue:g10_extreme_block", "val:g10_extreme_dir");
+    assert!(ex_score.is_finite());
+
+    // Also verify f32::MAX block normalizes cleanly with finite values.
+    let mut max_bytes = [0u8; ENGRAM_PAYLOAD_BYTES];
+    for d in 0..BLOCK_DIM {
+        let off = d * 4;
+        let v = if d & 1 == 0 { f32::MAX } else { -f32::MAX };
+        max_bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let max_sanitized = HolographicEngramBank::from_bytes(&max_bytes);
+    let max_slice = &max_sanitized.blocks()[0..BLOCK_DIM];
+    let max_norm_sq: f64 = max_slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    assert!((max_norm_sq - 1.0).abs() < 1.0e-5, "f32::MAX block norm_sq={max_norm_sq}");
+    assert!(max_slice.iter().all(|v| v.is_finite()));
+
+    // NaN / Inf blocks were zeroed cleanly.
+    let nan_slice = &sanitized.blocks()[nan_block * BLOCK_DIM..(nan_block + 1) * BLOCK_DIM];
+    let inf_slice = &sanitized.blocks()[inf_block * BLOCK_DIM..(inf_block + 1) * BLOCK_DIM];
+    assert!(nan_slice.iter().all(|&v| v == 0.0));
+    assert!(inf_slice.iter().all(|&v| v == 0.0));
+}
