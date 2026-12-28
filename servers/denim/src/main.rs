@@ -20,6 +20,7 @@
 #![no_main]
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use denim::{pack, unpack, Packed, MAX_PACKED, PAGE};
 use sex_pdx::denim as d;
@@ -109,8 +110,115 @@ struct Entry { kind: Kind, class: u8, len: u16, at: u64 }
 const EMPTY: Entry = Entry { kind: Kind::None, class: 0, len: 0, at: 0 };
 impl Entry { fn slab(&self) -> bool { matches!(self.kind, Kind::Lz) } }
 
+/// Pages covered by one lazily allocated `HeldBlock` (matches `SCAN`/`skip_out`).
+const HELD_BLOCK: usize = 64;
+/// Sparse block of paged-out entries; allocated only while at least one page in the block is out.
+struct HeldBlock { used: u8, entries: [Entry; HELD_BLOCK] }
+impl HeldBlock {
+    fn try_new() -> Option<Box<Self>> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `HeldBlock` is non-ZST and every field is initialized via raw writes before `Box::from_raw`.
+        let ptr = unsafe { alloc::alloc::alloc(layout) as *mut Self };
+        if ptr.is_null() { return None; }
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).used).write(0);
+            let entries = core::ptr::addr_of_mut!((*ptr).entries) as *mut Entry;
+            for i in 0..HELD_BLOCK { entries.add(i).write(EMPTY); }
+            Some(Box::from_raw(ptr))
+        }
+    }
+}
+/// Sparse per-page table of paged-out entries: resident 64-page blocks cost one pointer (`None`)
+/// instead of `64 * 16 = 1024` bytes, avoiding a `723 KiB` dense `Vec` spike on a ~177 MiB heap
+/// that previously forced `Arena::acquire` to claim 256 pages permanently from the machine.
+struct Held { blocks: Vec<Option<Box<HeldBlock>>>, pages: usize }
+impl Held {
+    fn new() -> Self { Self { blocks: Vec::new(), pages: 0 } }
+    fn len(&self) -> usize { self.pages }
+    fn grow_to(&mut self, pages: usize) -> bool {
+        if pages <= self.pages { return true; }
+        let blocks = pages.div_ceil(HELD_BLOCK);
+        if blocks > self.blocks.len() {
+            if self.blocks.try_reserve(blocks - self.blocks.len()).is_err() { return false; }
+            self.blocks.resize_with(blocks, || None);
+        }
+        self.pages = pages;
+        true
+    }
+    fn get(&self, i: usize) -> Option<Entry> {
+        if i >= self.pages { return None; }
+        Some(self.blocks.get(i / HELD_BLOCK).and_then(|o| o.as_deref()).map_or(EMPTY, |b| b.entries[i % HELD_BLOCK]))
+    }
+    fn ensure_block(&mut self, i: usize) -> bool {
+        if i >= self.pages { return false; }
+        let slot = &mut self.blocks[i / HELD_BLOCK];
+        if slot.is_none() {
+            let Some(block) = HeldBlock::try_new() else { return false };
+            *slot = Some(block);
+        }
+        true
+    }
+    fn prune(&mut self, i: usize) {
+        if let Some(slot) = self.blocks.get_mut(i / HELD_BLOCK) {
+            if slot.as_deref().is_some_and(|b| b.used == 0) { *slot = None; }
+        }
+    }
+    fn set(&mut self, i: usize, e: Entry) -> bool {
+        if i >= self.pages { return false; }
+        let slot = &mut self.blocks[i / HELD_BLOCK];
+        if e.kind == Kind::None {
+            if let Some(b) = slot.as_deref_mut() {
+                let off = i % HELD_BLOCK;
+                if b.entries[off].kind != Kind::None { b.entries[off] = EMPTY; b.used -= 1; }
+                if b.used == 0 { *slot = None; }
+            }
+            return true;
+        }
+        if slot.is_none() {
+            let Some(block) = HeldBlock::try_new() else { return false };
+            *slot = Some(block);
+        }
+        let b = slot.as_deref_mut().unwrap();
+        let off = i % HELD_BLOCK;
+        if b.entries[off].kind == Kind::None { b.used += 1; }
+        b.entries[off] = e;
+        true
+    }
+    fn clear(&mut self, i: usize) { let _ = self.set(i, EMPTY); }
+    fn block_all_out(&self, first: usize) -> bool {
+        if first % HELD_BLOCK != 0 || first.checked_add(HELD_BLOCK).map_or(true, |end| end > self.pages) { return false; }
+        self.blocks.get(first / HELD_BLOCK).and_then(|o| o.as_deref()).is_some_and(|b| b.used as usize == HELD_BLOCK)
+    }
+    fn iter_entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.blocks.iter_mut().filter_map(|o| o.as_deref_mut()).flat_map(|b| b.entries.iter_mut())
+    }
+    fn for_each_out(self, mut f: impl FnMut(Entry)) {
+        for b in self.blocks.into_iter().flatten() {
+            for e in b.entries { if e.kind != Kind::None { f(e); } }
+        }
+    }
+    fn fill_out(&self, from: usize, base: u64, out: &mut [u64]) -> (usize, usize) {
+        let (mut n, mut next, mut bi) = (0usize, from, from / HELD_BLOCK);
+        while bi < self.blocks.len() && n < out.len() {
+            if let Some(b) = self.blocks[bi].as_deref() {
+                let start = if bi == from / HELD_BLOCK { from % HELD_BLOCK } else { 0 };
+                for off in start..HELD_BLOCK {
+                    if b.entries[off].kind != Kind::None {
+                        let i = bi * HELD_BLOCK + off;
+                        out[n] = base + (i * PAGE) as u64;
+                        n += 1; next = i + 1;
+                        if n == out.len() { break; }
+                    }
+                }
+            }
+            bi += 1;
+        }
+        (n, next)
+    }
+}
+
 /// One program row's current run as Denim knows it.
-struct Run { target: u32, run: u32, base: u64, cold: Vec<u8>, held: Vec<Entry>, out: usize }
+struct Run { target: u32, run: u32, base: u64, cold: Vec<u8>, held: Held, out: usize }
 
 struct Store {
     /// Denim's arena: `kind` and `used` say, per page, what it is (0 heap or window, a
@@ -233,7 +341,7 @@ impl Store {
             for &(_, i) in &pages[..n] { self.kind[i] |= MOVING; }
             let (base, kind) = (self.base, &self.kind);
             self.free[c].retain(|&a| kind[((a - base) / PAGE as u64) as usize] & MOVING == 0);
-            for e in runs.iter_mut().flat_map(|r| r.held.iter_mut()) {
+            for e in runs.iter_mut().flat_map(|r| r.held.iter_entries_mut()) {
                 if !e.slab() || e.class as usize != c || self.kind[self.at(e.at)] & MOVING == 0 { continue; }
                 let Some(to) = self.free[c].pop() else { break };
                 unsafe { core::ptr::copy_nonoverlapping(e.at as *const u8, to as *mut u8, e.len as usize); }
@@ -264,7 +372,7 @@ impl Denim {
     fn forget(&mut self, target: u32) {
         if let Some(i) = self.runs.iter().position(|r| r.target == target) {
             let run = self.runs.swap_remove(i);
-            for e in run.held { self.store.give(e); }
+            run.held.for_each_out(|e| self.store.give(e));
         }
     }
 
@@ -278,7 +386,7 @@ impl Denim {
         if self.run(target).is_some_and(|s| s.run != run || s.base != base) { self.forget(target); }
         if self.run(target).is_none() {
             if self.runs.try_reserve(1).is_err() { return None; }
-            self.runs.push(Run { target, run, base, cold: Vec::new(), held: Vec::new(), out: 0 });
+            self.runs.push(Run { target, run, base, cold: Vec::new(), held: Held::new(), out: 0 });
         }
         let mut chosen = [0usize; 64];
         let mut n = 0;
@@ -287,10 +395,10 @@ impl Denim {
             if state.cold.len() < grown {
                 // No room to track more pages: work on the pages already tracked and leave
                 // the rest of this run alone for now.
-                if state.cold.try_reserve(grown - state.cold.len()).is_err() || state.held.try_reserve(grown - state.held.len()).is_err() {
+                if state.cold.try_reserve(grown - state.cold.len()).is_err() || !state.held.grow_to(grown) {
                     grown = state.cold.len().min(state.held.len());
                     if first as usize >= grown { return None; }
-                } else { state.cold.resize(grown, 0); state.held.resize(grown, EMPTY); }
+                } else { state.cold.resize(grown, 0); }
             }
             for bit in 0..64usize {
                 let i = first as usize + bit;
@@ -315,20 +423,31 @@ impl Denim {
         let Some(state) = self.runs.iter().find(|r| r.target == target) else { return first };
         let mut at = first as usize;
         for _ in 0..most {
-            let Some(block) = state.held.get(at..at + 64) else { break };
-            if block.iter().any(|e| e.kind == Kind::None) { break; }
-            at += 64;
+            if !state.held.block_all_out(at) { break; }
+            at += HELD_BLOCK;
         }
         at as u64
     }
 
     fn page_out(&mut self, target: u32, base: u64, i: usize) -> bool {
         let va = base + (i * PAGE) as u64;
-        if d::call(d::OUT, target, va, self.store.window, 0)[0] != d::OK { return false; }
+        if !self.run(target).is_some_and(|s| s.held.ensure_block(i)) { return false; }
+        if d::call(d::OUT, target, va, self.store.window, 0)[0] != d::OK {
+            if let Some(state) = self.run(target) { state.held.prune(i); }
+            return false;
+        }
         match self.store.keep(&mut self.scratch) {
             Ok(e) => {
-                let state = self.run(target).unwrap();
-                state.held[i] = e; state.cold[i] = 0; state.out += 1;
+                let stored = if let Some(state) = self.run(target) {
+                    if state.held.set(i, e) { state.cold[i] = 0; state.out += 1; true }
+                    else { state.held.prune(i); false }
+                } else { false };
+                if !stored {
+                    self.store.give(e);
+                    let back = d::call(d::IN, target, va, self.store.window, 0)[0];
+                    serial_println!("[denim.full] target={} page={:#x} back={}", target, va, back);
+                    return false;
+                }
                 self.outs += 1;
                 true
             }
@@ -336,7 +455,11 @@ impl Denim {
                 // No room to keep it, or it would not pack: the window still holds the page,
                 // so it goes straight back.
                 let back = d::call(d::IN, target, va, self.store.window, 0)[0];
-                if whole { if let Some(state) = self.run(target) { state.cold[i] = STAYS; } self.stays += 1; }
+                if let Some(state) = self.run(target) {
+                    state.held.prune(i);
+                    if whole { state.cold[i] = STAYS; }
+                }
+                if whole { self.stays += 1; }
                 else { serial_println!("[denim.full] target={} page={:#x} back={}", target, va, back); }
                 false
             }
@@ -347,7 +470,7 @@ impl Denim {
     fn page_in(&mut self, target: u32, page: u64, token: u64) -> bool {
         let held = self.runs.iter().find(|r| r.target == target).and_then(|state| {
             let i = ((page.wrapping_sub(state.base)) / PAGE as u64) as usize;
-            state.held.get(i).filter(|e| e.kind != Kind::None).map(|&e| (i, e))
+            state.held.get(i).filter(|e| e.kind != Kind::None).map(|e| (i, e))
         });
         let Some((i, e)) = held else {
             // Another task of the run already brought it back (or the run ended): the
@@ -364,7 +487,7 @@ impl Denim {
         if status == d::FULL || status == d::RETRY { return false; }
         // Back (OK), or its run is gone (DENIED): either way Denim no longer holds it.
         let state = self.run(target).unwrap();
-        state.held[i] = EMPTY; state.out -= 1;
+        state.held.clear(i); state.out -= 1;
         self.store.give(e);
         if status == d::OK {
             self.ins += 1;
@@ -376,16 +499,20 @@ impl Denim {
 
     /// Up to `most` of `target`'s pages come back (all, for a recall). How many did.
     fn bring_back(&mut self, target: u32, most: usize, wait: bool) -> usize {
-        let Some(state) = self.run(target) else { return 0 };
-        let pages: Vec<u64> = state.held.iter().enumerate().filter(|(_, e)| e.kind != Kind::None)
-            .take(most).map(|(i, _)| state.base + (i * PAGE) as u64).collect();
-        let mut n = 0;
-        for page in pages {
-            while !self.page_in(target, page, 0) {
-                if !wait { return n; }
-                let _ = sex_pdx::sys_wait_self_ticks(8);
+        let (mut from, mut n, mut buf) = (0usize, 0usize, [0u64; 64]);
+        while n < most {
+            let Some(state) = self.run(target) else { break };
+            let limit = (most - n).min(buf.len());
+            let (count, next) = state.held.fill_out(from, state.base, &mut buf[..limit]);
+            from = next;
+            if count == 0 { break; }
+            for &page in &buf[..count] {
+                while !self.page_in(target, page, 0) {
+                    if !wait { return n; }
+                    let _ = sex_pdx::sys_wait_self_ticks(8);
+                }
+                n += 1;
             }
-            n += 1;
         }
         n
     }
@@ -464,7 +591,9 @@ pub extern "C" fn _start() -> ! {
             }
             let mut returned = 0;
             let spare = denim.store.spare();
-            if spare >= 64 * m::PAGE && spare >= denim.store.bytes / 8 {
+            if (denim.store.bytes == 0 && denim.store.slabs > 0)
+                || (spare >= 64 * m::PAGE && spare >= denim.store.bytes / 8)
+            {
                 let Denim { store, runs, .. } = &mut denim;
                 returned = store.compact(runs);
             }
