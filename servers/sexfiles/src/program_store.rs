@@ -271,6 +271,15 @@ fn read_directory() -> Result<&'static [u8], u32> {
     unsafe { DIRECTORY_HELD = sectors; }
     Ok(&directory[..sectors * store::SECTOR])
 }
+/// Highest LBA (exclusive) occupied by entries in the disk program store directory,
+/// or `Ok(0)` when no `SEXPROG1` directory is present.
+pub(crate) fn store_end_lba() -> Result<u64, u32> {
+    match read_directory() {
+        Ok(dir) => store::directory_end_lba(dir).ok_or(store::CORRUPT),
+        Err(store::NOT_FOUND) => Ok(0),
+        Err(err) => Err(err),
+    }
+}
 fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
     let directory = read_directory()?;
     let sectors = directory.len() / store::SECTOR;
@@ -278,6 +287,12 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
     let entry = store::find(directory, name).ok_or(store::NOT_FOUND)?;
     if entry.len == 0 || entry.len as usize > image.len() { return Err(store::TOO_LARGE); }
     if entry.lba < store::DIRECTORY_LBA + sectors as u64 { return Err(store::CORRUPT); }
+    let Some(entry_end) = entry.lba.checked_add((entry.len as u64).div_ceil(store::SECTOR as u64)) else {
+        return Err(store::CORRUPT);
+    };
+    if entry_end > crate::fs_service::store_limit_lba() {
+        return Err(store::CORRUPT);
+    }
     let len = entry.len as usize;
     // The same program again (closed and opened, a second window): when the region still
     // hashes to the directory's value it already holds exactly these bytes.

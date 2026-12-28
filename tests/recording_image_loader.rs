@@ -91,6 +91,7 @@ mod console_relay {
 }
 mod fs_service {
     pub fn replace_own(_path: &[u8], _data: &[u8]) -> bool { false }
+    pub fn store_limit_lba() -> u64 { crate::program_store::EXPANDED_FS_BASE_LBA }
     pub mod image_cache {
         #[derive(Clone, Copy, Default)]
         pub struct WarmMeta {
