@@ -46,6 +46,9 @@ pub struct ProgramVram {
     /// Packing two chunks per byte tracks up to 6 GiB in 48 KiB.
     owner: [u8; OWNER_BYTES],
     dirty: usize,
+    /// Rolling hint where [`Self::take_dirty`] resumes scanning so washing a
+    /// fragmented multi-GiB pool stays `O(chunks)` instead of `O(chunks^2)`.
+    dirty_cursor: usize,
 }
 
 /// Chunks taken for a program, not yet cleared: cannot be mapped.
@@ -101,6 +104,7 @@ impl ProgramVram {
             core::ptr::addr_of_mut!((*dst).chunks).write((bytes / CHUNK) as usize);
             core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).owner) as *mut u8, DIRTY << 4 | DIRTY, OWNER_BYTES);
             core::ptr::addr_of_mut!((*dst).dirty).write((bytes / CHUNK) as usize);
+            core::ptr::addr_of_mut!((*dst).dirty_cursor).write(0);
         }
         Ok(())
     }
@@ -148,6 +152,9 @@ impl ProgramVram {
         for index in first..end {
             if self.owner_at(index) == tag {
                 self.set_owner(index, DIRTY);
+                if index < self.dirty_cursor {
+                    self.dirty_cursor = index;
+                }
                 freed += 1;
             }
         }
@@ -163,17 +170,28 @@ impl ProgramVram {
         if self.dirty == 0 || max_bytes < CHUNK {
             return None;
         }
-        let first = (0..self.chunks).find(|&i| self.owner_at(i) == DIRTY)?;
+        let start_hint = self.dirty_cursor.min(self.chunks);
+        let first = (start_hint..self.chunks)
+            .find(|&i| self.owner_at(i) == DIRTY)
+            .or_else(|| (0..start_hint).find(|&i| self.owner_at(i) == DIRTY))?;
         let most = (first + (max_bytes / CHUNK) as usize).min(self.chunks);
         let end = (first..most).find(|&i| self.owner_at(i) != DIRTY).unwrap_or(most);
         for index in first..end {
             self.set_owner(index, WASHING);
         }
+        self.dirty_cursor = if end >= self.chunks { 0 } else { end };
         Some(self.base + first as u64 * CHUNK..self.base + end as u64 * CHUNK)
     }
 
     /// The clear of a range from [`Self::take_dirty`] is finished, its fence seen.
     pub fn washed(&mut self, range: Range<u64>) {
+        let pool_end = self.base + self.chunks as u64 * CHUNK;
+        if range.start < self.base || range.end > pool_end || range.start >= range.end {
+            return;
+        }
+        if (range.start - self.base) % CHUNK != 0 || (range.end - self.base) % CHUNK != 0 {
+            return;
+        }
         for index in ((range.start - self.base) / CHUNK) as usize..((range.end - self.base) / CHUNK) as usize {
             if self.owner_at(index) == WASHING {
                 self.set_owner(index, FREE);
@@ -695,5 +713,36 @@ mod tests {
         assert_eq!(alloc.slot(), slot(3));
         assert_eq!(alloc.pages(), (16 * 1024 * 1024) / PAGE);
         assert!(alloc.leaf(0).is_some());
+    }
+
+    #[test]
+    fn dirty_cursor_washes_fragmented_pool_and_washed_rejects_bad_ranges() {
+        const POOL_BYTES: u64 = 64 * 1024 * 1024;
+        let base = 0x1_0000_0000u64;
+        let mut vram = ProgramVram::boxed(base..base + POOL_BYTES).unwrap();
+        // Wash out-of-bounds / misaligned / inverted ranges safely without panicking.
+        vram.washed(0..CHUNK);
+        vram.washed(base + POOL_BYTES..base + POOL_BYTES + CHUNK);
+        vram.washed(base + 1..base + CHUNK);
+        vram.washed(base + 2 * CHUNK..base + CHUNK);
+        assert_eq!(vram.dirty_chunks(), (POOL_BYTES / CHUNK) as usize);
+
+        // Drain every batch using rolling cursor, then allocate/free early chunks and confirm rewind.
+        let mut batches = 0usize;
+        while let Some(range) = vram.take_dirty(2 * 1024 * 1024) {
+            vram.washed(range);
+            batches += 1;
+        }
+        assert_eq!(batches, 32);
+        assert_eq!(vram.dirty_chunks(), 0);
+        let early = vram.alloc_clean(slot(1), 2 * CHUNK).unwrap();
+        let late_addr = base + 30 * 1024 * 1024;
+        assert_eq!(vram.free_extent(slot(1), early.extent().start, early.extent().end - early.extent().start), 2);
+        assert_eq!(vram.dirty_chunks(), 2);
+        let got = vram.take_dirty(4 * CHUNK).unwrap();
+        assert_eq!(got, early.extent());
+        assert_ne!(got.start, late_addr);
+        vram.washed(got);
+        assert_eq!(vram.dirty_chunks(), 0);
     }
 }
