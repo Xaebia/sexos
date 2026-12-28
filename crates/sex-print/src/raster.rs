@@ -31,17 +31,36 @@ pub struct Page {
     pub pixels: Vec<u8>,
 }
 
+pub const MAX_DECOMPRESS_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_BPP: usize = 16;
+
 impl Page {
+    /// A white page, returning `None` if dimensions overflow or exceed [`MAX_DECOMPRESS_BYTES`].
+    pub fn try_blank(width: u32, height: u32, dpi: u32, color: Color) -> Option<Self> {
+        let bpp = color.bytes_per_pixel();
+        let total = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(bpp)?;
+        if total > MAX_DECOMPRESS_BYTES {
+            return None;
+        }
+        Some(Page { width, height, dpi, color, pixels: alloc::vec![255; total] })
+    }
     /// A white page.
     pub fn blank(width: u32, height: u32, dpi: u32, color: Color) -> Self {
-        Page { width, height, dpi, color, pixels: alloc::vec![255; width as usize * height as usize * color.bytes_per_pixel()] }
+        Self::try_blank(width, height, dpi, color)
+            .expect("raster page dimensions overflow or exceed MAX_DECOMPRESS_BYTES")
     }
     /// A white page the size of a PWG media name, at `dpi`.
     pub fn for_media(media: &str, dpi: u32, color: Color) -> Option<Self> {
+        if dpi == 0 { return None; }
         let (w, h) = caps::media_size(media)?;
-        Some(Self::blank(caps::hmm_to_pixels(w, dpi), caps::hmm_to_pixels(h, dpi), dpi, color))
+        let pw = caps::hmm_to_pixels(w, dpi);
+        let ph = caps::hmm_to_pixels(h, dpi);
+        if pw == 0 || ph == 0 { return None; }
+        Self::try_blank(pw, ph, dpi, color)
     }
-    pub fn bytes_per_line(&self) -> usize { self.width as usize * self.color.bytes_per_pixel() }
+    pub fn bytes_per_line(&self) -> usize { (self.width as usize).saturating_mul(self.color.bytes_per_pixel()) }
     pub fn line(&self, y: usize) -> &[u8] { let n = self.bytes_per_line(); &self.pixels[y * n..(y + 1) * n] }
 }
 
@@ -49,8 +68,11 @@ impl Page {
 pub fn compress(page: &Page) -> Vec<u8> {
     let mut out = Vec::new();
     let bpp = page.color.bytes_per_pixel();
-    let mut y = 0usize;
+    let Some(line_len) = (page.width as usize).checked_mul(bpp) else { return out; };
     let h = page.height as usize;
+    let Some(expected) = line_len.checked_mul(h) else { return out; };
+    if line_len == 0 || h == 0 || page.pixels.len() < expected { return out; }
+    let mut y = 0usize;
     while y < h {
         let line = page.line(y);
         let mut repeat = 1;
@@ -89,31 +111,63 @@ fn compress_line(line: &[u8], bpp: usize, out: &mut Vec<u8>) {
 }
 
 /// Reverses [`compress`]: `height` lines of `bytes_per_line` (white is `white`).
+///
+/// Strictly bounds-checked: rejects `bpp == 0`, misaligned lines, dimension overflows,
+/// outputs exceeding [`MAX_DECOMPRESS_BYTES`], truncated runs, and line/repeat overshoots.
 pub fn decompress(mut data: &[u8], bytes_per_line: usize, bpp: usize, height: usize, white: u8) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(bytes_per_line * height);
-    while out.len() < bytes_per_line * height {
+    if bpp == 0 || bpp > MAX_BPP || bytes_per_line % bpp != 0 {
+        return None;
+    }
+    let total = bytes_per_line.checked_mul(height)?;
+    if total > MAX_DECOMPRESS_BYTES {
+        return None;
+    }
+    if total == 0 {
+        return Some(Vec::new());
+    }
+    // Never pre-allocate up to `total` blindly from an untrusted header.
+    let init_cap = total.min(data.len().saturating_mul(16).min(64 * 1024));
+    let mut out = Vec::with_capacity(init_cap);
+    let mut line = Vec::with_capacity(bytes_per_line.min(64 * 1024));
+    let mut lines_done = 0usize;
+    while lines_done < height {
         let repeat = *data.first()? as usize + 1;
         data = &data[1..];
-        let mut line = Vec::with_capacity(bytes_per_line);
+        if repeat > height - lines_done {
+            return None;
+        }
+        line.clear();
         while line.len() < bytes_per_line {
             let c = *data.first()?;
             data = &data[1..];
+            let rem = bytes_per_line - line.len();
             if c == 128 {
                 line.resize(bytes_per_line, white);
             } else if c > 128 {
-                let n = (257 - c as usize) * bpp;
+                let n = (257 - c as usize).checked_mul(bpp)?;
+                if n > rem {
+                    return None;
+                }
                 line.extend_from_slice(data.get(..n)?);
                 data = &data[n..];
             } else {
+                let count = c as usize + 1;
+                let run_bytes = count.checked_mul(bpp)?;
+                if run_bytes > rem {
+                    return None;
+                }
                 let p = data.get(..bpp)?;
-                for _ in 0..=c { line.extend_from_slice(p); }
+                for _ in 0..count {
+                    line.extend_from_slice(p);
+                }
                 data = &data[bpp..];
             }
         }
-        if line.len() != bytes_per_line { return None; }
-        for _ in 0..repeat { out.extend_from_slice(&line); }
+        for _ in 0..repeat {
+            out.extend_from_slice(&line);
+        }
+        lines_done += repeat;
     }
-    out.truncate(bytes_per_line * height);
     Some(out)
 }
 
@@ -131,8 +185,9 @@ pub struct PwgOptions {
 pub const PWG_HEADER_LEN: usize = 1796;
 
 fn put_str(h: &mut [u8], at: usize, s: &str) {
+    if at >= h.len() { return; }
     let b = s.as_bytes();
-    let n = b.len().min(63);
+    let n = b.len().min(63).min(h.len() - at);
     h[at..at + n].copy_from_slice(&b[..n]);
 }
 fn put_u32(h: &mut [u8], at: usize, v: u32) { h[at..at + 4].copy_from_slice(&v.to_be_bytes()); }
@@ -147,7 +202,17 @@ pub fn pwg_header(page: &Page, o: &PwgOptions, total_pages: u32) -> [u8; PWG_HEA
     put_u32(&mut h, 340, 1); // NumCopies: copies are a job attribute, not repeated pages.
     let (wpt, hpt) = caps::media_size(&o.media)
         .map(|(w, hh)| (caps::hmm_to_points(w), caps::hmm_to_points(hh)))
-        .unwrap_or(((page.width * 72 + page.dpi / 2) / page.dpi, (page.height * 72 + page.dpi / 2) / page.dpi));
+        .unwrap_or_else(|| {
+            if page.dpi == 0 {
+                (0, 0)
+            } else {
+                let dpi = page.dpi as u64;
+                let to_pt = |px: u32| -> u32 {
+                    ((px as u64).saturating_mul(72).saturating_add(dpi / 2) / dpi).min(u32::MAX as u64) as u32
+                };
+                (to_pt(page.width), to_pt(page.height))
+            }
+        });
     put_u32(&mut h, 352, wpt);
     put_u32(&mut h, 356, hpt);
     put_u32(&mut h, 368, o.tumble as u32);
@@ -156,7 +221,7 @@ pub fn pwg_header(page: &Page, o: &PwgOptions, total_pages: u32) -> [u8; PWG_HEA
     let bpp = page.color.bytes_per_pixel() as u32;
     put_u32(&mut h, 384, 8); // BitsPerColor
     put_u32(&mut h, 388, 8 * bpp); // BitsPerPixel
-    put_u32(&mut h, 392, page.width * bpp); // BytesPerLine
+    put_u32(&mut h, 392, page.width.saturating_mul(bpp)); // BytesPerLine
     put_u32(&mut h, 396, 0); // ColorOrder: chunky
     put_u32(&mut h, 400, match page.color { Color::Gray8 => 18, Color::Rgb8 => 19 }); // sGray / sRGB
     put_u32(&mut h, 420, bpp); // NumColors

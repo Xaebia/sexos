@@ -55,10 +55,15 @@ fn labels(name: &str) -> Vec<String> {
 }
 
 fn put_name(out: &mut Vec<u8>, name: &str) {
+    let mut wire_len = 0usize;
     for l in labels(name) {
+        if l.is_empty() { continue; }
         let b = l.as_bytes();
-        out.push(b.len().min(63) as u8);
-        out.extend_from_slice(&b[..b.len().min(63)]);
+        let n = b.len().min(63);
+        if wire_len + 1 + n >= MAX_DNS_NAME_WIRE_LEN { break; }
+        out.push(n as u8);
+        out.extend_from_slice(&b[..n]);
+        wire_len += 1 + n;
     }
     out.push(0);
 }
@@ -113,10 +118,18 @@ pub struct Packet {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Truncated, BadName }
+pub enum Error { Truncated, BadName, Malformed }
+
+pub const MAX_DNS_NAME_WIRE_LEN: usize = 255;
+pub const MAX_NAME_JUMPS: usize = 16;
+pub const MAX_QUESTIONS: usize = 256;
+pub const MAX_RECORDS: usize = 512;
+pub const MAX_TXT_ITEMS: usize = 256;
 
 fn u16_at(b: &[u8], at: usize) -> Result<u16, Error> {
-    Ok(u16::from_be_bytes([*b.get(at).ok_or(Error::Truncated)?, *b.get(at + 1).ok_or(Error::Truncated)?]))
+    let hi = *b.get(at).ok_or(Error::Truncated)?;
+    let lo = *b.get(at.checked_add(1).ok_or(Error::Truncated)?).ok_or(Error::Truncated)?;
+    Ok(u16::from_be_bytes([hi, lo]))
 }
 
 /// A (possibly compressed) name at `at`, whose uncompressed prefix stays within `limit`
@@ -125,30 +138,57 @@ fn read_name_in(b: &[u8], mut at: usize, limit: usize) -> Result<(String, usize)
     let mut name = String::new();
     let mut end = None;
     let mut cur_limit = limit.min(b.len());
+    let mut wire_len = 0usize;
+    let mut jumps = 0usize;
     for _ in 0..128 {
         if at >= cur_limit { return Err(Error::Truncated); }
         let len = b[at] as usize;
         if len == 0 {
-            return Ok((name, end.unwrap_or(at + 1)));
+            wire_len = wire_len.checked_add(1).ok_or(Error::BadName)?;
+            if wire_len > MAX_DNS_NAME_WIRE_LEN {
+                return Err(Error::BadName);
+            }
+            let next = at.checked_add(1).ok_or(Error::Truncated)?;
+            return Ok((name, end.unwrap_or(next)));
         }
         if len & 0xC0 == 0xC0 {
-            if at + 1 >= cur_limit { return Err(Error::Truncated); }
+            jumps += 1;
+            if jumps > MAX_NAME_JUMPS {
+                return Err(Error::BadName);
+            }
+            if at.checked_add(1).map_or(true, |n| n >= cur_limit) {
+                return Err(Error::Truncated);
+            }
             let ptr = (u16_at(b, at)? & 0x3FFF) as usize;
-            if end.is_none() { end = Some(at + 2); }
+            if ptr < 12 || ptr >= at {
+                return Err(Error::BadName);
+            }
+            if end.is_none() {
+                end = Some(at.checked_add(2).ok_or(Error::Truncated)?);
+            }
             at = ptr;
             // Following a back-pointer jumps into the earlier packet body.
             cur_limit = b.len();
             continue;
         }
         if len & 0xC0 != 0 { return Err(Error::BadName); }
-        if at + 1 + len > cur_limit { return Err(Error::Truncated); }
-        let l = &b[at + 1..at + 1 + len];
-        if !name.is_empty() { name.push('.'); }
-        for &c in l {
-            if c == b'.' || c == b'\\' { name.push('\\'); }
-            name.push(c as char);
+        wire_len = wire_len.checked_add(1 + len).ok_or(Error::BadName)?;
+        if wire_len > MAX_DNS_NAME_WIRE_LEN {
+            return Err(Error::BadName);
         }
-        at += 1 + len;
+        let label_start = at.checked_add(1).ok_or(Error::Truncated)?;
+        let label_end = label_start.checked_add(len).ok_or(Error::Truncated)?;
+        if label_end > cur_limit {
+            return Err(Error::Truncated);
+        }
+        let l = b.get(label_start..label_end).ok_or(Error::Truncated)?;
+        if !name.is_empty() { name.push('.'); }
+        let decoded = String::from_utf8_lossy(l);
+        for c in decoded.chars() {
+            if c == '.' || c == '\\' { name.push('\\'); }
+            name.push(c);
+        }
+        at = label_end;
     }
     Err(Error::BadName)
 }
@@ -162,52 +202,86 @@ impl Packet {
         let id = u16_at(b, 0)?;
         let flags = u16_at(b, 2)?;
         let counts = [u16_at(b, 4)?, u16_at(b, 6)?, u16_at(b, 8)?, u16_at(b, 10)?];
-        let mut at = 12;
+        let qcount = counts[0] as usize;
+        let rcount = counts[1] as usize + counts[2] as usize + counts[3] as usize;
+        if qcount > MAX_QUESTIONS || rcount > MAX_RECORDS {
+            return Err(Error::Malformed);
+        }
+        let mut at = 12usize;
         let mut questions = Vec::new();
-        for _ in 0..counts[0] {
+        for _ in 0..qcount {
             let (n, e) = read_name(b, at)?;
             let qtype = u16_at(b, e)?;
-            let _qclass = u16_at(b, e + 2)?;
+            let _qclass = u16_at(b, e.checked_add(2).ok_or(Error::Truncated)?)?;
             questions.push((n, qtype));
-            at = e + 4;
+            at = e.checked_add(4).ok_or(Error::Truncated)?;
         }
         let mut records = Vec::new();
-        for _ in 0..counts[1] as usize + counts[2] as usize + counts[3] as usize {
+        for _ in 0..rcount {
             let (name, e) = read_name(b, at)?;
             let rtype = u16_at(b, e)?;
-            let class = u16_at(b, e + 2)? & 0x7FFF;
-            let ttl = ((u16_at(b, e + 4)? as u32) << 16) | u16_at(b, e + 6)? as u32;
-            let len = u16_at(b, e + 8)? as usize;
-            let start = e + 10;
-            let rd = b.get(start..start + len).ok_or(Error::Truncated)?;
+            let class = u16_at(b, e.checked_add(2).ok_or(Error::Truncated)?)? & 0x7FFF;
+            let ttl_hi = u16_at(b, e.checked_add(4).ok_or(Error::Truncated)?)? as u32;
+            let ttl_lo = u16_at(b, e.checked_add(6).ok_or(Error::Truncated)?)? as u32;
+            let ttl = (ttl_hi << 16) | ttl_lo;
+            let len = u16_at(b, e.checked_add(8).ok_or(Error::Truncated)?)? as usize;
+            let start = e.checked_add(10).ok_or(Error::Truncated)?;
+            let rdata_end = start.checked_add(len).ok_or(Error::Truncated)?;
+            let rd = b.get(start..rdata_end).ok_or(Error::Truncated)?;
             let data = match rtype {
                 rtype::PTR => {
-                    let (target, _) = read_name_in(b, start, start + len)?;
+                    let (target, name_end) = read_name_in(b, start, rdata_end)?;
+                    if name_end != rdata_end {
+                        return Err(Error::Malformed);
+                    }
                     RData::Ptr(target)
                 }
                 rtype::SRV => {
-                    if len < 7 { return Err(Error::Truncated); }
-                    let (target, _) = read_name_in(b, start + 6, start + len)?;
+                    if len < 7 {
+                        return Err(Error::Truncated);
+                    }
+                    let target_start = start.checked_add(6).ok_or(Error::Truncated)?;
+                    let (target, name_end) = read_name_in(b, target_start, rdata_end)?;
+                    if name_end != rdata_end {
+                        return Err(Error::Malformed);
+                    }
                     RData::Srv {
                         priority: u16_at(rd, 0)?, weight: u16_at(rd, 2)?, port: u16_at(rd, 4)?, target,
                     }
                 }
                 rtype::TXT => {
                     let mut items = Vec::new();
-                    let mut i = 0;
+                    let mut i = 0usize;
                     while i < rd.len() {
+                        if items.len() >= MAX_TXT_ITEMS {
+                            return Err(Error::Malformed);
+                        }
                         let n = rd[i] as usize;
-                        items.push(rd.get(i + 1..i + 1 + n).ok_or(Error::Truncated)?.to_vec());
-                        i += 1 + n;
+                        let item_start = i.checked_add(1).ok_or(Error::Truncated)?;
+                        let item_end = item_start.checked_add(n).ok_or(Error::Truncated)?;
+                        items.push(rd.get(item_start..item_end).ok_or(Error::Truncated)?.to_vec());
+                        i = item_end;
                     }
                     RData::Txt(items)
                 }
-                rtype::A if len == 4 => RData::A([rd[0], rd[1], rd[2], rd[3]]),
-                rtype::AAAA if len == 16 => { let mut a = [0u8; 16]; a.copy_from_slice(rd); RData::Aaaa(a) }
+                rtype::A => {
+                    if len != 4 {
+                        return Err(Error::Malformed);
+                    }
+                    RData::A([rd[0], rd[1], rd[2], rd[3]])
+                }
+                rtype::AAAA => {
+                    if len != 16 {
+                        return Err(Error::Malformed);
+                    }
+                    let mut a = [0u8; 16];
+                    a.copy_from_slice(rd);
+                    RData::Aaaa(a)
+                }
                 _ => RData::Other(rd.to_vec()),
             };
             records.push(Record { name, rtype, class, ttl, data });
-            at = start + len;
+            at = rdata_end;
         }
         Ok(Packet { id, flags, questions, records })
     }
