@@ -16,6 +16,7 @@ pub mod monitors;
 pub mod pacing;
 pub mod scene_graph;
 pub mod simd_blit;
+pub mod soma_pace;
 pub mod spring;
 pub mod subpixel_text;
 pub mod vrr_pacer;
