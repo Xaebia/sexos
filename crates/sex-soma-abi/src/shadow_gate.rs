@@ -365,8 +365,9 @@ impl ShadowRegretTracker {
         if self.pairs < self.config.min_pairs || self.pairs == 0 {
             return Err(PromoteBlock::Underpowered);
         }
-        let required_total = (self.config.required_margin as i128) * (self.pairs as i128);
-        if self.regret_sum() < -required_total {
+        let total = self.regret_sum();
+        let req_abs = (self.config.required_margin as u128) * (self.pairs as u128);
+        if total < 0 && total.unsigned_abs() > req_abs {
             Ok(())
         } else {
             Err(PromoteBlock::InsufficientMargin)

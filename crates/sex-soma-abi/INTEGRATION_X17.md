@@ -24,7 +24,7 @@ if mode == sex_soma_abi::AdvisoryMode::On { /* apply validated DvfsPhase hint */
 ```rust
 let mode = sex_soma_abi::ADVISORY_SWITCH.mode();
 if mode == sex_soma_abi::AdvisoryMode::On { /* apply validated ray_spp_budget / pacing hint */ }
-// When mode == AdvisoryMode::Shadow, feed O2ShadowGate::record(stock_p99_ns, soma_p99_ns, ...).
+// When mode == AdvisoryMode::Shadow, feed o2.frame_p99_ns.record(stock_p99_ns, soma_p99_ns, violation).
 ```
 
 ## 4. Promotion & Auto-Kill Sequence (Hardware A/B Train)
