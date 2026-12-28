@@ -49,6 +49,8 @@ mod power_profile;
 mod residency;
 #[allow(dead_code)]
 mod sleep_state;
+#[allow(dead_code)]
+mod soma_hook;
 mod touchpad;
 mod wmi;
 
