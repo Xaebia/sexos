@@ -69,3 +69,11 @@ expect = [
   '\[display\.frame\.meter\] frames=\d+[^\n]*p50=\d+[^\n]*p99=\d+',
 ]
 forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "hw zebra.gpu"
+wait = 12
+expect = [
+  '\[zebra\.gpu\]',
+]
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']

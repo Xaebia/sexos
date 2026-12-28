@@ -275,7 +275,7 @@ def wilcoxon_signed_rank(diffs: list[float]) -> dict[str, Any]:
     Uses exact integer scaling (2 * average_rank) so ties are handled with zero
     approximation up to n=20.
     """
-    nz = [d for d in diffs if d != 0.0]
+    nz = [d for d in diffs if math.isfinite(d) and d != 0.0]
     n = len(nz)
     if n == 0:
         return {
@@ -442,10 +442,24 @@ def analyze_metric(
     diffs: list[float] = []
     rel_pcts: list[float] = []
     for p in pairs:
+        if key == "wasted_io_pct":
+            # Stock SOMA=OFF emits no prefetch telemetry; evaluate ON-only samples when OFF is absent.
+            if key not in p["on"]:
+                continue
+            nv = float(p["on"][key])
+            if not math.isfinite(nv):
+                continue
+            ov = float(p["off"][key]) if key in p["off"] and math.isfinite(float(p["off"][key])) else 0.0
+            off_vals.append(ov)
+            on_vals.append(nv)
+            diffs.append(nv - ov)
+            continue
         if key not in p["off"] or key not in p["on"]:
             continue
         ov = float(p["off"][key])
         nv = float(p["on"][key])
+        if not (math.isfinite(ov) and math.isfinite(nv)):
+            continue
         off_vals.append(ov)
         on_vals.append(nv)
         diffs.append(nv - ov)
@@ -597,15 +611,18 @@ def evaluate_gates(
     if not lb_present:
         o1_checks.append({"name": "speedup>=1.25x", "status": "MISSING", "detail": "missing launch_jot_ms and boot_kernel_to_desktop_ms"})
     else:
-        best_lb = max(lb_present, key=lambda x: x["ratio"])
-        if best_lb["n_pairs"] < min_pairs:
+        powered_lb = [m for m in lb_present if m["n_pairs"] >= min_pairs]
+        if not powered_lb:
+            best_lb = max(lb_present, key=lambda x: x["ratio"])
             o1_checks.append({"name": "speedup>=1.25x", "status": "UNDERPOWERED", "detail": f"{best_lb['key']} n={best_lb['n_pairs']}<{min_pairs}"})
-        elif best_lb["ratio"] < 1.25:
-            o1_checks.append({"name": "speedup>=1.25x", "status": "FAIL", "detail": f"best {best_lb['key']} ratio {best_lb['ratio']:.2f}x < 1.25x"})
-        elif best_lb["p_value"] is None or best_lb["p_value"] > alpha:
-            o1_checks.append({"name": "speedup>=1.25x", "status": "INCONCLUSIVE", "detail": f"{best_lb['key']} ratio {best_lb['ratio']:.2f}x but p={best_lb['p_value']:.4g}>{alpha}"})
         else:
-            o1_checks.append({"name": "speedup>=1.25x", "status": "PASS", "detail": f"{best_lb['key']} ratio {best_lb['ratio']:.2f}x (p={best_lb['p_value']:.4g})"})
+            best_lb = max(powered_lb, key=lambda x: x["ratio"])
+            if best_lb["ratio"] < 1.25:
+                o1_checks.append({"name": "speedup>=1.25x", "status": "FAIL", "detail": f"best {best_lb['key']} ratio {best_lb['ratio']:.2f}x < 1.25x"})
+            elif best_lb["p_value"] is None or best_lb["p_value"] > alpha:
+                o1_checks.append({"name": "speedup>=1.25x", "status": "INCONCLUSIVE", "detail": f"{best_lb['key']} ratio {best_lb['ratio']:.2f}x but p={best_lb['p_value']:.4g}>{alpha}"})
+            else:
+                o1_checks.append({"name": "speedup>=1.25x", "status": "PASS", "detail": f"{best_lb['key']} ratio {best_lb['ratio']:.2f}x (p={best_lb['p_value']:.4g})"})
 
     wasted = get("wasted_io_pct")
     if wasted["n_pairs"] == 0 or wasted["on_median"] is None:
@@ -700,6 +717,11 @@ def evaluate_pairs(
 
     gates = evaluate_gates(stats_by_key, min_pairs=min_pairs, alpha=alpha)
     forbid_hits = list(forbids or [])
+    if forbid_hits:
+        reason = f"forbidden fault markers detected: {', '.join(forbid_hits)}"
+        for g in gates.values():
+            g["verdict"] = "KILL"
+            g["reasons"] = [reason, *g.get("reasons", [])]
     return {
         "schema": "sexos.soma_ab/1",
         "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -946,6 +968,9 @@ def main(argv: list[str] | None = None) -> int:
         args.md.write_text(md, encoding="utf-8")
     if args.md is None:
         sys.stdout.write(md)
+    if report.get("forbid_hits") or report.get("panic_detected"):
+        print(f"soma_ab: FAIL — forbidden fault markers detected: {report.get('forbid_hits')}", file=sys.stderr)
+        return 1
     return 0
 
 
