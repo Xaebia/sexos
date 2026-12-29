@@ -37,6 +37,7 @@ pub const DNS_BYTES:usize=512;
 pub const DNS_REMOTE_PORT:u16=sex_net_config::Config::CONTROLLED.dns_port;
 const BASIS:u64=0xcbf29ce484222325;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Error{Config,Mac,Clock,Busy,Length,Stopped,Protocol}
+#[derive(Clone,Copy)]
 pub struct Frame{pub length:usize,pub bytes:[u8;MAX_FRAME]}
 impl Frame{
  fn empty()->Self{Self{length:0,bytes:[0;MAX_FRAME]}}
@@ -63,7 +64,50 @@ impl Frame{
   if port>config.source_base{Some((port-config.source_base)as u32)}else{None}
  }
 }
-struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::VecDeque<Frame>,capacity:usize,
+struct FrameQueue{
+    /// Pre-allocated reusable frame slots; never zero-reinitialized per packet.
+    slots:alloc::vec::Vec<Frame>,
+    /// FIFO queue of active slot indices into `slots`.
+    live:alloc::collections::VecDeque<u16>,
+    /// Pool of available slot indices into `slots`.
+    free:alloc::vec::Vec<u16>,
+}
+impl FrameQueue{
+    fn with_capacity(cap:usize)->Self{
+        let mut slots=alloc::vec::Vec::with_capacity(cap);
+        let mut free=alloc::vec::Vec::with_capacity(cap);
+        for i in 0..cap{slots.push(Frame::empty());free.push(i as u16);}
+        Self{slots,live:alloc::collections::VecDeque::with_capacity(cap),free}
+    }
+    fn ensure_capacity(&mut self,cap:usize){
+        let cur=self.slots.len();
+        if cap>cur{
+            self.slots.reserve(cap-cur);
+            self.free.reserve(cap-cur);
+            for i in cur..cap{self.slots.push(Frame::empty());self.free.push(i as u16);}
+        }
+        if self.live.capacity()<cap{self.live.reserve(cap-self.live.len());}
+    }
+    #[inline]fn len(&self)->usize{self.live.len()}
+    #[inline]fn is_empty(&self)->bool{self.live.is_empty()}
+    #[inline]fn push_slot_mut(&mut self)->Option<&mut Frame>{
+        let idx=self.free.pop()?;
+        self.live.push_back(idx);
+        Some(&mut self.slots[idx as usize])
+    }
+    #[inline]fn pop_index(&mut self)->Option<usize>{
+        let idx=self.live.pop_front()?;
+        self.free.push(idx);
+        Some(idx as usize)
+    }
+    #[inline]fn peek_at(&self,pos:usize)->Option<&Frame>{
+        self.live.get(pos).map(|&idx|&self.slots[idx as usize])
+    }
+    fn clear(&mut self){
+        while let Some(idx)=self.live.pop_front(){self.free.push(idx);}
+    }
+}
+struct Adapter{rx:FrameQueue,tx:FrameQueue,capacity:usize,
     /// Times the stack could not take a received frame because the TX queue was full (diagnostics).
     rx_held:u64,
     /// Diagnostics for `[net.engine]`: frames into and out of the stack, and the deepest
@@ -72,51 +116,67 @@ struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::Vec
 impl Adapter{
     fn new(capacity:usize)->Self{
         let cap=capacity.clamp(1,ADAPTER_MAX_BURST);
-        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap,rx_held:0,rx_in:0,tx_out:0,rx_peak:0,tx_peak:0}
+        Self{rx:FrameQueue::with_capacity(cap),tx:FrameQueue::with_capacity(cap*2),capacity:cap,rx_held:0,rx_in:0,tx_out:0,rx_peak:0,tx_peak:0}
     }
     fn capacity(&self)->usize{self.capacity}
     fn set_capacity(&mut self,capacity:usize){
         let cap=capacity.clamp(1,ADAPTER_MAX_BURST);
         self.capacity=cap;
-        if self.rx.capacity()<cap{self.rx.reserve(cap-self.rx.len());}
-        if self.tx.capacity()<cap{self.tx.reserve(cap-self.tx.len());}
+        self.rx.ensure_capacity(cap);
+        self.tx.ensure_capacity(cap*2);
     }
     fn rx_len(&self)->usize{self.rx.len()}
     fn tx_len(&self)->usize{self.tx.len()}
     fn rx_is_full(&self)->bool{self.rx.len()>=self.capacity}
     fn tx_is_full(&self)->bool{self.tx.len()>=self.capacity}
-    fn push_rx(&mut self,frame:Frame)->Result<(),Error>{
+    fn push_rx_bytes(&mut self,bytes:&[u8])->Result<(),Error>{
         if self.rx_is_full(){return Err(Error::Busy);}
-        self.rx.push_back(frame);Ok(())
+        let slot=self.rx.push_slot_mut().ok_or(Error::Busy)?;
+        slot.length=bytes.len();
+        slot.bytes[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
     }
-    fn pop_tx(&mut self)->Option<Frame>{let f=self.tx.pop_front();if f.is_some(){self.tx_out+=1;}f}
+    fn pop_tx(&mut self)->Option<Frame>{
+        let idx=self.tx.pop_index()?;
+        self.tx_out+=1;
+        Some(self.tx.slots[idx])
+    }
     fn has_tx(&self)->bool{!self.tx.is_empty()}
-    fn retain_tx<F:FnMut(&Frame)->bool>(&mut self,f:F){self.tx.retain(f);}
+    fn retain_tx<F:FnMut(&Frame)->bool>(&mut self,mut f:F){
+        let slots=&self.tx.slots;
+        let free=&mut self.tx.free;
+        self.tx.live.retain(|&idx|{
+            if f(&slots[idx as usize]){true}else{free.push(idx);false}
+        });
+    }
     fn clear(&mut self){self.rx.clear();self.tx.clear();}
 }
-struct Receive(Frame);
-struct Transmit<'a>(&'a mut alloc::collections::VecDeque<Frame>,usize);
-impl phy::RxToken for Receive{
-    fn consume<R,F>(self,f:F)->R where F:FnOnce(&[u8])->R{f(&self.0.bytes[..self.0.length])}
+struct Receive<'a>(&'a [u8]);
+struct Transmit<'a>(&'a mut FrameQueue,usize);
+impl phy::RxToken for Receive<'_>{
+    fn consume<R,F>(self,f:F)->R where F:FnOnce(&[u8])->R{f(self.0)}
 }
 impl phy::TxToken for Transmit<'_>{
     fn consume<R,F>(self,length:usize,f:F)->R where F:FnOnce(&mut[u8])->R{
         // Device MTU constrains trusted stack output, before any DMA exposure.
         assert!(length<=MAX_FRAME&&self.0.len()<self.1,"TRANSPORT_TX_CAPACITY");
-        let mut frame=Frame::empty();frame.length=length;let result=f(&mut frame.bytes[..length]);self.0.push_back(frame);result
+        let slot=self.0.push_slot_mut().expect("TRANSPORT_TX_CAPACITY");
+        slot.length=length;
+        f(&mut slot.bytes[..length])
     }
 }
 impl Device for Adapter{
-    type RxToken<'a>=Receive where Self:'a;
+    type RxToken<'a>=Receive<'a> where Self:'a;
     type TxToken<'a>=Transmit<'a> where Self:'a;
-    fn receive(&mut self,_:Instant)->Option<(Receive,Transmit<'_>)>{
+    fn receive(&mut self,_:Instant)->Option<(Receive<'_>,Transmit<'_>)>{
         // A received frame may still be taken while the TX queue is full, up to twice
         // its capacity: its reply is at most an ACK, and refusing it would also hold back
         // the ACKs that free the send window while the link's TX ring is busy.
         self.tx_peak=self.tx_peak.max(self.tx.len());self.rx_peak=self.rx_peak.max(self.rx.len());
         if self.tx.len()>=self.capacity*2{if !self.rx.is_empty(){self.rx_held+=1;}return None;}
-        let frame=self.rx.pop_front()?;self.rx_in+=1;
-        Some((Receive(frame),Transmit(&mut self.tx,self.capacity*2)))
+        let idx=self.rx.pop_index()?;self.rx_in+=1;
+        let slot=&self.rx.slots[idx];
+        Some((Receive(&slot.bytes[..slot.length]),Transmit(&mut self.tx,self.capacity*2)))
     }
     fn transmit(&mut self,_:Instant)->Option<Transmit<'_>>{
         if self.tx.len()>=self.capacity{None}else{Some(Transmit(&mut self.tx,self.capacity))}
@@ -157,7 +217,12 @@ struct Open{tcp:alloc::vec::Vec<SocketHandle>,udp:alloc::vec::Vec<SocketHandle>,
     /// Each TCP flow's listening group (port and the group's own number), so several flows
     /// can wait on one port as its backlog.
     groups:alloc::vec::Vec<Option<(u16,usize)>>,six:Six,cache:alloc::vec::Vec<Cached>,
-    dns_mode:dns_secure::Mode,cache_hits:u64,cache_misses:u64}
+    dns_mode:dns_secure::Mode,cache_hits:u64,cache_misses:u64,
+    /// Non-zero when an ICMPv6 Router Advertisement is queued or just ingested and
+    /// SLAAC may need the IPv4 default route stepped aside during `poll_maintenance`.
+    slaac_ra_seq:u64,
+    /// Currently installed IPv4 default gateway, avoiding redundant route table churn.
+    applied_gateway:Option<Ipv4Address>}
 /// Maximum concurrent in-flight plain DNS questions tracked by `Engine`.
 pub const MAX_DNS_QUERIES:usize=16;
 const DNS_MAX_RESOLVERS:usize=8;
@@ -316,7 +381,7 @@ impl<'a> Engine<'a>{
         self.adapter.set_capacity(self.adapter.capacity().max(ADAPTER_OPEN_BURST));
         let mut iface=Interface::new(config,&mut self.adapter,Instant::from_millis(self.last as i64));
         iface.update_ip_addrs(|ips|{for a in addresses{let _=ips.push(a);}let _=ips.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(link_local(mac.0))),64));});
-        let g=self.network.gateway;iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(g[0],g[1],g[2],g[3])).map_err(|_|Error::Config)?;
+        let g=self.network.gateway;let gw=Ipv4Address::new(g[0],g[1],g[2],g[3]);iface.routes_mut().add_default_ipv4_route(gw).map_err(|_|Error::Config)?;
         let _=iface.join_multicast_group(IpAddress::v4(224,0,0,251));
         let _=iface.join_multicast_group(IpAddress::Ipv6(Ipv6Address::new(0xff02,0,0,0,0,0,0,0xfb)));
         self.iface=iface;
@@ -327,7 +392,8 @@ impl<'a> Engine<'a>{
             // flow's ACK, and the tether took several tries after every restart.
             next_port:OPEN_PORT_BASE+((self.seed^self.seed.rotate_left(29)^self.last)%7000)as u16,next_udp_port:UDP_PORT_BASE,
             queries:alloc::vec::Vec::new(),active_query:None,cached_answer:None,next_dns_id:1,
-            groups:alloc::vec::Vec::new(),six,cache:alloc::vec::Vec::new(),dns_mode:dns_secure::Mode::Plain,cache_hits:0,cache_misses:0});
+            groups:alloc::vec::Vec::new(),six,cache:alloc::vec::Vec::new(),dns_mode:dns_secure::Mode::Plain,cache_hits:0,cache_misses:0,
+            slaac_ra_seq:0,applied_gateway:Some(gw)});
         Ok(())
     }
     /// The global IPv6 address SLAAC gave, if any.
@@ -370,9 +436,19 @@ impl<'a> Engine<'a>{
         open.tcp.push(self.flows.add(flow));open.groups.push(None);
         Ok(open.tcp.len()-1)
     }
-    fn open_poll_dhcp(&mut self){
+    fn apply_ipv4_gateway(&mut self,router:Ipv4Address){
         let Some(open)=self.open.as_mut() else{return};
-        let event=self.flows.get_mut::<dhcpv4::Socket>(open.dhcp).poll();
+        if open.applied_gateway!=Some(router){
+            open.applied_gateway=if self.iface.routes_mut().add_default_ipv4_route(router).is_ok(){Some(router)}else{None};
+        }
+    }
+    fn on_dhcp_deconfigured(&mut self){
+        let Some(open)=self.open.as_mut() else{return};
+        open.lease=None;open.dns_servers=[None;4];open.cache.clear();open.applied_gateway=None;
+    }
+    fn open_poll_dhcp(&mut self){
+        let Some(dhcp)=self.open.as_ref().map(|o|o.dhcp) else{return};
+        let event=self.flows.get_mut::<dhcpv4::Socket>(dhcp).poll();
         match event{
             Some(dhcpv4::Event::Configured(config))=>{
                 let address=config.address.address().octets();
@@ -381,14 +457,16 @@ impl<'a> Engine<'a>{
                 for (dst,src) in dns_servers.iter_mut().zip(config.dns_servers.iter()){*dst=Some(src.octets());}
                 // The lease replaces the IPv4 address; the IPv6 ones stay.
                 self.iface.update_ip_addrs(|ips|{ips.retain(|c|!matches!(c,IpCidr::Ipv4(_)));let _=ips.push(IpCidr::Ipv4(config.address));});
-                if let Some(router)=config.router{let _=self.iface.routes_mut().add_default_ipv4_route(router);}
+                if let Some(router)=config.router{self.apply_ipv4_gateway(router);}
                 self.network.local=address;
                 // Another network may answer names differently.
-                if open.lease.is_some_and(|l|l!=lease){open.cache.clear();}
-                open.dns_servers=dns_servers;
-                open.lease=Some(lease);
+                if let Some(open)=self.open.as_mut(){
+                    if open.lease.is_some_and(|l|l!=lease){open.cache.clear();}
+                    open.dns_servers=dns_servers;
+                    open.lease=Some(lease);
+                }
             }
-            Some(dhcpv4::Event::Deconfigured)=>{open.lease=None;open.dns_servers=[None;4];open.cache.clear();}
+            Some(dhcpv4::Event::Deconfigured)=>{self.on_dhcp_deconfigured();}
             None=>{}
         }
     }
@@ -1028,8 +1106,17 @@ impl<'a> Engine<'a>{
     pub fn submit_frame(&mut self,bytes:&[u8])->Result<(),Error>{
         if self.stopped{return Err(Error::Stopped);}if self.adapter.rx_is_full(){return Err(Error::Busy);}
         if !(14..=MAX_FRAME).contains(&bytes.len()){return Err(Error::Length);}
-        if let Some(open)=self.open.as_mut(){if let Some(advert)=v6config::router_advert(bytes){open.six.advert(advert,self.last);}}
-        let mut frame=Frame::empty();frame.length=bytes.len();frame.bytes[..bytes.len()].copy_from_slice(bytes);self.adapter.push_rx(frame)
+        let is_v6_ra=self.open.is_some()&&bytes.len()>=70&&bytes[12..14]==[0x86,0xdd]&&bytes[14]>>4==6&&bytes[20]==58&&bytes[54]==134;
+        if is_v6_ra{
+            if let Some(open)=self.open.as_mut(){
+                if let Some(advert)=v6config::router_advert(bytes){open.six.advert(advert,self.last);}
+            }
+        }
+        self.adapter.push_rx_bytes(bytes)?;
+        if is_v6_ra{
+            if let Some(open)=self.open.as_mut(){open.slaac_ra_seq=self.adapter.rx_in+self.adapter.rx_len() as u64;}
+        }
+        Ok(())
     }
     /// Submit a burst of up to `frames.len()` Ethernet frames into the bounded RX ring.
     /// Stops on full ring without dropping earlier queued frames and returns the count accepted.
@@ -1044,6 +1131,20 @@ impl<'a> Engine<'a>{
         Ok(accepted)
     }
     pub fn take_frame(&mut self)->Option<Frame>{self.adapter.pop_tx()}
+    /// Borrows the queued TX frame at FIFO offset `index` without copying 1,520 bytes.
+    pub fn peek_tx_frame(&self,index:usize)->Option<&Frame>{self.adapter.tx.peek_at(index)}
+    /// Drops up to `count` oldest queued TX frames after a zero-copy consumer
+    /// (such as batched Wi-Fi TX) has transmitted or rejected them.
+    pub fn consume_tx_frames(&mut self,count:usize)->usize{
+        let mut consumed=0usize;
+        while consumed<count{
+            if self.adapter.tx.pop_index().is_some(){
+                self.adapter.tx_out+=1;
+                consumed+=1;
+            }else{break;}
+        }
+        consumed
+    }
     /// Drain up to `max` queued TX frames into `out` in FIFO order.
     pub fn take_frames(&mut self,out:&mut alloc::vec::Vec<Frame>,max:usize)->usize{
         let mut taken=0usize;
@@ -1147,12 +1248,22 @@ impl<'a> Engine<'a>{
     pub fn advance(&mut self,now:u64){
         if self.stopped{return;}if now<self.last||now>i64::MAX as u64{self.stop(Error::Clock);return;}self.last=now;
         let time=Instant::from_millis(now as i64);
-        if self.open.is_some(){
+        let ra_seq=self.open.as_ref().map_or(0,|o|o.slaac_ra_seq);
+        if ra_seq!=0{
             // smoltcp 0.14's SLAAC adds its IPv6 default route only to a table holding no
-            // route of another family: the IPv4 one steps aside while SLAAC catches up.
+            // route of another family: step the IPv4 route aside only while an RA syncs.
+            let ingested=self.adapter.rx_in>=ra_seq;
             let v4=self.iface.routes_mut().remove_default_ipv4_route();
             self.iface.poll_maintenance(time);
-            if let Some(IpAddress::Ipv4(g))=v4.map(|r|r.via_router){let _=self.iface.routes_mut().add_default_ipv4_route(g);}
+            match v4.map(|r|r.via_router){
+                Some(IpAddress::Ipv4(g))=>{
+                    if self.iface.routes_mut().add_default_ipv4_route(g).is_err(){
+                        if let Some(o)=self.open.as_mut(){o.applied_gateway=None;}
+                    }
+                }
+                _=>{if let Some(o)=self.open.as_mut(){o.applied_gateway=None;}}
+            }
+            if ingested{if let Some(o)=self.open.as_mut(){o.slaac_ra_seq=0;}}
         }else{self.iface.poll_maintenance(time);}
         let burst_limit=self.adapter.capacity();
         for _ in 0..burst_limit{
@@ -1184,7 +1295,10 @@ impl<'a> Engine<'a>{
             if connection.listen((IpAddress::v4(self.network.local[0],self.network.local[1],self.network.local[2],self.network.local[3]),self.network.listen_port)).is_err(){self.stop(Error::Protocol);return;}
         }
         self.open_quiet_timeouts();
-        self.iface.poll_egress(time,&mut self.adapter,&mut self.flows);
+        for _ in 0..burst_limit{
+            if self.adapter.tx_is_full(){break;}
+            if self.iface.poll_egress(time,&mut self.adapter,&mut self.flows)==smoltcp::iface::PollResult::None{break;}
+        }
         if self.open.is_some(){self.loopback_tx();}
         self.forget_unsent_resets(now);
         self.open_poll_dhcp();
@@ -1197,42 +1311,58 @@ impl<'a> Engine<'a>{
     /// directly back into `adapter.rx` instead of sending them out the NIC, and
     /// answers self-ARP requests locally so loopback TCP connects without a NIC.
     fn loopback_tx(&mut self){
+        if self.adapter.tx.is_empty(){return;}
         #[allow(irrefutable_let_patterns)]
         let HardwareAddress::Ethernet(mac)=self.iface.hardware_addr() else{return};
         let local=self.network.local;
-        let n=self.adapter.tx_len();
-        for _ in 0..n{
-            let Some(mut frame)=self.adapter.pop_tx() else{break};
-            let b=&frame.bytes[..frame.length];
-            let is_self_arp=b.len()>=42&&b[12..14]==[8,6]&&b[20..22]==[0,1]&&(b[38..42]==local||b[38]==127);
-            let is_self_v4=b.len()>=34&&b[12..14]==[8,0]&&b[14]>>4==4&&(b[30..34]==local||b[30]==127);
-            // IPv6 to one of our own addresses, and the neighbor solicitation that looks one
-            // up: the solicitation comes back in and fills the neighbor cache with our own
-            // link address. Unanswered, it would hold every later datagram of that socket.
-            let own6=|a:&[u8]|a.len()==16&&(a==Ipv6Address::LOCALHOST.octets()||self.iface.ip_addrs().iter().any(|c|matches!(c,IpCidr::Ipv6(c) if c.address().octets()==a)));
-            let is_v6=b.len()>=54&&b[12..14]==[0x86,0xdd]&&b[14]>>4==6;
-            let is_self_v6=is_v6&&(own6(&b[38..54])||(b.len()>=78&&b[20]==58&&b[54]==135&&own6(&b[62..78])));
-            let is_self_v4=is_self_v4||is_self_v6;
-            if (is_self_arp||is_self_v4)&&self.adapter.rx_is_full(){self.looped[2]+=1;}
-            if !(is_self_arp||is_self_v4){self.looped[3]+=1;}
-            if (is_self_arp||is_self_v4)&&!self.adapter.rx_is_full(){
-                self.looped[if is_self_arp{0}else{1}]+=1;
-                if is_self_arp{
-                    let target_ip:[u8;4]=[b[38],b[39],b[40],b[41]];
-                    frame.bytes[0..6].copy_from_slice(&mac.0);
-                    frame.bytes[6..12].copy_from_slice(&mac.0);
-                    frame.bytes[20..22].copy_from_slice(&[0,2]);
-                    frame.bytes[22..28].copy_from_slice(&mac.0);
-                    frame.bytes[28..32].copy_from_slice(&target_ip);
-                    frame.bytes[32..38].copy_from_slice(&mac.0);
-                    frame.bytes[38..42].copy_from_slice(&local);
-                }else if !is_self_v6||own6(&frame.bytes[38..54]){
-                    frame.bytes[0..6].copy_from_slice(&mac.0);
-                }
-                let _=self.adapter.push_rx(frame);
-            }else{
-                self.adapter.tx.push_back(frame);
+        let ip_addrs=self.iface.ip_addrs();
+        let own6=|a:&[u8]|a.len()==16&&(a==Ipv6Address::LOCALHOST.octets()||ip_addrs.iter().any(|c|matches!(c,IpCidr::Ipv6(c) if c.address().octets()==a)));
+        let mut i=0usize;
+        while i<self.adapter.tx.live.len(){
+            let slot_idx=self.adapter.tx.live[i] as usize;
+            let (is_self_arp,is_self,is_self_v6,v6_dst_own)={
+                let frame=&self.adapter.tx.slots[slot_idx];
+                let b=&frame.bytes[..frame.length];
+                let eth=if b.len()>=14{[b[12],b[13]]}else{[0,0]};
+                let is_self_arp=eth==[8,6]&&b.len()>=42&&b[20..22]==[0,1]&&(b[38..42]==local||b[38]==127);
+                let is_self_v4=eth==[8,0]&&b.len()>=34&&b[14]>>4==4&&(b[30..34]==local||b[30]==127);
+                // IPv6 to one of our own addresses, and the neighbor solicitation that looks one
+                // up: the solicitation comes back in and fills the neighbor cache with our own
+                // link address. Unanswered, it would hold every later datagram of that socket.
+                let is_v6=eth==[0x86,0xdd]&&b.len()>=54&&b[14]>>4==6;
+                let v6_dst_own=is_v6&&own6(&b[38..54]);
+                let is_self_v6=v6_dst_own||(is_v6&&b.len()>=78&&b[20]==58&&b[54]==135&&own6(&b[62..78]));
+                (is_self_arp,is_self_arp||is_self_v4||is_self_v6,is_self_v6,v6_dst_own)
+            };
+            if !is_self{
+                self.looped[3]+=1;
+                i+=1;
+                continue;
             }
+            if self.adapter.rx_is_full(){
+                self.looped[2]+=1;
+                i+=1;
+                continue;
+            }
+            self.looped[if is_self_arp{0}else{1}]+=1;
+            let removed=self.adapter.tx.live.remove(i).unwrap() as usize;
+            let src_len=self.adapter.tx.slots[removed].length;
+            let rx_slot=self.adapter.rx.push_slot_mut().expect("RX_NOT_FULL");
+            rx_slot.length=src_len;
+            rx_slot.bytes[..src_len].copy_from_slice(&self.adapter.tx.slots[removed].bytes[..src_len]);
+            if is_self_arp{
+                let target_ip:[u8;4]=[rx_slot.bytes[38],rx_slot.bytes[39],rx_slot.bytes[40],rx_slot.bytes[41]];
+                rx_slot.bytes[0..6].copy_from_slice(&mac.0);
+                rx_slot.bytes[6..12].copy_from_slice(&mac.0);
+                rx_slot.bytes[20..22].copy_from_slice(&[0,2]);
+                rx_slot.bytes[22..28].copy_from_slice(&mac.0);
+                rx_slot.bytes[28..32].copy_from_slice(&target_ip);
+                rx_slot.bytes[32..38].copy_from_slice(&mac.0);
+                rx_slot.bytes[38..42].copy_from_slice(&local);
+            }else if !is_self_v6||v6_dst_own{
+                rx_slot.bytes[0..6].copy_from_slice(&mac.0);
+            }
+            self.adapter.tx.free.push(removed as u16);
         }
     }
     /// A flow that ended (aborted, or timed out) owes its peer a reset, and smoltcp
@@ -1284,3 +1414,97 @@ impl<'a> Engine<'a>{
 }
 
 #[cfg(test)] mod tests;
+
+#[cfg(test)]
+mod applied_gateway_tests {
+    use super::*;
+    use alloc::boxed::Box;
+    use smoltcp::iface::Route;
+    use smoltcp::wire::Ipv6Cidr;
+
+    fn open_engine() -> Engine<'static> {
+        let mut e = Engine::new(
+            sex_net_config::Config::CONTROLLED,
+            [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            0,
+            0x7365786f735f3736,
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([DnsMetadata::EMPTY])),
+            Box::leak(Box::new([0; DNS_BYTES])),
+            Box::leak(Box::new([DnsMetadata::EMPTY])),
+            Box::leak(Box::new([0; DNS_BYTES])),
+        )
+        .unwrap();
+        e.open_attach(OpenBuffers {
+            dns_rx_meta: Box::leak(Box::new([DnsMetadata::EMPTY; 2])),
+            dns_rx: Box::leak(Box::new([0; 1024])),
+            dns_tx_meta: Box::leak(Box::new([DnsMetadata::EMPTY; 2])),
+            dns_tx: Box::leak(Box::new([0; 1024])),
+        })
+        .unwrap();
+        e
+    }
+
+    #[test]
+    fn applied_gateway_clears_on_route_table_full_and_recovers() {
+        let mut e = open_engine();
+        let gw1 = Ipv4Address::new(10, 0, 2, 2);
+        let gw2 = Ipv4Address::new(192, 168, 1, 1);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw1));
+
+        // Fill route table to ROUTE_CAPACITY (2) with IPv6 routes so IPv4 add fails.
+        e.iface.routes_mut().update(|routes| {
+            routes.clear();
+            let _ = routes.push(Route::new_ipv6_gateway(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)));
+            let _ = routes.push(Route {
+                cidr: IpCidr::Ipv6(Ipv6Cidr::new(Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32)),
+                via_router: IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
+                preferred_until: None,
+                expires_at: None,
+            });
+        });
+
+        // RouteTableFull during DHCP gateway install must clear applied_gateway (not cache stale gw2).
+        e.apply_ipv4_gateway(gw2);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, None);
+        assert!(e.iface.routes().get_default_ipv4_route().is_none());
+
+        // Once room opens, retrying the same gw2 installs it cleanly.
+        e.iface.routes_mut().update(|routes| { routes.pop(); });
+        e.apply_ipv4_gateway(gw2);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw2));
+        assert_eq!(e.iface.routes().get_default_ipv4_route().unwrap().via_router, IpAddress::Ipv4(gw2));
+
+        // If advance() fails to restore IPv4 default route during RA step-aside (e.g. route table full),
+        // applied_gateway must also clear so subsequent DHCP renewals recover.
+        e.iface.routes_mut().update(|routes| {
+            let _ = routes.push(Route::new_ipv6_gateway(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)));
+        });
+        // Simulate step-aside where v4 route is removed and table becomes full (no v4 left):
+        e.iface.routes_mut().remove_default_ipv4_route();
+        e.open.as_mut().unwrap().slaac_ra_seq = 1;
+        e.advance(1);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, None);
+    }
+
+    #[test]
+    fn applied_gateway_clears_on_dhcp_deconfigured_and_allows_reinstall() {
+        let mut e = open_engine();
+        let gw = Ipv4Address::new(10, 0, 2, 2);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw));
+
+        // Simulate DHCP deconfiguration + external route removal.
+        e.on_dhcp_deconfigured();
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, None);
+        e.iface.routes_mut().remove_default_ipv4_route();
+        assert!(e.iface.routes().get_default_ipv4_route().is_none());
+
+        // Re-acquiring the exact same gateway must re-add the route rather than skipping it.
+        e.apply_ipv4_gateway(gw);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw));
+        assert_eq!(e.iface.routes().get_default_ipv4_route().unwrap().via_router, IpAddress::Ipv4(gw));
+    }
+}
