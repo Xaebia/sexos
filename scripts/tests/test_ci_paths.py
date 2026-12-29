@@ -133,8 +133,8 @@ class TestCiPathsScopedPlanner(unittest.TestCase):
         shutil.copyfile(ROOT/'scripts/ci_paths.sh',self.root/'scripts/ci_paths.sh')
         shutil.copyfile(ROOT/'scripts/ci_paths.conf',self.root/'scripts/ci_paths.conf')
         shutil.copyfile(ROOT/'scripts/ci_scoped_gates.py',self.root/'scripts/ci_scoped_gates.py')
-        (self.root/'spec').mkdir()
-        (self.root/'spec/abi_inputs.sha256').write_text(
+        (self.root/'spec/abi_inputs.d').mkdir(parents=True)
+        (self.root/'spec/abi_inputs.d/crates__silkbar-model__src__civil_clock.rs.sha256').write_text(
             '0'*64+'  crates/silkbar-model/src/civil_clock.rs\n',
             encoding='utf-8',
         )

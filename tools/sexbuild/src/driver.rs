@@ -19,7 +19,7 @@ use crate::sha256::sha256_file_hex;
 use crate::std_overlay::prepare_sex_std_source;
 use crate::toml::{parse_str as parse_toml, Table, Value};
 
-/// Exact 95 ABI input files in the exact declaration order of `scripts/entrypoint_build.sh`.
+/// Exact 96 ABI input files in the exact declaration order of `scripts/entrypoint_build.sh`.
 pub const ABI_INPUTS: &[&str] = &[
     "kernel/src/syscalls/mod.rs",
     "kernel/src/interrupts.rs",
@@ -185,6 +185,93 @@ fn validate_silk_de_gates(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const ABI_SHARDS_DIR: &str = "spec/abi_inputs.d";
+
+fn abi_shard_filename(rel_path: &str) -> String {
+    format!("{}.sha256", rel_path.replace('/', "__"))
+}
+
+fn load_abi_pin_shards(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let abi_dir = root.join(ABI_SHARDS_DIR);
+    if !abi_dir.is_dir() {
+        return Err(format!("[FAIL] missing {ABI_SHARDS_DIR}"));
+    }
+    let entries =
+        fs::read_dir(&abi_dir).map_err(|e| format!("[FAIL] read {ABI_SHARDS_DIR}: {e}"))?;
+    let mut shard_paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("[FAIL] read {ABI_SHARDS_DIR} entry: {e}"))?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err(format!(
+                "[FAIL] non-UTF-8 entry in {ABI_SHARDS_DIR}: {name_os:?}"
+            ));
+        };
+        if !name.ends_with(".sha256") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            return Err(format!("[FAIL] non-file shard {ABI_SHARDS_DIR}/{name}"));
+        }
+        shard_paths.push((name.to_string(), path));
+    }
+    if shard_paths.is_empty() {
+        return Err(format!("[FAIL] no *.sha256 shards in {ABI_SHARDS_DIR}"));
+    }
+    shard_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut expected_rows = Vec::with_capacity(shard_paths.len());
+    for (name, path) in shard_paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("[FAIL] read {ABI_SHARDS_DIR}/{name}: {e}"))?;
+        if raw.contains('\r') {
+            return Err(format!(
+                "[FAIL] CR byte in shard {ABI_SHARDS_DIR}/{name}"
+            ));
+        }
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            return Err(format!(
+                "[FAIL] missing trailing newline in shard {ABI_SHARDS_DIR}/{name}"
+            ));
+        }
+        let mut lines = raw.lines();
+        let Some(line) = lines.next() else {
+            return Err(format!("[FAIL] empty shard {ABI_SHARDS_DIR}/{name}"));
+        };
+        if lines.next().is_some() {
+            return Err(format!(
+                "[FAIL] expected exactly 1 line in {ABI_SHARDS_DIR}/{name}"
+            ));
+        }
+        let Some((hash, rel)) = line.split_once("  ") else {
+            return Err(format!(
+                "[FAIL] malformed line in {ABI_SHARDS_DIR}/{name}: {line}"
+            ));
+        };
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || rel.is_empty()
+            || rel.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return Err(format!(
+                "[FAIL] malformed line in {ABI_SHARDS_DIR}/{name}: {line}"
+            ));
+        }
+        let expected_name = abi_shard_filename(rel);
+        if name != expected_name {
+            return Err(format!(
+                "[FAIL] shard name mismatch {ABI_SHARDS_DIR}/{name} (expected {expected_name} for {rel})"
+            ));
+        }
+        expected_rows.push((rel.to_string(), format!("{hash}  {rel}")));
+    }
+    expected_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(expected_rows)
+}
+
 fn verify_abi_inputs_and_freeze(
     root: &Path,
     spec: &Table,
@@ -203,26 +290,7 @@ fn verify_abi_inputs_and_freeze(
         return Err("[FAIL] contract hash mismatch vs spec".to_string());
     }
 
-    let abi_manifest_path = root.join("spec/abi_inputs.sha256");
-    if !abi_manifest_path.is_file() {
-        return Err("[FAIL] missing spec/abi_inputs.sha256".to_string());
-    }
-    let manifest_raw = fs::read_to_string(&abi_manifest_path)
-        .map_err(|e| format!("[FAIL] read spec/abi_inputs.sha256: {e}"))?;
-
-    let mut expected_rows: Vec<(String, String)> = Vec::new();
-    for line in manifest_raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some((hash, rest)) = line.split_once("  ") else {
-            return Err(format!(
-                "[FAIL] malformed line in spec/abi_inputs.sha256: {line}"
-            ));
-        };
-        expected_rows.push((rest.trim().to_string(), format!("{hash}  {}", rest.trim())));
-    }
-    expected_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let expected_rows = load_abi_pin_shards(root)?;
 
     let mut ordered_abi_lines = Vec::with_capacity(ABI_INPUTS.len());
     let mut actual_rows: Vec<(String, String)> = Vec::with_capacity(ABI_INPUTS.len());
@@ -245,7 +313,7 @@ fn verify_abi_inputs_and_freeze(
                 eprintln!("- {e}\n+ {a}");
             }
         }
-        return Err("[FAIL] ABI inputs differ from spec/abi_inputs.sha256 (run scripts/update_abi_hashes.sh if the ABI change is deliberate)".to_string());
+        return Err("[FAIL] ABI inputs differ from spec/abi_inputs.d (run scripts/update_abi_hashes.sh if the ABI change is deliberate)".to_string());
     }
 
     // Freeze `.sexos_snapshot/{contract.snapshot.toml, abi.snapshot.lock}`
@@ -1373,9 +1441,75 @@ mod tests {
         shell.sort_unstable();
         ours.sort_unstable();
         assert_eq!(ours, shell);
+        let mut unique_names = BTreeSet::new();
         for rel in ABI_INPUTS {
             assert!(root.join(rel).is_file(), "ABI input {rel} is not a file");
+            assert!(
+                unique_names.insert(abi_shard_filename(rel)),
+                "ABI shard filename collision for {rel}"
+            );
         }
+        let shards = load_abi_pin_shards(&root).expect("load spec/abi_inputs.d");
+        let mut expected_paths: Vec<&str> = ABI_INPUTS.to_vec();
+        expected_paths.sort_unstable();
+        let actual_paths: Vec<&str> = shards.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(actual_paths, expected_paths);
+        for (rel, line) in &shards {
+            let digest = sha256_file_hex(&root.join(rel)).unwrap();
+            assert_eq!(line, &format!("{digest}  {rel}"));
+        }
+    }
+
+    #[test]
+    fn abi_pin_shard_loader_rejects_malformed_inputs() {
+        let dir = std::env::temp_dir().join(format!("sexbuild-abi-shard-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        let shard_dir = dir.join(ABI_SHARDS_DIR);
+        fs::create_dir_all(&shard_dir).unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        let h = "0".repeat(64);
+        fs::write(shard_dir.join("README.md"), "ignored\n").unwrap();
+        fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs\n")).unwrap();
+        assert_eq!(
+            load_abi_pin_shards(&dir).unwrap(),
+            vec![("a/b.rs".to_string(), format!("{h}  a/b.rs"))]
+        );
+
+        fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/c.rs\n")).unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs\n\n")).unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        fs::write(shard_dir.join("a__b.rs.sha256"), "not-a-hash  a/b.rs\n").unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs\r\n")).unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs")).unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        fs::write(shard_dir.join("a__b.rs.sha256"), "").unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_name = OsStr::from_bytes(b"bad-\xff.sha256");
+            fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs\n")).unwrap();
+            // APFS rejects invalid UTF-8 filenames at creation time; ext4/tmpfs allows them.
+            if fs::write(shard_dir.join(bad_name), format!("{h}  bad.rs\n")).is_ok() {
+                assert!(load_abi_pin_shards(&dir).is_err());
+                let _ = fs::remove_file(shard_dir.join(bad_name));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

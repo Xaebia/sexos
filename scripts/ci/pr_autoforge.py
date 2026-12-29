@@ -501,7 +501,9 @@ def _build_regeneration_hooks(wave_prs: Sequence[PrCandidate], base_ref: str) ->
         all_files.update(pr.conflicting_files)
 
     hooks: list[str] = []
-    if "spec/abi_inputs.sha256" in all_files:
+    if "spec/abi_inputs.sha256" in all_files or any(
+        f.startswith("spec/abi_inputs.d/") for f in all_files
+    ):
         hooks.append("bash scripts/update_abi_hashes.sh")
     if "Cargo.lock" in all_files:
         hooks.append("cargo generate-lockfile --offline")

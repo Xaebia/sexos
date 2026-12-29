@@ -55,7 +55,7 @@ def _init_temp_repo(tmpdir: str) -> pathlib.Path:
     _commit_files(
         repo,
         {
-            "spec/abi_inputs.sha256": "aaaa  crates/sex-pdx/src/lib.rs\n",
+            "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256": "aaaa  crates/sex-pdx/src/lib.rs\n",
             "Cargo.lock": "version = 4\nname = \"base\"\n",
             "scripts/self_wait_pins.d/acpi.py": "PINS = ['a']\n",
             "spec/kernel_budget/base.toml": "budget = 30046\n",
@@ -74,6 +74,7 @@ class TestCompositionAndConstants(unittest.TestCase):
         self.assertIs(af.MECHANICAL_EXACT_FILES, pwp.SOFT_EXACT_FILES)
         self.assertIs(af.MECHANICAL_PREFIXES, pwp.SOFT_PREFIXES)
         for path in (
+            "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256",
             "spec/abi_inputs.sha256",
             "Cargo.lock",
             "scripts/self_wait_pins.d/acpi.py",
@@ -106,13 +107,13 @@ class TestLiveGitMergeTreeClassifier(unittest.TestCase):
             "clean feature",
         )
 
-        # Branch 2: MECHANICAL_ONLY (conflicts on spec/abi_inputs.sha256 + Cargo.lock)
+        # Branch 2: MECHANICAL_ONLY (conflicts on spec/abi_inputs.d/ shard + Cargo.lock)
         _git(cls.repo, "checkout", "main")
         _git(cls.repo, "checkout", "-b", "pr-102-mechanical")
         _commit_files(
             cls.repo,
             {
-                "spec/abi_inputs.sha256": "bbbb  crates/sex-pdx/src/lib.rs\n",
+                "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256": "bbbb  crates/sex-pdx/src/lib.rs\n",
                 "Cargo.lock": "version = 4\nname = \"branch-102\"\n",
                 "apps/demo/src/mech_feature.rs": "pub fn mech() {}\n",
             },
@@ -162,7 +163,7 @@ class TestLiveGitMergeTreeClassifier(unittest.TestCase):
         _commit_files(
             cls.repo,
             {
-                "spec/abi_inputs.sha256": "cccc  crates/sex-pdx/src/lib.rs\n",
+                "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256": "cccc  crates/sex-pdx/src/lib.rs\n",
                 "Cargo.lock": "version = 4\nname = \"main-updated\"\n",
                 "scripts/self_wait_pins.d/acpi.py": "PINS = ['main-pin']\n",
                 "spec/kernel_budget/base.toml": "budget = 30040\n",
@@ -189,10 +190,13 @@ class TestLiveGitMergeTreeClassifier(unittest.TestCase):
         self.assertEqual(res.classification, af.CLASS_MECHANICAL_ONLY)
         self.assertEqual(
             res.mechanical_conflicts,
-            ("Cargo.lock", "spec/abi_inputs.sha256"),
+            ("Cargo.lock", "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256"),
         )
         self.assertEqual(res.code_conflicts, ())
-        self.assertEqual(res.conflicting_files, ("Cargo.lock", "spec/abi_inputs.sha256"))
+        self.assertEqual(
+            res.conflicting_files,
+            ("Cargo.lock", "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256"),
+        )
 
     def test_mechanical_only_pins_and_budgets(self) -> None:
         res = af.classify_conflict("main", "pr-103-budget-pins", repo_root=self.repo)
@@ -297,7 +301,7 @@ class TestDonorFirstTopologicalPacking(unittest.TestCase):
                 "number": 201,
                 "title": "Add +40 kernel feature",
                 "branch_ref": "feat/kernel-consumer",
-                "touched_files": ["kernel/src/feature.rs", "spec/abi_inputs.sha256"],
+                "touched_files": ["kernel/src/feature.rs", "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256"],
                 "kernel_loc_delta": 40,
                 "classification": "CLEAN",
             },
@@ -425,18 +429,19 @@ class TestDonorFirstTopologicalPacking(unittest.TestCase):
         self.assertEqual(plan["budget_deferred"], [])
 
     def test_mechanical_soft_overlap_packs_into_same_wave(self) -> None:
-        """Two PRs overlapping ONLY on spec/abi_inputs.sha256 + Cargo.lock stay in Wave 1."""
+        """Two PRs overlapping ONLY on an ABI pin shard + Cargo.lock stay in Wave 1."""
+        shard = "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256"
         candidates = [
             {
                 "number": 501,
-                "touched_files": ["apps/a/src/lib.rs", "spec/abi_inputs.sha256", "Cargo.lock"],
+                "touched_files": ["apps/a/src/lib.rs", shard, "Cargo.lock"],
                 "kernel_loc_delta": 0,
                 "classification": "MECHANICAL_ONLY",
-                "mechanical_conflicts": ["spec/abi_inputs.sha256", "Cargo.lock"],
+                "mechanical_conflicts": [shard, "Cargo.lock"],
             },
             {
                 "number": 502,
-                "touched_files": ["apps/b/src/lib.rs", "spec/abi_inputs.sha256", "Cargo.lock"],
+                "touched_files": ["apps/b/src/lib.rs", shard, "Cargo.lock"],
                 "kernel_loc_delta": 0,
                 "classification": "MECHANICAL_ONLY",
                 "mechanical_conflicts": ["Cargo.lock"],
@@ -447,24 +452,25 @@ class TestDonorFirstTopologicalPacking(unittest.TestCase):
         self.assertEqual(plan["waves"][0]["prs"], [501, 502])
         self.assertEqual(
             plan["waves"][0]["soft_overlaps"],
-            {"Cargo.lock": [501, 502], "spec/abi_inputs.sha256": [501, 502]},
+            {"Cargo.lock": [501, 502], shard: [501, 502]},
         )
 
     def test_same_wave_clean_clean_mechanical_overlap_resets_step2(self) -> None:
         """Two CLEAN PRs touching the same mechanical file stay in Wave 1, and Step 2
         emits --no-commit + --ours reset for the mechanical file touched in Step 1."""
+        shard = "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256"
         candidates = [
             {
                 "number": 601,
                 "branch_ref": "feat/clean-abi-1",
-                "touched_files": ["apps/a/src/lib.rs", "spec/abi_inputs.sha256"],
+                "touched_files": ["apps/a/src/lib.rs", shard],
                 "kernel_loc_delta": 0,
                 "classification": "CLEAN",
             },
             {
                 "number": 602,
                 "branch_ref": "feat/clean-abi-2",
-                "touched_files": ["apps/b/src/lib.rs", "spec/abi_inputs.sha256", "Cargo.lock"],
+                "touched_files": ["apps/b/src/lib.rs", shard, "Cargo.lock"],
                 "kernel_loc_delta": 0,
                 "classification": "CLEAN",
             },
@@ -480,13 +486,13 @@ class TestDonorFirstTopologicalPacking(unittest.TestCase):
         self.assertEqual(len(st1["merge_commands"]), 1)
         self.assertIn("git merge --no-ff --no-edit feat/clean-abi-1", st1["merge_commands"][0])
 
-        # Step 2 overlaps Step 1 on spec/abi_inputs.sha256 -> --no-commit + --ours reset
+        # Step 2 overlaps Step 1 on the ABI pin shard -> --no-commit + --ours reset
         st2 = w1["steps"][1]
-        self.assertEqual(st2["wave_mechanical_overlaps"], ["spec/abi_inputs.sha256"])
+        self.assertEqual(st2["wave_mechanical_overlaps"], [shard])
         st2_joined = "\n".join(st2["merge_commands"])
         self.assertIn("git merge --no-ff --no-commit feat/clean-abi-2 || true", st2_joined)
-        self.assertIn("git checkout --ours -- spec/abi_inputs.sha256", st2_joined)
-        self.assertIn("git add -- spec/abi_inputs.sha256", st2_joined)
+        self.assertIn(f"git checkout --ours -- {shard}", st2_joined)
+        self.assertIn(f"git add -- {shard}", st2_joined)
         self.assertNotIn("git checkout --ours -- Cargo.lock", st2_joined)
         self.assertIn("git commit --no-edit", st2_joined)
 
@@ -502,10 +508,10 @@ class TestJsonAndManifestValidation(unittest.TestCase):
                     "number": 801,
                     "title": "Kernel donor trim",
                     "branch_ref": "pr/801-donor",
-                    "touched_files": ["kernel/src/old.rs", "spec/abi_inputs.sha256"],
+                    "touched_files": ["kernel/src/old.rs", "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256"],
                     "kernel_loc_delta": -50,
                     "classification": "MECHANICAL_ONLY",
-                    "mechanical_conflicts": ["spec/abi_inputs.sha256"],
+                    "mechanical_conflicts": ["spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256"],
                 },
                 {
                     "number": 802,

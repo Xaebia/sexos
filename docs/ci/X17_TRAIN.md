@@ -51,7 +51,7 @@ second hour (and on demand, with optional base, extra PRs, force):
 2. **Cutoff** = the heads at that moment; order = `train.toml` entries, then PR numbers.
 3. Each series' commits are cherry-picked with `-x`. Commits the base already has (by
    cherry-pick trailer or patch id) are skipped; clashes in regenerated files
-   (`spec/abi_inputs.sha256`) keep the train's copy.
+   (`spec/abi_inputs.d/*.sha256`, plus legacy `spec/abi_inputs.sha256`) keep the train's copy.
 4. A series that does not apply is **dropped and named** with the clashing files. It never
    blocks the train.
 5. Fixups (`bash scripts/update_abi_hashes.sh`) are committed, then `.x17-train.json`
@@ -103,7 +103,7 @@ check over the live link:
   across warm reboots and are always restored from `--baseline-dir` before the next
   PR's check.
 - **Auto-promoted to `FULL_TRAIN` (P3)**: any touch to `kernel/`, `kernel-arm64/`,
-  `limine`, `spec/abi_inputs.sha256`, `crates/sex-pdx/`, `crates/organza/`, bootloader,
+  `limine`, `spec/abi_inputs.d/`, `crates/sex-pdx/`, `crates/organza/`, bootloader,
   firmware, any `Cargo.lock`/`Cargo.toml`/`rust-toolchain*`/`build.rs`/`.cargo/`/`build/`
   dir, `sexos_build_spec.toml`, `servers/sexnet`, non-hot-restartable servers
   (`silkbar`, `sexuvc`, `linen`, `quil`, `sexstore`, `sext`, ...), boot-embedded

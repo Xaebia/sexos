@@ -87,7 +87,7 @@ ANCHOR_FILES: tuple[str, ...] = (
     "Cargo.lock",
     "rust-toolchain.toml",
     "sexos_build_spec.toml",
-    "spec/abi_inputs.sha256",
+    "spec/abi_inputs.d",
     "x86_64-sex.json",
     "x86_64-sex-app.json",
     "x86_64-sex-std.json",
@@ -198,7 +198,7 @@ LOCKFILE_TOOLCHAIN_FALLBACK_PATTERNS: tuple[str, ...] = (
 # Organ-scoped QEMU gate mappings (for userland servers & domain crates)
 # ---------------------------------------------------------------------------
 # Each entry maps `(organ_id, path_patterns, required_scoped_gates)`.
-# Note: Any file pinned in `spec/abi_inputs.sha256` is intercepted by the ABI
+# Note: Any file pinned in `spec/abi_inputs.d/*.sha256` is intercepted by the ABI
 # fallback check BEFORE organ rules are evaluated.
 
 ORGAN_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
@@ -650,8 +650,14 @@ def compute_sexbuild_cache_key(
     """Compute `(cache_key, full_digest_hex, anchor_root_hex, changes_root_hex)`."""
     anchor_entries: list[tuple[str, bytes]] = []
     for rel in ANCHOR_FILES:
-        if (repo_root / rel).is_file():
+        target = repo_root / rel
+        if target.is_file():
             anchor_entries.append((rel, hash_repo_file(repo_root, rel)))
+        elif target.is_dir():
+            for shard in sorted(target.iterdir()):
+                if shard.is_file() and shard.name.endswith(".sha256"):
+                    shard_rel = shard.relative_to(repo_root).as_posix()
+                    anchor_entries.append((shard_rel, hash_repo_file(repo_root, shard_rel)))
     anchor_root = compute_merkle_root(anchor_entries)
 
     change_entries = [(rel, hash_repo_file(repo_root, rel)) for rel in sorted(set(changed_files))]
@@ -671,7 +677,7 @@ def compute_sexbuild_cache_key(
 
 
 # ---------------------------------------------------------------------------
-# Repository metadata loaders (`ci_paths.conf`, `spec/abi_inputs.sha256`, git)
+# Repository metadata loaders (`ci_paths.conf`, `spec/abi_inputs.d`, git)
 # ---------------------------------------------------------------------------
 
 
@@ -706,11 +712,24 @@ def load_ci_paths_conf(conf_path: Path) -> CiPathsConf:
 
 
 def load_abi_input_paths(repo_root: Path) -> frozenset[str]:
-    """Read exact ABI input paths from `spec/abi_inputs.sha256` if present."""
+    """Read exact ABI input paths from `spec/abi_inputs.d/*.sha256` (or legacy `spec/abi_inputs.sha256`)."""
+    paths: set[str] = set()
+    abi_dir = repo_root / "spec/abi_inputs.d"
+    if abi_dir.is_dir():
+        for shard in sorted(abi_dir.iterdir()):
+            if not shard.is_file() or not shard.name.endswith(".sha256"):
+                continue
+            for line in shard.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    paths.add(normalize_path(parts[1]))
+        return frozenset(paths)
     abi_file = repo_root / "spec/abi_inputs.sha256"
     if not abi_file.is_file():
         return frozenset()
-    paths: set[str] = set()
     for line in abi_file.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -859,7 +878,7 @@ def plan_gates(
         # (a) Fail-safe fallback checks (highest precedence!)
         pat = matches_any(path, KERNEL_FALLBACK_PATTERNS)
         if pat is not None:
-            abi_note = " (also pinned in spec/abi_inputs.sha256)" if path in abi_pinned_paths else ""
+            abi_note = " (also pinned in spec/abi_inputs.d)" if path in abi_pinned_paths else ""
             reason = f"matches kernel/boot-critical pattern '{pat}'{abi_note}"
             fallback_reasons.append({"path": path, "category": "kernel", "reason": reason})
             decisions.append(
@@ -876,7 +895,7 @@ def plan_gates(
             continue
 
         if path in abi_pinned_paths:
-            reason = "listed in spec/abi_inputs.sha256 (pinned ABI input)"
+            reason = "listed in spec/abi_inputs.d (pinned ABI input)"
             fallback_reasons.append({"path": path, "category": "abi", "reason": reason})
             decisions.append(
                 PathDecision(
