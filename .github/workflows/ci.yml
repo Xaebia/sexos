@@ -232,7 +232,7 @@ jobs:
     - name: Chastity encrypted vault and Weft UI
       run: bash scripts/chastity_host_gate.sh
     - name: Shields ad and tracker filters (Kaleidoscope, Qupid)
-      run: cargo test --locked -p sex-shields --lib && cargo test --locked --release -p sex-shields --test shields_perf_security
+      run: cargo test --locked --release -p sex-shields
     - name: Browser extensions (manifests, match patterns, CRX/ZIP, declarativeNetRequest)
       run: cargo test --locked -p sex-extensions
     - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
