@@ -144,6 +144,19 @@ class TestLiveGitMergeTreeClassifier(unittest.TestCase):
             "conflicting kernel views edit",
         )
 
+        # Branch 5: kernel-to-crate rename donor (git mv kernel/src/legacy.rs -> crates/legacy/src/lib.rs)
+        _git(cls.repo, "checkout", "main")
+        _git(cls.repo, "checkout", "-b", "pr-105-kernel-move")
+        (cls.repo / "crates" / "legacy" / "src").mkdir(parents=True, exist_ok=True)
+        _git(cls.repo, "mv", "kernel/src/legacy.rs", "crates/legacy/src/lib.rs")
+        _git(cls.repo, "commit", "-m", "move legacy.rs out of kernel into crate")
+
+        # Branch 6: rename/delete conflict against main's edit to kernel/src/views.rs
+        _git(cls.repo, "checkout", "main")
+        _git(cls.repo, "checkout", "-b", "pr-106-rename-delete")
+        _git(cls.repo, "rm", "kernel/src/views.rs")
+        _git(cls.repo, "commit", "-m", "delete views.rs")
+
         # Advance main to create real merge conflicts on singletons + kernel/src/views.rs
         _git(cls.repo, "checkout", "main")
         _commit_files(
@@ -206,6 +219,38 @@ class TestLiveGitMergeTreeClassifier(unittest.TestCase):
             af.classify_conflict("main", "--bad-flag", repo_root=self.repo)
         with self.assertRaises(RuntimeError):
             af.classify_conflict("main", "nonexistent-branch-xyz", repo_root=self.repo)
+
+    def test_empty_diff_branch_equals_base(self) -> None:
+        res = af.classify_conflict("main", "main", repo_root=self.repo)
+        self.assertEqual(res.classification, af.CLASS_CLEAN)
+        self.assertEqual(res.conflicting_files, ())
+        touched, k_delta = af.git_diff_stats("main", "main", repo_root=self.repo)
+        self.assertEqual(touched, ())
+        self.assertEqual(k_delta, 0)
+
+    def test_git_diff_stats_kernel_to_crate_move_counts_negative_donor_loc(self) -> None:
+        """--no-renames preserves both old kernel/src path (-60 LOC) and new crate path."""
+        touched, k_delta = af.git_diff_stats(
+            "main", "pr-105-kernel-move", repo_root=self.repo
+        )
+        self.assertIn("kernel/src/legacy.rs", touched)
+        self.assertIn("crates/legacy/src/lib.rs", touched)
+        self.assertEqual(k_delta, -60)
+
+    def test_rename_delete_conflict_classified_as_code_conflict(self) -> None:
+        res = af.classify_conflict("main", "pr-106-rename-delete", repo_root=self.repo)
+        self.assertEqual(res.classification, af.CLASS_CODE_CONFLICT)
+        self.assertIn("kernel/src/views.rs", res.code_conflicts)
+        self.assertEqual(res.mechanical_conflicts, ())
+
+    def test_discover_local_refs_validates_prefix(self) -> None:
+        with self.assertRaises(ValueError):
+            af.discover_local_refs(self.repo, ref_prefix="--evil-flag")
+        refs = af.discover_local_refs(
+            self.repo, ref_prefix="refs/heads/", base_ref="refs/heads/main"
+        )
+        self.assertIn("refs/heads/refs-pr-101", refs)
+        self.assertNotIn("refs/heads/main", refs)
 
     def test_live_cli_scan_over_local_refs(self) -> None:
         proc = subprocess.run(
@@ -404,6 +449,46 @@ class TestDonorFirstTopologicalPacking(unittest.TestCase):
             plan["waves"][0]["soft_overlaps"],
             {"Cargo.lock": [501, 502], "spec/abi_inputs.sha256": [501, 502]},
         )
+
+    def test_same_wave_clean_clean_mechanical_overlap_resets_step2(self) -> None:
+        """Two CLEAN PRs touching the same mechanical file stay in Wave 1, and Step 2
+        emits --no-commit + --ours reset for the mechanical file touched in Step 1."""
+        candidates = [
+            {
+                "number": 601,
+                "branch_ref": "feat/clean-abi-1",
+                "touched_files": ["apps/a/src/lib.rs", "spec/abi_inputs.sha256"],
+                "kernel_loc_delta": 0,
+                "classification": "CLEAN",
+            },
+            {
+                "number": 602,
+                "branch_ref": "feat/clean-abi-2",
+                "touched_files": ["apps/b/src/lib.rs", "spec/abi_inputs.sha256", "Cargo.lock"],
+                "kernel_loc_delta": 0,
+                "classification": "CLEAN",
+            },
+        ]
+        plan = af.pack_wave(candidates, max_budget_slack=10)
+        self.assertEqual(plan["summary"]["wave_count"], 1)
+        w1 = plan["waves"][0]
+        self.assertEqual(w1["prs"], [601, 602])
+
+        # Step 1 has no prior mechanical overlap -> fast --no-edit merge
+        st1 = w1["steps"][0]
+        self.assertEqual(st1["wave_mechanical_overlaps"], [])
+        self.assertEqual(len(st1["merge_commands"]), 1)
+        self.assertIn("git merge --no-ff --no-edit feat/clean-abi-1", st1["merge_commands"][0])
+
+        # Step 2 overlaps Step 1 on spec/abi_inputs.sha256 -> --no-commit + --ours reset
+        st2 = w1["steps"][1]
+        self.assertEqual(st2["wave_mechanical_overlaps"], ["spec/abi_inputs.sha256"])
+        st2_joined = "\n".join(st2["merge_commands"])
+        self.assertIn("git merge --no-ff --no-commit feat/clean-abi-2 || true", st2_joined)
+        self.assertIn("git checkout --ours -- spec/abi_inputs.sha256", st2_joined)
+        self.assertIn("git add -- spec/abi_inputs.sha256", st2_joined)
+        self.assertNotIn("git checkout --ours -- Cargo.lock", st2_joined)
+        self.assertIn("git commit --no-edit", st2_joined)
 
 
 class TestJsonAndManifestValidation(unittest.TestCase):

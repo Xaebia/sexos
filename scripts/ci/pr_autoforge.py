@@ -297,7 +297,7 @@ def git_diff_stats(
     base = _validate_ref(base_ref, "base_ref")
     branch = _validate_ref(branch_ref, "branch_ref")
     proc = _run_git(
-        ["diff", "--numstat", f"{base}...{branch}", "--"],
+        ["diff", "--numstat", "--no-renames", f"{base}...{branch}", "--"],
         repo_root=repo_root,
         timeout=timeout,
     )
@@ -314,15 +314,6 @@ def git_diff_stats(
         if len(parts) != 3:
             continue
         adds_s, dels_s, raw_path = parts
-        # Handle git rename syntax `a/{old => new}/c` or `old => new`.
-        if " => " in raw_path:
-            if "{" in raw_path and "}" in raw_path:
-                prefix, rest = raw_path.split("{", 1)
-                mid, suffix = rest.split("}", 1)
-                _, new_part = mid.split(" => ", 1)
-                raw_path = f"{prefix}{new_part}{suffix}"
-            else:
-                _, raw_path = raw_path.split(" => ", 1)
         norm, _ = pwp.normalize_repo_path(raw_path)
         if not norm:
             continue
@@ -473,21 +464,29 @@ def _coerce_candidate(item: PrCandidate | dict[str, Any]) -> PrCandidate:
     raise ValueError(f"Expected PrCandidate or dict, got {type(item).__name__}")
 
 
-def _build_merge_commands(pr: PrCandidate) -> list[str]:
+def _build_merge_commands(
+    pr: PrCandidate,
+    *,
+    wave_overlapped_soft: Iterable[str] = (),
+) -> list[str]:
     """Build exact shell-quoted git merge commands for one PR step."""
     ref = pr.effective_branch_ref
     q_ref = shlex.quote(ref)
     label = f"autoforge: integrate PR #{pr.number}" + (f" ({pr.title})" if pr.title else "")
     q_msg = shlex.quote(label)
 
-    if pr.classification == CLASS_CLEAN:
+    overlapped = sorted(set(wave_overlapped_soft))
+    if pr.classification == CLASS_CLEAN and not overlapped:
         return [f"git merge --no-ff --no-edit {q_ref} -m {q_msg}"]
 
-    # MECHANICAL_ONLY: merge without committing, reset conflicted mechanical singletons
-    # to ours so wave regeneration hooks rebuild them cleanly, then commit.
+    # MECHANICAL_ONLY or same-wave soft-file overlap: merge without committing,
+    # reset overlapped/conflicted mechanical singletons to ours so wave
+    # regeneration hooks rebuild them cleanly, then commit.
     cmds = [f"git merge --no-ff --no-commit {q_ref} || true"]
-    mech_paths = list(pr.mechanical_conflicts) or list(pr.mechanical_files)
-    for path in mech_paths:
+    mech_set: set[str] = set(overlapped)
+    if pr.classification == CLASS_MECHANICAL_ONLY:
+        mech_set.update(pr.mechanical_conflicts or pr.mechanical_files)
+    for path in sorted(mech_set):
         cmds.append(f"git checkout --ours -- {shlex.quote(path)}")
         cmds.append(f"git add -- {shlex.quote(path)}")
     cmds.append(f"git commit --no-edit -m {q_msg}")
@@ -649,6 +648,7 @@ def pack_wave(
         steps: list[dict[str, Any]] = []
         merge_sequence: list[str] = []
         seen_hard_check: set[str] = set()
+        seen_wave_soft_files: set[str] = set()
 
         for pr in wave_prs:
             pr_hard = set(pr.hard_files)
@@ -671,7 +671,9 @@ def pack_wave(
                     f"({step_cum} > {max_budget_slack})"
                 )
 
-            cmds = _build_merge_commands(pr)
+            wave_overlapped_soft = sorted(set(pr.mechanical_files) & seen_wave_soft_files)
+            cmds = _build_merge_commands(pr, wave_overlapped_soft=wave_overlapped_soft)
+            seen_wave_soft_files.update(pr.mechanical_files)
             merge_sequence.extend(cmds)
             steps.append(
                 {
@@ -690,6 +692,7 @@ def pack_wave(
                     "hard_files": list(pr.hard_files),
                     "mechanical_files": list(pr.mechanical_files),
                     "mechanical_conflicts": list(pr.mechanical_conflicts),
+                    "wave_mechanical_overlaps": wave_overlapped_soft,
                     "merge_commands": cmds,
                 }
             )
@@ -791,10 +794,13 @@ def discover_local_refs(
     timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> list[str]:
     """List local git refs matching `ref_prefix` (or default PR ref prefixes)."""
-    prefixes = [ref_prefix] if ref_prefix else ["refs/pull/", "refs/remotes/origin/pr/"]
+    if ref_prefix is not None:
+        prefixes = [_validate_ref(ref_prefix, "ref_prefix")]
+    else:
+        prefixes = ["refs/pull/", "refs/remotes/origin/pr/"]
     for prefix in prefixes:
         proc = _run_git(
-            ["for-each-ref", "--format=%(refname)", prefix],
+            ["for-each-ref", "--format=%(refname)", "--", prefix],
             repo_root=repo_root,
             timeout=timeout,
         )
