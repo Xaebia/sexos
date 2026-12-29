@@ -4,9 +4,9 @@
 use sex_agent::soma_router::{
     AgentRunSpec, BurstClass, DvfsPhase, HardwareBudget, JepaDomain, KvBudgetError, KvFormat,
     KvGeometry, Outcome, RouteReason, RouteTier, SomaAgentRouter, SomaRouterConfig,
-    DEFAULT_MAX_DEVICE_TEMP_C, GIB, MIB, VERIFY_AUDIO_ECHOGRAM, VERIFY_AUDIO_PHASE_PLV,
-    VERIFY_COMPILER_OR_KANI, VERIFY_NONE, VERIFY_PKU_BOUNDS, VERIFY_RAY_ENERGY_CONSERVED,
-    VERIFY_SCHED_DEADLINE,
+    DEFAULT_MAX_DEVICE_TEMP_C, GIB, MIB, VERIFY_ALL_KNOWN, VERIFY_AUDIO_ECHOGRAM,
+    VERIFY_AUDIO_PHASE_PLV, VERIFY_COMPILER_OR_KANI, VERIFY_NONE, VERIFY_PKU_BOUNDS,
+    VERIFY_RAY_ENERGY_CONSERVED, VERIFY_SCHED_DEADLINE,
 };
 
 fn default_8gb_router() -> SomaAgentRouter {
@@ -299,6 +299,7 @@ fn dvfs_phase_burst_class_and_abi_constant_parity() {
     assert_eq!(VERIFY_RAY_ENERGY_CONSERVED, 1 << 3);
     assert_eq!(VERIFY_SCHED_DEADLINE, 1 << 4);
     assert_eq!(VERIFY_PKU_BOUNDS, 1 << 5);
+    assert_eq!(VERIFY_ALL_KNOWN, 0x3F);
 }
 
 #[test]
@@ -344,6 +345,40 @@ fn extra_verifier_flags_preserved_without_spurious_compiler_bit() {
             .with_verifier_flags(VERIFY_COMPILER_OR_KANI),
     );
     assert_eq!(d_explicit.verifier_flags, VERIFY_COMPILER_OR_KANI);
+
+    // Undefined verifier flag bits above VERIFY_ALL_KNOWN (0x3F) are masked and fail closed.
+    let d_unknown_only = router.route(
+        &AgentRunSpec::new(&["ops"], 64, false, false)
+            .with_domain(JepaDomain::OsKernel)
+            .with_surprise_q16(0)
+            .with_verifier_flags(1 << 6),
+    );
+    assert_eq!(d_unknown_only.tier, RouteTier::VerifiedLocal);
+    assert_eq!(d_unknown_only.reason, RouteReason::DomainVerifierRequired);
+    assert_eq!(d_unknown_only.verifier_flags, VERIFY_COMPILER_OR_KANI);
+    assert_eq!(d_unknown_only.verifier_flags & !VERIFY_ALL_KNOWN, 0);
+
+    let d_mixed = router.route(
+        &AgentRunSpec::new(&["pms"], 64, false, false)
+            .with_domain(JepaDomain::AudioPms)
+            .with_surprise_q16(0)
+            .with_verifier_flags(VERIFY_AUDIO_ECHOGRAM | 0xFF00),
+    );
+    assert_eq!(d_mixed.tier, RouteTier::VerifiedLocal);
+    assert_eq!(d_mixed.reason, RouteReason::DomainVerifierRequired);
+    assert_eq!(
+        d_mixed.verifier_flags,
+        VERIFY_AUDIO_ECHOGRAM | VERIFY_COMPILER_OR_KANI
+    );
+    assert_eq!(d_mixed.verifier_flags & !VERIFY_ALL_KNOWN, 0);
+
+    // Code repair with undefined high bits also strips bits above VERIFY_ALL_KNOWN.
+    let d_repair_hi = router.route(
+        &AgentRunSpec::new(&["rust"], 64, true, false).with_verifier_flags(0xFFC0),
+    );
+    assert_eq!(d_repair_hi.tier, RouteTier::VerifiedLocal);
+    assert_eq!(d_repair_hi.reason, RouteReason::CodeRepair);
+    assert_eq!(d_repair_hi.verifier_flags, VERIFY_COMPILER_OR_KANI);
 }
 
 #[test]

@@ -62,9 +62,17 @@ pub struct CoalescedRead {
 /// Sort requested `(offset_bytes, len_bytes, expert_id)` blocks and coalesce adjacent
 /// or near-adjacent ranges (gap `<= max_gap_bytes`) into 4 KiB-aligned sequential reads.
 ///
-/// Zero-length requests are ignored. Ranges that cannot form a non-empty 4 KiB-aligned
-/// extent within `0..=u64::MAX` (for example starting in the final partial page below
-/// `u64::MAX`) are clamped down to `align_down_4k(u64::MAX)` and skipped if empty.
+/// # Caller invariant
+/// Valid extents must not enter or span the final partial page
+/// `0xFFFF_FFFF_FFFF_F000..=u64::MAX` (`align_down_4k(u64::MAX)..=u64::MAX`), because no
+/// larger 4 KiB-aligned end offset is representable in `u64`.
+///
+/// Zero-length requests are ignored. If a caller nevertheless supplies a range whose end
+/// exceeds `align_down_4k(u64::MAX)` (or overflows `u64`), the end is saturatingly
+/// clamped down to `0xFFFF_FFFF_FFFF_F000` (dropping any tail bytes in the final partial
+/// page, or skipping the request entirely if `align_down_4k(offset_bytes)` is already
+/// `0xFFFF_FFFF_FFFF_F000`).
+///
 /// Every emitted [`CoalescedRead`] satisfies:
 /// - `offset_bytes % PAGE_BYTES == 0`
 /// - `len_bytes % PAGE_BYTES == 0`
@@ -80,8 +88,9 @@ pub fn plan_coalesced_reads(
             continue;
         }
         let start = align_down_4k(req.offset_bytes);
-        // If align_up_4k saturates at u64::MAX (not 4 KiB-aligned), align down to the
-        // highest representable 4 KiB boundary so emitted len_bytes stays page-aligned.
+        // Caller invariant: extents must not span 0xFFFF_FFFF_FFFF_F000..=u64::MAX.
+        // If one does, saturating align_up_4k hits u64::MAX and align_down_4k clamps
+        // end to 0xFFFF_FFFF_FFFF_F000 so emitted len_bytes remains 4 KiB-aligned.
         let end = align_down_4k(align_up_4k(req.offset_bytes.saturating_add(req.len_bytes)));
         if end > start {
             normalized.push((start, end, req.expert_id));
@@ -447,6 +456,12 @@ impl TinyLfuExpertCache {
 
     /// Admit `(layer, expert_id)` into the cache, applying TinyLFU frequency filtering
     /// against the victim when full.
+    ///
+    /// # Caller requirement
+    /// Call [`Self::access`] **before** `admit` for each request/miss. `admit` does not
+    /// increment the internal Count-Min Sketch, so calling it without a prior
+    /// [`Self::access`] compares the candidate with a stale (typically `0`) frequency
+    /// estimate and can cause premature rejection or eviction.
     pub fn admit(&mut self, layer: u16, expert_id: u32) -> AdmitResult {
         if self.capacity == 0 {
             return AdmitResult {

@@ -15,6 +15,13 @@ pub const VERIFY_AUDIO_PHASE_PLV: u16 = 1 << 2;
 pub const VERIFY_RAY_ENERGY_CONSERVED: u16 = 1 << 3;
 pub const VERIFY_SCHED_DEADLINE: u16 = 1 << 4;
 pub const VERIFY_PKU_BOUNDS: u16 = 1 << 5;
+/// Bitmask covering all defined `sex-soma-abi::VERIFY_*` verifier flags (`0x3F`).
+pub const VERIFY_ALL_KNOWN: u16 = VERIFY_COMPILER_OR_KANI
+    | VERIFY_AUDIO_ECHOGRAM
+    | VERIFY_AUDIO_PHASE_PLV
+    | VERIFY_RAY_ENERGY_CONSERVED
+    | VERIFY_SCHED_DEADLINE
+    | VERIFY_PKU_BOUNDS;
 
 /// Exact header size in bytes of a serialized `Fast-TurboQuant` vector
 /// (`k_scale: f32` + `r_scale: f32`).
@@ -166,6 +173,9 @@ pub const fn estimate_rolling_memor_tokens(
 
 /// Recommend [`KvMemoryStrategy`] from the `WB-M1` Gate 2 crossover physics:
 /// - `seq_len < 16K` -> [`KvMemoryStrategy::PerLayerTurboKv`] (never pay miss re-projection tax).
+/// - `layers == 0 || d_model == 0` (or [`KvBudgetError::InvalidGeometry`]) -> conservative
+///   fallback [`KvMemoryStrategy::PerLayerTurboKv`] (never enables rolling re-projection
+///   without valid model geometry).
 /// - `seq_len >= 16K` and per-layer `TQ3` fits `vram_bytes` -> [`KvMemoryStrategy::PerLayerTurboKv`].
 /// - `seq_len >= 16K` and per-layer `TQ3` exceeds `vram_bytes` (or overflows) ->
 ///   [`KvMemoryStrategy::RollingMemorMoba`].
@@ -499,8 +509,10 @@ impl HardwareBudget {
 pub enum RouteTier {
     /// Low surprise and no mandatory verifier: fast local Zebra spine.
     FastLocal,
-    /// Code/repair, mandatory deterministic check, or high surprise:
-    /// Zebra spine + mandatory `VERIFY_COMPILER_OR_KANI` gate.
+    /// Code/repair, mandatory deterministic check, high surprise, or domain verifier:
+    /// Zebra spine + mandatory verifier gate (`VERIFY_COMPILER_OR_KANI` for code,
+    /// deterministic verify, `CodeAst`, high surprise, or undefined verifier bits;
+    /// known domain-only bits within [`VERIFY_ALL_KNOWN`] are preserved verbatim).
     VerifiedLocal,
     /// Local KV budget exceeded (even with `Fast-TurboQuant`) or repeated local failures.
     EscalateProvider,
@@ -736,9 +748,17 @@ impl SomaAgentRouter {
 
     /// Classifies an incoming agent run into `FastLocal`, `VerifiedLocal`, or
     /// `EscalateProvider`, guaranteeing:
-    /// - Code repair, mandatory deterministic verify, `CodeAst`, extra verifier bits,
-    ///   and high surprise NEVER take `FastLocal`.
-    /// - Any `VerifiedLocal` verdict carries `VERIFY_COMPILER_OR_KANI`.
+    /// - Code repair, mandatory deterministic verify, `CodeAst`, extra verifier bits
+    ///   (including any undefined bits above [`VERIFY_ALL_KNOWN`]), and high surprise
+    ///   NEVER take `FastLocal`.
+    /// - Code repair, mandatory deterministic verify, `CodeAst`, high surprise, and
+    ///   undefined verifier bits above [`VERIFY_ALL_KNOWN`] always carry
+    ///   `VERIFY_COMPILER_OR_KANI`; known domain-only `extra_verifier_flags` within
+    ///   [`VERIFY_ALL_KNOWN`] are preserved verbatim without forcing
+    ///   `VERIFY_COMPILER_OR_KANI`.
+    /// - Undefined verifier flag bits above [`VERIFY_ALL_KNOWN`] (`0x3F`) are masked out
+    ///   of `RouteDecision::verifier_flags` (never propagated) and fail closed to
+    ///   `VerifiedLocal` with `VERIFY_COMPILER_OR_KANI`.
     /// - Overflow or KV budget exhaustion always escalates cleanly instead of wrapping.
     /// - Repeated local failures auto-escalate until a verified `Outcome::Complete`.
     pub fn route(&self, spec: &AgentRunSpec<'_>) -> RouteDecision {
@@ -944,40 +964,46 @@ impl SomaAgentRouter {
     }
 
     fn classify_verification(&self, spec: &AgentRunSpec<'_>) -> (bool, RouteReason, u16) {
+        let known_extra = spec.extra_verifier_flags & VERIFY_ALL_KNOWN;
+        let has_unknown_extra = (spec.extra_verifier_flags & !VERIFY_ALL_KNOWN) != 0;
         if spec.is_code_repair {
             return (
                 true,
                 RouteReason::CodeRepair,
-                spec.extra_verifier_flags | VERIFY_COMPILER_OR_KANI,
+                known_extra | VERIFY_COMPILER_OR_KANI,
             );
         }
         if spec.requires_deterministic_verify {
             return (
                 true,
                 RouteReason::DeterministicVerifyRequired,
-                spec.extra_verifier_flags | VERIFY_COMPILER_OR_KANI,
+                known_extra | VERIFY_COMPILER_OR_KANI,
             );
         }
         if spec.domain == JepaDomain::CodeAst {
             return (
                 true,
                 RouteReason::DomainVerifierRequired,
-                spec.extra_verifier_flags | VERIFY_COMPILER_OR_KANI,
+                known_extra | VERIFY_COMPILER_OR_KANI,
             );
         }
         if spec.surprise_q16 >= self.config.high_surprise_q16 {
             return (
                 true,
                 RouteReason::HighSurprise,
-                spec.extra_verifier_flags | VERIFY_COMPILER_OR_KANI,
+                known_extra | VERIFY_COMPILER_OR_KANI,
             );
         }
-        if spec.extra_verifier_flags != VERIFY_NONE {
+        if has_unknown_extra {
+            // Mask undefined bits above VERIFY_ALL_KNOWN (0x3F) and fail closed.
             return (
                 true,
                 RouteReason::DomainVerifierRequired,
-                spec.extra_verifier_flags,
+                known_extra | VERIFY_COMPILER_OR_KANI,
             );
+        }
+        if known_extra != VERIFY_NONE {
+            return (true, RouteReason::DomainVerifierRequired, known_extra);
         }
         (false, RouteReason::LowSurpriseLocal, VERIFY_NONE)
     }
@@ -1055,6 +1081,7 @@ const _: () = assert!(VERIFY_AUDIO_PHASE_PLV == 1 << 2);
 const _: () = assert!(VERIFY_RAY_ENERGY_CONSERVED == 1 << 3);
 const _: () = assert!(VERIFY_SCHED_DEADLINE == 1 << 4);
 const _: () = assert!(VERIFY_PKU_BOUNDS == 1 << 5);
+const _: () = assert!(VERIFY_ALL_KNOWN == 0x3F);
 
 const _: () = assert!(JepaDomain::Unknown as u16 == 0);
 const _: () = assert!(JepaDomain::OsKernel as u16 == 1);
@@ -1175,6 +1202,19 @@ mod rolling_memor_tests {
         assert_eq!(
             recommend_kv_strategy(u64::MAX, 64, 5_120, 8 * GIB),
             KvMemoryStrategy::RollingMemorMoba
+        );
+        // Zero geometry falls back conservatively to PerLayerTurboKv even above 16K.
+        assert_eq!(
+            recommend_kv_strategy(65_536, 0, 5_120, 1 * MIB),
+            KvMemoryStrategy::PerLayerTurboKv
+        );
+        assert_eq!(
+            recommend_kv_strategy(65_536, 64, 0, 1 * MIB),
+            KvMemoryStrategy::PerLayerTurboKv
+        );
+        assert_eq!(
+            recommend_kv_strategy(65_536, 0, 0, 0),
+            KvMemoryStrategy::PerLayerTurboKv
         );
     }
 }
