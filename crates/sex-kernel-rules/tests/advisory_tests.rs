@@ -4,9 +4,9 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use sex_kernel_rules::advisory::{
-    AdvisoryMode, AdvisorySlot, AdvisorySwitch, CoreAdvisoryState, FallbackReason,
-    ADVISORY_SLOT_BYTES, DEFAULT_MAX_PREFETCH_PAGES, DEFAULT_MAX_SPP, DEFAULT_MIN_CONFIDENCE_Q16,
-    MAX_ADVISORY_STREAK, MAX_BURST_CLASS, MAX_DVFS_PHASE,
+    AdvisoryMode, AdvisoryPolicySlot, AdvisorySlot, AdvisorySwitch, BurstClass, CoreAdvisoryState,
+    DvfsPhase, FallbackReason, ADVISORY_SLOT_BYTES, DEFAULT_MAX_PREFETCH_PAGES, DEFAULT_MAX_SPP,
+    DEFAULT_MIN_CONFIDENCE_Q16, MAX_ADVISORY_STREAK, MAX_BURST_CLASS, MAX_DVFS_PHASE,
 };
 
 fn make_valid_slot(epoch: u64, core_hint: u16) -> AdvisorySlot {
@@ -47,7 +47,18 @@ fn soma_abi_reference_checksum(s: &AdvisorySlot) -> u32 {
 fn slot_layout_matches_soma_abi() {
     assert_eq!(ADVISORY_SLOT_BYTES, 64);
     assert_eq!(size_of::<AdvisorySlot>(), 64);
+    assert_eq!(size_of::<AdvisoryPolicySlot>(), 64);
     assert_eq!(align_of::<AdvisorySlot>(), 64);
+    assert_eq!(align_of::<AdvisoryPolicySlot>(), 64);
+    assert_eq!(BurstClass::Unknown as u8, 0);
+    assert_eq!(BurstClass::Interactive as u8, 1);
+    assert_eq!(BurstClass::SteadyStream as u8, 2);
+    assert_eq!(BurstClass::BatchCompute as u8, 3);
+    assert_eq!(BurstClass::RealTimeMedia as u8, MAX_BURST_CLASS);
+    assert_eq!(DvfsPhase::Idle as u8, 0);
+    assert_eq!(DvfsPhase::Decode as u8, 1);
+    assert_eq!(DvfsPhase::Prefill as u8, 2);
+    assert_eq!(DvfsPhase::Burst as u8, MAX_DVFS_PHASE);
     assert_eq!(offset_of!(AdvisorySlot, epoch), 0);
     assert_eq!(offset_of!(AdvisorySlot, prefetch_lba), 8);
     assert_eq!(offset_of!(AdvisorySlot, core_hint), 16);
@@ -118,7 +129,20 @@ fn validate_slot_covers_all_fallback_reasons_and_u64_max() {
     assert_eq!(valid.validate_defaults(108, 8), Ok(1));
     assert_eq!(valid.validate_defaults(109, 8), Err(FallbackReason::StaleEpoch));
     assert_eq!(valid.validate_defaults(99, 8), Err(FallbackReason::FutureEpoch));
-    assert_eq!(AdvisorySlot::disabled().validate_defaults(100, 8), Err(FallbackReason::Disabled));
+    assert_eq!(
+        AdvisorySlot::disabled().validate_defaults(100, 8),
+        Err(FallbackReason::ChecksumMismatch)
+    );
+    assert_eq!(
+        AdvisorySlot::disabled().seal().validate_defaults(100, 8),
+        Err(FallbackReason::Disabled)
+    );
+    let mut corrupt_disabled = AdvisorySlot::disabled().seal();
+    corrupt_disabled.checksum ^= 1;
+    assert_eq!(
+        corrupt_disabled.validate_defaults(100, 8),
+        Err(FallbackReason::ChecksumMismatch)
+    );
 
     let mut bad_ck = valid;
     bad_ck.checksum ^= 0x0001_0000;

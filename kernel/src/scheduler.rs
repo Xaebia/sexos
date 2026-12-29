@@ -282,7 +282,7 @@ const _: () = assert!(advisory::MAX_ADVISORY_STREAK == URGENT_STREAK);
 /// Default-`Off` runtime kill-switch for optional Soma advisory scheduling hints.
 /// Strictly zero-AI, zero-float, zero-alloc, zero-SSE; when `Off`, `tick()` and
 /// `take_queued()` execute the unchanged baseline path after one `Acquire` load.
-pub static SCHED_ADVISORY_SWITCH: advisory::AdvisorySwitch = advisory::AdvisorySwitch::off();
+static SCHED_ADVISORY_SWITCH: advisory::AdvisorySwitch = advisory::AdvisorySwitch::off();
 struct SchedAdvisoryGlobal {
     slot: advisory::AdvisorySlot,
     consecutive_regressions: u32,
@@ -294,19 +294,35 @@ static SCHED_ADVISORY_GLOBAL: spin::Mutex<SchedAdvisoryGlobal> = spin::Mutex::ne
     kill_tripped: false,
 });
 
+/// Read the current tri-state advisory mode.
+pub fn advisory_mode() -> advisory::AdvisoryMode { SCHED_ADVISORY_SWITCH.mode() }
+
+/// Update the advisory mode; refuses `On` while `kill_tripped` is latched.
+pub fn set_advisory_mode(mode: advisory::AdvisoryMode) -> bool {
+    let mut st = SCHED_ADVISORY_GLOBAL.lock();
+    if mode == advisory::AdvisoryMode::On && st.kill_tripped { return false; }
+    SCHED_ADVISORY_SWITCH.set_mode(mode);
+    true
+}
+
+/// Clear a latched advisory kill flag and regression counter (mode stays unchanged).
+pub fn reset_advisory_kill() {
+    let mut st = SCHED_ADVISORY_GLOBAL.lock();
+    st.consecutive_regressions = 0;
+    st.kill_tripped = false;
+}
+
 /// Update the shared advisory policy slot consumed by `Shadow`/`On` scheduler hooks.
 pub fn set_advisory_slot(slot: advisory::AdvisorySlot) {
     SCHED_ADVISORY_GLOBAL.lock().slot = slot;
 }
 
 /// Record a paired advisory outcome (`stock_ns`, `soma_ns`, `violation`).
-/// In `On` mode, any safety violation or `MAX_CONSECUTIVE_REGRESSIONS` latches kill and reverts to `Off`.
+/// Strictly gated on `On` mode so `Shadow` cannot poison `kill_tripped`.
 pub fn record_advisory_outcome(stock_ns: i64, soma_ns: i64, violation: bool) {
     let mut st = SCHED_ADVISORY_GLOBAL.lock();
-    let mut kill = st.kill_tripped;
-    if violation && SCHED_ADVISORY_SWITCH.is_on() {
-        kill = true;
-    }
+    if !SCHED_ADVISORY_SWITCH.is_on() { return; }
+    let mut kill = violation || st.kill_tripped;
     if soma_ns > stock_ns {
         st.consecutive_regressions = st.consecutive_regressions.saturating_add(1);
         if st.consecutive_regressions >= advisory::MAX_CONSECUTIVE_REGRESSIONS { kill = true; }
@@ -629,7 +645,14 @@ impl Scheduler {
             let t = self.runqueue.steal();
             if t.is_null() { self.stealable.steal() } else { t }
         };
-        if t.is_null() { (self.urgent.steal(), false) } else { self.kept.store(0, R); (t, false) }
+        if t.is_null() {
+            (self.urgent.steal(), false)
+        } else {
+            self.kept.store(0, R);
+            self.urgent_streak.store(0, R);
+            self.advisory_streak.store(0, R);
+            (t, false)
+        }
     }
 
     fn take_handoff(&self) -> *mut Task {

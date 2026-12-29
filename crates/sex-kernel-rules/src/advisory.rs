@@ -24,10 +24,31 @@ pub const DEFAULT_MAX_PREFETCH_PAGES: u16 = 64;
 pub const DEFAULT_MAX_SPP: u16 = 16;
 /// Consecutive regressions (`soma_ns > stock_ns`) that auto-kill `On` mode to `Off`.
 pub const MAX_CONSECUTIVE_REGRESSIONS: u32 = 5;
+/// Task burst class hint matching `sex_soma_abi::BurstClass` discriminants.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstClass {
+    Unknown = 0,
+    Interactive = 1,
+    SteadyStream = 2,
+    BatchCompute = 3,
+    RealTimeMedia = 4,
+}
+
+/// Power/DVFS phase hint matching `sex_soma_abi::DvfsPhase` discriminants.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DvfsPhase {
+    Idle = 0,
+    Decode = 1,
+    Prefill = 2,
+    Burst = 3,
+}
+
 /// Upper valid discriminant matching `sex_soma_abi::BurstClass::RealTimeMedia`.
-pub const MAX_BURST_CLASS: u8 = 4;
+pub const MAX_BURST_CLASS: u8 = BurstClass::RealTimeMedia as u8;
 /// Upper valid discriminant matching `sex_soma_abi::DvfsPhase::Burst`.
-pub const MAX_DVFS_PHASE: u8 = 3;
+pub const MAX_DVFS_PHASE: u8 = DvfsPhase::Burst as u8;
 
 /// Runtime tri-state kill-switch mode (`0`=Off, `1`=Shadow, `2`=On).
 /// Unknown byte values always fail closed to [`AdvisoryMode::Off`].
@@ -155,6 +176,9 @@ pub struct AdvisorySlot {
     pub reserved: [u8; 28],
 }
 
+/// ABI-name alias matching `sex_soma_abi::AdvisoryPolicySlot`.
+pub type AdvisoryPolicySlot = AdvisorySlot;
+
 const _: () = assert!(size_of::<AdvisorySlot>() == ADVISORY_SLOT_BYTES);
 const _: () = assert!(align_of::<AdvisorySlot>() == ADVISORY_SLOT_BYTES);
 const _: () = assert!(offset_of!(AdvisorySlot, epoch) == 0);
@@ -223,11 +247,11 @@ impl AdvisorySlot {
         max_prefetch_pages: u16,
         max_spp: u16,
     ) -> Result<u16, FallbackReason> {
-        if self.max_staleness == 0 {
-            return Err(FallbackReason::Disabled);
-        }
         if self.checksum != self.compute_checksum() {
             return Err(FallbackReason::ChecksumMismatch);
+        }
+        if self.max_staleness == 0 {
+            return Err(FallbackReason::Disabled);
         }
         if self.epoch > current_epoch {
             return Err(FallbackReason::FutureEpoch);
