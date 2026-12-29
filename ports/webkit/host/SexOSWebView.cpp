@@ -411,12 +411,16 @@ size_t sexos_web_view_url(const sexos_web_view* view, char* out, size_t capacity
     return copyOut(url, out, capacity);
 }
 
-int sexos_web_view_paint(sexos_web_view* view, uint8_t* pixels, int width, int height, int stride)
+int sexos_web_view_paint_rect(sexos_web_view* view, uint8_t* pixels, int width, int height, int stride, int dx, int dy, int dw, int dh)
 {
     RefPtr frame = mainFrame(view);
     RefPtr frameView = frame ? frame->view() : nullptr;
-    if (!frameView || width <= 0 || height <= 0)
+    if (!frameView || !pixels || width <= 0 || height <= 0)
         return 0;
+
+    IntRect dirty = intersection(IntRect(dx, dy, dw, dh), IntRect(0, 0, width, height));
+    if (dirty.isEmpty())
+        return 1;
 
     view->page->isolatedUpdateRendering();
     frameView->updateLayoutAndStyleIfNeededRecursive();
@@ -426,14 +430,21 @@ int sexos_web_view_paint(sexos_web_view* view, uint8_t* pixels, int width, int h
         return 0;
     {
         GraphicsContextCairo context(surface.get());
-        IntRect visible(0, 0, width, height);
-        context.fillRect(visible, Color::white);
-        frameView->paint(context, visible);
+        context.save();
+        context.clip(dirty);
+        context.fillRect(dirty, Color::white);
+        frameView->paint(context, dirty);
         if (view->popup)
             view->popup->paint(context);
+        context.restore();
     }
     cairo_surface_flush(surface.get());
     return 1;
+}
+
+int sexos_web_view_paint(sexos_web_view* view, uint8_t* pixels, int width, int height, int stride)
+{
+    return sexos_web_view_paint_rect(view, pixels, width, height, stride, 0, 0, width, height);
 }
 
 // ---- input ----------------------------------------------------------------------------
@@ -539,6 +550,36 @@ void sexos_web_view_set_focused(sexos_web_view* view, int focused)
 {
     if (!view || !view->page)
         return;
+    auto state = view->page->activityState();
+    auto next = state;
+    if (focused) {
+        next.add(ActivityState::WindowIsActive);
+        next.add(ActivityState::IsFocused);
+    } else {
+        next.remove(ActivityState::WindowIsActive);
+        next.remove(ActivityState::IsFocused);
+    }
+    if (next != state)
+        view->page->setActivityState(next);
     view->page->focusController().setActive(focused);
     view->page->focusController().setFocused(focused);
+}
+
+void sexos_web_view_set_visible(sexos_web_view* view, int visible)
+{
+    if (!view || !view->page)
+        return;
+    auto state = view->page->activityState();
+    auto next = state;
+    if (visible) {
+        next.add(ActivityState::IsVisible);
+        next.add(ActivityState::IsInWindow);
+    } else {
+        next.remove(ActivityState::IsVisible);
+        next.remove(ActivityState::IsInWindow);
+        next.remove(ActivityState::WindowIsActive);
+        next.remove(ActivityState::IsFocused);
+    }
+    if (next != state)
+        view->page->setActivityState(next);
 }

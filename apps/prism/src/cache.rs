@@ -9,7 +9,7 @@
 //! line, the body); `index.tsv` lists them. The engine's own memory cache sits in front
 //! of this one and answers repeats within a page; this one outlives the run.
 use sex_app::{files, Window};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const DIR: &[u8] = b"Prism";
 const CACHE_DIR: &[u8] = b"Prism/cache";
@@ -70,7 +70,7 @@ pub fn plan(status: u16, headers: &[(String, String)], now: u64, date: fn(&str) 
     Some(Plan { fresh_for: fresh_for.min(365 * 86_400), etag, modified })
 }
 
-struct Meta { id: u64, size: u64, stored: u64, fresh_for: u64, used: u64, etag: String, modified: String }
+struct Meta { id: u64, size: u64, stored: u64, fresh_for: u64, used: u64, lru_seq: u64, etag: String, modified: String }
 
 pub enum Look {
     /// Header lines and body, to give the engine as they are.
@@ -82,6 +82,9 @@ pub enum Look {
 
 pub struct Cache {
     index: HashMap<String, Meta>,
+    /// Exact O(log N) LRU order: `(used_epoch_sec, monotonic_seq) -> url`.
+    lru: BTreeMap<(u64, u64), String>,
+    next_seq: u64,
     bytes: u64,
     next_id: u64,
     /// False once Files refused: nothing is kept from then on.
@@ -102,7 +105,44 @@ fn split(bytes: Vec<u8>) -> Option<(String, Vec<u8>)> {
 }
 
 impl Cache {
-    pub fn new() -> Cache { Cache { index: HashMap::new(), bytes: 0, next_id: 1, files: true, loaded: false, changed: false, saved_at: 0, hits: 0, renewed: 0, kept: 0 } }
+    pub fn new() -> Cache {
+        Cache { index: HashMap::new(), lru: BTreeMap::new(), next_seq: 1, bytes: 0, next_id: 1, files: true, loaded: false, changed: false, saved_at: 0, hits: 0, renewed: 0, kept: 0 }
+    }
+
+    fn insert_meta(&mut self, url: String, mut meta: Meta) {
+        if let Some(prev) = self.index.remove(&url) {
+            self.lru.remove(&(prev.used, prev.lru_seq));
+            self.bytes = self.bytes.saturating_sub(prev.size);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        meta.lru_seq = seq;
+        self.bytes += meta.size;
+        self.lru.insert((meta.used, seq), url.clone());
+        self.index.insert(url, meta);
+    }
+
+    fn touch(&mut self, url: &str, now: u64) -> bool {
+        let Some(meta) = self.index.get_mut(url) else { return false };
+        let old = (meta.used, meta.lru_seq);
+        self.lru.remove(&old);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        meta.used = now;
+        meta.lru_seq = seq;
+        self.lru.insert((now, seq), url.to_string());
+        true
+    }
+
+    fn pop_oldest(&mut self, window: &mut Window) -> bool {
+        let Some((_, url)) = self.lru.pop_first() else { return false };
+        if let Some(meta) = self.index.remove(&url) {
+            self.bytes = self.bytes.saturating_sub(meta.size);
+            self.changed = true;
+            if self.files { let _ = files::remove(window, &entry_file(meta.id)); }
+        }
+        true
+    }
 
     fn refused(&mut self, e: files::Error) {
         self.files = false;
@@ -122,14 +162,14 @@ impl Cache {
             let n = |i: usize| f[i].parse::<u64>().ok();
             let (Some(id), Some(size), Some(stored), Some(fresh_for), Some(used)) = (n(0), n(1), n(2), n(3), n(4)) else { continue };
             self.next_id = self.next_id.max(id + 1);
-            self.bytes += size;
-            self.index.insert(f[7].to_string(), Meta { id, size, stored, fresh_for, used, etag: f[5].to_string(), modified: f[6].to_string() });
+            self.insert_meta(f[7].to_string(), Meta { id, size, stored, fresh_for, used, lru_seq: 0, etag: f[5].to_string(), modified: f[6].to_string() });
         }
         sex_std::record(&format!("[prism.cache] entries={} bytes={}", self.index.len(), self.bytes));
     }
 
     fn drop_entry(&mut self, window: &mut Window, url: &str) {
         if let Some(meta) = self.index.remove(url) {
+            self.lru.remove(&(meta.used, meta.lru_seq));
             self.bytes = self.bytes.saturating_sub(meta.size);
             self.changed = true;
             if self.files { let _ = files::remove(window, &entry_file(meta.id)); }
@@ -148,8 +188,8 @@ impl Cache {
     pub fn lookup(&mut self, window: &mut Window, url: &str, now: u64) -> Look {
         if !self.files { return Look::Miss; }
         self.load(window);
-        let Some(meta) = self.index.get_mut(url) else { return Look::Miss };
-        meta.used = now;
+        if !self.touch(url, now) { return Look::Miss; }
+        let Some(meta) = self.index.get(url) else { return Look::Miss };
         // A clock set back leaves `stored` ahead of now: such an entry is asked about again.
         if now >= meta.stored && now - meta.stored < meta.fresh_for {
             return match self.read(window, url) {
@@ -165,12 +205,25 @@ impl Cache {
     /// the 304 states (or the old one when it states none).
     pub fn renewed(&mut self, window: &mut Window, url: &str, headers: &[(String, String)], now: u64, date: fn(&str) -> Option<u64>) -> Option<(String, Vec<u8>)> {
         let found = self.read(window, url)?;
-        let meta = self.index.get_mut(url)?;
+        let (old_etag, old_modified) = {
+            let meta = self.index.get(url)?;
+            (meta.etag.clone(), meta.modified.clone())
+        };
         let mut merged: Vec<(String, String)> = headers.to_vec();
-        if !merged.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag")) && !meta.etag.is_empty() { merged.push(("etag".into(), meta.etag.clone())); }
-        if !merged.iter().any(|(k, _)| k.eq_ignore_ascii_case("last-modified")) && !meta.modified.is_empty() { merged.push(("last-modified".into(), meta.modified.clone())); }
+        if !merged.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag")) && !old_etag.is_empty() { merged.push(("etag".into(), old_etag)); }
+        if !merged.iter().any(|(k, _)| k.eq_ignore_ascii_case("last-modified")) && !old_modified.is_empty() { merged.push(("last-modified".into(), old_modified)); }
         match plan(200, &merged, now, date) {
-            Some(p) => { meta.stored = now; meta.fresh_for = p.fresh_for; meta.etag = p.etag; meta.modified = p.modified; meta.used = now; self.changed = true; self.renewed += 1; }
+            Some(p) => {
+                if let Some(meta) = self.index.get_mut(url) {
+                    meta.stored = now;
+                    meta.fresh_for = p.fresh_for;
+                    meta.etag = p.etag;
+                    meta.modified = p.modified;
+                }
+                self.touch(url, now);
+                self.changed = true;
+                self.renewed += 1;
+            }
             None => self.drop_entry(window, url),
         }
         Some(found)
@@ -186,17 +239,15 @@ impl Cache {
         if !lines.ends_with('\n') { bytes.push(b'\n'); }
         bytes.push(b'\n');
         bytes.extend_from_slice(body);
-        // Room first: the entries longest unused go.
+        // Room first: the entries longest unused go, in O(log N) per eviction.
         while self.index.len() >= MAX_ENTRIES || self.bytes + bytes.len() as u64 > MAX_BYTES {
-            let Some(oldest) = self.index.iter().min_by_key(|(_, m)| m.used).map(|(u, _)| u.clone()) else { break };
-            self.drop_entry(window, &oldest);
+            if !self.pop_oldest(window) { break; }
         }
         let id = self.next_id;
         self.next_id += 1;
         if let Err(e) = files::write(window, &entry_file(id), &bytes) { self.refused(e); return; }
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        self.bytes += bytes.len() as u64;
-        self.index.insert(url.to_string(), Meta { id, size: bytes.len() as u64, stored: now, fresh_for: plan.fresh_for, used: now, etag: clean(&plan.etag), modified: clean(&plan.modified) });
+        self.insert_meta(url.to_string(), Meta { id, size: bytes.len() as u64, stored: now, fresh_for: plan.fresh_for, used: now, lru_seq: 0, etag: clean(&plan.etag), modified: clean(&plan.modified) });
         self.changed = true;
         self.kept += 1;
     }

@@ -106,6 +106,9 @@ size_t sexos_web_view_url(const sexos_web_view*, char* out, size_t capacity);
 /* Lay out if needed and paint the visible part into `pixels`: width x height, 4 bytes a
  * pixel in memory order B, G, R, X, `stride` bytes a row. Returns 1 when painted. */
 int sexos_web_view_paint(sexos_web_view*, uint8_t* pixels, int width, int height, int stride);
+/* Like sexos_web_view_paint, clipped to the dirty rectangle (dx, dy, dw, dh) in view
+ * coordinates. Pixels outside that rectangle in `pixels` are left untouched. */
+int sexos_web_view_paint_rect(sexos_web_view*, uint8_t* pixels, int width, int height, int stride, int dx, int dy, int dw, int dh);
 
 /* Video and sound. The host decodes and plays; the engine asks how far it is (`state`,
  * about sixty times a second for each open stream) and for the current picture when the
@@ -158,6 +161,9 @@ int sexos_web_view_wheel(sexos_web_view*, int x, int y, float dx, float dy, int 
 int sexos_web_view_key(sexos_web_view*, int down, int virtual_key, const char* key, const char* code, const char* text, int modifiers, int repeat);
 /* The window gained or lost the keyboard. */
 void sexos_web_view_set_focused(sexos_web_view*, int focused);
+/* The view became visible (foreground tab / shown window) or hidden (background tab /
+ * hidden window), letting WebCore suspend animation frames and throttle timers. */
+void sexos_web_view_set_visible(sexos_web_view*, int visible);
 
 /* Pointer shapes, in WebCore's order (the common ones named). */
 enum {

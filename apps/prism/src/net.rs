@@ -13,6 +13,7 @@ use crate::cache::{self, Cache, Look};
 use sex_app::net::{self, Exchange};
 use sex_app::Window;
 use sex_fetch::{Jar, Request, Url};
+use std::collections::VecDeque;
 use std::ffi::CString;
 
 #[repr(C)]
@@ -54,7 +55,7 @@ struct Going {
 
 /// What the engine's calls leave for the loop, and the jar both sides read.
 struct Shared {
-    asks: Vec<Ask>,
+    asks: VecDeque<Ask>,
     cancelled: Vec<u64>,
     jar: Jar,
     /// Counts answers handed to the engine, for `wait`.
@@ -74,7 +75,7 @@ extern "C" fn start(context: *mut c_void, load: u64, method: *const c_char, url:
     if Url::parse(&url).is_err() { return 0; }
     let headers = text(headers).lines().filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
     let body = if body.is_null() || length == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(body, length) }.to_vec() };
-    shared(context).asks.push(Ask { load, method: text(method), url, headers, body });
+    shared(context).asks.push_back(Ask { load, method: text(method), url, headers, body });
     1
 }
 
@@ -120,7 +121,7 @@ impl Net {
     /// Gives the engine its network. The returned box must outlive the engine's loads:
     /// the program keeps it until it ends.
     pub fn install(window: *mut Window) -> Box<Net> {
-        let shared = Box::into_raw(Box::new(Shared { asks: Vec::new(), cancelled: Vec::new(), jar: Jar::new(), delivered: 0, net: core::ptr::null_mut(), window }));
+        let shared = Box::into_raw(Box::new(Shared { asks: VecDeque::new(), cancelled: Vec::new(), jar: Jar::new(), delivered: 0, net: core::ptr::null_mut(), window }));
         let mut net = Box::new(Net { shared, going: Vec::new(), started: 0, failed: 0, moved: false, saved: 0, cache: Cache::new() });
         unsafe { (*shared).net = &mut *net; }
         let host = Box::leak(Box::new(SexOSNetworkHost {
@@ -174,8 +175,8 @@ impl Net {
             self.going = kept;
         }
         // What it asked for, in order, while there is room.
-        while self.going.len() < MAX_GOING && !self.shared().asks.is_empty() {
-            let ask = self.shared().asks.remove(0);
+        while self.going.len() < MAX_GOING {
+            let Some(ask) = self.shared().asks.pop_front() else { break };
             let Ok(url) = Url::parse(&ask.url) else { self.fail(ask.load, net::Error::Address); continue };
             let fits = cache::request_fits(&ask.method, ask.body.is_empty(), &ask.headers);
             let mut again = Vec::new();
@@ -204,7 +205,8 @@ impl Net {
             self.started += 1;
             self.moved = true;
             // HTTP/2 where the site has it: some sites turn away a browser that only speaks HTTP/1.1.
-            match Exchange::start(window, &request, cookie.as_deref(), MAX_BODY).map(Exchange::prefer_h2) {
+            // Trusted browser caller: preserve WebKit's own Sec-Fetch-* and Sec-CH-UA* headers.
+            match Exchange::start_trusted_browser(window, &request, cookie.as_deref(), MAX_BODY).map(Exchange::prefer_h2) {
                 Ok(ex) => self.going.push(Going { load: ask.load, url, ex, told_head: false, streamed: false, seen: 0, key: fits.then(|| ask.url.clone()), asking_again: !again.is_empty(), served: false, keep: None, total: None }),
                 Err(e) => self.fail(ask.load, e),
             }
