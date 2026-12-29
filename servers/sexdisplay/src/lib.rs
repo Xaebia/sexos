@@ -1,5 +1,7 @@
 #![no_std]
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod capture;
 pub mod color_temp;
