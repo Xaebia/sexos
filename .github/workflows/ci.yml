@@ -433,7 +433,12 @@ jobs:
       run: |
         git init "$RUNNER_TEMP/quickjs-parser-source"
         git -C "$RUNNER_TEMP/quickjs-parser-source" remote add origin https://github.com/quickjs-ng/quickjs.git
-        git -C "$RUNNER_TEMP/quickjs-parser-source" fetch --depth 1 origin 3c9afc9943323ee9c7dbd123c0cd991448f4b6c2
+        ok=0
+        for attempt in 1 2 3 4; do
+          if timeout 120 git -C "$RUNNER_TEMP/quickjs-parser-source" fetch --depth 1 origin 3c9afc9943323ee9c7dbd123c0cd991448f4b6c2; then ok=1; break; fi
+          [ "$attempt" -lt 4 ] && sleep "$((1 << attempt))"
+        done
+        [ "$ok" -eq 1 ]
         python3 scripts/quickjs_parser_continuations_gate.py --quickjs "$RUNNER_TEMP/quickjs-parser-source" --out "$RUNNER_TEMP/quickjs-parser-proof"
     - name: Preserve paired parser proof
       if: ${{ !cancelled() }}
@@ -1004,7 +1009,13 @@ jobs:
       run: |
         # Zebra's tiny-llama test model, made by Zebra's own fixture script at the pinned commit.
         rev=$(sed -nE 's/^zebra-cli = .*rev = "([0-9a-f]+)".*/\1/p' apps/zebra/Cargo.toml)
-        git clone --quiet https://github.com/xirtus/Zebra "$RUNNER_TEMP/zebra-src" && git -C "$RUNNER_TEMP/zebra-src" checkout --quiet "$rev"
+        ok=0
+        for attempt in 1 2 3 4; do
+          rm -rf "$RUNNER_TEMP/zebra-src"
+          if timeout 120 git clone --quiet https://github.com/xirtus/Zebra "$RUNNER_TEMP/zebra-src"; then ok=1; break; fi
+          [ "$attempt" -lt 4 ] && sleep "$((1 << attempt))"
+        done
+        [ "$ok" -eq 1 ] && git -C "$RUNNER_TEMP/zebra-src" checkout --quiet "$rev"
         python3 -m pip install --quiet --user --break-system-packages gguf==0.19.0 numpy
         python3 "$RUNNER_TEMP/zebra-src/scripts/make_fixtures.py"
         python3 scripts/program_zebra_gate.py --iso sexos-v1.0.0.iso --source-disk "$RUNNER_TEMP/blank-programs.img" --model "$RUNNER_TEMP/zebra-src/crates/zebra/tests/fixtures/tiny-llama.gguf" --out "$RUNNER_TEMP/sexos-runtime/zebra"
