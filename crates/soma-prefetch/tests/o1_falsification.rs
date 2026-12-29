@@ -377,13 +377,23 @@ fn o1_falsification_suite_latency_and_three_regimes() {
     let mut o3 = PrefetchOracle4K::new();
     let r3 = replay_trace(&mut o3, &uniform_random_trace(8192, 64), true);
 
+    let p50_limit = if cfg!(debug_assertions) {
+        200.0
+    } else {
+        50.0
+    };
+    let p95_limit = if cfg!(debug_assertions) {
+        500.0
+    } else {
+        200.0
+    };
     println!(
         "[O1 falsification] host_trace_replay_only=true oracle_bytes={} buckets={}",
         ORACLE_SIZE_BYTES, NUM_BUCKETS
     );
     println!(
-        "  predict latency: min={:.2} ns  p50={:.2} ns  p95={:.2} ns  p99={:.2} ns  (gate: p50 < 50.00 ns && p95 < 200.00 ns)",
-        predict_min_ns, predict_p50_ns, predict_p95_ns, predict_p99_ns
+        "  predict latency: min={:.2} ns  p50={:.2} ns  p95={:.2} ns  p99={:.2} ns  (gate: p50 < {:.2} ns && p95 < {:.2} ns)",
+        predict_min_ns, predict_p50_ns, predict_p95_ns, predict_p99_ns, p50_limit, p95_limit
     );
     println!(
         "  observe latency: min={:.2} ns  p50={:.2} ns  p95={:.2} ns  p99={:.2} ns  (info)",
@@ -416,8 +426,8 @@ fn o1_falsification_suite_latency_and_three_regimes() {
     // Falsification gates:
     // Tight median gate catches real regressions while p95 filters single OS reschedule outliers.
     assert!(
-        predict_p50_ns < 50.0 && predict_p95_ns < 200.0,
-        "predict latency exceeded gate (p50<50ns, p95<200ns): min={predict_min_ns:.2}ns p50={predict_p50_ns:.2}ns p95={predict_p95_ns:.2}ns p99={predict_p99_ns:.2}ns"
+        predict_p50_ns < p50_limit && predict_p95_ns < p95_limit,
+        "predict latency exceeded gate (p50<{p50_limit:.2}ns, p95<{p95_limit:.2}ns): min={predict_min_ns:.2}ns p50={predict_p50_ns:.2}ns p95={predict_p95_ns:.2}ns p99={predict_p99_ns:.2}ns"
     );
     assert!(
         r1.speedup() >= 1.25,

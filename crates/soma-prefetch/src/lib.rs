@@ -975,18 +975,16 @@ mod tests {
             assert!(i2 < NUM_BUCKETS);
             assert_ne!(i1, i2);
         }
-        // Explicitly test collision fallback at primary == NUM_BUCKETS - 1.
-        let mut hit_last = false;
-        for k in 0..10_000u32 {
-            if bucket_index_primary(k) == NUM_BUCKETS - 1 {
-                let i2 = bucket_index_secondary(k, NUM_BUCKETS - 1);
-                assert!(i2 < NUM_BUCKETS);
-                assert_ne!(i2, NUM_BUCKETS - 1);
-                hit_last = true;
-                break;
-            }
-        }
-        assert!(hit_last);
+        // Explicitly hit the raw == primary collision fallback at NUM_BUCKETS - 1 -> wraps to 0.
+        let last = NUM_BUCKETS - 1;
+        let colliding_last = (0..100_000u32)
+            .find(|&k| {
+                let raw = ((splitmix32(k ^ 0xA5A5_5A5A) as u64).wrapping_mul(NUM_BUCKETS as u64)
+                    >> 32) as usize;
+                raw == last
+            })
+            .expect("find key with secondary raw == NUM_BUCKETS - 1");
+        assert_eq!(bucket_index_secondary(colliding_last, last), 0);
     }
 
     #[test]
@@ -995,24 +993,26 @@ mod tests {
             prev_key_tag: 7,
             next1: 11,
             next2: 13,
-            conf1: 255,
-            conf2: 255,
+            conf1: 200,
+            conf2: 150,
             hits: 0,
             misses: 0,
         };
-        for mc in 0..=u8::MAX {
-            let got = predict_from_bucket(&b, mc, 0);
-            let sec_thr = mc.saturating_mul(2).max(4);
-            let expected_count = if b.conf1 >= mc {
-                if b.conf2 >= sec_thr {
-                    2
-                } else {
-                    1
-                }
-            } else {
-                0
-            };
-            assert_eq!(got.count, expected_count, "mismatch at min_conf={mc}");
+        for backoff_level in [0u8, 1u8] {
+            for mc in 0..=u8::MAX {
+                let got = predict_from_bucket(&b, mc, backoff_level);
+                let expected_count = match (backoff_level, mc) {
+                    (0, 0..=75) => 2,
+                    (0, 76..=200) => 1,
+                    (0, 201..=255) => 0,
+                    (_, 0..=200) => 1,
+                    (_, 201..=255) => 0,
+                };
+                assert_eq!(
+                    got.count, expected_count,
+                    "mismatch at backoff_level={backoff_level} min_conf={mc}"
+                );
+            }
         }
     }
 
