@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Filesystem block size (4 KiB), matching `held_window::BLOCK_BYTES`.
 pub const BLOCK_BYTES: u64 = 4096;
@@ -112,15 +112,19 @@ impl AdvisoryMode {
     }
 }
 
-/// Lock-free `AtomicU8` (`Acquire`/`Release`) runtime switch defaulting to `Off`.
+/// Lock-free packed `AtomicU64` (`Acquire`/`Release`) runtime switch defaulting to `Off`.
+///
+/// Layout: low 8 bits hold the raw mode byte (`0 = Off`, `1 = Shadow`, `2 = On`;
+/// any other byte fails closed to `Off`); bits `8..40` hold a monotonic `u32`
+/// generation counter incremented atomically on every transition into `Off`.
 #[repr(transparent)]
-pub struct AdvisorySwitch(AtomicU8);
+pub struct AdvisorySwitch(AtomicU64);
 
 impl AdvisorySwitch {
-    /// Construct a switch initialized to `mode`.
+    /// Construct a switch initialized to `mode` with generation `0`.
     #[inline]
     pub const fn new(mode: AdvisoryMode) -> Self {
-        Self(AtomicU8::new(mode as u8))
+        Self(AtomicU64::new(mode as u64))
     }
 
     /// Construct a switch initialized fail-closed to [`AdvisoryMode::Off`].
@@ -133,49 +137,100 @@ impl AdvisorySwitch {
     /// if memory holds any byte other than `0`, `1`, or `2`.
     #[inline(always)]
     pub fn mode(&self) -> AdvisoryMode {
-        AdvisoryMode::from_u8(self.0.load(Ordering::Acquire))
+        AdvisoryMode::from_u8(self.0.load(Ordering::Acquire) as u8)
+    }
+
+    /// Load `(mode, off_gen)` atomically in a single `Acquire` load.
+    #[inline(always)]
+    pub fn snapshot(&self) -> (AdvisoryMode, u32) {
+        let state = self.0.load(Ordering::Acquire);
+        (AdvisoryMode::from_u8(state as u8), (state >> 8) as u32)
+    }
+
+    /// Read the monotonic generation counter bumped on every transition into `Off`.
+    #[inline(always)]
+    pub fn off_gen(&self) -> u32 {
+        (self.0.load(Ordering::Acquire) >> 8) as u32
     }
 
     /// Read the raw underlying byte (`Acquire`).
     #[inline(always)]
     pub fn raw(&self) -> u8 {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) as u8
     }
 
-    /// Store a validated [`AdvisoryMode`] (`Release`).
+    /// Store a validated [`AdvisoryMode`] (`AcqRel`/`Acquire`), bumping `off_gen`
+    /// atomically when transitioning into [`AdvisoryMode::Off`].
     #[inline]
     pub fn set_mode(&self, mode: AdvisoryMode) {
-        self.0.store(mode as u8, Ordering::Release);
+        self.store_raw(mode as u8);
     }
 
-    /// Store a raw byte (`Release`); invalid values read back as [`AdvisoryMode::Off`].
+    /// Store a raw byte (`AcqRel`/`Acquire`); invalid values read back as [`AdvisoryMode::Off`]
+    /// and bump `off_gen` when transitioning from `Shadow`/`On` into `Off`.
     #[inline]
     pub fn store_raw(&self, raw: u8) {
-        self.0.store(raw, Ordering::Release);
+        let next_mode = AdvisoryMode::from_u8(raw);
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let cur_mode = AdvisoryMode::from_u8(cur as u8);
+            let cur_gen = (cur >> 8) as u32;
+            let next_gen = if cur_mode != AdvisoryMode::Off && next_mode == AdvisoryMode::Off {
+                cur_gen.wrapping_add(1)
+            } else {
+                cur_gen
+            };
+            let desired = ((next_gen as u64) << 8) | (raw as u64);
+            match self.0.compare_exchange_weak(
+                cur,
+                desired,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    /// Immediately revert the switch to [`AdvisoryMode::Off`] (`Release`).
+    /// Immediately revert the switch to [`AdvisoryMode::Off`] (`AcqRel`/`Acquire`),
+    /// bumping `off_gen` if the switch was previously active.
     #[inline]
     pub fn kill(&self) {
-        self.0.store(AdvisoryMode::Off as u8, Ordering::Release);
+        self.store_raw(AdvisoryMode::Off as u8);
     }
 
-    /// Attempt an atomic state transition `expected -> next` (`AcqRel`/`Acquire`).
+    /// Attempt an atomic state transition `expected -> next` (`AcqRel`/`Acquire`),
+    /// bumping `off_gen` atomically when transitioning into [`AdvisoryMode::Off`].
     #[inline]
     pub fn transition(
         &self,
         expected: AdvisoryMode,
         next: AdvisoryMode,
     ) -> Result<AdvisoryMode, AdvisoryMode> {
-        self.0
-            .compare_exchange(
-                expected as u8,
-                next as u8,
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let cur_mode = AdvisoryMode::from_u8(cur as u8);
+            if (cur as u8) != (expected as u8) {
+                return Err(cur_mode);
+            }
+            let cur_gen = (cur >> 8) as u32;
+            let next_gen = if cur_mode != AdvisoryMode::Off && next == AdvisoryMode::Off {
+                cur_gen.wrapping_add(1)
+            } else {
+                cur_gen
+            };
+            let desired = ((next_gen as u64) << 8) | (next as u64);
+            match self.0.compare_exchange_weak(
+                cur,
+                desired,
                 Ordering::AcqRel,
                 Ordering::Acquire,
-            )
-            .map(|_| next)
-            .map_err(AdvisoryMode::from_u8)
+            ) {
+                Ok(_) => return Ok(next),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     #[inline(always)]
@@ -443,19 +498,30 @@ impl fmt::Display for PrefetchTelemetry {
     }
 }
 
-/// Folds a byte offset into a 4 KiB extent key (`u32`) preserving sequentiality
-/// (`offset + 4096` -> `key + 1`) across any 16 TiB window.
+/// High-bits mask selecting a 16 TiB window (`2^32` 4 KiB blocks).
+const WINDOW_HI_MASK: u64 = 0xFFFF_F000_0000_0000u64;
+
+/// Folds a byte offset into a 4 KiB extent key (`u32`).
+///
+/// Within `[0, 16 TiB)` (`offset >> 44 == 0`), `offset + 4096` maps to `key + 1`.
+/// Above 16 TiB, `hi_blk = (offset >> 44) as u32` is XOR-folded into the low
+/// 32-bit block index; invert within the same 16 TiB window via `p_ext ^ hi_blk`
+/// passed to [`extent_to_offset`].
 #[inline(always)]
 pub const fn extent_key(offset: u64) -> u32 {
     let blk = offset >> 12;
     (blk ^ (blk >> 32)) as u32
 }
 
-/// Reconstructs a byte offset from a 4 KiB extent key within `base_hi`'s 16 TiB window.
+/// Reconstructs a byte offset from an un-folded 32-bit block index within
+/// `base_hi`'s 16 TiB window, rejecting overflow or cross-window wraps.
 #[inline(always)]
-const fn extent_to_offset(ext: u32, base_hi: u64) -> Option<u64> {
-    match (ext as u64).checked_mul(BLOCK_BYTES) {
-        Some(lo) => base_hi.checked_add(lo),
+const fn extent_to_offset(raw_blk: u32, base_hi: u64) -> Option<u64> {
+    match (raw_blk as u64).checked_mul(BLOCK_BYTES) {
+        Some(lo) => match base_hi.checked_add(lo) {
+            Some(off) if (off & WINDOW_HI_MASK) == base_hi => Some(off),
+            _ => None,
+        },
         None => None,
     }
 }
@@ -877,7 +943,6 @@ impl Default for PrefetchOracle4K {
 
 #[derive(Clone, Copy, Debug)]
 struct PendingRing {
-    extents: [u32; PENDING_CAP],
     offsets: [u64; PENDING_CAP],
     age: [u8; PENDING_CAP],
     occupied: [bool; PENDING_CAP],
@@ -887,7 +952,6 @@ struct PendingRing {
 impl PendingRing {
     const fn new() -> Self {
         Self {
-            extents: [0; PENDING_CAP],
             offsets: [0; PENDING_CAP],
             age: [0; PENDING_CAP],
             occupied: [false; PENDING_CAP],
@@ -896,17 +960,16 @@ impl PendingRing {
     }
 
     fn clear(&mut self) {
-        self.extents = [0; PENDING_CAP];
         self.offsets = [0; PENDING_CAP];
         self.age = [0; PENDING_CAP];
         self.occupied = [false; PENDING_CAP];
         self.cursor = 0;
     }
 
-    fn contains(&self, extent: u32) -> bool {
+    fn contains(&self, offset: u64) -> bool {
         let mut i = 0;
         while i < PENDING_CAP {
-            if self.occupied[i] && self.extents[i] == extent {
+            if self.occupied[i] && self.offsets[i] == offset {
                 return true;
             }
             i += 1;
@@ -914,10 +977,10 @@ impl PendingRing {
         false
     }
 
-    fn consume(&mut self, extent: u32) -> bool {
+    fn consume(&mut self, offset: u64) -> bool {
         let mut i = 0;
         while i < PENDING_CAP {
-            if self.occupied[i] && self.extents[i] == extent {
+            if self.occupied[i] && self.offsets[i] == offset {
                 self.occupied[i] = false;
                 self.age[i] = 0;
                 return true;
@@ -944,15 +1007,14 @@ impl PendingRing {
         expired
     }
 
-    /// Inserts a predicted extent/offset. Returns `(issued, evicted_unused)`.
-    fn insert(&mut self, extent: u32, offset: u64) -> (u8, u8) {
-        if self.contains(extent) {
+    /// Inserts a predicted full 64-bit block offset. Returns `(issued, evicted_unused)`.
+    fn insert(&mut self, offset: u64) -> (u8, u8) {
+        if self.contains(offset) {
             return (0, 0);
         }
         let idx = self.cursor;
         self.cursor = (self.cursor + 1) % PENDING_CAP;
         let evicted = u8::from(self.occupied[idx]);
-        self.extents[idx] = extent;
         self.offsets[idx] = offset;
         self.age[idx] = 0;
         self.occupied[idx] = true;
@@ -960,19 +1022,20 @@ impl PendingRing {
     }
 
     /// Invalidates any pending prediction overlapping `[write_off..write_off+write_bytes)`.
+    /// Uses inclusive last-byte overlap to stay exact up to `u64::MAX`.
     /// Returns the number of cleared entries.
     fn invalidate_range(&mut self, write_off: u64, write_bytes: u64) -> u64 {
         if write_bytes == 0 {
             return 0;
         }
-        let write_end = write_off.saturating_add(write_bytes);
+        let w_last = write_off.saturating_add(write_bytes - 1);
         let mut cleared = 0u64;
         let mut i = 0;
         while i < PENDING_CAP {
             if self.occupied[i] {
                 let p_start = self.offsets[i];
-                let p_end = p_start.saturating_add(BLOCK_BYTES);
-                if write_off < p_end && p_start < write_end {
+                let p_last = p_start.saturating_add(BLOCK_BYTES - 1);
+                if write_off <= p_last && p_start <= w_last {
                     self.occupied[i] = false;
                     self.age[i] = 0;
                     cleared += 1;
@@ -990,8 +1053,9 @@ impl PendingRing {
 pub struct PrefetchHook {
     oracle: PrefetchOracle4K,
     pending: PendingRing,
-    last_extent: Option<u32>,
+    last_offset: Option<u64>,
     last_mode: AdvisoryMode,
+    last_off_gen: u32,
     telemetry: PrefetchTelemetry,
 }
 
@@ -1001,8 +1065,9 @@ impl PrefetchHook {
         Self {
             oracle: PrefetchOracle4K::new(),
             pending: PendingRing::new(),
-            last_extent: None,
+            last_offset: None,
             last_mode: AdvisoryMode::Off,
+            last_off_gen: 0,
             telemetry: PrefetchTelemetry::zero(),
         }
     }
@@ -1013,11 +1078,21 @@ impl PrefetchHook {
         !matches!(self.last_mode, AdvisoryMode::Off)
     }
 
+    /// Forces a cold reset if `off_gen` advanced since the last observation,
+    /// catching even unobserved `On -> Off -> On` switch pulses.
+    #[inline]
+    pub fn sync_off_gen(&mut self, off_gen: u32) {
+        if off_gen != self.last_off_gen {
+            self.reset();
+            self.last_off_gen = off_gen;
+        }
+    }
+
     /// Full reset performed when transitioning into [`AdvisoryMode::Off`].
     pub fn reset(&mut self) {
         self.oracle = PrefetchOracle4K::new();
         self.pending.clear();
-        self.last_extent = None;
+        self.last_offset = None;
         self.last_mode = AdvisoryMode::Off;
         self.telemetry = PrefetchTelemetry::zero();
     }
@@ -1058,10 +1133,13 @@ impl PrefetchHook {
             return None;
         }
 
-        let extent = extent_key(offset);
-        let base_hi = offset & 0xFFFF_F000_0000_0000u64;
+        let read_last = offset.saturating_add(bytes - 1);
+        let tail_off = read_last & !(BLOCK_BYTES - 1);
+        let base_hi = tail_off & WINDOW_HI_MASK;
+        let hi_blk = (tail_off >> 44) as u32;
+        let extent = extent_key(tail_off);
 
-        let hit = self.pending.consume(extent);
+        let hit = self.pending.consume(tail_off);
         let expired = self.pending.tick_and_expire();
         if expired > 0 {
             self.telemetry.wasted_prefetches = self
@@ -1078,12 +1156,15 @@ impl PrefetchHook {
             self.telemetry.misses = self.telemetry.misses.saturating_add(1);
         }
 
-        if let Some(prev) = self.last_extent {
-            if prev != extent {
-                self.oracle.observe(prev, extent);
+        if let Some(prev_off) = self.last_offset {
+            if (prev_off & WINDOW_HI_MASK) == base_hi {
+                let prev_extent = extent_key(prev_off);
+                if prev_extent != extent {
+                    self.oracle.observe(prev_extent, extent);
+                }
             }
         }
-        self.last_extent = Some(extent);
+        self.last_offset = Some(tail_off);
 
         if !self.oracle.throttle_allows() {
             self.telemetry.throttle_suppressed =
@@ -1104,10 +1185,15 @@ impl PrefetchHook {
         };
 
         for &p_ext in pred.as_slice() {
-            let Some(p_off) = extent_to_offset(p_ext, base_hi) else {
+            let Some(p_off) = extent_to_offset(p_ext ^ hi_blk, base_hi) else {
                 continue;
             };
-            let (ins, evicted) = self.pending.insert(p_ext, p_off);
+            // Never self-prefetch a block that overlaps the read just serviced.
+            let p_last = p_off.saturating_add(BLOCK_BYTES - 1);
+            if offset <= p_last && p_off <= read_last {
+                continue;
+            }
+            let (ins, evicted) = self.pending.insert(p_off);
             self.telemetry.issued = self.telemetry.issued.saturating_add(ins as u64);
             if evicted > 0 {
                 self.telemetry.wasted_prefetches = self
@@ -1136,16 +1222,16 @@ impl PrefetchHook {
     /// Invalidates all pending predictions on a full `HeldWindow::drop_all()`.
     pub fn on_drop_all(&mut self) {
         self.pending.clear();
-        self.last_extent = None;
+        self.last_offset = None;
         self.telemetry.invalidations = self.telemetry.invalidations.saturating_add(1);
     }
 
     /// Invalidates pending predictions overlapping `[write_off..write_off+write_bytes)`.
-    /// If `dropped_held` is true, also resets `last_extent` to prevent cross-epoch edges.
+    /// If `dropped_held` is true, also resets `last_offset` to prevent cross-epoch edges.
     pub fn on_write_invalidate(&mut self, write_off: u64, write_bytes: u64, dropped_held: bool) {
         let cleared = self.pending.invalidate_range(write_off, write_bytes);
         if dropped_held {
-            self.last_extent = None;
+            self.last_offset = None;
         }
         if cleared > 0 || dropped_held {
             self.telemetry.invalidations = self.telemetry.invalidations.saturating_add(1);
@@ -1301,7 +1387,7 @@ mod tests {
         assert!(!hook.needs_off_reset());
         assert_eq!(hook.telemetry(), PrefetchTelemetry::zero());
         assert_eq!(hook.oracle().stats().occupied_buckets, 0);
-        assert_eq!(hook.last_extent, None);
+        assert_eq!(hook.last_offset, None);
 
         // Re-enabling starts completely cold (no stale predictions from prior epoch).
         assert_eq!(
@@ -1433,12 +1519,12 @@ mod tests {
 
         // Unrelated write well below FS_BASE must leave pending prediction intact.
         hook.on_write_invalidate(0, 4096, false);
-        assert!(hook.pending.contains(extent_key(FS_BASE + 11 * BLOCK_BYTES)));
+        assert!(hook.pending.contains(FS_BASE + 11 * BLOCK_BYTES));
 
         // Overlapping write to extent 11 must clear it and record invalidation.
         let inv_before = hook.telemetry().invalidations;
         hook.on_write_invalidate(FS_BASE + 11 * BLOCK_BYTES, 512, false);
-        assert!(!hook.pending.contains(extent_key(FS_BASE + 11 * BLOCK_BYTES)));
+        assert!(!hook.pending.contains(FS_BASE + 11 * BLOCK_BYTES));
         assert_eq!(hook.telemetry().invalidations, inv_before + 1);
 
         // Next read of extent 11 must be a miss (not a stale hit).
@@ -1446,10 +1532,10 @@ mod tests {
         let _ = hook.on_read(AdvisoryMode::On, FS_BASE + 11 * BLOCK_BYTES, BLOCK_BYTES);
         assert_eq!(hook.telemetry().hits, hits_before);
 
-        // Full drop_all clears pending ring and last_extent.
+        // Full drop_all clears pending ring and last_offset.
         hook.on_drop_all();
-        assert_eq!(hook.last_extent, None);
-        assert!(!hook.pending.contains(extent_key(FS_BASE + 12 * BLOCK_BYTES)));
+        assert_eq!(hook.last_offset, None);
+        assert!(!hook.pending.contains(FS_BASE + 12 * BLOCK_BYTES));
     }
 
     #[test]
@@ -1508,8 +1594,167 @@ mod tests {
 
         // High offset above 16 TiB folds cleanly without panic.
         let high = (1u64 << 45) + FS_BASE;
-        let base_hi = high & 0xFFFF_F000_0000_0000u64;
+        let base_hi = high & WINDOW_HI_MASK;
+        let hi_blk = (high >> 44) as u32;
         let kh = extent_key(high);
-        let _ = extent_to_offset(kh, base_hi);
+        assert_eq!(extent_to_offset(kh ^ hi_blk, base_hi), Some(high));
+    }
+
+    #[test]
+    fn high_offsets_above_16_tib_invert_cleanly_and_never_alias_in_pending_ring() {
+        const WIN1: u64 = 1u64 << 44; // 16 TiB
+        const WIN1_NEXT: u64 = WIN1 + BLOCK_BYTES;
+        const WIN0_LAST: u64 = WIN1 - BLOCK_BYTES;
+
+        // Confirm folded u32 key collides between offset 4096 (win 0) and 1<<44 (win 1).
+        assert_eq!(extent_key(BLOCK_BYTES), extent_key(WIN1));
+
+        // G2a: Sequential reads at 1<<44 -> (1<<44)+4096 must predict (1<<44)+4096 (not 1<<44!).
+        let mut hook = PrefetchHook::new();
+        for _ in 0..3 {
+            let _ = hook.on_read(AdvisoryMode::On, WIN1, BLOCK_BYTES);
+            let _ = hook.on_read(AdvisoryMode::On, WIN1_NEXT, BLOCK_BYTES);
+        }
+        let hint = hook
+            .on_read(AdvisoryMode::On, WIN1, BLOCK_BYTES)
+            .expect("warmed 1<<44 must predict (1<<44)+4096");
+        assert_eq!(hint.offsets()[0], WIN1_NEXT);
+        assert!(hook.pending.contains(WIN1_NEXT));
+        // Reading WIN0's aliased offset must NOT match WIN1_NEXT in PendingRing.
+        hook.on_write_invalidate(BLOCK_BYTES, BLOCK_BYTES, false);
+        assert!(hook.pending.contains(WIN1_NEXT));
+
+        // PendingRing must distinguish full 64-bit offsets with identical folded u32 keys.
+        let mut ring = PendingRing::new();
+        assert_eq!(ring.insert(BLOCK_BYTES), (1, 0));
+        assert!(ring.contains(BLOCK_BYTES));
+        assert!(!ring.contains(WIN1));
+        assert!(!ring.consume(WIN1));
+        assert!(ring.contains(BLOCK_BYTES));
+        assert_eq!(ring.invalidate_range(WIN1, BLOCK_BYTES), 0);
+        assert!(ring.contains(BLOCK_BYTES));
+        assert_eq!(ring.insert(WIN1), (1, 0));
+        assert_eq!(ring.invalidate_range(WIN1, BLOCK_BYTES), 1);
+        assert!(ring.contains(BLOCK_BYTES));
+        assert!(!ring.contains(WIN1));
+
+        // G2b: Cross-16-TiB boundary (1<<44)-4096 -> 1<<44 must NOT record a wrap edge.
+        let mut cross = PrefetchHook::new();
+        for _ in 0..4 {
+            let _ = cross.on_read(AdvisoryMode::On, WIN0_LAST, BLOCK_BYTES);
+            let _ = cross.on_read(AdvisoryMode::On, WIN1, BLOCK_BYTES);
+        }
+        assert_eq!(
+            cross.on_read(AdvisoryMode::On, WIN0_LAST, BLOCK_BYTES),
+            None,
+            "must not emit wrapped window-0 prediction for cross-16-TiB read"
+        );
+    }
+
+    #[test]
+    fn pending_invalidation_handles_u64_max_boundary_without_saturation_miss() {
+        let last_block: u64 = 0xFFFF_FFFF_FFFF_F000;
+        let prev_block: u64 = 0xFFFF_FFFF_FFFF_E000;
+
+        let mut ring = PendingRing::new();
+        assert_eq!(ring.insert(last_block), (1, 0));
+        assert_eq!(ring.insert(prev_block), (1, 0));
+
+        // Zero-length write is always a no-op.
+        assert_eq!(ring.invalidate_range(u64::MAX, 0), 0);
+        assert!(ring.contains(last_block));
+
+        // 1-byte write at u64::MAX overlaps [0xFFFF_FFFF_FFFF_F000, 0xFFFF_FFFF_FFFF_FFFF]
+        // and must invalidate last_block while leaving prev_block untouched.
+        assert_eq!(ring.invalidate_range(u64::MAX, 1), 1);
+        assert!(!ring.contains(last_block));
+        assert!(ring.contains(prev_block));
+    }
+
+    #[test]
+    fn multi_block_reads_predict_from_tail_and_never_self_prefetch() {
+        const CHUNK: u64 = 64 * 1024;
+        let mut hook = PrefetchHook::new();
+
+        // Warm intra-chunk transition 0 -> 4096 that would self-prefetch if read start were used.
+        for _ in 0..3 {
+            let _ = hook.on_read(AdvisoryMode::On, FS_BASE, BLOCK_BYTES);
+            let _ = hook.on_read(AdvisoryMode::On, FS_BASE + BLOCK_BYTES, BLOCK_BYTES);
+        }
+        // Prime tail block (15) -> interior block (5) to prove overlap filter rejects it too.
+        let tail0 = FS_BASE + 15 * BLOCK_BYTES;
+        let interior5 = FS_BASE + 5 * BLOCK_BYTES;
+        for _ in 0..4 {
+            let _ = hook.on_read(AdvisoryMode::On, tail0, BLOCK_BYTES);
+            let _ = hook.on_read(AdvisoryMode::On, interior5, BLOCK_BYTES);
+        }
+        assert_eq!(
+            hook.on_read(AdvisoryMode::On, FS_BASE, CHUNK),
+            None,
+            "hint overlapping [offset..offset+CHUNK) must be rejected"
+        );
+
+        // Now run sequential 64 KiB reads; hints must come strictly outside [offset..offset+CHUNK).
+        let mut seq_hook = PrefetchHook::new();
+        let mut hints = 0usize;
+        for _run in 0..5 {
+            for idx in 0u64..8 {
+                let off = FS_BASE + idx * CHUNK;
+                if let Some(h) = seq_hook.on_read(AdvisoryMode::On, off, CHUNK) {
+                    hints += 1;
+                    for &p_off in h.offsets() {
+                        let p_last = p_off.saturating_add(BLOCK_BYTES - 1);
+                        let r_last = off.saturating_add(CHUNK - 1);
+                        assert!(
+                            p_last < off || p_off > r_last,
+                            "hint {p_off:#x} self-prefetched inside [{off:#x}..={r_last:#x}]"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(hints > 0);
+        assert!(seq_hook.telemetry().hits > 0);
+    }
+
+    #[test]
+    fn off_gen_counter_forces_cold_reset_across_unobserved_off_pulse() {
+        let sw = AdvisorySwitch::new(AdvisoryMode::On);
+        let mut hook = PrefetchHook::new();
+        assert_eq!(sw.off_gen(), 0);
+
+        for _ in 0..3 {
+            let (mode, g) = sw.snapshot();
+            hook.sync_off_gen(g);
+            let _ = hook.on_read(mode, FS_BASE, BLOCK_BYTES);
+            let _ = hook.on_read(mode, FS_BASE + BLOCK_BYTES, BLOCK_BYTES);
+        }
+        assert!(hook.oracle().stats().occupied_buckets > 0);
+        assert!(hook.telemetry().total_reads() > 0);
+
+        // Transient On -> Off -> On pulse unobserved by hook.
+        sw.set_mode(AdvisoryMode::Off);
+        assert_eq!(sw.off_gen(), 1);
+        sw.set_mode(AdvisoryMode::On);
+        assert_eq!(sw.off_gen(), 1);
+
+        let (mode, g) = sw.snapshot();
+        assert_eq!(mode, AdvisoryMode::On);
+        hook.sync_off_gen(g);
+        assert_eq!(hook.oracle().stats().occupied_buckets, 0);
+        assert_eq!(hook.telemetry(), PrefetchTelemetry::zero());
+        assert_eq!(hook.last_offset, None);
+
+        // kill() and invalid store_raw() also bump off_gen when leaving Shadow/On.
+        sw.kill();
+        assert_eq!(sw.off_gen(), 2);
+        assert_eq!(sw.transition(AdvisoryMode::Off, AdvisoryMode::Shadow), Ok(AdvisoryMode::Shadow));
+        assert_eq!(sw.off_gen(), 2);
+        sw.store_raw(0xFE);
+        assert_eq!(sw.mode(), AdvisoryMode::Off);
+        assert_eq!(sw.off_gen(), 3);
+        // Self-transition Off -> Off does not bump off_gen.
+        sw.set_mode(AdvisoryMode::Off);
+        assert_eq!(sw.off_gen(), 3);
     }
 }

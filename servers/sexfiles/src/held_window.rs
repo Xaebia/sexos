@@ -24,6 +24,10 @@
 /// Filesystem block size (4 KiB), matching `sexfs::BLOCK` and `BLOCK_MAX_XFER`.
 pub const BLOCK_BYTES: u64 = 4096;
 
+// Crate builds share `crate::soma_prefetch_hook::PREFETCH_SWITCH`.
+// Standalone `rustc --test held_window.rs` compiles this file as a crate root,
+// so `#[cfg(test)]` pulls in `soma_prefetch_hook.rs` via `#[path]` — which
+// isolates a test-local `PREFETCH_SWITCH` static (all tests pass local switches).
 #[cfg(not(test))]
 use crate::soma_prefetch_hook as prefetch;
 #[cfg(test)]
@@ -201,13 +205,14 @@ impl HeldWindow {
 
     /// Invalidates held data if a primary-disk write to `[offset..offset+bytes)`
     /// overlaps the held disk byte range `[at..at+len)`.
+    /// Uses inclusive last-byte overlap to stay exact up to `u64::MAX`.
     pub fn written(&mut self, offset: u64, bytes: u64) {
         if self.len == 0 || bytes == 0 {
             return;
         }
-        let held_end = self.at.saturating_add(self.len);
-        let write_end = offset.saturating_add(bytes);
-        if offset < held_end && self.at < write_end {
+        let held_last = self.at.saturating_add(self.len - 1);
+        let write_last = offset.saturating_add(bytes - 1);
+        if offset <= held_last && self.at <= write_last {
             self.drop_all();
         }
     }
@@ -252,9 +257,15 @@ impl HeldWindow {
 
     /// Default-`Off` advisory read-ahead lookup over `HeldWindow`.
     ///
+    /// Staged for the `x17` `sexfiles` integration PR (`fs_service.rs` remains
+    /// untouched here): wire `Disk::from_held` (not `Disk::holds`, which is a
+    /// read-only probe) together with `drop_all_advised` / `written_advised` once
+    /// the `x17` DMA hint consumer and `soma_ab.py` telemetry reader land.
+    ///
     /// - `Off` (default): single `Acquire` atomic load fast path, bit-for-bit
     ///   identical to [`Self::find`], returning `(hit, None)`. Resets `hook`
-    ///   exactly once when transitioning into `Off`.
+    ///   exactly once when transitioning into `Off` (including across unobserved
+    ///   `On -> Off -> On` pulses via `off_gen`).
     /// - `Shadow`: records counterfactual `(last_offset, offset)` predictions and
     ///   exact `[soma.prefetch]` telemetry without returning an active hint.
     /// - `On`: returns a bounded [`prefetch::PrefetchHint`] only when the
@@ -267,7 +278,8 @@ impl HeldWindow {
         switch: &prefetch::AdvisorySwitch,
         hook: &mut prefetch::PrefetchHook,
     ) -> (Option<usize>, Option<prefetch::PrefetchHint>) {
-        let mode = switch.mode();
+        let (mode, off_gen) = switch.snapshot();
+        hook.sync_off_gen(off_gen);
         if mode == prefetch::AdvisoryMode::Off {
             if hook.needs_off_reset() {
                 hook.reset();
@@ -280,6 +292,7 @@ impl HeldWindow {
     }
 
     /// Drops all held data and invalidates pending prefetch hints when enabled.
+    /// Staged for the `x17` `sexfiles` integration PR.
     #[allow(dead_code)]
     pub fn drop_all_advised(
         &mut self,
@@ -287,7 +300,9 @@ impl HeldWindow {
         hook: &mut prefetch::PrefetchHook,
     ) {
         self.drop_all();
-        if switch.mode() == prefetch::AdvisoryMode::Off {
+        let (mode, off_gen) = switch.snapshot();
+        hook.sync_off_gen(off_gen);
+        if mode == prefetch::AdvisoryMode::Off {
             if hook.needs_off_reset() {
                 hook.reset();
             }
@@ -298,6 +313,7 @@ impl HeldWindow {
 
     /// Invalidates overlapping held data and any overlapping pending prefetch
     /// hints without ever bypassing write invalidation.
+    /// Staged for the `x17` `sexfiles` integration PR.
     #[allow(dead_code)]
     pub fn written_advised(
         &mut self,
@@ -308,7 +324,9 @@ impl HeldWindow {
     ) {
         let was_empty = self.len == 0;
         self.written(offset, bytes);
-        if switch.mode() == prefetch::AdvisoryMode::Off {
+        let (mode, off_gen) = switch.snapshot();
+        hook.sync_off_gen(off_gen);
+        if mode == prefetch::AdvisoryMode::Off {
             if hook.needs_off_reset() {
                 hook.reset();
             }
@@ -540,6 +558,17 @@ mod tests {
         // Write wrapping from below FS_BASE via saturation must still invalidate if overlapping.
         h.written(FS_BASE - 10, u64::MAX);
         assert!(h.is_empty());
+
+        // G3: Inclusive last-byte overlap catches 1-byte write at u64::MAX against last block.
+        h.keep(0xFFFF_FFFF_FFFF_F000, BLOCK_BYTES);
+        h.written(u64::MAX, 0);
+        assert!(!h.is_empty());
+        h.written(u64::MAX, 1);
+        assert!(h.is_empty());
+        // Adjacent block immediately below [0xFFFF_FFFF_FFFF_F000..=u64::MAX] is untouched.
+        h.keep(0xFFFF_FFFF_FFFF_E000, BLOCK_BYTES);
+        h.written(0xFFFF_FFFF_FFFF_F000, 1);
+        assert!(!h.is_empty());
     }
 
     #[test]
@@ -654,5 +683,29 @@ mod tests {
         h.apply_block_op_advised(OP_SHUTDOWN, 0, 0, &sw, &mut hook);
         assert!(h.is_empty());
         assert_eq!(hook.telemetry().invalidations, inv_before + 1);
+    }
+
+    #[test]
+    fn find_advised_resets_cold_after_unobserved_on_off_on_pulse() {
+        let mut h = HeldWindow::new();
+        let sw = prefetch::AdvisorySwitch::new(prefetch::AdvisoryMode::On);
+        let mut hook = prefetch::PrefetchHook::new();
+
+        h.keep(FS_BASE, BUF_4M);
+        for _ in 0..3 {
+            let _ = h.find_advised(FS_BASE, BLOCK_BYTES, &sw, &mut hook);
+            let _ = h.find_advised(FS_BASE + BLOCK_BYTES, BLOCK_BYTES, &sw, &mut hook);
+        }
+        assert!(hook.oracle().stats().occupied_buckets > 0);
+
+        // Pulse Off -> On without calling find_advised while Off.
+        sw.set_mode(prefetch::AdvisoryMode::Off);
+        sw.set_mode(prefetch::AdvisoryMode::On);
+        assert_eq!(sw.off_gen(), 1);
+
+        let (_, hint) = h.find_advised(FS_BASE, BLOCK_BYTES, &sw, &mut hook);
+        assert_eq!(hint, None);
+        assert_eq!(hook.telemetry().hits, 0);
+        assert_eq!(hook.telemetry().misses, 1);
     }
 }
