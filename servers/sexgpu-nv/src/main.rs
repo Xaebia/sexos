@@ -1600,6 +1600,10 @@ fn serve_until_release(
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     let mut clocks = clock_readout::Readout::new();
     loop {
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        if let Some(rt) = nvk_rt.as_deref_mut() {
+            rt.mark_awake();
+        }
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             // Display's frames for Organza (OP_FRAME / OP_FORGET).
             #[cfg(feature = "organza-service")]
@@ -1613,6 +1617,10 @@ fn serve_until_release(
                     rt.set_irq_masked(bar0, asleep);
                 }
                 if !asleep && !reset::check_bar0_health(bar0) {
+                    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+                    if let Some(rt) = nvk_rt.as_deref_mut() {
+                        rt.disarm_awake();
+                    }
                     let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
                     log!("[nvidia.sleep] wake_fault=bar0_lost recovery={:?}", outcome);
                     park()
@@ -1633,7 +1641,7 @@ fn serve_until_release(
                 if let Some(rt) = nvk_rt.as_deref_mut() {
                     // A wait that must wait is answered below, on a later pass, so
                     // other programs' calls go on meanwhile.
-                    if rt.defer_wait(&m) {
+                    if rt.defer_wait(session, bar0, &m) {
                         continue;
                     }
                     let value = rt.handle(session, bar0, m);
@@ -1699,6 +1707,10 @@ fn serve_until_release(
             let _ = sex_pdx::pdx_reply(m.caller_pd, n::RELEASE_BUSY);
         }
         if !reset::check_bar0_health(bar0) {
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if let Some(rt) = nvk_rt.as_deref_mut() {
+                rt.disarm_awake();
+            }
             let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
             log!("[nvidia.release] fault=bar0_lost recovery={:?}", outcome);
             park()
@@ -1710,6 +1722,10 @@ fn serve_until_release(
         }
         let _ = taken;
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if let Some(rt) = nvk_rt.as_deref_mut() {
+                rt.disarm_awake();
+            }
             let kind = reset::classify_error(&error);
             let outcome = reset::handle_device_fault(kind, bar0);
             log!("[nvidia.release] stopped events={:?} holding=1 recovery={:?}", error, outcome);
