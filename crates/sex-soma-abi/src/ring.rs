@@ -232,30 +232,49 @@ impl DekkerDoorbell {
                     .store(n.wrapping_add(1), Ordering::Relaxed);
                 false
             }
-            _ => {
-                if self
-                    .awake
-                    .awake
-                    .compare_exchange(
-                        AWAKE_SLEEPING,
-                        AWAKE_NOTIFIED,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    )
-                    .is_ok()
-                {
+            AWAKE_SLEEPING => match self.awake.awake.compare_exchange(
+                AWAKE_SLEEPING,
+                AWAKE_NOTIFIED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
                     let n = self.producer.wakes_needed.load(Ordering::Relaxed);
                     self.producer
                         .wakes_needed
                         .store(n.wrapping_add(1), Ordering::Relaxed);
                     true
-                } else {
+                }
+                Err(AWAKE_ACTIVE) => {
                     let n = self.producer.wakes_suppressed.load(Ordering::Relaxed);
                     self.producer
                         .wakes_suppressed
                         .store(n.wrapping_add(1), Ordering::Relaxed);
                     false
                 }
+                Err(AWAKE_NOTIFIED) => {
+                    let n = self.producer.wakes_coalesced.load(Ordering::Relaxed);
+                    self.producer
+                        .wakes_coalesced
+                        .store(n.wrapping_add(1), Ordering::Relaxed);
+                    false
+                }
+                Err(_) => {
+                    let n = self.producer.wakes_needed.load(Ordering::Relaxed);
+                    self.producer
+                        .wakes_needed
+                        .store(n.wrapping_add(1), Ordering::Relaxed);
+                    true
+                }
+            },
+            _ => {
+                // Fail open on unexpected/corrupted shared-memory state values (>= 3):
+                // never suppress a wake.
+                let n = self.producer.wakes_needed.load(Ordering::Relaxed);
+                self.producer
+                    .wakes_needed
+                    .store(n.wrapping_add(1), Ordering::Relaxed);
+                true
             }
         }
     }
@@ -698,5 +717,35 @@ impl AtomicPolicySlot {
 impl Default for AtomicPolicySlot {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unexpected_awake_state_fails_open() {
+        for bad_state in [3u32, 42, u32::MAX] {
+            let db = DekkerDoorbell::new();
+            db.awake.awake.store(bad_state, Ordering::SeqCst);
+            assert!(!db.is_awake());
+            assert_eq!(db.state(), bad_state);
+
+            assert!(db.needs_wake_after_release());
+            assert!(db.needs_wake_after_seqcst());
+
+            let ring = TelepathyRing::<4>::new();
+            assert_eq!(
+                ring.try_push_notify(TelepathyPacket([0u8; 16]), &db),
+                PushNotify::PushedWake
+            );
+            assert_eq!(db.state(), bad_state);
+
+            let st = db.stats();
+            assert_eq!(st.wakes_needed, 3);
+            assert_eq!(st.wakes_suppressed, 0);
+            assert_eq!(st.wakes_coalesced, 0);
+        }
     }
 }

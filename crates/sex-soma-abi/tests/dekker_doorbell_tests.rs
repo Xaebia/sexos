@@ -3,12 +3,10 @@
 
 use core::hint::black_box;
 use core::mem::{align_of, size_of};
-use sex_soma_abi::ring::{
-    DekkerDoorbell, PushNotify, SleepDecision, AWAKE_ACTIVE, AWAKE_NOTIFIED, AWAKE_SLEEPING,
-};
+use sex_soma_abi::ring::{AWAKE_ACTIVE, AWAKE_NOTIFIED, AWAKE_SLEEPING};
 use sex_soma_abi::{
-    AdvisoryPolicySlot, JepaDomain, SurpriseEvent, SurpriseRing, TelepathyPacket, TelepathyRing,
-    VERIFY_RAY_ENERGY_CONSERVED,
+    AdvisoryPolicySlot, DekkerDoorbell, JepaDomain, PushNotify, SleepDecision, SurpriseEvent,
+    SurpriseRing, TelepathyPacket, TelepathyRing, VERIFY_RAY_ENERGY_CONSERVED,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
@@ -107,6 +105,18 @@ fn cache_line_size_and_abi_contracts() {
 
     let db_awake = DekkerDoorbell::new_awake();
     assert!(db_awake.is_awake());
+}
+
+#[test]
+fn root_reexport_smoke() {
+    let db: sex_soma_abi::DekkerDoorbell = sex_soma_abi::DekkerDoorbell::new();
+    let ring = TelepathyRing::<4>::new();
+    let pushed: sex_soma_abi::PushNotify = ring.try_push_notify(pkt_from_seq(1), &db);
+    assert_eq!(pushed, sex_soma_abi::PushNotify::PushedWake);
+    let decision: sex_soma_abi::SleepDecision = ring.prepare_sleep(&db);
+    assert_eq!(decision, sex_soma_abi::SleepDecision::HasWork);
+    assert_eq!(seq_from_pkt(ring.try_pop().unwrap()), 1);
+    assert_eq!(ring.prepare_sleep(&db), sex_soma_abi::SleepDecision::MaySleep);
 }
 
 #[test]
