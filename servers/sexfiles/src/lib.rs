@@ -24,6 +24,7 @@ mod restricted_load;
 mod restricted_data;
 mod handle_table;
 mod held_window;
+pub mod soma_prefetch_hook;
 mod fs_service;
 mod file_locks;
 mod versions;

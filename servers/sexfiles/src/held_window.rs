@@ -24,6 +24,12 @@
 /// Filesystem block size (4 KiB), matching `sexfs::BLOCK` and `BLOCK_MAX_XFER`.
 pub const BLOCK_BYTES: u64 = 4096;
 
+#[cfg(not(test))]
+use crate::soma_prefetch_hook as prefetch;
+#[cfg(test)]
+#[path = "soma_prefetch_hook.rs"]
+mod prefetch;
+
 /// Minimum shared block buffer length (`2 * BLOCK_BYTES = 8 KiB`) required to
 /// retain trailing read-ahead past a single-block prefix scratch window.
 pub const MIN_PARTITIONED_BUF_BYTES: u64 = 2 * BLOCK_BYTES;
@@ -244,6 +250,95 @@ impl HeldWindow {
         self.used = self.used.max(end);
     }
 
+    /// Default-`Off` advisory read-ahead lookup over `HeldWindow`.
+    ///
+    /// - `Off` (default): single `Acquire` atomic load fast path, bit-for-bit
+    ///   identical to [`Self::find`], returning `(hit, None)`. Resets `hook`
+    ///   exactly once when transitioning into `Off`.
+    /// - `Shadow`: records counterfactual `(last_offset, offset)` predictions and
+    ///   exact `[soma.prefetch]` telemetry without returning an active hint.
+    /// - `On`: returns a bounded [`prefetch::PrefetchHint`] only when the
+    ///   adaptive waste throttle allows; never mutates or corrupts held data.
+    #[allow(dead_code)]
+    pub fn find_advised(
+        &self,
+        offset: u64,
+        bytes: u64,
+        switch: &prefetch::AdvisorySwitch,
+        hook: &mut prefetch::PrefetchHook,
+    ) -> (Option<usize>, Option<prefetch::PrefetchHint>) {
+        let mode = switch.mode();
+        if mode == prefetch::AdvisoryMode::Off {
+            if hook.needs_off_reset() {
+                hook.reset();
+            }
+            return (self.find(offset, bytes), None);
+        }
+        let hit = self.find(offset, bytes);
+        let hint = hook.on_read(mode, offset, bytes);
+        (hit, hint)
+    }
+
+    /// Drops all held data and invalidates pending prefetch hints when enabled.
+    #[allow(dead_code)]
+    pub fn drop_all_advised(
+        &mut self,
+        switch: &prefetch::AdvisorySwitch,
+        hook: &mut prefetch::PrefetchHook,
+    ) {
+        self.drop_all();
+        if switch.mode() == prefetch::AdvisoryMode::Off {
+            if hook.needs_off_reset() {
+                hook.reset();
+            }
+            return;
+        }
+        hook.on_drop_all();
+    }
+
+    /// Invalidates overlapping held data and any overlapping pending prefetch
+    /// hints without ever bypassing write invalidation.
+    #[allow(dead_code)]
+    pub fn written_advised(
+        &mut self,
+        offset: u64,
+        bytes: u64,
+        switch: &prefetch::AdvisorySwitch,
+        hook: &mut prefetch::PrefetchHook,
+    ) {
+        let was_empty = self.len == 0;
+        self.written(offset, bytes);
+        if switch.mode() == prefetch::AdvisoryMode::Off {
+            if hook.needs_off_reset() {
+                hook.reset();
+            }
+            return;
+        }
+        let dropped_held = !was_empty && self.len == 0;
+        hook.on_write_invalidate(offset, bytes, dropped_held);
+    }
+
+    /// Applies `classify_block_op` to both `HeldWindow` and the advisory hook.
+    #[allow(dead_code)]
+    pub fn apply_block_op_advised(
+        &mut self,
+        opcode: u64,
+        arg0: u64,
+        arg1: u64,
+        switch: &prefetch::AdvisorySwitch,
+        hook: &mut prefetch::PrefetchHook,
+    ) {
+        match classify_block_op(opcode, arg0, arg1) {
+            BlockOpEffect::None => {}
+            BlockOpEffect::Clobber(bytes) => self.clobbered(bytes),
+            BlockOpEffect::Write { offset, bytes } => {
+                self.clobbered(bytes);
+                self.written_advised(offset, bytes, switch, hook);
+            }
+            BlockOpEffect::DropAll => self.drop_all_advised(switch, hook),
+        }
+    }
+
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -459,5 +554,105 @@ mod tests {
         // Once the 64-read cooldown expires and prior window is cleared, keeping resumes.
         h.drop_all();
         assert!(h.may_keep());
+    }
+
+    #[test]
+    fn default_off_find_advised_is_bit_for_bit_identical_to_stock() {
+        let mut h = HeldWindow::new();
+        let sw = prefetch::AdvisorySwitch::off();
+        let mut hook = prefetch::PrefetchHook::new();
+
+        h.keep(FS_BASE, BUF_4M);
+        for blk in 0..64u64 {
+            let off = FS_BASE + blk * BLOCK_BYTES;
+            let stock = h.find(off, BLOCK_BYTES);
+            let (advised, hint) = h.find_advised(off, BLOCK_BYTES, &sw, &mut hook);
+            assert_eq!(advised, stock);
+            assert_eq!(hint, None);
+        }
+        h.written_advised(FS_BASE + 8 * BLOCK_BYTES, BLOCK_BYTES, &sw, &mut hook);
+        assert!(h.is_empty());
+        assert_eq!(hook.telemetry(), prefetch::PrefetchTelemetry::zero());
+    }
+
+    #[test]
+    fn shadow_mode_tracks_reads_without_altering_held_data_or_emitting_hints() {
+        let mut h = HeldWindow::new();
+        let sw = prefetch::AdvisorySwitch::new(prefetch::AdvisoryMode::Shadow);
+        let mut hook = prefetch::PrefetchHook::new();
+
+        h.keep(FS_BASE, BUF_4M);
+        for _run in 0..4 {
+            for blk in 0..32u64 {
+                let off = FS_BASE + blk * BLOCK_BYTES;
+                h.reserve_scratch(BUF_4M, BLOCK_BYTES);
+                let stock = h.find(off, BLOCK_BYTES);
+                let (advised, hint) = h.find_advised(off, BLOCK_BYTES, &sw, &mut hook);
+                assert_eq!(advised, stock);
+                assert_eq!(hint, None, "Shadow mode must never emit hints");
+            }
+        }
+        let t = hook.telemetry();
+        assert!(t.hits > 0);
+        assert_eq!(t.active_hints_returned, 0);
+        assert!(t.waste_bps() < 1000);
+    }
+
+    #[test]
+    fn on_mode_emits_bounded_hints_and_respects_write_and_off_invalidation() {
+        let mut h = HeldWindow::new();
+        let sw = prefetch::AdvisorySwitch::new(prefetch::AdvisoryMode::On);
+        let mut hook = prefetch::PrefetchHook::new();
+
+        h.keep(FS_BASE, BUF_4M);
+        let mut emitted = 0usize;
+        for _run in 0..3 {
+            for blk in 0..32u64 {
+                let off = FS_BASE + blk * BLOCK_BYTES;
+                let (found, hint) = h.find_advised(off, BLOCK_BYTES, &sw, &mut hook);
+                assert_eq!(found, h.find(off, BLOCK_BYTES));
+                if let Some(ph) = hint {
+                    assert!(ph.count >= 1 && ph.count <= 2);
+                    emitted += 1;
+                }
+            }
+        }
+        assert!(emitted > 0);
+
+        // Read block 10 -> predicts block 11, then overlapping write invalidates both.
+        let (_, hint) = h.find_advised(FS_BASE + 10 * BLOCK_BYTES, BLOCK_BYTES, &sw, &mut hook);
+        assert!(hint.is_some());
+        h.apply_block_op_advised(OP_WRITE, FS_BASE + 11 * BLOCK_BYTES, 512, &sw, &mut hook);
+        assert!(h.is_empty());
+        assert!(hook.telemetry().invalidations >= 1);
+
+        // Flip to Off -> next find_advised performs full reset and returns None.
+        sw.set_mode(prefetch::AdvisoryMode::Off);
+        let (_, hint_off) = h.find_advised(FS_BASE + 12 * BLOCK_BYTES, BLOCK_BYTES, &sw, &mut hook);
+        assert_eq!(hint_off, None);
+        assert_eq!(hook.telemetry(), prefetch::PrefetchTelemetry::zero());
+    }
+
+    #[test]
+    fn apply_block_op_advised_preserves_oracle_on_queries_and_drops_on_destructive() {
+        let mut h = HeldWindow::new();
+        let sw = prefetch::AdvisorySwitch::new(prefetch::AdvisoryMode::On);
+        let mut hook = prefetch::PrefetchHook::new();
+
+        h.keep(FS_BASE, BUF_4M);
+        for _run in 0..3 {
+            for blk in 0..16u64 {
+                let _ = h.find_advised(FS_BASE + blk * BLOCK_BYTES, BLOCK_BYTES, &sw, &mut hook);
+            }
+        }
+        let inv_before = hook.telemetry().invalidations;
+        h.apply_block_op_advised(OP_CAPACITY, 0, 0, &sw, &mut hook);
+        h.apply_block_op_advised(OP_READ, 0, 4096, &sw, &mut hook);
+        assert_eq!(hook.telemetry().invalidations, inv_before);
+        assert!(!h.is_empty());
+
+        h.apply_block_op_advised(OP_SHUTDOWN, 0, 0, &sw, &mut hook);
+        assert!(h.is_empty());
+        assert_eq!(hook.telemetry().invalidations, inv_before + 1);
     }
 }
