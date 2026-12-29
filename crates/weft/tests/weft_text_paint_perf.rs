@@ -3,8 +3,10 @@
 //! and `weft::paint`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::Arc;
 
 use weft::geom::Rect;
 use weft::paint::Painter;
@@ -13,19 +15,39 @@ use weft::theme::Color;
 
 struct CountingAlloc;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static TEST_LOCK: RwLock<()> = RwLock::new(());
+/// Count of threads currently inside `count_allocs`. Keeps the allocator fast
+/// path to one relaxed atomic load when idle while remaining exact when
+/// multiple test threads measure concurrently.
+static ACTIVE_TRACKERS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static TRACK_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+#[inline(always)]
+fn record_thread_alloc() {
+    if ACTIVE_TRACKERS.load(Ordering::Relaxed) != 0 {
+        let _ = TRACK_THREAD.try_with(|tracking| {
+            if tracking.get() {
+                let _ = THREAD_ALLOCS.try_with(|count| count.set(count.get() + 1));
+            }
+        });
+    }
+}
+
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_thread_alloc();
         unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_thread_alloc();
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -33,20 +55,51 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_thread_alloc();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
+struct TrackingGuard {
+    prev_tracking: bool,
+    prev_allocs: usize,
+}
+
+impl TrackingGuard {
+    fn enter() -> Self {
+        let prev_tracking = TRACK_THREAD.with(|t| t.get());
+        let prev_allocs = THREAD_ALLOCS.with(|c| c.replace(0));
+        ACTIVE_TRACKERS.fetch_add(1, Ordering::Acquire);
+        TRACK_THREAD.with(|t| t.set(true));
+        Self { prev_tracking, prev_allocs }
+    }
+
+    fn finish(self) -> usize {
+        let n = THREAD_ALLOCS.with(|c| c.get());
+        drop(self);
+        n
+    }
+}
+
+impl Drop for TrackingGuard {
+    fn drop(&mut self) {
+        let _ = TRACK_THREAD.try_with(|t| t.set(self.prev_tracking));
+        let _ = THREAD_ALLOCS.try_with(|c| {
+            let cur = c.get();
+            c.set(if self.prev_tracking {
+                self.prev_allocs + cur
+            } else {
+                self.prev_allocs
+            });
+        });
+        ACTIVE_TRACKERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let _exclusive = TEST_LOCK.write().unwrap();
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    let guard = TrackingGuard::enter();
     let out = f();
-    TRACKING.store(false, Ordering::SeqCst);
-    let n = ALLOC_COUNT.load(Ordering::SeqCst);
+    let n = guard.finish();
     (out, n)
 }
 
@@ -180,36 +233,32 @@ fn measure_fit_and_wrap_match_reference_and_avoid_allocs() {
     let widths = [-10.0, 0.0, 1.0, 12.0, 35.0, 80.0, 160.0, 1000.0, f32::NAN];
     let faces = [Face::Sans, Face::Sans.bold(), Face::Mono, Face::Mono.italic()];
 
-    {
-        let _shared = TEST_LOCK.read().unwrap();
-        let fonts = Fonts::new();
-        for &face in &faces {
-            for &px in &[10.0, 14.0, 20.0] {
-                for &text in &samples {
-                    let mut adv = Vec::new();
-                    fonts.advances(face, px, text, &mut adv);
-                    assert_eq!(adv.len(), text.chars().count(), "{text:?}");
-                    let mut visited = Vec::new();
-                    fonts.visit_advances(face, px, text, |bi, ch, a| visited.push((bi, ch, a)));
-                    let expected_chars: Vec<(usize, char)> = text.char_indices().collect();
-                    assert_eq!(visited.len(), expected_chars.len());
-                    for ((bi, ch, a), ((ebi, ech), ea)) in visited.into_iter().zip(expected_chars.into_iter().zip(adv.iter())) {
-                        assert_eq!(bi, ebi);
-                        assert_eq!(ch, ech);
-                        assert_eq!(a.to_bits(), ea.to_bits());
-                    }
-                    let sum: f32 = adv.iter().copied().fold(0.0f32, |acc, x| acc + x);
-                    assert_eq!(fonts.measure(face, px, text).to_bits(), sum.to_bits());
-                    for &w in &widths {
-                        assert_eq!(fonts.fit(face, px, text, w), ref_fit(&fonts, face, px, text, w), "fit {text:?} w={w}");
-                        assert_eq!(fonts.wrap(face, px, text, w), ref_wrap(&fonts, face, px, text, w), "wrap {text:?} w={w}");
-                    }
+    let fonts = Fonts::new();
+    for &face in &faces {
+        for &px in &[10.0, 14.0, 20.0] {
+            for &text in &samples {
+                let mut adv = Vec::new();
+                fonts.advances(face, px, text, &mut adv);
+                assert_eq!(adv.len(), text.chars().count(), "{text:?}");
+                let mut visited = Vec::new();
+                fonts.visit_advances(face, px, text, |bi, ch, a| visited.push((bi, ch, a)));
+                let expected_chars: Vec<(usize, char)> = text.char_indices().collect();
+                assert_eq!(visited.len(), expected_chars.len());
+                for ((bi, ch, a), ((ebi, ech), ea)) in visited.into_iter().zip(expected_chars.into_iter().zip(adv.iter())) {
+                    assert_eq!(bi, ebi);
+                    assert_eq!(ch, ech);
+                    assert_eq!(a.to_bits(), ea.to_bits());
+                }
+                let sum: f32 = adv.iter().copied().fold(0.0f32, |acc, x| acc + x);
+                assert_eq!(fonts.measure(face, px, text).to_bits(), sum.to_bits());
+                for &w in &widths {
+                    assert_eq!(fonts.fit(face, px, text, w), ref_fit(&fonts, face, px, text, w), "fit {text:?} w={w}");
+                    assert_eq!(fonts.wrap(face, px, text, w), ref_wrap(&fonts, face, px, text, w), "wrap {text:?} w={w}");
                 }
             }
         }
     }
 
-    let fonts = Fonts::new();
     let (w, allocs) = count_allocs(|| fonts.measure(Face::Sans, 14.0, "Hello, Weft zero-alloc measurement!"));
     assert!(w > 100.0);
     assert_eq!(allocs, 0, "measure allocated {allocs} times");
@@ -225,28 +274,24 @@ fn measure_fit_and_wrap_match_reference_and_avoid_allocs() {
 
 #[test]
 fn arena_glyph_cache_parity_zero_alloc_hits_and_rotation() {
-    let mut fonts = {
-        let _shared = TEST_LOCK.read().unwrap();
-        let mut fonts = Fonts::new();
-        let ref_cov = fonts.glyph_for(Face::Sans, 'H', 14.0, 0, 0x000000).unwrap().coverage.clone();
-        let g = fonts.glyph_for_ref(Face::Sans, 'H', 14.0, 0, 0x000000).unwrap();
-        assert_eq!(g.coverage, ref_cov.as_slice());
+    let mut fonts = Fonts::new();
+    let ref_cov = fonts.glyph_for(Face::Sans, 'H', 14.0, 0, 0x000000).unwrap().coverage.clone();
+    let g = fonts.glyph_for_ref(Face::Sans, 'H', 14.0, 0, 0x000000).unwrap();
+    assert_eq!(g.coverage, ref_cov.as_slice());
 
-        // Exercise generational rotation across many sizes/faces/phases/inks without panicking.
-        let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let faces = [Face::Sans, Face::Sans.bold(), Face::Mono, Face::Mono.italic()];
-        for &px in &[12.0, 18.0, 28.0, 42.0, 64.0, 96.0] {
-            for &face in &faces {
-                for ch in chars.chars() {
-                    let g_ref = fonts.glyph_for_ref(face, ch, px, (ch as u8) & 3, 0x101010).unwrap();
-                    assert_eq!(g_ref.coverage.len(), g_ref.w * g_ref.h);
-                }
+    // Exercise generational rotation across many sizes/faces/phases/inks without panicking.
+    let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let faces = [Face::Sans, Face::Sans.bold(), Face::Mono, Face::Mono.italic()];
+    for &px in &[12.0, 18.0, 28.0, 42.0, 64.0, 96.0] {
+        for &face in &faces {
+            for ch in chars.chars() {
+                let g_ref = fonts.glyph_for_ref(face, ch, px, (ch as u8) & 3, 0x101010).unwrap();
+                assert_eq!(g_ref.coverage.len(), g_ref.w * g_ref.h);
             }
         }
-        // Warm up a small hot glyph and confirm subsequent hits allocate zero times.
-        let _ = fonts.glyph_for_ref(Face::Sans, 'W', 16.0, 1, 0x000000).unwrap();
-        fonts
-    };
+    }
+    // Warm up a small hot glyph and confirm subsequent hits allocate zero times.
+    let _ = fonts.glyph_for_ref(Face::Sans, 'W', 16.0, 1, 0x000000).unwrap();
 
     let (hit_len, allocs) = count_allocs(|| {
         let mut total = 0usize;
@@ -262,7 +307,6 @@ fn arena_glyph_cache_parity_zero_alloc_hits_and_rotation() {
 
 #[test]
 fn div255_and_blend_text_are_exhaustively_bit_exact() {
-    let _shared = TEST_LOCK.read().unwrap();
     for v in 0..=65_534u32 {
         assert_eq!(div255_u16(v), v / 255, "div255_u16 mismatch at {v}");
     }
@@ -304,7 +348,6 @@ fn div255_and_blend_text_are_exhaustively_bit_exact() {
 
 #[test]
 fn painter_text_matches_reference_under_clip_and_alpha() {
-    let _shared = TEST_LOCK.read().unwrap();
     let mut fonts = Fonts::new();
     let cases = [
         ("Weft bit-exact!", Color::hex(0x000000), 0xFFFFFFu32, false),
@@ -362,4 +405,67 @@ fn painter_text_matches_reference_under_clip_and_alpha() {
         assert_eq!(adv_actual.to_bits(), (pen - 4.0).to_bits());
         assert_eq!(actual, expected, "pixel mismatch for {text:?}");
     }
+}
+
+#[test]
+fn count_allocs_is_isolated_from_concurrent_threads_and_observes_local_allocs() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let bg_iters = Arc::new(AtomicUsize::new(0));
+    let bg_stop = Arc::clone(&stop);
+    let bg_count = Arc::clone(&bg_iters);
+    let noise = std::thread::spawn(move || {
+        while !bg_stop.load(Ordering::Relaxed) {
+            let mut buf = Vec::<u8>::with_capacity(64);
+            buf.push(0xA5);
+            black_box(&buf);
+            bg_count.fetch_add(1, Ordering::Release);
+        }
+    });
+
+    while bg_iters.load(Ordering::Acquire) < 64 {
+        std::thread::yield_now();
+    }
+
+    let fonts = Fonts::new();
+    let before = bg_iters.load(Ordering::Acquire);
+    let ((w, fit_cut, observed_bg), allocs) = count_allocs(|| {
+        loop {
+            let w = fonts.measure(Face::Sans, 14.0, "Hello, Weft zero-alloc measurement!");
+            let cut = fonts.fit(
+                Face::Sans,
+                14.0,
+                "a much longer label that definitely truncates",
+                80.0,
+            );
+            let done = bg_iters.load(Ordering::Acquire) - before;
+            if done >= 256 {
+                break (w, cut, done);
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    stop.store(true, Ordering::Release);
+    noise.join().unwrap();
+
+    assert!(w > 100.0);
+    assert!(fit_cut.is_some());
+    assert!(
+        observed_bg >= 256,
+        "expected concurrent noise thread to allocate during count_allocs, saw {observed_bg}"
+    );
+    assert_eq!(
+        allocs, 0,
+        "background thread noise contaminated count_allocs ({allocs} allocs during {observed_bg} bg iters)"
+    );
+
+    let (boxed, allocs) = count_allocs(|| {
+        let b = black_box(Box::new(1u8));
+        *b
+    });
+    assert_eq!(boxed, 1);
+    assert!(
+        allocs >= 1,
+        "CountingAlloc must observe local Box::new(1u8) allocation, got {allocs}"
+    );
 }
