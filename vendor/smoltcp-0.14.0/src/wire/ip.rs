@@ -769,38 +769,173 @@ pub mod checksum {
         ((sum >> 16) as u16) + (sum as u16)
     }
 
+    #[inline(always)]
+    const fn fold_u64(word: u64) -> u16 {
+        let (sum, carry) = (word as u32).overflowing_add((word >> 32) as u32);
+        propagate_carries(sum + carry as u32)
+    }
+
+    #[inline(always)]
+    const fn adc_u64(a: u64, b: u64) -> u64 {
+        let (sum, carry) = a.overflowing_add(b);
+        sum + carry as u64
+    }
+
+    /// Sum a slice of fewer than 64 bytes in native-endian 64-bit one's-complement
+    /// arithmetic using binary-halving straight-line loads (`32 -> 16 -> 8 -> 4 -> 2 -> 1`).
+    ///
+    /// Because `65535 = 2^16 - 1` divides both `2^32 - 1` and `2^64 - 1`, summing
+    /// native-endian `u64`/`u32`/`u16` words yields the exact same congruence class
+    /// modulo `65535` on both little-endian and big-endian targets, while preserving
+    /// `0` iff every input byte is `0`.
+    #[inline(always)]
+    fn sum_tail_u64(mut rem: &[u8]) -> u64 {
+        let mut acc: u64 = 0;
+        let mut carries: u64 = 0;
+
+        if rem.len() >= 32 {
+            let (s, c) = acc.overflowing_add(u64::from_ne_bytes(rem[0..8].try_into().unwrap()));
+            let (s, c) = s.carrying_add(u64::from_ne_bytes(rem[8..16].try_into().unwrap()), c);
+            let (s, c) = s.carrying_add(u64::from_ne_bytes(rem[16..24].try_into().unwrap()), c);
+            let (s, c) = s.carrying_add(u64::from_ne_bytes(rem[24..32].try_into().unwrap()), c);
+            acc = s;
+            carries += c as u64;
+            rem = &rem[32..];
+        }
+        if rem.len() >= 16 {
+            let (s, c) = acc.overflowing_add(u64::from_ne_bytes(rem[0..8].try_into().unwrap()));
+            let (s, c) = s.carrying_add(u64::from_ne_bytes(rem[8..16].try_into().unwrap()), c);
+            acc = s;
+            carries += c as u64;
+            rem = &rem[16..];
+        }
+        if rem.len() >= 8 {
+            let (s, c) = acc.overflowing_add(u64::from_ne_bytes(rem[0..8].try_into().unwrap()));
+            acc = s;
+            carries += c as u64;
+            rem = &rem[8..];
+        }
+        if rem.len() >= 4 {
+            let (s, c) =
+                acc.overflowing_add(u32::from_ne_bytes(rem[0..4].try_into().unwrap()) as u64);
+            acc = s;
+            carries += c as u64;
+            rem = &rem[4..];
+        }
+        if rem.len() >= 2 {
+            let (s, c) =
+                acc.overflowing_add(u16::from_ne_bytes(rem[0..2].try_into().unwrap()) as u64);
+            acc = s;
+            carries += c as u64;
+            rem = &rem[2..];
+        }
+        if let Some(&value) = rem.first() {
+            let (s, c) = acc.overflowing_add(u16::from_ne_bytes([value, 0]) as u64);
+            acc = s;
+            carries += c as u64;
+        }
+        adc_u64(acc, carries)
+    }
+
+    /// Unrolled 64-byte (`8 × u64`) two-lane carry-chained RFC 1071 checksum.
+    ///
+    /// On `x86_64-sex.json` (`-mmx,-sse,-sse2,+soft-float`) and other targets without
+    /// SIMD vectorization, each 64-byte block lowers to two independent 4-word
+    /// `add`/`adc` chains plus deferred carry counters (13 GPR instructions per 64 B,
+    /// zero spills, zero overflow risk up to `isize::MAX`).
+    #[cfg(any(not(target_feature = "neon"), test))]
+    #[inline]
+    pub(crate) fn data_u64_unrolled(data: &[u8]) -> u16 {
+        if data.len() < 64 {
+            return u16::to_be(fold_u64(sum_tail_u64(data)));
+        }
+
+        let mut acc0: u64 = 0;
+        let mut acc1: u64 = 0;
+        let mut carries0: u64 = 0;
+        let mut carries1: u64 = 0;
+
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            let (s0, c0) =
+                acc0.overflowing_add(u64::from_ne_bytes(chunk[0..8].try_into().unwrap()));
+            let (s0, c0) = s0.carrying_add(u64::from_ne_bytes(chunk[8..16].try_into().unwrap()), c0);
+            let (s0, c0) =
+                s0.carrying_add(u64::from_ne_bytes(chunk[16..24].try_into().unwrap()), c0);
+            let (s0, c0) =
+                s0.carrying_add(u64::from_ne_bytes(chunk[24..32].try_into().unwrap()), c0);
+            acc0 = s0;
+            carries0 += c0 as u64;
+
+            let (s1, c1) =
+                acc1.overflowing_add(u64::from_ne_bytes(chunk[32..40].try_into().unwrap()));
+            let (s1, c1) =
+                s1.carrying_add(u64::from_ne_bytes(chunk[40..48].try_into().unwrap()), c1);
+            let (s1, c1) =
+                s1.carrying_add(u64::from_ne_bytes(chunk[48..56].try_into().unwrap()), c1);
+            let (s1, c1) =
+                s1.carrying_add(u64::from_ne_bytes(chunk[56..64].try_into().unwrap()), c1);
+            acc1 = s1;
+            carries1 += c1 as u64;
+        }
+
+        // `carries0 + carries1 <= 2 * (isize::MAX / 64) < 2^58`, so this cannot overflow `u64`.
+        let mut acc = adc_u64(adc_u64(acc0, acc1), carries0 + carries1);
+        if !rem.is_empty() {
+            acc = adc_u64(acc, sum_tail_u64(rem));
+        }
+        u16::to_be(fold_u64(acc))
+    }
+
+    /// Auto-vectorizable `u16 -> u32` accumulator for NEON targets.
+    ///
+    /// Plain 2-byte chunks avoid deinterleaving `ld2.8h` loads while 64 KiB inner
+    /// blocks bound `sub <= 32768 * 0xffff = 0x7fff_8000 < u32::MAX` for arbitrary
+    /// slice lengths.
+    #[cfg(any(target_feature = "neon", test))]
+    #[inline]
+    pub(crate) fn data_neon_u16(data: &[u8]) -> u16 {
+        if data.len() < 64 {
+            return u16::to_be(fold_u64(sum_tail_u64(data)));
+        }
+
+        let mut acc: u64 = 0;
+        let mut rem = data;
+        while rem.len() >= 65536 {
+            let (block, rest) = rem.split_at(65536);
+            let mut sub: u32 = 0;
+            let (words, _) = block.as_chunks::<2>();
+            for &word in words {
+                sub += u16::from_ne_bytes(word) as u32;
+            }
+            acc = adc_u64(acc, sub as u64);
+            rem = rest;
+        }
+
+        let mut sub: u32 = 0;
+        let (words, tail) = rem.as_chunks::<2>();
+        for &word in words {
+            sub += u16::from_ne_bytes(word) as u32;
+        }
+        acc = adc_u64(acc, sub as u64);
+        if let Some(&value) = tail.first() {
+            acc = adc_u64(acc, u16::from_ne_bytes([value, 0]) as u64);
+        }
+        u16::to_be(fold_u64(acc))
+    }
+
     /// Compute an RFC 1071 compliant checksum (without the final complement).
     pub fn data(data: &[u8]) -> u16 {
         // We calculate the sum in native-endian before converting to big-endian at the end
         // see RFC 1071 section 2.(B) for details
-        let mut accum: u32 = 0;
-
-        // We manually unroll this hot loop.
-        // When optimizing for size (as is common for microcontrollers) the compiler will not unroll
-        // this. Manually unrolling allows us to do more work per loop tax (compare and branch).
-        // It does not seem to affect the auto-vectorization on bigger machines.
-        let (chunks, mut rem) = data.as_chunks::<4>();
-        for chunk in chunks {
-            let val_0 = u16::from_ne_bytes(chunk[..2].try_into().unwrap());
-            let val_1 = u16::from_ne_bytes(chunk[2..4].try_into().unwrap());
-            accum += val_0 as u32;
-            accum += val_1 as u32;
+        #[cfg(target_feature = "neon")]
+        {
+            data_neon_u16(data)
         }
-
-        // Handle 2 bytes of tail, if present.
-        if rem.len() >= 2 {
-            let val = u16::from_ne_bytes(rem[..2].try_into().unwrap());
-            accum += val as u32;
-            rem = &rem[2..];
+        #[cfg(not(target_feature = "neon"))]
+        {
+            data_u64_unrolled(data)
         }
-
-        // Add the last remaining odd byte, if any.
-        if let Some(&value) = rem.first() {
-            accum += u16::from_ne_bytes([value, 0]) as u32;
-        }
-
-        let collapsed = propagate_carries(accum);
-        u16::to_be(collapsed)
     }
 
     /// Combine several RFC 1071 compliant checksums.
@@ -1156,5 +1291,154 @@ pub(crate) mod test {
         let packet = Packet::new_unchecked(&packet_bytes[..]);
         let ip_repr_result = IpRepr::parse(&packet, &ChecksumCapabilities::default());
         assert!(ip_repr_result.is_err());
+    }
+
+    fn reference_checksum_data(data: &[u8]) -> u16 {
+        let mut accum: u32 = 0;
+        let (chunks, mut rem) = data.as_chunks::<4>();
+        for chunk in chunks {
+            let val_0 = u16::from_ne_bytes(chunk[..2].try_into().unwrap());
+            let val_1 = u16::from_ne_bytes(chunk[2..4].try_into().unwrap());
+            accum += val_0 as u32;
+            accum += val_1 as u32;
+        }
+        if rem.len() >= 2 {
+            let val = u16::from_ne_bytes(rem[..2].try_into().unwrap());
+            accum += val as u32;
+            rem = &rem[2..];
+        }
+        if let Some(&value) = rem.first() {
+            accum += u16::from_ne_bytes([value, 0]) as u32;
+        }
+        let sum = (accum >> 16) + (accum & 0xffff);
+        let collapsed = ((sum >> 16) as u16) + (sum as u16);
+        u16::to_be(collapsed)
+    }
+
+    fn assert_all_checksum_paths_eq(slice: &[u8], expected: u16) {
+        assert_eq!(checksum::data(slice), expected, "data len={}", slice.len());
+        assert_eq!(
+            checksum::data_u64_unrolled(slice),
+            expected,
+            "data_u64_unrolled len={}",
+            slice.len()
+        );
+        assert_eq!(
+            checksum::data_neon_u16(slice),
+            expected,
+            "data_neon_u16 len={}",
+            slice.len()
+        );
+    }
+
+    #[test]
+    fn checksum_data_rfc1071_and_endian_vectors() {
+        // RFC 1071 section 3 canonical example: 00 01 f2 03 f4 f5 f6 f7 -> sum 0xddf2.
+        assert_all_checksum_paths_eq(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7], 0xddf2);
+        // Asymmetric odd-length buffer verifies identical native->BE folding.
+        assert_all_checksum_paths_eq(&[0x12, 0x34, 0x56, 0x78, 0x9a], 0x02ad);
+        // Standard 20-byte IPv4 header with valid checksum folds to 0xffff.
+        let ipv4_hdr: [u8; 20] = [
+            0x45, 0x00, 0x00, 0x14, 0x00, 0x01, 0x40, 0x00, 0x40, 0x01, 0xd2, 0x7c, 0x11, 0x12,
+            0x13, 0x14, 0x21, 0x22, 0x23, 0x24,
+        ];
+        assert_all_checksum_paths_eq(&ipv4_hdr, 0xffff);
+    }
+
+    #[test]
+    fn checksum_data_exhaustive_lengths_and_alignments() {
+        let mut prng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut buf = std::vec![0u8; 2200];
+        for b in &mut buf {
+            prng = prng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (prng >> 56) as u8;
+        }
+
+        // Every length 0..=2050 from offset 0.
+        for len in 0..=2050 {
+            let slice = &buf[..len];
+            assert_all_checksum_paths_eq(slice, reference_checksum_data(slice));
+        }
+
+        // Every alignment offset 0..=63 across boundary and packet sizes.
+        let lengths = [
+            0, 1, 2, 3, 4, 7, 8, 15, 16, 19, 20, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1460, 1500,
+        ];
+        for offset in 0..=63 {
+            for &len in &lengths {
+                let slice = &buf[offset..offset + len];
+                assert_all_checksum_paths_eq(slice, reference_checksum_data(slice));
+            }
+        }
+    }
+
+    #[test]
+    fn checksum_data_zeros_ones_carry_stress_and_large_overflow_proof() {
+        // All-zeros strictly yield 0x0000 for every length.
+        let zeros = std::vec![0u8; 65536];
+        for len in (0..=256).chain([1460, 1500, 65535, 65536]) {
+            assert_all_checksum_paths_eq(&zeros[..len], 0x0000);
+        }
+
+        // All-0xFF strictly yield 0xFFFF (even >= 2) and 0xFF00 (odd), matching reference up to 65536.
+        let ones = std::vec![0xffu8; 200_000];
+        for len in (0..=256).chain([1460, 1500, 65535, 65536]) {
+            let expected = reference_checksum_data(&ones[..len]);
+            assert_all_checksum_paths_eq(&ones[..len], expected);
+        }
+        // Beyond upstream's u32 overflow threshold (131072 bytes of 0xFF), both paths stay exact.
+        for len in [131_072, 131_073, 131_074, 199_999, 200_000] {
+            let expected = if len % 2 == 0 { 0xffff } else { 0xff00 };
+            assert_all_checksum_paths_eq(&ones[..len], expected);
+        }
+
+        // Carry-stress: flip individual bytes around 0xFF runs to hit u64::MAX + u64::MAX + 1.
+        let mut stress = std::vec![0xffu8; 1024];
+        for pos in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 511, 512, 1023] {
+            for val in [0x00u8, 0x01, 0x80, 0xfe] {
+                stress[pos] = val;
+                assert_all_checksum_paths_eq(&stress, reference_checksum_data(&stress));
+            }
+            stress[pos] = 0xff;
+        }
+    }
+
+    #[test]
+    fn checksum_data_single_bit_flips_and_random_64k() {
+        let mut prng = 0x1234_5678_9abc_def0u64;
+        let mut payload = std::vec![0u8; 65536];
+        for b in &mut payload {
+            prng = prng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (prng >> 56) as u8;
+        }
+
+        // Random 64 KiB and odd-aligned slices near 64 KiB.
+        for &(off, len) in &[(0, 65536), (1, 65535), (3, 65533), (7, 65529), (13, 32769)] {
+            let slice = &payload[off..off + len];
+            assert_all_checksum_paths_eq(slice, reference_checksum_data(slice));
+        }
+
+        // Single-bit flips across representative sizes.
+        for &len in &[1usize, 2, 3, 7, 20, 63, 64, 65, 128, 1460] {
+            let mut work = payload[..len].to_vec();
+            let base = reference_checksum_data(&work);
+            assert_all_checksum_paths_eq(&work, base);
+            let step = (len / 16).max(1);
+            let mut idx = 0;
+            while idx < len {
+                for bit in 0..8 {
+                    work[idx] ^= 1u8 << bit;
+                    let expected = reference_checksum_data(&work);
+                    assert_ne!(expected, base, "bit flip must alter checksum");
+                    assert_all_checksum_paths_eq(&work, expected);
+                    work[idx] ^= 1u8 << bit;
+                }
+                idx += step;
+            }
+        }
     }
 }
