@@ -298,9 +298,13 @@ pub fn box_blur_row_u32(src: &[u32], dst: &mut [u32], radius: usize) {
 /// Separable 2D box blur over a `width × height` region of a strided ARGB8888
 /// buffer (`buf`), using `scratch` (must have length `>= width * height`).
 ///
-/// Pass 1 runs `box_blur_row_u32` horizontally into `scratch`.
-/// Pass 2 runs an O(1)-per-pixel vertical sliding-window blur from `scratch`
-/// back into `buf`.
+/// When `radius <= 127` and `height >= 2 * radius + 4` (every realistic UI/frame
+/// blur), fuses Pass 1 (horizontal SIMD blur) and Pass 2 (vertical row-major
+/// SIMD blur) over a compact `(2 * radius + 2)`-row ring buffer + whole-row
+/// `u16` accumulators inside `scratch`, eliminating 8+ MiB intermediate DRAM
+/// traffic and multi-strip stride jumps. For tiny heights or large radii, falls
+/// back to the 2-pass L1-tiled row-major path. Bit-exact (0 LSB diff) across
+/// scalar, SSE2, AVX2, and NEON.
 pub fn box_blur_2d_u32(
     buf: &mut [u32],
     width: usize,
@@ -320,6 +324,13 @@ pub fn box_blur_2d_u32(
         return;
     }
 
+    // Fused single-pass streaming ring-buffer path when `scratch` fits
+    // `(2 * radius + 2)` horizontal rows + 2 rows of packed `u16` accumulators.
+    if radius <= 127 && height >= 2 * radius + 4 {
+        box_blur_2d_fused_u16(buf, width, height, stride, radius, scratch);
+        return;
+    }
+
     // Pass 1: Horizontal SIMD blur from `buf` -> `scratch` (tightly packed).
     for y in 0..height {
         let src_row = &buf[y * stride..y * stride + width];
@@ -327,46 +338,329 @@ pub fn box_blur_2d_u32(
         box_blur_row_u32(src_row, dst_row, radius);
     }
 
-    // Pass 2: Vertical O(1)-per-pixel sliding window from `scratch` -> `buf`.
+    // Pass 2: Row-major L1-tiled vertical sliding-window blur from `scratch` -> `buf`.
+    if radius > MAX_SIMD_BLUR_RADIUS {
+        box_blur_2d_pass2_scalar(buf, scratch, width, height, stride, radius);
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        match simd_level() {
+            SimdLevel::Avx2 => unsafe {
+                avx2::box_blur_2d_pass2(buf, scratch, width, height, stride, radius)
+            },
+            SimdLevel::Sse2 => unsafe {
+                sse2::box_blur_2d_pass2(buf, scratch, width, height, stride, radius)
+            },
+            _ => box_blur_2d_pass2_scalar(buf, scratch, width, height, stride, radius),
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { neon::box_blur_2d_pass2(buf, scratch, width, height, stride, radius) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    box_blur_2d_pass2_scalar(buf, scratch, width, height, stride, radius);
+}
+
+/// Fused streaming 2D box blur for `radius <= 127` and `height >= 2 * radius + 4`.
+/// Partitions caller's `scratch` into:
+/// - `ring`: `(2 * radius + 2) * width` `u32`s (stays L2-resident: ~200 KiB at 1080p r=12)
+/// - `acc`: `2 * width` `u32`s = 4 contiguous `[u16; width]` channel sum arrays (L1-resident: 15 KiB!)
+/// Reads each row of `buf` once and writes each output row of `buf` strictly sequentially.
+fn box_blur_2d_fused_u16(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    radius: usize,
+    scratch: &mut [u32],
+) {
+    let ring_rows = 2 * radius + 2;
+    let ring_len = ring_rows * width;
+    let (ring, acc_u32) = scratch[..ring_len + 2 * width].split_at_mut(ring_len);
+    // Reinterpret `acc_u32` (2 * width u32s = 4 * width u16s) into 4 aligned `[u16; width]` slices.
+    // SAFETY: `acc_u32` has length `2 * width` (alignment 4 >= 2) and is exclusively borrowed.
+    let acc_u16 = unsafe {
+        core::slice::from_raw_parts_mut(acc_u32.as_mut_ptr() as *mut u16, 4 * width)
+    };
+    let (sb, rest) = acc_u16.split_at_mut(width);
+    let (sg, rest) = rest.split_at_mut(width);
+    let (sr, sa) = rest.split_at_mut(width);
+
+    // Horizontally blur initial rows `0..=radius` into `ring[0..=radius]`.
+    for y in 0..=radius {
+        let src_row = &buf[y * stride..y * stride + width];
+        let dst_row = &mut ring[y * width..(y + 1) * width];
+        box_blur_row_u32(src_row, dst_row, radius);
+    }
+
+    let win = 2 * radius + 1;
+    let inv = blur_inv_q24(win);
+    let top_mul = (radius + 1) as u16;
+    let max_y = height - 1;
+
+    // Seed vertical sums at y = 0: row 0 scaled by (radius + 1), plus rows 1..=radius.
+    vblur_seed_u16(sb, sg, sr, sa, &ring[..width], top_mul);
+    for sy in 1..=radius {
+        vblur_add_u16(sb, sg, sr, sa, &ring[sy * width..(sy + 1) * width]);
+    }
+
+    // Stream y = 0..height sequentially: blur row `y + radius + 1` just-in-time into ring,
+    // then emit `buf[y]` and slide vertical sums in one linear SIMD sweep!
+    for y in 0..height {
+        if y + 1 < height {
+            let add_y = (y + radius + 1).min(max_y);
+            let add_slot = add_y % ring_rows;
+            if y + radius + 1 < height {
+                let src_row = &buf[add_y * stride..add_y * stride + width];
+                let ring_row = &mut ring[add_slot * width..(add_slot + 1) * width];
+                box_blur_row_u32(src_row, ring_row, radius);
+            }
+            let rem_y = y.saturating_sub(radius);
+            let rem_slot = rem_y % ring_rows;
+            let dst_row = &mut buf[y * stride..y * stride + width];
+            let rem_row = &ring[rem_slot * width..(rem_slot + 1) * width];
+            let add_row = &ring[add_slot * width..(add_slot + 1) * width];
+            vblur_emit_and_slide_u16(dst_row, sb, sg, sr, sa, add_row, rem_row, inv);
+        } else {
+            let dst_row = &mut buf[y * stride..y * stride + width];
+            vblur_emit_u16(dst_row, sb, sg, sr, sa, inv);
+        }
+    }
+}
+
+#[inline]
+fn vblur_seed_u16(sb: &mut [u16], sg: &mut [u16], sr: &mut [u16], sa: &mut [u16], row0: &[u32], mul: u16) {
+    let n = row0.len();
+    let mut i = 0;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    unsafe {
+        use core::arch::aarch64::*;
+        let mul_v = vdupq_n_u16(mul);
+        while i + 8 <= n {
+            let p = vld4_u8(row0.as_ptr().add(i) as *const u8);
+            vst1q_u16(sb.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.0), mul_v));
+            vst1q_u16(sg.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.1), mul_v));
+            vst1q_u16(sr.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.2), mul_v));
+            vst1q_u16(sa.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.3), mul_v));
+            i += 8;
+        }
+    }
+    while i < n {
+        let px = row0[i];
+        sb[i] = (px & 0xFF) as u16 * mul;
+        sg[i] = ((px >> 8) & 0xFF) as u16 * mul;
+        sr[i] = ((px >> 16) & 0xFF) as u16 * mul;
+        sa[i] = (px >> 24) as u16 * mul;
+        i += 1;
+    }
+}
+
+#[inline]
+fn vblur_add_u16(sb: &mut [u16], sg: &mut [u16], sr: &mut [u16], sa: &mut [u16], row: &[u32]) {
+    let n = row.len();
+    let mut i = 0;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    unsafe {
+        use core::arch::aarch64::*;
+        while i + 8 <= n {
+            let p = vld4_u8(row.as_ptr().add(i) as *const u8);
+            vst1q_u16(sb.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sb.as_ptr().add(i)), p.0));
+            vst1q_u16(sg.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sg.as_ptr().add(i)), p.1));
+            vst1q_u16(sr.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sr.as_ptr().add(i)), p.2));
+            vst1q_u16(sa.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sa.as_ptr().add(i)), p.3));
+            i += 8;
+        }
+    }
+    while i < n {
+        let px = row[i];
+        sb[i] += (px & 0xFF) as u16;
+        sg[i] += ((px >> 8) & 0xFF) as u16;
+        sr[i] += ((px >> 16) & 0xFF) as u16;
+        sa[i] += (px >> 24) as u16;
+        i += 1;
+    }
+}
+
+#[inline]
+fn vblur_emit_and_slide_u16(
+    dst: &mut [u32],
+    sb: &mut [u16],
+    sg: &mut [u16],
+    sr: &mut [u16],
+    sa: &mut [u16],
+    add_row: &[u32],
+    rem_row: &[u32],
+    inv: u32,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { neon::vblur_emit_and_slide_u16(dst, sb, sg, sr, sa, add_row, rem_row, inv) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        match simd_level() {
+            SimdLevel::Avx2 => unsafe {
+                avx2::vblur_emit_and_slide_u16(dst, sb, sg, sr, sa, add_row, rem_row, inv)
+            },
+            SimdLevel::Sse2 => unsafe {
+                sse2::vblur_emit_and_slide_u16(dst, sb, sg, sr, sa, add_row, rem_row, inv)
+            },
+            _ => vblur_emit_and_slide_u16_scalar(dst, sb, sg, sr, sa, add_row, rem_row, inv),
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    vblur_emit_and_slide_u16_scalar(dst, sb, sg, sr, sa, add_row, rem_row, inv);
+}
+
+#[inline]
+fn vblur_emit_u16(
+    dst: &mut [u32],
+    sb: &[u16],
+    sg: &[u16],
+    sr: &[u16],
+    sa: &[u16],
+    inv: u32,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { neon::vblur_emit_u16(dst, sb, sg, sr, sa, inv) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let inv_u64 = inv as u64;
+        for i in 0..dst.len() {
+            let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+            let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+            let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+            let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+            dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+    }
+}
+
+#[inline]
+fn vblur_emit_and_slide_u16_scalar(
+    dst: &mut [u32],
+    sb: &mut [u16],
+    sg: &mut [u16],
+    sr: &mut [u16],
+    sa: &mut [u16],
+    add_row: &[u32],
+    rem_row: &[u32],
+    inv: u32,
+) {
+    let inv_u64 = inv as u64;
+    for i in 0..dst.len() {
+        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+        dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+        let p_add = add_row[i];
+        let p_rem = rem_row[i];
+        sb[i] = sb[i] + (p_add & 0xFF) as u16 - (p_rem & 0xFF) as u16;
+        sg[i] = sg[i] + ((p_add >> 8) & 0xFF) as u16 - ((p_rem >> 8) & 0xFF) as u16;
+        sr[i] = sr[i] + ((p_add >> 16) & 0xFF) as u16 - ((p_rem >> 16) & 0xFF) as u16;
+        sa[i] = sa[i] + (p_add >> 24) as u16 - (p_rem >> 24) as u16;
+    }
+}
+
+const VERTICAL_BLUR_STRIP: usize = 64;
+
+/// Row-major L1-tiled scalar vertical sliding-window pass (0-LSB bit-exact with column-major).
+fn box_blur_2d_pass2_scalar(
+    buf: &mut [u32],
+    scratch: &[u32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    radius: usize,
+) {
     let win = 2 * radius + 1;
     let inv = blur_inv_q24(win) as u64;
-    let r_isize = radius as isize;
-    let max_y = (height - 1) as isize;
+    let max_y = height - 1;
+    let top_mul = (radius + 1) as u32;
+    let bot_extra = radius.saturating_sub(max_y) as u32;
+    let init_end = radius.min(max_y);
 
-    for x in 0..width {
-        let mut sb: u32 = 0;
-        let mut sg: u32 = 0;
-        let mut sr: u32 = 0;
-        let mut sa: u32 = 0;
+    let mut sb = [0u32; VERTICAL_BLUR_STRIP];
+    let mut sg = [0u32; VERTICAL_BLUR_STRIP];
+    let mut sr = [0u32; VERTICAL_BLUR_STRIP];
+    let mut sa = [0u32; VERTICAL_BLUR_STRIP];
 
-        for dy in -r_isize..=r_isize {
-            let sy = dy.clamp(0, max_y) as usize;
-            let px = scratch[sy * width + x];
-            sb += px & 0xFF;
-            sg += (px >> 8) & 0xFF;
-            sr += (px >> 16) & 0xFF;
-            sa += px >> 24;
+    let mut x0 = 0;
+    while x0 < width {
+        let len = (width - x0).min(VERTICAL_BLUR_STRIP);
+        // Seed window at y = 0: row 0 repeated (radius + 1) times.
+        let row0 = &scratch[x0..x0 + len];
+        for i in 0..len {
+            let px = row0[i];
+            sb[i] = (px & 0xFF) * top_mul;
+            sg[i] = ((px >> 8) & 0xFF) * top_mul;
+            sr[i] = ((px >> 16) & 0xFF) * top_mul;
+            sa[i] = (px >> 24) * top_mul;
+        }
+        for sy in 1..=init_end {
+            let row = &scratch[sy * width + x0..sy * width + x0 + len];
+            for i in 0..len {
+                let px = row[i];
+                sb[i] += px & 0xFF;
+                sg[i] += (px >> 8) & 0xFF;
+                sr[i] += (px >> 16) & 0xFF;
+                sa[i] += px >> 24;
+            }
+        }
+        if bot_extra > 0 {
+            let row_bot = &scratch[max_y * width + x0..max_y * width + x0 + len];
+            for i in 0..len {
+                let px = row_bot[i];
+                sb[i] += (px & 0xFF) * bot_extra;
+                sg[i] += ((px >> 8) & 0xFF) * bot_extra;
+                sr[i] += ((px >> 16) & 0xFF) * bot_extra;
+                sa[i] += (px >> 24) * bot_extra;
+            }
         }
 
         for y in 0..height {
-            let ob = (((sb as u64 * inv) >> 24) as u32).min(255);
-            let og = (((sg as u64 * inv) >> 24) as u32).min(255);
-            let or = (((sr as u64 * inv) >> 24) as u32).min(255);
-            let oa = (((sa as u64 * inv) >> 24) as u32).min(255);
-            buf[y * stride + x] = (oa << 24) | (or << 16) | (og << 8) | ob;
-
+            let dst = &mut buf[y * stride + x0..y * stride + x0 + len];
             if y + 1 < height {
-                let y_i = y as isize;
-                let rem_y = (y_i - r_isize).clamp(0, max_y) as usize;
-                let add_y = (y_i + r_isize + 1).clamp(0, max_y) as usize;
-                let p_rem = scratch[rem_y * width + x];
-                let p_add = scratch[add_y * width + x];
-                sb = sb + (p_add & 0xFF) - (p_rem & 0xFF);
-                sg = sg + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
-                sr = sr + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
-                sa = sa + (p_add >> 24) - (p_rem >> 24);
+                let rem_y = y.saturating_sub(radius);
+                let add_y = (y + radius + 1).min(max_y);
+                let rem_row = &scratch[rem_y * width + x0..rem_y * width + x0 + len];
+                let add_row = &scratch[add_y * width + x0..add_y * width + x0 + len];
+                for i in 0..len {
+                    let ob = (((sb[i] as u64 * inv) >> 24) as u32).min(255);
+                    let og = (((sg[i] as u64 * inv) >> 24) as u32).min(255);
+                    let or = (((sr[i] as u64 * inv) >> 24) as u32).min(255);
+                    let oa = (((sa[i] as u64 * inv) >> 24) as u32).min(255);
+                    dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+                    let p_rem = rem_row[i];
+                    let p_add = add_row[i];
+                    sb[i] = sb[i] + (p_add & 0xFF) - (p_rem & 0xFF);
+                    sg[i] = sg[i] + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
+                    sr[i] = sr[i] + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
+                    sa[i] = sa[i] + (p_add >> 24) - (p_rem >> 24);
+                }
+            } else {
+                for i in 0..len {
+                    let ob = (((sb[i] as u64 * inv) >> 24) as u32).min(255);
+                    let og = (((sg[i] as u64 * inv) >> 24) as u32).min(255);
+                    let or = (((sr[i] as u64 * inv) >> 24) as u32).min(255);
+                    let oa = (((sa[i] as u64 * inv) >> 24) as u32).min(255);
+                    dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+                }
             }
         }
+        x0 += len;
     }
 }
 
@@ -856,6 +1150,254 @@ pub mod sse2 {
             x += 1;
         }
     }
+
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn box_blur_2d_pass2(
+        buf: &mut [u32],
+        scratch: &[u32],
+        width: usize,
+        height: usize,
+        stride: usize,
+        radius: usize,
+    ) {
+        let win = 2 * radius + 1;
+        let inv = blur_inv_q24(win);
+        let inv_u64 = inv as u64;
+        let inv_v = _mm_set1_epi32(inv as i32);
+        let mask_ff = _mm_set1_epi32(0xFF);
+        let max_y = height - 1;
+        let top_mul = (radius + 1) as u32;
+        let bot_extra = radius.saturating_sub(max_y) as u32;
+        let init_end = radius.min(max_y);
+
+        let mut sb = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sg = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sr = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sa = [0u32; VERTICAL_BLUR_STRIP];
+
+        let mut x0 = 0;
+        while x0 < width {
+            let len = (width - x0).min(VERTICAL_BLUR_STRIP);
+            let row0 = &scratch[x0..x0 + len];
+            for i in 0..len {
+                let px = row0[i];
+                sb[i] = (px & 0xFF) * top_mul;
+                sg[i] = ((px >> 8) & 0xFF) * top_mul;
+                sr[i] = ((px >> 16) & 0xFF) * top_mul;
+                sa[i] = (px >> 24) * top_mul;
+            }
+            for sy in 1..=init_end {
+                let row = &scratch[sy * width + x0..sy * width + x0 + len];
+                let mut i = 0;
+                while i + 4 <= len {
+                    let px = _mm_loadu_si128(row.as_ptr().add(i) as *const __m128i);
+                    let vb = _mm_add_epi32(
+                        _mm_loadu_si128(sb.as_ptr().add(i) as *const __m128i),
+                        _mm_and_si128(px, mask_ff),
+                    );
+                    let vg = _mm_add_epi32(
+                        _mm_loadu_si128(sg.as_ptr().add(i) as *const __m128i),
+                        _mm_and_si128(_mm_srli_epi32::<8>(px), mask_ff),
+                    );
+                    let vr = _mm_add_epi32(
+                        _mm_loadu_si128(sr.as_ptr().add(i) as *const __m128i),
+                        _mm_and_si128(_mm_srli_epi32::<16>(px), mask_ff),
+                    );
+                    let va = _mm_add_epi32(
+                        _mm_loadu_si128(sa.as_ptr().add(i) as *const __m128i),
+                        _mm_srli_epi32::<24>(px),
+                    );
+                    _mm_storeu_si128(sb.as_mut_ptr().add(i) as *mut __m128i, vb);
+                    _mm_storeu_si128(sg.as_mut_ptr().add(i) as *mut __m128i, vg);
+                    _mm_storeu_si128(sr.as_mut_ptr().add(i) as *mut __m128i, vr);
+                    _mm_storeu_si128(sa.as_mut_ptr().add(i) as *mut __m128i, va);
+                    i += 4;
+                }
+                while i < len {
+                    let px = row[i];
+                    sb[i] += px & 0xFF;
+                    sg[i] += (px >> 8) & 0xFF;
+                    sr[i] += (px >> 16) & 0xFF;
+                    sa[i] += px >> 24;
+                    i += 1;
+                }
+            }
+            if bot_extra > 0 {
+                let row_bot = &scratch[max_y * width + x0..max_y * width + x0 + len];
+                for i in 0..len {
+                    let px = row_bot[i];
+                    sb[i] += (px & 0xFF) * bot_extra;
+                    sg[i] += ((px >> 8) & 0xFF) * bot_extra;
+                    sr[i] += ((px >> 16) & 0xFF) * bot_extra;
+                    sa[i] += (px >> 24) * bot_extra;
+                }
+            }
+
+            for y in 0..height {
+                let dst = buf.as_mut_ptr().add(y * stride + x0);
+                if y + 1 < height {
+                    let rem_y = y.saturating_sub(radius);
+                    let add_y = (y + radius + 1).min(max_y);
+                    let rem_ptr = scratch.as_ptr().add(rem_y * width + x0);
+                    let add_ptr = scratch.as_ptr().add(add_y * width + x0);
+                    let mut i = 0;
+                    while i + 4 <= len {
+                        let vb = _mm_loadu_si128(sb.as_ptr().add(i) as *const __m128i);
+                        let vg = _mm_loadu_si128(sg.as_ptr().add(i) as *const __m128i);
+                        let vr = _mm_loadu_si128(sr.as_ptr().add(i) as *const __m128i);
+                        let va = _mm_loadu_si128(sa.as_ptr().add(i) as *const __m128i);
+
+                        let ob = blur_div_4px(vb, inv_v);
+                        let og = _mm_slli_epi32::<8>(blur_div_4px(vg, inv_v));
+                        let or = _mm_slli_epi32::<16>(blur_div_4px(vr, inv_v));
+                        let oa = _mm_slli_epi32::<24>(blur_div_4px(va, inv_v));
+                        let out = _mm_or_si128(_mm_or_si128(ob, og), _mm_or_si128(or, oa));
+                        _mm_storeu_si128(dst.add(i) as *mut __m128i, out);
+
+                        let rem_v = _mm_loadu_si128(rem_ptr.add(i) as *const __m128i);
+                        let add_v = _mm_loadu_si128(add_ptr.add(i) as *const __m128i);
+                        let nb = _mm_add_epi32(
+                            vb,
+                            _mm_sub_epi32(
+                                _mm_and_si128(add_v, mask_ff),
+                                _mm_and_si128(rem_v, mask_ff),
+                            ),
+                        );
+                        let ng = _mm_add_epi32(
+                            vg,
+                            _mm_sub_epi32(
+                                _mm_and_si128(_mm_srli_epi32::<8>(add_v), mask_ff),
+                                _mm_and_si128(_mm_srli_epi32::<8>(rem_v), mask_ff),
+                            ),
+                        );
+                        let nr = _mm_add_epi32(
+                            vr,
+                            _mm_sub_epi32(
+                                _mm_and_si128(_mm_srli_epi32::<16>(add_v), mask_ff),
+                                _mm_and_si128(_mm_srli_epi32::<16>(rem_v), mask_ff),
+                            ),
+                        );
+                        let na = _mm_add_epi32(
+                            va,
+                            _mm_sub_epi32(
+                                _mm_srli_epi32::<24>(add_v),
+                                _mm_srli_epi32::<24>(rem_v),
+                            ),
+                        );
+                        _mm_storeu_si128(sb.as_mut_ptr().add(i) as *mut __m128i, nb);
+                        _mm_storeu_si128(sg.as_mut_ptr().add(i) as *mut __m128i, ng);
+                        _mm_storeu_si128(sr.as_mut_ptr().add(i) as *mut __m128i, nr);
+                        _mm_storeu_si128(sa.as_mut_ptr().add(i) as *mut __m128i, na);
+                        i += 4;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+                        let p_rem = *rem_ptr.add(i);
+                        let p_add = *add_ptr.add(i);
+                        sb[i] = sb[i] + (p_add & 0xFF) - (p_rem & 0xFF);
+                        sg[i] = sg[i] + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
+                        sr[i] = sr[i] + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
+                        sa[i] = sa[i] + (p_add >> 24) - (p_rem >> 24);
+                        i += 1;
+                    }
+                } else {
+                    let mut i = 0;
+                    while i + 4 <= len {
+                        let vb = _mm_loadu_si128(sb.as_ptr().add(i) as *const __m128i);
+                        let vg = _mm_loadu_si128(sg.as_ptr().add(i) as *const __m128i);
+                        let vr = _mm_loadu_si128(sr.as_ptr().add(i) as *const __m128i);
+                        let va = _mm_loadu_si128(sa.as_ptr().add(i) as *const __m128i);
+
+                        let ob = blur_div_4px(vb, inv_v);
+                        let og = _mm_slli_epi32::<8>(blur_div_4px(vg, inv_v));
+                        let or = _mm_slli_epi32::<16>(blur_div_4px(vr, inv_v));
+                        let oa = _mm_slli_epi32::<24>(blur_div_4px(va, inv_v));
+                        let out = _mm_or_si128(_mm_or_si128(ob, og), _mm_or_si128(or, oa));
+                        _mm_storeu_si128(dst.add(i) as *mut __m128i, out);
+                        i += 4;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+                        i += 1;
+                    }
+                }
+            }
+            x0 += len;
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn vblur_emit_and_slide_u16(
+        dst: &mut [u32],
+        sb: &mut [u16],
+        sg: &mut [u16],
+        sr: &mut [u16],
+        sa: &mut [u16],
+        add_row: &[u32],
+        rem_row: &[u32],
+        inv: u32,
+    ) {
+        let n = dst.len();
+        let inv_v = _mm_set1_epi32(inv as i32);
+        let mask_ff = _mm_set1_epi32(0xFF);
+        let zero = _mm_setzero_si128();
+        let mut i = 0;
+        while i + 4 <= n {
+            let vb = _mm_unpacklo_epi16(_mm_loadl_epi64(sb.as_ptr().add(i) as *const __m128i), zero);
+            let vg = _mm_unpacklo_epi16(_mm_loadl_epi64(sg.as_ptr().add(i) as *const __m128i), zero);
+            let vr = _mm_unpacklo_epi16(_mm_loadl_epi64(sr.as_ptr().add(i) as *const __m128i), zero);
+            let va = _mm_unpacklo_epi16(_mm_loadl_epi64(sa.as_ptr().add(i) as *const __m128i), zero);
+
+            let ob = blur_div_4px(vb, inv_v);
+            let og = _mm_slli_epi32::<8>(blur_div_4px(vg, inv_v));
+            let or = _mm_slli_epi32::<16>(blur_div_4px(vr, inv_v));
+            let oa = _mm_slli_epi32::<24>(blur_div_4px(va, inv_v));
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(i) as *mut __m128i,
+                _mm_or_si128(_mm_or_si128(ob, og), _mm_or_si128(or, oa)),
+            );
+
+            let rem_v = _mm_loadu_si128(rem_row.as_ptr().add(i) as *const __m128i);
+            let add_v = _mm_loadu_si128(add_row.as_ptr().add(i) as *const __m128i);
+            let nb = _mm_add_epi32(vb, _mm_sub_epi32(_mm_and_si128(add_v, mask_ff), _mm_and_si128(rem_v, mask_ff)));
+            let ng = _mm_add_epi32(vg, _mm_sub_epi32(_mm_and_si128(_mm_srli_epi32::<8>(add_v), mask_ff), _mm_and_si128(_mm_srli_epi32::<8>(rem_v), mask_ff)));
+            let nr = _mm_add_epi32(vr, _mm_sub_epi32(_mm_and_si128(_mm_srli_epi32::<16>(add_v), mask_ff), _mm_and_si128(_mm_srli_epi32::<16>(rem_v), mask_ff)));
+            let na = _mm_add_epi32(va, _mm_sub_epi32(_mm_srli_epi32::<24>(add_v), _mm_srli_epi32::<24>(rem_v)));
+
+            // Pack low 16 bits of each 32-bit lane (`0..=65025`) back into 4 `u16`s.
+            let pack4_u16 = |v: __m128i| -> __m128i {
+                let lo = _mm_shufflelo_epi16::<0x88>(v);
+                let hi = _mm_shufflehi_epi16::<0x88>(lo);
+                _mm_shuffle_epi32::<0x08>(hi)
+            };
+            _mm_storel_epi64(sb.as_mut_ptr().add(i) as *mut __m128i, pack4_u16(nb));
+            _mm_storel_epi64(sg.as_mut_ptr().add(i) as *mut __m128i, pack4_u16(ng));
+            _mm_storel_epi64(sr.as_mut_ptr().add(i) as *mut __m128i, pack4_u16(nr));
+            _mm_storel_epi64(sa.as_mut_ptr().add(i) as *mut __m128i, pack4_u16(na));
+            i += 4;
+        }
+        if i < n {
+            vblur_emit_and_slide_u16_scalar(
+                &mut dst[i..],
+                &mut sb[i..],
+                &mut sg[i..],
+                &mut sr[i..],
+                &mut sa[i..],
+                &add_row[i..],
+                &rem_row[i..],
+                inv,
+            );
+        }
+    }
 }
 
 // ── x86_64 AVX2 fast paths (8 pixels/iter) ───────────────────────────────────
@@ -1223,6 +1765,252 @@ pub mod avx2 {
             x += 1;
         }
     }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn box_blur_2d_pass2(
+        buf: &mut [u32],
+        scratch: &[u32],
+        width: usize,
+        height: usize,
+        stride: usize,
+        radius: usize,
+    ) {
+        let win = 2 * radius + 1;
+        let inv = blur_inv_q24(win);
+        let inv_u64 = inv as u64;
+        let inv_v = _mm256_set1_epi32(inv as i32);
+        let mask_ff = _mm256_set1_epi32(0xFF);
+        let max_y = height - 1;
+        let top_mul = (radius + 1) as u32;
+        let bot_extra = radius.saturating_sub(max_y) as u32;
+        let init_end = radius.min(max_y);
+
+        let mut sb = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sg = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sr = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sa = [0u32; VERTICAL_BLUR_STRIP];
+
+        let mut x0 = 0;
+        while x0 < width {
+            let len = (width - x0).min(VERTICAL_BLUR_STRIP);
+            let row0 = &scratch[x0..x0 + len];
+            for i in 0..len {
+                let px = row0[i];
+                sb[i] = (px & 0xFF) * top_mul;
+                sg[i] = ((px >> 8) & 0xFF) * top_mul;
+                sr[i] = ((px >> 16) & 0xFF) * top_mul;
+                sa[i] = (px >> 24) * top_mul;
+            }
+            for sy in 1..=init_end {
+                let row = &scratch[sy * width + x0..sy * width + x0 + len];
+                let mut i = 0;
+                while i + 8 <= len {
+                    let px = _mm256_loadu_si256(row.as_ptr().add(i) as *const __m256i);
+                    let vb = _mm256_add_epi32(
+                        _mm256_loadu_si256(sb.as_ptr().add(i) as *const __m256i),
+                        _mm256_and_si256(px, mask_ff),
+                    );
+                    let vg = _mm256_add_epi32(
+                        _mm256_loadu_si256(sg.as_ptr().add(i) as *const __m256i),
+                        _mm256_and_si256(_mm256_srli_epi32::<8>(px), mask_ff),
+                    );
+                    let vr = _mm256_add_epi32(
+                        _mm256_loadu_si256(sr.as_ptr().add(i) as *const __m256i),
+                        _mm256_and_si256(_mm256_srli_epi32::<16>(px), mask_ff),
+                    );
+                    let va = _mm256_add_epi32(
+                        _mm256_loadu_si256(sa.as_ptr().add(i) as *const __m256i),
+                        _mm256_srli_epi32::<24>(px),
+                    );
+                    _mm256_storeu_si256(sb.as_mut_ptr().add(i) as *mut __m256i, vb);
+                    _mm256_storeu_si256(sg.as_mut_ptr().add(i) as *mut __m256i, vg);
+                    _mm256_storeu_si256(sr.as_mut_ptr().add(i) as *mut __m256i, vr);
+                    _mm256_storeu_si256(sa.as_mut_ptr().add(i) as *mut __m256i, va);
+                    i += 8;
+                }
+                while i < len {
+                    let px = row[i];
+                    sb[i] += px & 0xFF;
+                    sg[i] += (px >> 8) & 0xFF;
+                    sr[i] += (px >> 16) & 0xFF;
+                    sa[i] += px >> 24;
+                    i += 1;
+                }
+            }
+            if bot_extra > 0 {
+                let row_bot = &scratch[max_y * width + x0..max_y * width + x0 + len];
+                for i in 0..len {
+                    let px = row_bot[i];
+                    sb[i] += (px & 0xFF) * bot_extra;
+                    sg[i] += ((px >> 8) & 0xFF) * bot_extra;
+                    sr[i] += ((px >> 16) & 0xFF) * bot_extra;
+                    sa[i] += (px >> 24) * bot_extra;
+                }
+            }
+
+            for y in 0..height {
+                let dst = buf.as_mut_ptr().add(y * stride + x0);
+                if y + 1 < height {
+                    let rem_y = y.saturating_sub(radius);
+                    let add_y = (y + radius + 1).min(max_y);
+                    let rem_ptr = scratch.as_ptr().add(rem_y * width + x0);
+                    let add_ptr = scratch.as_ptr().add(add_y * width + x0);
+                    let mut i = 0;
+                    while i + 8 <= len {
+                        let vb = _mm256_loadu_si256(sb.as_ptr().add(i) as *const __m256i);
+                        let vg = _mm256_loadu_si256(sg.as_ptr().add(i) as *const __m256i);
+                        let vr = _mm256_loadu_si256(sr.as_ptr().add(i) as *const __m256i);
+                        let va = _mm256_loadu_si256(sa.as_ptr().add(i) as *const __m256i);
+
+                        let ob = blur_div_8px(vb, inv_v);
+                        let og = _mm256_slli_epi32::<8>(blur_div_8px(vg, inv_v));
+                        let or = _mm256_slli_epi32::<16>(blur_div_8px(vr, inv_v));
+                        let oa = _mm256_slli_epi32::<24>(blur_div_8px(va, inv_v));
+                        let out = _mm256_or_si256(_mm256_or_si256(ob, og), _mm256_or_si256(or, oa));
+                        _mm256_storeu_si256(dst.add(i) as *mut __m256i, out);
+
+                        let rem_v = _mm256_loadu_si256(rem_ptr.add(i) as *const __m256i);
+                        let add_v = _mm256_loadu_si256(add_ptr.add(i) as *const __m256i);
+                        let nb = _mm256_add_epi32(
+                            vb,
+                            _mm256_sub_epi32(
+                                _mm256_and_si256(add_v, mask_ff),
+                                _mm256_and_si256(rem_v, mask_ff),
+                            ),
+                        );
+                        let ng = _mm256_add_epi32(
+                            vg,
+                            _mm256_sub_epi32(
+                                _mm256_and_si256(_mm256_srli_epi32::<8>(add_v), mask_ff),
+                                _mm256_and_si256(_mm256_srli_epi32::<8>(rem_v), mask_ff),
+                            ),
+                        );
+                        let nr = _mm256_add_epi32(
+                            vr,
+                            _mm256_sub_epi32(
+                                _mm256_and_si256(_mm256_srli_epi32::<16>(add_v), mask_ff),
+                                _mm256_and_si256(_mm256_srli_epi32::<16>(rem_v), mask_ff),
+                            ),
+                        );
+                        let na = _mm256_add_epi32(
+                            va,
+                            _mm256_sub_epi32(
+                                _mm256_srli_epi32::<24>(add_v),
+                                _mm256_srli_epi32::<24>(rem_v),
+                            ),
+                        );
+                        _mm256_storeu_si256(sb.as_mut_ptr().add(i) as *mut __m256i, nb);
+                        _mm256_storeu_si256(sg.as_mut_ptr().add(i) as *mut __m256i, ng);
+                        _mm256_storeu_si256(sr.as_mut_ptr().add(i) as *mut __m256i, nr);
+                        _mm256_storeu_si256(sa.as_mut_ptr().add(i) as *mut __m256i, na);
+                        i += 8;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+                        let p_rem = *rem_ptr.add(i);
+                        let p_add = *add_ptr.add(i);
+                        sb[i] = sb[i] + (p_add & 0xFF) - (p_rem & 0xFF);
+                        sg[i] = sg[i] + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
+                        sr[i] = sr[i] + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
+                        sa[i] = sa[i] + (p_add >> 24) - (p_rem >> 24);
+                        i += 1;
+                    }
+                } else {
+                    let mut i = 0;
+                    while i + 8 <= len {
+                        let vb = _mm256_loadu_si256(sb.as_ptr().add(i) as *const __m256i);
+                        let vg = _mm256_loadu_si256(sg.as_ptr().add(i) as *const __m256i);
+                        let vr = _mm256_loadu_si256(sr.as_ptr().add(i) as *const __m256i);
+                        let va = _mm256_loadu_si256(sa.as_ptr().add(i) as *const __m256i);
+
+                        let ob = blur_div_8px(vb, inv_v);
+                        let og = _mm256_slli_epi32::<8>(blur_div_8px(vg, inv_v));
+                        let or = _mm256_slli_epi32::<16>(blur_div_8px(vr, inv_v));
+                        let oa = _mm256_slli_epi32::<24>(blur_div_8px(va, inv_v));
+                        let out = _mm256_or_si256(_mm256_or_si256(ob, og), _mm256_or_si256(or, oa));
+                        _mm256_storeu_si256(dst.add(i) as *mut __m256i, out);
+                        i += 8;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+                        i += 1;
+                    }
+                }
+            }
+            x0 += len;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn vblur_emit_and_slide_u16(
+        dst: &mut [u32],
+        sb: &mut [u16],
+        sg: &mut [u16],
+        sr: &mut [u16],
+        sa: &mut [u16],
+        add_row: &[u32],
+        rem_row: &[u32],
+        inv: u32,
+    ) {
+        let n = dst.len();
+        let inv_v = _mm256_set1_epi32(inv as i32);
+        let mask_ff = _mm256_set1_epi32(0xFF);
+        let mut i = 0;
+        while i + 8 <= n {
+            let vb = _mm256_cvtepu16_epi32(_mm_loadu_si128(sb.as_ptr().add(i) as *const __m128i));
+            let vg = _mm256_cvtepu16_epi32(_mm_loadu_si128(sg.as_ptr().add(i) as *const __m128i));
+            let vr = _mm256_cvtepu16_epi32(_mm_loadu_si128(sr.as_ptr().add(i) as *const __m128i));
+            let va = _mm256_cvtepu16_epi32(_mm_loadu_si128(sa.as_ptr().add(i) as *const __m128i));
+
+            let ob = blur_div_8px(vb, inv_v);
+            let og = _mm256_slli_epi32::<8>(blur_div_8px(vg, inv_v));
+            let or = _mm256_slli_epi32::<16>(blur_div_8px(vr, inv_v));
+            let oa = _mm256_slli_epi32::<24>(blur_div_8px(va, inv_v));
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(i) as *mut __m256i,
+                _mm256_or_si256(_mm256_or_si256(ob, og), _mm256_or_si256(or, oa)),
+            );
+
+            let rem_v = _mm256_loadu_si256(rem_row.as_ptr().add(i) as *const __m256i);
+            let add_v = _mm256_loadu_si256(add_row.as_ptr().add(i) as *const __m256i);
+            let nb = _mm256_add_epi32(vb, _mm256_sub_epi32(_mm256_and_si256(add_v, mask_ff), _mm256_and_si256(rem_v, mask_ff)));
+            let ng = _mm256_add_epi32(vg, _mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32::<8>(add_v), mask_ff), _mm256_and_si256(_mm256_srli_epi32::<8>(rem_v), mask_ff)));
+            let nr = _mm256_add_epi32(vr, _mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32::<16>(add_v), mask_ff), _mm256_and_si256(_mm256_srli_epi32::<16>(rem_v), mask_ff)));
+            let na = _mm256_add_epi32(va, _mm256_sub_epi32(_mm256_srli_epi32::<24>(add_v), _mm256_srli_epi32::<24>(rem_v)));
+
+            let pack8_u16 = |v: __m256i| -> __m128i {
+                let lo = _mm256_castsi256_si128(v);
+                let hi = _mm256_extracti128_si256::<1>(v);
+                _mm_packus_epi32(lo, hi)
+            };
+            _mm_storeu_si128(sb.as_mut_ptr().add(i) as *mut __m128i, pack8_u16(nb));
+            _mm_storeu_si128(sg.as_mut_ptr().add(i) as *mut __m128i, pack8_u16(ng));
+            _mm_storeu_si128(sr.as_mut_ptr().add(i) as *mut __m128i, pack8_u16(nr));
+            _mm_storeu_si128(sa.as_mut_ptr().add(i) as *mut __m128i, pack8_u16(na));
+            i += 8;
+        }
+        if i < n {
+            sse2::vblur_emit_and_slide_u16(
+                &mut dst[i..],
+                &mut sb[i..],
+                &mut sg[i..],
+                &mut sr[i..],
+                &mut sa[i..],
+                &add_row[i..],
+                &rem_row[i..],
+                inv,
+            );
+        }
+    }
 }
 
 // ── AArch64 NEON fast paths (4–8 pixels/iter) ────────────────────────────────
@@ -1238,18 +2026,26 @@ pub mod neon {
         vmovn_u16(vshrq_n_u16::<8>(vaddq_u16(t, vshrq_n_u16::<8>(t))))
     }
 
+    /// Exact 24-bit reciprocal multiply-shift via single-instruction `sqdmulh.4s`:
+    /// for `radius in 1..=MAX_SIMD_BLUR_RADIUS`, `inv_q31 = (blur_inv_q24(win) << 7) as i32`
+    /// satisfies `((2 * sums * inv_q31) >> 32) == ((sums * inv_q24) >> 24)` bit-for-bit.
     #[inline(always)]
-    unsafe fn prefix_sum_4xi32(d: int32x4_t) -> int32x4_t {
-        let zero = vdupq_n_s32(0);
-        let s1 = vaddq_s32(d, vextq_s32::<3>(zero, d));
-        vaddq_s32(s1, vextq_s32::<2>(zero, s1))
+    unsafe fn blur_div_8px_s32_to_u8(
+        lo: int32x4_t,
+        hi: int32x4_t,
+        inv_q31_v: int32x4_t,
+    ) -> uint8x8_t {
+        let q_lo = vreinterpretq_u32_s32(vqdmulhq_s32(lo, inv_q31_v));
+        let q_hi = vreinterpretq_u32_s32(vqdmulhq_s32(hi, inv_q31_v));
+        vmovn_u16(vcombine_u16(vmovn_u32(q_lo), vmovn_u32(q_hi)))
     }
 
     #[inline(always)]
-    unsafe fn blur_div_4px(sums: uint32x4_t, inv_v: uint32x2_t) -> uint32x4_t {
-        let lo = vshrq_n_u64::<24>(vmull_u32(vget_low_u32(sums), inv_v));
-        let hi = vshrq_n_u64::<24>(vmull_u32(vget_high_u32(sums), inv_v));
-        vcombine_u32(vmovn_u64(lo), vmovn_u64(hi))
+    unsafe fn prefix_sum_8xi16(d: int16x8_t) -> int16x8_t {
+        let zero = vdupq_n_s16(0);
+        let s1 = vaddq_s16(d, vextq_s16::<7>(zero, d));
+        let s2 = vaddq_s16(s1, vextq_s16::<6>(zero, s1));
+        vaddq_s16(s2, vextq_s16::<4>(zero, s2))
     }
 
     pub unsafe fn fill_u32(dst: &mut [u32], color: u32) {
@@ -1375,7 +2171,7 @@ pub mod neon {
 
     pub unsafe fn box_blur_row_u32(src: &[u32], dst: &mut [u32], radius: usize) {
         let n = src.len().min(dst.len());
-        if n <= 2 * radius + 5 {
+        if n <= 2 * radius + 9 {
             box_blur_row_u32_scalar(src, dst, radius);
             return;
         }
@@ -1383,6 +2179,7 @@ pub mod neon {
         let win = 2 * radius + 1;
         let inv = blur_inv_q24(win);
         let inv_u64 = inv as u64;
+        let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
         let r_isize = radius as isize;
         let max_x = (n - 1) as isize;
 
@@ -1420,53 +2217,43 @@ pub mod neon {
             }
         }
 
-        let mask_ff = vdupq_n_u32(0xFF);
-        let inv_v = vdup_n_u32(inv);
+        // Interior 8-pixel-per-step NEON prefix-sum sliding window using `vld4_u8`,
+        // 8-lane `i16` prefix sums, single-instruction `sqdmulh.4s`, and `vst4_u8`.
         let mut base_b = vdupq_n_s32(sb as i32);
         let mut base_g = vdupq_n_s32(sg as i32);
         let mut base_r = vdupq_n_s32(sr as i32);
         let mut base_a = vdupq_n_s32(sa as i32);
 
         let mut x = radius + 1;
-        while x + radius + 4 <= n {
-            let rem_v = vld1q_u32(src.as_ptr().add(x - radius - 1));
-            let add_v = vld1q_u32(src.as_ptr().add(x + radius));
+        while x + radius + 8 <= n {
+            let rem_v = vld4_u8(src.as_ptr().add(x - radius - 1) as *const u8);
+            let add_v = vld4_u8(src.as_ptr().add(x + radius) as *const u8);
 
-            let db = vsubq_s32(
-                vreinterpretq_s32_u32(vandq_u32(add_v, mask_ff)),
-                vreinterpretq_s32_u32(vandq_u32(rem_v, mask_ff)),
-            );
-            let dg = vsubq_s32(
-                vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32::<8>(add_v), mask_ff)),
-                vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32::<8>(rem_v), mask_ff)),
-            );
-            let dr = vsubq_s32(
-                vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32::<16>(add_v), mask_ff)),
-                vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32::<16>(rem_v), mask_ff)),
-            );
-            let da = vsubq_s32(
-                vreinterpretq_s32_u32(vshrq_n_u32::<24>(add_v)),
-                vreinterpretq_s32_u32(vshrq_n_u32::<24>(rem_v)),
-            );
+            let pb = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.0, rem_v.0)));
+            let pg = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.1, rem_v.1)));
+            let pr = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.2, rem_v.2)));
+            let pa = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.3, rem_v.3)));
 
-            let sums_b = vaddq_s32(base_b, prefix_sum_4xi32(db));
-            let sums_g = vaddq_s32(base_g, prefix_sum_4xi32(dg));
-            let sums_r = vaddq_s32(base_r, prefix_sum_4xi32(dr));
-            let sums_a = vaddq_s32(base_a, prefix_sum_4xi32(da));
+            let sb0 = vaddq_s32(base_b, vmovl_s16(vget_low_s16(pb)));
+            let sb1 = vaddq_s32(base_b, vmovl_high_s16(pb));
+            let sg0 = vaddq_s32(base_g, vmovl_s16(vget_low_s16(pg)));
+            let sg1 = vaddq_s32(base_g, vmovl_high_s16(pg));
+            let sr0 = vaddq_s32(base_r, vmovl_s16(vget_low_s16(pr)));
+            let sr1 = vaddq_s32(base_r, vmovl_high_s16(pr));
+            let sa0 = vaddq_s32(base_a, vmovl_s16(vget_low_s16(pa)));
+            let sa1 = vaddq_s32(base_a, vmovl_high_s16(pa));
 
-            let ob = blur_div_4px(vreinterpretq_u32_s32(sums_b), inv_v);
-            let og = vshlq_n_u32::<8>(blur_div_4px(vreinterpretq_u32_s32(sums_g), inv_v));
-            let or = vshlq_n_u32::<16>(blur_div_4px(vreinterpretq_u32_s32(sums_r), inv_v));
-            let oa = vshlq_n_u32::<24>(blur_div_4px(vreinterpretq_u32_s32(sums_a), inv_v));
+            let ob = blur_div_8px_s32_to_u8(sb0, sb1, inv_q31_v);
+            let og = blur_div_8px_s32_to_u8(sg0, sg1, inv_q31_v);
+            let or = blur_div_8px_s32_to_u8(sr0, sr1, inv_q31_v);
+            let oa = blur_div_8px_s32_to_u8(sa0, sa1, inv_q31_v);
+            vst4_u8(dst.as_mut_ptr().add(x) as *mut u8, uint8x8x4_t(ob, og, or, oa));
 
-            let out = vorrq_u32(vorrq_u32(ob, og), vorrq_u32(or, oa));
-            vst1q_u32(dst.as_mut_ptr().add(x), out);
-
-            base_b = vdupq_laneq_s32::<3>(sums_b);
-            base_g = vdupq_laneq_s32::<3>(sums_g);
-            base_r = vdupq_laneq_s32::<3>(sums_r);
-            base_a = vdupq_laneq_s32::<3>(sums_a);
-            x += 4;
+            base_b = vdupq_laneq_s32::<3>(sb1);
+            base_g = vdupq_laneq_s32::<3>(sg1);
+            base_r = vdupq_laneq_s32::<3>(sr1);
+            base_a = vdupq_laneq_s32::<3>(sa1);
+            x += 8;
         }
 
         sb = vgetq_lane_s32::<0>(base_b) as u32;
@@ -1491,6 +2278,451 @@ pub mod neon {
             let oa = ((sa as u64 * inv_u64) >> 24) as u32;
             dst[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
             x += 1;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn blur_div_8px_u16_to_u8(acc: uint16x8_t, inv_q31_v: int32x4_t) -> uint8x8_t {
+        let lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(acc)));
+        let hi = vreinterpretq_s32_u32(vmovl_high_u16(acc));
+        blur_div_8px_s32_to_u8(lo, hi, inv_q31_v)
+    }
+
+    #[inline]
+    pub unsafe fn vblur_emit_and_slide_u16(
+        dst: &mut [u32],
+        sb: &mut [u16],
+        sg: &mut [u16],
+        sr: &mut [u16],
+        sa: &mut [u16],
+        add_row: &[u32],
+        rem_row: &[u32],
+        inv: u32,
+    ) {
+        let n = dst.len();
+        let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
+        let inv_u64 = inv as u64;
+        let mut i = 0;
+        while i + 8 <= n {
+            let vb = vld1q_u16(sb.as_ptr().add(i));
+            let vg = vld1q_u16(sg.as_ptr().add(i));
+            let vr = vld1q_u16(sr.as_ptr().add(i));
+            let va = vld1q_u16(sa.as_ptr().add(i));
+
+            let ob = blur_div_8px_u16_to_u8(vb, inv_q31_v);
+            let og = blur_div_8px_u16_to_u8(vg, inv_q31_v);
+            let or = blur_div_8px_u16_to_u8(vr, inv_q31_v);
+            let oa = blur_div_8px_u16_to_u8(va, inv_q31_v);
+            vst4_u8(dst.as_mut_ptr().add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+
+            let p_add = vld4_u8(add_row.as_ptr().add(i) as *const u8);
+            let p_rem = vld4_u8(rem_row.as_ptr().add(i) as *const u8);
+            vst1q_u16(sb.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(vb, p_add.0), p_rem.0));
+            vst1q_u16(sg.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(vg, p_add.1), p_rem.1));
+            vst1q_u16(sr.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(vr, p_add.2), p_rem.2));
+            vst1q_u16(sa.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(va, p_add.3), p_rem.3));
+            i += 8;
+        }
+        while i < n {
+            let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+            let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+            let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+            let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+            dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+            let p_add = add_row[i];
+            let p_rem = rem_row[i];
+            sb[i] = sb[i] + (p_add & 0xFF) as u16 - (p_rem & 0xFF) as u16;
+            sg[i] = sg[i] + ((p_add >> 8) & 0xFF) as u16 - ((p_rem >> 8) & 0xFF) as u16;
+            sr[i] = sr[i] + ((p_add >> 16) & 0xFF) as u16 - ((p_rem >> 16) & 0xFF) as u16;
+            sa[i] = sa[i] + (p_add >> 24) as u16 - (p_rem >> 24) as u16;
+            i += 1;
+        }
+    }
+
+    #[inline]
+    pub unsafe fn vblur_emit_u16(
+        dst: &mut [u32],
+        sb: &[u16],
+        sg: &[u16],
+        sr: &[u16],
+        sa: &[u16],
+        inv: u32,
+    ) {
+        let n = dst.len();
+        let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
+        let inv_u64 = inv as u64;
+        let mut i = 0;
+        while i + 8 <= n {
+            let ob = blur_div_8px_u16_to_u8(vld1q_u16(sb.as_ptr().add(i)), inv_q31_v);
+            let og = blur_div_8px_u16_to_u8(vld1q_u16(sg.as_ptr().add(i)), inv_q31_v);
+            let or = blur_div_8px_u16_to_u8(vld1q_u16(sr.as_ptr().add(i)), inv_q31_v);
+            let oa = blur_div_8px_u16_to_u8(vld1q_u16(sa.as_ptr().add(i)), inv_q31_v);
+            vst4_u8(dst.as_mut_ptr().add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+            i += 8;
+        }
+        while i < n {
+            let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+            let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+            let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+            let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+            dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+            i += 1;
+        }
+    }
+
+    /// Fast `u16`-accumulator row-major vertical blur for `radius <= 127`:
+    /// `win <= 255`, `max_sum + 255 <= 65280 <= u16::MAX`, so `uaddw`/`usubw`
+    /// never overflow while `sqdmulh.4s` preserves exact 24-bit Q24 parity (0 LSB diff).
+    unsafe fn box_blur_2d_pass2_u16(
+        buf: &mut [u32],
+        scratch: &[u32],
+        width: usize,
+        height: usize,
+        stride: usize,
+        radius: usize,
+    ) {
+        const STRIP16: usize = 128; // 4 × 128 × 2B = 1 KiB stack; 512 B/row = 4 M-series cache lines
+        let win = 2 * radius + 1;
+        let inv = blur_inv_q24(win);
+        let inv_u64 = inv as u64;
+        let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
+        let max_y = height - 1;
+        let top_mul = (radius + 1) as u16;
+        let top_mul_v = vdupq_n_u16(top_mul);
+        let bot_extra = radius.saturating_sub(max_y) as u16;
+        let init_end = radius.min(max_y);
+
+        let mut sb = [0u16; STRIP16];
+        let mut sg = [0u16; STRIP16];
+        let mut sr = [0u16; STRIP16];
+        let mut sa = [0u16; STRIP16];
+
+        let mut x0 = 0;
+        while x0 < width {
+            let len = (width - x0).min(STRIP16);
+
+            // Seed window at y = 0: row 0 scaled by (radius + 1).
+            {
+                let row0 = scratch.as_ptr().add(x0);
+                let mut i = 0;
+                while i + 8 <= len {
+                    let p = vld4_u8(row0.add(i) as *const u8);
+                    vst1q_u16(sb.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.0), top_mul_v));
+                    vst1q_u16(sg.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.1), top_mul_v));
+                    vst1q_u16(sr.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.2), top_mul_v));
+                    vst1q_u16(sa.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.3), top_mul_v));
+                    i += 8;
+                }
+                while i < len {
+                    let px = *row0.add(i);
+                    sb[i] = (px & 0xFF) as u16 * top_mul;
+                    sg[i] = ((px >> 8) & 0xFF) as u16 * top_mul;
+                    sr[i] = ((px >> 16) & 0xFF) as u16 * top_mul;
+                    sa[i] = (px >> 24) as u16 * top_mul;
+                    i += 1;
+                }
+            }
+
+            // Accumulate rows 1..=min(radius, max_y).
+            for sy in 1..=init_end {
+                let row = scratch.as_ptr().add(sy * width + x0);
+                let mut i = 0;
+                while i + 8 <= len {
+                    let p = vld4_u8(row.add(i) as *const u8);
+                    vst1q_u16(sb.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sb.as_ptr().add(i)), p.0));
+                    vst1q_u16(sg.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sg.as_ptr().add(i)), p.1));
+                    vst1q_u16(sr.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sr.as_ptr().add(i)), p.2));
+                    vst1q_u16(sa.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sa.as_ptr().add(i)), p.3));
+                    i += 8;
+                }
+                while i < len {
+                    let px = *row.add(i);
+                    sb[i] += (px & 0xFF) as u16;
+                    sg[i] += ((px >> 8) & 0xFF) as u16;
+                    sr[i] += ((px >> 16) & 0xFF) as u16;
+                    sa[i] += (px >> 24) as u16;
+                    i += 1;
+                }
+            }
+
+            if bot_extra > 0 {
+                let row_bot = scratch.as_ptr().add(max_y * width + x0);
+                for i in 0..len {
+                    let px = *row_bot.add(i);
+                    sb[i] += (px & 0xFF) as u16 * bot_extra;
+                    sg[i] += ((px >> 8) & 0xFF) as u16 * bot_extra;
+                    sr[i] += ((px >> 16) & 0xFF) as u16 * bot_extra;
+                    sa[i] += (px >> 24) as u16 * bot_extra;
+                }
+            }
+
+            for y in 0..height {
+                let dst = buf.as_mut_ptr().add(y * stride + x0);
+                if y + 1 < height {
+                    let rem_y = y.saturating_sub(radius);
+                    let add_y = (y + radius + 1).min(max_y);
+                    let rem_ptr = scratch.as_ptr().add(rem_y * width + x0);
+                    let add_ptr = scratch.as_ptr().add(add_y * width + x0);
+                    let mut i = 0;
+                    while i + 8 <= len {
+                        let vb = vld1q_u16(sb.as_ptr().add(i));
+                        let vg = vld1q_u16(sg.as_ptr().add(i));
+                        let vr = vld1q_u16(sr.as_ptr().add(i));
+                        let va = vld1q_u16(sa.as_ptr().add(i));
+
+                        let ob = blur_div_8px_u16_to_u8(vb, inv_q31_v);
+                        let og = blur_div_8px_u16_to_u8(vg, inv_q31_v);
+                        let or = blur_div_8px_u16_to_u8(vr, inv_q31_v);
+                        let oa = blur_div_8px_u16_to_u8(va, inv_q31_v);
+                        vst4_u8(dst.add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+
+                        let p_add = vld4_u8(add_ptr.add(i) as *const u8);
+                        let p_rem = vld4_u8(rem_ptr.add(i) as *const u8);
+                        vst1q_u16(sb.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(vb, p_add.0), p_rem.0));
+                        vst1q_u16(sg.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(vg, p_add.1), p_rem.1));
+                        vst1q_u16(sr.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(vr, p_add.2), p_rem.2));
+                        vst1q_u16(sa.as_mut_ptr().add(i), vsubw_u8(vaddw_u8(va, p_add.3), p_rem.3));
+                        i += 8;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+                        let p_rem = *rem_ptr.add(i);
+                        let p_add = *add_ptr.add(i);
+                        sb[i] = sb[i] + (p_add & 0xFF) as u16 - (p_rem & 0xFF) as u16;
+                        sg[i] = sg[i] + ((p_add >> 8) & 0xFF) as u16 - ((p_rem >> 8) & 0xFF) as u16;
+                        sr[i] = sr[i] + ((p_add >> 16) & 0xFF) as u16 - ((p_rem >> 16) & 0xFF) as u16;
+                        sa[i] = sa[i] + (p_add >> 24) as u16 - (p_rem >> 24) as u16;
+                        i += 1;
+                    }
+                } else {
+                    let mut i = 0;
+                    while i + 8 <= len {
+                        let ob = blur_div_8px_u16_to_u8(vld1q_u16(sb.as_ptr().add(i)), inv_q31_v);
+                        let og = blur_div_8px_u16_to_u8(vld1q_u16(sg.as_ptr().add(i)), inv_q31_v);
+                        let or = blur_div_8px_u16_to_u8(vld1q_u16(sr.as_ptr().add(i)), inv_q31_v);
+                        let oa = blur_div_8px_u16_to_u8(vld1q_u16(sa.as_ptr().add(i)), inv_q31_v);
+                        vst4_u8(dst.add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+                        i += 8;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+                        i += 1;
+                    }
+                }
+            }
+            x0 += len;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn add_diff_8px(
+        acc_ptr: *mut u32,
+        lo: int32x4_t,
+        hi: int32x4_t,
+        add_c: uint8x8_t,
+        rem_c: uint8x8_t,
+    ) {
+        let d16 = vreinterpretq_s16_u16(vsubl_u8(add_c, rem_c));
+        let n_lo = vreinterpretq_u32_s32(vaddq_s32(lo, vmovl_s16(vget_low_s16(d16))));
+        let n_hi = vreinterpretq_u32_s32(vaddq_s32(hi, vmovl_high_s16(d16)));
+        vst1q_u32(acc_ptr, n_lo);
+        vst1q_u32(acc_ptr.add(4), n_hi);
+    }
+
+    pub unsafe fn box_blur_2d_pass2(
+        buf: &mut [u32],
+        scratch: &[u32],
+        width: usize,
+        height: usize,
+        stride: usize,
+        radius: usize,
+    ) {
+        if radius <= 127 {
+            box_blur_2d_pass2_u16(buf, scratch, width, height, stride, radius);
+            return;
+        }
+        let win = 2 * radius + 1;
+        let inv = blur_inv_q24(win);
+        let inv_u64 = inv as u64;
+        let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
+        let max_y = height - 1;
+        let top_mul = (radius + 1) as u32;
+        let top_mul_v = vdupq_n_u32(top_mul);
+        let bot_extra = radius.saturating_sub(max_y) as u32;
+        let init_end = radius.min(max_y);
+
+        let mut sb = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sg = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sr = [0u32; VERTICAL_BLUR_STRIP];
+        let mut sa = [0u32; VERTICAL_BLUR_STRIP];
+
+        let mut x0 = 0;
+        while x0 < width {
+            let len = (width - x0).min(VERTICAL_BLUR_STRIP);
+
+            {
+                let row0 = scratch.as_ptr().add(x0);
+                let mut i = 0;
+                while i + 8 <= len {
+                    let p = vld4_u8(row0.add(i) as *const u8);
+                    let b16 = vmovl_u8(p.0);
+                    let g16 = vmovl_u8(p.1);
+                    let r16 = vmovl_u8(p.2);
+                    let a16 = vmovl_u8(p.3);
+                    vst1q_u32(sb.as_mut_ptr().add(i), vmulq_u32(vmovl_u16(vget_low_u16(b16)), top_mul_v));
+                    vst1q_u32(sb.as_mut_ptr().add(i + 4), vmulq_u32(vmovl_high_u16(b16), top_mul_v));
+                    vst1q_u32(sg.as_mut_ptr().add(i), vmulq_u32(vmovl_u16(vget_low_u16(g16)), top_mul_v));
+                    vst1q_u32(sg.as_mut_ptr().add(i + 4), vmulq_u32(vmovl_high_u16(g16), top_mul_v));
+                    vst1q_u32(sr.as_mut_ptr().add(i), vmulq_u32(vmovl_u16(vget_low_u16(r16)), top_mul_v));
+                    vst1q_u32(sr.as_mut_ptr().add(i + 4), vmulq_u32(vmovl_high_u16(r16), top_mul_v));
+                    vst1q_u32(sa.as_mut_ptr().add(i), vmulq_u32(vmovl_u16(vget_low_u16(a16)), top_mul_v));
+                    vst1q_u32(sa.as_mut_ptr().add(i + 4), vmulq_u32(vmovl_high_u16(a16), top_mul_v));
+                    i += 8;
+                }
+                while i < len {
+                    let px = *row0.add(i);
+                    sb[i] = (px & 0xFF) * top_mul;
+                    sg[i] = ((px >> 8) & 0xFF) * top_mul;
+                    sr[i] = ((px >> 16) & 0xFF) * top_mul;
+                    sa[i] = (px >> 24) * top_mul;
+                    i += 1;
+                }
+            }
+
+            for sy in 1..=init_end {
+                let row = scratch.as_ptr().add(sy * width + x0);
+                let mut i = 0;
+                while i + 8 <= len {
+                    let p = vld4_u8(row.add(i) as *const u8);
+                    let b16 = vmovl_u8(p.0);
+                    let g16 = vmovl_u8(p.1);
+                    let r16 = vmovl_u8(p.2);
+                    let a16 = vmovl_u8(p.3);
+                    vst1q_u32(sb.as_mut_ptr().add(i), vaddq_u32(vld1q_u32(sb.as_ptr().add(i)), vmovl_u16(vget_low_u16(b16))));
+                    vst1q_u32(sb.as_mut_ptr().add(i + 4), vaddq_u32(vld1q_u32(sb.as_ptr().add(i + 4)), vmovl_high_u16(b16)));
+                    vst1q_u32(sg.as_mut_ptr().add(i), vaddq_u32(vld1q_u32(sg.as_ptr().add(i)), vmovl_u16(vget_low_u16(g16))));
+                    vst1q_u32(sg.as_mut_ptr().add(i + 4), vaddq_u32(vld1q_u32(sg.as_ptr().add(i + 4)), vmovl_high_u16(g16)));
+                    vst1q_u32(sr.as_mut_ptr().add(i), vaddq_u32(vld1q_u32(sr.as_ptr().add(i)), vmovl_u16(vget_low_u16(r16))));
+                    vst1q_u32(sr.as_mut_ptr().add(i + 4), vaddq_u32(vld1q_u32(sr.as_ptr().add(i + 4)), vmovl_high_u16(r16)));
+                    vst1q_u32(sa.as_mut_ptr().add(i), vaddq_u32(vld1q_u32(sa.as_ptr().add(i)), vmovl_u16(vget_low_u16(a16))));
+                    vst1q_u32(sa.as_mut_ptr().add(i + 4), vaddq_u32(vld1q_u32(sa.as_ptr().add(i + 4)), vmovl_high_u16(a16)));
+                    i += 8;
+                }
+                while i < len {
+                    let px = *row.add(i);
+                    sb[i] += px & 0xFF;
+                    sg[i] += (px >> 8) & 0xFF;
+                    sr[i] += (px >> 16) & 0xFF;
+                    sa[i] += px >> 24;
+                    i += 1;
+                }
+            }
+
+            if bot_extra > 0 {
+                let row_bot = scratch.as_ptr().add(max_y * width + x0);
+                for i in 0..len {
+                    let px = *row_bot.add(i);
+                    sb[i] += (px & 0xFF) * bot_extra;
+                    sg[i] += ((px >> 8) & 0xFF) * bot_extra;
+                    sr[i] += ((px >> 16) & 0xFF) * bot_extra;
+                    sa[i] += (px >> 24) * bot_extra;
+                }
+            }
+
+            for y in 0..height {
+                let dst = buf.as_mut_ptr().add(y * stride + x0);
+                if y + 1 < height {
+                    let rem_y = y.saturating_sub(radius);
+                    let add_y = (y + radius + 1).min(max_y);
+                    let rem_ptr = scratch.as_ptr().add(rem_y * width + x0);
+                    let add_ptr = scratch.as_ptr().add(add_y * width + x0);
+                    let mut i = 0;
+                    while i + 8 <= len {
+                        let sb0 = vreinterpretq_s32_u32(vld1q_u32(sb.as_ptr().add(i)));
+                        let sb1 = vreinterpretq_s32_u32(vld1q_u32(sb.as_ptr().add(i + 4)));
+                        let sg0 = vreinterpretq_s32_u32(vld1q_u32(sg.as_ptr().add(i)));
+                        let sg1 = vreinterpretq_s32_u32(vld1q_u32(sg.as_ptr().add(i + 4)));
+                        let sr0 = vreinterpretq_s32_u32(vld1q_u32(sr.as_ptr().add(i)));
+                        let sr1 = vreinterpretq_s32_u32(vld1q_u32(sr.as_ptr().add(i + 4)));
+                        let sa0 = vreinterpretq_s32_u32(vld1q_u32(sa.as_ptr().add(i)));
+                        let sa1 = vreinterpretq_s32_u32(vld1q_u32(sa.as_ptr().add(i + 4)));
+
+                        let ob = blur_div_8px_s32_to_u8(sb0, sb1, inv_q31_v);
+                        let og = blur_div_8px_s32_to_u8(sg0, sg1, inv_q31_v);
+                        let or = blur_div_8px_s32_to_u8(sr0, sr1, inv_q31_v);
+                        let oa = blur_div_8px_s32_to_u8(sa0, sa1, inv_q31_v);
+                        vst4_u8(dst.add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+
+                        let p_add = vld4_u8(add_ptr.add(i) as *const u8);
+                        let p_rem = vld4_u8(rem_ptr.add(i) as *const u8);
+                        add_diff_8px(sb.as_mut_ptr().add(i), sb0, sb1, p_add.0, p_rem.0);
+                        add_diff_8px(sg.as_mut_ptr().add(i), sg0, sg1, p_add.1, p_rem.1);
+                        add_diff_8px(sr.as_mut_ptr().add(i), sr0, sr1, p_add.2, p_rem.2);
+                        add_diff_8px(sa.as_mut_ptr().add(i), sa0, sa1, p_add.3, p_rem.3);
+                        i += 8;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+                        let p_rem = *rem_ptr.add(i);
+                        let p_add = *add_ptr.add(i);
+                        sb[i] = sb[i] + (p_add & 0xFF) - (p_rem & 0xFF);
+                        sg[i] = sg[i] + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
+                        sr[i] = sr[i] + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
+                        sa[i] = sa[i] + (p_add >> 24) - (p_rem >> 24);
+                        i += 1;
+                    }
+                } else {
+                    let mut i = 0;
+                    while i + 8 <= len {
+                        let ob = blur_div_8px_s32_to_u8(
+                            vreinterpretq_s32_u32(vld1q_u32(sb.as_ptr().add(i))),
+                            vreinterpretq_s32_u32(vld1q_u32(sb.as_ptr().add(i + 4))),
+                            inv_q31_v,
+                        );
+                        let og = blur_div_8px_s32_to_u8(
+                            vreinterpretq_s32_u32(vld1q_u32(sg.as_ptr().add(i))),
+                            vreinterpretq_s32_u32(vld1q_u32(sg.as_ptr().add(i + 4))),
+                            inv_q31_v,
+                        );
+                        let or = blur_div_8px_s32_to_u8(
+                            vreinterpretq_s32_u32(vld1q_u32(sr.as_ptr().add(i))),
+                            vreinterpretq_s32_u32(vld1q_u32(sr.as_ptr().add(i + 4))),
+                            inv_q31_v,
+                        );
+                        let oa = blur_div_8px_s32_to_u8(
+                            vreinterpretq_s32_u32(vld1q_u32(sa.as_ptr().add(i))),
+                            vreinterpretq_s32_u32(vld1q_u32(sa.as_ptr().add(i + 4))),
+                            inv_q31_v,
+                        );
+                        vst4_u8(dst.add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+                        i += 8;
+                    }
+                    while i < len {
+                        let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
+                        let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
+                        let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
+                        let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
+                        *dst.add(i) = (oa << 24) | (or << 16) | (og << 8) | ob;
+                        i += 1;
+                    }
+                }
+            }
+            x0 += len;
         }
     }
 }
