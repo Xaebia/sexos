@@ -34,6 +34,8 @@ name: Driver fuzzing
       - 'crates/sex-hid-touch/**'
       - 'hw-reports/**'
       - 'scripts/hw_report.py'
+      - 'docs/perf/x17/**'
+      - 'scripts/perf/enforce_x17_budgets.py'
       - '.github/workflows/driver-fuzz.yml'
   push:
     branches: [master]
@@ -58,6 +60,8 @@ name: Driver fuzzing
       - 'crates/sex-hid-touch/**'
       - 'hw-reports/**'
       - 'scripts/hw_report.py'
+      - 'docs/perf/x17/**'
+      - 'scripts/perf/enforce_x17_budgets.py'
       - '.github/workflows/driver-fuzz.yml'
   schedule:
     - cron: '45 2 * * *'
@@ -128,6 +132,38 @@ jobs:
       run: |
         PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/tests/test_hw_report.py
         python3 scripts/hw_report.py --check-all hw-reports >> "$GITHUB_STEP_SUMMARY"
+    - name: Enforce x17 numeric perf budgets
+      run: |
+        set -euo pipefail
+        PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/tests/test_enforce_x17_budgets.py
+        python3 scripts/perf/enforce_x17_budgets.py --budgets docs/perf/x17/baseline_budgets.json --history docs/perf/x17/history.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
+        PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+        from pathlib import Path
+        import subprocess, sys
+        sys.path.insert(0, "scripts/perf")
+        import enforce_x17_budgets as gate
+
+        root = Path("hw-reports")
+        checked = 0
+        for report in sorted(root.rglob("*.txt")) if root.is_dir() else []:
+            text = report.read_text(encoding="utf-8", errors="replace")
+            if not gate.has_perf_markers(text):
+                print(f"skip non-perf report: {report}")
+                continue
+            print(f"checking x17 perf report: {report}")
+            rc = subprocess.call([
+                sys.executable,
+                "scripts/perf/enforce_x17_budgets.py",
+                "--budgets",
+                "docs/perf/x17/baseline_budgets.json",
+                "--serial-log",
+                str(report),
+            ])
+            checked += 1
+            if rc != 0:
+                sys.exit(rc)
+        print(f"x17 perf serial-log scan complete: {checked} report(s) checked")
+        PY
 
   targets:
     name: List targets
