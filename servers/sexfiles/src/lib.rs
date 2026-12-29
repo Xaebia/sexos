@@ -42,6 +42,7 @@ mod bt_bonds;
 mod sexport_titles;
 mod wink_adverts;
 mod gate_ping;
+mod gate_meta;
 mod gpu_firmware;
 mod recording_role;
 mod recording_image;

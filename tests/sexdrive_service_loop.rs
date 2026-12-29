@@ -63,6 +63,8 @@ fn nvme_write_readback_proof(_:u64,_:u64,_:u64)->u64{panic!("not a proof request
 fn nvme_flush()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SYNC,0,0));0}
 fn device_sectors()->u64{2048}
 fn layout_word()->u64{0}
+#[path="../apps/sexdrive/src/gate_meta.rs"]mod gate_meta;
+fn publish_block_meta(){gate_meta::publish(device_sectors(),layout_word(),powered_down());}
 fn serving_ahci()->bool{false}
 fn serving_virtio()->bool{false}
 fn disk_sectors()->u64{0}

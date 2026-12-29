@@ -68,6 +68,7 @@ mod bt_bonds;
 mod sexport_titles;
 mod wink_adverts;
 mod gate_ping;
+mod gate_meta;
 mod gpu_firmware;
 
 use crate::trampoline::trampoline_main;

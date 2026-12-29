@@ -275,6 +275,21 @@ impl DiskFs {
     /// Proof markers emitted: call, reply — validated via serial_println trace.
     #[allow(dead_code)]
     pub fn diskfs_block_call(opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+        // Production PKU call gate fast path (SYS_GATE syscall 111, export 2):
+        // BLOCK_CAPACITY and BLOCK_LAYOUT are read-only metadata queries that do not
+        // touch SLOT_BLOCK_BUFFER, so reading SexDrive's lock-free atomic snapshot
+        // skips the Ring-0 pdx_call_recv round-trip (~54-173 TSC cycles vs ~2,075 ns)
+        // and preserves any read-ahead data held in the block buffer. Falls back
+        // transparently to pdx_call_recv when unavailable, still booting, or on sentinel.
+        if (opcode == sex_pdx::BLOCK_CAPACITY || opcode == sex_pdx::BLOCK_LAYOUT)
+            && arg0 == 0
+            && arg1 == 0
+            && arg2 == 0
+        {
+            if let Some(reply_val) = crate::gate_meta::try_query(opcode) {
+                return reply_val;
+            }
+        }
         if hot_log() { serial_println!("[sexfiles.ap24.provenance] head=COMPILE_TIME_UNKNOWN dirty=0 note=clean_diag"); }
         if opcode == BLOCK_READ || opcode == BLOCK_WRITE {
             let op = if opcode == BLOCK_READ { "READ" } else { "WRITE" };
@@ -302,7 +317,7 @@ impl DiskFs {
         // kept sectors, or any other command, drops it.
         match opcode {
             BLOCK_READ | sex_pdx::fs::BLOCK_SECOND_READ => crate::fs_service::held::clobbered(arg1),
-            sex_pdx::fs::BLOCK_SECOND => {}
+            sex_pdx::fs::BLOCK_SECOND | sex_pdx::BLOCK_CAPACITY | sex_pdx::BLOCK_LAYOUT => {}
             BLOCK_WRITE => { crate::fs_service::held::clobbered(arg1); crate::fs_service::held::written(arg0, arg1); }
             BLOCK_SYNC | sex_pdx::BLOCK_READ_DEVICE => {}
             // The run list is written over the buffer's start.

@@ -28,6 +28,7 @@ mod virtio_blk;
 mod controller_ready;
 mod apst;
 mod gate_ping;
+mod gate_meta;
 mod identify;
 mod ioq;
 mod readahead;
@@ -1438,7 +1439,12 @@ fn layout_word() -> u64 {
         Lens::Foreign(_) => sex_pdx::BLOCK_LAYOUT_FOREIGN,
         Lens::Locked { .. } => sex_pdx::BLOCK_LAYOUT_LOCKED,
     };
-    kind | disk_sectors() << 8
+    gate_meta::pack_layout(kind as u8, disk_sectors())
+}
+
+/// Refreshes the lock-free atomic snapshot read by `gate_meta::block_meta_entry`.
+fn publish_block_meta() {
+    gate_meta::publish(device_sectors(), layout_word(), powered_down());
 }
 
 fn write_guard_allows(offset: u64, size: u64, buf_cap: u64) -> bool {
@@ -3956,6 +3962,7 @@ fn block_shutdown() -> u64 {
     raid::second_shutdown();
     let status = nvme_flush();
     DISK_POWERED_DOWN.store(true, Ordering::Release);
+    publish_block_meta();
     if serving_ahci() || serving_virtio() || !unsafe { NVME_IO_STATE.ready } {
         let reason = if serving_ahci() { "ahci" } else if serving_virtio() { "virtio" } else { "no_nvme" };
         sex_pdx::serial_record!("[sexdrive.shutdown] flush={} notify=0 reason={}", status, reason);
@@ -4234,6 +4241,7 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
                 }
                 let status = nvme_write_one_block(offset, size, fill_va);
                 unsafe { RAW = false; }
+                publish_block_meta();
                 status
             }
         }
@@ -4396,6 +4404,7 @@ fn fill_initial_frame(shared_addr:u64){
 pub extern "C" fn _start() -> ! {
     serial_println!("[sexdrive.init.start]");
     gate_ping::export();
+    gate_meta::export();
     if init_dma_region() {
         lend_block_buffer();
         nvme_probe_bar();
@@ -4433,6 +4442,7 @@ pub extern "C" fn _start() -> ! {
     }
 
     if hot_log() { serial_println!("[sexdrive.ready]"); }
+    publish_block_meta();
     sex_pdx::serial_record!("[sexdrive.boot.serving]");
     SERVING.store(true, Ordering::Relaxed);
     let mut next: Option<sex_pdx::PdxMessage> = None;
