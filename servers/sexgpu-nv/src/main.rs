@@ -1600,6 +1600,10 @@ fn serve_until_release(
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     let mut clocks = clock_readout::Readout::new();
     loop {
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        if let Some(rt) = nvk_rt.as_deref_mut() {
+            rt.mark_awake();
+        }
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             // Display's frames for Organza (OP_FRAME / OP_FORGET).
             #[cfg(feature = "organza-service")]
