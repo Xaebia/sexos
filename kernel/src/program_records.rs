@@ -43,6 +43,9 @@ static mut RECORDS:*mut Record=core::ptr::null_mut();
 static mut POOL:*mut u32=core::ptr::null_mut();
 static POOL_FREE:AtomicUsize=AtomicUsize::new(0);
 static POOL_TOTAL:AtomicUsize=AtomicUsize::new(0);
+/// Frames kept for records' page tables: the next one, and where they end.
+static TABLE_NEXT:AtomicU64=AtomicU64::new(0);
+static TABLE_END:AtomicU64=AtomicU64::new(0);
 /// Index + 1 of the record whose pages are present.
 static TENANT:AtomicUsize=AtomicUsize::new(0);
 static LIVE:AtomicUsize=AtomicUsize::new(0);
@@ -77,26 +80,33 @@ fn record(index:usize)->&'static mut Record{unsafe{&mut *RECORDS.add(index)}}
 fn leaf(rec:&Record,page:usize)->*mut u64{unsafe{rec.leaves.add(page)}}
 fn virtual_page(index:usize,page:usize)->u64{ARENA+index as u64*SLICE+page as u64*PAGE}
 
-/// BOOT only: every domain, task and page table a record will ever use.
+/// BOOT only: every domain and task a record will ever use; page tables wait for first start.
 pub fn init(shell:u32){
     assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),crate::ipc::BootPhase::RegistryBuild as u8,"RECORDS_AFTER_BOOT");
     let free=crate::memory::allocator::debug_global_free_frames()*PAGE;
     let (count,pool_bytes)=sex_program_rules::record_pool::sizing(free,CAPACITY);
     // The pool is a stack of frames, so it need not be one block: a 2 GiB machine may have
     // no 512 MiB block left whole. Take the largest blocks there are, each a BOOT region.
+    // Frames are reserved unzeroed because `start_one` zeroes every page before mapping
+    // and `world_snapshot::handle_cow` overwrites every copied page before mapping.
     let frames=(pool_bytes/PAGE) as usize;
     let mut pool=alloc::vec::Vec::<u32>::with_capacity(frames);
-    let (mut chunk,mut physical,mut blocks)=(pool_bytes,0,0);
+    let (mut chunk,mut blocks)=(pool_bytes,0);
     while pool.len()<frames{
         let want=chunk.min((frames-pool.len()) as u64*PAGE);
-        let Some(p)=crate::boot_memory::try_backing(want) else{
+        let Some(p)=try_reserve_unzeroed(want) else{
             assert!(chunk>2*1024*1024,"RECORDS_POOL_NO_FRAMES");chunk/=2;continue};
-        if physical==0{physical=p;}
         blocks+=1;
-        for i in 0..want/PAGE{pool.push(((p+i*PAGE)/PAGE) as u32);}
+        let first_frame=(p/PAGE) as u32;
+        pool.extend(first_frame..first_frame+(want/PAGE) as u32);
     }
     unsafe{POOL=pool.leak().as_mut_ptr();}
     POOL_FREE.store(frames,Ordering::Release);POOL_TOTAL.store(frames,Ordering::Release);
+    // A record's leaf table is linked on its first start, from frames set aside here, so
+    // a first start takes no free frame. The tables above the leaves are made below.
+    let tables=count as u64*PAGE;
+    let first=crate::boot_memory::try_backing(tables).expect("RECORDS_NO_TABLE_FRAMES");
+    TABLE_NEXT.store(first,Ordering::Release);TABLE_END.store(first+tables,Ordering::Release);
     let table=crate::capability::CapabilityTable::new_boxed();
     let inbox=Box::leak(Box::new(crate::ipc_v2::inbox::Inbox::new()));
     let mut records=alloc::vec::Vec::with_capacity(count);
@@ -106,8 +116,9 @@ pub fn init(shell:u32){
         let task=Box::into_raw(Box::new(Task::with_kernel_stack(id,0,0,unsafe{&*pd},true,KSTACK_BYTES)));
         unsafe{(*pd).main_task.store(task,Ordering::Release);}
         crate::ipc::DOMAIN_REGISTRY.insert(id,pd);
-        let leaves=crate::boot_memory::reserve_table(virtual_page(index,0),RECORD_KEY,physical);
-        records.push(Record{pd,task,leaves,image_pages:0,state:State::Free,killed:false});
+        // The first record under each table above the leaves makes that table now.
+        let made=(index%512==0).then(||crate::boot_memory::arena_leaf(virtual_page(index,0),RECORD_KEY).expect("RECORDS_NO_TABLE"));
+        records.push(Record{pd,task,leaves:made.unwrap_or(0) as *mut u64,image_pages:0,state:State::Free,killed:false});
     }
     unsafe{RECORDS=records.leak().as_mut_ptr();}
     COUNT.store(count,Ordering::Release);
@@ -121,6 +132,11 @@ pub fn pool_take()->Option<u64>{
     if free==0{return None}
     POOL_FREE.store(free-1,Ordering::Relaxed);
     Some(unsafe{*POOL.add(free-1)} as u64*PAGE)
+}
+/// The records lock is held. A table stays linked for good, so none comes back.
+fn table_take()->Option<u64>{
+    let at=TABLE_NEXT.load(Ordering::Relaxed);
+    (at<TABLE_END.load(Ordering::Relaxed)).then(||{TABLE_NEXT.store(at+PAGE,Ordering::Relaxed);at})
 }
 pub fn pool_give(frame:u64){
     let free=POOL_FREE.load(Ordering::Relaxed);
@@ -163,6 +179,7 @@ fn evict(){
 }
 /// Copy into a record's frames by its page table, as pages need not be contiguous.
 fn free_pages(rec:&mut Record){
+    if rec.leaves.is_null(){return}
     crate::world_snapshot::release(unsafe{(*rec.pd).id},rec.leaves);
     for_each_page(rec,|_,entry|unsafe{
         let value=core::ptr::read_volatile(entry);
@@ -178,6 +195,7 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
     let needed=image.segments[..image.count].iter().map(|s|(s.window+s.memory).div_ceil(PAGE)-s.window/PAGE).sum::<u64>() as usize+STACK_PAGES;
     if POOL_FREE.load(Ordering::Relaxed)<needed{return Err(2)}
     let base=virtual_page(index,0);
+    if rec.leaves.is_null(){rec.leaves=crate::boot_memory::arena_leaf_from(base,RECORD_KEY,table_take).ok_or(2u64)? as *mut u64;}
     rec.image_pages=last as u32;
     let key=(RECORD_KEY as u64)<<59;
     for segment in &image.segments[..image.count]{
@@ -261,14 +279,17 @@ pub fn call(pd:&ProtectionDomain,op:u64,a:u64,b:u64)->[u64;3]{
         }
     })
 }
+static EARLIEST_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+pub fn earliest_deadline() -> u64 { EARLIEST_DEADLINE.load(Ordering::Acquire) }
 /// A record's own sleep deadline: wake it by bucket, never by scanning every record.
 pub fn armed(pd:u64,at:u64){
     let index=(pd-BASE as u64) as usize;
     WHEEL[at as usize%WHEEL_SLOTS][index/64].fetch_or(1<<(index%64),Ordering::Relaxed);
+    EARLIEST_DEADLINE.fetch_min(at,Ordering::AcqRel);
 }
 /// Timer path. Costs nothing while no record lives.
 pub fn poll(now:u64){
-    if LIVE.load(Ordering::Relaxed)==0{LAST_POLLED.store(now,Ordering::Relaxed);return}
+    if LIVE.load(Ordering::Relaxed)==0{LAST_POLLED.store(now,Ordering::Relaxed);EARLIEST_DEADLINE.store(u64::MAX,Ordering::Release);return}
     let Some(_held)=try_lock()else{return};
     // A running record that was ended loses its pages now: it faults on return.
     let tenant=TENANT.load(Ordering::Relaxed);
@@ -281,6 +302,14 @@ pub fn poll(now:u64){
             while bits!=0{
                 let index=word_index*64+bits.trailing_zeros() as usize;bits&=bits-1;
                 if record(index).state==State::Live{unsafe{crate::scheduler::wake_record_if_due(record(index).task,now);}}
+            }
+        }
+    }
+    if EARLIEST_DEADLINE.load(Ordering::Acquire)<=now{
+        EARLIEST_DEADLINE.store(u64::MAX,Ordering::Release);
+        for d in 1..=100u64{
+            if WHEEL[(now+d) as usize%WHEEL_SLOTS].iter().any(|w|w.load(Ordering::Relaxed)!=0){
+                EARLIEST_DEADLINE.fetch_min(now+d,Ordering::AcqRel);break;
             }
         }
     }
@@ -312,4 +341,18 @@ fn note_kernel_stack(rec:&Record){
     let bytes=unsafe{core::slice::from_raw_parts(low as *const u8,KSTACK_BYTES)};
     let untouched=bytes.iter().take_while(|b|**b==0).count();
     KSTACK_PEAK.fetch_max(KSTACK_BYTES-untouched,Ordering::Relaxed);
+}
+/// Reserves contiguous BOOT frames for the record pool without zeroing them upfront.
+/// Every consumer of `pool_take()` overwrites the entire frame before publication:
+/// `start_one` calls `zero_frame` on every segment and stack page, and
+/// `world_snapshot::handle_cow` overwrites all 4 KiB via `copy_frame`.
+fn try_reserve_unzeroed(length: u64) -> Option<u64> {
+    assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire), crate::ipc::BootPhase::RegistryBuild as u8, "BOOT_MEMORY_AFTER_GENESIS");
+    assert!(length > 0 && length % PAGE == 0);
+    let pages = (length / PAGE).next_power_of_two();
+    let physical = crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(pages.trailing_zeros() as usize)?;
+    crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
+        .frame_allocator.reserve_boot_region(physical, pages * PAGE)
+        .expect("BOOT_REGION_FRAME_OWNERSHIP_COLLISION");
+    Some(physical)
 }

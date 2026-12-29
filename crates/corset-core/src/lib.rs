@@ -23,8 +23,9 @@ pub mod layout;
 pub mod smart;
 
 pub use crypt_flow::{
-    erase_encrypted_header, format_encrypted_volume, rewrap_passphrase, unlock_encrypted_volume,
-    Cost, EncryptedBlockIo, CRYPT_HEADER_BYTES, MASTER_KEY_BYTES,
+    erase_encrypted_header, format_encrypted_volume, format_encrypted_volume_with_key,
+    rewrap_passphrase, unlock_encrypted_volume, Cost, EncryptedBlockIo, CRYPT_HEADER_BYTES,
+    MASTER_KEY_BYTES,
 };
 pub use device::{
     BlockIo, MemBlockDevice, PartitionIo, SexDiskAdapter, SexFsAdapter, SexVolumesAdapter,

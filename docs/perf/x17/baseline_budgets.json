@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "baseline_image": "test/x17-581-v637",
+  "baseline_when": "2026-12-24 06:00 UTC",
+  "baseline_source": "docs/perf/x17/history.jsonl",
+  "hardware": "Alienware x17 R1 (bare metal)",
+  "notes": "Tight regression ceilings anchored to verified test/x17-581-v637 measurements. Replaces regex-only \\d+ matching in mw5-n14-speed-race.toml with fail-closed numeric enforcement.",
+  "metrics": {
+    "boot_os_ms": {
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "baseline": 894.0,
+      "max": 1050.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": true,
+      "description": "Kernel entry to first desktop frame (excludes firmware/Ventoy dwell)"
+    },
+    "launch_editor_ms": {
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "baseline": 50.0,
+      "max": 60.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": false,
+      "description": "Jot editor launch to [jot.ready], median of 5 runs"
+    },
+    "null_syscall_ns": {
+      "unit": "ns",
+      "direction": "lower_is_better",
+      "baseline": 76.0,
+      "max": 90.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": true,
+      "description": "sweep sched null_sys p50 latency"
+    },
+    "yield_ns": {
+      "unit": "ns",
+      "direction": "lower_is_better",
+      "baseline": 394.0,
+      "max": 450.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": true,
+      "description": "sweep sched sys_yield p50 latency"
+    },
+    "ipc_roundtrip_ns": {
+      "unit": "ns",
+      "direction": "lower_is_better",
+      "baseline": 2075.0,
+      "max": 2300.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": true,
+      "description": "sweep ipc pdx102 cross-domain round-trip p50 latency"
+    },
+    "disk_read_mib_s": {
+      "unit": "MiB/s",
+      "direction": "higher_is_better",
+      "baseline": 837.0,
+      "min": 750.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": false,
+      "description": "Cold direct file read throughput (Zebra std::fs::read)"
+    },
+    "disk_read_shared_mib_s": {
+      "unit": "MiB/s",
+      "direction": "higher_is_better",
+      "baseline": 597.5,
+      "min": 520.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": false,
+      "description": "sweep disk shared-region read throughput (64 KiB chunks)"
+    },
+    "small_save_us": {
+      "unit": "us",
+      "direction": "lower_is_better",
+      "baseline": 1655.0,
+      "max": 1900.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": false,
+      "description": "sweep save create + 4 KiB write + rename + sync median latency"
+    },
+    "idle_pct": {
+      "unit": "%",
+      "direction": "higher_is_better",
+      "baseline": 93.2,
+      "min": 88.0,
+      "source": "metrics",
+      "required_in_history": true,
+      "required_in_serial": true,
+      "description": "score idle cores idle percentage over 2 s at desktop"
+    },
+    "wifi_mib_s": {
+      "unit": "MiB/s",
+      "direction": "higher_is_better",
+      "baseline": 5.89,
+      "min": 4.5,
+      "source": "metrics",
+      "required_in_history": false,
+      "required_in_serial": false,
+      "description": "Wi-Fi LAN fetch throughput (environment-dependent)"
+    },
+    "free_mib": {
+      "unit": "MiB",
+      "direction": "higher_is_better",
+      "baseline": 30257.0,
+      "min": 27000.0,
+      "source": "extra",
+      "required_in_history": true,
+      "required_in_serial": true,
+      "description": "score mem free physical memory at desktop"
+    },
+    "free_mib_post_zebra": {
+      "unit": "MiB",
+      "direction": "higher_is_better",
+      "baseline": 28317.0,
+      "min": 25000.0,
+      "source": "extra",
+      "required_in_history": false,
+      "required_in_serial": false,
+      "description": "Free physical memory after Zebra cold model read"
+    },
+    "nvk_speed_alu_gflops_med": {
+      "unit": "GFLOP/s",
+      "direction": "higher_is_better",
+      "baseline": 11688.0,
+      "min": 10500.0,
+      "source": "extra",
+      "required_in_history": true,
+      "required_in_serial": false,
+      "description": "NVK compute ALU median throughput on RTX 3080 Mobile"
+    },
+    "nvk_speed_sm_mhz_med": {
+      "unit": "MHz",
+      "direction": "higher_is_better",
+      "baseline": 1207.0,
+      "min": 1050.0,
+      "source": "extra",
+      "required_in_history": false,
+      "required_in_serial": false,
+      "description": "NVK SM median clock frequency during compute benchmark"
+    },
+    "nvk_scene_fps": {
+      "unit": "fps",
+      "direction": "higher_is_better",
+      "baseline": 2068.0,
+      "min": 1800.0,
+      "source": "extra",
+      "required_in_history": true,
+      "required_in_serial": false,
+      "description": "NVK scene render frame rate"
+    },
+    "bobbinsuite_sky_mrays_s": {
+      "unit": "MRays/s",
+      "direction": "higher_is_better",
+      "baseline": 248.0,
+      "min": 215.0,
+      "source": "extra",
+      "required_in_history": false,
+      "required_in_serial": false,
+      "description": "BobbinSuite sky ray-tracing throughput"
+    }
+  }
+}

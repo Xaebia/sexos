@@ -23,15 +23,18 @@ pub mod dpll;
 pub mod gmbus;
 pub mod hotplug;
 pub mod modeset;
+pub mod mst;
 pub mod pcode;
 pub mod phy;
 pub mod plane;
+pub mod rc6;
 pub mod readout;
 pub mod refresh;
 pub mod regs;
 pub mod takeover;
 pub mod timing;
 pub mod training;
+pub mod vdbox;
 pub mod watermarks;
 
 /// 32-bit register access to the display MMIO BAR (GTTMMADR, BAR 0).

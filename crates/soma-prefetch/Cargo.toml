@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "soma-prefetch"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Bet O1: 4 KiB zero-LLM boot and app-launch Markov prefetch oracle (#![no_std], zero dependencies, #![forbid(unsafe_code)])"
+
+[features]
+default = ["std"]
+std = []
+
+[lib]
+name = "soma_prefetch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soma-prefetch"
+path = "src/main.rs"
+required-features = ["std"]
+
+[dependencies]

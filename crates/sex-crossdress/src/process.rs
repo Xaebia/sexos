@@ -130,11 +130,27 @@ pub trait Host {
     /// The guest called host callback `n` (`callback_va(n)`) with the Windows x64
     /// integer arguments `args`; the result goes to RAX.
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 { let _ = (n, args, cell); 0 }
+    /// Creates a host presentation window (`sex_app::Window` surface ID or 0).
+    fn create_window(&mut self, title: &str, width: u32, height: u32, style: u32) -> u64 {
+        let _ = (title, width, height, style);
+        0
+    }
+    fn destroy_window(&mut self, surface_id: u64) { let _ = surface_id; }
+    fn resize_window(&mut self, surface_id: u64, width: u32, height: u32) { let _ = (surface_id, width, height); }
+    fn present_surface(&mut self, surface_id: u64, width: u32, height: u32, image_index: u32) {
+        let _ = (surface_id, width, height, image_index);
+    }
+    fn display_metrics(&mut self) -> (u32, u32, u32) { (1920, 1080, 60) }
+    fn vulkan_backend(&mut self) -> Option<&mut dyn crate::winevulkan::VulkanBackend> { None }
     /// Asked after each `callback` of a process with threads: Some(ms) lets the cell's
     /// other threads run for that long, then the guest makes the same call again (what
     /// `callback` returned is dropped). For a host call that would wait for something
     /// another thread of the cell does.
     fn callback_again(&mut self) -> Option<u32> { None }
+    /// Told before each `callback` of a process with threads: whether the call may wait
+    /// in the host. False while another thread of the cell could run, because a wait
+    /// there stops them all.
+    fn callback_may_wait(&mut self, _may: bool) {}
     /// The time `now_ms` counts, in 100 ns units, as fine as the host can tell it.
     fn now_100ns(&mut self) -> u64 { self.now_ms() * 10_000 }
     /// A thread's wait took `threads::LONG_WAIT_MS` or longer (for the host's log).
@@ -174,6 +190,17 @@ pub struct WinProcess {
     pub syscall_names: alloc::collections::BTreeMap<u32, String>,
     /// NT objects, files and modules for Wine's DLLs (`nt`, `wine`).
     pub nt: crate::nt::NtState,
+    /// Win32 USER32/GDI32 windows, monitors, DCs & message queue.
+    pub windows: crate::window::WindowManager,
+    /// WineVulkan (`winevulkan.dll` / `vulkan-1.dll`) thunk state & handles.
+    pub vk: crate::winevulkan::VulkanState,
+    /// Guest environment variables (`--env=K=V` / Sexport DXVK overrides).
+    pub env: Vec<(String, String)>,
+    /// Guest Win32 command line and mapped UTF-16/ANSI blocks.
+    pub cmdline: String,
+    pub env_block_va: u64,
+    pub cmdline_a_va: u64,
+    pub cmdline_w_va: u64,
     /// The process heap: next free byte and end of what is mapped.
     pub heap_next: u64,
     pub heap_end: u64,
@@ -303,7 +330,10 @@ impl WinProcess {
         let mut nt = crate::nt::NtState::default();
         let threads = alloc::vec![crate::threads::main_thread(&mut nt)];
         Ok(WinProcess {
-            cell, image, base, entry, imports, exports, syscall_names, nt, threads, current: 0, next_thread_id: THREAD_ID + 4, heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
+            cell, image, base, entry, imports, exports, syscall_names, nt, threads, current: 0, next_thread_id: THREAD_ID + 4,
+            windows: crate::window::WindowManager::default(), vk: crate::winevulkan::VulkanState::default(),
+            env: Vec::new(), cmdline: String::new(), env_block_va: 0, cmdline_a_va: 0, cmdline_w_va: 0,
+            heap_next: HEAP_VA, heap_end: HEAP_VA, handlers: Vec::new(), next_alloc: ALLOC_BASE,
             counters: Counters::default(), last_fault: None, dispatch: Vec::new(), initial,
         })
     }
@@ -416,6 +446,67 @@ impl WinProcess {
     /// The state to load into a fresh vCPU before the first run.
     pub fn initial_state(&self) -> State { self.initial }
 
+    /// Applies launch options (`--env=K=V`, DXVK overrides, guest command line) into
+    /// host `WinProcess` lookup state and the guest PEB `ProcessParameters` block.
+    pub fn configure_launch(&mut self, opts: &crate::launch_args::LaunchOptions) -> Result<(), LoadError> {
+        const ENV_LAUNCH_VA: u64 = 0x0000_7FF7_FFC4_0000;
+        const ENV_LAUNCH_PAGES: u64 = 8;
+
+        self.env = opts.env.clone();
+        self.cmdline = crate::launch_args::build_guest_cmdline(opts);
+
+        if self.env_block_va == 0 {
+            self.cell.map(ENV_LAUNCH_VA, ENV_LAUNCH_PAGES, Access::USER_RW)?;
+        }
+
+        let env_bytes = crate::launch_args::encode_win32_env_block(&self.env);
+        let env_va = ENV_LAUNCH_VA;
+        let max_env = 4 * PAGE as usize;
+        let copy_env = env_bytes.len().min(max_env);
+        self.cell.write(env_va, &env_bytes[..copy_env]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+
+        let mut cmd_a = self.cmdline.as_bytes().to_vec();
+        cmd_a.push(0);
+        let cmd_a_va = ENV_LAUNCH_VA + 4 * PAGE;
+        self.cell.write(cmd_a_va, &cmd_a[..cmd_a.len().min(PAGE as usize)]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+
+        let mut cmd_w = Vec::with_capacity((self.cmdline.len() + 1) * 2);
+        for u in self.cmdline.encode_utf16() {
+            cmd_w.extend_from_slice(&u.to_le_bytes());
+        }
+        cmd_w.extend_from_slice(&0u16.to_le_bytes());
+        let cmd_w_va = ENV_LAUNCH_VA + 5 * PAGE;
+        self.cell.write(cmd_w_va, &cmd_w[..cmd_w.len().min(PAGE as usize)]).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+
+        self.env_block_va = env_va;
+        self.cmdline_a_va = cmd_a_va;
+        self.cmdline_w_va = cmd_w_va;
+
+        // Wire into PEB -> ProcessParameters (+0x20), mapping minimal RTL_USER_PROCESS_PARAMETERS if absent.
+        let mut cur_params = [0u8; 8];
+        let mut params_va = if self.cell.read_user(PEB_VA + 0x20, &mut cur_params).is_some() {
+            u64::from_le_bytes(cur_params)
+        } else {
+            0
+        };
+        if params_va == 0 {
+            params_va = ENV_LAUNCH_VA + 6 * PAGE;
+            let mut prm = [0u8; 0x410];
+            prm[0x00..0x04].copy_from_slice(&0x410u32.to_le_bytes());
+            prm[0x04..0x08].copy_from_slice(&0x410u32.to_le_bytes());
+            prm[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+            self.cell.write(params_va, &prm).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+            self.cell.write_u64(PEB_VA + 0x20, params_va).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
+        }
+        let cmd_len = (cmd_w.len().saturating_sub(2)) as u16;
+        let _ = self.cell.write_user(params_va + 0x70, &cmd_len.to_le_bytes());
+        let _ = self.cell.write_user(params_va + 0x72, &(cmd_len + 2).to_le_bytes());
+        let _ = self.cell.write_u64(params_va + 0x78, cmd_w_va);
+        let _ = self.cell.write_u64(params_va + 0x80, env_va);
+        let _ = self.cell.write_u64(params_va + 0x3F0, copy_env as u64);
+        Ok(())
+    }
+
     /// Runs the process until it stops. The caller has loaded `initial_state`.
     pub fn run(&mut self, cpu: &mut impl Vcpu, host: &mut impl Host) -> Stop {
         let mut e = Exit::default();
@@ -480,6 +571,12 @@ impl WinProcess {
                                 }
                             }
                         }
+                        cell::VK_CALL => {
+                            self.counters.calls += 1;
+                            e.regs.rax = crate::winevulkan::dispatch(self, code & 0xFFFF, &e.regs, host);
+                            e.regs.rip = next;
+                            load = true;
+                        }
                         _ if code == cell::UNIX_CALL => {
                             self.counters.unix_calls += 1;
                             match crate::nt::unix_call(self, &e.regs, host) {
@@ -500,13 +597,22 @@ impl WinProcess {
                             self.counters.callbacks += 1;
                             let g = &e.regs;
                             let args = [g.rcx, g.rdx, g.r8, g.r9];
+                            if !self.threads.is_empty() {
+                                let now = host.now_ms();
+                                host.callback_may_wait(!self.others_want_to_run(now));
+                            }
                             let r = host.callback(n, args, &mut self.cell);
                             match if self.threads.is_empty() { None } else { host.callback_again() } {
                                 // Back to the thunk's first instruction (`mov eax, code`, five bytes
                                 // before the `out`): the thread calls again when its turn comes, and
                                 // the end of its pause has put a status in RAX by then.
                                 Some(ms) => { e.regs.rip -= 5; if let Err(s) = self.pause(ms, cpu, host, &mut e.regs) { return s; } }
-                                None => { e.regs.rax = r; e.regs.rip = next; }
+                                None => {
+                                    e.regs.rax = r;
+                                    e.regs.rip = next;
+                                    let me = self.current;
+                                    if let Some(t) = self.threads.get_mut(me) { t.asking_since = None; }
+                                }
                             }
                             load = true;
                         }
@@ -577,10 +683,10 @@ impl WinProcess {
             return Err(Stop::Unhandled { code, address });
         }
         // Lay out, below the thread's stack: CONTEXT, EXCEPTION_RECORD, EXCEPTION_POINTERS.
-        let top = (regs.rsp - 128) & !0xF;
-        let context = (top - win32::CONTEXT_SIZE) & !0xF;
-        let record = (context - win32::RECORD_SIZE) & !0xF;
-        let pointers = record - 16;
+        let top = regs.rsp.checked_sub(128).ok_or(Stop::Unhandled { code, address })? & !0xF;
+        let context = top.checked_sub(win32::CONTEXT_SIZE).ok_or(Stop::Unhandled { code, address })? & !0xF;
+        let record = context.checked_sub(win32::RECORD_SIZE).ok_or(Stop::Unhandled { code, address })? & !0xF;
+        let pointers = record.checked_sub(16).ok_or(Stop::Unhandled { code, address })?;
         let mut c = [0u8; win32::CONTEXT_SIZE as usize];
         win32::write_context(&mut c, regs);
         let mut r = [0u8; win32::RECORD_SIZE as usize];
@@ -603,7 +709,7 @@ impl WinProcess {
         };
         d.next_handler += 1;
         // A call: 32 bytes of home space above the return address, RSP = 8 mod 16.
-        let rsp = d.pointers - 0x30 - 8;
+        let Some(rsp) = d.pointers.checked_sub(0x30 + 8) else { return Err(Stop::Unhandled { code: d.code, address: d.address }); };
         if self.cell.write_user(rsp, &THUNK_VA.to_le_bytes()).is_none() { return Err(Stop::Unhandled { code: d.code, address: d.address }); }
         regs.rsp = rsp;
         regs.rcx = d.pointers;
@@ -661,6 +767,51 @@ mod tests {
         fn output(&mut self, _: u32, b: &[u8]) { self.text.extend_from_slice(b); }
         fn now_ms(&mut self) -> u64 { 1234 }
         fn sleep(&mut self, _: u32) {}
+    }
+
+    #[derive(Default)]
+    struct Clocked { now: u64, slept: u32 }
+    impl Host for Clocked {
+        fn output(&mut self, _: u32, _: &[u8]) {}
+        fn now_ms(&mut self) -> u64 { self.now }
+        fn sleep(&mut self, ms: u32) { self.slept += ms; self.now += ms as u64; }
+    }
+
+    #[test]
+    fn a_thread_that_waits_for_the_host_lets_others_run_and_never_sleeps_first() {
+        use crate::threads::{main_thread, Run, Wait};
+        let mut p = load();
+        let mut second = main_thread(&mut p.nt);
+        second.id += 4;
+        second.run = Run::Ready;
+        p.threads.push(second);
+        let (mut cpu, mut host, mut regs) = (Fake { steps: VecDeque::new(), regs: Regs::default(), state: State::default() }, Clocked { now: 100, slept: 0 }, Regs::default());
+
+        // The other thread can run: the call must not wait, and that thread gets the CPU.
+        assert!(p.others_want_to_run(100));
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (1, 0));
+        // Now it waits for long: the first one asks again at once, and may wait there.
+        p.threads[1].run = Run::Waiting(Wait::Delay { deadline: 1000 });
+        p.schedule(&mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (0, 0));
+        assert!(!p.others_want_to_run(100));
+        assert!(p.others_want_to_run(1000), "the other one's delay is over");
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (0, 0));
+        // Two that wait for the host take turns: neither may wait there.
+        p.threads[1].run = Run::Waiting(Wait::Host { deadline: 101 });
+        p.threads[1].asking_since = Some(100);
+        assert!(p.others_want_to_run(100));
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (1, 0));
+        // A wait that goes on for long sleeps between its questions.
+        p.threads[1].run = Run::Waiting(Wait::Delay { deadline: 1000 });
+        p.threads[0].run = Run::Running;
+        p.current = 0;
+        host.now = 108;
+        p.pause(1, &mut cpu, &mut host, &mut regs).unwrap();
+        assert_eq!((p.current, host.slept), (0, 1));
     }
 
     fn out_exit(regs: &Regs, eax: u32) -> Exit {

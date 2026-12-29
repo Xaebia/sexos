@@ -50,7 +50,7 @@ pub fn draw_with(canvas: &mut Canvas, look: Look, title: &str, message: &str, bu
     canvas.tint(0, 0, w, h, SCRIM, 90);
     let mut bold = Pen::styled(false, sex_font::Style { bold: true, italic: false }, 15);
     let mut pen = Pen::sans(13);
-    let card_w = 440.min(w - 32).max(200);
+    let card_w = 440.min(w.saturating_sub(32)).max(200);
     let pad = 20;
     let lines = wrap(&mut pen, message, card_w - 2 * pad);
     let lh = pen.line_height();

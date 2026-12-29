@@ -183,21 +183,74 @@ unsafe extern "C" fn present(user: *mut c_void, bgra: *const u32, w: u32, h: u32
     let (w, h) = ((w as usize).min(ww), (h as usize).min(wh));
     if bgra.is_null() || w == 0 || h == 0 || (stride as usize) < w * 4 { return false; }
     let began = std::time::Instant::now();
-    let page = window.pixels();
-    if page.len() < w * h { return false; }
+    if window.room() < w * h { return false; }
     look(bgra, w, h, stride as usize);
-    for y in 0..h {
+    let copy = |to: &mut [u32]| for y in 0..h {
         let row = unsafe { core::slice::from_raw_parts((bgra as *const u8).add(y * stride as usize) as *const u32, w) };
-        page[y * w..(y + 1) * w].copy_from_slice(row);
+        to[y * w..(y + 1) * w].copy_from_slice(row);
+    };
+    let Ok(mut held) = HELD.lock() else { return false };
+    // Display still reads the page this frame would go to. Waiting for it would stop the
+    // whole game, so the frame is kept and shown as soon as Display is done, unless a
+    // newer one replaces it first. A program that asked for FIFO gets every frame shown.
+    // Cap held wait time to HELD_PATIENCE_MS so an unresponsive Display cannot spin forever.
+    let hold = if !DISPLAY_WAITS.load(Relaxed) && unsafe { sexos_nvk_wsi_may_skip() } && !window.ready() {
+        let now = std::time::Instant::now();
+        let since = *held.since.get_or_insert(now);
+        now.duration_since(since).as_millis() < HELD_PATIENCE_MS as u128
+    } else {
+        false
+    };
+    if hold {
+        if held.waiting { REPLACED.fetch_add(1, Relaxed); }
+        held.pixels.resize(w * h, 0);
+        copy(&mut held.pixels);
+        (held.size, held.waiting) = ((w, h), true);
+        COPY_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    } else {
+        if core::mem::take(&mut held.waiting) { REPLACED.fetch_add(1, Relaxed); }
+        held.since = None;
+        copy(window.frame(w, h));
+        let copied = began.elapsed().as_micros() as u64;
+        window.show_frame(w, h);
+        SHOW_US.fetch_add(began.elapsed().as_micros() as u64 - copied, Relaxed);
+        COPY_US.fetch_add(copied, Relaxed);
     }
-    let copied = began.elapsed().as_micros() as u64;
-    window.show_pixels(w, h);
-    SHOW_US.fetch_add(began.elapsed().as_micros() as u64 - copied, Relaxed);
-    COPY_US.fetch_add(copied, Relaxed);
+    drop(held);
     FRAMES.fetch_add(1, Relaxed);
     frame_shown();
     take_window_events(window);
     CLOSED.load(Relaxed) == 0
+}
+
+/// Maximum time a frame stays held waiting on Display before releasing the 1-tick poll,
+/// matching `pages::settle()`'s `PATIENCE_MS = 100` so an unresponsive Display never spins.
+const HELD_PATIENCE_MS: u64 = 100;
+/// The newest frame while Display still reads the page it would go to.
+struct Held { pixels: Vec<u32>, size: (usize, usize), waiting: bool, since: Option<std::time::Instant> }
+static HELD: std::sync::Mutex<Held> = std::sync::Mutex::new(Held { pixels: Vec::new(), size: (0, 0), waiting: false, since: None });
+/// Frames a newer one replaced before Display could show them, since the last cost line.
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Shows the held frame once Display is done with its page. True while one still waits.
+fn show_held(window: &mut Window) -> bool {
+    let Ok(mut held) = HELD.lock() else { return false };
+    if !held.waiting { return false; }
+    if !window.ready() {
+        let since = *held.since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_millis() < HELD_PATIENCE_MS as u128 { return true; }
+        held.waiting = false;
+        held.since = None;
+        return false;
+    }
+    let (w, h) = held.size;
+    held.waiting = false;
+    held.since = None;
+    let page = window.frame(w, h);
+    if page.len() < w * h { return false; }
+    page.copy_from_slice(&held.pixels[..w * h]);
+    window.show_frame(w, h);
+    false
 }
 
 /// Input for the Windows program, as Windows messages (message, wParam, lParam), from
@@ -279,6 +332,21 @@ fn take_window_events(window: &mut Window) {
                     Kind::Leave => {}
                 }
             }
+            Event::Resize { width, height } => {
+                // sex_app::Window::poll already updated window.size(); Nvk::surface_extent
+                // and HOST_DISPLAY read it directly. Also refresh the bound WSI target for
+                // Mesa builds that sync surface size on query/acquire/present.
+                static LAST_RESIZE: AtomicU64 = AtomicU64::new(0);
+                let packed = ((width as u64) << 32) | (height as u64 & 0xFFFF_FFFF);
+                if LAST_RESIZE.swap(packed, Relaxed) != packed {
+                    log(&format!("[crossdress.vk.resize] size={width}x{height}"));
+                    let id = LAST_SURFACE_ID.load(Relaxed) as u32;
+                    if id != 0 && width > 0 && height > 0 {
+                        let target = WsiTarget { width: width as u32, height: height as u32, present, user: window as *mut Window as *mut c_void };
+                        let _ = unsafe { sexos_nvk_wsi_bind_surface(id, &target) };
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -299,12 +367,28 @@ unsafe extern "C" {
     fn vk_icdNegotiateLoaderICDInterfaceVersion(version: *mut u32) -> i32;
     fn vk_icdGetInstanceProcAddr(instance: u64, name: *const c_char) -> usize;
     fn sexos_nvk_wsi_bind_surface(surface_id: u32, target: *const WsiTarget) -> bool;
+    fn sexos_nvk_wsi_defer_presents(on: bool);
+    fn sexos_nvk_wsi_show_pending() -> bool;
+    fn sexos_nvk_wsi_may_skip() -> bool;
 }
+/// `--present-wait`: a present waits for its frame, to compare with the early one.
+static PRESENT_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--display-wait`: a frame waits until Display has a page for it, to compare.
+static DISPLAY_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(not(feature = "nvk"))]
 #[allow(non_snake_case)]
 unsafe fn vk_icdGetInstanceProcAddr(_: u64, _: *const c_char) -> usize { 0 }
 #[cfg(not(feature = "nvk"))]
 unsafe fn sexos_nvk_wsi_bind_surface(_: u32, _: *const WsiTarget) -> bool { false }
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_wsi_defer_presents(_: bool) {}
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_wsi_show_pending() -> bool { false }
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_wsi_may_skip() -> bool { false }
+
+/// Last surface id bound to this program's window (for resize updates).
+static LAST_SURFACE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Mesa NVK, linked into this program, as the bridge's driver.
 struct Nvk { window: *mut Window, surfaces: u32 }
@@ -312,6 +396,12 @@ struct Nvk { window: *mut Window, surfaces: u32 }
 impl Platform for Nvk {
     fn proc_addr(&mut self, instance: u64, name: &CStr) -> usize { unsafe { vk_icdGetInstanceProcAddr(instance, name.as_ptr()) } }
     fn surface_extension(&self) -> Option<&'static CStr> { Some(c"VK_SEXOS_surface") }
+    fn surface_extent(&mut self) -> Option<(u32, u32)> {
+        let window = unsafe { &mut *self.window };
+        take_window_events(window);
+        let (w, h) = window.size();
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
+    }
     /// The Windows program's window is this program's window: one surface at a time
     /// gets its frames (the HWND is not looked at yet; Wine's window stack comes later).
     fn create_surface(&mut self, instance: u64, hinstance: u64, hwnd: u64) -> Result<u64, i32> {
@@ -322,6 +412,11 @@ impl Platform for Nvk {
         let id = self.surfaces;
         let target = WsiTarget { width: w as u32, height: h as u32, present, user: self.window as *mut c_void };
         if !unsafe { sexos_nvk_wsi_bind_surface(id, &target) } { return Err(ERROR_INITIALIZATION_FAILED); }
+        LAST_SURFACE_ID.store(id as u64, Relaxed);
+        // One host thread serves all the cell's threads, so a present that waits for the
+        // GPU stops the whole game. Finished frames are shown from `callback` and `sleep`.
+        // `--present-wait` turns that off, to compare the two.
+        unsafe { sexos_nvk_wsi_defer_presents(!PRESENT_WAITS.load(Relaxed)); }
         let create = self.proc_addr(instance, c"vkCreateSexosSurfaceSEX");
         if create == 0 { return Err(ERROR_EXTENSION_NOT_PRESENT); }
         let create: unsafe extern "C" fn(u64, *const SurfaceInfo, *const c_void, *mut u64) -> i32 = unsafe { core::mem::transmute(create) };
@@ -398,7 +493,7 @@ impl Cost {
         let mut top: Vec<usize> = (0..self.by.len()).filter(|&i| self.by[i].0 != 0).collect();
         top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
         let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
-        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed)));
+        log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={} replaced={} may_skip={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed), REPLACED.swap(0, Relaxed), unsafe { sexos_nvk_wsi_may_skip() } as u8));
         *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), frame: self.frame, frame_calls: self.frame_calls, frame_us: self.frame_us, frame_worst: self.frame_worst, ..Cost::default() };
         self.by.iter_mut().for_each(|c| *c = (0, 0, 0));
     }
@@ -427,12 +522,16 @@ impl Host for Program {
     // window's messages are taken first: else every sleep returns early and the program
     // spins while the cell's threads wait.
     fn sleep(&mut self, ms: u32) {
-        take_window_events(unsafe { &mut *self.nvk.window });
-        let _ = sex_std::sex_pdx::sys_wait_self_ticks((ms as u64).clamp(1, 64));
+        let window = unsafe { &mut *self.nvk.window };
+        let frame_waits = unsafe { sexos_nvk_wsi_show_pending() } | show_held(window);
+        take_window_events(window);
+        // A frame the GPU still draws or Display has no page for is shown once it is done, not when the game wakes.
+        let _ = sex_std::sex_pdx::sys_wait_self_ticks(if frame_waits { 1 } else { (ms as u64).clamp(1, 64) });
     }
-    fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
+    fn keep_going(&mut self) -> bool { SLICES.fetch_add(1, Relaxed); unsafe { sexos_nvk_wsi_show_pending(); show_held(&mut *self.nvk.window); } self.lend_error.is_none() && CLOSED.load(Relaxed) == 0 }
     // A Vulkan wait that is not over: the cell's other threads run, then it is asked again.
     fn callback_again(&mut self) -> Option<u32> { self.bridge.retry_ms.take() }
+    fn callback_may_wait(&mut self, may: bool) { self.bridge.others_run = !may; }
     // The first long waits of the cell's threads, and one a second after those.
     fn long_wait(&mut self, w: sex_crossdress::threads::LongWait) {
         let now = sex_std::sex_pdx::get_ticks().saturating_sub(self.t0);
@@ -442,6 +541,7 @@ impl Host for Program {
         log(&format!("[crossdress.vk.wait] n={} thread={:#x} kind={} object={} asked={} ms={} status={:#x} at_ms={}", self.waits.0, w.thread, ["delay", "alert", "objects"][w.kind.min(2) as usize], w.object, w.asked.map_or(-1, |a| a as i64), w.ms, w.status, now));
     }
     fn callback(&mut self, n: u32, args: [u64; 4], cell: &mut Cell) -> u64 {
+        unsafe { sexos_nvk_wsi_show_pending(); }
         if n == WINDOW_CALLBACK {
             let window = unsafe { &mut *self.nvk.window };
             match args[0] {
@@ -749,6 +849,8 @@ fn main() {
             // An environment variable for the Windows program: --env NAME=value.
             "--env" => if let Some(v) = it.next() { env_list.push(v); },
             "--winver" => winver = it.next(),
+            "--present-wait" => PRESENT_WAITS.store(true, Relaxed),
+            "--display-wait" => DISPLAY_WAITS.store(true, Relaxed),
             // The first plain word is the program, the rest are its own arguments.
             _ if path.is_some() => { if !args.is_empty() { args.push(' '); } args.push_str(&a); }
             _ => path = Some(a),
@@ -757,7 +859,7 @@ fn main() {
     // A game gets more than a small Windows program (DevilutionX needs about 1 GiB).
     if cell_mib == 0 { cell_mib = if game_dir.is_some() { GAME_CELL_MIB } else if wine_dir.is_some() { WINE_CELL_MIB } else { DEFAULT_CELL_MIB }; }
     sex_std::name_window(b"Crossdress");
-    log(&format!("[crossdress.vk.start] program={} wine={} nvk={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), wine_dir.as_deref().unwrap_or("no"), cfg!(feature = "nvk") as u8));
+    log(&format!("[crossdress.vk.start] program={} wine={} nvk={} present_waits={} display_waits={}", path.as_deref().unwrap_or("built-in vk_triangle.exe"), wine_dir.as_deref().unwrap_or("no"), cfg!(feature = "nvk") as u8, PRESENT_WAITS.load(Relaxed) as u8, DISPLAY_WAITS.load(Relaxed) as u8));
     // C code under the bridge (Mesa) that calls abort(): say during which command, and
     // which return addresses are on the stack (as offsets from `main`, for a symbol table).
     sex_libc::set_exit(abort_exit);

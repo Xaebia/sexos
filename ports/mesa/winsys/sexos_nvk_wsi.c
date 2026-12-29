@@ -11,8 +11,10 @@ static struct sexos_nvk_wsi_ops g_ops = {
    .open_window = sexos_nvk_window_open,
    .present_bgra = sexos_nvk_window_present_bgra,
    .close_window = sexos_nvk_window_close,
-   .display_call = NULL,
+   .display_call = sexos_nvk_display_call,
    .user = NULL,
+   .show_only = sexos_nvk_window_show_only,
+   .window_ready = sexos_nvk_window_shown,
 };
 #else
 static struct sexos_nvk_wsi_ops g_ops = { 0 };
@@ -78,10 +80,20 @@ wsi_target_for(uint32_t surface_id)
 static bool
 wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
 {
-   (void)user;
+   struct sexos_nvk_wsi_swapchain *wsi_sc = (struct sexos_nvk_wsi_swapchain *)user;
+   if (wsi_sc) {
+      wsi_sc->last_reply = 0u;
+      /* Display draws nothing of a window the program hands its frames to. */
+      if (wsi_sc->surface && wsi_sc->surface->has_target)
+         return true;
+      if (opcode == SEXOS_SWAPCHAIN_OP_PRESENT && !wsi_sc->ask_display)
+         return true;
+   }
    if (g_ops.display_call) {
       uint64_t reply = 0;
-      return g_ops.display_call(g_ops.user, opcode, words, &reply);
+      /* No Display link (or an old Display): the copy path still shows the frame. */
+      if (g_ops.display_call(g_ops.user, opcode, words, &reply) && wsi_sc)
+         wsi_sc->last_reply = reply;
    }
    return true;
 }
@@ -157,6 +169,21 @@ sexos_nvk_wsi_open_surface(uint32_t surface_id,
    }
 
    return sexos_surface_caps_validate(&out_surface->caps);
+}
+
+bool
+sexos_nvk_wsi_sync_surface_size(struct sexos_nvk_surface *surface)
+{
+   if (!surface || !surface->has_target)
+      return false;
+   const struct sexos_nvk_wsi_target *target = wsi_target_for(surface->surface_id);
+   if (!target)
+      return false;
+   bool changed = (target->width != surface->width || target->height != surface->height);
+   surface->target = *target;
+   surface->width = target->width;
+   surface->height = target->height;
+   return changed;
 }
 
 void
@@ -264,6 +291,114 @@ sexos_nvk_wsi_get_swapchain_images(const struct sexos_nvk_wsi_swapchain *wsi_sc,
    return (n < total) ? SEXOS_SWAPCHAIN_ERR_BUFFER_TOO_SMALL : SEXOS_SWAPCHAIN_OK;
 }
 
+static bool g_defer;
+static bool g_may_skip;
+
+bool
+sexos_nvk_wsi_may_skip(void)
+{
+   return g_may_skip;
+}
+
+static struct sexos_nvk_wsi_swapchain *g_pending;
+
+void
+sexos_nvk_wsi_defer_presents(bool on)
+{
+   g_defer = on;
+}
+
+static void
+unlist(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   for (struct sexos_nvk_wsi_swapchain **at = &g_pending; *at; at = &(*at)->next_pending) {
+      if (*at == wsi_sc) {
+         *at = wsi_sc->next_pending;
+         wsi_sc->next_pending = NULL;
+         return;
+      }
+   }
+}
+
+static void
+take_oldest(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   wsi_sc->pending_count--;
+   memmove(wsi_sc->pending, wsi_sc->pending + 1, wsi_sc->pending_count);
+   memmove(wsi_sc->pending_flags, wsi_sc->pending_flags + 1, wsi_sc->pending_count);
+   if (wsi_sc->pending_count == 0u)
+      unlist(wsi_sc);
+}
+
+/* Waits for the oldest pending image and shows it. */
+static void
+show_oldest(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   const uint8_t image = wsi_sc->pending[0], flags = wsi_sc->pending_flags[0];
+   (void)wsi_sc->image_done(wsi_sc->image_done_user, image, true);
+   take_oldest(wsi_sc);
+   struct sexos_present_token tok;
+   const enum sexos_swapchain_status st =
+      sexos_nvk_wsi_present(wsi_sc, image, flags, NULL, 0u, &tok);
+   if (st != SEXOS_SWAPCHAIN_OK)
+      wsi_sc->pending_status = st;
+}
+
+bool
+sexos_nvk_wsi_show_pending(void)
+{
+   struct sexos_nvk_wsi_swapchain *next;
+   for (struct sexos_nvk_wsi_swapchain *w = g_pending; w; w = next) {
+      next = w->next_pending;
+      while (w->pending_count && w->image_done(w->image_done_user, w->pending[0], false))
+         show_oldest(w);
+   }
+   return g_pending != NULL;
+}
+
+void
+sexos_nvk_wsi_drop_pending(struct sexos_nvk_wsi_swapchain *wsi_sc)
+{
+   while (wsi_sc && wsi_sc->pending_count) {
+      (void)wsi_sc->image_done(wsi_sc->image_done_user, wsi_sc->pending[0], true);
+      take_oldest(wsi_sc);
+   }
+}
+
+enum sexos_swapchain_status
+sexos_nvk_wsi_present_drawn(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                            uint32_t image_index,
+                            uint8_t flags)
+{
+   if (!wsi_sc || image_index >= wsi_sc->sc.image_count)
+      return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
+
+   if (!wsi_sc->image_done) {
+      struct sexos_present_token tok;
+      return sexos_nvk_wsi_present(wsi_sc, image_index, flags, NULL, 0u, &tok);
+   }
+   for (unsigned i = 0; i < wsi_sc->pending_count; i++) {
+      if (wsi_sc->pending[i] == image_index)
+         return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
+   }
+   if (wsi_sc->pending_count == 0u) {
+      wsi_sc->next_pending = g_pending;
+      g_pending = wsi_sc;
+   }
+   wsi_sc->pending[wsi_sc->pending_count] = (uint8_t)image_index;
+   wsi_sc->pending_flags[wsi_sc->pending_count++] = flags;
+
+   const unsigned leave = g_defer && wsi_sc->surface && wsi_sc->surface->has_target ? 1u : 0u;
+   while (wsi_sc->pending_count > leave)
+      show_oldest(wsi_sc);
+   if (leave)
+      sexos_nvk_wsi_show_pending();
+
+   const enum sexos_swapchain_status st = wsi_sc->pending_status;
+   wsi_sc->pending_status = SEXOS_SWAPCHAIN_OK;
+   return st;
+}
+
 enum sexos_swapchain_status
 sexos_nvk_wsi_acquire(struct sexos_nvk_wsi_swapchain *wsi_sc,
                       uint32_t *out_index)
@@ -271,8 +406,19 @@ sexos_nvk_wsi_acquire(struct sexos_nvk_wsi_swapchain *wsi_sc,
    if (!wsi_sc || !out_index)
       return SEXOS_SWAPCHAIN_ERR_INVALID_SURFACE_ID;
 
+   if (wsi_sc->surface) {
+      sexos_nvk_wsi_sync_surface_size(wsi_sc->surface);
+      if (wsi_sc->surface->width != wsi_sc->sc.width ||
+          wsi_sc->surface->height != wsi_sc->sc.height)
+         return SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE;
+   }
+
    uint8_t idx = 0u;
    enum sexos_swapchain_status st = sexos_nvk_swapchain_acquire(&wsi_sc->sc, &idx);
+   if (st == SEXOS_SWAPCHAIN_ERR_OUT_OF_IMAGES && wsi_sc->pending_count) {
+      show_oldest(wsi_sc);
+      st = sexos_nvk_swapchain_acquire(&wsi_sc->sc, &idx);
+   }
    if (st == SEXOS_SWAPCHAIN_OK)
       *out_index = idx;
    return st;
@@ -289,6 +435,22 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    if (!wsi_sc || image_index >= wsi_sc->sc.image_count)
       return SEXOS_SWAPCHAIN_ERR_INVALID_IMAGE_INDEX;
 
+   /* Display's answer takes milliseconds and its repaint costs CPU time, so it
+    * hears only of frames it can show: not while it still has the last one
+    * (that frame is dropped, as on the copy path), and rarely while it
+    * leaves the drawing to the copy. */
+   const bool ready = !g_ops.window_ready || g_ops.window_ready();
+   wsi_sc->ask_display = wsi_sc->gpu_object[image_index] && ready && wsi_sc->ask_in == 0u;
+   if (ready && wsi_sc->ask_in > 0u)
+      wsi_sc->ask_in--;
+
+   bool out_of_date = false;
+   if (wsi_sc->surface) {
+      sexos_nvk_wsi_sync_surface_size(wsi_sc->surface);
+      out_of_date = (wsi_sc->surface->width != wsi_sc->sc.width ||
+                     wsi_sc->surface->height != wsi_sc->sc.height);
+   }
+
    enum sexos_swapchain_status st = sexos_nvk_swapchain_present(
       &wsi_sc->sc, (uint8_t)image_index, flags, out_token);
    if (st != SEXOS_SWAPCHAIN_OK)
@@ -301,6 +463,12 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
          *out_token = commit_tok;
    }
 
+   if (wsi_sc->ask_display && wsi_sc->last_reply != SEXOS_NVK_WSI_PRESENT_COMPOSED)
+      wsi_sc->ask_in = SEXOS_NVK_WSI_ASK_AGAIN;
+
+   if (out_of_date)
+      return SEXOS_SWAPCHAIN_ERR_OUT_OF_DATE;
+
    const uint32_t *src = pixels_override
       ? pixels_override
       : (const uint32_t *)wsi_sc->image_ptrs[image_index];
@@ -309,7 +477,16 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    uint32_t h = wsi_sc->sc.height;
 
    const struct sexos_nvk_surface *surface = wsi_sc->surface;
+   /* Display draws this image straight from GPU memory: show the window at the
+    * image's size without copying (the program's own window only). */
+   if (wsi_sc->gpu_object[image_index] && wsi_sc->last_reply == SEXOS_NVK_WSI_PRESENT_COMPOSED &&
+       g_ops.show_only && surface && !surface->has_target && w > 0u && h > 0u) {
+      if (!g_ops.show_only(w, h))
+         return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
+      return SEXOS_SWAPCHAIN_OK;
+   }
    if (src && surface && surface->has_target && w > 0u && h > 0u) {
+      g_may_skip = wsi_sc->sc.present_mode != SEXOS_PRESENT_MODE_FIFO;
       if (!surface->target.present(surface->target.user, src, w, h, pitch ? pitch : w * 4u))
          return SEXOS_SWAPCHAIN_ERR_TRANSPORT;
    } else if (src && g_ops.present_bgra && w > 0u && h > 0u) {
@@ -334,10 +511,45 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
    return SEXOS_SWAPCHAIN_OK;
 }
 
+bool
+sexos_nvk_wsi_set_image_object(struct sexos_nvk_wsi_swapchain *wsi_sc,
+                               uint32_t image_index,
+                               uint64_t object,
+                               uint64_t offset)
+{
+   if (!wsi_sc || (wsi_sc->surface && wsi_sc->surface->has_target) ||
+       image_index >= wsi_sc->sc.image_count || object == 0u || object > UINT32_MAX ||
+       (offset % SEXOS_SWAPCHAIN_PAGE_BYTES) != 0u ||
+       offset / SEXOS_SWAPCHAIN_PAGE_BYTES > UINT32_MAX)
+      return false;
+   uint32_t height = wsi_sc->sc.height;
+   uint32_t stride = wsi_sc->stride_bytes[image_index];
+   if (stride == 0u || (stride % SEXOS_SWAPCHAIN_STRIDE_ALIGN) != 0u)
+      return false;
+   struct sexos_swapchain_image_desc desc = {
+      .surface_id = wsi_sc->surface ? wsi_sc->surface->surface_id : 0u,
+      .image_index = (uint8_t)image_index,
+      .backing = SEXOS_IMAGE_BACKING_NVK_OBJECT,
+      .format = wsi_sc->sc.format,
+      .width = (uint16_t)wsi_sc->sc.width,
+      .height = (uint16_t)height,
+      .stride_bytes = stride,
+      .backing_handle = (object << 32) | (offset / SEXOS_SWAPCHAIN_PAGE_BYTES),
+      .byte_len = ((uint64_t)stride * height + SEXOS_SWAPCHAIN_PAGE_BYTES - 1u) &
+                  ~(SEXOS_SWAPCHAIN_PAGE_BYTES - 1u),
+   };
+   if (sexos_nvk_swapchain_register_image(&wsi_sc->sc, &desc) != SEXOS_SWAPCHAIN_OK ||
+       wsi_sc->last_reply != 0u)
+      return false;
+   wsi_sc->gpu_object[image_index] = true;
+   return true;
+}
+
 void
 sexos_nvk_wsi_destroy_swapchain(struct sexos_nvk_wsi_swapchain *wsi_sc)
 {
    if (!wsi_sc)
       return;
+   sexos_nvk_wsi_drop_pending(wsi_sc);
    memset(wsi_sc, 0, sizeof(*wsi_sc));
 }

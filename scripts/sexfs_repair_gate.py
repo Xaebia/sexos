@@ -9,18 +9,22 @@ clean."""
 import argparse,os,shutil,struct,subprocess,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-BASE=131072*512
+BASES=(264192*512,131072*512)
 BLOCK=4096
 KEYS={' ':'spc','/':'slash','.':'dot','-':'minus'}
 def newest_root(disk):
  with open(disk,'rb') as f:
-  best=None
-  for slot in (0,1):
-   f.seek(BASE+slot*BLOCK);b=f.read(BLOCK)
-   if struct.unpack_from('<Q',b,0)[0]!=0x3142_5346_5845_53:continue
-   gen,root=struct.unpack_from('<QQ',b,16)
-   if best is None or gen>best[0]:best=(gen,root)
- return best
+  size=f.seek(0,2)
+  for base in BASES:
+   if size<=base+2*BLOCK:continue
+   best=None
+   for slot in (0,1):
+    f.seek(base+slot*BLOCK);b=f.read(BLOCK)
+    if struct.unpack_from('<Q',b,0)[0]!=0x3142_5346_5845_53:continue
+    gen,root=struct.unpack_from('<QQ',b,16)
+    if best is None or gen>best[1]:best=(base,gen,root)
+   if best is not None:return best
+ raise AssertionError('no readable SexOS superblock at expanded or legacy offset')
 def fsck(tool,disk,*extra):
  r=subprocess.run([str(tool),*extra,str(disk)],capture_output=True,text=True);print(r.stdout.strip());return r.returncode
 def main():
@@ -55,11 +59,11 @@ def main():
   time.sleep(3)
  session('repair1',first)
  assert fsck(tool,disk,'--deep')==0,'the disk was damaged before the test damaged it'
- gen,root=newest_root(disk)
+ base,gen,root=newest_root(disk)
  with disk.open('r+b') as f:
-  f.seek(BASE+root*BLOCK+200);b=bytearray(f.read(16))
+  f.seek(base+root*BLOCK+200);b=bytearray(f.read(16))
   for i in range(len(b)):b[i]^=0xA5
-  f.seek(BASE+root*BLOCK+200);f.write(b)
+  f.seek(base+root*BLOCK+200);f.write(b)
  print(f'damaged generation {gen} root node {root}')
  assert fsck(tool,disk)==1,'sexfs-fsck did not notice the damage'
  def second(g,t,expect):

@@ -14,6 +14,13 @@ mod self_wait;
 #[path = "../crates/sex-kernel-rules/src/ipc_v2/inbox.rs"]
 mod inbox;
 
+mod tsc_deadline {
+    pub fn available() -> bool { false }
+    pub fn rdtsc_ordered() -> u64 { 0 }
+    pub fn ticks_now(_: u64) -> u64 { 0 }
+    pub fn arm_next_tick() {}
+}
+
 include!(concat!(env!("OUT_DIR"), "/interrupt_timer.rs"));
 include!(concat!(env!("OUT_DIR"), "/register_irq_route.rs"));
 include!(concat!(env!("OUT_DIR"), "/route_interrupt.rs"));
@@ -24,6 +31,12 @@ static VECTOR_OWNERS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static TIMER_TICK_LOG_BUDGET: AtomicU64 = AtomicU64::new(64);
+
+pub mod apic {
+    pub fn is_tsc_deadline() -> bool { false }
+    pub fn sync_ticks() -> u64 { super::TICKS.load(super::Ordering::Relaxed) }
+    pub fn arm_oneshot_ms(_: u64) {}
+}
 
 type InterruptStackFrame = ();
 
@@ -126,6 +139,7 @@ mod scheduler {
     }
 
     pub static SELF_WAIT_TASKS: self_wait::BootInventory<Task, 2> = self_wait::BootInventory::new();
+    pub static EARLIEST_SELF_WAIT: AtomicU64 = AtomicU64::new(0);
     static TIMER_WAKES: AtomicU64 = AtomicU64::new(0);
     static TASK_WAKES: () = ();
 

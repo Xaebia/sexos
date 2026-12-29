@@ -159,7 +159,7 @@ fn answer(index: usize, binding: Option<&Binding>, r: w::Request, region: &mut [
     }
     let mut plain = r;
     plain.kind = kind;
-    let data = &mut region[w::PATH_BYTES..w::CACHE_AT];
+    let data = &mut region[w::PATH_BYTES..w::data_end(index)];
     let mut fs = fs;
     // REMOVE of only a file or only a folder: looked at and removed in this one request.
     if kind == w::REMOVE && r.offset != 0 {

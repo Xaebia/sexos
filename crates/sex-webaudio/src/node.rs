@@ -5,7 +5,101 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use crate::fft::Analyser;
+use crate::audio_worklet::{
+    AudioParam, AudioWorkletNode, AudioWorkletProcessor, AutomationRate, MessagePort,
+    WorkletContext, WorkletMessage,
+};
 use crate::param::{Param, Values};
+use crate::quantum_graph::{RenderQuantum, RENDER_QUANTUM_FRAMES};
+use alloc::collections::VecDeque;
+use alloc::string::String;
+
+/// Built-in + JS-bridged processor executing inside [`AudioWorkletNode`] on the audio thread.
+pub struct BrowserWorkletProcessor {
+    pub name: String,
+    pub active: bool,
+    pub gain_override: Option<f32>,
+    pub custom_frames: VecDeque<[f32; 2]>,
+    pub last_input: RenderQuantum,
+}
+
+impl BrowserWorkletProcessor {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: String::from(name),
+            active: true,
+            gain_override: None,
+            custom_frames: VecDeque::with_capacity(2048),
+            last_input: RenderQuantum::silence(),
+        }
+    }
+}
+
+impl AudioWorkletProcessor for BrowserWorkletProcessor {
+    fn process(
+        &mut self,
+        input: &RenderQuantum,
+        output: &mut RenderQuantum,
+        params: &[[f32; RENDER_QUANTUM_FRAMES]],
+        port: &mut MessagePort<WorkletMessage>,
+        ctx: &WorkletContext,
+    ) -> bool {
+        while let Some(msg) = port.recv_from_main() {
+            match msg {
+                WorkletMessage::SetParam { id: 0, value } => {
+                    self.gain_override = Some(value);
+                }
+                WorkletMessage::Event { code: 0, .. } => {
+                    self.active = false;
+                }
+                WorkletMessage::Event { code: 1, args } => {
+                    let _ = port.post_to_main(WorkletMessage::Telemetry {
+                        code: 1,
+                        values: [ctx.current_time as f32, args[0], self.gain_override.unwrap_or(1.0), 1.0],
+                    });
+                }
+                WorkletMessage::Bytes { data, len } => {
+                    if &data[..(len as usize).min(32)] == b"stop" {
+                        self.active = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.last_input = *input;
+        if !self.active {
+            output.clear();
+            return false;
+        }
+        if self.custom_frames.len() >= RENDER_QUANTUM_FRAMES {
+            for k in 0..RENDER_QUANTUM_FRAMES {
+                let frame = self.custom_frames.pop_front().unwrap_or([0.0, 0.0]);
+                output.left[k] = frame[0];
+                output.right[k] = frame[1];
+            }
+            output.silent = output.left.iter().all(|&x| x == 0.0) && output.right.iter().all(|&x| x == 0.0);
+            return true;
+        }
+        if input.silent {
+            output.clear();
+            return true;
+        }
+        let g = self.gain_override;
+        let p0 = params.first();
+        output.silent = false;
+        for k in 0..RENDER_QUANTUM_FRAMES {
+            let gain = g.unwrap_or_else(|| p0.map_or(1.0, |p| p[k]));
+            output.left[k] = input.left[k] * gain;
+            output.right[k] = input.right[k] * gain;
+        }
+        true
+    }
+}
+
+/// WebAudio graph node backing W3C `AudioWorkletNode`.
+pub struct WorkletNodeBox {
+    pub inner: AudioWorkletNode<BrowserWorkletProcessor>,
+}
 use crate::{Block, Bus, Tables, Tap, MAX_CHANNELS, QUANTUM};
 
 const BIG: f32 = 3.402_823_5e38;
@@ -77,9 +171,10 @@ pub enum Kind {
     /// The microphone or another context's stream.
     StreamSource { tap: u32, cursor: Option<u64> },
     StreamDestination { tap: u32 },
-    /// A `<video>` or `<audio>` element: the element plays its own sound; this gives
-    /// the graph nothing yet.
+    /// A `<video>` or `<audio>` element: mixed into the unified browser audio ring.
     ElementSource,
+    /// W3C `AudioWorkletNode` hosting custom quantum DSP + SPSC `MessagePort`.
+    Worklet(Box<WorkletNodeBox>),
 }
 
 pub struct Node {
@@ -116,8 +211,9 @@ impl Node {
             Kind::Analyser(_) => (1, vec![1], vec![], 2, Mode::Max, false),
             Kind::StreamSource { .. } | Kind::ElementSource => (0, vec![2], vec![], 2, Mode::Max, false),
             Kind::StreamDestination { .. } => (1, vec![], vec![], 2, Mode::Explicit, false),
+            Kind::Worklet(_) => (1, vec![2], vec![], 2, Mode::Max, false),
         };
-        let start = match kind { Kind::StreamSource { .. } | Kind::ElementSource => Some(0), _ => None };
+        let start = match kind { Kind::StreamSource { .. } | Kind::ElementSource | Kind::Worklet(_) => Some(0), _ => None };
         Node { kind, inputs: vec![Vec::new(); inputs], params, outputs: outputs.into_iter().map(Bus::new).collect(), count, mode, discrete, start, stop: None, ended: false, rate }
     }
 
@@ -132,6 +228,11 @@ impl Node {
     }
     pub fn compressor() -> Kind { Kind::Compressor(Box::new(Compressor { env_db: -200.0, gain: 65536, reduction: 0.0 })) }
     pub fn analyser() -> Kind { Kind::Analyser(Box::new(Analyser::new())) }
+    pub fn worklet(name: &str, rate: u32) -> Kind {
+        let mut inner = AudioWorkletNode::new(BrowserWorkletProcessor::new(name), rate as f64);
+        let _ = inner.add_param(AudioParam::new(1.0, -1000.0, 1000.0, AutomationRate::ARate));
+        Kind::Worklet(Box::new(WorkletNodeBox { inner }))
+    }
 
     pub fn is_source(&self) -> bool { matches!(self.kind, Kind::Oscillator { .. } | Kind::BufferSource(_) | Kind::Constant) }
 
@@ -408,6 +509,30 @@ impl Node {
                 }
             }
             Kind::ElementSource => { self.outputs[0].reset(2); }
+            Kind::Worklet(w) => {
+                let input = &ins[0];
+                let mut q_in = RenderQuantum::silence();
+                if !input.silent {
+                    let ch_r = input.channels().min(2) - 1;
+                    for k in 0..QUANTUM {
+                        q_in.left[k] = input.ch[0][k] as f32 / 32768.0;
+                        q_in.right[k] = input.ch[ch_r][k] as f32 / 32768.0;
+                    }
+                    q_in.silent = false;
+                }
+                let mut q_out = RenderQuantum::silence();
+                let still_active = w.inner.process_quantum(&q_in, &mut q_out);
+                let out = &mut self.outputs[0];
+                out.reset(2);
+                if !q_out.silent {
+                    out.silent = false;
+                    for k in 0..QUANTUM {
+                        out.ch[0][k] = (q_out.left[k] * 32768.0).clamp(-(1 << 24) as f32, (1 << 24) as f32) as i32;
+                        out.ch[1][k] = (q_out.right[k] * 32768.0).clamp(-(1 << 24) as f32, (1 << 24) as f32) as i32;
+                    }
+                }
+                if !still_active { ended_now = true; }
+            }
         }
         if ended_now { self.ended = true; }
         ended_now

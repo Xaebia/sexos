@@ -76,8 +76,17 @@ pub(crate) struct Link {
 }
 
 const MAX_URI: usize = 4096;
+const MAX_LINK_ID: usize = 256;
+const MAX_EVENTS: usize = 1024;
+const MAX_LINKS: usize = 4096;
 
 impl Screen {
+    fn push_event(&mut self, ev: Event) {
+        if self.ext.events.len() >= MAX_EVENTS {
+            self.ext.events.remove(0);
+        }
+        self.ext.events.push(ev);
+    }
     /// Every OSC string not already handled by the title code.
     pub(crate) fn osc(&mut self, params: &[&[u8]]) {
         let Some(kind) = params.first() else { return };
@@ -91,7 +100,7 @@ impl Screen {
                 if rest.first() == Some(&&b"notify"[..]) {
                     let title = lossy(rest.get(1).copied().unwrap_or_default());
                     let body = join(rest.get(2..).unwrap_or_default());
-                    self.ext.events.push(Event::Notify { title, body });
+                    self.push_event(Event::Notify { title, body });
                 }
             }
             b"133" => self.osc_133(rest),
@@ -116,7 +125,7 @@ impl Screen {
     }
     fn cwd_event(&mut self, path: String) {
         self.ext.cwd = Some(path.clone());
-        self.ext.events.push(Event::Cwd(path));
+        self.push_event(Event::Cwd(path));
     }
 
     fn osc_clipboard(&mut self, params: &[&[u8]]) {
@@ -127,8 +136,8 @@ impl Screen {
         let target = params.get(1).and_then(|p| p.iter().find(|b| b"cpsq01234567".contains(b))).map(|&b| b as char).unwrap_or('c');
         let target = if target.is_ascii_digit() || target == 'q' { 's' } else { target };
         let data = params.get(2).copied().unwrap_or_default();
-        if data == b"?" { self.ext.events.push(Event::ClipboardQuery { target }); return; }
-        if let Some(set) = base64_decode(data) { self.ext.events.push(Event::Clipboard { target, set }); }
+        if data == b"?" { self.push_event(Event::ClipboardQuery { target }); return; }
+        if let Some(set) = base64_decode(data) { self.push_event(Event::Clipboard { target, set }); }
     }
 
     fn osc_9(&mut self, rest: &[&[u8]]) {
@@ -138,7 +147,7 @@ impl Screen {
                 let num = |i: usize| rest.get(i).and_then(|p| parse_num(p)).unwrap_or(0);
                 let pct = num(2).min(100) as u8;
                 let p = match num(1) { 0 => Progress::Clear, 1 => Progress::Set(pct), 2 => Progress::Error(pct), 3 => Progress::Indeterminate, 4 => Progress::Paused(pct), _ => return };
-                self.ext.events.push(Event::Progress(p));
+                self.push_event(Event::Progress(p));
             }
             Some(b"9") => {
                 if let Some(p) = rest.get(1) {
@@ -148,17 +157,28 @@ impl Screen {
             }
             // ConEmu's other numbered codes (sleep, message boxes, ...) are not notifications.
             Some(code) if !code.is_empty() && code.len() <= 2 && code.iter().all(u8::is_ascii_digit) => {}
-            Some(_) => self.ext.events.push(Event::Notify { title: String::new(), body: join(rest) }),
+            Some(_) => self.push_event(Event::Notify { title: String::new(), body: join(rest) }),
         }
     }
 
     // ---- OSC 8 hyperlinks ----
 
     fn osc_hyperlink(&mut self, rest: &[&[u8]]) {
-        let uri = join(rest.get(1..).unwrap_or_default());
-        if uri.is_empty() || uri.len() > MAX_URI { self.ext.link = 0; return; }
-        let id = rest.first().and_then(|p| p.split(|&b| b == b':').find_map(|kv| kv.strip_prefix(b"id="))).filter(|id| !id.is_empty()).map(<[u8]>::to_vec);
-        self.ext.link = self.intern_link(uri, id);
+        let Some(raw_uri) = rest.get(1..) else { self.ext.link = 0; return; };
+        let mut raw = Vec::new();
+        for (i, p) in raw_uri.iter().enumerate() {
+            if i > 0 { raw.push(b';'); }
+            raw.extend_from_slice(p);
+            if raw.len() > MAX_URI { self.ext.link = 0; return; }
+        }
+        let Ok(uri) = core::str::from_utf8(&raw) else { self.ext.link = 0; return; };
+        if !crate::osc_hyperlinks::is_safe_uri(uri) { self.ext.link = 0; return; }
+        let id = rest
+            .first()
+            .and_then(|p| p.split(|&b| b == b':').find_map(|kv| kv.strip_prefix(b"id=")))
+            .filter(|id| !id.is_empty() && id.len() <= MAX_LINK_ID)
+            .map(<[u8]>::to_vec);
+        self.ext.link = self.intern_link(alloc::string::String::from(uri), id);
     }
     /// A link table index for this link, reusing an equal live entry.
     fn intern_link(&mut self, uri: String, id: Option<Vec<u8>>) -> u16 {
@@ -166,10 +186,12 @@ impl Screen {
         // Most links are written once, right after one another: look at the newest few.
         if let Some(i) = self.ext.links.iter().rev().take(32).position(same) { return (self.ext.links.len() - i) as u16; }
         if id.is_some() { if let Some(i) = self.ext.links.iter().position(same) { return i as u16 + 1; } }
-        if !self.ext.links.iter().any(Option::is_none) && self.ext.links.len() >= self.ext.link_gc_at.max(256) { self.collect_links(); }
+        if !self.ext.links.iter().any(Option::is_none) && (self.ext.links.len() >= self.ext.link_gc_at.max(256) || self.ext.links.len() >= MAX_LINKS) {
+            self.collect_links();
+        }
         let entry = Some(Link { uri, id });
         if let Some(i) = self.ext.links.iter().position(Option::is_none) { self.ext.links[i] = entry; return i as u16 + 1; }
-        if self.ext.links.len() >= u16::MAX as usize { return 0; }
+        if self.ext.links.len() >= MAX_LINKS { return 0; }
         self.ext.links.push(entry);
         self.ext.links.len() as u16
     }
@@ -187,7 +209,7 @@ impl Screen {
             if live[i + 1] { kept += 1; } else { *l = None; }
         }
         while self.ext.links.last().is_some_and(Option::is_none) { self.ext.links.pop(); }
-        self.ext.link_gc_at = (kept * 2).max(256);
+        self.ext.link_gc_at = (kept * 2).clamp(256, MAX_LINKS);
     }
     /// The URI of a link table index, as cells carry it.
     pub fn link(&self, id: u16) -> Option<&str> {
@@ -212,11 +234,11 @@ impl Screen {
                 if let Some(m) = last { if m.prompt.0 == here.0 && m.output.is_none() { m.prompt = here; return; } }
                 self.ext.commands.push_back(Mark { prompt: here, input: None, output: None, end: None, exit: None });
                 // Bounded like the history it points into.
-                while self.ext.commands.len() > self.history_max + self.rows { self.ext.commands.pop_front(); }
+                while self.ext.commands.len() > self.history_max.saturating_add(self.rows) { self.ext.commands.pop_front(); }
             }
-            (b'B', Some(m)) => m.input = Some(here),
-            (b'C', Some(m)) => m.output = Some(here),
-            (b'D', Some(m)) => {
+            (b'B', Some(m)) if here.0 >= m.prompt.0 => m.input = Some(here),
+            (b'C', Some(m)) if here.0 >= m.prompt.0 => m.output = Some(here),
+            (b'D', Some(m)) if here.0 >= m.prompt.0 => {
                 if m.end.is_none() {
                     m.end = Some(here);
                     m.exit = rest.get(1).and_then(|p| core::str::from_utf8(p).ok()).and_then(|s| s.parse().ok());
@@ -225,19 +247,23 @@ impl Screen {
             _ => {}
         }
     }
-    fn mark_point(&self, (row, col): (usize, usize)) -> Point { Point { row: row - self.ext.dropped, col } }
+    fn mark_point(&self, (row, col): (usize, usize)) -> Option<Point> {
+        row.checked_sub(self.ext.dropped).map(|r| Point { row: r, col })
+    }
     /// The commands the shell marked, oldest first.
     pub fn commands(&self) -> Vec<CommandMark> {
-        self.ext.commands.iter().map(|m| CommandMark {
-            prompt: self.mark_point(m.prompt),
-            input: m.input.map(|p| self.mark_point(p)),
-            output: m.output.map(|p| self.mark_point(p)),
-            end: m.end.map(|p| self.mark_point(p)),
+        self.ext.commands.iter().filter_map(|m| Some(CommandMark {
+            prompt: self.mark_point(m.prompt)?,
+            input: m.input.and_then(|p| self.mark_point(p)),
+            output: m.output.and_then(|p| self.mark_point(p)),
+            end: m.end.and_then(|p| self.mark_point(p)),
             exit: m.exit,
-        }).collect()
+        })).collect()
     }
     /// The absolute rows where prompts start, oldest first.
-    pub fn prompt_rows(&self) -> Vec<usize> { self.ext.commands.iter().map(|m| m.prompt.0 - self.ext.dropped).collect() }
+    pub fn prompt_rows(&self) -> Vec<usize> {
+        self.ext.commands.iter().filter_map(|m| m.prompt.0.checked_sub(self.ext.dropped)).collect()
+    }
     /// Scrolls the view so the previous (`dir < 0`) or next (`dir > 0`) prompt is at the
     /// top, relative to the row now at the top. Returns the prompt's absolute row; the
     /// next prompt past the last one brings the view back to the bottom.
@@ -276,7 +302,7 @@ impl Screen {
         // The output ends just before `stop`; trailing blank lines are not part of it.
         let mut end_row = if stop.col == 0 { stop.row.checked_sub(1)? } else { stop.row };
         while end_row > start.row && self.line_text(end_row).is_empty() { end_row -= 1; }
-        if end_row < start.row || (end_row == start.row && self.line_text(end_row).len() <= start.col) { return None; }
+        if end_row < start.row || (end_row == start.row && self.line_text(end_row).chars().count() <= start.col) { return None; }
         let end_col = if end_row == stop.row { stop.col.saturating_sub(1) } else { self.line_text(end_row).chars().count().max(1) - 1 };
         Some((start, Point { row: end_row, col: end_col }))
     }

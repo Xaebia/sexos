@@ -1,6 +1,6 @@
 use crate::serial_println;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PciDevice {
@@ -17,49 +17,10 @@ pub struct PciDevice {
     pub ecam: u64,
 }
 
-static NET_DIAG_HTTP_STATUS: AtomicU32 = AtomicU32::new(0);
-static NET_DIAG_HTTP_BYTES: AtomicU32 = AtomicU32::new(0);
-static NET_DIAG_HTTP_SOURCE: AtomicU8 = AtomicU8::new(0);
-static NET_DIAG_HTTP_BODY_LEN: AtomicU32 = AtomicU32::new(0);
-static mut NET_DIAG_HTTP_BODY: [u8; 64] = [0u8; 64];
-
-pub fn get_net_diag() -> (u32, u32, u8) {
-    (
-        NET_DIAG_HTTP_STATUS.load(Ordering::Acquire),
-        NET_DIAG_HTTP_BYTES.load(Ordering::Acquire),
-        NET_DIAG_HTTP_SOURCE.load(Ordering::Acquire),
-    )
-}
-
-pub fn get_net_diag_body_len() -> u32 {
-    NET_DIAG_HTTP_BODY_LEN.load(Ordering::Acquire)
-}
-
-pub fn get_net_diag_body_chunk(idx: usize) -> u64 {
-    let len = NET_DIAG_HTTP_BODY_LEN.load(Ordering::Acquire) as usize;
-    let start = idx * 8;
-    if start >= len {
-        return u64::MAX;
-    }
-
-    let end = core::cmp::min(start + 8, len);
-    let mut packed = 0u64;
-    let mut i = 0usize;
-    while i < (end - start) {
-        packed |= unsafe { (NET_DIAG_HTTP_BODY[start + i] as u64) << (i * 8) };
-        i += 1;
-    }
-    packed
-}
-
 impl PciDevice {
     /// Boot discovery only. Restore both BAR words and the command register;
     /// upper status bits are W1C and must never be echoed into a config write.
-    pub fn probe_boot_bar0(&self) -> Option<(u64, u64)> { self.probe_boot_bar(0) }
-
-    /// Boot discovery only. Restore both BAR words and the command register;
-    /// upper status bits are W1C and must never be echoed into a config write.
-    pub fn probe_boot_bar(&self, index: u8) -> Option<(u64, u64)> {
+    fn probe_bar_raw(&self, index: u8) -> Option<(u32, u32, u32, u32)> {
         assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire),
             crate::ipc::BootPhase::RegistryBuild as u8, "PCI_PROBE_AFTER_GENESIS");
         if index > 5 { return None; }
@@ -78,6 +39,13 @@ impl PciDevice {
         self.write_u32(at, low);
         if wide { self.write_u32(at + 4, high); }
         self.write_u32(0x04, command);
+        Some((low, high, mask_low, mask_high))
+    }
+
+    pub fn probe_boot_bar0(&self) -> Option<(u64, u64)> { self.probe_boot_bar(0) }
+
+    pub fn probe_boot_bar(&self, index: u8) -> Option<(u64, u64)> {
+        let (low, high, mask_low, mask_high) = self.probe_bar_raw(index)?;
         crate::pci_bar_bounds::decode_bar0(low, high, mask_low, mask_high)
     }
 
@@ -164,24 +132,9 @@ impl PciDevice {
 
     /// Like `probe_boot_bar`, but a BAR shorter than a page is accepted too.
     pub fn probe_boot_bar_any(&self, index: u8) -> Option<(u64, u64)> {
-        if let Some(found) = self.probe_boot_bar(index) { return Some(found); }
-        if index > 5 { return None; }
-        let at = 0x10 + index * 4;
-        let low = self.read_u32(at);
-        if low & 1 != 0 || !matches!((low >> 1) & 3, 0 | 2) { return None; }
-        let wide = ((low >> 1) & 3) == 2;
-        if wide && index == 5 { return None; }
-        let high = if wide { self.read_u32(at + 4) } else { 0 };
-        let command = self.read_u32(0x04) & 0xffff;
-        self.write_u32(0x04, command & !7);
-        self.write_u32(at, u32::MAX);
-        if wide { self.write_u32(at + 4, u32::MAX); }
-        let mask_low = self.read_u32(at);
-        let mask_high = if wide { self.read_u32(at + 4) } else { 0 };
-        self.write_u32(at, low);
-        if wide { self.write_u32(at + 4, high); }
-        self.write_u32(0x04, command);
-        crate::pci_bar_bounds::decode_subpage(low, high, mask_low, mask_high)
+        let (low, high, mask_low, mask_high) = self.probe_bar_raw(index)?;
+        crate::pci_bar_bounds::decode_bar0(low, high, mask_low, mask_high)
+            .or_else(|| crate::pci_bar_bounds::decode_subpage(low, high, mask_low, mask_high))
     }
 
     pub fn read_u32(&self, offset: u8) -> u32 {
@@ -278,22 +231,39 @@ pub(crate) fn apply_command(update:sex_pdx::pci_command::Update)->Result<sex_pdx
 static PRESENT: spin::Mutex<Option<Vec<(u8, u8, u8, u32)>>> = spin::Mutex::new(None);
 pub fn present_functions() -> Vec<(u8, u8, u8, u32)> {
     let boot = crate::ipc::BOOT_PHASE.load(Ordering::Acquire) == crate::ipc::BootPhase::RegistryBuild as u8;
-    if boot { if let Some(found) = PRESENT.lock().as_ref() { return found.clone(); } }
+    if boot { if let Some(found) = PRESENT.lock().as_ref() { return found.clone(); } crate::pci_power::revive_links(); }
     let t = crate::boot_cost::now();
-    let mut found = Vec::new();
-    for bus in 0..256u16 {
-        for dev in 0..32u8 {
-            let id = unsafe { pci_config_read(bus as u8, dev, 0, 0) };
-            if id & 0xFFFF == 0xFFFF { continue; }
-            found.push((bus as u8, dev, 0, id));
-            let multi = (unsafe { pci_config_read(bus as u8, dev, 0, 0x0C) } >> 16) & 0x80 != 0;
-            if !multi { continue; }
-            for func in 1..8u8 {
-                let id = unsafe { pci_config_read(bus as u8, dev, func, 0) };
-                if id & 0xFFFF != 0xFFFF { found.push((bus as u8, dev, func, id)); }
+    // Walk only buses reachable from bus 0 via PCI-to-PCI/CardBus bridges (header type 1/2),
+    // locking once per bus with stack buffers (zero alloc while IRQs are masked).
+    let (mut found, mut seen, mut queue, mut head, mut tail) = (Vec::new(), [0u64; 4], [0u8; 256], 0usize, 1usize);
+    seen[0] = 1;
+    while head < tail {
+        let (bus, mut devs, mut nd) = (queue[head], [(0u8, 0u8, 0u32); 256], 0usize);
+        head += 1;
+        config_locked(|| unsafe {
+            for dev in 0..32u8 {
+                let id = config_read_unlocked(bus, dev, 0, 0);
+                if id & 0xFFFF == 0xFFFF { continue; }
+                let hdr0 = (config_read_unlocked(bus, dev, 0, 0x0C) >> 16) as u8;
+                for func in 0..if hdr0 & 0x80 != 0 { 8 } else { 1 } {
+                    let fid = if func == 0 { id } else { config_read_unlocked(bus, dev, func, 0) };
+                    if fid & 0xFFFF == 0xFFFF { continue; }
+                    devs[nd] = (dev, func, fid);
+                    nd += 1;
+                    let hdr = if func == 0 { hdr0 } else { (config_read_unlocked(bus, dev, func, 0x0C) >> 16) as u8 };
+                    if hdr != 0xFF && matches!(hdr & 0x7F, 1 | 2) {
+                        let b = config_read_unlocked(bus, dev, func, 0x18);
+                        for n in ((b >> 8) as u8)..=((b >> 16) as u8) {
+                            let (w, bit) = (&mut seen[(n >> 6) as usize], 1u64 << (n & 63));
+                            if n != 0 && *w & bit == 0 && tail < 256 { *w |= bit; queue[tail] = n; tail += 1; }
+                        }
+                    }
+                }
             }
-        }
+        });
+        found.extend(devs[..nd].iter().map(|&(d, f, id)| (bus, d, f, id)));
     }
+    found.sort_unstable_by_key(|&(b, d, f, _)| (b, d, f));
     crate::boot_cost::add(crate::boot_cost::Bucket::PciWalk, t, 1);
     if boot {
         serial_println!("[pci.walk] functions={} cached=1", found.len());

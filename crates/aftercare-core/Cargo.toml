@@ -9,8 +9,11 @@ description = "Aftercare's backup engine: encrypted, deduplicated snapshots over
 default = []
 # Host filesystem backend, source and sink (std::fs), for host tests and std targets.
 std = []
+# Remote SFTP / WebDAV repository backend over loom-remote::Place.
+remote = ["dep:loom-remote"]
 
 [dependencies]
+loom-remote = { path = "../loom-remote", optional = true }
 # RustCrypto, MIT/Apache-2.0, no_std.
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
@@ -23,3 +26,9 @@ ruzstd = { version = "=0.9.1", default-features = false }
 
 [dev-dependencies]
 rand_chacha = { version = "=0.3.1", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+loom-remote = { path = "../loom-remote" }
+
+[[test]]
+name = "remote_backup"
+required-features = ["std", "remote"]

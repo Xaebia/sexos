@@ -17,6 +17,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use sex_canvas::{Canvas, Color, Rect};
 use sex_font::Weight;
 
@@ -26,8 +27,19 @@ use crate::deck::{Deck, Slide};
 use crate::elements::{SlideElement, Transition};
 use crate::morph::{render_morph_frame_with_options, MorphEasing};
 use crate::ops::{apply_ops_json, ApplyOpsResult, OpsError};
-use crate::render::{draw_text_run, render_deck_transition, render_slide_at_build_with_options};
+use crate::render::{
+    draw_text_run_with_scratch, render_deck_transition, render_slide_at_build_with_options,
+    resolved_font_id,
+};
+use crate::glyph_cache::TextScratch;
 use crate::Result;
+
+static NEXT_LIVE_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_live_source_id() -> u64 {
+    NEXT_LIVE_SOURCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Output presentation compositing mode for Cabaret scene ingestion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +78,7 @@ struct ActiveBuild {
 }
 
 /// Stateful live presentation source feed designed for Cabaret broadcast compositing.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LivePresentationSource {
     deck: Deck,
     slide_index: usize,
@@ -77,6 +89,26 @@ pub struct LivePresentationSource {
     animate_steps: bool,
     active_transition: Option<ActiveTransition>,
     active_build: Option<ActiveBuild>,
+    source_id: u64,
+    mutation_gen: u64,
+}
+
+impl Clone for LivePresentationSource {
+    fn clone(&self) -> Self {
+        Self {
+            deck: self.deck.clone(),
+            slide_index: self.slide_index,
+            step_index: self.step_index,
+            overlay_mode: self.overlay_mode,
+            skip_hidden: self.skip_hidden,
+            auto_play_after_previous: self.auto_play_after_previous,
+            animate_steps: self.animate_steps,
+            active_transition: self.active_transition.clone(),
+            active_build: self.active_build.clone(),
+            source_id: alloc_live_source_id(),
+            mutation_gen: 1,
+        }
+    }
 }
 
 impl LivePresentationSource {
@@ -97,7 +129,19 @@ impl LivePresentationSource {
             animate_steps: true,
             active_transition: None,
             active_build: None,
+            source_id: alloc_live_source_id(),
+            mutation_gen: 1,
         }
+    }
+
+    #[inline]
+    pub(crate) fn mutation_stamp(&self) -> (u64, u64) {
+        (self.source_id, self.mutation_gen)
+    }
+
+    #[inline]
+    fn bump_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     /// Open a `.pptx` deck directly into a live presentation source.
@@ -121,12 +165,18 @@ impl LivePresentationSource {
     }
 
     pub fn with_overlay_mode(mut self, mode: PresentationOverlayMode) -> Self {
-        self.overlay_mode = mode;
+        if self.overlay_mode != mode {
+            self.overlay_mode = mode;
+            self.bump_gen();
+        }
         self
     }
 
     pub fn with_skip_hidden(mut self, skip_hidden: bool) -> Self {
-        self.skip_hidden = skip_hidden;
+        if self.skip_hidden != skip_hidden {
+            self.skip_hidden = skip_hidden;
+            self.bump_gen();
+        }
         self
     }
 
@@ -135,7 +185,10 @@ impl LivePresentationSource {
     }
 
     pub fn set_overlay_mode(&mut self, mode: PresentationOverlayMode) {
-        self.overlay_mode = mode;
+        if self.overlay_mode != mode {
+            self.overlay_mode = mode;
+            self.bump_gen();
+        }
     }
 
     pub fn skip_hidden(&self) -> bool {
@@ -143,15 +196,20 @@ impl LivePresentationSource {
     }
 
     pub fn set_skip_hidden(&mut self, skip_hidden: bool) {
-        self.skip_hidden = skip_hidden;
+        if self.skip_hidden != skip_hidden {
+            self.skip_hidden = skip_hidden;
+            self.bump_gen();
+        }
     }
 
     pub fn set_auto_play_after_previous(&mut self, enabled: bool) {
         self.auto_play_after_previous = enabled;
+        self.bump_gen();
     }
 
     pub fn set_animate_steps(&mut self, animate: bool) {
         self.animate_steps = animate;
+        self.bump_gen();
     }
 
     pub fn deck(&self) -> &Deck {
@@ -159,6 +217,7 @@ impl LivePresentationSource {
     }
 
     pub fn deck_mut(&mut self) -> &mut Deck {
+        self.bump_gen();
         &mut self.deck
     }
 
@@ -176,6 +235,7 @@ impl LivePresentationSource {
         }
         self.active_transition = None;
         self.active_build = None;
+        self.bump_gen();
         Ok(res)
     }
 
@@ -235,6 +295,9 @@ impl LivePresentationSource {
 
     /// Immediately finalize any in-progress transition or build animation.
     pub fn flush_animations(&mut self) {
+        if self.active_transition.is_some() || self.active_build.is_some() {
+            self.bump_gen();
+        }
         self.active_transition = None;
         if let Some(ab) = self.active_build.take() {
             if self.slide_index == ab.slide_index {
@@ -329,6 +392,7 @@ impl LivePresentationSource {
         if self.step_index < total_builds {
             let next_end = self.group_end_from(current_slide, self.step_index);
             self.start_build_step(self.step_index, next_end, 0);
+            self.bump_gen();
             return true;
         }
 
@@ -354,6 +418,7 @@ impl LivePresentationSource {
         } else {
             self.maybe_trigger_after_previous();
         }
+        self.bump_gen();
         true
     }
 
@@ -369,6 +434,7 @@ impl LivePresentationSource {
         if self.step_index > 0 {
             let slide = &self.deck.slides[self.slide_index];
             self.step_index = self.group_start_before(slide, self.step_index);
+            self.bump_gen();
             return true;
         }
 
@@ -377,6 +443,7 @@ impl LivePresentationSource {
         };
         self.slide_index = prev_idx;
         self.step_index = self.deck.slides[prev_idx].builds.len();
+        self.bump_gen();
         true
     }
 
@@ -389,6 +456,7 @@ impl LivePresentationSource {
         self.active_build = None;
         self.slide_index = idx;
         self.step_index = 0;
+        self.bump_gen();
         true
     }
 
@@ -403,6 +471,7 @@ impl LivePresentationSource {
         let mut progressed = false;
 
         if let Some(mut tr) = self.active_transition.take() {
+            self.bump_gen();
             tr.elapsed_ms = tr.elapsed_ms.saturating_add(dt_ms);
             if tr.elapsed_ms < tr.duration_ms {
                 self.active_transition = Some(tr);
@@ -414,6 +483,7 @@ impl LivePresentationSource {
         }
 
         if let Some(mut ab) = self.active_build.take() {
+            self.bump_gen();
             progressed = true;
             if ab.delay_ms > 0 {
                 if dt_ms < ab.delay_ms {
@@ -708,6 +778,8 @@ impl LivePresentationSource {
         let Some(font) = sex_font::resolve_font(false, Weight::Regular, false) else {
             return;
         };
+        let font_id = resolved_font_id(false, &font);
+        let mut scratch = TextScratch::new();
 
         let title_str = if slide.title.is_empty() {
             format!("Slide {}", self.slide_index + 1)
@@ -721,8 +793,9 @@ impl LivePresentationSource {
         let title_y = bar_y + bar_h * 0.44;
         let sub_y = bar_y + bar_h * 0.78;
 
-        draw_text_run(
+        draw_text_run_with_scratch(
             &font,
+            font_id,
             &title_str,
             title_sz,
             text_x,
@@ -733,13 +806,15 @@ impl LivePresentationSource {
             canvas.pixels_mut(),
             width,
             height,
+            &mut scratch,
         );
 
         // Subtitle / active visible bullet line
         let subtitle = lower_third_subtitle(slide, self.step_index);
         if !subtitle.is_empty() {
-            draw_text_run(
+            draw_text_run_with_scratch(
                 &font,
+                font_id,
                 &subtitle,
                 sub_sz,
                 text_x,
@@ -750,6 +825,7 @@ impl LivePresentationSource {
                 canvas.pixels_mut(),
                 width,
                 height,
+                &mut scratch,
             );
         }
 
@@ -766,8 +842,9 @@ impl LivePresentationSource {
             )
         };
         let badge_x = (bar_x + bar_w - 110.0 * sx).max(text_x + 40.0);
-        draw_text_run(
+        draw_text_run_with_scratch(
             &font,
+            font_id,
             &badge,
             (15.0 * sy).clamp(9.0, 22.0),
             badge_x,
@@ -778,6 +855,7 @@ impl LivePresentationSource {
             canvas.pixels_mut(),
             width,
             height,
+            &mut scratch,
         );
     }
 }
@@ -833,27 +911,65 @@ fn lower_third_subtitle(slide: &Slide, completed_steps: usize) -> String {
 
 /// Convert premultiplied `0xAARRGGBB` words into unpremultiplied `[R, G, B, A]` bytes.
 pub(crate) fn argb_premul_to_rgba8(src: &[u32], dst: &mut [u8]) {
-    for (&word, out) in src.iter().zip(dst.chunks_exact_mut(4)) {
-        let a = ((word >> 24) & 0xFF) as u32;
-        if a == 0 {
-            out[0] = 0;
-            out[1] = 0;
-            out[2] = 0;
-            out[3] = 0;
-        } else if a == 255 {
-            out[0] = ((word >> 16) & 0xFF) as u8;
-            out[1] = ((word >> 8) & 0xFF) as u8;
-            out[2] = (word & 0xFF) as u8;
-            out[3] = 255;
-        } else {
-            let pr = (word >> 16) & 0xFF;
-            let pg = (word >> 8) & 0xFF;
-            let pb = word & 0xFF;
-            let half = a / 2;
-            out[0] = ((pr * 255 + half) / a).min(255) as u8;
-            out[1] = ((pg * 255 + half) / a).min(255) as u8;
-            out[2] = ((pb * 255 + half) / a).min(255) as u8;
-            out[3] = a as u8;
+    let mut i = 0;
+    let n = src.len().min(dst.len() / 4);
+
+    while i + 4 <= n {
+        let w0 = src[i];
+        let w1 = src[i + 1];
+        let w2 = src[i + 2];
+        let w3 = src[i + 3];
+        let off = i * 4;
+        if (w0 & w1 & w2 & w3) >= 0xFF00_0000 {
+            for (k, w) in [w0, w1, w2, w3].into_iter().enumerate() {
+                let o = off + k * 4;
+                dst[o] = (w >> 16) as u8;
+                dst[o + 1] = (w >> 8) as u8;
+                dst[o + 2] = w as u8;
+                dst[o + 3] = 255;
+            }
+            i += 4;
+            continue;
         }
+        if (w0 | w1 | w2 | w3) < 0x0100_0000 {
+            dst[off..off + 16].fill(0);
+            i += 4;
+            continue;
+        }
+        for (k, word) in [w0, w1, w2, w3].into_iter().enumerate() {
+            argb_word_to_rgba8(word, &mut dst[off + k * 4..off + k * 4 + 4]);
+        }
+        i += 4;
+    }
+
+    while i < n {
+        let off = i * 4;
+        argb_word_to_rgba8(src[i], &mut dst[off..off + 4]);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn argb_word_to_rgba8(word: u32, out: &mut [u8]) {
+    let a = (word >> 24) & 0xFF;
+    if a == 0 {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = 0;
+    } else if a == 255 {
+        out[0] = (word >> 16) as u8;
+        out[1] = (word >> 8) as u8;
+        out[2] = word as u8;
+        out[3] = 255;
+    } else {
+        let pr = (word >> 16) & 0xFF;
+        let pg = (word >> 8) & 0xFF;
+        let pb = word & 0xFF;
+        let half = a / 2;
+        out[0] = ((pr * 255 + half) / a).min(255) as u8;
+        out[1] = ((pg * 255 + half) / a).min(255) as u8;
+        out[2] = ((pb * 255 + half) / a).min(255) as u8;
+        out[3] = a as u8;
     }
 }

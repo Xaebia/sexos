@@ -46,7 +46,7 @@ fn rezip(replace: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut central = Vec::new();
     for e in &z.entries {
         let data = replace.iter().find(|(n, _)| *n == e.name).map(|(_, d)| d.clone()).unwrap_or_else(|| z.read_entry(e, 1 << 20).unwrap());
-        let crc = 0u32; // Not checked by the reader.
+        let crc = sex_ebook::zip::crc32(&data);
         let at = out.len() as u32;
         let name = e.name.as_bytes();
         let head = |sig: u32, central: bool| {

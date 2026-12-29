@@ -417,6 +417,79 @@ pub fn run_cache_stats(cache_dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
+/// Result of benchmarking the host compile pipeline (`sexbuild bench-compile`).
+#[derive(Clone, Debug)]
+pub struct CompileBenchReport {
+    pub parallel_jobs: usize,
+    pub merkle_files: usize,
+    pub merkle_ms: u64,
+    pub dag_seq_ms: u64,
+    pub dag_parallel_ms: u64,
+    pub cached_restore_ms: u64,
+    pub compile_ms: u64,
+}
+
+impl CompileBenchReport {
+    pub fn format_line(&self) -> String {
+        let speedup_x100 = (self.dag_seq_ms * 100) / self.dag_parallel_ms.max(1);
+        format!(
+            "[sexbuild.compile] compile_ms={} merkle_ms={} merkle_files={} dag_seq_ms={} dag_parallel_ms={} cached_restore_ms={} speedup_x100={} parallel_jobs={}\n",
+            self.compile_ms,
+            self.merkle_ms,
+            self.merkle_files,
+            self.dag_seq_ms,
+            self.dag_parallel_ms,
+            self.cached_restore_ms,
+            speedup_x100,
+            self.parallel_jobs
+        )
+    }
+}
+
+/// Benchmarks the host compile pipeline: parallel SHA-256 Merkle source hashing,
+/// critical-path + `.rmeta` pipelined DAG makespan, and `BuildCache` zero-copy lookup.
+pub fn run_bench_compile(root: &Path, p_cores: usize, e_cores: usize) -> Result<CompileBenchReport, String> {
+    use sex_build::cache::{sha256, ArtifactKey, CachePolicy, RestoreMode};
+    use sex_build::dag::CompileStage;
+
+    let t_total = std::time::Instant::now();
+    let t_hash = std::time::Instant::now();
+    let hash_target = if root.join("crates/sex-init").is_dir() {
+        root.join("crates/sex-init")
+    } else {
+        root.to_path_buf()
+    };
+    let hashed = hash_directory_parallel(&hash_target)?;
+    let merkle_ms = t_hash.elapsed().as_millis() as u64;
+
+    let dag = run_bench_dag(p_cores, e_cores)?;
+
+    let t_cache = std::time::Instant::now();
+    let mut cache = BuildCache::new(CachePolicy {
+        max_bytes: 64 * 1024 * 1024,
+        max_entries: 128,
+        restore_mode: RestoreMode::CoWReflink,
+        allow_hardlink_fallback: true,
+    });
+    let key = ArtifactKey(hashed.root);
+    cache.insert(key, "sex-init", CompileStage::Link, sha256(b"rlib"), 64 * 1024, 150);
+    for _ in 0..64 {
+        let _ = cache.lookup(&key);
+    }
+    let cached_restore_ms = t_cache.elapsed().as_millis() as u64;
+    let compile_ms = (t_total.elapsed().as_millis() as u64).max(1);
+
+    Ok(CompileBenchReport {
+        parallel_jobs: p_cores + e_cores,
+        merkle_files: hashed.file_count,
+        merkle_ms,
+        dag_seq_ms: dag.sequential_ms,
+        dag_parallel_ms: dag.critical_path_pipelined.makespan_ms,
+        cached_restore_ms,
+        compile_ms,
+    })
+}
+
 /// Runs the 80-crate SexOS DAG benchmark comparing Critical-Path + `.rmeta`
 /// pipelining + core-pinning against greedy FIFO and sequential execution.
 pub fn run_bench_dag(p_cores: usize, e_cores: usize) -> Result<BenchDagReport, String> {
@@ -587,5 +660,15 @@ mod tests {
         let table = report.format_table();
         assert!(table.contains("80-Crate DAG Benchmark"));
         assert!(table.contains("Critical-Path"));
+    }
+
+    #[test]
+    fn bench_compile_emits_x17_scoreboard_compile_ms_marker() {
+        let report = run_bench_compile(&repo_root(), 6, 4).unwrap();
+        assert!(report.merkle_files > 0);
+        assert!(report.dag_parallel_ms < report.dag_seq_ms);
+        let line = report.format_line();
+        assert!(line.contains("[sexbuild.compile] compile_ms="));
+        assert!(line.contains("parallel_jobs=10"));
     }
 }

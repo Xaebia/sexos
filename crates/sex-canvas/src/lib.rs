@@ -154,12 +154,23 @@ const KAPPA: f32 = 0.552_284_8;
 
 /// A rounded-rectangle path, or `None` for an empty rectangle.
 pub fn round_rect_path(rect: Rect, radii: impl Into<Radii>) -> Option<Path> {
-    if !(rect.w > 0.0 && rect.h > 0.0) {
+    if !(rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.w > 0.0
+        && rect.h > 0.0)
+    {
         return None;
     }
     let r = radii.into();
-    let (tl, tr, br, bl) =
-        (r.top_left.max(0.0), r.top_right.max(0.0), r.bottom_right.max(0.0), r.bottom_left.max(0.0));
+    let finite_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let (tl, tr, br, bl) = (
+        finite_nonneg(r.top_left),
+        finite_nonneg(r.top_right),
+        finite_nonneg(r.bottom_right),
+        finite_nonneg(r.bottom_left),
+    );
     // As CSS does: when the two corners sharing an edge overlap, shrink
     // every radius by the same factor, so top-only radii can use the full height.
     let fit = |edge: f32, a: f32, b: f32| if a + b > edge { edge / (a + b) } else { 1.0 };
@@ -342,16 +353,28 @@ impl<'a> Canvas<'a> {
     /// `blur` the distance over which it fades (about two standard
     /// deviations). Draws only outside-and-under; paint the body afterwards.
     pub fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, color: Color) {
-        if !(rect.w > 0.0 && rect.h > 0.0) || color.a() == 0 {
+        if !(rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.w.is_finite()
+            && rect.h.is_finite()
+            && rect.w > 0.0
+            && rect.h > 0.0
+            && blur.is_finite())
+            || color.a() == 0
+        {
             return;
         }
-        let sigma = (blur / 2.0).max(0.5);
+        let sigma = (blur.clamp(0.0, 4096.0) / 2.0).max(0.5);
         let reach = 3.0 * sigma;
-        let x0 = libm::floorf(rect.x - reach).max(0.0) as u32;
-        let y0 = libm::floorf(rect.y - reach).max(0.0) as u32;
+        let x0 = (libm::floorf(rect.x - reach).max(0.0) as u32).min(self.width);
+        let y0 = (libm::floorf(rect.y - reach).max(0.0) as u32).min(self.height);
         let x1 = (libm::ceilf(rect.right() + reach).max(0.0) as u32).min(self.width);
         let y1 = (libm::ceilf(rect.bottom() + reach).max(0.0) as u32).min(self.height);
-        let r = radius.clamp(0.0, rect.w.min(rect.h) / 2.0);
+        let r = if radius.is_finite() {
+            radius.clamp(0.0, rect.w.min(rect.h) / 2.0)
+        } else {
+            0.0
+        };
         let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
         let (hx, hy) = (rect.w / 2.0 - r, rect.h / 2.0 - r);
         // Coverage depends only on the distance, so look it up: 256 steps across
@@ -368,7 +391,7 @@ impl<'a> Canvas<'a> {
         let step = STEPS as f32 / (2.0 * reach);
         for y in y0..y1 {
             let qy = libm::fabsf(y as f32 + 0.5 - cy) - hy;
-            let row = (y * self.width) as usize;
+            let row = (y as usize) * (self.width as usize);
             for x in x0..x1 {
                 let qx = libm::fabsf(x as f32 + 0.5 - cx) - hx;
                 let d = if qx <= 0.0 && qy <= 0.0 {
@@ -492,8 +515,8 @@ impl Layer {
         let rows = dst.len() / dst_stride.max(1) as usize;
         let dst_height = dst_height.min(rows as u32);
         let dst_width = dst_width.min(dst_stride);
-        let sx0 = (-x).max(0) as u32;
-        let sy0 = (-y).max(0) as u32;
+        let sx0 = if x < 0 { x.unsigned_abs() } else { 0 };
+        let sy0 = if y < 0 { y.unsigned_abs() } else { 0 };
         let dx0 = x.max(0) as u32;
         let dy0 = y.max(0) as u32;
         if sx0 >= self.width || sy0 >= self.height || dx0 >= dst_width || dy0 >= dst_height {
@@ -502,8 +525,8 @@ impl Layer {
         let w = (self.width - sx0).min(dst_width - dx0) as usize;
         let h = (self.height - sy0).min(dst_height - dy0);
         for row in 0..h {
-            let s = ((sy0 + row) * self.width + sx0) as usize;
-            let d = ((dy0 + row) * dst_stride + dx0) as usize;
+            let s = (sy0 + row) as usize * self.width as usize + sx0 as usize;
+            let d = (dy0 + row) as usize * dst_stride as usize + dx0 as usize;
             for (src, out) in self.pixels[s..s + w].iter().zip(&mut dst[d..d + w]) {
                 *out = over(*src, *out);
             }

@@ -15,6 +15,10 @@ use alloc::vec::Vec;
 pub const TOTAL_VC_SLOTS: usize = 64;
 /// Usable Virtual Channel payload slots per MTP (slot 0 is reserved for the MTP header).
 pub const USABLE_VC_SLOTS: u8 = 63;
+/// Maximum number of hops in a DisplayPort MST Relative Address (4-bit LCT 1..=15).
+pub const MAX_MST_HOPS: usize = 15;
+/// Maximum downstream/sink port number encodable in a 4-bit MST RAD nibble (1..=15).
+pub const MAX_MST_PORT: u8 = 15;
 
 /// DisplayPort 1.4 (8b/10b) and 2.1 (128b/132b) per-lane link rates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,7 +81,11 @@ impl DscCompression {
     /// Effective bits-per-pixel multiplied by 16 (fixed-point `bpp * 16`) for a
     /// source pixel depth of `source_bpp` (e.g., 24 for 8 bpc RGB, 30 for 10 bpc).
     pub const fn effective_bpp_x16(self, source_bpp: u8) -> u32 {
-        let src_x16 = (source_bpp as u32) * 16;
+        self.effective_bpp_x16_u32(source_bpp as u32)
+    }
+
+    const fn effective_bpp_x16_u32(self, source_bpp: u32) -> u32 {
+        let src_x16 = source_bpp.saturating_mul(16);
         match self {
             Self::None => src_x16,
             Self::Ratio2x => src_x16.div_ceil(2),
@@ -122,20 +130,24 @@ impl DisplayMode {
         bpc: 8,
     };
 
-    /// Required DisplayPort stream bandwidth in Mbps, including ~6% CVT-RBv2
-    /// blanking overhead and optional [`DscCompression`].
-    pub fn required_mbps(self, dsc: DscCompression) -> u32 {
-        let source_bpp = self.bpc.saturating_mul(3);
-        let eff_bpp_x16 = dsc.effective_bpp_x16(source_bpp) as u64;
+    /// Exact required DisplayPort stream bandwidth in Mbps (`u128`, never overflows or truncates).
+    fn required_mbps_u128(self, dsc: DscCompression) -> u128 {
+        let source_bpp = (self.bpc as u32) * 3;
+        let eff_bpp_x16 = dsc.effective_bpp_x16_u32(source_bpp) as u128;
         // Active pixels per second with ~6% CVT-RBv2 blanking overhead (* 106 / 100).
-        let active_px_per_sec = (self.width as u64)
-            .saturating_mul(self.height as u64)
-            .saturating_mul(self.refresh_hz as u64);
-        let total_px_per_sec = active_px_per_sec.saturating_mul(106) / 100;
+        let active_px_per_sec =
+            (self.width as u128) * (self.height as u128) * (self.refresh_hz as u128);
+        let total_px_per_sec = (active_px_per_sec * 106) / 100;
         // bits/sec = total_px_per_sec * eff_bpp_x16 / 16; convert to Mbps (ceil / 1_000_000).
-        let bits_per_sec_x16 = total_px_per_sec.saturating_mul(eff_bpp_x16);
-        let denom = 16u64 * 1_000_000u64;
-        bits_per_sec_x16.div_ceil(denom) as u32
+        let bits_per_sec_x16 = total_px_per_sec * eff_bpp_x16;
+        let denom = 16u128 * 1_000_000u128;
+        bits_per_sec_x16.div_ceil(denom)
+    }
+
+    /// Required DisplayPort stream bandwidth in Mbps, including ~6% CVT-RBv2
+    /// blanking overhead and optional [`DscCompression`]. Saturates at `u32::MAX`.
+    pub fn required_mbps(self, dsc: DscCompression) -> u32 {
+        self.required_mbps_u128(dsc).min(u32::MAX as u128) as u32
     }
 }
 
@@ -155,6 +167,13 @@ impl MstRelativeAddress {
 
     pub fn depth(&self) -> usize {
         self.hops.len()
+    }
+
+    /// True when the RAD has `1..=MAX_MST_HOPS` hops and every port is in `1..=MAX_MST_PORT`.
+    pub fn is_valid(&self) -> bool {
+        !self.hops.is_empty()
+            && self.hops.len() <= MAX_MST_HOPS
+            && self.hops.iter().all(|&p| (1..=MAX_MST_PORT).contains(&p))
     }
 }
 
@@ -232,7 +251,9 @@ impl VcPayloadTable {
 
     /// Total payload slots currently allocated (0..=63).
     pub fn used_slots(&self) -> u8 {
-        self.allocations.iter().map(|a| a.slot_count).sum()
+        self.allocations
+            .iter()
+            .fold(0u8, |acc, a| acc.saturating_add(a.slot_count))
     }
 
     /// Remaining free payload slots (0..=63).
@@ -331,8 +352,10 @@ pub struct ConnectedMonitor {
 pub enum MstError {
     /// Lane count must be 1, 2, or 4.
     InvalidLaneCount(u8),
-    /// Display mode had zero width, height, refresh, or bpc.
+    /// Display mode had zero width, height, refresh, bpc, or zero DSC target bpp.
     InvalidMode,
+    /// MST relative address was empty, exceeded 15 hops, or used an invalid port (outside 1..=15).
+    InvalidAddress,
     /// A monitor is already connected at this MST relative address.
     AddressInUse,
     /// A monitor with this identity is already connected (at another address).
@@ -412,14 +435,27 @@ impl MstTopology {
         if mode.width == 0 || mode.height == 0 || mode.refresh_hz == 0 || mode.bpc == 0 {
             return Err(MstError::InvalidMode);
         }
-        let req_mbps = mode.required_mbps(dsc) as u64;
-        let cap_mbps = self.link_capacity_mbps() as u64;
+        let req_mbps = mode.required_mbps_u128(dsc);
+        if req_mbps == 0 {
+            return Err(MstError::InvalidMode);
+        }
+        let cap_mbps = self.link_capacity_mbps() as u128;
         if cap_mbps == 0 {
             return Err(MstError::InvalidMode);
         }
         // slots = ceil(req_mbps * 63 / cap_mbps)
-        let slots = (req_mbps.saturating_mul(USABLE_VC_SLOTS as u64)).div_ceil(cap_mbps);
-        Ok(slots.min(u8::MAX as u64) as u8)
+        let slots = (req_mbps.saturating_mul(USABLE_VC_SLOTS as u128)).div_ceil(cap_mbps);
+        Ok(slots.min(u8::MAX as u128) as u8)
+    }
+
+    fn alloc_monitor_id(&self) -> MonitorId {
+        let mut cand = self.next_monitor_id.max(1);
+        while self.monitors.contains_key(&MonitorId(cand))
+            || self.remembered_layouts.values().any(|&(id, _)| id == MonitorId(cand))
+        {
+            cand = cand.wrapping_add(1).max(1);
+        }
+        MonitorId(cand)
     }
 
     /// Attach a daisy-chained MST monitor and allocate its VC payload slots.
@@ -434,6 +470,9 @@ impl MstTopology {
         mode: DisplayMode,
         dsc: DscCompression,
     ) -> Result<ConnectedMonitor, MstError> {
+        if !address.is_valid() {
+            return Err(MstError::InvalidAddress);
+        }
         if self.monitors.values().any(|m| m.address == address) {
             return Err(MstError::AddressInUse);
         }
@@ -448,7 +487,7 @@ impl MstTopology {
         // Determine monitor ID & layout (without mutating persistent state if oversubscribed).
         let (monitor_id, layout, is_new) = match self.remembered_layouts.get(&identity) {
             Some(&(id, saved_layout)) => (id, saved_layout, false),
-            None => (MonitorId(self.next_monitor_id), MonitorLayout::default(), true),
+            None => (self.alloc_monitor_id(), MonitorLayout::default(), true),
         };
 
         // Attempt VC slot allocation first so oversubscription leaves topology untouched.
@@ -457,7 +496,7 @@ impl MstTopology {
             .allocate(monitor_id, slot_count, required_mbps, dsc)?;
 
         if is_new {
-            self.next_monitor_id = self.next_monitor_id.wrapping_add(1).max(1);
+            self.next_monitor_id = monitor_id.0.wrapping_add(1).max(1);
             self.remembered_layouts
                 .insert(identity, (monitor_id, layout));
         }
@@ -523,10 +562,13 @@ impl MstTopology {
     }
 
     /// Mark the dock reconnected, optionally with a newly trained DisplayPort link rate & lane count.
+    /// Clears any stale active streams/VC allocations so payload slots always match the new link.
     pub fn reconnect_dock(&mut self, link_rate: DpLinkRate, lanes: u8) -> Result<(), MstError> {
         if !matches!(lanes, 1 | 2 | 4) {
             return Err(MstError::InvalidLaneCount(lanes));
         }
+        self.monitors.clear();
+        self.vc_table.clear();
         self.link_rate = link_rate;
         self.lanes = lanes;
         self.dock_connected = true;
@@ -827,5 +869,65 @@ mod tests {
         let mbps_ratio3 = DisplayMode::UHD_4K_120HZ_8BPC.required_mbps(DscCompression::Ratio3x);
         let mbps_8bpp = DisplayMode::UHD_4K_120HZ_8BPC.required_mbps(DscCompression::TargetBppX16(128));
         assert_eq!(mbps_ratio3, mbps_8bpp);
+    }
+
+    #[test]
+    fn hostile_display_mode_bandwidth_never_truncates_and_invalid_rad_rejected() {
+        let mut mst = MstTopology::new(DpLinkRate::Hbr3, 4).unwrap();
+        // Huge mode whose exact bitrate exceeds u32::MAX Mbps must saturate and fail oversubscription,
+        // never silently truncate via `as u32` into a small slot count!
+        let huge = DisplayMode {
+            width: 1_000_000,
+            height: 1_000_000,
+            refresh_hz: 240,
+            bpc: 12,
+        };
+        assert_eq!(huge.required_mbps(DscCompression::None), u32::MAX);
+        assert_eq!(mst.required_vc_slots(huge, DscCompression::None), Ok(u8::MAX));
+        assert!(matches!(
+            mst.attach_monitor(
+                MON_LEFT,
+                MstRelativeAddress::new(&[1]),
+                huge,
+                DscCompression::None,
+            ),
+            Err(MstError::LinkOversubscribed { needed_slots: 255, .. })
+        ));
+
+        // Zero DSC target bpp must be rejected as InvalidMode.
+        assert_eq!(
+            mst.required_vc_slots(DisplayMode::UHD_4K_60HZ_8BPC, DscCompression::TargetBppX16(0)),
+            Err(MstError::InvalidMode)
+        );
+
+        // Invalid MST relative addresses (empty, port 0, port > 15, > 15 hops) must be rejected.
+        for bad_rad in [
+            MstRelativeAddress::new(&[]),
+            MstRelativeAddress::new(&[0]),
+            MstRelativeAddress::new(&[16]),
+            MstRelativeAddress::new(&[1; 16]),
+        ] {
+            assert_eq!(
+                mst.attach_monitor(
+                    MON_LEFT,
+                    bad_rad,
+                    DisplayMode::UHD_4K_60HZ_8BPC,
+                    DscCompression::Ratio3x,
+                ),
+                Err(MstError::InvalidAddress)
+            );
+        }
+
+        // Reconnecting at a lower link rate without disconnect_dock clears stale VC allocations.
+        mst.attach_monitor(
+            MON_LEFT,
+            MstRelativeAddress::new(&[1]),
+            DisplayMode::UHD_4K_120HZ_8BPC,
+            DscCompression::Ratio3x,
+        )
+        .unwrap();
+        mst.reconnect_dock(DpLinkRate::Rbr, 1).unwrap();
+        assert_eq!(mst.connected_monitor_count(), 0);
+        assert_eq!(mst.vc_table().used_slots(), 0);
     }
 }

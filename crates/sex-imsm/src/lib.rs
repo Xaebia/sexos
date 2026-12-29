@@ -51,6 +51,8 @@ pub enum Error {
     Truncated,
     /// More disks, volumes or members than this reader keeps.
     TooMany,
+    /// Internally inconsistent metadata (duplicate member slots or invalid geometry).
+    Corrupt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,20 +117,22 @@ impl Volume {
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
         &self.name[..end]
     }
+    fn member_count(&self) -> usize { (self.members as usize).min(MAX_MEMBERS) }
     pub fn uses_disk(&self, index: usize) -> bool {
-        self.order[..self.members as usize].iter().any(|&d| d as usize == index)
+        self.order[..self.member_count()].iter().any(|&d| d as usize == index)
     }
     /// The member slot that holds disk `index`, if any.
     pub fn slot_of(&self, index: usize) -> Option<u8> {
-        self.order[..self.members as usize].iter().position(|&d| d as usize == index).map(|s| s as u8)
+        self.order[..self.member_count()].iter().position(|&d| d as usize == index).map(|s| s as u8)
     }
-    fn usable(&self, slot: usize) -> bool { self.rebuilding & (1 << slot) == 0 }
+    fn usable(&self, slot: usize) -> bool { slot < MAX_MEMBERS && self.rebuilding & (1 << slot) == 0 }
 
     /// Whether this reader can read the volume, given which member slots are
     /// present (bit i = member slot i was found and is not failed).
     pub fn readable(&self, present: u8) -> Result<(), Unreadable> {
         if self.migrating || self.map_state == 1 { return Err(Unreadable::Migrating); }
-        if self.map_state == 3 { return Err(Unreadable::Failed); }
+        if self.map_state != 0 && self.map_state != 2 { return Err(Unreadable::Failed); }
+        if self.members == 0 || (self.members as usize) > MAX_MEMBERS { return Err(Unreadable::Failed); }
         let all = if self.members as usize >= 8 { 0xFF } else { (1u8 << self.members) - 1 };
         match (self.level, self.members) {
             (0, 1..) => if present & all == all && self.rebuilding == 0 { Ok(()) } else { Err(Unreadable::Failed) },
@@ -140,24 +144,30 @@ impl Volume {
     /// The first piece of reading `sectors` sectors at volume sector `lba`;
     /// call again with the rest. RAID 1 reads from the first present member.
     pub fn map(&self, lba: u64, sectors: u64, present: u8) -> Option<Extent> {
-        if sectors == 0 || lba.checked_add(sectors)? > self.sectors || self.readable(present).is_err() { return None; }
+        let req_end = lba.checked_add(sectors)?;
+        if sectors == 0 || req_end > self.sectors || self.readable(present).is_err() { return None; }
         match self.level {
             0 => {
                 let strip = self.strip as u64;
                 let n = self.members as u64;
-                if strip == 0 { return None; }
+                if strip == 0 || n == 0 || n > MAX_MEMBERS as u64 { return None; }
                 let index = lba / strip;
                 let within = lba % strip;
                 let row = index / n;
                 let member_lba = row.checked_mul(strip)?.checked_add(within)?;
-                if member_lba >= self.per_member { return None; }
-                Some(Extent { member: (index % n) as u8, lba: self.start.checked_add(member_lba)?,
-                              sectors: sectors.min(strip - within) })
+                let member_rem = self.per_member.checked_sub(member_lba)?;
+                if member_rem == 0 { return None; }
+                let len = sectors.min(strip - within).min(member_rem);
+                let disk_lba = self.start.checked_add(member_lba)?;
+                disk_lba.checked_add(len)?;
+                Some(Extent { member: (index % n) as u8, lba: disk_lba, sectors: len })
             }
             1 => {
-                if lba + sectors > self.per_member { return None; }
+                if req_end > self.per_member { return None; }
                 let slot = (0..2u8).find(|&s| present & (1 << s) != 0 && self.usable(s as usize))?;
-                Some(Extent { member: slot, lba: self.start.checked_add(lba)?, sectors })
+                let disk_lba = self.start.checked_add(lba)?;
+                disk_lba.checked_add(sectors)?;
+                Some(Extent { member: slot, lba: disk_lba, sectors })
             }
             _ => None,
         }
@@ -177,10 +187,12 @@ pub struct Metadata {
 }
 
 fn u16_at(b: &[u8], at: usize) -> Result<u16, Error> {
-    b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or(Error::Truncated)
+    let end = at.checked_add(2).ok_or(Error::Truncated)?;
+    b.get(at..end).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or(Error::Truncated)
 }
 fn u32_at(b: &[u8], at: usize) -> Result<u32, Error> {
-    b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or(Error::Truncated)
+    let end = at.checked_add(4).ok_or(Error::Truncated)?;
+    b.get(at..end).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or(Error::Truncated)
 }
 fn u8_at(b: &[u8], at: usize) -> Result<u8, Error> { b.get(at).copied().ok_or(Error::Truncated) }
 fn wide(b: &[u8], lo: usize, hi: usize) -> Result<u64, Error> {
@@ -192,7 +204,7 @@ fn wide(b: &[u8], lo: usize, hi: usize) -> Result<u64, Error> {
 pub fn mpb_sectors(anchor: &[u8]) -> Result<usize, Error> {
     if anchor.len() < SECTOR || &anchor[..24] != SIGNATURE { return Err(Error::NotMember); }
     let size = u32_at(anchor, 0x24)? as usize;
-    if size < DISK_TABLE + DISK_BYTES || size % 4 != 0 { return Err(Error::BadSize); }
+    if size < DISK_TABLE + DISK_BYTES || size > MAX_MPB_SECTORS * SECTOR || size % 4 != 0 { return Err(Error::BadSize); }
     let sectors = size.div_ceil(SECTOR);
     if sectors > MAX_MPB_SECTORS { return Err(Error::BadSize); }
     Ok(sectors)
@@ -221,9 +233,11 @@ pub fn from_tail(tail: &[u8]) -> Result<Metadata, Error> {
 
 /// Parse an assembled MPB.
 pub fn parse(mpb: &[u8]) -> Result<Metadata, Error> {
-    if mpb.len() < SECTOR.min(DISK_TABLE) || &mpb[..24] != SIGNATURE { return Err(Error::NotMember); }
+    if mpb.len() < DISK_TABLE || &mpb[..24] != SIGNATURE { return Err(Error::NotMember); }
     let size = u32_at(mpb, 0x24)? as usize;
-    if size > mpb.len() || size < DISK_TABLE || size % 4 != 0 { return Err(Error::BadSize); }
+    if size > mpb.len() || size < DISK_TABLE + DISK_BYTES || size > MAX_MPB_SECTORS * SECTOR || size % 4 != 0 {
+        return Err(Error::BadSize);
+    }
     let mpb = &mpb[..size];
     let stored = u32_at(mpb, 0x20)?;
     let sum = mpb.chunks_exact(4).fold(0u32, |s, w| s.wrapping_add(u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
@@ -233,6 +247,7 @@ pub fn parse(mpb: &[u8]) -> Result<Metadata, Error> {
     m.version.copy_from_slice(&mpb[24..30]);
     let disks = u8_at(mpb, 0x38)? as usize;
     let volumes = u8_at(mpb, 0x39)? as usize;
+    if disks == 0 { return Err(Error::Corrupt); }
     if disks > MAX_DISKS || volumes > MAX_VOLUMES { return Err(Error::TooMany); }
     for i in 0..disks {
         let at = DISK_TABLE + i * DISK_BYTES;
@@ -253,12 +268,15 @@ pub fn parse(mpb: &[u8]) -> Result<Metadata, Error> {
         let migrating = u8_at(dev, DEV_HEAD + 8)? != 0;
         let total = map + map_bytes * if migrating { 2 } else { 1 };
         if dev.len() < total { return Err(Error::Truncated); }
+        let start = wide(dev, map, map + 20)?;
+        let per_member = wide(dev, map + 4, map + 24)?;
+        if start.checked_add(per_member).is_none() { return Err(Error::Corrupt); }
         let mut vol = Volume {
             sectors: wide(dev, 16, 20)?,
             status: u32_at(dev, 24)?,
             migrating,
-            start: wide(dev, map, map + 20)?,
-            per_member: wide(dev, map + 4, map + 24)?,
+            start,
+            per_member,
             strip: u16_at(dev, map + 12)? as u32,
             map_state: u8_at(dev, map + 14)?,
             level: u8_at(dev, map + 15)?,
@@ -266,10 +284,14 @@ pub fn parse(mpb: &[u8]) -> Result<Metadata, Error> {
             ..Default::default()
         };
         vol.name.copy_from_slice(&dev[..16]);
+        let mut seen_disks = 0u8;
         for s in 0..members {
             let ord = u32_at(dev, map + MAP_HEAD + 4 * s)?;
             let index = (ord & 0x00FF_FFFF) as usize;
             if index >= disks { return Err(Error::Truncated); }
+            let bit = 1u8 << index;
+            if seen_disks & bit != 0 { return Err(Error::Corrupt); }
+            seen_disks |= bit;
             vol.order[s] = index as u8;
             if ord & ORD_REBUILD != 0 { vol.rebuilding |= 1 << s; }
         }
@@ -283,8 +305,8 @@ pub fn parse(mpb: &[u8]) -> Result<Metadata, Error> {
 }
 
 impl Metadata {
-    pub fn disks(&self) -> &[Disk] { &self.disks[..self.disk_count as usize] }
-    pub fn volumes(&self) -> &[Volume] { &self.volumes[..self.volume_count as usize] }
+    pub fn disks(&self) -> &[Disk] { &self.disks[..(self.disk_count as usize).min(MAX_DISKS)] }
+    pub fn volumes(&self) -> &[Volume] { &self.volumes[..(self.volume_count as usize).min(MAX_VOLUMES)] }
     /// Which disk-table entry a drive with this serial (as the drive reports
     /// it, e.g. NVMe Identify bytes 4..24) is.
     pub fn disk_for_serial(&self, reported: &[u8]) -> Option<usize> {
@@ -302,14 +324,19 @@ impl Metadata {
 /// The serial as IMSM stores it: drop spaces and control bytes, ':' becomes
 /// ';', and keep only the last 16 bytes.
 pub fn normalise_serial(reported: &[u8], out: &mut [u8; 16]) -> usize {
-    let mut tmp = [0u8; 64];
-    let mut n = 0;
+    let mut ring = [0u8; 16];
+    let mut n = 0usize;
     for &b in reported.iter() {
-        if b > 0x20 && n < tmp.len() { tmp[n] = if b == b':' { b';' } else { b }; n += 1; }
+        if b > 0x20 {
+            ring[n % 16] = if b == b':' { b';' } else { b };
+            n += 1;
+        }
     }
-    let start = n.saturating_sub(16);
-    let len = n - start;
     *out = [0; 16];
-    out[..len].copy_from_slice(&tmp[start..n]);
+    let len = n.min(16);
+    let start = if n > 16 { n % 16 } else { 0 };
+    for i in 0..len {
+        out[i] = ring[(start + i) % 16];
+    }
     len
 }

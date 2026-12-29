@@ -2,6 +2,11 @@
 
 This document covers the head-to-head microbenchmark suite comparing **SexOS** against **Linux** (and macOS developer hosts) on identical bare-metal hardware — specifically the reference **Alienware x17 R1 (Intel Core i9-11980HK, 32 GiB RAM, NVIDIA GeForce RTX 3070 Laptop GPU, NVMe SSD)**.
 
+> **Scoreboard caveat (no side-by-side Linux claims yet):** Reproducible comparison tables and methodology live in [`docs/perf/SCOREBOARD.md`](perf/SCOREBOARD.md) and [`docs/perf/X17_BENCH.md`](perf/X17_BENCH.md) (raw x17 run history: [`docs/perf/x17/history.jsonl`](perf/x17/history.jsonl)).
+>
+> - **Measured on real Alienware x17 R1 (SexOS only):** The four standalone subsystem numbers in the table below come from bare-metal SexOS captures without paired Linux baselines here. Separately, [`docs/perf/SCOREBOARD.md`](perf/SCOREBOARD.md) holds one committed x17 R1 `tools/bench/x17` run (`test/x17-379`, `2026-12-06 10:37 UTC`) with **10/14** SexOS rows populated (power-on to desktop, OS boot, editor launch, null syscall, yield, IPC round trip, shared-region file read, small save, desktop frame p50, and cores idle; `free_mib` is captured in `history.jsonl` extras).
+> - **Pending (not yet measured or committed):** The remaining **4/14** x17 R1 SexOS rows (cold big-file read, Wi-Fi download, idle power on battery, and memory in use at the desktop — which awaits Linux `mem_total_kib`), the **x17 R1 Linux baseline** (**0/12** comparable rows measured; `0` head-to-head comparisons recorded), and the **KVM CI table** in [`docs/perf/SCOREBOARD.md`](perf/SCOREBOARD.md) (**0/13** rows committed; 12 await committed runner output from `.github/workflows/ci.yml` and `Idle wakeups per second` awaits the kernel `OP_IDLE_WAKEUPS` probe).
+
 ## Architecture & Components
 
 The suite complements existing specialized harnesses (`apps/bench` for cycle-level kernel primitives, `tools/bench/x17` for the x17 scoreboard, and `scripts/climax_vs_linux_bench.py` for QEMU compute kernels) with a unified, zero-dependency head-to-head workflow:

@@ -12,6 +12,7 @@
 //! Whether the kernel's firmware window reaches that page is logged once
 //! (`[sexacpi.amd] mailbox=ok|denied|none`); without it the AML half (the `_DSM`s, `APMF`)
 //! still runs and the SMU steps log `pmc=off`.
+use crate::amd_s0ix::{self, AmdS0ixController, FadtS0ixInfo, PlatformProbe, PlatformSupport};
 use crate::{bounded, eval, Aml};
 use acpi::aml::namespace::AmlName;
 use acpi::aml::object::{Object, WrappedObject};
@@ -100,9 +101,9 @@ fn query(aml: &Aml, dev: &AmlName, uuid: &[u8; 16]) -> Option<Vec<u8>> {
 }
 
 pub struct Amd {
-    /// The PMC, when Linux's driver would run: a known root, a PMC ACPI device, the LPS0
-    /// device attached, and the mailbox page reachable.
-    pmc: Option<pmc::Pmc>,
+    /// AMD S0ix controller (LPS0 `_DSM` + PMC state machine + telemetry), active only when
+    /// `amd_s0ix::detect` returns `PlatformSupport::Ready` and the mailbox page is reachable.
+    s0ix: Option<AmdS0ixController>,
     page: Option<Page>,
     /// The LPS0 device and its masks, chosen once at start as Linux's scan handler does.
     lps0: Option<(AmlName, Masks)>,
@@ -117,15 +118,14 @@ pub struct Amd {
     on_ac: Option<Option<bool>>,
     /// A profile came before the first sensor read: firmware hears it with the start row.
     tell_at_start: bool,
-    entry_fch: Option<u64>,
 }
 
 impl Amd {
-    pub fn find(aml: &Aml, all: &[AmlName]) -> Option<Self> {
+    pub fn find(aml: &Aml, all: &[AmlName], fadt: Option<FadtS0ixInfo>) -> Option<Self> {
         if !is_amd() { return None; }
         let mut root = Root;
         let id = smn::Config::read32(&mut root, 0)?;
-        if id as u16 != 0x1022 { return None; }
+        if id as u16 != amd_s0ix::AMD_PCI_VENDOR_ID { return None; }
         let root_device = (id >> 16) as u16;
         let (family, model) = cpu();
         let soc = pmc::identify(root_device, model);
@@ -142,26 +142,39 @@ impl Amd {
             masks.attach().then(|| (dev.clone(), masks))
         });
         let pmc_dev = all.iter().find(|p| has_id(aml, p, &pmc::ACPI_IDS)).cloned();
-        let mut pmc = match (soc, &pmc_dev, &lps0, page) { (Ok(info), Some(_), Some(_), Some(_)) => Some(pmc::Pmc::new(info)), _ => None };
+        let pmf_dev = all.iter().find(|p| has_id(aml, p, &pmf::IDS)).cloned();
+        let probe = PlatformProbe {
+            is_amd_cpu: true,
+            root_vendor_id: amd_s0ix::AMD_PCI_VENDOR_ID,
+            root_device_id: root_device,
+            cpu_model: model,
+            fadt: fadt.unwrap_or_default(),
+            lps0_masks: lps0.as_ref().map_or_else(Masks::default, |(_, m)| *m),
+            has_pmc_device: pmc_dev.is_some(),
+            has_pmf_device: pmf_dev.is_some(),
+        };
+        let mut s0ix = match (amd_s0ix::detect(&probe), page) {
+            (PlatformSupport::Ready(cfg), Some(_)) => Some(AmdS0ixController::new(cfg)),
+            _ => None,
+        };
         serial_println!("[sexacpi.amd] family={:#x} model={:#x} root={:#06x} soc={} mailbox_base={:#x} mailbox={} pmc_dev={} lps0={} amd_mask={:#x} ms_mask={:#x} pmc={}",
             family, model, root_device, match &soc { Ok(i) => i.soc.name(), Err(pmc::Unsupported::NoS0i3) => "no_s0i3", Err(_) => "unknown" },
             base.unwrap_or(0), if page.is_some() { "ok" } else if base.is_some() { "denied" } else { "none" },
             pmc_dev.as_ref().map_or(String::from("none"), |d| alloc::format!("{d}")),
             lps0.as_ref().map_or(String::from("none"), |(d, _)| alloc::format!("{d}")),
             lps0.as_ref().and_then(|(_, m)| m.amd).unwrap_or(-1), lps0.as_ref().and_then(|(_, m)| m.microsoft).unwrap_or(-1),
-            if pmc.is_some() { "on" } else { "off" });
+            if s0ix.is_some() { "on" } else { "off" });
         atif(aml, all);
         // For the log only (Linux asks when its sysfs files are read).
-        if let (Some(p), Some(mut page)) = (pmc.as_mut(), page) {
-            match p.get_version(&mut page) {
-                Ok(v) => serial_println!("[sexacpi.amd.pmc] smu={}.{}.{} program={} ips={} scratch={:#x}", v.major, v.minor, v.rev, v.program, p.info.ips.len(), p.info.scratch.unwrap_or(0)),
+        if let (Some(ctrl), Some(mut page)) = (s0ix.as_mut(), page) {
+            match ctrl.pmc.get_version(&mut page) {
+                Ok(v) => serial_println!("[sexacpi.amd.pmc] smu={}.{}.{} program={} ips={} scratch={:#x}", v.major, v.minor, v.rev, v.program, ctrl.pmc.info.ips.len(), ctrl.pmc.info.scratch.unwrap_or(0)),
                 Err(e) => serial_println!("[sexacpi.amd.pmc] smu=? err={}", e.name()),
             }
         }
 
-        let mut a = Self { pmc, page, lps0, pmf_dev: None, pmf_mailbox: None, apmf: pmf::Interface::default(), table: None,
-            profile: Profile::Balanced, on_ac: None, tell_at_start: false, entry_fch: None };
-        let pmf_dev = all.iter().find(|p| has_id(aml, p, &pmf::IDS)).cloned();
+        let mut a = Self { s0ix, page, lps0, pmf_dev: None, pmf_mailbox: None, apmf: pmf::Interface::default(), table: None,
+            profile: Profile::Balanced, on_ac: None, tell_at_start: false };
         match (pmf_dev, pmf_mailbox) {
             (Some(dev), Some(l)) => {
                 a.apmf = apmf(aml, &dev, pmf::FN_VERIFY_INTERFACE, None).and_then(|b| pmf::Interface::parse(&b)).unwrap_or_default();
@@ -247,14 +260,55 @@ impl Amd {
             if self.source() == pmf::Source::Ac { "ac" } else { "battery" }, why, told.map_or(-1, |t| t as i8), smu);
     }
 
+    pub fn s0ix_active(&self) -> bool { self.s0ix.is_some() && self.page.is_some() }
+
+    pub fn is_strix_halo(&self) -> bool { self.s0ix.as_ref().map_or(false, |c| c.config.is_strix_halo) }
+
     /// Suspend to idle, both directions: the LPS0 `_DSM`s and the PMC steps in Linux's
-    /// order (`sex_amd_pm::lps0::plan`). Returns the device and what ran, for the sleep log.
+    /// order (`sex_amd_pm::lps0::plan`), driven via `AmdS0ixController` when active.
     pub fn sleep(&mut self, aml: &Aml, enter: bool) -> (Option<AmlName>, String) {
         let Some((dev, masks)) = self.lps0.clone() else { return (None, String::new()) };
         let mut ran = String::new();
-        let mut pmc_ran = Vec::new();
-        let r = lps0::run(enter, &masks, |u, f| crate::laptop::dsm(aml, &dev, u.bytes(), lps0::REVISION, f as u64).is_some(),
-            |s| { let ok = self.pmc_step(s); pmc_ran.push((s, ok)); ok });
+        let dsm = |u: lps0::Uuid, f: u8| crate::laptop::dsm(aml, &dev, u.bytes(), lps0::REVISION, f as u64).is_some();
+
+        let r = match (self.s0ix.as_mut(), self.page) {
+            (Some(ctrl), Some(mut page)) if enter => {
+                let entry_fch = fch_u64(pmc::FCH_ENTRY_LO, pmc::FCH_ENTRY_HI);
+                let out = ctrl.prepare_entry(&mut page, &mut Root, &mut Mem, entry_fch, dsm);
+                if let Some(r) = out.prepared {
+                    serial_println!("[sexacpi.amd.pmc.prepare] logging={} table={:#x} active_ips={:#x} hint={} stb={}",
+                        r.logging.map_or_else(|e| e.name(), |_| "ok"), ctrl.pmc.table.unwrap_or(0), ctrl.pmc.active_ips,
+                        r.hint.map_or_else(|e| e.name(), |_| "ok"), r.stb as u8);
+                }
+                serial_println!("[acpi.amd.s0ix] phase={} attempted={} succeeded={}",
+                    out.phase.name(), ctrl.telemetry.entries_attempted, ctrl.telemetry.entries_succeeded);
+                out.ran
+            }
+            (Some(ctrl), Some(mut page)) => {
+                let entry = fch_u64(pmc::FCH_ENTRY_LO, pmc::FCH_ENTRY_HI);
+                let exit = fch_u64(pmc::FCH_EXIT_LO, pmc::FCH_EXIT_HI);
+                let out = ctrl.complete_exit(&mut page, &mut Root, &mut Mem, entry.zip(exit), dsm);
+                if let Some(c) = out.checked {
+                    let mut names = String::new();
+                    if let Ok(m) = c.idle_mask { for n in pmc::ip_names(&ctrl.pmc.info, m) { names.push_str(n); names.push(','); } }
+                    serial_println!("[sexacpi.amd.pmc.check] idle_mask={} idle={} stb={}",
+                        c.idle_mask.map_or_else(|e| String::from(e.name()), |m| alloc::format!("{m:#x}")), names.trim_end_matches(','), c.stb as u8);
+                }
+                if let Some(r) = out.restored {
+                    serial_println!("[sexacpi.amd.pmc.restore] hint={} dump={} stb={} s0i3={} hw_sleep_us={} table={} fch_new_entry={} fch_residency_us={}",
+                        r.hint.map_or_else(|e| e.name(), |_| "ok"), r.dump.map_or_else(|e| e.name(), |_| "ok"), r.stb as u8,
+                        r.deepest.map_or(-1, |m| m.last_entry_ok as i8), r.deepest.map_or(-1, |m| m.hw_sleep_us() as i64),
+                        r.deepest.map_or_else(|e| e.name(), |_| "ok"), out.fch_residency_us.is_some() as u8,
+                        out.fch_residency_us.map_or(-1, |v| v as i64));
+                }
+                serial_println!("[acpi.amd.s0ix] phase={} exits={} s0i3_confirmed={} hw_sleep_us={}",
+                    out.phase.name(), ctrl.telemetry.exits_completed, ctrl.telemetry.s0i3_confirmed_count,
+                    ctrl.telemetry.last_hw_sleep_us.map_or(-1, |v| v as i64));
+                out.ran
+            }
+            _ => lps0::run(enter, &masks, dsm, |_| false),
+        };
+
         for (s, ok) in r.iter() {
             match s {
                 Step::Dsm(u, f) if ok => ran.push_str(&alloc::format!("{}:{f} ", u.name())),
@@ -265,45 +319,8 @@ impl Amd {
                 _ => {}
             }
         }
-        if self.pmc.is_none() { ran.push_str("pmc=off "); }
+        if !self.s0ix_active() { ran.push_str("pmc=off "); }
         (Some(dev), ran)
-    }
-
-    fn pmc_step(&mut self, s: Step) -> bool {
-        let (Some(p), Some(mut page)) = (self.pmc.as_mut(), self.page) else { return false };
-        match s {
-            Step::Prepare => {
-                self.entry_fch = fch_u64(pmc::FCH_ENTRY_LO, pmc::FCH_ENTRY_HI);
-                let r = p.prepare(&mut page, &mut Root, &mut Mem);
-                serial_println!("[sexacpi.amd.pmc.prepare] logging={} table={:#x} active_ips={:#x} hint={} stb={}",
-                    r.logging.map_or_else(|e| e.name(), |_| "ok"), p.table.unwrap_or(0), p.active_ips,
-                    r.hint.map_or_else(|e| e.name(), |_| "ok"), r.stb as u8);
-                r.hint.is_ok()
-            }
-            Step::Check => {
-                let c = p.check(&mut page, &mut Root);
-                let mut names = String::new();
-                if let Ok(m) = c.idle_mask { for n in pmc::ip_names(&p.info, m) { names.push_str(n); names.push(','); } }
-                serial_println!("[sexacpi.amd.pmc.check] idle_mask={} idle={} stb={}",
-                    c.idle_mask.map_or_else(|e| String::from(e.name()), |m| alloc::format!("{m:#x}")), names.trim_end_matches(','), c.stb as u8);
-                c.idle_mask.is_ok()
-            }
-            Step::Restore => {
-                let r = p.restore(&mut page, &mut Root, &mut Mem);
-                let entry = fch_u64(pmc::FCH_ENTRY_LO, pmc::FCH_ENTRY_HI);
-                let exit = fch_u64(pmc::FCH_EXIT_LO, pmc::FCH_EXIT_HI);
-                // The FCH counters are Linux's debugfs `s0ix_stats`; a new entry stamp means
-                // the SoC went down during this sleep.
-                let new_entry = matches!((self.entry_fch, entry), (Some(a), Some(b)) if b != a);
-                serial_println!("[sexacpi.amd.pmc.restore] hint={} dump={} stb={} s0i3={} hw_sleep_us={} table={} fch_new_entry={} fch_residency_us={}",
-                    r.hint.map_or_else(|e| e.name(), |_| "ok"), r.dump.map_or_else(|e| e.name(), |_| "ok"), r.stb as u8,
-                    r.deepest.map_or(-1, |m| m.last_entry_ok as i8), r.deepest.map_or(-1, |m| m.hw_sleep_us() as i64),
-                    r.deepest.map_or_else(|e| e.name(), |_| "ok"), new_entry as u8,
-                    match (entry, exit) { (Some(a), Some(b)) if new_entry => pmc::residency_us(a, b) as i64, _ => -1 });
-                r.hint.is_ok()
-            }
-            Step::Dsm(..) => false,
-        }
     }
 }
 

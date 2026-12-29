@@ -201,6 +201,11 @@ pub trait Volume {
     fn stat(&mut self, disk: &mut dyn Disk, path: &[u8]) -> Result<Stat>;
     fn list(&mut self, disk: &mut dyn Disk, path: &[u8]) -> Result<Vec<Entry>>;
     fn read(&mut self, disk: &mut dyn Disk, path: &[u8], offset: u64, buf: &mut [u8]) -> Result<usize>;
+    /// Where a file's bytes from `offset` on lie on the disk, for a drive that writes them
+    /// straight into a program: (disk byte, bytes) runs, one after another, at most `len`
+    /// bytes in all. They end early where the disk doesn't hold the bytes as they are (a
+    /// hole, a compressed or inline piece) and at the end of the file.
+    fn extents(&mut self, _disk: &mut dyn Disk, _path: &[u8], _offset: u64, _len: u64) -> Result<Vec<(u64, u64)>> { Err(Error::Unsupported) }
     fn write(&mut self, _disk: &mut dyn Disk, _path: &[u8], _offset: u64, _data: &[u8]) -> Result<usize> { Err(Error::ReadOnly) }
     fn create(&mut self, _disk: &mut dyn Disk, _path: &[u8]) -> Result<()> { Err(Error::ReadOnly) }
     fn mkdir(&mut self, _disk: &mut dyn Disk, _path: &[u8]) -> Result<()> { Err(Error::ReadOnly) }

@@ -61,99 +61,72 @@ pub const SCANOUT_FLAG_HAS_DAMAGE: u16 = 1 << 2;
 pub const DEFAULT_COW_UNDO_BYTES: usize = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
-// Hashing & IEEE 802.3 CRC-32 (pure integer, #![no_std] safe)
+// Hashing & IEEE 802.3 CRC-32 (`crc32fast`, #![no_std] & #![forbid(unsafe_code)])
 // ---------------------------------------------------------------------------
-
-const CRC32_POLY: u32 = 0xEDB8_8320;
-
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0usize;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ CRC32_POLY;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
 
 /// Computes IEEE 802.3 CRC-32 over a byte slice.
 #[inline]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let idx = ((crc ^ (bytes[i] as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        i += 1;
+    crc32fast::hash(bytes)
+}
+
+#[inline]
+fn crc32_update_pixels_le(hasher: &mut crc32fast::Hasher, pixels: &[u32]) {
+    if pixels.is_empty() {
+        return;
     }
-    !crc
+    if pixels.len() <= 64 {
+        let mut buf = [0u8; 64 * 4];
+        let bytes_len = pixels.len() * 4;
+        for (dst, &p) in buf[..bytes_len].chunks_exact_mut(4).zip(pixels.iter()) {
+            dst.copy_from_slice(&p.to_le_bytes());
+        }
+        hasher.update(&buf[..bytes_len]);
+        return;
+    }
+    const CHUNK_U32: usize = 512; // 2 KiB >= 3*SHORT (1536 B) to engage crc32fast's 3-way arm64 crc32d loop
+    let mut buf = [0u8; CHUNK_U32 * 4];
+    let mut chunks = pixels.chunks_exact(CHUNK_U32);
+    for chunk in &mut chunks {
+        for (dst, &p) in buf.chunks_exact_mut(4).zip(chunk.iter()) {
+            dst.copy_from_slice(&p.to_le_bytes());
+        }
+        hasher.update(&buf);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let rem_bytes = rem.len() * 4;
+        for (dst, &p) in buf[..rem_bytes].chunks_exact_mut(4).zip(rem.iter()) {
+            dst.copy_from_slice(&p.to_le_bytes());
+        }
+        hasher.update(&buf[..rem_bytes]);
+    }
 }
 
 /// Computes IEEE 802.3 CRC-32 over a `u32` pixel slice in little-endian byte order.
+#[inline]
 pub fn crc32_pixels_le(pixels: &[u32]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &p in pixels {
-        for b in p.to_le_bytes() {
-            let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        }
-    }
-    !crc
+    let mut hasher = crc32fast::Hasher::new();
+    crc32_update_pixels_le(&mut hasher, pixels);
+    hasher.finalize()
 }
 
 /// Computes 64-bit FNV-1a hash over a `u32` pixel slice (for fast CoW dirty/save deduplication).
+#[inline]
 pub fn fnv1a_64_pixels(pixels: &[u32]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_64_update_pixels(0xcbf2_9ce4_8422_2325, pixels)
+}
+
+#[inline]
+fn fnv1a_64_update_pixels(mut hash: u64, pixels: &[u32]) -> u64 {
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
     for &p in pixels {
-        for b in p.to_le_bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
+        hash = (hash ^ ((p & 0xFF) as u64)).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ (((p >> 8) & 0xFF) as u64)).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ (((p >> 16) & 0xFF) as u64)).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ ((p >> 24) as u64)).wrapping_mul(FNV_PRIME);
     }
     hash
-}
-
-#[inline]
-fn crc32_update_u16(mut crc: u32, v: u16) -> u32 {
-    for b in v.to_le_bytes() {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    crc
-}
-
-#[inline]
-fn crc32_update_u32(mut crc: u32, v: u32) -> u32 {
-    for b in v.to_le_bytes() {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    crc
-}
-
-#[inline]
-fn crc32_update_u64(mut crc: u32, v: u64) -> u32 {
-    for b in v.to_le_bytes() {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    crc
-}
-
-#[inline]
-fn crc32_update_u8(crc: u32, v: u8) -> u32 {
-    let idx = ((crc ^ (v as u32)) & 0xFF) as usize;
-    (crc >> 8) ^ CRC32_TABLE[idx]
 }
 
 // ---------------------------------------------------------------------------
@@ -439,24 +412,24 @@ pub struct ScanoutHeader {
 impl ScanoutHeader {
     /// Computes the IEEE 802.3 CRC-32 over all header fields except `header_crc32` itself.
     pub fn compute_crc32(&self) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        crc = crc32_update_u32(crc, self.magic);
-        crc = crc32_update_u32(crc, self.version);
-        crc = crc32_update_u32(crc, self.owner_pd);
-        crc = crc32_update_u8(crc, self.pku_key);
-        crc = crc32_update_u8(crc, self.pixel_format);
-        crc = crc32_update_u16(crc, self.flags);
-        crc = crc32_update_u64(crc, self.epoch);
-        crc = crc32_update_u64(crc, self.generation);
-        crc = crc32_update_u32(crc, self.width);
-        crc = crc32_update_u32(crc, self.height);
-        crc = crc32_update_u16(crc, self.tile_dim);
-        crc = crc32_update_u16(crc, self.tiles_x);
-        crc = crc32_update_u16(crc, self.tiles_y);
-        crc = crc32_update_u16(crc, self.dirty_tile_count);
-        crc = crc32_update_u32(crc, self.reader_pkru_mask);
-        crc = crc32_update_u64(crc, self.descriptors_vaddr);
-        !crc
+        let mut buf = [0u8; 60];
+        buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.version.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.owner_pd.to_le_bytes());
+        buf[12] = self.pku_key;
+        buf[13] = self.pixel_format;
+        buf[14..16].copy_from_slice(&self.flags.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.epoch.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.generation.to_le_bytes());
+        buf[32..36].copy_from_slice(&self.width.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.height.to_le_bytes());
+        buf[40..42].copy_from_slice(&self.tile_dim.to_le_bytes());
+        buf[42..44].copy_from_slice(&self.tiles_x.to_le_bytes());
+        buf[44..46].copy_from_slice(&self.tiles_y.to_le_bytes());
+        buf[46..48].copy_from_slice(&self.dirty_tile_count.to_le_bytes());
+        buf[48..52].copy_from_slice(&self.reader_pkru_mask.to_le_bytes());
+        buf[52..60].copy_from_slice(&self.descriptors_vaddr.to_le_bytes());
+        crc32fast::hash(&buf)
     }
 }
 
@@ -1349,6 +1322,14 @@ impl CanvasTileArena {
 
         let pku_key = MIN_PKU_KEY;
         let opaque = (fill_color >> 24) == 0xFF;
+        let shared_vaddr = shared_tile.vaddr();
+        let mut flags = TILE_FLAG_COW_SHARED;
+        if opaque {
+            flags |= TILE_FLAG_OPAQUE;
+        }
+        // All tiles share `shared_tile`, so at most 4 (tw, th) shapes exist across the canvas.
+        let mut shape_cache: [(u16, u16, u32, u64); 4] = [(0, 0, 0, 0); 4];
+        let mut shape_cache_len = 0usize;
 
         for ty in 0..tiles_y {
             let py = ty * TILE_DIM;
@@ -1357,14 +1338,19 @@ impl CanvasTileArena {
                 let idx = ty * tiles_x + tx;
                 let px = tx * TILE_DIM;
                 let tw = (width - px).min(TILE_DIM) as u16;
-                let tile_ref = &tiles[idx];
-                let crc32 = compute_valid_tile_crc32(tile_ref.pixels(), tw as usize, th as usize);
-                let content_hash =
-                    compute_valid_tile_hash(tile_ref.pixels(), tw as usize, th as usize);
-                let mut flags = TILE_FLAG_COW_SHARED;
-                if opaque {
-                    flags |= TILE_FLAG_OPAQUE;
-                }
+                let (crc32, content_hash) = if let Some(&(_, _, c, h)) =
+                    shape_cache[..shape_cache_len]
+                        .iter()
+                        .find(|&&(cw, ch, _, _)| cw == tw && ch == th)
+                {
+                    (c, h)
+                } else {
+                    let c = compute_valid_tile_crc32(shared_tile.pixels(), tw as usize, th as usize);
+                    let h = compute_valid_tile_hash(shared_tile.pixels(), tw as usize, th as usize);
+                    shape_cache[shape_cache_len] = (tw, th, c, h);
+                    shape_cache_len += 1;
+                    (c, h)
+                };
                 descriptors.push(TileDescriptor {
                     tile_index: idx as u32,
                     tile_x: tx as u16,
@@ -1376,7 +1362,7 @@ impl CanvasTileArena {
                     stride_pixels: TILE_DIM as u32,
                     generation: 1,
                     content_hash,
-                    pixel_vaddr: tile_ref.vaddr(),
+                    pixel_vaddr: shared_vaddr,
                     crc32,
                     pku_key,
                     flags,
@@ -1492,14 +1478,25 @@ impl CanvasTileArena {
     /// Returns the number of distinct `TileData` allocations currently backing the grid
     /// (demonstrating CoW memory sharing when `< tile_count()`).
     pub fn unique_tile_allocations(&self) -> usize {
-        let mut seen: Vec<u64> = Vec::with_capacity(self.tiles.len());
-        for t in &self.tiles {
-            let addr = t.vaddr();
-            if !seen.contains(&addr) {
-                seen.push(addr);
-            }
+        let Some(first) = self.tiles.first() else {
+            return 0;
+        };
+        let first_addr = first.pixels.as_ptr() as usize;
+        if self
+            .tiles
+            .iter()
+            .all(|t| (t.pixels.as_ptr() as usize) == first_addr)
+        {
+            return 1;
         }
-        seen.len()
+        let mut addrs: Vec<usize> = self
+            .tiles
+            .iter()
+            .map(|t| t.pixels.as_ptr() as usize)
+            .collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        addrs.len()
     }
 
     /// Marks pixel-space `rect` dirty in the bitmask.
@@ -1951,15 +1948,7 @@ impl CanvasTileArena {
         for (idx, desc) in self.descriptors.iter().enumerate() {
             let cur = &self.tiles[idx];
             let prev = &self.saved_tiles[idx];
-            if Arc::ptr_eq(cur, prev) {
-                continue;
-            }
-            let prev_hash = compute_valid_tile_hash(
-                prev.pixels(),
-                desc.width as usize,
-                desc.height as usize,
-            );
-            if prev_hash == desc.content_hash && cur.pixels() == prev.pixels() {
+            if Arc::ptr_eq(cur, prev) || cur.pixels() == prev.pixels() {
                 continue;
             }
             entries.push(TileSaveEntry {
@@ -2100,46 +2089,42 @@ impl CanvasTileArena {
 // ---------------------------------------------------------------------------
 
 fn compute_valid_tile_crc32(pixels: &[u32], width: usize, height: usize) -> u32 {
-    if width == TILE_DIM && height == TILE_DIM {
-        return crc32_pixels_le(&pixels[..TILE_PIXELS]);
+    if width == TILE_DIM && height * TILE_DIM <= pixels.len() {
+        return crc32_pixels_le(&pixels[..height * TILE_DIM]);
     }
-    let mut crc = 0xFFFF_FFFFu32;
+    let mut hasher = crc32fast::Hasher::new();
     for ly in 0..height {
         let row_start = ly * TILE_DIM;
-        for lx in 0..width {
-            crc = crc32_update_u32(crc, pixels[row_start + lx]);
-        }
+        crc32_update_pixels_le(&mut hasher, &pixels[row_start..row_start + width]);
     }
-    !crc
+    hasher.finalize()
 }
 
 fn compute_valid_tile_hash(pixels: &[u32], width: usize, height: usize) -> u64 {
-    if width == TILE_DIM && height == TILE_DIM {
-        return fnv1a_64_pixels(&pixels[..TILE_PIXELS]);
+    if width == TILE_DIM && height * TILE_DIM <= pixels.len() {
+        return fnv1a_64_pixels(&pixels[..height * TILE_DIM]);
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for ly in 0..height {
         let row_start = ly * TILE_DIM;
-        for lx in 0..width {
-            for b in pixels[row_start + lx].to_le_bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
+        hash = fnv1a_64_update_pixels(hash, &pixels[row_start..row_start + width]);
     }
     hash
 }
 
 fn is_tile_opaque(pixels: &[u32], width: usize, height: usize) -> bool {
-    if width == TILE_DIM && height == TILE_DIM {
-        return pixels[..TILE_PIXELS].iter().all(|&p| (p >> 24) == 0xFF);
+    if width == TILE_DIM && height * TILE_DIM <= pixels.len() {
+        return pixels[..height * TILE_DIM]
+            .iter()
+            .all(|&p| (p >> 24) == 0xFF);
     }
     for ly in 0..height {
         let row_start = ly * TILE_DIM;
-        for lx in 0..width {
-            if (pixels[row_start + lx] >> 24) != 0xFF {
-                return false;
-            }
+        if !pixels[row_start..row_start + width]
+            .iter()
+            .all(|&p| (p >> 24) == 0xFF)
+        {
+            return false;
         }
     }
     true

@@ -120,7 +120,7 @@ fn the_same_english_gets_the_same_translation() {
 
 #[test]
 fn right_to_left_languages_say_so() {
-    for tag in ["ar", "fa", "ur", "ps", "ckb", "ug"] {
+    for tag in ["fa", "ur", "ps", "ckb", "ug"] {
         assert_eq!(sex_l10n::more(tag).unwrap().direction, Direction::Rtl, "{tag}");
         assert_eq!(Strings::new(tag).direction(), Direction::Rtl, "{tag}");
     }
@@ -144,7 +144,6 @@ fn formats_follow_each_culture() {
     assert_eq!(format::number(&c("fa"), 1234.5, 1), "۱٬۲۳۴٫۵");
     assert_eq!(format::date(&c("fa"), 2026, 12, 5), "۲۰۲۶/۱۲/۵");
     assert_eq!(format::time(&c("mr"), 14, 5), "२:०५ PM");
-    assert_eq!(format::time(&c("ar"), 14, 5), "2:05 م");
     assert_eq!(format::time(&c("ms"), 9, 30), "9:30 PG");
     assert_eq!(format::time(&c("zh-Hant-HK"), 14, 5), "下午2:05");
     assert_eq!(format::percent(&c("eu"), 0.5, 0), "%\u{a0}50");

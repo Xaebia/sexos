@@ -10,8 +10,11 @@
 extern crate alloc;
 
 pub mod gfx1151;
+pub mod graphics;
 pub mod imma;
+mod inline;
 pub mod lower;
+mod rays;
 pub mod rdna35;
 pub mod samples;
 pub mod sched;
@@ -20,7 +23,8 @@ pub mod spirv;
 pub mod tensor;
 
 pub use gfx1151::RadeonKernel;
-pub use lower::{compile, compile_with, ImageKind, ImagePair, ImageSlot, Kernel, Options};
+pub use lower::{compile, compile_graphics, compile_pair, compile_with, ImageKind, ImagePair, ImageSlot, Kernel, Options, Tuning};
+pub use graphics::Stage;
 pub use rdna35::compile_gfx1151;
 
 /// Satin's root constant buffer (bound as c[0x0]) as compiled shaders read it.

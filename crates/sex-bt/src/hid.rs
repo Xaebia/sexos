@@ -18,6 +18,8 @@ pub enum Input {
     Keys { modifiers: u8, keys: [u8; 6] },
     /// Buttons (bit 0 left, 1 right, 2 middle), relative motion and wheel.
     Pointer { buttons: u8, dx: i16, dy: i16, wheel: i8 },
+    /// Raw Bluetooth HID gamepad report (with leading report ID byte when present).
+    Gamepad { len: u8, data: [u8; 64] },
 }
 
 impl Input {
@@ -76,14 +78,27 @@ pub struct Layout {
     pub x: Field,
     pub y: Field,
     pub wheel: Field,
+    /// True when this report ID belongs to a Joystick (0x04) or Gamepad (0x05) collection.
+    pub gamepad: bool,
 }
 
 impl Layout {
-    pub fn keyboard(&self) -> bool { self.keys.present() || self.modifiers.present() }
-    pub fn pointer(&self) -> bool { self.x.present() && self.y.present() }
+    pub fn keyboard(&self) -> bool { !self.gamepad && (self.keys.present() || self.modifiers.present()) }
+    pub fn pointer(&self) -> bool { !self.gamepad && self.x.present() && self.y.present() }
 
     /// Decode one report body (without its id byte).
     pub fn decode(&self, r: &[u8]) -> Option<Input> {
+        if self.gamepad {
+            let mut data = [0u8; 64];
+            let mut at = 0usize;
+            if self.id != 0 {
+                data[0] = self.id;
+                at = 1;
+            }
+            let take = r.len().min(64 - at);
+            data[at..at + take].copy_from_slice(&r[..take]);
+            return Some(Input::Gamepad { len: (at + take) as u8, data });
+        }
         if self.keyboard() {
             let modifiers = self.modifiers.read(r).unwrap_or(0) as u8;
             let mut keys = [0u8; 6];
@@ -125,6 +140,7 @@ impl ReportMap {
         let (mut umin, mut umax) = (None::<u32>, None::<u32>);
         let mut offsets = [0u16; 256];
         let mut out: Vec<Layout> = Vec::new();
+        let mut in_gamepad = false;
         let mut i = 0;
         while i < desc.len() {
             let prefix = desc[i];
@@ -148,6 +164,11 @@ impl ReportMap {
                 (2, 0) => usages.push(usage(raw)),
                 (2, 1) => umin = Some(usage(raw)),
                 (2, 2) => umax = Some(usage(raw)),
+                (0, 10) => {
+                    if raw == 0x01 {
+                        in_gamepad = usages.iter().any(|&u| u == 0x0001_0004 || u == 0x0001_0005);
+                    }
+                }
                 (0, 8) => { // Input
                     let (constant, variable, relative) = (raw & 1 != 0, raw & 2 != 0, raw & 4 != 0);
                     let base = offsets[g.id as usize];
@@ -156,6 +177,12 @@ impl ReportMap {
                         None => { out.push(Layout { id: g.id, ..Layout::default() }); out.len() - 1 }
                     };
                     let l = &mut out[at];
+                    // Rule 9 note: HOGP LE Report Maps declaring Generic Desktop (0x01)
+                    // Joystick (0x04) or Game Pad (0x05) collections preserve raw report payloads
+                    // (capped at 64 bytes) for `sex-sdl`'s controller/descriptor decoder.
+                    if in_gamepad && !constant {
+                        l.gamepad = true;
+                    }
                     let field = |n: u32| Field { bit: base.saturating_add((n * g.size).min(u16::MAX as u32) as u16), size: g.size as u8, signed: g.min < 0 };
                     let usage_of = |n: u32| match (umin, umax) {
                         (Some(a), Some(b)) => a.checked_add(n).filter(|u| *u <= b),
@@ -188,12 +215,128 @@ impl ReportMap {
             }
             if prefix >> 2 & 3 == 0 { usages.clear(); umin = None; umax = None; }
         }
-        out.retain(|l| l.keyboard() || l.pointer());
+        out.retain(|l| l.keyboard() || l.pointer() || l.gamepad);
         ReportMap { layouts: out }
     }
 
     /// Decode a report: `id` is its report id (0 when the map has none), `body` the bytes after it.
     pub fn decode(&self, id: u8, body: &[u8]) -> Option<Input> {
         self.layouts.iter().find(|l| l.id == id).and_then(|l| l.decode(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real Sony DualSense Bluetooth HID Report Descriptor (Usage Page 0x01, Usage 0x05
+    /// Game Pad, Report ID 0x01 short + Report ID 0x31 full 78-byte BT report).
+    const DUALSENSE_BT_REPORT_MAP: &[u8] = &[
+        0x05, 0x01,       // Usage Page (Generic Desktop)
+        0x09, 0x05,       // Usage (Game Pad)
+        0xA1, 0x01,       // Collection (Application)
+        0x85, 0x31,       //   Report ID (0x31)
+        0x09, 0x30,       //   Usage (X)
+        0x09, 0x31,       //   Usage (Y)
+        0x09, 0x32,       //   Usage (Z)
+        0x09, 0x35,       //   Usage (Rz)
+        0x15, 0x00,       //   Logical Min (0)
+        0x26, 0xFF, 0x00, //   Logical Max (255)
+        0x75, 0x08,       //   Report Size (8)
+        0x95, 0x04,       //   Report Count (4)
+        0x81, 0x02,       //   Input (Data,Var,Abs)
+        0x05, 0x09,       //   Usage Page (Button)
+        0x19, 0x01,       //   Usage Min (1)
+        0x29, 0x10,       //   Usage Max (16)
+        0x15, 0x00,       //   Logical Min (0)
+        0x25, 0x01,       //   Logical Max (1)
+        0x75, 0x01,       //   Report Size (1)
+        0x95, 0x10,       //   Report Count (16)
+        0x81, 0x02,       //   Input (Data,Var,Abs)
+        0xC0,             // End Collection
+    ];
+
+    /// Real Xbox Series X|S BLE HOGP HID Report Descriptor (Usage Page 0x01, Usage 0x05
+    /// Game Pad, Report ID 0x01: 16-bit X/Y/Z/Rz sticks, 10-bit LT/RT triggers, 15 buttons).
+    const XBOX_SERIES_BLE_REPORT_MAP: &[u8] = &[
+        0x05, 0x01,       // Usage Page (Generic Desktop)
+        0x09, 0x05,       // Usage (Game Pad)
+        0xA1, 0x01,       // Collection (Application)
+        0x85, 0x01,       //   Report ID (0x01)
+        0x09, 0x30,       //   Usage (X)
+        0x09, 0x31,       //   Usage (Y)
+        0x09, 0x32,       //   Usage (Z)
+        0x09, 0x35,       //   Usage (Rz)
+        0x15, 0x00,       //   Logical Min (0)
+        0x27, 0xFF, 0xFF, 0x00, 0x00, // Logical Max (65535)
+        0x75, 0x10,       //   Report Size (16)
+        0x95, 0x04,       //   Report Count (4)
+        0x81, 0x02,       //   Input (Data,Var,Abs)
+        0x05, 0x02,       //   Usage Page (Simulation Controls)
+        0x09, 0xC5,       //   Usage (Brake / LT)
+        0x09, 0xC4,       //   Usage (Accelerator / RT)
+        0x15, 0x00,       //   Logical Min (0)
+        0x26, 0xFF, 0x03, //   Logical Max (1023)
+        0x75, 0x0A,       //   Report Size (10)
+        0x95, 0x02,       //   Report Count (2)
+        0x81, 0x02,       //   Input (Data,Var,Abs)
+        0x75, 0x04,       //   Padding
+        0x95, 0x01,
+        0x81, 0x03,
+        0x05, 0x09,       //   Usage Page (Button)
+        0x19, 0x01,
+        0x29, 0x0F,
+        0x75, 0x01,
+        0x95, 0x0F,
+        0x81, 0x02,
+        0xC0,
+    ];
+
+    #[test]
+    fn replay_dualsense_and_xbox_series_bt_descriptors_and_reports() {
+        let ds_map = ReportMap::parse(DUALSENSE_BT_REPORT_MAP);
+        assert_eq!(ds_map.layouts.len(), 1);
+        assert!(ds_map.layouts[0].gamepad);
+        assert!(!ds_map.layouts[0].keyboard());
+        assert!(!ds_map.layouts[0].pointer());
+
+        // Real DualSense BT 0x31 body (77 bytes after report ID): Cross pressed, LX=0xC0.
+        let mut ds_body = [0u8; 77];
+        ds_body[0] = 0x00;
+        ds_body[1] = 0xC0;
+        ds_body[2] = 0x80;
+        ds_body[3] = 0x80;
+        ds_body[4] = 0x80;
+        ds_body[8] = 0x20;
+        match ds_map.decode(0x31, &ds_body) {
+            Some(Input::Gamepad { len, data }) => {
+                assert_eq!(len, 64);
+                assert_eq!(data[0], 0x31);
+                assert_eq!(data[2], 0xC0);
+                assert_eq!(data[9], 0x20);
+            }
+            other => panic!("expected DualSense Input::Gamepad, got {other:?}"),
+        }
+
+        let xb_map = ReportMap::parse(XBOX_SERIES_BLE_REPORT_MAP);
+        assert_eq!(xb_map.layouts.len(), 1);
+        assert!(xb_map.layouts[0].gamepad);
+        assert!(!xb_map.layouts[0].keyboard());
+        assert!(!xb_map.layouts[0].pointer());
+
+        // Real Xbox Series BLE 0x01 report body (16 bytes after report ID): centered sticks, A pressed.
+        let xb_body: [u8; 16] = [
+            0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80,
+            0xFF, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        ];
+        match xb_map.decode(0x01, &xb_body) {
+            Some(Input::Gamepad { len, data }) => {
+                assert_eq!(len, 17);
+                assert_eq!(data[0], 0x01);
+                assert_eq!(data[9], 0xFF);
+                assert_eq!(data[14], 0x01);
+            }
+            other => panic!("expected Xbox Series Input::Gamepad, got {other:?}"),
+        }
     }
 }

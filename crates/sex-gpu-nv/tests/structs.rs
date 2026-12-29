@@ -100,15 +100,17 @@ fn rpc_payloads() {
     rpc::system_info(&mut s, &rpc::SystemInfo { bar0: 0xa000_0000, bar1: 0x40_0000_0000, bar_inst: 0x42_0000_0000, bus: 1, devfn: 0, boot_console: None, max_user_va: 0x7fff_ffff_f000 });
     // GspSystemInfo offsets: phys @0/8/16, BDF @24, maxUserVa @56, mirror @64/68, size 664
     assert_eq!((r64(&s, 0), r64(&s, 8), r64(&s, 16), r64(&s, 24), r64(&s, 56), r32(&s, 64), r32(&s, 68)), (0xa000_0000, 0x40_0000_0000, 0x42_0000_0000, 0x100, 0x7fff_ffff_f000, 0x88000, 0x1000));
+    // hypervisorType @604: 4 = none known; 0 would name Xen (x17 trace of NVIDIA's driver)
+    assert_eq!(r32(&s, 604), 4);
     let mut reg = [0u8; 512];
     let n = rpc::registry(&mut reg, rpc::DEFAULT_REGISTRY).unwrap();
     // PACKED_REGISTRY_TABLE {size, numEntries} + 16-byte entries {nameOffset, type@4, data@8, length@12} + names
-    let names = "RMSecBusResetEnable\0RMForcePcieConfigSave\0RMDevidCheckIgnore\0";
-    assert_eq!(n, 8 + 3 * 16 + names.len());
-    assert_eq!((r32(&reg, 0) as usize, r32(&reg, 4)), (n, 3));
-    assert_eq!((r32(&reg, 8), reg[12], r32(&reg, 16), r32(&reg, 20)), (56, 1, 1, 4));
-    assert_eq!(&reg[56..n], names.as_bytes());
-    assert_eq!(r32(&reg, 8 + 16) as usize, 56 + "RMSecBusResetEnable\0".len());
+    let names = "RMSecBusResetEnable\0RMForcePcieConfigSave\0OpenRmEnableUnsupportedGpus\0RmLogonRC\0";
+    assert_eq!(n, 8 + 4 * 16 + names.len());
+    assert_eq!((r32(&reg, 0) as usize, r32(&reg, 4)), (n, 4));
+    assert_eq!((r32(&reg, 8), reg[12], r32(&reg, 16), r32(&reg, 20)), (72, 1, 1, 4));
+    assert_eq!(&reg[72..n], names.as_bytes());
+    assert_eq!(r32(&reg, 8 + 16) as usize, 72 + "RMSecBusResetEnable\0".len());
 }
 
 #[test]

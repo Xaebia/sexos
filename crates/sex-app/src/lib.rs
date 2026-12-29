@@ -15,6 +15,7 @@ pub mod autofill;
 pub mod settings;
 pub mod fonts;
 pub mod keychain;
+pub mod permissions;
 pub mod text_field;
 pub mod doc;
 pub mod gpu_present;
@@ -378,6 +379,26 @@ impl Window {
     /// The width and height of the window's pixel area, as Shell last reported it
     /// (see [`Event::Resize`]). Pixels shown beyond it are cut off.
     pub fn size(&self) -> (usize, usize) { self.size }
+    /// Query the active display panel's real mode refresh rate in Hz from `sexdisplay`
+    /// (e.g. `360` on x17, `240`, `144`, or `60`), never assuming a fixed 60 Hz.
+    pub fn panel_refresh_hz(&self) -> u32 {
+        if let Ok(word) = pdx_call_checked(
+            SLOT_DISPLAY,
+            sex_pdx::gpu_direct::OP_SWAPCHAIN_QUERY_CAPS,
+            self.surface,
+            0,
+            0,
+        ) {
+            // Error codes set bit 63; valid packed caps pack max_refresh_hz in [63:48].
+            if (word & (1u64 << 63)) == 0 {
+                let hz = ((word >> 48) & 0xffff) as u32;
+                if (30..=u32::from(sex_pdx::gpu_direct::MAX_REFRESH_HZ)).contains(&hz) {
+                    return hz;
+                }
+            }
+        }
+        60
+    }
     /// Asks Shell for keys it otherwise keeps (`sex_pdx::app_key::DESKTOP_KEYS`: Tab,
     /// backtick, F1-F10, F12, Scroll Lock, Insert; F11 stays Shell's) and/or numpad marks
     /// (`KEYPAD`: [`Key::keypad`]). Lasts for this run; ask again to change it.
@@ -562,7 +583,19 @@ impl Window {
         if m.type_id == sex_pdx::program_tray::OP_TRAY_EVENT { tray::receive(m); return None; }
         // Voyeur's questions wait for `search::asked` and `search::activated`.
         if sex_pdx::search::shell_opcode(m.type_id) { search::receive(m); return None; }
+        // Collar FileChooser Portal messages for Loom (`OP_FILE_CHOOSER*`).
+        if matches!(
+            m.type_id,
+            sex_pdx::file_chooser::OP_FILE_CHOOSER
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_DATA
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_CANCEL
+                | sex_pdx::file_chooser::OP_FILE_CHOOSER_REPLY
+        ) {
+            files::portal_receive(m);
+            return None;
+        }
         if let Some(on) = sex_pdx::a11y::decode_state(m.type_id, m.arg0, m.arg1) { a11y::told(on); return None; }
+        if gamepad::receive(m) { return None; }
         if let Some(kind) = lifecycle::close_request(m.type_id, m.caller_pd, [m.arg0, m.arg1, m.arg2], self.target, self.task) {
             doc::note_close(kind);
             return Some(Event::Close);
@@ -986,6 +1019,58 @@ pub mod a11y {
         if !on() || bytes.len() > wire::MAX_UPDATE { return false; }
         wire::pieces(bytes).all(|[a, b, c]| send(a, b, c))
     }
+
+    /// Minimal accessibility node descriptor for non-Weft apps (e.g. Kaleidoscope Web DOM).
+    #[derive(Clone, Debug)]
+    pub struct WireNode<'a> {
+        pub id: u64,
+        pub role: u8,
+        pub label: &'a str,
+        pub value: &'a str,
+        pub description: &'a str,
+        pub disabled: bool,
+        pub hidden: bool,
+        pub children: &'a [u64],
+    }
+
+    /// Encodes a tree update in `WA11` v1 wire format (`sex_pdx::a11y::scan` compatible).
+    pub fn encode_update(
+        full: bool,
+        root: Option<u64>,
+        focus: u64,
+        nodes: &[WireNode<'_>],
+    ) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(32 + nodes.len() * 48);
+        out.extend_from_slice(wire::MAGIC);
+        out.push(wire::VERSION);
+        out.push(full as u8);
+        if full {
+            out.extend_from_slice(&root.unwrap_or(1).to_le_bytes());
+        }
+        out.extend_from_slice(&focus.to_le_bytes());
+        out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+        let put_str = |buf: &mut alloc::vec::Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for n in nodes {
+            out.extend_from_slice(&n.id.to_le_bytes());
+            out.push(n.role);
+            let flags = (n.disabled as u32) | ((n.hidden as u32) << 1);
+            out.extend_from_slice(&flags.to_le_bytes());
+            put_str(&mut out, n.label);
+            put_str(&mut out, n.value);
+            put_str(&mut out, n.description);
+            put_str(&mut out, "");
+            put_str(&mut out, "");
+            out.extend_from_slice(&[0u8; 16]); // position, set_size, level, actions
+            out.extend_from_slice(&(n.children.len() as u32).to_le_bytes());
+            for &c in n.children {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        out
+    }
     fn send(a: u64, b: u64, c: u64) -> bool {
         for _ in 0..1000 {
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, wire::OP_A11Y, a, b, c) {
@@ -995,6 +1080,88 @@ pub mod a11y {
             }
         }
         false
+    }
+}
+
+/// Live USB & Bluetooth gamepads forwarded by Shell ([`sex_pdx::gamepad`]).
+pub mod gamepad {
+    use sex_pdx::gamepad as wire;
+    use sex_pdx::PdxMessage;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PadEvent {
+        Attach(wire::AttachInfo),
+        Report { dev_id: i32, len: u8, data: [u8; 64] },
+        Detach(i32),
+    }
+
+    const CAP: usize = 32;
+    static mut QUEUE: [Option<PadEvent>; CAP] = [None; CAP];
+    static mut HEAD: usize = 0;
+    static mut LEN: usize = 0;
+    static mut REASM_ID: i32 = -1;
+    static mut REASM_BUF: [u8; 64] = [0; 64];
+    static mut REASM_LEN: usize = 0;
+
+    fn push(ev: PadEvent) {
+        unsafe {
+            let q = &mut *core::ptr::addr_of_mut!(QUEUE);
+            if LEN == CAP {
+                q[HEAD] = None;
+                HEAD = (HEAD + 1) % CAP;
+                LEN -= 1;
+            }
+            let tail = (HEAD + LEN) % CAP;
+            q[tail] = Some(ev);
+            LEN += 1;
+        }
+    }
+
+    pub fn poll() -> Option<PadEvent> {
+        unsafe {
+            if LEN == 0 { return None; }
+            let q = &mut *core::ptr::addr_of_mut!(QUEUE);
+            let out = q[HEAD].take();
+            HEAD = (HEAD + 1) % CAP;
+            LEN -= 1;
+            out
+        }
+    }
+
+    pub(crate) fn receive(m: &PdxMessage) -> bool {
+        match m.type_id {
+            wire::OP_GAMEPAD_ATTACH => {
+                push(PadEvent::Attach(wire::unpack_attach(m.arg0, m.arg1)));
+                true
+            }
+            wire::OP_GAMEPAD_DETACH => {
+                push(PadEvent::Detach(wire::unpack_detach(m.arg0)));
+                true
+            }
+            wire::OP_GAMEPAD_REPORT => {
+                let Some((dev_id, len, eof, chunk)) = wire::unpack_report_chunk(m.arg0, m.arg1, m.arg2) else {
+                    return true;
+                };
+                unsafe {
+                    if REASM_ID != dev_id {
+                        REASM_ID = dev_id;
+                        REASM_LEN = 0;
+                    }
+                    let take = len.min(64 - REASM_LEN);
+                    REASM_BUF[REASM_LEN..REASM_LEN + take].copy_from_slice(&chunk[..take]);
+                    REASM_LEN += take;
+                    if eof || REASM_LEN >= 64 {
+                        let n = REASM_LEN.min(64) as u8;
+                        let mut data = [0u8; 64];
+                        data[..n as usize].copy_from_slice(&REASM_BUF[..n as usize]);
+                        REASM_LEN = 0;
+                        push(PadEvent::Report { dev_id, len: n, data });
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1685,7 +1852,10 @@ pub mod files {
         /// TSC cycles spent per step of reads, for the one line a long read logs:
         /// offering the buffer, waiting for Files, checking sums, ordinary reads.
         static SPENT: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+        #[cfg(target_arch = "x86_64")]
         fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+        #[cfg(not(target_arch = "x86_64"))]
+        fn tsc() -> u64 { unreachable!("x86_64 rdtsc invoked on non-x86_64 host") }
         fn spent(step: usize, since: u64) { SPENT[step].fetch_add(tsc().wrapping_sub(since), core::sync::atomic::Ordering::Relaxed); }
         /// Shortest read worth a direct read: below it the copies cost less than the loan.
         const DIRECT_MIN: usize = 1 << 20;
@@ -1711,8 +1881,14 @@ pub mod files {
                 }
                 return None;
             }
-            let answer = ask_files(hold, at, w::READ_DIRECT, path, offset, want, |d| d[..8].copy_from_slice(&va.to_le_bytes()), |n, d| {
+            let answer = ask_files(hold, at, w::READ_DIRECT, path, offset, want, |d| { d[..8].copy_from_slice(&va.to_le_bytes()); d[8..16].copy_from_slice(&w::DIRECT_PLAIN.to_le_bytes()); }, |n, d| {
                 let word = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap_or([0; 8]));
+                // Straight from another system's volume: checked like its ordinary reads.
+                if word(0) == w::DIRECT_PLAIN {
+                    let bytes = word(8) as usize;
+                    spent(1, t1);
+                    return (bytes <= want as usize && bytes == n as usize * 4096).then_some(Read::Checked(bytes));
+                }
                 if word(0) != w::DIRECT_DONE {
                     // Answered as an ordinary READ: the bytes are in the region.
                     let n = (n as usize).min(out.len()).min(d.len());
@@ -2410,6 +2586,220 @@ pub mod files {
     /// Answers a question with `path` (`@/...`), or cancels it with `None`.
     pub fn answer(window: &mut Window, q: &Question, path: Option<&[u8]>) -> Result<(), Error> {
         request(window, w::ANSWER, path.unwrap_or(b""), q.row as u64, q.ticket as u64).map(|_| ())
+    }
+
+    static PORTAL_SEQ_NEXT: AtomicU32 = AtomicU32::new(1);
+    static mut PORTAL_CHOOSER: Option<sex_pdx::file_chooser::ChooserRequest> = None;
+    static mut LOOM_SUGGEST_ASM: sex_pdx::file_chooser::PathChunkAssembler =
+        sex_pdx::file_chooser::PathChunkAssembler::EMPTY;
+    static mut CALLER_GRANT_ASM: sex_pdx::file_chooser::MultiPathAssembler =
+        sex_pdx::file_chooser::MultiPathAssembler::EMPTY;
+    static mut PORTAL_OUTGOING_SEQ: u32 = 0;
+    static mut PORTAL_REPLY: Option<(
+        u32,
+        sex_pdx::file_chooser::ChooserMode,
+        sex_pdx::file_chooser::ChooserStatus,
+        alloc::vec::Vec<sex_pdx::file_chooser::CollarGrantToken>,
+    )> = None;
+
+    pub(super) fn portal_receive(m: &sex_pdx::PdxMessage) {
+        use sex_pdx::file_chooser::{
+            validate_grant_access, ChooserMode, ChooserReply, ChooserRequest, ChooserStatus,
+            CollarGrantToken, MAX_REPLY_GRANTS, OP_FILE_CHOOSER, OP_FILE_CHOOSER_CANCEL,
+            OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
+        };
+        // Only Shell (`caller_pd == 3`) is trusted to deliver portal requests and replies.
+        if m.caller_pd != super::SHELL {
+            return;
+        }
+        unsafe {
+            match m.type_id {
+                OP_FILE_CHOOSER => {
+                    if let Some((seq, mode, ro, _fcnt, slen, caller_pd)) =
+                        ChooserRequest::decode_open([m.arg0, m.arg1, m.arg2])
+                    {
+                        if let Some(mut req) = ChooserRequest::new(seq, caller_pd, mode)
+                            .and_then(|r| r.with_read_only(ro))
+                        {
+                            let sugg_asm = &mut *core::ptr::addr_of_mut!(LOOM_SUGGEST_ASM);
+                            if slen > 0 && sugg_asm.sequence == seq {
+                                if let Some(sugg) = sugg_asm.as_complete_bytes() {
+                                    if let Some(updated) = req.with_suggested_name(sugg) {
+                                        req = updated;
+                                    }
+                                }
+                            }
+                            sugg_asm.reset(0, 0);
+                            PORTAL_CHOOSER = Some(req);
+                        }
+                    }
+                }
+                OP_FILE_CHOOSER_DATA => {
+                    let raw = [m.arg0, m.arg1, m.arg2];
+                    if let Some((seq, _, _, _, _)) = sex_pdx::file_chooser::decode_multi_data_chunk(raw) {
+                        if PORTAL_OUTGOING_SEQ != 0 && seq == PORTAL_OUTGOING_SEQ {
+                            let _ = (*core::ptr::addr_of_mut!(CALLER_GRANT_ASM)).push(raw);
+                        } else {
+                            let _ = (*core::ptr::addr_of_mut!(LOOM_SUGGEST_ASM)).push(raw);
+                        }
+                    }
+                }
+                OP_FILE_CHOOSER_CANCEL => {
+                    let seq = m.arg0 as u32;
+                    if PORTAL_CHOOSER.is_some_and(|r| r.sequence == seq) {
+                        PORTAL_CHOOSER = None;
+                    }
+                }
+                OP_FILE_CHOOSER_REPLY => {
+                    if let Some((seq, mode, status, count, _pd, _epoch)) =
+                        ChooserReply::decode_summary([m.arg0, m.arg1, m.arg2])
+                    {
+                        let mut tokens = alloc::vec::Vec::new();
+                        if status == ChooserStatus::Granted {
+                            let grant_asm = &mut *core::ptr::addr_of_mut!(CALLER_GRANT_ASM);
+                            if grant_asm.sequence == seq {
+                                let n = (count as usize).min(MAX_REPLY_GRANTS);
+                                let writable = mode.is_save();
+                                let is_dir = mode == ChooserMode::PickFolder;
+                                for idx in 0..n {
+                                    if let Some(bytes) = grant_asm.slot_bytes(seq, idx) {
+                                        if let Some(tok) = CollarGrantToken::new(bytes, seq as u64, writable, is_dir) {
+                                            if validate_grant_access(&tok, tok.path_bytes(), writable) {
+                                                tokens.push(tok);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            grant_asm.reset(0);
+                        }
+                        if PORTAL_OUTGOING_SEQ == seq {
+                            PORTAL_OUTGOING_SEQ = 0;
+                        }
+                        let final_status = if status == ChooserStatus::Granted && tokens.is_empty() {
+                            ChooserStatus::Denied
+                        } else {
+                            status
+                        };
+                        PORTAL_REPLY = Some((seq, mode, final_status, tokens));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Starts a Collar FileChooser portal request with Shell (`OP_FILE_CHOOSER`).
+    pub fn start_chooser(
+        window: &Window,
+        mode: sex_pdx::file_chooser::ChooserMode,
+        suggested_name: &[u8],
+    ) -> Option<u32> {
+        use sex_pdx::file_chooser::{
+            pack_multi_data_chunk, ChooserRequest, OP_FILE_CHOOSER, OP_FILE_CHOOSER_DATA,
+        };
+        let next = PORTAL_SEQ_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let seq = next.max(1);
+        let mut req = ChooserRequest::new(seq, window.target, mode)?;
+        if !suggested_name.is_empty() {
+            if let Some(updated) = req.with_suggested_name(suggested_name) {
+                req = updated;
+            }
+        }
+        unsafe {
+            PORTAL_OUTGOING_SEQ = seq;
+            (*core::ptr::addr_of_mut!(CALLER_GRANT_ASM)).reset(seq);
+        }
+        let sugg = req.suggested_name();
+        if !sugg.is_empty() {
+            let total = sugg.len() as u16;
+            for (idx, chunk) in sugg.chunks(16).enumerate() {
+                let d = pack_multi_data_chunk(seq, 0, idx as u8, total, chunk);
+                let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+            }
+        }
+        let w = req.wire_open();
+        if sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER, w[0], w[1], w[2]).is_ok() {
+            Some(seq)
+        } else {
+            unsafe { PORTAL_OUTGOING_SEQ = 0; }
+            None
+        }
+    }
+
+    /// Cancels an active Collar FileChooser portal request (`OP_FILE_CHOOSER_CANCEL`).
+    pub fn cancel_chooser(window: &Window, seq: u32) {
+        let _ = sex_pdx::pdx_call_checked(
+            sex_pdx::SLOT_SHELL,
+            sex_pdx::file_chooser::OP_FILE_CHOOSER_CANCEL,
+            seq as u64,
+            window.target as u64,
+            0,
+        );
+        unsafe {
+            if PORTAL_OUTGOING_SEQ == seq {
+                PORTAL_OUTGOING_SEQ = 0;
+            }
+        }
+    }
+
+    /// Pending Collar FileChooser request delivered to Loom via Shell (`OP_FILE_CHOOSER`).
+    pub fn take_chooser_request() -> Option<sex_pdx::file_chooser::ChooserRequest> {
+        unsafe { PORTAL_CHOOSER.take() }
+    }
+
+    /// Takes a completed Collar FileChooser reply (`OP_FILE_CHOOSER_REPLY`) for client windows.
+    pub fn take_chooser_reply() -> Option<(
+        u32,
+        sex_pdx::file_chooser::ChooserMode,
+        sex_pdx::file_chooser::ChooserStatus,
+        alloc::vec::Vec<sex_pdx::file_chooser::CollarGrantToken>,
+    )> {
+        unsafe { PORTAL_REPLY.take() }
+    }
+
+    /// Sends Loom's decision (one or more `@/` paths, or empty to cancel) back to Shell.
+    pub fn reply_chooser(
+        req: &sex_pdx::file_chooser::ChooserRequest,
+        granted_paths: &[&[u8]],
+    ) -> bool {
+        use sex_pdx::file_chooser::{
+            pack_multi_data_chunk, ChooserMode, ChooserReply, ChooserStatus, CollarGrantToken,
+            MAX_REPLY_GRANTS, OP_FILE_CHOOSER_DATA, OP_FILE_CHOOSER_REPLY,
+        };
+        let reply = if !granted_paths.is_empty() {
+            let is_dir = matches!(req.mode, ChooserMode::PickFolder);
+            let mut grants = alloc::vec::Vec::new();
+            for (grant_idx, path) in granted_paths.iter().take(MAX_REPLY_GRANTS).enumerate() {
+                let Some(grant) = CollarGrantToken::new(path, req.sequence as u64, !req.read_only_grant, is_dir) else {
+                    return false;
+                };
+                let tok = grant.as_bytes();
+                let total = tok.len() as u16;
+                for (chunk_idx, chunk) in tok.chunks(16).enumerate() {
+                    let d = pack_multi_data_chunk(req.sequence, grant_idx as u8, chunk_idx as u8, total, chunk);
+                    let _ = sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_DATA, d[0], d[1], d[2]);
+                }
+                grants.push(grant);
+            }
+            let Some(r) = ChooserReply::granted(req, 1, &grants) else {
+                return false;
+            };
+            r
+        } else {
+            let Some(r) = ChooserReply::non_grant(
+                req.sequence,
+                req.caller_pd,
+                req.mode,
+                ChooserStatus::Cancelled,
+                1,
+            ) else {
+                return false;
+            };
+            r
+        };
+        let w = reply.wire_summary();
+        sex_pdx::pdx_call_checked(sex_pdx::SLOT_SHELL, OP_FILE_CHOOSER_REPLY, w[0], w[1], w[2]).is_ok()
     }
 
     /// Raw removable disks (`sex_pdx::disks`), for a program that reshapes them. The first
@@ -3264,6 +3654,35 @@ pub mod net {
         /// Files has authorized this flow for it.
         secret: Option<(alloc::string::String, bool)>,
         timing: ExchangeTiming,
+        /// HTTP/2 is offered when the connection is encrypted (`prefer_h2`).
+        h2_want: bool,
+        /// The HTTP/2 connection, once the site chose it: its one stream, whether the
+        /// reply is handed on in chunks, and what is still to be sent (acknowledgements,
+        /// window updates).
+        h2: Option<H2>,
+    }
+    /// An exchange's HTTP/2 side. The reply is handed on in HTTP/1.1's shape (a head,
+    /// then a body by length or in chunks), so everything that reads replies stays as is.
+    struct H2 { client: sex_http::h2::Client, stream: u32, chunked: bool, bodiless: bool, ended: bool, out: alloc::vec::Vec<u8> }
+    /// `request` (HTTP/1.1 bytes as `sex_fetch::encode` writes them) as an HTTP/2 request on `client`.
+    fn h2_request(client: &mut sex_http::h2::Client, request: &[u8], tls: bool) -> Option<u32> {
+        let head_end = find(request, b"\r\n\r\n")?;
+        let head = core::str::from_utf8(&request[..head_end]).ok()?;
+        let body = &request[head_end + 4..];
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next()?.split(' ');
+        let (method, path) = (first.next()?, first.next()?);
+        let mut authority = "";
+        let mut headers: alloc::vec::Vec<(alloc::string::String, &str)> = alloc::vec::Vec::new();
+        for line in lines {
+            let (name, value) = line.split_once(':')?;
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("host") { authority = value; continue; }
+            headers.push((name.to_ascii_lowercase(), value));
+        }
+        let list: alloc::vec::Vec<(&[u8], &[u8])> = headers.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())).collect();
+        let scheme: &[u8] = if tls { b"https" } else { b"http" };
+        client.request(method.as_bytes(), scheme, authority.as_bytes(), path.as_bytes(), &list, if body.is_empty() { None } else { Some(body) }).ok()
     }
     #[path = "net_exchange_timing.rs"]
     mod exchange_timing;
@@ -3337,12 +3756,59 @@ pub mod net {
             if !url.secure { return Err(Error::Keychain); }
             let mut ex = Self::start(window, req, cookie, max)?;
             let head = find(&ex.out, b"\r\n\r\n").map(|n| n + 4).ok_or(Error::Address)?;
-            if head > w::SECRET_SEND_MAX { ex.cancel(window); return Err(Error::Address); }
+            let body_has_secret = find(&ex.out[head..], b"{{secret ").is_some() || find(&ex.out[head..], b"{{secret%20").is_some();
+            let secret_len = if body_has_secret { ex.out.len() } else { head };
+            if secret_len > w::SECRET_SEND_MAX { ex.cancel(window); return Err(Error::Address); }
             ex.secret = Some((alloc::string::String::from(name), false));
             Ok(ex)
         }
         /// Kept for callers written before setup became stepwise; the same as `start`.
         pub fn start_patiently(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Exchange, Error> { Self::start(window, req, cookie, max) }
+        /// Offers HTTP/2 when this exchange makes a new encrypted connection, and speaks
+        /// it if the site chooses it (sites such as Wikipedia turn away a browser that
+        /// only speaks HTTP/1.1). The reply reads the same either way. One request per
+        /// connection for now: an HTTP/2 connection is closed when its reply ends.
+        pub fn prefer_h2(mut self) -> Exchange { self.h2_want = self.tls && self.secret.is_none(); self }
+        /// True once the site chose HTTP/2 for this exchange.
+        pub fn is_h2(&self) -> bool { self.h2.is_some() }
+        /// Takes what the HTTP/2 connection made of the bytes that came: the head and the
+        /// body go to `raw` in HTTP/1.1's shape. An error when the stream or connection broke.
+        fn h2_take(&mut self, bytes: &[u8]) -> Result<(), Error> {
+            use sex_http::h2::Event;
+            let Some(h) = self.h2.as_mut() else { return Ok(()) };
+            h.client.receive(bytes).map_err(|_| Error::Failed)?;
+            while let Some(event) = h.client.event() {
+                match event {
+                    Event::Headers { stream, status, headers, trailers: false } if stream == h.stream && status >= 200 => {
+                        h.bodiless = self.get_head || status == 204 || status == 304;
+                        let length = headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(b"content-length"));
+                        h.chunked = !length && !h.bodiless;
+                        self.raw.extend_from_slice(alloc::format!("HTTP/1.1 {} OK\r\n", status).as_bytes());
+                        for (n, v) in &headers {
+                            if n.first() == Some(&b':') || n.eq_ignore_ascii_case(b"transfer-encoding") || n.eq_ignore_ascii_case(b"connection") { continue; }
+                            self.raw.extend_from_slice(n); self.raw.extend_from_slice(b": "); self.raw.extend_from_slice(v); self.raw.extend_from_slice(b"\r\n");
+                        }
+                        if h.chunked { self.raw.extend_from_slice(b"transfer-encoding: chunked\r\n"); }
+                        self.raw.extend_from_slice(b"\r\n");
+                    }
+                    Event::Data { stream, bytes } if stream == h.stream && !h.bodiless => {
+                        if h.chunked { if bytes.is_empty() { continue; } self.raw.extend_from_slice(alloc::format!("{:x}\r\n", bytes.len()).as_bytes()); }
+                        self.raw.extend_from_slice(&bytes);
+                        if h.chunked { self.raw.extend_from_slice(b"\r\n"); }
+                    }
+                    Event::End { stream } if stream == h.stream => {
+                        if h.chunked { self.raw.extend_from_slice(b"0\r\n\r\n"); }
+                        h.ended = true;
+                    }
+                    Event::Reset { stream, .. } if stream == h.stream => return Err(Error::Failed),
+                    Event::GoAway { last, .. } if last < h.stream => return Err(Error::Failed),
+                    _ => {}
+                }
+            }
+            let more = h.client.output();
+            h.out.extend_from_slice(&more);
+            Ok(())
+        }
         fn raw(window: &mut Window, host: &str, port: u16, tls: bool, out: alloc::vec::Vec<u8>, get_head: bool, cap: usize, max: usize) -> Result<Exchange, Error> {
             if host.is_empty() || host.len() > 253 { return Err(Error::Address); }
             forget_stale(window);
@@ -3356,7 +3822,7 @@ pub mod net {
                 head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup, host: alloc::string::String::from(host), port, tls, out, addresses: [None; 2], trying: 0, connect_at: 0,
                 reused: kept.is_some(), body_end: None, drained: 0, secret: None,
-                timing: ExchangeTiming::new(exchange_phase(setup), now) })
+                timing: ExchangeTiming::new(exchange_phase(setup), now), h2_want: false, h2: None })
         }
         /// A kept connection that failed before any reply byte: the site had closed it.
         /// Start over on a new one (as browsers do), once.
@@ -3441,27 +3907,39 @@ pub mod net {
                 }
                 Setup::Tls { asked: false } => {
                     region()?[..self.host.len()].copy_from_slice(self.host.as_bytes());
-                    ok(call_on(window, flow, w::TLS_START, self.host.len() as u64)?)?;
+                    let offer = if self.h2_want && self.secret.is_none() { w::TLS_ALPN_H2_FLAG } else { 0 };
+                    ok(call_on(window, flow, w::TLS_START, self.host.len() as u64 | offer)?)?;
                     self.setup = Setup::Tls { asked: true };
                 }
                 Setup::Tls { asked: true } => match ok(call_on(window, flow, w::TLS_STAGE, 0)?)? {
-                    w::TLS_READY => self.setup = Setup::Send { at: 0 },
+                    w::TLS_READY => {
+                        if self.h2_want && self.secret.is_none() && ok(call_on(window, flow, w::TLS_ALPN, 0)?)? & 0xff == w::ALPN_H2 {
+                            let mut client = sex_http::h2::Client::new();
+                            let stream = h2_request(&mut client, &self.out, true).ok_or(Error::Address)?;
+                            self.out = client.output();
+                            self.h2 = Some(H2 { client, stream, chunked: false, bodiless: false, ended: false, out: alloc::vec::Vec::new() });
+                        }
+                        self.setup = Setup::Send { at: 0 }
+                    }
                     w::TLS_HANDSHAKE => moved = false,
                     w::TLS_FAILED_CERTIFICATE => return Err(Error::Certificate),
                     _ => return Err(Error::Secure),
                 },
                 Setup::Send { at: 0 } if self.secret.is_some() => {
-                    // The head goes whole, with the key filled in by the network service.
+                    // The head (or full small request when body carries `{{secret ...}}`) goes whole,
+                    // with the key filled in by the network service.
                     let head = find(&self.out, b"\r\n\r\n").map_or(self.out.len(), |n| n + 4);
+                    let body_has_secret = find(&self.out[head..], b"{{secret ").is_some() || find(&self.out[head..], b"{{secret%20").is_some();
+                    let send_len = if body_has_secret { self.out.len() } else { head };
                     if let Some((name, authorized)) = self.secret.as_mut() {
                         if !*authorized {
                             crate::keychain::authorize(flow.0, name).map_err(|_| Error::Keychain)?;
                             *authorized = true;
                         }
                     }
-                    region()?[..head].copy_from_slice(&self.out[..head]);
-                    match call_on(window, flow, w::SEND_SECRET, head as u64)? {
-                        (w::OK, _) => self.setup = Setup::Send { at: head },
+                    region()?[..send_len].copy_from_slice(&self.out[..send_len]);
+                    match call_on(window, flow, w::SEND_SECRET, send_len as u64)? {
+                        (w::OK, _) => self.setup = Setup::Send { at: send_len },
                         (w::WAIT, _) => moved = false,
                         (w::DENIED, _) => return Err(Error::Keychain),
                         r => { ok(r)?; return Err(Error::Failed); }
@@ -3551,6 +4029,15 @@ pub mod net {
             }
             let room = self.cap.saturating_sub(self.raw.len() + self.drained).min(32 * 1024).max(1) as u64;
             let turn = Turn::take();
+            // What HTTP/2 owes the site (acknowledgements, window updates) goes first.
+            if let Some(h) = self.h2.as_mut().filter(|h| !h.out.is_empty()) {
+                let sent = region().and_then(|region| {
+                    let n = h.out.len().min(region.len());
+                    region[..n].copy_from_slice(&h.out[..n]);
+                    call_on(window, self.flow, w::SEND, n as u64).and_then(ok)
+                });
+                match sent { Ok(took) => { h.out.drain(..(took as usize).min(h.out.len())); } Err(e) => { drop(turn); self.cancel(window); return Err(e); } }
+            }
             let k = match call_on(window, self.flow, w::RECEIVE, room).and_then(ok) {
                 Ok(k) => k as usize,
                 Err(_) if self.reused && self.raw.is_empty() => { self.fresh(window)?; return Ok(false); }
@@ -3561,11 +4048,18 @@ pub mod net {
                 self.timing.first_byte(sex_pdx::get_ticks());
                 let take = k.min(self.cap.saturating_sub(self.raw.len() + self.drained));
                 let region = region().map_err(|e| { self.cancel(window); e })?;
-                self.raw.extend_from_slice(&region[..take]);
-                drop(turn);
+                if self.h2.is_some() {
+                    let came = region[..k].to_vec();
+                    drop(turn);
+                    if let Err(e) = self.h2_take(&came) { self.cancel(window); return Err(e); }
+                } else {
+                    self.raw.extend_from_slice(&region[..take]);
+                    drop(turn);
+                }
                 self.began = sex_pdx::get_ticks();
                 self.idle = 0;
-                if self.raw.len() + self.drained >= self.cap || self.enough() { self.end(window); }
+                let ended = self.h2.as_ref().is_some_and(|h| h.ended);
+                if self.raw.len() + self.drained >= self.cap || (!self.raw.is_empty() && self.enough()) || ended { self.end(window); }
                 return Ok(self.whole);
             }
             self.empty += 1;
@@ -3588,7 +4082,7 @@ pub mod net {
             self.whole = true;
             // Keep the connection when the reply ended exactly where its framing said and
             // the site keeps it open; otherwise let it go.
-            let keep = !self.peer_done && self.head_end.is_some_and(|h| self.body_end.is_some_and(|b| h + b == self.raw.len() + self.drained))
+            let keep = self.h2.is_none() && !self.peer_done && self.head_end.is_some_and(|h| self.body_end.is_some_and(|b| h + b == self.raw.len() + self.drained))
                 && sex_fetch::parse_head(&self.raw).ok().flatten().is_some_and(|(head, _)| head.keeps_connection(self.raw.starts_with(b"HTTP/1.0")));
             if keep {
                 let idle = idle_flows();
@@ -3667,7 +4161,7 @@ pub mod net {
                 head_end: None, framing: None, chunks: sex_fetch::ChunkScan::new(), began: now, start: now, last_poll: now, idle: 0, calls: 0, empty: 0, peer_done: false, whole: false,
                 setup: Setup::Up, host: alloc::string::String::from(host), port, tls, out: first, addresses: [None; 2], trying: 0, connect_at: 0,
                 reused: false, body_end: None, drained: 0, secret: None,
-                timing: ExchangeTiming::new(ExchangePhase::Up, now) };
+                timing: ExchangeTiming::new(ExchangePhase::Up, now), h2_want: false, h2: None };
             Ok(Duplex { ex, sent_first: false })
         }
         /// True once connected and the first bytes are sent.
@@ -3723,12 +4217,21 @@ pub mod net {
         Ok(())
     }
 
+    pub use sex_fetch::Request;
+
     /// Sends one HTTP/1.1 request (any method, headers, body) and reads the reply,
     /// undoing chunked framing and gzip/deflate. `cookie` is the jar's `Cookie` value
     /// for this address. Redirects are the caller's to follow (each hop may set
     /// cookies). Bodies larger than `max` after decoding fail.
     pub fn request(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Response, Error> {
         let mut ex = Exchange::start(window, req, cookie, max)?;
+        wait(window, &mut ex)?;
+        ex.finish()
+    }
+
+    /// As [`request`], filling `{{secret NAME ...}}` from Leeloo Keychain on the wire.
+    pub fn request_secret(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize, name: &str) -> Result<Response, Error> {
+        let mut ex = Exchange::start_secret(window, req, cookie, max, name)?;
         wait(window, &mut ex)?;
         ex.finish()
     }

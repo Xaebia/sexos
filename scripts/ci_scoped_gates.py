@@ -79,6 +79,7 @@ DEFAULT_TOOLCHAIN_GATES: tuple[str, ...] = (
     "llvm-sexos",
     "native-cargo",
     "native-rustc",
+    "wild-linker",
 )
 
 # Build-identity anchor files hashed into the deterministic `sexbuild` Merkle cache key.

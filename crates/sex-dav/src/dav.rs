@@ -36,6 +36,17 @@ pub fn propfind_collections() -> String {
     alloc::format!("{HEAD}<D:propfind xmlns:D=\"DAV:\" xmlns:CS=\"{CS}\" xmlns:A=\"{APPLE}\"><D:prop><D:resourcetype/><D:displayname/><A:calendar-color/><CS:getctag/></D:prop></D:propfind>")
 }
 
+/// PROPFIND (Depth 0) for RFC 5397 `current-user-principal`.
+pub fn propfind_principal() -> String {
+    alloc::format!("{HEAD}<D:propfind xmlns:D=\"DAV:\"><D:prop><D:current-user-principal/></D:prop></D:propfind>")
+}
+
+/// PROPFIND (Depth 0 on the principal URL) for `calendar-home-set` or `addressbook-home-set`.
+pub fn propfind_home_set(kind: Kind) -> String {
+    let tag = match kind { Kind::Calendar => "calendar-home-set", Kind::Contacts => "addressbook-home-set" };
+    alloc::format!("{HEAD}<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"{}\"><D:prop><C:{tag}/></D:prop></D:propfind>", kind.ns())
+}
+
 /// REPORT calendar-query for every VEVENT, or addressbook-query for every vCard,
 /// with each resource's etag and data (Depth 1).
 pub fn query(kind: Kind) -> String {
@@ -66,6 +77,8 @@ pub struct Response {
     pub color: Option<String>,
     /// Calendar data or address data.
     pub data: Option<String>,
+    pub principal: Option<String>,
+    pub home_set: Option<String>,
     pub is_calendar: bool,
     pub is_addressbook: bool,
     pub is_collection: bool,
@@ -76,7 +89,13 @@ pub struct Response {
 pub struct Multistatus { pub responses: Vec<Response>, pub sync_token: Option<String> }
 
 /// `HTTP/1.1 404 Not Found` → 404.
-fn status_code(text: &str) -> u16 { text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0) }
+fn status_code(text: &str) -> u16 {
+    text.split_whitespace()
+        .nth(1)
+        .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
 
 pub fn parse_multistatus(body: &str) -> Result<Multistatus, Error> {
     let root = xml::parse(body)?;
@@ -85,14 +104,20 @@ pub fn parse_multistatus(body: &str) -> Result<Multistatus, Error> {
     for r in root.children_named(DAV, "response") {
         let Some(href) = r.child(DAV, "href") else { continue };
         let mut resp = Response { href: unpercent(href.text().trim()), status: r.child(DAV, "status").map_or(0, |s| status_code(&s.text())), ..Response::default() };
+        let mut first_err = 0u16;
         for ps in r.children_named(DAV, "propstat") {
             let code = ps.child(DAV, "status").map_or(200, |s| status_code(&s.text()));
-            if !(200..300).contains(&code) { continue; }
+            if !(200..300).contains(&code) {
+                // A 404 or 410 here is about the properties. Only one on the response itself
+                // says that the resource is gone (RFC 6578 3.5), so it must not remove ours.
+                if first_err == 0 && !matches!(code, 0 | 404 | 410) { first_err = code; }
+                continue;
+            }
             if resp.status == 0 { resp.status = code; }
             let Some(prop) = ps.child(DAV, "prop") else { continue };
             read_props(prop, &mut resp);
         }
-        if resp.status == 0 { resp.status = 200; }
+        if resp.status == 0 { resp.status = if first_err != 0 { first_err } else { 200 }; }
         out.responses.push(resp);
     }
     Ok(out)
@@ -102,13 +127,22 @@ fn read_props(prop: &Element, r: &mut Response) {
     let text = |e: &Element| String::from(e.text().trim());
     for p in prop.elements() {
         match (p.ns.as_str(), p.name.as_str()) {
-            (DAV, "getetag") => r.etag = Some(text(p)),
+            (DAV, "getetag") => {
+                let v = text(p);
+                if crate::is_safe_header_value(&v) { r.etag = Some(v); }
+            }
             (CS, "getctag") => r.ctag = Some(text(p)),
             (DAV, "sync-token") => r.sync_token = Some(text(p)),
             (DAV, "displayname") => r.display_name = Some(text(p)),
             (APPLE, "calendar-color") => r.color = Some(text(p)),
             // Data keeps its own line breaks: only the XML around it is trimmed.
-            (CALDAV, "calendar-data") | (CARDDAV, "address-data") => r.data = Some(String::from(p.text().trim_start_matches(['\r', '\n', ' ']))),
+            (CALDAV, "calendar-data") | (CARDDAV, "address-data") => r.data = Some(String::from(p.text().trim_start_matches(['\r', '\n', ' ', '\t']))),
+            (DAV, "current-user-principal") => {
+                if let Some(h) = p.child(DAV, "href") { r.principal = Some(unpercent(h.text().trim())); }
+            }
+            (CALDAV, "calendar-home-set") | (CARDDAV, "addressbook-home-set") => {
+                if let Some(h) = p.child(DAV, "href") { r.home_set = Some(unpercent(h.text().trim())); }
+            }
             (DAV, "resourcetype") => {
                 r.is_collection = p.child(DAV, "collection").is_some();
                 r.is_calendar = p.child(CALDAV, "calendar").is_some();
@@ -122,6 +156,6 @@ fn read_props(prop: &Element, r: &mut Response) {
 /// `#RRGGBB` or `#RRGGBBAA` (Apple's calendar-color) as 0xRRGGBB.
 pub fn parse_color(text: &str) -> Option<u32> {
     let hex = text.trim().strip_prefix('#')?;
-    if (hex.len() != 6 && hex.len() != 8) || !hex.is_ascii() { return None; }
+    if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     u32::from_str_radix(&hex[..6], 16).ok()
 }
