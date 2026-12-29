@@ -103,6 +103,7 @@ _EXACT_PREFIX_RULES: tuple[tuple[str, str], ...] = (
     ("kernel/", "kernel"),
     ("kernel-arm64/", "kernel"),
     ("limine/", "kernel"),
+    ("spec/abi_inputs.d/", "kernel"),
     ("spec/abi_inputs.sha256", "kernel"),
     ("crates/sex-pdx/", "kernel"),
     ("crates/organza/", "kernel"),

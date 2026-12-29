@@ -56,6 +56,7 @@ SOFT_OVERLAP_EXACT = frozenset({
 })
 SOFT_OVERLAP_PREFIXES = (
     'scripts/self_wait_pins.d/',
+    'spec/abi_inputs.d/',
     'spec/kernel_budget/',
     'spec/privileged_budget/',
 )

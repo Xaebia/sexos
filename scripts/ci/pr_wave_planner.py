@@ -47,6 +47,7 @@ SOFT_EXACT_FILES = frozenset(
 )
 SOFT_PREFIXES = (
     "scripts/self_wait_pins.d/",
+    "spec/abi_inputs.d/",
     "spec/kernel_budget/",
     "spec/privileged_budget/",
 )

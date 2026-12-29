@@ -135,7 +135,7 @@ class WaveTrainTest(unittest.TestCase):
                 [
                     'servers/sexbell/src/main.rs',
                     'Cargo.lock',
-                    'spec/abi_inputs.sha256',
+                    'spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256',
                     'scripts/self_wait_pins.d/a.pin',
                     'spec/kernel_budget/2026-12-24-a.toml',
                     'spec/privileged_budget/2026-12-24-a.toml',
@@ -146,7 +146,7 @@ class WaveTrainTest(unittest.TestCase):
                 [
                     'servers/denim/src/main.rs',
                     'Cargo.lock',
-                    'spec/abi_inputs.sha256',
+                    'spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256',
                     'scripts/self_wait_pins.d/a.pin',
                     'spec/kernel_budget/2026-12-24-a.toml',
                     'spec/privileged_budget/2026-12-24-a.toml',
@@ -169,7 +169,7 @@ class WaveTrainTest(unittest.TestCase):
             set(wave1['soft_overlaps'].keys()),
             {
                 'Cargo.lock',
-                'spec/abi_inputs.sha256',
+                'spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256',
                 'scripts/self_wait_pins.d/a.pin',
                 'spec/kernel_budget/2026-12-24-a.toml',
                 'spec/privileged_budget/2026-12-24-a.toml',

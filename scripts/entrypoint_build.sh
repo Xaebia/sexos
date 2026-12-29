@@ -163,18 +163,39 @@ expected_contract_hash="$(spec_get contract_sha256)"
 actual_contract_hash="$(sha256sum sexos_contract.toml | awk '{print $1}')"
 [[ "$expected_contract_hash" = "$actual_contract_hash" ]] || fail "contract hash mismatch vs spec"
 
-# One pinned SHA-256 per ABI input (spec/abi_inputs.sha256), so two changes to
-# different ABI files no longer collide on a single hash line. Regenerate with
-# scripts/update_abi_hashes.sh after a deliberate ABI change.
-ABI_MANIFEST="$ROOT_DIR/spec/abi_inputs.sha256"
-[[ -f "$ABI_MANIFEST" ]] || fail "missing spec/abi_inputs.sha256"
-# Identical duplicate lines are ignored: two branches that both move a pin (the file
-# was once sorted under another locale) merge into two copies of the same line.
-expected_abi="$(grep -v '^$' "$ABI_MANIFEST" | LC_ALL=C sort -u | LC_ALL=C sort -k2)"
+# One pinned SHA-256 shard per ABI input (spec/abi_inputs.d/<flat>.sha256), so
+# parallel changes to different ABI files never collide in the merge queue.
+# Regenerate with scripts/update_abi_hashes.sh after a deliberate ABI change.
+ABI_DIR="$ROOT_DIR/spec/abi_inputs.d"
+[[ -d "$ABI_DIR" ]] || fail "missing spec/abi_inputs.d"
+shopt -s nullglob
+abi_shards=("$ABI_DIR"/*.sha256)
+shopt -u nullglob
+(( ${#abi_shards[@]} > 0 )) || fail "no *.sha256 shards in spec/abi_inputs.d"
+expected_lines=()
+for shard in "${abi_shards[@]}"; do
+  base="$(basename "$shard")"
+  [[ -f "$shard" ]] || fail "non-file shard spec/abi_inputs.d/$base"
+  mapfile -t shard_lines < "$shard"
+  if (( ${#shard_lines[@]} != 1 )); then
+    fail "expected exactly 1 line in spec/abi_inputs.d/$base (got ${#shard_lines[@]})"
+  fi
+  line="${shard_lines[0]}"
+  if [[ ! "$line" =~ ^[0-9a-f]{64}\ \ ([^[:space:]]+)$ ]]; then
+    fail "malformed line in spec/abi_inputs.d/$base: $line"
+  fi
+  shard_path="${BASH_REMATCH[1]}"
+  expected_name="${shard_path//\//__}.sha256"
+  if [[ "$base" != "$expected_name" ]]; then
+    fail "shard name mismatch in spec/abi_inputs.d/$base (expected $expected_name for $shard_path)"
+  fi
+  expected_lines+=("$line")
+done
+expected_abi="$(printf '%s\n' "${expected_lines[@]}" | LC_ALL=C sort -k2)"
 actual_abi="$(sha256sum "${ABI_INPUTS[@]}" | LC_ALL=C sort -k2)"
 if [[ "$expected_abi" != "$actual_abi" ]]; then
   diff <(printf '%s\n' "$expected_abi") <(printf '%s\n' "$actual_abi") >&2 || true
-  fail "ABI inputs differ from spec/abi_inputs.sha256 (run scripts/update_abi_hashes.sh if the ABI change is deliberate)"
+  fail "ABI inputs differ from spec/abi_inputs.d (run scripts/update_abi_hashes.sh if the ABI change is deliberate)"
 fi
 
 SNAP_DIR=".sexos_snapshot"
