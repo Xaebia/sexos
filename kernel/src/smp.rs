@@ -182,9 +182,8 @@ pub mod tlb {
     static GENERATION: AtomicU64 = AtomicU64::new(0);
     static OWED: AtomicU32 = AtomicU32::new(0);
     static SERVED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
-    static SERVED_HIGH: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
     static TARGET_MASK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-    static TARGET_ALL: AtomicBool = AtomicBool::new(false);
+    /// `0` = broadcast `PAGE` to all cores; `1..` = targeted `invalidate_pcid` on `TARGET_MASK`.
     static TARGET_PCID: AtomicU16 = AtomicU16::new(0);
     static SENT: AtomicU64 = AtomicU64::new(0);
 
@@ -196,29 +195,20 @@ pub mod tlb {
     // `views` also flushes this core's other views when it next enters them.
     fn invalidate(va: u64) { crate::views::invalidate(va) }
 
-    fn served_slot(id: u32) -> Option<&'static AtomicU64> {
-        if (id as usize) < 256 { return Some(&SERVED[id as usize]); }
-        let n = super::ONLINE.load(Ordering::Acquire).min(256);
-        let c = (0..n).find(|&c| super::local_apic_of(c) == Some(id))?;
-        Some(&SERVED_HIGH[c as usize])
-    }
-
-    /// Answer a request not yet answered here. Touches no per-core GS data, since an
-    /// interrupt from user mode arrives with the user's GS still loaded.
+    /// Answer a request not yet answered here (must run with `IF=0` on this core).
+    /// Touches no per-core GS data, since an interrupt from user mode arrives with user GS.
     pub fn service() {
         let generation = GENERATION.load(Ordering::Acquire);
-        if generation == 0 { return; }
-        let id = crate::apic::local_id();
-        let Some(slot) = served_slot(id) else { return; };
-        if slot.load(Ordering::Relaxed) >= generation { return; }
-        let targeted = TARGET_ALL.load(Ordering::Acquire)
-            || ((id as usize) < 256 && (TARGET_MASK[(id / 64) as usize].load(Ordering::Acquire) & (1u64 << (id & 63))) != 0);
-        if GENERATION.load(Ordering::Acquire) != generation { return; }
-        slot.store(generation, Ordering::Relaxed);
-        if !targeted { return; }
+        let id = crate::apic::local_id() as usize;
+        if generation == 0 || id >= 256 || SERVED[id].load(Ordering::Relaxed) >= generation { return; }
         let pcid = TARGET_PCID.load(Ordering::Acquire);
-        if pcid != 0 { crate::views::invalidate_pcid(pcid); } else { invalidate(PAGE.load(Ordering::Acquire)); }
-        OWED.fetch_sub(1, Ordering::AcqRel);
+        let targeted = pcid == 0 || TARGET_MASK[id / 64].load(Ordering::Acquire) & (1u64 << (id & 63)) != 0;
+        if GENERATION.load(Ordering::Acquire) != generation { return; }
+        SERVED[id].store(generation, Ordering::Relaxed);
+        if targeted {
+            if pcid != 0 { crate::views::invalidate_pcid(pcid) } else { invalidate(PAGE.load(Ordering::Acquire)) }
+            OWED.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Remove `va`'s translation on every core. Returns after all have done so. Waits
@@ -234,15 +224,15 @@ pub mod tlb {
 
     /// Flushes `view_pcid` locally and shoots down only remote APIC IDs set in `target_mask`.
     pub fn flush_view_on_mask(view_pcid: u16, mut target_mask: [u64; 4]) {
-        let running = crate::ipc::BootPhase::SchedulerRunning as u8;
-        if crate::ipc::BOOT_PHASE.load(Ordering::Acquire) < running { crate::views::invalidate_pcid(view_pcid); return; }
-        if HIGH_LAPIC.load(Ordering::Acquire) { request(EVERYTHING); return; }
-        let me = crate::apic::local_id();
-        if (me as usize) < 256 { target_mask[(me / 64) as usize] &= !(1u64 << (me & 63)); }
+        if view_pcid == 0 || HIGH_LAPIC.load(Ordering::Acquire) { return request(EVERYTHING); }
+        let me = crate::apic::local_id() as usize;
+        if me < 256 { target_mask[me / 64] &= !(1u64 << (me & 63)); }
         let targets: u32 = target_mask.iter().map(|w| w.count_ones()).sum();
-        if targets == 0 { crate::views::invalidate_pcid(view_pcid); return; }
-        if view_pcid == 0 { invalidate(EVERYTHING); }
-        send_shootdown(me, false, target_mask, view_pcid, EVERYTHING, targets);
+        let running = crate::ipc::BootPhase::SchedulerRunning as u8;
+        if targets == 0 || crate::ipc::BOOT_PHASE.load(Ordering::Acquire) < running {
+            return crate::views::invalidate_pcid(view_pcid);
+        }
+        send_shootdown(me, target_mask, view_pcid, EVERYTHING, targets);
     }
 
     /// A core that waited through BOOT forgets every translation, global ones included.
@@ -259,32 +249,25 @@ pub mod tlb {
         if crate::ipc::BOOT_PHASE.load(Ordering::Acquire) < running { return; }
         let others = COVERED.load(Ordering::Acquire).saturating_sub(1);
         if others == 0 { return; }
-        send_shootdown(crate::apic::local_id(), true, [0; 4], 0, va, others);
+        send_shootdown(crate::apic::local_id() as usize, [0; 4], 0, va, others);
     }
-    fn send_shootdown(me: u32, all: bool, mask: [u64; 4], pcid: u16, va: u64, owed: u32) {
+    fn send_shootdown(me: usize, mask: [u64; 4], pcid: u16, va: u64, owed: u32) {
         x86_64::instructions::interrupts::without_interrupts(|| {
             while LOCK.swap(true, Ordering::Acquire) { service(); core::hint::spin_loop(); }
             PAGE.store(va, Ordering::Release);
-            TARGET_ALL.store(all, Ordering::Release);
             TARGET_PCID.store(pcid, Ordering::Release);
             for (w, &bits) in TARGET_MASK.iter().zip(&mask) { w.store(bits, Ordering::Release); }
             OWED.store(owed, Ordering::Release);
             let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-            if let Some(slot) = served_slot(me) { slot.store(generation, Ordering::Relaxed); }
-            if all {
-                crate::apic::send_to_others(VECTOR);
-            } else {
-                for (w, &bits) in mask.iter().enumerate() {
-                    let mut m = bits;
-                    while m != 0 { let b = m.trailing_zeros(); m &= m - 1; crate::apic::send_to_lapic((w as u32) * 64 + b, VECTOR); }
-                }
+            if me < 256 { SERVED[me].store(generation, Ordering::Relaxed); }
+            if pcid == 0 { crate::apic::send_to_others(VECTOR); }
+            for (w, mut m) in mask.into_iter().enumerate() {
+                while m != 0 { let b = m.trailing_zeros(); m &= m - 1; crate::apic::send_to_lapic(w as u32 * 64 + b, VECTOR); }
             }
             SENT.fetch_add(1, Ordering::Relaxed);
             if pcid != 0 { crate::views::invalidate_pcid(pcid); }
             while OWED.load(Ordering::Acquire) != 0 { core::hint::spin_loop(); }
-            TARGET_ALL.store(false, Ordering::Release);
-            TARGET_PCID.store(0, Ordering::Release);
-            for w in &TARGET_MASK { w.store(0, Ordering::Release); }
+            // Keep TARGET_PCID/TARGET_MASK immutable for this generation until the next request overwrites them.
             LOCK.store(false, Ordering::Release);
         });
     }

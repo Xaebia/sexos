@@ -263,23 +263,12 @@ unsafe fn send_icr(max: u32, hi: Option<u32>, lo: u32) {
 pub fn send_to_others(vector: u8) { unsafe { send_icr(u32::MAX, None, (0b11 << 18) | (1 << 14) | vector as u32); } }
 pub fn stop_others() { unsafe { send_icr(1_000_000, None, (0b11 << 18) | (1 << 14) | (0b100 << 8)); } }
 
-fn x2apic_enabled() -> bool {
-    unsafe { x86_64::registers::model_specific::Msr::new(0x1B).read() & (1 << 10) != 0 }
-}
-
+/// Sends a fixed edge-triggered IPI to xAPIC ID `lapic_id` (`< 256`).
 pub fn send_to_lapic(lapic_id: u32, vector: u8) {
-    let lo = (1 << 14) | vector as u32;
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
-        if x2apic_enabled() {
-            core::arch::x86_64::_mm_mfence();
-            core::arch::x86_64::_mm_lfence();
-            x86_64::registers::model_specific::Msr::new(0x830).write(((lapic_id as u64) << 32) | lo as u64);
-        } else if lapic_id < 256 {
-            send_icr(u32::MAX, Some(lapic_id << 24), lo);
-        }
-    });
+    if lapic_id < 256 {
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe { send_icr(u32::MAX, Some(lapic_id << 24), (1 << 14) | vector as u32); });
+    }
 }
-
 pub fn send_to_core(core: u32, vector: u8) {
     if let Some(id) = crate::smp::local_apic_of(core) { send_to_lapic(id, vector); }
 }
