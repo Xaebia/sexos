@@ -95,7 +95,7 @@ impl GateClient {
         if op != QUERY_CAPACITY && op != QUERY_LAYOUT {
             return None;
         }
-        let stub: GateStub = match self.stub.load(Ordering::Acquire) {
+        let (bound_addr, stub): (usize, GateStub) = match self.stub.load(Ordering::Acquire) {
             STUB_UNAVAILABLE => {
                 self.fallbacks.fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -104,33 +104,64 @@ impl GateClient {
                 Ok(f) => {
                     let addr = f as usize;
                     if addr <= STUB_UNAVAILABLE {
-                        self.stub.store(STUB_UNAVAILABLE, Ordering::Release);
+                        let _ = self.stub.compare_exchange(
+                            STUB_UNBOUND,
+                            STUB_UNAVAILABLE,
+                            Ordering::Release,
+                            Ordering::Acquire,
+                        );
                         self.fallbacks.fetch_add(1, Ordering::Relaxed);
                         return None;
                     }
-                    self.stub.store(addr, Ordering::Release);
-                    f
+                    match self.stub.compare_exchange(
+                        STUB_UNBOUND,
+                        addr,
+                        Ordering::Release,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => (addr, f),
+                        Err(existing) if existing > STUB_UNAVAILABLE => {
+                            // SAFETY: only validated function pointers returned by `bind` are stored.
+                            (existing, unsafe { core::mem::transmute::<usize, GateStub>(existing) })
+                        }
+                        Err(_) => {
+                            self.fallbacks.fetch_add(1, Ordering::Relaxed);
+                            return None;
+                        }
+                    }
                 }
                 Err(status) => {
-                    // Transient errors (callee not yet exported / restarting, or table full)
-                    // stay unbound so a later call can rebind. Permanent errors (UNAVAILABLE,
-                    // E_RIGHTS, ERR_CAP_INVALID) latch STUB_UNAVAILABLE to avoid repeated syscalls.
-                    if status != E_CLOSED && status != E_FULL {
-                        self.stub.store(STUB_UNAVAILABLE, Ordering::Release);
+                    // Transient errors (callee not yet exported / restarting, table full,
+                    // or called while already inside a gate) stay unbound so a later call
+                    // can rebind. Permanent errors (UNAVAILABLE, E_RIGHTS, ERR_CAP_INVALID)
+                    // latch STUB_UNAVAILABLE via CAS to avoid repeated syscalls.
+                    if status != E_CLOSED && status != E_FULL && status != GATE_IN_GATE {
+                        let _ = self.stub.compare_exchange(
+                            STUB_UNBOUND,
+                            STUB_UNAVAILABLE,
+                            Ordering::Release,
+                            Ordering::Acquire,
+                        );
                     }
                     self.fallbacks.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
             },
             // SAFETY: only non-sentinel function pointers returned by `bind` are stored.
-            addr => unsafe { core::mem::transmute::<usize, GateStub>(addr) },
+            addr => (addr, unsafe { core::mem::transmute::<usize, GateStub>(addr) }),
         };
 
         let reply = stub(op, 0, 0, 0);
         if reply == GATE_DENIED || reply == GATE_PEER_DIED {
-            // Destroyed gate (e.g., SexDrive restarted) or callee fault: clear cached stub
-            // so a later call can rebind the fresh export, and fall back to IPC now.
-            self.stub.store(STUB_UNBOUND, Ordering::Release);
+            // Destroyed gate (e.g., SexDrive restarted) or callee fault: CAS-unbind only if
+            // the cache still holds the stub that failed, so a concurrent caller's freshly
+            // rebound stub is never clobbered.
+            let _ = self.stub.compare_exchange(
+                bound_addr,
+                STUB_UNBOUND,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
             self.fallbacks.fetch_add(1, Ordering::Relaxed);
             return None;
         }

@@ -62,15 +62,18 @@ fn nvme_write_one_block(offset:u64,size:u64,_src:u64)->u64{EFFECTS.lock().unwrap
 fn nvme_write_readback_proof(_:u64,_:u64,_:u64)->u64{panic!("not a proof request")}
 fn nvme_flush()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SYNC,0,0));0}
 fn device_sectors()->u64{2048}
-fn layout_word()->u64{0}
+fn layout_word()->u64{
+    let kind:u8=match unsafe{LENS}{Lens::Locked{..}=>4,Lens::Store{..}=>2,Lens::Whole=>1,Lens::Foreign(_)=>3,Lens::Unknown=>0};
+    gate_meta::pack_layout(kind,2048)
+}
 #[path="../apps/sexdrive/src/gate_meta.rs"]mod gate_meta;
 fn publish_block_meta(){gate_meta::publish(device_sectors(),layout_word(),powered_down());}
 fn serving_ahci()->bool{false}
 fn serving_virtio()->bool{false}
-fn disk_sectors()->u64{0}
+fn disk_sectors()->u64{2048}
 static POWERED_DOWN:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 fn powered_down()->bool{POWERED_DOWN.load(std::sync::atomic::Ordering::SeqCst)}
-fn block_shutdown()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SHUTDOWN,0,0));POWERED_DOWN.store(true,std::sync::atomic::Ordering::SeqCst);0}
+fn block_shutdown()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SHUTDOWN,0,0));POWERED_DOWN.store(true,std::sync::atomic::Ordering::SeqCst);publish_block_meta();0}
 // Device sleep (S3/s2idle): the real controller_ready rules; device effects are no-ops, no NVMe
 // sleep context is captured, so a wake without one acks failure.
 use std::sync::atomic::Ordering;
@@ -249,4 +252,21 @@ fn msg(op:u64)->Message{Message{type_id:op,caller_pd:27,arg0:400*512,arg1:512,ar
  assert_eq!(e.replies,baseline_replies);
  assert_eq!(e.device,baseline_device);
  assert_eq!(unsafe{HOST_BLOCK_BUF},baseline_buf);
+}
+#[test]fn gate_meta_tracks_raw_write_lock_and_shutdown(){
+ let _guard=TEST_LOCK.lock().unwrap();let tx=setup();
+ unsafe{LENS=Lens::Store{base:64,sectors:1024};}
+ publish_block_meta();
+ assert_eq!(gate_meta::block_meta_entry(BLOCK_CAPACITY,0,0,0),2048);
+ assert_eq!(gate_meta::block_meta_entry(BLOCK_LAYOUT,0,0,0),gate_meta::pack_layout(2,2048));
+ // BLOCK_RAW_WRITE over partition table (LBA 0) locks LENS and republishes gate_meta before reply.
+ tx.send(Message{arg0:0,arg1:512,arg2:17,..msg(BLOCK_RAW_WRITE)}).unwrap();
+ service_next_request(&mut None);
+ assert_eq!(gate_meta::block_meta_entry(BLOCK_LAYOUT,0,0,0),gate_meta::pack_layout(4,2048));
+ assert_eq!(gate_meta::block_meta_entry(BLOCK_CAPACITY,0,0,0),2048);
+ // BLOCK_SHUTDOWN sets powered_down=true: BLOCK_LAYOUT returns BLOCK_ERR_NO_DEVICE while BLOCK_CAPACITY stays valid.
+ tx.send(Message{arg0:0,arg1:0,arg2:0,..msg(BLOCK_SHUTDOWN)}).unwrap();
+ service_next_request(&mut None);
+ assert_eq!(gate_meta::block_meta_entry(BLOCK_LAYOUT,0,0,0),BLOCK_ERR_NO_DEVICE);
+ assert_eq!(gate_meta::block_meta_entry(BLOCK_CAPACITY,0,0,0),2048);
 }
