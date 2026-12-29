@@ -100,7 +100,7 @@ impl BuddyModel {
             self.page(head).prev.store(phys, Relaxed);
         }
         l.heads[order] = phys;
-        self.free_pages.fetch_add(1 << order, Relaxed);
+        self.free_pages.store(self.free_pages.load(Relaxed) + (1 << order), Relaxed);
     }
 
     fn unlink(&self, l: &mut Lists, order: usize, phys: u64) {
@@ -116,7 +116,7 @@ impl BuddyModel {
             self.page(next).prev.store(prev, Relaxed);
         }
         m.state.store(0, Relaxed);
-        self.free_pages.fetch_sub(1 << order, Relaxed);
+        self.free_pages.store(self.free_pages.load(Relaxed) - (1 << order), Relaxed);
     }
 
     fn free_head(&self, phys: u64, order: usize) -> bool {
@@ -199,10 +199,8 @@ impl BuddyModel {
         if keep < m.0 {
             let mut l = self.lock_lists();
             s.0.store(keep, Relaxed);
-            for &f in &m.1[keep..m.0] {
-                self.flip(f, MAG_CACHED, 0);
-                self.push_merged(&mut l, f, 0);
-            }
+            m.1[keep..m.0].iter().for_each(|&f| self.flip(f, MAG_CACHED, 0));
+            self.push_batch_list(&mut l, &m.1[keep..m.0]);
             m.0 = keep;
         }
     }
@@ -213,35 +211,95 @@ impl BuddyModel {
         }
     }
 
-    fn alloc_mag(&self, core_id: usize) -> Option<u64> {
-        let s = self.core_slot(core_id);
-        let mut g = s.1.lock().unwrap();
-        let m = &mut *g;
-        if m.0 == 0 {
-            let mut l = self.lock_lists();
-            for f in std::iter::from_fn(|| self.pop_list(&mut l, 0)).take(MAG_BATCH) {
-                self.flip(f, 0, MAG_CACHED);
-                m.1[m.0] = f;
-                m.0 += 1;
+    fn pop_batch_list(&self, l: &mut Lists, out: &mut [u64]) -> usize {
+        let mut got = 0;
+        while got < out.len() {
+            let rem = out.len() - got;
+            let want = ((usize::BITS - 1 - rem.leading_zeros()) as usize).min(MAX_ORDER);
+            let Some(mut o) = (0..=want)
+                .rev()
+                .chain(want + 1..=MAX_ORDER)
+                .find(|&o| l.heads[o] != NIL)
+            else {
+                break;
+            };
+            let phys = l.heads[o];
+            self.unlink(l, o, phys);
+            while (1usize << o) > rem {
+                o -= 1;
+                self.push(l, o, phys + (PAGE_SIZE << o));
             }
-            s.0.store(m.0, Release);
+            for (i, dst) in out[got..got + (1 << o)].iter_mut().enumerate() {
+                *dst = phys + i as u64 * PAGE_SIZE;
+            }
+            got += 1 << o;
         }
-        m.0 = m.0.checked_sub(1)?;
-        s.0.store(m.0, Release);
-        let f = m.1[m.0];
-        self.flip(f, MAG_CACHED, 0);
-        Some(f)
+        got
+    }
+
+    fn push_batch_list(&self, l: &mut Lists, addrs: &[u64]) {
+        let mut i = 0;
+        while i < addrs.len() {
+            let (base, mut o) = (addrs[i], 0);
+            while o < MAX_ORDER
+                && base & ((PAGE_SIZE << (o + 1)) - 1) == 0
+                && i + (2 << o) <= addrs.len()
+                && (1 << o..2 << o).all(|k| addrs[i + k] == base + k as u64 * PAGE_SIZE)
+            {
+                o += 1;
+            }
+            let n = 1 << o;
+            assert!(
+                addrs[i + 1..i + n]
+                    .iter()
+                    .all(|&p| self.page(p).state.load(Relaxed) == 0),
+                "BUDDY_DOUBLE_FREE"
+            );
+            self.push_merged(l, base, o);
+            i += n;
+        }
+    }
+
+    fn alloc_batch(&self, core_id: usize, out: &mut [u64]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let mut got = {
+            let s = self.core_slot(core_id);
+            let m = &mut *s.1.lock().unwrap();
+            let mut got = out.len().min(m.0);
+            m.0 -= got;
+            out[..got].copy_from_slice(&m.1[m.0..m.0 + got]);
+            out[..got].iter().for_each(|&f| self.flip(f, MAG_CACHED, 0));
+            s.0.store(m.0, Release);
+            if got < out.len() {
+                let rem = out.len() - got;
+                let mut l = self.lock_lists();
+                got += self.pop_batch_list(&mut l, &mut out[got..]);
+                if got == out.len() && rem < MAG_BATCH {
+                    m.0 = self.pop_batch_list(&mut l, &mut m.1[..MAG_BATCH - rem]);
+                    m.1[..m.0].iter().for_each(|&f| self.flip(f, 0, MAG_CACHED));
+                    s.0.store(m.0, Release);
+                }
+            }
+            got
+        };
+        if got < out.len() {
+            self.drain_mags();
+            got += self.with(|l| self.pop_batch_list(l, &mut out[got..]));
+        }
+        got
     }
 
     fn alloc(&self, core_id: usize, order: usize) -> Option<u64> {
+        if order == 0 {
+            let mut f = [0u64; 1];
+            return (self.alloc_batch(core_id, &mut f) == 1).then_some(f[0]);
+        }
         if order > MAX_ORDER {
             return None;
         }
-        match order {
-            0 => self.alloc_mag(core_id),
-            _ => self.with(|l| self.pop_list(l, order)),
-        }
-        .or_else(|| {
+        self.with(|l| self.pop_list(l, order)).or_else(|| {
             self.drain_mags();
             self.with(|l| self.pop_list(l, order))
         })
@@ -276,24 +334,44 @@ impl BuddyModel {
         self.with(|l| self.carve(l, phys));
     }
 
+    fn free_batch(&self, core_id: usize, addrs: &[u64]) {
+        assert!(addrs.iter().all(|&p| p % PAGE_SIZE == 0 && p != NIL), "BUDDY_FREE_SHAPE");
+        if addrs.is_empty() {
+            return;
+        }
+        let (s, mut spill) = (self.core_slot(core_id), addrs);
+        if addrs.len() < MAG_BATCH || s.0.load(Relaxed) < MAG_CAP {
+            let m = &mut *s.1.lock().unwrap();
+            let split = if addrs.len() < MAG_BATCH {
+                0
+            } else {
+                addrs.len().saturating_sub(MAG_CAP - m.0)
+            };
+            let tail = &addrs[split..];
+            tail.iter().for_each(|&p| self.flip(p, 0, MAG_CACHED));
+            if m.0 + tail.len() > MAG_CAP {
+                self.flush_mag(s, m, MAG_BATCH);
+            }
+            m.1[m.0..m.0 + tail.len()].copy_from_slice(tail);
+            m.0 += tail.len();
+            s.0.store(m.0, Release);
+            spill = &addrs[..split];
+        }
+        if !spill.is_empty() {
+            self.push_batch_list(&mut self.lock_lists(), spill);
+        }
+    }
+
     fn free(&self, core_id: usize, phys: u64, order: usize) {
         assert!(
             phys % (PAGE_SIZE << order) == 0 && phys != NIL && order <= MAX_ORDER,
             "BUDDY_FREE_SHAPE"
         );
-        if order != 0 {
-            return self.with(|l| self.push_merged(l, phys, order));
+        if order == 0 {
+            self.free_batch(core_id, &[phys]);
+        } else {
+            self.with(|l| self.push_merged(l, phys, order));
         }
-        let s = self.core_slot(core_id);
-        let mut g = s.1.lock().unwrap();
-        let m = &mut *g;
-        self.flip(phys, 0, MAG_CACHED);
-        if m.0 == MAG_CAP {
-            self.flush_mag(s, m, MAG_BATCH);
-        }
-        m.1[m.0] = phys;
-        m.0 += 1;
-        s.0.store(m.0, Release);
     }
 
     fn free_frames(&self) -> u64 {
@@ -607,6 +685,155 @@ fn multithreaded_smp_zero_duplicates_and_exact_conservation() {
 }
 
 #[test]
+fn alloc_batch_and_free_batch_lock_reduction_and_coalescing() {
+    let base = 4096 * PAGE_SIZE;
+    let b = BuddyModel::new(8192 + 4096, 4, true);
+    b.add_memory_region(base, 4096 * PAGE_SIZE);
+    assert_eq!(b.free_frames(), 4096);
+
+    for &n in &[256usize, 4096] {
+        let mut buf = vec![0u64; n];
+        let locks_before = b.global_locks.load(Relaxed);
+        assert_eq!(b.alloc_batch(0, &mut buf), n);
+        let alloc_locks = b.global_locks.load(Relaxed) - locks_before;
+        assert_eq!(alloc_locks, 1, "alloc_batch({n}) must take 1 global lock");
+        let unique: HashSet<u64> = buf.iter().copied().collect();
+        assert_eq!(unique.len(), n);
+        assert_eq!(b.free_frames(), (4096 - n) as u64);
+
+        let free_before = b.global_locks.load(Relaxed);
+        b.free_batch(0, &buf);
+        let free_locks = b.global_locks.load(Relaxed) - free_before;
+        assert_eq!(free_locks, 1, "free_batch({n}) must take 1 global lock");
+        assert_eq!(b.free_frames(), 4096);
+    }
+
+    // All 4096 pages must coalesce back into one aligned order-12 block!
+    let big = b.alloc(2, 12).expect("order-12 must coalesce after batch free");
+    assert_eq!(big, base);
+    assert_eq!(b.free_frames(), 0);
+    b.free(2, big, 12);
+    assert_eq!(b.free_frames(), 4096);
+}
+
+#[test]
+fn alloc_batch_non_power_of_two_oom_remote_drain_and_rollback() {
+    let b = BuddyModel::new(512, 4, true);
+    b.add_memory_region(PAGE_SIZE, 200 * PAGE_SIZE);
+
+    // Various non-power-of-two sizes + empty slice.
+    let mut empty = [];
+    assert_eq!(b.alloc_batch(0, &mut empty), 0);
+    b.free_batch(0, &empty);
+    for &sz in &[1usize, 3, 15, 16, 17, 31, 32, 33, 63, 64, 100, 199] {
+        let mut out = vec![0u64; sz];
+        assert_eq!(b.alloc_batch(0, &mut out), sz);
+        assert_eq!(b.free_frames(), (200 - sz) as u64);
+        assert_eq!(out.iter().copied().collect::<HashSet<_>>().len(), sz);
+        b.free_batch(0, &out);
+        assert_eq!(b.free_frames(), 200);
+    }
+
+    // Stash 32 frames on core 1 and 32 frames on core 2, drain rest on core 3.
+    let mut c1 = vec![0u64; 32];
+    let mut c2 = vec![0u64; 32];
+    assert_eq!(b.alloc_batch(1, &mut c1), 32);
+    assert_eq!(b.alloc_batch(2, &mut c2), 32);
+    let mut c3 = vec![0u64; 136];
+    assert_eq!(b.alloc_batch(3, &mut c3), 136);
+    assert_eq!(b.free_frames(), 0);
+    b.free_batch(1, &c1);
+    b.free_batch(2, &c2);
+    assert_eq!(b.free_pages.load(Relaxed), 0);
+    assert_eq!(b.free_frames(), 64);
+
+    // Core 0 asks for 80 frames: must reclaim all 64 from remote mags, return 64 (partial OOM).
+    let mut req = vec![0u64; 80];
+    let got = b.alloc_batch(0, &mut req);
+    assert_eq!(got, 64);
+    assert_eq!(b.free_frames(), 0);
+    // Rollback all 64 + c3 -> exact conservation!
+    b.free_batch(0, &req[..got]);
+    b.free_batch(3, &c3);
+    assert_eq!(b.free_frames(), 200);
+}
+
+#[test]
+#[should_panic(expected = "BUDDY_DOUBLE_FREE")]
+fn free_batch_small_double_free_at_capacity_boundary_panics() {
+    let b = BuddyModel::new(128, 2, true);
+    b.add_memory_region(PAGE_SIZE, 64 * PAGE_SIZE);
+    let mut held = vec![0u64; MAG_CAP];
+    assert_eq!(b.alloc_batch(0, &mut held), MAG_CAP);
+    b.free_batch(0, &held);
+    // Magazine is full (32). Double-freeing a frame in the upper half [16..32] MUST panic before flush!
+    b.free_batch(0, &[held[MAG_CAP - 1]]);
+}
+
+#[test]
+#[should_panic(expected = "BUDDY_DOUBLE_FREE")]
+fn free_batch_large_coalesced_run_double_free_panics() {
+    let b = BuddyModel::new(256, 2, true);
+    b.add_memory_region(64 * PAGE_SIZE, 128 * PAGE_SIZE);
+    let mut held = vec![0u64; 64];
+    assert_eq!(b.alloc_batch(0, &mut held), 64);
+    // Free page 1 individually so it sits MAG_CACHED while page 0 is still live.
+    b.free(1, held[1], 0);
+    // Batch-freeing the contiguous 64-page run MUST catch held[1] != 0!
+    b.free_batch(0, &held);
+}
+
+#[test]
+#[should_panic(expected = "BUDDY_FREE_SHAPE")]
+fn free_batch_rejects_unaligned_or_zero() {
+    let b = BuddyModel::new(64, 2, true);
+    b.add_memory_region(PAGE_SIZE, 32 * PAGE_SIZE);
+    let f = b.alloc(0, 0).unwrap();
+    b.free_batch(0, &[f, f + 1]);
+}
+
+#[test]
+fn multithreaded_smp_batch_alloc_free_zero_duplicates() {
+    const TOTAL: usize = 2048;
+    const THREADS: usize = 8;
+    let b = Arc::new(BuddyModel::new(TOTAL + 64, THREADS, true));
+    b.add_memory_region(64 * PAGE_SIZE, (TOTAL as u64) * PAGE_SIZE);
+    let owners: Arc<Vec<AtomicU8>> = Arc::new((0..TOTAL + 64).map(|_| AtomicU8::new(0)).collect());
+    let start = Arc::new(Barrier::new(THREADS));
+
+    let mut handles = Vec::new();
+    for core in 0..THREADS {
+        let b = Arc::clone(&b);
+        let owners = Arc::clone(&owners);
+        let start = Arc::clone(&start);
+        handles.push(std::thread::spawn(move || {
+            start.wait();
+            let mut batch = [0u64; 64];
+            for step in 0..400usize {
+                let want = ((step * 17 + core * 7) % 64) + 1;
+                let got = b.alloc_batch(core, &mut batch[..want]);
+                for &p in &batch[..got] {
+                    let idx = (p / PAGE_SIZE) as usize;
+                    assert_eq!(owners[idx].swap(1, AcqRel), 0, "DUPLICATE BATCH phys={p:#x}");
+                }
+                for &p in &batch[..got] {
+                    let idx = (p / PAGE_SIZE) as usize;
+                    assert_eq!(owners[idx].swap(0, AcqRel), 1);
+                }
+                b.free_batch(core, &batch[..got]);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(b.free_frames(), TOTAL as u64);
+    assert!(owners.iter().all(|o| o.load(Acquire) == 0));
+    b.drain_mags();
+    assert_eq!(b.free_pages.load(Acquire), TOTAL as u64);
+}
+
+#[test]
 fn source_contract_matches_allocator_rs() {
     let path = option_env!("CARGO_MANIFEST_DIR")
         .map(|d| format!("{d}/../kernel/src/memory/allocator.rs"))
@@ -624,4 +851,8 @@ fn source_contract_matches_allocator_rs() {
     assert!(src.contains("INITIALIZED.load(Acquire)"));
     assert!(src.contains("self.drain_mags();"));
     assert!(src.contains("self.active_mags()"));
+    assert!(src.contains("pub fn alloc_batch(&self, out: &mut [u64]) -> usize"));
+    assert!(src.contains("pub fn free_batch(&self, addrs: &[u64])"));
+    assert!(src.contains("fn pop_batch_list("));
+    assert!(src.contains("fn push_batch_list("));
 }
