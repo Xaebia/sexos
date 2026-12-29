@@ -9,7 +9,7 @@ drive Aftercare's window. The gate checks:
   the empty folders /data/backup and /data/restore.
 * `run aftercare @/data/src @/data/backup @/data/restore`: S chooses /data/src as the
   source, D chooses /data/backup as the destination, U creates a repository there with
-  a password typed twice (Argon2id 24 MiB, 2 passes; unlocking must take under 2 s), B backs up: three
+  a password typed twice (Argon2id 64 MiB, 3 passes per RFC 9106 / #1675; unlocking must take under 4 s), B backs up: three
   new files.
 * Spindle's `rm` deletes docs/letter.txt. In Aftercare, L lists the one snapshot and
   Enter browses it down to /data/src/docs; R restores letter.txt where it was. The
@@ -169,8 +169,9 @@ def main():
   s=len(t());q.key('ret')
   o=g['wait'](r'\[aftercare\.unlock\] result=(\S+) ms=(\d+)\n',s,300)
   assert o[1]=='ok',o[0]
-  # The app's lowered Argon2 cost keeps unlocking under 2 s on this emulated CPU.
-  assert int(o[2])<2000 and int(w[2])<2000,(o[0],w[0])
+  # RFC 9106 Argon2id (64 MiB, 3 passes; 3db741ee7c / #1675) is 4x the original 24 MiB x 2 cost
+  # (TCG mean ~1.65 s across 7 green MQ runs, peaking at 2.28 s on #2007); allow < 4 s.
+  assert int(o[2])<4000 and int(w[2])<4000,(o[0],w[0])
   g['wait'](r'\[aftercare\.snapshots\] count=1\n',s,60)
   result['unlock_ms']=int(o[2]);result['wrong_password']='refused'
   close()
