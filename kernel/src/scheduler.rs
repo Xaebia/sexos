@@ -283,63 +283,40 @@ const _: () = assert!(advisory::MAX_ADVISORY_STREAK == URGENT_STREAK);
 /// Strictly zero-AI, zero-float, zero-alloc, zero-SSE; when `Off`, `tick()` and
 /// `take_queued()` execute the unchanged baseline path after one `Acquire` load.
 pub static SCHED_ADVISORY_SWITCH: advisory::AdvisorySwitch = advisory::AdvisorySwitch::off();
-struct SchedAdvisoryState {
+struct SchedAdvisoryGlobal {
     slot: advisory::AdvisorySlot,
-    gate: advisory::ShadowRegretTracker,
+    consecutive_regressions: u32,
+    kill_tripped: bool,
 }
-impl SchedAdvisoryState {
-    const fn new() -> Self {
-        Self {
-            slot: advisory::AdvisorySlot::disabled(),
-            gate: advisory::ShadowRegretTracker::new(advisory::ShadowGateConfig::sched_default()),
-        }
-    }
-}
-static SCHED_ADVISORY_STATE: spin::Mutex<SchedAdvisoryState> = spin::Mutex::new(SchedAdvisoryState::new());
-
-/// Per-core advisory tracking state so cross-core ticks never compute bogus
-/// `burst = now_tick - other_core_last_tick` or contaminate each other's predictors.
-struct CoreAdvisoryState {
-    consumer: advisory::AdvisoryConsumer,
-    predictor: advisory::ShadowBurstPredictor,
-    last_tick: u64,
-    last_task_id: u64,
-    has_last: bool,
-}
-impl CoreAdvisoryState {
-    const fn new() -> Self {
-        Self {
-            consumer: advisory::AdvisoryConsumer::with_defaults(task_ownership::MAX_CORES as u16),
-            predictor: advisory::ShadowBurstPredictor::new(advisory::DEFAULT_COOLDOWN_EPOCHS),
-            last_tick: 0,
-            last_task_id: 0,
-            has_last: false,
-        }
-    }
-}
+static SCHED_ADVISORY_GLOBAL: spin::Mutex<SchedAdvisoryGlobal> = spin::Mutex::new(SchedAdvisoryGlobal {
+    slot: advisory::AdvisorySlot::disabled(),
+    consecutive_regressions: 0,
+    kill_tripped: false,
+});
 
 /// Update the shared advisory policy slot consumed by `Shadow`/`On` scheduler hooks.
 pub fn set_advisory_slot(slot: advisory::AdvisorySlot) {
-    SCHED_ADVISORY_STATE.lock().slot = slot;
+    SCHED_ADVISORY_GLOBAL.lock().slot = slot;
 }
 
-/// Record a paired counterfactual scheduler observation (`stock_ns`, `soma_ns`, `violation`)
-/// and enforce the fail-closed kill-switch against `SCHED_ADVISORY_SWITCH`.
-/// A safety violation while in `On` mode latches `kill_tripped` permanently until reset.
-pub fn record_advisory_pair(stock_ns: i64, soma_ns: i64, violation: bool) {
-    let mut st = SCHED_ADVISORY_STATE.lock();
-    st.gate.record(stock_ns, soma_ns, violation);
+/// Record a paired advisory outcome (`stock_ns`, `soma_ns`, `violation`).
+/// In `On` mode, any safety violation or `MAX_CONSECUTIVE_REGRESSIONS` latches kill and reverts to `Off`.
+pub fn record_advisory_outcome(stock_ns: i64, soma_ns: i64, violation: bool) {
+    let mut st = SCHED_ADVISORY_GLOBAL.lock();
+    let mut kill = st.kill_tripped;
     if violation && SCHED_ADVISORY_SWITCH.is_on() {
-        st.gate.trip_kill();
+        kill = true;
     }
-    let _ = st.gate.enforce_switch(&SCHED_ADVISORY_SWITCH);
-}
-
-#[cold]
-fn advisory_snapshot() -> Option<(advisory::AdvisorySlot, bool)> {
-    let st = SCHED_ADVISORY_STATE.try_lock()?;
-    let killed = st.gate.enforce_switch(&SCHED_ADVISORY_SWITCH);
-    Some((st.slot, killed))
+    if soma_ns > stock_ns {
+        st.consecutive_regressions = st.consecutive_regressions.saturating_add(1);
+        if st.consecutive_regressions >= advisory::MAX_CONSECUTIVE_REGRESSIONS { kill = true; }
+    } else if !violation {
+        st.consecutive_regressions = 0;
+    }
+    if kill {
+        st.kill_tripped = true;
+        SCHED_ADVISORY_SWITCH.kill();
+    }
 }
 /// An interactive task whose time ran out keeps its class this many turns in a row,
 /// then waits behind the normal queue once: a long repaint gets most of its core, and
@@ -404,7 +381,7 @@ pub struct Scheduler {
     urgent_streak: AtomicU32,
     /// Bound strictly to `urgent_streak`; incremented only when an urgent task is dispatched.
     advisory_streak: AtomicU32,
-    advisory: spin::Mutex<CoreAdvisoryState>,
+    advisory: spin::Mutex<advisory::CoreAdvisoryState>,
     pub current_task: AtomicPtr<Task>,
     pending_outgoing: AtomicPtr<Task>,
     retry_cursor: AtomicU32,
@@ -459,7 +436,7 @@ impl Scheduler {
             steal_cursor: AtomicU32::new(0),
             urgent_streak: AtomicU32::new(0),
             advisory_streak: AtomicU32::new(0),
-            advisory: spin::Mutex::new(CoreAdvisoryState::new()),
+            advisory: spin::Mutex::new(advisory::CoreAdvisoryState::new()),
             current_task: AtomicPtr::new(ptr::null_mut()),
             pending_outgoing: AtomicPtr::new(ptr::null_mut()),
             retry_cursor: AtomicU32::new(0),
@@ -480,53 +457,29 @@ impl Scheduler {
 
     #[cold]
     fn advisory_urgent_limit_on(&self) -> u32 {
-        if self.advisory_streak.load(R) >= advisory::MAX_ADVISORY_STREAK {
-            return 0;
-        }
-        let Some((slot, killed)) = advisory_snapshot() else { return URGENT_STREAK; };
-        if killed { return URGENT_STREAK; }
-        let Some(core_adv) = self.advisory.try_lock() else { return URGENT_STREAK; };
-        if core_adv.predictor.is_tripped() { return URGENT_STREAK; }
-        let bounds = core_adv.consumer.bounds();
+        if self.advisory_streak.load(R) >= advisory::MAX_ADVISORY_STREAK { return 0; }
+        let (slot, killed) = match SCHED_ADVISORY_GLOBAL.try_lock() {
+            Some(st) => (st.slot, st.kill_tripped),
+            None => return URGENT_STREAK,
+        };
+        if killed { SCHED_ADVISORY_SWITCH.kill(); return URGENT_STREAK; }
         let now_tick = crate::interrupts::TICKS.load(R);
-        match slot.validate_or_fallback(
-            now_tick,
-            bounds.max_cores,
-            bounds.min_confidence_q16,
-            bounds.max_prefetch_pages,
-            bounds.max_spp,
-        ) {
+        match slot.validate_defaults(now_tick, task_ownership::MAX_CORES as u16) {
             Ok(_) => advisory::MAX_ADVISORY_STREAK,
             Err(_) => URGENT_STREAK,
         }
     }
 
     #[cold]
-    fn record_advisory_tick(&self, mode: advisory::AdvisoryMode, next_task: &Task, sliced: bool) {
-        let slot_snap = if mode != advisory::AdvisoryMode::Off {
-            advisory_snapshot()
-        } else {
-            None
-        };
+    fn record_advisory_tick(&self, mode: advisory::AdvisoryMode, next_task: &Task) {
+        let slot = (mode == advisory::AdvisoryMode::Shadow)
+            .then(|| SCHED_ADVISORY_GLOBAL.try_lock().map(|st| st.slot))
+            .flatten();
         let Some(mut core_adv) = self.advisory.try_lock() else { return; };
         let now_tick = crate::interrupts::TICKS.load(R);
-        if core_adv.has_last {
-            let burst = now_tick.wrapping_sub(core_adv.last_tick);
-            let prev = core_adv.last_task_id;
-            // Scheduler ticks do not carry a fault virtual page address; pass 0 honestly
-            // rather than aliasing protection-domain IDs as page addresses.
-            let _ = core_adv.predictor.observe(prev, burst, 0, now_tick);
-        }
-        core_adv.last_tick = now_tick;
-        core_adv.last_task_id = next_task.id as u64;
-        core_adv.has_last = true;
-        let _ = sliced;
-        if mode == advisory::AdvisoryMode::Shadow {
-            if let Some((slot, _)) = slot_snap {
-                // Counterfactual evaluation only; scheduling decision is untouched.
-                let CoreAdvisoryState { ref mut consumer, ref predictor, .. } = *core_adv;
-                let _ = consumer.evaluate_guarded(&slot, now_tick, predictor);
-            }
+        let _ = core_adv.record_tick(now_tick, next_task.id as u64);
+        if let Some(slot) = slot {
+            let _ = core_adv.evaluate_slot(&slot, now_tick, task_ownership::MAX_CORES as u16);
         }
     }
 
@@ -619,7 +572,7 @@ impl Scheduler {
         }
         let adv_mode = SCHED_ADVISORY_SWITCH.mode();
         if adv_mode != advisory::AdvisoryMode::Off {
-            self.record_advisory_tick(adv_mode, unsafe { &*next_task }, self.sliced.load(R));
+            self.record_advisory_tick(adv_mode, unsafe { &*next_task });
         }
         note_latency(unsafe { &*next_task });
         let pd = unsafe { (*next_task).context.pd_id };
