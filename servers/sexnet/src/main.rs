@@ -36,8 +36,6 @@ mod irq_wait;
 extern crate sex_rt;
 mod source_binding;
 mod restricted;
-#[allow(dead_code)]
-mod x9_dma_fast;
 // One BOOT Net main task owns this fixed error-only backing. No large stack
 // temporary or provider state is created while denying unsupported requests.
 static mut SOURCE_DENIALS:source_denial::Outbox=source_denial::Outbox::new();
@@ -561,6 +559,8 @@ pub extern "C" fn _start() -> ! {
     // `[net.engine]` every 10 s while frames move: queue depths and held frames, so a slow
     // or dropped connection shows whether the stack or the link was the bottleneck.
     let mut engine_report_at=0u64;let mut engine_last=(0u64,0u64);let mut link_tx_full=0u64;
+    // Next request returned in registers when a synchronous reply coalesced into `pdx_reply_recv` (103).
+    let mut next_req:Option<sex_pdx::PdxMessage>=None;
     loop {
         restriction.poll(&mut restricted::Kernel,|effect|match effect {
             sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>{
@@ -899,7 +899,7 @@ pub extern "C" fn _start() -> ! {
         let req = if pending {
             // One message per device turn; no startup polling loop can starve
             // cleanup or ordinary service calls. try_listen yields when empty.
-            match sex_pdx::pdx_try_listen_raw(0) {
+            match next_req.take().or_else(|| sex_pdx::pdx_try_listen_raw(0)) {
                 // Service fast-path `web::OP` immediately without an extra pre-reply yield;
                 // preserve fairness by yielding on non-fast-path messages.
                 Some(req) => { if wifi_transport{wifi::note_message(req.caller_pd);} if req.type_id!=sex_pdx::web::OP{sex_pdx::sys_yield();} req },
@@ -942,6 +942,8 @@ pub extern "C" fn _start() -> ! {
                     continue;
                 },
             }
+        } else if let Some(req) = next_req.take() {
+            req
         } else if device.is_none()&&usb_config.is_some() {
             // Waiting for a USB adapter to be plugged in (or to forget one pulled out):
             // look again every 100 ticks.
@@ -981,8 +983,32 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if restriction.message(sex_pdx::restricted_helper_provider::Message{caller:sex_pdx::restricted_helper::Subject{pd:req.caller_pd,task:req.caller_task},opcode:req.type_id,words:[req.arg0,req.arg1,req.arg2]},&restricted::JOURNAL,&mut restricted::Kernel){restricted::publish(&restriction);continue;}
+        // Coalesce `pdx_reply` + blocking `pdx_listen_raw(0)` into one `pdx_reply_recv`
+        // (syscall 103, 4 -> 2 ring crossings) only when the next turn would block
+        // unconditionally — never while device/timer/USB/Wi-Fi polling or replies wait.
+        macro_rules! can_reply_recv {
+            () => {
+                !pending
+                    && !(device.is_none() && usb_config.is_some())
+                    && !wifi.as_ref().is_some_and(|w| w.pending() || w.link_up())
+            };
+        }
+        macro_rules! reply_fast {
+            ($caller:expr, $word:expr) => {{
+                let caller = $caller;
+                let word = $word;
+                if can_reply_recv!() {
+                    match sex_pdx::ipc_recv::pdx_reply_recv(caller, word) {
+                        Ok(m) => next_req = m,
+                        Err(()) => { let _ = pdx_reply(caller, word); }
+                    }
+                } else {
+                    let _ = pdx_reply(caller, word);
+                }
+            }};
+        }
         if restricted::denied(req.caller_pd){
-            if req.type_id==sex_pdx::web::OP{let _=pdx_reply(req.caller_pd,sex_pdx::web::reply((req.arg0&0xff_ffff) as u32,sex_pdx::web::DENIED,0));}
+            if req.type_id==sex_pdx::web::OP{reply_fast!(req.caller_pd,sex_pdx::web::reply((req.arg0&0xff_ffff) as u32,sex_pdx::web::DENIED,0));}
             continue;
         }
         if let Some((n,acked))=app_custody.reborn(&mut sex_pdx::app_lifecycle::KernelAuthority,req.type_id,req.caller_pd as u64,[req.arg0,req.arg1,req.arg2]){
@@ -1017,12 +1043,12 @@ pub extern "C" fn _start() -> ! {
         if app_custody.is_retired(req.caller_pd) {continue}
         if req.type_id==sex_pdx::vpn::OP&&req.arg0>=sex_pdx::vpn::BASE{
             // WireGuard (Spindle's `vpn`): one word, answered at once.
-            pdx_reply(req.caller_pd,vpn::get().request(req.caller_pd as u32,req.arg0,req.arg1,req.arg2,network_config.as_ref()));
+            reply_fast!(req.caller_pd,vpn::get().request(req.caller_pd as u32,req.arg0,req.arg1,req.arg2,network_config.as_ref()));
             continue;
         }
         if req.type_id==sex_pdx::wifi_status::OP{
             // The desktop's view of Wi-Fi (Spindle's `wifi`): one word, answered at once.
-            pdx_reply(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
+            reply_fast!(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
             continue;
         }
         if req.type_id==sex_pdx::network_time::OP{
@@ -1034,7 +1060,7 @@ pub extern "C" fn _start() -> ! {
                 nt::STATUS=>web.time.status(sex_pdx::get_ticks()),
                 _=>nt::DENIED,
             };
-            pdx_reply(req.caller_pd,reply);
+            reply_fast!(req.caller_pd,reply);
             continue;
         }
         if req.type_id==sex_pdx::web::OP{
@@ -1042,7 +1068,15 @@ pub extern "C" fn _start() -> ! {
                 Some(owner)=>web.handle(owner,req.arg0,req.arg1,transport.as_mut(),sex_pdx::get_ticks()),
                 None=>sex_pdx::web::reply((req.arg0&0xFF_FFFF)as u32,sex_pdx::web::DENIED,0),
             };
-            if pdx_reply(req.caller_pd,word)!=0{
+            let delivered=if can_reply_recv!(){
+                match sex_pdx::ipc_recv::pdx_reply_recv(req.caller_pd,word){
+                    Ok(m)=>{next_req=m;true},
+                    Err(())=>false,
+                }
+            }else{
+                pdx_reply(req.caller_pd,word)==0
+            };
+            if !delivered{
                 let idx=web_replies.iter().position(|s|s.is_some_and(|(pd,_)|pd==req.caller_pd))
                     .or_else(||web_replies.iter().position(|s|s.is_none()));
                 if let Some(i)=idx{web_replies[i]=Some((req.caller_pd,word));}
@@ -1157,7 +1191,7 @@ pub extern "C" fn _start() -> ! {
             }else{
                 // Invalid traffic cannot reserve/mutate a job. This rejection
                 // carries no effect receipt; a full reply queue remains bounded.
-                pdx_reply(req.caller_pd,sex_pdx::network_job::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_job::DENIED));
+                reply_fast!(req.caller_pd,sex_pdx::network_job::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_job::DENIED));
             }
             continue;
         }
@@ -1165,11 +1199,11 @@ pub extern "C" fn _start() -> ! {
             let request=sex_pdx::network_dns::Request::decode([req.arg0,req.arg1,req.arg2]);
             if let (Some(owner),Ok(request))=(network_request_owner(req.caller_pd,req.caller_task),request){
                 if !dns.handle(owner,request,sex_pdx::get_ticks(),outbound.owner().is_some(),&mut DnsWire(transport.as_mut())){sex_pdx::serial_record!("[net.dns.request.backpressure] owner={} seq={} effects=0 pending_receipt=retained",owner.pd,request.seq);}
-            }else{pdx_reply(req.caller_pd,sex_pdx::network_dns::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_dns::DENIED));}
+            }else{reply_fast!(req.caller_pd,sex_pdx::network_dns::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_dns::DENIED));}
             continue;
         }
         let result = handle_call(req.type_id, req.arg0, req.arg1);
-        pdx_reply(req.caller_pd, result);
+        reply_fast!(req.caller_pd, result);
     }
 }
 
