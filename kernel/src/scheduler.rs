@@ -446,7 +446,7 @@ pub struct Scheduler {
 static ADMISSION_BACKLOG: AtomicU32 = AtomicU32::new(0);
 /// Global round-robin cursor across `DOMAIN_REGISTRY` so a persistently full core
 /// at high domain IDs cannot starve lower IDs when `ADMISSION_BACKLOG` re-arms.
-static RETRY_CURSOR: AtomicU32 = AtomicU32::new(0);
+static RETRY_CURSOR: AtomicU64 = AtomicU64::new(0);
 const RETRY_BATCH: u32 = 32;
 /// Partners may take turns ahead of the queue this many times in a row; then
 /// everything queued gets its turn first.
@@ -770,9 +770,9 @@ impl Scheduler {
         if ADMISSION_BACKLOG.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(RETRY_BATCH))).is_err() { return; }
         let total = crate::program_records::BASE + crate::program_records::count();
         if total == 0 { return; }
-        let start = RETRY_CURSOR.fetch_add(RETRY_BATCH, R);
+        let start = RETRY_CURSOR.fetch_add(RETRY_BATCH as u64, R);
         for off in 0..RETRY_BATCH {
-            let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(start.wrapping_add(off) % total) else { continue };
+            let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get((start.wrapping_add(off as u64) % total as u64) as u32) else { continue };
             for t in [pd.main_task.load(A), pd.trampoline_task.load(A)] {
                 if !t.is_null() && unsafe { (*t).state.needs_admission() } { self.admit_task(t); }
             }
@@ -1284,7 +1284,7 @@ static ACTIVE_SWITCHES: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_LOG_BUDGET: AtomicU64 = AtomicU64::new(600);
 fn tick_elapsed(start: &AtomicU64, now: u64, period: u64) -> bool {
     let s = start.load(R);
-    now.wrapping_sub(s) >= period && start.compare_exchange(s, now, R, R).is_ok()
+    now.saturating_sub(s) >= period && start.compare_exchange(s, now, R, R).is_ok()
 }
 fn note_dispatch(pd: u64) {
     if ACTIVE_LOG_BUDGET.load(R) == 0 { return; }

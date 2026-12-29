@@ -446,6 +446,73 @@ fn persistently_full_high_id_queue_never_starves_low_id_domain() {
 }
 
 #[test]
+fn retry_cursor_u64_never_skips_domains_across_u32_max_boundary() {
+    // Regression test for u32 wrap discontinuity: when TOTAL does not divide 2^32
+    // (e.g. TOTAL=96, 2^32 % 96 == 64), wrapping AtomicU32 across u32::MAX jumps
+    // from residue 63 straight to 0 and skips domains 64..96 (stranding id=95 while
+    // backlog drains to 0). AtomicU64 remains continuous across u32::MAX.
+    const TOTAL: usize = 96;
+    const BATCH: u32 = 32;
+    const TARGET: usize = 95;
+    const INIT_U32: u32 = u32::MAX - 63;
+
+    // 1. Negative control: AtomicU32 skips id=95 across the u32::MAX boundary and drains to 0.
+    {
+        let queue: BoundedQueue<MockTask, 4> = BoundedQueue::new();
+        let mut task = Box::new(MockTask::new(TARGET as u64));
+        let ptr = &mut *task as *mut MockTask;
+        assert!(task.state.activate());
+        let backlog = AtomicU32::new(TOTAL as u32 + BATCH);
+        let cursor = AtomicU32::new(INIT_U32);
+        while backlog.load(A) != 0 {
+            if backlog.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(BATCH))).is_err() {
+                continue;
+            }
+            let start = cursor.fetch_add(BATCH, R);
+            for off in 0..BATCH {
+                let id = (start.wrapping_add(off) % TOTAL as u32) as usize;
+                if id == TARGET && unsafe { (*ptr).state.needs_admission() } {
+                    assert_eq!(unsafe { (*ptr).state.try_admit(|| queue.try_push(ptr)) }, Admission::Published);
+                }
+            }
+        }
+        assert_eq!(backlog.load(A), 0);
+        assert!(
+            unsafe { (*ptr).state.needs_admission() },
+            "negative control: u32 cursor wrap must skip id=95 when TOTAL=96"
+        );
+    }
+
+    // 2. Fixed AtomicU64 cursor visits all 96 domains continuously across u32::MAX and admits id=95.
+    {
+        let queue: BoundedQueue<MockTask, 4> = BoundedQueue::new();
+        let mut task = Box::new(MockTask::new(TARGET as u64));
+        let ptr = &mut *task as *mut MockTask;
+        assert!(task.state.activate());
+        let backlog = AtomicU32::new(TOTAL as u32 + BATCH);
+        let cursor = AtomicU64::new(INIT_U32 as u64);
+        let mut visited = [false; TOTAL];
+        while backlog.load(A) != 0 {
+            if backlog.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(BATCH))).is_err() {
+                continue;
+            }
+            let start = cursor.fetch_add(BATCH as u64, R);
+            for off in 0..BATCH {
+                let id = (start.wrapping_add(off as u64) % TOTAL as u64) as usize;
+                visited[id] = true;
+                if id == TARGET && unsafe { (*ptr).state.needs_admission() } {
+                    assert_eq!(unsafe { (*ptr).state.try_admit(|| queue.try_push(ptr)) }, Admission::Published);
+                }
+            }
+        }
+        assert!(visited.iter().all(|&v| v), "every domain 0..96 must be visited across u32::MAX");
+        assert_eq!(unsafe { (*ptr).state.snapshot().phase }, Phase::Queued);
+        assert_eq!(queue.steal(), ptr);
+        assert_eq!(backlog.load(A), 0);
+    }
+}
+
+#[test]
 fn note_dispatch_dirty_check_idempotence_and_budget_zero_fast_path() {
     struct ActiveTracker {
         win_mask: AtomicU64,
@@ -476,7 +543,7 @@ fn note_dispatch_dirty_check_idempotence_and_budget_zero_fast_path() {
         }
         fn tick_elapsed(&self, start: &AtomicU64, now: u64, period: u64) -> bool {
             let s = start.load(R);
-            if now.wrapping_sub(s) >= period {
+            if now.saturating_sub(s) >= period {
                 self.rmw_ops.fetch_add(1, R);
                 start.compare_exchange(s, now, R, R).is_ok()
             } else {
@@ -531,6 +598,16 @@ fn note_dispatch_dirty_check_idempotence_and_budget_zero_fast_path() {
     assert_eq!(packed >> 48, 5, "5 distinct domains (1,2,3,4,5) in first second");
     assert_eq!((packed >> 32) & 0xFFFF, 4, "window peak was 4 (domains 1..=4)");
     assert_eq!(packed & 0xFFFF_FFFF, 1000, "exact sum of per-core switch_at");
+
+    // Cross-core stale `now < start` (e.g. now=999 after win_start/sec_start=1000) must not wrap or double-log.
+    let rmw_after_log1 = tracker.rmw_ops.load(R);
+    assert!(!tracker.tick_elapsed(&tracker.win_start, 999, 10));
+    assert!(!tracker.tick_elapsed(&tracker.sec_start, 999, 1000));
+    assert_eq!(tracker.rmw_ops.load(R), rmw_after_log1, "stale now < start must perform zero CAS");
+    tracker.note_dispatch(5, 999, &cores);
+    assert_eq!(tracker.logs.load(R), 1, "stale now < start must never double-log");
+    assert_eq!(tracker.win_start.load(R), 1000);
+    assert_eq!(tracker.sec_start.load(R), 1000);
 
     // Second 1-second rollover exhausts budget (2 -> 1 -> 0).
     for _ in 0..25 {
@@ -609,21 +686,22 @@ fn kernel_scheduler_source_preserves_cacheline_diet_and_dekker_invariants() {
     assert!(src.contains("if !SCHEDULERS[core as usize].polling.load(Ordering::SeqCst)"));
     assert!(src.matches("core::sync::atomic::fence(Ordering::SeqCst);").count() >= 3);
 
-    // 3. note_dispatch zero-budget early return & dirty-check before fetch_or.
+    // 3. note_dispatch zero-budget early return, saturating tick_elapsed & dirty-check before fetch_or.
     assert!(src.contains("if ACTIVE_LOG_BUDGET.load(R) == 0 { return; }"));
     assert!(src.contains("if m.load(R) & bit == 0 { m.fetch_or(bit, R); }"));
+    assert!(src.contains("now.saturating_sub(s) >= period"));
 
     // 4. Online-bounded purge_handoff & rearm.
     assert!(src.contains("fn online_schedulers() -> &'static [Scheduler]"));
     assert!(src.contains("for s in online_schedulers()"));
     assert!(!src.contains("for s in SCHEDULERS.iter()"), "unbounded 128-core scan must not return");
 
-    // 5. Admission backlog gate & independent round-robin cursor on retry_admission.
+    // 5. Admission backlog gate & independent 64-bit round-robin cursor on retry_admission.
     assert!(src.contains("static ADMISSION_BACKLOG: AtomicU32 = AtomicU32::new(0);"));
-    assert!(src.contains("static RETRY_CURSOR: AtomicU32 = AtomicU32::new(0);"));
+    assert!(src.contains("static RETRY_CURSOR: AtomicU64 = AtomicU64::new(0);"));
     assert!(src.contains("if ADMISSION_BACKLOG.load(A) == 0 { return; }"));
     assert!(src.contains("ADMISSION_BACKLOG.fetch_max(total.saturating_add(RETRY_BATCH), AR);"));
-    assert!(src.contains("let start = RETRY_CURSOR.fetch_add(RETRY_BATCH, R);"));
+    assert!(src.contains("let start = RETRY_CURSOR.fetch_add(RETRY_BATCH as u64, R);"));
 
     // 6. Verified-dead bring-up code stays deleted; required anchors stay intact.
     for dead in [
