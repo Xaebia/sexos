@@ -51,8 +51,7 @@ pub fn handle_cow(pd: u32, addr: u64, error: u64) -> bool {
     let mut frame = entry & FRAME;
     if shared(entry, worlds.parked[page]) {
         let Some(copy) = records::pool_take() else { return false };
-        crate::boot_memory::copy_frame(frame, copy);
-        frame = copy;
+        frame = copy.copy_from(frame, crate::boot_memory::copy_frame);
         worlds.copies += 1;
     }
     unsafe { leaves.add(page).write_volatile(own(entry, frame)); }
