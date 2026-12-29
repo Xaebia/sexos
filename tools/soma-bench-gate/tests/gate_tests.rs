@@ -1101,11 +1101,19 @@ fn abi_parity_live_6way_and_extra_mirror_mutation_detection() {
         dvfs_res.mismatches
     );
 
-    // Mutating `jepa.rs` (`JEPA_DOMAIN_RAY_HOUSE = 6 -> 9` and `VERIFY_RAY_ENERGY_CONSERVED`) must fail.
+    // Mutating unified `jepa.rs` (replacing `sex_soma_abi::` re-export/alias with drifted values) must fail.
     let orig_jepa = fs::read_to_string(&ray_jepa_mirror).expect("read jepa mirror");
     let mutated_jepa = orig_jepa
-        .replacen("JEPA_DOMAIN_RAY_HOUSE: u16 = 6;", "JEPA_DOMAIN_RAY_HOUSE: u16 = 9;", 1)
-        .replacen("VERIFY_RAY_ENERGY_CONSERVED: u16 = 1 << 3;", "VERIFY_RAY_ENERGY_CONSERVED: u16 = 1 << 4;", 1);
+        .replacen(
+            "pub const JEPA_DOMAIN_RAY_HOUSE: u16 = sex_soma_abi::JepaDomain::RayHouse as u16;",
+            "pub const JEPA_DOMAIN_RAY_HOUSE: u16 = sex_soma_abi::JepaDomain::OsKernel as u16;",
+            1,
+        )
+        .replacen(
+            "pub use sex_soma_abi::VERIFY_RAY_ENERGY_CONSERVED;",
+            "pub const VERIFY_RAY_ENERGY_CONSERVED: u16 = 1 << 4;",
+            1,
+        );
     assert_ne!(mutated_jepa, orig_jepa, "mutation target not found in jepa.rs");
     let jepa_path = tmp.write("jepa.rs", &mutated_jepa);
     let jepa_res = abi_parity::check_abi_parity_with_mirrors(
@@ -1125,6 +1133,25 @@ fn abi_parity_live_6way_and_extra_mirror_mutation_detection() {
         jepa_res.mismatches.iter().any(|m| m.contains("VERIFY_RAY_ENERGY_CONSERVED")),
         "{:?}",
         jepa_res.mismatches
+    );
+
+    // Spoofed `pub use sex_soma_abi::*;` inside a comment or string literal must fail closed.
+    let spoof_mirror = tmp.write(
+        "spoof_mirror.rs",
+        "// pub use sex_soma_abi::*;\npub const S: &str = \"pub use sex_soma_abi::*;\";\n",
+    );
+    let spoof_res = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&kernel_advisory),
+        &[&spoof_mirror],
+    )
+    .expect("spoof extra mirror");
+    assert!(!spoof_res.passed);
+    assert!(
+        spoof_res.mismatches.iter().any(|m| m.contains("no recognized ABI constants")),
+        "{:?}",
+        spoof_res.mismatches
     );
 
     // Empty extra mirror must fail closed (never silently skipped).
@@ -1448,7 +1475,7 @@ pub const VERIFY_PKU_BOUNDS: u16 =
         c_drift.mismatches
     );
 
-    // Live `tools/ray-jepa-bench/src/abi.rs` passes as an extra_mirror, and mutation fails!
+    // Live unified `tools/ray-jepa-bench/src/abi.rs` re-exports `sex_soma_abi::*` and passes.
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.parent().unwrap().parent().unwrap();
     let jepa_abi = root.join("tools/ray-jepa-bench/src/abi.rs");
@@ -1460,25 +1487,97 @@ pub const VERIFY_PKU_BOUNDS: u16 =
     )
     .expect("extra mirror ray-jepa-bench/src/abi.rs");
     assert!(ok_extra.passed, "mismatches={:?}", ok_extra.mismatches);
+    assert!(
+        ok_extra
+            .checked_sources
+            .iter()
+            .any(|s| s.contains("abi.rs (re-exported from sex_soma_abi)")),
+        "checked_sources={:?}",
+        ok_extra.checked_sources
+    );
 
-    let mut_extra = tmp.write(
-        "bad_abi.rs",
-        &fs::read_to_string(&jepa_abi)
-            .unwrap()
-            .replace("pub pad: u16,\n    pub reserved: [u8; 4],", "pub reserved: [u8; 4],\n    pub pad: u16,"),
+    // Negative mutation test: `pub use sex_soma_abi::*;` + conflicting `VERIFY_RAY_ENERGY_CONSERVED`
+    // MUST still fail parity (drift can never hide behind a fake `pub use`).
+    let orig_jepa_abi = fs::read_to_string(&jepa_abi).expect("read jepa abi.rs");
+    let bad_reexport_const = tmp.write(
+        "bad_reexport_const.rs",
+        &format!(
+            "{orig_jepa_abi}\npub const VERIFY_RAY_ENERGY_CONSERVED: u16 = 999;\n"
+        ),
+    );
+    let bad_const_res = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&bad_reexport_const],
+    )
+    .expect("reexport + wrong verify const");
+    assert!(!bad_const_res.passed);
+    assert!(
+        bad_const_res
+            .mismatches
+            .iter()
+            .any(|m| m.contains("VERIFY_RAY_ENERGY_CONSERVED") && m.contains("999")),
+        "{:?}",
+        bad_const_res.mismatches
+    );
+
+    // Negative mutation test: `pub use sex_soma_abi::*;` + duplicate SurpriseEvent with broken layout
+    // MUST still fail parity.
+    let bad_reexport_struct = tmp.write(
+        "bad_reexport_struct.rs",
+        &format!(
+            "{orig_jepa_abi}\n\
+#[repr(C, align(64))]\n\
+pub struct SurpriseEvent {{\n\
+    pub epoch: u64,\n\
+    pub domain: u16,\n\
+    pub tile_or_id: u16,\n\
+    pub surprise_q16: u32,\n\
+    pub energy_budget: u32,\n\
+    pub confidence_q16: u16,\n\
+    pub verifier_flags: u16,\n\
+    pub hyp_fp16: u16,\n\
+    pub reserved: [u8; 4],\n\
+    pub pad: u16,\n\
+    pub latent_hash: [u8; 8],\n\
+    pub telepathy: [u8; 16],\n\
+    pub tail_reserved: [u8; 8],\n\
+}}\n"
+        ),
     );
     let bad_extra = abi_parity::check_abi_parity_with_mirrors(
         &rust_abi,
         &c_header,
         Some(&fixed_k),
-        &[&mut_extra],
+        &[&bad_reexport_struct],
     )
-    .expect("mutated extra mirror");
+    .expect("reexport + bad SurpriseEvent");
     assert!(!bad_extra.passed);
     assert!(
         bad_extra.mismatches.iter().any(|m| m.contains("SurpriseEvent layout offset")),
         "{:?}",
         bad_extra.mismatches
+    );
+
+    // Negative mutation test: `pub use sex_soma_abi::*;` + duplicate TelepathyPacket without size assert
+    // MUST fail closed.
+    let bad_reexport_telepathy = tmp.write(
+        "bad_reexport_telepathy.rs",
+        &format!("{orig_jepa_abi}\npub struct TelepathyPacket(pub [u8; 32]);\n"),
+    );
+    let bad_tel_res = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&bad_reexport_telepathy],
+    )
+    .expect("reexport + duplicate TelepathyPacket");
+    assert!(!bad_tel_res.passed);
+    assert!(
+        bad_tel_res.mismatches.iter().any(|m| m.contains("TelepathyPacket")),
+        "{:?}",
+        bad_tel_res.mismatches
     );
 }
 
