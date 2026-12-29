@@ -251,28 +251,142 @@ fn build_lps<T: PartialEq>(needle: &[T]) -> Vec<usize> {
     lps
 }
 
-/// Zero-alloc linear-time exact byte matcher with first+last byte skip.
+/// Borrow-free 8-lane SWAR byte equality mask (bit 7 of lane `k` is set iff byte `k` matches).
+/// Exact for all byte values `0x00..=0xFF`, including adjacent `(needle, needle ^ 1)` pairs.
+#[inline(always)]
+fn swar_eq(word: u64, splat: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let x = word ^ splat;
+    !(((x & LO7).wrapping_add(LO7)) | x | LO7)
+}
+
+/// Borrow-free 8-lane SWAR byte match against a pre-lowercased ASCII byte.
+#[inline(always)]
+fn swar_eq_ci(word: u64, splat_lo: u64, is_alpha: bool) -> u64 {
+    let folded = if is_alpha { word | 0x2020_2020_2020_2020 } else { word };
+    swar_eq(folded, splat_lo)
+}
+
+#[inline(always)]
+fn load_u64_le(bytes: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
+}
+
+/// 32-byte-unrolled SWAR scan returning the first index in `from..hay.len() - m + 1`
+/// where `first` and `last` match (`last` is loaded only on `first` hits).
+#[inline(always)]
+fn scan_first_last_swar(
+    hay: &[u8],
+    from: usize,
+    m: usize,
+    first: u8,
+    first_alpha: bool,
+    last: u8,
+    last_alpha: bool,
+    ci: bool,
+) -> Option<usize> {
+    let len = hay.len();
+    if from + m > len { return None; }
+    let a = &hay[..len - m + 1];
+    let b = &hay[m - 1..len];
+    let sf = u64::from_ne_bytes([first; 8]);
+    let sl = u64::from_ne_bytes([last; 8]);
+    let eq1 = |w| if ci { swar_eq_ci(w, sf, first_alpha) } else { swar_eq(w, sf) };
+    let eq2 = |w| if ci { swar_eq_ci(w, sl, last_alpha) } else { swar_eq(w, sl) };
+    let mut i = from;
+    while i + 32 <= a.len() {
+        let m0 = eq1(load_u64_le(a, i));
+        let m1 = eq1(load_u64_le(a, i + 8));
+        let m2 = eq1(load_u64_le(a, i + 16));
+        let m3 = eq1(load_u64_le(a, i + 24));
+        if (m0 | m1 | m2 | m3) != 0 {
+            for (off, mf) in [(0, m0), (8, m1), (16, m2), (24, m3)] {
+                if mf != 0 {
+                    let mask = mf & eq2(load_u64_le(b, i + off));
+                    if mask != 0 { return Some(i + off + (mask.trailing_zeros() >> 3) as usize); }
+                }
+            }
+        }
+        i += 32;
+    }
+    while i + 8 <= a.len() {
+        let mf = eq1(load_u64_le(a, i));
+        if mf != 0 {
+            let mask = mf & eq2(load_u64_le(b, i));
+            if mask != 0 { return Some(i + (mask.trailing_zeros() >> 3) as usize); }
+        }
+        i += 8;
+    }
+    while i < a.len() {
+        let ok_f = if ci { ascii_eq_ci(a[i], first, first_alpha) } else { a[i] == first };
+        let ok_l = if ci { ascii_eq_ci(b[i], last, last_alpha) } else { b[i] == last };
+        if ok_f && ok_l { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// 32-byte-unrolled SWAR scan emitting all single-byte matches.
+#[inline(always)]
+fn scan_one_byte_swar(hay: &[u8], byte: u8, is_alpha: bool, ci: bool, hit: &mut dyn FnMut(usize, usize)) {
+    let splat = u64::from_ne_bytes([byte; 8]);
+    let eq = |w| if ci { swar_eq_ci(w, splat, is_alpha) } else { swar_eq(w, splat) };
+    let mut i = 0usize;
+    while i + 32 <= hay.len() {
+        let m0 = eq(load_u64_le(hay, i));
+        let m1 = eq(load_u64_le(hay, i + 8));
+        let m2 = eq(load_u64_le(hay, i + 16));
+        let m3 = eq(load_u64_le(hay, i + 24));
+        if (m0 | m1 | m2 | m3) != 0 {
+            for (off, mut mask) in [(0, m0), (8, m1), (16, m2), (24, m3)] {
+                while mask != 0 {
+                    let at = i + off + (mask.trailing_zeros() >> 3) as usize;
+                    hit(at, at + 1);
+                    mask &= mask - 1;
+                }
+            }
+        }
+        i += 32;
+    }
+    while i + 8 <= hay.len() {
+        let mut mask = eq(load_u64_le(hay, i));
+        while mask != 0 {
+            let at = i + (mask.trailing_zeros() >> 3) as usize;
+            hit(at, at + 1);
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    while i < hay.len() {
+        if if ci { ascii_eq_ci(hay[i], byte, is_alpha) } else { hay[i] == byte } { hit(i, i + 1); }
+        i += 1;
+    }
+}
+
+/// Zero-alloc, zero-`unsafe`, linear-time exact byte matcher with 32-byte SWAR first+last skip.
 #[inline]
 fn find_exact_bytes(hay: &[u8], needle: &[u8], lps: &[usize], hit: &mut dyn FnMut(usize, usize)) {
     let m = needle.len();
     let len = hay.len();
     if m == 0 || m > len { return; }
     let first = needle[0];
+    if m == 1 {
+        scan_one_byte_swar(hay, first, false, false, hit);
+        return;
+    }
     let last = needle[m - 1];
     let mut i = 0usize;
     let mut j = 0usize;
     while i < len {
         if j == 0 {
-            if i + m > len { break; }
-            while i + m <= len && !(hay[i] == first && hay[i + m - 1] == last) { i += 1; }
-            if i + m > len { break; }
-            if m == 1 {
-                hit(i, i + 1);
-                i += 1;
+            let Some(at) = scan_first_last_swar(hay, i, m, first, false, last, false, false) else { break };
+            if m == 2 {
+                hit(at, at + 2);
+                i = at + 2;
                 continue;
             }
             j = 1;
-            i += 1;
+            i = at + 1;
             continue;
         }
         if hay[i] == needle[j] {
@@ -295,7 +409,7 @@ fn ascii_eq_ci(b: u8, lo: u8, is_alpha: bool) -> bool {
     if is_alpha { (b | 0x20) == lo } else { b == lo }
 }
 
-/// Zero-alloc linear-time ASCII case-insensitive byte matcher with first+last byte skip.
+/// Zero-alloc, zero-`unsafe`, linear-time ASCII case-insensitive byte matcher with 32-byte SWAR skip.
 #[inline]
 fn find_ascii_ci_bytes(hay: &[u8], needle_lower: &[u8], lps: &[usize], hit: &mut dyn FnMut(usize, usize)) {
     let m = needle_lower.len();
@@ -303,29 +417,28 @@ fn find_ascii_ci_bytes(hay: &[u8], needle_lower: &[u8], lps: &[usize], hit: &mut
     if m == 0 || m > len { return; }
     let first_lo = needle_lower[0];
     let first_alpha = first_lo.is_ascii_lowercase();
+    if m == 1 {
+        scan_one_byte_swar(hay, first_lo, first_alpha, true, hit);
+        return;
+    }
     let last_lo = needle_lower[m - 1];
     let last_alpha = last_lo.is_ascii_lowercase();
     let mut i = 0usize;
     let mut j = 0usize;
     while i < len {
         if j == 0 {
-            while i + m <= len
-                && !(ascii_eq_ci(hay[i], first_lo, first_alpha)
-                    && ascii_eq_ci(hay[i + m - 1], last_lo, last_alpha))
-            {
-                i += 1;
-            }
-            if i + m > len { break; }
-            if m == 1 {
-                hit(i, i + 1);
-                i += 1;
+            let Some(at) = scan_first_last_swar(hay, i, m, first_lo, first_alpha, last_lo, last_alpha, true) else { break };
+            if m == 2 {
+                hit(at, at + 2);
+                i = at + 2;
                 continue;
             }
             j = 1;
-            i += 1;
+            i = at + 1;
             continue;
         }
-        if hay[i].to_ascii_lowercase() == needle_lower[j] {
+        let target = needle_lower[j];
+        if ascii_eq_ci(hay[i], target, target.is_ascii_lowercase()) {
             j += 1;
             i += 1;
             if j == m {
@@ -460,3 +573,81 @@ impl Finder {
 /// search needs (no expansions such as `ß` to `ss`).
 #[inline]
 fn fold_char(c: char) -> char { if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) } }
+#[cfg(test)]
+mod swar_tests {
+    use super::*;
+
+    fn naive_exact(hay: &[u8], needle: &[u8]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if needle.is_empty() || needle.len() > hay.len() { return out; }
+        let mut i = 0;
+        while i + needle.len() <= hay.len() {
+            if &hay[i..i + needle.len()] == needle {
+                out.push((i, i + needle.len()));
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn naive_ci(hay: &[u8], needle_lo: &[u8]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if needle_lo.is_empty() || needle_lo.len() > hay.len() { return out; }
+        let mut i = 0;
+        while i + needle_lo.len() <= hay.len() {
+            if hay[i..i + needle_lo.len()].iter().zip(needle_lo).all(|(&a, &b)| a.to_ascii_lowercase() == b) {
+                out.push((i, i + needle_lo.len()));
+                i += needle_lo.len();
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn swar_exact_and_ci_match_naive_across_all_bytes_and_tails() {
+        // Includes adjacent (b, b^1) pairs to guard against SWAR subtraction borrow bugs.
+        let mut all: Vec<u8> = (0u8..=255).collect();
+        for b in 0u8..=255 { all.push(b); all.push(b ^ 1); }
+        for b in 0u8..=255 {
+            let n = [b];
+            let lps = build_lps(&n);
+            let mut got = Vec::new();
+            find_exact_bytes(&all, &n, &lps, &mut |s, e| got.push((s, e)));
+            assert_eq!(got, naive_exact(&all, &n), "exact byte {b:#x}");
+
+            let lo = [b.to_ascii_lowercase()];
+            let lps_ci = build_lps(&lo);
+            let mut got_ci = Vec::new();
+            find_ascii_ci_bytes(&all, &lo, &lps_ci, &mut |s, e| got_ci.push((s, e)));
+            assert_eq!(got_ci, naive_ci(&all, &lo), "ci byte {b:#x}");
+        }
+        // Lengths spanning 0..40 tails, overlaps, ASCII alpha borders, and adversarial KMP.
+        let rep = format!("{}b", "a".repeat(20_000));
+        let pat = format!("{}b", "a".repeat(512));
+        for n in ["x", "xy", "aa", "aaa", "abab", "AZaz@[`{", "needle", pat.as_str()] {
+            let nb = n.as_bytes();
+            let nl: Vec<u8> = nb.iter().map(|b| b.to_ascii_lowercase()).collect();
+            let (lps, lps_ci) = (build_lps(nb), build_lps(&nl));
+            for pad in 0..40usize {
+                let mut h = vec![b'.'; pad];
+                h.extend_from_slice(b"aAbBcC@Z[`{a");
+                h.extend_from_slice(nb);
+                h.extend_from_slice(&vec![b'x'; pad % 9]);
+                let (mut ge, mut gc) = (Vec::new(), Vec::new());
+                find_exact_bytes(&h, nb, &lps, &mut |s, e| ge.push((s, e)));
+                find_ascii_ci_bytes(&h, &nl, &lps_ci, &mut |s, e| gc.push((s, e)));
+                assert_eq!(ge, naive_exact(&h, nb), "exact pad={pad} n={}", n.len());
+                assert_eq!(gc, naive_ci(&h, &nl), "ci pad={pad} n={}", n.len());
+            }
+            if n == pat.as_str() {
+                let mut ge = Vec::new();
+                find_exact_bytes(rep.as_bytes(), nb, &lps, &mut |s, e| ge.push((s, e)));
+                assert_eq!(ge, naive_exact(rep.as_bytes(), nb));
+            }
+        }
+    }
+}
