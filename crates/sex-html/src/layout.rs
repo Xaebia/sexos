@@ -302,15 +302,37 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
         alloc::vec![0; node_count]
     } else {
         let flow_rank = below as u32;
-        let mut rank: Vec<Option<u32>> = alloc::vec![None; node_count];
-        for &(n, seq) in &l.positioned {
-            if let Some(i) = order.iter().position(|&q| q == seq) { rank[n] = Some(if i < below { i as u32 } else { i as u32 + 1 }); }
+        let max_seq = l.positioned.iter().map(|&(_, s)| s as usize + 1).max().unwrap_or(0);
+        let mut slot_of: Vec<u32> = alloc::vec![u32::MAX; max_seq];
+        for (i, &q) in order.iter().enumerate() {
+            if let Some(slot) = slot_of.get_mut(q as usize) {
+                if *slot == u32::MAX {
+                    *slot = i as u32;
+                }
+            }
         }
-        (0..node_count).map(|n| {
-            let mut p = Some(n);
-            while let Some(q) = p { if let Some(r) = rank[q] { return r; } p = dom.nodes[q].parent; }
-            flow_rank
-        }).collect()
+        let mut rank: Vec<u32> = alloc::vec![u32::MAX; node_count];
+        for &(n, seq) in &l.positioned {
+            let i = slot_of[seq as usize];
+            if i != u32::MAX {
+                rank[n] = if (i as usize) < below { i } else { i + 1 };
+            }
+        }
+        let mut layers = alloc::vec![flow_rank; node_count];
+        let mut stack: Vec<(NodeId, u32)> = Vec::with_capacity(64);
+        for root_id in 0..node_count {
+            if dom.nodes[root_id].parent.is_none() {
+                stack.push((root_id, flow_rank));
+            }
+        }
+        while let Some((n, inherited)) = stack.pop() {
+            let cur = if rank[n] != u32::MAX { rank[n] } else { inherited };
+            layers[n] = cur;
+            for &c in &dom.nodes[n].children {
+                stack.push((c, cur));
+            }
+        }
+        layers
     };
     let bg = |n: Option<NodeId>| n.and_then(|n| styles[n].as_ref()).map_or(0, |s| s.background);
     let background = match (bg(html), bg(body)) { (h, _) if h >> 24 != 0 => h, (_, b) if b >> 24 != 0 => b, _ => 0xFFFF_FFFF };
@@ -523,32 +545,48 @@ fn resolve_clips(items: Vec<Item>, affines: &[[f32; 6]]) -> (Vec<(Item, u64)>, V
 /// z-index (negative z-indexes under normal flow), and drops the markers. Returns
 /// the layers' sequence numbers in paint order and how many paint under normal flow.
 fn layer_order(items: &mut Vec<(Item, u64)>) -> (Vec<u32>, usize) {
-    if !items.iter().any(|i| marker(&i.0).is_some()) { return (Vec::new(), 0); }
+    let total_in = items.len();
     // Each layer: its sort key (the path of (z, seq) through enclosing stacking
     // contexts) and its items.
     let mut layers: Vec<(Vec<(i32, u32)>, Vec<(Item, u64)>)> = Vec::new();
-    let mut flow: Vec<(Item, u64)> = Vec::new();
+    let mut flow: Vec<(Item, u64)> = Vec::with_capacity(total_in);
     // Open layers: index into `layers`, and whether it starts a stacking context.
     let mut open: Vec<(usize, bool)> = Vec::new();
+    // Stack of currently open stacking-context indices in `layers` for O(1) lookup.
+    let mut open_ctx: Vec<usize> = Vec::new();
     for item in core::mem::take(items) {
         match marker(&item.0) {
             Some((kind, z, seq)) if kind != LAYER_END => {
-                let context = open.iter().rev().find(|o| o.1).map(|o| layers[o.0].0.clone()).unwrap_or_default();
-                let mut key = context;
+                let mut key = open_ctx.last().map(|&idx| layers[idx].0.clone()).unwrap_or_default();
                 key.push((if kind == LAYER_BEGIN { z } else { 0 }, seq));
+                let idx = layers.len();
                 layers.push((key, Vec::new()));
-                open.push((layers.len() - 1, kind == LAYER_BEGIN));
+                let is_ctx = kind == LAYER_BEGIN;
+                open.push((idx, is_ctx));
+                if is_ctx {
+                    open_ctx.push(idx);
+                }
             }
-            Some(_) => { open.pop(); }
+            Some(_) => {
+                if let Some((_, is_ctx)) = open.pop() {
+                    if is_ctx {
+                        open_ctx.pop();
+                    }
+                }
+            }
             None => match open.last() { Some(&(i, _)) => layers[i].1.push(item), None => flow.push(item) },
         }
+    }
+    if layers.is_empty() {
+        *items = flow;
+        return (Vec::new(), 0);
     }
     let mut order: Vec<usize> = (0..layers.len()).collect();
     order.sort_by(|&a, &b| layers[a].0.cmp(&layers[b].0));
     let seqs: Vec<u32> = order.iter().map(|&i| layers[i].0.last().unwrap().1).collect();
     let (below, above): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|&i| layers[i].0[0].0 < 0);
     let below_count = below.len();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(total_in);
     // The root's background stays first.
     let mut flow = flow.into_iter();
     if let Some(first) = flow.next() { out.push(first); }
@@ -695,38 +733,42 @@ impl<'a> Layout<'a> {
         let r = self.block_inner(n, x, y, cw, force_width);
         // Boxes positioned inside: this box's padding box holds them (the viewport, for
         // the root and for fixed boxes).
-        let mut pending: Vec<(NodeId, i32, i32)> = self.abs.drain(abs_mark..).collect();
-        let pad = self.boxes.iter().rev().find(|(b, _)| *b == n).map(|(_, b)| [b[0] + s.border[LEFT], b[1] + s.border[TOP], b[2] - s.border[LEFT] - s.border[RIGHT], b[3] - s.border[TOP] - s.border[BOTTOM]]);
-        let view = [0, 0, self.viewport.0, if self.viewport.1 > 0 { self.viewport.1 } else { r.height }];
-        // This box's overflow clip closed with its content; its absolute boxes (not fixed
-        // ones) are clipped to the same padding box.
-        let clip = (s.overflow_clip && !is_root).then_some(pad).flatten();
-        let mut clipping = false;
-        // Placing an absolute subtree can discover fixed descendants that bubble
-        // back to the root. Visit them before the next sibling, rather than losing
-        // the newly queued boxes after a one-shot drain. Each DOM node can be
-        // placed at most once in a valid tree; cap even malformed work at that size.
-        pending.reverse();
-        for _ in 0..self.dom.nodes.len() {
-            let Some((c, sx, sy)) = pending.pop() else { break };
-            let fixed = self.style(c).map_or(false, |cs| cs.position == style::Position::Fixed);
-            if is_root {
-                self.place_abs(c, sx, sy, view);
-                let next = pending.len();
-                pending.extend(self.abs.drain(abs_mark..));
-                pending[next..].reverse();
-            }
-            else if fixed { self.abs.push((c, sx, sy)); }
-            else {
-                if let (Some([px, py, pw, ph]), false) = (clip, clipping) {
-                    self.has_clip = true;
-                    self.items.push(Item::Rect { x: px, y: py, w: CLIP_BEGIN, h: ph, color: 0, radius: pw });
-                    clipping = true;
+        if self.abs.len() > abs_mark {
+            let mut pending: Vec<(NodeId, i32, i32)> = self.abs.drain(abs_mark..).collect();
+            let found_box = self.boxes[b0..].iter().rev().find(|(b, _)| *b == n)
+                .or_else(|| self.boxes[..b0].iter().rev().find(|(b, _)| *b == n));
+            let pad = found_box.map(|(_, b)| [b[0] + s.border[LEFT], b[1] + s.border[TOP], b[2] - s.border[LEFT] - s.border[RIGHT], b[3] - s.border[TOP] - s.border[BOTTOM]]);
+            let view = [0, 0, self.viewport.0, if self.viewport.1 > 0 { self.viewport.1 } else { r.height }];
+            // This box's overflow clip closed with its content; its absolute boxes (not fixed
+            // ones) are clipped to the same padding box.
+            let clip = (s.overflow_clip && !is_root).then_some(pad).flatten();
+            let mut clipping = false;
+            // Placing an absolute subtree can discover fixed descendants that bubble
+            // back to the root. Visit them before the next sibling, rather than losing
+            // the newly queued boxes after a one-shot drain. Each DOM node can be
+            // placed at most once in a valid tree; cap even malformed work at that size.
+            pending.reverse();
+            for _ in 0..self.dom.nodes.len() {
+                let Some((c, sx, sy)) = pending.pop() else { break };
+                let fixed = self.style(c).map_or(false, |cs| cs.position == style::Position::Fixed);
+                if is_root {
+                    self.place_abs(c, sx, sy, view);
+                    let next = pending.len();
+                    pending.extend(self.abs.drain(abs_mark..));
+                    pending[next..].reverse();
                 }
-                self.place_abs(c, sx, sy, pad.unwrap_or(view));
+                else if fixed { self.abs.push((c, sx, sy)); }
+                else {
+                    if let (Some([px, py, pw, ph]), false) = (clip, clipping) {
+                        self.has_clip = true;
+                        self.items.push(Item::Rect { x: px, y: py, w: CLIP_BEGIN, h: ph, color: 0, radius: pw });
+                        clipping = true;
+                    }
+                    self.place_abs(c, sx, sy, pad.unwrap_or(view));
+                }
             }
+            if clipping { self.items.push(Item::Rect { x: 0, y: 0, w: CLIP_END, h: 0, color: 0, radius: 0 }); }
         }
-        if clipping { self.items.push(Item::Rect { x: 0, y: 0, w: CLIP_END, h: 0, color: 0, radius: 0 }); }
         if matches!(s.position, style::Position::Relative | style::Position::Sticky) {
             let dx = s.inset[LEFT].resolve(cw).or_else(|| s.inset[RIGHT].resolve(cw).map(|v| -v)).unwrap_or(0);
             let dy = s.inset[TOP].resolve(0).or_else(|| s.inset[BOTTOM].resolve(0).map(|v| -v)).unwrap_or(0);
@@ -736,7 +778,9 @@ impl<'a> Layout<'a> {
         if s.position == style::Position::Sticky {
             if let Some(top) = s.inset[TOP].resolve(self.viewport.1.max(0)) {
                 let parent = self.dom.nodes[n].parent.unwrap_or(n) as u32;
-                let (by, bh) = self.boxes.iter().rev().find(|(b, _)| *b == n).map_or((y + r.margin_top, r.height), |(_, b)| (b[1], b[3]));
+                let found_box = self.boxes[b0..].iter().rev().find(|(b, _)| *b == n)
+                    .or_else(|| self.boxes[..b0].iter().rev().find(|(b, _)| *b == n));
+                let (by, bh) = found_box.map_or((y + r.margin_top, r.height), |(_, b)| (b[1], b[3]));
                 self.has_sticky = true;
                 self.items.insert(i0, Item::Rect { x: 0, y: by, w: STICKY_BEGIN, h: top, color: parent, radius: bh });
                 self.items.push(Item::Rect { x: 0, y: 0, w: STICKY_END, h: 0, color: 0, radius: 0 });
