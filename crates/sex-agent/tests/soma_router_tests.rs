@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Integration tests for `sex_agent::soma_router`.
 
+use sex_agent::local_ai::{
+    AiError, AiJobStatus, AiTaskKind, ComputeBackend, ComputeDevice, LocalAiDispatcher,
+};
 use sex_agent::soma_router::{
     AgentRunSpec, BurstClass, DvfsPhase, HardwareBudget, JepaDomain, KvBudgetError, KvFormat,
-    KvGeometry, Outcome, RouteReason, RouteTier, SomaAgentRouter, SomaRouterConfig,
-    DEFAULT_MAX_DEVICE_TEMP_C, GIB, MIB, VERIFY_ALL_KNOWN, VERIFY_AUDIO_ECHOGRAM,
+    KvGeometry, KvMemoryStrategy, Outcome, RouteReason, RouteTier, SomaAgentRouter,
+    SomaRouterConfig, DEFAULT_MAX_DEVICE_TEMP_C, GIB, MIB, VERIFY_ALL_KNOWN, VERIFY_AUDIO_ECHOGRAM,
     VERIFY_AUDIO_PHASE_PLV, VERIFY_COMPILER_OR_KANI, VERIFY_NONE, VERIFY_PKU_BOUNDS,
     VERIFY_RAY_ENERGY_CONSERVED, VERIFY_SCHED_DEADLINE,
 };
@@ -453,5 +456,518 @@ fn route_with_device_enforces_health_thermal_and_live_vram_bounds() {
             )
             .tier,
         RouteTier::EscalateProvider
+    );
+}
+
+fn rtx_3070_device(
+    total_vram_mb: u32,
+    reserved_vram_mb: u32,
+    healthy: bool,
+    temperature_c: u8,
+) -> ComputeDevice {
+    ComputeDevice {
+        backend: ComputeBackend::SexGpuNv,
+        name: String::from("RTX 3070"),
+        total_vram_mb,
+        reserved_vram_mb,
+        used_vram_mb: 0,
+        healthy,
+        temperature_c,
+    }
+}
+
+fn submit_llm(ai: &mut LocalAiDispatcher, max_tokens: u32, now_ms: u64) -> String {
+    ai.submit_job(
+        AiTaskKind::LlmCompletion {
+            model: String::from("soma-local"),
+            prompt_tokens: 0,
+            max_tokens,
+        },
+        None,
+        10,
+        false,
+        now_ms,
+    )
+}
+
+#[test]
+fn live_rtx3070_8gib_routes_turbo_kv_dvfs_and_reserves_exact_vram() {
+    let mut ai = LocalAiDispatcher::new();
+    let gpu = rtx_3070_device(8_192, 512, true, 58);
+    assert_eq!(gpu.available_vram_mb(), 7_680);
+    assert_eq!(gpu.available_vram_bytes(), 7_680 * MIB);
+    assert!(!gpu.is_overheated());
+    ai.register_device(gpu);
+
+    let router = default_8gb_router();
+
+    // 1. Short context fits FP16 -> FastLocal, Prefill + Decode hints, exact reservation & release.
+    let j_fp16 = submit_llm(&mut ai, 16_384, 100);
+    let spec_fp16 = AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(16_384);
+    let d_fp16 = ai
+        .dispatch_with_soma_router(&j_fp16, &router, &spec_fp16, 110)
+        .unwrap();
+    assert_eq!(d_fp16.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_fp16.route.tier, RouteTier::FastLocal);
+    assert_eq!(d_fp16.route.selected_kv_format, Some(KvFormat::Fp16));
+    assert_eq!(d_fp16.route.kv_budget_bytes, 3_072 * MIB);
+    assert_eq!(d_fp16.device_available_vram_bytes, 7_680 * MIB);
+    assert_eq!(d_fp16.device_temperature_c, Some(58));
+    assert_eq!(d_fp16.prefill_dvfs_phase, DvfsPhase::Prefill);
+    assert_eq!(d_fp16.dvfs_phase, DvfsPhase::Decode);
+    assert_eq!(ai.job(&j_fp16).unwrap().status, AiJobStatus::Dispatched);
+    assert_eq!(ai.job(&j_fp16).unwrap().vram_required_mb, 6_656);
+    assert_eq!(
+        ai.device(ComputeBackend::SexGpuNv).unwrap().used_vram_mb,
+        6_656
+    );
+    assert_eq!(
+        ai.device(ComputeBackend::SexGpuNv)
+            .unwrap()
+            .available_vram_mb(),
+        1_024
+    );
+
+    // Calling dispatch again on an already-dispatched job fails cleanly.
+    assert_eq!(
+        ai.dispatch_with_soma_router(&j_fp16, &router, &spec_fp16, 111),
+        Err(AiError::InvalidState)
+    );
+    assert_eq!(
+        ai.dispatch_with_soma_router("missing-job", &router, &spec_fp16, 111),
+        Err(AiError::JobNotFound)
+    );
+
+    // While j_fp16 holds 6_656 MiB, only 1_024 MiB remain live -> second job escalates.
+    let j_contended = submit_llm(&mut ai, 1_024, 115);
+    let d_contended = ai
+        .dispatch_with_soma_router(
+            &j_contended,
+            &router,
+            &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(1_024),
+            116,
+        )
+        .unwrap();
+    assert_eq!(d_contended.backend, None);
+    assert_eq!(d_contended.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_contended.route.reason, RouteReason::KvBudgetExceeded);
+    assert_eq!(d_contended.device_available_vram_bytes, 1_024 * MIB);
+    assert_eq!(d_contended.dvfs_phase, DvfsPhase::Idle);
+    assert_eq!(d_contended.prefill_dvfs_phase, DvfsPhase::Idle);
+
+    // Finishing j_fp16 releases the exact 6_656 MiB reservation.
+    ai.finish_job(&j_fp16, true, "done", 120).unwrap();
+    assert_eq!(ai.device(ComputeBackend::SexGpuNv).unwrap().used_vram_mb, 0);
+
+    // 2. Medium-long context (80k) picks Bits3Qjl1 (3.56x) and reserves 4_608 + 2_813 = 7_421 MiB.
+    let j_b3 = submit_llm(&mut ai, 80_000, 130);
+    let d_b3 = ai
+        .dispatch_with_soma_router(
+            &j_b3,
+            &router,
+            &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(80_000),
+            131,
+        )
+        .unwrap();
+    assert_eq!(d_b3.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_b3.route.selected_kv_format, Some(KvFormat::Bits3Qjl1));
+    assert_eq!(d_b3.prefill_dvfs_phase, DvfsPhase::Prefill);
+    assert_eq!(d_b3.dvfs_phase, DvfsPhase::Decode);
+    assert_eq!(ai.job(&j_b3).unwrap().vram_required_mb, 7_421);
+    ai.finish_job(&j_b3, true, "done", 140).unwrap();
+
+    // 3. Long code-repair context (100k) picks Bits2Qjl1 + VerifiedLocal + Burst + compiler gate.
+    let j_b2 = submit_llm(&mut ai, 100_000, 150);
+    let d_b2 = ai
+        .dispatch_with_soma_router(
+            &j_b2,
+            &router,
+            &AgentRunSpec::new(&["rust"], 0, true, false).with_expected_output_tokens(100_000),
+            151,
+        )
+        .unwrap();
+    assert_eq!(d_b2.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_b2.route.tier, RouteTier::VerifiedLocal);
+    assert_eq!(d_b2.route.selected_kv_format, Some(KvFormat::Bits2Qjl1));
+    assert_ne!(d_b2.route.verifier_flags & VERIFY_COMPILER_OR_KANI, 0);
+    assert_eq!(d_b2.prefill_dvfs_phase, DvfsPhase::Prefill);
+    assert_eq!(d_b2.dvfs_phase, DvfsPhase::Burst);
+    // 100_000 output + 64 craft tokens ("rust") * 28_672 B = 2_869_035_008 B -> ceil 2_737 MiB;
+    // 4_608 MiB weights + 2_737 MiB KV = 7_345 MiB.
+    assert_eq!(ai.job(&j_b2).unwrap().vram_required_mb, 7_345);
+    ai.finish_job(&j_b2, true, "verified", 160).unwrap();
+
+    // 4. Context beyond Bits2Qjl1 in 3 GiB KV budget (120k) escalates cleanly.
+    let j_esc = submit_llm(&mut ai, 120_000, 170);
+    let d_esc = ai
+        .dispatch_with_soma_router(
+            &j_esc,
+            &router,
+            &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(120_000),
+            171,
+        )
+        .unwrap();
+    assert_eq!(d_esc.backend, None);
+    assert_eq!(d_esc.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_esc.route.reason, RouteReason::KvBudgetExceeded);
+    assert_eq!(d_esc.route.selected_kv_format, None);
+    assert_eq!(d_esc.prefill_dvfs_phase, DvfsPhase::Idle);
+    assert_eq!(d_esc.dvfs_phase, DvfsPhase::Idle);
+    assert_eq!(ai.job(&j_esc).unwrap().status, AiJobStatus::Queued);
+    assert_eq!(ai.device(ComputeBackend::SexGpuNv).unwrap().used_vram_mb, 0);
+}
+
+#[test]
+fn live_overheated_unhealthy_and_low_vram_devices_escalate_or_failover() {
+    assert_eq!(DEFAULT_MAX_DEVICE_TEMP_C, 85);
+    let router = default_8gb_router();
+    let spec = AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(1_024);
+
+    // Zero GPU registered -> escalates cleanly as DeviceUnhealthy + Idle.
+    let empty_ai = LocalAiDispatcher::new();
+    let d_empty = empty_ai.route_with_soma_router(&router, &spec);
+    assert_eq!(d_empty.backend, None);
+    assert_eq!(d_empty.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_empty.route.reason, RouteReason::DeviceUnhealthy);
+    assert_eq!(d_empty.device_temperature_c, None);
+    assert_eq!(d_empty.prefill_dvfs_phase, DvfsPhase::Idle);
+    assert_eq!(d_empty.dvfs_phase, DvfsPhase::Idle);
+
+    // Boundary: 84°C runs local; 85°C and 88°C escalate as DeviceOverheated.
+    let mut ai = LocalAiDispatcher::new();
+    ai.register_device(rtx_3070_device(8_192, 512, true, 84));
+    assert!(!ai.device(ComputeBackend::SexGpuNv).unwrap().is_overheated());
+    assert_eq!(
+        ai.route_with_soma_router(&router, &spec).backend,
+        Some(ComputeBackend::SexGpuNv)
+    );
+
+    ai.set_device_temperature(ComputeBackend::SexGpuNv, 85);
+    assert!(ai.device(ComputeBackend::SexGpuNv).unwrap().is_overheated());
+    let d_85 = ai.route_with_soma_router(&router, &spec);
+    assert_eq!(d_85.backend, None);
+    assert_eq!(d_85.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_85.route.reason, RouteReason::DeviceOverheated);
+    assert_eq!(d_85.device_temperature_c, Some(85));
+    assert_eq!(d_85.prefill_dvfs_phase, DvfsPhase::Idle);
+    assert_eq!(d_85.dvfs_phase, DvfsPhase::Idle);
+
+    ai.set_device_temperature(ComputeBackend::SexGpuNv, 88);
+    let j_hot = submit_llm(&mut ai, 1_024, 200);
+    let d_88 = ai
+        .dispatch_with_soma_router(&j_hot, &router, &spec, 201)
+        .unwrap();
+    assert_eq!(d_88.backend, None);
+    assert_eq!(d_88.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_88.route.reason, RouteReason::DeviceOverheated);
+    assert_eq!(d_88.device_temperature_c, Some(88));
+    assert_eq!(ai.job(&j_hot).unwrap().status, AiJobStatus::Queued);
+    assert_eq!(ai.device(ComputeBackend::SexGpuNv).unwrap().used_vram_mb, 0);
+
+    // Adding a cool healthy SexCuda device fails over automatically.
+    ai.register_device(ComputeDevice {
+        backend: ComputeBackend::SexCuda,
+        name: String::from("Cool CUDA GPU"),
+        total_vram_mb: 8_192,
+        reserved_vram_mb: 512,
+        used_vram_mb: 0,
+        healthy: true,
+        temperature_c: 51,
+    });
+    let d_failover = ai
+        .dispatch_with_soma_router(&j_hot, &router, &spec, 202)
+        .unwrap();
+    assert_eq!(d_failover.backend, Some(ComputeBackend::SexCuda));
+    assert_eq!(d_failover.route.tier, RouteTier::FastLocal);
+    assert_eq!(d_failover.device_temperature_c, Some(51));
+    ai.finish_job(&j_hot, true, "failover ok", 210).unwrap();
+
+    // Unhealthy primary with no healthy fallback escalates as DeviceUnhealthy.
+    let mut unhealthy_ai = LocalAiDispatcher::new();
+    unhealthy_ai.register_device(rtx_3070_device(8_192, 512, false, 52));
+    let d_unhealthy = unhealthy_ai.route_with_soma_router(&router, &spec);
+    assert_eq!(d_unhealthy.backend, None);
+    assert_eq!(d_unhealthy.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_unhealthy.route.reason, RouteReason::DeviceUnhealthy);
+    assert_eq!(d_unhealthy.dvfs_phase, DvfsPhase::Idle);
+
+    // Low-VRAM 1 GiB GPU:
+    // (a) With 4.5 GiB model weights -> escalates even for 0 tokens (weights don't fit).
+    let mut low_ai = LocalAiDispatcher::new();
+    low_ai.register_device(rtx_3070_device(1_024, 0, true, 55));
+    let zero_tok = AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(0);
+    let d_weights = low_ai.route_with_soma_router(&router, &zero_tok);
+    assert_eq!(d_weights.backend, None);
+    assert_eq!(d_weights.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_weights.route.reason, RouteReason::KvBudgetExceeded);
+    assert_eq!(d_weights.route.kv_budget_bytes, 0);
+    assert_eq!(d_weights.device_available_vram_bytes, 1_024 * MIB);
+
+    // (b) With weights already accounted for (`model_weights_bytes = 0`), 1 GiB KV fits
+    //     Bits3Qjl1 (25k) and Bits2Qjl1 (35k), and escalates at 40k.
+    let kv_only_router = SomaAgentRouter::new(SomaRouterConfig::new(
+        HardwareBudget::rtx_3070_8gb(0),
+        KvGeometry::new(32, 8, 128),
+    ));
+    let d_1g_b3 = low_ai.route_with_soma_router(
+        &kv_only_router,
+        &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(25_000),
+    );
+    assert_eq!(d_1g_b3.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_1g_b3.route.selected_kv_format, Some(KvFormat::Bits3Qjl1));
+    assert_eq!(d_1g_b3.route.kv_budget_bytes, 1_024 * MIB);
+
+    let d_1g_b2 = low_ai.route_with_soma_router(
+        &kv_only_router,
+        &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(35_000),
+    );
+    assert_eq!(d_1g_b2.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_1g_b2.route.selected_kv_format, Some(KvFormat::Bits2Qjl1));
+
+    let d_1g_esc = low_ai.route_with_soma_router(
+        &kv_only_router,
+        &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(40_000),
+    );
+    assert_eq!(d_1g_esc.backend, None);
+    assert_eq!(d_1g_esc.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_1g_esc.route.reason, RouteReason::KvBudgetExceeded);
+    assert_eq!(d_1g_esc.dvfs_phase, DvfsPhase::Idle);
+}
+
+#[test]
+fn live_dispatcher_escalates_after_consecutive_local_failures() {
+    let mut ai = LocalAiDispatcher::new();
+    ai.register_device(rtx_3070_device(8_192, 512, true, 54));
+    let mut router = default_8gb_router();
+    let spec = AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(1_024);
+
+    for i in 0..3u64 {
+        let j = submit_llm(&mut ai, 1_024, 300 + i * 10);
+        let d = ai
+            .dispatch_with_soma_router(&j, &router, &spec, 301 + i * 10)
+            .unwrap();
+        assert_eq!(d.backend, Some(ComputeBackend::SexGpuNv));
+        assert_eq!(d.route.tier, RouteTier::FastLocal);
+        ai.finish_job_with_soma_router(
+            &j,
+            &mut router,
+            d.route.tier,
+            false,
+            false,
+            "local failure",
+            305 + i * 10,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(router.consecutive_local_failures(), 3);
+    assert_eq!(ai.device(ComputeBackend::SexGpuNv).unwrap().used_vram_mb, 0);
+
+    // 4th job on healthy cool 8 GiB RTX 3070 escalates automatically.
+    let j4 = submit_llm(&mut ai, 1_024, 400);
+    let d4 = ai
+        .dispatch_with_soma_router(&j4, &router, &spec, 401)
+        .unwrap();
+    assert_eq!(d4.backend, None);
+    assert_eq!(d4.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d4.route.reason, RouteReason::ConsecutiveLocalFailures);
+    assert_eq!(d4.prefill_dvfs_phase, DvfsPhase::Idle);
+    assert_eq!(d4.dvfs_phase, DvfsPhase::Idle);
+
+    // Unverified completion does not reset; verified completion restores local GPU dispatch.
+    router.record_outcome(RouteTier::EscalateProvider, Outcome::Complete, false);
+    assert_eq!(
+        ai.route_with_soma_router(&router, &spec).route.tier,
+        RouteTier::EscalateProvider
+    );
+    router.record_outcome(RouteTier::EscalateProvider, Outcome::Complete, true);
+    let d_recovered = ai
+        .dispatch_with_soma_router(&j4, &router, &spec, 410)
+        .unwrap();
+    assert_eq!(d_recovered.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_recovered.route.tier, RouteTier::FastLocal);
+    assert_eq!(d_recovered.dvfs_phase, DvfsPhase::Decode);
+}
+
+#[test]
+fn live_dispatcher_preserves_verify_all_known_fail_closed_semantics() {
+    let mut ai = LocalAiDispatcher::new();
+    ai.register_device(rtx_3070_device(8_192, 512, true, 56));
+    let router = default_8gb_router();
+
+    // 1. Known domain-only flag preserved without forcing VERIFY_COMPILER_OR_KANI.
+    let j_dom = submit_llm(&mut ai, 1_024, 500);
+    let d_dom = ai
+        .dispatch_with_soma_router(
+            &j_dom,
+            &router,
+            &AgentRunSpec::new(&["pms"], 64, false, false)
+                .with_domain(JepaDomain::AudioPms)
+                .with_verifier_flags(VERIFY_AUDIO_ECHOGRAM),
+            501,
+        )
+        .unwrap();
+    assert_eq!(d_dom.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_dom.route.tier, RouteTier::VerifiedLocal);
+    assert_eq!(d_dom.route.reason, RouteReason::DomainVerifierRequired);
+    assert_eq!(d_dom.route.verifier_flags, VERIFY_AUDIO_ECHOGRAM);
+    assert_eq!(d_dom.route.verifier_flags & !VERIFY_ALL_KNOWN, 0);
+    assert_eq!(d_dom.dvfs_phase, DvfsPhase::Burst);
+    ai.finish_job(&j_dom, true, "audio verified", 505).unwrap();
+
+    // 2. Undefined high verifier bit (1 << 6) fails closed through LocalAiDispatcher:
+    //    strips bits above VERIFY_ALL_KNOWN (0x3F) and enforces VERIFY_COMPILER_OR_KANI.
+    let j_unk = submit_llm(&mut ai, 1_024, 510);
+    let d_unk = ai
+        .dispatch_with_soma_router(
+            &j_unk,
+            &router,
+            &AgentRunSpec::new(&["ops"], 64, false, false)
+                .with_domain(JepaDomain::OsKernel)
+                .with_verifier_flags(1 << 6),
+            511,
+        )
+        .unwrap();
+    assert_eq!(d_unk.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_unk.route.tier, RouteTier::VerifiedLocal);
+    assert_eq!(d_unk.route.reason, RouteReason::DomainVerifierRequired);
+    assert_eq!(d_unk.route.verifier_flags, VERIFY_COMPILER_OR_KANI);
+    assert_eq!(d_unk.route.verifier_flags & !VERIFY_ALL_KNOWN, 0);
+    assert_eq!(d_unk.prefill_dvfs_phase, DvfsPhase::Prefill);
+    assert_eq!(d_unk.dvfs_phase, DvfsPhase::Burst);
+    ai.finish_job(&j_unk, true, "fail-closed verified", 515)
+        .unwrap();
+
+    // 3. Mixed known + undefined high bits preserve known bit, mask unknown bits, add compiler gate.
+    let j_mix = submit_llm(&mut ai, 1_024, 520);
+    let d_mix = ai
+        .dispatch_with_soma_router(
+            &j_mix,
+            &router,
+            &AgentRunSpec::new(&["pms"], 64, false, false)
+                .with_domain(JepaDomain::AudioPms)
+                .with_verifier_flags(VERIFY_AUDIO_ECHOGRAM | 0xFF00),
+            521,
+        )
+        .unwrap();
+    assert_eq!(
+        d_mix.route.verifier_flags,
+        VERIFY_AUDIO_ECHOGRAM | VERIFY_COMPILER_OR_KANI
+    );
+    assert_eq!(d_mix.route.verifier_flags & !VERIFY_ALL_KNOWN, 0);
+    ai.finish_job(&j_mix, true, "mixed verified", 525).unwrap();
+
+    // 4. Even when escalated due to thermal ceiling (85°C), undefined verifier bits are masked.
+    ai.set_device_temperature(ComputeBackend::SexGpuNv, DEFAULT_MAX_DEVICE_TEMP_C);
+    let j_hot_unk = submit_llm(&mut ai, 1_024, 530);
+    let d_hot_unk = ai
+        .dispatch_with_soma_router(
+            &j_hot_unk,
+            &router,
+            &AgentRunSpec::new(&["ops"], 64, false, false)
+                .with_domain(JepaDomain::OsKernel)
+                .with_verifier_flags(0xFFC0),
+            531,
+        )
+        .unwrap();
+    assert_eq!(d_hot_unk.backend, None);
+    assert_eq!(d_hot_unk.route.tier, RouteTier::EscalateProvider);
+    assert_eq!(d_hot_unk.route.reason, RouteReason::DeviceOverheated);
+    assert_eq!(d_hot_unk.route.verifier_flags, VERIFY_COMPILER_OR_KANI);
+    assert_eq!(d_hot_unk.route.verifier_flags & !VERIFY_ALL_KNOWN, 0);
+    assert_eq!(ai.job(&j_hot_unk).unwrap().status, AiJobStatus::Queued);
+}
+
+#[test]
+fn live_dispatcher_selects_kv_strategy_across_16k_gate2_crossover() {
+    let mut ai = LocalAiDispatcher::new();
+    ai.register_device(rtx_3070_device(8_192, 512, true, 55));
+
+    // 32B-GQA8 (64L, 8 KV heads, head_dim=128) with 4.5 GiB weights leaves 3 GiB live KV budget.
+    let router = SomaAgentRouter::new(SomaRouterConfig::new(
+        HardwareBudget::rtx_3070_8gb(4_608 * MIB),
+        KvGeometry::new(64, 8, 128),
+    ));
+
+    // Below 16K (4K & 16,383 tokens): always selects PerLayerTurboKv.
+    let j_short = submit_llm(&mut ai, 2_048, 600);
+    let d_short = ai
+        .dispatch_with_soma_router(
+            &j_short,
+            &router,
+            &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(4_096),
+            601,
+        )
+        .unwrap();
+    assert_eq!(d_short.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(d_short.kv_memory_strategy, KvMemoryStrategy::PerLayerTurboKv);
+    assert_eq!(
+        ai.job_kv_strategy(&j_short),
+        Some(KvMemoryStrategy::PerLayerTurboKv)
+    );
+    ai.finish_job(&j_short, true, "ok", 605).unwrap();
+
+    let d_edge = ai.route_with_soma_router(
+        &router,
+        &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(16_383),
+    );
+    assert_eq!(d_edge.kv_memory_strategy, KvMemoryStrategy::PerLayerTurboKv);
+
+    // >= 16K (32K) fitting inside 3 GiB live KV budget (2.25 GiB TQ3 <= 3 GiB): stays PerLayerTurboKv.
+    let d_32k_fit = ai.route_with_soma_router(
+        &router,
+        &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(32_768),
+    );
+    assert_eq!(d_32k_fit.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(
+        d_32k_fit.kv_memory_strategy,
+        KvMemoryStrategy::PerLayerTurboKv
+    );
+
+    // >= 16K (64K -> 4.50 GiB TQ3 > 3 GiB live KV budget) overflows per-layer TQ3
+    // and selects RollingMemorMoba live from LocalAiDispatcher.
+    let j_long = submit_llm(&mut ai, 32_768, 700);
+    let d_long = ai
+        .dispatch_with_soma_router(
+            &j_long,
+            &router,
+            &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(65_536),
+            701,
+        )
+        .unwrap();
+    assert_eq!(d_long.route.kv_budget_bytes, 3 * GIB);
+    assert_eq!(
+        d_long.kv_memory_strategy,
+        KvMemoryStrategy::RollingMemorMoba
+    );
+    assert_eq!(
+        ai.job_kv_strategy(&j_long),
+        Some(KvMemoryStrategy::RollingMemorMoba)
+    );
+
+    // Tight 1 GiB KV-only GPU crossover at exact 16,383 -> 16,384 token boundary.
+    let mut tight_ai = LocalAiDispatcher::new();
+    tight_ai.register_device(rtx_3070_device(1_024, 0, true, 52));
+    let kv_only_router = SomaAgentRouter::new(SomaRouterConfig::new(
+        HardwareBudget::rtx_3070_8gb(0),
+        KvGeometry::new(64, 8, 128),
+    ));
+    assert_eq!(
+        tight_ai
+            .route_with_soma_router(
+                &kv_only_router,
+                &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(16_383),
+            )
+            .kv_memory_strategy,
+        KvMemoryStrategy::PerLayerTurboKv
+    );
+    assert_eq!(
+        tight_ai
+            .route_with_soma_router(
+                &kv_only_router,
+                &AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(16_384),
+            )
+            .kv_memory_strategy,
+        KvMemoryStrategy::RollingMemorMoba
     );
 }

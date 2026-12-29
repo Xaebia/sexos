@@ -11,6 +11,10 @@ use core::cmp::Ordering;
 use core::mem;
 
 use crate::json_escape;
+use crate::soma_router::{
+    recommend_kv_strategy, AgentRunSpec, DvfsPhase, KvBudgetError, KvMemoryStrategy, Outcome,
+    RouteDecision, RouteTier, SomaAgentRouter, DEFAULT_MAX_DEVICE_TEMP_C, MIB,
+};
 
 /// Compute backend available on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,10 +47,22 @@ pub struct ComputeDevice {
 }
 
 impl ComputeDevice {
-    pub fn available_vram_mb(&self) -> u32 {
+    pub const fn available_vram_mb(&self) -> u32 {
         self.total_vram_mb
             .saturating_sub(self.reserved_vram_mb)
             .saturating_sub(self.used_vram_mb)
+    }
+
+    /// Exact available VRAM in bytes (`(available_vram_mb as u64) * 1024 * 1024`).
+    #[inline]
+    pub const fn available_vram_bytes(&self) -> u64 {
+        (self.available_vram_mb() as u64) * MIB
+    }
+
+    /// Returns `true` when temperature has reached or exceeded the Soma thermal ceiling (`85°C`).
+    #[inline]
+    pub const fn is_overheated(&self) -> bool {
+        self.temperature_c >= DEFAULT_MAX_DEVICE_TEMP_C
     }
 
     pub fn can_fit(&self, required_vram_mb: u32) -> bool {
@@ -151,6 +167,27 @@ pub enum AiError {
     JobNotFound,
     NoCapableBackend,
     InvalidState,
+}
+
+/// Dispatch decision produced by consulting [`SomaAgentRouter`] against live
+/// [`ComputeDevice`] VRAM, health, and temperature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SomaDispatchDecision {
+    /// Selected GPU backend when dispatched locally, or `None` on provider escalation.
+    pub backend: Option<ComputeBackend>,
+    /// Full [`RouteDecision`] returned by [`SomaAgentRouter`].
+    pub route: RouteDecision,
+    /// Selected WB-M1 Gate 2 KV memory strategy (`PerLayerTurboKv` `< 16K` or when per-layer
+    /// `TQ3` fits live KV budget; `RollingMemorMoba` on `>= 16K` per-layer `TQ3` overflow).
+    pub kv_memory_strategy: KvMemoryStrategy,
+    /// Advisory `DvfsPhase` hint for prompt prefill (`Prefill` local, `Idle` escalated).
+    pub prefill_dvfs_phase: DvfsPhase,
+    /// Advisory `DvfsPhase` hint for decode/verification (`Decode`/`Burst` local, `Idle` escalated).
+    pub dvfs_phase: DvfsPhase,
+    /// Live free VRAM on the evaluated GPU (bytes) before this job's reservation.
+    pub device_available_vram_bytes: u64,
+    /// Live temperature (°C) on the evaluated GPU, if one was registered.
+    pub device_temperature_c: Option<u8>,
 }
 
 const NO_NODE: u32 = u32::MAX;
@@ -579,6 +616,8 @@ impl VramPriorityIndex {
 pub struct LocalAiDispatcher {
     devices: BTreeMap<ComputeBackend, ComputeDevice>,
     jobs: BTreeMap<String, AiJob>,
+    /// Selected WB-M1 Gate 2 [`KvMemoryStrategy`] recorded per Soma-routed job.
+    job_kv_strategies: BTreeMap<String, KvMemoryStrategy>,
     /// Queued jobs with `allow_cpu_fallback == false`.
     ready_gpu_only: VramPriorityIndex,
     /// Queued jobs with `allow_cpu_fallback == true`.
@@ -591,6 +630,7 @@ impl Default for LocalAiDispatcher {
         let mut d = Self {
             devices: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            job_kv_strategies: BTreeMap::new(),
             ready_gpu_only: VramPriorityIndex::new(),
             ready_cpu_fallback: VramPriorityIndex::new(),
             next_seq: 0,
@@ -621,6 +661,176 @@ impl LocalAiDispatcher {
         if let Some(dev) = self.devices.get_mut(&backend) {
             dev.healthy = healthy;
         }
+    }
+
+    pub fn set_device_temperature(&mut self, backend: ComputeBackend, temperature_c: u8) {
+        if let Some(dev) = self.devices.get_mut(&backend) {
+            dev.temperature_c = temperature_c;
+        }
+    }
+
+    #[inline]
+    fn select_kv_memory_strategy(
+        router: &SomaAgentRouter,
+        spec: &AgentRunSpec<'_>,
+        route: &RouteDecision,
+    ) -> KvMemoryStrategy {
+        let geom = router.config().kv_geometry;
+        let seq_len = match router.estimate_tokens(spec) {
+            Ok(tokens) => tokens,
+            Err(KvBudgetError::Overflow) => u64::MAX,
+            Err(KvBudgetError::InvalidGeometry) => route.estimated_tokens,
+        };
+        let d_model = geom.num_kv_heads.saturating_mul(geom.head_dim);
+        recommend_kv_strategy(seq_len, geom.num_layers, d_model, route.kv_budget_bytes)
+    }
+
+    /// Evaluates registered GPU backends (`sexgpu-nv` -> `sex-cuda`) through `router`
+    /// using live `available_vram_bytes()`, `healthy`, and `temperature_c`, and computes
+    /// the WB-M1 Gate 2 [`KvMemoryStrategy`] via [`recommend_kv_strategy`].
+    pub fn route_with_soma_router(
+        &self,
+        router: &SomaAgentRouter,
+        spec: &AgentRunSpec<'_>,
+    ) -> SomaDispatchDecision {
+        const GPU_ORDER: [ComputeBackend; 2] = [ComputeBackend::SexGpuNv, ComputeBackend::SexCuda];
+        let mut fallback: Option<SomaDispatchDecision> = None;
+
+        for backend in GPU_ORDER {
+            let Some(dev) = self.devices.get(&backend) else {
+                continue;
+            };
+            let avail_bytes = dev.available_vram_bytes();
+            let route = router.route_with_device(spec, avail_bytes, dev.healthy, dev.temperature_c);
+            let kv_memory_strategy = Self::select_kv_memory_strategy(router, spec, &route);
+            let decision = SomaDispatchDecision {
+                backend: if route.tier == RouteTier::EscalateProvider {
+                    None
+                } else {
+                    Some(backend)
+                },
+                kv_memory_strategy,
+                prefill_dvfs_phase: route.tier.prefill_dvfs_phase(),
+                dvfs_phase: route.dvfs_phase,
+                route,
+                device_available_vram_bytes: avail_bytes,
+                device_temperature_c: Some(dev.temperature_c),
+            };
+            if decision.route.tier != RouteTier::EscalateProvider {
+                return decision;
+            }
+            if fallback.is_none() {
+                fallback = Some(decision);
+            }
+        }
+
+        fallback.unwrap_or_else(|| {
+            let route = router.route_with_device(spec, 0, false, 0);
+            let kv_memory_strategy = Self::select_kv_memory_strategy(router, spec, &route);
+            SomaDispatchDecision {
+                backend: None,
+                kv_memory_strategy,
+                prefill_dvfs_phase: route.tier.prefill_dvfs_phase(),
+                dvfs_phase: route.dvfs_phase,
+                route,
+                device_available_vram_bytes: 0,
+                device_temperature_c: None,
+            }
+        })
+    }
+
+    /// Dispatches a queued job by consulting `router` against live GPU state.
+    ///
+    /// - When a GPU fits (`FastLocal` / `VerifiedLocal`), removes the job from the
+    ///   ready index, reserves the exact `ceil_mib(model_weights + kv_bytes_required)`
+    ///   on that backend, records that reservation in `job.vram_required_mb` so
+    ///   [`Self::finish_job`] releases the exact same amount, and returns the
+    ///   [`SomaDispatchDecision`] with `Fast-TurboQuant` KV format and `DvfsPhase` hints.
+    /// - When escalated (`EscalateProvider`), leaves the job `Queued` with zero GPU
+    ///   VRAM reserved and returns `backend: None` with `DvfsPhase::Idle`.
+    /// - Preserves `soma_router`'s fail-closed `VERIFY_ALL_KNOWN` (`0x3F`) mask verbatim.
+    pub fn dispatch_with_soma_router(
+        &mut self,
+        job_id: &str,
+        router: &SomaAgentRouter,
+        spec: &AgentRunSpec<'_>,
+        now_ms: u64,
+    ) -> Result<SomaDispatchDecision, AiError> {
+        let (orig_vram_req, key, allow_cpu_fallback) = {
+            let job = self.jobs.get(job_id).ok_or(AiError::JobNotFound)?;
+            if job.status != AiJobStatus::Queued {
+                return Err(AiError::InvalidState);
+            }
+            let seq = job_id
+                .strip_prefix("ai-job-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or(AiError::InvalidState)?;
+            (
+                job.vram_required_mb,
+                ReadyKey::new(job.priority, job.created_ms, seq),
+                job.allow_cpu_fallback,
+            )
+        };
+
+        let decision = self.route_with_soma_router(router, spec);
+        self.job_kv_strategies
+            .insert(String::from(job_id), decision.kv_memory_strategy);
+        let Some(backend) = decision.backend else {
+            return Ok(decision);
+        };
+
+        let total_bytes = router
+            .config()
+            .hardware
+            .model_weights_bytes
+            .checked_add(decision.route.kv_bytes_required)
+            .ok_or(AiError::NoCapableBackend)?;
+        let reserve_mb = u32::try_from(
+            (total_bytes / MIB)
+                .checked_add(u64::from(total_bytes % MIB != 0))
+                .ok_or(AiError::NoCapableBackend)?,
+        )
+        .map_err(|_| AiError::NoCapableBackend)?;
+
+        if allow_cpu_fallback {
+            self.ready_cpu_fallback.remove(orig_vram_req, key);
+        } else {
+            self.ready_gpu_only.remove(orig_vram_req, key);
+        }
+
+        if let Some(dev) = self.devices.get_mut(&backend) {
+            dev.used_vram_mb = dev.used_vram_mb.saturating_add(reserve_mb);
+        }
+        if let Some(job) = self.jobs.get_mut(job_id) {
+            job.vram_required_mb = reserve_mb;
+            job.assigned_backend = Some(backend);
+            job.status = AiJobStatus::Dispatched;
+            job.started_ms = Some(now_ms);
+        }
+        Ok(decision)
+    }
+
+    /// Marks a dispatched job completed (or failed), releases its exact VRAM
+    /// reservation, and reports the outcome to `router` so consecutive local
+    /// failures trigger automatic provider escalation.
+    pub fn finish_job_with_soma_router(
+        &mut self,
+        job_id: &str,
+        router: &mut SomaAgentRouter,
+        tier: RouteTier,
+        succeeded: bool,
+        verified: bool,
+        output_summary: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<(), AiError> {
+        self.finish_job(job_id, succeeded, output_summary, now_ms)?;
+        let outcome = if succeeded {
+            Outcome::Complete
+        } else {
+            Outcome::Failed
+        };
+        router.record_outcome(tier, outcome, verified);
+        Ok(())
     }
 
     /// Enqueues a new AI inference job.
@@ -793,6 +1003,12 @@ impl LocalAiDispatcher {
 
     pub fn job(&self, job_id: &str) -> Option<&AiJob> {
         self.jobs.get(job_id)
+    }
+
+    /// Returns the WB-M1 Gate 2 [`KvMemoryStrategy`] selected for `job_id` during
+    /// [`Self::dispatch_with_soma_router`], if evaluated.
+    pub fn job_kv_strategy(&self, job_id: &str) -> Option<KvMemoryStrategy> {
+        self.job_kv_strategies.get(job_id).copied()
     }
 
     pub fn to_json(&self) -> String {
