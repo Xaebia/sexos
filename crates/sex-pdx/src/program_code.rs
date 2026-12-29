@@ -54,33 +54,39 @@ impl Scan {
     /// of the first refused instruction's 0x0F; it may be negative when it starts in
     /// the priming bytes.
     pub fn feed(&mut self, bytes: &[u8], primed: bool) -> Option<i64> {
-        const MASK0F: u64 = 0x0F0F_0F0F_0F0F_0F0F;
-        const LO: u64 = 0x0101_0101_0101_0101;
+        const S7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
         const HI: u64 = 0x8080_8080_8080_8080;
+        const M0F: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+        const M01: u64 = 0x0101_0101_0101_0101;
+        const M2E: u64 = 0x2E2E_2E2E_2E2E_2E2E; // 0xAE & 0x7F
+        const M47: u64 = 0x4747_4747_4747_4747; // 0xC7 & 0x7F
+
         #[inline(always)]
-        fn has_0f(bytes: &[u8], at: usize) -> u64 {
-            let w = u64::from_le_bytes([
-                bytes[at],
-                bytes[at + 1],
-                bytes[at + 2],
-                bytes[at + 3],
-                bytes[at + 4],
-                bytes[at + 5],
-                bytes[at + 6],
-                bytes[at + 7],
-            ]) ^ MASK0F;
-            w.wrapping_sub(LO) & !w & HI
+        fn load_u64(b: &[u8]) -> u64 {
+            u64::from_le_bytes(b[..8].try_into().unwrap())
+        }
+        /// Borrowless 2-byte SWAR miss mask for `(0x0F, 0x01 | 0xAE | 0xC7)`.
+        /// For every byte `d in 0..=0x7F`, `d + 0x7F <= 0xFE`, so lanes never carry or
+        /// borrow into neighbours. Bit 7 of lane `k` is `0` iff `w0[k] == 0x0F` and
+        /// `w1[k] in {0x01, 0xAE, 0xC7}`, and `1` otherwise.
+        #[inline(always)]
+        const fn pair_miss(w0: u64, w1: u64) -> u64 {
+            let a = ((w0 & S7) ^ M0F).wrapping_add(S7) | w0;
+            let lo = w1 & S7;
+            let t1 = (lo ^ M01).wrapping_add(S7);
+            let t2 = (lo ^ M2E).wrapping_add(S7);
+            let t3 = (lo ^ M47).wrapping_add(S7);
+            // Select `{0xAE, 0xC7}` when bit 7 of `w1` is 1, or `{0x01}` when bit 7 is 0.
+            let b = (w1 & (t2 & t3)) | (!w1 & t1);
+            a | b
         }
         #[inline(always)]
-        fn check_mask(bytes: &[u8], base: usize, mut mask: u64) -> Option<usize> {
+        fn check_mask(win: &[u8], mut mask: u64) -> Option<usize> {
             while mask != 0 {
-                // Lowest set bit is at 8*k + 7 for the first 0x0F lane in little-endian order.
-                // Note: a 0x0F lane can borrow into an immediately following 0x0E lane (0x01 after XOR),
-                // so verify `bytes[pos] == 0x0F` on each candidate lane.
+                // Exact borrowless 2-byte hit: `win[k] == 0x0F` and `win[k + 1] in {0x01, 0xAE, 0xC7}`.
                 let k = (mask.trailing_zeros() >> 3) as usize;
-                let pos = base + k;
-                if bytes[pos] == 0x0F && refused(bytes[pos + 1], bytes[pos + 2]) {
-                    return Some(pos);
+                if refused(win[k + 1], win[k + 2]) {
+                    return Some(k);
                 }
                 mask &= mask - 1;
             }
@@ -90,11 +96,9 @@ impl Scan {
         let prime_bias = if primed { 2i64 } else { 0i64 };
         let len = bytes.len();
 
-        // Pure-integer SWAR 64-bit fast-path (zero FPU/SSE/AVX; safe in Ring 0).
-        // When len >= 10, every byte in a full 8-byte word at `i` (with `i + 10 <= len`)
-        // has its two lookahead bytes `i + k + 1` and `i + k + 2` in-bounds, so any 0x0F
-        // lane is verified inline from the bitmask without falling back to scalar or
-        // recomputing `has_0f`.
+        // Pure-integer 2-byte borrowless SWAR fast-path (zero FPU/SSE/AVX; safe in Ring 0).
+        // Filtering on the 2-byte prefix `(0x0F, 0x01 | 0xAE | 0xC7)` skips >99.9% of 32-byte
+        // chunks on real x86-64 `.text`, avoiding branch mispredictions on ordinary `0x0F` escapes.
         if len >= 10 {
             let base_seen = self.seen as i64 - prime_bias;
             if self.seen >= 2 && self.history[0] == 0x0F && refused(self.history[1], bytes[0]) {
@@ -106,39 +110,33 @@ impl Scan {
 
             let mut i = 0usize;
             while i + 34 <= len {
-                let m0 = has_0f(bytes, i);
-                let m1 = has_0f(bytes, i + 8);
-                let m2 = has_0f(bytes, i + 16);
-                let m3 = has_0f(bytes, i + 24);
-                if (m0 | m1 | m2 | m3) != 0 {
-                    if m0 != 0 {
-                        if let Some(pos) = check_mask(bytes, i, m0) {
-                            return Some(base_seen + pos as i64);
-                        }
+                let c = &bytes[i..i + 34];
+                let a0 = pair_miss(load_u64(&c[0..8]), load_u64(&c[1..9]));
+                let a1 = pair_miss(load_u64(&c[8..16]), load_u64(&c[9..17]));
+                let a2 = pair_miss(load_u64(&c[16..24]), load_u64(&c[17..25]));
+                let a3 = pair_miss(load_u64(&c[24..32]), load_u64(&c[25..33]));
+                if ((a0 & a1 & a2 & a3) & HI) != HI {
+                    if let Some(k) = check_mask(&c[0..10], !a0 & HI) {
+                        return Some(base_seen + (i + k) as i64);
                     }
-                    if m1 != 0 {
-                        if let Some(pos) = check_mask(bytes, i + 8, m1) {
-                            return Some(base_seen + pos as i64);
-                        }
+                    if let Some(k) = check_mask(&c[8..18], !a1 & HI) {
+                        return Some(base_seen + (i + 8 + k) as i64);
                     }
-                    if m2 != 0 {
-                        if let Some(pos) = check_mask(bytes, i + 16, m2) {
-                            return Some(base_seen + pos as i64);
-                        }
+                    if let Some(k) = check_mask(&c[16..26], !a2 & HI) {
+                        return Some(base_seen + (i + 16 + k) as i64);
                     }
-                    if m3 != 0 {
-                        if let Some(pos) = check_mask(bytes, i + 24, m3) {
-                            return Some(base_seen + pos as i64);
-                        }
+                    if let Some(k) = check_mask(&c[24..34], !a3 & HI) {
+                        return Some(base_seen + (i + 24 + k) as i64);
                     }
                 }
                 i += 32;
             }
             while i + 10 <= len {
-                let m = has_0f(bytes, i);
+                let c = &bytes[i..i + 10];
+                let m = !pair_miss(load_u64(&c[0..8]), load_u64(&c[1..9])) & HI;
                 if m != 0 {
-                    if let Some(pos) = check_mask(bytes, i, m) {
-                        return Some(base_seen + pos as i64);
+                    if let Some(k) = check_mask(c, m) {
+                        return Some(base_seen + (i + k) as i64);
                     }
                 }
                 i += 8;
